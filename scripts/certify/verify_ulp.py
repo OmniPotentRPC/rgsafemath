@@ -1,4 +1,10 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "mpmath>=1.3",
+# ]
+# ///
 # MIT License
 # Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 """200-bit mpmath ULP verification harness for rgsafemath elementary kernels.

@@ -1,4 +1,11 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "mpmath>=1.3",
+#     "sympy>=1.13",
+# ]
+# ///
 # MIT License
 # Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 """Reproducible symbolic/numerical minimax certification engine for rgsafemath.

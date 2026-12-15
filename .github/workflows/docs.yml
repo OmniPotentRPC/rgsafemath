@@ -16,20 +16,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
       - name: Install doc tools
         run: |
           sudo apt-get update && sudo apt-get install -y doxygen emacs-nox
-          pip install -r docs/requirements.txt
+          uv venv --python 3.12
+          uv pip install -r docs/requirements.txt
       - name: Build Doxygen + FORD + Rustdoc + Org->RST->Sphinx (Shibuya)
         run: |
           (cd docs && mkdir -p _build/doxygen && doxygen Doxyfile)
-          (cd docs && ford ford.md)
+          (cd docs && uv run ford ford.md)
           cargo doc --workspace --no-deps
           emacs --batch -l docs/export.el
-          sphinx-build -b html -c docs docs/source docs/_build/html
+          uv run sphinx-build -W --keep-going -b html -c docs docs/source docs/_build/html
           mkdir -p docs/_build/html/rustdoc docs/_build/html/c-api docs/_build/html/fortran
           cp -r target/doc/* docs/_build/html/rustdoc/
           cp -r docs/_build/doxygen/html/* docs/_build/html/c-api/

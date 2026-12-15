@@ -7,13 +7,16 @@
 
 use core::slice;
 use rgsafemath_core::{
-    OzakiMode, Sum2, atan_certified, cospi_certified, csr_dot2_residual, dot_k, dot2, dot2_dekker,
-    dot2_seq, erf_certified, erfc_certified, erfcx_certified, exact_fma_ro, exp_certified,
-    expm1_certified, fast_two_sum, gemm_dot2, gemv_dot2, gram_upper_f64_simd, gram_upper_ozaki_ii,
-    gram_upper_u64, half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified,
-    ln_certified, ln1p_certified, log_add_exp_certified, log_sum_exp_certified, one_minus_sum,
-    ozaki2_dot, ozaki2_gemm, phi1_certified, phi2_certified, sinpi_certified, sum_k, sum2,
-    sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    OzakiMode, ReproAcc, Sum2, atan_certified, bf16_to_f64, cospi_certified, csr_dot2_residual,
+    dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_seq, erf_certified,
+    erfc_certified, erfcx_certified, exact_fma_ro, exp_certified, expm1_certified, f16_to_f64,
+    f64_to_bf16, f64_to_f16, fast_two_sum, gemm_bf16_certified, gemm_dot2, gemm_f16_certified,
+    gemv_dot2, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi,
+    lambert_w0_certified, lambert_wm1_certified, ln_certified, ln1p_certified,
+    log_add_exp_certified, log_sum_exp_certified, one_minus_sum, ozaki2_dot, ozaki2_gemm,
+    phi1_certified, phi2_certified, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16,
+    sinpi_certified, sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_seq, two_prod,
+    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -54,7 +57,7 @@ pub struct RgsafemathSum2 {
 pub extern "C" fn rgsafemath_abi_version() -> RgsafemathVersion {
     RgsafemathVersion {
         major: 0,
-        minor: 2,
+        minor: 3,
         patch: 0,
     }
 }
@@ -593,4 +596,522 @@ pub unsafe extern "C" fn rgsafemath_log_sum_exp_certified(xs: *const f64, n: usi
     }
     let s = unsafe { slice::from_raw_parts(xs, n) };
     log_sum_exp_certified(s)
+}
+
+/* --- v0.3.0: Rank-invariant bit-exact superaccumulator (ReproAcc) --- */
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_repro_acc_init() -> ReproAcc {
+    ReproAcc::new()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_acc_add(acc: *mut ReproAcc, x: f64) {
+    if acc.is_null() {
+        return;
+    }
+    unsafe { (*acc).add(x) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_acc_add_slice(
+    acc: *mut ReproAcc,
+    xs: *const f64,
+    n: usize,
+) {
+    if acc.is_null() || n == 0 || xs.is_null() {
+        return;
+    }
+    let s = unsafe { slice::from_raw_parts(xs, n) };
+    unsafe { (*acc).add_slice(s) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_acc_add_prod(acc: *mut ReproAcc, a: f64, b: f64) {
+    if acc.is_null() {
+        return;
+    }
+    unsafe { (*acc).add_prod(a, b) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_acc_merge(dst: *mut ReproAcc, other: *const ReproAcc) {
+    if dst.is_null() || other.is_null() {
+        return;
+    }
+    unsafe { (*dst).merge(&*other) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_acc_finalize(acc: *const ReproAcc) -> f64 {
+    if acc.is_null() {
+        return 0.0;
+    }
+    unsafe { (*acc).finalize() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_sum(xs: *const f64, n: usize) -> f64 {
+    if n == 0 || xs.is_null() {
+        return 0.0;
+    }
+    let s = unsafe { slice::from_raw_parts(xs, n) };
+    repro_sum(s)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_dot(x: *const f64, y: *const f64, n: usize) -> f64 {
+    if n == 0 || x.is_null() || y.is_null() {
+        return 0.0;
+    }
+    let xs = unsafe { slice::from_raw_parts(x, n) };
+    let ys = unsafe { slice::from_raw_parts(y, n) };
+    repro_dot(xs, ys)
+}
+
+/* --- v0.3.0: IEEE 754 binary16 (f16) & bfloat16 (bf16) kernels --- */
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_f16_to_f64(bits: u16) -> f64 {
+    f16_to_f64(bits)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_f64_to_f16(x: f64) -> u16 {
+    f64_to_f16(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_bf16_to_f64(bits: u16) -> f64 {
+    bf16_to_f64(bits)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_f64_to_bf16(x: f64) -> u16 {
+    f64_to_bf16(x)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sum_f16(bits: *const u16, n: usize) -> f64 {
+    if n == 0 || bits.is_null() {
+        return 0.0;
+    }
+    sum_f16_certified(unsafe { slice::from_raw_parts(bits, n) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sum_bf16(bits: *const u16, n: usize) -> f64 {
+    if n == 0 || bits.is_null() {
+        return 0.0;
+    }
+    sum_bf16_certified(unsafe { slice::from_raw_parts(bits, n) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_sum_f16(bits: *const u16, n: usize) -> f64 {
+    if n == 0 || bits.is_null() {
+        return 0.0;
+    }
+    repro_sum_f16(unsafe { slice::from_raw_parts(bits, n) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_sum_bf16(bits: *const u16, n: usize) -> f64 {
+    if n == 0 || bits.is_null() {
+        return 0.0;
+    }
+    repro_sum_bf16(unsafe { slice::from_raw_parts(bits, n) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_dot_f16(a: *const u16, b: *const u16, n: usize) -> f64 {
+    if n == 0 || a.is_null() || b.is_null() {
+        return 0.0;
+    }
+    let as_ = unsafe { slice::from_raw_parts(a, n) };
+    let bs = unsafe { slice::from_raw_parts(b, n) };
+    dot_f16_certified(as_, bs)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_dot_bf16(a: *const u16, b: *const u16, n: usize) -> f64 {
+    if n == 0 || a.is_null() || b.is_null() {
+        return 0.0;
+    }
+    let as_ = unsafe { slice::from_raw_parts(a, n) };
+    let bs = unsafe { slice::from_raw_parts(b, n) };
+    dot_bf16_certified(as_, bs)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gemm_f16(
+    a: *const u16,
+    b: *const u16,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: *mut f64,
+) -> i32 {
+    if m == 0 || n == 0 {
+        return RGSAFEMATH_OK;
+    }
+    if out.is_null() || (k > 0 && (a.is_null() || b.is_null())) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let as_ = if k == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(a, m * k) }
+    };
+    let bs = if k == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(b, k * n) }
+    };
+    let out_s = unsafe { slice::from_raw_parts_mut(out, m * n) };
+    gemm_f16_certified(as_, bs, m, k, n, out_s);
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gemm_bf16(
+    a: *const u16,
+    b: *const u16,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: *mut f64,
+) -> i32 {
+    if m == 0 || n == 0 {
+        return RGSAFEMATH_OK;
+    }
+    if out.is_null() || (k > 0 && (a.is_null() || b.is_null())) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let as_ = if k == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(a, m * k) }
+    };
+    let bs = if k == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(b, k * n) }
+    };
+    let out_s = unsafe { slice::from_raw_parts_mut(out, m * n) };
+    gemm_bf16_certified(as_, bs, m, k, n, out_s);
+    RGSAFEMATH_OK
+}
+
+/* --- v0.3.0: Zero-copy DLPack v0.8/v1.0 CPU tensor dispatch --- */
+
+const K_DL_CPU: i32 = 1;
+const K_DL_FLOAT: u8 = 2;
+const K_DL_BFLOAT: u8 = 4;
+
+#[repr(C)]
+pub struct DLDevice {
+    pub device_type: i32,
+    pub device_id: i32,
+}
+
+#[repr(C)]
+pub struct DLDataType {
+    pub code: u8,
+    pub bits: u8,
+    pub lanes: u16,
+}
+
+#[repr(C)]
+pub struct DLTensor {
+    pub data: *mut core::ffi::c_void,
+    pub device: DLDevice,
+    pub ndim: i32,
+    pub dtype: DLDataType,
+    pub shape: *mut i64,
+    pub strides: *mut i64,
+    pub byte_offset: u64,
+}
+
+unsafe fn dlpack_contiguous_numel(t: &DLTensor) -> Result<usize, i32> {
+    if t.device.device_type != K_DL_CPU || t.dtype.lanes != 1 || t.ndim < 0 {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    let ndim = t.ndim as usize;
+    if ndim == 0 {
+        return Ok(1);
+    }
+    if t.shape.is_null() {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    let shape = unsafe { slice::from_raw_parts(t.shape, ndim) };
+    let mut numel: usize = 1;
+    for &d in shape {
+        if d < 0 {
+            return Err(RGSAFEMATH_ERR_SHAPE);
+        }
+        numel = numel
+            .checked_mul(d as usize)
+            .ok_or(RGSAFEMATH_ERR_SHAPE)?;
+    }
+    if !t.strides.is_null() && numel > 0 {
+        let strides = unsafe { slice::from_raw_parts(t.strides, ndim) };
+        let mut expected: i64 = 1;
+        for i in (0..ndim).rev() {
+            if shape[i] > 1 && strides[i] != expected {
+                return Err(RGSAFEMATH_ERR_SHAPE);
+            }
+            expected *= shape[i];
+        }
+    }
+    Ok(numel)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_dlpack_sum2(tensor: *const DLTensor, out: *mut f64) -> i32 {
+    if tensor.is_null() || out.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let t = unsafe { &*tensor };
+    let numel = match unsafe { dlpack_contiguous_numel(t) } {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    if numel == 0 {
+        unsafe { *out = 0.0 };
+        return RGSAFEMATH_OK;
+    }
+    if t.data.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let base = unsafe { (t.data as *const u8).add(t.byte_offset as usize) };
+    let val = match (t.dtype.code, t.dtype.bits) {
+        (K_DL_FLOAT, 64) => sum2(unsafe { slice::from_raw_parts(base as *const f64, numel) }),
+        (K_DL_FLOAT, 32) => {
+            let s = unsafe { slice::from_raw_parts(base as *const f32, numel) };
+            let mut acc = Sum2::new();
+            for &x in s {
+                acc.add(x as f64);
+            }
+            acc.value()
+        }
+        (K_DL_FLOAT, 16) => {
+            sum_f16_certified(unsafe { slice::from_raw_parts(base as *const u16, numel) })
+        }
+        (K_DL_BFLOAT, 16) => {
+            sum_bf16_certified(unsafe { slice::from_raw_parts(base as *const u16, numel) })
+        }
+        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    };
+    unsafe { *out = val };
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_dlpack_repro_sum(
+    tensor: *const DLTensor,
+    out: *mut f64,
+) -> i32 {
+    if tensor.is_null() || out.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let t = unsafe { &*tensor };
+    let numel = match unsafe { dlpack_contiguous_numel(t) } {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    if numel == 0 {
+        unsafe { *out = 0.0 };
+        return RGSAFEMATH_OK;
+    }
+    if t.data.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let base = unsafe { (t.data as *const u8).add(t.byte_offset as usize) };
+    let val = match (t.dtype.code, t.dtype.bits) {
+        (K_DL_FLOAT, 64) => repro_sum(unsafe { slice::from_raw_parts(base as *const f64, numel) }),
+        (K_DL_FLOAT, 32) => {
+            let s = unsafe { slice::from_raw_parts(base as *const f32, numel) };
+            let mut acc = ReproAcc::new();
+            for &x in s {
+                acc.add(x as f64);
+            }
+            acc.finalize()
+        }
+        (K_DL_FLOAT, 16) => {
+            repro_sum_f16(unsafe { slice::from_raw_parts(base as *const u16, numel) })
+        }
+        (K_DL_BFLOAT, 16) => {
+            repro_sum_bf16(unsafe { slice::from_raw_parts(base as *const u16, numel) })
+        }
+        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    };
+    unsafe { *out = val };
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_dlpack_dot2(
+    x: *const DLTensor,
+    y: *const DLTensor,
+    out: *mut f64,
+) -> i32 {
+    if x.is_null() || y.is_null() || out.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let tx = unsafe { &*x };
+    let ty = unsafe { &*y };
+    let nx = match unsafe { dlpack_contiguous_numel(tx) } {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    let ny = match unsafe { dlpack_contiguous_numel(ty) } {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    if nx != ny || tx.dtype.code != ty.dtype.code || tx.dtype.bits != ty.dtype.bits {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
+    if nx == 0 {
+        unsafe { *out = 0.0 };
+        return RGSAFEMATH_OK;
+    }
+    if tx.data.is_null() || ty.data.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let bx = unsafe { (tx.data as *const u8).add(tx.byte_offset as usize) };
+    let by = unsafe { (ty.data as *const u8).add(ty.byte_offset as usize) };
+    let val = match (tx.dtype.code, tx.dtype.bits) {
+        (K_DL_FLOAT, 64) => dot2(
+            unsafe { slice::from_raw_parts(bx as *const f64, nx) },
+            unsafe { slice::from_raw_parts(by as *const f64, nx) },
+        ),
+        (K_DL_FLOAT, 32) => {
+            let sx = unsafe { slice::from_raw_parts(bx as *const f32, nx) };
+            let sy = unsafe { slice::from_raw_parts(by as *const f32, nx) };
+            let mut acc = Sum2::new();
+            for i in 0..nx {
+                acc.add_prod(sx[i] as f64, sy[i] as f64);
+            }
+            acc.value()
+        }
+        (K_DL_FLOAT, 16) => dot_f16_certified(
+            unsafe { slice::from_raw_parts(bx as *const u16, nx) },
+            unsafe { slice::from_raw_parts(by as *const u16, nx) },
+        ),
+        (K_DL_BFLOAT, 16) => dot_bf16_certified(
+            unsafe { slice::from_raw_parts(bx as *const u16, nx) },
+            unsafe { slice::from_raw_parts(by as *const u16, nx) },
+        ),
+        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    };
+    unsafe { *out = val };
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_dlpack_repro_dot(
+    x: *const DLTensor,
+    y: *const DLTensor,
+    out: *mut f64,
+) -> i32 {
+    if x.is_null() || y.is_null() || out.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let tx = unsafe { &*x };
+    let ty = unsafe { &*y };
+    let nx = match unsafe { dlpack_contiguous_numel(tx) } {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    let ny = match unsafe { dlpack_contiguous_numel(ty) } {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    if nx != ny || tx.dtype.code != ty.dtype.code || tx.dtype.bits != ty.dtype.bits {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
+    if nx == 0 {
+        unsafe { *out = 0.0 };
+        return RGSAFEMATH_OK;
+    }
+    if tx.data.is_null() || ty.data.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let bx = unsafe { (tx.data as *const u8).add(tx.byte_offset as usize) };
+    let by = unsafe { (ty.data as *const u8).add(ty.byte_offset as usize) };
+    let val = match (tx.dtype.code, tx.dtype.bits) {
+        (K_DL_FLOAT, 64) => repro_dot(
+            unsafe { slice::from_raw_parts(bx as *const f64, nx) },
+            unsafe { slice::from_raw_parts(by as *const f64, nx) },
+        ),
+        (K_DL_FLOAT, 32) => {
+            let sx = unsafe { slice::from_raw_parts(bx as *const f32, nx) };
+            let sy = unsafe { slice::from_raw_parts(by as *const f32, nx) };
+            let mut acc = ReproAcc::new();
+            for i in 0..nx {
+                acc.add_prod(sx[i] as f64, sy[i] as f64);
+            }
+            acc.finalize()
+        }
+        (K_DL_FLOAT, 16) => {
+            let sx = unsafe { slice::from_raw_parts(bx as *const u16, nx) };
+            let sy = unsafe { slice::from_raw_parts(by as *const u16, nx) };
+            let mut acc = ReproAcc::new();
+            for i in 0..nx {
+                acc.add_prod(f16_to_f64(sx[i]), f16_to_f64(sy[i]));
+            }
+            acc.finalize()
+        }
+        (K_DL_BFLOAT, 16) => {
+            let sx = unsafe { slice::from_raw_parts(bx as *const u16, nx) };
+            let sy = unsafe { slice::from_raw_parts(by as *const u16, nx) };
+            let mut acc = ReproAcc::new();
+            for i in 0..nx {
+                acc.add_prod(bf16_to_f64(sx[i]), bf16_to_f64(sy[i]));
+            }
+            acc.finalize()
+        }
+        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    };
+    unsafe { *out = val };
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_dlpack_ozaki2_gemm(
+    a: *const DLTensor,
+    b: *const DLTensor,
+    out_val: *mut f64,
+    out_bound: *mut f64,
+) -> i32 {
+    if a.is_null() || b.is_null() || out_val.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let ta = unsafe { &*a };
+    let tb = unsafe { &*b };
+    if ta.ndim != 2
+        || tb.ndim != 2
+        || ta.dtype.code != K_DL_FLOAT
+        || ta.dtype.bits != 64
+        || tb.dtype.code != K_DL_FLOAT
+        || tb.dtype.bits != 64
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if unsafe { dlpack_contiguous_numel(ta) }.is_err()
+        || unsafe { dlpack_contiguous_numel(tb) }.is_err()
+    {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
+    let sa = unsafe { slice::from_raw_parts(ta.shape, 2) };
+    let sb = unsafe { slice::from_raw_parts(tb.shape, 2) };
+    let (m, k) = (sa[0] as usize, sa[1] as usize);
+    let (kb, n) = (sb[0] as usize, sb[1] as usize);
+    if k != kb {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
+    let ba = unsafe { (ta.data as *const u8).add(ta.byte_offset as usize) as *const f64 };
+    let bb = unsafe { (tb.data as *const u8).add(tb.byte_offset as usize) as *const f64 };
+    unsafe { rgsafemath_ozaki2_gemm(ba, bb, m, k, n, out_val, out_bound) }
 }

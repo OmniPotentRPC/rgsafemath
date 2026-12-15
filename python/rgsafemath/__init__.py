@@ -9,8 +9,14 @@ from ._rgsafemath import (
     py_atan_certified,
     py_cospi_certified,
     py_csr_dot2_residual,
+    py_dlpack_dot2,
+    py_dlpack_repro_dot,
+    py_dlpack_repro_sum,
+    py_dlpack_sum2,
     py_dot2,
     py_dot2_dekker,
+    py_dot_bf16,
+    py_dot_f16,
     py_dot_k,
     py_erf_certified,
     py_erfc_certified,
@@ -20,7 +26,9 @@ from ._rgsafemath import (
     py_exact_sum,
     py_exp_certified,
     py_expm1_certified,
+    py_gemm_bf16,
     py_gemm_dot2,
+    py_gemm_f16,
     py_gemv_dot2,
     py_gram_upper_f64_simd,
     py_gram_upper_ozaki_ii,
@@ -37,8 +45,14 @@ from ._rgsafemath import (
     py_ozaki2_gemm,
     py_phi1_certified,
     py_phi2_certified,
+    py_repro_dot,
+    py_repro_sum,
+    py_repro_sum_bf16,
+    py_repro_sum_f16,
     py_sinpi_certified,
     py_sum2,
+    py_sum_bf16,
+    py_sum_f16,
     py_sum_k,
     py_unit_roundoff,
     py_verify_no_fp_contraction,
@@ -209,13 +223,91 @@ def log_sum_exp_certified(xs) -> float:
     return py_log_sum_exp_certified(_as_f64_1d(xs))
 
 
+def repro_sum(xs) -> float:
+    return py_repro_sum(_as_f64_1d(xs))
+
+
+def repro_dot(x, y) -> float:
+    return py_repro_dot(_as_f64_1d(x), _as_f64_1d(y))
+
+
+def sum_f16(arr) -> float:
+    a = np.ascontiguousarray(arr, dtype=np.float16).view(np.uint16).reshape(-1)
+    return py_sum_f16(a)
+
+
+def sum_bf16(bits) -> float:
+    a = np.ascontiguousarray(bits, dtype=np.uint16).reshape(-1)
+    return py_sum_bf16(a)
+
+
+def repro_sum_f16(arr) -> float:
+    a = np.ascontiguousarray(arr, dtype=np.float16).view(np.uint16).reshape(-1)
+    return py_repro_sum_f16(a)
+
+
+def repro_sum_bf16(bits) -> float:
+    a = np.ascontiguousarray(bits, dtype=np.uint16).reshape(-1)
+    return py_repro_sum_bf16(a)
+
+
+def dot_f16(a, b) -> float:
+    xa = np.ascontiguousarray(a, dtype=np.float16).view(np.uint16).reshape(-1)
+    xb = np.ascontiguousarray(b, dtype=np.float16).view(np.uint16).reshape(-1)
+    return py_dot_f16(xa, xb)
+
+
+def dot_bf16(a, b) -> float:
+    xa = np.ascontiguousarray(a, dtype=np.uint16).reshape(-1)
+    xb = np.ascontiguousarray(b, dtype=np.uint16).reshape(-1)
+    return py_dot_bf16(xa, xb)
+
+
+def gemm_f16(a, b) -> np.ndarray:
+    xa = np.ascontiguousarray(a, dtype=np.float16).view(np.uint16)
+    xb = np.ascontiguousarray(b, dtype=np.float16).view(np.uint16)
+    return py_gemm_f16(xa, xb)
+
+
+def gemm_bf16(a, b) -> np.ndarray:
+    xa = np.ascontiguousarray(a, dtype=np.uint16)
+    xb = np.ascontiguousarray(b, dtype=np.uint16)
+    return py_gemm_bf16(xa, xb)
+
+
+def dlpack_sum2(tensor) -> float:
+    """Zero-copy DLPack compensated reduction (NumPy, PyTorch, JAX, SciPy CPU tensors)."""
+    return py_dlpack_sum2(tensor)
+
+
+def dlpack_repro_sum(tensor) -> float:
+    """Zero-copy DLPack bit-exact rank-invariant reduction."""
+    return py_dlpack_repro_sum(tensor)
+
+
+def dlpack_dot2(x, y) -> float:
+    """Zero-copy DLPack compensated dot product."""
+    return py_dlpack_dot2(x, y)
+
+
+def dlpack_repro_dot(x, y) -> float:
+    """Zero-copy DLPack bit-exact rank-invariant dot product."""
+    return py_dlpack_repro_dot(x, y)
+
+
 __all__ = [
     "__version__",
     "atan_certified",
     "cospi_certified",
     "csr_dot2_residual",
+    "dlpack_dot2",
+    "dlpack_repro_dot",
+    "dlpack_repro_sum",
+    "dlpack_sum2",
     "dot2",
     "dot2_dekker",
+    "dot_bf16",
+    "dot_f16",
     "dot_k",
     "erf_certified",
     "erfc_certified",
@@ -225,7 +317,9 @@ __all__ = [
     "exact_sum",
     "exp_certified",
     "expm1_certified",
+    "gemm_bf16",
     "gemm_dot2",
+    "gemm_f16",
     "gemv_dot2",
     "gram_upper_f64_simd",
     "gram_upper_ozaki_ii",
@@ -242,8 +336,14 @@ __all__ = [
     "ozaki2_gemm",
     "phi1_certified",
     "phi2_certified",
+    "repro_dot",
+    "repro_sum",
+    "repro_sum_bf16",
+    "repro_sum_f16",
     "sinpi_certified",
     "sum2",
+    "sum_bf16",
+    "sum_f16",
     "sum_k",
     "unit_roundoff",
     "verify_no_fp_contraction",

@@ -1,0 +1,391 @@
+// MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+//
+// Zero-heap, trivially-copyable 106-bit double-double (`rgsafemath::dd64`) and
+// outward-rounded `rgsafemath::Interval` scalar types with first-class Eigen3
+// `Eigen::NumTraits` integration and zero-copy Eigen matrix/vector adapters.
+//
+// Designed to be dramatically faster than GNU MPFR (`mpfr::mpreal`) inside
+// Eigen GEMM, LU, QR, and Cholesky solves while eliminating dynamic allocation.
+#ifndef RGSAFEMATH_EIGEN_HPP
+#define RGSAFEMATH_EIGEN_HPP
+
+#include "rgsafemath.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <ostream>
+#include <type_traits>
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#define RGSAFEMATH_EIGEN_NO_CONTRACT
+#elif defined(__GNUC__)
+#define RGSAFEMATH_EIGEN_NO_CONTRACT __attribute__((optimize("-ffp-contract=off")))
+#else
+#define RGSAFEMATH_EIGEN_NO_CONTRACT
+#endif
+
+namespace rgsafemath {
+
+/// 106-bit IEEE 754 double-double scalar (`hi + lo`, `|lo| <= 0.5 ulp(hi)`).
+///
+/// Trivially copyable, 16-byte aligned, zero heap allocation — drop-in scalar
+/// for `Eigen::Matrix<rgsafemath::dd64, Dynamic, Dynamic>`.
+struct alignas(16) dd64 {
+    double hi;
+    double lo;
+
+    constexpr dd64() noexcept : hi(0.0), lo(0.0) {}
+    constexpr dd64(double x) noexcept : hi(x), lo(0.0) {}
+    constexpr dd64(double h, double l) noexcept : hi(h), lo(l) {}
+    constexpr dd64(int x) noexcept : hi(static_cast<double>(x)), lo(0.0) {}
+    constexpr dd64(long x) noexcept : hi(static_cast<double>(x)), lo(0.0) {}
+
+    [[nodiscard]] constexpr explicit operator double() const noexcept { return hi + lo; }
+
+    [[nodiscard]] constexpr dd64 operator-() const noexcept { return {-hi, -lo}; }
+    [[nodiscard]] constexpr dd64 operator+() const noexcept { return *this; }
+
+    RGSAFEMATH_EIGEN_NO_CONTRACT static inline EftPair quick_two_sum(double a, double b) noexcept {
+        const double s = a + b;
+        const double e = b - (s - a);
+        return {s, e};
+    }
+
+    RGSAFEMATH_EIGEN_NO_CONTRACT static inline EftPair two_sum(double a, double b) noexcept {
+        const double s = a + b;
+        const double v = s - a;
+        const double e = (a - (s - v)) + (b - v);
+        return {s, e};
+    }
+
+    static inline EftPair two_prod(double a, double b) noexcept {
+        const double p = a * b;
+        const double e = std::fma(a, b, -p);
+        return {p, e};
+    }
+
+    RGSAFEMATH_EIGEN_NO_CONTRACT inline dd64 &operator+=(const dd64 &rhs) noexcept {
+        const auto s = two_sum(hi, rhs.hi);
+        const auto t = two_sum(lo, rhs.lo);
+        const auto c = quick_two_sum(s.hi, s.lo + t.hi);
+        const auto r = quick_two_sum(c.hi, c.lo + t.lo);
+        hi = r.hi;
+        lo = r.lo;
+        return *this;
+    }
+
+    RGSAFEMATH_EIGEN_NO_CONTRACT inline dd64 &operator-=(const dd64 &rhs) noexcept {
+        return (*this) += (-rhs);
+    }
+
+    RGSAFEMATH_EIGEN_NO_CONTRACT inline dd64 &operator*=(const dd64 &rhs) noexcept {
+        const auto p = two_prod(hi, rhs.hi);
+        const double c = std::fma(hi, rhs.lo, std::fma(lo, rhs.hi, p.lo));
+        const auto r = quick_two_sum(p.hi, c);
+        hi = r.hi;
+        lo = r.lo;
+        return *this;
+    }
+
+    RGSAFEMATH_EIGEN_NO_CONTRACT inline dd64 &operator/=(const dd64 &rhs) noexcept {
+        const double q1 = hi / rhs.hi;
+        const dd64 r1 = (*this) - rhs * dd64(q1);
+        const double q2 = r1.hi / rhs.hi;
+        const dd64 r2 = r1 - rhs * dd64(q2);
+        const double q3 = r2.hi / rhs.hi;
+        const auto s = quick_two_sum(q1, q2);
+        const auto res = two_sum(s.hi, s.lo + q3);
+        hi = res.hi;
+        lo = res.lo;
+        return *this;
+    }
+
+    RGSAFEMATH_EIGEN_NO_CONTRACT friend inline dd64 operator+(dd64 a, const dd64 &b) noexcept {
+        a += b;
+        return a;
+    }
+    RGSAFEMATH_EIGEN_NO_CONTRACT friend inline dd64 operator-(dd64 a, const dd64 &b) noexcept {
+        a -= b;
+        return a;
+    }
+    RGSAFEMATH_EIGEN_NO_CONTRACT friend inline dd64 operator*(dd64 a, const dd64 &b) noexcept {
+        a *= b;
+        return a;
+    }
+    RGSAFEMATH_EIGEN_NO_CONTRACT friend inline dd64 operator/(dd64 a, const dd64 &b) noexcept {
+        a /= b;
+        return a;
+    }
+
+    friend constexpr bool operator==(const dd64 &a, const dd64 &b) noexcept {
+        return a.hi == b.hi && a.lo == b.lo;
+    }
+    friend constexpr bool operator!=(const dd64 &a, const dd64 &b) noexcept {
+        return !(a == b);
+    }
+    friend constexpr bool operator<(const dd64 &a, const dd64 &b) noexcept {
+        return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo);
+    }
+    friend constexpr bool operator<=(const dd64 &a, const dd64 &b) noexcept {
+        return !(b < a);
+    }
+    friend constexpr bool operator>(const dd64 &a, const dd64 &b) noexcept {
+        return b < a;
+    }
+    friend constexpr bool operator>=(const dd64 &a, const dd64 &b) noexcept {
+        return !(a < b);
+    }
+
+    friend inline std::ostream &operator<<(std::ostream &os, const dd64 &v) {
+        return os << (v.hi + v.lo);
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<dd64>, "dd64 must be trivially copyable");
+static_assert(sizeof(dd64) == 16, "dd64 must occupy 16 bytes");
+
+// ADL math functions required by Eigen3 solvers (LLT, QR, SVD, LU, Jacobi)
+inline dd64 abs(const dd64 &x) noexcept { return x.hi < 0.0 ? -x : x; }
+inline dd64 fabs(const dd64 &x) noexcept { return abs(x); }
+inline bool isfinite(const dd64 &x) noexcept { return std::isfinite(x.hi) && std::isfinite(x.lo); }
+inline bool isinf(const dd64 &x) noexcept { return std::isinf(x.hi); }
+inline bool isnan(const dd64 &x) noexcept { return std::isnan(x.hi) || std::isnan(x.lo); }
+
+RGSAFEMATH_EIGEN_NO_CONTRACT inline dd64 sqrt(const dd64 &x) noexcept {
+    if (x.hi <= 0.0) {
+        return x.hi == 0.0 ? dd64(0.0) : dd64(std::numeric_limits<double>::quiet_NaN());
+    }
+    const double s0 = std::sqrt(x.hi);
+    // One Newton-Heron refinement step doubles 53 bits -> full 106 bits!
+    const dd64 s(s0);
+    const dd64 rem = x - s * s;
+    const double corr = (rem.hi + rem.lo) / (2.0 * s0);
+    const auto r = dd64::quick_two_sum(s0, corr);
+    return {r.hi, r.lo};
+}
+
+/// Outward-rounded directed interval `[lo, hi]` using IEEE 754 `std::nextafter`
+/// (never mutates CPU rounding-mode registers — safe in multi-threaded Eigen/OpenMP).
+struct alignas(16) Interval {
+    double lo;
+    double hi;
+
+    constexpr Interval() noexcept : lo(0.0), hi(0.0) {}
+    constexpr Interval(double x) noexcept : lo(x), hi(x) {}
+    constexpr Interval(double l, double h) noexcept : lo(l), hi(h) {}
+    constexpr Interval(int x) noexcept : lo(static_cast<double>(x)), hi(static_cast<double>(x)) {}
+
+    [[nodiscard]] constexpr double width() const noexcept { return hi - lo; }
+    [[nodiscard]] constexpr double mid() const noexcept { return 0.5 * (lo + hi); }
+    [[nodiscard]] constexpr bool contains(double x) const noexcept { return lo <= x && x <= hi; }
+
+    static inline double down(double x) noexcept {
+        return std::nextafter(x, -std::numeric_limits<double>::infinity());
+    }
+    static inline double up(double x) noexcept {
+        return std::nextafter(x, std::numeric_limits<double>::infinity());
+    }
+
+    constexpr Interval operator-() const noexcept { return {-hi, -lo}; }
+    constexpr Interval operator+() const noexcept { return *this; }
+
+    friend inline Interval operator+(const Interval &a, const Interval &b) noexcept {
+        return {down(a.lo + b.lo), up(a.hi + b.hi)};
+    }
+    friend inline Interval operator-(const Interval &a, const Interval &b) noexcept {
+        return {down(a.lo - b.hi), up(a.hi - b.lo)};
+    }
+    friend inline Interval operator*(const Interval &a, const Interval &b) noexcept {
+        const double p1 = a.lo * b.lo;
+        const double p2 = a.lo * b.hi;
+        const double p3 = a.hi * b.lo;
+        const double p4 = a.hi * b.hi;
+        return {down(std::min({p1, p2, p3, p4})), up(std::max({p1, p2, p3, p4}))};
+    }
+    friend inline Interval operator/(const Interval &a, const Interval &b) noexcept {
+        if (b.lo <= 0.0 && b.hi >= 0.0) {
+            return {-std::numeric_limits<double>::infinity(),
+                    std::numeric_limits<double>::infinity()};
+        }
+        const double q1 = a.lo / b.lo;
+        const double q2 = a.lo / b.hi;
+        const double q3 = a.hi / b.lo;
+        const double q4 = a.hi / b.hi;
+        return {down(std::min({q1, q2, q3, q4})), up(std::max({q1, q2, q3, q4}))};
+    }
+
+    Interval &operator+=(const Interval &b) noexcept { return (*this = *this + b); }
+    Interval &operator-=(const Interval &b) noexcept { return (*this = *this - b); }
+    Interval &operator*=(const Interval &b) noexcept { return (*this = *this * b); }
+    Interval &operator/=(const Interval &b) noexcept { return (*this = *this / b); }
+
+    friend constexpr bool operator==(const Interval &a, const Interval &b) noexcept {
+        return a.lo == b.lo && a.hi == b.hi;
+    }
+    friend constexpr bool operator!=(const Interval &a, const Interval &b) noexcept {
+        return !(a == b);
+    }
+    friend constexpr bool operator<(const Interval &a, const Interval &b) noexcept {
+        return a.mid() < b.mid();
+    }
+    friend constexpr bool operator<=(const Interval &a, const Interval &b) noexcept {
+        return a.mid() <= b.mid();
+    }
+    friend constexpr bool operator>(const Interval &a, const Interval &b) noexcept {
+        return a.mid() > b.mid();
+    }
+    friend constexpr bool operator>=(const Interval &a, const Interval &b) noexcept {
+        return a.mid() >= b.mid();
+    }
+};
+
+inline Interval abs(const Interval &x) noexcept {
+    if (x.lo >= 0.0) return x;
+    if (x.hi <= 0.0) return {-x.hi, -x.lo};
+    return {0.0, std::max(-x.lo, x.hi)};
+}
+inline Interval sqrt(const Interval &x) noexcept {
+    return {Interval::down(std::sqrt(std::max(0.0, x.lo))),
+            Interval::up(std::sqrt(std::max(0.0, x.hi)))};
+}
+
+} // namespace rgsafemath
+
+namespace std {
+template <>
+struct numeric_limits<rgsafemath::dd64> : numeric_limits<double> {
+    static constexpr int digits = 106;
+    static constexpr int digits10 = 31;
+    static constexpr rgsafemath::dd64 epsilon() noexcept {
+        return rgsafemath::dd64(4.9303806576313238e-32); // 2^{-104}
+    }
+    static constexpr rgsafemath::dd64 min() noexcept {
+        return rgsafemath::dd64(numeric_limits<double>::min());
+    }
+    static constexpr rgsafemath::dd64 max() noexcept {
+        return rgsafemath::dd64(numeric_limits<double>::max());
+    }
+    static constexpr rgsafemath::dd64 lowest() noexcept {
+        return rgsafemath::dd64(numeric_limits<double>::lowest());
+    }
+};
+} // namespace std
+
+// First-class Eigen3 NumTraits & zero-copy matrix adapters (activated automatically
+// whenever <Eigen/Core> is included before this header).
+#if defined(EIGEN_WORLD_VERSION)
+namespace Eigen {
+
+template <>
+struct NumTraits<rgsafemath::dd64> : GenericNumTraits<rgsafemath::dd64> {
+    using Real = rgsafemath::dd64;
+    using NonInteger = rgsafemath::dd64;
+    using Nested = rgsafemath::dd64;
+    using Literal = double;
+
+    enum {
+        IsComplex = 0,
+        IsInteger = 0,
+        IsSigned = 1,
+        RequireInitialization = 0,
+        ReadCost = 2,
+        AddCost = 14,
+        MulCost = 10
+    };
+
+    static inline Real epsilon() noexcept { return rgsafemath::dd64(4.9303806576313238e-32); }
+    static inline Real dummy_precision() noexcept { return rgsafemath::dd64(1e-28); }
+    static inline Real highest() noexcept { return rgsafemath::dd64(std::numeric_limits<double>::max()); }
+    static inline Real lowest() noexcept { return rgsafemath::dd64(std::numeric_limits<double>::lowest()); }
+    static inline int digits10() noexcept { return 31; }
+};
+
+template <typename BinaryOp>
+struct ScalarBinaryOpTraits<rgsafemath::dd64, double, BinaryOp> {
+    using ReturnType = rgsafemath::dd64;
+};
+template <typename BinaryOp>
+struct ScalarBinaryOpTraits<double, rgsafemath::dd64, BinaryOp> {
+    using ReturnType = rgsafemath::dd64;
+};
+
+template <>
+struct NumTraits<rgsafemath::Interval> : GenericNumTraits<rgsafemath::Interval> {
+    using Real = rgsafemath::Interval;
+    using NonInteger = rgsafemath::Interval;
+    using Nested = rgsafemath::Interval;
+    using Literal = double;
+
+    enum {
+        IsComplex = 0,
+        IsInteger = 0,
+        IsSigned = 1,
+        RequireInitialization = 0,
+        ReadCost = 2,
+        AddCost = 6,
+        MulCost = 12
+    };
+};
+
+} // namespace Eigen
+
+namespace rgsafemath::eigen {
+
+/// Zero-copy AVX-512F/AVX2/NEON 106-bit `sum2` on any contiguous Eigen vector/matrix.
+template <typename Derived>
+inline double sum2(const Eigen::PlainObjectBase<Derived> &v) noexcept {
+    static_assert(std::is_same_v<typename Derived::Scalar, double>);
+    return rgsafemath_sum2(v.data(), static_cast<std::size_t>(v.size()));
+}
+
+/// Zero-copy bit-exact, rank-invariant `repro_sum` on any contiguous Eigen vector/matrix.
+template <typename Derived>
+inline double repro_sum(const Eigen::PlainObjectBase<Derived> &v) noexcept {
+    static_assert(std::is_same_v<typename Derived::Scalar, double>);
+    return rgsafemath_repro_sum(v.data(), static_cast<std::size_t>(v.size()));
+}
+
+/// Zero-copy AVX-512F/AVX2/NEON 106-bit `dot2` on two contiguous Eigen vectors.
+template <typename D1, typename D2>
+inline double dot2(const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObjectBase<D2> &y) {
+    static_assert(std::is_same_v<typename D1::Scalar, double>);
+    static_assert(std::is_same_v<typename D2::Scalar, double>);
+    if (x.size() != y.size()) {
+        throw std::invalid_argument("rgsafemath::eigen::dot2 size mismatch");
+    }
+    return rgsafemath_dot2(x.data(), y.data(), static_cast<std::size_t>(x.size()));
+}
+
+/// Zero-copy Ozaki Scheme II certified GEMM returning `(value, abs_bound)` Eigen row-major matrices.
+using RowMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+
+inline std::pair<RowMatrixXd, RowMatrixXd> ozaki2_gemm(
+    const RowMatrixXd &a, const RowMatrixXd &b) {
+    if (a.cols() != b.rows()) {
+        throw std::invalid_argument("rgsafemath::eigen::ozaki2_gemm inner dimension mismatch");
+    }
+    RowMatrixXd val(a.rows(), b.cols());
+    RowMatrixXd bnd(a.rows(), b.cols());
+    const int32_t rc = rgsafemath_ozaki2_gemm(
+        a.data(),
+        b.data(),
+        static_cast<std::size_t>(a.rows()),
+        static_cast<std::size_t>(a.cols()),
+        static_cast<std::size_t>(b.cols()),
+        val.data(),
+        bnd.data());
+    if (rc != RGSAFEMATH_OK) {
+        throw std::runtime_error("rgsafemath_ozaki2_gemm failed");
+    }
+    return {std::move(val), std::move(bnd)};
+}
+
+} // namespace rgsafemath::eigen
+#endif // EIGEN_WORLD_VERSION
+
+#undef RGSAFEMATH_EIGEN_NO_CONTRACT
+
+#endif // RGSAFEMATH_EIGEN_HPP

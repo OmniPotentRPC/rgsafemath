@@ -84,3 +84,28 @@ def test_special_functions_v020():
     assert sm.cospi_certified(2.5) == 0.0
     assert abs(sm.log_add_exp_certified(1000.0, 1000.0) - (1000.0 + math.log(2.0))) < 1e-12
     assert abs(sm.log_sum_exp_certified([1000.0, 1000.0]) - (1000.0 + math.log(2.0))) < 1e-12
+
+
+def test_repro_half_and_dlpack_v030():
+    # Rank / permutation invariance under catastrophic cancellation
+    base = np.array([1e16, 1.0, 1e-16, -1e16, 2.0, -1e-16, 0.5], dtype=np.float64)
+    rng = np.random.default_rng(12345)
+    ref = sm.repro_sum(base)
+    assert ref == 3.5
+    for _ in range(16):
+        perm = rng.permutation(base)
+        assert sm.repro_sum(perm) == ref
+
+    # Overflow-free f16 and bf16 reductions
+    big_f16 = np.full(100, np.float16(65504.0), dtype=np.float16)
+    assert sm.sum_f16(big_f16) == 6550400.0
+    assert sm.repro_sum_f16(big_f16) == 6550400.0
+
+    # Zero-copy DLPack (NumPy implements __dlpack__)
+    assert sm.dlpack_sum2(base) == 3.5
+    assert sm.dlpack_repro_sum(base) == 3.5
+    assert sm.dlpack_sum2(big_f16) == 6550400.0
+    x = np.array([1e16, 1.0, -1e16, 2.0], dtype=np.float64)
+    y = np.array([1.0, 3.0, 1.0, 2.0], dtype=np.float64)
+    assert sm.dlpack_dot2(x, y) == 7.0
+    assert sm.dlpack_repro_dot(x, y) == 7.0

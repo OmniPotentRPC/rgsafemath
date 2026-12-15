@@ -122,6 +122,41 @@ double rgsafemath_cospi_certified(double x);
 double rgsafemath_log_add_exp_certified(double a, double b);
 double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
 
+/* Rank-invariant bit-exact reproducible superaccumulator (v0.3.0, 560 bytes, MPI-safe POD) */
+#define RGSAFEMATH_REPRO_LIMBS 67
+
+typedef struct rgsafemath_repro_acc {
+    int64_t bins[RGSAFEMATH_REPRO_LIMBS];
+    uint32_t pending;
+    uint32_t flags;
+    uint64_t nan_bits;
+} rgsafemath_repro_acc_t;
+
+rgsafemath_repro_acc_t rgsafemath_repro_acc_init(void);
+void rgsafemath_repro_acc_add(rgsafemath_repro_acc_t *acc, double x);
+void rgsafemath_repro_acc_add_slice(rgsafemath_repro_acc_t *acc, const double *xs, size_t n);
+void rgsafemath_repro_acc_add_prod(rgsafemath_repro_acc_t *acc, double a, double b);
+void rgsafemath_repro_acc_merge(rgsafemath_repro_acc_t *dst, const rgsafemath_repro_acc_t *other);
+double rgsafemath_repro_acc_finalize(const rgsafemath_repro_acc_t *acc);
+double rgsafemath_repro_sum(const double *xs, size_t n);
+double rgsafemath_repro_dot(const double *x, const double *y, size_t n);
+
+/* IEEE 754 binary16 (f16) and bfloat16 (bf16) certified & rank-invariant kernels */
+double rgsafemath_f16_to_f64(uint16_t bits);
+uint16_t rgsafemath_f64_to_f16(double x);
+double rgsafemath_bf16_to_f64(uint16_t bits);
+uint16_t rgsafemath_f64_to_bf16(double x);
+double rgsafemath_sum_f16(const uint16_t *bits, size_t n);
+double rgsafemath_sum_bf16(const uint16_t *bits, size_t n);
+double rgsafemath_repro_sum_f16(const uint16_t *bits, size_t n);
+double rgsafemath_repro_sum_bf16(const uint16_t *bits, size_t n);
+double rgsafemath_dot_f16(const uint16_t *a, const uint16_t *b, size_t n);
+double rgsafemath_dot_bf16(const uint16_t *a, const uint16_t *b, size_t n);
+int32_t rgsafemath_gemm_f16(
+    const uint16_t *a, const uint16_t *b, size_t m, size_t k, size_t n, double *out);
+int32_t rgsafemath_gemm_bf16(
+    const uint16_t *a, const uint16_t *b, size_t m, size_t k, size_t n, double *out);
+
 #ifdef __cplusplus
 }
 #endif

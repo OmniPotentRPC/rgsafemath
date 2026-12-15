@@ -1,7 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  version: '0.2.0',
+  version: '0.3.0',
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [
@@ -49,6 +49,8 @@ install_headers(
   'include/rgsafemath.h',
   'include/rgsafemath_version.h',
   'include/rgsafemath.hpp',
+  'include/rgsafemath_dlpack.h',
+  'include/rgsafemath_eigen.hpp',
 )
 
 if get_option('build_tests')

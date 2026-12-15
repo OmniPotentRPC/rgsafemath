@@ -130,6 +130,47 @@ inline double log_sum_exp_certified(const double *xs, std::size_t n) noexcept {
     return rgsafemath_log_sum_exp_certified(xs, n);
 }
 
+/// Rank-invariant, bit-exact reproducible superaccumulator (MPI / OpenMP safe).
+class ReproAcc {
+public:
+    ReproAcc() noexcept : raw_(rgsafemath_repro_acc_init()) {}
+    inline void add(double x) noexcept { rgsafemath_repro_acc_add(&raw_, x); }
+    inline void add_slice(const double *xs, std::size_t n) noexcept {
+        rgsafemath_repro_acc_add_slice(&raw_, xs, n);
+    }
+    inline void add_prod(double a, double b) noexcept { rgsafemath_repro_acc_add_prod(&raw_, a, b); }
+    inline void merge(const ReproAcc &other) noexcept {
+        rgsafemath_repro_acc_merge(&raw_, &other.raw_);
+    }
+    [[nodiscard]] inline double finalize() const noexcept {
+        return rgsafemath_repro_acc_finalize(&raw_);
+    }
+    [[nodiscard]] rgsafemath_repro_acc_t &raw() noexcept { return raw_; }
+    [[nodiscard]] const rgsafemath_repro_acc_t &raw() const noexcept { return raw_; }
+
+private:
+    rgsafemath_repro_acc_t raw_;
+};
+
+inline double repro_sum(const double *xs, std::size_t n) noexcept {
+    return rgsafemath_repro_sum(xs, n);
+}
+inline double repro_dot(const double *x, const double *y, std::size_t n) noexcept {
+    return rgsafemath_repro_dot(x, y, n);
+}
+inline double sum_f16(const std::uint16_t *bits, std::size_t n) noexcept {
+    return rgsafemath_sum_f16(bits, n);
+}
+inline double sum_bf16(const std::uint16_t *bits, std::size_t n) noexcept {
+    return rgsafemath_sum_bf16(bits, n);
+}
+inline double repro_sum_f16(const std::uint16_t *bits, std::size_t n) noexcept {
+    return rgsafemath_repro_sum_f16(bits, n);
+}
+inline double repro_sum_bf16(const std::uint16_t *bits, std::size_t n) noexcept {
+    return rgsafemath_repro_sum_bf16(bits, n);
+}
+
 struct OzakiDotResult {
     double value;
     double abs_bound;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(rgsafemath VERSION 0.2.0 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.3.0 LANGUAGES C CXX)
 
 option(RGSAFEMATH_BUILD_TESTS "Build C/C++ tests" ON)
 option(RGSAFEMATH_BUILD_FORTRAN "Build Fortran 2008 bindings" ON)
@@ -88,6 +88,8 @@ install(FILES
   include/rgsafemath.h
   include/rgsafemath_version.h
   include/rgsafemath.hpp
+  include/rgsafemath_dlpack.h
+  include/rgsafemath_eigen.hpp
   DESTINATION include
 )
 install(FILES "${RGSAFEMATH_STATIC_LIB}" DESTINATION lib)

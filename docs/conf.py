@@ -8,8 +8,8 @@ from pathlib import Path
 project = "rgsafemath"
 copyright = "2026, Rohit Goswami"
 author = "Rohit Goswami"
-version = "0.2.0"
-release = "0.2.0"
+version = "0.3.0"
+release = "0.3.0"
 
 extensions = [
     "sphinxcontrib.bibtex",

@@ -1,8 +1,12 @@
 // MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 #include "rgsafemath.hpp"
+#include "rgsafemath_dlpack.h"
+#include "rgsafemath_eigen.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
@@ -52,6 +56,34 @@ int main() {
     CHECK(std::fabs(rgsafemath::phi2_certified(1e-12) - (0.5 + 1e-12 / 6.0)) < 1e-15);
     CHECK(rgsafemath::sinpi_certified(5.0) == 0.0);
     CHECK(rgsafemath::cospi_certified(2.5) == 0.0);
+
+    // v0.3.0: Rank-invariant ReproAcc (bit-identical regardless of chunking/order)
+    rgsafemath::ReproAcc ra, rb;
+    ra.add(1.0e16);
+    ra.add(1.0);
+    rb.add(2.0);
+    rb.add(-1.0e16);
+    ra.merge(rb);
+    CHECK(ra.finalize() == 3.0);
+    CHECK(rgsafemath::repro_sum(xs.data(), xs.size()) == 3.0);
+
+    // v0.3.0: 106-bit dd64 scalar + Interval under -O3 -ffp-contract=fast
+    const rgsafemath::dd64 d1(1.0e16), d2(1.0), d3(-1.0e16);
+    CHECK(static_cast<double>((d1 + d2) + d3) == 1.0);
+    const rgsafemath::dd64 s2 = rgsafemath::sqrt(rgsafemath::dd64(2.0));
+    CHECK(std::fabs(static_cast<double>(s2 * s2 - rgsafemath::dd64(2.0))) < 1e-30);
+    const rgsafemath::Interval iv = rgsafemath::Interval(1.0) / rgsafemath::Interval(3.0);
+    CHECK(iv.lo < 1.0 / 3.0 && iv.hi > 1.0 / 3.0);
+
+    // v0.3.0: f16/bf16 & zero-copy DLPack DLTensor dispatch
+    std::vector<uint16_t> f16_max(100, rgsafemath_f64_to_f16(65504.0));
+    CHECK(rgsafemath::sum_f16(f16_max.data(), f16_max.size()) == 6550400.0);
+    int64_t shape[1] = {static_cast<int64_t>(f16_max.size())};
+    int64_t strides[1] = {1};
+    DLTensor dl{f16_max.data(), {kDLCPU, 0}, 1, {kDLFloat, 16, 1}, shape, strides, 0};
+    double dl_out = 0.0;
+    CHECK(rgsafemath_dlpack_repro_sum(&dl, &dl_out) == RGSAFEMATH_OK);
+    CHECK(dl_out == 6550400.0);
 
     std::cout << "C++20 API tests PASSED\n";
     return EXIT_SUCCESS;

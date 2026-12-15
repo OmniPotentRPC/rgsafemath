@@ -13,16 +13,23 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
-#[cfg(not(feature = "std"))]
 extern crate alloc;
 
 pub mod cert;
 pub mod eft;
 pub mod elem;
+pub mod half;
 pub mod ozaki;
+pub mod repro;
 pub mod special;
 
 pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
+pub use half::{
+    bf16_to_f64, dot_bf16_certified, dot_f16_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
+    gemm_bf16_certified, gemm_f16_certified, repro_sum_bf16, repro_sum_f16, sum_bf16_certified,
+    sum_f16_certified,
+};
+pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
 pub use eft::{
     Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq,
     exact_fma_ro, fast_two_sum, gemm_dot2, gemv_dot2, sum_k, sum_plain, sum2, sum2_seq, two_prod,

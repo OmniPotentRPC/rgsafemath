@@ -3,7 +3,7 @@ program test_rgsafemath
   use rgsafemath
   implicit none
 
-  real(wp) :: xs(4), ys(4), val, bnd, r
+  real(wp) :: xs(4), ys(4), val, bnd, r, p1, p2, sp, cp
   type(rgsafemath_sum2_t) :: acc
   integer :: ierr
 
@@ -67,11 +67,15 @@ program test_rgsafemath
     error stop "lambert_w0_certified failed"
   end if
 
-  if (abs(phi1_certified(0.0_wp) - 1.0_wp) > 0.0_wp .or. abs(phi2_certified(0.0_wp) - 0.5_wp) > 0.0_wp) then
+  p1 = phi1_certified(0.0_wp)
+  p2 = phi2_certified(0.0_wp)
+  if (abs(p1 - 1.0_wp) > 0.0_wp .or. abs(p2 - 0.5_wp) > 0.0_wp) then
     error stop "phi1/phi2 failed"
   end if
 
-  if (sinpi_certified(3.0_wp) /= 0.0_wp .or. cospi_certified(2.5_wp) /= 0.0_wp) then
+  sp = sinpi_certified(3.0_wp)
+  cp = cospi_certified(2.5_wp)
+  if (abs(sp) > 0.0_wp .or. abs(cp) > 0.0_wp) then
     error stop "sinpi/cospi exact zero failed"
   end if
 

@@ -10,7 +10,11 @@
 // Compile on AMD (ROCm 7.x, MI210 gfx90a):
 //   hipcc -O3 -std=c++17 --offload-arch=gfx90a -ffp-contract=off rgsafemath_ozaki2_gpu.cu -lhipblas -o rgsafemath_ozaki2_hip
 
-#ifdef __HIP_PLATFORM_AMD__
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
+#define RGSM_HIP 1
+#endif
+
+#ifdef RGSM_HIP
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #define GPU_CHECK(call) do { hipError_t e = (call); if (e != hipSuccess) { \
@@ -81,7 +85,7 @@ struct DD {
 };
 
 __device__ __forceinline__ double d_add_rn(double a, double b) {
-#ifdef __HIP_PLATFORM_AMD__
+#ifdef RGSM_HIP
   return a + b;
 #else
   return __dadd_rn(a, b);
@@ -89,7 +93,7 @@ __device__ __forceinline__ double d_add_rn(double a, double b) {
 }
 
 __device__ __forceinline__ double d_sub_rn(double a, double b) {
-#ifdef __HIP_PLATFORM_AMD__
+#ifdef RGSM_HIP
   return a - b;
 #else
   return __dsub_rn(a, b);
@@ -97,7 +101,7 @@ __device__ __forceinline__ double d_sub_rn(double a, double b) {
 }
 
 __device__ __forceinline__ double d_mul_rn(double a, double b) {
-#ifdef __HIP_PLATFORM_AMD__
+#ifdef RGSM_HIP
   return a * b;
 #else
   return __dmul_rn(a, b);
@@ -105,7 +109,7 @@ __device__ __forceinline__ double d_mul_rn(double a, double b) {
 }
 
 __device__ __forceinline__ double d_fma_rn(double a, double b, double c) {
-#ifdef __HIP_PLATFORM_AMD__
+#ifdef RGSM_HIP
   return fma(a, b, c);
 #else
   return __fma_rn(a, b, c);
@@ -633,7 +637,7 @@ static void run_ozaki2_gemm(blasHandle_t handle, const double *dA, const double 
     // BTr is N x K row-major == K x N col-major; OP_T gives N x K col-major!
     // Ar  is M x K row-major == K x M col-major; OP_N gives K x M col-major!
     // Product is N x M col-major == M x N row-major! Both K-contiguous -> FULL IMMA PEAK!
-#ifdef __HIP_PLATFORM_AMD__
+#ifdef RGSM_HIP
     BLAS_CHECK(hipblasGemmEx(handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
                              N, M, K, &alpha_i,
                              BTr, HIP_R_8I, K,
@@ -656,7 +660,7 @@ static void run_ozaki2_gemm(blasHandle_t handle, const double *dA, const double 
 static void run_native_dgemm(blasHandle_t handle, const double *dA, const double *dB,
                              double *dC, int M, int N, int K) {
   double one = 1.0, zero = 0.0;
-#ifdef __HIP_PLATFORM_AMD__
+#ifdef RGSM_HIP
   BLAS_CHECK(hipblasDgemm(handle, HIPBLAS_OP_N, HIPBLAS_OP_N,
                           N, M, K, &one, dB, N, dA, K, &zero, dC, N));
 #else
@@ -902,7 +906,8 @@ int main(int argc, char **argv) {
 
   // Run 25 iterations of bit-exact ReproAcc Conjugate Gradient
   GPU_CHECK(gpuEventRecord(ev0));
-  double rr = gpu_repro_dot(d_r, d_r, n_dof, d_blocks, h_blocks);
+  double init_rr = gpu_repro_dot(d_r, d_r, n_dof, d_blocks, h_blocks);
+  double rr = init_rr;
   for (int it = 0; it < 25; ++it) {
     spmv_3d_laplacian<<<(n_dof + 255) / 256, 256>>>(d_p, d_Ap, nx, ny, nz);
     double pAp = gpu_repro_dot(d_p, d_Ap, n_dof, d_blocks, h_blocks);
@@ -954,8 +959,8 @@ int main(int argc, char **argv) {
               (hex_gpu_sum == hex_cpu_sum) ? "true" : "false");
   std::printf("  },\n");
   std::printf("  \"repro_cg_3d\": {\n");
-  std::printf("    \"dof\": %d, \"iters\": 25, \"ms\": %.3f, \"final_rr\": %.17g, \"final_rr_hex\": \"0x%016llx\"\n",
-              n_dof, pcg_ms, rr, static_cast<unsigned long long>(pcg_rr_hex));
+  std::printf("    \"dof\": %d, \"iters\": 25, \"ms\": %.3f, \"init_rr\": %.17g, \"final_rr\": %.17g, \"rel_res\": %.6e, \"final_rr_hex\": \"0x%016llx\"\n",
+              n_dof, pcg_ms, init_rr, rr, std::sqrt(rr / init_rr), static_cast<unsigned long long>(pcg_rr_hex));
   std::printf("  },\n");
   std::printf("  \"gpu_erfcx_mobius\": {\n");
   std::printf("    \"n\": %zu, \"ms\": %.4f, \"gelem_s\": %.3f, \"mid_x\": %.6f, \"mid_val\": %.17g, \"mid_hex\": \"0x%016llx\"\n",

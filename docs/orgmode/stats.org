@@ -4,7 +4,8 @@
 
 Public, aggregate adoption and distribution metrics for ~rgsafemath~ are
 refreshed automatically each week from public registry and scholarly APIs.
-Machine-readable snapshot (including longitudinal history): [[https://rgsafemath.rgoswami.me/_static/stats.json][stats.json]].
+Machine-readable snapshot (including longitudinal history):
+[[https://rgsafemath.rgoswami.me/_static/stats.json][stats.json]].
 
 #+begin_export rst
 .. note::
@@ -48,7 +49,8 @@ Machine-readable snapshot (including longitudinal history): [[https://rgsafemath
 
 Documentation pages on =rgsafemath.rgoswami.me= use cookieless,
 privacy-respecting [[https://antics.turtletech.us/][Antics]] analytics.
-View the live read-only public dashboard: [[https://antics.turtletech.us][Antics public dashboard]].
+View the live read-only public dashboard:
+[[https://antics.turtletech.us][Antics public dashboard]].
 
 * Updating These Statistics
 

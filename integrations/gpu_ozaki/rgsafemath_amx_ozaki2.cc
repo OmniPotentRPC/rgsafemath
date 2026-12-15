@@ -308,8 +308,8 @@ int main() {
               c_hat = c_raw - static_cast<int32_t>(q) * m;
               if (c_hat > hm) c_hat -= m;
               if (c_hat > hm) c_hat -= m;
-              if (c_hat <= -hm) c_hat += m;
-              if (c_hat <= -hm) c_hat += m;
+              if (c_hat < -hm) c_hat += m;
+              if (c_hat < -hm) c_hat += m;
             }
             int32_t mag = (c_hat < 0) ? -c_hat : c_hat;
             unsigned __int128 prod_lo = static_cast<unsigned __int128>(omega_lo[r]) * mag;

@@ -41,10 +41,10 @@
 #ifdef RGSM_HIP
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
-#define GPU_CHECK(call) do { hipError_t e = (call); if (e != hipSuccess) { \
-  fprintf(stderr, "HIP error %d (%s) at %s:%d\n", (int)e, hipGetErrorString(e), __FILE__, __LINE__); exit(1); } } while (0)
-#define BLAS_CHECK(call) do { hipblasStatus_t s = (call); if (s != HIPBLAS_STATUS_SUCCESS) { \
-  fprintf(stderr, "hipBLAS error %d at %s:%d\n", (int)s, __FILE__, __LINE__); exit(1); } } while (0)
+#define GPU_CHECK(call) do { hipError_t _e = (call); if (_e != hipSuccess) { \
+  fprintf(stderr, "HIP error %d (%s) at %s:%d\n", (int)_e, hipGetErrorString(_e), __FILE__, __LINE__); exit(1); } } while (0)
+#define BLAS_CHECK(call) do { hipblasStatus_t _st = (call); if (_st != HIPBLAS_STATUS_SUCCESS) { \
+  fprintf(stderr, "hipBLAS error %d at %s:%d\n", (int)_st, __FILE__, __LINE__); exit(1); } } while (0)
 using gpuEvent_t = hipEvent_t;
 using blasHandle_t = hipblasHandle_t;
 using gpuDeviceProp = hipDeviceProp_t;
@@ -67,10 +67,10 @@ using gpuDeviceProp = hipDeviceProp_t;
 #else
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
-#define GPU_CHECK(call) do { cudaError_t e = (call); if (e != cudaSuccess) { \
-  fprintf(stderr, "CUDA error %d (%s) at %s:%d\n", (int)e, cudaGetErrorString(e), __FILE__, __LINE__); exit(1); } } while (0)
-#define BLAS_CHECK(call) do { cublasStatus_t s = (call); if (s != CUBLAS_STATUS_SUCCESS) { \
-  fprintf(stderr, "cuBLAS error %d at %s:%d\n", (int)s, __FILE__, __LINE__); exit(1); } } while (0)
+#define GPU_CHECK(call) do { cudaError_t _e = (call); if (_e != cudaSuccess) { \
+  fprintf(stderr, "CUDA error %d (%s) at %s:%d\n", (int)_e, cudaGetErrorString(_e), __FILE__, __LINE__); exit(1); } } while (0)
+#define BLAS_CHECK(call) do { cublasStatus_t _st = (call); if (_st != CUBLAS_STATUS_SUCCESS) { \
+  fprintf(stderr, "cuBLAS error %d at %s:%d\n", (int)_st, __FILE__, __LINE__); exit(1); } } while (0)
 using gpuEvent_t = cudaEvent_t;
 using blasHandle_t = cublasHandle_t;
 using gpuDeviceProp = cudaDeviceProp;
@@ -276,8 +276,8 @@ __device__ __forceinline__ int32_t dev_i32_centered_mod(int32_t x, int32_t m, in
   int32_t r = x - static_cast<int32_t>(q) * m;
   if (r > half_m) r -= m;
   if (r > half_m) r -= m;
-  if (r <= -half_m) r += m;
-  if (r <= -half_m) r += m;
+  if (r < -half_m) r += m;
+  if (r < -half_m) r += m;
   // For even m=256: valid signed int8 range is [-128, 127]; for odd m: [-(m-1)/2, (m-1)/2]
   if (m == 256 && r == 128) r = -128;
   return r;
@@ -748,7 +748,7 @@ int main(int argc, char **argv) {
   // ---- EXPERIMENT 1: Theorem 1 (Q16.112 Fixed-Point CRT + Strided-Batched IMMA) ----
   // Respect 12 GB GPUs (RTX 5070): run N=8192 only when mem_gb >= 16.0 (or s<=14 on 12 GB)!
   std::vector<int> sizes = {1024, 2048, 4096};
-  if (mem_gb >= 14.0) sizes.push_back(8192);
+  if (mem_gb >= 10.5) sizes.push_back(8192);
   std::vector<int> moduli_list = {10, 12, 14, 16};
 
   std::printf("  \"theorem1_q112_gemm\": [\n");

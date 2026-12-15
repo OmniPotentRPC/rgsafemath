@@ -73,7 +73,7 @@ jobs:
       - name: Install snapper-fmt
         run: |
           curl --proto '=https' --tlsv1.2 -LsSf \
-            https://github.com/TurtleTech-ehf/snapper/releases/download/v0.10.0/snapper-fmt-installer.sh | sh
+            https://github.com/TurtleTech-ehf/snapper/releases/download/v0.11.10/snapper-fmt-installer.sh | sh
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Check Org-mode semantic line breaks

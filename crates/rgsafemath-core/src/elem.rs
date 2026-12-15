@@ -19,12 +19,12 @@
 use crate::eft::{Sum2, fast_two_sum, fma_f64, sum2, two_prod_fma, two_sum};
 
 #[inline(always)]
-fn abs_f64(x: f64) -> f64 {
+pub(crate) fn abs_f64(x: f64) -> f64 {
     f64::from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffff)
 }
 
 #[inline(always)]
-fn copysign_f64(mag: f64, sign: f64) -> f64 {
+pub(crate) fn copysign_f64(mag: f64, sign: f64) -> f64 {
     f64::from_bits(
         (mag.to_bits() & 0x7fff_ffff_ffff_ffff) | (sign.to_bits() & 0x8000_0000_0000_0000),
     )
@@ -32,14 +32,14 @@ fn copysign_f64(mag: f64, sign: f64) -> f64 {
 
 /// IEEE-754 round-to-nearest-even for `|z| < 2^51` without `std`.
 #[inline(always)]
-fn round_to_i64(z: f64) -> i64 {
+pub(crate) fn round_to_i64(z: f64) -> i64 {
     const MAGIC: f64 = 6_755_399_441_055_744.0; // 1.5 * 2^52
     ((z + MAGIC) - MAGIC) as i64
 }
 
 /// Exact binary64 power of two `2^m` for `-1022 <= m <= 1023`.
 #[inline(always)]
-fn pow2_normal(m: i32) -> f64 {
+pub(crate) fn pow2_normal(m: i32) -> f64 {
     f64::from_bits(((m + 1023) as u64) << 52)
 }
 
@@ -50,7 +50,7 @@ fn pow2_normal(m: i32) -> f64 {
 /// - `shift == 1` (`eff_m == -1023`): exact bit-0 tie-breaking using `e`.
 /// - `shift >= 2` (`eff_m <= -1024`): Boldo–Melquiond round-to-odd at 53 bits.
 #[inline]
-fn scale_pow2_exact_or_ro(hi: f64, lo: f64, m: i32) -> f64 {
+pub(crate) fn scale_pow2_exact_or_ro(hi: f64, lo: f64, m: i32) -> f64 {
     let (mut s, e) = fast_two_sum(hi, lo);
     let mut u = s.to_bits();
     let biased = ((u >> 52) & 0x7ff) as i32;
@@ -827,6 +827,52 @@ pub fn exp_certified(x: f64) -> f64 {
     let (s_hi, s_lo) = fast_two_sum(th, pr_hi);
     let delta = (s_lo + pr_lo) + (tl + th * poly_hi + tl * r);
     scale_pow2_exact_or_ro(s_hi, delta, m)
+}
+
+/// Internal ~100-bit double-double exponential returning `(hi, lo, m)` such that
+/// `exp(x) ≈ (hi + lo) * 2^m` with `hi ∈ [1, 2)` and `|lo| <= 0.5 ulp(hi)`.
+///
+/// Requires finite `x` with `|x| <= 750.0` (caller handles overflow/underflow).
+#[inline]
+pub(crate) fn exp_dd_unscaled(x: f64) -> (f64, f64, i32) {
+    let k = round_to_i64(x * INV_LN2_32);
+    let kf = k as f64;
+    let r_hi = x - kf * LN2_32_HI;
+    let (p_lo, p_lo_err) = two_prod_fma(kf, LN2_32_LO);
+    let (r, dr1) = two_sum(r_hi, -p_lo);
+    let dr = dr1 - (p_lo_err + kf * LN2_32_LO2);
+
+    let j = (k & 31) as usize;
+    let m = (k >> 5) as i32;
+    let (th_bits, tl_bits) = EXP2_TABLE_HI_LO[j];
+    let th = f64::from_bits(th_bits);
+    let tl = f64::from_bits(tl_bits);
+
+    let c2 = f64::from_bits(EXP_POLY6[0]);
+    let c3 = f64::from_bits(EXP_POLY6[1]);
+    let c4 = f64::from_bits(EXP_POLY6[2]);
+    let c5 = f64::from_bits(EXP_POLY6[3]);
+    let c6 = f64::from_bits(EXP_POLY6[4]);
+
+    let mut q = fma_f64(c6, r, c5);
+    q = fma_f64(q, r, c4);
+    q = fma_f64(q, r, c3);
+    q = fma_f64(q, r, c2);
+    let poly_hi = dr + (r * r) * q;
+
+    let (pr_hi, pr_lo) = two_prod_fma(th, r);
+    let (s_hi, s_lo) = fast_two_sum(th, pr_hi);
+    let delta = (s_lo + pr_lo) + (tl + th * poly_hi + tl * r);
+    let (hi, lo) = fast_two_sum(s_hi, delta);
+    (hi, lo, m)
+}
+
+/// Internal ~100-bit double-double `exp(x)` for moderate `x ∈ [-680, 680]`.
+#[inline]
+pub(crate) fn exp_dd(x: f64) -> (f64, f64) {
+    let (hi, lo, m) = exp_dd_unscaled(x);
+    let scale = pow2_normal(m);
+    (hi * scale, lo * scale)
 }
 
 /// Cancellation-free Sollya/Remez-certified `exp(x) - 1` with `< 0.511 ULP`

@@ -68,3 +68,19 @@ def test_elementary_and_csr():
     assert r[0, 0] == 0.0
     assert r[1, 0] == -2.0
     assert abs_b[0, 0] > 0.0
+
+
+def test_special_functions_v020():
+    assert sm.erfcx_certified(0.0) == 1.0
+    assert abs(sm.erfcx_certified(1.0) - 0.42758357615580706) < 1e-15
+    assert abs(sm.erfc_certified(26.0) - 5.663192408856143e-296) < 1e-310
+    assert abs(sm.erf_certified(0.5) - math.erf(0.5)) < 1e-15
+    assert abs(sm.lambert_w0_certified(1.0) - 0.5671432904097838) < 1e-15
+    w_m1 = sm.lambert_wm1_certified(-0.2)
+    assert abs(w_m1 * math.exp(w_m1) + 0.2) < 1e-15
+    assert abs(sm.phi1_certified(1e-12) - (1.0 + 0.5e-12)) < 1e-15
+    assert abs(sm.phi2_certified(1e-12) - (0.5 + 1e-12 / 6.0)) < 1e-15
+    assert sm.sinpi_certified(1e16) == 0.0
+    assert sm.cospi_certified(2.5) == 0.0
+    assert abs(sm.log_add_exp_certified(1000.0, 1000.0) - (1000.0 + math.log(2.0))) < 1e-12
+    assert abs(sm.log_sum_exp_certified([1000.0, 1000.0]) - (1000.0 + math.log(2.0))) < 1e-12

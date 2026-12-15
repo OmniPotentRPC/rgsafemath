@@ -7,11 +7,13 @@
 
 use core::slice;
 use rgsafemath_core::{
-    OzakiMode, Sum2, atan_certified, csr_dot2_residual, dot_k, dot2, dot2_dekker, dot2_seq,
-    exact_fma_ro, exp_certified, expm1_certified, fast_two_sum, gemm_dot2, gemv_dot2,
-    gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi,
-    ln_certified, ln1p_certified, one_minus_sum, ozaki2_dot, ozaki2_gemm, sum_k, sum2, sum2_seq,
-    two_prod, two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    OzakiMode, Sum2, atan_certified, cospi_certified, csr_dot2_residual, dot_k, dot2, dot2_dekker,
+    dot2_seq, erf_certified, erfc_certified, erfcx_certified, exact_fma_ro, exp_certified,
+    expm1_certified, fast_two_sum, gemm_dot2, gemv_dot2, gram_upper_f64_simd, gram_upper_ozaki_ii,
+    gram_upper_u64, half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified,
+    ln_certified, ln1p_certified, log_add_exp_certified, log_sum_exp_certified, one_minus_sum,
+    ozaki2_dot, ozaki2_gemm, phi1_certified, phi2_certified, sinpi_certified, sum_k, sum2,
+    sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -52,7 +54,7 @@ pub struct RgsafemathSum2 {
 pub extern "C" fn rgsafemath_abi_version() -> RgsafemathVersion {
     RgsafemathVersion {
         major: 0,
-        minor: 1,
+        minor: 2,
         patch: 0,
     }
 }
@@ -532,4 +534,63 @@ pub unsafe extern "C" fn rgsafemath_one_minus_sum(probs: *const f64, n: usize) -
     }
     let ps = unsafe { slice::from_raw_parts(probs, n) };
     one_minus_sum(ps)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_erfcx_certified(x: f64) -> f64 {
+    erfcx_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_erfc_certified(x: f64) -> f64 {
+    erfc_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_erf_certified(x: f64) -> f64 {
+    erf_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_lambert_w0_certified(z: f64) -> f64 {
+    lambert_w0_certified(z)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_lambert_wm1_certified(z: f64) -> f64 {
+    lambert_wm1_certified(z)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_phi1_certified(x: f64) -> f64 {
+    phi1_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_phi2_certified(x: f64) -> f64 {
+    phi2_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_sinpi_certified(x: f64) -> f64 {
+    sinpi_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_cospi_certified(x: f64) -> f64 {
+    cospi_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_log_add_exp_certified(a: f64, b: f64) -> f64 {
+    log_add_exp_certified(a, b)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_log_sum_exp_certified(xs: *const f64, n: usize) -> f64 {
+    if n == 0 || xs.is_null() {
+        return f64::NEG_INFINITY;
+    }
+    let s = unsafe { slice::from_raw_parts(xs, n) };
+    log_sum_exp_certified(s)
 }

@@ -103,7 +103,7 @@ inline double exact_fma(double a, double b, double c) noexcept {
     return rgsafemath_exact_fma(a, b, c);
 }
 
-/// ABI-backed Sollya-certified elementary functions (`< 0.52 ULP`, `no_std`).
+/// ABI-backed Sollya-certified elementary & special functions (`< 0.52 ULP`, `no_std`).
 inline double ln_certified(double x) noexcept { return rgsafemath_ln_certified(x); }
 inline double ln1p_certified(double t) noexcept { return rgsafemath_ln1p_certified(t); }
 inline double exp_certified(double x) noexcept { return rgsafemath_exp_certified(x); }
@@ -111,6 +111,23 @@ inline double expm1_certified(double x) noexcept { return rgsafemath_expm1_certi
 inline double atan_certified(double x) noexcept { return rgsafemath_atan_certified(x); }
 inline double half_minus_atan_over_pi(double t) noexcept {
     return rgsafemath_half_minus_atan_over_pi(t);
+}
+inline double erfcx_certified(double x) noexcept { return rgsafemath_erfcx_certified(x); }
+inline double erfc_certified(double x) noexcept { return rgsafemath_erfc_certified(x); }
+inline double erf_certified(double x) noexcept { return rgsafemath_erf_certified(x); }
+inline double lambert_w0_certified(double z) noexcept { return rgsafemath_lambert_w0_certified(z); }
+inline double lambert_wm1_certified(double z) noexcept {
+    return rgsafemath_lambert_wm1_certified(z);
+}
+inline double phi1_certified(double x) noexcept { return rgsafemath_phi1_certified(x); }
+inline double phi2_certified(double x) noexcept { return rgsafemath_phi2_certified(x); }
+inline double sinpi_certified(double x) noexcept { return rgsafemath_sinpi_certified(x); }
+inline double cospi_certified(double x) noexcept { return rgsafemath_cospi_certified(x); }
+inline double log_add_exp_certified(double a, double b) noexcept {
+    return rgsafemath_log_add_exp_certified(a, b);
+}
+inline double log_sum_exp_certified(const double *xs, std::size_t n) noexcept {
+    return rgsafemath_log_sum_exp_certified(xs, n);
 }
 
 struct OzakiDotResult {

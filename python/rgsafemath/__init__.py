@@ -7,10 +7,14 @@ import numpy as np
 from ._rgsafemath import (
     __version__,
     py_atan_certified,
+    py_cospi_certified,
     py_csr_dot2_residual,
     py_dot2,
     py_dot2_dekker,
     py_dot_k,
+    py_erf_certified,
+    py_erfc_certified,
+    py_erfcx_certified,
     py_exact_dot,
     py_exact_fma,
     py_exact_sum,
@@ -22,11 +26,18 @@ from ._rgsafemath import (
     py_gram_upper_ozaki_ii,
     py_gram_upper_u64,
     py_half_minus_atan_over_pi,
+    py_lambert_w0_certified,
+    py_lambert_wm1_certified,
     py_ln1p_certified,
     py_ln_certified,
+    py_log_add_exp_certified,
+    py_log_sum_exp_certified,
     py_one_minus_sum,
     py_ozaki2_dot,
     py_ozaki2_gemm,
+    py_phi1_certified,
+    py_phi2_certified,
+    py_sinpi_certified,
     py_sum2,
     py_sum_k,
     py_unit_roundoff,
@@ -154,13 +165,61 @@ def one_minus_sum(probs) -> float:
     return py_one_minus_sum(_as_f64_1d(probs))
 
 
+def erfcx_certified(x: float) -> float:
+    return py_erfcx_certified(float(x))
+
+
+def erfc_certified(x: float) -> float:
+    return py_erfc_certified(float(x))
+
+
+def erf_certified(x: float) -> float:
+    return py_erf_certified(float(x))
+
+
+def lambert_w0_certified(z: float) -> float:
+    return py_lambert_w0_certified(float(z))
+
+
+def lambert_wm1_certified(z: float) -> float:
+    return py_lambert_wm1_certified(float(z))
+
+
+def phi1_certified(x: float) -> float:
+    return py_phi1_certified(float(x))
+
+
+def phi2_certified(x: float) -> float:
+    return py_phi2_certified(float(x))
+
+
+def sinpi_certified(x: float) -> float:
+    return py_sinpi_certified(float(x))
+
+
+def cospi_certified(x: float) -> float:
+    return py_cospi_certified(float(x))
+
+
+def log_add_exp_certified(a: float, b: float) -> float:
+    return py_log_add_exp_certified(float(a), float(b))
+
+
+def log_sum_exp_certified(xs) -> float:
+    return py_log_sum_exp_certified(_as_f64_1d(xs))
+
+
 __all__ = [
     "__version__",
     "atan_certified",
+    "cospi_certified",
     "csr_dot2_residual",
     "dot2",
     "dot2_dekker",
     "dot_k",
+    "erf_certified",
+    "erfc_certified",
+    "erfcx_certified",
     "exact_dot",
     "exact_fma",
     "exact_sum",
@@ -172,11 +231,18 @@ __all__ = [
     "gram_upper_ozaki_ii",
     "gram_upper_u64",
     "half_minus_atan_over_pi",
+    "lambert_w0_certified",
+    "lambert_wm1_certified",
     "ln1p_certified",
     "ln_certified",
+    "log_add_exp_certified",
+    "log_sum_exp_certified",
     "one_minus_sum",
     "ozaki2_dot",
     "ozaki2_gemm",
+    "phi1_certified",
+    "phi2_certified",
+    "sinpi_certified",
     "sum2",
     "sum_k",
     "unit_roundoff",

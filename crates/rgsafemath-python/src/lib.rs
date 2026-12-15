@@ -10,10 +10,12 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rgsafemath_core::{
-    OzakiMode, atan_certified, csr_dot2_residual, dot_k, dot2, dot2_dekker, exact_dot_f64,
-    exact_fma_ro, exact_sum_f64, exp_certified, expm1_certified, gemm_dot2, gemv_dot2,
-    gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi,
-    ln_certified, ln1p_certified, one_minus_sum, ozaki2_dot, ozaki2_gemm, sum_k, sum2,
+    OzakiMode, atan_certified, cospi_certified, csr_dot2_residual, dot_k, dot2, dot2_dekker,
+    erf_certified, erfc_certified, erfcx_certified, exact_dot_f64, exact_fma_ro, exact_sum_f64,
+    exp_certified, expm1_certified, gemm_dot2, gemv_dot2, gram_upper_f64_simd, gram_upper_ozaki_ii,
+    gram_upper_u64, half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified,
+    ln_certified, ln1p_certified, log_add_exp_certified, log_sum_exp_certified, one_minus_sum,
+    ozaki2_dot, ozaki2_gemm, phi1_certified, phi2_certified, sinpi_certified, sum_k, sum2,
     unit_roundoff, verify_no_fp_contraction,
 };
 
@@ -341,9 +343,67 @@ fn py_one_minus_sum(probs: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
     Ok(one_minus_sum(ps))
 }
 
+#[pyfunction]
+fn py_erfcx_certified(x: f64) -> f64 {
+    erfcx_certified(x)
+}
+
+#[pyfunction]
+fn py_erfc_certified(x: f64) -> f64 {
+    erfc_certified(x)
+}
+
+#[pyfunction]
+fn py_erf_certified(x: f64) -> f64 {
+    erf_certified(x)
+}
+
+#[pyfunction]
+fn py_lambert_w0_certified(z: f64) -> f64 {
+    lambert_w0_certified(z)
+}
+
+#[pyfunction]
+fn py_lambert_wm1_certified(z: f64) -> f64 {
+    lambert_wm1_certified(z)
+}
+
+#[pyfunction]
+fn py_phi1_certified(x: f64) -> f64 {
+    phi1_certified(x)
+}
+
+#[pyfunction]
+fn py_phi2_certified(x: f64) -> f64 {
+    phi2_certified(x)
+}
+
+#[pyfunction]
+fn py_sinpi_certified(x: f64) -> f64 {
+    sinpi_certified(x)
+}
+
+#[pyfunction]
+fn py_cospi_certified(x: f64) -> f64 {
+    cospi_certified(x)
+}
+
+#[pyfunction]
+fn py_log_add_exp_certified(a: f64, b: f64) -> f64 {
+    log_add_exp_certified(a, b)
+}
+
+#[pyfunction]
+fn py_log_sum_exp_certified(xs: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
+    let s = xs
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("xs must be contiguous 1D float64"))?;
+    Ok(log_sum_exp_certified(s))
+}
+
 #[pymodule]
 fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("__version__", "0.1.0")?;
+    m.add("__version__", "0.2.0")?;
     m.add_function(wrap_pyfunction!(py_verify_no_fp_contraction, m)?)?;
     m.add_function(wrap_pyfunction!(py_unit_roundoff, m)?)?;
     m.add_function(wrap_pyfunction!(py_exact_fma, m)?)?;
@@ -369,5 +429,16 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_atan_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_half_minus_atan_over_pi, m)?)?;
     m.add_function(wrap_pyfunction!(py_one_minus_sum, m)?)?;
+    m.add_function(wrap_pyfunction!(py_erfcx_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_erfc_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_erf_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_lambert_w0_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_lambert_wm1_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_phi1_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_phi2_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sinpi_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cospi_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log_add_exp_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log_sum_exp_certified, m)?)?;
     Ok(())
 }

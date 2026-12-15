@@ -20,6 +20,7 @@ pub mod cert;
 pub mod eft;
 pub mod elem;
 pub mod ozaki;
+pub mod special;
 
 pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
 pub use eft::{
@@ -37,6 +38,11 @@ pub use ozaki::{
     F64_EXACT_INTEGER_MAX, MAX_CRT_CHUNK, OZAKI_II_INT8_MODULI, OzakiError, OzakiGemm, OzakiMode,
     gram_upper_f32, gram_upper_f64, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
     ozaki2_dot, ozaki2_gemm, u64_values_fit_f64,
+};
+pub use special::{
+    ERFCX_MOBIUS_REL_BOUND, cospi_certified, erf_certified, erfc_certified, erfcx_certified,
+    lambert_w0_certified, lambert_wm1_certified, log_add_exp_certified, log_sum_exp_certified,
+    phi1_certified, phi2_certified, sinpi_certified,
 };
 
 #[cfg(feature = "ndarray")]

@@ -62,6 +62,19 @@ int main(void) {
     CHECK(fabs(rgsafemath_atan_certified(1.0) - atan(1.0)) < 1e-15);
     CHECK(fabs(rgsafemath_half_minus_atan_over_pi(1.0e15) - 1.0 / (3.14159265358979323846 * 1.0e15)) < 1e-29);
 
+    /* v0.2.0 AAA/Mobius & Sollya special functions */
+    CHECK(fabs(rgsafemath_erfcx_certified(1.0) - 0.42758357615580706) < 1e-15);
+    CHECK(fabs(rgsafemath_erfc_certified(1.0) - 0.15729920705028513) < 1e-15);
+    CHECK(fabs(rgsafemath_erf_certified(0.5) - erf(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_lambert_w0_certified(1.0) - 0.5671432904097838) < 1e-15);
+    CHECK(fabs(rgsafemath_lambert_wm1_certified(-0.2) * exp(rgsafemath_lambert_wm1_certified(-0.2)) + 0.2) < 1e-15);
+    CHECK(fabs(rgsafemath_phi1_certified(1e-12) - (1.0 + 0.5e-12)) < 1e-15);
+    CHECK(fabs(rgsafemath_phi2_certified(1e-12) - (0.5 + 1e-12 / 6.0)) < 1e-15);
+    CHECK(rgsafemath_sinpi_certified(7.0) == 0.0);
+    CHECK(rgsafemath_cospi_certified(3.5) == 0.0);
+    const double lse_xs[2] = {1000.0, 1000.0};
+    CHECK(fabs(rgsafemath_log_sum_exp_certified(lse_xs, 2) - (1000.0 + log(2.0))) < 1e-12);
+
     printf("C11 ABI tests PASSED\n");
     return EXIT_SUCCESS;
 }

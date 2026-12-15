@@ -14,6 +14,10 @@ module rgsafemath
   public :: ozaki2_dot
   public :: ln_certified, ln1p_certified, exp_certified, expm1_certified, atan_certified
   public :: half_minus_atan_over_pi, one_minus_sum
+  public :: erfcx_certified, erfc_certified, erf_certified
+  public :: lambert_w0_certified, lambert_wm1_certified
+  public :: phi1_certified, phi2_certified, sinpi_certified, cospi_certified
+  public :: log_add_exp_certified, log_sum_exp_certified
   public :: rgsafemath_sum2_t, rgsafemath_sum2_init, rgsafemath_sum2_add
   public :: rgsafemath_sum2_add_prod, rgsafemath_sum2_merge, rgsafemath_sum2_value
 
@@ -117,6 +121,65 @@ contains
       r = 1.0_wp
     else
       r = rgsafemath_one_minus_sum(probs, int(size(probs), c_size_t))
+    end if
+  end function
+
+  real(wp) function erfcx_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_erfcx_certified(x)
+  end function
+
+  real(wp) function erfc_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_erfc_certified(x)
+  end function
+
+  real(wp) function erf_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_erf_certified(x)
+  end function
+
+  real(wp) function lambert_w0_certified(z) result(r)
+    real(wp), intent(in) :: z
+    r = rgsafemath_lambert_w0_certified(z)
+  end function
+
+  real(wp) function lambert_wm1_certified(z) result(r)
+    real(wp), intent(in) :: z
+    r = rgsafemath_lambert_wm1_certified(z)
+  end function
+
+  real(wp) function phi1_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_phi1_certified(x)
+  end function
+
+  real(wp) function phi2_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_phi2_certified(x)
+  end function
+
+  real(wp) function sinpi_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_sinpi_certified(x)
+  end function
+
+  real(wp) function cospi_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_cospi_certified(x)
+  end function
+
+  real(wp) function log_add_exp_certified(a, b) result(r)
+    real(wp), intent(in) :: a, b
+    r = rgsafemath_log_add_exp_certified(a, b)
+  end function
+
+  real(wp) function log_sum_exp_certified(xs) result(r)
+    real(wp), intent(in) :: xs(:)
+    if (size(xs) == 0) then
+      r = -huge(1.0_wp)
+    else
+      r = rgsafemath_log_sum_exp_certified(xs, int(size(xs), c_size_t))
     end if
   end function
 

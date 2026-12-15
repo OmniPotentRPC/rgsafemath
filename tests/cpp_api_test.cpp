@@ -46,6 +46,13 @@ int main() {
     CHECK(std::fabs(rgsafemath::atan_certified(1.0) - std::atan(1.0)) < 1e-15);
     CHECK(std::fabs(rgsafemath::half_minus_atan_over_pi(1.0e8) - 1.0 / (M_PI * 1.0e8)) < 1e-22);
 
+    CHECK(std::fabs(rgsafemath::erfcx_certified(1.0) - 0.42758357615580706) < 1e-15);
+    CHECK(std::fabs(rgsafemath::erfc_certified(1.0) - 0.15729920705028513) < 1e-15);
+    CHECK(std::fabs(rgsafemath::lambert_w0_certified(1.0) - 0.5671432904097838) < 1e-15);
+    CHECK(std::fabs(rgsafemath::phi2_certified(1e-12) - (0.5 + 1e-12 / 6.0)) < 1e-15);
+    CHECK(rgsafemath::sinpi_certified(5.0) == 0.0);
+    CHECK(rgsafemath::cospi_certified(2.5) == 0.0);
+
     std::cout << "C++20 API tests PASSED\n";
     return EXIT_SUCCESS;
 }

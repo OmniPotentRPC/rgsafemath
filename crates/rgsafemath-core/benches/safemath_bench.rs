@@ -3,9 +3,11 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rgsafemath_core::{
-    OzakiMode, atan_certified, dot_plain, dot2, dot2_seq, exp_certified, expm1_certified,
-    gemm_dot2, gram_upper_f64, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
-    ln_certified, ozaki2_gemm, sum_plain, sum2, sum2_seq,
+    OzakiMode, atan_certified, cospi_certified, dot_plain, dot2, dot2_seq, erf_certified,
+    erfc_certified, erfcx_certified, exp_certified, expm1_certified, gemm_dot2, gram_upper_f64,
+    gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64, lambert_w0_certified,
+    lambert_wm1_certified, ln_certified, log_sum_exp_certified, ozaki2_gemm, phi1_certified,
+    phi2_certified, sinpi_certified, sum_plain, sum2, sum2_seq,
 };
 use std::hint::black_box;
 
@@ -137,6 +139,90 @@ fn bench_gram_and_elem(c: &mut Criterion) {
             }
             s
         })
+    });
+    group.bench_function("erfcx_certified_1024", |b| {
+        b.iter(|| {
+            let mut s = 0.0;
+            for &x in black_box(&xs) {
+                s += erfcx_certified(x * 0.2);
+            }
+            s
+        })
+    });
+    group.bench_function("erfc_certified_1024", |b| {
+        b.iter(|| {
+            let mut s = 0.0;
+            for &x in black_box(&xs) {
+                s += erfc_certified(x * 0.2);
+            }
+            s
+        })
+    });
+    group.bench_function("erf_certified_1024", |b| {
+        b.iter(|| {
+            let mut s = 0.0;
+            for &x in black_box(&xs) {
+                s += erf_certified(x * 0.04);
+            }
+            s
+        })
+    });
+    group.bench_function("lambert_w0_certified_1024", |b| {
+        b.iter(|| {
+            let mut s = 0.0;
+            for &x in black_box(&xs) {
+                s += lambert_w0_certified(x * 0.1 - 0.35);
+            }
+            s
+        })
+    });
+    group.bench_function("lambert_wm1_certified_1024", |b| {
+        b.iter(|| {
+            let mut s = 0.0;
+            for &x in black_box(&xs) {
+                s += lambert_wm1_certified(-0.001 - (x * 0.003).min(0.35));
+            }
+            s
+        })
+    });
+    group.bench_function("phi1_certified_1024", |b| {
+        b.iter(|| {
+            let mut s = 0.0;
+            for &x in black_box(&xs) {
+                s += phi1_certified(x * 0.04 - 0.2);
+            }
+            s
+        })
+    });
+    group.bench_function("phi2_certified_1024", |b| {
+        b.iter(|| {
+            let mut s = 0.0;
+            for &x in black_box(&xs) {
+                s += phi2_certified(x * 0.04 - 0.2);
+            }
+            s
+        })
+    });
+    group.bench_function("sinpi_certified_1024", |b| {
+        b.iter(|| {
+            let mut s = 0.0;
+            for &x in black_box(&xs) {
+                s += sinpi_certified(x * 0.13);
+            }
+            s
+        })
+    });
+    group.bench_function("cospi_certified_1024", |b| {
+        b.iter(|| {
+            let mut s = 0.0;
+            for &x in black_box(&xs) {
+                s += cospi_certified(x * 0.13);
+            }
+            s
+        })
+    });
+    group.bench_function("log_sum_exp_certified_1024", |b| {
+        b.iter(|| log_sum_exp_certified(black_box(&xs)))
     });
     group.finish();
 }

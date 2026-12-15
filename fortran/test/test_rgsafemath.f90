@@ -55,5 +55,29 @@ program test_rgsafemath
     error stop "one_minus_sum failed"
   end if
 
+  if (abs(erfcx_certified(1.0_wp) - 0.42758357615580706_wp) > 1.0e-15_wp) then
+    error stop "erfcx_certified failed"
+  end if
+
+  if (abs(erfc_certified(1.0_wp) - 0.15729920705028513_wp) > 1.0e-15_wp) then
+    error stop "erfc_certified failed"
+  end if
+
+  if (abs(lambert_w0_certified(1.0_wp) - 0.5671432904097838_wp) > 1.0e-15_wp) then
+    error stop "lambert_w0_certified failed"
+  end if
+
+  if (abs(phi1_certified(0.0_wp) - 1.0_wp) > 0.0_wp .or. abs(phi2_certified(0.0_wp) - 0.5_wp) > 0.0_wp) then
+    error stop "phi1/phi2 failed"
+  end if
+
+  if (sinpi_certified(3.0_wp) /= 0.0_wp .or. cospi_certified(2.5_wp) /= 0.0_wp) then
+    error stop "sinpi/cospi exact zero failed"
+  end if
+
+  if (abs(log_add_exp_certified(1000.0_wp, 1000.0_wp) - (1000.0_wp + log(2.0_wp))) > 1.0e-12_wp) then
+    error stop "log_add_exp_certified failed"
+  end if
+
   print *, "Fortran rgsafemath tests PASSED"
 end program test_rgsafemath

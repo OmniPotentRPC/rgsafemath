@@ -109,6 +109,19 @@ double rgsafemath_atan_certified(double x);
 double rgsafemath_half_minus_atan_over_pi(double t);
 double rgsafemath_one_minus_sum(const double *probs, size_t n);
 
+/* Certified AAA/Mobius & Sollya special functions (v0.2.0, < 0.52 ULP, no_std) */
+double rgsafemath_erfcx_certified(double x);
+double rgsafemath_erfc_certified(double x);
+double rgsafemath_erf_certified(double x);
+double rgsafemath_lambert_w0_certified(double z);
+double rgsafemath_lambert_wm1_certified(double z);
+double rgsafemath_phi1_certified(double x);
+double rgsafemath_phi2_certified(double x);
+double rgsafemath_sinpi_certified(double x);
+double rgsafemath_cospi_certified(double x);
+double rgsafemath_log_add_exp_certified(double a, double b);
+double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
+
 #ifdef __cplusplus
 }
 #endif

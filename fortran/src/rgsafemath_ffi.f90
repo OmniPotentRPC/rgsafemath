@@ -42,6 +42,17 @@ module rgsafemath_ffi
   public :: rgsafemath_atan_certified
   public :: rgsafemath_half_minus_atan_over_pi
   public :: rgsafemath_one_minus_sum
+  public :: rgsafemath_erfcx_certified
+  public :: rgsafemath_erfc_certified
+  public :: rgsafemath_erf_certified
+  public :: rgsafemath_lambert_w0_certified
+  public :: rgsafemath_lambert_wm1_certified
+  public :: rgsafemath_phi1_certified
+  public :: rgsafemath_phi2_certified
+  public :: rgsafemath_sinpi_certified
+  public :: rgsafemath_cospi_certified
+  public :: rgsafemath_log_add_exp_certified
+  public :: rgsafemath_log_sum_exp_certified
 
   interface
     function rgsafemath_unit_roundoff() bind(C, name="rgsafemath_unit_roundoff") result(u)
@@ -218,6 +229,77 @@ module rgsafemath_ffi
     function rgsafemath_one_minus_sum(probs, n) bind(C, name="rgsafemath_one_minus_sum") result(r)
       import :: c_double, c_size_t
       real(c_double), intent(in) :: probs(*)
+      integer(c_size_t), value :: n
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_erfcx_certified(x) bind(C, name="rgsafemath_erfcx_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_erfc_certified(x) bind(C, name="rgsafemath_erfc_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_erf_certified(x) bind(C, name="rgsafemath_erf_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_lambert_w0_certified(z) &
+        bind(C, name="rgsafemath_lambert_w0_certified") result(r)
+      import :: c_double
+      real(c_double), value :: z
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_lambert_wm1_certified(z) &
+        bind(C, name="rgsafemath_lambert_wm1_certified") result(r)
+      import :: c_double
+      real(c_double), value :: z
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_phi1_certified(x) bind(C, name="rgsafemath_phi1_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_phi2_certified(x) bind(C, name="rgsafemath_phi2_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_sinpi_certified(x) bind(C, name="rgsafemath_sinpi_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_cospi_certified(x) bind(C, name="rgsafemath_cospi_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_log_add_exp_certified(a, b) &
+        bind(C, name="rgsafemath_log_add_exp_certified") result(r)
+      import :: c_double
+      real(c_double), value :: a, b
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_log_sum_exp_certified(xs, n) &
+        bind(C, name="rgsafemath_log_sum_exp_certified") result(r)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: xs(*)
       integer(c_size_t), value :: n
       real(c_double) :: r
     end function

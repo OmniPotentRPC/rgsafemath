@@ -43,6 +43,7 @@ rgsafemath_dep = declare_dependency(
   link_with: rgsafemath_lib,
   dependencies: [m_dep, thread_dep, dl_dep],
 )
+meson.override_dependency('rgsafemath', rgsafemath_dep)
 
 install_headers(
   'include/rgsafemath.h',

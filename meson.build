@@ -51,6 +51,9 @@ install_headers(
   'include/rgsafemath.hpp',
   'include/rgsafemath_dlpack.h',
   'include/rgsafemath_eigen.hpp',
+  'include/rgsafemath_mpi.h',
+  'include/rgsafemath_ucx.h',
+  'include/rgsafemath_enzyme.h',
 )
 
 if get_option('build_tests')

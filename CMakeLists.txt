@@ -90,6 +90,9 @@ install(FILES
   include/rgsafemath.hpp
   include/rgsafemath_dlpack.h
   include/rgsafemath_eigen.hpp
+  include/rgsafemath_mpi.h
+  include/rgsafemath_ucx.h
+  include/rgsafemath_enzyme.h
   DESTINATION include
 )
 install(FILES "${RGSAFEMATH_STATIC_LIB}" DESTINATION lib)

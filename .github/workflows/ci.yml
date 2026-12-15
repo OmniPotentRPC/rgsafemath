@@ -63,6 +63,8 @@ jobs:
           python-version: "3.12"
       - name: Build wheel and run pytest
         run: |
+          python -m venv .venv
+          source .venv/bin/activate
           pip install maturin numpy pytest
           maturin develop --release
           pytest -v tests/python/test_rgsafemath.py

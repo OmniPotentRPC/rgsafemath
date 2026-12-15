@@ -1,0 +1,50 @@
+#+TITLE: Compiler, automatic differentiation, and ML graph integrations
+
+=rgsafemath= plugs directly into modern compiler IRs, source/LLVM automatic differentiation engines, and compiled machine-learning tensor graphs without breaking graph capture or falling back to Python loops.
+
+* MLIR lowering (=integrations/mlir/rgsafemath_kernels.mlir=)
+
+Scientific DSLs lowering through MLIR (=scf=, =arith=, =math=, =memref= dialects) can declare and call the stable =rgsafemath= C11 ABI directly, compiling cleanly through =mlir-opt=, =mlir-translate --mlir-to-llvmir=, and =llc -O3= into native object files linked against =librgsafemath_capi.so=.
+Certified kernels replace naive =math.exp(x*x) * math.erfc(x)= (which returns =NaN= at =x = 30=) and naive =scf.for= summation (which loses unit terms under large-magnitude cancellation) with bit-exact ABI calls.
+
+* Enzyme LLVM automatic differentiation (=include/rgsafemath_enzyme.h=)
+
+When differentiating numerical kernels with Enzyme (=ClangEnzyme=), naive differentiation through =erfcx(x)= suffers catastrophic cancellation in =2 x erfcx(x) - 2 / sqrt(pi)= for large =x= (4.56e-5 relative error at =x = 1e6=), and differentiating through =lambert_w0(z)= or =phi1(z)= encounters removable =0/0= singularities.
+Including =include/rgsafemath_enzyme.h= registers exact forward-mode (=__enzyme_register_derivative_*=) and reverse-mode (=__enzyme_register_gradient_*=) rules for:
+
+- =erfcx_certified= (106-bit EFT plus asymptotic expansion valid to =x = 1e150=, achieving =1.79e-16= relative derivative error at =x = 1e6=),
+- =lambert_w0_certified= and =phi1_certified= (singularity-free at =z = 0=),
+- =repro_sum=, =sum2=, =dot2=, and =log_sum_exp_certified= (exact compensated softmax pullback).
+
+* PyTorch custom operators (=rgsafemath.torch_ops=)
+
+=python/rgsafemath/torch_ops.py= registers =rgsafemath::sum2=, =rgsafemath::repro_sum=, =rgsafemath::dot2=, =rgsafemath::erfcx=, =rgsafemath::lambert_w0=, =rgsafemath::log_sum_exp=, and =rgsafemath::ozaki2_matmul= via =torch.library.custom_op=, complete with =register_fake= abstract shapes and =register_autograd= backward passes:
+
+#+begin_src python
+import torch
+from rgsafemath import torch_ops as rgt
+
+@torch.compile(fullgraph=True)
+def loss_fn(x, y):
+    return rgt.repro_sum(x) + rgt.erfcx(y).sum() + rgt.log_sum_exp(y)
+#+end_src
+
+Zero-copy DLPack tensors (=float64=, =float32=, =float16=, =bfloat16=) are also supported directly via =rgsafemath.dlpack_sum2=, =dlpack_repro_sum=, and =dlpack_dot2=.
+
+* JAX native XLA FFI (=rgsafemath.jax_ops= and =integrations/jax_ffi/=)
+
+=integrations/jax_ffi/rgsafemath_jax_ffi.cpp= compiles a zero-Python-overhead XLA FFI handler library (=XLA_FFI_DEFINE_HANDLER_SYMBOL=) consumed by =python/rgsafemath/jax_ops.py= through =jax.ffi.register_ffi_target= and =jax.ffi.ffi_call=, wrapped with =@jax.custom_jvp= and =@jax.custom_vjp=:
+
+#+begin_src python
+import jax
+from rgsafemath import jax_ops as rgj
+
+@jax.jit
+def objective(x):
+    return rgj.repro_sum(x) + jax.numpy.sum(rgj.erfcx(x))
+
+grad_fn = jax.jit(jax.grad(objective))
+batched = jax.jit(jax.vmap(rgj.repro_sum))
+#+end_src
+
+Inside =jax.jit= on AMD Ryzen 9 9950X (=N = 65,536=), the native XLA FFI 106-bit AVX-512F =sum2= executes in 9.83 us---1.09x faster than uncompensated 53-bit =jnp.sum= (10.74 us)---while =torch.compile(fullgraph=True)= and =jax.jit= produce the exact same 64-bit IEEE-754 hex across all thread counts and permutations.

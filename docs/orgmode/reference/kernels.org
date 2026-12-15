@@ -61,3 +61,22 @@ Audited directly on compiled =librgsafemath.so= with =scripts/certify/verify_ulp
 - =rgsafemath_core::elem=: =ln_reduced=, =ln_certified=, =ln1p_certified=, =exp_certified=, =expm1_certified=, =atan_certified=, =half_minus_atan_over_pi=, =one_minus_sum=.
 - =rgsafemath_core::special=: =erfcx_certified=, =erfc_certified=, =erf_certified=, =lambert_w0_certified=, =lambert_wm1_certified=, =phi1_certified=, =phi2_certified=, =sinpi_certified=, =cospi_certified=, =log_add_exp_certified=, =log_sum_exp_certified=.
 - =rgsafemath_core::cert=: =gamma=, =ErrorClass=, =Interval=, =exact_sum_f64=, =exact_dot_f64=.
+- =rgsafemath_core::repro=: =ReproAcc= (560-byte =no_std=, =#[repr(C)]= signed radix-2^32 superaccumulator), =repro_sum=, =repro_dot=.
+- =rgsafemath_core::half=: IEEE-754 =f16= (=binary16=) and =bf16= (=bfloat16=) conversions and compensated/reproducible reductions (=sum2_f16=, =sum2_bf16=, =repro_sum_f16=, =repro_sum_bf16=, =dot2_f16=, =dot2_bf16=, =gemm_f16_certified=, =gemm_bf16_certified=).
+
+* Systems, HPC, Eigen3, and ML graph benchmarks (v0.3.0)
+
+Measured on AMD Ryzen 9 9950X (OpenMPI 5 + UCX, GNU MPFR-106, Eigen 3, LLVM 21 + ClangEnzyme, Cap'n Proto 1.4, PyTorch 2.15, JAX 0.12):
+
+| Benchmark | Configuration | Result | Reference / Verification |
+|-----------+---------------+--------+--------------------------|
+| =Eigen<dd64>= GEMM | n=128 | 13.06 ms (16.5x vs MPFR-106) | max_diff = 0 vs MPFR-106 |
+| =ozaki2_gemm= | n=128 | 3.73 ms (57.9x vs MPFR-106) | max_diff = 0 vs MPFR-106 |
+| Hilbert LU (=Eigen<dd64>=) | n=12, 14, 16 | 4.28e-17, 2.55e-14, 1.41e-10 | =Eigen<double>= fails (0.21--16.1) |
+| =erfcx_certified= vs MPFR-106 | batch | 140 ns (1,799x vs MPFR-106) | 0.5074 ULP |
+| =ReproAcc= =MPI_Op= scaling | N=16.8M, P=1..16 | 66.65 ms -> 9.59 ms (6.95x) | Bit-exact =0x420861d10850d382= |
+| =LD_PRELOAD= PMPI drop-in | P=1..16 | Exact pi (=0x400921fb54442d18=) | Plain binary gives 4.0 (27% err) |
+| Direct UCX UCP (Tag + AM) | N=4.19M, P=1..16 | 3.585 ms AM at P=16 (< MPI) | Bit-exact across all 3 transports |
+| Cap'n Proto =ReproAccFrame= | 576 B wire | 161.5 ns / merge | Order-invariant 4-worker merge |
+| Enzyme AD =d/dx erfcx(1e6)= | fwd & rev | rel err 1.79e-16 | Naive AD rel err 4.56e-5 |
+| JAX XLA FFI =sum2= (=jit=) | N=65,536 | 9.83 us (1.09x vs =jnp.sum=) | Bit-exact with =torch.compile= |

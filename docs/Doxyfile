@@ -1,0 +1,14 @@
+PROJECT_NAME           = "rgsafemath"
+PROJECT_NUMBER         = 0.1.0
+PROJECT_BRIEF          = "Certified compensated floating-point, Ozaki-II GEMM, and Sollya elementary kernels"
+OUTPUT_DIRECTORY       = _build/doxygen
+INPUT                  = ../include
+RECURSIVE              = YES
+GENERATE_HTML          = YES
+HTML_OUTPUT            = html
+GENERATE_XML           = YES
+XML_OUTPUT             = xml
+GENERATE_LATEX         = NO
+EXTRACT_ALL            = YES
+QUIET                  = YES
+WARN_AS_ERROR          = NO

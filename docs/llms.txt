@@ -1,0 +1,16 @@
+# rgsafemath
+
+> Certified compensated floating-point, Ozaki Scheme II GEMM, and Sollya-verified elementary kernels in Rust (`no_std + alloc`), C11, C++20, Fortran 2008, and Python.
+
+- Homepage: https://rgsafemath.rgoswami.me
+- Repository: https://github.com/OmniPotentRPC/rgsafemath
+- Rust crate: `rgsafemath-core`
+- Python package: `rgsafemath` (PyO3 + NumPy abi3-py310)
+- C/C++ headers: `include/rgsafemath.h`, `include/rgsafemath.hpp`
+- Fortran module: `fortran/src/rgsafemath.f90`
+
+## Key APIs
+- EFT & SIMD: `two_sum`, `two_prod`, `two_prod_fma`, `exact_fma_ro`, `Sum2`, `Neumaier`, `sum2`, `dot2`, `sum_k`, `dot_k`, `gemv_dot2`, `gemm_dot2`, `csr_dot2_residual`, `verify_no_fp_contraction`
+- Ozaki Scheme II & Gram: `ozaki2_gemm`, `ozaki2_dot`, `gram_upper_u64`, `gram_upper_f64_simd`, `gram_upper_ozaki_ii`
+- Elementary: `ln_reduced`, `ln_certified`, `ln1p_certified`, `half_minus_atan_over_pi`, `one_minus_sum`
+- Verification: `Interval`, `ErrorClass`, `gamma`, `exact_sum_f64`, `exact_dot_f64`

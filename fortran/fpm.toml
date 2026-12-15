@@ -1,0 +1,18 @@
+name = "rgsafemath"
+version = "0.1.0"
+license = "MIT"
+author = "Rohit Goswami"
+maintainer = "rgoswami@ieee.org"
+copyright = "Copyright (c) 2026 Rohit Goswami"
+description = "Fortran 2008 bindings for rgsafemath (EFT, Ozaki-II, certified elementary functions)"
+
+[build]
+link = ["rgsafemath"]
+
+[library]
+source-dir = "src"
+
+[[test]]
+name = "test_rgsafemath"
+source-dir = "test"
+main = "test_rgsafemath.f90"

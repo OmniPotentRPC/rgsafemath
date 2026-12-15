@@ -1,0 +1,111 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
+//! # `rgsafemath-core`
+//!
+//! SOTA certified compensated floating-point arithmetic, SIMD error-free
+//! transformations, Ozaki Scheme II modular GEMM/Gram kernels, Sollya-certified
+//! elementary reductions, and directed-rounding error enclosures.
+//!
+//! Designed as a zero-bloat Rust core with C11, C++20, Fortran 2008, and Python
+//! bindings for the OmniPotentRPC / `scimap` scientific ecosystem (`amsel`,
+//! `rsx-rs`, `rgpot`, `rgmin`, `rgsaddle`, `rgflux`, `rgdesc`).
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+#[cfg(not(feature = "std"))]
+extern crate alloc;
+
+pub mod cert;
+pub mod eft;
+pub mod elem;
+pub mod ozaki;
+
+pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
+pub use eft::{
+    Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq,
+    exact_fma_ro, fast_two_sum, gemm_dot2, gemv_dot2, sum_k, sum_plain, sum2, sum2_seq, two_prod,
+    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+};
+pub use elem::{
+    ATAN_POLY_REL_BOUND, ELEM_CERTIFIED_MAX_ULP, EXP_POLY_REL_BOUND, EXPM1_POLY_REL_BOUND,
+    FRAC_1_PI_HI, FRAC_1_PI_LO, LN_DEGREE, LN_PANEL_WIDTH, LN_PANELS, LN_POLY_ABS_BOUND, LN2_HI,
+    LN2_LO, PI_2_HI, PI_2_LO, atan_certified, exp_certified, expm1_certified,
+    half_minus_atan_over_pi, ln_certified, ln_reduced, ln1p_certified, one_minus_sum,
+};
+pub use ozaki::{
+    F64_EXACT_INTEGER_MAX, MAX_CRT_CHUNK, OZAKI_II_INT8_MODULI, OzakiError, OzakiGemm, OzakiMode,
+    gram_upper_f32, gram_upper_f64, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
+    ozaki2_dot, ozaki2_gemm, u64_values_fit_f64,
+};
+
+#[cfg(feature = "ndarray")]
+pub mod ndarray_ext {
+    //! Optional `ndarray` convenience wrappers over [`crate::eft`] and [`crate::ozaki`].
+
+    use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+
+    use crate::eft::{gemm_dot2, gemv_dot2};
+    use crate::ozaki::{OzakiMode, ozaki2_gemm};
+
+    /// Compensated `y = A * x` via SIMD `Dot2`.
+    pub fn gemv_dot2_nd(a: ArrayView2<f64>, x: ArrayView1<f64>) -> Array1<f64> {
+        let (m, k) = a.dim();
+        let a_std = a.as_standard_layout();
+        let x_std = x.as_standard_layout();
+        let mut out = vec![0.0; m];
+        gemv_dot2(
+            a_std.as_slice().expect("standard layout"),
+            m,
+            k,
+            x_std.as_slice().expect("standard layout"),
+            &mut out,
+        );
+        Array1::from_vec(out)
+    }
+
+    /// Compensated `C = A * B` via SIMD `Dot2`.
+    pub fn gemm_dot2_nd(a: ArrayView2<f64>, b: ArrayView2<f64>) -> Array2<f64> {
+        let (m, k) = a.dim();
+        let (bk, n) = b.dim();
+        assert_eq!(k, bk, "gemm_dot2_nd: inner dimensions differ");
+        let a_std = a.as_standard_layout();
+        let b_std = b.as_standard_layout();
+        let mut out = vec![0.0; m * n];
+        gemm_dot2(
+            a_std.as_slice().expect("standard layout"),
+            b_std.as_slice().expect("standard layout"),
+            m,
+            k,
+            n,
+            &mut out,
+        );
+        Array2::from_shape_vec((m, n), out).expect("shape matches")
+    }
+
+    /// Ozaki Scheme II matrix product on `ndarray::ArrayView2`.
+    pub fn ozaki2_gemm_nd(
+        a: ArrayView2<f64>,
+        b: ArrayView2<f64>,
+        mode: OzakiMode,
+    ) -> (Array2<f64>, Option<Array2<f64>>, usize) {
+        let (m, k) = a.dim();
+        let (bk, n) = b.dim();
+        assert_eq!(k, bk, "ozaki2_gemm_nd: inner dimensions differ");
+        let a_std = a.as_standard_layout();
+        let b_std = b.as_standard_layout();
+        let res = ozaki2_gemm(
+            a_std.as_slice().expect("standard layout"),
+            b_std.as_slice().expect("standard layout"),
+            m,
+            k,
+            n,
+            mode,
+        );
+        let val = Array2::from_shape_vec((m, n), res.value).expect("shape");
+        let bnd = res
+            .abs_bound
+            .map(|v| Array2::from_shape_vec((m, n), v).expect("shape"));
+        (val, bnd, res.moduli)
+    }
+}

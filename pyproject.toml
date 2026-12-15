@@ -1,0 +1,33 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rgsafemath"
+version = "0.1.0"
+description = "Certified compensated floating-point, Ozaki-II GEMM, and Sollya elementary kernels"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Rohit Goswami", email = "rgoswami@ieee.org" }]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+keywords = ["floating-point", "compensated-summation", "ozaki", "eft", "numerical-analysis"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+
+[project.urls]
+Homepage = "https://rgsafemath.rgoswami.me"
+Repository = "https://github.com/OmniPotentRPC/rgsafemath"
+Documentation = "https://rgsafemath.rgoswami.me"
+
+[tool.maturin]
+manifest-path = "crates/rgsafemath-python/Cargo.toml"
+python-source = "python"
+module-name = "rgsafemath._rgsafemath"
+features = ["pyo3/extension-module"]

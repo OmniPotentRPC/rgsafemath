@@ -1,0 +1,42 @@
+[workspace]
+name = "rgsafemath"
+version = "0.1.0"
+description = "Certified compensated floating-point, Ozaki-II GEMM, and Sollya elementary kernels"
+authors = ["Rohit Goswami <rgoswami@ieee.org>"]
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64", "osx-64", "win-64"]
+
+[dependencies]
+rust = ">=1.89"
+cmake = ">=3.26"
+meson = ">=1.4"
+ninja = ">=1.11"
+python = ">=3.11"
+numpy = ">=1.26"
+maturin = ">=1.7"
+pytest = ">=8.0"
+
+[feature.docs.dependencies]
+sphinx = ">=8.0"
+shibuya = ">=2025.0"
+sphinx-copybutton = ">=0.5"
+sphinx-design = ">=0.6"
+sphinx-sitemap = ">=2.6"
+sphinxcontrib-bibtex = ">=2.6"
+doxygen = ">=1.10"
+
+[environments]
+default = { solve-group = "default" }
+docs = { features = ["docs"], solve-group = "default" }
+
+[tasks]
+test-rust = "cargo test --workspace"
+test-nostd = "cargo test -p rgsafemath-core --no-default-features"
+lint = "cargo clippy --workspace --all-targets -- -D warnings"
+bench = "cargo bench -p rgsafemath-core --bench safemath_bench"
+build-python = "maturin develop --release"
+test-python = { cmd = "pytest tests/python", depends-on = ["build-python"] }
+snapper-check = { cmd = "bash -lc 'set -euo pipefail; S=$(command -v snapper || command -v snapper-fmt); mapfile -t f < <(find docs/orgmode -type f -name \"*.org\" | sort); \"$S\" --check --config .snapper.toml --format org \"${f[@]}\"'", description = "Semantic line-break check on docs/orgmode" }
+snapper-fix = { cmd = "bash -lc 'set -euo pipefail; S=$(command -v snapper || command -v snapper-fmt); mapfile -t f < <(find docs/orgmode -type f -name \"*.org\" | sort); \"$S\" --in-place --config .snapper.toml --format org \"${f[@]}\"'", description = "Apply semantic line breaks to docs/orgmode" }
+docs-export = "emacs --batch -l docs/export.el"
+docs = { cmd = "sphinx-build -b html -c docs docs/source docs/_build/html", depends-on = ["docs-export"] }

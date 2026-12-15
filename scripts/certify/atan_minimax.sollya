@@ -1,0 +1,54 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+//
+// Sollya 8.0 certification script for `atan_certified(x)` and `no_std`
+// `half_minus_atan_over_pi(t)`.
+//
+// Range reduction on [0, 1]:
+//   i = round(32 * x) in {0, 1, ..., 32},   a_i = i / 32
+//   t = (x - a_i) / (1 + x * a_i),          |t| <= 1/64 = 0.015625
+// We certify over [-B, B] with B = 0.015626 > 1/64 to absorb any rounding.
+//
+// Approximates:
+//   atan(t) = t + t^3 * (c3 + c5*t^2 + c7*t^4 + c9*t^6)
+//   (degree-9 odd minimax polynomial, 4 binary64 coefficients)
+
+prec = 256!;
+verbosity = 0!;
+
+B = 0.015626;
+I = [-B; B];
+
+// Degree-9 odd minimax polynomial minimizing relative error on atan(t)
+// Note: fpminimax with constrained part `x` returns P(x) = x + c3*x^3 + ...
+P_atan9 = fpminimax(atan(x), [|3, 5, 7, 9|], [|D...|], I, relative, x);
+
+err_atan9_abs = supnorm(P_atan9, atan(x), I, absolute, 2^(-40));
+err_atan9_rel = supnorm(P_atan9, atan(x), I, relative, 2^(-40));
+
+// Also certify degree-7 odd minimax for comparison
+P_atan7 = fpminimax(atan(x), [|3, 5, 7|], [|D...|], I, relative, x);
+err_atan7_rel = supnorm(P_atan7, atan(x), I, relative, 2^(-40));
+
+print("=== ATAN DEGREE-9 ODD (RELATIVE) ===");
+for d in [|3, 5, 7, 9|] do {
+    display = decimal!;
+    write("c", d, " = ");
+    display = hexadecimal!;
+    print(coeff(P_atan9, d));
+};
+display = decimal!;
+print("supnorm_atan9_abs_upper =", sup(err_atan9_abs));
+print("supnorm_atan9_rel_upper =", sup(err_atan9_rel));
+
+print("=== ATAN DEGREE-7 ODD (RELATIVE) ===");
+for d in [|3, 5, 7|] do {
+    display = decimal!;
+    write("c", d, " = ");
+    display = hexadecimal!;
+    print(coeff(P_atan7, d));
+};
+display = decimal!;
+print("supnorm_atan7_rel_upper =", sup(err_atan7_rel));
+
+quit;

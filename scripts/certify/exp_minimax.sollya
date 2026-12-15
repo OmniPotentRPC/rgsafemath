@@ -1,0 +1,74 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+//
+// Sollya 8.0 certification script for `exp_certified(x)` and `expm1_certified(x)`.
+//
+// Cody-Waite range reduction:
+//   x = k * (ln(2) / 32) + r,   |r| <= ln(2) / 64 ~= 0.010830424696249145
+// We certify over the padded interval [-B, B] with B = 0.01083043 > ln(2)/64 + 5e-9
+// to absorb any sub-ULP rounding of k = round(x * 32 / ln(2)).
+
+prec = 256!;
+verbosity = 0!;
+
+B = 0.01083043;
+I = [-B; B];
+
+// 1. Degree-6 minimax for exp(r) = 1 + r + c2*r^2 + c3*r^3 + c4*r^4 + c5*r^5 + c6*r^6
+//    (relative norm on expm1(r); yields exact c2 = 0.5)
+P_expm1_6 = fpminimax(expm1(x), [|2, 3, 4, 5, 6|], [|D...|], I, relative, x);
+P_exp6 = 1 + P_expm1_6;
+
+err_exp6_abs = supnorm(P_exp6, exp(x), I, absolute, 2^(-40));
+err_exp6_rel = supnorm(P_exp6, exp(x), I, relative, 2^(-40));
+err_expm1_6_rel = supnorm(P_expm1_6, expm1(x), I, relative, 2^(-40));
+
+// 2. Degree-6 pure absolute minimax via Q(r) = (exp(r) - 1 - r) / r^2
+Q_exp6_abs = fpminimax((exp(x) - 1 - x) / (x^2), [|0, 1, 2, 3, 4|], [|D...|], I, absolute);
+P_exp6_abs = 1 + x + x^2 * Q_exp6_abs;
+err_exp6_pure_abs = supnorm(P_exp6_abs, exp(x), I, absolute, 2^(-40));
+err_exp6_pure_rel = supnorm(P_exp6_abs, exp(x), I, relative, 2^(-40));
+err_expm1_pure_rel = supnorm(P_exp6_abs - 1, expm1(x), I, relative, 2^(-40));
+
+// 3. Degree-7 minimax for expm1(r) = r + 0.5*r^2 + c3*r^3 + ... + c7*r^7
+//    (relative norm on expm1(r), giving < 1e-19 relative error for expm1 near 0!)
+P_expm1_7 = fpminimax(expm1(x), [|2, 3, 4, 5, 6, 7|], [|D...|], I, relative, x);
+err_expm1_7_rel = supnorm(P_expm1_7, expm1(x), I, relative, 2^(-40));
+err_exp7_rel = supnorm(1 + P_expm1_7, exp(x), I, relative, 2^(-40));
+
+print("=== EXP DEGREE-6 (RELATIVE ON EXPM1) ===");
+for d from 2 to 6 do {
+    display = decimal!;
+    write("c", d, " = ");
+    display = hexadecimal!;
+    print(coeff(P_expm1_6, d));
+};
+display = decimal!;
+print("supnorm_exp_abs_upper   =", sup(err_exp6_abs));
+print("supnorm_exp_rel_upper   =", sup(err_exp6_rel));
+print("supnorm_expm1_rel_upper =", sup(err_expm1_6_rel));
+
+print("=== EXP DEGREE-6 (ABSOLUTE ON Q(r) = (exp(r)-1-r)/r^2) ===");
+for d from 2 to 6 do {
+    display = decimal!;
+    write("c", d, " = ");
+    display = hexadecimal!;
+    print(coeff(P_exp6_abs, d));
+};
+display = decimal!;
+print("supnorm_exp_abs_upper   =", sup(err_exp6_pure_abs));
+print("supnorm_exp_rel_upper   =", sup(err_exp6_pure_rel));
+print("supnorm_expm1_rel_upper =", sup(err_expm1_pure_rel));
+
+print("=== EXPM1 DEGREE-7 (RELATIVE ON EXPM1) ===");
+for d from 2 to 7 do {
+    display = decimal!;
+    write("c", d, " = ");
+    display = hexadecimal!;
+    print(coeff(P_expm1_7, d));
+};
+display = decimal!;
+print("supnorm_exp_rel_upper   =", sup(err_exp7_rel));
+print("supnorm_expm1_rel_upper =", sup(err_expm1_7_rel));
+
+quit;

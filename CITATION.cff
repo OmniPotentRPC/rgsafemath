@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: "rgsafemath: Certified Compensated Floating-Point, Ozaki Scheme II, and Sollya Elementary Kernels"
+message: "If you use this software in your work, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Goswami
+    given-names: Rohit
+    email: rgoswami@ieee.org
+    orcid: "https://orcid.org/0000-0002-2393-8056"
+repository-code: "https://github.com/OmniPotentRPC/rgsafemath"
+url: "https://rgsafemath.rgoswami.me"
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-14"
+keywords:
+  - floating-point
+  - error-free-transformations
+  - ozaki-scheme
+  - compensated-summation
+  - certified-numerics
+  - rust
+  - polyglot-ffi

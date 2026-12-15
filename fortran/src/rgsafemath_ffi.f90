@@ -1,0 +1,225 @@
+! MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+!> Low-level ISO_C_BINDING declarations for librgsafemath.
+module rgsafemath_ffi
+  use, intrinsic :: iso_c_binding, only: c_double, c_int32_t, c_size_t, c_ptr, c_int16_t, c_int64_t
+  implicit none
+  private
+
+  type, bind(C), public :: rgsafemath_eft_pair_t
+    real(c_double) :: hi
+    real(c_double) :: lo
+  end type rgsafemath_eft_pair_t
+
+  type, bind(C), public :: rgsafemath_sum2_t
+    real(c_double) :: sum
+    real(c_double) :: comp
+  end type rgsafemath_sum2_t
+
+  public :: rgsafemath_unit_roundoff
+  public :: rgsafemath_verify_no_fp_contraction
+  public :: rgsafemath_two_sum
+  public :: rgsafemath_fast_two_sum
+  public :: rgsafemath_two_prod
+  public :: rgsafemath_two_prod_fma
+  public :: rgsafemath_exact_fma
+  public :: rgsafemath_sum2_init
+  public :: rgsafemath_sum2_add
+  public :: rgsafemath_sum2_add_prod
+  public :: rgsafemath_sum2_merge
+  public :: rgsafemath_sum2_value
+  public :: rgsafemath_sum2
+  public :: rgsafemath_sum_k
+  public :: rgsafemath_dot2
+  public :: rgsafemath_dot_k
+  public :: rgsafemath_gemv_dot2
+  public :: rgsafemath_gemm_dot2
+  public :: rgsafemath_ozaki2_dot
+  public :: rgsafemath_ozaki2_gemm
+  public :: rgsafemath_ln_certified
+  public :: rgsafemath_ln1p_certified
+  public :: rgsafemath_exp_certified
+  public :: rgsafemath_expm1_certified
+  public :: rgsafemath_atan_certified
+  public :: rgsafemath_half_minus_atan_over_pi
+  public :: rgsafemath_one_minus_sum
+
+  interface
+    function rgsafemath_unit_roundoff() bind(C, name="rgsafemath_unit_roundoff") result(u)
+      import :: c_double
+      real(c_double) :: u
+    end function
+
+    function rgsafemath_verify_no_fp_contraction() &
+        bind(C, name="rgsafemath_verify_no_fp_contraction") result(ok)
+      import :: c_int32_t
+      integer(c_int32_t) :: ok
+    end function
+
+    function rgsafemath_two_sum(a, b) bind(C, name="rgsafemath_two_sum") result(p)
+      import :: c_double, rgsafemath_eft_pair_t
+      real(c_double), value :: a, b
+      type(rgsafemath_eft_pair_t) :: p
+    end function
+
+    function rgsafemath_fast_two_sum(a, b) bind(C, name="rgsafemath_fast_two_sum") result(p)
+      import :: c_double, rgsafemath_eft_pair_t
+      real(c_double), value :: a, b
+      type(rgsafemath_eft_pair_t) :: p
+    end function
+
+    function rgsafemath_two_prod(a, b) bind(C, name="rgsafemath_two_prod") result(p)
+      import :: c_double, rgsafemath_eft_pair_t
+      real(c_double), value :: a, b
+      type(rgsafemath_eft_pair_t) :: p
+    end function
+
+    function rgsafemath_two_prod_fma(a, b) bind(C, name="rgsafemath_two_prod_fma") result(p)
+      import :: c_double, rgsafemath_eft_pair_t
+      real(c_double), value :: a, b
+      type(rgsafemath_eft_pair_t) :: p
+    end function
+
+    function rgsafemath_exact_fma(a, b, c) bind(C, name="rgsafemath_exact_fma") result(r)
+      import :: c_double
+      real(c_double), value :: a, b, c
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_sum2_init() bind(C, name="rgsafemath_sum2_init") result(acc)
+      import :: rgsafemath_sum2_t
+      type(rgsafemath_sum2_t) :: acc
+    end function
+
+    subroutine rgsafemath_sum2_add(acc, x) bind(C, name="rgsafemath_sum2_add")
+      import :: c_double, rgsafemath_sum2_t
+      type(rgsafemath_sum2_t), intent(inout) :: acc
+      real(c_double), value :: x
+    end subroutine
+
+    subroutine rgsafemath_sum2_add_prod(acc, a, b) bind(C, name="rgsafemath_sum2_add_prod")
+      import :: c_double, rgsafemath_sum2_t
+      type(rgsafemath_sum2_t), intent(inout) :: acc
+      real(c_double), value :: a, b
+    end subroutine
+
+    subroutine rgsafemath_sum2_merge(dst, other) bind(C, name="rgsafemath_sum2_merge")
+      import :: rgsafemath_sum2_t
+      type(rgsafemath_sum2_t), intent(inout) :: dst
+      type(rgsafemath_sum2_t), value :: other
+    end subroutine
+
+    function rgsafemath_sum2_value(acc) bind(C, name="rgsafemath_sum2_value") result(v)
+      import :: c_double, rgsafemath_sum2_t
+      type(rgsafemath_sum2_t), value :: acc
+      real(c_double) :: v
+    end function
+
+    function rgsafemath_sum2(values, n) bind(C, name="rgsafemath_sum2") result(s)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: values(*)
+      integer(c_size_t), value :: n
+      real(c_double) :: s
+    end function
+
+    function rgsafemath_sum_k(values, n, k) bind(C, name="rgsafemath_sum_k") result(s)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: values(*)
+      integer(c_size_t), value :: n, k
+      real(c_double) :: s
+    end function
+
+    function rgsafemath_dot2(x, y, n) bind(C, name="rgsafemath_dot2") result(d)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: x(*), y(*)
+      integer(c_size_t), value :: n
+      real(c_double) :: d
+    end function
+
+    function rgsafemath_dot_k(x, y, n, k) bind(C, name="rgsafemath_dot_k") result(d)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: x(*), y(*)
+      integer(c_size_t), value :: n, k
+      real(c_double) :: d
+    end function
+
+    function rgsafemath_gemv_dot2(a, m, k, x, out_y) &
+        bind(C, name="rgsafemath_gemv_dot2") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), x(*)
+      integer(c_size_t), value :: m, k
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_gemm_dot2(a, b, m, k, n, out_c) &
+        bind(C, name="rgsafemath_gemm_dot2") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*)
+      integer(c_size_t), value :: m, k, n
+      real(c_double), intent(out) :: out_c(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_ozaki2_dot(x, y, n, out_val, out_bound) &
+        bind(C, name="rgsafemath_ozaki2_dot") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: x(*), y(*)
+      integer(c_size_t), value :: n
+      real(c_double), intent(out) :: out_val, out_bound
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_ozaki2_gemm(a, b, m, k, n, out_val, out_bound) &
+        bind(C, name="rgsafemath_ozaki2_gemm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*)
+      integer(c_size_t), value :: m, k, n
+      real(c_double), intent(out) :: out_val(*), out_bound(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_ln_certified(x) bind(C, name="rgsafemath_ln_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_ln1p_certified(t) bind(C, name="rgsafemath_ln1p_certified") result(r)
+      import :: c_double
+      real(c_double), value :: t
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_exp_certified(x) bind(C, name="rgsafemath_exp_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_expm1_certified(x) bind(C, name="rgsafemath_expm1_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_atan_certified(x) bind(C, name="rgsafemath_atan_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_half_minus_atan_over_pi(t) &
+        bind(C, name="rgsafemath_half_minus_atan_over_pi") result(r)
+      import :: c_double
+      real(c_double), value :: t
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_one_minus_sum(probs, n) bind(C, name="rgsafemath_one_minus_sum") result(r)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: probs(*)
+      integer(c_size_t), value :: n
+      real(c_double) :: r
+    end function
+  end interface
+end module rgsafemath_ffi

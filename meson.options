@@ -1,0 +1,2 @@
+option('build_tests', type: 'boolean', value: true, description: 'Build test executables')
+option('build_fortran', type: 'boolean', value: true, description: 'Build Fortran 2008 bindings')

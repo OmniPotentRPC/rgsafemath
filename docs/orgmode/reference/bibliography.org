@@ -1,0 +1,9 @@
+#+TITLE: Bibliography
+
+All references below are verified via the =rgsafemath-docs= OokCite collection and rendered by =sphinxcontrib-bibtex=.
+
+#+BEGIN_EXPORT rst
+.. bibliography::
+   :all:
+   :style: unsrt
+#+END_EXPORT

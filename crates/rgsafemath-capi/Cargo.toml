@@ -1,0 +1,45 @@
+[package]
+name = "rgsafemath-capi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+documentation = "https://docs.rs/rgsafemath-capi"
+description = "Stable C11 ABI, C++20 headers, Fortran iso_c_binding target, and pkg-config/cargo-c packaging for rgsafemath."
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "rgsafemath"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[features]
+default = ["par"]
+par = ["rgsafemath-core/par"]
+capi = []
+
+[dependencies]
+rgsafemath-core = { workspace = true, features = ["std"] }
+
+[package.metadata.capi.header]
+name = "rgsafemath"
+subdirectory = false
+generation = false
+
+[package.metadata.capi.install.include]
+asset = [
+    { from = "../../include/rgsafemath.h", to = "" },
+    { from = "../../include/rgsafemath_version.h", to = "" },
+    { from = "../../include/rgsafemath.hpp", to = "" },
+]
+
+[package.metadata.capi.pkg_config]
+name = "rgsafemath"
+filename = "rgsafemath"
+
+[package.metadata.capi.library]
+name = "rgsafemath"

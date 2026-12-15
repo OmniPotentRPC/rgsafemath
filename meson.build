@@ -1,0 +1,73 @@
+project(
+  'rgsafemath',
+  'c', 'cpp',
+  version: '0.1.0',
+  license: 'MIT',
+  meson_version: '>=1.1.0',
+  default_options: [
+    'c_std=c11',
+    'cpp_std=c++20',
+    'warning_level=3',
+    'werror=true',
+  ],
+)
+
+py = import('python').find_installation('python3')
+cc = meson.get_compiler('c')
+m_dep = cc.find_library('m', required: false)
+thread_dep = dependency('threads')
+dl_dep = cc.find_library('dl', required: false)
+
+cargo_profile = get_option('buildtype') == 'debug' ? 'debug' : 'release'
+
+rgsafemath_lib = custom_target(
+  'librgsafemath',
+  output: 'librgsafemath.a',
+  command: [
+    py,
+    files('scripts/meson_cargo_build.py'),
+    '--manifest', meson.project_source_root() / 'Cargo.toml',
+    '--target-dir', meson.project_build_root() / 'cargo-target',
+    '--profile', cargo_profile,
+    '--output', '@OUTPUT@',
+  ],
+  build_always_stale: true,
+  install: true,
+  install_dir: get_option('libdir'),
+)
+
+inc = include_directories('include')
+
+rgsafemath_dep = declare_dependency(
+  include_directories: inc,
+  link_with: rgsafemath_lib,
+  dependencies: [m_dep, thread_dep, dl_dep],
+)
+
+install_headers(
+  'include/rgsafemath.h',
+  'include/rgsafemath_version.h',
+  'include/rgsafemath.hpp',
+)
+
+if get_option('build_tests')
+  c_test = executable(
+    'c_abi_test',
+    files('tests/c_abi_test.c'),
+    dependencies: [rgsafemath_dep],
+  )
+  test('c_abi', c_test)
+
+  cpp_test = executable(
+    'cpp_api_test',
+    files('tests/cpp_api_test.cpp'),
+    cpp_args: ['-O3', '-ffp-contract=fast'],
+    dependencies: [rgsafemath_dep],
+  )
+  test('cpp_api', cpp_test)
+endif
+
+if get_option('build_fortran')
+  add_languages('fortran', native: false, required: true)
+  subdir('fortran')
+endif

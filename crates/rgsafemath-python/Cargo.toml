@@ -1,0 +1,18 @@
+[package]
+name = "rgsafemath-python"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+authors = ["Rohit Goswami <rgoswami@ieee.org>"]
+repository = "https://github.com/OmniPotentRPC/rgsafemath"
+description = "Python bindings (PyO3 + NumPy) for rgsafemath certified numerics."
+
+[lib]
+name = "_rgsafemath"
+crate-type = ["cdylib"]
+
+[dependencies]
+rgsafemath-core = { path = "../rgsafemath-core", features = ["std", "par"] }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
+numpy = "0.24"

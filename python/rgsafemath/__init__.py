@@ -1,0 +1,184 @@
+"""rgsafemath: certified compensated floating-point, Ozaki-II, and Sollya elementary kernels."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from ._rgsafemath import (
+    __version__,
+    py_atan_certified,
+    py_csr_dot2_residual,
+    py_dot2,
+    py_dot2_dekker,
+    py_dot_k,
+    py_exact_dot,
+    py_exact_fma,
+    py_exact_sum,
+    py_exp_certified,
+    py_expm1_certified,
+    py_gemm_dot2,
+    py_gemv_dot2,
+    py_gram_upper_f64_simd,
+    py_gram_upper_ozaki_ii,
+    py_gram_upper_u64,
+    py_half_minus_atan_over_pi,
+    py_ln1p_certified,
+    py_ln_certified,
+    py_one_minus_sum,
+    py_ozaki2_dot,
+    py_ozaki2_gemm,
+    py_sum2,
+    py_sum_k,
+    py_unit_roundoff,
+    py_verify_no_fp_contraction,
+)
+
+
+def _as_f64_1d(arr) -> np.ndarray:
+    return np.ascontiguousarray(arr, dtype=np.float64).reshape(-1)
+
+
+def _as_f64_2d(arr) -> np.ndarray:
+    out = np.ascontiguousarray(arr, dtype=np.float64)
+    if out.ndim != 2:
+        raise ValueError(f"expected 2D array, got {out.ndim}D")
+    return out
+
+
+def verify_no_fp_contraction() -> bool:
+    return py_verify_no_fp_contraction()
+
+
+def unit_roundoff() -> float:
+    return py_unit_roundoff()
+
+
+def exact_fma(a: float, b: float, c: float) -> float:
+    return py_exact_fma(float(a), float(b), float(c))
+
+
+def sum2(values) -> float:
+    return py_sum2(_as_f64_1d(values))
+
+
+def sum_k(values, k: int = 3) -> float:
+    return py_sum_k(_as_f64_1d(values), int(k))
+
+
+def dot2(x, y) -> float:
+    return py_dot2(_as_f64_1d(x), _as_f64_1d(y))
+
+
+def dot2_dekker(x, y) -> float:
+    return py_dot2_dekker(_as_f64_1d(x), _as_f64_1d(y))
+
+
+def dot_k(x, y, k: int = 3) -> float:
+    return py_dot_k(_as_f64_1d(x), _as_f64_1d(y), int(k))
+
+
+def exact_sum(values) -> float:
+    return py_exact_sum(_as_f64_1d(values))
+
+
+def exact_dot(x, y) -> float:
+    return py_exact_dot(_as_f64_1d(x), _as_f64_1d(y))
+
+
+def gemv_dot2(a, x) -> np.ndarray:
+    return py_gemv_dot2(_as_f64_2d(a), _as_f64_1d(x))
+
+
+def gemm_dot2(a, b) -> np.ndarray:
+    return py_gemm_dot2(_as_f64_2d(a), _as_f64_2d(b))
+
+
+def ozaki2_dot(x, y, certified: bool = True) -> tuple[float, float | None]:
+    return py_ozaki2_dot(_as_f64_1d(x), _as_f64_1d(y), certified)
+
+
+def ozaki2_gemm(a, b, certified: bool = True) -> tuple[np.ndarray, np.ndarray | None]:
+    return py_ozaki2_gemm(_as_f64_2d(a), _as_f64_2d(b), certified)
+
+
+def gram_upper_u64(rows) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.ascontiguousarray(rows, dtype=np.uint16)
+    return py_gram_upper_u64(arr)
+
+
+def gram_upper_f64_simd(rows) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.ascontiguousarray(rows, dtype=np.uint16)
+    return py_gram_upper_f64_simd(arr)
+
+
+def gram_upper_ozaki_ii(rows) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.ascontiguousarray(rows, dtype=np.uint16)
+    return py_gram_upper_ozaki_ii(arr)
+
+
+def csr_dot2_residual(indptr, indices, data, x, b) -> tuple[np.ndarray, np.ndarray]:
+    return py_csr_dot2_residual(
+        np.ascontiguousarray(indptr, dtype=np.uintp),
+        np.ascontiguousarray(indices, dtype=np.uintp),
+        _as_f64_1d(data),
+        _as_f64_2d(x),
+        _as_f64_2d(b),
+    )
+
+
+def ln_certified(x: float) -> float:
+    return py_ln_certified(float(x))
+
+
+def ln1p_certified(t: float) -> float:
+    return py_ln1p_certified(float(t))
+
+
+def exp_certified(x: float) -> float:
+    return py_exp_certified(float(x))
+
+
+def expm1_certified(x: float) -> float:
+    return py_expm1_certified(float(x))
+
+
+def atan_certified(x: float) -> float:
+    return py_atan_certified(float(x))
+
+
+def half_minus_atan_over_pi(t: float) -> float:
+    return py_half_minus_atan_over_pi(float(t))
+
+
+def one_minus_sum(probs) -> float:
+    return py_one_minus_sum(_as_f64_1d(probs))
+
+
+__all__ = [
+    "__version__",
+    "atan_certified",
+    "csr_dot2_residual",
+    "dot2",
+    "dot2_dekker",
+    "dot_k",
+    "exact_dot",
+    "exact_fma",
+    "exact_sum",
+    "exp_certified",
+    "expm1_certified",
+    "gemm_dot2",
+    "gemv_dot2",
+    "gram_upper_f64_simd",
+    "gram_upper_ozaki_ii",
+    "gram_upper_u64",
+    "half_minus_atan_over_pi",
+    "ln1p_certified",
+    "ln_certified",
+    "one_minus_sum",
+    "ozaki2_dot",
+    "ozaki2_gemm",
+    "sum2",
+    "sum_k",
+    "unit_roundoff",
+    "verify_no_fp_contraction",
+]

@@ -1,0 +1,67 @@
+/* MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org> */
+#include "rgsafemath.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__,   \
+                    #cond);                                                      \
+            return EXIT_FAILURE;                                                 \
+        }                                                                        \
+    } while (0)
+
+int main(void) {
+    rgsafemath_version_t ver = rgsafemath_abi_version();
+    CHECK(ver.major == RGSAFEMATH_VERSION_MAJOR);
+    CHECK(ver.minor == RGSAFEMATH_VERSION_MINOR);
+    CHECK(ver.patch == RGSAFEMATH_VERSION_PATCH);
+
+    CHECK(rgsafemath_verify_no_fp_contraction() == 1);
+
+    const double xs[4] = {1.0e16, 1.0, -1.0e16, 2.0};
+    const double ys[4] = {1.0, 3.0, 1.0, 2.0};
+    CHECK(rgsafemath_sum2(xs, 4) == 3.0);
+    CHECK(rgsafemath_dot2(xs, ys, 4) == 7.0);
+    CHECK(rgsafemath_dot2_dekker(xs, ys, 4) == 7.0);
+    CHECK(rgsafemath_dot_k(xs, ys, 4, 3) == 7.0);
+
+    rgsafemath_sum2_t acc = rgsafemath_sum2_init();
+    rgsafemath_sum2_add(&acc, 1.0e16);
+    rgsafemath_sum2_add(&acc, 1.0);
+    rgsafemath_sum2_add(&acc, -1.0e16);
+    CHECK(rgsafemath_sum2_value(acc) == 1.0);
+
+    double oz_v = 0.0, oz_b = 0.0;
+    CHECK(rgsafemath_ozaki2_dot(xs, ys, 4, &oz_v, &oz_b) == RGSAFEMATH_OK);
+    CHECK(fabs(oz_v - 7.0) <= oz_b);
+
+    const double a[4] = {1.0e16, 1.0, 2.0, 3.0};
+    const double b[4] = {1.0, 0.0, -1.0e16, 1.0};
+    double c[4] = {0}, cb[4] = {0};
+    CHECK(rgsafemath_ozaki2_gemm(a, b, 2, 2, 2, c, cb) == RGSAFEMATH_OK);
+    CHECK(fabs(c[0] - 0.0) <= cb[0]);
+    CHECK(fabs(c[1] - 1.0) <= cb[1]);
+
+    const uint16_t rows[6] = {1, 2, 3, 4, 5, 6};
+    uint64_t gram_u64[9] = {0}, mean_u64[3] = {0};
+    uint64_t gram_oz[9] = {0}, mean_oz[3] = {0};
+    CHECK(rgsafemath_gram_upper_u64(rows, 2, 3, gram_u64, mean_u64) == RGSAFEMATH_OK);
+    CHECK(rgsafemath_gram_upper_ozaki_ii(rows, 2, 3, gram_oz, mean_oz) == RGSAFEMATH_OK);
+    for (size_t i = 0; i < 9; ++i) {
+        CHECK(gram_u64[i] == gram_oz[i]);
+    }
+
+    CHECK(fabs(rgsafemath_ln_certified(exp(1.0)) - 1.0) < 1e-15);
+    CHECK(fabs(rgsafemath_ln1p_certified(1e-12) - 1e-12) < 1e-23);
+    CHECK(fabs(rgsafemath_exp_certified(1.0) - exp(1.0)) < 1e-15);
+    CHECK(fabs(rgsafemath_expm1_certified(1e-12) - 1e-12) < 1e-23);
+    CHECK(fabs(rgsafemath_atan_certified(1.0) - atan(1.0)) < 1e-15);
+    CHECK(fabs(rgsafemath_half_minus_atan_over_pi(1.0e15) - 1.0 / (3.14159265358979323846 * 1.0e15)) < 1e-29);
+
+    printf("C11 ABI tests PASSED\n");
+    return EXIT_SUCCESS;
+}

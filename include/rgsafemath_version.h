@@ -1,0 +1,10 @@
+/* MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org> */
+#ifndef RGSAFEMATH_VERSION_H
+#define RGSAFEMATH_VERSION_H
+
+#define RGSAFEMATH_VERSION_MAJOR 0
+#define RGSAFEMATH_VERSION_MINOR 1
+#define RGSAFEMATH_VERSION_PATCH 0
+#define RGSAFEMATH_VERSION_STRING "0.1.0"
+
+#endif /* RGSAFEMATH_VERSION_H */

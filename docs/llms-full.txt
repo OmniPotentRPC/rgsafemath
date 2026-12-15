@@ -1,0 +1,22 @@
+# rgsafemath — Complete Machine-Readable Reference
+
+`rgsafemath` (v0.1.0, MIT, OmniPotentRPC/rgsafemath, https://rgsafemath.rgoswami.me) provides certified IEEE-754 binary64 compensated arithmetic, Ozaki Scheme II CRT matrix multiplication, exact integer Gram matrices, Sollya-certified elementary kernels, directed-rounding interval enclosures, and a zero-dependency exact dyadic-rational oracle.
+
+## Rust (`rgsafemath-core`, `no_std + alloc`)
+- `two_sum(a, b) -> (f64, f64)`, `fast_two_sum(a, b) -> (f64, f64)`
+- `two_prod(a, b) -> (f64, f64)`, `two_prod_fma(a, b) -> (f64, f64)`, `exact_fma_ro(a, b, c) -> f64`
+- `Sum2`: `.add(x)`, `.add_prod(a, b)`, `.merge(other)`, `.value()`
+- `Neumaier`: `.add(x)`, `.value()`
+- `sum2(&[f64]) -> f64` (AVX-512F / AVX2 / NEON / 4-way unrolled; 11.1 Gelem/s on Ryzen 9 9950X)
+- `dot2(&[f64], &[f64]) -> f64` (AVX-512F / AVX2+FMA / NEON / 4-way unrolled; 8.2 Gelem/s on Ryzen 9 9950X)
+- `sum_k(&[f64], k: usize) -> f64`, `dot_k(&[f64], &[f64], k: usize) -> f64`
+- `gemv_dot2(a, m, k, x, out)`, `gemm_dot2(a, b, m, k, n, out)`, `csr_dot2_residual(...)`
+- `ozaki2_gemm(a, b, m, k, n, OzakiMode::{Accurate, Certified}) -> OzakiGemm`
+- `ozaki2_dot(x, y, mode) -> (f64, Option<f64>, usize)`
+- `gram_upper_u64(rows, cols)`, `gram_upper_f64_simd(rows, cols)`, `gram_upper_ozaki_ii(rows, cols)`
+- `ln_reduced(m)`, `ln_certified(x)`, `ln1p_certified(t)`, `half_minus_atan_over_pi(t)`, `one_minus_sum(probs)`
+- `Interval`, `ErrorClass`, `gamma(n)`, `exact_sum_f64(values)`, `exact_dot_f64(x, y)`
+- `verify_no_fp_contraction() -> bool`
+
+## C11 (`include/rgsafemath.h`), C++20 (`include/rgsafemath.hpp`), Fortran 2008 (`fortran/`), Python (`rgsafemath`)
+All core kernels are exposed across C11 (`rgsafemath_*`), C++20 (`rgsafemath::*` with FP-contraction guards), Fortran 2008 (`use rgsafemath`), and Python (`import rgsafemath as sm`).

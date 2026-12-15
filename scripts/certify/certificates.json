@@ -1,0 +1,269 @@
+{
+  "precision_bits": 256,
+  "sympy_taylor": {
+    "exp_taylor_deg8": "r**8/40320 + r**7/5040 + r**6/720 + r**5/120 + r**4/24 + r**3/6 + r**2/2 + r + 1",
+    "atan_taylor_deg11": "-r**11/11 + r**9/9 - r**7/7 + r**5/5 - r**3/3 + r"
+  },
+  "exp": {
+    "interval": [
+      -0.01083043,
+      0.01083043
+    ],
+    "deg6": {
+      "degrees": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "coeffs_f64": [
+        0.5,
+        0.16666666666581356,
+        0.04166666666638941,
+        0.008333362425201746,
+        0.0013888939799659944
+      ],
+      "coeffs_u64": [
+        "0x3fe0000000000000",
+        "0x3fc555555554dd45",
+        "0x3fa555555554b940",
+        "0x3f811114f8a7d8f0",
+        "0x3f56c1718e2e1fe9"
+      ],
+      "remez_q_supnorm": 1.847904047706401e-15,
+      "iv_certified_exp_abs_bound": 3.012487916471552e-19,
+      "iv_certified_expm1_rel_bound": 2.6362039879962917e-17
+    },
+    "deg7": {
+      "degrees": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "coeffs_f64": [
+        0.5,
+        0.16666666666666666,
+        0.04166666666647472,
+        0.008333333333288308,
+        0.0013888932526683396,
+        0.0001984133448985567
+      ],
+      "coeffs_u64": [
+        "0x3fe0000000000000",
+        "0x3fc5555555555555",
+        "0x3fa555555554e947",
+        "0x3f8111111110abae",
+        "0x3f56c170c6431a1f",
+        "0x3f2a01a5a7a4cf28"
+      ],
+      "remez_q_supnorm": 1.2508492887534868e-18,
+      "iv_certified_exp_abs_bound": 4.699815058753899e-22,
+      "iv_certified_expm1_rel_bound": 4.0679460536765e-20
+    }
+  },
+  "atan": {
+    "interval": [
+      -0.015626,
+      0.015626
+    ],
+    "degrees": [
+      3,
+      5,
+      7,
+      9
+    ],
+    "coeffs_f64": [
+      -0.3333333333333333,
+      0.1999999999996693,
+      -0.14285713608488235,
+      0.1110667294062198
+    ],
+    "coeffs_u64": [
+      "0xbfd5555555555555",
+      "0x3fc9999999996b0f",
+      "0xbfc2492483be0da3",
+      "0x3fbc6ede82793073"
+    ],
+    "remez_q_supnorm": 2.5232228322209825e-18,
+    "iv_certified_atan_rel_bound": 5.824678025403626e-21,
+    "iv_certified_atan_abs_bound": 9.101641882495706e-23
+  },
+  "tables": {
+    "INV_LN2_32": "0x40471547652b82fe",
+    "LN2_32_HI": "0x3f962e42ff000000",
+    "LN2_32_LO": "0xbd7718432a1b0e26",
+    "LN2_32_LO2": "0xba09ff0342542fc3",
+    "LN2_HI": "0x3fe62e42fefa39ef",
+    "LN2_LO": "0x3c7abc9e3b39803f",
+    "PI_2_HI": "0x3ff921fb54442d18",
+    "PI_2_LO": "0x3c91a62633145c07",
+    "FRAC_1_PI_HI": "0x3fd45f306dc9c883",
+    "FRAC_1_PI_LO": "0xbc76b01ec5417056",
+    "EXP2_TAB_HI": [
+      "0x3ff0000000000000",
+      "0x3ff059b0d3158574",
+      "0x3ff0b5586cf9890f",
+      "0x3ff11301d0125b51",
+      "0x3ff172b83c7d517b",
+      "0x3ff1d4873168b9aa",
+      "0x3ff2387a6e756238",
+      "0x3ff29e9df51fdee1",
+      "0x3ff306fe0a31b715",
+      "0x3ff371a7373aa9cb",
+      "0x3ff3dea64c123422",
+      "0x3ff44e086061892d",
+      "0x3ff4bfdad5362a27",
+      "0x3ff5342b569d4f82",
+      "0x3ff5ab07dd485429",
+      "0x3ff6247eb03a5585",
+      "0x3ff6a09e667f3bcd",
+      "0x3ff71f75e8ec5f74",
+      "0x3ff7a11473eb0187",
+      "0x3ff82589994cce13",
+      "0x3ff8ace5422aa0db",
+      "0x3ff93737b0cdc5e5",
+      "0x3ff9c49182a3f090",
+      "0x3ffa5503b23e255d",
+      "0x3ffae89f995ad3ad",
+      "0x3ffb7f76f2fb5e47",
+      "0x3ffc199bdd85529c",
+      "0x3ffcb720dcef9069",
+      "0x3ffd5818dcfba487",
+      "0x3ffdfc97337b9b5f",
+      "0x3ffea4afa2a490da",
+      "0x3fff50765b6e4540"
+    ],
+    "EXP2_TAB_LO": [
+      "0x0000000000000000",
+      "0x3c8d73e2a475b465",
+      "0x3c98a62e4adc610b",
+      "0xbc96c51039449b3a",
+      "0xbc819041b9d78a76",
+      "0x3c9e016e00a2643c",
+      "0x3c99b07eb6c70573",
+      "0x3c8612e8afad1255",
+      "0x3c86f46ad23182e4",
+      "0xbc963aeabf42eae2",
+      "0x3c8ada0911f09ebc",
+      "0x3c489b7a04ef80d0",
+      "0x3c7d4397afec42e2",
+      "0xbc807abe1db13cad",
+      "0x3c96324c054647ad",
+      "0xbc9383c17e40b497",
+      "0xbc9bdd3413b26456",
+      "0xbc816e4786887a99",
+      "0xbc841577ee04992f",
+      "0xbc9d4c1dd41532d8",
+      "0x3c96e9f156864b27",
+      "0xbc675fc781b57ebc",
+      "0x3c7c7c46b071f2be",
+      "0xbc9d2f6edb8d41e1",
+      "0x3c97a1cd345dcc81",
+      "0xbc75584f7e54ac3b",
+      "0x3c811065895048dd",
+      "0x3c7503cbd1e949db",
+      "0x3c82ed02d75b3707",
+      "0xbc91a5cd4f184b5c",
+      "0xbc9e9c23179c2893",
+      "0x3c99d3e12dd8a18b"
+    ],
+    "ATAN_TAB_HI": [
+      "0x0000000000000000",
+      "0x3f9ffd55bba97625",
+      "0x3faff55bb72cfdea",
+      "0x3fb7ee182602f10f",
+      "0x3fbfd5ba9aac2f6e",
+      "0x3fc3d6eee8c6626c",
+      "0x3fc7b97b4bce5b02",
+      "0x3fcb90d7529260a2",
+      "0x3fcf5b75f92c80dd",
+      "0x3fd18bf5a30bf178",
+      "0x3fd362773707ebcc",
+      "0x3fd530ad9951cd4a",
+      "0x3fd6f61941e4def1",
+      "0x3fd8b24d394a1b25",
+      "0x3fda64eec3cc23fd",
+      "0x3fdc0db4c94ec9f0",
+      "0x3fddac670561bb4f",
+      "0x3fdf40dd0b541418",
+      "0x3fe0657e94db30d0",
+      "0x3fe1255d9bfbd2a9",
+      "0x3fe1e00babdefeb4",
+      "0x3fe2958e59308e31",
+      "0x3fe345f01cce37bb",
+      "0x3fe3f13fb89e96f4",
+      "0x3fe4978fa3269ee1",
+      "0x3fe538f57b89061f",
+      "0x3fe5d58987169b18",
+      "0x3fe66d663923e087",
+      "0x3fe700a7c5784634",
+      "0x3fe78f6bbd5d315e",
+      "0x3fe819d0b7158a4d",
+      "0x3fe89ff5ff57f1f8",
+      "0x3fe921fb54442d18"
+    ],
+    "ATAN_TAB_LO": [
+      "0x0000000000000000",
+      "0xbc35ec431444912c",
+      "0xbc3c934d86d23f1d",
+      "0xbc5cfb654c0c3d98",
+      "0xbc4cd37686760c17",
+      "0x3c661a3b0ce9281b",
+      "0x3c5347b0b4f881ca",
+      "0x3c217b10d2e0e5ab",
+      "0x3c68ab6e3cf7afbd",
+      "0x3c630ca4748b1bf9",
+      "0xbc6963a544b672d8",
+      "0xbc62566480884082",
+      "0xbc7c63aae6f6e918",
+      "0x3c7b6d0ba3748fa8",
+      "0xbc724dec1b50b7ff",
+      "0xbc7cc1ce70934c34",
+      "0x3c7a2b7f222f65e2",
+      "0xbc6a3992dc382a23",
+      "0xbc7d5b495f6349e6",
+      "0xbc52bdaee1c0ee35",
+      "0xbc5928df287a668f",
+      "0xbc709e73b0c6c087",
+      "0x3c81021137c71102",
+      "0x3c7ecf8b492644f0",
+      "0x3c72419a87f2a458",
+      "0xbc81bb74abda520c",
+      "0x3c60028e4bc5e7ca",
+      "0xbc76ea6febe8bbba",
+      "0xbc78c34d25aadef6",
+      "0x3c8406a089803740",
+      "0xbc7bf76229d3b917",
+      "0xbc855b9a5e177a1b",
+      "0x3c81a62633145c07"
+    ]
+  },
+  "sollya_available": true,
+  "sollya_crosscheck": {
+    "exp_deg6_u64": [
+      "0x3fe0000000000000",
+      "0x3fc555555554afd0",
+      "0x3fa55555555534c2",
+      "0x3f8111156a7aa42d",
+      "0x3f56c16f8ee77865"
+    ],
+    "expm1_deg7_u64": [
+      "0x3fe0000000000000",
+      "0x3fc5555555555555",
+      "0x3fa555555554f078",
+      "0x3f81111111130864",
+      "0x3f56c170c64fd0a9",
+      "0x3f2a0197cad13036"
+    ],
+    "atan_deg9_u64": [
+      "0xbfd5555555555555",
+      "0x3fc9999999992747",
+      "0xbfc249247b9d8966",
+      "0x3fbc6e4d99f7f65e"
+    ]
+  }
+}

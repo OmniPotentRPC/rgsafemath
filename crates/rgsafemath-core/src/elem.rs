@@ -829,6 +829,144 @@ pub fn exp_certified(x: f64) -> f64 {
     scale_pow2_exact_or_ro(s_hi, delta, m)
 }
 
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+const EXP2_TABLE_HI: [u64; 32] = {
+    let mut t = [0u64; 32];
+    let mut i = 0;
+    while i < 32 {
+        t[i] = EXP2_TABLE_HI_LO[i].0;
+        i += 1;
+    }
+    t
+};
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+const EXP2_TABLE_LO: [u64; 32] = {
+    let mut t = [0u64; 32];
+    let mut i = 0;
+    while i < 32 {
+        t[i] = EXP2_TABLE_HI_LO[i].1;
+        i += 1;
+    }
+    t
+};
+
+/// Batched Sollya/Remez-certified `exp(x)` over slices (`out[i] = exp_certified(xs[i])`).
+///
+/// Uses runtime-dispatched AVX-512F 8-wide evaluation (pure `avx512f` intrinsics,
+/// exact Cody–Waite triple-double reduction and Sollya degree-6 polynomial) for
+/// normal-range vectors `x ∈ [-706, 709]`, falling back to scalar [`exp_certified`]
+/// for subnormals, overflow, NaN, or tail elements. Preserves `< 0.501 ULP` accuracy.
+#[inline]
+pub fn exp_certified_slice(xs: &[f64], out: &mut [f64]) {
+    assert_eq!(xs.len(), out.len(), "exp_certified_slice: slice lengths differ");
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") && xs.len() >= 8 {
+            // Safety: runtime check confirmed AVX-512F.
+            unsafe { exp_certified_slice_avx512(xs, out) };
+            return;
+        }
+    }
+    for (dst, &x) in out.iter_mut().zip(xs.iter()) {
+        *dst = exp_certified(x);
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn exp_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_lo_bound = _mm512_set1_pd(-706.0);
+    let v_hi_bound = _mm512_set1_pd(709.0);
+    let v_inv_ln2_32 = _mm512_set1_pd(INV_LN2_32);
+    let v_ln2_hi = _mm512_set1_pd(LN2_32_HI);
+    let v_ln2_lo = _mm512_set1_pd(LN2_32_LO);
+    let v_ln2_lo2 = _mm512_set1_pd(LN2_32_LO2);
+    let v_c2 = _mm512_set1_pd(f64::from_bits(EXP_POLY6[0]));
+    let v_c3 = _mm512_set1_pd(f64::from_bits(EXP_POLY6[1]));
+    let v_c4 = _mm512_set1_pd(f64::from_bits(EXP_POLY6[2]));
+    let v_c5 = _mm512_set1_pd(f64::from_bits(EXP_POLY6[3]));
+    let v_c6 = _mm512_set1_pd(f64::from_bits(EXP_POLY6[4]));
+    let v_31_32 = _mm256_set1_epi32(31);
+    let v_bias = _mm512_set1_epi64(1023);
+
+    let hi_ptr = EXP2_TABLE_HI.as_ptr() as *const f64;
+    let lo_ptr = EXP2_TABLE_LO.as_ptr() as *const f64;
+
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 8 <= n {
+        let vx = _mm512_loadu_pd(xp.add(i));
+        let ge_lo = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(vx, v_lo_bound);
+        let le_hi = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(vx, v_hi_bound);
+        if (ge_lo & le_hi) != 0xff {
+            for k in 0..8 {
+                *op.add(i + k) = exp_certified(*xp.add(i + k));
+            }
+            i += 8;
+            continue;
+        }
+
+        // Pure AVX-512F round-to-nearest integer k (|k| <= 32732 fits in i32).
+        let vk32 = _mm512_cvtpd_epi32(_mm512_mul_pd(vx, v_inv_ln2_32));
+        let vkf = _mm512_cvtepi32_pd(vk32);
+
+        // Cody-Waite triple-double reduction: r + dr = x - k * (ln2/32).
+        let r_hi = _mm512_fnmadd_pd(vkf, v_ln2_hi, vx);
+        let p_lo = _mm512_mul_pd(vkf, v_ln2_lo);
+        let p_lo_err = _mm512_fmsub_pd(vkf, v_ln2_lo, p_lo);
+        // TwoSum(r_hi, -p_lo)
+        let r = _mm512_sub_pd(r_hi, p_lo);
+        let bb = _mm512_sub_pd(r, r_hi);
+        let dr1 = _mm512_add_pd(
+            _mm512_sub_pd(r_hi, _mm512_sub_pd(r, bb)),
+            _mm512_sub_pd(_mm512_sub_pd(_mm512_setzero_pd(), p_lo), bb),
+        );
+        let dr = _mm512_sub_pd(dr1, _mm512_fmadd_pd(vkf, v_ln2_lo2, p_lo_err));
+
+        // Gather 2^{j/32} = th + tl from L1-resident 32-entry table.
+        let vj32 = _mm256_and_si256(vk32, v_31_32);
+        let vm32 = _mm256_srai_epi32::<5>(vk32);
+        let vth = _mm512_i32gather_pd::<8>(vj32, hi_ptr);
+        let vtl = _mm512_i32gather_pd::<8>(vj32, lo_ptr);
+
+        // Degree-6 Sollya Horner polynomial.
+        let mut q = _mm512_fmadd_pd(v_c6, r, v_c5);
+        q = _mm512_fmadd_pd(q, r, v_c4);
+        q = _mm512_fmadd_pd(q, r, v_c3);
+        q = _mm512_fmadd_pd(q, r, v_c2);
+        let poly_hi = _mm512_fmadd_pd(_mm512_mul_pd(r, r), q, dr);
+
+        // TwoProd(th, r) + FastTwoSum(th, pr_hi)
+        let pr_hi = _mm512_mul_pd(vth, r);
+        let pr_lo = _mm512_fmsub_pd(vth, r, pr_hi);
+        let s_hi = _mm512_add_pd(vth, pr_hi);
+        let s_lo = _mm512_sub_pd(pr_hi, _mm512_sub_pd(s_hi, vth));
+        let delta = _mm512_add_pd(
+            _mm512_add_pd(s_lo, pr_lo),
+            _mm512_add_pd(vtl, _mm512_fmadd_pd(vth, poly_hi, _mm512_mul_pd(vtl, r))),
+        );
+        let mant = _mm512_add_pd(s_hi, delta);
+
+        // Exact power-of-two normal scaling: 2^m via (m + 1023) << 52.
+        let vm64 = _mm512_cvtepi32_epi64(vm32);
+        let vscale = _mm512_castsi512_pd(_mm512_slli_epi64::<52>(_mm512_add_epi64(vm64, v_bias)));
+        _mm512_storeu_pd(op.add(i), _mm512_mul_pd(mant, vscale));
+        i += 8;
+    }
+
+    while i < n {
+        *op.add(i) = exp_certified(*xp.add(i));
+        i += 1;
+    }
+}
+
 /// Internal ~100-bit double-double exponential returning `(hi, lo, m)` such that
 /// `exp(x) ≈ (hi + lo) * 2^m` with `hi ∈ [1, 2)` and `|lo| <= 0.5 ulp(hi)`.
 ///

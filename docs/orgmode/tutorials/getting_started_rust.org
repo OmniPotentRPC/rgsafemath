@@ -16,10 +16,12 @@ rgsafemath-core = { version = "0.1", default-features = false }
 
 Optional Cargo features:
 
-- =std= (default): runtime CPU feature detection (AVX-512F / AVX2+FMA) and hardware =mul_add=.
+- =std= (default): runtime CPU feature detection (AVX-512F / AVX2+FMA) and
+  hardware =mul_add=.
 - =par=: Rayon-parallel row dispatch in =gemm_dot2= and =ozaki2_gemm=.
 - =ndarray=: typed =ndarray::ArrayView1= / =ArrayView2= adapters.
-- =serde=: serialization for =OzakiMode=, =OzakiGemm=, =Interval=, and =ErrorClass=.
+- =serde=: serialization for =OzakiMode=, =OzakiGemm=, =Interval=, and
+  =ErrorClass=.
 
 * Basic usage
 

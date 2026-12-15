@@ -1,7 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  version: '0.3.0',
+  version: '0.4.0',
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [
@@ -54,7 +54,34 @@ install_headers(
   'include/rgsafemath_mpi.h',
   'include/rgsafemath_ucx.h',
   'include/rgsafemath_enzyme.h',
+  'include/rgsafemath_highway.h',
 )
+
+hwy_dep = dependency('libhwy', version: '>=1.0', required: get_option('with_highway'))
+if hwy_dep.found()
+  rgsafemath_hwy_lib = static_library(
+    'rgsafemath_highway',
+    files('integrations/highway/rgsafemath_highway.cc'),
+    include_directories: [inc, include_directories('integrations/highway')],
+    cpp_args: ['-O3', '-ffp-contract=off'],
+    dependencies: [rgsafemath_dep, hwy_dep],
+    install: true,
+  )
+  rgsafemath_hwy_dep = declare_dependency(
+    include_directories: inc,
+    link_with: rgsafemath_hwy_lib,
+    dependencies: [rgsafemath_dep, hwy_dep],
+  )
+  meson.override_dependency('rgsafemath_highway', rgsafemath_hwy_dep)
+  if get_option('build_tests')
+    hwy_test = executable(
+      'highway_api_test',
+      files('integrations/highway/test_highway_rgsafemath.cc'),
+      dependencies: [rgsafemath_hwy_dep],
+    )
+    test('highway_api', hwy_test)
+  endif
+endif
 
 if get_option('build_tests')
   c_test = executable(

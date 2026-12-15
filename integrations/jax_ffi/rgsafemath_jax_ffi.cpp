@@ -32,11 +32,7 @@ static ffi::Error Sum2F64Impl(
 static ffi::Error ErfcxF64Impl(
     ffi::Buffer<ffi::F64> x, ffi::ResultBuffer<ffi::F64> out) {
     const std::size_t n = static_cast<std::size_t>(x.element_count());
-    const double *in_ptr = x.typed_data();
-    double *out_ptr = out->typed_data();
-    for (std::size_t i = 0; i < n; ++i) {
-        out_ptr[i] = rgsafemath_erfcx_certified(in_ptr[i]);
-    }
+    rgsafemath_erfcx_slice(x.typed_data(), out->typed_data(), n);
     return ffi::Error::Success();
 }
 

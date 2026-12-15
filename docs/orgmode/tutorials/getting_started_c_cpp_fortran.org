@@ -1,6 +1,8 @@
 #+TITLE: Getting started with C11, C++20, and Fortran 2008
 
-=rgsafemath= ships one stable C11 ABI (=include/rgsafemath.h=), a C++20 header with inline FP-contraction-guarded accumulators (=include/rgsafemath.hpp=), and a Fortran 2008 =iso_c_binding= module (=fortran/src/rgsafemath.f90=).
+=rgsafemath= ships one stable C11 ABI
+(=include/rgsafemath.h=), a C++20 header with inline FP-contraction-guarded accumulators (=include/rgsafemath.hpp=),
+and a Fortran 2008 =iso_c_binding= module (=fortran/src/rgsafemath.f90=).
 
 * Building with CMake or Meson
 

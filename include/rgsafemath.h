@@ -122,6 +122,14 @@ double rgsafemath_cospi_certified(double x);
 double rgsafemath_log_add_exp_certified(double a, double b);
 double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
 
+/* Batched SIMD slice entry points (v0.4.0, AVX-512F / AVX2+FMA runtime dispatch) */
+int32_t rgsafemath_exp_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_erfcx_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_phi1_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_phi2_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_sinpi_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_cospi_slice(const double *xs, double *out, size_t n);
+
 /* Rank-invariant bit-exact reproducible superaccumulator (v0.3.0, 560 bytes, MPI-safe POD) */
 #define RGSAFEMATH_REPRO_LIMBS 67
 

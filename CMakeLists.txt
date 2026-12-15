@@ -1,8 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
-project(rgsafemath VERSION 0.3.0 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.4.0 LANGUAGES C CXX)
 
 option(RGSAFEMATH_BUILD_TESTS "Build C/C++ tests" ON)
 option(RGSAFEMATH_BUILD_FORTRAN "Build Fortran 2008 bindings" ON)
+option(RGSAFEMATH_WITH_HIGHWAY "Build optional Google Highway portable multi-ISA SIMD library when libhwy is available" OFF)
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 
@@ -84,6 +85,42 @@ if(RGSAFEMATH_BUILD_FORTRAN)
   endif()
 endif()
 
+if(RGSAFEMATH_WITH_HIGHWAY)
+  find_package(hwy 1.0 QUIET CONFIG)
+  if(NOT TARGET hwy)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+      pkg_check_modules(HWY IMPORTED_TARGET libhwy)
+    endif()
+  endif()
+  if(TARGET hwy OR TARGET PkgConfig::HWY)
+    add_library(rgsafemath_highway STATIC integrations/highway/rgsafemath_highway.cc)
+    target_compile_features(rgsafemath_highway PUBLIC cxx_std_17)
+    target_include_directories(rgsafemath_highway PUBLIC
+      "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/integrations/highway"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(rgsafemath_highway PRIVATE -O3 -ffp-contract=off)
+    endif()
+    if(TARGET hwy)
+      target_link_libraries(rgsafemath_highway PUBLIC rgsafemath::rgsafemath hwy)
+    else()
+      target_link_libraries(rgsafemath_highway PUBLIC rgsafemath::rgsafemath PkgConfig::HWY)
+    endif()
+    add_library(rgsafemath::highway ALIAS rgsafemath_highway)
+    if(RGSAFEMATH_BUILD_TESTS)
+      add_executable(highway_api_test integrations/highway/test_highway_rgsafemath.cc)
+      target_compile_features(highway_api_test PRIVATE cxx_std_17)
+      target_link_libraries(highway_api_test PRIVATE rgsafemath::highway)
+      add_test(NAME highway_api_test COMMAND highway_api_test)
+    endif()
+    install(TARGETS rgsafemath_highway ARCHIVE DESTINATION lib)
+  else()
+    message(WARNING "RGSAFEMATH_WITH_HIGHWAY=ON requested, but libhwy was not found.")
+  endif()
+endif()
+
 install(FILES
   include/rgsafemath.h
   include/rgsafemath_version.h
@@ -93,6 +130,7 @@ install(FILES
   include/rgsafemath_mpi.h
   include/rgsafemath_ucx.h
   include/rgsafemath_enzyme.h
+  include/rgsafemath_highway.h
   DESTINATION include
 )
 install(FILES "${RGSAFEMATH_STATIC_LIB}" DESTINATION lib)

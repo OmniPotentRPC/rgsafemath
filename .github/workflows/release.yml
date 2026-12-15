@@ -19,7 +19,10 @@ jobs:
           cargo build --release -p rgsafemath-capi
           mkdir -p release-assets
           cp target/release/librgsafemath.a target/release/librgsafemath.so release-assets/
-          cp include/rgsafemath.h include/rgsafemath_version.h include/rgsafemath.hpp release-assets/
+          cp include/rgsafemath.h include/rgsafemath_version.h include/rgsafemath.hpp \
+             include/rgsafemath_dlpack.h include/rgsafemath_eigen.hpp \
+             include/rgsafemath_mpi.h include/rgsafemath_ucx.h \
+             include/rgsafemath_enzyme.h include/rgsafemath_highway.h release-assets/
           tar -czf rgsafemath-linux-x86_64.tar.gz -C release-assets .
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

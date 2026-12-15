@@ -8,8 +8,8 @@ from pathlib import Path
 project = "rgsafemath"
 copyright = "2026, Rohit Goswami"
 author = "Rohit Goswami"
-version = "0.3.0"
-release = "0.3.0"
+version = "0.4.0"
+release = "0.4.0"
 
 extensions = [
     "sphinxcontrib.bibtex",
@@ -17,6 +17,7 @@ extensions = [
     "sphinx.ext.mathjax",
     "sphinx_copybutton",
     "sphinx_design",
+    "sphinx_ookcite",
 ]
 
 # Prefer native Org-mode parsing when orgmunge is installed; otherwise Sphinx
@@ -127,6 +128,8 @@ html_theme_options = {
         {"title": "How-to", "url": "howto/fp_contraction_guards"},
         {"title": "Reference", "url": "reference/kernels"},
         {"title": "Explanation", "url": "explanation/architecture_and_math"},
+        {"title": "Citation", "url": "citation"},
+        {"title": "Stats", "url": "stats"},
         {
             "title": "API",
             "children": [

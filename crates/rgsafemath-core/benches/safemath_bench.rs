@@ -3,11 +3,13 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rgsafemath_core::{
-    OzakiMode, atan_certified, cospi_certified, dot_plain, dot2, dot2_seq, erf_certified,
-    erfc_certified, erfcx_certified, exp_certified, expm1_certified, gemm_dot2, gram_upper_f64,
-    gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64, lambert_w0_certified,
-    lambert_wm1_certified, ln_certified, log_sum_exp_certified, ozaki2_gemm, phi1_certified,
-    phi2_certified, sinpi_certified, sum_plain, sum2, sum2_seq,
+    OzakiMode, atan_certified, cospi_certified, cospi_certified_slice, dot_plain, dot2, dot2_seq,
+    erf_certified, erfc_certified, erfcx_certified, erfcx_certified_slice, exp_certified,
+    exp_certified_slice, expm1_certified, gemm_dot2, gram_upper_f64, gram_upper_f64_simd,
+    gram_upper_ozaki_ii, gram_upper_u64, lambert_w0_certified, lambert_wm1_certified, ln_certified,
+    log_sum_exp_certified, ozaki2_gemm, phi1_certified, phi1_certified_slice, phi2_certified,
+    phi2_certified_slice, repro_dot, repro_sum, sinpi_certified, sinpi_certified_slice, sum_plain,
+    sum2, sum2_seq,
 };
 use std::hint::black_box;
 
@@ -27,6 +29,9 @@ fn bench_sum_and_dot(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("sum2_simd", n), &n, |b, _| {
             b.iter(|| sum2(black_box(&x)))
         });
+        group.bench_with_input(BenchmarkId::new("repro_sum_simd", n), &n, |b, _| {
+            b.iter(|| repro_sum(black_box(&x)))
+        });
         group.bench_with_input(BenchmarkId::new("dot_plain", n), &n, |b, _| {
             b.iter(|| dot_plain(black_box(&x), black_box(&y)))
         });
@@ -36,13 +41,16 @@ fn bench_sum_and_dot(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("dot2_simd", n), &n, |b, _| {
             b.iter(|| dot2(black_box(&x), black_box(&y)))
         });
+        group.bench_with_input(BenchmarkId::new("repro_dot_simd", n), &n, |b, _| {
+            b.iter(|| repro_dot(black_box(&x), black_box(&y)))
+        });
     }
     group.finish();
 }
 
 fn bench_gemm_and_ozaki(c: &mut Criterion) {
     let mut group = c.benchmark_group("gemm_and_ozaki");
-    for &n in &[32usize, 64] {
+    for &n in &[32usize, 64, 128] {
         let a: Vec<f64> = (0..n * n).map(|i| ((i as f64) * 0.13).sin()).collect();
         let b: Vec<f64> = (0..n * n).map(|i| ((i as f64) * 0.29).cos()).collect();
         let mut out = vec![0.0; n * n];
@@ -223,6 +231,29 @@ fn bench_gram_and_elem(c: &mut Criterion) {
     });
     group.bench_function("log_sum_exp_certified_1024", |b| {
         b.iter(|| log_sum_exp_certified(black_box(&xs)))
+    });
+    let xs_erfcx: Vec<f64> = xs.iter().map(|&x| x * 0.2).collect();
+    let xs_exp: Vec<f64> = xs.iter().map(|&x| x * 0.05).collect();
+    let xs_phi: Vec<f64> = xs.iter().map(|&x| (x * 0.025).min(0.49) - 0.25).collect();
+    let xs_trig: Vec<f64> = xs.iter().map(|&x| x * 0.13).collect();
+    let mut out_batch = vec![0.0_f64; 1024];
+    group.bench_function("erfcx_certified_slice_1024", |b| {
+        b.iter(|| erfcx_certified_slice(black_box(&xs_erfcx), black_box(&mut out_batch)))
+    });
+    group.bench_function("exp_certified_slice_1024", |b| {
+        b.iter(|| exp_certified_slice(black_box(&xs_exp), black_box(&mut out_batch)))
+    });
+    group.bench_function("phi1_certified_slice_1024", |b| {
+        b.iter(|| phi1_certified_slice(black_box(&xs_phi), black_box(&mut out_batch)))
+    });
+    group.bench_function("phi2_certified_slice_1024", |b| {
+        b.iter(|| phi2_certified_slice(black_box(&xs_phi), black_box(&mut out_batch)))
+    });
+    group.bench_function("sinpi_certified_slice_1024", |b| {
+        b.iter(|| sinpi_certified_slice(black_box(&xs_trig), black_box(&mut out_batch)))
+    });
+    group.bench_function("cospi_certified_slice_1024", |b| {
+        b.iter(|| cospi_certified_slice(black_box(&xs_trig), black_box(&mut out_batch)))
     });
     group.finish();
 }

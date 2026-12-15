@@ -1,18 +1,51 @@
 #+TITLE: rgsafemath
-#+SUBTITLE: Certified compensated floating-point, Ozaki Scheme II, rational minimax special functions, and rank-invariant HPC/ML integrations
+#+SUBTITLE: Certified compensated floating-point, Ozaki Scheme II, rational minimax special functions, Google Highway SIMD, and rank-invariant HPC/ML integrations
 
-=rgsafemath= (=v0.3.0=) consolidates high-performance, certified IEEE-754 numerical kernels into one zero-dependency =no_std + alloc= Rust core with first-class bindings for C11, C++20 (including Eigen3 custom scalars), Fortran 2008, Python (PyO3 + NumPy + DLPack), MPI/PMPI, direct UCX UCP, Cap'n Proto, MLIR, Enzyme AD, PyTorch, and JAX XLA FFI.
+=rgsafemath= (=v0.4.0=) consolidates high-performance, certified IEEE-754
+numerical kernels into one zero-dependency =no_std + alloc= Rust core with
+first-class bindings for C11, C++20 (including Eigen3 custom scalars and
+optional Google Highway multi-ISA SIMD), Fortran 2008, Python (PyO3 + NumPy +
+DLPack), MPI/PMPI, direct UCX UCP, Cap'n Proto, MLIR, Enzyme AD, PyTorch, and
+JAX XLA FFI.
 
-Every kernel is audited against 210--216-bit =mpmath= or an infinite-precision dyadic-rational oracle and guarded at runtime and in CI against silent floating-point contraction (=-ffp-contract=fast=, =-ffast-math=).
+Every kernel is audited against 210--216-bit =mpmath= or an infinite-precision
+dyadic-rational oracle and guarded at runtime and in CI against silent
+floating-point contraction (=-ffp-contract=fast=, =-ffast-math=).
 
 * Highlights
 
-- *SIMD Error-Free Transformations (EFT):* runtime-dispatched AVX-512F, AVX2+FMA, AArch64 NEON, and 4-way unrolled scalar implementations of =sum2=, =dot2=, =gemv_dot2=, =gemm_dot2=, and =csr_dot2_residual=.
-  On AMD Ryzen 9 9950X (AVX-512F), =sum2= reaches 11.08 Gelem/s (3.93x faster than uncompensated scalar summation at 106-bit effective precision) and =dot2= reaches 8.23 Gelem/s (3.01x faster than uncompensated scalar dot products).
-- *Rank-invariant ReproAcc and half-precision (v0.3.0):* 560-byte =no_std=, =#[repr(C)]=, zero-heap signed radix-2^32 superaccumulator (=ReproAcc=) producing bit-identical IEEE-754 =binary64= sums across arbitrary thread/rank counts and permutations, plus exhaustively verified =f16= (=binary16=) and =bf16= (=bfloat16=) reductions and mixed-precision GEMM.
-- *Ozaki Scheme II CRT GEMM and zero-heap Eigen3 scalars:* 4x4 register-tiled =u128= CRT matrix multiplication (57.9x faster than GNU MPFR-106 at n=128 with zero error), exact integer/SIMD Gram kernels, and 16-byte trivially-copyable =rgsafemath::dd64= / =rgsafemath::Interval= Eigen3 scalars (16.5x faster than MPFR-106).
-- *Sollya elementary and AAA-guided rational-minimax special functions:* 17 =no_std= kernels audited directly on the compiled shared library against 210--216-bit =mpmath= (=<= 0.941 ULP= across all 10 special functions; =0.5074 ULP= for single-branch pole-free Mobius (11,11) =erfcx_certified= on =[0, 1e150]=, 60--1,799x faster than MPFR-106).
-- *HPC transports, RPC, compilers/AD, and ML graphs:* reusable =MPI_Op= collectives and zero-code-change =LD_PRELOAD= PMPI interposition (=librgsafemath_pmpi.so=), direct UCX UCP tag and Active-Message collectives, Cap'n Proto 576-byte =ReproAccFrame= RPC schema, verified MLIR lowering and Enzyme LLVM AD custom derivatives, =torch.compile(fullgraph=True)= PyTorch ops, and native JAX XLA FFI kernels.
+- *SIMD Error-Free Transformations (EFT) and Google Highway backend (v0.4.0):*
+  runtime-dispatched AVX-512F,
+  AVX2+FMA, AArch64 NEON, and portable multi-ISA Google Highway (=include/rgsafemath_highway.h=, auto-targeting AVX3_ZEN4, AVX3, AVX2, SSE4, NEON, SVE, RVV, and WASM SIMD128 from one C++17
+  source).
+  On AMD Ryzen 9 9950X (AVX-512F), =sum2= reaches 11.08
+  Gelem/s (3.93x faster than uncompensated scalar summation at 106-bit effective precision) and =dot2= reaches 8.23 Gelem/s
+  (3.01x faster than plain).
+- *SIMD-accelerated rank-invariant ReproAcc (v0.4.0):* 560-byte =no_std=,
+  =#[repr(C)]=, zero-heap signed radix-2^32 superaccumulator with branchless
+  64-bit accumulation and AVX-512F/AVX2 SIMD dispatch reaching *2.00 Gelem/s*
+  (32.70 us for 65,536 elements ---
+  *faster than uncompensated 53-bit scalar summation* while remaining 100%
+  bit-identical across arbitrary thread/rank counts and permutations), plus
+  exhaustively verified =f16= and =bf16= reductions.
+- *Vectorized 6-prime Ozaki Scheme II CRT GEMM (v0.4.0):* 6 x 21-bit prime CRT
+  GEMM with 4x16 AVX-512F / 4x8 AVX2 =vpmuludq= microkernels and division-free
+  CRT reconstruction (*1.65 ms* at n=128, *131x faster than GNU MPFR-106* with
+  zero error), exact integer/SIMD Gram kernels, and 16-byte trivially-copyable
+  =rgsafemath::dd64= / =rgsafemath::Interval= Eigen3 scalars.
+- *Batched SIMD Sollya and AAA-guided rational-minimax special functions (v0.4.0):*
+  17
+  =no_std= kernels audited directly on the compiled shared library against 210--216-bit =mpmath= (=<= 0.941 ULP= across all 10 special functions; =0.5074 ULP= for single-branch Möbius (11,11) =erfcx_certified=
+  on =[0, 1e150]=), plus 8-wide AVX-512F and Google Highway batched slice
+  kernels
+  (=erfcx_slice=: 11.45 ns/call, ~22,000x faster than MPFR-106; =exp_slice=:
+  0.84--1.30 ns/call; =phi1_slice=: 0.26--0.42 ns/call).
+- *HPC transports, RPC, compilers/AD, and ML graphs:* reusable
+  =MPI_Op= collectives and zero-code-change =LD_PRELOAD= PMPI interposition
+  (=librgsafemath_pmpi.so=), direct UCX UCP tag and Active-Message collectives,
+  Cap'n Proto 576-byte =ReproAccFrame= RPC schema, verified MLIR lowering and
+  Enzyme LLVM AD custom derivatives, =torch.compile(fullgraph=True)= PyTorch
+  ops, and native JAX XLA FFI kernels.
 
 * Documentation map
 
@@ -45,4 +78,11 @@ Every kernel is audited against 210--216-bit =mpmath= or an infinite-precision d
    :caption: Explanation
 
    explanation/architecture_and_math
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Project
+
+   citation
+   stats
 #+END_EXPORT

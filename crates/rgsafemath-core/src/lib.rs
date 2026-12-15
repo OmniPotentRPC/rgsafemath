@@ -38,7 +38,7 @@ pub use eft::{
 pub use elem::{
     ATAN_POLY_REL_BOUND, ELEM_CERTIFIED_MAX_ULP, EXP_POLY_REL_BOUND, EXPM1_POLY_REL_BOUND,
     FRAC_1_PI_HI, FRAC_1_PI_LO, LN_DEGREE, LN_PANEL_WIDTH, LN_PANELS, LN_POLY_ABS_BOUND, LN2_HI,
-    LN2_LO, PI_2_HI, PI_2_LO, atan_certified, exp_certified, expm1_certified,
+    LN2_LO, PI_2_HI, PI_2_LO, atan_certified, exp_certified, exp_certified_slice, expm1_certified,
     half_minus_atan_over_pi, ln_certified, ln_reduced, ln1p_certified, one_minus_sum,
 };
 pub use ozaki::{
@@ -47,9 +47,10 @@ pub use ozaki::{
     ozaki2_dot, ozaki2_gemm, u64_values_fit_f64,
 };
 pub use special::{
-    ERFCX_MOBIUS_REL_BOUND, cospi_certified, erf_certified, erfc_certified, erfcx_certified,
-    lambert_w0_certified, lambert_wm1_certified, log_add_exp_certified, log_sum_exp_certified,
-    phi1_certified, phi2_certified, sinpi_certified,
+    ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified, erfc_certified,
+    erfcx_certified, erfcx_certified_slice, lambert_w0_certified, lambert_wm1_certified,
+    log_add_exp_certified, log_sum_exp_certified, phi1_certified, phi1_certified_slice,
+    phi2_certified, phi2_certified_slice, sinpi_certified, sinpi_certified_slice,
 };
 
 #[cfg(feature = "ndarray")]

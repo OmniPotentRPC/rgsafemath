@@ -57,7 +57,7 @@ pub struct RgsafemathSum2 {
 pub extern "C" fn rgsafemath_abi_version() -> RgsafemathVersion {
     RgsafemathVersion {
         major: 0,
-        minor: 3,
+        minor: 4,
         patch: 0,
     }
 }
@@ -1114,4 +1114,98 @@ pub unsafe extern "C" fn rgsafemath_dlpack_ozaki2_gemm(
     let ba = unsafe { (ta.data as *const u8).add(ta.byte_offset as usize) as *const f64 };
     let bb = unsafe { (tb.data as *const u8).add(tb.byte_offset as usize) as *const f64 };
     unsafe { rgsafemath_ozaki2_gemm(ba, bb, m, k, n, out_val, out_bound) }
+}
+
+// ============================================================================
+// Batched SIMD slice entry points (v0.4.0, AVX-512F / AVX2+FMA runtime dispatch)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exp_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    if n == 0 {
+        return RGSAFEMATH_OK;
+    }
+    if xs.is_null() || out.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    rgsafemath_core::exp_certified_slice(
+        unsafe { slice::from_raw_parts(xs, n) },
+        unsafe { slice::from_raw_parts_mut(out, n) },
+    );
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_erfcx_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    if n == 0 {
+        return RGSAFEMATH_OK;
+    }
+    if xs.is_null() || out.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    rgsafemath_core::erfcx_certified_slice(
+        unsafe { slice::from_raw_parts(xs, n) },
+        unsafe { slice::from_raw_parts_mut(out, n) },
+    );
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_phi1_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    if n == 0 {
+        return RGSAFEMATH_OK;
+    }
+    if xs.is_null() || out.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    rgsafemath_core::phi1_certified_slice(
+        unsafe { slice::from_raw_parts(xs, n) },
+        unsafe { slice::from_raw_parts_mut(out, n) },
+    );
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_phi2_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    if n == 0 {
+        return RGSAFEMATH_OK;
+    }
+    if xs.is_null() || out.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    rgsafemath_core::phi2_certified_slice(
+        unsafe { slice::from_raw_parts(xs, n) },
+        unsafe { slice::from_raw_parts_mut(out, n) },
+    );
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sinpi_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    if n == 0 {
+        return RGSAFEMATH_OK;
+    }
+    if xs.is_null() || out.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    rgsafemath_core::sinpi_certified_slice(
+        unsafe { slice::from_raw_parts(xs, n) },
+        unsafe { slice::from_raw_parts_mut(out, n) },
+    );
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_cospi_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    if n == 0 {
+        return RGSAFEMATH_OK;
+    }
+    if xs.is_null() || out.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    rgsafemath_core::cospi_certified_slice(
+        unsafe { slice::from_raw_parts(xs, n) },
+        unsafe { slice::from_raw_parts_mut(out, n) },
+    );
+    RGSAFEMATH_OK
 }

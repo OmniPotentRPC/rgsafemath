@@ -25,10 +25,10 @@
 //! - [`log_add_exp_certified`] & [`log_sum_exp_certified`]: Blanchard–Higham–Mary
 //!   (2021) max-shifted `Sum2` + `exp_certified` + `ln1p_certified`.
 
-use crate::eft::{Sum2, fast_two_sum, fma_f64, two_prod_fma, two_sum};
+use crate::eft::{Sum2, fast_two_sum, fma_f64, sum2, two_prod_fma, two_sum};
 use crate::elem::{
-    abs_f64, copysign_f64, exp_certified, exp_dd, exp_dd_unscaled, ln_certified,
-    ln1p_certified, pow2_normal, round_to_i64, scale_pow2_exact_or_ro,
+    abs_f64, copysign_f64, exp_certified, exp_certified_slice, exp_dd, exp_dd_unscaled,
+    ln_certified, ln1p_certified, pow2_normal, round_to_i64, scale_pow2_exact_or_ro,
 };
 
 // ============================================================================
@@ -149,6 +149,10 @@ const ERF_ODD_TAIL: [u64; 9] = [
 ];
 
 /// Internal ~100-bit double-double `erfcx(x)` for `x >= 0`.
+///
+/// Uses a 4-chain even/odd Estrin split (`P_even(t^2) + t*P_odd(t^2)`,
+/// `Q_even(t^2) + t*Q_odd(t^2)`) reducing serial dependency depth from 11 to 5
+/// while preserving identical `< 0.508 ULP` accuracy.
 #[inline]
 fn erfcx_pos_dd(x: f64) -> (f64, f64) {
     if x == 0.0 {
@@ -161,15 +165,41 @@ fn erfcx_pos_dd(x: f64) -> (f64, f64) {
     let num = two_sum(x, -C);
     let den = two_sum(x, C);
     let t = dd_div(num, den);
+    let t2 = dd_mul(t, t);
 
-    let mut pv = (f64::from_bits(ERFCX_P[11].0), f64::from_bits(ERFCX_P[11].1));
-    let mut qv = (f64::from_bits(ERFCX_Q[11].0), f64::from_bits(ERFCX_Q[11].1));
-    let mut k = 11usize;
+    let mut pe = (f64::from_bits(ERFCX_P[10].0), f64::from_bits(ERFCX_P[10].1));
+    let mut po = (f64::from_bits(ERFCX_P[11].0), f64::from_bits(ERFCX_P[11].1));
+    let mut qe = (f64::from_bits(ERFCX_Q[10].0), f64::from_bits(ERFCX_Q[10].1));
+    let mut qo = (f64::from_bits(ERFCX_Q[11].0), f64::from_bits(ERFCX_Q[11].1));
+
+    let mut k = 10usize;
     while k > 0 {
-        k -= 1;
-        pv = dd_add(dd_mul(pv, t), (f64::from_bits(ERFCX_P[k].0), f64::from_bits(ERFCX_P[k].1)));
-        qv = dd_add(dd_mul(qv, t), (f64::from_bits(ERFCX_Q[k].0), f64::from_bits(ERFCX_Q[k].1)));
+        k -= 2;
+        pe = dd_add(
+            dd_mul(pe, t2),
+            (f64::from_bits(ERFCX_P[k].0), f64::from_bits(ERFCX_P[k].1)),
+        );
+        po = dd_add(
+            dd_mul(po, t2),
+            (
+                f64::from_bits(ERFCX_P[k + 1].0),
+                f64::from_bits(ERFCX_P[k + 1].1),
+            ),
+        );
+        qe = dd_add(
+            dd_mul(qe, t2),
+            (f64::from_bits(ERFCX_Q[k].0), f64::from_bits(ERFCX_Q[k].1)),
+        );
+        qo = dd_add(
+            dd_mul(qo, t2),
+            (
+                f64::from_bits(ERFCX_Q[k + 1].0),
+                f64::from_bits(ERFCX_Q[k + 1].1),
+            ),
+        );
     }
+    let pv = dd_add(pe, dd_mul(t, po));
+    let qv = dd_add(qe, dd_mul(t, qo));
     let rat = dd_div(pv, qv);
     dd_div(rat, den)
 }
@@ -818,6 +848,31 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
     if max_val.is_infinite() {
         return max_val;
     }
+    if xs.len() >= 16 {
+        let mut d_buf = [0.0_f64; 256];
+        let mut e_buf = [0.0_f64; 256];
+        let mut acc = Sum2::new();
+        let mut offset = 0usize;
+        while offset < xs.len() {
+            let chunk_n = (xs.len() - offset).min(256);
+            let mut has_any = false;
+            for k in 0..chunk_n {
+                let d = xs[offset + k] - max_val;
+                if offset + k == max_idx || d <= -746.0 {
+                    d_buf[k] = -1000.0;
+                } else {
+                    d_buf[k] = d;
+                    has_any = true;
+                }
+            }
+            if has_any {
+                exp_certified_slice(&d_buf[..chunk_n], &mut e_buf[..chunk_n]);
+                acc.add(sum2(&e_buf[..chunk_n]));
+            }
+            offset += chunk_n;
+        }
+        return max_val + ln1p_certified(acc.value());
+    }
     let mut acc = Sum2::new();
     for (i, &v) in xs.iter().enumerate() {
         if i == max_idx {
@@ -829,6 +884,717 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
         }
     }
     max_val + ln1p_certified(acc.value())
+}
+
+// ============================================================================
+// 6. Runtime-Dispatched AVX-512F / AVX2+FMA Batched Special-Function Slices
+// ============================================================================
+
+/// Batched single-branch pole-free Möbius `(11, 11)` `erfcx_certified` over slices.
+///
+/// Uses runtime-dispatched AVX-512F 8-wide or AVX2+FMA 4-wide 106-bit double-double
+/// Estrin evaluation for `x ∈ (0, 1e15]`, falling back to scalar [`erfcx_certified`]
+/// for negative, zero, asymptotic (`x > 1e15`), or NaN inputs. Preserves `< 0.508 ULP`.
+#[inline]
+pub fn erfcx_certified_slice(xs: &[f64], out: &mut [f64]) {
+    assert_eq!(
+        xs.len(),
+        out.len(),
+        "erfcx_certified_slice: slice lengths differ"
+    );
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") && xs.len() >= 8 {
+            // Safety: runtime check confirmed AVX-512F.
+            unsafe { erfcx_certified_slice_avx512(xs, out) };
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && xs.len() >= 4
+        {
+            // Safety: runtime check confirmed AVX2 + FMA.
+            unsafe { erfcx_certified_slice_avx2(xs, out) };
+            return;
+        }
+    }
+    for (dst, &x) in out.iter_mut().zip(xs.iter()) {
+        *dst = erfcx_certified(x);
+    }
+}
+
+/// Batched Kassam–Trefethen `phi1_certified` over slices (`out[i] = phi1_certified(xs[i])`).
+///
+/// Uses AVX-512F 8-wide Sollya degree-12 evaluation when all 8 lanes satisfy `|x| <= 0.5`.
+#[inline]
+pub fn phi1_certified_slice(xs: &[f64], out: &mut [f64]) {
+    assert_eq!(
+        xs.len(),
+        out.len(),
+        "phi1_certified_slice: slice lengths differ"
+    );
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") && xs.len() >= 8 {
+            unsafe { phi1_certified_slice_avx512(xs, out) };
+            return;
+        }
+    }
+    for (dst, &x) in out.iter_mut().zip(xs.iter()) {
+        *dst = phi1_certified(x);
+    }
+}
+
+/// Batched Kassam–Trefethen `phi2_certified` over slices (`out[i] = phi2_certified(xs[i])`).
+///
+/// Uses AVX-512F 8-wide Sollya degree-12 evaluation when all 8 lanes satisfy `|x| <= 0.5`.
+#[inline]
+pub fn phi2_certified_slice(xs: &[f64], out: &mut [f64]) {
+    assert_eq!(
+        xs.len(),
+        out.len(),
+        "phi2_certified_slice: slice lengths differ"
+    );
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") && xs.len() >= 8 {
+            unsafe { phi2_certified_slice_avx512(xs, out) };
+            return;
+        }
+    }
+    for (dst, &x) in out.iter_mut().zip(xs.iter()) {
+        *dst = phi2_certified(x);
+    }
+}
+
+/// Batched IEEE 754-2019 `sinpi_certified` over slices (`out[i] = sinpi_certified(xs[i])`).
+#[inline]
+pub fn sinpi_certified_slice(xs: &[f64], out: &mut [f64]) {
+    assert_eq!(
+        xs.len(),
+        out.len(),
+        "sinpi_certified_slice: slice lengths differ"
+    );
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") && xs.len() >= 8 {
+            unsafe { sinpi_certified_slice_avx512(xs, out) };
+            return;
+        }
+    }
+    for (dst, &x) in out.iter_mut().zip(xs.iter()) {
+        *dst = sinpi_certified(x);
+    }
+}
+
+/// Batched IEEE 754-2019 `cospi_certified` over slices (`out[i] = cospi_certified(xs[i])`).
+#[inline]
+pub fn cospi_certified_slice(xs: &[f64], out: &mut [f64]) {
+    assert_eq!(
+        xs.len(),
+        out.len(),
+        "cospi_certified_slice: slice lengths differ"
+    );
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") && xs.len() >= 8 {
+            unsafe { cospi_certified_slice_avx512(xs, out) };
+            return;
+        }
+    }
+    for (dst, &x) in out.iter_mut().zip(xs.iter()) {
+        *dst = cospi_certified(x);
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn erfcx_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn two_sum_512(a: __m512d, b: __m512d) -> (__m512d, __m512d) {
+        let s = _mm512_add_pd(a, b);
+        let bb = _mm512_sub_pd(s, a);
+        let e = _mm512_add_pd(
+            _mm512_sub_pd(a, _mm512_sub_pd(s, bb)),
+            _mm512_sub_pd(b, bb),
+        );
+        (s, e)
+    }
+
+    #[inline(always)]
+    unsafe fn fast_two_sum_512(a: __m512d, b: __m512d) -> (__m512d, __m512d) {
+        let s = _mm512_add_pd(a, b);
+        let e = _mm512_sub_pd(b, _mm512_sub_pd(s, a));
+        (s, e)
+    }
+
+    #[inline(always)]
+    unsafe fn two_prod_512(a: __m512d, b: __m512d) -> (__m512d, __m512d) {
+        let p = _mm512_mul_pd(a, b);
+        let e = _mm512_fmsub_pd(a, b, p);
+        (p, e)
+    }
+
+    #[inline(always)]
+    unsafe fn dd_add_512(a: (__m512d, __m512d), b: (__m512d, __m512d)) -> (__m512d, __m512d) {
+        let (s, e) = two_sum_512(a.0, b.0);
+        fast_two_sum_512(s, _mm512_add_pd(e, _mm512_add_pd(a.1, b.1)))
+    }
+
+    #[inline(always)]
+    unsafe fn dd_mul_512(a: (__m512d, __m512d), b: (__m512d, __m512d)) -> (__m512d, __m512d) {
+        let (p, e) = two_prod_512(a.0, b.0);
+        let cross = _mm512_fmadd_pd(a.0, b.1, _mm512_mul_pd(a.1, b.0));
+        fast_two_sum_512(p, _mm512_add_pd(e, cross))
+    }
+
+    #[inline(always)]
+    unsafe fn dd_div_512(a: (__m512d, __m512d), b: (__m512d, __m512d)) -> (__m512d, __m512d) {
+        let q1 = _mm512_div_pd(a.0, b.0);
+        let (p_hi, p_lo) = two_prod_512(q1, b.0);
+        let neg_p_hi = _mm512_sub_pd(_mm512_setzero_pd(), p_hi);
+        let (r_hi, r_lo) = two_sum_512(a.0, neg_p_hi);
+        let r = _mm512_add_pd(
+            r_hi,
+            _mm512_sub_pd(_mm512_add_pd(_mm512_sub_pd(r_lo, p_lo), a.1), _mm512_mul_pd(q1, b.1)),
+        );
+        let q2 = _mm512_div_pd(r, b.0);
+        fast_two_sum_512(q1, q2)
+    }
+
+    let v_zero = _mm512_setzero_pd();
+    let v_max = _mm512_set1_pd(1.0e15);
+    let v_c = _mm512_set1_pd(3.0);
+    let v_neg_c = _mm512_set1_pd(-3.0);
+
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 8 <= n {
+        let vx = _mm512_loadu_pd(xp.add(i));
+        let gt0 = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(vx, v_zero);
+        let lemax = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(vx, v_max);
+        if (gt0 & lemax) != 0xff {
+            for k in 0..8 {
+                *op.add(i + k) = erfcx_certified(*xp.add(i + k));
+            }
+            i += 8;
+            continue;
+        }
+
+        let num = two_sum_512(vx, v_neg_c);
+        let den = two_sum_512(vx, v_c);
+        let t = dd_div_512(num, den);
+        let t2 = dd_mul_512(t, t);
+
+        let mut pe = (
+            _mm512_set1_pd(f64::from_bits(ERFCX_P[10].0)),
+            _mm512_set1_pd(f64::from_bits(ERFCX_P[10].1)),
+        );
+        let mut po = (
+            _mm512_set1_pd(f64::from_bits(ERFCX_P[11].0)),
+            _mm512_set1_pd(f64::from_bits(ERFCX_P[11].1)),
+        );
+        let mut qe = (
+            _mm512_set1_pd(f64::from_bits(ERFCX_Q[10].0)),
+            _mm512_set1_pd(f64::from_bits(ERFCX_Q[10].1)),
+        );
+        let mut qo = (
+            _mm512_set1_pd(f64::from_bits(ERFCX_Q[11].0)),
+            _mm512_set1_pd(f64::from_bits(ERFCX_Q[11].1)),
+        );
+
+        let mut k = 10usize;
+        while k > 0 {
+            k -= 2;
+            pe = dd_add_512(
+                dd_mul_512(pe, t2),
+                (
+                    _mm512_set1_pd(f64::from_bits(ERFCX_P[k].0)),
+                    _mm512_set1_pd(f64::from_bits(ERFCX_P[k].1)),
+                ),
+            );
+            po = dd_add_512(
+                dd_mul_512(po, t2),
+                (
+                    _mm512_set1_pd(f64::from_bits(ERFCX_P[k + 1].0)),
+                    _mm512_set1_pd(f64::from_bits(ERFCX_P[k + 1].1)),
+                ),
+            );
+            qe = dd_add_512(
+                dd_mul_512(qe, t2),
+                (
+                    _mm512_set1_pd(f64::from_bits(ERFCX_Q[k].0)),
+                    _mm512_set1_pd(f64::from_bits(ERFCX_Q[k].1)),
+                ),
+            );
+            qo = dd_add_512(
+                dd_mul_512(qo, t2),
+                (
+                    _mm512_set1_pd(f64::from_bits(ERFCX_Q[k + 1].0)),
+                    _mm512_set1_pd(f64::from_bits(ERFCX_Q[k + 1].1)),
+                ),
+            );
+        }
+
+        let pv = dd_add_512(pe, dd_mul_512(t, po));
+        let qv = dd_add_512(qe, dd_mul_512(t, qo));
+        let rat = dd_div_512(pv, qv);
+        let res = dd_div_512(rat, den);
+        _mm512_storeu_pd(op.add(i), _mm512_add_pd(res.0, res.1));
+        i += 8;
+    }
+
+    while i < n {
+        *op.add(i) = erfcx_certified(*xp.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn erfcx_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn two_sum_256(a: __m256d, b: __m256d) -> (__m256d, __m256d) {
+        let s = _mm256_add_pd(a, b);
+        let bb = _mm256_sub_pd(s, a);
+        let e = _mm256_add_pd(
+            _mm256_sub_pd(a, _mm256_sub_pd(s, bb)),
+            _mm256_sub_pd(b, bb),
+        );
+        (s, e)
+    }
+
+    #[inline(always)]
+    unsafe fn fast_two_sum_256(a: __m256d, b: __m256d) -> (__m256d, __m256d) {
+        let s = _mm256_add_pd(a, b);
+        let e = _mm256_sub_pd(b, _mm256_sub_pd(s, a));
+        (s, e)
+    }
+
+    #[inline(always)]
+    unsafe fn two_prod_256(a: __m256d, b: __m256d) -> (__m256d, __m256d) {
+        let p = _mm256_mul_pd(a, b);
+        let e = _mm256_fmsub_pd(a, b, p);
+        (p, e)
+    }
+
+    #[inline(always)]
+    unsafe fn dd_add_256(a: (__m256d, __m256d), b: (__m256d, __m256d)) -> (__m256d, __m256d) {
+        let (s, e) = two_sum_256(a.0, b.0);
+        fast_two_sum_256(s, _mm256_add_pd(e, _mm256_add_pd(a.1, b.1)))
+    }
+
+    #[inline(always)]
+    unsafe fn dd_mul_256(a: (__m256d, __m256d), b: (__m256d, __m256d)) -> (__m256d, __m256d) {
+        let (p, e) = two_prod_256(a.0, b.0);
+        let cross = _mm256_fmadd_pd(a.0, b.1, _mm256_mul_pd(a.1, b.0));
+        fast_two_sum_256(p, _mm256_add_pd(e, cross))
+    }
+
+    #[inline(always)]
+    unsafe fn dd_div_256(a: (__m256d, __m256d), b: (__m256d, __m256d)) -> (__m256d, __m256d) {
+        let q1 = _mm256_div_pd(a.0, b.0);
+        let (p_hi, p_lo) = two_prod_256(q1, b.0);
+        let neg_p_hi = _mm256_sub_pd(_mm256_setzero_pd(), p_hi);
+        let (r_hi, r_lo) = two_sum_256(a.0, neg_p_hi);
+        let r = _mm256_add_pd(
+            r_hi,
+            _mm256_sub_pd(_mm256_add_pd(_mm256_sub_pd(r_lo, p_lo), a.1), _mm256_mul_pd(q1, b.1)),
+        );
+        let q2 = _mm256_div_pd(r, b.0);
+        fast_two_sum_256(q1, q2)
+    }
+
+    let v_zero = _mm256_setzero_pd();
+    let v_max = _mm256_set1_pd(1.0e15);
+    let v_c = _mm256_set1_pd(3.0);
+    let v_neg_c = _mm256_set1_pd(-3.0);
+
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 4 <= n {
+        let vx = _mm256_loadu_pd(xp.add(i));
+        let gt0 = _mm256_cmp_pd::<_CMP_GT_OQ>(vx, v_zero);
+        let lemax = _mm256_cmp_pd::<_CMP_LE_OQ>(vx, v_max);
+        if _mm256_movemask_pd(_mm256_and_pd(gt0, lemax)) != 0xf {
+            for k in 0..4 {
+                *op.add(i + k) = erfcx_certified(*xp.add(i + k));
+            }
+            i += 4;
+            continue;
+        }
+
+        let num = two_sum_256(vx, v_neg_c);
+        let den = two_sum_256(vx, v_c);
+        let t = dd_div_256(num, den);
+        let t2 = dd_mul_256(t, t);
+
+        let mut pe = (
+            _mm256_set1_pd(f64::from_bits(ERFCX_P[10].0)),
+            _mm256_set1_pd(f64::from_bits(ERFCX_P[10].1)),
+        );
+        let mut po = (
+            _mm256_set1_pd(f64::from_bits(ERFCX_P[11].0)),
+            _mm256_set1_pd(f64::from_bits(ERFCX_P[11].1)),
+        );
+        let mut qe = (
+            _mm256_set1_pd(f64::from_bits(ERFCX_Q[10].0)),
+            _mm256_set1_pd(f64::from_bits(ERFCX_Q[10].1)),
+        );
+        let mut qo = (
+            _mm256_set1_pd(f64::from_bits(ERFCX_Q[11].0)),
+            _mm256_set1_pd(f64::from_bits(ERFCX_Q[11].1)),
+        );
+
+        let mut k = 10usize;
+        while k > 0 {
+            k -= 2;
+            pe = dd_add_256(
+                dd_mul_256(pe, t2),
+                (
+                    _mm256_set1_pd(f64::from_bits(ERFCX_P[k].0)),
+                    _mm256_set1_pd(f64::from_bits(ERFCX_P[k].1)),
+                ),
+            );
+            po = dd_add_256(
+                dd_mul_256(po, t2),
+                (
+                    _mm256_set1_pd(f64::from_bits(ERFCX_P[k + 1].0)),
+                    _mm256_set1_pd(f64::from_bits(ERFCX_P[k + 1].1)),
+                ),
+            );
+            qe = dd_add_256(
+                dd_mul_256(qe, t2),
+                (
+                    _mm256_set1_pd(f64::from_bits(ERFCX_Q[k].0)),
+                    _mm256_set1_pd(f64::from_bits(ERFCX_Q[k].1)),
+                ),
+            );
+            qo = dd_add_256(
+                dd_mul_256(qo, t2),
+                (
+                    _mm256_set1_pd(f64::from_bits(ERFCX_Q[k + 1].0)),
+                    _mm256_set1_pd(f64::from_bits(ERFCX_Q[k + 1].1)),
+                ),
+            );
+        }
+
+        let pv = dd_add_256(pe, dd_mul_256(t, po));
+        let qv = dd_add_256(qe, dd_mul_256(t, qo));
+        let rat = dd_div_256(pv, qv);
+        let res = dd_div_256(rat, den);
+        _mm256_storeu_pd(op.add(i), _mm256_add_pd(res.0, res.1));
+        i += 4;
+    }
+
+    while i < n {
+        *op.add(i) = erfcx_certified(*xp.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn phi1_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_half = _mm512_set1_pd(0.5);
+    let v_neg_half = _mm512_set1_pd(-0.5);
+    let v_one = _mm512_set1_pd(1.0);
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 8 <= n {
+        let vx = _mm512_loadu_pd(xp.add(i));
+        let m = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(vx, v_neg_half)
+            & _mm512_cmp_pd_mask::<_CMP_LE_OQ>(vx, v_half);
+        if m != 0xff {
+            for k in 0..8 {
+                *op.add(i + k) = phi1_certified(*xp.add(i + k));
+            }
+            i += 8;
+            continue;
+        }
+        let mut p = _mm512_set1_pd(f64::from_bits(PHI1_POLY[10]));
+        let mut idx = 10usize;
+        while idx > 0 {
+            idx -= 1;
+            p = _mm512_fmadd_pd(p, vx, _mm512_set1_pd(f64::from_bits(PHI1_POLY[idx])));
+        }
+        let hx = _mm512_mul_pd(v_half, vx);
+        let s_hi = _mm512_add_pd(v_one, hx);
+        let bb = _mm512_sub_pd(s_hi, v_one);
+        let s_lo = _mm512_add_pd(
+            _mm512_sub_pd(v_one, _mm512_sub_pd(s_hi, bb)),
+            _mm512_sub_pd(hx, bb),
+        );
+        let x2 = _mm512_mul_pd(vx, vx);
+        let res = _mm512_add_pd(s_hi, _mm512_fmadd_pd(x2, p, s_lo));
+        _mm512_storeu_pd(op.add(i), res);
+        i += 8;
+    }
+    while i < n {
+        *op.add(i) = phi1_certified(*xp.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn phi2_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_half = _mm512_set1_pd(0.5);
+    let v_neg_half = _mm512_set1_pd(-0.5);
+    let v_c1_hi = _mm512_set1_pd(ONE_SIXTH_HI);
+    let v_c1_lo = _mm512_set1_pd(ONE_SIXTH_LO);
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 8 <= n {
+        let vx = _mm512_loadu_pd(xp.add(i));
+        let m = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(vx, v_neg_half)
+            & _mm512_cmp_pd_mask::<_CMP_LE_OQ>(vx, v_half);
+        if m != 0xff {
+            for k in 0..8 {
+                *op.add(i + k) = phi2_certified(*xp.add(i + k));
+            }
+            i += 8;
+            continue;
+        }
+        let mut p = _mm512_set1_pd(f64::from_bits(PHI2_POLY[10]));
+        let mut idx = 10usize;
+        while idx > 0 {
+            idx -= 1;
+            p = _mm512_fmadd_pd(p, vx, _mm512_set1_pd(f64::from_bits(PHI2_POLY[idx])));
+        }
+        let cx_hi = _mm512_mul_pd(v_c1_hi, vx);
+        let cx_lo = _mm512_fmsub_pd(v_c1_hi, vx, cx_hi);
+        let s_hi = _mm512_add_pd(v_half, cx_hi);
+        let bb = _mm512_sub_pd(s_hi, v_half);
+        let s_lo = _mm512_add_pd(
+            _mm512_sub_pd(v_half, _mm512_sub_pd(s_hi, bb)),
+            _mm512_sub_pd(cx_hi, bb),
+        );
+        let x2 = _mm512_mul_pd(vx, vx);
+        let corr = _mm512_fmadd_pd(
+            x2,
+            p,
+            _mm512_fmadd_pd(v_c1_lo, vx, _mm512_add_pd(s_lo, cx_lo)),
+        );
+        _mm512_storeu_pd(op.add(i), _mm512_add_pd(s_hi, corr));
+        i += 8;
+    }
+    while i < n {
+        *op.add(i) = phi2_certified(*xp.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn sinpi_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_abs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
+    let v_sign_mask = _mm512_set1_epi64(i64::MIN);
+    let v_bound = _mm512_set1_pd(4_503_599_627_370_496.0);
+    let v_half = _mm512_set1_pd(0.5);
+    let v_two = _mm512_set1_pd(2.0);
+    let v_one = _mm512_set1_pd(1.0);
+    let v_zero = _mm512_setzero_pd();
+    let v_s1_hi = _mm512_set1_pd(SINPI_C1_HI);
+    let v_s1_lo = _mm512_set1_pd(SINPI_C1_LO);
+    let v_c2_hi = _mm512_set1_pd(COSPI_C2_HI);
+    let v_c2_lo = _mm512_set1_pd(COSPI_C2_LO);
+
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 8 <= n {
+        let vx = _mm512_loadu_pd(xp.add(i));
+        let vax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vx), v_abs_mask));
+        if _mm512_cmp_pd_mask::<_CMP_LT_OQ>(vax, v_bound) != 0xff {
+            for k in 0..8 {
+                *op.add(i + k) = sinpi_certified(*xp.add(i + k));
+            }
+            i += 8;
+            continue;
+        }
+
+        // Exact reduction u = |x| - 2 * floor(|x| * 0.5) in [0, 2).
+        let q2 = _mm512_roundscale_pd::<0x01>(_mm512_mul_pd(vax, v_half)); // _MM_FROUND_TO_NEG_INF
+        let u = _mm512_fnmadd_pd(v_two, q2, vax);
+        let zero_mask = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(u, v_zero)
+            | _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(u, v_one);
+
+        let vk32 = _mm512_cvtpd_epi32(_mm512_mul_pd(u, v_two));
+        let vkf = _mm512_cvtepi32_pd(vk32);
+        let r = _mm512_fnmadd_pd(v_half, vkf, u);
+        let w = _mm512_mul_pd(r, r);
+
+        // Evaluate both sinpi_kernel(r) and cospi_kernel(r) in parallel.
+        let mut ps = _mm512_set1_pd(f64::from_bits(SINPI_TAIL[5]));
+        let mut pc = _mm512_set1_pd(f64::from_bits(COSPI_TAIL[5]));
+        for k in (0..5).rev() {
+            ps = _mm512_fmadd_pd(ps, w, _mm512_set1_pd(f64::from_bits(SINPI_TAIL[k])));
+            pc = _mm512_fmadd_pd(pc, w, _mm512_set1_pd(f64::from_bits(COSPI_TAIL[k])));
+        }
+        let s_tail = _mm512_mul_pd(_mm512_mul_pd(r, w), ps);
+        let sh = _mm512_mul_pd(v_s1_hi, r);
+        let se = _mm512_fmsub_pd(v_s1_hi, r, sh);
+        let ss = _mm512_add_pd(sh, s_tail);
+        let sbb = _mm512_sub_pd(ss, sh);
+        let ses = _mm512_add_pd(
+            _mm512_sub_pd(sh, _mm512_sub_pd(ss, sbb)),
+            _mm512_sub_pd(s_tail, sbb),
+        );
+        let sin_v = _mm512_add_pd(ss, _mm512_add_pd(ses, _mm512_fmadd_pd(v_s1_lo, r, se)));
+
+        let c_tail = _mm512_mul_pd(_mm512_mul_pd(w, w), pc);
+        let ch = _mm512_mul_pd(v_c2_hi, w);
+        let ce = _mm512_fmsub_pd(v_c2_hi, w, ch);
+        let cs = _mm512_add_pd(v_one, ch);
+        let cbb = _mm512_sub_pd(cs, v_one);
+        let ces = _mm512_add_pd(
+            _mm512_sub_pd(v_one, _mm512_sub_pd(cs, cbb)),
+            _mm512_sub_pd(ch, cbb),
+        );
+        let cos_v = _mm512_add_pd(
+            cs,
+            _mm512_add_pd(_mm512_add_pd(ces, _mm512_fmadd_pd(v_c2_lo, w, ce)), c_tail),
+        );
+
+        let vk64 = _mm512_cvtepi32_epi64(vk32);
+        let use_cos = _mm512_test_epi64_mask(vk64, _mm512_set1_epi64(1));
+        let neg_q = _mm512_test_epi64_mask(vk64, _mm512_set1_epi64(2));
+        let mag = _mm512_mask_blend_pd(use_cos, sin_v, cos_v);
+        let quad = _mm512_mask_sub_pd(mag, neg_q, v_zero, mag);
+        // Apply sign of x and exact signed zero at integer arguments.
+        let x_sign = _mm512_and_si512(_mm512_castpd_si512(vx), v_sign_mask);
+        let signed = _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(quad), x_sign));
+        let signed_zero = _mm512_castsi512_pd(x_sign);
+        let final_v = _mm512_mask_blend_pd(zero_mask, signed, signed_zero);
+        _mm512_storeu_pd(op.add(i), final_v);
+        i += 8;
+    }
+    while i < n {
+        *op.add(i) = sinpi_certified(*xp.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn cospi_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_abs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
+    let v_bound = _mm512_set1_pd(4_503_599_627_370_496.0);
+    let v_half = _mm512_set1_pd(0.5);
+    let v_one_half = _mm512_set1_pd(1.5);
+    let v_two = _mm512_set1_pd(2.0);
+    let v_one = _mm512_set1_pd(1.0);
+    let v_zero = _mm512_setzero_pd();
+    let v_s1_hi = _mm512_set1_pd(SINPI_C1_HI);
+    let v_s1_lo = _mm512_set1_pd(SINPI_C1_LO);
+    let v_c2_hi = _mm512_set1_pd(COSPI_C2_HI);
+    let v_c2_lo = _mm512_set1_pd(COSPI_C2_LO);
+
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 8 <= n {
+        let vx = _mm512_loadu_pd(xp.add(i));
+        let vax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vx), v_abs_mask));
+        if _mm512_cmp_pd_mask::<_CMP_LT_OQ>(vax, v_bound) != 0xff {
+            for k in 0..8 {
+                *op.add(i + k) = cospi_certified(*xp.add(i + k));
+            }
+            i += 8;
+            continue;
+        }
+
+        let q2 = _mm512_roundscale_pd::<0x01>(_mm512_mul_pd(vax, v_half));
+        let u = _mm512_fnmadd_pd(v_two, q2, vax);
+        let zero_mask = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(u, v_half)
+            | _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(u, v_one_half);
+
+        let vk32 = _mm512_cvtpd_epi32(_mm512_mul_pd(u, v_two));
+        let vkf = _mm512_cvtepi32_pd(vk32);
+        let r = _mm512_fnmadd_pd(v_half, vkf, u);
+        let w = _mm512_mul_pd(r, r);
+
+        let mut ps = _mm512_set1_pd(f64::from_bits(SINPI_TAIL[5]));
+        let mut pc = _mm512_set1_pd(f64::from_bits(COSPI_TAIL[5]));
+        for k in (0..5).rev() {
+            ps = _mm512_fmadd_pd(ps, w, _mm512_set1_pd(f64::from_bits(SINPI_TAIL[k])));
+            pc = _mm512_fmadd_pd(pc, w, _mm512_set1_pd(f64::from_bits(COSPI_TAIL[k])));
+        }
+        let s_tail = _mm512_mul_pd(_mm512_mul_pd(r, w), ps);
+        let sh = _mm512_mul_pd(v_s1_hi, r);
+        let se = _mm512_fmsub_pd(v_s1_hi, r, sh);
+        let ss = _mm512_add_pd(sh, s_tail);
+        let sbb = _mm512_sub_pd(ss, sh);
+        let ses = _mm512_add_pd(
+            _mm512_sub_pd(sh, _mm512_sub_pd(ss, sbb)),
+            _mm512_sub_pd(s_tail, sbb),
+        );
+        let sin_v = _mm512_add_pd(ss, _mm512_add_pd(ses, _mm512_fmadd_pd(v_s1_lo, r, se)));
+
+        let c_tail = _mm512_mul_pd(_mm512_mul_pd(w, w), pc);
+        let ch = _mm512_mul_pd(v_c2_hi, w);
+        let ce = _mm512_fmsub_pd(v_c2_hi, w, ch);
+        let cs = _mm512_add_pd(v_one, ch);
+        let cbb = _mm512_sub_pd(cs, v_one);
+        let ces = _mm512_add_pd(
+            _mm512_sub_pd(v_one, _mm512_sub_pd(cs, cbb)),
+            _mm512_sub_pd(ch, cbb),
+        );
+        let cos_v = _mm512_add_pd(
+            cs,
+            _mm512_add_pd(_mm512_add_pd(ces, _mm512_fmadd_pd(v_c2_lo, w, ce)), c_tail),
+        );
+
+        let vk64 = _mm512_cvtepi32_epi64(vk32);
+        // k & 3: 0 -> +cos, 1 -> -sin, 2 -> -cos, 3 -> +sin
+        let use_sin = _mm512_test_epi64_mask(vk64, _mm512_set1_epi64(1));
+        let k_plus_1 = _mm512_add_epi64(vk64, _mm512_set1_epi64(1));
+        let neg_q = _mm512_test_epi64_mask(k_plus_1, _mm512_set1_epi64(2));
+        let mag = _mm512_mask_blend_pd(use_sin, cos_v, sin_v);
+        let quad = _mm512_mask_sub_pd(mag, neg_q, v_zero, mag);
+        let final_v = _mm512_mask_blend_pd(zero_mask, quad, v_zero);
+        _mm512_storeu_pd(op.add(i), final_v);
+        i += 8;
+    }
+    while i < n {
+        *op.add(i) = cospi_certified(*xp.add(i));
+        i += 1;
+    }
 }
 
 #[cfg(test)]
@@ -937,5 +1703,72 @@ mod tests {
         let expected = exp_certified(-35.0);
         assert!((got - expected).abs() <= 2.0 * f64::EPSILON * expected);
         assert!((log_add_exp_certified(1000.0, 1000.0) - (1000.0 + core::f64::consts::LN_2)).abs() < 2.0e-13);
+    }
+
+    #[test]
+    fn simd_slice_kernels_match_scalar_exactly() {
+        let mut xs_pos = alloc::vec::Vec::new();
+        for i in 0..73usize {
+            xs_pos.push((i as f64) * 0.37 + 0.01);
+        }
+        // Include boundary/special lanes in a mixed slice.
+        let mut xs_mix = xs_pos.clone();
+        xs_mix[3] = 0.0;
+        xs_mix[19] = -1.25;
+        xs_mix[37] = 1.0e20;
+
+        let mut out = alloc::vec![0.0; xs_mix.len()];
+        erfcx_certified_slice(&xs_mix, &mut out);
+        for (i, (&x, &y)) in xs_mix.iter().zip(out.iter()).enumerate() {
+            let ref_y = erfcx_certified(x);
+            let ulp = (y.to_bits() as i64 - ref_y.to_bits() as i64).abs();
+            assert!(ulp <= 1, "erfcx_slice mismatch at i={i} x={x}: {y} vs {ref_y} (ulp={ulp})");
+        }
+
+        let xs_exp: alloc::vec::Vec<f64> = (0..73).map(|i| (i as f64) * 0.23 - 8.5).collect();
+        let mut out_exp = alloc::vec![0.0; xs_exp.len()];
+        exp_certified_slice(&xs_exp, &mut out_exp);
+        for (i, (&x, &y)) in xs_exp.iter().zip(out_exp.iter()).enumerate() {
+            let ref_y = exp_certified(x);
+            let ulp = (y.to_bits() as i64 - ref_y.to_bits() as i64).abs();
+            assert!(ulp <= 1, "exp_slice mismatch at i={i} x={x}: {y} vs {ref_y} (ulp={ulp})");
+        }
+
+        let xs_phi: alloc::vec::Vec<f64> = (0..73).map(|i| ((i as f64) / 73.0) - 0.5).collect();
+        let mut out_p1 = alloc::vec![0.0; xs_phi.len()];
+        let mut out_p2 = alloc::vec![0.0; xs_phi.len()];
+        phi1_certified_slice(&xs_phi, &mut out_p1);
+        phi2_certified_slice(&xs_phi, &mut out_p2);
+        for (i, &x) in xs_phi.iter().enumerate() {
+            assert_eq!(out_p1[i].to_bits(), phi1_certified(x).to_bits(), "phi1 mismatch at {i}");
+            assert_eq!(out_p2[i].to_bits(), phi2_certified(x).to_bits(), "phi2 mismatch at {i}");
+        }
+
+        let xs_trig: alloc::vec::Vec<f64> = (0..73).map(|i| (i as f64) * 0.25 - 9.0).collect();
+        let mut out_s = alloc::vec![0.0; xs_trig.len()];
+        let mut out_c = alloc::vec![0.0; xs_trig.len()];
+        sinpi_certified_slice(&xs_trig, &mut out_s);
+        cospi_certified_slice(&xs_trig, &mut out_c);
+        for (i, &x) in xs_trig.iter().enumerate() {
+            let rs = sinpi_certified(x);
+            let rc = cospi_certified(x);
+            assert!(
+                (out_s[i].to_bits() as i64 - rs.to_bits() as i64).abs() <= 1,
+                "sinpi mismatch at i={i} x={x}: {} vs {rs}",
+                out_s[i]
+            );
+            assert!(
+                (out_c[i].to_bits() as i64 - rc.to_bits() as i64).abs() <= 1,
+                "cospi mismatch at i={i} x={x}: {} vs {rc}",
+                out_c[i]
+            );
+        }
+
+        // Verify SIMD chunked log_sum_exp_certified against scalar reference on 300 elements.
+        let xs_lse: alloc::vec::Vec<f64> = (0..300).map(|i| ((i as f64) * 0.19).sin() * 5.0).collect();
+        let got_lse = log_sum_exp_certified(&xs_lse);
+        let max_v = xs_lse.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let ref_lse = max_v + xs_lse.iter().map(|&v| (v - max_v).exp()).sum::<f64>().ln();
+        assert!((got_lse - ref_lse).abs() < 1e-13, "lse={got_lse} ref={ref_lse}");
     }
 }

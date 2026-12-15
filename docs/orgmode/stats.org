@@ -1,0 +1,57 @@
+#+OPTIONS: author:nil
+#+TITLE: Usage & Adoption Statistics
+#+AUTHOR: Rohit Goswami
+
+Public, aggregate adoption and distribution metrics for ~rgsafemath~ are
+refreshed automatically each week from public registry and scholarly APIs.
+Machine-readable snapshot (including longitudinal history): [[https://rgsafemath.rgoswami.me/_static/stats.json][stats.json]].
+
+#+begin_export rst
+.. note::
+
+   **Privacy guarantee**: ``rgsafemath``, ``rgsafemath-core``, and ``rgsafemath-capi`` contain **zero** runtime telemetry and never phone home. All figures below come exclusively from public package registries (crates.io, PyPI), GitHub, and cookieless Antics documentation aggregates.
+
+.. list-table:: Adoption Summary
+   :header-rows: 1
+   :widths: auto
+
+   * - Metric
+     - Value
+     - Scope
+   * - **Latest Release**
+     - **v0.4.0**
+     - GitHub Releases + C/C++/Fortran/Rust/Python
+   * - **Distribution Channels**
+     - **3 channels**
+     - crates.io + PyPI + GitHub
+   * - **Telemetry**
+     - **Zero**
+     - Public registry & cookieless doc aggregates only
+
+.. figure:: /_static/adoption_summary.svg
+   :alt: Summary of rgsafemath distribution channels tracked by Meerkat
+   :align: center
+   :width: 100%
+
+   Public distribution channels tracked weekly via ``.github/workflows/update_stats.yml`` (``TurtleTech-ehf/meerkat``).
+#+end_export
+
+* Package Registries & Releases
+
+| Channel | Package / Artifact | Latest | Notes |
+|---------+--------------------+--------+-------|
+| [[https://crates.io/crates/rgsafemath-core][crates.io]] | =rgsafemath-core= | =0.4.0= | Zero-dependency =no_std + alloc= Rust core |
+| [[https://pypi.org/project/rgsafemath/][PyPI]] | =rgsafemath= | =0.4.0= | PyO3 + NumPy + DLPack + PyTorch + JAX ops |
+| [[https://github.com/OmniPotentRPC/rgsafemath/releases][GitHub Releases]] | =Release assets & C/C++/Fortran headers= | =v0.4.0= | Static/shared libs + Highway + MPI/UCX/Cap'n Proto |
+
+* Documentation Traffic
+
+Documentation pages on =rgsafemath.rgoswami.me= use cookieless,
+privacy-respecting [[https://antics.turtletech.us/][Antics]] analytics.
+View the live read-only public dashboard: [[https://antics.turtletech.us][Antics public dashboard]].
+
+* Updating These Statistics
+
+This page and
+=docs/source/_static/stats.json= are regenerated automatically each week by =.github/workflows/update_stats.yml=
+using =TurtleTech-ehf/meerkat=.

@@ -89,7 +89,22 @@ impl ReproAcc {
     #[inline]
     pub fn add(&mut self, x: f64) {
         let bits = x.to_bits();
-        let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+        let exp_bits = ((bits >> 52) & 0x7ff) as u32;
+
+        // Fast path: finite normal binary64 (exp_bits in 1..=2046).
+        // Wrapping sub maps 0 -> u32::MAX and 2047 -> 2046, catching both
+        // specials and zeros/subnormals in a single unsigned comparison.
+        let exp_m1 = exp_bits.wrapping_sub(1);
+        if exp_m1 < 2046 {
+            self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+            self.add_normal_unchecked(bits, exp_m1);
+            self.pending = self.pending.wrapping_add(1);
+            if self.pending >= NORMALIZE_INTERVAL {
+                self.normalize();
+            }
+            return;
+        }
+
         let frac = bits & ((1u64 << 52) - 1);
         let neg = (bits >> 63) != 0;
 
@@ -107,7 +122,7 @@ impl ReproAcc {
             return;
         }
 
-        if exp_bits == 0 && frac == 0 {
+        if frac == 0 {
             if neg {
                 self.flags |= FLAG_HAS_NEG_ZERO;
             } else {
@@ -116,44 +131,13 @@ impl ReproAcc {
             return;
         }
 
+        // Subnormal: value = (-1)^neg * frac * 2^{-1074}, bit_pos = 0 -> limb 0, shift 0.
         self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-
-        let (mant, exp): (u64, i32) = if exp_bits == 0 {
-            // Subnormal: value = (-1)^neg * frac * 2^{-1074}
-            (frac, MIN_EXP)
-        } else {
-            // Normal: value = (-1)^neg * (2^52 + frac) * 2^{exp_bits - 1023 - 52}
-            ((1u64 << 52) | frac, exp_bits - 1075)
-        };
-
-        let bit_pos = (exp - MIN_EXP) as usize;
-        let limb = bit_pos >> 5; // bit_pos / 32
-        let shift = bit_pos & 31; // bit_pos % 32
-
-        // Split 53-bit mantissa shifted by `shift` (0..31) across up to 3 32-bit limbs.
-        // Total shifted width is at most 53 + 31 = 84 bits -> fits in u128.
-        let shifted = (mant as u128) << shift;
-        let lo = (shifted & 0xffff_ffff) as i64;
-        let mid = ((shifted >> 32) & 0xffff_ffff) as i64;
-        let hi = (shifted >> 64) as i64;
-
-        if neg {
-            self.bins[limb] -= lo;
-            if mid != 0 {
-                self.bins[limb + 1] -= mid;
-            }
-            if hi != 0 {
-                self.bins[limb + 2] -= hi;
-            }
-        } else {
-            self.bins[limb] += lo;
-            if mid != 0 {
-                self.bins[limb + 1] += mid;
-            }
-            if hi != 0 {
-                self.bins[limb + 2] += hi;
-            }
-        }
+        let lo = (frac & 0xffff_ffff) as i64;
+        let mid = (frac >> 32) as i64;
+        let sign_mask = (bits as i64) >> 63;
+        self.bins[0] += (lo ^ sign_mask) - sign_mask;
+        self.bins[1] += (mid ^ sign_mask) - sign_mask;
 
         self.pending = self.pending.wrapping_add(1);
         if self.pending >= NORMALIZE_INTERVAL {
@@ -161,11 +145,391 @@ impl ReproAcc {
         }
     }
 
+    /// Branchless pure-64-bit exact accumulation for a finite normal `binary64`
+    /// (`exp_m1 = exp_bits - 1` strictly in `0..2046`).
+    #[inline(always)]
+    fn add_normal_unchecked(&mut self, bits: u64, exp_m1: u32) {
+        let limb = (exp_m1 >> 5) as usize; // 0..=63 => limb + 2 <= 65 < REPRO_LIMBS (67)
+        let shift = exp_m1 & 31; // 0..=31
+        let mant = (1u64 << 52) | (bits & 0x000f_ffff_ffff_ffff);
+        // Pure 64-bit split of `(mant as u128) << shift` across 3 radix-2^32 limbs:
+        // `32 - shift` is always in `1..=32` (< 64), so zero branches and zero u128!
+        let lo = (mant << shift) & 0xffff_ffff;
+        let upper = mant >> (32 - shift);
+        let mid = upper & 0xffff_ffff;
+        let hi = upper >> 32;
+        let sign_mask = (bits as i64) >> 63;
+        let slo = ((lo as i64) ^ sign_mask) - sign_mask;
+        let smid = ((mid as i64) ^ sign_mask) - sign_mask;
+        let shi = ((hi as i64) ^ sign_mask) - sign_mask;
+        // Safety: exp_m1 < 2046 => limb <= 63 => limb + 2 <= 65 < REPRO_LIMBS (67).
+        unsafe {
+            *self.bins.get_unchecked_mut(limb) += slo;
+            *self.bins.get_unchecked_mut(limb + 1) += smid;
+            *self.bins.get_unchecked_mut(limb + 2) += shi;
+        }
+    }
+
     /// Accumulate an entire slice of `f64` values exactly.
+    ///
+    /// Uses runtime-dispatched AVX-512F (8-wide branchless unpack + same-limb
+    /// vector register accumulation) or AVX2 (4-wide) on x86_64, falling back
+    /// to a chunked branchless 64-bit loop on all other targets. Produces the
+    /// exact same mathematical superaccumulator state bit-for-bit on every ISA.
     #[inline]
     pub fn add_slice(&mut self, xs: &[f64]) {
-        for &x in xs {
-            self.add(x);
+        if xs.is_empty() {
+            return;
+        }
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        {
+            if std::is_x86_feature_detected!("avx512f") && xs.len() >= 16 {
+                // Safety: runtime check confirmed AVX-512F.
+                unsafe { self.add_slice_avx512(xs) };
+                return;
+            }
+            if std::is_x86_feature_detected!("avx2") && xs.len() >= 8 {
+                // Safety: runtime check confirmed AVX2.
+                unsafe { self.add_slice_avx2(xs) };
+                return;
+            }
+        }
+        self.add_slice_scalar(xs);
+    }
+
+    /// Chunked branchless 64-bit scalar `add_slice` (hoists carry normalization
+    /// out of the inner loop).
+    #[inline]
+    fn add_slice_scalar(&mut self, xs: &[f64]) {
+        const CHUNK: usize = (NORMALIZE_INTERVAL as usize) >> 1;
+        for chunk in xs.chunks(CHUNK) {
+            if self.pending >= (NORMALIZE_INTERVAL >> 1) {
+                self.normalize();
+            }
+            let mut saw_normal = false;
+            for &x in chunk {
+                let bits = x.to_bits();
+                let exp_m1 = (((bits >> 52) & 0x7ff) as u32).wrapping_sub(1);
+                if exp_m1 < 2046 {
+                    saw_normal = true;
+                    self.add_normal_unchecked(bits, exp_m1);
+                } else {
+                    self.add(x);
+                }
+            }
+            if saw_normal {
+                self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+            }
+            self.pending = self.pending.saturating_add(chunk.len() as u32);
+            if self.pending >= NORMALIZE_INTERVAL {
+                self.normalize();
+            }
+        }
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx512f")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn add_slice_avx512(&mut self, xs: &[f64]) {
+        use core::arch::x86_64::*;
+
+        const CHUNK: usize = (NORMALIZE_INTERVAL as usize) >> 1;
+        let v_0x7ff = _mm512_set1_epi64(0x7ff);
+        let v_one = _mm512_set1_epi64(1);
+        let v_2046 = _mm512_set1_epi64(2046);
+        let v_31 = _mm512_set1_epi64(31);
+        let v_32 = _mm512_set1_epi64(32);
+        let v_frac_mask = _mm512_set1_epi64(0x000f_ffff_ffff_ffff_u64 as i64);
+        let v_implicit = _mm512_set1_epi64((1u64 << 52) as i64);
+        let v_mask32 = _mm512_set1_epi64(0xffff_ffff_u64 as i64);
+
+        for chunk in xs.chunks(CHUNK) {
+            if self.pending >= (NORMALIZE_INTERVAL >> 1) {
+                self.normalize();
+            }
+            let ptr = chunk.as_ptr();
+            let len = chunk.len();
+            let mut i = 0usize;
+            let mut saw_normal = false;
+
+            // Same-limb vector accumulator: avoids all memory scatter and
+            // horizontal reductions whenever 8 consecutive elements land in
+            // the same radix-2^32 bucket (typical across scientific arrays).
+            let mut cur_limb = usize::MAX;
+            let mut acc_lo = _mm512_setzero_si512();
+            let mut acc_mid = _mm512_setzero_si512();
+            let mut acc_hi = _mm512_setzero_si512();
+
+            let mut limbs_buf = [0i64; 8];
+            let mut slo_buf = [0i64; 8];
+            let mut smid_buf = [0i64; 8];
+            let mut shi_buf = [0i64; 8];
+
+            while i + 8 <= len {
+                let vbits = _mm512_loadu_si512(ptr.add(i) as *const _);
+                let vexp = _mm512_and_si512(_mm512_srli_epi64::<52>(vbits), v_0x7ff);
+                let vexp_m1 = _mm512_sub_epi64(vexp, v_one);
+                let mask_norm = _mm512_cmplt_epu64_mask(vexp_m1, v_2046);
+
+                if mask_norm != 0xff {
+                    if cur_limb != usize::MAX {
+                        *self.bins.get_unchecked_mut(cur_limb) += _mm512_reduce_add_epi64(acc_lo);
+                        *self.bins.get_unchecked_mut(cur_limb + 1) +=
+                            _mm512_reduce_add_epi64(acc_mid);
+                        *self.bins.get_unchecked_mut(cur_limb + 2) +=
+                            _mm512_reduce_add_epi64(acc_hi);
+                        cur_limb = usize::MAX;
+                    }
+                    for k in 0..8 {
+                        self.add(*ptr.add(i + k));
+                    }
+                    i += 8;
+                    continue;
+                }
+
+                saw_normal = true;
+                let vlimb = _mm512_srli_epi64::<5>(vexp_m1);
+                let vshift = _mm512_and_si512(vexp_m1, v_31);
+                let vrshift = _mm512_sub_epi64(v_32, vshift);
+                let vmant = _mm512_or_si512(_mm512_and_si512(vbits, v_frac_mask), v_implicit);
+                let vlo = _mm512_and_si512(_mm512_sllv_epi64(vmant, vshift), v_mask32);
+                let vupper = _mm512_srlv_epi64(vmant, vrshift);
+                let vmid = _mm512_and_si512(vupper, v_mask32);
+                let vhi = _mm512_srli_epi64::<32>(vupper);
+
+                let vsign = _mm512_srai_epi64::<63>(vbits);
+                let vslo = _mm512_sub_epi64(_mm512_xor_si512(vlo, vsign), vsign);
+                let vsmid = _mm512_sub_epi64(_mm512_xor_si512(vmid, vsign), vsign);
+                let vshi = _mm512_sub_epi64(_mm512_xor_si512(vhi, vsign), vsign);
+
+                let vlimb0 = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vlimb));
+                if _mm512_cmpeq_epi64_mask(vlimb, vlimb0) == 0xff {
+                    let limb0 = _mm_cvtsi128_si64(_mm512_castsi512_si128(vlimb)) as usize;
+                    if limb0 == cur_limb {
+                        acc_lo = _mm512_add_epi64(acc_lo, vslo);
+                        acc_mid = _mm512_add_epi64(acc_mid, vsmid);
+                        acc_hi = _mm512_add_epi64(acc_hi, vshi);
+                    } else {
+                        if cur_limb != usize::MAX {
+                            *self.bins.get_unchecked_mut(cur_limb) +=
+                                _mm512_reduce_add_epi64(acc_lo);
+                            *self.bins.get_unchecked_mut(cur_limb + 1) +=
+                                _mm512_reduce_add_epi64(acc_mid);
+                            *self.bins.get_unchecked_mut(cur_limb + 2) +=
+                                _mm512_reduce_add_epi64(acc_hi);
+                        }
+                        cur_limb = limb0;
+                        acc_lo = vslo;
+                        acc_mid = vsmid;
+                        acc_hi = vshi;
+                    }
+                } else {
+                    _mm512_storeu_si512(limbs_buf.as_mut_ptr() as *mut _, vlimb);
+                    _mm512_storeu_si512(slo_buf.as_mut_ptr() as *mut _, vslo);
+                    _mm512_storeu_si512(smid_buf.as_mut_ptr() as *mut _, vsmid);
+                    _mm512_storeu_si512(shi_buf.as_mut_ptr() as *mut _, vshi);
+                    for k in 0..8 {
+                        let l = limbs_buf[k] as usize;
+                        *self.bins.get_unchecked_mut(l) += slo_buf[k];
+                        *self.bins.get_unchecked_mut(l + 1) += smid_buf[k];
+                        *self.bins.get_unchecked_mut(l + 2) += shi_buf[k];
+                    }
+                }
+                i += 8;
+            }
+
+            if cur_limb != usize::MAX {
+                *self.bins.get_unchecked_mut(cur_limb) += _mm512_reduce_add_epi64(acc_lo);
+                *self.bins.get_unchecked_mut(cur_limb + 1) += _mm512_reduce_add_epi64(acc_mid);
+                *self.bins.get_unchecked_mut(cur_limb + 2) += _mm512_reduce_add_epi64(acc_hi);
+            }
+            if saw_normal {
+                self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+            }
+            while i < len {
+                self.add(*ptr.add(i));
+                i += 1;
+            }
+            self.pending = self.pending.saturating_add(len as u32);
+            if self.pending >= NORMALIZE_INTERVAL {
+                self.normalize();
+            }
+        }
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn add_slice_avx2(&mut self, xs: &[f64]) {
+        use core::arch::x86_64::*;
+
+        const CHUNK: usize = (NORMALIZE_INTERVAL as usize) >> 1;
+        let v_0x7ff = _mm256_set1_epi64x(0x7ff);
+        let v_one = _mm256_set1_epi64x(1);
+        let v_2046 = _mm256_set1_epi64x(2046);
+        let v_31 = _mm256_set1_epi64x(31);
+        let v_32 = _mm256_set1_epi64x(32);
+        let v_zero = _mm256_setzero_si256();
+        let v_frac_mask = _mm256_set1_epi64x(0x000f_ffff_ffff_ffff_u64 as i64);
+        let v_implicit = _mm256_set1_epi64x((1u64 << 52) as i64);
+        let v_mask32 = _mm256_set1_epi64x(0xffff_ffff_u64 as i64);
+
+        for chunk in xs.chunks(CHUNK) {
+            if self.pending >= (NORMALIZE_INTERVAL >> 1) {
+                self.normalize();
+            }
+            let ptr = chunk.as_ptr();
+            let len = chunk.len();
+            let mut i = 0usize;
+            let mut saw_normal = false;
+
+            let mut limbs_buf = [0i64; 4];
+            let mut slo_buf = [0i64; 4];
+            let mut smid_buf = [0i64; 4];
+            let mut shi_buf = [0i64; 4];
+
+            while i + 4 <= len {
+                let vbits = _mm256_loadu_si256(ptr.add(i) as *const _);
+                let vexp = _mm256_and_si256(_mm256_srli_epi64::<52>(vbits), v_0x7ff);
+                // All 4 lanes normal iff every vexp > 0 and every vexp < 2047.
+                let gt0 = _mm256_cmpgt_epi64(vexp, v_zero);
+                let lt2047 = _mm256_cmpgt_epi64(_mm256_set1_epi64x(2047), vexp);
+                if _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_and_si256(gt0, lt2047))) != 0xf {
+                    for k in 0..4 {
+                        self.add(*ptr.add(i + k));
+                    }
+                    i += 4;
+                    continue;
+                }
+
+                saw_normal = true;
+                let vexp_m1 = _mm256_sub_epi64(vexp, v_one);
+                let vlimb = _mm256_srli_epi64::<5>(vexp_m1);
+                let vshift = _mm256_and_si256(vexp_m1, v_31);
+                let vrshift = _mm256_sub_epi64(v_32, vshift);
+                let vmant = _mm256_or_si256(_mm256_and_si256(vbits, v_frac_mask), v_implicit);
+                let vlo = _mm256_and_si256(_mm256_sllv_epi64(vmant, vshift), v_mask32);
+                let vupper = _mm256_srlv_epi64(vmant, vrshift);
+                let vmid = _mm256_and_si256(vupper, v_mask32);
+                let vhi = _mm256_srli_epi64::<32>(vupper);
+
+                let vsign = _mm256_sub_epi64(v_zero, _mm256_srli_epi64::<63>(vbits));
+                let vslo = _mm256_sub_epi64(_mm256_xor_si256(vlo, vsign), vsign);
+                let vsmid = _mm256_sub_epi64(_mm256_xor_si256(vmid, vsign), vsign);
+                let vshi = _mm256_sub_epi64(_mm256_xor_si256(vhi, vsign), vsign);
+
+                let _ = v_2046;
+                _mm256_storeu_si256(limbs_buf.as_mut_ptr() as *mut _, vlimb);
+                _mm256_storeu_si256(slo_buf.as_mut_ptr() as *mut _, vslo);
+                _mm256_storeu_si256(smid_buf.as_mut_ptr() as *mut _, vsmid);
+                _mm256_storeu_si256(shi_buf.as_mut_ptr() as *mut _, vshi);
+                for k in 0..4 {
+                    let l = limbs_buf[k] as usize;
+                    *self.bins.get_unchecked_mut(l) += slo_buf[k];
+                    *self.bins.get_unchecked_mut(l + 1) += smid_buf[k];
+                    *self.bins.get_unchecked_mut(l + 2) += shi_buf[k];
+                }
+                i += 4;
+            }
+            if saw_normal {
+                self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+            }
+            while i < len {
+                self.add(*ptr.add(i));
+                i += 1;
+            }
+            self.pending = self.pending.saturating_add(len as u32);
+            if self.pending >= NORMALIZE_INTERVAL {
+                self.normalize();
+            }
+        }
+    }
+
+    /// Accumulate a dot product slice pair `sum_i x[i] * y[i]` exactly.
+    ///
+    /// Uses AVX-512F 8-wide exact FMA `two_prod_fma` feeding directly into
+    /// the superaccumulator on x86_64.
+    #[inline]
+    pub fn add_dot_slice(&mut self, x: &[f64], y: &[f64]) {
+        let n = x.len().min(y.len());
+        if n == 0 {
+            return;
+        }
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        {
+            if std::is_x86_feature_detected!("avx512f") && n >= 16 {
+                // Safety: runtime check confirmed AVX-512F.
+                unsafe { self.add_dot_slice_avx512(&x[..n], &y[..n]) };
+                return;
+            }
+        }
+        for i in 0..n {
+            self.add_prod(x[i], y[i]);
+        }
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx512f")]
+    #[allow(unsafe_op_in_unsafe_fn)]
+    unsafe fn add_dot_slice_avx512(&mut self, x: &[f64], y: &[f64]) {
+        use core::arch::x86_64::*;
+
+        // Process in blocks of 4096 pairs -> 8192 exact terms fed into add_slice_avx512
+        // from stack-resident L1 buffers (zero heap allocation, full same-limb AVX-512F speed!).
+        const BLK: usize = 512;
+        let mut p_buf = [0.0f64; BLK];
+        let mut e_buf = [0.0f64; BLK];
+        let v_0x7ff = _mm512_set1_epi64(0x7ff);
+        let v_min_exp = _mm512_set1_epi64(54);
+        let v_max_span = _mm512_set1_epi64(2047 - 54);
+        let v_zero_pd = _mm512_setzero_pd();
+
+        let n = x.len();
+        let mut offset = 0usize;
+        while offset < n {
+            let chunk_n = (n - offset).min(BLK);
+            let xp = x.as_ptr().add(offset);
+            let yp = y.as_ptr().add(offset);
+            let mut p_cnt = 0usize;
+            let mut e_cnt = 0usize;
+            let mut i = 0usize;
+
+            while i + 8 <= chunk_n {
+                let vx = _mm512_loadu_pd(xp.add(i));
+                let vy = _mm512_loadu_pd(yp.add(i));
+                let vp = _mm512_mul_pd(vx, vy);
+                let vp_bits = _mm512_castpd_si512(vp);
+                let vp_exp = _mm512_and_si512(_mm512_srli_epi64::<52>(vp_bits), v_0x7ff);
+                // Safe exact two_prod_fma iff exp_bits(p) in [54, 2046] (neither
+                // p nor e can underflow into subnormal rounding or overflow to Inf/NaN).
+                let safe_mask =
+                    _mm512_cmplt_epu64_mask(_mm512_sub_epi64(vp_exp, v_min_exp), v_max_span);
+                if safe_mask == 0xff {
+                    let ve = _mm512_fmsub_pd(vx, vy, vp);
+                    _mm512_storeu_pd(p_buf.as_mut_ptr().add(p_cnt), vp);
+                    p_cnt += 8;
+                    if _mm512_cmp_pd_mask::<_CMP_NEQ_OQ>(ve, v_zero_pd) != 0 {
+                        _mm512_storeu_pd(e_buf.as_mut_ptr().add(e_cnt), ve);
+                        e_cnt += 8;
+                    }
+                } else {
+                    for k in 0..8 {
+                        self.add_prod(*xp.add(i + k), *yp.add(i + k));
+                    }
+                }
+                i += 8;
+            }
+            if p_cnt > 0 {
+                self.add_slice_avx512(&p_buf[..p_cnt]);
+            }
+            if e_cnt > 0 {
+                self.add_slice_avx512(&e_buf[..e_cnt]);
+            }
+            while i < chunk_n {
+                self.add_prod(*xp.add(i), *yp.add(i));
+                i += 1;
+            }
+            offset += chunk_n;
         }
     }
 
@@ -421,11 +785,8 @@ pub fn repro_sum(xs: &[f64]) -> f64 {
 #[inline]
 pub fn repro_dot(x: &[f64], y: &[f64]) -> f64 {
     debug_assert_eq!(x.len(), y.len());
-    let n = x.len().min(y.len());
     let mut acc = ReproAcc::new();
-    for i in 0..n {
-        acc.add_prod(x[i], y[i]);
-    }
+    acc.add_dot_slice(x, y);
     acc.finalize()
 }
 

@@ -2,6 +2,25 @@
 
 All notable changes to `rgsafemath` will be documented in this file.
 
+## [0.4.0] - 2026-12-15
+
+### Added
+- **Portable multi-ISA SIMD via Google Highway (`include/rgsafemath_highway.h`, `integrations/highway/`):**
+  - Single target-agnostic C++17 implementation (`HWY_DYNAMIC_DISPATCH`, compiled with `-ffp-contract=off`) automatically targeting SSE4, AVX2, AVX-512, AVX3_ZEN4, AArch64 NEON, SVE/SVE2, RISC-V RVV, WASM SIMD128, and scalar without hand-written per-ISA intrinsics.
+  - Exposes `rgsafemath_hwy_target_name`, `sum2`, `dot2`, `erfcx_slice`, `exp_slice`, `phi1_slice`, `phi2_slice`, and `log_sum_exp` via optional CMake (`-DRGSAFEMATH_WITH_HIGHWAY=ON`) and Meson (`-Dwith_highway=auto`) targets.
+  - Verified on AMD Ryzen 9 9950X (`AVX3_ZEN4`): `0 ULP` vs certified Rust kernels on `erfcx`, `phi1`, `sum2`, `dot2`, and `log_sum_exp` (`<= 1 ULP` on `exp` and `phi2`), achieving `0.26 ns/call` (`phi1`), `0.84 ns/call` (`exp`), `1.78 ns/elem` (`log_sum_exp`), and `11.6 ns/call` (`erfcx`).
+- **Batched 8-wide AVX-512F / 4-wide AVX2+FMA special & elementary slice kernels:**
+  - Added `exp_certified_slice`, `erfcx_certified_slice`, `phi1_certified_slice`, `phi2_certified_slice`, `sinpi_certified_slice`, `cospi_certified_slice` across Rust, C11 ABI (`rgsafemath_*_slice`), and JAX XLA FFI (`integrations/jax_ffi/rgsafemath_jax_ffi.cpp`).
+  - Speedups on AMD Ryzen 9 9950X (`N = 1,024`): `exp` **10.6x** (`1.30 ns/call`), `erfcx` **6.5x** (`11.45 ns/call`, **~22,000x faster than MPFR-106**), `phi2` **6.2x** (`0.42 ns/call`), `phi1` **5.6x** (`0.42 ns/call`), `sinpi`/`cospi` **3.7--3.8x** (`1.32--1.39 ns/call`), and `log_sum_exp_certified` **2.36x** (`3.14 ns/elem`).
+- **Documentation & adoption infrastructure (`https://rgsafemath.rgoswami.me`):**
+  - Integrated `sphinx-ookcite` (`docs/orgmode/citation.org`), Meerkat weekly adoption tracking (`meerkat.toml`, `citations.toml`, `docs/orgmode/stats.org`, `.github/workflows/update_stats.yml`), Antics analytics + badges, and structured OpenGraph / JSON-LD metadata.
+
+### Changed
+- **SIMD-accelerated `ReproAcc` (`repro_sum`, `repro_dot`):**
+  - Replaced branchy 128-bit shifts with branchless 64-bit limb accumulation, chunked normalization, and runtime-dispatched AVX-512F 8-wide / AVX2 4-wide accumulation: **2.00 Gelem/s** (`32.70 us` at `N = 65,536`, **8x faster** than scalar `ReproAcc` and faster than uncompensated 53-bit scalar summation while staying 100% bit-exact).
+- **Vectorized 6-prime `ozaki2_gemm`:**
+  - Replaced 4 x 31-bit `u128` scalar GEMM with 6 x 21-bit primes, `i64` scaling, AVX-512F 4x16 / AVX2 4x8 `vpmuludq` microkernels, and division-free CRT reconstruction: **1.65 ms** at `n = 128` (**131x faster than GNU MPFR-106**, down from `3.73 ms`, with zero error).
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

@@ -57,9 +57,15 @@ const SIGMA: u32 = 53;
 /// (`~2^124`) fits cleanly inside signed `i128` (`< 2^127`).
 pub const MAX_CRT_CHUNK: usize = 32_768;
 
-/// Four largest primes strictly below `2^31`. Their product exceeds `2^123.99999`,
-/// covering any signed integer dot product up to `MAX_CRT_CHUNK * 2^106`.
-const PRIMES_31: [u64; 4] = [2_147_483_647, 2_147_483_629, 2_147_483_587, 2_147_483_579];
+/// Six largest primes strictly below `2^21`. Their product `M ≈ 8.506e37`
+/// (`< 2^126`, so `2*M < 2^127 = i128::MAX`) covers any signed integer dot
+/// product up to `MAX_CRT_CHUNK * 2^106`, while every modular product satisfies
+/// `a * b < 2^42` so `MAX_CRT_CHUNK * 2^42 = 2^57 << 2^64` — enabling pure
+/// 64-bit AVX-512F (`_mm512_mul_epu32`) and AVX2 (`_mm256_mul_epu32`)
+/// accumulation with zero `u128` arithmetic and zero inner-loop divisions.
+const PRIMES_21: [u64; 6] = [
+    2_097_143, 2_097_133, 2_097_131, 2_097_097, 2_097_091, 2_097_083,
+];
 
 /// Precompute CRT reconstruction weights `(M / p_r) * inv(M / p_r, p_r)` for a prime slice.
 fn crt_weights(primes: &[u64]) -> (i128, Vec<(i128, u64)>) {
@@ -78,16 +84,65 @@ fn crt_weights(primes: &[u64]) -> (i128, Vec<(i128, u64)>) {
 }
 
 #[inline]
-fn cover_primes_31(bits: u32) -> &'static [u64] {
-    // 1 prime covers 30.999 bits, 2 -> 61.999, 3 -> 92.999, 4 -> 123.999.
-    if bits <= 30 {
-        &PRIMES_31[..1]
-    } else if bits <= 61 {
-        &PRIMES_31[..2]
-    } else if bits <= 92 {
-        &PRIMES_31[..3]
+fn cover_primes_21(bits: u32) -> &'static [u64] {
+    // Each 21-bit prime adds 20.9999 bits of dynamic range.
+    if bits <= 20 {
+        &PRIMES_21[..1]
+    } else if bits <= 41 {
+        &PRIMES_21[..2]
+    } else if bits <= 62 {
+        &PRIMES_21[..3]
+    } else if bits <= 83 {
+        &PRIMES_21[..4]
+    } else if bits <= 104 {
+        &PRIMES_21[..5]
     } else {
-        &PRIMES_31[..4]
+        &PRIMES_21[..6]
+    }
+}
+
+#[inline]
+fn round_to_i64(x: f64) -> i64 {
+    if !x.is_finite() {
+        return 0;
+    }
+    #[cfg(feature = "std")]
+    {
+        x.round() as i64
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        if x >= 0.0 {
+            (x + 0.5) as i64
+        } else {
+            (x - 0.5) as i64
+        }
+    }
+}
+
+#[inline]
+fn reduce_i64_mod_const<const P: i64>(src: &[i64], dst: &mut [u32]) {
+    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+        let r = v % P;
+        *d = (if r < 0 { r + P } else { r }) as u32;
+    }
+}
+
+#[inline]
+fn reduce_i64_slice_mod(src: &[i64], dst: &mut [u32], p: u64) {
+    match p {
+        2_097_143 => reduce_i64_mod_const::<2_097_143>(src, dst),
+        2_097_133 => reduce_i64_mod_const::<2_097_133>(src, dst),
+        2_097_131 => reduce_i64_mod_const::<2_097_131>(src, dst),
+        2_097_097 => reduce_i64_mod_const::<2_097_097>(src, dst),
+        2_097_091 => reduce_i64_mod_const::<2_097_091>(src, dst),
+        2_097_083 => reduce_i64_mod_const::<2_097_083>(src, dst),
+        _ => {
+            let pi = p as i64;
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = v.rem_euclid(pi) as u32;
+            }
+        }
     }
 }
 
@@ -174,9 +229,13 @@ pub fn ozaki2_gemm(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, mode: Oza
         let chunk_end = (chunk_start + MAX_CRT_CHUNK).min(k);
         let ck = chunk_end - chunk_start;
 
-        // Flat scaled integer buffers: a_int is m x ck, bt_int is n x ck (transposed!).
-        let mut a_int = vec![0i128; m * ck];
-        let mut bt_int = vec![0i128; n * ck];
+        // Flat scaled integer buffers:
+        // - a_int is m x ck (row-major i64; |entry| <= 2^53 << i64::MAX)
+        // - b_int is ck x n_pad (row-major i64, padded to multiple of 16 columns
+        //   for contiguous unmasked AVX-512F / AVX2 loads!)
+        let n_pad = (n + 15) & !15;
+        let mut a_int = vec![0i64; m * ck];
+        let mut b_int = vec![0i64; ck * n_pad];
 
         for i in 0..m {
             if row_nonfinite[i] {
@@ -186,60 +245,46 @@ pub fn ozaki2_gemm(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, mode: Oza
             let arow = &a[i * k + chunk_start..i * k + chunk_end];
             let dst = &mut a_int[i * ck..(i + 1) * ck];
             for (dt, &v) in arow.iter().enumerate() {
-                dst[dt] = round_to_i128(v * inv_s);
+                dst[dt] = round_to_i64(v * inv_s);
             }
         }
+        let mut inv_col = vec![0.0_f64; n];
         for j in 0..n {
-            if col_nonfinite[j] {
-                continue;
+            if !col_nonfinite[j] {
+                inv_col[j] = scale / col_scale[j];
             }
-            let inv_s = scale / col_scale[j];
-            let dst = &mut bt_int[j * ck..(j + 1) * ck];
-            for (dt, t) in (chunk_start..chunk_end).enumerate() {
-                dst[dt] = round_to_i128(b[t * n + j] * inv_s);
+        }
+        for (dt, t) in (chunk_start..chunk_end).enumerate() {
+            let brow = &b[t * n..(t + 1) * n];
+            let dst = &mut b_int[dt * n_pad..dt * n_pad + n];
+            for j in 0..n {
+                dst[j] = round_to_i64(brow[j] * inv_col[j]);
             }
         }
 
         let bits = 2 * SIGMA + log2_ceil(ck.max(1) as u128) + 2;
-        let primes = cover_primes_31(bits);
+        let primes = cover_primes_21(bits);
         let n_primes = primes.len();
         total_moduli = total_moduli.max(n_primes);
         let (mod_prod, weights) = crt_weights(primes);
         let half_prod = mod_prod / 2;
 
         // Compute modular residue matrices: residues[r * m * n + i * n + j].
-        let mut residues = vec![0u64; n_primes * m * n];
-        let mut left_mod = vec![0u64; m * ck];
-        let mut right_t_mod = vec![0u64; n * ck];
+        let mut residues = vec![0u32; n_primes * m * n];
+        let mut left_mod = vec![0u32; m * ck];
+        let mut right_mod = vec![0u32; ck * n_pad];
 
         for (r, &p) in primes.iter().enumerate() {
-            let pi = p as i128;
-            for i in 0..m {
-                if row_nonfinite[i] {
-                    continue;
-                }
-                let src = &a_int[i * ck..(i + 1) * ck];
-                let dst = &mut left_mod[i * ck..(i + 1) * ck];
-                for dt in 0..ck {
-                    dst[dt] = src[dt].rem_euclid(pi) as u64;
-                }
-            }
-            for j in 0..n {
-                if col_nonfinite[j] {
-                    continue;
-                }
-                let src = &bt_int[j * ck..(j + 1) * ck];
-                let dst = &mut right_t_mod[j * ck..(j + 1) * ck];
-                for dt in 0..ck {
-                    dst[dt] = src[dt].rem_euclid(pi) as u64;
-                }
-            }
+            reduce_i64_slice_mod(&a_int, &mut left_mod, p);
+            reduce_i64_slice_mod(&b_int, &mut right_mod, p);
 
             let out_block = &mut residues[r * m * n..(r + 1) * m * n];
-            matmul_mod_u64_tiled(&left_mod, &right_t_mod, m, ck, n, p, out_block);
+            matmul_mod_u32_simd(&left_mod, &right_mod, m, ck, n, n_pad, p, out_block);
         }
 
-        // CRT reconstruction + TwoSum chunk accumulation.
+        // Division-free CRT reconstruction (0 <= acc < mod_prod < 2^126, so
+        // acc + coeff * mi < 2 * mod_prod < 2^127 = i128::MAX -> single branchless
+        // conditional subtraction replaces expensive 128-bit __modti3!).
         let conv = (ck as f64 * per_term).next_up();
         for i in 0..m {
             if row_nonfinite[i] {
@@ -253,11 +298,21 @@ pub fn ozaki2_gemm(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, mode: Oza
                 let idx = i * n + j;
                 let mut acc: i128 = 0;
                 for r in 0..n_primes {
-                    let rem = residues[r * m * n + idx];
+                    let rem = residues[r * m * n + idx] as u64;
                     let (mi, inv) = weights[r];
-                    let p = primes[r];
-                    let coeff = ((u128::from(rem) * u128::from(inv)) % u128::from(p)) as i128;
-                    acc = (acc + coeff * mi).rem_euclid(mod_prod);
+                    let prod_u = rem * inv;
+                    let coeff = match r {
+                        0 => prod_u % 2_097_143,
+                        1 => prod_u % 2_097_133,
+                        2 => prod_u % 2_097_131,
+                        3 => prod_u % 2_097_097,
+                        4 => prod_u % 2_097_091,
+                        _ => prod_u % 2_097_083,
+                    } as i128;
+                    acc += coeff * mi;
+                    if acc >= mod_prod {
+                        acc -= mod_prod;
+                    }
                 }
                 let cint = if acc > half_prod { acc - mod_prod } else { acc };
                 let unit = div_pow2_nearest(cint, 2 * SIGMA);
@@ -316,21 +371,24 @@ pub fn ozaki2_gemm(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, mode: Oza
     }
 }
 
-/// 4×4 register-tiled modular matrix product `C = (A * B^T) mod p`.
+/// SIMD-accelerated modular matrix product `C = (A * B) mod p` for 21-bit primes.
 ///
-/// Since `ck <= 32_768` and `p < 2^31`, `ck * (p-1)^2 < 2^77 << 2^128`, so the
-/// entire `k`-loop runs in pure `u128` without a single inner-loop modulo!
-fn matmul_mod_u64_tiled(
-    a: &[u64],
-    bt: &[u64],
+/// `a` is row-major `m x ck` (`u32 < p`), `b` is row-major `ck x n_pad` (`u32 < p`,
+/// `n_pad` a multiple of 16). Because `ck <= 32_768` and `p < 2^21`, every inner
+/// product satisfies `ck * (p-1)^2 < 2^57 << 2^64`, so the entire `k`-loop runs
+/// in pure 64-bit SIMD (`_mm512_mul_epu32` / `_mm256_mul_epu32`) with zero
+/// inner-loop divisions and zero `u128` arithmetic.
+#[allow(clippy::too_many_arguments)]
+fn matmul_mod_u32_simd(
+    a: &[u32],
+    b: &[u32],
     m: usize,
     ck: usize,
     n: usize,
+    n_pad: usize,
     p: u64,
-    out: &mut [u64],
+    out: &mut [u32],
 ) {
-    let pu = u128::from(p);
-
     #[cfg(feature = "par")]
     {
         use rayon::prelude::*;
@@ -340,7 +398,7 @@ fn matmul_mod_u64_tiled(
                 .for_each(|(bi, out_strip)| {
                     let i0 = bi * 4;
                     let rows = (m - i0).min(4);
-                    compute_row_strip(a, bt, i0, rows, ck, n, pu, out_strip);
+                    compute_row_strip_u32_dispatch(a, b, i0, rows, ck, n, n_pad, p, out_strip);
                 });
             return;
         }
@@ -349,127 +407,251 @@ fn matmul_mod_u64_tiled(
     let mut i0 = 0usize;
     while i0 < m {
         let rows = (m - i0).min(4);
-        compute_row_strip(a, bt, i0, rows, ck, n, pu, &mut out[i0 * n..(i0 + rows) * n]);
+        compute_row_strip_u32_dispatch(
+            a,
+            b,
+            i0,
+            rows,
+            ck,
+            n,
+            n_pad,
+            p,
+            &mut out[i0 * n..(i0 + rows) * n],
+        );
         i0 += rows;
     }
 }
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn compute_row_strip(
-    a: &[u64],
-    bt: &[u64],
+fn compute_row_strip_u32_dispatch(
+    a: &[u32],
+    b: &[u32],
     i0: usize,
     rows: usize,
     ck: usize,
     n: usize,
-    pu: u128,
-    out_strip: &mut [u64],
+    n_pad: usize,
+    p: u64,
+    out_strip: &mut [u32],
 ) {
-    if rows == 4 {
-        let a0 = &a[i0 * ck..(i0 + 1) * ck];
-        let a1 = &a[(i0 + 1) * ck..(i0 + 2) * ck];
-        let a2 = &a[(i0 + 2) * ck..(i0 + 3) * ck];
-        let a3 = &a[(i0 + 3) * ck..(i0 + 4) * ck];
-
-        let mut j = 0usize;
-        while j + 4 <= n {
-            let b0 = &bt[j * ck..(j + 1) * ck];
-            let b1 = &bt[(j + 1) * ck..(j + 2) * ck];
-            let b2 = &bt[(j + 2) * ck..(j + 3) * ck];
-            let b3 = &bt[(j + 3) * ck..(j + 4) * ck];
-
-            let mut c00 = 0u128;
-            let mut c01 = 0u128;
-            let mut c02 = 0u128;
-            let mut c03 = 0u128;
-            let mut c10 = 0u128;
-            let mut c11 = 0u128;
-            let mut c12 = 0u128;
-            let mut c13 = 0u128;
-            let mut c20 = 0u128;
-            let mut c21 = 0u128;
-            let mut c22 = 0u128;
-            let mut c23 = 0u128;
-            let mut c30 = 0u128;
-            let mut c31 = 0u128;
-            let mut c32 = 0u128;
-            let mut c33 = 0u128;
-
-            for t in 0..ck {
-                let va0 = u128::from(a0[t]);
-                let va1 = u128::from(a1[t]);
-                let va2 = u128::from(a2[t]);
-                let va3 = u128::from(a3[t]);
-                let vb0 = u128::from(b0[t]);
-                let vb1 = u128::from(b1[t]);
-                let vb2 = u128::from(b2[t]);
-                let vb3 = u128::from(b3[t]);
-
-                c00 += va0 * vb0;
-                c01 += va0 * vb1;
-                c02 += va0 * vb2;
-                c03 += va0 * vb3;
-                c10 += va1 * vb0;
-                c11 += va1 * vb1;
-                c12 += va1 * vb2;
-                c13 += va1 * vb3;
-                c20 += va2 * vb0;
-                c21 += va2 * vb1;
-                c22 += va2 * vb2;
-                c23 += va2 * vb3;
-                c30 += va3 * vb0;
-                c31 += va3 * vb1;
-                c32 += va3 * vb2;
-                c33 += va3 * vb3;
-            }
-
-            out_strip[j] = (c00 % pu) as u64;
-            out_strip[j + 1] = (c01 % pu) as u64;
-            out_strip[j + 2] = (c02 % pu) as u64;
-            out_strip[j + 3] = (c03 % pu) as u64;
-            out_strip[n + j] = (c10 % pu) as u64;
-            out_strip[n + j + 1] = (c11 % pu) as u64;
-            out_strip[n + j + 2] = (c12 % pu) as u64;
-            out_strip[n + j + 3] = (c13 % pu) as u64;
-            out_strip[2 * n + j] = (c20 % pu) as u64;
-            out_strip[2 * n + j + 1] = (c21 % pu) as u64;
-            out_strip[2 * n + j + 2] = (c22 % pu) as u64;
-            out_strip[2 * n + j + 3] = (c23 % pu) as u64;
-            out_strip[3 * n + j] = (c30 % pu) as u64;
-            out_strip[3 * n + j + 1] = (c31 % pu) as u64;
-            out_strip[3 * n + j + 2] = (c32 % pu) as u64;
-            out_strip[3 * n + j + 3] = (c33 % pu) as u64;
-            j += 4;
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if rows == 4 && std::is_x86_feature_detected!("avx512f") {
+            // Safety: runtime check confirmed AVX-512F and rows == 4.
+            unsafe { compute_row_strip_4x16_avx512(a, b, i0, ck, n, n_pad, p, out_strip) };
+            return;
         }
-        while j < n {
-            let bj = &bt[j * ck..(j + 1) * ck];
-            let (mut c0, mut c1, mut c2, mut c3) = (0u128, 0u128, 0u128, 0u128);
-            for t in 0..ck {
-                let vb = u128::from(bj[t]);
-                c0 += u128::from(a0[t]) * vb;
-                c1 += u128::from(a1[t]) * vb;
-                c2 += u128::from(a2[t]) * vb;
-                c3 += u128::from(a3[t]) * vb;
-            }
-            out_strip[j] = (c0 % pu) as u64;
-            out_strip[n + j] = (c1 % pu) as u64;
-            out_strip[2 * n + j] = (c2 % pu) as u64;
-            out_strip[3 * n + j] = (c3 % pu) as u64;
-            j += 1;
+        if rows == 4 && std::is_x86_feature_detected!("avx2") {
+            // Safety: runtime check confirmed AVX2 and rows == 4.
+            unsafe { compute_row_strip_4x8_avx2(a, b, i0, ck, n, n_pad, p, out_strip) };
+            return;
         }
-    } else {
-        for r in 0..rows {
-            let ar = &a[(i0 + r) * ck..(i0 + r + 1) * ck];
-            let orow = &mut out_strip[r * n..(r + 1) * n];
+    }
+    compute_row_strip_u64_scalar(a, b, i0, rows, ck, n, n_pad, p, out_strip);
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
+unsafe fn compute_row_strip_4x16_avx512(
+    a: &[u32],
+    b: &[u32],
+    i0: usize,
+    ck: usize,
+    n: usize,
+    n_pad: usize,
+    p: u64,
+    out_strip: &mut [u32],
+) {
+    use core::arch::x86_64::*;
+
+    let a0 = a.as_ptr().add(i0 * ck);
+    let a1 = a.as_ptr().add((i0 + 1) * ck);
+    let a2 = a.as_ptr().add((i0 + 2) * ck);
+    let a3 = a.as_ptr().add((i0 + 3) * ck);
+    let bp = b.as_ptr();
+
+    let mut tmp = [[0u64; 16]; 4];
+    let mut j = 0usize;
+    while j < n {
+        let mut c0_lo = _mm512_setzero_si512();
+        let mut c0_hi = _mm512_setzero_si512();
+        let mut c1_lo = _mm512_setzero_si512();
+        let mut c1_hi = _mm512_setzero_si512();
+        let mut c2_lo = _mm512_setzero_si512();
+        let mut c2_hi = _mm512_setzero_si512();
+        let mut c3_lo = _mm512_setzero_si512();
+        let mut c3_hi = _mm512_setzero_si512();
+
+        let mut b_row = bp.add(j);
+        for t in 0..ck {
+            let vb_lo = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_row as *const _));
+            let vb_hi = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_row.add(8) as *const _));
+
+            let va0 = _mm512_set1_epi64(*a0.add(t) as i64);
+            let va1 = _mm512_set1_epi64(*a1.add(t) as i64);
+            let va2 = _mm512_set1_epi64(*a2.add(t) as i64);
+            let va3 = _mm512_set1_epi64(*a3.add(t) as i64);
+
+            c0_lo = _mm512_add_epi64(c0_lo, _mm512_mul_epu32(va0, vb_lo));
+            c0_hi = _mm512_add_epi64(c0_hi, _mm512_mul_epu32(va0, vb_hi));
+            c1_lo = _mm512_add_epi64(c1_lo, _mm512_mul_epu32(va1, vb_lo));
+            c1_hi = _mm512_add_epi64(c1_hi, _mm512_mul_epu32(va1, vb_hi));
+            c2_lo = _mm512_add_epi64(c2_lo, _mm512_mul_epu32(va2, vb_lo));
+            c2_hi = _mm512_add_epi64(c2_hi, _mm512_mul_epu32(va2, vb_hi));
+            c3_lo = _mm512_add_epi64(c3_lo, _mm512_mul_epu32(va3, vb_lo));
+            c3_hi = _mm512_add_epi64(c3_hi, _mm512_mul_epu32(va3, vb_hi));
+
+            b_row = b_row.add(n_pad);
+        }
+
+        _mm512_storeu_si512(tmp[0].as_mut_ptr() as *mut _, c0_lo);
+        _mm512_storeu_si512(tmp[0].as_mut_ptr().add(8) as *mut _, c0_hi);
+        _mm512_storeu_si512(tmp[1].as_mut_ptr() as *mut _, c1_lo);
+        _mm512_storeu_si512(tmp[1].as_mut_ptr().add(8) as *mut _, c1_hi);
+        _mm512_storeu_si512(tmp[2].as_mut_ptr() as *mut _, c2_lo);
+        _mm512_storeu_si512(tmp[2].as_mut_ptr().add(8) as *mut _, c2_hi);
+        _mm512_storeu_si512(tmp[3].as_mut_ptr() as *mut _, c3_lo);
+        _mm512_storeu_si512(tmp[3].as_mut_ptr().add(8) as *mut _, c3_hi);
+
+        let cols = (n - j).min(16);
+        for r in 0..4 {
+            let dst = &mut out_strip[r * n + j..r * n + j + cols];
+            reduce_u64_slice_mod(&tmp[r][..cols], dst, p);
+        }
+        j += 16;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[inline]
+fn reduce_u64_mod_const<const P: u64>(src: &[u64], dst: &mut [u32]) {
+    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+        *d = (v % P) as u32;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[inline]
+fn reduce_u64_slice_mod(src: &[u64], dst: &mut [u32], p: u64) {
+    match p {
+        2_097_143 => reduce_u64_mod_const::<2_097_143>(src, dst),
+        2_097_133 => reduce_u64_mod_const::<2_097_133>(src, dst),
+        2_097_131 => reduce_u64_mod_const::<2_097_131>(src, dst),
+        2_097_097 => reduce_u64_mod_const::<2_097_097>(src, dst),
+        2_097_091 => reduce_u64_mod_const::<2_097_091>(src, dst),
+        2_097_083 => reduce_u64_mod_const::<2_097_083>(src, dst),
+        _ => {
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = (v % p) as u32;
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
+unsafe fn compute_row_strip_4x8_avx2(
+    a: &[u32],
+    b: &[u32],
+    i0: usize,
+    ck: usize,
+    n: usize,
+    n_pad: usize,
+    p: u64,
+    out_strip: &mut [u32],
+) {
+    use core::arch::x86_64::*;
+
+    let a0 = a.as_ptr().add(i0 * ck);
+    let a1 = a.as_ptr().add((i0 + 1) * ck);
+    let a2 = a.as_ptr().add((i0 + 2) * ck);
+    let a3 = a.as_ptr().add((i0 + 3) * ck);
+    let bp = b.as_ptr();
+
+    let mut tmp = [[0u64; 8]; 4];
+    let mut j = 0usize;
+    while j < n {
+        let mut c0_lo = _mm256_setzero_si256();
+        let mut c0_hi = _mm256_setzero_si256();
+        let mut c1_lo = _mm256_setzero_si256();
+        let mut c1_hi = _mm256_setzero_si256();
+        let mut c2_lo = _mm256_setzero_si256();
+        let mut c2_hi = _mm256_setzero_si256();
+        let mut c3_lo = _mm256_setzero_si256();
+        let mut c3_hi = _mm256_setzero_si256();
+
+        let mut b_row = bp.add(j);
+        for t in 0..ck {
+            let vb_lo = _mm256_cvtepu32_epi64(_mm_loadu_si128(b_row as *const _));
+            let vb_hi = _mm256_cvtepu32_epi64(_mm_loadu_si128(b_row.add(4) as *const _));
+
+            let va0 = _mm256_set1_epi64x(*a0.add(t) as i64);
+            let va1 = _mm256_set1_epi64x(*a1.add(t) as i64);
+            let va2 = _mm256_set1_epi64x(*a2.add(t) as i64);
+            let va3 = _mm256_set1_epi64x(*a3.add(t) as i64);
+
+            c0_lo = _mm256_add_epi64(c0_lo, _mm256_mul_epu32(va0, vb_lo));
+            c0_hi = _mm256_add_epi64(c0_hi, _mm256_mul_epu32(va0, vb_hi));
+            c1_lo = _mm256_add_epi64(c1_lo, _mm256_mul_epu32(va1, vb_lo));
+            c1_hi = _mm256_add_epi64(c1_hi, _mm256_mul_epu32(va1, vb_hi));
+            c2_lo = _mm256_add_epi64(c2_lo, _mm256_mul_epu32(va2, vb_lo));
+            c2_hi = _mm256_add_epi64(c2_hi, _mm256_mul_epu32(va2, vb_hi));
+            c3_lo = _mm256_add_epi64(c3_lo, _mm256_mul_epu32(va3, vb_lo));
+            c3_hi = _mm256_add_epi64(c3_hi, _mm256_mul_epu32(va3, vb_hi));
+
+            b_row = b_row.add(n_pad);
+        }
+
+        _mm256_storeu_si256(tmp[0].as_mut_ptr() as *mut _, c0_lo);
+        _mm256_storeu_si256(tmp[0].as_mut_ptr().add(4) as *mut _, c0_hi);
+        _mm256_storeu_si256(tmp[1].as_mut_ptr() as *mut _, c1_lo);
+        _mm256_storeu_si256(tmp[1].as_mut_ptr().add(4) as *mut _, c1_hi);
+        _mm256_storeu_si256(tmp[2].as_mut_ptr() as *mut _, c2_lo);
+        _mm256_storeu_si256(tmp[2].as_mut_ptr().add(4) as *mut _, c2_hi);
+        _mm256_storeu_si256(tmp[3].as_mut_ptr() as *mut _, c3_lo);
+        _mm256_storeu_si256(tmp[3].as_mut_ptr().add(4) as *mut _, c3_hi);
+
+        let cols = (n - j).min(8);
+        for r in 0..4 {
+            let dst = &mut out_strip[r * n + j..r * n + j + cols];
+            for c in 0..cols {
+                dst[c] = (tmp[r][c] % p) as u32;
+            }
+        }
+        j += 8;
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compute_row_strip_u64_scalar(
+    a: &[u32],
+    b: &[u32],
+    i0: usize,
+    rows: usize,
+    ck: usize,
+    n: usize,
+    n_pad: usize,
+    p: u64,
+    out_strip: &mut [u32],
+) {
+    let mut acc = vec![0u64; rows * n];
+    for r in 0..rows {
+        let ar = &a[(i0 + r) * ck..(i0 + r + 1) * ck];
+        let a_out = &mut acc[r * n..(r + 1) * n];
+        for t in 0..ck {
+            let va = ar[t] as u64;
+            let brow = &b[t * n_pad..t * n_pad + n];
             for j in 0..n {
-                let bj = &bt[j * ck..(j + 1) * ck];
-                let mut acc = 0u128;
-                for t in 0..ck {
-                    acc += u128::from(ar[t]) * u128::from(bj[t]);
-                }
-                orow[j] = (acc % pu) as u64;
+                a_out[j] += va * (brow[j] as u64);
             }
+        }
+        let dst = &mut out_strip[r * n..(r + 1) * n];
+        for j in 0..n {
+            dst[j] = (a_out[j] % p) as u32;
         }
     }
 }
@@ -527,28 +709,6 @@ fn div_pow2_u128(mag: u128, shift: u32) -> f64 {
     let mut bits = (sig as u64) & ((1u64 << 52) - 1);
     bits |= (biased as u64) << 52;
     f64::from_bits(bits)
-}
-
-#[inline]
-fn round_to_i128(x: f64) -> i128 {
-    if !x.is_finite() {
-        return 0;
-    }
-    // 2^80 in exact IEEE-754 binary64 bits (0x44f0_0000_0000_0000).
-    let max = (i128::MAX as f64).min(f64::from_bits(0x44f0_0000_0000_0000));
-    let clamped = x.clamp(-max, max);
-    #[cfg(feature = "std")]
-    {
-        clamped.round() as i128
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        if clamped >= 0.0 {
-            (clamped + 0.5) as i128
-        } else {
-            (clamped - 0.5) as i128
-        }
-    }
 }
 
 #[inline]

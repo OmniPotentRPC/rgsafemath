@@ -1,0 +1,96 @@
+schema_version = 1
+
+[meta]
+software = "rgsafemath"
+slug = "rgsafemath"
+env_disable = "RGSAFEMATH_NO_CITE"
+bibtex_filename = "rgsafemath_citations.bib"
+banner_header = "Please cite the following works for the certified numerical kernels used in this rgsafemath run:"
+
+[[entries]]
+key = "rgsafemath_software"
+label = "rgsafemath"
+own = true
+always = true
+doi = ""
+citation = "Goswami, rgsafemath: Certified Compensated Floating-Point, Ozaki Scheme II, and Sollya Elementary Kernels (https://rgsafemath.rgoswami.me)"
+trigger = "Base rgsafemath library (always included)"
+bibtex = '''@software{goswami_rgsafemath,
+  author = {Goswami, Rohit},
+  title  = {rgsafemath: Certified Compensated Floating-Point, Ozaki Scheme II, and Sollya Elementary Kernels},
+  year   = {2026},
+  url    = {https://github.com/OmniPotentRPC/rgsafemath}
+}'''
+
+[[entries]]
+key = "ogita_rump_oishi_2005"
+label = "Ogita, Rump & Oishi (2005)"
+own = false
+always = false
+doi = "10.1137/030601818"
+citation = "Ogita, Rump, & Oishi, SIAM J. Sci. Comput. 26(6), 1955-1988 (2005)"
+trigger = "Compensated EFT reductions (sum2, dot2, sum_k, dot_k)"
+bibtex = '''@article{ogitaAccurateSumDot2005,
+  author  = {Ogita, Takeshi and Rump, Siegfried M. and Oishi, Shin'ichi},
+  title   = {Accurate Sum and Dot Product},
+  journal = {SIAM Journal on Scientific Computing},
+  volume  = {26},
+  number  = {6},
+  pages   = {1955--1988},
+  year    = {2005},
+  doi     = {10.1137/030601818}
+}'''
+
+[[entries]]
+key = "ozaki_2025_scheme2"
+label = "Ozaki et al. (2025)"
+own = false
+always = false
+doi = "10.1007/s11075-025-02096-2"
+citation = "Ozaki, Uchino, & Imamura, Numerical Algorithms (2025)"
+trigger = "CRT-based exact/certified matrix multiplication (ozaki2_gemm, ozaki2_dot)"
+bibtex = '''@article{ozakiSchemeII2025,
+  author  = {Ozaki, Katsuhisa and Uchino, Yuki and Imamura, Toshiyuki},
+  title   = {Ozaki Scheme II: A GEMM-oriented Emulation of Floating-point Matrix Multiplication Using an RNS},
+  journal = {Numerical Algorithms},
+  year    = {2025},
+  doi     = {10.1007/s11075-025-02096-2}
+}'''
+
+[[entries]]
+key = "demmel_nguyen_2015"
+label = "Demmel & Nguyen (2015)"
+own = false
+always = false
+doi = "10.1109/TC.2014.2345391"
+citation = "Demmel & Nguyen, IEEE Trans. Comput. 64(7), 2060-2070 (2015)"
+trigger = "Rank- and permutation-invariant superaccumulator (ReproAcc, repro_sum, repro_dot)"
+bibtex = '''@article{demmelParallelReproducibleSummation2015,
+  author  = {Demmel, James and Nguyen, Hong Diep},
+  title   = {Parallel Reproducible Summation},
+  journal = {IEEE Transactions on Computers},
+  volume  = {64},
+  number  = {7},
+  pages   = {2060--2070},
+  year    = {2015},
+  doi     = {10.1109/TC.2014.2345391}
+}'''
+
+[[entries]]
+key = "blanchard_higham_higham_2021"
+label = "Blanchard, Higham & Higham (2021)"
+own = false
+always = false
+doi = "10.1093/imanum/draa038"
+citation = "Blanchard, Higham, & Higham, IMA J. Numer. Anal. 41(4), 2311-2330 (2021)"
+trigger = "Certified log-sum-exp and softmax (log_sum_exp_certified)"
+bibtex = '''@article{blanchardAccuratelyComputingLogSumExp2021,
+  author  = {Blanchard, Pierre and Higham, Desmond J. and Higham, Nicholas J.},
+  title   = {Accurately Computing the Log-Sum-Exp and Softmax Functions},
+  journal = {IMA Journal of Numerical Analysis},
+  volume  = {41},
+  number  = {4},
+  pages   = {2311--2330},
+  year    = {2021},
+  doi     = {10.1093/imanum/draa038}
+}'''

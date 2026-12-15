@@ -1,16 +1,20 @@
 # rgsafemath
 
-> Certified compensated floating-point, Ozaki Scheme II GEMM, and Sollya-verified elementary kernels in Rust (`no_std + alloc`), C11, C++20, Fortran 2008, and Python.
+> Certified compensated floating-point, Ozaki Scheme II CRT GEMM, Sollya/AAA minimax special functions, Google Highway multi-ISA SIMD, and rank-invariant HPC/ML integrations in Rust (`no_std + alloc`), C11, C++20, Fortran 2008, and Python.
 
 - Homepage: https://rgsafemath.rgoswami.me
 - Repository: https://github.com/OmniPotentRPC/rgsafemath
+- Version: 0.4.0
 - Rust crate: `rgsafemath-core`
-- Python package: `rgsafemath` (PyO3 + NumPy abi3-py310)
-- C/C++ headers: `include/rgsafemath.h`, `include/rgsafemath.hpp`
+- Python package: `rgsafemath` (PyO3 + NumPy + DLPack + PyTorch + JAX)
+- C/C++ headers: `include/rgsafemath.h`, `include/rgsafemath.hpp`, `include/rgsafemath_eigen.hpp`, `include/rgsafemath_dlpack.h`, `include/rgsafemath_mpi.h`, `include/rgsafemath_ucx.h`, `include/rgsafemath_enzyme.h`, `include/rgsafemath_highway.h`
 - Fortran module: `fortran/src/rgsafemath.f90`
 
 ## Key APIs
 - EFT & SIMD: `two_sum`, `two_prod`, `two_prod_fma`, `exact_fma_ro`, `Sum2`, `Neumaier`, `sum2`, `dot2`, `sum_k`, `dot_k`, `gemv_dot2`, `gemm_dot2`, `csr_dot2_residual`, `verify_no_fp_contraction`
-- Ozaki Scheme II & Gram: `ozaki2_gemm`, `ozaki2_dot`, `gram_upper_u64`, `gram_upper_f64_simd`, `gram_upper_ozaki_ii`
-- Elementary: `ln_reduced`, `ln_certified`, `ln1p_certified`, `half_minus_atan_over_pi`, `one_minus_sum`
+- Rank-invariant ReproAcc & Half: `ReproAcc`, `repro_sum` (2.00 Gelem/s AVX-512F), `repro_dot`, `sum2_f16`, `sum2_bf16`, `repro_sum_f16`, `repro_sum_bf16`, `gemm_f16_certified`, `gemm_bf16_certified`
+- Ozaki Scheme II & Gram: `ozaki2_gemm` (6x21-bit AVX-512F, 131x vs MPFR-106 at n=128), `ozaki2_dot`, `gram_upper_u64`, `gram_upper_f64_simd`, `gram_upper_ozaki_ii`
+- Elementary & Special (scalar + SIMD slice): `exp_certified[_slice]`, `expm1_certified`, `ln_certified`, `ln1p_certified`, `atan_certified`, `erfcx_certified[_slice]`, `erfc_certified`, `erf_certified`, `lambert_w0_certified`, `lambert_wm1_certified`, `phi1_certified[_slice]`, `phi2_certified[_slice]`, `sinpi_certified[_slice]`, `cospi_certified[_slice]`, `log_add_exp_certified`, `log_sum_exp_certified`
+- Google Highway portable multi-ISA SIMD: `rgsafemath_hwy_target_name`, `rgsafemath_hwy_{sum2,dot2,erfcx_slice,exp_slice,phi1_slice,phi2_slice,log_sum_exp}`
+- HPC/ML/Compiler integrations: MPI/PMPI (`librgsafemath_pmpi.so`), UCX UCP (Tag + AM), Cap'n Proto (`schemas/rgsafemath.capnp`), MLIR, Enzyme LLVM AD, PyTorch (`torch.compile`), JAX XLA FFI (`jax.jit`)
 - Verification: `Interval`, `ErrorClass`, `gamma`, `exact_sum_f64`, `exact_dot_f64`

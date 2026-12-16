@@ -1,7 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  version: '0.4.0',
+  version: '0.5.1',
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [
@@ -17,22 +17,35 @@ cc = meson.get_compiler('c')
 m_dep = cc.find_library('m', required: false)
 thread_dep = dependency('threads')
 dl_dep = cc.find_library('dl', required: false)
+# libstd (and rayon, when with_par is on) imports these on Windows.
+win_deps = []
+if host_machine.system() == 'windows'
+  foreach lib : ['ws2_32', 'userenv', 'bcrypt', 'ntdll', 'advapi32', 'synchronization']
+    win_deps += cc.find_library(lib, required: false)
+  endforeach
+endif
 
 cargo_profile = get_option('buildtype') == 'debug' ? 'debug' : 'release'
+do_install = not meson.is_subproject()
+
+cargo_cmd = [
+  py,
+  files('scripts/meson_cargo_build.py'),
+  '--manifest', meson.project_source_root() / 'Cargo.toml',
+  '--target-dir', meson.project_build_root() / 'cargo-target',
+  '--profile', cargo_profile,
+  '--output', '@OUTPUT@',
+]
+if not get_option('with_par')
+  cargo_cmd += ['--no-default-features']
+endif
 
 rgsafemath_lib = custom_target(
   'librgsafemath',
   output: 'librgsafemath.a',
-  command: [
-    py,
-    files('scripts/meson_cargo_build.py'),
-    '--manifest', meson.project_source_root() / 'Cargo.toml',
-    '--target-dir', meson.project_build_root() / 'cargo-target',
-    '--profile', cargo_profile,
-    '--output', '@OUTPUT@',
-  ],
+  command: cargo_cmd,
   build_always_stale: true,
-  install: true,
+  install: do_install,
   install_dir: get_option('libdir'),
 )
 
@@ -41,21 +54,23 @@ inc = include_directories('include')
 rgsafemath_dep = declare_dependency(
   include_directories: inc,
   link_with: rgsafemath_lib,
-  dependencies: [m_dep, thread_dep, dl_dep],
+  dependencies: [m_dep, thread_dep, dl_dep] + win_deps,
 )
 meson.override_dependency('rgsafemath', rgsafemath_dep)
 
-install_headers(
-  'include/rgsafemath.h',
-  'include/rgsafemath_version.h',
-  'include/rgsafemath.hpp',
-  'include/rgsafemath_dlpack.h',
-  'include/rgsafemath_eigen.hpp',
-  'include/rgsafemath_mpi.h',
-  'include/rgsafemath_ucx.h',
-  'include/rgsafemath_enzyme.h',
-  'include/rgsafemath_highway.h',
-)
+if do_install
+  install_headers(
+    'include/rgsafemath.h',
+    'include/rgsafemath_version.h',
+    'include/rgsafemath.hpp',
+    'include/rgsafemath_dlpack.h',
+    'include/rgsafemath_eigen.hpp',
+    'include/rgsafemath_mpi.h',
+    'include/rgsafemath_ucx.h',
+    'include/rgsafemath_enzyme.h',
+    'include/rgsafemath_highway.h',
+  )
+endif
 
 hwy_dep = dependency('libhwy', version: '>=1.0', required: get_option('with_highway'))
 if hwy_dep.found()
@@ -65,7 +80,7 @@ if hwy_dep.found()
     include_directories: [inc, include_directories('integrations/highway')],
     cpp_args: ['-O3', '-ffp-contract=off'],
     dependencies: [rgsafemath_dep, hwy_dep],
-    install: true,
+    install: do_install,
   )
   rgsafemath_hwy_dep = declare_dependency(
     include_directories: inc,

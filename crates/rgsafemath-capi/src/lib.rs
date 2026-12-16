@@ -1209,3 +1209,262 @@ pub unsafe extern "C" fn rgsafemath_cospi_slice(xs: *const f64, out: *mut f64, n
     );
     RGSAFEMATH_OK
 }
+
+// ============================================================================
+// Kahan Mindless.pdf & SIAM SISC/SIMAX Primitives (v0.5.1+)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_blue_norm2(x: *const f64, n: usize) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    if x.is_null() {
+        return f64::NAN;
+    }
+    rgsafemath_core::blue_norm2(unsafe { slice::from_raw_parts(x, n) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_angle_rad(x: *const f64, y: *const f64, n: usize) -> f64 {
+    if n == 0 || x.is_null() || y.is_null() {
+        return f64::NAN;
+    }
+    rgsafemath_core::angle_rad(
+        unsafe { slice::from_raw_parts(x, n) },
+        unsafe { slice::from_raw_parts(y, n) },
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_acute_angle_rad(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+) -> f64 {
+    if n == 0 || x.is_null() || y.is_null() {
+        return f64::NAN;
+    }
+    rgsafemath_core::acute_angle_rad(
+        unsafe { slice::from_raw_parts(x, n) },
+        unsafe { slice::from_raw_parts(y, n) },
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_subspace_angles_rad(
+    q_a: *const f64,
+    q_b: *const f64,
+    m: usize,
+    pa: usize,
+    pb: usize,
+    out_angles: *mut f64,
+) -> i32 {
+    if m == 0 || pa == 0 || pb == 0 || q_a.is_null() || q_b.is_null() || out_angles.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let angles = rgsafemath_core::subspace_angles_rad(
+        unsafe { slice::from_raw_parts(q_a, m * pa) },
+        unsafe { slice::from_raw_parts(q_b, m * pb) },
+        m,
+        pa,
+        pb,
+    );
+    let k = pa.min(pb);
+    if angles.len() != k {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
+    let out = unsafe { slice::from_raw_parts_mut(out_angles, k) };
+    out.copy_from_slice(&angles);
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_log1mexp(a: f64) -> f64 {
+    rgsafemath_core::log1mexp(a)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_log_sinh_positive(x: f64) -> f64 {
+    rgsafemath_core::log_sinh_positive(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_asinc_certified(x: f64) -> f64 {
+    rgsafemath_core::asinc_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_asinc_deriv_certified(x: f64) -> f64 {
+    rgsafemath_core::asinc_deriv_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_fast_acc_sum(xs: *const f64, n: usize) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    if xs.is_null() {
+        return f64::NAN;
+    }
+    rgsafemath_core::fast_acc_sum(unsafe { slice::from_raw_parts(xs, n) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_sum_sign(xs: *const f64, n: usize) -> i8 {
+    if n == 0 || xs.is_null() {
+        return 0;
+    }
+    rgsafemath_core::exact_sum_sign(unsafe { slice::from_raw_parts(xs, n) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_fab_sum(xs: *const f64, n: usize, block_size: usize) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    if xs.is_null() {
+        return f64::NAN;
+    }
+    rgsafemath_core::fab_sum(unsafe { slice::from_raw_parts(xs, n) }, block_size)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_welford_variance_pop(
+    xs: *const f64,
+    n: usize,
+    out_mean: *mut f64,
+    out_var: *mut f64,
+) -> i32 {
+    if xs.is_null() || out_mean.is_null() || out_var.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let st = rgsafemath_core::welford_stats(unsafe { slice::from_raw_parts(xs, n) });
+    unsafe {
+        *out_mean = st.mean;
+        *out_var = st.variance_pop();
+    }
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_ruiz_equilibrate(
+    a: *mut f64,
+    m: usize,
+    n: usize,
+    max_iters: usize,
+    tol: f64,
+    out_dr: *mut f64,
+    out_dc: *mut f64,
+) -> i32 {
+    if m == 0 || n == 0 || a.is_null() || out_dr.is_null() || out_dc.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let (dr, dc) = rgsafemath_core::ruiz_equilibrate(
+        unsafe { slice::from_raw_parts_mut(a, m * n) },
+        m,
+        n,
+        max_iters,
+        tol,
+    );
+    unsafe {
+        slice::from_raw_parts_mut(out_dr, m).copy_from_slice(&dr);
+        slice::from_raw_parts_mut(out_dc, n).copy_from_slice(&dc);
+    }
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_solve_quadratic_real(
+    a: f64,
+    b: f64,
+    c: f64,
+    out_r1: *mut f64,
+    out_r2: *mut f64,
+) -> i32 {
+    if out_r1.is_null() || out_r2.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    match rgsafemath_core::solve_quadratic_real(a, b, c) {
+        Some((r1, r2)) => {
+            unsafe {
+                *out_r1 = r1;
+                *out_r2 = r2;
+            }
+            RGSAFEMATH_OK
+        }
+        None => RGSAFEMATH_ERR_INVALID_ARG,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_kahan_triangle_area(a: f64, b: f64, c: f64) -> f64 {
+    rgsafemath_core::kahan_triangle_area(a, b, c)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_comp_horner(
+    coeffs: *const f64,
+    n_coeffs: usize,
+    x: f64,
+) -> f64 {
+    if n_coeffs == 0 {
+        return 0.0;
+    }
+    if coeffs.is_null() {
+        return f64::NAN;
+    }
+    rgsafemath_core::comp_horner(unsafe { slice::from_raw_parts(coeffs, n_coeffs) }, x)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_robust_complex_div(
+    ar: f64,
+    ai: f64,
+    br: f64,
+    bi: f64,
+    out_re: *mut f64,
+    out_im: *mut f64,
+) -> i32 {
+    if out_re.is_null() || out_im.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let (re, im) = rgsafemath_core::robust_complex_div(ar, ai, br, bi);
+    unsafe {
+        *out_re = re;
+        *out_im = im;
+    }
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_safe_givens(
+    f: f64,
+    g: f64,
+    out_c: *mut f64,
+    out_s: *mut f64,
+    out_r: *mut f64,
+) -> i32 {
+    if out_c.is_null() || out_s.is_null() || out_r.is_null() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let (c, s, r) = rgsafemath_core::safe_givens(f, g);
+    unsafe {
+        *out_c = c;
+        *out_s = s;
+        *out_r = r;
+    }
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_mgs2_reorthogonalize(
+    q: *mut f64,
+    m: usize,
+    k: usize,
+) -> usize {
+    if m == 0 || k == 0 || q.is_null() {
+        return 0;
+    }
+    rgsafemath_core::mgs2_reorthogonalize(unsafe { slice::from_raw_parts_mut(q, m * k) }, m, k)
+}

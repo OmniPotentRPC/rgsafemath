@@ -1,12 +1,13 @@
 #+TITLE: rgsafemath
 #+SUBTITLE: Certified compensated floating-point, Ozaki Scheme II, rational minimax special functions, Google Highway SIMD, and rank-invariant HPC/ML integrations
 
-=rgsafemath= (=v0.4.0=) consolidates high-performance, certified IEEE-754
+=rgsafemath= (=v0.5.1=) consolidates high-performance, certified IEEE-754
 numerical kernels into one zero-dependency =no_std + alloc= Rust core with
 first-class bindings for C11, C++20 (including Eigen3 custom scalars and
 optional Google Highway multi-ISA SIMD), Fortran 2008, Python (PyO3 + NumPy +
-DLPack), MPI/PMPI, direct UCX UCP, Cap'n Proto, MLIR, Enzyme AD, PyTorch, and
-JAX XLA FFI.
+DLPack),
+MPI/PMPI, direct UCX UCP, Cap'n Proto, MLIR, Enzyme AD, PyTorch, JAX XLA FFI, and multi-vendor GPU/CPU
+INT8 Q16.112 CRT engines (CUDA, HIP, Intel AMX, and AMD Zen 5 AVX-512 VNNI).
 
 Every kernel is audited against 210--216-bit =mpmath= or an infinite-precision
 dyadic-rational oracle and guarded at runtime and in CI against silent

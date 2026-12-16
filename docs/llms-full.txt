@@ -1,22 +1,19 @@
 # rgsafemath — Complete Machine-Readable Reference
 
-`rgsafemath` (v0.1.0, MIT, OmniPotentRPC/rgsafemath, https://rgsafemath.rgoswami.me) provides certified IEEE-754 binary64 compensated arithmetic, Ozaki Scheme II CRT matrix multiplication, exact integer Gram matrices, Sollya-certified elementary kernels, directed-rounding interval enclosures, and a zero-dependency exact dyadic-rational oracle.
+`rgsafemath` (v0.5.1, MIT, OmniPotentRPC/rgsafemath, https://rgsafemath.rgoswami.me) provides certified IEEE-754 binary64/f16/bf16 compensated arithmetic, multi-vendor Q16.112 Ozaki Scheme II CRT matrix multiplication and blocked Cholesky (CUDA, HIP, Intel AMX, AMD Zen 5 VNNI), Kahan Mindless.pdf & SIAM SISC/SIMAX safety primitives, Sollya-certified elementary kernels, AAA/Möbius rational-minimax special functions, directed-rounding interval enclosures, and a zero-dependency exact dyadic-rational oracle.
 
 ## Rust (`rgsafemath-core`, `no_std + alloc`)
-- `two_sum(a, b) -> (f64, f64)`, `fast_two_sum(a, b) -> (f64, f64)`
-- `two_prod(a, b) -> (f64, f64)`, `two_prod_fma(a, b) -> (f64, f64)`, `exact_fma_ro(a, b, c) -> f64`
-- `Sum2`: `.add(x)`, `.add_prod(a, b)`, `.merge(other)`, `.value()`
-- `Neumaier`: `.add(x)`, `.value()`
-- `sum2(&[f64]) -> f64` (AVX-512F / AVX2 / NEON / 4-way unrolled; 11.1 Gelem/s on Ryzen 9 9950X)
-- `dot2(&[f64], &[f64]) -> f64` (AVX-512F / AVX2+FMA / NEON / 4-way unrolled; 8.2 Gelem/s on Ryzen 9 9950X)
-- `sum_k(&[f64], k: usize) -> f64`, `dot_k(&[f64], &[f64], k: usize) -> f64`
-- `gemv_dot2(a, m, k, x, out)`, `gemm_dot2(a, b, m, k, n, out)`, `csr_dot2_residual(...)`
-- `ozaki2_gemm(a, b, m, k, n, OzakiMode::{Accurate, Certified}) -> OzakiGemm`
-- `ozaki2_dot(x, y, mode) -> (f64, Option<f64>, usize)`
-- `gram_upper_u64(rows, cols)`, `gram_upper_f64_simd(rows, cols)`, `gram_upper_ozaki_ii(rows, cols)`
-- `ln_reduced(m)`, `ln_certified(x)`, `ln1p_certified(t)`, `half_minus_atan_over_pi(t)`, `one_minus_sum(probs)`
-- `Interval`, `ErrorClass`, `gamma(n)`, `exact_sum_f64(values)`, `exact_dot_f64(x, y)`
-- `verify_no_fp_contraction() -> bool`
+- EFT: `two_sum(a, b)`, `fast_two_sum(a, b)`, `two_prod(a, b)`, `two_prod_fma(a, b)`, `exact_fma_ro(a, b, c)`
+- Accumulators & SIMD: `Sum2`, `Neumaier`, `ReproAcc` (560-byte rank-invariant radix-2^32 superaccumulator; 2.00 Gelem/s AVX-512F), `sum2`, `dot2`, `sum_k`, `dot_k`, `repro_sum`, `repro_dot`, `sum2_f16`, `sum2_bf16`
+- Ozaki Scheme II & Gram: `ozaki2_gemm`, `ozaki2_dot`, `gram_upper_u64`, `gram_upper_f64_simd`, `gram_upper_ozaki_ii`
+- Kahan & SIAM (`siam` module): `blue_norm2`, `angle_rad`, `acute_angle_rad`, `subspace_angles_2d`, `log1mexp`, `log_sinh_positive`, `ruiz_equilibrate`, `solve_quadratic_real`, `kahan_triangle_area`, `compensated_horner`, `robust_complex_div`
+- Elementary & Special: `exp_certified[_slice]`, `expm1_certified`, `ln_certified`, `ln1p_certified`, `atan_certified`, `erfcx_certified[_slice]`, `erfc_certified`, `erf_certified`, `lambert_w0_certified`, `lambert_wm1_certified`, `phi1_certified[_slice]`, `phi2_certified[_slice]`, `sinpi_certified[_slice]`, `cospi_certified[_slice]`, `log_add_exp_certified`, `log_sum_exp_certified`
+- Verification: `Interval`, `ErrorClass`, `gamma(n)`, `exact_sum_f64`, `exact_dot_f64`, `verify_no_fp_contraction`
 
-## C11 (`include/rgsafemath.h`), C++20 (`include/rgsafemath.hpp`), Fortran 2008 (`fortran/`), Python (`rgsafemath`)
-All core kernels are exposed across C11 (`rgsafemath_*`), C++20 (`rgsafemath::*` with FP-contraction guards), Fortran 2008 (`use rgsafemath`), and Python (`import rgsafemath as sm`).
+## Multi-Vendor GPU & Host CPU INT8 Q16.112 CRT (`integrations/`)
+- `integrations/gpu_ozaki/rgsafemath_ozaki2_v2_gpu.cu`: Zero-FP64-loop Q16.112 Barrett39 CRT + Cauchy-Schwarz L2 scaling + live Kahan guards (exact NaN/Inf, 1e200/1e-315 scaling, 1-pass [C_down, C_up] enclosure, 59-bit dynamic-range split). Verified 0-bit identical across 6 GPUs (RTX 5070, TITAN RTX, A100, L40S, H100, MI210).
+- `integrations/gpu_ozaki/rgsafemath_amx_ozaki2.cc` & `rgsafemath_vnni_ozaki2.cc`: Intel Xeon AMX & AMD Zen 5 AVX-512 VNNI host CPU INT8 engines matching all 6 GPUs to 0 bits (8 architectures, 3 vendors).
+- `integrations/gpridge/rgsafemath_gpr_cholesky_bench.cu`: 100% GPU-resident blocked Cholesky + NLML for molecular `SexpatCF` (1/r) joint energy+force Gaussian processes (3.17x–3.53x on RTX 5070, 0-bit identical to Ampere A100).
+
+## Polyglot Bindings
+All core kernels are exposed across C11 (`include/rgsafemath.h`), C++20 (`include/rgsafemath.hpp`, `rgsafemath_eigen.hpp`, `rgsafemath_highway.h`), Fortran 2008 (`fortran/`), and Python (`rgsafemath`, PyO3/NumPy/DLPack/PyTorch/JAX).

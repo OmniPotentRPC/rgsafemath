@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -81,6 +82,72 @@ static inline DD dd_mul(DD a, DD b) {
   DD p = two_prod(a.hi, b.hi);
   p.lo = std::fma(a.hi, b.lo, std::fma(a.lo, b.hi, p.lo));
   return fast_two_sum(p.hi, p.lo);
+}
+
+static constexpr int kScaleNonFinite = INT_MIN;
+
+static inline uint32_t host_pow2_mod(int e, uint32_t m) {
+  uint32_t res = 1, base = 2 % m;
+  while (e > 0) {
+    if (e & 1) res = (res * base) % m;
+    base = (base * base) % m;
+    e >>= 1;
+  }
+  return res;
+}
+
+// Kahan §2 hardened exact IEEE-754 bit-extraction quantizer (zero llrint UB / zero int64 overflow)
+static inline void quantize_f64_host(double x, int sh_scale, int s, int8_t *out_base, size_t stride, size_t idx) {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &x, 8);
+  int sign = static_cast<int>(bits >> 63);
+  int exp_raw = static_cast<int>((bits >> 52) & 0x7FFULL);
+  uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
+  if ((exp_raw == 0 && frac == 0) || exp_raw == 0x7FF || sh_scale == kScaleNonFinite) {
+    for (int r = 0; r < s; ++r) out_base[static_cast<size_t>(r) * stride + idx] = 0;
+    return;
+  }
+  uint64_t mant = (exp_raw == 0) ? frac : (frac | (1ULL << 52));
+  int e = (exp_raw == 0) ? -1074 : (exp_raw - 1075);
+  int sh = e + sh_scale;
+  if (sh < 0) {
+    int rsh = -sh;
+    uint64_t u = 0;
+    if (rsh <= 53) {
+      uint64_t q = (rsh < 64) ? (mant >> rsh) : 0ULL;
+      uint64_t half_bit = 1ULL << (rsh - 1);
+      uint64_t rem = mant & ((1ULL << rsh) - 1ULL);
+      if (rem > half_bit || (rem == half_bit && (q & 1ULL))) q += 1ULL;
+      u = q;
+    }
+    int32_t r0 = static_cast<int32_t>(u & 255ULL);
+    if (sign && r0 != 0) r0 = 256 - r0;
+    if (r0 >= 128) r0 -= 256;
+    out_base[idx] = static_cast<int8_t>(r0);
+    for (int r = 1; r < s; ++r) {
+      int m = kModuli[r], hm = m >> 1;
+      int32_t rem = static_cast<int32_t>(u % static_cast<uint64_t>(m));
+      if (sign) rem = -rem;
+      if (rem > hm) rem -= m;
+      if (rem < -hm) rem += m;
+      out_base[static_cast<size_t>(r) * stride + idx] = static_cast<int8_t>(rem);
+    }
+  } else {
+    int32_t r0 = (sh >= 8) ? 0 : static_cast<int32_t>((mant << sh) & 255ULL);
+    if (sign && r0 != 0) r0 = 256 - r0;
+    if (r0 >= 128) r0 -= 256;
+    out_base[idx] = static_cast<int8_t>(r0);
+    for (int r = 1; r < s; ++r) {
+      int m = kModuli[r], hm = m >> 1;
+      uint32_t m_rem = static_cast<uint32_t>(mant % static_cast<uint64_t>(m));
+      uint32_t p2 = host_pow2_mod(sh, static_cast<uint32_t>(m));
+      int32_t rem = static_cast<int32_t>((m_rem * p2) % static_cast<uint32_t>(m));
+      if (sign) rem = -rem;
+      if (rem > hm) rem -= m;
+      if (rem < -hm) rem += m;
+      out_base[static_cast<size_t>(r) * stride + idx] = static_cast<int8_t>(rem);
+    }
+  }
 }
 
 static int mod_inv(int a, int m) {
@@ -235,22 +302,33 @@ int main() {
         double half_safe = 0.5 * (log2_P - 1.5);
 #pragma omp parallel for schedule(static)
         for (int i = 0; i < N; ++i) {
-          double sq = 0.0;
-          for (int k = 0; k < N; ++k) { double v = A[static_cast<size_t>(i) * N + k]; sq += v * v; }
-          int e = 0; std::frexp(std::sqrt(sq), &e);
-          alpha[i] = static_cast<int>(std::floor(half_safe)) - e - 1;
+          double maxv = 0.0;
+          bool has_nf = false;
           for (int k = 0; k < N; ++k) {
-            int64_t q = std::llrint(std::ldexp(A[static_cast<size_t>(i) * N + k], alpha[i]));
-            int32_t r0 = static_cast<int32_t>(q & 255);
-            if (r0 >= 128) r0 -= 256;
-            A_mod[static_cast<size_t>(i) * N + k] = static_cast<int8_t>(r0);
-            for (int r = 1; r < s; ++r) {
-              int m = kModuli[r], hm = m >> 1;
-              int32_t rem = static_cast<int32_t>(q % m);
-              if (rem > hm) rem -= m;
-              if (rem < -hm) rem += m;
-              A_mod[static_cast<size_t>(r) * elems + static_cast<size_t>(i) * N + k] = static_cast<int8_t>(rem);
+            double raw = A[static_cast<size_t>(i) * N + k];
+            if (!std::isfinite(raw)) { has_nf = true; break; }
+            double v = std::fabs(raw);
+            if (v > maxv) maxv = v;
+          }
+          if (has_nf) {
+            alpha[i] = kScaleNonFinite;
+          } else if (maxv > 0.0) {
+            int exp_max = 0;
+            std::frexp(maxv, &exp_max);
+            double sq = 0.0;
+            for (int k = 0; k < N; ++k) {
+              double s_val = std::ldexp(std::fabs(A[static_cast<size_t>(i) * N + k]), -exp_max);
+              sq = std::fma(s_val, s_val, sq);
             }
+            int exp_rel = 0;
+            std::frexp(std::sqrt(sq), &exp_rel);
+            alpha[i] = static_cast<int>(std::floor(half_safe)) - (exp_max + exp_rel) - 1;
+          } else {
+            alpha[i] = 0;
+          }
+          for (int k = 0; k < N; ++k) {
+            quantize_f64_host(A[static_cast<size_t>(i) * N + k], alpha[i], s,
+                              A_mod.data(), elems, static_cast<size_t>(i) * N + k);
           }
         }
         int kb = N / 64, nb = N / 16;
@@ -258,10 +336,30 @@ int main() {
         for (int jb = 0; jb < nb; ++jb) {
           for (int jj = 0; jj < 16; ++jj) {
             int col = jb * 16 + jj;
-            double sq = 0.0;
-            for (int k = 0; k < N; ++k) { double v = B[static_cast<size_t>(k) * N + col]; sq += v * v; }
-            int e = 0; std::frexp(std::sqrt(sq), &e);
-            beta[col] = static_cast<int>(std::floor(half_safe)) - e - 1;
+            double maxv = 0.0;
+            bool has_nf = false;
+            for (int k = 0; k < N; ++k) {
+              double raw = B[static_cast<size_t>(k) * N + col];
+              if (!std::isfinite(raw)) { has_nf = true; break; }
+              double v = std::fabs(raw);
+              if (v > maxv) maxv = v;
+            }
+            if (has_nf) {
+              beta[col] = kScaleNonFinite;
+            } else if (maxv > 0.0) {
+              int exp_max = 0;
+              std::frexp(maxv, &exp_max);
+              double sq = 0.0;
+              for (int k = 0; k < N; ++k) {
+                double s_val = std::ldexp(std::fabs(B[static_cast<size_t>(k) * N + col]), -exp_max);
+                sq = std::fma(s_val, s_val, sq);
+              }
+              int exp_rel = 0;
+              std::frexp(std::sqrt(sq), &exp_rel);
+              beta[col] = static_cast<int>(std::floor(half_safe)) - (exp_max + exp_rel) - 1;
+            } else {
+              beta[col] = 0;
+            }
           }
           // Pack B into AMX VNNI layout: [jb][bk][k4_row 0..15][jj 0..15][lane 0..3]
           for (int bk = 0; bk < kb; ++bk) {
@@ -270,18 +368,9 @@ int main() {
                 int col = jb * 16 + jj;
                 for (int l = 0; l < 4; ++l) {
                   int k = bk * 64 + k16 * 4 + l;
-                  int64_t q = std::llrint(std::ldexp(B[static_cast<size_t>(k) * N + col], beta[col]));
                   size_t off = (static_cast<size_t>(jb) * kb + bk) * 1024 + k16 * 64 + jj * 4 + l;
-                  int32_t r0 = static_cast<int32_t>(q & 255);
-                  if (r0 >= 128) r0 -= 256;
-                  B_vnni[off] = static_cast<int8_t>(r0);
-                  for (int r = 1; r < s; ++r) {
-                    int m = kModuli[r], hm = m >> 1;
-                    int32_t rem = static_cast<int32_t>(q % m);
-                    if (rem > hm) rem -= m;
-                    if (rem < -hm) rem += m;
-                    B_vnni[static_cast<size_t>(r) * elems + off] = static_cast<int8_t>(rem);
-                  }
+                  quantize_f64_host(B[static_cast<size_t>(k) * N + col], beta[col], s,
+                                    B_vnni.data(), elems, off);
                 }
               }
             }
@@ -294,9 +383,16 @@ int main() {
                         C_mod.data() + static_cast<size_t>(r) * elems,
                         N, N, N);
         }
-        // Q16.112 Fixed-Point CRT reconstruction!
+        // Q16.112 Fixed-Point CRT reconstruction (+ Kahan §2 exact IEEE-754 NaN/Inf fallback)!
 #pragma omp parallel for schedule(static)
         for (size_t idx = 0; idx < elems; ++idx) {
+          int row = static_cast<int>(idx / N), col = static_cast<int>(idx - static_cast<size_t>(row) * N);
+          if (alpha[row] == kScaleNonFinite || beta[col] == kScaleNonFinite) {
+            double acc = 0.0;
+            for (int k = 0; k < N; ++k) acc += A[static_cast<size_t>(row) * N + k] * B[static_cast<size_t>(k) * N + col];
+            C_amx[idx] = acc;
+            continue;
+          }
           int64_t acc_hi = 0; uint64_t acc_lo = 0;
           for (int r = 0; r < s; ++r) {
             int m = kModuli[r], hm = m >> 1;
@@ -329,7 +425,6 @@ int main() {
           double t2v = static_cast<double>(acc_lo & 0xFFFFFFFFULL) * 0x1p-112;
           DD f = dd_add(two_sum(t0v, t1v), {t2v, 0.0});
           DD prod = dd_mul(f, P);
-          int row = static_cast<int>(idx / N), col = static_cast<int>(idx - static_cast<size_t>(row) * N);
           int sh = -(alpha[row] + beta[col]);
           C_amx[idx] = std::ldexp(prod.hi, sh) + std::ldexp(prod.lo, sh);
         }

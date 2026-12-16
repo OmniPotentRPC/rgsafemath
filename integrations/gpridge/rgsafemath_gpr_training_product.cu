@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -78,10 +79,11 @@ int   gpr_training_product_gemm_v1(void* workspace, int transpose_a,
 namespace {
 
 constexpr int kMaxModuli = 24;
+constexpr int kScaleNonFinite = INT_MIN;
 static const int kModuliHost[kMaxModuli] = {
     256, 243, 251, 241, 239, 233, 229, 227,
     223, 211, 199, 197, 193, 191, 181, 179,
-    173, 167, 163, 157, 151, 149, 139, 137
+    173, 169, 167, 163, 157, 151, 149, 139
 };
 
 __host__ __device__ __forceinline__ double d_add_rn(double a, double b) {
@@ -234,7 +236,7 @@ __device__ __forceinline__ void quantize_f64_all_moduli(
   int sign = static_cast<int>(bits >> 63);
   int exp_raw = static_cast<int>((bits >> 52) & 0x7FFULL);
   uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
-  if (exp_raw == 0 && frac == 0) {
+  if ((exp_raw == 0 && frac == 0) || exp_raw == 0x7FF || sh_scale == kScaleNonFinite) {
     for (int r = 0; r < T.s; ++r) out_base[static_cast<size_t>(r) * stride + idx] = 0;
     return;
   }
@@ -282,28 +284,38 @@ __device__ __forceinline__ void quantize_f64_all_moduli(
   }
 }
 
-// Column-major operand reader:
+// Column-major operand reader (Kahan §1/§2/§3 hardened: exact power-of-two L2 scaling + NaN/Inf sentinel):
 // op(A) is M x K: if trans_a==0, A is col-major M x K -> A[i + k*M]; if trans_a==1, A is col-major K x M -> A[k + i*K].
 // op(B) is K x N: if trans_b==0, B is col-major K x N -> B[k + j*K]; if trans_b==1, B is col-major N x K -> B[j + k*N].
 __global__ void scales_opA_kernel(const double *__restrict__ A, int M, int K, int trans_a,
                                   double log2_P, int use_cs_l2, int *__restrict__ alpha_out) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= M) return;
-  double maxv = 0.0, sum_sq = 0.0;
+  double maxv = 0.0;
   for (int k = 0; k < K; ++k) {
-    double v = fabs(trans_a ? A[static_cast<size_t>(i) * K + k]
-                            : A[static_cast<size_t>(k) * M + i]);
+    double raw = trans_a ? A[static_cast<size_t>(i) * K + k]
+                         : A[static_cast<size_t>(k) * M + i];
+    if (!isfinite(raw)) { alpha_out[i] = kScaleNonFinite; return; }
+    double v = fabs(raw);
     if (v > maxv) maxv = v;
-    sum_sq = d_fma_rn(v, v, sum_sq);
   }
-  double l2 = sqrt(sum_sq);
   double half_safe = 0.5 * (log2_P - 1.5);
   int sh = 0;
-  if (l2 > 0.0 && maxv > 0.0) {
-    double bval = use_cs_l2 ? l2 : (sqrt(static_cast<double>(K)) * maxv);
-    int exp_b = 0;
-    frexp(bval, &exp_b);
-    sh = static_cast<int>(floor(half_safe)) - exp_b - 1;
+  if (maxv > 0.0) {
+    int exp_max = 0;
+    frexp(maxv, &exp_max);
+    double scaled_sq = 0.0;
+    for (int k = 0; k < K; ++k) {
+      double raw = trans_a ? A[static_cast<size_t>(i) * K + k]
+                           : A[static_cast<size_t>(k) * M + i];
+      double s = ldexp(fabs(raw), -exp_max);
+      scaled_sq = d_fma_rn(s, s, scaled_sq);
+    }
+    double l2_sc = sqrt(scaled_sq);
+    double bval = use_cs_l2 ? l2_sc : (sqrt(static_cast<double>(K)) * ldexp(maxv, -exp_max));
+    int exp_rel = 0;
+    frexp(bval, &exp_rel);
+    sh = static_cast<int>(floor(half_safe)) - (exp_max + exp_rel) - 1;
   }
   alpha_out[i] = sh;
 }
@@ -312,21 +324,31 @@ __global__ void scales_opB_kernel(const double *__restrict__ B, int K, int N, in
                                   double log2_P, int use_cs_l2, int *__restrict__ beta_out) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= N) return;
-  double maxv = 0.0, sum_sq = 0.0;
+  double maxv = 0.0;
   for (int k = 0; k < K; ++k) {
-    double v = fabs(trans_b ? B[static_cast<size_t>(k) * N + j]
-                            : B[static_cast<size_t>(j) * K + k]);
+    double raw = trans_b ? B[static_cast<size_t>(k) * N + j]
+                         : B[static_cast<size_t>(j) * K + k];
+    if (!isfinite(raw)) { beta_out[j] = kScaleNonFinite; return; }
+    double v = fabs(raw);
     if (v > maxv) maxv = v;
-    sum_sq = d_fma_rn(v, v, sum_sq);
   }
-  double l2 = sqrt(sum_sq);
   double half_safe = 0.5 * (log2_P - 1.5);
   int sh = 0;
-  if (l2 > 0.0 && maxv > 0.0) {
-    double bval = use_cs_l2 ? l2 : (sqrt(static_cast<double>(K)) * maxv);
-    int exp_b = 0;
-    frexp(bval, &exp_b);
-    sh = static_cast<int>(floor(half_safe)) - exp_b - 1;
+  if (maxv > 0.0) {
+    int exp_max = 0;
+    frexp(maxv, &exp_max);
+    double scaled_sq = 0.0;
+    for (int k = 0; k < K; ++k) {
+      double raw = trans_b ? B[static_cast<size_t>(k) * N + j]
+                           : B[static_cast<size_t>(j) * K + k];
+      double s = ldexp(fabs(raw), -exp_max);
+      scaled_sq = d_fma_rn(s, s, scaled_sq);
+    }
+    double l2_sc = sqrt(scaled_sq);
+    double bval = use_cs_l2 ? l2_sc : (sqrt(static_cast<double>(K)) * ldexp(maxv, -exp_max));
+    int exp_rel = 0;
+    frexp(bval, &exp_rel);
+    sh = static_cast<int>(floor(half_safe)) - (exp_max + exp_rel) - 1;
   }
   beta_out[j] = sh;
 }
@@ -363,12 +385,31 @@ __global__ void quantize_opB_kernel(const double *__restrict__ B, const int *__r
 __global__ void crt_q112_axpby_kernel(const int32_t *__restrict__ C_mod,
                                       const int *__restrict__ scA,
                                       const int *__restrict__ scB,
-                                      int M, int N, Q112Tables T,
+                                      int M, int N, int K,
+                                      const double *__restrict__ A, int trans_a,
+                                      const double *__restrict__ B, int trans_b,
+                                      Q112Tables T,
                                       double alpha_s, double beta_s,
                                       double *__restrict__ C) {
   size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   size_t tot = static_cast<size_t>(M) * N;
   if (idx >= tot) return;
+
+  int j = static_cast<int>(idx / M);
+  int i = static_cast<int>(idx - static_cast<size_t>(j) * M);
+  int a_sh = scA[i];
+  int b_sh = scB[j];
+  if (a_sh == kScaleNonFinite || b_sh == kScaleNonFinite) {
+    double acc = 0.0;
+    for (int k = 0; k < K; ++k) {
+      double av = trans_a ? A[static_cast<size_t>(i) * K + k] : A[static_cast<size_t>(k) * M + i];
+      double bv = trans_b ? B[static_cast<size_t>(k) * N + j] : B[static_cast<size_t>(j) * K + k];
+      acc = d_add_rn(acc, d_mul_rn(av, bv));
+    }
+    C[idx] = (beta_s == 0.0) ? d_mul_rn(alpha_s, acc)
+                             : d_add_rn(d_mul_rn(alpha_s, acc), d_mul_rn(beta_s, C[idx]));
+    return;
+  }
 
   int64_t acc_hi = 0;
   uint64_t acc_lo = 0;
@@ -410,9 +451,7 @@ __global__ void crt_q112_axpby_kernel(const int32_t *__restrict__ C_mod,
   DD f = dd_add(two_sum(t0, t1), {t2, 0.0});
   DD prod = dd_mul(f, {T.P_hi, T.P_lo});
 
-  int j = static_cast<int>(idx / M);
-  int i = static_cast<int>(idx - static_cast<size_t>(j) * M);
-  int shift = -(scA[i] + scB[j]);
+  int shift = -(a_sh + b_sh);
   double val = d_add_rn(ldexp(prod.hi, shift), ldexp(prod.lo, shift));
   if (beta_s == 0.0) {
     C[idx] = d_mul_rn(alpha_s, val);
@@ -571,7 +610,10 @@ extern "C" int gpr_training_product_gemm_v1(
     crt_q112_axpby_kernel<<<(totC + th - 1) / th, th>>>(
         static_cast<const int32_t*>(st.dCmod.ptr),
         static_cast<const int*>(st.dScA.ptr), static_cast<const int*>(st.dScB.ptr),
-        static_cast<int>(m), static_cast<int>(n), st.T, alpha, beta,
+        static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),
+        static_cast<const double*>(st.dA.ptr), transpose_a,
+        static_cast<const double*>(st.dB.ptr), transpose_b,
+        st.T, alpha, beta,
         static_cast<double*>(st.dC.ptr));
     check(GPU_SYNC(), "rgsafemath training product sync");
 

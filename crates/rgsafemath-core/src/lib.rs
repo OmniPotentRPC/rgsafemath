@@ -21,6 +21,7 @@ pub mod elem;
 pub mod half;
 pub mod ozaki;
 pub mod repro;
+pub mod siam;
 pub mod special;
 
 pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
@@ -30,6 +31,13 @@ pub use half::{
     sum_f16_certified,
 };
 pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
+pub use siam::{
+    WelfordState, acos_certified, acute_angle_rad, angle_rad, asin_certified, asinc_certified,
+    asinc_deriv_certified, atan2_certified, blue_norm2, chan_merge, comp_horner, exact_sum_sign,
+    fab_sum, fast_acc_sum, kahan_triangle_area, ldexp_f64, log_sinh_positive, log1mexp,
+    mgs2_reorthogonalize, robust_complex_div, ruiz_equilibrate, safe_givens, solve_quadratic_real,
+    subspace_angles_rad, welford_stats,
+};
 pub use eft::{
     Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq,
     exact_fma_ro, fast_two_sum, gemm_dot2, gemv_dot2, sum_k, sum_plain, sum2, sum2_seq, two_prod,

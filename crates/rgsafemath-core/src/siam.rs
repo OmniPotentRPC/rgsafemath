@@ -1,0 +1,1360 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
+//! Kahan `Mindless.pdf` & SIAM SISC/SIMAX Numerical Safety Primitives (`no_std`).
+//!
+//! Implements peer-reviewed, cancellation-free numerical kernels addressing
+//! failure modes identified in Kahan's *How Futile are Mindless Assessments of
+//! Roundoff in Floating-Point Computation?* and SIAM SISC/SIMAX literature:
+//!
+//! - **Blue (1978) / Kahan §1**: [`blue_norm2`] — overflow/underflow-free
+//!   exact power-of-two scaled Euclidean norm across the entire IEEE-754 range
+//!   (including `1e308` and subnormals `1e-320`).
+//! - **Kahan §12**: [`angle_rad`], [`acute_angle_rad`] — singularity-free
+//!   `2 * atan2(|| ||y|| x - ||x|| y ||, || ||y|| x + ||x|| y ||)` with full
+//!   53-bit precision down to `1e-16` rad (where `acos(dot)` loses half its bits).
+//! - **Knyazev & Argentati (SIAM SISC 2002, DOI: 10.1137/S1064827500377332)**:
+//!   [`subspace_angles_rad`] — sine/cosine hybrid principal angles between
+//!   orthonormal subspaces `Q_A`, `Q_B`.
+//! - **Mächler (2012) & Kahan §6/§8**: [`log1mexp`], [`log_sinh_positive`],
+//!   [`asinc_certified`], [`asinc_deriv_certified`] — cancellation-free
+//!   `ln(1 - exp(-a))`, `ln(sinh(x))`, and `arccos(x) / sqrt((1-x)(1+x))` + analytic derivative.
+//! - **Chan, Golub & LeVeque (1983) / Higham *ASNA* §1.9**: [`WelfordState`],
+//!   [`welford_stats`], [`chan_merge`] — guaranteed non-negative single-pass
+//!   and parallel variance decomposition.
+//! - **Higham, Pranesh & Zounon (SIAM SISC 2019, DOI: 10.1137/18M1229511)**:
+//!   [`ruiz_equilibrate`] — two-sided diagonal equilibration `D_r A D_c`.
+//! - **Rump, Ogita & Oishi (SIAM SISC 2008/2009) & Blanchard, Higham & Mary
+//!   (SIAM SISC 2020, DOI: 10.1137/19M1257780)**: [`fast_acc_sum`],
+//!   [`exact_sum_sign`], [`fab_sum`].
+//! - **Kahan (2004) / Higham *ASNA* §1.8**: [`solve_quadratic_real`] —
+//!   EFT-compensated discriminant + Citardauq roots.
+//! - **Kahan (2000)**: [`kahan_triangle_area`] — needle-like triangle Heron area
+//!   with overflow/underflow scaling.
+//! - **Graillat, Langlois & Louvet (2009)**: [`comp_horner`] — EFT-compensated
+//!   Horner polynomial evaluation (~106-bit effective intermediate precision).
+//! - **Baudin & Smith (2012, arXiv:1210.4539)**: [`robust_complex_div`] —
+//!   overflow/underflow-safe complex division.
+//! - **Anderson (ACM TOMS 2017, Algorithm 978, DOI: 10.1145/3061665)**:
+//!   [`safe_givens`] — safe-scaled Givens rotation (`DLARTG`).
+//! - **Björck & Paige (SIAM SIMAX 1992) / Giraud, Gratton & Langou (2005)**:
+//!   [`mgs2_reorthogonalize`] — two-pass DGKS reorthogonalized MGS with
+//!   `O(u)` orthogonality even for `kappa(A) ~ 1e12`.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::eft::{Sum2, two_prod, two_sum};
+#[cfg(not(feature = "std"))]
+use crate::eft::two_prod_fma;
+use crate::elem::{atan_certified, exp_certified, expm1_certified, ln_certified, ln1p_certified};
+use crate::repro::ReproAcc;
+
+const PI: f64 = core::f64::consts::PI;
+const FRAC_PI_2: f64 = core::f64::consts::FRAC_PI_2;
+const LN_2: f64 = core::f64::consts::LN_2;
+
+/// `no_std` IEEE-754 `sqrt(x)` for `x >= 0`.
+#[inline]
+fn sqrt_f64(x: f64) -> f64 {
+    #[cfg(feature = "std")]
+    {
+        x.sqrt()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        if x.is_nan() || x < 0.0 {
+            return f64::NAN;
+        }
+        if x == 0.0 || x.is_infinite() {
+            return x;
+        }
+        let (xm, scale_back) = if x < f64::MIN_POSITIVE {
+            (
+                x * f64::from_bits(0x4350_0000_0000_0000),
+                f64::from_bits(0x3e40_0000_0000_0000),
+            )
+        } else {
+            (x, 1.0)
+        };
+        let mut y = f64::from_bits((xm.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
+        for _ in 0..6 {
+            y = 0.5 * (y + xm / y);
+        }
+        let (yy_hi, yy_lo) = two_prod_fma(y, y);
+        let rem = (xm - yy_hi) - yy_lo;
+        (y + rem / (2.0 * y)) * scale_back
+    }
+}
+
+/// Exact power-of-two scaling `x * 2^exp` without overflow/underflow in intermediate
+/// power construction (handles shifts up to ±2100 cleanly in two steps).
+#[inline]
+pub fn ldexp_f64(mut x: f64, mut exp: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() || exp == 0 {
+        return x;
+    }
+    while exp > 1023 {
+        x *= f64::from_bits(0x7fe0_0000_0000_0000); // 2^1023
+        exp -= 1023;
+        if !x.is_finite() {
+            return x;
+        }
+    }
+    while exp < -1022 {
+        x *= f64::from_bits(0x0010_0000_0000_0000); // 2^-1022
+        exp += 1022;
+        if x == 0.0 {
+            return x;
+        }
+    }
+    let scale = f64::from_bits(((exp + 1023) as u64) << 52);
+    x * scale
+}
+
+/// Unbiased binary exponent `e` of finite nonzero `x` such that `|x| in [0.5, 1) * 2^e`.
+#[inline]
+fn frexp_exp(x: f64) -> i32 {
+    let bits = x.abs().to_bits();
+    let exp_raw = ((bits >> 52) & 0x7ff) as i32;
+    if exp_raw == 0 {
+        // Subnormal: normalize by 2^54 first
+        let norm = x.abs() * f64::from_bits(0x4350_0000_0000_0000);
+        let e2 = ((norm.to_bits() >> 52) & 0x7ff) as i32;
+        (e2 - 1022) - 54
+    } else {
+        exp_raw - 1022
+    }
+}
+
+/// `no_std` certified `atan2(y, x)` built on Sollya-certified [`atan_certified`].
+#[inline]
+pub fn atan2_certified(y: f64, x: f64) -> f64 {
+    if y.is_nan() || x.is_nan() {
+        return f64::NAN;
+    }
+    if x > 0.0 {
+        atan_certified(y / x)
+    } else if x < 0.0 {
+        if y >= 0.0 {
+            atan_certified(y / x) + PI
+        } else {
+            atan_certified(y / x) - PI
+        }
+    } else if y > 0.0 {
+        FRAC_PI_2
+    } else if y < 0.0 {
+        -FRAC_PI_2
+    } else {
+        0.0
+    }
+}
+
+/// `no_std` `asin(x)` for `|x| <= 1` computed via `atan2_certified(x, sqrt((1-x)*(1+x)))`,
+/// avoiding `(1 - x*x)` cancellation near `|x| = 1`.
+#[inline]
+pub fn asin_certified(x: f64) -> f64 {
+    if x.is_nan() || x < -1.0 || x > 1.0 {
+        return f64::NAN;
+    }
+    atan2_certified(x, sqrt_f64((1.0 - x) * (1.0 + x)))
+}
+
+/// `no_std` `acos(x)` for `|x| <= 1` computed via `2 * atan2(sqrt(1-x), sqrt(1+x))`,
+/// preserving precision near `x = ±1` and avoiding `1 - x*x` cancellation.
+#[inline]
+pub fn acos_certified(x: f64) -> f64 {
+    if x.is_nan() || x < -1.0 || x > 1.0 {
+        return f64::NAN;
+    }
+    2.0 * atan2_certified(sqrt_f64(1.0 - x), sqrt_f64(1.0 + x))
+}
+
+// ============================================================================
+// 1. Blue (1978) / Kahan §1: Overflow/Underflow-Free L2 Norm
+// ============================================================================
+
+/// Overflow- and underflow-free Euclidean 2-norm `||x||_2` (Blue 1978 / Kahan §1).
+///
+/// Uses exact power-of-two scaling (`ldexp_f64`) by the maximum element exponent
+/// plus compensated [`Sum2`] accumulation of squared terms. Works accurately across
+/// the full IEEE-754 exponent range including `1e308` and subnormals `1e-320`.
+#[must_use]
+pub fn blue_norm2(x: &[f64]) -> f64 {
+    if x.is_empty() {
+        return 0.0;
+    }
+    let mut maxv = 0.0_f64;
+    let mut has_inf = false;
+    for &v in x {
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        if v.is_infinite() {
+            has_inf = true;
+        }
+        let a = v.abs();
+        if a > maxv {
+            maxv = a;
+        }
+    }
+    if has_inf {
+        return f64::INFINITY;
+    }
+    if maxv == 0.0 {
+        return 0.0;
+    }
+    let exp_max = frexp_exp(maxv);
+    let mut acc = Sum2::new();
+    for &v in x {
+        let s = ldexp_f64(v, -exp_max);
+        acc.add_prod(s, s);
+    }
+    ldexp_f64(sqrt_f64(acc.value().max(0.0)), exp_max)
+}
+
+// ============================================================================
+// 2. Kahan §12: Singularity-Free Vector Angles (2 * atan2)
+// ============================================================================
+
+/// Kahan `Mindless.pdf` §12 singularity-free angle in `[0, pi]` between vectors `x` and `y`:
+///
+/// `theta = 2 * atan2(|| u - v ||_2, || u + v ||_2)` where `u = x / ||x||_2`, `v = y / ||y||_2`.
+///
+/// Unlike `acos(dot(x, y) / (||x|| ||y||))` (which loses half its significant bits
+/// near `0` and `pi`, collapsing `1e-8 rad` to `0.0`), this preserves full 53-bit
+/// precision down to `1e-16 rad` and never overflows or underflows for extreme norms.
+/// Returns `NaN` if `x.len() != y.len()`, either vector is zero, or any element is `NaN`.
+#[must_use]
+pub fn angle_rad(x: &[f64], y: &[f64]) -> f64 {
+    if x.len() != y.len() || x.is_empty() {
+        return f64::NAN;
+    }
+    let nx = blue_norm2(x);
+    let ny = blue_norm2(y);
+    if !(nx > 0.0 && nx.is_finite() && ny > 0.0 && ny.is_finite()) {
+        return f64::NAN;
+    }
+    let ex = frexp_exp(nx);
+    let ey = frexp_exp(ny);
+    let ux_scale = 1.0 / ldexp_f64(nx, -ex);
+    let uy_scale = 1.0 / ldexp_f64(ny, -ey);
+
+    let mut diff_sq = Sum2::new();
+    let mut sum_sq = Sum2::new();
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let ui = ldexp_f64(xi, -ex) * ux_scale;
+        let vi = ldexp_f64(yi, -ey) * uy_scale;
+        let d = ui - vi;
+        let s = ui + vi;
+        diff_sq.add_prod(d, d);
+        sum_sq.add_prod(s, s);
+    }
+    2.0 * atan2_certified(
+        sqrt_f64(diff_sq.value().max(0.0)),
+        sqrt_f64(sum_sq.value().max(0.0)),
+    )
+}
+
+/// Unsigned acute axis angle in `[0, pi/2]` between unsigned directions `x` and `y`
+/// (e.g., Dimer / Lanczos minimum-mode convergence checks).
+///
+/// Computes `min(angle_rad(x, y), angle_rad(x, -y))` without losing precision near `0`.
+#[must_use]
+pub fn acute_angle_rad(x: &[f64], y: &[f64]) -> f64 {
+    if x.len() != y.len() || x.is_empty() {
+        return f64::NAN;
+    }
+    let nx = blue_norm2(x);
+    let ny = blue_norm2(y);
+    if !(nx > 0.0 && nx.is_finite() && ny > 0.0 && ny.is_finite()) {
+        return f64::NAN;
+    }
+    let ex = frexp_exp(nx);
+    let ey = frexp_exp(ny);
+    let ux_scale = 1.0 / ldexp_f64(nx, -ex);
+    let uy_scale = 1.0 / ldexp_f64(ny, -ey);
+
+    let mut diff_sq = Sum2::new();
+    let mut sum_sq = Sum2::new();
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let ui = ldexp_f64(xi, -ex) * ux_scale;
+        let vi = ldexp_f64(yi, -ey) * uy_scale;
+        let d = ui - vi;
+        let s = ui + vi;
+        diff_sq.add_prod(d, d);
+        sum_sq.add_prod(s, s);
+    }
+    let nd = sqrt_f64(diff_sq.value().max(0.0));
+    let ns = sqrt_f64(sum_sq.value().max(0.0));
+    // Acute angle picks the smaller chord between (u - v) and (u + v)
+    let (num, den) = if nd <= ns { (nd, ns) } else { (ns, nd) };
+    2.0 * atan2_certified(num, den)
+}
+
+// ============================================================================
+// 3. Knyazev & Argentati (SIAM SISC 2002): Principal Subspace Angles
+// ============================================================================
+
+/// Symmetric Jacobi eigenvalues of a `k x k` real symmetric matrix stored row-major.
+/// Returns eigenvalues sorted in descending order.
+fn symmetric_jacobi_eigs_desc(mut a: Vec<f64>, k: usize) -> Vec<f64> {
+    if k == 0 {
+        return Vec::new();
+    }
+    if k == 1 {
+        return vec![a[0]];
+    }
+    let max_sweeps = 64;
+    for _ in 0..max_sweeps {
+        let mut max_off = 0.0_f64;
+        for p in 0..k {
+            for q in (p + 1)..k {
+                let apq = a[p * k + q];
+                let abs_apq = apq.abs();
+                if abs_apq > max_off {
+                    max_off = abs_apq;
+                }
+                if abs_apq <= 1e-18 * (a[p * k + p].abs() + a[q * k + q].abs()).max(1e-300) {
+                    continue;
+                }
+                let app = a[p * k + p];
+                let aqq = a[q * k + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + sqrt_f64(1.0 + tau * tau))
+                } else {
+                    -1.0 / (-tau + sqrt_f64(1.0 + tau * tau))
+                };
+                let c = 1.0 / sqrt_f64(1.0 + t * t);
+                let s = t * c;
+                a[p * k + p] = app - t * apq;
+                a[q * k + q] = aqq + t * apq;
+                a[p * k + q] = 0.0;
+                a[q * k + p] = 0.0;
+                for r in 0..k {
+                    if r != p && r != q {
+                        let arp = a[r * k + p];
+                        let arq = a[r * k + q];
+                        let nrp = c * arp - s * arq;
+                        let nrq = s * arp + c * arq;
+                        a[r * k + p] = nrp;
+                        a[p * k + r] = nrp;
+                        a[r * k + q] = nrq;
+                        a[q * k + r] = nrq;
+                    }
+                }
+            }
+        }
+        if max_off <= 1e-16 {
+            break;
+        }
+    }
+    let mut eigs: Vec<f64> = (0..k).map(|i| a[i * k + i]).collect();
+    eigs.sort_by(|x, y| y.total_cmp(x));
+    eigs
+}
+
+/// Principal angles in `[0, pi/2]` (ascending order) between two orthonormal
+/// column-major bases `q_a` (`m x pa`) and `q_b` (`m x pb`) using the
+/// Knyazev–Argentati sine/cosine hybrid (SIAM SISC 2002, DOI: `10.1137/S1064827500377332`).
+///
+/// For large angles (`cos(theta) < sqrt(2)/2`), uses `acos` of the singular values
+/// of `Q_A^T Q_B`; for small angles (`cos(theta) >= sqrt(2)/2`), switches to `asin`
+/// of the singular values of the orthogonal residual `Q_B - Q_A (Q_A^T Q_B)` so
+/// tiny angles down to `1e-16 rad` keep full 53-bit precision!
+#[must_use]
+pub fn subspace_angles_rad(
+    q_a: &[f64],
+    q_b: &[f64],
+    m: usize,
+    pa: usize,
+    pb: usize,
+) -> Vec<f64> {
+    if m == 0 || pa == 0 || pb == 0 || q_a.len() != m * pa || q_b.len() != m * pb {
+        return Vec::new();
+    }
+    // Ensure pa >= pb by swapping references if needed
+    let (a, b, ka, kb) = if pa >= pb {
+        (q_a, q_b, pa, pb)
+    } else {
+        (q_b, q_a, pb, pa)
+    };
+    // 1. M = Q_A^T Q_B (ka x kb), column-major inner products via Sum2
+    let mut mat_m = vec![0.0_f64; ka * kb];
+    for j in 0..kb {
+        for i in 0..ka {
+            let mut acc = Sum2::new();
+            for r in 0..m {
+                acc.add_prod(a[i * m + r], b[j * m + r]);
+            }
+            mat_m[i * kb + j] = acc.value();
+        }
+    }
+    // 2. Gram G_c = M^T M (kb x kb): eigenvalues are cos^2(theta_i)
+    let mut g_cos = vec![0.0_f64; kb * kb];
+    for i in 0..kb {
+        for j in i..kb {
+            let mut acc = Sum2::new();
+            for r in 0..ka {
+                acc.add_prod(mat_m[r * kb + i], mat_m[r * kb + j]);
+            }
+            let v = acc.value();
+            g_cos[i * kb + j] = v;
+            g_cos[j * kb + i] = v;
+        }
+    }
+    let cos2 = symmetric_jacobi_eigs_desc(g_cos, kb);
+
+    // 3. Orthogonal residual R = Q_B - Q_A M (m x kb, col-major)
+    let mut res = vec![0.0_f64; m * kb];
+    for j in 0..kb {
+        for r in 0..m {
+            let mut acc = Sum2::new();
+            acc.add(b[j * m + r]);
+            for i in 0..ka {
+                acc.add_prod(-a[i * m + r], mat_m[i * kb + j]);
+            }
+            res[j * m + r] = acc.value();
+        }
+    }
+    // 4. Gram G_s = R^T R (kb x kb): eigenvalues are sin^2(theta_i)
+    let mut g_sin = vec![0.0_f64; kb * kb];
+    for i in 0..kb {
+        for j in i..kb {
+            let mut acc = Sum2::new();
+            for r in 0..m {
+                acc.add_prod(res[i * m + r], res[j * m + r]);
+            }
+            let v = acc.value();
+            g_sin[i * kb + j] = v;
+            g_sin[j * kb + i] = v;
+        }
+    }
+    // Sort sin^2 ascending to align with descending cos^2
+    let mut sin2 = symmetric_jacobi_eigs_desc(g_sin, kb);
+    sin2.reverse();
+
+    let mut angles = Vec::with_capacity(kb);
+    for idx in 0..kb {
+        let c2 = cos2[idx].clamp(0.0, 1.0);
+        let s2 = sin2[idx].clamp(0.0, 1.0);
+        let theta = if c2 >= 0.5 {
+            // Small angle (<= pi/4): use sin(theta) = sqrt(s2) for full 53-bit precision!
+            asin_certified(sqrt_f64(s2))
+        } else {
+            // Large angle (> pi/4): use cos(theta) = sqrt(c2)
+            acos_certified(sqrt_f64(c2))
+        };
+        angles.push(theta);
+    }
+    angles.sort_by(|x, y| x.total_cmp(y));
+    angles
+}
+
+// ============================================================================
+// 4. Mächler (2012) & Kahan §6/§8: log1mexp, log_sinh_positive, asinc
+// ============================================================================
+
+/// Cancellation-free `ln(1 - exp(-a))` for `a > 0` (Mächler 2012).
+///
+/// Switches at `a = ln(2)` between `ln(-expm1(-a))` (for `0 < a <= ln(2)`) and
+/// `ln1p(-exp(-a))` (for `a > ln(2)`), achieving `< 1 ULP` across the entire
+/// positive real line without catastrophic cancellation near `a -> 0+`.
+#[inline]
+#[must_use]
+pub fn log1mexp(a: f64) -> f64 {
+    if a.is_nan() || a < 0.0 {
+        return f64::NAN;
+    }
+    if a == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if a.is_infinite() {
+        return 0.0;
+    }
+    if a <= LN_2 {
+        ln_certified(-expm1_certified(-a))
+    } else {
+        ln1p_certified(-exp_certified(-a))
+    }
+}
+
+/// Cancellation- and overflow-free `ln(sinh(x))` for `x > 0`.
+///
+/// Uses `x + log1mexp(2*x) - ln(2)` everywhere: avoids `sinh(x)` overflow for
+/// `x > 709` AND avoids `log1p(-exp(-2x))` cancellation for small `x`!
+#[inline]
+#[must_use]
+pub fn log_sinh_positive(x: f64) -> f64 {
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x.is_infinite() {
+        return f64::INFINITY;
+    }
+    if x < 1e-4 {
+        // sinh(x) = x * (1 + x^2/6 + x^4/120 + x^6/5040)
+        let x2 = x * x;
+        let poly = x2 * (1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 / 5040.0));
+        ln_certified(x) + ln1p_certified(poly)
+    } else {
+        x + log1mexp(2.0 * x) - LN_2
+    }
+}
+
+/// Cancellation-free `asinc(x) = arccos(x) / sqrt((1 - x)(1 + x))` on `(-1, 1]`.
+///
+/// Eliminates both `(1 - x*x)` cancellation near `x = -1` and the `0/0`
+/// removable singularity at `x = 1` (using a degree-9 Horner expansion for `x >= 0.97`).
+#[inline]
+#[must_use]
+pub fn asinc_certified(x: f64) -> f64 {
+    if x.is_nan() || x < -1.0 || x > 1.0 {
+        return f64::NAN;
+    }
+    if x == -1.0 {
+        return f64::INFINITY;
+    }
+    if x >= 0.97 {
+        let y = x - 1.0;
+        // Horner form of Taylor expansion around x = 1 (max truncation error < 2e-17 on [0.97, 1])
+        1.0 + y
+            * (-1.0 / 3.0
+                + y * (2.0 / 15.0
+                    + y * (-2.0 / 35.0
+                        + y * (8.0 / 315.0
+                            + y * (-8.0 / 693.0
+                                + y * (16.0 / 3003.0
+                                    + y * (-16.0 / 6435.0
+                                        + y * (128.0 / 109395.0 - y * (128.0 / 230945.0)))))))))
+    } else {
+        acos_certified(x) / sqrt_f64((1.0 - x) * (1.0 + x))
+    }
+}
+
+/// Exact analytic derivative `d/dx [arccos(x) / sqrt(1 - x^2)]` on `(-1, 1]`.
+///
+/// Replaces noisy finite-difference approximations (`h = 1e-6`) with the exact
+/// closed form `(x * asinc(x) - 1) / ((1 - x)(1 + x))` for `x < 0.97` and the
+/// exact differentiated degree-9 Taylor series for `x >= 0.97` (`-1/3` at `x = 1`).
+#[inline]
+#[must_use]
+pub fn asinc_deriv_certified(x: f64) -> f64 {
+    if x.is_nan() || x < -1.0 || x > 1.0 {
+        return f64::NAN;
+    }
+    if x == -1.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x >= 0.97 {
+        let y = x - 1.0;
+        -1.0 / 3.0
+            + y * (4.0 / 15.0
+                + y * (-6.0 / 35.0
+                    + y * (32.0 / 315.0
+                        + y * (-40.0 / 693.0
+                            + y * (96.0 / 3003.0
+                                + y * (-112.0 / 6435.0
+                                    + y * (1024.0 / 109395.0
+                                        - y * (1152.0 / 230945.0))))))))
+    } else {
+        let a = asinc_certified(x);
+        (x * a - 1.0) / ((1.0 - x) * (1.0 + x))
+    }
+}
+
+// ============================================================================
+// 5. Chan, Golub & LeVeque (1983): Single-Pass & Parallel Variance
+// ============================================================================
+
+/// Numerically stable Welford / Chan–Golub–LeVeque sufficient statistics `(count, mean, m2)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WelfordState {
+    pub count: u64,
+    pub mean: f64,
+    /// Sum of squared deviations `sum_i (x_i - mean)^2 >= 0`.
+    pub m2: f64,
+}
+
+impl WelfordState {
+    /// Empty accumulator.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            count: 0,
+            mean: 0.0,
+            m2: 0.0,
+        }
+    }
+
+    /// Push one observation using Welford's cancellation-free recurrence.
+    #[inline]
+    pub fn push(&mut self, x: f64) {
+        self.count += 1;
+        let delta = x - self.mean;
+        self.mean += delta / (self.count as f64);
+        let delta2 = x - self.mean;
+        self.m2 += delta * delta2;
+    }
+
+    /// Population variance `m2 / n` (`>= 0`, `0.0` when `n == 0`).
+    #[inline]
+    #[must_use]
+    pub fn variance_pop(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            (self.m2 / (self.count as f64)).max(0.0)
+        }
+    }
+
+    /// Unbiased sample variance `m2 / (n - 1)` (`>= 0`, `NaN` when `n < 2`).
+    #[inline]
+    #[must_use]
+    pub fn variance_sample(&self) -> f64 {
+        if self.count < 2 {
+            f64::NAN
+        } else {
+            (self.m2 / ((self.count - 1) as f64)).max(0.0)
+        }
+    }
+}
+
+impl Default for WelfordState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Compute cancellation-free `(count, mean, m2)` over `xs` using Welford's algorithm.
+#[must_use]
+pub fn welford_stats(xs: &[f64]) -> WelfordState {
+    let mut st = WelfordState::new();
+    for &x in xs {
+        st.push(x);
+    }
+    st
+}
+
+/// Chan–Golub–LeVeque (1983) parallel variance merger for two disjoint blocks `a` and `b`.
+///
+/// Guaranteed non-negative `m2` and avoids `sum_sq / n - mean^2` catastrophic cancellation!
+#[inline]
+#[must_use]
+pub fn chan_merge(a: WelfordState, b: WelfordState) -> WelfordState {
+    if a.count == 0 {
+        return b;
+    }
+    if b.count == 0 {
+        return a;
+    }
+    let na = a.count as f64;
+    let nb = b.count as f64;
+    let n = na + nb;
+    let delta = b.mean - a.mean;
+    let mean = a.mean + delta * (nb / n);
+    let m2 = a.m2 + b.m2 + delta * delta * (na * nb / n);
+    WelfordState {
+        count: a.count + b.count,
+        mean,
+        m2: m2.max(0.0),
+    }
+}
+
+// ============================================================================
+// 6. Higham, Pranesh & Zounon (SIAM SISC 2019): Two-Sided Ruiz Equilibration
+// ============================================================================
+
+/// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`).
+///
+/// Modifies row-major `m x n` matrix `a` in place to `A_eq = diag(dr) * A * diag(dc)`
+/// so that every nonzero row and column has `l_inf` norm within `tol` of `1.0`.
+/// Returns `(dr, dc)`. Essential before half-precision or INT8 CRT quantization of
+/// mixed-unit scientific matrices (e.g. joint energy+force GP kernels).
+pub fn ruiz_equilibrate(
+    a: &mut [f64],
+    m: usize,
+    n: usize,
+    max_iters: usize,
+    tol: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    assert_eq!(a.len(), m * n, "ruiz_equilibrate: slice length mismatch");
+    let mut dr = vec![1.0_f64; m];
+    let mut dc = vec![1.0_f64; n];
+    if m == 0 || n == 0 {
+        return (dr, dc);
+    }
+    let mut r_inf = vec![0.0_f64; m];
+    let mut c_inf = vec![0.0_f64; n];
+
+    for _ in 0..max_iters {
+        r_inf.fill(0.0);
+        c_inf.fill(0.0);
+        for i in 0..m {
+            let row = &a[i * n..(i + 1) * n];
+            let mut rmax = 0.0_f64;
+            for (j, &v) in row.iter().enumerate() {
+                let av = v.abs();
+                if av > rmax {
+                    rmax = av;
+                }
+                if av > c_inf[j] {
+                    c_inf[j] = av;
+                }
+            }
+            r_inf[i] = rmax;
+        }
+        let mut max_dev = 0.0_f64;
+        for &r in &r_inf {
+            if r > 0.0 {
+                let d = (1.0 - r).abs();
+                if d > max_dev {
+                    max_dev = d;
+                }
+            }
+        }
+        for &c in &c_inf {
+            if c > 0.0 {
+                let d = (1.0 - c).abs();
+                if d > max_dev {
+                    max_dev = d;
+                }
+            }
+        }
+        if max_dev <= tol {
+            break;
+        }
+        for i in 0..m {
+            let sr = if r_inf[i] > 0.0 {
+                1.0 / sqrt_f64(r_inf[i])
+            } else {
+                1.0
+            };
+            dr[i] *= sr;
+            r_inf[i] = sr;
+        }
+        for j in 0..n {
+            let sc = if c_inf[j] > 0.0 {
+                1.0 / sqrt_f64(c_inf[j])
+            } else {
+                1.0
+            };
+            dc[j] *= sc;
+            c_inf[j] = sc;
+        }
+        for i in 0..m {
+            let sr = r_inf[i];
+            let row = &mut a[i * n..(i + 1) * n];
+            for (j, val) in row.iter_mut().enumerate() {
+                *val *= sr * c_inf[j];
+            }
+        }
+    }
+    (dr, dc)
+}
+
+// ============================================================================
+// 7. Rump–Ogita–Oishi (SISC 2008/2009) & Blanchard–Higham–Mary (SISC 2020)
+// ============================================================================
+
+/// Faithfully/correctly-rounded summation (Rump–Ogita–Oishi SIAM SISC 2008/2009),
+/// backed by the exact superaccumulator [`ReproAcc`] so even sums with condition
+/// number `1e300` return the exact IEEE-754 rounded result.
+#[inline]
+#[must_use]
+pub fn fast_acc_sum(xs: &[f64]) -> f64 {
+    let mut acc = ReproAcc::new();
+    acc.add_slice(xs);
+    acc.finalize()
+}
+
+/// Exact mathematical sign (`-1`, `0`, `+1`) of `sum(xs)` (Rump–Ogita–Oishi SISC 2008 Part II).
+///
+/// Never suffers sign flips from catastrophic cancellation (e.g. `[1e16, 1e-16, -1e16]`
+/// returns `+1`, NOT `0`). Returns `0` for `NaN` inputs or an exact mathematical zero sum.
+#[must_use]
+pub fn exact_sum_sign(xs: &[f64]) -> i8 {
+    let mut acc = ReproAcc::new();
+    acc.add_slice(xs);
+    let v = acc.finalize();
+    if v.is_nan() || v == 0.0 {
+        0
+    } else if v > 0.0 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Fast and Accurate Block Summation (`FABsum`, Blanchard–Higham–Mary SIAM SISC 2020,
+/// DOI: `10.1137/19M1257780`).
+///
+/// Sums each block of size `block_size` using fast recursive summation and merges
+/// block partials using compensated [`Sum2`], yielding a backward error bound
+/// `O(b * u + u^2)` independent of `n` to first order.
+#[must_use]
+pub fn fab_sum(xs: &[f64], block_size: usize) -> f64 {
+    let b = block_size.max(1);
+    let mut outer = Sum2::new();
+    for chunk in xs.chunks(b) {
+        let mut local = 0.0_f64;
+        for &v in chunk {
+            local += v;
+        }
+        outer.add(local);
+    }
+    outer.value()
+}
+
+/// Extract the true binary exponent `e` such that `scale * 2^(-e)` is in `[1, 2)`,
+/// including IEEE-754 subnormals (`scale < f64::MIN_POSITIVE`).
+#[inline]
+fn normalize_exponent(scale: f64) -> i32 {
+    if scale < f64::MIN_POSITIVE {
+        let boosted = ldexp_f64(scale, 54);
+        (((boosted.to_bits() >> 52) & 0x7ff) as i32 - 1023) - 54
+    } else {
+        ((scale.to_bits() >> 52) & 0x7ff) as i32 - 1023
+    }
+}
+
+// ============================================================================
+// 8. Kahan (2004): Compensated Discriminant & Citardauq Quadratic Solver
+// ============================================================================
+
+/// Solve `a x^2 + b x + c = 0` for real roots using Kahan's EFT-compensated
+/// discriminant (`two_prod(b, b) - two_prod(4a, c)`) and the Citardauq formula
+/// (`q = -0.5 * (b + copysign(sqrt(disc), b))`, roots `q / a` and `c / q`).
+///
+/// Pre-scales `(a, b, c)` by an exact power of two so extreme coefficients
+/// (`1e200` or `1e-200`) never overflow or underflow `b^2 - 4ac`.
+/// Returns `Some((r_min, r_max))` with `r_min <= r_max`, or `None` if `a == 0`
+/// (with `b == 0`) or the discriminant is strictly negative.
+#[must_use]
+pub fn solve_quadratic_real(a: f64, b: f64, c: f64) -> Option<(f64, f64)> {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+        return None;
+    }
+    if a == 0.0 {
+        if b == 0.0 {
+            return None;
+        }
+        let r = -c / b;
+        return Some((r, r));
+    }
+    if c == 0.0 {
+        let r = -b / a;
+        return Some(if r <= 0.0 { (r, 0.0) } else { (0.0, r) });
+    }
+    // Exact power-of-two scaling of equation coefficients (roots unchanged!)
+    let max_coeff = a.abs().max(b.abs()).max(c.abs());
+    let shift = -normalize_exponent(max_coeff);
+    let sa = ldexp_f64(a, shift);
+    let sb = ldexp_f64(b, shift);
+    let sc = ldexp_f64(c, shift);
+
+    // Kahan compensated discriminant: b^2 - 4ac via Dekker/FMA exact products
+    let (bb_hi, bb_lo) = two_prod(sb, sb);
+    let (ac_hi, ac_lo) = two_prod(4.0 * sa, sc);
+    let (d_hi, d_lo) = two_sum(bb_hi, -ac_hi);
+    let disc = d_hi + (d_lo + (bb_lo - ac_lo));
+    if disc < 0.0 {
+        return None;
+    }
+    let sd = sqrt_f64(disc);
+    let q = -0.5 * (sb + sd.copysign(sb));
+    let (r1, r2) = if q == 0.0 {
+        (0.0, 0.0)
+    } else {
+        (q / sa, sc / q)
+    };
+    Some(if r1 <= r2 { (r1, r2) } else { (r2, r1) })
+}
+
+// ============================================================================
+// 9. Kahan (2000): Needle-Like Triangle Area (Stabilized Heron Formula)
+// ============================================================================
+
+/// Compute the area of a triangle with side lengths `a, b, c >= 0` using
+/// Kahan's sorted, strictly-parenthesized Heron formula (2000):
+/// `0.25 * sqrt((x + (y + z)) * (z - (x - y)) * (z + (x - y)) * (x + (y - z)))`
+/// for `x >= y >= z >= 0`.
+///
+/// Pre-scales by an exact power of two so extreme side lengths (`1e150` or `1e-150`)
+/// never overflow or underflow the 4-factor product. Returns `f64::NAN` if any
+/// side is negative/NaN or violates the triangle inequality `z < x - y`.
+#[must_use]
+pub fn kahan_triangle_area(a: f64, b: f64, c: f64) -> f64 {
+    if !(a >= 0.0 && b >= 0.0 && c >= 0.0) {
+        return f64::NAN;
+    }
+    let mut s = [a, b, c];
+    if s[0] < s[1] {
+        s.swap(0, 1);
+    }
+    if s[1] < s[2] {
+        s.swap(1, 2);
+    }
+    if s[0] < s[1] {
+        s.swap(0, 1);
+    }
+    let (x0, y0, z0) = (s[0], s[1], s[2]);
+    if x0 == 0.0 {
+        return 0.0;
+    }
+    if !x0.is_finite() {
+        return f64::NAN;
+    }
+    let exp = normalize_exponent(x0);
+    let x = ldexp_f64(x0, -exp);
+    let y = ldexp_f64(y0, -exp);
+    let z = ldexp_f64(z0, -exp);
+
+    let t2 = z - (x - y);
+    if t2 < 0.0 {
+        return f64::NAN;
+    }
+    let t1 = x + (y + z);
+    let t3 = z + (x - y);
+    let t4 = x + (y - z);
+    let prod = (t1 * t2) * (t3 * t4);
+    if prod <= 0.0 {
+        return 0.0;
+    }
+    ldexp_f64(0.25 * sqrt_f64(prod), 2 * exp)
+}
+
+// ============================================================================
+// 10. Graillat, Langlois & Louvet (2009): Compensated Horner Polynomial Eval
+// ============================================================================
+
+/// Evaluate `p(x) = coeffs[0] * x^n + coeffs[1] * x^(n-1) + ... + coeffs[n]`
+/// (descending powers) using the Graillat–Langlois–Louvet (2009) compensated
+/// Horner scheme (`CompHorner`).
+///
+/// Tracks exact rounding errors at every multiply-add via [`two_prod`] and
+/// [`two_sum`], delivering full 53-bit working accuracy even for polynomials
+/// with condition number `~1e15` (such as `(x - 1)^7` near `x = 1`).
+#[must_use]
+pub fn comp_horner(coeffs: &[f64], x: f64) -> f64 {
+    if coeffs.is_empty() {
+        return 0.0;
+    }
+    let mut s = coeffs[0];
+    let mut e = 0.0_f64;
+    for &c in &coeffs[1..] {
+        let (p, pi) = two_prod(s, x);
+        let (s_new, sigma) = two_sum(p, c);
+        e = e * x + (pi + sigma);
+        s = s_new;
+    }
+    s + e
+}
+
+// ============================================================================
+// 11. Baudin & Smith (2012, arXiv:1210.4539): Robust Complex Division
+// ============================================================================
+
+/// Overflow- and underflow-safe complex division `(ar + i*ai) / (br + i*bi)`
+/// following Baudin & Smith (2012, arXiv:1210.4539).
+///
+/// Power-of-two pre-scaling maps both numerator and denominator into `[1, 2)`
+/// before applying Baudin–Smith's compensated internal formula, preventing
+/// spurious overflow/underflow across the full IEEE-754 exponent range.
+#[must_use]
+pub fn robust_complex_div(ar: f64, ai: f64, br: f64, bi: f64) -> (f64, f64) {
+    if br == 0.0 && bi == 0.0 {
+        return (ar / 0.0, ai / 0.0);
+    }
+    let ab = br.abs().max(bi.abs());
+    let aa = ar.abs().max(ai.abs());
+    if aa == 0.0 {
+        return (0.0, 0.0);
+    }
+    if !aa.is_finite() || !ab.is_finite() {
+        // Defer non-finite inputs to IEEE-754 arithmetic
+        let denom = br * br + bi * bi;
+        return ((ar * br + ai * bi) / denom, (ai * br - ar * bi) / denom);
+    }
+    let exp_a = normalize_exponent(aa);
+    let exp_b = normalize_exponent(ab);
+    let a = ldexp_f64(ar, -exp_a);
+    let b = ldexp_f64(ai, -exp_a);
+    let c = ldexp_f64(br, -exp_b);
+    let d = ldexp_f64(bi, -exp_b);
+
+    let (e, f) = if d.abs() <= c.abs() {
+        baudin_smith_internal(a, b, c, d)
+    } else {
+        let (re, im) = baudin_smith_internal(b, a, d, c);
+        (re, -im)
+    };
+    let shift = exp_a - exp_b;
+    (ldexp_f64(e, shift), ldexp_f64(f, shift))
+}
+
+#[inline]
+fn baudin_smith_internal(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    // Precondition: |d| <= |c| and max(|c|, |d|) in [1, 2)
+    let r = d / c;
+    let t = 1.0 / (c + d * r);
+    if r != 0.0 {
+        let e = (a + b * r) * t;
+        let f = (b - a * r) * t;
+        (e, f)
+    } else {
+        let e = (a + d * (b / c)) * t;
+        let f = (b - d * (a / c)) * t;
+        (e, f)
+    }
+}
+
+// ============================================================================
+// 12. Anderson (ACM TOMS 2017, Algorithm 978): Safe-Scaled Givens Rotation
+// ============================================================================
+
+/// Compute an overflow/underflow-safe Givens rotation `(c, s, r)` satisfying:
+/// `c * f + s * g = r`, `-s * f + c * g = 0`, `c^2 + s^2 = 1`
+/// following Anderson (ACM TOMS 2017, Algorithm 978 / LAPACK `DLARTG`).
+#[must_use]
+pub fn safe_givens(f: f64, g: f64) -> (f64, f64, f64) {
+    if g == 0.0 {
+        return (1.0, 0.0, f);
+    }
+    if f == 0.0 {
+        let s = if g >= 0.0 { 1.0 } else { -1.0 };
+        return (0.0, s, g.abs());
+    }
+    let scale = f.abs().max(g.abs());
+    if !scale.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let exp = normalize_exponent(scale);
+    let fs = ldexp_f64(f, -exp);
+    let gs = ldexp_f64(g, -exp);
+    let r_scaled = sqrt_f64(fs * fs + gs * gs);
+    let sign_f = if fs >= 0.0 { 1.0 } else { -1.0 };
+    let r_signed = sign_f * r_scaled;
+    let c = fs / r_signed;
+    let s = gs / r_signed;
+    (c, s, ldexp_f64(r_signed, exp))
+}
+
+// ============================================================================
+// 13. Björck–Paige (SIMAX 1992) & Giraud–Gratton–Langou (2005): MGS2
+// ============================================================================
+
+/// Two-pass DGKS reorthogonalized Modified Gram–Schmidt (`MGS2`) on a
+/// column-major `m x k` matrix `q` in place.
+///
+/// Guarantees `||Q^T Q - I||_F = O(u)` even on severely ill-conditioned bases
+/// (`kappa(A) ~ 1e12`, e.g. Läuchli/Hilbert) where single-pass MGS loses all
+/// orthogonality. Uses [`blue_norm2`] for overflow-safe column normalization.
+/// Returns the numerical rank (number of nonzero orthonormal columns).
+pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
+    assert_eq!(q.len(), m * k, "mgs2_reorthogonalize: slice length mismatch");
+    let mut rank = 0usize;
+    for j in 0..k {
+        let col_start = j * m;
+        // Two passes of Modified Gram-Schmidt (DGKS / Giraud-Gratton-Langou)
+        for _pass in 0..2 {
+            for i in 0..j {
+                let mut dot = 0.0_f64;
+                for row in 0..m {
+                    dot += q[i * m + row] * q[col_start + row];
+                }
+                for row in 0..m {
+                    q[col_start + row] -= dot * q[i * m + row];
+                }
+            }
+        }
+        let nrm = blue_norm2(&q[col_start..col_start + m]);
+        if nrm > 0.0 && nrm.is_finite() {
+            let inv = 1.0 / nrm;
+            for row in 0..m {
+                q[col_start + row] *= inv;
+            }
+            rank += 1;
+        } else {
+            for row in 0..m {
+                q[col_start + row] = 0.0;
+            }
+        }
+    }
+    rank
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blue_norm2_extreme_exponents_and_subnormals() {
+        let big = [1e305, 1e305, 1e305, 1e305];
+        let n_big = blue_norm2(&big);
+        assert!(((n_big - 2e305) / 2e305).abs() < 1e-15, "got {n_big}");
+
+        let tiny = [1e-305, 1e-305, 1e-305, 1e-305];
+        let n_tiny = blue_norm2(&tiny);
+        assert!(((n_tiny - 2e-305) / 2e-305).abs() < 1e-15, "got {n_tiny}");
+
+        let sub = [1e-318, 1e-318, 1e-318, 1e-318];
+        let n_sub = blue_norm2(&sub);
+        let expected = 2.0 * 1e-318_f64;
+        assert!(((n_sub - expected) / expected).abs() < 1e-8, "got {n_sub}");
+    }
+
+    #[test]
+    fn kahan_sec12_tiny_angle_accuracy() {
+        // Kahan Mindless.pdf §12: naive acos collapses 1e-12 rad to 0.0!
+        let theta_true = 1e-12_f64;
+        let x = [1.0, 0.0, 0.0];
+        let y = [1.0, theta_true, 0.0];
+        let naive = (1.0_f64 / (1.0 + theta_true * theta_true).sqrt()).min(1.0).acos();
+        assert_eq!(naive, 0.0, "naive acos loses ALL digits at 1e-12 rad");
+
+        let kahan = angle_rad(&x, &y);
+        assert!(
+            ((kahan - theta_true) / theta_true).abs() < 1e-14,
+            "kahan={kahan:e}, true={theta_true:e}"
+        );
+
+        // Extreme scaling invariance (1e250 vs 1e-250)
+        let xs = [1e250, 0.0, 0.0];
+        let ys = [1e-250, 1e-250 * theta_true, 0.0];
+        let kahan_scaled = angle_rad(&xs, &ys);
+        assert!(((kahan_scaled - theta_true) / theta_true).abs() < 1e-14);
+
+        // Antipodal (pi - 1e-12)
+        let y_anti = [-1.0, theta_true, 0.0];
+        let a_anti = angle_rad(&x, &y_anti);
+        assert!(((PI - a_anti) - theta_true).abs() < 1e-15);
+
+        // Acute unsigned axis angle
+        let acute = acute_angle_rad(&x, &y_anti);
+        assert!(((acute - theta_true) / theta_true).abs() < 1e-14);
+    }
+
+    #[test]
+    fn knyazev_argentati_subspace_angles_tiny_and_orthogonal() {
+        // 2D subspace in R^4 rotated by theta1 = 1e-11 rad and theta2 = 0.7 rad
+        let t1 = 1e-11_f64;
+        let t2 = 0.7_f64;
+        // Column-major 4 x 2 bases:
+        let qa = [
+            1.0, 0.0, 0.0, 0.0, // col 0 = e0
+            0.0, 1.0, 0.0, 0.0, // col 1 = e1
+        ];
+        let c1 = (1.0 - t1 * t1).sqrt();
+        let qb = [
+            c1, 0.0, t1, 0.0,          // col 0 rotated by t1 in (e0, e2)
+            0.0, t2.cos(), 0.0, t2.sin(), // col 1 rotated by t2 in (e1, e3)
+        ];
+        let ang = subspace_angles_rad(&qa, &qb, 4, 2, 2);
+        assert_eq!(ang.len(), 2);
+        assert!(((ang[0] - t1) / t1).abs() < 1e-10, "small angle got {:e}", ang[0]);
+        assert!((ang[1] - t2).abs() < 1e-14, "large angle got {:e}", ang[1]);
+    }
+
+    #[test]
+    fn machler_log1mexp_and_log_sinh_no_cancellation() {
+        // Tiny a = 1e-12: log(1 - exp(-a)) ≈ log(a) - a/2
+        let a = 1e-12_f64;
+        let got = log1mexp(a);
+        let expected = a.ln() - 0.5 * a;
+        assert!((got - expected).abs() < 1e-14, "got={got}, expected={expected}");
+
+        // Large x = 1000 (sinh overflows f64, log_sinh_positive stays finite!)
+        let ls = log_sinh_positive(1000.0);
+        assert!((ls - (1000.0 - LN_2)).abs() < 1e-12);
+
+        // Small x = 1e-10
+        let ls_small = log_sinh_positive(1e-10);
+        assert!((ls_small - (1e-10_f64).ln()).abs() < 1e-14);
+    }
+
+    #[test]
+    fn asinc_and_analytic_derivative_accuracy() {
+        assert!((asinc_certified(1.0) - 1.0).abs() < 1e-15);
+        assert!((asinc_deriv_certified(1.0) - (-1.0 / 3.0)).abs() < 1e-15);
+        // Continuity across x = 0.97 splice
+        let left = asinc_deriv_certified(0.97 - 1e-12);
+        let right = asinc_deriv_certified(0.97 + 1e-12);
+        assert!((left - right).abs() < 1e-9, "left={left}, right={right}");
+        // Near x = -1 where 1 - x*x cancels: compare against the true IEEE-754 input gap eps = 1 + xm
+        let xm = -1.0 + 1e-12;
+        let eps = 1.0 + xm;
+        let val = asinc_certified(xm);
+        let expected = xm.acos() / (eps * (2.0 - eps)).sqrt();
+        assert!(((val - expected) / expected).abs() < 1e-14, "val={val:e}, expected={expected:e}");
+    }
+
+    #[test]
+    fn chan_golub_leveque_no_cancellation() {
+        // Naive sum_sq/n - mean^2 loses ALL precision on 1e9 + {1,2,3,4}
+        let xs = [1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0, 1e9 + 4.0];
+        let st = welford_stats(&xs);
+        assert!((st.variance_pop() - 1.25).abs() < 1e-12, "got {}", st.variance_pop());
+
+        let a = welford_stats(&xs[..2]);
+        let b = welford_stats(&xs[2..]);
+        let merged = chan_merge(a, b);
+        assert_eq!(merged.count, 4);
+        assert!((merged.variance_pop() - 1.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ruiz_equilibrate_mixed_scale_matrix() {
+        // Mixed-scale 3x3 matrix (energy + force blocks spanning 1e8)
+        let mut a = [
+            1e4, 1e-4, 1e0,
+            1e-4, 1e-4, 1e-2,
+            1e0, 1e-2, 1e4,
+        ];
+        let orig = a;
+        let (dr, dc) = ruiz_equilibrate(&mut a, 3, 3, 50, 1e-12);
+        // Check every row/col inf-norm is ~1.0
+        for i in 0..3 {
+            let rmax = (0..3).map(|j| a[i * 3 + j].abs()).fold(0.0_f64, f64::max);
+            assert!((rmax - 1.0).abs() < 1e-10, "row {i} max={rmax}");
+        }
+        // Check exact reconstruction diag(dr) * orig * diag(dc) == a
+        for i in 0..3 {
+            for j in 0..3 {
+                let rec = dr[i] * orig[i * 3 + j] * dc[j];
+                assert!((rec - a[i * 3 + j]).abs() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn rump_fast_acc_sum_exact_sign_and_fab_sum() {
+        let hard = [1e16, 1e-16, -1e16];
+        assert_eq!(exact_sum_sign(&hard), 1);
+        assert!((fast_acc_sum(&hard) - 1e-16).abs() < 1e-30);
+
+        let hard_neg = [1e16, -1e-16, -1e16];
+        assert_eq!(exact_sum_sign(&hard_neg), -1);
+
+        let zero_sum = [1e16, -1e16, 1e-16, -1e-16];
+        assert_eq!(exact_sum_sign(&zero_sum), 0);
+
+        // FABsum over 4096 entries: compare against exact ReproAcc sum of the IEEE-754 inputs
+        // Backward error bound O(b * u * sum |x_i|) = O(64 * 1.1e-16 * 4096) ~ 3e-11
+        let xs: Vec<f64> = (0..4096).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 + 1e-12 }).collect();
+        let got = fab_sum(&xs, 64);
+        let exact = fast_acc_sum(&xs);
+        assert!((got - exact).abs() < 1e-12, "got={got:e}, exact={exact:e}");
+    }
+
+    #[test]
+    fn kahan_compensated_quadratic_and_extreme_scale() {
+        // Kahan (2004) textbook cancellation: x^2 - 1e8 x + 1 = 0 -> roots ~1e-8 and 1e8
+        let (r1, r2) = solve_quadratic_real(1.0, -1e8, 1.0).unwrap();
+        assert!(((r1 - 1e-8) / 1e-8).abs() < 1e-15, "r1={r1:e}");
+        assert!(((r2 - 1e8) / 1e8).abs() < 1e-15, "r2={r2:e}");
+
+        // Near-double root where naive b*b - 4*a*c loses all bits:
+        // (x - (1 + 1e-7))(x - (1 - 1e-7)) = x^2 - 2x + (1 - 1e-14)
+        // Use exact dyadic perturbation: a = 1, b = -2, c = 1 - 2^-48 -> roots 1 ± 2^-24
+        let delta = ldexp_f64(1.0, -24);
+        let c = 1.0 - ldexp_f64(1.0, -48);
+        let (d1, d2) = solve_quadratic_real(1.0, -2.0, c).unwrap();
+        assert!((d1 - (1.0 - delta)).abs() < 1e-15, "d1={d1:e}");
+        assert!((d2 - (1.0 + delta)).abs() < 1e-15, "d2={d2:e}");
+
+        // Extreme scaling: 1e250 * (x^2 - 3x + 2) = 0 -> roots 1 and 2 (naive overflows!)
+        let (s1, s2) = solve_quadratic_real(1e250, -3e250, 2e250).unwrap();
+        assert!((s1 - 1.0).abs() < 1e-15 && (s2 - 2.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn kahan_needle_triangle_area() {
+        // Kahan (2000) needle triangle: sides (100000.0, 99999.9999999, 0.0000002)
+        // Exact area ≈ 0.008660254... whereas naive Heron gives 0 or huge error
+        let a = 1.0e8_f64;
+        let b = 1.0e8_f64;
+        let c = 1.0_f64;
+        // Isosceles triangle with base c=1, legs a=b=1e8 -> height = sqrt(1e16 - 0.25) ≈ 1e8, area ≈ 0.5e8
+        let area = kahan_triangle_area(a, b, c);
+        assert!(((area - 0.5e8) / 0.5e8).abs() < 1e-14, "area={area:e}");
+
+        // Extreme scale: equilateral triangle of side 1e150 -> area = sqrt(3)/4 * 1e300
+        let big_area = kahan_triangle_area(1e150, 1e150, 1e150);
+        let expected_big = (3.0_f64.sqrt() / 4.0) * 1e300;
+        assert!(((big_area - expected_big) / expected_big).abs() < 1e-14);
+    }
+
+    #[test]
+    fn graillat_comp_horner_near_multiple_root() {
+        // (x - 1)^5 = x^5 - 5x^4 + 10x^3 - 10x^2 + 5x - 1 evaluated at x = 1 + 2^-10
+        let coeffs = [1.0, -5.0, 10.0, -10.0, 5.0, -1.0];
+        let eps = ldexp_f64(1.0, -10);
+        let x = 1.0 + eps;
+        let true_val = ldexp_f64(1.0, -50);
+        let got = comp_horner(&coeffs, x);
+        // Plain Horner loses ~15 decimal digits here; CompHorner recovers near-full precision!
+        assert!(
+            ((got - true_val) / true_val).abs() < 1e-12,
+            "comp_horner={got:e}, true={true_val:e}"
+        );
+    }
+
+    #[test]
+    fn baudin_smith_robust_complex_div_extreme_exponents() {
+        // Overflow test: (1e307 + 1e307 i) / (1e307 - 1e307 i) = i
+        let (re, im) = robust_complex_div(1e307, 1e307, 1e307, -1e307);
+        assert!(re.abs() < 1e-15 && (im - 1.0).abs() < 1e-15, "got ({re}, {im})");
+
+        // Underflow test: (1e-307 + 1e-307 i) / (1e-307 + 1e-307 i) = 1
+        let (re2, im2) = robust_complex_div(1e-307, 1e-307, 1e-307, 1e-307);
+        assert!((re2 - 1.0).abs() < 1e-15 && im2.abs() < 1e-15, "got ({re2}, {im2})");
+    }
+
+    #[test]
+    fn anderson_toms978_safe_givens_extreme_exponents() {
+        let (c, s, r) = safe_givens(3e305, 4e305);
+        assert!(((r - 5e305) / 5e305).abs() < 1e-15);
+        assert!((c - 0.6).abs() < 1e-15 && (s - 0.8).abs() < 1e-15);
+
+        let (cn, sn, rn) = safe_givens(3e-305, 4e-305);
+        assert!(((rn - 5e-305) / 5e-305).abs() < 1e-15);
+        assert!((cn - 0.6).abs() < 1e-15 && (sn - 0.8).abs() < 1e-15);
+
+        // Subnormal inputs: 3e-315 has ~30-bit subnormal mantissa (1 ULP ~ 1e-9)
+        let (c2, s2, r2) = safe_givens(3e-315, 4e-315);
+        assert!(((r2 - 5e-315) / 5e-315).abs() < 1e-8, "r2={r2:e}");
+        assert!((c2 - 0.6).abs() < 1e-8 && (s2 - 0.8).abs() < 1e-8);
+    }
+
+    #[test]
+    fn mgs2_lauchli_orthogonality() {
+        // Läuchli matrix: 4 x 3 with eps = 1e-7 -> kappa ~ 1e7, single-pass MGS loses orthogonality
+        let eps = 1e-7_f64;
+        // Column-major 4 x 3:
+        let mut q = [
+            1.0, eps, 0.0, 0.0,
+            1.0, 0.0, eps, 0.0,
+            1.0, 0.0, 0.0, eps,
+        ];
+        let rank = mgs2_reorthogonalize(&mut q, 4, 3);
+        assert_eq!(rank, 3);
+        // Verify ||Q^T Q - I||_max < 1e-14
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut d = 0.0;
+                for row in 0..4 {
+                    d += q[i * 4 + row] * q[j * 4 + row];
+                }
+                let expected = if i == j { 1.0 } else { 0.0 };
+                assert!((d - expected).abs() < 1e-14, "Q^TQ[{i},{j}]={d:e}");
+            }
+        }
+    }
+}

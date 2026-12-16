@@ -165,6 +165,33 @@ int32_t rgsafemath_gemm_f16(
 int32_t rgsafemath_gemm_bf16(
     const uint16_t *a, const uint16_t *b, size_t m, size_t k, size_t n, double *out);
 
+/* Kahan Mindless.pdf & SIAM SISC/SIMAX Numerical Safety Primitives */
+double rgsafemath_blue_norm2(const double *x, size_t n);
+double rgsafemath_angle_rad(const double *x, const double *y, size_t n);
+double rgsafemath_acute_angle_rad(const double *x, const double *y, size_t n);
+int32_t rgsafemath_subspace_angles_rad(
+    const double *q_a, const double *q_b, size_t m, size_t pa, size_t pb, double *out_angles);
+double rgsafemath_log1mexp(double a);
+double rgsafemath_log_sinh_positive(double x);
+double rgsafemath_asinc_certified(double x);
+double rgsafemath_asinc_deriv_certified(double x);
+double rgsafemath_fast_acc_sum(const double *xs, size_t n);
+int8_t rgsafemath_exact_sum_sign(const double *xs, size_t n);
+double rgsafemath_fab_sum(const double *xs, size_t n, size_t block_size);
+int32_t rgsafemath_welford_variance_pop(
+    const double *xs, size_t n, double *out_mean, double *out_var);
+int32_t rgsafemath_ruiz_equilibrate(
+    double *a, size_t m, size_t n, size_t max_iters, double tol, double *out_dr, double *out_dc);
+int32_t rgsafemath_solve_quadratic_real(
+    double a, double b, double c, double *out_r1, double *out_r2);
+double rgsafemath_kahan_triangle_area(double a, double b, double c);
+double rgsafemath_comp_horner(const double *coeffs, size_t n_coeffs, double x);
+int32_t rgsafemath_robust_complex_div(
+    double ar, double ai, double br, double bi, double *out_re, double *out_im);
+int32_t rgsafemath_safe_givens(
+    double f, double g, double *out_c, double *out_s, double *out_r);
+size_t rgsafemath_mgs2_reorthogonalize(double *q, size_t m, size_t k);
+
 #ifdef __cplusplus
 }
 #endif

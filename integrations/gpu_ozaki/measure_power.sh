@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Sustained GPU power (Watts) and energy efficiency (GFLOP/Joule) logger for SURF ETP.
+# Sustained GPU power (Watts) and energy efficiency (GFLOP/Joule) logger.
 # Usage: measure_power.sh <nvidia|amd> <binary> <N> <native|s> <iters>
 VENDOR="$1"
 BIN="$2"
@@ -10,7 +10,12 @@ ITERS="$5"
 LOG="/tmp/rgsm_pwr_$$.log"
 
 if [ "$VENDOR" = "nvidia" ]; then
-  nvidia-smi --query-gpu=power.draw --format=csv,noheader,nounits -lms 100 > "$LOG" 2>/dev/null &
+  GPU_SEL="${CUDA_VISIBLE_DEVICES:-0}"
+  GPU_SEL="${GPU_SEL%%,*}"
+  if ! nvidia-smi -i "$GPU_SEL" --query-gpu=power.draw --format=csv,noheader,nounits >/dev/null 2>&1; then
+    GPU_SEL="0"
+  fi
+  nvidia-smi -i "$GPU_SEL" --query-gpu=power.draw --format=csv,noheader,nounits -lms 100 > "$LOG" 2>/dev/null &
 else
   (
     while true; do

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="380" height="112" viewBox="0 0 380 112" fill="none" role="img" aria-labelledby="rgsmLightTitle">
+  <title id="rgsmLightTitle">rgsafemath</title>
+  <desc>Certified numerical kernels: bit-exact IEEE-754 and Q16.112 CRT arithmetic.</desc>
+  <g transform="translate(0, 8)">
+    <rect x="8" y="8" width="80" height="80" rx="18" fill="#1E1B4B"/>
+    <rect x="15" y="15" width="66" height="66" rx="14" fill="none" stroke="#3730A3" stroke-width="1.4"/>
+    <path d="M30 27 L23 27 L23 69 L30 69" stroke="#C7D2FE" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M66 27 L73 27 L73 69 L66 69" stroke="#C7D2FE" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="41" cy="23.5" r="1.7" fill="#A5B4FC"/>
+    <circle cx="48" cy="23.5" r="1.9" fill="#FBBF24"/>
+    <circle cx="55" cy="23.5" r="1.7" fill="#A5B4FC"/>
+    <circle cx="41" cy="72.5" r="1.7" fill="#A5B4FC"/>
+    <circle cx="48" cy="72.5" r="1.9" fill="#FBBF24"/>
+    <circle cx="55" cy="72.5" r="1.7" fill="#A5B4FC"/>
+    <rect x="31" y="31" width="34" height="10.5" rx="3" fill="#EEF2FF"/>
+    <line x1="42.3" y1="32.4" x2="42.3" y2="40.1" stroke="#1E1B4B" stroke-width="1.35"/>
+    <line x1="53.7" y1="32.4" x2="53.7" y2="40.1" stroke="#1E1B4B" stroke-width="1.35"/>
+    <rect x="31" y="54.5" width="34" height="10.5" rx="3" fill="#FBBF24"/>
+    <line x1="42.3" y1="55.9" x2="42.3" y2="63.6" stroke="#1E1B4B" stroke-width="1.35"/>
+    <line x1="53.7" y1="55.9" x2="53.7" y2="63.6" stroke="#1E1B4B" stroke-width="1.35"/>
+    <line x1="56" y1="41.5" x2="40" y2="54.5" stroke="#F59E0B" stroke-width="2.4" stroke-linecap="round"/>
+    <circle cx="48" cy="48" r="3.6" fill="#1E1B4B" stroke="#FBBF24" stroke-width="2"/>
+    <circle cx="48" cy="48" r="1.2" fill="#FEF3C7"/>
+  </g>
+  <text x="108" y="53" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
+        font-size="34" font-weight="750" letter-spacing="-0.8"><tspan fill="#B45309">rg</tspan><tspan fill="#1E1B4B">safemath</tspan></text>
+  <text x="108" y="75" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
+        font-size="12" font-weight="600" letter-spacing="0.08em" fill="#3730A3">CERTIFIED NUMERICAL KERNELS</text>
+  <text x="108" y="92" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
+        font-size="11.5" font-weight="600" letter-spacing="0.07em" fill="#92400E">BIT-EXACT IEEE-754 / Q16.112 CRT</text>
+</svg>

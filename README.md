@@ -1,23 +1,36 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="branding/logo/rgsafemath-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="branding/logo/rgsafemath-logo-light.svg" />
+    <img alt="rgsafemath -- Certified Numerical Kernels" src="branding/logo/rgsafemath-logo-light.svg" height="84" />
+  </picture>
+</p>
+
 # rgsafemath
 
-**Certified compensated floating-point, Ozaki Scheme II GEMM, and Sollya-verified elementary kernels — from one zero-dependency Rust core to C11, C++20, Fortran 2008, and Python.**
+**Certified IEEE-754 numerical kernels, zero-FP64-loop `Q16.112` Ozaki Scheme II CRT GEMM/Cholesky across 8 CPU/GPU architectures, Kahan/SIAM safety primitives, and Sollya/AAA minimax special functions -- from one zero-dependency Rust core to C11, C++20, Fortran 2008, Python, CUDA, and HIP.**
 
 - **Homepage & Documentation:** <https://rgsafemath.rgoswami.me>
+- **Ozaki-II, Emulation & Hardware Instruction Matrix:** <https://rgsafemath.rgoswami.me/explanation/ozaki_and_hardware.html>
+- **Public Antics Dashboard:** <https://antics.turtletech.us/share/5cfd7f90-5d0f-4d97-a4f4-2c9640dfd9f2>
 - **Repository:** <https://github.com/OmniPotentRPC/rgsafemath>
 - **License:** MIT
 
 ## Highlights
 
-- **Runtime-dispatched SIMD Error-Free Transformations (EFT):** AVX-512F (8-wide dual-accumulator), AVX2+FMA (4-wide), AArch64 NEON, and 4-way unrolled scalar fallbacks for `sum2`, `dot2`, `gemv_dot2`, `gemm_dot2`, `csr_dot2_residual`, and arbitrary-order `sum_k` / `dot_k` (Ogita–Rump–Oishi).
-- **Bitwise-exact software FMA & FP-contraction CI guard:** Boldo–Melquiond round-to-odd `exact_fma_ro` plus `verify_no_fp_contraction()` so `-O3 -ffp-contract=fast` / `-ffast-math` can never silently corrupt downstream builds.
-- **SOTA Ozaki Scheme II CRT GEMM & Gram kernels:** Flat contiguous transposed panels, 4×4 register-tiled `u64 * u64 -> u128` modular accumulation with zero inner-loop divisions, exact power-of-two scaling, compile-time 31-bit primes, certified entrywise outward-rounded error bounds (`OzakiMode::Certified`), and exact integer/SIMD Gram matrices (`gram_upper_u64`, `gram_upper_f64_simd`, `gram_upper_ozaki_ii`).
-- **Sollya-certified `no_std` elementary, AAA/Möbius rational, & special kernels:**
+- **Multi-vendor zero-FP64-loop `Q16.112` Ozaki Scheme II CRT & GPU Cholesky (`v0.5.1`):** Replaces floating-point CRT loops with exact 128-bit `Q16.112` 39-bit Barrett integer reconstruction (`0` FP64, `0` `%`/`/` inside the `r`-loop), overflow/underflow-free Cauchy-Schwarz `L2` scaling (`+8.59` bits, `16.6x` error reduction at `s=12`), and Kahan NaN/interval/hybrid-split guards. Verified **0-bit identical** (exact 64-bit FNV-1a hashes across all 17 GEMM/DD configs) across **8 architectures & 3 silicon vendors**: NVIDIA H100 (`50.3-67.3 TF/s`), L40S (`22.0-27.7x`), A100 (`1.09-1.44x`), RTX 5070 (`30.6-41.3x`), TITAN RTX (`15.7-20.7x`), AMD Instinct MI210 (`MFMA`/HIP, `1.64x` DD), Intel Xeon Emerald Rapids **AMX** (`_tile_dpbssd`, `1.59-1.73x`), and AMD Ryzen 9 9950X **Zen 5 VNNI** (`vpdpbusd`, `1.41x`). GPU-resident blocked Cholesky for `gpridge` `1/r` GP covariance reaches **3.17-3.53x** over cuSOLVER FP64 on RTX 5070 (`N=8192`) with 0-bit parity between Blackwell and Ampere.
+- **Kahan & SIAM numerical safety primitives (`siam.rs`, `v0.5.1`):** 256-bit MPFR-verified `no_std` implementations of `solve_quadratic_real`, `kahan_triangle_area`, `angle_rad`, `acute_angle_rad`, `subspace_angles_rad`, `welford_stats`/`chan_merge`, `comp_horner`, `log1mexp`, `blue_norm2`, `ruiz_equilibrate`, `robust_complex_div`, `safe_givens`, and `mgs2_reorthogonalize`.
+
+- **Runtime-dispatched SIMD Error-Free Transformations (EFT):** AVX-512F (8-wide dual-accumulator), AVX2+FMA (4-wide), AArch64 NEON, and 4-way unrolled scalar fallbacks for `sum2`, `dot2`, `gemv_dot2`, `gemm_dot2`, `csr_dot2_residual`, and arbitrary-order `sum_k` / `dot_k` (Ogita-Rump-Oishi).
+- **Bitwise-exact software FMA & FP-contraction CI guard:** Boldo-Melquiond round-to-odd `exact_fma_ro` plus `verify_no_fp_contraction()` so `-O3 -ffp-contract=fast` / `-ffast-math` can never silently corrupt downstream builds.
+- **SOTA Ozaki Scheme II CRT GEMM & Gram kernels:** Flat contiguous transposed panels, 4x4 register-tiled `u64 * u64 -> u128` modular accumulation with zero inner-loop divisions, exact power-of-two scaling, compile-time 31-bit primes, certified entrywise outward-rounded error bounds (`OzakiMode::Certified`), and exact integer/SIMD Gram matrices (`gram_upper_u64`, `gram_upper_f64_simd`, `gram_upper_ozaki_ii`).
+- **Sollya-certified `no_std` elementary, AAA/Mobius rational, & special kernels:**
   - Elementary (`elem`): `ln_reduced` / `ln_certified` (`< 1.21 ULP`), `ln1p_certified` (`< 1.26 ULP`), `exp_certified` (`< 0.501 ULP` incl. subnormals), `expm1_certified` (`< 0.511 ULP`), `atan_certified` (`< 0.500 ULP`), `half_minus_atan_over_pi` (`< 0.500 ULP` up to `3.9e300`), `one_minus_sum`.
-  - Special (`special`, v0.2.0): single-branch pole-free Möbius `(11, 11)` `erfcx_certified` (`0.507 ULP`), subnormal-exact `erfc_certified` (`0.618 ULP` to `x = 27.25`) & `erf_certified` (`0.742 ULP`), Puiseux-EFT `lambert_w0_certified` (`0.509 ULP`) & `lambert_wm1_certified` (`0.941 ULP`), Kassam–Trefethen `phi1_certified` (`0.516 ULP`, `2.37 ns/call`) & `phi2_certified` (`0.512 ULP`, `2.62 ns/call`), IEEE 754-2019 `sinpi_certified` & `cospi_certified` (`0.605 ULP`, `~5.0 ns/call`), and Blanchard–Higham–Higham `log_add_exp_certified` (`0.500 ULP`) & `log_sum_exp_certified`.
+  - Special (`special`, v0.2.0): single-branch pole-free Mobius `(11, 11)` `erfcx_certified` (`0.507 ULP`), subnormal-exact `erfc_certified` (`0.618 ULP` to `x = 27.25`) & `erf_certified` (`0.742 ULP`), Puiseux-EFT `lambert_w0_certified` (`0.509 ULP`) & `lambert_wm1_certified` (`0.941 ULP`), Kassam-Trefethen `phi1_certified` (`0.516 ULP`, `2.37 ns/call`) & `phi2_certified` (`0.512 ULP`, `2.62 ns/call`), IEEE 754-2019 `sinpi_certified` & `cospi_certified` (`0.605 ULP`, `~5.0 ns/call`), and Blanchard-Higham-Higham `log_add_exp_certified` (`0.500 ULP`) & `log_sum_exp_certified`.
 - **Verification primitives:** Directed-rounding `Interval`, `ErrorClass` error-budget algebra, and a zero-dependency infinite-precision dyadic-rational oracle (`exact_sum_f64`, `exact_dot_f64`) for property-based and MPFR-free ground-truth audits.
 - **Rank-invariant reductions (`repro`, v0.3.0):** 560-byte `no_std`, `#[repr(C)]`, zero-heap signed radix-$2^{32}$ superaccumulator (`ReproAcc`) with associative `.merge()` for bit-exact OpenMP, Rayon, and MPI (`MPI_Op`) reductions independent of rank count, tree topology, or input permutation.
 - **Half-precision (`f16` / `bf16`) & Zero-copy DLPack (`v0.3.0`):** Zero-dependency `no_std` IEEE 754 `binary16` & `bfloat16` overflow-free reductions and certified mixed-precision GEMM, plus zero-copy `DLTensor` / Python `__dlpack__` interoperability for NumPy, PyTorch, and JAX tensors.
-- **Zero-heap Eigen3 custom scalars (`include/rgsafemath_eigen.hpp`, v0.3.0):** 16-byte trivially-copyable `rgsafemath::dd64` (106-bit) and `rgsafemath::Interval` with full `Eigen::NumTraits` and zero-copy Eigen matrix/vector adapters (`16–58×` faster than GNU MPFR 106-bit).
+- **Zero-heap Eigen3 custom scalars (`include/rgsafemath_eigen.hpp`, v0.3.0):** 16-byte trivially-copyable `rgsafemath::dd64` (106-bit) and `rgsafemath::Interval` with full `Eigen::NumTraits` and zero-copy Eigen matrix/vector adapters (`16-58x` faster than GNU MPFR 106-bit).
 - **HPC, Compiler/AD, RPC & ML Graph Drop-In Integrations (`v0.3.0`):**
   - **MPI & PMPI (`include/rgsafemath_mpi.h`, `src_mpi/rgsafemath_pmpi.c`):** Reusable `MPI_Datatype`/`MPI_Op` reproducible collectives plus a zero-code-change `LD_PRELOAD=librgsafemath_pmpi.so` interposition library making legacy `MPI_Allreduce`/`MPI_Reduce(..., MPI_DOUBLE, MPI_SUM, ...)` bit-exact across all rank counts.
   - **Direct UCX UCP (`include/rgsafemath_ucx.h`):** Recursive-doubling tag-matched (`ucp_tag_send_nbx`) and inline Active-Message (`ucp_am_send_nbx`) reproducible collectives directly over UCX UCP.
@@ -25,8 +38,8 @@
   - **MLIR & Enzyme AD (`integrations/mlir/`, `include/rgsafemath_enzyme.h`):** Verified MLIR (`scf`/`math`/`memref` -> LLVM IR) lowering and Enzyme (`ClangEnzyme`) forward/reverse-mode custom derivative rules with EFT/asymptotic cancellation-free gradients (`< 1 ULP` to `x = 1e150`).
   - **PyTorch & JAX (`rgsafemath.torch_ops`, `rgsafemath.jax_ops`, `integrations/jax_ffi/`):** First-class `torch.library` custom ops (`torch.compile(fullgraph=True)` + `autograd` + DLPack) and native zero-Python-overhead JAX XLA FFI (`jax.ffi` + `jax.jit`/`grad`/`vmap`), delivering cross-framework bit-exact graph reductions (`sum2` faster than `jnp.sum` inside `jax.jit`).
 - **Portable multi-ISA SIMD via Google Highway (`include/rgsafemath_highway.h`, v0.4.0):** Single target-agnostic C++17 implementation (`HWY_DYNAMIC_DISPATCH`, `-ffp-contract=off`) automatically targeting SSE4, AVX2, AVX-512, AVX3_ZEN4, NEON, SVE/SVE2, RVV, WASM SIMD128, and scalar (`0 ULP` vs certified Rust kernels on `erfcx`, `phi1`, `sum2`, `dot2`, `log_sum_exp`; `0.26 ns/call` `phi1`, `0.84 ns/call` `exp`, `11.6 ns/call` `erfcx` on Ryzen 9 9950X `AVX3_ZEN4`).
-- **SIMD-accelerated `ReproAcc` & 6-prime `ozaki2_gemm` (v0.4.0):** AVX-512F/AVX2 branchless `ReproAcc` hits **2.00 Gelem/s** (`32.70 µs` at `N = 65,536` — faster than uncompensated 53-bit scalar summation while 100% bit-exact across ranks/permutations), and 6×21-bit AVX-512F `vpmuludq` `ozaki2_gemm` hits **1.65 ms** at `n = 128` (**131× faster than GNU MPFR-106** with zero error).
-- **Batched AVX-512F / AVX2+FMA special & elementary slices (v0.4.0):** `exp_certified_slice` (`1.30 ns/call`, 10.6× speedup), `erfcx_certified_slice` (`11.45 ns/call`, ~22,000× faster than MPFR-106), `phi1`/`phi2` (`0.42 ns/call`), `sinpi`/`cospi` (`1.32–1.39 ns/call`), and `log_sum_exp_certified` (`3.14 ns/elem`), exposed across Rust, C11 ABI, and JAX XLA FFI.
+- **SIMD-accelerated `ReproAcc` & 6-prime `ozaki2_gemm` (v0.4.0):** AVX-512F/AVX2 branchless `ReproAcc` hits **2.00 Gelem/s** (`32.70 us` at `N = 65,536` -- faster than uncompensated 53-bit scalar summation while 100% bit-exact across ranks/permutations), and 6x21-bit AVX-512F `vpmuludq` `ozaki2_gemm` hits **1.65 ms** at `n = 128` (**131x faster than GNU MPFR-106** with zero error).
+- **Batched AVX-512F / AVX2+FMA special & elementary slices (v0.4.0):** `exp_certified_slice` (`1.30 ns/call`, 10.6x speedup), `erfcx_certified_slice` (`11.45 ns/call`, ~22,000x faster than MPFR-106), `phi1`/`phi2` (`0.42 ns/call`), `sinpi`/`cospi` (`1.32-1.39 ns/call`), and `log_sum_exp_certified` (`3.14 ns/elem`), exposed across Rust, C11 ABI, and JAX XLA FFI.
 - **Polyglot first-class packaging:** `no_std + alloc` Rust crate (`rgsafemath-core`), stable C11 ABI (`include/rgsafemath.h`), header-only + ABI C++20 wrapper (`include/rgsafemath.hpp`), Fortran 2008 `iso_c_binding` module (`fortran/`), PyO3 + NumPy Python wheels (`rgsafemath`), CMake (`-DRGSAFEMATH_WITH_HIGHWAY=ON`), Meson (`-Dwith_highway=auto`), and Pixi.
 
 ## Quickstart
@@ -74,8 +87,10 @@ meson setup build --buildtype=release && meson compile -C build && meson test -C
 
 `rgsafemath` serves as the shared certified numerical kernel layer across:
 
-- [amsel](https://github.com/lode-org/amsel) — Certified sparse/dense numerical solvers & Ozaki-II verification
-- [rsx-rs](https://github.com/HaoZeke/rsx-rs) — Exact integer Gram & statistical genetics kernels
-- [rgpot](https://rgpot.rgoswami.me) — Potential-energy library and Cap'n Proto RPC server
-- [rgmin](https://rgmin.rgoswami.me) — Local first-order minimization over `eindir` objectives
-- [rgdesc](https://rgdesc.rgoswami.me) — Atomistic structural descriptors (SOAP, ACE, pair)
+- [amsel](https://github.com/lode-org/amsel) -- Certified sparse/dense numerical solvers & Ozaki-II verification
+- [GPRidge](https://gpridge.rgoswami.me) -- Gaussian-process surrogate acceleration with GPU-resident Q16.112 blocked Cholesky
+- [rsx-rs](https://rsx.rgoswami.me) -- Exact integer Gram & statistical genetics kernels
+- [rgpot](https://rgpot.rgoswami.me) -- Potential-energy library and Cap'n Proto RPC server
+- [rgmin](https://rgmin.rgoswami.me) -- Local first-order minimization over `eindir` objectives
+- [rgsaddle](https://rgsaddle.rgoswami.me) -- Minimum-mode and nudged-elastic-band saddle searches
+- [rgdesc](https://rgdesc.rgoswami.me) -- Atomistic structural descriptors (SOAP, ACE, pair)

@@ -18,40 +18,53 @@ Machine-readable snapshot (including longitudinal history): [[https://rgsafemath
    * - Metric
      - Value
      - Scope
-   * - **Latest Release**
-     - **v0.4.0**
-     - GitHub Releases + C/C++/Fortran/Rust/Python
-   * - **Distribution Channels**
-     - **3 channels**
+   * - **Total Downloads**
+     - **5**
      - crates.io + PyPI + GitHub
-   * - **Telemetry**
-     - **Zero**
-     - Public registry & cookieless doc aggregates only
+   * - **GitHub Community**
+     - **1 stars | 0 forks**
+     - 5 releases (v0.5.0)
+   * - **Scholarly Citations**
+     - **0**
+     - 0 tracked DOI(s)
+   * - **Docs Traffic (30d)**
+     - **2 views**
+     - 2 visitor-days (Antics)
 
 .. figure:: /_static/adoption_summary.svg
-   :alt: Summary of rgsafemath distribution channels tracked by Meerkat
+   :alt: Bar chart of rgsafemath cumulative downloads by distribution channel
    :align: center
    :width: 100%
 
-   Public distribution channels tracked weekly via ``.github/workflows/update_stats.yml`` (``TurtleTech-ehf/meerkat``).
+   Cumulative tracked downloads as of 2026-12-16 UTC (updated weekly via GitHub Actions).
 #+end_export
 
 * Package Registries & Releases
 
-| Channel | Package / Artifact | Latest | Notes |
-|---------+--------------------+--------+-------|
-| [[https://crates.io/crates/rgsafemath-core][crates.io]] | =rgsafemath-core= | =0.4.0= | Zero-dependency =no_std + alloc= Rust core |
-| [[https://pypi.org/project/rgsafemath/][PyPI]] | =rgsafemath= | =0.4.0= | PyO3 + NumPy + DLPack + PyTorch + JAX ops |
-| [[https://github.com/OmniPotentRPC/rgsafemath/releases][GitHub Releases]] | =Release assets & C/C++/Fortran headers= | =v0.4.0= | Static/shared libs + Highway + MPI/UCX/Cap'n Proto |
+| Channel | Package / Artifact | Latest | Total Downloads | Recent / Notes |
+|---------+--------------------+--------+-----------------+----------------|
+| [[https://crates.io/crates/rgsafemath-core][crates.io]] | =rgsafemath-core= | =n/a= | 0 | 0 (90d), 0 versions |
+| [[https://pypi.org/project/rgsafemath/][PyPI]] | =rgsafemath= | =n/a= | 0 | 0 (30d), 0 releases |
+| [[https://github.com/OmniPotentRPC/rgsafemath/releases][GitHub Releases]] | =Release assets & installers= | =v0.5.0= | 5 | 5 tagged releases |
 
 * Documentation Traffic
 
 Documentation pages on =rgsafemath.rgoswami.me= use cookieless,
 privacy-respecting [[https://antics.turtletech.us/][Antics]] analytics.
-View the live read-only public dashboard: [[https://antics.turtletech.us][Antics public dashboard]].
+View the live read-only public dashboard: [[https://antics.turtletech.us/share/5cfd7f90-5d0f-4d97-a4f4-2c9640dfd9f2][Antics public dashboard]].
+
+| Metric (30d snapshot) | Count |
+|---+---|
+| Visitor-days | 2 |
+| Pageviews | 2 |
+
+| Top Documentation Pages | Visitor-days | Pageviews |
+|---+---+---|
+| =/= | 1 | 1 |
 
 * Updating These Statistics
 
 This page and
 =docs/source/_static/stats.json= are regenerated automatically each week by =.github/workflows/update_stats.yml=
 using =TurtleTech-ehf/meerkat=.
+Last updated: *2026-12-16T15:59:43Z*.

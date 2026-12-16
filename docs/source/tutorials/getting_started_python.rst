@@ -3,8 +3,6 @@ Getting started with Python
 ===========================
 
 
-.. contents::
-
 Install the PyO3 + NumPy wheel (Python 3.10+ abi3):
 
 .. code:: bash
@@ -18,8 +16,8 @@ Or build locally with ``maturin``:
     maturin develop --release
     pytest tests/python/test_rgsafemath.py
 
-1 Usage with NumPy
-------------------
+Usage with NumPy
+----------------
 
 .. code:: python
 

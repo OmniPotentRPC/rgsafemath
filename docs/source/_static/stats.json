@@ -1,27 +1,119 @@
 {
   "schema_version": 1,
-  "project": "rgsafemath",
-  "slug": "rgsafemath",
-  "repo": "OmniPotentRPC/rgsafemath",
-  "docs_url": "https://rgsafemath.rgoswami.me",
-  "generated_at": "2026-12-15T00:00:00Z",
-  "summary": {
-    "total_downloads": 0,
-    "github_stars": 0,
-    "github_forks": 0,
-    "latest_release": "v0.4.0",
-    "scholarly_citations": 0
+  "updated_utc": "2026-12-16T15:59:43Z",
+  "project": {
+    "name": "rgsafemath",
+    "slug": "rgsafemath",
+    "docs_url": "https://rgsafemath.rgoswami.me",
+    "repo": "OmniPotentRPC/rgsafemath"
   },
-  "registries": {
-    "crates": [
-      {"name": "rgsafemath-core", "latest": "0.4.0", "downloads": 0}
-    ],
-    "pypi": [
-      {"name": "rgsafemath", "latest": "0.4.0", "downloads": 0}
-    ]
+  "crates": {
+    "rgsafemath-core": {
+      "name": "rgsafemath-core",
+      "url": "https://crates.io/crates/rgsafemath-core",
+      "latest_version": "n/a",
+      "downloads": 0,
+      "recent_downloads": 0,
+      "versions": 0,
+      "status": "cached",
+      "fetched_at": "2026-12-16T15:59:43Z"
+    }
+  },
+  "pypi": {
+    "rgsafemath": {
+      "name": "rgsafemath",
+      "url": "https://pypi.org/project/rgsafemath/",
+      "latest_version": "n/a",
+      "releases": 0,
+      "downloads": 0,
+      "last_month": 0,
+      "last_week": 0,
+      "last_day": 0,
+      "status": "cached",
+      "fetched_at": "2026-12-16T15:59:43Z"
+    }
+  },
+  "conda_forge": {},
+  "npm": {},
+  "cran": {},
+  "github": {
+    "repo": "OmniPotentRPC/rgsafemath",
+    "url": "https://github.com/OmniPotentRPC/rgsafemath",
+    "stars": 1,
+    "forks": 0,
+    "watchers": 0,
+    "open_issues": 0,
+    "release_count": 5,
+    "latest_tag": "v0.5.0",
+    "release_downloads": 5,
+    "contributors": 1,
+    "status": "ok",
+    "fetched_at": "2026-12-16T15:59:43Z"
+  },
+  "scholarly": {
+    "works": [],
+    "zenodo": [],
+    "total_citations": 0,
+    "zenodo_downloads": 0,
+    "zenodo_views": 0,
+    "status": "ok",
+    "fetched_at": "2026-12-16T15:59:43Z"
   },
   "antics": {
     "domain": "rgsafemath.rgoswami.me",
-    "dashboard_url": "https://antics.turtletech.us"
-  }
+    "dashboard_url": "https://antics.turtletech.us/share/5cfd7f90-5d0f-4d97-a4f4-2c9640dfd9f2",
+    "mode": "share",
+    "period": "30d",
+    "embed": false,
+    "title": "rgsafemath documentation",
+    "visitor_days": 2,
+    "pageviews": 2,
+    "top_pages": [
+      {
+        "label": "/",
+        "visitors": 1,
+        "pageviews": 1
+      }
+    ],
+    "top_sources": [
+      {
+        "label": "Direct",
+        "visitors": 1,
+        "pageviews": 1
+      }
+    ],
+    "top_countries": [
+      {
+        "label": "US",
+        "visitors": 1,
+        "pageviews": 1
+      }
+    ],
+    "status": "ok",
+    "fetched_at": "2026-12-16T15:59:43Z"
+  },
+  "ecosystems": [],
+  "totals": {
+    "all_downloads": 5,
+    "crates_downloads": 0,
+    "pypi_downloads": 0,
+    "conda_forge_downloads": 0,
+    "github_release_downloads": 5,
+    "zenodo_downloads": 0,
+    "citations": 0
+  },
+  "history": [
+    {
+      "date": "2026-12-16",
+      "all_downloads": 5,
+      "crates_downloads": 0,
+      "pypi_downloads": 0,
+      "conda_forge_downloads": 0,
+      "github_releases": 5,
+      "github_stars": 1,
+      "citations": 0,
+      "antics_visitor_days": 2,
+      "antics_pageviews": 2
+    }
+  ]
 }

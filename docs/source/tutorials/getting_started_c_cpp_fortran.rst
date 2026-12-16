@@ -3,12 +3,12 @@ Getting started with C11, C++20, and Fortran 2008
 =================================================
 
 
-.. contents::
+``rgsafemath`` ships one stable C11 ABI
+(``include/rgsafemath.h``), a C++20 header with inline FP-contraction-guarded accumulators (``include/rgsafemath.hpp``),
+and a Fortran 2008 ``iso_c_binding`` module (``fortran/src/rgsafemath.f90``).
 
-``rgsafemath`` ships one stable C11 ABI (``include/rgsafemath.h``), a C++20 header with inline FP-contraction-guarded accumulators (``include/rgsafemath.hpp``), and a Fortran 2008 ``iso_c_binding`` module (``fortran/src/rgsafemath.f90``).
-
-1 Building with CMake or Meson
-------------------------------
+Building with CMake or Meson
+----------------------------
 
 .. code:: bash
 
@@ -22,8 +22,8 @@ Getting started with C11, C++20, and Fortran 2008
     meson compile -C build
     meson test -C build --print-errorlogs
 
-2 C11 example
--------------
+C11 example
+-----------
 
 .. code:: c
 
@@ -37,8 +37,8 @@ Getting started with C11, C++20, and Fortran 2008
         return 0;
     }
 
-3 C++20 example
----------------
+C++20 example
+-------------
 
 .. code:: cpp
 
@@ -53,8 +53,8 @@ Getting started with C11, C++20, and Fortran 2008
         return acc.value() == 3.0 ? 0 : 1;
     }
 
-4 Fortran 2008 example
-----------------------
+Fortran 2008 example
+--------------------
 
 .. code:: fortran
 

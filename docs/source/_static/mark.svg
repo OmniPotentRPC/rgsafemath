@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" fill="none" role="img" aria-labelledby="rgsmIconTitle">
+  <title id="rgsmIconTitle">rgsafemath</title>
+  <desc>Certified numerical kernels: interval brackets enclosing two-limb error-free hi/lo mantissa bars and multi-prime CRT nodes.</desc>
+  <rect x="8" y="8" width="80" height="80" rx="18" fill="#1E1B4B"/>
+  <rect x="15" y="15" width="66" height="66" rx="14" fill="none" stroke="#3730A3" stroke-width="1.4"/>
+  <!-- Certified interval enclosure brackets [ ] -->
+  <path d="M30 27 L23 27 L23 69 L30 69" stroke="#C7D2FE" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M66 27 L73 27 L73 69 L66 69" stroke="#C7D2FE" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Multi-prime CRT residue alignment nodes -->
+  <circle cx="41" cy="23.5" r="1.7" fill="#A5B4FC"/>
+  <circle cx="48" cy="23.5" r="1.9" fill="#FBBF24"/>
+  <circle cx="55" cy="23.5" r="1.7" fill="#A5B4FC"/>
+  <circle cx="41" cy="72.5" r="1.7" fill="#A5B4FC"/>
+  <circle cx="48" cy="72.5" r="1.9" fill="#FBBF24"/>
+  <circle cx="55" cy="72.5" r="1.7" fill="#A5B4FC"/>
+  <!-- Upper hi IEEE-754 mantissa bar -->
+  <rect x="31" y="31" width="34" height="10.5" rx="3" fill="#EEF2FF"/>
+  <line x1="42.3" y1="32.4" x2="42.3" y2="40.1" stroke="#312E81" stroke-width="1.35"/>
+  <line x1="53.7" y1="32.4" x2="53.7" y2="40.1" stroke="#312E81" stroke-width="1.35"/>
+  <!-- Lower lo compensation / Q16.112 fixed-point bar -->
+  <rect x="31" y="54.5" width="34" height="10.5" rx="3" fill="#FBBF24"/>
+  <line x1="42.3" y1="55.9" x2="42.3" y2="63.6" stroke="#1E1B4B" stroke-width="1.35"/>
+  <line x1="53.7" y1="55.9" x2="53.7" y2="63.6" stroke="#1E1B4B" stroke-width="1.35"/>
+  <!-- Exact EFT carry bridge and 0-bit lock node -->
+  <line x1="56" y1="41.5" x2="40" y2="54.5" stroke="#FBBF24" stroke-width="2.4" stroke-linecap="round"/>
+  <circle cx="48" cy="48" r="3.6" fill="#1E1B4B" stroke="#FBBF24" stroke-width="2"/>
+  <circle cx="48" cy="48" r="1.2" fill="#FEF3C7"/>
+</svg>

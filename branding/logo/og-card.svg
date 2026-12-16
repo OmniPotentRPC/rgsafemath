@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" fill="none" role="img" aria-labelledby="rgsmOgTitle">
+  <title id="rgsmOgTitle">rgsafemath -- Certified Numerical Kernels</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="630" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D0C18"/>
+      <stop offset="55%" stop-color="#171534"/>
+      <stop offset="100%" stop-color="#0B0B10"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.18" cy="0.18" r="0.65">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#4338CA" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0D0C18" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+  <rect x="28" y="28" width="1144" height="574" rx="24" fill="none" stroke="#2F2B5A" stroke-width="1.5"/>
+
+  <!-- Subtle precision lattice grid on right -->
+  <g opacity="0.16" stroke="#818CF8" stroke-width="1">
+    <line x1="840" y1="70" x2="840" y2="560"/>
+    <line x1="920" y1="70" x2="920" y2="560"/>
+    <line x1="1000" y1="70" x2="1000" y2="560"/>
+    <line x1="1080" y1="70" x2="1080" y2="560"/>
+    <line x1="780" y1="150" x2="1130" y2="150"/>
+    <line x1="780" y1="230" x2="1130" y2="230"/>
+    <line x1="780" y1="310" x2="1130" y2="310"/>
+    <line x1="780" y1="390" x2="1130" y2="390"/>
+    <line x1="780" y1="470" x2="1130" y2="470"/>
+  </g>
+
+  <!-- Brand tile mark scaled cleanly at (82, 84) -->
+  <g transform="translate(74, 76) scale(1.45)">
+    <rect x="8" y="8" width="80" height="80" rx="18" fill="#27235C"/>
+    <rect x="15" y="15" width="66" height="66" rx="14" fill="none" stroke="#4F46E5" stroke-width="1.4"/>
+    <path d="M30 27 L23 27 L23 69 L30 69" stroke="#C7D2FE" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M66 27 L73 27 L73 69 L66 69" stroke="#C7D2FE" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="41" cy="23.5" r="1.7" fill="#A5B4FC"/>
+    <circle cx="48" cy="23.5" r="1.9" fill="#FBBF24"/>
+    <circle cx="55" cy="23.5" r="1.7" fill="#A5B4FC"/>
+    <circle cx="41" cy="72.5" r="1.7" fill="#A5B4FC"/>
+    <circle cx="48" cy="72.5" r="1.9" fill="#FBBF24"/>
+    <circle cx="55" cy="72.5" r="1.7" fill="#A5B4FC"/>
+    <rect x="31" y="31" width="34" height="10.5" rx="3" fill="#EEF2FF"/>
+    <line x1="42.3" y1="32.4" x2="42.3" y2="40.1" stroke="#27235C" stroke-width="1.35"/>
+    <line x1="53.7" y1="32.4" x2="53.7" y2="40.1" stroke="#27235C" stroke-width="1.35"/>
+    <rect x="31" y="54.5" width="34" height="10.5" rx="3" fill="#FBBF24"/>
+    <line x1="42.3" y1="55.9" x2="42.3" y2="63.6" stroke="#1E1B4B" stroke-width="1.35"/>
+    <line x1="53.7" y1="55.9" x2="53.7" y2="63.6" stroke="#1E1B4B" stroke-width="1.35"/>
+    <line x1="56" y1="41.5" x2="40" y2="54.5" stroke="#FBBF24" stroke-width="2.4" stroke-linecap="round"/>
+    <circle cx="48" cy="48" r="3.6" fill="#27235C" stroke="#FBBF24" stroke-width="2"/>
+    <circle cx="48" cy="48" r="1.2" fill="#FEF3C7"/>
+  </g>
+
+  <text x="236" y="152" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
+        font-size="64" font-weight="750" letter-spacing="-1.6"><tspan fill="#FBBF24">rg</tspan><tspan fill="#F8FAFC">safemath</tspan></text>
+  <rect x="595" y="108" width="96" height="34" rx="17" fill="#312E81" stroke="#FBBF24" stroke-width="1.2"/>
+  <text x="643" y="131" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+        font-size="16" font-weight="700" fill="#FDE68A">v0.5.1</text>
+
+  <text x="236" y="196" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
+        font-size="24" font-weight="600" fill="#C7D2FE">Certified IEEE-754 Numerical Kernels &amp; Q16.112 Modular GEMM</text>
+
+  <text x="86" y="286" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
+        font-size="22" font-weight="400" fill="#E2E8F0">Zero-FP64-loop Q16.112 Ozaki Scheme II CRT, rank-invariant ReproAcc,</text>
+  <text x="86" y="320" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
+        font-size="22" font-weight="400" fill="#E2E8F0">Sollya/AAA-Mobius special functions, and Kahan/SIAM safety primitives.</text>
+
+  <!-- 4 Metric Cards -->
+  <g transform="translate(86, 370)">
+    <rect x="0" y="0" width="242" height="122" rx="14" fill="#1A1838" stroke="#3730A3" stroke-width="1.4"/>
+    <text x="20" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="34" font-weight="700" fill="#FBBF24">0 bits</text>
+    <text x="20" y="78" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="600" fill="#F8FAFC">Cross-Vendor Parity</text>
+    <text x="20" y="100" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#A5B4FC">8 archs / 3 silicon vendors</text>
+
+    <rect x="262" y="0" width="242" height="122" rx="14" fill="#1A1838" stroke="#3730A3" stroke-width="1.4"/>
+    <text x="282" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="34" font-weight="700" fill="#FBBF24">22-41x</text>
+    <text x="282" y="78" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="600" fill="#F8FAFC">1:64-FP64 GPU Speedup</text>
+    <text x="282" y="100" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#A5B4FC">L40S &amp; RTX 5070 INT8 IMMA</text>
+
+    <rect x="524" y="0" width="242" height="122" rx="14" fill="#1A1838" stroke="#3730A3" stroke-width="1.4"/>
+    <text x="544" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="34" font-weight="700" fill="#FBBF24">&lt; 1 ULP</text>
+    <text x="544" y="78" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="600" fill="#F8FAFC">216-bit Audited Kernels</text>
+    <text x="544" y="100" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#A5B4FC">erfcx, exp, Lambert W, phi1/2</text>
+
+    <rect x="786" y="0" width="242" height="122" rx="14" fill="#1A1838" stroke="#3730A3" stroke-width="1.4"/>
+    <text x="806" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="34" font-weight="700" fill="#FBBF24">7 Layers</text>
+    <text x="806" y="78" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="600" fill="#F8FAFC">Polyglot no_std Core</text>
+    <text x="806" y="100" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#A5B4FC">Rust, C/C++, Fortran, Python</text>
+  </g>
+
+  <text x="86" y="556" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="600" fill="#FCD34D">https://rgsafemath.rgoswami.me</text>
+  <text x="1114" y="556" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="16" fill="#94A3B8">OmniPotentRPC / MIT License</text>
+</svg>

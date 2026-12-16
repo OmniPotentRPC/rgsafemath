@@ -1,20 +1,25 @@
 <!-- OpenGraph / Social / Structured Metadata -->
 <meta property="og:site_name" content="rgsafemath">
 <meta property="og:type" content="website">
-<meta property="og:title" content="{{ title|striptags|e }} — rgsafemath">
-<meta property="og:description" content="Certified compensated floating-point, Ozaki Scheme II CRT GEMM, Sollya/AAA minimax special functions, Google Highway SIMD, and rank-invariant HPC/ML integrations.">
+<meta property="og:title" content="{{ title|striptags|e }} -- rgsafemath">
+<meta property="og:description" content="Certified IEEE-754 numerical kernels, zero-FP64-loop Q16.112 Ozaki Scheme II CRT GEMM/Cholesky across 8 architectures, Sollya/AAA minimax special functions, Kahan/SIAM safety primitives, and rank-invariant ReproAcc.">
 <meta property="og:url" content="https://rgsafemath.rgoswami.me/{{ pagename }}.html">
-<meta name="twitter:card" content="summary">
+<meta property="og:image" content="https://rgsafemath.rgoswami.me/_static/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="rgsafemath v0.5.1: Certified IEEE-754 Numerical Kernels and Q16.112 Modular GEMM">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://rgsafemath.rgoswami.me/_static/og-card.png">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "SoftwareSourceCode",
   "name": "rgsafemath",
-  "version": "0.4.0",
+  "version": "0.5.1",
   "codeRepository": "https://github.com/OmniPotentRPC/rgsafemath",
   "url": "https://rgsafemath.rgoswami.me",
   "license": "https://opensource.org/licenses/MIT",
-  "programmingLanguage": ["Rust", "C", "C++", "Fortran", "Python"],
+  "programmingLanguage": ["Rust", "C", "C++", "Fortran", "Python", "CUDA", "HIP"],
   "author": {
     "@type": "Person",
     "name": "Rohit Goswami",
@@ -23,5 +28,5 @@
 }
 </script>
 <!-- Antics privacy-friendly analytics (TurtleTech ehf) -->
-<script defer src="https://antics-api.turtletech.us/antics.js"></script>
+<script defer src="https://antics-api.turtletech.us/antics.js" data-token="fc376cbff285405d99cc8e74be07de82"></script>
 <script>window.antics=window.antics||{event:function(){}};document.addEventListener('click',function(e){var a=e.target.closest('a');if(a&&a.hostname&&a.hostname!==location.hostname)antics.event('Outbound Link',{url:a.href});});</script>

@@ -12,9 +12,10 @@ crates = ["rgsafemath-core"]
 pypi = ["rgsafemath"]
 
 [antics]
-mode = "dashboard"
-share_token = ""
+mode = "share"
+share_token = "5cfd7f90-5d0f-4d97-a4f4-2c9640dfd9f2"
 domain = "rgsafemath.rgoswami.me"
+dashboard_url = "https://antics.turtletech.us/share/5cfd7f90-5d0f-4d97-a4f4-2c9640dfd9f2"
 period = "30d"
 embed = false
 

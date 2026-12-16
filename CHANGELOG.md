@@ -2,6 +2,27 @@
 
 All notable changes to `rgsafemath` will be documented in this file.
 
+## [0.5.1] - 2026-12-16
+
+### Added
+- **Zero-FP64-loop `Q16.112` fixed-point Barrett39 CRT engine (`integrations/gpu_ozaki/`):**
+  - Eliminates FP64 instructions, hardware integer division/modulo, and `rint` inside the CRT `r`-loop via 128-bit signed fixed-point (`int64_t acc_hi`, `uint64_t acc_lo`) + 39-bit Barrett reduction (`__umul64hi`, `__clzll`), with exact IEEE-754 bit-extraction quantization (`pow2_mod`) preventing `int64` overflow up to `s = 24` (106-bit double-double).
+  - Verified **0-bit identical** 64-bit FNV-1a digests across **8 architectures & 3 silicon vendors** (17 GEMM/DD configs, `0xdb1720b8bed34421` at `N=8192, s=14`; `0x7bf769ef7faaf5a5` at `N=1024, s=24`): NVIDIA H100 (`50.26-67.26 TF/s`, `210.7 GFLOP/J`, `1.78x` DD), L40S (`22.0-27.7x`, `35.0x` DD), A100 (`1.09-1.44x`, `2.69x` DD), RTX 5070 (`30.6-41.3x`, `16.9x` GFLOP/J, `54.2x` DD), TITAN RTX (`15.7-20.7x`, `44.8x` DD), AMD Instinct MI210 (`INT8 MFMA`/HIP, `8.88-10.35 TF/s`, `1.64x` DD), Intel Xeon Emerald Rapids AMX (`_tile_dpbssd`, `1.59-1.73x`), and AMD Ryzen 9 9950X Zen 5 AVX-512 VNNI (`_mm512_dpbusd_epi32`, `1.41x`).
+- **Overflow/underflow-free Cauchy-Schwarz `L2` scaling & Kahan failure-mode guards:**
+  - Exponent-shifted `uint64` + FP32 `__fmaf_rn` scaling recovers `+8.59` bits dynamic range (`16.6x` error reduction at `s=12`) while remaining exact on `1e200 * 1e-200` and subnormal `1e-315 * 1e305`.
+  - Exact `kScaleNonFinite` `NaN`/Inf fallback, single-pass directed rounding (`RN`/`RD`/`RU`/`RZ`) + outward-rounded `[C_lo, C_hi]` interval enclosures, and 2-slice hybrid Ozaki-I + `Q16.112` Ozaki-II split defeating 59-bit intra-row dynamic-range spread.
+- **GPU-resident blocked Cholesky (`integrations/gpridge/`):**
+  - Lowers trailing SYRK and panel TRSM onto INT8 MMA + fused lower-triangle `Q16.112` CRT with explicit non-contracted FP64 `64x64` diagonal panels (`__shfl_down_sync` warp trees): `146.31 ms` (`3.17x` vs cuSOLVER FP64) at `s=14` and `131.60 ms` (`3.53x`) at `s=12` for `N=8192` `SexpatCF` `1/r` GP covariance on RTX 5070, with 0-bit identical `L` and `alpha` digests across Blackwell (`sm_120`) and Ampere (`sm_80`).
+- **Kahan & SIAM scalar numerical safety primitives (`crates/rgsafemath-core/src/siam.rs` + C11 ABI):**
+  - 256-bit MPFR-verified `solve_quadratic_real`, `kahan_triangle_area`, `angle_rad`, `acute_angle_rad`, `subspace_angles_rad`, `welford_stats`/`chan_merge`, `comp_horner`, `log1mexp`, `log_sinh_positive`, `blue_norm2`, `ruiz_equilibrate`, `robust_complex_div`, `safe_givens`, and `mgs2_reorthogonalize`.
+- **Brand identity, redesigned documentation, and live Antics public share dashboard:**
+  - Added vector brand marks (`branding/logo/`), OpenGraph preview card (`og-card.png`), dedicated `explanation/ozaki_and_hardware.org` FAQ & hardware-instruction matrix, redesigned Shibuya landing page & `custom.css`, and live Antics registration + public share token in `meerkat.toml`.
+
+## [0.5.0] - 2026-12-15
+
+### Added
+- Initial multi-vendor `Q16.112` Ozaki Scheme II CUDA/HIP and Intel AMX backends, Cauchy-Schwarz `L2` error certificate, `s=24` double-double GEMM, ill-conditioned SPD Gram survival proof, and `gpridge` `TrainingProductApi` v1 plugin.
+
 ## [0.4.0] - 2026-12-15
 
 ### Added
@@ -29,7 +50,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   - Eliminates OpenMP / Rayon / MPI rank-indeterminism: identical 64-bit IEEE 754 output across arbitrary rank counts (`P = 1..16`), reduction trees, and input permutations (`repro_sum`, `repro_dot`, `rgsafemath_repro_acc_*` C11 `MPI_Op` callbacks).
 - **Zero-dependency `no_std` IEEE 754 `f16` (`binary16`) & `bf16` (`bfloat16`) kernels (`half`):**
   - Exhaustively verified across all 65,536 `f16` and 65,536 `bf16` bit patterns (including subnormals, signed zeros, infinities, NaNs).
-  - Overflow-free compensated and rank-invariant reductions (`sum2_f16`, `sum2_bf16`, `repro_sum_f16`, `repro_sum_bf16`, `dot2_f16`, `dot2_bf16`) and mixed-precision certified GEMM (`gemm_f16_certified`, `gemm_bf16_certified`).
+  - Overflow-free compensated and rank-invariant reductions (`sum_f16_certified`, `sum_bf16_certified`, `repro_sum_f16`, `repro_sum_bf16`, `dot_f16_certified`, `dot_bf16_certified`) and mixed-precision certified GEMM (`gemm_f16_certified`, `gemm_bf16_certified`).
 - **First-class C++20 Eigen3 integration (`include/rgsafemath_eigen.hpp`):**
   - Zero-heap, 16-byte aligned, trivially-copyable `rgsafemath::dd64` (106-bit double-double) and outward-rounded `rgsafemath::Interval` custom scalars with `Eigen::NumTraits`, `Eigen::ScalarBinaryOpTraits`, and zero-copy Eigen matrix/vector adapters (`sum2`, `dot2`, `repro_sum`, `ozaki2_gemm`).
 - **Zero-copy DLPack interoperability (`include/rgsafemath_dlpack.h` + C11 ABI + Python `__dlpack__`):**

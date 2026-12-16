@@ -1,0 +1,176 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 456" width="960" height="456" role="img" aria-labelledby="archTitle archDesc">
+  <title id="archTitle">rgsafemath v0.5.1 Two-Bucket Hardware Dispatch Architecture</title>
+  <desc id="archDesc">Architecture diagram comparing Bucket 1 integer matrix and reduction paths that bypass 1:64 FP64 throttling against Bucket 2 native non-contracted FP64 special functions and scalar safety guards, converging to 0-bit cross-vendor parity.</desc>
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f0e1f"/>
+      <stop offset="55%" stop-color="#171433"/>
+      <stop offset="100%" stop-color="#111022"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#d97706" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="indigoGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#4338ca" stop-opacity="0.07"/>
+    </linearGradient>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 1 L9 5 L0 9 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrIndigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 1 L9 5 L0 9 z" fill="#a5b4fc"/>
+    </marker>
+  </defs>
+
+  <!-- Outer card -->
+  <rect x="2" y="2" width="956" height="452" rx="16" fill="url(#bgGrad)" stroke="#312e81" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="28" y="34" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="17" font-weight="750" fill="#f8fafc">
+    rgsafemath v0.5.1 -- Two-Bucket Hardware Dispatch &amp; Q16.112 Pipeline
+  </text>
+  <rect x="752" y="15" width="180" height="24" rx="12" fill="#27235c" stroke="#f59e0b" stroke-width="1"/>
+  <text x="842" y="31" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#fde68a">
+    NO_STD + 8 ARCHS
+  </text>
+
+  <!-- Top unified core bar -->
+  <rect x="28" y="48" width="904" height="32" rx="8" fill="#1e1b4b" stroke="#4338ca" stroke-width="1.2"/>
+  <text x="480" y="68" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#e0e7ff">
+    Single zero-dep Rust core (rgsafemath-core)  -&gt;  C11 ABI  |  C++20 / Eigen / Highway  |  Fortran 2008  |  Python / PyTorch / JAX  |  CUDA &amp; HIP
+  </text>
+
+  <!-- Arrows from core to buckets -->
+  <line x1="276" y1="80" x2="276" y2="98" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#arrAmber)"/>
+  <line x1="736" y1="80" x2="736" y2="98" stroke="#a5b4fc" stroke-width="1.8" marker-end="url(#arrIndigo)"/>
+
+  <!-- BUCKET 1 CONTAINER -->
+  <rect x="28" y="102" width="496" height="282" rx="12" fill="#141328" stroke="#d97706" stroke-width="1.6"/>
+  <rect x="28" y="102" width="496" height="34" rx="12" fill="url(#amberGrad)"/>
+  <line x1="28" y1="136" x2="524" y2="136" stroke="#d97706" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="42" y="124" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="750" fill="#fde68a">
+    BUCKET 1: BYPASSES 1:64 FP64 THROTTLE
+  </text>
+  <rect x="348" y="109" width="164" height="20" rx="10" fill="#f59e0b" fill-opacity="0.2" stroke="#f59e0b" stroke-width="1"/>
+  <text x="430" y="123" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#fcd34d">
+    22-41x L40S / RTX 5070
+  </text>
+
+  <!-- Bucket 1 Step 1 -->
+  <rect x="42" y="146" width="468" height="46" rx="8" fill="#1a1834" stroke="#4338ca" stroke-width="1"/>
+  <text x="54" y="164" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">
+    1. Cauchy-Schwarz L2 Scaling &amp; Kahan Guards
+  </text>
+  <text x="54" y="181" font-family="ui-monospace, Menlo, monospace" font-size="9.4" fill="#cbd5e1">
+    uint64 bit-ops + FP32 __fmaf_rn (+8.59 bits, 1e-315..1e200, NaN guard)
+  </text>
+
+  <line x1="276" y1="192" x2="276" y2="203" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arrAmber)"/>
+
+  <!-- Bucket 1 Step 2 -->
+  <rect x="42" y="206" width="468" height="48" rx="8" fill="#1a1834" stroke="#f59e0b" stroke-opacity="0.7" stroke-width="1.2"/>
+  <text x="54" y="224" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#fde68a">
+    2. Batched INT8 Matrix Engines (All 3 Silicon Vendors)
+  </text>
+  <text x="54" y="242" font-family="ui-monospace, Menlo, monospace" font-size="9.2" fill="#e2e8f0">
+    IMMA (CUDA) | MFMA (HIP) | AMX _tile_dpbssd | Zen 5 VNNI | AVX-512 vpmuludq
+  </text>
+
+  <line x1="276" y1="254" x2="276" y2="265" stroke="#fbbf24" stroke-width="1.5" marker-end="url(#arrAmber)"/>
+
+  <!-- Bucket 1 Step 3 -->
+  <rect x="42" y="268" width="468" height="48" rx="8" fill="#1f1b3d" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="54" y="286" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#fef3c7">
+    3. Zero-FP64-Loop 128-bit Q16.112 Barrett39 CRT
+  </text>
+  <text x="54" y="304" font-family="ui-monospace, Menlo, monospace" font-size="9.4" fill="#fde68a">
+    __umul64hi + (int64*B_r)&gt;&gt;39 + __clzll | 0 FP64, 0 div in r-loop | s=10..24
+  </text>
+
+  <!-- Bucket 1 Step 4 split -->
+  <rect x="42" y="324" width="228" height="50" rx="8" fill="#18162f" stroke="#4338ca" stroke-width="1"/>
+  <text x="52" y="342" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="700" fill="#f8fafc">
+    GPU-Resident Blocked Cholesky
+  </text>
+  <text x="52" y="357" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#cbd5e1">
+    SYRK+TRSM on INT8 MMA (gpridge)
+  </text>
+  <text x="52" y="369" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#fcd34d">
+    3.17-3.53x vs cuSOLVER (RTX 5070)
+  </text>
+
+  <rect x="282" y="324" width="228" height="50" rx="8" fill="#18162f" stroke="#4338ca" stroke-width="1"/>
+  <text x="292" y="342" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="700" fill="#f8fafc">
+    ReproAcc (67-Limb int64)
+  </text>
+  <text x="292" y="357" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#cbd5e1">
+    0 FP64 in repro_sum (2.00 Gelem/s)
+  </text>
+  <text x="292" y="369" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#fcd34d">
+    MPI / PMPI / UCX / Cap'n Proto
+  </text>
+
+  <!-- BUCKET 2 CONTAINER -->
+  <rect x="542" y="102" width="390" height="282" rx="12" fill="#141328" stroke="#6366f1" stroke-width="1.6"/>
+  <rect x="542" y="102" width="390" height="34" rx="12" fill="url(#indigoGrad)"/>
+  <line x1="542" y1="136" x2="932" y2="136" stroke="#6366f1" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="556" y="124" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="750" fill="#e0e7ff">
+    BUCKET 2: NATIVE FP64
+  </text>
+  <rect x="798" y="109" width="122" height="20" rx="10" fill="#6366f1" fill-opacity="0.22" stroke="#818cf8" stroke-width="1"/>
+  <text x="859" y="123" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#c7d2fe">
+    --fmad=false
+  </text>
+
+  <!-- Bucket 2 Box 1 -->
+  <rect x="556" y="146" width="362" height="58" rx="8" fill="#1a1834" stroke="#4338ca" stroke-width="1"/>
+  <text x="568" y="164" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">
+    17 Sollya &amp; AAA-Mobius Special Functions
+  </text>
+  <text x="568" y="180" font-family="ui-monospace, Menlo, monospace" font-size="10.3" fill="#c7d2fe">
+    erfcx (0.507 ULP) | exp (0.501) | lambert_w0/wm1
+  </text>
+  <text x="568" y="195" font-family="ui-monospace, Menlo, monospace" font-size="10.3" fill="#cbd5e1">
+    phi1/2 | sinpi/cospi | log_sum_exp (216-bit audited)
+  </text>
+
+  <!-- Bucket 2 Box 2 -->
+  <rect x="556" y="212" width="362" height="48" rx="8" fill="#1a1834" stroke="#4338ca" stroke-width="1"/>
+  <text x="568" y="230" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">
+    SIMD EFTs &amp; Portable Google Highway
+  </text>
+  <text x="568" y="247" font-family="ui-monospace, Menlo, monospace" font-size="10.3" fill="#cbd5e1">
+    sum2 (11.1 Gelem/s), dot2 | AVX-512/AVX2/NEON/SVE2/RVV
+  </text>
+
+  <!-- Bucket 2 Box 3 -->
+  <rect x="556" y="268" width="362" height="52" rx="8" fill="#1a1834" stroke="#4338ca" stroke-width="1"/>
+  <text x="568" y="286" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">
+    Kahan &amp; SIAM Scalar Guards (siam.rs)
+  </text>
+  <text x="568" y="302" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#c7d2fe">
+    solve_quadratic_real | kahan_triangle_area | angle_rad
+  </text>
+  <text x="568" y="314" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#cbd5e1">
+    welford_stats | comp_horner | log1mexp | mgs2_reorthog
+  </text>
+
+  <!-- Bucket 2 Caveat -->
+  <rect x="556" y="328" width="362" height="46" rx="8" fill="#231c3d" stroke="#818cf8" stroke-dasharray="4 3" stroke-width="1.1"/>
+  <text x="568" y="345" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="700" fill="#e0e7ff">
+    Explicit L40S / RTX 5070 caveat (not INT8-emulated):
+  </text>
+  <text x="568" y="361" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#cbd5e1">
+    Keeps full 53-bit &lt;0.5-1 ULP &amp; 0-bit CPU == GPU parity
+  </text>
+
+  <!-- Bottom Parity Converge Bar -->
+  <line x1="276" y1="384" x2="276" y2="399" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#arrAmber)"/>
+  <line x1="736" y1="384" x2="736" y2="399" stroke="#a5b4fc" stroke-width="1.8" marker-end="url(#arrIndigo)"/>
+
+  <rect x="28" y="403" width="904" height="36" rx="9" fill="#1e1b4b" stroke="#fbbf24" stroke-width="1.5"/>
+  <text x="480" y="425" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.6" font-weight="700" fill="#fef3c7">
+    0-BIT PARITY ACROSS 8 ARCHS &amp; 3 VENDORS (17 CONFIGS)  |  N=8192 s=14: 0xdb1720b8bed34421  |  s=24 DD: 0x7bf769ef7faaf5a5
+  </text>
+</svg>

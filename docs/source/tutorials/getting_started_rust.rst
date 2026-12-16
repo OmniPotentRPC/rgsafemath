@@ -3,34 +3,34 @@ Getting started with Rust
 =========================
 
 
-.. contents::
-
 Add ``rgsafemath-core`` to your ``Cargo.toml``:
 
 .. code:: toml
 
     [dependencies]
-    rgsafemath-core = "0.1"
+    rgsafemath-core = "0.5"
 
 For ``no_std + alloc`` targets, disable default features:
 
 .. code:: toml
 
     [dependencies]
-    rgsafemath-core = { version = "0.1", default-features = false }
+    rgsafemath-core = { version = "0.5", default-features = false }
 
 Optional Cargo features:
 
-- ``std`` (default): runtime CPU feature detection (AVX-512F / AVX2+FMA) and hardware ``mul_add``.
+- ``std`` (default): runtime CPU feature detection (AVX-512F / AVX2+FMA) and
+  hardware ``mul_add``.
 
 - ``par``: Rayon-parallel row dispatch in ``gemm_dot2`` and ``ozaki2_gemm``.
 
 - ``ndarray``: typed ``ndarray::ArrayView1`` / ``ArrayView2`` adapters.
 
-- ``serde``: serialization for ``OzakiMode``, ``OzakiGemm``, ``Interval``, and ``ErrorClass``.
+- ``serde``: serialization for ``OzakiMode``, ``OzakiGemm``, ``Interval``, and
+  ``ErrorClass``.
 
-1 Basic usage
--------------
+Basic usage
+-----------
 
 .. code:: rust
 

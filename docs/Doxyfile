@@ -1,6 +1,6 @@
 PROJECT_NAME           = "rgsafemath"
-PROJECT_NUMBER         = 0.1.0
-PROJECT_BRIEF          = "Certified compensated floating-point, Ozaki-II GEMM, and Sollya elementary kernels"
+PROJECT_NUMBER         = 0.5.1
+PROJECT_BRIEF          = "Certified IEEE-754 numerical kernels, zero-FP64-loop Q16.112 Ozaki-II CRT GEMM/Cholesky, Kahan/SIAM guards, and rank-invariant ReproAcc"
 OUTPUT_DIRECTORY       = _build/doxygen
 INPUT                  = ../include
 RECURSIVE              = YES

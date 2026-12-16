@@ -8,8 +8,8 @@ from pathlib import Path
 project = "rgsafemath"
 copyright = "2026, Rohit Goswami"
 author = "Rohit Goswami"
-version = "0.4.0"
-release = "0.4.0"
+version = "0.5.1"
+release = "0.5.1"
 
 extensions = [
     "sphinxcontrib.bibtex",
@@ -103,6 +103,8 @@ html_baseurl = "https://rgsafemath.rgoswami.me/"
 sitemap_url_scheme = "{link}"
 
 html_static_path = ["source/_static"] if (_DOCS_DIR / "source" / "_static").exists() else []
+html_css_files = ["custom.css"]
+html_favicon = "source/_static/favicon.svg"
 html_extra_path = [
     str(p)
     for p in (_DOCS_DIR / "robots.txt", _DOCS_DIR / "llms.txt", _DOCS_DIR / "llms-full.txt")
@@ -122,13 +124,15 @@ html_theme_options = {
     "color_mode": "dark",
     "dark_code": True,
     "globaltoc_expand_depth": 1,
+    "light_logo": "_static/logo-light.svg",
+    "dark_logo": "_static/logo-dark.svg",
     "github_url": "https://github.com/OmniPotentRPC/rgsafemath",
     "nav_links": [
+        {"title": "Ozaki-II & Hardware", "url": "explanation/ozaki_and_hardware"},
         {"title": "Tutorials", "url": "tutorials/getting_started_rust"},
         {"title": "How-to", "url": "howto/fp_contraction_guards"},
         {"title": "Reference", "url": "reference/kernels"},
-        {"title": "Explanation", "url": "explanation/architecture_and_math"},
-        {"title": "Citation", "url": "citation"},
+        {"title": "Theory", "url": "explanation/architecture_and_math"},
         {"title": "Stats", "url": "stats"},
         {
             "title": "API",
@@ -177,13 +181,18 @@ html_theme_options = {
                     "summary": "Band, minimum-mode, and IRC saddle sessions over rgmin",
                 },
                 {
+                    "title": "GPRidge",
+                    "url": "https://gpridge.rgoswami.me",
+                    "summary": "Gaussian-process surrogate engine using Q16.112 GPU Cholesky",
+                },
+                {
                     "title": "amsel",
                     "url": "https://github.com/lode-org/amsel",
                     "summary": "Certified sparse and dense numerical linear algebra",
                 },
                 {
                     "title": "rsx-rs",
-                    "url": "https://github.com/HaoZeke/rsx-rs",
+                    "url": "https://rsx.rgoswami.me",
                     "summary": "Exact Gram and certified statistical genetics kernels",
                 },
             ],
@@ -208,6 +217,21 @@ linkcheck_ignore = [
 ]
 
 
+def _edit_org_source(app, pagename, templatename, context, doctree) -> None:
+    """Point 'Edit this page' to the Org-mode source rather than generated RST."""
+    org = _DOCS_DIR / "orgmode" / f"{pagename}.org"
+    if not org.is_file():
+        context["edit_source_link"] = lambda filename: None
+        return
+    url = (
+        "https://github.com/"
+        f"{html_context['source_user']}/{html_context['source_repo']}/blob/"
+        f"{html_context['source_version']}{html_context['source_docs_path']}"
+        f"{pagename}.org"
+    )
+    context["edit_source_link"] = lambda filename: url
+
+
 def _sync_llms_files(app, exception) -> None:
     """Ensure llms.txt and llms-full.txt are present in the built HTML root."""
     if exception is not None or app.builder.format != "html":
@@ -222,4 +246,5 @@ def _sync_llms_files(app, exception) -> None:
 
 
 def setup(app) -> None:
+    app.connect("html-page-context", _edit_org_source, priority=900)
     app.connect("build-finished", _sync_llms_files)

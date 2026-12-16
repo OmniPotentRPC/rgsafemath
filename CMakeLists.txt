@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(rgsafemath VERSION 0.4.0 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.5.1 LANGUAGES C CXX)
 
 option(RGSAFEMATH_BUILD_TESTS "Build C/C++ tests" ON)
 option(RGSAFEMATH_BUILD_FORTRAN "Build Fortran 2008 bindings" ON)

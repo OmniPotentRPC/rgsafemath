@@ -1,8 +1,8 @@
 [package]
 name = "rgsafemath-python"
-version = "0.4.0"
+version = "0.5.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 repository = "https://github.com/OmniPotentRPC/rgsafemath"

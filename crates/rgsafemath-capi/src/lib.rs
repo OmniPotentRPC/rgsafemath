@@ -57,8 +57,8 @@ pub struct RgsafemathSum2 {
 pub extern "C" fn rgsafemath_abi_version() -> RgsafemathVersion {
     RgsafemathVersion {
         major: 0,
-        minor: 4,
-        patch: 0,
+        minor: 5,
+        patch: 1,
     }
 }
 

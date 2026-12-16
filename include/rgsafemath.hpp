@@ -18,11 +18,15 @@
 
 // Disable implicit FP contraction in inline EFT helpers so -O3 -ffp-contract=fast
 // cannot destroy TwoSum / Veltkamp-Dekker rounding invariants.
-#if defined(__clang__)
+// GCC's optimize attribute takes the option name without a leading -f
+// ("fp-contract=off" becomes -ffp-contract=off). Clang rejects that attribute
+// (-Wunknown-attributes); the clang fp pragma covers those translation units.
 #pragma STDC FP_CONTRACT OFF
-#define RGSAFEMATH_NO_CONTRACT
-#elif defined(__GNUC__)
-#define RGSAFEMATH_NO_CONTRACT __attribute__((optimize("-ffp-contract=off")))
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+#if defined(__GNUC__) && !defined(__clang__)
+#define RGSAFEMATH_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
 #else
 #define RGSAFEMATH_NO_CONTRACT
 #endif

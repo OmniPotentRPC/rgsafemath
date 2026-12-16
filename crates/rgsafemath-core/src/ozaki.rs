@@ -67,20 +67,173 @@ const PRIMES_21: [u64; 6] = [
     2_097_143, 2_097_133, 2_097_131, 2_097_097, 2_097_091, 2_097_083,
 ];
 
-/// Precompute CRT reconstruction weights `(M / p_r) * inv(M / p_r, p_r)` for a prime slice.
-fn crt_weights(primes: &[u64]) -> (i128, Vec<(i128, u64)>) {
+/// Compile-time CRT tables for every nonempty prefix of [`PRIMES_21`].
+///
+/// `weights[r] = (M / p_r, inv(M / p_r, p_r))` with unused slots left at `(0, 0)`.
+/// Both [`ozaki2_gemm`] and [`ozaki2_dot`] read these instead of allocating.
+struct CrtPrefix {
+    mod_prod: i128,
+    weights: [(i128, u64); 6],
+}
+
+const PRIMES_21_I64: [i64; 6] = [
+    PRIMES_21[0] as i64,
+    PRIMES_21[1] as i64,
+    PRIMES_21[2] as i64,
+    PRIMES_21[3] as i64,
+    PRIMES_21[4] as i64,
+    PRIMES_21[5] as i64,
+];
+
+const fn mod_inv_i128_const(a: i128, m: i128) -> i128 {
+    let mut t = 0i128;
+    let mut new_t = 1i128;
+    let mut r = m;
+    let mut new_r = a.rem_euclid(m);
+    while new_r != 0 {
+        let q = r / new_r;
+        let next_t = t - q * new_t;
+        t = new_t;
+        new_t = next_t;
+        let next_r = r - q * new_r;
+        r = new_r;
+        new_r = next_r;
+    }
+    t.rem_euclid(m)
+}
+
+const fn crt_prefix(n: usize) -> CrtPrefix {
     let mut prod: i128 = 1;
-    for &p in primes {
-        prod *= p as i128;
+    let mut i = 0usize;
+    while i < n {
+        prod *= PRIMES_21[i] as i128;
+        i += 1;
     }
-    let mut weights = Vec::with_capacity(primes.len());
-    for &p in primes {
-        let p_i = p as i128;
-        let mi = prod / p_i;
-        let inv = mod_inv_i128(mi.rem_euclid(p_i), p_i) as u64;
-        weights.push((mi, inv));
+    let mut weights = [(0i128, 0u64); 6];
+    i = 0;
+    while i < n {
+        let p = PRIMES_21[i] as i128;
+        let mi = prod / p;
+        let inv = mod_inv_i128_const(mi.rem_euclid(p), p) as u64;
+        weights[i] = (mi, inv);
+        i += 1;
     }
-    (prod, weights)
+    CrtPrefix {
+        mod_prod: prod,
+        weights,
+    }
+}
+
+const CRT_PREFIX: [CrtPrefix; 6] = [
+    crt_prefix(1),
+    crt_prefix(2),
+    crt_prefix(3),
+    crt_prefix(4),
+    crt_prefix(5),
+    crt_prefix(6),
+];
+
+/// `v mod PRIMES_21[r]` with a constant divisor so `%` lowers to a multiply-shift.
+#[inline(always)]
+fn mod_prime_u64(v: u64, r: usize) -> u64 {
+    match r {
+        0 => v % PRIMES_21[0],
+        1 => v % PRIMES_21[1],
+        2 => v % PRIMES_21[2],
+        3 => v % PRIMES_21[3],
+        4 => v % PRIMES_21[4],
+        _ => v % PRIMES_21[5],
+    }
+}
+
+/// Division-free CRT lift of `n_primes` residues into a signed representative in
+/// `(-M/2, M/2]`. Residues may be unreduced: each is reduced mod `p_r` first,
+/// which is a no-op for the already-reduced GEMM residue matrix.
+#[inline]
+fn crt_signed(rem_acc: &[u64; 6], n_primes: usize) -> i128 {
+    debug_assert!((1..=6).contains(&n_primes));
+    let table = &CRT_PREFIX[n_primes - 1];
+    let mod_prod = table.mod_prod;
+    let mut acc: i128 = 0;
+    for r in 0..n_primes {
+        let rem = mod_prime_u64(rem_acc[r], r);
+        let (mi, inv) = table.weights[r];
+        let prod_u = rem * inv;
+        let coeff = mod_prime_u64(prod_u, r) as i128;
+        acc += coeff * mi;
+        if acc >= mod_prod {
+            acc -= mod_prod;
+        }
+    }
+    let half_prod = mod_prod / 2;
+    if acc > half_prod { acc - mod_prod } else { acc }
+}
+
+#[inline(always)]
+fn accumulate_prime<const P: i64>(ai: i64, bi: i64, slot: &mut u64) {
+    let ar = ai % P;
+    let br = bi % P;
+    let a = (if ar < 0 { ar + P } else { ar }) as u64;
+    let b = (if br < 0 { br + P } else { br }) as u64;
+    *slot += a * b;
+}
+
+/// Modular products `sum (x_i mod p_r) * (y_i mod p_r)` for the first `N` primes.
+/// `N` is a const so each `% P` is a compile-time divisor.
+#[inline(always)]
+fn chunk_residues<const N: usize>(xs: &[f64], ys: &[f64], inv_x: f64, inv_y: f64) -> [u64; 6] {
+    let mut rem = [0u64; 6];
+    for (&xv, &yv) in xs.iter().zip(ys) {
+        let ai = round_to_i64(xv * inv_x);
+        let bi = round_to_i64(yv * inv_y);
+        if N > 0 {
+            accumulate_prime::<{ PRIMES_21_I64[0] }>(ai, bi, &mut rem[0]);
+        }
+        if N > 1 {
+            accumulate_prime::<{ PRIMES_21_I64[1] }>(ai, bi, &mut rem[1]);
+        }
+        if N > 2 {
+            accumulate_prime::<{ PRIMES_21_I64[2] }>(ai, bi, &mut rem[2]);
+        }
+        if N > 3 {
+            accumulate_prime::<{ PRIMES_21_I64[3] }>(ai, bi, &mut rem[3]);
+        }
+        if N > 4 {
+            accumulate_prime::<{ PRIMES_21_I64[4] }>(ai, bi, &mut rem[4]);
+        }
+        if N > 5 {
+            accumulate_prime::<{ PRIMES_21_I64[5] }>(ai, bi, &mut rem[5]);
+        }
+    }
+    rem
+}
+
+#[inline]
+fn chunk_residues_n(xs: &[f64], ys: &[f64], inv_x: f64, inv_y: f64, n_primes: usize) -> [u64; 6] {
+    debug_assert!((1..=6).contains(&n_primes));
+    match n_primes {
+        1 => chunk_residues::<1>(xs, ys, inv_x, inv_y),
+        2 => chunk_residues::<2>(xs, ys, inv_x, inv_y),
+        3 => chunk_residues::<3>(xs, ys, inv_x, inv_y),
+        4 => chunk_residues::<4>(xs, ys, inv_x, inv_y),
+        5 => chunk_residues::<5>(xs, ys, inv_x, inv_y),
+        _ => chunk_residues::<6>(xs, ys, inv_x, inv_y),
+    }
+}
+
+/// Modulus count [`ozaki2_gemm`] reports for an inner dimension `k`, including
+/// the non-finite path (the chunk loop still records how many primes it would use).
+#[inline]
+fn moduli_for_len(k: usize) -> usize {
+    let mut total = 0usize;
+    let mut chunk_start = 0usize;
+    while chunk_start < k {
+        let ck = (k - chunk_start).min(MAX_CRT_CHUNK);
+        let bits = 2 * SIGMA + log2_ceil(ck.max(1) as u128) + 2;
+        total = total.max(cover_primes_21(bits).len());
+        chunk_start += ck;
+    }
+    total
 }
 
 #[inline]
@@ -147,8 +300,14 @@ fn reduce_i64_slice_mod(src: &[i64], dst: &mut [u32], p: u64) {
 }
 
 /// Smallest power of two `>= x` for positive finite `x` (returns `1.0` for zero).
+///
 /// Using exact power-of-two row/column scales eliminates all float division and
-/// unscaling rounding errors in Ozaki Scheme II.
+/// unscaling rounding errors in Ozaki Scheme II. The biased exponent is floored
+/// at [`SIGMA`]: `2^SIGMA / 2^(e-1023)` is finite only for `e >= SIGMA`, where it
+/// is at most `2^1023`. With `SIGMA = 53` that floor is `2^-970`. A floor of
+/// `2^-997` (biased exponent 26) still overflows, because `2^53 / 2^-997 = 2^1050`.
+/// Normals whose natural ceiling already has biased exponent `>= SIGMA`
+/// (`x >= 2^-970`) are unchanged, and raising the floor keeps the result `>= x`.
 #[inline]
 fn pow2_ceil_scale(x: f64) -> f64 {
     if x <= 0.0 || !x.is_finite() {
@@ -157,7 +316,11 @@ fn pow2_ceil_scale(x: f64) -> f64 {
     let bits = x.to_bits();
     let exp = ((bits >> 52) & 0x7ff) as i32;
     let frac = bits & ((1u64 << 52) - 1);
-    let target_exp = if frac == 0 { exp } else { (exp + 1).min(2046) };
+    let mut target_exp = if frac == 0 { exp } else { (exp + 1).min(2046) };
+    let min_exp = SIGMA as i32;
+    if target_exp < min_exp {
+        target_exp = min_exp;
+    }
     f64::from_bits((target_exp as u64) << 52)
 }
 
@@ -166,7 +329,14 @@ fn pow2_ceil_scale(x: f64) -> f64 {
 /// `a` is row-major `m x k`, `b` is row-major `k x n`.
 /// Uses flat contiguous transposed panels and a 4×4 register-tiled `u64 * u64 -> u128`
 /// modular accumulation kernel with zero inner-loop divisions/modulos.
-pub fn ozaki2_gemm(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, mode: OzakiMode) -> OzakiGemm {
+pub fn ozaki2_gemm(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    mode: OzakiMode,
+) -> OzakiGemm {
     assert_eq!(a.len(), m * k, "ozaki2_gemm: a.len() != m * k");
     assert_eq!(b.len(), k * n, "ozaki2_gemm: b.len() != k * n");
 
@@ -182,7 +352,7 @@ pub fn ozaki2_gemm(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, mode: Oza
     }
 
     let mut row_scale = vec![1.0_f64; m];
-    let mut col_scale = vec![1.0_f64; n];
+    let mut col_max = vec![0.0_f64; n];
     let mut row_nonfinite = vec![false; m];
     let mut col_nonfinite = vec![false; n];
 
@@ -207,12 +377,17 @@ pub fn ozaki2_gemm(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, mode: Oza
             if !v.is_finite() {
                 col_nonfinite[j] = true;
             } else {
-                col_scale[j] = col_scale[j].max(v.abs());
+                col_max[j] = col_max[j].max(v.abs());
             }
         }
     }
-    for s in &mut col_scale {
-        *s = pow2_ceil_scale(*s);
+    let mut col_scale = vec![1.0_f64; n];
+    for j in 0..n {
+        col_scale[j] = if col_max[j] > 0.0 {
+            pow2_ceil_scale(col_max[j])
+        } else {
+            1.0
+        };
     }
 
     let scale = (1u128 << SIGMA) as f64;
@@ -266,8 +441,6 @@ pub fn ozaki2_gemm(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, mode: Oza
         let primes = cover_primes_21(bits);
         let n_primes = primes.len();
         total_moduli = total_moduli.max(n_primes);
-        let (mod_prod, weights) = crt_weights(primes);
-        let half_prod = mod_prod / 2;
 
         // Compute modular residue matrices: residues[r * m * n + i * n + j].
         let mut residues = vec![0u32; n_primes * m * n];
@@ -296,25 +469,11 @@ pub fn ozaki2_gemm(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, mode: Oza
                     continue;
                 }
                 let idx = i * n + j;
-                let mut acc: i128 = 0;
+                let mut rem_acc = [0u64; 6];
                 for r in 0..n_primes {
-                    let rem = residues[r * m * n + idx] as u64;
-                    let (mi, inv) = weights[r];
-                    let prod_u = rem * inv;
-                    let coeff = match r {
-                        0 => prod_u % 2_097_143,
-                        1 => prod_u % 2_097_133,
-                        2 => prod_u % 2_097_131,
-                        3 => prod_u % 2_097_097,
-                        4 => prod_u % 2_097_091,
-                        _ => prod_u % 2_097_083,
-                    } as i128;
-                    acc += coeff * mi;
-                    if acc >= mod_prod {
-                        acc -= mod_prod;
-                    }
+                    rem_acc[r] = residues[r * m * n + idx] as u64;
                 }
-                let cint = if acc > half_prod { acc - mod_prod } else { acc };
+                let cint = crt_signed(&rem_acc, n_primes);
                 let unit = div_pow2_nearest(cint, 2 * SIGMA);
                 let prod = (unit * rs_i) * col_scale[j];
                 let (s, e) = two_sum(value[idx], prod);
@@ -659,10 +818,108 @@ fn compute_row_strip_u64_scalar(
 /// Ozaki Scheme II inner product of two binary64 slices.
 ///
 /// Returns `(value, optional_abs_bound, num_moduli)`.
+///
+/// No heap allocation. Finite inputs with a positive scale on both sides match
+/// [`ozaki2_gemm`] for shape `1 x n x 1` bit for bit, including the certified
+/// bound and the modulus count. A non-finite entry uses the same direct
+/// binary64 dot and `NAN` / `INFINITY` bound as the GEMM. If either slice is
+/// entirely finite and zero, the product is exact: `(0.0, Some(0.0), 0)` in
+/// certified mode (a tighter certificate than the GEMM's chunk bound).
 pub fn ozaki2_dot(x: &[f64], y: &[f64], mode: OzakiMode) -> (f64, Option<f64>, usize) {
     assert_eq!(x.len(), y.len(), "ozaki2_dot: slice lengths differ");
-    let g = ozaki2_gemm(x, y, 1, x.len(), 1, mode);
-    (g.value[0], g.abs_bound.map(|b| b[0]), g.moduli)
+    let k = x.len();
+    if k == 0 {
+        return (0.0, matches!(mode, OzakiMode::Certified).then_some(0.0), 0);
+    }
+
+    let mut rx = 0.0_f64;
+    let mut ry = 0.0_f64;
+    let mut nonfinite = false;
+    for (&xv, &yv) in x.iter().zip(y) {
+        if xv.is_finite() {
+            rx = rx.max(xv.abs());
+        } else {
+            nonfinite = true;
+        }
+        if yv.is_finite() {
+            ry = ry.max(yv.abs());
+        } else {
+            nonfinite = true;
+        }
+    }
+
+    if nonfinite {
+        let mut acc = 0.0_f64;
+        for (&xv, &yv) in x.iter().zip(y) {
+            acc += xv * yv;
+        }
+        let bound = matches!(mode, OzakiMode::Certified).then_some(if acc.is_nan() {
+            f64::NAN
+        } else {
+            f64::INFINITY
+        });
+        return (acc, bound, moduli_for_len(k));
+    }
+
+    if rx == 0.0 || ry == 0.0 {
+        return (0.0, matches!(mode, OzakiMode::Certified).then_some(0.0), 0);
+    }
+
+    // Both scales are the power-of-two ceiling of the finite maximum.
+    // A zero vector already returned above, so each maximum is positive.
+    // `ozaki2_gemm` uses the same ceiling on every nonzero column.
+    let row_scale = pow2_ceil_scale(rx);
+    let col_scale = pow2_ceil_scale(ry);
+    let scale = (1u128 << SIGMA) as f64;
+    let inv_x = scale / row_scale;
+    let inv_y = scale / col_scale;
+
+    let u = unit_roundoff();
+    let per_term = ((2.0 * u).next_up() + (u * u).next_up()).next_up();
+    let mut value = 0.0_f64;
+    let mut comp = 0.0_f64;
+    let mut bound = matches!(mode, OzakiMode::Certified).then_some(0.0_f64);
+    let mut total_moduli = 0usize;
+    let num_chunks = k.div_ceil(MAX_CRT_CHUNK);
+
+    let mut chunk_start = 0usize;
+    while chunk_start < k {
+        let chunk_end = (chunk_start + MAX_CRT_CHUNK).min(k);
+        let ck = chunk_end - chunk_start;
+        let xs = &x[chunk_start..chunk_end];
+        let ys = &y[chunk_start..chunk_end];
+        let bits = 2 * SIGMA + log2_ceil(ck.max(1) as u128) + 2;
+        let n_primes = cover_primes_21(bits).len();
+        total_moduli = total_moduli.max(n_primes);
+        let rem_acc = chunk_residues_n(xs, ys, inv_x, inv_y, n_primes);
+        let cint = crt_signed(&rem_acc, n_primes);
+        let unit = div_pow2_nearest(cint, 2 * SIGMA);
+        let prod = (unit * row_scale) * col_scale;
+        let (s, e) = two_sum(value, prod);
+        value = s;
+        comp += e;
+
+        if let Some(bmat) = bound.as_mut() {
+            let conv = (ck as f64 * per_term).next_up();
+            let outer = (row_scale * col_scale).next_up();
+            let abs_conv = (conv * outer).next_up();
+            let round = (((3.0 * u).next_up()) * ((prod.abs() + abs_conv).next_up())).next_up();
+            let chunk_b = (abs_conv + round).next_up();
+            *bmat = (*bmat + chunk_b).next_up();
+        }
+        chunk_start = chunk_end;
+    }
+
+    if num_chunks > 1 {
+        let sum = value + comp;
+        value = sum;
+        if let Some(bmat) = bound.as_mut() {
+            let sum_round = ((u * sum.abs()).next_up() * (num_chunks as f64)).next_up();
+            *bmat = (*bmat + sum_round).next_up();
+        }
+    }
+
+    (value, bound, total_moduli)
 }
 
 /// Nearest binary64 value of `n / 2^shift`, ties to even.
@@ -756,7 +1013,10 @@ impl core::fmt::Display for OzakiError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Shape => write!(f, "input matrix length is not a multiple of n"),
-            Self::Range => write!(f, "Ozaki-II INT8 moduli cannot cover the integer Gram range"),
+            Self::Range => write!(
+                f,
+                "Ozaki-II INT8 moduli cannot cover the integer Gram range"
+            ),
         }
     }
 }
@@ -870,7 +1130,10 @@ unsafe fn gram_upper_f64_avx512(rows: &[u16], cols: usize) -> (Vec<f64>, Vec<f64
                 unsafe {
                     let acc = _mm512_loadu_pd(gram.as_ptr().add(base + j));
                     let rhs = _mm512_loadu_pd(row_f.as_ptr().add(j));
-                    _mm512_storeu_pd(gram.as_mut_ptr().add(base + j), _mm512_fmadd_pd(bcast, rhs, acc));
+                    _mm512_storeu_pd(
+                        gram.as_mut_ptr().add(base + j),
+                        _mm512_fmadd_pd(bcast, rhs, acc),
+                    );
                 }
                 j += 8;
             }
@@ -906,7 +1169,10 @@ unsafe fn gram_upper_f64_avx2(rows: &[u16], cols: usize) -> (Vec<f64>, Vec<f64>)
                 unsafe {
                     let acc = _mm256_loadu_pd(gram.as_ptr().add(base + j));
                     let rhs = _mm256_loadu_pd(row_f.as_ptr().add(j));
-                    _mm256_storeu_pd(gram.as_mut_ptr().add(base + j), _mm256_fmadd_pd(bcast, rhs, acc));
+                    _mm256_storeu_pd(
+                        gram.as_mut_ptr().add(base + j),
+                        _mm256_fmadd_pd(bcast, rhs, acc),
+                    );
                 }
                 j += 4;
             }
@@ -1077,7 +1343,9 @@ mod tests {
     #[test]
     fn gram_upper_ozaki_ii_matches_exact_u64() {
         let cols = 12;
-        let rows: Vec<u16> = (0..(50 * cols)).map(|i| ((i * 37 + 11) % 251) as u16).collect();
+        let rows: Vec<u16> = (0..(50 * cols))
+            .map(|i| ((i * 37 + 11) % 251) as u16)
+            .collect();
         let (g_u64, m_u64) = gram_upper_u64(&rows, cols);
         let (g_oz, m_oz) = gram_upper_ozaki_ii(&rows, cols).unwrap();
         let (g_simd, m_simd) = gram_upper_f64_simd(&rows, cols);
@@ -1089,5 +1357,185 @@ mod tests {
         for (a, b) in m_simd.iter().zip(&m_u64) {
             assert_eq!(*a, *b as f64);
         }
+    }
+
+    fn assert_dot_bits(x: &[f64], y: &[f64], mode: OzakiMode) {
+        let (val, bnd, mods) = ozaki2_dot(x, y, mode);
+        let g = ozaki2_gemm(x, y, 1, x.len(), 1, mode);
+        assert_eq!(
+            val.to_bits(),
+            g.value[0].to_bits(),
+            "value n={} mode={mode:?}",
+            x.len()
+        );
+        assert_eq!(
+            bnd.map(f64::to_bits),
+            g.abs_bound.as_ref().map(|b| b[0].to_bits()),
+            "bound n={} mode={mode:?}",
+            x.len()
+        );
+        assert_eq!(mods, g.moduli, "moduli n={} mode={mode:?}", x.len());
+    }
+
+    /// Nonempty all-zero inputs take the exact-zero fast path: value matches
+    /// GEMM, the certificate is 0 (tighter than GEMM's chunk bound), moduli is 0.
+    fn assert_zero_fast_path(x: &[f64], y: &[f64]) {
+        for mode in [OzakiMode::Accurate, OzakiMode::Certified] {
+            let (val, bnd, mods) = ozaki2_dot(x, y, mode);
+            assert_eq!(val.to_bits(), 0.0_f64.to_bits());
+            assert_eq!(mods, 0);
+            let g = ozaki2_gemm(x, y, 1, x.len(), 1, mode);
+            assert_eq!(g.value[0].to_bits(), 0.0_f64.to_bits());
+            match mode {
+                OzakiMode::Accurate => assert_eq!(bnd, None),
+                OzakiMode::Certified => {
+                    let dot_b = bnd.unwrap();
+                    let gemm_b = g.abs_bound.unwrap()[0];
+                    assert_eq!(dot_b.to_bits(), 0.0_f64.to_bits());
+                    assert!(dot_b <= gemm_b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crt_prefix_inverses_are_modular_identities() {
+        for n in 1..=6 {
+            let table = &super::CRT_PREFIX[n - 1];
+            let primes = &super::PRIMES_21[..n];
+            let mut prod = 1i128;
+            for &prime in primes {
+                prod *= i128::from(prime);
+            }
+            assert_eq!(table.mod_prod, prod);
+            assert!(prod < (1_i128 << 126));
+            for (i, &prime) in primes.iter().enumerate() {
+                let p = i128::from(prime);
+                let (mi, inv) = table.weights[i];
+                assert_eq!(mi, prod / p);
+                assert_eq!((mi.rem_euclid(p) * i128::from(inv)).rem_euclid(p), 1);
+            }
+            for slot in &table.weights[n..] {
+                assert_eq!(*slot, (0i128, 0u64));
+            }
+        }
+    }
+
+    #[test]
+    fn ozaki2_dot_matches_gemm_shapes_edges() {
+        let lengths = [0usize, 1, 7, 14, 64, 500, MAX_CRT_CHUNK, MAX_CRT_CHUNK + 1];
+        let scales = [
+            (1.0, 1.0),
+            (0.01, 0.02),
+            (1.0e6, 1.0e-4),
+            (0.01, 1.0),
+            (1.0e-310, 2.0),
+        ];
+        for &n in &lengths {
+            if n == 0 {
+                assert_dot_bits(&[], &[], OzakiMode::Certified);
+                assert_dot_bits(&[], &[], OzakiMode::Accurate);
+                continue;
+            }
+            let used = if n > 500 { &scales[..1] } else { &scales };
+            for &(sx, sy) in used {
+                let x: Vec<f64> = (0..n).map(|i| ((i * 3) as f64 - 8.0) * sx).collect();
+                let y: Vec<f64> = (0..n).map(|i| ((i * 5) as f64 - 11.0) * sy).collect();
+                assert_dot_bits(&x, &y, OzakiMode::Certified);
+                assert_dot_bits(&x, &y, OzakiMode::Accurate);
+            }
+            let zeros = vec![0.0; n];
+            let ones = vec![1.0; n];
+            if n <= 500 {
+                let neg_zeros = vec![-0.0; n];
+                assert_zero_fast_path(&zeros, &ones);
+                assert_zero_fast_path(&ones, &zeros);
+                assert_zero_fast_path(&zeros, &zeros);
+                assert_zero_fast_path(&neg_zeros, &ones);
+            } else {
+                let (val, bnd, mods) = ozaki2_dot(&zeros, &ones, OzakiMode::Certified);
+                assert_eq!(val.to_bits(), 0.0_f64.to_bits());
+                assert_eq!(bnd, Some(0.0));
+                assert_eq!(mods, 0);
+            }
+        }
+
+        for &n in &[1usize, 7, 14] {
+            for &bad in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                for on_x in [true, false] {
+                    let mut x = vec![0.5; n];
+                    let mut y = vec![-1.25; n];
+                    if on_x {
+                        x[n / 2] = bad;
+                    } else {
+                        y[n / 2] = bad;
+                    }
+                    assert_dot_bits(&x, &y, OzakiMode::Certified);
+                    assert_dot_bits(&x, &y, OzakiMode::Accurate);
+                }
+            }
+        }
+        // inf * 0 is a NaN in the direct dot; must not take the all-zero fast path.
+        assert_dot_bits(&[f64::INFINITY, 1.0], &[0.0, 2.0], OzakiMode::Certified);
+        assert_dot_bits(&[0.0, f64::NAN], &[0.0, 0.0], OzakiMode::Certified);
+    }
+
+    fn assert_certified_dot(x: &[f64], y: &[f64]) {
+        let (v_xy, b_xy, m_xy) = ozaki2_dot(x, y, OzakiMode::Certified);
+        let (v_yx, b_yx, m_yx) = ozaki2_dot(y, x, OzakiMode::Certified);
+        assert!(v_xy.is_finite() && v_yx.is_finite(), "non-finite value");
+        let bound_xy = b_xy.expect("certified bound");
+        let bound_yx = b_yx.expect("certified bound");
+        assert!(bound_xy.is_finite() && !bound_xy.is_nan(), "bound {bound_xy}");
+        assert!(bound_yx.is_finite() && !bound_yx.is_nan(), "bound {bound_yx}");
+        assert_eq!(v_xy.to_bits(), v_yx.to_bits(), "ozaki2_dot symmetry");
+        assert_eq!(bound_xy.to_bits(), bound_yx.to_bits(), "bound symmetry");
+        assert_eq!(m_xy, m_yx, "moduli symmetry");
+        let exact = exact_dot_f64(x, y);
+        assert!(
+            (v_xy - exact).abs() <= bound_xy,
+            "|{v_xy} - {exact}| > {bound_xy}"
+        );
+        assert_dot_bits(x, y, OzakiMode::Certified);
+        let g = ozaki2_gemm(x, y, 1, x.len(), 1, OzakiMode::Certified);
+        assert_eq!(v_xy.to_bits(), g.value[0].to_bits());
+        assert_eq!(bound_xy.to_bits(), g.abs_bound.unwrap()[0].to_bits());
+    }
+
+    #[test]
+    fn ozaki2_dot_symmetric_on_tiny_and_mixed_scales() {
+        let tiny_x = [1.0e-8, -2.0e-8, 0.5e-8, 3.0e-8];
+        let tiny_y = [4.0e-8, 1.0e-8, -1.5e-8, 2.0e-8];
+        assert_certified_dot(&tiny_x, &tiny_y);
+
+        let mixed_x = [1.0e-8, -2.0e-8, 3.0e-8];
+        let mixed_y = [1.0e8, -0.5e8, 2.0e8];
+        assert_certified_dot(&mixed_x, &mixed_y);
+    }
+
+    #[test]
+    fn ozaki2_subnormal_inputs_stay_finite() {
+        let sub = [1.0e-310, -1.0e-310, 2.0e-310];
+        let also_sub = [1.0e-310, 3.0e-310, -1.0e-310];
+        assert_certified_dot(&sub, &also_sub);
+
+        // A subnormal times a normal is representable. The old 2^-1022 scale
+        // made 2^SIGMA / scale overflow, so the product collapsed to 0 and
+        // fell outside the certificate.
+        let ones = [1.0, -1.0, 1.0];
+        assert_certified_dot(&sub, &ones);
+
+        let floor = f64::from_bits((SIGMA as u64) << 52);
+        assert_eq!(pow2_ceil_scale(1.0e-310).to_bits(), floor.to_bits());
+        assert!(pow2_ceil_scale(1.0e-310) >= 1.0e-310);
+        let scale = (1u128 << SIGMA) as f64;
+        assert!((scale / floor).is_finite());
+        let one_binade_below = f64::from_bits(((SIGMA as u64) - 1) << 52);
+        assert!(!(scale / one_binade_below).is_finite());
+        // Normals at or above 2^-970, including 1e-8, keep their natural ceiling.
+        assert_eq!(pow2_ceil_scale(floor).to_bits(), floor.to_bits());
+        assert_eq!(pow2_ceil_scale(1.0).to_bits(), 1.0_f64.to_bits());
+        let two_m26 = f64::from_bits((1023u64 - 26) << 52);
+        assert_eq!(pow2_ceil_scale(1.0e-8).to_bits(), two_m26.to_bits());
     }
 }

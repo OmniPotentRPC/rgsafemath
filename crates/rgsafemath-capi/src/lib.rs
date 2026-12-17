@@ -13,7 +13,7 @@ use rgsafemath_core::{
     f64_to_bf16, f64_to_f16, fast_two_sum, gemm_bf16_certified, gemm_dot2, gemm_f16_certified,
     gemv_dot2, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi,
     lambert_w0_certified, lambert_wm1_certified, ln_certified, ln1p_certified,
-    log_add_exp_certified, log_sum_exp_certified, one_minus_sum, ozaki2_dot, ozaki2_gemm,
+    log_add_exp_certified, log_sum_exp_certified, one_minus_sum, ozaki2_dot, ozaki2_gemm_into,
     phi1_certified, phi2_certified, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16,
     sinpi_certified, sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_seq, two_prod,
     two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
@@ -404,13 +404,13 @@ pub unsafe extern "C" fn rgsafemath_ozaki2_gemm(
     } else {
         OzakiMode::Certified
     };
-    let res = ozaki2_gemm(a_s, b_s, m, k, n, mode);
-    unsafe {
-        slice::from_raw_parts_mut(out_val, m * n).copy_from_slice(&res.value);
-        if let Some(ref bnd) = res.abs_bound {
-            slice::from_raw_parts_mut(out_bound, m * n).copy_from_slice(bnd);
-        }
-    }
+    let out_val_s = unsafe { slice::from_raw_parts_mut(out_val, m * n) };
+    let out_bound_opt = if out_bound.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts_mut(out_bound, m * n) })
+    };
+    let _ = ozaki2_gemm_into(a_s, b_s, m, k, n, mode, out_val_s, out_bound_opt);
     RGSAFEMATH_OK
 }
 
@@ -1210,6 +1210,45 @@ pub unsafe extern "C" fn rgsafemath_cospi_slice(xs: *const f64, out: *mut f64, n
     RGSAFEMATH_OK
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sincospi(x: f64, s_out: *mut f64, c_out: *mut f64) {
+    let (s, c) = rgsafemath_core::sincospi_certified(x);
+    if !s_out.is_null() {
+        unsafe { *s_out = s };
+    }
+    if !c_out.is_null() {
+        unsafe { *c_out = c };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sincospi_slice(
+    xs: *const f64,
+    n: usize,
+    s_out: *mut f64,
+    c_out: *mut f64,
+) {
+    if n == 0 || xs.is_null() || s_out.is_null() || c_out.is_null() {
+        return;
+    }
+    rgsafemath_core::sincospi_certified_slice(
+        unsafe { slice::from_raw_parts(xs, n) },
+        unsafe { slice::from_raw_parts_mut(s_out, n) },
+        unsafe { slice::from_raw_parts_mut(c_out, n) },
+    );
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sinhc_pair(x: f64, sinhc_out: *mut f64, e_out: *mut f64) {
+    let (sh, e) = rgsafemath_core::sinhc_pair_certified(x);
+    if !sinhc_out.is_null() {
+        unsafe { *sinhc_out = sh };
+    }
+    if !e_out.is_null() {
+        unsafe { *e_out = e };
+    }
+}
+
 // ============================================================================
 // Kahan Mindless.pdf & SIAM SISC/SIMAX Primitives (v0.5.1+)
 // ============================================================================
@@ -1415,6 +1454,33 @@ pub unsafe extern "C" fn rgsafemath_comp_horner(
         return f64::NAN;
     }
     rgsafemath_core::comp_horner(unsafe { slice::from_raw_parts(coeffs, n_coeffs) }, x)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_comp_clenshaw(
+    coeffs: *const f64,
+    n: usize,
+    x: f64,
+    err_out: *mut f64,
+) -> f64 {
+    if n == 0 {
+        if !err_out.is_null() {
+            unsafe { *err_out = 0.0 };
+        }
+        return 0.0;
+    }
+    if coeffs.is_null() {
+        if !err_out.is_null() {
+            unsafe { *err_out = f64::NAN };
+        }
+        return f64::NAN;
+    }
+    let (val, err) =
+        rgsafemath_core::comp_clenshaw(unsafe { slice::from_raw_parts(coeffs, n) }, x);
+    if !err_out.is_null() {
+        unsafe { *err_out = err };
+    }
+    val
 }
 
 #[unsafe(no_mangle)]

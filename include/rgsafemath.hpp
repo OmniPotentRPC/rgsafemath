@@ -21,7 +21,9 @@
 // GCC's optimize attribute takes the option name without a leading -f
 // ("fp-contract=off" becomes -ffp-contract=off). Clang rejects that attribute
 // (-Wunknown-attributes); the clang fp pragma covers those translation units.
+#if !defined(__GNUC__) || defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
+#endif
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif

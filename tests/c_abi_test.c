@@ -75,6 +75,30 @@ int main(void) {
     const double lse_xs[2] = {1000.0, 1000.0};
     CHECK(fabs(rgsafemath_log_sum_exp_certified(lse_xs, 2) - (1000.0 + log(2.0))) < 1e-12);
 
+    /* v0.5.1+ sincospi, sinhc_pair, comp_clenshaw */
+    double sc_s = 0.0, sc_c = 0.0;
+    rgsafemath_sincospi(0.25, &sc_s, &sc_c);
+    CHECK(fabs(sc_s - sqrt(0.5)) < 1e-15);
+    CHECK(fabs(sc_c - sqrt(0.5)) < 1e-15);
+
+    const double sc_in[5] = {0.0, 0.25, 0.5, 1.0, -0.75};
+    double sc_so[5] = {0}, sc_co[5] = {0};
+    rgsafemath_sincospi_slice(sc_in, 5, sc_so, sc_co);
+    CHECK(sc_so[0] == 0.0 && sc_co[0] == 1.0);
+    CHECK(sc_so[2] == 1.0 && sc_co[2] == 0.0);
+    CHECK(sc_so[3] == 0.0 && sc_co[3] == -1.0);
+
+    double sh_v = 0.0, sh_e = 0.0;
+    rgsafemath_sinhc_pair(0.0, &sh_v, &sh_e);
+    CHECK(sh_v == 1.0 && sh_e == 1.0 / 3.0);
+    rgsafemath_sinhc_pair(0.5, &sh_v, &sh_e);
+    CHECK(fabs(sh_v - sinh(0.5) / 0.5) < 1e-15);
+
+    const double cl_c[2] = {1.0, 2.0};
+    double cl_err = 0.0;
+    double cl_val = rgsafemath_comp_clenshaw(cl_c, 2, 0.25, &cl_err);
+    CHECK(fabs(cl_val - 1.5) < 1e-15 && cl_err > 0.0);
+
     printf("C11 ABI tests PASSED\n");
     return EXIT_SUCCESS;
 }

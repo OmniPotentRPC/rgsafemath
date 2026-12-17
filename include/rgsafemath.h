@@ -119,6 +119,8 @@ double rgsafemath_phi1_certified(double x);
 double rgsafemath_phi2_certified(double x);
 double rgsafemath_sinpi_certified(double x);
 double rgsafemath_cospi_certified(double x);
+void rgsafemath_sincospi(double x, double *s_out, double *c_out);
+void rgsafemath_sinhc_pair(double x, double *sinhc_out, double *e_out);
 double rgsafemath_log_add_exp_certified(double a, double b);
 double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
 
@@ -129,6 +131,7 @@ int32_t rgsafemath_phi1_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_phi2_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_sinpi_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_cospi_slice(const double *xs, double *out, size_t n);
+void rgsafemath_sincospi_slice(const double *xs, size_t n, double *s_out, double *c_out);
 
 /* Rank-invariant bit-exact reproducible superaccumulator (v0.3.0, 560 bytes, MPI-safe POD) */
 #define RGSAFEMATH_REPRO_LIMBS 67
@@ -186,6 +189,7 @@ int32_t rgsafemath_solve_quadratic_real(
     double a, double b, double c, double *out_r1, double *out_r2);
 double rgsafemath_kahan_triangle_area(double a, double b, double c);
 double rgsafemath_comp_horner(const double *coeffs, size_t n_coeffs, double x);
+double rgsafemath_comp_clenshaw(const double *coeffs, size_t n, double x, double *err_out);
 int32_t rgsafemath_robust_complex_div(
     double ar, double ai, double br, double bi, double *out_re, double *out_im);
 int32_t rgsafemath_safe_givens(

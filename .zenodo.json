@@ -1,0 +1,22 @@
+{
+  "title": "rgsafemath: Certified Compensated Floating-Point, Ozaki Scheme II, and Sollya Elementary Kernels",
+  "description": "Certified IEEE-754 compensated floating-point, zero-FP64-loop Q16.112 Ozaki Scheme II CRT GEMM/Cholesky across CUDA, HIP, Intel AMX, and AMD Zen 5 VNNI, Kahan/SIAM safety primitives, Sollya/AAA minimax special functions, and rank-invariant ReproAcc across Rust, C11, C++20, Fortran 2008, and Python.",
+  "upload_type": "software",
+  "license": "MIT",
+  "version": "0.5.1",
+  "creators": [
+    {
+      "name": "Goswami, Rohit",
+      "orcid": "0000-0002-2393-8056"
+    }
+  ],
+  "keywords": [
+    "floating-point",
+    "error-free-transformations",
+    "ozaki-scheme",
+    "compensated-summation",
+    "certified-numerics",
+    "rust",
+    "polyglot-ffi"
+  ]
+}

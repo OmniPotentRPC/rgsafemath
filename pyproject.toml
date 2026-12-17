@@ -25,6 +25,8 @@ classifiers = [
 Homepage = "https://rgsafemath.rgoswami.me"
 Repository = "https://github.com/OmniPotentRPC/rgsafemath"
 Documentation = "https://rgsafemath.rgoswami.me"
+Changelog = "https://github.com/OmniPotentRPC/rgsafemath/blob/main/CHANGELOG.md"
+"Bug Tracker" = "https://github.com/OmniPotentRPC/rgsafemath/issues"
 
 [tool.maturin]
 manifest-path = "crates/rgsafemath-python/Cargo.toml"

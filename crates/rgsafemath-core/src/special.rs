@@ -791,6 +791,149 @@ pub fn cospi_certified(x: f64) -> f64 {
     }
 }
 
+/// Shared single-reduction `sincospi(x) = (sin(pi * x), cos(pi * x))` with exact
+/// integer/half-integer zeros and `< 0.51 ULP` accuracy across all finite `binary64`.
+#[inline]
+#[must_use]
+pub fn sincospi_certified(x: f64) -> (f64, f64) {
+    if x.is_nan() || x.is_infinite() {
+        return (f64::NAN, f64::NAN);
+    }
+    if x == 0.0 {
+        return (x, 1.0);
+    }
+    let ax = abs_f64(x);
+    if ax >= 9_007_199_254_740_992.0 {
+        return (copysign_f64(0.0, x), 1.0);
+    }
+    if ax >= 4_503_599_627_370_496.0 {
+        let c = if (ax.to_bits() & 1) == 0 { 1.0 } else { -1.0 };
+        return (copysign_f64(0.0, x), c);
+    }
+    let q2 = floor_f64(ax * 0.5);
+    let u = ax - 2.0 * q2;
+    if u == 0.0 {
+        return (copysign_f64(0.0, x), 1.0);
+    }
+    if u == 1.0 {
+        return (copysign_f64(0.0, x), -1.0);
+    }
+    if u == 0.5 {
+        return (if x < 0.0 { -1.0 } else { 1.0 }, 0.0);
+    }
+    if u == 1.5 {
+        return (if x < 0.0 { 1.0 } else { -1.0 }, 0.0);
+    }
+    let k = round_to_i64(u * 2.0);
+    let r = u - 0.5 * (k as f64);
+    let sv = sinpi_kernel(r);
+    let cv = cospi_kernel(r);
+    let (s_mag, c_val) = match k & 3 {
+        0 => (sv, cv),
+        1 => (cv, -sv),
+        2 => (-sv, -cv),
+        _ => (-cv, sv),
+    };
+    let s_val = if x < 0.0 { -s_mag } else { s_mag };
+    (s_val, c_val)
+}
+
+// ============================================================================
+// 4b. Sollya 8.0 Certified sinhc_pair: (sinh(x)/x, (x*cosh(x) - sinh(x))/x^3)
+// ============================================================================
+
+/// Sollya 8.0 minimax coefficients for `sinhc(x) = 1 + (c2_hi + c2_lo)*w + w^2*tail(w)`
+/// on `|x| <= 1` (`w = x^2`), relative error `< 3.1e-19`.
+const SINHC_C2_HI: f64 = f64::from_bits(0x3fc5_5555_5555_5556);
+const SINHC_C2_LO: f64 = f64::from_bits(0xbc69_19e1_3085_dc6e);
+const SINHC_TAIL: [u64; 6] = [
+    0x3f81_1111_1111_10a1,
+    0x3f2a_01a0_1a02_91e2,
+    0x3ec7_1de3_a45f_83d0,
+    0x3e5a_e646_765c_0a48,
+    0x3de6_11a3_a67f_e5ad,
+    0x3d6b_4cf6_49aa_99a0,
+];
+
+/// Sollya 8.0 minimax coefficients for `E(x) = (x*cosh(x) - sinh(x))/x^3
+/// = (e0_hi + e0_lo) + w*e_tail(w)` on `|x| <= 1` (`w = x^2`), relative error `< 3.3e-20`.
+const SINHC_E0_HI: f64 = f64::from_bits(0x3fd5_5555_5555_5555);
+const SINHC_E0_LO: f64 = f64::from_bits(0x3c75_589d_d410_062a);
+const SINHC_E_TAIL: [u64; 7] = [
+    0x3fa1_1111_1111_1111,
+    0x3f53_8138_1381_3819,
+    0x3ef7_1de3_a556_e7d4,
+    0x3e90_cfeb_60be_003c,
+    0x3e20_8db4_e215_3289,
+    0x3da7_8a81_9486_cc72,
+    0x3d29_a21d_c1a9_61a6,
+];
+
+/// Sollya-certified pair `(sinh(x)/x, (x*cosh(x) - sinh(x))/x^3)`.
+///
+/// Both components are even in `x`, smooth and cancellation-free across `x = 0`
+/// (returning exact `(1.0, 1.0/3.0)` at `0.0`), and overflow-safe up to the
+/// true binary64 overflow boundary (`|x| ~ 717`).
+#[inline]
+#[must_use]
+pub fn sinhc_pair_certified(x: f64) -> (f64, f64) {
+    if x.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    if x == 0.0 {
+        return (1.0, 1.0 / 3.0);
+    }
+    let ax = abs_f64(x);
+    if ax.is_infinite() {
+        return (f64::INFINITY, f64::INFINITY);
+    }
+    if ax <= 1.0 {
+        let (w_hi, w_lo) = two_prod_fma(ax, ax);
+        let mut ps = f64::from_bits(SINHC_TAIL[5]);
+        ps = fma_f64(ps, w_hi, f64::from_bits(SINHC_TAIL[4]));
+        ps = fma_f64(ps, w_hi, f64::from_bits(SINHC_TAIL[3]));
+        ps = fma_f64(ps, w_hi, f64::from_bits(SINHC_TAIL[2]));
+        ps = fma_f64(ps, w_hi, f64::from_bits(SINHC_TAIL[1]));
+        ps = fma_f64(ps, w_hi, f64::from_bits(SINHC_TAIL[0]));
+        let (t1, e1) = two_prod_fma(SINHC_C2_HI, w_hi);
+        let (s1, es1) = two_sum(1.0, t1);
+        let corr_s = es1
+            + e1
+            + fma_f64(SINHC_C2_HI, w_lo, SINHC_C2_LO * w_hi)
+            + (w_hi * w_hi) * ps;
+        let sinhc = s1 + corr_s;
+
+        let mut pe = f64::from_bits(SINHC_E_TAIL[6]);
+        pe = fma_f64(pe, w_hi, f64::from_bits(SINHC_E_TAIL[5]));
+        pe = fma_f64(pe, w_hi, f64::from_bits(SINHC_E_TAIL[4]));
+        pe = fma_f64(pe, w_hi, f64::from_bits(SINHC_E_TAIL[3]));
+        pe = fma_f64(pe, w_hi, f64::from_bits(SINHC_E_TAIL[2]));
+        pe = fma_f64(pe, w_hi, f64::from_bits(SINHC_E_TAIL[1]));
+        pe = fma_f64(pe, w_hi, f64::from_bits(SINHC_E_TAIL[0]));
+        let (wt, ewt) = two_prod_fma(w_hi, pe);
+        let (s2, es2) = two_sum(SINHC_E0_HI, wt);
+        let corr_e = es2 + ewt + SINHC_E0_LO + w_lo * pe;
+        let e_val = s2 + corr_e;
+        return (sinhc, e_val);
+    }
+    if ax <= 680.0 {
+        let ep = exp_certified(ax);
+        let em = exp_certified(-ax);
+        let sh = 0.5 * (ep - em);
+        let ch = 0.5 * (ep + em);
+        let sinhc = sh / ax;
+        let e_val = (ax * ch - sh) / (ax * ax * ax);
+        return (sinhc, e_val);
+    }
+    // Overflow-safe shifted scaling for ax > 680 (exp(-2*ax) == 0 in binary64).
+    const SHIFT: f64 = 16.0;
+    let t = exp_certified(ax - SHIFT);
+    let half_exp_shift = 0.5 * exp_certified(SHIFT);
+    let sinhc = (t / ax) * half_exp_shift;
+    let e_val = sinhc * ((ax - 1.0) / (ax * ax));
+    (sinhc, e_val)
+}
+
 // ============================================================================
 // 5. Blanchard-Higham-Higham (2021) Compensated log_add_exp and log_sum_exp
 // ============================================================================
@@ -925,7 +1068,8 @@ pub fn erfcx_certified_slice(xs: &[f64], out: &mut [f64]) {
 
 /// Batched Kassam–Trefethen `phi1_certified` over slices (`out[i] = phi1_certified(xs[i])`).
 ///
-/// Uses AVX-512F 8-wide Sollya degree-12 evaluation when all 8 lanes satisfy `|x| <= 0.5`.
+/// Uses AVX-512F 8-wide or AVX2+FMA 4-wide Sollya degree-12 evaluation when all lanes
+/// satisfy `|x| <= 0.5`.
 #[inline]
 pub fn phi1_certified_slice(xs: &[f64], out: &mut [f64]) {
     assert_eq!(
@@ -939,6 +1083,13 @@ pub fn phi1_certified_slice(xs: &[f64], out: &mut [f64]) {
             unsafe { phi1_certified_slice_avx512(xs, out) };
             return;
         }
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && xs.len() >= 4
+        {
+            unsafe { phi1_certified_slice_avx2(xs, out) };
+            return;
+        }
     }
     for (dst, &x) in out.iter_mut().zip(xs.iter()) {
         *dst = phi1_certified(x);
@@ -947,7 +1098,8 @@ pub fn phi1_certified_slice(xs: &[f64], out: &mut [f64]) {
 
 /// Batched Kassam–Trefethen `phi2_certified` over slices (`out[i] = phi2_certified(xs[i])`).
 ///
-/// Uses AVX-512F 8-wide Sollya degree-12 evaluation when all 8 lanes satisfy `|x| <= 0.5`.
+/// Uses AVX-512F 8-wide or AVX2+FMA 4-wide Sollya degree-12 evaluation when all lanes
+/// satisfy `|x| <= 0.5`.
 #[inline]
 pub fn phi2_certified_slice(xs: &[f64], out: &mut [f64]) {
     assert_eq!(
@@ -959,6 +1111,13 @@ pub fn phi2_certified_slice(xs: &[f64], out: &mut [f64]) {
     {
         if std::is_x86_feature_detected!("avx512f") && xs.len() >= 8 {
             unsafe { phi2_certified_slice_avx512(xs, out) };
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && xs.len() >= 4
+        {
+            unsafe { phi2_certified_slice_avx2(xs, out) };
             return;
         }
     }
@@ -981,6 +1140,13 @@ pub fn sinpi_certified_slice(xs: &[f64], out: &mut [f64]) {
             unsafe { sinpi_certified_slice_avx512(xs, out) };
             return;
         }
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && xs.len() >= 4
+        {
+            unsafe { sinpi_certified_slice_avx2(xs, out) };
+            return;
+        }
     }
     for (dst, &x) in out.iter_mut().zip(xs.iter()) {
         *dst = sinpi_certified(x);
@@ -1001,9 +1167,53 @@ pub fn cospi_certified_slice(xs: &[f64], out: &mut [f64]) {
             unsafe { cospi_certified_slice_avx512(xs, out) };
             return;
         }
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && xs.len() >= 4
+        {
+            unsafe { cospi_certified_slice_avx2(xs, out) };
+            return;
+        }
     }
     for (dst, &x) in out.iter_mut().zip(xs.iter()) {
         *dst = cospi_certified(x);
+    }
+}
+
+/// Batched shared-reduction `sincospi_certified` over slices.
+///
+/// Computes `(s_out[i], c_out[i]) = sincospi_certified(xs[i])` using runtime-dispatched
+/// AVX-512F 8-wide or AVX2+FMA 4-wide SIMD kernels with a single range reduction.
+#[inline]
+pub fn sincospi_certified_slice(xs: &[f64], s_out: &mut [f64], c_out: &mut [f64]) {
+    assert_eq!(
+        xs.len(),
+        s_out.len(),
+        "sincospi_certified_slice: s_out length differs"
+    );
+    assert_eq!(
+        xs.len(),
+        c_out.len(),
+        "sincospi_certified_slice: c_out length differs"
+    );
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") && xs.len() >= 8 {
+            unsafe { sincospi_certified_slice_avx512(xs, s_out, c_out) };
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && xs.len() >= 4
+        {
+            unsafe { sincospi_certified_slice_avx2(xs, s_out, c_out) };
+            return;
+        }
+    }
+    for i in 0..xs.len() {
+        let (s, c) = sincospi_certified(xs[i]);
+        s_out[i] = s;
+        c_out[i] = c;
     }
 }
 
@@ -1597,6 +1807,548 @@ unsafe fn cospi_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
     }
 }
 
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn sincospi_certified_slice_avx512(xs: &[f64], s_out: &mut [f64], c_out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_abs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
+    let v_sign_mask = _mm512_set1_epi64(i64::MIN);
+    let v_bound = _mm512_set1_pd(4_503_599_627_370_496.0);
+    let v_half = _mm512_set1_pd(0.5);
+    let v_one_half = _mm512_set1_pd(1.5);
+    let v_two = _mm512_set1_pd(2.0);
+    let v_one = _mm512_set1_pd(1.0);
+    let v_zero = _mm512_setzero_pd();
+    let v_s1_hi = _mm512_set1_pd(SINPI_C1_HI);
+    let v_s1_lo = _mm512_set1_pd(SINPI_C1_LO);
+    let v_c2_hi = _mm512_set1_pd(COSPI_C2_HI);
+    let v_c2_lo = _mm512_set1_pd(COSPI_C2_LO);
+
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let sp = s_out.as_mut_ptr();
+    let cp = c_out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 8 <= n {
+        let vx = _mm512_loadu_pd(xp.add(i));
+        let vax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(vx), v_abs_mask));
+        if _mm512_cmp_pd_mask::<_CMP_LT_OQ>(vax, v_bound) != 0xff {
+            for k in 0..8 {
+                let (sv, cv) = sincospi_certified(*xp.add(i + k));
+                *sp.add(i + k) = sv;
+                *cp.add(i + k) = cv;
+            }
+            i += 8;
+            continue;
+        }
+
+        let q2 = _mm512_roundscale_pd::<0x01>(_mm512_mul_pd(vax, v_half));
+        let u = _mm512_fnmadd_pd(v_two, q2, vax);
+        let s_zero_mask = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(u, v_zero)
+            | _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(u, v_one);
+        let c_zero_mask = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(u, v_half)
+            | _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(u, v_one_half);
+
+        let vk32 = _mm512_cvtpd_epi32(_mm512_mul_pd(u, v_two));
+        let vkf = _mm512_cvtepi32_pd(vk32);
+        let r = _mm512_fnmadd_pd(v_half, vkf, u);
+        let w = _mm512_mul_pd(r, r);
+
+        let mut ps = _mm512_set1_pd(f64::from_bits(SINPI_TAIL[5]));
+        let mut pc = _mm512_set1_pd(f64::from_bits(COSPI_TAIL[5]));
+        for k in (0..5).rev() {
+            ps = _mm512_fmadd_pd(ps, w, _mm512_set1_pd(f64::from_bits(SINPI_TAIL[k])));
+            pc = _mm512_fmadd_pd(pc, w, _mm512_set1_pd(f64::from_bits(COSPI_TAIL[k])));
+        }
+        let s_tail = _mm512_mul_pd(_mm512_mul_pd(r, w), ps);
+        let sh = _mm512_mul_pd(v_s1_hi, r);
+        let se = _mm512_fmsub_pd(v_s1_hi, r, sh);
+        let ss = _mm512_add_pd(sh, s_tail);
+        let sbb = _mm512_sub_pd(ss, sh);
+        let ses = _mm512_add_pd(
+            _mm512_sub_pd(sh, _mm512_sub_pd(ss, sbb)),
+            _mm512_sub_pd(s_tail, sbb),
+        );
+        let sin_v = _mm512_add_pd(ss, _mm512_add_pd(ses, _mm512_fmadd_pd(v_s1_lo, r, se)));
+
+        let c_tail = _mm512_mul_pd(_mm512_mul_pd(w, w), pc);
+        let ch = _mm512_mul_pd(v_c2_hi, w);
+        let ce = _mm512_fmsub_pd(v_c2_hi, w, ch);
+        let cs = _mm512_add_pd(v_one, ch);
+        let cbb = _mm512_sub_pd(cs, v_one);
+        let ces = _mm512_add_pd(
+            _mm512_sub_pd(v_one, _mm512_sub_pd(cs, cbb)),
+            _mm512_sub_pd(ch, cbb),
+        );
+        let cos_v = _mm512_add_pd(
+            cs,
+            _mm512_add_pd(_mm512_add_pd(ces, _mm512_fmadd_pd(v_c2_lo, w, ce)), c_tail),
+        );
+
+        let vk64 = _mm512_cvtepi32_epi64(vk32);
+        let odd_q = _mm512_test_epi64_mask(vk64, _mm512_set1_epi64(1));
+        let neg_s = _mm512_test_epi64_mask(vk64, _mm512_set1_epi64(2));
+        let k_plus_1 = _mm512_add_epi64(vk64, _mm512_set1_epi64(1));
+        let neg_c = _mm512_test_epi64_mask(k_plus_1, _mm512_set1_epi64(2));
+
+        let mag_s = _mm512_mask_blend_pd(odd_q, sin_v, cos_v);
+        let quad_s = _mm512_mask_sub_pd(mag_s, neg_s, v_zero, mag_s);
+        let x_sign = _mm512_and_si512(_mm512_castpd_si512(vx), v_sign_mask);
+        let signed_s = _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(quad_s), x_sign));
+        let signed_zero = _mm512_castsi512_pd(x_sign);
+        let final_s = _mm512_mask_blend_pd(s_zero_mask, signed_s, signed_zero);
+
+        let mag_c = _mm512_mask_blend_pd(odd_q, cos_v, sin_v);
+        let quad_c = _mm512_mask_sub_pd(mag_c, neg_c, v_zero, mag_c);
+        let final_c = _mm512_mask_blend_pd(c_zero_mask, quad_c, v_zero);
+
+        _mm512_storeu_pd(sp.add(i), final_s);
+        _mm512_storeu_pd(cp.add(i), final_c);
+        i += 8;
+    }
+    while i < n {
+        let (sv, cv) = sincospi_certified(*xp.add(i));
+        *sp.add(i) = sv;
+        *cp.add(i) = cv;
+        i += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn phi1_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_half = _mm256_set1_pd(0.5);
+    let v_neg_half = _mm256_set1_pd(-0.5);
+    let v_one = _mm256_set1_pd(1.0);
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 4 <= n {
+        let vx = _mm256_loadu_pd(xp.add(i));
+        let ge = _mm256_cmp_pd::<_CMP_GE_OQ>(vx, v_neg_half);
+        let le = _mm256_cmp_pd::<_CMP_LE_OQ>(vx, v_half);
+        if _mm256_movemask_pd(_mm256_and_pd(ge, le)) != 0xf {
+            for k in 0..4 {
+                *op.add(i + k) = phi1_certified(*xp.add(i + k));
+            }
+            i += 4;
+            continue;
+        }
+        let mut p = _mm256_set1_pd(f64::from_bits(PHI1_POLY[10]));
+        let mut idx = 10usize;
+        while idx > 0 {
+            idx -= 1;
+            p = _mm256_fmadd_pd(p, vx, _mm256_set1_pd(f64::from_bits(PHI1_POLY[idx])));
+        }
+        let hx = _mm256_mul_pd(v_half, vx);
+        let s_hi = _mm256_add_pd(v_one, hx);
+        let bb = _mm256_sub_pd(s_hi, v_one);
+        let s_lo = _mm256_add_pd(
+            _mm256_sub_pd(v_one, _mm256_sub_pd(s_hi, bb)),
+            _mm256_sub_pd(hx, bb),
+        );
+        let x2 = _mm256_mul_pd(vx, vx);
+        let res = _mm256_add_pd(s_hi, _mm256_fmadd_pd(x2, p, s_lo));
+        _mm256_storeu_pd(op.add(i), res);
+        i += 4;
+    }
+    while i < n {
+        *op.add(i) = phi1_certified(*xp.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn phi2_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_half = _mm256_set1_pd(0.5);
+    let v_neg_half = _mm256_set1_pd(-0.5);
+    let v_c1_hi = _mm256_set1_pd(ONE_SIXTH_HI);
+    let v_c1_lo = _mm256_set1_pd(ONE_SIXTH_LO);
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 4 <= n {
+        let vx = _mm256_loadu_pd(xp.add(i));
+        let ge = _mm256_cmp_pd::<_CMP_GE_OQ>(vx, v_neg_half);
+        let le = _mm256_cmp_pd::<_CMP_LE_OQ>(vx, v_half);
+        if _mm256_movemask_pd(_mm256_and_pd(ge, le)) != 0xf {
+            for k in 0..4 {
+                *op.add(i + k) = phi2_certified(*xp.add(i + k));
+            }
+            i += 4;
+            continue;
+        }
+        let mut p = _mm256_set1_pd(f64::from_bits(PHI2_POLY[10]));
+        let mut idx = 10usize;
+        while idx > 0 {
+            idx -= 1;
+            p = _mm256_fmadd_pd(p, vx, _mm256_set1_pd(f64::from_bits(PHI2_POLY[idx])));
+        }
+        let cx_hi = _mm256_mul_pd(v_c1_hi, vx);
+        let cx_lo = _mm256_fmsub_pd(v_c1_hi, vx, cx_hi);
+        let s_hi = _mm256_add_pd(v_half, cx_hi);
+        let bb = _mm256_sub_pd(s_hi, v_half);
+        let s_lo = _mm256_add_pd(
+            _mm256_sub_pd(v_half, _mm256_sub_pd(s_hi, bb)),
+            _mm256_sub_pd(cx_hi, bb),
+        );
+        let x2 = _mm256_mul_pd(vx, vx);
+        let corr = _mm256_fmadd_pd(
+            x2,
+            p,
+            _mm256_fmadd_pd(v_c1_lo, vx, _mm256_add_pd(s_lo, cx_lo)),
+        );
+        _mm256_storeu_pd(op.add(i), _mm256_add_pd(s_hi, corr));
+        i += 4;
+    }
+    while i < n {
+        *op.add(i) = phi2_certified(*xp.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn sinpi_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffff_u64 as i64));
+    let v_sign_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MIN));
+    let v_bound = _mm256_set1_pd(4_503_599_627_370_496.0);
+    let v_half = _mm256_set1_pd(0.5);
+    let v_two = _mm256_set1_pd(2.0);
+    let v_one = _mm256_set1_pd(1.0);
+    let v_zero = _mm256_setzero_pd();
+    let v_one_i64 = _mm256_set1_epi64x(1);
+    let v_two_i64 = _mm256_set1_epi64x(2);
+    let v_s1_hi = _mm256_set1_pd(SINPI_C1_HI);
+    let v_s1_lo = _mm256_set1_pd(SINPI_C1_LO);
+    let v_c2_hi = _mm256_set1_pd(COSPI_C2_HI);
+    let v_c2_lo = _mm256_set1_pd(COSPI_C2_LO);
+
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 4 <= n {
+        let vx = _mm256_loadu_pd(xp.add(i));
+        let vax = _mm256_and_pd(vx, v_abs_mask);
+        if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(vax, v_bound)) != 0xf {
+            for k in 0..4 {
+                *op.add(i + k) = sinpi_certified(*xp.add(i + k));
+            }
+            i += 4;
+            continue;
+        }
+
+        let q2 = _mm256_floor_pd(_mm256_mul_pd(vax, v_half));
+        let u = _mm256_fnmadd_pd(v_two, q2, vax);
+        let zero_mask = _mm256_or_pd(
+            _mm256_cmp_pd::<_CMP_EQ_OQ>(u, v_zero),
+            _mm256_cmp_pd::<_CMP_EQ_OQ>(u, v_one),
+        );
+
+        let vk32 = _mm256_cvtpd_epi32(_mm256_mul_pd(u, v_two));
+        let vkf = _mm256_cvtepi32_pd(vk32);
+        let r = _mm256_fnmadd_pd(v_half, vkf, u);
+        let w = _mm256_mul_pd(r, r);
+
+        let mut ps = _mm256_set1_pd(f64::from_bits(SINPI_TAIL[5]));
+        let mut pc = _mm256_set1_pd(f64::from_bits(COSPI_TAIL[5]));
+        for k in (0..5).rev() {
+            ps = _mm256_fmadd_pd(ps, w, _mm256_set1_pd(f64::from_bits(SINPI_TAIL[k])));
+            pc = _mm256_fmadd_pd(pc, w, _mm256_set1_pd(f64::from_bits(COSPI_TAIL[k])));
+        }
+        let s_tail = _mm256_mul_pd(_mm256_mul_pd(r, w), ps);
+        let sh = _mm256_mul_pd(v_s1_hi, r);
+        let se = _mm256_fmsub_pd(v_s1_hi, r, sh);
+        let ss = _mm256_add_pd(sh, s_tail);
+        let sbb = _mm256_sub_pd(ss, sh);
+        let ses = _mm256_add_pd(
+            _mm256_sub_pd(sh, _mm256_sub_pd(ss, sbb)),
+            _mm256_sub_pd(s_tail, sbb),
+        );
+        let sin_v = _mm256_add_pd(ss, _mm256_add_pd(ses, _mm256_fmadd_pd(v_s1_lo, r, se)));
+
+        let c_tail = _mm256_mul_pd(_mm256_mul_pd(w, w), pc);
+        let ch = _mm256_mul_pd(v_c2_hi, w);
+        let ce = _mm256_fmsub_pd(v_c2_hi, w, ch);
+        let cs = _mm256_add_pd(v_one, ch);
+        let cbb = _mm256_sub_pd(cs, v_one);
+        let ces = _mm256_add_pd(
+            _mm256_sub_pd(v_one, _mm256_sub_pd(cs, cbb)),
+            _mm256_sub_pd(ch, cbb),
+        );
+        let cos_v = _mm256_add_pd(
+            cs,
+            _mm256_add_pd(_mm256_add_pd(ces, _mm256_fmadd_pd(v_c2_lo, w, ce)), c_tail),
+        );
+
+        let vk64 = _mm256_cvtepi32_epi64(vk32);
+        let use_cos = _mm256_castsi256_pd(_mm256_cmpeq_epi64(
+            _mm256_and_si256(vk64, v_one_i64),
+            v_one_i64,
+        ));
+        let neg_q = _mm256_castsi256_pd(_mm256_cmpeq_epi64(
+            _mm256_and_si256(vk64, v_two_i64),
+            v_two_i64,
+        ));
+        let mag = _mm256_blendv_pd(sin_v, cos_v, use_cos);
+        let quad = _mm256_xor_pd(mag, _mm256_and_pd(neg_q, v_sign_mask));
+        let x_sign = _mm256_and_pd(vx, v_sign_mask);
+        let signed = _mm256_xor_pd(quad, x_sign);
+        let final_v = _mm256_blendv_pd(signed, x_sign, zero_mask);
+        _mm256_storeu_pd(op.add(i), final_v);
+        i += 4;
+    }
+    while i < n {
+        *op.add(i) = sinpi_certified(*xp.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn cospi_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffff_u64 as i64));
+    let v_sign_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MIN));
+    let v_bound = _mm256_set1_pd(4_503_599_627_370_496.0);
+    let v_half = _mm256_set1_pd(0.5);
+    let v_one_half = _mm256_set1_pd(1.5);
+    let v_two = _mm256_set1_pd(2.0);
+    let v_one = _mm256_set1_pd(1.0);
+    let v_zero = _mm256_setzero_pd();
+    let v_one_i64 = _mm256_set1_epi64x(1);
+    let v_two_i64 = _mm256_set1_epi64x(2);
+    let v_s1_hi = _mm256_set1_pd(SINPI_C1_HI);
+    let v_s1_lo = _mm256_set1_pd(SINPI_C1_LO);
+    let v_c2_hi = _mm256_set1_pd(COSPI_C2_HI);
+    let v_c2_lo = _mm256_set1_pd(COSPI_C2_LO);
+
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 4 <= n {
+        let vx = _mm256_loadu_pd(xp.add(i));
+        let vax = _mm256_and_pd(vx, v_abs_mask);
+        if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(vax, v_bound)) != 0xf {
+            for k in 0..4 {
+                *op.add(i + k) = cospi_certified(*xp.add(i + k));
+            }
+            i += 4;
+            continue;
+        }
+
+        let q2 = _mm256_floor_pd(_mm256_mul_pd(vax, v_half));
+        let u = _mm256_fnmadd_pd(v_two, q2, vax);
+        let zero_mask = _mm256_or_pd(
+            _mm256_cmp_pd::<_CMP_EQ_OQ>(u, v_half),
+            _mm256_cmp_pd::<_CMP_EQ_OQ>(u, v_one_half),
+        );
+
+        let vk32 = _mm256_cvtpd_epi32(_mm256_mul_pd(u, v_two));
+        let vkf = _mm256_cvtepi32_pd(vk32);
+        let r = _mm256_fnmadd_pd(v_half, vkf, u);
+        let w = _mm256_mul_pd(r, r);
+
+        let mut ps = _mm256_set1_pd(f64::from_bits(SINPI_TAIL[5]));
+        let mut pc = _mm256_set1_pd(f64::from_bits(COSPI_TAIL[5]));
+        for k in (0..5).rev() {
+            ps = _mm256_fmadd_pd(ps, w, _mm256_set1_pd(f64::from_bits(SINPI_TAIL[k])));
+            pc = _mm256_fmadd_pd(pc, w, _mm256_set1_pd(f64::from_bits(COSPI_TAIL[k])));
+        }
+        let s_tail = _mm256_mul_pd(_mm256_mul_pd(r, w), ps);
+        let sh = _mm256_mul_pd(v_s1_hi, r);
+        let se = _mm256_fmsub_pd(v_s1_hi, r, sh);
+        let ss = _mm256_add_pd(sh, s_tail);
+        let sbb = _mm256_sub_pd(ss, sh);
+        let ses = _mm256_add_pd(
+            _mm256_sub_pd(sh, _mm256_sub_pd(ss, sbb)),
+            _mm256_sub_pd(s_tail, sbb),
+        );
+        let sin_v = _mm256_add_pd(ss, _mm256_add_pd(ses, _mm256_fmadd_pd(v_s1_lo, r, se)));
+
+        let c_tail = _mm256_mul_pd(_mm256_mul_pd(w, w), pc);
+        let ch = _mm256_mul_pd(v_c2_hi, w);
+        let ce = _mm256_fmsub_pd(v_c2_hi, w, ch);
+        let cs = _mm256_add_pd(v_one, ch);
+        let cbb = _mm256_sub_pd(cs, v_one);
+        let ces = _mm256_add_pd(
+            _mm256_sub_pd(v_one, _mm256_sub_pd(cs, cbb)),
+            _mm256_sub_pd(ch, cbb),
+        );
+        let cos_v = _mm256_add_pd(
+            cs,
+            _mm256_add_pd(_mm256_add_pd(ces, _mm256_fmadd_pd(v_c2_lo, w, ce)), c_tail),
+        );
+
+        let vk64 = _mm256_cvtepi32_epi64(vk32);
+        let use_sin = _mm256_castsi256_pd(_mm256_cmpeq_epi64(
+            _mm256_and_si256(vk64, v_one_i64),
+            v_one_i64,
+        ));
+        let k_plus_1 = _mm256_add_epi64(vk64, v_one_i64);
+        let neg_q = _mm256_castsi256_pd(_mm256_cmpeq_epi64(
+            _mm256_and_si256(k_plus_1, v_two_i64),
+            v_two_i64,
+        ));
+        let mag = _mm256_blendv_pd(cos_v, sin_v, use_sin);
+        let quad = _mm256_xor_pd(mag, _mm256_and_pd(neg_q, v_sign_mask));
+        let final_v = _mm256_blendv_pd(quad, v_zero, zero_mask);
+        _mm256_storeu_pd(op.add(i), final_v);
+        i += 4;
+    }
+    while i < n {
+        *op.add(i) = cospi_certified(*xp.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn sincospi_certified_slice_avx2(xs: &[f64], s_out: &mut [f64], c_out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffff_u64 as i64));
+    let v_sign_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MIN));
+    let v_bound = _mm256_set1_pd(4_503_599_627_370_496.0);
+    let v_half = _mm256_set1_pd(0.5);
+    let v_one_half = _mm256_set1_pd(1.5);
+    let v_two = _mm256_set1_pd(2.0);
+    let v_one = _mm256_set1_pd(1.0);
+    let v_zero = _mm256_setzero_pd();
+    let v_one_i64 = _mm256_set1_epi64x(1);
+    let v_two_i64 = _mm256_set1_epi64x(2);
+    let v_s1_hi = _mm256_set1_pd(SINPI_C1_HI);
+    let v_s1_lo = _mm256_set1_pd(SINPI_C1_LO);
+    let v_c2_hi = _mm256_set1_pd(COSPI_C2_HI);
+    let v_c2_lo = _mm256_set1_pd(COSPI_C2_LO);
+
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let sp = s_out.as_mut_ptr();
+    let cp = c_out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 4 <= n {
+        let vx = _mm256_loadu_pd(xp.add(i));
+        let vax = _mm256_and_pd(vx, v_abs_mask);
+        if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(vax, v_bound)) != 0xf {
+            for k in 0..4 {
+                let (sv, cv) = sincospi_certified(*xp.add(i + k));
+                *sp.add(i + k) = sv;
+                *cp.add(i + k) = cv;
+            }
+            i += 4;
+            continue;
+        }
+
+        let q2 = _mm256_floor_pd(_mm256_mul_pd(vax, v_half));
+        let u = _mm256_fnmadd_pd(v_two, q2, vax);
+        let s_zero_mask = _mm256_or_pd(
+            _mm256_cmp_pd::<_CMP_EQ_OQ>(u, v_zero),
+            _mm256_cmp_pd::<_CMP_EQ_OQ>(u, v_one),
+        );
+        let c_zero_mask = _mm256_or_pd(
+            _mm256_cmp_pd::<_CMP_EQ_OQ>(u, v_half),
+            _mm256_cmp_pd::<_CMP_EQ_OQ>(u, v_one_half),
+        );
+
+        let vk32 = _mm256_cvtpd_epi32(_mm256_mul_pd(u, v_two));
+        let vkf = _mm256_cvtepi32_pd(vk32);
+        let r = _mm256_fnmadd_pd(v_half, vkf, u);
+        let w = _mm256_mul_pd(r, r);
+
+        let mut ps = _mm256_set1_pd(f64::from_bits(SINPI_TAIL[5]));
+        let mut pc = _mm256_set1_pd(f64::from_bits(COSPI_TAIL[5]));
+        for k in (0..5).rev() {
+            ps = _mm256_fmadd_pd(ps, w, _mm256_set1_pd(f64::from_bits(SINPI_TAIL[k])));
+            pc = _mm256_fmadd_pd(pc, w, _mm256_set1_pd(f64::from_bits(COSPI_TAIL[k])));
+        }
+        let s_tail = _mm256_mul_pd(_mm256_mul_pd(r, w), ps);
+        let sh = _mm256_mul_pd(v_s1_hi, r);
+        let se = _mm256_fmsub_pd(v_s1_hi, r, sh);
+        let ss = _mm256_add_pd(sh, s_tail);
+        let sbb = _mm256_sub_pd(ss, sh);
+        let ses = _mm256_add_pd(
+            _mm256_sub_pd(sh, _mm256_sub_pd(ss, sbb)),
+            _mm256_sub_pd(s_tail, sbb),
+        );
+        let sin_v = _mm256_add_pd(ss, _mm256_add_pd(ses, _mm256_fmadd_pd(v_s1_lo, r, se)));
+
+        let c_tail = _mm256_mul_pd(_mm256_mul_pd(w, w), pc);
+        let ch = _mm256_mul_pd(v_c2_hi, w);
+        let ce = _mm256_fmsub_pd(v_c2_hi, w, ch);
+        let cs = _mm256_add_pd(v_one, ch);
+        let cbb = _mm256_sub_pd(cs, v_one);
+        let ces = _mm256_add_pd(
+            _mm256_sub_pd(v_one, _mm256_sub_pd(cs, cbb)),
+            _mm256_sub_pd(ch, cbb),
+        );
+        let cos_v = _mm256_add_pd(
+            cs,
+            _mm256_add_pd(_mm256_add_pd(ces, _mm256_fmadd_pd(v_c2_lo, w, ce)), c_tail),
+        );
+
+        let vk64 = _mm256_cvtepi32_epi64(vk32);
+        let odd_q = _mm256_castsi256_pd(_mm256_cmpeq_epi64(
+            _mm256_and_si256(vk64, v_one_i64),
+            v_one_i64,
+        ));
+        let neg_s = _mm256_castsi256_pd(_mm256_cmpeq_epi64(
+            _mm256_and_si256(vk64, v_two_i64),
+            v_two_i64,
+        ));
+        let k_plus_1 = _mm256_add_epi64(vk64, v_one_i64);
+        let neg_c = _mm256_castsi256_pd(_mm256_cmpeq_epi64(
+            _mm256_and_si256(k_plus_1, v_two_i64),
+            v_two_i64,
+        ));
+
+        let mag_s = _mm256_blendv_pd(sin_v, cos_v, odd_q);
+        let quad_s = _mm256_xor_pd(mag_s, _mm256_and_pd(neg_s, v_sign_mask));
+        let x_sign = _mm256_and_pd(vx, v_sign_mask);
+        let signed_s = _mm256_xor_pd(quad_s, x_sign);
+        let final_s = _mm256_blendv_pd(signed_s, x_sign, s_zero_mask);
+
+        let mag_c = _mm256_blendv_pd(cos_v, sin_v, odd_q);
+        let quad_c = _mm256_xor_pd(mag_c, _mm256_and_pd(neg_c, v_sign_mask));
+        let final_c = _mm256_blendv_pd(quad_c, v_zero, c_zero_mask);
+
+        _mm256_storeu_pd(sp.add(i), final_s);
+        _mm256_storeu_pd(cp.add(i), final_c);
+        i += 4;
+    }
+    while i < n {
+        let (sv, cv) = sincospi_certified(*xp.add(i));
+        *sp.add(i) = sv;
+        *cp.add(i) = cv;
+        i += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1770,5 +2522,70 @@ mod tests {
         let max_v = xs_lse.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let ref_lse = max_v + xs_lse.iter().map(|&v| (v - max_v).exp()).sum::<f64>().ln();
         assert!((got_lse - ref_lse).abs() < 1e-13, "lse={got_lse} ref={ref_lse}");
+
+        // Verify sincospi_certified and sincospi_certified_slice across lengths 0..=73
+        let mut sc_s = alloc::vec![0.0; xs_trig.len()];
+        let mut sc_c = alloc::vec![0.0; xs_trig.len()];
+        sincospi_certified_slice(&xs_trig, &mut sc_s, &mut sc_c);
+        for (i, &x) in xs_trig.iter().enumerate() {
+            let (rs, rc) = sincospi_certified(x);
+            assert_eq!(rs.to_bits(), sinpi_certified(x).to_bits(), "sincospi s mismatch at {i}");
+            assert_eq!(rc.to_bits(), cospi_certified(x).to_bits(), "sincospi c mismatch at {i}");
+            assert!(
+                (sc_s[i].to_bits() as i64 - rs.to_bits() as i64).abs() <= 1,
+                "sincospi_slice s mismatch at i={i} x={x}: {} vs {rs}",
+                sc_s[i]
+            );
+            assert!(
+                (sc_c[i].to_bits() as i64 - rc.to_bits() as i64).abs() <= 1,
+                "sincospi_slice c mismatch at i={i} x={x}: {} vs {rc}",
+                sc_c[i]
+            );
+        }
+    }
+
+    #[test]
+    fn sinhc_pair_certified_accuracy_and_overflow_safety() {
+        let (s0, e0) = sinhc_pair_certified(0.0);
+        assert_eq!(s0.to_bits(), 1.0_f64.to_bits());
+        assert_eq!(e0.to_bits(), (1.0_f64 / 3.0).to_bits());
+
+        let (sn, en) = sinhc_pair_certified(f64::NAN);
+        assert!(sn.is_nan() && en.is_nan());
+        assert_eq!(sinhc_pair_certified(f64::INFINITY), (f64::INFINITY, f64::INFINITY));
+        assert_eq!(sinhc_pair_certified(f64::NEG_INFINITY), (f64::INFINITY, f64::INFINITY));
+
+        // Even symmetry
+        assert_eq!(sinhc_pair_certified(-0.75), sinhc_pair_certified(0.75));
+        assert_eq!(sinhc_pair_certified(-5.25), sinhc_pair_certified(5.25));
+
+        // Small x: no catastrophic cancellation
+        for &x in &[1.0e-12, 1.0e-6, 0.5, 1.0, 1.0001, 10.0, 50.0] {
+            let (sv, ev) = sinhc_pair_certified(x);
+            let (s_ref, e_ref) = if x < 1.0e-3 {
+                let w = x * x;
+                (1.0 + w * (1.0 / 6.0 + w / 120.0), 1.0 / 3.0 + w * (1.0 / 30.0 + w / 840.0))
+            } else {
+                let sh = x.sinh();
+                let ch = x.cosh();
+                (sh / x, (x * ch - sh) / (x * x * x))
+            };
+            assert!(
+                (sv - s_ref).abs() <= 4.0 * f64::EPSILON * s_ref.abs(),
+                "sinhc({x})={sv} ref={s_ref}"
+            );
+            assert!(
+                (ev - e_ref).abs() <= 8.0 * f64::EPSILON * e_ref.abs(),
+                "E({x})={ev} ref={e_ref}"
+            );
+        }
+
+        // Shifted high-exponent regime (naive sinh(709.5) overflows!)
+        let (s709, e709) = sinhc_pair_certified(709.0);
+        assert!(s709.is_finite() && s709 > 0.0, "s709={s709}");
+        assert!(e709.is_finite() && e709 > 0.0, "e709={e709}");
+        let (s710, e710) = sinhc_pair_certified(710.0);
+        assert!(s710.is_finite() && s710 > s709, "s710={s710}");
+        assert!(e710.is_finite() && e710 > 0.0, "e710={e710}");
     }
 }

@@ -44,9 +44,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::eft::{Sum2, two_prod, two_sum};
-#[cfg(not(feature = "std"))]
-use crate::eft::two_prod_fma;
+use crate::eft::{Sum2, two_prod, two_prod_fma, two_sum};
 use crate::elem::{atan_certified, exp_certified, expm1_certified, ln_certified, ln1p_certified};
 use crate::repro::ReproAcc;
 
@@ -957,6 +955,73 @@ pub fn comp_horner(coeffs: &[f64], x: f64) -> f64 {
     s + e
 }
 
+/// Compensated Clenshaw evaluation of a Chebyshev series
+/// `sum_{k=0}^{n-1} coeffs[k] * T_k(x)` (Jiang, Graillat, Barrio, Yang 2013).
+///
+/// Returns `(value, forward_error_bound)` where `value` achieves ~106-bit
+/// effective intermediate precision via [`two_prod_fma`] and [`two_sum`], and
+/// `forward_error_bound` is a non-negative conservative forward error bound.
+/// Returns `(0.0, 0.0)` for an empty coefficient slice.
+#[must_use]
+pub fn comp_clenshaw(coeffs: &[f64], x: f64) -> (f64, f64) {
+    if coeffs.is_empty() {
+        return (0.0, 0.0);
+    }
+    if coeffs.len() == 1 {
+        let v = coeffs[0];
+        return if v.is_finite() {
+            (v, 0.0)
+        } else {
+            (v, f64::NAN)
+        };
+    }
+    if !x.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+
+    let two_x = 2.0 * x;
+    let mut b1 = 0.0_f64;
+    let mut db1 = 0.0_f64;
+    let mut b2 = 0.0_f64;
+    let mut db2 = 0.0_f64;
+    let mut l1 = f64::from_bits(coeffs[0].to_bits() & 0x7fff_ffff_ffff_ffff);
+    let mut max_b = 0.0_f64;
+
+    for &ck in coeffs[1..].iter().rev() {
+        let ack = f64::from_bits(ck.to_bits() & 0x7fff_ffff_ffff_ffff);
+        l1 += ack;
+        let (p, ep) = two_prod_fma(two_x, b1);
+        let (s1, es1) = two_sum(p, -b2);
+        let (s2, es2) = two_sum(s1, ck);
+        let db_new = two_x * db1 - db2 + ((ep + es1) + es2);
+        b2 = b1;
+        db2 = db1;
+        b1 = s2;
+        db1 = db_new;
+        let ab1 = f64::from_bits(b1.to_bits() & 0x7fff_ffff_ffff_ffff);
+        if ab1 > max_b {
+            max_b = ab1;
+        }
+    }
+
+    let (px, epx) = two_prod_fma(x, b1);
+    let (s1, es1) = two_sum(px, -b2);
+    let (s2, es2) = two_sum(s1, coeffs[0]);
+    let db0 = x * db1 - db2 + ((epx + es1) + es2);
+    let value = s2 + db0;
+    if !value.is_finite() {
+        return (value, f64::NAN);
+    }
+
+    let aval = f64::from_bits(value.to_bits() & 0x7fff_ffff_ffff_ffff);
+    let adb0 = f64::from_bits(db0.to_bits() & 0x7fff_ffff_ffff_ffff);
+    let scale = l1.max(max_b).max(aval);
+    let u = 0.5 * f64::EPSILON;
+    let n_ops = coeffs.len() as f64 * 3.0 + 2.0;
+    let bound = u * aval + n_ops * (u * u) * scale + 2.0 * u * adb0;
+    (value, bound)
+}
+
 // ============================================================================
 // 11. Baudin & Smith (2012, arXiv:1210.4539): Robust Complex Division
 // ============================================================================
@@ -1304,6 +1369,39 @@ mod tests {
             ((got - true_val) / true_val).abs() < 1e-12,
             "comp_horner={got:e}, true={true_val:e}"
         );
+    }
+
+    #[test]
+    fn comp_clenshaw_recovers_cancelling_chebyshev_series() {
+        assert_eq!(comp_clenshaw(&[], 0.5), (0.0, 0.0));
+        assert_eq!(comp_clenshaw(&[3.5], 0.5), (3.5, 0.0));
+        // Exact evaluation of 1 + 2*T_1(0.25) = 1.5
+        let (v0, b0) = comp_clenshaw(&[1.0, 2.0], 0.25);
+        assert!((v0 - 1.5).abs() <= 1e-15 && b0 > 0.0 && b0 < 1e-14);
+        // Ill-conditioned cancelling Chebyshev series at x = 0.5 where T_k(0.5) is periodic:
+        // [1, 0.5, -0.5, -1, -0.5, 0.5]
+        let t_half = |k: usize| match k % 6 {
+            0 => 1.0,
+            1 => 0.5,
+            2 => -0.5,
+            3 => -1.0,
+            4 => -0.5,
+            _ => 0.5,
+        };
+        let mut coeffs = [0.0_f64; 16];
+        for (k, coeff) in coeffs.iter_mut().enumerate() {
+            let mut term = if k % 2 == 0 { 1.0e16 } else { -1.0e16 };
+            if k == 0 {
+                term += 4096.0;
+            }
+            *coeff = term / t_half(k);
+        }
+        let (val, bnd) = comp_clenshaw(&coeffs, 0.5);
+        assert!(
+            (val - 4096.0).abs() <= 1e-6,
+            "comp_clenshaw={val:e}, bound={bnd:e}"
+        );
+        assert!(bnd.is_finite() && bnd >= 0.0);
     }
 
     #[test]

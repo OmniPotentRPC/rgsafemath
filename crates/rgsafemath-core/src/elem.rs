@@ -867,9 +867,111 @@ pub fn exp_certified_slice(xs: &[f64], out: &mut [f64]) {
             unsafe { exp_certified_slice_avx512(xs, out) };
             return;
         }
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && xs.len() >= 4
+        {
+            // Safety: runtime check confirmed AVX2 + FMA.
+            unsafe { exp_certified_slice_avx2(xs, out) };
+            return;
+        }
     }
     for (dst, &x) in out.iter_mut().zip(xs.iter()) {
         *dst = exp_certified(x);
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn exp_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
+    use core::arch::x86_64::*;
+
+    let v_lo_bound = _mm256_set1_pd(-706.0);
+    let v_hi_bound = _mm256_set1_pd(709.0);
+    let v_inv_ln2_32 = _mm256_set1_pd(INV_LN2_32);
+    let v_ln2_hi = _mm256_set1_pd(LN2_32_HI);
+    let v_ln2_lo = _mm256_set1_pd(LN2_32_LO);
+    let v_ln2_lo2 = _mm256_set1_pd(LN2_32_LO2);
+    let v_c2 = _mm256_set1_pd(f64::from_bits(EXP_POLY6[0]));
+    let v_c3 = _mm256_set1_pd(f64::from_bits(EXP_POLY6[1]));
+    let v_c4 = _mm256_set1_pd(f64::from_bits(EXP_POLY6[2]));
+    let v_c5 = _mm256_set1_pd(f64::from_bits(EXP_POLY6[3]));
+    let v_c6 = _mm256_set1_pd(f64::from_bits(EXP_POLY6[4]));
+    let v_31_32 = _mm_set1_epi32(31);
+    let v_bias = _mm256_set1_epi64x(1023);
+    let v_zero = _mm256_setzero_pd();
+
+    let hi_ptr = EXP2_TABLE_HI.as_ptr() as *const f64;
+    let lo_ptr = EXP2_TABLE_LO.as_ptr() as *const f64;
+
+    let n = xs.len();
+    let xp = xs.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut i = 0usize;
+
+    while i + 4 <= n {
+        let vx = _mm256_loadu_pd(xp.add(i));
+        let ge_lo = _mm256_cmp_pd::<_CMP_GE_OQ>(vx, v_lo_bound);
+        let le_hi = _mm256_cmp_pd::<_CMP_LE_OQ>(vx, v_hi_bound);
+        if _mm256_movemask_pd(_mm256_and_pd(ge_lo, le_hi)) != 0xf {
+            for k in 0..4 {
+                *op.add(i + k) = exp_certified(*xp.add(i + k));
+            }
+            i += 4;
+            continue;
+        }
+
+        // Round-to-nearest-even integer k (|k| <= 32732 fits in i32).
+        let vk32 = _mm256_cvtpd_epi32(_mm256_mul_pd(vx, v_inv_ln2_32));
+        let vkf = _mm256_cvtepi32_pd(vk32);
+
+        // Cody-Waite triple-double reduction: r + dr = x - k * (ln2/32).
+        let r_hi = _mm256_fnmadd_pd(vkf, v_ln2_hi, vx);
+        let p_lo = _mm256_mul_pd(vkf, v_ln2_lo);
+        let p_lo_err = _mm256_fmsub_pd(vkf, v_ln2_lo, p_lo);
+        let r = _mm256_sub_pd(r_hi, p_lo);
+        let bb = _mm256_sub_pd(r, r_hi);
+        let dr1 = _mm256_add_pd(
+            _mm256_sub_pd(r_hi, _mm256_sub_pd(r, bb)),
+            _mm256_sub_pd(_mm256_sub_pd(v_zero, p_lo), bb),
+        );
+        let dr = _mm256_sub_pd(dr1, _mm256_fmadd_pd(vkf, v_ln2_lo2, p_lo_err));
+
+        // Gather 2^{j/32} = th + tl from L1-resident 32-entry table.
+        let vj32 = _mm_and_si128(vk32, v_31_32);
+        let vm32 = _mm_srai_epi32::<5>(vk32);
+        let vth = _mm256_i32gather_pd::<8>(hi_ptr, vj32);
+        let vtl = _mm256_i32gather_pd::<8>(lo_ptr, vj32);
+
+        // Degree-6 Sollya Horner polynomial.
+        let mut q = _mm256_fmadd_pd(v_c6, r, v_c5);
+        q = _mm256_fmadd_pd(q, r, v_c4);
+        q = _mm256_fmadd_pd(q, r, v_c3);
+        q = _mm256_fmadd_pd(q, r, v_c2);
+        let poly_hi = _mm256_fmadd_pd(_mm256_mul_pd(r, r), q, dr);
+
+        // TwoProd(th, r) + FastTwoSum(th, pr_hi)
+        let pr_hi = _mm256_mul_pd(vth, r);
+        let pr_lo = _mm256_fmsub_pd(vth, r, pr_hi);
+        let s_hi = _mm256_add_pd(vth, pr_hi);
+        let s_lo = _mm256_sub_pd(pr_hi, _mm256_sub_pd(s_hi, vth));
+        let delta = _mm256_add_pd(
+            _mm256_add_pd(s_lo, pr_lo),
+            _mm256_add_pd(vtl, _mm256_fmadd_pd(vth, poly_hi, _mm256_mul_pd(vtl, r))),
+        );
+        let mant = _mm256_add_pd(s_hi, delta);
+
+        // Exact power-of-two normal scaling: 2^m via (m + 1023) << 52.
+        let vm64 = _mm256_cvtepi32_epi64(vm32);
+        let vscale = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(vm64, v_bias)));
+        _mm256_storeu_pd(op.add(i), _mm256_mul_pd(mant, vscale));
+        i += 4;
+    }
+
+    while i < n {
+        *op.add(i) = exp_certified(*xp.add(i));
+        i += 1;
     }
 }
 
@@ -1375,5 +1477,45 @@ mod tests {
                 f64::from_bits(0x016b_eebf_9af4_e93b)
             ) <= 1
         );
+    }
+
+    #[test]
+    fn exp_certified_slice_matches_scalar_all_lengths() {
+        let base = [
+            -746.0,
+            -708.5,
+            -10.25,
+            -1.0,
+            -1.0e-12,
+            0.0,
+            1.0e-12,
+            0.5,
+            1.0,
+            core::f64::consts::PI,
+            38.11,
+            708.0,
+            709.5,
+            710.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for len in 0..=base.len() {
+            let mut out = alloc::vec![0.0_f64; len];
+            exp_certified_slice(&base[..len], &mut out);
+            for (i, (&x, &y)) in base[..len].iter().zip(out.iter()).enumerate() {
+                let ref_y = exp_certified(x);
+                if ref_y.is_nan() {
+                    assert!(y.is_nan(), "expected NaN at len={len} i={i}");
+                } else if ref_y.is_infinite() {
+                    assert_eq!(y, ref_y, "inf mismatch at len={len} i={i}");
+                } else {
+                    assert!(
+                        ulp_distance(y, ref_y) <= 1,
+                        "exp_certified_slice mismatch at len={len} i={i} x={x}: {y} vs {ref_y}"
+                    );
+                }
+            }
+        }
     }
 }

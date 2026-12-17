@@ -49,12 +49,20 @@ int main() {
 
 * Fortran 2008 example
 
+The Fortran module exposes v0.5.1 parity across EFT reductions, batched SIMD
+elementary/special slices (=exp_certified_slice=, =sincospi_certified_slice=, =sinhc_pair_certified=), reproducible sums (=repro_sum=, =repro_dot=), and Kahan/SIAM
+primitives (=blue_norm2=, =safe_givens=, =comp_horner=, =comp_clenshaw=).
+When embedding =rgsafemath= as a Meson subproject, pass
+=-Dwith_par=false= and depend on =rgsafemath_dep= and =rgsafemath_f90_dep=.
+
 #+BEGIN_SRC fortran
 program demo
   use rgsafemath
   implicit none
   real(wp) :: xs(4) = [1.0e16_wp, 1.0_wp, -1.0e16_wp, 2.0_wp]
+  real(wp) :: ang(2) = [0.25_wp, 0.5_wp], s(2), c(2)
   if (.not. verify_no_fp_contraction()) error stop "FP contract broken"
-  print *, "sum2 =", sum2(xs)
+  call sincospi_certified_slice(ang, s, c)
+  print *, "sum2 =", sum2(xs), "sinpi(0.5) =", s(2)
 end program demo
 #+END_SRC

@@ -2,7 +2,7 @@
 
 All notable changes to `rgsafemath` will be documented in this file.
 
-## [0.5.1] - 2026-12-16
+## [0.5.1] - 2026-12-17
 
 ### Added
 - **Zero-FP64-loop `Q16.112` fixed-point Barrett39 CRT engine (`integrations/gpu_ozaki/`):**
@@ -17,6 +17,16 @@ All notable changes to `rgsafemath` will be documented in this file.
   - 256-bit MPFR-verified `solve_quadratic_real`, `kahan_triangle_area`, `angle_rad`, `acute_angle_rad`, `subspace_angles_rad`, `welford_stats`/`chan_merge`, `comp_horner`, `log1mexp`, `log_sinh_positive`, `blue_norm2`, `ruiz_equilibrate`, `robust_complex_div`, `safe_givens`, and `mgs2_reorthogonalize`.
 - **Brand identity, redesigned documentation, and live Antics public share dashboard:**
   - Added vector brand marks (`branding/logo/`), OpenGraph preview card (`og-card.png`), dedicated `explanation/ozaki_and_hardware.org` FAQ & hardware-instruction matrix, redesigned Shibuya landing page & `custom.css`, and live Antics registration + public share token in `meerkat.toml`.
+- **Allocation-free `ozaki2_dot`, packed `ozaki2_gemm_into`, and small-window `repro_sum`:**
+  - Added compile-time `CRT_PREFIX` tables, heap-free `ozaki2_dot` and `ozaki2_gemm_into`, exact `i128` chunk accumulation with ties-to-even `round_to_i64_finite`, and packed AVX2 4x8 modular microkernels; fixed `col_scale` symmetry (`col_max` seeded at `0.0`) and clamped `pow2_ceil_scale` at biased exponent `SIGMA = 53` (`2^-970`) for subnormal safety.
+  - Added O(1) 3-limb bit extraction in `ReproAcc::finalize` and a 9-limb stack fast path (`repro_sum_small_window`) for small slices (`2..=32` elements).
+- **AVX2+FMA 4-wide SIMD slices, `sincospi`, Sollya `sinhc_pair`, and `comp_clenshaw`:**
+  - Added runtime-dispatched AVX2+FMA 4-wide SIMD kernels alongside AVX-512F 8-wide paths in `exp_certified_slice`, `sinpi_certified_slice`, `cospi_certified_slice`, `erfcx_certified_slice`, `phi1_certified_slice`, and `phi2_certified_slice`.
+  - Added fused `sincospi_certified` / `sincospi_certified_slice`, Sollya 8.0 certified `sinhc_pair_certified` (`sinh(x)/x` and `(x*cosh(x) - sinh(x))/x^3`, overflow-safe for `|x| > 700`), and compensated Chebyshev `comp_clenshaw` with forward error bound across Rust, C11 ABI (`rgsafemath_sincospi`, `rgsafemath_sincospi_slice`, `rgsafemath_sinhc_pair`, `rgsafemath_comp_clenshaw`), and Fortran 2008.
+- **Fortran 2008 v0.5.1 parity and Meson subproject embedding:**
+  - Exposed the full v0.5.1 slice, special, reproducible, and Kahan/SIAM API in `fortran/src/rgsafemath_ffi.f90` and `fortran/src/rgsafemath.f90` (`exp_certified_slice`, `sinpi_certified_slice`, `cospi_certified_slice`, `sincospi_certified`, `sincospi_certified_slice`, `phi1_certified_slice`, `phi2_certified_slice`, `erfcx_certified_slice`, `sinhc_pair_certified`, `comp_horner`, `comp_clenshaw`, `blue_norm2`, `safe_givens`, `repro_sum`, `repro_dot`, `fast_acc_sum`, `fab_sum`, `solve_quadratic_real`, `log1mexp`, `log_sinh_positive`, `ln1p_certified`, `log_sum_exp_certified`).
+  - Aligned C ABI version macros (`include/rgsafemath_version.h`, `rgsafemath_abi_version()`), Meson project version, and `fortran/fpm.toml` to `0.5.1`; exported PIC `rgsafemath_f90_dep` via `meson.override_dependency('rgsafemath_f90', ...)`; added `-Dwith_par=false` (`--no-default-features`) and `--offline` / `CARGO_NET_OFFLINE` support; guarded `include/rgsafemath.hpp` FP-contraction pragmas/attributes for clean GCC and Clang `-Werror` builds.
+  - Harmonized repository standards (`.editorconfig`, `SECURITY.md`, `cog.toml`, `rustfmt.toml`, `deny.toml`, workflow `permissions: contents: read`).
 
 ## [0.5.0] - 2026-12-15
 

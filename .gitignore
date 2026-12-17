@@ -16,4 +16,7 @@
 *.mod
 *.smod
 .DS_Store
+.mypy_cache/
+.pytest_cache/
+.venv/
 crates/rgsafemath-python/Cargo.lock

@@ -1,5 +1,7 @@
 name = "rgsafemath"
+# [[[cog import rgsafemath_version as v; cog.outl(f'version = "{v.VERSION}"')]]]
 version = "0.5.3"
+# [[[end]]]
 license = "MIT"
 author = "Rohit Goswami"
 maintainer = "rgoswami@ieee.org"

@@ -1,6 +1,8 @@
 [workspace]
 name = "rgsafemath"
-version = "0.1.0"
+# [[[cog import rgsafemath_version as v; cog.outl(f'version = "{v.VERSION}"')]]]
+version = "0.5.3"
+# [[[end]]]
 description = "Certified compensated floating-point, Ozaki-II GEMM, and Sollya elementary kernels"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 channels = ["conda-forge"]
@@ -36,7 +38,9 @@ lint = "cargo clippy --workspace --all-targets -- -D warnings"
 bench = "cargo bench -p rgsafemath-core --bench safemath_bench"
 build-python = "maturin develop --release"
 test-python = { cmd = "pytest tests/python", depends-on = ["build-python"] }
-snapper-check = { cmd = "bash -lc 'set -euo pipefail; S=$(command -v snapper || command -v snapper-fmt); mapfile -t f < <(find docs/orgmode -type f -name \"*.org\" | sort); \"$S\" --check --config .snapper.toml --format org \"${f[@]}\"'", description = "Semantic line-break check on docs/orgmode" }
-snapper-fix = { cmd = "bash -lc 'set -euo pipefail; S=$(command -v snapper || command -v snapper-fmt); mapfile -t f < <(find docs/orgmode -type f -name \"*.org\" | sort); \"$S\" --in-place --config .snapper.toml --format org \"${f[@]}\"'", description = "Apply semantic line breaks to docs/orgmode" }
+snapper-check = { cmd = "bash -lc 'set -euo pipefail; S=$(command -v snapper || command -v snapper-fmt); mapfile -t f < <(find docs/orgmode -type f -name \"*.org\" | sort); \"$S\" --check --config .snapperrc.toml --format org \"${f[@]}\"'", description = "Semantic line-break check on docs/orgmode" }
+snapper-fix = { cmd = "bash -lc 'set -euo pipefail; S=$(command -v snapper || command -v snapper-fmt); mapfile -t f < <(find docs/orgmode -type f -name \"*.org\" | sort); \"$S\" --in-place --config .snapperrc.toml --format org \"${f[@]}\"'", description = "Apply semantic line breaks to docs/orgmode" }
 docs-export = "emacs --batch -l docs/export.el"
 docs = { cmd = "sphinx-build -b html -c docs docs/source docs/_build/html", depends-on = ["docs-export"] }
+version-check = "bash scripts/set-version.sh --check"
+fmt-check = "cargo fmt --all -- --check"

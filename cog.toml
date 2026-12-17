@@ -2,7 +2,7 @@
 # Commit types follow CHANGELOG.md (Keep a Changelog sections are maintained
 # alongside cog bumps).
 
-from_latest_tag = false
+from_latest_tag = true
 ignore_merge_commits = true
 ignore_fixup_commits = true
 disable_changelog = true
@@ -13,10 +13,11 @@ tag_prefix = "v"
 
 pre_bump_hooks = [
     "bash scripts/set-version.sh {{version}}",
-    "cargo generate-lockfile",
 ]
 
-post_bump_hooks = []
+post_bump_hooks = [
+    "bash scripts/set-version.sh --check",
+]
 
 [git_hooks]
 

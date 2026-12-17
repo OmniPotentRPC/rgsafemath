@@ -8,7 +8,7 @@ repo = "OmniPotentRPC/rgsafemath"
 citations_file = "citations.toml"
 
 [registries]
-crates = ["rgsafemath-core"]
+crates = ["rgsafemath-core", "rgsafemath-capi"]
 pypi = ["rgsafemath"]
 
 [antics]

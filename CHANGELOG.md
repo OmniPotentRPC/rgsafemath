@@ -2,6 +2,12 @@
 
 All notable changes to `rgsafemath` will be documented in this file.
 
+## [0.5.4] - 2026-12-17
+
+### Fixed
+- **Lockstep `Cargo.lock` synchronization:**
+  - Updated `scripts/set-version.sh` to refresh `Cargo.lock` automatically alongside `Cargo.toml`, keeping `Cargo.lock` workspace package versions identical to the tagged release for offline Meson/Cargo vendored tarball builds.
+
 ## [0.5.3] - 2026-12-17
 
 ### Fixed

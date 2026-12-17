@@ -130,3 +130,7 @@ if not updated:
 else:
     print(f"Updated version to {version} in: {', '.join(updated)}")
 PY
+
+if [ -f Cargo.lock ] && command -v cargo >/dev/null 2>&1; then
+  cargo generate-lockfile --offline >/dev/null 2>&1 || cargo generate-lockfile
+fi

@@ -76,15 +76,6 @@ struct CrtPrefix {
     weights: [(i128, u64); 6],
 }
 
-const PRIMES_21_I64: [i64; 6] = [
-    PRIMES_21[0] as i64,
-    PRIMES_21[1] as i64,
-    PRIMES_21[2] as i64,
-    PRIMES_21[3] as i64,
-    PRIMES_21[4] as i64,
-    PRIMES_21[5] as i64,
-];
-
 const fn mod_inv_i128_const(a: i128, m: i128) -> i128 {
     let mut t = 0i128;
     let mut new_t = 1i128;
@@ -169,58 +160,6 @@ fn crt_signed(rem_acc: &[u64; 6], n_primes: usize) -> i128 {
     if acc > half_prod { acc - mod_prod } else { acc }
 }
 
-#[inline(always)]
-fn accumulate_prime<const P: i64>(ai: i64, bi: i64, slot: &mut u64) {
-    let ar = ai % P;
-    let br = bi % P;
-    let a = (if ar < 0 { ar + P } else { ar }) as u64;
-    let b = (if br < 0 { br + P } else { br }) as u64;
-    *slot += a * b;
-}
-
-/// Modular products `sum (x_i mod p_r) * (y_i mod p_r)` for the first `N` primes.
-/// `N` is a const so each `% P` is a compile-time divisor.
-#[inline(always)]
-fn chunk_residues<const N: usize>(xs: &[f64], ys: &[f64], inv_x: f64, inv_y: f64) -> [u64; 6] {
-    let mut rem = [0u64; 6];
-    for (&xv, &yv) in xs.iter().zip(ys) {
-        let ai = round_to_i64(xv * inv_x);
-        let bi = round_to_i64(yv * inv_y);
-        if N > 0 {
-            accumulate_prime::<{ PRIMES_21_I64[0] }>(ai, bi, &mut rem[0]);
-        }
-        if N > 1 {
-            accumulate_prime::<{ PRIMES_21_I64[1] }>(ai, bi, &mut rem[1]);
-        }
-        if N > 2 {
-            accumulate_prime::<{ PRIMES_21_I64[2] }>(ai, bi, &mut rem[2]);
-        }
-        if N > 3 {
-            accumulate_prime::<{ PRIMES_21_I64[3] }>(ai, bi, &mut rem[3]);
-        }
-        if N > 4 {
-            accumulate_prime::<{ PRIMES_21_I64[4] }>(ai, bi, &mut rem[4]);
-        }
-        if N > 5 {
-            accumulate_prime::<{ PRIMES_21_I64[5] }>(ai, bi, &mut rem[5]);
-        }
-    }
-    rem
-}
-
-#[inline]
-fn chunk_residues_n(xs: &[f64], ys: &[f64], inv_x: f64, inv_y: f64, n_primes: usize) -> [u64; 6] {
-    debug_assert!((1..=6).contains(&n_primes));
-    match n_primes {
-        1 => chunk_residues::<1>(xs, ys, inv_x, inv_y),
-        2 => chunk_residues::<2>(xs, ys, inv_x, inv_y),
-        3 => chunk_residues::<3>(xs, ys, inv_x, inv_y),
-        4 => chunk_residues::<4>(xs, ys, inv_x, inv_y),
-        5 => chunk_residues::<5>(xs, ys, inv_x, inv_y),
-        _ => chunk_residues::<6>(xs, ys, inv_x, inv_y),
-    }
-}
-
 /// Modulus count [`ozaki2_gemm`] reports for an inner dimension `k`, including
 /// the non-finite path (the chunk loop still records how many primes it would use).
 #[inline]
@@ -254,23 +193,70 @@ fn cover_primes_21(bits: u32) -> &'static [u64] {
     }
 }
 
-#[inline]
-fn round_to_i64(x: f64) -> i64 {
-    if !x.is_finite() {
-        return 0;
-    }
+/// Nearest integer (ties-to-even) for a finite `binary64` with `|x| <= 2^53`.
+///
+/// Uses a single hardware rounding instruction (`roundsd`/`frintn`) under `std`
+/// instead of libm `round()`, and exact IEEE-754 binade rounding under `no_std`.
+/// Both [`ozaki2_dot`] and [`ozaki2_gemm`] call this helper so `1 x k x 1`
+/// remains bit-for-bit identical across both entry points.
+#[inline(always)]
+fn round_to_i64_finite(x: f64) -> i64 {
     #[cfg(feature = "std")]
     {
-        x.round() as i64
+        x.round_ties_even() as i64
     }
     #[cfg(not(feature = "std"))]
     {
-        if x >= 0.0 {
-            (x + 0.5) as i64
+        const TWO52: f64 = 4_503_599_627_370_496.0; // 2^52
+        if x.abs() >= TWO52 {
+            x as i64
+        } else if x >= 0.0 {
+            ((x + TWO52) - TWO52) as i64
         } else {
-            (x - 0.5) as i64
+            ((x - TWO52) + TWO52) as i64
         }
     }
+}
+
+/// Exact integer inner product for one Ozaki-II chunk (`ck <= MAX_CRT_CHUNK`).
+///
+/// Since `|ai|, |bi| <= 2^53` and `ck <= 2^15`, the exact sum satisfies
+/// `|sum ai * bi| <= 2^121 << 2^127 = i128::MAX < M / 2`. Direct 4-way unrolled
+/// `i128` accumulation yields the exact same integer as 6-prime CRT lifting in
+/// [`ozaki2_gemm`] for shape `1 x k x 1`, without per-element modular reductions.
+#[inline]
+fn chunk_dot_i128(xs: &[f64], ys: &[f64], inv_x: f64, inv_y: f64) -> i128 {
+    debug_assert_eq!(xs.len(), ys.len());
+    debug_assert!(xs.len() <= MAX_CRT_CHUNK);
+    let n = xs.len();
+    let mut s0: i128 = 0;
+    let mut s1: i128 = 0;
+    let mut s2: i128 = 0;
+    let mut s3: i128 = 0;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let a0 = round_to_i64_finite(xs[i] * inv_x) as i128;
+        let b0 = round_to_i64_finite(ys[i] * inv_y) as i128;
+        let a1 = round_to_i64_finite(xs[i + 1] * inv_x) as i128;
+        let b1 = round_to_i64_finite(ys[i + 1] * inv_y) as i128;
+        let a2 = round_to_i64_finite(xs[i + 2] * inv_x) as i128;
+        let b2 = round_to_i64_finite(ys[i + 2] * inv_y) as i128;
+        let a3 = round_to_i64_finite(xs[i + 3] * inv_x) as i128;
+        let b3 = round_to_i64_finite(ys[i + 3] * inv_y) as i128;
+        s0 += a0 * b0;
+        s1 += a1 * b1;
+        s2 += a2 * b2;
+        s3 += a3 * b3;
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < n {
+        let ai = round_to_i64_finite(xs[i] * inv_x) as i128;
+        let bi = round_to_i64_finite(ys[i] * inv_y) as i128;
+        sum += ai * bi;
+        i += 1;
+    }
+    sum
 }
 
 #[inline]
@@ -324,37 +310,46 @@ fn pow2_ceil_scale(x: f64) -> f64 {
     f64::from_bits((target_exp as u64) << 52)
 }
 
-/// SOTA Ozaki Scheme II general binary64 matrix product `C = A * B`.
+/// SOTA Ozaki Scheme II general binary64 matrix product `C = A * B`, writing
+/// directly into caller-provided output slices.
 ///
-/// `a` is row-major `m x k`, `b` is row-major `k x n`.
-/// Uses flat contiguous transposed panels and a 4×4 register-tiled `u64 * u64 -> u128`
-/// modular accumulation kernel with zero inner-loop divisions/modulos.
-pub fn ozaki2_gemm(
+/// `a` is row-major `m x k`, `b` is row-major `k x n`, and `out_val` is
+/// row-major `m x n`. When `mode` is [`OzakiMode::Certified`] and `out_bound`
+/// is `Some(buf)`, writes entrywise outward-rounded absolute error bounds into
+/// `buf`. Returns the maximum number of covering prime moduli used per chunk.
+#[allow(clippy::too_many_arguments)]
+pub fn ozaki2_gemm_into(
     a: &[f64],
     b: &[f64],
     m: usize,
     k: usize,
     n: usize,
     mode: OzakiMode,
-) -> OzakiGemm {
-    assert_eq!(a.len(), m * k, "ozaki2_gemm: a.len() != m * k");
-    assert_eq!(b.len(), k * n, "ozaki2_gemm: b.len() != k * n");
+    out_val: &mut [f64],
+    mut out_bound: Option<&mut [f64]>,
+) -> usize {
+    assert_eq!(a.len(), m * k, "ozaki2_gemm_into: a.len() != m * k");
+    assert_eq!(b.len(), k * n, "ozaki2_gemm_into: b.len() != k * n");
+    assert_eq!(out_val.len(), m * n, "ozaki2_gemm_into: out_val.len() != m * n");
+    if let Some(ref ob) = out_bound {
+        assert_eq!(ob.len(), m * n, "ozaki2_gemm_into: out_bound.len() != m * n");
+    }
 
     if m == 0 || n == 0 || k == 0 {
-        return OzakiGemm {
-            value: vec![0.0; m * n],
-            abs_bound: matches!(mode, OzakiMode::Certified).then(|| vec![0.0; m * n]),
-            m,
-            n,
-            moduli: 0,
-            sigma: SIGMA,
-        };
+        out_val.fill(0.0);
+        if matches!(mode, OzakiMode::Certified)
+            && let Some(ref mut ob) = out_bound
+        {
+            ob.fill(0.0);
+        }
+        return 0;
     }
 
     let mut row_scale = vec![1.0_f64; m];
     let mut col_max = vec![0.0_f64; n];
     let mut row_nonfinite = vec![false; m];
     let mut col_nonfinite = vec![false; n];
+    let mut any_nonfinite = false;
 
     for i in 0..m {
         let mut s = 0.0_f64;
@@ -362,6 +357,7 @@ pub fn ozaki2_gemm(
         for &v in arow {
             if !v.is_finite() {
                 row_nonfinite[i] = true;
+                any_nonfinite = true;
             } else {
                 s = s.max(v.abs());
             }
@@ -376,6 +372,7 @@ pub fn ozaki2_gemm(
             let v = brow[j];
             if !v.is_finite() {
                 col_nonfinite[j] = true;
+                any_nonfinite = true;
             } else {
                 col_max[j] = col_max[j].max(v.abs());
             }
@@ -391,14 +388,31 @@ pub fn ozaki2_gemm(
     }
 
     let scale = (1u128 << SIGMA) as f64;
-    let mut value = vec![0.0_f64; m * n];
-    let mut comp = vec![0.0_f64; m * n];
-    let mut bound = matches!(mode, OzakiMode::Certified).then(|| vec![0.0_f64; m * n]);
-    let mut total_moduli = 0usize;
     let num_chunks = k.div_ceil(MAX_CRT_CHUNK);
+    let certified = matches!(mode, OzakiMode::Certified);
+    let mut comp = if num_chunks > 1 {
+        out_val.fill(0.0);
+        if certified
+            && let Some(ref mut ob) = out_bound
+        {
+            ob.fill(0.0);
+        }
+        vec![0.0_f64; m * n]
+    } else {
+        Vec::new()
+    };
+    let mut total_moduli = 0usize;
 
     let u = unit_roundoff();
     let per_term = ((2.0 * u).next_up() + (u * u).next_up()).next_up();
+
+    let n_pad = (n + 15) & !15;
+    let mut inv_col = vec![0.0_f64; n];
+    for j in 0..n {
+        if !col_nonfinite[j] {
+            inv_col[j] = scale / col_scale[j];
+        }
+    }
 
     for chunk_start in (0..k).step_by(MAX_CRT_CHUNK) {
         let chunk_end = (chunk_start + MAX_CRT_CHUNK).min(k);
@@ -406,9 +420,7 @@ pub fn ozaki2_gemm(
 
         // Flat scaled integer buffers:
         // - a_int is m x ck (row-major i64; |entry| <= 2^53 << i64::MAX)
-        // - b_int is ck x n_pad (row-major i64, padded to multiple of 16 columns
-        //   for contiguous unmasked AVX-512F / AVX2 loads!)
-        let n_pad = (n + 15) & !15;
+        // - b_int is ck x n_pad (row-major i64, padded to multiple of 16 columns)
         let mut a_int = vec![0i64; m * ck];
         let mut b_int = vec![0i64; ck * n_pad];
 
@@ -420,20 +432,18 @@ pub fn ozaki2_gemm(
             let arow = &a[i * k + chunk_start..i * k + chunk_end];
             let dst = &mut a_int[i * ck..(i + 1) * ck];
             for (dt, &v) in arow.iter().enumerate() {
-                dst[dt] = round_to_i64(v * inv_s);
-            }
-        }
-        let mut inv_col = vec![0.0_f64; n];
-        for j in 0..n {
-            if !col_nonfinite[j] {
-                inv_col[j] = scale / col_scale[j];
+                dst[dt] = round_to_i64_finite(v * inv_s);
             }
         }
         for (dt, t) in (chunk_start..chunk_end).enumerate() {
             let brow = &b[t * n..(t + 1) * n];
             let dst = &mut b_int[dt * n_pad..dt * n_pad + n];
             for j in 0..n {
-                dst[j] = round_to_i64(brow[j] * inv_col[j]);
+                dst[j] = if col_nonfinite[j] {
+                    0
+                } else {
+                    round_to_i64_finite(brow[j] * inv_col[j])
+                };
             }
         }
 
@@ -446,19 +456,31 @@ pub fn ozaki2_gemm(
         let mut residues = vec![0u32; n_primes * m * n];
         let mut left_mod = vec![0u32; m * ck];
         let mut right_mod = vec![0u32; ck * n_pad];
+        let mut b_pack = vec![0u32; ck * n_pad];
 
         for (r, &p) in primes.iter().enumerate() {
             reduce_i64_slice_mod(&a_int, &mut left_mod, p);
             reduce_i64_slice_mod(&b_int, &mut right_mod, p);
 
             let out_block = &mut residues[r * m * n..(r + 1) * m * n];
-            matmul_mod_u32_simd(&left_mod, &right_mod, m, ck, n, n_pad, p, out_block);
+            matmul_mod_u32_simd(
+                &left_mod,
+                &right_mod,
+                &mut b_pack,
+                m,
+                ck,
+                n,
+                n_pad,
+                p,
+                out_block,
+            );
         }
 
         // Division-free CRT reconstruction (0 <= acc < mod_prod < 2^126, so
         // acc + coeff * mi < 2 * mod_prod < 2^127 = i128::MAX -> single branchless
         // conditional subtraction replaces expensive 128-bit __modti3!).
         let conv = (ck as f64 * per_term).next_up();
+        let single_chunk = num_chunks == 1;
         for i in 0..m {
             if row_nonfinite[i] {
                 continue;
@@ -476,214 +498,108 @@ pub fn ozaki2_gemm(
                 let cint = crt_signed(&rem_acc, n_primes);
                 let unit = div_pow2_nearest(cint, 2 * SIGMA);
                 let prod = (unit * rs_i) * col_scale[j];
-                let (s, e) = two_sum(value[idx], prod);
-                value[idx] = s;
-                comp[idx] += e;
+                if single_chunk {
+                    // `+ 0.0` canonicalizes -0.0 -> +0.0 identically to `two_sum(0.0, prod)`.
+                    out_val[idx] = prod + 0.0;
+                } else {
+                    let (s, e) = two_sum(out_val[idx], prod);
+                    out_val[idx] = s;
+                    comp[idx] += e;
+                }
 
-                if let Some(ref mut bmat) = bound {
+                if certified
+                    && let Some(ref mut bmat) = out_bound
+                {
                     let outer = (rs_i * col_scale[j]).next_up();
                     let abs_conv = (conv * outer).next_up();
-                    let round =
-                        (((3.0 * u).next_up()) * ((prod.abs() + abs_conv).next_up())).next_up();
+                    let round = (((3.0 * u).next_up())
+                        * ((prod.abs() + abs_conv).next_up()))
+                    .next_up();
                     let chunk_b = (abs_conv + round).next_up();
-                    bmat[idx] = (bmat[idx] + chunk_b).next_up();
+                    if single_chunk {
+                        bmat[idx] = (0.0_f64 + chunk_b).next_up();
+                    } else {
+                        bmat[idx] = (bmat[idx] + chunk_b).next_up();
+                    }
                 }
             }
         }
     }
 
     // Finalize multi-chunk compensation and preserve IEEE-754 non-finite entries.
-    for i in 0..m {
-        for j in 0..n {
-            let idx = i * n + j;
-            if row_nonfinite[i] || col_nonfinite[j] {
-                let mut acc = 0.0_f64;
-                for t in 0..k {
-                    acc += a[i * k + t] * b[t * n + j];
-                }
-                value[idx] = acc;
-                if let Some(ref mut bmat) = bound {
-                    bmat[idx] = if acc.is_nan() {
-                        f64::NAN
-                    } else {
-                        f64::INFINITY
-                    };
-                }
-            } else if num_chunks > 1 {
-                let sum = value[idx] + comp[idx];
-                value[idx] = sum;
-                if let Some(ref mut bmat) = bound {
-                    let sum_round = ((u * sum.abs()).next_up() * (num_chunks as f64)).next_up();
-                    bmat[idx] = (bmat[idx] + sum_round).next_up();
+    if any_nonfinite || num_chunks > 1 {
+        for i in 0..m {
+            for j in 0..n {
+                let idx = i * n + j;
+                if row_nonfinite[i] || col_nonfinite[j] {
+                    let mut acc = 0.0_f64;
+                    for t in 0..k {
+                        acc += a[i * k + t] * b[t * n + j];
+                    }
+                    out_val[idx] = acc;
+                    if certified
+                        && let Some(ref mut bmat) = out_bound
+                    {
+                        bmat[idx] = if acc.is_nan() {
+                            f64::NAN
+                        } else {
+                            f64::INFINITY
+                        };
+                    }
+                } else if num_chunks > 1 {
+                    let sum = out_val[idx] + comp[idx];
+                    out_val[idx] = sum;
+                    if certified
+                        && let Some(ref mut bmat) = out_bound
+                    {
+                        let sum_round =
+                            ((u * sum.abs()).next_up() * (num_chunks as f64)).next_up();
+                        bmat[idx] = (bmat[idx] + sum_round).next_up();
+                    }
                 }
             }
         }
     }
 
+    total_moduli
+}
+
+/// SOTA Ozaki Scheme II general binary64 matrix product `C = A * B`.
+///
+/// `a` is row-major `m x k`, `b` is row-major `k x n`.
+/// Uses panel-packed contiguous B tiles and 8x16 AVX-512F / 4x8 AVX2 modular
+/// accumulation kernels with zero inner-loop divisions/modulos.
+pub fn ozaki2_gemm(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    mode: OzakiMode,
+) -> OzakiGemm {
+    let mut value = vec![0.0_f64; m * n];
+    let mut abs_bound = matches!(mode, OzakiMode::Certified).then(|| vec![0.0_f64; m * n]);
+    let moduli = ozaki2_gemm_into(
+        a,
+        b,
+        m,
+        k,
+        n,
+        mode,
+        &mut value,
+        abs_bound.as_deref_mut(),
+    );
     OzakiGemm {
         value,
-        abs_bound: bound,
+        abs_bound,
         m,
         n,
-        moduli: total_moduli,
+        moduli,
         sigma: SIGMA,
     }
 }
 
-/// SIMD-accelerated modular matrix product `C = (A * B) mod p` for 21-bit primes.
-///
-/// `a` is row-major `m x ck` (`u32 < p`), `b` is row-major `ck x n_pad` (`u32 < p`,
-/// `n_pad` a multiple of 16). Because `ck <= 32_768` and `p < 2^21`, every inner
-/// product satisfies `ck * (p-1)^2 < 2^57 << 2^64`, so the entire `k`-loop runs
-/// in pure 64-bit SIMD (`_mm512_mul_epu32` / `_mm256_mul_epu32`) with zero
-/// inner-loop divisions and zero `u128` arithmetic.
-#[allow(clippy::too_many_arguments)]
-fn matmul_mod_u32_simd(
-    a: &[u32],
-    b: &[u32],
-    m: usize,
-    ck: usize,
-    n: usize,
-    n_pad: usize,
-    p: u64,
-    out: &mut [u32],
-) {
-    #[cfg(feature = "par")]
-    {
-        use rayon::prelude::*;
-        if m * n * ck >= 65_536 && m >= 8 {
-            out.par_chunks_mut(4 * n)
-                .enumerate()
-                .for_each(|(bi, out_strip)| {
-                    let i0 = bi * 4;
-                    let rows = (m - i0).min(4);
-                    compute_row_strip_u32_dispatch(a, b, i0, rows, ck, n, n_pad, p, out_strip);
-                });
-            return;
-        }
-    }
-
-    let mut i0 = 0usize;
-    while i0 < m {
-        let rows = (m - i0).min(4);
-        compute_row_strip_u32_dispatch(
-            a,
-            b,
-            i0,
-            rows,
-            ck,
-            n,
-            n_pad,
-            p,
-            &mut out[i0 * n..(i0 + rows) * n],
-        );
-        i0 += rows;
-    }
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn compute_row_strip_u32_dispatch(
-    a: &[u32],
-    b: &[u32],
-    i0: usize,
-    rows: usize,
-    ck: usize,
-    n: usize,
-    n_pad: usize,
-    p: u64,
-    out_strip: &mut [u32],
-) {
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    {
-        if rows == 4 && std::is_x86_feature_detected!("avx512f") {
-            // Safety: runtime check confirmed AVX-512F and rows == 4.
-            unsafe { compute_row_strip_4x16_avx512(a, b, i0, ck, n, n_pad, p, out_strip) };
-            return;
-        }
-        if rows == 4 && std::is_x86_feature_detected!("avx2") {
-            // Safety: runtime check confirmed AVX2 and rows == 4.
-            unsafe { compute_row_strip_4x8_avx2(a, b, i0, ck, n, n_pad, p, out_strip) };
-            return;
-        }
-    }
-    compute_row_strip_u64_scalar(a, b, i0, rows, ck, n, n_pad, p, out_strip);
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[target_feature(enable = "avx512f")]
-#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
-unsafe fn compute_row_strip_4x16_avx512(
-    a: &[u32],
-    b: &[u32],
-    i0: usize,
-    ck: usize,
-    n: usize,
-    n_pad: usize,
-    p: u64,
-    out_strip: &mut [u32],
-) {
-    use core::arch::x86_64::*;
-
-    let a0 = a.as_ptr().add(i0 * ck);
-    let a1 = a.as_ptr().add((i0 + 1) * ck);
-    let a2 = a.as_ptr().add((i0 + 2) * ck);
-    let a3 = a.as_ptr().add((i0 + 3) * ck);
-    let bp = b.as_ptr();
-
-    let mut tmp = [[0u64; 16]; 4];
-    let mut j = 0usize;
-    while j < n {
-        let mut c0_lo = _mm512_setzero_si512();
-        let mut c0_hi = _mm512_setzero_si512();
-        let mut c1_lo = _mm512_setzero_si512();
-        let mut c1_hi = _mm512_setzero_si512();
-        let mut c2_lo = _mm512_setzero_si512();
-        let mut c2_hi = _mm512_setzero_si512();
-        let mut c3_lo = _mm512_setzero_si512();
-        let mut c3_hi = _mm512_setzero_si512();
-
-        let mut b_row = bp.add(j);
-        for t in 0..ck {
-            let vb_lo = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_row as *const _));
-            let vb_hi = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_row.add(8) as *const _));
-
-            let va0 = _mm512_set1_epi64(*a0.add(t) as i64);
-            let va1 = _mm512_set1_epi64(*a1.add(t) as i64);
-            let va2 = _mm512_set1_epi64(*a2.add(t) as i64);
-            let va3 = _mm512_set1_epi64(*a3.add(t) as i64);
-
-            c0_lo = _mm512_add_epi64(c0_lo, _mm512_mul_epu32(va0, vb_lo));
-            c0_hi = _mm512_add_epi64(c0_hi, _mm512_mul_epu32(va0, vb_hi));
-            c1_lo = _mm512_add_epi64(c1_lo, _mm512_mul_epu32(va1, vb_lo));
-            c1_hi = _mm512_add_epi64(c1_hi, _mm512_mul_epu32(va1, vb_hi));
-            c2_lo = _mm512_add_epi64(c2_lo, _mm512_mul_epu32(va2, vb_lo));
-            c2_hi = _mm512_add_epi64(c2_hi, _mm512_mul_epu32(va2, vb_hi));
-            c3_lo = _mm512_add_epi64(c3_lo, _mm512_mul_epu32(va3, vb_lo));
-            c3_hi = _mm512_add_epi64(c3_hi, _mm512_mul_epu32(va3, vb_hi));
-
-            b_row = b_row.add(n_pad);
-        }
-
-        _mm512_storeu_si512(tmp[0].as_mut_ptr() as *mut _, c0_lo);
-        _mm512_storeu_si512(tmp[0].as_mut_ptr().add(8) as *mut _, c0_hi);
-        _mm512_storeu_si512(tmp[1].as_mut_ptr() as *mut _, c1_lo);
-        _mm512_storeu_si512(tmp[1].as_mut_ptr().add(8) as *mut _, c1_hi);
-        _mm512_storeu_si512(tmp[2].as_mut_ptr() as *mut _, c2_lo);
-        _mm512_storeu_si512(tmp[2].as_mut_ptr().add(8) as *mut _, c2_hi);
-        _mm512_storeu_si512(tmp[3].as_mut_ptr() as *mut _, c3_lo);
-        _mm512_storeu_si512(tmp[3].as_mut_ptr().add(8) as *mut _, c3_hi);
-
-        let cols = (n - j).min(16);
-        for r in 0..4 {
-            let dst = &mut out_strip[r * n + j..r * n + j + cols];
-            reduce_u64_slice_mod(&tmp[r][..cols], dst, p);
-        }
-        j += 16;
-    }
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
+/// Const-divisor modular reduction of `u64` accumulators by any of [`PRIMES_21`].
 #[inline]
 fn reduce_u64_mod_const<const P: u64>(src: &[u64], dst: &mut [u32]) {
     for (d, &v) in dst.iter_mut().zip(src.iter()) {
@@ -691,7 +607,6 @@ fn reduce_u64_mod_const<const P: u64>(src: &[u64], dst: &mut [u32]) {
     }
 }
 
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[inline]
 fn reduce_u64_slice_mod(src: &[u64], dst: &mut [u32], p: u64) {
     match p {
@@ -709,16 +624,216 @@ fn reduce_u64_slice_mod(src: &[u64], dst: &mut [u32], p: u64) {
     }
 }
 
+/// Pack `b` (`ck x n_pad`, row-major) into contiguous `ck x NR` column panels
+/// so inner-loop loads walk sequentially through L1d without power-of-two stride
+/// set-associativity conflicts.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
-unsafe fn compute_row_strip_4x8_avx2(
+#[inline]
+fn pack_b_panels<const NR: usize>(b: &[u32], ck: usize, n: usize, n_pad: usize, b_pack: &mut [u32]) {
+    let n_panels = n.div_ceil(NR);
+    for p_idx in 0..n_panels {
+        let j0 = p_idx * NR;
+        let dst_panel = &mut b_pack[p_idx * ck * NR..(p_idx + 1) * ck * NR];
+        for t in 0..ck {
+            let src_off = t * n_pad + j0;
+            let dst_off = t * NR;
+            dst_panel[dst_off..dst_off + NR].copy_from_slice(&b[src_off..src_off + NR]);
+        }
+    }
+}
+
+/// SIMD-accelerated modular matrix product `C = (A * B) mod p` for 21-bit primes.
+///
+/// `a` is row-major `m x ck` (`u32 < p`), `b` is row-major `ck x n_pad` (`u32 < p`,
+/// `n_pad` a multiple of 16). Because `ck <= 32_768` and `p < 2^21`, every inner
+/// product satisfies `ck * (p-1)^2 < 2^57 << 2^64`, so the entire `k`-loop runs
+/// in pure 64-bit SIMD (`_mm512_mul_epu32` / `_mm256_mul_epu32`) with zero
+/// inner-loop divisions and zero `u128` arithmetic.
+#[allow(clippy::too_many_arguments)]
+fn matmul_mod_u32_simd(
     a: &[u32],
     b: &[u32],
-    i0: usize,
+    b_pack: &mut [u32],
+    m: usize,
     ck: usize,
     n: usize,
     n_pad: usize,
+    p: u64,
+    out: &mut [u32],
+) {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            let n_panels = n.div_ceil(16);
+            let b_panel = &mut b_pack[..n_panels * ck * 16];
+            pack_b_panels::<16>(b, ck, n, n_pad, b_panel);
+            let b_ref: &[u32] = b_panel;
+
+            #[cfg(feature = "par")]
+            {
+                use rayon::prelude::*;
+                if m * n * ck >= 65_536 && m >= 16 {
+                    out.par_chunks_mut(8 * n)
+                        .enumerate()
+                        .for_each(|(bi, out_strip)| {
+                            let i0 = bi * 8;
+                            let rows = (m - i0).min(8);
+                            // Safety: runtime check confirmed AVX-512F.
+                            unsafe {
+                                compute_row_strip_avx512(a, b_ref, i0, rows, ck, n, p, out_strip);
+                            }
+                        });
+                    return;
+                }
+            }
+
+            let mut i0 = 0usize;
+            while i0 < m {
+                let rows = (m - i0).min(8);
+                // Safety: runtime check confirmed AVX-512F.
+                unsafe {
+                    compute_row_strip_avx512(
+                        a,
+                        b_ref,
+                        i0,
+                        rows,
+                        ck,
+                        n,
+                        p,
+                        &mut out[i0 * n..(i0 + rows) * n],
+                    );
+                }
+                i0 += rows;
+            }
+            return;
+        }
+
+        if std::is_x86_feature_detected!("avx2") {
+            let n_panels = n.div_ceil(8);
+            let b_panel = &mut b_pack[..n_panels * ck * 8];
+            pack_b_panels::<8>(b, ck, n, n_pad, b_panel);
+            let b_ref: &[u32] = b_panel;
+
+            #[cfg(feature = "par")]
+            {
+                use rayon::prelude::*;
+                if m * n * ck >= 65_536 && m >= 8 {
+                    out.par_chunks_mut(4 * n)
+                        .enumerate()
+                        .for_each(|(bi, out_strip)| {
+                            let i0 = bi * 4;
+                            let rows = (m - i0).min(4);
+                            // Safety: runtime check confirmed AVX2.
+                            unsafe {
+                                compute_row_strip_avx2(a, b_ref, i0, rows, ck, n, p, out_strip);
+                            }
+                        });
+                    return;
+                }
+            }
+
+            let mut i0 = 0usize;
+            while i0 < m {
+                let rows = (m - i0).min(4);
+                // Safety: runtime check confirmed AVX2.
+                unsafe {
+                    compute_row_strip_avx2(
+                        a,
+                        b_ref,
+                        i0,
+                        rows,
+                        ck,
+                        n,
+                        p,
+                        &mut out[i0 * n..(i0 + rows) * n],
+                    );
+                }
+                i0 += rows;
+            }
+            return;
+        }
+    }
+
+    let _ = b_pack;
+
+    #[cfg(feature = "par")]
+    {
+        use rayon::prelude::*;
+        if m * n * ck >= 65_536 && m >= 8 {
+            out.par_chunks_mut(4 * n)
+                .enumerate()
+                .for_each(|(bi, out_strip)| {
+                    let i0 = bi * 4;
+                    let rows = (m - i0).min(4);
+                    compute_row_strip_u64_scalar(a, b, i0, rows, ck, n, n_pad, p, out_strip);
+                });
+            return;
+        }
+    }
+
+    let mut i0 = 0usize;
+    while i0 < m {
+        let rows = (m - i0).min(4);
+        compute_row_strip_u64_scalar(
+            a,
+            b,
+            i0,
+            rows,
+            ck,
+            n,
+            n_pad,
+            p,
+            &mut out[i0 * n..(i0 + rows) * n],
+        );
+        i0 += rows;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
+unsafe fn compute_row_strip_avx512(
+    a: &[u32],
+    b_pack: &[u32],
+    i0: usize,
+    rows: usize,
+    ck: usize,
+    n: usize,
+    p: u64,
+    out_strip: &mut [u32],
+) {
+    let mut r = 0usize;
+    if rows == 8 {
+        compute_row_strip_8x16_avx512(a, b_pack, i0, ck, n, p, out_strip);
+        return;
+    }
+    if rows >= 4 {
+        compute_row_strip_4x16_avx512(a, b_pack, i0, ck, n, p, &mut out_strip[..4 * n]);
+        r = 4;
+    }
+    while r < rows {
+        compute_row_strip_1x16_avx512(
+            a,
+            b_pack,
+            i0 + r,
+            ck,
+            n,
+            p,
+            &mut out_strip[r * n..(r + 1) * n],
+        );
+        r += 1;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
+unsafe fn compute_row_strip_8x16_avx512(
+    a: &[u32],
+    b_pack: &[u32],
+    i0: usize,
+    ck: usize,
+    n: usize,
     p: u64,
     out_strip: &mut [u32],
 ) {
@@ -728,11 +843,261 @@ unsafe fn compute_row_strip_4x8_avx2(
     let a1 = a.as_ptr().add((i0 + 1) * ck);
     let a2 = a.as_ptr().add((i0 + 2) * ck);
     let a3 = a.as_ptr().add((i0 + 3) * ck);
-    let bp = b.as_ptr();
+    let a4 = a.as_ptr().add((i0 + 4) * ck);
+    let a5 = a.as_ptr().add((i0 + 5) * ck);
+    let a6 = a.as_ptr().add((i0 + 6) * ck);
+    let a7 = a.as_ptr().add((i0 + 7) * ck);
+    let bp = b_pack.as_ptr();
+    let n_panels = n.div_ceil(16);
+
+    let mut tmp = [[0u64; 16]; 8];
+    for p_idx in 0..n_panels {
+        let j = p_idx * 16;
+        let mut c0_lo = _mm512_setzero_si512();
+        let mut c0_hi = _mm512_setzero_si512();
+        let mut c1_lo = _mm512_setzero_si512();
+        let mut c1_hi = _mm512_setzero_si512();
+        let mut c2_lo = _mm512_setzero_si512();
+        let mut c2_hi = _mm512_setzero_si512();
+        let mut c3_lo = _mm512_setzero_si512();
+        let mut c3_hi = _mm512_setzero_si512();
+        let mut c4_lo = _mm512_setzero_si512();
+        let mut c4_hi = _mm512_setzero_si512();
+        let mut c5_lo = _mm512_setzero_si512();
+        let mut c5_hi = _mm512_setzero_si512();
+        let mut c6_lo = _mm512_setzero_si512();
+        let mut c6_hi = _mm512_setzero_si512();
+        let mut c7_lo = _mm512_setzero_si512();
+        let mut c7_hi = _mm512_setzero_si512();
+
+        let mut b_ptr = bp.add(p_idx * ck * 16);
+        for t in 0..ck {
+            let vb_lo = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_ptr as *const _));
+            let vb_hi = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_ptr.add(8) as *const _));
+            b_ptr = b_ptr.add(16);
+
+            let va0 = _mm512_set1_epi64(*a0.add(t) as i64);
+            let va1 = _mm512_set1_epi64(*a1.add(t) as i64);
+            let va2 = _mm512_set1_epi64(*a2.add(t) as i64);
+            let va3 = _mm512_set1_epi64(*a3.add(t) as i64);
+
+            c0_lo = _mm512_add_epi64(c0_lo, _mm512_mul_epu32(va0, vb_lo));
+            c0_hi = _mm512_add_epi64(c0_hi, _mm512_mul_epu32(va0, vb_hi));
+            c1_lo = _mm512_add_epi64(c1_lo, _mm512_mul_epu32(va1, vb_lo));
+            c1_hi = _mm512_add_epi64(c1_hi, _mm512_mul_epu32(va1, vb_hi));
+            c2_lo = _mm512_add_epi64(c2_lo, _mm512_mul_epu32(va2, vb_lo));
+            c2_hi = _mm512_add_epi64(c2_hi, _mm512_mul_epu32(va2, vb_hi));
+            c3_lo = _mm512_add_epi64(c3_lo, _mm512_mul_epu32(va3, vb_lo));
+            c3_hi = _mm512_add_epi64(c3_hi, _mm512_mul_epu32(va3, vb_hi));
+
+            let va4 = _mm512_set1_epi64(*a4.add(t) as i64);
+            let va5 = _mm512_set1_epi64(*a5.add(t) as i64);
+            let va6 = _mm512_set1_epi64(*a6.add(t) as i64);
+            let va7 = _mm512_set1_epi64(*a7.add(t) as i64);
+
+            c4_lo = _mm512_add_epi64(c4_lo, _mm512_mul_epu32(va4, vb_lo));
+            c4_hi = _mm512_add_epi64(c4_hi, _mm512_mul_epu32(va4, vb_hi));
+            c5_lo = _mm512_add_epi64(c5_lo, _mm512_mul_epu32(va5, vb_lo));
+            c5_hi = _mm512_add_epi64(c5_hi, _mm512_mul_epu32(va5, vb_hi));
+            c6_lo = _mm512_add_epi64(c6_lo, _mm512_mul_epu32(va6, vb_lo));
+            c6_hi = _mm512_add_epi64(c6_hi, _mm512_mul_epu32(va6, vb_hi));
+            c7_lo = _mm512_add_epi64(c7_lo, _mm512_mul_epu32(va7, vb_lo));
+            c7_hi = _mm512_add_epi64(c7_hi, _mm512_mul_epu32(va7, vb_hi));
+        }
+
+        _mm512_storeu_si512(tmp[0].as_mut_ptr() as *mut _, c0_lo);
+        _mm512_storeu_si512(tmp[0].as_mut_ptr().add(8) as *mut _, c0_hi);
+        _mm512_storeu_si512(tmp[1].as_mut_ptr() as *mut _, c1_lo);
+        _mm512_storeu_si512(tmp[1].as_mut_ptr().add(8) as *mut _, c1_hi);
+        _mm512_storeu_si512(tmp[2].as_mut_ptr() as *mut _, c2_lo);
+        _mm512_storeu_si512(tmp[2].as_mut_ptr().add(8) as *mut _, c2_hi);
+        _mm512_storeu_si512(tmp[3].as_mut_ptr() as *mut _, c3_lo);
+        _mm512_storeu_si512(tmp[3].as_mut_ptr().add(8) as *mut _, c3_hi);
+        _mm512_storeu_si512(tmp[4].as_mut_ptr() as *mut _, c4_lo);
+        _mm512_storeu_si512(tmp[4].as_mut_ptr().add(8) as *mut _, c4_hi);
+        _mm512_storeu_si512(tmp[5].as_mut_ptr() as *mut _, c5_lo);
+        _mm512_storeu_si512(tmp[5].as_mut_ptr().add(8) as *mut _, c5_hi);
+        _mm512_storeu_si512(tmp[6].as_mut_ptr() as *mut _, c6_lo);
+        _mm512_storeu_si512(tmp[6].as_mut_ptr().add(8) as *mut _, c6_hi);
+        _mm512_storeu_si512(tmp[7].as_mut_ptr() as *mut _, c7_lo);
+        _mm512_storeu_si512(tmp[7].as_mut_ptr().add(8) as *mut _, c7_hi);
+
+        let cols = (n - j).min(16);
+        for r in 0..8 {
+            let dst = &mut out_strip[r * n + j..r * n + j + cols];
+            reduce_u64_slice_mod(&tmp[r][..cols], dst, p);
+        }
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
+unsafe fn compute_row_strip_4x16_avx512(
+    a: &[u32],
+    b_pack: &[u32],
+    i0: usize,
+    ck: usize,
+    n: usize,
+    p: u64,
+    out_strip: &mut [u32],
+) {
+    use core::arch::x86_64::*;
+
+    let a0 = a.as_ptr().add(i0 * ck);
+    let a1 = a.as_ptr().add((i0 + 1) * ck);
+    let a2 = a.as_ptr().add((i0 + 2) * ck);
+    let a3 = a.as_ptr().add((i0 + 3) * ck);
+    let bp = b_pack.as_ptr();
+    let n_panels = n.div_ceil(16);
+
+    let mut tmp = [[0u64; 16]; 4];
+    for p_idx in 0..n_panels {
+        let j = p_idx * 16;
+        let mut c0_lo = _mm512_setzero_si512();
+        let mut c0_hi = _mm512_setzero_si512();
+        let mut c1_lo = _mm512_setzero_si512();
+        let mut c1_hi = _mm512_setzero_si512();
+        let mut c2_lo = _mm512_setzero_si512();
+        let mut c2_hi = _mm512_setzero_si512();
+        let mut c3_lo = _mm512_setzero_si512();
+        let mut c3_hi = _mm512_setzero_si512();
+
+        let mut b_ptr = bp.add(p_idx * ck * 16);
+        for t in 0..ck {
+            let vb_lo = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_ptr as *const _));
+            let vb_hi = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_ptr.add(8) as *const _));
+            b_ptr = b_ptr.add(16);
+
+            let va0 = _mm512_set1_epi64(*a0.add(t) as i64);
+            let va1 = _mm512_set1_epi64(*a1.add(t) as i64);
+            let va2 = _mm512_set1_epi64(*a2.add(t) as i64);
+            let va3 = _mm512_set1_epi64(*a3.add(t) as i64);
+
+            c0_lo = _mm512_add_epi64(c0_lo, _mm512_mul_epu32(va0, vb_lo));
+            c0_hi = _mm512_add_epi64(c0_hi, _mm512_mul_epu32(va0, vb_hi));
+            c1_lo = _mm512_add_epi64(c1_lo, _mm512_mul_epu32(va1, vb_lo));
+            c1_hi = _mm512_add_epi64(c1_hi, _mm512_mul_epu32(va1, vb_hi));
+            c2_lo = _mm512_add_epi64(c2_lo, _mm512_mul_epu32(va2, vb_lo));
+            c2_hi = _mm512_add_epi64(c2_hi, _mm512_mul_epu32(va2, vb_hi));
+            c3_lo = _mm512_add_epi64(c3_lo, _mm512_mul_epu32(va3, vb_lo));
+            c3_hi = _mm512_add_epi64(c3_hi, _mm512_mul_epu32(va3, vb_hi));
+        }
+
+        _mm512_storeu_si512(tmp[0].as_mut_ptr() as *mut _, c0_lo);
+        _mm512_storeu_si512(tmp[0].as_mut_ptr().add(8) as *mut _, c0_hi);
+        _mm512_storeu_si512(tmp[1].as_mut_ptr() as *mut _, c1_lo);
+        _mm512_storeu_si512(tmp[1].as_mut_ptr().add(8) as *mut _, c1_hi);
+        _mm512_storeu_si512(tmp[2].as_mut_ptr() as *mut _, c2_lo);
+        _mm512_storeu_si512(tmp[2].as_mut_ptr().add(8) as *mut _, c2_hi);
+        _mm512_storeu_si512(tmp[3].as_mut_ptr() as *mut _, c3_lo);
+        _mm512_storeu_si512(tmp[3].as_mut_ptr().add(8) as *mut _, c3_hi);
+
+        let cols = (n - j).min(16);
+        for r in 0..4 {
+            let dst = &mut out_strip[r * n + j..r * n + j + cols];
+            reduce_u64_slice_mod(&tmp[r][..cols], dst, p);
+        }
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
+unsafe fn compute_row_strip_1x16_avx512(
+    a: &[u32],
+    b_pack: &[u32],
+    i0: usize,
+    ck: usize,
+    n: usize,
+    p: u64,
+    out_row: &mut [u32],
+) {
+    use core::arch::x86_64::*;
+
+    let a0 = a.as_ptr().add(i0 * ck);
+    let bp = b_pack.as_ptr();
+    let n_panels = n.div_ceil(16);
+
+    let mut tmp = [0u64; 16];
+    for p_idx in 0..n_panels {
+        let j = p_idx * 16;
+        let mut c0_lo = _mm512_setzero_si512();
+        let mut c0_hi = _mm512_setzero_si512();
+
+        let mut b_ptr = bp.add(p_idx * ck * 16);
+        for t in 0..ck {
+            let vb_lo = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_ptr as *const _));
+            let vb_hi = _mm512_cvtepu32_epi64(_mm256_loadu_si256(b_ptr.add(8) as *const _));
+            b_ptr = b_ptr.add(16);
+
+            let va0 = _mm512_set1_epi64(*a0.add(t) as i64);
+            c0_lo = _mm512_add_epi64(c0_lo, _mm512_mul_epu32(va0, vb_lo));
+            c0_hi = _mm512_add_epi64(c0_hi, _mm512_mul_epu32(va0, vb_hi));
+        }
+
+        _mm512_storeu_si512(tmp.as_mut_ptr() as *mut _, c0_lo);
+        _mm512_storeu_si512(tmp.as_mut_ptr().add(8) as *mut _, c0_hi);
+
+        let cols = (n - j).min(16);
+        reduce_u64_slice_mod(&tmp[..cols], &mut out_row[j..j + cols], p);
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
+unsafe fn compute_row_strip_avx2(
+    a: &[u32],
+    b_pack: &[u32],
+    i0: usize,
+    rows: usize,
+    ck: usize,
+    n: usize,
+    p: u64,
+    out_strip: &mut [u32],
+) {
+    if rows == 4 {
+        compute_row_strip_4x8_avx2(a, b_pack, i0, ck, n, p, out_strip);
+        return;
+    }
+    for r in 0..rows {
+        compute_row_strip_1x8_avx2(
+            a,
+            b_pack,
+            i0 + r,
+            ck,
+            n,
+            p,
+            &mut out_strip[r * n..(r + 1) * n],
+        );
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
+unsafe fn compute_row_strip_4x8_avx2(
+    a: &[u32],
+    b_pack: &[u32],
+    i0: usize,
+    ck: usize,
+    n: usize,
+    p: u64,
+    out_strip: &mut [u32],
+) {
+    use core::arch::x86_64::*;
+
+    let a0 = a.as_ptr().add(i0 * ck);
+    let a1 = a.as_ptr().add((i0 + 1) * ck);
+    let a2 = a.as_ptr().add((i0 + 2) * ck);
+    let a3 = a.as_ptr().add((i0 + 3) * ck);
+    let bp = b_pack.as_ptr();
+    let n_panels = n.div_ceil(8);
 
     let mut tmp = [[0u64; 8]; 4];
-    let mut j = 0usize;
-    while j < n {
+    for p_idx in 0..n_panels {
+        let j = p_idx * 8;
         let mut c0_lo = _mm256_setzero_si256();
         let mut c0_hi = _mm256_setzero_si256();
         let mut c1_lo = _mm256_setzero_si256();
@@ -742,10 +1107,11 @@ unsafe fn compute_row_strip_4x8_avx2(
         let mut c3_lo = _mm256_setzero_si256();
         let mut c3_hi = _mm256_setzero_si256();
 
-        let mut b_row = bp.add(j);
+        let mut b_ptr = bp.add(p_idx * ck * 8);
         for t in 0..ck {
-            let vb_lo = _mm256_cvtepu32_epi64(_mm_loadu_si128(b_row as *const _));
-            let vb_hi = _mm256_cvtepu32_epi64(_mm_loadu_si128(b_row.add(4) as *const _));
+            let vb_lo = _mm256_cvtepu32_epi64(_mm_loadu_si128(b_ptr as *const _));
+            let vb_hi = _mm256_cvtepu32_epi64(_mm_loadu_si128(b_ptr.add(4) as *const _));
+            b_ptr = b_ptr.add(8);
 
             let va0 = _mm256_set1_epi64x(*a0.add(t) as i64);
             let va1 = _mm256_set1_epi64x(*a1.add(t) as i64);
@@ -760,8 +1126,6 @@ unsafe fn compute_row_strip_4x8_avx2(
             c2_hi = _mm256_add_epi64(c2_hi, _mm256_mul_epu32(va2, vb_hi));
             c3_lo = _mm256_add_epi64(c3_lo, _mm256_mul_epu32(va3, vb_lo));
             c3_hi = _mm256_add_epi64(c3_hi, _mm256_mul_epu32(va3, vb_hi));
-
-            b_row = b_row.add(n_pad);
         }
 
         _mm256_storeu_si256(tmp[0].as_mut_ptr() as *mut _, c0_lo);
@@ -776,11 +1140,51 @@ unsafe fn compute_row_strip_4x8_avx2(
         let cols = (n - j).min(8);
         for r in 0..4 {
             let dst = &mut out_strip[r * n + j..r * n + j + cols];
-            for c in 0..cols {
-                dst[c] = (tmp[r][c] % p) as u32;
-            }
+            reduce_u64_slice_mod(&tmp[r][..cols], dst, p);
         }
-        j += 8;
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments, unsafe_op_in_unsafe_fn)]
+unsafe fn compute_row_strip_1x8_avx2(
+    a: &[u32],
+    b_pack: &[u32],
+    i0: usize,
+    ck: usize,
+    n: usize,
+    p: u64,
+    out_row: &mut [u32],
+) {
+    use core::arch::x86_64::*;
+
+    let a0 = a.as_ptr().add(i0 * ck);
+    let bp = b_pack.as_ptr();
+    let n_panels = n.div_ceil(8);
+
+    let mut tmp = [0u64; 8];
+    for p_idx in 0..n_panels {
+        let j = p_idx * 8;
+        let mut c0_lo = _mm256_setzero_si256();
+        let mut c0_hi = _mm256_setzero_si256();
+
+        let mut b_ptr = bp.add(p_idx * ck * 8);
+        for t in 0..ck {
+            let vb_lo = _mm256_cvtepu32_epi64(_mm_loadu_si128(b_ptr as *const _));
+            let vb_hi = _mm256_cvtepu32_epi64(_mm_loadu_si128(b_ptr.add(4) as *const _));
+            b_ptr = b_ptr.add(8);
+
+            let va0 = _mm256_set1_epi64x(*a0.add(t) as i64);
+            c0_lo = _mm256_add_epi64(c0_lo, _mm256_mul_epu32(va0, vb_lo));
+            c0_hi = _mm256_add_epi64(c0_hi, _mm256_mul_epu32(va0, vb_hi));
+        }
+
+        _mm256_storeu_si256(tmp.as_mut_ptr() as *mut _, c0_lo);
+        _mm256_storeu_si256(tmp.as_mut_ptr().add(4) as *mut _, c0_hi);
+
+        let cols = (n - j).min(8);
+        reduce_u64_slice_mod(&tmp[..cols], &mut out_row[j..j + cols], p);
     }
 }
 
@@ -797,7 +1201,14 @@ fn compute_row_strip_u64_scalar(
     p: u64,
     out_strip: &mut [u32],
 ) {
-    let mut acc = vec![0u64; rows * n];
+    let mut stack_acc = [0u64; 1024];
+    let mut heap_acc = Vec::new();
+    let acc: &mut [u64] = if rows * n <= stack_acc.len() {
+        &mut stack_acc[..rows * n]
+    } else {
+        heap_acc.resize(rows * n, 0u64);
+        &mut heap_acc[..]
+    };
     for r in 0..rows {
         let ar = &a[(i0 + r) * ck..(i0 + r + 1) * ck];
         let a_out = &mut acc[r * n..(r + 1) * n];
@@ -809,9 +1220,7 @@ fn compute_row_strip_u64_scalar(
             }
         }
         let dst = &mut out_strip[r * n..(r + 1) * n];
-        for j in 0..n {
-            dst[j] = (a_out[j] % p) as u32;
-        }
+        reduce_u64_slice_mod(a_out, dst, p);
     }
 }
 
@@ -876,11 +1285,33 @@ pub fn ozaki2_dot(x: &[f64], y: &[f64], mode: OzakiMode) -> (f64, Option<f64>, u
 
     let u = unit_roundoff();
     let per_term = ((2.0 * u).next_up() + (u * u).next_up()).next_up();
+    let num_chunks = k.div_ceil(MAX_CRT_CHUNK);
+
+    // Fast path: single chunk (`k <= MAX_CRT_CHUNK`, e.g. n = 14 in CHILL+ / Steinhardt).
+    // Direct exact `i128` accumulation gives the exact same integer as 6-prime CRT
+    // lifting in `ozaki2_gemm(1, k, 1)` without modular reductions or `two_sum`.
+    if num_chunks == 1 {
+        let bits = 2 * SIGMA + log2_ceil(k.max(1) as u128) + 2;
+        let n_primes = cover_primes_21(bits).len();
+        let cint = chunk_dot_i128(x, y, inv_x, inv_y);
+        let unit = div_pow2_nearest(cint, 2 * SIGMA);
+        let prod = (unit * row_scale) * col_scale;
+        let value = prod + 0.0;
+        let bound = matches!(mode, OzakiMode::Certified).then(|| {
+            let conv = (k as f64 * per_term).next_up();
+            let outer = (row_scale * col_scale).next_up();
+            let abs_conv = (conv * outer).next_up();
+            let round = (((3.0 * u).next_up()) * ((prod.abs() + abs_conv).next_up())).next_up();
+            let chunk_b = (abs_conv + round).next_up();
+            (0.0_f64 + chunk_b).next_up()
+        });
+        return (value, bound, n_primes);
+    }
+
     let mut value = 0.0_f64;
     let mut comp = 0.0_f64;
     let mut bound = matches!(mode, OzakiMode::Certified).then_some(0.0_f64);
     let mut total_moduli = 0usize;
-    let num_chunks = k.div_ceil(MAX_CRT_CHUNK);
 
     let mut chunk_start = 0usize;
     while chunk_start < k {
@@ -891,8 +1322,7 @@ pub fn ozaki2_dot(x: &[f64], y: &[f64], mode: OzakiMode) -> (f64, Option<f64>, u
         let bits = 2 * SIGMA + log2_ceil(ck.max(1) as u128) + 2;
         let n_primes = cover_primes_21(bits).len();
         total_moduli = total_moduli.max(n_primes);
-        let rem_acc = chunk_residues_n(xs, ys, inv_x, inv_y, n_primes);
-        let cint = crt_signed(&rem_acc, n_primes);
+        let cint = chunk_dot_i128(xs, ys, inv_x, inv_y);
         let unit = div_pow2_nearest(cint, 2 * SIGMA);
         let prod = (unit * row_scale) * col_scale;
         let (s, e) = two_sum(value, prod);
@@ -910,13 +1340,11 @@ pub fn ozaki2_dot(x: &[f64], y: &[f64], mode: OzakiMode) -> (f64, Option<f64>, u
         chunk_start = chunk_end;
     }
 
-    if num_chunks > 1 {
-        let sum = value + comp;
-        value = sum;
-        if let Some(bmat) = bound.as_mut() {
-            let sum_round = ((u * sum.abs()).next_up() * (num_chunks as f64)).next_up();
-            *bmat = (*bmat + sum_round).next_up();
-        }
+    let sum = value + comp;
+    value = sum;
+    if let Some(bmat) = bound.as_mut() {
+        let sum_round = ((u * sum.abs()).next_up() * (num_chunks as f64)).next_up();
+        *bmat = (*bmat + sum_round).next_up();
     }
 
     (value, bound, total_moduli)

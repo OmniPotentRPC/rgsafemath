@@ -736,11 +736,23 @@ impl ReproAcc {
         }
 
         // Normal result: top 53 bits are bits [msb_bit - 52 ..= msb_bit].
+        // Extract across at most 3 consecutive 32-bit limbs in O(1) instructions.
         let lsb_bit = msb_bit - 52;
-        let mut sig: u64 = 0;
-        for j in 0..53 {
-            sig |= get_bit(lsb_bit + j) << j;
-        }
+        let l0 = lsb_bit >> 5;
+        let s = (lsb_bit & 31) as u32;
+        let w0 = mag[l0] as u64;
+        let w1 = if l0 + 1 < REPRO_LIMBS {
+            mag[l0 + 1] as u64
+        } else {
+            0
+        };
+        let w2 = if s > 11 && l0 + 2 < REPRO_LIMBS {
+            mag[l0 + 2] as u64
+        } else {
+            0
+        };
+        let mut sig = ((w0 >> s) | (w1 << (32 - s)) | if s > 11 { w2 << (64 - s) } else { 0 })
+            & ((1u64 << 53) - 1);
 
         // Round-to-nearest-even using guard bit (lsb_bit - 1) and sticky bits (< lsb_bit - 1).
         if lsb_bit > 0 {
@@ -770,12 +782,257 @@ impl ReproAcc {
     }
 }
 
+/// Compact 9-limb window fast path for small slices (`2 <= xs.len() <= 32`).
+///
+/// Covers any set of finite normals (plus signed zeros) whose exponents span at
+/// most 5 radix-`2^32` buckets (a dynamic range of `2^160 ~ 1.46e48`, which
+/// includes essentially all molecular-dynamics reductions such as Steinhardt
+/// `q_l` and CHILL+). Uses 72 bytes on the stack instead of zeroing, copying,
+/// and normalizing the full 67-limb (560-byte) `ReproAcc`, while producing the
+/// exact same IEEE 754 `binary64` bit pattern. Returns `None` to fall back to
+/// `ReproAcc` when specials, subnormals, or > `2^160` exponent spans appear.
+#[inline]
+fn repro_sum_small_window(xs: &[f64]) -> Option<f64> {
+    const WIN: usize = 9;
+    let mut min_limb = usize::MAX;
+    let mut max_limb = 0usize;
+    let mut saw_pos_zero_or_nonzero = false;
+    let mut saw_neg_zero = false;
+
+    for &x in xs {
+        let bits = x.to_bits();
+        let exp_bits = ((bits >> 52) & 0x7ff) as u32;
+        let exp_m1 = exp_bits.wrapping_sub(1);
+        if exp_m1 < 2046 {
+            saw_pos_zero_or_nonzero = true;
+            let limb = (exp_m1 >> 5) as usize;
+            if limb < min_limb {
+                min_limb = limb;
+            }
+            if limb > max_limb {
+                max_limb = limb;
+            }
+        } else if (bits & 0x7fff_ffff_ffff_ffff) == 0 {
+            if (bits >> 63) != 0 {
+                saw_neg_zero = true;
+            } else {
+                saw_pos_zero_or_nonzero = true;
+            }
+        } else {
+            // NaN, Inf, or subnormal -> use full ReproAcc.
+            return None;
+        }
+    }
+
+    if min_limb == usize::MAX {
+        // Every element was +/-0.0.
+        return Some(if saw_neg_zero && !saw_pos_zero_or_nonzero {
+            -0.0
+        } else {
+            0.0
+        });
+    }
+
+    if max_limb - min_limb > WIN - 4 {
+        return None;
+    }
+
+    let base = min_limb;
+    let mut bins = [0i64; WIN];
+    for &x in xs {
+        let bits = x.to_bits();
+        let exp_m1 = (((bits >> 52) & 0x7ff) as u32).wrapping_sub(1);
+        if exp_m1 >= 2046 {
+            continue; // +/-0.0
+        }
+        let rel = ((exp_m1 >> 5) as usize) - base;
+        let shift = exp_m1 & 31;
+        let mant = (1u64 << 52) | (bits & 0x000f_ffff_ffff_ffff);
+        let lo = (mant << shift) & 0xffff_ffff;
+        let upper = mant >> (32 - shift);
+        let mid = upper & 0xffff_ffff;
+        let hi = upper >> 32;
+        let sign_mask = (bits as i64) >> 63;
+        bins[rel] += ((lo as i64) ^ sign_mask) - sign_mask;
+        bins[rel + 1] += ((mid as i64) ^ sign_mask) - sign_mask;
+        bins[rel + 2] += ((hi as i64) ^ sign_mask) - sign_mask;
+    }
+
+    // Carry normalization across the 9 active limbs.
+    let mut carry: i64 = 0;
+    for limb in &mut bins[..WIN - 1] {
+        let v = *limb + carry;
+        carry = v >> 32;
+        *limb = v & 0xffff_ffff;
+    }
+    bins[WIN - 1] += carry;
+
+    let negative = bins[WIN - 1] < 0;
+    let mut mag = [0u32; WIN];
+    let top_extra: u64 = if !negative {
+        for i in 0..WIN - 1 {
+            mag[i] = bins[i] as u32;
+        }
+        let top = bins[WIN - 1] as u64;
+        mag[WIN - 1] = (top & 0xffff_ffff) as u32;
+        top >> 32
+    } else {
+        let mut borrow: i64 = 0;
+        for i in 0..WIN - 1 {
+            let v = -bins[i] - borrow;
+            if v < 0 {
+                mag[i] = (v + (1i64 << 32)) as u32;
+                borrow = 1;
+            } else {
+                mag[i] = v as u32;
+                borrow = 0;
+            }
+        }
+        let top = (-bins[WIN - 1] - borrow) as u64;
+        mag[WIN - 1] = (top & 0xffff_ffff) as u32;
+        top >> 32
+    };
+
+    if top_extra > 0 {
+        let e_top = ((base + WIN) * 32) as i32 + MIN_EXP;
+        if e_top > 1023 {
+            return Some(if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            });
+        }
+        // top_extra != 0 only if magnitude carried past limb WIN-1; fall back
+        // to full ReproAcc (cannot happen for xs.len() <= 32 anyway since
+        // bins[WIN-1] <= 32).
+        return None;
+    }
+
+    let mut hi_idx = WIN;
+    for i in (0..WIN).rev() {
+        if mag[i] != 0 {
+            hi_idx = i;
+            break;
+        }
+    }
+    if hi_idx == WIN {
+        return Some(0.0);
+    }
+
+    let bit_in_limb = 31 - mag[hi_idx].leading_zeros() as usize;
+    let local_msb = hi_idx * 32 + bit_in_limb;
+    let msb_bit = base * 32 + local_msb;
+    let e_msb = (msb_bit as i32) + MIN_EXP;
+
+    if e_msb > 1023 {
+        return Some(if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+
+    let sign_bit = if negative { 1u64 << 63 } else { 0u64 };
+
+    if e_msb < -1022 {
+        // Subnormal exact representation (bits 0..52 from absolute bit 0).
+        let frac = if base == 0 {
+            (mag[0] as u64) | (((mag[1] as u64) & ((1u64 << 20) - 1)) << 32)
+        } else {
+            // base == 1, msb_bit < 52 -> bits 32..51 live in mag[0]
+            ((mag[0] as u64) & ((1u64 << 20) - 1)) << 32
+        };
+        return Some(f64::from_bits(sign_bit | frac));
+    }
+
+    let lsb_bit = msb_bit - 52;
+    let abs_base_bit = base * 32;
+    if lsb_bit < abs_base_bit {
+        // Nonzero bits below `base` are all zero by construction; extract
+        // shifted left by `abs_base_bit - lsb_bit`.
+        let zero_pad = (abs_base_bit - lsb_bit) as u32;
+        let w0 = mag[0] as u64;
+        let w1 = mag[1] as u64;
+        let mut sig = ((w0 << zero_pad) | if zero_pad < 32 { w1 << (32 + zero_pad) } else { 0 })
+            & ((1u64 << 53) - 1);
+        // No guard or sticky bits below abs_base_bit since all lower limbs are 0.
+        let mut biased_exp = (e_msb + 1023) as u64;
+        if sig == (1u64 << 53) {
+            sig >>= 1;
+            biased_exp += 1;
+        }
+        let frac = sig & ((1u64 << 52) - 1);
+        return Some(f64::from_bits(sign_bit | (biased_exp << 52) | frac));
+    }
+
+    let local_lsb = lsb_bit - abs_base_bit;
+    let l0 = local_lsb >> 5;
+    let s = (local_lsb & 31) as u32;
+    let w0 = mag[l0] as u64;
+    let w1 = if l0 + 1 < WIN { mag[l0 + 1] as u64 } else { 0 };
+    let w2 = if s > 11 && l0 + 2 < WIN {
+        mag[l0 + 2] as u64
+    } else {
+        0
+    };
+    let mut sig = ((w0 >> s) | (w1 << (32 - s)) | if s > 11 { w2 << (64 - s) } else { 0 })
+        & ((1u64 << 53) - 1);
+
+    if local_lsb > 0 {
+        let gbit = local_lsb - 1;
+        let gl = gbit >> 5;
+        let gb = gbit & 31;
+        let guard = ((mag[gl] >> gb) & 1) as u64;
+        if guard == 1 {
+            let mut sticky = gb > 0 && (mag[gl] & ((1u32 << gb) - 1)) != 0;
+            if !sticky {
+                for &word in &mag[..gl] {
+                    if word != 0 {
+                        sticky = true;
+                        break;
+                    }
+                }
+            }
+            if sticky || (sig & 1) == 1 {
+                sig += 1;
+            }
+        }
+    }
+
+    let mut biased_exp = (e_msb + 1023) as u64;
+    if sig == (1u64 << 53) {
+        sig >>= 1;
+        biased_exp += 1;
+        if biased_exp >= 0x7ff {
+            return Some(if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            });
+        }
+    }
+
+    let frac = sig & ((1u64 << 52) - 1);
+    Some(f64::from_bits(sign_bit | (biased_exp << 52) | frac))
+}
+
 /// Bit-exact, rank-invariant reproducible summation of `xs`.
 ///
 /// Guarantees identical IEEE 754 `binary64` bits for every permutation of `xs`
 /// and every parallel/MPI partition of `xs`.
 #[inline]
 pub fn repro_sum(xs: &[f64]) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    if xs.len() == 1 {
+        return xs[0];
+    }
+    if xs.len() <= 32
+        && let Some(v) = repro_sum_small_window(xs)
+    {
+        return v;
+    }
     let mut acc = ReproAcc::new();
     acc.add_slice(xs);
     acc.finalize()

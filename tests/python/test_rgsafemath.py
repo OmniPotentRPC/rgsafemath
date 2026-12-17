@@ -1,8 +1,18 @@
 """Python API tests for rgsafemath."""
 
+import importlib.metadata
 import math
+import re
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import rgsafemath as sm
+
+_SEMVER = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
 
 
 def test_fp_contraction_guard():
@@ -109,3 +119,275 @@ def test_repro_half_and_dlpack_v030():
     y = np.array([1.0, 3.0, 1.0, 2.0], dtype=np.float64)
     assert sm.dlpack_dot2(x, y) == 7.0
     assert sm.dlpack_repro_dot(x, y) == 7.0
+
+
+def _raises_value_error(fn) -> None:
+    try:
+        fn()
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError")
+
+
+def test_version_semver_and_metadata():
+    assert _SEMVER.fullmatch(sm.__version__)
+    assert sm.__version__ == importlib.metadata.version("rgsafemath")
+
+
+def test_batched_certified_slices():
+    xs2 = np.array(
+        [[0.0, 0.25, -0.5, 1.0], [2.0, -1.0, 0.5, 1e-8]],
+        dtype=np.float64,
+    )
+    pairs = [
+        (sm.exp_certified_slice, sm.exp_certified),
+        (sm.erfcx_certified_slice, sm.erfcx_certified),
+        (sm.phi1_certified_slice, sm.phi1_certified),
+        (sm.phi2_certified_slice, sm.phi2_certified),
+        (sm.sinpi_certified_slice, sm.sinpi_certified),
+        (sm.cospi_certified_slice, sm.cospi_certified),
+    ]
+    empty = np.array([], dtype=np.float64)
+    for slice_fn, scalar_fn in pairs:
+        out2 = slice_fn(xs2)
+        assert out2.shape == xs2.shape
+        assert out2.dtype == np.float64
+        flat = np.ascontiguousarray(xs2).ravel()
+        out1 = slice_fn(flat)
+        assert out1.shape == (flat.size,)
+        for value, got in zip(flat, out2.ravel(), strict=True):
+            assert got == scalar_fn(float(value))
+        np.testing.assert_array_equal(out1, out2.ravel())
+        emptied = slice_fn(empty)
+        assert emptied.shape == (0,)
+        assert emptied.dtype == np.float64
+    scalar = sm.exp_certified_slice(np.array(2.0))
+    assert scalar.shape == ()
+    assert float(scalar) == sm.exp_certified(2.0)
+    flipped = np.arange(6, dtype=np.float64).reshape(2, 3)[:, ::-1]
+    flipped_out = sm.sinpi_certified_slice(flipped)
+    assert flipped_out.shape == flipped.shape
+
+
+def test_sincospi_and_sinhc_pair():
+    s_val, c_val = sm.sincospi_certified(0.0)
+    assert s_val == 0.0 and c_val == 1.0
+    s_val, c_val = sm.sincospi_certified(0.5)
+    assert s_val == 1.0 and c_val == 0.0
+    s_val, c_val = sm.sincospi_certified(750.0)
+    assert s_val == 0.0 and c_val == 1.0
+
+    xs = np.array([[0.0, 0.5], [750.0, 0.25]], dtype=np.float64)
+    s_out, c_out = sm.sincospi_certified_slice(xs)
+    assert s_out.shape == xs.shape and c_out.shape == xs.shape
+    for value, got_s, got_c in zip(xs.ravel(), s_out.ravel(), c_out.ravel(), strict=True):
+        exp_s, exp_c = sm.sincospi_certified(float(value))
+        assert got_s == exp_s and got_c == exp_c
+    empty_s, empty_c = sm.sincospi_certified_slice(np.array([], dtype=np.float64))
+    assert empty_s.shape == (0,) and empty_c.shape == (0,)
+
+    sinhc, tail = sm.sinhc_pair_certified(0.0)
+    assert sinhc == 1.0
+    assert tail == 1.0 / 3.0
+    sinhc, tail = sm.sinhc_pair_certified(750.0)
+    assert sinhc > 0.0 and tail > 0.0
+    assert not math.isnan(sinhc) and not math.isnan(tail)
+    left, right = sm.sinhc_pair_certified(-0.5)
+    pos_s, pos_e = sm.sinhc_pair_certified(0.5)
+    assert left == pos_s and right == pos_e
+
+
+def test_kahan_siam_scalars():
+    assert sm.ldexp_f64(1.0, 10) == 1024.0
+    assert sm.ldexp_f64(1.0, -1074) == 5e-324
+    assert sm.ldexp_f64(1.0, 2000) == math.inf
+    assert sm.ldexp_f64(1.0, -2000) == 0.0
+    assert sm.ldexp_f64(-1.5, 7) == math.ldexp(-1.5, 7)
+    assert abs(sm.atan2_certified(-1.0, -1.0) - (-3.0 * math.pi / 4.0)) < 1e-15
+    assert abs(sm.asin_certified(0.5) - math.asin(0.5)) < 1e-15
+    assert abs(sm.acos_certified(0.5) - math.acos(0.5)) < 1e-15
+    assert abs(sm.asin_certified(1.0) - 0.5 * math.pi) < 1e-15
+    assert sm.acos_certified(1.0) == 0.0
+
+    tiny = 1e-12
+    assert abs(sm.log1mexp(tiny) - (math.log(tiny) - 0.5 * tiny)) < 1e-12
+    assert abs(sm.log_sinh_positive(1000.0) - (1000.0 - math.log(2.0))) < 1e-9
+    assert abs(sm.log_sinh_positive(1e-10) - math.log(1e-10)) < 1e-12
+    assert abs(sm.asinc_certified(1.0) - 1.0) < 1e-15
+    assert abs(sm.asinc_deriv_certified(1.0) - (-1.0 / 3.0)) < 1e-15
+
+    lo, hi = sm.solve_quadratic_real(1.0, -1e8, 1.0)
+    assert abs((lo - 1e-8) / 1e-8) < 1e-12
+    assert abs((hi - 1e8) / 1e8) < 1e-12
+    delta = 2.0**-24
+    d_lo, d_hi = sm.solve_quadratic_real(1.0, -2.0, 1.0 - 2.0**-48)
+    assert abs(d_lo - (1.0 - delta)) < 1e-12
+    assert abs(d_hi - (1.0 + delta)) < 1e-12
+    s_lo, s_hi = sm.solve_quadratic_real(1e250, -3e250, 2e250)
+    assert abs(s_lo - 1.0) < 1e-12 and abs(s_hi - 2.0) < 1e-12
+    assert sm.solve_quadratic_real(1.0, 0.0, 1.0) is None
+
+    area = sm.kahan_triangle_area(1.0e8, 1.0e8, 1.0)
+    assert abs((area - 0.5e8) / 0.5e8) < 1e-12
+    needle = sm.kahan_triangle_area(100000.0, 99999.9999999, 2.0e-7)
+    # Kahan (2000) needle. Naive Heron collapses; the stable value stays near 8.66e-3.
+    assert abs((needle - 0.008660232056579488) / needle) < 1e-12
+    big = sm.kahan_triangle_area(1e150, 1e150, 1e150)
+    expected_big = (math.sqrt(3.0) / 4.0) * 1e300
+    assert abs((big - expected_big) / expected_big) < 1e-12
+    assert math.isnan(sm.kahan_triangle_area(-1.0, 1.0, 1.0))
+
+    re_val, im_val = sm.robust_complex_div(1e307, 1e307, 1e307, -1e307)
+    assert abs(re_val) < 1e-12 and abs(im_val - 1.0) < 1e-12
+    re_val, im_val = sm.robust_complex_div(1e-307, 1e-307, 1e-307, 1e-307)
+    assert abs(re_val - 1.0) < 1e-12 and abs(im_val) < 1e-12
+
+    c_val, s_val, r_val = sm.safe_givens(3e305, 4e305)
+    assert abs((r_val - 5e305) / 5e305) < 1e-12
+    assert abs(c_val - 0.6) < 1e-12 and abs(s_val - 0.8) < 1e-12
+    c_val, s_val, r_val = sm.safe_givens(3e-305, 4e-305)
+    assert abs((r_val - 5e-305) / 5e-305) < 1e-12
+    assert abs(c_val - 0.6) < 1e-12 and abs(s_val - 0.8) < 1e-12
+
+    coeffs = [1.0, -5.0, 10.0, -10.0, 5.0, -1.0]
+    eps = 2.0**-10
+    got = sm.comp_horner(coeffs, 1.0 + eps)
+    true_val = 2.0**-50
+    assert abs((got - true_val) / true_val) < 1e-9
+
+    val, bnd = sm.comp_clenshaw([1.0, 2.0], 0.25)
+    assert abs(val - 1.5) <= 1e-15
+    assert 0.0 < bnd < 1e-12
+    assert sm.comp_clenshaw([], 0.5) == (0.0, 0.0)
+    assert sm.comp_clenshaw([3.5], 0.5) == (3.5, 0.0)
+
+    def t_half(k: int) -> float:
+        return (1.0, 0.5, -0.5, -1.0, -0.5, 0.5)[k % 6]
+
+    series = []
+    for k in range(16):
+        term = 1.0e16 if k % 2 == 0 else -1.0e16
+        if k == 0:
+            term += 4096.0
+        series.append(term / t_half(k))
+    val, bnd = sm.comp_clenshaw(series, 0.5)
+    err = abs(val - 4096.0)
+    assert err <= 1e-6
+    assert math.isfinite(bnd) and bnd >= 0.0
+    assert err <= bnd + 4096.0 * 2.0**-52
+
+
+def test_kahan_siam_arrays():
+    norm = sm.blue_norm2([1e305, 1e305, 1e305, 1e305])
+    assert abs((norm - 2e305) / 2e305) < 1e-12
+    assert abs(sm.blue_norm2([3.0, 4.0]) - 5.0) < 1e-15
+
+    theta = 1e-10
+    ang = sm.angle_rad([1.0, 0.0, 0.0], [1.0, theta, 0.0])
+    assert abs((ang - theta) / theta) < 1e-12
+    acute = sm.acute_angle_rad([1.0, 0.0, 0.0], [-1.0, theta, 0.0])
+    assert abs((acute - theta) / theta) < 1e-12
+    _raises_value_error(lambda: sm.angle_rad([1.0, 0.0], [1.0]))
+    _raises_value_error(lambda: sm.acute_angle_rad([1.0], [1.0, 2.0]))
+
+    t1 = 1e-11
+    t2 = 0.7
+    q_a = np.array(
+        [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 0.0]],
+        dtype=np.float64,
+    )
+    q_b = np.array(
+        [
+            [math.sqrt(1.0 - t1 * t1), 0.0],
+            [0.0, math.cos(t2)],
+            [t1, 0.0],
+            [0.0, math.sin(t2)],
+        ],
+        dtype=np.float64,
+    )
+    angles = sm.subspace_angles_rad(q_a, q_b)
+    assert angles.shape == (2,)
+    assert abs((angles[0] - t1) / t1) < 1e-8
+    assert abs(angles[1] - t2) < 1e-12
+    _raises_value_error(lambda: sm.subspace_angles_rad(np.ones((2, 1)), np.ones((3, 1))))
+
+    hard = np.array([1e16, 1e-16, -1e16], dtype=np.float64)
+    assert sm.exact_sum_sign(hard) == 1
+    assert abs(sm.fast_acc_sum(hard) - 1e-16) < 1e-30
+    assert sm.exact_sum_sign([1e16, -1e-16, -1e16]) == -1
+    assert sm.exact_sum_sign([1e16, -1e16, 1e-16, -1e-16]) == 0
+    xs = np.array([1.0 if i % 2 == 0 else -1.0 + 1e-12 for i in range(4096)])
+    assert abs(sm.fab_sum(xs) - sm.fast_acc_sum(xs)) < 1e-12
+    assert sm.fab_sum([1.0, 2.0, 3.0], block_size=0) == 6.0
+
+    offset = np.array([1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0, 1e9 + 4.0])
+    count, _mean, _m2, vpop, vsamp = sm.welford_stats(offset)
+    assert count == 4
+    assert abs(vpop - 1.25) < 1e-9
+    assert abs(vsamp - (1.25 * 4.0 / 3.0)) < 1e-9
+    left = sm.welford_stats(offset[:2])
+    right = sm.welford_stats(offset[2:])
+    merged_n, _merged_mean, merged_m2 = sm.chan_merge(*left[:3], *right[:3])
+    assert merged_n == 4
+    assert abs(merged_m2 / merged_n - 1.25) < 1e-9
+    empty_n, empty_mean, empty_m2, empty_pop, empty_samp = sm.welford_stats([])
+    assert empty_n == 0 and empty_mean == 0.0 and empty_m2 == 0.0 and empty_pop == 0.0
+    assert math.isnan(empty_samp)
+
+    mixed = np.array(
+        [[1e4, 1e-4, 1.0], [1e-4, 1e-4, 1e-2], [1.0, 1e-2, 1e4]],
+        dtype=np.float64,
+    )
+    original = mixed.copy()
+    eq, dr, dc, iters = sm.ruiz_equilibrate(mixed)
+    assert np.array_equal(mixed, original)
+    assert 1 <= iters <= 100
+    for row in eq:
+        assert abs(np.max(np.abs(row)) - 1.0) < 1e-8
+    rebuilt = dr[:, None] * original * dc[None, :]
+    np.testing.assert_allclose(rebuilt, eq, atol=1e-12, rtol=0.0)
+
+    eps = 1e-7
+    basis = np.array(
+        [[1.0, 1.0, 1.0], [eps, 0.0, 0.0], [0.0, eps, 0.0], [0.0, 0.0, eps]],
+        dtype=np.float64,
+    )
+    orth, rank = sm.mgs2_reorthogonalize(basis)
+    assert rank == 3
+    assert orth.shape == basis.shape
+    gram = orth.T @ orth
+    assert np.max(np.abs(gram - np.eye(3))) < 1e-12
+
+
+def test_concurrent_gil_release():
+    x = np.linspace(-2.0, 2.0, 8192)
+    eye = np.eye(24, dtype=np.float64)
+
+    def work(kind: int):
+        if kind == 0:
+            return sm.sum2(x)
+        if kind == 1:
+            return sm.repro_sum(x)
+        if kind == 2:
+            val, _bound = sm.ozaki2_gemm(eye, eye, certified=False)
+            return float(val[0, 0])
+        out = sm.erfcx_certified_slice(x)
+        return float(out[0])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        got = [fut.result() for fut in (pool.submit(work, i) for i in range(4))]
+    assert got[0] == sm.sum2(x)
+    assert got[1] == sm.repro_sum(x)
+    assert got[2] == 1.0
+    assert got[3] == sm.erfcx_certified(float(x[0]))
+
+
+def test_csr_dot2_residual_validates_indices_and_indptr():
+    x = np.ones((2, 1), dtype=np.float64)
+    b = np.ones((1, 1), dtype=np.float64)
+    with pytest.raises(ValueError):
+        sm.csr_dot2_residual([0, 1, 2], [0], [1.0], x, b)
+    with pytest.raises(ValueError):
+        sm.csr_dot2_residual([0, 5], [0], [1.0], x, b)
+    with pytest.raises(ValueError):
+        sm.csr_dot2_residual([0, 1], [3], [1.0], x, b)

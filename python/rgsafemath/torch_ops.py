@@ -131,7 +131,7 @@ dot2_op.register_autograd(_dot2_backward, setup_context=_dot2_setup)
 def erfcx_op(x: torch.Tensor) -> torch.Tensor:
     arr = x.detach().cpu().to(torch.float64).contiguous().numpy()
     flat = arr.reshape(-1)
-    out = np.array([_sm.erfcx_certified(float(v)) for v in flat], dtype=np.float64).reshape(arr.shape)
+    out = _sm.erfcx_certified_slice(flat).reshape(arr.shape)
     return torch.from_numpy(out).to(device=x.device, dtype=x.dtype)
 
 
@@ -263,12 +263,27 @@ def _ozaki2_matmul_backward(ctx, grad_output: torch.Tensor):
 
 ozaki2_matmul_op.register_autograd(_ozaki2_matmul_backward, setup_context=_ozaki2_matmul_setup)
 
+sum2 = sum2_op
+repro_sum = repro_sum_op
+dot2 = dot2_op
+erfcx = erfcx_op
+lambert_w0 = lambert_w0_op
+log_sum_exp = log_sum_exp_op
+ozaki2_matmul = ozaki2_matmul_op
+
 __all__ = [
+    "dot2",
     "dot2_op",
+    "erfcx",
     "erfcx_op",
+    "lambert_w0",
     "lambert_w0_op",
+    "log_sum_exp",
     "log_sum_exp_op",
+    "ozaki2_matmul",
     "ozaki2_matmul_op",
+    "repro_sum",
     "repro_sum_op",
+    "sum2",
     "sum2_op",
 ]

@@ -4,23 +4,186 @@
 //! PyO3 + NumPy Python bindings for `rgsafemath`.
 
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
-    ndarray,
+    Element, IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArrayMethods, ndarray,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use rgsafemath_core::{
-    OzakiMode, ReproAcc, Sum2, atan_certified, bf16_to_f64, cospi_certified, csr_dot2_residual,
-    dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, erf_certified, erfc_certified,
-    erfcx_certified, exact_dot_f64, exact_fma_ro, exact_sum_f64, exp_certified, expm1_certified,
-    f16_to_f64, gemm_bf16_certified, gemm_dot2, gemm_f16_certified, gemv_dot2, gram_upper_f64_simd,
-    gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi, lambert_w0_certified,
-    lambert_wm1_certified, ln_certified, ln1p_certified, log_add_exp_certified,
-    log_sum_exp_certified, one_minus_sum, ozaki2_dot, ozaki2_gemm, phi1_certified, phi2_certified,
-    repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, sum_bf16_certified,
-    sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction,
+    OzakiMode, ReproAcc, Sum2, WelfordState, acos_certified, acute_angle_rad, angle_rad,
+    asin_certified, asinc_certified, asinc_deriv_certified, atan_certified, atan2_certified,
+    bf16_to_f64, blue_norm2, chan_merge, comp_clenshaw, comp_horner, cospi_certified,
+    cospi_certified_slice, csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2,
+    dot2_dekker, erf_certified, erfc_certified, erfcx_certified, erfcx_certified_slice,
+    exact_dot_f64, exact_fma_ro, exact_sum_f64, exact_sum_sign, exp_certified, exp_certified_slice,
+    expm1_certified, f16_to_f64, fab_sum, fast_acc_sum, gemm_bf16_certified, gemm_dot2,
+    gemm_f16_certified, gemv_dot2, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
+    half_minus_atan_over_pi, kahan_triangle_area, lambert_w0_certified, lambert_wm1_certified,
+    ldexp_f64, ln_certified, ln1p_certified, log_add_exp_certified, log_sinh_positive,
+    log_sum_exp_certified, log1mexp, mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm,
+    phi1_certified, phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot,
+    repro_sum, repro_sum_bf16, repro_sum_f16, robust_complex_div, ruiz_equilibrate_with_iters,
+    safe_givens, sincospi_certified, sincospi_certified_slice, sinhc_pair_certified,
+    sinpi_certified, sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad,
+    sum_bf16_certified, sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction,
+    welford_stats,
 };
+
+/// Rebuild a slice from an address taken while its owner is still borrowed.
+///
+/// # Safety
+/// `addr` must address `len` readable `T` values that stay immutable for `'a`.
+unsafe fn ref_at<'a, T>(addr: usize, len: usize) -> &'a [T] {
+    unsafe { core::slice::from_raw_parts(addr as *const T, len) }
+}
+
+/// # Safety
+/// `addr` must address `len` `T` values that this call may mutate for `'a`.
+unsafe fn mut_at<'a, T>(addr: usize, len: usize) -> &'a mut [T] {
+    unsafe { core::slice::from_raw_parts_mut(addr as *mut T, len) }
+}
+
+/// Run `body` on `data` while the GIL is released.
+///
+/// The caller must keep `data` borrowed until this returns. Only the address
+/// is captured, so the closure does not hold a Python object.
+fn without_gil<T, R: Send>(py: Python<'_>, data: &[T], body: impl FnOnce(&[T]) -> R + Send) -> R {
+    let addr = data.as_ptr() as usize;
+    let len = data.len();
+    py.allow_threads(move || {
+        // SAFETY: the caller holds the source borrow for this whole call.
+        let data = unsafe { ref_at(addr, len) };
+        body(data)
+    })
+}
+
+fn without_gil2<T, R: Send>(
+    py: Python<'_>,
+    a: &[T],
+    b: &[T],
+    body: impl FnOnce(&[T], &[T]) -> R + Send,
+) -> R {
+    let a_addr = a.as_ptr() as usize;
+    let a_len = a.len();
+    let b_addr = b.as_ptr() as usize;
+    let b_len = b.len();
+    py.allow_threads(move || {
+        // SAFETY: both source borrows are held by the caller for this whole call.
+        let a = unsafe { ref_at(a_addr, a_len) };
+        let b = unsafe { ref_at(b_addr, b_len) };
+        body(a, b)
+    })
+}
+
+fn without_gil_mut<R: Send>(
+    py: Python<'_>,
+    data: &[f64],
+    out: &mut [f64],
+    body: impl FnOnce(&[f64], &mut [f64]) -> R + Send,
+) -> R {
+    let in_addr = data.as_ptr() as usize;
+    let in_len = data.len();
+    let out_addr = out.as_mut_ptr() as usize;
+    let out_len = out.len();
+    py.allow_threads(move || {
+        // SAFETY: `data` stays borrowed by the caller. `out` is written only here.
+        let data = unsafe { ref_at(in_addr, in_len) };
+        let out = unsafe { mut_at(out_addr, out_len) };
+        body(data, out)
+    })
+}
+
+fn without_gil_ab_mut_t<T, R: Send>(
+    py: Python<'_>,
+    a: &[T],
+    b: &[T],
+    out: &mut [f64],
+    body: impl FnOnce(&[T], &[T], &mut [f64]) -> R + Send,
+) -> R {
+    let a_addr = a.as_ptr() as usize;
+    let a_len = a.len();
+    let b_addr = b.as_ptr() as usize;
+    let b_len = b.len();
+    let out_addr = out.as_mut_ptr() as usize;
+    let out_len = out.len();
+    py.allow_threads(move || {
+        // SAFETY: `a` and `b` stay borrowed by the caller. `out` is exclusive here.
+        let a = unsafe { ref_at(a_addr, a_len) };
+        let b = unsafe { ref_at(b_addr, b_len) };
+        let out = unsafe { mut_at(out_addr, out_len) };
+        body(a, b, out)
+    })
+}
+
+fn without_gil_ab_mut<R: Send>(
+    py: Python<'_>,
+    a: &[f64],
+    b: &[f64],
+    out: &mut [f64],
+    body: impl FnOnce(&[f64], &[f64], &mut [f64]) -> R + Send,
+) -> R {
+    without_gil_ab_mut_t(py, a, b, out, body)
+}
+
+fn slice_f64_1d<'a>(arr: &'a PyReadonlyArray1<'_, f64>, label: &str) -> PyResult<&'a [f64]> {
+    arr.as_slice()
+        .map_err(|_| PyValueError::new_err(format!("{label} must be contiguous 1D float64")))
+}
+
+fn slice_f64_2d<'a>(arr: &'a PyReadonlyArray2<'_, f64>, label: &str) -> PyResult<&'a [f64]> {
+    arr.as_slice()
+        .map_err(|_| PyValueError::new_err(format!("{label} must be C-contiguous 2D float64")))
+}
+
+fn slice_u16_2d<'a>(arr: &'a PyReadonlyArray2<'_, u16>, label: &str) -> PyResult<&'a [u16]> {
+    arr.as_slice()
+        .map_err(|_| PyValueError::new_err(format!("{label} must be C-contiguous 2D uint16")))
+}
+
+fn require_len(left: usize, right: usize, message: &'static str) -> PyResult<()> {
+    if left == right {
+        Ok(())
+    } else {
+        Err(PyValueError::new_err(message))
+    }
+}
+
+fn pyarray2<'py, T: Element>(
+    py: Python<'py>,
+    shape: (usize, usize),
+    data: Vec<T>,
+) -> PyResult<Bound<'py, PyArray2<T>>> {
+    let arr = ndarray::Array2::from_shape_vec(shape, data)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py))
+}
+
+fn row_major_to_col_major(row: &[f64], m: usize, k: usize) -> Vec<f64> {
+    let mut col = vec![0.0_f64; m * k];
+    if m == 0 || k == 0 {
+        return col;
+    }
+    for (j, column) in col.chunks_exact_mut(m).enumerate() {
+        for (i, dst) in column.iter_mut().enumerate() {
+            *dst = row[i * k + j];
+        }
+    }
+    col
+}
+
+fn col_major_to_row_major(col: &[f64], m: usize, k: usize) -> Vec<f64> {
+    let mut row = vec![0.0_f64; m * k];
+    if m == 0 || k == 0 {
+        return row;
+    }
+    for (j, column) in col.chunks_exact(m).enumerate() {
+        for (i, &src) in column.iter().enumerate() {
+            row[i * k + j] = src;
+        }
+    }
+    row
+}
 
 #[pyfunction]
 fn py_verify_no_fp_contraction() -> bool {
@@ -38,83 +201,70 @@ fn py_exact_fma(a: f64, b: f64, c: f64) -> f64 {
 }
 
 #[pyfunction]
-fn py_sum2(values: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
-    let s = values
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("values must be contiguous 1D float64"))?;
-    Ok(sum2(s))
+fn py_sum2(py: Python<'_>, values: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
+    let data = slice_f64_1d(&values, "values")?;
+    Ok(without_gil(py, data, sum2))
 }
 
 #[pyfunction]
-fn py_sum_k(values: PyReadonlyArray1<'_, f64>, k: usize) -> PyResult<f64> {
-    let s = values
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("values must be contiguous 1D float64"))?;
-    Ok(sum_k(s, k))
+fn py_sum_k(py: Python<'_>, values: PyReadonlyArray1<'_, f64>, k: usize) -> PyResult<f64> {
+    let data = slice_f64_1d(&values, "values")?;
+    Ok(without_gil(py, data, |data| sum_k(data, k)))
 }
 
 #[pyfunction]
-fn py_dot2(x: PyReadonlyArray1<'_, f64>, y: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
-    let xs = x
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("x must be contiguous 1D float64"))?;
-    let ys = y
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("y must be contiguous 1D float64"))?;
-    if xs.len() != ys.len() {
-        return Err(PyValueError::new_err("x and y must have identical lengths"));
-    }
-    Ok(dot2(xs, ys))
+fn py_dot2(
+    py: Python<'_>,
+    x: PyReadonlyArray1<'_, f64>,
+    y: PyReadonlyArray1<'_, f64>,
+) -> PyResult<f64> {
+    let xs = slice_f64_1d(&x, "x")?;
+    let ys = slice_f64_1d(&y, "y")?;
+    require_len(xs.len(), ys.len(), "x and y must have identical lengths")?;
+    Ok(without_gil2(py, xs, ys, dot2))
 }
 
 #[pyfunction]
-fn py_dot2_dekker(x: PyReadonlyArray1<'_, f64>, y: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
-    let xs = x
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("x must be contiguous 1D float64"))?;
-    let ys = y
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("y must be contiguous 1D float64"))?;
-    if xs.len() != ys.len() {
-        return Err(PyValueError::new_err("x and y must have identical lengths"));
-    }
-    Ok(dot2_dekker(xs, ys))
+fn py_dot2_dekker(
+    py: Python<'_>,
+    x: PyReadonlyArray1<'_, f64>,
+    y: PyReadonlyArray1<'_, f64>,
+) -> PyResult<f64> {
+    let xs = slice_f64_1d(&x, "x")?;
+    let ys = slice_f64_1d(&y, "y")?;
+    require_len(xs.len(), ys.len(), "x and y must have identical lengths")?;
+    Ok(without_gil2(py, xs, ys, dot2_dekker))
 }
 
 #[pyfunction]
-fn py_dot_k(x: PyReadonlyArray1<'_, f64>, y: PyReadonlyArray1<'_, f64>, k: usize) -> PyResult<f64> {
-    let xs = x
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("x must be contiguous 1D float64"))?;
-    let ys = y
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("y must be contiguous 1D float64"))?;
-    if xs.len() != ys.len() {
-        return Err(PyValueError::new_err("x and y must have identical lengths"));
-    }
-    Ok(dot_k(xs, ys, k))
+fn py_dot_k(
+    py: Python<'_>,
+    x: PyReadonlyArray1<'_, f64>,
+    y: PyReadonlyArray1<'_, f64>,
+    k: usize,
+) -> PyResult<f64> {
+    let xs = slice_f64_1d(&x, "x")?;
+    let ys = slice_f64_1d(&y, "y")?;
+    require_len(xs.len(), ys.len(), "x and y must have identical lengths")?;
+    Ok(without_gil2(py, xs, ys, |xs, ys| dot_k(xs, ys, k)))
 }
 
 #[pyfunction]
-fn py_exact_sum(values: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
-    let s = values
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("values must be contiguous 1D float64"))?;
-    Ok(exact_sum_f64(s))
+fn py_exact_sum(py: Python<'_>, values: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
+    let data = slice_f64_1d(&values, "values")?;
+    Ok(without_gil(py, data, exact_sum_f64))
 }
 
 #[pyfunction]
-fn py_exact_dot(x: PyReadonlyArray1<'_, f64>, y: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
-    let xs = x
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("x must be contiguous 1D float64"))?;
-    let ys = y
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("y must be contiguous 1D float64"))?;
-    if xs.len() != ys.len() {
-        return Err(PyValueError::new_err("x and y must have identical lengths"));
-    }
-    Ok(exact_dot_f64(xs, ys))
+fn py_exact_dot(
+    py: Python<'_>,
+    x: PyReadonlyArray1<'_, f64>,
+    y: PyReadonlyArray1<'_, f64>,
+) -> PyResult<f64> {
+    let xs = slice_f64_1d(&x, "x")?;
+    let ys = slice_f64_1d(&y, "y")?;
+    require_len(xs.len(), ys.len(), "x and y must have identical lengths")?;
+    Ok(without_gil2(py, xs, ys, exact_dot_f64))
 }
 
 #[pyfunction]
@@ -135,7 +285,9 @@ fn py_gemv_dot2<'py>(
         return Err(PyValueError::new_err("dimension mismatch between a and x"));
     }
     let mut out = vec![0.0_f64; m];
-    gemv_dot2(a_s, m, k, x_s, &mut out);
+    without_gil_ab_mut(py, a_s, x_s, &mut out, |a_s, x_s, out| {
+        gemv_dot2(a_s, m, k, x_s, out);
+    });
     Ok(out.into_pyarray(py))
 }
 
@@ -148,43 +300,36 @@ fn py_gemm_dot2<'py>(
     let (m, k) = (a.shape()[0], a.shape()[1]);
     let (kb, n) = (b.shape()[0], b.shape()[1]);
     if k != kb {
-        return Err(PyValueError::new_err("inner dimensions of a and b must match"));
+        return Err(PyValueError::new_err(
+            "inner dimensions of a and b must match",
+        ));
     }
-    let a_s = a
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("a must be C-contiguous 2D float64"))?;
-    let b_s = b
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("b must be C-contiguous 2D float64"))?;
+    let a_s = slice_f64_2d(&a, "a")?;
+    let b_s = slice_f64_2d(&b, "b")?;
     let mut out = vec![0.0_f64; m * n];
-    gemm_dot2(a_s, b_s, m, k, n, &mut out);
-    let arr = ndarray::Array2::from_shape_vec((m, n), out)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py))
+    without_gil_ab_mut(py, a_s, b_s, &mut out, |a_s, b_s, out| {
+        gemm_dot2(a_s, b_s, m, k, n, out);
+    });
+    pyarray2(py, (m, n), out)
 }
 
 #[pyfunction]
 #[pyo3(signature = (x, y, certified=true))]
 fn py_ozaki2_dot(
+    py: Python<'_>,
     x: PyReadonlyArray1<'_, f64>,
     y: PyReadonlyArray1<'_, f64>,
     certified: bool,
 ) -> PyResult<(f64, Option<f64>)> {
-    let xs = x
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("x must be contiguous 1D float64"))?;
-    let ys = y
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("y must be contiguous 1D float64"))?;
-    if xs.len() != ys.len() {
-        return Err(PyValueError::new_err("x and y must have identical lengths"));
-    }
+    let xs = slice_f64_1d(&x, "x")?;
+    let ys = slice_f64_1d(&y, "y")?;
+    require_len(xs.len(), ys.len(), "x and y must have identical lengths")?;
     let mode = if certified {
         OzakiMode::Certified
     } else {
         OzakiMode::Accurate
     };
-    let (val, bnd, _) = ozaki2_dot(xs, ys, mode);
+    let (val, bnd, _) = without_gil2(py, xs, ys, |xs, ys| ozaki2_dot(xs, ys, mode));
     Ok((val, bnd))
 }
 
@@ -199,29 +344,23 @@ fn py_ozaki2_gemm<'py>(
     let (m, k) = (a.shape()[0], a.shape()[1]);
     let (kb, n) = (b.shape()[0], b.shape()[1]);
     if k != kb {
-        return Err(PyValueError::new_err("inner dimensions of a and b must match"));
+        return Err(PyValueError::new_err(
+            "inner dimensions of a and b must match",
+        ));
     }
-    let a_s = a
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("a must be C-contiguous 2D float64"))?;
-    let b_s = b
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("b must be C-contiguous 2D float64"))?;
+    let a_s = slice_f64_2d(&a, "a")?;
+    let b_s = slice_f64_2d(&b, "b")?;
     let mode = if certified {
         OzakiMode::Certified
     } else {
         OzakiMode::Accurate
     };
-    let res = ozaki2_gemm(a_s, b_s, m, k, n, mode);
-    let val_arr = ndarray::Array2::from_shape_vec((m, n), res.value)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-        .into_pyarray(py);
+    let res = without_gil2(py, a_s, b_s, |a_s, b_s| {
+        ozaki2_gemm(a_s, b_s, m, k, n, mode)
+    });
+    let val_arr = pyarray2(py, (m, n), res.value)?;
     let bnd_arr = match res.abs_bound {
-        Some(bv) => Some(
-            ndarray::Array2::from_shape_vec((m, n), bv)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?
-                .into_pyarray(py),
-        ),
+        Some(bv) => Some(pyarray2(py, (m, n), bv)?),
         None => None,
     };
     Ok((val_arr, bnd_arr))
@@ -233,14 +372,10 @@ fn py_gram_upper_u64<'py>(
     rows: PyReadonlyArray2<'_, u16>,
 ) -> PyResult<(Bound<'py, PyArray2<u64>>, Bound<'py, PyArray1<u64>>)> {
     let cols = rows.shape()[1];
-    let s = rows
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("rows must be C-contiguous 2D uint16"))?;
-    let (g, m) = gram_upper_u64(s, cols);
-    let g_arr = ndarray::Array2::from_shape_vec((cols, cols), g)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-        .into_pyarray(py);
-    Ok((g_arr, m.into_pyarray(py)))
+    let s = slice_u16_2d(&rows, "rows")?;
+    let (g, mags) = without_gil(py, s, |s| gram_upper_u64(s, cols));
+    let g_arr = pyarray2(py, (cols, cols), g)?;
+    Ok((g_arr, mags.into_pyarray(py)))
 }
 
 #[pyfunction]
@@ -249,14 +384,10 @@ fn py_gram_upper_f64_simd<'py>(
     rows: PyReadonlyArray2<'_, u16>,
 ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<f64>>)> {
     let cols = rows.shape()[1];
-    let s = rows
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("rows must be C-contiguous 2D uint16"))?;
-    let (g, m) = gram_upper_f64_simd(s, cols);
-    let g_arr = ndarray::Array2::from_shape_vec((cols, cols), g)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-        .into_pyarray(py);
-    Ok((g_arr, m.into_pyarray(py)))
+    let s = slice_u16_2d(&rows, "rows")?;
+    let (g, mags) = without_gil(py, s, |s| gram_upper_f64_simd(s, cols));
+    let g_arr = pyarray2(py, (cols, cols), g)?;
+    Ok((g_arr, mags.into_pyarray(py)))
 }
 
 #[pyfunction]
@@ -265,14 +396,11 @@ fn py_gram_upper_ozaki_ii<'py>(
     rows: PyReadonlyArray2<'_, u16>,
 ) -> PyResult<(Bound<'py, PyArray2<u64>>, Bound<'py, PyArray1<u64>>)> {
     let cols = rows.shape()[1];
-    let s = rows
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("rows must be C-contiguous 2D uint16"))?;
-    let (g, m) = gram_upper_ozaki_ii(s, cols).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let g_arr = ndarray::Array2::from_shape_vec((cols, cols), g)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-        .into_pyarray(py);
-    Ok((g_arr, m.into_pyarray(py)))
+    let s = slice_u16_2d(&rows, "rows")?;
+    let (g, mags) = without_gil(py, s, |s| gram_upper_ozaki_ii(s, cols))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let g_arr = pyarray2(py, (cols, cols), g)?;
+    Ok((g_arr, mags.into_pyarray(py)))
 }
 
 #[pyfunction]
@@ -286,25 +414,74 @@ fn py_csr_dot2_residual<'py>(
 ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
     let m = b.shape()[0];
     let rhs_cols = b.shape()[1];
+    if x.shape()[1] != rhs_cols {
+        return Err(PyValueError::new_err(
+            "x and b must have the same number of right-hand-side columns",
+        ));
+    }
+    let indptr_s = indptr.as_slice()?;
+    let indices_s = indices.as_slice()?;
+    let data_s = data.as_slice()?;
+    let x_s = x.as_slice()?;
+    let b_s = b.as_slice()?;
+    if indptr_s.len() != m + 1 {
+        return Err(PyValueError::new_err("indptr length must equal m + 1"));
+    }
+    if indices_s.len() != data_s.len() {
+        return Err(PyValueError::new_err(
+            "indices and data must have identical lengths",
+        ));
+    }
+    let nnz = indices_s.len();
+    let x_rows = x.shape()[0];
+    for row in 0..m {
+        let start = indptr_s[row];
+        let end = indptr_s[row + 1];
+        if start > end || end > nnz {
+            return Err(PyValueError::new_err(
+                "indptr entries must be non-decreasing and <= len(indices)",
+            ));
+        }
+    }
+    if indices_s.iter().any(|&col| col >= x_rows) {
+        return Err(PyValueError::new_err(
+            "column index in indices out of bounds for x",
+        ));
+    }
     let mut out_r = vec![0.0_f64; m * rhs_cols];
     let mut out_abs = vec![0.0_f64; m * rhs_cols];
-    csr_dot2_residual(
-        indptr.as_slice()?,
-        indices.as_slice()?,
-        data.as_slice()?,
-        x.as_slice()?,
-        b.as_slice()?,
-        m,
-        rhs_cols,
-        &mut out_r,
-        Some(&mut out_abs),
-    );
-    let r_arr = ndarray::Array2::from_shape_vec((m, rhs_cols), out_r)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-        .into_pyarray(py);
-    let a_arr = ndarray::Array2::from_shape_vec((m, rhs_cols), out_abs)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
-        .into_pyarray(py);
+    let ip = (indptr_s.as_ptr() as usize, indptr_s.len());
+    let ix = (indices_s.as_ptr() as usize, indices_s.len());
+    let dv = (data_s.as_ptr() as usize, data_s.len());
+    let xv = (x_s.as_ptr() as usize, x_s.len());
+    let bv = (b_s.as_ptr() as usize, b_s.len());
+    let r_addr = out_r.as_mut_ptr() as usize;
+    let a_addr = out_abs.as_mut_ptr() as usize;
+    let n_out = out_r.len();
+    py.allow_threads(move || {
+        // SAFETY: NumPy inputs stay borrowed by the caller. Output vecs are
+        // written only inside this closure and read after the GIL returns.
+        let indptr = unsafe { ref_at::<usize>(ip.0, ip.1) };
+        let indices = unsafe { ref_at::<usize>(ix.0, ix.1) };
+        let data = unsafe { ref_at::<f64>(dv.0, dv.1) };
+        let x = unsafe { ref_at::<f64>(xv.0, xv.1) };
+        let b = unsafe { ref_at::<f64>(bv.0, bv.1) };
+        let out_r = unsafe { mut_at::<f64>(r_addr, n_out) };
+        let out_abs = unsafe { mut_at::<f64>(a_addr, n_out) };
+        csr_dot2_residual(
+            indptr,
+            indices,
+            data,
+            x,
+            b,
+            m,
+            rhs_cols,
+            out_r,
+            Some(out_abs),
+        );
+    });
+    let r_arr = pyarray2(py, (m, rhs_cols), out_r)?;
+    let a_arr = pyarray2(py, (m, rhs_cols), out_abs)?;
     Ok((r_arr, a_arr))
 }
 
@@ -339,11 +516,9 @@ fn py_half_minus_atan_over_pi(t: f64) -> f64 {
 }
 
 #[pyfunction]
-fn py_one_minus_sum(probs: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
-    let ps = probs
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("probs must be contiguous 1D float64"))?;
-    Ok(one_minus_sum(ps))
+fn py_one_minus_sum(py: Python<'_>, probs: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
+    let ps = slice_f64_1d(&probs, "probs")?;
+    Ok(without_gil(py, ps, one_minus_sum))
 }
 
 #[pyfunction]
@@ -397,93 +572,91 @@ fn py_log_add_exp_certified(a: f64, b: f64) -> f64 {
 }
 
 #[pyfunction]
-fn py_log_sum_exp_certified(xs: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
-    let s = xs
+fn py_log_sum_exp_certified(py: Python<'_>, xs: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
+    let data = slice_f64_1d(&xs, "xs")?;
+    Ok(without_gil(py, data, log_sum_exp_certified))
+}
+
+#[pyfunction]
+fn py_repro_sum(py: Python<'_>, xs: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
+    let data = slice_f64_1d(&xs, "xs")?;
+    Ok(without_gil(py, data, repro_sum))
+}
+
+#[pyfunction]
+fn py_repro_dot(
+    py: Python<'_>,
+    x: PyReadonlyArray1<'_, f64>,
+    y: PyReadonlyArray1<'_, f64>,
+) -> PyResult<f64> {
+    let xs = slice_f64_1d(&x, "x")?;
+    let ys = slice_f64_1d(&y, "y")?;
+    require_len(xs.len(), ys.len(), "x and y must have identical lengths")?;
+    Ok(without_gil2(py, xs, ys, repro_dot))
+}
+
+#[pyfunction]
+fn py_sum_f16(py: Python<'_>, bits: PyReadonlyArray1<'_, u16>) -> PyResult<f64> {
+    let s = bits
         .as_slice()
-        .map_err(|_| PyValueError::new_err("xs must be contiguous 1D float64"))?;
-    Ok(log_sum_exp_certified(s))
+        .map_err(|_| PyValueError::new_err("bits must be contiguous uint16"))?;
+    Ok(without_gil(py, s, sum_f16_certified))
 }
 
 #[pyfunction]
-fn py_repro_sum(xs: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
-    let s = xs
+fn py_sum_bf16(py: Python<'_>, bits: PyReadonlyArray1<'_, u16>) -> PyResult<f64> {
+    let s = bits
         .as_slice()
-        .map_err(|_| PyValueError::new_err("xs must be contiguous 1D float64"))?;
-    Ok(repro_sum(s))
+        .map_err(|_| PyValueError::new_err("bits must be contiguous uint16"))?;
+    Ok(without_gil(py, s, sum_bf16_certified))
 }
 
 #[pyfunction]
-fn py_repro_dot(x: PyReadonlyArray1<'_, f64>, y: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
-    let xs = x
+fn py_repro_sum_f16(py: Python<'_>, bits: PyReadonlyArray1<'_, u16>) -> PyResult<f64> {
+    let s = bits
         .as_slice()
-        .map_err(|_| PyValueError::new_err("x must be contiguous 1D float64"))?;
-    let ys = y
+        .map_err(|_| PyValueError::new_err("bits must be contiguous uint16"))?;
+    Ok(without_gil(py, s, repro_sum_f16))
+}
+
+#[pyfunction]
+fn py_repro_sum_bf16(py: Python<'_>, bits: PyReadonlyArray1<'_, u16>) -> PyResult<f64> {
+    let s = bits
         .as_slice()
-        .map_err(|_| PyValueError::new_err("y must be contiguous 1D float64"))?;
-    if xs.len() != ys.len() {
-        return Err(PyValueError::new_err("x and y must have identical lengths"));
-    }
-    Ok(repro_dot(xs, ys))
+        .map_err(|_| PyValueError::new_err("bits must be contiguous uint16"))?;
+    Ok(without_gil(py, s, repro_sum_bf16))
 }
 
 #[pyfunction]
-fn py_sum_f16(bits: PyReadonlyArray1<'_, u16>) -> PyResult<f64> {
-    Ok(sum_f16_certified(
-        bits.as_slice()
-            .map_err(|_| PyValueError::new_err("bits must be contiguous uint16"))?,
-    ))
-}
-
-#[pyfunction]
-fn py_sum_bf16(bits: PyReadonlyArray1<'_, u16>) -> PyResult<f64> {
-    Ok(sum_bf16_certified(
-        bits.as_slice()
-            .map_err(|_| PyValueError::new_err("bits must be contiguous uint16"))?,
-    ))
-}
-
-#[pyfunction]
-fn py_repro_sum_f16(bits: PyReadonlyArray1<'_, u16>) -> PyResult<f64> {
-    Ok(repro_sum_f16(
-        bits.as_slice()
-            .map_err(|_| PyValueError::new_err("bits must be contiguous uint16"))?,
-    ))
-}
-
-#[pyfunction]
-fn py_repro_sum_bf16(bits: PyReadonlyArray1<'_, u16>) -> PyResult<f64> {
-    Ok(repro_sum_bf16(
-        bits.as_slice()
-            .map_err(|_| PyValueError::new_err("bits must be contiguous uint16"))?,
-    ))
-}
-
-#[pyfunction]
-fn py_dot_f16(a: PyReadonlyArray1<'_, u16>, b: PyReadonlyArray1<'_, u16>) -> PyResult<f64> {
+fn py_dot_f16(
+    py: Python<'_>,
+    a: PyReadonlyArray1<'_, u16>,
+    b: PyReadonlyArray1<'_, u16>,
+) -> PyResult<f64> {
     let as_ = a
         .as_slice()
         .map_err(|_| PyValueError::new_err("a must be contiguous uint16"))?;
     let bs = b
         .as_slice()
         .map_err(|_| PyValueError::new_err("b must be contiguous uint16"))?;
-    if as_.len() != bs.len() {
-        return Err(PyValueError::new_err("a and b must have identical lengths"));
-    }
-    Ok(dot_f16_certified(as_, bs))
+    require_len(as_.len(), bs.len(), "a and b must have identical lengths")?;
+    Ok(without_gil2(py, as_, bs, dot_f16_certified))
 }
 
 #[pyfunction]
-fn py_dot_bf16(a: PyReadonlyArray1<'_, u16>, b: PyReadonlyArray1<'_, u16>) -> PyResult<f64> {
+fn py_dot_bf16(
+    py: Python<'_>,
+    a: PyReadonlyArray1<'_, u16>,
+    b: PyReadonlyArray1<'_, u16>,
+) -> PyResult<f64> {
     let as_ = a
         .as_slice()
         .map_err(|_| PyValueError::new_err("a must be contiguous uint16"))?;
     let bs = b
         .as_slice()
         .map_err(|_| PyValueError::new_err("b must be contiguous uint16"))?;
-    if as_.len() != bs.len() {
-        return Err(PyValueError::new_err("a and b must have identical lengths"));
-    }
-    Ok(dot_bf16_certified(as_, bs))
+    require_len(as_.len(), bs.len(), "a and b must have identical lengths")?;
+    Ok(without_gil2(py, as_, bs, dot_bf16_certified))
 }
 
 #[pyfunction]
@@ -495,13 +668,17 @@ fn py_gemm_f16<'py>(
     let (m, k) = (a.shape()[0], a.shape()[1]);
     let (kb, n) = (b.shape()[0], b.shape()[1]);
     if k != kb {
-        return Err(PyValueError::new_err("inner dimensions of a and b must match"));
+        return Err(PyValueError::new_err(
+            "inner dimensions of a and b must match",
+        ));
     }
+    let a_s = slice_u16_2d(&a, "a")?;
+    let b_s = slice_u16_2d(&b, "b")?;
     let mut out = vec![0.0_f64; m * n];
-    gemm_f16_certified(a.as_slice()?, b.as_slice()?, m, k, n, &mut out);
-    let arr = ndarray::Array2::from_shape_vec((m, n), out)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py))
+    without_gil_ab_mut_t(py, a_s, b_s, &mut out, |a_s, b_s, out| {
+        gemm_f16_certified(a_s, b_s, m, k, n, out);
+    });
+    pyarray2(py, (m, n), out)
 }
 
 #[pyfunction]
@@ -513,13 +690,338 @@ fn py_gemm_bf16<'py>(
     let (m, k) = (a.shape()[0], a.shape()[1]);
     let (kb, n) = (b.shape()[0], b.shape()[1]);
     if k != kb {
-        return Err(PyValueError::new_err("inner dimensions of a and b must match"));
+        return Err(PyValueError::new_err(
+            "inner dimensions of a and b must match",
+        ));
     }
+    let a_s = slice_u16_2d(&a, "a")?;
+    let b_s = slice_u16_2d(&b, "b")?;
     let mut out = vec![0.0_f64; m * n];
-    gemm_bf16_certified(a.as_slice()?, b.as_slice()?, m, k, n, &mut out);
-    let arr = ndarray::Array2::from_shape_vec((m, n), out)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py))
+    without_gil_ab_mut_t(py, a_s, b_s, &mut out, |a_s, b_s, out| {
+        gemm_bf16_certified(a_s, b_s, m, k, n, out);
+    });
+    pyarray2(py, (m, n), out)
+}
+
+fn map_slice<'py>(
+    py: Python<'py>,
+    xs: &PyReadonlyArray1<'_, f64>,
+    kernel: fn(&[f64], &mut [f64]),
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let data = slice_f64_1d(xs, "xs")?;
+    let mut out = vec![0.0_f64; data.len()];
+    without_gil_mut(py, data, &mut out, kernel);
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+fn py_exp_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, exp_certified_slice)
+}
+
+#[pyfunction]
+fn py_erfcx_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, erfcx_certified_slice)
+}
+
+#[pyfunction]
+fn py_phi1_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, phi1_certified_slice)
+}
+
+#[pyfunction]
+fn py_phi2_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, phi2_certified_slice)
+}
+
+#[pyfunction]
+fn py_sinpi_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, sinpi_certified_slice)
+}
+
+#[pyfunction]
+fn py_cospi_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, cospi_certified_slice)
+}
+
+#[pyfunction]
+fn py_sincospi_certified(x: f64) -> (f64, f64) {
+    sincospi_certified(x)
+}
+
+#[pyfunction]
+fn py_sincospi_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+    let data = slice_f64_1d(&xs, "xs")?;
+    let n = data.len();
+    let mut s_out = vec![0.0_f64; n];
+    let mut c_out = vec![0.0_f64; n];
+    let in_addr = data.as_ptr() as usize;
+    let s_addr = s_out.as_mut_ptr() as usize;
+    let c_addr = c_out.as_mut_ptr() as usize;
+    py.allow_threads(move || {
+        // SAFETY: `data` stays borrowed by the caller. Both outputs are exclusive.
+        let xs = unsafe { ref_at(in_addr, n) };
+        let s_dst = unsafe { mut_at(s_addr, n) };
+        let c_dst = unsafe { mut_at(c_addr, n) };
+        sincospi_certified_slice(xs, s_dst, c_dst);
+    });
+    Ok((s_out.into_pyarray(py), c_out.into_pyarray(py)))
+}
+
+#[pyfunction]
+fn py_sinhc_pair_certified(x: f64) -> (f64, f64) {
+    sinhc_pair_certified(x)
+}
+
+#[pyfunction]
+fn py_ldexp_f64(x: f64, exp: i32) -> f64 {
+    ldexp_f64(x, exp)
+}
+
+#[pyfunction]
+fn py_atan2_certified(y: f64, x: f64) -> f64 {
+    atan2_certified(y, x)
+}
+
+#[pyfunction]
+fn py_asin_certified(x: f64) -> f64 {
+    asin_certified(x)
+}
+
+#[pyfunction]
+fn py_acos_certified(x: f64) -> f64 {
+    acos_certified(x)
+}
+
+#[pyfunction]
+fn py_blue_norm2(py: Python<'_>, x: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
+    let data = slice_f64_1d(&x, "x")?;
+    Ok(without_gil(py, data, blue_norm2))
+}
+
+#[pyfunction]
+fn py_angle_rad(
+    py: Python<'_>,
+    x: PyReadonlyArray1<'_, f64>,
+    y: PyReadonlyArray1<'_, f64>,
+) -> PyResult<f64> {
+    let xs = slice_f64_1d(&x, "x")?;
+    let ys = slice_f64_1d(&y, "y")?;
+    require_len(xs.len(), ys.len(), "x and y must have identical lengths")?;
+    Ok(without_gil2(py, xs, ys, angle_rad))
+}
+
+#[pyfunction]
+fn py_acute_angle_rad(
+    py: Python<'_>,
+    x: PyReadonlyArray1<'_, f64>,
+    y: PyReadonlyArray1<'_, f64>,
+) -> PyResult<f64> {
+    let xs = slice_f64_1d(&x, "x")?;
+    let ys = slice_f64_1d(&y, "y")?;
+    require_len(xs.len(), ys.len(), "x and y must have identical lengths")?;
+    Ok(without_gil2(py, xs, ys, acute_angle_rad))
+}
+
+#[pyfunction]
+fn py_subspace_angles_rad<'py>(
+    py: Python<'py>,
+    q_a: PyReadonlyArray2<'_, f64>,
+    q_b: PyReadonlyArray2<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let a_s = slice_f64_2d(&q_a, "q_a")?;
+    let b_s = slice_f64_2d(&q_b, "q_b")?;
+    let (m, pa) = (q_a.shape()[0], q_a.shape()[1]);
+    let (mb, pb) = (q_b.shape()[0], q_b.shape()[1]);
+    if m != mb {
+        return Err(PyValueError::new_err(
+            "q_a and q_b must have the same number of rows",
+        ));
+    }
+    let angles = without_gil2(py, a_s, b_s, |a_s, b_s| {
+        let a_col = row_major_to_col_major(a_s, m, pa);
+        let b_col = row_major_to_col_major(b_s, m, pb);
+        subspace_angles_rad(&a_col, &b_col, m, pa, pb)
+    });
+    Ok(angles.into_pyarray(py))
+}
+
+#[pyfunction]
+fn py_log1mexp(a: f64) -> f64 {
+    log1mexp(a)
+}
+
+#[pyfunction]
+fn py_log_sinh_positive(x: f64) -> f64 {
+    log_sinh_positive(x)
+}
+
+#[pyfunction]
+fn py_asinc_certified(x: f64) -> f64 {
+    asinc_certified(x)
+}
+
+#[pyfunction]
+fn py_asinc_deriv_certified(x: f64) -> f64 {
+    asinc_deriv_certified(x)
+}
+
+#[pyfunction]
+fn py_fast_acc_sum(py: Python<'_>, xs: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
+    let data = slice_f64_1d(&xs, "xs")?;
+    Ok(without_gil(py, data, fast_acc_sum))
+}
+
+#[pyfunction]
+fn py_exact_sum_sign(py: Python<'_>, xs: PyReadonlyArray1<'_, f64>) -> PyResult<i8> {
+    let data = slice_f64_1d(&xs, "xs")?;
+    Ok(without_gil(py, data, exact_sum_sign))
+}
+
+#[pyfunction]
+fn py_fab_sum(py: Python<'_>, xs: PyReadonlyArray1<'_, f64>, block_size: usize) -> PyResult<f64> {
+    let data = slice_f64_1d(&xs, "xs")?;
+    Ok(without_gil(py, data, |data| fab_sum(data, block_size)))
+}
+
+#[pyfunction]
+fn py_welford_stats(
+    py: Python<'_>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<(u64, f64, f64, f64, f64)> {
+    let data = slice_f64_1d(&xs, "xs")?;
+    let st = without_gil(py, data, welford_stats);
+    Ok((
+        st.count,
+        st.mean,
+        st.m2,
+        st.variance_pop(),
+        st.variance_sample(),
+    ))
+}
+
+#[pyfunction]
+fn py_chan_merge(
+    a_count: u64,
+    a_mean: f64,
+    a_m2: f64,
+    b_count: u64,
+    b_mean: f64,
+    b_m2: f64,
+) -> (u64, f64, f64) {
+    let merged = chan_merge(
+        WelfordState {
+            count: a_count,
+            mean: a_mean,
+            m2: a_m2,
+        },
+        WelfordState {
+            count: b_count,
+            mean: b_mean,
+            m2: b_m2,
+        },
+    );
+    (merged.count, merged.mean, merged.m2)
+}
+
+#[pyfunction]
+fn py_ruiz_equilibrate<'py>(
+    py: Python<'py>,
+    a: PyReadonlyArray2<'_, f64>,
+    max_iters: usize,
+    tol: f64,
+) -> PyResult<(
+    Bound<'py, PyArray2<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    usize,
+)> {
+    let data = slice_f64_2d(&a, "a")?;
+    let (m, n) = (a.shape()[0], a.shape()[1]);
+    let mut owned = data.to_vec();
+    let (eq, dr, dc, iters) = py.allow_threads(move || {
+        let (dr, dc, iters) = ruiz_equilibrate_with_iters(&mut owned, m, n, max_iters, tol);
+        (owned, dr, dc, iters)
+    });
+    Ok((
+        pyarray2(py, (m, n), eq)?,
+        dr.into_pyarray(py),
+        dc.into_pyarray(py),
+        iters,
+    ))
+}
+
+#[pyfunction]
+fn py_solve_quadratic_real(a: f64, b: f64, c: f64) -> Option<(f64, f64)> {
+    solve_quadratic_real(a, b, c)
+}
+
+#[pyfunction]
+fn py_kahan_triangle_area(a: f64, b: f64, c: f64) -> f64 {
+    kahan_triangle_area(a, b, c)
+}
+
+#[pyfunction]
+fn py_comp_horner(py: Python<'_>, coeffs: PyReadonlyArray1<'_, f64>, x: f64) -> PyResult<f64> {
+    let data = slice_f64_1d(&coeffs, "coeffs")?;
+    Ok(without_gil(py, data, |data| comp_horner(data, x)))
+}
+
+#[pyfunction]
+fn py_comp_clenshaw(
+    py: Python<'_>,
+    coeffs: PyReadonlyArray1<'_, f64>,
+    x: f64,
+) -> PyResult<(f64, f64)> {
+    let data = slice_f64_1d(&coeffs, "coeffs")?;
+    Ok(without_gil(py, data, |data| comp_clenshaw(data, x)))
+}
+
+#[pyfunction]
+fn py_robust_complex_div(ar: f64, ai: f64, br: f64, bi: f64) -> (f64, f64) {
+    robust_complex_div(ar, ai, br, bi)
+}
+
+#[pyfunction]
+fn py_safe_givens(f: f64, g: f64) -> (f64, f64, f64) {
+    safe_givens(f, g)
+}
+
+#[pyfunction]
+fn py_mgs2_reorthogonalize<'py>(
+    py: Python<'py>,
+    q: PyReadonlyArray2<'_, f64>,
+) -> PyResult<(Bound<'py, PyArray2<f64>>, usize)> {
+    let data = slice_f64_2d(&q, "q")?;
+    let (m, k) = (q.shape()[0], q.shape()[1]);
+    let owned = data.to_vec();
+    let (row, rank) = py.allow_threads(move || {
+        let mut col = row_major_to_col_major(&owned, m, k);
+        let rank = mgs2_reorthogonalize(&mut col, m, k);
+        (col_major_to_row_major(&col, m, k), rank)
+    });
+    Ok((pyarray2(py, (m, k), row)?, rank))
 }
 
 /* --- Zero-copy DLPack PyCapsule consumer (`__dlpack__`) --- */
@@ -608,9 +1110,7 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
             let mut expected: i64 = 1;
             for i in (0..ndim).rev() {
                 if shape[i] > 1 && strides[i] != expected {
-                    return Err(PyValueError::new_err(
-                        "DLPack tensor must be C-contiguous",
-                    ));
+                    return Err(PyValueError::new_err("DLPack tensor must be C-contiguous"));
                 }
                 expected *= shape[i];
             }
@@ -627,26 +1127,34 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
 
 #[pyfunction]
 fn py_dlpack_sum2(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let py = obj.py();
     let (_guard, n, base, code, bits) = borrow_dlpack(obj)?;
     if n == 0 {
         return Ok(0.0);
     }
     match (code, bits) {
-        (2, 64) => Ok(sum2(unsafe { core::slice::from_raw_parts(base as *const f64, n) })),
+        (2, 64) => {
+            let s = unsafe { core::slice::from_raw_parts(base as *const f64, n) };
+            Ok(without_gil(py, s, sum2))
+        }
         (2, 32) => {
             let s = unsafe { core::slice::from_raw_parts(base as *const f32, n) };
-            let mut acc = Sum2::new();
-            for &x in s {
-                acc.add(x as f64);
-            }
-            Ok(acc.value())
+            Ok(without_gil(py, s, |s| {
+                let mut acc = Sum2::new();
+                for &x in s {
+                    acc.add(x as f64);
+                }
+                acc.value()
+            }))
         }
-        (2, 16) => Ok(sum_f16_certified(unsafe {
-            core::slice::from_raw_parts(base as *const u16, n)
-        })),
-        (4, 16) => Ok(sum_bf16_certified(unsafe {
-            core::slice::from_raw_parts(base as *const u16, n)
-        })),
+        (2, 16) => {
+            let s = unsafe { core::slice::from_raw_parts(base as *const u16, n) };
+            Ok(without_gil(py, s, sum_f16_certified))
+        }
+        (4, 16) => {
+            let s = unsafe { core::slice::from_raw_parts(base as *const u16, n) };
+            Ok(without_gil(py, s, sum_bf16_certified))
+        }
         _ => Err(PyValueError::new_err(
             "unsupported DLPack dtype (supported: float64, float32, float16, bfloat16)",
         )),
@@ -655,28 +1163,34 @@ fn py_dlpack_sum2(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
 
 #[pyfunction]
 fn py_dlpack_repro_sum(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let py = obj.py();
     let (_guard, n, base, code, bits) = borrow_dlpack(obj)?;
     if n == 0 {
         return Ok(0.0);
     }
     match (code, bits) {
-        (2, 64) => Ok(repro_sum(unsafe {
-            core::slice::from_raw_parts(base as *const f64, n)
-        })),
+        (2, 64) => {
+            let s = unsafe { core::slice::from_raw_parts(base as *const f64, n) };
+            Ok(without_gil(py, s, repro_sum))
+        }
         (2, 32) => {
             let s = unsafe { core::slice::from_raw_parts(base as *const f32, n) };
-            let mut acc = ReproAcc::new();
-            for &x in s {
-                acc.add(x as f64);
-            }
-            Ok(acc.finalize())
+            Ok(without_gil(py, s, |s| {
+                let mut acc = ReproAcc::new();
+                for &x in s {
+                    acc.add(x as f64);
+                }
+                acc.finalize()
+            }))
         }
-        (2, 16) => Ok(repro_sum_f16(unsafe {
-            core::slice::from_raw_parts(base as *const u16, n)
-        })),
-        (4, 16) => Ok(repro_sum_bf16(unsafe {
-            core::slice::from_raw_parts(base as *const u16, n)
-        })),
+        (2, 16) => {
+            let s = unsafe { core::slice::from_raw_parts(base as *const u16, n) };
+            Ok(without_gil(py, s, repro_sum_f16))
+        }
+        (4, 16) => {
+            let s = unsafe { core::slice::from_raw_parts(base as *const u16, n) };
+            Ok(without_gil(py, s, repro_sum_bf16))
+        }
         _ => Err(PyValueError::new_err(
             "unsupported DLPack dtype (supported: float64, float32, float16, bfloat16)",
         )),
@@ -685,6 +1199,7 @@ fn py_dlpack_repro_sum(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
 
 #[pyfunction]
 fn py_dlpack_dot2(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let py = x.py();
     let (_gx, nx, bx, cx, bits_x) = borrow_dlpack(x)?;
     let (_gy, ny, by, cy, bits_y) = borrow_dlpack(y)?;
     if nx != ny || cx != cy || bits_x != bits_y {
@@ -696,27 +1211,32 @@ fn py_dlpack_dot2(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
         return Ok(0.0);
     }
     match (cx, bits_x) {
-        (2, 64) => Ok(dot2(
-            unsafe { core::slice::from_raw_parts(bx as *const f64, nx) },
-            unsafe { core::slice::from_raw_parts(by as *const f64, nx) },
-        )),
+        (2, 64) => {
+            let sx = unsafe { core::slice::from_raw_parts(bx as *const f64, nx) };
+            let sy = unsafe { core::slice::from_raw_parts(by as *const f64, nx) };
+            Ok(without_gil2(py, sx, sy, dot2))
+        }
         (2, 32) => {
             let sx = unsafe { core::slice::from_raw_parts(bx as *const f32, nx) };
             let sy = unsafe { core::slice::from_raw_parts(by as *const f32, nx) };
-            let mut acc = Sum2::new();
-            for i in 0..nx {
-                acc.add_prod(sx[i] as f64, sy[i] as f64);
-            }
-            Ok(acc.value())
+            Ok(without_gil2(py, sx, sy, |sx, sy| {
+                let mut acc = Sum2::new();
+                for i in 0..nx {
+                    acc.add_prod(sx[i] as f64, sy[i] as f64);
+                }
+                acc.value()
+            }))
         }
-        (2, 16) => Ok(dot_f16_certified(
-            unsafe { core::slice::from_raw_parts(bx as *const u16, nx) },
-            unsafe { core::slice::from_raw_parts(by as *const u16, nx) },
-        )),
-        (4, 16) => Ok(dot_bf16_certified(
-            unsafe { core::slice::from_raw_parts(bx as *const u16, nx) },
-            unsafe { core::slice::from_raw_parts(by as *const u16, nx) },
-        )),
+        (2, 16) => {
+            let sx = unsafe { core::slice::from_raw_parts(bx as *const u16, nx) };
+            let sy = unsafe { core::slice::from_raw_parts(by as *const u16, nx) };
+            Ok(without_gil2(py, sx, sy, dot_f16_certified))
+        }
+        (4, 16) => {
+            let sx = unsafe { core::slice::from_raw_parts(bx as *const u16, nx) };
+            let sy = unsafe { core::slice::from_raw_parts(by as *const u16, nx) };
+            Ok(without_gil2(py, sx, sy, dot_bf16_certified))
+        }
         _ => Err(PyValueError::new_err(
             "unsupported DLPack dtype (supported: float64, float32, float16, bfloat16)",
         )),
@@ -725,6 +1245,7 @@ fn py_dlpack_dot2(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
 
 #[pyfunction]
 fn py_dlpack_repro_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let py = x.py();
     let (_gx, nx, bx, cx, bits_x) = borrow_dlpack(x)?;
     let (_gy, ny, by, cy, bits_y) = borrow_dlpack(y)?;
     if nx != ny || cx != cy || bits_x != bits_y {
@@ -736,36 +1257,43 @@ fn py_dlpack_repro_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f
         return Ok(0.0);
     }
     match (cx, bits_x) {
-        (2, 64) => Ok(repro_dot(
-            unsafe { core::slice::from_raw_parts(bx as *const f64, nx) },
-            unsafe { core::slice::from_raw_parts(by as *const f64, nx) },
-        )),
+        (2, 64) => {
+            let sx = unsafe { core::slice::from_raw_parts(bx as *const f64, nx) };
+            let sy = unsafe { core::slice::from_raw_parts(by as *const f64, nx) };
+            Ok(without_gil2(py, sx, sy, repro_dot))
+        }
         (2, 32) => {
             let sx = unsafe { core::slice::from_raw_parts(bx as *const f32, nx) };
             let sy = unsafe { core::slice::from_raw_parts(by as *const f32, nx) };
-            let mut acc = ReproAcc::new();
-            for i in 0..nx {
-                acc.add_prod(sx[i] as f64, sy[i] as f64);
-            }
-            Ok(acc.finalize())
+            Ok(without_gil2(py, sx, sy, |sx, sy| {
+                let mut acc = ReproAcc::new();
+                for i in 0..nx {
+                    acc.add_prod(sx[i] as f64, sy[i] as f64);
+                }
+                acc.finalize()
+            }))
         }
         (2, 16) => {
             let sx = unsafe { core::slice::from_raw_parts(bx as *const u16, nx) };
             let sy = unsafe { core::slice::from_raw_parts(by as *const u16, nx) };
-            let mut acc = ReproAcc::new();
-            for i in 0..nx {
-                acc.add_prod(f16_to_f64(sx[i]), f16_to_f64(sy[i]));
-            }
-            Ok(acc.finalize())
+            Ok(without_gil2(py, sx, sy, |sx, sy| {
+                let mut acc = ReproAcc::new();
+                for i in 0..nx {
+                    acc.add_prod(f16_to_f64(sx[i]), f16_to_f64(sy[i]));
+                }
+                acc.finalize()
+            }))
         }
         (4, 16) => {
             let sx = unsafe { core::slice::from_raw_parts(bx as *const u16, nx) };
             let sy = unsafe { core::slice::from_raw_parts(by as *const u16, nx) };
-            let mut acc = ReproAcc::new();
-            for i in 0..nx {
-                acc.add_prod(bf16_to_f64(sx[i]), bf16_to_f64(sy[i]));
-            }
-            Ok(acc.finalize())
+            Ok(without_gil2(py, sx, sy, |sx, sy| {
+                let mut acc = ReproAcc::new();
+                for i in 0..nx {
+                    acc.add_prod(bf16_to_f64(sx[i]), bf16_to_f64(sy[i]));
+                }
+                acc.finalize()
+            }))
         }
         _ => Err(PyValueError::new_err(
             "unsupported DLPack dtype (supported: float64, float32, float16, bfloat16)",
@@ -773,9 +1301,12 @@ fn py_dlpack_repro_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f
     }
 }
 
-#[pymodule]
+// `gil_used = false` parses on PyO3 0.24 with `abi3-py310`. The stable ABI
+// does not expose `PyUnstable_Module_SetGIL`, so the flag is a no-op there.
+// Array kernels still release the GIL through `Python::allow_threads`.
+#[pymodule(gil_used = false)]
 fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("__version__", "0.3.0")?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(py_verify_no_fp_contraction, m)?)?;
     m.add_function(wrap_pyfunction!(py_unit_roundoff, m)?)?;
     m.add_function(wrap_pyfunction!(py_exact_fma, m)?)?;
@@ -826,5 +1357,39 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_dlpack_repro_sum, m)?)?;
     m.add_function(wrap_pyfunction!(py_dlpack_dot2, m)?)?;
     m.add_function(wrap_pyfunction!(py_dlpack_repro_dot, m)?)?;
+    m.add_function(wrap_pyfunction!(py_exp_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_erfcx_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_phi1_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_phi2_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sinpi_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cospi_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sincospi_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sincospi_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sinhc_pair_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ldexp_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(py_atan2_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_asin_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_acos_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_blue_norm2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_angle_rad, m)?)?;
+    m.add_function(wrap_pyfunction!(py_acute_angle_rad, m)?)?;
+    m.add_function(wrap_pyfunction!(py_subspace_angles_rad, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log1mexp, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log_sinh_positive, m)?)?;
+    m.add_function(wrap_pyfunction!(py_asinc_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_asinc_deriv_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_fast_acc_sum, m)?)?;
+    m.add_function(wrap_pyfunction!(py_exact_sum_sign, m)?)?;
+    m.add_function(wrap_pyfunction!(py_fab_sum, m)?)?;
+    m.add_function(wrap_pyfunction!(py_welford_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(py_chan_merge, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ruiz_equilibrate, m)?)?;
+    m.add_function(wrap_pyfunction!(py_solve_quadratic_real, m)?)?;
+    m.add_function(wrap_pyfunction!(py_kahan_triangle_area, m)?)?;
+    m.add_function(wrap_pyfunction!(py_comp_horner, m)?)?;
+    m.add_function(wrap_pyfunction!(py_comp_clenshaw, m)?)?;
+    m.add_function(wrap_pyfunction!(py_robust_complex_div, m)?)?;
+    m.add_function(wrap_pyfunction!(py_safe_givens, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mgs2_reorthogonalize, m)?)?;
     Ok(())
 }

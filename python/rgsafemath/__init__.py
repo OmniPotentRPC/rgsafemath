@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from ._rgsafemath import (
     __version__,
+    py_acos_certified,
+    py_acute_angle_rad,
+    py_angle_rad,
+    py_asin_certified,
+    py_asinc_certified,
+    py_asinc_deriv_certified,
+    py_atan2_certified,
     py_atan_certified,
+    py_blue_norm2,
+    py_chan_merge,
+    py_comp_clenshaw,
+    py_comp_horner,
     py_cospi_certified,
+    py_cospi_certified_slice,
     py_csr_dot2_residual,
     py_dlpack_dot2,
     py_dlpack_repro_dot,
@@ -21,11 +34,16 @@ from ._rgsafemath import (
     py_erf_certified,
     py_erfc_certified,
     py_erfcx_certified,
+    py_erfcx_certified_slice,
     py_exact_dot,
     py_exact_fma,
     py_exact_sum,
+    py_exact_sum_sign,
     py_exp_certified,
+    py_exp_certified_slice,
     py_expm1_certified,
+    py_fab_sum,
+    py_fast_acc_sum,
     py_gemm_bf16,
     py_gemm_dot2,
     py_gemm_f16,
@@ -34,28 +52,45 @@ from ._rgsafemath import (
     py_gram_upper_ozaki_ii,
     py_gram_upper_u64,
     py_half_minus_atan_over_pi,
+    py_kahan_triangle_area,
     py_lambert_w0_certified,
     py_lambert_wm1_certified,
+    py_ldexp_f64,
     py_ln1p_certified,
     py_ln_certified,
+    py_log1mexp,
     py_log_add_exp_certified,
+    py_log_sinh_positive,
     py_log_sum_exp_certified,
+    py_mgs2_reorthogonalize,
     py_one_minus_sum,
     py_ozaki2_dot,
     py_ozaki2_gemm,
     py_phi1_certified,
+    py_phi1_certified_slice,
     py_phi2_certified,
+    py_phi2_certified_slice,
     py_repro_dot,
     py_repro_sum,
     py_repro_sum_bf16,
     py_repro_sum_f16,
+    py_robust_complex_div,
+    py_ruiz_equilibrate,
+    py_safe_givens,
+    py_sincospi_certified,
+    py_sincospi_certified_slice,
+    py_sinhc_pair_certified,
     py_sinpi_certified,
+    py_sinpi_certified_slice,
+    py_solve_quadratic_real,
+    py_subspace_angles_rad,
     py_sum2,
     py_sum_bf16,
     py_sum_f16,
     py_sum_k,
     py_unit_roundoff,
     py_verify_no_fp_contraction,
+    py_welford_stats,
 )
 
 
@@ -295,10 +330,221 @@ def dlpack_repro_dot(x, y) -> float:
     return py_dlpack_repro_dot(x, y)
 
 
+def _preserve_shape(kernel, xs: ArrayLike) -> NDArray[np.float64]:
+    arr = np.ascontiguousarray(xs, dtype=np.float64)
+    out = kernel(arr.reshape(-1))
+    return out.reshape(arr.shape)
+
+
+def exp_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched certified exp. The result keeps ``xs.shape``."""
+    return _preserve_shape(py_exp_certified_slice, xs)
+
+
+def erfcx_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched certified erfcx. The result keeps ``xs.shape``."""
+    return _preserve_shape(py_erfcx_certified_slice, xs)
+
+
+def phi1_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched certified phi1. The result keeps ``xs.shape``."""
+    return _preserve_shape(py_phi1_certified_slice, xs)
+
+
+def phi2_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched certified phi2. The result keeps ``xs.shape``."""
+    return _preserve_shape(py_phi2_certified_slice, xs)
+
+
+def sinpi_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched certified sin(pi x). The result keeps ``xs.shape``."""
+    return _preserve_shape(py_sinpi_certified_slice, xs)
+
+
+def cospi_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched certified cos(pi x). The result keeps ``xs.shape``."""
+    return _preserve_shape(py_cospi_certified_slice, xs)
+
+
+def sincospi_certified(x: float) -> tuple[float, float]:
+    """Certified ``(sin(pi x), cos(pi x))``."""
+    return py_sincospi_certified(float(x))
+
+
+def sincospi_certified_slice(
+    xs: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Batched ``(sin(pi x), cos(pi x))`` with the input shape preserved."""
+    arr = np.ascontiguousarray(xs, dtype=np.float64)
+    s_out, c_out = py_sincospi_certified_slice(arr.reshape(-1))
+    return s_out.reshape(arr.shape), c_out.reshape(arr.shape)
+
+
+def sinhc_pair_certified(x: float) -> tuple[float, float]:
+    """Certified ``(sinh(x) / x, (x * cosh(x) - sinh(x)) / x**3)``."""
+    return py_sinhc_pair_certified(float(x))
+
+
+def ldexp_f64(x: float, exp: int) -> float:
+    """Return ``x * 2**exp`` without building an intermediate power."""
+    return py_ldexp_f64(float(x), int(exp))
+
+
+def atan2_certified(y: float, x: float) -> float:
+    """Certified ``atan2(y, x)``."""
+    return py_atan2_certified(float(y), float(x))
+
+
+def asin_certified(x: float) -> float:
+    """Certified ``asin(x)`` for ``abs(x) <= 1`` (NaN outside)."""
+    return py_asin_certified(float(x))
+
+
+def acos_certified(x: float) -> float:
+    """Certified ``acos(x)`` for ``abs(x) <= 1`` (NaN outside)."""
+    return py_acos_certified(float(x))
+
+
+def blue_norm2(x: ArrayLike) -> float:
+    """Overflow-free Euclidean 2-norm."""
+    return py_blue_norm2(_as_f64_1d(x))
+
+
+def angle_rad(x: ArrayLike, y: ArrayLike) -> float:
+    """Singularity-free angle in radians between two equal-length vectors."""
+    return py_angle_rad(_as_f64_1d(x), _as_f64_1d(y))
+
+
+def acute_angle_rad(x: ArrayLike, y: ArrayLike) -> float:
+    """Acute angle in ``[0, pi/2]`` between two equal-length directions."""
+    return py_acute_angle_rad(_as_f64_1d(x), _as_f64_1d(y))
+
+
+def subspace_angles_rad(q_a: ArrayLike, q_b: ArrayLike) -> NDArray[np.float64]:
+    """Principal angles between orthonormal bases of shape ``(m, p)``."""
+    return py_subspace_angles_rad(_as_f64_2d(q_a), _as_f64_2d(q_b))
+
+
+def log1mexp(a: float) -> float:
+    """Cancellation-free ``log(1 - exp(-a))`` for ``a > 0``."""
+    return py_log1mexp(float(a))
+
+
+def log_sinh_positive(x: float) -> float:
+    """Overflow-free ``log(sinh(x))`` for ``x > 0``."""
+    return py_log_sinh_positive(float(x))
+
+
+def asinc_certified(x: float) -> float:
+    """Cancellation-free ``acos(x) / sqrt(1 - x * x)`` on ``(-1, 1]``."""
+    return py_asinc_certified(float(x))
+
+
+def asinc_deriv_certified(x: float) -> float:
+    """Analytic derivative of ``asinc_certified``."""
+    return py_asinc_deriv_certified(float(x))
+
+
+def fast_acc_sum(xs: ArrayLike) -> float:
+    """Faithfully rounded sum."""
+    return py_fast_acc_sum(_as_f64_1d(xs))
+
+
+def exact_sum_sign(xs: ArrayLike) -> int:
+    """Exact sign of ``sum(xs)``: ``-1``, ``0``, or ``+1``."""
+    return py_exact_sum_sign(_as_f64_1d(xs))
+
+
+def fab_sum(xs: ArrayLike, block_size: int = 64) -> float:
+    """Block compensated sum. ``block_size`` defaults to 64."""
+    return py_fab_sum(_as_f64_1d(xs), int(block_size))
+
+
+def welford_stats(xs: ArrayLike) -> tuple[int, float, float, float, float]:
+    """Return ``(count, mean, m2, variance_pop, variance_sample)``."""
+    return py_welford_stats(_as_f64_1d(xs))
+
+
+def chan_merge(
+    a_count: int,
+    a_mean: float,
+    a_m2: float,
+    b_count: int,
+    b_mean: float,
+    b_m2: float,
+) -> tuple[int, float, float]:
+    """Merge two Welford states into ``(count, mean, m2)``."""
+    return py_chan_merge(
+        int(a_count),
+        float(a_mean),
+        float(a_m2),
+        int(b_count),
+        float(b_mean),
+        float(b_m2),
+    )
+
+
+def ruiz_equilibrate(
+    a: ArrayLike,
+    max_iters: int = 100,
+    tol: float = 1e-12,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], int]:
+    """Two-sided Ruiz equilibration. Does not modify ``a``."""
+    eq, dr, dc, iters = py_ruiz_equilibrate(_as_f64_2d(a), int(max_iters), float(tol))
+    return eq, dr, dc, int(iters)
+
+
+def solve_quadratic_real(a: float, b: float, c: float) -> tuple[float, float] | None:
+    """Real roots ``(lo, hi)`` of ``a x^2 + b x + c``, or None if none exist."""
+    return py_solve_quadratic_real(float(a), float(b), float(c))
+
+
+def kahan_triangle_area(a: float, b: float, c: float) -> float:
+    """Triangle area, stable for needle-shaped side lengths."""
+    return py_kahan_triangle_area(float(a), float(b), float(c))
+
+
+def comp_horner(coeffs: ArrayLike, x: float) -> float:
+    """Compensated Horner evaluation. ``coeffs[0]`` is the leading coefficient."""
+    return py_comp_horner(_as_f64_1d(coeffs), float(x))
+
+
+def comp_clenshaw(coeffs: ArrayLike, x: float) -> tuple[float, float]:
+    """Compensated Clenshaw value and a nonnegative forward-error bound."""
+    return py_comp_clenshaw(_as_f64_1d(coeffs), float(x))
+
+
+def robust_complex_div(ar: float, ai: float, br: float, bi: float) -> tuple[float, float]:
+    """Overflow-safe ``(ar + i ai) / (br + i bi)``."""
+    return py_robust_complex_div(float(ar), float(ai), float(br), float(bi))
+
+
+def safe_givens(f: float, g: float) -> tuple[float, float, float]:
+    """Overflow-safe Givens rotation ``(c, s, r)``."""
+    return py_safe_givens(float(f), float(g))
+
+
+def mgs2_reorthogonalize(q: ArrayLike) -> tuple[NDArray[np.float64], int]:
+    """Reorthogonalized modified Gram-Schmidt on a row-major ``(m, k)`` basis."""
+    return py_mgs2_reorthogonalize(_as_f64_2d(q))
+
+
 __all__ = [
     "__version__",
+    "acos_certified",
+    "acute_angle_rad",
+    "angle_rad",
+    "asin_certified",
+    "asinc_certified",
+    "asinc_deriv_certified",
+    "atan2_certified",
     "atan_certified",
+    "blue_norm2",
+    "chan_merge",
+    "comp_clenshaw",
+    "comp_horner",
     "cospi_certified",
+    "cospi_certified_slice",
     "csr_dot2_residual",
     "dlpack_dot2",
     "dlpack_repro_dot",
@@ -312,11 +558,16 @@ __all__ = [
     "erf_certified",
     "erfc_certified",
     "erfcx_certified",
+    "erfcx_certified_slice",
     "exact_dot",
     "exact_fma",
     "exact_sum",
+    "exact_sum_sign",
     "exp_certified",
+    "exp_certified_slice",
     "expm1_certified",
+    "fab_sum",
+    "fast_acc_sum",
     "gemm_bf16",
     "gemm_dot2",
     "gemm_f16",
@@ -325,26 +576,43 @@ __all__ = [
     "gram_upper_ozaki_ii",
     "gram_upper_u64",
     "half_minus_atan_over_pi",
+    "kahan_triangle_area",
     "lambert_w0_certified",
     "lambert_wm1_certified",
+    "ldexp_f64",
     "ln1p_certified",
     "ln_certified",
+    "log1mexp",
     "log_add_exp_certified",
+    "log_sinh_positive",
     "log_sum_exp_certified",
+    "mgs2_reorthogonalize",
     "one_minus_sum",
     "ozaki2_dot",
     "ozaki2_gemm",
     "phi1_certified",
+    "phi1_certified_slice",
     "phi2_certified",
+    "phi2_certified_slice",
     "repro_dot",
     "repro_sum",
     "repro_sum_bf16",
     "repro_sum_f16",
+    "robust_complex_div",
+    "ruiz_equilibrate",
+    "safe_givens",
+    "sincospi_certified",
+    "sincospi_certified_slice",
+    "sinhc_pair_certified",
     "sinpi_certified",
+    "sinpi_certified_slice",
+    "solve_quadratic_real",
+    "subspace_angles_rad",
     "sum2",
     "sum_bf16",
     "sum_f16",
     "sum_k",
     "unit_roundoff",
     "verify_no_fp_contraction",
+    "welford_stats",
 ]

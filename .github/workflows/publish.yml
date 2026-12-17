@@ -18,8 +18,21 @@ jobs:
       - name: Publish rgsafemath-core
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p rgsafemath-core --locked
+        run: |
+          VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          if curl -fsS -A "rgsafemath-ci/1.0" "https://crates.io/api/v1/crates/rgsafemath-core/${VER}" >/dev/null 2>&1; then
+            echo "rgsafemath-core ${VER} already on crates.io; skipping"
+          else
+            cargo publish -p rgsafemath-core
+            sleep 30
+          fi
       - name: Publish rgsafemath-capi
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p rgsafemath-capi --locked
+        run: |
+          VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          if curl -fsS -A "rgsafemath-ci/1.0" "https://crates.io/api/v1/crates/rgsafemath-capi/${VER}" >/dev/null 2>&1; then
+            echo "rgsafemath-capi ${VER} already on crates.io; skipping"
+          else
+            cargo publish -p rgsafemath-capi
+          fi

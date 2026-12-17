@@ -2,6 +2,13 @@
 
 All notable changes to `rgsafemath` will be documented in this file.
 
+## [0.5.2] - 2026-12-17
+
+### Fixed
+- **Lockstep release metadata & crates.io publish ordering:**
+  - Extended `scripts/set-version.sh` to synchronize `Cargo.toml` (`[workspace.package]` and `[workspace.dependencies].rgsafemath-core`), `crates/rgsafemath-python/Cargo.toml`, `include/rgsafemath_version.h`, `crates/rgsafemath-capi/src/lib.rs`, `meson.build`, `fortran/fpm.toml`, `pyproject.toml`, and `CITATION.cff` together on every Cocogitto bump.
+  - Added crates.io index propagation delay between publishing `rgsafemath-core` and `rgsafemath-capi` in `.github/workflows/publish.yml`.
+
 ## [0.5.1] - 2026-12-17
 
 ### Added

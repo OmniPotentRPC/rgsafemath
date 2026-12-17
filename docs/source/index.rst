@@ -12,10 +12,10 @@ rgsafemath
        Certified IEEE-754 numerical kernels from one zero-dependency <code>no_std</code> Rust core:
        zero-FP64-loop <code>Q16.112</code> Ozaki Scheme II CRT GEMM and Cholesky across 8 CPU/GPU architectures,
        rank-invariant <code>ReproAcc</code> reductions, 216-bit-audited Sollya/AAA-Mobius special functions,
-       and Kahan/SIAM safety primitives for Rust, C11, C++20, Fortran 2008, Python, CUDA, and HIP.
+       and Kahan/SIAM safety primitives, with full polyglot parity across Rust, C11, C++20, Fortran 2008, and Python (SIMD slices, Kahan/SIAM, PEP 561 typing), plus CUDA and HIP.
      </p>
      <div class="rgsm-hero-pills">
-       <span>v0.5.1</span>
+       <span>v0.5.3</span>
        <span>8 Archs / 0-Bit Diff</span>
        <span>Q16.112 Barrett CRT</span>
        <span>no_std + C/C++/Fortran/Python</span>
@@ -50,6 +50,10 @@ rgsafemath
        <div class="rgsm-metric-sub">18 Rust crates &amp; 3 C++/Meson physics engines verified on Slurm</div>
      </div>
    </div>
+
+Full polyglot parity: Rust, C11, C++20, Fortran 2008, and Python share the
+kernel families, including Python SIMD slices, Kahan/SIAM primitives, and PEP
+561 typing.
 
 Direct answers to common questions
 ----------------------------------

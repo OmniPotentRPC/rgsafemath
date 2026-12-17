@@ -109,6 +109,41 @@ against 210--216-bit ``mpmath``:
     | ``log_add_exp_certified``   | 3,004 pairs on ``[-1000, 1000]`` |  0.4996 | 100% correctly rounded     |
     +-----------------------------+----------------------------------+---------+----------------------------+
 
+Polyglot API parity
+-------------------
+
+Rust (``rgsafemath_core``), C11 (``rgsafemath.h``), C++20 (``rgsafemath.hpp`` with
+``std::span`` overloads), and Python (``rgsafemath`` with PEP 561 stubs and
+GIL-releasing kernels) export every family.
+Fortran 2008 (``rgsafemath.f90``) uses the same names where bound; a cell of ``--``
+is not wrapped there.
+
+.. table::
+
+    +----------------+------------------------------+-------------------------------------+---------------------------------------+------------------------------+------------------------------+
+    | Family         | Rust                         | C11                                 | C++20                                 | Fortran 2008                 | Python                       |
+    +================+==============================+=====================================+=======================================+==============================+==============================+
+    | EFT            | ``sum2``, ``dot2``           | ``rgsafemath_sum2``                 | ``span`` ``sum2``                     | ``sum2``                     | ``sum2``                     |
+    +----------------+------------------------------+-------------------------------------+---------------------------------------+------------------------------+------------------------------+
+    | SIMD slice     | ``erfcx_certified_slice``    | ``rgsafemath_erfcx_slice``          | ``span`` ``erfcx_certified_slice``    | ``erfcx_certified_slice``    | ``erfcx_certified_slice``    |
+    +----------------+------------------------------+-------------------------------------+---------------------------------------+------------------------------+------------------------------+
+    | sincospi slice | ``sincospi_certified_slice`` | ``rgsafemath_sincospi_slice``       | ``span`` ``sincospi_certified_slice`` | ``sincospi_certified_slice`` | ``sincospi_certified_slice`` |
+    +----------------+------------------------------+-------------------------------------+---------------------------------------+------------------------------+------------------------------+
+    | ReproAcc       | ``repro_sum``                | ``rgsafemath_repro_sum``            | ``span`` ``repro_sum``                | ``repro_sum``                | ``repro_sum``                |
+    +----------------+------------------------------+-------------------------------------+---------------------------------------+------------------------------+------------------------------+
+    | Ozaki-II       | ``ozaki2_gemm``              | ``rgsafemath_ozaki2_gemm``          | ``ozaki2_gemm``                       | ``ozaki2_dot``               | ``ozaki2_gemm``              |
+    +----------------+------------------------------+-------------------------------------+---------------------------------------+------------------------------+------------------------------+
+    | Quadratic      | ``solve_quadratic_real``     | ``rgsafemath_solve_quadratic_real`` | ``solve_quadratic_real``              | ``solve_quadratic_real``     | ``solve_quadratic_real``     |
+    +----------------+------------------------------+-------------------------------------+---------------------------------------+------------------------------+------------------------------+
+    | Angle          | ``angle_rad``                | ``rgsafemath_angle_rad``            | ``span`` ``angle_rad``                | ``--``                       | ``angle_rad``                |
+    +----------------+------------------------------+-------------------------------------+---------------------------------------+------------------------------+------------------------------+
+    | Welford        | ``welford_stats``            | ``rgsafemath_welford_variance_pop`` | ``span`` ``welford_variance_pop``     | ``--``                       | ``welford_stats``            |
+    +----------------+------------------------------+-------------------------------------+---------------------------------------+------------------------------+------------------------------+
+    | Ruiz           | ``ruiz_equilibrate``         | ``rgsafemath_ruiz_equilibrate``     | ``span`` ``ruiz_equilibrate``         | ``--``                       | ``ruiz_equilibrate``         |
+    +----------------+------------------------------+-------------------------------------+---------------------------------------+------------------------------+------------------------------+
+    | MGS2           | ``mgs2_reorthogonalize``     | ``rgsafemath_mgs2_reorthogonalize`` | ``span`` ``mgs2_reorthogonalize``     | ``--``                       | ``mgs2_reorthogonalize``     |
+    +----------------+------------------------------+-------------------------------------+---------------------------------------+------------------------------+------------------------------+
+
 Module summary
 --------------
 
@@ -118,38 +153,45 @@ Module summary
   ``gemm_dot2``, ``csr_dot2_residual``, ``verify_no_fp_contraction``.
 
 - ``rgsafemath_core::ozaki``: ``OzakiMode``, ``OzakiGemm``, ``ozaki2_gemm``,
+  ``ozaki2_gemm_into``,
   ``ozaki2_dot``, ``gram_upper_u64``, ``gram_upper_f64``, ``gram_upper_f64_simd``,
   ``gram_upper_ozaki_ii``, ``u64_values_fit_f64``.
 
 - ``rgsafemath_core::elem``: ``ln_reduced``, ``ln_certified``, ``ln1p_certified``,
-  ``exp_certified``, ``expm1_certified``,
+  ``exp_certified``, ``exp_certified_slice``, ``expm1_certified``,
   ``atan_certified``, ``half_minus_atan_over_pi``, ``one_minus_sum``.
 
-- ``rgsafemath_core::special``: ``erfcx_certified``,
+- ``rgsafemath_core::special``: ``erfcx_certified``, ``erfcx_certified_slice``,
   ``erfc_certified``, ``erf_certified``, ``lambert_w0_certified``,
-  ``lambert_wm1_certified``, ``phi1_certified``, ``phi2_certified``,
-  ``sinpi_certified``, ``cospi_certified``,
-  ``log_add_exp_certified``, ``log_sum_exp_certified``.
+  ``lambert_wm1_certified``,
+  ``phi1_certified``, ``phi1_certified_slice``, ``phi2_certified``,
+  ``phi2_certified_slice``,
+  ``sinpi_certified``, ``sinpi_certified_slice``, ``cospi_certified``,
+  ``cospi_certified_slice``,
+  ``sincospi_certified``, ``sincospi_certified_slice``, ``sinhc_pair_certified``, ``log_add_exp_certified``,
+  ``log_sum_exp_certified``.
 
 - ``rgsafemath_core::cert``: ``gamma``, ``ErrorClass``, ``Interval``, ``exact_sum_f64``, ``exact_dot_f64``.
 
 - ``rgsafemath_core::repro``: ``ReproAcc`` (560-byte ``no_std``, ``#[repr(C)]`` signed
-  radix-2^32 superaccumulator), ``repro_sum``, ``repro_dot``.
+  radix-2^32 superaccumulator),
+  ``repro_sum`` (with 9-limb small-slice fast path), ``repro_dot``.
 
 - ``rgsafemath_core::half``: IEEE-754 ``f16`` (``binary16``) and ``bf16`` (``bfloat16``) conversions and compensated/reproducible reductions (``sum_f16_certified``, ``sum_bf16_certified``, ``repro_sum_f16``, ``repro_sum_bf16``, ``dot_f16_certified``, ``dot_bf16_certified``, ``gemm_f16_certified``, ``gemm_bf16_certified``).
 
-- ``rgsafemath_core::siam`` (v0.5.1): Kahan & SIAM numerical safety primitives (``solve_quadratic_real``, ``kahan_triangle_area``, ``angle_rad``,
+- ``rgsafemath_core::siam``: Kahan & SIAM numerical safety primitives (``solve_quadratic_real``, ``kahan_triangle_area``, ``angle_rad``,
   ``acute_angle_rad``, ``subspace_angles_rad``, ``WelfordState``,
-  ``welford_stats``, ``chan_merge``,
-  ``comp_horner``, ``log1mexp``, ``log_sinh_positive``, ``blue_norm2``,
-  ``ruiz_equilibrate``, ``robust_complex_div``, ``safe_givens``,
-  ``mgs2_reorthogonalize``, ``asinc_certified``, ``fast_acc_sum``, ``exact_sum_sign``,
-  ``fab_sum``), audited against 256-bit GNU MPFR.
+  ``welford_stats``, ``chan_merge``, ``comp_horner``, ``comp_clenshaw``, ``log1mexp``,
+  ``log_sinh_positive``, ``blue_norm2``, ``ruiz_equilibrate``, ``robust_complex_div``,
+  ``safe_givens``, ``mgs2_reorthogonalize``,
+  ``asinc_certified``, ``fast_acc_sum``, ``exact_sum_sign``, ``fab_sum``), audited
+  against 256-bit GNU MPFR.
 
-- Multi-vendor ``Q16.112`` CRT engines (v0.5.1, ``integrations/gpu_ozaki/`` &
-  ``integrations/gpridge/``): CUDA ``IMMA``, HIP ``MFMA``, Intel AMX (``_tile_dpbssd``),
-  AMD Zen 5 VNNI (``_mm512_dpbusd_epi32``), Cauchy-Schwarz :math:`L_2` scaling, Kahan
-  guards, and GPU-resident blocked Cholesky.
+- Multi-vendor ``Q16.112`` CRT engines (Layer 7 audit, v0.5.1 provenance,
+  ``integrations/gpu_ozaki/`` & ``integrations/gpridge/``): CUDA ``IMMA``, HIP ``MFMA``,
+  Intel AMX (``_tile_dpbssd``), AMD Zen 5 VNNI
+  (``_mm512_dpbusd_epi32``), Cauchy-Schwarz :math:`L_2` scaling, Kahan guards, and
+  GPU-resident blocked Cholesky.
   See :doc:`../explanation/ozaki_and_hardware` for the full
   8-architecture benchmark table and hardware instruction matrix.
 

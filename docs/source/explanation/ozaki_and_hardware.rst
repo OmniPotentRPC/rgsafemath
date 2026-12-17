@@ -4,8 +4,8 @@ Ozaki Scheme II, FP64 Emulation, and Hardware Instructions
 
 
 This page answers the three technical questions engineers ask first when
-evaluating ``rgsafemath`` (``v0.5.1``) on AI GPUs (such as NVIDIA L40S or RTX 5070
-with 1:64 native FP64 throughput) and heterogeneous CPU/GPU clusters:
+evaluating ``rgsafemath`` on AI GPUs (such as NVIDIA L40S or RTX 5070 with 1:64
+native FP64 throughput) and heterogeneous CPU/GPU clusters:
 
 1. **Is rgsafemath just FP64 emulation?**
 
@@ -75,10 +75,10 @@ instruction set support splits cleanly into two buckets:
         without vendor ``libm``/SFU drift, rather than bypassing 1:64 FP64.
 
 .. figure:: /_static/ozaki-two-bucket-arch.svg
-   :alt: rgsafemath v0.5.1 two-bucket hardware dispatch architecture diagram
+   :alt: rgsafemath two-bucket hardware dispatch architecture diagram
    :class: rgsm-figure
 
-   Two-bucket hardware dispatch in ``rgsafemath v0.5.1``: Bucket 1 routes
+   Two-bucket hardware dispatch in ``rgsafemath``: Bucket 1 routes
    :math:`O(N^3)` matrix algebra, ``Q16.112`` Barrett39 CRT reconstruction,
    GPU-resident blocked Cholesky, and ``ReproAcc`` reductions off the 1:64 FP64
    pipe; Bucket 2 executes explicit non-contracted FP64 (``--fmad=false``) for
@@ -108,13 +108,13 @@ That creates two problems in practice:
    vendor-specific FMA contraction, and backend reduction order allow 1-ULP
    cross-architecture drift.
 
-``rgsafemath v0.5.1`` introduces four algorithmic and systems extensions that
+``rgsafemath`` Layer 7 introduces four algorithmic and systems extensions that
 eliminate both problems:
 
 .. table::
 
     +------------------------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------+
-    | Dimension                    | Standard Ozaki Scheme II (FP CRT)                   | ``rgsafemath v0.5.1`` (``Q16.112`` Layer 7)                                                |
+    | Dimension                    | Standard Ozaki Scheme II (FP CRT)                   | ``rgsafemath`` (``Q16.112`` Layer 7)                                                       |
     +==============================+=====================================================+============================================================================================+
     | CRT inner ``r``-loop         | ``double`` / DD ``fma`` + ``rint`` (hits 1:64 FP64) | Pure ``INT32`` / ``INT64`` ``Q16.112`` + 39-bit Barrett (0 FP64, 0 ``%`` and ``/``)        |
     +------------------------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------+
@@ -162,7 +162,7 @@ exact same bit pattern.
 Complete hardware instruction matrix (beyond MMA)
 -------------------------------------------------
 
-Every kernel family in ``rgsafemath v0.5.1``, the exact hardware instructions it
+Every kernel family in ``rgsafemath``, the exact hardware instructions it
 dispatches, and whether it bypasses the 1:64 FP64 pipe on AI/consumer GPUs:
 
 .. table::
@@ -201,6 +201,9 @@ integer emulation for ``O(N^3)`` matrix algebra and ``ReproAcc`` reductions.
 
 Verified 8-architecture, 3-vendor 0-bit parity
 ----------------------------------------------
+
+The rates, speedups, and FNV-1a digests below are the v0.5.1 multi-vendor audit.
+They are recorded here as that measurement, not relabeled as a later release.
 
 Across all **17 verified GEMM and double-double configurations**
 (:math:`N \in \{1024, 2048, 4096, 8192\}`, :math:`s \in \{10, 12, 14, 16\}`, plus

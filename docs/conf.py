@@ -5,13 +5,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import tomllib
 from pathlib import Path
 
 project = "rgsafemath"
 copyright = "2026, Rohit Goswami"
 author = "Rohit Goswami"
-version = "0.5.1"
-release = "0.5.1"
 
 extensions = [
     "sphinxcontrib.bibtex",
@@ -54,6 +53,10 @@ except ImportError:
 
 _DOCS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _DOCS_DIR.parent
+version = tomllib.loads((_REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"][
+    "package"
+]["version"]
+release = version
 
 templates_path = ["source/_templates"]
 exclude_patterns = [

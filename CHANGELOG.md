@@ -2,11 +2,30 @@
 
 All notable changes to `rgsafemath` will be documented in this file.
 
-## [0.5.4] - 2026-12-17
+## [0.6.0] - 2026-12-17
+
+### Added
+- **Single-source `cogapp` + Cocogitto release engineering (`ci/version/`, `scripts/set-version.sh`, `cog.toml`, `docs/render_llms.py`):**
+  - Derived every version copy (`pyproject.toml`, `meson.build`, `CMakeLists.txt`, `fortran/fpm.toml`, `pixi.toml`, `CITATION.cff`, `include/rgsafemath_version.h`, `docs/Doxyfile`, `branding/logo/og-card.svg`, `codemeta.json`, `.zenodo.json`, `docs/ford.md`, `Cargo.lock`, `crates/rgsafemath-python/Cargo.toml`, `docs/orgmode/index.org`, `docs/orgmode/tutorials/getting_started_rust.org`, `docs/llms.txt`, `docs/llms-full.txt`, and `docs/source/_static/og-card.png`) from `[workspace.package].version` in `Cargo.toml`, verified by `scripts/set-version.sh --check` in CI and Cocogitto hooks.
+  - Replaced hardcoded version strings in `docs/conf.py`, `docs/source/_templates/partials/extra-head.html`, `crates/rgsafemath-capi/src/lib.rs` (`rgsafemath_abi_version()` via compile-time `CARGO_PKG_VERSION_*`), and `crates/rgsafemath-python/src/lib.rs` (`__version__ = env!("CARGO_PKG_VERSION")`).
+- **Full Python v0.6 API parity, PEP 561 static typing, and GIL release (`crates/rgsafemath-python/`, `python/rgsafemath/`):**
+  - Exposed all batched SIMD slice kernels (`exp_certified_slice`, `erfcx_certified_slice`, `phi1_certified_slice`, `phi2_certified_slice`, `sinpi_certified_slice`, `cospi_certified_slice`, `sincospi_certified`, `sincospi_certified_slice`, `sinhc_pair_certified`) with NumPy shape preservation, and all Kahan/SIAM numerical safety primitives (`ldexp_f64`, `atan2_certified`, `asin_certified`, `acos_certified`, `blue_norm2`, `angle_rad`, `acute_angle_rad`, `subspace_angles_rad`, `log1mexp`, `log_sinh_positive`, `asinc_certified`, `asinc_deriv_certified`, `fast_acc_sum`, `exact_sum_sign`, `fab_sum`, `welford_stats`, `chan_merge`, `ruiz_equilibrate`, `solve_quadratic_real`, `kahan_triangle_area`, `comp_horner`, `comp_clenshaw`, `robust_complex_div`, `safe_givens`, `mgs2_reorthogonalize`).
+  - Added `ruiz_equilibrate_with_iters` in `rgsafemath-core` to return exact equilibration pass counts without extra allocations.
+  - Released the Python GIL via `Python::allow_threads` across all array, matrix, slice, half-precision, DLPack, and SIAM kernels, shipped PEP 561 `py.typed` + complete `__init__.pyi` stubs (85 exported symbols), and vectorized `torch_ops.erfcx_op` over `erfcx_certified_slice`.
+- **Full C++20 API parity (`include/rgsafemath.hpp`):**
+  - Added pointer and C++20 `std::span` overloads for `abi_version`, `unit_roundoff`, `sum_k`, `dot_k`, `dot2_dekker`, `one_minus_sum`, `repro_sum`, `repro_dot`, `log_sum_exp_certified`, `sincospi_certified`, `sinhc_pair_certified`, all batched SIMD slices, and all Kahan/SIAM primitives (`WelfordPopResult`, `ClenshawResult`, `GivensRotation`, `std::optional` `solve_quadratic_real`), with expanded C11 and C++20 ASan/UBSan test suites.
+- **5-platform PyPI CI/CD with isolated smoke testing, OIDC crates.io publishing, and multi-arch C ABI release archives:**
+  - Upgraded `.github/workflows/pypi.yml` to build wheels on Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`x64`) plus sdist, smoke-test wheels and sdist in clean virtual environments with no repo checkout, and publish via OIDC or token with `skip-existing`.
+  - Upgraded `.github/workflows/publish.yml` with OIDC token exchange + fallback, version-tag verification, and bounded crates.io API visibility polling between `rgsafemath-core` and `rgsafemath-capi`.
+  - Upgraded `.github/workflows/release.yml` to build `linux-x86_64`, `linux-aarch64`, and `macos-arm64` C ABI tarballs (static + shared libs, headers, generated `rgsafemath.pc`) with `SHA256SUMS.txt`.
+  - Upgraded `.github/workflows/ci.yml` with `version-and-hygiene` (`set-version.sh --check`, workspace + Python rustfmt/clippy, `cargo package --locked -p rgsafemath-core`) and Python 3.10/3.12/3.14 testing.
 
 ### Fixed
-- **Lockstep `Cargo.lock` synchronization:**
-  - Updated `scripts/set-version.sh` to refresh `Cargo.lock` automatically alongside `Cargo.toml`, keeping `Cargo.lock` workspace package versions identical to the tagged release for offline Meson/Cargo vendored tarball builds.
+- **Safety, ABI, CI, and documentation hardening:**
+  - Synchronized root `Cargo.lock` deterministically during version bumps without re-resolving transitive dependencies, validated `[workspace.dependencies].rgsafemath-core.version` and exported `.rst` files in `set-version.sh --check`, and supported SemVer prerelease suffixes cleanly across CMake, FORD, and Org metadata.
+  - Permitted empty `(NULL, 0)` slices in `rgsafemath_welford_variance_pop`, added `RGSAFEMATH_NO_CONTRACT` to inline `two_prod_fma_inline` and `Sum2::add_prod` in `include/rgsafemath.hpp`, and added pre-GIL-release bounds checks to Python `csr_dot2_residual`.
+  - Fixed macOS `librgsafemath.dylib` `install_name` (`@rpath/librgsafemath.dylib`) in release archives, eliminated double Rust/PyO3 rebuilds in `ci.yml` and `docs.yml`, added `graphviz` to `docs.yml` for Doxygen call graphs, removed the unsupported free-threading Trove classifier from `pyproject.toml`, and fixed `rgsafemath_ucx_reduce_repro_am` references in `include/rgsafemath_ucx.h` and `docs/llms*.txt`.
+  - Fixed GCC FP-contraction attribute syntax (`optimize("fp-contract=off")`) in `include/rgsafemath_eigen.hpp` and `docs/orgmode/howto/fp_contraction_guards.org`, fixed `-lrgsafemath` / `librgsafemath.so` references in HPC/ML docs, switched `README.md` logos to absolute raw GitHub URLs with shields.io badges, removed duplicate `.snapper.toml`, and aligned `meerkat.toml` crate names (`rgsafemath-core`, `rgsafemath-capi`).
 
 ## [0.5.3] - 2026-12-17
 

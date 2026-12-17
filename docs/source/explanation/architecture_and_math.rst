@@ -3,8 +3,8 @@ Architecture and mathematical foundations
 =========================================
 
 
-``rgsafemath`` (``v0.5.1``) unifies seven layers of certified IEEE-754 numerical
-primitives from one zero-dependency ``no_std + alloc`` Rust core.
+``rgsafemath`` unifies seven layers of certified IEEE-754 numerical primitives
+from one zero-dependency ``no_std + alloc`` Rust core.
 For the full comparison against standard floating-point Ozaki Scheme II and the
 hardware instruction matrix across CPUs and 1:64-FP64 GPUs, see :doc:`ozaki_and_hardware`.
 

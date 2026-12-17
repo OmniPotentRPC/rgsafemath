@@ -17,7 +17,7 @@ Built-in protection in rgsafemath
    SIMD FMA intrinsics only where mathematically exact (``two_prod_fma``).
 
 2. **C++20 header:** ``include/rgsafemath.hpp`` places
-   ``#pragma STDC FP_CONTRACT OFF`` (Clang) and ``__attribute__((optimize("-ffp-contract=off")))``
+   ``#pragma STDC FP_CONTRACT OFF`` (Clang) and ``__attribute__((optimize("fp-contract=off")))``
    (GCC) on every inline EFT helper, verified in CI under
    ``-O3 -ffp-contract=fast``.
 

@@ -40,21 +40,60 @@ C11 example
 C++20 example
 -------------
 
+C++20 ``std::span`` overloads cover reductions (``sum2``, ``dot2``,
+``ozaki2_dot``, ``repro_sum``,
+``repro_dot``), all seven batched SIMD slices (``exp_certified_slice``, ``erfcx_certified_slice``, ``phi1_certified_slice``, ``phi2_certified_slice``, ``sinpi_certified_slice``, ``cospi_certified_slice``, ``sincospi_certified_slice``), and the Kahan/SIAM vector and matrix kernels (``angle_rad``,
+``welford_variance_pop``, ``ruiz_equilibrate``, ``mgs2_reorthogonalize``), alongside
+scalar helpers such as ``solve_quadratic_real``.
+
 .. code:: cpp
 
     #include "rgsafemath.hpp"
-    #include <vector>
+
+    #include <array>
+    #include <span>
 
     int main() {
-        rgsafemath::Sum2 acc;
-        for (double v : {1.0e16, 1.0, -1.0e16, 2.0}) {
-            acc.add(v);
+        const std::array<double, 4> xs{1.0e16, 1.0, -1.0e16, 2.0};
+        const std::span<const double> xspan{xs};
+        if (rgsafemath::sum2(xspan) != 3.0) {
+            return 1;
         }
-        return acc.value() == 3.0 ? 0 : 1;
+
+        const std::array<double, 2> ang{0.0, 0.5};
+        std::array<double, 2> erfcx{};
+        std::array<double, 2> s{};
+        std::array<double, 2> c{};
+        rgsafemath::erfcx_certified_slice(std::span<const double>{ang}, std::span<double>{erfcx});
+        rgsafemath::sincospi_certified_slice(
+            std::span<const double>{ang}, std::span<double>{s}, std::span<double>{c});
+
+        const auto roots = rgsafemath::solve_quadratic_real(1.0, -3.0, 2.0);
+        if (!roots || roots->first != 1.0 || roots->second != 2.0) {
+            return 1;
+        }
+        const std::array<double, 2> u{1.0, 0.0};
+        const std::array<double, 2> v{0.0, 1.0};
+        const double theta = rgsafemath::angle_rad(std::span<const double>{u}, std::span<const double>{v});
+        const auto stats = rgsafemath::welford_variance_pop(xspan);
+        if (erfcx[0] < 0.999 || s[1] < 0.999 || c[1] > 0.001 || c[1] < -0.001) {
+            return 1;
+        }
+        if (theta < 1.5 || theta > 1.6 || !(stats.mean > 0.0) || stats.var_pop < 0.0) {
+            return 1;
+        }
+        return 0;
     }
 
 Fortran 2008 example
 --------------------
+
+The Fortran module wraps EFT reductions, batched SIMD
+elementary/special slices (``exp_certified_slice``, ``sincospi_certified_slice``, ``erfcx_certified_slice``, ``sinhc_pair_certified``), reproducible sums (``repro_sum``, ``repro_dot``), and core Kahan/SIAM
+primitives (``solve_quadratic_real``, ``blue_norm2``, ``safe_givens``,
+``comp_horner``, ``comp_clenshaw``).
+When embedding ``rgsafemath`` as a Meson subproject, pass
+``-Dwith_par=false`` and depend on ``rgsafemath_dep`` and ``rgsafemath_f90_dep``.
 
 .. code:: fortran
 
@@ -62,6 +101,8 @@ Fortran 2008 example
       use rgsafemath
       implicit none
       real(wp) :: xs(4) = [1.0e16_wp, 1.0_wp, -1.0e16_wp, 2.0_wp]
+      real(wp) :: ang(2) = [0.25_wp, 0.5_wp], s(2), c(2)
       if (.not. verify_no_fp_contraction()) error stop "FP contract broken"
-      print *, "sum2 =", sum2(xs)
+      call sincospi_certified_slice(ang, s, c)
+      print *, "sum2 =", sum2(xs), "sinpi(0.5) =", s(2)
     end program demo

@@ -13,7 +13,7 @@ MLIR lowering (``integrations/mlir/rgsafemath_kernels.mlir``)
 Scientific DSLs lowering through MLIR (``scf``, ``arith``, ``math``, ``memref``
 dialects) can declare and call the stable ``rgsafemath`` C11 ABI directly,
 compiling cleanly through ``mlir-opt``, ``mlir-translate --mlir-to-llvmir``, and
-``llc -O3`` into native object files linked against ``librgsafemath_capi.so``.
+``llc -O3`` into native object files linked against ``librgsafemath.so``.
 Certified kernels replace naive ``math.exp(x*x) * math.erfc(x)`` (which returns
 ``NaN`` at ``x = 30``) and naive ``scf.for`` summation (which loses unit terms under
 large-magnitude cancellation) with bit-exact ABI calls.

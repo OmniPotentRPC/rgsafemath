@@ -1,9 +1,17 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="branding/logo/rgsafemath-logo-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="branding/logo/rgsafemath-logo-light.svg" />
-    <img alt="rgsafemath -- Certified Numerical Kernels" src="branding/logo/rgsafemath-logo-light.svg" height="84" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/OmniPotentRPC/rgsafemath/main/branding/logo/rgsafemath-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/OmniPotentRPC/rgsafemath/main/branding/logo/rgsafemath-logo-light.svg" />
+    <img alt="rgsafemath -- Certified Numerical Kernels" src="https://raw.githubusercontent.com/OmniPotentRPC/rgsafemath/main/branding/logo/rgsafemath-logo-light.svg" height="84" />
   </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/OmniPotentRPC/rgsafemath/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/OmniPotentRPC/rgsafemath/ci.yml?branch=main" /></a>
+  <a href="https://rgsafemath.rgoswami.me"><img alt="Docs" src="https://img.shields.io/badge/docs-rgsafemath.rgoswami.me-blue" /></a>
+  <a href="https://crates.io/crates/rgsafemath-core"><img alt="crates.io" src="https://img.shields.io/crates/v/rgsafemath-core" /></a>
+  <a href="https://pypi.org/project/rgsafemath/"><img alt="PyPI" src="https://img.shields.io/pypi/v/rgsafemath" /></a>
+  <a href="https://github.com/OmniPotentRPC/rgsafemath/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue" /></a>
 </p>
 
 # rgsafemath
@@ -40,7 +48,31 @@
 - **Portable multi-ISA SIMD via Google Highway (`include/rgsafemath_highway.h`, v0.4.0):** Single target-agnostic C++17 implementation (`HWY_DYNAMIC_DISPATCH`, `-ffp-contract=off`) automatically targeting SSE4, AVX2, AVX-512, AVX3_ZEN4, NEON, SVE/SVE2, RVV, WASM SIMD128, and scalar (`0 ULP` vs certified Rust kernels on `erfcx`, `phi1`, `sum2`, `dot2`, `log_sum_exp`; `0.26 ns/call` `phi1`, `0.84 ns/call` `exp`, `11.6 ns/call` `erfcx` on Ryzen 9 9950X `AVX3_ZEN4`).
 - **SIMD-accelerated `ReproAcc` & 6-prime `ozaki2_gemm` (v0.4.0):** AVX-512F/AVX2 branchless `ReproAcc` hits **2.00 Gelem/s** (`32.70 us` at `N = 65,536` -- faster than uncompensated 53-bit scalar summation while 100% bit-exact across ranks/permutations), and 6x21-bit AVX-512F `vpmuludq` `ozaki2_gemm` hits **1.65 ms** at `n = 128` (**131x faster than GNU MPFR-106** with zero error).
 - **Batched AVX-512F / AVX2+FMA special & elementary slices (v0.4.0):** `exp_certified_slice` (`1.30 ns/call`, 10.6x speedup), `erfcx_certified_slice` (`11.45 ns/call`, ~22,000x faster than MPFR-106), `phi1`/`phi2` (`0.42 ns/call`), `sinpi`/`cospi` (`1.32-1.39 ns/call`), and `log_sum_exp_certified` (`3.14 ns/elem`), exposed across Rust, C11 ABI, and JAX XLA FFI.
-- **Polyglot first-class packaging:** `no_std + alloc` Rust crate (`rgsafemath-core`), stable C11 ABI (`include/rgsafemath.h`), header-only + ABI C++20 wrapper (`include/rgsafemath.hpp`), Fortran 2008 `iso_c_binding` module (`fortran/`), PyO3 + NumPy Python wheels (`rgsafemath`), CMake (`-DRGSAFEMATH_WITH_HIGHWAY=ON`), Meson (`-Dwith_highway=auto`), and Pixi.
+- **Full polyglot parity:** Rust, C11, C++20 (`std::span`), Fortran 2008, and Python expose the same kernel families: batched SIMD slices, Kahan/SIAM `siam.rs`, GIL-releasing array kernels, and PEP 561 `py.typed` stubs. Packaging remains `rgsafemath-core`, the C11 ABI (`include/rgsafemath.h`), the C++20 wrapper (`include/rgsafemath.hpp`), Fortran 2008 (`fortran/`), PyO3 wheels, CMake (`-DRGSAFEMATH_WITH_HIGHWAY=ON`), Meson (`-Dwith_highway=auto`), and Pixi.
+
+## Installation
+
+### Rust
+
+```bash
+cargo add rgsafemath-core
+```
+
+### Python
+
+```bash
+pip install rgsafemath
+```
+
+### CMake, Meson, and Fortran
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+# or
+meson setup build --buildtype=release && meson compile -C build
+```
+
+Fortran consumers can embed the Meson subproject with `-Dwith_par=false` and depend on `rgsafemath_dep` and `rgsafemath_f90_dep`.
 
 ## Quickstart
 

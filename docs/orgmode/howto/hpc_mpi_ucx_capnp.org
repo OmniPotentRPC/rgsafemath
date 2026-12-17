@@ -37,7 +37,7 @@ immediately via =LD_PRELOAD=:
 
 #+begin_src bash
 mpicc -O3 -shared -fPIC src_mpi/rgsafemath_pmpi.c -Iinclude -Ltarget/release \
-      -lrgsafemath_capi -Wl,-rpath,$PWD/target/release -o librgsafemath_pmpi.so
+      -lrgsafemath -Wl,-rpath,$PWD/target/release -o librgsafemath_pmpi.so
 
 LD_PRELOAD=$PWD/librgsafemath_pmpi.so RGSAFEMATH_PMPI_MODE=repro \
   mpirun -np 16 ./unmodified_mpi_code

@@ -25,8 +25,10 @@ if host_machine.system() == 'windows'
   endforeach
 endif
 
-cargo_profile = get_option('buildtype') == 'debug' ? 'debug' : 'release'
+cargo_profile = (get_option('buildtype') == 'debug' and not meson.is_subproject()) ? 'debug' : 'release'
 do_install = not meson.is_subproject()
+
+rgsafemath_static_name = host_machine.system() == 'windows' ? 'rgsafemath.lib' : 'librgsafemath.a'
 
 cargo_cmd = [
   py,
@@ -42,19 +44,36 @@ endif
 
 rgsafemath_lib = custom_target(
   'librgsafemath',
-  output: 'librgsafemath.a',
+  output: rgsafemath_static_name,
   command: cargo_cmd,
   build_always_stale: true,
   install: do_install,
   install_dir: get_option('libdir'),
 )
 
+# Pass the static archive through link_args and order consumers behind a
+# generated stamp header instead of link_with: Meson promotes installed static
+# consumers to link_whole, and link_whole rejects custom_targets.
+rgsafemath_built_h = custom_target(
+  'rgsafemath-built-h',
+  input: rgsafemath_lib,
+  output: 'rgsafemath_built.h',
+  command: [
+    py,
+    '-c',
+    'from pathlib import Path; Path("@OUTPUT@").write_text("#pragma once\\n")',
+  ],
+  build_by_default: true,
+)
+
 inc = include_directories('include')
 
 rgsafemath_dep = declare_dependency(
   include_directories: inc,
-  link_with: rgsafemath_lib,
+  link_args: [rgsafemath_lib.full_path()],
+  sources: rgsafemath_built_h,
   dependencies: [m_dep, thread_dep, dl_dep] + win_deps,
+  version: meson.project_version(),
 )
 meson.override_dependency('rgsafemath', rgsafemath_dep)
 

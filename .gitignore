@@ -16,4 +16,4 @@
 *.mod
 *.smod
 .DS_Store
-Cargo.lock
+crates/rgsafemath-python/Cargo.lock

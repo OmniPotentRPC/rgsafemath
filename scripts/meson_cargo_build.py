@@ -32,24 +32,32 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    manifest_path = Path(args.manifest).resolve()
+    manifest_dir = manifest_path.parent
+    vendor_cfg = manifest_dir / ".cargo" / "config.toml"
+    has_vendored = (
+        vendor_cfg.is_file()
+        and "vendored-sources" in vendor_cfg.read_text(encoding="utf-8", errors="ignore")
+    )
+
     cmd = [
         "cargo",
         "build",
         "-p",
         "rgsafemath-capi",
         "--manifest-path",
-        args.manifest,
+        str(manifest_path),
         "--target-dir",
-        args.target_dir,
+        str(Path(args.target_dir).resolve()),
     ]
     if args.profile == "release":
         cmd.append("--release")
     if args.no_default_features:
         cmd.append("--no-default-features")
-    if args.offline or cargo_net_offline():
+    if args.offline or cargo_net_offline() or has_vendored:
         cmd.append("--offline")
 
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, cwd=manifest_dir, check=True)
     profile_dir = Path(args.target_dir) / args.profile
     candidates = [profile_dir / "librgsafemath.a", profile_dir / "rgsafemath.lib"]
     built = next((path for path in candidates if path.is_file()), None)

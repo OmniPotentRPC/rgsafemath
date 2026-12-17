@@ -1,7 +1,7 @@
 ! MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 !> Low-level ISO_C_BINDING declarations for librgsafemath.
 module rgsafemath_ffi
-  use, intrinsic :: iso_c_binding, only: c_double, c_int32_t, c_size_t, c_ptr, c_int16_t, c_int64_t
+  use, intrinsic :: iso_c_binding, only: c_double, c_int32_t, c_size_t
   implicit none
   private
 
@@ -51,8 +51,28 @@ module rgsafemath_ffi
   public :: rgsafemath_phi2_certified
   public :: rgsafemath_sinpi_certified
   public :: rgsafemath_cospi_certified
+  public :: rgsafemath_sincospi
+  public :: rgsafemath_sinhc_pair
   public :: rgsafemath_log_add_exp_certified
   public :: rgsafemath_log_sum_exp_certified
+  public :: rgsafemath_exp_slice
+  public :: rgsafemath_erfcx_slice
+  public :: rgsafemath_phi1_slice
+  public :: rgsafemath_phi2_slice
+  public :: rgsafemath_sinpi_slice
+  public :: rgsafemath_cospi_slice
+  public :: rgsafemath_sincospi_slice
+  public :: rgsafemath_repro_sum
+  public :: rgsafemath_repro_dot
+  public :: rgsafemath_blue_norm2
+  public :: rgsafemath_log1mexp
+  public :: rgsafemath_log_sinh_positive
+  public :: rgsafemath_fast_acc_sum
+  public :: rgsafemath_fab_sum
+  public :: rgsafemath_solve_quadratic_real
+  public :: rgsafemath_comp_horner
+  public :: rgsafemath_comp_clenshaw
+  public :: rgsafemath_safe_givens
 
   interface
     function rgsafemath_unit_roundoff() bind(C, name="rgsafemath_unit_roundoff") result(u)
@@ -302,6 +322,171 @@ module rgsafemath_ffi
       real(c_double), intent(in) :: xs(*)
       integer(c_size_t), value :: n
       real(c_double) :: r
+    end function
+
+    subroutine rgsafemath_sincospi(x, s_out, c_out) &
+        bind(C, name="rgsafemath_sincospi")
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double), intent(out) :: s_out, c_out
+    end subroutine
+
+    subroutine rgsafemath_sinhc_pair(x, sinhc_out, e_out) &
+        bind(C, name="rgsafemath_sinhc_pair")
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double), intent(out) :: sinhc_out, e_out
+    end subroutine
+
+    function rgsafemath_exp_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_exp_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_erfcx_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_erfcx_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_phi1_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_phi1_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_phi2_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_phi2_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_sinpi_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_sinpi_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_cospi_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_cospi_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    subroutine rgsafemath_sincospi_slice(xs, n, s_out, c_out) &
+        bind(C, name="rgsafemath_sincospi_slice")
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: xs(*)
+      integer(c_size_t), value :: n
+      real(c_double), intent(out) :: s_out(*), c_out(*)
+    end subroutine
+
+    function rgsafemath_repro_sum(xs, n) &
+        bind(C, name="rgsafemath_repro_sum") result(r)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: xs(*)
+      integer(c_size_t), value :: n
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_repro_dot(x, y, n) &
+        bind(C, name="rgsafemath_repro_dot") result(r)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: x(*), y(*)
+      integer(c_size_t), value :: n
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_blue_norm2(x, n) &
+        bind(C, name="rgsafemath_blue_norm2") result(r)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: x(*)
+      integer(c_size_t), value :: n
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_log1mexp(a) &
+        bind(C, name="rgsafemath_log1mexp") result(r)
+      import :: c_double
+      real(c_double), value :: a
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_log_sinh_positive(x) &
+        bind(C, name="rgsafemath_log_sinh_positive") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_fast_acc_sum(xs, n) &
+        bind(C, name="rgsafemath_fast_acc_sum") result(r)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: xs(*)
+      integer(c_size_t), value :: n
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_fab_sum(xs, n, block_size) &
+        bind(C, name="rgsafemath_fab_sum") result(r)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: xs(*)
+      integer(c_size_t), value :: n, block_size
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_solve_quadratic_real(a, b, c, out_r1, out_r2) &
+        bind(C, name="rgsafemath_solve_quadratic_real") result(rc)
+      import :: c_double, c_int32_t
+      real(c_double), value :: a, b, c
+      real(c_double), intent(out) :: out_r1, out_r2
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_comp_horner(coeffs, n_coeffs, x) &
+        bind(C, name="rgsafemath_comp_horner") result(r)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: coeffs(*)
+      integer(c_size_t), value :: n_coeffs
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_comp_clenshaw(coeffs, n, x, err_out) &
+        bind(C, name="rgsafemath_comp_clenshaw") result(r)
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: coeffs(*)
+      integer(c_size_t), value :: n
+      real(c_double), value :: x
+      real(c_double), intent(out) :: err_out
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_safe_givens(f, g, out_c, out_s, out_r) &
+        bind(C, name="rgsafemath_safe_givens") result(rc)
+      import :: c_double, c_int32_t
+      real(c_double), value :: f, g
+      real(c_double), intent(out) :: out_c, out_s, out_r
+      integer(c_int32_t) :: rc
     end function
   end interface
 end module rgsafemath_ffi

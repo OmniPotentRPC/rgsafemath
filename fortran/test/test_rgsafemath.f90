@@ -4,8 +4,11 @@ program test_rgsafemath
   implicit none
 
   real(wp) :: xs(4), ys(4), val, bnd, r, p1, p2, sp, cp
+  real(wp) :: v_in(9), v_out1(9), v_out2(9), sh_v, sh_e, gc, gs, gr, q1, q2
+  real(wp) :: r_sum, r_dot, f_sum, fab1, fab2
+  real(wp) :: cheb_c(2)
   type(rgsafemath_sum2_t) :: acc
-  integer :: ierr
+  integer :: ierr, idx
 
   if (.not. verify_no_fp_contraction()) then
     error stop "FP contraction guard failed in Fortran test"
@@ -81,6 +84,96 @@ program test_rgsafemath
 
   if (abs(log_add_exp_certified(1000.0_wp, 1000.0_wp) - (1000.0_wp + log(2.0_wp))) > 1.0e-12_wp) then
     error stop "log_add_exp_certified failed"
+  end if
+
+  if (abs(log_sum_exp_certified([1000.0_wp, 1000.0_wp]) - (1000.0_wp + log(2.0_wp))) > 1.0e-12_wp) then
+    error stop "log_sum_exp_certified failed"
+  end if
+
+  if (abs(ln1p_certified(1.0e-12_wp) - 1.0e-12_wp) > 1.0e-23_wp) then
+    error stop "ln1p_certified failed"
+  end if
+
+  call sincospi_certified(0.25_wp, sp, cp)
+  if (abs(sp - sqrt(0.5_wp)) > 1.0e-15_wp .or. abs(cp - sqrt(0.5_wp)) > 1.0e-15_wp) then
+    error stop "sincospi_certified failed"
+  end if
+
+  do idx = 1, 9
+    v_in(idx) = 0.25_wp * real(idx - 5, wp)
+  end do
+  call sincospi_certified_slice(v_in, v_out1, v_out2)
+  do idx = 1, 9
+    if (abs(v_out1(idx) - sinpi_certified(v_in(idx))) > 1.0e-15_wp) then
+      error stop "sincospi_certified_slice sin failed"
+    end if
+    if (abs(v_out2(idx) - cospi_certified(v_in(idx))) > 1.0e-15_wp) then
+      error stop "sincospi_certified_slice cos failed"
+    end if
+  end do
+
+  call exp_certified_slice(v_in, v_out1)
+  do idx = 1, 9
+    if (abs(v_out1(idx) - exp_certified(v_in(idx))) > 1.0e-15_wp * max(1.0_wp, exp(v_in(idx)))) then
+      error stop "exp_certified_slice failed"
+    end if
+  end do
+
+  call sinhc_pair_certified(0.0_wp, sh_v, sh_e)
+  if (abs(sh_v - 1.0_wp) > 0.0_wp .or. abs(sh_e - 1.0_wp / 3.0_wp) > 0.0_wp) then
+    error stop "sinhc_pair_certified(0) failed"
+  end if
+  call sinhc_pair_certified(0.5_wp, sh_v, sh_e)
+  if (abs(sh_v - sinh(0.5_wp) / 0.5_wp) > 1.0e-15_wp) then
+    error stop "sinhc_pair_certified(0.5) failed"
+  end if
+
+  cheb_c = [1.0_wp, 2.0_wp]
+  call comp_clenshaw(cheb_c, 0.25_wp, val, bnd)
+  if (abs(val - 1.5_wp) > 1.0e-15_wp .or. bnd <= 0.0_wp) then
+    error stop "comp_clenshaw failed"
+  end if
+
+  if (abs(blue_norm2([3.0e305_wp, 4.0e305_wp]) / 5.0e305_wp - 1.0_wp) > 1.0e-15_wp) then
+    error stop "blue_norm2 failed"
+  end if
+
+  call safe_givens(3.0e305_wp, 4.0e305_wp, gc, gs, gr)
+  if (abs(gc - 0.6_wp) > 1.0e-15_wp .or. abs(gs - 0.8_wp) > 1.0e-15_wp .or. &
+      abs(gr / 5.0e305_wp - 1.0_wp) > 1.0e-15_wp) then
+    error stop "safe_givens failed"
+  end if
+
+  r_sum = repro_sum(xs)
+  r_dot = repro_dot(xs, ys)
+  if (abs(r_sum - 3.0_wp) > 0.0_wp .or. abs(r_dot - 7.0_wp) > 0.0_wp) then
+    error stop "repro_sum/repro_dot failed"
+  end if
+
+  f_sum = fast_acc_sum(xs)
+  fab1 = fab_sum(xs, 1)
+  fab2 = fab_sum([1.0_wp, 2.0_wp, 3.0_wp, 4.0_wp], 2)
+  if (abs(f_sum - 3.0_wp) > 0.0_wp .or. &
+      abs(fab1 - 3.0_wp) > 0.0_wp .or. &
+      abs(fab2 - 10.0_wp) > 0.0_wp) then
+    error stop "fast_acc_sum/fab_sum failed"
+  end if
+
+  call solve_quadratic_real(1.0_wp, -3.0_wp, 2.0_wp, q1, q2, ierr)
+  if (ierr /= 0 .or. abs(q1 - 1.0_wp) > 1.0e-15_wp .or. abs(q2 - 2.0_wp) > 1.0e-15_wp) then
+    error stop "solve_quadratic_real failed"
+  end if
+
+  if (abs(comp_horner([1.0_wp, -2.0_wp, 1.0_wp], 3.0_wp) - 4.0_wp) > 1.0e-15_wp) then
+    error stop "comp_horner failed"
+  end if
+
+  if (abs(log1mexp(log(2.0_wp)) - log(0.5_wp)) > 1.0e-15_wp) then
+    error stop "log1mexp failed"
+  end if
+
+  if (abs(log_sinh_positive(1000.0_wp) - (1000.0_wp - log(2.0_wp))) > 1.0e-12_wp) then
+    error stop "log_sinh_positive failed"
   end if
 
   print *, "Fortran rgsafemath tests PASSED"

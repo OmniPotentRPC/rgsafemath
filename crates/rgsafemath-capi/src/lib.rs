@@ -58,7 +58,7 @@ pub extern "C" fn rgsafemath_abi_version() -> RgsafemathVersion {
     RgsafemathVersion {
         major: 0,
         minor: 5,
-        patch: 2,
+        patch: 3,
     }
 }
 

@@ -2,6 +2,13 @@
 
 All notable changes to `rgsafemath` will be documented in this file.
 
+## [0.5.3] - 2026-12-17
+
+### Fixed
+- **Meson static subproject linking & offline vendored builds:**
+  - Switched `rgsafemath_dep` in `meson.build` from `link_with: rgsafemath_lib` to `link_args: [rgsafemath_lib.full_path()]` with a generated `rgsafemath_built.h` stamp header (and Windows `rgsafemath.lib` support), fixing Meson static-library subproject consumers (`link_whole` rejects `custom_target`).
+  - Updated `scripts/meson_cargo_build.py` to invoke Cargo with `cwd=manifest_dir` and auto-detect `.cargo/config.toml` `vendored-sources` for offline tarball builds, and tracked root `Cargo.lock`.
+
 ## [0.5.2] - 2026-12-17
 
 ### Fixed

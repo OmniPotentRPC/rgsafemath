@@ -10,7 +10,7 @@ authors:
 repository-code: "https://github.com/OmniPotentRPC/rgsafemath"
 url: "https://rgsafemath.rgoswami.me"
 license: MIT
-version: "0.5.2"
+version: "0.5.3"
 date-released: "2026-12-17"
 keywords:
   - floating-point

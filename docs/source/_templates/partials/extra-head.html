@@ -1,15 +1,26 @@
 <!-- OpenGraph / Social / Structured Metadata -->
+{%- if rgsafemath_description and not (meta and meta.description) %}
+<meta name="description" content="{{ rgsafemath_description|e }}">
+<meta property="og:description" content="{{ rgsafemath_description|e }}">
+{%- endif %}
 <meta property="og:site_name" content="rgsafemath">
 <meta property="og:type" content="website">
 <meta property="og:title" content="{{ title|striptags|e }} -- rgsafemath">
-<meta property="og:description" content="Certified IEEE-754 numerical kernels, zero-FP64-loop Q16.112 Ozaki Scheme II CRT GEMM/Cholesky across 8 architectures, Sollya/AAA minimax special functions, Kahan/SIAM safety primitives, and rank-invariant ReproAcc.">
-<meta property="og:url" content="https://rgsafemath.rgoswami.me/{{ pagename }}.html">
+{%- if rgsafemath_canonical_url and not pageurl %}
+<meta property="og:url" content="{{ rgsafemath_canonical_url }}">
+{%- endif %}
 <meta property="og:image" content="https://rgsafemath.rgoswami.me/_static/og-card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="rgsafemath v0.5.1: Certified IEEE-754 Numerical Kernels and Q16.112 Modular GEMM">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{{ title|striptags|e }} -- rgsafemath">
+<meta name="twitter:description" content="{{ rgsafemath_description|e }}">
 <meta name="twitter:image" content="https://rgsafemath.rgoswami.me/_static/og-card.png">
+<meta name="twitter:image:alt" content="rgsafemath v0.5.1: Certified IEEE-754 Numerical Kernels and Q16.112 Modular GEMM">
+<link rel="icon" href="{{ pathto('_static/favicon.ico', 1) }}" sizes="any">
+<link rel="icon" type="image/png" sizes="48x48" href="{{ pathto('_static/favicon-48x48.png', 1) }}">
+<link rel="apple-touch-icon" sizes="180x180" href="{{ pathto('_static/apple-touch-icon.png', 1) }}">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -22,11 +33,16 @@
   "programmingLanguage": ["Rust", "C", "C++", "Fortran", "Python", "CUDA", "HIP"],
   "author": {
     "@type": "Person",
+    "@id": "https://research.rgoswami.me/#person",
     "name": "Rohit Goswami",
-    "sameAs": "https://orcid.org/0000-0002-2393-8056"
+    "url": "https://research.rgoswami.me/",
+    "sameAs": ["https://orcid.org/0000-0002-2393-8056", "https://github.com/HaoZeke", "https://rgoswami.me/"]
   }
 }
 </script>
+{% if rgsafemath_faq_jsonld is defined %}
+<script type="application/ld+json">{{ rgsafemath_faq_jsonld|safe }}</script>
+{% endif %}
 <!-- Antics privacy-friendly analytics (TurtleTech ehf) -->
 <script defer src="https://antics-api.turtletech.us/antics.js" data-token="fc376cbff285405d99cc8e74be07de82"></script>
 <script>window.antics=window.antics||{event:function(){}};document.addEventListener('click',function(e){var a=e.target.closest('a');if(a&&a.hostname&&a.hostname!==location.hostname)antics.event('Outbound Link',{url:a.href});});</script>

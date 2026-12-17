@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from pathlib import Path
 
 project = "rgsafemath"
@@ -101,6 +103,7 @@ html_theme = "shibuya"
 html_title = "rgsafemath"
 html_baseurl = "https://rgsafemath.rgoswami.me/"
 sitemap_url_scheme = "{link}"
+sitemap_excludes = ["search.html", "genindex.html"]
 
 html_static_path = ["source/_static"] if (_DOCS_DIR / "source" / "_static").exists() else []
 html_css_files = ["custom.css"]
@@ -161,6 +164,56 @@ html_theme_options = {
             "title": "Ecosystem",
             "children": [
                 {
+                    "title": "Research Portal",
+                    "url": "https://research.rgoswami.me/software/",
+                    "summary": "Catalog of research software",
+                },
+                {
+                    "title": "SciMap",
+                    "url": "https://scimap.rgoswami.me/",
+                    "summary": "Cross-section of repositories, features, and dependencies",
+                },
+                {
+                    "title": "eOn",
+                    "url": "https://eondocs.org/",
+                    "summary": "Adaptive kinetic Monte Carlo for long-timescale dynamics",
+                },
+                {
+                    "title": "GPRidge",
+                    "url": "https://gpridge.rgoswami.me/",
+                    "summary": "Gaussian-process surrogate engine using Q16.112 GPU Cholesky",
+                },
+                {
+                    "title": "rgpot",
+                    "url": "https://rgpot.rgoswami.me/",
+                    "summary": "Potential-energy library and Cap'n Proto RPC server",
+                },
+                {
+                    "title": "d-SEAMS",
+                    "url": "https://docs.dseams.info/",
+                    "summary": "Ice, clathrate, and ring topology for molecular simulation",
+                },
+                {
+                    "title": "rgpycrumbs",
+                    "url": "https://rgpycrumbs.rgoswami.me/",
+                    "summary": "Analytical and computational suite for chemical physics",
+                },
+                {
+                    "title": "chemparseplot",
+                    "url": "https://chemparseplot.rgoswami.me/",
+                    "summary": "Parsers and plots for computational chemistry output",
+                },
+                {
+                    "title": "anneal",
+                    "url": "https://anneal.rgoswami.me/",
+                    "summary": "Simulated annealing and quenching components",
+                },
+                {
+                    "title": "rsx-rs",
+                    "url": "https://rsx.rgoswami.me/",
+                    "summary": "Exact Gram and certified statistical genetics kernels",
+                },
+                {
                     "title": "rgdesc",
                     "url": "https://rgdesc.rgoswami.me",
                     "summary": "Atomistic structural descriptors (SOAP, ACE, pair)",
@@ -171,29 +224,14 @@ html_theme_options = {
                     "summary": "Local first-order minimization over eindir objectives",
                 },
                 {
-                    "title": "rgpot",
-                    "url": "https://rgpot.rgoswami.me",
-                    "summary": "Potential-energy library and Cap'n Proto RPC server",
-                },
-                {
                     "title": "rgsaddle",
                     "url": "https://rgsaddle.rgoswami.me",
                     "summary": "Band, minimum-mode, and IRC saddle sessions over rgmin",
                 },
                 {
-                    "title": "GPRidge",
-                    "url": "https://gpridge.rgoswami.me",
-                    "summary": "Gaussian-process surrogate engine using Q16.112 GPU Cholesky",
-                },
-                {
                     "title": "amsel",
                     "url": "https://github.com/lode-org/amsel",
                     "summary": "Certified sparse and dense numerical linear algebra",
-                },
-                {
-                    "title": "rsx-rs",
-                    "url": "https://rsx.rgoswami.me",
-                    "summary": "Exact Gram and certified statistical genetics kernels",
                 },
             ],
         },
@@ -215,6 +253,211 @@ linkcheck_ignore = [
     r"https://doi\.org/.*",
     r"https://rgsafemath\.rgoswami\.me/(rustdoc|c-api|fortran)/.*",
 ]
+
+
+_SITE_ORIGIN = "https://rgsafemath.rgoswami.me/"
+_DESCRIPTION_LIMIT = 155
+_DEFAULT_DESCRIPTION = (
+    "Certified IEEE-754 compensated floating-point, Q16.112 Ozaki Scheme II "
+    "GEMM, Sollya elementary kernels, and rank-invariant ReproAcc."
+)
+_PUNCT_TO_ASCII = str.maketrans(
+    {
+        "\u2014": "-",
+        "\u2013": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2026": "...",
+        "\u00a0": " ",
+        "\u2212": "-",
+    }
+)
+# Grounded in docs/orgmode/explanation/ozaki_and_hardware.org.
+_OZAKI_FAQ = (
+    (
+        "Is rgsafemath just FP64 emulation?",
+        "No. rgsafemath is not just FP64 matrix emulation. Six of its seven "
+        "layers run natively without modular emulation: SIMD error-free "
+        "transformations, rank-invariant ReproAcc reductions, Sollya/AAA-Mobius "
+        "special functions, Kahan/SIAM scalar safety primitives, interval and "
+        "dyadic certification, and polyglot bindings. Modular INT8 emulation is "
+        "only Layer 7 (Q16.112 CRT GEMM and GPU-resident blocked Cholesky).",
+    ),
+    (
+        "How does rgsafemath Layer 7 differ from standard floating-point Ozaki Scheme II?",
+        "Standard floating-point Ozaki Scheme II reconstructs the Chinese "
+        "Remainder Theorem with FP64 or double-double fma, rint, and ldexp. On "
+        "1:64-FP64 GPUs that reconstruction stalls on the FP64 pipe, and "
+        "floating-point rounding is not bit-exact across architectures. "
+        "rgsafemath Layer 7 accumulates the CRT in exact 128-bit Q16.112 "
+        "fixed-point with 39-bit Barrett reduction, with zero FP64 and zero "
+        "integer division inside the modulus loop, and 0-bit identical results "
+        "across CUDA, HIP, Intel AMX, and AMD Zen 5 VNNI.",
+    ),
+    (
+        "Which hardware instructions beyond matrix-multiply-accumulate (MMA) are supported in rgsafemath?",
+        "Beyond matrix-multiply-accumulate, rgsafemath uses NVIDIA IMMA, AMD "
+        "CDNA2 MFMA, Intel AMX _tile_dpbssd, AMD Zen 5 AVX-512 VNNI vpdpbusd, "
+        "and AVX-512F/AVX2 vpmuludq plus vpaddq. The Q16.112 Barrett CRT "
+        "(__umul64hi, 39-bit shifts, __clzll), Cauchy-Schwarz L2 scaling on "
+        "FP32 FMA, integer ReproAcc superaccumulators, and the bulk of "
+        "GPU-resident blocked Cholesky bypass the 1:64 FP64 pipe. Elementary "
+        "and special functions stay on explicit non-contracted FP64.",
+    ),
+)
+
+
+def _ascii_text(text: str) -> str:
+    """Collapse whitespace and keep the description in ASCII."""
+    text = text.translate(_PUNCT_TO_ASCII)
+    text = "".join(ch if ord(ch) < 128 else " " for ch in text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+_DANGLING_WORDS = {
+    "a",
+    "an",
+    "and",
+    "as",
+    "at",
+    "by",
+    "for",
+    "from",
+    "in",
+    "of",
+    "on",
+    "or",
+    "such",
+    "than",
+    "the",
+    "to",
+    "with",
+}
+
+
+def _tidy_clip(window: str) -> str:
+    """Drop an open parenthetical and a trailing function word."""
+    if window.count("(") > window.count(")"):
+        cut = window.rfind("(")
+        if cut >= 40:
+            window = window[:cut]
+    window = window.rstrip(" ,;:-")
+    words = window.split(" ")
+    while len(words) > 6 and words[-1].strip(" ,;:").casefold() in _DANGLING_WORDS:
+        words.pop()
+    return " ".join(words).rstrip(" ,;:-")
+
+
+def _clip_description(text: str, limit: int = _DESCRIPTION_LIMIT) -> str:
+    """Clip on a sentence boundary, else on a word boundary."""
+    text = _ascii_text(text)
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    sentence_at = -1
+    for idx, ch in enumerate(window):
+        if ch in ".!?" and idx >= 40:
+            nxt = window[idx + 1] if idx + 1 < len(window) else " "
+            if nxt.isspace() or idx + 1 == len(window):
+                sentence_at = idx
+    if sentence_at >= 40:
+        return _tidy_clip(window[: sentence_at + 1].strip())
+    space = window.rfind(" ")
+    if space >= 40:
+        return _tidy_clip(window[:space])
+    return _tidy_clip(window)
+
+
+def _is_boilerplate(text: str) -> bool:
+    folded = text.casefold()
+    if not folded:
+        return False
+    if folded == _ascii_text(_DEFAULT_DESCRIPTION).casefold():
+        return True
+    markers = (
+        "certified ieee-754 numerical kernels, zero-fp64-loop",
+        "certified ieee-754 compensated floating-point, zero-fp64-loop q16.112 ozaki scheme ii crt gemm/cholesky across 8 architectures",
+    )
+    return any(folded.startswith(marker) for marker in markers)
+
+
+def _meta_description(context: dict) -> str:
+    meta = context.get("meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        context["meta"] = meta
+    raw = meta.get("description", "")
+    if isinstance(raw, (list, tuple)):
+        raw = " ".join(str(part) for part in raw)
+    return _ascii_text(str(raw))
+
+
+def _first_paragraph(doctree) -> str:
+    if doctree is None:
+        return ""
+    from docutils import nodes
+
+    paragraphs = (
+        doctree.findall(nodes.paragraph)
+        if hasattr(doctree, "findall")
+        else doctree.traverse(nodes.paragraph)
+    )
+    for node in paragraphs:
+        parent = getattr(node, "parent", None)
+        if parent is not None and parent.__class__.__name__ in {"caption", "legend"}:
+            continue
+        text = _ascii_text(node.astext())
+        if len(text) < 40 or len(text.split()) < 6:
+            continue
+        return text
+    return ""
+
+
+def _faq_jsonld() -> str:
+    payload = {
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        "mainEntity": [
+            {
+                "@type": "Question",
+                "name": question,
+                "acceptedAnswer": {"@type": "Answer", "text": answer},
+            }
+            for question, answer in _OZAKI_FAQ
+        ],
+    }
+    return json.dumps(payload, ensure_ascii=True).replace("<", "\\u003c")
+
+
+def _inject_seo_context(app, pagename, templatename, context, doctree) -> None:
+    """Set the canonical URL, a page description, and the Ozaki FAQ graph."""
+    del app, templatename
+    if pagename == "index":
+        canonical = _SITE_ORIGIN
+    else:
+        canonical = f"{_SITE_ORIGIN}{pagename}.html"
+    paragraph = _first_paragraph(doctree)
+    meta_desc = _meta_description(context)
+    if paragraph and (not meta_desc or (pagename != "index" and _is_boilerplate(meta_desc))):
+        chosen = paragraph
+    elif meta_desc:
+        chosen = meta_desc
+    elif paragraph:
+        chosen = paragraph
+    else:
+        chosen = _DEFAULT_DESCRIPTION
+    description = _clip_description(chosen) or _clip_description(_DEFAULT_DESCRIPTION)
+    meta = context.get("meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        context["meta"] = meta
+    meta["description"] = description
+    context["rgsafemath_description"] = description
+    context["rgsafemath_canonical_url"] = canonical
+    if pagename == "explanation/ozaki_and_hardware":
+        context["rgsafemath_faq_jsonld"] = _faq_jsonld()
 
 
 def _edit_org_source(app, pagename, templatename, context, doctree) -> None:
@@ -246,5 +489,6 @@ def _sync_llms_files(app, exception) -> None:
 
 
 def setup(app) -> None:
+    app.connect("html-page-context", _inject_seo_context)
     app.connect("html-page-context", _edit_org_source, priority=900)
     app.connect("build-finished", _sync_llms_files)

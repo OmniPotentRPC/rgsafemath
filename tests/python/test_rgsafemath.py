@@ -6,6 +6,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+import pytest
 import rgsafemath as sm
 
 _SEMVER = re.compile(

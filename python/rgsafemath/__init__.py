@@ -331,8 +331,8 @@ def dlpack_repro_dot(x, y) -> float:
 
 
 def _preserve_shape(kernel, xs: ArrayLike) -> NDArray[np.float64]:
-    arr = np.ascontiguousarray(xs, dtype=np.float64)
-    out = kernel(arr.reshape(-1))
+    arr = np.asarray(xs, dtype=np.float64)
+    out = kernel(np.ascontiguousarray(arr.reshape(-1)))
     return out.reshape(arr.shape)
 
 
@@ -375,8 +375,8 @@ def sincospi_certified_slice(
     xs: ArrayLike,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Batched ``(sin(pi x), cos(pi x))`` with the input shape preserved."""
-    arr = np.ascontiguousarray(xs, dtype=np.float64)
-    s_out, c_out = py_sincospi_certified_slice(arr.reshape(-1))
+    arr = np.asarray(xs, dtype=np.float64)
+    s_out, c_out = py_sincospi_certified_slice(np.ascontiguousarray(arr.reshape(-1)))
     return s_out.reshape(arr.shape), c_out.reshape(arr.shape)
 
 

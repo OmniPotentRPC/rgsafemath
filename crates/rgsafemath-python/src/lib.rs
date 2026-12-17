@@ -30,6 +30,19 @@ use rgsafemath_core::{
     welford_stats,
 };
 
+type PyArray1Bound<'py, T> = Bound<'py, PyArray1<T>>;
+type PyArray2Bound<'py, T> = Bound<'py, PyArray2<T>>;
+type OzakiGemmOut<'py> = (PyArray2Bound<'py, f64>, Option<PyArray2Bound<'py, f64>>);
+type GramOut<'py, T> = (PyArray2Bound<'py, T>, PyArray1Bound<'py, T>);
+type CsrResidualOut<'py> = (PyArray2Bound<'py, f64>, PyArray2Bound<'py, f64>);
+type PairArray1Out<'py> = (PyArray1Bound<'py, f64>, PyArray1Bound<'py, f64>);
+type RuizOut<'py> = (
+    PyArray2Bound<'py, f64>,
+    PyArray1Bound<'py, f64>,
+    PyArray1Bound<'py, f64>,
+    usize,
+);
+
 /// Rebuild a slice from an address taken while its owner is still borrowed.
 ///
 /// # Safety
@@ -340,7 +353,7 @@ fn py_ozaki2_gemm<'py>(
     a: PyReadonlyArray2<'_, f64>,
     b: PyReadonlyArray2<'_, f64>,
     certified: bool,
-) -> PyResult<(Bound<'py, PyArray2<f64>>, Option<Bound<'py, PyArray2<f64>>>)> {
+) -> PyResult<OzakiGemmOut<'py>> {
     let (m, k) = (a.shape()[0], a.shape()[1]);
     let (kb, n) = (b.shape()[0], b.shape()[1]);
     if k != kb {
@@ -370,7 +383,7 @@ fn py_ozaki2_gemm<'py>(
 fn py_gram_upper_u64<'py>(
     py: Python<'py>,
     rows: PyReadonlyArray2<'_, u16>,
-) -> PyResult<(Bound<'py, PyArray2<u64>>, Bound<'py, PyArray1<u64>>)> {
+) -> PyResult<GramOut<'py, u64>> {
     let cols = rows.shape()[1];
     let s = slice_u16_2d(&rows, "rows")?;
     let (g, mags) = without_gil(py, s, |s| gram_upper_u64(s, cols));
@@ -382,7 +395,7 @@ fn py_gram_upper_u64<'py>(
 fn py_gram_upper_f64_simd<'py>(
     py: Python<'py>,
     rows: PyReadonlyArray2<'_, u16>,
-) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<f64>>)> {
+) -> PyResult<GramOut<'py, f64>> {
     let cols = rows.shape()[1];
     let s = slice_u16_2d(&rows, "rows")?;
     let (g, mags) = without_gil(py, s, |s| gram_upper_f64_simd(s, cols));
@@ -394,7 +407,7 @@ fn py_gram_upper_f64_simd<'py>(
 fn py_gram_upper_ozaki_ii<'py>(
     py: Python<'py>,
     rows: PyReadonlyArray2<'_, u16>,
-) -> PyResult<(Bound<'py, PyArray2<u64>>, Bound<'py, PyArray1<u64>>)> {
+) -> PyResult<GramOut<'py, u64>> {
     let cols = rows.shape()[1];
     let s = slice_u16_2d(&rows, "rows")?;
     let (g, mags) = without_gil(py, s, |s| gram_upper_ozaki_ii(s, cols))
@@ -411,7 +424,7 @@ fn py_csr_dot2_residual<'py>(
     data: PyReadonlyArray1<'_, f64>,
     x: PyReadonlyArray2<'_, f64>,
     b: PyReadonlyArray2<'_, f64>,
-) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
+) -> PyResult<CsrResidualOut<'py>> {
     let m = b.shape()[0];
     let rhs_cols = b.shape()[1];
     if x.shape()[1] != rhs_cols {
@@ -771,7 +784,7 @@ fn py_sincospi_certified(x: f64) -> (f64, f64) {
 fn py_sincospi_certified_slice<'py>(
     py: Python<'py>,
     xs: PyReadonlyArray1<'_, f64>,
-) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+) -> PyResult<PairArray1Out<'py>> {
     let data = slice_f64_1d(&xs, "xs")?;
     let n = data.len();
     let mut s_out = vec![0.0_f64; n];
@@ -951,12 +964,7 @@ fn py_ruiz_equilibrate<'py>(
     a: PyReadonlyArray2<'_, f64>,
     max_iters: usize,
     tol: f64,
-) -> PyResult<(
-    Bound<'py, PyArray2<f64>>,
-    Bound<'py, PyArray1<f64>>,
-    Bound<'py, PyArray1<f64>>,
-    usize,
-)> {
+) -> PyResult<RuizOut<'py>> {
     let data = slice_f64_2d(&a, "a")?;
     let (m, n) = (a.shape()[0], a.shape()[1]);
     let mut owned = data.to_vec();

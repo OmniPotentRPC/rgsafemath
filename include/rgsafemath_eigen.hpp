@@ -18,11 +18,14 @@
 #include <ostream>
 #include <type_traits>
 
-#if defined(__clang__)
+#if !defined(__GNUC__) || defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
-#define RGSAFEMATH_EIGEN_NO_CONTRACT
-#elif defined(__GNUC__)
-#define RGSAFEMATH_EIGEN_NO_CONTRACT __attribute__((optimize("-ffp-contract=off")))
+#endif
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+#if defined(__GNUC__) && !defined(__clang__)
+#define RGSAFEMATH_EIGEN_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
 #else
 #define RGSAFEMATH_EIGEN_NO_CONTRACT
 #endif

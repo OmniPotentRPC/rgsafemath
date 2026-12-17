@@ -25,23 +25,10 @@ pub mod siam;
 pub mod special;
 
 pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
-pub use half::{
-    bf16_to_f64, dot_bf16_certified, dot_f16_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
-    gemm_bf16_certified, gemm_f16_certified, repro_sum_bf16, repro_sum_f16, sum_bf16_certified,
-    sum_f16_certified,
-};
-pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
-pub use siam::{
-    WelfordState, acos_certified, acute_angle_rad, angle_rad, asin_certified, asinc_certified,
-    asinc_deriv_certified, atan2_certified, blue_norm2, chan_merge, comp_clenshaw, comp_horner,
-    exact_sum_sign, fab_sum, fast_acc_sum, kahan_triangle_area, ldexp_f64, log_sinh_positive,
-    log1mexp, mgs2_reorthogonalize, robust_complex_div, ruiz_equilibrate, safe_givens,
-    solve_quadratic_real, subspace_angles_rad, welford_stats,
-};
 pub use eft::{
-    Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq,
-    exact_fma_ro, fast_two_sum, gemm_dot2, gemv_dot2, sum_k, sum_plain, sum2, sum2_seq, two_prod,
-    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro,
+    fast_two_sum, gemm_dot2, gemv_dot2, sum_k, sum_plain, sum2, sum2_seq, two_prod, two_prod_fma,
+    two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 pub use elem::{
     ATAN_POLY_REL_BOUND, ELEM_CERTIFIED_MAX_ULP, EXP_POLY_REL_BOUND, EXPM1_POLY_REL_BOUND,
@@ -49,10 +36,24 @@ pub use elem::{
     LN2_LO, PI_2_HI, PI_2_LO, atan_certified, exp_certified, exp_certified_slice, expm1_certified,
     half_minus_atan_over_pi, ln_certified, ln_reduced, ln1p_certified, one_minus_sum,
 };
+pub use half::{
+    bf16_to_f64, dot_bf16_certified, dot_f16_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
+    gemm_bf16_certified, gemm_f16_certified, repro_sum_bf16, repro_sum_f16, sum_bf16_certified,
+    sum_f16_certified,
+};
 pub use ozaki::{
     F64_EXACT_INTEGER_MAX, MAX_CRT_CHUNK, OZAKI_II_INT8_MODULI, OzakiError, OzakiGemm, OzakiMode,
     gram_upper_f32, gram_upper_f64, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
     ozaki2_dot, ozaki2_gemm, ozaki2_gemm_into, u64_values_fit_f64,
+};
+pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
+pub use siam::{
+    WelfordState, acos_certified, acute_angle_rad, angle_rad, asin_certified, asinc_certified,
+    asinc_deriv_certified, atan2_certified, blue_norm2, chan_merge, comp_clenshaw, comp_horner,
+    exact_sum_sign, fab_sum, fast_acc_sum, kahan_triangle_area, ldexp_f64, log_sinh_positive,
+    log1mexp, mgs2_reorthogonalize, robust_complex_div, ruiz_equilibrate,
+    ruiz_equilibrate_with_iters, safe_givens, solve_quadratic_real, subspace_angles_rad,
+    welford_stats,
 };
 pub use special::{
     ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified, erfc_certified,

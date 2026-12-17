@@ -28,6 +28,35 @@ pub const RGSAFEMATH_ERR_SHAPE: i32 = 2;
 /// Status code: Ozaki-II moduli cannot cover the integer Gram range.
 pub const RGSAFEMATH_ERR_RANGE: i32 = 3;
 
+/// Parse one decimal `CARGO_PKG_VERSION_*` component at compile time.
+const fn parse_u32(s: &str) -> u32 {
+    let bytes = s.as_bytes();
+    assert!(!bytes.is_empty(), "version component is empty");
+    let mut value = 0u32;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        assert!(
+            byte.is_ascii_digit(),
+            "version component is not a decimal integer"
+        );
+        let digit = (byte - b'0') as u32;
+        let Some(scaled) = value.checked_mul(10) else {
+            panic!("version component overflows u32");
+        };
+        let Some(next) = scaled.checked_add(digit) else {
+            panic!("version component overflows u32");
+        };
+        value = next;
+        index += 1;
+    }
+    value
+}
+
+const ABI_MAJOR: u32 = parse_u32(env!("CARGO_PKG_VERSION_MAJOR"));
+const ABI_MINOR: u32 = parse_u32(env!("CARGO_PKG_VERSION_MINOR"));
+const ABI_PATCH: u32 = parse_u32(env!("CARGO_PKG_VERSION_PATCH"));
+
 /// ABI version tuple returned by `rgsafemath_abi_version`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -56,9 +85,9 @@ pub struct RgsafemathSum2 {
 #[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_abi_version() -> RgsafemathVersion {
     RgsafemathVersion {
-        major: 0,
-        minor: 5,
-        patch: 3,
+        major: ABI_MAJOR,
+        minor: ABI_MINOR,
+        patch: ABI_PATCH,
     }
 }
 
@@ -850,9 +879,7 @@ unsafe fn dlpack_contiguous_numel(t: &DLTensor) -> Result<usize, i32> {
         if d < 0 {
             return Err(RGSAFEMATH_ERR_SHAPE);
         }
-        numel = numel
-            .checked_mul(d as usize)
-            .ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        numel = numel.checked_mul(d as usize).ok_or(RGSAFEMATH_ERR_SHAPE)?;
     }
     if !t.strides.is_null() && numel > 0 {
         let strides = unsafe { slice::from_raw_parts(t.strides, ndim) };
@@ -1128,10 +1155,9 @@ pub unsafe extern "C" fn rgsafemath_exp_slice(xs: *const f64, out: *mut f64, n: 
     if xs.is_null() || out.is_null() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    rgsafemath_core::exp_certified_slice(
-        unsafe { slice::from_raw_parts(xs, n) },
-        unsafe { slice::from_raw_parts_mut(out, n) },
-    );
+    rgsafemath_core::exp_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
+        slice::from_raw_parts_mut(out, n)
+    });
     RGSAFEMATH_OK
 }
 
@@ -1143,10 +1169,9 @@ pub unsafe extern "C" fn rgsafemath_erfcx_slice(xs: *const f64, out: *mut f64, n
     if xs.is_null() || out.is_null() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    rgsafemath_core::erfcx_certified_slice(
-        unsafe { slice::from_raw_parts(xs, n) },
-        unsafe { slice::from_raw_parts_mut(out, n) },
-    );
+    rgsafemath_core::erfcx_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
+        slice::from_raw_parts_mut(out, n)
+    });
     RGSAFEMATH_OK
 }
 
@@ -1158,10 +1183,9 @@ pub unsafe extern "C" fn rgsafemath_phi1_slice(xs: *const f64, out: *mut f64, n:
     if xs.is_null() || out.is_null() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    rgsafemath_core::phi1_certified_slice(
-        unsafe { slice::from_raw_parts(xs, n) },
-        unsafe { slice::from_raw_parts_mut(out, n) },
-    );
+    rgsafemath_core::phi1_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
+        slice::from_raw_parts_mut(out, n)
+    });
     RGSAFEMATH_OK
 }
 
@@ -1173,10 +1197,9 @@ pub unsafe extern "C" fn rgsafemath_phi2_slice(xs: *const f64, out: *mut f64, n:
     if xs.is_null() || out.is_null() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    rgsafemath_core::phi2_certified_slice(
-        unsafe { slice::from_raw_parts(xs, n) },
-        unsafe { slice::from_raw_parts_mut(out, n) },
-    );
+    rgsafemath_core::phi2_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
+        slice::from_raw_parts_mut(out, n)
+    });
     RGSAFEMATH_OK
 }
 
@@ -1188,10 +1211,9 @@ pub unsafe extern "C" fn rgsafemath_sinpi_slice(xs: *const f64, out: *mut f64, n
     if xs.is_null() || out.is_null() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    rgsafemath_core::sinpi_certified_slice(
-        unsafe { slice::from_raw_parts(xs, n) },
-        unsafe { slice::from_raw_parts_mut(out, n) },
-    );
+    rgsafemath_core::sinpi_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
+        slice::from_raw_parts_mut(out, n)
+    });
     RGSAFEMATH_OK
 }
 
@@ -1203,10 +1225,9 @@ pub unsafe extern "C" fn rgsafemath_cospi_slice(xs: *const f64, out: *mut f64, n
     if xs.is_null() || out.is_null() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    rgsafemath_core::cospi_certified_slice(
-        unsafe { slice::from_raw_parts(xs, n) },
-        unsafe { slice::from_raw_parts_mut(out, n) },
-    );
+    rgsafemath_core::cospi_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
+        slice::from_raw_parts_mut(out, n)
+    });
     RGSAFEMATH_OK
 }
 
@@ -1269,25 +1290,19 @@ pub unsafe extern "C" fn rgsafemath_angle_rad(x: *const f64, y: *const f64, n: u
     if n == 0 || x.is_null() || y.is_null() {
         return f64::NAN;
     }
-    rgsafemath_core::angle_rad(
-        unsafe { slice::from_raw_parts(x, n) },
-        unsafe { slice::from_raw_parts(y, n) },
-    )
+    rgsafemath_core::angle_rad(unsafe { slice::from_raw_parts(x, n) }, unsafe {
+        slice::from_raw_parts(y, n)
+    })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_acute_angle_rad(
-    x: *const f64,
-    y: *const f64,
-    n: usize,
-) -> f64 {
+pub unsafe extern "C" fn rgsafemath_acute_angle_rad(x: *const f64, y: *const f64, n: usize) -> f64 {
     if n == 0 || x.is_null() || y.is_null() {
         return f64::NAN;
     }
-    rgsafemath_core::acute_angle_rad(
-        unsafe { slice::from_raw_parts(x, n) },
-        unsafe { slice::from_raw_parts(y, n) },
-    )
+    rgsafemath_core::acute_angle_rad(unsafe { slice::from_raw_parts(x, n) }, unsafe {
+        slice::from_raw_parts(y, n)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1375,10 +1390,15 @@ pub unsafe extern "C" fn rgsafemath_welford_variance_pop(
     out_mean: *mut f64,
     out_var: *mut f64,
 ) -> i32 {
-    if xs.is_null() || out_mean.is_null() || out_var.is_null() {
+    if out_mean.is_null() || out_var.is_null() || (n > 0 && xs.is_null()) {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    let st = rgsafemath_core::welford_stats(unsafe { slice::from_raw_parts(xs, n) });
+    let data = if n == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(xs, n) }
+    };
+    let st = rgsafemath_core::welford_stats(data);
     unsafe {
         *out_mean = st.mean;
         *out_var = st.variance_pop();
@@ -1475,8 +1495,7 @@ pub unsafe extern "C" fn rgsafemath_comp_clenshaw(
         }
         return f64::NAN;
     }
-    let (val, err) =
-        rgsafemath_core::comp_clenshaw(unsafe { slice::from_raw_parts(coeffs, n) }, x);
+    let (val, err) = rgsafemath_core::comp_clenshaw(unsafe { slice::from_raw_parts(coeffs, n) }, x);
     if !err_out.is_null() {
         unsafe { *err_out = err };
     }
@@ -1524,13 +1543,26 @@ pub unsafe extern "C" fn rgsafemath_safe_givens(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_mgs2_reorthogonalize(
-    q: *mut f64,
-    m: usize,
-    k: usize,
-) -> usize {
+pub unsafe extern "C" fn rgsafemath_mgs2_reorthogonalize(q: *mut f64, m: usize, k: usize) -> usize {
     if m == 0 || k == 0 || q.is_null() {
         return 0;
     }
     rgsafemath_core::mgs2_reorthogonalize(unsafe { slice::from_raw_parts_mut(q, m * k) }, m, k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rgsafemath_abi_version;
+
+    #[test]
+    fn abi_version_matches_cargo_pkg_version() {
+        let version = rgsafemath_abi_version();
+        let major = version.major;
+        let minor = version.minor;
+        let patch = version.patch;
+        assert_eq!(
+            format!("{major}.{minor}.{patch}"),
+            env!("CARGO_PKG_VERSION")
+        );
+    }
 }

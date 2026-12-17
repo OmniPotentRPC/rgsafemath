@@ -57,11 +57,33 @@ fn bench_gemm_and_ozaki(c: &mut Criterion) {
         group.throughput(Throughput::Elements((2 * n * n * n) as u64));
 
         group.bench_with_input(BenchmarkId::new("gemm_dot2_simd", n), &n, |bn, &sz| {
-            bn.iter(|| gemm_dot2(black_box(&a), black_box(&b), sz, sz, sz, black_box(&mut out)))
+            bn.iter(|| {
+                gemm_dot2(
+                    black_box(&a),
+                    black_box(&b),
+                    sz,
+                    sz,
+                    sz,
+                    black_box(&mut out),
+                )
+            })
         });
-        group.bench_with_input(BenchmarkId::new("ozaki2_gemm_certified", n), &n, |bn, &sz| {
-            bn.iter(|| ozaki2_gemm(black_box(&a), black_box(&b), sz, sz, sz, OzakiMode::Certified))
-        });
+        group.bench_with_input(
+            BenchmarkId::new("ozaki2_gemm_certified", n),
+            &n,
+            |bn, &sz| {
+                bn.iter(|| {
+                    ozaki2_gemm(
+                        black_box(&a),
+                        black_box(&b),
+                        sz,
+                        sz,
+                        sz,
+                        OzakiMode::Certified,
+                    )
+                })
+            },
+        );
     }
     group.finish();
 }
@@ -70,7 +92,9 @@ fn bench_gram_and_elem(c: &mut Criterion) {
     let mut group = c.benchmark_group("gram_and_elem");
     let rows = 512usize;
     let cols = 32usize;
-    let data: Vec<u16> = (0..rows * cols).map(|i| ((i * 37 + 11) % 200) as u16).collect();
+    let data: Vec<u16> = (0..rows * cols)
+        .map(|i| ((i * 37 + 11) % 200) as u16)
+        .collect();
     group.bench_function("gram_upper_u64_512x32", |b| {
         b.iter(|| gram_upper_u64(black_box(&data), cols))
     });
@@ -258,5 +282,10 @@ fn bench_gram_and_elem(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_sum_and_dot, bench_gemm_and_ozaki, bench_gram_and_elem);
+criterion_group!(
+    benches,
+    bench_sum_and_dot,
+    bench_gemm_and_ozaki,
+    bench_gram_and_elem
+);
 criterion_main!(benches);

@@ -152,7 +152,7 @@ pub fn atan2_certified(y: f64, x: f64) -> f64 {
 /// avoiding `(1 - x*x)` cancellation near `|x| = 1`.
 #[inline]
 pub fn asin_certified(x: f64) -> f64 {
-    if x.is_nan() || x < -1.0 || x > 1.0 {
+    if x.is_nan() || !(-1.0..=1.0).contains(&x) {
         return f64::NAN;
     }
     atan2_certified(x, sqrt_f64((1.0 - x) * (1.0 + x)))
@@ -162,7 +162,7 @@ pub fn asin_certified(x: f64) -> f64 {
 /// preserving precision near `x = ±1` and avoiding `1 - x*x` cancellation.
 #[inline]
 pub fn acos_certified(x: f64) -> f64 {
-    if x.is_nan() || x < -1.0 || x > 1.0 {
+    if x.is_nan() || !(-1.0..=1.0).contains(&x) {
         return f64::NAN;
     }
     2.0 * atan2_certified(sqrt_f64(1.0 - x), sqrt_f64(1.0 + x))
@@ -362,13 +362,7 @@ fn symmetric_jacobi_eigs_desc(mut a: Vec<f64>, k: usize) -> Vec<f64> {
 /// of the singular values of the orthogonal residual `Q_B - Q_A (Q_A^T Q_B)` so
 /// tiny angles down to `1e-16 rad` keep full 53-bit precision!
 #[must_use]
-pub fn subspace_angles_rad(
-    q_a: &[f64],
-    q_b: &[f64],
-    m: usize,
-    pa: usize,
-    pb: usize,
-) -> Vec<f64> {
+pub fn subspace_angles_rad(q_a: &[f64], q_b: &[f64], m: usize, pa: usize, pb: usize) -> Vec<f64> {
     if m == 0 || pa == 0 || pb == 0 || q_a.len() != m * pa || q_b.len() != m * pb {
         return Vec::new();
     }
@@ -511,7 +505,7 @@ pub fn log_sinh_positive(x: f64) -> f64 {
 #[inline]
 #[must_use]
 pub fn asinc_certified(x: f64) -> f64 {
-    if x.is_nan() || x < -1.0 || x > 1.0 {
+    if x.is_nan() || !(-1.0..=1.0).contains(&x) {
         return f64::NAN;
     }
     if x == -1.0 {
@@ -542,7 +536,7 @@ pub fn asinc_certified(x: f64) -> f64 {
 #[inline]
 #[must_use]
 pub fn asinc_deriv_certified(x: f64) -> f64 {
-    if x.is_nan() || x < -1.0 || x > 1.0 {
+    if x.is_nan() || !(-1.0..=1.0).contains(&x) {
         return f64::NAN;
     }
     if x == -1.0 {
@@ -557,8 +551,7 @@ pub fn asinc_deriv_certified(x: f64) -> f64 {
                         + y * (-40.0 / 693.0
                             + y * (96.0 / 3003.0
                                 + y * (-112.0 / 6435.0
-                                    + y * (1024.0 / 109395.0
-                                        - y * (1152.0 / 230945.0))))))))
+                                    + y * (1024.0 / 109395.0 - y * (1152.0 / 230945.0))))))))
     } else {
         let a = asinc_certified(x);
         (x * a - 1.0) / ((1.0 - x) * (1.0 + x))
@@ -669,27 +662,26 @@ pub fn chan_merge(a: WelfordState, b: WelfordState) -> WelfordState {
 // 6. Higham, Pranesh & Zounon (SIAM SISC 2019): Two-Sided Ruiz Equilibration
 // ============================================================================
 
-/// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`).
-///
-/// Modifies row-major `m x n` matrix `a` in place to `A_eq = diag(dr) * A * diag(dc)`
-/// so that every nonzero row and column has `l_inf` norm within `tol` of `1.0`.
-/// Returns `(dr, dc)`. Essential before half-precision or INT8 CRT quantization of
-/// mixed-unit scientific matrices (e.g. joint energy+force GP kernels).
-pub fn ruiz_equilibrate(
+/// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`),
+/// returning `(dr, dc, iters)` where `iters` is the exact number of scaling passes applied
+/// before `max_dev <= tol` or `max_iters` is reached.
+#[must_use]
+pub fn ruiz_equilibrate_with_iters(
     a: &mut [f64],
     m: usize,
     n: usize,
     max_iters: usize,
     tol: f64,
-) -> (Vec<f64>, Vec<f64>) {
+) -> (Vec<f64>, Vec<f64>, usize) {
     assert_eq!(a.len(), m * n, "ruiz_equilibrate: slice length mismatch");
     let mut dr = vec![1.0_f64; m];
     let mut dc = vec![1.0_f64; n];
     if m == 0 || n == 0 {
-        return (dr, dc);
+        return (dr, dc, 0);
     }
     let mut r_inf = vec![0.0_f64; m];
     let mut c_inf = vec![0.0_f64; n];
+    let mut iters = 0usize;
 
     for _ in 0..max_iters {
         r_inf.fill(0.0);
@@ -728,6 +720,7 @@ pub fn ruiz_equilibrate(
         if max_dev <= tol {
             break;
         }
+        iters += 1;
         for i in 0..m {
             let sr = if r_inf[i] > 0.0 {
                 1.0 / sqrt_f64(r_inf[i])
@@ -754,6 +747,23 @@ pub fn ruiz_equilibrate(
             }
         }
     }
+    (dr, dc, iters)
+}
+
+/// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`).
+///
+/// Modifies row-major `m x n` matrix `a` in place to `A_eq = diag(dr) * A * diag(dc)`
+/// so that every nonzero row and column has `l_inf` norm within `tol` of `1.0`.
+/// Returns `(dr, dc)`. Essential before half-precision or INT8 CRT quantization of
+/// mixed-unit scientific matrices (e.g. joint energy+force GP kernels).
+pub fn ruiz_equilibrate(
+    a: &mut [f64],
+    m: usize,
+    n: usize,
+    max_iters: usize,
+    tol: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let (dr, dc, _) = ruiz_equilibrate_with_iters(a, m, n, max_iters, tol);
     (dr, dc)
 }
 
@@ -1123,7 +1133,11 @@ pub fn safe_givens(f: f64, g: f64) -> (f64, f64, f64) {
 /// orthogonality. Uses [`blue_norm2`] for overflow-safe column normalization.
 /// Returns the numerical rank (number of nonzero orthonormal columns).
 pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
-    assert_eq!(q.len(), m * k, "mgs2_reorthogonalize: slice length mismatch");
+    assert_eq!(
+        q.len(),
+        m * k,
+        "mgs2_reorthogonalize: slice length mismatch"
+    );
     let mut rank = 0usize;
     for j in 0..k {
         let col_start = j * m;
@@ -1181,7 +1195,9 @@ mod tests {
         let theta_true = 1e-12_f64;
         let x = [1.0, 0.0, 0.0];
         let y = [1.0, theta_true, 0.0];
-        let naive = (1.0_f64 / (1.0 + theta_true * theta_true).sqrt()).min(1.0).acos();
+        let naive = (1.0_f64 / (1.0 + theta_true * theta_true).sqrt())
+            .min(1.0)
+            .acos();
         assert_eq!(naive, 0.0, "naive acos loses ALL digits at 1e-12 rad");
 
         let kahan = angle_rad(&x, &y);
@@ -1218,12 +1234,22 @@ mod tests {
         ];
         let c1 = (1.0 - t1 * t1).sqrt();
         let qb = [
-            c1, 0.0, t1, 0.0,          // col 0 rotated by t1 in (e0, e2)
-            0.0, t2.cos(), 0.0, t2.sin(), // col 1 rotated by t2 in (e1, e3)
+            c1,
+            0.0,
+            t1,
+            0.0, // col 0 rotated by t1 in (e0, e2)
+            0.0,
+            t2.cos(),
+            0.0,
+            t2.sin(), // col 1 rotated by t2 in (e1, e3)
         ];
         let ang = subspace_angles_rad(&qa, &qb, 4, 2, 2);
         assert_eq!(ang.len(), 2);
-        assert!(((ang[0] - t1) / t1).abs() < 1e-10, "small angle got {:e}", ang[0]);
+        assert!(
+            ((ang[0] - t1) / t1).abs() < 1e-10,
+            "small angle got {:e}",
+            ang[0]
+        );
         assert!((ang[1] - t2).abs() < 1e-14, "large angle got {:e}", ang[1]);
     }
 
@@ -1233,7 +1259,10 @@ mod tests {
         let a = 1e-12_f64;
         let got = log1mexp(a);
         let expected = a.ln() - 0.5 * a;
-        assert!((got - expected).abs() < 1e-14, "got={got}, expected={expected}");
+        assert!(
+            (got - expected).abs() < 1e-14,
+            "got={got}, expected={expected}"
+        );
 
         // Large x = 1000 (sinh overflows f64, log_sinh_positive stays finite!)
         let ls = log_sinh_positive(1000.0);
@@ -1257,7 +1286,10 @@ mod tests {
         let eps = 1.0 + xm;
         let val = asinc_certified(xm);
         let expected = xm.acos() / (eps * (2.0 - eps)).sqrt();
-        assert!(((val - expected) / expected).abs() < 1e-14, "val={val:e}, expected={expected:e}");
+        assert!(
+            ((val - expected) / expected).abs() < 1e-14,
+            "val={val:e}, expected={expected:e}"
+        );
     }
 
     #[test]
@@ -1265,7 +1297,11 @@ mod tests {
         // Naive sum_sq/n - mean^2 loses ALL precision on 1e9 + {1,2,3,4}
         let xs = [1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0, 1e9 + 4.0];
         let st = welford_stats(&xs);
-        assert!((st.variance_pop() - 1.25).abs() < 1e-12, "got {}", st.variance_pop());
+        assert!(
+            (st.variance_pop() - 1.25).abs() < 1e-12,
+            "got {}",
+            st.variance_pop()
+        );
 
         let a = welford_stats(&xs[..2]);
         let b = welford_stats(&xs[2..]);
@@ -1277,11 +1313,7 @@ mod tests {
     #[test]
     fn ruiz_equilibrate_mixed_scale_matrix() {
         // Mixed-scale 3x3 matrix (energy + force blocks spanning 1e8)
-        let mut a = [
-            1e4, 1e-4, 1e0,
-            1e-4, 1e-4, 1e-2,
-            1e0, 1e-2, 1e4,
-        ];
+        let mut a = [1e4, 1e-4, 1e0, 1e-4, 1e-4, 1e-2, 1e0, 1e-2, 1e4];
         let orig = a;
         let (dr, dc) = ruiz_equilibrate(&mut a, 3, 3, 50, 1e-12);
         // Check every row/col inf-norm is ~1.0
@@ -1312,7 +1344,9 @@ mod tests {
 
         // FABsum over 4096 entries: compare against exact ReproAcc sum of the IEEE-754 inputs
         // Backward error bound O(b * u * sum |x_i|) = O(64 * 1.1e-16 * 4096) ~ 3e-11
-        let xs: Vec<f64> = (0..4096).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 + 1e-12 }).collect();
+        let xs: Vec<f64> = (0..4096)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 + 1e-12 })
+            .collect();
         let got = fab_sum(&xs, 64);
         let exact = fast_acc_sum(&xs);
         assert!((got - exact).abs() < 1e-12, "got={got:e}, exact={exact:e}");
@@ -1408,11 +1442,17 @@ mod tests {
     fn baudin_smith_robust_complex_div_extreme_exponents() {
         // Overflow test: (1e307 + 1e307 i) / (1e307 - 1e307 i) = i
         let (re, im) = robust_complex_div(1e307, 1e307, 1e307, -1e307);
-        assert!(re.abs() < 1e-15 && (im - 1.0).abs() < 1e-15, "got ({re}, {im})");
+        assert!(
+            re.abs() < 1e-15 && (im - 1.0).abs() < 1e-15,
+            "got ({re}, {im})"
+        );
 
         // Underflow test: (1e-307 + 1e-307 i) / (1e-307 + 1e-307 i) = 1
         let (re2, im2) = robust_complex_div(1e-307, 1e-307, 1e-307, 1e-307);
-        assert!((re2 - 1.0).abs() < 1e-15 && im2.abs() < 1e-15, "got ({re2}, {im2})");
+        assert!(
+            (re2 - 1.0).abs() < 1e-15 && im2.abs() < 1e-15,
+            "got ({re2}, {im2})"
+        );
     }
 
     #[test]
@@ -1436,11 +1476,7 @@ mod tests {
         // Läuchli matrix: 4 x 3 with eps = 1e-7 -> kappa ~ 1e7, single-pass MGS loses orthogonality
         let eps = 1e-7_f64;
         // Column-major 4 x 3:
-        let mut q = [
-            1.0, eps, 0.0, 0.0,
-            1.0, 0.0, eps, 0.0,
-            1.0, 0.0, 0.0, eps,
-        ];
+        let mut q = [1.0, eps, 0.0, 0.0, 1.0, 0.0, eps, 0.0, 1.0, 0.0, 0.0, eps];
         let rank = mgs2_reorthogonalize(&mut q, 4, 3);
         assert_eq!(rank, 3);
         // Verify ||Q^T Q - I||_max < 1e-14

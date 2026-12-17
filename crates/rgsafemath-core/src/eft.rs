@@ -471,8 +471,7 @@ fn dot2_unrolled4(x: &[f64], y: &[f64]) -> f64 {
 #[target_feature(enable = "avx2")]
 unsafe fn sum2_avx2(values: &[f64]) -> f64 {
     use core::arch::x86_64::{
-        __m256d, _mm256_add_pd, _mm256_loadu_pd, _mm256_setzero_pd, _mm256_storeu_pd,
-        _mm256_sub_pd,
+        __m256d, _mm256_add_pd, _mm256_loadu_pd, _mm256_setzero_pd, _mm256_storeu_pd, _mm256_sub_pd,
     };
 
     #[inline(always)]
@@ -539,8 +538,7 @@ unsafe fn sum2_avx2(values: &[f64]) -> f64 {
 #[target_feature(enable = "avx512f")]
 unsafe fn sum2_avx512(values: &[f64]) -> f64 {
     use core::arch::x86_64::{
-        __m512d, _mm512_add_pd, _mm512_loadu_pd, _mm512_setzero_pd, _mm512_storeu_pd,
-        _mm512_sub_pd,
+        __m512d, _mm512_add_pd, _mm512_loadu_pd, _mm512_setzero_pd, _mm512_storeu_pd, _mm512_sub_pd,
     };
 
     #[inline(always)]
@@ -801,8 +799,8 @@ unsafe fn sum2_neon(values: &[f64]) -> f64 {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 unsafe fn dot2_neon(x: &[f64], y: &[f64]) -> f64 {
     use core::arch::aarch64::{
-        float64x2_t, vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vnegq_f64,
-        vst1q_f64, vsubq_f64,
+        float64x2_t, vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vnegq_f64, vst1q_f64,
+        vsubq_f64,
     };
 
     #[inline(always)]
@@ -987,12 +985,32 @@ pub fn csr_dot2_residual(
     out_r: &mut [f64],
     mut out_abs: Option<&mut [f64]>,
 ) {
-    assert_eq!(indptr.len(), m + 1, "csr_dot2_residual: indptr len != m + 1");
-    assert_eq!(indices.len(), data.len(), "csr_dot2_residual: indices/data mismatch");
-    assert_eq!(b.len(), m * rhs_cols, "csr_dot2_residual: b len != m * rhs_cols");
-    assert_eq!(out_r.len(), m * rhs_cols, "csr_dot2_residual: out_r len != m * rhs_cols");
+    assert_eq!(
+        indptr.len(),
+        m + 1,
+        "csr_dot2_residual: indptr len != m + 1"
+    );
+    assert_eq!(
+        indices.len(),
+        data.len(),
+        "csr_dot2_residual: indices/data mismatch"
+    );
+    assert_eq!(
+        b.len(),
+        m * rhs_cols,
+        "csr_dot2_residual: b len != m * rhs_cols"
+    );
+    assert_eq!(
+        out_r.len(),
+        m * rhs_cols,
+        "csr_dot2_residual: out_r len != m * rhs_cols"
+    );
     if let Some(ref abs_buf) = out_abs {
-        assert_eq!(abs_buf.len(), m * rhs_cols, "csr_dot2_residual: out_abs len mismatch");
+        assert_eq!(
+            abs_buf.len(),
+            m * rhs_cols,
+            "csr_dot2_residual: out_abs len mismatch"
+        );
     }
 
     for row in 0..m {
@@ -1137,7 +1155,17 @@ mod tests {
         let b = [1.0];
         let mut r = [0.0];
         let mut abs_ax = [0.0];
-        csr_dot2_residual(&indptr, &indices, &data, &x, &b, 1, 1, &mut r, Some(&mut abs_ax));
+        csr_dot2_residual(
+            &indptr,
+            &indices,
+            &data,
+            &x,
+            &b,
+            1,
+            1,
+            &mut r,
+            Some(&mut abs_ax),
+        );
         assert_eq!(r[0], 0.0);
         assert_eq!(abs_ax[0], 2.0e16 + 1.0);
     }
@@ -1150,7 +1178,11 @@ mod tests {
             (1.0e200, 1.0e200, -1.0e200),
             (1.0e-200, 1.0e-200, 1.0e-320),
             (0.0, 5.0, -0.0),
-            (-core::f64::consts::PI, core::f64::consts::E, 8.539734222673566),
+            (
+                -core::f64::consts::PI,
+                core::f64::consts::E,
+                8.539734222673566,
+            ),
         ];
         for (a, b, c) in cases {
             assert_eq!(

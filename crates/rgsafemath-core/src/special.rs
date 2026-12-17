@@ -74,7 +74,10 @@ fn sqrt_f64(x: f64) -> f64 {
         }
         // Normalize subnormals by scaling by 2^54 (sqrt scales by 2^-27).
         let (xm, scale_back) = if x < f64::MIN_POSITIVE {
-            (x * f64::from_bits(0x4350_0000_0000_0000), f64::from_bits(0x3e40_0000_0000_0000))
+            (
+                x * f64::from_bits(0x4350_0000_0000_0000),
+                f64::from_bits(0x3e40_0000_0000_0000),
+            )
         } else {
             (x, 1.0)
         };
@@ -430,8 +433,7 @@ pub fn lambert_w0_certified(z: f64) -> f64 {
         -1.0 + p_hi * (1.0 + p_hi * (c2 + p_hi * (c3 + p_hi * c4)))
     } else if z < 1.0 {
         if abs_f64(z) < 0.05 {
-            z * (1.0
-                + z * (-1.0 + z * (1.5 + z * (-8.0 / 3.0 + z * (125.0 / 24.0)))))
+            z * (1.0 + z * (-1.0 + z * (1.5 + z * (-8.0 / 3.0 + z * (125.0 / 24.0)))))
         } else if z > -0.22 {
             z * (1.0 + (4.0 / 3.0) * z) / (1.0 + (7.0 / 3.0) * z + (5.0 / 6.0) * z * z)
         } else {
@@ -897,10 +899,7 @@ pub fn sinhc_pair_certified(x: f64) -> (f64, f64) {
         ps = fma_f64(ps, w_hi, f64::from_bits(SINHC_TAIL[0]));
         let (t1, e1) = two_prod_fma(SINHC_C2_HI, w_hi);
         let (s1, es1) = two_sum(1.0, t1);
-        let corr_s = es1
-            + e1
-            + fma_f64(SINHC_C2_HI, w_lo, SINHC_C2_LO * w_hi)
-            + (w_hi * w_hi) * ps;
+        let corr_s = es1 + e1 + fma_f64(SINHC_C2_HI, w_lo, SINHC_C2_LO * w_hi) + (w_hi * w_hi) * ps;
         let sinhc = s1 + corr_s;
 
         let mut pe = f64::from_bits(SINHC_E_TAIL[6]);
@@ -1227,10 +1226,7 @@ unsafe fn erfcx_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
     unsafe fn two_sum_512(a: __m512d, b: __m512d) -> (__m512d, __m512d) {
         let s = _mm512_add_pd(a, b);
         let bb = _mm512_sub_pd(s, a);
-        let e = _mm512_add_pd(
-            _mm512_sub_pd(a, _mm512_sub_pd(s, bb)),
-            _mm512_sub_pd(b, bb),
-        );
+        let e = _mm512_add_pd(_mm512_sub_pd(a, _mm512_sub_pd(s, bb)), _mm512_sub_pd(b, bb));
         (s, e)
     }
 
@@ -1269,7 +1265,10 @@ unsafe fn erfcx_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
         let (r_hi, r_lo) = two_sum_512(a.0, neg_p_hi);
         let r = _mm512_add_pd(
             r_hi,
-            _mm512_sub_pd(_mm512_add_pd(_mm512_sub_pd(r_lo, p_lo), a.1), _mm512_mul_pd(q1, b.1)),
+            _mm512_sub_pd(
+                _mm512_add_pd(_mm512_sub_pd(r_lo, p_lo), a.1),
+                _mm512_mul_pd(q1, b.1),
+            ),
         );
         let q2 = _mm512_div_pd(r, b.0);
         fast_two_sum_512(q1, q2)
@@ -1376,10 +1375,7 @@ unsafe fn erfcx_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
     unsafe fn two_sum_256(a: __m256d, b: __m256d) -> (__m256d, __m256d) {
         let s = _mm256_add_pd(a, b);
         let bb = _mm256_sub_pd(s, a);
-        let e = _mm256_add_pd(
-            _mm256_sub_pd(a, _mm256_sub_pd(s, bb)),
-            _mm256_sub_pd(b, bb),
-        );
+        let e = _mm256_add_pd(_mm256_sub_pd(a, _mm256_sub_pd(s, bb)), _mm256_sub_pd(b, bb));
         (s, e)
     }
 
@@ -1418,7 +1414,10 @@ unsafe fn erfcx_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
         let (r_hi, r_lo) = two_sum_256(a.0, neg_p_hi);
         let r = _mm256_add_pd(
             r_hi,
-            _mm256_sub_pd(_mm256_add_pd(_mm256_sub_pd(r_lo, p_lo), a.1), _mm256_mul_pd(q1, b.1)),
+            _mm256_sub_pd(
+                _mm256_add_pd(_mm256_sub_pd(r_lo, p_lo), a.1),
+                _mm256_mul_pd(q1, b.1),
+            ),
         );
         let q2 = _mm256_div_pd(r, b.0);
         fast_two_sum_256(q1, q2)
@@ -2361,7 +2360,10 @@ mod tests {
         assert!((e1 - 0.427_583_576_155_807).abs() < 2.0e-16, "e1={e1}");
         // erfcx(10) = 0.056140992743822585858
         let e10 = erfcx_certified(10.0);
-        assert!((e10 - 0.056_140_992_743_822_59).abs() < 2.0e-17, "e10={e10}");
+        assert!(
+            (e10 - 0.056_140_992_743_822_59).abs() < 2.0e-17,
+            "e10={e10}"
+        );
         // Large asymptotic: erfcx(1e20) = 1/(sqrt(pi)*1e20)
         let big = erfcx_certified(1.0e20);
         assert!((big - INV_SQRT_PI_HI * 1.0e-20).abs() <= 1.0e-35);
@@ -2376,10 +2378,16 @@ mod tests {
         assert!((c1 - 0.157_299_207_050_285_13).abs() < 2.0e-16, "c1={c1}");
         // Deep tail where naive exp(-x^2) loses >150 ULPs: erfc(26) = 5.6631924088561428465e-296
         let c26 = erfc_certified(26.0);
-        assert!((c26 - 5.663_192_408_856_143e-296).abs() < 1.0e-310, "c26={c26:e}");
+        assert!(
+            (c26 - 5.663_192_408_856_143e-296).abs() < 1.0e-310,
+            "c26={c26:e}"
+        );
         // Subnormal tail: erfc(27.0) = 5.23705e-319 > 0
         let c27 = erfc_certified(27.0);
-        assert!(c27 > 0.0 && (c27 - 5.237_05e-319).abs() < 1.0e-322, "c27={c27:e}");
+        assert!(
+            c27 > 0.0 && (c27 - 5.237_05e-319).abs() < 1.0e-322,
+            "c27={c27:e}"
+        );
         assert_eq!(erf_certified(-0.25), -erf_certified(0.25));
         assert!((erfc_certified(-0.3) + erfc_certified(0.3) - 2.0).abs() < 1.0e-15);
     }
@@ -2405,13 +2413,19 @@ mod tests {
             let w = lambert_w0_certified(z);
             let resid = (w * exp_certified(w) - z).abs();
             let cond = (w + 1.0).abs().max(1.0);
-            assert!(resid <= 4.0 * cond * f64::EPSILON * z.abs().max(1.0), "w0({z})={w}");
+            assert!(
+                resid <= 4.0 * cond * f64::EPSILON * z.abs().max(1.0),
+                "w0({z})={w}"
+            );
         }
         for &z in &[-0.36, -0.2, -0.01, -1.0e-10] {
             let w = lambert_wm1_certified(z);
             let resid = (w * exp_certified(w) - z).abs();
             let cond = (w + 1.0).abs().max(1.0);
-            assert!(resid <= 4.0 * cond * f64::EPSILON * z.abs().max(1.0e-15), "wm1({z})={w}");
+            assert!(
+                resid <= 4.0 * cond * f64::EPSILON * z.abs().max(1.0e-15),
+                "wm1({z})={w}"
+            );
         }
     }
 
@@ -2436,7 +2450,10 @@ mod tests {
             assert_eq!(sinpi_certified(nf), 0.0);
             assert_eq!(cospi_certified(nf), if n % 2 == 0 { 1.0 } else { -1.0 });
             assert_eq!(cospi_certified(nf + 0.5), 0.0);
-            assert_eq!(sinpi_certified(nf + 0.5), if n % 2 == 0 { 1.0 } else { -1.0 });
+            assert_eq!(
+                sinpi_certified(nf + 0.5),
+                if n % 2 == 0 { 1.0 } else { -1.0 }
+            );
         }
         assert_eq!(sinpi_certified(1.0e16), 0.0);
         assert_eq!(cospi_certified(1.0e16), 1.0);
@@ -2454,7 +2471,10 @@ mod tests {
         let got = log_sum_exp_certified(&tiny_tail);
         let expected = exp_certified(-35.0);
         assert!((got - expected).abs() <= 2.0 * f64::EPSILON * expected);
-        assert!((log_add_exp_certified(1000.0, 1000.0) - (1000.0 + core::f64::consts::LN_2)).abs() < 2.0e-13);
+        assert!(
+            (log_add_exp_certified(1000.0, 1000.0) - (1000.0 + core::f64::consts::LN_2)).abs()
+                < 2.0e-13
+        );
     }
 
     #[test]
@@ -2474,7 +2494,10 @@ mod tests {
         for (i, (&x, &y)) in xs_mix.iter().zip(out.iter()).enumerate() {
             let ref_y = erfcx_certified(x);
             let ulp = (y.to_bits() as i64 - ref_y.to_bits() as i64).abs();
-            assert!(ulp <= 1, "erfcx_slice mismatch at i={i} x={x}: {y} vs {ref_y} (ulp={ulp})");
+            assert!(
+                ulp <= 1,
+                "erfcx_slice mismatch at i={i} x={x}: {y} vs {ref_y} (ulp={ulp})"
+            );
         }
 
         let xs_exp: alloc::vec::Vec<f64> = (0..73).map(|i| (i as f64) * 0.23 - 8.5).collect();
@@ -2483,7 +2506,10 @@ mod tests {
         for (i, (&x, &y)) in xs_exp.iter().zip(out_exp.iter()).enumerate() {
             let ref_y = exp_certified(x);
             let ulp = (y.to_bits() as i64 - ref_y.to_bits() as i64).abs();
-            assert!(ulp <= 1, "exp_slice mismatch at i={i} x={x}: {y} vs {ref_y} (ulp={ulp})");
+            assert!(
+                ulp <= 1,
+                "exp_slice mismatch at i={i} x={x}: {y} vs {ref_y} (ulp={ulp})"
+            );
         }
 
         let xs_phi: alloc::vec::Vec<f64> = (0..73).map(|i| ((i as f64) / 73.0) - 0.5).collect();
@@ -2492,8 +2518,16 @@ mod tests {
         phi1_certified_slice(&xs_phi, &mut out_p1);
         phi2_certified_slice(&xs_phi, &mut out_p2);
         for (i, &x) in xs_phi.iter().enumerate() {
-            assert_eq!(out_p1[i].to_bits(), phi1_certified(x).to_bits(), "phi1 mismatch at {i}");
-            assert_eq!(out_p2[i].to_bits(), phi2_certified(x).to_bits(), "phi2 mismatch at {i}");
+            assert_eq!(
+                out_p1[i].to_bits(),
+                phi1_certified(x).to_bits(),
+                "phi1 mismatch at {i}"
+            );
+            assert_eq!(
+                out_p2[i].to_bits(),
+                phi2_certified(x).to_bits(),
+                "phi2 mismatch at {i}"
+            );
         }
 
         let xs_trig: alloc::vec::Vec<f64> = (0..73).map(|i| (i as f64) * 0.25 - 9.0).collect();
@@ -2517,11 +2551,15 @@ mod tests {
         }
 
         // Verify SIMD chunked log_sum_exp_certified against scalar reference on 300 elements.
-        let xs_lse: alloc::vec::Vec<f64> = (0..300).map(|i| ((i as f64) * 0.19).sin() * 5.0).collect();
+        let xs_lse: alloc::vec::Vec<f64> =
+            (0..300).map(|i| ((i as f64) * 0.19).sin() * 5.0).collect();
         let got_lse = log_sum_exp_certified(&xs_lse);
         let max_v = xs_lse.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let ref_lse = max_v + xs_lse.iter().map(|&v| (v - max_v).exp()).sum::<f64>().ln();
-        assert!((got_lse - ref_lse).abs() < 1e-13, "lse={got_lse} ref={ref_lse}");
+        assert!(
+            (got_lse - ref_lse).abs() < 1e-13,
+            "lse={got_lse} ref={ref_lse}"
+        );
 
         // Verify sincospi_certified and sincospi_certified_slice across lengths 0..=73
         let mut sc_s = alloc::vec![0.0; xs_trig.len()];
@@ -2529,8 +2567,16 @@ mod tests {
         sincospi_certified_slice(&xs_trig, &mut sc_s, &mut sc_c);
         for (i, &x) in xs_trig.iter().enumerate() {
             let (rs, rc) = sincospi_certified(x);
-            assert_eq!(rs.to_bits(), sinpi_certified(x).to_bits(), "sincospi s mismatch at {i}");
-            assert_eq!(rc.to_bits(), cospi_certified(x).to_bits(), "sincospi c mismatch at {i}");
+            assert_eq!(
+                rs.to_bits(),
+                sinpi_certified(x).to_bits(),
+                "sincospi s mismatch at {i}"
+            );
+            assert_eq!(
+                rc.to_bits(),
+                cospi_certified(x).to_bits(),
+                "sincospi c mismatch at {i}"
+            );
             assert!(
                 (sc_s[i].to_bits() as i64 - rs.to_bits() as i64).abs() <= 1,
                 "sincospi_slice s mismatch at i={i} x={x}: {} vs {rs}",
@@ -2552,8 +2598,14 @@ mod tests {
 
         let (sn, en) = sinhc_pair_certified(f64::NAN);
         assert!(sn.is_nan() && en.is_nan());
-        assert_eq!(sinhc_pair_certified(f64::INFINITY), (f64::INFINITY, f64::INFINITY));
-        assert_eq!(sinhc_pair_certified(f64::NEG_INFINITY), (f64::INFINITY, f64::INFINITY));
+        assert_eq!(
+            sinhc_pair_certified(f64::INFINITY),
+            (f64::INFINITY, f64::INFINITY)
+        );
+        assert_eq!(
+            sinhc_pair_certified(f64::NEG_INFINITY),
+            (f64::INFINITY, f64::INFINITY)
+        );
 
         // Even symmetry
         assert_eq!(sinhc_pair_certified(-0.75), sinhc_pair_certified(0.75));
@@ -2564,7 +2616,10 @@ mod tests {
             let (sv, ev) = sinhc_pair_certified(x);
             let (s_ref, e_ref) = if x < 1.0e-3 {
                 let w = x * x;
-                (1.0 + w * (1.0 / 6.0 + w / 120.0), 1.0 / 3.0 + w * (1.0 / 30.0 + w / 840.0))
+                (
+                    1.0 + w * (1.0 / 6.0 + w / 120.0),
+                    1.0 / 3.0 + w * (1.0 / 30.0 + w / 840.0),
+                )
             } else {
                 let sh = x.sinh();
                 let ch = x.cosh();

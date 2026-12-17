@@ -638,6 +638,8 @@ impl ReproAcc {
         } else {
             // Two's complement negation of the signed multi-limb integer.
             let mut borrow: i64 = 0;
+            // `i` indexes both the signed bins and the unsigned magnitude.
+            #[allow(clippy::needless_range_loop)]
             for i in 0..REPRO_LIMBS - 1 {
                 let v = -work.bins[i] - borrow;
                 if v < 0 {
@@ -953,7 +955,12 @@ fn repro_sum_small_window(xs: &[f64]) -> Option<f64> {
         let zero_pad = (abs_base_bit - lsb_bit) as u32;
         let w0 = mag[0] as u64;
         let w1 = mag[1] as u64;
-        let mut sig = ((w0 << zero_pad) | if zero_pad < 32 { w1 << (32 + zero_pad) } else { 0 })
+        let mut sig = ((w0 << zero_pad)
+            | if zero_pad < 32 {
+                w1 << (32 + zero_pad)
+            } else {
+                0
+            })
             & ((1u64 << 53) - 1);
         // No guard or sticky bits below abs_base_bit since all lower limbs are 0.
         let mut biased_exp = (e_msb + 1023) as u64;
@@ -1133,7 +1140,10 @@ mod tests {
     #[test]
     fn repro_subnormals_and_specials() {
         let tiny = f64::from_bits(1); // 2^{-1074}
-        assert_eq!(repro_sum(&[tiny, tiny, tiny]).to_bits(), (3.0 * tiny).to_bits());
+        assert_eq!(
+            repro_sum(&[tiny, tiny, tiny]).to_bits(),
+            (3.0 * tiny).to_bits()
+        );
         assert_eq!(repro_sum(&[-0.0, -0.0]).to_bits(), (-0.0f64).to_bits());
         assert_eq!(repro_sum(&[-0.0, 0.0]).to_bits(), (0.0f64).to_bits());
         assert!(repro_sum(&[f64::INFINITY, f64::NEG_INFINITY]).is_nan());

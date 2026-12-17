@@ -434,7 +434,11 @@ impl BigUInt {
         // Exact value is `self * 2^exp2`. Normalized exponent is `e = exp2 + (bl as i32 - 1)`.
         let e = exp2 + (bl as i32 - 1);
         if e > 1023 {
-            return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+            return if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
         }
         // Number of bits to shift right so top bit sits at bit 52 (or subnormal position).
         let target_lsb_bit = if e >= -1022 {
@@ -467,7 +471,11 @@ impl BigUInt {
             m >>= 1;
             biased_e += 1;
             if biased_e >= 2047 {
-                return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+                return if neg {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                };
             }
         }
         let sign = if neg { 1u64 << 63 } else { 0 };

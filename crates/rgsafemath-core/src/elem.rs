@@ -859,7 +859,11 @@ const EXP2_TABLE_LO: [u64; 32] = {
 /// for subnormals, overflow, NaN, or tail elements. Preserves `< 0.501 ULP` accuracy.
 #[inline]
 pub fn exp_certified_slice(xs: &[f64], out: &mut [f64]) {
-    assert_eq!(xs.len(), out.len(), "exp_certified_slice: slice lengths differ");
+    assert_eq!(
+        xs.len(),
+        out.len(),
+        "exp_certified_slice: slice lengths differ"
+    );
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         if std::is_x86_feature_detected!("avx512f") && xs.len() >= 8 {
@@ -1371,7 +1375,10 @@ mod tests {
             let exp = x.ln();
             let err = (got - exp).abs();
             let tol = 4.0 * f64::EPSILON * exp.abs().max(1.0e-300);
-            assert!(err <= tol, "ln_certified({x}): got={got}, std={exp}, err={err}");
+            assert!(
+                err <= tol,
+                "ln_certified({x}): got={got}, std={exp}, err={err}"
+            );
         }
     }
 

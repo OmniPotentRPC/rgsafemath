@@ -7,7 +7,7 @@
  * (InfiniBand/RoCE, CMA/POSIX/SysV shared memory, NVLink/CUDA-IPC, TCP):
  *   1. `rgsafemath_ucx_allreduce_repro_tag`: recursive-doubling + non-power-of-two
  *      folding over `ucp_tag_send_nbx` / `ucp_tag_recv_nbx`.
- *   2. `rgsafemath_ucx_allreduce_repro_am`: UCX UCP Active-Message collective
+ *   2. `rgsafemath_ucx_reduce_repro_am`: UCX UCP Active-Message collective
  *      (`ucp_worker_set_am_recv_handler` + `ucp_am_send_nbx`) merging incoming
  *      560-byte `ReproAcc` frames inline inside the UCX progress engine callback.
  */

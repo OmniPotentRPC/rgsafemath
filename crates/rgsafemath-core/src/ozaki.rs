@@ -146,6 +146,8 @@ fn crt_signed(rem_acc: &[u64; 6], n_primes: usize) -> i128 {
     let table = &CRT_PREFIX[n_primes - 1];
     let mod_prod = table.mod_prod;
     let mut acc: i128 = 0;
+    // `r` selects the prime, the residue, and the CRT weight together.
+    #[allow(clippy::needless_range_loop)]
     for r in 0..n_primes {
         let rem = mod_prime_u64(rem_acc[r], r);
         let (mi, inv) = table.weights[r];
@@ -330,9 +332,17 @@ pub fn ozaki2_gemm_into(
 ) -> usize {
     assert_eq!(a.len(), m * k, "ozaki2_gemm_into: a.len() != m * k");
     assert_eq!(b.len(), k * n, "ozaki2_gemm_into: b.len() != k * n");
-    assert_eq!(out_val.len(), m * n, "ozaki2_gemm_into: out_val.len() != m * n");
+    assert_eq!(
+        out_val.len(),
+        m * n,
+        "ozaki2_gemm_into: out_val.len() != m * n"
+    );
     if let Some(ref ob) = out_bound {
-        assert_eq!(ob.len(), m * n, "ozaki2_gemm_into: out_bound.len() != m * n");
+        assert_eq!(
+            ob.len(),
+            m * n,
+            "ozaki2_gemm_into: out_bound.len() != m * n"
+        );
     }
 
     if m == 0 || n == 0 || k == 0 {
@@ -392,9 +402,7 @@ pub fn ozaki2_gemm_into(
     let certified = matches!(mode, OzakiMode::Certified);
     let mut comp = if num_chunks > 1 {
         out_val.fill(0.0);
-        if certified
-            && let Some(ref mut ob) = out_bound
-        {
+        if certified && let Some(ref mut ob) = out_bound {
             ob.fill(0.0);
         }
         vec![0.0_f64; m * n]
@@ -507,14 +515,11 @@ pub fn ozaki2_gemm_into(
                     comp[idx] += e;
                 }
 
-                if certified
-                    && let Some(ref mut bmat) = out_bound
-                {
+                if certified && let Some(ref mut bmat) = out_bound {
                     let outer = (rs_i * col_scale[j]).next_up();
                     let abs_conv = (conv * outer).next_up();
-                    let round = (((3.0 * u).next_up())
-                        * ((prod.abs() + abs_conv).next_up()))
-                    .next_up();
+                    let round =
+                        (((3.0 * u).next_up()) * ((prod.abs() + abs_conv).next_up())).next_up();
                     let chunk_b = (abs_conv + round).next_up();
                     if single_chunk {
                         bmat[idx] = (0.0_f64 + chunk_b).next_up();
@@ -537,9 +542,7 @@ pub fn ozaki2_gemm_into(
                         acc += a[i * k + t] * b[t * n + j];
                     }
                     out_val[idx] = acc;
-                    if certified
-                        && let Some(ref mut bmat) = out_bound
-                    {
+                    if certified && let Some(ref mut bmat) = out_bound {
                         bmat[idx] = if acc.is_nan() {
                             f64::NAN
                         } else {
@@ -549,11 +552,8 @@ pub fn ozaki2_gemm_into(
                 } else if num_chunks > 1 {
                     let sum = out_val[idx] + comp[idx];
                     out_val[idx] = sum;
-                    if certified
-                        && let Some(ref mut bmat) = out_bound
-                    {
-                        let sum_round =
-                            ((u * sum.abs()).next_up() * (num_chunks as f64)).next_up();
+                    if certified && let Some(ref mut bmat) = out_bound {
+                        let sum_round = ((u * sum.abs()).next_up() * (num_chunks as f64)).next_up();
                         bmat[idx] = (bmat[idx] + sum_round).next_up();
                     }
                 }
@@ -579,16 +579,7 @@ pub fn ozaki2_gemm(
 ) -> OzakiGemm {
     let mut value = vec![0.0_f64; m * n];
     let mut abs_bound = matches!(mode, OzakiMode::Certified).then(|| vec![0.0_f64; m * n]);
-    let moduli = ozaki2_gemm_into(
-        a,
-        b,
-        m,
-        k,
-        n,
-        mode,
-        &mut value,
-        abs_bound.as_deref_mut(),
-    );
+    let moduli = ozaki2_gemm_into(a, b, m, k, n, mode, &mut value, abs_bound.as_deref_mut());
     OzakiGemm {
         value,
         abs_bound,
@@ -629,7 +620,13 @@ fn reduce_u64_slice_mod(src: &[u64], dst: &mut [u32], p: u64) {
 /// set-associativity conflicts.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[inline]
-fn pack_b_panels<const NR: usize>(b: &[u32], ck: usize, n: usize, n_pad: usize, b_pack: &mut [u32]) {
+fn pack_b_panels<const NR: usize>(
+    b: &[u32],
+    ck: usize,
+    n: usize,
+    n_pad: usize,
+    b_pack: &mut [u32],
+) {
     let n_panels = n.div_ceil(NR);
     for p_idx in 0..n_panels {
         let j0 = p_idx * NR;
@@ -1914,8 +1911,14 @@ mod tests {
         assert!(v_xy.is_finite() && v_yx.is_finite(), "non-finite value");
         let bound_xy = b_xy.expect("certified bound");
         let bound_yx = b_yx.expect("certified bound");
-        assert!(bound_xy.is_finite() && !bound_xy.is_nan(), "bound {bound_xy}");
-        assert!(bound_yx.is_finite() && !bound_yx.is_nan(), "bound {bound_yx}");
+        assert!(
+            bound_xy.is_finite() && !bound_xy.is_nan(),
+            "bound {bound_xy}"
+        );
+        assert!(
+            bound_yx.is_finite() && !bound_yx.is_nan(),
+            "bound {bound_yx}"
+        );
         assert_eq!(v_xy.to_bits(), v_yx.to_bits(), "ozaki2_dot symmetry");
         assert_eq!(bound_xy.to_bits(), bound_yx.to_bits(), "bound symmetry");
         assert_eq!(m_xy, m_yx, "moduli symmetry");

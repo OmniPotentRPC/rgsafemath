@@ -1,4 +1,4 @@
-// MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+// MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 #include "rgsafemath.hpp"
 #include "rgsafemath_dlpack.h"
 #include "rgsafemath_eigen.hpp"
@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 #define CHECK(cond)                                                               \
@@ -84,6 +86,197 @@ int main() {
     double dl_out = 0.0;
     CHECK(rgsafemath_dlpack_repro_sum(&dl, &dl_out) == RGSAFEMATH_OK);
     CHECK(dl_out == 6550400.0);
+
+    const rgsafemath_version_t ver = rgsafemath::abi_version();
+    CHECK(ver.major == RGSAFEMATH_VERSION_MAJOR);
+    CHECK(ver.minor == RGSAFEMATH_VERSION_MINOR);
+    CHECK(ver.patch == RGSAFEMATH_VERSION_PATCH);
+    CHECK(rgsafemath::unit_roundoff() == 0.5 * std::numeric_limits<double>::epsilon());
+
+    CHECK(rgsafemath::sum_k(xs, 2) == 3.0);
+    CHECK(rgsafemath::dot_k(xs, ys, 3) == 7.0);
+    CHECK(rgsafemath::dot2_dekker(xs, ys) == 7.0);
+    const std::vector<double> probs = {0.5, 0.25, 0.125};
+    CHECK(rgsafemath::one_minus_sum(probs) == 0.125);
+    const std::vector<double> lse = {1000.0, 1000.0};
+    CHECK(std::fabs(rgsafemath::log_sum_exp_certified(lse) - (1000.0 + std::log(2.0))) < 1e-12);
+    CHECK(rgsafemath::repro_sum(xs) == 3.0);
+    CHECK(rgsafemath::repro_dot(xs, ys) == 7.0);
+
+    const auto sc = rgsafemath::sincospi_certified(0.25);
+    CHECK(std::fabs(sc.first - std::sqrt(0.5)) < 1e-15);
+    CHECK(std::fabs(sc.second - std::sqrt(0.5)) < 1e-15);
+    const auto sh0 = rgsafemath::sinhc_pair_certified(0.0);
+    CHECK(sh0.first == 1.0 && sh0.second == 1.0 / 3.0);
+    const auto sh = rgsafemath::sinhc_pair_certified(0.5);
+    CHECK(std::fabs(sh.first - std::sinh(0.5) / 0.5) < 1e-15);
+
+    const std::vector<double> slice_in = {0.0, 1.0, -1.0, 1.0e-8, 0.5};
+    std::vector<double> slice_out(slice_in.size());
+    auto matches_scalar = [&](auto scalar, auto slice_fn) -> bool {
+        slice_fn(slice_in, slice_out);
+        for (std::size_t i = 0; i < slice_in.size(); ++i) {
+            const double ref = scalar(slice_in[i]);
+            if (!(std::fabs(slice_out[i] - ref) <= 1e-15 * (1.0 + std::fabs(ref)))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const bool exp_ok = matches_scalar(
+        rgsafemath::exp_certified, [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::exp_certified_slice(in, out);
+        });
+    const bool erfcx_ok = matches_scalar(
+        rgsafemath::erfcx_certified, [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::erfcx_certified_slice(in, out);
+        });
+    const bool phi1_ok = matches_scalar(
+        rgsafemath::phi1_certified, [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::phi1_certified_slice(in, out);
+        });
+    const bool phi2_ok = matches_scalar(
+        rgsafemath::phi2_certified, [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::phi2_certified_slice(in, out);
+        });
+    const bool sinpi_ok = matches_scalar(
+        rgsafemath::sinpi_certified, [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::sinpi_certified_slice(in, out);
+        });
+    const bool cospi_ok = matches_scalar(
+        rgsafemath::cospi_certified, [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::cospi_certified_slice(in, out);
+        });
+    CHECK(exp_ok);
+    CHECK(erfcx_ok);
+    CHECK(phi1_ok);
+    CHECK(phi2_ok);
+    CHECK(sinpi_ok);
+    CHECK(cospi_ok);
+    bool mismatch = false;
+    try {
+        std::vector<double> short_out(1);
+        rgsafemath::exp_certified_slice(slice_in, short_out);
+    } catch (const std::invalid_argument &) {
+        mismatch = true;
+    }
+    CHECK(mismatch);
+
+    const std::vector<double> sc_in = {0.0, 0.25, 0.5, 1.0, -0.75};
+    std::vector<double> sc_s(sc_in.size()), sc_c(sc_in.size());
+    rgsafemath::sincospi_certified_slice(sc_in, sc_s, sc_c);
+    CHECK(sc_s[0] == 0.0 && sc_c[0] == 1.0);
+    CHECK(sc_s[2] == 1.0 && sc_c[2] == 0.0);
+    CHECK(sc_s[3] == 0.0 && sc_c[3] == -1.0);
+    CHECK(std::fabs(sc_s[1] - sc.first) < 1e-15);
+    CHECK(std::fabs(sc_c[1] - sc.second) < 1e-15);
+
+    const std::vector<double> nrm = {3.0, 4.0};
+    CHECK(std::fabs(rgsafemath::blue_norm2(nrm) - 5.0) < 1e-15);
+    const std::vector<double> axis_x = {1.0, 0.0};
+    const std::vector<double> axis_y = {0.0, 1.0};
+    CHECK(std::fabs(rgsafemath::angle_rad(axis_x, axis_y) - std::acos(-1.0) * 0.5) < 1e-14);
+    const double theta = 1.0e-12;
+    const std::vector<double> tiny_x = {1.0, 0.0, 0.0};
+    const std::vector<double> tiny_y = {1.0, theta, 0.0};
+    const std::vector<double> tiny_anti = {-1.0, theta, 0.0};
+    const double tiny_ang = rgsafemath::angle_rad(tiny_x, tiny_y);
+    CHECK(std::fabs((tiny_ang - theta) / theta) < 1e-12);
+    const double acute = rgsafemath::acute_angle_rad(tiny_x, tiny_anti);
+    CHECK(std::fabs((acute - theta) / theta) < 1e-12);
+
+    const double t1 = 1.0e-11;
+    const double t2 = 0.7;
+    const std::vector<double> qa = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0};
+    const double c1 = std::sqrt(1.0 - t1 * t1);
+    const std::vector<double> qb = {c1, 0.0, t1, 0.0, 0.0, std::cos(t2), 0.0, std::sin(t2)};
+    const std::vector<double> ang = rgsafemath::subspace_angles_rad(qa, qb, 4, 2, 2);
+    CHECK(ang.size() == 2);
+    CHECK(std::fabs((ang[0] - t1) / t1) < 1e-8);
+    CHECK(std::fabs(ang[1] - t2) < 1e-12);
+
+    const double a_small = 1.0e-12;
+    CHECK(std::fabs(rgsafemath::log1mexp(a_small) - (std::log(a_small) - 0.5 * a_small)) < 1e-14);
+    CHECK(std::fabs(rgsafemath::log_sinh_positive(1000.0) - (1000.0 - std::log(2.0))) < 1e-12);
+    CHECK(std::fabs(rgsafemath::asinc_certified(1.0) - 1.0) < 1e-15);
+    CHECK(std::fabs(rgsafemath::asinc_deriv_certified(1.0) - (-1.0 / 3.0)) < 1e-15);
+
+    const std::vector<double> hard = {1.0e16, 1.0e-16, -1.0e16};
+    CHECK(std::fabs(rgsafemath::fast_acc_sum(hard) - 1.0e-16) < 1e-30);
+    CHECK(rgsafemath::exact_sum_sign(hard) == 1);
+    const std::vector<double> hard_neg = {1.0e16, -1.0e-16, -1.0e16};
+    CHECK(rgsafemath::exact_sum_sign(hard_neg) == -1);
+    const std::vector<double> fab_in = {1.0, 2.0, 3.0, 4.0};
+    CHECK(std::fabs(rgsafemath::fab_sum(fab_in, 2) - 10.0) < 1e-15);
+
+    const std::vector<double> wv = {1.0e9 + 1.0, 1.0e9 + 2.0, 1.0e9 + 3.0, 1.0e9 + 4.0};
+    const rgsafemath::WelfordPopResult wst = rgsafemath::welford_variance_pop(wv);
+    CHECK(std::fabs(wst.mean - (1.0e9 + 2.5)) < 1e-6);
+    CHECK(std::fabs(wst.var_pop - 1.25) < 1e-12);
+
+    const auto roots = rgsafemath::solve_quadratic_real(1.0, -1.0e8, 1.0);
+    CHECK(roots.has_value());
+    CHECK(std::fabs((roots->first - 1.0e-8) / 1.0e-8) < 1e-14);
+    CHECK(std::fabs((roots->second - 1.0e8) / 1.0e8) < 1e-14);
+    CHECK(!rgsafemath::solve_quadratic_real(1.0, 0.0, 1.0).has_value());
+
+    const double tri = rgsafemath::kahan_triangle_area(1.0e8, 1.0e8, 1.0);
+    CHECK(std::fabs((tri - 0.5e8) / 0.5e8) < 1e-14);
+
+    const double horner_c[] = {1.0, -5.0, 10.0, -10.0, 5.0, -1.0};
+    const double eps_h = std::ldexp(1.0, -10);
+    const double hx = 1.0 + eps_h;
+    const double h_true = std::ldexp(1.0, -50);
+    const double h_got = rgsafemath::comp_horner(std::span<const double>(horner_c, 6), hx);
+    CHECK(std::fabs((h_got - h_true) / h_true) < 1e-12);
+
+    const std::vector<double> cl = {1.0, 2.0};
+    const rgsafemath::ClenshawResult cl_res = rgsafemath::comp_clenshaw(cl, 0.25);
+    CHECK(std::fabs(cl_res.value - 1.5) < 1e-15 && cl_res.error_bound > 0.0);
+
+    const auto cdiv = rgsafemath::robust_complex_div(1.0e307, 1.0e307, 1.0e307, -1.0e307);
+    CHECK(std::fabs(cdiv.first) < 1e-14 && std::fabs(cdiv.second - 1.0) < 1e-14);
+
+    const rgsafemath::GivensRotation gvn = rgsafemath::safe_givens(3.0e305, 4.0e305);
+    CHECK(std::fabs((gvn.r - 5.0e305) / 5.0e305) < 1e-14);
+    CHECK(std::fabs(gvn.c - 0.6) < 1e-14 && std::fabs(gvn.s - 0.8) < 1e-14);
+
+    const double lauchli_eps = 1.0e-7;
+    std::vector<double> q = {
+        1.0, lauchli_eps, 0.0, 0.0,
+        1.0, 0.0, lauchli_eps, 0.0,
+        1.0, 0.0, 0.0, lauchli_eps,
+    };
+    CHECK(rgsafemath::mgs2_reorthogonalize(q, 4, 3) == 3);
+    for (std::size_t i = 0; i < 3; ++i) {
+        for (std::size_t j = 0; j < 3; ++j) {
+            double d = 0.0;
+            for (std::size_t row = 0; row < 4; ++row) {
+                d += q[i * 4 + row] * q[j * 4 + row];
+            }
+            const double expected = (i == j) ? 1.0 : 0.0;
+            CHECK(std::fabs(d - expected) < 1e-14);
+        }
+    }
+
+    std::vector<double> ruiz = {1.0e4, 1.0e-4, 1.0, 1.0e-4, 1.0e-4, 1.0e-2, 1.0, 1.0e-2, 1.0e4};
+    const std::vector<double> ruiz_orig = ruiz;
+    std::vector<double> dr(3), dc(3);
+    rgsafemath::ruiz_equilibrate(ruiz, 3, 3, 50, 1.0e-12, dr, dc);
+    for (std::size_t i = 0; i < 3; ++i) {
+        double rmax = 0.0;
+        for (std::size_t j = 0; j < 3; ++j) {
+            const double v = std::fabs(ruiz[i * 3 + j]);
+            if (v > rmax) {
+                rmax = v;
+            }
+        }
+        CHECK(std::fabs(rmax - 1.0) < 1e-10);
+        for (std::size_t j = 0; j < 3; ++j) {
+            const double rec = dr[i] * ruiz_orig[i * 3 + j] * dc[j];
+            CHECK(std::fabs(rec - ruiz[i * 3 + j]) < 1e-12);
+        }
+    }
 
     std::cout << "C++20 API tests PASSED\n";
     return EXIT_SUCCESS;

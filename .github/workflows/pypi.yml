@@ -2,64 +2,256 @@ name: PyPI Wheels
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing v* tag to build and publish. Empty builds the selected ref and uploads nothing.
+        required: false
+        default: ""
+        type: string
 
 permissions:
-  id-token: write
   contents: read
 
-jobs:
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: PyO3/maturin-action@v1
-        with:
-          command: build
-          args: --release --out dist
-          manylinux: auto
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheels-linux
-          path: dist
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
 
-  macos:
-    runs-on: macos-15
+jobs:
+  versions:
+    name: Tag, Cargo.toml and pyproject.toml agree
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Compare the tag with Cargo.toml and pyproject.toml
+        id: check
+        shell: bash
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          bash scripts/set-version.sh --check
+          tag="${DISPATCH_TAG}"
+          if [ -z "${tag}" ] && [ "${REF_TYPE}" = tag ]; then
+            tag="${REF_NAME}"
+          fi
+          version="$(TAG="${tag}" python3 - <<'PY'
+          import os
+          import sys
+          import tomllib
+
+          tag = os.environ["TAG"]
+          with open("Cargo.toml", "rb") as handle:
+              cargo = tomllib.load(handle)["workspace"]["package"]["version"]
+          with open("pyproject.toml", "rb") as handle:
+              python = tomllib.load(handle)["project"]["version"]
+          print(f"tag            {tag or '(none, nothing is published)'}", file=sys.stderr)
+          print(f"Cargo.toml     {cargo}", file=sys.stderr)
+          print(f"pyproject.toml {python}", file=sys.stderr)
+          if python != cargo or (tag and tag != f"v{cargo}"):
+              sys.exit("::error::the tag, Cargo.toml and pyproject.toml versions disagree")
+          print(cargo)
+          PY
+          )"
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "tag=${tag}"
+            echo "version=${version}"
+          } >> "${GITHUB_OUTPUT}"
+
+  wheels:
+    name: wheels (${{ matrix.os }}, ${{ matrix.target }})
+    needs: versions
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            manylinux: auto
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manylinux: auto
+          - os: macos-15
+            target: aarch64-apple-darwin
+            manylinux: ""
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            manylinux: ""
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            manylinux: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.versions.outputs.sha }}
+          persist-credentials: false
       - uses: PyO3/maturin-action@v1
+        if: runner.os == 'Linux'
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
         with:
           command: build
           args: --release --out dist
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Linux'
+      - uses: actions/setup-python@v5
+        if: runner.os != 'Linux'
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        if: runner.os != 'Linux'
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+        with:
+          command: build
+          args: --release --out dist
+          target: ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-macos
-          path: dist
+          name: pypi-wheels-${{ matrix.os }}
+          path: dist/*
+          if-no-files-found: error
 
   sdist:
+    name: sdist
+    needs: versions
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.versions.outputs.sha }}
+          persist-credentials: false
       - uses: PyO3/maturin-action@v1
         with:
           command: sdist
           args: --out dist
       - uses: actions/upload-artifact@v4
         with:
-          name: sdist
+          name: pypi-sdist
+          path: dist/*
+          if-no-files-found: error
+
+  smoke:
+    name: smoke (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.dist }})
+    needs: [versions, wheels, sdist]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022]
+        python: ["3.10", "3.13", "3.14"]
+        dist: [wheel]
+        include:
+          - os: ubuntu-latest
+            python: "3.12"
+            dist: sdist
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.dist == 'sdist'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.dist == 'sdist' && 'pypi-sdist' || format('pypi-wheels-{0}', matrix.os) }}
           path: dist
+      - name: Install into a fresh venv and exercise rgsafemath
+        shell: bash
+        env:
+          DIST: ${{ matrix.dist }}
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+          VERSION: ${{ needs.versions.outputs.version }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          python -m venv "${work}/venv"
+          py="${work}/venv/bin/python"
+          if [ ! -x "${py}" ]; then
+            py="${work}/venv/Scripts/python.exe"
+          fi
+          if [ "${DIST}" = sdist ]; then
+            "${py}" -m pip install "dist/rgsafemath-${VERSION}.tar.gz"
+          else
+            "${py}" -m pip install --no-index --no-deps --only-binary :all: --find-links dist "rgsafemath==${VERSION}"
+            "${py}" -m pip install "numpy>=1.24"
+          fi
+          cd "${work}"
+          "${py}" - <<'PY'
+          import importlib.metadata
+          import os
+          from pathlib import Path
+          import sys
+
+          import rgsafemath
+
+          expected = os.environ["VERSION"]
+          dist = importlib.metadata.version("rgsafemath")
+          print(f"rgsafemath {rgsafemath.__version__} distribution {dist} from {rgsafemath.__file__}")
+          if dist != expected or rgsafemath.__version__ != expected:
+              sys.exit(f"installed {dist}, __version__ {rgsafemath.__version__}, expected {expected}")
+          pkg_dir = Path(rgsafemath.__file__).resolve().parent
+          for marker in ("py.typed", "__init__.pyi"):
+              if not (pkg_dir / marker).is_file():
+                  sys.exit(f"missing PEP 561 artifact {marker} in {pkg_dir}")
+          if rgsafemath.verify_no_fp_contraction() is not True:
+              sys.exit("verify_no_fp_contraction() is not True")
+          xs = [1.0e16, 1.0, -1.0e16, 2.0]
+          if rgsafemath.sum2(xs) != 3.0:
+              sys.exit(f"sum2 -> {rgsafemath.sum2(xs)}")
+          if rgsafemath.repro_sum(xs) != 3.0:
+              sys.exit(f"repro_sum -> {rgsafemath.repro_sum(xs)}")
+          eye = [[1.0, 0.0], [0.0, 1.0]]
+          value, bound = rgsafemath.ozaki2_gemm(eye, eye, True)
+          if bound is None:
+              sys.exit("certified ozaki2_gemm returned no bound")
+          if abs(float(value[0][0]) - 1.0) > float(bound[0][0]) + 1e-12:
+              sys.exit("ozaki2_gemm identity failed")
+          if abs(float(value[1][1]) - 1.0) > float(bound[1][1]) + 1e-12:
+              sys.exit("ozaki2_gemm identity failed")
+          erfcx = rgsafemath.erfcx_certified_slice([0.0])
+          if abs(float(erfcx[0]) - 1.0) > 1e-12:
+              sys.exit(f"erfcx_certified_slice(0) -> {erfcx[0]}")
+          roots = rgsafemath.solve_quadratic_real(1.0, -3.0, 2.0)
+          if abs(float(roots[0]) - 1.0) > 1e-12 or abs(float(roots[1]) - 2.0) > 1e-12:
+              sys.exit(f"solve_quadratic_real -> {roots}")
+          PY
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, macos, sdist]
+    name: Publish to PyPI
+    needs: [versions, wheels, sdist, smoke]
+    if: needs.versions.outputs.tag != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: pypi
+    permissions:
+      actions: read
+      id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: "*"
-          merge-multiple: true
+          pattern: pypi-*
           path: dist
+          merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+          password: ${{ secrets.PYPI_API_TOKEN }}

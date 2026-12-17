@@ -14,7 +14,7 @@
        and Kahan/SIAM safety primitives, with full polyglot parity across Rust, C11, C++20, Fortran 2008, and Python (SIMD slices, Kahan/SIAM, PEP 561 typing), plus CUDA and HIP.
      </p>
      <div class="rgsm-hero-pills">
-       <span>v0.5.3</span>
+       <span>v0.6.0</span>
        <span>8 Archs / 0-Bit Diff</span>
        <span>Q16.112 Barrett CRT</span>
        <span>no_std + C/C++/Fortran/Python</span>

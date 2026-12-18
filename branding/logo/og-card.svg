@@ -57,7 +57,7 @@
   <rect x="595" y="108" width="96" height="34" rx="17" fill="#312E81" stroke="#FBBF24" stroke-width="1.2"/>
   <!-- [[[cog import rgsafemath_version as v; cog.outl('  <text x="643" y="131" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace"'); cog.outl(f'        font-size="16" font-weight="700" fill="#FDE68A">v{v.VERSION}</text>')]]] -->
   <text x="643" y="131" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
-        font-size="16" font-weight="700" fill="#FDE68A">v0.6.0</text>
+        font-size="16" font-weight="700" fill="#FDE68A">v0.7.0</text>
   <!-- [[[end]]] -->
 
   <text x="236" y="196" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"

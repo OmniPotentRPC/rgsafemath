@@ -1,5 +1,5 @@
 project: rgsafemath
-version: 0.6.0
+version: 0.7.0
 summary: Fortran 2008 bindings for rgsafemath (SIMD EFTs, Ozaki-II CRT, Sollya/AAA special functions, Kahan/SIAM guards, and ReproAcc)
 project_github: https://github.com/OmniPotentRPC/rgsafemath
 project_website: https://rgsafemath.rgoswami.me

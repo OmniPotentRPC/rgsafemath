@@ -15,15 +15,31 @@
 
 extern crate alloc;
 
+pub mod centered_crt;
 pub mod cert;
 pub mod eft;
 pub mod elem;
+pub mod exact;
+pub mod goal_cert;
 pub mod half;
+pub mod ordered;
 pub mod ozaki;
 pub mod repro;
 pub mod siam;
 pub mod special;
+pub mod tuned_profiles;
 
+pub use centered_crt::{
+    CENTERED_MODULI, CenterMode, CenteredCrtError, CenteredCrtGemm, CenteredCrtModeCost,
+    CenteredCrtRecommendation, ExactGemmBackend, ExactGemmSelect, ODD_LATTICE_MODULI,
+    OutputLatticePacked, OutputLatticePlan, OutputLatticeScaling, OutputLatticeSplitKPartial,
+    SplitKPartial, centered_crt_gemm_i64, centered_crt_recommended_mode,
+    centered_crt_split_k_partial, exact_gemm_dispatch, merge_output_lattice_partials,
+    merge_split_k_partials, output_lattice_crt_gemm, output_lattice_exact_gemm,
+    output_lattice_finalize_from_residues, output_lattice_integer_from_residues,
+    output_lattice_mod_add_inplace, output_lattice_pack_residues, output_lattice_split_k_partial,
+    plan_output_lattice, plan_output_lattice_with, residue_gemm_mod_u8,
+};
 pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
 pub use eft::{
     Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro,
@@ -36,11 +52,17 @@ pub use elem::{
     LN2_LO, PI_2_HI, PI_2_LO, atan_certified, exp_certified, exp_certified_slice, expm1_certified,
     half_minus_atan_over_pi, ln_certified, ln_reduced, ln1p_certified, one_minus_sum,
 };
+pub use exact::{DenseResidualError, gemm_exact_residual};
+pub use goal_cert::{
+    GoalCertError, GoalCertGpBounds, GoalCertRefineResult, GoalCertResult, goal_cert_gp_posterior,
+    goal_cert_pcg_refine,
+};
 pub use half::{
     bf16_to_f64, dot_bf16_certified, dot_f16_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
     gemm_bf16_certified, gemm_f16_certified, repro_sum_bf16, repro_sum_f16, sum_bf16_certified,
     sum_f16_certified,
 };
+pub use ordered::{OrderedError, OrderedF64, OrderedOp};
 pub use ozaki::{
     F64_EXACT_INTEGER_MAX, MAX_CRT_CHUNK, OZAKI_II_INT8_MODULI, OzakiError, OzakiGemm, OzakiMode,
     gram_upper_f32, gram_upper_f64, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
@@ -61,6 +83,10 @@ pub use special::{
     log_add_exp_certified, log_sum_exp_certified, phi1_certified, phi1_certified_slice,
     phi2_certified, phi2_certified_slice, sincospi_certified, sincospi_certified_slice,
     sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
+};
+pub use tuned_profiles::{
+    A100_SM80_PROFILE, ARM_NEON_PROFILE, CpuTunedProfile, GpuTunedProfile, PORTABLE_PROFILE,
+    RTX5070_SM120_PROFILE, X86_AVX2_PROFILE, ZEN5_AVX512_PROFILE, default_cpu_profile,
 };
 
 #[cfg(feature = "ndarray")]

@@ -1,0 +1,8 @@
+{
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "cases": [
+  {"case": "dense96x768x96", "shape": [96, 768, 96], "gemm_exact_residual_ms": 8.2050, "exact_gemm_auto_ms": 14.3745, "exact_gemm_output_lattice_ms": 13.2684, "bounded_limbs_ms": 7.8569, "sparse_panel_ms": 10.7531, "bit_exact": true},
+  {"case": "half_dense96x768x96", "shape": [96, 768, 96], "gemm_exact_residual_ms": 19.5569, "exact_gemm_auto_ms": 12.0336, "exact_gemm_output_lattice_ms": 10.6241, "bounded_limbs_ms": 20.7923, "sparse_panel_ms": 3.8285, "bit_exact": true},
+  {"case": "sparse_lu_panel96", "shape": [96, 96, 96], "gemm_exact_residual_ms": 0.2099, "exact_gemm_auto_ms": 0.2147, "exact_gemm_output_lattice_ms": 5.5668, "bounded_limbs_ms": 0.6873, "sparse_panel_ms": 0.1901, "bit_exact": true}
+  ]
+}

@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) OmniPotentRPC / rgsafemath contributors
 //
-// End-to-End GPU-Resident gpridge SexpatCF (1/r_ab) Joint (E, F) Gaussian Process
-// Blocked Cholesky (K = L L^T) + Triangular Solve (L L^T alpha = y) + NLML Benchmark.
-//
-// Key algorithmic breakthroughs:
-//   1. 100% GPU-resident right-looking blocked Cholesky (ZERO PCIe transfers!)
-//   2. Exploits SYRK symmetry in trailing update K_22 -= L_21 * L_21^T:
-//        - Quantizes L_21 ONCE (A_mod == BT_mod!) -> saves 50% scale + quantize cost
-//        - Fused lower-triangle Q16.112 CRT-and-subtract directly into K_22 -> 2x less CRT work, ZERO temp C buffer!
-//   3. Deterministic GPU panel Cholesky + TRSM + v4 Q16.112 + CS-L2 INT8 Tensor Core trailing update:
-//        - 0-bit identical digest_L & digest_alpha across Blackwell (RTX 5070) and Ampere (A100)!
+// Factorization-only GPU microbenchmark for the gpridge SexpatCF (1/r_ab)
+// joint energy-force covariance: right-looking blocked Cholesky (K = L L^T).
+// End-to-end scaling, factorization, TRSM solve, NLML, GEMMul8, and
+// goal-certified selective PCG (FP64 and Q16.112 INT8-CRT matvecs) are in
+// rgsafemath_gpr_e2e_bench.cu. This file times the factor, not the solve.
 //
 // Build:
 //   nvcc -O3 -std=c++17 --fmad=false -arch=sm_120 rgsafemath_gpr_cholesky_bench.cu -o gpr_chol_bench -lcublas

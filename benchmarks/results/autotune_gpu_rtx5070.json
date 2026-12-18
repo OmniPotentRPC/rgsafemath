@@ -1,0 +1,855 @@
+{
+  "schema": "rgsafemath.autotune.gpu.v1",
+  "gpu": "NVIDIA GeForce RTX 5070",
+  "device": "NVIDIA GeForce RTX 5070",
+  "arch": "sm_120",
+  "negative_control_rejected": true,
+  "gpu_ozaki": {
+    "kind": "ozaki2_crt",
+    "backend": "gpu",
+    "arch": "sm_120",
+    "negative_control_rejected": true,
+    "moduli": [
+      256,
+      255,
+      253,
+      251,
+      247,
+      239,
+      233,
+      229,
+      227,
+      223,
+      217,
+      211,
+      199,
+      197
+    ],
+    "s": 14,
+    "m": 128,
+    "n": 128,
+    "k": 256,
+    "device": {
+      "uuid": "b4a0b899-1452-9bac-6a6f-4529e57ded6e",
+      "device_name": "NVIDIA GeForce RTX 5070",
+      "cuda_version": 13050,
+      "compute_capability": "120",
+      "iterations": 7,
+      "compiler_options": [
+        "-std=c++17",
+        "--fmad=false",
+        "-arch=sm_120"
+      ],
+      "device_properties": "name : NVIDIA GeForce RTX 5070, uuid :,     bytes : b4a0b89914529bac6a6f4529e57ded6e, luid : 0000000000000000, luidDeviceNodeMask : 0, totalGlobalMem : 12442009600, sharedMemPerBlock : 49152, regsPerBlock : 65536, warpSize : 32, memPitch : 2147483647, maxThreadsPerBlock : 1024, maxThreadsDim : [1024, 1024, 64], maxGridSize : [2147483647, 65535, 65535], totalConstMem : 65536, major : 12, minor : 0, textureAlignment : 512, texturePitchAlignment : 32, multiProcessorCount : 48, integrated : 0, canMapHostMemory : 1, maxTexture1D : 131072, maxTexture1DMipmap : 32768, maxTexture2D : [131072, 65536], maxTexture2DMipmap : [32768, 32768], maxTexture2DLinear : [131072, 65000, 2097120], maxTexture2DGather : [32768, 32768], maxTexture3D : [16384, 16384, 16384], maxTexture3DAlt : [8192, 8192, 32768], maxTextureCubemap : 32768, maxTexture1DLayered : [32768, 2048], maxTexture2DLayered : [32768, 32768, 2048], maxTextureCubemapLayered : [32768, 2046], maxSurface1D : 32768, maxSurface2D : [131072, 65536], maxSurface3D : [16384, 16384, 16384], maxSurface1DLayered : [32768, 2048], maxSurface2DLayered : [32768, 32768, 2048], maxSurfaceCubemap : 32768, maxSurfaceCubemapLayered : [32768, 2046], surfaceAlignment : 512, concurrentKernels : 1, ECCEnabled : 0, pciBusID : 1, pciDeviceID : 0, pciDomainID : 0, tccDriver : 0, asyncEngineCount : 2, unifiedAddressing : 1, memoryBusWidth : 192, l2CacheSize : 50331648, persistingL2CacheMaxSize : 31457280, maxThreadsPerMultiProcessor : 1536, streamPrioritiesSupported : 1, globalL1CacheSupported : 1, localL1CacheSupported : 1, sharedMemPerMultiprocessor : 102400, regsPerMultiprocessor : 65536, managedMemory : 1, isMultiGpuBoard : 0, multiGpuBoardGroupID : 0, hostNativeAtomicSupported : 0, pageableMemoryAccess : 1, concurrentManagedAccess : 1, computePreemptionSupported : 1, canUseHostPointerForRegisteredMem : 1, cooperativeLaunch : 1, sharedMemPerBlockOptin : 101376, pageableMemoryAccessUsesHostPageTables : 0, directManagedMemAccessFromHost : 0, maxBlocksPerMultiProcessor : 24, accessPolicyMaxWindowSize : 134217728, reservedSharedMemPerBlock : 1024, hostRegisterSupported : 1, sparseCudaArraySupported : 1, hostRegisterReadOnlySupported : 0, timelineSemaphoreInteropSupported : 1, memoryPoolsSupported : 1, gpuDirectRDMASupported : 0, gpuDirectRDMAFlushWritesOptions : 1, gpuDirectRDMAWritesOrdering : 100, memoryPoolSupportedHandleTypes : 1, deferredMappingCudaArraySupported : 1, ipcEventSupported : 1, clusterLaunch : 1, unifiedFunctionPointers : 1, deviceNumaConfig : 0, deviceNumaId : -1, mpsEnabled : 0, hostNumaId : 0, gpuPciDeviceID : 788795614, gpuPciSubsystemID : 2317553731, hostNumaMultinodeIpcSupported : 0",
+      "pci_bus_id": "0000:01:00.0",
+      "best_config": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 4,
+        "time": 0.7244754263332912,
+        "times": [
+          0.7355200052261353,
+          0.7232319712638855,
+          0.7227839827537537,
+          0.7224000096321106,
+          0.7226880192756653,
+          0.7224000096321106,
+          0.7223039865493774
+        ],
+        "compile_time": 476.5606950968504,
+        "verification_time": 0.9466614574193954,
+        "benchmark_time": 5.406326614320278,
+        "timestamp": "2026-12-18 02:52:28.739405+00:00",
+        "strategy_time": 0.0,
+        "framework_time": 0.25055625663273207
+      },
+      "total_framework_time": 20.295056787251287,
+      "total_strategy_time": 0.0,
+      "total_compile_time": 22340.123214758933,
+      "total_verification_time": 354.75198086351156,
+      "total_benchmark_time": 2380.338807590306,
+      "overhead_time": 155.86526012706963
+    },
+    "profiles_verified": 81,
+    "tuned": {
+      "BLOCK_M": 32,
+      "BLOCK_N": 32,
+      "K_CHUNK": 128,
+      "CRT_UNROLL": 4,
+      "time_ms": 0.7244754263332912
+    },
+    "profiles": [
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 1,
+        "time_ms": 0.8632228544780186
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 2,
+        "time_ms": 0.8026605759348188
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 4,
+        "time_ms": 0.7429760098457336
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 1,
+        "time_ms": 0.8595154285430908
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 2,
+        "time_ms": 0.7914560011454991
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 4,
+        "time_ms": 0.7299428582191467
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 1,
+        "time_ms": 0.8574399948120117
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 2,
+        "time_ms": 0.7865188632692609
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 4,
+        "time_ms": 0.7244754263332912
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 1,
+        "time_ms": 1.684626272746495
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 2,
+        "time_ms": 1.5663680008479528
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 4,
+        "time_ms": 1.442660587174552
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 1,
+        "time_ms": 1.6665828738893782
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 2,
+        "time_ms": 1.543012567928859
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 4,
+        "time_ms": 1.4435611452375139
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 1,
+        "time_ms": 1.6799862895693098
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 2,
+        "time_ms": 1.5653257029397147
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 64,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 4,
+        "time_ms": 1.4128411497388567
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 1,
+        "time_ms": 3.3327954156058177
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 2,
+        "time_ms": 3.0947976793561662
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 4,
+        "time_ms": 2.8414491585322788
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 1,
+        "time_ms": 3.287780557359968
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 2,
+        "time_ms": 3.050884587424142
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 4,
+        "time_ms": 2.799771479197911
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 1,
+        "time_ms": 3.2685119765145436
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 2,
+        "time_ms": 3.0276708602905273
+      },
+      {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 4,
+        "time_ms": 2.7843200138636996
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 1,
+        "time_ms": 1.6908159937177385
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 2,
+        "time_ms": 1.5716617107391357
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 4,
+        "time_ms": 1.4489919969013758
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 1,
+        "time_ms": 1.668603437287467
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 2,
+        "time_ms": 1.550025122506278
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 4,
+        "time_ms": 1.4255680016108923
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 1,
+        "time_ms": 1.6593645811080933
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 2,
+        "time_ms": 1.5392777238573347
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 4,
+        "time_ms": 1.4156937088285173
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 1,
+        "time_ms": 3.3360639980861118
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 2,
+        "time_ms": 3.0999633925301686
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 4,
+        "time_ms": 2.848388603755406
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 1,
+        "time_ms": 3.290975979396275
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 2,
+        "time_ms": 3.056964533669608
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 4,
+        "time_ms": 2.807647943496704
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 1,
+        "time_ms": 3.2745188644954135
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 2,
+        "time_ms": 3.0381943157741
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 4,
+        "time_ms": 2.7839222635541643
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 1,
+        "time_ms": 6.6029485293797086
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 2,
+        "time_ms": 6.145536014011928
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 4,
+        "time_ms": 5.662084647587368
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 1,
+        "time_ms": 6.546820640563965
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 2,
+        "time_ms": 6.063734803880964
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 4,
+        "time_ms": 5.557810238429478
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 1,
+        "time_ms": 6.51217372076852
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 2,
+        "time_ms": 6.019318921225412
+      },
+      {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 4,
+        "time_ms": 5.5150765010288785
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 1,
+        "time_ms": 3.339707408632551
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 2,
+        "time_ms": 3.1111999579838345
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 4,
+        "time_ms": 2.863776002611433
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 1,
+        "time_ms": 3.3020342758723666
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 2,
+        "time_ms": 3.0710582733154297
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 4,
+        "time_ms": 2.825270891189575
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 1,
+        "time_ms": 3.2838903154645647
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 2,
+        "time_ms": 3.05046854700361
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 32,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 4,
+        "time_ms": 2.8033645834241594
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 1,
+        "time_ms": 6.612329142434256
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 2,
+        "time_ms": 6.156630856650216
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 4,
+        "time_ms": 5.662208012172154
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 1,
+        "time_ms": 6.537737233298166
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 2,
+        "time_ms": 6.068726880209787
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 4,
+        "time_ms": 5.573435374668667
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 1,
+        "time_ms": 6.504319940294538
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 2,
+        "time_ms": 6.028073174612863
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 4,
+        "time_ms": 5.535012585776193
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 1,
+        "time_ms": 13.192575999668666
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 2,
+        "time_ms": 12.291081019810267
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "K_CHUNK": 32,
+        "CRT_UNROLL": 4,
+        "time_ms": 11.27759075164795
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 1,
+        "time_ms": 13.025110925946917
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 2,
+        "time_ms": 12.10937145778111
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "K_CHUNK": 64,
+        "CRT_UNROLL": 4,
+        "time_ms": 11.10988780430385
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 1,
+        "time_ms": 12.961563382829938
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 2,
+        "time_ms": 12.022971289498466
+      },
+      {
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "K_CHUNK": 128,
+        "CRT_UNROLL": 4,
+        "time_ms": 11.023391996111188
+      }
+    ]
+  },
+  "gpu_repro": {
+    "kind": "gpu_repro_acc",
+    "arch": "sm_120",
+    "n": 65536,
+    "bit_exact": true,
+    "negative_control_rejected": true,
+    "merge_contract_matches_repro_sum": true,
+    "reference_bits": 14069741636278034435,
+    "profiles_verified": 24,
+    "tuned": {
+      "BLOCK_SIZE": 512,
+      "ITEMS_PER_THREAD": 4,
+      "STAGE_STRATEGY": 0,
+      "time_ms": 0.048717714313949854
+    },
+    "profiles": [
+      {
+        "BLOCK_SIZE": 128,
+        "ITEMS_PER_THREAD": 4,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.09182171523571014
+      },
+      {
+        "BLOCK_SIZE": 128,
+        "ITEMS_PER_THREAD": 4,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.0935725708092962
+      },
+      {
+        "BLOCK_SIZE": 128,
+        "ITEMS_PER_THREAD": 8,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.09391085697071892
+      },
+      {
+        "BLOCK_SIZE": 128,
+        "ITEMS_PER_THREAD": 8,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.09291428433997291
+      },
+      {
+        "BLOCK_SIZE": 128,
+        "ITEMS_PER_THREAD": 16,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.0997531424675669
+      },
+      {
+        "BLOCK_SIZE": 128,
+        "ITEMS_PER_THREAD": 16,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.09836799970694951
+      },
+      {
+        "BLOCK_SIZE": 128,
+        "ITEMS_PER_THREAD": 32,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.09935999874557767
+      },
+      {
+        "BLOCK_SIZE": 128,
+        "ITEMS_PER_THREAD": 32,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.0990262861762728
+      },
+      {
+        "BLOCK_SIZE": 256,
+        "ITEMS_PER_THREAD": 4,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.05653028615883419
+      },
+      {
+        "BLOCK_SIZE": 256,
+        "ITEMS_PER_THREAD": 4,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.05866971452321325
+      },
+      {
+        "BLOCK_SIZE": 256,
+        "ITEMS_PER_THREAD": 8,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.05926857196858951
+      },
+      {
+        "BLOCK_SIZE": 256,
+        "ITEMS_PER_THREAD": 8,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.06013257109693119
+      },
+      {
+        "BLOCK_SIZE": 256,
+        "ITEMS_PER_THREAD": 16,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.06478628516197205
+      },
+      {
+        "BLOCK_SIZE": 256,
+        "ITEMS_PER_THREAD": 16,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.06685714210782732
+      },
+      {
+        "BLOCK_SIZE": 256,
+        "ITEMS_PER_THREAD": 32,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.06533485757453102
+      },
+      {
+        "BLOCK_SIZE": 256,
+        "ITEMS_PER_THREAD": 32,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.06672914113317217
+      },
+      {
+        "BLOCK_SIZE": 512,
+        "ITEMS_PER_THREAD": 4,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.048717714313949854
+      },
+      {
+        "BLOCK_SIZE": 512,
+        "ITEMS_PER_THREAD": 4,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.05326628578560693
+      },
+      {
+        "BLOCK_SIZE": 512,
+        "ITEMS_PER_THREAD": 8,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.05148800036736897
+      },
+      {
+        "BLOCK_SIZE": 512,
+        "ITEMS_PER_THREAD": 8,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.05413028597831726
+      },
+      {
+        "BLOCK_SIZE": 512,
+        "ITEMS_PER_THREAD": 16,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.06326857102768761
+      },
+      {
+        "BLOCK_SIZE": 512,
+        "ITEMS_PER_THREAD": 16,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.06498285702296666
+      },
+      {
+        "BLOCK_SIZE": 512,
+        "ITEMS_PER_THREAD": 32,
+        "STAGE_STRATEGY": 0,
+        "time_ms": 0.06588342892272132
+      },
+      {
+        "BLOCK_SIZE": 512,
+        "ITEMS_PER_THREAD": 32,
+        "STAGE_STRATEGY": 1,
+        "time_ms": 0.0652754290827683
+      }
+    ],
+    "device": {
+      "uuid": "b4a0b899-1452-9bac-6a6f-4529e57ded6e",
+      "device_name": "NVIDIA GeForce RTX 5070",
+      "cuda_version": 13050,
+      "compute_capability": "120",
+      "iterations": 7,
+      "compiler_options": [
+        "-std=c++17",
+        "--fmad=false",
+        "-arch=sm_120"
+      ],
+      "device_properties": "name : NVIDIA GeForce RTX 5070, uuid :,     bytes : b4a0b89914529bac6a6f4529e57ded6e, luid : 0000000000000000, luidDeviceNodeMask : 0, totalGlobalMem : 12442009600, sharedMemPerBlock : 49152, regsPerBlock : 65536, warpSize : 32, memPitch : 2147483647, maxThreadsPerBlock : 1024, maxThreadsDim : [1024, 1024, 64], maxGridSize : [2147483647, 65535, 65535], totalConstMem : 65536, major : 12, minor : 0, textureAlignment : 512, texturePitchAlignment : 32, multiProcessorCount : 48, integrated : 0, canMapHostMemory : 1, maxTexture1D : 131072, maxTexture1DMipmap : 32768, maxTexture2D : [131072, 65536], maxTexture2DMipmap : [32768, 32768], maxTexture2DLinear : [131072, 65000, 2097120], maxTexture2DGather : [32768, 32768], maxTexture3D : [16384, 16384, 16384], maxTexture3DAlt : [8192, 8192, 32768], maxTextureCubemap : 32768, maxTexture1DLayered : [32768, 2048], maxTexture2DLayered : [32768, 32768, 2048], maxTextureCubemapLayered : [32768, 2046], maxSurface1D : 32768, maxSurface2D : [131072, 65536], maxSurface3D : [16384, 16384, 16384], maxSurface1DLayered : [32768, 2048], maxSurface2DLayered : [32768, 32768, 2048], maxSurfaceCubemap : 32768, maxSurfaceCubemapLayered : [32768, 2046], surfaceAlignment : 512, concurrentKernels : 1, ECCEnabled : 0, pciBusID : 1, pciDeviceID : 0, pciDomainID : 0, tccDriver : 0, asyncEngineCount : 2, unifiedAddressing : 1, memoryBusWidth : 192, l2CacheSize : 50331648, persistingL2CacheMaxSize : 31457280, maxThreadsPerMultiProcessor : 1536, streamPrioritiesSupported : 1, globalL1CacheSupported : 1, localL1CacheSupported : 1, sharedMemPerMultiprocessor : 102400, regsPerMultiprocessor : 65536, managedMemory : 1, isMultiGpuBoard : 0, multiGpuBoardGroupID : 0, hostNativeAtomicSupported : 0, pageableMemoryAccess : 1, concurrentManagedAccess : 1, computePreemptionSupported : 1, canUseHostPointerForRegisteredMem : 1, cooperativeLaunch : 1, sharedMemPerBlockOptin : 101376, pageableMemoryAccessUsesHostPageTables : 0, directManagedMemAccessFromHost : 0, maxBlocksPerMultiProcessor : 24, accessPolicyMaxWindowSize : 134217728, reservedSharedMemPerBlock : 1024, hostRegisterSupported : 1, sparseCudaArraySupported : 1, hostRegisterReadOnlySupported : 0, timelineSemaphoreInteropSupported : 1, memoryPoolsSupported : 1, gpuDirectRDMASupported : 0, gpuDirectRDMAFlushWritesOptions : 1, gpuDirectRDMAWritesOrdering : 100, memoryPoolSupportedHandleTypes : 1, deferredMappingCudaArraySupported : 1, ipcEventSupported : 1, clusterLaunch : 1, unifiedFunctionPointers : 1, deviceNumaConfig : 0, deviceNumaId : -1, mpsEnabled : 0, hostNumaId : 0, gpuPciDeviceID : 788795614, gpuPciSubsystemID : 2317553731, hostNumaMultinodeIpcSupported : 0",
+      "pci_bus_id": "0000:01:00.0",
+      "best_config": {
+        "BLOCK_SIZE": 512,
+        "ITEMS_PER_THREAD": 4,
+        "STAGE_STRATEGY": 0,
+        "time": 0.048717714313949854,
+        "times": [
+          0.05795200169086456,
+          0.048287998884916306,
+          0.04848000034689903,
+          0.04649600014090538,
+          0.046271998435258865,
+          0.04684799909591675,
+          0.04668800160288811
+        ],
+        "compile_time": 384.42619796842337,
+        "verification_time": 0.31914375722408295,
+        "benchmark_time": 0.5331682041287422,
+        "timestamp": "2026-12-18 03:00:53.081354+00:00",
+        "strategy_time": 0.0,
+        "framework_time": 0.19416463580501642
+      },
+      "total_framework_time": 4.659951259320394,
+      "total_strategy_time": 0.0,
+      "total_compile_time": 8830.343930982053,
+      "total_verification_time": 8.081644773483276,
+      "total_benchmark_time": 19.11038998514414,
+      "overhead_time": 425.31809251296
+    }
+  }
+}

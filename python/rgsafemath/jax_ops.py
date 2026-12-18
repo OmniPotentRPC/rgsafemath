@@ -52,7 +52,9 @@ _CPU_TARGETS = (
 )
 
 # CUDA library exports only device row handlers. Host symbols are never
-# registered on platform="cuda".
+# registered on the CUDA platform. JAX 0.12 reports that platform as "gpu";
+# older JAX reports "cuda". Both names select this library.
+_CUDA_PLATFORM_ALIASES = frozenset({"cuda", "gpu"})
 _CUDA_TARGETS = (
     "rgsafemath_xla_repro_sum_rows_f64",
     "rgsafemath_xla_sum2_rows_f64",
@@ -111,6 +113,22 @@ def _discover_cuda_ffi_lib(lib_path: str | os.PathLike | None = None) -> pathlib
     )
 
 
+def _is_cuda_platform(platform: str) -> bool:
+    return platform in _CUDA_PLATFORM_ALIASES
+
+
+def _cuda_runtime_platform() -> str:
+    """Platform string JAX attaches to a CUDA device."""
+    for name in ("cuda", "gpu"):
+        try:
+            devs = jax.devices(name)
+        except Exception:
+            continue
+        if devs:
+            return devs[0].platform
+    return "cuda"
+
+
 def register_xla_ffi(
     lib_path: str | os.PathLike | None = None,
     *,
@@ -118,19 +136,23 @@ def register_xla_ffi(
 ) -> str:
     """Register XLA FFI targets for `platform`.
 
-    `platform="cuda"` loads only `librgsafemath_jax_cuda_ffi` and refuses a
-    library that does not export `rgsafemath_jax_cuda_ffi_register`, so host
-    handlers are never bound onto CUDA.
+    `platform="cuda"` (and JAX 0.12's `"gpu"` alias) loads only
+    `librgsafemath_jax_cuda_ffi` and refuses a library that does not export
+    `rgsafemath_jax_cuda_ffi_register`, so host handlers are never bound onto
+    CUDA. Targets are registered under the platform string the CUDA device
+    actually reports.
     """
-    if platform == "cuda":
+    cuda = _is_cuda_platform(platform)
+    if cuda:
         resolved_path = _discover_cuda_ffi_lib(lib_path)
         names = _CUDA_TARGETS
+        platform = _cuda_runtime_platform()
     else:
         resolved_path = _discover_ffi_lib(lib_path)
         names = _CPU_TARGETS
     resolved = str(resolved_path)
     lib = ctypes.cdll.LoadLibrary(resolved)
-    if platform == "cuda":
+    if cuda:
         register = getattr(lib, "rgsafemath_jax_cuda_ffi_register", None)
         if register is None:
             raise RuntimeError(
@@ -149,7 +171,7 @@ def register_xla_ffi(
             continue
         jax.ffi.register_ffi_target(name, jax.ffi.pycapsule(fn), platform=platform)
         found.add(name)
-    if platform == "cuda":
+    if cuda:
         required = {
             "rgsafemath_xla_repro_sum_rows_f64",
             "rgsafemath_xla_sum2_rows_f64",
@@ -168,13 +190,37 @@ def register_xla_ffi(
     return resolved
 
 
+def _pinned_platform() -> str | None:
+    """Platform of `jax_default_device`, if the caller pinned one.
+
+    `Array.devices()` cannot be read while `jit` is tracing. Falling back to
+    `jax.default_backend()` would report the CUDA plugin even when the default
+    device is the CPU, and the host handlers would be refused.
+    """
+    try:
+        dev = jax.config.jax_default_device
+    except Exception:
+        return None
+    if dev is None:
+        return None
+    if isinstance(dev, str):
+        return dev
+    platform = getattr(dev, "platform", None)
+    return platform if isinstance(platform, str) else None
+
+
 def _array_platform(x: jax.Array) -> str:
     try:
         devs = x.devices()
         if devs:
             return next(iter(devs)).platform
     except Exception:
-        pass
+        pinned = _pinned_platform()
+        if pinned:
+            return pinned
+    pinned = _pinned_platform()
+    if pinned:
+        return pinned
     return jax.default_backend()
 
 
@@ -187,9 +233,9 @@ def _require_registered_f64(
             "enable jax_enable_x64=True and pass float64, or choose mode='native'."
         )
     plat = _array_platform(x)
-    if plat == "cuda" and plat not in _REGISTERED_PLATFORMS:
+    if _is_cuda_platform(plat) and plat not in _REGISTERED_PLATFORMS:
         try:
-            register_xla_ffi(platform="cuda")
+            register_xla_ffi(platform=plat)
         except (FileNotFoundError, OSError, RuntimeError) as exc:
             raise RuntimeError(
                 f"rgsafemath.jax_ops.{op_name} received {plat} inputs but no CUDA "

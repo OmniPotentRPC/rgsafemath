@@ -205,7 +205,42 @@ __device__ __forceinline__ int32_t dev_i32_centered_mod(int32_t x, int32_t m, in
   return r;
 }
 
-// v4 Cauchy-Schwarz L2 row scales on strided panel L_21 (rows = rem, cols = nb, ld = N)
+// ||round(2^a x)||_2 <= 2^a ||x||_2 + 0.5*sqrt(len), and the product of two
+// such rows stays strictly below P/2.
+__device__ __forceinline__ int certified_cs_alpha(double norm_scaled, int scale_exp, int len,
+                                                  double log2_P) {
+  const double sqrt_half_P = exp2(0.5 * (log2_P - 1.0));
+  const double round_slack = 0.5 * sqrt(static_cast<double>(len)) + 1.0;
+  double target = sqrt_half_P - round_slack;
+  if (!(target > 1.0)) target = 1.0;
+  if (!(norm_scaled > 0.0)) return 0;
+  if (norm_scaled > 1e300) return -900;
+  const double log2_target = log2(target);
+  const double log2_norm = static_cast<double>(scale_exp) + log2(norm_scaled);
+  int a = static_cast<int>(floor(log2_target - log2_norm));
+  for (int spin = 0; spin < 3; ++spin) {
+    double lhs = ldexp(norm_scaled, a + scale_exp) + round_slack;
+    if (!(lhs >= sqrt_half_P)) break;
+    --a;
+  }
+  if (a > 900) a = 900;
+  if (a < -900) a = -900;
+  return a;
+}
+
+__device__ __forceinline__ double fp32_sumsq_inflate(int len) {
+  double rel = static_cast<double>(len) * 1.2e-7;
+  if (rel < 1e-4) rel = 1e-4;
+  return 1.0 + rel;
+}
+
+__device__ __forceinline__ double fp64_sumsq_inflate(int len) {
+  double rel = static_cast<double>(len) * 2.5e-16;
+  if (rel < 1e-11) rel = 1e-11;
+  return 1.0 + rel;
+}
+
+// Certified Cauchy-Schwarz L2 row scales on strided panel L_21 (rows = rem, cols = nb, ld = N)
 __global__ void panel_scales_kernel(const double *__restrict__ L, int row0, int col0,
                                     int rem, int nb, int ld, double log2_P,
                                     int *__restrict__ alpha_out) {
@@ -236,56 +271,57 @@ __global__ void panel_scales_kernel(const double *__restrict__ L, int row0, int 
   frexp(maxv, &exp_max);
 
   __shared__ float s_f32[128];
+  __shared__ double s_d64[128];
   __shared__ int s_need_fp64;
-  if (tid == 0) s_need_fp64 = (exp_max_raw == 0) ? 1 : 0;
+  if (tid == 0) s_need_fp64 = (exp_max_raw < 40) ? 1 : 0;
   __syncthreads();
 
-  double l2_scaled = 0.0;
+  // FP32 sv uses scale_exp = exp_max_raw - 1023, not the frexp exponent.
+  double l2_upper = 0.0;
+  int scale_exp = exp_max;
   if (!s_need_fp64) {
-    float sq_f = 0.0f;
+    float acc32 = 0.0f;
     for (int k = tid; k < nb; k += blockDim.x) {
       uint64_t u = static_cast<uint64_t>(__double_as_longlong(rp[k])) & 0x7FFFFFFFFFFFFFFFULL;
-      int e_sh = static_cast<int>(u >> 52) - exp_max;
-      if (e_sh > 900) {
-        uint32_t f32 = (static_cast<uint32_t>(e_sh - 896) << 23) | static_cast<uint32_t>((u >> 29) & 0x7FFFFFU);
-        float sv = __uint_as_float(f32);
-        sq_f = __fmaf_rn(sv, sv, sq_f);
+      int eb = static_cast<int>(u >> 52);
+      int rel = eb - exp_max_raw;
+      if (eb != 0 && rel >= -30) {
+        uint64_t s_bits = (static_cast<uint64_t>(1023 + rel) << 52) | (u & 0x000FFFFFFFFFFFFFULL);
+        float sv = static_cast<float>(__longlong_as_double(static_cast<long long>(s_bits)));
+        acc32 = __fmaf_rn(sv, sv, acc32);
       }
     }
-    s_f32[tid] = sq_f;
+    s_f32[tid] = acc32;
     __syncthreads();
     for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
-      if (tid < off) s_f32[tid] += s_f32[tid + off];
+      if (tid < off) s_f32[tid] = __fadd_rn(s_f32[tid], s_f32[tid + off]);
       __syncthreads();
     }
     if (tid == 0) {
-      l2_scaled = sqrt(static_cast<double>(s_f32[0]));
-      int er = 0;
-      double mt = frexp(l2_scaled, &er);
-      if (mt < 0.5005 || mt > 0.9995) s_need_fp64 = 1;
+      double omitted = static_cast<double>(nb) * 0x1p-60;
+      l2_upper = static_cast<double>(s_f32[0]) * fp32_sumsq_inflate(nb) + omitted;
+      scale_exp = exp_max_raw - 1023;
     }
-    __syncthreads();
-  }
-  if (s_need_fp64) {
-    double sq = 0.0;
+  } else {
+    double acc64 = 0.0;
     for (int k = tid; k < nb; k += blockDim.x) {
-      double sv = ldexp(fabs(rp[k]), -exp_max);
-      sq = d_fma_rn(sv, sv, sq);
+      double sv = ldexp(rp[k], -exp_max);
+      acc64 = d_fma_rn(sv, sv, acc64);
     }
-    __shared__ double s_f64[128];
-    s_f64[tid] = sq;
+    s_d64[tid] = acc64;
     __syncthreads();
     for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
-      if (tid < off) s_f64[tid] = d_add_rn(s_f64[tid], s_f64[tid + off]);
+      if (tid < off) s_d64[tid] = d_add_rn(s_d64[tid], s_d64[tid + off]);
       __syncthreads();
     }
-    if (tid == 0) l2_scaled = sqrt(s_f64[0]);
+    if (tid == 0) {
+      l2_upper = s_d64[0] * fp64_sumsq_inflate(nb);
+      scale_exp = exp_max;
+    }
   }
   if (tid == 0) {
-    double half_safe = 0.5 * (log2_P - 1.5);
-    int exp_rel = 0;
-    frexp(l2_scaled, &exp_rel);
-    alpha_out[r] = static_cast<int>(floor(half_safe)) - (exp_max + exp_rel) - 1;
+    double norm_scaled = sqrt(l2_upper);
+    alpha_out[r] = certified_cs_alpha(norm_scaled, scale_exp, nb, log2_P);
   }
 }
 

@@ -14,11 +14,59 @@ jnp = pytest.importorskip("jax.numpy")
 from rgsafemath import jax_ops
 
 
+def _pin_cpu_default() -> None:
+    """Keep host FFI tests on CPU when a CUDA device is also visible.
+
+    ``jax.devices()`` lists only the default backend, which is CUDA when the
+    plugin is installed. Ask for the CPU platform explicitly.
+    """
+    cpus = list(jax.devices("cpu"))
+    if cpus:
+        jax.config.update("jax_default_device", cpus[0])
+
+
+_pin_cpu_default()
+jax.config.update("jax_enable_x64", True)
+
+
 def _ensure_registered() -> None:
+    _pin_cpu_default()
     lib_path = os.environ.get("RGSAFEMATH_JAX_FFI_LIB")
     if not lib_path or not pathlib.Path(lib_path).is_file():
         pytest.skip("RGSAFEMATH_JAX_FFI_LIB not built/set")
     jax_ops.register_xla_ffi(lib_path, platform="cpu")
+
+
+def _bits_equal(got, ref) -> None:
+    got_a = np.asarray(got, dtype=np.float64)
+    ref_a = np.asarray(ref, dtype=np.float64)
+    assert got_a.shape == ref_a.shape
+    np.testing.assert_array_equal(got_a.view(np.uint64), ref_a.view(np.uint64))
+
+
+def _fsum_reduce(arr: np.ndarray, axis, keepdims: bool) -> np.ndarray:
+    axes = tuple(range(arr.ndim)) if axis is None else (
+        (axis % arr.ndim,) if isinstance(axis, int) else tuple(a % arr.ndim for a in axis)
+    )
+    keep = tuple(i for i in range(arr.ndim) if i not in axes)
+    reshaped = np.transpose(arr, keep + axes).reshape(
+        tuple(arr.shape[i] for i in keep) + (-1,)
+    )
+    ref = np.apply_along_axis(math.fsum, -1, reshaped)
+    if keepdims:
+        ref = np.expand_dims(ref, axis=axes)
+    return np.asarray(ref, dtype=np.float64)
+
+
+def _assert_cuda(arr) -> None:
+    """The value lives on the CUDA device JAX enumerated, with no host copy.
+
+    JAX 0.12 labels that device's platform ``gpu`` and still lists it from
+    ``jax.devices("cuda")``. Older JAX uses the platform string ``cuda``.
+    """
+    cuda = set(jax.devices("cuda"))
+    got = set(arr.devices())
+    assert got and got <= cuda, (got, cuda)
 
 
 def test_native_mode_works_without_ffi() -> None:
@@ -165,6 +213,8 @@ def test_log_sum_exp_and_ozaki_nested_vmap_and_empty() -> None:
 
 
 def test_cuda_xla_ffi_optional() -> None:
+    import rgsafemath
+
     with pytest.raises(FileNotFoundError):
         jax_ops.register_xla_ffi(
             "/nonexistent/librgsafemath_jax_cuda_ffi.so", platform="cuda"
@@ -175,18 +225,130 @@ def test_cuda_xla_ffi_optional() -> None:
             jax_ops.register_xla_ffi(cpu_lib, platform="cuda")
     lib = os.environ.get("RGSAFEMATH_JAX_CUDA_FFI_LIB")
     if not lib or not pathlib.Path(lib).is_file():
-        return
-    gpus = [d for d in jax.devices() if d.platform == "cuda"]
+        pytest.skip("RGSAFEMATH_JAX_CUDA_FFI_LIB is not a readable CUDA FFI library")
+    gpus = list(jax.devices("cuda"))
     if not gpus:
         pytest.skip("JAX CUDA device not available")
     jax.config.update("jax_enable_x64", True)
     jax_ops.register_xla_ffi(lib, platform="cuda")
-    host = np.array([1.0e16, 1.0, -1.0e16, 2.0], dtype=np.float64)
-    x = jax.device_put(jnp.asarray(host), gpus[0])
-    got = jax.jit(lambda z: jax_ops.repro_sum(z, mode="repro"))(x)
-    assert next(iter(got.devices())).platform == "cuda"
-    np.testing.assert_array_equal(np.asarray(got), np.array(3.0))
-    y = jax.device_put(jnp.ones(4, dtype=jnp.float64), gpus[0])
-    dot = jax_ops.repro_dot(x, y, mode="repro")
-    assert next(iter(dot.devices())).platform == "cuda"
-    np.testing.assert_array_equal(np.asarray(dot), np.array(3.0))
+    gpu = gpus[0]
+    # Import pins the default device to CPU so host FFI tests stay off the GPU.
+    # This test has to put the default back on the CUDA device, or jit moves
+    # the inputs to the host before the custom call.
+    cpu_default = jax.devices("cpu")[0]
+    jax.config.update("jax_default_device", gpu)
+    try:
+        _cuda_xla_ffi_live(rgsafemath, gpu)
+    finally:
+        jax.config.update("jax_default_device", cpu_default)
+
+
+def _cuda_xla_ffi_live(rgsafemath, gpu) -> None:
+    # 1e16 + 1 - 1e16 + 2 == 3, order-independent across rows.
+    row = np.array([1.0e16, 1.0, -1.0e16, 2.0], dtype=np.float64)
+    host = np.stack([row, row[::-1], np.roll(row, 1)])
+    cpu_exact = np.float64(rgsafemath.exact_sum(row))
+    cpu_repro = np.float64(rgsafemath.repro_sum(row))
+    assert cpu_exact == np.float64(3.0)
+    _bits_equal(cpu_repro, cpu_exact)
+
+    def _on_gpu(array: np.ndarray):
+        return jax.device_put(jnp.asarray(array, dtype=jnp.float64), gpu)
+
+    x = _on_gpu(host)
+    _assert_cuda(x)
+
+    for axis in (None, -1, 0):
+        for keepdims in (False, True):
+            got = jax.jit(
+                lambda z, ax=axis, kd=keepdims: jax_ops.repro_sum(
+                    z, axis=ax, keepdims=kd, mode="repro"
+                )
+            )(x)
+            _assert_cuda(got)
+            ref = _fsum_reduce(host, axis, keepdims)
+            _bits_equal(got, ref)
+            if axis in (-1, None) and not keepdims:
+                if axis == -1:
+                    _bits_equal(got, np.full((host.shape[0],), 3.0, dtype=np.float64))
+                else:
+                    _bits_equal(got, np.float64(math.fsum(host.reshape(-1))))
+
+    # Per-row identity with the CPU exact and reproducible sums.
+    row_gpu = jax.jit(lambda z: jax_ops.repro_sum(z, axis=-1, mode="repro"))(x)
+    _assert_cuda(row_gpu)
+    for i, gpu_row in enumerate(np.asarray(row_gpu)):
+        _bits_equal(gpu_row, np.float64(rgsafemath.exact_sum(host[i])))
+        _bits_equal(gpu_row, np.float64(rgsafemath.repro_sum(host[i])))
+
+    flat = _on_gpu(row)
+    flat_sum = jax.jit(lambda z: jax_ops.repro_sum(z, axis=None, mode="repro"))(flat)
+    _assert_cuda(flat_sum)
+    _bits_equal(flat_sum, cpu_exact)
+    _bits_equal(flat_sum, cpu_repro)
+    _bits_equal(flat_sum, np.float64(math.fsum(row)))
+
+    accurate = jax.jit(lambda z: jax_ops.sum2(z, axis=None, mode="accurate"))(flat)
+    _assert_cuda(accurate)
+    _bits_equal(accurate, np.float64(rgsafemath.sum2(row)))
+    _bits_equal(accurate, np.float64(3.0))
+
+    ones = _on_gpu(np.ones_like(row))
+    for mode in ("repro", "accurate"):
+        dot = jax.jit(
+            lambda u, v, m=mode: jax_ops.repro_dot(u, v, mode=m)
+        )(flat, ones)
+        _assert_cuda(dot)
+        if mode == "repro":
+            _bits_equal(dot, np.float64(rgsafemath.repro_dot(row, np.ones_like(row))))
+            _bits_equal(dot, np.float64(3.0))
+        else:
+            _bits_equal(dot, np.float64(rgsafemath.dot2(row, np.ones_like(row))))
+            _bits_equal(dot, np.float64(3.0))
+
+    # Full-exponent underflow: 2^-1022 * 2^-53 twice is the smallest subnormal.
+    tiny_h = np.array(
+        [float.fromhex("0x1.0p-1022"), float.fromhex("0x1.0p-1022")], dtype=np.float64
+    )
+    scale_h = np.array(
+        [float.fromhex("0x1.0p-53"), float.fromhex("0x1.0p-53")], dtype=np.float64
+    )
+    tiny = _on_gpu(tiny_h)
+    scale = _on_gpu(scale_h)
+    subnorm = np.float64(np.nextafter(0.0, 1.0))
+    repro_tiny = jax.jit(lambda u, v: jax_ops.repro_dot(u, v, mode="repro"))(tiny, scale)
+    _assert_cuda(repro_tiny)
+    _bits_equal(repro_tiny, subnorm)
+    _bits_equal(repro_tiny, np.float64(rgsafemath.repro_dot(tiny_h, scale_h)))
+    _bits_equal(repro_tiny, np.float64(rgsafemath.exact_dot(tiny_h, scale_h)))
+    acc_tiny = jax.jit(lambda u, v: jax_ops.repro_dot(u, v, mode="accurate"))(tiny, scale)
+    _assert_cuda(acc_tiny)
+    _bits_equal(acc_tiny, np.float64(rgsafemath.dot2(tiny_h, scale_h)))
+
+    # Nested vmap stays on the device. Each length-4 row sums to 3.
+    cube = np.stack([host, np.roll(host, 1, axis=0)])
+    cube_g = _on_gpu(cube)
+    nested = jax.jit(jax.vmap(jax.vmap(lambda row: jax_ops.repro_sum(row, mode="repro"))))
+    nested_out = nested(cube_g)
+    _assert_cuda(nested_out)
+    _bits_equal(nested_out, np.full(cube.shape[:-1], 3.0, dtype=np.float64))
+    nested_acc = jax.jit(jax.vmap(jax.vmap(lambda row: jax_ops.sum2(row, mode="accurate"))))
+    nested_acc_out = nested_acc(cube_g)
+    _assert_cuda(nested_acc_out)
+    _bits_equal(nested_acc_out, np.full(cube.shape[:-1], 3.0, dtype=np.float64))
+
+    # Reverse-mode grad of sum(z * z) is 2 z, still on CUDA.
+    grad_repro = jax.jit(jax.grad(lambda z: jax_ops.repro_sum(z * z, mode="repro")))(flat)
+    _assert_cuda(grad_repro)
+    _bits_equal(grad_repro, 2.0 * row)
+    grad_acc = jax.jit(jax.grad(lambda z: jax_ops.sum2(z * z, mode="accurate")))(flat)
+    _assert_cuda(grad_acc)
+    _bits_equal(grad_acc, 2.0 * row)
+    grad_dot = jax.jit(jax.grad(lambda z: jax_ops.repro_dot(z, ones, mode="repro")))(flat)
+    _assert_cuda(grad_dot)
+    _bits_equal(grad_dot, np.ones_like(row))
+    grad_dot_acc = jax.jit(
+        jax.grad(lambda z: jax_ops.repro_dot(z, ones, mode="accurate"))
+    )(flat)
+    _assert_cuda(grad_dot_acc)
+    _bits_equal(grad_dot_acc, np.ones_like(row))

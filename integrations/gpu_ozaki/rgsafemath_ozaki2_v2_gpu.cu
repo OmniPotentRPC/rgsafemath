@@ -353,7 +353,7 @@ __device__ __forceinline__ int32_t dev_i32_centered_mod(int32_t x, int32_t m, in
 
 // Device helper: Theorem 1B Exact IEEE-754 Bit-Extraction Quantization -> centered int8 mod m_r
 // Works identically for FP64 (s=10..16) AND Quad/DD (s=20..24) with ZERO int64 overflow!
-// Kahan §2 guard: exp_raw == 0x7FF (NaN / +-Inf) or alpha == kScaleNonFinite emits clean 0
+// Kahan Sec. 2 guard: exp_raw == 0x7FF (NaN / +-Inf) or alpha == kScaleNonFinite emits clean 0
 // so the CRT reconstruct kernel routes the non-finite row/col through exact IEEE-754 fallback.
 template <int S_FIXED>
 __device__ __forceinline__ void quantize_f64_all_moduli_const(
@@ -426,9 +426,64 @@ __device__ __forceinline__ void quantize_f64_all_moduli_const(
 
 // ============================================================================
 // 3. Theorem 2: Overflow/Underflow-Free Cauchy-Schwarz L2-Scaled Kernels
-//    (v4: 0-FP64 uint64 max/min + bit-packed FP32 FMA L2 norm with exact FP64
-//     fallback near power-of-2 boundaries or subnormals -> bit-exact parity!)
+//    Certified shift: ||round(2^a x)||_2 <= 2^a ||x||_2 + 0.5*sqrt(K),
+//    with 2^a ||x||_2 + round_slack < sqrt(P/2). FP32 squares are scaled by
+//    2^{-(exp_raw(max) - 1023)}, not by the frexp exponent.
 // ============================================================================
+__device__ __forceinline__ int certified_cs_alpha(double norm_scaled, int scale_exp, int len,
+                                                  double log2_P) {
+  const double sqrt_half_P = exp2(0.5 * (log2_P - 1.0));
+  const double round_slack = 0.5 * sqrt(static_cast<double>(len)) + 1.0;
+  double target = sqrt_half_P - round_slack;
+  if (!(target > 1.0)) target = 1.0;
+  if (!(norm_scaled > 0.0)) return 0;
+  if (norm_scaled > 1e300) return -900;
+  const double log2_target = log2(target);
+  const double log2_norm = static_cast<double>(scale_exp) + log2(norm_scaled);
+  int a = static_cast<int>(floor(log2_target - log2_norm));
+  for (int spin = 0; spin < 3; ++spin) {
+    double lhs = ldexp(norm_scaled, a + scale_exp) + round_slack;
+    if (!(lhs >= sqrt_half_P)) break;
+    --a;
+  }
+  if (a > 900) a = 900;
+  if (a < -900) a = -900;
+  return a;
+}
+
+__device__ __forceinline__ double fp32_sumsq_inflate(int len) {
+  double rel = static_cast<double>(len) * 1.2e-7;
+  if (rel < 1e-4) rel = 1e-4;
+  return 1.0 + rel;
+}
+
+__device__ __forceinline__ double fp64_sumsq_inflate(int len) {
+  double rel = static_cast<double>(len) * 2.5e-16;
+  if (rel < 1e-11) rel = 1e-11;
+  return 1.0 + rel;
+}
+
+__device__ __forceinline__ int ozaki_row_shift(double sumsq, int scale_exp, double maxv, int exp_max,
+                                              int K, int use_cs_l2, double log2_P) {
+  double bound_scaled;
+  int bound_scale;
+  if (use_cs_l2) {
+    bound_scaled = sqrt(sumsq);
+    bound_scale = scale_exp;
+  } else {
+    bound_scaled = sqrt(static_cast<double>(K)) * ldexp(maxv, -exp_max);
+    bound_scale = exp_max;
+  }
+  return certified_cs_alpha(bound_scaled, bound_scale, K, log2_P);
+}
+
+__device__ __forceinline__ double ozaki_cs_gain(double sumsq, int scale_exp, double maxv, int K) {
+  double l2u = ldexp(sqrt(sumsq), scale_exp);
+  double infu = sqrt(static_cast<double>(K)) * maxv;
+  if (!(l2u > 0.0)) return 0.0;
+  return log2(infu / l2u);
+}
+
 __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int K,
                                         double log2_P, int use_cs_l2,
                                         int *__restrict__ alpha_out,
@@ -488,22 +543,24 @@ __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int
   int exp_max = 0;
   frexp(maxv, &exp_max);
 
-  // Fast 0-FP64 path for normal maxv (exp_max_raw >= 1): bit-shift exponent into FP32 + FP32 FMA!
   __shared__ float s_f32[256];
+  __shared__ double s_f64[256];
   __shared__ int s_need_fp64;
-  if (tid == 0) s_need_fp64 = (exp_max_raw == 0) ? 1 : 0;
+  if (tid == 0) s_need_fp64 = (exp_max_raw < 40) ? 1 : 0;
   __syncthreads();
 
-  double l2_scaled = 0.0;
-  if (!s_need_fp64) {
+  const int want_l2 = (use_cs_l2 || cs_gain_out != nullptr) ? 1 : 0;
+  double sumsq = 0.0;
+  int scale_exp = exp_max;
+  if (want_l2 && !s_need_fp64) {
     float local_sq_f = 0.0f;
     for (int k = tid; k < K; k += blockDim.x) {
       uint64_t u = static_cast<uint64_t>(__double_as_longlong(rp[k])) & 0x7FFFFFFFFFFFFFFFULL;
-      int e_shifted = static_cast<int>(u >> 52) - exp_max;
-      if (e_shifted > 900) {
-        uint32_t f32_bits = (static_cast<uint32_t>(e_shifted - 896) << 23) |
-                            static_cast<uint32_t>((u >> 29) & 0x7FFFFFU);
-        float s = __uint_as_float(f32_bits);
+      int eb = static_cast<int>(u >> 52);
+      int rel = eb - exp_max_raw;
+      if (eb != 0 && rel >= -30) {
+        uint64_t s_bits = (static_cast<uint64_t>(1023 + rel) << 52) | (u & 0x000FFFFFFFFFFFFFULL);
+        float s = static_cast<float>(__longlong_as_double(static_cast<long long>(s_bits)));
         local_sq_f = __fmaf_rn(s, s, local_sq_f);
       }
     }
@@ -514,35 +571,29 @@ __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int
       __syncthreads();
     }
     if (tid == 0) {
-      l2_scaled = sqrt(static_cast<double>(s_f32[0]));
-      // Check if within 1e-3 of an exact power-of-2 frexp boundary; if so, re-run exact FP64!
-      int er_tmp = 0;
-      double m_tmp = frexp(l2_scaled, &er_tmp); // in [0.5, 1.0)
-      if (m_tmp < 0.5005 || m_tmp > 0.9995 || cs_gain_out != nullptr) {
-        s_need_fp64 = 1;
-      }
+      double omitted = static_cast<double>(K) * 0x1p-60;
+      sumsq = static_cast<double>(s_f32[0]) * fp32_sumsq_inflate(K) + omitted;
+      scale_exp = exp_max_raw - 1023;
     }
-    __syncthreads();
-  }
-
-  if (s_need_fp64) {
+  } else if (want_l2) {
     double local_sq = 0.0;
     for (int k = tid; k < K; k += blockDim.x) {
       double s = ldexp(fabs(rp[k]), -exp_max);
       local_sq = d_fma_rn(s, s, local_sq);
     }
-    __shared__ double s_f64[256];
     s_f64[tid] = local_sq;
     __syncthreads();
     for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
       if (tid < off) s_f64[tid] = d_add_rn(s_f64[tid], s_f64[tid + off]);
       __syncthreads();
     }
-    if (tid == 0) l2_scaled = sqrt(s_f64[0]);
+    if (tid == 0) {
+      sumsq = s_f64[0] * fp64_sumsq_inflate(K);
+      scale_exp = exp_max;
+    }
   }
 
   if (tid == 0) {
-    double half_safe = 0.5 * (log2_P - 1.5);
     if (dr_bits_out) {
       int exp_min = exp_max;
       if (u_min != 0xFFFFFFFFFFFFFFFFULL) {
@@ -551,14 +602,8 @@ __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int
       }
       dr_bits_out[row] = exp_max - exp_min;
     }
-    double bound_scaled = use_cs_l2 ? l2_scaled : (sqrt(static_cast<double>(K)) * ldexp(maxv, -exp_max));
-    int exp_rel = 0;
-    frexp(bound_scaled, &exp_rel);
-    int exp_b = exp_max + exp_rel;
-    alpha_out[row] = static_cast<int>(floor(half_safe)) - exp_b - 1;
-    if (cs_gain_out) {
-      cs_gain_out[row] = log2((sqrt(static_cast<double>(K)) * ldexp(maxv, -exp_max)) / l2_scaled);
-    }
+    alpha_out[row] = ozaki_row_shift(sumsq, scale_exp, maxv, exp_max, K, use_cs_l2, log2_P);
+    if (cs_gain_out) cs_gain_out[row] = ozaki_cs_gain(sumsq, scale_exp, maxv, K);
   }
 }
 
@@ -587,7 +632,6 @@ __global__ void compute_scales_B_kernel(const double *__restrict__ B, int K, int
     if (dr_bits_out) dr_bits_out[col] = 0;
     return;
   }
-  double half_safe = 0.5 * (log2_P - 1.5);
   int beta = 0;
   if (u_max != 0ULL) {
     double maxv = __longlong_as_double(static_cast<long long>(u_max));
@@ -602,42 +646,35 @@ __global__ void compute_scales_B_kernel(const double *__restrict__ B, int K, int
       }
       dr_bits_out[col] = exp_max - exp_min;
     }
-    double l2_scaled = 0.0;
-    int need_fp64 = (exp_max_raw == 0 || cs_gain_out != nullptr) ? 1 : 0;
-    if (!need_fp64) {
+    double sumsq = 0.0;
+    int scale_exp = exp_max;
+    const int want_l2 = (use_cs_l2 || cs_gain_out != nullptr) ? 1 : 0;
+    const int need_fp64 = (exp_max_raw < 40) ? 1 : 0;
+    if (want_l2 && !need_fp64) {
       float scaled_sq_f = 0.0f;
       for (int k = 0; k < K; ++k) {
         uint64_t u = static_cast<uint64_t>(__double_as_longlong(B[static_cast<size_t>(k) * N + col])) & 0x7FFFFFFFFFFFFFFFULL;
-        int e_shifted = static_cast<int>(u >> 52) - exp_max;
-        if (e_shifted > 900) {
-          uint32_t f32_bits = (static_cast<uint32_t>(e_shifted - 896) << 23) |
-                              static_cast<uint32_t>((u >> 29) & 0x7FFFFFU);
-          float s = __uint_as_float(f32_bits);
+        int eb = static_cast<int>(u >> 52);
+        int rel = eb - exp_max_raw;
+        if (eb != 0 && rel >= -30) {
+          uint64_t s_bits = (static_cast<uint64_t>(1023 + rel) << 52) | (u & 0x000FFFFFFFFFFFFFULL);
+          float s = static_cast<float>(__longlong_as_double(static_cast<long long>(s_bits)));
           scaled_sq_f = __fmaf_rn(s, s, scaled_sq_f);
         }
       }
-      l2_scaled = sqrt(static_cast<double>(scaled_sq_f));
-      int er_tmp = 0;
-      double m_tmp = frexp(l2_scaled, &er_tmp);
-      if (m_tmp < 0.5005 || m_tmp > 0.9995) need_fp64 = 1;
-    }
-    if (need_fp64) {
+      sumsq = static_cast<double>(scaled_sq_f) * fp32_sumsq_inflate(K) + static_cast<double>(K) * 0x1p-60;
+      scale_exp = exp_max_raw - 1023;
+    } else if (want_l2) {
       double scaled_sq = 0.0;
       for (int k = 0; k < K; ++k) {
         double s = ldexp(fabs(B[static_cast<size_t>(k) * N + col]), -exp_max);
         scaled_sq = d_fma_rn(s, s, scaled_sq);
       }
-      l2_scaled = sqrt(scaled_sq);
+      sumsq = scaled_sq * fp64_sumsq_inflate(K);
+      scale_exp = exp_max;
     }
-    double bound_scaled = use_cs_l2 ? l2_scaled : (sqrt(static_cast<double>(K)) * ldexp(maxv, -exp_max));
-    int exp_rel = 0;
-    frexp(bound_scaled, &exp_rel);
-    int exp_b = exp_max + exp_rel;
-    beta = static_cast<int>(floor(half_safe)) - exp_b - 1;
-    if (cs_gain_out) {
-      double gain = log2((sqrt(static_cast<double>(K)) * ldexp(maxv, -exp_max)) / l2_scaled);
-      cs_gain_out[col] = gain;
-    }
+    beta = ozaki_row_shift(sumsq, scale_exp, maxv, exp_max, K, use_cs_l2, log2_P);
+    if (cs_gain_out) cs_gain_out[col] = ozaki_cs_gain(sumsq, scale_exp, maxv, K);
   } else {
     if (cs_gain_out) cs_gain_out[col] = 0.0;
     if (dr_bits_out) dr_bits_out[col] = 0;
@@ -693,8 +730,8 @@ __global__ void quantize_BT_v2_kernel(const double *__restrict__ B, const int *_
 //    - ZERO integer % or / instructions inside the r=0..s-1 loop!
 //    - ZERO rint() calls (two's-complement 112-bit sign-extension IS frac mod 1)!
 //    - Outputs BOTH FP64 C_hi and optional DD tail C_lo (106-bit Quad/DD mode)!
-//    - Kahan §2: exact IEEE-754 NaN/Inf fallback (0 overhead on finite entries)
-//    - Kahan §4/§14-15: sheltered-innards RN/RD/RU/RZ & 1-pass [C_down, C_up]
+//    - Kahan Sec. 2: exact IEEE-754 NaN/Inf fallback (0 overhead on finite entries)
+//    - Kahan Sec. 4/14-15: sheltered-innards RN/RD/RU/RZ & 1-pass [C_down, C_up]
 // ============================================================================
 __global__ void compute_quant_err_A_kernel(const double *__restrict__ A,
                                            const int *__restrict__ alpha,
@@ -776,7 +813,7 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
   int a_sh = alpha[row];
   int b_sh = beta[col];
 
-  // Kahan §2: exact IEEE-754 propagation for any row/col containing NaN or +-Inf
+  // Kahan Sec. 2: exact IEEE-754 propagation for any row/col containing NaN or +-Inf
   if (a_sh == kScaleNonFinite || b_sh == kScaleNonFinite) {
     double acc = 0.0;
     if (A_orig && B_orig) {
@@ -926,7 +963,7 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
 }
 
 // ============================================================================
-// 4B. Kahan §3: 2-Slice Hybrid Ozaki-I + Q16.112 Ozaki-II Split Kernels
+// 4B. Kahan Sec. 3: 2-Slice Hybrid Ozaki-I + Q16.112 Ozaki-II Split Kernels
 // ============================================================================
 __global__ void split_A_high_low_kernel(const double *__restrict__ A,
                                         const int *__restrict__ alpha,
@@ -1025,6 +1062,8 @@ static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const doub
     quantize_BT_v2_kernel<SF><<<grdBT, blk2d>>>(dB, d_beta, K, N, s, dBT_mod);
   };
   switch (s) {
+    case 8: launch_quant(std::integral_constant<int, 8>{}); break;
+    case 9: launch_quant(std::integral_constant<int, 9>{}); break;
     case 10: launch_quant(std::integral_constant<int, 10>{}); break;
     case 12: launch_quant(std::integral_constant<int, 12>{}); break;
     case 14: launch_quant(std::integral_constant<int, 14>{}); break;
@@ -1062,6 +1101,8 @@ static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const doub
         d_na, d_ea, d_nb, d_eb, dC_hi, dC_lo);
   };
   switch (s) {
+    case 8: launch_crt(std::integral_constant<int, 8>{}); break;
+    case 9: launch_crt(std::integral_constant<int, 9>{}); break;
     case 10: launch_crt(std::integral_constant<int, 10>{}); break;
     case 12: launch_crt(std::integral_constant<int, 12>{}); break;
     case 14: launch_crt(std::integral_constant<int, 14>{}); break;
@@ -1276,6 +1317,67 @@ int main(int argc, char **argv) {
     return 0;
   }
 
+  // Small wraparound check: s = 8, 9, 10, 12, 14 against cuBLAS DGEMM.
+  if (argc >= 2 && std::strcmp(argv[1], "--smoke") == 0) {
+    const int n = 96;
+    const int moduli[] = {8, 9, 10, 12, 14};
+    size_t nn = static_cast<size_t>(n) * n;
+    std::vector<double> hA(nn), hB(nn), hRef(nn), hOz(nn);
+    uint64_t rng = 0xC0FFEE1234ULL;
+    for (size_t i = 0; i < nn; ++i) {
+      rng = rng * 6364136223846793005ULL + 1ULL;
+      hA[i] = static_cast<double>(static_cast<int32_t>(rng >> 33)) * 0x1p-31;
+      rng = rng * 6364136223846793005ULL + 1ULL;
+      hB[i] = static_cast<double>(static_cast<int32_t>(rng >> 33)) * 0x1p-31;
+    }
+    double *dA = nullptr, *dB = nullptr, *dC = nullptr, *dRef = nullptr;
+    int *d_alpha = nullptr, *d_beta = nullptr;
+    int8_t *dA_mod = nullptr, *dBT_mod = nullptr;
+    int32_t *dC_mod = nullptr;
+    GPU_CHECK(gpuMalloc(&dA, nn * sizeof(double)));
+    GPU_CHECK(gpuMalloc(&dB, nn * sizeof(double)));
+    GPU_CHECK(gpuMalloc(&dC, nn * sizeof(double)));
+    GPU_CHECK(gpuMalloc(&dRef, nn * sizeof(double)));
+    GPU_CHECK(gpuMalloc(&d_alpha, n * sizeof(int)));
+    GPU_CHECK(gpuMalloc(&d_beta, n * sizeof(int)));
+    GPU_CHECK(gpuMalloc(&dA_mod, 14ULL * nn * sizeof(int8_t)));
+    GPU_CHECK(gpuMalloc(&dBT_mod, 14ULL * nn * sizeof(int8_t)));
+    GPU_CHECK(gpuMalloc(&dC_mod, 14ULL * nn * sizeof(int32_t)));
+    GPU_CHECK(gpuMemcpy(dA, hA.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
+    GPU_CHECK(gpuMemcpy(dB, hB.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
+    run_native_dgemm(handle, dA, dB, dRef, n, n, n);
+    GPU_CHECK(gpuDeviceSynchronize());
+    GPU_CHECK(gpuMemcpy(hRef.data(), dRef, nn * sizeof(double), gpuMemcpyDeviceToHost));
+    int failed = 0;
+    auto check = [&](int s, int use_cs) {
+      run_ozaki2_v2_gemm(handle, dA, dB, dC, nullptr, n, n, n, s, use_cs,
+                         d_alpha, d_beta, dA_mod, dBT_mod, dC_mod);
+      GPU_CHECK(gpuDeviceSynchronize());
+      GPU_CHECK(gpuMemcpy(hOz.data(), dC, nn * sizeof(double), gpuMemcpyDeviceToHost));
+      double max_abs = 0.0, max_ref = 0.0;
+      int nonfinite = 0;
+      for (size_t i = 0; i < nn; ++i) {
+        if (!std::isfinite(hOz[i])) ++nonfinite;
+        double ad = std::fabs(hOz[i] - hRef[i]);
+        if (ad > max_abs) max_abs = ad;
+        double ar = std::fabs(hRef[i]);
+        if (ar > max_ref) max_ref = ar;
+      }
+      double rel = max_abs / std::max(max_ref, 1e-30);
+      double lim = 1e-2;
+      if (s >= 14) lim = 1e-8;
+      else if (s >= 12) lim = 1e-6;
+      else if (s >= 10) lim = 1e-4;
+      int ok = (nonfinite == 0 && rel < lim) ? 1 : 0;
+      if (!ok) failed = 1;
+      std::printf("{\"smoke\":1,\"s\":%d,\"use_cs_l2\":%d,\"max_abs\":%.3e,\"rel\":%.3e,\"lim\":%.3e,\"nonfinite\":%d,\"ok\":%s}\n",
+                  s, use_cs, max_abs, rel, lim, nonfinite, ok ? "true" : "false");
+    };
+    for (int s : moduli) check(s, 1);
+    check(12, 0);
+    return failed ? 1 : 0;
+  }
+
   double mem_gb = static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0);
   std::printf("{\n");
   std::printf("  \"version\": \"ozaki2_v2_q112_cs\",\n");
@@ -1374,7 +1476,7 @@ int main(int argc, char **argv) {
   std::printf("\n  ],\n");
 
   // ---- EXPERIMENT 2: Theorem 2 Cauchy-Schwarz L2 vs L_inf on Localized GP RBF Matrix ----
-  // Simulates a real GPRidge / Matérn-RBF 3D molecular kernel matrix K_ij = exp(-|x_i-x_j|^2/(2 l^2))
+  // Simulates a real GPRidge / Matern-RBF 3D molecular kernel matrix K_ij = exp(-|x_i-x_j|^2/(2 l^2))
   {
     const int N = 2048;
     size_t elems = static_cast<size_t>(N) * N;

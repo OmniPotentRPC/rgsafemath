@@ -248,6 +248,42 @@ __device__ __forceinline__ int32_t dev_i32_centered_mod(int32_t x, int32_t m, in
   return r;
 }
 
+// ||round(2^a x)||_2 <= 2^a ||x||_2 + 0.5*sqrt(len). The product of two such
+// rows stays strictly below P/2 when 2^a ||x||_2 + round_slack < sqrt(P/2).
+// norm_scaled * 2^scale_exp is an upper bound on ||x||_2.
+__device__ __forceinline__ int certified_cs_alpha(double norm_scaled, int scale_exp, int len,
+                                                  double log2_P) {
+  const double sqrt_half_P = exp2(0.5 * (log2_P - 1.0));
+  const double round_slack = 0.5 * sqrt(static_cast<double>(len)) + 1.0;
+  double target = sqrt_half_P - round_slack;
+  if (!(target > 1.0)) target = 1.0;
+  if (!(norm_scaled > 0.0)) return 0;
+  if (norm_scaled > 1e300) return -900;
+  const double log2_target = log2(target);
+  const double log2_norm = static_cast<double>(scale_exp) + log2(norm_scaled);
+  int a = static_cast<int>(floor(log2_target - log2_norm));
+  for (int spin = 0; spin < 3; ++spin) {
+    double lhs = ldexp(norm_scaled, a + scale_exp) + round_slack;
+    if (!(lhs >= sqrt_half_P)) break;
+    --a;
+  }
+  if (a > 900) a = 900;
+  if (a < -900) a = -900;
+  return a;
+}
+
+__device__ __forceinline__ double fp32_sumsq_inflate(int len) {
+  double rel = static_cast<double>(len) * 1.2e-7;
+  if (rel < 1e-4) rel = 1e-4;
+  return 1.0 + rel;
+}
+
+__device__ __forceinline__ double fp64_sumsq_inflate(int len) {
+  double rel = static_cast<double>(len) * 2.5e-16;
+  if (rel < 1e-11) rel = 1e-11;
+  return 1.0 + rel;
+}
+
 __global__ void panel_scales_kernel(const double *__restrict__ L, int row0, int col0,
                                     int rem, int nb, int ld, double log2_P,
                                     int *__restrict__ alpha_out) {
@@ -278,11 +314,16 @@ __global__ void panel_scales_kernel(const double *__restrict__ L, int row0, int 
   frexp(maxv, &exp_max);
 
   __shared__ float s_f32[128];
+  __shared__ double s_d64[128];
   __shared__ int s_need_fp64;
-  if (tid == 0) s_need_fp64 = (exp_max_raw == 0) ? 1 : 0;
+  // Subnormal max, or a normal so small that omitted subnormals are not negligible.
+  if (tid == 0) s_need_fp64 = (exp_max_raw < 40) ? 1 : 0;
   __syncthreads();
 
-  double l2_scaled = 0.0;
+  // FP32 sv is scaled by 2^{-(exp_max_raw - 1023)} = 2^{-(frexp(exp_max) - 1)}.
+  // Do not add the frexp exponent back: that double-counts one bit.
+  double l2_upper = 0.0;
+  int scale_exp = exp_max;
   if (!s_need_fp64) {
     float acc32 = 0.0f;
     for (int k = tid; k < nb; k += blockDim.x) {
@@ -301,9 +342,13 @@ __global__ void panel_scales_kernel(const double *__restrict__ L, int row0, int 
       if (tid < off) s_f32[tid] = __fadd_rn(s_f32[tid], s_f32[tid + off]);
       __syncthreads();
     }
-    l2_scaled = static_cast<double>(s_f32[0]) * (1.0 + 1e-5);
+    if (tid == 0) {
+      // Terms with rel <= -31 have squared magnitude < 2^{-60} in this scaling.
+      double omitted = static_cast<double>(nb) * 0x1p-60;
+      l2_upper = static_cast<double>(s_f32[0]) * fp32_sumsq_inflate(nb) + omitted;
+      scale_exp = exp_max_raw - 1023;
+    }
   } else {
-    __shared__ double s_d64[128];
     double acc64 = 0.0;
     for (int k = tid; k < nb; k += blockDim.x) {
       double sv = ldexp(rp[k], -exp_max);
@@ -315,17 +360,14 @@ __global__ void panel_scales_kernel(const double *__restrict__ L, int row0, int 
       if (tid < off) s_d64[tid] = d_add_rn(s_d64[tid], s_d64[tid + off]);
       __syncthreads();
     }
-    l2_scaled = s_d64[0] * (1.0 + 1e-12);
+    if (tid == 0) {
+      l2_upper = s_d64[0] * fp64_sumsq_inflate(nb);
+      scale_exp = exp_max;
+    }
   }
   if (tid == 0) {
-    int log2_l2 = 0;
-    frexp(l2_scaled, &log2_l2);
-    int log2_nrm = (exp_max + ((log2_l2 + 1) >> 1));
-    int log2_half_P = static_cast<int>(floor(log2_P - 1.0));
-    int a = (log2_half_P - 2) / 2 - log2_nrm;
-    if (a > 900) a = 900;
-    if (a < -900) a = -900;
-    alpha_out[r] = a;
+    double norm_scaled = sqrt(l2_upper);
+    alpha_out[r] = certified_cs_alpha(norm_scaled, scale_exp, nb, log2_P);
   }
 }
 
@@ -369,6 +411,8 @@ __global__ void panel_quantize_kernel(const double *__restrict__ L, int row0, in
     for (int m_i = 0; m_i < S_FIXED; ++m_i) A_mod[static_cast<size_t>(m_i) * stride + pos] = 0;
     return;
   }
+  // Round to nearest, ties to even, on the magnitude. shift > 0 is an exact
+  // integer (zeros shifted in), so the low 8 bits need no rounding.
   if (shift <= 0) {
     int rsh = -shift;
     uint64_t mag = 0ULL;
@@ -748,6 +792,29 @@ __global__ void xpby_indexed_kernel(double *__restrict__ p, const double *__rest
   }
 }
 
+// One 256-thread block per active column. idx == nullptr means column c.
+__global__ void batched_col_dots_kernel(const double *__restrict__ A, const double *__restrict__ B,
+                                        const int *__restrict__ idx_a, const int *__restrict__ idx_b,
+                                        int N, int nact, double *__restrict__ out) {
+  int c = static_cast<int>(blockIdx.x);
+  if (c >= nact) return;
+  int ia = idx_a ? idx_a[c] : c;
+  int ib = idx_b ? idx_b[c] : c;
+  const double *a = A + static_cast<size_t>(ia) * N;
+  const double *b = B + static_cast<size_t>(ib) * N;
+  int tid = threadIdx.x;
+  double acc = 0.0;
+  for (int i = tid; i < N; i += blockDim.x) acc = d_fma_rn(a[i], b[i], acc);
+  __shared__ double sm[256];
+  sm[tid] = acc;
+  __syncthreads();
+  for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+    if (tid < off) sm[tid] = d_add_rn(sm[tid], sm[tid + off]);
+    __syncthreads();
+  }
+  if (tid == 0) out[c] = sm[0];
+}
+
 __global__ void residual_bx_kernel(const double *__restrict__ B, const double *__restrict__ KX,
                                    double *__restrict__ R, int N, int m) {
   int row = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1020,6 +1087,8 @@ static void run_blocked_cholesky_q112(cublasHandle_t handle, double *dL, int N, 
       dispatch_q112_step<7>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, log2_P);
     } else if (mode_s == 8) {
       dispatch_q112_step<8>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, log2_P);
+    } else if (mode_s == 9) {
+      dispatch_q112_step<9>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, log2_P);
     } else if (mode_s == 10) {
       dispatch_q112_step<10>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, log2_P);
     } else if (mode_s == 12) {
@@ -1323,10 +1392,37 @@ static void print_method_json(const char *name, const Metrics &M, bool comma) {
       comma ? "," : "");
 }
 
+static std::vector<int> parse_sizes(const char *text) {
+  std::vector<int> out;
+  const char *p = text;
+  while (p && *p) {
+    char *end = nullptr;
+    long v = std::strtol(p, &end, 10);
+    if (end == p || v <= 0 || v > 200000) {
+      std::fprintf(stderr, "bad --sizes entry near '%s'\n", p);
+      std::exit(1);
+    }
+    out.push_back(static_cast<int>(v));
+    p = end;
+    if (*p == ',') ++p;
+    else if (*p != '\0') {
+      std::fprintf(stderr, "bad --sizes list '%s'\n", text);
+      std::exit(1);
+    }
+  }
+  if (out.empty()) {
+    std::fprintf(stderr, "empty --sizes\n");
+    std::exit(1);
+  }
+  return out;
+}
+
 int main(int argc, char **argv) {
   const char *json_path = nullptr;
+  std::vector<int> sizes = {1040, 2048, 4096};
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--json") == 0 && i + 1 < argc) json_path = argv[++i];
+    else if (std::strcmp(argv[i], "--sizes") == 0 && i + 1 < argc) sizes = parse_sizes(argv[++i]);
   }
   if (json_path) {
     g_json_file = std::fopen(json_path, "w");
@@ -1357,7 +1453,6 @@ int main(int argc, char **argv) {
   CUDA_CHECK(cudaEventCreate(&ev2));
   CUDA_CHECK(cudaEventCreate(&ev3));
 
-  const int sizes[] = {1040, 2048, 4096};
   const int nb_blk = 256;
   const int m_rhs = 14; // [y, 13 held-out queries]
   const int reps = 3;
@@ -1388,7 +1483,7 @@ int main(int argc, char **argv) {
 #endif
   JPRINTF("  \"results\": [\n");
 
-  for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); ++si) {
+  for (size_t si = 0; si < sizes.size(); ++si) {
     int N = sizes[si];
     size_t nn = static_cast<size_t>(N) * N;
     size_t nm = static_cast<size_t>(N) * m_rhs;
@@ -1590,6 +1685,8 @@ int main(int argc, char **argv) {
         gpu_cholesky_solve(handle, dL, dB, dX, N, m_rhs);
         logdet_kernel<<<1, 256>>>(dL, N, dSumLog);
         CUDA_CHECK(cudaEventRecord(ev2));
+        // CRT quantizes K once per solve. The FP64 matvec never quantizes K.
+        // V is quantized inside each CRT matvec because P changes every round.
         if (kind == PcgMatvec::Crt) {
           quantize_rows_s14(dK, N, N, N, N_pad, T14.log2_P, dK_scale, dK_mod);
         }
@@ -1625,11 +1722,14 @@ int main(int argc, char **argv) {
         std::vector<char> have_dir(m_rhs, 0);
         std::vector<double> rz(m_rhs, 0.0);
         std::vector<double> hGram(static_cast<size_t>(m_rhs) * m_rhs);
-        std::vector<double> hAlpha(m_rhs), hBeta(m_rhs);
+        std::vector<double> hAlpha(m_rhs), hBeta(m_rhs), hDot(m_rhs);
         std::vector<int> hIdx(m_rhs);
         dim3 vblk(256), vgrd((N + 255) / 256, m_rhs);
+        // beta = 0 must not read an uninitialized search direction (0 * NaN).
+        CUDA_CHECK(cudaMemset(dP, 0, static_cast<size_t>(N) * m_rhs * sizeof(double)));
 
         for (int it = 0; it < max_rounds; ++it) {
+          // Stop on the current residual before any preconditioner solve.
           scale_residual_by_inv_sqrt_d_kernel<<<vgrd, vblk>>>(dR, dInvSqrtD, dRs, N, m_rhs);
           CUBLAS_CHECK(cublasDgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, m_rhs, m_rhs, N,
                                    &one, dRs, N, dRs, N, &zero, dGramU, m_rhs));
@@ -1650,62 +1750,50 @@ int main(int argc, char **argv) {
           }
           if (nact == 0) break;
 
-          std::vector<int> fresh;
-          for (int t = 0; t < nact; ++t) if (!have_dir[hIdx[t]]) fresh.push_back(hIdx[t]);
-          if (!fresh.empty()) {
-            CUDA_CHECK(cudaMemcpy(dActIdx, fresh.data(), fresh.size() * sizeof(int), cudaMemcpyHostToDevice));
-            pack_cols(dR, static_cast<int>(fresh.size()));
-            gpu_cholesky_solve(handle, dL, dPackA, dPackB, N, static_cast<int>(fresh.size()));
-            dim3 b(256), g((N + 255) / 256, static_cast<int>(fresh.size()));
-            scatter_cols_kernel<<<g, b>>>(dZ, dPackB, dActIdx, N, static_cast<int>(fresh.size()));
-            scatter_cols_kernel<<<g, b>>>(dP, dPackB, dActIdx, N, static_cast<int>(fresh.size()));
-            for (int t = 0; t < static_cast<int>(fresh.size()); ++t) {
-              int col = fresh[t];
-              CUBLAS_CHECK(cublasDdot(handle, N, dR + static_cast<size_t>(col) * N, 1,
-                                      dZ + static_cast<size_t>(col) * N, 1, &rz[col]));
-              have_dir[col] = 1;
-            }
-          }
-
-          CUDA_CHECK(cudaMemcpy(dActIdx, hIdx.data(), nact * sizeof(int), cudaMemcpyHostToDevice));
-          pack_cols(dP, nact);
-          matvec_pack(nact);
-          for (int t = 0; t < nact; ++t) {
-            double pkp = 0.0;
-            CUBLAS_CHECK(cublasDdot(handle, N, dPackA + static_cast<size_t>(t) * N, 1,
-                                    dPackB + static_cast<size_t>(t) * N, 1, &pkp));
-            int col = hIdx[t];
-            hAlpha[t] = (pkp > 0.0 && rz[col] > 0.0) ? (rz[col] / pkp) : 0.0;
-          }
-          CUDA_CHECK(cudaMemcpy(dAlphaCol, hAlpha.data(), nact * sizeof(double), cudaMemcpyHostToDevice));
-          {
-            dim3 b(256), g((N + 255) / 256, nact);
-            scatter_axpy_indexed_kernel<<<g, b>>>(dX, dPackA, dAlphaCol, dActIdx, N, nact);
-          }
-          for (int t = 0; t < nact; ++t) hAlpha[t] = -hAlpha[t];
-          CUDA_CHECK(cudaMemcpy(dAlphaCol, hAlpha.data(), nact * sizeof(double), cudaMemcpyHostToDevice));
-          {
-            dim3 b(256), g((N + 255) / 256, nact);
-            scatter_axpy_indexed_kernel<<<g, b>>>(dR, dPackB, dAlphaCol, dActIdx, N, nact);
-          }
+          CUDA_CHECK(cudaMemcpy(dActIdx, hIdx.data(), static_cast<size_t>(nact) * sizeof(int), cudaMemcpyHostToDevice));
           pack_cols(dR, nact);
           gpu_cholesky_solve(handle, dL, dPackA, dPackB, N, nact);
           {
             dim3 b(256), g((N + 255) / 256, nact);
             scatter_cols_kernel<<<g, b>>>(dZ, dPackB, dActIdx, N, nact);
           }
+          batched_col_dots_kernel<<<nact, 256>>>(dR, dZ, dActIdx, dActIdx, N, nact, dAlphaCol);
+          CUDA_CHECK(cudaMemcpy(hDot.data(), dAlphaCol, static_cast<size_t>(nact) * sizeof(double), cudaMemcpyDeviceToHost));
           for (int t = 0; t < nact; ++t) {
             int col = hIdx[t];
-            double rz_new = 0.0;
-            CUBLAS_CHECK(cublasDdot(handle, N, dR + static_cast<size_t>(col) * N, 1,
-                                    dZ + static_cast<size_t>(col) * N, 1, &rz_new));
-            hBeta[t] = (rz[col] != 0.0) ? (rz_new / rz[col]) : 0.0;
+            double rz_new = hDot[t];
+            if (have_dir[col] && rz[col] != 0.0) hBeta[t] = rz_new / rz[col];
+            else {
+              hBeta[t] = 0.0;
+              have_dir[col] = 1;
+            }
             rz[col] = rz_new;
           }
-          CUDA_CHECK(cudaMemcpy(dBetaCol, hBeta.data(), nact * sizeof(double), cudaMemcpyHostToDevice));
+          CUDA_CHECK(cudaMemcpy(dBetaCol, hBeta.data(), static_cast<size_t>(nact) * sizeof(double), cudaMemcpyHostToDevice));
           {
             dim3 b(256), g((N + 255) / 256, nact);
             xpby_indexed_kernel<<<g, b>>>(dP, dZ, dBetaCol, dActIdx, N, nact);
+          }
+
+          pack_cols(dP, nact);
+          matvec_pack(nact);
+          batched_col_dots_kernel<<<nact, 256>>>(dPackA, dPackB, nullptr, nullptr, N, nact, dAlphaCol);
+          CUDA_CHECK(cudaMemcpy(hDot.data(), dAlphaCol, static_cast<size_t>(nact) * sizeof(double), cudaMemcpyDeviceToHost));
+          for (int t = 0; t < nact; ++t) {
+            int col = hIdx[t];
+            double pkp = hDot[t];
+            hAlpha[t] = (pkp > 0.0 && rz[col] > 0.0) ? (rz[col] / pkp) : 0.0;
+          }
+          CUDA_CHECK(cudaMemcpy(dAlphaCol, hAlpha.data(), static_cast<size_t>(nact) * sizeof(double), cudaMemcpyHostToDevice));
+          {
+            dim3 b(256), g((N + 255) / 256, nact);
+            scatter_axpy_indexed_kernel<<<g, b>>>(dX, dPackA, dAlphaCol, dActIdx, N, nact);
+          }
+          for (int t = 0; t < nact; ++t) hAlpha[t] = -hAlpha[t];
+          CUDA_CHECK(cudaMemcpy(dAlphaCol, hAlpha.data(), static_cast<size_t>(nact) * sizeof(double), cudaMemcpyHostToDevice));
+          {
+            dim3 b(256), g((N + 255) / 256, nact);
+            scatter_axpy_indexed_kernel<<<g, b>>>(dR, dPackB, dAlphaCol, dActIdx, N, nact);
           }
           rounds_used++;
           updates_used += nact;
@@ -1758,6 +1846,13 @@ int main(int argc, char **argv) {
     };
 
     Metrics M_gc_s8 = bench_goal_cert(8, 12, PcgMatvec::Fp64, false);
+    // s=9 is a probe only. It is not a receipt key: the verifier counts every
+    // converged method and expects exactly 36 across the three default sizes.
+    Metrics M_gc_s9 = bench_goal_cert(9, 12, PcgMatvec::Fp64, false);
+    std::fprintf(stderr,
+                 "PROBE goal_cert_s9 N=%d info=%d refine_ms=%.3f e2e_ms=%.3f max_mean_err=%.3e within=%d rounds=%d updates=%d\n",
+                 N, M_gc_s9.info, M_gc_s9.refine_ms, M_gc_s9.e2e_ms, M_gc_s9.max_mean_err,
+                 M_gc_s9.mean_err_within_half, M_gc_s9.pcg_rounds, M_gc_s9.column_updates);
     Metrics M_gc_fp64 = bench_goal_cert(10, 12, PcgMatvec::Fp64, false);
     Metrics M_gc_fp64_retry = bench_goal_cert(10, 12, PcgMatvec::Fp64, true);
     Metrics M_gc_crt = bench_goal_cert(10, 12, PcgMatvec::Crt, false);
@@ -1826,7 +1921,9 @@ int main(int argc, char **argv) {
 #else
     print_method_json("goal_cert_crt_pcg_retry", M_gc_crt_retry, false);
 #endif
-    JPRINTF("    }%s\n", (si + 1 < sizeof(sizes) / sizeof(sizes[0])) ? "," : "");
+    JPRINTF("    }%s\n", (si + 1 < sizes.size()) ? "," : "");
+    std::fflush(stdout);
+    if (g_json_file) std::fflush(g_json_file);
 
     CUDA_CHECK(cudaFree(dK)); CUDA_CHECK(cudaFree(dL)); CUDA_CHECK(cudaFree(dB));
     CUDA_CHECK(cudaFree(dX)); CUDA_CHECK(cudaFree(dR)); CUDA_CHECK(cudaFree(dRs));

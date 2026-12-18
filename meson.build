@@ -154,7 +154,7 @@ if get_option('build_tests')
     )
     mpi_probe = run_command(mpiexec, '--version', check: false)
     mpi_banner = mpi_probe.stdout() + mpi_probe.stderr()
-    if mpi_banner.contains('Open MPI') or mpi_banner.contains('OpenRTE')
+    if mpi_banner.contains('Open MPI') or mpi_banner.contains('OpenRTE') or mpi_banner.contains('PRRTE') or mpi_banner.contains('PRTE')
       mpi_args = ['--bind-to', 'none', '--oversubscribe', '-n', '4', mpi_test]
     else
       mpi_args = ['-n', '4', mpi_test]

@@ -341,6 +341,26 @@ int main(void) {
               == RGSAFEMATH_ERR_PIVOT);
     }
 
+    {
+        rgsafemath_hardware_topology_t topo;
+        memset(&topo, 0, sizeof(topo));
+        CHECK(rgsafemath_hardware_topology(NULL) == RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_hardware_topology(&topo) == RGSAFEMATH_OK);
+        CHECK(topo.source <= 2);
+        CHECK(topo.physical_cores >= 1);
+        CHECK(topo.logical_cpus >= topo.physical_cores);
+        CHECK(topo.l1d_bytes > 0);
+        CHECK(topo.l2_bytes > 0);
+        rgsafemath_dispatcher_reset();
+        CHECK(rgsafemath_dispatcher_set_policy(0, 0.25) == RGSAFEMATH_OK);
+        CHECK(rgsafemath_dispatcher_set_policy(1, 0.25) == RGSAFEMATH_OK);
+        CHECK(rgsafemath_dispatcher_set_policy(2, 0.25) == RGSAFEMATH_OK);
+        CHECK(rgsafemath_dispatcher_set_policy(99, 0.25) == RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_dispatcher_set_policy(1, -0.5) == RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_dispatcher_set_policy(1, NAN) == RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_dispatcher_set_policy(1, 0.25) == RGSAFEMATH_OK);
+    }
+
     printf("C11 ABI tests PASSED\n");
     return EXIT_SUCCESS;
 }

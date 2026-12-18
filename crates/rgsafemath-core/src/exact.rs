@@ -285,6 +285,15 @@ fn packed_row_kernel<const N: usize>(
     }
 }
 
+/// `true` when live products are above 55% of the dense contraction.
+///
+/// `active * 20 > dense * 11` is that cutoff. A half-dense `96 x 768 x 96`
+/// tile (about 25% of the products live) stays under it and takes the packed
+/// outer product; a fully dense tile does not.
+pub(crate) fn sparse_live_fraction_exceeds_cutoff(active: u128, dense_work: u128) -> bool {
+    active.saturating_mul(20) > dense_work.saturating_mul(11)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sparse_residual(
     a: &[Dyadic],
@@ -301,7 +310,6 @@ fn sparse_residual(
     let work = (a.len() as u128) * (n as u128);
     let mut active_products = 0_u128;
     let mut nnz_b = 0;
-    let linear = (a.len() as u128) + (b.len() as u128) + (c.len() as u128);
     for (t, br) in b.chunks_exact(n).enumerate() {
         if col_support[t] == 0 {
             continue;
@@ -309,7 +317,7 @@ fn sparse_residual(
         let nz = br.iter().filter(|x| x.to_bits() << 1 != 0).count();
         nnz_b += nz;
         active_products += (col_support[t] as u128) * (nz as u128);
-        if !force && active_products.saturating_mul(4) + linear.saturating_mul(2) > work {
+        if !force && sparse_live_fraction_exceeds_cutoff(active_products, work) {
             return false;
         }
     }
@@ -539,6 +547,24 @@ mod tests {
             }
             assert_eq!(normalize(deferred), direct);
         }
+    }
+
+    #[test]
+    fn sparse_cutoff_keeps_quarter_density_and_rejects_dense() {
+        let dense = 96u128 * 768 * 96;
+        assert!(
+            !sparse_live_fraction_exceeds_cutoff(dense / 4, dense),
+            "25% live products take the packed outer product"
+        );
+        assert!(
+            !sparse_live_fraction_exceeds_cutoff(dense / 2, dense),
+            "50% is still under the 55% gate"
+        );
+        assert!(
+            sparse_live_fraction_exceeds_cutoff(dense * 56 / 100, dense),
+            "above 55% stays on deferred limbs"
+        );
+        assert!(sparse_live_fraction_exceeds_cutoff(dense, dense));
     }
 
     #[test]

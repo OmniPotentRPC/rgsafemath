@@ -11,26 +11,28 @@ use numpy::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyCapsule;
+use pyo3::types::{PyCapsule, PyDict};
 use rgsafemath_core::{
-    CenterMode, ExactGemmSelect, OzakiMode, ReproAcc, Sum2, WelfordState, acos_certified,
-    acute_angle_rad, angle_rad, asin_certified, asinc_certified, asinc_deriv_certified,
-    atan_certified, atan2_certified, bf16_to_f64, blue_norm2, centered_crt_gemm_i64, chan_merge,
-    comp_clenshaw, comp_horner, cospi_certified, cospi_certified_slice, csr_dot2_residual,
-    dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, erf_certified, erfc_certified,
-    erfcx_certified, erfcx_certified_slice, exact_dot_f64, exact_fma_ro, exact_gemm_dispatch,
-    exact_sum_f64, exact_sum_sign, exp_certified, exp_certified_slice, expm1_certified, f16_to_f64,
-    fab_sum, fast_acc_sum, gemm_bf16_certified, gemm_dot2, gemm_exact_residual, gemm_f16_certified,
-    gemv_dot2, goal_cert_gp_posterior, goal_cert_pcg_refine, gram_upper_f64_simd,
-    gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi, kahan_triangle_area,
-    lambert_w0_certified, lambert_wm1_certified, ldexp_f64, ln_certified, ln1p_certified,
-    log_add_exp_certified, log_sinh_positive, log_sum_exp_certified, log1mexp,
-    mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm, phi1_certified,
-    phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot, repro_sum,
-    repro_sum_bf16, repro_sum_f16, robust_complex_div, ruiz_equilibrate_with_iters, safe_givens,
-    sincospi_certified, sincospi_certified_slice, sinhc_pair_certified, sinpi_certified,
-    sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad, sum_bf16_certified,
-    sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction, welford_stats,
+    CenterMode, DispatchPolicy, ExactGemmArm, ExactGemmSelect, HardwareTopology, OzakiMode,
+    ReproAcc, Sum2, WelfordState, acos_certified, acute_angle_rad, angle_rad, asin_certified,
+    asinc_certified, asinc_deriv_certified, atan_certified, atan2_certified, bf16_to_f64,
+    blue_norm2, centered_crt_gemm_i64, chan_merge, comp_clenshaw, comp_horner, cospi_certified,
+    cospi_certified_slice, csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2,
+    dot2_dekker, erf_certified, erfc_certified, erfcx_certified, erfcx_certified_slice,
+    exact_dot_f64, exact_fma_ro, exact_gemm_dispatch, exact_sum_f64, exact_sum_sign, exp_certified,
+    exp_certified_slice, expm1_certified, f16_to_f64, fab_sum, fast_acc_sum, gemm_bf16_certified,
+    gemm_dot2, gemm_exact_residual, gemm_f16_certified, gemv_dot2, global_dispatcher_reset,
+    global_dispatcher_set_policy, global_dispatcher_stats, goal_cert_gp_posterior,
+    goal_cert_pcg_refine, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
+    half_minus_atan_over_pi, kahan_triangle_area, lambert_w0_certified, lambert_wm1_certified,
+    ldexp_f64, ln_certified, ln1p_certified, log_add_exp_certified, log_sinh_positive,
+    log_sum_exp_certified, log1mexp, mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm,
+    phi1_certified, phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot,
+    repro_sum, repro_sum_bf16, repro_sum_f16, robust_complex_div, ruiz_equilibrate_with_iters,
+    safe_givens, sincospi_certified, sincospi_certified_slice, sinhc_pair_certified,
+    sinpi_certified, sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad,
+    sum_bf16_certified, sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction,
+    welford_stats,
 };
 
 type PyArray1Bound<'py, T> = Bound<'py, PyArray1<T>>;
@@ -416,6 +418,96 @@ fn parse_exact_backend(backend: &str) -> PyResult<ExactGemmSelect> {
             "backend must be auto, bounded_limbs, sparse_panel, output_lattice_crt, or output_lattice_sparse_low_byte",
         )),
     }
+}
+
+fn topology_source_name(source: rgsafemath_core::TopologySource) -> &'static str {
+    match source {
+        rgsafemath_core::TopologySource::Hwloc => "hwloc",
+        rgsafemath_core::TopologySource::Sysfs => "sysfs",
+        rgsafemath_core::TopologySource::CompileTime => "compile_time",
+    }
+}
+
+fn arm_key(arm: ExactGemmArm) -> &'static str {
+    match arm {
+        ExactGemmArm::BoundedLimb => "bounded_limb",
+        ExactGemmArm::SparsePanel => "sparse_panel",
+        ExactGemmArm::OutputLatticeCrt => "output_lattice_crt",
+        ExactGemmArm::OutputLatticeLowByte => "output_lattice_low_byte",
+    }
+}
+
+#[pyfunction]
+fn py_hardware_topology(py: Python<'_>) -> PyResult<Py<PyDict>> {
+    let topo = HardwareTopology::detect();
+    let dict = PyDict::new(py);
+    dict.set_item("source", topology_source_name(topo.source))?;
+    dict.set_item("l1d_bytes", topo.l1d_bytes)?;
+    dict.set_item("l2_bytes", topo.l2_bytes)?;
+    dict.set_item("l3_bytes", topo.l3_bytes)?;
+    dict.set_item("physical_cores", topo.physical_cores)?;
+    dict.set_item("logical_cpus", topo.logical_cpus)?;
+    dict.set_item("numa_nodes", topo.numa_nodes)?;
+    dict.set_item("has_avx512f", topo.has_avx512f)?;
+    dict.set_item("has_avx512vnni", topo.has_avx512vnni)?;
+    dict.set_item("has_avx2", topo.has_avx2)?;
+    dict.set_item("has_fma", topo.has_fma)?;
+    dict.set_item("has_neon", topo.has_neon)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+fn py_dispatcher_stats(py: Python<'_>) -> PyResult<Py<PyDict>> {
+    let stats = global_dispatcher_stats();
+    let (policy, beta, seed) = match stats.policy {
+        DispatchPolicy::AnalyticalOnly => ("analytical", None, None),
+        DispatchPolicy::BayesianLcb { beta } => ("bayesian_lcb", Some(beta), None),
+        DispatchPolicy::Thompson { seed } => ("thompson", None, Some(seed)),
+    };
+    let arms = PyDict::new(py);
+    for (index, arm) in [
+        ExactGemmArm::BoundedLimb,
+        ExactGemmArm::SparsePanel,
+        ExactGemmArm::OutputLatticeCrt,
+        ExactGemmArm::OutputLatticeLowByte,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = PyDict::new(py);
+        row.set_item("observations", stats.observations[index])?;
+        row.set_item("total_ns", stats.total_ns[index])?;
+        row.set_item("selects", stats.selects[index])?;
+        arms.set_item(arm_key(arm), row)?;
+    }
+    let dict = PyDict::new(py);
+    dict.set_item("policy", policy)?;
+    dict.set_item("beta", beta)?;
+    dict.set_item("seed", seed)?;
+    dict.set_item("arms", arms)?;
+    Ok(dict.unbind())
+}
+
+#[pyfunction]
+fn py_dispatcher_reset() {
+    global_dispatcher_reset();
+}
+
+#[pyfunction]
+#[pyo3(signature = (policy, beta = 0.25))]
+fn py_dispatcher_set_policy(policy: &str, beta: f64) -> PyResult<()> {
+    let parsed = match policy {
+        "analytical" | "analytical_only" => DispatchPolicy::AnalyticalOnly,
+        "bayesian_lcb" | "lcb" => DispatchPolicy::BayesianLcb { beta },
+        "thompson" => DispatchPolicy::Thompson { seed: 0x5A17_C0DE },
+        _ => {
+            return Err(PyValueError::new_err(
+                "policy must be analytical, bayesian_lcb, or thompson",
+            ));
+        }
+    };
+    global_dispatcher_set_policy(parsed);
+    Ok(())
 }
 
 fn parse_center_mode(mode: &str) -> PyResult<CenterMode> {
@@ -1610,6 +1702,10 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_gemm_dot2, m)?)?;
     m.add_function(wrap_pyfunction!(py_gemm_exact_residual, m)?)?;
     m.add_function(wrap_pyfunction!(py_exact_gemm, m)?)?;
+    m.add_function(wrap_pyfunction!(py_hardware_topology, m)?)?;
+    m.add_function(wrap_pyfunction!(py_dispatcher_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(py_dispatcher_reset, m)?)?;
+    m.add_function(wrap_pyfunction!(py_dispatcher_set_policy, m)?)?;
     m.add_function(wrap_pyfunction!(py_centered_crt_gemm_i64, m)?)?;
     m.add_function(wrap_pyfunction!(py_goal_cert_gp_posterior, m)?)?;
     m.add_function(wrap_pyfunction!(py_goal_cert_unfinished_queries, m)?)?;

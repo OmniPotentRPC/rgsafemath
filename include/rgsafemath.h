@@ -291,6 +291,22 @@ int32_t rgsafemath_safe_givens(
     double f, double g, double *out_c, double *out_s, double *out_r);
 size_t rgsafemath_mgs2_reorthogonalize(double *q, size_t m, size_t k);
 
+/* Hardware topology (libhwloc / sysfs / CPUID) and online Bayesian exact-GEMM dispatcher */
+typedef struct {
+    uint32_t source; /* 0 = compile_time, 1 = sysfs, 2 = hwloc */
+    uint32_t physical_cores;
+    uint32_t logical_cpus;
+    uint32_t numa_nodes;
+    uint64_t l1d_bytes;
+    uint64_t l2_bytes;
+    uint64_t l3_bytes;
+    uint32_t simd_flags; /* bit0=avx512f, bit1=avx512vnni, bit2=avx2, bit3=fma, bit4=neon */
+} rgsafemath_hardware_topology_t;
+
+int32_t rgsafemath_hardware_topology(rgsafemath_hardware_topology_t *out);
+void rgsafemath_dispatcher_reset(void);
+int32_t rgsafemath_dispatcher_set_policy(int32_t policy, double beta);
+
 #ifdef __cplusplus
 }
 #endif

@@ -110,3 +110,35 @@ def test_shapes_layout_and_errors():
             args[i][0][0] = invalid
             with pytest.raises(ValueError, match="finite"):
                 rg.gemm_exact_residual(*args)
+
+
+def test_hardware_topology_and_bayesian_dispatcher():
+    topo = rg.hardware_topology()
+    assert topo["source"] in {"hwloc", "sysfs", "compile_time"}
+    assert topo["physical_cores"] >= 1
+    assert topo["logical_cpus"] >= topo["physical_cores"]
+    assert topo["l1d_bytes"] >= 16384
+    assert topo["l2_bytes"] >= topo["l1d_bytes"]
+
+    rng = np.random.default_rng(20261218)
+    a = rng.integers(-30, 31, size=(12, 64)).astype(np.float64)
+    b = rng.integers(-30, 31, size=(64, 12)).astype(np.float64)
+    want = bits(exact_reference(-a, b, np.zeros((12, 12), dtype=np.float64)))
+
+    try:
+        for policy in ("analytical", "bayesian_lcb", "thompson"):
+            rg.dispatcher_reset()
+            rg.dispatcher_set_policy(policy, 0.25)
+            out = rg.exact_gemm(a, b, "auto")
+            np.testing.assert_array_equal(bits(out), want)
+            stats = rg.dispatcher_stats()
+            assert stats["policy"] == policy
+            assert sum(arm["selects"] for arm in stats["arms"].values()) >= 1
+            if policy != "analytical":
+                assert sum(arm["observations"] for arm in stats["arms"].values()) >= 1
+        with pytest.raises(ValueError):
+            rg.dispatcher_set_policy("invalid_policy")
+    finally:
+        rg.dispatcher_reset()
+        rg.dispatcher_set_policy("bayesian_lcb", 0.25)
+

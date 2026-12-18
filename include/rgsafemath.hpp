@@ -17,32 +17,41 @@
 #include <span>
 #endif
 
-// Disable implicit FP contraction in inline EFT helpers so -O3 -ffp-contract=fast
-// cannot destroy TwoSum / Veltkamp-Dekker rounding invariants.
-// GCC's optimize attribute takes the option name without a leading -f
-// ("fp-contract=off" becomes -ffp-contract=off). Clang rejects that attribute
-// (-Wunknown-attributes); the clang fp pragma covers those translation units.
-#if !defined(__GNUC__) || defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#endif
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-#if defined(__GNUC__) && !defined(__clang__)
-#define RGSAFEMATH_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
-#else
-#define RGSAFEMATH_NO_CONTRACT
-#endif
-
+// Prevent implicit FP contraction in inline EFT helpers without leaking a
+// file-scope pragma into consumer translation units and without attaching
+// GCC's optimize("fp-contract=off") attribute (which blocks inlining into -O3
+// callers). Clang scopes `#pragma clang fp contract(off)` to a compound
+// statement; GCC uses a zero-instruction register value barrier on intermediate
+// rounded values.
 namespace rgsafemath {
+
+namespace detail {
+inline double round_barrier(double x) noexcept {
+#if defined(__GNUC__) && !defined(__clang__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
+    __asm__("" : "+x"(x));
+    return x;
+#elif defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__)
+    __asm__("" : "+w"(x));
+    return x;
+#elif defined(__GNUC__) && !defined(__clang__)
+    volatile double v = x;
+    return v;
+#else
+    return x;
+#endif
+}
+} // namespace detail
 
 struct EftPair {
     double hi;
     double lo;
 };
 
-/// Inline header-only Knuth TwoSum (FP-contraction guarded).
-RGSAFEMATH_NO_CONTRACT inline EftPair two_sum_inline(double a, double b) noexcept {
+/// Inline header-only Knuth TwoSum (FP-contraction guarded, inlining-safe).
+inline EftPair two_sum_inline(double a, double b) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     const double s = a + b;
     const double v = s - a;
     const double e = (a - (s - v)) + (b - v);
@@ -50,8 +59,11 @@ RGSAFEMATH_NO_CONTRACT inline EftPair two_sum_inline(double a, double b) noexcep
 }
 
 /// Inline header-only FMA-backed TwoProd (requires hardware/libm std::fma).
-RGSAFEMATH_NO_CONTRACT inline EftPair two_prod_fma_inline(double a, double b) noexcept {
-    const double p = a * b;
+inline EftPair two_prod_fma_inline(double a, double b) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double p = detail::round_barrier(a * b);
     const double e = std::fma(a, b, -p);
     return {p, e};
 }
@@ -62,20 +74,29 @@ public:
     constexpr Sum2() noexcept : sum_(0.0), comp_(0.0) {}
     constexpr Sum2(double s, double c) noexcept : sum_(s), comp_(c) {}
 
-    RGSAFEMATH_NO_CONTRACT inline void add(double x) noexcept {
+    inline void add(double x) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
         const auto [s, e] = two_sum_inline(sum_, x);
         sum_ = s;
         comp_ += e;
     }
 
-    RGSAFEMATH_NO_CONTRACT inline void add_prod(double a, double b) noexcept {
+    inline void add_prod(double a, double b) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
         const auto [p, ep] = two_prod_fma_inline(a, b);
         const auto [s, es] = two_sum_inline(sum_, p);
         sum_ = s;
         comp_ += es + ep;
     }
 
-    RGSAFEMATH_NO_CONTRACT inline void merge(const Sum2 &other) noexcept {
+    inline void merge(const Sum2 &other) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
         const auto [s, e] = two_sum_inline(sum_, other.sum_);
         sum_ = s;
         comp_ += e + other.comp_;
@@ -1015,7 +1036,5 @@ inline std::vector<double> gemm_exact_residual(
 #endif
 
 } // namespace rgsafemath
-
-#undef RGSAFEMATH_NO_CONTRACT
 
 #endif // RGSAFEMATH_HPP

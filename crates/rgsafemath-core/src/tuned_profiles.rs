@@ -120,8 +120,27 @@ pub const fn default_cpu_profile() -> CpuTunedProfile {
     }
 }
 
+/// Profile from the runtime CPU probe.
+///
+/// With `std` this follows [`crate::hwtopo::HardwareTopology::detect`].
+/// Without `std` it is [`default_cpu_profile`].
+#[inline]
+#[must_use]
+pub fn runtime_cpu_profile() -> CpuTunedProfile {
+    #[cfg(feature = "std")]
+    {
+        crate::hwtopo::HardwareTopology::detect().runtime_cpu_profile()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        default_cpu_profile()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "std")]
+    use super::runtime_cpu_profile;
     use super::{
         A100_SM80_PROFILE, ARM_NEON_PROFILE, CpuTunedProfile, GpuTunedProfile, PORTABLE_PROFILE,
         RTX5070_SM120_PROFILE, X86_AVX2_PROFILE, ZEN5_AVX512_PROFILE, default_cpu_profile,
@@ -169,5 +188,12 @@ mod tests {
         } else {
             assert_eq!(profile, PORTABLE_PROFILE);
         }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn runtime_cpu_profile_matches_detected_isa() {
+        let detected = crate::hwtopo::HardwareTopology::detect().runtime_cpu_profile();
+        assert_eq!(runtime_cpu_profile(), detected);
     }
 }

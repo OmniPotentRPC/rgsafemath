@@ -39,7 +39,11 @@ from ._rgsafemath import (
     py_erfcx_certified_slice,
     py_exact_dot,
     py_exact_fma,
+    py_dispatcher_reset,
+    py_dispatcher_set_policy,
+    py_dispatcher_stats,
     py_exact_gemm,
+    py_hardware_topology,
     py_exact_sum,
     py_exact_sum_sign,
     py_exp_certified,
@@ -181,6 +185,33 @@ def _as_i64_2d(arr) -> np.ndarray:
     if src.size and (int(src.min()) < info.min or int(src.max()) > info.max):
         raise ValueError("centered_crt_gemm_i64 entries must fit in int64")
     return np.ascontiguousarray(src, dtype=np.int64)
+
+
+def hardware_topology() -> dict:
+    """Runtime CPU topology used by the exact GEMM dispatcher.
+
+    `source` is `hwloc`, `sysfs`, or `compile_time`. Cache sizes are bytes.
+    """
+    return dict(py_hardware_topology())
+
+
+def dispatcher_stats() -> dict:
+    """Observation counters for the process-wide exact GEMM bandit."""
+    return dict(py_dispatcher_stats())
+
+
+def dispatcher_reset() -> None:
+    """Restore the cold-start prior. The current policy is kept."""
+    py_dispatcher_reset()
+
+
+def dispatcher_set_policy(policy: str, beta: float = 0.25) -> None:
+    """Set the exact GEMM dispatch policy.
+
+    `policy` is `analytical`, `bayesian_lcb`, or `thompson`.
+    `beta` is the LCB exploration weight (default 0.25).
+    """
+    py_dispatcher_set_policy(policy, beta)
 
 
 def exact_gemm(a, b, backend: str = "auto") -> np.ndarray:
@@ -661,6 +692,9 @@ __all__ = [
     "dlpack_repro_dot",
     "dlpack_repro_sum",
     "dlpack_sum2",
+    "dispatcher_reset",
+    "dispatcher_set_policy",
+    "dispatcher_stats",
     "dot2",
     "dot2_dekker",
     "dot_bf16",
@@ -692,6 +726,7 @@ __all__ = [
     "gram_upper_ozaki_ii",
     "gram_upper_u64",
     "half_minus_atan_over_pi",
+    "hardware_topology",
     "kahan_triangle_area",
     "lambert_w0_certified",
     "lambert_wm1_certified",

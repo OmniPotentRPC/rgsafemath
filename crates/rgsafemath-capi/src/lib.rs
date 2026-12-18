@@ -9,15 +9,16 @@ mod ordered;
 
 use core::slice;
 use rgsafemath_core::{
-    CenterMode, ExactGemmSelect, OzakiMode, ReproAcc, Sum2, atan_certified, bf16_to_f64,
-    centered_crt_gemm_i64, cospi_certified, csr_dot2_residual, dot_bf16_certified,
-    dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_seq, erf_certified, erfc_certified,
-    erfcx_certified, exact_fma_ro, exact_gemm_dispatch, exp_certified, expm1_certified, f16_to_f64,
-    f64_to_bf16, f64_to_f16, fast_two_sum, gemm_bf16_certified, gemm_dot2, gemm_exact_residual,
-    gemm_f16_certified, gemv_dot2, goal_cert_gp_posterior, goal_cert_pcg_refine,
-    gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi,
-    lambert_w0_certified, lambert_wm1_certified, ln_certified, ln1p_certified,
-    log_add_exp_certified, log_sum_exp_certified, one_minus_sum,
+    CenterMode, DispatchPolicy, ExactGemmSelect, HardwareTopology, OzakiMode, ReproAcc, Sum2,
+    TopologySource, atan_certified, bf16_to_f64, centered_crt_gemm_i64, cospi_certified,
+    csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_seq,
+    erf_certified, erfc_certified, erfcx_certified, exact_fma_ro, exact_gemm_dispatch,
+    exp_certified, expm1_certified, f16_to_f64, f64_to_bf16, f64_to_f16, fast_two_sum,
+    gemm_bf16_certified, gemm_dot2, gemm_exact_residual, gemm_f16_certified, gemv_dot2,
+    global_dispatcher_reset, global_dispatcher_set_policy, goal_cert_gp_posterior,
+    goal_cert_pcg_refine, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
+    half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified, ln_certified,
+    ln1p_certified, log_add_exp_certified, log_sum_exp_certified, one_minus_sum,
     output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
     output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, phi1_certified, phi2_certified,
     repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, sum_bf16_certified,
@@ -464,6 +465,92 @@ pub unsafe extern "C" fn rgsafemath_exact_gemm(
         Err(rgsafemath_core::DenseResidualError::Shape) => RGSAFEMATH_ERR_SHAPE,
         Err(rgsafemath_core::DenseResidualError::NonFinite) => RGSAFEMATH_ERR_INVALID_ARG,
     }
+}
+
+/// C ABI snapshot of detected CPU topology (`libhwloc` / sysfs / CPUID).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RgsafemathHardwareTopology {
+    /// 0 = compile_time, 1 = sysfs, 2 = hwloc.
+    pub source: u32,
+    pub physical_cores: u32,
+    pub logical_cpus: u32,
+    pub numa_nodes: u32,
+    pub l1d_bytes: u64,
+    pub l2_bytes: u64,
+    pub l3_bytes: u64,
+    /// Bitmask: bit0=avx512f, bit1=avx512vnni, bit2=avx2, bit3=fma, bit4=neon.
+    pub simd_flags: u32,
+}
+
+/// Query runtime hardware topology (`libhwloc` with sysfs/CPUID fallback).
+///
+/// # Safety
+/// `out` must be a non-null, aligned writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_hardware_topology(out: *mut RgsafemathHardwareTopology) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let topo = HardwareTopology::detect();
+    let source = match topo.source {
+        TopologySource::CompileTime => 0,
+        TopologySource::Sysfs => 1,
+        TopologySource::Hwloc => 2,
+    };
+    let mut simd_flags = 0u32;
+    if topo.has_avx512f {
+        simd_flags |= 1 << 0;
+    }
+    if topo.has_avx512vnni {
+        simd_flags |= 1 << 1;
+    }
+    if topo.has_avx2 {
+        simd_flags |= 1 << 2;
+    }
+    if topo.has_fma {
+        simd_flags |= 1 << 3;
+    }
+    if topo.has_neon {
+        simd_flags |= 1 << 4;
+    }
+    unsafe {
+        *out = RgsafemathHardwareTopology {
+            source,
+            physical_cores: topo.physical_cores as u32,
+            logical_cpus: topo.logical_cpus as u32,
+            numa_nodes: topo.numa_nodes as u32,
+            l1d_bytes: topo.l1d_bytes as u64,
+            l2_bytes: topo.l2_bytes as u64,
+            l3_bytes: topo.l3_bytes as u64,
+            simd_flags,
+        };
+    }
+    RGSAFEMATH_OK
+}
+
+/// Reset the process-wide online Bayesian exact-GEMM dispatcher to hardware priors.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_dispatcher_reset() {
+    global_dispatcher_reset();
+}
+
+/// Configure the exact-GEMM dispatch policy: `0=analytical`, `1=bayesian_lcb`, `2=thompson`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_dispatcher_set_policy(policy: i32, beta: f64) -> i32 {
+    let parsed = match policy {
+        0 => DispatchPolicy::AnalyticalOnly,
+        1 => {
+            if !beta.is_finite() || beta < 0.0 {
+                return RGSAFEMATH_ERR_INVALID_ARG;
+            }
+            DispatchPolicy::BayesianLcb { beta }
+        }
+        2 => DispatchPolicy::Thompson { seed: 0x5A17_C0DE },
+        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    };
+    global_dispatcher_set_policy(parsed);
+    RGSAFEMATH_OK
 }
 
 /// # Safety

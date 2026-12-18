@@ -17,11 +17,13 @@ extern crate alloc;
 
 pub mod centered_crt;
 pub mod cert;
+pub mod dispatch;
 pub mod eft;
 pub mod elem;
 pub mod exact;
 pub mod goal_cert;
 pub mod half;
+pub mod hwtopo;
 pub mod ordered;
 pub mod ozaki;
 pub mod repro;
@@ -41,6 +43,14 @@ pub use centered_crt::{
     plan_output_lattice, plan_output_lattice_with, residue_gemm_mod_u8,
 };
 pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
+pub use dispatch::{
+    BayesianDispatcher, DispatchPolicy, DispatcherStats, ExactGemmArm, context_features,
+};
+#[cfg(feature = "std")]
+pub use dispatch::{
+    global_dispatcher_observe, global_dispatcher_reset, global_dispatcher_select,
+    global_dispatcher_set_policy, global_dispatcher_stats,
+};
 pub use eft::{
     Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro,
     fast_two_sum, gemm_dot2, gemv_dot2, sum_k, sum_plain, sum2, sum2_seq, two_prod, two_prod_fma,
@@ -62,6 +72,7 @@ pub use half::{
     gemm_bf16_certified, gemm_f16_certified, repro_sum_bf16, repro_sum_f16, sum_bf16_certified,
     sum_f16_certified,
 };
+pub use hwtopo::{HardwareTopology, TopologySource};
 pub use ordered::{OrderedError, OrderedF64, OrderedOp};
 pub use ozaki::{
     F64_EXACT_INTEGER_MAX, MAX_CRT_CHUNK, OZAKI_II_INT8_MODULI, OzakiError, OzakiGemm, OzakiMode,
@@ -87,6 +98,7 @@ pub use special::{
 pub use tuned_profiles::{
     A100_SM80_PROFILE, ARM_NEON_PROFILE, CpuTunedProfile, GpuTunedProfile, PORTABLE_PROFILE,
     RTX5070_SM120_PROFILE, X86_AVX2_PROFILE, ZEN5_AVX512_PROFILE, default_cpu_profile,
+    runtime_cpu_profile,
 };
 
 #[cfg(feature = "ndarray")]

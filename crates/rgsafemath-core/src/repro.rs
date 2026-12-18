@@ -20,7 +20,7 @@
 //! `#[repr(C)]` signed radix-\(2^{32}\) superaccumulator of 67 `i64` limbs
 //! (\(67 \times 32 = 2144 > 2098\) bits):
 //! \[
-//!   V = \sum_{k=0}^{66} \mathrm{bins}[k] \cdot 2^{32k - 1074}.
+//!   V = \sum_{k=0}^{66} \mathrm{bins}\[k\] \cdot 2^{32k - 1074}.
 //! \]
 //! Each `i64` limb holds a signed 32-bit digit plus 31 bits of lazy carry
 //! headroom, absorbing millions of additions before a carry pass is required.
@@ -94,7 +94,7 @@ fn prod_split_is_exact(a: f64, b: f64) -> bool {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ReproAcc {
-    /// Signed radix-\(2^{32}\) limbs representing \(\sum_k \mathrm{bins}[k] \cdot 2^{32k - 1074}\).
+    /// Signed radix-\(2^{32}\) limbs representing \(\sum_k \mathrm{bins}\[k\] \cdot 2^{32k - 1074}\).
     pub bins: [i64; REPRO_LIMBS],
     /// Pending unnormalized additions since the last carry pass.
     pub pending: u32,

@@ -2,7 +2,7 @@
 
 All notable changes to `rgsafemath` will be documented in this file.
 
-## [0.7.0] - 2026-12-17
+## [0.7.0] - 2026-12-18
 
 ### Added
 - **Native exact GEMM, centered CRT, and commutative MPI output-lattice reduction:**
@@ -28,7 +28,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 ### Changed
 - **Full-exponent `repro_dot` fallback and single-pass mixed-exponent `ReproAcc`:**
   - Ordinary finite products stay on `two_prod` plus `ReproAcc`. Products that underflow or overflow the binary64 product, including cancelling overflow, use a lazy exact base-`2^-2148` accumulator, then one nearest-even rounding. Any NaN is the canonical quiet NaN `0x7ff8000000000000`.
-  - With `std`, `ReproAcc::add_slice` on 4096 or more values is one 4096-bucket mixed-exponent pass. On Ryzen 9 9950X (`benchmarks/results/xsum_parity_9950x.json`, `N = 1000000`, one thread, best of 15) it is bit-exact with Radford Neal's `xsum_large` at 0.413-0.843 ms versus 0.413-0.839 ms, and 1.34x-3.22x faster than `xsum_small`. That receipt is marked `git_dirty`.
+  - With `std`, `ReproAcc::add_slice` runs an adaptive AVX-512F 2-limb signed-mantissa fast path for same-limb streams and automatically hands mixed-exponent streams (`>= 2048` remaining elements after 4 mixed vectors) to the 4096-bucket `xsum_large`-parity pass. On Ryzen 9 9950X (`benchmarks/results/xsum_parity_9950x.json`, `N = 1000000`, one thread, best of 15, Snakemake Slurm job 49952) it is bit-exact with Radford Neal's `xsum_large` at 0.112-0.492 ms versus 0.436-0.906 ms (`8.07x` faster on `uniform_0_1`, `5.36x` faster on `narrow_signed`, and `1.01x` faster on wide mixed/adversarial streams) and `3.05x-10.81x` faster than `xsum_small`.
+- **Reproducible Snakemake + Slurm HPC verification workflow (`workflow/Snakefile`, `profiles/{terra,snellius,elja}/config.yaml`):**
+  - Added a Snakemake + `snakemake-executor-plugin-slurm` workflow and Pixi `hpc` environment covering workspace lint/tests, Meson/C/C++ ASan+UBSan ABI verification, paired ABBA `repro_sum` regression gates against `v0.6.0` (`1.51x-3.70x` speedup across all 12 cases), and `xsum` parity benchmarks.
 - **Tight 1-ULP finite binary64 `Interval` arithmetic:**
   - Finite `+`, `-`, `*`, `div_scalar`, and `square` each move an endpoint by at most 1 ULP, outward, on AVX-512F embedded rounding, on the portable residual, and on `no_std`.
   - `benchmarks/results/interval_tight_9950x.json` records 82064 passing exact rational oracle cases on a Ryzen 9 9950X across 5 builds: AVX-512F embedded rounding, portable and `no_std` Dekker residuals, and portable and `no_std` FMA intrinsics.

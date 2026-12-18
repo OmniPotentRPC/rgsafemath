@@ -86,10 +86,11 @@ reductions and zero-heap ``Eigen<dd64>`` / ``Eigen<Interval>`` custom scalars.
 Ordinary products use one ``two_prod`` and then ``ReproAcc``.
 Products that underflow or overflow that product use a lazy exact base-2^-2148
 accumulator before the same single rounding.
-With ``std``, slices of length at least 4096 take one 4096-bucket mixed-exponent
-pass aimed at parity with Neal's ``xsum_large``.
-The dirty-tree receipt ``benchmarks/results/xsum_parity_9950x.json`` records
-bit-identical parity with ``xsum_large`` on a Ryzen 9 9950X.
+On AVX-512F hosts,
+``ReproAcc::add_slice`` runs an adaptive 2-limb signed-mantissa vector pass for same-limb streams and hands off mixed-exponent streams (``std``, >= 2048 remaining values) to a 4096-bucket pass aimed at parity with Neal's ``xsum_large``.
+The Snakemake Slurm receipt ``benchmarks/results/xsum_parity_9950x.json`` records
+bit-identical parity with ``xsum_large`` on a Ryzen 9 9950X (0.112 ms to 0.492 ms
+versus 0.436 ms to 0.906 ms).
 Opt-in ``OrderedF64`` keeps logical-order tree state in the RGO1 wire.
 It is not the default reduction, and it is not ``repro_sum``.
 

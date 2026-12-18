@@ -1,0 +1,14 @@
+# Snakemake Slurm profile for rg.terra (Ryzen 9 9950X, 22 GiB Slurm pool).
+# Usage: pixi run -e hpc snakemake --profile profiles/terra verify
+executor: slurm
+jobs: 4
+printshellcmds: true
+rerun-incomplete: true
+latency-wait: 30
+slurm-no-account: true
+slurm-status-command: squeue
+slurm-init-seconds-before-status-checks: 5
+default-resources:
+  slurm_partition: cpu
+  mem_mb: 3072
+  runtime: 20

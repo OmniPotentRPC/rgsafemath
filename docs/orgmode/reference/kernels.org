@@ -126,13 +126,14 @@ is not wrapped there.
   Ordinary products use =two_prod= plus =ReproAcc=.
   Underflow and overflow cancellation use a lazy exact base-2^-2148 accumulator,
   then the same single rounding and the same canonical NaN.
-  With =std=, slices of length at least 4096 use one 4096-bucket mixed-exponent
-  pass aimed at Neal =xsum_large= parity.
-  The 2026-12-17 receipt =benchmarks/results/xsum_parity_9950x.json= (Ryzen 9
-  9950X, =N = 1000000=, one thread, best of 15) is bit-identical to =xsum_large=
-  on its five streams.
-  Times span 0.413 ms to 0.843 ms, against 0.413 ms to 0.839 ms.
-  That file is marked =git_dirty=, so it is not a clean-tree release number.
+  On AVX-512F hosts,
+  =ReproAcc::add_slice= runs an adaptive 2-limb signed-mantissa vector pass for same-limb streams and hands off mixed-exponent streams (=std=, >= 2048 remaining values) to a 4096-bucket =xsum_large=-parity
+  pass.
+  The 2026-12-18 Snakemake Slurm receipt
+  =benchmarks/results/xsum_parity_9950x.json= (Ryzen 9 9950X, =N = 1000000=, one
+  thread, best of 15, job 49952) is bit-identical to =xsum_large= on all five
+  streams.
+  Times span 0.112 ms to 0.492 ms, against 0.436 ms to 0.906 ms.
 - =rgsafemath_core::half=: IEEE-754 =f16= (=binary16=) and =bf16= (=bfloat16=) conversions and compensated/reproducible reductions (=sum_f16_certified=, =sum_bf16_certified=, =repro_sum_f16=, =repro_sum_bf16=, =dot_f16_certified=, =dot_bf16_certified=, =gemm_f16_certified=, =gemm_bf16_certified=).
 - =rgsafemath_core::siam=: Kahan & SIAM numerical safety primitives (=solve_quadratic_real=, =kahan_triangle_area=, =angle_rad=,
   =acute_angle_rad=, =subspace_angles_rad=, =WelfordState=,

@@ -1,0 +1,240 @@
+# Snakemake HPC verification and benchmark workflow for rgsafemath.
+#
+# Run on a Slurm cluster with the matching profile:
+#   pixi run -e hpc snakemake --profile profiles/terra verify
+#   pixi run -e hpc snakemake --profile profiles/snellius verify
+#   pixi run -e hpc snakemake --profile profiles/elja verify
+#
+# Or run only the paired v0.6.0 vs HEAD reproducible-summation proof:
+#   pixi run -e hpc snakemake --profile profiles/terra repro_proof
+
+import glob
+import os
+
+OUT = config.get("out_dir", "build/snakemake")
+BASE_REF = config.get("base_ref", "v0.6.0")
+XSUM_DIR = config.get("xsum_dir", "/tmp/xsum")
+CARGO_TARGET = os.path.abspath(config.get("cargo_target_dir", "target"))
+RUST_SRCS = (
+    sorted(glob.glob("crates/*/src/**/*.rs", recursive=True))
+    + sorted(glob.glob("crates/*/tests/**/*.rs", recursive=True))
+    + ["Cargo.toml", "Cargo.lock", "include/rgsafemath.h", "include/rgsafemath.hpp"]
+)
+
+rule verify:
+    input:
+        f"{OUT}/rust_lint.ok",
+        f"{OUT}/rust_tests.ok",
+        f"{OUT}/meson_tests.ok",
+        f"{OUT}/ci_hygiene.ok",
+        f"{OUT}/repro_ab.json",
+
+rule ci_hygiene:
+    input:
+        f"{OUT}/head/librgsafemath.a",
+        RUST_SRCS,
+    output:
+        f"{OUT}/ci_hygiene.ok",
+    threads: 4
+    resources:
+        mem_mb=2048,
+        runtime=20,
+    shell:
+        """
+        set -euo pipefail
+        mkdir -p {OUT}
+        export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+        export CARGO_TARGET_DIR="{CARGO_TARGET}"
+        cargo fmt --manifest-path crates/rgsafemath-python/Cargo.toml -- --check
+        PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo clippy --manifest-path crates/rgsafemath-python/Cargo.toml --lib -- -D warnings
+        cargo package --locked --allow-dirty -p rgsafemath-core
+        cargo package --locked --allow-dirty --no-verify -p rgsafemath-capi
+        cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
+            tests/c_abi_test.c {OUT}/head/librgsafemath.a -lm -ldl -lpthread -o {OUT}/bin/c_abi_test_asan
+        {OUT}/bin/c_abi_test_asan
+        c++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -fsanitize=address,undefined -Iinclude \
+            tests/cpp_api_test.cpp {OUT}/head/librgsafemath.a -lm -ldl -lpthread -o {OUT}/bin/cpp_api_test_asan
+        {OUT}/bin/cpp_api_test_asan
+        touch {output}
+        """
+
+rule repro_proof:
+    input:
+        f"{OUT}/repro_ab.json",
+
+rule xsum_parity:
+    input:
+        f"{OUT}/xsum_parity.json",
+
+rule rust_lint:
+    input:
+        RUST_SRCS,
+    output:
+        f"{OUT}/rust_lint.ok",
+    threads: 4
+    resources:
+        mem_mb=2048,
+        runtime=15,
+    shell:
+        """
+        set -euo pipefail
+        mkdir -p {OUT}
+        export PATH="$HOME/.cargo/bin:$PATH"
+        export CARGO_TARGET_DIR="{CARGO_TARGET}"
+        cargo fmt --all -- --check
+        cargo clippy --workspace --all-targets -- -D warnings
+        touch {output}
+        """
+
+rule rust_tests:
+    input:
+        RUST_SRCS,
+    output:
+        f"{OUT}/rust_tests.ok",
+    threads: 4
+    resources:
+        mem_mb=2048,
+        runtime=20,
+    shell:
+        """
+        set -euo pipefail
+        mkdir -p {OUT}
+        export PATH="$HOME/.cargo/bin:$PATH"
+        export CARGO_TARGET_DIR="{CARGO_TARGET}"
+        cargo test --workspace --locked
+        cargo test -p rgsafemath-core --no-default-features --locked
+        cargo test -p rgsafemath-core --all-features --locked
+        cargo test --doc --workspace --locked
+        touch {output}
+        """
+
+rule build_release_head:
+    input:
+        RUST_SRCS,
+    output:
+        f"{OUT}/head/librgsafemath.a",
+    threads: 4
+    resources:
+        mem_mb=2048,
+        runtime=20,
+    shell:
+        """
+        set -euo pipefail
+        mkdir -p {OUT}/head
+        export PATH="$HOME/.cargo/bin:$PATH"
+        export CARGO_TARGET_DIR="{CARGO_TARGET}"
+        cargo build --release -p rgsafemath-capi --locked
+        cp "{CARGO_TARGET}/release/librgsafemath.a" {output}
+        """
+
+rule build_release_base:
+    output:
+        f"{OUT}/base/librgsafemath.a",
+    threads: 4
+    resources:
+        mem_mb=2048,
+        runtime=20,
+    shell:
+        """
+        set -euo pipefail
+        mkdir -p {OUT}/base
+        export PATH="$HOME/.cargo/bin:$PATH"
+        WT="{OUT}/base/worktree"
+        if [ -d "$WT" ]; then
+            git worktree remove --force "$WT" || rm -rf "$WT"
+        fi
+        git worktree add --detach "$WT" {BASE_REF}
+        trap 'git worktree remove --force "$WT" 2>/dev/null || true' EXIT
+        (
+            cd "$WT"
+            CARGO_TARGET_DIR="$PWD/target" cargo build --release -p rgsafemath-capi --locked
+        )
+        cp "$WT/target/release/librgsafemath.a" {output}
+        """
+
+rule meson_tests:
+    input:
+        f"{OUT}/head/librgsafemath.a",
+    output:
+        f"{OUT}/meson_tests.ok",
+    threads: 4
+    resources:
+        mem_mb=2048,
+        runtime=20,
+    shell:
+        """
+        set -euo pipefail
+        mkdir -p {OUT}
+        export PATH="$HOME/.cargo/bin:$PATH"
+        BDIR="{OUT}/meson-build"
+        rm -rf "$BDIR"
+        meson setup "$BDIR" --buildtype=release -Dwith_mpi=disabled
+        meson compile -C "$BDIR"
+        meson test -C "$BDIR" --print-errorlogs
+        touch {output}
+        """
+
+rule build_repro_ab_bins:
+    input:
+        head_lib=f"{OUT}/head/librgsafemath.a",
+        base_lib=f"{OUT}/base/librgsafemath.a",
+        src="benchmarks/bench_repro_ab.c",
+    output:
+        head_bin=f"{OUT}/bin/bench_repro_head",
+        base_bin=f"{OUT}/bin/bench_repro_base",
+    threads: 2
+    resources:
+        mem_mb=2048,
+        runtime=10,
+    shell:
+        """
+        set -euo pipefail
+        mkdir -p {OUT}/bin
+        cc -O3 -ffp-contract=off -std=gnu11 -Iinclude {input.src} {input.head_lib} -lm -lpthread -ldl -o {output.head_bin}
+        cc -O3 -ffp-contract=off -std=gnu11 -Iinclude {input.src} {input.base_lib} -lm -lpthread -ldl -o {output.base_bin}
+        """
+
+rule run_repro_ab:
+    input:
+        head_bin=f"{OUT}/bin/bench_repro_head",
+        base_bin=f"{OUT}/bin/bench_repro_base",
+        driver="benchmarks/run_repro_ab.py",
+    output:
+        f"{OUT}/repro_ab.json",
+    threads: 1
+    resources:
+        mem_mb=2048,
+        runtime=15,
+    shell:
+        """
+        set -euo pipefail
+        python3 {input.driver} \
+            --base-bin {input.base_bin} \
+            --head-bin {input.head_bin} \
+            --base-ref {BASE_REF} \
+            --out {output}
+        """
+
+rule run_xsum_parity:
+    input:
+        head_lib=f"{OUT}/head/librgsafemath.a",
+        src="benchmarks/bench_repro_vs_xsum.c",
+    output:
+        f"{OUT}/xsum_parity.json",
+    threads: 1
+    resources:
+        mem_mb=2048,
+        runtime=15,
+    shell:
+        """
+        set -euo pipefail
+        mkdir -p {OUT}/bin
+        XDIR="{XSUM_DIR}"
+        if [ ! -f "$XDIR/xsum.c" ]; then
+            git clone --depth 1 https://gitlab.com/radfordneal/xsum.git "$XDIR"
+        fi
+        cc -O3 -march=native -ffp-contract=off -std=gnu11 -Iinclude -I"$XDIR" \
+            {input.src} "$XDIR/xsum.c" {input.head_lib} -lm -lpthread -ldl -o {OUT}/bin/bench_repro_vs_xsum
+        {OUT}/bin/bench_repro_vs_xsum > {output}
+        cat {output}
+        """

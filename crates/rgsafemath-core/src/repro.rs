@@ -339,30 +339,32 @@ impl ReproAcc {
 
     /// Accumulate an entire slice of `f64` values exactly.
     ///
-    /// For large slices (`len >= 4096` with `std`), uses a single-pass
-    /// 4096-bucket exponent-indexed accumulator (2047 additions per `(sign, exp)`
-    /// bucket before folding into `ReproAcc::bins`) that matches or beats
-    /// Radford Neal's `xsum_large` across uniform, narrow, and wide-exponent
-    /// streams. Shorter slices use runtime-dispatched AVX-512F or 4-way
-    /// unrolled 2-limb overlapping accumulation. Produces the exact same
-    /// mathematical superaccumulator state bit-for-bit on every ISA.
+    /// On `x86_64` with `std` and AVX-512F, enters a 2-limb signed-mantissa
+    /// same-limb vector loop (12 instructions per 8 `f64` values, zero memory
+    /// scatter) that automatically hands off mixed-exponent streams (`len >=
+    /// 2048`) to a single-pass 4096-bucket exponent-indexed accumulator
+    /// matching or beating Radford Neal's `xsum_large`. Non-AVX-512 `std`
+    /// targets dispatch large slices (`len >= 4096`) directly to the bucket
+    /// accumulator and shorter slices to 4-way unrolled 2-limb overlapping
+    /// accumulation. Produces the exact same mathematical superaccumulator
+    /// state bit-for-bit on every ISA.
     #[inline]
     pub fn add_slice(&mut self, xs: &[f64]) {
         if xs.is_empty() {
             return;
-        }
-        #[cfg(feature = "std")]
-        {
-            if xs.len() >= 4096 {
-                self.add_slice_large_buckets(xs);
-                return;
-            }
         }
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
             if std::is_x86_feature_detected!("avx512f") && xs.len() >= 16 {
                 // Safety: runtime check confirmed AVX-512F.
                 unsafe { self.add_slice_avx512(xs) };
+                return;
+            }
+        }
+        #[cfg(feature = "std")]
+        {
+            if xs.len() >= 4096 {
+                self.add_slice_large_buckets(xs);
                 return;
             }
         }
@@ -530,196 +532,236 @@ impl ReproAcc {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     #[target_feature(enable = "avx512f")]
     #[allow(unsafe_op_in_unsafe_fn)]
+    #[inline]
+    unsafe fn flush_avx512_limb(
+        &mut self,
+        limb: usize,
+        acc_lo: core::arch::x86_64::__m512i,
+        acc_hi: core::arch::x86_64::__m512i,
+    ) {
+        use core::arch::x86_64::*;
+        let l_sum = _mm512_reduce_add_epi64(acc_lo);
+        let h_sum = _mm512_reduce_add_epi64(acc_hi);
+        let h_tot = h_sum + (l_sum >> 32);
+        *self.bins.get_unchecked_mut(limb) += l_sum & 0xffff_ffff;
+        *self.bins.get_unchecked_mut(limb + 1) += h_tot & 0xffff_ffff;
+        *self.bins.get_unchecked_mut(limb + 2) += h_tot >> 32;
+        self.pending = self.pending.wrapping_add(1);
+        if self.pending >= NORMALIZE_INTERVAL {
+            self.normalize();
+        }
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx512f")]
+    #[allow(unsafe_op_in_unsafe_fn)]
     unsafe fn add_slice_avx512(&mut self, xs: &[f64]) {
         use core::arch::x86_64::*;
 
-        const CHUNK: usize = (NORMALIZE_INTERVAL as usize) >> 1;
+        // 192 vectors * 8 lanes = 1536 elements -> max |reduce_add(acc_hi)|
+        // <= 1536 * 2^52 = 0.75 * 2^63 < i64::MAX, zero horizontal overflow.
+        const AVX512_FLUSH_VECS: usize = 192;
+        const LARGE_HANDOFF_MIN: usize = 2048;
+
         let v_0x7ff = _mm512_set1_epi64(0x7ff);
         let v_one = _mm512_set1_epi64(1);
         let v_2046 = _mm512_set1_epi64(2046);
-        let v_31 = _mm512_set1_epi64(31);
         let v_32 = _mm512_set1_epi64(32);
         let v_frac_mask = _mm512_set1_epi64(0x000f_ffff_ffff_ffff_u64 as i64);
         let v_implicit = _mm512_set1_epi64((1u64 << 52) as i64);
         let v_mask32 = _mm512_set1_epi64(0xffff_ffff_u64 as i64);
 
-        for chunk in xs.chunks(CHUNK) {
-            if self.pending >= (NORMALIZE_INTERVAL >> 1) {
-                self.normalize();
-            }
-            let ptr = chunk.as_ptr();
-            let len = chunk.len();
-            let mut i = 0usize;
-            let mut saw_normal = false;
+        let ptr = xs.as_ptr();
+        let len = xs.len();
+        let mut i = 0usize;
+        let mut saw_normal = false;
 
-            // Same-limb vector accumulator: avoids all memory scatter and
-            // horizontal reductions whenever 8 consecutive elements land in
-            // the same radix-2^32 bucket (typical across scientific arrays).
-            let mut cur_limb = usize::MAX;
-            let mut acc_lo = _mm512_setzero_si512();
-            let mut acc_mid = _mm512_setzero_si512();
-            let mut acc_hi = _mm512_setzero_si512();
-            let mut overlap_dirty = false;
-            let mut overlap_count = 0usize;
-            let mut mixed_streak = 0u32;
-            let mut needs_norm = self.pending > 0;
+        // Same-limb 2-limb vector accumulator (`acc_lo` in [0, 2^32), `acc_hi`
+        // signed in [-2^52, 2^52)). Keeps every same-limb stream in pure ZMM
+        // registers with zero memory scatter and splits into 3 radix-2^32 bins
+        // once every 1536 elements.
+        let mut cur_limb = usize::MAX;
+        let mut v_base_p1 = _mm512_setzero_si512();
+        let mut v_span = _mm512_setzero_si512();
+        let mut acc_lo = _mm512_setzero_si512();
+        let mut acc_hi = _mm512_setzero_si512();
+        let mut acc_vecs = 0usize;
+        let mut overlap_dirty = false;
+        let mut overlap_count = 0usize;
+        let mut mixed_hits = 0u32;
+        let mut needs_norm = self.pending > 0;
 
-            while i + 8 <= len {
-                // If mixed exponents persist across 4 consecutive vectors, run a
-                // full 4-way unrolled 2-limb overlapping block directly without
-                // re-entering AVX-512 load+compare on every 8 elements.
-                if mixed_streak >= 4 {
-                    if cur_limb != usize::MAX {
-                        *self.bins.get_unchecked_mut(cur_limb) += _mm512_reduce_add_epi64(acc_lo);
-                        *self.bins.get_unchecked_mut(cur_limb + 1) +=
-                            _mm512_reduce_add_epi64(acc_mid);
-                        *self.bins.get_unchecked_mut(cur_limb + 2) +=
-                            _mm512_reduce_add_epi64(acc_hi);
-                        cur_limb = usize::MAX;
-                        needs_norm = true;
+        while i + 8 <= len {
+            // Tight inner same-limb hot loop: a single unsigned range test on
+            // `vexp - (cur_limb * 32 + 1) < span` simultaneously verifies that
+            // all 8 lanes are finite normals AND belong to `cur_limb`, while
+            // yielding `vshift` in [0, 31] directly.
+            if cur_limb != usize::MAX {
+                while i + 8 <= len {
+                    if acc_vecs == AVX512_FLUSH_VECS {
+                        self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
+                        acc_lo = _mm512_setzero_si512();
+                        acc_hi = _mm512_setzero_si512();
+                        acc_vecs = 0;
+                        needs_norm = self.pending > 0;
                     }
-                    if needs_norm || overlap_dirty {
-                        self.normalize();
-                        needs_norm = false;
+                    let vbits = _mm512_loadu_si512(ptr.add(i) as *const _);
+                    let vexp = _mm512_and_si512(_mm512_srli_epi64::<52>(vbits), v_0x7ff);
+                    let vshift = _mm512_sub_epi64(vexp, v_base_p1);
+                    if _mm512_cmplt_epu64_mask(vshift, v_span) != 0xff {
+                        break;
                     }
-                    overlap_dirty = false;
-                    overlap_count = 0;
-                    let take = (len - i).min(OVERLAP_CHUNK);
-                    self.add_overlap_block(&chunk[i..i + take]);
-                    self.normalize();
-                    i += take;
-                    mixed_streak = 3;
-                    continue;
-                }
-
-                let vbits = _mm512_loadu_si512(ptr.add(i) as *const _);
-                let vexp = _mm512_and_si512(_mm512_srli_epi64::<52>(vbits), v_0x7ff);
-                let vexp_m1 = _mm512_sub_epi64(vexp, v_one);
-                let mask_norm = _mm512_cmplt_epu64_mask(vexp_m1, v_2046);
-
-                if mask_norm != 0xff {
-                    if cur_limb != usize::MAX {
-                        *self.bins.get_unchecked_mut(cur_limb) += _mm512_reduce_add_epi64(acc_lo);
-                        *self.bins.get_unchecked_mut(cur_limb + 1) +=
-                            _mm512_reduce_add_epi64(acc_mid);
-                        *self.bins.get_unchecked_mut(cur_limb + 2) +=
-                            _mm512_reduce_add_epi64(acc_hi);
-                        cur_limb = usize::MAX;
-                    }
-                    if overlap_dirty {
-                        self.normalize();
-                        overlap_dirty = false;
-                        overlap_count = 0;
-                    }
-                    for k in 0..8 {
-                        self.add(*ptr.add(i + k));
-                    }
-                    needs_norm = self.pending > 0;
-                    mixed_streak = 0;
-                    i += 8;
-                    continue;
-                }
-
-                let vlimb = _mm512_srli_epi64::<5>(vexp_m1);
-                let vlimb0 = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vlimb));
-                if _mm512_cmpeq_epi64_mask(vlimb, vlimb0) == 0xff {
-                    if overlap_dirty {
-                        self.normalize();
-                        needs_norm = false;
-                        overlap_dirty = false;
-                        overlap_count = 0;
-                    }
-                    mixed_streak = 0;
-                    saw_normal = true;
-                    let vshift = _mm512_and_si512(vexp_m1, v_31);
                     let vrshift = _mm512_sub_epi64(v_32, vshift);
                     let vmant = _mm512_or_si512(_mm512_and_si512(vbits, v_frac_mask), v_implicit);
-                    let vlo = _mm512_and_si512(_mm512_sllv_epi64(vmant, vshift), v_mask32);
-                    let vupper = _mm512_srlv_epi64(vmant, vrshift);
-                    let vmid = _mm512_and_si512(vupper, v_mask32);
-                    let vhi = _mm512_srli_epi64::<32>(vupper);
-
                     let vsign = _mm512_srai_epi64::<63>(vbits);
-                    let vslo = _mm512_sub_epi64(_mm512_xor_si512(vlo, vsign), vsign);
-                    let vsmid = _mm512_sub_epi64(_mm512_xor_si512(vmid, vsign), vsign);
-                    let vshi = _mm512_sub_epi64(_mm512_xor_si512(vhi, vsign), vsign);
+                    let vsmant = _mm512_sub_epi64(_mm512_xor_si512(vmant, vsign), vsign);
+                    let vlo = _mm512_and_si512(_mm512_sllv_epi64(vsmant, vshift), v_mask32);
+                    let vhi = _mm512_srav_epi64(vsmant, vrshift);
+                    acc_lo = _mm512_add_epi64(acc_lo, vlo);
+                    acc_hi = _mm512_add_epi64(acc_hi, vhi);
+                    acc_vecs += 1;
+                    i += 8;
+                }
+                if i + 8 > len {
+                    break;
+                }
+            }
 
-                    let limb0 = _mm_cvtsi128_si64(_mm512_castsi512_si128(vlimb)) as usize;
-                    if limb0 == cur_limb {
-                        acc_lo = _mm512_add_epi64(acc_lo, vslo);
-                        acc_mid = _mm512_add_epi64(acc_mid, vsmid);
-                        acc_hi = _mm512_add_epi64(acc_hi, vshi);
-                    } else {
-                        if cur_limb != usize::MAX {
-                            *self.bins.get_unchecked_mut(cur_limb) +=
-                                _mm512_reduce_add_epi64(acc_lo);
-                            *self.bins.get_unchecked_mut(cur_limb + 1) +=
-                                _mm512_reduce_add_epi64(acc_mid);
-                            *self.bins.get_unchecked_mut(cur_limb + 2) +=
-                                _mm512_reduce_add_epi64(acc_hi);
-                            needs_norm = true;
-                        }
-                        cur_limb = limb0;
-                        acc_lo = vslo;
-                        acc_mid = vsmid;
-                        acc_hi = vshi;
+            // Mixed-exponent handoff: for large remaining slices delegate to the
+            // 4096-bucket accumulator; for shorter slices run an unrolled 2-limb
+            // overlapping block directly.
+            if mixed_hits >= 4 {
+                if cur_limb != usize::MAX {
+                    self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
+                    cur_limb = usize::MAX;
+                    acc_lo = _mm512_setzero_si512();
+                    acc_hi = _mm512_setzero_si512();
+                    acc_vecs = 0;
+                    needs_norm = self.pending > 0;
+                }
+                if saw_normal {
+                    self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+                }
+                if needs_norm || overlap_dirty {
+                    self.normalize();
+                    needs_norm = false;
+                }
+                overlap_dirty = false;
+                overlap_count = 0;
+                if len - i >= LARGE_HANDOFF_MIN {
+                    self.add_slice_large_buckets(&xs[i..]);
+                    return;
+                }
+                let take = (len - i).min(OVERLAP_CHUNK);
+                self.add_overlap_block(&xs[i..i + take]);
+                self.normalize();
+                i += take;
+                mixed_hits = 3;
+                continue;
+            }
+
+            let vbits = _mm512_loadu_si512(ptr.add(i) as *const _);
+            let vexp = _mm512_and_si512(_mm512_srli_epi64::<52>(vbits), v_0x7ff);
+            let vexp_m1 = _mm512_sub_epi64(vexp, v_one);
+            let mask_norm = _mm512_cmplt_epu64_mask(vexp_m1, v_2046);
+
+            if mask_norm != 0xff {
+                if cur_limb != usize::MAX {
+                    self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
+                    cur_limb = usize::MAX;
+                    acc_lo = _mm512_setzero_si512();
+                    acc_hi = _mm512_setzero_si512();
+                    acc_vecs = 0;
+                }
+                if overlap_dirty {
+                    self.normalize();
+                    overlap_dirty = false;
+                    overlap_count = 0;
+                }
+                for k in 0..8 {
+                    self.add(*ptr.add(i + k));
+                }
+                needs_norm = self.pending > 0;
+                i += 8;
+                continue;
+            }
+
+            let vlimb = _mm512_srli_epi64::<5>(vexp_m1);
+            let vlimb0 = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vlimb));
+            if _mm512_cmpeq_epi64_mask(vlimb, vlimb0) == 0xff {
+                if overlap_dirty {
+                    self.normalize();
+                    needs_norm = false;
+                    overlap_dirty = false;
+                    overlap_count = 0;
+                }
+                saw_normal = true;
+                let limb0 = _mm_cvtsi128_si64(_mm512_castsi512_si128(vlimb)) as usize;
+                if cur_limb != usize::MAX && limb0 != cur_limb {
+                    mixed_hits += 1;
+                    self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
+                    needs_norm = self.pending > 0;
+                }
+                cur_limb = limb0;
+                v_base_p1 = _mm512_set1_epi64(((limb0 << 5) + 1) as i64);
+                v_span = _mm512_set1_epi64(if limb0 == 63 { 30 } else { 32 });
+                let vshift = _mm512_sub_epi64(vexp, v_base_p1);
+                let vrshift = _mm512_sub_epi64(v_32, vshift);
+                let vmant = _mm512_or_si512(_mm512_and_si512(vbits, v_frac_mask), v_implicit);
+                let vsign = _mm512_srai_epi64::<63>(vbits);
+                let vsmant = _mm512_sub_epi64(_mm512_xor_si512(vmant, vsign), vsign);
+                acc_lo = _mm512_and_si512(_mm512_sllv_epi64(vsmant, vshift), v_mask32);
+                acc_hi = _mm512_srav_epi64(vsmant, vrshift);
+                acc_vecs = 1;
+                i += 8;
+            } else {
+                mixed_hits += 1;
+                if !overlap_dirty {
+                    if cur_limb != usize::MAX {
+                        self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
+                        cur_limb = usize::MAX;
+                        acc_lo = _mm512_setzero_si512();
+                        acc_hi = _mm512_setzero_si512();
+                        acc_vecs = 0;
+                        needs_norm = self.pending > 0;
                     }
-                } else {
-                    // Mixed limbs: skip vector shift/spill entirely and run the
-                    // branchless 2-limb overlapping path directly on these 8 elements.
-                    mixed_streak += 1;
-                    if !overlap_dirty {
-                        if cur_limb != usize::MAX {
-                            *self.bins.get_unchecked_mut(cur_limb) +=
-                                _mm512_reduce_add_epi64(acc_lo);
-                            *self.bins.get_unchecked_mut(cur_limb + 1) +=
-                                _mm512_reduce_add_epi64(acc_mid);
-                            *self.bins.get_unchecked_mut(cur_limb + 2) +=
-                                _mm512_reduce_add_epi64(acc_hi);
-                            cur_limb = usize::MAX;
-                            needs_norm = true;
-                        }
-                        if needs_norm {
-                            self.normalize();
-                            needs_norm = false;
-                        }
-                        overlap_dirty = true;
-                        overlap_count = 0;
-                    } else if overlap_count + 8 > OVERLAP_CHUNK {
+                    if needs_norm {
                         self.normalize();
                         needs_norm = false;
-                        overlap_count = 0;
                     }
-                    saw_normal = true;
-                    overlap_count += 8;
-                    for k in 0..8 {
-                        let b = (*ptr.add(i + k)).to_bits();
-                        let e = (((b >> 52) & 0x7ff) as u32).wrapping_sub(1);
-                        self.add_normal_2limb_unchecked(b, e);
-                    }
+                    overlap_dirty = true;
+                    overlap_count = 0;
+                } else if overlap_count + 8 > OVERLAP_CHUNK {
+                    self.normalize();
+                    needs_norm = false;
+                    overlap_count = 0;
+                }
+                saw_normal = true;
+                overlap_count += 8;
+                for k in 0..8 {
+                    let b = (*ptr.add(i + k)).to_bits();
+                    let e = (((b >> 52) & 0x7ff) as u32).wrapping_sub(1);
+                    self.add_normal_2limb_unchecked(b, e);
                 }
                 i += 8;
             }
+        }
 
-            if cur_limb != usize::MAX {
-                *self.bins.get_unchecked_mut(cur_limb) += _mm512_reduce_add_epi64(acc_lo);
-                *self.bins.get_unchecked_mut(cur_limb + 1) += _mm512_reduce_add_epi64(acc_mid);
-                *self.bins.get_unchecked_mut(cur_limb + 2) += _mm512_reduce_add_epi64(acc_hi);
-            }
-            if saw_normal {
-                self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-            }
-            if overlap_dirty {
-                self.normalize();
-            }
-            while i < len {
-                self.add(*ptr.add(i));
-                i += 1;
-            }
-            self.pending = self.pending.saturating_add(len as u32);
-            if self.pending >= NORMALIZE_INTERVAL {
-                self.normalize();
-            }
+        if cur_limb != usize::MAX {
+            self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
+        }
+        if saw_normal {
+            self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+        }
+        if overlap_dirty {
+            self.normalize();
+        }
+        while i < len {
+            self.add(*ptr.add(i));
+            i += 1;
+        }
+        if self.pending >= NORMALIZE_INTERVAL {
+            self.normalize();
         }
     }
 
@@ -2063,5 +2105,66 @@ mod tests {
         let mut bot = ReproAcc::new();
         bot.add_prod(lo, b);
         assert_eq!(bot.finalize().to_bits(), (lo * b).to_bits());
+    }
+
+    #[test]
+    fn repro_sum_large_same_limb_and_adaptive_handoff_exact() {
+        // 1. Large single-limb signed and positive arrays (> 4 * AVX512_FLUSH_VECS * 8 = 6144)
+        //    to verify multi-flush 2-limb AVX-512 accumulation matches exact oracle bit-for-bit.
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u64 = || -> u64 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let n = 10_000usize;
+        let mut pos_same = alloc::vec::Vec::with_capacity(n);
+        let mut signed_same = alloc::vec::Vec::with_capacity(n);
+        for _ in 0..n {
+            let u = ((next_u64() >> 11) as f64) * f64::from_bits(0x3ca0_0000_0000_0000); // [0, 1)
+            pos_same.push(u);
+            signed_same.push(if (next_u64() & 1) == 0 { u } else { -u });
+        }
+        assert_eq!(
+            repro_sum(&pos_same).to_bits(),
+            exact_sum_f64(&pos_same).to_bits()
+        );
+        assert_eq!(
+            repro_sum(&signed_same).to_bits(),
+            exact_sum_f64(&signed_same).to_bits()
+        );
+
+        // 2. Top limb (cur_limb == 63, exp_bits in 2017..=2046) with Inf/NaN sentinel at tail
+        //    to prove `span = 30` never mistakes exp_bits == 2047 for a normal lane.
+        let big = f64::from_bits((2040u64 << 52) | 0x000a_bcde_f012_3456);
+        let mut top = alloc::vec![big; 4096];
+        for i in (1..4096).step_by(2) {
+            top[i] = -big;
+        }
+        assert_eq!(repro_sum(&top).to_bits(), 0.0f64.to_bits());
+        top[4095] = f64::INFINITY;
+        assert_eq!(repro_sum(&top), f64::INFINITY);
+        top[4095] = f64::NAN;
+        assert_eq!(repro_sum(&top).to_bits(), CANONICAL_NAN_BITS);
+
+        // 3. Mid-stream transition: 3000 same-limb elements followed by 4096 mixed/cancelling
+        //    elements so AVX-512 flushes cleanly and hands off to add_slice_large_buckets.
+        let mut hybrid = alloc::vec::Vec::with_capacity(7096);
+        hybrid.extend_from_slice(&pos_same[..3000]);
+        for (i, &v0) in pos_same[..4096].iter().enumerate() {
+            let v = match i & 3 {
+                0 => 1e30,
+                1 => -1e30,
+                2 => 1e-12,
+                _ => -0.5 * v0,
+            };
+            hybrid.push(v);
+        }
+        let ref_hybrid = exact_sum_f64(&hybrid);
+        assert_eq!(repro_sum(&hybrid).to_bits(), ref_hybrid.to_bits());
+        hybrid.reverse();
+        assert_eq!(repro_sum(&hybrid).to_bits(), ref_hybrid.to_bits());
     }
 }

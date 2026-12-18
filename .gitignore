@@ -18,5 +18,6 @@
 .DS_Store
 .mypy_cache/
 .pytest_cache/
+.snakemake/
 .venv/
 crates/rgsafemath-python/Cargo.lock

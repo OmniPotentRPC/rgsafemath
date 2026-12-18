@@ -134,6 +134,39 @@ if get_option('build_tests')
     dependencies: [rgsafemath_dep],
   )
   test('cpp_api', cpp_test)
+
+  # The bridge needs argv (emit/verify). Build it here; the Python job runs it.
+  executable(
+    'ordered_wire_bridge',
+    files('tests/ordered_wire_bridge.c'),
+    c_args: ['-Wall', '-Wextra', '-Werror', '-UNDEBUG'],
+    dependencies: [rgsafemath_dep],
+  )
+
+  mpi_dep = dependency('mpi', language: 'c', required: get_option('with_mpi'))
+  mpiexec = find_program('mpiexec', 'mpirun', required: get_option('with_mpi'))
+  if mpi_dep.found() and mpiexec.found()
+    mpi_test = executable(
+      'mpi_output_lattice_test',
+      files('tests/mpi_output_lattice_test.c'),
+      c_args: ['-Wall', '-Wextra', '-Werror'],
+      dependencies: [rgsafemath_dep, mpi_dep],
+    )
+    mpi_probe = run_command(mpiexec, '--version', check: false)
+    mpi_banner = mpi_probe.stdout() + mpi_probe.stderr()
+    if mpi_banner.contains('Open MPI') or mpi_banner.contains('OpenRTE')
+      mpi_args = ['--bind-to', 'none', '--oversubscribe', '-n', '4', mpi_test]
+    else
+      mpi_args = ['-n', '4', mpi_test]
+    endif
+    test(
+      'mpi_output_lattice',
+      mpiexec,
+      args: mpi_args,
+      is_parallel: false,
+      timeout: 120,
+    )
+  endif
 endif
 
 if get_option('build_fortran')

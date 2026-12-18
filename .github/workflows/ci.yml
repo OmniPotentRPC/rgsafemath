@@ -70,16 +70,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install build systems and gfortran
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build meson gfortran
+      - name: Install build systems, gfortran, and OpenMPI
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build meson gfortran libopenmpi-dev openmpi-bin
       - name: CMake build and test
         run: |
-          cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DRGSAFEMATH_WITH_MPI=ON
           cmake --build build-cmake
           ctest --test-dir build-cmake --output-on-failure
       - name: Meson build and test
         run: |
-          meson setup build-meson . --buildtype=release
+          meson setup build-meson . --buildtype=release -Dwith_mpi=enabled
           meson compile -C build-meson
           meson test -C build-meson --print-errorlogs
 
@@ -100,9 +100,20 @@ jobs:
           uv venv --python ${{ matrix.python-version }}
           uv pip install maturin numpy pytest mypy
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
-          .venv/bin/pytest -v tests/python/test_rgsafemath.py
+          .venv/bin/pytest -v tests/python/
           .venv/bin/python -c 'import importlib.metadata, rgsafemath; assert rgsafemath.__version__ == importlib.metadata.version("rgsafemath")'
           .venv/bin/mypy --strict python/rgsafemath/__init__.pyi
+      - name: Ordered wire C and Python bridge
+        run: |
+          cargo build --release -p rgsafemath-capi
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude \
+            tests/ordered_wire_bridge.c \
+            -Ltarget/release -lrgsafemath -Wl,-rpath,"$PWD/target/release" \
+            -lm -ldl -lpthread -o /tmp/ordered_wire_bridge
+          tmpdir=$(mktemp -d)
+          /tmp/ordered_wire_bridge emit "$tmpdir/partial.bin"
+          .venv/bin/python tests/ordered_wire_bridge.py "$tmpdir/partial.bin" "$tmpdir/full.bin"
+          /tmp/ordered_wire_bridge verify "$tmpdir/full.bin"
 
   docs-snapper:
     runs-on: ubuntu-latest

@@ -6,6 +6,8 @@ project(rgsafemath VERSION 0.6.0 LANGUAGES C CXX)
 option(RGSAFEMATH_BUILD_TESTS "Build C/C++ tests" ON)
 option(RGSAFEMATH_BUILD_FORTRAN "Build Fortran 2008 bindings" ON)
 option(RGSAFEMATH_WITH_HIGHWAY "Build optional Google Highway portable multi-ISA SIMD library when libhwy is available" OFF)
+set(RGSAFEMATH_WITH_MPI "AUTO" CACHE STRING "MPI output-lattice test: AUTO, ON, or OFF")
+set_property(CACHE RGSAFEMATH_WITH_MPI PROPERTY STRINGS AUTO ON OFF)
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 
@@ -67,6 +69,52 @@ if(RGSAFEMATH_BUILD_TESTS)
     target_compile_options(cpp_api_test PRIVATE -Wall -Wextra -Werror -O3 -ffp-contract=fast)
   endif()
   add_test(NAME cpp_api_test COMMAND cpp_api_test)
+
+  # Needs argv (emit/verify). The Python CI job runs it with
+  # tests/ordered_wire_bridge.py. Do not register it as a ctest.
+  add_executable(ordered_wire_bridge tests/ordered_wire_bridge.c)
+  target_link_libraries(ordered_wire_bridge PRIVATE rgsafemath::rgsafemath)
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(ordered_wire_bridge PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+  endif()
+
+  if(NOT RGSAFEMATH_WITH_MPI MATCHES "^(AUTO|ON|OFF)$")
+    message(FATAL_ERROR "RGSAFEMATH_WITH_MPI must be AUTO, ON, or OFF")
+  endif()
+  if(NOT RGSAFEMATH_WITH_MPI STREQUAL "OFF")
+    if(RGSAFEMATH_WITH_MPI STREQUAL "ON")
+      find_package(MPI REQUIRED COMPONENTS C)
+    else()
+      find_package(MPI QUIET COMPONENTS C)
+    endif()
+    if(MPI_FOUND)
+      add_executable(mpi_output_lattice_test tests/mpi_output_lattice_test.c)
+      target_link_libraries(mpi_output_lattice_test PRIVATE rgsafemath::rgsafemath MPI::MPI_C)
+      if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(mpi_output_lattice_test PRIVATE -Wall -Wextra -Werror)
+      endif()
+      if(MPIEXEC_EXECUTABLE)
+        execute_process(
+          COMMAND "${MPIEXEC_EXECUTABLE}" --version
+          OUTPUT_VARIABLE RGSAFEMATH_MPIEXEC_OUT
+          ERROR_VARIABLE RGSAFEMATH_MPIEXEC_ERR
+          OUTPUT_STRIP_TRAILING_WHITESPACE
+          ERROR_STRIP_TRAILING_WHITESPACE
+        )
+        set(RGSAFEMATH_MPIEXEC_VERSION "${RGSAFEMATH_MPIEXEC_OUT}${RGSAFEMATH_MPIEXEC_ERR}")
+        set(RGSAFEMATH_MPI_LAUNCH ${MPIEXEC_NUMPROC_FLAG} 4)
+        if(RGSAFEMATH_MPIEXEC_VERSION MATCHES "Open MPI|OpenRTE")
+          set(RGSAFEMATH_MPI_LAUNCH --bind-to none --oversubscribe ${MPIEXEC_NUMPROC_FLAG} 4)
+        endif()
+        add_test(
+          NAME mpi_output_lattice_test
+          COMMAND "${MPIEXEC_EXECUTABLE}" ${RGSAFEMATH_MPI_LAUNCH}
+                  $<TARGET_FILE:mpi_output_lattice_test>
+        )
+        set_tests_properties(mpi_output_lattice_test PROPERTIES PROCESSORS 4)
+      endif()
+    endif()
+  endif()
 endif()
 
 if(RGSAFEMATH_BUILD_FORTRAN)

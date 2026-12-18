@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-16T15:59:43Z",
+  "updated_utc": "2026-12-18T06:43:19Z",
   "project": {
     "name": "rgsafemath",
     "slug": "rgsafemath",
@@ -10,27 +10,37 @@
   "crates": {
     "rgsafemath-core": {
       "name": "rgsafemath-core",
+      "latest_version": "0.6.0",
+      "downloads": 562,
+      "recent_downloads": 562,
+      "versions": 3,
       "url": "https://crates.io/crates/rgsafemath-core",
-      "latest_version": "n/a",
-      "downloads": 0,
-      "recent_downloads": 0,
-      "versions": 0,
-      "status": "cached",
-      "fetched_at": "2026-12-16T15:59:43Z"
+      "status": "ok",
+      "fetched_at": "2026-12-18T06:43:19Z"
+    },
+    "rgsafemath-capi": {
+      "name": "rgsafemath-capi",
+      "latest_version": "0.6.0",
+      "downloads": 8,
+      "recent_downloads": 8,
+      "versions": 3,
+      "url": "https://crates.io/crates/rgsafemath-capi",
+      "status": "ok",
+      "fetched_at": "2026-12-18T06:43:19Z"
     }
   },
   "pypi": {
     "rgsafemath": {
       "name": "rgsafemath",
       "url": "https://pypi.org/project/rgsafemath/",
-      "latest_version": "n/a",
-      "releases": 0,
-      "downloads": 0,
-      "last_month": 0,
-      "last_week": 0,
-      "last_day": 0,
-      "status": "cached",
-      "fetched_at": "2026-12-16T15:59:43Z"
+      "latest_version": "0.6.0",
+      "releases": 2,
+      "downloads": 298,
+      "last_month": 298,
+      "last_week": 298,
+      "last_day": 298,
+      "status": "ok",
+      "fetched_at": "2026-12-18T06:43:19Z"
     }
   },
   "conda_forge": {},
@@ -39,16 +49,16 @@
   "github": {
     "repo": "OmniPotentRPC/rgsafemath",
     "url": "https://github.com/OmniPotentRPC/rgsafemath",
-    "stars": 1,
+    "stars": 2,
     "forks": 0,
     "watchers": 0,
     "open_issues": 0,
-    "release_count": 5,
-    "latest_tag": "v0.5.0",
-    "release_downloads": 5,
+    "release_count": 9,
+    "latest_tag": "v0.6.0",
+    "release_downloads": 23,
     "contributors": 1,
     "status": "ok",
-    "fetched_at": "2026-12-16T15:59:43Z"
+    "fetched_at": "2026-12-18T06:43:19Z"
   },
   "scholarly": {
     "works": [],
@@ -57,7 +67,7 @@
     "zenodo_downloads": 0,
     "zenodo_views": 0,
     "status": "ok",
-    "fetched_at": "2026-12-16T15:59:43Z"
+    "fetched_at": "2026-12-18T06:43:19Z"
   },
   "antics": {
     "domain": "rgsafemath.rgoswami.me",
@@ -66,11 +76,21 @@
     "period": "30d",
     "embed": false,
     "title": "rgsafemath documentation",
-    "visitor_days": 2,
-    "pageviews": 2,
+    "visitor_days": 17,
+    "pageviews": 22,
     "top_pages": [
       {
         "label": "/",
+        "visitors": 12,
+        "pageviews": 16
+      },
+      {
+        "label": "Crawler",
+        "visitors": 3,
+        "pageviews": 5
+      },
+      {
+        "label": "/genindex.html",
         "visitors": 1,
         "pageviews": 1
       }
@@ -78,6 +98,21 @@
     "top_sources": [
       {
         "label": "Direct",
+        "visitors": 14,
+        "pageviews": 23
+      },
+      {
+        "label": "github.com",
+        "visitors": 1,
+        "pageviews": 1
+      },
+      {
+        "label": "crates.io",
+        "visitors": 1,
+        "pageviews": 1
+      },
+      {
+        "label": "bing.com",
         "visitors": 1,
         "pageviews": 1
       }
@@ -85,20 +120,30 @@
     "top_countries": [
       {
         "label": "US",
+        "visitors": 13,
+        "pageviews": 14
+      },
+      {
+        "label": "NL",
+        "visitors": 3,
+        "pageviews": 7
+      },
+      {
+        "label": "CN",
         "visitors": 1,
-        "pageviews": 1
+        "pageviews": 5
       }
     ],
     "status": "ok",
-    "fetched_at": "2026-12-16T15:59:43Z"
+    "fetched_at": "2026-12-18T06:43:19Z"
   },
   "ecosystems": [],
   "totals": {
-    "all_downloads": 5,
-    "crates_downloads": 0,
-    "pypi_downloads": 0,
+    "all_downloads": 891,
+    "crates_downloads": 570,
+    "pypi_downloads": 298,
     "conda_forge_downloads": 0,
-    "github_release_downloads": 5,
+    "github_release_downloads": 23,
     "zenodo_downloads": 0,
     "citations": 0
   },
@@ -114,6 +159,18 @@
       "citations": 0,
       "antics_visitor_days": 2,
       "antics_pageviews": 2
+    },
+    {
+      "date": "2026-12-18",
+      "all_downloads": 891,
+      "crates_downloads": 570,
+      "pypi_downloads": 298,
+      "conda_forge_downloads": 0,
+      "github_releases": 23,
+      "github_stars": 2,
+      "citations": 0,
+      "antics_visitor_days": 17,
+      "antics_pageviews": 22
     }
   ]
 }

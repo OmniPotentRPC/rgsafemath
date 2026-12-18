@@ -99,6 +99,8 @@ intersphinx_mapping = {
     "rgpot": ("https://rgpot.rgoswami.me", None),
     "rgmin": ("https://rgmin.rgoswami.me", None),
     "rgsaddle": ("https://rgsaddle.rgoswami.me", None),
+    "rgconf": ("https://rgconf.rgoswami.me", None),
+    "rgdesc": ("https://rgdesc.rgoswami.me", None),
 }
 
 # -- HTML output (Shibuya theme) ---------------------------------------------
@@ -192,6 +194,11 @@ html_theme_options = {
                     "summary": "Potential-energy library and Cap'n Proto RPC server",
                 },
                 {
+                    "title": "rgconf",
+                    "url": "https://rgconf.rgoswami.me/",
+                    "summary": "Layered Cap'n Proto configuration and RFC 9162 provenance",
+                },
+                {
                     "title": "d-SEAMS",
                     "url": "https://docs.dseams.info/",
                     "summary": "Ice, clathrate, and ring topology for molecular simulation",
@@ -230,6 +237,11 @@ html_theme_options = {
                     "title": "rgsaddle",
                     "url": "https://rgsaddle.rgoswami.me",
                     "summary": "Band, minimum-mode, and IRC saddle sessions over rgmin",
+                },
+                {
+                    "title": "cpmdc",
+                    "url": "https://cpmdc.rgoswami.me/",
+                    "summary": "Stable C ABI and Cap'n Proto interface for embedding OpenCPMD",
                 },
                 {
                     "title": "amsel",

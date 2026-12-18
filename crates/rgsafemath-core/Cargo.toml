@@ -16,6 +16,10 @@ categories.workspace = true
 [features]
 default = ["std"]
 std = []
+# Software directed rounding. On by itself this does not add dependencies.
+# `cargo test --features portable` is the generic std build: AVX-512F embedded
+# rounding stays off unless the target enables it and this feature is absent.
+portable = []
 par = ["std", "dep:rayon"]
 ndarray = ["std", "dep:ndarray"]
 serde = ["dep:serde"]

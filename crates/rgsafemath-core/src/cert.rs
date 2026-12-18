@@ -21,7 +21,7 @@ pub fn gamma(n: usize) -> f64 {
 }
 
 /// Forward-error class count \(\mathcal{E}_D\) for subtraction-free positive
-/// arithmetic (as used in certified Grassmann–Taksar–Heyman elimination).
+/// arithmetic (as used in certified Grassmann--Taksar--Heyman elimination).
 ///
 /// An exact real quantity \(x > 0\) approximated by \(\hat{x}\) in error class
 /// \(k\) satisfies \(|\hat{x} - x| \le \gamma_k \, x\) whenever \(k u < 1\).
@@ -49,7 +49,7 @@ impl ErrorClass {
     /// Class of a `Sum2` compensated sum of `n_terms` positive inputs whose
     /// maximum input class is `max_input`.
     ///
-    /// By Ogita–Rump–Oishi (2005), a compensated sum of nonnegative terms adds
+    /// By Ogita--Rump--Oishi (2005), a compensated sum of nonnegative terms adds
     /// at most `1` ulp for `n_terms <= 2` and `2` for `n_terms >= 3` while
     /// `(n_terms - 1) u < 1/2`.
     #[inline]
@@ -71,8 +71,10 @@ impl ErrorClass {
     }
 }
 
-/// Directed-rounding closed interval `[lo, hi]` with outward ULP widening,
-/// subnormal underflow safety, and NaN propagation.
+/// Closed binary64 interval with tight directed arithmetic for finite endpoints.
+///
+/// The hardware path assumes IEEE nearest-even and gradual underflow. The
+/// public bounds and representation are unchanged.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -192,6 +194,12 @@ impl Interval {
         if self.is_zero() {
             return other;
         }
+        if self.is_finite() && other.is_finite() {
+            return Self {
+                lo: add_directed::<false>(self.lo, other.lo),
+                hi: add_directed::<true>(self.hi, other.hi),
+            };
+        }
         Self::widen(self.lo + other.lo).join(Self::widen(self.hi + other.hi))
     }
 
@@ -206,6 +214,9 @@ impl Interval {
     pub fn mul_interval(self, other: Self) -> Self {
         if (self.is_zero() && other.is_finite()) || (other.is_zero() && self.is_finite()) {
             return Self::point(0.0);
+        }
+        if self.is_finite() && other.is_finite() {
+            return finite_mul(self, other);
         }
         let mut acc = Self {
             lo: f64::INFINITY,
@@ -237,6 +248,17 @@ impl Interval {
                 hi: f64::NAN,
             };
         }
+        if self.is_finite() {
+            let (lo, hi) = if d > 0.0 {
+                (self.lo, self.hi)
+            } else {
+                (self.hi, self.lo)
+            };
+            return Self {
+                lo: div_directed::<false>(lo, d),
+                hi: div_directed::<true>(hi, d),
+            };
+        }
         let lo_q = self.lo / d;
         let hi_q = self.hi / d;
         let lo_iv = if lo_q == 0.0 && self.lo != 0.0 {
@@ -258,6 +280,35 @@ impl Interval {
         lo_iv.join(hi_iv)
     }
 
+    /// Enclose the range of `x^2` for `x` in this interval (unlike independent `X * X`).
+    #[inline]
+    pub fn square(self) -> Self {
+        if self.lo.is_nan() || self.hi.is_nan() {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
+        }
+        let far = self.lo.abs().max(self.hi.abs());
+        let near = if self.lo <= 0.0 && self.hi >= 0.0 {
+            0.0
+        } else {
+            self.lo.abs().min(self.hi.abs())
+        };
+        Self {
+            lo: if near.is_infinite() {
+                near
+            } else {
+                mul_directed::<false>(near, near)
+            },
+            hi: if far.is_infinite() {
+                far
+            } else {
+                mul_directed::<true>(far, far)
+            },
+        }
+    }
+
     /// Rigorous interval enclosure of a dot product `sum_i x_i * y_i`.
     pub fn dot_enclosure(x: &[f64], y: &[f64]) -> Self {
         assert_eq!(x.len(), y.len());
@@ -266,6 +317,395 @@ impl Interval {
             acc = acc + Self::point(a) * Self::point(b);
         }
         acc
+    }
+}
+
+// Finite endpoint arithmetic, rounding to nearest with gradual underflow.
+// A residual sign is sufficient: the rounded result and its immediate
+// neighbor on the true side are the two directed roundings.
+//
+// Addition is a branchless FastTwoSum: the binary64 sum residual is exact
+// whenever the sum is finite. Products and quotients take a hardware FMA
+// residual when the target has FMA, including `no_std`. Otherwise Dekker's
+// product is exact for normal operands whose unbiased exponents lie in
+// [-400, 400]; other normal values are scaled to that band first. Subnormal
+// and overflow-fringe cases compare integer significands. The outward step
+// is a branchless bit increment.
+#[cfg(not(all(
+    not(feature = "portable"),
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+)))]
+mod soft_round {
+    use super::decode_f64;
+    use core::cmp::Ordering;
+
+    const SIGN_BIT: u64 = 1_u64 << 63;
+    const MAG_MASK: u64 = !SIGN_BIT;
+
+    #[inline(always)]
+    fn bump_finite<const UP: bool>(bits: u64) -> u64 {
+        let sign = bits >> 63;
+        let mag = bits & MAG_MASK;
+        let plus = sign == u64::from(!UP);
+        let delta = if plus { 1_u64 } else { u64::MAX };
+        let bumped = bits.wrapping_add(delta);
+        let zero_fix = if UP { 1_u64 } else { SIGN_BIT | 1 };
+        let mask = u64::from(mag == 0).wrapping_neg();
+        (zero_fix & mask) | (bumped & !mask)
+    }
+
+    #[inline(always)]
+    fn round_with_residual<const UP: bool>(p: f64, err: f64) -> f64 {
+        let bits = p.to_bits();
+        let bumped = bump_finite::<UP>(bits);
+        let take = if UP { err > 0.0 } else { err < 0.0 };
+        f64::from_bits(core::hint::select_unpredictable(take, bumped, bits))
+    }
+
+    #[inline(always)]
+    fn overflow_round<const UP: bool>(p: f64) -> f64 {
+        let bits = p.to_bits();
+        let neg = (bits >> 63) != 0;
+        if UP == neg {
+            f64::from_bits(bits.wrapping_sub(1))
+        } else {
+            p
+        }
+    }
+
+    #[inline(always)]
+    fn underflow_zero<const UP: bool>(signed_zero: f64) -> f64 {
+        let neg = (signed_zero.to_bits() >> 63) != 0;
+        if UP {
+            if neg { signed_zero } else { f64::from_bits(1) }
+        } else if neg {
+            f64::from_bits(SIGN_BIT | 1)
+        } else {
+            signed_zero
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn add_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+        let p = a + b;
+        if !p.is_finite() {
+            return overflow_round::<UP>(p);
+        }
+        let ab = a.to_bits() & MAG_MASK;
+        let bb = b.to_bits() & MAG_MASK;
+        let a_ge = ab >= bb;
+        let large = core::hint::select_unpredictable(a_ge, a, b);
+        let small = core::hint::select_unpredictable(a_ge, b, a);
+        // FastTwoSum. The binary64 addition residual is representable, including
+        // gradual underflow, whenever the rounded sum is finite.
+        let err = small - (p - large);
+        round_with_residual::<UP>(p, err)
+    }
+
+    /// Exact comparison of nonnegative finite `x * y` and `z`.
+    #[inline]
+    fn cmp_abs_product(x: f64, y: f64, z: f64) -> Ordering {
+        let (_, a, e) = decode_f64(x);
+        let (_, b, f) = decode_f64(y);
+        let (_, c, g) = decode_f64(z);
+        let lhs = u128::from(a) * u128::from(b);
+        let rhs = u128::from(c);
+        if lhs == 0 || rhs == 0 {
+            return lhs.cmp(&rhs);
+        }
+        let l = lhs.leading_zeros();
+        let r = rhs.leading_zeros();
+        (e + f - l as i32)
+            .cmp(&(g - r as i32))
+            .then_with(|| (lhs << l).cmp(&(rhs << r)))
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "fma")))]
+    #[inline(always)]
+    fn dekker_err(a: f64, b: f64, p: f64) -> f64 {
+        const SPLITTER: f64 = 134_217_729.0;
+        let c = SPLITTER * a;
+        let ah = c - (c - a);
+        let al = a - ah;
+        let d = SPLITTER * b;
+        let bh = d - (d - b);
+        let bl = b - bh;
+        ((ah * bh - p) + ah * bl + al * bh) + al * bl
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "fma")))]
+    #[inline(always)]
+    fn in_dekker_band(x: f64) -> bool {
+        // Unbiased exponents [-400, 400]. Low parts of the Veltkamp split
+        // then stay normal, so Dekker's product residual is exact.
+        const DEKKER_LO: u32 = 623;
+        const DEKKER_SPAN: u32 = 800;
+        let exp = ((x.to_bits() >> 52) & 0x7ff) as u32;
+        exp.wrapping_sub(DEKKER_LO) <= DEKKER_SPAN
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "fma")))]
+    #[inline(always)]
+    fn norm_mant_abs(x: f64) -> f64 {
+        f64::from_bits((x.to_bits() & 0x000f_ffff_ffff_ffff) | (1022_u64 << 52))
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "fma"))]
+    #[inline(always)]
+    fn mag_exp_at_least(x: f64, exp: u64) -> bool {
+        (x.to_bits() & MAG_MASK) >= (exp << 52)
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "fma"))]
+    #[inline(always)]
+    fn fmadd(a: f64, b: f64, c: f64) -> f64 {
+        // `_mm_fmadd_sd` is the no_std hardware residual. `f64::mul_add` is
+        // not available without std on this toolchain.
+        // SAFETY: FMA is a compile-time target feature for this function.
+        unsafe {
+            let r = core::arch::x86_64::_mm_fmadd_sd(
+                core::arch::x86_64::_mm_set_sd(a),
+                core::arch::x86_64::_mm_set_sd(b),
+                core::arch::x86_64::_mm_set_sd(c),
+            );
+            core::arch::x86_64::_mm_cvtsd_f64(r)
+        }
+    }
+
+    #[inline(always)]
+    fn ord_err(ord: Ordering) -> f64 {
+        match ord {
+            Ordering::Greater => 1.0,
+            Ordering::Less => -1.0,
+            Ordering::Equal => 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn mul_residual(a: f64, b: f64, p: f64) -> f64 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "fma"))]
+        {
+            let err = fmadd(a, b, -p);
+            // Nonzero FMA residuals keep the exact sign. A zero residual is
+            // exact when |p| >= 2^-968: the exact product is then a multiple
+            // of 2^-1074, so the residual cannot hide below a binary64.
+            if err != 0.0 || mag_exp_at_least(p, 55) {
+                return err;
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "fma")))]
+        {
+            if in_dekker_band(a) && in_dekker_band(b) {
+                return dekker_err(a, b, p);
+            }
+            if a.is_normal() && b.is_normal() && p.is_normal() {
+                let m1 = norm_mant_abs(a);
+                let m2 = norm_mant_abs(b);
+                let mp = m1 * m2;
+                let err = dekker_err(m1, m2, mp);
+                return if p.is_sign_negative() { -err } else { err };
+            }
+        }
+        let abs_err = ord_err(cmp_abs_product(a.abs(), b.abs(), p.abs()));
+        if p.is_sign_negative() {
+            -abs_err
+        } else {
+            abs_err
+        }
+    }
+
+    #[inline(always)]
+    fn div_residual(a: f64, b: f64, q: f64) -> f64 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "fma"))]
+        {
+            // e = a - q*b. sign(a/b - q) = sign(e) * sign(b).
+            let err = fmadd(-q, b, a);
+            if err != 0.0 || mag_exp_at_least(a, 55) {
+                return f64::from_bits(err.to_bits() ^ (b.to_bits() & SIGN_BIT));
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "fma")))]
+        {
+            if in_dekker_band(a) && in_dekker_band(b) && in_dekker_band(q) {
+                let hi = q * b;
+                let lo = dekker_err(q, b, hi);
+                let err = (a - hi) - lo;
+                return f64::from_bits(err.to_bits() ^ (b.to_bits() & SIGN_BIT));
+            }
+            if a.is_normal() && b.is_normal() && q.is_normal() {
+                let m1 = norm_mant_abs(a);
+                let m2 = norm_mant_abs(b);
+                let mq = m1 / m2;
+                let hi = mq * m2;
+                let lo = dekker_err(mq, m2, hi);
+                let err = (m1 - hi) - lo;
+                return if q.is_sign_negative() { -err } else { err };
+            }
+        }
+        let abs_ord = cmp_abs_product(q.abs(), b.abs(), a.abs()).reverse();
+        let ord = if q.is_sign_negative() {
+            abs_ord.reverse()
+        } else {
+            abs_ord
+        };
+        ord_err(ord)
+    }
+
+    #[inline(always)]
+    pub(super) fn mul_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+        let p = a * b;
+        if a == 0.0 || b == 0.0 {
+            return p;
+        }
+        if !p.is_finite() {
+            return overflow_round::<UP>(p);
+        }
+        if p == 0.0 {
+            return underflow_zero::<UP>(p);
+        }
+        round_with_residual::<UP>(p, mul_residual(a, b, p))
+    }
+
+    #[inline(always)]
+    pub(super) fn div_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+        let q = a / b;
+        if a == 0.0 {
+            return q;
+        }
+        if !q.is_finite() {
+            return overflow_round::<UP>(q);
+        }
+        if q == 0.0 {
+            return underflow_zero::<UP>(q);
+        }
+        round_with_residual::<UP>(q, div_residual(a, b, q))
+    }
+}
+
+// Select embedded rounding only on builds explicitly targeting AVX-512F.
+// SAE avoids modifying the process-wide rounding mode or exception flags.
+#[cfg(all(
+    not(feature = "portable"),
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+))]
+mod embedded_round {
+    use core::arch::x86_64::*;
+    macro_rules! directed {
+        ($name:ident, $intr:ident) => {
+            #[inline(always)]
+            pub(super) fn $name<const UP: bool>(a: f64, b: f64) -> f64 {
+                // SAFETY: this entire module requires AVX-512F at compile time.
+                unsafe {
+                    let a = _mm_set_sd(a);
+                    let b = _mm_set_sd(b);
+                    if UP {
+                        _mm_cvtsd_f64($intr::<{ _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC }>(a, b))
+                    } else {
+                        _mm_cvtsd_f64($intr::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(a, b))
+                    }
+                }
+            }
+        };
+    }
+    directed!(add, _mm_add_round_sd);
+    directed!(mul, _mm_mul_round_sd);
+    directed!(div, _mm_div_round_sd);
+}
+
+#[inline(always)]
+fn add_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+    #[cfg(all(
+        not(feature = "portable"),
+        target_arch = "x86_64",
+        target_feature = "avx512f"
+    ))]
+    {
+        embedded_round::add::<UP>(a, b)
+    }
+    #[cfg(not(all(
+        not(feature = "portable"),
+        target_arch = "x86_64",
+        target_feature = "avx512f"
+    )))]
+    {
+        soft_round::add_directed::<UP>(a, b)
+    }
+}
+
+#[inline(always)]
+fn mul_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+    #[cfg(all(
+        not(feature = "portable"),
+        target_arch = "x86_64",
+        target_feature = "avx512f"
+    ))]
+    {
+        embedded_round::mul::<UP>(a, b)
+    }
+    #[cfg(not(all(
+        not(feature = "portable"),
+        target_arch = "x86_64",
+        target_feature = "avx512f"
+    )))]
+    {
+        soft_round::mul_directed::<UP>(a, b)
+    }
+}
+
+#[inline(always)]
+fn div_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+    #[cfg(all(
+        not(feature = "portable"),
+        target_arch = "x86_64",
+        target_feature = "avx512f"
+    ))]
+    {
+        embedded_round::div::<UP>(a, b)
+    }
+    #[cfg(not(all(
+        not(feature = "portable"),
+        target_arch = "x86_64",
+        target_feature = "avx512f"
+    )))]
+    {
+        soft_round::div_directed::<UP>(a, b)
+    }
+}
+
+#[inline]
+fn finite_mul(a: Interval, b: Interval) -> Interval {
+    let pair = if a.lo >= 0.0 {
+        if b.lo >= 0.0 {
+            (a.lo, b.lo, a.hi, b.hi)
+        } else if b.hi <= 0.0 {
+            (a.hi, b.lo, a.lo, b.hi)
+        } else {
+            (a.hi, b.lo, a.hi, b.hi)
+        }
+    } else if a.hi <= 0.0 {
+        if b.lo >= 0.0 {
+            (a.lo, b.hi, a.hi, b.lo)
+        } else if b.hi <= 0.0 {
+            (a.hi, b.hi, a.lo, b.lo)
+        } else {
+            (a.lo, b.hi, a.lo, b.lo)
+        }
+    } else if b.lo >= 0.0 {
+        (a.lo, b.hi, a.hi, b.hi)
+    } else if b.hi <= 0.0 {
+        (a.hi, b.lo, a.lo, b.lo)
+    } else {
+        return Interval {
+            lo: mul_directed::<false>(a.lo, b.hi).min(mul_directed::<false>(a.hi, b.lo)),
+            hi: mul_directed::<true>(a.lo, b.lo).max(mul_directed::<true>(a.hi, b.hi)),
+        };
+    };
+    let (l1, l2, u1, u2) = pair;
+    Interval {
+        lo: mul_directed::<false>(l1, l2),
+        hi: mul_directed::<true>(u1, u2),
     }
 }
 
@@ -416,133 +856,64 @@ impl BigUInt {
         res
     }
 
-    fn bit_len(&self) -> usize {
-        if let Some(&top) = self.limbs.last() {
-            (self.limbs.len() - 1) * 64 + (64 - top.leading_zeros() as usize)
-        } else {
-            0
-        }
-    }
-
-    /// Extract the top 54 bits for round-to-nearest-even conversion to `f64`,
-    /// returning `(mantissa_53bit, exp_shift, sticky_round_up)`.
+    /// Round the exact magnitude with its binary exponent.
     fn to_f64_with_exp(&self, exp2: i32, neg: bool) -> f64 {
-        if self.is_zero() {
-            return if neg { -0.0 } else { 0.0 };
-        }
-        let bl = self.bit_len();
-        // Exact value is `self * 2^exp2`. Normalized exponent is `e = exp2 + (bl as i32 - 1)`.
-        let e = exp2 + (bl as i32 - 1);
-        if e > 1023 {
-            return if neg {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
-        }
-        // Number of bits to shift right so top bit sits at bit 52 (or subnormal position).
-        let target_lsb_bit = if e >= -1022 {
-            bl as i32 - 53
-        } else {
-            // Subnormal: bit 0 represents 2^-1074
-            -1074 - exp2
-        };
-        let (mant, round_up) = if target_lsb_bit <= 0 {
-            let sh = (-target_lsb_bit) as usize;
-            let shifted = self.shl(sh);
-            let lo = shifted.limbs.first().copied().unwrap_or(0);
-            (lo, false)
-        } else {
-            let sh = target_lsb_bit as usize;
-            let q = self.shr(sh);
-            let mant = q.limbs.first().copied().unwrap_or(0);
-            let half_bit = self.get_bit(sh - 1);
-            let sticky = self.any_bit_below(sh - 1);
-            let round_up = half_bit && (sticky || ((mant & 1) == 1));
-            (mant, round_up)
-        };
-        let mut m = mant + u64::from(round_up);
-        let mut biased_e: i32 = if e >= -1022 { e + 1023 } else { 0 };
-        if biased_e == 0 {
-            if m >= (1u64 << 52) {
-                biased_e = 1;
-            }
-        } else if m >= (1u64 << 53) {
-            m >>= 1;
-            biased_e += 1;
-            if biased_e >= 2047 {
-                return if neg {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                };
-            }
-        }
-        let sign = if neg { 1u64 << 63 } else { 0 };
-        let bits = sign | ((biased_e as u64) << 52) | (m & ((1u64 << 52) - 1));
-        f64::from_bits(bits)
+        round_dyadic_limbs(&self.limbs, exp2, neg)
     }
+}
 
-    fn shr(&self, bits: usize) -> Self {
-        let word_shift = bits / 64;
-        if word_shift >= self.limbs.len() {
-            return Self::zero();
-        }
-        let bit_shift = bits % 64;
-        let mut out = Vec::with_capacity(self.limbs.len() - word_shift);
-        if bit_shift == 0 {
-            out.extend_from_slice(&self.limbs[word_shift..]);
-        } else {
-            for i in word_shift..self.limbs.len() {
-                let lo = self.limbs[i] >> bit_shift;
-                let hi = if i + 1 < self.limbs.len() {
-                    self.limbs[i + 1] << (64 - bit_shift)
-                } else {
-                    0
-                };
-                out.push(lo | hi);
-            }
-        }
-        let mut res = Self { limbs: out };
-        res.trim();
-        res
+/// Round a little-endian unsigned magnitude times a power of two, then apply the sign.
+pub(crate) fn round_dyadic_limbs(limbs: &[u64], exp2: i32, neg: bool) -> f64 {
+    let sign = (neg as u64) << 63;
+    let Some(top) = limbs.iter().rposition(|&w| w != 0) else {
+        return f64::from_bits(sign);
+    };
+    let bl = (64 * top + 64 - limbs[top].leading_zeros() as usize) as i32;
+    let e = exp2 + bl - 1;
+    if e > 1023 {
+        return f64::from_bits(sign | (0x7ff_u64 << 52));
     }
-
-    fn get_bit(&self, bit: usize) -> bool {
-        let w = bit / 64;
-        let b = bit % 64;
-        if w >= self.limbs.len() {
-            false
-        } else {
-            ((self.limbs[w] >> b) & 1) != 0
+    let lsb = if e >= -1022 { bl - 53 } else { -1074 - exp2 };
+    let word = |i: usize| limbs.get(i).copied().unwrap_or(0);
+    let mut m = if lsb <= 0 {
+        word(0) << (-lsb as u32)
+    } else {
+        let shift = lsb as usize;
+        let r = shift % 64;
+        let w = shift / 64;
+        let mut q = word(w) >> r;
+        if r != 0 {
+            q |= word(w + 1) << (64 - r);
+        }
+        let half = shift - 1;
+        let h = half / 64;
+        let hr = half % 64;
+        let hw = word(h);
+        if (hw >> hr) & 1 != 0 {
+            let sticky = hw & ((1_u64 << hr) - 1) != 0 || limbs.iter().take(h).any(|&v| v != 0);
+            q += u64::from(sticky || (q & 1) != 0);
+        }
+        q
+    };
+    let mut biased = if e >= -1022 { e + 1023 } else { 0 };
+    if biased == 0 {
+        if m >= 1_u64 << 52 {
+            biased = 1;
+        }
+    } else if m >= 1_u64 << 53 {
+        m >>= 1;
+        biased += 1;
+        if biased == 2047 {
+            return f64::from_bits(sign | (0x7ff_u64 << 52));
         }
     }
-
-    fn any_bit_below(&self, bit: usize) -> bool {
-        if bit == 0 {
-            return false;
-        }
-        let full_words = bit / 64;
-        for &limb in self.limbs.iter().take(full_words.min(self.limbs.len())) {
-            if limb != 0 {
-                return true;
-            }
-        }
-        let rem = bit % 64;
-        if rem > 0 && full_words < self.limbs.len() {
-            let mask = (1u64 << rem) - 1;
-            if (self.limbs[full_words] & mask) != 0 {
-                return true;
-            }
-        }
-        false
-    }
+    f64::from_bits(sign | ((biased as u64) << 52) | (m & ((1_u64 << 52) - 1)))
 }
 
 /// Decompose a finite `f64` into exact `(neg, significand_u64, exp2_i32)`
 /// such that `x = (-1)^neg * significand * 2^exp2`.
 #[inline]
-fn decode_f64(x: f64) -> (bool, u64, i32) {
+pub(crate) fn decode_f64(x: f64) -> (bool, u64, i32) {
     let bits = x.to_bits();
     let neg = (bits >> 63) != 0;
     let biased = ((bits >> 52) & 0x7ff) as i32;
@@ -640,6 +1011,49 @@ mod tests {
         let y = [1.0e8, 1.0, 4.0, 1.0e8];
         assert_eq!(exact_dot_f64(&x, &y), 2.0);
         assert_eq!(dot2(&x, &y), 2.0);
+    }
+
+    #[test]
+    fn interval_point_arithmetic_does_not_widen_exact_results() {
+        let x = Interval::point(3.0);
+        assert_eq!(x + Interval::point(4.0), Interval::point(7.0));
+        assert_eq!(x - Interval::point(4.0), Interval::point(-1.0));
+        assert_eq!(x * Interval::point(4.0), Interval::point(12.0));
+        assert_eq!(x.div_scalar(-2.0), Interval::point(-1.5));
+        let p = 0.1_f64 + 0.2_f64;
+        assert_eq!(
+            Interval::point(0.1) + Interval::point(0.2),
+            Interval::new(p.next_down(), p)
+        );
+    }
+
+    #[test]
+    fn interval_extrema_respect_sign_and_dependency() {
+        let x = Interval::new(-1.0, 2.0);
+        let y = Interval::new(-3.0, 4.0);
+        assert_eq!(x * y, Interval::new(-6.0, 8.0));
+        assert_eq!(x * Interval::new(2.0, 4.0), Interval::new(-4.0, 8.0));
+        assert_eq!(x * Interval::new(-4.0, -2.0), Interval::new(-8.0, 4.0));
+        assert_eq!(x.square(), Interval::new(0.0, 4.0));
+        assert_eq!(Interval::new(-3.0, -2.0).square(), Interval::new(4.0, 9.0));
+        assert_eq!(x.div_scalar(-2.0), Interval::new(-1.0, 0.5));
+    }
+
+    #[test]
+    fn finite_interval_overflow_remains_an_enclosure() {
+        let x = Interval::point(f64::MAX);
+        let y = Interval::point(f64::from_bits(1));
+        assert_eq!(x + x, Interval::new(f64::MAX, f64::INFINITY));
+        assert_eq!(
+            x * Interval::point(-2.0),
+            Interval::new(f64::NEG_INFINITY, -f64::MAX)
+        );
+        assert_eq!(x.div_scalar(0.5), Interval::new(f64::MAX, f64::INFINITY));
+        assert_eq!(y.div_scalar(2.0), Interval::new(0.0, f64::from_bits(1)));
+        assert_eq!(
+            y * Interval::point(0.5),
+            Interval::new(0.0, f64::from_bits(1))
+        );
     }
 
     #[test]

@@ -1,0 +1,452 @@
+{
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "host": "rgam5terra",
+  "oracle_cases": 82064,
+  "oracle_passed": [
+    "RUSTFLAGS=-C target-cpu=native (AVX-512F embedded rounding)",
+    "--features portable (generic std, Dekker residual)",
+    "--no-default-features (no_std Dekker residual)",
+    "target-cpu=native -avx512f --features portable (std FMA intrinsic)",
+    "target-cpu=native -avx512f --no-default-features (no_std FMA intrinsic)"
+  ],
+  "timing": "median of 11 iterations; 65536 independent intervals; 5 inner reps except horner (1)",
+  "note": "mean_width matches the previous tight algorithm on every measured workload, so the speedup did not widen enclosures",
+  "avx512f": {
+    "add_positive": {
+      "ns": 2.014401,
+      "mean_width": 0.42018847774550494
+    },
+    "sub_positive": {
+      "ns": 2.112061,
+      "mean_width": 0.42018847774550483
+    },
+    "mul_positive": {
+      "ns": 2.575705,
+      "mean_width": 0.41996157719479366
+    },
+    "div_scalar_positive": {
+      "ns": 2.217728,
+      "mean_width": 0.2420151110745606
+    },
+    "square_positive": {
+      "ns": 5.15343,
+      "mean_width": 0.41941316582308946
+    },
+    "add_mixed": {
+      "ns": 2.014984,
+      "mean_width": 0.41916659849988885
+    },
+    "sub_mixed": {
+      "ns": 2.090628,
+      "mean_width": 0.41916659849988885
+    },
+    "mul_mixed": {
+      "ns": 10.974292,
+      "mean_width": 0.4213323569613333
+    },
+    "div_scalar_mixed": {
+      "ns": 2.278391,
+      "mean_width": 1.0702733596835077
+    },
+    "add_point": {
+      "ns": 2.117014,
+      "mean_width": 1.3336364347929508e-16
+    },
+    "sub_point": {
+      "ns": 2.167859,
+      "mean_width": 0.0
+    },
+    "mul_point": {
+      "ns": 2.618604,
+      "mean_width": 1.2744373021093477e-16
+    },
+    "div_scalar_point": {
+      "ns": 2.266742,
+      "mean_width": 1.6631322512748736e-16
+    },
+    "square_point": {
+      "ns": 5.500522,
+      "mean_width": 1.3591321265053052e-16
+    },
+    "horner": {
+      "ns": 125.67424,
+      "mean_width": 2.3823987487653353e-16
+    }
+  },
+  "portable": {
+    "new": {
+      "add_positive": {
+        "ns": 10.129584,
+        "mean_width": 0.42018847774550494
+      },
+      "sub_positive": {
+        "ns": 7.474564,
+        "mean_width": 0.42018847774550483
+      },
+      "mul_positive": {
+        "ns": 6.81655,
+        "mean_width": 0.41996157719479366
+      },
+      "div_scalar_positive": {
+        "ns": 7.831839,
+        "mean_width": 0.2420151110745606
+      },
+      "square_positive": {
+        "ns": 4.87666,
+        "mean_width": 0.41941316582308946
+      },
+      "add_mixed": {
+        "ns": 9.483432,
+        "mean_width": 0.41916659849988885
+      },
+      "sub_mixed": {
+        "ns": 9.717029,
+        "mean_width": 0.41916659849988885
+      },
+      "mul_mixed": {
+        "ns": 15.778122,
+        "mean_width": 0.4213323569613333
+      },
+      "div_scalar_mixed": {
+        "ns": 11.399869,
+        "mean_width": 1.0702733596835077
+      },
+      "add_point": {
+        "ns": 8.610626,
+        "mean_width": 1.3336364347929508e-16
+      },
+      "sub_point": {
+        "ns": 8.519998,
+        "mean_width": 0.0
+      },
+      "mul_point": {
+        "ns": 6.61402,
+        "mean_width": 1.2744373021093477e-16
+      },
+      "div_scalar_point": {
+        "ns": 8.293222,
+        "mean_width": 1.6631322512748736e-16
+      },
+      "square_point": {
+        "ns": 5.171622,
+        "mean_width": 1.3591321265053052e-16
+      },
+      "horner": {
+        "ns": 435.506378,
+        "mean_width": 2.3823987487653353e-16
+      }
+    },
+    "previous": {
+      "add_positive": {
+        "ns": 15.644476,
+        "mean_width": 0.42018847774550494
+      },
+      "sub_positive": {
+        "ns": 7.302271,
+        "mean_width": 0.42018847774550483
+      },
+      "mul_positive": {
+        "ns": 21.018692,
+        "mean_width": 0.41996157719479366
+      },
+      "div_scalar_positive": {
+        "ns": 20.210461,
+        "mean_width": 0.2420151110745606
+      },
+      "square_positive": {
+        "ns": 19.237579,
+        "mean_width": 0.41941316582308946
+      },
+      "add_mixed": {
+        "ns": 14.449435,
+        "mean_width": 0.41916659849988885
+      },
+      "sub_mixed": {
+        "ns": 18.230975,
+        "mean_width": 0.41916659849988885
+      },
+      "mul_mixed": {
+        "ns": 37.856586,
+        "mean_width": 0.4213323569613333
+      },
+      "div_scalar_mixed": {
+        "ns": 31.972284,
+        "mean_width": 1.0702733596835077
+      },
+      "add_point": {
+        "ns": 16.37728,
+        "mean_width": 1.3336364347929508e-16
+      },
+      "sub_point": {
+        "ns": 10.855231,
+        "mean_width": 0.0
+      },
+      "mul_point": {
+        "ns": 23.591248,
+        "mean_width": 1.2744373021093477e-16
+      },
+      "div_scalar_point": {
+        "ns": 20.463837,
+        "mean_width": 1.6631322512748736e-16
+      },
+      "square_point": {
+        "ns": 22.38786,
+        "mean_width": 1.3591321265053052e-16
+      },
+      "horner": {
+        "ns": 1229.180511,
+        "mean_width": 2.3823987487653353e-16
+      }
+    }
+  },
+  "nostd": {
+    "new": {
+      "add_positive": {
+        "ns": 10.396234,
+        "mean_width": 0.42018847774550494
+      },
+      "sub_positive": {
+        "ns": 7.524677,
+        "mean_width": 0.42018847774550483
+      },
+      "mul_positive": {
+        "ns": 6.824286,
+        "mean_width": 0.41996157719479366
+      },
+      "div_scalar_positive": {
+        "ns": 7.760565,
+        "mean_width": 0.2420151110745606
+      },
+      "square_positive": {
+        "ns": 4.70293,
+        "mean_width": 0.41941316582308946
+      },
+      "add_mixed": {
+        "ns": 9.199234,
+        "mean_width": 0.41916659849988885
+      },
+      "sub_mixed": {
+        "ns": 9.238617,
+        "mean_width": 0.41916659849988885
+      },
+      "mul_mixed": {
+        "ns": 16.343124,
+        "mean_width": 0.4213323569613333
+      },
+      "div_scalar_mixed": {
+        "ns": 11.784784,
+        "mean_width": 1.0702733596835077
+      },
+      "add_point": {
+        "ns": 8.814566,
+        "mean_width": 1.3336364347929508e-16
+      },
+      "sub_point": {
+        "ns": 8.934909,
+        "mean_width": 0.0
+      },
+      "mul_point": {
+        "ns": 6.560971,
+        "mean_width": 1.2744373021093477e-16
+      },
+      "div_scalar_point": {
+        "ns": 7.53168,
+        "mean_width": 1.6631322512748736e-16
+      },
+      "square_point": {
+        "ns": 4.778024,
+        "mean_width": 1.3591321265053052e-16
+      },
+      "horner": {
+        "ns": 414.99881,
+        "mean_width": 2.3823987487653353e-16
+      }
+    },
+    "previous": {
+      "add_positive": {
+        "ns": 19.666858,
+        "mean_width": 0.42018847774550494
+      },
+      "sub_positive": {
+        "ns": 11.639215,
+        "mean_width": 0.42018847774550483
+      },
+      "mul_positive": {
+        "ns": 31.90957,
+        "mean_width": 0.41996157719479366
+      },
+      "div_scalar_positive": {
+        "ns": 30.30849,
+        "mean_width": 0.2420151110745606
+      },
+      "square_positive": {
+        "ns": 31.62308,
+        "mean_width": 0.41941316582308946
+      },
+      "add_mixed": {
+        "ns": 18.512851,
+        "mean_width": 0.41916659849988885
+      },
+      "sub_mixed": {
+        "ns": 18.975671,
+        "mean_width": 0.41916659849988885
+      },
+      "mul_mixed": {
+        "ns": 41.514481,
+        "mean_width": 0.4213323569613333
+      },
+      "div_scalar_mixed": {
+        "ns": 39.023895,
+        "mean_width": 1.0702733596835077
+      },
+      "add_point": {
+        "ns": 13.623987,
+        "mean_width": 1.3336364347929508e-16
+      },
+      "sub_point": {
+        "ns": 8.64924,
+        "mean_width": 0.0
+      },
+      "mul_point": {
+        "ns": 18.603171,
+        "mean_width": 1.2744373021093477e-16
+      },
+      "div_scalar_point": {
+        "ns": 20.239017,
+        "mean_width": 1.6631322512748736e-16
+      },
+      "square_point": {
+        "ns": 20.211011,
+        "mean_width": 1.3591321265053052e-16
+      },
+      "horner": {
+        "ns": 987.452133,
+        "mean_width": 2.3823987487653353e-16
+      }
+    }
+  },
+  "portable_fma": {
+    "add_positive": {
+      "ns": 10.31059,
+      "mean_width": 0.42018847774550494
+    },
+    "sub_positive": {
+      "ns": 7.610196,
+      "mean_width": 0.42018847774550483
+    },
+    "mul_positive": {
+      "ns": 4.929922,
+      "mean_width": 0.41996157719479366
+    },
+    "div_scalar_positive": {
+      "ns": 5.524921,
+      "mean_width": 0.2420151110745606
+    },
+    "square_positive": {
+      "ns": 4.204248,
+      "mean_width": 0.41941316582308946
+    },
+    "add_mixed": {
+      "ns": 9.687952,
+      "mean_width": 0.41916659849988885
+    },
+    "sub_mixed": {
+      "ns": 9.968176,
+      "mean_width": 0.41916659849988885
+    },
+    "mul_mixed": {
+      "ns": 13.932407,
+      "mean_width": 0.4213323569613333
+    },
+    "div_scalar_mixed": {
+      "ns": 9.510431,
+      "mean_width": 1.0702733596835077
+    },
+    "add_point": {
+      "ns": 8.735922,
+      "mean_width": 1.3336364347929508e-16
+    },
+    "sub_point": {
+      "ns": 8.530582,
+      "mean_width": 0.0
+    },
+    "mul_point": {
+      "ns": 4.817102,
+      "mean_width": 1.2744373021093477e-16
+    },
+    "div_scalar_point": {
+      "ns": 5.376294,
+      "mean_width": 1.6631322512748736e-16
+    },
+    "square_point": {
+      "ns": 4.20394,
+      "mean_width": 1.3591321265053052e-16
+    },
+    "horner": {
+      "ns": 307.292542,
+      "mean_width": 2.3823987487653353e-16
+    }
+  },
+  "nostd_fma": {
+    "add_positive": {
+      "ns": 10.354132,
+      "mean_width": 0.42018847774550494
+    },
+    "sub_positive": {
+      "ns": 7.396109,
+      "mean_width": 0.42018847774550483
+    },
+    "mul_positive": {
+      "ns": 4.726352,
+      "mean_width": 0.41996157719479366
+    },
+    "div_scalar_positive": {
+      "ns": 5.307437,
+      "mean_width": 0.2420151110745606
+    },
+    "square_positive": {
+      "ns": 4.129947,
+      "mean_width": 0.41941316582308946
+    },
+    "add_mixed": {
+      "ns": 9.398923,
+      "mean_width": 0.41916659849988885
+    },
+    "sub_mixed": {
+      "ns": 9.676974,
+      "mean_width": 0.41916659849988885
+    },
+    "mul_mixed": {
+      "ns": 13.595404,
+      "mean_width": 0.4213323569613333
+    },
+    "div_scalar_mixed": {
+      "ns": 9.290469,
+      "mean_width": 1.0702733596835077
+    },
+    "add_point": {
+      "ns": 8.526727,
+      "mean_width": 1.3336364347929508e-16
+    },
+    "sub_point": {
+      "ns": 11.52153,
+      "mean_width": 0.0
+    },
+    "mul_point": {
+      "ns": 10.491107,
+      "mean_width": 1.2744373021093477e-16
+    },
+    "div_scalar_point": {
+      "ns": 9.226935,
+      "mean_width": 1.6631322512748736e-16
+    },
+    "square_point": {
+      "ns": 8.449524,
+      "mean_width": 1.3591321265053052e-16
+    },
+    "horner": {
+      "ns": 505.54631,
+      "mean_width": 2.3823987487653353e-16
+    }
+  }
+}

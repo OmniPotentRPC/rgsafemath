@@ -34,7 +34,7 @@ jobs:
       - name: Package crates (manifest and file list check)
         run: |
           cargo package --locked -p rgsafemath-core
-          cargo package --locked --no-verify -p rgsafemath-capi
+          cargo package --locked --no-verify --workspace
 
   rust-and-capi:
     runs-on: ubuntu-latest

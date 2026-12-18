@@ -74,7 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo package --locked -p rgsafemath-core
-          cargo package --locked --no-verify -p rgsafemath-capi
+          cargo package --locked --no-verify --workspace
       - name: Publish rgsafemath-core
         if: steps.check.outputs.tag != ''
         env:

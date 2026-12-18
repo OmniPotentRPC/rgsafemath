@@ -7,8 +7,8 @@
 //! Implements:
 //! - Knuth's [`two_sum`] and Dekker's [`fast_two_sum`]
 //! - Dekker's [`two_prod`] and hardware/FMA [`two_prod_fma`]
-//! - Boldo–Melquiond (IEEE TC 2008) round-to-odd exact software FMA [`exact_fma_ro`]
-//! - Ogita–Rump–Oishi (SIAM J. Sci. Comput. 2005) [`Sum2`], [`sum2`], [`dot2`],
+//! - Boldo--Melquiond (IEEE TC 2008) round-to-odd exact software FMA [`exact_fma_ro`]
+//! - Ogita--Rump--Oishi (SIAM J. Sci. Comput. 2005) [`Sum2`], [`sum2`], [`dot2`],
 //!   [`sum_k`], and [`dot_k`] with runtime-dispatched AVX-512F / AVX2+FMA /
 //!   AArch64 NEON / 4-way ILP unrolled scalar kernels
 //! - Neumaier's [`Neumaier`] compensated accumulator
@@ -72,7 +72,7 @@ pub fn two_prod(a: f64, b: f64) -> (f64, f64) {
 }
 
 /// Fused multiply-add helper that uses hardware/std `f64::mul_add` when `std`
-/// is enabled and falls back to exact Dekker/Boldo–Melquiond software FMA in `no_std`.
+/// is enabled and falls back to exact Dekker/Boldo--Melquiond software FMA in `no_std`.
 #[inline(always)]
 pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
     #[cfg(feature = "std")]
@@ -89,7 +89,7 @@ pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
 ///
 /// Returns `(p, e)` with `p = fl(a * b)` and `e = fma(a, b, -p)` so
 /// `a * b == p + e` exactly whenever `p` neither overflows nor underflows.
-/// Under `no_std`, delegates to exact Veltkamp–Dekker [`two_prod`].
+/// Under `no_std`, delegates to exact Veltkamp--Dekker [`two_prod`].
 #[inline(always)]
 pub fn two_prod_fma(a: f64, b: f64) -> (f64, f64) {
     #[cfg(feature = "std")]
@@ -104,7 +104,7 @@ pub fn two_prod_fma(a: f64, b: f64) -> (f64, f64) {
     }
 }
 
-/// Boldo–Melquiond (IEEE TC 2008, Algorithm 5.4) round-to-odd exact software
+/// Boldo--Melquiond (IEEE TC 2008, Algorithm 5.4) round-to-odd exact software
 /// FMA returning the bitwise-exact IEEE-754 fused multiply-add `fma(a, b, c)`
 /// without hardware FMA instructions on normal inputs in range, falling back
 /// to `f64::mul_add` (under `std`) or `a * b + c` (under `no_std`) on extreme exponents.
@@ -162,7 +162,7 @@ pub fn exact_fma_ro(a: f64, b: f64, c: f64) -> f64 {
     y
 }
 
-/// Running Ogita–Rump–Oishi `Sum2` compensated accumulator.
+/// Running Ogita--Rump--Oishi `Sum2` compensated accumulator.
 ///
 /// Maintains `(sum, comp)` such that `sum + comp` approximates the exact sum
 /// to quadratic working precision (`O(u^2)`) with zero heap allocation and
@@ -259,7 +259,7 @@ impl Sum2 {
     }
 }
 
-/// Neumaier compensated sum accumulator (improved Kahan–Babuška).
+/// Neumaier compensated sum accumulator (improved Kahan--Babuska).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -329,7 +329,7 @@ pub fn dot_plain(x: &[f64], y: &[f64]) -> f64 {
     s
 }
 
-/// Strictly sequential left-to-right Ogita–Rump–Oishi `Sum2`.
+/// Strictly sequential left-to-right Ogita--Rump--Oishi `Sum2`.
 #[inline]
 pub fn sum2_seq(values: &[f64]) -> f64 {
     let mut acc = Sum2::new();
@@ -339,7 +339,7 @@ pub fn sum2_seq(values: &[f64]) -> f64 {
     acc.value()
 }
 
-/// Strictly sequential left-to-right Ogita–Rump–Oishi `Dot2` (FMA).
+/// Strictly sequential left-to-right Ogita--Rump--Oishi `Dot2` (FMA).
 #[inline]
 pub fn dot2_seq(x: &[f64], y: &[f64]) -> f64 {
     debug_assert_eq!(x.len(), y.len());
@@ -365,19 +365,34 @@ pub fn dot2_dekker(x: &[f64], y: &[f64]) -> f64 {
 // SOTA SIMD-accelerated Sum2 and Dot2 (AVX-512F -> AVX2+FMA -> NEON -> 4-way)
 // ============================================================================
 
-/// SIMD-accelerated Ogita–Rump–Oishi `Sum2` compensated sum.
+/// Shortest input the SIMD `Sum2` / `Dot2` kernels accept.
+///
+/// [`crate::tuned_profiles::default_cpu_profile`] records the validated
+/// unroll for this translation unit. The kernels keep their existing lane
+/// widths (AVX-512F 16, AVX2 8, NEON 4, scalar 4). The floor stays at least
+/// 16, so a 4-lane portable tile cannot move short vectors off the scalar
+/// path. A wider recorded tile only raises the floor.
+#[inline]
+const fn simd_dispatch_floor() -> usize {
+    let lanes = crate::tuned_profiles::default_cpu_profile().sum2_unroll_lanes as usize;
+    if lanes > 16 { lanes } else { 16 }
+}
+
+/// SIMD-accelerated Ogita--Rump--Oishi `Sum2` compensated sum.
 ///
 /// Uses runtime-dispatched AVX-512F (16 independent lanes), AVX2 (8 lanes),
 /// AArch64 NEON (4 lanes), or 4-way ILP unrolled scalar accumulators, combined
 /// via exact [`Sum2::merge`] tree reduction.
 #[inline]
 pub fn sum2(values: &[f64]) -> f64 {
-    if values.len() < 16 {
+    if values.len() < simd_dispatch_floor() {
         return sum2_seq(values);
     }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx512f") && values.len() >= 32 {
+        if std::is_x86_feature_detected!("avx512f")
+            && values.len() >= simd_dispatch_floor().saturating_mul(2)
+        {
             // Safety: runtime check confirmed AVX-512F.
             return unsafe { sum2_avx512(values) };
         }
@@ -393,7 +408,7 @@ pub fn sum2(values: &[f64]) -> f64 {
     sum2_unrolled4(values)
 }
 
-/// SIMD-accelerated Ogita–Rump–Oishi `Dot2` compensated dot product.
+/// SIMD-accelerated Ogita--Rump--Oishi `Dot2` compensated dot product.
 ///
 /// Uses runtime-dispatched AVX-512F (16 independent FMA+TwoSum lanes),
 /// AVX2+FMA (8 lanes), AArch64 NEON (4 lanes), or 4-way ILP unrolled scalar
@@ -401,12 +416,14 @@ pub fn sum2(values: &[f64]) -> f64 {
 #[inline]
 pub fn dot2(x: &[f64], y: &[f64]) -> f64 {
     assert_eq!(x.len(), y.len(), "dot2: slice lengths differ");
-    if x.len() < 16 {
+    if x.len() < simd_dispatch_floor() {
         return dot2_seq(x, y);
     }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx512f") && x.len() >= 32 {
+        if std::is_x86_feature_detected!("avx512f")
+            && x.len() >= simd_dispatch_floor().saturating_mul(2)
+        {
             // Safety: runtime check confirmed AVX-512F (includes FMA).
             return unsafe { dot2_avx512(x, y) };
         }
@@ -858,7 +875,7 @@ unsafe fn dot2_neon(x: &[f64], y: &[f64]) -> f64 {
 // Arbitrary K-fold compensated summation and dot product (SumK / DotK)
 // ============================================================================
 
-/// Ogita–Rump–Oishi `SumK` (Algorithm 4.8): \(K\)-fold precision compensated
+/// Ogita--Rump--Oishi `SumK` (Algorithm 4.8): \(K\)-fold precision compensated
 /// summation by applying \(K - 1\) VecSum error-free passes.
 ///
 /// For `k <= 1` falls back to plain sum; for `k == 2` uses SIMD [`sum2`];
@@ -889,7 +906,7 @@ pub fn sum_k(values: &[f64], k: usize) -> f64 {
     total
 }
 
-/// Ogita–Rump–Oishi `DotK` (Algorithm 5.10): \(K\)-fold precision compensated
+/// Ogita--Rump--Oishi `DotK` (Algorithm 5.10): \(K\)-fold precision compensated
 /// dot product (`k == 2` dispatches to SIMD [`dot2`]).
 pub fn dot_k(x: &[f64], y: &[f64], k: usize) -> f64 {
     assert_eq!(x.len(), y.len(), "dot_k: slice lengths differ");
@@ -971,7 +988,7 @@ pub fn gemm_dot2(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, out: &mut [
 /// Compensated sparse CSR residual `R = B - A * X` and optional `Abs = |A| * |X|`.
 ///
 /// Matches the exact FMA `TwoProduct` + `TwoSum` residual kernel used for
-/// iterative refinement and Skeel/Oettli–Prager backward-error certification.
+/// iterative refinement and Skeel/Oettli--Prager backward-error certification.
 /// `x`, `b`, `out_r`, and (when present) `out_abs` are row-major `m x rhs_cols`.
 #[allow(clippy::too_many_arguments)]
 pub fn csr_dot2_residual(

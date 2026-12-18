@@ -1,0 +1,62 @@
+{
+  "benchmark": "repro_sum_vs_xsum",
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "hostname": "rgam5terra",
+  "compiler": "gcc (GCC) 16.2.1 20260810",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cflags": "-O3 -march=native -ffp-contract=off -std=gnu11",
+  "rust_profile": "release opt-level=3 jobs=1",
+  "git_sha": "7efea44375480da914993e4f7228bdd5e5f5434b",
+  "git_dirty": true,
+  "date": "2026-12-17",
+  "threads": 1,
+  "timing": "best_of_15_ms",
+  "n": 1000000,
+  "distributions": [
+    {
+      "name": "uniform_0_1",
+      "n": 1000000,
+      "bits": "0x411e88840c71cbc2",
+      "rgsafemath_ms": 0.8433,
+      "xsum_large_ms": 0.8386,
+      "xsum_small_ms": 1.1289,
+      "bit_exact": true
+    },
+    {
+      "name": "narrow_signed",
+      "n": 1000000,
+      "bits": "0x4075288f4c1181d5",
+      "rgsafemath_ms": 0.5441,
+      "xsum_large_ms": 0.5621,
+      "xsum_small_ms": 1.0969,
+      "bit_exact": true
+    },
+    {
+      "name": "wide_mixed_exp_500",
+      "n": 1000000,
+      "bits": "0xdf90bee50f14b122",
+      "rgsafemath_ms": 0.4128,
+      "xsum_large_ms": 0.4126,
+      "xsum_small_ms": 1.3285,
+      "bit_exact": true
+    },
+    {
+      "name": "wide_mixed_exp_1000",
+      "n": 1000000,
+      "bits": "0xfec633998a26d359",
+      "rgsafemath_ms": 0.423,
+      "xsum_large_ms": 0.422,
+      "xsum_small_ms": 1.2769,
+      "bit_exact": true
+    },
+    {
+      "name": "adversarial_cancel",
+      "n": 1000000,
+      "bits": "0x410e848000000000",
+      "rgsafemath_ms": 0.4425,
+      "xsum_large_ms": 0.4498,
+      "xsum_small_ms": 1.3834,
+      "bit_exact": true
+    }
+  ]
+}

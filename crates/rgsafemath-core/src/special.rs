@@ -1,28 +1,28 @@
 // MIT License
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
-//! Certified special functions derived via Trefethen AAA / Möbius rational
+//! Certified special functions derived via Trefethen AAA / Mobius rational
 //! minimax, Sollya 8.0 `fpminimax`, and 106-bit EFT double-double compensation
 //! (100% `no_std`, zero `libm` dependency).
 //!
 //! Includes:
-//! - [`erfcx_certified`]: Single-branch, pole-free Möbius `(11, 11)` rational
-//!   minimax on `t = (x - 3) / (x + 3) ∈ [-1, 1]` (`exact_rel <= 1.09e-18`,
+//! - [`erfcx_certified`]: Single-branch, pole-free Mobius `(11, 11)` rational
+//!   minimax on `t = (x - 3) / (x + 3) in [-1, 1]` (`exact_rel <= 1.09e-18`,
 //!   `min Q(t) = 0.9014`, `< 0.508 ULP` across `[0, 1e150]`).
 //! - [`erfc_certified`] & [`erf_certified`]: Exact `two_prod(x, x)` splitting
-//!   plus unscaled `exp_dd_unscaled` + `erfcx_dd` with single Boldo–Melquiond
+//!   plus unscaled `exp_dd_unscaled` + `erfcx_dd` with single Boldo--Melquiond
 //!   round-to-odd scaling, eliminating the classic `exp(-x^2)` ~200-ULP rounding
-//!   catastrophe all the way down to the subnormal underflow cliff (`x ≈ 27.28`).
+//!   catastrophe all the way down to the subnormal underflow cliff (`x ~ 27.28`).
 //! - [`lambert_w0_certified`] & [`lambert_wm1_certified`]: 106-bit EFT
 //!   branch-point Puiseux expansion around `-1/e` (Corless et al. 1996) paired
 //!   with 106-bit double-double residual Halley polish (`< 0.51 ULP` globally).
-//! - [`phi1_certified`] & [`phi2_certified`]: Kassam–Trefethen (2005)
+//! - [`phi1_certified`] & [`phi2_certified`]: Kassam--Trefethen (2005)
 //!   exponential-integrator functions `(exp(x) - 1)/x` and `(exp(x) - 1 - x)/x^2`
 //!   via Sollya 8.0 `fpminimax` (`< 0.52 ULP`, zero cancellation near `0`).
 //! - [`sinpi_certified`] & [`cospi_certified`]: IEEE 754-2019 recommended
 //!   functions with exact integer/half-integer zeros and Sollya 8.0 `fpminimax`
 //!   polynomials (`< 0.51 ULP`).
-//! - [`log_add_exp_certified`] & [`log_sum_exp_certified`]: Blanchard–Higham–Mary
+//! - [`log_add_exp_certified`] & [`log_sum_exp_certified`]: Blanchard--Higham--Mary
 //!   (2021) max-shifted `Sum2` + `exp_certified` + `ln1p_certified`.
 
 use crate::eft::{Sum2, fast_two_sum, fma_f64, sum2, two_prod_fma, two_sum};
@@ -97,7 +97,7 @@ fn sqrt_f64(x: f64) -> f64 {
 // 1. Mobius (11, 11) c=3.0 Rational Minimax erfcx, erfc, erf (< 0.51 ULP)
 // ============================================================================
 
-/// Certified supnorm relative error of the Möbius `(11, 11)` rational core of
+/// Certified supnorm relative error of the Mobius `(11, 11)` rational core of
 /// [`erfcx_certified`] across `[0, +inf)` (`min Q(t) = 0.9014 > 0`, pole-free).
 pub const ERFCX_MOBIUS_REL_BOUND: f64 = 1.1e-18;
 
@@ -209,7 +209,7 @@ fn erfcx_pos_dd(x: f64) -> (f64, f64) {
 
 /// Certified scaled complementary error function `erfcx(x) = exp(x^2) * erfc(x)`.
 ///
-/// For `x >= 0`, uses a single-branch, pole-free Möbius `(11, 11)` rational
+/// For `x >= 0`, uses a single-branch, pole-free Mobius `(11, 11)` rational
 /// minimax on `t = (x - 3) / (x + 3)` with 106-bit EFT Horner evaluation,
 /// achieving `< 0.508 ULP` across `[0, 1e150]` with zero `exp` calls.
 /// For `x < 0`, evaluates `2 * exp(x^2) - erfcx(-x)` using exact `two_prod(x, x)`.
@@ -235,7 +235,7 @@ pub fn erfcx_certified(x: f64) -> f64 {
     }
     let (x2_hi, x2_lo) = two_prod_fma(ax, ax);
     let (eh, el, m) = exp_dd_unscaled(x2_hi);
-    // Multiply by exp(x2_lo) ≈ 1 + x2_lo + 0.5*x2_lo^2 (|x2_lo| < 1e-13).
+    // Multiply by exp(x2_lo) ~ 1 + x2_lo + 0.5*x2_lo^2 (|x2_lo| < 1e-13).
     let corr = x2_lo + 0.5 * x2_lo * x2_lo;
     let e_unscaled = dd_mul((eh, el), (1.0, corr));
     let two_e_hi = scale_pow2_exact_or_ro(e_unscaled.0, e_unscaled.1, m + 1);
@@ -269,8 +269,8 @@ fn erf_small_dd(x: f64) -> (f64, f64) {
 ///
 /// Splits `x^2 = h + l` exactly via [`two_prod_fma`] and combines unscaled
 /// `exp_dd_unscaled(-h) * (1 - l + l^2/2) * erfcx_pos_dd(x)` with a single
-/// Boldo–Melquiond round-to-odd scaling step, eliminating the ~200-ULP
-/// `exp(-x^2)` rounding cliff all the way to subnormal underflow (`x ≈ 27.28`).
+/// Boldo--Melquiond round-to-odd scaling step, eliminating the ~200-ULP
+/// `exp(-x^2)` rounding cliff all the way to subnormal underflow (`x ~ 27.28`).
 #[inline]
 #[must_use]
 pub fn erfc_certified(x: f64) -> f64 {
@@ -339,7 +339,7 @@ const E_LO: f64 = f64::from_bits(0x3ca4_d57e_e2b1_013a);
 pub const INV_E_HI: f64 = f64::from_bits(0x3fd7_8b56_362c_ef38);
 
 /// Exact Puiseux coefficients `c[k]` of `W((p^2/2 - 1)/e) = -1 + sum_{k=1}^{19} c[k] p^k`
-/// (Corless, Gonnet, Hare, Jeffrey & Knuth 1996, Adv. Comput. Math. 5, 329–359).
+/// (Corless, Gonnet, Hare, Jeffrey & Knuth 1996, Adv. Comput. Math. 5, 329--359).
 const LAMBERT_PUISEUX: [u64; 20] = [
     0x0000_0000_0000_0000, // c[0]
     0x3ff0_0000_0000_0000, // c[1] = 1
@@ -569,7 +569,7 @@ const PHI2_POLY: [u64; 11] = [
 const ONE_SIXTH_HI: f64 = f64::from_bits(0x3fc5_5555_5555_5555);
 const ONE_SIXTH_LO: f64 = f64::from_bits(0x3c65_5555_5555_5555);
 
-/// Certified Kassam–Trefethen exponential-integrator function
+/// Certified Kassam--Trefethen exponential-integrator function
 /// `phi_1(x) = (exp(x) - 1) / x` (`phi_1(0) = 1`, `< 0.52 ULP`, `no_std`).
 #[inline]
 #[must_use]
@@ -607,7 +607,7 @@ pub fn phi1_certified(x: f64) -> f64 {
     scale_pow2_exact_or_ro(qh, ql, k)
 }
 
-/// Certified Kassam–Trefethen exponential-integrator function
+/// Certified Kassam--Trefethen exponential-integrator function
 /// `phi_2(x) = (exp(x) - 1 - x) / x^2` (`phi_2(0) = 1/2`, `< 0.52 ULP`, `no_std`).
 #[inline]
 #[must_use]
@@ -628,6 +628,9 @@ pub fn phi2_certified(x: f64) -> f64 {
         let (cx_hi, cx_lo) = two_prod_fma(ONE_SIXTH_HI, x);
         let (s_hi, s_lo) = two_sum(0.5, cx_hi);
         return s_hi + (s_lo + cx_lo + ONE_SIXTH_LO * x + (x * x) * p);
+    }
+    if x < -1.0e18 {
+        return -1.0 / x;
     }
     if x < -40.0 {
         let (x2_hi, x2_lo) = two_prod_fma(x, x);
@@ -738,7 +741,7 @@ pub fn sinpi_certified(x: f64) -> f64 {
         return x;
     }
     let ax = abs_f64(x);
-    // Every binary64 with |x| >= 2^52 is an exact integer -> sinpi(x) = ±0.0.
+    // Every binary64 with |x| >= 2^52 is an exact integer -> sinpi(x) = +/-0.0.
     if ax >= 4_503_599_627_370_496.0 {
         return copysign_f64(0.0, x);
     }
@@ -925,11 +928,13 @@ pub fn sinhc_pair_certified(x: f64) -> (f64, f64) {
         return (sinhc, e_val);
     }
     // Overflow-safe shifted scaling for ax > 680 (exp(-2*ax) == 0 in binary64).
+    // Compute e_val directly from t so E(x) stays finite for |x| in [717, 723.6]
+    // where sinhc(x) itself genuinely overflows binary64.
     const SHIFT: f64 = 16.0;
     let t = exp_certified(ax - SHIFT);
     let half_exp_shift = 0.5 * exp_certified(SHIFT);
     let sinhc = (t / ax) * half_exp_shift;
-    let e_val = sinhc * ((ax - 1.0) / (ax * ax));
+    let e_val = ((t / (ax * ax)) * ((ax - 1.0) / ax)) * half_exp_shift;
     (sinhc, e_val)
 }
 
@@ -955,13 +960,13 @@ pub fn log_add_exp_certified(a: f64, b: f64) -> f64 {
     }
     let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
     let diff = lo - hi;
-    if diff < -40.0 {
+    if diff <= -746.0 {
         return hi;
     }
     hi + ln1p_certified(exp_certified(diff))
 }
 
-/// Compensated Blanchard–Higham–Higham (2021) `ln(sum_i exp(x_i))` using [`Sum2`],
+/// Compensated Blanchard--Higham--Higham (2021) `ln(sum_i exp(x_i))` using [`Sum2`],
 /// [`exp_certified`], and [`ln1p_certified`].
 ///
 /// Shifts by `m = max_i x_i` and excludes one occurrence of `m` from the sum
@@ -1032,10 +1037,10 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
 // 6. Runtime-Dispatched AVX-512F / AVX2+FMA Batched Special-Function Slices
 // ============================================================================
 
-/// Batched single-branch pole-free Möbius `(11, 11)` `erfcx_certified` over slices.
+/// Batched single-branch pole-free Mobius `(11, 11)` `erfcx_certified` over slices.
 ///
 /// Uses runtime-dispatched AVX-512F 8-wide or AVX2+FMA 4-wide 106-bit double-double
-/// Estrin evaluation for `x ∈ (0, 1e15]`, falling back to scalar [`erfcx_certified`]
+/// Estrin evaluation for `x in (0, 1e15]`, falling back to scalar [`erfcx_certified`]
 /// for negative, zero, asymptotic (`x > 1e15`), or NaN inputs. Preserves `< 0.508 ULP`.
 #[inline]
 pub fn erfcx_certified_slice(xs: &[f64], out: &mut [f64]) {
@@ -1065,7 +1070,7 @@ pub fn erfcx_certified_slice(xs: &[f64], out: &mut [f64]) {
     }
 }
 
-/// Batched Kassam–Trefethen `phi1_certified` over slices (`out[i] = phi1_certified(xs[i])`).
+/// Batched Kassam--Trefethen `phi1_certified` over slices (`out[i] = phi1_certified(xs[i])`).
 ///
 /// Uses AVX-512F 8-wide or AVX2+FMA 4-wide Sollya degree-12 evaluation when all lanes
 /// satisfy `|x| <= 0.5`.
@@ -1095,7 +1100,7 @@ pub fn phi1_certified_slice(xs: &[f64], out: &mut [f64]) {
     }
 }
 
-/// Batched Kassam–Trefethen `phi2_certified` over slices (`out[i] = phi2_certified(xs[i])`).
+/// Batched Kassam--Trefethen `phi2_certified` over slices (`out[i] = phi2_certified(xs[i])`).
 ///
 /// Uses AVX-512F 8-wide or AVX2+FMA 4-wide Sollya degree-12 evaluation when all lanes
 /// satisfy `|x| <= 0.5`.
@@ -2642,5 +2647,46 @@ mod tests {
         let (s710, e710) = sinhc_pair_certified(710.0);
         assert!(s710.is_finite() && s710 > s709, "s710={s710}");
         assert!(e710.is_finite() && e710 > 0.0, "e710={e710}");
+
+        // E(x) stays finite up to ~723.6 even where sinhc(x) itself overflows.
+        // E(720) = 0.5 * exp(704) * exp(16) * 719 / 720^3 ~= 4.739e306.
+        // The ratio is applied before exp(16) so the product does not overflow.
+        let (s720, e720) = sinhc_pair_certified(720.0);
+        assert!(s720.is_infinite(), "sinhc(720) genuinely overflows: {s720}");
+        let ref_e720 =
+            0.5 * (704.0_f64).exp() * (719.0 / (720.0 * 720.0 * 720.0)) * (16.0_f64).exp();
+        assert!(
+            e720.is_finite() && (e720 - ref_e720).abs() <= 8.0 * f64::EPSILON * ref_e720,
+            "e720={e720:e} ref={ref_e720:e}"
+        );
+    }
+
+    #[test]
+    fn log_add_exp_certified_preserves_small_hi_past_minus_40() {
+        let got = log_add_exp_certified(0.0, -41.0);
+        let expected = (-41.0_f64).exp().ln_1p();
+        assert!(
+            (got - expected).abs() <= 2.0 * f64::EPSILON * expected,
+            "got={got:e} expected={expected:e}"
+        );
+        // hi + ln1p(exp(lo - hi)) = 1e-50 + ln1p(exp(-100 - 1e-50)),
+        // which is 1e-50 + exp(-100) in binary64, not bare exp(-100).
+        let got2 = log_add_exp_certified(1.0e-50, -100.0);
+        let exp2 = 1.0e-50 + (-100.0_f64).exp();
+        assert!(
+            (got2 - exp2).abs() <= 4.0 * f64::EPSILON * exp2,
+            "got2={got2:e} exp2={exp2:e}"
+        );
+    }
+
+    #[test]
+    fn phi2_certified_large_negative_no_overflow() {
+        let v = phi2_certified(-1.0e200);
+        assert!(v.is_finite(), "phi2(-1e200)={v}");
+        assert!(
+            (v - 1.0e-200).abs() <= 2.0 * f64::EPSILON * 1.0e-200,
+            "v={v:e}"
+        );
+        assert_eq!(phi2_certified(f64::NEG_INFINITY), 0.0);
     }
 }

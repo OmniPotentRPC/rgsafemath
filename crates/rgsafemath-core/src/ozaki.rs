@@ -6,7 +6,7 @@
 //!
 //! Includes:
 //! - General binary64 Scheme II GEMM ([`ozaki2_gemm`], [`ozaki2_dot`]) using
-//!   flat contiguous transposed panels, 4×4 register-tiled `u128` accumulation
+//!   flat contiguous transposed panels, 4x4 register-tiled `u128` accumulation
 //!   with zero inner-loop modular reductions, compile-time 31-bit covering
 //!   primes, chunked `TwoSum` compensation (`MAX_CRT_CHUNK = 32_768`), optional
 //!   `rayon` parallelism, and outward-rounded entrywise forward-error bounds.
@@ -57,10 +57,10 @@ const SIGMA: u32 = 53;
 /// (`~2^124`) fits cleanly inside signed `i128` (`< 2^127`).
 pub const MAX_CRT_CHUNK: usize = 32_768;
 
-/// Six largest primes strictly below `2^21`. Their product `M ≈ 8.506e37`
+/// Six largest primes strictly below `2^21`. Their product `M ~ 8.506e37`
 /// (`< 2^126`, so `2*M < 2^127 = i128::MAX`) covers any signed integer dot
 /// product up to `MAX_CRT_CHUNK * 2^106`, while every modular product satisfies
-/// `a * b < 2^42` so `MAX_CRT_CHUNK * 2^42 = 2^57 << 2^64` — enabling pure
+/// `a * b < 2^42` so `MAX_CRT_CHUNK * 2^42 = 2^57 << 2^64` - enabling pure
 /// 64-bit AVX-512F (`_mm512_mul_epu32`) and AVX2 (`_mm256_mul_epu32`)
 /// accumulation with zero `u128` arithmetic and zero inner-loop divisions.
 const PRIMES_21: [u64; 6] = [
@@ -414,7 +414,14 @@ pub fn ozaki2_gemm_into(
     let u = unit_roundoff();
     let per_term = ((2.0 * u).next_up() + (u * u).next_up()).next_up();
 
-    let n_pad = (n + 15) & !15;
+    // Pad to a multiple of 16 so the AVX-512 panel (NR=16) and the AVX2
+    // panel (NR=8) both see aligned rows. A wider tile from
+    // `default_cpu_profile` only increases that multiple. It does not
+    // retile the SIMD bodies, and a portable build (NR=8) stays at 16.
+    let profile_nr = crate::tuned_profiles::default_cpu_profile().ozaki_nr as usize;
+    let align = if profile_nr > 16 { profile_nr } else { 16 };
+    debug_assert!(align.is_power_of_two());
+    let n_pad = (n + align - 1) & !(align - 1);
     let mut inv_col = vec![0.0_f64; n];
     for j in 0..n {
         if !col_nonfinite[j] {

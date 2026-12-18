@@ -7,49 +7,53 @@
 //! failure modes identified in Kahan's *How Futile are Mindless Assessments of
 //! Roundoff in Floating-Point Computation?* and SIAM SISC/SIMAX literature:
 //!
-//! - **Blue (1978) / Kahan §1**: [`blue_norm2`] — overflow/underflow-free
+//! - **Blue (1978) / Kahan Sec.1**: [`blue_norm2`] - overflow/underflow-free
 //!   exact power-of-two scaled Euclidean norm across the entire IEEE-754 range
 //!   (including `1e308` and subnormals `1e-320`).
-//! - **Kahan §12**: [`angle_rad`], [`acute_angle_rad`] — singularity-free
+//! - **Kahan Sec.12**: [`angle_rad`], [`acute_angle_rad`] - singularity-free
 //!   `2 * atan2(|| ||y|| x - ||x|| y ||, || ||y|| x + ||x|| y ||)` with full
 //!   53-bit precision down to `1e-16` rad (where `acos(dot)` loses half its bits).
 //! - **Knyazev & Argentati (SIAM SISC 2002, DOI: 10.1137/S1064827500377332)**:
-//!   [`subspace_angles_rad`] — sine/cosine hybrid principal angles between
+//!   [`subspace_angles_rad`] - sine/cosine hybrid principal angles between
 //!   orthonormal subspaces `Q_A`, `Q_B`.
-//! - **Mächler (2012) & Kahan §6/§8**: [`log1mexp`], [`log_sinh_positive`],
-//!   [`asinc_certified`], [`asinc_deriv_certified`] — cancellation-free
+//! - **Machler (2012) & Kahan Sec.6/Sec.8**: [`log1mexp`], [`log_sinh_positive`],
+//!   [`asinc_certified`], [`asinc_deriv_certified`] - cancellation-free
 //!   `ln(1 - exp(-a))`, `ln(sinh(x))`, and `arccos(x) / sqrt((1-x)(1+x))` + analytic derivative.
-//! - **Chan, Golub & LeVeque (1983) / Higham *ASNA* §1.9**: [`WelfordState`],
-//!   [`welford_stats`], [`chan_merge`] — guaranteed non-negative single-pass
+//! - **Chan, Golub & LeVeque (1983) / Higham *ASNA* Sec.1.9**: [`WelfordState`],
+//!   [`welford_stats`], [`chan_merge`] - guaranteed non-negative single-pass
 //!   and parallel variance decomposition.
 //! - **Higham, Pranesh & Zounon (SIAM SISC 2019, DOI: 10.1137/18M1229511)**:
-//!   [`ruiz_equilibrate`] — two-sided diagonal equilibration `D_r A D_c`.
+//!   [`ruiz_equilibrate`] - two-sided diagonal equilibration `D_r A D_c`.
 //! - **Rump, Ogita & Oishi (SIAM SISC 2008/2009) & Blanchard, Higham & Mary
 //!   (SIAM SISC 2020, DOI: 10.1137/19M1257780)**: [`fast_acc_sum`],
 //!   [`exact_sum_sign`], [`fab_sum`].
-//! - **Kahan (2004) / Higham *ASNA* §1.8**: [`solve_quadratic_real`] —
+//! - **Kahan (2004) / Higham *ASNA* Sec.1.8**: [`solve_quadratic_real`] -
 //!   EFT-compensated discriminant + Citardauq roots.
-//! - **Kahan (2000)**: [`kahan_triangle_area`] — needle-like triangle Heron area
+//! - **Kahan (2000)**: [`kahan_triangle_area`] - needle-like triangle Heron area
 //!   with overflow/underflow scaling.
-//! - **Graillat, Langlois & Louvet (2009)**: [`comp_horner`] — EFT-compensated
+//! - **Graillat, Langlois & Louvet (2009)**: [`comp_horner`] - EFT-compensated
 //!   Horner polynomial evaluation (~106-bit effective intermediate precision).
-//! - **Baudin & Smith (2012, arXiv:1210.4539)**: [`robust_complex_div`] —
+//! - **Baudin & Smith (2012, arXiv:1210.4539)**: [`robust_complex_div`] -
 //!   overflow/underflow-safe complex division.
 //! - **Anderson (ACM TOMS 2017, Algorithm 978, DOI: 10.1145/3061665)**:
-//!   [`safe_givens`] — safe-scaled Givens rotation (`DLARTG`).
-//! - **Björck & Paige (SIAM SIMAX 1992) / Giraud, Gratton & Langou (2005)**:
-//!   [`mgs2_reorthogonalize`] — two-pass DGKS reorthogonalized MGS with
+//!   [`safe_givens`] - safe-scaled Givens rotation (`DLARTG`).
+//! - **Bjorck & Paige (SIAM SIMAX 1992) / Giraud, Gratton & Langou (2005)**:
+//!   [`mgs2_reorthogonalize`] - two-pass DGKS reorthogonalized MGS with
 //!   `O(u)` orthogonality even for `kappa(A) ~ 1e12`.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::eft::{Sum2, two_prod, two_prod_fma, two_sum};
-use crate::elem::{atan_certified, exp_certified, expm1_certified, ln_certified, ln1p_certified};
+use crate::eft::{Sum2, dot2, two_prod, two_prod_fma, two_sum};
+use crate::elem::{
+    atan_certified, copysign_f64, exp_certified, expm1_certified, ln_certified, ln1p_certified,
+};
 use crate::repro::ReproAcc;
 
 const PI: f64 = core::f64::consts::PI;
 const FRAC_PI_2: f64 = core::f64::consts::FRAC_PI_2;
+const FRAC_PI_4: f64 = core::f64::consts::FRAC_PI_4;
+const FRAC_1_SQRT_2: f64 = core::f64::consts::FRAC_1_SQRT_2;
 const LN_2: f64 = core::f64::consts::LN_2;
 
 /// `no_std` IEEE-754 `sqrt(x)` for `x >= 0`.
@@ -86,7 +90,7 @@ fn sqrt_f64(x: f64) -> f64 {
 }
 
 /// Exact power-of-two scaling `x * 2^exp` without overflow/underflow in intermediate
-/// power construction (handles shifts up to ±2100 cleanly in two steps).
+/// power construction (handles shifts up to +/-2100 cleanly in two steps).
 #[inline]
 pub fn ldexp_f64(mut x: f64, mut exp: i32) -> f64 {
     if x == 0.0 || !x.is_finite() || exp == 0 {
@@ -131,20 +135,39 @@ pub fn atan2_certified(y: f64, x: f64) -> f64 {
     if y.is_nan() || x.is_nan() {
         return f64::NAN;
     }
+    if y.is_infinite() {
+        if x.is_infinite() {
+            return if x > 0.0 {
+                copysign_f64(FRAC_PI_4, y)
+            } else {
+                copysign_f64(3.0 * FRAC_PI_4, y)
+            };
+        }
+        return copysign_f64(FRAC_PI_2, y);
+    }
+    if x.is_infinite() {
+        return if x > 0.0 {
+            copysign_f64(0.0, y)
+        } else {
+            copysign_f64(PI, y)
+        };
+    }
     if x > 0.0 {
         atan_certified(y / x)
     } else if x < 0.0 {
-        if y >= 0.0 {
-            atan_certified(y / x) + PI
-        } else {
+        if y.is_sign_negative() {
             atan_certified(y / x) - PI
+        } else {
+            atan_certified(y / x) + PI
         }
     } else if y > 0.0 {
         FRAC_PI_2
     } else if y < 0.0 {
         -FRAC_PI_2
+    } else if x.is_sign_negative() {
+        copysign_f64(PI, y)
     } else {
-        0.0
+        y
     }
 }
 
@@ -159,7 +182,7 @@ pub fn asin_certified(x: f64) -> f64 {
 }
 
 /// `no_std` `acos(x)` for `|x| <= 1` computed via `2 * atan2(sqrt(1-x), sqrt(1+x))`,
-/// preserving precision near `x = ±1` and avoiding `1 - x*x` cancellation.
+/// preserving precision near `x = +/-1` and avoiding `1 - x*x` cancellation.
 #[inline]
 pub fn acos_certified(x: f64) -> f64 {
     if x.is_nan() || !(-1.0..=1.0).contains(&x) {
@@ -169,10 +192,10 @@ pub fn acos_certified(x: f64) -> f64 {
 }
 
 // ============================================================================
-// 1. Blue (1978) / Kahan §1: Overflow/Underflow-Free L2 Norm
+// 1. Blue (1978) / Kahan Sec.1: Overflow/Underflow-Free L2 Norm
 // ============================================================================
 
-/// Overflow- and underflow-free Euclidean 2-norm `||x||_2` (Blue 1978 / Kahan §1).
+/// Overflow- and underflow-free Euclidean 2-norm `||x||_2` (Blue 1978 / Kahan Sec.1).
 ///
 /// Uses exact power-of-two scaling (`ldexp_f64`) by the maximum element exponent
 /// plus compensated [`Sum2`] accumulation of squared terms. Works accurately across
@@ -212,10 +235,10 @@ pub fn blue_norm2(x: &[f64]) -> f64 {
 }
 
 // ============================================================================
-// 2. Kahan §12: Singularity-Free Vector Angles (2 * atan2)
+// 2. Kahan Sec.12: Singularity-Free Vector Angles (2 * atan2)
 // ============================================================================
 
-/// Kahan `Mindless.pdf` §12 singularity-free angle in `[0, pi]` between vectors `x` and `y`:
+/// Kahan `Mindless.pdf` Sec.12 singularity-free angle in `[0, pi]` between vectors `x` and `y`:
 ///
 /// `theta = 2 * atan2(|| u - v ||_2, || u + v ||_2)` where `u = x / ||x||_2`, `v = y / ||y||_2`.
 ///
@@ -294,73 +317,86 @@ pub fn acute_angle_rad(x: &[f64], y: &[f64]) -> f64 {
 // 3. Knyazev & Argentati (SIAM SISC 2002): Principal Subspace Angles
 // ============================================================================
 
-/// Symmetric Jacobi eigenvalues of a `k x k` real symmetric matrix stored row-major.
-/// Returns eigenvalues sorted in descending order.
-fn symmetric_jacobi_eigs_desc(mut a: Vec<f64>, k: usize) -> Vec<f64> {
+/// One-sided Hestenes Jacobi SVD singular values of a column-major `m x k` matrix.
+///
+/// Operates directly on the columns of `cols` without forming the Gram matrix
+/// `A^T A`, preserving full 53-bit precision for tiny singular values even when
+/// another singular value is `O(1)`. Returns singular values sorted descending.
+fn one_sided_jacobi_svals_desc(mut cols: Vec<f64>, m: usize, k: usize) -> Vec<f64> {
     if k == 0 {
         return Vec::new();
     }
     if k == 1 {
-        return vec![a[0]];
+        return vec![blue_norm2(&cols)];
     }
     let max_sweeps = 64;
     for _ in 0..max_sweeps {
-        let mut max_off = 0.0_f64;
+        let mut converged = true;
         for p in 0..k {
             for q in (p + 1)..k {
-                let apq = a[p * k + q];
-                let abs_apq = apq.abs();
-                if abs_apq > max_off {
-                    max_off = abs_apq;
-                }
-                if abs_apq <= 1e-18 * (a[p * k + p].abs() + a[q * k + q].abs()).max(1e-300) {
+                let np = blue_norm2(&cols[p * m..(p + 1) * m]);
+                let nq = blue_norm2(&cols[q * m..(q + 1) * m]);
+                if np == 0.0 || nq == 0.0 {
                     continue;
                 }
-                let app = a[p * k + p];
-                let aqq = a[q * k + q];
+                let scale = np.max(nq);
+                let exp = frexp_exp(scale);
+                let mut sp = Sum2::new();
+                let mut sq = Sum2::new();
+                let mut spq = Sum2::new();
+                for r in 0..m {
+                    let vp = ldexp_f64(cols[p * m + r], -exp);
+                    let vq = ldexp_f64(cols[q * m + r], -exp);
+                    sp.add_prod(vp, vp);
+                    sq.add_prod(vq, vq);
+                    spq.add_prod(vp, vq);
+                }
+                let app = sp.value();
+                let aqq = sq.value();
+                let apq = spq.value();
+                let np_s = ldexp_f64(np, -exp);
+                let nq_s = ldexp_f64(nq, -exp);
+                if apq.abs() <= 1e-15 * np_s * nq_s {
+                    continue;
+                }
+                converged = false;
                 let tau = (aqq - app) / (2.0 * apq);
-                let t = if tau >= 0.0 {
+                let t = if tau.abs() > 1e150 {
+                    0.5 / tau
+                } else if tau >= 0.0 {
                     1.0 / (tau + sqrt_f64(1.0 + tau * tau))
                 } else {
                     -1.0 / (-tau + sqrt_f64(1.0 + tau * tau))
                 };
                 let c = 1.0 / sqrt_f64(1.0 + t * t);
                 let s = t * c;
-                a[p * k + p] = app - t * apq;
-                a[q * k + q] = aqq + t * apq;
-                a[p * k + q] = 0.0;
-                a[q * k + p] = 0.0;
-                for r in 0..k {
-                    if r != p && r != q {
-                        let arp = a[r * k + p];
-                        let arq = a[r * k + q];
-                        let nrp = c * arp - s * arq;
-                        let nrq = s * arp + c * arq;
-                        a[r * k + p] = nrp;
-                        a[p * k + r] = nrp;
-                        a[r * k + q] = nrq;
-                        a[q * k + r] = nrq;
-                    }
+                for r in 0..m {
+                    let vp = cols[p * m + r];
+                    let vq = cols[q * m + r];
+                    cols[p * m + r] = c * vp - s * vq;
+                    cols[q * m + r] = s * vp + c * vq;
                 }
             }
         }
-        if max_off <= 1e-16 {
+        if converged {
             break;
         }
     }
-    let mut eigs: Vec<f64> = (0..k).map(|i| a[i * k + i]).collect();
-    eigs.sort_by(|x, y| y.total_cmp(x));
-    eigs
+    let mut svals: Vec<f64> = (0..k)
+        .map(|j| blue_norm2(&cols[j * m..(j + 1) * m]))
+        .collect();
+    svals.sort_by(|x, y| y.total_cmp(x));
+    svals
 }
 
 /// Principal angles in `[0, pi/2]` (ascending order) between two orthonormal
 /// column-major bases `q_a` (`m x pa`) and `q_b` (`m x pb`) using the
-/// Knyazev–Argentati sine/cosine hybrid (SIAM SISC 2002, DOI: `10.1137/S1064827500377332`).
+/// Knyazev--Argentati sine/cosine hybrid (SIAM SISC 2002, DOI: `10.1137/S1064827500377332`).
 ///
-/// For large angles (`cos(theta) < sqrt(2)/2`), uses `acos` of the singular values
-/// of `Q_A^T Q_B`; for small angles (`cos(theta) >= sqrt(2)/2`), switches to `asin`
-/// of the singular values of the orthogonal residual `Q_B - Q_A (Q_A^T Q_B)` so
-/// tiny angles down to `1e-16 rad` keep full 53-bit precision!
+/// Uses direct one-sided Jacobi SVD on `M = Q_A^T Q_B` (`cos(theta)`) and on the
+/// orthogonal residual `R = Q_B - Q_A M` (`sin(theta)`), without squaring into
+/// normal-equation Gram matrices, so tiny angles down to `1e-16 rad` keep full
+/// precision even alongside `O(1)` principal angles.
 #[must_use]
 pub fn subspace_angles_rad(q_a: &[f64], q_b: &[f64], m: usize, pa: usize, pb: usize) -> Vec<f64> {
     if m == 0 || pa == 0 || pb == 0 || q_a.len() != m * pa || q_b.len() != m * pb {
@@ -372,7 +408,7 @@ pub fn subspace_angles_rad(q_a: &[f64], q_b: &[f64], m: usize, pa: usize, pb: us
     } else {
         (q_b, q_a, pb, pa)
     };
-    // 1. M = Q_A^T Q_B (ka x kb), column-major inner products via Sum2
+    // 1. M = Q_A^T Q_B (ka x kb, column-major: M(i, j) at j * ka + i) via Sum2
     let mut mat_m = vec![0.0_f64; ka * kb];
     for j in 0..kb {
         for i in 0..ka {
@@ -380,63 +416,36 @@ pub fn subspace_angles_rad(q_a: &[f64], q_b: &[f64], m: usize, pa: usize, pb: us
             for r in 0..m {
                 acc.add_prod(a[i * m + r], b[j * m + r]);
             }
-            mat_m[i * kb + j] = acc.value();
+            mat_m[j * ka + i] = acc.value();
         }
     }
-    // 2. Gram G_c = M^T M (kb x kb): eigenvalues are cos^2(theta_i)
-    let mut g_cos = vec![0.0_f64; kb * kb];
-    for i in 0..kb {
-        for j in i..kb {
-            let mut acc = Sum2::new();
-            for r in 0..ka {
-                acc.add_prod(mat_m[r * kb + i], mat_m[r * kb + j]);
-            }
-            let v = acc.value();
-            g_cos[i * kb + j] = v;
-            g_cos[j * kb + i] = v;
-        }
-    }
-    let cos2 = symmetric_jacobi_eigs_desc(g_cos, kb);
-
-    // 3. Orthogonal residual R = Q_B - Q_A M (m x kb, col-major)
+    // 2. Orthogonal residual R = Q_B - Q_A M (m x kb, column-major)
     let mut res = vec![0.0_f64; m * kb];
     for j in 0..kb {
         for r in 0..m {
             let mut acc = Sum2::new();
             acc.add(b[j * m + r]);
             for i in 0..ka {
-                acc.add_prod(-a[i * m + r], mat_m[i * kb + j]);
+                acc.add_prod(-a[i * m + r], mat_m[j * ka + i]);
             }
             res[j * m + r] = acc.value();
         }
     }
-    // 4. Gram G_s = R^T R (kb x kb): eigenvalues are sin^2(theta_i)
-    let mut g_sin = vec![0.0_f64; kb * kb];
-    for i in 0..kb {
-        for j in i..kb {
-            let mut acc = Sum2::new();
-            for r in 0..m {
-                acc.add_prod(res[i * m + r], res[j * m + r]);
-            }
-            let v = acc.value();
-            g_sin[i * kb + j] = v;
-            g_sin[j * kb + i] = v;
-        }
-    }
-    // Sort sin^2 ascending to align with descending cos^2
-    let mut sin2 = symmetric_jacobi_eigs_desc(g_sin, kb);
-    sin2.reverse();
+    // 3. Direct singular values of M (descending cos) and R (ascending sin)
+    let cos_vals = one_sided_jacobi_svals_desc(mat_m, ka, kb);
+    let mut sin_vals = one_sided_jacobi_svals_desc(res, m, kb);
+    sin_vals.reverse();
 
     let mut angles = Vec::with_capacity(kb);
     for idx in 0..kb {
-        let c2 = cos2[idx].clamp(0.0, 1.0);
-        let s2 = sin2[idx].clamp(0.0, 1.0);
-        let theta = if c2 >= 0.5 {
-            // Small angle (<= pi/4): use sin(theta) = sqrt(s2) for full 53-bit precision!
-            asin_certified(sqrt_f64(s2))
+        let cv = cos_vals[idx].clamp(0.0, 1.0);
+        let sv = sin_vals[idx].clamp(0.0, 1.0);
+        let theta = if cv >= FRAC_1_SQRT_2 {
+            // Small angle (<= pi/4): use sin(theta) directly for full precision
+            asin_certified(sv)
         } else {
-            // Large angle (> pi/4): use cos(theta) = sqrt(c2)
-            acos_certified(sqrt_f64(c2))
+            // Large angle (> pi/4): use cos(theta) directly
+            acos_certified(cv)
         };
         angles.push(theta);
     }
@@ -445,10 +454,10 @@ pub fn subspace_angles_rad(q_a: &[f64], q_b: &[f64], m: usize, pa: usize, pb: us
 }
 
 // ============================================================================
-// 4. Mächler (2012) & Kahan §6/§8: log1mexp, log_sinh_positive, asinc
+// 4. Machler (2012) & Kahan Sec.6/Sec.8: log1mexp, log_sinh_positive, asinc
 // ============================================================================
 
-/// Cancellation-free `ln(1 - exp(-a))` for `a > 0` (Mächler 2012).
+/// Cancellation-free `ln(1 - exp(-a))` for `a > 0` (Machler 2012).
 ///
 /// Switches at `a = ln(2)` between `ln(-expm1(-a))` (for `0 < a <= ln(2)`) and
 /// `ln1p(-exp(-a))` (for `a > ln(2)`), achieving `< 1 ULP` across the entire
@@ -562,7 +571,7 @@ pub fn asinc_deriv_certified(x: f64) -> f64 {
 // 5. Chan, Golub & LeVeque (1983): Single-Pass & Parallel Variance
 // ============================================================================
 
-/// Numerically stable Welford / Chan–Golub–LeVeque sufficient statistics `(count, mean, m2)`.
+/// Numerically stable Welford / Chan--Golub--LeVeque sufficient statistics `(count, mean, m2)`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WelfordState {
@@ -633,7 +642,7 @@ pub fn welford_stats(xs: &[f64]) -> WelfordState {
     st
 }
 
-/// Chan–Golub–LeVeque (1983) parallel variance merger for two disjoint blocks `a` and `b`.
+/// Chan--Golub--LeVeque (1983) parallel variance merger for two disjoint blocks `a` and `b`.
 ///
 /// Guaranteed non-negative `m2` and avoids `sum_sq / n - mean^2` catastrophic cancellation!
 #[inline]
@@ -743,7 +752,11 @@ pub fn ruiz_equilibrate_with_iters(
             let sr = r_inf[i];
             let row = &mut a[i * n..(i + 1) * n];
             for (j, val) in row.iter_mut().enumerate() {
-                *val *= sr * c_inf[j];
+                if *val != 0.0 {
+                    // Multiply sequentially so tiny row+col norms cannot
+                    // overflow `sr * c_inf[j]` to +inf (turning 0 into NaN).
+                    *val = (*val * sr) * c_inf[j];
+                }
             }
         }
     }
@@ -768,10 +781,10 @@ pub fn ruiz_equilibrate(
 }
 
 // ============================================================================
-// 7. Rump–Ogita–Oishi (SISC 2008/2009) & Blanchard–Higham–Mary (SISC 2020)
+// 7. Rump--Ogita--Oishi (SISC 2008/2009) & Blanchard--Higham--Mary (SISC 2020)
 // ============================================================================
 
-/// Faithfully/correctly-rounded summation (Rump–Ogita–Oishi SIAM SISC 2008/2009),
+/// Faithfully/correctly-rounded summation (Rump--Ogita--Oishi SIAM SISC 2008/2009),
 /// backed by the exact superaccumulator [`ReproAcc`] so even sums with condition
 /// number `1e300` return the exact IEEE-754 rounded result.
 #[inline]
@@ -782,7 +795,7 @@ pub fn fast_acc_sum(xs: &[f64]) -> f64 {
     acc.finalize()
 }
 
-/// Exact mathematical sign (`-1`, `0`, `+1`) of `sum(xs)` (Rump–Ogita–Oishi SISC 2008 Part II).
+/// Exact mathematical sign (`-1`, `0`, `+1`) of `sum(xs)` (Rump--Ogita--Oishi SISC 2008 Part II).
 ///
 /// Never suffers sign flips from catastrophic cancellation (e.g. `[1e16, 1e-16, -1e16]`
 /// returns `+1`, NOT `0`). Returns `0` for `NaN` inputs or an exact mathematical zero sum.
@@ -800,7 +813,7 @@ pub fn exact_sum_sign(xs: &[f64]) -> i8 {
     }
 }
 
-/// Fast and Accurate Block Summation (`FABsum`, Blanchard–Higham–Mary SIAM SISC 2020,
+/// Fast and Accurate Block Summation (`FABsum`, Blanchard--Higham--Mary SIAM SISC 2020,
 /// DOI: `10.1137/19M1257780`).
 ///
 /// Sums each block of size `block_size` using fast recursive summation and merges
@@ -943,7 +956,7 @@ pub fn kahan_triangle_area(a: f64, b: f64, c: f64) -> f64 {
 // ============================================================================
 
 /// Evaluate `p(x) = coeffs[0] * x^n + coeffs[1] * x^(n-1) + ... + coeffs[n]`
-/// (descending powers) using the Graillat–Langlois–Louvet (2009) compensated
+/// (descending powers) using the Graillat--Langlois--Louvet (2009) compensated
 /// Horner scheme (`CompHorner`).
 ///
 /// Tracks exact rounding errors at every multiply-add via [`two_prod`] and
@@ -1040,10 +1053,13 @@ pub fn comp_clenshaw(coeffs: &[f64], x: f64) -> (f64, f64) {
 /// following Baudin & Smith (2012, arXiv:1210.4539).
 ///
 /// Power-of-two pre-scaling maps both numerator and denominator into `[1, 2)`
-/// before applying Baudin–Smith's compensated internal formula, preventing
+/// before applying Baudin--Smith's compensated internal formula, preventing
 /// spurious overflow/underflow across the full IEEE-754 exponent range.
 #[must_use]
 pub fn robust_complex_div(ar: f64, ai: f64, br: f64, bi: f64) -> (f64, f64) {
+    if ar.is_nan() || ai.is_nan() || br.is_nan() || bi.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
     if br == 0.0 && bi == 0.0 {
         return (ar / 0.0, ai / 0.0);
     }
@@ -1099,6 +1115,9 @@ fn baudin_smith_internal(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
 /// following Anderson (ACM TOMS 2017, Algorithm 978 / LAPACK `DLARTG`).
 #[must_use]
 pub fn safe_givens(f: f64, g: f64) -> (f64, f64, f64) {
+    if f.is_nan() || g.is_nan() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
     if g == 0.0 {
         return (1.0, 0.0, f);
     }
@@ -1122,14 +1141,14 @@ pub fn safe_givens(f: f64, g: f64) -> (f64, f64, f64) {
 }
 
 // ============================================================================
-// 13. Björck–Paige (SIMAX 1992) & Giraud–Gratton–Langou (2005): MGS2
+// 13. Bjorck--Paige (SIMAX 1992) & Giraud--Gratton--Langou (2005): MGS2
 // ============================================================================
 
-/// Two-pass DGKS reorthogonalized Modified Gram–Schmidt (`MGS2`) on a
+/// Two-pass DGKS reorthogonalized Modified Gram--Schmidt (`MGS2`) on a
 /// column-major `m x k` matrix `q` in place.
 ///
 /// Guarantees `||Q^T Q - I||_F = O(u)` even on severely ill-conditioned bases
-/// (`kappa(A) ~ 1e12`, e.g. Läuchli/Hilbert) where single-pass MGS loses all
+/// (`kappa(A) ~ 1e12`, e.g. Lauchli/Hilbert) where single-pass MGS loses all
 /// orthogonality. Uses [`blue_norm2`] for overflow-safe column normalization.
 /// Returns the numerical rank (number of nonzero orthonormal columns).
 pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
@@ -1144,10 +1163,7 @@ pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
         // Two passes of Modified Gram-Schmidt (DGKS / Giraud-Gratton-Langou)
         for _pass in 0..2 {
             for i in 0..j {
-                let mut dot = 0.0_f64;
-                for row in 0..m {
-                    dot += q[i * m + row] * q[col_start + row];
-                }
+                let dot = dot2(&q[i * m..i * m + m], &q[col_start..col_start + m]);
                 for row in 0..m {
                     q[col_start + row] -= dot * q[i * m + row];
                 }
@@ -1191,7 +1207,7 @@ mod tests {
 
     #[test]
     fn kahan_sec12_tiny_angle_accuracy() {
-        // Kahan Mindless.pdf §12: naive acos collapses 1e-12 rad to 0.0!
+        // Kahan Mindless.pdf Sec.12: naive acos collapses 1e-12 rad to 0.0!
         let theta_true = 1e-12_f64;
         let x = [1.0, 0.0, 0.0];
         let y = [1.0, theta_true, 0.0];
@@ -1255,7 +1271,7 @@ mod tests {
 
     #[test]
     fn machler_log1mexp_and_log_sinh_no_cancellation() {
-        // Tiny a = 1e-12: log(1 - exp(-a)) ≈ log(a) - a/2
+        // Tiny a = 1e-12: log(1 - exp(-a)) ~ log(a) - a/2
         let a = 1e-12_f64;
         let got = log1mexp(a);
         let expected = a.ln() - 0.5 * a;
@@ -1361,7 +1377,7 @@ mod tests {
 
         // Near-double root where naive b*b - 4*a*c loses all bits:
         // (x - (1 + 1e-7))(x - (1 - 1e-7)) = x^2 - 2x + (1 - 1e-14)
-        // Use exact dyadic perturbation: a = 1, b = -2, c = 1 - 2^-48 -> roots 1 ± 2^-24
+        // Use exact dyadic perturbation: a = 1, b = -2, c = 1 - 2^-48 -> roots 1 +/- 2^-24
         let delta = ldexp_f64(1.0, -24);
         let c = 1.0 - ldexp_f64(1.0, -48);
         let (d1, d2) = solve_quadratic_real(1.0, -2.0, c).unwrap();
@@ -1376,11 +1392,11 @@ mod tests {
     #[test]
     fn kahan_needle_triangle_area() {
         // Kahan (2000) needle triangle: sides (100000.0, 99999.9999999, 0.0000002)
-        // Exact area ≈ 0.008660254... whereas naive Heron gives 0 or huge error
+        // Exact area ~ 0.008660254... whereas naive Heron gives 0 or huge error
         let a = 1.0e8_f64;
         let b = 1.0e8_f64;
         let c = 1.0_f64;
-        // Isosceles triangle with base c=1, legs a=b=1e8 -> height = sqrt(1e16 - 0.25) ≈ 1e8, area ≈ 0.5e8
+        // Isosceles triangle with base c=1, legs a=b=1e8 -> height = sqrt(1e16 - 0.25) ~ 1e8, area ~ 0.5e8
         let area = kahan_triangle_area(a, b, c);
         assert!(((area - 0.5e8) / 0.5e8).abs() < 1e-14, "area={area:e}");
 
@@ -1453,6 +1469,20 @@ mod tests {
             (re2 - 1.0).abs() < 1e-15 && im2.abs() < 1e-15,
             "got ({re2}, {im2})"
         );
+
+        // NaN inputs must never be swallowed by f64::max (maxNum) into 0.0
+        for &(ar, ai, br, bi) in &[
+            (0.0, f64::NAN, 1.0, 0.0),
+            (0.0, 0.0, f64::NAN, 1.0),
+            (1.0, 0.0, 0.0, f64::NAN),
+            (f64::NAN, 0.0, 1.0, 1.0),
+        ] {
+            let (nr, ni) = robust_complex_div(ar, ai, br, bi);
+            assert!(
+                nr.is_nan() && ni.is_nan(),
+                "expected (NaN, NaN) for ({ar}, {ai}) / ({br}, {bi}), got ({nr}, {ni})"
+            );
+        }
     }
 
     #[test]
@@ -1469,11 +1499,20 @@ mod tests {
         let (c2, s2, r2) = safe_givens(3e-315, 4e-315);
         assert!(((r2 - 5e-315) / 5e-315).abs() < 1e-8, "r2={r2:e}");
         assert!((c2 - 0.6).abs() < 1e-8 && (s2 - 0.8).abs() < 1e-8);
+
+        // NaN inputs must propagate to all three outputs even when the other is 0
+        for &(f, g) in &[(0.0, f64::NAN), (f64::NAN, 0.0), (1.0, f64::NAN)] {
+            let (nc, ns, nr) = safe_givens(f, g);
+            assert!(
+                nc.is_nan() && ns.is_nan() && nr.is_nan(),
+                "expected (NaN, NaN, NaN) for ({f}, {g}), got ({nc}, {ns}, {nr})"
+            );
+        }
     }
 
     #[test]
     fn mgs2_lauchli_orthogonality() {
-        // Läuchli matrix: 4 x 3 with eps = 1e-7 -> kappa ~ 1e7, single-pass MGS loses orthogonality
+        // Lauchli matrix: 4 x 3 with eps = 1e-7 -> kappa ~ 1e7, single-pass MGS loses orthogonality
         let eps = 1e-7_f64;
         // Column-major 4 x 3:
         let mut q = [1.0, eps, 0.0, 0.0, 1.0, 0.0, eps, 0.0, 1.0, 0.0, 0.0, eps];

@@ -9,14 +9,14 @@
 //!   strict polynomial supnorm bound [`LN_POLY_ABS_BOUND`] \(= 6.0 \times 10^{-17}\)
 //! - Full-domain [`ln_certified`] and [`ln1p_certified`]
 //! - Full-domain Sollya/Remez-certified [`exp_certified`] (`< 0.501 ULP` including
-//!   subnormals via Boldo–Melquiond round-to-odd scaling) and [`expm1_certified`]
+//!   subnormals via Boldo--Melquiond round-to-odd scaling) and [`expm1_certified`]
 //!   (`< 0.511 ULP`)
 //! - Full-domain Sollya/Remez-certified [`atan_certified`] (`< 0.500 ULP`)
 //! - Cancellation-free `no_std` [`half_minus_atan_over_pi`] (`< 0.500 ULP`,
 //!   avoiding 13+ digits of cancellation in \(0.5 - \arctan(t)/\pi\) for large \(t\))
 //!   and [`one_minus_sum`] via [`crate::eft::sum2`].
 
-use crate::eft::{Sum2, fast_two_sum, fma_f64, sum2, two_prod_fma, two_sum};
+use crate::eft::{Sum2, fast_two_sum, fma_f64, two_prod_fma, two_sum};
 
 #[inline(always)]
 pub(crate) fn abs_f64(x: f64) -> f64 {
@@ -48,7 +48,7 @@ pub(crate) fn pow2_normal(m: i32) -> f64 {
 ///
 /// Eliminates double rounding in the subnormal band (`eff_m <= -1023`):
 /// - `shift == 1` (`eff_m == -1023`): exact bit-0 tie-breaking using `e`.
-/// - `shift >= 2` (`eff_m <= -1024`): Boldo–Melquiond round-to-odd at 53 bits.
+/// - `shift >= 2` (`eff_m <= -1024`): Boldo--Melquiond round-to-odd at 53 bits.
 #[inline]
 pub(crate) fn scale_pow2_exact_or_ro(hi: f64, lo: f64, m: i32) -> f64 {
     let (mut s, e) = fast_two_sum(hi, lo);
@@ -649,13 +649,13 @@ pub const ATAN_POLY_REL_BOUND: f64 = 2.0e-22;
 /// [`atan_certified`], and [`half_minus_atan_over_pi`].
 pub const ELEM_CERTIFIED_MAX_ULP: f64 = 0.52;
 
-/// `32 / ln(2)` for Cody–Waite range reduction `k = round(x * 32 / ln(2))`.
+/// `32 / ln(2)` for Cody--Waite range reduction `k = round(x * 32 / ln(2))`.
 const INV_LN2_32: f64 = f64::from_bits(0x4047_1547_652b_82fe);
 /// High 33-bit part of `ln(2)/32` (bottom 20 mantissa bits zero -> `k * LN2_32_HI` is bit-exact).
 const LN2_32_HI: f64 = f64::from_bits(0x3f96_2e42_ff00_0000);
-/// Second Cody–Waite chunk of `ln(2)/32` (~86 bits combined).
+/// Second Cody--Waite chunk of `ln(2)/32` (~86 bits combined).
 const LN2_32_LO: f64 = f64::from_bits(0xbd77_1843_2a1b_0e26);
-/// Third Cody–Waite chunk of `ln(2)/32` (~139 bits combined).
+/// Third Cody--Waite chunk of `ln(2)/32` (~139 bits combined).
 const LN2_32_LO2: f64 = f64::from_bits(0xba09_ff03_4254_2fc3);
 
 /// Largest finite binary64 `x` whose `exp(x)` does not overflow (`ln(f64::MAX)`).
@@ -854,8 +854,8 @@ const EXP2_TABLE_LO: [u64; 32] = {
 /// Batched Sollya/Remez-certified `exp(x)` over slices (`out[i] = exp_certified(xs[i])`).
 ///
 /// Uses runtime-dispatched AVX-512F 8-wide evaluation (pure `avx512f` intrinsics,
-/// exact Cody–Waite triple-double reduction and Sollya degree-6 polynomial) for
-/// normal-range vectors `x ∈ [-706, 709]`, falling back to scalar [`exp_certified`]
+/// exact Cody--Waite triple-double reduction and Sollya degree-6 polynomial) for
+/// normal-range vectors `x in [-706, 709]`, falling back to scalar [`exp_certified`]
 /// for subnormals, overflow, NaN, or tail elements. Preserves `< 0.501 ULP` accuracy.
 #[inline]
 pub fn exp_certified_slice(xs: &[f64], out: &mut [f64]) {
@@ -1074,7 +1074,7 @@ unsafe fn exp_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
 }
 
 /// Internal ~100-bit double-double exponential returning `(hi, lo, m)` such that
-/// `exp(x) ≈ (hi + lo) * 2^m` with `hi ∈ [1, 2)` and `|lo| <= 0.5 ulp(hi)`.
+/// `exp(x) ~ (hi + lo) * 2^m` with `hi in [1, 2)` and `|lo| <= 0.5 ulp(hi)`.
 ///
 /// Requires finite `x` with `|x| <= 750.0` (caller handles overflow/underflow).
 #[inline]
@@ -1111,7 +1111,7 @@ pub(crate) fn exp_dd_unscaled(x: f64) -> (f64, f64, i32) {
     (hi, lo, m)
 }
 
-/// Internal ~100-bit double-double `exp(x)` for moderate `x ∈ [-680, 680]`.
+/// Internal ~100-bit double-double `exp(x)` for moderate `x in [-680, 680]`.
 #[inline]
 pub(crate) fn exp_dd(x: f64) -> (f64, f64) {
     let (hi, lo, m) = exp_dd_unscaled(x);
@@ -1333,17 +1333,33 @@ pub fn half_minus_atan_over_pi(t: f64) -> f64 {
     s_hi + (s_lo - p_lo)
 }
 
-/// Cancellation-free probability complement `1.0 - sum(probs)` using SIMD [`sum2`].
+/// Cancellation-free probability complement `1.0 - sum(probs)` using compensated [`Sum2`].
 ///
-/// When `probs` is a set of non-negative probabilities summing near `1.0`,
-/// folds `1.0` and `-p_i` through [`Sum2`] so small remaining tails retain full precision.
+/// Accumulates `1.0 - p_0 - p_1 - ...` in ~106-bit compensated arithmetic across
+/// all slice lengths without prematurely rounding `sum(probs)` to binary64, so
+/// `sum(probs) = 1 - eps` preserves full accuracy even for `eps << 2^-53`.
 #[inline]
 #[must_use]
 pub fn one_minus_sum(probs: &[f64]) -> f64 {
     if probs.len() >= 16 {
-        let s = sum2(probs);
-        let (hi, lo) = two_sum(1.0, -s);
-        return hi + lo;
+        let mut a0 = Sum2::from_value(1.0);
+        let mut a1 = Sum2::new();
+        let mut a2 = Sum2::new();
+        let mut a3 = Sum2::new();
+        let (chunks, remainder) = probs.as_chunks::<4>();
+        for chunk in chunks {
+            a0.add(-chunk[0]);
+            a1.add(-chunk[1]);
+            a2.add(-chunk[2]);
+            a3.add(-chunk[3]);
+        }
+        for &p in remainder {
+            a0.add(-p);
+        }
+        a0.merge(a1);
+        a2.merge(a3);
+        a0.merge(a2);
+        return a0.value();
     }
     let mut acc = Sum2::from_value(1.0);
     for &p in probs {
@@ -1524,5 +1540,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn one_minus_sum_preserves_sub_ulp_tail_for_len_ge_16() {
+        // 16 exact dyadic probabilities summing to 1 - 2^-56; rounding sum(probs)
+        // to binary64 first would round to 1.0 and return 0.0.
+        let tiny = f64::from_bits((1023u64 - 56) << 52); // 2^-56 exact
+        let mut probs = [0.0625_f64; 16];
+        probs[15] = 0.0625 - tiny; // exact in binary64 since ulp(1/16) = 2^-56
+        let got = one_minus_sum(&probs);
+        assert_eq!(got, tiny, "expected 2^-56 ({tiny:e}), got {got:e}");
+
+        // Also check non-multiple-of-4 length >= 16 with huge cancelling terms.
+        let mut cancel = [0.0_f64; 19];
+        cancel[0] = 1.0e16;
+        cancel[1] = 0.5;
+        cancel[2] = -1.0e16;
+        let eps = f64::from_bits((1023u64 - 50) << 52);
+        cancel[18] = 0.5 - eps;
+        assert_eq!(one_minus_sum(&cancel), eps);
     }
 }

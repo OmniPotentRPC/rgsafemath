@@ -10,7 +10,7 @@ Or build locally with =maturin=:
 
 #+BEGIN_SRC bash
 maturin develop --release
-pytest tests/python/test_rgsafemath.py
+pytest tests/python/
 #+END_SRC
 
 * Compensated reductions and Ozaki-II

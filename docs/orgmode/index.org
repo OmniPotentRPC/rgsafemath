@@ -106,9 +106,11 @@ against silent floating-point contraction (=-ffp-contract=fast=, =-ffast-math=).
       :link: howto/hpc_mpi_ucx_capnp
       :link-type: doc
 
-      560-byte ``no_std``, ``#[repr(C)]`` 67-limb radix-:math:`2^{32}`
-      superaccumulator. **2.00 Gelem/s** on AVX-512F with 0-bit identical MPI,
-      ``LD_PRELOAD`` PMPI, UCX UCP, and Cap'n Proto merges.
+      552-byte ``no_std``, ``#[repr(C)]`` 67-limb radix-:math:`2^{32}`
+      superaccumulator. The v0.4.0 AVX-512F path measured **2.00 Gelem/s**.
+      ``repro_sum`` is that finite sum. ``repro_dot`` is the exact
+      full-exponent dot. MPI, PMPI, UCX, and Cap'n Proto stay bit-identical
+      for ``repro_sum``.
 
    .. grid-item-card:: 3. Sollya & AAA-Mobius Special Fns
       :link: reference/kernels
@@ -130,9 +132,9 @@ against silent floating-point contraction (=-ffp-contract=fast=, =-ffast-math=).
       :link: explanation/architecture_and_math
       :link-type: doc
 
-      Outward-rounded ``Interval``, ``ErrorClass`` budgets, ``f16``/``bf16``
-      exhaustive reductions, and a zero-dependency exact dyadic-rational oracle
-      (``exact_sum_f64``, ``exact_dot_f64``).
+      Tight 1 ULP finite ``Interval`` (``+``, ``-``, ``*``, ``div_scalar``,
+      ``square``) on AVX-512F, portable, and ``no_std`` builds, plus
+      ``ErrorClass`` budgets and ``exact_sum_f64`` / ``exact_dot_f64``.
 
    .. grid-item-card:: 6. Q16.112 Multi-Vendor GEMM & Cholesky
       :link: explanation/ozaki_and_hardware

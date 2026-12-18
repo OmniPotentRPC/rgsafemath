@@ -171,11 +171,45 @@ Module summary
   ``sincospi_certified``, ``sincospi_certified_slice``, ``sinhc_pair_certified``, ``log_add_exp_certified``,
   ``log_sum_exp_certified``.
 
-- ``rgsafemath_core::cert``: ``gamma``, ``ErrorClass``, ``Interval``, ``exact_sum_f64``, ``exact_dot_f64``.
+- ``rgsafemath_core::cert``: ``gamma``, ``ErrorClass``, ``Interval`` (tight 1 ULP outward on finite ``+``, ``-``, ``\*``, ``div_scalar``,
+  and dependency-aware ``square()``; AVX-512F embedded rounding when that target
+  is compiled in and ``portable`` is off, otherwise the portable residual,
+  including ``no_std``), ``exact_sum_f64``, ``exact_dot_f64``.
 
-- ``rgsafemath_core::repro``: ``ReproAcc`` (560-byte ``no_std``, ``#[repr(C)]`` signed
-  radix-2^32 superaccumulator),
-  ``repro_sum`` (with 9-limb small-slice fast path), ``repro_dot``.
+- ``rgsafemath_core::exact``: ``gemm_exact_residual``, ``DenseResidualError``.
+
+- ``rgsafemath_core::goal_cert``:
+  ``goal_cert_gp_posterior``, ``goal_cert_pcg_refine``, ``GoalCertResult``,
+  ``GoalCertGpBounds``, ``GoalCertRefineResult``, ``GoalCertError``.
+
+- ``rgsafemath_core::centered_crt``: ``CenterMode``, ``ExactGemmSelect``,
+  ``centered_crt_gemm_i64``, ``centered_crt_recommended_mode``,
+  ``exact_gemm_dispatch``,
+  ``output_lattice_pack_residues``, ``output_lattice_mod_add_inplace``, ``output_lattice_finalize_from_residues``, ``output_lattice_exact_gemm``.
+
+- ``rgsafemath_core::tuned_profiles``: ``CpuTunedProfile``, ``GpuTunedProfile``,
+  ``default_cpu_profile``, ``ZEN5_AVX512_PROFILE``, ``X86_AVX2_PROFILE``,
+  ``ARM_NEON_PROFILE``,
+  ``PORTABLE_PROFILE``, ``RTX5070_SM120_PROFILE``, ``A100_SM80_PROFILE``.
+
+- ``rgsafemath_core::ordered``: opt-in ``OrderedF64``, ``OrderedOp``, ``OrderedError``
+  (logical-position balanced-tree reductions with RGO1 wire format).
+
+- ``rgsafemath_core::repro``: ``ReproAcc`` (552-byte ``no_std``, ``#[repr(C)]`` signed
+  radix-2^32 superaccumulator, canonical quiet NaN ``0x7ff8_0000_0000_0000``).
+  ``repro_sum`` is reproducible finite summation: one nearest-even rounding,
+  invariant under permutation and partition.
+  ``repro_dot`` is not that contract.
+  Ordinary products use ``two_prod`` plus ``ReproAcc``.
+  Underflow and overflow cancellation use a lazy exact base-2^-2148 accumulator,
+  then the same single rounding and the same canonical NaN.
+  With ``std``, slices of length at least 4096 use one 4096-bucket mixed-exponent
+  pass aimed at Neal ``xsum_large`` parity.
+  The 2026-12-17 receipt ``benchmarks/results/xsum_parity_9950x.json`` (Ryzen 9
+  9950X, ``N = 1000000``, one thread, best of 15) is bit-identical to ``xsum_large``
+  on its five streams.
+  Times span 0.413 ms to 0.843 ms, against 0.413 ms to 0.839 ms.
+  That file is marked ``git_dirty``, so it is not a clean-tree release number.
 
 - ``rgsafemath_core::half``: IEEE-754 ``f16`` (``binary16``) and ``bf16`` (``bfloat16``) conversions and compensated/reproducible reductions (``sum_f16_certified``, ``sum_bf16_certified``, ``repro_sum_f16``, ``repro_sum_bf16``, ``dot_f16_certified``, ``dot_bf16_certified``, ``gemm_f16_certified``, ``gemm_bf16_certified``).
 
@@ -235,3 +269,174 @@ Measured on AMD Ryzen 9 9950X (OpenMPI 5 + UCX, GNU MPFR-106, Google Highway
     +--------------------------------------------+------------------+----------------------------------------+----------------------------------------------------+
     | JAX XLA FFI ``sum2`` (``jit``)             | N=65,536         | 9.83 us (1.09x vs ``jnp.sum``)         | Bit-exact with ``torch.compile``                   |
     +--------------------------------------------+------------------+----------------------------------------+----------------------------------------------------+
+
+The ``repro_sum`` row is the v0.4.0 AVX-512F measurement at ``N = 65536``.
+It is not the single-pass 4096-bucket comparison against Neal's ``xsum_large``.
+That comparison is ``benchmarks/results/xsum_parity_9950x.json``.
+
+Exact GEMM, centered CRT, and goal certificates
+-----------------------------------------------
+
+``exact_gemm_dispatch`` rounds finite ``A*B`` once, to nearest even.
+Five selectors share that binary64 result: ``Auto``, ``BoundedLimb`` (the direct
+deferred-carry dense engine), ``SparsePanel``, ``OutputLatticeCrt``, and
+``OutputLatticeLowByte``.
+C ``rgsafemath_exact_gemm`` uses codes 0 through 4.
+Code 1 is ``RGSAFEMATH_EXACT_GEMM_BOUNDED_LIMBS``.
+Code 4 is ``RGSAFEMATH_EXACT_GEMM_SPARSE_PANEL``.
+Codes 2 and 3 are the output-lattice CRT, without and with the mod-256 channel.
+Python names are ``auto``, ``bounded_limbs``, ``sparse_panel``, ``output_lattice_crt``,
+and ``output_lattice_sparse_low_byte``.
+``centered_crt_gemm_i64`` is not one of those codes.
+``residue_gemm_mod_u8`` is the VNNI residue microkernel.
+``integrations/autotune/`` is an offline Kernel Tuner sweep.
+A tile is timed only after its oracle passes, and a deliberately lossy kernel
+must be rejected.
+``emit_profiles.py`` writes ``tuned_profiles``.
+``benchmarks/results/autotune_cpu_9950x.json`` is the Ryzen 9 9950X AVX-512F sweep
+(``avx512f`` true, lossy control rejected).
+On the largest measured length, ``sum2`` is 6.18x and ``dot2`` is 2.29x versus the
+untuned tile.
+The verified CPU ``ozaki2_crt`` tile (``m = n = 96``, ``k = 256``, ``s = 14``) is 1.38x.
+``ZEN5_AVX512_PROFILE`` is that measurement (``sum2`` unroll 32 / prefetch 256,
+``dot2`` unroll 32 / prefetch 128, Ozaki ``MR = 6``, ``NR = 16``, ``KC = 256``).
+``benchmarks/results/autotune_gpu_rtx5070.json`` is the RTX 5070 (``sm_120``) Kernel
+Tuner sweep (lossy negative control rejected).
+The Ozaki-II CRT GPU kernel (``s = 14``, ``128x128x256``) has 81 verified profiles.
+The winning tile is
+``(BLOCK_M = 32, BLOCK_N = 32, K_CHUNK = 128, CRT_UNROLL = 4)`` at ``0.724 ms``.
+The GPU ``ReproAcc`` 67-limb reduction (``N = 65536``) has 24 verified profiles.
+The winning config is
+``(BLOCK_SIZE = 512, ITEMS_PER_THREAD = 4, STAGE_STRATEGY = 0)`` at ``0.0487 ms``,
+bit-exact with CPU ``repro_sum``.
+``RTX5070_SM120_PROFILE`` in ``tuned_profiles.rs`` stores both winning configs.
+``X86_AVX2_PROFILE`` stays a conservative AVX2 tile.
+``benchmarks/results/exact_gemm_9950x.json`` is the Ryzen 9 9950X receipt
+(``bit_exact: true`` on every engine).
+``dense96x768x96``:
+``bounded_limbs`` 7.86 ms, ``gemm_exact_residual`` 8.21 ms, ``sparse_panel`` 10.75 ms,
+``output_lattice_crt`` 13.27 ms, ``auto`` 14.37 ms.
+``half_dense96x768x96``: ``sparse_panel`` 3.83 ms, ``output_lattice_crt`` 10.62 ms,
+``auto`` 12.03 ms, ``gemm_exact_residual`` 19.56 ms, ``bounded_limbs`` 20.79 ms.
+``sparse_lu_panel96``:
+``sparse_panel`` 0.190 ms, ``gemm_exact_residual`` 0.210 ms, ``auto`` 0.215 ms, ``bounded_limbs``
+0.687 ms, ``output_lattice_crt`` 5.57 ms.
+
+``centered_crt_gemm_i64`` returns one exact integer product.
+The six modes are ``Zero``, ``Fp32``, ``Fp64``, ``Mean``, ``MeanFp32``, and ``MeanFp64``.
+They change the proved radius, not the integer.
+``centered_crt_recommended_mode`` picks the cheapest mode.
+The C ABI splits each i128 into ``out_hi`` and ``out_lo``.
+Python returns a Python int, or an object array, plus the pass count.
+
+``output_lattice_pack_residues`` packs channel-major uint8 residues.
+``output_lattice_mod_add_inplace`` adds them modulo an odd lattice modulus.
+Modulus 256 is wrapping byte addition.
+``output_lattice_finalize_from_residues`` rounds once, to nearest even.
+``rgsafemath_mpi_reduce_output_lattice_residues`` reduces those bytes.
+The ``MPI_Op`` is commutative.
+The root rounds only after that reduction.
+Garner reconstruction stays inside the finalize step.
+
+``goal_cert_gp_posterior`` returns sharp Loewner mean and variance intervals for an approximate solve of SPD ``K >`` diag(noise\_floor)
+> 0=.
+A coarse Ozaki-II Cholesky factor is one allowed preconditioner.
+It does not have to be a factor of ``K``.
+The residual is ``gemm_exact_residual``.
+Grams and quadratic forms use ``repro_dot``.
+The Python result stays a 5-tuple.
+``goal_cert_unfinished_queries`` lists columns past ``(tau_mu, tau_var)``.
+``goal_cert_pcg_refine`` runs selective PCG on those columns and stops by the same
+rule.
+Column 0 stays active only while a mean half-width still misses ``tau_mu``.
+The C ABI can write an optional unfinished mask.
+A non-positive coarse pivot returns ``RGSAFEMATH_ERR_PIVOT`` and does not run PCG.
+``benchmarks/results/interval_tight_9950x.json`` records 82064 passing exact
+rational oracle cases on a Ryzen 9 9950X across 5 builds: AVX-512F embedded
+rounding, portable and ``no_std`` Dekker residuals, and portable and ``no_std`` FMA
+intrinsics.
+``benchmarks/results/gpridge_e2e_rtx5070.json`` is the DD-verified RTX 5070
+end-to-end receipt (``sm_120``, CUDA 13.4) at ``N = 1040``, ``2048``, and ``4096``,
+against cuSOLVER FP64 and RIKEN GEMMul8.
+It is a separate receipt from the older ``N = 8192`` factor-only 3.17x--3.53x
+figure.
+Of 39 method rows, the three ``goal_cert_s8`` rows return a nonzero ``info`` and a
+null NLML.
+The other 36 converged runs, including goal-certified FP64 and CRT PCG, all have
+``mean_err_within_half: true``.
+
+``default_cpu_profile`` reads compile-time target features, not CPUID.
+It selects ``ZEN5_AVX512_PROFILE``, ``X86_AVX2_PROFILE``, ``ARM_NEON_PROFILE``, or
+``PORTABLE_PROFILE``.
+``sum2`` and ``dot2`` keep their existing SIMD lane widths.
+A wider recorded tile only raises the short-vector floor and Ozaki padding.
+``RTX5070_SM120_PROFILE`` stores the measured ``autotune_gpu_rtx5070.json`` winners.
+``A100_SM80_PROFILE`` is the ``sm_80`` architectural default.
+
+JAX row batches use ``axis``, ``keepdims``, ``jit``, nested ``vmap``, and ``grad``.
+``mode``"repro"= and ``mode``"accurate"= require strict ``float64``.
+The CPU shared library is ``integrations/jax_ffi/rgsafemath_jax_ffi.cpp``.
+It is not a default CMake or Meson target.
+JAX CUDA handlers live in ``integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu``.
+Buffers stay device-resident float64, on the XLA platform stream.
+That unit does not stage through the host and does not call ``cudaMemcpy``.
+PyTorch refuses a device with no native kernel via ``DeviceContractError``.
+CUDA loads ``librgsafemath_cuda_ops.so`` through ``register_cuda_ops``.
+CPU tensors use DLPack into the same Rust kernels.
+
+Correctly rounded dense residual
+--------------------------------
+
+Use ``gemm_exact_residual(A, B, C)`` in Python or C++20, or
+``rgsafemath_gemm_exact_residual`` in C, when the residual must be the
+nearest-even binary64 value of the exact real expression ``C - A @ B``.
+This is a separate, opt-in CPU operation.
+``DeferredDense`` always uses deferred radix-2^64 carries.
+``SparseOuter`` is the support-aware sparse panel.
+``Auto`` picks the cheaper of the two.
+In contrast, ``C - gemm_dot2(A, B)`` rounds the product before subtracting, which
+can lose the residual entirely.
+
+The matrices have shapes ``(m, k)``, ``(k, n)``, and ``(m, n)`` respectively.
+Python converts inputs to finite binary64 and returns a new array.
+The C ABI accepts row-major binary64 and disallows overlap between its output
+and any input.
+Nonfinite inputs are rejected.
+An exact zero is positive zero; final underflow and overflow are rounded to
+nearest-even.
+
+Logical-order binary64 values (opt-in)
+--------------------------------------
+
+Order-independent exact summation (``ReproAcc`` / ``repro_sum``) remains the default
+reduction contract across ``rgsafemath``.
+Use opt-in ``OrderedF64`` only when explicit operand pairing order is part of the
+calculation.
+
+``OrderedF64`` represents a partial reduction over a fixed logical index range.
+Use the same stream identifier, length, and operator in each language.
+Give every value its stable logical index, not its local arrival position.
+The ordinary ``push`` accepts binary64;
+``push_bits`` avoids input conversion; ``push_span_bits`` efficiently accepts a
+contiguous range.
+Partial states can be merged or transported in the little-endian RGO1 format.
+
+The operator uses a single nearest-even binary64 rounding at every node in the
+specified left-before-right balanced tree.
+Thus ``sum`` is not an exact sum followed by one rounding, and ``difference`` is not
+a left fold.
+Logical indices fix pairing even if insertion order, workers, or grouping
+differ.
+Duplicate indices, incomplete finalizations, and incompatible streams are
+errors.
+NaNs are canonical; signed zero and infinity follow the documented binary64 node
+rules.
+Finalizing a plain float discards ordering metadata.
+
+The little-endian RGO1 buffer is that partial state across Python, the C++20
+RAII wrapper (``rgsafemath::OrderedF64``), and the C ABI (``rgsafemath_ordered_*``).
+Each tree node rounds once, nearest even.
+That is not ``repro_sum``, which rounds one exact sum.
+The three languages are backed by the same Rust engine.
+No BLAS, JAX, device execution, or compiler rewrite is involved in this
+contract.

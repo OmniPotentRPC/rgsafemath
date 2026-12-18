@@ -14,7 +14,7 @@ Or build locally with ``maturin``:
 .. code:: bash
 
     maturin develop --release
-    pytest tests/python/test_rgsafemath.py
+    pytest tests/python/
 
 Compensated reductions and Ozaki-II
 -----------------------------------

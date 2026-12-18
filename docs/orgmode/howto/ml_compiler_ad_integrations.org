@@ -50,14 +50,33 @@ def loss_fn(x, y):
 
 Zero-copy DLPack tensors (=float64=, =float32=, =float16=, =bfloat16=) are also
 supported directly via
-=rgsafemath.dlpack_sum2=, =dlpack_repro_sum=, and =dlpack_dot2=.
+=rgsafemath.dlpack_sum2=, =dlpack_repro_sum=, and =dlpack_dot2= on CPU.
+A non-CPU tensor with no registered native kernel raises =DeviceContractError=.
+It is not copied to the host.
+=register_cuda_ops= loads =librgsafemath_cuda_ops.so= from
+=integrations/gpu_ozaki/rgsafemath_cuda_ops.cu= for the CUDA stream.
+=rgsafemath::gemm_exact_residual= stays on CPU and uses the same strict device
+check.
 
 * JAX native XLA FFI (=rgsafemath.jax_ops= and =integrations/jax_ffi/=)
 
 =integrations/jax_ffi/rgsafemath_jax_ffi.cpp= compiles a zero-Python-overhead
 XLA FFI handler library (=XLA_FFI_DEFINE_HANDLER_SYMBOL=) consumed by
 =python/rgsafemath/jax_ops.py= through =jax.ffi.register_ffi_target= and =jax.ffi.ffi_call=,
-wrapped with =@jax.custom_jvp= and =@jax.custom_vjp=:
+wrapped with =@jax.custom_jvp= and =@jax.custom_vjp=.
+Row reductions take =axis= and =keepdims=, including nested =vmap=.
+=mode="repro"= and =mode="accurate"= require strict =float64=.
+There is no silent downgrade when =jax_enable_x64= is false, and no silent host
+copy of a device array.
+The CPU library is not a default CMake or Meson target.
+Build it against =jax.ffi.include_dir()= and link =librgsafemath=.
+CUDA handlers in =integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu= keep float64
+buffers on the XLA stream and do not call =cudaMemcpy=.
+Offline row tiles come from =integrations/jax_ffi/tune_rows_kt.py= and
+=integrations/autotune/=, which times a configuration only after its oracle
+passes.
+
+A minimal graph:
 
 #+begin_src python
 import jax
@@ -76,6 +95,8 @@ AVX-512F =sum2= executes in 9.83 us---1.09x faster than uncompensated 53-bit
 =jnp.sum= (10.74 us)---while =torch.compile(fullgraph=True)= and =jax.jit=
 produce the exact same 64-bit IEEE-754 hex across all thread counts and
 permutations.
+That 9.83 us figure is the v0.4.0 CPU =sum2= measurement.
+It is not a device-contract result, and it is not an =xsum= timing.
 
 * Portable multi-ISA SIMD via Google Highway (=include/rgsafemath_highway.h=)
 

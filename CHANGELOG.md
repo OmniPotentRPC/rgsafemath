@@ -2,6 +2,37 @@
 
 All notable changes to `rgsafemath` will be documented in this file.
 
+## [0.7.0] - 2026-12-17
+
+### Added
+- **Native exact GEMM, centered CRT, and commutative MPI output-lattice reduction:**
+  - `gemm_exact_residual` returns the nearest-even binary64 value of exact `C - A B`, using a deferred-carry dense engine (`DeferredDense`) or a support-aware sparse panel (`SparseOuter`). `Auto` picks the cheaper of the two.
+  - Selectable same-bit `exact_gemm` backends `Auto`, `BoundedLimbs`, `OutputLatticeCrt`, `OutputLatticeCrtSparseLowByte`, and `SparsePanel` share one nearest-even binary64 product (C codes 0 through 4).
+  - `centered_crt_gemm_i64` returns the exact integer product. Its six center modes (`Zero`, `Fp32`, `Fp64`, `Mean`, `MeanFp32`, `MeanFp64`) change the proved radius, and they leave the integer unchanged.
+  - `rgsafemath_mpi_reduce_output_lattice_residues` is a commutative modular add of packed uint8 residues. The root rounds once, after that reduction.
+  - `benchmarks/results/exact_gemm_9950x.json` is the Ryzen 9 9950X receipt (`bit_exact: true` on every engine). `dense96x768x96`: `bounded_limbs` 7.86 ms, `gemm_exact_residual` 8.21 ms, `sparse_panel` 10.75 ms, `output_lattice_crt` 13.27 ms, `auto` 14.37 ms. `half_dense96x768x96`: `sparse_panel` 3.83 ms, `output_lattice_crt` 10.62 ms, `auto` 12.03 ms, `gemm_exact_residual` 19.56 ms, `bounded_limbs` 20.79 ms. `sparse_lu_panel96`: `sparse_panel` 0.190 ms, `gemm_exact_residual` 0.210 ms, `auto` 0.215 ms, `bounded_limbs` 0.687 ms, `output_lattice_crt` 5.57 ms.
+- **Opt-in `OrderedF64` logical order and `RGO1` wire format:**
+  - Logical indices fix the balanced-tree pairing. The little-endian `RGO1` buffer is the Rust, C11, C++20, and Python partial state. Each node rounds once, nearest even.
+- **Goal-certified coarse Ozaki-II Cholesky preconditioner and RTX 5070 GPRidge:**
+  - `goal_cert_gp_posterior` encloses a GP posterior mean and variance by a sharp Loewner interval when `K` is bounded below by a positive diagonal floor. A coarse Ozaki-II Cholesky factor is one allowed preconditioner. The residual is `gemm_exact_residual`. Grams use `repro_dot`.
+  - `goal_cert_pcg_refine` runs PCG only on columns that still miss `(tau_mu, tau_var)` and stops by the same rule. A non-positive coarse pivot returns before PCG.
+  - `benchmarks/results/gpridge_e2e_rtx5070.json` is the DD-verified RTX 5070 (`sm_120`, CUDA 13.4) end-to-end comparison against cuSOLVER FP64 and RIKEN GEMMul8 at `N = 1040`, `2048`, and `4096` (14 right-hand sides). All 36 converged runs have `mean_err_within_half: true`. The three `goal_cert_s8` rows return a nonzero `info` (573, 722, and 581) and a null NLML. At `N = 4096`, Q16.112 `s = 14` is 37.213 ms end to end, cuSOLVER FP64 is 71.104 ms, GEMMul8 `s = 14` fast is 40.768 ms, and goal-certified CRT PCG is 46.673 ms.
+- **Row-batched JAX XLA FFI and zero-silent-host-copy PyTorch:**
+  - `rgsafemath.jax_ops` is a drop-in row-batched XLA FFI (`axis`, `keepdims`, `jit`, nested `vmap`, `grad`). `mode="repro"` and `mode="accurate"` require strict `float64` on CPU and CUDA. CUDA handlers in `integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu` stay on the XLA platform stream.
+  - PyTorch raises `DeviceContractError` for a device with no native kernel. `register_cuda_ops` loads the CUDA kernels in `integrations/gpu_ozaki/rgsafemath_cuda_ops.cu`. CPU tensors use DLPack.
+- **Offline correctness-gated Kernel Tuner autotuning (`integrations/autotune/`):**
+  - A tile is timed only after its oracle passes, and a deliberately lossy kernel is rejected. `emit_profiles.py` writes compile-time `tuned_profiles`.
+  - `benchmarks/results/autotune_cpu_9950x.json` is the Ryzen 9 9950X AVX-512F sweep (`avx512f` true, lossy control rejected). On the largest measured length, `sum2` is 6.18x and `dot2` is 2.29x versus the untuned tile. The verified CPU `ozaki2_crt` tile (`m = n = 96`, `k = 256`, `s = 14`) is 1.38x. `ZEN5_AVX512_PROFILE` stores that measurement (`sum2` unroll 32 / prefetch 256, `dot2` unroll 32 / prefetch 128, Ozaki `MR = 6`, `NR = 16`, `KC = 256`).
+  - `benchmarks/results/autotune_gpu_rtx5070.json` is the RTX 5070 (`sm_120`) Kernel Tuner sweep (lossy negative control rejected). The Ozaki-II CRT GPU kernel (`s = 14`, `128x128x256`) has 81 verified profiles. The winning tile is `(BLOCK_M = 32, BLOCK_N = 32, K_CHUNK = 128, CRT_UNROLL = 4)` at `0.724 ms`. The GPU `ReproAcc` 67-limb reduction (`N = 65536`) has 24 verified profiles. The winning config is `(BLOCK_SIZE = 512, ITEMS_PER_THREAD = 4, STAGE_STRATEGY = 0)` at `0.0487 ms`, bit-exact with CPU `repro_sum`. `RTX5070_SM120_PROFILE` in `tuned_profiles.rs` stores both winning configs.
+
+### Changed
+- **Full-exponent `repro_dot` fallback and single-pass mixed-exponent `ReproAcc`:**
+  - Ordinary finite products stay on `two_prod` plus `ReproAcc`. Products that underflow or overflow the binary64 product, including cancelling overflow, use a lazy exact base-`2^-2148` accumulator, then one nearest-even rounding. Any NaN is the canonical quiet NaN `0x7ff8000000000000`.
+  - With `std`, `ReproAcc::add_slice` on 4096 or more values is one 4096-bucket mixed-exponent pass. On Ryzen 9 9950X (`benchmarks/results/xsum_parity_9950x.json`, `N = 1000000`, one thread, best of 15) it is bit-exact with Radford Neal's `xsum_large` at 0.413-0.843 ms versus 0.413-0.839 ms, and 1.34x-3.22x faster than `xsum_small`. That receipt is marked `git_dirty`.
+- **Tight 1-ULP finite binary64 `Interval` arithmetic:**
+  - Finite `+`, `-`, `*`, `div_scalar`, and `square` each move an endpoint by at most 1 ULP, outward, on AVX-512F embedded rounding, on the portable residual, and on `no_std`.
+  - `benchmarks/results/interval_tight_9950x.json` records 82064 passing exact rational oracle cases on a Ryzen 9 9950X across 5 builds: AVX-512F embedded rounding, portable and `no_std` Dekker residuals, and portable and `no_std` FMA intrinsics.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added
@@ -115,12 +146,12 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ### Added
 - `rgsafemath_core::special` (100% `no_std`, zero `libm` dependency, exposed across Rust, C11, C++20, Fortran 2008, and Python):
-  - **Single-branch, pole-free Möbius `(11, 11)` rational minimax `erfcx_certified(x)`** on `t = (x - 3) / (x + 3) in [-1, 1]` derived with Chebyshev-Lawson rational minimax & Trefethen AAA comparison (`exact_rel <= 1.085e-18`, `min Q(t) = 0.9014`, compiled-binary audit `0.5074 ULP` over 7,001 points on `[0, 1e150]`, `74.7 ns/call` on Ryzen 9 9950X).
-  - **Subnormal-exact `erfc_certified(x)` and `erf_certified(x)`** via exact `two_prod_fma(x, x)` splitting + unscaled `exp_dd_unscaled` + Boldo–Melquiond round-to-odd scaling (`0.618 ULP` all the way to the subnormal cliff `x = 27.25`; Sollya 8.0 degree-19 odd `erf` polynomial on `[-0.5, 0.5]`, `0.742 ULP`).
-  - **Branch-point-compensated `lambert_w0_certified(z)` and `lambert_wm1_certified(z)`** with 106-bit EFT `2(e*z + 1)` distance + 19-term Corless–Knuth Puiseux expansion + 106-bit DD-residual Halley polish (`0.509 ULP` for `W_0`, `0.941 ULP` for `W_{-1}` down to `-1e-300`).
-  - **Kassam–Trefethen (2005) `phi1_certified(x)` and `phi2_certified(x)`** using Sollya 8.0 `fpminimax` degree-12 polynomials on `[-0.5, 0.5]` + 106-bit DD division (`0.516 ULP` / `0.512 ULP`, `2.37 ns/call` / `2.62 ns/call`).
+  - **Single-branch, pole-free Mobius `(11, 11)` rational minimax `erfcx_certified(x)`** on `t = (x - 3) / (x + 3) in [-1, 1]` derived with Chebyshev-Lawson rational minimax & Trefethen AAA comparison (`exact_rel <= 1.085e-18`, `min Q(t) = 0.9014`, compiled-binary audit `0.5074 ULP` over 7,001 points on `[0, 1e150]`, `74.7 ns/call` on Ryzen 9 9950X).
+  - **Subnormal-exact `erfc_certified(x)` and `erf_certified(x)`** via exact `two_prod_fma(x, x)` splitting + unscaled `exp_dd_unscaled` + Boldo-Melquiond round-to-odd scaling (`0.618 ULP` all the way to the subnormal cliff `x = 27.25`; Sollya 8.0 degree-19 odd `erf` polynomial on `[-0.5, 0.5]`, `0.742 ULP`).
+  - **Branch-point-compensated `lambert_w0_certified(z)` and `lambert_wm1_certified(z)`** with 106-bit EFT `2(e*z + 1)` distance + 19-term Corless-Knuth Puiseux expansion + 106-bit DD-residual Halley polish (`0.509 ULP` for `W_0`, `0.941 ULP` for `W_{-1}` down to `-1e-300`).
+  - **Kassam-Trefethen (2005) `phi1_certified(x)` and `phi2_certified(x)`** using Sollya 8.0 `fpminimax` degree-12 polynomials on `[-0.5, 0.5]` + 106-bit DD division (`0.516 ULP` / `0.512 ULP`, `2.37 ns/call` / `2.62 ns/call`).
   - **IEEE 754-2019 `sinpi_certified(x)` and `cospi_certified(x)`** with exact range reduction and Sollya 8.0 `fpminimax` (`0.605 ULP`, exact `0.0` at every integer / half-integer, `5.13 ns/call` / `4.97 ns/call`).
-  - **Blanchard–Higham–Higham (2021) `log_add_exp_certified(a, b)` and `log_sum_exp_certified(&[f64])`** (`0.500 ULP` correctly rounded for pairs; `7.39 ns/elem` at `N = 1024`).
+  - **Blanchard-Higham-Higham (2021) `log_add_exp_certified(a, b)` and `log_sum_exp_certified(&[f64])`** (`0.500 ULP` correctly rounded for pairs; `7.39 ns/elem` at `N = 1024`).
 - Reproducible certification scripts under `scripts/certify/` (`erfcx_mobius_certify.py`, `aaa_sollya_derive.py`, `lambert_w_derive.py`, `special_minimax.sollya`, `audit_v020_binary_ulp.py`, and machine-readable JSON certificates).
 
 ### Changed
@@ -131,8 +162,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 ### Added
 - `rgsafemath-core` (`no_std + alloc` compatible, zero mandatory dependencies):
   - Runtime-dispatched AVX-512F, AVX2+FMA, AArch64 NEON, and 4-way unrolled scalar `sum2` and `dot2`.
-  - Scalar EFTs (`two_sum`, `fast_two_sum`, `two_prod`, `two_prod_fma`), Boldo–Melquiond round-to-odd `exact_fma_ro`, streaming `Sum2` (with `.merge()`), `Neumaier`, arbitrary-order `sum_k`/`dot_k`, `gemv_dot2`, `gemm_dot2`, `csr_dot2_residual`, and `verify_no_fp_contraction()`.
-  - SOTA Ozaki Scheme II CRT `ozaki2_gemm` & `ozaki2_dot` with flat transposed panels, 4×4 register-tiled `u128` accumulation, power-of-two scaling, certified entrywise bounds, plus exact integer/SIMD Gram kernels (`gram_upper_u64`, `gram_upper_f64_simd`, `gram_upper_ozaki_ii`).
+  - Scalar EFTs (`two_sum`, `fast_two_sum`, `two_prod`, `two_prod_fma`), Boldo-Melquiond round-to-odd `exact_fma_ro`, streaming `Sum2` (with `.merge()`), `Neumaier`, arbitrary-order `sum_k`/`dot_k`, `gemv_dot2`, `gemm_dot2`, `csr_dot2_residual`, and `verify_no_fp_contraction()`.
+  - SOTA Ozaki Scheme II CRT `ozaki2_gemm` & `ozaki2_dot` with flat transposed panels, 4x4 register-tiled `u128` accumulation, power-of-two scaling, certified entrywise bounds, plus exact integer/SIMD Gram kernels (`gram_upper_u64`, `gram_upper_f64_simd`, `gram_upper_ozaki_ii`).
   - Sollya-certified 32-panel degree-8 `ln_reduced`/`ln_certified`, Sterbenz-exact `ln1p_certified`, `half_minus_atan_over_pi`, and `one_minus_sum`.
   - Directed-rounding `Interval`, `ErrorClass`, and zero-dependency exact dyadic-rational oracle (`exact_sum_f64`, `exact_dot_f64`).
 - `rgsafemath-capi` (`cdylib` + `staticlib`), C11 header (`include/rgsafemath.h`), C++20 wrapper (`include/rgsafemath.hpp` with FP-contraction guards), Fortran 2008 `iso_c_binding` module (`fortran/`), and PyO3 + NumPy Python bindings (`rgsafemath`).

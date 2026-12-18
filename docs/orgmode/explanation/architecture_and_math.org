@@ -55,10 +55,15 @@ Every kernel is property-tested against =exact_sum_f64= and =exact_dot_f64=, an
 internal zero-dependency arbitrary-precision dyadic-rational accumulator
 inspired by exact summation algorithms @@rst::cite:`zhuCorrectRoundingHybrid2009`@@,
 alongside directed-rounding =Interval= and =ErrorClass= error budgets.
+Finite =Interval= =+=, =-=, =*=, =div_scalar=, and dependency-aware =square=
+each move an endpoint by at most 1 ULP, outward.
+AVX-512F embedded rounding is used only when that target is compiled in and the
+=portable= feature is off.
+Every other build, including =no_std=, uses the portable residual path.
 
 * Layer 5: Rank-invariant ReproAcc, half precision, and HPC/ML bindings
 
-=ReproAcc= is a 560-byte =no_std=, =#[repr(C)]= signed radix-\(2^{32}\)
+=ReproAcc= is a 552-byte =no_std=, =#[repr(C)]= signed radix-\(2^{32}\)
 superaccumulator (=67= =i64= limbs covering exponents \([-1074, 1023]\)) with
 associative, commutative =.merge()= and exact round-to-nearest-even
 =.finalize()=.
@@ -67,6 +72,18 @@ It guarantees 0-bit identical reductions across OpenMP/Rayon threads, MPI ranks
 and Active-Message collectives, Cap'n Proto =ReproAccFrame= RPC, PyTorch
 =torch.compile=, and JAX XLA FFI, alongside exhaustively verified =f16= / =bf16=
 reductions and zero-heap =Eigen<dd64>= / =Eigen<Interval>= custom scalars.
+
+=repro_sum= is reproducible finite summation: one nearest-even rounding of the exact sum, with canonical quiet NaN =0x7ff8_0000_0000_0000=.
+=repro_dot= is a different contract.
+Ordinary products use one =two_prod= and then =ReproAcc=.
+Products that underflow or overflow that product use a lazy exact base-2^-2148
+accumulator before the same single rounding.
+With =std=, slices of length at least 4096 take one 4096-bucket mixed-exponent
+pass aimed at parity with Neal's =xsum_large=.
+The dirty-tree receipt =benchmarks/results/xsum_parity_9950x.json= records
+bit-identical parity with =xsum_large= on a Ryzen 9 9950X.
+Opt-in =OrderedF64= keeps logical-order tree state in the RGO1 wire.
+It is not the default reduction, and it is not =repro_sum=.
 
 * Layer 6: Kahan and SIAM scalar numerical safety (=siam.rs=)
 
@@ -90,3 +107,21 @@ Gaussian-process covariance matrices (=3.17x--3.53x= over cuSOLVER FP64 on RTX
 5070).
 See @@rst::doc:`ozaki_and_hardware`@@ for complete instruction-level details and
 verified tables.
+
+* Exact products, logical order, and goal certificates
+
+=gemm_exact_residual= returns the nearest-even value of exact =C - A B=.
+The direct engine defers radix-2^64 carries.
+The sparse panel contracts only the supported entries.
+=Auto= picks the cheaper engine.
+=exact_gemm= rounds that exact product once.
+=bounded_limbs= (direct), =sparse_panel=, =output_lattice_crt=, and
+=output_lattice_sparse_low_byte= agree on those bits, as does =auto=.
+=centered_crt_gemm_i64= returns the exact integer instead.
+Its six center modes change the proved radius, not the integer.
+MPI reduces packed output-lattice residues with a commutative =MPI_Op=.
+The root rounds only after that reduction.
+=goal_cert_gp_posterior= turns a coarse SPD preconditioner, for example an
+Ozaki-II Cholesky factor, into a sharp Loewner posterior interval.
+The residual is =gemm_exact_residual= and the grams are =repro_dot=.
+=goal_cert_pcg_refine= runs PCG only on columns that still miss =(tau_mu, tau_var)=.

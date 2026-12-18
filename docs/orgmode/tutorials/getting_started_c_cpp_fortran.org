@@ -82,7 +82,7 @@ int main() {
 * Fortran 2008 example
 
 The Fortran module wraps EFT reductions, batched SIMD
-elementary/special slices (=exp_certified_slice=, =sincospi_certified_slice=, =erfcx_certified_slice=, =sinhc_pair_certified=), reproducible sums (=repro_sum=, =repro_dot=), and core Kahan/SIAM
+elementary/special slices (=exp_certified_slice=, =sincospi_certified_slice=, =erfcx_certified_slice=, =sinhc_pair_certified=), the reproducible sum (=repro_sum=), and the exact dot (=repro_dot=), plus core Kahan/SIAM
 primitives (=solve_quadratic_real=, =blue_norm2=, =safe_givens=,
 =comp_horner=, =comp_clenshaw=).
 When embedding =rgsafemath= as a Meson subproject, pass

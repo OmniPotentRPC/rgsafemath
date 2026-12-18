@@ -134,6 +134,20 @@ disjoint arrays without serializing on the interpreter.
         totals = list(pool.map(sm.sum2, chunks))
     assert totals == [3.0, 3.0, 3.0, 3.0]
 
+Exact GEMM dispatch
+-------------------
+
+``exact_gemm(a, b, backend``"auto")= rounds ``A @ B`` once.
+``auto`` asks the process-wide bandit.
+Other backends are ``bounded_limbs``, ``sparse_panel``, ``output_lattice_crt``, and
+``output_lattice_sparse_low_byte``.
+``hardware_topology()`` reports ``source`` (``hwloc``, ``sysfs``, or ``compile_time``) and
+cache sizes in bytes.
+``dispatcher_set_policy(policy, beta=0.25)`` accepts ``analytical`` (also
+``analytical_only``), ``bayesian_lcb`` (also ``lcb``), or ``thompson``.
+``dispatcher_reset()`` restores the cold-start prior and keeps the current policy.
+``dispatcher_stats()`` returns ``policy``, ``beta``, ``seed``, and per-arm counters.
+
 PEP 561 static typing
 ---------------------
 

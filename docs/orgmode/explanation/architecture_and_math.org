@@ -80,9 +80,18 @@ Products that underflow or overflow that product use a lazy exact base-2^-2148
 accumulator before the same single rounding.
 On AVX-512F hosts,
 =ReproAcc::add_slice= runs an adaptive 2-limb signed-mantissa vector pass for same-limb streams and hands off mixed-exponent streams (=std=, >= 2048 remaining values) to a 4096-bucket pass aimed at parity with Neal's =xsum_large=.
-The Snakemake Slurm receipt =benchmarks/results/xsum_parity_9950x.json= records
-bit-identical parity with =xsum_large= on a Ryzen 9 9950X (0.112 ms to 0.492 ms
-versus 0.436 ms to 0.906 ms).
+The Snakemake Slurm receipt =benchmarks/results/xsum_parity_9950x.json=
+(2026-12-18, Ryzen 9 9950X, =N = 1000000=, one thread, best of 15, job 49952)
+has
+=bit_exact= true on all five distributions, and the fast path beats both =xsum_large=
+and =xsum_small=.
+Versus
+=xsum_large=: =uniform_0_1= 0.1123 ms vs 0.9064 ms (8.07x), =narrow_signed=
+0.1137 ms vs 0.6091 ms (5.36x),
+=wide_mixed_exp_500= 0.4333 ms vs 0.4357 ms, =wide_mixed_exp_1000= 0.4496 ms vs
+0.4550 ms, and =adversarial_cancel= 0.4921 ms vs 0.4983 ms.
+The matching =xsum_small= times are 1.2144 ms, 1.1987 ms, 1.3922 ms, 1.3721 ms,
+and 1.5239 ms (3.05x-10.81x).
 Opt-in =OrderedF64= keeps logical-order tree state in the RGO1 wire.
 It is not the default reduction, and it is not =repro_sum=.
 
@@ -126,3 +135,88 @@ The root rounds only after that reduction.
 Ozaki-II Cholesky factor, into a sharp Loewner posterior interval.
 The residual is =gemm_exact_residual= and the grams are =repro_dot=.
 =goal_cert_pcg_refine= runs PCG only on columns that still miss =(tau_mu, tau_var)=.
+
+* Runtime topology and bit-exact dispatch
+
+=HardwareTopology::detect= is a process-wide probe.
+It loads libhwloc with dlopen and reads object counts through
+hwloc_get_type_depth and hwloc_get_nbobjs_by_depth.
+Cache sizes come from sysfs, so the probe does not depend on the =hwloc_obj=
+layout.
+If hwloc is absent, the same snapshot is filled from sysfs and
+=available_parallelism=.
+If that tree is unreadable, =compile_time_default= supplies a one-core portable
+topology.
+=runtime_cpu_profile= then selects the Zen 5 AVX-512, AVX2, NEON, or portable
+tile profile from the detected ISA, not from the compiler =-C target-cpu=.
+
+=ExactGemmSelect::Auto= calls =output_lattice_exact_gemm=.
+With =std=, that plans the product and asks the process-wide
+=BayesianDispatcher= (=DispatchPolicy::BayesianLcb=) for an arm.
+The context is
+=[1, ln(1+mnk), ln(1+active), ln(1+bit width), ln(1+channels), ln(1+bytes/L2)]=,
+and L2 comes from =HardwareTopology=.
+The arms are =BoundedLimb=, =SparsePanel=, =OutputLatticeCrt=, and
+=OutputLatticeLowByte=.
+CRT and low-byte arms are eligible only when the plan has a positive odd-lattice
+channel count.
+The reward is =ln(elapsed_ns)=.
+Each arm keeps a 6-coefficient Gaussian posterior and applies one rank-1
+Sherman-Morrison update, with no heap traffic.
+A dominance guard drops an arm whose posterior mean is worse than the best mean
+by more than =ln(1.8)=.
+=no_std= builds skip the bandit and use =OutputLatticePlan::recommended_backend=.
+Every arm rounds the exact product once, to nearest even, so a different arm
+does not change a single output bit.
+C11: =rgsafemath_hardware_topology= (=source= 0 compile time, 1 sysfs, 2 hwloc;
+=simd_flags= bit0 avx512f, bit1 avx512vnni, bit2 avx2, bit3 fma, bit4 neon), =rgsafemath_dispatcher_reset=, and =rgsafemath_dispatcher_set_policy=
+(0 analytical, 1 Bayesian LCB, 2 Thompson with seed =0x5A17C0DE=).
+Python: =hardware_topology=, =dispatcher_stats=,
+=dispatcher_reset=, and =dispatcher_set_policy= (=analytical= or =analytical_only=,
+=bayesian_lcb= or =lcb=, =thompson=; =beta= defaults to 0.25).
+=benchmarks/results/exact_gemm_9950x.json= is the Ryzen 9 9950X receipt
+(=bit_exact= true on every engine).
+=dense96x768x96=:
+=bounded_limbs= 7.5572 ms, =gemm_exact_residual= 7.9885 ms, =auto= 8.0882 ms, =sparse_panel=
+10.2825 ms, =output_lattice_crt= 11.6732 ms.
+=half_dense96x768x96=: =sparse_panel= 3.7947 ms, =gemm_exact_residual= 4.1515
+ms, =auto= 4.9352 ms, =output_lattice_crt= 9.6654 ms, =bounded_limbs= 29.4790
+ms.
+=sparse_lu_panel96=: =auto= 0.2175 ms is fastest, then
+=sparse_panel= 0.2332 ms, =gemm_exact_residual= 0.2662 ms, =bounded_limbs=
+0.7812 ms, =output_lattice_crt= 5.3951 ms.
+
+* GPU NVRTC specialization
+
+=integrations/gpu_ozaki/rgsafemath_nvrtc_jit.hpp= (=rgsm::nvrtc_jit=)
+JIT-specializes three kernels through NVRTC: Q16.112 panel quantize, the Q16.112
+CRT epilogue, and the 67-limb ReproAcc row sum.
+Block size, items per thread, and the accumulation stage are baked into PTX
+immediates.
+=NvrtcJit= caches the PTX in a process map and on disk under
+=$XDG_CACHE_HOME/rgsafemath/nvrtc_ptx= (or =/tmp/rgsafemath_nvrtc_cache=).
+=FetchMode::PreferCache= reuses either cache; =ForceNvrtc= compiles again.
+=GpuBayesianBandit= picks the launch shape online.
+It has 18 arms: block sizes 128, 256, and 512, items per thread 4, 8, and 16,
+and stage strategy 0 or 1.
+The context is =[1, ln(1+rows), ln(1+width), ln(1+rows*width)]=.
+The reward is =ln(elapsed_ms * 1e6)=.
+=select= is linear lower confidence bound with =beta = 1=.
+An arm that has not been pulled scores LCB =-1e300=, so the first pass tries
+every arm once.
+Host-side tables and the bandit still compile when =RGSM_NVRTC_JIT_NO_CUDA= is
+set; loading PTX needs =libnvrtc= and the CUDA driver.
+=benchmarks/results/gpu_nvrtc_cub_rtx5070.json= is the RTX 5070 (=sm_120=, CUDA
+runtime 13.4, FMAD off) receipt.
+Warm JIT quantize is 1.83x-1.89x faster than AOT at =s = 8, 10, 12, 14=
+(=jit_quantize_ms= 0.0396800004, 0.0500160009, 0.0566719994, 0.067776002 versus
+=aot_quantize_ms= 0.0733439997, 0.0916799977, 0.107136004, 0.128000006), and the
+CRT epilogue is 1.09x-1.16x faster, with 0 mismatches.
+GPU bandit =speedup_vs_default= is 1.87161725, 2.67281104, and 3.49229811 on
+=(rows, width)= =(1, 1000000)=, =(256, 4096)=, and =(4096, 256)=.
+NVIDIA CCCL/CUB =cub::DeviceReduce::Sum= with
+=cuda::execution::determinism::gpu_to_gpu= returns =0x0000000000000000= and
+=cub_max_abs_err= =1e+16= on adversarial cancellation at =n = 100000=,
+=1000000=, and =10000000=.
+GPU =ReproAcc= stays at 0 ULP and is order-invariant on forward, reversed, and
+permuted inputs.

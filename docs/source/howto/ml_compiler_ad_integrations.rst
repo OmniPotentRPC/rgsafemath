@@ -81,6 +81,9 @@ The CPU library is not a default CMake or Meson target.
 Build it against ``jax.ffi.include_dir()`` and link ``librgsafemath``.
 CUDA handlers in ``integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu`` keep float64
 buffers on the XLA stream and do not call ``cudaMemcpy``.
+On a live RTX 5070 that JAX CUDA XLA FFI passed 6 tests and skipped 0, on CUDA
+13.4 and JAX 0.12.1.
+The PyTorch CUDA zero-host-copy check passed 4.
 Offline row tiles come from ``integrations/jax_ffi/tune_rows_kt.py`` and
 ``integrations/autotune/``, which times a configuration only after its oracle
 passes.

@@ -85,6 +85,20 @@ scalar helpers such as ``solve_quadratic_real``.
         return 0;
     }
 
+Runtime topology and exact-GEMM policy
+--------------------------------------
+
+``rgsafemath_hardware_topology`` fills ``rgsafemath_hardware_topology_t``.
+``source`` is 0 for the compile-time snapshot, 1 for sysfs, and 2 for hwloc.
+``simd_flags`` bit0 is AVX-512F, bit1 AVX-512 VNNI, bit2 AVX2, bit3 FMA, and bit4
+NEON.
+``rgsafemath_dispatcher_set_policy(policy, beta)`` takes 0 (analytical), 1
+(Bayesian LCB; ``beta`` must be finite and nonnegative), or 2 (Thompson, seed
+``0x5A17C0DE``).
+``rgsafemath_dispatcher_reset`` restores the hardware prior.
+``rgsafemath_exact_gemm`` backend 0 is ``RGSAFEMATH_EXACT_GEMM_AUTO``, which uses
+that dispatcher when the C library is built with ``std``.
+
 Fortran 2008 example
 --------------------
 

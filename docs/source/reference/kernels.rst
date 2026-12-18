@@ -208,9 +208,16 @@ Module summary
   pass.
   The 2026-12-18 Snakemake Slurm receipt
   ``benchmarks/results/xsum_parity_9950x.json`` (Ryzen 9 9950X, ``N = 1000000``, one
-  thread, best of 15, job 49952) is bit-identical to ``xsum_large`` on all five
-  streams.
-  Times span 0.112 ms to 0.492 ms, against 0.436 ms to 0.906 ms.
+  thread, best of 15, job 49952) has
+  ``bit_exact`` true on all five distributions, and the fast path beats both ``xsum_large``
+  and ``xsum_small``.
+  Versus
+  ``xsum_large``: ``uniform_0_1`` 0.1123 ms vs 0.9064 ms (8.07x), ``narrow_signed``
+  0.1137 ms vs 0.6091 ms (5.36x),
+  ``wide_mixed_exp_500`` 0.4333 ms vs 0.4357 ms, ``wide_mixed_exp_1000`` 0.4496 ms
+  vs 0.4550 ms, and ``adversarial_cancel`` 0.4921 ms vs 0.4983 ms.
+  The matching ``xsum_small`` times are 1.2144 ms, 1.1987 ms, 1.3922 ms, 1.3721
+  ms, and 1.5239 ms (3.05x-10.81x).
 
 - ``rgsafemath_core::half``: IEEE-754 ``f16`` (``binary16``) and ``bf16`` (``bfloat16``) conversions and compensated/reproducible reductions (``sum_f16_certified``, ``sum_bf16_certified``, ``repro_sum_f16``, ``repro_sum_bf16``, ``dot_f16_certified``, ``dot_bf16_certified``, ``gemm_f16_certified``, ``gemm_bf16_certified``).
 
@@ -313,15 +320,39 @@ bit-exact with CPU ``repro_sum``.
 ``RTX5070_SM120_PROFILE`` in ``tuned_profiles.rs`` stores both winning configs.
 ``X86_AVX2_PROFILE`` stays a conservative AVX2 tile.
 ``benchmarks/results/exact_gemm_9950x.json`` is the Ryzen 9 9950X receipt
-(``bit_exact: true`` on every engine).
+(``bit_exact`` true on every engine).
+``ExactGemmSelect::Auto`` calls ``output_lattice_exact_gemm``.
+With ``std``, that plans the product and asks the process-wide
+``BayesianDispatcher`` (``DispatchPolicy::BayesianLcb``, default ``beta`` 0.25).
 ``dense96x768x96``:
-``bounded_limbs`` 7.86 ms, ``gemm_exact_residual`` 8.21 ms, ``sparse_panel`` 10.75 ms,
-``output_lattice_crt`` 13.27 ms, ``auto`` 14.37 ms.
-``half_dense96x768x96``: ``sparse_panel`` 3.83 ms, ``output_lattice_crt`` 10.62 ms,
-``auto`` 12.03 ms, ``gemm_exact_residual`` 19.56 ms, ``bounded_limbs`` 20.79 ms.
-``sparse_lu_panel96``:
-``sparse_panel`` 0.190 ms, ``gemm_exact_residual`` 0.210 ms, ``auto`` 0.215 ms, ``bounded_limbs``
-0.687 ms, ``output_lattice_crt`` 5.57 ms.
+``bounded_limbs`` 7.5572 ms, ``gemm_exact_residual`` 7.9885 ms, ``auto`` 8.0882 ms, ``sparse_panel``
+10.2825 ms, ``output_lattice_crt`` 11.6732 ms.
+``half_dense96x768x96``: ``sparse_panel`` 3.7947 ms, ``gemm_exact_residual`` 4.1515
+ms, ``auto`` 4.9352 ms, ``output_lattice_crt`` 9.6654 ms, ``bounded_limbs`` 29.4790
+ms.
+``sparse_lu_panel96``: ``auto`` 0.2175 ms is fastest, then
+``sparse_panel`` 0.2332 ms, ``gemm_exact_residual`` 0.2662 ms, ``bounded_limbs``
+0.7812 ms, ``output_lattice_crt`` 5.3951 ms.
+
+``HardwareTopology::detect`` is the process-wide probe behind that context.
+It loads ``libhwloc`` with ``dlopen`` and reads counts with
+``hwloc_get_type_depth`` and ``hwloc_get_nbobjs_by_depth``.
+Cache sizes come from sysfs.
+The fallback is sysfs plus
+``available_parallelism``, then ``compile_time_default`` (``TopologySource::CompileTime``) on ``no_std``
+or when the probe cannot run.
+``runtime_cpu_profile`` selects Zen 5 AVX-512, AVX2, NEON, or portable from the
+detected ISA.
+C11: ``rgsafemath_hardware_topology`` (``source`` 0 compile time, 1 sysfs, 2 hwloc;
+``simd_flags`` bit0 avx512f, bit1 avx512vnni, bit2 avx2, bit3 fma, bit4 neon), ``rgsafemath_dispatcher_reset``, and ``rgsafemath_dispatcher_set_policy``
+(0 analytical, 1 Bayesian LCB, 2 Thompson seed ``0x5A17C0DE``; a non-finite or
+negative ``beta`` is rejected).
+Python: ``hardware_topology``, ``dispatcher_stats``,
+``dispatcher_reset``, and ``dispatcher_set_policy`` (``analytical`` or ``analytical_only``,
+``bayesian_lcb`` or ``lcb``, ``thompson``; ``beta`` defaults to 0.25).
+Policies are ``AnalyticalOnly``, ``BayesianLcb``, and ``Thompson``.
+Arms are ``BoundedLimb``, ``SparsePanel``, ``OutputLatticeCrt``, and
+``OutputLatticeLowByte``.
 
 ``centered_crt_gemm_i64`` returns one exact integer product.
 The six modes are ``Zero``, ``Fp32``, ``Fp64``, ``Mean``, ``MeanFp32``, and ``MeanFp64``.
@@ -356,15 +387,43 @@ A non-positive coarse pivot returns ``RGSAFEMATH_ERR_PIVOT`` and does not run PC
 rational oracle cases on a Ryzen 9 9950X across 5 builds: AVX-512F embedded
 rounding, portable and ``no_std`` Dekker residuals, and portable and ``no_std`` FMA
 intrinsics.
-``benchmarks/results/gpridge_e2e_rtx5070.json`` is the DD-verified RTX 5070
-end-to-end receipt (``sm_120``, CUDA 13.4) at ``N = 1040``, ``2048``, and ``4096``,
+``benchmarks/results/gpridge_e2e_rtx5070.json`` and
+``benchmarks/results/gpridge_e2e_n8192_rtx5070.json`` are the DD-verified RTX 5070 end-to-end receipts (``sm_120``,
+CUDA 13.4, 14 right-hand sides) at ``N = 1040``, ``2048``, ``4096``, and ``8192``,
 against cuSOLVER FP64 and RIKEN GEMMul8.
-It is a separate receipt from the older ``N = 8192`` factor-only 3.17x--3.53x
-figure.
-Of 39 method rows, the three ``goal_cert_s8`` rows return a nonzero ``info`` and a
-null NLML.
-The other 36 converged runs, including goal-certified FP64 and CRT PCG, all have
-``mean_err_within_half: true``.
+They are separate from the older factor-only 3.17x--3.53x figure.
+All 52 method rows return ``info`` 0 and
+``mean_err_within_half`` true, including ``goal_cert_s8`` at every size.
+Certified Cauchy-Schwarz scaling tightened Q16.112 ``s = 12`` ``max_mean_err`` to
+``5.864e-13``, ``2.022e-13``, ``7.371e-12``, and ``1.157e-12``.
+Against the previous ``N = 1040``, ``2048``, and ``4096`` receipt (``2.865e-11``,
+``1.322e-11``, ``6.325e-10``) that is 49x-86x.
+At ``N = 8192``, Q16.112 ``s = 14`` is 167.360 ms with ``max_mean_err`` ``1.575e-15``,
+against GEMMul8 ``s = 14`` fast 189.884 ms (``1.131e-14``) and accurate 197.231 ms
+(``1.270e-14``), and 2.76x faster than cuSOLVER FP64 at 461.251 ms.
+``goal_cert_crt_pcg`` at ``N = 8192`` is 161.415 ms, ahead of Q16.112 ``s = 14`` and
+every GEMMul8 setting (fastest of those is ``s = 12`` fast at 175.232 ms).
+At ``N = 4096`` those four end-to-end times are 38.501 ms (Q16.112 ``s = 14``),
+71.357 ms (cuSOLVER FP64), 40.739 ms (GEMMul8 ``s = 14`` fast), and 42.353 ms
+(goal-certified CRT PCG).
+
+``integrations/gpu_ozaki/rgsafemath_nvrtc_jit.hpp`` (``rgsm::nvrtc_jit``)
+JIT-specializes Q16.112 panel quantize, the Q16.112 CRT epilogue, and the
+67-limb ``ReproAcc`` row sum.
+``NvrtcJit`` caches PTX in a process map and on disk under
+``$XDG_CACHE_HOME/rgsafemath/nvrtc_ptx`` (or ``/tmp/rgsafemath_nvrtc_cache``).
+``FetchMode::PreferCache`` reuses either cache; ``ForceNvrtc`` compiles again.
+``GpuBayesianBandit`` has 18 arms (block 128/256/512, items 4/8/16, stage 0/1).
+The context is ``[1, ln(1+rows), ln(1+width), ln(1+rows*width)]`` and the reward
+is ``ln(elapsed_ms * 1e6)``.
+``select`` is linear lower confidence bound with ``beta = 1``.
+``benchmarks/results/gpu_nvrtc_cub_rtx5070.json`` records 1.83x-1.89x faster warm quantize and 1.09x-1.16x faster CRT epilogue than AOT at ``s = 8, 10, 12, 14``, with 0 mismatches, and bandit ``speedup_vs_default``
+1.87161725, 2.67281104, and 3.49229811 on ``(1, 1000000)``, ``(256, 4096)``, and
+``(4096, 256)``.
+CUB ``cub::DeviceReduce::Sum`` with ``cuda::execution::determinism::gpu_to_gpu``
+returns ``0x0000000000000000`` and ``cub_max_abs_err`` ``1e+16`` on adversarial
+cancellation at ``n = 100000``, ``1000000``, and ``10000000``, while GPU ``ReproAcc``
+stays at 0 ULP and order-invariant.
 
 ``default_cpu_profile`` reads compile-time target features, not CPUID.
 It selects ``ZEN5_AVX512_PROFILE``, ``X86_AVX2_PROFILE``, ``ARM_NEON_PROFILE``, or

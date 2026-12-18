@@ -1,0 +1,16 @@
+# Pinned stackhands static binaries (SHA-256 verified), matching
+# stackhands/easybuild-workflow-template. The local `stackhands_tools` rule
+# downloads them into .tools/bin (or $WORKFLOW_TOOLS) on the login node;
+# compute jobs only read them.
+base: https://github.com/stackhands
+tools:
+  - {tool: eb-local, arch: x86_64, asset: eb-local/releases/download/v3.17.2/eb-local-3.17.2-x86_64-linux-musl, sha256: fe021bf72abedc545eb328f1b13411deb8a11c07938d28c276068226b8714abf}
+  - {tool: eb-local, arch: aarch64, asset: eb-local/releases/download/v3.17.2/eb-local-3.17.2-aarch64-linux-musl, sha256: 86bb312a2a2d2f60ecdc01df41a00f209382e8a84b3f1f44c7660acb8ec19ed3}
+  - {tool: eessi-arch-guard, arch: x86_64, asset: eessi-arch-guard/releases/download/v0.7.1/eessi-arch-guard-0.7.1-x86_64-linux-musl, sha256: 5164dbcc441dec8a73c801574de44969468d0dd08b7a355522360fc50965d200}
+  - {tool: eessi-arch-guard, arch: aarch64, asset: eessi-arch-guard/releases/download/v0.7.1/eessi-arch-guard-0.7.1-aarch64-linux-musl, sha256: 77ede8707cec8d000b40f06ecf46bbb55236f242cf099d1569da1f437d4bff4a}
+  - {tool: eb-keep-logs, arch: x86_64, asset: eb-keep-logs/releases/download/v0.7.1/eb-keep-logs-0.7.1-x86_64-linux-musl, sha256: d9def053575a8a8378862637eba3ffcfbb43632efe8e9c00129144377aa6d9c1}
+  - {tool: eb-keep-logs, arch: aarch64, asset: eb-keep-logs/releases/download/v0.7.1/eb-keep-logs-0.7.1-aarch64-linux-musl, sha256: 55c62049259736e06e0712504d0fbedf9dc28877f945e114cc2170c74726224e}
+  - {tool: eb-staged-rebuild, arch: x86_64, asset: eb-staged-rebuild/releases/download/v3.6.1/eb-staged-rebuild-3.6.1-x86_64-linux-musl, sha256: 31b12aa5900a1282900145500cfdf84de9ff787dd66cdac6a1d4dfc5060eebbc}
+  - {tool: eb-staged-rebuild, arch: aarch64, asset: eb-staged-rebuild/releases/download/v3.6.1/eb-staged-rebuild-3.6.1-aarch64-linux-musl, sha256: 1744736185d658bdcbcb8a8c251738a076cc3654f8fbab298058eddaa7e9debf}
+  - {tool: eb-stack, arch: x86_64, asset: eb-stack/releases/download/v0.17.1/eb_stack-x86_64-unknown-linux-musl.tar.xz, sha256: 4387cf12afd5329f700349c13683bd44cb4c5ceb7c84e486ec24bec29df03115}
+  - {tool: eb-stack, arch: aarch64, asset: eb-stack/releases/download/v0.17.1/eb_stack-aarch64-unknown-linux-musl.tar.xz, sha256: 8cbd15d8fab698379c6142a479107c235739ac5fe98de59b094006b9caca3070}

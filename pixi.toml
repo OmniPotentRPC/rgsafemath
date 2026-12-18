@@ -27,20 +27,9 @@ sphinx-sitemap = ">=2.6"
 sphinxcontrib-bibtex = ">=2.6"
 doxygen = ">=1.10"
 
-[feature.hpc]
-platforms = ["linux-64"]
-
-[feature.hpc.dependencies]
-python = ">=3.11"
-
-[feature.hpc.pypi-dependencies]
-snakemake = ">=8.0"
-snakemake-executor-plugin-slurm = ">=1.0"
-
 [environments]
 default = { solve-group = "default" }
 docs = { features = ["docs"], solve-group = "default" }
-hpc = { features = ["hpc"] }
 
 [tasks]
 test-rust = "cargo test --workspace"

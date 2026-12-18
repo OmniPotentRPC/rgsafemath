@@ -1,5 +1,7 @@
-# Snakemake Slurm profile for rg.terra (Ryzen 9 9950X, 22 GiB Slurm pool).
-# Usage: pixi run -e hpc snakemake --profile profiles/terra verify
+# Snakemake Slurm profile for rg.terra (Ryzen 9 9950X Zen 5, EESSI 2026.06 via stackhands).
+# Usage:
+#   uv run --no-project --with snakemake --with snakemake-executor-plugin-slurm --with pyyaml \
+#     snakemake --profile profiles/terra verify
 executor: slurm
 jobs: 4
 printshellcmds: true

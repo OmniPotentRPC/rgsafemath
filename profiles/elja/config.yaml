@@ -1,5 +1,7 @@
-# Snakemake Slurm profile for IRHPC Elja.
-# Usage: pixi run -e hpc snakemake --profile profiles/elja verify
+# Snakemake Slurm profile for IRHPC Elja (EESSI 2026.06 via stackhands).
+# Usage:
+#   uv run --no-project --with snakemake --with snakemake-executor-plugin-slurm --with pyyaml \
+#     snakemake --profile profiles/elja verify
 executor: slurm
 jobs: 4
 printshellcmds: true

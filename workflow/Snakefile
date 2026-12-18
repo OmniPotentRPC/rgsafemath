@@ -1,36 +1,108 @@
-# Snakemake HPC verification and benchmark workflow for rgsafemath.
+# Snakemake + stackhands (eb-local / EESSI 2026.06) HPC verification and
+# benchmark workflow for rgsafemath (zero conda-forge toolchain).
 #
 # Run on a Slurm cluster with the matching profile:
-#   pixi run -e hpc snakemake --profile profiles/terra verify
-#   pixi run -e hpc snakemake --profile profiles/snellius verify
-#   pixi run -e hpc snakemake --profile profiles/elja verify
+#   uv run --no-project --with snakemake --with snakemake-executor-plugin-slurm --with pyyaml \
+#     snakemake --profile profiles/terra verify
+#   uv run --no-project --with snakemake --with snakemake-executor-plugin-slurm --with pyyaml \
+#     snakemake --profile profiles/snellius verify
+#   uv run --no-project --with snakemake --with snakemake-executor-plugin-slurm --with pyyaml \
+#     snakemake --profile profiles/elja verify
 #
 # Or run only the paired v0.6.0 vs HEAD reproducible-summation proof:
-#   pixi run -e hpc snakemake --profile profiles/terra repro_proof
+#   uv run --no-project --with snakemake --with snakemake-executor-plugin-slurm --with pyyaml \
+#     snakemake --profile profiles/terra repro_proof
 
 import glob
 import os
+import shlex
+
+configfile: "config/hpc.yaml"
+
+include: "tools.smk"
 
 OUT = config.get("out_dir", "build/snakemake")
 BASE_REF = config.get("base_ref", "v0.6.0")
 XSUM_DIR = config.get("xsum_dir", "/tmp/xsum")
 CARGO_TARGET = os.path.abspath(config.get("cargo_target_dir", "target"))
+EESSI_MODULES = " ".join(shlex.quote(m) for m in config["eessi_modules"])
+EB_DEV = (
+    f'export FPATH="${{FPATH:-}}"; '
+    f'eval "$({shlex.quote(EB_LOCAL)} dev --pure --strict {EESSI_MODULES})"; '
+    f'export PKG_CONFIG_LIBDIR="${{PKG_CONFIG_PATH:-}}"; '
+    f'export CMAKE_IGNORE_PREFIX_PATH="/usr:/usr/local"'
+)
+
 RUST_SRCS = (
     sorted(glob.glob("crates/*/src/**/*.rs", recursive=True))
     + sorted(glob.glob("crates/*/tests/**/*.rs", recursive=True))
     + ["Cargo.toml", "Cargo.lock", "include/rgsafemath.h", "include/rgsafemath.hpp"]
 )
 
+
+localrules:
+    prefetch_cargo,
+
+
+rule prefetch_cargo:
+    input:
+        STACKHANDS_TOOLS_STAMP,
+        "Cargo.toml",
+        "Cargo.lock",
+    output:
+        f"{OUT}/.cargo_prefetched",
+    shell:
+        r"""
+        set -euo pipefail
+        {EB_DEV}
+        mkdir -p "{OUT}"
+        cargo fetch --locked
+        cargo fetch --manifest-path crates/rgsafemath-python/Cargo.toml
+        touch "{output}"
+        """
+
+
 rule verify:
     input:
         f"{OUT}/rust_lint.ok",
         f"{OUT}/rust_tests.ok",
         f"{OUT}/meson_tests.ok",
+        f"{OUT}/cmake_tests.ok",
         f"{OUT}/ci_hygiene.ok",
         f"{OUT}/repro_ab.json",
 
+
+rule verify_all:
+    input:
+        f"{OUT}/rust_lint.ok",
+        f"{OUT}/rust_tests.ok",
+        f"{OUT}/meson_tests.ok",
+        f"{OUT}/cmake_tests.ok",
+        f"{OUT}/ci_hygiene.ok",
+        f"{OUT}/python_tests.ok",
+        f"{OUT}/repro_ab.json",
+        f"{OUT}/exact_gemm_9950x.json",
+
+
+rule repro_proof:
+    input:
+        f"{OUT}/repro_ab.json",
+
+
+rule exact_gemm_bench:
+    input:
+        f"{OUT}/exact_gemm_9950x.json",
+
+
+rule xsum_parity:
+    input:
+        f"{OUT}/xsum_parity.json",
+
+
 rule ci_hygiene:
     input:
+        STACKHANDS_TOOLS_STAMP,
+        f"{OUT}/.cargo_prefetched",
         f"{OUT}/head/librgsafemath.a",
         RUST_SRCS,
     output:
@@ -40,34 +112,37 @@ rule ci_hygiene:
         mem_mb=2048,
         runtime=20,
     shell:
-        """
+        r"""
         set -euo pipefail
-        mkdir -p {OUT}
-        export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+        UVX_BIN="$(command -v uvx || true)"
+        {EB_DEV}
+        mkdir -p "{OUT}/bin"
         export CARGO_TARGET_DIR="{CARGO_TARGET}"
+        export CARGO_NET_OFFLINE=true
+        if [ -n "$UVX_BIN" ]; then
+            PATH="$(dirname "$UVX_BIN"):$PATH" bash scripts/set-version.sh --check
+        else
+            python3 ci/version/sync_versions.py --check
+            python3 docs/render_llms.py --check
+        fi
         cargo fmt --manifest-path crates/rgsafemath-python/Cargo.toml -- --check
         PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo clippy --manifest-path crates/rgsafemath-python/Cargo.toml --lib -- -D warnings
         cargo package --locked --allow-dirty -p rgsafemath-core
         cargo package --locked --allow-dirty --no-verify -p rgsafemath-capi
-        cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
-            tests/c_abi_test.c {OUT}/head/librgsafemath.a -lm -ldl -lpthread -o {OUT}/bin/c_abi_test_asan
-        {OUT}/bin/c_abi_test_asan
-        c++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -fsanitize=address,undefined -Iinclude \
-            tests/cpp_api_test.cpp {OUT}/head/librgsafemath.a -lm -ldl -lpthread -o {OUT}/bin/cpp_api_test_asan
-        {OUT}/bin/cpp_api_test_asan
-        touch {output}
+        gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude \
+            tests/c_abi_test.c "{OUT}/head/librgsafemath.a" -lm -ldl -lpthread -o "{OUT}/bin/c_abi_test_asan"
+        "{OUT}/bin/c_abi_test_asan"
+        g++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -fsanitize=address,undefined -Iinclude \
+            tests/cpp_api_test.cpp "{OUT}/head/librgsafemath.a" -lm -ldl -lpthread -o "{OUT}/bin/cpp_api_test_asan"
+        "{OUT}/bin/cpp_api_test_asan"
+        touch "{output}"
         """
 
-rule repro_proof:
-    input:
-        f"{OUT}/repro_ab.json",
-
-rule xsum_parity:
-    input:
-        f"{OUT}/xsum_parity.json",
 
 rule rust_lint:
     input:
+        STACKHANDS_TOOLS_STAMP,
+        f"{OUT}/.cargo_prefetched",
         RUST_SRCS,
     output:
         f"{OUT}/rust_lint.ok",
@@ -76,18 +151,23 @@ rule rust_lint:
         mem_mb=2048,
         runtime=15,
     shell:
-        """
+        r"""
         set -euo pipefail
-        mkdir -p {OUT}
-        export PATH="$HOME/.cargo/bin:$PATH"
+        {EB_DEV}
+        mkdir -p "{OUT}"
         export CARGO_TARGET_DIR="{CARGO_TARGET}"
+        export CARGO_NET_OFFLINE=true
         cargo fmt --all -- --check
         cargo clippy --workspace --all-targets -- -D warnings
-        touch {output}
+        RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+        touch "{output}"
         """
+
 
 rule rust_tests:
     input:
+        STACKHANDS_TOOLS_STAMP,
+        f"{OUT}/.cargo_prefetched",
         RUST_SRCS,
     output:
         f"{OUT}/rust_tests.ok",
@@ -96,20 +176,25 @@ rule rust_tests:
         mem_mb=2048,
         runtime=20,
     shell:
-        """
+        r"""
         set -euo pipefail
-        mkdir -p {OUT}
-        export PATH="$HOME/.cargo/bin:$PATH"
+        {EB_DEV}
+        mkdir -p "{OUT}"
         export CARGO_TARGET_DIR="{CARGO_TARGET}"
+        export CARGO_NET_OFFLINE=true
         cargo test --workspace --locked
         cargo test -p rgsafemath-core --no-default-features --locked
+        cargo test -p rgsafemath-core --features portable --locked
         cargo test -p rgsafemath-core --all-features --locked
         cargo test --doc --workspace --locked
-        touch {output}
+        touch "{output}"
         """
+
 
 rule build_release_head:
     input:
+        STACKHANDS_TOOLS_STAMP,
+        f"{OUT}/.cargo_prefetched",
         RUST_SRCS,
     output:
         f"{OUT}/head/librgsafemath.a",
@@ -118,16 +203,21 @@ rule build_release_head:
         mem_mb=2048,
         runtime=20,
     shell:
-        """
+        r"""
         set -euo pipefail
-        mkdir -p {OUT}/head
-        export PATH="$HOME/.cargo/bin:$PATH"
+        {EB_DEV}
+        mkdir -p "{OUT}/head"
         export CARGO_TARGET_DIR="{CARGO_TARGET}"
+        export CARGO_NET_OFFLINE=true
         cargo build --release -p rgsafemath-capi --locked
-        cp "{CARGO_TARGET}/release/librgsafemath.a" {output}
+        cp "{CARGO_TARGET}/release/librgsafemath.a" "{output}"
         """
 
+
 rule build_release_base:
+    input:
+        STACKHANDS_TOOLS_STAMP,
+        f"{OUT}/.cargo_prefetched",
     output:
         f"{OUT}/base/librgsafemath.a",
     threads: 4
@@ -135,26 +225,30 @@ rule build_release_base:
         mem_mb=2048,
         runtime=20,
     shell:
-        """
+        r"""
         set -euo pipefail
-        mkdir -p {OUT}/base
-        export PATH="$HOME/.cargo/bin:$PATH"
+        {EB_DEV}
+        mkdir -p "{OUT}/base"
         WT="{OUT}/base/worktree"
         if [ -d "$WT" ]; then
             git worktree remove --force "$WT" || rm -rf "$WT"
         fi
-        git worktree add --detach "$WT" {BASE_REF}
+        git worktree add --detach "$WT" "{BASE_REF}"
         trap 'git worktree remove --force "$WT" 2>/dev/null || true' EXIT
         (
             cd "$WT"
             CARGO_TARGET_DIR="$PWD/target" cargo build --release -p rgsafemath-capi --locked
         )
-        cp "$WT/target/release/librgsafemath.a" {output}
+        cp "$WT/target/release/librgsafemath.a" "{output}"
         """
+
 
 rule meson_tests:
     input:
+        STACKHANDS_TOOLS_STAMP,
+        f"{OUT}/.cargo_prefetched",
         f"{OUT}/head/librgsafemath.a",
+        "meson.build",
     output:
         f"{OUT}/meson_tests.ok",
     threads: 4
@@ -162,40 +256,76 @@ rule meson_tests:
         mem_mb=2048,
         runtime=20,
     shell:
-        """
+        r"""
         set -euo pipefail
-        mkdir -p {OUT}
-        export PATH="$HOME/.cargo/bin:$PATH"
+        {EB_DEV}
+        mkdir -p "{OUT}"
+        export CARGO_NET_OFFLINE=true
         BDIR="{OUT}/meson-build"
         rm -rf "$BDIR"
-        meson setup "$BDIR" --buildtype=release -Dwith_mpi=disabled
+        meson setup "$BDIR" --buildtype=release -Dwith_mpi=enabled
         meson compile -C "$BDIR"
         meson test -C "$BDIR" --print-errorlogs
-        touch {output}
+        touch "{output}"
         """
+
+
+rule cmake_tests:
+    input:
+        STACKHANDS_TOOLS_STAMP,
+        f"{OUT}/.cargo_prefetched",
+        f"{OUT}/head/librgsafemath.a",
+        "CMakeLists.txt",
+    output:
+        f"{OUT}/cmake_tests.ok",
+    threads: 4
+    resources:
+        mem_mb=2048,
+        runtime=20,
+    shell:
+        r"""
+        set -euo pipefail
+        {EB_DEV}
+        mkdir -p "{OUT}"
+        export CARGO_NET_OFFLINE=true
+        BDIR="{OUT}/cmake-build"
+        rm -rf "$BDIR"
+        cmake -S . -B "$BDIR" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DRGSAFEMATH_WITH_MPI=ON -DRGSAFEMATH_BUILD_TESTS=ON
+        cmake --build "$BDIR" -j {threads}
+        ctest --test-dir "$BDIR" --output-on-failure
+        touch "{output}"
+        """
+
 
 rule build_repro_ab_bins:
     input:
+        STACKHANDS_TOOLS_STAMP,
         head_lib=f"{OUT}/head/librgsafemath.a",
         base_lib=f"{OUT}/base/librgsafemath.a",
         src="benchmarks/bench_repro_ab.c",
     output:
         head_bin=f"{OUT}/bin/bench_repro_head",
         base_bin=f"{OUT}/bin/bench_repro_base",
+        check_log=f"{OUT}/eb_check_repro_ab.txt",
     threads: 2
     resources:
         mem_mb=2048,
         runtime=10,
     shell:
-        """
+        r"""
         set -euo pipefail
-        mkdir -p {OUT}/bin
-        cc -O3 -ffp-contract=off -std=gnu11 -Iinclude {input.src} {input.head_lib} -lm -lpthread -ldl -o {output.head_bin}
-        cc -O3 -ffp-contract=off -std=gnu11 -Iinclude {input.src} {input.base_lib} -lm -lpthread -ldl -o {output.base_bin}
+        {EB_DEV}
+        mkdir -p "{OUT}/bin"
+        gcc -O3 -ffp-contract=off -std=gnu11 -Iinclude "{input.src}" "{input.head_lib}" -lm -lpthread -ldl -o "{output.head_bin}"
+        gcc -O3 -ffp-contract=off -std=gnu11 -Iinclude "{input.src}" "{input.base_lib}" -lm -lpthread -ldl -o "{output.base_bin}"
+        "{EB_LOCAL}" check "{output.head_bin}" "{output.base_bin}" > "{output.check_log}" 2>&1
         """
+
 
 rule run_repro_ab:
     input:
+        STACKHANDS_TOOLS_STAMP,
         head_bin=f"{OUT}/bin/bench_repro_head",
         base_bin=f"{OUT}/bin/bench_repro_base",
         driver="benchmarks/run_repro_ab.py",
@@ -206,17 +336,20 @@ rule run_repro_ab:
         mem_mb=2048,
         runtime=15,
     shell:
-        """
+        r"""
         set -euo pipefail
-        python3 {input.driver} \
-            --base-bin {input.base_bin} \
-            --head-bin {input.head_bin} \
-            --base-ref {BASE_REF} \
-            --out {output}
+        {EB_DEV}
+        python3 "{input.driver}" \
+            --base-bin "{input.base_bin}" \
+            --head-bin "{input.head_bin}" \
+            --base-ref "{BASE_REF}" \
+            --out "{output}"
         """
+
 
 rule run_xsum_parity:
     input:
+        STACKHANDS_TOOLS_STAMP,
         head_lib=f"{OUT}/head/librgsafemath.a",
         src="benchmarks/bench_repro_vs_xsum.c",
     output:
@@ -226,15 +359,83 @@ rule run_xsum_parity:
         mem_mb=2048,
         runtime=15,
     shell:
-        """
+        r"""
         set -euo pipefail
-        mkdir -p {OUT}/bin
+        {EB_DEV}
+        mkdir -p "{OUT}/bin"
         XDIR="{XSUM_DIR}"
         if [ ! -f "$XDIR/xsum.c" ]; then
             git clone --depth 1 https://gitlab.com/radfordneal/xsum.git "$XDIR"
         fi
-        cc -O3 -march=native -ffp-contract=off -std=gnu11 -Iinclude -I"$XDIR" \
-            {input.src} "$XDIR/xsum.c" {input.head_lib} -lm -lpthread -ldl -o {OUT}/bin/bench_repro_vs_xsum
-        {OUT}/bin/bench_repro_vs_xsum > {output}
-        cat {output}
+        gcc -O3 -march=native -ffp-contract=off -std=gnu11 -Iinclude -I"$XDIR" \
+            "{input.src}" "$XDIR/xsum.c" "{input.head_lib}" -lm -lpthread -ldl -o "{OUT}/bin/bench_repro_vs_xsum"
+        "{EB_LOCAL}" check "{OUT}/bin/bench_repro_vs_xsum"
+        "{OUT}/bin/bench_repro_vs_xsum" > "{output}"
+        cat "{output}"
+        """
+
+
+rule run_exact_gemm_bench:
+    input:
+        STACKHANDS_TOOLS_STAMP,
+        head_lib=f"{OUT}/head/librgsafemath.a",
+        src="benchmarks/bench_exact_gemm_residual.c",
+    output:
+        json=f"{OUT}/exact_gemm_9950x.json",
+        check_log=f"{OUT}/eb_check_exact_gemm.txt",
+    threads: 1
+    resources:
+        mem_mb=2048,
+        runtime=15,
+    shell:
+        r"""
+        set -euo pipefail
+        {EB_DEV}
+        mkdir -p "{OUT}/bin"
+        gcc -O3 -ffp-contract=off -std=gnu11 -Iinclude "{input.src}" "{input.head_lib}" -lm -lpthread -ldl \
+            -o "{OUT}/bin/bench_exact_gemm_residual"
+        "{EB_LOCAL}" check "{OUT}/bin/bench_exact_gemm_residual" > "{output.check_log}" 2>&1
+        "{OUT}/bin/bench_exact_gemm_residual" > "{output.json}"
+        cat "{output.json}"
+        """
+
+
+rule python_tests:
+    input:
+        STACKHANDS_TOOLS_STAMP,
+        f"{OUT}/.cargo_prefetched",
+        head_lib=f"{OUT}/head/librgsafemath.a",
+        srcs=RUST_SRCS,
+    output:
+        f"{OUT}/python_tests.ok",
+    threads: 4
+    resources:
+        mem_mb=3072,
+        runtime=20,
+    shell:
+        r"""
+        set -euo pipefail
+        UV_BIN="$(command -v uv)"
+        {EB_DEV}
+        mkdir -p "{OUT}/bin"
+        export CARGO_TARGET_DIR="{CARGO_TARGET}"
+        export CARGO_NET_OFFLINE=true
+        export PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
+        VENV="{OUT}/pyvenv"
+        rm -rf "$VENV"
+        "$UV_BIN" venv --python "$(command -v python3)" "$VENV"
+        "$UV_BIN" pip install --python "$VENV/bin/python" maturin numpy pytest mypy
+        VIRTUAL_ENV="$PWD/$VENV" "$VENV/bin/maturin" develop --release --offline
+        "$VENV/bin/pytest" -v tests/python/
+        "$VENV/bin/python" -c 'import importlib.metadata, rgsafemath; assert rgsafemath.__version__ == importlib.metadata.version("rgsafemath")'
+        "$VENV/bin/mypy" --strict python/rgsafemath/__init__.pyi
+        gcc -std=c11 -Wall -Wextra -Werror -Iinclude tests/ordered_wire_bridge.c \
+            "{input.head_lib}" -lm -ldl -lpthread -o "{OUT}/bin/ordered_wire_bridge"
+        "{EB_LOCAL}" check "{OUT}/bin/ordered_wire_bridge"
+        tmpdir="$(mktemp -d)"
+        trap 'rm -rf "$tmpdir"' EXIT
+        "{OUT}/bin/ordered_wire_bridge" emit "$tmpdir/partial.bin"
+        "$VENV/bin/python" tests/ordered_wire_bridge.py "$tmpdir/partial.bin" "$tmpdir/full.bin"
+        "{OUT}/bin/ordered_wire_bridge" verify "$tmpdir/full.bin"
+        touch "{output}"
         """

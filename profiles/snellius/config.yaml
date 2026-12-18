@@ -1,5 +1,7 @@
-# Snakemake Slurm profile for SURF Snellius (EPYC 9654 Genoa).
-# Usage: pixi run -e hpc snakemake --profile profiles/snellius verify
+# Snakemake Slurm profile for SURF Snellius (EPYC 9654 Genoa, EESSI 2026.06 via stackhands).
+# Usage:
+#   uv run --no-project --with snakemake --with snakemake-executor-plugin-slurm --with pyyaml \
+#     snakemake --profile profiles/snellius verify
 executor: slurm
 jobs: 4
 printshellcmds: true

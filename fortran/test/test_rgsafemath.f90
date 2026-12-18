@@ -1,5 +1,6 @@
-! MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+! MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 program test_rgsafemath
+  use, intrinsic :: iso_fortran_env, only: int64
   use rgsafemath
   implicit none
 
@@ -7,6 +8,10 @@ program test_rgsafemath
   real(wp) :: v_in(9), v_out1(9), v_out2(9), sh_v, sh_e, gc, gs, gr, q1, q2
   real(wp) :: r_sum, r_dot, f_sum, fab1, fab2
   real(wp) :: cheb_c(2)
+  real(wp) :: under_a(2), under_b(2), over_x(3), over_y(3)
+  real(wp) :: nan_xs(2), nan_xsr(2), nan_ys(2)
+  real(wp) :: s_fwd, s_rev, d_fwd, d_rev
+  integer(int64) :: nan_bits, canon_bits
   type(rgsafemath_sum2_t) :: acc
   integer :: ierr, idx
 
@@ -174,6 +179,35 @@ program test_rgsafemath
 
   if (abs(log_sinh_positive(1000.0_wp) - (1000.0_wp - log(2.0_wp))) > 1.0e-12_wp) then
     error stop "log_sinh_positive failed"
+  end if
+
+  under_a = [scale(1.0_wp, -1022), scale(1.0_wp, -1022)]
+  under_b = [scale(1.0_wp, -53), scale(1.0_wp, -53)]
+  if (transfer(repro_dot(under_a, under_b), nan_bits) /= transfer(scale(1.0_wp, -1074), nan_bits)) then
+    error stop "repro_dot subnormal product underflow failed"
+  end if
+
+  over_x = [huge(1.0_wp), -huge(1.0_wp), huge(1.0_wp)]
+  over_y = [2.0_wp, 2.0_wp, 1.0_wp]
+  if (transfer(repro_dot(over_x, over_y), nan_bits) /= transfer(huge(1.0_wp), nan_bits)) then
+    error stop "repro_dot overflow cancellation failed"
+  end if
+
+  canon_bits = int(z'7FF8000000000000', int64)
+  nan_xs(1) = transfer(int(z'7FF8000000000001', int64), 0.0_wp)
+  nan_xs(2) = transfer(int(z'7FF8000000000002', int64), 0.0_wp)
+  nan_xsr(1) = nan_xs(2)
+  nan_xsr(2) = nan_xs(1)
+  nan_ys = [1.0_wp, 1.0_wp]
+  s_fwd = repro_sum(nan_xs)
+  s_rev = repro_sum(nan_xsr)
+  d_fwd = repro_dot(nan_xs, nan_ys)
+  d_rev = repro_dot(nan_xsr, nan_ys)
+  if (transfer(s_fwd, nan_bits) /= canon_bits .or. &
+      transfer(s_rev, nan_bits) /= canon_bits .or. &
+      transfer(d_fwd, nan_bits) /= canon_bits .or. &
+      transfer(d_rev, nan_bits) /= canon_bits) then
+    error stop "repro NaN payload is not canonical"
   end if
 
   print *, "Fortran rgsafemath tests PASSED"

@@ -1,9 +1,12 @@
 /* MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org> */
 #include "rgsafemath.h"
 
+#include <float.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -183,6 +186,159 @@ int main(void) {
             const double expected = (i == j) ? 1.0 : 0.0;
             CHECK(fabs(d - expected) < 1e-14);
         }
+    }
+
+    const double ra[] = {0x1.0000000000001p+0};
+    const double rb[] = {0x1.ffffffffffffep-1};
+    double rc[] = {1.0};
+    double rr[] = {-3.0};
+    CHECK(rgsafemath_gemm_exact_residual(ra, rb, rc, 1, 1, 1, rr) == RGSAFEMATH_OK);
+    CHECK(rr[0] == 0x1p-104);
+    CHECK(rgsafemath_gemm_exact_residual(ra, rb, rc, 1, 1, 1, rc) == RGSAFEMATH_ERR_INVALID_ARG);
+    CHECK(rc[0] == 1.0);
+    CHECK(rgsafemath_gemm_exact_residual(ra, rb, rc, (size_t)-1, 2, 1, rr) == RGSAFEMATH_ERR_SHAPE);
+    rc[0] = -0.0;
+    CHECK(rgsafemath_gemm_exact_residual(NULL, NULL, rc, 1, 0, 1, rr) == RGSAFEMATH_OK);
+    CHECK(rr[0] == 0.0 && !signbit(rr[0]));
+    const double invalid_k[] = {INFINITY};
+    rr[0] = 42.0;
+    CHECK(rgsafemath_gemm_exact_residual(ra, invalid_k, rc, 1, 1, 1, rr) == RGSAFEMATH_ERR_INVALID_ARG);
+    CHECK(rr[0] == 42.0);
+
+    const double eg_a[] = {1.0e16, 1.0, -1.0e16, 0.5};
+    const double eg_b[] = {1.0, -1.0, 1.0, 0.25};
+    double eg_out[5][4];
+    for (uint32_t bk = 0; bk <= 4; ++bk) {
+        CHECK(rgsafemath_exact_gemm(eg_a, eg_b, 2, 2, 2, bk, eg_out[bk]) == RGSAFEMATH_OK);
+        for (int idx = 0; idx < 4; ++idx) {
+            CHECK(memcmp(&eg_out[bk][idx], &eg_out[0][idx], sizeof(double)) == 0);
+        }
+    }
+    CHECK(rgsafemath_exact_gemm(eg_a, eg_b, 2, 2, 2, 99, eg_out[0]) == RGSAFEMATH_ERR_INVALID_ARG);
+
+    {
+        const double under_x[2] = {ldexp(1.0, -1022), ldexp(1.0, -1022)};
+        const double under_y[2] = {ldexp(1.0, -53), ldexp(1.0, -53)};
+        CHECK(rgsafemath_repro_dot(under_x, under_y, 2) == ldexp(1.0, -1074));
+        const double over_x[3] = {DBL_MAX, -DBL_MAX, DBL_MAX};
+        const double over_y[3] = {2.0, 2.0, 1.0};
+        CHECK(rgsafemath_repro_dot(over_x, over_y, 3) == DBL_MAX);
+        const uint64_t nan_a_bits = 0x7ff8000000000001ULL;
+        const uint64_t nan_b_bits = 0x7ff8000000000002ULL;
+        double nan_a = 0.0;
+        double nan_b = 0.0;
+        memcpy(&nan_a, &nan_a_bits, sizeof nan_a);
+        memcpy(&nan_b, &nan_b_bits, sizeof nan_b);
+        const double nan_x0[3] = {nan_a, 1.0, nan_b};
+        const double nan_y0[3] = {1.0, 2.0, 3.0};
+        const double nan_x1[3] = {nan_b, 1.0, nan_a};
+        const double nan_y1[3] = {3.0, 2.0, 1.0};
+        const double nan_d0 = rgsafemath_repro_dot(nan_x0, nan_y0, 3);
+        const double nan_d1 = rgsafemath_repro_dot(nan_x1, nan_y1, 3);
+        uint64_t got0 = 0;
+        uint64_t got1 = 0;
+        memcpy(&got0, &nan_d0, sizeof got0);
+        memcpy(&got1, &nan_d1, sizeof got1);
+        CHECK(got0 == 0x7ff8000000000000ULL);
+        CHECK(got1 == 0x7ff8000000000000ULL);
+    }
+
+    {
+        const int64_t ca[4] = {2, 3, 4, 5};
+        const int64_t cb[4] = {6, 7, 8, 9};
+        const int64_t want_lo[4] = {36, 41, 64, 73};
+        int64_t hi[4];
+        uint64_t lo[4];
+        size_t nmod = 0;
+        for (uint32_t mode = 0; mode <= 5; ++mode) {
+            CHECK(rgsafemath_centered_crt_gemm_i64(ca, cb, 2, 2, 2, mode, hi, lo, &nmod) == RGSAFEMATH_OK);
+            for (int idx = 0; idx < 4; ++idx) {
+                CHECK(hi[idx] == 0);
+                CHECK(lo[idx] == (uint64_t)want_lo[idx]);
+            }
+            CHECK(nmod > 0);
+        }
+        const int64_t neg_a = -2;
+        const int64_t neg_b = 3;
+        int64_t neg_hi = 0;
+        uint64_t neg_lo = 0;
+        CHECK(rgsafemath_centered_crt_gemm_i64(
+                  &neg_a, &neg_b, 1, 1, 1, RGSAFEMATH_CENTER_MEAN, &neg_hi, &neg_lo, &nmod)
+              == RGSAFEMATH_OK);
+        CHECK(neg_hi == -1);
+        CHECK(neg_lo == (uint64_t)(int64_t)-6);
+        CHECK(rgsafemath_centered_crt_gemm_i64(ca, cb, 2, 2, 2, 9, hi, lo, &nmod) == RGSAFEMATH_ERR_INVALID_ARG);
+    }
+
+    {
+        uint8_t acc[2] = {250, 1};
+        const uint8_t rhs[2] = {2, 255};
+        rgsafemath_output_lattice_mod_add_inplace(acc, rhs, 2, 251);
+        CHECK(acc[0] == 1 && acc[1] == 5);
+        uint8_t wrap = 200;
+        const uint8_t add = 100;
+        rgsafemath_output_lattice_mod_add_inplace(&wrap, &add, 1, 256);
+        CHECK(wrap == 44);
+        const double la[2] = {1.5, 2.5};
+        const double lb[2] = {4.0, 0.5};
+        double lattice_out = 0.0;
+        double exact_out = 0.0;
+        size_t nmod = 0;
+        int32_t lattice_exp = 0;
+        int32_t covered = 0;
+        CHECK(rgsafemath_output_lattice_pack_residues(
+                  la, lb, 1, 2, 1, 0, NULL, 0, NULL, 0, &nmod, &lattice_exp, &covered)
+              == RGSAFEMATH_OK);
+        CHECK(covered == 1 && nmod > 0);
+        uint8_t *packed = (uint8_t *)calloc(nmod, 1);
+        uint16_t *moduli = (uint16_t *)calloc(nmod, sizeof(uint16_t));
+        CHECK(packed && moduli);
+        CHECK(rgsafemath_output_lattice_pack_residues(
+                  la, lb, 1, 2, 1, 0, packed, nmod, moduli, nmod, &nmod, &lattice_exp, &covered)
+              == RGSAFEMATH_OK);
+        CHECK(rgsafemath_output_lattice_finalize_from_residues(
+                  moduli, nmod, packed, 1, 1, lattice_exp, &lattice_out)
+              == RGSAFEMATH_OK);
+        CHECK(rgsafemath_exact_gemm(la, lb, 1, 2, 1, RGSAFEMATH_EXACT_GEMM_AUTO, &exact_out) == RGSAFEMATH_OK);
+        CHECK(memcmp(&lattice_out, &exact_out, sizeof(double)) == 0);
+        free(packed);
+        free(moduli);
+    }
+
+    {
+        const double k_mat[4] = {2.0, 0.0, 0.0, 2.0};
+        const double b_mat[4] = {1.0, 0.0, 0.0, 1.0};
+        const double x_mat[4] = {0.5, 0.0, 0.0, 0.5};
+        const double noise[2] = {1.0, 1.0};
+        const double k_star[1] = {2.0};
+        const double l_mat[4] = {sqrt(2.0), 0.0, 0.0, sqrt(2.0)};
+        double mean_c = 0.0;
+        double mean_w = 1.0;
+        double var_lo = 0.0;
+        double var_hi = 0.0;
+        double var_w = 1.0;
+        uint8_t unfinished = 1;
+        CHECK(rgsafemath_goal_cert_gp_posterior(
+                  k_mat, b_mat, x_mat, noise, k_star, 2, 2, 1.0, 1.0,
+                  &mean_c, &mean_w, &var_lo, &var_hi, &var_w, &unfinished)
+              == RGSAFEMATH_OK);
+        CHECK(mean_w < 1e-12);
+        CHECK(var_w < 1e-12);
+        CHECK(unfinished == 0);
+        size_t rounds = 0;
+        size_t updates = 0;
+        int32_t converged = 0;
+        CHECK(rgsafemath_goal_cert_pcg_refine(
+                  k_mat, noise, l_mat, b_mat, k_star, 1e-8, 1e-8, 8, 2, 2,
+                  &mean_c, &mean_w, &var_lo, &var_hi, &var_w, &rounds, &updates, &converged)
+              == RGSAFEMATH_OK);
+        CHECK(converged == 1);
+        CHECK(mean_w < 1e-8);
+        const double bad_l[4] = {0.0, 0.0, 0.0, 1.0};
+        CHECK(rgsafemath_goal_cert_pcg_refine(
+                  k_mat, noise, bad_l, b_mat, k_star, 1e-8, 1e-8, 4, 2, 2,
+                  &mean_c, &mean_w, &var_lo, &var_hi, &var_w, &rounds, &updates, &converged)
+              == RGSAFEMATH_ERR_PIVOT);
     }
 
     printf("C11 ABI tests PASSED\n");

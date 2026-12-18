@@ -259,6 +259,146 @@ int main() {
         }
     }
 
+    const std::vector<double> er_a = {1.0e16, 1.0};
+    const std::vector<double> er_b = {1.0, 1.0};
+    const std::vector<double> er_c = {1.0e16};
+    const std::vector<double> er_out = rgsafemath::gemm_exact_residual(er_a, er_b, er_c, 1, 2, 1);
+    CHECK(er_out.size() == 1 && er_out[0] == -1.0);
+
+    {
+        const std::vector<double> eg_a = {1.0e16, 1.0, -1.0e16, 1.5};
+        const std::vector<double> eg_b = {1.0, 1.0};
+        const auto g0 = rgsafemath::exact_gemm(
+            eg_a.data(), eg_b.data(), 2, 2, 1, rgsafemath::ExactGemmBackend::Auto);
+        const auto g1 = rgsafemath::exact_gemm(
+            eg_a.data(), eg_b.data(), 2, 2, 1, rgsafemath::ExactGemmBackend::BoundedLimbs);
+        const auto g2 = rgsafemath::exact_gemm(
+            eg_a.data(), eg_b.data(), 2, 2, 1, rgsafemath::ExactGemmBackend::OutputLatticeCrt);
+        const auto g3 = rgsafemath::exact_gemm(
+            eg_a.data(),
+            eg_b.data(),
+            2,
+            2,
+            1,
+            rgsafemath::ExactGemmBackend::OutputLatticeCrtSparseLowByte);
+        const auto g4 = rgsafemath::exact_gemm(
+            eg_a.data(), eg_b.data(), 2, 2, 1, rgsafemath::ExactGemmBackend::SparsePanel);
+        CHECK(g0 == g1 && g0 == g2 && g0 == g3 && g0 == g4);
+    }
+
+    {
+        const double under_x[2] = {std::ldexp(1.0, -1022), std::ldexp(1.0, -1022)};
+        const double under_y[2] = {std::ldexp(1.0, -53), std::ldexp(1.0, -53)};
+        CHECK(rgsafemath::repro_dot(under_x, under_y, 2) == std::ldexp(1.0, -1074));
+        const double big = std::numeric_limits<double>::max();
+        const double over_x[3] = {big, -big, big};
+        const double over_y[3] = {2.0, 2.0, 1.0};
+        CHECK(rgsafemath::repro_dot(over_x, over_y, 3) == big);
+        const std::uint64_t nan_a_bits = 0x7ff8000000000001ULL;
+        const std::uint64_t nan_b_bits = 0x7ff8000000000002ULL;
+        double nan_a = 0.0;
+        double nan_b = 0.0;
+        std::memcpy(&nan_a, &nan_a_bits, sizeof nan_a);
+        std::memcpy(&nan_b, &nan_b_bits, sizeof nan_b);
+        const double nan_x0[3] = {nan_a, 1.0, nan_b};
+        const double nan_y0[3] = {1.0, 2.0, 3.0};
+        const double nan_x1[3] = {nan_b, 1.0, nan_a};
+        const double nan_y1[3] = {3.0, 2.0, 1.0};
+        const double nan_d0 = rgsafemath::repro_dot(nan_x0, nan_y0, 3);
+        const double nan_d1 = rgsafemath::repro_dot(nan_x1, nan_y1, 3);
+        std::uint64_t got0 = 0;
+        std::uint64_t got1 = 0;
+        std::memcpy(&got0, &nan_d0, sizeof got0);
+        std::memcpy(&got1, &nan_d1, sizeof got1);
+        CHECK(got0 == 0x7ff8000000000000ULL);
+        CHECK(got1 == 0x7ff8000000000000ULL);
+    }
+
+    {
+        const std::int64_t ca[4] = {2, 3, 4, 5};
+        const std::int64_t cb[4] = {6, 7, 8, 9};
+        const std::uint64_t want[4] = {36, 41, 64, 73};
+        const rgsafemath::CenterMode modes[] = {
+            rgsafemath::CenterMode::Zero,     rgsafemath::CenterMode::Fp32,
+            rgsafemath::CenterMode::Fp64,     rgsafemath::CenterMode::Mean,
+            rgsafemath::CenterMode::MeanFp32, rgsafemath::CenterMode::MeanFp64,
+        };
+        for (rgsafemath::CenterMode mode : modes) {
+            const auto got = rgsafemath::centered_crt_gemm_i64(ca, cb, 2, 2, 2, mode);
+            CHECK(got.hi.size() == 4 && got.lo.size() == 4 && got.moduli_used > 0);
+            for (std::size_t i = 0; i < 4; ++i) {
+                CHECK(got.hi[i] == 0);
+                CHECK(got.lo[i] == want[i]);
+            }
+        }
+        const std::int64_t neg_a = -2;
+        const std::int64_t neg_b = 3;
+        const auto neg = rgsafemath::centered_crt_gemm_i64(&neg_a, &neg_b, 1, 1, 1);
+        CHECK(neg.hi.size() == 1 && neg.hi[0] == -1);
+        CHECK(neg.lo[0] == static_cast<std::uint64_t>(static_cast<std::int64_t>(-6)));
+    }
+
+    {
+        std::uint8_t acc[2] = {250, 1};
+        const std::uint8_t rhs[2] = {2, 255};
+        rgsafemath::output_lattice_mod_add_inplace(acc, rhs, 2, 251);
+        CHECK(acc[0] == 1 && acc[1] == 5);
+        const double la[2] = {1.5, 2.5};
+        const double lb[2] = {4.0, 0.5};
+        const auto packed = rgsafemath::output_lattice_pack_residues(la, lb, 1, 2, 1, false);
+        CHECK(packed.covered);
+        const auto rounded = rgsafemath::output_lattice_finalize_from_residues(
+            packed.moduli.data(), packed.moduli.size(), packed.packed.data(), 1, 1, packed.lattice_exp);
+        const auto exact = rgsafemath::exact_gemm(la, lb, 1, 2, 1);
+        CHECK(rounded.size() == 1 && exact.size() == 1);
+        CHECK(std::memcmp(&rounded[0], &exact[0], sizeof(double)) == 0);
+    }
+
+    {
+        const double k_mat[4] = {2.0, 0.0, 0.0, 2.0};
+        const double b_mat[4] = {1.0, 0.0, 0.0, 1.0};
+        const double x_mat[4] = {0.5, 0.0, 0.0, 0.5};
+        const double noise[2] = {1.0, 1.0};
+        const double k_star[1] = {2.0};
+        const double l_mat[4] = {std::sqrt(2.0), 0.0, 0.0, std::sqrt(2.0)};
+        const auto post = rgsafemath::goal_cert_gp_posterior(
+            k_mat, b_mat, x_mat, noise, k_star, 2, 2, 1.0, 1.0, true);
+        CHECK(post.mean_half_width.size() == 1);
+        CHECK(post.mean_half_width[0] < 1e-12);
+        CHECK(post.var_width[0] < 1e-12);
+        CHECK(post.unfinished.size() == 1 && post.unfinished[0] == 0);
+        const auto refined = rgsafemath::goal_cert_pcg_refine(
+            k_mat, noise, l_mat, b_mat, k_star, 1e-8, 1e-8, 8, 2, 2);
+        CHECK(refined.converged);
+        CHECK(refined.bounds.mean_half_width[0] < 1e-8);
+        bool pivot_threw = false;
+        const double bad_l[4] = {0.0, 0.0, 0.0, 1.0};
+        try {
+            (void)rgsafemath::goal_cert_pcg_refine(
+                k_mat, noise, bad_l, b_mat, k_star, 1e-8, 1e-8, 4, 2, 2);
+        } catch (const std::invalid_argument &) {
+            pivot_threw = true;
+        }
+        CHECK(pivot_threw);
+    }
+
+    {
+        rgsafemath::OrderedF64 ord_a(7, 4, rgsafemath::OrderedF64::Op::Sum);
+        rgsafemath::OrderedF64 ord_b(7, 4, rgsafemath::OrderedF64::Op::Sum);
+        const std::uint64_t b1e16 = 0x4341c37937e08000ULL;
+        const std::uint64_t b1 = 0x3ff0000000000000ULL;
+        const std::uint64_t bm1e16 = 0xc341c37937e08000ULL;
+        const std::uint64_t b2 = 0x4000000000000000ULL;
+        ord_a.push_bits(3, b2);
+        ord_a.push_bits(1, b1);
+        ord_b.push_bits(2, bm1e16);
+        ord_b.push_bits(0, b1e16);
+        const auto wire = ord_b.to_wire();
+        auto ord_b2 = rgsafemath::OrderedF64::from_wire(wire.data(), wire.size());
+        ord_a.merge(ord_b2);
+        CHECK(ord_a.finish_bits() == 0x4000000000000000ULL);
+    }
+
     std::vector<double> ruiz = {1.0e4, 1.0e-4, 1.0, 1.0e-4, 1.0e-4, 1.0e-2, 1.0, 1.0e-2, 1.0e4};
     const std::vector<double> ruiz_orig = ruiz;
     std::vector<double> dr(3), dc(3);

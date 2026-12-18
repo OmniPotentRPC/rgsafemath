@@ -301,6 +301,366 @@ inline OzakiGemmResult ozaki2_gemm(
     return res;
 }
 
+/// Move-only RAII wrapper for opt-in logical-order binary64 reductions (`RGO1`).
+///
+/// Order-independent exact summation (`repro_sum` / `ReproAcc`) remains the
+/// default reduction contract; use `OrderedF64` only when logical pairing order
+/// is part of the calculation.
+class OrderedF64 {
+public:
+    enum class Op : std::uint8_t {
+        Sum = RGSAFEMATH_ORDERED_SUM,
+        Product = RGSAFEMATH_ORDERED_PRODUCT,
+        Difference = RGSAFEMATH_ORDERED_DIFFERENCE,
+    };
+
+    OrderedF64(std::uint64_t stream, std::uint64_t length, Op op = Op::Sum)
+        : handle_(rgsafemath_ordered_new(stream, length, static_cast<std::uint8_t>(op))) {
+        if (!handle_) {
+            throw std::invalid_argument("rgsafemath::OrderedF64 invalid stream parameters");
+        }
+    }
+
+    ~OrderedF64() noexcept {
+        if (handle_) {
+            rgsafemath_ordered_free(handle_);
+        }
+    }
+
+    OrderedF64(const OrderedF64 &) = delete;
+    OrderedF64 &operator=(const OrderedF64 &) = delete;
+
+    OrderedF64(OrderedF64 &&other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+
+    OrderedF64 &operator=(OrderedF64 &&other) noexcept {
+        if (this != &other) {
+            if (handle_) {
+                rgsafemath_ordered_free(handle_);
+            }
+            handle_ = std::exchange(other.handle_, nullptr);
+        }
+        return *this;
+    }
+
+    void push_bits(std::uint64_t index, std::uint64_t bits) {
+        if (rgsafemath_ordered_push_bits(handle_, index, bits) != 0) {
+            throw std::invalid_argument("rgsafemath::OrderedF64::push_bits failed");
+        }
+    }
+
+    void push_span_bits(std::uint64_t start, const std::uint64_t *bits, std::size_t n) {
+        if (rgsafemath_ordered_push_span_bits(handle_, start, bits, n) != 0) {
+            throw std::invalid_argument("rgsafemath::OrderedF64::push_span_bits failed");
+        }
+    }
+
+    void merge(const OrderedF64 &other) {
+        if (rgsafemath_ordered_merge(handle_, other.handle_) != 0) {
+            throw std::invalid_argument("rgsafemath::OrderedF64::merge failed");
+        }
+    }
+
+    [[nodiscard]] std::uint64_t finish_bits() const {
+        std::uint64_t out = 0;
+        if (rgsafemath_ordered_finish_bits(handle_, &out) != 0) {
+            throw std::invalid_argument("rgsafemath::OrderedF64::finish_bits failed");
+        }
+        return out;
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> to_wire() const {
+        const std::size_t sz = rgsafemath_ordered_wire_size(handle_);
+        std::vector<std::uint8_t> buf(sz);
+        if (sz == 0 || rgsafemath_ordered_write_wire(handle_, buf.data(), buf.size()) != 0) {
+            throw std::runtime_error("rgsafemath::OrderedF64::to_wire failed");
+        }
+        return buf;
+    }
+
+    [[nodiscard]] static OrderedF64 from_wire(const std::uint8_t *data, std::size_t n) {
+        rgsafemath_ordered_t *raw = rgsafemath_ordered_from_wire(data, n);
+        if (!raw) {
+            throw std::invalid_argument("rgsafemath::OrderedF64::from_wire failed");
+        }
+        return OrderedF64(raw);
+    }
+
+private:
+    explicit OrderedF64(rgsafemath_ordered_t *raw) noexcept : handle_(raw) {}
+    rgsafemath_ordered_t *handle_;
+};
+
+/// Exact row-major dense residual `C - A * B` with a single nearest-even rounding.
+inline std::vector<double> gemm_exact_residual(
+    const double *a,
+    const double *b,
+    const double *c,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n) {
+    std::vector<double> out(m * n);
+    detail::require_ok(
+        rgsafemath_gemm_exact_residual(a, b, c, m, k, n, out.empty() ? nullptr : out.data()),
+        "rgsafemath::gemm_exact_residual failed");
+    return out;
+}
+
+/// Selectable same-bit exact binary64 GEMM (`A * B`, single nearest-even rounding).
+enum class ExactGemmBackend : std::uint32_t {
+    Auto = RGSAFEMATH_EXACT_GEMM_AUTO,
+    BoundedLimbs = RGSAFEMATH_EXACT_GEMM_BOUNDED_LIMBS,
+    OutputLatticeCrt = RGSAFEMATH_EXACT_GEMM_OUTPUT_LATTICE_CRT,
+    OutputLatticeCrtSparseLowByte = RGSAFEMATH_EXACT_GEMM_OUTPUT_LATTICE_CRT_SPARSE_LOW_BYTE,
+    SparsePanel = RGSAFEMATH_EXACT_GEMM_SPARSE_PANEL,
+};
+
+enum class CenterMode : std::uint32_t {
+    Zero = RGSAFEMATH_CENTER_ZERO,
+    Fp32 = RGSAFEMATH_CENTER_FP32,
+    Fp64 = RGSAFEMATH_CENTER_FP64,
+    Mean = RGSAFEMATH_CENTER_MEAN,
+    MeanFp32 = RGSAFEMATH_CENTER_MEAN_FP32,
+    MeanFp64 = RGSAFEMATH_CENTER_MEAN_FP64,
+};
+
+/// Exact i128 product. `hi` is the signed high limb and `lo` the low limb.
+struct CenteredCrtI128 {
+    std::vector<std::int64_t> hi;
+    std::vector<std::uint64_t> lo;
+    std::size_t moduli_used = 0;
+};
+
+inline CenteredCrtI128 centered_crt_gemm_i64(
+    const std::int64_t *a,
+    const std::int64_t *b,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n,
+    CenterMode mode = CenterMode::Mean) {
+    const std::size_t mn = m * n;
+    CenteredCrtI128 out;
+    out.hi.resize(mn);
+    out.lo.resize(mn);
+    detail::require_ok(
+        rgsafemath_centered_crt_gemm_i64(
+            a,
+            b,
+            m,
+            k,
+            n,
+            static_cast<std::uint32_t>(mode),
+            mn == 0 ? nullptr : out.hi.data(),
+            mn == 0 ? nullptr : out.lo.data(),
+            &out.moduli_used),
+        "rgsafemath::centered_crt_gemm_i64 failed");
+    return out;
+}
+
+struct OutputLatticePacked {
+    std::vector<std::uint8_t> packed;
+    std::vector<std::uint16_t> moduli;
+    std::int32_t lattice_exp = 0;
+    bool covered = false;
+};
+
+inline OutputLatticePacked output_lattice_pack_residues(
+    const double *a,
+    const double *b,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n,
+    bool use_sparse_low_byte = false) {
+    std::size_t nmod = 0;
+    std::int32_t lattice_exp = 0;
+    std::int32_t covered = 0;
+    detail::require_ok(
+        rgsafemath_output_lattice_pack_residues(
+            a,
+            b,
+            m,
+            k,
+            n,
+            use_sparse_low_byte ? 1 : 0,
+            nullptr,
+            0,
+            nullptr,
+            0,
+            &nmod,
+            &lattice_exp,
+            &covered),
+        "rgsafemath::output_lattice_pack_residues failed");
+    OutputLatticePacked out;
+    out.lattice_exp = lattice_exp;
+    out.covered = covered != 0;
+    if (!out.covered || nmod == 0) {
+        return out;
+    }
+    const std::size_t need = nmod * m * n;
+    out.packed.resize(need);
+    out.moduli.resize(nmod);
+    detail::require_ok(
+        rgsafemath_output_lattice_pack_residues(
+            a,
+            b,
+            m,
+            k,
+            n,
+            use_sparse_low_byte ? 1 : 0,
+            out.packed.data(),
+            out.packed.size(),
+            out.moduli.data(),
+            out.moduli.size(),
+            &nmod,
+            &out.lattice_exp,
+            &covered),
+        "rgsafemath::output_lattice_pack_residues failed");
+    out.covered = covered != 0;
+    return out;
+}
+
+inline void output_lattice_mod_add_inplace(
+    std::uint8_t *acc, const std::uint8_t *rhs, std::size_t n, std::uint16_t modulus) noexcept {
+    rgsafemath_output_lattice_mod_add_inplace(acc, rhs, n, modulus);
+}
+
+inline std::vector<double> output_lattice_finalize_from_residues(
+    const std::uint16_t *moduli,
+    std::size_t nmod,
+    const std::uint8_t *packed,
+    std::size_t m,
+    std::size_t n,
+    std::int32_t lattice_exp) {
+    std::vector<double> out(m * n);
+    detail::require_ok(
+        rgsafemath_output_lattice_finalize_from_residues(
+            moduli, nmod, packed, m, n, lattice_exp, out.empty() ? nullptr : out.data()),
+        "rgsafemath::output_lattice_finalize_from_residues failed");
+    return out;
+}
+
+struct GoalCertGpPosterior {
+    std::vector<double> mean_center;
+    std::vector<double> mean_half_width;
+    std::vector<double> var_lo;
+    std::vector<double> var_hi;
+    std::vector<double> var_width;
+    std::vector<std::uint8_t> unfinished;
+};
+
+inline GoalCertGpPosterior goal_cert_gp_posterior(
+    const double *k_mat,
+    const double *b_mat,
+    const double *x_mat,
+    const double *noise_floor,
+    const double *k_star_diag,
+    std::size_t n,
+    std::size_t m_rhs,
+    double tau_mu = 0.0,
+    double tau_var = 0.0,
+    bool write_unfinished = false) {
+    if (m_rhs < 2) {
+        throw std::invalid_argument("rgsafemath::goal_cert_gp_posterior failed");
+    }
+    const std::size_t q = m_rhs - 1;
+    GoalCertGpPosterior out;
+    out.mean_center.resize(q);
+    out.mean_half_width.resize(q);
+    out.var_lo.resize(q);
+    out.var_hi.resize(q);
+    out.var_width.resize(q);
+    if (write_unfinished) {
+        out.unfinished.resize(q);
+    }
+    detail::require_ok(
+        rgsafemath_goal_cert_gp_posterior(
+            k_mat,
+            b_mat,
+            x_mat,
+            noise_floor,
+            k_star_diag,
+            n,
+            m_rhs,
+            tau_mu,
+            tau_var,
+            out.mean_center.data(),
+            out.mean_half_width.data(),
+            out.var_lo.data(),
+            out.var_hi.data(),
+            out.var_width.data(),
+            write_unfinished ? out.unfinished.data() : nullptr),
+        "rgsafemath::goal_cert_gp_posterior failed");
+    return out;
+}
+
+struct GoalCertRefine {
+    GoalCertGpPosterior bounds;
+    std::size_t rounds_used = 0;
+    std::size_t column_updates = 0;
+    bool converged = false;
+};
+
+inline GoalCertRefine goal_cert_pcg_refine(
+    const double *k_mat,
+    const double *sigma2,
+    const double *l_mat,
+    const double *b_mat,
+    const double *k_star_star,
+    double tau_mu,
+    double tau_var,
+    std::size_t max_rounds,
+    std::size_t n,
+    std::size_t m_rhs) {
+    if (m_rhs < 2) {
+        throw std::invalid_argument("rgsafemath::goal_cert_pcg_refine failed");
+    }
+    const std::size_t q = m_rhs - 1;
+    GoalCertRefine out;
+    out.bounds.mean_center.resize(q);
+    out.bounds.mean_half_width.resize(q);
+    out.bounds.var_lo.resize(q);
+    out.bounds.var_hi.resize(q);
+    out.bounds.var_width.resize(q);
+    std::int32_t converged = 0;
+    detail::require_ok(
+        rgsafemath_goal_cert_pcg_refine(
+            k_mat,
+            sigma2,
+            l_mat,
+            b_mat,
+            k_star_star,
+            tau_mu,
+            tau_var,
+            max_rounds,
+            n,
+            m_rhs,
+            out.bounds.mean_center.data(),
+            out.bounds.mean_half_width.data(),
+            out.bounds.var_lo.data(),
+            out.bounds.var_hi.data(),
+            out.bounds.var_width.data(),
+            &out.rounds_used,
+            &out.column_updates,
+            &converged),
+        "rgsafemath::goal_cert_pcg_refine failed");
+    out.converged = converged != 0;
+    return out;
+}
+
+inline std::vector<double> exact_gemm(
+    const double *a,
+    const double *b,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n,
+    ExactGemmBackend backend = ExactGemmBackend::Auto) {
+    std::vector<double> out(m * n);
+    detail::require_ok(
+        rgsafemath_exact_gemm(
+            a, b, m, k, n, static_cast<std::uint32_t>(backend), out.empty() ? nullptr : out.data()),
+        "rgsafemath::exact_gemm failed");
+    return out;
+}
+
 /// Overflow-free Euclidean 2-norm (Blue 1978 / Kahan).
 inline double blue_norm2(const double *x, std::size_t n) noexcept {
     return rgsafemath_blue_norm2(x, n);
@@ -632,6 +992,25 @@ inline std::size_t mgs2_reorthogonalize(std::span<double> q, std::size_t m, std:
         throw std::invalid_argument("rgsafemath::mgs2_reorthogonalize shape mismatch");
     }
     return mgs2_reorthogonalize(q.data(), m, k);
+}
+
+inline std::vector<double> gemm_exact_residual(
+    std::span<const double> a,
+    std::span<const double> b,
+    std::span<const double> c,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n) {
+    if (a.size() != m * k || b.size() != k * n || c.size() != m * n) {
+        throw std::invalid_argument("rgsafemath::gemm_exact_residual shape mismatch");
+    }
+    return gemm_exact_residual(
+        a.empty() ? nullptr : a.data(),
+        b.empty() ? nullptr : b.data(),
+        c.empty() ? nullptr : c.data(),
+        m,
+        k,
+        n);
 }
 #endif
 

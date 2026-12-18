@@ -1,7 +1,7 @@
-/* MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+/* MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
  *
  * Direct UCX UCP (<ucp/api/ucp.h>) bit-exact, rank-invariant reproducible
- * collective primitives backed by rgsafemath's 560-byte ReproAcc POD.
+ * collective primitives backed by rgsafemath's 552-byte ReproAcc POD.
  *
  * Provides two zero-MPI-runtime collective transports over any UCX UCP fabric
  * (InfiniBand/RoCE, CMA/POSIX/SysV shared memory, NVLink/CUDA-IPC, TCP):
@@ -9,7 +9,7 @@
  *      folding over `ucp_tag_send_nbx` / `ucp_tag_recv_nbx`.
  *   2. `rgsafemath_ucx_reduce_repro_am`: UCX UCP Active-Message collective
  *      (`ucp_worker_set_am_recv_handler` + `ucp_am_send_nbx`) merging incoming
- *      560-byte `ReproAcc` frames inline inside the UCX progress engine callback.
+ *      552-byte `ReproAcc` frames inline inside the UCX progress engine callback.
  */
 #ifndef RGSAFEMATH_UCX_H
 #define RGSAFEMATH_UCX_H
@@ -126,7 +126,7 @@ static inline ucs_status_t rgsafemath_ucx_tag_recv_acc(
 /*
  * Direct UCX UCP tag-matched bit-exact reproducible Allreduce over `n_ranks`
  * peers (supports arbitrary rank counts, including non-power-of-two, via
- * Rabenseifner/recursive-doubling reduction on 560-byte `ReproAcc` frames).
+ * Rabenseifner/recursive-doubling reduction on 552-byte `ReproAcc` frames).
  *
  * `eps[p]` must be a valid `ucp_ep_h` to rank `p` (for `p != rank`).
  * `epoch` disambiguates consecutive collective calls.
@@ -212,7 +212,7 @@ static inline ucs_status_t rgsafemath_ucx_allreduce_repro_tag(
 
 /*
  * UCX Active-Message (UCP AM) receiver state for inline superaccumulator merging.
- * Incoming 560-byte ReproAcc payloads are merged directly inside the UCX UCP
+ * Incoming 552-byte ReproAcc payloads are merged directly inside the UCX UCP
  * progress handler with zero user-side staging copies.
  */
 typedef struct rgsafemath_ucx_am_ctx {
@@ -257,7 +257,7 @@ static inline ucs_status_t rgsafemath_ucx_am_register(
 
 /*
  * Direct UCX UCP Active-Message bit-exact reproducible Reduce-to-Root + Broadcast.
- * Every non-root rank fires an eager UCP Active Message carrying its 560-byte
+ * Every non-root rank fires an eager UCP Active Message carrying its 552-byte
  * ReproAcc; rank 0 merges all incoming frames directly inside `rgsafemath_ucx_am_recv_cb`
  * and broadcasts the finalized exact RNE double.
  */

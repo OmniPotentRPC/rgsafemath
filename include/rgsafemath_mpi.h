@@ -1,7 +1,7 @@
-/* MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+/* MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
  *
  * First-class MPI-3+ drop-in reproducible and compensated collective primitives
- * backed by rgsafemath's 560-byte zero-heap ReproAcc superaccumulator and
+ * backed by rgsafemath's 552-byte zero-heap ReproAcc superaccumulator and
  * AVX-512F/AVX2/NEON Sum2 kernels.
  *
  * Works seamlessly over OpenMPI (including OMPI_MCA_pml=ucx), MPICH, Intel MPI,
@@ -12,6 +12,7 @@
 
 #include "rgsafemath.h"
 
+#include <limits.h>
 #include <mpi.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -29,7 +30,7 @@ typedef struct rgsafemath_mpi_context {
     int initialized;
 } rgsafemath_mpi_context_t;
 
-/* Associative & commutative MPI_Op callback merging arrays of ReproAcc (560 B POD). */
+/* Associative & commutative MPI_Op callback merging arrays of ReproAcc (552 B POD). */
 static void rgsafemath_mpi_repro_acc_user_op(
     void *invec, void *inoutvec, int *len, MPI_Datatype *datatype) {
     (void)datatype;
@@ -257,6 +258,65 @@ static inline int rgsafemath_mpi_allreduce_sum2(
     if (rc != MPI_SUCCESS) return rc;
     *out_sum = rgsafemath_sum2_value(global_acc);
     return MPI_SUCCESS;
+}
+
+/* Per-translation-unit modulus for the commutative lattice MPI_Op.
+ * The helper is not safe to call concurrently on one rank. */
+static inline uint16_t *rgsafemath_mpi_lattice_modulus_slot(void) {
+    static uint16_t modulus;
+    return &modulus;
+}
+
+static inline void rgsafemath_mpi_output_lattice_user_op(
+    void *invec, void *inoutvec, int *len, MPI_Datatype *datatype) {
+    (void)datatype;
+    if (!invec || !inoutvec || !len || *len <= 0) {
+        return;
+    }
+    rgsafemath_output_lattice_mod_add_inplace(
+        (uint8_t *)inoutvec,
+        (const uint8_t *)invec,
+        (size_t)(*len),
+        *rgsafemath_mpi_lattice_modulus_slot());
+}
+
+/* Commutative modular add of channel-major uint8 residues.
+ * Each channel uses moduli[h]. Rounding stays with the caller, on root,
+ * after this reduction. send_packed and recv_packed hold nmod * count bytes. */
+static inline int rgsafemath_mpi_reduce_output_lattice_residues(
+    const uint8_t *send_packed,
+    uint8_t *recv_packed,
+    const uint16_t *moduli,
+    size_t nmod,
+    size_t count,
+    int root,
+    MPI_Comm comm) {
+    if (nmod == 0 || count == 0) {
+        return MPI_SUCCESS;
+    }
+    if (!send_packed || !recv_packed || !moduli || count > (size_t)INT_MAX) {
+        return MPI_ERR_ARG;
+    }
+    if (nmod > SIZE_MAX / count) {
+        return MPI_ERR_ARG;
+    }
+    MPI_Op op;
+    int rc = MPI_Op_create(rgsafemath_mpi_output_lattice_user_op, /*commute=*/1, &op);
+    if (rc != MPI_SUCCESS) {
+        return rc;
+    }
+    for (size_t channel = 0; channel < nmod; ++channel) {
+        *rgsafemath_mpi_lattice_modulus_slot() = moduli[channel];
+        const uint8_t *send = send_packed + channel * count;
+        uint8_t *recv = recv_packed + channel * count;
+        rc = MPI_Reduce(
+            (void *)send, recv, (int)count, MPI_UNSIGNED_CHAR, op, root, comm);
+        if (rc != MPI_SUCCESS) {
+            break;
+        }
+    }
+    MPI_Op_free(&op);
+    return rc;
 }
 
 #ifdef __cplusplus

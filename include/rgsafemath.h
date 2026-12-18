@@ -1,4 +1,4 @@
-/* MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org> */
+/* MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org> */
 #ifndef RGSAFEMATH_H
 #define RGSAFEMATH_H
 
@@ -16,6 +16,7 @@ extern "C" {
 #define RGSAFEMATH_ERR_INVALID_ARG 1
 #define RGSAFEMATH_ERR_SHAPE       2
 #define RGSAFEMATH_ERR_RANGE       3
+#define RGSAFEMATH_ERR_PIVOT       4
 
 typedef struct rgsafemath_version {
     uint32_t major;
@@ -62,11 +63,105 @@ double rgsafemath_dot2_seq(const double *x, const double *y, size_t n);
 double rgsafemath_dot2_dekker(const double *x, const double *y, size_t n);
 double rgsafemath_dot_k(const double *x, const double *y, size_t n, size_t k);
 
+/* Logical-order reproducible binary64 states (RGO1).
+ * Caller owns handles and synchronizes access. Nonempty buffers must be
+ * valid for their declared sizes and not overlap handles. */
+typedef struct rgsafemath_ordered rgsafemath_ordered_t;
+enum { RGSAFEMATH_ORDERED_SUM = 0, RGSAFEMATH_ORDERED_PRODUCT = 1, RGSAFEMATH_ORDERED_DIFFERENCE = 2 };
+enum {
+    RGSAFEMATH_ORDERED_INVALID = 1, RGSAFEMATH_ORDERED_RANGE = 2,
+    RGSAFEMATH_ORDERED_OVERLAP = 3, RGSAFEMATH_ORDERED_INCOMPATIBLE = 4,
+    RGSAFEMATH_ORDERED_INCOMPLETE = 5, RGSAFEMATH_ORDERED_BUFFER = 6,
+    RGSAFEMATH_ORDERED_WIRE = 7
+};
+rgsafemath_ordered_t *rgsafemath_ordered_new(uint64_t stream, uint64_t length, uint8_t operation);
+void rgsafemath_ordered_free(rgsafemath_ordered_t *state);
+int32_t rgsafemath_ordered_push_bits(rgsafemath_ordered_t *state, uint64_t index, uint64_t bits);
+int32_t rgsafemath_ordered_push_span_bits(rgsafemath_ordered_t *state, uint64_t start, const uint64_t *bits, size_t n);
+int32_t rgsafemath_ordered_merge(rgsafemath_ordered_t *state, const rgsafemath_ordered_t *other);
+int32_t rgsafemath_ordered_finish_bits(const rgsafemath_ordered_t *state, uint64_t *bits);
+size_t rgsafemath_ordered_wire_size(const rgsafemath_ordered_t *state);
+int32_t rgsafemath_ordered_write_wire(const rgsafemath_ordered_t *state, uint8_t *out, size_t n);
+rgsafemath_ordered_t *rgsafemath_ordered_from_wire(const uint8_t *data, size_t n);
+
 /* Compensated dense & sparse linear algebra */
 int32_t rgsafemath_gemv_dot2(
     const double *a, size_t m, size_t k, const double *x, double *out);
 int32_t rgsafemath_gemm_dot2(
     const double *a, const double *b, size_t m, size_t k, size_t n, double *out);
+/* C - A*B for finite row-major binary64, rounded once to nearest-even.
+ * A[m*k], B[k*n], C[m*n], out[m*n]. No output/input overlap.
+ * Zero-length buffers may be NULL. Exact zero is +0. */
+int32_t rgsafemath_gemm_exact_residual(
+    const double *a, const double *b, const double *c,
+    size_t m, size_t k, size_t n, double *out);
+
+/* Selectable same-bit exact binary64 GEMM (A*B, single nearest-even rounding).
+ * Every backend produces bit-identical output for all finite inputs. */
+enum {
+    RGSAFEMATH_EXACT_GEMM_AUTO = 0,
+    RGSAFEMATH_EXACT_GEMM_BOUNDED_LIMBS = 1,
+    RGSAFEMATH_EXACT_GEMM_OUTPUT_LATTICE_CRT = 2,
+    RGSAFEMATH_EXACT_GEMM_OUTPUT_LATTICE_CRT_SPARSE_LOW_BYTE = 3,
+    RGSAFEMATH_EXACT_GEMM_SPARSE_PANEL = 4
+};
+int32_t rgsafemath_exact_gemm(
+    const double *a, const double *b,
+    size_t m, size_t k, size_t n, uint32_t backend, double *out);
+
+/* Center modes for rgsafemath_centered_crt_gemm_i64. All six return the
+ * same integer product. They differ only in the proved radius. */
+enum {
+    RGSAFEMATH_CENTER_ZERO = 0,
+    RGSAFEMATH_CENTER_FP32 = 1,
+    RGSAFEMATH_CENTER_FP64 = 2,
+    RGSAFEMATH_CENTER_MEAN = 3,
+    RGSAFEMATH_CENTER_MEAN_FP32 = 4,
+    RGSAFEMATH_CENTER_MEAN_FP64 = 5
+};
+/* Exact i128 product, split as signed high limb and unsigned low limb.
+ * out_moduli receives the residue-pass count. */
+int32_t rgsafemath_centered_crt_gemm_i64(
+    const int64_t *a, const int64_t *b,
+    size_t m, size_t k, size_t n, uint32_t mode,
+    int64_t *out_hi, uint64_t *out_lo, size_t *out_moduli);
+
+/* Channel-major uint8 residues. Null out_packed and out_moduli query
+ * *out_nmod, *out_lattice_exp, and *out_covered. A short buffer returns
+ * RGSAFEMATH_ERR_SHAPE after those fields are written. */
+int32_t rgsafemath_output_lattice_pack_residues(
+    const double *a, const double *b,
+    size_t m, size_t k, size_t n, int32_t use_sparse_low_byte,
+    uint8_t *out_packed, size_t packed_cap,
+    uint16_t *out_moduli, size_t moduli_cap,
+    size_t *out_nmod, int32_t *out_lattice_exp, int32_t *out_covered);
+/* acc[i] = (acc[i] + rhs[i]) mod modulus. Modulus 256 wraps in a byte. */
+void rgsafemath_output_lattice_mod_add_inplace(
+    uint8_t *acc, const uint8_t *rhs, size_t n, uint16_t modulus);
+/* One nearest-even rounding after residues have been reduced. */
+int32_t rgsafemath_output_lattice_finalize_from_residues(
+    const uint16_t *moduli, size_t nmod, const uint8_t *packed,
+    size_t m, size_t n, int32_t lattice_exp, double *out);
+
+/* Sharp Loewner posterior bounds for q = m_rhs - 1 queries.
+ * out_unfinished_mask may be NULL. When set, it receives q bytes under
+ * (tau_mu, tau_var): 1 if that query is still unfinished. */
+int32_t rgsafemath_goal_cert_gp_posterior(
+    const double *k_mat, const double *b_mat, const double *x_mat,
+    const double *noise_floor, const double *k_star_diag,
+    size_t n, size_t m_rhs, double tau_mu, double tau_var,
+    double *out_mean_center, double *out_mean_half_width,
+    double *out_var_lo, double *out_var_hi, double *out_var_width,
+    uint8_t *out_unfinished_mask);
+/* Goal-certified PCG. A bad coarse pivot returns RGSAFEMATH_ERR_PIVOT. */
+int32_t rgsafemath_goal_cert_pcg_refine(
+    const double *k_mat, const double *sigma2, const double *l_mat,
+    const double *b_mat, const double *k_star_star,
+    double tau_mu, double tau_var, size_t max_rounds,
+    size_t n, size_t m_rhs,
+    double *out_mean_center, double *out_mean_half_width,
+    double *out_var_lo, double *out_var_hi, double *out_var_width,
+    size_t *out_rounds_used, size_t *out_column_updates, int32_t *out_converged);
 int32_t rgsafemath_csr_dot2_residual(
     const size_t *indptr,
     const size_t *indices,
@@ -133,7 +228,7 @@ int32_t rgsafemath_sinpi_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_cospi_slice(const double *xs, double *out, size_t n);
 void rgsafemath_sincospi_slice(const double *xs, size_t n, double *s_out, double *c_out);
 
-/* Rank-invariant bit-exact reproducible superaccumulator (v0.3.0, 560 bytes, MPI-safe POD) */
+/* Rank-invariant bit-exact reproducible superaccumulator (v0.3.0, 552 bytes, MPI-safe POD) */
 #define RGSAFEMATH_REPRO_LIMBS 67
 
 typedef struct rgsafemath_repro_acc {

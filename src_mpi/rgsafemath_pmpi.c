@@ -1,4 +1,4 @@
-/* MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+/* MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
  *
  * Zero-code-change PMPI drop-in interposition library (`librgsafemath_pmpi.so`).
  *
@@ -6,8 +6,8 @@
  *   LD_PRELOAD=/path/to/librgsafemath_pmpi.so mpirun -np 16 ./unmodified_mpi_app
  *
  * Transparently intercepts MPI_Allreduce and MPI_Reduce calls on
- * (MPI_DOUBLE, MPI_SUM) — including MPI_IN_PLACE — and executes them via
- * rgsafemath's bit-exact, rank-count-invariant 560-byte ReproAcc (default) or
+ * (MPI_DOUBLE, MPI_SUM) -- including MPI_IN_PLACE -- and executes them via
+ * rgsafemath's bit-exact, rank-count-invariant 552-byte ReproAcc (default) or
  * 106-bit Sum2 (RGSAFEMATH_PMPI_MODE=sum2).
  *
  * Environment variables:

@@ -7,6 +7,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from ._rgsafemath import (
     __version__,
+    OrderedF64,
     py_acos_certified,
     py_acute_angle_rad,
     py_angle_rad,
@@ -16,6 +17,7 @@ from ._rgsafemath import (
     py_atan2_certified,
     py_atan_certified,
     py_blue_norm2,
+    py_centered_crt_gemm_i64,
     py_chan_merge,
     py_comp_clenshaw,
     py_comp_horner,
@@ -37,6 +39,7 @@ from ._rgsafemath import (
     py_erfcx_certified_slice,
     py_exact_dot,
     py_exact_fma,
+    py_exact_gemm,
     py_exact_sum,
     py_exact_sum_sign,
     py_exp_certified,
@@ -46,8 +49,12 @@ from ._rgsafemath import (
     py_fast_acc_sum,
     py_gemm_bf16,
     py_gemm_dot2,
+    py_gemm_exact_residual,
     py_gemm_f16,
     py_gemv_dot2,
+    py_goal_cert_gp_posterior,
+    py_goal_cert_pcg_refine,
+    py_goal_cert_unfinished_queries,
     py_gram_upper_f64_simd,
     py_gram_upper_ozaki_ii,
     py_gram_upper_u64,
@@ -151,6 +158,108 @@ def gemv_dot2(a, x) -> np.ndarray:
 
 def gemm_dot2(a, b) -> np.ndarray:
     return py_gemm_dot2(_as_f64_2d(a), _as_f64_2d(b))
+
+
+def gemm_exact_residual(a, b, c) -> np.ndarray:
+    """Return C - A @ B, rounded once to binary64 nearest-even.
+
+    Inputs are converted to float64 before computation. Nonfinite inputs
+    are rejected, and exact zero is returned as +0.0. No broadcasting.
+    """
+    return py_gemm_exact_residual(_as_f64_2d(a), _as_f64_2d(b), _as_f64_2d(c))
+
+
+def _as_i64_2d(arr) -> np.ndarray:
+    src = np.asarray(arr)
+    if src.ndim != 2:
+        raise ValueError(f"expected 2D array, got {src.ndim}D")
+    if src.dtype == np.int64:
+        return np.ascontiguousarray(src)
+    if not np.issubdtype(src.dtype, np.integer):
+        raise ValueError("centered_crt_gemm_i64 requires an integer matrix")
+    info = np.iinfo(np.int64)
+    if src.size and (int(src.min()) < info.min or int(src.max()) > info.max):
+        raise ValueError("centered_crt_gemm_i64 entries must fit in int64")
+    return np.ascontiguousarray(src, dtype=np.int64)
+
+
+def exact_gemm(a, b, backend: str = "auto") -> np.ndarray:
+    """Exact binary64 A @ B with one nearest-even rounding.
+
+    backend is auto, bounded_limbs, sparse_panel, output_lattice_crt,
+    or output_lattice_sparse_low_byte. Every finite input agrees across them.
+    """
+    return py_exact_gemm(_as_f64_2d(a), _as_f64_2d(b), backend)
+
+
+def centered_crt_gemm_i64(a, b, mode: str = "mean"):
+    """Exact integer A @ B for one of the six centering modes.
+
+    Returns `(values, num_moduli)`. A 1x1 product is a Python int.
+    Any other shape is an object array of Python ints.
+    Modes: zero, fp32, fp64, mean, mean_fp32, mean_fp64.
+    """
+    aa = _as_i64_2d(a)
+    bb = _as_i64_2d(b)
+    hi, lo, nmod = py_centered_crt_gemm_i64(aa, bb, mode)
+    vals = [(int(h) << 64) + int(l) for h, l in zip(hi.tolist(), lo.tolist(), strict=True)]
+    if len(vals) == 1:
+        return vals[0], int(nmod)
+    return np.asarray(vals, dtype=object).reshape(aa.shape[0], bb.shape[1]), int(nmod)
+
+
+def goal_cert_gp_posterior(
+    k_mat, b_mat, x_mat, noise_floor, k_star_diag
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Sharp Loewner-interval posterior mean and variance bounds for K >= diag(noise_floor) > 0.
+
+    Returns `(mean_center, mean_half_width, var_lo, var_hi, var_width)`.
+    """
+    return py_goal_cert_gp_posterior(
+        _as_f64_2d(k_mat),
+        _as_f64_2d(b_mat),
+        _as_f64_2d(x_mat),
+        _as_f64_1d(noise_floor),
+        _as_f64_1d(k_star_diag),
+    )
+
+
+def goal_cert_unfinished_queries(
+    k_mat, b_mat, x_mat, noise_floor, k_star_diag, tau_mu: float, tau_var: float
+) -> np.ndarray:
+    """Query columns whose mean or variance interval still exceeds the tolerances."""
+    return py_goal_cert_unfinished_queries(
+        _as_f64_2d(k_mat),
+        _as_f64_2d(b_mat),
+        _as_f64_2d(x_mat),
+        _as_f64_1d(noise_floor),
+        _as_f64_1d(k_star_diag),
+        float(tau_mu),
+        float(tau_var),
+    )
+
+
+def goal_cert_pcg_refine(
+    k_mat,
+    sigma2,
+    l_mat,
+    b_mat,
+    k_star_star,
+    tau_mu: float,
+    tau_var: float,
+    max_rounds: int,
+):
+    """Selective PCG. Returns the five posterior arrays plus rounds, updates, converged."""
+    return py_goal_cert_pcg_refine(
+        _as_f64_2d(k_mat),
+        _as_f64_1d(sigma2),
+        _as_f64_2d(l_mat),
+        _as_f64_2d(b_mat),
+        _as_f64_1d(k_star_star),
+        float(tau_mu),
+        float(tau_var),
+        int(max_rounds),
+    )
 
 
 def ozaki2_dot(x, y, certified: bool = True) -> tuple[float, float | None]:
@@ -530,6 +639,7 @@ def mgs2_reorthogonalize(q: ArrayLike) -> tuple[NDArray[np.float64], int]:
 
 
 __all__ = [
+    "OrderedF64",
     "__version__",
     "acos_certified",
     "acute_angle_rad",
@@ -540,6 +650,7 @@ __all__ = [
     "atan2_certified",
     "atan_certified",
     "blue_norm2",
+    "centered_crt_gemm_i64",
     "chan_merge",
     "comp_clenshaw",
     "comp_horner",
@@ -561,6 +672,7 @@ __all__ = [
     "erfcx_certified_slice",
     "exact_dot",
     "exact_fma",
+    "exact_gemm",
     "exact_sum",
     "exact_sum_sign",
     "exp_certified",
@@ -570,8 +682,12 @@ __all__ = [
     "fast_acc_sum",
     "gemm_bf16",
     "gemm_dot2",
+    "gemm_exact_residual",
     "gemm_f16",
     "gemv_dot2",
+    "goal_cert_gp_posterior",
+    "goal_cert_pcg_refine",
+    "goal_cert_unfinished_queries",
     "gram_upper_f64_simd",
     "gram_upper_ozaki_ii",
     "gram_upper_u64",

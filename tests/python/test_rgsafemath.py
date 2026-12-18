@@ -392,3 +392,82 @@ def test_csr_dot2_residual_validates_indices_and_indptr():
         sm.csr_dot2_residual([0, 5], [0], [1.0], x, b)
     with pytest.raises(ValueError):
         sm.csr_dot2_residual([0, 1], [3], [1.0], x, b)
+
+
+def _bits(value: float) -> int:
+    return int(np.array(value, dtype=np.float64).view(np.uint64))
+
+
+def test_repro_dot_extremes_and_canonical_nan():
+    under = sm.repro_dot(
+        np.array([np.ldexp(1.0, -1022), np.ldexp(1.0, -1022)]),
+        np.array([np.ldexp(1.0, -53), np.ldexp(1.0, -53)]),
+    )
+    assert under == np.ldexp(1.0, -1074)
+    big = float(np.finfo(np.float64).max)
+    over = sm.repro_dot(np.array([big, -big, big]), np.array([2.0, 2.0, 1.0]))
+    assert over == big
+    nan_a = np.array([np.uint64(0x7FF8000000000001)]).view(np.float64)[0]
+    nan_b = np.array([np.uint64(0x7FF8000000000002)]).view(np.float64)[0]
+    d0 = sm.repro_dot(np.array([nan_a, 1.0, nan_b]), np.array([1.0, 2.0, 3.0]))
+    d1 = sm.repro_dot(np.array([nan_b, 1.0, nan_a]), np.array([3.0, 2.0, 1.0]))
+    assert _bits(d0) == 0x7FF8000000000000
+    assert _bits(d1) == 0x7FF8000000000000
+
+
+def test_exact_gemm_all_backends_agree():
+    a = np.array([[1.0e16, 1.0], [-1.0e16, 0.5]], dtype=np.float64)
+    b = np.array([[1.0, -1.0], [1.0, 0.25]], dtype=np.float64)
+    names = (
+        "auto",
+        "bounded_limbs",
+        "sparse_panel",
+        "output_lattice_crt",
+        "output_lattice_sparse_low_byte",
+    )
+    outs = [sm.exact_gemm(a, b, backend=name) for name in names]
+    for out in outs[1:]:
+        assert out.tobytes() == outs[0].tobytes()
+    with pytest.raises(ValueError):
+        sm.exact_gemm(a, b, backend="nope")
+
+
+def test_centered_crt_and_goal_cert():
+    a = np.array([[1000, -3], [2, 4]], dtype=np.int64)
+    b = np.array([[5, 6], [7, -8]], dtype=np.int64)
+    ref = [
+        [
+            int(a[i, 0]) * int(b[0, j]) + int(a[i, 1]) * int(b[1, j])
+            for j in range(2)
+        ]
+        for i in range(2)
+    ]
+    for mode in ("zero", "fp32", "fp64", "mean", "mean_fp32", "mean_fp64"):
+        vals, nmod = sm.centered_crt_gemm_i64(a, b, mode=mode)
+        assert nmod >= 0
+        assert vals.shape == (2, 2)
+        assert [[int(vals[i, j]) for j in range(2)] for i in range(2)] == ref
+    scalar, _nmod = sm.centered_crt_gemm_i64(
+        np.array([[-2]], dtype=np.int64), np.array([[3]], dtype=np.int64), mode="zero"
+    )
+    assert scalar == -6
+    assert isinstance(scalar, int)
+
+    k = np.array([[2.0, 0.0], [0.0, 2.0]])
+    rhs = np.array([[1.0, 0.0], [0.0, 1.0]])
+    solve = np.array([[0.5, 0.0], [0.0, 0.5]])
+    noise = np.array([1.0, 1.0])
+    k_star = np.array([2.0])
+    _center, half, _lo, _hi, width = sm.goal_cert_gp_posterior(k, rhs, solve, noise, k_star)
+    assert half.shape == (1,)
+    assert float(half[0]) < 1e-12
+    assert float(width[0]) < 1e-12
+    unfinished = sm.goal_cert_unfinished_queries(k, rhs, solve, noise, k_star, 1.0, 1.0)
+    assert unfinished.size == 0
+    factor = np.array([[np.sqrt(2.0), 0.0], [0.0, np.sqrt(2.0)]])
+    refined = sm.goal_cert_pcg_refine(k, noise, factor, rhs, k_star, 1e-8, 1e-8, 8)
+    assert refined[7] is True
+    assert float(refined[1][0]) < 1e-8
+    assert refined[5] <= 8
+    with pytest.raises(ValueError):
+        sm.goal_cert_pcg_refine(k, noise, np.zeros((2, 2)), rhs, k_star, 1e-8, 1e-8, 4)

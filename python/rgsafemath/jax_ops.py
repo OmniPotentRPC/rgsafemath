@@ -1,181 +1,597 @@
-"""First-class JAX XLA FFI (`jax.ffi`) integration for rgsafemath with custom_jvp
-and custom_vjp rules supporting `jax.jit`, `jax.grad`, `jax.value_and_grad`,
-and `jax.vmap` with zero Python callback overhead inside compiled XLA graphs.
+"""Drop-in JAX XLA FFI (`jax.ffi`) integration for rgsafemath.
+
+Provides familiar `axis` / `keepdims` reductions (`repro_sum`, `sum2`,
+`repro_dot`) and certified special/matrix operators (`erfcx`, `lambert_w0`,
+`log_sum_exp`, `ozaki2_matmul`) with `jax.jit`, nested `jax.vmap`, and
+forward/reverse-mode `jax.grad` support.
+
+Strict numerical & device contracts:
+- Mode selection is explicit: `mode="repro"` (exact order-independent binary64),
+  `mode="accurate"` (106-bit compensated EFT), or `mode="native"` (ordinary JAX).
+- Reproducible/accurate modes require `float64` (no silent precision downgrade
+  when `jax_enable_x64=False`) and an explicitly registered backend for the
+  input array's platform (no silent host copies from GPU to CPU).
 """
 
 from __future__ import annotations
 
 import ctypes
+import math
+import operator
 import os
 import pathlib
+from typing import Literal
+
 import jax
 import jax.numpy as jnp
 
-_REGISTERED = False
+_REGISTERED_PLATFORMS: set[str] = set()
+_REGISTERED_TARGETS: dict[str, set[str]] = {}
+_LOADED_LIBS: dict[str, ctypes.CDLL] = {}
+
+_CPU_TARGETS = (
+    "rgsafemath_xla_repro_sum_f64",
+    "rgsafemath_xla_sum2_f64",
+    "rgsafemath_xla_repro_sum_rows_f64",
+    "rgsafemath_xla_sum2_rows_f64",
+    "rgsafemath_xla_dot2_rows_f64",
+    "rgsafemath_xla_repro_dot_rows_f64",
+    "rgsafemath_xla_erfcx_f64",
+    "rgsafemath_xla_erfcx_deriv_f64",
+    "rgsafemath_xla_lambert_w0_f64",
+    "rgsafemath_xla_log_sum_exp_f64",
+    "rgsafemath_xla_log_sum_exp_rows_f64",
+    "rgsafemath_xla_ozaki2_matmul_f64",
+    "rgsafemath_xla_ozaki2_matmul_batched_f64",
+    "rgsm_repro_rows_f64",
+    "rgsm_sum2_rows_f64",
+    "rgsm_dot2_rows_f64",
+    "rgsm_repro_dot_rows_f64",
+    "rgsm_log_sum_exp_rows_f64",
+    "rgsm_ozaki2_matmul_batched_f64",
+)
+
+# CUDA library exports only device row handlers. Host symbols are never
+# registered on platform="cuda".
+_CUDA_TARGETS = (
+    "rgsafemath_xla_repro_sum_rows_f64",
+    "rgsafemath_xla_sum2_rows_f64",
+    "rgsafemath_xla_dot2_rows_f64",
+    "rgsafemath_xla_repro_dot_rows_f64",
+    "rgsm_repro_rows_f64",
+    "rgsm_sum2_rows_f64",
+    "rgsm_dot2_rows_f64",
+    "rgsm_repro_dot_rows_f64",
+)
 
 
-def register_xla_ffi(lib_path: str | os.PathLike | None = None) -> str:
-    """Load `librgsafemath_jax_ffi.so` and register all XLA FFI CPU targets."""
-    global _REGISTERED
-    if lib_path is None:
-        lib_path = os.environ.get("RGSAFEMATH_JAX_FFI_LIB")
-    if lib_path is None:
-        raise FileNotFoundError(
-            "Provide lib_path or set RGSAFEMATH_JAX_FFI_LIB to librgsafemath_jax_ffi.so"
+def _discover_ffi_lib(lib_path: str | os.PathLike | None = None) -> pathlib.Path:
+    if lib_path is not None:
+        return pathlib.Path(lib_path).resolve()
+    env_path = os.environ.get("RGSAFEMATH_JAX_FFI_LIB")
+    if env_path:
+        return pathlib.Path(env_path).resolve()
+    pkg_dir = pathlib.Path(__file__).resolve().parent
+    for name in ("librgsafemath_jax_ffi.so", "librgsafemath_jax_ffi.dylib"):
+        candidate = pkg_dir / name
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        "librgsafemath_jax_ffi not found. Pass lib_path, set RGSAFEMATH_JAX_FFI_LIB, "
+        "or call with mode='native' for explicit JAX-native arithmetic."
+    )
+
+
+def _discover_cuda_ffi_lib(lib_path: str | os.PathLike | None = None) -> pathlib.Path:
+    """Locate `librgsafemath_jax_cuda_ffi.so`. Never returns the CPU FFI library."""
+    if lib_path is not None:
+        path = pathlib.Path(lib_path).resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"CUDA XLA FFI library not found: {path}")
+        return path
+    env_path = os.environ.get("RGSAFEMATH_JAX_CUDA_FFI_LIB")
+    if env_path:
+        path = pathlib.Path(env_path).resolve()
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"RGSAFEMATH_JAX_CUDA_FFI_LIB does not exist: {path}"
+            )
+        return path
+    search_dirs = [pathlib.Path(__file__).resolve().parent]
+    cpu_env = os.environ.get("RGSAFEMATH_JAX_FFI_LIB")
+    if cpu_env:
+        search_dirs.append(pathlib.Path(cpu_env).resolve().parent)
+    for directory in search_dirs:
+        candidate = directory / "librgsafemath_jax_cuda_ffi.so"
+        if candidate.is_file():
+            return candidate.resolve()
+    raise FileNotFoundError(
+        "librgsafemath_jax_cuda_ffi.so not found. Set RGSAFEMATH_JAX_CUDA_FFI_LIB "
+        "or place it next to the CPU FFI library. Silent host copies are forbidden."
+    )
+
+
+def register_xla_ffi(
+    lib_path: str | os.PathLike | None = None,
+    *,
+    platform: str = "cpu",
+) -> str:
+    """Register XLA FFI targets for `platform`.
+
+    `platform="cuda"` loads only `librgsafemath_jax_cuda_ffi` and refuses a
+    library that does not export `rgsafemath_jax_cuda_ffi_register`, so host
+    handlers are never bound onto CUDA.
+    """
+    if platform == "cuda":
+        resolved_path = _discover_cuda_ffi_lib(lib_path)
+        names = _CUDA_TARGETS
+    else:
+        resolved_path = _discover_ffi_lib(lib_path)
+        names = _CPU_TARGETS
+    resolved = str(resolved_path)
+    lib = ctypes.cdll.LoadLibrary(resolved)
+    if platform == "cuda":
+        register = getattr(lib, "rgsafemath_jax_cuda_ffi_register", None)
+        if register is None:
+            raise RuntimeError(
+                f"{resolved} is not the rgsafemath CUDA XLA FFI library "
+                "(missing rgsafemath_jax_cuda_ffi_register). "
+                "Refusing to bind host handlers on platform 'cuda'."
+            )
+        register.restype = None
+        register()
+    _LOADED_LIBS[platform] = lib
+
+    found: set[str] = set()
+    for name in names:
+        fn = getattr(lib, name, None)
+        if fn is None:
+            continue
+        jax.ffi.register_ffi_target(name, jax.ffi.pycapsule(fn), platform=platform)
+        found.add(name)
+    if platform == "cuda":
+        required = {
+            "rgsafemath_xla_repro_sum_rows_f64",
+            "rgsafemath_xla_sum2_rows_f64",
+            "rgsafemath_xla_dot2_rows_f64",
+            "rgsafemath_xla_repro_dot_rows_f64",
+        }
+        missing = sorted(required - found)
+        if missing:
+            raise RuntimeError(
+                f"CUDA XLA FFI library {resolved} is missing handlers: {missing}"
+            )
+    elif not found:
+        raise RuntimeError(f"No rgsafemath XLA FFI symbols found in {resolved}")
+    _REGISTERED_TARGETS[platform] = found
+    _REGISTERED_PLATFORMS.add(platform)
+    return resolved
+
+
+def _array_platform(x: jax.Array) -> str:
+    try:
+        devs = x.devices()
+        if devs:
+            return next(iter(devs)).platform
+    except Exception:
+        pass
+    return jax.default_backend()
+
+
+def _require_registered_f64(
+    x: jax.Array, op_name: str, target: str | None = None
+) -> None:
+    if x.dtype != jnp.float64:
+        raise TypeError(
+            f"rgsafemath.jax_ops.{op_name} requires float64 (got {x.dtype}); "
+            "enable jax_enable_x64=True and pass float64, or choose mode='native'."
         )
-    lib_path = str(pathlib.Path(lib_path).resolve())
-    lib = ctypes.cdll.LoadLibrary(lib_path)
-
-    targets = [
-        "rgsafemath_xla_repro_sum_f64",
-        "rgsafemath_xla_sum2_f64",
-        "rgsafemath_xla_erfcx_f64",
-        "rgsafemath_xla_erfcx_deriv_f64",
-        "rgsafemath_xla_lambert_w0_f64",
-        "rgsafemath_xla_log_sum_exp_f64",
-        "rgsafemath_xla_ozaki2_matmul_f64",
-    ]
-    for name in targets:
-        fn = getattr(lib, name)
-        jax.ffi.register_ffi_target(name, jax.ffi.pycapsule(fn), platform="cpu")
-    _REGISTERED = True
-    return lib_path
-
-
-def _call_scalar_reduction(target: str, x: jax.Array) -> jax.Array:
-    x64 = jnp.asarray(x, dtype=jnp.float64)
-    out_type = jax.ShapeDtypeStruct((), jnp.float64)
-    return jax.ffi.ffi_call(target, out_type)(x64)
-
-
-# ---------------------------------------------------------------------------
-# 1. repro_sum (bit-exact permutation-invariant XLA FFI reduction + VJP)
-# ---------------------------------------------------------------------------
-@jax.custom_vjp
-def repro_sum(x: jax.Array) -> jax.Array:
-    return _call_scalar_reduction("rgsafemath_xla_repro_sum_f64", x)
+    plat = _array_platform(x)
+    if plat == "cuda" and plat not in _REGISTERED_PLATFORMS:
+        try:
+            register_xla_ffi(platform="cuda")
+        except (FileNotFoundError, OSError, RuntimeError) as exc:
+            raise RuntimeError(
+                f"rgsafemath.jax_ops.{op_name} received {plat} inputs but no CUDA "
+                "XLA FFI library is available. Set RGSAFEMATH_JAX_CUDA_FFI_LIB to "
+                "librgsafemath_jax_cuda_ffi.so. Silent host copies are forbidden."
+            ) from exc
+    if plat not in _REGISTERED_PLATFORMS:
+        raise RuntimeError(
+            f"No rgsafemath XLA FFI backend registered for platform '{plat}' "
+            f"(registered: {sorted(_REGISTERED_PLATFORMS)}). "
+            "Call register_xla_ffi(...) for this backend or pass mode='native'; "
+            "silent host copies are forbidden."
+        )
+    if target is not None and target not in _REGISTERED_TARGETS.get(plat, set()):
+        raise NotImplementedError(
+            f"rgsafemath.jax_ops.{op_name} has no XLA FFI target '{target}' "
+            f"on platform '{plat}'. Silent host copies are forbidden."
+        )
 
 
-def _repro_sum_fwd(x: jax.Array):
-    return repro_sum(x), x
-
-
-def _repro_sum_bwd(x: jax.Array, g: jax.Array):
-    return (jnp.broadcast_to(jnp.asarray(g, dtype=x.dtype), x.shape),)
-
-
-repro_sum.defvjp(_repro_sum_fwd, _repro_sum_bwd)
+def _normalize_axes(
+    ndim: int, axis: int | tuple[int, ...] | None
+) -> tuple[int, ...]:
+    if axis is None:
+        return tuple(range(ndim))
+    raw = axis if isinstance(axis, tuple) else (axis,)
+    axes = tuple(operator.index(a) for a in raw)
+    for a in axes:
+        if a < -ndim or a >= ndim:
+            raise ValueError(f"axis {a} is out of bounds for array of dimension {ndim}")
+    norm = tuple(a % ndim for a in axes)
+    if len(set(norm)) != len(norm):
+        raise ValueError(f"duplicate axis in {axis!r}")
+    return norm
 
 
 # ---------------------------------------------------------------------------
-# 2. sum2 (AVX-512F 106-bit XLA FFI reduction + VJP)
-# ---------------------------------------------------------------------------
-@jax.custom_vjp
-def sum2(x: jax.Array) -> jax.Array:
-    return _call_scalar_reduction("rgsafemath_xla_sum2_f64", x)
-
-
-def _sum2_fwd(x: jax.Array):
-    return sum2(x), x
-
-
-sum2.defvjp(_sum2_fwd, _repro_sum_bwd)
-
-
-# ---------------------------------------------------------------------------
-# 3. erfcx (single-branch Mobius (11,11) XLA FFI + EFT/asymptotic JVP/VJP)
+# Row-batched primitives (jit + nested vmap + custom_jvp / grad)
 # ---------------------------------------------------------------------------
 @jax.custom_jvp
-def erfcx(x: jax.Array) -> jax.Array:
-    x64 = jnp.asarray(x, dtype=jnp.float64)
+def _repro_sum_rows(x: jax.Array) -> jax.Array:
+    out_type = jax.ShapeDtypeStruct(x.shape[:-1], jnp.float64)
+    return jax.ffi.ffi_call(
+        "rgsafemath_xla_repro_sum_rows_f64",
+        out_type,
+        vmap_method="broadcast_all",
+    )(x)
+
+
+@_repro_sum_rows.defjvp
+def _repro_sum_rows_jvp(primals, tangents):
+    (x,) = primals
+    (dx,) = tangents
+    return _repro_sum_rows(x), jnp.sum(dx, axis=-1)
+
+
+@jax.custom_jvp
+def _sum2_rows(x: jax.Array) -> jax.Array:
+    out_type = jax.ShapeDtypeStruct(x.shape[:-1], jnp.float64)
+    return jax.ffi.ffi_call(
+        "rgsafemath_xla_sum2_rows_f64",
+        out_type,
+        vmap_method="broadcast_all",
+    )(x)
+
+
+@_sum2_rows.defjvp
+def _sum2_rows_jvp(primals, tangents):
+    (x,) = primals
+    (dx,) = tangents
+    return _sum2_rows(x), jnp.sum(dx, axis=-1)
+
+
+@jax.custom_jvp
+def _repro_dot_rows(x: jax.Array, y: jax.Array) -> jax.Array:
+    out_type = jax.ShapeDtypeStruct(x.shape[:-1], jnp.float64)
+    return jax.ffi.ffi_call(
+        "rgsafemath_xla_repro_dot_rows_f64",
+        out_type,
+        vmap_method="broadcast_all",
+    )(x, y)
+
+
+@_repro_dot_rows.defjvp
+def _repro_dot_rows_jvp(primals, tangents):
+    (x, y) = primals
+    (dx, dy) = tangents
+    return _repro_dot_rows(x, y), jnp.sum(dx * y + x * dy, axis=-1)
+
+
+@jax.custom_jvp
+def _dot2_rows(x: jax.Array, y: jax.Array) -> jax.Array:
+    out_type = jax.ShapeDtypeStruct(x.shape[:-1], jnp.float64)
+    return jax.ffi.ffi_call(
+        "rgsafemath_xla_dot2_rows_f64",
+        out_type,
+        vmap_method="broadcast_all",
+    )(x, y)
+
+
+@_dot2_rows.defjvp
+def _dot2_rows_jvp(primals, tangents):
+    (x, y) = primals
+    (dx, dy) = tangents
+    return _dot2_rows(x, y), jnp.sum(dx * y + x * dy, axis=-1)
+
+
+def _reduce_axes(
+    x: jax.Array,
+    axis: int | tuple[int, ...] | None,
+    keepdims: bool,
+    row_fn,
+) -> jax.Array:
+    nd = x.ndim
+    axes = _normalize_axes(nd, axis)
+    if not axes:
+        return x
+    if nd == 0:
+        return x
+    keep = tuple(i for i in range(nd) if i not in axes)
+    keep_shape = tuple(x.shape[i] for i in keep)
+    red_width = math.prod(x.shape[i] for i in axes)
+    perm = keep + axes
+    if perm != tuple(range(nd)):
+        x = jnp.transpose(x, perm)
+    x_2d = jnp.reshape(x, keep_shape + (red_width,))
+    y = row_fn(x_2d)
+    if keepdims:
+        y = jnp.expand_dims(y, axis=axes)
+    return y
+
+
+# ---------------------------------------------------------------------------
+# 1. repro_sum & sum2 (drop-in axis/keepdims/jit/vmap/grad reductions)
+# ---------------------------------------------------------------------------
+def repro_sum(
+    x: jax.Array,
+    axis: int | tuple[int, ...] | None = None,
+    keepdims: bool = False,
+    *,
+    mode: Literal["repro", "accurate", "native"] = "repro",
+) -> jax.Array:
+    """Bit-exact, order-independent reduction along `axis`."""
+    arr = jnp.asarray(x)
+    if mode == "native":
+        return jnp.sum(arr, axis=axis, keepdims=keepdims)
+    if mode == "accurate":
+        return sum2(arr, axis=axis, keepdims=keepdims, mode="accurate")
+    if mode != "repro":
+        raise ValueError("mode must be 'repro', 'accurate', or 'native'")
+    _require_registered_f64(arr, "repro_sum", "rgsafemath_xla_repro_sum_rows_f64")
+    if arr.ndim == 0:
+        axes = _normalize_axes(0, axis)
+        del axes
+        return _repro_sum_rows(jnp.reshape(arr, (1,)))
+    return _reduce_axes(arr, axis, keepdims, _repro_sum_rows)
+
+
+def sum2(
+    x: jax.Array,
+    axis: int | tuple[int, ...] | None = None,
+    keepdims: bool = False,
+    *,
+    mode: Literal["accurate", "repro", "native"] = "accurate",
+) -> jax.Array:
+    """106-bit compensated Ogita-Rump-Oishi reduction along `axis`."""
+    arr = jnp.asarray(x)
+    if mode == "native":
+        return jnp.sum(arr, axis=axis, keepdims=keepdims)
+    if mode == "repro":
+        return repro_sum(arr, axis=axis, keepdims=keepdims, mode="repro")
+    if mode != "accurate":
+        raise ValueError("mode must be 'accurate', 'repro', or 'native'")
+    _require_registered_f64(arr, "sum2", "rgsafemath_xla_sum2_rows_f64")
+    if arr.ndim == 0:
+        _normalize_axes(0, axis)
+        return _sum2_rows(jnp.reshape(arr, (1,)))
+    return _reduce_axes(arr, axis, keepdims, _sum2_rows)
+
+
+def repro_dot(
+    x: jax.Array,
+    y: jax.Array,
+    axis: int = -1,
+    keepdims: bool = False,
+    *,
+    mode: Literal["repro", "accurate", "native"] = "repro",
+) -> jax.Array:
+    """Inner product along one `axis`.
+
+    `mode="repro"` is the full-exponent exact dot, `mode="accurate"` is the
+    106-bit `dot2` product, and `mode="native"` is `jnp.sum(x * y)`.
+    """
+    ax = jnp.asarray(x)
+    ay = jnp.asarray(y)
+    if ax.shape != ay.shape:
+        raise ValueError(f"repro_dot requires matching shapes, got {ax.shape} and {ay.shape}")
+    if mode == "native":
+        return jnp.sum(ax * ay, axis=axis, keepdims=keepdims)
+    if mode == "accurate":
+        row_fn = _dot2_rows
+        target = "rgsafemath_xla_dot2_rows_f64"
+    elif mode == "repro":
+        row_fn = _repro_dot_rows
+        target = "rgsafemath_xla_repro_dot_rows_f64"
+    else:
+        raise ValueError("mode must be 'repro', 'accurate', or 'native'")
+    _require_registered_f64(ax, "repro_dot", target)
+    _require_registered_f64(ay, "repro_dot", target)
+    if ax.ndim == 0:
+        prod = row_fn(ax.reshape((1,)), ay.reshape((1,)))
+        return prod.reshape(())
+    norm_ax = _normalize_axes(ax.ndim, axis)[0]
+    if norm_ax != ax.ndim - 1:
+        ax = jnp.moveaxis(ax, norm_ax, -1)
+        ay = jnp.moveaxis(ay, norm_ax, -1)
+    result = row_fn(ax, ay)
+    if keepdims:
+        result = jnp.expand_dims(result, axis=norm_ax)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 2. erfcx (single-branch Mobius (11,11) XLA FFI + EFT/asymptotic JVP/VJP)
+# ---------------------------------------------------------------------------
+@jax.custom_jvp
+def _erfcx_ffi(x64: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(x64.shape, jnp.float64)
-    return jax.ffi.ffi_call("rgsafemath_xla_erfcx_f64", out_type, vmap_method="broadcast_all")(x64)
+    return jax.ffi.ffi_call(
+        "rgsafemath_xla_erfcx_f64", out_type, vmap_method="broadcast_all"
+    )(x64)
 
 
-@erfcx.defjvp
+@_erfcx_ffi.defjvp
 def _erfcx_jvp(primals, tangents):
-    (x,), (dx,) = primals, tangents
-    x64 = jnp.asarray(x, dtype=jnp.float64)
-    y = erfcx(x64)
+    (x64,) = primals
+    (dx,) = tangents
+    y = _erfcx_ffi(x64)
     out_type = jax.ShapeDtypeStruct(x64.shape, jnp.float64)
     dy_dx = jax.ffi.ffi_call(
         "rgsafemath_xla_erfcx_deriv_f64", out_type, vmap_method="broadcast_all"
     )(x64, y)
-    return y, dy_dx * jnp.asarray(dx, dtype=jnp.float64)
+    return y, dy_dx * dx
+
+
+def erfcx(x: jax.Array) -> jax.Array:
+    arr = jnp.asarray(x)
+    _require_registered_f64(arr, "erfcx", "rgsafemath_xla_erfcx_f64")
+    return _erfcx_ffi(arr)
 
 
 # ---------------------------------------------------------------------------
-# 4. lambert_w0 (Puiseux-EFT XLA FFI + singularity-free JVP/VJP)
+# 3. lambert_w0 (Puiseux-EFT XLA FFI + singularity-free JVP/VJP)
 # ---------------------------------------------------------------------------
 @jax.custom_jvp
-def lambert_w0(z: jax.Array) -> jax.Array:
-    z64 = jnp.asarray(z, dtype=jnp.float64)
+def _lambert_w0_ffi(z64: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(z64.shape, jnp.float64)
     return jax.ffi.ffi_call(
         "rgsafemath_xla_lambert_w0_f64", out_type, vmap_method="broadcast_all"
     )(z64)
 
 
-@lambert_w0.defjvp
+@_lambert_w0_ffi.defjvp
 def _lambert_w0_jvp(primals, tangents):
-    (z,), (dz,) = primals, tangents
-    z64 = jnp.asarray(z, dtype=jnp.float64)
-    w = lambert_w0(z64)
+    (z64,) = primals
+    (dz,) = tangents
+    w = _lambert_w0_ffi(z64)
     near_zero = jnp.abs(z64) < 1.0e-8
     safe_z = jnp.where(near_zero, 1.0, z64)
     dw_dz = jnp.where(near_zero, 1.0 / (jnp.exp(w) * (1.0 + w)), w / (safe_z * (1.0 + w)))
-    return w, dw_dz * jnp.asarray(dz, dtype=jnp.float64)
+    return w, dw_dz * dz
+
+
+def lambert_w0(z: jax.Array) -> jax.Array:
+    arr = jnp.asarray(z)
+    _require_registered_f64(arr, "lambert_w0", "rgsafemath_xla_lambert_w0_f64")
+    return _lambert_w0_ffi(arr)
 
 
 # ---------------------------------------------------------------------------
-# 5. log_sum_exp (Blanchard-Higham-Higham XLA FFI + overflow-free softmax VJP)
+# 4. log_sum_exp (Blanchard-Higham-Higham XLA FFI + overflow-free softmax VJP)
 # ---------------------------------------------------------------------------
 @jax.custom_vjp
-def log_sum_exp(x: jax.Array) -> jax.Array:
-    return _call_scalar_reduction("rgsafemath_xla_log_sum_exp_f64", x)
+def _log_sum_exp_ffi(x64: jax.Array) -> jax.Array:
+    out_type = jax.ShapeDtypeStruct((), jnp.float64)
+    return jax.ffi.ffi_call(
+        "rgsafemath_xla_log_sum_exp_rows_f64",
+        out_type,
+        vmap_method="broadcast_all",
+    )(x64)
 
 
-def _lse_fwd(x: jax.Array):
-    y = log_sum_exp(x)
-    return y, (x, y)
+def _lse_fwd(x64: jax.Array):
+    y = _log_sum_exp_ffi(x64)
+    return y, (x64, y)
 
 
 def _lse_bwd(res, g):
-    x, y = res
-    return (g * jnp.exp(jnp.asarray(x, dtype=jnp.float64) - y),)
+    x64, y = res
+    return (g * jnp.exp(x64 - y),)
 
 
-log_sum_exp.defvjp(_lse_fwd, _lse_bwd)
+_log_sum_exp_ffi.defvjp(_lse_fwd, _lse_bwd)
+
+
+def log_sum_exp(x: jax.Array) -> jax.Array:
+    arr = jnp.asarray(x)
+    _require_registered_f64(arr, "log_sum_exp", "rgsafemath_xla_log_sum_exp_rows_f64")
+    return _log_sum_exp_ffi(arr)
 
 
 # ---------------------------------------------------------------------------
-# 6. ozaki2_matmul (Ozaki Scheme II CRT GEMM inside XLA + custom_vjp)
+# 5. ozaki2_matmul (Ozaki Scheme II CRT GEMM inside XLA + custom_vjp)
 # ---------------------------------------------------------------------------
 @jax.custom_vjp
-def ozaki2_matmul(a: jax.Array, b: jax.Array) -> jax.Array:
-    a64 = jnp.asarray(a, dtype=jnp.float64)
-    b64 = jnp.asarray(b, dtype=jnp.float64)
-    out_type = jax.ShapeDtypeStruct((a64.shape[0], b64.shape[1]), jnp.float64)
-    return jax.ffi.ffi_call("rgsafemath_xla_ozaki2_matmul_f64", out_type)(a64, b64)
+def _ozaki2_matmul_ffi(a64: jax.Array, b64: jax.Array) -> jax.Array:
+    if a64.ndim < 2 or b64.ndim < 2:
+        raise ValueError(
+            f"ozaki2_matmul expects (..., m, k) and (..., k, n), got {a64.shape} and {b64.shape}"
+        )
+    if a64.shape[:-2] != b64.shape[:-2] or a64.shape[-1] != b64.shape[-2]:
+        raise ValueError(
+            f"ozaki2_matmul batch/contract dimensions mismatch: {a64.shape} vs {b64.shape}"
+        )
+    out_shape = a64.shape[:-2] + (a64.shape[-2], b64.shape[-1])
+    out_type = jax.ShapeDtypeStruct(out_shape, jnp.float64)
+    return jax.ffi.ffi_call(
+        "rgsafemath_xla_ozaki2_matmul_batched_f64",
+        out_type,
+        vmap_method="broadcast_all",
+    )(a64, b64)
 
 
-def _ozaki_fwd(a, b):
-    return ozaki2_matmul(a, b), (a, b)
+def _ozaki_fwd(a64, b64):
+    return _ozaki2_matmul_ffi(a64, b64), (a64, b64)
 
 
 def _ozaki_bwd(res, g):
-    a, b = res
-    return ozaki2_matmul(g, b.T), ozaki2_matmul(a.T, g)
+    a64, b64 = res
+    b_t = jnp.swapaxes(b64, -1, -2)
+    a_t = jnp.swapaxes(a64, -1, -2)
+    return _ozaki2_matmul_ffi(g, b_t), _ozaki2_matmul_ffi(a_t, g)
 
 
-ozaki2_matmul.defvjp(_ozaki_fwd, _ozaki_bwd)
+_ozaki2_matmul_ffi.defvjp(_ozaki_fwd, _ozaki_bwd)
+
+
+def ozaki2_matmul(a: jax.Array, b: jax.Array) -> jax.Array:
+    a64 = jnp.asarray(a)
+    b64 = jnp.asarray(b)
+    _require_registered_f64(a64, "ozaki2_matmul", "rgsafemath_xla_ozaki2_matmul_batched_f64")
+    _require_registered_f64(b64, "ozaki2_matmul", "rgsafemath_xla_ozaki2_matmul_batched_f64")
+    return _ozaki2_matmul_ffi(a64, b64)
+
+
+def sum(
+    x: jax.Array,
+    axis: int | tuple[int, ...] | None = None,
+    keepdims: bool = False,
+    *,
+    mode: Literal["repro", "accurate", "native"] = "repro",
+) -> jax.Array:
+    """Drop-in reduction. Defaults to reproducible `repro_sum`."""
+    return repro_sum(x, axis=axis, keepdims=keepdims, mode=mode)
+
+
+def dot(
+    x: jax.Array,
+    y: jax.Array,
+    axis: int = -1,
+    keepdims: bool = False,
+    *,
+    mode: Literal["repro", "accurate", "native"] = "repro",
+) -> jax.Array:
+    """Drop-in inner product. Defaults to exact `repro_dot`."""
+    return repro_dot(x, y, axis=axis, keepdims=keepdims, mode=mode)
+
+
+def matmul(
+    a: jax.Array,
+    b: jax.Array,
+    *,
+    mode: Literal["repro", "accurate", "native"] = "repro",
+) -> jax.Array:
+    """Drop-in matmul. Non-native modes use batched Ozaki Scheme II GEMM."""
+    if mode == "native":
+        return jnp.matmul(jnp.asarray(a), jnp.asarray(b))
+    if mode not in ("repro", "accurate"):
+        raise ValueError("mode must be 'repro', 'accurate', or 'native'")
+    return ozaki2_matmul(a, b)
+
 
 __all__ = [
+    "dot",
     "erfcx",
     "lambert_w0",
     "log_sum_exp",
+    "matmul",
     "ozaki2_matmul",
     "register_xla_ffi",
+    "repro_dot",
     "repro_sum",
+    "sum",
     "sum2",
 ]

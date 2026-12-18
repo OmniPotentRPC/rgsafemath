@@ -3,6 +3,8 @@
 
 //! PyO3 + NumPy Python bindings for `rgsafemath`.
 
+mod ordered;
+
 use numpy::{
     Element, IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2,
     PyUntypedArrayMethods, ndarray,
@@ -11,23 +13,24 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use rgsafemath_core::{
-    OzakiMode, ReproAcc, Sum2, WelfordState, acos_certified, acute_angle_rad, angle_rad,
-    asin_certified, asinc_certified, asinc_deriv_certified, atan_certified, atan2_certified,
-    bf16_to_f64, blue_norm2, chan_merge, comp_clenshaw, comp_horner, cospi_certified,
-    cospi_certified_slice, csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2,
-    dot2_dekker, erf_certified, erfc_certified, erfcx_certified, erfcx_certified_slice,
-    exact_dot_f64, exact_fma_ro, exact_sum_f64, exact_sum_sign, exp_certified, exp_certified_slice,
-    expm1_certified, f16_to_f64, fab_sum, fast_acc_sum, gemm_bf16_certified, gemm_dot2,
-    gemm_f16_certified, gemv_dot2, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
-    half_minus_atan_over_pi, kahan_triangle_area, lambert_w0_certified, lambert_wm1_certified,
-    ldexp_f64, ln_certified, ln1p_certified, log_add_exp_certified, log_sinh_positive,
-    log_sum_exp_certified, log1mexp, mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm,
-    phi1_certified, phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot,
-    repro_sum, repro_sum_bf16, repro_sum_f16, robust_complex_div, ruiz_equilibrate_with_iters,
-    safe_givens, sincospi_certified, sincospi_certified_slice, sinhc_pair_certified,
-    sinpi_certified, sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad,
-    sum_bf16_certified, sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction,
-    welford_stats,
+    CenterMode, ExactGemmSelect, OzakiMode, ReproAcc, Sum2, WelfordState, acos_certified,
+    acute_angle_rad, angle_rad, asin_certified, asinc_certified, asinc_deriv_certified,
+    atan_certified, atan2_certified, bf16_to_f64, blue_norm2, centered_crt_gemm_i64, chan_merge,
+    comp_clenshaw, comp_horner, cospi_certified, cospi_certified_slice, csr_dot2_residual,
+    dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, erf_certified, erfc_certified,
+    erfcx_certified, erfcx_certified_slice, exact_dot_f64, exact_fma_ro, exact_gemm_dispatch,
+    exact_sum_f64, exact_sum_sign, exp_certified, exp_certified_slice, expm1_certified, f16_to_f64,
+    fab_sum, fast_acc_sum, gemm_bf16_certified, gemm_dot2, gemm_exact_residual, gemm_f16_certified,
+    gemv_dot2, goal_cert_gp_posterior, goal_cert_pcg_refine, gram_upper_f64_simd,
+    gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi, kahan_triangle_area,
+    lambert_w0_certified, lambert_wm1_certified, ldexp_f64, ln_certified, ln1p_certified,
+    log_add_exp_certified, log_sinh_positive, log_sum_exp_certified, log1mexp,
+    mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm, phi1_certified,
+    phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot, repro_sum,
+    repro_sum_bf16, repro_sum_f16, robust_complex_div, ruiz_equilibrate_with_iters, safe_givens,
+    sincospi_certified, sincospi_certified_slice, sinhc_pair_certified, sinpi_certified,
+    sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad, sum_bf16_certified,
+    sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction, welford_stats,
 };
 
 type PyArray1Bound<'py, T> = Bound<'py, PyArray1<T>>;
@@ -324,6 +327,283 @@ fn py_gemm_dot2<'py>(
         gemm_dot2(a_s, b_s, m, k, n, out);
     });
     pyarray2(py, (m, n), out)
+}
+
+#[pyfunction]
+fn py_gemm_exact_residual<'py>(
+    py: Python<'py>,
+    a: PyReadonlyArray2<'_, f64>,
+    b: PyReadonlyArray2<'_, f64>,
+    c: PyReadonlyArray2<'_, f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let (m, k) = (a.shape()[0], a.shape()[1]);
+    let (kb, n) = (b.shape()[0], b.shape()[1]);
+    if k != kb || c.shape() != [m, n] {
+        return Err(PyValueError::new_err(
+            "C must have shape (A.rows, B.cols) and A.cols must equal B.rows",
+        ));
+    }
+    let len = m
+        .checked_mul(n)
+        .filter(|&x| x <= isize::MAX as usize / core::mem::size_of::<f64>())
+        .ok_or_else(|| PyValueError::new_err("output size exceeds addressable storage"))?;
+    // Copy before releasing the GIL: other Python code can mutate NumPy arrays.
+    let a = slice_f64_2d(&a, "a")?.to_vec();
+    let b = slice_f64_2d(&b, "b")?.to_vec();
+    let c = slice_f64_2d(&c, "c")?.to_vec();
+    let out = py
+        .allow_threads(move || {
+            let mut out = vec![0.0; len];
+            gemm_exact_residual(&a, &b, &c, m, k, n, &mut out).map(|()| out)
+        })
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    pyarray2(py, (m, n), out)
+}
+
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn py_goal_cert_gp_posterior<'py>(
+    py: Python<'py>,
+    k_mat: PyReadonlyArray2<'_, f64>,
+    b_mat: PyReadonlyArray2<'_, f64>,
+    x_mat: PyReadonlyArray2<'_, f64>,
+    noise_floor: PyReadonlyArray1<'_, f64>,
+    k_star_diag: PyReadonlyArray1<'_, f64>,
+) -> PyResult<(
+    PyArray1Bound<'py, f64>,
+    PyArray1Bound<'py, f64>,
+    PyArray1Bound<'py, f64>,
+    PyArray1Bound<'py, f64>,
+    PyArray1Bound<'py, f64>,
+)> {
+    let n = k_mat.shape()[0];
+    if k_mat.shape()[1] != n {
+        return Err(PyValueError::new_err("k_mat must be square (n, n)"));
+    }
+    let m_rhs = b_mat.shape()[1];
+    if b_mat.shape()[0] != n || x_mat.shape() != [n, m_rhs] {
+        return Err(PyValueError::new_err(
+            "b_mat and x_mat must have shape (n, m_rhs) with m_rhs >= 2",
+        ));
+    }
+    let k_vec = slice_f64_2d(&k_mat, "k_mat")?.to_vec();
+    let b_vec = slice_f64_2d(&b_mat, "b_mat")?.to_vec();
+    let x_vec = slice_f64_2d(&x_mat, "x_mat")?.to_vec();
+    let nf_vec = slice_f64_1d(&noise_floor, "noise_floor")?.to_vec();
+    let ks_vec = slice_f64_1d(&k_star_diag, "k_star_diag")?.to_vec();
+    let res = py
+        .allow_threads(move || {
+            goal_cert_gp_posterior(&k_vec, &b_vec, &x_vec, &nf_vec, &ks_vec, n, m_rhs)
+        })
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    Ok((
+        res.mean_center.into_pyarray(py),
+        res.mean_half_width.into_pyarray(py),
+        res.var_lo.into_pyarray(py),
+        res.var_hi.into_pyarray(py),
+        res.var_width.into_pyarray(py),
+    ))
+}
+
+fn parse_exact_backend(backend: &str) -> PyResult<ExactGemmSelect> {
+    match backend {
+        "auto" => Ok(ExactGemmSelect::Auto),
+        "bounded_limbs" => Ok(ExactGemmSelect::BoundedLimb),
+        "sparse_panel" => Ok(ExactGemmSelect::SparsePanel),
+        "output_lattice_crt" => Ok(ExactGemmSelect::OutputLatticeCrt),
+        "output_lattice_sparse_low_byte" => Ok(ExactGemmSelect::OutputLatticeLowByte),
+        _ => Err(PyValueError::new_err(
+            "backend must be auto, bounded_limbs, sparse_panel, output_lattice_crt, or output_lattice_sparse_low_byte",
+        )),
+    }
+}
+
+fn parse_center_mode(mode: &str) -> PyResult<CenterMode> {
+    match mode {
+        "zero" => Ok(CenterMode::Zero),
+        "fp32" => Ok(CenterMode::Fp32),
+        "fp64" => Ok(CenterMode::Fp64),
+        "mean" => Ok(CenterMode::Mean),
+        "mean_fp32" => Ok(CenterMode::MeanFp32),
+        "mean_fp64" => Ok(CenterMode::MeanFp64),
+        _ => Err(PyValueError::new_err(
+            "mode must be zero, fp32, fp64, mean, mean_fp32, or mean_fp64",
+        )),
+    }
+}
+
+fn crt_py_err(err: rgsafemath_core::CenteredCrtError) -> PyErr {
+    let msg = match err {
+        rgsafemath_core::CenteredCrtError::Shape => "incompatible centered CRT shapes",
+        rgsafemath_core::CenteredCrtError::RadiusExceedsBasis => {
+            "centered CRT radius exceeds the modulus basis"
+        }
+        rgsafemath_core::CenteredCrtError::IncompatibleSplitK => {
+            "incompatible centered CRT split-K partial"
+        }
+    };
+    PyValueError::new_err(msg)
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, b, backend="auto"))]
+fn py_exact_gemm<'py>(
+    py: Python<'py>,
+    a: PyReadonlyArray2<'_, f64>,
+    b: PyReadonlyArray2<'_, f64>,
+    backend: &str,
+) -> PyResult<PyArray2Bound<'py, f64>> {
+    let select = parse_exact_backend(backend)?;
+    let (m, k) = (a.shape()[0], a.shape()[1]);
+    let (kb, n) = (b.shape()[0], b.shape()[1]);
+    if k != kb {
+        return Err(PyValueError::new_err(
+            "exact_gemm: A.cols must equal B.rows",
+        ));
+    }
+    let a_vec = slice_f64_2d(&a, "a")?.to_vec();
+    let b_vec = slice_f64_2d(&b, "b")?.to_vec();
+    let vals = py
+        .allow_threads(move || exact_gemm_dispatch(&a_vec, &b_vec, m, k, n, select))
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    pyarray2(py, (m, n), vals)
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, b, mode="mean"))]
+fn py_centered_crt_gemm_i64<'py>(
+    py: Python<'py>,
+    a: PyReadonlyArray2<'_, i64>,
+    b: PyReadonlyArray2<'_, i64>,
+    mode: &str,
+) -> PyResult<(PyArray1Bound<'py, i64>, PyArray1Bound<'py, u64>, usize)> {
+    let center = parse_center_mode(mode)?;
+    let (m, k) = (a.shape()[0], a.shape()[1]);
+    let (kb, n) = (b.shape()[0], b.shape()[1]);
+    if k != kb {
+        return Err(PyValueError::new_err(
+            "centered_crt_gemm_i64: A.cols must equal B.rows",
+        ));
+    }
+    let a_vec = a
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("centered_crt_gemm_i64: a must be C-contiguous int64"))?
+        .to_vec();
+    let b_vec = b
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("centered_crt_gemm_i64: b must be C-contiguous int64"))?
+        .to_vec();
+    let gemm = py
+        .allow_threads(move || centered_crt_gemm_i64(&a_vec, &b_vec, m, k, n, center))
+        .map_err(crt_py_err)?;
+    let mut hi = Vec::with_capacity(gemm.value.len());
+    let mut lo = Vec::with_capacity(gemm.value.len());
+    for value in gemm.value {
+        hi.push((value >> 64) as i64);
+        lo.push(value as u64);
+    }
+    let moduli_used = gemm.moduli_used;
+    Ok((hi.into_pyarray(py), lo.into_pyarray(py), moduli_used))
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn py_goal_cert_unfinished_queries<'py>(
+    py: Python<'py>,
+    k_mat: PyReadonlyArray2<'_, f64>,
+    b_mat: PyReadonlyArray2<'_, f64>,
+    x_mat: PyReadonlyArray2<'_, f64>,
+    noise_floor: PyReadonlyArray1<'_, f64>,
+    k_star_diag: PyReadonlyArray1<'_, f64>,
+    tau_mu: f64,
+    tau_var: f64,
+) -> PyResult<PyArray1Bound<'py, i64>> {
+    let n = k_mat.shape()[0];
+    if k_mat.shape()[1] != n {
+        return Err(PyValueError::new_err("k_mat must be square (n, n)"));
+    }
+    let m_rhs = b_mat.shape()[1];
+    if b_mat.shape()[0] != n || x_mat.shape() != [n, m_rhs] {
+        return Err(PyValueError::new_err(
+            "b_mat and x_mat must have shape (n, m_rhs) with m_rhs >= 2",
+        ));
+    }
+    let k_vec = slice_f64_2d(&k_mat, "k_mat")?.to_vec();
+    let b_vec = slice_f64_2d(&b_mat, "b_mat")?.to_vec();
+    let x_vec = slice_f64_2d(&x_mat, "x_mat")?.to_vec();
+    let nf_vec = slice_f64_1d(&noise_floor, "noise_floor")?.to_vec();
+    let ks_vec = slice_f64_1d(&k_star_diag, "k_star_diag")?.to_vec();
+    let res = py
+        .allow_threads(move || {
+            goal_cert_gp_posterior(&k_vec, &b_vec, &x_vec, &nf_vec, &ks_vec, n, m_rhs)
+        })
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let idx: Vec<i64> = res
+        .unfinished_queries(tau_mu, tau_var)
+        .into_iter()
+        .map(|j| i64::try_from(j).unwrap_or(i64::MAX))
+        .collect();
+    Ok(idx.into_pyarray(py))
+}
+
+type GoalRefineOut<'py> = (
+    PyArray1Bound<'py, f64>,
+    PyArray1Bound<'py, f64>,
+    PyArray1Bound<'py, f64>,
+    PyArray1Bound<'py, f64>,
+    PyArray1Bound<'py, f64>,
+    usize,
+    usize,
+    bool,
+);
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn py_goal_cert_pcg_refine<'py>(
+    py: Python<'py>,
+    k_mat: PyReadonlyArray2<'_, f64>,
+    sigma2: PyReadonlyArray1<'_, f64>,
+    l_mat: PyReadonlyArray2<'_, f64>,
+    b_mat: PyReadonlyArray2<'_, f64>,
+    k_star_star: PyReadonlyArray1<'_, f64>,
+    tau_mu: f64,
+    tau_var: f64,
+    max_rounds: usize,
+) -> PyResult<GoalRefineOut<'py>> {
+    let n = k_mat.shape()[0];
+    if k_mat.shape()[1] != n || l_mat.shape() != [n, n] {
+        return Err(PyValueError::new_err(
+            "k_mat and l_mat must be square (n, n)",
+        ));
+    }
+    let m_rhs = b_mat.shape()[1];
+    if b_mat.shape()[0] != n {
+        return Err(PyValueError::new_err(
+            "b_mat must have shape (n, m_rhs) with m_rhs >= 2",
+        ));
+    }
+    let k_vec = slice_f64_2d(&k_mat, "k_mat")?.to_vec();
+    let l_vec = slice_f64_2d(&l_mat, "l_mat")?.to_vec();
+    let b_vec = slice_f64_2d(&b_mat, "b_mat")?.to_vec();
+    let sigma_vec = slice_f64_1d(&sigma2, "sigma2")?.to_vec();
+    let ks_vec = slice_f64_1d(&k_star_star, "k_star_star")?.to_vec();
+    let refined = py
+        .allow_threads(move || {
+            goal_cert_pcg_refine(
+                &k_vec, &sigma_vec, &l_vec, &b_vec, &ks_vec, tau_mu, tau_var, max_rounds, n, m_rhs,
+            )
+        })
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    Ok((
+        refined.bounds.mean_center.into_pyarray(py),
+        refined.bounds.mean_half_width.into_pyarray(py),
+        refined.bounds.var_lo.into_pyarray(py),
+        refined.bounds.var_hi.into_pyarray(py),
+        refined.bounds.var_width.into_pyarray(py),
+        refined.rounds_used,
+        refined.column_updates,
+        refined.converged,
+    ))
 }
 
 #[pyfunction]
@@ -1314,6 +1594,7 @@ fn py_dlpack_repro_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f
 // Array kernels still release the GIL through `Python::allow_threads`.
 #[pymodule(gil_used = false)]
 fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<ordered::PyOrderedF64>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(py_verify_no_fp_contraction, m)?)?;
     m.add_function(wrap_pyfunction!(py_unit_roundoff, m)?)?;
@@ -1327,6 +1608,12 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_exact_dot, m)?)?;
     m.add_function(wrap_pyfunction!(py_gemv_dot2, m)?)?;
     m.add_function(wrap_pyfunction!(py_gemm_dot2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_gemm_exact_residual, m)?)?;
+    m.add_function(wrap_pyfunction!(py_exact_gemm, m)?)?;
+    m.add_function(wrap_pyfunction!(py_centered_crt_gemm_i64, m)?)?;
+    m.add_function(wrap_pyfunction!(py_goal_cert_gp_posterior, m)?)?;
+    m.add_function(wrap_pyfunction!(py_goal_cert_unfinished_queries, m)?)?;
+    m.add_function(wrap_pyfunction!(py_goal_cert_pcg_refine, m)?)?;
     m.add_function(wrap_pyfunction!(py_ozaki2_dot, m)?)?;
     m.add_function(wrap_pyfunction!(py_ozaki2_gemm, m)?)?;
     m.add_function(wrap_pyfunction!(py_gram_upper_u64, m)?)?;

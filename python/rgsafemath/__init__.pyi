@@ -2,8 +2,19 @@
 
 from __future__ import annotations
 
+from typing import Any, Literal
+
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+
+ExactBackend = Literal[
+    "auto",
+    "bounded_limbs",
+    "sparse_panel",
+    "output_lattice_crt",
+    "output_lattice_sparse_low_byte",
+]
+CenterModeName = Literal["zero", "fp32", "fp64", "mean", "mean_fp32", "mean_fp64"]
 
 __version__: str
 
@@ -19,6 +30,54 @@ def exact_sum(values: ArrayLike) -> float: ...
 def exact_dot(x: ArrayLike, y: ArrayLike) -> float: ...
 def gemv_dot2(a: ArrayLike, x: ArrayLike) -> NDArray[np.float64]: ...
 def gemm_dot2(a: ArrayLike, b: ArrayLike) -> NDArray[np.float64]: ...
+def gemm_exact_residual(a: ArrayLike, b: ArrayLike, c: ArrayLike) -> NDArray[np.float64]: ...
+def exact_gemm(
+    a: ArrayLike, b: ArrayLike, backend: ExactBackend = "auto"
+) -> NDArray[np.float64]: ...
+def centered_crt_gemm_i64(
+    a: ArrayLike, b: ArrayLike, mode: CenterModeName = "mean"
+) -> tuple[Any, int]: ...
+def goal_cert_gp_posterior(
+    k_mat: ArrayLike,
+    b_mat: ArrayLike,
+    x_mat: ArrayLike,
+    noise_floor: ArrayLike,
+    k_star_diag: ArrayLike,
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+]: ...
+def goal_cert_unfinished_queries(
+    k_mat: ArrayLike,
+    b_mat: ArrayLike,
+    x_mat: ArrayLike,
+    noise_floor: ArrayLike,
+    k_star_diag: ArrayLike,
+    tau_mu: float,
+    tau_var: float,
+) -> NDArray[np.int64]: ...
+def goal_cert_pcg_refine(
+    k_mat: ArrayLike,
+    sigma2: ArrayLike,
+    l_mat: ArrayLike,
+    b_mat: ArrayLike,
+    k_star_star: ArrayLike,
+    tau_mu: float,
+    tau_var: float,
+    max_rounds: int,
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    int,
+    int,
+    bool,
+]: ...
 def ozaki2_dot(
     x: ArrayLike, y: ArrayLike, certified: bool = True
 ) -> tuple[float, float | None]: ...
@@ -116,6 +175,7 @@ def safe_givens(f: float, g: float) -> tuple[float, float, float]: ...
 def mgs2_reorthogonalize(q: ArrayLike) -> tuple[NDArray[np.float64], int]: ...
 
 __all__ = [
+    "OrderedF64",
     "__version__",
     "acos_certified",
     "acute_angle_rad",
@@ -126,6 +186,7 @@ __all__ = [
     "atan2_certified",
     "atan_certified",
     "blue_norm2",
+    "centered_crt_gemm_i64",
     "chan_merge",
     "comp_clenshaw",
     "comp_horner",
@@ -147,6 +208,7 @@ __all__ = [
     "erfcx_certified_slice",
     "exact_dot",
     "exact_fma",
+    "exact_gemm",
     "exact_sum",
     "exact_sum_sign",
     "exp_certified",
@@ -156,8 +218,12 @@ __all__ = [
     "fast_acc_sum",
     "gemm_bf16",
     "gemm_dot2",
+    "gemm_exact_residual",
     "gemm_f16",
     "gemv_dot2",
+    "goal_cert_gp_posterior",
+    "goal_cert_pcg_refine",
+    "goal_cert_unfinished_queries",
     "gram_upper_f64_simd",
     "gram_upper_ozaki_ii",
     "gram_upper_u64",
@@ -202,3 +268,17 @@ __all__ = [
     "verify_no_fp_contraction",
     "welford_stats",
 ]
+
+
+class OrderedF64:
+    def __init__(self, stream: int, length: int, operation: str = "sum") -> None: ...
+    def push(self, index: int, value: float) -> None: ...
+    def push_bits(self, index: int, bits: int) -> None: ...
+    def push_span_bits(self, start: int, values: NDArray[np.uint64]) -> None: ...
+    def merge(self, other: OrderedF64) -> None: ...
+    def finish(self) -> float: ...
+    def finish_bits(self) -> int: ...
+    def block_count(self) -> int: ...
+    def to_wire(self) -> bytes: ...
+    @staticmethod
+    def from_wire(data: bytes) -> OrderedF64: ...

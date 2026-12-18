@@ -1,122 +1,135 @@
 #+TITLE: Architecture and mathematical foundations
 
-=rgsafemath= unifies seven layers of certified IEEE-754 numerical primitives
-from one zero-dependency =no_std + alloc= Rust core.
-For the full comparison against standard floating-point Ozaki Scheme II and the
-hardware instruction matrix across CPUs and 1:64-FP64 GPUs, see @@rst::doc:`ozaki_and_hardware`@@.
+=rgsafemath= unifies seven layers of certified IEEE-754 numerical primitives.
+All layers build on one zero-dependency =no_std + alloc= Rust core.
+See @@rst::doc:`ozaki_and_hardware`@@ for Ozaki-II and hardware details.
+That page covers CPU/GPU instruction matrices and 1:64-FP64 GPU comparisons.
 
 * Layer 1: Error-free transformations and SIMD reduction
 
-Knuth's =TwoSum= and Dekker's =TwoProd= @@rst::cite:`dekkerFloatingpointTechniqueExtending1971`@@
-decompose elementary operations into an exact sum of two floating-point numbers.
-Following Ogita, Rump, and Oishi @@rst::cite:`ogitaAccurateSumDot2005`@@ and
-Rump @@rst::cite:`rumpUltimatelyFastAccurate2009`@@, =sum2= and =dot2= maintain
-dual SIMD accumulator lanes (16 parallel =f64= lanes under AVX-512F, 8 under
-AVX2+FMA, plus single-source Google Highway across SSE4 through SVE2/RVV) and
-merge them via exact =Sum2::merge=, hiding instruction latency so 106-bit
-compensated reductions outperform scalar uncompensated loops by 3--4x.
+Knuth's =TwoSum= and Dekker's =TwoProd= split ops into two exact floats.
+The EFT basis follows @@rst::cite:`dekkerFloatingpointTechniqueExtending1971`@@.
+=sum2= and =dot2= follow @@rst::cite:`ogitaAccurateSumDot2005`@@.
+They also build on Rump @@rst::cite:`rumpUltimatelyFastAccurate2009`@@.
+Dual SIMD accumulators run 16 =f64= lanes on AVX-512F and 8 on AVX2+FMA.
+Single-source Google Highway covers SSE4 through SVE2 and RVV.
+Lanes merge via exact =Sum2::merge=, hiding instruction latency.
+106-bit compensated reductions beat scalar uncompensated loops by 3--4x.
 
-For software FMA without hardware support, =exact_fma_ro= implements the
-Boldo--Melquiond round-to-odd algorithm @@rst::cite:`boldoEmulationFmaCorrectly2008`@@.
-Neumaier summation @@rst::cite:`neumaierRundungsfehleranalyseEinigerVerfahren1974`@@
-and arbitrary-order =sum_k= / =dot_k= cover streaming and extreme condition
-numbers (\(\kappa > 10^{30}\)).
+Without hardware FMA, =exact_fma_ro= uses Boldo--Melquiond round-to-odd.
+See @@rst::cite:`boldoEmulationFmaCorrectly2008`@@ for that algorithm.
+Neumaier summation handles streaming cancellation.
+See @@rst::cite:`neumaierRundungsfehleranalyseEinigerVerfahren1974`@@.
+Arbitrary-order =sum_k= and =dot_k= handle \(\kappa > 10^{30}\).
 
 * Layer 2: CPU Ozaki Scheme II CRT matrix multiplication
 
-Building on error-free matrix splitting @@rst::cite:`ozakiErrorfreeTransformationsMatrix2012`@@
-and Ozaki Scheme II @@rst::cite:`ozakiOzakiSchemeIi2025`@@, =ozaki2_gemm= scales
-rows and columns by exact powers of two (eliminating division rounding error),
-transposes the right operand into a flat contiguous panel, accumulates products
-in AVX-512F 4x16 / AVX2 4x8 =vpmuludq= microkernels over six 21-bit primes with
-zero inner-loop divisions, and reconstructs the signed integer inner product via
-the Chinese Remainder Theorem with outward-rounded entrywise forward-error
-certificates following Higham's error-analysis framework @@rst::cite:`highamAccuracyStabilityNumerical2002`@@.
+=ozaki2_gemm= builds on error-free splitting and Ozaki Scheme II.
+See @@rst::cite:`ozakiErrorfreeTransformationsMatrix2012`@@.
+See also @@rst::cite:`ozakiOzakiSchemeIi2025`@@ for the RNS formulation.
+Rows and columns scale by exact powers of two with zero division rounding.
+The right operand transposes into a flat contiguous panel.
+AVX-512F 4x16 and AVX2 4x8 =vpmuludq= microkernels use six 21-bit primes.
+The inner loop executes zero integer divisions.
+CRT reconstruction yields signed integer inner products.
+Outward-rounded entrywise forward-error certificates follow Higham.
+See @@rst::cite:`highamAccuracyStabilityNumerical2002`@@ for the framework.
 
 * Layer 3: Sollya and AAA-Mobius elementary & special kernels
 
-=ln_reduced= evaluates a 32-panel degree-8 Sollya minimax polynomial on \([1, 2]\) with exact IEEE-754 bit constants; =ln_certified=
-combines binary exponent splitting with Sterbenz-exact =ln1p_small= near
-\(x = 1\) to eliminate cancellation across the entire positive binary64 domain,
-including subnormals.
-The special-function layer
-(=rgsafemath_core::special=) extends this to single-branch pole-free Mobius (11,11) =erfcx_certified=
-(guided by AAA rational approximation @@rst::cite:`nakatsukasaAaaAlgorithmRational2018`@@,
-0.5074 ULP on \([0, 10^{150}]\)), subnormal-exact
-=erfc_certified= and =erf_certified=, Puiseux-EFT =lambert_w0_certified= /
-=lambert_wm1_certified= @@rst::cite:`corlessLambertWFunction1996`@@,
-Kassam--Trefethen =phi1= / =phi2= @@rst::cite:`kassamFourthOrderTimeStepping2005`@@,
-IEEE 754-2019 =sinpi= / =cospi=, and Blanchard--Higham--Higham =log_add_exp= /
-=log_sum_exp= @@rst::cite:`blanchardAccuratelyComputingLogSumExp2021`@@.
+=ln_reduced= uses a 32-panel degree-8 Sollya polynomial on \([1, 2]\).
+All polynomial coefficients are exact IEEE-754 bit constants.
+=ln_certified= combines binary exponent splitting with =ln1p_small=.
+Sterbenz-exact =ln1p_small= removes cancellation near \(x = 1\).
+That covers the entire positive binary64 domain, including subnormals.
+The special-function module is =rgsafemath_core::special=.
+=erfcx_certified= uses a single-branch pole-free Mobius (11,11) form.
+AAA guides it @@rst::cite:`nakatsukasaAaaAlgorithmRational2018`@@.
+Max error is 0.5074 ULP on \([0, 10^{150}]\).
+It also provides subnormal-exact =erfc_certified= and =erf_certified=.
+Puiseux-EFT powers =lambert_w0_certified= and =lambert_wm1_certified=.
+See @@rst::cite:`corlessLambertWFunction1996`@@ for Lambert W branches.
+Kassam--Trefethen =phi1= and =phi2= follow the contour-integral design.
+See @@rst::cite:`kassamFourthOrderTimeStepping2005`@@.
+IEEE 754-2019 =sinpi= and =cospi= have exact integer zeros.
+=log_add_exp= and =log_sum_exp= follow Blanchard--Higham--Higham.
+See @@rst::cite:`blanchardAccuratelyComputingLogSumExp2021`@@.
 
 * Layer 4: Exact dyadic-rational oracle and interval enclosures
 
-Every kernel is property-tested against =exact_sum_f64= and =exact_dot_f64=, an
-internal zero-dependency arbitrary-precision dyadic-rational accumulator
-inspired by exact summation algorithms @@rst::cite:`zhuCorrectRoundingHybrid2009`@@,
-alongside directed-rounding =Interval= and =ErrorClass= error budgets.
-Finite =Interval= =+=, =-=, =*=, =div_scalar=, and dependency-aware =square=
-each move an endpoint by at most 1 ULP, outward.
-AVX-512F embedded rounding is used only when that target is compiled in and the
-=portable= feature is off.
+Every kernel is property-tested against =exact_sum_f64= and =exact_dot_f64=.
+That oracle is a zero-dependency arbitrary-precision dyadic accumulator.
+It follows exact summation work @@rst::cite:`zhuCorrectRoundingHybrid2009`@@.
+Directed-rounding =Interval= and =ErrorClass= track formal error budgets.
+Finite =Interval= ops cover =+=, =-=, =*=, =div_scalar=, and =square=.
+Dependency-aware =square= and each binary op move endpoints <= 1 ULP outward.
+AVX-512F embedded rounding is used when compiled in with =portable= off.
 Every other build, including =no_std=, uses the portable residual path.
 
 * Layer 5: Rank-invariant ReproAcc, half precision, and HPC/ML bindings
 
-=ReproAcc= is a 552-byte =no_std=, =#[repr(C)]= signed radix-\(2^{32}\)
-superaccumulator (=67= =i64= limbs covering exponents \([-1074, 1023]\)) with
-associative, commutative =.merge()= and exact round-to-nearest-even
-=.finalize()=.
-It guarantees 0-bit identical reductions across OpenMP/Rayon threads, MPI ranks
-(including zero-code-change =LD_PRELOAD= PMPI interposition), direct UCX UCP tag
-and Active-Message collectives, Cap'n Proto =ReproAccFrame= RPC, PyTorch
-=torch.compile=, and JAX XLA FFI, alongside exhaustively verified =f16= / =bf16=
-reductions and zero-heap =Eigen<dd64>= / =Eigen<Interval>= custom scalars.
+=ReproAcc= is a 552-byte =no_std=, =#[repr(C)]= signed superaccumulator.
+It uses =67= radix-\(2^{32}\) =i64= limbs spanning exponents \([-1074, 1023]\).
+=.merge()= is associative and commutative; =.finalize()= rounds nearest-even.
+Reductions are 0-bit identical across OpenMP/Rayon threads and MPI ranks.
+This includes zero-code-change =LD_PRELOAD= PMPI interposition.
+It also covers direct UCX UCP tag and Active-Message collectives.
+RPC and ML bindings span Cap'n Proto =ReproAccFrame=, PyTorch, and JAX.
+PyTorch uses =torch.compile= and JAX uses native XLA FFI.
+The layer also ships exhaustively verified =f16= and =bf16= reductions.
+Zero-heap =Eigen<dd64>= and =Eigen<Interval>= provide custom C++ scalars.
 
-=repro_sum= is reproducible finite summation: one nearest-even rounding of the exact sum, with canonical quiet NaN =0x7ff8_0000_0000_0000=.
+=repro_sum= performs reproducible finite summation with one rounding.
+It rounds the exact sum once to nearest-even.
+Canonical quiet NaN is =0x7ff8_0000_0000_0000=.
 =repro_dot= is a different contract.
 Ordinary products use one =two_prod= and then =ReproAcc=.
-Products that underflow or overflow that product use a lazy exact base-2^-2148
-accumulator before the same single rounding.
-On AVX-512F hosts,
-=ReproAcc::add_slice= runs an adaptive 2-limb signed-mantissa vector pass for same-limb streams and hands off mixed-exponent streams (=std=, >= 2048 remaining values) to a 4096-bucket pass aimed at parity with Neal's =xsum_large=.
-The Snakemake Slurm receipt =benchmarks/results/xsum_parity_9950x.json=
-(2026-12-18, Ryzen 9 9950X, =N = 1000000=, one thread, best of 15, job 49952)
-has
-=bit_exact= true on all five distributions, and the fast path beats both =xsum_large=
-and =xsum_small=.
-Versus
-=xsum_large=: =uniform_0_1= 0.1123 ms vs 0.9064 ms (8.07x), =narrow_signed=
-0.1137 ms vs 0.6091 ms (5.36x),
-=wide_mixed_exp_500= 0.4333 ms vs 0.4357 ms, =wide_mixed_exp_1000= 0.4496 ms vs
-0.4550 ms, and =adversarial_cancel= 0.4921 ms vs 0.4983 ms.
-The matching =xsum_small= times are 1.2144 ms, 1.1987 ms, 1.3922 ms, 1.3721 ms,
-and 1.5239 ms (3.05x-10.81x).
+Underflow or overflow products use a lazy exact base-2^-2148 accumulator.
+Both paths end with the same single nearest-even rounding.
+On AVX-512F hosts, =ReproAcc::add_slice= runs an adaptive 2-limb vector pass.
+That fast path handles same-limb streams with signed-mantissa lanes.
+Mixed-exponent streams (=std=, >= 2048 values left) hand off to 4096 buckets.
+That bucket pass targets parity with Neal's =xsum_large=.
+Receipt =benchmarks/results/xsum_parity_9950x.json= records the 2026-12-18 run.
+Host: Ryzen 9 9950X, =N = 1000000=, one thread, best of 15, Slurm job 49952.
+All five distributions report =bit_exact= true.
+The fast path beats both =xsum_large= and =xsum_small= on every distribution.
+Versus =xsum_large=: =uniform_0_1= 0.1123 ms vs 0.9064 ms (8.07x).
+=narrow_signed= is 0.1137 ms vs 0.6091 ms (5.36x).
+=wide_mixed_exp_500= is 0.4333 ms vs 0.4357 ms.
+=wide_mixed_exp_1000= is 0.4496 ms vs 0.4550 ms.
+=adversarial_cancel= is 0.4921 ms vs 0.4983 ms.
+Matching =xsum_small= times are 1.2144, 1.1987, 1.3922, 1.3721, and 1.5239 ms.
+That yields a 3.05x-10.81x speedup over =xsum_small=.
 Opt-in =OrderedF64= keeps logical-order tree state in the RGO1 wire.
 It is not the default reduction, and it is not =repro_sum=.
 
 * Layer 6: Kahan and SIAM scalar numerical safety (=siam.rs=)
 
-=rgsafemath_core::siam= eliminates textbook scalar cancellation, overflow, and loss-of-orthogonality failures: =solve_quadratic_real=, =kahan_triangle_area=, =angle_rad=,
-=acute_angle_rad=, =subspace_angles_rad=, =welford_stats= / =chan_merge=,
-=comp_horner=, =log1mexp=, =blue_norm2=,
-=ruiz_equilibrate=, =robust_complex_div=, =safe_givens=, and two-pass modified
-Gram--Schmidt (=mgs2_reorthogonalize=), all audited against 256-bit GNU MPFR.
+=rgsafemath_core::siam= prevents textbook scalar cancellation and overflow.
+It also prevents loss of orthogonality across vectors and matrices.
+Scalar helpers: =solve_quadratic_real=, =kahan_triangle_area=, =log1mexp=.
+Angles: =angle_rad=, =acute_angle_rad=, and =subspace_angles_rad=.
+Statistics and polynomials: =welford_stats=, =chan_merge=, =comp_horner=.
+Norms and scaling: =blue_norm2=, =ruiz_equilibrate=, =robust_complex_div=.
+Orthogonalization uses =safe_givens= and two-pass =mgs2_reorthogonalize=.
+Every primitive is audited against 256-bit GNU MPFR.
 
 * Layer 7: Multi-vendor Q16.112 fixed-point Barrett CRT GEMM & GPU Cholesky
 
-For GPU tensor cores (NVIDIA CUDA =IMMA=, AMD CDNA2 HIP =MFMA=) and CPU INT8
-matrix engines (Intel Xeon Emerald Rapids AMX =_tile_dpbssd=, AMD Zen 5 AVX-512
-VNNI
-=_mm512_dpbusd_epi32=), Layer 7 replaces floating-point CRT loops with a zero-FP64-loop 128-bit =Q16.112= fixed-point 39-bit Barrett CRT, overflow/underflow-free Cauchy-Schwarz \(L_2\)
-norm scaling, and Kahan NaN / directed-rounding / hybrid Ozaki-I/II guards.
-All eight verified architectures produce identical 64-bit FNV-1a bit digests
-across 17 GEMM and 106-bit double-double (=s = 24=) configurations, and the same
-engine lowers GPU-resident blocked Cholesky for inverse-distance (=1/r=)
-Gaussian-process covariance matrices (=3.17x--3.53x= over cuSOLVER FP64 on RTX
-5070).
-See @@rst::doc:`ozaki_and_hardware`@@ for complete instruction-level details and
-verified tables.
+Layer 7 targets GPU tensor cores (NVIDIA CUDA =IMMA=, AMD CDNA2 HIP =MFMA=).
+It also targets CPU INT8 engines: Intel Xeon Emerald Rapids AMX =_tile_dpbssd=.
+On AMD Zen 5, it dispatches AVX-512 VNNI =_mm512_dpbusd_epi32=.
+It replaces FP CRT loops with a zero-FP64-loop 128-bit =Q16.112= Barrett CRT.
+Scaling uses overflow/underflow-free Cauchy-Schwarz \(L_2\) norms.
+Kahan guards cover NaN, directed rounding, and hybrid Ozaki-I/II splits.
+All eight verified architectures yield identical 64-bit FNV-1a bit digests.
+Parity holds across 17 GEMM and 106-bit double-double (=s = 24=) configs.
+The same engine lowers GPU-resident blocked Cholesky for =1/r= GP matrices.
+At =N = 8192= on RTX 5070 (v0.7.0 e2e), Q16.112 =s = 14= runs in 167.360 ms.
+That is 2.76x faster than cuSOLVER FP64 at 461.251 ms.
+The older factor-only figure on that matrix was 3.17x--3.53x.
+See @@rst::doc:`ozaki_and_hardware`@@ for instruction details and tables.
 
 * Exact products, logical order, and goal certificates
 
@@ -134,65 +147,62 @@ The root rounds only after that reduction.
 =goal_cert_gp_posterior= turns a coarse SPD preconditioner, for example an
 Ozaki-II Cholesky factor, into a sharp Loewner posterior interval.
 The residual is =gemm_exact_residual= and the grams are =repro_dot=.
-=goal_cert_pcg_refine= runs PCG only on columns that still miss =(tau_mu, tau_var)=.
+=goal_cert_pcg_refine= runs PCG only on columns past =(tau_mu, tau_var)=.
 
 * Runtime topology and bit-exact dispatch
 
 =HardwareTopology::detect= is a process-wide probe.
-It loads libhwloc with dlopen and reads object counts through
-hwloc_get_type_depth and hwloc_get_nbobjs_by_depth.
-Cache sizes come from sysfs, so the probe does not depend on the =hwloc_obj=
-layout.
-If hwloc is absent, the same snapshot is filled from sysfs and
-=available_parallelism=.
-If that tree is unreadable, =compile_time_default= supplies a one-core portable
-topology.
-=runtime_cpu_profile= then selects the Zen 5 AVX-512, AVX2, NEON, or portable
-tile profile from the detected ISA, not from the compiler =-C target-cpu=.
+It loads =libhwloc= with =dlopen= and queries counts via hwloc depth calls.
+Specifically, it calls =hwloc_get_type_depth= and =hwloc_get_nbobjs_by_depth=.
+Cache sizes come from sysfs, avoiding any dependence on =hwloc_obj= layout.
+Without hwloc, the snapshot fills from sysfs and =available_parallelism=.
+If sysfs is unreadable, =compile_time_default= supplies a one-core topology.
+=runtime_cpu_profile= selects Zen 5 AVX-512, AVX2, NEON, or portable tiles.
+Selection uses the detected ISA, not the compiler =-C target-cpu=.
 
 =ExactGemmSelect::Auto= calls =output_lattice_exact_gemm=.
-With =std=, that plans the product and asks the process-wide
-=BayesianDispatcher= (=DispatchPolicy::BayesianLcb=) for an arm.
+With =std=, that plans the product and queries =BayesianDispatcher=.
+The default policy is =DispatchPolicy::BayesianLcb=.
 The context is
 =[1, ln(1+mnk), ln(1+active), ln(1+bit width), ln(1+channels), ln(1+bytes/L2)]=,
 and L2 comes from =HardwareTopology=.
 The arms are =BoundedLimb=, =SparsePanel=, =OutputLatticeCrt=, and
 =OutputLatticeLowByte=.
-CRT and low-byte arms are eligible only when the plan has a positive odd-lattice
-channel count.
+CRT and low-byte arms require a positive odd-lattice channel count.
 The reward is =ln(elapsed_ns)=.
-Each arm keeps a 6-coefficient Gaussian posterior and applies one rank-1
-Sherman-Morrison update, with no heap traffic.
-A dominance guard drops an arm whose posterior mean is worse than the best mean
-by more than =ln(1.8)=.
-=no_std= builds skip the bandit and use =OutputLatticePlan::recommended_backend=.
-Every arm rounds the exact product once, to nearest even, so a different arm
-does not change a single output bit.
-C11: =rgsafemath_hardware_topology= (=source= 0 compile time, 1 sysfs, 2 hwloc;
-=simd_flags= bit0 avx512f, bit1 avx512vnni, bit2 avx2, bit3 fma, bit4 neon), =rgsafemath_dispatcher_reset=, and =rgsafemath_dispatcher_set_policy=
-(0 analytical, 1 Bayesian LCB, 2 Thompson with seed =0x5A17C0DE=).
-Python: =hardware_topology=, =dispatcher_stats=,
-=dispatcher_reset=, and =dispatcher_set_policy= (=analytical= or =analytical_only=,
-=bayesian_lcb= or =lcb=, =thompson=; =beta= defaults to 0.25).
-=benchmarks/results/exact_gemm_9950x.json= is the Ryzen 9 9950X receipt
-(=bit_exact= true on every engine).
-=dense96x768x96=:
-=bounded_limbs= 7.5572 ms, =gemm_exact_residual= 7.9885 ms, =auto= 8.0882 ms, =sparse_panel=
-10.2825 ms, =output_lattice_crt= 11.6732 ms.
-=half_dense96x768x96=: =sparse_panel= 3.7947 ms, =gemm_exact_residual= 4.1515
-ms, =auto= 4.9352 ms, =output_lattice_crt= 9.6654 ms, =bounded_limbs= 29.4790
-ms.
-=sparse_lu_panel96=: =auto= 0.2175 ms is fastest, then
-=sparse_panel= 0.2332 ms, =gemm_exact_residual= 0.2662 ms, =bounded_limbs=
-0.7812 ms, =output_lattice_crt= 5.3951 ms.
+Each arm keeps a 6-coefficient Gaussian posterior.
+Updates use one rank-1 Sherman-Morrison step with no heap traffic.
+A dominance guard drops any arm worse than the best mean by over =ln(1.8)=.
+=no_std= skips the bandit and uses =OutputLatticePlan::recommended_backend=.
+Every arm rounds the exact product once, to nearest even.
+Changing arms therefore never alters a single output bit.
+C11 exposes =rgsafemath_hardware_topology= for topology snapshots.
+Its =source= is 0 compile time, 1 sysfs, or 2 hwloc.
+Its =simd_flags= bits are 0 avx512f, 1 avx512vnni, 2 avx2, 3 fma, 4 neon.
+C11 also exposes =rgsafemath_dispatcher_reset=.
+=rgsafemath_dispatcher_set_policy= sets 0 analytical or 1 Bayesian LCB.
+Code 2 selects Thompson sampling with seed =0x5A17C0DE=.
+Python exposes =hardware_topology=, =dispatcher_stats=, =dispatcher_reset=.
+=dispatcher_set_policy= accepts =analytical= or =analytical_only=.
+It also accepts =bayesian_lcb=, =lcb=, or =thompson= (=beta= defaults to 0.25).
+=benchmarks/results/exact_gemm_9950x.json= is the Ryzen 9 9950X receipt.
+Every engine reports =bit_exact= true.
+=dense96x768x96=: =bounded_limbs= 7.5572 ms, =gemm_exact_residual= 7.9885 ms.
+Next: =auto= 8.0882 ms and =sparse_panel= 10.2825 ms.
+=output_lattice_crt= is 11.6732 ms.
+=half_dense96x768x96=: =sparse_panel= 3.7947 ms.
+=gemm_exact_residual= is 4.1515 ms and =auto= is 4.9352 ms.
+=output_lattice_crt= is 9.6654 ms and =bounded_limbs= is 29.4790 ms.
+=sparse_lu_panel96=: =auto= 0.2175 ms is fastest.
+Then =sparse_panel= 0.2332 ms and =gemm_exact_residual= 0.2662 ms.
+=bounded_limbs= is 0.7812 ms and =output_lattice_crt= is 5.3951 ms.
 
 * GPU NVRTC specialization
 
 =integrations/gpu_ozaki/rgsafemath_nvrtc_jit.hpp= (=rgsm::nvrtc_jit=)
 JIT-specializes three kernels through NVRTC: Q16.112 panel quantize, the Q16.112
 CRT epilogue, and the 67-limb ReproAcc row sum.
-Block size, items per thread, and the accumulation stage are baked into PTX
-immediates.
+Block size, items per thread, and stage strategy bake into PTX immediates.
 =NvrtcJit= caches the PTX in a process map and on disk under
 =$XDG_CACHE_HOME/rgsafemath/nvrtc_ptx= (or =/tmp/rgsafemath_nvrtc_cache=).
 =FetchMode::PreferCache= reuses either cache; =ForceNvrtc= compiles again.
@@ -202,12 +212,11 @@ and stage strategy 0 or 1.
 The context is =[1, ln(1+rows), ln(1+width), ln(1+rows*width)]=.
 The reward is =ln(elapsed_ms * 1e6)=.
 =select= is linear lower confidence bound with =beta = 1=.
-An arm that has not been pulled scores LCB =-1e300=, so the first pass tries
-every arm once.
-Host-side tables and the bandit still compile when =RGSM_NVRTC_JIT_NO_CUDA= is
-set; loading PTX needs =libnvrtc= and the CUDA driver.
-=benchmarks/results/gpu_nvrtc_cub_rtx5070.json= is the RTX 5070 (=sm_120=, CUDA
-runtime 13.4, FMAD off) receipt.
+Unpulled arms score LCB =-1e300=, so the first pass tries every arm once.
+Host tables and the bandit still compile under =RGSM_NVRTC_JIT_NO_CUDA=.
+Loading PTX requires =libnvrtc= and the CUDA driver.
+Receipt =benchmarks/results/gpu_nvrtc_cub_rtx5070.json= tests RTX 5070.
+That run uses =sm_120=, CUDA runtime 13.4, and FMAD off.
 Warm JIT quantize is 1.83x-1.89x faster than AOT at =s = 8, 10, 12, 14=
 (=jit_quantize_ms= 0.0396800004, 0.0500160009, 0.0566719994, 0.067776002 versus
 =aot_quantize_ms= 0.0733439997, 0.0916799977, 0.107136004, 0.128000006), and the
@@ -218,5 +227,4 @@ NVIDIA CCCL/CUB =cub::DeviceReduce::Sum= with
 =cuda::execution::determinism::gpu_to_gpu= returns =0x0000000000000000= and
 =cub_max_abs_err= =1e+16= on adversarial cancellation at =n = 100000=,
 =1000000=, and =10000000=.
-GPU =ReproAcc= stays at 0 ULP and is order-invariant on forward, reversed, and
-permuted inputs.
+GPU =ReproAcc= stays at 0 ULP on forward, reversed, and permuted inputs.

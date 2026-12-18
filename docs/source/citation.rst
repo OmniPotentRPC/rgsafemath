@@ -14,7 +14,7 @@ Cite the software using the author metadata in ``CITATION.cff``: Rohit Goswami, 
 Algorithmic foundations
 -----------------------
 
-1. T. Ogita, S. M. Rump, and S. Oishi, *SIAM J. Sci. Comput.* 26(6), 1955--1988, 2005.
+1. Ogita, Rump, and Oishi, *SIAM J. Sci. Comput.* 26(6), 1955--1988, 2005.
    `doi:10.1137/030601818 <https://doi.org/10.1137/030601818>`_.
    Error-free transformations (``Sum2``, ``Dot2``, ``SumK``, ``DotK``).
 
@@ -36,3 +36,36 @@ Algorithmic foundations
    `doi:10.1137/16M1106122 <https://doi.org/10.1137/16M1106122>`_.
    AAA rational approximation guiding the single-branch Möbius (11,11)
    ``erfcx_certified`` kernel.
+
+6. Ozaki-II, xsum, Cholesky, and Kernel Tuner foundations (``references.bib``):
+
+   - R. M. Neal, fast exact summation, arXiv:1505.05571.
+
+   - C. Collange, D. Defour, S. Graillat, and R. Iakymchuk, ExBLAS.
+     *Parallel Comput.* 49, 83--97, 2015.
+     `doi:10.1016/j.parco.2015.09.001 <https://doi.org/10.1016/j.parco.2015.09.001>`_.
+
+   - Y. Uchino, GEMMul8, RIKEN Center for Computational Science.
+
+   - S. Kawakami and D. Takahashi, Ozaki-II fast-mode scaling, arXiv:2606.29129.
+
+   - C. Brower, P. Caday, and J. Gunnels, NVIDIA 1-ESC, arXiv:2611.19008.
+
+   - E. Carson and Y. Ma, adaptive Ozaki-II block LU, arXiv:2612.11504.
+
+   - S. Kulkarni, J. W. Demmel, and L. Grigori, adaptive Cholesky,
+     arXiv:2611.19687.
+
+   - X. Ren, OzII-RescaleBE chained tensor products, arXiv:2610.05059.
+
+   - H. Zhang, Metal-Ozaki-FP64 on Apple Silicon, arXiv:2612.18788.
+
+   - B. van Werkhoven, Kernel Tuner, *FGCS* 90, 347--358, 2019.
+     `doi:10.1016/j.future.2018.08.004 <https://doi.org/10.1016/j.future.2018.08.004>`_.
+
+   - M. Gates, J. Kurzak, A. Charara, A. YarKhan, and J. Dongarra, SLATE.
+     *Proc. SC '19*, pp. 1--18, 2019.
+     `doi:10.1145/3295500.3356223 <https://doi.org/10.1145/3295500.3356223>`_.
+
+   - N. Al Awar and S. Y. Singanaboina, NVIDIA CCCL determinism.
+     NVIDIA Technical Blog, 5 March 2026.

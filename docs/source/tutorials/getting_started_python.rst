@@ -45,8 +45,8 @@ Compensated reductions and Ozaki-II
 Batched SIMD slices
 -------------------
 
-``erfcx_certified_slice`` and ``sincospi_certified_slice`` evaluate the certified
-kernels on a whole ``float64`` buffer.
+``erfcx_certified_slice`` evaluates ``erfcx`` over a ``float64`` buffer.
+``sincospi_certified_slice`` evaluates ``sinpi`` and ``cospi`` together.
 ``erfcx(0)`` is 1, and ``sinpi(0.5)`` / ``cospi(0.5)`` are 1 and 0.
 
 .. code:: python
@@ -64,14 +64,14 @@ kernels on a whole ``float64`` buffer.
 Kahan and SIAM primitives
 -------------------------
 
-``solve_quadratic_real`` returns the ordered real roots ``(r_min, r_max)`` of
-``a x^2 + b x + c`` (or ``None`` when no real root exists).
-``angle_rad`` is the Euclidean angle in radians.
-``welford_stats`` returns cancellation-free ``(count, mean, m2, variance_pop, variance_sample)``
-(``m2`` is the sum of squared deviations).
-``ruiz_equilibrate`` returns ``(equilibrated, dr, dc, iters)`` for a 2D row-major
-matrix without mutating the input.
-``mgs2_reorthogonalize`` runs two-pass modified Gram-Schmidt on a 2D row-major ``(m, k)`` basis and returns ``(q_orth, rank)``.
+``solve_quadratic_real`` returns ordered real roots ``(r_min, r_max)`` or ``None``.
+``angle_rad`` computes the Euclidean angle in radians.
+``welford_stats`` returns ``(count, mean, m2, variance_pop, variance_sample)``.
+Here ``m2`` is the sum of squared deviations without cancellation.
+``ruiz_equilibrate`` returns ``(equilibrated, dr, dc, iters)`` for a 2D array.
+It does not mutate the input matrix.
+``mgs2_reorthogonalize`` runs two-pass modified Gram-Schmidt on an ``(m, k)`` basis.
+It returns ``(q_orth, rank)``.
 
 .. code:: python
 
@@ -118,8 +118,8 @@ Zero-copy DLPack
 GIL release
 -----------
 
-Numeric entry points drop the GIL for the Rust call, so a thread pool can run
-disjoint arrays without serializing on the interpreter.
+Numeric entry points drop the GIL for the Rust call.
+A thread pool can run disjoint arrays in parallel without serializing.
 
 .. code:: python
 
@@ -139,18 +139,131 @@ Exact GEMM dispatch
 
 ``exact_gemm(a, b, backend``"auto")= rounds ``A @ B`` once.
 ``auto`` asks the process-wide bandit.
-Other backends are ``bounded_limbs``, ``sparse_panel``, ``output_lattice_crt``, and
-``output_lattice_sparse_low_byte``.
-``hardware_topology()`` reports ``source`` (``hwloc``, ``sysfs``, or ``compile_time``) and
-cache sizes in bytes.
-``dispatcher_set_policy(policy, beta=0.25)`` accepts ``analytical`` (also
-``analytical_only``), ``bayesian_lcb`` (also ``lcb``), or ``thompson``.
-``dispatcher_reset()`` restores the cold-start prior and keeps the current policy.
+Other backends are ``bounded_limbs``, ``sparse_panel``, and ``output_lattice_crt``.
+``output_lattice_sparse_low_byte`` enables the sparse mod-256 low-byte channel.
+``hardware_topology()`` returns ``source`` (``hwloc``, ``sysfs``, or ``compile_time``).
+Its cache sizes are reported in bytes.
+``dispatcher_set_policy(policy, beta=0.25)`` sets the online dispatch policy.
+Valid policies are ``analytical``, ``bayesian_lcb``, and ``thompson``.
+Aliases ``analytical_only`` and ``lcb`` are also accepted.
+``dispatcher_reset()`` restores the cold-start prior and keeps the policy.
 ``dispatcher_stats()`` returns ``policy``, ``beta``, ``seed``, and per-arm counters.
+
+Correctly rounded residual
+--------------------------
+
+``gemm_exact_residual(a, b, c)`` returns ``C - A @ B`` with one rounding.
+Inputs are converted to ``float64``.
+Nonfinite values are rejected.
+
+.. code:: python
+
+    import numpy as np
+    import rgsafemath as sm
+
+    a = np.array([[1.0e16, 1.0], [2.0, 3.0]], dtype=np.float64)
+    eye = np.eye(2)
+    residual = sm.gemm_exact_residual(eye, a, a)
+    assert residual.shape == (2, 2)
+    assert np.all(residual == 0.0)
+
+    product = sm.exact_gemm(a, np.array([[1.0, 0.0], [-1.0e16, 1.0]]), backend="auto")
+    limbs = sm.exact_gemm(a, np.array([[1.0, 0.0], [-1.0e16, 1.0]]), backend="bounded_limbs")
+    assert np.array_equal(product, limbs)
+    assert product[0, 0] == 0.0 and product[0, 1] == 1.0 and product[1, 1] == 3.0
+
+OrderedF64
+----------
+
+``OrderedF64(stream, length, operation``"sum")= keeps logical positions.
+``operation`` is ``sum``, ``product``, or ``difference``.
+``to_wire`` / ``from_wire`` use the ``RGO1`` layout.
+Push order does not change ``finish``.
+
+.. code:: python
+
+    import rgsafemath as sm
+
+    left = sm.OrderedF64(7, 2, "sum")
+    right = sm.OrderedF64(7, 2, "sum")
+    left.push(0, 1.0)
+    right.push(1, 2.0)
+    left.merge(right)
+    assert left.finish() == 3.0
+    wire = left.to_wire()
+    assert wire[:4] == b"RGO1"
+    restored = sm.OrderedF64.from_wire(wire)
+    assert restored.finish() == 3.0
+
+Goal-certified posterior bounds
+-------------------------------
+
+``goal_cert_gp_posterior`` returns a 5-tuple of arrays.
+The fields are ``(mean_center, mean_half_width, var_lo, var_hi, var_width)``.
+``b_mat`` and ``x_mat`` have shape ``(n, m_rhs)`` with ``m_rhs >`` 2=.
+``k_star_diag`` has one entry per query column.
+``goal_cert_pcg_refine`` returns those five arrays plus refinement metadata.
+The trailing tuple is ``(rounds_used, column_updates, converged)``.
+``l_mat`` is a coarse lower-triangular factor with positive diagonal pivots.
+
+.. code:: python
+
+    import numpy as np
+    import rgsafemath as sm
+
+    k = np.array([[4.0, 0.0], [0.0, 4.0]])
+    b = np.array([[4.0, 0.0], [0.0, 4.0]])
+    x = np.array([[1.0, 0.0], [0.0, 1.0]])
+    noise = np.array([1.0, 1.0])
+    k_star = np.array([4.0])
+    center, half, var_lo, var_hi, width = sm.goal_cert_gp_posterior(
+        k, b, x, noise, k_star
+    )
+    assert center.shape == (1,)
+    assert float(half[0]) == 0.0
+    assert float(width[0]) == 0.0
+
+    ell = np.array([[2.0, 0.0], [0.0, 2.0]])
+    (
+        center,
+        half,
+        var_lo,
+        var_hi,
+        width,
+        rounds,
+        updates,
+        converged,
+    ) = sm.goal_cert_pcg_refine(k, noise, ell, b, k_star, 1.0e-8, 1.0e-12, 4)
+    assert converged is True
+    assert float(half[0]) == 0.0
+    assert rounds >= 0 and updates >= 0
+
+Topology and the dispatcher
+---------------------------
+
+.. code:: python
+
+    import rgsafemath as sm
+
+    topo = sm.hardware_topology()
+    assert topo["source"] in ("hwloc", "sysfs", "compile_time")
+    assert topo["logical_cpus"] >= 1
+    assert topo["l2_bytes"] >= 0
+
+    sm.dispatcher_set_policy("bayesian_lcb", beta=0.25)
+    stats = sm.dispatcher_stats()
+    assert stats["policy"] == "bayesian_lcb"
+    assert stats["beta"] == 0.25
+    assert set(stats["arms"]) == {
+        "bounded_limb",
+        "sparse_panel",
+        "output_lattice_crt",
+        "output_lattice_low_byte",
+    }
+    sm.dispatcher_reset()
 
 PEP 561 static typing
 ---------------------
 
-The wheel ships
-``rgsafemath/py.typed`` and ``rgsafemath/__init__.pyi``. mypy and pyright resolve ``sum2``, ``erfcx_certified_slice``, and ``solve_quadratic_real``
-from that stub without a local overlay.
+The wheel ships ``rgsafemath/py.typed`` and ``rgsafemath/__init__.pyi``.
+Type checkers like mypy and pyright resolve all exported kernels from that stub.

@@ -3,15 +3,15 @@ Ozaki Scheme II, FP64 Emulation, and Hardware Instructions
 ==========================================================
 
 
-This page answers the three technical questions engineers ask first when
-evaluating ``rgsafemath`` on AI GPUs (such as NVIDIA L40S or RTX 5070 with 1:64
-native FP64 throughput) and heterogeneous CPU/GPU clusters:
+This page answers three questions about ``rgsafemath`` on AI GPUs and clusters.
+Target GPUs include NVIDIA L40S and RTX 5070 with 1:64 native FP64 throughput:
 
 1. **Is rgsafemath just FP64 emulation?**
 
 2. **How does Layer 7 differ from standard floating-point Ozaki Scheme II?**
 
-3. **Which hardware instructions beyond matrix-multiply-accumulate (MMA) are supported, and which kernels bypass the 1:64 FP64 pipe versus running native non-contracted FP64?**
+3. **Which non-MMA hardware instructions are supported?**
+   Which kernels bypass the 1:64 FP64 pipe vs native non-contracted FP64?
 
 .. _two-buckets:
 
@@ -19,17 +19,14 @@ Short answer: two distinct buckets
 ----------------------------------
 
 ``rgsafemath`` is **not** just FP64 matrix emulation.
-Six of its seven layers operate natively without modular emulation: SIMD
-error-free transformations (EFTs), rank-invariant ``ReproAcc`` reductions,
-Sollya/AAA-Mobius special functions, Kahan/SIAM scalar safety primitives
-(``siam.rs``), interval/dyadic certification, and polyglot HPC/ML/AD bindings.
-Modular INT8 emulation lives in Layer 7 (``Q16.112`` CRT GEMM and GPU-resident
-blocked Cholesky), where it solves **both** 1:64 FP64 throughput bottlenecks and
-cross-vendor bit-exact reproducibility (including 106-bit double-double GEMM
-faster than FP64 software double-double even on A100 and MI210).
+Six of its seven layers run natively without modular emulation.
+They cover SIMD EFTs, rank-invariant ``ReproAcc``, and Sollya/AAA-Mobius kernels.
+They also include Kahan/SIAM (``siam.rs``), interval oracles, and HPC/ML/AD APIs.
+Modular INT8 emulation lives in Layer 7 (``Q16.112`` CRT GEMM and GPU Cholesky).
+Layer 7 solves 1:64 FP64 bottlenecks and cross-vendor bit-exact parity.
+Its 106-bit double-double GEMM beats FP64 software DD even on A100 and MI210.
 
-When considering 1:64-FP64 AI GPUs such as NVIDIA L40S or RTX 5070, the
-instruction set support splits cleanly into two buckets:
+On 1:64-FP64 AI GPUs such as NVIDIA L40S or RTX 5070, support has two buckets:
 
 .. grid:: 1 1 2 2
    :gutter: 3
@@ -89,27 +86,24 @@ instruction set support splits cleanly into two buckets:
 How rgsafemath differs from standard Ozaki Scheme II
 ----------------------------------------------------
 
-Layer 7 credits Ozaki, Uchino, and Imamura :cite:`ozakiOzakiSchemeIi2025`
-for the core Residue Number System (RNS) matrix-multiplication framework:
-power-of-two row/column scaling, quantization into signed ``int8`` residues modulo
-pairwise-coprime moduli :math:`m_r \le 256`, batched INT8 GEMM, and Chinese
-Remainder Theorem (CRT) reconstruction.
+Layer 7 builds on Ozaki, Uchino, and Imamura's RNS GEMM framework.
+See :cite:`ozakiOzakiSchemeIi2025` for the Residue Number System base.
+It scales rows and columns by exact powers of two.
+Inputs quantize into signed ``int8`` residues modulo coprime :math:`m_r \le 256`.
+Batched INT8 GEMM feeds Chinese Remainder Theorem (CRT) reconstruction.
 
-Standard floating-point Ozaki Scheme II implementations, however, perform CRT
-accumulation and rounding (``rint``, ``ldexp``, ``fma``) in FP64 or double-double.
+Standard Ozaki Scheme II runs CRT accumulation in FP64 or double-double.
+Rounding uses ``rint``, ``ldexp``, and ``fma`` in floating point.
 That creates two problems in practice:
 
-1. **1:64 FP64 bottleneck returns inside CRT**: on Ada (L40S), Turing (TITAN RTX),
-   and Blackwell consumer GPUs (RTX 5070), an FP64 CRT reconstruction loop
-   stalls on the throttled FP64 pipe even though the batched INT8 GEMM itself
-   ran at full tensor-core speed.
+1. **1:64 FP64 bottleneck returns inside CRT**: FP64 is throttled on AI GPUs.
+   This hits Ada (L40S), Turing (TITAN RTX), and Blackwell (RTX 5070).
+   An FP64 CRT loop stalls on that pipe despite full-speed INT8 tensor cores.
 
-2. **Not bit-exact across architectures**: floating-point CRT accumulation,
-   vendor-specific FMA contraction, and backend reduction order allow 1-ULP
-   cross-architecture drift.
+2. **Not bit-exact across architectures**: FP CRT rounding allows 1-ULP drift.
+   Vendor FMA contraction and backend reduction order compound that drift.
 
-``rgsafemath`` Layer 7 introduces four algorithmic and systems extensions that
-eliminate both problems:
+``rgsafemath`` Layer 7 adds four extensions that eliminate both problems:
 
 .. table::
 
@@ -130,40 +124,42 @@ eliminate both problems:
     +------------------------------+-----------------------------------------------------+--------------------------------------------------------------------------------------------+
 
 ****Why ``Q16.112`` is 0-bit identical everywhere.****
-Inside the modulus loop :math:`r = 0, \dots, s - 1`, ``rgsafemath`` accumulates the
-entire CRT sum in exact 128-bit signed fixed-point (``int64_t acc_hi``,
-``uint64_t acc_lo``) using 39-bit Barrett reduction
-``(int64 * B_r) >> 39`` and ``__umul64hi``.
-Taking the exact fractional part modulo 1 is a single two's-complement sign
-extension ``(acc_hi << 16) >> 16``, with zero FP64 instructions, zero integer
-division/modulo, and zero ``rint`` calls inside the ``r``-loop; only ~5 FP64
-operations execute at the very end to pack the normalized 128-bit integer back
-to IEEE-754 ``double`` (or a 106-bit ``dd64`` pair at ``s = 24``).
-Combined with deterministic IEEE-754 bit-extraction quantization and disabled FP
-contraction (``--fmad=false`` / ``-ffp-contract=off``), every backend computes the
-exact same bit pattern.
+Inside the modulus loop :math:`r = 0, \dots, s - 1`, the CRT sum is exact 128-bit.
+It uses signed fixed-point (``int64_t acc_hi``, ``uint64_t acc_lo``).
+Reduction uses 39-bit Barrett ``(int64 * B_r) >> 39`` and ``__umul64hi``.
+The fractional part modulo 1 is one sign extension: ``(acc_hi << 16) >> 16``.
+There are zero FP64 ops, zero integer div/mod, and zero ``rint`` in the loop.
+Only ~5 FP64 ops run at the end to pack the 128-bit integer to ``double``.
+At ``s = 24``, the same packer emits a 106-bit ``dd64`` pair.
+Quantization uses deterministic IEEE-754 bit extraction.
+FP contraction is off (``--fmad=false`` / ``-ffp-contract=off``).
+Every backend therefore computes the exact same IEEE-754 bit pattern.
 
 ****Cauchy-Schwarz :math:`L_2` scaling and Kahan guards.****
 
-- **Dynamic range recovery:** exponent-shifted ``uint64`` max/min tracking with
-  bit-packed FP32 FMA accumulation recovers **+8.59 bits** of effective dynamic
-  range and cuts error by **16.6x** at ``s = 12`` on localized Gaussian-process RBF
-  matrices, while remaining exact on extreme scales (``1e200 * 1e-200`` ->
-  ``1.55e-15`` rel. error; subnormal ``1e-315 * 1e305`` -> ``1.16e-15``).
+- **Dynamic range recovery:** exponent-shifted ``uint64`` bounds track max and min.
+  Bit-packed FP32 FMA accumulation recovers **+8.59 bits** of dynamic range.
+  It cuts error by **16.6x** at ``s = 12`` on localized GP RBF matrices.
+  Extreme scales stay exact: ``1e200 * 1e-200`` hits ``1.55e-15`` relative error.
+  Subnormal ``1e-315 * 1e305`` hits ``1.16e-15`` relative error.
 
-- **Kahan failure-mode guards:** non-finite
-  rows/columns (``NaN``, :math:`\pm\infty`) set ``kScaleNonFinite`` and route to an exact IEEE-754 fallback with zero overhead on finite rows; a single reconstruction pass supports directed rounding (``RN``, ``RD``, ``RU``, ``RZ``) and verified outward-rounded interval enclosures :math:`[C_\downarrow, C_\uparrow]` (4,096/4,096
-  entries enclosed); and a 2-slice hybrid Ozaki-I + ``Q16.112`` Ozaki-II split
-  defeats the 59-bit intra-row dynamic-range ("flea atop elephant") trap where
-  single-scale modular GEMM suffers 100% relative error (``1.0 -> 0.0``).
+- **Kahan failure-mode guards:** ``NaN`` or :math:`\pm\infty` sets ``kScaleNonFinite``.
+  Those rows or columns route to an exact IEEE-754 fallback.
+  Finite rows pay zero overhead.
+  One reconstruction pass supports directed rounding (``RN``, ``RD``, ``RU``, ``RZ``).
+  It emits verified interval bounds :math:`[C_\downarrow, C_\uparrow]`.
+  All 4,096/4,096 entries are enclosed.
+  A 2-slice hybrid Ozaki-I + ``Q16.112`` Ozaki-II split guards wide rows.
+  It defeats the 59-bit intra-row dynamic-range ("flea atop elephant") trap.
+  Single-scale modular GEMM suffers 100% relative error (``1.0 -> 0.0``) there.
 
 .. _hardware-instructions:
 
 Complete hardware instruction matrix (beyond MMA)
 -------------------------------------------------
 
-Every kernel family in ``rgsafemath``, the exact hardware instructions it
-dispatches, and whether it bypasses the 1:64 FP64 pipe on AI/consumer GPUs:
+The table below lists every ``rgsafemath`` kernel family and its instructions.
+It also marks which kernels bypass the 1:64 FP64 pipe on AI/consumer GPUs:
 
 .. table::
 
@@ -180,22 +176,22 @@ dispatches, and whether it bypasses the 1:64 FP64 pipe on AI/consumer GPUs:
     +---------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------+
     | ``ReproAcc`` reductions (``repro_sum``, ``repro_dot``, PCG, MPI/UCX)                                                            | 67-limb radix-:math:`2^{32}` ``int64`` superaccumulator + GPU shared-mem ``atomicAdd``; CPU AVX-512F/AVX2 ``vpsllvq``, ``vpsrlvq``, ``vpaddq``                                                  | **Yes** for ``repro_sum`` (0 FP64). Ordinary ``repro_dot`` pairs use one ``two_prod``; underflow and overflow cancellation use the exact base-2^-2148 fallback, then one rounding. That fallback is not the ``repro_sum`` contract | ``rgsafemath_ozaki2_gpu.cu``, ``crates/rgsafemath-core/src/repro.rs``                                                               |
     +---------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------+
-    | GPU-resident blocked Cholesky (``gpridge`` ``1/r`` GP)                                                                          | Trailing SYRK & panel TRSM on INT8 MMA + fused lower-triangle ``Q16.112`` CRT; 64x64 diagonal panels on explicit ``__dadd_rn``, ``__ddiv_rn``, ``__dsqrt_rn`` + ``__shfl_down_sync`` warp trees | **Yes** on :math:`O(N^3)` bulk (3.17-3.53x end-to-end on RTX 5070)                                                                                                                                                                 | ``integrations/gpridge/rgsafemath_gpr_cholesky_bench.cu``                                                                           |
+    | GPU-resident blocked Cholesky (``gpridge`` ``1/r`` GP)                                                                          | Trailing SYRK & panel TRSM on INT8 MMA + fused lower-triangle ``Q16.112`` CRT; 64x64 diagonal panels on explicit ``__dadd_rn``, ``__ddiv_rn``, ``__dsqrt_rn`` + ``__shfl_down_sync`` warp trees | **Yes** on :math:`O(N^3)` bulk (v0.7.0 e2e: Q16.112 ``s = 14`` 167.360 ms, 2.76x vs cuSOLVER FP64 461.251 ms at ``N = 8192``, RTX 5070)                                                                                            | ``integrations/gpridge/rgsafemath_gpr_cholesky_bench.cu``                                                                           |
     +---------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------+
     | Special & elementary (``erfcx``, ``exp``, ``ln``, ``lambert_w``, ``phi1/2``, ``sinpi/cospi``), ``sum2`` / ``dot2``, ``siam.rs`` | Explicit non-contracted FP64 (``--fmad=false`` / ``-ffp-contract=off``, ``__dadd_rn``, ``__dmul_rn``, ``__fma_rn``); CPU AVX-512F, AVX2+FMA, NEON, Google Highway (SSE4..SVE2/RVV)              | **No** (goal: 0-bit CPU == GPU determinism & < 0.5-1 ULP, not FP32/INT emulation)                                                                                                                                                  | ``rgsafemath_ozaki2_gpu.cu``, ``integrations/highway/rgsafemath_highway.cc``, ``crates/rgsafemath-core/src/{special,elem,siam}.rs`` |
     +---------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------+
 
 ****Could vector special functions also bypass 1:64 FP64 on L40S?****
-In principle, yes: evaluating reduced-domain polynomials with FP32-pair
-(float-float / Dekker-on-FP32) arithmetic or 64-bit fixed-point integer horner
-chains avoids the 1:64 FP64 pipe.
-The trade-off is precision: FP32-pair gives roughly 48 bits of mantissa rather
-than full 53-bit ``<= 0.5 ULP`` binary64 certification.
-Because scientific special-function workloads (tunneling rates, GP marginal
-likelihoods, exponential integrators) are typically memory- or GEMM-dominated
-while sensitive to derivative smoothness and tail ULP accuracy, ``rgsafemath``
-keeps special functions on certified non-contracted FP64 today and reserves
-integer emulation for ``O(N^3)`` matrix algebra and ``ReproAcc`` reductions.
+In principle, yes.
+Reduced-domain polynomials can use FP32-pair (Dekker float-float) arithmetic.
+64-bit fixed-point integer Horner chains also avoid the 1:64 FP64 pipe.
+The trade-off is precision.
+FP32-pair yields ``48 mantissa bits, not 53-bit ~<= 0.5 ULP`` certification.
+Special-function workloads include tunneling rates and GP marginal likelihoods.
+Exponential integrators share the same profile: memory- or GEMM-dominated.
+They are also sensitive to derivative smoothness and tail ULP accuracy.
+``rgsafemath`` therefore keeps special functions on non-contracted FP64 today.
+Integer emulation targets ``O(N^3)`` matrix algebra and ``ReproAcc`` reductions.
 
 .. _cross-vendor-parity:
 
@@ -205,11 +201,11 @@ Verified 8-architecture, 3-vendor 0-bit parity
 The rates, speedups, and FNV-1a digests below are the v0.5.1 multi-vendor audit.
 They are recorded here as that measurement, not relabeled as a later release.
 
-Across all **17 verified GEMM and double-double configurations**
-(:math:`N \in \{1024, 2048, 4096, 8192\}`, :math:`s \in \{10, 12, 14, 16\}`, plus
-:math:`N = 1024, s = 24` double-double), all eight architectures spanning NVIDIA,
-AMD, and Intel silicon reproduce the **exact same** 64-bit FNV-1a digest over
-every output IEEE-754 bit pattern:
+All **17 verified GEMM and double-double configurations** match bit-for-bit.
+They span :math:`N \in \{1024, 2048, 4096, 8192\}` and :math:`s \in \{10, 12, 14, 16\}`.
+They also include :math:`N = 1024, s = 24` 106-bit double-double GEMM.
+All eight architectures across NVIDIA, AMD, and Intel give identical digests.
+Every output IEEE-754 bit pattern hashes to the **exact same** 64-bit FNV-1a:
 
 .. figure:: /_static/ozaki-8arch-benchmarks.svg
    :alt: Verified 8-architecture, 3-vendor Q16.112 throughput, speedup, and Cholesky benchmarks
@@ -250,27 +246,83 @@ every output IEEE-754 bit pattern:
     | AMD Ryzen 9 9950X (Zen 5)         | AVX-512 ``VPDPBUSD`` | 0.89x (``N=2048``, 6.30 TOPS)     | 1.41x (``N=2048``, 6.37 TOPS) | --            |                    exact | 0 bits   |
     +-----------------------------------+----------------------+-----------------------------------+-------------------------------+---------------+--------------------------+----------+
 
-**End-to-end solver proof (GPU-resident Gaussian-process Cholesky).**
-On the exact inverse-distance (``1/r``) joint energy-force Gaussian-process
-covariance matrix (``SexpatCF``, 4-atom 12D system, ``N = 8,192``, block size
-``b = 256``), GPU-resident ``Q16.112`` blocked Cholesky runs in **146.31 ms** at
-``s = 14`` (**3.17x** faster than cuSOLVER FP64 ``dpotrf`` at 464.28 ms) and
-**131.60 ms** at ``s = 12`` (**3.53x**) on RTX 5070, and **96.75 ms** on A100, with
-negative log marginal likelihood relative difference ``1.95e-9`` (``s = 14``) and
-0-bit identical :math:`L` and :math:`\alpha` outputs across Blackwell and Ampere.
-On ill-conditioned SPD Gram matrices (:math:`\kappa = 10^2 \text{--} 10^{12}`), FP32
-loses positive-definiteness at :math:`\kappa \ge 10^8`, whereas ``Q16.112`` at
-``s = 24`` improves Cholesky accuracy by **17x--170x** over native FP64.
+.. _v070-e2e-nvrtc:
+
+v0.7.0 end-to-end GP Cholesky, Cauchy-Schwarz ``s = 12``, and NVRTC
+-------------------------------------------------------------------
+
+``benchmarks/results/gpridge_e2e_rtx5070.json`` logs ``N = 1040``, ``2048``, ``4096``.
+``benchmarks/results/gpridge_e2e_n8192_rtx5070.json`` logs ``N = 8192``.
+Both are DD-verified RTX 5070 (``sm_120``, CUDA 13.4, 14 RHS) end-to-end runs.
+Baselines are cuSOLVER FP64 and RIKEN GEMMul8.
+All 52 method rows return ``info`` 0 and
+``mean_err_within_half`` true, including ``goal_cert_s8`` at every size.
+Certified Cauchy-Schwarz scaling tightened Q16.112 ``s = 12`` ``max_mean_err`` to
+``5.864e-13``, ``2.022e-13``, ``7.371e-12``, and ``1.157e-12``.
+Against the previous ``N = 1040``, ``2048``, and ``4096`` receipt (``2.865e-11``,
+``1.322e-11``, ``6.325e-10``) that is 49x-86x.
+At ``N = 8192``, Q16.112 ``s = 14`` is 167.360 ms with ``max_mean_err`` ``1.575e-15``,
+against GEMMul8 ``s = 14`` fast 189.884 ms (``1.131e-14``) and accurate 197.231 ms
+(``1.270e-14``), and 2.76x faster than cuSOLVER FP64 at 461.251 ms.
+Q16.112 ``s = 12`` end-to-end is 152.045 ms (``max_mean_err`` ``1.157e-12``).
+That beats every GEMMul8 setting and cuSOLVER FP64.
+At ``N = 8192``, ``goal_cert_crt_pcg`` takes 161.415 ms.
+It beats Q16.112 ``s = 14`` and every GEMMul8 setting.
+The fastest GEMMul8 row is ``s = 12`` fast at 175.232 ms.
+At ``N = 4096`` those four end-to-end times are 38.501 ms (Q16.112 ``s = 14``),
+71.357 ms (cuSOLVER FP64), 40.739 ms (GEMMul8 ``s = 14`` fast), and 42.353 ms
+(goal-certified CRT PCG).
+
+``integrations/gpu_ozaki/rgsafemath_nvrtc_jit.hpp`` (``rgsm::nvrtc_jit``)
+JIT-specializes the Q16.112 panel quantize, the Q16.112 CRT epilogue, and the
+67-limb ``ReproAcc`` row sum.
+``NvrtcJit`` caches PTX in a process map and on disk under
+``$XDG_CACHE_HOME/rgsafemath/nvrtc_ptx`` (or ``/tmp/rgsafemath_nvrtc_cache``).
+``benchmarks/results/gpu_nvrtc_cub_rtx5070.json`` logs the RTX 5070 NVRTC runs.
+Warm quantize is 1.83x-1.89x faster than AOT at ``s = 8, 10, 12, 14``.
+The CRT epilogue is 1.09x-1.16x faster than AOT, with 0 mismatches.
+Bandit ``speedup_vs_default`` is 1.87161725, 2.67281104, and 3.49229811 on
+``(1, 1000000)``, ``(256, 4096)``, and ``(4096, 256)``.
+CUB ``cub::DeviceReduce::Sum`` was tested with ``gpu_to_gpu`` determinism.
+Specifically, ``cuda::execution::determinism::gpu_to_gpu`` fails cancellation.
+It fails adversarial cancellation at ``n = 100000``, ``1000000``, and ``10000000``.
+CUB returns ``0x0000000000000000`` with ``cub_max_abs_err`` ``1e+16``.
+GPU ``ReproAcc`` stays at 0 ULP and order-invariant on every input.
+
+``benchmarks/results/autotune_gpu_rtx5070.json`` is the RTX 5070 autotune sweep.
+On ``sm_120``, the lossy negative control is rejected.
+The ``ozaki2_crt`` GPU kernel (``s = 14``, ``128x128x256``) verifies 81 profiles.
+Its winner is ``(BLOCK_M = 32, BLOCK_N = 32, K_CHUNK = 128, CRT_UNROLL = 4)``.
+That tile runs in ``0.724 ms``.
+The 67-limb GPU ``ReproAcc`` kernel (``N = 65536``) verifies 24 profiles.
+Its winner is ``(BLOCK_SIZE = 512, ITEMS_PER_THREAD = 4, STAGE_STRATEGY = 0)``.
+It runs in ``0.0487 ms`` and matches CPU ``repro_sum`` bit-for-bit.
+Both winners are stored in ``RTX5070_SM120_PROFILE`` in ``tuned_profiles.rs``.
+
+.. _factor-only-cholesky:
+
+Earlier factor-only Cholesky timing
+-----------------------------------
+
+On the same inverse-distance (``1/r``) ``SexpatCF`` covariance (4-atom 12D system,
+``N = 8192``, block size ``b = 256``), the earlier factor-only receipt is
+**146.31 ms** at ``s = 14`` (**3.17x** versus cuSOLVER FP64 ``dpotrf`` at 464.28 ms) and
+**131.60 ms** at ``s = 12`` (**3.53x**) on RTX 5070, and **96.75 ms** on A100.
+That receipt is not the v0.7.0 end-to-end solve above.
+Its negative log marginal likelihood relative difference is ``1.95e-9`` at
+``s = 14``, with 0-bit identical :math:`L` and :math:`\alpha` across Blackwell and Ampere.
+Test ill-conditioned SPD Gram matrices (:math:`\kappa = 10^2 \text{--} 10^{12}`).
+FP32 loses positive-definiteness at :math:`\kappa \ge 10^8`.
+``Q16.112`` at ``s = 24`` beats native FP64 Cholesky accuracy by **17x--170x**.
 
 .. _kahan-siam:
 
 Kahan and SIAM scalar numerical safety (``siam.rs``)
 ----------------------------------------------------
 
-Alongside matrix and reduction kernels,
-``rgsafemath_core::siam`` (exposed through Rust and the C11 ABI) provides zero-dependency ``no_std``
-defenses against classical floating-point traps audited against 256-bit GNU
-MPFR:
+``rgsafemath_core::siam`` adds zero-dependency ``no_std`` scalar safety kernels.
+They are exposed through Rust and the C11 ABI alongside matrix reductions.
+Every defense against classical FP traps is audited against 256-bit GNU MPFR:
 
 .. table::
 

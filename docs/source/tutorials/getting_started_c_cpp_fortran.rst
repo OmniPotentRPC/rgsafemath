@@ -3,9 +3,9 @@ Getting started with C11, C++20, and Fortran 2008
 =================================================
 
 
-``rgsafemath`` ships one stable C11 ABI
-(``include/rgsafemath.h``), a C++20 header with inline FP-contraction-guarded accumulators (``include/rgsafemath.hpp``),
-and a Fortran 2008 ``iso_c_binding`` module (``fortran/src/rgsafemath.f90``).
+``rgsafemath`` ships a stable C11 ABI in ``include/rgsafemath.h``.
+The C++20 header ``include/rgsafemath.hpp`` adds guarded inline accumulators.
+Fortran 2008 bindings live in ``fortran/src/rgsafemath.f90`` via ``iso_c_binding``.
 
 Building with CMake or Meson
 ----------------------------
@@ -40,11 +40,16 @@ C11 example
 C++20 example
 -------------
 
-C++20 ``std::span`` overloads cover reductions (``sum2``, ``dot2``,
-``ozaki2_dot``, ``repro_sum``,
-``repro_dot``), all seven batched SIMD slices (``exp_certified_slice``, ``erfcx_certified_slice``, ``phi1_certified_slice``, ``phi2_certified_slice``, ``sinpi_certified_slice``, ``cospi_certified_slice``, ``sincospi_certified_slice``), and the Kahan/SIAM vector and matrix kernels (``angle_rad``,
-``welford_variance_pop``, ``ruiz_equilibrate``, ``mgs2_reorthogonalize``), alongside
-scalar helpers such as ``solve_quadratic_real``.
+C++20 ``std::span`` overloads cover ``sum2``, ``dot2``, and ``ozaki2_dot``.
+Reproducible reductions include ``repro_sum`` and ``repro_dot``.
+All seven batched SIMD slices also have ``std::span`` overloads.
+Exponential slices are ``exp_certified_slice`` and ``erfcx_certified_slice``.
+Integrator slices are ``phi1_certified_slice`` and ``phi2_certified_slice``.
+Trig slices are ``sinpi_certified_slice`` and ``cospi_certified_slice``.
+Combined trig uses ``sincospi_certified_slice``.
+Kahan/SIAM vector helpers cover ``angle_rad`` and ``welford_variance_pop``.
+Matrix helpers cover ``ruiz_equilibrate`` and ``mgs2_reorthogonalize``.
+Scalar helpers such as ``solve_quadratic_real`` are also provided.
 
 .. code:: cpp
 
@@ -102,10 +107,11 @@ that dispatcher when the C library is built with ``std``.
 Fortran 2008 example
 --------------------
 
-The Fortran module wraps EFT reductions, batched SIMD
-elementary/special slices (``exp_certified_slice``, ``sincospi_certified_slice``, ``erfcx_certified_slice``, ``sinhc_pair_certified``), the reproducible sum (``repro_sum``), and the exact dot (``repro_dot``), plus core Kahan/SIAM
-primitives (``solve_quadratic_real``, ``blue_norm2``, ``safe_givens``,
-``comp_horner``, ``comp_clenshaw``).
+The Fortran module wraps EFT reductions, ``repro_sum``, and ``repro_dot``.
+Batched SIMD slices include ``exp_certified_slice`` and ``erfcx_certified_slice``.
+Also wrapped are ``sincospi_certified_slice`` and ``sinhc_pair_certified``.
+Core Kahan/SIAM helpers include ``solve_quadratic_real`` and ``blue_norm2``.
+It also wraps ``safe_givens``, ``comp_horner``, and ``comp_clenshaw``.
 When embedding ``rgsafemath`` as a Meson subproject, pass
 ``-Dwith_par=false`` and depend on ``rgsafemath_dep`` and ``rgsafemath_f90_dep``.
 

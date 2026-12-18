@@ -65,9 +65,9 @@ runtime AVX-512F dispatch):
 Sollya 8.0, AAA/Mobius, and 216-bit mpmath ULP certification
 ------------------------------------------------------------
 
-Audited directly on compiled ``librgsafemath.so`` with
-``scripts/certify/verify_ulp.py`` and ``scripts/certify/audit_v020_binary_ulp.py``
-against 210--216-bit ``mpmath``:
+Compiled ``librgsafemath.so`` is audited against 210--216-bit ``mpmath``.
+Audits run ``scripts/certify/verify_ulp.py``.
+Binary checks also run ``scripts/certify/audit_v020_binary_ulp.py``:
 
 .. table::
 
@@ -115,8 +115,8 @@ Polyglot API parity
 Rust (``rgsafemath_core``), C11 (``rgsafemath.h``), C++20 (``rgsafemath.hpp`` with
 ``std::span`` overloads), and Python (``rgsafemath`` with PEP 561 stubs and
 GIL-releasing kernels) export every family.
-Fortran 2008 (``rgsafemath.f90``) uses the same names where bound; a cell of ``--``
-is not wrapped there.
+Fortran 2008 (``rgsafemath.f90``) uses the same names where bound.
+A cell of ``--`` marks kernels not wrapped in Fortran.
 
 .. table::
 
@@ -147,10 +147,10 @@ is not wrapped there.
 Module summary
 --------------
 
-- ``rgsafemath_core::eft``: ``two_sum``, ``fast_two_sum``,
-  ``two_prod``, ``two_prod_fma``, ``exact_fma_ro``, ``Sum2``, ``Neumaier``, ``sum2``, ``dot2``, ``sum_k``,
-  ``dot_k``, ``gemv_dot2``,
-  ``gemm_dot2``, ``csr_dot2_residual``, ``verify_no_fp_contraction``.
+- ``rgsafemath_core::eft``: ``two_sum``, ``fast_two_sum``, ``two_prod``, ``two_prod_fma``.
+  Also ``exact_fma_ro``, ``Sum2``, ``Neumaier``, ``sum2``, ``dot2``, ``sum_k``, ``dot_k``.
+  Matrix EFTs: ``gemv_dot2``, ``gemm_dot2``, and ``csr_dot2_residual``.
+  Runtime sentinel: ``verify_no_fp_contraction``.
 
 - ``rgsafemath_core::ozaki``: ``OzakiMode``, ``OzakiGemm``, ``ozaki2_gemm``,
   ``ozaki2_gemm_into``,
@@ -161,20 +161,23 @@ Module summary
   ``exp_certified``, ``exp_certified_slice``, ``expm1_certified``,
   ``atan_certified``, ``half_minus_atan_over_pi``, ``one_minus_sum``.
 
-- ``rgsafemath_core::special``: ``erfcx_certified``, ``erfcx_certified_slice``,
-  ``erfc_certified``, ``erf_certified``, ``lambert_w0_certified``,
-  ``lambert_wm1_certified``,
-  ``phi1_certified``, ``phi1_certified_slice``, ``phi2_certified``,
-  ``phi2_certified_slice``,
-  ``sinpi_certified``, ``sinpi_certified_slice``, ``cospi_certified``,
-  ``cospi_certified_slice``,
-  ``sincospi_certified``, ``sincospi_certified_slice``, ``sinhc_pair_certified``, ``log_add_exp_certified``,
-  ``log_sum_exp_certified``.
+- ``rgsafemath_core::special``: ``erfcx_certified`` and ``erfcx_certified_slice``.
+  Error functions: ``erfc_certified`` and ``erf_certified``.
+  Lambert W: ``lambert_w0_certified`` and ``lambert_wm1_certified``.
+  Exponential integrators: ``phi1_certified`` and ``phi1_certified_slice``.
+  Also ``phi2_certified`` and ``phi2_certified_slice``.
+  Trig: ``sinpi_certified`` and ``sinpi_certified_slice``.
+  Cosine: ``cospi_certified`` and ``cospi_certified_slice``.
+  Paired trig: ``sincospi_certified`` and ``sincospi_certified_slice``.
+  Hyperbolic and log-space: ``sinhc_pair_certified``, ``log_add_exp_certified``.
+  Also ``log_sum_exp_certified``.
 
-- ``rgsafemath_core::cert``: ``gamma``, ``ErrorClass``, ``Interval`` (tight 1 ULP outward on finite ``+``, ``-``, ``\*``, ``div_scalar``,
-  and dependency-aware ``square()``; AVX-512F embedded rounding when that target
-  is compiled in and ``portable`` is off, otherwise the portable residual,
-  including ``no_std``), ``exact_sum_f64``, ``exact_dot_f64``.
+- ``rgsafemath_core::cert``: ``gamma``, ``ErrorClass``, ``Interval``.
+  Oracles: ``exact_sum_f64`` and ``exact_dot_f64``.
+  Finite ``Interval`` ops move <= 1 ULP outward: ``+``, ``-``, ``\*``, ``div_scalar``.
+  Dependency-aware ``square()`` obeys the same 1 ULP bound.
+  AVX-512F embedded rounding runs when compiled in with ``portable`` off.
+  All other builds, including ``no_std``, use the portable residual path.
 
 - ``rgsafemath_core::exact``: ``gemm_exact_residual``, ``DenseResidualError``.
 
@@ -182,10 +185,11 @@ Module summary
   ``goal_cert_gp_posterior``, ``goal_cert_pcg_refine``, ``GoalCertResult``,
   ``GoalCertGpBounds``, ``GoalCertRefineResult``, ``GoalCertError``.
 
-- ``rgsafemath_core::centered_crt``: ``CenterMode``, ``ExactGemmSelect``,
-  ``centered_crt_gemm_i64``, ``centered_crt_recommended_mode``,
-  ``exact_gemm_dispatch``,
-  ``output_lattice_pack_residues``, ``output_lattice_mod_add_inplace``, ``output_lattice_finalize_from_residues``, ``output_lattice_exact_gemm``.
+- ``rgsafemath_core::centered_crt``: ``CenterMode`` and ``ExactGemmSelect``.
+  Integer CRT: ``centered_crt_gemm_i64`` and ``centered_crt_recommended_mode``.
+  Dispatch: ``exact_gemm_dispatch`` and ``output_lattice_exact_gemm``.
+  Residues: ``output_lattice_pack_residues``, ``output_lattice_mod_add_inplace``.
+  Finalize: ``output_lattice_finalize_from_residues``.
 
 - ``rgsafemath_core::tuned_profiles``: ``CpuTunedProfile``, ``GpuTunedProfile``,
   ``default_cpu_profile``, ``ZEN5_AVX512_PROFILE``, ``X86_AVX2_PROFILE``,
@@ -195,39 +199,46 @@ Module summary
 - ``rgsafemath_core::ordered``: opt-in ``OrderedF64``, ``OrderedOp``, ``OrderedError``
   (logical-position balanced-tree reductions with RGO1 wire format).
 
-- ``rgsafemath_core::repro``: ``ReproAcc`` (552-byte ``no_std``, ``#[repr(C)]`` signed
-  radix-2^32 superaccumulator, canonical quiet NaN ``0x7ff8_0000_0000_0000``).
-  ``repro_sum`` is reproducible finite summation: one nearest-even rounding,
-  invariant under permutation and partition.
+- ``rgsafemath_core::repro``: 552-byte ``no_std``, ``#[repr(C)]`` ``ReproAcc``.
+  It is a signed radix-2^32 superaccumulator.
+  Canonical quiet NaN is ``0x7ff8_0000_0000_0000``.
+  ``repro_sum`` is reproducible finite summation: one nearest-even rounding.
+  It is invariant under permutation and partition.
   ``repro_dot`` is not that contract.
   Ordinary products use ``two_prod`` plus ``ReproAcc``.
-  Underflow and overflow cancellation use a lazy exact base-2^-2148 accumulator,
-  then the same single rounding and the same canonical NaN.
-  On AVX-512F hosts,
-  ``ReproAcc::add_slice`` runs an adaptive 2-limb signed-mantissa vector pass for same-limb streams and hands off mixed-exponent streams (``std``, >= 2048 remaining values) to a 4096-bucket ``xsum_large``-parity
-  pass.
-  The 2026-12-18 Snakemake Slurm receipt
-  ``benchmarks/results/xsum_parity_9950x.json`` (Ryzen 9 9950X, ``N = 1000000``, one
-  thread, best of 15, job 49952) has
-  ``bit_exact`` true on all five distributions, and the fast path beats both ``xsum_large``
-  and ``xsum_small``.
-  Versus
-  ``xsum_large``: ``uniform_0_1`` 0.1123 ms vs 0.9064 ms (8.07x), ``narrow_signed``
-  0.1137 ms vs 0.6091 ms (5.36x),
-  ``wide_mixed_exp_500`` 0.4333 ms vs 0.4357 ms, ``wide_mixed_exp_1000`` 0.4496 ms
-  vs 0.4550 ms, and ``adversarial_cancel`` 0.4921 ms vs 0.4983 ms.
-  The matching ``xsum_small`` times are 1.2144 ms, 1.1987 ms, 1.3922 ms, 1.3721
-  ms, and 1.5239 ms (3.05x-10.81x).
+  Underflow and overflow cancellation use a lazy exact base-2^-2148 accumulator.
+  Both finish with the same single rounding and canonical NaN.
+  On AVX-512F hosts, ``ReproAcc::add_slice`` runs an adaptive 2-limb vector pass.
+  That handles same-limb streams with signed-mantissa lanes.
+  Mixed-exponent streams (``std``, >= 2048 values left) use 4096 buckets.
+  That bucket pass matches Neal's ``xsum_large`` parity.
+  Receipt ``benchmarks/results/xsum_parity_9950x.json`` logs the 2026-12-18 run.
+  Host: Ryzen 9 9950X, ``N = 1000000``, one thread, best of 15, Slurm job 49952.
+  All five distributions report ``bit_exact`` true.
+  The fast path beats both ``xsum_large`` and ``xsum_small`` on every distribution.
+  Versus ``xsum_large``: ``uniform_0_1`` 0.1123 ms vs 0.9064 ms (8.07x).
+  ``narrow_signed`` is 0.1137 ms vs 0.6091 ms (5.36x).
+  ``wide_mixed_exp_500`` is 0.4333 ms vs 0.4357 ms.
+  ``wide_mixed_exp_1000`` is 0.4496 ms vs 0.4550 ms.
+  ``adversarial_cancel`` is 0.4921 ms vs 0.4983 ms.
+  Matching ``xsum_small`` times are 1.2144, 1.1987, 1.3922, 1.3721, and 1.5239 ms.
+  That yields 3.05x-10.81x over ``xsum_small``.
 
-- ``rgsafemath_core::half``: IEEE-754 ``f16`` (``binary16``) and ``bf16`` (``bfloat16``) conversions and compensated/reproducible reductions (``sum_f16_certified``, ``sum_bf16_certified``, ``repro_sum_f16``, ``repro_sum_bf16``, ``dot_f16_certified``, ``dot_bf16_certified``, ``gemm_f16_certified``, ``gemm_bf16_certified``).
+- ``rgsafemath_core::half``: IEEE-754 ``f16`` (``binary16``) and ``bf16`` (``bfloat16``).
+  Covers conversions, compensated sums, and reproducible reductions.
+  Sums: ``sum_f16_certified``, ``sum_bf16_certified``, ``repro_sum_f16``.
+  Also ``repro_sum_bf16``, ``dot_f16_certified``, and ``dot_bf16_certified``.
+  Matrices: ``gemm_f16_certified`` and ``gemm_bf16_certified``.
 
-- ``rgsafemath_core::siam``: Kahan & SIAM numerical safety primitives (``solve_quadratic_real``, ``kahan_triangle_area``, ``angle_rad``,
-  ``acute_angle_rad``, ``subspace_angles_rad``, ``WelfordState``,
-  ``welford_stats``, ``chan_merge``, ``comp_horner``, ``comp_clenshaw``, ``log1mexp``,
-  ``log_sinh_positive``, ``blue_norm2``, ``ruiz_equilibrate``, ``robust_complex_div``,
-  ``safe_givens``, ``mgs2_reorthogonalize``,
-  ``asinc_certified``, ``fast_acc_sum``, ``exact_sum_sign``, ``fab_sum``), audited
-  against 256-bit GNU MPFR.
+- ``rgsafemath_core::siam``: Kahan & SIAM safety primitives (256-bit MPFR audit).
+  Scalars: ``solve_quadratic_real``, ``kahan_triangle_area``, ``log1mexp``.
+  Also ``log_sinh_positive``, ``asinc_certified``, ``robust_complex_div``.
+  Angles: ``angle_rad``, ``acute_angle_rad``, and ``subspace_angles_rad``.
+  Stats: ``WelfordState``, ``welford_stats``, and ``chan_merge``.
+  Polynomials: ``comp_horner`` and ``comp_clenshaw``.
+  Norms and scaling: ``blue_norm2`` and ``ruiz_equilibrate``.
+  Orthogonalization: ``safe_givens`` and ``mgs2_reorthogonalize``.
+  Exact sums: ``fast_acc_sum``, ``exact_sum_sign``, and ``fab_sum``.
 
 - Multi-vendor ``Q16.112`` CRT engines (Layer 7 audit, v0.5.1 provenance,
   ``integrations/gpu_ozaki/`` & ``integrations/gpridge/``): CUDA ``IMMA``, HIP ``MFMA``,
@@ -286,9 +297,9 @@ Exact GEMM, centered CRT, and goal certificates
 -----------------------------------------------
 
 ``exact_gemm_dispatch`` rounds finite ``A*B`` once, to nearest even.
-Five selectors share that binary64 result: ``Auto``, ``BoundedLimb`` (the direct
-deferred-carry dense engine), ``SparsePanel``, ``OutputLatticeCrt``, and
-``OutputLatticeLowByte``.
+Five selectors share that exact binary64 result.
+They are ``Auto``, ``BoundedLimb`` (deferred-carry dense), and ``SparsePanel``.
+The others are ``OutputLatticeCrt`` and ``OutputLatticeLowByte``.
 C ``rgsafemath_exact_gemm`` uses codes 0 through 4.
 Code 1 is ``RGSAFEMATH_EXACT_GEMM_BOUNDED_LIMBS``.
 Code 4 is ``RGSAFEMATH_EXACT_GEMM_SPARSE_PANEL``.
@@ -298,13 +309,12 @@ and ``output_lattice_sparse_low_byte``.
 ``centered_crt_gemm_i64`` is not one of those codes.
 ``residue_gemm_mod_u8`` is the VNNI residue microkernel.
 ``integrations/autotune/`` is an offline Kernel Tuner sweep.
-A tile is timed only after its oracle passes, and a deliberately lossy kernel
-must be rejected.
+A tile is timed only after its oracle passes.
+Any deliberately lossy kernel must be rejected.
 ``emit_profiles.py`` writes ``tuned_profiles``.
 ``benchmarks/results/autotune_cpu_9950x.json`` is the Ryzen 9 9950X AVX-512F sweep
 (``avx512f`` true, lossy control rejected).
-On the largest measured length, ``sum2`` is 6.18x and ``dot2`` is 2.29x versus the
-untuned tile.
+At the largest length, ``sum2`` is 6.18x and ``dot2`` is 2.29x vs the untuned tile.
 The verified CPU ``ozaki2_crt`` tile (``m = n = 96``, ``k = 256``, ``s = 14``) is 1.38x.
 ``ZEN5_AVX512_PROFILE`` is that measurement (``sum2`` unroll 32 / prefetch 256,
 ``dot2`` unroll 32 / prefetch 128, Ozaki ``MR = 6``, ``NR = 16``, ``KC = 256``).
@@ -324,32 +334,35 @@ bit-exact with CPU ``repro_sum``.
 ``ExactGemmSelect::Auto`` calls ``output_lattice_exact_gemm``.
 With ``std``, that plans the product and asks the process-wide
 ``BayesianDispatcher`` (``DispatchPolicy::BayesianLcb``, default ``beta`` 0.25).
-``dense96x768x96``:
-``bounded_limbs`` 7.5572 ms, ``gemm_exact_residual`` 7.9885 ms, ``auto`` 8.0882 ms, ``sparse_panel``
-10.2825 ms, ``output_lattice_crt`` 11.6732 ms.
-``half_dense96x768x96``: ``sparse_panel`` 3.7947 ms, ``gemm_exact_residual`` 4.1515
-ms, ``auto`` 4.9352 ms, ``output_lattice_crt`` 9.6654 ms, ``bounded_limbs`` 29.4790
-ms.
-``sparse_lu_panel96``: ``auto`` 0.2175 ms is fastest, then
-``sparse_panel`` 0.2332 ms, ``gemm_exact_residual`` 0.2662 ms, ``bounded_limbs``
-0.7812 ms, ``output_lattice_crt`` 5.3951 ms.
+``dense96x768x96``: ``bounded_limbs`` 7.5572 ms, ``gemm_exact_residual`` 7.9885 ms.
+Next: ``auto`` 8.0882 ms and ``sparse_panel`` 10.2825 ms.
+``output_lattice_crt`` is 11.6732 ms.
+``half_dense96x768x96``: ``sparse_panel`` 3.7947 ms.
+``gemm_exact_residual`` is 4.1515 ms and ``auto`` is 4.9352 ms.
+``output_lattice_crt`` is 9.6654 ms and ``bounded_limbs`` is 29.4790 ms.
+``sparse_lu_panel96``: ``auto`` 0.2175 ms is fastest.
+Then ``sparse_panel`` 0.2332 ms and ``gemm_exact_residual`` 0.2662 ms.
+``bounded_limbs`` is 0.7812 ms and ``output_lattice_crt`` is 5.3951 ms.
 
 ``HardwareTopology::detect`` is the process-wide probe behind that context.
 It loads ``libhwloc`` with ``dlopen`` and reads counts with
 ``hwloc_get_type_depth`` and ``hwloc_get_nbobjs_by_depth``.
 Cache sizes come from sysfs.
-The fallback is sysfs plus
-``available_parallelism``, then ``compile_time_default`` (``TopologySource::CompileTime``) on ``no_std``
-or when the probe cannot run.
-``runtime_cpu_profile`` selects Zen 5 AVX-512, AVX2, NEON, or portable from the
-detected ISA.
-C11: ``rgsafemath_hardware_topology`` (``source`` 0 compile time, 1 sysfs, 2 hwloc;
-``simd_flags`` bit0 avx512f, bit1 avx512vnni, bit2 avx2, bit3 fma, bit4 neon), ``rgsafemath_dispatcher_reset``, and ``rgsafemath_dispatcher_set_policy``
-(0 analytical, 1 Bayesian LCB, 2 Thompson seed ``0x5A17C0DE``; a non-finite or
-negative ``beta`` is rejected).
-Python: ``hardware_topology``, ``dispatcher_stats``,
-``dispatcher_reset``, and ``dispatcher_set_policy`` (``analytical`` or ``analytical_only``,
-``bayesian_lcb`` or ``lcb``, ``thompson``; ``beta`` defaults to 0.25).
+The fallback uses sysfs plus ``available_parallelism``.
+On ``no_std`` or probe failure, ``compile_time_default`` runs.
+That reports ``TopologySource::CompileTime``.
+``runtime_cpu_profile`` picks Zen 5 AVX-512, AVX2, NEON, or portable tiles.
+Selection follows the detected ISA.
+C11 exposes ``rgsafemath_hardware_topology`` for topology snapshots.
+Its ``source`` is 0 compile time, 1 sysfs, or 2 hwloc.
+Its ``simd_flags`` bits are 0 avx512f, 1 avx512vnni, 2 avx2, 3 fma, 4 neon.
+C11 also exposes ``rgsafemath_dispatcher_reset``.
+``rgsafemath_dispatcher_set_policy`` takes 0 analytical or 1 Bayesian LCB.
+Code 2 selects Thompson sampling with seed ``0x5A17C0DE``.
+Non-finite or negative ``beta`` is rejected.
+Python exposes ``hardware_topology``, ``dispatcher_stats``, ``dispatcher_reset``.
+``dispatcher_set_policy`` accepts ``analytical`` or ``analytical_only``.
+It also accepts ``bayesian_lcb``, ``lcb``, or ``thompson`` (``beta`` defaults to 0.25).
 Policies are ``AnalyticalOnly``, ``BayesianLcb``, and ``Thompson``.
 Arms are ``BoundedLimb``, ``SparsePanel``, ``OutputLatticeCrt``, and
 ``OutputLatticeLowByte``.
@@ -370,27 +383,26 @@ The ``MPI_Op`` is commutative.
 The root rounds only after that reduction.
 Garner reconstruction stays inside the finalize step.
 
-``goal_cert_gp_posterior`` returns sharp Loewner mean and variance intervals for an approximate solve of SPD ``K >`` diag(noise\_floor)
-> 0=.
+``goal_cert_gp_posterior`` returns sharp Loewner mean and variance intervals.
+It certifies an approximate solve of SPD ``K >`` diag(noise\_floor) > 0=.
 A coarse Ozaki-II Cholesky factor is one allowed preconditioner.
 It does not have to be a factor of ``K``.
 The residual is ``gemm_exact_residual``.
 Grams and quadratic forms use ``repro_dot``.
 The Python result stays a 5-tuple.
 ``goal_cert_unfinished_queries`` lists columns past ``(tau_mu, tau_var)``.
-``goal_cert_pcg_refine`` runs selective PCG on those columns and stops by the same
-rule.
+``goal_cert_pcg_refine`` runs selective PCG on those columns under the same rule.
 Column 0 stays active only while a mean half-width still misses ``tau_mu``.
 The C ABI can write an optional unfinished mask.
 A non-positive coarse pivot returns ``RGSAFEMATH_ERR_PIVOT`` and does not run PCG.
-``benchmarks/results/interval_tight_9950x.json`` records 82064 passing exact
-rational oracle cases on a Ryzen 9 9950X across 5 builds: AVX-512F embedded
-rounding, portable and ``no_std`` Dekker residuals, and portable and ``no_std`` FMA
-intrinsics.
-``benchmarks/results/gpridge_e2e_rtx5070.json`` and
-``benchmarks/results/gpridge_e2e_n8192_rtx5070.json`` are the DD-verified RTX 5070 end-to-end receipts (``sm_120``,
-CUDA 13.4, 14 right-hand sides) at ``N = 1040``, ``2048``, ``4096``, and ``8192``,
-against cuSOLVER FP64 and RIKEN GEMMul8.
+``benchmarks/results/interval_tight_9950x.json`` logs 82064 exact rational cases.
+All pass on Ryzen 9 9950X across 5 builds.
+Builds cover AVX-512F embedded rounding, plus portable and ``no_std`` Dekker.
+They also cover portable and ``no_std`` FMA residual intrinsics.
+``benchmarks/results/gpridge_e2e_rtx5070.json`` logs ``N = 1040``, ``2048``, ``4096``.
+``benchmarks/results/gpridge_e2e_n8192_rtx5070.json`` logs ``N = 8192``.
+Both are DD-verified RTX 5070 (``sm_120``, CUDA 13.4, 14 RHS) end-to-end runs.
+Baselines are cuSOLVER FP64 and RIKEN GEMMul8.
 They are separate from the older factor-only 3.17x--3.53x figure.
 All 52 method rows return ``info`` 0 and
 ``mean_err_within_half`` true, including ``goal_cert_s8`` at every size.
@@ -401,8 +413,9 @@ Against the previous ``N = 1040``, ``2048``, and ``4096`` receipt (``2.865e-11``
 At ``N = 8192``, Q16.112 ``s = 14`` is 167.360 ms with ``max_mean_err`` ``1.575e-15``,
 against GEMMul8 ``s = 14`` fast 189.884 ms (``1.131e-14``) and accurate 197.231 ms
 (``1.270e-14``), and 2.76x faster than cuSOLVER FP64 at 461.251 ms.
-``goal_cert_crt_pcg`` at ``N = 8192`` is 161.415 ms, ahead of Q16.112 ``s = 14`` and
-every GEMMul8 setting (fastest of those is ``s = 12`` fast at 175.232 ms).
+At ``N = 8192``, ``goal_cert_crt_pcg`` takes 161.415 ms.
+It beats Q16.112 ``s = 14`` and every GEMMul8 setting.
+The fastest GEMMul8 row is ``s = 12`` fast at 175.232 ms.
 At ``N = 4096`` those four end-to-end times are 38.501 ms (Q16.112 ``s = 14``),
 71.357 ms (cuSOLVER FP64), 40.739 ms (GEMMul8 ``s = 14`` fast), and 42.353 ms
 (goal-certified CRT PCG).
@@ -414,16 +427,19 @@ JIT-specializes Q16.112 panel quantize, the Q16.112 CRT epilogue, and the
 ``$XDG_CACHE_HOME/rgsafemath/nvrtc_ptx`` (or ``/tmp/rgsafemath_nvrtc_cache``).
 ``FetchMode::PreferCache`` reuses either cache; ``ForceNvrtc`` compiles again.
 ``GpuBayesianBandit`` has 18 arms (block 128/256/512, items 4/8/16, stage 0/1).
-The context is ``[1, ln(1+rows), ln(1+width), ln(1+rows*width)]`` and the reward
-is ``ln(elapsed_ms * 1e6)``.
+The context is ``[1, ln(1+rows), ln(1+width), ln(1+rows*width)]``.
+The reward is ``ln(elapsed_ms * 1e6)``.
 ``select`` is linear lower confidence bound with ``beta = 1``.
-``benchmarks/results/gpu_nvrtc_cub_rtx5070.json`` records 1.83x-1.89x faster warm quantize and 1.09x-1.16x faster CRT epilogue than AOT at ``s = 8, 10, 12, 14``, with 0 mismatches, and bandit ``speedup_vs_default``
-1.87161725, 2.67281104, and 3.49229811 on ``(1, 1000000)``, ``(256, 4096)``, and
-``(4096, 256)``.
-CUB ``cub::DeviceReduce::Sum`` with ``cuda::execution::determinism::gpu_to_gpu``
-returns ``0x0000000000000000`` and ``cub_max_abs_err`` ``1e+16`` on adversarial
-cancellation at ``n = 100000``, ``1000000``, and ``10000000``, while GPU ``ReproAcc``
-stays at 0 ULP and order-invariant.
+``benchmarks/results/gpu_nvrtc_cub_rtx5070.json`` logs the RTX 5070 NVRTC runs.
+Warm quantize is 1.83x-1.89x faster than AOT at ``s = 8, 10, 12, 14``.
+The CRT epilogue is 1.09x-1.16x faster than AOT, with 0 mismatches.
+Bandit ``speedup_vs_default`` is 1.87161725, 2.67281104, and 3.49229811 on
+``(1, 1000000)``, ``(256, 4096)``, and ``(4096, 256)``.
+CUB ``cub::DeviceReduce::Sum`` was tested with ``gpu_to_gpu`` determinism.
+Specifically, ``cuda::execution::determinism::gpu_to_gpu`` fails cancellation.
+It fails adversarial cancellation at ``n = 100000``, ``1000000``, and ``10000000``.
+CUB returns ``0x0000000000000000`` with ``cub_max_abs_err`` ``1e+16``.
+GPU ``ReproAcc`` stays at 0 ULP and order-invariant on every input.
 
 ``default_cpu_profile`` reads compile-time target features, not CPUID.
 It selects ``ZEN5_AVX512_PROFILE``, ``X86_AVX2_PROFILE``, ``ARM_NEON_PROFILE``, or
@@ -447,50 +463,44 @@ CPU tensors use DLPack into the same Rust kernels.
 Correctly rounded dense residual
 --------------------------------
 
-Use ``gemm_exact_residual(A, B, C)`` in Python or C++20, or
-``rgsafemath_gemm_exact_residual`` in C, when the residual must be the
-nearest-even binary64 value of the exact real expression ``C - A @ B``.
+Use ``gemm_exact_residual(A, B, C)`` in Python or C++20.
+In C, call ``rgsafemath_gemm_exact_residual``.
+It returns the nearest-even binary64 value of exact ``C - A @ B``.
 This is a separate, opt-in CPU operation.
 ``DeferredDense`` always uses deferred radix-2^64 carries.
 ``SparseOuter`` is the support-aware sparse panel.
 ``Auto`` picks the cheaper of the two.
-In contrast, ``C - gemm_dot2(A, B)`` rounds the product before subtracting, which
-can lose the residual entirely.
+In contrast, ``C - gemm_dot2(A, B)`` rounds the product before subtracting.
+That intermediate rounding can lose the residual entirely.
 
 The matrices have shapes ``(m, k)``, ``(k, n)``, and ``(m, n)`` respectively.
 Python converts inputs to finite binary64 and returns a new array.
 The C ABI accepts row-major binary64 and disallows overlap between its output
 and any input.
 Nonfinite inputs are rejected.
-An exact zero is positive zero; final underflow and overflow are rounded to
-nearest-even.
+An exact zero is positive zero.
+Final underflow and overflow round to nearest-even.
 
 Logical-order binary64 values (opt-in)
 --------------------------------------
 
-Order-independent exact summation (``ReproAcc`` / ``repro_sum``) remains the default
-reduction contract across ``rgsafemath``.
-Use opt-in ``OrderedF64`` only when explicit operand pairing order is part of the
-calculation.
+Order-independent ``ReproAcc`` / ``repro_sum`` remains the default reduction.
+Use opt-in ``OrderedF64`` only when explicit operand pairing order matters.
 
 ``OrderedF64`` represents a partial reduction over a fixed logical index range.
 Use the same stream identifier, length, and operator in each language.
 Give every value its stable logical index, not its local arrival position.
-The ordinary ``push`` accepts binary64;
-``push_bits`` avoids input conversion; ``push_span_bits`` efficiently accepts a
-contiguous range.
+Ordinary ``push`` accepts binary64, and ``push_bits`` avoids input conversion.
+``push_span_bits`` accepts a contiguous bit range efficiently.
 Partial states can be merged or transported in the little-endian RGO1 format.
 
-The operator uses a single nearest-even binary64 rounding at every node in the
-specified left-before-right balanced tree.
-Thus ``sum`` is not an exact sum followed by one rounding, and ``difference`` is not
-a left fold.
-Logical indices fix pairing even if insertion order, workers, or grouping
-differ.
-Duplicate indices, incomplete finalizations, and incompatible streams are
-errors.
-NaNs are canonical; signed zero and infinity follow the documented binary64 node
-rules.
+Each node in the left-before-right balanced tree rounds once, nearest-even.
+Thus ``sum`` is not one exact sum rounded once.
+Likewise, ``difference`` is not a left fold.
+Logical indices fix pairing across insertion order, workers, or grouping.
+Duplicate indices, incomplete states, and incompatible streams error.
+NaNs are canonical.
+Signed zero and infinity follow the documented binary64 node rules.
 Finalizing a plain float discards ordering metadata.
 
 The little-endian RGO1 buffer is that partial state across Python, the C++20
@@ -498,5 +508,4 @@ RAII wrapper (``rgsafemath::OrderedF64``), and the C ABI (``rgsafemath_ordered_*
 Each tree node rounds once, nearest even.
 That is not ``repro_sum``, which rounds one exact sum.
 The three languages are backed by the same Rust engine.
-No BLAS, JAX, device execution, or compiler rewrite is involved in this
-contract.
+No BLAS, JAX, device execution, or compiler rewrite is involved here.

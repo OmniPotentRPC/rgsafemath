@@ -623,12 +623,12 @@ mod tests {
         )
         .expect("certificate must succeed");
 
-        for j in 0..q {
+        for (j, &k_diag) in k_star_diag.iter().enumerate().take(q) {
             let col = j + 1;
             let exact_mean: f64 = (0..n)
                 .map(|i| b_mat[i * m_rhs] * x_true[i * m_rhs + col])
                 .sum();
-            let exact_var: f64 = k_star_diag[j]
+            let exact_var: f64 = k_diag
                 - (0..n)
                     .map(|i| b_mat[i * m_rhs + col] * x_true[i * m_rhs + col])
                     .sum::<f64>();
@@ -956,12 +956,12 @@ mod tests {
                 }
             }
         }
-        for j in 0..k_star_star.len() {
+        for (j, &k_ss) in k_star_star.iter().enumerate() {
             let col = j + 1;
             let exact_mean: f64 = (0..n)
                 .map(|i| b_mat[i * m_rhs] * x_ref[i * m_rhs + col])
                 .sum();
-            let exact_var: f64 = k_star_star[j]
+            let exact_var: f64 = k_ss
                 - (0..n)
                     .map(|i| b_mat[i * m_rhs + col] * x_ref[i * m_rhs + col])
                     .sum::<f64>();

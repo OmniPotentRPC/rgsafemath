@@ -677,9 +677,9 @@ impl SignedLimbs {
         }
         let mut out = [0u64; 8];
         let mut carry = 1u64;
-        for i in 0..nlimbs {
-            let (n, c) = (!self.limb[i]).overflowing_add(carry);
-            out[i] = n;
+        for (dst, &src) in out.iter_mut().zip(self.limb.iter()).take(nlimbs) {
+            let (n, c) = (!src).overflowing_add(carry);
+            *dst = n;
             carry = u64::from(c);
         }
         out

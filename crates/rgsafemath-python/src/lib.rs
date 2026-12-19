@@ -1516,7 +1516,10 @@ fn py_blue_norm2_rows<'py>(
     }
     let data = slice_f64_2d(&x, "x")?;
     let norms = without_gil(py, data, |values| {
-        values.chunks_exact(width).map(blue_norm2).collect::<Vec<_>>()
+        values
+            .chunks_exact(width)
+            .map(blue_norm2)
+            .collect::<Vec<_>>()
     });
     Ok(norms.into_pyarray(py))
 }

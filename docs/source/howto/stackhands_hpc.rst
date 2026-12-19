@@ -8,11 +8,11 @@ HPC clusters with EESSI 2026.06 and stackhands
 On HPC clusters that mount CernVM-FS EESSI 2026.06, ``rgsafemath`` ships a
 self-contained `stackhands <https://supersurf.rgoswami.me/stackhands/>`_
 Snakemake workflow (``workflow/Snakefile``) that builds and verifies every
-artifact without conda-forge toolchains on compute nodes. Every build targets
-the compute node's exact EESSI microarchitecture (``EESSI_SOFTWARE_SUBDIR``, such
-as ``x86_64/amd/zen5`` or ``x86_64/amd/zen4``) using EESSI 2026.06 ``GCC/15.2.0``,
-``Rust/1.95.0``, ``OpenMPI/5.0.10``, ``OpenBLAS/0.3.32``, ``hwloc/2.13.0``, and
-``RUSTFLAGS="-C target-cpu=native -C linker=gcc"``.
+artifact without conda-forge toolchains on compute nodes.
+Every build targets the compute node's exact EESSI microarchitecture
+(``EESSI_SOFTWARE_SUBDIR``, such as ``x86_64/amd/zen5`` or ``x86_64/amd/zen4``) using
+EESSI 2026.06 ``GCC/15.2.0``, ``Rust/1.95.0``, ``OpenMPI/5.0.10``, ``OpenBLAS/0.3.32``,
+``hwloc/2.13.0``, and ``RUSTFLAGS="-C target-cpu=native -C linker=gcc"``.
 
 1 Pinned stackhands tools
 -------------------------
@@ -67,13 +67,14 @@ so exit code 78 is never swallowed:
     export PKG_CONFIG_LIBDIR="${PKG_CONFIG_PATH:-}"
     export CMAKE_IGNORE_PREFIX_PATH="/usr;/usr/local"
 
-Meson passes ``--native-file config/eessi_no_host_cmake.ini`` so host
-``/usr/lib/cmake`` packages cannot leak into pure EESSI builds, and
-``eb-local check`` audits every built binary, shared library, and Python
-extension. The ``gpu_verify`` rule loads EESSI ``CUDA/13.3.0`` when host injections
-are installed, and falls back to the node's local CUDA toolkit (``CUDA_HOME``,
-``/usr/local/cuda``, or ``/opt/cuda``) paired with an isolated symlink-only
-NVIDIA driver shim so host ``/usr/lib`` never pollutes the EESSI dynamic loader.
+Meson passes
+``--native-file config/eessi_no_host_cmake.ini`` so host ``/usr/lib/cmake`` packages
+cannot leak into pure EESSI builds, and ``eb-local check`` audits every built
+binary, shared library, and Python extension.
+The
+``gpu_verify`` rule loads EESSI ``CUDA/13.3.0`` when host injections are installed, and falls back to the node's local CUDA toolkit (``CUDA_HOME``,
+``/usr/local/cuda``, or ``/opt/cuda``) paired with an isolated symlink-only NVIDIA driver shim so host ``/usr/lib``
+never pollutes the EESSI dynamic loader.
 
 3 Slurm profiles and targets
 ----------------------------

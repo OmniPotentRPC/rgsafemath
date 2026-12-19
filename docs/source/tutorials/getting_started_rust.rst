@@ -8,14 +8,14 @@ Add ``rgsafemath-core`` to your ``Cargo.toml``:
 .. code:: toml
 
     [dependencies]
-    rgsafemath-core = "0.7"
+    rgsafemath-core = "0.8"
 
 For ``no_std + alloc`` targets, disable default features:
 
 .. code:: toml
 
     [dependencies]
-    rgsafemath-core = { version = "0.7", default-features = false }
+    rgsafemath-core = { version = "0.8", default-features = false }
 
 Optional Cargo features:
 

@@ -11,9 +11,9 @@ repository-code: "https://github.com/OmniPotentRPC/rgsafemath"
 url: "https://rgsafemath.rgoswami.me"
 license: MIT
 # [[[cog import rgsafemath_version as v; cog.outl(f'version: "{v.VERSION}"')]]]
-version: "0.7.0"
+version: "0.8.0"
 # [[[end]]]
-date-released: "2026-12-18"
+date-released: "2026-12-19"
 keywords:
   - floating-point
   - error-free-transformations

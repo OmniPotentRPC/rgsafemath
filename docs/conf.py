@@ -68,7 +68,11 @@ exclude_patterns = [
     "doxygen-xml",
 ]
 
-# -- sphinxcontrib-bibtex (backed by OokCite `rgsafemath-docs` collection) ---
+# The interactive reading list complements the full manual bibliography.
+ookcite_collections = {"rgsafemath": "fJ2i8vKraLui"}
+ookcite_strict = True
+ookcite_timeout = 25.0
+
 bibtex_bibfiles = ["source/references.bib"]
 bibtex_default_style = "unsrt"
 

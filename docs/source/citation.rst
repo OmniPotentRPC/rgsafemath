@@ -8,6 +8,9 @@ Cite the software using the author metadata in ``CITATION.cff``: Rohit Goswami, 
 .. ookcite-cite::
    :cff: ../../CITATION.cff
    :heading: Cite rgsafemath
+   :collection: rgsafemath
+
+:doc:`Search the method papers <reference/bibliography>` and export your selection.
 
 :download:`Download the companion BibTeX bibliography </references.bib>`
 

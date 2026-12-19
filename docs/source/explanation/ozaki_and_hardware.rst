@@ -132,8 +132,8 @@ Reduction uses 39-bit Barrett ``(int64 * B_r) >> 39`` and ``__umul64hi``.
 ``[-0.5, 0.5)`` at weight ``2^-48``, after the top 16 integer bits are dropped.
 ``acc_lo`` is not part of that sign extension.
 There are zero FP64 ops, zero integer div/mod, and zero ``rint`` in the ``r``-loop.
-The default round-to-nearest pack (``C_lo`` null and RN) is exactly 5 FP64 ops and
-one ``double``.
+The default round-to-nearest pack (``C_lo`` null and RN) is exactly 5 FP64 ops,
+and one ``double``.
 Extreme scales, directed rounding, interval output, and the ``s = 24`` 106-bit
 ``dd64`` pair use the separate double-double ``ldexp`` packer.
 Quantization uses deterministic IEEE-754 bit extraction.

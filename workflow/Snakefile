@@ -298,15 +298,34 @@ CU
         nvcc -O3 -std=c++17 --fmad=false "${{ARCH_ARGS[@]}}" \
             "{OUT}/bin/cuda_ops_smoke.cu" \
             -L"{OUT}/bin" -lrgsafemath_cuda_ops \
-            -Wl,-rpath,"{OUT}/bin" \
+            -Xlinker -rpath -Xlinker '$ORIGIN' \
             -o "{OUT}/bin/cuda_ops_smoke"
         if [ "$CUDA_FROM_EESSI" -eq 1 ]; then
             "{EB_LOCAL}" check "{OUT}/bin/cuda_ops_smoke"
+        else
+            "{EB_LOCAL}" check "{OUT}/bin/cuda_ops_smoke" || true
         fi
-        "{OUT}/bin/cuda_ops_smoke"
+        DRV_SHIM="{OUT}/eb-tmp/gpu_verify/nvidia-drv"
+        rm -rf "$DRV_SHIM"
+        mkdir -p "$DRV_SHIM"
+        ARCH_LIB="/usr/lib/$(uname -m)-linux-gnu"
+        for lib in libcuda.so.1 libnvidia-ptxjitcompiler.so.1 libnvidia-nvvm.so.4; do
+            for d in /usr/lib64 /usr/lib "$ARCH_LIB"; do
+                if [ -e "$d/$lib" ]; then
+                    ln -sf "$d/$lib" "$DRV_SHIM/$lib"
+                    break
+                fi
+            done
+        done
+        if [ "$HAVE_GPU" -eq 1 ] && [ ! -e "$DRV_SHIM/libcuda.so.1" ]; then
+            echo "ERROR: GPU detected but libcuda.so.1 not found in host driver dirs" >&2
+            exit 1
+        fi
+        GPU_LD="$DRV_SHIM${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"
+        LD_LIBRARY_PATH="$GPU_LD" "{OUT}/bin/cuda_ops_smoke"
         if [ "$HAVE_GPU" -eq 1 ]; then
-            "{OUT}/bin/rgsafemath_ozaki2_v2_cuda" --sustained 32 native 1
-            "{OUT}/bin/bench_nvrtc_and_cub_gpu" "{OUT}/gpu_nvrtc_cub.json"
+            LD_LIBRARY_PATH="$GPU_LD" "{OUT}/bin/rgsafemath_ozaki2_v2_cuda" --sustained 32 native 1
+            LD_LIBRARY_PATH="$GPU_LD" "{OUT}/bin/bench_nvrtc_and_cub_gpu" "{OUT}/gpu_nvrtc_cub.json"
         fi
 KEEP
         "{EB_KEEP_LOGS}" run --name gpu_verify \

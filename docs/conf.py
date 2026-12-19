@@ -507,7 +507,22 @@ def _sync_llms_files(app, exception) -> None:
                 dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
 
 
+def _keep_content_ids(app, doctree, docname):
+    """Keep permalinks on tables and equations inside Shibuya scroll containers."""
+    from docutils import nodes
+
+    for box in doctree.findall(nodes.container):
+        if len(box) != 1 or not box["ids"]:
+            continue
+        if not {"table-wrapper", "math-wrapper"}.intersection(box["classes"]):
+            continue
+        child = box[0]
+        if isinstance(child, (nodes.table, nodes.math_block)):
+            box["ids"] = [key for key in box["ids"] if key not in child["ids"]]
+
+
 def setup(app) -> None:
+    app.connect("doctree-resolved", _keep_content_ids)
     app.connect("html-page-context", _inject_seo_context)
     app.connect("html-page-context", _edit_org_source, priority=900)
     app.connect("build-finished", _sync_llms_files)

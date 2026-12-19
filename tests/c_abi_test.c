@@ -361,6 +361,88 @@ int main(void) {
         CHECK(rgsafemath_dispatcher_set_policy(1, 0.25) == RGSAFEMATH_OK);
     }
 
+    {
+        const double eye2[4] = {1.0, 0.0, 0.0, 1.0};
+        const double diag_a[4] = {2.0, 0.0, 0.0, 3.0};
+        double x_cm[2] = {1.0, 1.0e-4};
+        double lambda = 1.0;
+        double residual[2] = {0.0, 0.0};
+        double rayleigh = 0.0;
+        double xax = 0.0;
+        double xbx = 0.0;
+        CHECK(rgsafemath_sym_gev_exact_residual_cm(
+                  diag_a, eye2, x_cm, &lambda, 2, 1, residual) == RGSAFEMATH_OK);
+        CHECK(rgsafemath_sym_gev_exact_rayleigh(
+                  diag_a, eye2, x_cm, 2, &rayleigh, &xax, &xbx) == RGSAFEMATH_OK);
+        CHECK(xbx > 0.0 && fabs(rayleigh - 2.0) < 1.0e-3);
+        CHECK(rgsafemath_sym_gev_exact_rayleigh(
+                  NULL, NULL, NULL, 2, &rayleigh, &xax, &xbx) == RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_sym_gev_exact_residual(
+                  NULL, NULL, NULL, NULL, 0, 0, NULL) == RGSAFEMATH_OK);
+        double big = ldexp(1.0, 53);
+        const double ones[9] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
+        const double eye3[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        const double cancel_x[3] = {big, 1.0, -big};
+        const double zero_lam[1] = {0.0};
+        double cancel_r[3] = {0.0, 0.0, 0.0};
+        CHECK(rgsafemath_sym_gev_exact_residual(
+                  ones, eye3, cancel_x, zero_lam, 3, 1, cancel_r) == RGSAFEMATH_OK);
+        CHECK(cancel_r[0] == 1.0 && cancel_r[1] == 1.0 && cancel_r[2] == 1.0);
+        double weyl = 0.0;
+        double kato = 0.0;
+        double rel = 1.0;
+        size_t iters = 0;
+        CHECK(rgsafemath_sym_gev_subset_refine_cm(
+                  diag_a, eye2, x_cm, &lambda, 2, 1, 8, 1.0e-12,
+                  &weyl, &kato, &rel, &iters) == RGSAFEMATH_OK);
+        CHECK(rel <= 1.0e-12);
+        CHECK(fabs(lambda - 2.0) < 1.0e-8);
+        const double indefinite_b[4] = {1.0, 2.0, 2.0, 1.0};
+        double bad_x[2] = {1.0, 0.0};
+        double bad_lam = 0.0;
+        CHECK(rgsafemath_sym_gev_subset_refine_cm(
+                  eye2, indefinite_b, bad_x, &bad_lam, 2, 1, 2, 1.0e-8,
+                  NULL, NULL, NULL, NULL) == RGSAFEMATH_ERR_PIVOT);
+        const double neg_b[4] = {1.0, 0.0, 0.0, -1.0};
+        CHECK(rgsafemath_sym_gev_subset_refine_cm(
+                  eye2, neg_b, bad_x, &bad_lam, 2, 1, 2, 1.0e-8,
+                  NULL, NULL, NULL, NULL) == RGSAFEMATH_ERR_RANGE);
+        const double block_a[4] = {2.0, 0.0, 0.0, 3.0};
+        const double block_s[1] = {1.0};
+        const double block_l[1] = {1.0};
+        const double block_d[1] = {1.0};
+        double block_x[2] = {1.0, 0.2};
+        double block_lam = 0.0;
+        double block_weyl = 0.0;
+        double block_kato = 0.0;
+        double block_rel = 1.0;
+        size_t block_iters = 0;
+        CHECK(rgsafemath_sym_gev_subset_refine_block2_cm(
+                  block_a, block_s, block_l, block_d, block_x, &block_lam, 1, 1, 8,
+                  1.0e-12, &block_weyl, &block_kato, &block_rel, &block_iters)
+              == RGSAFEMATH_OK);
+        CHECK(block_rel <= 1.0e-12);
+        CHECK(fabs(block_lam - 2.0) < 1.0e-8);
+        const double block_d0[1] = {0.0};
+        CHECK(rgsafemath_sym_gev_subset_refine_block2_cm(
+                  block_a, block_s, block_l, block_d0, block_x, &block_lam, 1, 1, 2,
+                  1.0e-8, NULL, NULL, NULL, NULL)
+              == RGSAFEMATH_ERR_RANGE);
+        CHECK(rgsafemath_sym_gev_subset_refine_block2_cm(
+                  NULL, NULL, NULL, NULL, NULL, NULL, 1, 1, 1, 0.0, NULL, NULL, NULL,
+                  NULL)
+              == RGSAFEMATH_ERR_INVALID_ARG);
+        const double spd_a[4] = {4.0, 1.0, 1.0, 3.0};
+        const double spd_b[2] = {1.0, 1.0};
+        double spd_x[2] = {0.0, 0.0};
+        double bwd = 1.0;
+        CHECK(rgsafemath_spd_solve_refine_cm(
+                  spd_a, spd_b, spd_x, 2, 1, 4, 1.0e-14, &bwd, &iters) == RGSAFEMATH_OK);
+        CHECK(fabs(spd_x[0] - 2.0 / 11.0) < 1.0e-10);
+        CHECK(fabs(spd_x[1] - 3.0 / 11.0) < 1.0e-10);
+        CHECK(bwd < 1.0e-12);
+    }
+
     printf("C11 ABI tests PASSED\n");
     return EXIT_SUCCESS;
 }

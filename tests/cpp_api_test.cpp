@@ -21,6 +21,18 @@
         }                                                                         \
     } while (0)
 
+template <typename Fn>
+static bool threw_gev(Fn fn, bool runtime) {
+    try {
+        fn();
+    } catch (const std::runtime_error &) {
+        return runtime;
+    } catch (const std::invalid_argument &) {
+        return !runtime;
+    }
+    return false;
+}
+
 int main() {
     CHECK(rgsafemath::verify_no_fp_contraction());
 
@@ -376,7 +388,7 @@ int main() {
         try {
             (void)rgsafemath::goal_cert_pcg_refine(
                 k_mat, noise, bad_l, b_mat, k_star, 1e-8, 1e-8, 4, 2, 2);
-        } catch (const std::invalid_argument &) {
+        } catch (const std::runtime_error &) {
             pivot_threw = true;
         }
         CHECK(pivot_threw);
@@ -416,6 +428,245 @@ int main() {
             const double rec = dr[i] * ruiz_orig[i * 3 + j] * dc[j];
             CHECK(std::fabs(rec - ruiz[i * 3 + j]) < 1e-12);
         }
+    }
+
+    {
+        const std::vector<double> eye2 = {1.0, 0.0, 0.0, 1.0};
+        const std::vector<double> eye3 = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+        const std::vector<double> lam0 = {0.0, 0.0};
+        const std::vector<double> x_row = {1.0, 3.0, 2.0, 4.0};
+        const auto r_row = rgsafemath::sym_gev_exact_residual(eye2, eye2, x_row, lam0, 2, 2);
+        CHECK(r_row == x_row);
+        const std::vector<double> x_cm = {1.0, 2.0, 3.0, 4.0};
+        const auto r_cm = rgsafemath::sym_gev_exact_residual_cm(
+            eye2.data(), eye2.data(), x_cm.data(), lam0.data(), 2, 2);
+        CHECK(r_cm.size() == 4);
+        CHECK(r_cm[0] == 1.0 && r_cm[1] == 2.0 && r_cm[2] == 3.0 && r_cm[3] == 4.0);
+
+        const double big = std::ldexp(1.0, 53);
+        const std::vector<double> ones9(9, 1.0);
+        const std::vector<double> x_can = {big, 1.0, -big};
+        const std::vector<double> lam_z = {0.0};
+        const auto r_can =
+            rgsafemath::sym_gev_exact_residual_cm(ones9, eye3, x_can, lam_z, 3, 1);
+        CHECK(r_can.size() == 3 && r_can[0] == 1.0 && r_can[1] == 1.0 && r_can[2] == 1.0);
+
+        const double a_bit = 0.0;
+        double b_bit = 0.0;
+        double x_bit = 0.0;
+        double lam_bit = 0.0;
+        const std::uint64_t b_bits = 0x4b99e4d61846d424ULL;
+        const std::uint64_t x_bits = 0x447b4862fb97d435ULL;
+        const std::uint64_t lam_bits = 0xba623a7781332876ULL;
+        std::memcpy(&b_bit, &b_bits, sizeof b_bit);
+        std::memcpy(&x_bit, &x_bits, sizeof x_bit);
+        std::memcpy(&lam_bit, &lam_bits, sizeof lam_bit);
+        const auto r_bit =
+            rgsafemath::sym_gev_exact_residual(&a_bit, &b_bit, &x_bit, &lam_bit, 1, 1);
+        std::uint64_t got_bits = 0;
+        std::memcpy(&got_bits, r_bit.data(), sizeof got_bits);
+        CHECK(got_bits == 0x4a9926c8b67d725dULL);
+
+        const std::vector<double> b_cancel = {big, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -big};
+        const std::vector<double> ones3 = {1.0, 1.0, 1.0};
+        const auto rq = rgsafemath::sym_gev_exact_rayleigh(eye3, b_cancel, ones3, 3);
+        CHECK(rq.xax == 3.0 && rq.xbx == 1.0 && rq.lambda == 3.0);
+        const auto rq_ptr =
+            rgsafemath::sym_gev_exact_rayleigh(eye3.data(), b_cancel.data(), ones3.data(), 3);
+        CHECK(rq_ptr.lambda == rq.lambda && rq_ptr.xax == rq.xax && rq_ptr.xbx == rq.xbx);
+
+        std::vector<double> q_axis = {3.0, 0.0, 0.0, 4.0};
+        const double axis_err = rgsafemath::sym_gev_b_orthonormalize_cm(eye2, q_axis, 2, 2);
+        CHECK(axis_err < 1e-12);
+        CHECK(std::fabs(q_axis[0] - 1.0) < 1e-12 && std::fabs(q_axis[3] - 1.0) < 1e-12);
+        std::vector<double> q_rot = {3.0, 4.0, -4.0, 3.0};
+        const double rot_err =
+            rgsafemath::sym_gev_b_orthonormalize_cm(eye2.data(), q_rot.data(), 2, 2);
+        CHECK(rot_err < 1e-12);
+        CHECK(std::fabs(q_rot[0] - 0.6) < 1e-12 && std::fabs(q_rot[1] - 0.8) < 1e-12);
+        CHECK(std::fabs(q_rot[2] + 0.8) < 1e-12 && std::fabs(q_rot[3] - 0.6) < 1e-12);
+
+        const std::vector<double> a22 = {2.0, 0.5, 0.5, 3.0};
+        std::vector<double> x22 = {1.0, 2.4};
+        std::vector<double> lam22 = {0.0};
+        const auto closed = rgsafemath::sym_gev_subset_refine_cm(a22, eye2, x22, lam22, 2, 1, 8, 1e-12);
+        const double lam_hi = (5.0 + std::sqrt(2.0)) / 2.0;
+        CHECK(std::fabs(lam22[0] - lam_hi) < 1e-10);
+        CHECK(closed.max_rel_residual <= 1e-12);
+        CHECK(closed.iters_used <= 8);
+        CHECK(closed.weyl_eig_bounds.size() == 1 && closed.kato_temple_bounds.size() == 1);
+        const double closed_err = std::fabs(lam22[0] - lam_hi);
+        CHECK(closed_err <= closed.weyl_eig_bounds[0] * (1.0 + 1e-8) + 1e-12);
+        CHECK(closed.kato_temple_bounds[0] <= closed.weyl_eig_bounds[0] * (1.0 + 1e-8) + 1e-12);
+
+        const std::vector<double> block_a = {2.0, 0.0, 0.0, 3.0};
+        const std::vector<double> block_s = {1.0};
+        const std::vector<double> block_l = {1.0};
+        const std::vector<double> block_d = {1.0};
+        std::vector<double> block_x = {1.0, 0.2};
+        std::vector<double> block_lam = {0.0};
+        const auto block = rgsafemath::sym_gev_subset_refine_block2_cm(
+            block_a, block_s, block_l, block_d, block_x, block_lam, 1, 1, 8, 1e-12);
+        CHECK(std::fabs(block_lam[0] - 2.0) < 1e-8);
+        CHECK(block.max_rel_residual <= 1e-12);
+        CHECK(block.weyl_eig_bounds.size() == 1 && block.kato_temple_bounds.size() == 1);
+        CHECK(std::fabs(block_lam[0] - 2.0) <= block.weyl_eig_bounds[0] * (1.0 + 1e-6) + 1e-12);
+
+        const double bdiag[4] = {
+            std::ldexp(1.0, 40), std::ldexp(1.0, 40), std::ldexp(1.0, -6), 1.0};
+        const double evals[4] = {
+            std::ldexp(1.0, 13), -std::ldexp(1.0, 11), std::ldexp(1.0, 12), std::ldexp(1.0, 7)};
+        std::vector<double> a_scaled(16, 0.0);
+        std::vector<double> b_scaled(16, 0.0);
+        for (std::size_t i = 0; i < 4; ++i) {
+            a_scaled[i * 4 + i] = evals[i] * bdiag[i];
+            b_scaled[i * 4 + i] = bdiag[i];
+        }
+        std::vector<double> x_scaled(4, 0.0);
+        x_scaled[0] = 1.0 / std::sqrt(bdiag[0]);
+        x_scaled[1] = 1.0e-5 / std::sqrt(bdiag[1]);
+        {
+            const auto nrm =
+                rgsafemath::sym_gev_exact_rayleigh(b_scaled, b_scaled, x_scaled, 4);
+            const double scale = 1.0 / std::sqrt(nrm.xbx);
+            for (double &value : x_scaled) {
+                value *= scale;
+            }
+        }
+        std::vector<double> lam_scaled = {1.0};
+        const auto scaled = rgsafemath::sym_gev_subset_refine_cm(
+            a_scaled.data(),
+            b_scaled.data(),
+            x_scaled.data(),
+            lam_scaled.data(),
+            4,
+            1,
+            8,
+            1e-12);
+        CHECK(std::fabs((lam_scaled[0] - evals[0]) / evals[0]) < 1e-12);
+        CHECK(scaled.max_rel_residual <= 1e-12);
+        CHECK(scaled.iters_used <= 8);
+
+        std::vector<double> x_pair(8, 0.0);
+        x_pair[0] = 1.0 / std::sqrt(bdiag[0]);
+        x_pair[1] = 1.0e-5 / std::sqrt(bdiag[1]);
+        x_pair[4] = -1.0e-5 / std::sqrt(bdiag[0]);
+        x_pair[5] = 1.0 / std::sqrt(bdiag[1]);
+        for (std::size_t col = 0; col < 2; ++col) {
+            std::vector<double> column(4);
+            for (std::size_t row = 0; row < 4; ++row) {
+                column[row] = x_pair[col * 4 + row];
+            }
+            const auto nrm = rgsafemath::sym_gev_exact_rayleigh(b_scaled, b_scaled, column, 4);
+            const double scale = 1.0 / std::sqrt(nrm.xbx);
+            for (std::size_t row = 0; row < 4; ++row) {
+                x_pair[col * 4 + row] = column[row] * scale;
+            }
+        }
+        std::vector<double> lams = {0.0, 0.0};
+        const auto pair =
+            rgsafemath::sym_gev_subset_refine_cm(a_scaled, b_scaled, x_pair, lams, 4, 2, 8, 1e-10);
+        CHECK(std::fabs((lams[0] - evals[0]) / std::fabs(evals[0])) < 1e-9);
+        CHECK(std::fabs((lams[1] - evals[1]) / std::fabs(evals[1])) < 1e-9);
+        CHECK(pair.weyl_eig_bounds.size() == 2 && pair.kato_temple_bounds.size() == 2);
+        for (std::size_t k = 0; k < 2; ++k) {
+            const double error = std::fabs(lams[k] - evals[k]);
+            CHECK(pair.kato_temple_bounds[k] <= pair.weyl_eig_bounds[k] * (1.0 + 1e-8) + 1e-15);
+            CHECK(error <= pair.weyl_eig_bounds[k] * (1.0 + 1e-6) + 1e-8);
+        }
+
+        const std::vector<double> a_og = {1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 5.0};
+        std::vector<double> x_og = {1.0, 1.0e-3, 0.0, -1.0e-3, 1.0, 0.0, 0.0, 0.0, 1.0};
+        std::vector<double> lam_og = {0.0, 0.0, 0.0};
+        const auto og =
+            rgsafemath::ogita_aishima_sygev_refine_cm(a_og, eye3, x_og, lam_og, 3, 8, 1e-10);
+        const double og_evals[3] = {1.0, 2.0, 5.0};
+        CHECK(og.max_rel_residual <= 1e-10);
+        CHECK(og.weyl_eig_bounds.size() == 3 && og.kato_temple_bounds.size() == 3);
+        for (std::size_t k = 0; k < 3; ++k) {
+            CHECK(std::fabs(lam_og[k] - og_evals[k]) < 1e-10);
+            CHECK(std::fabs(lam_og[k] - og_evals[k]) <= og.weyl_eig_bounds[k] + 1e-12);
+        }
+
+        const std::vector<double> a_spd = {4.0, 1.0, 1.0, 3.0};
+        const std::vector<double> rhs = {1.0, 1.0};
+        std::vector<double> x_spd(2, 0.0);
+        const auto spd = rgsafemath::spd_solve_refine_cm(a_spd, rhs, x_spd, 2, 1, 4, 1e-14);
+        CHECK(spd.iters_used <= 4);
+        CHECK(std::fabs(x_spd[0] - 2.0 / 11.0) < 1e-12);
+        CHECK(std::fabs(x_spd[1] - 3.0 / 11.0) < 1e-12);
+        CHECK(spd.max_backward_err < 1e-12);
+        const std::vector<double> rhs2 = {1.0, 1.0, 4.0, 1.0};
+        std::vector<double> x_spd2(4, 0.0);
+        const auto spd2 =
+            rgsafemath::spd_solve_refine_cm(a_spd.data(), rhs2.data(), x_spd2.data(), 2, 2, 4, 1e-14);
+        CHECK(std::fabs(x_spd2[0] - 2.0 / 11.0) < 1e-12);
+        CHECK(std::fabs(x_spd2[1] - 3.0 / 11.0) < 1e-12);
+        CHECK(std::fabs(x_spd2[2] - 1.0) < 1e-12);
+        CHECK(std::fabs(x_spd2[3]) < 1e-12);
+        CHECK(spd2.max_backward_err < 1e-12);
+        const std::vector<double> wide_a = {std::ldexp(1.0, 54), 0.0, 0.0, std::ldexp(1.0, -20)};
+        const std::vector<double> wide_b = {std::ldexp(1.0, 54), std::ldexp(1.0, -20)};
+        std::vector<double> wide_x(2, 0.0);
+        const auto wide = rgsafemath::spd_solve_refine_cm(
+            wide_a.data(), wide_b.data(), wide_x.data(), 2, 1, 3, 1e-14);
+        CHECK(std::fabs(wide_x[0] - 1.0) < 1e-12);
+        CHECK(std::fabs(wide_x[1] - 1.0) < 1e-12);
+        CHECK(wide.max_backward_err < 1e-12);
+
+        const std::vector<double> empty;
+        CHECK(rgsafemath::sym_gev_exact_residual(empty, empty, empty, empty, 0, 0).empty());
+
+        CHECK(threw_gev(
+            [&] {
+                const std::vector<double> bad = {1.0, 0.0};
+                (void)rgsafemath::sym_gev_exact_residual(eye2, bad, x_row, lam0, 2, 2);
+            },
+            false));
+        CHECK(threw_gev(
+            [&] {
+                const std::vector<double> nan_a = {std::numeric_limits<double>::quiet_NaN()};
+                const std::vector<double> one = {1.0};
+                (void)rgsafemath::sym_gev_exact_residual(nan_a, one, one, one, 1, 1);
+            },
+            false));
+        CHECK(threw_gev(
+            [&] {
+                const std::vector<double> neg = {-1.0};
+                const std::vector<double> one = {1.0};
+                (void)rgsafemath::sym_gev_exact_rayleigh(one, neg, one, 1);
+            },
+            false));
+        CHECK(threw_gev(
+            [&] {
+                std::vector<double> dependent = {1.0, 0.0, 2.0, 0.0};
+                (void)rgsafemath::sym_gev_b_orthonormalize_cm(eye2, dependent, 2, 2);
+            },
+            true));
+        CHECK(threw_gev(
+            [&] {
+                const std::vector<double> neg_b = {1.0, 0.0, 0.0, -1.0};
+                std::vector<double> xv = {1.0, 0.0};
+                std::vector<double> lv = {0.0};
+                (void)rgsafemath::sym_gev_subset_refine_cm(eye2, neg_b, xv, lv, 2, 1, 2, 1e-8);
+            },
+            false));
+        CHECK(threw_gev(
+            [&] {
+                const std::vector<double> indef = {1.0, 0.0, 0.0, -4.0};
+                const std::vector<double> bb = {1.0, 1.0};
+                std::vector<double> xx = {0.0, 0.0};
+                (void)rgsafemath::spd_solve_refine_cm(indef, bb, xx, 2, 1, 2, 1e-8);
+            },
+            false));
+        CHECK(threw_gev(
+            [&] {
+                const std::vector<double> neg_b = {1.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 1.0};
+                std::vector<double> xv = eye3;
+                std::vector<double> lv = {1.0, 1.0, 1.0};
+                (void)rgsafemath::ogita_aishima_sygev_refine_cm(a_og, neg_b, xv, lv, 3, 2, 1e-8);
+            },
+            false));
     }
 
     std::cout << "C++20 API tests PASSED\n";

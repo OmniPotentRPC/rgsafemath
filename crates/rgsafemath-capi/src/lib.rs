@@ -36,6 +36,8 @@ pub const RGSAFEMATH_ERR_SHAPE: i32 = 2;
 pub const RGSAFEMATH_ERR_RANGE: i32 = 3;
 /// Status code: coarse factor has a non-positive or non-finite diagonal pivot.
 pub const RGSAFEMATH_ERR_PIVOT: i32 = 4;
+/// Status code: bordered symmetric indefinite factor hit a zero pivot.
+pub const RGSAFEMATH_ERR_NOT_CONVERGED: i32 = 5;
 
 /// Parse one decimal `CARGO_PKG_VERSION_*` component at compile time.
 const fn parse_u32(s: &str) -> u32 {
@@ -150,10 +152,9 @@ pub extern "C" fn rgsafemath_sum2_init() -> RgsafemathSum2 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sum2_add(acc: *mut RgsafemathSum2, x: f64) {
-    if acc.is_null() {
+    if acc.is_null() || !acc.is_aligned() {
         return;
     }
-    // Safety: caller guarantees valid non-null mutable pointer.
     let state = unsafe { &mut *acc };
     let mut s = Sum2::from_parts(state.sum, state.comp);
     s.add(x);
@@ -163,7 +164,7 @@ pub unsafe extern "C" fn rgsafemath_sum2_add(acc: *mut RgsafemathSum2, x: f64) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sum2_add_prod(acc: *mut RgsafemathSum2, a: f64, b: f64) {
-    if acc.is_null() {
+    if acc.is_null() || !acc.is_aligned() {
         return;
     }
     let state = unsafe { &mut *acc };
@@ -175,7 +176,7 @@ pub unsafe extern "C" fn rgsafemath_sum2_add_prod(acc: *mut RgsafemathSum2, a: f
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sum2_merge(dst: *mut RgsafemathSum2, other: RgsafemathSum2) {
-    if dst.is_null() {
+    if dst.is_null() || !dst.is_aligned() {
         return;
     }
     let state = unsafe { &mut *dst };
@@ -195,8 +196,9 @@ pub unsafe extern "C" fn rgsafemath_sum2(values: *const f64, n: usize) -> f64 {
     if n == 0 || values.is_null() {
         return 0.0;
     }
-    // Safety: caller provides at least `n` valid `f64` elements.
-    let slice = unsafe { slice::from_raw_parts(values, n) };
+    let Ok(slice) = (unsafe { view_f64(values, n) }) else {
+        return f64::NAN;
+    };
     sum2(slice)
 }
 
@@ -205,7 +207,9 @@ pub unsafe extern "C" fn rgsafemath_sum2_seq(values: *const f64, n: usize) -> f6
     if n == 0 || values.is_null() {
         return 0.0;
     }
-    let slice = unsafe { slice::from_raw_parts(values, n) };
+    let Ok(slice) = (unsafe { view_f64(values, n) }) else {
+        return f64::NAN;
+    };
     sum2_seq(slice)
 }
 
@@ -214,7 +218,9 @@ pub unsafe extern "C" fn rgsafemath_sum_k(values: *const f64, n: usize, k: usize
     if n == 0 || values.is_null() {
         return 0.0;
     }
-    let slice = unsafe { slice::from_raw_parts(values, n) };
+    let Ok(slice) = (unsafe { view_f64(values, n) }) else {
+        return f64::NAN;
+    };
     sum_k(slice, k)
 }
 
@@ -223,8 +229,12 @@ pub unsafe extern "C" fn rgsafemath_dot2(x: *const f64, y: *const f64, n: usize)
     if n == 0 || x.is_null() || y.is_null() {
         return 0.0;
     }
-    let xs = unsafe { slice::from_raw_parts(x, n) };
-    let ys = unsafe { slice::from_raw_parts(y, n) };
+    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+        return f64::NAN;
+    };
     dot2(xs, ys)
 }
 
@@ -233,8 +243,12 @@ pub unsafe extern "C" fn rgsafemath_dot2_seq(x: *const f64, y: *const f64, n: us
     if n == 0 || x.is_null() || y.is_null() {
         return 0.0;
     }
-    let xs = unsafe { slice::from_raw_parts(x, n) };
-    let ys = unsafe { slice::from_raw_parts(y, n) };
+    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+        return f64::NAN;
+    };
     dot2_seq(xs, ys)
 }
 
@@ -243,8 +257,12 @@ pub unsafe extern "C" fn rgsafemath_dot2_dekker(x: *const f64, y: *const f64, n:
     if n == 0 || x.is_null() || y.is_null() {
         return 0.0;
     }
-    let xs = unsafe { slice::from_raw_parts(x, n) };
-    let ys = unsafe { slice::from_raw_parts(y, n) };
+    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+        return f64::NAN;
+    };
     dot2_dekker(xs, ys)
 }
 
@@ -253,8 +271,12 @@ pub unsafe extern "C" fn rgsafemath_dot_k(x: *const f64, y: *const f64, n: usize
     if n == 0 || x.is_null() || y.is_null() {
         return 0.0;
     }
-    let xs = unsafe { slice::from_raw_parts(x, n) };
-    let ys = unsafe { slice::from_raw_parts(y, n) };
+    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+        return f64::NAN;
+    };
     dot_k(xs, ys, k)
 }
 
@@ -269,18 +291,50 @@ pub unsafe extern "C" fn rgsafemath_gemv_dot2(
     if m == 0 {
         return RGSAFEMATH_OK;
     }
-    if out.is_null() || (k > 0 && (a.is_null() || x.is_null())) {
+    let elem = core::mem::size_of::<f64>();
+    let ak = if k == 0 {
+        0
+    } else {
+        match prod_len(m, k, elem) {
+            Ok(n) => n,
+            Err(rc) => return rc,
+        }
+    };
+    let xlen = if k == 0 {
+        0
+    } else {
+        match bytes_in_isize(k, elem) {
+            Ok(()) => k,
+            Err(rc) => return rc,
+        }
+    };
+    if let Err(rc) = bytes_in_isize(m, elem) {
+        return rc;
+    }
+    let a_span = match f64_span(a, ak) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let x_span = match f64_span(x, xlen) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let out_span = match f64_span_mut(out, m) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(a_span, out_span) || ranges_overlap(x_span, out_span) {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    let a_s = if k == 0 {
+    let a_s = if ak == 0 {
         &[]
     } else {
-        unsafe { slice::from_raw_parts(a, m * k) }
+        unsafe { slice::from_raw_parts(a, ak) }
     };
-    let x_s = if k == 0 {
+    let x_s = if xlen == 0 {
         &[]
     } else {
-        unsafe { slice::from_raw_parts(x, k) }
+        unsafe { slice::from_raw_parts(x, xlen) }
     };
     let out_s = unsafe { slice::from_raw_parts_mut(out, m) };
     gemv_dot2(a_s, m, k, x_s, out_s);
@@ -299,20 +353,10 @@ pub unsafe extern "C" fn rgsafemath_gemm_dot2(
     if m == 0 || n == 0 {
         return RGSAFEMATH_OK;
     }
-    if out.is_null() || (k > 0 && (a.is_null() || b.is_null())) {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    let a_s = if k == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(a, m * k) }
+    let (a_s, b_s, out_s) = match unsafe { load_mm_f64(a, b, out, m, k, n) } {
+        Ok(bufs) => bufs,
+        Err(rc) => return rc,
     };
-    let b_s = if k == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(b, k * n) }
-    };
-    let out_s = unsafe { slice::from_raw_parts_mut(out, m * n) };
     gemm_dot2(a_s, b_s, m, k, n, out_s);
     RGSAFEMATH_OK
 }
@@ -553,34 +597,246 @@ pub extern "C" fn rgsafemath_dispatcher_set_policy(policy: i32, beta: f64) -> i3
     RGSAFEMATH_OK
 }
 
+fn bytes_in_isize(len: usize, elem: usize) -> Result<(), i32> {
+    let bytes = len.checked_mul(elem).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+    if bytes > isize::MAX as usize {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    Ok(())
+}
+
+fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+fn elem_span<T>(ptr: *const T, len: usize) -> Result<(usize, usize), i32> {
+    if len == 0 {
+        return Ok((0, 0));
+    }
+    bytes_in_isize(len, core::mem::size_of::<T>())?;
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    let start = ptr as usize;
+    let bytes = len * core::mem::size_of::<T>();
+    let end = start.checked_add(bytes).ok_or(RGSAFEMATH_ERR_INVALID_ARG)?;
+    Ok((start, end))
+}
+
+fn f64_span(ptr: *const f64, len: usize) -> Result<(usize, usize), i32> {
+    elem_span(ptr, len)
+}
+
+fn f64_span_mut(ptr: *mut f64, len: usize) -> Result<(usize, usize), i32> {
+    f64_span(ptr.cast_const(), len)
+}
+
+fn object_span<T>(ptr: *const T) -> Option<(usize, usize)> {
+    let start = ptr as usize;
+    start
+        .checked_add(core::mem::size_of::<T>())
+        .map(|end| (start, end))
+}
+
+fn addr_in_span(addr: usize, span: (usize, usize)) -> bool {
+    span.0 <= addr && addr < span.1
+}
+
+fn distinct_f64_spans(ptrs: [*mut f64; 5], len: usize) -> Result<[(usize, usize); 5], i32> {
+    let mut spans = [(0usize, 0usize); 5];
+    for (i, ptr) in ptrs.into_iter().enumerate() {
+        let span = f64_span_mut(ptr, len)?;
+        for prev in &spans[..i] {
+            if ranges_overlap(*prev, span) {
+                return Err(RGSAFEMATH_ERR_INVALID_ARG);
+            }
+        }
+        spans[i] = span;
+    }
+    Ok(spans)
+}
+
+fn optional_f64_avoids(ptr: *mut f64, len: usize, blocked: &[(usize, usize)]) -> Result<(), i32> {
+    if ptr.is_null() || len == 0 {
+        return Ok(());
+    }
+    let span = f64_span_mut(ptr, len)?;
+    if blocked.iter().any(|other| ranges_overlap(*other, span)) {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    Ok(())
+}
+
+fn prod_len(a: usize, b: usize, elem: usize) -> Result<usize, i32> {
+    let n = a.checked_mul(b).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+    bytes_in_isize(n, elem)?;
+    Ok(n)
+}
+
+unsafe fn map_f64_slice(
+    xs: *const f64,
+    out: *mut f64,
+    n: usize,
+    kernel: fn(&[f64], &mut [f64]),
+) -> i32 {
+    if n == 0 {
+        return RGSAFEMATH_OK;
+    }
+    let in_span = match f64_span(xs, n) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let out_span = match f64_span_mut(out, n) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(in_span, out_span) {
+        let tmp = unsafe { slice::from_raw_parts(xs, n) }.to_vec();
+        let dst = match unsafe { view_f64_mut(out, n) } {
+            Ok(buf) => buf,
+            Err(rc) => return rc,
+        };
+        kernel(&tmp, dst);
+    } else {
+        let src = unsafe { slice::from_raw_parts(xs, n) };
+        let dst = match unsafe { view_f64_mut(out, n) } {
+            Ok(buf) => buf,
+            Err(rc) => return rc,
+        };
+        kernel(src, dst);
+    }
+    RGSAFEMATH_OK
+}
+
+unsafe fn view_u16<'a>(ptr: *const u16, len: usize) -> Result<&'a [u16], i32> {
+    let _ = elem_span(ptr, len)?;
+    if len == 0 {
+        Ok(&[])
+    } else {
+        Ok(unsafe { slice::from_raw_parts(ptr, len) })
+    }
+}
+
+type MmSlicesF64<'a> = (&'a [f64], &'a [f64], &'a mut [f64]);
+type MmSlicesU16<'a> = (&'a [u16], &'a [u16], &'a mut [f64]);
+
+unsafe fn load_mm_f64<'a>(
+    a: *const f64,
+    b: *const f64,
+    out: *mut f64,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<MmSlicesF64<'a>, i32> {
+    let elem = core::mem::size_of::<f64>();
+    let ak = if k == 0 { 0 } else { prod_len(m, k, elem)? };
+    let bk = if k == 0 { 0 } else { prod_len(k, n, elem)? };
+    let mn = prod_len(m, n, elem)?;
+    let a_span = f64_span(a, ak)?;
+    let b_span = f64_span(b, bk)?;
+    let out_span = f64_span_mut(out, mn)?;
+    if ranges_overlap(a_span, out_span) || ranges_overlap(b_span, out_span) {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    let a_s = if ak == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(a, ak) }
+    };
+    let b_s = if bk == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(b, bk) }
+    };
+    let out_s = unsafe { slice::from_raw_parts_mut(out, mn) };
+    Ok((a_s, b_s, out_s))
+}
+
+unsafe fn load_mm_u16<'a>(
+    a: *const u16,
+    b: *const u16,
+    out: *mut f64,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<MmSlicesU16<'a>, i32> {
+    let ak = if k == 0 { 0 } else { prod_len(m, k, 2)? };
+    let bk = if k == 0 { 0 } else { prod_len(k, n, 2)? };
+    let mn = prod_len(m, n, core::mem::size_of::<f64>())?;
+    let a_span = elem_span(a, ak)?;
+    let b_span = elem_span(b, bk)?;
+    let out_span = f64_span_mut(out, mn)?;
+    if ranges_overlap(a_span, out_span) || ranges_overlap(b_span, out_span) {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    let a_s = if ak == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(a, ak) }
+    };
+    let b_s = if bk == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(b, bk) }
+    };
+    let out_s = unsafe { slice::from_raw_parts_mut(out, mn) };
+    Ok((a_s, b_s, out_s))
+}
+
+fn csr_rows_ok(indptr: &[usize], indices: &[usize], n_cols: usize, nnz: usize) -> bool {
+    if indptr.len() < 2 {
+        return false;
+    }
+    let m = indptr.len() - 1;
+    if indptr[0] != 0 || indptr[m] != nnz {
+        return false;
+    }
+    for row in 0..m {
+        let start = indptr[row];
+        let end = indptr[row + 1];
+        if end < start || end > nnz {
+            return false;
+        }
+        for &col in &indices[start..end] {
+            if col >= n_cols {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// # Safety
 /// When `len > 0`, `ptr` must address `len` readable values for `'a`.
 unsafe fn view_f64<'a>(ptr: *const f64, len: usize) -> Result<&'a [f64], i32> {
+    let _ = f64_span(ptr, len)?;
     if len == 0 {
-        return Ok(&[]);
+        Ok(&[])
+    } else {
+        Ok(unsafe { slice::from_raw_parts(ptr, len) })
     }
-    let bytes = len
-        .checked_mul(core::mem::size_of::<f64>())
-        .ok_or(RGSAFEMATH_ERR_SHAPE)?;
-    if ptr.is_null() || !ptr.is_aligned() || bytes > isize::MAX as usize {
-        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+}
+
+/// # Safety
+/// When `len > 0`, `ptr` must address `len` writable values for `'a`.
+unsafe fn view_f64_mut<'a>(ptr: *mut f64, len: usize) -> Result<&'a mut [f64], i32> {
+    let _ = f64_span_mut(ptr, len)?;
+    if len == 0 {
+        Ok(&mut [])
+    } else {
+        Ok(unsafe { slice::from_raw_parts_mut(ptr, len) })
     }
-    Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
 /// # Safety
 /// When `len > 0`, `ptr` must address `len` readable values for `'a`.
 unsafe fn view_i64<'a>(ptr: *const i64, len: usize) -> Result<&'a [i64], i32> {
+    let _ = elem_span(ptr, len)?;
     if len == 0 {
-        return Ok(&[]);
+        Ok(&[])
+    } else {
+        Ok(unsafe { slice::from_raw_parts(ptr, len) })
     }
-    let bytes = len
-        .checked_mul(core::mem::size_of::<i64>())
-        .ok_or(RGSAFEMATH_ERR_SHAPE)?;
-    if ptr.is_null() || !ptr.is_aligned() || bytes > isize::MAX as usize {
-        return Err(RGSAFEMATH_ERR_INVALID_ARG);
-    }
-    Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
 fn center_mode_from_u32(mode: u32) -> Result<CenterMode, i32> {
@@ -619,14 +875,37 @@ fn dense_status(err: rgsafemath_core::DenseResidualError) -> i32 {
     }
 }
 
+fn gev_status(err: rgsafemath_core::ExactGevError) -> i32 {
+    match err {
+        rgsafemath_core::ExactGevError::Shape => RGSAFEMATH_ERR_SHAPE,
+        rgsafemath_core::ExactGevError::NonFinite => RGSAFEMATH_ERR_INVALID_ARG,
+        rgsafemath_core::ExactGevError::NonPositiveOverlap => RGSAFEMATH_ERR_RANGE,
+        rgsafemath_core::ExactGevError::PivotBreakdown(_) => RGSAFEMATH_ERR_PIVOT,
+        rgsafemath_core::ExactGevError::NotConverged => RGSAFEMATH_ERR_NOT_CONVERGED,
+    }
+}
+
+/// # Safety
+/// When `src` is nonempty and `ptr` is non-null, `ptr` must address `src.len()` writable values.
+unsafe fn store_optional_f64(ptr: *mut f64, src: &[f64]) -> i32 {
+    if ptr.is_null() || src.is_empty() {
+        return RGSAFEMATH_OK;
+    }
+    if let Err(rc) = f64_span_mut(ptr, src.len()) {
+        return rc;
+    }
+    unsafe { slice::from_raw_parts_mut(ptr, src.len()) }.copy_from_slice(src);
+    RGSAFEMATH_OK
+}
+
 /// # Safety
 /// `dst` must address `src.len()` writable `f64` values when `src` is nonempty.
 unsafe fn store_f64(dst: *mut f64, src: &[f64]) -> i32 {
     if src.is_empty() {
         return RGSAFEMATH_OK;
     }
-    if dst.is_null() || !dst.is_aligned() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
+    if let Err(rc) = f64_span_mut(dst, src.len()) {
+        return rc;
     }
     unsafe { slice::from_raw_parts_mut(dst, src.len()) }.copy_from_slice(src);
     RGSAFEMATH_OK
@@ -647,7 +926,7 @@ pub unsafe extern "C" fn rgsafemath_centered_crt_gemm_i64(
     out_lo: *mut u64,
     out_moduli: *mut usize,
 ) -> i32 {
-    if out_moduli.is_null() {
+    if out_moduli.is_null() || !out_moduli.is_aligned() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let mode = match center_mode_from_u32(mode) {
@@ -658,9 +937,19 @@ pub unsafe extern "C" fn rgsafemath_centered_crt_gemm_i64(
     else {
         return RGSAFEMATH_ERR_SHAPE;
     };
-    if ol > 0
-        && (out_hi.is_null() || out_lo.is_null() || !out_hi.is_aligned() || !out_lo.is_aligned())
-    {
+    let hi_span = match elem_span(out_hi.cast_const(), ol) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let lo_span = match elem_span(out_lo.cast_const(), ol) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(hi_span, lo_span) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let mod_at = out_moduli as usize;
+    if addr_in_span(mod_at, hi_span) || addr_in_span(mod_at, lo_span) {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let a_s = match unsafe { view_i64(a, al) } {
@@ -713,8 +1002,22 @@ pub unsafe extern "C" fn rgsafemath_output_lattice_pack_residues(
     out_lattice_exp: *mut i32,
     out_covered: *mut i32,
 ) -> i32 {
-    if out_nmod.is_null() {
+    if out_nmod.is_null() || !out_nmod.is_aligned() {
         return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if !out_lattice_exp.is_null() && !out_lattice_exp.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if !out_covered.is_null() && !out_covered.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    // The core builds m*n with up to 47 byte channels and one u32 scratch.
+    // 64 leaves headroom over that basis. Reject the shape before any read.
+    let Some(mn_shape) = m.checked_mul(n) else {
+        return RGSAFEMATH_ERR_SHAPE;
+    };
+    if mn_shape > (isize::MAX as usize) / 64 {
+        return RGSAFEMATH_ERR_SHAPE;
     }
     let (Some(al), Some(bl)) = (m.checked_mul(k), k.checked_mul(n)) else {
         return RGSAFEMATH_ERR_SHAPE;
@@ -732,6 +1035,40 @@ pub unsafe extern "C" fn rgsafemath_output_lattice_pack_residues(
         Err(err) => return dense_status(err),
     };
     let nmod = packed.moduli.len();
+    if !out_moduli.is_null() && nmod > 0 && !out_moduli.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if !out_moduli.is_null() && nmod > 0 {
+        if let Err(rc) = bytes_in_isize(nmod, core::mem::size_of::<u16>()) {
+            return rc;
+        }
+        let bytes = nmod * core::mem::size_of::<u16>();
+        if (out_moduli as usize).checked_add(bytes).is_none() {
+            return RGSAFEMATH_ERR_INVALID_ARG;
+        }
+    }
+    let need = if packed.covered {
+        let Some(mn) = m.checked_mul(n) else {
+            return RGSAFEMATH_ERR_SHAPE;
+        };
+        let Some(need) = nmod.checked_mul(mn) else {
+            return RGSAFEMATH_ERR_SHAPE;
+        };
+        if need != packed.packed.len() {
+            return RGSAFEMATH_ERR_SHAPE;
+        }
+        if !out_packed.is_null() && need > 0 {
+            if let Err(rc) = bytes_in_isize(need, 1) {
+                return rc;
+            }
+            if (out_packed as usize).checked_add(need).is_none() {
+                return RGSAFEMATH_ERR_INVALID_ARG;
+            }
+        }
+        Some(need)
+    } else {
+        None
+    };
     unsafe { *out_nmod = nmod };
     if !out_lattice_exp.is_null() {
         unsafe { *out_lattice_exp = packed.plan.lattice_exp };
@@ -739,26 +1076,14 @@ pub unsafe extern "C" fn rgsafemath_output_lattice_pack_residues(
     if !out_covered.is_null() {
         unsafe { *out_covered = i32::from(packed.covered) };
     }
-    if !packed.covered {
+    let Some(need) = need else {
         return RGSAFEMATH_OK;
-    }
-    let Some(mn) = m.checked_mul(n) else {
-        return RGSAFEMATH_ERR_SHAPE;
     };
-    let Some(need) = nmod.checked_mul(mn) else {
-        return RGSAFEMATH_ERR_SHAPE;
-    };
-    if need != packed.packed.len() {
-        return RGSAFEMATH_ERR_SHAPE;
-    }
     if !out_packed.is_null() && packed_cap < need {
         return RGSAFEMATH_ERR_SHAPE;
     }
     if !out_moduli.is_null() && moduli_cap < nmod {
         return RGSAFEMATH_ERR_SHAPE;
-    }
-    if !out_moduli.is_null() && nmod > 0 && !out_moduli.is_aligned() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
     }
     if !out_packed.is_null() && need > 0 {
         unsafe { slice::from_raw_parts_mut(out_packed, need) }.copy_from_slice(&packed.packed);
@@ -781,9 +1106,26 @@ pub unsafe extern "C" fn rgsafemath_output_lattice_mod_add_inplace(
     if n == 0 || acc.is_null() || rhs.is_null() {
         return;
     }
-    let acc = unsafe { slice::from_raw_parts_mut(acc, n) };
-    let rhs = unsafe { slice::from_raw_parts(rhs, n) };
-    output_lattice_mod_add_inplace(acc, rhs, modulus);
+    if bytes_in_isize(n, 1).is_err() {
+        return;
+    }
+    let acc_span = match elem_span(acc.cast_const(), n) {
+        Ok(span) => span,
+        Err(_) => return,
+    };
+    let rhs_span = match elem_span(rhs, n) {
+        Ok(span) => span,
+        Err(_) => return,
+    };
+    if ranges_overlap(acc_span, rhs_span) {
+        let tmp = unsafe { slice::from_raw_parts(rhs, n) }.to_vec();
+        let dst = unsafe { slice::from_raw_parts_mut(acc, n) };
+        output_lattice_mod_add_inplace(dst, &tmp, modulus);
+    } else {
+        let dst = unsafe { slice::from_raw_parts_mut(acc, n) };
+        let src = unsafe { slice::from_raw_parts(rhs, n) };
+        output_lattice_mod_add_inplace(dst, src, modulus);
+    }
 }
 
 /// One nearest-even rounding of channel-major packed residues.
@@ -803,11 +1145,35 @@ pub unsafe extern "C" fn rgsafemath_output_lattice_finalize_from_residues(
     let Some(packed_len) = nmod.checked_mul(mn) else {
         return RGSAFEMATH_ERR_SHAPE;
     };
+    if let Err(rc) = bytes_in_isize(mn, core::mem::size_of::<f64>()) {
+        return rc;
+    }
+    if let Err(rc) = bytes_in_isize(nmod, core::mem::size_of::<u16>()) {
+        return rc;
+    }
+    if let Err(rc) = bytes_in_isize(packed_len, 1) {
+        return rc;
+    }
     if mn > 0 && (out.is_null() || !out.is_aligned()) {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     if nmod > 0 && (moduli.is_null() || !moduli.is_aligned() || packed.is_null()) {
         return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if nmod > 0 {
+        let moduli_bytes = nmod * core::mem::size_of::<u16>();
+        if (moduli as usize).checked_add(moduli_bytes).is_none() {
+            return RGSAFEMATH_ERR_INVALID_ARG;
+        }
+    }
+    if packed_len > 0 && (packed as usize).checked_add(packed_len).is_none() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if mn > 0 {
+        let out_bytes = mn * core::mem::size_of::<f64>();
+        if (out as usize).checked_add(out_bytes).is_none() {
+            return RGSAFEMATH_ERR_INVALID_ARG;
+        }
     }
     let moduli_s: &[u16] = if nmod == 0 {
         &[]
@@ -857,14 +1223,28 @@ pub unsafe extern "C" fn rgsafemath_goal_cert_gp_posterior(
     let (Some(nn), Some(nm)) = (n.checked_mul(n), n.checked_mul(m_rhs)) else {
         return RGSAFEMATH_ERR_SHAPE;
     };
-    for ptr in [
-        out_mean_center,
-        out_mean_half_width,
-        out_var_lo,
-        out_var_hi,
-        out_var_width,
-    ] {
-        if ptr.is_null() || !ptr.is_aligned() {
+    let spans = match distinct_f64_spans(
+        [
+            out_mean_center,
+            out_mean_half_width,
+            out_var_lo,
+            out_var_hi,
+            out_var_width,
+        ],
+        q,
+    ) {
+        Ok(spans) => spans,
+        Err(rc) => return rc,
+    };
+    if !out_unfinished_mask.is_null() {
+        if let Err(rc) = bytes_in_isize(q, 1) {
+            return rc;
+        }
+        let start = out_unfinished_mask as usize;
+        let Some(end) = start.checked_add(q) else {
+            return RGSAFEMATH_ERR_INVALID_ARG;
+        };
+        if spans.iter().any(|span| ranges_overlap(*span, (start, end))) {
             return RGSAFEMATH_ERR_INVALID_ARG;
         }
     }
@@ -945,23 +1325,53 @@ pub unsafe extern "C" fn rgsafemath_goal_cert_pcg_refine(
     out_column_updates: *mut usize,
     out_converged: *mut i32,
 ) -> i32 {
-    if out_rounds_used.is_null() || out_column_updates.is_null() || out_converged.is_null() {
+    if out_rounds_used.is_null()
+        || out_column_updates.is_null()
+        || out_converged.is_null()
+        || !out_rounds_used.is_aligned()
+        || !out_column_updates.is_aligned()
+        || !out_converged.is_aligned()
+    {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     if n == 0 || m_rhs < 2 {
         return RGSAFEMATH_ERR_SHAPE;
     }
     let q = m_rhs - 1;
-    for ptr in [
-        out_mean_center,
-        out_mean_half_width,
-        out_var_lo,
-        out_var_hi,
-        out_var_width,
-    ] {
-        if ptr.is_null() || !ptr.is_aligned() {
-            return RGSAFEMATH_ERR_INVALID_ARG;
-        }
+    let spans = match distinct_f64_spans(
+        [
+            out_mean_center,
+            out_mean_half_width,
+            out_var_lo,
+            out_var_hi,
+            out_var_width,
+        ],
+        q,
+    ) {
+        Ok(spans) => spans,
+        Err(rc) => return rc,
+    };
+    let Some(rounds_span) = object_span(out_rounds_used) else {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    };
+    let Some(updates_span) = object_span(out_column_updates) else {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    };
+    let Some(conv_span) = object_span(out_converged) else {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    };
+    if ranges_overlap(rounds_span, updates_span)
+        || ranges_overlap(rounds_span, conv_span)
+        || ranges_overlap(updates_span, conv_span)
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if spans.iter().any(|span| {
+        ranges_overlap(*span, rounds_span)
+            || ranges_overlap(*span, updates_span)
+            || ranges_overlap(*span, conv_span)
+    }) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let (Some(nn), Some(nm)) = (n.checked_mul(n), n.checked_mul(m_rhs)) else {
         return RGSAFEMATH_ERR_SHAPE;
@@ -1020,6 +1430,7 @@ pub unsafe extern "C" fn rgsafemath_goal_cert_pcg_refine(
     RGSAFEMATH_OK
 }
 
+#[allow(clippy::cognitive_complexity)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_csr_dot2_residual(
     indptr: *const usize,
@@ -1045,7 +1456,65 @@ pub unsafe extern "C" fn rgsafemath_csr_dot2_residual(
     {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    let indptr_s = unsafe { slice::from_raw_parts(indptr, m + 1) };
+    let elem = core::mem::size_of::<f64>();
+    let ip_len = match m.checked_add(1) {
+        Some(n) => n,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    let x_len = match prod_len(n_cols, rhs_cols, elem) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    let row_len = match prod_len(m, rhs_cols, elem) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    if let Err(rc) = bytes_in_isize(nnz, elem) {
+        return rc;
+    }
+    if let Err(rc) = bytes_in_isize(nnz, core::mem::size_of::<usize>()) {
+        return rc;
+    }
+    let ip_span = match elem_span(indptr, ip_len) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let idx_span = match elem_span(indices, nnz) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let data_span = match f64_span(data, nnz) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let x_span = match f64_span(x, x_len) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let b_span = match f64_span(b, row_len) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let r_span = match f64_span_mut(out_r, row_len) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let abs_span = if out_abs.is_null() {
+        None
+    } else {
+        match f64_span_mut(out_abs, row_len) {
+            Ok(span) => Some(span),
+            Err(rc) => return rc,
+        }
+    };
+    let inputs = [ip_span, idx_span, data_span, x_span, b_span];
+    if inputs.iter().any(|span| ranges_overlap(*span, r_span))
+        || abs_span.is_some_and(|span| ranges_overlap(span, r_span))
+        || abs_span.is_some_and(|span| inputs.iter().any(|src| ranges_overlap(*src, span)))
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let indptr_s = unsafe { slice::from_raw_parts(indptr, ip_len) };
     let indices_s = if nnz == 0 {
         &[]
     } else {
@@ -1056,13 +1525,20 @@ pub unsafe extern "C" fn rgsafemath_csr_dot2_residual(
     } else {
         unsafe { slice::from_raw_parts(data, nnz) }
     };
-    let x_s = unsafe { slice::from_raw_parts(x, n_cols * rhs_cols) };
-    let b_s = unsafe { slice::from_raw_parts(b, m * rhs_cols) };
-    let out_r_s = unsafe { slice::from_raw_parts_mut(out_r, m * rhs_cols) };
+    if !csr_rows_ok(indptr_s, indices_s, n_cols, nnz) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let x_s = if x_len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(x, x_len) }
+    };
+    let b_s = unsafe { slice::from_raw_parts(b, row_len) };
+    let out_r_s = unsafe { slice::from_raw_parts_mut(out_r, row_len) };
     let out_abs_opt = if out_abs.is_null() {
         None
     } else {
-        Some(unsafe { slice::from_raw_parts_mut(out_abs, m * rhs_cols) })
+        Some(unsafe { slice::from_raw_parts_mut(out_abs, row_len) })
     };
     csr_dot2_residual(
         indptr_s,
@@ -1086,18 +1562,22 @@ pub unsafe extern "C" fn rgsafemath_ozaki2_dot(
     out_val: *mut f64,
     out_bound: *mut f64,
 ) -> i32 {
-    if out_val.is_null() || (n > 0 && (x.is_null() || y.is_null())) {
+    if out_val.is_null() || !out_val.is_aligned() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    let xs = if n == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(x, n) }
+    if !out_bound.is_null() && !out_bound.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if !out_bound.is_null() && core::ptr::eq(out_val, out_bound) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let xs = match unsafe { view_f64(x, n) } {
+        Ok(buf) => buf,
+        Err(rc) => return rc,
     };
-    let ys = if n == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(y, n) }
+    let ys = match unsafe { view_f64(y, n) } {
+        Ok(buf) => buf,
+        Err(rc) => return rc,
     };
     let mode = if out_bound.is_null() {
         OzakiMode::Accurate
@@ -1127,31 +1607,68 @@ pub unsafe extern "C" fn rgsafemath_ozaki2_gemm(
     if m == 0 || n == 0 {
         return RGSAFEMATH_OK;
     }
-    if out_val.is_null() || (k > 0 && (a.is_null() || b.is_null())) {
+    let elem = core::mem::size_of::<f64>();
+    let mn = match prod_len(m, n, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let ak = if k == 0 {
+        0
+    } else {
+        match prod_len(m, k, elem) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        }
+    };
+    let bk = if k == 0 {
+        0
+    } else {
+        match prod_len(k, n, elem) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        }
+    };
+    let (a_s, b_s, out_val_s) = match unsafe { load_mm_f64(a, b, out_val, m, k, n) } {
+        Ok(bufs) => bufs,
+        Err(rc) => return rc,
+    };
+    if out_bound.is_null() {
+        let _ = ozaki2_gemm_into(a_s, b_s, m, k, n, OzakiMode::Accurate, out_val_s, None);
+        return RGSAFEMATH_OK;
+    }
+    let bound_span = match f64_span_mut(out_bound, mn) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let val_span = match f64_span(out_val, mn) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let a_span = match f64_span(a, ak) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let b_span = match f64_span(b, bk) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(bound_span, val_span)
+        || ranges_overlap(bound_span, a_span)
+        || ranges_overlap(bound_span, b_span)
+    {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    let a_s = if k == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(a, m * k) }
-    };
-    let b_s = if k == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(b, k * n) }
-    };
-    let mode = if out_bound.is_null() {
-        OzakiMode::Accurate
-    } else {
-        OzakiMode::Certified
-    };
-    let out_val_s = unsafe { slice::from_raw_parts_mut(out_val, m * n) };
-    let out_bound_opt = if out_bound.is_null() {
-        None
-    } else {
-        Some(unsafe { slice::from_raw_parts_mut(out_bound, m * n) })
-    };
-    let _ = ozaki2_gemm_into(a_s, b_s, m, k, n, mode, out_val_s, out_bound_opt);
+    let bound_s = unsafe { slice::from_raw_parts_mut(out_bound, mn) };
+    let _ = ozaki2_gemm_into(
+        a_s,
+        b_s,
+        m,
+        k,
+        n,
+        OzakiMode::Certified,
+        out_val_s,
+        Some(bound_s),
+    );
     RGSAFEMATH_OK
 }
 
@@ -1166,18 +1683,47 @@ pub unsafe extern "C" fn rgsafemath_gram_upper_u64(
     if cols == 0 {
         return RGSAFEMATH_OK;
     }
-    if out_gram.is_null() || out_mean.is_null() || (n_rows > 0 && rows.is_null()) {
+    let rows_n = if n_rows == 0 {
+        0
+    } else {
+        match prod_len(n_rows, cols, core::mem::size_of::<u16>()) {
+            Ok(n) => n,
+            Err(rc) => return rc,
+        }
+    };
+    let gram_n = match prod_len(cols, cols, core::mem::size_of::<u64>()) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    if let Err(rc) = bytes_in_isize(cols, core::mem::size_of::<u64>()) {
+        return rc;
+    }
+    if let Err(rc) = elem_span(rows, rows_n) {
+        return rc;
+    }
+    let gram_span = match elem_span(out_gram.cast_const(), gram_n) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let mean_span = match elem_span(out_mean.cast_const(), cols) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(gram_span, mean_span) {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    let r_s = if n_rows == 0 {
+    let r_s = if rows_n == 0 {
         &[]
     } else {
-        unsafe { slice::from_raw_parts(rows, n_rows * cols) }
+        unsafe { slice::from_raw_parts(rows, rows_n) }
     };
-    let (g, m) = gram_upper_u64(r_s, cols);
+    let (g, mean) = gram_upper_u64(r_s, cols);
+    if g.len() != gram_n || mean.len() != cols {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
     unsafe {
-        slice::from_raw_parts_mut(out_gram, cols * cols).copy_from_slice(&g);
-        slice::from_raw_parts_mut(out_mean, cols).copy_from_slice(&m);
+        slice::from_raw_parts_mut(out_gram, gram_n).copy_from_slice(&g);
+        slice::from_raw_parts_mut(out_mean, cols).copy_from_slice(&mean);
     }
     RGSAFEMATH_OK
 }
@@ -1193,18 +1739,47 @@ pub unsafe extern "C" fn rgsafemath_gram_upper_f64_simd(
     if cols == 0 {
         return RGSAFEMATH_OK;
     }
-    if out_gram.is_null() || out_mean.is_null() || (n_rows > 0 && rows.is_null()) {
+    let rows_n = if n_rows == 0 {
+        0
+    } else {
+        match prod_len(n_rows, cols, core::mem::size_of::<u16>()) {
+            Ok(n) => n,
+            Err(rc) => return rc,
+        }
+    };
+    let gram_n = match prod_len(cols, cols, core::mem::size_of::<f64>()) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    if let Err(rc) = bytes_in_isize(cols, core::mem::size_of::<f64>()) {
+        return rc;
+    }
+    if let Err(rc) = elem_span(rows, rows_n) {
+        return rc;
+    }
+    let gram_span = match elem_span(out_gram.cast_const(), gram_n) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let mean_span = match elem_span(out_mean.cast_const(), cols) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(gram_span, mean_span) {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    let r_s = if n_rows == 0 {
+    let r_s = if rows_n == 0 {
         &[]
     } else {
-        unsafe { slice::from_raw_parts(rows, n_rows * cols) }
+        unsafe { slice::from_raw_parts(rows, rows_n) }
     };
-    let (g, m) = gram_upper_f64_simd(r_s, cols);
+    let (g, mean) = gram_upper_f64_simd(r_s, cols);
+    if g.len() != gram_n || mean.len() != cols {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
     unsafe {
-        slice::from_raw_parts_mut(out_gram, cols * cols).copy_from_slice(&g);
-        slice::from_raw_parts_mut(out_mean, cols).copy_from_slice(&m);
+        slice::from_raw_parts_mut(out_gram, gram_n).copy_from_slice(&g);
+        slice::from_raw_parts_mut(out_mean, cols).copy_from_slice(&mean);
     }
     RGSAFEMATH_OK
 }
@@ -1220,19 +1795,48 @@ pub unsafe extern "C" fn rgsafemath_gram_upper_ozaki_ii(
     if cols == 0 {
         return RGSAFEMATH_OK;
     }
-    if out_gram.is_null() || out_mean.is_null() || (n_rows > 0 && rows.is_null()) {
+    let rows_n = if n_rows == 0 {
+        0
+    } else {
+        match prod_len(n_rows, cols, core::mem::size_of::<u16>()) {
+            Ok(n) => n,
+            Err(rc) => return rc,
+        }
+    };
+    let gram_n = match prod_len(cols, cols, core::mem::size_of::<u64>()) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    if let Err(rc) = bytes_in_isize(cols, core::mem::size_of::<u64>()) {
+        return rc;
+    }
+    if let Err(rc) = elem_span(rows, rows_n) {
+        return rc;
+    }
+    let gram_span = match elem_span(out_gram.cast_const(), gram_n) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let mean_span = match elem_span(out_mean.cast_const(), cols) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(gram_span, mean_span) {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    let r_s = if n_rows == 0 {
+    let r_s = if rows_n == 0 {
         &[]
     } else {
-        unsafe { slice::from_raw_parts(rows, n_rows * cols) }
+        unsafe { slice::from_raw_parts(rows, rows_n) }
     };
     match gram_upper_ozaki_ii(r_s, cols) {
-        Ok((g, m)) => {
+        Ok((g, mean)) => {
+            if g.len() != gram_n || mean.len() != cols {
+                return RGSAFEMATH_ERR_SHAPE;
+            }
             unsafe {
-                slice::from_raw_parts_mut(out_gram, cols * cols).copy_from_slice(&g);
-                slice::from_raw_parts_mut(out_mean, cols).copy_from_slice(&m);
+                slice::from_raw_parts_mut(out_gram, gram_n).copy_from_slice(&g);
+                slice::from_raw_parts_mut(out_mean, cols).copy_from_slice(&mean);
             }
             RGSAFEMATH_OK
         }
@@ -1276,8 +1880,10 @@ pub unsafe extern "C" fn rgsafemath_one_minus_sum(probs: *const f64, n: usize) -
     if n == 0 || probs.is_null() {
         return 1.0;
     }
-    let ps = unsafe { slice::from_raw_parts(probs, n) };
-    one_minus_sum(ps)
+    let Ok(slice) = (unsafe { view_f64(probs, n) }) else {
+        return f64::NAN;
+    };
+    one_minus_sum(slice)
 }
 
 #[unsafe(no_mangle)]
@@ -1335,8 +1941,10 @@ pub unsafe extern "C" fn rgsafemath_log_sum_exp_certified(xs: *const f64, n: usi
     if n == 0 || xs.is_null() {
         return f64::NEG_INFINITY;
     }
-    let s = unsafe { slice::from_raw_parts(xs, n) };
-    log_sum_exp_certified(s)
+    let Ok(slice) = (unsafe { view_f64(xs, n) }) else {
+        return f64::NAN;
+    };
+    log_sum_exp_certified(slice)
 }
 
 /* --- v0.3.0: Rank-invariant bit-exact superaccumulator (ReproAcc) --- */
@@ -1348,7 +1956,7 @@ pub extern "C" fn rgsafemath_repro_acc_init() -> ReproAcc {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_acc_add(acc: *mut ReproAcc, x: f64) {
-    if acc.is_null() {
+    if acc.is_null() || !acc.is_aligned() {
         return;
     }
     unsafe { (*acc).add(x) };
@@ -1360,16 +1968,29 @@ pub unsafe extern "C" fn rgsafemath_repro_acc_add_slice(
     xs: *const f64,
     n: usize,
 ) {
-    if acc.is_null() || n == 0 || xs.is_null() {
+    if acc.is_null() || !acc.is_aligned() || n == 0 || xs.is_null() {
         return;
     }
-    let s = unsafe { slice::from_raw_parts(xs, n) };
+    let Some(acc_span) = object_span(acc.cast_const()) else {
+        return;
+    };
+    let Ok(xs_span) = f64_span(xs, n) else {
+        return;
+    };
+    if ranges_overlap(acc_span, xs_span) {
+        let tmp = unsafe { slice::from_raw_parts(xs, n) }.to_vec();
+        unsafe { (*acc).add_slice(&tmp) };
+        return;
+    }
+    let Ok(s) = (unsafe { view_f64(xs, n) }) else {
+        return;
+    };
     unsafe { (*acc).add_slice(s) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_acc_add_prod(acc: *mut ReproAcc, a: f64, b: f64) {
-    if acc.is_null() {
+    if acc.is_null() || !acc.is_aligned() {
         return;
     }
     unsafe { (*acc).add_prod(a, b) };
@@ -1377,7 +1998,19 @@ pub unsafe extern "C" fn rgsafemath_repro_acc_add_prod(acc: *mut ReproAcc, a: f6
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_acc_merge(dst: *mut ReproAcc, other: *const ReproAcc) {
-    if dst.is_null() || other.is_null() {
+    if dst.is_null() || other.is_null() || !dst.is_aligned() || !other.is_aligned() {
+        return;
+    }
+    if core::ptr::eq(dst.cast_const(), other) {
+        let tmp = unsafe { other.read() };
+        unsafe { (*dst).merge(&tmp) };
+        return;
+    }
+    let (Some(dst_span), Some(other_span)) = (object_span(dst.cast_const()), object_span(other))
+    else {
+        return;
+    };
+    if ranges_overlap(dst_span, other_span) {
         return;
     }
     unsafe { (*dst).merge(&*other) };
@@ -1385,7 +2018,7 @@ pub unsafe extern "C" fn rgsafemath_repro_acc_merge(dst: *mut ReproAcc, other: *
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_acc_finalize(acc: *const ReproAcc) -> f64 {
-    if acc.is_null() {
+    if acc.is_null() || !acc.is_aligned() {
         return 0.0;
     }
     unsafe { (*acc).finalize() }
@@ -1396,8 +2029,10 @@ pub unsafe extern "C" fn rgsafemath_repro_sum(xs: *const f64, n: usize) -> f64 {
     if n == 0 || xs.is_null() {
         return 0.0;
     }
-    let s = unsafe { slice::from_raw_parts(xs, n) };
-    repro_sum(s)
+    let Ok(slice) = (unsafe { view_f64(xs, n) }) else {
+        return f64::NAN;
+    };
+    repro_sum(slice)
 }
 
 #[unsafe(no_mangle)]
@@ -1405,8 +2040,12 @@ pub unsafe extern "C" fn rgsafemath_repro_dot(x: *const f64, y: *const f64, n: u
     if n == 0 || x.is_null() || y.is_null() {
         return 0.0;
     }
-    let xs = unsafe { slice::from_raw_parts(x, n) };
-    let ys = unsafe { slice::from_raw_parts(y, n) };
+    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+        return f64::NAN;
+    };
     repro_dot(xs, ys)
 }
 
@@ -1437,7 +2076,10 @@ pub unsafe extern "C" fn rgsafemath_sum_f16(bits: *const u16, n: usize) -> f64 {
     if n == 0 || bits.is_null() {
         return 0.0;
     }
-    sum_f16_certified(unsafe { slice::from_raw_parts(bits, n) })
+    let Ok(slice) = (unsafe { view_u16(bits, n) }) else {
+        return f64::NAN;
+    };
+    sum_f16_certified(slice)
 }
 
 #[unsafe(no_mangle)]
@@ -1445,7 +2087,10 @@ pub unsafe extern "C" fn rgsafemath_sum_bf16(bits: *const u16, n: usize) -> f64 
     if n == 0 || bits.is_null() {
         return 0.0;
     }
-    sum_bf16_certified(unsafe { slice::from_raw_parts(bits, n) })
+    let Ok(slice) = (unsafe { view_u16(bits, n) }) else {
+        return f64::NAN;
+    };
+    sum_bf16_certified(slice)
 }
 
 #[unsafe(no_mangle)]
@@ -1453,7 +2098,10 @@ pub unsafe extern "C" fn rgsafemath_repro_sum_f16(bits: *const u16, n: usize) ->
     if n == 0 || bits.is_null() {
         return 0.0;
     }
-    repro_sum_f16(unsafe { slice::from_raw_parts(bits, n) })
+    let Ok(slice) = (unsafe { view_u16(bits, n) }) else {
+        return f64::NAN;
+    };
+    repro_sum_f16(slice)
 }
 
 #[unsafe(no_mangle)]
@@ -1461,7 +2109,10 @@ pub unsafe extern "C" fn rgsafemath_repro_sum_bf16(bits: *const u16, n: usize) -
     if n == 0 || bits.is_null() {
         return 0.0;
     }
-    repro_sum_bf16(unsafe { slice::from_raw_parts(bits, n) })
+    let Ok(slice) = (unsafe { view_u16(bits, n) }) else {
+        return f64::NAN;
+    };
+    repro_sum_bf16(slice)
 }
 
 #[unsafe(no_mangle)]
@@ -1469,9 +2120,13 @@ pub unsafe extern "C" fn rgsafemath_dot_f16(a: *const u16, b: *const u16, n: usi
     if n == 0 || a.is_null() || b.is_null() {
         return 0.0;
     }
-    let as_ = unsafe { slice::from_raw_parts(a, n) };
-    let bs = unsafe { slice::from_raw_parts(b, n) };
-    dot_f16_certified(as_, bs)
+    let Ok(av) = (unsafe { view_u16(a, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(bv) = (unsafe { view_u16(b, n) }) else {
+        return f64::NAN;
+    };
+    dot_f16_certified(av, bv)
 }
 
 #[unsafe(no_mangle)]
@@ -1479,9 +2134,13 @@ pub unsafe extern "C" fn rgsafemath_dot_bf16(a: *const u16, b: *const u16, n: us
     if n == 0 || a.is_null() || b.is_null() {
         return 0.0;
     }
-    let as_ = unsafe { slice::from_raw_parts(a, n) };
-    let bs = unsafe { slice::from_raw_parts(b, n) };
-    dot_bf16_certified(as_, bs)
+    let Ok(av) = (unsafe { view_u16(a, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(bv) = (unsafe { view_u16(b, n) }) else {
+        return f64::NAN;
+    };
+    dot_bf16_certified(av, bv)
 }
 
 #[unsafe(no_mangle)]
@@ -1496,21 +2155,11 @@ pub unsafe extern "C" fn rgsafemath_gemm_f16(
     if m == 0 || n == 0 {
         return RGSAFEMATH_OK;
     }
-    if out.is_null() || (k > 0 && (a.is_null() || b.is_null())) {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    let as_ = if k == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(a, m * k) }
+    let (a_s, b_s, out_s) = match unsafe { load_mm_u16(a, b, out, m, k, n) } {
+        Ok(bufs) => bufs,
+        Err(rc) => return rc,
     };
-    let bs = if k == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(b, k * n) }
-    };
-    let out_s = unsafe { slice::from_raw_parts_mut(out, m * n) };
-    gemm_f16_certified(as_, bs, m, k, n, out_s);
+    gemm_f16_certified(a_s, b_s, m, k, n, out_s);
     RGSAFEMATH_OK
 }
 
@@ -1526,21 +2175,11 @@ pub unsafe extern "C" fn rgsafemath_gemm_bf16(
     if m == 0 || n == 0 {
         return RGSAFEMATH_OK;
     }
-    if out.is_null() || (k > 0 && (a.is_null() || b.is_null())) {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    let as_ = if k == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(a, m * k) }
+    let (a_s, b_s, out_s) = match unsafe { load_mm_u16(a, b, out, m, k, n) } {
+        Ok(bufs) => bufs,
+        Err(rc) => return rc,
     };
-    let bs = if k == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(b, k * n) }
-    };
-    let out_s = unsafe { slice::from_raw_parts_mut(out, m * n) };
-    gemm_bf16_certified(as_, bs, m, k, n, out_s);
+    gemm_bf16_certified(a_s, b_s, m, k, n, out_s);
     RGSAFEMATH_OK
 }
 
@@ -1574,6 +2213,162 @@ pub struct DLTensor {
     pub byte_offset: u64,
 }
 
+fn dl_base(data: *mut core::ffi::c_void, byte_offset: u64, align: usize) -> Result<*const u8, i32> {
+    if byte_offset > isize::MAX as u64 {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    if data.is_null() {
+        if byte_offset == 0 {
+            return Ok(core::ptr::null());
+        }
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    let addr = (data as usize)
+        .checked_add(byte_offset as usize)
+        .ok_or(RGSAFEMATH_ERR_INVALID_ARG)?;
+    let ptr = addr as *const u8;
+    if align == 0 || (ptr as usize) & (align - 1) != 0 {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    Ok(ptr)
+}
+
+unsafe fn dl_i64_slice<'a>(ptr: *const i64, len: usize) -> Result<&'a [i64], i32> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    bytes_in_isize(len, core::mem::size_of::<i64>())?;
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    let bytes = len * core::mem::size_of::<i64>();
+    if (ptr as usize).checked_add(bytes).is_none() {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+unsafe fn dl_values<'a, T>(
+    data: *mut core::ffi::c_void,
+    byte_offset: u64,
+    numel: usize,
+) -> Result<&'a [T], i32> {
+    if numel == 0 {
+        return Ok(&[]);
+    }
+    let elem = core::mem::size_of::<T>();
+    bytes_in_isize(numel, elem)?;
+    let base = dl_base(data, byte_offset, core::mem::align_of::<T>())?;
+    if base.is_null() {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    let bytes = numel * elem;
+    if (base as usize).checked_add(bytes).is_none() {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    Ok(unsafe { slice::from_raw_parts(base as *const T, numel) })
+}
+
+unsafe fn dl_reduce_sum(t: &DLTensor, numel: usize, repro: bool) -> Result<f64, i32> {
+    match (t.dtype.code, t.dtype.bits) {
+        (K_DL_FLOAT, 64) => {
+            let s = unsafe { dl_values::<f64>(t.data, t.byte_offset, numel) }?;
+            Ok(if repro { repro_sum(s) } else { sum2(s) })
+        }
+        (K_DL_FLOAT, 32) => {
+            let s = unsafe { dl_values::<f32>(t.data, t.byte_offset, numel) }?;
+            if repro {
+                let mut acc = ReproAcc::new();
+                for &x in s {
+                    acc.add(x as f64);
+                }
+                Ok(acc.finalize())
+            } else {
+                let mut acc = Sum2::new();
+                for &x in s {
+                    acc.add(x as f64);
+                }
+                Ok(acc.value())
+            }
+        }
+        (K_DL_FLOAT, 16) => {
+            let s = unsafe { dl_values::<u16>(t.data, t.byte_offset, numel) }?;
+            Ok(if repro {
+                repro_sum_f16(s)
+            } else {
+                sum_f16_certified(s)
+            })
+        }
+        (K_DL_BFLOAT, 16) => {
+            let s = unsafe { dl_values::<u16>(t.data, t.byte_offset, numel) }?;
+            Ok(if repro {
+                repro_sum_bf16(s)
+            } else {
+                sum_bf16_certified(s)
+            })
+        }
+        _ => Err(RGSAFEMATH_ERR_INVALID_ARG),
+    }
+}
+
+unsafe fn dl_reduce_dot(tx: &DLTensor, ty: &DLTensor, n: usize, repro: bool) -> Result<f64, i32> {
+    match (tx.dtype.code, tx.dtype.bits) {
+        (K_DL_FLOAT, 64) => {
+            let xs = unsafe { dl_values::<f64>(tx.data, tx.byte_offset, n) }?;
+            let ys = unsafe { dl_values::<f64>(ty.data, ty.byte_offset, n) }?;
+            Ok(if repro {
+                repro_dot(xs, ys)
+            } else {
+                dot2(xs, ys)
+            })
+        }
+        (K_DL_FLOAT, 32) => {
+            let xs = unsafe { dl_values::<f32>(tx.data, tx.byte_offset, n) }?;
+            let ys = unsafe { dl_values::<f32>(ty.data, ty.byte_offset, n) }?;
+            if repro {
+                let mut acc = ReproAcc::new();
+                for (&x, &y) in xs.iter().zip(ys) {
+                    acc.add_prod(x as f64, y as f64);
+                }
+                Ok(acc.finalize())
+            } else {
+                let mut acc = Sum2::new();
+                for (&x, &y) in xs.iter().zip(ys) {
+                    acc.add_prod(x as f64, y as f64);
+                }
+                Ok(acc.value())
+            }
+        }
+        (K_DL_FLOAT, 16) => {
+            let xs = unsafe { dl_values::<u16>(tx.data, tx.byte_offset, n) }?;
+            let ys = unsafe { dl_values::<u16>(ty.data, ty.byte_offset, n) }?;
+            if repro {
+                let mut acc = ReproAcc::new();
+                for (&x, &y) in xs.iter().zip(ys) {
+                    acc.add_prod(f16_to_f64(x), f16_to_f64(y));
+                }
+                Ok(acc.finalize())
+            } else {
+                Ok(dot_f16_certified(xs, ys))
+            }
+        }
+        (K_DL_BFLOAT, 16) => {
+            let xs = unsafe { dl_values::<u16>(tx.data, tx.byte_offset, n) }?;
+            let ys = unsafe { dl_values::<u16>(ty.data, ty.byte_offset, n) }?;
+            if repro {
+                let mut acc = ReproAcc::new();
+                for (&x, &y) in xs.iter().zip(ys) {
+                    acc.add_prod(bf16_to_f64(x), bf16_to_f64(y));
+                }
+                Ok(acc.finalize())
+            } else {
+                Ok(dot_bf16_certified(xs, ys))
+            }
+        }
+        _ => Err(RGSAFEMATH_ERR_INVALID_ARG),
+    }
+}
+
 unsafe fn dlpack_contiguous_numel(t: &DLTensor) -> Result<usize, i32> {
     if t.device.device_type != K_DL_CPU || t.dtype.lanes != 1 || t.ndim < 0 {
         return Err(RGSAFEMATH_ERR_INVALID_ARG);
@@ -1582,25 +2377,23 @@ unsafe fn dlpack_contiguous_numel(t: &DLTensor) -> Result<usize, i32> {
     if ndim == 0 {
         return Ok(1);
     }
-    if t.shape.is_null() {
-        return Err(RGSAFEMATH_ERR_INVALID_ARG);
-    }
-    let shape = unsafe { slice::from_raw_parts(t.shape, ndim) };
+    let shape = unsafe { dl_i64_slice(t.shape, ndim) }?;
     let mut numel: usize = 1;
     for &d in shape {
         if d < 0 {
             return Err(RGSAFEMATH_ERR_SHAPE);
         }
-        numel = numel.checked_mul(d as usize).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let dim = usize::try_from(d).map_err(|_| RGSAFEMATH_ERR_SHAPE)?;
+        numel = numel.checked_mul(dim).ok_or(RGSAFEMATH_ERR_SHAPE)?;
     }
     if !t.strides.is_null() && numel > 0 {
-        let strides = unsafe { slice::from_raw_parts(t.strides, ndim) };
+        let strides = unsafe { dl_i64_slice(t.strides, ndim) }?;
         let mut expected: i64 = 1;
         for i in (0..ndim).rev() {
             if shape[i] > 1 && strides[i] != expected {
                 return Err(RGSAFEMATH_ERR_SHAPE);
             }
-            expected *= shape[i];
+            expected = expected.checked_mul(shape[i]).ok_or(RGSAFEMATH_ERR_SHAPE)?;
         }
     }
     Ok(numel)
@@ -1608,7 +2401,7 @@ unsafe fn dlpack_contiguous_numel(t: &DLTensor) -> Result<usize, i32> {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_dlpack_sum2(tensor: *const DLTensor, out: *mut f64) -> i32 {
-    if tensor.is_null() || out.is_null() {
+    if tensor.is_null() || !tensor.is_aligned() || out.is_null() || !out.is_aligned() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let t = unsafe { &*tensor };
@@ -1620,27 +2413,9 @@ pub unsafe extern "C" fn rgsafemath_dlpack_sum2(tensor: *const DLTensor, out: *m
         unsafe { *out = 0.0 };
         return RGSAFEMATH_OK;
     }
-    if t.data.is_null() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    let base = unsafe { (t.data as *const u8).add(t.byte_offset as usize) };
-    let val = match (t.dtype.code, t.dtype.bits) {
-        (K_DL_FLOAT, 64) => sum2(unsafe { slice::from_raw_parts(base as *const f64, numel) }),
-        (K_DL_FLOAT, 32) => {
-            let s = unsafe { slice::from_raw_parts(base as *const f32, numel) };
-            let mut acc = Sum2::new();
-            for &x in s {
-                acc.add(x as f64);
-            }
-            acc.value()
-        }
-        (K_DL_FLOAT, 16) => {
-            sum_f16_certified(unsafe { slice::from_raw_parts(base as *const u16, numel) })
-        }
-        (K_DL_BFLOAT, 16) => {
-            sum_bf16_certified(unsafe { slice::from_raw_parts(base as *const u16, numel) })
-        }
-        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    let val = match unsafe { dl_reduce_sum(t, numel, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
     };
     unsafe { *out = val };
     RGSAFEMATH_OK
@@ -1651,7 +2426,7 @@ pub unsafe extern "C" fn rgsafemath_dlpack_repro_sum(
     tensor: *const DLTensor,
     out: *mut f64,
 ) -> i32 {
-    if tensor.is_null() || out.is_null() {
+    if tensor.is_null() || !tensor.is_aligned() || out.is_null() || !out.is_aligned() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let t = unsafe { &*tensor };
@@ -1663,27 +2438,9 @@ pub unsafe extern "C" fn rgsafemath_dlpack_repro_sum(
         unsafe { *out = 0.0 };
         return RGSAFEMATH_OK;
     }
-    if t.data.is_null() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    let base = unsafe { (t.data as *const u8).add(t.byte_offset as usize) };
-    let val = match (t.dtype.code, t.dtype.bits) {
-        (K_DL_FLOAT, 64) => repro_sum(unsafe { slice::from_raw_parts(base as *const f64, numel) }),
-        (K_DL_FLOAT, 32) => {
-            let s = unsafe { slice::from_raw_parts(base as *const f32, numel) };
-            let mut acc = ReproAcc::new();
-            for &x in s {
-                acc.add(x as f64);
-            }
-            acc.finalize()
-        }
-        (K_DL_FLOAT, 16) => {
-            repro_sum_f16(unsafe { slice::from_raw_parts(base as *const u16, numel) })
-        }
-        (K_DL_BFLOAT, 16) => {
-            repro_sum_bf16(unsafe { slice::from_raw_parts(base as *const u16, numel) })
-        }
-        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    let val = match unsafe { dl_reduce_sum(t, numel, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
     };
     unsafe { *out = val };
     RGSAFEMATH_OK
@@ -1695,7 +2452,13 @@ pub unsafe extern "C" fn rgsafemath_dlpack_dot2(
     y: *const DLTensor,
     out: *mut f64,
 ) -> i32 {
-    if x.is_null() || y.is_null() || out.is_null() {
+    if x.is_null()
+        || !x.is_aligned()
+        || y.is_null()
+        || !y.is_aligned()
+        || out.is_null()
+        || !out.is_aligned()
+    {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let tx = unsafe { &*x };
@@ -1715,34 +2478,9 @@ pub unsafe extern "C" fn rgsafemath_dlpack_dot2(
         unsafe { *out = 0.0 };
         return RGSAFEMATH_OK;
     }
-    if tx.data.is_null() || ty.data.is_null() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    let bx = unsafe { (tx.data as *const u8).add(tx.byte_offset as usize) };
-    let by = unsafe { (ty.data as *const u8).add(ty.byte_offset as usize) };
-    let val = match (tx.dtype.code, tx.dtype.bits) {
-        (K_DL_FLOAT, 64) => dot2(
-            unsafe { slice::from_raw_parts(bx as *const f64, nx) },
-            unsafe { slice::from_raw_parts(by as *const f64, nx) },
-        ),
-        (K_DL_FLOAT, 32) => {
-            let sx = unsafe { slice::from_raw_parts(bx as *const f32, nx) };
-            let sy = unsafe { slice::from_raw_parts(by as *const f32, nx) };
-            let mut acc = Sum2::new();
-            for i in 0..nx {
-                acc.add_prod(sx[i] as f64, sy[i] as f64);
-            }
-            acc.value()
-        }
-        (K_DL_FLOAT, 16) => dot_f16_certified(
-            unsafe { slice::from_raw_parts(bx as *const u16, nx) },
-            unsafe { slice::from_raw_parts(by as *const u16, nx) },
-        ),
-        (K_DL_BFLOAT, 16) => dot_bf16_certified(
-            unsafe { slice::from_raw_parts(bx as *const u16, nx) },
-            unsafe { slice::from_raw_parts(by as *const u16, nx) },
-        ),
-        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    let val = match unsafe { dl_reduce_dot(tx, ty, nx, false) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
     };
     unsafe { *out = val };
     RGSAFEMATH_OK
@@ -1754,7 +2492,13 @@ pub unsafe extern "C" fn rgsafemath_dlpack_repro_dot(
     y: *const DLTensor,
     out: *mut f64,
 ) -> i32 {
-    if x.is_null() || y.is_null() || out.is_null() {
+    if x.is_null()
+        || !x.is_aligned()
+        || y.is_null()
+        || !y.is_aligned()
+        || out.is_null()
+        || !out.is_aligned()
+    {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let tx = unsafe { &*x };
@@ -1774,47 +2518,33 @@ pub unsafe extern "C" fn rgsafemath_dlpack_repro_dot(
         unsafe { *out = 0.0 };
         return RGSAFEMATH_OK;
     }
-    if tx.data.is_null() || ty.data.is_null() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    let bx = unsafe { (tx.data as *const u8).add(tx.byte_offset as usize) };
-    let by = unsafe { (ty.data as *const u8).add(ty.byte_offset as usize) };
-    let val = match (tx.dtype.code, tx.dtype.bits) {
-        (K_DL_FLOAT, 64) => repro_dot(
-            unsafe { slice::from_raw_parts(bx as *const f64, nx) },
-            unsafe { slice::from_raw_parts(by as *const f64, nx) },
-        ),
-        (K_DL_FLOAT, 32) => {
-            let sx = unsafe { slice::from_raw_parts(bx as *const f32, nx) };
-            let sy = unsafe { slice::from_raw_parts(by as *const f32, nx) };
-            let mut acc = ReproAcc::new();
-            for i in 0..nx {
-                acc.add_prod(sx[i] as f64, sy[i] as f64);
-            }
-            acc.finalize()
-        }
-        (K_DL_FLOAT, 16) => {
-            let sx = unsafe { slice::from_raw_parts(bx as *const u16, nx) };
-            let sy = unsafe { slice::from_raw_parts(by as *const u16, nx) };
-            let mut acc = ReproAcc::new();
-            for i in 0..nx {
-                acc.add_prod(f16_to_f64(sx[i]), f16_to_f64(sy[i]));
-            }
-            acc.finalize()
-        }
-        (K_DL_BFLOAT, 16) => {
-            let sx = unsafe { slice::from_raw_parts(bx as *const u16, nx) };
-            let sy = unsafe { slice::from_raw_parts(by as *const u16, nx) };
-            let mut acc = ReproAcc::new();
-            for i in 0..nx {
-                acc.add_prod(bf16_to_f64(sx[i]), bf16_to_f64(sy[i]));
-            }
-            acc.finalize()
-        }
-        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    let val = match unsafe { dl_reduce_dot(tx, ty, nx, true) } {
+        Ok(v) => v,
+        Err(rc) => return rc,
     };
     unsafe { *out = val };
     RGSAFEMATH_OK
+}
+
+fn spans_overlap(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => ranges_overlap(a, b),
+        _ => false,
+    }
+}
+
+fn matrix_span(ptr: *const f64, len: usize) -> Result<Option<(usize, usize)>, i32> {
+    if len == 0 {
+        return Ok(None);
+    }
+    Ok(Some(f64_span(ptr, len)?))
+}
+
+fn matrix_span_mut(ptr: *mut f64, len: usize) -> Result<Option<(usize, usize)>, i32> {
+    if len == 0 {
+        return Ok(None);
+    }
+    Ok(Some(f64_span_mut(ptr, len)?))
 }
 
 #[unsafe(no_mangle)]
@@ -1824,7 +2554,17 @@ pub unsafe extern "C" fn rgsafemath_dlpack_ozaki2_gemm(
     out_val: *mut f64,
     out_bound: *mut f64,
 ) -> i32 {
-    if a.is_null() || b.is_null() || out_val.is_null() {
+    if a.is_null()
+        || !a.is_aligned()
+        || b.is_null()
+        || !b.is_aligned()
+        || out_val.is_null()
+        || !out_val.is_aligned()
+        || !out_bound.is_aligned()
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if !out_bound.is_null() && core::ptr::eq(out_val, out_bound) {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let ta = unsafe { &*a };
@@ -1838,10 +2578,11 @@ pub unsafe extern "C" fn rgsafemath_dlpack_ozaki2_gemm(
     {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    if unsafe { dlpack_contiguous_numel(ta) }.is_err()
-        || unsafe { dlpack_contiguous_numel(tb) }.is_err()
-    {
-        return RGSAFEMATH_ERR_SHAPE;
+    if let Err(rc) = unsafe { dlpack_contiguous_numel(ta) } {
+        return rc;
+    }
+    if let Err(rc) = unsafe { dlpack_contiguous_numel(tb) } {
+        return rc;
     }
     let sa = unsafe { slice::from_raw_parts(ta.shape, 2) };
     let sb = unsafe { slice::from_raw_parts(tb.shape, 2) };
@@ -1850,8 +2591,55 @@ pub unsafe extern "C" fn rgsafemath_dlpack_ozaki2_gemm(
     if k != kb {
         return RGSAFEMATH_ERR_SHAPE;
     }
-    let ba = unsafe { (ta.data as *const u8).add(ta.byte_offset as usize) as *const f64 };
-    let bb = unsafe { (tb.data as *const u8).add(tb.byte_offset as usize) as *const f64 };
+    let (Some(mk), Some(kn), Some(mn)) = (m.checked_mul(k), k.checked_mul(n), m.checked_mul(n))
+    else {
+        return RGSAFEMATH_ERR_SHAPE;
+    };
+    if let Err(rc) = bytes_in_isize(mk, core::mem::size_of::<f64>()) {
+        return rc;
+    }
+    if let Err(rc) = bytes_in_isize(kn, core::mem::size_of::<f64>()) {
+        return rc;
+    }
+    if let Err(rc) = bytes_in_isize(mn, core::mem::size_of::<f64>()) {
+        return rc;
+    }
+    let ba = match dl_base(ta.data, ta.byte_offset, core::mem::align_of::<f64>()) {
+        Ok(p) => p as *const f64,
+        Err(rc) => return rc,
+    };
+    let bb = match dl_base(tb.data, tb.byte_offset, core::mem::align_of::<f64>()) {
+        Ok(p) => p as *const f64,
+        Err(rc) => return rc,
+    };
+    let a_span = match matrix_span(ba, mk) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let b_span = match matrix_span(bb, kn) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let val_span = match matrix_span_mut(out_val, mn) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let bound_span = if out_bound.is_null() {
+        None
+    } else {
+        match matrix_span_mut(out_bound, mn) {
+            Ok(span) => span,
+            Err(rc) => return rc,
+        }
+    };
+    if spans_overlap(val_span, a_span)
+        || spans_overlap(val_span, b_span)
+        || spans_overlap(val_span, bound_span)
+        || spans_overlap(bound_span, a_span)
+        || spans_overlap(bound_span, b_span)
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
     unsafe { rgsafemath_ozaki2_gemm(ba, bb, m, k, n, out_val, out_bound) }
 }
 
@@ -1861,95 +2649,44 @@ pub unsafe extern "C" fn rgsafemath_dlpack_ozaki2_gemm(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_exp_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
-    if n == 0 {
-        return RGSAFEMATH_OK;
-    }
-    if xs.is_null() || out.is_null() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    rgsafemath_core::exp_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
-        slice::from_raw_parts_mut(out, n)
-    });
-    RGSAFEMATH_OK
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::exp_certified_slice) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_erfcx_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
-    if n == 0 {
-        return RGSAFEMATH_OK;
-    }
-    if xs.is_null() || out.is_null() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    rgsafemath_core::erfcx_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
-        slice::from_raw_parts_mut(out, n)
-    });
-    RGSAFEMATH_OK
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::erfcx_certified_slice) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_phi1_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
-    if n == 0 {
-        return RGSAFEMATH_OK;
-    }
-    if xs.is_null() || out.is_null() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    rgsafemath_core::phi1_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
-        slice::from_raw_parts_mut(out, n)
-    });
-    RGSAFEMATH_OK
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::phi1_certified_slice) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_phi2_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
-    if n == 0 {
-        return RGSAFEMATH_OK;
-    }
-    if xs.is_null() || out.is_null() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    rgsafemath_core::phi2_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
-        slice::from_raw_parts_mut(out, n)
-    });
-    RGSAFEMATH_OK
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::phi2_certified_slice) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sinpi_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
-    if n == 0 {
-        return RGSAFEMATH_OK;
-    }
-    if xs.is_null() || out.is_null() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    rgsafemath_core::sinpi_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
-        slice::from_raw_parts_mut(out, n)
-    });
-    RGSAFEMATH_OK
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::sinpi_certified_slice) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_cospi_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
-    if n == 0 {
-        return RGSAFEMATH_OK;
-    }
-    if xs.is_null() || out.is_null() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    rgsafemath_core::cospi_certified_slice(unsafe { slice::from_raw_parts(xs, n) }, unsafe {
-        slice::from_raw_parts_mut(out, n)
-    });
-    RGSAFEMATH_OK
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::cospi_certified_slice) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sincospi(x: f64, s_out: *mut f64, c_out: *mut f64) {
+    if !s_out.is_null() && !c_out.is_null() && core::ptr::eq(s_out, c_out) {
+        return;
+    }
     let (s, c) = rgsafemath_core::sincospi_certified(x);
-    if !s_out.is_null() {
+    if !s_out.is_null() && s_out.is_aligned() {
         unsafe { *s_out = s };
     }
-    if !c_out.is_null() {
+    if !c_out.is_null() && c_out.is_aligned() {
         unsafe { *c_out = c };
     }
 }
@@ -1961,23 +2698,53 @@ pub unsafe extern "C" fn rgsafemath_sincospi_slice(
     s_out: *mut f64,
     c_out: *mut f64,
 ) {
-    if n == 0 || xs.is_null() || s_out.is_null() || c_out.is_null() {
+    if n == 0 {
         return;
     }
-    rgsafemath_core::sincospi_certified_slice(
-        unsafe { slice::from_raw_parts(xs, n) },
-        unsafe { slice::from_raw_parts_mut(s_out, n) },
-        unsafe { slice::from_raw_parts_mut(c_out, n) },
-    );
+    let x_span = match f64_span(xs, n) {
+        Ok(span) => span,
+        Err(_) => return,
+    };
+    let s_span = match f64_span_mut(s_out, n) {
+        Ok(span) => span,
+        Err(_) => return,
+    };
+    let c_span = match f64_span_mut(c_out, n) {
+        Ok(span) => span,
+        Err(_) => return,
+    };
+    if ranges_overlap(s_span, c_span) {
+        return;
+    }
+    let overlap = ranges_overlap(x_span, s_span) || ranges_overlap(x_span, c_span);
+    if overlap {
+        let src = unsafe { slice::from_raw_parts(xs, n) }.to_vec();
+        let mut s_tmp = vec![0.0; n];
+        let mut c_tmp = vec![0.0; n];
+        rgsafemath_core::sincospi_certified_slice(&src, &mut s_tmp, &mut c_tmp);
+        unsafe {
+            core::ptr::copy_nonoverlapping(s_tmp.as_ptr(), s_out, n);
+            core::ptr::copy_nonoverlapping(c_tmp.as_ptr(), c_out, n);
+        }
+    } else {
+        rgsafemath_core::sincospi_certified_slice(
+            unsafe { slice::from_raw_parts(xs, n) },
+            unsafe { slice::from_raw_parts_mut(s_out, n) },
+            unsafe { slice::from_raw_parts_mut(c_out, n) },
+        );
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sinhc_pair(x: f64, sinhc_out: *mut f64, e_out: *mut f64) {
+    if !sinhc_out.is_null() && !e_out.is_null() && core::ptr::eq(sinhc_out, e_out) {
+        return;
+    }
     let (sh, e) = rgsafemath_core::sinhc_pair_certified(x);
-    if !sinhc_out.is_null() {
+    if !sinhc_out.is_null() && sinhc_out.is_aligned() {
         unsafe { *sinhc_out = sh };
     }
-    if !e_out.is_null() {
+    if !e_out.is_null() && e_out.is_aligned() {
         unsafe { *e_out = e };
     }
 }
@@ -1991,10 +2758,10 @@ pub unsafe extern "C" fn rgsafemath_blue_norm2(x: *const f64, n: usize) -> f64 {
     if n == 0 {
         return 0.0;
     }
-    if x.is_null() {
+    let Ok(slice) = (unsafe { view_f64(x, n) }) else {
         return f64::NAN;
-    }
-    rgsafemath_core::blue_norm2(unsafe { slice::from_raw_parts(x, n) })
+    };
+    rgsafemath_core::blue_norm2(slice)
 }
 
 #[unsafe(no_mangle)]
@@ -2002,9 +2769,13 @@ pub unsafe extern "C" fn rgsafemath_angle_rad(x: *const f64, y: *const f64, n: u
     if n == 0 || x.is_null() || y.is_null() {
         return f64::NAN;
     }
-    rgsafemath_core::angle_rad(unsafe { slice::from_raw_parts(x, n) }, unsafe {
-        slice::from_raw_parts(y, n)
-    })
+    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+        return f64::NAN;
+    };
+    rgsafemath_core::angle_rad(xs, ys)
 }
 
 #[unsafe(no_mangle)]
@@ -2012,9 +2783,13 @@ pub unsafe extern "C" fn rgsafemath_acute_angle_rad(x: *const f64, y: *const f64
     if n == 0 || x.is_null() || y.is_null() {
         return f64::NAN;
     }
-    rgsafemath_core::acute_angle_rad(unsafe { slice::from_raw_parts(x, n) }, unsafe {
-        slice::from_raw_parts(y, n)
-    })
+    let Ok(xs) = (unsafe { view_f64(x, n) }) else {
+        return f64::NAN;
+    };
+    let Ok(ys) = (unsafe { view_f64(y, n) }) else {
+        return f64::NAN;
+    };
+    rgsafemath_core::acute_angle_rad(xs, ys)
 }
 
 #[unsafe(no_mangle)]
@@ -2029,19 +2804,35 @@ pub unsafe extern "C" fn rgsafemath_subspace_angles_rad(
     if m == 0 || pa == 0 || pb == 0 || q_a.is_null() || q_b.is_null() || out_angles.is_null() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
+    let a_n = match prod_len(m, pa, core::mem::size_of::<f64>()) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    let b_n = match prod_len(m, pb, core::mem::size_of::<f64>()) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    let k = pa.min(pb);
+    if let Err(rc) = f64_span(q_a, a_n) {
+        return rc;
+    }
+    if let Err(rc) = f64_span(q_b, b_n) {
+        return rc;
+    }
+    if let Err(rc) = f64_span_mut(out_angles, k) {
+        return rc;
+    }
     let angles = rgsafemath_core::subspace_angles_rad(
-        unsafe { slice::from_raw_parts(q_a, m * pa) },
-        unsafe { slice::from_raw_parts(q_b, m * pb) },
+        unsafe { slice::from_raw_parts(q_a, a_n) },
+        unsafe { slice::from_raw_parts(q_b, b_n) },
         m,
         pa,
         pb,
     );
-    let k = pa.min(pb);
     if angles.len() != k {
         return RGSAFEMATH_ERR_SHAPE;
     }
-    let out = unsafe { slice::from_raw_parts_mut(out_angles, k) };
-    out.copy_from_slice(&angles);
+    unsafe { slice::from_raw_parts_mut(out_angles, k).copy_from_slice(&angles) };
     RGSAFEMATH_OK
 }
 
@@ -2070,10 +2861,10 @@ pub unsafe extern "C" fn rgsafemath_fast_acc_sum(xs: *const f64, n: usize) -> f6
     if n == 0 {
         return 0.0;
     }
-    if xs.is_null() {
+    let Ok(slice) = (unsafe { view_f64(xs, n) }) else {
         return f64::NAN;
-    }
-    rgsafemath_core::fast_acc_sum(unsafe { slice::from_raw_parts(xs, n) })
+    };
+    rgsafemath_core::fast_acc_sum(slice)
 }
 
 #[unsafe(no_mangle)]
@@ -2081,7 +2872,10 @@ pub unsafe extern "C" fn rgsafemath_exact_sum_sign(xs: *const f64, n: usize) -> 
     if n == 0 || xs.is_null() {
         return 0;
     }
-    rgsafemath_core::exact_sum_sign(unsafe { slice::from_raw_parts(xs, n) })
+    let Ok(slice) = (unsafe { view_f64(xs, n) }) else {
+        return 0;
+    };
+    rgsafemath_core::exact_sum_sign(slice)
 }
 
 #[unsafe(no_mangle)]
@@ -2089,10 +2883,10 @@ pub unsafe extern "C" fn rgsafemath_fab_sum(xs: *const f64, n: usize, block_size
     if n == 0 {
         return 0.0;
     }
-    if xs.is_null() {
+    let Ok(slice) = (unsafe { view_f64(xs, n) }) else {
         return f64::NAN;
-    }
-    rgsafemath_core::fab_sum(unsafe { slice::from_raw_parts(xs, n) }, block_size)
+    };
+    rgsafemath_core::fab_sum(slice, block_size)
 }
 
 #[unsafe(no_mangle)]
@@ -2102,13 +2896,15 @@ pub unsafe extern "C" fn rgsafemath_welford_variance_pop(
     out_mean: *mut f64,
     out_var: *mut f64,
 ) -> i32 {
-    if out_mean.is_null() || out_var.is_null() || (n > 0 && xs.is_null()) {
+    if out_mean.is_null() || out_var.is_null() || !out_mean.is_aligned() || !out_var.is_aligned() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    let data = if n == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(xs, n) }
+    if core::ptr::eq(out_mean, out_var) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let data = match unsafe { view_f64(xs, n) } {
+        Ok(buf) => buf,
+        Err(rc) => return rc,
     };
     let st = rgsafemath_core::welford_stats(data);
     unsafe {
@@ -2131,13 +2927,38 @@ pub unsafe extern "C" fn rgsafemath_ruiz_equilibrate(
     if m == 0 || n == 0 || a.is_null() || out_dr.is_null() || out_dc.is_null() {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
+    let mn = match prod_len(m, n, core::mem::size_of::<f64>()) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let a_span = match f64_span_mut(a, mn) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let dr_span = match f64_span_mut(out_dr, m) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let dc_span = match f64_span_mut(out_dc, n) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(a_span, dr_span)
+        || ranges_overlap(a_span, dc_span)
+        || ranges_overlap(dr_span, dc_span)
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
     let (dr, dc) = rgsafemath_core::ruiz_equilibrate(
-        unsafe { slice::from_raw_parts_mut(a, m * n) },
+        unsafe { slice::from_raw_parts_mut(a, mn) },
         m,
         n,
         max_iters,
         tol,
     );
+    if dr.len() != m || dc.len() != n {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
     unsafe {
         slice::from_raw_parts_mut(out_dr, m).copy_from_slice(&dr);
         slice::from_raw_parts_mut(out_dc, n).copy_from_slice(&dc);
@@ -2153,7 +2974,10 @@ pub unsafe extern "C" fn rgsafemath_solve_quadratic_real(
     out_r1: *mut f64,
     out_r2: *mut f64,
 ) -> i32 {
-    if out_r1.is_null() || out_r2.is_null() {
+    if out_r1.is_null() || out_r2.is_null() || !out_r1.is_aligned() || !out_r2.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if core::ptr::eq(out_r1, out_r2) {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     match rgsafemath_core::solve_quadratic_real(a, b, c) {
@@ -2182,10 +3006,10 @@ pub unsafe extern "C" fn rgsafemath_comp_horner(
     if n_coeffs == 0 {
         return 0.0;
     }
-    if coeffs.is_null() {
+    let Ok(coeffs_s) = (unsafe { view_f64(coeffs, n_coeffs) }) else {
         return f64::NAN;
-    }
-    rgsafemath_core::comp_horner(unsafe { slice::from_raw_parts(coeffs, n_coeffs) }, x)
+    };
+    rgsafemath_core::comp_horner(coeffs_s, x)
 }
 
 #[unsafe(no_mangle)]
@@ -2195,19 +3019,25 @@ pub unsafe extern "C" fn rgsafemath_comp_clenshaw(
     x: f64,
     err_out: *mut f64,
 ) -> f64 {
+    if !err_out.is_null() && !err_out.is_aligned() {
+        return f64::NAN;
+    }
     if n == 0 {
         if !err_out.is_null() {
             unsafe { *err_out = 0.0 };
         }
         return 0.0;
     }
-    if coeffs.is_null() {
-        if !err_out.is_null() {
-            unsafe { *err_out = f64::NAN };
+    let coeffs_s = match unsafe { view_f64(coeffs, n) } {
+        Ok(buf) => buf,
+        Err(_) => {
+            if !err_out.is_null() {
+                unsafe { *err_out = f64::NAN };
+            }
+            return f64::NAN;
         }
-        return f64::NAN;
-    }
-    let (val, err) = rgsafemath_core::comp_clenshaw(unsafe { slice::from_raw_parts(coeffs, n) }, x);
+    };
+    let (val, err) = rgsafemath_core::comp_clenshaw(coeffs_s, x);
     if !err_out.is_null() {
         unsafe { *err_out = err };
     }
@@ -2223,7 +3053,10 @@ pub unsafe extern "C" fn rgsafemath_robust_complex_div(
     out_re: *mut f64,
     out_im: *mut f64,
 ) -> i32 {
-    if out_re.is_null() || out_im.is_null() {
+    if out_re.is_null() || out_im.is_null() || !out_re.is_aligned() || !out_im.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if core::ptr::eq(out_re, out_im) {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let (re, im) = rgsafemath_core::robust_complex_div(ar, ai, br, bi);
@@ -2242,7 +3075,19 @@ pub unsafe extern "C" fn rgsafemath_safe_givens(
     out_s: *mut f64,
     out_r: *mut f64,
 ) -> i32 {
-    if out_c.is_null() || out_s.is_null() || out_r.is_null() {
+    if out_c.is_null()
+        || out_s.is_null()
+        || out_r.is_null()
+        || !out_c.is_aligned()
+        || !out_s.is_aligned()
+        || !out_r.is_aligned()
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let c_at = out_c as usize;
+    let s_at = out_s as usize;
+    let r_at = out_r as usize;
+    if c_at == s_at || c_at == r_at || s_at == r_at {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let (c, s, r) = rgsafemath_core::safe_givens(f, g);
@@ -2256,15 +3101,756 @@ pub unsafe extern "C" fn rgsafemath_safe_givens(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_mgs2_reorthogonalize(q: *mut f64, m: usize, k: usize) -> usize {
-    if m == 0 || k == 0 || q.is_null() {
+    if m == 0 || k == 0 || q.is_null() || !q.is_aligned() {
         return 0;
     }
-    rgsafemath_core::mgs2_reorthogonalize(unsafe { slice::from_raw_parts_mut(q, m * k) }, m, k)
+    let nk = match prod_len(m, k, core::mem::size_of::<f64>()) {
+        Ok(n) => n,
+        Err(_) => return 0,
+    };
+    if f64_span_mut(q, nk).is_err() {
+        return 0;
+    }
+    rgsafemath_core::mgs2_reorthogonalize(unsafe { slice::from_raw_parts_mut(q, nk) }, m, k)
+}
+
+unsafe fn sym_pair_views<'a>(
+    a: *const f64,
+    b: *const f64,
+    n: usize,
+) -> Result<(&'a [f64], &'a [f64]), i32> {
+    let nn = n.checked_mul(n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+    let a_s = unsafe { view_f64(a, nn) }?;
+    let b_s = unsafe { view_f64(b, nn) }?;
+    Ok((a_s, b_s))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sym_gev_exact_residual(
+    a: *const f64,
+    b: *const f64,
+    x: *const f64,
+    lambda: *const f64,
+    n: usize,
+    m: usize,
+    r_out: *mut f64,
+) -> i32 {
+    let (a_s, b_s) = match unsafe { sym_pair_views(a, b, n) } {
+        Ok(pair) => pair,
+        Err(rc) => return rc,
+    };
+    let nm = match n.checked_mul(m) {
+        Some(nm) => nm,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    let x_s = match unsafe { view_f64(x, nm) } {
+        Ok(buf) => buf,
+        Err(rc) => return rc,
+    };
+    let lam_s = match unsafe { view_f64(lambda, m) } {
+        Ok(buf) => buf,
+        Err(rc) => return rc,
+    };
+    if let Err(rc) = f64_span_mut(r_out, nm) {
+        return rc;
+    }
+    let mut r_tmp = vec![0.0; nm];
+    match rgsafemath_core::sym_gev_exact_residual(a_s, b_s, x_s, lam_s, n, m, &mut r_tmp) {
+        Ok(()) => {
+            if nm > 0 {
+                unsafe { core::ptr::copy_nonoverlapping(r_tmp.as_ptr(), r_out, nm) };
+            }
+            RGSAFEMATH_OK
+        }
+        Err(err) => gev_status(err),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sym_gev_exact_residual_cm(
+    a: *const f64,
+    b: *const f64,
+    x: *const f64,
+    lambda: *const f64,
+    n: usize,
+    m: usize,
+    r_out: *mut f64,
+) -> i32 {
+    let (a_s, b_s) = match unsafe { sym_pair_views(a, b, n) } {
+        Ok(pair) => pair,
+        Err(rc) => return rc,
+    };
+    let nm = match n.checked_mul(m) {
+        Some(nm) => nm,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    let x_s = match unsafe { view_f64(x, nm) } {
+        Ok(buf) => buf,
+        Err(rc) => return rc,
+    };
+    let lam_s = match unsafe { view_f64(lambda, m) } {
+        Ok(buf) => buf,
+        Err(rc) => return rc,
+    };
+    if let Err(rc) = f64_span_mut(r_out, nm) {
+        return rc;
+    }
+    let mut r_tmp = vec![0.0; nm];
+    match rgsafemath_core::sym_gev_exact_residual_colmajor(a_s, b_s, x_s, lam_s, n, m, &mut r_tmp) {
+        Ok(()) => {
+            if nm > 0 {
+                unsafe { core::ptr::copy_nonoverlapping(r_tmp.as_ptr(), r_out, nm) };
+            }
+            RGSAFEMATH_OK
+        }
+        Err(err) => gev_status(err),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sym_gev_exact_rayleigh(
+    a: *const f64,
+    b: *const f64,
+    x: *const f64,
+    n: usize,
+    lambda_out: *mut f64,
+    xax_out: *mut f64,
+    xbx_out: *mut f64,
+) -> i32 {
+    if lambda_out.is_null()
+        || xax_out.is_null()
+        || xbx_out.is_null()
+        || !lambda_out.is_aligned()
+        || !xax_out.is_aligned()
+        || !xbx_out.is_aligned()
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let lambda_at = lambda_out as usize;
+    let xax_at = xax_out as usize;
+    let xbx_at = xbx_out as usize;
+    if lambda_at == xax_at || lambda_at == xbx_at || xax_at == xbx_at {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let (a_s, b_s) = match unsafe { sym_pair_views(a, b, n) } {
+        Ok(pair) => pair,
+        Err(rc) => return rc,
+    };
+    let x_s = match unsafe { view_f64(x, n) } {
+        Ok(buf) => buf,
+        Err(rc) => return rc,
+    };
+    match rgsafemath_core::sym_gev_exact_rayleigh(a_s, b_s, x_s, n) {
+        Ok((lambda, xax, xbx)) => {
+            unsafe {
+                *lambda_out = lambda;
+                *xax_out = xax;
+                *xbx_out = xbx;
+            }
+            RGSAFEMATH_OK
+        }
+        Err(err) => gev_status(err),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sym_gev_b_orthonormalize_cm(
+    b: *const f64,
+    x: *mut f64,
+    n: usize,
+    m: usize,
+    orth_err_out: *mut f64,
+) -> i32 {
+    if orth_err_out.is_null() || !orth_err_out.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let nn = match n.checked_mul(n) {
+        Some(nn) => nn,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    let nm = match n.checked_mul(m) {
+        Some(nm) => nm,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    if let Err(rc) = f64_span(b, nn) {
+        return rc;
+    }
+    let x_span = match f64_span_mut(x, nm) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let err_at = orth_err_out as usize;
+    if x_span.0 <= err_at && err_at < x_span.1 {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let mut x_tmp = vec![0.0; nm];
+    if nm > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(x, x_tmp.as_mut_ptr(), nm) };
+    }
+    let b_s = match unsafe { view_f64(b, nn) } {
+        Ok(buf) => buf,
+        Err(rc) => return rc,
+    };
+    match rgsafemath_core::sym_gev_b_orthonormalize_colmajor(b_s, &mut x_tmp, n, m) {
+        Ok(err) => {
+            if nm > 0 {
+                unsafe { core::ptr::copy_nonoverlapping(x_tmp.as_ptr(), x, nm) };
+            }
+            unsafe { *orth_err_out = err };
+            RGSAFEMATH_OK
+        }
+        Err(err) => gev_status(err),
+    }
+}
+
+unsafe fn store_refine_report(
+    report: &rgsafemath_core::GevRefineReport,
+    out_weyl: *mut f64,
+    out_kato: *mut f64,
+    out_max_rel: *mut f64,
+    out_iters: *mut usize,
+) -> i32 {
+    if (!out_weyl.is_null() && !out_weyl.is_aligned())
+        || (!out_kato.is_null() && !out_kato.is_aligned())
+        || (!out_max_rel.is_null() && !out_max_rel.is_aligned())
+        || (!out_iters.is_null() && !out_iters.is_aligned())
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if !out_max_rel.is_null()
+        && !out_iters.is_null()
+        && core::ptr::eq(out_max_rel.cast::<u8>(), out_iters.cast::<u8>())
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let weyl_span = if out_weyl.is_null() {
+        None
+    } else {
+        match f64_span_mut(out_weyl, report.weyl_eig_bounds.len()) {
+            Ok(span) => Some(span),
+            Err(rc) => return rc,
+        }
+    };
+    let kato_span = if out_kato.is_null() {
+        None
+    } else {
+        match f64_span_mut(out_kato, report.kato_temple_bounds.len()) {
+            Ok(span) => Some(span),
+            Err(rc) => return rc,
+        }
+    };
+    if let (Some(weyl), Some(kato)) = (weyl_span, kato_span)
+        && ranges_overlap(weyl, kato)
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    for span in [weyl_span, kato_span].into_iter().flatten() {
+        if !out_max_rel.is_null() {
+            let at = out_max_rel as usize;
+            if span.0 <= at && at < span.1 {
+                return RGSAFEMATH_ERR_INVALID_ARG;
+            }
+        }
+        if !out_iters.is_null() {
+            let at = out_iters as usize;
+            if span.0 <= at && at < span.1 {
+                return RGSAFEMATH_ERR_INVALID_ARG;
+            }
+        }
+    }
+    let rc = unsafe { store_optional_f64(out_weyl, &report.weyl_eig_bounds) };
+    if rc != RGSAFEMATH_OK {
+        return rc;
+    }
+    let rc = unsafe { store_optional_f64(out_kato, &report.kato_temple_bounds) };
+    if rc != RGSAFEMATH_OK {
+        return rc;
+    }
+    if !out_max_rel.is_null() {
+        unsafe { *out_max_rel = report.max_rel_residual };
+    }
+    if !out_iters.is_null() {
+        unsafe { *out_iters = report.iters_used };
+    }
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sym_gev_subset_refine_cm(
+    a: *const f64,
+    b: *const f64,
+    x: *mut f64,
+    lambda: *mut f64,
+    n: usize,
+    m: usize,
+    max_iters: usize,
+    tol: f64,
+    out_weyl_bounds: *mut f64,
+    out_kato_bounds: *mut f64,
+    out_max_rel_res: *mut f64,
+    out_iters: *mut usize,
+) -> i32 {
+    let nn = match n.checked_mul(n) {
+        Some(nn) => nn,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    if let Err(rc) = f64_span(a, nn) {
+        return rc;
+    }
+    if let Err(rc) = f64_span(b, nn) {
+        return rc;
+    }
+    let nm = match n.checked_mul(m) {
+        Some(nm) => nm,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    let x_span = match f64_span_mut(x, nm) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let lam_span = match f64_span_mut(lambda, m) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(x_span, lam_span) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    for ptr in [out_weyl_bounds, out_kato_bounds, out_max_rel_res] {
+        if ptr.is_null() {
+            continue;
+        }
+        let at = ptr as usize;
+        if (x_span.0 <= at && at < x_span.1) || (lam_span.0 <= at && at < lam_span.1) {
+            return RGSAFEMATH_ERR_INVALID_ARG;
+        }
+    }
+    if !out_iters.is_null() {
+        let at = out_iters as usize;
+        if (x_span.0 <= at && at < x_span.1) || (lam_span.0 <= at && at < lam_span.1) {
+            return RGSAFEMATH_ERR_INVALID_ARG;
+        }
+    }
+    if (!out_weyl_bounds.is_null() && !out_weyl_bounds.is_aligned())
+        || (!out_kato_bounds.is_null() && !out_kato_bounds.is_aligned())
+        || (!out_max_rel_res.is_null() && !out_max_rel_res.is_aligned())
+        || (!out_iters.is_null() && !out_iters.is_aligned())
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let mut x_tmp = vec![0.0; nm];
+    let mut lam_tmp = vec![0.0; m];
+    if nm > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(x, x_tmp.as_mut_ptr(), nm) };
+    }
+    if m > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(lambda, lam_tmp.as_mut_ptr(), m) };
+    }
+    let (a_s, b_s) = match unsafe { sym_pair_views(a, b, n) } {
+        Ok(pair) => pair,
+        Err(rc) => return rc,
+    };
+    let report = match rgsafemath_core::sym_gev_subset_refine_colmajor(
+        a_s,
+        b_s,
+        &mut x_tmp,
+        &mut lam_tmp,
+        n,
+        m,
+        max_iters,
+        tol,
+    ) {
+        Ok(report) => report,
+        Err(err) => return gev_status(err),
+    };
+    if let Err(rc) = optional_f64_avoids(
+        out_weyl_bounds,
+        report.weyl_eig_bounds.len(),
+        &[x_span, lam_span],
+    ) {
+        return rc;
+    }
+    if let Err(rc) = optional_f64_avoids(
+        out_kato_bounds,
+        report.kato_temple_bounds.len(),
+        &[x_span, lam_span],
+    ) {
+        return rc;
+    }
+    let rc = unsafe {
+        store_refine_report(
+            &report,
+            out_weyl_bounds,
+            out_kato_bounds,
+            out_max_rel_res,
+            out_iters,
+        )
+    };
+    if rc != RGSAFEMATH_OK {
+        return rc;
+    }
+    if nm > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(x_tmp.as_ptr(), x, nm) };
+    }
+    if m > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(lam_tmp.as_ptr(), lambda, m) };
+    }
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sym_gev_subset_refine_block2_cm(
+    a: *const f64,
+    s11: *const f64,
+    l11_cm: *const f64,
+    d_scale: *const f64,
+    x: *mut f64,
+    lambda: *mut f64,
+    nb: usize,
+    m: usize,
+    max_iters: usize,
+    tol: f64,
+    out_weyl_bounds: *mut f64,
+    out_kato_bounds: *mut f64,
+    out_max_rel_res: *mut f64,
+    out_iters: *mut usize,
+) -> i32 {
+    let n = match nb.checked_mul(2) {
+        Some(n) => n,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    let nn = match n.checked_mul(n) {
+        Some(nn) => nn,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    let nbs = match nb.checked_mul(nb) {
+        Some(nbs) => nbs,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    if let Err(rc) = f64_span(a, nn) {
+        return rc;
+    }
+    if let Err(rc) = f64_span(s11, nbs) {
+        return rc;
+    }
+    if let Err(rc) = f64_span(l11_cm, nbs) {
+        return rc;
+    }
+    if let Err(rc) = f64_span(d_scale, nb) {
+        return rc;
+    }
+    let nm = match n.checked_mul(m) {
+        Some(nm) => nm,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    let x_span = match f64_span_mut(x, nm) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let lam_span = match f64_span_mut(lambda, m) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(x_span, lam_span) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    for ptr in [out_weyl_bounds, out_kato_bounds, out_max_rel_res] {
+        if ptr.is_null() {
+            continue;
+        }
+        let at = ptr as usize;
+        if (x_span.0 <= at && at < x_span.1) || (lam_span.0 <= at && at < lam_span.1) {
+            return RGSAFEMATH_ERR_INVALID_ARG;
+        }
+    }
+    if !out_iters.is_null() {
+        let at = out_iters as usize;
+        if (x_span.0 <= at && at < x_span.1) || (lam_span.0 <= at && at < lam_span.1) {
+            return RGSAFEMATH_ERR_INVALID_ARG;
+        }
+    }
+    if (!out_weyl_bounds.is_null() && !out_weyl_bounds.is_aligned())
+        || (!out_kato_bounds.is_null() && !out_kato_bounds.is_aligned())
+        || (!out_max_rel_res.is_null() && !out_max_rel_res.is_aligned())
+        || (!out_iters.is_null() && !out_iters.is_aligned())
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let mut x_tmp = vec![0.0; nm];
+    let mut lam_tmp = vec![0.0; m];
+    if nm > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(x, x_tmp.as_mut_ptr(), nm) };
+    }
+    if m > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(lambda, lam_tmp.as_mut_ptr(), m) };
+    }
+    let a_s = match unsafe { view_f64(a, nn) } {
+        Ok(view) => view,
+        Err(rc) => return rc,
+    };
+    let s11_s = match unsafe { view_f64(s11, nbs) } {
+        Ok(view) => view,
+        Err(rc) => return rc,
+    };
+    let l11_s = match unsafe { view_f64(l11_cm, nbs) } {
+        Ok(view) => view,
+        Err(rc) => return rc,
+    };
+    let d_s = match unsafe { view_f64(d_scale, nb) } {
+        Ok(view) => view,
+        Err(rc) => return rc,
+    };
+    let report = match rgsafemath_core::sym_gev_subset_refine_block2_colmajor(
+        a_s,
+        s11_s,
+        l11_s,
+        d_s,
+        &mut x_tmp,
+        &mut lam_tmp,
+        nb,
+        m,
+        max_iters,
+        tol,
+    ) {
+        Ok(report) => report,
+        Err(err) => return gev_status(err),
+    };
+    if let Err(rc) = optional_f64_avoids(
+        out_weyl_bounds,
+        report.weyl_eig_bounds.len(),
+        &[x_span, lam_span],
+    ) {
+        return rc;
+    }
+    if let Err(rc) = optional_f64_avoids(
+        out_kato_bounds,
+        report.kato_temple_bounds.len(),
+        &[x_span, lam_span],
+    ) {
+        return rc;
+    }
+    let rc = unsafe {
+        store_refine_report(
+            &report,
+            out_weyl_bounds,
+            out_kato_bounds,
+            out_max_rel_res,
+            out_iters,
+        )
+    };
+    if rc != RGSAFEMATH_OK {
+        return rc;
+    }
+    if nm > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(x_tmp.as_ptr(), x, nm) };
+    }
+    if m > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(lam_tmp.as_ptr(), lambda, m) };
+    }
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_ogita_aishima_sygev_refine_cm(
+    a: *const f64,
+    b: *const f64,
+    x: *mut f64,
+    lambda: *mut f64,
+    n: usize,
+    max_iters: usize,
+    tol: f64,
+    out_weyl_bounds: *mut f64,
+    out_kato_bounds: *mut f64,
+    out_max_rel_res: *mut f64,
+    out_iters: *mut usize,
+) -> i32 {
+    let nn = match n.checked_mul(n) {
+        Some(nn) => nn,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    if let Err(rc) = f64_span(a, nn) {
+        return rc;
+    }
+    if let Err(rc) = f64_span(b, nn) {
+        return rc;
+    }
+    let x_span = match f64_span_mut(x, nn) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let lam_span = match f64_span_mut(lambda, n) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(x_span, lam_span) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    for ptr in [out_weyl_bounds, out_kato_bounds, out_max_rel_res] {
+        if ptr.is_null() {
+            continue;
+        }
+        let at = ptr as usize;
+        if (x_span.0 <= at && at < x_span.1) || (lam_span.0 <= at && at < lam_span.1) {
+            return RGSAFEMATH_ERR_INVALID_ARG;
+        }
+    }
+    if !out_iters.is_null() {
+        let at = out_iters as usize;
+        if (x_span.0 <= at && at < x_span.1) || (lam_span.0 <= at && at < lam_span.1) {
+            return RGSAFEMATH_ERR_INVALID_ARG;
+        }
+    }
+    if (!out_weyl_bounds.is_null() && !out_weyl_bounds.is_aligned())
+        || (!out_kato_bounds.is_null() && !out_kato_bounds.is_aligned())
+        || (!out_max_rel_res.is_null() && !out_max_rel_res.is_aligned())
+        || (!out_iters.is_null() && !out_iters.is_aligned())
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let mut x_tmp = vec![0.0; nn];
+    let mut lam_tmp = vec![0.0; n];
+    if nn > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(x, x_tmp.as_mut_ptr(), nn) };
+    }
+    if n > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(lambda, lam_tmp.as_mut_ptr(), n) };
+    }
+    let (a_s, b_s) = match unsafe { sym_pair_views(a, b, n) } {
+        Ok(pair) => pair,
+        Err(rc) => return rc,
+    };
+    let report = match rgsafemath_core::ogita_aishima_sygev_refine_colmajor(
+        a_s,
+        b_s,
+        &mut x_tmp,
+        &mut lam_tmp,
+        n,
+        max_iters,
+        tol,
+    ) {
+        Ok(report) => report,
+        Err(err) => return gev_status(err),
+    };
+    if let Err(rc) = optional_f64_avoids(
+        out_weyl_bounds,
+        report.weyl_eig_bounds.len(),
+        &[x_span, lam_span],
+    ) {
+        return rc;
+    }
+    if let Err(rc) = optional_f64_avoids(
+        out_kato_bounds,
+        report.kato_temple_bounds.len(),
+        &[x_span, lam_span],
+    ) {
+        return rc;
+    }
+    let rc = unsafe {
+        store_refine_report(
+            &report,
+            out_weyl_bounds,
+            out_kato_bounds,
+            out_max_rel_res,
+            out_iters,
+        )
+    };
+    if rc != RGSAFEMATH_OK {
+        return rc;
+    }
+    if nn > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(x_tmp.as_ptr(), x, nn) };
+    }
+    if n > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(lam_tmp.as_ptr(), lambda, n) };
+    }
+    RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_solve_refine_cm(
+    a: *const f64,
+    b: *const f64,
+    x: *mut f64,
+    n: usize,
+    nrhs: usize,
+    max_iters: usize,
+    tol: f64,
+    out_max_bwd_err: *mut f64,
+    out_iters: *mut usize,
+) -> i32 {
+    let nn = match n.checked_mul(n) {
+        Some(nn) => nn,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    if let Err(rc) = f64_span(a, nn) {
+        return rc;
+    }
+    let nm = match n.checked_mul(nrhs) {
+        Some(nm) => nm,
+        None => return RGSAFEMATH_ERR_SHAPE,
+    };
+    if let Err(rc) = f64_span(b, nm) {
+        return rc;
+    }
+    let x_span = match f64_span_mut(x, nm) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    let bwd_at = out_max_bwd_err as usize;
+    let iters_at = out_iters as usize;
+    if (!out_max_bwd_err.is_null() && x_span.0 <= bwd_at && bwd_at < x_span.1)
+        || (!out_iters.is_null() && x_span.0 <= iters_at && iters_at < x_span.1)
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if (!out_max_bwd_err.is_null() && !out_max_bwd_err.is_aligned())
+        || (!out_iters.is_null() && !out_iters.is_aligned())
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    if !out_max_bwd_err.is_null()
+        && !out_iters.is_null()
+        && core::ptr::eq(out_max_bwd_err.cast::<u8>(), out_iters.cast::<u8>())
+    {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let mut x_tmp = vec![0.0; nm];
+    if nm > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(x, x_tmp.as_mut_ptr(), nm) };
+    }
+    let (a_s, _) = match unsafe { sym_pair_views(a, a, n) } {
+        Ok(pair) => pair,
+        Err(rc) => return rc,
+    };
+    let b_s = match unsafe { view_f64(b, nm) } {
+        Ok(buf) => buf,
+        Err(rc) => return rc,
+    };
+    match rgsafemath_core::spd_solve_refine_colmajor(a_s, b_s, &mut x_tmp, n, nrhs, max_iters, tol)
+    {
+        Ok((iters, backward)) => {
+            if nm > 0 {
+                unsafe { core::ptr::copy_nonoverlapping(x_tmp.as_ptr(), x, nm) };
+            }
+            if !out_max_bwd_err.is_null() {
+                unsafe { *out_max_bwd_err = backward };
+            }
+            if !out_iters.is_null() {
+                unsafe { *out_iters = iters };
+            }
+            RGSAFEMATH_OK
+        }
+        Err(err) => gev_status(err),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::rgsafemath_abi_version;
+    use super::{
+        RGSAFEMATH_ERR_INVALID_ARG, RGSAFEMATH_ERR_SHAPE, RGSAFEMATH_OK, RgsafemathSum2,
+        rgsafemath_abi_version, rgsafemath_gram_upper_u64, rgsafemath_output_lattice_pack_residues,
+        rgsafemath_ozaki2_dot, rgsafemath_sincospi_slice, rgsafemath_sum2_add,
+        rgsafemath_welford_variance_pop,
+    };
 
     #[test]
     fn abi_version_matches_cargo_pkg_version() {
@@ -2276,5 +3862,124 @@ mod tests {
             format!("{major}.{minor}.{patch}"),
             env!("CARGO_PKG_VERSION")
         );
+    }
+
+    #[test]
+    fn pack_rejects_unrepresentable_mn_before_any_write() {
+        let mut nmod = 99usize;
+        let rc = unsafe {
+            rgsafemath_output_lattice_pack_residues(
+                core::ptr::null(),
+                core::ptr::null(),
+                1usize << 33,
+                1,
+                1usize << 33,
+                0,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                0,
+                &mut nmod,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, RGSAFEMATH_ERR_SHAPE);
+        assert_eq!(nmod, 99);
+    }
+
+    #[test]
+    fn sincos_slice_rejects_aliased_outputs() {
+        let x = [0.0f64];
+        let mut slot = 7.0f64;
+        unsafe { rgsafemath_sincospi_slice(x.as_ptr(), 1, &mut slot, &mut slot) };
+        assert_eq!(slot, 7.0);
+        let mut s = 3.0;
+        let mut c = 4.0;
+        unsafe { rgsafemath_sincospi_slice(x.as_ptr(), 1, &mut s, &mut c) };
+        assert_eq!(s, 0.0);
+        assert_eq!(c, 1.0);
+    }
+
+    #[test]
+    fn sum2_add_ignores_unaligned_accumulator() {
+        let mut raw = [0u8; 64];
+        let ptr = raw.as_mut_ptr().wrapping_add(1) as *mut RgsafemathSum2;
+        unsafe { rgsafemath_sum2_add(ptr, 1.0) };
+        assert!(raw.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn welford_rejects_aliased_outputs() {
+        let mut slot = 5.0;
+        let rc =
+            unsafe { rgsafemath_welford_variance_pop(core::ptr::null(), 0, &mut slot, &mut slot) };
+        assert_eq!(rc, RGSAFEMATH_ERR_INVALID_ARG);
+        assert_eq!(slot, 5.0);
+    }
+
+    #[test]
+    fn ozaki_dot_rejects_aliased_outputs() {
+        let mut slot = 5.0;
+        let rc = unsafe {
+            rgsafemath_ozaki2_dot(
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                &mut slot,
+                &mut slot,
+            )
+        };
+        assert_eq!(rc, RGSAFEMATH_ERR_INVALID_ARG);
+        assert_eq!(slot, 5.0);
+        let mut val = 9.0;
+        let rc = unsafe {
+            rgsafemath_ozaki2_dot(
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                &mut val,
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, RGSAFEMATH_OK);
+        assert_eq!(val, 0.0);
+    }
+
+    #[test]
+    fn gram_rejects_overlapping_outputs() {
+        let mut slot = 11u64;
+        let rc =
+            unsafe { rgsafemath_gram_upper_u64(core::ptr::null(), 0, 1, &mut slot, &mut slot) };
+        assert_eq!(rc, RGSAFEMATH_ERR_INVALID_ARG);
+        assert_eq!(slot, 11);
+    }
+
+    #[test]
+    fn pack_misaligned_moduli_does_not_publish_query_fields() {
+        let a = [1.0f64];
+        let b = [1.0f64];
+        let mut nmod = 99usize;
+        let mut raw = [0u8; 64];
+        let moduli = raw.as_mut_ptr().wrapping_add(1) as *mut u16;
+        let rc = unsafe {
+            rgsafemath_output_lattice_pack_residues(
+                a.as_ptr(),
+                b.as_ptr(),
+                1,
+                1,
+                1,
+                0,
+                core::ptr::null_mut(),
+                0,
+                moduli,
+                8,
+                &mut nmod,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, RGSAFEMATH_ERR_INVALID_ARG);
+        assert_eq!(nmod, 99);
     }
 }

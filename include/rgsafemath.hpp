@@ -20,20 +20,20 @@
 // Prevent implicit FP contraction in inline EFT helpers without leaking a
 // file-scope pragma into consumer translation units and without attaching
 // GCC's optimize("fp-contract=off") attribute (which blocks inlining into -O3
-// callers). Clang scopes `#pragma clang fp contract(off)` to a compound
-// statement; GCC uses a zero-instruction register value barrier on intermediate
-// rounded values.
+// callers). GCC and Clang both honor a zero-instruction SIMD register barrier.
+// On Clang 18, `#pragma clang fp contract(off)` does not override
+// -ffp-contract=fast, so the barrier is used on Clang as well.
 namespace rgsafemath {
 
 namespace detail {
-inline double round_barrier(double x) noexcept {
-#if defined(__GNUC__) && !defined(__clang__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
-    __asm__("" : "+x"(x));
+static inline double round_barrier(double x) noexcept {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
+    __asm__ volatile("" : "+x"(x));
     return x;
-#elif defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__)
-    __asm__("" : "+w"(x));
+#elif defined(__GNUC__) && defined(__aarch64__)
+    __asm__ volatile("" : "+w"(x));
     return x;
-#elif defined(__GNUC__) && !defined(__clang__)
+#elif defined(__GNUC__)
     volatile double v = x;
     return v;
 #else
@@ -52,9 +52,9 @@ inline EftPair two_sum_inline(double a, double b) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-    const double s = a + b;
-    const double v = s - a;
-    const double e = (a - (s - v)) + (b - v);
+    const double s = detail::round_barrier(a + b);
+    const double v = detail::round_barrier(s - a);
+    const double e = (a - detail::round_barrier(s - v)) + (b - v);
     return {s, e};
 }
 
@@ -208,44 +208,103 @@ inline void require_ok(int32_t rc, const char *what) {
     }
 }
 
+/// Shape, domain, and non-finite GEV statuses are invalid arguments. A pivot
+/// breakdown or a zero bordered pivot is a runtime failure.
+inline void require_gev(int32_t rc, const char *what) {
+    if (rc == RGSAFEMATH_OK) {
+        return;
+    }
+    if (rc == RGSAFEMATH_ERR_PIVOT || rc == RGSAFEMATH_ERR_NOT_CONVERGED) {
+        throw std::runtime_error(what);
+    }
+    throw std::invalid_argument(what);
+}
+
+inline std::size_t checked_prod(std::size_t left, std::size_t right, const char *what) {
+    if (left != 0 && right > std::numeric_limits<std::size_t>::max() / left) {
+        throw std::invalid_argument(what);
+    }
+    return left * right;
+}
+
+inline bool byte_ranges_overlap(
+    const void *left, std::size_t left_bytes, const void *right, std::size_t right_bytes) noexcept {
+    if (left == nullptr || right == nullptr || left_bytes == 0 || right_bytes == 0) {
+        return false;
+    }
+    const auto lb = reinterpret_cast<std::uintptr_t>(left);
+    const auto rb = reinterpret_cast<std::uintptr_t>(right);
+    if (lb < rb) {
+        return left_bytes > rb - lb;
+    }
+    return right_bytes > lb - rb;
+}
+
+inline void require_disjoint(
+    const void *left,
+    std::size_t left_n,
+    const void *right,
+    std::size_t right_n,
+    std::size_t elem,
+    const char *what) {
+    const std::size_t left_bytes = checked_prod(left_n, elem, what);
+    const std::size_t right_bytes = checked_prod(right_n, elem, what);
+    if (byte_ranges_overlap(left, left_bytes, right, right_bytes)) {
+        throw std::invalid_argument(what);
+    }
+}
+
 } // namespace detail
 
 /// Batched certified `exp`. Throws `std::invalid_argument` on a null buffer.
 inline void exp_certified_slice(const double *xs, double *out, std::size_t n) {
-    detail::require_ok(rgsafemath_exp_slice(xs, out, n), "rgsafemath::exp_certified_slice failed");
+    const char *what = "rgsafemath::exp_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_exp_slice(xs, out, n), what);
 }
 
 /// Batched certified scaled complementary error function.
 inline void erfcx_certified_slice(const double *xs, double *out, std::size_t n) {
-    detail::require_ok(
-        rgsafemath_erfcx_slice(xs, out, n), "rgsafemath::erfcx_certified_slice failed");
+    const char *what = "rgsafemath::erfcx_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_erfcx_slice(xs, out, n), what);
 }
 
 /// Batched certified `phi1`.
 inline void phi1_certified_slice(const double *xs, double *out, std::size_t n) {
-    detail::require_ok(rgsafemath_phi1_slice(xs, out, n), "rgsafemath::phi1_certified_slice failed");
+    const char *what = "rgsafemath::phi1_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_phi1_slice(xs, out, n), what);
 }
 
 /// Batched certified `phi2`.
 inline void phi2_certified_slice(const double *xs, double *out, std::size_t n) {
-    detail::require_ok(rgsafemath_phi2_slice(xs, out, n), "rgsafemath::phi2_certified_slice failed");
+    const char *what = "rgsafemath::phi2_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_phi2_slice(xs, out, n), what);
 }
 
 /// Batched certified `sin(pi*x)`.
 inline void sinpi_certified_slice(const double *xs, double *out, std::size_t n) {
-    detail::require_ok(
-        rgsafemath_sinpi_slice(xs, out, n), "rgsafemath::sinpi_certified_slice failed");
+    const char *what = "rgsafemath::sinpi_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_sinpi_slice(xs, out, n), what);
 }
 
 /// Batched certified `cos(pi*x)`.
 inline void cospi_certified_slice(const double *xs, double *out, std::size_t n) {
-    detail::require_ok(
-        rgsafemath_cospi_slice(xs, out, n), "rgsafemath::cospi_certified_slice failed");
+    const char *what = "rgsafemath::cospi_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_cospi_slice(xs, out, n), what);
 }
 
 /// Batched certified `(sin(pi*x), cos(pi*x))`.
 inline void sincospi_certified_slice(
-    const double *xs, std::size_t n, double *s_out, double *c_out) noexcept {
+    const double *xs, std::size_t n, double *s_out, double *c_out) {
+    const char *what = "rgsafemath::sincospi_certified_slice failed";
+    detail::require_disjoint(xs, n, s_out, n, sizeof(double), what);
+    detail::require_disjoint(xs, n, c_out, n, sizeof(double), what);
+    detail::require_disjoint(s_out, n, c_out, n, sizeof(double), what);
     rgsafemath_sincospi_slice(xs, n, s_out, c_out);
 }
 
@@ -309,13 +368,24 @@ struct OzakiGemmResult {
     std::vector<double> abs_bound;
 };
 
+/// Row-major `C = A * B` with `A` stored `m x k` and `B` stored `k x n`.
 inline OzakiGemmResult ozaki2_gemm(
     const double *a, const double *b, std::size_t m, std::size_t k, std::size_t n) {
+    const char *what = "rgsafemath::ozaki2_gemm failed";
+    (void)detail::checked_prod(m, k, what);
+    (void)detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
     OzakiGemmResult res;
-    res.value.resize(m * n);
-    res.abs_bound.resize(m * n);
+    res.value.resize(mn);
+    res.abs_bound.resize(mn);
     const int32_t rc = rgsafemath_ozaki2_gemm(
-        a, b, m, k, n, res.value.data(), res.abs_bound.data());
+        a,
+        b,
+        m,
+        k,
+        n,
+        mn == 0 ? nullptr : res.value.data(),
+        mn == 0 ? nullptr : res.abs_bound.data());
     if (rc != RGSAFEMATH_OK) {
         throw std::invalid_argument("rgsafemath::ozaki2_gemm failed");
     }
@@ -419,10 +489,14 @@ inline std::vector<double> gemm_exact_residual(
     std::size_t m,
     std::size_t k,
     std::size_t n) {
-    std::vector<double> out(m * n);
+    const char *what = "rgsafemath::gemm_exact_residual failed";
+    (void)detail::checked_prod(m, k, what);
+    (void)detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    std::vector<double> out(mn);
     detail::require_ok(
         rgsafemath_gemm_exact_residual(a, b, c, m, k, n, out.empty() ? nullptr : out.data()),
-        "rgsafemath::gemm_exact_residual failed");
+        what);
     return out;
 }
 
@@ -458,7 +532,10 @@ inline CenteredCrtI128 centered_crt_gemm_i64(
     std::size_t k,
     std::size_t n,
     CenterMode mode = CenterMode::Mean) {
-    const std::size_t mn = m * n;
+    const char *what = "rgsafemath::centered_crt_gemm_i64 failed";
+    (void)detail::checked_prod(m, k, what);
+    (void)detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
     CenteredCrtI128 out;
     out.hi.resize(mn);
     out.lo.resize(mn);
@@ -473,7 +550,7 @@ inline CenteredCrtI128 centered_crt_gemm_i64(
             mn == 0 ? nullptr : out.hi.data(),
             mn == 0 ? nullptr : out.lo.data(),
             &out.moduli_used),
-        "rgsafemath::centered_crt_gemm_i64 failed");
+        what);
     return out;
 }
 
@@ -484,6 +561,7 @@ struct OutputLatticePacked {
     bool covered = false;
 };
 
+/// Row-major residue packing for `A` (`m x k`) and `B` (`k x n`).
 inline OutputLatticePacked output_lattice_pack_residues(
     const double *a,
     const double *b,
@@ -491,6 +569,10 @@ inline OutputLatticePacked output_lattice_pack_residues(
     std::size_t k,
     std::size_t n,
     bool use_sparse_low_byte = false) {
+    const char *what = "rgsafemath::output_lattice_pack_residues failed";
+    (void)detail::checked_prod(m, k, what);
+    (void)detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
     std::size_t nmod = 0;
     std::int32_t lattice_exp = 0;
     std::int32_t covered = 0;
@@ -516,7 +598,7 @@ inline OutputLatticePacked output_lattice_pack_residues(
     if (!out.covered || nmod == 0) {
         return out;
     }
-    const std::size_t need = nmod * m * n;
+    const std::size_t need = detail::checked_prod(nmod, mn, what);
     out.packed.resize(need);
     out.moduli.resize(nmod);
     detail::require_ok(
@@ -540,7 +622,9 @@ inline OutputLatticePacked output_lattice_pack_residues(
 }
 
 inline void output_lattice_mod_add_inplace(
-    std::uint8_t *acc, const std::uint8_t *rhs, std::size_t n, std::uint16_t modulus) noexcept {
+    std::uint8_t *acc, const std::uint8_t *rhs, std::size_t n, std::uint16_t modulus) {
+    const char *what = "rgsafemath::output_lattice_mod_add_inplace failed";
+    detail::require_disjoint(acc, n, rhs, n, sizeof(std::uint8_t), what);
     rgsafemath_output_lattice_mod_add_inplace(acc, rhs, n, modulus);
 }
 
@@ -551,11 +635,14 @@ inline std::vector<double> output_lattice_finalize_from_residues(
     std::size_t m,
     std::size_t n,
     std::int32_t lattice_exp) {
-    std::vector<double> out(m * n);
+    const char *what = "rgsafemath::output_lattice_finalize_from_residues failed";
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    (void)detail::checked_prod(nmod, mn, what);
+    std::vector<double> out(mn);
     detail::require_ok(
         rgsafemath_output_lattice_finalize_from_residues(
             moduli, nmod, packed, m, n, lattice_exp, out.empty() ? nullptr : out.data()),
-        "rgsafemath::output_lattice_finalize_from_residues failed");
+        what);
     return out;
 }
 
@@ -642,7 +729,7 @@ inline GoalCertRefine goal_cert_pcg_refine(
     out.bounds.var_hi.resize(q);
     out.bounds.var_width.resize(q);
     std::int32_t converged = 0;
-    detail::require_ok(
+    detail::require_gev(
         rgsafemath_goal_cert_pcg_refine(
             k_mat,
             sigma2,
@@ -674,11 +761,15 @@ inline std::vector<double> exact_gemm(
     std::size_t k,
     std::size_t n,
     ExactGemmBackend backend = ExactGemmBackend::Auto) {
-    std::vector<double> out(m * n);
+    const char *what = "rgsafemath::exact_gemm failed";
+    (void)detail::checked_prod(m, k, what);
+    (void)detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    std::vector<double> out(mn);
     detail::require_ok(
         rgsafemath_exact_gemm(
             a, b, m, k, n, static_cast<std::uint32_t>(backend), out.empty() ? nullptr : out.data()),
-        "rgsafemath::exact_gemm failed");
+        what);
     return out;
 }
 
@@ -703,6 +794,9 @@ inline std::vector<double> subspace_angles_rad(
     if (pa == 0 || pb == 0) {
         throw std::invalid_argument("rgsafemath::subspace_angles_rad failed");
     }
+    const char *what = "rgsafemath::subspace_angles_rad failed";
+    (void)detail::checked_prod(m, pa, what);
+    (void)detail::checked_prod(m, pb, what);
     const std::size_t k = pa < pb ? pa : pb;
     std::vector<double> angles(k);
     detail::require_ok(
@@ -821,14 +915,269 @@ inline void ruiz_equilibrate(
     double tol,
     double *out_dr,
     double *out_dc) {
+    const char *what = "rgsafemath::ruiz_equilibrate failed";
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    detail::require_disjoint(a, mn, out_dr, m, sizeof(double), what);
+    detail::require_disjoint(a, mn, out_dc, n, sizeof(double), what);
+    detail::require_disjoint(out_dr, m, out_dc, n, sizeof(double), what);
     detail::require_ok(
-        rgsafemath_ruiz_equilibrate(a, m, n, max_iters, tol, out_dr, out_dc),
-        "rgsafemath::ruiz_equilibrate failed");
+        rgsafemath_ruiz_equilibrate(a, m, n, max_iters, tol, out_dr, out_dc), what);
 }
 
 /// Two-pass DGKS reorthogonalized MGS on a column-major `m x k` matrix. Returns the rank.
-inline std::size_t mgs2_reorthogonalize(double *q, std::size_t m, std::size_t k) noexcept {
+inline std::size_t mgs2_reorthogonalize(double *q, std::size_t m, std::size_t k) {
+    const char *what = "rgsafemath::mgs2_reorthogonalize failed";
+    (void)detail::checked_prod(m, k, what);
     return rgsafemath_mgs2_reorthogonalize(q, m, k);
+}
+
+/// Certified symmetric definite refinement summary.
+///
+/// `weyl_eig_bounds` and `kato_temple_bounds` have one entry per column.
+struct GevRefineResult {
+    std::size_t iters_used;
+    double max_rel_residual;
+    std::vector<double> weyl_eig_bounds;
+    std::vector<double> kato_temple_bounds;
+};
+
+/// Equilibrated SPD iterative-refinement summary. The solution is written in place.
+struct SpdRefineResult {
+    std::size_t iters_used;
+    double max_backward_err;
+};
+
+/// Exact Rayleigh quotient `lambda = xax / xbx` for one column.
+struct ExactRayleighResult {
+    double lambda;
+    double xax;
+    double xbx;
+};
+
+/// Exact single-rounding residual `r = A X - B X diag(lambda)`, row-major `X` and `r`.
+///
+/// `A` and `B` are full symmetric `n x n`. `X` and the result are `n x m`.
+inline std::vector<double> sym_gev_exact_residual(
+    const double *a,
+    const double *b,
+    const double *x,
+    const double *lambda,
+    std::size_t n,
+    std::size_t m) {
+    const char *what = "rgsafemath::sym_gev_exact_residual failed";
+    (void)detail::checked_prod(n, n, what);
+    const std::size_t nm = detail::checked_prod(n, m, what);
+    std::vector<double> out(nm);
+    detail::require_gev(
+        rgsafemath_sym_gev_exact_residual(
+            a, b, x, lambda, n, m, out.empty() ? nullptr : out.data()),
+        what);
+    return out;
+}
+
+/// Exact single-rounding residual `r = A X - B X diag(lambda)`, column-major `X` and `r`.
+///
+/// Column `k` is stored at `x[k * n]`.
+inline std::vector<double> sym_gev_exact_residual_cm(
+    const double *a,
+    const double *b,
+    const double *x,
+    const double *lambda,
+    std::size_t n,
+    std::size_t m) {
+    const char *what = "rgsafemath::sym_gev_exact_residual_cm failed";
+    (void)detail::checked_prod(n, n, what);
+    const std::size_t nm = detail::checked_prod(n, m, what);
+    std::vector<double> out(nm);
+    detail::require_gev(
+        rgsafemath_sym_gev_exact_residual_cm(
+            a, b, x, lambda, n, m, out.empty() ? nullptr : out.data()),
+        what);
+    return out;
+}
+
+/// Exact Rayleigh quotient and the two quadratic forms for one length-`n` column.
+inline ExactRayleighResult sym_gev_exact_rayleigh(
+    const double *a, const double *b, const double *x, std::size_t n) {
+    (void)detail::checked_prod(n, n, "rgsafemath::sym_gev_exact_rayleigh failed");
+    ExactRayleighResult out{0.0, 0.0, 0.0};
+    detail::require_gev(
+        rgsafemath_sym_gev_exact_rayleigh(a, b, x, n, &out.lambda, &out.xax, &out.xbx),
+        "rgsafemath::sym_gev_exact_rayleigh failed");
+    return out;
+}
+
+/// Two-pass modified Gram-Schmidt in the exact `B`-inner product.
+///
+/// `x` is column-major `n x m` and is overwritten by a `B`-orthonormal basis.
+/// Returns `max |x_i^T B x_j - delta_ij|`.
+inline double sym_gev_b_orthonormalize_cm(const double *b, double *x, std::size_t n, std::size_t m) {
+    const char *what = "rgsafemath::sym_gev_b_orthonormalize_cm failed";
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    const std::size_t nm = detail::checked_prod(n, m, what);
+    detail::require_disjoint(b, nn, x, nm, sizeof(double), what);
+    double orth_err = 0.0;
+    detail::require_gev(
+        rgsafemath_sym_gev_b_orthonormalize_cm(b, x, n, m, &orth_err),
+        "rgsafemath::sym_gev_b_orthonormalize_cm failed");
+    return orth_err;
+}
+
+/// Column-major symmetric definite subset refinement. `x` and `lambda` are updated in place.
+inline GevRefineResult sym_gev_subset_refine_cm(
+    const double *a,
+    const double *b,
+    double *x,
+    double *lambda,
+    std::size_t n,
+    std::size_t m,
+    std::size_t max_iters,
+    double tol) {
+    const char *what = "rgsafemath::sym_gev_subset_refine_cm failed";
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    const std::size_t nm = detail::checked_prod(n, m, what);
+    detail::require_disjoint(a, nn, x, nm, sizeof(double), what);
+    detail::require_disjoint(b, nn, x, nm, sizeof(double), what);
+    detail::require_disjoint(a, nn, lambda, m, sizeof(double), what);
+    detail::require_disjoint(b, nn, lambda, m, sizeof(double), what);
+    detail::require_disjoint(x, nm, lambda, m, sizeof(double), what);
+    GevRefineResult out;
+    out.iters_used = 0;
+    out.max_rel_residual = 0.0;
+    out.weyl_eig_bounds.resize(m);
+    out.kato_temple_bounds.resize(m);
+    detail::require_gev(
+        rgsafemath_sym_gev_subset_refine_cm(
+            a,
+            b,
+            x,
+            lambda,
+            n,
+            m,
+            max_iters,
+            tol,
+            m == 0 ? nullptr : out.weyl_eig_bounds.data(),
+            m == 0 ? nullptr : out.kato_temple_bounds.data(),
+            &out.max_rel_residual,
+            &out.iters_used),
+        "rgsafemath::sym_gev_subset_refine_cm failed");
+    return out;
+}
+
+/// Column-major subset refinement for `B = blkdiag(S11, S11)`, `n = 2 * nb`.
+///
+/// `l11_cm` is the column-major lower Cholesky factor of `D_s S11 D_s`.
+inline GevRefineResult sym_gev_subset_refine_block2_cm(
+    const double *a,
+    const double *s11,
+    const double *l11_cm,
+    const double *d_scale,
+    double *x,
+    double *lambda,
+    std::size_t nb,
+    std::size_t m,
+    std::size_t max_iters,
+    double tol) {
+    const char *what = "rgsafemath::sym_gev_subset_refine_block2_cm failed";
+    const std::size_t n = detail::checked_prod(nb, 2, what);
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    const std::size_t nbs = detail::checked_prod(nb, nb, what);
+    const std::size_t nm = detail::checked_prod(n, m, what);
+    detail::require_disjoint(a, nn, x, nm, sizeof(double), what);
+    detail::require_disjoint(s11, nbs, x, nm, sizeof(double), what);
+    detail::require_disjoint(l11_cm, nbs, x, nm, sizeof(double), what);
+    detail::require_disjoint(d_scale, nb, x, nm, sizeof(double), what);
+    detail::require_disjoint(a, nn, lambda, m, sizeof(double), what);
+    detail::require_disjoint(s11, nbs, lambda, m, sizeof(double), what);
+    detail::require_disjoint(l11_cm, nbs, lambda, m, sizeof(double), what);
+    detail::require_disjoint(d_scale, nb, lambda, m, sizeof(double), what);
+    detail::require_disjoint(x, nm, lambda, m, sizeof(double), what);
+    GevRefineResult out;
+    out.iters_used = 0;
+    out.max_rel_residual = 0.0;
+    out.weyl_eig_bounds.resize(m);
+    out.kato_temple_bounds.resize(m);
+    detail::require_gev(
+        rgsafemath_sym_gev_subset_refine_block2_cm(
+            a,
+            s11,
+            l11_cm,
+            d_scale,
+            x,
+            lambda,
+            nb,
+            m,
+            max_iters,
+            tol,
+            m == 0 ? nullptr : out.weyl_eig_bounds.data(),
+            m == 0 ? nullptr : out.kato_temple_bounds.data(),
+            &out.max_rel_residual,
+            &out.iters_used),
+        "rgsafemath::sym_gev_subset_refine_block2_cm failed");
+    return out;
+}
+
+/// Full-spectrum Ogita-Aishima refinement. `x` is column-major `n x n` and is updated in place.
+inline GevRefineResult ogita_aishima_sygev_refine_cm(
+    const double *a,
+    const double *b,
+    double *x,
+    double *lambda,
+    std::size_t n,
+    std::size_t max_iters,
+    double tol) {
+    const char *what = "rgsafemath::ogita_aishima_sygev_refine_cm failed";
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    detail::require_disjoint(a, nn, x, nn, sizeof(double), what);
+    detail::require_disjoint(b, nn, x, nn, sizeof(double), what);
+    detail::require_disjoint(a, nn, lambda, n, sizeof(double), what);
+    detail::require_disjoint(b, nn, lambda, n, sizeof(double), what);
+    detail::require_disjoint(x, nn, lambda, n, sizeof(double), what);
+    GevRefineResult out;
+    out.iters_used = 0;
+    out.max_rel_residual = 0.0;
+    out.weyl_eig_bounds.resize(n);
+    out.kato_temple_bounds.resize(n);
+    detail::require_gev(
+        rgsafemath_ogita_aishima_sygev_refine_cm(
+            a,
+            b,
+            x,
+            lambda,
+            n,
+            max_iters,
+            tol,
+            n == 0 ? nullptr : out.weyl_eig_bounds.data(),
+            n == 0 ? nullptr : out.kato_temple_bounds.data(),
+            &out.max_rel_residual,
+            &out.iters_used),
+        "rgsafemath::ogita_aishima_sygev_refine_cm failed");
+    return out;
+}
+
+/// Equilibrated Cholesky solve of `A X = B` plus exact-residual iterative refinement.
+///
+/// `b` and `x` are column-major `n x nrhs`. `x` must be finite on entry and is overwritten
+/// by the solution.
+inline SpdRefineResult spd_solve_refine_cm(
+    const double *a,
+    const double *b,
+    double *x,
+    std::size_t n,
+    std::size_t nrhs,
+    std::size_t max_iters,
+    double tol) {
+    const char *what = "rgsafemath::spd_solve_refine_cm failed";
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    const std::size_t nr = detail::checked_prod(n, nrhs, what);
+    detail::require_disjoint(a, nn, x, nr, sizeof(double), what);
+    detail::require_disjoint(b, nr, x, nr, sizeof(double), what);
+    SpdRefineResult out{0, 0.0};
+    detail::require_gev(
+        rgsafemath_spd_solve_refine_cm(
+            a, b, x, n, nrhs, max_iters, tol, &out.max_backward_err, &out.iters_used),
+        "rgsafemath::spd_solve_refine_cm failed");
+    return out;
 }
 
 #if defined(__cplusplus) && __cplusplus >= 202002L
@@ -1032,6 +1381,182 @@ inline std::vector<double> gemm_exact_residual(
         m,
         k,
         n);
+}
+
+inline std::vector<double> sym_gev_exact_residual(
+    std::span<const double> a,
+    std::span<const double> b,
+    std::span<const double> x,
+    std::span<const double> lambda,
+    std::size_t n,
+    std::size_t m) {
+    const char *what = "rgsafemath::sym_gev_exact_residual shape mismatch";
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    const std::size_t nm = detail::checked_prod(n, m, what);
+    if (a.size() != nn || b.size() != nn || x.size() != nm || lambda.size() != m) {
+        throw std::invalid_argument(what);
+    }
+    return sym_gev_exact_residual(
+        a.empty() ? nullptr : a.data(),
+        b.empty() ? nullptr : b.data(),
+        x.empty() ? nullptr : x.data(),
+        lambda.empty() ? nullptr : lambda.data(),
+        n,
+        m);
+}
+
+inline std::vector<double> sym_gev_exact_residual_cm(
+    std::span<const double> a,
+    std::span<const double> b,
+    std::span<const double> x,
+    std::span<const double> lambda,
+    std::size_t n,
+    std::size_t m) {
+    const char *what = "rgsafemath::sym_gev_exact_residual_cm shape mismatch";
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    const std::size_t nm = detail::checked_prod(n, m, what);
+    if (a.size() != nn || b.size() != nn || x.size() != nm || lambda.size() != m) {
+        throw std::invalid_argument(what);
+    }
+    return sym_gev_exact_residual_cm(
+        a.empty() ? nullptr : a.data(),
+        b.empty() ? nullptr : b.data(),
+        x.empty() ? nullptr : x.data(),
+        lambda.empty() ? nullptr : lambda.data(),
+        n,
+        m);
+}
+
+inline ExactRayleighResult sym_gev_exact_rayleigh(
+    std::span<const double> a, std::span<const double> b, std::span<const double> x, std::size_t n) {
+    const char *what = "rgsafemath::sym_gev_exact_rayleigh shape mismatch";
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    if (a.size() != nn || b.size() != nn || x.size() != n) {
+        throw std::invalid_argument(what);
+    }
+    return sym_gev_exact_rayleigh(
+        a.empty() ? nullptr : a.data(),
+        b.empty() ? nullptr : b.data(),
+        x.empty() ? nullptr : x.data(),
+        n);
+}
+
+inline double sym_gev_b_orthonormalize_cm(
+    std::span<const double> b, std::span<double> x, std::size_t n, std::size_t m) {
+    const char *what = "rgsafemath::sym_gev_b_orthonormalize_cm shape mismatch";
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    const std::size_t nm = detail::checked_prod(n, m, what);
+    if (b.size() != nn || x.size() != nm) {
+        throw std::invalid_argument(what);
+    }
+    return sym_gev_b_orthonormalize_cm(
+        b.empty() ? nullptr : b.data(), x.empty() ? nullptr : x.data(), n, m);
+}
+
+inline GevRefineResult sym_gev_subset_refine_cm(
+    std::span<const double> a,
+    std::span<const double> b,
+    std::span<double> x,
+    std::span<double> lambda,
+    std::size_t n,
+    std::size_t m,
+    std::size_t max_iters,
+    double tol) {
+    const char *what = "rgsafemath::sym_gev_subset_refine_cm shape mismatch";
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    const std::size_t nm = detail::checked_prod(n, m, what);
+    if (a.size() != nn || b.size() != nn || x.size() != nm || lambda.size() != m) {
+        throw std::invalid_argument(what);
+    }
+    return sym_gev_subset_refine_cm(
+        a.empty() ? nullptr : a.data(),
+        b.empty() ? nullptr : b.data(),
+        x.empty() ? nullptr : x.data(),
+        lambda.empty() ? nullptr : lambda.data(),
+        n,
+        m,
+        max_iters,
+        tol);
+}
+
+inline GevRefineResult sym_gev_subset_refine_block2_cm(
+    std::span<const double> a,
+    std::span<const double> s11,
+    std::span<const double> l11_cm,
+    std::span<const double> d_scale,
+    std::span<double> x,
+    std::span<double> lambda,
+    std::size_t nb,
+    std::size_t m,
+    std::size_t max_iters,
+    double tol) {
+    const char *what = "rgsafemath::sym_gev_subset_refine_block2_cm shape mismatch";
+    const std::size_t n = detail::checked_prod(nb, 2, what);
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    const std::size_t nbs = detail::checked_prod(nb, nb, what);
+    const std::size_t nm = detail::checked_prod(n, m, what);
+    if (a.size() != nn || s11.size() != nbs || l11_cm.size() != nbs || d_scale.size() != nb
+        || x.size() != nm || lambda.size() != m) {
+        throw std::invalid_argument(what);
+    }
+    return sym_gev_subset_refine_block2_cm(
+        a.empty() ? nullptr : a.data(),
+        s11.empty() ? nullptr : s11.data(),
+        l11_cm.empty() ? nullptr : l11_cm.data(),
+        d_scale.empty() ? nullptr : d_scale.data(),
+        x.empty() ? nullptr : x.data(),
+        lambda.empty() ? nullptr : lambda.data(),
+        nb,
+        m,
+        max_iters,
+        tol);
+}
+
+inline GevRefineResult ogita_aishima_sygev_refine_cm(
+    std::span<const double> a,
+    std::span<const double> b,
+    std::span<double> x,
+    std::span<double> lambda,
+    std::size_t n,
+    std::size_t max_iters,
+    double tol) {
+    const char *what = "rgsafemath::ogita_aishima_sygev_refine_cm shape mismatch";
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    if (a.size() != nn || b.size() != nn || x.size() != nn || lambda.size() != n) {
+        throw std::invalid_argument(what);
+    }
+    return ogita_aishima_sygev_refine_cm(
+        a.empty() ? nullptr : a.data(),
+        b.empty() ? nullptr : b.data(),
+        x.empty() ? nullptr : x.data(),
+        lambda.empty() ? nullptr : lambda.data(),
+        n,
+        max_iters,
+        tol);
+}
+
+inline SpdRefineResult spd_solve_refine_cm(
+    std::span<const double> a,
+    std::span<const double> b,
+    std::span<double> x,
+    std::size_t n,
+    std::size_t nrhs,
+    std::size_t max_iters,
+    double tol) {
+    const char *what = "rgsafemath::spd_solve_refine_cm shape mismatch";
+    const std::size_t nn = detail::checked_prod(n, n, what);
+    const std::size_t nm = detail::checked_prod(n, nrhs, what);
+    if (a.size() != nn || b.size() != nm || x.size() != nm) {
+        throw std::invalid_argument(what);
+    }
+    return spd_solve_refine_cm(
+        a.empty() ? nullptr : a.data(),
+        b.empty() ? nullptr : b.data(),
+        x.empty() ? nullptr : x.data(),
+        n,
+        nrhs,
+        max_iters,
+        tol);
 }
 #endif
 

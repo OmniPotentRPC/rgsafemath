@@ -11,6 +11,15 @@ program test_rgsafemath
   real(wp) :: under_a(2), under_b(2), over_x(3), over_y(3)
   real(wp) :: nan_xs(2), nan_xsr(2), nan_ys(2)
   real(wp) :: s_fwd, s_rev, d_fwd, d_rev
+  real(wp) :: ga(2, 2), gb(2, 2), gx(2, 1), glam(1), gres(2, 1)
+  real(wp) :: g_lam, g_xax, g_xbx, g_orth, g_rel, g_bwd
+  real(wp) :: g_weyl(1), g_kato(1), gq(2, 2)
+  real(wp) :: sa(2, 2), sb(2, 1), sx(2, 1)
+  real(wp) :: ga3(3, 3), gb3(3, 3), gx3(3, 2), glam3(2), gres3(3, 2), gres3_ref(3, 2)
+  real(wp) :: sb3(3, 2), sx3(3, 2)
+  real(wp) :: b2_a(2, 2), b2_s11(1, 1), b2_l11(1, 1), b2_d(1)
+  real(wp) :: b2_x(2, 1), b2_lam(1), b2_weyl(1), b2_kato(1), b2_rel
+  integer :: g_iters, b2_iters
   integer(int64) :: nan_bits, canon_bits
   type(rgsafemath_sum2_t) :: acc
   integer :: ierr, idx
@@ -209,6 +218,81 @@ program test_rgsafemath
       transfer(d_rev, nan_bits) /= canon_bits) then
     error stop "repro NaN payload is not canonical"
   end if
+
+  ga = reshape([2.0_wp, 0.0_wp, 0.0_wp, 3.0_wp], [2, 2])
+  gb = reshape([1.0_wp, 0.0_wp, 0.0_wp, 1.0_wp], [2, 2])
+  gq = reshape([3.0_wp, 0.0_wp, 0.0_wp, 4.0_wp], [2, 2])
+  call sym_gev_b_orthonormalize(gb, gq, g_orth, ierr)
+  if (ierr /= 0 .or. g_orth > 1.0e-12_wp) then
+    error stop "sym_gev_b_orthonormalize failed"
+  end if
+
+  gx(:, 1) = [1.0_wp, 1.0e-4_wp]
+  glam(1) = 1.0_wp
+  call sym_gev_exact_residual(ga, gb, gx, glam, gres, ierr)
+  if (ierr /= 0) error stop "sym_gev_exact_residual failed"
+  call sym_gev_exact_rayleigh(ga, gb, gx(:, 1), g_lam, g_xax, g_xbx, ierr)
+  if (ierr /= 0 .or. g_xbx <= 0.0_wp) error stop "sym_gev_exact_rayleigh failed"
+  call sym_gev_subset_refine(ga, gb, gx, glam, 8, 1.0e-12_wp, g_weyl, g_kato, &
+       g_rel, g_iters, ierr)
+  if (ierr /= 0 .or. g_rel > 1.0e-12_wp .or. abs(glam(1) - 2.0_wp) > 1.0e-8_wp) then
+    error stop "sym_gev_subset_refine failed"
+  end if
+
+  gb = reshape([1.0_wp, 2.0_wp, 2.0_wp, 1.0_wp], [2, 2])
+  gx(:, 1) = [1.0_wp, 0.0_wp]
+  call sym_gev_subset_refine(ga, gb, gx, glam, 2, 1.0e-8_wp, g_weyl, g_kato, &
+       g_rel, g_iters, ierr)
+  if (ierr /= 4) error stop "expected SPD pivot breakdown"
+
+  sa = reshape([4.0_wp, 1.0_wp, 1.0_wp, 3.0_wp], [2, 2])
+  sb(:, 1) = [1.0_wp, 1.0_wp]
+  sx = 0.0_wp
+  call spd_solve_refine(sa, sb, sx, 4, 1.0e-14_wp, g_bwd, g_iters, ierr)
+  if (ierr /= 0 .or. abs(sx(1, 1) - 2.0_wp / 11.0_wp) > 1.0e-10_wp .or. &
+      abs(sx(2, 1) - 3.0_wp / 11.0_wp) > 1.0e-10_wp) then
+    error stop "spd_solve_refine failed"
+  end if
+
+  ! Rectangular (3x2) column-major layout verification for eig_cert and spd_solve_refine
+  ga3 = reshape([4.0_wp, 1.0_wp, 2.0_wp, &
+                 1.0_wp, 5.0_wp, 0.0_wp, &
+                 2.0_wp, 0.0_wp, 6.0_wp], [3, 3])
+  gb3 = reshape([2.0_wp, 0.0_wp, 1.0_wp, &
+                 0.0_wp, 3.0_wp, 0.0_wp, &
+                 1.0_wp, 0.0_wp, 4.0_wp], [3, 3])
+  gx3(:, 1) = [1.0_wp, 2.0_wp, 3.0_wp]
+  gx3(:, 2) = [4.0_wp, -1.0_wp, 2.0_wp]
+  glam3 = [2.0_wp, 1.0_wp]
+  gres3_ref(:, 1) = [2.0_wp, -1.0_wp, -6.0_wp]
+  gres3_ref(:, 2) = [9.0_wp, 2.0_wp, 8.0_wp]
+  call sym_gev_exact_residual(ga3, gb3, gx3, glam3, gres3, ierr)
+  if (ierr /= 0 .or. maxval(abs(gres3 - gres3_ref)) > 0.0_wp) then
+    error stop "sym_gev_exact_residual 3x2 col-major layout failed"
+  end if
+
+  sb3(:, 1) = [12.0_wp, 11.0_wp, 20.0_wp]
+  sb3(:, 2) = [19.0_wp, -1.0_wp, 20.0_wp]
+  sx3 = 0.0_wp
+  call spd_solve_refine(ga3, sb3, sx3, 4, 1.0e-14_wp, g_bwd, g_iters, ierr)
+  if (ierr /= 0 .or. maxval(abs(sx3 - gx3)) > 1.0e-12_wp) then
+    error stop "spd_solve_refine 3x2 col-major layout failed"
+  end if
+
+  b2_a = reshape([2.0_wp, 0.0_wp, 0.0_wp, 3.0_wp], [2, 2])
+  b2_s11 = reshape([1.0_wp], [1, 1])
+  b2_l11 = reshape([1.0_wp], [1, 1])
+  b2_d = [1.0_wp]
+  b2_x(:, 1) = [1.0_wp, 0.2_wp]
+  b2_lam = 0.0_wp
+  call sym_gev_subset_refine_block2(b2_a, b2_s11, b2_l11, b2_d, b2_x, b2_lam, &
+       8, 1.0e-12_wp, b2_weyl, b2_kato, b2_rel, b2_iters, ierr)
+  if (ierr /= 0 .or. b2_rel > 1.0e-12_wp .or. abs(b2_lam(1) - 2.0_wp) > 1.0e-8_wp) then
+    error stop "sym_gev_subset_refine_block2 failed"
+  end if
+  call sym_gev_subset_refine_block2(b2_a, b2_s11, b2_l11, b2_d, b2_x, b2_lam, &
+       -1, 1.0e-12_wp, b2_weyl, b2_kato, b2_rel, b2_iters, ierr)
+  if (ierr /= 1) error stop "negative max_iters must return ierr 1"
 
   print *, "Fortran rgsafemath tests PASSED"
 end program test_rgsafemath

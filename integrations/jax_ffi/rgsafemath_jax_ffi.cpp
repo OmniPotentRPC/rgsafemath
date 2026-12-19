@@ -84,17 +84,67 @@ static void for_each_row(std::size_t count, Fn &&fn) {
     }
 }
 
+static ffi::Error CheckedCount(ffi::Span<const int64_t> dims, std::size_t &out);
+
 static ffi::Error ReproSumF64Impl(
     ffi::Buffer<ffi::F64> x, ffi::ResultBuffer<ffi::F64> out) {
-    const std::size_t n = static_cast<std::size_t>(x.element_count());
+    std::size_t n = 0;
+    std::size_t nout = 0;
+    if (auto err = CheckedCount(x.dimensions(), n); err.failure()) {
+        return err;
+    }
+    if (auto err = CheckedCount(out->dimensions(), nout); err.failure()) {
+        return err;
+    }
+    if (nout < 1) {
+        return ffi::Error::InvalidArgument("reduction output is empty");
+    }
+    if ((n > 0 && x.typed_data() == nullptr) || out->typed_data() == nullptr) {
+        return ffi::Error::InvalidArgument("reduction buffer is null");
+    }
     out->typed_data()[0] = rgsafemath_repro_sum(x.typed_data(), n);
     return ffi::Error::Success();
 }
 
 static ffi::Error Sum2F64Impl(
     ffi::Buffer<ffi::F64> x, ffi::ResultBuffer<ffi::F64> out) {
-    const std::size_t n = static_cast<std::size_t>(x.element_count());
+    std::size_t n = 0;
+    std::size_t nout = 0;
+    if (auto err = CheckedCount(x.dimensions(), n); err.failure()) {
+        return err;
+    }
+    if (auto err = CheckedCount(out->dimensions(), nout); err.failure()) {
+        return err;
+    }
+    if (nout < 1) {
+        return ffi::Error::InvalidArgument("reduction output is empty");
+    }
+    if ((n > 0 && x.typed_data() == nullptr) || out->typed_data() == nullptr) {
+        return ffi::Error::InvalidArgument("reduction buffer is null");
+    }
     out->typed_data()[0] = rgsafemath_sum2(x.typed_data(), n);
+    return ffi::Error::Success();
+}
+
+static ffi::Error MulSize(std::size_t a, std::size_t b, std::size_t &out) {
+    if (a != 0 && b > (static_cast<std::size_t>(-1) / a)) {
+        return ffi::Error::InvalidArgument("dimension product overflows size_t");
+    }
+    out = a * b;
+    return ffi::Error::Success();
+}
+
+static ffi::Error CheckedCount(ffi::Span<const int64_t> dims, std::size_t &out) {
+    std::size_t n = 1;
+    for (std::size_t i = 0; i < dims.size(); ++i) {
+        if (dims[i] < 0) {
+            return ffi::Error::InvalidArgument("dimension is negative");
+        }
+        if (auto err = MulSize(n, static_cast<std::size_t>(dims[i]), n); err.failure()) {
+            return err;
+        }
+    }
+    out = n;
     return ffi::Error::Success();
 }
 
@@ -113,9 +163,21 @@ static ffi::Error ValidateRowBatchDims(
             return ffi::Error::InvalidArgument(
                 "row reduction batch dimensions mismatch between input and output");
         }
-        count *= static_cast<std::size_t>(dy[i]);
+        if (dy[i] < 0) {
+            return ffi::Error::InvalidArgument("row reduction dimension is negative");
+        }
+        if (auto err = MulSize(count, static_cast<std::size_t>(dy[i]), count); err.failure()) {
+            return err;
+        }
     }
-    width_out = static_cast<std::size_t>(dx[dx.size() - 1]);
+    if (dx[dx.size() - 1] < 0) {
+        return ffi::Error::InvalidArgument("row reduction width is negative");
+    }
+    const std::size_t width = static_cast<std::size_t>(dx[dx.size() - 1]);
+    if (width != 0 && count > (static_cast<std::size_t>(-1) / width)) {
+        return ffi::Error::InvalidArgument("row reduction index overflows size_t");
+    }
+    width_out = width;
     count_out = count;
     return ffi::Error::Success();
 }
@@ -206,14 +268,45 @@ static ffi::Error Dot2RowsF64Impl(
 
 static ffi::Error ErfcxF64Impl(
     ffi::Buffer<ffi::F64> x, ffi::ResultBuffer<ffi::F64> out) {
-    const std::size_t n = static_cast<std::size_t>(x.element_count());
+    std::size_t n = 0;
+    std::size_t nout = 0;
+    if (auto err = CheckedCount(x.dimensions(), n); err.failure()) {
+        return err;
+    }
+    if (auto err = CheckedCount(out->dimensions(), nout); err.failure()) {
+        return err;
+    }
+    if (nout != n) {
+        return ffi::Error::InvalidArgument("erfcx output length does not match input");
+    }
+    if (n > 0 && (x.typed_data() == nullptr || out->typed_data() == nullptr)) {
+        return ffi::Error::InvalidArgument("erfcx buffer is null");
+    }
     rgsafemath_erfcx_slice(x.typed_data(), out->typed_data(), n);
     return ffi::Error::Success();
 }
 
 static ffi::Error ErfcxDerivF64Impl(
     ffi::Buffer<ffi::F64> x, ffi::Buffer<ffi::F64> y, ffi::ResultBuffer<ffi::F64> out) {
-    const std::size_t n = static_cast<std::size_t>(x.element_count());
+    std::size_t n = 0;
+    std::size_t ny = 0;
+    std::size_t nout = 0;
+    if (auto err = CheckedCount(x.dimensions(), n); err.failure()) {
+        return err;
+    }
+    if (auto err = CheckedCount(y.dimensions(), ny); err.failure()) {
+        return err;
+    }
+    if (auto err = CheckedCount(out->dimensions(), nout); err.failure()) {
+        return err;
+    }
+    if (ny != n || nout != n) {
+        return ffi::Error::InvalidArgument("erfcx_deriv requires equal x, y, and output lengths");
+    }
+    if (n > 0 && (x.typed_data() == nullptr || y.typed_data() == nullptr ||
+                  out->typed_data() == nullptr)) {
+        return ffi::Error::InvalidArgument("erfcx_deriv buffer is null");
+    }
     const double *xp = x.typed_data();
     const double *yp = y.typed_data();
     double *op = out->typed_data();
@@ -239,7 +332,20 @@ static ffi::Error ErfcxDerivF64Impl(
 
 static ffi::Error LambertW0F64Impl(
     ffi::Buffer<ffi::F64> z, ffi::ResultBuffer<ffi::F64> out) {
-    const std::size_t n = static_cast<std::size_t>(z.element_count());
+    std::size_t n = 0;
+    std::size_t nout = 0;
+    if (auto err = CheckedCount(z.dimensions(), n); err.failure()) {
+        return err;
+    }
+    if (auto err = CheckedCount(out->dimensions(), nout); err.failure()) {
+        return err;
+    }
+    if (nout != n) {
+        return ffi::Error::InvalidArgument("lambert_w0 output length does not match input");
+    }
+    if (n > 0 && (z.typed_data() == nullptr || out->typed_data() == nullptr)) {
+        return ffi::Error::InvalidArgument("lambert_w0 buffer is null");
+    }
     const double *zp = z.typed_data();
     double *op = out->typed_data();
     for (std::size_t i = 0; i < n; ++i) {
@@ -263,11 +369,24 @@ static ffi::Error LogSumExpRowsF64Impl(
         if (dx[i] != dy[i]) {
             return ffi::Error::InvalidArgument("log_sum_exp batch dimensions mismatch");
         }
-        count *= static_cast<std::size_t>(dy[i]);
+        if (dy[i] < 0) {
+            return ffi::Error::InvalidArgument("log_sum_exp dimension is negative");
+        }
+        if (auto err = MulSize(count, static_cast<std::size_t>(dy[i]), count); err.failure()) {
+            return err;
+        }
     }
     std::size_t width = 1;
     for (std::size_t i = dy.size(); i < dx.size(); ++i) {
-        width *= static_cast<std::size_t>(dx[i]);
+        if (dx[i] < 0) {
+            return ffi::Error::InvalidArgument("log_sum_exp dimension is negative");
+        }
+        if (auto err = MulSize(width, static_cast<std::size_t>(dx[i]), width); err.failure()) {
+            return err;
+        }
+    }
+    if (width != 0 && count > (static_cast<std::size_t>(-1) / width)) {
+        return ffi::Error::InvalidArgument("log_sum_exp index overflows size_t");
     }
     const double *xp = x.typed_data();
     double *yp = out->typed_data();
@@ -293,7 +412,16 @@ static ffi::Error Ozaki2MatmulBatchedF64Impl(
         if (ad[i] != bd[i] || ad[i] != cd[i]) {
             return ffi::Error::InvalidArgument("ozaki2_matmul batch dimensions mismatch");
         }
-        batch *= static_cast<std::size_t>(ad[i]);
+        if (ad[i] < 0) {
+            return ffi::Error::InvalidArgument("ozaki2_matmul dimension is negative");
+        }
+        if (auto err = MulSize(batch, static_cast<std::size_t>(ad[i]), batch); err.failure()) {
+            return err;
+        }
+    }
+    if (ad[batch_rank] < 0 || ad[batch_rank + 1] < 0 || bd[batch_rank] < 0 ||
+        bd[batch_rank + 1] < 0 || cd[batch_rank] < 0 || cd[batch_rank + 1] < 0) {
+        return ffi::Error::InvalidArgument("ozaki2_matmul dimension is negative");
     }
     const std::size_t m = static_cast<std::size_t>(ad[batch_rank]);
     const std::size_t k = static_cast<std::size_t>(ad[batch_rank + 1]);
@@ -303,12 +431,26 @@ static ffi::Error Ozaki2MatmulBatchedF64Impl(
         static_cast<std::size_t>(cd[batch_rank + 1]) != n) {
         return ffi::Error::InvalidArgument("ozaki2_matmul matrix dimensions mismatch");
     }
+    std::size_t a_stride = 0;
+    std::size_t b_stride = 0;
+    std::size_t c_stride = 0;
+    if (auto err = MulSize(m, k, a_stride); err.failure()) {
+        return err;
+    }
+    if (auto err = MulSize(k, n, b_stride); err.failure()) {
+        return err;
+    }
+    if (auto err = MulSize(m, n, c_stride); err.failure()) {
+        return err;
+    }
+    if ((a_stride != 0 && batch > (static_cast<std::size_t>(-1) / a_stride)) ||
+        (b_stride != 0 && batch > (static_cast<std::size_t>(-1) / b_stride)) ||
+        (c_stride != 0 && batch > (static_cast<std::size_t>(-1) / c_stride))) {
+        return ffi::Error::InvalidArgument("ozaki2_matmul index overflows size_t");
+    }
     const double *ap = a.typed_data();
     const double *bp = b.typed_data();
     double *cp = out->typed_data();
-    const std::size_t a_stride = m * k;
-    const std::size_t b_stride = k * n;
-    const std::size_t c_stride = m * n;
     for (std::size_t i = 0; i < batch; ++i) {
         const int32_t rc = rgsafemath_ozaki2_gemm(
             ap + i * a_stride,

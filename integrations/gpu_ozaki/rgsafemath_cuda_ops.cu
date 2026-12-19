@@ -2,8 +2,10 @@
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 //
 // Device-resident CUDA kernels for rgsafemath (PyTorch & JAX GPU frontends).
-// Zero host transfers, zero synchronization on caller stream, compiled with
-// `--fmad=false` to preserve exact IEEE-754 EFT boundaries.
+// Zero host transfers. Launches stay on the caller stream: no device
+// synchronize and no cudaMemcpy. Multi-block partials use cudaMallocAsync
+// and cudaFreeAsync on that same stream. Compiled with `--fmad=false`
+// to preserve exact IEEE-754 EFT boundaries.
 //
 // Build:
 //   nvcc -O3 -std=c++17 --fmad=false --compiler-options -fPIC -shared \
@@ -1116,50 +1118,54 @@ __global__ void erfcx_deriv_f64_kernel(
             1.0 + inv_x2 * (-1.5 + inv_x2 * (3.75 - 13.125 * inv_x2));
         out[i] = -(INV_SQRT_PI * inv_x2) * poly;
     } else {
-        const Sum2State p = two_prod_dev(2.0 * xi, y[i]);
+        const double yi = y[i];
+        const double lin = (2.0 * xi) * yi;
+        // two_prod's FMA error is NaN when the rounded product is not finite.
+        // Finite erfcx(x) near x = -26.6 already makes 2*x*y overflow, and
+        // Inf * finite does too. Inf minus finite 2/sqrt(pi) stays Inf.
+        // 0*Inf stays NaN. y == 0 with finite x is an exact zero product
+        // even when the intermediate 2*x overflows.
+        if (isnan(lin)) {
+            if (yi == 0.0 && !isnan(xi) && !isinf(xi)) {
+                out[i] = __dadd_rn(-TWO_OVER_SQRT_PI_HI, -TWO_OVER_SQRT_PI_LO);
+            } else if (isnan(xi)) {
+                out[i] = xi;
+            } else if (isnan(yi)) {
+                out[i] = yi;
+            } else {
+                out[i] = lin;
+            }
+            return;
+        }
+        if (isinf(lin)) {
+            out[i] = lin;
+            return;
+        }
+        const Sum2State p = two_prod_dev(2.0 * xi, yi);
         const Sum2State s = two_sum_dev(p.s, -TWO_OVER_SQRT_PI_HI);
         out[i] = __dadd_rn(s.s, __dadd_rn(__dadd_rn(s.c, p.c), -TWO_OVER_SQRT_PI_LO));
     }
 }
 
-// Reusable per-process device scratch pool (zero per-call cudaMalloc/Free).
-struct DeviceScratch {
-    GpuReproPartial *repro = nullptr;
-    Sum2State *sum2 = nullptr;
-    GpuDotPartial *dot = nullptr;
-    int cap = 0;
-};
-static DeviceScratch g_scratch;
+// Stream-ordered partials. Each multi-block call owns its buffer on the
+// caller stream: no process-global scratch, no cudaMalloc/cudaFree device
+// sync, and no cross-stream alias. Partials stay on device (no host copy).
+template <typename T>
+static cudaError_t alloc_partials(int blocks, cudaStream_t stream, T **out) {
+    void *raw = nullptr;
+    const cudaError_t err = cudaMallocAsync(
+        &raw, static_cast<size_t>(blocks) * sizeof(T), stream);
+    *out = static_cast<T *>(raw);
+    return err;
+}
 
-static cudaError_t ensure_scratch(int blocks) {
-    if (blocks <= g_scratch.cap && g_scratch.dot != nullptr) {
-        return cudaSuccess;
+static int finish_async_scratch(void *ptr, cudaStream_t stream, cudaError_t launch_err) {
+    const cudaError_t free_err = cudaFreeAsync(ptr, stream);
+    (void)cudaGetLastError();
+    if (launch_err != cudaSuccess) {
+        return static_cast<int>(launch_err);
     }
-    if (g_scratch.repro) cudaFree(g_scratch.repro);
-    if (g_scratch.sum2) cudaFree(g_scratch.sum2);
-    if (g_scratch.dot) cudaFree(g_scratch.dot);
-    g_scratch.repro = nullptr;
-    g_scratch.sum2 = nullptr;
-    g_scratch.dot = nullptr;
-    g_scratch.cap = 0;
-    cudaError_t e1 = cudaMalloc(&g_scratch.repro, static_cast<size_t>(blocks) * sizeof(GpuReproPartial));
-    if (e1 != cudaSuccess) return e1;
-    cudaError_t e2 = cudaMalloc(&g_scratch.sum2, static_cast<size_t>(blocks) * sizeof(Sum2State));
-    if (e2 != cudaSuccess) {
-        cudaFree(g_scratch.repro);
-        g_scratch.repro = nullptr;
-        return e2;
-    }
-    cudaError_t e3 = cudaMalloc(&g_scratch.dot, static_cast<size_t>(blocks) * sizeof(GpuDotPartial));
-    if (e3 != cudaSuccess) {
-        cudaFree(g_scratch.repro);
-        cudaFree(g_scratch.sum2);
-        g_scratch.repro = nullptr;
-        g_scratch.sum2 = nullptr;
-        return e3;
-    }
-    g_scratch.cap = blocks;
-    return cudaSuccess;
+    return static_cast<int>(free_err);
 }
 
 static int blocks_for(size_t n) {
@@ -1193,12 +1199,15 @@ int rgsafemath_cuda_repro_sum_f64(
         return static_cast<int>(cudaGetLastError());
     }
     const int blocks = blocks_for(n);
-    if (cudaError_t e = ensure_scratch(blocks); e != cudaSuccess) {
-        return static_cast<int>(e);
+    GpuReproPartial *partials = nullptr;
+    const cudaError_t alloc_err = alloc_partials(blocks, stream, &partials);
+    if (alloc_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return static_cast<int>(alloc_err);
     }
-    repro_sum_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, n, g_scratch.repro);
-    repro_sum_stage2_kernel<<<1, kReproBlock, 0, stream>>>(g_scratch.repro, blocks, d_out);
-    return static_cast<int>(cudaGetLastError());
+    repro_sum_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, n, partials);
+    repro_sum_stage2_kernel<<<1, kReproBlock, 0, stream>>>(partials, blocks, d_out);
+    return finish_async_scratch(partials, stream, cudaGetLastError());
 }
 
 int rgsafemath_cuda_repro_sum_rows_f64(
@@ -1220,12 +1229,15 @@ int rgsafemath_cuda_repro_dot_f64(
         return static_cast<int>(cudaGetLastError());
     }
     const int blocks = blocks_for(n);
-    if (cudaError_t e = ensure_scratch(blocks); e != cudaSuccess) {
-        return static_cast<int>(e);
+    GpuDotPartial *partials = nullptr;
+    const cudaError_t alloc_err = alloc_partials(blocks, stream, &partials);
+    if (alloc_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return static_cast<int>(alloc_err);
     }
-    repro_dot_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, d_y, n, g_scratch.dot);
-    repro_dot_stage2_kernel<<<1, 1, 0, stream>>>(g_scratch.dot, blocks, d_out);
-    return static_cast<int>(cudaGetLastError());
+    repro_dot_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, d_y, n, partials);
+    repro_dot_stage2_kernel<<<1, 1, 0, stream>>>(partials, blocks, d_out);
+    return finish_async_scratch(partials, stream, cudaGetLastError());
 }
 
 int rgsafemath_cuda_repro_dot_rows_f64(
@@ -1247,12 +1259,15 @@ int rgsafemath_cuda_sum2_f64(
         return static_cast<int>(cudaGetLastError());
     }
     const int blocks = blocks_for(n);
-    if (cudaError_t e = ensure_scratch(blocks); e != cudaSuccess) {
-        return static_cast<int>(e);
+    Sum2State *partials = nullptr;
+    const cudaError_t alloc_err = alloc_partials(blocks, stream, &partials);
+    if (alloc_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return static_cast<int>(alloc_err);
     }
-    sum2_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, n, g_scratch.sum2);
-    sum2_stage2_kernel<<<1, 1, 0, stream>>>(g_scratch.sum2, blocks, d_out);
-    return static_cast<int>(cudaGetLastError());
+    sum2_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, n, partials);
+    sum2_stage2_kernel<<<1, 1, 0, stream>>>(partials, blocks, d_out);
+    return finish_async_scratch(partials, stream, cudaGetLastError());
 }
 
 int rgsafemath_cuda_sum2_rows_f64(
@@ -1271,12 +1286,15 @@ int rgsafemath_cuda_dot2_f64(
         return static_cast<int>(cudaGetLastError());
     }
     const int blocks = blocks_for(n);
-    if (cudaError_t e = ensure_scratch(blocks); e != cudaSuccess) {
-        return static_cast<int>(e);
+    Sum2State *partials = nullptr;
+    const cudaError_t alloc_err = alloc_partials(blocks, stream, &partials);
+    if (alloc_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return static_cast<int>(alloc_err);
     }
-    dot2_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, d_y, n, g_scratch.sum2);
-    sum2_stage2_kernel<<<1, 1, 0, stream>>>(g_scratch.sum2, blocks, d_out);
-    return static_cast<int>(cudaGetLastError());
+    dot2_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, d_y, n, partials);
+    sum2_stage2_kernel<<<1, 1, 0, stream>>>(partials, blocks, d_out);
+    return finish_async_scratch(partials, stream, cudaGetLastError());
 }
 
 int rgsafemath_cuda_dot2_rows_f64(

@@ -224,7 +224,8 @@ __device__ __forceinline__ int certified_cs_alpha(double norm_scaled, int scale_
     --a;
   }
   if (a > 900) a = 900;
-  if (a < -900) a = -900;
+  // Keep a negative exponent. Clamping it up to -900 increases the
+  // integer and can exceed P/2 (x = 2^1000, s = 14, raw a = -946).
   return a;
 }
 

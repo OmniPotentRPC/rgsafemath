@@ -446,9 +446,23 @@ def repro_dot(
     _require_registered_f64(ax, "repro_dot", target)
     _require_registered_f64(ay, "repro_dot", target)
     if ax.ndim == 0:
+        if not (axis is None or axis == ()):
+            try:
+                a0 = operator.index(axis)
+            except TypeError as exc:
+                raise ValueError(
+                    f"repro_dot reduces exactly one axis, got {axis!r}"
+                ) from exc
+            if a0 not in (-1, 0):
+                raise ValueError(
+                    f"axis {a0} is out of bounds for array of dimension 0"
+                )
         prod = row_fn(ax.reshape((1,)), ay.reshape((1,)))
         return prod.reshape(())
-    norm_ax = _normalize_axes(ax.ndim, axis)[0]
+    axes = _normalize_axes(ax.ndim, axis)
+    if len(axes) != 1:
+        raise ValueError(f"repro_dot reduces exactly one axis, got {axis!r}")
+    norm_ax = axes[0]
     if norm_ax != ax.ndim - 1:
         ax = jnp.moveaxis(ax, norm_ax, -1)
         ay = jnp.moveaxis(ay, norm_ax, -1)
@@ -516,11 +530,12 @@ def lambert_w0(z: jax.Array) -> jax.Array:
 
 
 # ---------------------------------------------------------------------------
-# 4. log_sum_exp (Blanchard-Higham-Higham XLA FFI + overflow-free softmax VJP)
+# 4. log_sum_exp (Blanchard-Higham-Higham XLA FFI + overflow-free softmax JVP)
 # ---------------------------------------------------------------------------
-@jax.custom_vjp
+@jax.custom_jvp
 def _log_sum_exp_ffi(x64: jax.Array) -> jax.Array:
-    out_type = jax.ShapeDtypeStruct((), jnp.float64)
+    # Rows kernel reduces the last axis. Its output rank is input rank minus 1.
+    out_type = jax.ShapeDtypeStruct(x64.shape[:-1], jnp.float64)
     return jax.ffi.ffi_call(
         "rgsafemath_xla_log_sum_exp_rows_f64",
         out_type,
@@ -528,29 +543,31 @@ def _log_sum_exp_ffi(x64: jax.Array) -> jax.Array:
     )(x64)
 
 
-def _lse_fwd(x64: jax.Array):
+@_log_sum_exp_ffi.defjvp
+def _log_sum_exp_jvp(primals, tangents):
+    (x64,) = primals
+    (dx,) = tangents
     y = _log_sum_exp_ffi(x64)
-    return y, (x64, y)
-
-
-def _lse_bwd(res, g):
-    x64, y = res
-    return (g * jnp.exp(x64 - y),)
-
-
-_log_sum_exp_ffi.defvjp(_lse_fwd, _lse_bwd)
+    # custom_vjp cannot be used with jax.jvp. This JVP is linear in dx, so
+    # reverse-mode grad is the transpose: g * exp(x - logsumexp(x)).
+    extra = (1,) * (x64.ndim - y.ndim)
+    y_b = jnp.reshape(y, y.shape + extra)
+    return y, jnp.sum(jnp.exp(x64 - y_b) * dx, axis=-1)
 
 
 def log_sum_exp(x: jax.Array) -> jax.Array:
     arr = jnp.asarray(x)
     _require_registered_f64(arr, "log_sum_exp", "rgsafemath_xla_log_sum_exp_rows_f64")
-    return _log_sum_exp_ffi(arr)
+    # One flattened row makes the rows kernel a full reduction. Reshape's
+    # own VJP restores the input layout, including under vmap.
+    flat = jnp.reshape(arr, (-1,))
+    return _log_sum_exp_ffi(flat)
 
 
 # ---------------------------------------------------------------------------
-# 5. ozaki2_matmul (Ozaki Scheme II CRT GEMM inside XLA + custom_vjp)
+# 5. ozaki2_matmul (Ozaki Scheme II CRT GEMM inside XLA + custom_jvp)
 # ---------------------------------------------------------------------------
-@jax.custom_vjp
+@jax.custom_jvp
 def _ozaki2_matmul_ffi(a64: jax.Array, b64: jax.Array) -> jax.Array:
     if a64.ndim < 2 or b64.ndim < 2:
         raise ValueError(
@@ -569,18 +586,16 @@ def _ozaki2_matmul_ffi(a64: jax.Array, b64: jax.Array) -> jax.Array:
     )(a64, b64)
 
 
-def _ozaki_fwd(a64, b64):
-    return _ozaki2_matmul_ffi(a64, b64), (a64, b64)
-
-
-def _ozaki_bwd(res, g):
-    a64, b64 = res
-    b_t = jnp.swapaxes(b64, -1, -2)
-    a_t = jnp.swapaxes(a64, -1, -2)
-    return _ozaki2_matmul_ffi(g, b_t), _ozaki2_matmul_ffi(a_t, g)
-
-
-_ozaki2_matmul_ffi.defvjp(_ozaki_fwd, _ozaki_bwd)
+@_ozaki2_matmul_ffi.defjvp
+def _ozaki2_matmul_jvp(primals, tangents):
+    a64, b64 = primals
+    da, db = tangents
+    # d(A @ B) = dA @ B + A @ dB. The tangent uses jnp.matmul because the
+    # FFI target has no transpose rule; calling this custom op in the tangent
+    # makes reverse-mode AD raise. jnp.matmul stays on device and transposes
+    # to (G @ B.T, A.T @ G). The primal value still comes from the FFI kernel.
+    primal = _ozaki2_matmul_ffi(a64, b64)
+    return primal, jnp.matmul(da, b64) + jnp.matmul(a64, db)
 
 
 def ozaki2_matmul(a: jax.Array, b: jax.Array) -> jax.Array:

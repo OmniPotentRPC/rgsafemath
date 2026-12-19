@@ -59,16 +59,34 @@ HWY_INLINE void TwoProdV(D d, hn::Vec<D> a, hn::Vec<D> b, hn::Vec<D> &p,
 #if HWY_NATIVE_FMA
   e = hn::MulSub(a, b, p);
 #else
-  // Veltkamp-Dekker exact split when target lacks hardware FMA.
+  // Veltkamp-Dekker split. The 2^27+1 splitter overflows when |a| or |b|
+  // exceeds 2^996. Scale that operand by 2^-512, split, then scale back.
   const auto split = hn::Set(d, 134217729.0);
-  const auto ca = hn::Mul(split, a);
-  const auto ah = hn::Sub(ca, hn::Sub(ca, a));
-  const auto al = hn::Sub(a, ah);
-  const auto cb = hn::Mul(split, b);
-  const auto bh = hn::Sub(cb, hn::Sub(cb, b));
-  const auto bl = hn::Sub(b, bh);
-  const auto t1 = hn::Add(hn::Sub(hn::Mul(ah, bh), p), hn::Mul(ah, bl));
-  e = hn::Add(hn::Add(t1, hn::Mul(al, bh)), hn::Mul(al, bl));
+  const auto big = hn::Set(d, 0x1p996);
+  const auto down = hn::Set(d, 0x1p-512);
+  const auto up = hn::Set(d, 0x1p512);
+  const auto one = hn::Set(d, 1.0);
+  const auto abs_a = hn::AndNot(hn::SignBit(d), a);
+  const auto abs_b = hn::AndNot(hn::SignBit(d), b);
+  const auto a_big = hn::Gt(abs_a, big);
+  const auto b_big = hn::Gt(abs_b, big);
+  const auto as = hn::IfThenElse(a_big, hn::Mul(a, down), a);
+  const auto bs = hn::IfThenElse(b_big, hn::Mul(b, down), b);
+  const auto ca = hn::Mul(split, as);
+  const auto ah = hn::Sub(ca, hn::Sub(ca, as));
+  const auto al = hn::Sub(as, ah);
+  const auto cb = hn::Mul(split, bs);
+  const auto bh = hn::Sub(cb, hn::Sub(cb, bs));
+  const auto bl = hn::Sub(bs, bh);
+  const auto ps = hn::Mul(as, bs);
+  const auto t1 = hn::Add(hn::Sub(hn::Mul(ah, bh), ps), hn::Mul(ah, bl));
+  const auto es = hn::Add(hn::Add(t1, hn::Mul(al, bh)), hn::Mul(al, bl));
+  auto scale = hn::IfThenElse(a_big, up, one);
+  scale = hn::IfThenElse(b_big, hn::Mul(scale, up), scale);
+  hn::Vec<D> s_hi, s_lo;
+  TwoSumV(d, hn::Mul(ps, scale), hn::Mul(es, scale), s_hi, s_lo);
+  e = hn::IfThenElse(a_big, s_lo, es);
+  e = hn::IfThenElse(b_big, s_lo, e);
 #endif
 }
 
@@ -151,8 +169,8 @@ double Sum2Impl(const double *xs, size_t n) {
   TwoSumV(d, s0, s1, ms, me);
   const auto mc = hn::Add(hn::Add(c0, c1), me);
 
-  alignas(64) double lane_s[16];
-  alignas(64) double lane_c[16];
+  alignas(64) double lane_s[HWY_LANES(double)];
+  alignas(64) double lane_c[HWY_LANES(double)];
   hn::StoreU(ms, d, lane_s);
   hn::StoreU(mc, d, lane_c);
 
@@ -212,8 +230,8 @@ double Dot2Impl(const double *x, const double *y, size_t n) {
   TwoSumV(d, s0, s1, ms, me);
   const auto mc = hn::Add(hn::Add(c0, c1), me);
 
-  alignas(64) double lane_s[16];
-  alignas(64) double lane_c[16];
+  alignas(64) double lane_s[HWY_LANES(double)];
+  alignas(64) double lane_c[HWY_LANES(double)];
   hn::StoreU(ms, d, lane_s);
   hn::StoreU(mc, d, lane_c);
 
@@ -349,17 +367,14 @@ static constexpr uint64_t kExp2Hi[32] = {
 };
 
 static constexpr uint64_t kExp2Lo[32] = {
-    0x0000000000000000ULL, 0x3c8a1d73e2a475b4ULL, 0x3c98a62e4adc610aULL,
-    0xbc86c51eb3600000ULL, 0xbc819041b9d78a76ULL, 0xbc8e016e00a2643cULL,
-    0xbc79b07eb6c70573ULL, 0x3c8612e8afad1255ULL, 0x3c76f46ad23182e4ULL,
-    0xbc8e9c23179c2893ULL, 0x3c8ada0911f09ebcULL, 0x3c868189b7a04ef8ULL,
-    0xbc6d4397afec42e2ULL, 0x3c807abe1db13cadULL, 0xbc86324c054647adULL,
-    0xbc8383c17e40b497ULL, 0xbc9bdd3413b26456ULL, 0xbc9730268d68d9e8ULL,
-    0x3c80305d767754f2ULL, 0xbc8051962728557cULL, 0x3c86e9f156864b27ULL,
-    0xbc601377d5c37717ULL, 0x3c8c7c46b071f2beULL, 0x3c9d2f6edb8d41e1ULL,
-    0x3c97a1cd345dcc81ULL, 0xbc75584f7e54ac3bULL, 0x3c811065895048ddULL,
-    0x3c84a9e6c1a89f87ULL, 0xbc82ed02d75b3707ULL, 0xbc81a5cd4f184b5cULL,
-    0xbc8e9c23179c2893ULL, 0x3c99d3e12dd8a18bULL,
+    0x0000000000000000ULL, 0x3c8d73e2a475b465ULL, 0x3c98a62e4adc610bULL, 0xbc96c51039449b3aULL,
+    0xbc819041b9d78a76ULL, 0x3c9e016e00a2643cULL, 0x3c99b07eb6c70573ULL, 0x3c8612e8afad1255ULL,
+    0x3c86f46ad23182e4ULL, 0xbc963aeabf42eae2ULL, 0x3c8ada0911f09ebcULL, 0x3c489b7a04ef80d0ULL,
+    0x3c7d4397afec42e2ULL, 0xbc807abe1db13cadULL, 0x3c96324c054647adULL, 0xbc9383c17e40b497ULL,
+    0xbc9bdd3413b26456ULL, 0xbc816e4786887a99ULL, 0xbc841577ee04992fULL, 0xbc9d4c1dd41532d8ULL,
+    0x3c96e9f156864b27ULL, 0xbc675fc781b57ebcULL, 0x3c7c7c46b071f2beULL, 0xbc9d2f6edb8d41e1ULL,
+    0x3c97a1cd345dcc81ULL, 0xbc75584f7e54ac3bULL, 0x3c811065895048ddULL, 0x3c7503cbd1e949dbULL,
+    0x3c82ed02d75b3707ULL, 0xbc91a5cd4f184b5cULL, 0xbc9e9c23179c2893ULL, 0x3c99d3e12dd8a18bULL
 };
 
 void ExpSliceImpl(const double *xs, double *out, size_t n) {
@@ -370,14 +385,14 @@ void ExpSliceImpl(const double *xs, double *out, size_t n) {
   const auto v_lo = hn::Set(d, -706.0);
   const auto v_hi = hn::Set(d, 709.0);
   const auto v_inv = hn::Set(d, bits_to_f64(0x40471547652b82feULL));
-  const auto v_ln2_hi = hn::Set(d, bits_to_f64(0x3f962e42fef00000ULL));
-  const auto v_ln2_lo = hn::Set(d, bits_to_f64(0x3d8473de6af278edULL));
-  const auto v_ln2_lo2 = hn::Set(d, bits_to_f64(0xb99d7a7335810000ULL));
+  const auto v_ln2_hi = hn::Set(d, bits_to_f64(0x3f962e42ff000000ULL));
+  const auto v_ln2_lo = hn::Set(d, bits_to_f64(0xbd7718432a1b0e26ULL));
+  const auto v_ln2_lo2 = hn::Set(d, bits_to_f64(0xba09ff0342542fc3ULL));
   const auto v_c2 = hn::Set(d, bits_to_f64(0x3fe0000000000000ULL));
-  const auto v_c3 = hn::Set(d, bits_to_f64(0x3fc5555555555555ULL));
-  const auto v_c4 = hn::Set(d, bits_to_f64(0x3fa5555555555555ULL));
-  const auto v_c5 = hn::Set(d, bits_to_f64(0x3f811111111110f7ULL));
-  const auto v_c6 = hn::Set(d, bits_to_f64(0x3f56c16c16c16ae3ULL));
+  const auto v_c3 = hn::Set(d, bits_to_f64(0x3fc555555554afd0ULL));
+  const auto v_c4 = hn::Set(d, bits_to_f64(0x3fa55555555534c2ULL));
+  const auto v_c5 = hn::Set(d, bits_to_f64(0x3f8111156a7aa42dULL));
+  const auto v_c6 = hn::Set(d, bits_to_f64(0x3f56c16f8ee77865ULL));
   const auto v_31 = hn::Set(di, 31);
   const auto v_bias = hn::Set(di, 1023);
 

@@ -69,7 +69,8 @@ Every other build, including =no_std=, uses the portable residual path.
 * Layer 5: Rank-invariant ReproAcc, half precision, and HPC/ML bindings
 
 =ReproAcc= is a 552-byte =no_std=, =#[repr(C)]= signed superaccumulator.
-It uses =67= radix-\(2^{32}\) =i64= limbs spanning exponents \([-1074, 1023]\).
+It uses =67= radix-\(2^{32}\) =i64= limbs.
+Bit 0 has weight =2^-1074= and bit 2143 has weight =2^1069=.
 =.merge()= is associative and commutative; =.finalize()= rounds nearest-even.
 Reductions are 0-bit identical across OpenMP/Rayon threads and MPI ranks.
 This includes zero-code-change =LD_PRELOAD= PMPI interposition.
@@ -82,10 +83,15 @@ Zero-heap =Eigen<dd64>= and =Eigen<Interval>= provide custom C++ scalars.
 =repro_sum= performs reproducible finite summation with one rounding.
 It rounds the exact sum once to nearest-even.
 Canonical quiet NaN is =0x7ff8_0000_0000_0000=.
-=repro_dot= is a different contract.
-Ordinary products use one =two_prod= and then =ReproAcc=.
-Underflow or overflow products use a lazy exact base-2^-2148 accumulator.
+=repro_dot= rounds the exact dot once, to nearest even.
+It is not the 552-byte =repro_sum= partition.
+Ordinary products use one =two_prod_fma= and then =ReproAcc= (hardware FMA under
+=std=, Veltkamp-Dekker =two_prod= under =no_std=).
+Finite products outside =[54, 2046]= use a lazy exact base-2^-2148 accumulator.
+The band includes subnormals, underflow, overflow, and cancellation.
+Under =no_std= the fast band is tighter.
 Both paths end with the same single nearest-even rounding.
+Any NaN is the canonical quiet NaN.
 On AVX-512F hosts, =ReproAcc::add_slice= runs an adaptive 2-limb vector pass.
 That fast path handles same-limb streams with signed-mantissa lanes.
 Mixed-exponent streams (=std=, >= 2048 values left) hand off to 4096 buckets.
@@ -144,8 +150,9 @@ The sparse panel contracts only the supported entries.
 Its six center modes change the proved radius, not the integer.
 MPI reduces packed output-lattice residues with a commutative =MPI_Op=.
 The root rounds only after that reduction.
-=goal_cert_gp_posterior= turns a coarse SPD preconditioner, for example an
-Ozaki-II Cholesky factor, into a sharp Loewner posterior interval.
+=goal_cert_gp_posterior= turns a coarse SPD preconditioner into intervals.
+An Ozaki-II Cholesky factor is one allowed preconditioner.
+The intervals are outward-rounded Loewner bounds on mean and variance.
 The residual is =gemm_exact_residual= and the grams are =repro_dot=.
 =goal_cert_pcg_refine= runs PCG only on columns past =(tau_mu, tau_var)=.
 

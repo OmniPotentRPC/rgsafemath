@@ -153,8 +153,9 @@ if get_option('build_tests')
       dependencies: [rgsafemath_dep, mpi_dep],
     )
     mpi_probe = run_command(mpiexec, '--version', check: false)
-    mpi_banner = mpi_probe.stdout() + mpi_probe.stderr()
-    if mpi_banner.contains('Open MPI') or mpi_banner.contains('OpenRTE') or mpi_banner.contains('PRRTE') or mpi_banner.contains('PRTE')
+    mpi_real = run_command('readlink', '-f', mpiexec.full_path(), check: false)
+    mpi_banner = (mpi_probe.stdout() + ' ' + mpi_probe.stderr() + ' ' + mpiexec.full_path() + ' ' + mpi_real.stdout()).to_lower()
+    if mpi_banner.contains('open mpi') or mpi_banner.contains('openmpi') or mpi_banner.contains('openrte') or mpi_banner.contains('prrte') or mpi_banner.contains('prte')
       mpi_args = ['--bind-to', 'none', '--oversubscribe', '-n', '4', mpi_test]
     else
       mpi_args = ['-n', '4', mpi_test]
@@ -163,6 +164,10 @@ if get_option('build_tests')
       'mpi_output_lattice',
       mpiexec,
       args: mpi_args,
+      env: {
+        'PRTE_MCA_rmaps_default_mapping_policy': ':oversubscribe',
+        'OMPI_MCA_rmaps_base_oversubscribe': '1',
+      },
       is_parallel: false,
       timeout: 120,
     )

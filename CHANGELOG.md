@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-19
+
 ### Added
 - Use `rgsafemath.blue_norm2_rows` to compute a length for every row of a NumPy array. It preserves the leading dimensions, accepts strided input and applies the same compensated reduction as `blue_norm2` to each row. The [force example](https://rgsafemath.rgoswami.me/tutorials/getting_started_python.html) covers a trajectory with widely separated scales.
 

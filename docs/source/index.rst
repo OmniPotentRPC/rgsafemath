@@ -17,7 +17,7 @@ rgsafemath
        and strict-device JAX CUDA XLA FFI / PyTorch zero-host-copy.
      </p>
      <div class="rgsm-hero-pills">
-       <span>v0.8.1</span>
+       <span>v0.9.0</span>
        <span>8 Archs / 0-Bit Diff</span>
        <span>Exact GEMM + Goal Cert</span>
        <span>ReproAcc Beats xsum</span>

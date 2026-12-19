@@ -2,7 +2,7 @@ project(
   'rgsafemath',
   'c', 'cpp',
   # [[[cog import rgsafemath_version as v; cog.outl(f"  version: '{v.VERSION}',")]]]
-  version: '0.8.1',
+  version: '0.9.0',
   # [[[end]]]
   license: 'MIT',
   meson_version: '>=1.1.0',

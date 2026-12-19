@@ -20,5 +20,6 @@
 .pytest_cache/
 .snakemake/
 .tools/
+.work/
 .venv/
 crates/rgsafemath-python/Cargo.lock

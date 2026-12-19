@@ -1,0 +1,10 @@
+# Snakemake profile for running inside an existing Slurm allocation or on an
+# EESSI workstation (matches stackhands/easybuild-workflow-template).
+# Usage:
+#   uv run --no-project --with snakemake --with pyyaml \
+#     snakemake --profile profiles/slurm verify
+rerun-incomplete: true
+printshellcmds: true
+keep-going: false
+latency-wait: 60
+cores: all

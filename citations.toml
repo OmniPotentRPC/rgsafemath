@@ -43,18 +43,18 @@ bibtex = '''@article{ogitaAccurateSumDot2005,
 
 [[entries]]
 key = "ozaki_2025_scheme2"
-label = "Ozaki et al. (2025)"
+label = "Ozaki et al. (2026)"
 own = false
 always = false
-doi = "10.1007/s11075-025-02096-2"
-citation = "Ozaki, Uchino, & Imamura, Numerical Algorithms (2025)"
+doi = "10.1177/10943420261467787"
+citation = "Ozaki, Uchino, & Imamura, Int. J. High Perform. Comput. Appl. (2026)"
 trigger = "CRT-based exact/certified matrix multiplication (ozaki2_gemm, ozaki2_dot)"
-bibtex = '''@article{ozakiSchemeII2025,
+bibtex = '''@article{ozakiSchemeII2026,
   author  = {Ozaki, Katsuhisa and Uchino, Yuki and Imamura, Toshiyuki},
-  title   = {Ozaki Scheme II: A GEMM-oriented Emulation of Floating-point Matrix Multiplication Using an RNS},
-  journal = {Numerical Algorithms},
-  year    = {2025},
-  doi     = {10.1007/s11075-025-02096-2}
+  title   = {Ozaki scheme II: A GEMM-oriented emulation of floating-point matrix multiplication using an integer modular technique},
+  journal = {The International Journal of High Performance Computing Applications},
+  year    = {2026},
+  doi     = {10.1177/10943420261467787}
 }'''
 
 [[entries]]

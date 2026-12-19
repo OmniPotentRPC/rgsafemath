@@ -90,8 +90,8 @@ pub struct GevRefineReport {
     pub max_b_orth_err: f64,
     /// Weyl bound `||r||_{B^{-1}} / sqrt(x^T B x)` for each column.
     pub weyl_eig_bounds: Vec<f64>,
-    /// Kato-Temple bound for each column. Equals the Weyl bound unless a
-    /// complete set of pairwise-disjoint Weyl disks is known.
+    /// Recentered Kato-Temple bound for each column. Falls back to the
+    /// Weyl bound when the spectrum or exact Rayleigh center cannot be isolated.
     pub kato_temple_bounds: Vec<f64>,
     /// Every column meets `tol` and the normalization test.
     pub converged: bool,
@@ -1997,56 +1997,82 @@ fn residual_b_norm(
     Ok(add_up(norm, margin))
 }
 
-fn disks_are_disjoint(lambda: &[f64], weyl: &[f64]) -> bool {
-    let n = lambda.len();
-    if weyl.len() != n || n < 2 {
-        return false;
+/// Upper bound on |x^T A x / x^T B x - center| from the rounded forms.
+/// Both quadratic forms have each been accumulated exactly and rounded once.
+/// Use fused endpoint differences to avoid cancellation in a ratio minus center.
+fn rayleigh_shift_bound(center: f64, a: f64, b: f64) -> f64 {
+    if !center.is_finite() || !a.is_finite() || !b.is_finite() {
+        return f64::INFINITY;
     }
-    for i in 0..n {
-        if !lambda[i].is_finite() || !weyl[i].is_finite() || weyl[i] < 0.0 {
-            return false;
+    let (a_lo, a_hi) = (next_down(a), next_up(a));
+    let (b_lo, b_hi) = (next_down(b), next_up(b));
+    if b_lo <= 0.0 || !b_hi.is_finite() || !a_lo.is_finite() || !a_hi.is_finite() {
+        return f64::INFINITY;
+    }
+    let (q_lo, q_hi) = if center >= 0.0 {
+        (b_hi, b_lo)
+    } else {
+        (b_lo, b_hi)
+    };
+    let lo = fma_f64(-center, q_lo, a_lo);
+    let hi = fma_f64(-center, q_hi, a_hi);
+    if !lo.is_finite() || !hi.is_finite() {
+        return f64::INFINITY;
+    }
+    div_up(next_up(lo.abs().max(hi.abs())), b_lo)
+}
+
+/// Tighten only when distinct Weyl disks enclose the full spectrum. Once
+/// ordered by center, disjoint intervals have strictly ordered endpoints:
+/// the closest exterior interval must then be a neighbor on either side.
+fn recentered_kato_temple(lambda: &[f64], weyl: &[f64], shift: &[f64]) -> Vec<f64> {
+    let mut out = weyl.to_vec();
+    let n = lambda.len();
+    if n < 2
+        || weyl.len() != n
+        || shift.len() != n
+        || !all_finite(lambda)
+        || weyl.iter().any(|&r| !r.is_finite() || r < 0.0)
+    {
+        return out;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by(|&i, &j| lambda[i].total_cmp(&lambda[j]));
+    if !order.windows(2).all(|pair| {
+        let (i, j) = (pair[0], pair[1]);
+        abs_diff_down(lambda[i], lambda[j]) > add_up(weyl[i], weyl[j])
+    }) {
+        return out;
+    }
+    for (slot, &i) in order.iter().enumerate() {
+        let rho = weyl[i];
+        let d = shift[i];
+        if !d.is_finite() || d < 0.0 || d >= rho {
+            continue;
         }
-        for j in (i + 1)..n {
-            let gap = abs_diff_down(lambda[i], lambda[j]);
-            let rad = add_up(weyl[i], weyl[j]);
-            if !(gap > rad) {
-                return false;
+        let distance = |j| sub_down(abs_diff_down(lambda[i], lambda[j]), weyl[j]);
+        let left = if slot > 0 {
+            distance(order[slot - 1])
+        } else {
+            f64::INFINITY
+        };
+        let right = if slot + 1 < n {
+            distance(order[slot + 1])
+        } else {
+            f64::INFINITY
+        };
+        let gap = sub_down(left.min(right), d);
+        // The target is within rho+d of the exact expectation, while all
+        // other eigenvalues are at least gap away. Centering at the exact
+        // expectation cannot increase the residual variance.
+        if gap > add_up(rho, d) {
+            let bound = add_up(d, div_up(mul_up(rho, rho), gap));
+            if bound.is_finite() {
+                out[i] = rho.min(bound);
             }
         }
     }
-    true
-}
-
-/// Kato-Temple radius. A subset, an overlapping disk, or an underflowed
-/// square falls back to the Weyl bound so the result stays an upper bound.
-fn kato_temple(lambda: &[f64], weyl: &[f64], k: usize, full_spectrum: bool) -> f64 {
-    let rho = weyl[k];
-    if !full_spectrum || !rho.is_finite() || lambda.len() != weyl.len() || lambda.len() < 2 {
-        return rho;
-    }
-    if !disks_are_disjoint(lambda, weyl) {
-        return rho;
-    }
-    let theta = lambda[k];
-    let mut sep = f64::INFINITY;
-    for (j, &theta_j) in lambda.iter().enumerate() {
-        if j == k {
-            continue;
-        }
-        let gap_j = sub_down(abs_diff_down(theta, theta_j), weyl[j]);
-        if gap_j < sep {
-            sep = gap_j;
-        }
-    }
-    if !(sep.is_finite() && sep > rho) {
-        return rho;
-    }
-    let numer = mul_up(rho, rho);
-    if numer == 0.0 || !numer.is_finite() {
-        return rho;
-    }
-    let kt = div_up(numer, sep);
-    if kt.is_finite() { kt.min(rho) } else { rho }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -2369,14 +2395,22 @@ fn finish_report(
     ws: &mut RefineWorkspace,
 ) -> Result<GevRefineReport, ExactGevError> {
     let mut weyl = vec![0.0_f64; m];
+    let mut rayleigh_shift = if m == n && m >= 2 {
+        vec![0.0_f64; m]
+    } else {
+        Vec::new()
+    };
     let mut max_rel = 0.0_f64;
     let mut converged = true;
     let limit = normalization_tol();
     let delta = ws.factor_delta;
     for k in 0..m {
         load_column(ws, x_cm, k, n);
-        let (lam, _, xbx) = rayleigh_forms(a, overlap, &ws.column, n)?;
+        let (lam, xax, xbx) = rayleigh_forms(a, overlap, &ws.column, n)?;
         lambda[k] = lam;
+        if !rayleigh_shift.is_empty() {
+            rayleigh_shift[k] = rayleigh_shift_bound(lam, xax, xbx);
+        }
         let view = measure_column(a, overlap, ws, lam, n);
         let norm = overlap_residual_norm(overlap, &ws.residual, &mut ws.dr, &mut ws.y)?;
         weyl[k] = apply_weyl(norm, xbx, delta);
@@ -2385,10 +2419,11 @@ fn finish_report(
             converged = false;
         }
     }
-    let mut kato = vec![0.0_f64; m];
-    for k in 0..m {
-        kato[k] = kato_temple(lambda, &weyl, k, m == n);
-    }
+    let kato = if rayleigh_shift.is_empty() {
+        weyl.clone()
+    } else {
+        recentered_kato_temple(lambda, &weyl, &rayleigh_shift)
+    };
     Ok(GevRefineReport {
         iters_used,
         max_rel_residual: max_rel,
@@ -4227,5 +4262,26 @@ mod tests {
         );
         assert!(ws_bad.column.iter().all(|value| value.is_finite()));
         assert!(lam_bad.is_finite());
+    }
+    #[test]
+    fn kato_temple_encloses_non_dyadic_exact_eigenvalue() {
+        let a = diagonal(&[1.0, 2.0]);
+        let b = diagonal(&[3.0, 1.0]);
+        let mut x = eye(2);
+        let mut lambda = [0.0; 2];
+        let report =
+            sym_gev_subset_refine_colmajor(&a, &b, &mut x, &mut lambda, 2, 2, 0, 0.0).unwrap();
+        assert_eq!(lambda[0].to_bits(), 0x3fd5_5555_5555_5555);
+        assert_eq!(lambda[1], 2.0);
+        // The analytic error is exactly (1/3)*2^-54. The dyadic below
+        // is its binary64 ceiling (the float 1/3 rounds down).
+        let exact_error_up = super::next_up((1.0 / 3.0) * pow2(-54));
+        assert!(
+            report.kato_temple_bounds[0] >= exact_error_up,
+            "KT {:e}, Weyl {:e}, true error upper {:e}",
+            report.kato_temple_bounds[0],
+            report.weyl_eig_bounds[0],
+            exact_error_up,
+        );
     }
 }

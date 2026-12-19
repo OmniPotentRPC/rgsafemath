@@ -230,7 +230,8 @@ pub fn erfcx_certified(x: f64) -> f64 {
         return hi + lo;
     }
     let ax = -x;
-    if ax > 26.628_735_713_751_484 {
+    // 2*exp(x*x) first overflows at this binary64. The previous float stays finite.
+    if ax >= 26.628_735_713_751_492 {
         return f64::INFINITY;
     }
     let (x2_hi, x2_lo) = two_prod_fma(ax, ax);
@@ -593,7 +594,8 @@ pub fn phi1_certified(x: f64) -> f64 {
     if x < -40.0 {
         return -1.0 / x;
     }
-    if x > 716.0 {
+    // phi_1(x) ~ exp(x)/x first overflows at this binary64, not at 716.
+    if x >= 716.356_891_387_817_9 {
         return f64::INFINITY;
     }
     if x <= 709.0 {
@@ -919,22 +921,36 @@ pub fn sinhc_pair_certified(x: f64) -> (f64, f64) {
         return (sinhc, e_val);
     }
     if ax <= 680.0 {
-        let ep = exp_certified(ax);
-        let em = exp_certified(-ax);
-        let sh = 0.5 * (ep - em);
-        let ch = 0.5 * (ep + em);
-        let sinhc = sh / ax;
-        let e_val = (ax * ch - sh) / (ax * ax * ax);
-        return (sinhc, e_val);
+        // Double-double sinh and cosh, so x*cosh(x) - sinh(x) keeps the cancelled bits.
+        let ep = exp_dd(ax);
+        let em = exp_dd(-ax);
+        let sh = dd_mul((0.5, 0.0), dd_add(ep, (-em.0, -em.1)));
+        let ch = dd_mul((0.5, 0.0), dd_add(ep, em));
+        let sinhc = dd_div(sh, (ax, 0.0));
+        let (x2_hi, x2_lo) = two_prod_fma(ax, ax);
+        let x3 = dd_mul((x2_hi, x2_lo), (ax, 0.0));
+        let num = dd_add(dd_mul((ax, 0.0), ch), (-sh.0, -sh.1));
+        let e_dd = dd_div(num, x3);
+        return (sinhc.0 + sinhc.1, e_dd.0 + e_dd.1);
     }
-    // Overflow-safe shifted scaling for ax > 680 (exp(-2*ax) == 0 in binary64).
-    // Compute e_val directly from t so E(x) stays finite for |x| in [717, 723.6]
-    // where sinhc(x) itself genuinely overflows binary64.
+    // Both sinh(x)/x (~ exp(x)/(2x)) and (x*cosh(x)-sinh(x))/x^3 (~ exp(x)/(2x^2))
+    // overflow f64::MAX well before x = 730 (thresholds ~717.05 and ~723.65), so guard
+    // early to keep ax - SHIFT strictly inside exp_dd_unscaled's |x| <= 750 contract.
+    if ax >= 730.0 {
+        return (f64::INFINITY, f64::INFINITY);
+    }
+    // Shift by 16 so exp(ax - 16) stays inside exp_dd_unscaled (|x| <= 750).
+    // exp(-2*ax) is 0 in binary64 here, so both components are pure exponentials.
     const SHIFT: f64 = 16.0;
-    let t = exp_certified(ax - SHIFT);
-    let half_exp_shift = 0.5 * exp_certified(SHIFT);
-    let sinhc = (t / ax) * half_exp_shift;
-    let e_val = ((t / (ax * ax)) * ((ax - 1.0) / ax)) * half_exp_shift;
+    let (th, tl, m) = exp_dd_unscaled(ax - SHIFT);
+    let half = dd_mul(exp_dd(SHIFT), (0.5, 0.0));
+    let q = dd_div(dd_mul((th, tl), half), (ax, 0.0));
+    let sinhc = scale_pow2_exact_or_ro(q.0, q.1, m);
+    let (x2_hi, x2_lo) = two_prod_fma(ax, ax);
+    let x3 = dd_mul((x2_hi, x2_lo), (ax, 0.0));
+    let num = dd_mul(dd_mul((th, tl), half), (ax - 1.0, 0.0));
+    let qe = dd_div(num, x3);
+    let e_val = scale_pow2_exact_or_ro(qe.0, qe.1, m);
     (sinhc, e_val)
 }
 

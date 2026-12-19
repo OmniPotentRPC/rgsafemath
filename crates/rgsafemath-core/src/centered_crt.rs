@@ -150,7 +150,7 @@ fn isqrt_floor_u128(n: u128) -> u128 {
     if n < 2 {
         return n;
     }
-    let mut x = 1u128 << ((128 - n.leading_zeros()) / 2);
+    let mut x = 1u128 << (128 - n.leading_zeros()).div_ceil(2);
     loop {
         let q = n / x;
         let (sum, ov) = x.overflowing_add(q);
@@ -330,6 +330,106 @@ fn select_modulus_count(radius: u128) -> Result<(usize, u128), CenteredCrtError>
     Err(CenteredCrtError::RadiusExceedsBasis)
 }
 
+#[derive(Clone, Copy)]
+struct I256 {
+    lo: u128,
+    hi: u128,
+}
+
+fn i256_from_i128(v: i128) -> I256 {
+    if v < 0 {
+        I256 {
+            lo: v as u128,
+            hi: u128::MAX,
+        }
+    } else {
+        I256 {
+            lo: v as u128,
+            hi: 0,
+        }
+    }
+}
+
+fn i256_add(a: I256, b: I256) -> I256 {
+    let (lo, c) = a.lo.overflowing_add(b.lo);
+    I256 {
+        lo,
+        hi: a.hi.wrapping_add(b.hi).wrapping_add(u128::from(c)),
+    }
+}
+
+fn i256_neg(a: I256) -> I256 {
+    let (lo, c) = (!a.lo).overflowing_add(1);
+    I256 {
+        lo,
+        hi: (!a.hi).wrapping_add(u128::from(c)),
+    }
+}
+
+fn i256_mul_i128(a: i128, b: i128) -> I256 {
+    let neg = (a < 0) ^ (b < 0);
+    let prod = mul_u128(a.unsigned_abs(), b.unsigned_abs());
+    let r = I256 {
+        lo: prod.lo,
+        hi: prod.hi,
+    };
+    if neg { i256_neg(r) } else { r }
+}
+
+fn i256_to_i128(a: I256) -> Option<i128> {
+    if (a.hi == 0 && a.lo <= i128::MAX as u128) || (a.hi == u128::MAX && a.lo >= (1u128 << 127)) {
+        Some(a.lo as i128)
+    } else {
+        None
+    }
+}
+
+fn mul_mod_u128(mut a: u128, mut b: u128, m: u128) -> u128 {
+    a %= m;
+    b %= m;
+    let mut acc = 0u128;
+    while b > 0 {
+        if (b & 1) == 1 {
+            acc = add_mod_u128(acc, a, m);
+        }
+        a = add_mod_u128(a, a, m);
+        b >>= 1;
+    }
+    acc
+}
+
+fn pow2_mod_u128(mut exp: u32, m: u128) -> u128 {
+    let mut acc = 1u128;
+    let mut base = 2u128 % m;
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            acc = mul_mod_u128(acc, base, m);
+        }
+        base = mul_mod_u128(base, base, m);
+        exp >>= 1;
+    }
+    acc
+}
+
+fn u256_rem_u128(hi: u128, lo: u128, m: u128) -> u128 {
+    let hi_mod = if hi == 0 {
+        0
+    } else {
+        mul_mod_u128(hi % m, pow2_mod_u128(128, m), m)
+    };
+    add_mod_u128(hi_mod, lo % m, m)
+}
+
+fn i256_rem_euclid(a: I256, m: u128) -> u128 {
+    if (a.hi >> 127) == 0 {
+        u256_rem_u128(a.hi, a.lo, m)
+    } else {
+        let mag = i256_neg(a);
+        let r = u256_rem_u128(mag.hi, mag.lo, m);
+        if r == 0 { 0 } else { m - r }
+    }
+}
+
 fn compute_center_and_radius(
     a: &[i64],
     b: &[i64],
@@ -337,8 +437,8 @@ fn compute_center_and_radius(
     k: usize,
     n: usize,
     mode: CenterMode,
-) -> Result<(Vec<i128>, u128), CenteredCrtError> {
-    let mut c = vec![0i128; m * n];
+) -> Result<(Vec<I256>, u128), CenteredCrtError> {
+    let mut c = vec![I256 { lo: 0, hi: 0 }; m * n];
     if k == 0 || m == 0 || n == 0 {
         return Ok((c, 0));
     }
@@ -386,13 +486,13 @@ fn compute_center_and_radius(
         }
         for i in 0..m {
             for j in 0..n {
-                let term = ki
+                let kia = ki
                     .checked_mul(ia[i])
-                    .and_then(|v| v.checked_mul(ib[j]))
-                    .and_then(|v| v.checked_add(ia[i].checked_mul(sum_f[j])?))
-                    .and_then(|v| v.checked_add(sum_e[i].checked_mul(ib[j])?))
                     .ok_or(CenteredCrtError::RadiusExceedsBasis)?;
-                c[i * n + j] = term;
+                let t0 = i256_mul_i128(kia, ib[j]);
+                let t1 = i256_mul_i128(ia[i], sum_f[j]);
+                let t2 = i256_mul_i128(sum_e[i], ib[j]);
+                c[i * n + j] = i256_add(t0, i256_add(t1, t2));
             }
         }
     }
@@ -414,9 +514,7 @@ fn compute_center_and_radius(
             && let Some(cr) = float_integer_center(&a_work, &b_work, m, k, n, p == 24)
         {
             for idx in 0..(m * n) {
-                c[idx] = c[idx]
-                    .checked_add(cr[idx])
-                    .ok_or(CenteredCrtError::RadiusExceedsBasis)?;
+                c[idx] = i256_add(c[idx], i256_from_i128(cr[idx]));
             }
             let denom = p_two - n_ops;
             r = n_ops
@@ -723,14 +821,18 @@ unsafe fn residue_gemm_vnni_kernel(
 }
 
 fn reconstruct_centered(
-    center: &[i128],
+    center: &[I256],
     residues: &[Vec<u64>],
     s: usize,
     big_p: u128,
-) -> Vec<i128> {
+) -> Result<Vec<i128>, CenteredCrtError> {
     let mn = center.len();
     if s == 0 {
-        return center.to_vec();
+        let mut out = Vec::with_capacity(mn);
+        for c in center {
+            out.push(i256_to_i128(*c).ok_or(CenteredCrtError::RadiusExceedsBasis)?);
+        }
+        return Ok(out);
     }
     let mut weights = Vec::with_capacity(s);
     for &m in &CENTERED_MODULI[..s] {
@@ -742,16 +844,14 @@ fn reconstruct_centered(
 
     let half_p = big_p / 2;
     let mut out = Vec::with_capacity(mn);
-    for idx in 0..mn {
-        // Compute z_mod_p = sum_r (res_r * inv_r mod m_r) * (P / m_r) mod P
+    for (idx, c_val) in center.iter().copied().enumerate() {
         let mut z_mod_p: u128 = 0;
         for (r, &(mp, inv, mu)) in weights.iter().enumerate() {
             let coeff = (u128::from(residues[r][idx]) * inv) % mu;
             let term = (coeff * mp) % big_p;
             z_mod_p = add_mod_u128(z_mod_p, term, big_p);
         }
-        let c_val = center[idx];
-        let c_mod_p = rem_euclid_i128_u128(c_val, big_p);
+        let c_mod_p = i256_rem_euclid(c_val, big_p);
         let diff = if z_mod_p >= c_mod_p {
             z_mod_p - c_mod_p
         } else {
@@ -762,25 +862,16 @@ fn reconstruct_centered(
         } else {
             -((big_p - diff) as i128)
         };
-        out.push(c_val + signed_delta);
+        let wide = i256_add(c_val, i256_from_i128(signed_delta));
+        out.push(i256_to_i128(wide).ok_or(CenteredCrtError::RadiusExceedsBasis)?);
     }
-    out
+    Ok(out)
 }
 
 #[inline]
 fn add_mod_u128(a: u128, b: u128, m: u128) -> u128 {
     let rem = m - a;
     if b >= rem { b - rem } else { a + b }
-}
-
-#[inline]
-fn rem_euclid_i128_u128(x: i128, m: u128) -> u128 {
-    if x >= 0 {
-        (x as u128) % m
-    } else {
-        let r = x.unsigned_abs() % m;
-        if r == 0 { 0 } else { m - r }
-    }
 }
 
 /// Exact same-bit integer matrix product `A * B` using centered residue lifting.
@@ -806,7 +897,7 @@ pub fn centered_crt_gemm_i64(
     for &modulus in &CENTERED_MODULI[..s] {
         residues.push(matmul_mod(a, b, m, k, n, modulus));
     }
-    let value = reconstruct_centered(&center, &residues, s, big_p);
+    let value = reconstruct_centered(&center, &residues, s, big_p)?;
     Ok(CenteredCrtGemm {
         value,
         moduli_used: s,
@@ -837,23 +928,55 @@ pub fn centered_crt_recommended_mode(
         radius: 0,
     }; 6];
     for (slot, &mode) in CENTER_MODES.iter().enumerate() {
-        let (_center, radius) = compute_center_and_radius(a, b, m, k, n, mode)?;
-        let (used, _) = select_modulus_count(radius)?;
+        let radius = match compute_center_and_radius(a, b, m, k, n, mode) {
+            Ok((_center, radius)) => radius,
+            Err(CenteredCrtError::RadiusExceedsBasis) => {
+                costs[slot] = CenteredCrtModeCost {
+                    mode,
+                    moduli_used: usize::MAX,
+                    radius: u128::MAX,
+                };
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let used = match select_modulus_count(radius) {
+            Ok((used, _)) => used,
+            Err(CenteredCrtError::RadiusExceedsBasis) => {
+                costs[slot] = CenteredCrtModeCost {
+                    mode,
+                    moduli_used: usize::MAX,
+                    radius,
+                };
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         costs[slot] = CenteredCrtModeCost {
             mode,
             moduli_used: used,
             radius,
         };
     }
-    let mut best = 0usize;
-    for i in 1..costs.len() {
-        let better = costs[i].moduli_used < costs[best].moduli_used
-            || (costs[i].moduli_used == costs[best].moduli_used
-                && mode_cost_rank(costs[i].mode) < mode_cost_rank(costs[best].mode));
-        if better {
-            best = i;
+    let mut best: Option<usize> = None;
+    for i in 0..costs.len() {
+        if costs[i].moduli_used == usize::MAX {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some(b) => {
+                costs[i].moduli_used < costs[b].moduli_used
+                    || (costs[i].moduli_used == costs[b].moduli_used
+                        && mode_cost_rank(costs[i].mode) < mode_cost_rank(costs[b].mode))
+            }
+        };
+        if replace {
+            best = Some(i);
         }
     }
+    let best = best.ok_or(CenteredCrtError::RadiusExceedsBasis)?;
+    // usize::MAX means CenterMode::Zero does not fit in CENTERED_MODULI.
     let baseline = costs
         .iter()
         .find(|c| c.mode == CenterMode::Zero)
@@ -882,7 +1005,13 @@ pub fn centered_crt_split_k_partial(
     {
         return Err(CenteredCrtError::Shape);
     }
-    let (center, radius) = compute_center_and_radius(a_tile, b_tile, m, k_tile, n, mode)?;
+    let (center_wide, radius) = compute_center_and_radius(a_tile, b_tile, m, k_tile, n, mode)?;
+    // One partial whose center does not fit in i128 fails closed. The direct
+    // GEMM keeps that center in I256 and can still return the product.
+    let mut center = Vec::with_capacity(center_wide.len());
+    for entry in center_wide {
+        center.push(i256_to_i128(entry).ok_or(CenteredCrtError::RadiusExceedsBasis)?);
+    }
     let mut residues = Vec::with_capacity(CENTERED_MODULI.len());
     for &modulus in &CENTERED_MODULI {
         residues.push(matmul_mod(a_tile, b_tile, m, k_tile, n, modulus));
@@ -906,15 +1035,19 @@ pub fn merge_split_k_partials(
         .ok_or(CenteredCrtError::IncompatibleSplitK)?;
     let (m, n) = (first.m, first.n);
     let mn = m * n;
-    let mut center = vec![0i128; mn];
+    let mut center = vec![I256 { lo: 0, hi: 0 }; mn];
     let mut total_radius: u128 = 0;
     for p in partials {
-        if p.m != m || p.n != n || p.center.len() != mn || p.residues.len() != CENTERED_MODULI.len()
+        if p.m != m
+            || p.n != n
+            || p.center.len() != mn
+            || p.residues.len() != CENTERED_MODULI.len()
+            || p.residues.iter().any(|row| row.len() != mn)
         {
             return Err(CenteredCrtError::IncompatibleSplitK);
         }
         for (c, &pc) in center.iter_mut().zip(&p.center) {
-            *c += pc;
+            *c = i256_add(*c, i256_from_i128(pc));
         }
         total_radius = total_radius
             .checked_add(p.radius)
@@ -931,7 +1064,7 @@ pub fn merge_split_k_partials(
         }
         sum_residues.push(acc);
     }
-    let value = reconstruct_centered(&center, &sum_residues, s, big_p);
+    let value = reconstruct_centered(&center, &sum_residues, s, big_p)?;
     Ok(CenteredCrtGemm {
         value,
         moduli_used: s,
@@ -1521,14 +1654,6 @@ fn plan_balanced_lattice(
         };
         er[j] = entries.iter().map(|(_, e)| *e).min().unwrap_or(0);
     }
-    let max_a = an.iter().copied().max().unwrap_or(0);
-    let max_b = bn.iter().copied().max().unwrap_or(0);
-    let prod = mul_u128(max_a, max_b);
-    let mut bound = [0u64; 8];
-    bound[0] = prod.lo as u64;
-    bound[1] = (prod.lo >> 64) as u64;
-    bound[2] = prod.hi as u64;
-    bound[3] = (prod.hi >> 64) as u64;
     let mut lattice_exp = i32::MAX;
     for i in 0..m {
         if an[i] == 0 {
@@ -1543,12 +1668,37 @@ fn plan_balanced_lattice(
     if lattice_exp == i32::MAX {
         lattice_exp = 0;
     }
+    let mut bound = [0u64; 8];
+    let mut saturated = false;
+    'cap: for i in 0..m {
+        if an[i] == 0 {
+            continue;
+        }
+        for j in 0..n {
+            if bn[j] == 0 {
+                continue;
+            }
+            let shift = i64::from(el[i]) + i64::from(er[j]) - i64::from(lattice_exp);
+            if shift < 0 || shift > i64::from(u32::MAX) {
+                saturated = true;
+                break 'cap;
+            }
+            let mut term = [0u64; 8];
+            if !limbs8_add_u256_shl(&mut term, mul_u128(an[i], bn[j]), shift as u32) {
+                saturated = true;
+                break 'cap;
+            }
+            if limbs8_cmp(&term, &bound) == core::cmp::Ordering::Greater {
+                bound = term;
+            }
+        }
+    }
     Ok(finish_plan(
         OutputLatticeScaling::RowColBalanced,
         lattice_exp,
         tile.active_products,
-        bound,
-        false,
+        if saturated { [0; 8] } else { bound },
+        saturated,
         m,
         k,
         n,
@@ -1618,7 +1768,7 @@ fn limbs8_add_u128_shl(acc: &mut Limbs8, val: u128, shift: u32) -> bool {
     for (i, part) in parts.into_iter().chain([0; 5]).enumerate() {
         let add = carry + u128::from(part);
         if add == 0 {
-            break;
+            continue;
         }
         let idx = start + i;
         if idx >= 8 {
@@ -1629,6 +1779,23 @@ fn limbs8_add_u128_shl(acc: &mut Limbs8, val: u128, shift: u32) -> bool {
         carry = sum >> 64;
     }
     carry == 0
+}
+
+fn limbs8_add_u256_shl(acc: &mut Limbs8, val: U256, shift: u32) -> bool {
+    if val.lo == 0 && val.hi == 0 {
+        return true;
+    }
+    if !limbs8_add_u128_shl(acc, val.lo, shift) {
+        return false;
+    }
+    if val.hi == 0 {
+        return true;
+    }
+    let shift_hi = u64::from(shift) + 128;
+    if shift_hi > u64::from(u32::MAX) {
+        return false;
+    }
+    limbs8_add_u128_shl(acc, val.hi, shift_hi as u32)
 }
 
 fn limbs8_mul_u64_checked(a: &Limbs8, d: u64) -> Option<Limbs8> {
@@ -1977,6 +2144,30 @@ fn compute_odd_channel_residues(
         .collect()
 }
 
+/// The centered range is `(-P/2, P/2]`. For even `P` the fast
+/// quotient can land on `-P/2` without the 32-bit window straddling an
+/// integer (`k_lo == k_hi`). `-P/2` and `+P/2` are the same residue, and
+/// Garner keeps the included endpoint `+P/2`.
+fn canonicalize_even_half(a: &mut Limbs8, prod: &Limbs8, nlimbs: usize) {
+    if nlimbs == 0 || prod[0] & 1 == 1 || (a[nlimbs - 1] >> 63) == 0 {
+        return;
+    }
+    let mut mag = *a;
+    let mut cy = 1u64;
+    for word in &mut mag[..nlimbs] {
+        let (v, ov) = (!*word).overflowing_add(cy);
+        *word = v;
+        cy = u64::from(ov);
+    }
+    for word in &mut mag[nlimbs..] {
+        *word = 0;
+    }
+    let (half, _) = limbs8_div_u64(prod, 2);
+    if limbs8_cmp(&mag, &half) == core::cmp::Ordering::Equal {
+        limbs8_add_mul_u64(a, prod, 1, nlimbs);
+    }
+}
+
 fn reconstruct_output_lattice_crt(
     moduli: &[u16],
     residues: &[Vec<u8>],
@@ -2026,7 +2217,7 @@ fn reconstruct_output_lattice_crt(
 
     let mut out = vec![0.0f64; mn];
     let mut dw = vec![0u64; pcount];
-    for ij in 0..mn {
+    for (ij, out_ij) in out.iter_mut().enumerate() {
         let mut q = 1u64 << 31;
         for h in 0..pcount {
             let v = usize::from(residues[h][ij]);
@@ -2043,13 +2234,14 @@ fn reconstruct_output_lattice_crt(
             }
             limbs8_add_mul_u64(&mut b_limbs, &prod, k_lo, nlimbs);
             limbs8_sub_in_place(&mut a_limbs, &b_limbs, nlimbs);
-            out[ij] = round_signed_limbs8_to_f64(a_limbs, lattice_exp, nlimbs);
+            canonicalize_even_half(&mut a_limbs, &prod, nlimbs);
+            *out_ij = round_signed_limbs8_to_f64(a_limbs, lattice_exp, nlimbs);
         } else if let Some((a, b, k)) = fallback_ab {
             let i = ij / n;
             let j = ij % n;
             let row = &a[i * k..(i + 1) * k];
             let col: Vec<f64> = (0..k).map(|t| b[t * n + j]).collect();
-            out[ij] = exact_dot_f64(row, &col);
+            *out_ij = exact_dot_f64(row, &col);
         } else {
             // The 32-bit quotient is ambiguous and no source operands are available
             // (split-K merge). P > 2B, so the residues alone determine the unique
@@ -2068,7 +2260,7 @@ fn reconstruct_output_lattice_crt(
                 scaled[h] = v * shift % p;
             }
             let limbs = garner_centered(moduli, &scaled, nlimbs);
-            out[ij] = round_signed_limbs8_to_f64(limbs, lattice_exp, nlimbs);
+            *out_ij = round_signed_limbs8_to_f64(limbs, lattice_exp, nlimbs);
         }
     }
     Ok(out)

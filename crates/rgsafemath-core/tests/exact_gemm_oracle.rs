@@ -9,7 +9,7 @@ use rgsafemath_core::centered_crt::{
     residue_gemm_mod_u8,
 };
 use rgsafemath_core::exact::{
-    ExactResidualEngine, gemm_exact_residual, gemm_exact_residual_engine,
+    DenseResidualError, ExactResidualEngine, gemm_exact_residual, gemm_exact_residual_engine,
 };
 use rgsafemath_core::{
     centered_crt_gemm_i64, centered_crt_split_k_partial, exact_dot_f64, merge_split_k_partials,
@@ -127,7 +127,12 @@ fn i128_oracle(a: &[i64], b: &[i64], m: usize, k: usize, n: usize) -> Vec<i128> 
         for j in 0..n {
             let mut s = 0i128;
             for t in 0..k {
-                s += i128::from(a[i * k + t]) * i128::from(b[t * n + j]);
+                // One i64 product always fits. The sum fits for every tile
+                // this file generates (at most 116 bits) and must not wrap.
+                let term = i128::from(a[i * k + t])
+                    .checked_mul(i128::from(b[t * n + j]))
+                    .expect("i64 product fits in i128");
+                s = s.checked_add(term).expect("i128 gemm sum overflow");
             }
             out[i * n + j] = s;
         }
@@ -354,6 +359,7 @@ fn gather(
 fn quotient_boundaries_and_dyadic_split_match_garner() {
     let mut ambiguous = 0usize;
     let mut checked = 0usize;
+    let mut half_checked = 0usize;
     let mut state = 328771u64;
     let mut rnd = || {
         state ^= state << 7;
@@ -370,6 +376,10 @@ fn quotient_boundaries_and_dyadic_split_match_garner() {
             let prod = product_u16(&moduli);
             let half = shr1(&prod);
             let edge = sub1(&half);
+            // garner keeps (-P/2, P/2]. +floor(P/2) is the included endpoint.
+            // -floor(P/2) is a distinct residue only when P is odd; when P is
+            // even it is the same class as +P/2.
+            let odd_prod = prod[0] & 1 == 1;
             let mut cases = vec![
                 SignedLimbs::zero(),
                 SignedLimbs::from_u64(1),
@@ -382,12 +392,24 @@ fn quotient_boundaries_and_dyadic_split_match_garner() {
                     neg: true,
                     limb: edge,
                 },
+                SignedLimbs {
+                    neg: false,
+                    limb: half,
+                },
             ];
+            if odd_prod {
+                cases.push(SignedLimbs {
+                    neg: true,
+                    limb: half,
+                });
+            }
             for _ in 0..100 {
                 cases.push(random_centered(&prod, rnd()));
             }
             for z in cases {
-                if !strictly_inside(&z, &prod) {
+                let on_half = cmp_limbs(&z.limb, &half) == std::cmp::Ordering::Equal;
+                let included_half = on_half && (!z.neg || odd_prod);
+                if !included_half && !strictly_inside(&z, &prod) {
                     continue;
                 }
                 let residues = residues_of(&z, &moduli);
@@ -403,11 +425,21 @@ fn quotient_boundaries_and_dyadic_split_match_garner() {
                 if quotient_ambiguous(&z, &moduli, &prod) {
                     ambiguous += 1;
                 }
+                if on_half {
+                    half_checked += 1;
+                }
                 checked += 1;
             }
         }
     }
-    assert!(ambiguous > 0, "half-modulus ambiguity was not exercised");
+    assert!(
+        half_checked >= ODD_LATTICE_MODULI.len() * 2,
+        "floor(P/2) endpoint was not reconstructed, half_checked={half_checked}"
+    );
+    assert!(
+        ambiguous > 0,
+        "integer-straddling Garner quotient was not exercised"
+    );
     assert!(checked > 1000);
 
     let mut dyadic_ok = 0usize;
@@ -499,15 +531,96 @@ fn vnni_matches_scalar_for_aligned_and_ragged_shapes() {
         (15, 128, 31),
         (4, 4096, 16),
         (2, 6, 18),
+        (0, 4, 5),
+        (3, 0, 4),
+        (2, 3, 0),
+        (0, 0, 0),
     ] {
         let a: Vec<u8> = (0..m * k).map(|_| next()).collect();
         let b: Vec<u8> = (0..k * n).map(|_| next()).collect();
         for &p in &[256u32, 251, 241, 179, 255, 37] {
+            let want = mod_u8_oracle(&a, &b, m, k, n, p);
             let scalar = residue_gemm_mod_u8(&a, &b, m, k, n, p, true);
             let auto = residue_gemm_mod_u8(&a, &b, m, k, n, p, false);
-            assert_eq!(scalar, auto, "m={m} k={k} n={n} p={p}");
+            assert_eq!(scalar, want, "scalar m={m} k={k} n={n} p={p}");
+            assert_eq!(auto, want, "auto m={m} k={k} n={n} p={p}");
         }
     }
+}
+
+fn mod_u8_oracle(a: &[u8], b: &[u8], m: usize, k: usize, n: usize, p: u32) -> Vec<u32> {
+    let mut out = vec![0u32; m.saturating_mul(n)];
+    if p <= 1 || m == 0 || n == 0 {
+        return out;
+    }
+    let modulus = u64::from(p);
+    for i in 0..m {
+        for j in 0..n {
+            let mut s = 0u64;
+            for t in 0..k {
+                s += u64::from(a[i * k + t]) * u64::from(b[t * n + j]);
+            }
+            out[i * n + j] = (s % modulus) as u32;
+        }
+    }
+    out
+}
+
+#[test]
+fn empty_one_by_one_subnormal_and_overflow_match_exact_reference() {
+    let empty = centered_crt_gemm_i64(&[], &[], 0, 0, 0, CenterMode::Zero).unwrap();
+    assert!(empty.value.is_empty());
+    assert_eq!(empty.moduli_used, 0);
+
+    let zero_k = centered_crt_gemm_i64(&[], &[], 2, 0, 3, CenterMode::Zero).unwrap();
+    assert_eq!(zero_k.value, vec![0; 6]);
+    assert_eq!(zero_k.moduli_used, 0);
+
+    let one = centered_crt_gemm_i64(&[3], &[4], 1, 1, 1, CenterMode::Zero).unwrap();
+    assert_eq!(one.value, vec![12]);
+
+    let a_rect = [1i64, 2, 3];
+    let b_rect = [4i64, 5, 6, 7, 8, 9];
+    let rect = centered_crt_gemm_i64(&a_rect, &b_rect, 1, 3, 2, CenterMode::Mean).unwrap();
+    assert_eq!(rect.value, i128_oracle(&a_rect, &b_rect, 1, 3, 2));
+
+    let (zout, _, zpasses) = output_lattice_crt_gemm(&[], &[], 2, 0, 3, false).unwrap();
+    assert_eq!(zpasses, 0);
+    assert_eq!(zout.len(), 6);
+    assert!(zout.iter().all(|x| x.to_bits() == 0));
+
+    let sub_a = [f64::from_bits(1)];
+    let sub_b = [2.0];
+    let sub_want = exact_dot_f64(&sub_a, &sub_b);
+    assert_eq!(sub_want.to_bits(), 2);
+    let (sub_out, _, _) = output_lattice_crt_gemm(&sub_a, &sub_b, 1, 1, 1, false).unwrap();
+    assert_eq!(sub_out[0].to_bits(), sub_want.to_bits());
+
+    let neg_sub = [f64::from_bits(0x8000_0000_0000_0001)];
+    let neg_want = exact_dot_f64(&neg_sub, &sub_b);
+    assert_eq!(neg_want.to_bits(), 0x8000_0000_0000_0002);
+    let (neg_out, _, _) = output_lattice_crt_gemm(&neg_sub, &sub_b, 1, 1, 1, false).unwrap();
+    assert_eq!(neg_out[0].to_bits(), neg_want.to_bits());
+
+    let huge = ldexp(1.0, 1023);
+    let overflow_a = [huge];
+    let overflow_b = [2.0];
+    let overflow_want = exact_dot_f64(&overflow_a, &overflow_b);
+    assert_eq!(overflow_want.to_bits(), f64::INFINITY.to_bits());
+    let (overflow_out, _, _) =
+        output_lattice_crt_gemm(&overflow_a, &overflow_b, 1, 1, 1, false).unwrap();
+    assert_eq!(overflow_out[0].to_bits(), overflow_want.to_bits());
+
+    // Overflow cancellation: each term is 2^1023 and the exact sum is 0.
+    let cancel_a = [huge, huge];
+    let cancel_b = [1.0, -1.0];
+    let cancel_want = exact_dot_f64(&cancel_a, &cancel_b);
+    assert_eq!(cancel_want.to_bits(), 0);
+    let (cancel_out, _, _) = output_lattice_crt_gemm(&cancel_a, &cancel_b, 1, 2, 1, false).unwrap();
+    assert_eq!(cancel_out[0].to_bits(), cancel_want.to_bits());
+
+    let nan = output_lattice_crt_gemm(&[f64::NAN], &[1.0], 1, 1, 1, false);
+    assert!(matches!(nan, Err(DenseResidualError::NonFinite)));
 }
 
 #[test]
@@ -696,6 +809,7 @@ fn product_u16(moduli: &[u16]) -> [u64; 8] {
             *limb = v as u64;
             carry = v >> 64;
         }
+        assert!(carry == 0, "modulus product does not fit in 512 bits");
     }
     acc
 }

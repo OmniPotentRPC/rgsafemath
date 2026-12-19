@@ -56,62 +56,162 @@ const FRAC_PI_4: f64 = core::f64::consts::FRAC_PI_4;
 const FRAC_1_SQRT_2: f64 = core::f64::consts::FRAC_1_SQRT_2;
 const LN_2: f64 = core::f64::consts::LN_2;
 
+#[cfg(any(test, not(feature = "std")))]
+fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let bl = 128 - n.leading_zeros();
+    let mut x = 1u128 << bl.div_ceil(2);
+    loop {
+        let y = (x + n / x) >> 1;
+        if y >= x {
+            break;
+        }
+        x = y;
+    }
+    while x > n / x {
+        x -= 1;
+    }
+    while x < u128::MAX && (x + 1) <= n / (x + 1) {
+        x += 1;
+    }
+    x
+}
+
+#[cfg(any(test, not(feature = "std")))]
+fn sqrt_f64_software(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000);
+    }
+    if x < 0.0 {
+        return -f64::NAN;
+    }
+    if x == 0.0 || x.is_infinite() {
+        return x;
+    }
+    let bits = x.to_bits();
+    let exp_field = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1 << 52) - 1);
+    if exp_field == 0 {
+        let top = 63 - frac.leading_zeros() as i32;
+        let sh = 52 - top;
+        let sig = frac << sh;
+        sqrt_significand(sig, -1074 - sh)
+    } else {
+        let sig = frac | (1 << 52);
+        sqrt_significand(sig, exp_field - 1023 - 52)
+    }
+}
+
+#[cfg(any(test, not(feature = "std")))]
+fn sqrt_significand(mut sig: u64, mut e: i32) -> f64 {
+    if e & 1 != 0 {
+        sig <<= 1;
+        e -= 1;
+    }
+    let ext = (sig as u128) << 64;
+    let root = isqrt_u128(ext);
+    let rem = ext - root * root;
+    let bitlen = (128 - root.leading_zeros()) as i32;
+    let shift = bitlen - 54;
+    let (sig54, sticky) = if shift > 0 {
+        let low = root & ((1u128 << shift) - 1);
+        ((root >> shift) as u64, low != 0 || rem != 0)
+    } else if shift < 0 {
+        ((root as u64) << (-shift as u32), rem != 0)
+    } else {
+        (root as u64, rem != 0)
+    };
+    let round_bit = (sig54 & 1) != 0;
+    let mut sig53 = sig54 >> 1;
+    if round_bit && (sticky || (sig53 & 1) == 1) {
+        sig53 += 1;
+    }
+    let mut unbiased = e / 2 + shift + 21;
+    if sig53 >= (1 << 53) {
+        sig53 >>= 1;
+        unbiased += 1;
+    }
+    pack_sig(sig53, unbiased)
+}
+
+#[cfg(any(test, not(feature = "std")))]
+fn pack_sig(sig53: u64, unbiased: i32) -> f64 {
+    if unbiased > 1023 {
+        return f64::INFINITY;
+    }
+    if unbiased >= -1022 {
+        let frac = sig53 & ((1 << 52) - 1);
+        let bits = (((unbiased + 1023) as u64) << 52) | frac;
+        return f64::from_bits(bits);
+    }
+    let rshift = (-1022 - unbiased) as u32;
+    if rshift >= 64 {
+        return 0.0;
+    }
+    if rshift == 0 {
+        return f64::from_bits(sig53 & ((1 << 52) - 1));
+    }
+    let mut main = sig53 >> rshift;
+    let rem = sig53 & ((1u64 << rshift) - 1);
+    let half = 1u64 << (rshift - 1);
+    if rem > half || (rem == half && (main & 1) == 1) {
+        main += 1;
+    }
+    if main >= (1 << 52) {
+        return f64::from_bits(0x0010_0000_0000_0000);
+    }
+    f64::from_bits(main)
+}
+
 /// `no_std` IEEE-754 `sqrt(x)` for `x >= 0`.
 #[inline]
-fn sqrt_f64(x: f64) -> f64 {
+pub(crate) fn sqrt_f64(x: f64) -> f64 {
     #[cfg(feature = "std")]
     {
         x.sqrt()
     }
     #[cfg(not(feature = "std"))]
     {
-        if x.is_nan() || x < 0.0 {
-            return f64::NAN;
-        }
-        if x == 0.0 || x.is_infinite() {
-            return x;
-        }
-        let (xm, scale_back) = if x < f64::MIN_POSITIVE {
-            (
-                x * f64::from_bits(0x4350_0000_0000_0000),
-                f64::from_bits(0x3e40_0000_0000_0000),
-            )
-        } else {
-            (x, 1.0)
-        };
-        let mut y = f64::from_bits((xm.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
-        for _ in 0..6 {
-            y = 0.5 * (y + xm / y);
-        }
-        let (yy_hi, yy_lo) = two_prod_fma(y, y);
-        let rem = (xm - yy_hi) - yy_lo;
-        (y + rem / (2.0 * y)) * scale_back
+        sqrt_f64_software(x)
     }
 }
 
-/// Exact power-of-two scaling `x * 2^exp` without overflow/underflow in intermediate
-/// power construction (handles shifts up to +/-2100 cleanly in two steps).
+/// Exact power-of-two scaling `x * 2^exp`.
+///
+/// Exponents outside [-1022, 1023] are reduced by multiplying by `2^1023` or
+/// `2^{-969}` (53 extra bits) so the final multiply is the only rounding.
 #[inline]
-pub fn ldexp_f64(mut x: f64, mut exp: i32) -> f64 {
-    if x == 0.0 || !x.is_finite() || exp == 0 {
+pub fn ldexp_f64(x: f64, mut exp: i32) -> f64 {
+    if exp == 0 || x == 0.0 || !x.is_finite() {
         return x;
     }
-    while exp > 1023 {
-        x *= f64::from_bits(0x7fe0_0000_0000_0000); // 2^1023
+    let mut y = x;
+    if exp > 1023 {
+        y *= f64::from_bits(0x7fe0_0000_0000_0000);
         exp -= 1023;
-        if !x.is_finite() {
-            return x;
+        if exp > 1023 {
+            y *= f64::from_bits(0x7fe0_0000_0000_0000);
+            exp -= 1023;
+            if exp > 1023 {
+                exp = 1023;
+            }
         }
-    }
-    while exp < -1022 {
-        x *= f64::from_bits(0x0010_0000_0000_0000); // 2^-1022
-        exp += 1022;
-        if x == 0.0 {
-            return x;
+    } else if exp < -1022 {
+        let down = f64::from_bits(0x0360_0000_0000_0000);
+        y *= down;
+        exp += 1022 - 53;
+        if exp < -1022 {
+            y *= down;
+            exp += 1022 - 53;
+            if exp < -1022 {
+                exp = -1022;
+            }
         }
     }
     let scale = f64::from_bits(((exp + 1023) as u64) << 52);
-    x * scale
+    y * scale
 }
 
 /// Unbiased binary exponent `e` of finite nonzero `x` such that `|x| in [0.5, 1) * 2^e`.
@@ -1133,9 +1233,9 @@ pub fn safe_givens(f: f64, g: f64) -> (f64, f64, f64) {
     let fs = ldexp_f64(f, -exp);
     let gs = ldexp_f64(g, -exp);
     let r_scaled = sqrt_f64(fs * fs + gs * gs);
-    let sign_f = if fs >= 0.0 { 1.0 } else { -1.0 };
-    let r_signed = sign_f * r_scaled;
-    let c = fs / r_signed;
+    // Scaled fs can flush to -0, and (-0 >= 0) is true. Sign follows f.
+    let r_signed = f.signum() * r_scaled;
+    let c = fs.abs() / r_scaled;
     let s = gs / r_signed;
     (c, s, ldexp_f64(r_signed, exp))
 }
@@ -1506,6 +1606,41 @@ mod tests {
             assert!(
                 nc.is_nan() && ns.is_nan() && nr.is_nan(),
                 "expected (NaN, NaN, NaN) for ({f}, {g}), got ({nc}, {ns}, {nr})"
+            );
+        }
+
+        let f_flush = -f64::from_bits(1);
+        let (cf, sf, rf) = safe_givens(f_flush, 2.0);
+        assert!(!cf.is_sign_negative(), "c bits {:016x}", cf.to_bits());
+        assert_eq!(sf, -1.0);
+        assert_eq!(rf, -2.0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn ldexp_and_software_sqrt_match_libm_edges() {
+        let scaled = f64::from_bits(0x3fe0_0000_0000_0001);
+        assert_eq!(ldexp_f64(scaled, -1074).to_bits(), 1);
+        let samples = [
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::from_bits(0x001b_dbfc_a060_e7d8),
+            f64::NAN,
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_0000_0001),
+        ];
+        for x in samples {
+            assert_eq!(
+                sqrt_f64_software(x).to_bits(),
+                x.sqrt().to_bits(),
+                "sqrt {:016x}",
+                x.to_bits()
             );
         }
     }

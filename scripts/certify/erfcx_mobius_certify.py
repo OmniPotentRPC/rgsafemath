@@ -17,8 +17,10 @@ Also compares directly against Trefethen AAA (barycentric) and Weideman (1994).
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
+import sys
 from pathlib import Path
 
 import mpmath as mp
@@ -34,9 +36,43 @@ def two_sum(a: float, b: float) -> tuple[float, float]:
     return s, e
 
 
+def _load_fma():
+    if hasattr(math, "fma"):
+        return math.fma
+    lib = ctypes.CDLL("libm.so.6")
+    lib.fma.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double]
+    lib.fma.restype = ctypes.c_double
+    return lib.fma
+
+
+fma = _load_fma()
+
+
+def ulp_f64(exact) -> mp.mpf:
+    ax = abs(mp.mpf(exact))
+    if ax == 0:
+        return mp.ldexp(1, -1074)
+    _mant, exp = mp.frexp(ax)
+    return mp.ldexp(1, max(int(exp) - 53, -1074))
+
+
+def erfcx_ref(x: float):
+    """exp(x*x)*erfc(x) through 1e150; asymptotic series past the overflow."""
+    if x > 1e150:
+        xx = mp.mpf(x)
+        inv = 1 / (mp.sqrt(mp.pi) * xx)
+        term = mp.mpf(1)
+        total = term
+        for m in range(1, 12):
+            term *= -mp.mpf(2 * m - 1) / (2 * xx * xx)
+            total += term
+        return inv * total
+    return erfcx_mp(x)
+
+
 def two_prod(a: float, b: float) -> tuple[float, float]:
     p = a * b
-    e = math.fma(a, b, -p)
+    e = fma(a, b, -p)
     return p, e
 
 
@@ -48,7 +84,7 @@ def dd_add(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float
 
 def dd_mul(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
     p, e = two_prod(a[0], b[0])
-    e += math.fma(a[0], b[1], a[1] * b[0])
+    e += fma(a[0], b[1], a[1] * b[0])
     return two_sum(p, e)
 
 
@@ -168,10 +204,15 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
     p_mono = [v / q0 for v in p_mono]
     q_mono = [v / q0 for v in q_mono]
 
-    # Check poles of Q(t) in [-1, 1]
-    min_q = min(
-        float(sum(q_mono[k] * (t**k) for k in range(deg + 1)))
-        for t in np.linspace(-1.0, 1.0, 2001)
+    # Critical values of Q on [-1, 1]. polyroots takes the highest degree first.
+    deriv = [k * q_mono[k] for k in range(1, deg + 1)]
+    crit = [mp.mpf(-1), mp.mpf(1)]
+    if any(v != 0 for v in deriv):
+        for root in mp.polyroots(list(reversed(deriv))):
+            if root.imag == 0 and -1 <= root.real <= 1:
+                crit.append(root.real)
+    min_q = float(
+        min(abs(sum(q_mono[k] * (t**k) for k in range(deg + 1))) for t in crit)
     )
     print(f"Mobius ({deg},{deg}) c={c_val}: exact max_rel={float(max_rel):.3e}, min Q(t)={min_q:.4f}")
 
@@ -188,7 +229,7 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
         if x == 0.0:
             return 1.0
         if x > 1e15:
-            # 106-bit asymptotic 1/(sqrt(pi)*x) -> < 0.5001 ULP all the way to 1e307!
+            # First-term asymptotic. The test tail uses erfcx_ref, not this comment.
             q1 = inv_sqrt_pi_hi / x
             tp_hi, tp_lo = two_prod(q1, x)
             r = (inv_sqrt_pi_hi - tp_hi) - tp_lo + inv_sqrt_pi_lo
@@ -211,22 +252,23 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
         res = dd_div(rat, den)
         return res[0] + res[1]
 
-    # Verify across 15,000 points spanning [0, 1e150]
+    # Sampled grid. exp(x*x)*erfc(x) overflows mpmath at 1e200.
     test_xs = np.concatenate([
         np.geomspace(1e-16, 1e-2, 1500),
         np.linspace(0.0, 2.0, 3000),
         np.linspace(2.0, 10.0, 3000),
         np.linspace(10.0, 50.0, 2500),
         np.geomspace(50.0, 1e150, 2500),
+        np.array([1e15, 1e16, 1e20, 1e100, 1e200, 1e300, float(np.finfo(np.float64).max)]),
     ])
     max_ulp = 0.0
     worst_x = 0.0
     gt_051 = 0
     for xv in test_xs:
         xf = float(xv)
-        exact = erfcx_mp(mp.mpf(xf))
+        exact = erfcx_ref(xf)
         got = eval_erfcx_f64_comp(xf)
-        ulp_err = float(abs(mp.mpf(got) - exact) / mp.mpf(math.ulp(float(exact))))
+        ulp_err = float(abs(mp.mpf(got) - exact) / ulp_f64(exact))
         if ulp_err > max_ulp:
             max_ulp = ulp_err
             worst_x = xf
@@ -234,9 +276,11 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
             gt_051 += 1
 
     print(
-        f"VERIFIED erfcx ({deg},{deg}) c={c_val} over {len(test_xs)} pts [0, 1e150]: "
+        f"SAMPLED erfcx ({deg},{deg}) c={c_val} over {len(test_xs)} pts: "
         f"max_ulp = {max_ulp:.6f} at x = {worst_x:.17g} (>0.51 ULP: {gt_051})"
     )
+    if max_ulp > 0.52:
+        raise SystemExit(1)
     out = {
         "c": c_val,
         "deg": deg,

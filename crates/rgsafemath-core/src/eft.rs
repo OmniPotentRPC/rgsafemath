@@ -58,17 +58,343 @@ fn veltkamp_split(a: f64) -> (f64, f64) {
     (hi, a - hi)
 }
 
-/// Dekker's error-free two-product without requiring hardware FMA.
+/// Product split `(p, e)` with `p = fl(a * b)` and `e = RN(a * b - p)`.
 ///
-/// Returns `(p, e)` with `p = fl(a * b)` and `a * b == p + e` exactly whenever
-/// neither the Veltkamp split overflows nor the product underflows.
+/// `e` matches `fma(a, b, -p)`. It is the exact error whenever that error is a
+/// binary64. A zero factor returns a zero residual. Magnitudes whose Veltkamp
+/// split would overflow use the integer residual below instead of the split.
 #[inline(always)]
 pub fn two_prod(a: f64, b: f64) -> (f64, f64) {
     let p = a * b;
-    let (ah, al) = veltkamp_split(a);
-    let (bh, bl) = veltkamp_split(b);
-    let e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
-    (p, e)
+    if !a.is_finite() || !b.is_finite() {
+        return (p, f64::NAN);
+    }
+    if !p.is_finite() {
+        // Finite factors. fma(a, b, -p) is the opposite infinity.
+        return (p, -p);
+    }
+    if a == 0.0 || b == 0.0 {
+        return (p, 0.0);
+    }
+    // Unbiased exponents [-400, 400]: the 2^27+1 split cannot overflow, and
+    // the product of two such normals cannot underflow to zero.
+    let in_band = |x: f64| {
+        let exp = ((x.to_bits() >> 52) & 0x7ff) as u32;
+        exp.wrapping_sub(623) <= 800
+    };
+    if in_band(a) && in_band(b) && p != 0.0 {
+        let (ah, al) = veltkamp_split(a);
+        let (bh, bl) = veltkamp_split(b);
+        let e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+        return (p, e);
+    }
+    (p, software_fma(a, b, -p))
+}
+
+fn dec(x: f64) -> (u64, u64, i32) {
+    let bits = x.to_bits();
+    let sign = bits >> 63;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    if exp == 0 {
+        (sign, frac, -1074)
+    } else {
+        (sign, (1u64 << 52) | frac, exp - 1023 - 52)
+    }
+}
+
+fn trim(v: &mut Vec<u64>) {
+    while v.last() == Some(&0) {
+        v.pop();
+    }
+}
+
+fn shl_bits(v: &[u64], bits: usize) -> Vec<u64> {
+    if v.is_empty() || bits == 0 {
+        return v.to_vec();
+    }
+    let words = bits / 64;
+    let b = bits % 64;
+    let mut out = vec![0u64; words + v.len() + 1];
+    if b == 0 {
+        out[words..words + v.len()].copy_from_slice(v);
+    } else {
+        let mut carry = 0u64;
+        for (i, &w) in v.iter().enumerate() {
+            out[words + i] = (w << b) | carry;
+            carry = w >> (64 - b);
+        }
+        out[words + v.len()] = carry;
+    }
+    trim(&mut out);
+    out
+}
+
+fn from_u128(v: u128) -> Vec<u64> {
+    if v == 0 {
+        Vec::new()
+    } else if (v >> 64) == 0 {
+        vec![v as u64]
+    } else {
+        vec![v as u64, (v >> 64) as u64]
+    }
+}
+
+fn cmp_mag(a: &[u64], b: &[u64]) -> core::cmp::Ordering {
+    if a.len() != b.len() {
+        return a.len().cmp(&b.len());
+    }
+    for (&x, &y) in a.iter().rev().zip(b.iter().rev()) {
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    core::cmp::Ordering::Equal
+}
+
+fn add_mag(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::with_capacity(n + 1);
+    let mut carry = 0u128;
+    for i in 0..n {
+        let av = *a.get(i).unwrap_or(&0) as u128;
+        let bv = *b.get(i).unwrap_or(&0) as u128;
+        let s = av + bv + carry;
+        out.push(s as u64);
+        carry = s >> 64;
+    }
+    if carry != 0 {
+        out.push(carry as u64);
+    }
+    trim(&mut out);
+    out
+}
+
+fn sub_mag(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(a.len());
+    let mut borrow = 0i128;
+    for (i, &av_u64) in a.iter().enumerate() {
+        let av = av_u64 as i128;
+        let bv = *b.get(i).unwrap_or(&0) as i128;
+        let d = av - bv - borrow;
+        if d < 0 {
+            out.push((d + (1i128 << 64)) as u64);
+            borrow = 1;
+        } else {
+            out.push(d as u64);
+            borrow = 0;
+        }
+    }
+    trim(&mut out);
+    out
+}
+
+fn bit_len(mag: &[u64]) -> usize {
+    match mag.last() {
+        None => 0,
+        Some(&hi) => (mag.len() - 1) * 64 + (64 - hi.leading_zeros() as usize),
+    }
+}
+
+fn bit_at(mag: &[u64], idx: usize) -> bool {
+    let w = idx / 64;
+    if w >= mag.len() {
+        return false;
+    }
+    ((mag[w] >> (idx % 64)) & 1) != 0
+}
+
+fn any_below(mag: &[u64], idx: usize) -> bool {
+    let w = idx / 64;
+    let r = idx % 64;
+    if w >= mag.len() {
+        return false;
+    }
+    if mag[w] & ((1u64 << r) - 1) != 0 {
+        return true;
+    }
+    mag[..w].iter().any(|&x| x != 0)
+}
+
+fn extract_top(mag: &[u64], bitlen: usize, keep: usize) -> (u64, bool, bool) {
+    if bitlen <= keep {
+        let mut acc = 0u128;
+        for (i, &w) in mag.iter().enumerate() {
+            acc |= (w as u128) << (64 * i);
+        }
+        return ((acc << (keep - bitlen)) as u64, false, false);
+    }
+    let drop = bitlen - keep;
+    let mut sig = 0u64;
+    for i in 0..keep {
+        if bit_at(mag, drop + i) {
+            sig |= 1u64 << i;
+        }
+    }
+    let round = drop > 0 && bit_at(mag, drop - 1);
+    let sticky = drop > 1 && any_below(mag, drop - 1);
+    (sig, round, sticky)
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn round_dyadic(neg: bool, mag: &[u64], base: i32) -> f64 {
+    let bitlen = bit_len(mag);
+    if bitlen == 0 {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    let e = base + bitlen as i32 - 1;
+    let sign = if neg { 1u64 << 63 } else { 0 };
+    if e > 1023 {
+        return f64::from_bits(sign | (0x7ffu64 << 52));
+    }
+    if e >= -1022 {
+        let (mut sig, round, sticky) = extract_top(mag, bitlen, 53);
+        if round && (sticky || (sig & 1) == 1) {
+            sig += 1;
+        }
+        let mut exp = e;
+        if sig == (1u64 << 53) {
+            sig >>= 1;
+            exp += 1;
+            if exp > 1023 {
+                return f64::from_bits(sign | (0x7ffu64 << 52));
+            }
+        }
+        let frac = sig & ((1u64 << 52) - 1);
+        return f64::from_bits(sign | (((exp + 1023) as u64) << 52) | frac);
+    }
+    // subnormal: keep bits with weight >= 2^-1074, i.e. bit index (-1074 - base) of mag.
+    // LSB of mag has index 0 and weight 2^base.
+    // Since e = base + bitlen - 1 <= -1023, we have (base + 1074) + bitlen <= 52.
+    let unit = -1074 - base;
+    if unit < 0 {
+        // Every bit of mag has weight >= 2^base > 2^-1074, and bitlen <= 51 - (-unit - 1) <= 51,
+        // so mag fits in mag[0] and shifts left exactly into a subnormal significand (< 2^52).
+        let sig = mag[0] << ((-unit) as u32);
+        return f64::from_bits(sign | sig);
+    }
+    if unit >= bitlen as i32 {
+        // all bits are strictly below 2^-1074. Halfway or below: if the MSB is exactly the round position.
+        // value < 2^-1074. RN -> 0 unless value > 2^-1075 or tie to odd (min sub is odd).
+        // 2^-1075 is halfway between 0 and 2^-1074.
+        // MSB exponent e = base+bitlen-1. Compare to -1075.
+        if e < -1075 {
+            return if neg { -0.0 } else { 0.0 };
+        }
+        if e > -1075 {
+            return f64::from_bits(sign | 1);
+        }
+        // e == -1075: tie. sticky if more than one bit, or the single bit is exactly the tie.
+        // value == 2^-1075 only when mag is a power of two (one bit). Tie to even -> 0.
+        // value > 2^-1075 if extra bits -> round away from zero?
+        // The MSB is at 2^-1075, extra lower bits make it larger than the tie -> round up to min sub.
+        let only_msb = mag.iter().filter(|&&w| w != 0).count() == 1
+            && mag.iter().any(|&w| w.is_power_of_two());
+        if only_msb {
+            return if neg { -0.0 } else { 0.0 };
+        }
+        return f64::from_bits(sign | 1);
+    }
+    // unit >= 0 and unit < bitlen: bits at index >= unit are kept.
+    let (mut sig, round, sticky) = {
+        // sig = mag >> unit, then round using the bits below.
+        let drop = unit as usize;
+        if drop == 0 {
+            // base == -1074 and bitlen <= 52, so mag[0] holds the exact subnormal significand.
+            (mag[0], false, false)
+        } else {
+            extract_top_shift(mag, drop)
+        }
+    };
+    if round && (sticky || (sig & 1) == 1) {
+        sig += 1;
+    }
+    if sig == 0 {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    if sig >= (1u64 << 52) {
+        // rounded into the minimum normal
+        return f64::from_bits(sign | (1u64 << 52));
+    }
+    f64::from_bits(sign | sig)
+}
+
+fn extract_top_shift(mag: &[u64], drop: usize) -> (u64, bool, bool) {
+    // return (mag >> drop) as u64, round bit, sticky. Assumes the result fits in 64 bits
+    // (subnormal significand < 2^52 before rounding, plus a couple).
+    let mut sig = 0u64;
+    // take up to 64 bits starting at `drop`
+    for i in 0..64 {
+        if bit_at(mag, drop + i) {
+            sig |= 1u64 << i;
+        }
+    }
+    let round = drop > 0 && bit_at(mag, drop - 1);
+    let sticky = drop > 1 && any_below(mag, drop - 1);
+    (sig, round, sticky)
+}
+
+fn combine(s1: u64, m1: u128, e1: i32, s2: u64, m2: u128, e2: i32) -> f64 {
+    if m1 == 0 && m2 == 0 {
+        return 0.0;
+    }
+    if m1 == 0 {
+        return round_dyadic(s2 != 0, &from_u128(m2), e2);
+    }
+    if m2 == 0 {
+        return round_dyadic(s1 != 0, &from_u128(m1), e1);
+    }
+    let base = e1.min(e2);
+    let a = shl_bits(&from_u128(m1), (e1 - base) as usize);
+    let b = shl_bits(&from_u128(m2), (e2 - base) as usize);
+    let (neg, mag) = if s1 == s2 {
+        (s1 != 0, add_mag(&a, &b))
+    } else {
+        match cmp_mag(&a, &b) {
+            core::cmp::Ordering::Greater => (s1 != 0, sub_mag(&a, &b)),
+            core::cmp::Ordering::Less => (s2 != 0, sub_mag(&b, &a)),
+            core::cmp::Ordering::Equal => return 0.0,
+        }
+    };
+    round_dyadic(neg, &mag, base)
+}
+
+fn software_fma(a: f64, b: f64, c: f64) -> f64 {
+    if a.is_nan() || b.is_nan() || c.is_nan() {
+        return f64::NAN;
+    }
+    let a_inf = a.is_infinite();
+    let b_inf = b.is_infinite();
+    let c_inf = c.is_infinite();
+    if (a_inf || b_inf) && (a == 0.0 || b == 0.0) {
+        return f64::NAN;
+    }
+    if (a_inf || b_inf) && c_inf {
+        let prod_neg = (a.to_bits() >> 63) ^ (b.to_bits() >> 63);
+        if prod_neg != (c.to_bits() >> 63) {
+            return f64::NAN;
+        }
+        return c;
+    }
+    if a_inf || b_inf {
+        let prod_neg = (a.to_bits() >> 63) ^ (b.to_bits() >> 63);
+        return if prod_neg != 0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if c_inf {
+        return c;
+    }
+    if a == 0.0 || b == 0.0 {
+        return a * b + c;
+    }
+    let (sa, ma, ea) = dec(a);
+    let (sb, mb, eb) = dec(b);
+    let (sc, mc, ec) = dec(c);
+    let prod = (ma as u128) * (mb as u128);
+    combine(sa ^ sb, prod, ea + eb, sc, mc as u128, ec)
 }
 
 /// Fused multiply-add helper that uses hardware/std `f64::mul_add` when `std`
@@ -89,7 +415,7 @@ pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
 ///
 /// Returns `(p, e)` with `p = fl(a * b)` and `e = fma(a, b, -p)` so
 /// `a * b == p + e` exactly whenever `p` neither overflows nor underflows.
-/// Under `no_std`, delegates to exact Veltkamp--Dekker [`two_prod`].
+/// Under `no_std`, [`two_prod`] returns that same residual.
 #[inline(always)]
 pub fn two_prod_fma(a: f64, b: f64) -> (f64, f64) {
     #[cfg(feature = "std")]
@@ -107,7 +433,7 @@ pub fn two_prod_fma(a: f64, b: f64) -> (f64, f64) {
 /// Boldo--Melquiond (IEEE TC 2008, Algorithm 5.4) round-to-odd exact software
 /// FMA returning the bitwise-exact IEEE-754 fused multiply-add `fma(a, b, c)`
 /// without hardware FMA instructions on normal inputs in range, falling back
-/// to `f64::mul_add` (under `std`) or `a * b + c` (under `no_std`) on extreme exponents.
+/// to `f64::mul_add` (under `std`) or `software_fma` (under `no_std`) on extreme exponents.
 #[inline]
 pub fn exact_fma_ro(a: f64, b: f64, c: f64) -> f64 {
     #[inline(always)]
@@ -124,7 +450,7 @@ pub fn exact_fma_ro(a: f64, b: f64, c: f64) -> f64 {
         }
         #[cfg(not(feature = "std"))]
         {
-            a * b + c
+            software_fma(a, b, c)
         }
     }
 

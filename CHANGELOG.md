@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-19
+
 ### Fixed
 - **Kato-Temple radius of the full-spectrum eigenvalue certificate (`eig_cert`):**
   - The tightened radius was evaluated about the rounded eigenvalue as if it were the exact Rayleigh quotient, so it could fall below the rounding error of that quotient. For `A = diag(1, 2)`, `B = diag(3, 1)` and `x = e1` the returned eigenvalue is the correctly rounded `1/3`, the reported radius was `2.05e-34`, and the true error is `1.85e-17`.

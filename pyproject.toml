@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "rgsafemath"
 # [[[cog import rgsafemath_version as v; cog.outl(f'version = "{v.VERSION}"')]]]
-version = "0.8.0"
+version = "0.8.1"
 # [[[end]]]
 description = "Certified compensated floating-point, Ozaki-II GEMM, and Sollya elementary kernels"
 readme = "README.md"

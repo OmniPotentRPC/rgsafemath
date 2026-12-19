@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 # [[[cog import rgsafemath_version as v; cog.outl(f"project(rgsafemath VERSION {v.MAJOR}.{v.MINOR}.{v.PATCH} LANGUAGES C CXX)")]]]
-project(rgsafemath VERSION 0.8.0 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.8.1 LANGUAGES C CXX)
 # [[[end]]]
 
 option(RGSAFEMATH_BUILD_TESTS "Build C/C++ tests" ON)

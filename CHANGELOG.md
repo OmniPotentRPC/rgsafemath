@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-19
+
 ### Added
 - **Certified symmetric GEV and equilibrated SPD refinement (`eig_cert`, `no_std + alloc`):**
   - `sym_gev_exact_residual` and `sym_gev_exact_residual_colmajor` return `A X - B X diag(lambda)` after one nearest-even rounding of a 159-bit triple-product superaccumulator.
@@ -16,7 +18,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   - `ogita_aishima_sygev_refine` and `ogita_aishima_sygev_refine_colmajor` are full-spectrum Ogita-Aishima refinement. Projected products use `gemm_exact_residual`. `spd_solve_refine` and `spd_solve_refine_colmajor` are equilibrated Cholesky plus that same exact residual.
   - `ExactGevError` is `Shape`, `NonFinite`, `NonPositiveOverlap`, `PivotBreakdown`, or `NotConverged`.
   - C11: `rgsafemath_sym_gev_exact_residual`, `rgsafemath_sym_gev_exact_residual_cm`, `rgsafemath_sym_gev_exact_rayleigh`, `rgsafemath_sym_gev_b_orthonormalize_cm`, `rgsafemath_sym_gev_subset_refine_cm`, `rgsafemath_ogita_aishima_sygev_refine_cm`, `rgsafemath_spd_solve_refine_cm`.
-  - C++20: those entry points as pointers and `std::span`. Fortran 2008: `sym_gev_exact_residual`, `sym_gev_exact_rayleigh`, `sym_gev_b_orthonormalize`, `sym_gev_subset_refine`, `ogita_aishima_sygev_refine`, `spd_solve_refine` on column-major arrays (`sym_gev_subset_refine` is the call used by `featom`). Python: the same six names, with row-major `(n, m)` arrays.
+  - C++20: those entry points as pointers and `std::span`. Fortran 2008: `sym_gev_exact_residual`, `sym_gev_exact_rayleigh`, `sym_gev_b_orthonormalize`, `sym_gev_subset_refine`, `ogita_aishima_sygev_refine`, `spd_solve_refine` on column-major arrays (`sym_gev_subset_refine_block2` is the call used by `featom`). Python: the same six names, with row-major `(n, m)` arrays.
 - **StackHands HPC how-to and pure-prefix guards (`docs/orgmode/howto/stackhands_hpc.org`):**
   - Documents the EESSI 2026.06 Snakemake workflow and the SHA-256 pins for `eb-local` 3.17.2, `eessi-arch-guard` 0.7.1, `eb-keep-logs` 0.7.1, `eb-staged-rebuild` 3.6.1, and `eb-stack` 0.17.1.
   - `workflow/tools.smk` and `scripts/fetch_stackhands_tools.py` install those binaries with `O_CREAT | O_EXCL | O_NOFOLLOW` and `fsync`, reject archive symlinks and path traversal, and verify SHA-256 before rules run.

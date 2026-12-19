@@ -1506,6 +1506,22 @@ fn py_blue_norm2(py: Python<'_>, x: PyReadonlyArray1<'_, f64>) -> PyResult<f64> 
 }
 
 #[pyfunction]
+fn py_blue_norm2_rows<'py>(
+    py: Python<'py>,
+    x: PyReadonlyArray2<'_, f64>,
+) -> PyResult<PyArray1Bound<'py, f64>> {
+    let width = x.shape()[1];
+    if width == 0 {
+        return Err(PyValueError::new_err("the row width must be positive"));
+    }
+    let data = slice_f64_2d(&x, "x")?;
+    let norms = without_gil(py, data, |values| {
+        values.chunks_exact(width).map(blue_norm2).collect::<Vec<_>>()
+    });
+    Ok(norms.into_pyarray(py))
+}
+
+#[pyfunction]
 fn py_angle_rad(
     py: Python<'_>,
     x: PyReadonlyArray1<'_, f64>,
@@ -2542,6 +2558,7 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_asin_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_acos_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_blue_norm2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_blue_norm2_rows, m)?)?;
     m.add_function(wrap_pyfunction!(py_angle_rad, m)?)?;
     m.add_function(wrap_pyfunction!(py_acute_angle_rad, m)?)?;
     m.add_function(wrap_pyfunction!(py_subspace_angles_rad, m)?)?;

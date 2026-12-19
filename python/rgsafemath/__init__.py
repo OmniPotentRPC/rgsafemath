@@ -19,6 +19,7 @@ from ._rgsafemath import (
     py_atan2_certified,
     py_atan_certified,
     py_blue_norm2,
+    py_blue_norm2_rows,
     py_centered_crt_gemm_i64,
     py_chan_merge,
     py_comp_clenshaw,
@@ -559,6 +560,22 @@ def blue_norm2(x: ArrayLike) -> float:
     return py_blue_norm2(_as_f64_1d(x))
 
 
+def blue_norm2_rows(x: ArrayLike) -> NDArray[np.float64]:
+    """Euclidean length along the last axis, with a separate scale for each row.
+
+    For input of shape (..., d) the float64 result has shape (...,).
+    A row with zero components has length zero. A vector gives a zero-dimensional
+    array. Use blue_norm2 to flatten the whole input into one vector.
+    """
+    values = np.asarray(x, dtype=np.float64, order="C")
+    if values.ndim == 0:
+        raise ValueError("expected an array with a component axis")
+    shape, width = values.shape[:-1], values.shape[-1]
+    if width == 0:
+        return np.zeros(shape, dtype=np.float64)
+    return py_blue_norm2_rows(values.reshape(-1, width)).reshape(shape)
+
+
 def angle_rad(x: ArrayLike, y: ArrayLike) -> float:
     """Singularity-free angle in radians between two equal-length vectors."""
     return py_angle_rad(_as_f64_1d(x), _as_f64_1d(y))
@@ -809,6 +826,7 @@ __all__ = [
     "atan2_certified",
     "atan_certified",
     "blue_norm2",
+    "blue_norm2_rows",
     "centered_crt_gemm_i64",
     "chan_merge",
     "comp_clenshaw",

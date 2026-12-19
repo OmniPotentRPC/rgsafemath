@@ -38,6 +38,34 @@ c, cb = sm.ozaki2_gemm(a, b, certified=True)
 assert abs(c[0, 0]) <= cb[0, 0]
 #+END_SRC
 
+* One length per atom
+
+An array of forces has one row per atom and three components per row.
+With =blue_norm2_rows= each row gets its own scale.
+A large force on one atom cannot erase a small force on another.
+The result keeps every axis except the last, so a stack of images gives one
+length per atom in each image.
+
+#+BEGIN_SRC python
+import numpy as np
+from rgsafemath import blue_norm2, blue_norm2_rows
+
+forces = np.array([[3e200, 4e200, 0.0], [3e-200, 0.0, 4e-200]])
+lengths = blue_norm2_rows(forces)
+np.testing.assert_allclose(lengths, [5e200, 5e-200], rtol=3e-16)
+assert np.argmax(lengths) == 0
+
+path = np.stack([forces, forces / 2])
+assert blue_norm2_rows(path).shape == (2, 2)
+assert blue_norm2_rows(forces[:, ::-1])[1] == blue_norm2(forces[1, ::-1])
+#+END_SRC
+
+The lengths are =5e200= and =5e-200=.
+Squaring the components directly would overflow in one row and underflow
+in the other.
+Use =blue_norm2= for a single length over the entire array.
+An empty component axis gives zero for each row.
+
 * Batched SIMD slices
 
 =erfcx_certified_slice= evaluates =erfcx= over a =float64= buffer.

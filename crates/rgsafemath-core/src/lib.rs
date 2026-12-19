@@ -19,6 +19,7 @@ pub mod centered_crt;
 pub mod cert;
 pub mod dispatch;
 pub mod eft;
+pub mod eig_cert;
 pub mod elem;
 pub mod exact;
 pub mod goal_cert;
@@ -55,6 +56,13 @@ pub use eft::{
     Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro,
     fast_two_sum, gemm_dot2, gemv_dot2, sum_k, sum_plain, sum2, sum2_seq, two_prod, two_prod_fma,
     two_sum, unit_roundoff, verify_no_fp_contraction,
+};
+pub use eig_cert::{
+    ExactGevError, GevRefineReport, ogita_aishima_sygev_refine,
+    ogita_aishima_sygev_refine_colmajor, spd_solve_refine, spd_solve_refine_colmajor,
+    sym_gev_b_orthonormalize_colmajor, sym_gev_exact_rayleigh, sym_gev_exact_residual,
+    sym_gev_exact_residual_colmajor, sym_gev_subset_refine, sym_gev_subset_refine_block2_colmajor,
+    sym_gev_subset_refine_colmajor,
 };
 pub use elem::{
     ATAN_POLY_REL_BOUND, ELEM_CERTIFIED_MAX_ULP, EXP_POLY_REL_BOUND, EXPM1_POLY_REL_BOUND,

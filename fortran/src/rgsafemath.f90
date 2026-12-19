@@ -26,6 +26,9 @@ module rgsafemath
   public :: blue_norm2, safe_givens, solve_quadratic_real
   public :: comp_horner, comp_clenshaw
   public :: log1mexp, log_sinh_positive
+  public :: sym_gev_exact_residual, sym_gev_exact_rayleigh, sym_gev_b_orthonormalize
+  public :: sym_gev_subset_refine, sym_gev_subset_refine_block2
+  public :: ogita_aishima_sygev_refine, spd_solve_refine
   public :: rgsafemath_sum2_t, rgsafemath_sum2_init, rgsafemath_sum2_add
   public :: rgsafemath_sum2_add_prod, rgsafemath_sum2_merge, rgsafemath_sum2_value
 
@@ -395,5 +398,230 @@ contains
     real(wp), intent(in) :: x
     r = rgsafemath_log_sinh_positive(x)
   end function
+
+  subroutine sym_gev_exact_residual(a, b, x, lambda, r_out, ierr)
+    real(wp), intent(in) :: a(:, :), b(:, :), x(:, :), lambda(:)
+    real(wp), intent(out) :: r_out(:, :)
+    integer, intent(out), optional :: ierr
+    integer :: n, m
+    integer(c_int32_t) :: rc
+    n = size(a, 1)
+    m = size(x, 2)
+    if (size(a, 2) /= n .or. size(b, 1) /= n .or. size(b, 2) /= n .or. &
+        size(x, 1) /= n .or. size(lambda) < m .or. size(r_out, 1) /= n .or. &
+        size(r_out, 2) < m) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (n == 0 .or. m == 0) then
+      rc = 0_c_int32_t
+    else
+      rc = rgsafemath_sym_gev_exact_residual_cm(a, b, x, lambda, &
+           int(n, c_size_t), int(m, c_size_t), r_out)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine sym_gev_exact_rayleigh(a, b, x, lambda_out, xax_out, xbx_out, ierr)
+    real(wp), intent(in) :: a(:, :), b(:, :), x(:)
+    real(wp), intent(out) :: lambda_out, xax_out, xbx_out
+    integer, intent(out), optional :: ierr
+    integer :: n
+    integer(c_int32_t) :: rc
+    n = size(a, 1)
+    lambda_out = 0.0_wp
+    xax_out = 0.0_wp
+    xbx_out = 0.0_wp
+    if (size(a, 2) /= n .or. size(b, 1) /= n .or. size(b, 2) /= n .or. size(x) /= n) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (n == 0) then
+      rc = 3_c_int32_t
+    else
+      rc = rgsafemath_sym_gev_exact_rayleigh(a, b, x, int(n, c_size_t), &
+           lambda_out, xax_out, xbx_out)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine sym_gev_b_orthonormalize(b, x, orth_err_out, ierr)
+    real(wp), intent(in) :: b(:, :)
+    real(wp), intent(inout) :: x(:, :)
+    real(wp), intent(out) :: orth_err_out
+    integer, intent(out), optional :: ierr
+    integer :: n, m
+    integer(c_int32_t) :: rc
+    n = size(b, 1)
+    m = size(x, 2)
+    orth_err_out = 0.0_wp
+    if (size(b, 2) /= n .or. size(x, 1) /= n) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (m == 0) then
+      rc = 0_c_int32_t
+    else if (n == 0) then
+      rc = 3_c_int32_t
+    else
+      rc = rgsafemath_sym_gev_b_orthonormalize_cm(b, x, int(n, c_size_t), &
+           int(m, c_size_t), orth_err_out)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine sym_gev_subset_refine(a, b, x, lambda, max_iters, tol, weyl_bounds, &
+      kato_bounds, max_rel_res, iters_used, ierr)
+    real(wp), intent(in) :: a(:, :), b(:, :)
+    real(wp), intent(inout) :: x(:, :), lambda(:)
+    integer, intent(in) :: max_iters
+    real(wp), intent(in) :: tol
+    real(wp), intent(out) :: weyl_bounds(:), kato_bounds(:)
+    real(wp), intent(out) :: max_rel_res
+    integer, intent(out) :: iters_used
+    integer, intent(out), optional :: ierr
+    integer :: n, m, iters_in
+    integer(c_size_t) :: iters_c
+    integer(c_int32_t) :: rc
+    n = size(a, 1)
+    m = size(x, 2)
+    max_rel_res = 0.0_wp
+    iters_used = 0
+    iters_c = 0_c_size_t
+    weyl_bounds = 0.0_wp
+    kato_bounds = 0.0_wp
+    if (size(a, 2) /= n .or. size(b, 1) /= n .or. size(b, 2) /= n .or. &
+        size(x, 1) /= n .or. size(lambda) < m .or. size(weyl_bounds) < m .or. &
+        size(kato_bounds) < m) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (m == 0) then
+      rc = 0_c_int32_t
+    else if (n == 0) then
+      rc = 3_c_int32_t
+    else
+      iters_in = max(max_iters, 0)
+      rc = rgsafemath_sym_gev_subset_refine_cm(a, b, x, lambda, &
+           int(n, c_size_t), int(m, c_size_t), int(iters_in, c_size_t), tol, &
+           weyl_bounds, kato_bounds, max_rel_res, iters_c)
+      iters_used = int(iters_c)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine sym_gev_subset_refine_block2(a, s11, l11, d_scale, x, lambda, &
+      max_iters, tol, weyl_bounds, kato_bounds, max_rel_res, iters_used, ierr)
+    real(wp), intent(in) :: a(:, :), s11(:, :), l11(:, :), d_scale(:)
+    real(wp), intent(inout) :: x(:, :), lambda(:)
+    integer, intent(in) :: max_iters
+    real(wp), intent(in) :: tol
+    real(wp), intent(out) :: weyl_bounds(:), kato_bounds(:)
+    real(wp), intent(out) :: max_rel_res
+    integer, intent(out) :: iters_used
+    integer, intent(out), optional :: ierr
+    integer :: n, nb, m
+    integer(c_size_t) :: iters_c
+    integer(c_int32_t) :: rc
+    nb = size(s11, 1)
+    n = size(a, 1)
+    m = size(x, 2)
+    max_rel_res = 0.0_wp
+    iters_used = 0
+    iters_c = 0_c_size_t
+    weyl_bounds = 0.0_wp
+    kato_bounds = 0.0_wp
+    if (max_iters < 0) then
+      if (present(ierr)) ierr = 1
+      return
+    end if
+    if (size(a, 2) /= n .or. n /= 2 * nb .or. size(s11, 2) /= nb .or. &
+        size(l11, 1) /= nb .or. size(l11, 2) /= nb .or. size(d_scale) /= nb .or. &
+        size(x, 1) /= n .or. size(lambda) < m .or. size(weyl_bounds) < m .or. &
+        size(kato_bounds) < m) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (m == 0) then
+      rc = 0_c_int32_t
+    else if (nb == 0) then
+      rc = 2_c_int32_t
+    else
+      rc = rgsafemath_sym_gev_subset_refine_block2_cm(a, s11, l11, d_scale, x, lambda, &
+           int(nb, c_size_t), int(m, c_size_t), int(max_iters, c_size_t), tol, &
+           weyl_bounds, kato_bounds, max_rel_res, iters_c)
+      iters_used = int(iters_c)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine ogita_aishima_sygev_refine(a, b, x, lambda, max_iters, tol, weyl_bounds, &
+      max_rel_res, iters_used, ierr)
+    real(wp), intent(in) :: a(:, :), b(:, :)
+    real(wp), intent(inout) :: x(:, :), lambda(:)
+    integer, intent(in) :: max_iters
+    real(wp), intent(in) :: tol
+    real(wp), intent(out) :: weyl_bounds(:)
+    real(wp), intent(out) :: max_rel_res
+    integer, intent(out) :: iters_used
+    integer, intent(out), optional :: ierr
+    integer :: n, iters_in
+    integer(c_size_t) :: iters_c
+    integer(c_int32_t) :: rc
+    real(wp), allocatable :: kato_bounds(:)
+    n = size(a, 1)
+    max_rel_res = 0.0_wp
+    iters_used = 0
+    iters_c = 0_c_size_t
+    weyl_bounds = 0.0_wp
+    if (size(a, 2) /= n .or. size(b, 1) /= n .or. size(b, 2) /= n .or. &
+        size(x, 1) /= n .or. size(x, 2) /= n .or. size(lambda) < n .or. &
+        size(weyl_bounds) < n) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (n == 0) then
+      rc = 0_c_int32_t
+    else
+      allocate(kato_bounds(n))
+      iters_in = max(max_iters, 0)
+      rc = rgsafemath_ogita_aishima_sygev_refine_cm(a, b, x, lambda, &
+           int(n, c_size_t), int(iters_in, c_size_t), tol, &
+           weyl_bounds, kato_bounds, max_rel_res, iters_c)
+      iters_used = int(iters_c)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine spd_solve_refine(a, b, x, max_iters, tol, max_bwd_err, iters_used, ierr)
+    real(wp), intent(in) :: a(:, :), b(:, :)
+    real(wp), intent(inout) :: x(:, :)
+    integer, intent(in) :: max_iters
+    real(wp), intent(in) :: tol
+    real(wp), intent(out) :: max_bwd_err
+    integer, intent(out) :: iters_used
+    integer, intent(out), optional :: ierr
+    integer :: n, nrhs, iters_in
+    integer(c_size_t) :: iters_c
+    integer(c_int32_t) :: rc
+    n = size(a, 1)
+    nrhs = size(b, 2)
+    max_bwd_err = 0.0_wp
+    iters_used = 0
+    iters_c = 0_c_size_t
+    if (size(a, 2) /= n .or. size(b, 1) /= n .or. size(x, 1) /= n .or. size(x, 2) /= nrhs) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (n == 0 .or. nrhs == 0) then
+      rc = 0_c_int32_t
+    else
+      iters_in = max(max_iters, 0)
+      rc = rgsafemath_spd_solve_refine_cm(a, b, x, int(n, c_size_t), &
+           int(nrhs, c_size_t), int(iters_in, c_size_t), tol, max_bwd_err, iters_c)
+      iters_used = int(iters_c)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
 
 end module rgsafemath

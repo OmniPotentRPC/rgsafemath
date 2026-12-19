@@ -125,7 +125,8 @@ def main() -> None:
 
     # 3. erf on [-6, 6]
     xs_erf = (
-        list(-np.geomspace(1e-15, 0.5, 1000))
+        list(np.linspace(-6.0, -0.5, 2000))
+        + list(-np.geomspace(1e-15, 0.5, 1000))
         + [0.0]
         + list(np.geomspace(1e-15, 0.5, 1000))
         + list(np.linspace(0.5, 6.0, 2000))
@@ -141,8 +142,10 @@ def main() -> None:
 
     # 4. Lambert W_0 on [-1/e + 1e-15, 1e100]
     inv_e = float(mp.exp(-1))
+    branch = math.nextafter(-inv_e, 0.0)
     xs_w0 = (
-        [-inv_e + d for d in np.geomspace(1e-15, 0.1, 1500)]
+        [branch, math.nextafter(branch, 0.0)]
+        + [-inv_e + d for d in np.geomspace(1e-15, 0.1, 1500)]
         + list(np.linspace(-inv_e + 0.1, -1e-6, 1000))
         + list(-np.geomspace(1e-15, 1e-6, 500))
         + [0.0]
@@ -161,7 +164,8 @@ def main() -> None:
 
     # 5. Lambert W_{-1} on [-1/e + 1e-15, -1e-300]
     xs_wm1 = (
-        [-inv_e + d for d in np.geomspace(1e-15, 0.1, 1500)]
+        [branch, math.nextafter(branch, 0.0)]
+        + [-inv_e + d for d in np.geomspace(1e-15, 0.1, 1500)]
         + list(np.linspace(-inv_e + 0.1, -1e-4, 1500))
         + list(-np.geomspace(1e-300, 1e-4, 1500))
     )
@@ -207,6 +211,9 @@ def main() -> None:
         + [float(k) for k in range(-20, 21)]
         + [float(k) + 0.5 for k in range(-20, 21)]
         + list(np.geomspace(1e-12, 1e6, 1500))
+        + list(-np.geomspace(1e-12, 1e6, 1500))
+        + [math.ldexp(1.0, k) for k in range(0, 54)]
+        + [-math.ldexp(1.0, k) for k in range(0, 54)]
     )
     results.append(
         audit_unary(
@@ -269,6 +276,8 @@ def main() -> None:
             f"{r['kernel']:24s}  n={r['n_points']:5d}  max_ulp={r['max_ulp']:8.5f}  "
             f">0.51={r['gt_051_ulp']:4d}  >1.0={r['gt_100_ulp']:4d}  worst={r['worst_x']}"
         )
+    if any(r["max_ulp"] > 1.0 for r in results):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

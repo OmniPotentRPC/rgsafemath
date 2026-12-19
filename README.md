@@ -87,6 +87,25 @@ meson setup build --buildtype=release && meson compile -C build
 
 Fortran consumers can embed the Meson subproject with `-Dwith_par=false` and depend on `rgsafemath_dep` and `rgsafemath_f90_dep`.
 
+### HPC clusters (EESSI 2026.06 + stackhands)
+
+On HPC clusters mounting EESSI 2026.06, use the pure EESSI + [stackhands](https://supersurf.rgoswami.me/stackhands/) Snakemake workflow (`workflow/Snakefile`) with zero conda-forge toolchains:
+
+```bash
+# Inside an existing Slurm allocation:
+uv run --no-project --with snakemake --with pyyaml \
+  snakemake -s workflow/Snakefile --profile profiles/slurm verify
+# Paired generic vs EESSI native (-C target-cpu=native) A/B benchmark:
+uv run --no-project --with snakemake --with pyyaml \
+  snakemake -s workflow/Snakefile --profile profiles/slurm stackhands_native_ab
+# Owned-prefix EasyBuild module + closure export:
+uv run --no-project --with snakemake --with pyyaml \
+  snakemake -s workflow/Snakefile --profile profiles/slurm \
+  --config target=x86_64/amd/zen5 install_easybuild smoke export_closure
+```
+
+`config/stackhands-tools.yaml` pins `eb-local`, `eessi-arch-guard`, `eb-keep-logs`, `eb-staged-rebuild`, and `eb-stack` by SHA-256; every compute rule enforces status-checked `eessi-arch-guard --shell --strict`, `eb-local dev --pure --strict`, `eb-keep-logs run`, `config/eessi_no_host_cmake.ini`, and `eb-local check`. See [`docs/orgmode/howto/stackhands_hpc.org`](docs/orgmode/howto/stackhands_hpc.org).
+
 ## Quickstart
 
 ### Rust

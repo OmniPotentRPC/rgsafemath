@@ -1,9 +1,27 @@
 # HPC verification and benchmark configuration for rgsafemath on EESSI 2026.06
-# via stackhands (eb-local) and Snakemake Slurm executor (zero conda-forge).
+# via stackhands (eb-local) and Snakemake (zero conda-forge).
+#
+# Owned-prefix EasyBuild rules (install_easybuild, smoke, export_closure,
+# ledger, publish) need an EESSI software subdir, for example:
+#   snakemake --config target=x86_64/amd/zen5 install_easybuild
+# or the same key in config.local.yaml (loaded when that file exists).
+# verify, repro_proof, exact_gemm_bench, xsum_parity, and stackhands_native_ab
+# run with target left empty.
 out_dir: "build/snakemake"
 base_ref: "v0.6.0"
-xsum_dir: "/tmp/xsum"
+xsum_dir: "build/snakemake/xsum"
 cargo_target_dir: "target"
+eb_local_version: "3.17.2"
+target: ""
+install_root: "build/eessi-prefix"
+source_dir: "build/easybuild-sources"
+recipe: "easyconfigs/r/rgsafemath/rgsafemath-0.7.0-GCCcore-15.2.0.eb"
+robot_paths: ["easyconfigs"]
+module: "rgsafemath/0.7.0-GCCcore-15.2.0"
+# Meson installs librgsafemath.a, not a shared object. The easyconfig links
+# that archive into bin/rgsafemath-verify, which prints 1.
+smoke_command: ["rgsafemath-verify"]
+rustflags: "-C target-cpu=native -C linker=gcc"
 eessi_modules:
   - "GCC/15.2.0"
   - "Rust/1.95.0-GCCcore-15.2.0"
@@ -14,3 +32,18 @@ eessi_modules:
   - "OpenMPI/5.0.10-GCC-15.2.0"
   - "OpenBLAS/0.3.32-GCC-15.2.0"
   - "Python/3.14.2-GCCcore-15.2.0"
+  - "hwloc/2.13.0-GCCcore-15.2.0"
+  - "SciPy-bundle/2026.05-gfbf-2026.1"
+  - "maturin/1.13.1-GCCcore-15.2.0"
+eessi_cuda_modules: ["CUDA/13.3.0"]
+# closure_output: ""
+# closure_sign_key: ""
+# ledger:
+#   log: ""
+#   key: ""
+#   public_key: ""
+#   actor: ""
+#   stack: "2026.06"
+# publish:
+#   project: ""
+#   ledger_config: ""

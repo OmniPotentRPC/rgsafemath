@@ -26,9 +26,12 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <cstdlib>
 #include <vector>
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #ifndef RGSM_NVRTC_JIT_NO_CUDA
 #include <cuda.h>
@@ -1309,10 +1312,28 @@ struct BanditScore {
 };
 
 inline void bandit_context(double rows, double width, double x[kBanditDim]) {
+    // Keep the same logs for finite in-domain sizes. A non-finite component
+    // (NaN input, or rows*width overflowing to inf) is replaced by 0 so the
+    // posterior and LinLCB comparisons stay finite.
+    double r = std::isfinite(rows) ? rows : 0.0;
+    double w = std::isfinite(width) ? width : 0.0;
     x[0] = 1.0;
-    x[1] = std::log(1.0 + rows);
-    x[2] = std::log(1.0 + width);
-    x[3] = std::log(1.0 + rows * width);
+    x[1] = std::log(1.0 + r);
+    x[2] = std::log(1.0 + w);
+    double prod = r * w;
+    if (!std::isfinite(prod)) {
+        prod = 1.0e300;
+    }
+    x[3] = std::log(1.0 + prod);
+    if (!std::isfinite(x[1])) {
+        x[1] = 0.0;
+    }
+    if (!std::isfinite(x[2])) {
+        x[2] = 0.0;
+    }
+    if (!std::isfinite(x[3])) {
+        x[3] = 0.0;
+    }
 }
 
 inline double bandit_dot(const double* a, const double* b) {
@@ -1353,12 +1374,24 @@ inline BanditScore bandit_score(const BanditArm& a, const double* x) {
     double sx[kBanditDim];
     bandit_sym_mv(a.sigma, x, sx);
     double var = bandit_dot(x, sx);
-    if (var < 0.0) {
+    if (!std::isfinite(var) || var < 0.0) {
         var = 0.0;
     }
     s.mean = bandit_dot(x, a.mu);
+    if (!std::isfinite(s.mean)) {
+        s.mean = 1.0e300;
+        s.stddev = 0.0;
+        s.lcb = 1.0e300;
+        return s;
+    }
     s.stddev = std::sqrt(var);
+    if (!std::isfinite(s.stddev)) {
+        s.stddev = 0.0;
+    }
     s.lcb = s.mean - kBanditBeta * s.stddev;
+    if (!std::isfinite(s.lcb)) {
+        s.lcb = s.mean;
+    }
     return s;
 }
 
@@ -1446,21 +1479,37 @@ public:
         if (arm < 0 || arm >= kBanditArms) {
             throw std::runtime_error("bandit arm index out of range");
         }
+        if (!std::isfinite(rows) || !std::isfinite(width) || !std::isfinite(elapsed_ms)) {
+            return;
+        }
         double x[kBanditDim];
         bandit_context(rows, width, x);
+        for (int i = 0; i < kBanditDim; ++i) {
+            if (!std::isfinite(x[i])) {
+                return;
+            }
+        }
         double ms = elapsed_ms;
         if (!(ms > 0.0)) {
             ms = 1.0e-9;
         }
         double y = std::log(ms * 1.0e6);
+        if (!std::isfinite(y)) {
+            return;
+        }
         BanditArm& a = arms_[arm];
         double sx[kBanditDim];
         bandit_sym_mv(a.sigma, x, sx);
         double denom = kBanditNoise + bandit_dot(x, sx);
-        if (denom < 1.0e-18) {
-            denom = 1.0e-18;
+        // A negative denom is a non-PSD covariance, not a tiny positive value.
+        // Clamping it to 1e-18 blows the rank-one update up to inf/NaN.
+        if (!std::isfinite(denom) || !(denom > 0.0)) {
+            return;
         }
         double innov = y - bandit_dot(x, a.mu);
+        if (!std::isfinite(innov)) {
+            return;
+        }
         for (int i = 0; i < kBanditDim; ++i) {
             a.mu[i] += (sx[i] / denom) * innov;
             for (int j = 0; j < kBanditDim; ++j) {
@@ -1492,14 +1541,39 @@ inline std::string ptx_cache_dir() {
     return std::string("/tmp/rgsafemath_nvrtc_cache");
 }
 
-inline bool mkdir_one(const std::string& path) {
+inline bool mkdir_one(const std::string& path, bool leaf) {
     if (path.empty() || path == "/") {
         return true;
     }
-    if (::mkdir(path.c_str(), 0755) == 0 || errno == EEXIST) {
+    if (::mkdir(path.c_str(), 0700) == 0) {
+        ::chmod(path.c_str(), 0700);
         return true;
     }
-    return false;
+    if (errno != EEXIST) {
+        return false;
+    }
+    // Parents such as /tmp are not owned by us. Only the cache directory
+    // itself must be a real directory we own, and not group/world writable.
+    // EEXIST is also returned for a symlink to an existing directory.
+    if (!leaf) {
+        return true;
+    }
+    struct stat st;
+    if (::lstat(path.c_str(), &st) != 0) {
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return false;
+    }
+    if (st.st_uid != ::geteuid()) {
+        return false;
+    }
+    if ((st.st_mode & 022) != 0) {
+        if (::chmod(path.c_str(), 0700) != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 inline bool mkdir_p(const std::string& path) {
@@ -1508,12 +1582,125 @@ inline bool mkdir_p(const std::string& path) {
     for (std::size_t i = 0; i < path.size(); ++i) {
         cur.push_back(path[i]);
         if (path[i] == '/' && cur.size() > 1) {
-            if (!mkdir_one(cur)) {
+            std::string part = cur;
+            if (!part.empty() && part.back() == '/') {
+                part.pop_back();
+            }
+            if (!part.empty() && !mkdir_one(part, false)) {
                 return false;
             }
         }
     }
-    return mkdir_one(path);
+    return mkdir_one(path, true);
+}
+
+inline bool write_all_fd(int fd, const char* data, std::size_t n) {
+    while (n > 0) {
+        ssize_t w = ::write(fd, data, n);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (w == 0) {
+            return false;
+        }
+        data += static_cast<std::size_t>(w);
+        n -= static_cast<std::size_t>(w);
+    }
+    return true;
+}
+
+// key + newline + ptx, then a trailer hash so a torn publish fails closed.
+inline bool read_ptx_cache(const std::string& path, const std::string& key, std::string& ptx) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return false;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    std::string file = ss.str();
+    const std::size_t kMaxCacheBytes = 16u * 1024u * 1024u;
+    if (file.size() > kMaxCacheBytes) {
+        return false;
+    }
+    const std::string marker = "\n#rgsm ";
+    std::size_t pos = file.rfind(marker);
+    if (pos == std::string::npos) {
+        return false;
+    }
+    std::string body = file.substr(0, pos);
+    std::string tag = file.substr(pos + marker.size());
+    if (tag.empty() || tag.back() != '\n') {
+        return false;
+    }
+    tag.pop_back();
+    if (tag != hex_ull(fnv1a64(body))) {
+        return false;
+    }
+    std::string magic = key + "\n";
+    if (body.size() < magic.size() || body.compare(0, magic.size(), magic) != 0) {
+        return false;
+    }
+    ptx = body.substr(magic.size());
+    if (ptx.empty() || ptx.find(".version") == std::string::npos) {
+        return false;
+    }
+    return true;
+}
+
+// Unique temp in the same directory, fsync, then rename. Readers see either
+// the previous complete file or the new one. A shared path+".tmp" name lets
+// one writer rename another writer's incomplete contents into place.
+inline bool write_ptx_cache(const std::string& path, const std::string& key, const std::string& ptx) {
+    if (key.empty() || ptx.empty() || key.find('\n') != std::string::npos) {
+        return false;
+    }
+    if (ptx.find(".version") == std::string::npos) {
+        return false;
+    }
+    std::string body;
+    body.reserve(key.size() + 1 + ptx.size());
+    body.append(key);
+    body.push_back('\n');
+    body.append(ptx);
+    std::string file = body;
+    file.append("\n#rgsm ");
+    file.append(hex_ull(fnv1a64(body)));
+    file.push_back('\n');
+    std::string tmpl = path + ".XXXXXX";
+    std::vector<char> name(tmpl.begin(), tmpl.end());
+    name.push_back('\0');
+    int fd = ::mkstemp(name.data());
+    if (fd < 0) {
+        return false;
+    }
+    bool ok = write_all_fd(fd, file.data(), file.size());
+    if (ok && ::fsync(fd) != 0) {
+        ok = false;
+    }
+    if (::close(fd) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        ::unlink(name.data());
+        return false;
+    }
+    if (::rename(name.data(), path.c_str()) != 0) {
+        ::unlink(name.data());
+        return false;
+    }
+    std::size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos && slash > 0) {
+        std::string dir = path.substr(0, slash);
+        int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) {
+            ::fsync(dfd);
+            ::close(dfd);
+        }
+    }
+    return true;
 }
 
 #ifndef RGSM_NVRTC_JIT_NO_CUDA
@@ -1526,6 +1713,16 @@ struct CachedKernel {
     std::string ptx;
     CUmodule module = nullptr;
     CUfunction function = nullptr;
+    CachedKernel() = default;
+    CachedKernel(const CachedKernel&) = delete;
+    CachedKernel& operator=(const CachedKernel&) = delete;
+    ~CachedKernel() {
+        if (module != nullptr) {
+            cuModuleUnload(module);
+            module = nullptr;
+            function = nullptr;
+        }
+    }
 };
 
 inline void throw_cu(CUresult rc, const char* what) {
@@ -1552,6 +1749,45 @@ inline void throw_nvrtc(nvrtcResult rc, nvrtcProgram prog, const char* what) {
     throw std::runtime_error(o.str());
 }
 
+struct NvrtcProgramOwner {
+    nvrtcProgram prog = nullptr;
+    NvrtcProgramOwner() = default;
+    NvrtcProgramOwner(const NvrtcProgramOwner&) = delete;
+    NvrtcProgramOwner& operator=(const NvrtcProgramOwner&) = delete;
+    ~NvrtcProgramOwner() {
+        if (prog != nullptr) {
+            nvrtcDestroyProgram(&prog);
+            prog = nullptr;
+        }
+    }
+};
+
+struct PrimaryCtxRetain {
+    CUdevice dev = 0;
+    CUcontext ctx = nullptr;
+    bool live = false;
+    PrimaryCtxRetain() = default;
+    PrimaryCtxRetain(const PrimaryCtxRetain&) = delete;
+    PrimaryCtxRetain& operator=(const PrimaryCtxRetain&) = delete;
+    void retain(CUdevice d) {
+        CUcontext out = nullptr;
+        CUresult cr = cuDevicePrimaryCtxRetain(&out, d);
+        if (cr != CUDA_SUCCESS) {
+            throw_cu(cr, "cuDevicePrimaryCtxRetain");
+        }
+        dev = d;
+        ctx = out;
+        live = true;
+    }
+    ~PrimaryCtxRetain() {
+        if (live) {
+            cuDevicePrimaryCtxRelease(dev);
+            live = false;
+            ctx = nullptr;
+        }
+    }
+};
+
 class NvrtcJit {
 public:
     NvrtcJit() {
@@ -1567,11 +1803,8 @@ public:
         if (cr != CUDA_SUCCESS) {
             throw_cu(cr, "cuDeviceGet");
         }
-        cr = cuDevicePrimaryCtxRetain(&context_, device_);
-        if (cr != CUDA_SUCCESS) {
-            throw_cu(cr, "cuDevicePrimaryCtxRetain");
-        }
-        cr = cuCtxSetCurrent(context_);
+        primary_.retain(device_);
+        cr = cuCtxSetCurrent(primary_.ctx);
         if (cr != CUDA_SUCCESS) {
             throw_cu(cr, "cuCtxSetCurrent");
         }
@@ -1596,15 +1829,10 @@ public:
     }
 
     ~NvrtcJit() {
-        for (auto& kv : kernels_) {
-            if (kv.second && kv.second->module) {
-                cuModuleUnload(kv.second->module);
-                kv.second->module = nullptr;
-            }
-        }
-        if (context_) {
-            cuDevicePrimaryCtxRelease(device_);
-        }
+        // Modules belong to the retained primary context. Unload them while
+        // that context is current, then let primary_ drop the retain.
+        activate();
+        kernels_.clear();
     }
 
     NvrtcJit(const NvrtcJit&) = delete;
@@ -1621,11 +1849,7 @@ public:
     const char* last_origin() const { return last_origin_; }
 
     void clear_memory() {
-        for (auto& kv : kernels_) {
-            if (kv.second && kv.second->module) {
-                cuModuleUnload(kv.second->module);
-            }
-        }
+        activate();
         kernels_.clear();
     }
 
@@ -1647,6 +1871,7 @@ public:
     }
 
     void launch(const CachedKernel& k, dim3 grid, dim3 block, void** args, CUstream stream = nullptr) {
+        activate();
         CUresult cr = cuLaunchKernel(
             k.function, grid.x, grid.y, grid.z, block.x, block.y, block.z, 0, stream, args, nullptr);
         if (cr != CUDA_SUCCESS) {
@@ -1663,8 +1888,9 @@ private:
         auto t0 = std::chrono::steady_clock::now();
         last_nvrtc_ms_ = 0.0;
         std::string source = emit();
-        std::string key = std::string("rgsm-nvrtc-v1|") + arch_ + "|cuda" + std::to_string(runtime_version_) + "|" +
-                          name + "|" + params + "|src" + hex_ull(fnv1a64(source));
+        std::string key = std::string("rgsm-nvrtc-v2|") + arch_ + "|cuda" + std::to_string(runtime_version_) +
+                          "|nvrtc" + std::to_string(nvrtc_major_) + "." + std::to_string(nvrtc_minor_) +
+                          "|fmad=0|std=c++17|" + name + "|" + params + "|src" + hex_ull(fnv1a64(source));
         if (mode == FetchMode::PreferCache) {
             auto it = kernels_.find(key);
             if (it != kernels_.end()) {
@@ -1674,11 +1900,15 @@ private:
             }
             std::string disk_ptx;
             if (disk_ok_ && read_disk(key, disk_ptx)) {
-                auto owned = load_ptx(name, key, disk_ptx);
-                const CachedKernel& ref = store(key, std::move(owned));
-                last_origin_ = "disk";
-                last_ms_ = elapsed_ms(t0);
-                return ref;
+                try {
+                    auto owned = load_ptx(name, key, disk_ptx);
+                    const CachedKernel& ref = store(key, std::move(owned));
+                    last_origin_ = "disk";
+                    last_ms_ = elapsed_ms(t0);
+                    return ref;
+                } catch (const std::runtime_error&) {
+                    std::remove(disk_path(key).c_str());
+                }
             }
         }
         std::string ptx = compile_nvrtc(name, source);
@@ -1697,27 +1927,26 @@ private:
     }
 
     std::string compile_nvrtc(const std::string& name, const std::string& source) {
-        nvrtcProgram prog = nullptr;
-        nvrtcResult nr = nvrtcCreateProgram(&prog, source.c_str(), (name + ".cu").c_str(), 0, nullptr, nullptr);
+        NvrtcProgramOwner owner;
+        nvrtcResult nr = nvrtcCreateProgram(&owner.prog, source.c_str(), (name + ".cu").c_str(), 0, nullptr, nullptr);
         if (nr != NVRTC_SUCCESS) {
-            throw_nvrtc(nr, prog, "nvrtcCreateProgram");
+            throw_nvrtc(nr, owner.prog, "nvrtcCreateProgram");
         }
         std::string arch_opt = "--gpu-architecture=" + arch_;
         const char* opts[] = {"--fmad=false", arch_opt.c_str(), "--std=c++17"};
         auto c0 = std::chrono::steady_clock::now();
-        nr = nvrtcCompileProgram(prog, 3, opts);
+        nr = nvrtcCompileProgram(owner.prog, 3, opts);
         last_nvrtc_ms_ = elapsed_ms(c0);
         if (nr != NVRTC_SUCCESS) {
-            throw_nvrtc(nr, prog, "nvrtcCompileProgram");
+            throw_nvrtc(nr, owner.prog, "nvrtcCompileProgram");
         }
         std::size_t sz = 0;
-        nr = nvrtcGetPTXSize(prog, &sz);
+        nr = nvrtcGetPTXSize(owner.prog, &sz);
         if (nr != NVRTC_SUCCESS) {
-            throw_nvrtc(nr, prog, "nvrtcGetPTXSize");
+            throw_nvrtc(nr, owner.prog, "nvrtcGetPTXSize");
         }
         std::string ptx(sz, '\0');
-        nr = nvrtcGetPTX(prog, ptx.data());
-        nvrtcDestroyProgram(&prog);
+        nr = nvrtcGetPTX(owner.prog, ptx.data());
         if (nr != NVRTC_SUCCESS) {
             throw std::runtime_error("nvrtcGetPTX failed");
         }
@@ -1728,6 +1957,7 @@ private:
     }
 
     std::unique_ptr<CachedKernel> load_ptx(const std::string& name, const std::string& key, const std::string& ptx) {
+        activate();
         char log[8192];
         log[0] = '\0';
         CUjit_option opts2[] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
@@ -1738,24 +1968,19 @@ private:
         owned->ptx = ptx;
         CUresult cr = cuModuleLoadDataEx(&owned->module, owned->ptx.c_str(), 2, opts2, vals2);
         if (cr != CUDA_SUCCESS) {
+            owned->module = nullptr;
             std::string msg = std::string("cuModuleLoadDataEx failed: ") + log;
             throw_cu(cr, msg.c_str());
         }
         cr = cuModuleGetFunction(&owned->function, owned->module, name.c_str());
         if (cr != CUDA_SUCCESS) {
-            cuModuleUnload(owned->module);
-            owned->module = nullptr;
             throw_cu(cr, "cuModuleGetFunction");
         }
         return owned;
     }
 
     const CachedKernel& store(const std::string& key, std::unique_ptr<CachedKernel> owned) {
-        auto it = kernels_.find(key);
-        if (it != kernels_.end() && it->second && it->second->module) {
-            cuModuleUnload(it->second->module);
-            it->second->module = nullptr;
-        }
+        activate();
         CachedKernel* raw = owned.get();
         kernels_[key] = std::move(owned);
         return *raw;
@@ -1769,42 +1994,21 @@ private:
     }
 
     bool read_disk(const std::string& key, std::string& ptx) const {
-        std::string path = disk_path(key);
-        std::ifstream in(path, std::ios::binary);
-        if (!in) {
-            return false;
-        }
-        std::ostringstream ss;
-        ss << in.rdbuf();
-        std::string file = ss.str();
-        std::string magic = key + "\n";
-        if (file.size() < magic.size() || file.compare(0, magic.size(), magic) != 0) {
-            return false;
-        }
-        ptx = file.substr(magic.size());
-        return !ptx.empty();
+        return read_ptx_cache(disk_path(key), key, ptx);
     }
 
     void write_disk(const std::string& key, const std::string& ptx) const {
-        std::string path = disk_path(key);
-        std::string tmp = path + ".tmp";
-        std::ofstream out(tmp, std::ios::binary);
-        if (!out) {
-            return;
-        }
-        out << key << "\n" << ptx;
-        out.close();
-        if (!out) {
-            std::remove(tmp.c_str());
-            return;
-        }
-        if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-            std::remove(tmp.c_str());
+        write_ptx_cache(disk_path(key), key, ptx);
+    }
+
+    void activate() const {
+        if (primary_.live && primary_.ctx != nullptr) {
+            cuCtxSetCurrent(primary_.ctx);
         }
     }
 
     CUdevice device_ = 0;
-    CUcontext context_ = nullptr;
+    PrimaryCtxRetain primary_;
     int major_ = 0;
     int minor_ = 0;
     int runtime_version_ = 0;

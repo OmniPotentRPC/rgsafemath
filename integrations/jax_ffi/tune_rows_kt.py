@@ -140,8 +140,51 @@ def main() -> int:
         "-ldl",
     ]
 
-    def verify_bitwise(expected, actual, **_kwargs):
-        return bool(np.array_equal(expected[1].view(np.uint64), actual[1].view(np.uint64)))
+    def verify_bitwise(expected, actual, atol=None):
+        del atol
+
+        def bits_equal(exp, act):
+            try:
+                exp_a = np.ascontiguousarray(exp, dtype=np.float64)
+                act_a = np.ascontiguousarray(act, dtype=np.float64)
+            except (TypeError, ValueError):
+                return False
+            if exp_a.shape != act_a.shape:
+                return False
+            return bool(np.array_equal(exp_a.view(np.uint64), act_a.view(np.uint64)))
+
+        if isinstance(expected, np.ndarray) and isinstance(actual, np.ndarray):
+            return bits_equal(expected, actual)
+        if not isinstance(expected, (list, tuple)) or not isinstance(actual, (list, tuple)):
+            return False
+        if len(expected) != len(actual):
+            return False
+        checked = 0
+        for exp, act in zip(expected, actual):
+            if exp is None:
+                continue
+            if not bits_equal(exp, act):
+                return False
+            checked += 1
+        return checked > 0
+
+    seq = np.empty(rows, dtype=np.float64)
+    for i in range(rows):
+        acc = 0.0
+        for value in x[i]:
+            acc += float(value)
+        seq[i] = acc
+    if np.array_equal(seq.view(np.uint64), ref.view(np.uint64)):
+        print("adversarial fixture does not separate sequential sum from math.fsum", file=sys.stderr)
+        return 1
+    if verify_bitwise([None, ref, None, None], [None, seq, None, None]):
+        print("bitwise verifier accepted a sequential sum", file=sys.stderr)
+        return 1
+    partial = ref.copy()
+    partial[0] = seq[0]
+    if verify_bitwise([None, ref, None, None], [None, partial, None, None]):
+        print("bitwise verifier accepted a partially lossy output", file=sys.stderr)
+        return 1
 
     # Run Kernel Tuner inside an isolated temp directory so temporary C files
     # never pollute the repository tree.
@@ -166,9 +209,12 @@ def main() -> int:
                     verify=verify_bitwise,
                     quiet=True,
                 )
-                lossy_rejected = len(res_lossy) == 0
-            except Exception:
+            except RuntimeError as exc:
+                if "verification failed" not in str(exc).lower():
+                    raise
                 lossy_rejected = True
+            else:
+                lossy_rejected = len(res_lossy) == 0
             assert lossy_rejected, "Negative control failed: lossy summation was NOT rejected!"
 
             # 2. Tune certified bit-exact ReproAcc row profiles

@@ -355,8 +355,11 @@ impl ReproAcc {
         }
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
-            if std::is_x86_feature_detected!("avx512f") && xs.len() >= 16 {
-                // Safety: runtime check confirmed AVX-512F.
+            if std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512dq")
+                && xs.len() >= 16
+            {
+                // Safety: runtime check confirmed AVX-512F and AVX-512DQ.
                 unsafe { self.add_slice_avx512(xs) };
                 return;
             }
@@ -532,7 +535,8 @@ impl ReproAcc {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     #[target_feature(enable = "avx512f")]
     #[allow(unsafe_op_in_unsafe_fn)]
-    #[inline]
+    #[inline(never)]
+    #[cold]
     unsafe fn flush_avx512_limb(
         &mut self,
         limb: usize,
@@ -553,7 +557,7 @@ impl ReproAcc {
     }
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    #[target_feature(enable = "avx512f")]
+    #[target_feature(enable = "avx512f,avx512dq")]
     #[allow(unsafe_op_in_unsafe_fn)]
     unsafe fn add_slice_avx512(&mut self, xs: &[f64]) {
         use core::arch::x86_64::*;
@@ -588,7 +592,9 @@ impl ReproAcc {
         let mut acc_vecs = 0usize;
         let mut overlap_dirty = false;
         let mut overlap_count = 0usize;
-        let mut mixed_hits = 0u32;
+        // Bit i of the last 16 vectors: 1 iff that vector was internally mixed.
+        // Handoff requires >= 12/16 so a same-limb stream is not retired by outliers.
+        let mut mix_hist: u16 = 0;
         let mut needs_norm = self.pending > 0;
 
         while i + 8 <= len {
@@ -597,14 +603,8 @@ impl ReproAcc {
             // all 8 lanes are finite normals AND belong to `cur_limb`, while
             // yielding `vshift` in [0, 31] directly.
             if cur_limb != usize::MAX {
-                while i + 8 <= len {
-                    if acc_vecs == AVX512_FLUSH_VECS {
-                        self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
-                        acc_lo = _mm512_setzero_si512();
-                        acc_hi = _mm512_setzero_si512();
-                        acc_vecs = 0;
-                        needs_norm = self.pending > 0;
-                    }
+                let i0 = i;
+                while i + 8 <= len && acc_vecs < AVX512_FLUSH_VECS {
                     let vbits = _mm512_loadu_si512(ptr.add(i) as *const _);
                     let vexp = _mm512_and_si512(_mm512_srli_epi64::<52>(vbits), v_0x7ff);
                     let vshift = _mm512_sub_epi64(vexp, v_base_p1);
@@ -622,6 +622,23 @@ impl ReproAcc {
                     acc_vecs += 1;
                     i += 8;
                 }
+                let nvec = (i - i0) / 8;
+                if nvec >= 16 {
+                    mix_hist = 0;
+                } else if nvec > 0 {
+                    mix_hist <<= nvec as u32;
+                }
+                if acc_vecs == AVX512_FLUSH_VECS {
+                    self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
+                    acc_lo = _mm512_setzero_si512();
+                    acc_hi = _mm512_setzero_si512();
+                    acc_vecs = 0;
+                    needs_norm = self.pending > 0;
+                    if i + 8 > len {
+                        break;
+                    }
+                    continue;
+                }
                 if i + 8 > len {
                     break;
                 }
@@ -630,14 +647,16 @@ impl ReproAcc {
             // Mixed-exponent handoff: for large remaining slices delegate to the
             // 4096-bucket accumulator; for shorter slices run an unrolled 2-limb
             // overlapping block directly.
-            if mixed_hits >= 4 {
-                if cur_limb != usize::MAX {
+            if mix_hist.count_ones() >= 12 {
+                if cur_limb != usize::MAX && acc_vecs > 0 {
                     self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
                     cur_limb = usize::MAX;
                     acc_lo = _mm512_setzero_si512();
                     acc_hi = _mm512_setzero_si512();
                     acc_vecs = 0;
                     needs_norm = self.pending > 0;
+                } else {
+                    cur_limb = usize::MAX;
                 }
                 if saw_normal {
                     self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
@@ -656,7 +675,7 @@ impl ReproAcc {
                 self.add_overlap_block(&xs[i..i + take]);
                 self.normalize();
                 i += take;
-                mixed_hits = 3;
+                mix_hist = 0x07ff; // 11 ones: one more mixed vector re-arms handoff
                 continue;
             }
 
@@ -666,13 +685,13 @@ impl ReproAcc {
             let mask_norm = _mm512_cmplt_epu64_mask(vexp_m1, v_2046);
 
             if mask_norm != 0xff {
-                if cur_limb != usize::MAX {
+                if cur_limb != usize::MAX && acc_vecs > 0 {
                     self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
-                    cur_limb = usize::MAX;
                     acc_lo = _mm512_setzero_si512();
                     acc_hi = _mm512_setzero_si512();
                     acc_vecs = 0;
                 }
+                cur_limb = usize::MAX;
                 if overlap_dirty {
                     self.normalize();
                     overlap_dirty = false;
@@ -681,6 +700,7 @@ impl ReproAcc {
                 for k in 0..8 {
                     self.add(*ptr.add(i + k));
                 }
+                mix_hist <<= 1;
                 needs_norm = self.pending > 0;
                 i += 8;
                 continue;
@@ -697,11 +717,11 @@ impl ReproAcc {
                 }
                 saw_normal = true;
                 let limb0 = _mm_cvtsi128_si64(_mm512_castsi512_si128(vlimb)) as usize;
-                if cur_limb != usize::MAX && limb0 != cur_limb {
-                    mixed_hits += 1;
+                if cur_limb != usize::MAX && limb0 != cur_limb && acc_vecs > 0 {
                     self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
                     needs_norm = self.pending > 0;
                 }
+                mix_hist <<= 1;
                 cur_limb = limb0;
                 v_base_p1 = _mm512_set1_epi64(((limb0 << 5) + 1) as i64);
                 v_span = _mm512_set1_epi64(if limb0 == 63 { 30 } else { 32 });
@@ -715,16 +735,16 @@ impl ReproAcc {
                 acc_vecs = 1;
                 i += 8;
             } else {
-                mixed_hits += 1;
+                mix_hist = (mix_hist << 1) | 1;
                 if !overlap_dirty {
-                    if cur_limb != usize::MAX {
+                    if cur_limb != usize::MAX && acc_vecs > 0 {
                         self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
-                        cur_limb = usize::MAX;
                         acc_lo = _mm512_setzero_si512();
                         acc_hi = _mm512_setzero_si512();
                         acc_vecs = 0;
                         needs_norm = self.pending > 0;
                     }
+                    cur_limb = usize::MAX;
                     if needs_norm {
                         self.normalize();
                         needs_norm = false;
@@ -747,7 +767,7 @@ impl ReproAcc {
             }
         }
 
-        if cur_limb != usize::MAX {
+        if cur_limb != usize::MAX && acc_vecs > 0 {
             self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
         }
         if saw_normal {
@@ -781,8 +801,11 @@ impl ReproAcc {
         }
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
-            if std::is_x86_feature_detected!("avx512f") && n >= 16 {
-                // Safety: runtime check confirmed AVX-512F.
+            if std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512dq")
+                && n >= 16
+            {
+                // Safety: runtime check confirmed AVX-512F and AVX-512DQ.
                 unsafe { self.add_dot_slice_avx512(&x[..n], &y[..n]) };
                 return;
             }
@@ -793,7 +816,7 @@ impl ReproAcc {
     }
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    #[target_feature(enable = "avx512f")]
+    #[target_feature(enable = "avx512f,avx512dq")]
     #[allow(unsafe_op_in_unsafe_fn)]
     unsafe fn add_dot_slice_avx512(&mut self, x: &[f64], y: &[f64]) {
         use core::arch::x86_64::*;
@@ -1515,7 +1538,7 @@ fn add_dot_pair_exact(
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[target_feature(enable = "avx512f")]
+#[target_feature(enable = "avx512f,avx512dq")]
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn repro_dot_avx512(
     acc: &mut ReproAcc,
@@ -1600,8 +1623,11 @@ pub fn repro_dot(x: &[f64], y: &[f64]) -> f64 {
     let mut ext: Option<alloc::boxed::Box<[u64; FULL_LIMBS]>> = None;
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    let dispatched = if std::is_x86_feature_detected!("avx512f") && n >= 16 {
-        // Safety: runtime check confirmed AVX-512F.
+    let dispatched = if std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512dq")
+        && n >= 16
+    {
+        // Safety: runtime check confirmed AVX-512F and AVX-512DQ.
         unsafe { repro_dot_avx512(&mut acc, &mut ext, &x[..n], &y[..n]) };
         true
     } else {

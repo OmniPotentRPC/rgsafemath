@@ -1547,6 +1547,7 @@ unsafe fn gram_upper_f64_avx512(rows: &[u16], cols: usize) -> (Vec<f64>, Vec<f64
     let mut mean = vec![0.0_f64; cols];
     let mut row_f = vec![0.0_f64; cols];
     for row in rows.chunks(cols) {
+        row_f.fill(0.0);
         for (slot, &d) in row_f.iter_mut().zip(row) {
             *slot = f64::from(d);
         }
@@ -1586,6 +1587,7 @@ unsafe fn gram_upper_f64_avx2(rows: &[u16], cols: usize) -> (Vec<f64>, Vec<f64>)
     let mut mean = vec![0.0_f64; cols];
     let mut row_f = vec![0.0_f64; cols];
     for row in rows.chunks(cols) {
+        row_f.fill(0.0);
         for (slot, &d) in row_f.iter_mut().zip(row) {
             *slot = f64::from(d);
         }
@@ -1655,36 +1657,39 @@ pub fn gram_upper_ozaki_ii(rows: &[u16], cols: usize) -> Result<(Vec<u64>, Vec<u
     let mut res_gram = vec![0_u32; k_mod * cols * cols];
     let mut mean = vec![0_u64; cols];
 
-    // Accumulate column sums once.
+    // Accumulate column sums once. x^2 >= x for u16, so a wrapping
+    // mean implies the diagonal Gram entry does not fit in u64 either.
     for row in rows.chunks_exact(cols) {
         for (i, &d) in row.iter().enumerate() {
-            mean[i] += u64::from(d);
+            mean[i] = mean[i].checked_add(u64::from(d)).ok_or(OzakiError::Range)?;
         }
     }
 
-    // Per-modulus INT8 residue accumulation (u32 products -> u64 accumulator, one mod per entry).
+    // Per-modulus INT8 residue accumulation. Each addend is < 2^16, and
+    // n_rows * (m - 1)^2 < 2^80, so u128 stays exact where u64 would wrap
+    // and CRT would return Ok of the low 64 bits.
     let mut row_mod = vec![0_u32; cols];
-    let mut acc_u64 = vec![0_u64; cols * cols];
+    let mut acc_u128 = vec![0_u128; cols * cols];
     for (r, &m) in mods.iter().enumerate() {
-        acc_u64.fill(0);
+        acc_u128.fill(0);
         for row in rows.chunks_exact(cols) {
             for (dst, &d) in row_mod.iter_mut().zip(row) {
                 *dst = u32::from(d) % m;
             }
             for i in 0..cols {
-                let xi = u64::from(row_mod[i]);
+                let xi = u128::from(row_mod[i]);
                 let base = i * cols;
                 for j in i..cols {
-                    acc_u64[base + j] += xi * u64::from(row_mod[j]);
+                    acc_u128[base + j] += xi * u128::from(row_mod[j]);
                 }
             }
         }
         let dst_block = &mut res_gram[r * cols * cols..(r + 1) * cols * cols];
-        let mu = u64::from(m);
+        let mu = u128::from(m);
         for i in 0..cols {
             let base = i * cols;
             for j in i..cols {
-                dst_block[base + j] = (acc_u64[base + j] % mu) as u32;
+                dst_block[base + j] = (acc_u128[base + j] % mu) as u32;
             }
         }
     }

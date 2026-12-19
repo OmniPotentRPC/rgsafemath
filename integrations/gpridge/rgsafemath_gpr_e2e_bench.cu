@@ -2,8 +2,10 @@
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 //
 // End-to-End GPU GPRidge Energy-Force Cholesky Benchmark:
-//   Times FULL scaling + factorization + GPU triangular solve + NLML + 13 held-out
-//   posterior queries on the 4-atom 12D SexpatCF (1/r) energy-force covariance matrix.
+//   Times factorization, the 14-RHS triangular solve, and the GPU log-det
+//   reduction. Noise is added to K before the window. Host NLML (the quadratic
+//   term, the log-det, and the 2*pi term) and the 13 Loewner posterior queries
+//   run after the window. goal_cert refine_ms is selective PCG.
 //
 // Compares on the exact same GPU and input matrices:
 //   1. Vendor cuSOLVER FP64 (`cusolverDnDpotrf` + `cusolverDnDpotrs`)
@@ -21,12 +23,12 @@
 // Build (without GEMMul8):
 //   nvcc -O3 -std=c++17 --fmad=false -arch=sm_120 \
 //     integrations/gpridge/rgsafemath_gpr_e2e_bench.cu \
-//     -lcublas -lcusolver -o /tmp/rgsafemath_gpr_e2e_bench
+//     -lcublas -lcublasLt -lcusolver -o /tmp/rgsafemath_gpr_e2e_bench
 //
 // Build (with RIKEN GEMMul8):
 //   nvcc -O3 -std=c++17 --fmad=false -arch=sm_120 -DWITH_GEMMUL8 \
 //     -I/tmp/GEMMul8/include integrations/gpridge/rgsafemath_gpr_e2e_bench.cu \
-//     /tmp/GEMMul8/lib/libgemmul8.a -lcublas -lcusolver -o /tmp/rgsafemath_gpr_e2e_bench
+//     /tmp/GEMMul8/lib/libgemmul8.a -lcublas -lcublasLt -lcusolver -o /tmp/rgsafemath_gpr_e2e_bench
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -170,6 +172,9 @@ struct Q112Tables {
   double P_hi;
   double P_lo;
   double log2_P;
+  // Per-unit error of round(wr*2^112/m) * P / 2^112. s=14 has log2(P)~110,
+  // so an uncorrected product is off by O(10^2) integers. s<=12 stays < 0.5.
+  double crt_bias[kMaxModuli];
 };
 
 __constant__ Q112Tables g_tbl;
@@ -215,6 +220,15 @@ static Q112Tables build_tables(int s) {
     }
     T.omega_hi[r] = static_cast<uint64_t>(qh);
     T.omega_lo[r] = static_cast<uint64_t>(ql);
+    unsigned __int128 omega = (static_cast<unsigned __int128>(qh) << 64) | ql;
+    unsigned __int128 num = static_cast<unsigned __int128>(wr) << 112;
+    __int128 err_num = static_cast<__int128>(omega) * mr - static_cast<__int128>(num);
+    double bias_e = static_cast<double>(err_num) / static_cast<double>(mr);
+    double bias_sh = std::ldexp(T.P_hi, -112);
+    double bias_sl = std::ldexp(T.P_lo, -112);
+    double bias_ph = bias_e * bias_sh;
+    double bias_pe = std::fma(bias_e, bias_sh, -bias_ph);
+    T.crt_bias[r] = bias_ph + std::fma(bias_e, bias_sl, bias_pe);
   }
   return T;
 }
@@ -268,7 +282,8 @@ __device__ __forceinline__ int certified_cs_alpha(double norm_scaled, int scale_
     --a;
   }
   if (a > 900) a = 900;
-  if (a < -900) a = -900;
+  // Keep a negative exponent. Clamping it up to -900 increases the
+  // integer and can exceed P/2 (x = 2^1000, s = 14, raw a = -946).
   return a;
 }
 
@@ -465,9 +480,11 @@ __device__ __forceinline__ double crt_reconstruct_q112(
     const int32_t *__restrict__ C_mod, size_t tot, size_t idx, int shift) {
   int64_t acc_hi = 0;
   uint64_t acc_lo = 0;
+  DD crt_bias_corr = {0.0, 0.0};
   {
     int32_t c0 = C_mod[idx] & 255;
     if (c0 >= 128) c0 -= 256;
+    crt_bias_corr = dd_add(crt_bias_corr, two_prod(static_cast<double>(c0), g_tbl.crt_bias[0]));
     int32_t mag = (c0 < 0) ? -c0 : c0;
     uint64_t o_lo = g_tbl.omega_lo[0], o_hi = g_tbl.omega_hi[0];
     uint64_t u_lo = o_lo * static_cast<uint64_t>(mag);
@@ -479,6 +496,7 @@ __device__ __forceinline__ double crt_reconstruct_q112(
   for (int m_i = 1; m_i < S_FIXED; ++m_i) {
     int32_t c_raw = C_mod[static_cast<size_t>(m_i) * tot + idx];
     int32_t c_hat = dev_i32_centered_mod(c_raw, g_tbl.m[m_i], g_tbl.half_m[m_i], g_tbl.barrett39[m_i]);
+    crt_bias_corr = dd_add(crt_bias_corr, two_prod(static_cast<double>(c_hat), g_tbl.crt_bias[m_i]));
     int32_t mag = (c_hat < 0) ? -c_hat : c_hat;
     uint64_t o_lo = g_tbl.omega_lo[m_i], o_hi = g_tbl.omega_hi[m_i];
     uint64_t u_lo = o_lo * static_cast<uint64_t>(mag);
@@ -491,8 +509,14 @@ __device__ __forceinline__ double crt_reconstruct_q112(
       acc_hi -= static_cast<int64_t>(u_hi) + (old < u_lo ? 1LL : 0LL);
     }
   }
-  int64_t frac_hi = (acc_hi << 16) >> 16;
-  if (frac_hi == 0 && acc_lo == 0ULL) return 0.0;
+  uint64_t raw_hi = static_cast<uint64_t>(acc_hi);
+  uint64_t low48 = raw_hi & ((1ULL << 48) - 1ULL);
+  int64_t frac_hi = static_cast<int64_t>(low48);
+  if (low48 & (1ULL << 47)) frac_hi -= (1LL << 48);
+  if (frac_hi == 0 && acc_lo == 0ULL) {
+    DD z = dd_add(DD{0.0, 0.0}, DD{-ldexp(crt_bias_corr.hi, shift), -ldexp(crt_bias_corr.lo, shift)});
+    return z.hi;
+  }
 
   uint64_t sign_bit = (frac_hi < 0) ? (1ULL << 63) : 0ULL;
   uint64_t mag_lo = (frac_hi < 0) ? (~acc_lo + 1ULL) : acc_lo;
@@ -529,21 +553,26 @@ __device__ __forceinline__ double crt_reconstruct_q112(
     double p_hi = d_mul_rn(f_hi, g_tbl.P_hi);
     double p_err = d_fma_rn(f_hi, g_tbl.P_hi, -p_hi);
     double p_lo = d_fma_rn(f_hi, g_tbl.P_lo, d_fma_rn(f_lo, g_tbl.P_hi, p_err));
-    return d_add_rn(p_hi, p_lo);
+    DD out_fp = dd_add(DD{p_hi, p_lo},
+                       DD{-ldexp(crt_bias_corr.hi, shift), -ldexp(crt_bias_corr.lo, shift)});
+    return out_fp.hi;
   }
   double t0 = static_cast<double>(frac_hi) * 0x1p-48;
   double t1 = static_cast<double>(acc_lo >> 32) * 0x1p-80;
   double t2 = static_cast<double>(acc_lo & 0xFFFFFFFFULL) * 0x1p-112;
   DD f = dd_add(two_sum(t0, t1), {t2, 0.0});
   DD prod = dd_mul(f, {g_tbl.P_hi, g_tbl.P_lo});
-  return d_add_rn(ldexp(prod.hi, shift), ldexp(prod.lo, shift));
+  DD out_sl = dd_add(DD{ldexp(prod.hi, shift), ldexp(prod.lo, shift)},
+                     DD{-ldexp(crt_bias_corr.hi, shift), -ldexp(crt_bias_corr.lo, shift)});
+  return out_sl.hi;
 }
 
 template <int S_FIXED>
 __global__ void crt_sub_lower_inplace_kernel(const int32_t *__restrict__ C_mod,
                                              const int *__restrict__ alpha,
                                              int row0, int rem, int ld,
-                                             double *__restrict__ L) {
+                                             double *__restrict__ L, const int *d_info) {
+  if (d_info != nullptr && *d_info != INT_MAX) return;
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int r = blockIdx.y * blockDim.y + threadIdx.y;
   if (r >= rem || c >= rem || c > r) return;
@@ -559,7 +588,8 @@ __global__ void crt_write_panel_kernel(const int32_t *__restrict__ C_mod,
                                        const int *__restrict__ alpha,
                                        const int *__restrict__ beta,
                                        int row0, int col0, int rem, int nb, int ld,
-                                       double *__restrict__ L) {
+                                       double *__restrict__ L, const int *d_info) {
+  if (d_info != nullptr && *d_info != INT_MAX) return;
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int r = blockIdx.y * blockDim.y + threadIdx.y;
   if (r >= rem || c >= nb) return;
@@ -573,7 +603,9 @@ __global__ void chol_64_smem_kernel(double *L, int k0, int n64, int ld, int *d_i
   __shared__ double sL[64][65];
   __shared__ int failed;
   int tid = threadIdx.x;
-  if (tid == 0) failed = 0;
+  if (tid == 0) failed = (*d_info != INT_MAX) ? 1 : 0;
+  __syncthreads();
+  if (failed) return;
   for (int idx = tid; idx < n64 * n64; idx += blockDim.x) {
     int r = idx / n64;
     int c = idx - r * n64;
@@ -621,19 +653,18 @@ static int read_info(const int *d_info) {
   return info;
 }
 
-static void write_info(int *d_info, int info) {
-  CUDA_CHECK(cudaMemcpy(d_info, &info, sizeof(int), cudaMemcpyHostToDevice));
+__global__ void arm_pivot_kernel(int *d_info) { *d_info = INT_MAX; }
+
+__global__ void finish_pivot_kernel(int *d_info) {
+  if (*d_info == INT_MAX) *d_info = 0;
 }
 
-static void arm_pivot_sentinel(int *d_info) { write_info(d_info, INT_MAX); }
+static void arm_pivot_sentinel(int *d_info) { arm_pivot_kernel<<<1, 1>>>(d_info); }
 
-static bool pivot_failed(const int *d_info) { return read_info(d_info) != INT_MAX; }
+static void finish_pivot_info(int *d_info) { finish_pivot_kernel<<<1, 1>>>(d_info); }
 
-static void finish_pivot_info(int *d_info) {
-  if (read_info(d_info) == INT_MAX) write_info(d_info, 0);
-}
-
-__global__ void small_trsm_64_kernel(double *L, int k0, int n64, int rem, int ld) {
+__global__ void small_trsm_64_kernel(double *L, int k0, int n64, int rem, int ld, const int *d_info) {
+  if (*d_info != INT_MAX) return;
   __shared__ double sL[64][65];
   int tid = threadIdx.x;
   for (int idx = tid; idx < n64 * n64; idx += blockDim.x) {
@@ -654,7 +685,8 @@ __global__ void small_trsm_64_kernel(double *L, int k0, int n64, int rem, int ld
   }
 }
 
-__global__ void small_syrk_64_kernel(double *L, int k0, int n64, int rem, int ld) {
+__global__ void small_syrk_64_kernel(double *L, int k0, int n64, int rem, int ld, const int *d_info) {
+  if (*d_info != INT_MAX) return;
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int r = blockIdx.y * blockDim.y + threadIdx.y;
   if (r >= rem || c >= rem || c > r) return;
@@ -670,12 +702,11 @@ static void factor_panel_fast(double *dL, int k0, int nb, int ld, int *d_info) {
   for (int p = 0; p < nb; p += 64) {
     int n64 = std::min(64, nb - p);
     chol_64_smem_kernel<<<1, 256>>>(dL, k0 + p, n64, ld, d_info);
-    if (pivot_failed(d_info)) return;
     int rem = nb - (p + n64);
     if (rem > 0) {
-      small_trsm_64_kernel<<<1, 256>>>(dL, k0 + p, n64, rem, ld);
+      small_trsm_64_kernel<<<1, 256>>>(dL, k0 + p, n64, rem, ld, d_info);
       dim3 blk(16, 16), grd((rem + 15) / 16, (rem + 15) / 16);
-      small_syrk_64_kernel<<<grd, blk>>>(dL, k0 + p, n64, rem, ld);
+      small_syrk_64_kernel<<<grd, blk>>>(dL, k0 + p, n64, rem, ld, d_info);
     }
   }
 }
@@ -700,7 +731,8 @@ __global__ void invert_lower_panel_fast_kernel(const double *L, int k0, int nb, 
   for (int i = lane; i < nb; i += 32) T11[static_cast<size_t>(i) * nb + j] = s_col[i];
 }
 
-__global__ void zero_upper_kernel(double *__restrict__ L, int N) {
+__global__ void zero_upper_kernel(double *__restrict__ L, int N, const int *d_info) {
+  if (d_info != nullptr && *d_info != INT_MAX) return;
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   int r = blockIdx.y * blockDim.y + threadIdx.y;
   if (r < N && c < N && c > r) L[static_cast<size_t>(r) * N + c] = 0.0;
@@ -1025,7 +1057,8 @@ static void build_gpridge_problem(int N,
 template <int S_FIXED>
 static void dispatch_q112_step(cublasHandle_t handle, double *dL, int N, int k0, int nb, int rem,
                                int *d_alpha, int *d_beta, double *dT11,
-                               int8_t *dA_mod, int8_t *dB_mod, int32_t *dC_mod, double log2_P) {
+                               int8_t *dA_mod, int8_t *dB_mod, int32_t *dC_mod, int *d_info,
+                               double log2_P) {
   int nb_pad = ((nb + 3) / 4) * 4;
   invert_lower_panel_fast_kernel<<<nb, 32>>>(dL, k0, nb, N, dT11);
   panel_scales_kernel<<<rem, 128>>>(dL, k0 + nb, k0, rem, nb, N, log2_P, d_alpha);
@@ -1047,7 +1080,7 @@ static void dispatch_q112_step(cublasHandle_t handle, double *dL, int N, int k0,
       &i_zero, dC_mod, CUDA_R_32I, nb, strideC_trsm,
       S_FIXED, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   dim3 pblk(32, 8), pgrd((nb + 31) / 32, (rem + 7) / 8);
-  crt_write_panel_kernel<S_FIXED><<<pgrd, pblk>>>(dC_mod, d_alpha, d_beta, k0 + nb, k0, rem, nb, N, dL);
+  crt_write_panel_kernel<S_FIXED><<<pgrd, pblk>>>(dC_mod, d_alpha, d_beta, k0 + nb, k0, rem, nb, N, dL, d_info);
 
   panel_scales_kernel<<<rem, 128>>>(dL, k0 + nb, k0, rem, nb, N, log2_P, d_alpha);
   panel_quantize_kernel<S_FIXED><<<qgrdA, qblk>>>(dL, k0 + nb, k0, rem, nb, nb_pad, N, d_alpha, dA_mod);
@@ -1060,7 +1093,7 @@ static void dispatch_q112_step(cublasHandle_t handle, double *dL, int N, int k0,
       &i_zero, dC_mod, CUDA_R_32I, rem, strideC,
       S_FIXED, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   dim3 cblk(32, 8), cgrd((rem + 31) / 32, (rem + 7) / 8);
-  crt_sub_lower_inplace_kernel<S_FIXED><<<cgrd, cblk>>>(dC_mod, d_alpha, k0 + nb, rem, N, dL);
+  crt_sub_lower_inplace_kernel<S_FIXED><<<cgrd, cblk>>>(dC_mod, d_alpha, k0 + nb, rem, N, dL, d_info);
 }
 
 static void run_blocked_cholesky_q112(cublasHandle_t handle, double *dL, int N, int nb_blk,
@@ -1071,7 +1104,6 @@ static void run_blocked_cholesky_q112(cublasHandle_t handle, double *dL, int N, 
   for (int k0 = 0; k0 < N; k0 += nb_blk) {
     int nb = std::min(nb_blk, N - k0);
     factor_panel_fast(dL, k0, nb, N, d_info);
-    if (pivot_failed(d_info)) break;
     int rem = N - (k0 + nb);
     if (rem <= 0) break;
     if (mode_s == 0) {
@@ -1084,22 +1116,22 @@ static void run_blocked_cholesky_q112(cublasHandle_t handle, double *dL, int N, 
       CUBLAS_CHECK(cublasDsyrk(handle, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T,
                                rem, nb, &minus_one, dL21, N, &one, dL22, N));
     } else if (mode_s == 7) {
-      dispatch_q112_step<7>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, log2_P);
+      dispatch_q112_step<7>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, d_info, log2_P);
     } else if (mode_s == 8) {
-      dispatch_q112_step<8>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, log2_P);
+      dispatch_q112_step<8>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, d_info, log2_P);
     } else if (mode_s == 9) {
-      dispatch_q112_step<9>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, log2_P);
+      dispatch_q112_step<9>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, d_info, log2_P);
     } else if (mode_s == 10) {
-      dispatch_q112_step<10>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, log2_P);
+      dispatch_q112_step<10>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, d_info, log2_P);
     } else if (mode_s == 12) {
-      dispatch_q112_step<12>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, log2_P);
+      dispatch_q112_step<12>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, d_info, log2_P);
     } else {
-      dispatch_q112_step<14>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, log2_P);
+      dispatch_q112_step<14>(handle, dL, N, k0, nb, rem, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, d_info, log2_P);
     }
   }
-  if (!pivot_failed(d_info)) {
+  {
     dim3 zblk(32, 8), zgrd((N + 31) / 32, (N + 7) / 8);
-    zero_upper_kernel<<<zgrd, zblk>>>(dL, N);
+    zero_upper_kernel<<<zgrd, zblk>>>(dL, N, d_info);
   }
   finish_pivot_info(d_info);
 }
@@ -1112,7 +1144,6 @@ static void run_blocked_cholesky_gemmul8(cublasHandle_t handle, double *dL, int 
   for (int k0 = 0; k0 < N; k0 += nb_blk) {
     int nb = std::min(nb_blk, N - k0);
     factor_panel_fast(dL, k0, nb, N, d_info);
-    if (pivot_failed(d_info)) break;
     int rem = N - (k0 + nb);
     if (rem <= 0) break;
     double *dL11 = dL + static_cast<size_t>(k0) * N + k0;
@@ -1126,23 +1157,28 @@ static void run_blocked_cholesky_gemmul8(cublasHandle_t handle, double *dL, int 
         handle, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T,
         rem, nb, &minus_one, dL21, N, &one, dL22, N, num_moduli, fastmode, d_work);
   }
-  if (!pivot_failed(d_info)) {
+  {
     dim3 zblk(32, 8), zgrd((N + 31) / 32, (N + 7) / 8);
-    zero_upper_kernel<<<zgrd, zblk>>>(dL, N);
+    zero_upper_kernel<<<zgrd, zblk>>>(dL, N, d_info);
   }
   finish_pivot_info(d_info);
 }
 #endif
 
 // Solve L L^T X = B on GPU using row-major L (= col-major UPPER U = L^T)
-static void gpu_cholesky_solve(cublasHandle_t handle, const double *dL,
-                               const double *dB, double *dX, int N, int m_rhs) {
+static void gpu_cholesky_solve_inplace(cublasHandle_t handle, const double *dL,
+                                        double *dX, int N, int m_rhs) {
   double one = 1.0;
-  CUDA_CHECK(cudaMemcpy(dX, dB, static_cast<size_t>(N) * m_rhs * sizeof(double), cudaMemcpyDeviceToDevice));
   CUBLAS_CHECK(cublasDtrsm(handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER,
                            CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, N, m_rhs, &one, dL, N, dX, N));
   CUBLAS_CHECK(cublasDtrsm(handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER,
                            CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, N, m_rhs, &one, dL, N, dX, N));
+}
+
+static void gpu_cholesky_solve(cublasHandle_t handle, const double *dL,
+                               const double *dB, double *dX, int N, int m_rhs) {
+  CUDA_CHECK(cudaMemcpy(dX, dB, static_cast<size_t>(N) * m_rhs * sizeof(double), cudaMemcpyDeviceToDevice));
+  gpu_cholesky_solve_inplace(handle, dL, dX, N, m_rhs);
 }
 
 struct Metrics {
@@ -1244,6 +1280,9 @@ static void evaluate_host_metrics(const std::vector<double> &hK,
   M.max_var_err = 0.0;
   const double *x0 = &hX[0];
   const DD *r0 = &R[0];
+  static std::vector<double> ref_query_half;
+  if (ref_mean == nullptr) ref_query_half.assign(static_cast<size_t>(q), 0.0);
+  int query_within = 1;
   for (int j = 0; j < q; ++j) {
     DD t0j_a = {0.0, 0.0}, t0j_b = {0.0, 0.0}, tjj = {0.0, 0.0};
     DD u0j_dd = {0.0, 0.0}, ujj_dd = {0.0, 0.0};
@@ -1270,6 +1309,8 @@ static void evaluate_host_metrics(const std::vector<double> &hK,
     double var_pt = var_dd.hi + var_dd.lo;
     out_mean[j] = center;
     out_var[j] = var_pt;
+    if (ref_mean == nullptr && j < static_cast<int>(ref_query_half.size()))
+      ref_query_half[static_cast<size_t>(j)] = half_w;
     if (half_w > M.max_mean_half_width) M.max_mean_half_width = half_w;
     if (ujj > M.max_var_width) M.max_var_width = ujj;
     if (ref_mean && ref_var) {
@@ -1277,10 +1318,14 @@ static void evaluate_host_metrics(const std::vector<double> &hK,
       double ve = std::fabs(var_pt - (*ref_var)[j]);
       if (me > M.max_mean_err) M.max_mean_err = me;
       if (ve > M.max_var_err) M.max_var_err = ve;
+      double ref_h = (j < static_cast<int>(ref_query_half.size()))
+                         ? ref_query_half[static_cast<size_t>(j)]
+                         : ref_mean_half_width;
+      double tol_j = (half_w + ref_h) * (1.0 + 1e-6) + 1e-14;
+      if (me > tol_j) query_within = 0;
     }
   }
-  double tol = (M.max_mean_half_width + ref_mean_half_width) * (1.0 + 1e-6) + 1e-14;
-  M.mean_err_within_half = (M.max_mean_err <= tol) ? 1 : 0;
+  M.mean_err_within_half = (ref_mean == nullptr) ? 1 : query_within;
 }
 
 enum class PcgMatvec { Fp64, Crt };
@@ -1305,6 +1350,11 @@ static void crt_kx_s14(cublasHandle_t handle, cublasLtHandle_t lt, void *workspa
                        const int8_t *dK_mod, const int *dK_scale, const double *dV, int *dV_scale,
                        int8_t *dV_mod, int32_t *dC_mv, double *dY, int N, int N_pad, int nact,
                        int nact_pad, double log2_P) {
+  // |int8 dot| <= N_pad*128*128. That exceeds INT32_MAX at N_pad >= 131072.
+  if (N_pad > (std::numeric_limits<int32_t>::max() / (128 * 128))) {
+    std::fprintf(stderr, "crt_kx_s14 int32 accumulator overflow N_pad=%d\n", N_pad);
+    std::exit(1);
+  }
   quantize_rows_s14(dV, nact_pad, N, N, N_pad, log2_P, dV_scale, dV_mod);
   int32_t one_i = 1, zero_i = 0;
   const long long strideV = static_cast<long long>(nact_pad) * N_pad;
@@ -1339,11 +1389,11 @@ static void crt_kx_s14(cublasHandle_t handle, cublasLtHandle_t lt, void *workspa
     int returned = 0;
     cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
         lt, desc, layoutA, layoutB, layoutC, layoutC, pref, 1, &heur, &returned);
-    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0 && heur.state == CUBLAS_STATUS_SUCCESS) {
-      size_t use_ws = std::min(ws_bytes, heur.workspaceSize);
+    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0 && heur.state == CUBLAS_STATUS_SUCCESS &&
+        heur.workspaceSize <= ws_bytes) {
       cublasStatus_t st = cublasLtMatmul(
           lt, desc, &one_i, dV_mod, layoutA, dK_mod, layoutB, &zero_i, dC_mv, layoutC, dC_mv, layoutC,
-          &heur.algo, workspace, use_ws, 0);
+          &heur.algo, workspace, heur.workspaceSize, 0);
       used_lt = (st == CUBLAS_STATUS_SUCCESS);
     }
   }
@@ -1501,7 +1551,7 @@ int main(int argc, char **argv) {
 
     double *dK, *dL, *dB, *dX, *dR, *dRs, *dZ, *dP, *dKP, *dInvSqrtD, *dT11, *dSumLog;
     double *dGramU, *dAlphaCol, *dBetaCol;
-    int *d_info, *d_alpha, *d_beta;
+    int *d_info, *d_info_potrs, *d_alpha, *d_beta;
     int8_t *dA_mod, *dB_mod, *dK_mod, *dV_mod;
     int32_t *dC_mod, *dC_mv;
     int *dK_scale, *dV_scale, *dActIdx;
@@ -1522,6 +1572,7 @@ int main(int argc, char **argv) {
     CUDA_CHECK(cudaMalloc(&dAlphaCol, m_rhs * sizeof(double)));
     CUDA_CHECK(cudaMalloc(&dBetaCol, m_rhs * sizeof(double)));
     CUDA_CHECK(cudaMalloc(&d_info, sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_info_potrs, sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d_alpha, N * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d_beta, nb_blk * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&dA_mod, static_cast<size_t>(14) * N * nb_blk * sizeof(int8_t)));
@@ -1552,7 +1603,7 @@ int main(int argc, char **argv) {
     CUDA_CHECK(cudaMemcpy(dL, dK, nn * sizeof(double), cudaMemcpyDeviceToDevice));
     CUDA_CHECK(cudaMemcpy(dX, dB, nm * sizeof(double), cudaMemcpyDeviceToDevice));
     CUSOLVER_CHECK(cusolverDnDpotrf(cusolverH, CUBLAS_FILL_MODE_UPPER, N, dL, N, d_cusolver_work, lwork, d_info));
-    CUSOLVER_CHECK(cusolverDnDpotrs(cusolverH, CUBLAS_FILL_MODE_UPPER, N, m_rhs, dL, N, dX, N, d_info));
+    CUSOLVER_CHECK(cusolverDnDpotrs(cusolverH, CUBLAS_FILL_MODE_UPPER, N, m_rhs, dL, N, dX, N, d_info_potrs));
     CUDA_CHECK(cudaDeviceSynchronize());
 
     for (int r = 0; r < reps; ++r) {
@@ -1561,7 +1612,7 @@ int main(int argc, char **argv) {
       CUDA_CHECK(cudaEventRecord(ev0));
       CUSOLVER_CHECK(cusolverDnDpotrf(cusolverH, CUBLAS_FILL_MODE_UPPER, N, dL, N, d_cusolver_work, lwork, d_info));
       CUDA_CHECK(cudaEventRecord(ev1));
-      CUSOLVER_CHECK(cusolverDnDpotrs(cusolverH, CUBLAS_FILL_MODE_UPPER, N, m_rhs, dL, N, dX, N, d_info));
+      CUSOLVER_CHECK(cusolverDnDpotrs(cusolverH, CUBLAS_FILL_MODE_UPPER, N, m_rhs, dL, N, dX, N, d_info_potrs));
       logdet_kernel<<<1, 256>>>(dL, N, dSumLog);
       CUDA_CHECK(cudaEventRecord(ev2));
       CUDA_CHECK(cudaEventSynchronize(ev2));
@@ -1573,9 +1624,21 @@ int main(int argc, char **argv) {
     }
     M_cusolver.e2e_ms = M_cusolver.factor_ms + M_cusolver.solve_ms;
     CUDA_CHECK(cudaMemcpy(&M_cusolver.info, d_info, sizeof(int), cudaMemcpyDeviceToHost));
-    // Square the FP64 residual so the reference posterior is accurate enough
-    // that max_mean_err <= half_width tests the Loewner floor, not a 1e-8
-    // solve error on a covariance with condition number ~1e6.
+    int potrs_info = 0;
+    CUDA_CHECK(cudaMemcpy(&potrs_info, d_info_potrs, sizeof(int), cudaMemcpyDeviceToHost));
+    if (M_cusolver.info == 0) M_cusolver.info = potrs_info;
+    {
+      dim3 zblk(32, 8), zgrd((N + 31) / 32, (N + 7) / 8);
+      zero_upper_kernel<<<zgrd, zblk>>>(dL, N, nullptr);
+    }
+    CUDA_CHECK(cudaMemcpy(hL.data(), dL, nn * sizeof(double), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hX.data(), dX, nm * sizeof(double), cudaMemcpyDeviceToHost));
+    // Published cusolver metrics are the timed, unrefined solve.
+    evaluate_host_metrics(hK, hL, hB, hX, hNoise, hKstarDiag, nullptr, nullptr, 0.0, 0.0, N, m_rhs,
+                          ref_mean, ref_var, M_cusolver);
+    M_cusolver.digest_L = fnv1a_f64(hL);
+    // Square the FP64 residual only to build the comparison reference. These
+    // iterations are outside e2e_ms. A 1e-8 solve on cond ~1e6 is not the floor.
     {
       double one = 1.0, minus_one = -1.0;
       for (int it = 0; it < 3; ++it) {
@@ -1589,13 +1652,13 @@ int main(int argc, char **argv) {
         }
       }
     }
-    CUDA_CHECK(cudaMemcpy(hL.data(), dL, nn * sizeof(double), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(hX.data(), dX, nm * sizeof(double), cudaMemcpyDeviceToHost));
-    evaluate_host_metrics(hK, hL, hB, hX, hNoise, hKstarDiag, nullptr, nullptr, 0.0, 0.0, N, m_rhs,
-                          ref_mean, ref_var, M_cusolver);
-    double ref_nlml = M_cusolver.nlml;
-    double ref_mean_hw = M_cusolver.max_mean_half_width;
-    M_cusolver.digest_L = fnv1a_f64(hL);
+    std::vector<double> hX_ref(nm);
+    CUDA_CHECK(cudaMemcpy(hX_ref.data(), dX, nm * sizeof(double), cudaMemcpyDeviceToHost));
+    Metrics M_ref;
+    evaluate_host_metrics(hK, hL, hB, hX_ref, hNoise, hKstarDiag, nullptr, nullptr, 0.0, 0.0, N, m_rhs,
+                          ref_mean, ref_var, M_ref);
+    double ref_nlml = M_ref.nlml;
+    double ref_mean_hw = M_ref.max_mean_half_width;
     CUDA_CHECK(cudaFree(d_cusolver_work));
 
     // Helper for blocked Cholesky + GPU TRSM solve + logdet
@@ -1612,10 +1675,11 @@ int main(int argc, char **argv) {
       CUDA_CHECK(cudaDeviceSynchronize());
       for (int r = 0; r < reps; ++r) {
         CUDA_CHECK(cudaMemcpy(dL, dK, nn * sizeof(double), cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemcpy(dX, dB, nm * sizeof(double), cudaMemcpyDeviceToDevice));
         CUDA_CHECK(cudaEventRecord(ev0));
         run_blocked_cholesky_q112(handle, dL, N, nb_blk, mode_s, d_info, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, T.log2_P);
         CUDA_CHECK(cudaEventRecord(ev1));
-        gpu_cholesky_solve(handle, dL, dB, dX, N, m_rhs);
+        gpu_cholesky_solve_inplace(handle, dL, dX, N, m_rhs);
         logdet_kernel<<<1, 256>>>(dL, N, dSumLog);
         CUDA_CHECK(cudaEventRecord(ev2));
         CUDA_CHECK(cudaEventSynchronize(ev2));
@@ -1654,35 +1718,39 @@ int main(int argc, char **argv) {
       auto run_once = [&](float &fms, float &sms, float &rms, int &rounds_used, int &updates_used, int &info_out, int &info8_out) {
         double one = 1.0, zero = 0.0;
         info8_out = -1;
-        CUDA_CHECK(cudaMemcpyToSymbol(g_tbl, &Tc, sizeof(Q112Tables)));
-        CUDA_CHECK(cudaEventRecord(ev0));
+        Q112Tables T8{};
         if (retry_from_s8) {
-          Q112Tables T8 = build_tables(8);
+          T8 = build_tables(8);
           CUDA_CHECK(cudaMemcpyToSymbol(g_tbl, &T8, sizeof(Q112Tables)));
-          CUDA_CHECK(cudaMemcpy(dL, dK, nn * sizeof(double), cudaMemcpyDeviceToDevice));
-          run_blocked_cholesky_q112(handle, dL, N, nb_blk, 8, d_info, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, T8.log2_P);
-          info8_out = read_info(d_info);
+        } else {
           CUDA_CHECK(cudaMemcpyToSymbol(g_tbl, &Tc, sizeof(Q112Tables)));
         }
         CUDA_CHECK(cudaMemcpy(dL, dK, nn * sizeof(double), cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemcpy(dX, dB, nm * sizeof(double), cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaEventRecord(ev0));
+        if (retry_from_s8) {
+          run_blocked_cholesky_q112(handle, dL, N, nb_blk, 8, d_info, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, T8.log2_P);
+          info8_out = read_info(d_info);
+          CUDA_CHECK(cudaMemcpyToSymbol(g_tbl, &Tc, sizeof(Q112Tables)));
+          CUDA_CHECK(cudaMemcpy(dL, dK, nn * sizeof(double), cudaMemcpyDeviceToDevice));
+        }
         run_blocked_cholesky_q112(handle, dL, N, nb_blk, coarse_s, d_info, d_alpha, d_beta, dT11, dA_mod, dB_mod, dC_mod, Tc.log2_P);
         CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        CUDA_CHECK(cudaEventElapsedTime(&fms, ev0, ev1));
         info_out = read_info(d_info);
         rounds_used = 0;
         updates_used = 0;
         if (info_out != 0) {
-          CUDA_CHECK(cudaEventRecord(ev2));
-          CUDA_CHECK(cudaEventRecord(ev3));
-          CUDA_CHECK(cudaEventSynchronize(ev3));
-          CUDA_CHECK(cudaEventElapsedTime(&fms, ev0, ev1));
-          CUDA_CHECK(cudaEventElapsedTime(&sms, ev1, ev2));
-          CUDA_CHECK(cudaEventElapsedTime(&rms, ev2, ev3));
+          sms = 0.f;
+          rms = 0.f;
           return;
         }
         if (kind == PcgMatvec::Crt) {
           CUDA_CHECK(cudaMemcpyToSymbol(g_tbl, &T14, sizeof(Q112Tables)));
         }
-        gpu_cholesky_solve(handle, dL, dB, dX, N, m_rhs);
+        CUDA_CHECK(cudaEventRecord(ev1));
+        gpu_cholesky_solve_inplace(handle, dL, dX, N, m_rhs);
         logdet_kernel<<<1, 256>>>(dL, N, dSumLog);
         CUDA_CHECK(cudaEventRecord(ev2));
         // CRT quantizes K once per solve. The FP64 matvec never quantizes K.
@@ -1720,6 +1788,7 @@ int main(int argc, char **argv) {
         }
 
         std::vector<char> have_dir(m_rhs, 0);
+        std::vector<char> active_prev(m_rhs, 0);
         std::vector<double> rz(m_rhs, 0.0);
         std::vector<double> hGram(static_cast<size_t>(m_rhs) * m_rhs);
         std::vector<double> hAlpha(m_rhs), hBeta(m_rhs), hDot(m_rhs);
@@ -1734,12 +1803,17 @@ int main(int argc, char **argv) {
           CUBLAS_CHECK(cublasDgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, m_rhs, m_rhs, N,
                                    &one, dRs, N, dRs, N, &zero, dGramU, m_rhs));
           CUDA_CHECK(cudaMemcpy(hGram.data(), dGramU, hGram.size() * sizeof(double), cudaMemcpyDeviceToHost));
-          double u00 = hGram[0];
+          double u00_raw = hGram[0];
+          double u00 = std::isnan(u00_raw) ? std::numeric_limits<double>::infinity() : u00_raw;
           int nact = 0;
           bool any_mean = false;
           for (int j = 1; j < m_rhs; ++j) {
-            double ujj = std::max(0.0, hGram[static_cast<size_t>(j) * m_rhs + j]);
-            double half = 0.5 * std::sqrt(std::max(0.0, u00 * ujj));
+            double ujj_raw = hGram[static_cast<size_t>(j) * m_rhs + j];
+            double ujj = std::isnan(ujj_raw) ? std::numeric_limits<double>::infinity()
+                                             : std::max(0.0, ujj_raw);
+            double prod = u00 * ujj;
+            double half = 0.5 * std::sqrt(std::isnan(prod) ? std::numeric_limits<double>::infinity()
+                                                           : std::max(0.0, prod));
             if (half > tau_mean) any_mean = true;
             if (half > tau_mean || ujj > tau_var) hIdx[nact++] = j;
           }
@@ -1762,7 +1836,7 @@ int main(int argc, char **argv) {
           for (int t = 0; t < nact; ++t) {
             int col = hIdx[t];
             double rz_new = hDot[t];
-            if (have_dir[col] && rz[col] != 0.0) hBeta[t] = rz_new / rz[col];
+            if (have_dir[col] && active_prev[col] && rz[col] != 0.0) hBeta[t] = rz_new / rz[col];
             else {
               hBeta[t] = 0.0;
               have_dir[col] = 1;
@@ -1797,10 +1871,11 @@ int main(int argc, char **argv) {
           }
           rounds_used++;
           updates_used += nact;
+          std::fill(active_prev.begin(), active_prev.end(), 0);
+          for (int t = 0; t < nact; ++t) active_prev[hIdx[t]] = 1;
         }
         CUDA_CHECK(cudaEventRecord(ev3));
         CUDA_CHECK(cudaEventSynchronize(ev3));
-        CUDA_CHECK(cudaEventElapsedTime(&fms, ev0, ev1));
         CUDA_CHECK(cudaEventElapsedTime(&sms, ev1, ev2));
         CUDA_CHECK(cudaEventElapsedTime(&rms, ev2, ev3));
       };
@@ -1874,10 +1949,11 @@ int main(int argc, char **argv) {
 
       for (int r = 0; r < reps; ++r) {
         CUDA_CHECK(cudaMemcpy(dL, dK, nn * sizeof(double), cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemcpy(dX, dB, nm * sizeof(double), cudaMemcpyDeviceToDevice));
         CUDA_CHECK(cudaEventRecord(ev0));
         run_blocked_cholesky_gemmul8(handle, dL, N, nb_blk, num_moduli, fastmode, d_info, d_g8_work);
         CUDA_CHECK(cudaEventRecord(ev1));
-        gpu_cholesky_solve(handle, dL, dB, dX, N, m_rhs);
+        gpu_cholesky_solve_inplace(handle, dL, dX, N, m_rhs);
         logdet_kernel<<<1, 256>>>(dL, N, dSumLog);
         CUDA_CHECK(cudaEventRecord(ev2));
         CUDA_CHECK(cudaEventSynchronize(ev2));
@@ -1930,7 +2006,7 @@ int main(int argc, char **argv) {
     CUDA_CHECK(cudaFree(dZ)); CUDA_CHECK(cudaFree(dP)); CUDA_CHECK(cudaFree(dKP));
     CUDA_CHECK(cudaFree(dInvSqrtD)); CUDA_CHECK(cudaFree(dT11)); CUDA_CHECK(cudaFree(dSumLog));
     CUDA_CHECK(cudaFree(dGramU)); CUDA_CHECK(cudaFree(dAlphaCol)); CUDA_CHECK(cudaFree(dBetaCol));
-    CUDA_CHECK(cudaFree(d_info)); CUDA_CHECK(cudaFree(d_alpha)); CUDA_CHECK(cudaFree(d_beta));
+    CUDA_CHECK(cudaFree(d_info)); CUDA_CHECK(cudaFree(d_info_potrs)); CUDA_CHECK(cudaFree(d_alpha)); CUDA_CHECK(cudaFree(d_beta));
     CUDA_CHECK(cudaFree(dA_mod)); CUDA_CHECK(cudaFree(dB_mod)); CUDA_CHECK(cudaFree(dC_mod));
     CUDA_CHECK(cudaFree(dK_mod)); CUDA_CHECK(cudaFree(dV_mod)); CUDA_CHECK(cudaFree(dC_mv));
     CUDA_CHECK(cudaFree(dK_scale)); CUDA_CHECK(cudaFree(dV_scale)); CUDA_CHECK(cudaFree(dActIdx));

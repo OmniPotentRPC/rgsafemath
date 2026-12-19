@@ -51,10 +51,52 @@ static ffi::Error ValidateRowBatchDims(
             return ffi::Error::InvalidArgument(
                 "row reduction batch dimensions mismatch between input and output");
         }
-        count *= static_cast<std::size_t>(dy[i]);
+        if (dy[i] < 0) {
+            return ffi::Error::InvalidArgument("row reduction dimension is negative");
+        }
+        const std::size_t dim = static_cast<std::size_t>(dy[i]);
+        if (dim != 0 && count > (static_cast<std::size_t>(-1) / dim)) {
+            return ffi::Error::InvalidArgument("row reduction batch count overflows size_t");
+        }
+        count *= dim;
     }
-    width_out = static_cast<std::size_t>(dx[dx.size() - 1]);
+    if (dx[dx.size() - 1] < 0) {
+        return ffi::Error::InvalidArgument("row reduction width is negative");
+    }
+    const std::size_t width = static_cast<std::size_t>(dx[dx.size() - 1]);
+    if (width != 0 && count > (static_cast<std::size_t>(-1) / width)) {
+        return ffi::Error::InvalidArgument("row reduction index overflows size_t");
+    }
+    if (count > 2147483647u || width > 2147483647u) {
+        return ffi::Error::InvalidArgument(
+            "row batch or width exceeds the CUDA 2^31-1 grid index limit");
+    }
+    width_out = width;
     count_out = count;
+    return ffi::Error::Success();
+}
+
+enum class CudaRowAction { Run, Done };
+
+static ffi::Error PrepareCudaRows(
+    cudaStream_t stream, std::size_t count, std::size_t width, double *dst, CudaRowAction &action) {
+    if (stream == nullptr) {
+        return ffi::Error::InvalidArgument("null CUDA stream; refusing the default stream");
+    }
+    if (count == 0) {
+        action = CudaRowAction::Done;
+        return ffi::Error::Success();
+    }
+    if (width == 0) {
+        // +0 bits, on the caller stream, matching an empty CPU row sum.
+        cudaError_t err = cudaMemsetAsync(dst, 0, count * sizeof(double), stream);
+        if (err != cudaSuccess) {
+            return ffi::Error::Internal("rgsafemath CUDA zero-width fill failed");
+        }
+        action = CudaRowAction::Done;
+        return ffi::Error::Success();
+    }
+    action = CudaRowAction::Run;
     return ffi::Error::Success();
 }
 
@@ -65,6 +107,13 @@ static ffi::Error ReproSumRowsCuda(
     if (auto err = ValidateRowBatchDims(x.dimensions(), out->dimensions(), width, count);
         err.failure()) {
         return err;
+    }
+    CudaRowAction action = CudaRowAction::Run;
+    if (auto err = PrepareCudaRows(stream, count, width, out->typed_data(), action); err.failure()) {
+        return err;
+    }
+    if (action == CudaRowAction::Done) {
+        return ffi::Error::Success();
     }
     return CheckCuda(
         rgsafemath_cuda_repro_sum_rows_f64(
@@ -79,6 +128,13 @@ static ffi::Error Sum2RowsCuda(
     if (auto err = ValidateRowBatchDims(x.dimensions(), out->dimensions(), width, count);
         err.failure()) {
         return err;
+    }
+    CudaRowAction action = CudaRowAction::Run;
+    if (auto err = PrepareCudaRows(stream, count, width, out->typed_data(), action); err.failure()) {
+        return err;
+    }
+    if (action == CudaRowAction::Done) {
+        return ffi::Error::Success();
     }
     return CheckCuda(
         rgsafemath_cuda_sum2_rows_f64(x.typed_data(), count, width, out->typed_data(), stream),
@@ -114,6 +170,13 @@ static ffi::Error Dot2RowsCuda(
     if (auto err = ValidateDotRows(x, y, out, width, count); err.failure()) {
         return err;
     }
+    CudaRowAction action = CudaRowAction::Run;
+    if (auto err = PrepareCudaRows(stream, count, width, out->typed_data(), action); err.failure()) {
+        return err;
+    }
+    if (action == CudaRowAction::Done) {
+        return ffi::Error::Success();
+    }
     return CheckCuda(
         rgsafemath_cuda_dot2_rows_f64(
             x.typed_data(), y.typed_data(), count, width, out->typed_data(), stream),
@@ -129,6 +192,13 @@ static ffi::Error ReproDotRowsCuda(
     std::size_t count = 0;
     if (auto err = ValidateDotRows(x, y, out, width, count); err.failure()) {
         return err;
+    }
+    CudaRowAction action = CudaRowAction::Run;
+    if (auto err = PrepareCudaRows(stream, count, width, out->typed_data(), action); err.failure()) {
+        return err;
+    }
+    if (action == CudaRowAction::Done) {
+        return ffi::Error::Success();
     }
     return CheckCuda(
         rgsafemath_cuda_repro_dot_rows_f64(

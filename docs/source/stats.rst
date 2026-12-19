@@ -23,7 +23,7 @@ The machine-readable snapshot with history lives at `stats.json <https://rgsafem
      - crates.io + PyPI + GitHub
    * - **GitHub Community**
      - **2 stars | 0 forks**
-     - 9 releases (v0.6.0)
+     - 10 releases (v0.7.0)
    * - **Scholarly Citations**
      - **0**
      - 0 tracked DOI(s)
@@ -43,17 +43,17 @@ Package Registries & Releases
 
 .. table::
 
-    +---------------------------------------------------------------------------+---------------------------------+------------+-----------------+-----------------------+
-    | Channel                                                                   | Package / Artifact              | Latest     | Total Downloads | Recent / Notes        |
-    +===========================================================================+=================================+============+=================+=======================+
-    | `crates.io <https://crates.io/crates/rgsafemath-core>`_                   | ``rgsafemath-core``             | ``0.6.0``  |             562 | 562 (90d), 3 versions |
-    +---------------------------------------------------------------------------+---------------------------------+------------+-----------------+-----------------------+
-    | `crates.io <https://crates.io/crates/rgsafemath-capi>`_                   | ``rgsafemath-capi``             | ``0.6.0``  |               8 | 8 (90d), 3 versions   |
-    +---------------------------------------------------------------------------+---------------------------------+------------+-----------------+-----------------------+
-    | `PyPI <https://pypi.org/project/rgsafemath/>`_                            | ``rgsafemath``                  | ``0.6.0``  |             298 | 298 (30d), 2 releases |
-    +---------------------------------------------------------------------------+---------------------------------+------------+-----------------+-----------------------+
-    | `GitHub Releases <https://github.com/OmniPotentRPC/rgsafemath/releases>`_ | ``Release assets & installers`` | ``v0.6.0`` |              23 | 9 tagged releases     |
-    +---------------------------------------------------------------------------+---------------------------------+------------+-----------------+-----------------------+
+    +---------------------------------------------------------------------------+---------------------------------+------------+-----------------+--------------------------------+
+    | Channel                                                                   | Package / Artifact              | Latest     | Total Downloads | Recent / Notes                 |
+    +===========================================================================+=================================+============+=================+================================+
+    | `crates.io <https://crates.io/crates/rgsafemath-core>`_                   | ``rgsafemath-core``             | ``0.7.0``  |             562 | 562 (90d snapshot), 4 versions |
+    +---------------------------------------------------------------------------+---------------------------------+------------+-----------------+--------------------------------+
+    | `crates.io <https://crates.io/crates/rgsafemath-capi>`_                   | ``rgsafemath-capi``             | ``0.7.0``  |               8 | 8 (90d snapshot), 4 versions   |
+    +---------------------------------------------------------------------------+---------------------------------+------------+-----------------+--------------------------------+
+    | `PyPI <https://pypi.org/project/rgsafemath/>`_                            | ``rgsafemath``                  | ``0.7.0``  |             298 | 298 (30d snapshot), 3 releases |
+    +---------------------------------------------------------------------------+---------------------------------+------------+-----------------+--------------------------------+
+    | `GitHub Releases <https://github.com/OmniPotentRPC/rgsafemath/releases>`_ | ``Release assets & installers`` | ``v0.7.0`` |              23 | 10 tagged releases             |
+    +---------------------------------------------------------------------------+---------------------------------+------------+-----------------+--------------------------------+
 
 Documentation Traffic
 ---------------------
@@ -90,3 +90,12 @@ Updating These Statistics
 This page and ``docs/source/_static/stats.json`` regenerate automatically weekly.
 The workflow ``.github/workflows/update_stats.yml`` runs ``TurtleTech-ehf/meerkat``.
 Last updated: **2026-12-18T06:43:19Z**.
+Download cells and the 891 total remain that snapshot.
+Version labels were rechecked on 2026-12-19.
+crates.io HTTP 200 reported rgsafemath-core 0.7.0.
+That crate has 1194 downloads and 4 versions.
+crates.io HTTP 200 reported rgsafemath-capi 0.7.0.
+That crate has 10 downloads and 4 versions.
+PyPI HTTP 200 reported 0.7.0.
+PyPI lists 3 releases: 0.5.2, 0.6.0, and 0.7.0.
+git ls-remote listed 10 version tags, from v0.1.0 through v0.7.0.

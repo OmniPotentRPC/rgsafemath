@@ -73,6 +73,14 @@ module rgsafemath_ffi
   public :: rgsafemath_comp_horner
   public :: rgsafemath_comp_clenshaw
   public :: rgsafemath_safe_givens
+  public :: rgsafemath_sym_gev_exact_residual
+  public :: rgsafemath_sym_gev_exact_residual_cm
+  public :: rgsafemath_sym_gev_exact_rayleigh
+  public :: rgsafemath_sym_gev_b_orthonormalize_cm
+  public :: rgsafemath_sym_gev_subset_refine_cm
+  public :: rgsafemath_sym_gev_subset_refine_block2_cm
+  public :: rgsafemath_ogita_aishima_sygev_refine_cm
+  public :: rgsafemath_spd_solve_refine_cm
 
   interface
     function rgsafemath_unit_roundoff() bind(C, name="rgsafemath_unit_roundoff") result(u)
@@ -486,6 +494,98 @@ module rgsafemath_ffi
       import :: c_double, c_int32_t
       real(c_double), value :: f, g
       real(c_double), intent(out) :: out_c, out_s, out_r
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_sym_gev_exact_residual(a, b, x, lambda, n, m, r_out) &
+        bind(C, name="rgsafemath_sym_gev_exact_residual") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*), x(*), lambda(*)
+      integer(c_size_t), value :: n, m
+      real(c_double), intent(out) :: r_out(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_sym_gev_exact_residual_cm(a, b, x, lambda, n, m, r_out) &
+        bind(C, name="rgsafemath_sym_gev_exact_residual_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*), x(*), lambda(*)
+      integer(c_size_t), value :: n, m
+      real(c_double), intent(out) :: r_out(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_sym_gev_exact_rayleigh(a, b, x, n, lambda_out, xax_out, xbx_out) &
+        bind(C, name="rgsafemath_sym_gev_exact_rayleigh") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*), x(*)
+      integer(c_size_t), value :: n
+      real(c_double), intent(out) :: lambda_out, xax_out, xbx_out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_sym_gev_b_orthonormalize_cm(b, x, n, m, orth_err_out) &
+        bind(C, name="rgsafemath_sym_gev_b_orthonormalize_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: b(*)
+      real(c_double), intent(inout) :: x(*)
+      integer(c_size_t), value :: n, m
+      real(c_double), intent(out) :: orth_err_out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_sym_gev_subset_refine_cm(a, b, x, lambda, n, m, max_iters, tol, &
+        out_weyl, out_kato, out_max_rel, out_iters) &
+        bind(C, name="rgsafemath_sym_gev_subset_refine_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*)
+      real(c_double), intent(inout) :: x(*), lambda(*)
+      integer(c_size_t), value :: n, m, max_iters
+      real(c_double), value :: tol
+      real(c_double), intent(out) :: out_weyl(*), out_kato(*)
+      real(c_double), intent(out) :: out_max_rel
+      integer(c_size_t), intent(out) :: out_iters
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_sym_gev_subset_refine_block2_cm(a, s11, l11, d_scale, x, lambda, &
+        nb, m, max_iters, tol, out_weyl, out_kato, out_max_rel, out_iters) &
+        bind(C, name="rgsafemath_sym_gev_subset_refine_block2_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), s11(*), l11(*), d_scale(*)
+      real(c_double), intent(inout) :: x(*), lambda(*)
+      integer(c_size_t), value :: nb, m, max_iters
+      real(c_double), value :: tol
+      real(c_double), intent(out) :: out_weyl(*), out_kato(*)
+      real(c_double), intent(out) :: out_max_rel
+      integer(c_size_t), intent(out) :: out_iters
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_ogita_aishima_sygev_refine_cm(a, b, x, lambda, n, max_iters, tol, &
+        out_weyl, out_kato, out_max_rel, out_iters) &
+        bind(C, name="rgsafemath_ogita_aishima_sygev_refine_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*)
+      real(c_double), intent(inout) :: x(*), lambda(*)
+      integer(c_size_t), value :: n, max_iters
+      real(c_double), value :: tol
+      real(c_double), intent(out) :: out_weyl(*), out_kato(*)
+      real(c_double), intent(out) :: out_max_rel
+      integer(c_size_t), intent(out) :: out_iters
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_spd_solve_refine_cm(a, b, x, n, nrhs, max_iters, tol, &
+        out_max_bwd, out_iters) &
+        bind(C, name="rgsafemath_spd_solve_refine_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*)
+      real(c_double), intent(inout) :: x(*)
+      integer(c_size_t), value :: n, nrhs, max_iters
+      real(c_double), value :: tol
+      real(c_double), intent(out) :: out_max_bwd
+      integer(c_size_t), intent(out) :: out_iters
       integer(c_int32_t) :: rc
     end function
   end interface

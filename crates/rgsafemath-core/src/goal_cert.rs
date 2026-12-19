@@ -22,11 +22,14 @@
 //!   `[k_{**,j} - T_{j,j} - U_{j,j}, k_{**,j} - T_{j,j}]` (width `U_{j,j}`).
 //!
 //! Here `R = B - K X` is evaluated via [`crate::exact::gemm_exact_residual`]
-//! (single final nearest-even rounding) and all Gram/quadratic contractions use
-//! [`crate::repro::repro_dot`].
+//! (one nearest-even rounding of the exact residual). The returned center and
+//! half-width are an outward enclosure of the sharp interval. Each nonzero
+//! residual entry is widened by one ulp before it
+//! enters `T` or `U`. Exact zeros stay zero. Products, sums, reciprocals, and
+//! square roots then round away from the interior. A NaN bound becomes
+//! [`GoalCertError::NonFinite`]. An infinite width is returned and stays unfinished.
 
 use crate::exact::{DenseResidualError, gemm_exact_residual};
-use crate::repro::repro_dot;
 use alloc::{vec, vec::Vec};
 
 /// Errors returned by [`goal_cert_gp_posterior`] and [`goal_cert_pcg_refine`].
@@ -67,7 +70,7 @@ pub type GoalCertGpBounds = GoalCertResult;
 /// Selective PCG refinement of a coarse factor, stopped by the Loewner rule.
 #[derive(Clone, Debug)]
 pub struct GoalCertRefineResult {
-    /// Sharp posterior bounds at the refined iterate.
+    /// Outward posterior bounds at the refined iterate.
     pub bounds: GoalCertGpBounds,
     /// Preconditioned CG steps actually performed.
     pub rounds_used: usize,
@@ -82,19 +85,19 @@ pub struct GoalCertRefineResult {
 pub struct GoalCertResult {
     /// Number of query columns `q = cols(B) - 1`.
     pub num_queries: usize,
-    /// Sharp midpoint estimate `T_{0,j} + U_{0,j} / 2` for each query `j`.
+    /// Outward midpoint of the sharp mean interval for query `j`.
     pub mean_center: Vec<f64>,
-    /// Sharp half-width `sqrt(U_{0,0} * U_{j,j}) / 2` for each query `j`.
+    /// Outward half-width of that mean interval.
     pub mean_half_width: Vec<f64>,
-    /// Lower variance endpoint `k_{**,j} - T_{j,j} - U_{j,j}` for each query `j`.
+    /// Outward lower endpoint of the variance interval for query `j`.
     pub var_lo: Vec<f64>,
-    /// Upper variance endpoint `k_{**,j} - T_{j,j}` for each query `j`.
+    /// Outward upper endpoint of the variance interval for query `j`.
     pub var_hi: Vec<f64>,
-    /// Width `U_{j,j}` of each query variance interval.
+    /// Outward width of the variance interval for query `j`.
     pub var_width: Vec<f64>,
-    /// Exact single-rounding residual matrix `R = B - K X` (`n x (q + 1)`, row-major).
+    /// Single-rounding residual matrix `R = B - K X` (`n x (q + 1)`, row-major).
     pub residual: Vec<f64>,
-    /// Residual Gram diagonal `U_{c,c} = sum_i R_{i,c}^2 / d_i` for all `q + 1` columns.
+    /// Upper bound on `U_{c,c} = sum_i R_{i,c}^2 / d_i` for all `q + 1` columns.
     pub u_diag: Vec<f64>,
 }
 
@@ -102,22 +105,44 @@ impl GoalCertResult {
     /// Worst mean half-width across all query outputs.
     #[must_use]
     pub fn max_mean_half_width(&self) -> f64 {
-        self.mean_half_width.iter().copied().fold(0.0f64, f64::max)
+        let mut acc = 0.0f64;
+        for &w in &self.mean_half_width {
+            if w.is_nan() {
+                return w;
+            }
+            if w > acc {
+                acc = w;
+            }
+        }
+        acc
     }
 
     /// Worst variance interval width across all query outputs.
     #[must_use]
     pub fn max_var_width(&self) -> f64 {
-        self.var_width.iter().copied().fold(0.0f64, f64::max)
+        let mut acc = 0.0f64;
+        for &w in &self.var_width {
+            if w.is_nan() {
+                return w;
+            }
+            if w > acc {
+                acc = w;
+            }
+        }
+        acc
     }
 
     /// Indices `j in 0..num_queries` whose mean or variance interval still exceeds
     /// `(mean_tol, var_tol)` and therefore require selective PCG refinement.
+    /// A non-finite width is unfinished.
     #[must_use]
     pub fn unfinished_queries(&self, mean_tol: f64, var_tol: f64) -> Vec<usize> {
         let mut out = Vec::new();
         for j in 0..self.num_queries {
-            if self.mean_half_width[j] > mean_tol || self.var_width[j] > var_tol {
+            let mean_open =
+                !(self.mean_half_width[j].is_finite() && self.mean_half_width[j] <= mean_tol);
+            let var_open = !(self.var_width[j].is_finite() && self.var_width[j] <= var_tol);
+            if mean_open || var_open {
                 out.push(j);
             }
         }
@@ -125,7 +150,7 @@ impl GoalCertResult {
     }
 }
 
-/// Evaluate sharp Loewner-interval posterior mean and variance bounds for an
+/// Evaluate an outward enclosure of the sharp Loewner posterior bounds for an
 /// approximate solve `X ~ K^{-1} B` under `K >= diag(noise_floor) > 0`.
 ///
 /// Layouts (all row-major):
@@ -175,35 +200,31 @@ pub fn goal_cert_gp_posterior(
         DenseResidualError::NonFinite => GoalCertError::NonFinite,
     })?;
 
-    // Extract column slices once for reproducible contractions.
-    // Note: since K X = B - R, we have
-    //   T_{a,b} = B_a^T X_b + X_a^T B_b - X_a^T (B_b - R_b) = B_a^T X_b + X_a^T R_b
-    // Wait: let's keep the symmetric form T_{a,b} = (B_a^T X_b + B_b^T X_a + X_a^T R_b + X_b^T R_a - ...)?
-    // Actually directly:
-    //   X^T K X = X^T (B - R) = X^T B - X^T R
-    //   T = B^T X + X^T B - X^T K X = B^T X + X^T R!
-    // Symmetrized: T_{a,b} = 0.5 * ((B_a^T X_b + X_a^T R_b) + (B_b^T X_a + X_b^T R_a)).
+    // Column slices of B, X, and the single-rounded residual.
+    // T_{a,b} = 0.5 * ((B_a^T X_b + X_a^T R_b) + (B_b^T X_a + X_b^T R_a)),
+    // with every product and sum rounded outward and every nonzero r widened.
     let mut b_cols = vec![vec![0.0f64; n]; m_rhs];
     let mut x_cols = vec![vec![0.0f64; n]; m_rhs];
     let mut r_cols = vec![vec![0.0f64; n]; m_rhs];
-    let mut r_scaled = vec![vec![0.0f64; n]; m_rhs];
     for i in 0..n {
-        let inv_d = 1.0 / noise_floor[i];
         let row_off = i * m_rhs;
         for c in 0..m_rhs {
-            b_cols[c][i] = b_mat[row_off + c];
-            x_cols[c][i] = x_mat[row_off + c];
+            let bij = b_mat[row_off + c];
+            let xij = x_mat[row_off + c];
             let rij = residual[row_off + c];
+            if !bij.is_finite() || !xij.is_finite() || !rij.is_finite() {
+                return Err(GoalCertError::NonFinite);
+            }
+            b_cols[c][i] = bij;
+            x_cols[c][i] = xij;
             r_cols[c][i] = rij;
-            r_scaled[c][i] = rij * inv_d;
         }
     }
 
     let mut u_diag = vec![0.0f64; m_rhs];
     for c in 0..m_rhs {
-        u_diag[c] = repro_dot(&r_cols[c], &r_scaled[c]).max(0.0);
+        u_diag[c] = gram_up(&r_cols[c], noise_floor);
     }
-    let u00 = u_diag[0];
 
     let mut mean_center = Vec::with_capacity(q);
     let mut mean_half_width = Vec::with_capacity(q);
@@ -213,23 +234,43 @@ pub fn goal_cert_gp_posterior(
 
     for (j, &kss) in k_star_diag.iter().enumerate().take(q) {
         let col = j + 1;
-        // Symmetrized T_{0, col} = 0.5 * ((B_0^T X_col + X_0^T R_col) + (B_col^T X_0 + X_col^T R_0))
-        let t_0j_a = repro_dot(&b_cols[0], &x_cols[col]) + repro_dot(&x_cols[0], &r_cols[col]);
-        let t_0j_b = repro_dot(&b_cols[col], &x_cols[0]) + repro_dot(&x_cols[col], &r_cols[0]);
-        let t_0j = 0.5 * (t_0j_a + t_0j_b);
-
-        let u_0j = repro_dot(&r_cols[0], &r_scaled[col]);
+        let t_0j = half_b(sum_b(
+            sum_b(
+                dot_bounds(&b_cols[0], &x_cols[col]),
+                dot_xr(&x_cols[0], &r_cols[col]),
+            ),
+            sum_b(
+                dot_bounds(&b_cols[col], &x_cols[0]),
+                dot_xr(&x_cols[col], &r_cols[0]),
+            ),
+        ));
+        let u_0j = cross_bounds(&r_cols[0], &r_cols[col], noise_floor);
         let u_jj = u_diag[col];
-        let t_jj = repro_dot(&b_cols[col], &x_cols[col]) + repro_dot(&x_cols[col], &r_cols[col]);
-
-        // Sharp Loewner mean interval: center T_{0,j} + U_{0,j}/2, radius sqrt(U_{0,0} U_{j,j})/2
-        mean_center.push(t_0j + 0.5 * u_0j);
-        mean_half_width.push(0.5 * sqrt_nonneg(u00 * u_jj));
-
-        // Variance interval: [k_{**,j} - T_{j,j} - U_{j,j}, k_{**,j} - T_{j,j}]
-        var_lo.push(kss - t_jj - u_jj);
-        var_hi.push(kss - t_jj);
-        var_width.push(u_jj);
+        let t_jj = sum_b(
+            dot_bounds(&b_cols[col], &x_cols[col]),
+            dot_xr(&x_cols[col], &r_cols[col]),
+        );
+        let rad = radius_up(u_diag[0], u_jj);
+        let mean_lo = add_down(add_down(t_0j.0, half_down(u_0j.0)), -rad);
+        let mean_hi = add_up(add_up(t_0j.1, half_up(u_0j.1)), rad);
+        let (center, half) = enclose(mean_lo, mean_hi);
+        let v_hi = add_up(kss, -t_jj.0);
+        let v_lo = add_down(add_down(kss, -t_jj.1), -u_jj);
+        let width = add_up(v_hi, -v_lo);
+        mean_center.push(center);
+        mean_half_width.push(half);
+        var_lo.push(v_lo);
+        var_hi.push(v_hi);
+        var_width.push(width);
+    }
+    if mean_center.iter().any(|v| v.is_nan())
+        || mean_half_width.iter().any(|v| v.is_nan())
+        || var_lo.iter().any(|v| v.is_nan())
+        || var_hi.iter().any(|v| v.is_nan())
+        || var_width.iter().any(|v| v.is_nan())
+        || u_diag.iter().any(|v| v.is_nan())
+    {
+        return Err(GoalCertError::NonFinite);
     }
 
     Ok(GoalCertResult {
@@ -255,14 +296,471 @@ fn sqrt_nonneg(x: f64) -> f64 {
     }
     #[cfg(not(feature = "std"))]
     {
-        let mut y = f64::from_bits((x.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
+        // The bit-halving seed is off by about 2^56 ulps on subnormals.
+        // sqrt(x) = sqrt(x * 2^52) * 2^-26 brings those inputs into the
+        // normal range, where seven Newton steps stay within 1 ulp.
+        let (z, down) = if x < f64::MIN_POSITIVE {
+            (
+                x * f64::from_bits(0x4330_0000_0000_0000),
+                f64::from_bits(0x3e50_0000_0000_0000),
+            )
+        } else {
+            (x, 1.0)
+        };
+        let mut y = f64::from_bits((z.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
         for _ in 0..7 {
-            y = 0.5 * (y + x / y);
+            y = 0.5 * (y + z / y);
         }
-        y
+        y * down
     }
 }
 
+// Outward rounding of the sharp Loewner interval. A nonzero residual entry
+// is widened by one ulp first. An exact zero stays zero, so a zero column
+// keeps a zero width when the collective subnormal mass flushes to zero.
+fn next_up(x: f64) -> f64 {
+    if x.is_nan() || x == f64::INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        return f64::from_bits(1);
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f64::from_bits(bits + 1)
+    } else {
+        f64::from_bits(bits - 1)
+    }
+}
+fn next_down(x: f64) -> f64 {
+    if x.is_nan() || x == f64::NEG_INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        return -f64::from_bits(1);
+    }
+    let bits = x.to_bits();
+    if x < 0.0 {
+        f64::from_bits(bits + 1)
+    } else {
+        f64::from_bits(bits - 1)
+    }
+}
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bp = s - a;
+    let ap = s - bp;
+    let db = b - bp;
+    let da = a - ap;
+    (s, da + db)
+}
+fn add_up(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        let s = a + b;
+        return if s == f64::NEG_INFINITY { -f64::MAX } else { s };
+    }
+    let (s, e) = two_sum(a, b);
+    if s == f64::INFINITY {
+        return s;
+    }
+    if s == f64::NEG_INFINITY {
+        return -f64::MAX;
+    }
+    if e > 0.0 { next_up(s) } else { s }
+}
+fn add_down(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        let s = a + b;
+        return if s == f64::INFINITY { f64::MAX } else { s };
+    }
+    let (s, e) = two_sum(a, b);
+    if s == f64::INFINITY {
+        return f64::MAX;
+    }
+    if s == f64::NEG_INFINITY {
+        return s;
+    }
+    if e < 0.0 { next_down(s) } else { s }
+}
+fn product_residual_trusted(a: f64, b: f64) -> bool {
+    if a == 0.0 || b == 0.0 {
+        return true;
+    }
+    if !a.is_normal() || !b.is_normal() {
+        return false;
+    }
+    let ea = floor_log2(a.abs());
+    let eb = floor_log2(b.abs());
+    if ea + eb < -970 {
+        return false;
+    }
+    // Outside this band the no_std software FMA falls back to a*b+c,
+    // whose residual against the rounded product is identically zero.
+    #[cfg(not(feature = "std"))]
+    if !(-479..=479).contains(&ea) || !(-479..=479).contains(&eb) {
+        return false;
+    }
+    true
+}
+fn mul_up(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return a * b;
+    }
+    let p = a * b;
+    if p == f64::INFINITY {
+        return p;
+    }
+    if p == f64::NEG_INFINITY {
+        return -f64::MAX;
+    }
+    let e = crate::eft::fma_f64(a, b, -p);
+    // A flushed residual is not the exact product error. next_up(p)
+    // still bounds a finite correctly rounded product.
+    if e > 0.0 || (e == 0.0 && !product_residual_trusted(a, b)) {
+        next_up(p)
+    } else {
+        p
+    }
+}
+fn mul_down(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return a * b;
+    }
+    let p = a * b;
+    if p == f64::INFINITY {
+        return f64::MAX;
+    }
+    if p == f64::NEG_INFINITY {
+        return p;
+    }
+    let e = crate::eft::fma_f64(a, b, -p);
+    if e < 0.0 || (e == 0.0 && !product_residual_trusted(a, b)) {
+        next_down(p)
+    } else {
+        p
+    }
+}
+fn sqrt_is_upper(y: f64, x: f64) -> bool {
+    if !y.is_finite() {
+        return y > 0.0;
+    }
+    if y <= 0.0 {
+        return false;
+    }
+    let ey = floor_log2(y);
+    let mut k = -ey;
+    if k.saturating_mul(2) > 1022 {
+        k = 511;
+    } else if k.saturating_mul(2) < -1022 {
+        k = -511;
+    }
+    let z = y * pow2(k);
+    let xs = x * pow2(k.saturating_mul(2));
+    if !z.is_finite() || !xs.is_finite() || z <= 0.0 || xs <= 0.0 {
+        return false;
+    }
+    let ez = floor_log2(z);
+    let exs = floor_log2(xs);
+    // Keep the scaled square inside the band where no_std FMA matches IEEE.
+    if !(-479..=479).contains(&ez) || !(-479..=479).contains(&exs) {
+        return false;
+    }
+    crate::eft::fma_f64(z, z, -xs) >= 0.0
+}
+fn sqrt_up(x: f64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    if x < 0.0 || x.is_nan() {
+        return f64::NAN;
+    }
+    if x.is_infinite() {
+        return f64::INFINITY;
+    }
+    let mut y = sqrt_nonneg(x);
+    if y <= 0.0 || y.is_nan() {
+        y = x;
+    }
+    // A correctly rounded square root is at most 1 ulp low. The scaled
+    // Newton seed is brought into that range. A flushed residual is not proof.
+    for _ in 0..4 {
+        if !y.is_finite() {
+            return f64::INFINITY;
+        }
+        if sqrt_is_upper(y, x) {
+            return y;
+        }
+        y = next_up(y);
+    }
+    f64::INFINITY
+}
+fn half_up(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    let p = x * 0.5;
+    if p + p == x { p } else { next_up(p) }
+}
+fn half_down(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    let p = x * 0.5;
+    if p + p == x { p } else { next_down(p) }
+}
+fn reciprocal_fma_trusted(d: f64, inv: f64) -> bool {
+    let ed = floor_log2(d.abs());
+    let ei = floor_log2(inv.abs());
+    #[cfg(feature = "std")]
+    {
+        let _ = (ed, ei);
+        true
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        (-479..=479).contains(&ed) && (-479..=479).contains(&ei)
+    }
+}
+fn inv_up(d: f64) -> f64 {
+    let inv = 1.0 / d;
+    if !inv.is_finite() {
+        return f64::INFINITY;
+    }
+    let err = crate::eft::fma_f64(d, inv, -1.0);
+    if !reciprocal_fma_trusted(d, inv) || err < 0.0 {
+        next_up(inv)
+    } else {
+        inv
+    }
+}
+fn inv_down(d: f64) -> f64 {
+    let inv = 1.0 / d;
+    if !inv.is_finite() {
+        // The real reciprocal is finite and strictly past the largest
+        // finite float, so +inf is not a lower bound.
+        return if d > 0.0 { f64::MAX } else { f64::NEG_INFINITY };
+    }
+    let err = crate::eft::fma_f64(d, inv, -1.0);
+    if !reciprocal_fma_trusted(d, inv) || err > 0.0 {
+        next_down(inv)
+    } else {
+        inv
+    }
+}
+fn floor_log2(x: f64) -> i32 {
+    let b = x.to_bits() & 0x7fff_ffff_ffff_ffff;
+    let exp = ((b >> 52) & 0x7ff) as i32;
+    let frac = b & ((1u64 << 52) - 1);
+    if exp == 0 {
+        if frac == 0 {
+            return i32::MIN / 4;
+        }
+        return 63 - (frac.leading_zeros() as i32) - 1074;
+    }
+    exp - 1023
+}
+fn pow2(exp: i32) -> f64 {
+    if exp > 1023 {
+        return f64::INFINITY;
+    }
+    if exp < -1074 {
+        return 0.0;
+    }
+    if exp >= -1022 {
+        f64::from_bits(((exp + 1023) as u64) << 52)
+    } else {
+        // subnormal 2^exp = 1 << (exp+1074) in the fraction field
+        f64::from_bits(1u64 << (exp + 1074))
+    }
+}
+fn zero_residual_u_up(zeros: u64, d_min: f64) -> f64 {
+    if zeros == 0 || !d_min.is_finite() || d_min <= 0.0 {
+        return 0.0;
+    }
+    let z_bits = 63 - zeros.leading_zeros() as i32;
+    let d_exp = floor_log2(d_min);
+    let exp = z_bits + 1 - 2150 - d_exp;
+    if exp > 1023 {
+        return f64::INFINITY;
+    }
+    if exp < -1074 {
+        return 0.0;
+    }
+    pow2(exp)
+}
+fn widen_rn(v: f64) -> (f64, f64) {
+    if v == 0.0 {
+        return (0.0, 0.0);
+    }
+    if !v.is_finite() {
+        return (v, v);
+    }
+    (next_down(v), next_up(v))
+}
+fn prod_bounds(a: f64, b: f64) -> (f64, f64) {
+    (mul_down(a, b), mul_up(a, b))
+}
+fn scale_interval(lo: f64, hi: f64, inv_lo: f64, inv_hi: f64) -> (f64, f64) {
+    if lo == 0.0 && hi == 0.0 {
+        return (0.0, 0.0);
+    }
+    let thi = if hi >= 0.0 {
+        if inv_hi.is_finite() {
+            mul_up(hi, inv_hi)
+        } else if hi > 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    } else if inv_lo.is_finite() {
+        mul_up(hi, inv_lo)
+    } else {
+        0.0
+    };
+    let tlo = if lo >= 0.0 {
+        if inv_lo.is_finite() {
+            mul_down(lo, inv_lo)
+        } else if lo > 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        }
+    } else if inv_hi.is_finite() {
+        mul_down(lo, inv_hi)
+    } else {
+        f64::NEG_INFINITY
+    };
+    (tlo, thi)
+}
+fn term_up_interval(lo: f64, hi: f64, d: f64) -> f64 {
+    let a = mul_up(lo, lo);
+    let b = mul_up(hi, hi);
+    let sq = if a > b { a } else { b };
+    if sq == 0.0 {
+        return 0.0;
+    }
+    if !sq.is_finite() {
+        return f64::INFINITY;
+    }
+    let inv = inv_up(d);
+    if !inv.is_finite() {
+        return f64::INFINITY;
+    }
+    mul_up(sq, inv)
+}
+fn gram_up(r: &[f64], d: &[f64]) -> f64 {
+    let mut s = 0.0;
+    let mut zeros = 0u64;
+    let mut d_min = f64::INFINITY;
+    for i in 0..r.len() {
+        if r[i] == 0.0 {
+            zeros += 1;
+            if d[i] < d_min {
+                d_min = d[i];
+            }
+            continue;
+        }
+        let (lo, hi) = widen_rn(r[i]);
+        s = add_up(s, term_up_interval(lo, hi, d[i]));
+    }
+    if zeros > 0 {
+        s = add_up(s, zero_residual_u_up(zeros, d_min));
+    }
+    s
+}
+fn cross_bounds(r0: &[f64], r1: &[f64], d: &[f64]) -> (f64, f64) {
+    let mut lo = 0.0;
+    let mut hi = 0.0;
+    for i in 0..r0.len() {
+        let (a0, b0) = widen_rn(r0[i]);
+        let (a1, b1) = widen_rn(r1[i]);
+        let mut plo = f64::INFINITY;
+        let mut phi = f64::NEG_INFINITY;
+        for &x in &[a0, b0] {
+            for &y in &[a1, b1] {
+                let (p0, p1) = prod_bounds(x, y);
+                if p0 < plo {
+                    plo = p0;
+                }
+                if p1 > phi {
+                    phi = p1;
+                }
+            }
+        }
+        let (tlo, thi) = scale_interval(plo, phi, inv_down(d[i]), inv_up(d[i]));
+        lo = add_down(lo, tlo);
+        hi = add_up(hi, thi);
+    }
+    (lo, hi)
+}
+fn dot_bounds(a: &[f64], b: &[f64]) -> (f64, f64) {
+    let mut lo = 0.0;
+    let mut hi = 0.0;
+    for i in 0..a.len() {
+        let (plo, phi) = prod_bounds(a[i], b[i]);
+        lo = add_down(lo, plo);
+        hi = add_up(hi, phi);
+    }
+    (lo, hi)
+}
+fn dot_xr(x: &[f64], r: &[f64]) -> (f64, f64) {
+    let mut lo = 0.0;
+    let mut hi = 0.0;
+    for i in 0..x.len() {
+        let (a, b) = widen_rn(r[i]);
+        let (p0, p1) = prod_bounds(x[i], a);
+        let (q0, q1) = prod_bounds(x[i], b);
+        let plo = if p0 < q0 { p0 } else { q0 };
+        let phi = if p1 > q1 { p1 } else { q1 };
+        lo = add_down(lo, plo);
+        hi = add_up(hi, phi);
+    }
+    (lo, hi)
+}
+fn sum_b(x: (f64, f64), y: (f64, f64)) -> (f64, f64) {
+    (add_down(x.0, y.0), add_up(x.1, y.1))
+}
+fn half_b(x: (f64, f64)) -> (f64, f64) {
+    (half_down(x.0), half_up(x.1))
+}
+fn radius_up(u00: f64, ujj: f64) -> f64 {
+    if u00.is_nan() || ujj.is_nan() {
+        return f64::NAN;
+    }
+    if u00 <= 0.0 || ujj <= 0.0 {
+        return 0.0;
+    }
+    if !u00.is_finite() || !ujj.is_finite() {
+        return f64::INFINITY;
+    }
+    half_up(mul_up(sqrt_up(u00), sqrt_up(ujj)))
+}
+fn enclose(lo: f64, hi: f64) -> (f64, f64) {
+    if lo.is_nan() || hi.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return (0.0, f64::INFINITY);
+    }
+    // midpoint stays finite when lo + hi overflows.
+    let mid = lo.midpoint(hi);
+    let d1 = add_up(mid, -lo);
+    let d2 = add_up(hi, -mid);
+    let half = if d1 > d2 { d1 } else { d2 };
+    (mid, if half < 0.0 { 0.0 } else { half })
+}
 /// Active columns for one selective PCG round.
 ///
 /// Query column `j + 1` stays active while its mean half-width or variance
@@ -273,8 +771,9 @@ fn selective_active(bounds: &GoalCertResult, tau_mu: f64, tau_var: f64) -> Vec<b
     let mut active = vec![false; bounds.num_queries + 1];
     let mut any_mean = false;
     for j in 0..bounds.num_queries {
-        let mean_open = bounds.mean_half_width[j] > tau_mu;
-        let var_open = bounds.var_width[j] > tau_var;
+        let mean_open =
+            !(bounds.mean_half_width[j].is_finite() && bounds.mean_half_width[j] <= tau_mu);
+        let var_open = !(bounds.var_width[j].is_finite() && bounds.var_width[j] <= tau_var);
         if mean_open {
             any_mean = true;
         }
@@ -979,5 +1478,63 @@ mod tests {
                 refined.bounds.var_hi[j]
             );
         }
+    }
+
+    #[test]
+    fn outward_enclosure_covers_rounding_counterexamples() {
+        let tie_x = -2.0f64.powi(-53);
+        let tie =
+            goal_cert_gp_posterior(&[1.0], &[1.0, 1.0], &[tie_x, tie_x], &[1.0], &[2.0], 1, 2)
+                .expect("tie certificate");
+        let tie_lo = tie.mean_center[0] - tie.mean_half_width[0];
+        let tie_hi = tie.mean_center[0] + tie.mean_half_width[0];
+        assert!(tie_lo <= 1.0 && 1.0 <= tie_hi, "tie upper {tie_hi}");
+        assert!(tie.var_lo[0] <= 1.0 && 1.0 <= tie.var_hi[0]);
+
+        let small = 1.0e-100;
+        let under =
+            goal_cert_gp_posterior(&[1.0], &[small, small], &[0.0, 0.0], &[1.0], &[1.0], 1, 2)
+                .expect("underflow certificate");
+        assert!(under.mean_half_width[0] > 0.0);
+        let u_lo = under.mean_center[0] - under.mean_half_width[0];
+        let u_hi = under.mean_center[0] + under.mean_half_width[0];
+        let truth = small * small;
+        assert!(u_lo <= truth && truth <= u_hi);
+
+        let c = f64::from_bits(0x3fe0_0000_0000_0001);
+        let b = [1.0, 1.0, c, c];
+        let x = b;
+        let var_case =
+            goal_cert_gp_posterior(&[1.0, 0.0, 0.0, 1.0], &b, &x, &[1.0, 1.0], &[2.0], 2, 2)
+                .expect("variance certificate");
+        let below = f64::from_bits(0.75f64.to_bits() - 1);
+        assert!(var_case.var_lo[0] <= below);
+        assert!(var_case.var_hi[0] >= 0.75);
+        assert!(var_case.var_width[0] > 0.0);
+
+        let poison = goal_cert_gp_posterior(
+            &[1.0, 0.0, 0.0, 1.0],
+            &[0.0, 0.0, 1.0, 1.0],
+            &[0.0, 0.0, 0.0, 0.0],
+            &[1.0e-320, 1.0],
+            &[1.0],
+            2,
+            2,
+        )
+        .expect("subnormal floor must not clamp the Gram to zero");
+        assert!(poison.u_diag[0].is_finite() && poison.u_diag[0] >= 1.0);
+        assert!(poison.mean_half_width[0].is_finite() && poison.mean_half_width[0] > 0.0);
+
+        let zero = goal_cert_gp_posterior(&[1.0], &[0.0, 0.0], &[0.0, 0.0], &[1.0], &[1.0], 1, 2)
+            .expect("zero column");
+        assert_eq!(zero.mean_half_width[0], 0.0);
+        assert_eq!(zero.var_width[0], 0.0);
+        assert_eq!(zero.var_lo[0], 1.0);
+        assert_eq!(zero.var_hi[0], 1.0);
+
+        let mut nan_bounds = zero.clone();
+        nan_bounds.mean_half_width[0] = f64::NAN;
+        assert!(nan_bounds.max_mean_half_width().is_nan());
+        assert_eq!(nan_bounds.unfinished_queries(1.0e-9, 1.0e-9), vec![0]);
     }
 }

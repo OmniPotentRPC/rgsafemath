@@ -17,6 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,47 +31,92 @@ typedef struct rgsafemath_mpi_context {
     int initialized;
 } rgsafemath_mpi_context_t;
 
-/* Associative & commutative MPI_Op callback merging arrays of ReproAcc (552 B POD). */
+/* Associative and commutative MPI_Op callback merging arrays of ReproAcc (552 B POD).
+ * Copy through unsigned char so a byte-staged reduction buffer is not aliased.
+ */
 static void rgsafemath_mpi_repro_acc_user_op(
     void *invec, void *inoutvec, int *len, MPI_Datatype *datatype) {
     (void)datatype;
-    const rgsafemath_repro_acc_t *in = (const rgsafemath_repro_acc_t *)invec;
-    rgsafemath_repro_acc_t *inout = (rgsafemath_repro_acc_t *)inoutvec;
+    if (!invec || !inoutvec || !len || *len <= 0) {
+        return;
+    }
+    const unsigned char *in_bytes = (const unsigned char *)invec;
+    unsigned char *io_bytes = (unsigned char *)inoutvec;
     const int n = *len;
     for (int i = 0; i < n; ++i) {
-        rgsafemath_repro_acc_merge(&inout[i], &in[i]);
+        rgsafemath_repro_acc_t in_acc;
+        rgsafemath_repro_acc_t io_acc;
+        const size_t off = (size_t)i * sizeof(in_acc);
+        memcpy(&in_acc, in_bytes + off, sizeof(in_acc));
+        memcpy(&io_acc, io_bytes + off, sizeof(io_acc));
+        rgsafemath_repro_acc_merge(&io_acc, &in_acc);
+        memcpy(io_bytes + off, &io_acc, sizeof(io_acc));
     }
 }
 
-/* Associative & commutative MPI_Op callback merging arrays of Sum2 (16 B POD). */
+/* Associative and commutative MPI_Op callback merging arrays of Sum2 (16 B POD). */
 static void rgsafemath_mpi_sum2_user_op(
     void *invec, void *inoutvec, int *len, MPI_Datatype *datatype) {
     (void)datatype;
-    const rgsafemath_sum2_t *in = (const rgsafemath_sum2_t *)invec;
-    rgsafemath_sum2_t *inout = (rgsafemath_sum2_t *)inoutvec;
+    if (!invec || !inoutvec || !len || *len <= 0) {
+        return;
+    }
+    const unsigned char *in_bytes = (const unsigned char *)invec;
+    unsigned char *io_bytes = (unsigned char *)inoutvec;
     const int n = *len;
     for (int i = 0; i < n; ++i) {
-        rgsafemath_sum2_merge(&inout[i], in[i]);
+        rgsafemath_sum2_t in_acc;
+        rgsafemath_sum2_t io_acc;
+        const size_t off = (size_t)i * sizeof(in_acc);
+        memcpy(&in_acc, in_bytes + off, sizeof(in_acc));
+        memcpy(&io_acc, io_bytes + off, sizeof(io_acc));
+        rgsafemath_sum2_merge(&io_acc, in_acc);
+        memcpy(io_bytes + off, &io_acc, sizeof(io_acc));
     }
 }
 
 static inline int rgsafemath_mpi_init(rgsafemath_mpi_context_t *ctx) {
     if (!ctx) return MPI_ERR_ARG;
+    ctx->initialized = 0;
+    if (sizeof(rgsafemath_repro_acc_t) % sizeof(uint64_t) != 0 ||
+        sizeof(rgsafemath_sum2_t) != 2 * sizeof(double)) {
+        return MPI_ERR_INTERN;
+    }
     int rc = MPI_Type_contiguous(
-        (int)sizeof(rgsafemath_repro_acc_t), MPI_BYTE, &ctx->dt_repro_acc);
+        (int)(sizeof(rgsafemath_repro_acc_t) / sizeof(uint64_t)),
+        MPI_UINT64_T, &ctx->dt_repro_acc);
     if (rc != MPI_SUCCESS) return rc;
     rc = MPI_Type_commit(&ctx->dt_repro_acc);
-    if (rc != MPI_SUCCESS) return rc;
+    if (rc != MPI_SUCCESS) {
+        MPI_Type_free(&ctx->dt_repro_acc);
+        return rc;
+    }
 
-    rc = MPI_Type_contiguous((int)sizeof(rgsafemath_sum2_t), MPI_BYTE, &ctx->dt_sum2);
-    if (rc != MPI_SUCCESS) return rc;
+    rc = MPI_Type_contiguous(2, MPI_DOUBLE, &ctx->dt_sum2);
+    if (rc != MPI_SUCCESS) {
+        MPI_Type_free(&ctx->dt_repro_acc);
+        return rc;
+    }
     rc = MPI_Type_commit(&ctx->dt_sum2);
-    if (rc != MPI_SUCCESS) return rc;
+    if (rc != MPI_SUCCESS) {
+        MPI_Type_free(&ctx->dt_sum2);
+        MPI_Type_free(&ctx->dt_repro_acc);
+        return rc;
+    }
 
     rc = MPI_Op_create(rgsafemath_mpi_repro_acc_user_op, /*commute=*/1, &ctx->op_repro_sum);
-    if (rc != MPI_SUCCESS) return rc;
+    if (rc != MPI_SUCCESS) {
+        MPI_Type_free(&ctx->dt_sum2);
+        MPI_Type_free(&ctx->dt_repro_acc);
+        return rc;
+    }
     rc = MPI_Op_create(rgsafemath_mpi_sum2_user_op, /*commute=*/1, &ctx->op_sum2);
-    if (rc != MPI_SUCCESS) return rc;
+    if (rc != MPI_SUCCESS) {
+        MPI_Op_free(&ctx->op_repro_sum);
+        MPI_Type_free(&ctx->dt_sum2);
+        MPI_Type_free(&ctx->dt_repro_acc);
+        return rc;
+    }
 
     ctx->initialized = 1;
     return MPI_SUCCESS;
@@ -161,24 +207,41 @@ static inline int rgsafemath_mpi_allreduce_repro_vec(
     int count,
     MPI_Comm comm,
     const rgsafemath_mpi_context_t *ctx) {
-    if (!recvbuf || count < 0 || !ctx || !ctx->initialized) return MPI_ERR_ARG;
+    if (count < 0 || !ctx || !ctx->initialized) return MPI_ERR_ARG;
     if (count == 0) return MPI_SUCCESS;
 
     /* Chunked staging keeps peak stack/heap footprint bounded even for large gradient vectors. */
     const int CHUNK = 1024;
     int chunk_len = count < CHUNK ? count : CHUNK;
-    rgsafemath_repro_acc_t *s_acc =
-        (rgsafemath_repro_acc_t *)malloc((size_t)chunk_len * sizeof(rgsafemath_repro_acc_t));
-    rgsafemath_repro_acc_t *r_acc =
-        (rgsafemath_repro_acc_t *)malloc((size_t)chunk_len * sizeof(rgsafemath_repro_acc_t));
-    if (!s_acc || !r_acc) {
+    rgsafemath_repro_acc_t *s_acc = NULL;
+    rgsafemath_repro_acc_t *r_acc = NULL;
+    if (sendbuf && recvbuf) {
+        s_acc = (rgsafemath_repro_acc_t *)malloc((size_t)chunk_len * sizeof(rgsafemath_repro_acc_t));
+        r_acc = (rgsafemath_repro_acc_t *)malloc((size_t)chunk_len * sizeof(rgsafemath_repro_acc_t));
+    }
+    int local_ok = (sendbuf != NULL && recvbuf != NULL && s_acc != NULL && r_acc != NULL);
+    if (!local_ok) {
         free(s_acc);
         free(r_acc);
+        s_acc = NULL;
+        r_acc = NULL;
+    }
+    int all_ok = 0;
+    int arc = MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, comm);
+    if (arc != MPI_SUCCESS) {
+        free(s_acc);
+        free(r_acc);
+        return arc;
+    }
+    if (!all_ok) {
+        free(s_acc);
+        free(r_acc);
+        if (!sendbuf || !recvbuf) return MPI_ERR_ARG;
         return MPI_ERR_NO_MEM;
     }
 
     int rc = MPI_SUCCESS;
-    for (int offset = 0; offset < count; offset += chunk_len) {
+    for (int offset = 0; offset < count; ) {
         int n = count - offset;
         if (n > chunk_len) n = chunk_len;
         for (int i = 0; i < n; ++i) {
@@ -190,6 +253,7 @@ static inline int rgsafemath_mpi_allreduce_repro_vec(
         for (int i = 0; i < n; ++i) {
             recvbuf[offset + i] = rgsafemath_repro_acc_finalize(&r_acc[i]);
         }
+        offset += n;
     }
 
     free(s_acc);

@@ -10,14 +10,18 @@ extern "C" {
 #endif
 
 /*
- * Standard DLPack v0.8/v1.0 ABI layout. Guarded by DLPACK_DLPACK_H_ so
+ * DLPack v1.0 ABI, including DLManagedTensorVersioned. Guarded by DLPACK_DLPACK_H_ so
  * downstream code may either include <dlpack/dlpack.h> first or use this
  * self-contained header with zero external dependencies.
  */
 #ifndef DLPACK_DLPACK_H_
 #define DLPACK_DLPACK_H_
 
+#ifdef __cplusplus
+typedef enum : int32_t {
+#else
 typedef enum {
+#endif
     kDLCPU = 1,
     kDLCUDA = 2,
     kDLCUDAHost = 3,
@@ -32,6 +36,7 @@ typedef enum {
     kDLOneAPI = 14,
     kDLWebGPU = 15,
     kDLHexagon = 16,
+    kDLMAIA = 17,
 } DLDeviceType;
 
 typedef struct {
@@ -70,6 +75,25 @@ typedef struct DLManagedTensor {
     void *manager_ctx;
     void (*deleter)(struct DLManagedTensor *self);
 } DLManagedTensor;
+
+#define DLPACK_MAJOR_VERSION 1
+#define DLPACK_MINOR_VERSION 0
+
+typedef struct {
+    uint32_t major;
+    uint32_t minor;
+} DLPackVersion;
+
+#define DLPACK_FLAG_BITMASK_READ_ONLY (1UL << 0UL)
+#define DLPACK_FLAG_BITMASK_IS_COPIED (1UL << 1UL)
+
+typedef struct DLManagedTensorVersioned {
+    DLPackVersion version;
+    void *manager_ctx;
+    void (*deleter)(struct DLManagedTensorVersioned *self);
+    uint64_t flags;
+    DLTensor dl_tensor;
+} DLManagedTensorVersioned;
 
 #endif /* DLPACK_DLPACK_H_ */
 

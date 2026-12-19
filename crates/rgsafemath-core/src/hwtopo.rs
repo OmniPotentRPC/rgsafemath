@@ -170,15 +170,18 @@ mod hwloc_dl {
     }
 
     type InitFn = unsafe extern "C" fn(*mut *mut c_void) -> i32;
-    type SetFlagsFn = unsafe extern "C" fn(*mut c_void, u64) -> i32;
+    type SetFlagsFn = unsafe extern "C" fn(*mut c_void, core::ffi::c_ulong) -> i32;
     type LoadFn = unsafe extern "C" fn(*mut c_void) -> i32;
     type DestroyFn = unsafe extern "C" fn(*mut c_void);
     /// `HWLOC_TOPOLOGY_FLAG_INCLUDE_DISALLOWED`. Shows the whole chip inside a cpuset.
-    const FLAG_INCLUDE_DISALLOWED: u64 = 1;
+    const FLAG_INCLUDE_DISALLOWED: core::ffi::c_ulong = 1;
     type DepthFn = unsafe extern "C" fn(*mut c_void, i32) -> i32;
     type CountFn = unsafe extern "C" fn(*mut c_void, i32) -> u32;
 
     unsafe fn load_fn<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+        const {
+            assert!(core::mem::size_of::<T>() == core::mem::size_of::<*mut c_void>());
+        }
         let sym = unsafe { dlsym(handle, name.as_ptr()) };
         if sym.is_null() {
             None
@@ -205,6 +208,14 @@ mod hwloc_dl {
     }
 
     unsafe fn probe_handle(handle: *mut c_void) -> Option<HardwareTopology> {
+        type ApiFn = unsafe extern "C" fn() -> u32;
+        let api_version: ApiFn = unsafe { load_fn(handle, c"hwloc_get_api_version")? };
+        // Object-type numbers below are the hwloc 2.x enum. 1.x numbers differ
+        // (HWLOC_OBJ_CORE is 5 there), so a major version other than 2 is unusable.
+        let version = unsafe { api_version() };
+        if version >> 16 != 2 {
+            return None;
+        }
         let init: InitFn = unsafe { load_fn(handle, c"hwloc_topology_init")? };
         let load: LoadFn = unsafe { load_fn(handle, c"hwloc_topology_load")? };
         let destroy: DestroyFn = unsafe { load_fn(handle, c"hwloc_topology_destroy")? };
@@ -469,18 +480,28 @@ mod tests {
     #[test]
     fn detect_reports_hwloc_on_linux_with_libhwloc() {
         let topo = HardwareTopology::detect();
-        assert_eq!(
-            topo.source,
-            TopologySource::Hwloc,
-            "source {:?} l1 {} l2 {} l3 {} cores {} cpus {} numa {}",
-            topo.source,
-            topo.l1d_bytes,
-            topo.l2_bytes,
-            topo.l3_bytes,
-            topo.physical_cores,
-            topo.logical_cpus,
-            topo.numa_nodes
-        );
+        let require_hwloc = std::env::var("RGSAFEMATH_REQUIRE_HWLOC").is_ok_and(|v| v == "1");
+        if require_hwloc || super::try_hwloc().is_some() {
+            assert_eq!(
+                topo.source,
+                TopologySource::Hwloc,
+                "source {:?} l1 {} l2 {} l3 {} cores {} cpus {} numa {}",
+                topo.source,
+                topo.l1d_bytes,
+                topo.l2_bytes,
+                topo.l3_bytes,
+                topo.physical_cores,
+                topo.logical_cpus,
+                topo.numa_nodes
+            );
+        } else {
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                topo.source,
+                TopologySource::Sysfs,
+                "expected Sysfs fallback when libhwloc is absent: {topo:?}"
+            );
+        }
         assert!(topo.l1d_bytes >= 4 * 1024, "l1 {}", topo.l1d_bytes);
         assert!(topo.l2_bytes >= topo.l1d_bytes, "l2 {}", topo.l2_bytes);
         assert!(topo.l3_bytes >= topo.l2_bytes, "l3 {}", topo.l3_bytes);

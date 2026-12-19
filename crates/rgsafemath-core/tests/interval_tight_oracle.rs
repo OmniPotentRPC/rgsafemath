@@ -76,7 +76,15 @@ fn check_pair(op: u32, i: usize, a0: f64, a1: f64, b0: f64, b1: f64, (elo, ehi):
 }
 
 fn same_endpoint(got: f64, expected: f64) -> bool {
-    got.to_bits() == expected.to_bits() || (got == expected && got == 0.0)
+    got.to_bits() == expected.to_bits()
+}
+
+fn total_min(a: f64, b: f64) -> f64 {
+    if a.total_cmp(&b).is_le() { a } else { b }
+}
+
+fn total_max(a: f64, b: f64) -> f64 {
+    if a.total_cmp(&b).is_ge() { a } else { b }
 }
 
 fn apply(op: u32, a0: f64, a1: f64, b0: f64, b1: f64) -> (f64, f64) {
@@ -176,8 +184,20 @@ fn sanity_oracle() {
     let p = 0.1_f64 + 0.2_f64;
     assert_eq!(oracle_add(0.1, 0.1, 0.2, 0.2), (p.next_down(), p));
     let (lo, hi) = oracle_add(1.0, 1.0, -1.0, -1.0);
-    assert_eq!(lo, 0.0);
-    assert_eq!(hi, 0.0);
+    assert_eq!(lo.to_bits(), (-0.0f64).to_bits());
+    assert_eq!(hi.to_bits(), 0.0f64.to_bits());
+    let (lo, hi) = oracle_add(-0.0, -0.0, -0.0, -0.0);
+    assert_eq!(lo.to_bits(), (-0.0f64).to_bits());
+    assert_eq!(hi.to_bits(), (-0.0f64).to_bits());
+    let (lo, hi) = oracle_mul(0.0, 0.0, -1.0, -1.0);
+    assert_eq!(lo.to_bits(), (-0.0f64).to_bits());
+    assert_eq!(hi.to_bits(), (-0.0f64).to_bits());
+    let (lo, hi) = oracle_div(0.0, 0.0, -1.0);
+    assert_eq!(lo.to_bits(), (-0.0f64).to_bits());
+    assert_eq!(hi.to_bits(), (-0.0f64).to_bits());
+    let (lo, hi) = oracle_div(-0.0, -0.0, 1.0);
+    assert_eq!(lo.to_bits(), (-0.0f64).to_bits());
+    assert_eq!(hi.to_bits(), (-0.0f64).to_bits());
     let tiny = f64::from_bits(1);
     assert_eq!(
         oracle_add(tiny, tiny, tiny, tiny),
@@ -216,8 +236,8 @@ fn oracle_mul(a0: f64, a1: f64, b0: f64, b1: f64) -> (f64, f64) {
     for x in [a0, a1] {
         for y in [b0, b1] {
             let (l, h) = mul_round(x, y);
-            lo = lo.min(l);
-            hi = hi.max(h);
+            lo = total_min(lo, l);
+            hi = total_max(hi, h);
         }
     }
     (lo, hi)
@@ -226,16 +246,18 @@ fn oracle_mul(a0: f64, a1: f64, b0: f64, b1: f64) -> (f64, f64) {
 fn oracle_div(a0: f64, a1: f64, d: f64) -> (f64, f64) {
     let (l0, h0) = div_round(a0, d);
     let (l1, h1) = div_round(a1, d);
-    (l0.min(l1), h0.max(h1))
+    (total_min(l0, l1), total_max(h0, h1))
 }
 
 fn oracle_square(a0: f64, a1: f64) -> (f64, f64) {
     let (l0, h0) = mul_round(a0, a0);
     let (l1, h1) = mul_round(a1, a1);
+    // 0*0 and (-0)*(-0) are both +0, so a square that contains 0
+    // attains +0 rather than the roundDown image of a real zero.
     if a0 <= 0.0 && a1 >= 0.0 {
-        (0.0, h0.max(h1))
+        (0.0, total_max(h0, h1))
     } else {
-        (l0.min(l1), h0.max(h1))
+        (total_min(l0, l1), total_max(h0, h1))
     }
 }
 
@@ -255,7 +277,11 @@ fn sum_round(a: f64, b: f64) -> (f64, f64) {
     let (na, sa, ea) = dec(a);
     let (nb, sb, eb) = dec(b);
     if sa == 0 && sb == 0 {
-        return (0.0, 0.0);
+        // x + x keeps the sign of x. Mixed signed zeros are [-0, +0].
+        if a.to_bits() == b.to_bits() {
+            return (a, a);
+        }
+        return (-0.0, 0.0);
     }
     if sa == 0 {
         return point_finite(b);
@@ -271,7 +297,7 @@ fn sum_round(a: f64, b: f64) -> (f64, f64) {
         directed(na, &limbs, min_e, false)
     } else {
         match mag_cmp(sa, ea, sb, eb) {
-            Ordering::Equal => (0.0, 0.0),
+            Ordering::Equal => (-0.0, 0.0),
             Ordering::Greater => {
                 let min_e = ea.min(eb);
                 add_sig(&mut limbs, sa, (ea - min_e) as u32);
@@ -289,7 +315,7 @@ fn sum_round(a: f64, b: f64) -> (f64, f64) {
 }
 
 fn point_finite(x: f64) -> (f64, f64) {
-    if x == 0.0 { (0.0, 0.0) } else { (x, x) }
+    (x, x)
 }
 
 fn mag_cmp(sa: u64, ea: i32, sb: u64, eb: i32) -> Ordering {
@@ -346,7 +372,8 @@ fn mul_round(a: f64, b: f64) -> (f64, f64) {
     let (na, sa, ea) = dec(a);
     let (nb, sb, eb) = dec(b);
     if sa == 0 || sb == 0 {
-        return (0.0, 0.0);
+        let z = if na ^ nb { -0.0 } else { 0.0 };
+        return (z, z);
     }
     let sig = (sa as u128) * (sb as u128);
     let mut limbs = [0u64; LIMBS];
@@ -359,7 +386,8 @@ fn div_round(a: f64, b: f64) -> (f64, f64) {
     let (na, sa, ea) = dec(a);
     let (nb, sb, eb) = dec(b);
     if sa == 0 {
-        return (0.0, 0.0);
+        let z = if na ^ nb { -0.0 } else { 0.0 };
+        return (z, z);
     }
     const EXTRA: u32 = 200;
     let mut num = [0u64; 6];

@@ -251,6 +251,12 @@ struct Q112OzakiTables {
   double P_hi;                     // DD representation of P_s = prod(m_r)
   double P_lo;
   double log2_P;
+  uint64_t W0[kMaxModuli];
+  uint64_t W1[kMaxModuli];
+  uint64_t W2[kMaxModuli];
+  uint64_t P0;
+  uint64_t P1;
+  uint64_t P2;
 };
 
 static int mod_inv_i32(int a, int m) {
@@ -303,6 +309,59 @@ static Q112OzakiTables build_q112_tables(int s) {
     }
     T.omega_hi[r] = static_cast<uint64_t>(q_hi);
     T.omega_lo[r] = static_cast<uint64_t>(q_lo);
+  }
+  {
+    uint64_t Pw[4] = {1ULL, 0ULL, 0ULL, 0ULL};
+    for (int r = 0; r < s; ++r) {
+      uint64_t carry = 0ULL;
+      uint32_t mr = static_cast<uint32_t>(T.m[r]);
+      for (int i = 0; i < 4; ++i) {
+        unsigned __int128 p = static_cast<unsigned __int128>(Pw[i]) * mr + carry;
+        Pw[i] = static_cast<uint64_t>(p);
+        carry = static_cast<uint64_t>(p >> 64);
+      }
+    }
+    if (Pw[3] != 0ULL) {
+      fprintf(stderr, "ozaki2_v2: modulus product exceeds 192 bits (s=%d)\n", s);
+      exit(1);
+    }
+    T.P0 = Pw[0];
+    T.P1 = Pw[1];
+    T.P2 = Pw[2];
+    for (int r = 0; r < s; ++r) {
+      uint32_t mr = static_cast<uint32_t>(T.m[r]);
+      uint64_t Mr[4];
+      unsigned __int128 rem = 0;
+      for (int i = 3; i >= 0; --i) {
+        rem = (rem << 64) | Pw[i];
+        Mr[i] = static_cast<uint64_t>(rem / mr);
+        rem %= mr;
+      }
+      if (rem != 0) {
+        fprintf(stderr, "ozaki2_v2: P is not divisible by modulus (s=%d r=%d)\n", s, r);
+        exit(1);
+      }
+      rem = 0;
+      for (int i = 3; i >= 0; --i) {
+        rem = (rem << 64) | Mr[i];
+        rem %= mr;
+      }
+      int y = mod_inv_i32(static_cast<int>(rem), T.m[r]);
+      uint64_t W[4] = {Mr[0], Mr[1], Mr[2], Mr[3]};
+      uint64_t carry = 0ULL;
+      for (int i = 0; i < 4; ++i) {
+        unsigned __int128 p = static_cast<unsigned __int128>(W[i]) * static_cast<uint32_t>(y) + carry;
+        W[i] = static_cast<uint64_t>(p);
+        carry = static_cast<uint64_t>(p >> 64);
+      }
+      if (W[3] != 0ULL || carry != 0ULL) {
+        fprintf(stderr, "ozaki2_v2: CRT weight exceeds 192 bits (s=%d r=%d)\n", s, r);
+        exit(1);
+      }
+      T.W0[r] = W[0];
+      T.W1[r] = W[1];
+      T.W2[r] = W[2];
+    }
   }
   return T;
 }
@@ -437,17 +496,18 @@ __device__ __forceinline__ int certified_cs_alpha(double norm_scaled, int scale_
   double target = sqrt_half_P - round_slack;
   if (!(target > 1.0)) target = 1.0;
   if (!(norm_scaled > 0.0)) return 0;
-  if (norm_scaled > 1e300) return -900;
+  if (!isfinite(norm_scaled)) return -4096;
   const double log2_target = log2(target);
   const double log2_norm = static_cast<double>(scale_exp) + log2(norm_scaled);
-  int a = static_cast<int>(floor(log2_target - log2_norm));
+  double ad = floor(log2_target - log2_norm);
+  int a = (ad > 4096.0) ? 4096 : ((ad < -4096.0) ? -4096 : static_cast<int>(ad));
   for (int spin = 0; spin < 3; ++spin) {
     double lhs = ldexp(norm_scaled, a + scale_exp) + round_slack;
     if (!(lhs >= sqrt_half_P)) break;
     --a;
   }
-  if (a > 900) a = 900;
-  if (a < -900) a = -900;
+  if (a > 4096) a = 4096;
+  if (a < -4096) a = -4096;
   return a;
 }
 
@@ -788,6 +848,271 @@ __global__ void compute_quant_err_B_kernel(const double *__restrict__ B,
   err_b_out[col] = sqrt(sum_e2) * up;
 }
 
+struct CrtAcc { uint64_t w[4]; };
+
+__device__ __forceinline__ void crt_clear(CrtAcc& a) {
+  a.w[0] = a.w[1] = a.w[2] = a.w[3] = 0ULL;
+}
+
+__device__ __forceinline__ void crt_muladd(CrtAcc& acc, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t mag) {
+  uint64_t l0 = a0 * mag, h0 = dev_umul64hi(a0, mag);
+  uint64_t l1 = a1 * mag, h1 = dev_umul64hi(a1, mag);
+  uint64_t l2 = a2 * mag, h2 = dev_umul64hi(a2, mag);
+  uint64_t s, c, c1, s2;
+  s = acc.w[0] + l0;
+  c = (s < acc.w[0]) ? 1ULL : 0ULL;
+  acc.w[0] = s;
+  s = acc.w[1] + h0;
+  c1 = (s < acc.w[1]) ? 1ULL : 0ULL;
+  s2 = s + l1;
+  if (s2 < s) c1 += 1ULL;
+  s = s2 + c;
+  if (s < s2) c1 += 1ULL;
+  acc.w[1] = s;
+  c = c1;
+  s = acc.w[2] + h1;
+  c1 = (s < acc.w[2]) ? 1ULL : 0ULL;
+  s2 = s + l2;
+  if (s2 < s) c1 += 1ULL;
+  s = s2 + c;
+  if (s < s2) c1 += 1ULL;
+  acc.w[2] = s;
+  c = c1;
+  s = acc.w[3] + h2;
+  c1 = (s < acc.w[3]) ? 1ULL : 0ULL;
+  s2 = s + c;
+  if (s2 < s) c1 += 1ULL;
+  acc.w[3] = s2;
+}
+
+__device__ __forceinline__ void crt_neg(CrtAcc& a) {
+  uint64_t c = 1ULL;
+  for (int i = 0; i < 4; ++i) {
+    uint64_t s = (~a.w[i]) + c;
+    c = (c && s == 0ULL) ? 1ULL : 0ULL;
+    a.w[i] = s;
+  }
+}
+
+__device__ __forceinline__ void crt_sub(CrtAcc& acc, const CrtAcc& p) {
+  uint64_t br = 0ULL;
+  for (int i = 0; i < 4; ++i) {
+    uint64_t ai = acc.w[i], pi = p.w[i];
+    uint64_t s1 = ai - pi;
+    uint64_t b1 = (ai < pi) ? 1ULL : 0ULL;
+    uint64_t s2 = s1 - br;
+    uint64_t b2 = (s1 < br) ? 1ULL : 0ULL;
+    acc.w[i] = s2;
+    br = b1 | b2;
+  }
+}
+
+__device__ __forceinline__ void crt_pshift(uint64_t o[4], uint64_t P0, uint64_t P1, uint64_t P2, int k) {
+  o[0] = o[1] = o[2] = o[3] = 0ULL;
+  if (k == 0) { o[0] = P0; o[1] = P1; o[2] = P2; return; }
+  o[0] = P0 << k;
+  o[1] = (P1 << k) | (P0 >> (64 - k));
+  o[2] = (P2 << k) | (P1 >> (64 - k));
+  o[3] = P2 >> (64 - k);
+}
+
+__device__ __forceinline__ int crt_cmp(const CrtAcc& a, const uint64_t b[4]) {
+  for (int i = 3; i >= 0; --i) {
+    if (a.w[i] != b[i]) return (a.w[i] > b[i]) ? 1 : -1;
+  }
+  return 0;
+}
+
+__device__ __forceinline__ int crt_bit_at(const uint64_t mag[4], int b) {
+  if (b < 0 || b >= 256) return 0;
+  return static_cast<int>((mag[b >> 6] >> (b & 63)) & 1ULL);
+}
+
+__device__ __forceinline__ int crt_any_below(const uint64_t mag[4], int b) {
+  if (b <= 0) return 0;
+  int limb = b >> 6, k = b & 63;
+  for (int i = 0; i < limb && i < 4; ++i) if (mag[i]) return 1;
+  if (limb < 4 && k) {
+    uint64_t mask = (k == 64) ? ~0ULL : ((1ULL << k) - 1ULL);
+    if (mag[limb] & mask) return 1;
+  }
+  return 0;
+}
+
+// Sum c_r * W_r and fold into (-P/2, P/2]. P is even, so P/2 stays non-negative.
+__device__ __forceinline__ void crt_reduce(const int32_t* c, int s, CrtAcc& mag, int& neg) {
+  CrtAcc acc;
+  crt_clear(acc);
+  for (int r = 0; r < s; ++r) {
+    int32_t cr = c[r];
+    uint64_t m = (cr < 0) ? static_cast<uint64_t>(-static_cast<int64_t>(cr))
+                          : static_cast<uint64_t>(cr);
+    if (cr >= 0) {
+      crt_muladd(acc, g_q112_const.W0[r], g_q112_const.W1[r], g_q112_const.W2[r], m);
+    } else {
+      CrtAcc prod;
+      crt_clear(prod);
+      crt_muladd(prod, g_q112_const.W0[r], g_q112_const.W1[r], g_q112_const.W2[r], m);
+      crt_sub(acc, prod);
+    }
+  }
+  int sign_bit = static_cast<int>(acc.w[3] >> 63);
+  if (sign_bit) crt_neg(acc);
+  uint64_t P0 = g_q112_const.P0, P1 = g_q112_const.P1, P2 = g_q112_const.P2;
+  for (int k = 12; k >= 0; --k) {
+    uint64_t sh[4];
+    crt_pshift(sh, P0, P1, P2, k);
+    if (crt_cmp(acc, sh) >= 0) {
+      CrtAcc ps;
+      ps.w[0] = sh[0]; ps.w[1] = sh[1]; ps.w[2] = sh[2]; ps.w[3] = sh[3];
+      crt_sub(acc, ps);
+    }
+  }
+  int nonzero = (acc.w[0] | acc.w[1] | acc.w[2] | acc.w[3]) != 0ULL;
+  if (sign_bit && nonzero) {
+    CrtAcc Pv;
+    Pv.w[0] = P0; Pv.w[1] = P1; Pv.w[2] = P2; Pv.w[3] = 0ULL;
+    crt_sub(Pv, acc);
+    acc = Pv;
+  }
+  uint64_t half[4];
+  half[0] = (P0 >> 1) | (P1 << 63);
+  half[1] = (P1 >> 1) | (P2 << 63);
+  half[2] = P2 >> 1;
+  half[3] = 0ULL;
+  neg = 0;
+  if (crt_cmp(acc, half) > 0) {
+    CrtAcc Pv;
+    Pv.w[0] = P0; Pv.w[1] = P1; Pv.w[2] = P2; Pv.w[3] = 0ULL;
+    crt_sub(Pv, acc);
+    acc = Pv;
+    neg = 1;
+  }
+  mag = acc;
+}
+
+__device__ __forceinline__ double crt_pack(int neg, int exp, uint64_t frac) {
+  uint64_t bits;
+  if (exp > 1023) bits = (neg ? (1ULL << 63) : 0ULL) | (0x7FFULL << 52);
+  else if (exp < -1022) bits = (neg ? (1ULL << 63) : 0ULL) | (frac & 0x000FFFFFFFFFFFFFULL);
+  else bits = (neg ? (1ULL << 63) : 0ULL) | (static_cast<uint64_t>(exp + 1023) << 52) | (frac & 0x000FFFFFFFFFFFFFULL);
+  return __longlong_as_double(static_cast<long long>(bits));
+}
+
+__device__ __forceinline__ double crt_overflow(int neg, int mode) {
+  int to_inf = (mode == 0) || (mode == 1 && neg) || (mode == 2 && !neg);
+  if (to_inf) return crt_pack(neg, 1024, 0ULL);
+  return crt_pack(neg, 1023, 0x000FFFFFFFFFFFFFULL);
+}
+
+// Round mag * 2^shift. mode: 0 RN, 1 RD, 2 RU, 3 RZ.
+// Returns 0 and writes sig/exp_out/normal for the rounded magnitude in units of 2^shift.
+// Returns 1 for exact 0, 2 when the result is an overflow (Inf or max finite).
+__device__ __forceinline__ int crt_round_mag(const CrtAcc& mag_in, int shift, int neg, int mode,
+                                             double& hi, uint64_t& sig, int& exp_out, int& normal) {
+  uint64_t mag[4] = {mag_in.w[0], mag_in.w[1], mag_in.w[2], mag_in.w[3]};
+  hi = 0.0;
+  sig = 0ULL;
+  exp_out = 0;
+  normal = 0;
+  int msb = -1;
+  for (int i = 3; i >= 0; --i) {
+    if (mag[i]) { msb = i * 64 + (63 - __clzll(mag[i])); break; }
+  }
+  if (msb < 0) { hi = 0.0; return 1; }
+  int e = msb + shift;
+  if (e > 1023) { hi = crt_overflow(neg, mode); return 2; }
+  normal = (e >= -1022) ? 1 : 0;
+  int rsh = normal ? (msb - 52) : (-1074 - shift);
+  int gt = 0, eq = 0, nz = 0;
+  if (rsh <= 0) {
+    int lsh = -rsh;
+    sig = mag[0] << lsh;
+    if (lsh && mag[1]) sig |= mag[1] << lsh;
+    gt = eq = nz = 0;
+  } else {
+    int halfb = crt_bit_at(mag, rsh - 1);
+    int sticky = crt_any_below(mag, rsh - 1);
+    nz = halfb || sticky;
+    gt = halfb && sticky;
+    eq = halfb && !sticky;
+    int limb = rsh >> 6;
+    int b = rsh & 63;
+    uint64_t lo64 = (limb < 4) ? mag[limb] : 0ULL;
+    uint64_t hi64 = (limb + 1 < 4) ? mag[limb + 1] : 0ULL;
+    sig = (b == 0) ? lo64 : ((lo64 >> b) | (hi64 << (64 - b)));
+  }
+  int bump = 0;
+  if (mode == 0) bump = gt || (eq && (sig & 1ULL));
+  else if (mode == 1) bump = neg && nz;
+  else if (mode == 2) bump = (!neg) && nz;
+  else bump = 0;
+  if (bump) sig += 1ULL;
+  exp_out = e;
+  if (normal) {
+    if (sig >= (1ULL << 53)) { sig >>= 1; exp_out += 1; }
+    if (exp_out > 1023) { hi = crt_overflow(neg, mode); return 2; }
+    hi = crt_pack(neg, exp_out, sig & 0x000FFFFFFFFFFFFFULL);
+  } else {
+    if (sig >= (1ULL << 52)) {
+      hi = crt_pack(neg, -1022, 0ULL);
+      sig = 1ULL << 52;
+      exp_out = -1022;
+      normal = 1;
+    } else {
+      hi = crt_pack(neg, -1023, sig);
+      exp_out = -1074;
+    }
+  }
+  return 0;
+}
+
+__device__ __forceinline__ double crt_to_f64(const CrtAcc& mag, int shift, int neg, int mode) {
+  double hi;
+  uint64_t sig;
+  int exp_out, normal;
+  crt_round_mag(mag, shift, neg, mode, hi, sig, exp_out, normal);
+  return hi;
+}
+
+__device__ __forceinline__ void crt_to_dd(const CrtAcc& mag_in, int shift, int neg, double& hi, double& lo) {
+  uint64_t sig;
+  int exp_out, normal;
+  int st = crt_round_mag(mag_in, shift, neg, 0, hi, sig, exp_out, normal);
+  if (st != 0) { lo = 0.0; return; }
+  int shH = normal ? (exp_out - 52 - shift) : (-1074 - shift);
+  CrtAcc H;
+  crt_clear(H);
+  if (shH >= 0) {
+    int limb = shH >> 6;
+    int b = shH & 63;
+    if (limb < 4) {
+      H.w[limb] = (b == 0) ? sig : (sig << b);
+      if (b && limb + 1 < 4) H.w[limb + 1] = sig >> (64 - b);
+    }
+  } else {
+    int r = -shH;
+    H.w[0] = sig >> r;
+  }
+  uint64_t mv[4] = {mag_in.w[0], mag_in.w[1], mag_in.w[2], mag_in.w[3]};
+  int h_gt = crt_cmp(H, mv) > 0;
+  CrtAcc diff;
+  if (h_gt) {
+    diff = H;
+    CrtAcc mm;
+    mm.w[0] = mv[0]; mm.w[1] = mv[1]; mm.w[2] = mv[2]; mm.w[3] = mv[3];
+    crt_sub(diff, mm);
+  } else {
+    diff.w[0] = mv[0]; diff.w[1] = mv[1]; diff.w[2] = mv[2]; diff.w[3] = mv[3];
+    crt_sub(diff, H);
+  }
+  int diff_neg = neg ? !h_gt : h_gt;
+  if ((diff.w[0] | diff.w[1] | diff.w[2] | diff.w[3]) == 0ULL) diff_neg = 0;
+  uint64_t dsig;
+  int de, dn;
+  crt_round_mag(diff, shift, diff_neg, 0, lo, dsig, de, dn);
+}
+
 template <int S_FIXED>
 __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
                                             const int *__restrict__ alpha,
@@ -829,114 +1154,27 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
     return;
   }
 
-  int64_t acc_hi = 0;   // Q16.48 signed high limb (bit 48 = 1.0 = 2^112)
-  uint64_t acc_lo = 0;  // low 64 fractional bits
-
-  // Modulus 0 (m=256): bit-mask only!
+  int32_t cres[kMaxModuli];
   {
     int32_t c0 = C_mod[idx] & 255;
     if (c0 >= 128) c0 -= 256;
-    int32_t mag = (c0 < 0) ? -c0 : c0;
-    uint64_t o_lo = g_q112_const.omega_lo[0];
-    uint64_t o_hi = g_q112_const.omega_hi[0];
-    uint64_t u_lo = o_lo * static_cast<uint64_t>(mag);
-    uint64_t u_hi = o_hi * static_cast<uint64_t>(mag) + dev_umul64hi(o_lo, static_cast<uint64_t>(mag));
-    if (c0 >= 0) {
-      acc_lo = u_lo;
-      acc_hi = static_cast<int64_t>(u_hi);
-    } else {
-      acc_lo = ~u_lo + 1ULL;
-      acc_hi = -static_cast<int64_t>(u_hi) - (u_lo != 0ULL ? 1LL : 0LL);
-    }
+    cres[0] = c0;
   }
-
-  // Remaining moduli: 100% full-rate INT32/INT64 ALU, ZERO FP64, ZERO %, constant-cache broadcast!
   #pragma unroll
   for (int r = 1; r < s; ++r) {
     int32_t c_raw = C_mod[static_cast<size_t>(r) * tot + idx];
-    int32_t c_hat = dev_i32_centered_mod(c_raw, g_q112_const.m[r], g_q112_const.half_m[r], g_q112_const.barrett39[r]);
-    int32_t mag = (c_hat < 0) ? -c_hat : c_hat;
-    uint64_t o_lo = g_q112_const.omega_lo[r];
-    uint64_t o_hi = g_q112_const.omega_hi[r];
-    uint64_t u_lo = o_lo * static_cast<uint64_t>(mag);
-    uint64_t u_hi = o_hi * static_cast<uint64_t>(mag) + dev_umul64hi(o_lo, static_cast<uint64_t>(mag));
-    if (c_hat >= 0) {
-      uint64_t old_lo = acc_lo;
-      acc_lo += u_lo;
-      acc_hi += static_cast<int64_t>(u_hi) + (acc_lo < old_lo ? 1LL : 0LL);
-    } else {
-      uint64_t old_lo = acc_lo;
-      acc_lo -= u_lo;
-      acc_hi -= static_cast<int64_t>(u_hi) + (old_lo < u_lo ? 1LL : 0LL);
-    }
+    cres[r] = dev_i32_centered_mod(c_raw, g_q112_const.m[r], g_q112_const.half_m[r], g_q112_const.barrett39[r]);
   }
+  for (int r = s; r < kMaxModuli; ++r) cres[r] = 0;
 
-  // Exact two's-complement fractional extraction: frac = S - round(S) in [-0.5, 0.5)
-  int64_t frac_hi = (acc_hi << 16) >> 16;
+  CrtAcc mag;
+  int neg = 0;
+  crt_reduce(cres, s, mag, neg);
   int shift = -(a_sh + b_sh);
 
-  // v4 fast RN FP64 path: pure INT64/CLZ 106-bit normalization + 5 FP64 ops + ZERO ldexp()!
-  // Falls through to full Double-Double + ldexp path for extreme scales (1e200 / 1e-315),
-  // Quad/DD output (C_lo != nullptr), interval enclosure, or directed rounding modes.
-  if (C_lo == nullptr && round_mode == RGSM_ROUND_RN) {
-    if (frac_hi == 0 && acc_lo == 0ULL) {
-      C_hi[idx] = 0.0;
-      return;
-    }
-    uint64_t sign_bit = (frac_hi < 0) ? (1ULL << 63) : 0ULL;
-    uint64_t mag_lo = (frac_hi < 0) ? (~acc_lo + 1ULL) : acc_lo;
-    uint64_t mag_hi = (frac_hi < 0)
-                          ? (static_cast<uint64_t>(~frac_hi) + (mag_lo == 0ULL ? 1ULL : 0ULL))
-                          : static_cast<uint64_t>(frac_hi);
-    uint64_t hi64, lo64;
-    int exp_f;
-    if (mag_hi != 0ULL) {
-      int lz = __clzll(mag_hi);
-      hi64 = (mag_hi << lz) | ((lz > 0) ? (mag_lo >> (64 - lz)) : 0ULL);
-      lo64 = (lz > 0) ? (mag_lo << lz) : 0ULL;
-      exp_f = 15 - lz;
-    } else {
-      int lz = __clzll(mag_lo);
-      hi64 = mag_lo << lz;
-      lo64 = 0ULL;
-      exp_f = -49 - lz;
-    }
-    int e_hi = exp_f + shift;
-    if (e_hi >= -900 && e_hi <= 700) {
-      uint64_t mant_hi = (hi64 >> 11) & 0x000FFFFFFFFFFFFFULL;
-      double f_hi = __longlong_as_double(static_cast<long long>(
-          sign_bit | (static_cast<uint64_t>(1023 + e_hi) << 52) | mant_hi));
-      uint64_t rem53 = ((hi64 & 0x7FFULL) << 42) | (lo64 >> 22);
-      double f_lo = 0.0;
-      if (rem53 != 0ULL) {
-        int rlz = __clzll(rem53);
-        int e_lo = e_hi - 42 - rlz;
-        if (e_lo >= -1020) {
-          uint64_t mant_lo = ((rem53 << rlz) >> 11) & 0x000FFFFFFFFFFFFFULL;
-          f_lo = __longlong_as_double(static_cast<long long>(
-              sign_bit | (static_cast<uint64_t>(1023 + e_lo) << 52) | mant_lo));
-        }
-      }
-      double p_hi = d_mul_rn(f_hi, g_q112_const.P_hi);
-      double p_err = d_fma_rn(f_hi, g_q112_const.P_hi, -p_hi);
-      double p_lo = d_fma_rn(f_hi, g_q112_const.P_lo, d_fma_rn(f_lo, g_q112_const.P_hi, p_err));
-      C_hi[idx] = d_add_rn(p_hi, p_lo);
-      return;
-    }
-  }
-
-  // Convert exact 112-bit signed fraction (frac_hi, acc_lo) -> 106-bit Double-Double
-  double t0 = static_cast<double>(frac_hi) * 0x1p-48;
-  double t1 = static_cast<double>(acc_lo >> 32) * 0x1p-80;
-  double t2 = static_cast<double>(acc_lo & 0xFFFFFFFFULL) * 0x1p-112;
-  DD f = dd_add(two_sum(t0, t1), {t2, 0.0});
-  DD prod = dd_mul(f, {g_q112_const.P_hi, g_q112_const.P_lo});
-
-  double out_hi = ldexp(prod.hi, shift);
-  double out_lo = ldexp(prod.lo, shift);
-
   if (round_mode == RGSM_ROUND_INTERVAL && C_lo != nullptr) {
-    // Verified enclosure [C_down, C_up] containing the EXACT real dot product (AB)_ij!
+    double out_hi = 0.0, out_lo = 0.0;
+    crt_to_dd(mag, shift, neg, out_hi, out_lo);
     double rad_scaled = static_cast<double>(s) * 0x1p-104 * g_q112_const.P_hi;
     if (norm_a && err_a && norm_b && err_b) {
       double qa = err_a[row] * norm_b[col] + norm_a[row] * err_b[col] + err_a[row] * err_b[col];
@@ -948,17 +1186,19 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
     C_hi[idx] = dev_nextafter_down(lo_val);
     C_lo[idx] = dev_nextafter_up(hi_val);
   } else if (C_lo != nullptr) {
+    double out_hi = 0.0, out_lo = 0.0;
+    crt_to_dd(mag, shift, neg, out_hi, out_lo);
     DD norm = fast_two_sum(out_hi, out_lo);
     C_hi[idx] = norm.hi;
     C_lo[idx] = norm.lo;
   } else if (round_mode == RGSM_ROUND_RD) {
-    C_hi[idx] = d_add_rd(out_hi, out_lo);
+    C_hi[idx] = crt_to_f64(mag, shift, neg, RGSM_ROUND_RD);
   } else if (round_mode == RGSM_ROUND_RU) {
-    C_hi[idx] = d_add_ru(out_hi, out_lo);
+    C_hi[idx] = crt_to_f64(mag, shift, neg, RGSM_ROUND_RU);
   } else if (round_mode == RGSM_ROUND_RZ) {
-    C_hi[idx] = d_add_rz(out_hi, out_lo);
+    C_hi[idx] = crt_to_f64(mag, shift, neg, RGSM_ROUND_RZ);
   } else {
-    C_hi[idx] = d_add_rn(out_hi, out_lo);
+    C_hi[idx] = crt_to_f64(mag, shift, neg, RGSM_ROUND_RN);
   }
 }
 
@@ -1036,6 +1276,11 @@ static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const doub
                                int *d_dr_A = nullptr, int *d_dr_B = nullptr,
                                double *d_na = nullptr, double *d_ea = nullptr,
                                double *d_nb = nullptr, double *d_eb = nullptr) {
+  if (K > 131071 || s < 1 || s > kMaxModuli) {
+    fprintf(stderr, "ozaki2_v2: K=%d s=%d outside certified range (K<=131071, 1<=s<=%d)\n",
+            K, s, kMaxModuli);
+    exit(1);
+  }
   Q112OzakiTables T = build_q112_tables(s);
   upload_q112_const(T);
   int th = 256;
@@ -1243,6 +1488,13 @@ static double repro_finalize(const HostReproAcc &in) {
   if (top < 0) return 0.0;
   int msb = top * 32 + (31 - __builtin_clz(mag[top]));
   int uexp = msb - 1074;
+  if (uexp > 1023) return neg ? -INFINITY : INFINITY;
+  if (msb < 52) {
+    uint64_t sig = 0;
+    for (int i = 0; i <= top && i < 3; ++i) sig |= static_cast<uint64_t>(mag[i]) << (i * 32);
+    uint64_t bits = (neg ? (1ULL << 63) : 0ULL) | (sig & 0x000FFFFFFFFFFFFFULL);
+    double out; std::memcpy(&out, &bits, 8); return out;
+  }
   int sh = msb - 52;
   auto gb = [&](int pos) -> uint64_t {
     if (pos < 0 || pos >= REPRO_LIMBS * 32) return 0ULL;
@@ -1256,6 +1508,7 @@ static double repro_finalize(const HostReproAcc &in) {
     ++sig;
     if (sig == (1ULL << 53)) { sig >>= 1; ++uexp; }
   }
+  if (uexp > 1023) return neg ? -INFINITY : INFINITY;
   uint64_t bits = (neg ? (1ULL << 63) : 0ULL) | (static_cast<uint64_t>(uexp + 1023) << 52) | (sig & 0x000FFFFFFFFFFFFFULL);
   double out; std::memcpy(&out, &bits, 8); return out;
 }

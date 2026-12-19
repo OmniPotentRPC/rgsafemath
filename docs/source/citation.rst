@@ -18,8 +18,9 @@ Algorithmic foundations
    `doi:10.1137/030601818 <https://doi.org/10.1137/030601818>`_.
    Error-free transformations (``Sum2``, ``Dot2``, ``SumK``, ``DotK``).
 
-2. K. Ozaki, Y. Uchino, and T. Imamura, *Numerical Algorithms*, 2025.
-   `doi:10.1007/s11075-025-02096-2 <https://doi.org/10.1007/s11075-025-02096-2>`_.
+2. K. Ozaki, Y. Uchino, and T. Imamura,
+   *The International Journal of High Performance Computing Applications*, 2026.
+   `doi:10.1177/10943420261467787 <https://doi.org/10.1177/10943420261467787>`_.
    Ozaki Scheme II CRT matrix multiplication (``ozaki2_gemm``, ``ozaki2_dot``).
 
 3. J. Demmel and H. D. Nguyen, *IEEE Trans. Comput.* 64(7), 2060--2070, 2015.

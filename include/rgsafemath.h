@@ -11,12 +11,14 @@
 extern "C" {
 #endif
 
-/* Status codes */
+/* General status codes (returned by all routines except rgsafemath_ordered_*,
+ * which use the separate RGSAFEMATH_ORDERED_* vocabulary below). */
 #define RGSAFEMATH_OK              0
 #define RGSAFEMATH_ERR_INVALID_ARG 1
 #define RGSAFEMATH_ERR_SHAPE       2
 #define RGSAFEMATH_ERR_RANGE       3
 #define RGSAFEMATH_ERR_PIVOT       4
+#define RGSAFEMATH_ERR_NOT_CONVERGED 5
 
 typedef struct rgsafemath_version {
     uint32_t major;
@@ -290,6 +292,46 @@ int32_t rgsafemath_robust_complex_div(
 int32_t rgsafemath_safe_givens(
     double f, double g, double *out_c, double *out_s, double *out_r);
 size_t rgsafemath_mgs2_reorthogonalize(double *q, size_t m, size_t k);
+
+/* Certified symmetric GEV refinement and equilibrated SPD iterative refinement.
+ * A and B are full symmetric n x n (row-major storage; a symmetric matrix has
+ * identical bytes in column-major order). Non-output buffers must not alias
+ * output buffers; zero-length buffers may be NULL. Nullable bound/stat pointers
+ * may be NULL.
+ *
+ * Row-major X and r_out: row i is at x[i * m]. */
+int32_t rgsafemath_sym_gev_exact_residual(
+    const double *a, const double *b, const double *x, const double *lambda,
+    size_t n, size_t m, double *r_out);
+/* Column-major (_cm) X, B_rhs, and r_out: column k is at x[k * n]. */
+int32_t rgsafemath_sym_gev_exact_residual_cm(
+    const double *a, const double *b, const double *x, const double *lambda,
+    size_t n, size_t m, double *r_out);
+int32_t rgsafemath_sym_gev_exact_rayleigh(
+    const double *a, const double *b, const double *x, size_t n,
+    double *lambda_out, double *xax_out, double *xbx_out);
+int32_t rgsafemath_sym_gev_b_orthonormalize_cm(
+    const double *b, double *x, size_t n, size_t m, double *orth_err_out);
+int32_t rgsafemath_sym_gev_subset_refine_cm(
+    const double *a, const double *b, double *x, double *lambda,
+    size_t n, size_t m, size_t max_iters, double tol,
+    double *out_weyl_bounds, double *out_kato_bounds,
+    double *out_max_rel_res, size_t *out_iters);
+/* B = blkdiag(S11, S11), n = 2 * nb. l11_cm is column-major L of D_s S11 D_s. */
+int32_t rgsafemath_sym_gev_subset_refine_block2_cm(
+    const double *a, const double *s11, const double *l11_cm, const double *d_scale,
+    double *x, double *lambda, size_t nb, size_t m, size_t max_iters, double tol,
+    double *out_weyl_bounds, double *out_kato_bounds,
+    double *out_max_rel_res, size_t *out_iters);
+int32_t rgsafemath_ogita_aishima_sygev_refine_cm(
+    const double *a, const double *b, double *x, double *lambda,
+    size_t n, size_t max_iters, double tol,
+    double *out_weyl_bounds, double *out_kato_bounds,
+    double *out_max_rel_res, size_t *out_iters);
+int32_t rgsafemath_spd_solve_refine_cm(
+    const double *a, const double *b, double *x,
+    size_t n, size_t nrhs, size_t max_iters, double tol,
+    double *out_max_bwd_err, size_t *out_iters);
 
 /* Hardware topology (libhwloc / sysfs / CPUID) and online Bayesian exact-GEMM dispatcher */
 typedef struct {

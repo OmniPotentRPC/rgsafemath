@@ -200,6 +200,9 @@ impl BayesianDispatcher {
         crt_eligible: bool,
         low_byte_eligible: bool,
     ) -> ExactGemmArm {
+        if phi.iter().any(|v| !v.is_finite()) {
+            return ExactGemmArm::BoundedLimb;
+        }
         let eligible = [true, true, crt_eligible, low_byte_eligible];
         let mut mean = [0.0; N_ARMS];
         let mut best_mean = f64::INFINITY;
@@ -218,6 +221,9 @@ impl BayesianDispatcher {
         let mut any = false;
         for (i, arm) in ExactGemmArm::ALL.iter().copied().enumerate() {
             if !eligible[i] {
+                continue;
+            }
+            if !mean[i].is_finite() {
                 continue;
             }
             if guard && mean[i] > best_mean + DOMINANCE_LN {
@@ -244,9 +250,20 @@ impl BayesianDispatcher {
     }
 
     /// Rank-1 posterior update for one observed arm.
+    ///
+    /// A zero duration or a non-finite feature or reward is ignored. `ArmPosterior`
+    /// is `Copy`, so a step that leaves a non-finite entry or a negative diagonal
+    /// is rolled back.
     pub fn observe(&mut self, arm: ExactGemmArm, phi: [f64; DIM], elapsed_ns: u128) {
-        let y = ln_f64(elapsed_ns.max(1) as f64);
+        if elapsed_ns == 0 || phi.iter().any(|v| !v.is_finite()) {
+            return;
+        }
+        let y = ln_f64(elapsed_ns as f64);
+        if !y.is_finite() {
+            return;
+        }
         let slot = &mut self.arms[arm.index()];
+        let saved = *slot;
         let mut sphi = [0.0; DIM];
         for (out, &row) in sphi.iter_mut().zip(&slot.sigma) {
             *out = dot(row, phi);
@@ -267,13 +284,30 @@ impl BayesianDispatcher {
         slot.obs_count = slot.obs_count.saturating_add(1);
         let ns = u64::try_from(elapsed_ns).unwrap_or(u64::MAX);
         slot.total_ns = slot.total_ns.saturating_add(ns);
+        // `d < 0.0` is false for NaN. Non-finite entries, including NaN
+        // diagonals, are rejected by the scans above. `-0.0 < 0.0` is false.
+        let nonfinite = slot.mu.iter().any(|v| !v.is_finite())
+            || slot
+                .sigma
+                .iter()
+                .any(|row| row.iter().any(|v| !v.is_finite()));
+        let neg_diag = (0..DIM).any(|i| slot.sigma[i][i] < 0.0);
+        if nonfinite || neg_diag {
+            *slot = saved;
+        }
     }
 
     fn score(&self, index: usize, phi: [f64; DIM], mean: f64) -> f64 {
         match self.policy {
             DispatchPolicy::AnalyticalOnly => mean,
             DispatchPolicy::BayesianLcb { beta } => {
-                let std = sqrt_f64(self.variance(index, phi).max(0.0));
+                let var = self.variance(index, phi);
+                // `!(var >= 0.0)` is true for NaN and for negatives, and false
+                // for `-0.0` and for `+inf`.
+                if !mean.is_finite() || var.is_nan() || var < 0.0 {
+                    return f64::INFINITY;
+                }
+                let std = sqrt_f64(var);
                 mean - beta.max(0.0) * std
             }
             DispatchPolicy::Thompson { seed } => {
@@ -298,8 +332,8 @@ impl BayesianDispatcher {
         let mut theta = [0.0; DIM];
         for i in 0..DIM {
             let mut acc = mu[i];
-            for j in 0..=i {
-                acc += lower[i][j] * z[j];
+            for (l_ij, &z_j) in lower[i][..=i].iter().zip(&z[..=i]) {
+                acc += l_ij * z_j;
             }
             theta[i] = acc;
         }
@@ -372,7 +406,9 @@ fn cholesky(sigma: &[[f64; DIM]; DIM]) -> [[f64; DIM]; DIM] {
                 sum -= lik * ljk;
             }
             if i == j {
-                lower[i][j] = sqrt_f64(sum.max(1e-18));
+                if sum > 0.0 {
+                    lower[i][j] = sqrt_f64(sum);
+                }
             } else if lower[j][j] > 0.0 {
                 lower[i][j] = sum / lower[j][j];
             }

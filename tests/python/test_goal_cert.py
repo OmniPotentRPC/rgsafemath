@@ -161,3 +161,21 @@ def test_goal_cert_rejects_nonpositive_noise_floor() -> None:
     B = np.ones((3, 2))
     with pytest.raises(ValueError, match="noise floor"):
         rgsafemath.goal_cert_gp_posterior(K, B, B, np.array([1e-3, 0.0, 1e-3]), np.array([1.0]))
+
+
+def test_goal_cert_rejects_nan_as_nonfinite_or_noise_floor() -> None:
+    """NaN noise is InvalidNoiseFloor. NaN data is NonFinite."""
+    K = np.eye(3)
+    B = np.ones((3, 2))
+    noise = np.array([1e-3, 1e-3, 1e-3])
+    k_star = np.array([1.0])
+    with pytest.raises(ValueError, match="noise floor"):
+        rgsafemath.goal_cert_gp_posterior(
+            K, B, B, np.array([np.nan, 1e-3, 1e-3]), k_star
+        )
+    with pytest.raises(ValueError, match="requires finite"):
+        rgsafemath.goal_cert_gp_posterior(K, B, B, noise, np.array([np.nan]))
+    k_nan = K.copy()
+    k_nan[0, 0] = np.nan
+    with pytest.raises(ValueError, match="requires finite"):
+        rgsafemath.goal_cert_gp_posterior(k_nan, B, B, noise, k_star)

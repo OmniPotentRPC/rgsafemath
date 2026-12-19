@@ -1,20 +1,19 @@
 """Type stubs for the rgsafemath Python API."""
 
-from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict, TypeAlias
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-ExactBackend = Literal[
+ExactBackend: TypeAlias = Literal[
     "auto",
     "bounded_limbs",
     "sparse_panel",
     "output_lattice_crt",
     "output_lattice_sparse_low_byte",
 ]
-CenterModeName = Literal["zero", "fp32", "fp64", "mean", "mean_fp32", "mean_fp64"]
+CenterModeName: TypeAlias = Literal["zero", "fp32", "fp64", "mean", "mean_fp32", "mean_fp64"]
 
 __version__: str
 
@@ -177,6 +176,58 @@ def comp_clenshaw(coeffs: ArrayLike, x: float) -> tuple[float, float]: ...
 def robust_complex_div(ar: float, ai: float, br: float, bi: float) -> tuple[float, float]: ...
 def safe_givens(f: float, g: float) -> tuple[float, float, float]: ...
 def mgs2_reorthogonalize(q: ArrayLike) -> tuple[NDArray[np.float64], int]: ...
+def sym_gev_exact_residual(
+    a: ArrayLike, b: ArrayLike, x: ArrayLike, lam: ArrayLike
+) -> NDArray[np.float64]: ...
+def sym_gev_exact_rayleigh(
+    a: ArrayLike, b: ArrayLike, x: ArrayLike
+) -> tuple[float, float, float]: ...
+def sym_gev_b_orthonormalize(
+    b: ArrayLike, x: ArrayLike
+) -> tuple[NDArray[np.float64], float]: ...
+class GevRefineReport(TypedDict):
+    x: NDArray[np.float64]
+    lam: NDArray[np.float64]
+    iters_used: int
+    max_rel_residual: float
+    max_b_orth_err: float
+    weyl_eig_bounds: NDArray[np.float64]
+    kato_temple_bounds: NDArray[np.float64]
+    converged: bool
+
+
+def sym_gev_subset_refine(
+    a: ArrayLike,
+    b: ArrayLike,
+    x: ArrayLike,
+    lam: ArrayLike,
+    max_iters: int = 4,
+    tol: float = 1e-13,
+) -> GevRefineReport: ...
+def sym_gev_subset_refine_block2(
+    a: ArrayLike,
+    s11: ArrayLike,
+    l11: ArrayLike,
+    d_scale: ArrayLike,
+    x: ArrayLike,
+    lam: ArrayLike,
+    max_iters: int = 4,
+    tol: float = 1e-13,
+) -> GevRefineReport: ...
+def ogita_aishima_sygev_refine(
+    a: ArrayLike,
+    b: ArrayLike,
+    x: ArrayLike,
+    lam: ArrayLike,
+    max_iters: int = 8,
+    tol: float = 1e-13,
+) -> GevRefineReport: ...
+def spd_solve_refine(
+    a: ArrayLike,
+    b: ArrayLike,
+    max_iters: int = 4,
+    tol: float = 1e-14,
+) -> tuple[NDArray[np.float64], int, float]: ...
 
 __all__ = [
     "OrderedF64",
@@ -197,13 +248,13 @@ __all__ = [
     "cospi_certified",
     "cospi_certified_slice",
     "csr_dot2_residual",
+    "dispatcher_reset",
+    "dispatcher_set_policy",
+    "dispatcher_stats",
     "dlpack_dot2",
     "dlpack_repro_dot",
     "dlpack_repro_sum",
     "dlpack_sum2",
-    "dispatcher_reset",
-    "dispatcher_set_policy",
-    "dispatcher_stats",
     "dot2",
     "dot2_dekker",
     "dot_bf16",
@@ -247,6 +298,7 @@ __all__ = [
     "log_sinh_positive",
     "log_sum_exp_certified",
     "mgs2_reorthogonalize",
+    "ogita_aishima_sygev_refine",
     "one_minus_sum",
     "ozaki2_dot",
     "ozaki2_gemm",
@@ -267,11 +319,17 @@ __all__ = [
     "sinpi_certified",
     "sinpi_certified_slice",
     "solve_quadratic_real",
+    "spd_solve_refine",
     "subspace_angles_rad",
     "sum2",
     "sum_bf16",
     "sum_f16",
     "sum_k",
+    "sym_gev_b_orthonormalize",
+    "sym_gev_exact_rayleigh",
+    "sym_gev_exact_residual",
+    "sym_gev_subset_refine",
+    "sym_gev_subset_refine_block2",
     "unit_roundoff",
     "verify_no_fp_contraction",
     "welford_stats",

@@ -19,6 +19,7 @@ pub mod centered_crt;
 pub mod cert;
 pub mod dispatch;
 pub mod eft;
+pub mod eig_cert;
 pub mod elem;
 pub mod exact;
 pub mod goal_cert;
@@ -55,6 +56,13 @@ pub use eft::{
     Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro,
     fast_two_sum, gemm_dot2, gemv_dot2, sum_k, sum_plain, sum2, sum2_seq, two_prod, two_prod_fma,
     two_sum, unit_roundoff, verify_no_fp_contraction,
+};
+pub use eig_cert::{
+    ExactGevError, GevRefineReport, ogita_aishima_sygev_refine,
+    ogita_aishima_sygev_refine_colmajor, spd_solve_refine, spd_solve_refine_colmajor,
+    sym_gev_b_orthonormalize_colmajor, sym_gev_exact_rayleigh, sym_gev_exact_residual,
+    sym_gev_exact_residual_colmajor, sym_gev_subset_refine, sym_gev_subset_refine_block2_colmajor,
+    sym_gev_subset_refine_colmajor,
 };
 pub use elem::{
     ATAN_POLY_REL_BOUND, ELEM_CERTIFIED_MAX_ULP, EXP_POLY_REL_BOUND, EXPM1_POLY_REL_BOUND,
@@ -105,24 +113,42 @@ pub use tuned_profiles::{
 pub mod ndarray_ext {
     //! Optional `ndarray` convenience wrappers over [`crate::eft`] and [`crate::ozaki`].
 
+    use alloc::borrow::Cow;
+    use alloc::vec::Vec;
+
     use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
     use crate::eft::{gemm_dot2, gemv_dot2};
     use crate::ozaki::{OzakiMode, ozaki2_gemm};
 
+    fn contiguous_1d<'a>(v: &'a ArrayView1<'_, f64>) -> Cow<'a, [f64]> {
+        match v.as_slice() {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(v.iter().copied().collect()),
+        }
+    }
+
+    fn contiguous_2d<'a>(a: &'a ArrayView2<'_, f64>) -> Cow<'a, [f64]> {
+        match a.as_slice() {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(a.iter().copied().collect()),
+        }
+    }
+
+    fn vec_to_array2(m: usize, n: usize, v: Vec<f64>) -> Array2<f64> {
+        let Ok(arr) = Array2::from_shape_vec((m, n), v) else {
+            unreachable!("output length is m * n");
+        };
+        arr
+    }
+
     /// Compensated `y = A * x` via SIMD `Dot2`.
     pub fn gemv_dot2_nd(a: ArrayView2<f64>, x: ArrayView1<f64>) -> Array1<f64> {
         let (m, k) = a.dim();
-        let a_std = a.as_standard_layout();
-        let x_std = x.as_standard_layout();
-        let mut out = vec![0.0; m];
-        gemv_dot2(
-            a_std.as_slice().expect("standard layout"),
-            m,
-            k,
-            x_std.as_slice().expect("standard layout"),
-            &mut out,
-        );
+        let a_buf = contiguous_2d(&a);
+        let x_buf = contiguous_1d(&x);
+        let mut out = alloc::vec![0.0; m];
+        gemv_dot2(&a_buf, m, k, &x_buf, &mut out);
         Array1::from_vec(out)
     }
 
@@ -131,18 +157,11 @@ pub mod ndarray_ext {
         let (m, k) = a.dim();
         let (bk, n) = b.dim();
         assert_eq!(k, bk, "gemm_dot2_nd: inner dimensions differ");
-        let a_std = a.as_standard_layout();
-        let b_std = b.as_standard_layout();
-        let mut out = vec![0.0; m * n];
-        gemm_dot2(
-            a_std.as_slice().expect("standard layout"),
-            b_std.as_slice().expect("standard layout"),
-            m,
-            k,
-            n,
-            &mut out,
-        );
-        Array2::from_shape_vec((m, n), out).expect("shape matches")
+        let a_buf = contiguous_2d(&a);
+        let b_buf = contiguous_2d(&b);
+        let mut out = alloc::vec![0.0; m * n];
+        gemm_dot2(&a_buf, &b_buf, m, k, n, &mut out);
+        vec_to_array2(m, n, out)
     }
 
     /// Ozaki Scheme II matrix product on `ndarray::ArrayView2`.
@@ -154,20 +173,11 @@ pub mod ndarray_ext {
         let (m, k) = a.dim();
         let (bk, n) = b.dim();
         assert_eq!(k, bk, "ozaki2_gemm_nd: inner dimensions differ");
-        let a_std = a.as_standard_layout();
-        let b_std = b.as_standard_layout();
-        let res = ozaki2_gemm(
-            a_std.as_slice().expect("standard layout"),
-            b_std.as_slice().expect("standard layout"),
-            m,
-            k,
-            n,
-            mode,
-        );
-        let val = Array2::from_shape_vec((m, n), res.value).expect("shape");
-        let bnd = res
-            .abs_bound
-            .map(|v| Array2::from_shape_vec((m, n), v).expect("shape"));
+        let a_buf = contiguous_2d(&a);
+        let b_buf = contiguous_2d(&b);
+        let res = ozaki2_gemm(&a_buf, &b_buf, m, k, n, mode);
+        let val = vec_to_array2(m, n, res.value);
+        let bnd = res.abs_bound.map(|v| vec_to_array2(m, n, v));
         (val, bnd, res.moduli)
     }
 }

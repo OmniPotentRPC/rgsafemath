@@ -21,8 +21,10 @@ Implements:
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -30,6 +32,47 @@ import mpmath as mp
 import numpy as np
 
 mp.mp.dps = 65  # ~216 bits
+
+
+def _load_fma():
+    if hasattr(math, "fma"):
+        return math.fma
+    lib = ctypes.CDLL("libm.so.6")
+    lib.fma.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double]
+    lib.fma.restype = ctypes.c_double
+    return lib.fma
+
+
+fma = _load_fma()
+
+
+def ulp_f64(exact) -> mp.mpf:
+    ax = abs(mp.mpf(exact))
+    if ax == 0:
+        return mp.ldexp(1, -1074)
+    _mant, exp = mp.frexp(ax)
+    return mp.ldexp(1, max(int(exp) - 53, -1074))
+
+
+def two_sum(a: float, b: float) -> tuple[float, float]:
+    s = a + b
+    v = s - a
+    e = (a - (s - v)) + (b - v)
+    return s, e
+
+
+def two_prod(a: float, b: float) -> tuple[float, float]:
+    p = a * b
+    return p, fma(a, b, -p)
+
+
+def dd_div(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    q1 = a[0] / b[0]
+    p_hi, p_lo = two_prod(q1, b[0])
+    r_hi, r_lo = two_sum(a[0], -p_hi)
+    r = r_hi + (r_lo - p_lo + a[1] - q1 * b[1])
+    q2 = r / b[0]
+    return two_sum(q1, q2)
 
 
 def aaa(Z: np.ndarray, F: np.ndarray, tol: float = 1e-15, mmax: int = 30):
@@ -117,11 +160,14 @@ def mobius_erfcx_aaa_study():
     us = xs / (xs + c)
     approx = aaa_eval(us, z, f, w) / (xs + c)
     rel_errs = []
+    max_ulp = 0.0
     for xv, av in zip(xs, approx):
         exact = erfcx_mp(xv)
         rel_errs.append(float(abs(mp.mpf(av) - exact) / exact))
+        err = float(abs(mp.mpf(av) - exact) / ulp_f64(exact))
+        if err > max_ulp:
+            max_ulp = err
     max_rel = max(rel_errs)
-    max_ulp = max_rel / (2.0**-53)
     print(f"AAA Mobius erfcx (c={c}): degree={len(z)-1}, max_rel={max_rel:.3e}, max_ulp={max_ulp:.3f}")
     return {
         "c": c,
@@ -137,7 +183,7 @@ def mobius_erfcx_aaa_study():
 def mobius_erfcx_rational_chebyshev(c_val: float, m: int, n: int):
     """High-precision mpmath rational minimax (weighted Remez / AAA-Lawson in 200-bit)
     for g(u) = (x + c) * erfcx(x) on u = x / (x + c) in [0, 1],
-    returning P(u)/Q(u) with Q(0)=1 and certified supnorm error!
+    returning P(u)/Q(u) with Q(0)=1 and the sampled grid maximum.
     """
     c = mp.mpf(c_val)
     inv_sqrt_pi = 1 / mp.sqrt(mp.pi)
@@ -286,24 +332,22 @@ def mobius_erfcx_rational_chebyshev(c_val: float, m: int, n: int):
         if er > max_exact_rel:
             max_exact_rel = er
 
-        # IEEE-754 binary64 evaluation using t = (x - c) / (x + c) with compensated t!
-        # Wait: t = (x - c) / (x + c) directly!
         x_f = float(xv)
-        s = x_f + c_val
-        t = (x_f - c_val) / s
-        # Horner for P(t) and Q(t) in f64
+        num = two_sum(x_f, -c_val)
+        den = two_sum(x_f, c_val)
+        t_hi, t_lo = dd_div(num, den)
+        t = t_hi + t_lo
+        s = den[0]
         pv = p_f64[-1]
         for coef in reversed(p_f64[:-1]):
-            pv = math.fma(pv, t, coef)
+            pv = fma(pv, t, coef)
         qv = q_f64[-1]
         for coef in reversed(q_f64[:-1]):
-            qv = math.fma(qv, t, coef)
-        # Add DD correction for p0_lo, p1_lo, q1_lo
-        pv = pv + math.fma(p1_lo, t, p0_lo)
+            qv = fma(qv, t, coef)
+        pv = pv + fma(p1_lo, t, p0_lo)
         qv = qv + q1_lo * t
         val = (pv / qv) / s
-        ulp_step = math.ulp(float(exact))
-        ulp_err = float(abs(mp.mpf(val) - exact) / mp.mpf(ulp_step))
+        ulp_err = float(abs(mp.mpf(val) - exact) / ulp_f64(exact))
         if ulp_err > max_f64_ulp:
             max_f64_ulp = ulp_err
             worst_x = x_f
@@ -330,8 +374,22 @@ def mobius_erfcx_rational_chebyshev(c_val: float, m: int, n: int):
 def main():
     print("=== Running Sollya 8.0 special_minimax.sollya ===")
     sollya_path = Path(__file__).parent / "special_minimax.sollya"
-    res = subprocess.run(["sollya", str(sollya_path)], capture_output=True, text=True, check=True)
-    print(res.stdout)
+    sollya_bin = shutil.which("sollya")
+    if sollya_bin is None or not sollya_path.is_file():
+        sollya_stdout = "sollya or special_minimax.sollya unavailable; minimax file was not run"
+        print(sollya_stdout)
+    else:
+        res = subprocess.run(
+            [sollya_bin, str(sollya_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        sollya_stdout = res.stdout
+        if res.returncode != 0:
+            print(res.stderr)
+            raise SystemExit(res.returncode)
+        print(sollya_stdout)
 
     print("=== Running Trefethen AAA Mobius erfcx study ===")
     aaa_info = mobius_erfcx_aaa_study()
@@ -347,8 +405,10 @@ def main():
     out = {
         "aaa_erfcx": aaa_info,
         "best_mobius_rational_erfcx": best,
-        "sollya_stdout": res.stdout,
+        "sollya_stdout": sollya_stdout,
     }
+    if best is None or best["max_f64_ulp"] > 0.55:
+        raise SystemExit(1)
     out_path = Path(__file__).parent / "aaa_sollya_report.json"
     out_path.write_text(json.dumps(out, indent=2))
     print(f"Wrote {out_path}")

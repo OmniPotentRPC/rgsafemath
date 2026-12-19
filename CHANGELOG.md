@@ -2,6 +2,49 @@
 
 All notable changes to `rgsafemath` will be documented in this file.
 
+## [Unreleased]
+
+## [0.8.0] - 2026-12-19
+
+### Added
+- **Certified symmetric GEV and equilibrated SPD refinement (`eig_cert`, `no_std + alloc`):**
+  - `sym_gev_exact_residual` and `sym_gev_exact_residual_colmajor` return `A X - B X diag(lambda)` after one nearest-even rounding of a 159-bit triple-product superaccumulator.
+  - `sym_gev_exact_rayleigh` returns `(lambda, x^T A x, x^T B x)`.
+  - `sym_gev_b_orthonormalize_colmajor` is two-pass modified Gram-Schmidt in that `B`-inner product.
+  - `sym_gev_subset_refine` and `sym_gev_subset_refine_colmajor` apply a symmetrically equilibrated bordered Newton correction with Bunch-Kaufman `LDL^T` and return `GevRefineReport` (`iters_used`, `max_rel_residual`, `max_b_orth_err`, Weyl `weyl_eig_bounds`, Kato-Temple `kato_temple_bounds`, `converged`).
+  - `sym_gev_subset_refine_block2_colmajor` refines `B = blkdiag(S11, S11)` (`n = 2 * nb`) from `S11`, the column-major Cholesky factor of `D_s S11 D_s`, and `d_scale`, without forming the `n x n` overlap. C11: `rgsafemath_sym_gev_subset_refine_block2_cm`. C++20: pointer and `std::span`. Fortran 2008: `sym_gev_subset_refine_block2` (`max_iters < 0` returns `ierr = 1`). Python: `sym_gev_subset_refine_block2`.
+  - Bunch-Kaufman `eliminate_1x1` and `eliminate_2x2` apply a contiguous trailing axpy when the pivot column is dense, then mirror the upper triangle. A column with a structural zero keeps the sparse index update.
+  - After a Newton step is accepted at scale `1`, the bordered `LDL^T` factor is reused when the new eigenvalue and the relative residual both stay within `1e-8`. A rejected chord step clears the factor and refactorizes.
+  - `ogita_aishima_sygev_refine` and `ogita_aishima_sygev_refine_colmajor` are full-spectrum Ogita-Aishima refinement. Projected products use `gemm_exact_residual`. `spd_solve_refine` and `spd_solve_refine_colmajor` are equilibrated Cholesky plus that same exact residual.
+  - `ExactGevError` is `Shape`, `NonFinite`, `NonPositiveOverlap`, `PivotBreakdown`, or `NotConverged`.
+  - C11: `rgsafemath_sym_gev_exact_residual`, `rgsafemath_sym_gev_exact_residual_cm`, `rgsafemath_sym_gev_exact_rayleigh`, `rgsafemath_sym_gev_b_orthonormalize_cm`, `rgsafemath_sym_gev_subset_refine_cm`, `rgsafemath_ogita_aishima_sygev_refine_cm`, `rgsafemath_spd_solve_refine_cm`.
+  - C++20: those entry points as pointers and `std::span`. Fortran 2008: `sym_gev_exact_residual`, `sym_gev_exact_rayleigh`, `sym_gev_b_orthonormalize`, `sym_gev_subset_refine`, `ogita_aishima_sygev_refine`, `spd_solve_refine` on column-major arrays (`sym_gev_subset_refine_block2` is the call used by `featom`). Python: the same six names, with row-major `(n, m)` arrays.
+- **StackHands HPC how-to and pure-prefix guards (`docs/orgmode/howto/stackhands_hpc.org`):**
+  - Documents the EESSI 2026.06 Snakemake workflow and the SHA-256 pins for `eb-local` 3.17.2, `eessi-arch-guard` 0.7.1, `eb-keep-logs` 0.7.1, `eb-staged-rebuild` 3.6.1, and `eb-stack` 0.17.1.
+  - `workflow/tools.smk` and `scripts/fetch_stackhands_tools.py` install those binaries with `O_CREAT | O_EXCL | O_NOFOLLOW` and `fsync`, reject archive symlinks and path traversal, and verify SHA-256 before rules run.
+  - Compute rules run `eessi-arch-guard --shell --strict` first, so exit 78 (`EX_CONFIG`) is not swallowed. Meson passes `--native-file config/eessi_no_host_cmake.ini`. `eb-local check` audits built binaries and Python extensions.
+
+### Changed
+- **Bit-exact `eig_cert` Newton path:**
+  - Each iteration keeps the Rayleigh value, residual, `B x`, overlap deficit, and equilibrated residual norm and feeds that same `(x, lambda)` into the Newton step.
+  - One `RefineWorkspace` owns `residual`, `ax`, `bx`, `dr`, the bordered Jacobian, the right-hand side, the step, the trial vector, `y`, and the Bunch-Kaufman index lists for every column and iteration.
+  - `residual_into` and `matvec_exact` skip exact `0.0` matrix entries before `decode_f64`.
+  - `quad_form` and `overlap_deficit` add the diagonal once. An off-diagonal pair with the same bits is one product with exponent `+1`. Different bits are both added, so the single rounding is unchanged.
+  - `bk_solve` reads the unit-stride row of `L`. `swap_sym`, `eliminate_1x1`, and `eliminate_2x2` keep that row equal to the column.
+
+### Fixed
+- **hwloc 2.x API guard and CI probe (`hwtopo`):**
+  - `HardwareTopology` loads `hwloc_get_api_version` and refuses a major version other than 2. hwloc 1.x object-type numbers differ (`HWLOC_OBJ_CORE` is 5).
+  - `hwloc_topology_set_flags` takes `c_ulong`. Each `dlsym` cast asserts a pointer-sized function pointer.
+  - CI installs `libhwloc15` and sets `RGSAFEMATH_REQUIRE_HWLOC=1`, so `detect` must report `TopologySource::Hwloc`. Without that variable, Linux still falls back to sysfs when libhwloc is absent.
+- **OpenMPI 5 / PRRTE oversubscribe launch:**
+  - CMake lowercases the `mpiexec --version` banner, `MPI_C_LIBRARY_VERSION_STRING`, `MPI_C_LIBRARIES`, and `MPIEXEC_EXECUTABLE`, then matches `open mpi`, `openmpi`, `openrte`, `prrte`, or `prte`.
+  - Meson uses that banner, the executable path, and `readlink -f`.
+  - A match passes `--bind-to none --oversubscribe`. The output-lattice test also sets `PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe` and `OMPI_MCA_rmaps_base_oversubscribe=1`.
+- **Wave 1-9 soundness audit:**
+  - Verified P0/P1 fixes from the nine-wave audit are in `siam`, `eft`, `special`, `goal_cert`, `dispatch`, `ozaki`, `cert`, `centered_crt`, `repro`, and `eig_cert`.
+  - The same pass covers the C ABI, C++/Eigen, MPI, UCX, Highway, DLPack, Enzyme, PyO3, PyTorch, and JAX.
+
 ## [0.7.0] - 2026-12-18
 
 ### Added
@@ -20,7 +63,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **Goal-certified coarse Ozaki-II Cholesky preconditioner and RTX 5070 GPRidge:**
   - `goal_cert_gp_posterior` encloses a GP posterior mean and variance by a sharp Loewner interval when `K` is bounded below by a positive diagonal floor. A coarse Ozaki-II Cholesky factor is one allowed preconditioner. The residual is `gemm_exact_residual`. Grams use `repro_dot`.
   - `goal_cert_pcg_refine` runs PCG only on columns that still miss `(tau_mu, tau_var)` and stops by the same rule. A non-positive coarse pivot returns before PCG.
-  - `benchmarks/results/gpridge_e2e_rtx5070.json` and `benchmarks/results/gpridge_e2e_n8192_rtx5070.json` are the DD-verified RTX 5070 (`sm_120`, CUDA 13.4, 14 right-hand sides) end-to-end comparisons against cuSOLVER FP64 and RIKEN GEMMul8 at `N = 1040`, `2048`, `4096`, and `8192`. All 52 method rows return `info` 0 and `mean_err_within_half: true`, including `goal_cert_s8` at every size. Certified Cauchy-Schwarz scaling tightened Q16.112 `s = 12` `max_mean_err` to `5.864e-13`, `2.022e-13`, `7.371e-12`, and `1.157e-12`. Against the previous `N = 1040`, `2048`, and `4096` receipt (`2.865e-11`, `1.322e-11`, `6.325e-10`) that is 49x-86x. At `N = 8192`, Q16.112 `s = 14` is 167.360 ms with `max_mean_err` `1.575e-15`, against GEMMul8 `s = 14` fast 189.884 ms (`1.131e-14`) and accurate 197.231 ms (`1.270e-14`), and 2.76x faster than cuSOLVER FP64 at 461.251 ms. `goal_cert_crt_pcg` at `N = 8192` is 161.415 ms, ahead of Q16.112 `s = 14` and every GEMMul8 setting (`s = 12` fast 175.232 ms, `s = 12` accurate 182.560 ms, `s = 14` fast 189.884 ms, `s = 14` accurate 197.231 ms). At `N = 4096` the same four end-to-end times are 38.501 ms, 71.357 ms, 40.739 ms, and 42.353 ms.
+  - `benchmarks/results/gpridge_e2e_rtx5070.json` and `benchmarks/results/gpridge_e2e_n8192_rtx5070.json` are the DD-verified RTX 5070 (`sm_120`, CUDA 13.4, 14 right-hand sides) end-to-end comparisons against cuSOLVER FP64 and RIKEN GEMMul8 at `N = 1040`, `2048`, `4096`, and `8192`. All 52 method rows return `info` 0 and `mean_err_within_half: true`, including `goal_cert_s8` at every size. Certified Cauchy-Schwarz scaling tightened Q16.112 `s = 12` `max_mean_err` to `5.864e-13`, `2.022e-13`, `7.371e-12`, and `1.157e-12`. Against the previous `N = 1040`, `2048`, and `4096` receipt (`2.865e-11`, `1.322e-11`, `6.325e-10`) that is 49x-86x. At `N = 8192`, Q16.112 `s = 14` is 167.360 ms with `max_mean_err` `1.575e-15`, against GEMMul8 `s = 14` fast 189.884 ms (`1.131e-14`) and accurate 197.231 ms (`1.270e-14`), and 2.76x faster than cuSOLVER FP64 at 461.251 ms. `goal_cert_crt_pcg` at `N = 8192` is 161.415 ms, ahead of Q16.112 `s = 14` and every GEMMul8 setting (`s = 12` fast 175.232 ms, `s = 12` accurate 182.560 ms, `s = 14` fast 189.884 ms, `s = 14` accurate 197.231 ms). At `N = 4096` the same four end-to-end times are 39.139 ms, 39.877 ms, 40.739 ms, and 41.470 ms.
 - **Row-batched JAX XLA FFI and zero-silent-host-copy PyTorch:**
   - `rgsafemath.jax_ops` is a drop-in row-batched XLA FFI (`axis`, `keepdims`, `jit`, nested `vmap`, `grad`). `mode="repro"` and `mode="accurate"` require strict `float64` on CPU and CUDA. CUDA handlers in `integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu` stay on the XLA platform stream.
   - PyTorch raises `DeviceContractError` for a device with no native kernel. `register_cuda_ops` loads the CUDA kernels in `integrations/gpu_ozaki/rgsafemath_cuda_ops.cu`. CPU tensors use DLPack. Live RTX 5070 checks: JAX CUDA XLA FFI 6 passed and 0 skipped on CUDA 13.4 and JAX 0.12.1, and PyTorch CUDA zero-host-copy 4 passed.
@@ -138,7 +181,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [0.3.0] - 2026-12-15
 
 ### Added
-- **Bit-exact, rank-invariant `ReproAcc` (`repro`, 100% `no_std`, `#[repr(C)]`, 560 bytes, zero heap):**
+- **Bit-exact, rank-invariant `ReproAcc` (`repro`, 100% `no_std`, `#[repr(C)]`, 552 bytes, zero heap):**
   - Signed radix-$2^{32}$ superaccumulator (`[i64; 67]`) covering the full IEEE 754 `binary64` exponent range (`[-1074, 1023]`) with associative, commutative `.merge()` and exact round-to-nearest-even `.finalize()`.
   - Eliminates OpenMP / Rayon / MPI rank-indeterminism: identical 64-bit IEEE 754 output across arbitrary rank counts (`P = 1..16`), reduction trees, and input permutations (`repro_sum`, `repro_dot`, `rgsafemath_repro_acc_*` C11 `MPI_Op` callbacks).
 - **Zero-dependency `no_std` IEEE 754 `f16` (`binary16`) & `bf16` (`bfloat16`) kernels (`half`):**

@@ -6,12 +6,12 @@
 mod ordered;
 
 use numpy::{
-    Element, IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2,
-    PyUntypedArrayMethods, ndarray,
+    Element, IntoPyArray, PyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayMethods,
+    PyReadonlyArray, PyUntypedArray, PyUntypedArrayMethods, ndarray,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict};
+use pyo3::types::{PyByteArray, PyBytes, PyCapsule, PyDict};
 use rgsafemath_core::{
     CenterMode, DispatchPolicy, ExactGemmArm, ExactGemmSelect, HardwareTopology, OzakiMode,
     ReproAcc, Sum2, WelfordState, acos_certified, acute_angle_rad, angle_rad, asin_certified,
@@ -33,6 +33,11 @@ use rgsafemath_core::{
     sinpi_certified, sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad,
     sum_bf16_certified, sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction,
     welford_stats,
+};
+use rgsafemath_core::{
+    ExactGevError, GevRefineReport, ogita_aishima_sygev_refine, spd_solve_refine,
+    sym_gev_b_orthonormalize_colmajor, sym_gev_exact_rayleigh, sym_gev_exact_residual,
+    sym_gev_subset_refine, sym_gev_subset_refine_block2_colmajor,
 };
 
 type PyArray1Bound<'py, T> = Bound<'py, PyArray1<T>>;
@@ -144,17 +149,281 @@ fn without_gil_ab_mut<R: Send>(
     without_gil_ab_mut_t(py, a, b, out, body)
 }
 
+fn shape_product(shape: &[usize]) -> Option<usize> {
+    let mut numel: usize = 1;
+    for &dim in shape {
+        numel = numel.checked_mul(dim)?;
+    }
+    Some(numel)
+}
+
+fn offset_span(shape: &[usize], strides: &[isize]) -> Option<(isize, isize)> {
+    if shape.len() != strides.len() {
+        return None;
+    }
+    let mut min_off = 0isize;
+    let mut max_off = 0isize;
+    for (&dim, &stride) in shape.iter().zip(strides) {
+        if dim <= 1 {
+            continue;
+        }
+        let last = isize::try_from(dim - 1).ok()?;
+        let delta = stride.checked_mul(last)?;
+        if delta >= 0 {
+            max_off = max_off.checked_add(delta)?;
+        } else {
+            min_off = min_off.checked_add(delta)?;
+        }
+    }
+    Some((min_off, max_off))
+}
+
+fn addr_with_delta(base: usize, delta: isize) -> Option<usize> {
+    if delta >= 0 {
+        base.checked_add(delta as usize)
+    } else {
+        base.checked_sub(delta.unsigned_abs())
+    }
+}
+
+fn inside_window(
+    data: usize,
+    min_off: isize,
+    max_off: isize,
+    elem: usize,
+    start: usize,
+    len: usize,
+) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let Some(lo) = addr_with_delta(data, min_off) else {
+        return false;
+    };
+    let Some(hi0) = addr_with_delta(data, max_off) else {
+        return false;
+    };
+    let Some(hi) = hi0.checked_add(elem) else {
+        return false;
+    };
+    start <= lo && hi <= end
+}
+
+fn outside_err(label: &str) -> PyErr {
+    PyValueError::new_err(format!("{label} elements are outside its allocated buffer"))
+}
+
+fn reject_unaligned<T>(ptr: *const T, label: &str) -> PyResult<()> {
+    if ptr.is_null() || !ptr.is_aligned() {
+        Err(PyValueError::new_err(format!(
+            "{label} data pointer is not aligned for its dtype"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn contiguous_owner(arr: &Bound<'_, PyUntypedArray>, label: &str) -> PyResult<(*const u8, usize)> {
+    let item = arr.dtype().itemsize();
+    let numel = shape_product(arr.shape()).ok_or_else(|| outside_err(label))?;
+    let nbytes = numel.checked_mul(item).ok_or_else(|| outside_err(label))?;
+    // SAFETY: `arr` is a live ndarray. Only the data address is read.
+    let data = unsafe { (*arr.as_array_ptr()).data as *const u8 };
+    if data.is_null() && nbytes != 0 {
+        return Err(outside_err(label));
+    }
+    Ok((data, nbytes))
+}
+
+fn bytes_window(obj: &Bound<'_, PyAny>) -> Option<(*const u8, usize)> {
+    if let Ok(bytes) = obj.downcast::<PyBytes>() {
+        let data = bytes.as_bytes();
+        return Some((data.as_ptr(), data.len()));
+    }
+    if let Ok(array) = obj.downcast::<PyByteArray>() {
+        return Some((array.data().cast_const(), array.len()));
+    }
+    None
+}
+
+fn buffer_window(obj: &Bound<'_, PyAny>, label: &str) -> PyResult<(*const u8, usize)> {
+    let mut candidate = obj.clone();
+    // `np.frombuffer` on a bytearray exposes a memoryview. Its `obj` is the
+    // real allocation. abi3-py310 does not export `PyBuffer`.
+    for _ in 0..4 {
+        if let Some((data, len)) = bytes_window(&candidate) {
+            if data.is_null() && len != 0 {
+                return Err(outside_err(label));
+            }
+            return Ok((data, len));
+        }
+        let Some(inner) = candidate.getattr_opt("obj")? else {
+            break;
+        };
+        if inner.is_none() || inner.as_ptr() == candidate.as_ptr() {
+            break;
+        }
+        candidate = inner;
+    }
+    Err(outside_err(label))
+}
+
+fn owner_window(start: &Bound<'_, PyAny>, label: &str) -> PyResult<(*const u8, usize)> {
+    let mut current = start.clone();
+    let mut seen = [core::ptr::null_mut::<pyo3::ffi::PyObject>(); 64];
+    for step in 0..seen.len() {
+        let ptr = current.as_ptr();
+        if seen[..step].contains(&ptr) {
+            return Err(outside_err(label));
+        }
+        seen[step] = ptr;
+        if let Ok(arr) = current.downcast::<PyUntypedArray>()
+            && (arr.is_c_contiguous() || arr.is_fortran_contiguous())
+        {
+            return contiguous_owner(arr, label);
+        }
+        let Some(base) = current.getattr_opt("base")? else {
+            break;
+        };
+        if base.is_none() {
+            break;
+        }
+        current = base;
+    }
+    if current.downcast::<PyUntypedArray>().is_ok() {
+        return Err(outside_err(label));
+    }
+    buffer_window(&current, label)
+}
+
+fn vet_array<T, D>(arr: &Bound<'_, PyArray<T, D>>) -> PyResult<()>
+where
+    T: Element,
+    D: ndarray::Dimension,
+{
+    if arr.is_empty() {
+        return Ok(());
+    }
+    reject_unaligned(arr.data(), "array")?;
+    let (min_off, max_off) =
+        offset_span(arr.shape(), arr.strides()).ok_or_else(|| outside_err("array"))?;
+    let (start, len) = owner_window(arr.as_any(), "array")?;
+    if !inside_window(
+        arr.data() as usize,
+        min_off,
+        max_off,
+        core::mem::size_of::<T>(),
+        start as usize,
+        len,
+    ) {
+        return Err(outside_err("array"));
+    }
+    Ok(())
+}
+
+struct CheckedArray<'py, T, D>(PyReadonlyArray<'py, T, D>)
+where
+    T: Element,
+    D: ndarray::Dimension;
+
+// These names are the FFI boundary. NumPy's readonly extractor is not used.
+type PyReadonlyArray1<'py, T> = CheckedArray<'py, T, ndarray::Ix1>;
+type PyReadonlyArray2<'py, T> = CheckedArray<'py, T, ndarray::Ix2>;
+
+impl<'py, T, D> std::ops::Deref for CheckedArray<'py, T, D>
+where
+    T: Element,
+    D: ndarray::Dimension,
+{
+    type Target = PyReadonlyArray<'py, T, D>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'py, T, D> FromPyObject<'py> for CheckedArray<'py, T, D>
+where
+    T: Element,
+    D: ndarray::Dimension,
+{
+    fn extract_bound(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+        let array = obj.downcast::<PyArray<T, D>>()?;
+        // `PyReadonlyArray`'s extractor calls NumPy's borrow tracker, whose
+        // byte-span math overflows on a stride NumPy itself failed to reject.
+        // Vet the addresses first, then borrow.
+        vet_array(array)?;
+        Ok(CheckedArray(array.try_readonly()?))
+    }
+}
+
+impl<'py, T, D> CheckedArray<'py, T, D>
+where
+    T: Element,
+    D: ndarray::Dimension,
+{
+    /// Contiguous view. Empty arrays return an empty slice before any raw
+    /// pointer is formed, including a misaligned zero-length buffer.
+    fn as_slice(&self) -> PyResult<&[T]> {
+        if self.0.is_empty() {
+            return Ok(&[]);
+        }
+        if !self.0.is_contiguous() {
+            return Err(PyValueError::new_err("array must be contiguous"));
+        }
+        reject_unaligned(self.0.data(), "array")?;
+        let len = shape_product(self.0.shape())
+            .ok_or_else(|| PyValueError::new_err("output size exceeds addressable storage"))?;
+        let ptr = self.0.data();
+        // SAFETY: the array is non-empty and contiguous, the pointer is
+        // aligned, `len` is the checked shape product, and `self` stays borrowed.
+        Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
+    }
+}
+
+fn ensure_f64_in_allocation(
+    arr: &Bound<'_, PyAny>,
+    data: *const f64,
+    shape: &[usize],
+    strides: &[isize],
+    label: &str,
+) -> PyResult<()> {
+    let (min_off, max_off) = offset_span(shape, strides).ok_or_else(|| outside_err(label))?;
+    let (start, len) = owner_window(arr, label)?;
+    if !inside_window(
+        data as usize,
+        min_off,
+        max_off,
+        core::mem::size_of::<f64>(),
+        start as usize,
+        len,
+    ) {
+        return Err(outside_err(label));
+    }
+    Ok(())
+}
+
 fn slice_f64_1d<'a>(arr: &'a PyReadonlyArray1<'_, f64>, label: &str) -> PyResult<&'a [f64]> {
     arr.as_slice()
         .map_err(|_| PyValueError::new_err(format!("{label} must be contiguous 1D float64")))
 }
 
 fn slice_f64_2d<'a>(arr: &'a PyReadonlyArray2<'_, f64>, label: &str) -> PyResult<&'a [f64]> {
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{label} must be C-contiguous 2D float64"
+        )));
+    }
     arr.as_slice()
         .map_err(|_| PyValueError::new_err(format!("{label} must be C-contiguous 2D float64")))
 }
 
 fn slice_u16_2d<'a>(arr: &'a PyReadonlyArray2<'_, u16>, label: &str) -> PyResult<&'a [u16]> {
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "{label} must be C-contiguous 2D uint16"
+        )));
+    }
     arr.as_slice()
         .map_err(|_| PyValueError::new_err(format!("{label} must be C-contiguous 2D uint16")))
 }
@@ -293,12 +562,8 @@ fn py_gemv_dot2<'py>(
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let shape = a.shape();
     let (m, k) = (shape[0], shape[1]);
-    let a_s = a
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("a must be C-contiguous 2D float64"))?;
-    let x_s = x
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("x must be contiguous 1D float64"))?;
+    let a_s = slice_f64_2d(&a, "a")?;
+    let x_s = slice_f64_1d(&x, "x")?;
     if x_s.len() != k {
         return Err(PyValueError::new_err("dimension mismatch between a and x"));
     }
@@ -322,9 +587,10 @@ fn py_gemm_dot2<'py>(
             "inner dimensions of a and b must match",
         ));
     }
+    let len = checked_nm(m, n)?;
     let a_s = slice_f64_2d(&a, "a")?;
     let b_s = slice_f64_2d(&b, "b")?;
-    let mut out = vec![0.0_f64; m * n];
+    let mut out = vec![0.0_f64; len];
     without_gil_ab_mut(py, a_s, b_s, &mut out, |a_s, b_s, out| {
         gemm_dot2(a_s, b_s, m, k, n, out);
     });
@@ -553,6 +819,7 @@ fn py_exact_gemm<'py>(
             "exact_gemm: A.cols must equal B.rows",
         ));
     }
+    checked_nm(m, n)?;
     let a_vec = slice_f64_2d(&a, "a")?.to_vec();
     let b_vec = slice_f64_2d(&b, "b")?.to_vec();
     let vals = py
@@ -575,6 +842,17 @@ fn py_centered_crt_gemm_i64<'py>(
     if k != kb {
         return Err(PyValueError::new_err(
             "centered_crt_gemm_i64: A.cols must equal B.rows",
+        ));
+    }
+    checked_elems(m, n, core::mem::size_of::<i128>())?;
+    if !a.is_c_contiguous() {
+        return Err(PyValueError::new_err(
+            "centered_crt_gemm_i64: a must be C-contiguous int64",
+        ));
+    }
+    if !b.is_c_contiguous() {
+        return Err(PyValueError::new_err(
+            "centered_crt_gemm_i64: b must be C-contiguous int64",
         ));
     }
     let a_vec = a
@@ -733,6 +1011,7 @@ fn py_ozaki2_gemm<'py>(
             "inner dimensions of a and b must match",
         ));
     }
+    checked_nm(m, n)?;
     let a_s = slice_f64_2d(&a, "a")?;
     let b_s = slice_f64_2d(&b, "b")?;
     let mode = if certified {
@@ -757,6 +1036,7 @@ fn py_gram_upper_u64<'py>(
     rows: PyReadonlyArray2<'_, u16>,
 ) -> PyResult<GramOut<'py, u64>> {
     let cols = rows.shape()[1];
+    checked_nm(cols, cols)?;
     let s = slice_u16_2d(&rows, "rows")?;
     let (g, mags) = without_gil(py, s, |s| gram_upper_u64(s, cols));
     let g_arr = pyarray2(py, (cols, cols), g)?;
@@ -769,6 +1049,7 @@ fn py_gram_upper_f64_simd<'py>(
     rows: PyReadonlyArray2<'_, u16>,
 ) -> PyResult<GramOut<'py, f64>> {
     let cols = rows.shape()[1];
+    checked_nm(cols, cols)?;
     let s = slice_u16_2d(&rows, "rows")?;
     let (g, mags) = without_gil(py, s, |s| gram_upper_f64_simd(s, cols));
     let g_arr = pyarray2(py, (cols, cols), g)?;
@@ -781,6 +1062,7 @@ fn py_gram_upper_ozaki_ii<'py>(
     rows: PyReadonlyArray2<'_, u16>,
 ) -> PyResult<GramOut<'py, u64>> {
     let cols = rows.shape()[1];
+    checked_nm(cols, cols)?;
     let s = slice_u16_2d(&rows, "rows")?;
     let (g, mags) = without_gil(py, s, |s| gram_upper_ozaki_ii(s, cols))
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -804,11 +1086,27 @@ fn py_csr_dot2_residual<'py>(
             "x and b must have the same number of right-hand-side columns",
         ));
     }
-    let indptr_s = indptr.as_slice()?;
-    let indices_s = indices.as_slice()?;
-    let data_s = data.as_slice()?;
-    let x_s = x.as_slice()?;
-    let b_s = b.as_slice()?;
+    if !x.is_c_contiguous() {
+        return Err(PyValueError::new_err("x must be C-contiguous 2D float64"));
+    }
+    if !b.is_c_contiguous() {
+        return Err(PyValueError::new_err("b must be C-contiguous 2D float64"));
+    }
+    let indptr_s = indptr
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("indptr must be contiguous usize"))?;
+    let indices_s = indices
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("indices must be contiguous usize"))?;
+    let data_s = data
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("data must be contiguous float64"))?;
+    let x_s = x
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("x must be C-contiguous 2D float64"))?;
+    let b_s = b
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("b must be C-contiguous 2D float64"))?;
     if indptr_s.len() != m + 1 {
         return Err(PyValueError::new_err("indptr length must equal m + 1"));
     }
@@ -1057,9 +1355,10 @@ fn py_gemm_f16<'py>(
             "inner dimensions of a and b must match",
         ));
     }
+    let len = checked_nm(m, n)?;
     let a_s = slice_u16_2d(&a, "a")?;
     let b_s = slice_u16_2d(&b, "b")?;
-    let mut out = vec![0.0_f64; m * n];
+    let mut out = vec![0.0_f64; len];
     without_gil_ab_mut_t(py, a_s, b_s, &mut out, |a_s, b_s, out| {
         gemm_f16_certified(a_s, b_s, m, k, n, out);
     });
@@ -1079,9 +1378,10 @@ fn py_gemm_bf16<'py>(
             "inner dimensions of a and b must match",
         ));
     }
+    let len = checked_nm(m, n)?;
     let a_s = slice_u16_2d(&a, "a")?;
     let b_s = slice_u16_2d(&b, "b")?;
-    let mut out = vec![0.0_f64; m * n];
+    let mut out = vec![0.0_f64; len];
     without_gil_ab_mut_t(py, a_s, b_s, &mut out, |a_s, b_s, out| {
         gemm_bf16_certified(a_s, b_s, m, k, n, out);
     });
@@ -1244,6 +1544,10 @@ fn py_subspace_angles_rad<'py>(
             "q_a and q_b must have the same number of rows",
         ));
     }
+    if m != 0 && pa != 0 && pb != 0 {
+        checked_nm(pa, pb)?;
+        checked_nm(m, pa.max(pb))?;
+    }
     let angles = without_gil2(py, a_s, b_s, |a_s, b_s| {
         let a_col = row_major_to_col_major(a_s, m, pa);
         let b_col = row_major_to_col_major(b_s, m, pb);
@@ -1404,6 +1708,408 @@ fn py_mgs2_reorthogonalize<'py>(
     Ok((pyarray2(py, (m, k), row)?, rank))
 }
 
+fn map_gev(err: ExactGevError) -> PyErr {
+    match err {
+        ExactGevError::PivotBreakdown(_) => {
+            PyRuntimeError::new_err(format!("pivot breakdown: {err}"))
+        }
+        ExactGevError::NotConverged => PyRuntimeError::new_err(err.to_string()),
+        _ => PyValueError::new_err(err.to_string()),
+    }
+}
+
+fn checked_elems(rows: usize, cols: usize, elem: usize) -> PyResult<usize> {
+    rows.checked_mul(cols)
+        .filter(|&len| len <= isize::MAX as usize / elem)
+        .ok_or_else(|| PyValueError::new_err("output size exceeds addressable storage"))
+}
+
+fn checked_nm(n: usize, m: usize) -> PyResult<usize> {
+    checked_elems(n, m, core::mem::size_of::<f64>())
+}
+
+fn strides_are_aligned(strides: &[isize]) -> bool {
+    let item = core::mem::size_of::<f64>() as isize;
+    strides.iter().all(|stride| stride % item == 0)
+}
+
+fn reject_nonfinite(data: &[f64], label: &str) -> PyResult<()> {
+    if data.iter().any(|value| !value.is_finite()) {
+        Err(PyValueError::new_err(format!("{label} must be finite")))
+    } else {
+        Ok(())
+    }
+}
+
+fn owned_row_major_f64_1d(arr: &PyReadonlyArray1<'_, f64>, label: &str) -> PyResult<Vec<f64>> {
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !strides_are_aligned(arr.strides()) {
+        return Err(PyValueError::new_err(format!(
+            "{label} strides are not a multiple of the float64 size"
+        )));
+    }
+    let n = arr.shape()[0];
+    reject_unaligned(arr.data(), label)?;
+    ensure_f64_in_allocation(arr.as_any(), arr.data(), arr.shape(), arr.strides(), label)?;
+    let view = arr.as_array();
+    let standard = view.as_standard_layout();
+    let slice = standard
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err(format!("{label} must be a 1D float64 array")))?;
+    if slice.len() != n {
+        return Err(PyValueError::new_err(format!(
+            "{label} storage length does not match its shape"
+        )));
+    }
+    reject_nonfinite(slice, label)?;
+    Ok(slice.to_vec())
+}
+
+fn owned_row_major_f64_2d(arr: &PyReadonlyArray2<'_, f64>, label: &str) -> PyResult<Vec<f64>> {
+    if arr.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !strides_are_aligned(arr.strides()) {
+        return Err(PyValueError::new_err(format!(
+            "{label} strides are not a multiple of the float64 size"
+        )));
+    }
+    let (rows, cols) = (arr.shape()[0], arr.shape()[1]);
+    let len = checked_nm(rows, cols)?;
+    reject_unaligned(arr.data(), label)?;
+    ensure_f64_in_allocation(arr.as_any(), arr.data(), arr.shape(), arr.strides(), label)?;
+    let view = arr.as_array();
+    let standard = view.as_standard_layout();
+    let slice = standard
+        .as_slice()
+        .ok_or_else(|| PyValueError::new_err(format!("{label} must be a 2D float64 array")))?;
+    if slice.len() != len {
+        return Err(PyValueError::new_err(format!(
+            "{label} storage length does not match its shape"
+        )));
+    }
+    reject_nonfinite(slice, label)?;
+    Ok(slice.to_vec())
+}
+
+fn require_tol(tol: f64) -> PyResult<()> {
+    if tol.is_finite() && tol >= 0.0 {
+        Ok(())
+    } else {
+        Err(PyValueError::new_err("tol must be finite and nonnegative"))
+    }
+}
+
+fn require_square_pair(a_shape: &[usize], b_shape: &[usize]) -> PyResult<usize> {
+    if a_shape.len() != 2 || b_shape.len() != 2 {
+        return Err(PyValueError::new_err("a and b must both be square (n, n)"));
+    }
+    let n = a_shape[0];
+    if a_shape[1] != n || b_shape[0] != n || b_shape[1] != n {
+        return Err(PyValueError::new_err("a and b must both be square (n, n)"));
+    }
+    Ok(n)
+}
+
+fn pack_gev(
+    py: Python<'_>,
+    n: usize,
+    m: usize,
+    x: Vec<f64>,
+    lam: Vec<f64>,
+    report: GevRefineReport,
+) -> PyResult<Py<PyDict>> {
+    let expect = checked_nm(n, m)?;
+    if x.len() != expect
+        || lam.len() != m
+        || report.weyl_eig_bounds.len() != m
+        || report.kato_temple_bounds.len() != m
+    {
+        return Err(PyValueError::new_err(
+            "eigenvalue report lengths do not match the basis shape",
+        ));
+    }
+    let dict = PyDict::new(py);
+    dict.set_item("x", pyarray2(py, (n, m), x)?)?;
+    dict.set_item("lam", lam.into_pyarray(py))?;
+    dict.set_item("iters_used", report.iters_used)?;
+    dict.set_item("max_rel_residual", report.max_rel_residual)?;
+    dict.set_item("max_b_orth_err", report.max_b_orth_err)?;
+    dict.set_item("weyl_eig_bounds", report.weyl_eig_bounds.into_pyarray(py))?;
+    dict.set_item(
+        "kato_temple_bounds",
+        report.kato_temple_bounds.into_pyarray(py),
+    )?;
+    dict.set_item("converged", report.converged)?;
+    Ok(dict.unbind())
+}
+
+/// Exact residual `A X - B X diag(lam)` for row-major `X` of shape `(n, m)`.
+#[pyfunction]
+fn py_sym_gev_exact_residual<'py>(
+    py: Python<'py>,
+    a: PyReadonlyArray2<'_, f64>,
+    b: PyReadonlyArray2<'_, f64>,
+    x: PyReadonlyArray2<'_, f64>,
+    lam: PyReadonlyArray1<'_, f64>,
+) -> PyResult<PyArray2Bound<'py, f64>> {
+    let n = require_square_pair(a.shape(), b.shape())?;
+    let (xn, m) = (x.shape()[0], x.shape()[1]);
+    if xn != n || lam.shape()[0] != m {
+        return Err(PyValueError::new_err(
+            "x must have shape (n, m) and lam length m",
+        ));
+    }
+    let nm = checked_nm(n, m)?;
+    let a_owned = owned_row_major_f64_2d(&a, "a")?;
+    let b_owned = owned_row_major_f64_2d(&b, "b")?;
+    let x_owned = owned_row_major_f64_2d(&x, "x")?;
+    let lam_owned = owned_row_major_f64_1d(&lam, "lam")?;
+    let out = py
+        .allow_threads(move || {
+            let mut out = vec![0.0_f64; nm];
+            sym_gev_exact_residual(&a_owned, &b_owned, &x_owned, &lam_owned, n, m, &mut out)
+                .map(|()| out)
+        })
+        .map_err(map_gev)?;
+    pyarray2(py, (n, m), out)
+}
+
+/// Exact Rayleigh quotient `(lambda, x^T A x, x^T B x)` for one column.
+#[pyfunction]
+fn py_sym_gev_exact_rayleigh(
+    py: Python<'_>,
+    a: PyReadonlyArray2<'_, f64>,
+    b: PyReadonlyArray2<'_, f64>,
+    x: PyReadonlyArray1<'_, f64>,
+) -> PyResult<(f64, f64, f64)> {
+    let n = require_square_pair(a.shape(), b.shape())?;
+    if x.shape()[0] != n {
+        return Err(PyValueError::new_err("x must have length n"));
+    }
+    let a_owned = owned_row_major_f64_2d(&a, "a")?;
+    let b_owned = owned_row_major_f64_2d(&b, "b")?;
+    let x_owned = owned_row_major_f64_1d(&x, "x")?;
+    py.allow_threads(move || sym_gev_exact_rayleigh(&a_owned, &b_owned, &x_owned, n))
+        .map_err(map_gev)
+}
+
+/// `B`-orthonormalize a logical row-major `(n, m)` basis.
+///
+/// `X` is converted to column-major for `sym_gev_b_orthonormalize_colmajor`.
+/// Symmetric `B` is passed in logical row-major order, which has the same bytes as column-major.
+#[pyfunction]
+fn py_sym_gev_b_orthonormalize<'py>(
+    py: Python<'py>,
+    b: PyReadonlyArray2<'_, f64>,
+    x: PyReadonlyArray2<'_, f64>,
+) -> PyResult<(PyArray2Bound<'py, f64>, f64)> {
+    let (n, nb) = (b.shape()[0], b.shape()[1]);
+    if n != nb {
+        return Err(PyValueError::new_err("b must be square (n, n)"));
+    }
+    let (xn, m) = (x.shape()[0], x.shape()[1]);
+    if xn != n {
+        return Err(PyValueError::new_err("x must have shape (n, m)"));
+    }
+    let b_owned = owned_row_major_f64_2d(&b, "b")?;
+    let x_owned = owned_row_major_f64_2d(&x, "x")?;
+    let (row, err) = py
+        .allow_threads(move || {
+            let mut col = row_major_to_col_major(&x_owned, n, m);
+            sym_gev_b_orthonormalize_colmajor(&b_owned, &mut col, n, m)
+                .map(|gram_err| (col_major_to_row_major(&col, n, m), gram_err))
+        })
+        .map_err(map_gev)?;
+    Ok((pyarray2(py, (n, m), row)?, err))
+}
+
+/// Row-major symmetric definite subset refinement.
+#[pyfunction]
+#[pyo3(signature = (a, b, x, lam, max_iters=4, tol=1e-13))]
+fn py_sym_gev_subset_refine(
+    py: Python<'_>,
+    a: PyReadonlyArray2<'_, f64>,
+    b: PyReadonlyArray2<'_, f64>,
+    x: PyReadonlyArray2<'_, f64>,
+    lam: PyReadonlyArray1<'_, f64>,
+    max_iters: usize,
+    tol: f64,
+) -> PyResult<Py<PyDict>> {
+    require_tol(tol)?;
+    let n = require_square_pair(a.shape(), b.shape())?;
+    let (xn, m) = (x.shape()[0], x.shape()[1]);
+    if xn != n || lam.shape()[0] != m {
+        return Err(PyValueError::new_err(
+            "x must have shape (n, m) and lam length m",
+        ));
+    }
+    let a_owned = owned_row_major_f64_2d(&a, "a")?;
+    let b_owned = owned_row_major_f64_2d(&b, "b")?;
+    let mut x_owned = owned_row_major_f64_2d(&x, "x")?;
+    let mut lam_owned = owned_row_major_f64_1d(&lam, "lam")?;
+    let (x_out, lam_out, report) = py
+        .allow_threads(move || {
+            sym_gev_subset_refine(
+                &a_owned,
+                &b_owned,
+                &mut x_owned,
+                &mut lam_owned,
+                n,
+                m,
+                max_iters,
+                tol,
+            )
+            .map(|report| (x_owned, lam_owned, report))
+        })
+        .map_err(map_gev)?;
+    pack_gev(py, n, m, x_out, lam_out, report)
+}
+
+/// Block-diagonal overlap refinement, `B = blkdiag(S11, S11)`, `n = 2 * nb`.
+///
+/// `l11` is the lower Cholesky factor of `D_s S11 D_s` in logical (row-major)
+/// order. `X` is row-major `(n, m)`.
+#[pyfunction]
+#[pyo3(signature = (a, s11, l11, d_scale, x, lam, max_iters=4, tol=1e-13))]
+#[allow(clippy::too_many_arguments)]
+fn py_sym_gev_subset_refine_block2(
+    py: Python<'_>,
+    a: PyReadonlyArray2<'_, f64>,
+    s11: PyReadonlyArray2<'_, f64>,
+    l11: PyReadonlyArray2<'_, f64>,
+    d_scale: PyReadonlyArray1<'_, f64>,
+    x: PyReadonlyArray2<'_, f64>,
+    lam: PyReadonlyArray1<'_, f64>,
+    max_iters: usize,
+    tol: f64,
+) -> PyResult<Py<PyDict>> {
+    require_tol(tol)?;
+    let (an, an2) = (a.shape()[0], a.shape()[1]);
+    let (nb, nb2) = (s11.shape()[0], s11.shape()[1]);
+    if an != an2 || nb != nb2 || l11.shape() != [nb, nb] {
+        return Err(PyValueError::new_err(
+            "a is (n, n), s11 and l11 are (nb, nb), and n = 2 * nb",
+        ));
+    }
+    let n = nb.checked_mul(2).ok_or_else(|| {
+        PyValueError::new_err("a is (n, n), s11 and l11 are (nb, nb), and n = 2 * nb")
+    })?;
+    if an != n || d_scale.shape()[0] != nb {
+        return Err(PyValueError::new_err(
+            "a is (n, n), s11 and l11 are (nb, nb), and n = 2 * nb",
+        ));
+    }
+    let (xn, m) = (x.shape()[0], x.shape()[1]);
+    if xn != n || lam.shape()[0] != m {
+        return Err(PyValueError::new_err(
+            "x must have shape (n, m) and lam length m",
+        ));
+    }
+    let a_owned = owned_row_major_f64_2d(&a, "a")?;
+    let s11_owned = owned_row_major_f64_2d(&s11, "s11")?;
+    let l11_owned = owned_row_major_f64_2d(&l11, "l11")?;
+    let d_owned = owned_row_major_f64_1d(&d_scale, "d_scale")?;
+    let x_owned = owned_row_major_f64_2d(&x, "x")?;
+    let mut lam_owned = owned_row_major_f64_1d(&lam, "lam")?;
+    let (x_out, lam_out, report) = py
+        .allow_threads(move || {
+            let mut x_cm = row_major_to_col_major(&x_owned, n, m);
+            let l_cm = row_major_to_col_major(&l11_owned, nb, nb);
+            sym_gev_subset_refine_block2_colmajor(
+                &a_owned,
+                &s11_owned,
+                &l_cm,
+                &d_owned,
+                &mut x_cm,
+                &mut lam_owned,
+                nb,
+                m,
+                max_iters,
+                tol,
+            )
+            .map(|report| (col_major_to_row_major(&x_cm, n, m), lam_owned, report))
+        })
+        .map_err(map_gev)?;
+    pack_gev(py, n, m, x_out, lam_out, report)
+}
+
+/// Full-spectrum Ogita-Aishima refinement for a row-major `(n, n)` basis.
+#[pyfunction]
+#[pyo3(signature = (a, b, x, lam, max_iters=8, tol=1e-13))]
+fn py_ogita_aishima_sygev_refine(
+    py: Python<'_>,
+    a: PyReadonlyArray2<'_, f64>,
+    b: PyReadonlyArray2<'_, f64>,
+    x: PyReadonlyArray2<'_, f64>,
+    lam: PyReadonlyArray1<'_, f64>,
+    max_iters: usize,
+    tol: f64,
+) -> PyResult<Py<PyDict>> {
+    require_tol(tol)?;
+    let n = require_square_pair(a.shape(), b.shape())?;
+    if x.shape() != [n, n] || lam.shape()[0] != n {
+        return Err(PyValueError::new_err(
+            "x must have shape (n, n) and lam length n",
+        ));
+    }
+    let a_owned = owned_row_major_f64_2d(&a, "a")?;
+    let b_owned = owned_row_major_f64_2d(&b, "b")?;
+    let mut x_owned = owned_row_major_f64_2d(&x, "x")?;
+    let mut lam_owned = owned_row_major_f64_1d(&lam, "lam")?;
+    let (x_out, lam_out, report) = py
+        .allow_threads(move || {
+            ogita_aishima_sygev_refine(
+                &a_owned,
+                &b_owned,
+                &mut x_owned,
+                &mut lam_owned,
+                n,
+                max_iters,
+                tol,
+            )
+            .map(|report| (x_owned, lam_owned, report))
+        })
+        .map_err(map_gev)?;
+    pack_gev(py, n, n, x_out, lam_out, report)
+}
+
+/// Equilibrated SPD solve of `A X = rhs` with exact-residual iterative refinement.
+///
+/// `rhs` is logical row-major `(n, nrhs)`. The returned array has shape `(n, nrhs)`.
+#[pyfunction]
+#[pyo3(signature = (a, rhs, max_iters=4, tol=1e-14))]
+fn py_spd_solve_refine<'py>(
+    py: Python<'py>,
+    a: PyReadonlyArray2<'_, f64>,
+    rhs: PyReadonlyArray2<'_, f64>,
+    max_iters: usize,
+    tol: f64,
+) -> PyResult<(PyArray2Bound<'py, f64>, usize, f64)> {
+    require_tol(tol)?;
+    let (n, na) = (a.shape()[0], a.shape()[1]);
+    if n != na {
+        return Err(PyValueError::new_err("a must be square (n, n)"));
+    }
+    let (rn, nrhs) = (rhs.shape()[0], rhs.shape()[1]);
+    if rn != n {
+        return Err(PyValueError::new_err("rhs must have shape (n, nrhs)"));
+    }
+    let nm = checked_nm(n, nrhs)?;
+    let a_owned = owned_row_major_f64_2d(&a, "a")?;
+    let rhs_owned = owned_row_major_f64_2d(&rhs, "rhs")?;
+    let (x, iters, backward) = py
+        .allow_threads(move || {
+            let mut x = vec![0.0_f64; nm];
+            spd_solve_refine(&a_owned, &rhs_owned, &mut x, n, nrhs, max_iters, tol)
+                .map(|(iters, backward)| (x, iters, backward))
+        })
+        .map_err(map_gev)?;
+    Ok((pyarray2(py, (n, nrhs), x)?, iters, backward))
+}
+
 /* --- Zero-copy DLPack PyCapsule consumer (`__dlpack__`) --- */
 
 #[repr(C)]
@@ -1452,57 +2158,131 @@ impl Drop for OwnedDlpack {
 }
 
 fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const u8, u8, u8)> {
-    let cap_any = obj
-        .call_method0("__dlpack__")
-        .map_err(|_| PyValueError::new_err("object does not implement __dlpack__"))?;
+    let py = obj.py();
+    let cap_any = match obj.call_method0("__dlpack__") {
+        Ok(value) => value,
+        Err(err) if err.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
+            return Err(PyValueError::new_err(
+                "object does not implement __dlpack__",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
     let cap = cap_any.downcast::<PyCapsule>()?;
+    if !cap.name()?.is_some_and(|name| name == c"dltensor") {
+        return Err(PyValueError::new_err(
+            "DLPack capsule name must be dltensor",
+        ));
+    }
     let ptr = cap.pointer() as *mut DLManagedTensor;
     if ptr.is_null() {
         return Err(PyValueError::new_err("null DLManagedTensor capsule"));
     }
-    // Mark capsule consumed per DLPack protocol by renaming to "used_dltensor"
-    unsafe {
-        pyo3::ffi::PyCapsule_SetName(cap.as_ptr(), c"used_dltensor".as_ptr());
-    }
-    let guard = OwnedDlpack(ptr);
-    let t = unsafe { &(*ptr).dl_tensor };
-    if t.device.device_type != 1 || t.dtype.lanes != 1 || t.ndim < 0 {
+    // Read before consuming the capsule. A rejected tensor stays owned by
+    // the capsule, whose destructor calls the deleter exactly once.
+    let (numel, base, code, bits) = {
+        let t = unsafe { &(*ptr).dl_tensor };
+        if t.device.device_type != 1 || t.dtype.lanes != 1 || t.ndim < 0 {
+            return Err(PyValueError::new_err(
+                "DLPack tensor must reside on CPU with lanes == 1",
+            ));
+        }
+        if t.ndim > 32 {
+            return Err(PyValueError::new_err("DLPack ndim exceeds 32"));
+        }
+        let ndim = t.ndim as usize;
+        let numel = if ndim == 0 {
+            1
+        } else {
+            if t.shape.is_null() {
+                return Err(PyValueError::new_err("DLPack shape pointer is null"));
+            }
+            if !t.shape.is_aligned() {
+                return Err(PyValueError::new_err("DLPack shape pointer is not aligned"));
+            }
+            let shape = unsafe { core::slice::from_raw_parts(t.shape, ndim) };
+            let mut n: usize = 1;
+            for &d in shape {
+                if d < 0 {
+                    return Err(PyValueError::new_err("negative DLPack dimension"));
+                }
+                let dim = usize::try_from(d)
+                    .map_err(|_| PyValueError::new_err("DLPack size overflow"))?;
+                n = n
+                    .checked_mul(dim)
+                    .ok_or_else(|| PyValueError::new_err("DLPack size overflow"))?;
+            }
+            if !t.strides.is_null() && n > 0 {
+                if !t.strides.is_aligned() {
+                    return Err(PyValueError::new_err(
+                        "DLPack strides pointer is not aligned",
+                    ));
+                }
+                let strides = unsafe { core::slice::from_raw_parts(t.strides, ndim) };
+                let mut expected: i64 = 1;
+                for i in (0..ndim).rev() {
+                    if shape[i] > 1 && strides[i] != expected {
+                        return Err(PyValueError::new_err("DLPack tensor must be C-contiguous"));
+                    }
+                    expected = expected
+                        .checked_mul(shape[i])
+                        .ok_or_else(|| PyValueError::new_err("DLPack stride product overflow"))?;
+                }
+            }
+            n
+        };
+        let (elem, align) = match (t.dtype.code, t.dtype.bits) {
+            (2, 64) => (8usize, 8usize),
+            (2, 32) => (4usize, 4usize),
+            (2, 16) | (4, 16) => (2usize, 2usize),
+            _ => (0usize, 1usize),
+        };
+        if t.byte_offset > isize::MAX as u64 {
+            return Err(PyValueError::new_err(
+                "DLPack byte_offset exceeds addressable storage",
+            ));
+        }
+        let offset = t.byte_offset as usize;
+        let base = if numel == 0 {
+            core::ptr::null()
+        } else if t.data.is_null() {
+            return Err(PyValueError::new_err("DLPack data pointer is null"));
+        } else {
+            let start = (t.data as usize)
+                .checked_add(offset)
+                .ok_or_else(|| PyValueError::new_err("DLPack data address overflow"))?;
+            if elem != 0 {
+                let nbytes = numel.checked_mul(elem).ok_or_else(|| {
+                    PyValueError::new_err("DLPack size exceeds addressable storage")
+                })?;
+                if nbytes > isize::MAX as usize || start.checked_add(nbytes).is_none() {
+                    return Err(PyValueError::new_err(
+                        "DLPack size exceeds addressable storage",
+                    ));
+                }
+                // `align` is 1, 2, 4, or 8. A bit test stays MSRV-1.89 clean and
+                // does not trip `clippy::manual_is_multiple_of`.
+                if align != 1 && start & (align - 1) != 0 {
+                    return Err(PyValueError::new_err(
+                        "DLPack data pointer is not aligned for its dtype",
+                    ));
+                }
+            }
+            t.data.cast::<u8>().wrapping_add(offset)
+        };
+        (numel, base, t.dtype.code, t.dtype.bits)
+    };
+    if !matches!((code, bits), (2, 64) | (2, 32) | (2, 16) | (4, 16)) {
         return Err(PyValueError::new_err(
-            "DLPack tensor must reside on CPU with lanes == 1",
+            "unsupported DLPack dtype (supported: float64, float32, float16, bfloat16)",
         ));
     }
-    let ndim = t.ndim as usize;
-    let numel = if ndim == 0 {
-        1
-    } else {
-        let shape = unsafe { core::slice::from_raw_parts(t.shape, ndim) };
-        let mut n: usize = 1;
-        for &d in shape {
-            if d < 0 {
-                return Err(PyValueError::new_err("negative DLPack dimension"));
-            }
-            n = n
-                .checked_mul(d as usize)
-                .ok_or_else(|| PyValueError::new_err("DLPack size overflow"))?;
-        }
-        if !t.strides.is_null() && n > 0 {
-            let strides = unsafe { core::slice::from_raw_parts(t.strides, ndim) };
-            let mut expected: i64 = 1;
-            for i in (0..ndim).rev() {
-                if shape[i] > 1 && strides[i] != expected {
-                    return Err(PyValueError::new_err("DLPack tensor must be C-contiguous"));
-                }
-                expected *= shape[i];
-            }
-        }
-        n
-    };
-    let base = if numel == 0 {
-        core::ptr::null()
-    } else {
-        unsafe { (t.data as *const u8).add(t.byte_offset as usize) }
-    };
-    Ok((guard, numel, base, t.dtype.code, t.dtype.bits))
+    // Mark the capsule consumed only after validation succeeds.
+    let renamed = unsafe { pyo3::ffi::PyCapsule_SetName(cap.as_ptr(), c"used_dltensor".as_ptr()) };
+    if renamed != 0 {
+        return Err(PyErr::fetch(py));
+    }
+    Ok((OwnedDlpack(ptr), numel, base, code, bits))
 }
 
 #[pyfunction]
@@ -1782,5 +2562,12 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_robust_complex_div, m)?)?;
     m.add_function(wrap_pyfunction!(py_safe_givens, m)?)?;
     m.add_function(wrap_pyfunction!(py_mgs2_reorthogonalize, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sym_gev_exact_residual, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sym_gev_exact_rayleigh, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sym_gev_b_orthonormalize, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sym_gev_subset_refine, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sym_gev_subset_refine_block2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ogita_aishima_sygev_refine, m)?)?;
+    m.add_function(wrap_pyfunction!(py_spd_solve_refine, m)?)?;
     Ok(())
 }

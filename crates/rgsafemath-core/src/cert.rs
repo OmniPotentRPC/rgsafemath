@@ -17,7 +17,15 @@ pub fn gamma(n: usize) -> f64 {
     if nu >= 1.0 {
         return f64::INFINITY;
     }
-    nu / (1.0 - nu)
+    let q = nu / (1.0 - nu);
+    // fl(nu / (1 - nu)) can round down. For every integer n < 2^53 both
+    // nu and (1 - nu) are exact, so a single division is the only rounding.
+    // One ulp upward is therefore an upper bound on the real gamma_n.
+    if q.is_finite() && q > 0.0 {
+        q.next_up()
+    } else {
+        q
+    }
 }
 
 /// Forward-error class count \(\mathcal{E}_D\) for subtraction-free positive
@@ -186,21 +194,48 @@ impl Interval {
     }
 
     /// Verified interval addition `self + other`.
+    ///
+    /// Finite operands always use directed rounding, including signed zeros.
+    /// The zero short-circuit stays only for a non-finite operand, so
+    /// `NaN + 0` still returns the non-finite interval.
     #[inline]
     pub fn add_interval(self, other: Self) -> Self {
-        if other.is_zero() {
-            return self;
-        }
-        if self.is_zero() {
-            return other;
-        }
         if self.is_finite() && other.is_finite() {
             return Self {
                 lo: add_directed::<false>(self.lo, other.lo),
                 hi: add_directed::<true>(self.hi, other.hi),
             };
         }
-        Self::widen(self.lo + other.lo).join(Self::widen(self.hi + other.hi))
+        if other.is_zero() {
+            return self;
+        }
+        if self.is_zero() {
+            return other;
+        }
+        if self.lo.is_nan() || self.hi.is_nan() || other.lo.is_nan() || other.hi.is_nan() {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
+        }
+        // Opposite infinities are not a real sum. The whole line still
+        // encloses every defined finite value of the other corners.
+        let lo_opp = self.lo.is_infinite()
+            && other.lo.is_infinite()
+            && self.lo.is_sign_negative() != other.lo.is_sign_negative();
+        let hi_opp = self.hi.is_infinite()
+            && other.hi.is_infinite()
+            && self.hi.is_sign_negative() != other.hi.is_sign_negative();
+        if lo_opp || hi_opp {
+            return Self {
+                lo: f64::NEG_INFINITY,
+                hi: f64::INFINITY,
+            };
+        }
+        Self {
+            lo: add_endpoint::<false>(self.lo, other.lo),
+            hi: add_endpoint::<true>(self.hi, other.hi),
+        }
     }
 
     /// Verified interval subtraction `self - other`.
@@ -210,33 +245,39 @@ impl Interval {
     }
 
     /// Verified interval multiplication `self * other` (subnormal-underflow safe).
+    ///
+    /// Finite factors, including signed zeros, use directed endpoint products.
+    /// `+0 * -1` is `-0`, not a canonical `+0`.
     #[inline]
     pub fn mul_interval(self, other: Self) -> Self {
-        if (self.is_zero() && other.is_finite()) || (other.is_zero() && self.is_finite()) {
-            return Self::point(0.0);
-        }
         if self.is_finite() && other.is_finite() {
             return finite_mul(self, other);
         }
-        let mut acc = Self {
-            lo: f64::INFINITY,
-            hi: f64::NEG_INFINITY,
-        };
+        if self.lo.is_nan() || self.hi.is_nan() || other.lo.is_nan() || other.hi.is_nan() {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
+        }
+        let mut acc: Option<Self> = None;
         for x in [self.lo, self.hi] {
             for y in [other.lo, other.hi] {
-                let p = x * y;
-                let prod = if p == 0.0 && x != 0.0 && y != 0.0 {
-                    Self {
-                        lo: (-0.0_f64).next_down(),
-                        hi: 0.0_f64.next_up(),
-                    }
-                } else {
-                    Self::widen(p)
+                let Some(prod) = mul_corner(x, y) else {
+                    continue;
                 };
-                acc = acc.join(prod);
+                acc = Some(match acc {
+                    None => prod,
+                    Some(prev) => prev.join(prod),
+                });
             }
         }
-        acc
+        match acc {
+            Some(iv) => iv,
+            None => Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            },
+        }
     }
 
     /// Verified division by a nonzero finite scalar `d`.
@@ -259,25 +300,21 @@ impl Interval {
                 hi: div_directed::<true>(hi, d),
             };
         }
-        let lo_q = self.lo / d;
-        let hi_q = self.hi / d;
-        let lo_iv = if lo_q == 0.0 && self.lo != 0.0 {
-            Self {
-                lo: (-0.0_f64).next_down(),
-                hi: 0.0_f64.next_up(),
-            }
+        if self.lo.is_nan() || self.hi.is_nan() {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
+        }
+        let (lo, hi) = if d > 0.0 {
+            (self.lo, self.hi)
         } else {
-            Self::widen(lo_q)
+            (self.hi, self.lo)
         };
-        let hi_iv = if hi_q == 0.0 && self.hi != 0.0 {
-            Self {
-                lo: (-0.0_f64).next_down(),
-                hi: 0.0_f64.next_up(),
-            }
-        } else {
-            Self::widen(hi_q)
-        };
-        lo_iv.join(hi_iv)
+        Self {
+            lo: div_endpoint::<false>(lo, d),
+            hi: div_endpoint::<true>(hi, d),
+        }
     }
 
     /// Enclose the range of `x^2` for `x` in this interval (unlike independent `X * X`).
@@ -387,6 +424,16 @@ mod soft_round {
     }
 
     #[inline(always)]
+    fn exact_zero_sum<const UP: bool>(a: f64, b: f64) -> f64 {
+        // IEEE 754: x + x keeps the sign of x, including signed zero.
+        // Every other exact zero is -0 under roundDown and +0 under roundUp.
+        if a.to_bits() == b.to_bits() {
+            return a;
+        }
+        if UP { 0.0 } else { -0.0 }
+    }
+
+    #[inline(always)]
     pub(super) fn add_directed<const UP: bool>(a: f64, b: f64) -> f64 {
         let p = a + b;
         if !p.is_finite() {
@@ -400,6 +447,11 @@ mod soft_round {
         // FastTwoSum. The binary64 addition residual is representable, including
         // gradual underflow, whenever the rounded sum is finite.
         let err = small - (p - large);
+        // A zero residual means the sum is exact. Round-to-nearest still
+        // collapses 1 + -1 and +0 + -0 to +0, which is not roundDown.
+        if p == 0.0 && err == 0.0 {
+            return exact_zero_sum::<UP>(a, b);
+        }
         round_with_residual::<UP>(p, err)
     }
 
@@ -499,7 +551,11 @@ mod soft_round {
             if in_dekker_band(a) && in_dekker_band(b) {
                 return dekker_err(a, b, p);
             }
-            if a.is_normal() && b.is_normal() && p.is_normal() {
+            // The minimum normal binade is excluded. A midpoint just below
+            // 2^-1022 can round to 2^-1022 while the unit-mantissa product
+            // is exact, so a zero residual would skip the outward step.
+            if a.is_normal() && b.is_normal() && p.is_normal() && ((p.to_bits() >> 52) & 0x7ff) >= 2
+            {
                 let m1 = norm_mant_abs(a);
                 let m2 = norm_mant_abs(b);
                 let mp = m1 * m2;
@@ -533,7 +589,10 @@ mod soft_round {
                 let err = (a - hi) - lo;
                 return f64::from_bits(err.to_bits() ^ (b.to_bits() & SIGN_BIT));
             }
-            if a.is_normal() && b.is_normal() && q.is_normal() {
+            // Same minimum-normal exclusion as multiplication: a zero
+            // mantissa residual is not proof of an exact quotient there.
+            if a.is_normal() && b.is_normal() && q.is_normal() && ((q.to_bits() >> 52) & 0x7ff) >= 2
+            {
                 let m1 = norm_mant_abs(a);
                 let m2 = norm_mant_abs(b);
                 let mq = m1 / m2;
@@ -675,6 +734,60 @@ fn div_directed<const UP: bool>(a: f64, b: f64) -> f64 {
 }
 
 #[inline]
+fn add_endpoint<const UP: bool>(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a.is_infinite() {
+        return a;
+    }
+    if b.is_infinite() {
+        return b;
+    }
+    add_directed::<UP>(a, b)
+}
+
+fn div_endpoint<const UP: bool>(a: f64, d: f64) -> f64 {
+    if a.is_nan() {
+        return f64::NAN;
+    }
+    if a.is_infinite() {
+        let neg = a.is_sign_negative() ^ d.is_sign_negative();
+        return if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    div_directed::<UP>(a, d)
+}
+
+fn mul_corner(x: f64, y: f64) -> Option<Interval> {
+    if x.is_nan() || y.is_nan() {
+        return None;
+    }
+    if x == 0.0 || y == 0.0 {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let z = x * y;
+        return Some(Interval { lo: z, hi: z });
+    }
+    if !x.is_finite() || !y.is_finite() {
+        let neg = x.is_sign_negative() ^ y.is_sign_negative();
+        let inf = if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+        return Some(Interval { lo: inf, hi: inf });
+    }
+    Some(Interval {
+        lo: mul_directed::<false>(x, y),
+        hi: mul_directed::<true>(x, y),
+    })
+}
+
 fn finite_mul(a: Interval, b: Interval) -> Interval {
     let pair = if a.lo >= 0.0 {
         if b.lo >= 0.0 {

@@ -35,7 +35,8 @@ runtime AVX-512F dispatch):
 
 Compiled =librgsafemath.so= is audited against 210--216-bit =mpmath=.
 Audits run =scripts/certify/verify_ulp.py=.
-Binary checks also run =scripts/certify/audit_v020_binary_ulp.py=:
+Binary checks also run =scripts/certify/audit_v020_binary_ulp.py=.
+Logarithm maxima are observed peaks of current =elem.rs= under hardware FMA:
 
 | Kernel | Domain / points | Max ULP | Poly / Rational supnorm |
 |--------+-----------------+---------+-------------------------|
@@ -43,9 +44,9 @@ Binary checks also run =scripts/certify/audit_v020_binary_ulp.py=:
 | =expm1_certified= | 100,006 | 0.5108 | 1.20e-20 |
 | =atan_certified= | 100,216 | 0.5000 | 2.00e-22 |
 | =half_minus_atan_over_pi= | 100,246 (up to =3.9e300=) | 0.5000 | 2.00e-22 |
-| =ln_reduced= | =[1, 2)= | 0.9661 | 6.00e-17 |
-| =ln_certified= | Full binary64 | 1.2032 | 6.00e-17 |
-| =ln1p_certified= | =(-1, inf)= | 1.2526 | 6.00e-17 |
+| =ln_reduced= | =[1, 2)= | 0.9881 | 6.00e-17 |
+| =ln_certified= | Full binary64 | 1.4061 | 6.00e-17 |
+| =ln1p_certified= | =(-1, inf)= | 1.7650 | 6.00e-17 |
 | =erfcx_certified= | 7,001 on =[0, 1e150]= | 0.5074 | 1.09e-18 (Mobius (11,11)) |
 | =erfc_certified= | 5,000 on =[-5, 27.25]= | 0.6181 | 1.09e-18 (subnormal-exact) |
 | =erf_certified= | 4,001 on =[-6, 6]= | 0.7421 | 6.66e-20 (Sollya deg-19) |
@@ -127,10 +128,17 @@ A cell of =--= marks kernels not wrapped in Fortran.
   Canonical quiet NaN is =0x7ff8_0000_0000_0000=.
   =repro_sum= is reproducible finite summation: one nearest-even rounding.
   It is invariant under permutation and partition.
-  =repro_dot= is not that contract.
-  Ordinary products use =two_prod= plus =ReproAcc=.
-  Underflow and overflow cancellation use a lazy exact base-2^-2148 accumulator.
-  Both finish with the same single rounding and canonical NaN.
+  =repro_dot= rounds the exact dot once, to nearest even.
+  It is not the 552-byte =repro_sum= partition.
+  Ordinary products call =two_prod_fma= and then =ReproAcc= (hardware FMA under
+  =std=, Veltkamp-Dekker =two_prod= under =no_std=).
+  Products outside =[54, 2046]= use a lazy exact base-2^-2148 accumulator.
+  The band includes subnormals, underflow, overflow, and cancellation.
+  Under =no_std= the fast band is tighter.
+  Biased operand exponents run from 1 through 2018.
+  A rounded product exponent must stay below 2044.
+  Both paths finish with one nearest-even rounding.
+  Any NaN is the canonical quiet NaN.
   On AVX-512F hosts, =ReproAcc::add_slice= runs an adaptive 2-limb vector pass.
   That handles same-limb streams with signed-mantissa lanes.
   Mixed-exponent streams (=std=, >= 2048 values left) use 4096 buckets.
@@ -284,7 +292,8 @@ The =MPI_Op= is commutative.
 The root rounds only after that reduction.
 Garner reconstruction stays inside the finalize step.
 
-=goal_cert_gp_posterior= returns sharp Loewner mean and variance intervals.
+=goal_cert_gp_posterior= returns outward-rounded Loewner intervals.
+The intervals cover the mean and the variance.
 It certifies an approximate solve of SPD =K >= diag(noise_floor) > 0=.
 A coarse Ozaki-II Cholesky factor is one allowed preconditioner.
 It does not have to be a factor of =K=.
@@ -408,3 +417,56 @@ Each tree node rounds once, nearest even.
 That is not =repro_sum=, which rounds one exact sum.
 The three languages are backed by the same Rust engine.
 No BLAS, JAX, device execution, or compiler rewrite is involved here.
+
+* Certified symmetric generalized eigenpairs and SPD refinement
+
+The =eig_cert= module refines symmetric pencils =A x = lam B x=.
+=B= is symmetric positive definite.
+There is no binary64 Householder reduction.
+A column residual =r = (A - lam B) x= is an exact triple product.
+It is held in a 100-limb superaccumulator (base =3 * (-1074)=).
+Each product is split into 53-bit chunks, added with no intermediate rounding,
+and rounded once, nearest even.
+This is not =ReproAcc= and not =two_prod_fma=.
+
+- =sym_gev_exact_residual= and =sym_gev_exact_residual_colmajor= (C11 =rgsafemath_sym_gev_exact_residual= and =_cm=):
+  =R = A X - B X diag(lambda)= for row-major or column-major =X=.
+- =sym_gev_exact_rayleigh= (C11 =rgsafemath_sym_gev_exact_rayleigh=):
+  =(lambda, x^T A x, x^T B x)=.
+  The quotient rounds once after the two exact forms.
+- =sym_gev_b_orthonormalize_colmajor= (C11
+  =rgsafemath_sym_gev_b_orthonormalize_cm=, Fortran =sym_gev_b_orthonormalize=):
+  two-pass modified Gram-Schmidt in the exact =B=-inner product.
+- =sym_gev_subset_refine= and =sym_gev_subset_refine_colmajor= share one step.
+  C11 is =rgsafemath_sym_gev_subset_refine_cm=.
+  Fortran is =sym_gev_subset_refine=.
+  Python is =sym_gev_subset_refine=.
+  The step is an equilibrated bordered Newton update.
+  Factorization is symmetric Bunch-Kaufman =LDL^T=.
+  The kernel is =no_std + alloc= and uses no external BLAS.
+- =sym_gev_subset_refine_block2_colmajor= uses the same bordered Newton step.
+  =B= is =blkdiag(S11, S11)= with =n = 2 * nb=.
+  C11 is =rgsafemath_sym_gev_subset_refine_block2_cm=.
+  Fortran is =sym_gev_subset_refine_block2=.
+  Python is =sym_gev_subset_refine_block2=.
+  =l11_cm= is the column-major Cholesky factor of =D_s S11 D_s=.
+  The full overlap is not allocated.
+  A dense pivot panel uses a contiguous axpy.
+  A full Newton step can reuse its =LDL^T= factor.
+  Reuse applies when =lambda= stays within =1e-8=.
+  The relative residual must also stay within =1e-8=.
+- =ogita_aishima_sygev_refine= is full-spectrum Ogita-Aishima =RefSyGev=.
+  =ogita_aishima_sygev_refine_colmajor= is the column-major form.
+  C11 is =rgsafemath_ogita_aishima_sygev_refine_cm=.
+  Projected products use =gemm_exact_residual=.
+- =spd_solve_refine= and =spd_solve_refine_colmajor= refine =A X = B=.
+  C11 is =rgsafemath_spd_solve_refine_cm=.
+  The solver is equilibrated SPD Cholesky plus =gemm_exact_residual=.
+
+=GevRefineReport= is =iters_used=, =max_rel_residual=, =max_b_orth_err=,
+=weyl_eig_bounds= (=||r_k||_{B^{-1}}=), =kato_temple_bounds=, and =converged=.
+=ExactGevError= is =Shape=, =NonFinite=, =NonPositiveOverlap=, =PivotBreakdown=,
+or =NotConverged= (a zero bordered symmetric pivot).
+C++20 adds pointer and =std::span= overloads of the =_cm= entry points.
+Fortran 2008 (=use rgsafemath=) passes column-major arrays.
+Python takes row-major NumPy arrays and returns the same report fields.

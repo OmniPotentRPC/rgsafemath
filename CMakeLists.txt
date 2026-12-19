@@ -101,9 +101,9 @@ if(RGSAFEMATH_BUILD_TESTS)
           OUTPUT_STRIP_TRAILING_WHITESPACE
           ERROR_STRIP_TRAILING_WHITESPACE
         )
-        set(RGSAFEMATH_MPIEXEC_VERSION "${RGSAFEMATH_MPIEXEC_OUT}${RGSAFEMATH_MPIEXEC_ERR}")
+        string(TOLOWER "${RGSAFEMATH_MPIEXEC_OUT} ${RGSAFEMATH_MPIEXEC_ERR} ${MPI_C_LIBRARY_VERSION_STRING} ${MPI_C_LIBRARIES} ${MPIEXEC_EXECUTABLE}" RGSAFEMATH_MPI_PROBE)
         set(RGSAFEMATH_MPI_LAUNCH ${MPIEXEC_NUMPROC_FLAG} 4)
-        if(RGSAFEMATH_MPIEXEC_VERSION MATCHES "Open MPI|OpenRTE|PRRTE|PRTE")
+        if(RGSAFEMATH_MPI_PROBE MATCHES "open mpi|openmpi|openrte|prrte|prte")
           set(RGSAFEMATH_MPI_LAUNCH --bind-to none --oversubscribe ${MPIEXEC_NUMPROC_FLAG} 4)
         endif()
         add_test(
@@ -111,7 +111,10 @@ if(RGSAFEMATH_BUILD_TESTS)
           COMMAND "${MPIEXEC_EXECUTABLE}" ${RGSAFEMATH_MPI_LAUNCH}
                   $<TARGET_FILE:mpi_output_lattice_test>
         )
-        set_tests_properties(mpi_output_lattice_test PROPERTIES PROCESSORS 4)
+        set_tests_properties(mpi_output_lattice_test PROPERTIES
+          PROCESSORS 4
+          ENVIRONMENT "PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe;OMPI_MCA_rmaps_base_oversubscribe=1"
+        )
       endif()
     endif()
   endif()

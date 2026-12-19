@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from ._rgsafemath import (
-    __version__,
     OrderedF64,
+    __version__,
     py_acos_certified,
     py_acute_angle_rad,
     py_angle_rad,
@@ -24,6 +26,9 @@ from ._rgsafemath import (
     py_cospi_certified,
     py_cospi_certified_slice,
     py_csr_dot2_residual,
+    py_dispatcher_reset,
+    py_dispatcher_set_policy,
+    py_dispatcher_stats,
     py_dlpack_dot2,
     py_dlpack_repro_dot,
     py_dlpack_repro_sum,
@@ -39,11 +44,7 @@ from ._rgsafemath import (
     py_erfcx_certified_slice,
     py_exact_dot,
     py_exact_fma,
-    py_dispatcher_reset,
-    py_dispatcher_set_policy,
-    py_dispatcher_stats,
     py_exact_gemm,
-    py_hardware_topology,
     py_exact_sum,
     py_exact_sum_sign,
     py_exp_certified,
@@ -63,6 +64,7 @@ from ._rgsafemath import (
     py_gram_upper_ozaki_ii,
     py_gram_upper_u64,
     py_half_minus_atan_over_pi,
+    py_hardware_topology,
     py_kahan_triangle_area,
     py_lambert_w0_certified,
     py_lambert_wm1_certified,
@@ -74,6 +76,7 @@ from ._rgsafemath import (
     py_log_sinh_positive,
     py_log_sum_exp_certified,
     py_mgs2_reorthogonalize,
+    py_ogita_aishima_sygev_refine,
     py_one_minus_sum,
     py_ozaki2_dot,
     py_ozaki2_gemm,
@@ -94,11 +97,17 @@ from ._rgsafemath import (
     py_sinpi_certified,
     py_sinpi_certified_slice,
     py_solve_quadratic_real,
+    py_spd_solve_refine,
     py_subspace_angles_rad,
     py_sum2,
     py_sum_bf16,
     py_sum_f16,
     py_sum_k,
+    py_sym_gev_b_orthonormalize,
+    py_sym_gev_exact_rayleigh,
+    py_sym_gev_exact_residual,
+    py_sym_gev_subset_refine,
+    py_sym_gev_subset_refine_block2,
     py_unit_roundoff,
     py_verify_no_fp_contraction,
     py_welford_stats,
@@ -669,6 +678,125 @@ def mgs2_reorthogonalize(q: ArrayLike) -> tuple[NDArray[np.float64], int]:
     return py_mgs2_reorthogonalize(_as_f64_2d(q))
 
 
+def sym_gev_exact_residual(
+    a: ArrayLike, b: ArrayLike, x: ArrayLike, lam: ArrayLike
+) -> NDArray[np.float64]:
+    """Exact residual ``A @ X - B @ X @ diag(lam)``, rounded once.
+
+    ``X`` is row-major ``(n, m)`` and ``lam`` has length ``m``.
+    """
+    return py_sym_gev_exact_residual(
+        _as_f64_2d(a), _as_f64_2d(b), _as_f64_2d(x), _as_f64_1d(lam)
+    )
+
+
+def sym_gev_exact_rayleigh(
+    a: ArrayLike, b: ArrayLike, x: ArrayLike
+) -> tuple[float, float, float]:
+    """Exact Rayleigh quotient ``(lambda, x^T A x, x^T B x)``."""
+    lam, xax, xbx = py_sym_gev_exact_rayleigh(_as_f64_2d(a), _as_f64_2d(b), _as_f64_1d(x))
+    return float(lam), float(xax), float(xbx)
+
+
+def sym_gev_b_orthonormalize(
+    b: ArrayLike, x: ArrayLike
+) -> tuple[NDArray[np.float64], float]:
+    """Two-pass ``B``-orthonormalization of a row-major ``(n, m)`` basis.
+
+    Returns the orthonormal basis and ``max |x_i^T B x_j - delta_ij|``.
+    """
+    x_orth, err = py_sym_gev_b_orthonormalize(_as_f64_2d(b), _as_f64_2d(x))
+    return x_orth, float(err)
+
+
+def sym_gev_subset_refine(
+    a: ArrayLike,
+    b: ArrayLike,
+    x: ArrayLike,
+    lam: ArrayLike,
+    max_iters: int = 4,
+    tol: float = 1e-13,
+) -> dict[str, Any]:
+    """Refine selected symmetric definite eigenpairs. ``X`` is row-major ``(n, m)``."""
+    return py_sym_gev_subset_refine(
+        _as_f64_2d(a),
+        _as_f64_2d(b),
+        _as_f64_2d(x),
+        _as_f64_1d(lam),
+        int(max_iters),
+        float(tol),
+    )
+
+
+def sym_gev_subset_refine_block2(
+    a: ArrayLike,
+    s11: ArrayLike,
+    l11: ArrayLike,
+    d_scale: ArrayLike,
+    x: ArrayLike,
+    lam: ArrayLike,
+    max_iters: int = 4,
+    tol: float = 1e-13,
+) -> dict[str, Any]:
+    """Refine eigenpairs for ``B = blkdiag(S11, S11)`` with ``n = 2 * nb``.
+
+    ``l11`` is the lower Cholesky factor of ``D_s @ S11 @ D_s``. ``X`` is
+    row-major ``(n, m)``. The report matches ``sym_gev_subset_refine``.
+    """
+    return py_sym_gev_subset_refine_block2(
+        _as_f64_2d(a),
+        _as_f64_2d(s11),
+        _as_f64_2d(l11),
+        _as_f64_1d(d_scale),
+        _as_f64_2d(x),
+        _as_f64_1d(lam),
+        int(max_iters),
+        float(tol),
+    )
+
+
+def ogita_aishima_sygev_refine(
+    a: ArrayLike,
+    b: ArrayLike,
+    x: ArrayLike,
+    lam: ArrayLike,
+    max_iters: int = 8,
+    tol: float = 1e-13,
+) -> dict[str, Any]:
+    """Full-spectrum Ogita-Aishima refinement. ``X`` is row-major ``(n, n)``."""
+    return py_ogita_aishima_sygev_refine(
+        _as_f64_2d(a),
+        _as_f64_2d(b),
+        _as_f64_2d(x),
+        _as_f64_1d(lam),
+        int(max_iters),
+        float(tol),
+    )
+
+
+def spd_solve_refine(
+    a: ArrayLike,
+    b: ArrayLike,
+    max_iters: int = 4,
+    tol: float = 1e-14,
+) -> tuple[NDArray[np.float64], int, float]:
+    """Solve ``A X = B`` by equilibrated Cholesky and exact-residual refinement.
+
+    ``b`` may be ``(n,)`` or ``(n, nrhs)``. The solution has the same shape.
+    """
+    aa = _as_f64_2d(a)
+    bb = np.ascontiguousarray(b, dtype=np.float64)
+    if bb.ndim == 1:
+        solved, iters, err = py_spd_solve_refine(
+            aa, bb.reshape(-1, 1), int(max_iters), float(tol)
+        )
+        return np.reshape(solved, (-1,)), int(iters), float(err)
+    if bb.ndim != 2:
+        raise ValueError(f"expected 1D or 2D array, got {bb.ndim}D")
+    solved, iters, err = py_spd_solve_refine(aa, bb, int(max_iters), float(tol))
+    return solved, int(iters), float(err)
+
+
 __all__ = [
     "OrderedF64",
     "__version__",
@@ -688,13 +816,13 @@ __all__ = [
     "cospi_certified",
     "cospi_certified_slice",
     "csr_dot2_residual",
+    "dispatcher_reset",
+    "dispatcher_set_policy",
+    "dispatcher_stats",
     "dlpack_dot2",
     "dlpack_repro_dot",
     "dlpack_repro_sum",
     "dlpack_sum2",
-    "dispatcher_reset",
-    "dispatcher_set_policy",
-    "dispatcher_stats",
     "dot2",
     "dot2_dekker",
     "dot_bf16",
@@ -738,6 +866,7 @@ __all__ = [
     "log_sinh_positive",
     "log_sum_exp_certified",
     "mgs2_reorthogonalize",
+    "ogita_aishima_sygev_refine",
     "one_minus_sum",
     "ozaki2_dot",
     "ozaki2_gemm",
@@ -758,11 +887,17 @@ __all__ = [
     "sinpi_certified",
     "sinpi_certified_slice",
     "solve_quadratic_real",
+    "spd_solve_refine",
     "subspace_angles_rad",
     "sum2",
     "sum_bf16",
     "sum_f16",
     "sum_k",
+    "sym_gev_b_orthonormalize",
+    "sym_gev_exact_rayleigh",
+    "sym_gev_exact_residual",
+    "sym_gev_subset_refine",
+    "sym_gev_subset_refine_block2",
     "unit_roundoff",
     "verify_no_fp_contraction",
     "welford_stats",

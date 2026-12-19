@@ -1,16 +1,36 @@
 # Snakemake Slurm profile for rg.terra (Ryzen 9 9950X Zen 5, EESSI 2026.06 via stackhands).
+#
+# Why cluster-generic over snakemake-executor-plugin-slurm on rg.terra:
+#   rg.terra sets AccountingStorageType=accounting_storage/none (sacct binary
+#   installed but disabled) and MinJobAge=30s in /etc/slurm/slurm.conf.
+#   snakemake-executor-plugin-slurm 2.8.0 hits two stall bugs here:
+#   (1) when MinJobAge < 3*init_seconds_before_status_checks (30 < 120 default)
+#       and `which sacct` succeeds, it silently overrides `slurm-status-command:
+#       squeue` back to `sacct`, which fails every poll and yields jobs forever;
+#   (2) even with init=5s, check_active_jobs() backs off up to max_sleep_time=180s
+#       (> MinJobAge=30s) and yields squeue-evicted jobs as still running forever.
+#   cluster-generic polls at a fixed 5s cadence via squeue with an atomic
+#   exit-code sidecar fallback (.snakemake/slurm_status/<jobid>.rc).
+#
 # Usage:
-#   uv run --no-project --with snakemake --with snakemake-executor-plugin-slurm --with pyyaml \
-#     snakemake --profile profiles/terra verify
-executor: slurm
-jobs: 4
+#   uv run --no-project --with snakemake --with snakemake-executor-plugin-cluster-generic --with pyyaml \
+#     snakemake -s workflow/Snakefile --profile profiles/terra verify
+executor: cluster-generic
+cluster-generic-submit-cmd: >-
+  python3 profiles/terra/slurm_submit.py
+  --partition {resources.slurm_partition}
+  --mem-mb {resources.mem_mb}
+  --runtime {resources.runtime}
+  --threads {threads}
+  --rule {rule}
+cluster-generic-status-cmd: python3 profiles/terra/slurm_status.py
+cluster-generic-cancel-cmd: scancel
+seconds-between-status-checks: 5
+jobs: 3
 printshellcmds: true
 rerun-incomplete: true
 latency-wait: 30
-slurm-no-account: true
-slurm-status-command: squeue
-slurm-init-seconds-before-status-checks: 5
 default-resources:
   slurm_partition: cpu
-  mem_mb: 3072
-  runtime: 20
+  mem_mb: 3584
+  runtime: 30

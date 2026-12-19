@@ -52,20 +52,20 @@ struct alignas(16) dd64 {
     [[nodiscard]] constexpr dd64 operator+() const noexcept { return *this; }
 
     RGSAFEMATH_EIGEN_NO_CONTRACT static inline EftPair quick_two_sum(double a, double b) noexcept {
-        const double s = a + b;
-        const double e = b - (s - a);
+        const double s = detail::round_barrier(a + b);
+        const double e = b - detail::round_barrier(s - a);
         return {s, e};
     }
 
     RGSAFEMATH_EIGEN_NO_CONTRACT static inline EftPair two_sum(double a, double b) noexcept {
-        const double s = a + b;
-        const double v = s - a;
-        const double e = (a - (s - v)) + (b - v);
+        const double s = detail::round_barrier(a + b);
+        const double v = detail::round_barrier(s - a);
+        const double e = (a - detail::round_barrier(s - v)) + (b - v);
         return {s, e};
     }
 
     static inline EftPair two_prod(double a, double b) noexcept {
-        const double p = a * b;
+        const double p = detail::round_barrier(a * b);
         const double e = std::fma(a, b, -p);
         return {p, e};
     }
@@ -359,6 +359,17 @@ inline double dot2(const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObject
     if (x.size() != y.size()) {
         throw std::invalid_argument("rgsafemath::eigen::dot2 size mismatch");
     }
+    // Plain Matrix/Array storage is packed, but row-major and column-major
+    // order the same logical entries differently. Vectors are the exception:
+    // Eigen stores every 1 x n vector row-major and every n x 1 vector
+    // column-major, and both sequences are the logical coefficient order.
+    const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
+    const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
+    const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
+    const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
+    if (!(same_shape && same_order) && !(x_vec && y_vec)) {
+        throw std::invalid_argument("rgsafemath::eigen::dot2 layout mismatch");
+    }
     return rgsafemath_dot2(x.data(), y.data(), static_cast<std::size_t>(x.size()));
 }
 
@@ -380,9 +391,7 @@ inline std::pair<RowMatrixXd, RowMatrixXd> ozaki2_gemm(
         static_cast<std::size_t>(b.cols()),
         val.data(),
         bnd.data());
-    if (rc != RGSAFEMATH_OK) {
-        throw std::runtime_error("rgsafemath_ozaki2_gemm failed");
-    }
+    detail::require_ok(rc, "rgsafemath::eigen::ozaki2_gemm failed");
     return {std::move(val), std::move(bnd)};
 }
 

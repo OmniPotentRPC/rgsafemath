@@ -13,11 +13,25 @@
 #include <cstring>
 #include <vector>
 
+static int64_t ulp_ordered(uint64_t bits) {
+  int64_t ai;
+  std::memcpy(&ai, &bits, sizeof(ai));
+  if (ai < 0) {
+    ai = INT64_MIN - ai;
+  }
+  return ai;
+}
+
 static int64_t ulp_dist(double a, double b) {
   uint64_t ua, ub;
   std::memcpy(&ua, &a, 8);
   std::memcpy(&ub, &b, 8);
-  return std::llabs(static_cast<int64_t>(ua) - static_cast<int64_t>(ub));
+  const int64_t oa = ulp_ordered(ua);
+  const int64_t ob = ulp_ordered(ub);
+  if (oa > ob) {
+    return oa - ob;
+  }
+  return ob - oa;
 }
 
 template <class Fn>

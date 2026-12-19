@@ -62,9 +62,9 @@
        <div class="rgsm-metric-sub">L40S (27.5-34.6 TF/s) &amp; RTX 5070 (14.6-19.8 TF/s); 12.5-16.9x GFLOP/J</div>
      </div>
      <div class="rgsm-metric-card">
-       <div class="rgsm-metric-value">&lt;= 0.94 ULP</div>
+       <div class="rgsm-metric-value">1.7650 ULP</div>
        <div class="rgsm-metric-label">216-Bit Audited Kernels</div>
-       <div class="rgsm-metric-sub">17 no_std elementary &amp; special functions; 0.507 ULP Mobius erfcx</div>
+       <div class="rgsm-metric-sub">17 no_std elementary &amp; special functions; erfcx &lt;= 0.5074 ULP, ln1p observed max 1.7650 ULP</div>
      </div>
      <div class="rgsm-metric-card">
        <div class="rgsm-metric-value">21 repos</div>
@@ -74,8 +74,9 @@
    </div>
 #+END_EXPORT
 
-Rust, C11, C++20, Fortran 2008, and Python share all kernel families.
-Python adds SIMD slices, Kahan/SIAM primitives, and PEP 561 typing.
+Rust, C11, C++20, and Python export every kernel family.
+Fortran 2008 binds the same names where a wrapper exists.
+Python adds PEP 561 typing.
 
 * Direct answers to common questions
 
@@ -92,7 +93,7 @@ See @@rst::doc:`explanation/ozaki_and_hardware`@@ or pick a question below.
      </a>
      <a class="rgsm-qa-card" href="explanation/ozaki_and_hardware.html#two-buckets">
        <p class="rgsm-qa-q">Is rgsafemath just FP64 emulation?</p>
-       <p class="rgsm-qa-a">No. Six of seven layers run natively (SIMD EFTs, <code>ReproAcc</code>, &lt;1 ULP special functions, Kahan/SIAM <code>siam.rs</code>, intervals, MPI/UCX/ML bindings). Layer 7 also beats software FP64 double-double on A100 (2.69x) and MI210 (1.64x).</p>
+       <p class="rgsm-qa-a">No. Six of seven layers run natively (SIMD EFTs, <code>ReproAcc</code>, special functions (erfcx &lt;= 0.5074 ULP; ln1p observed max 1.7650 ULP), Kahan/SIAM <code>siam.rs</code>, intervals, MPI/UCX/ML bindings). Layer 7 also beats software FP64 double-double on A100 (2.69x) and MI210 (1.64x).</p>
      </a>
      <a class="rgsm-qa-card" href="explanation/ozaki_and_hardware.html#hardware-instructions">
        <p class="rgsm-qa-q">What instructions beyond MMA are supported?</p>
@@ -100,7 +101,7 @@ See @@rst::doc:`explanation/ozaki_and_hardware`@@ or pick a question below.
      </a>
      <a class="rgsm-qa-card" href="explanation/ozaki_and_hardware.html#hardware-instructions">
        <p class="rgsm-qa-q">Are vector special functions INT8-emulated on L40S?</p>
-       <p class="rgsm-qa-a">No (explicit caveat). <code>erfcx</code>, <code>exp</code>, <code>lambert_w</code>, <code>phi1/2</code>, and <code>sum2</code>/<code>dot2</code> run explicit non-contracted FP64 (<code>--fmad=false</code>) on GPU and SIMD/Highway on CPU to guarantee 0-bit CPU == GPU determinism and &lt; 0.5-1 ULP.</p>
+       <p class="rgsm-qa-a">No (explicit caveat). <code>erfcx</code>, <code>exp</code>, <code>lambert_w</code>, <code>phi1/2</code>, and <code>sum2</code>/<code>dot2</code> run explicit non-contracted FP64 (<code>--fmad=false</code>) on GPU and SIMD/Highway on CPU to guarantee 0-bit CPU == GPU determinism and &lt;= 0.9407 ULP, with erfcx &lt;= 0.5074 ULP.</p>
      </a>
      <a class="rgsm-qa-card" href="reference/kernels.html">
        <p class="rgsm-qa-q">How does this compare with CUB gpu_to_gpu, vanilla xsum, and GEMMul8?</p>
@@ -155,7 +156,8 @@ GPU =ReproAcc= stays at 0 ULP and order-invariant at N=1e5, 1e6, 1e7.
       :link-type: doc
 
       17 ``no_std`` kernels audited on the compiled ``.so``: ``erfcx``
-      (0.507 ULP, 11.45 ns/call), ``exp`` (0.501 ULP), ``lambert_w0/wm1``,
+      (0.507 ULP; scalar 74.7 ns/call, SIMD slice 11.45 ns/call), ``exp``
+      (0.501 ULP), ``lambert_w0/wm1``,
       ``phi1/2``, ``sinpi/cospi``, ``log_sum_exp``.
 
    .. grid-item-card:: 4. Tight 1-ULP Intervals & Dyadic Oracle
@@ -302,6 +304,7 @@ GPU =ReproAcc= stays at 0 ULP and order-invariant at N=1e5, 1e6, 1e7.
 
    howto/fp_contraction_guards
    howto/hpc_mpi_ucx_capnp
+   howto/stackhands_hpc
    howto/ml_compiler_ad_integrations
 
 .. toctree::

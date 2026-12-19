@@ -78,6 +78,18 @@ def test_cuda_contract_or_native_execution() -> None:
         [1.0e16, 1.0, -1.0e16, 2.0, -3.5e-12, 3.5e-12, 7.25], dtype=torch.float64
     )
     x_gpu = x_cpu.to("cuda")
+    # Dtype is checked before the CUDA library lookup, so float32 must
+    # raise TypeError even when RGSAFEMATH_CUDA_OPS_LIB is unset.
+    x32 = torch.tensor([1.0, 2.0, 3.0], device="cuda", dtype=torch.float32)
+    y32 = torch.tensor([1.0, 2.0, 3.0], device="cuda", dtype=torch.float32)
+    with pytest.raises(TypeError, match="float64"):
+        torch_ops.repro_sum(x32)
+    with pytest.raises(TypeError, match="float64"):
+        torch_ops.sum2(x32)
+    with pytest.raises(TypeError, match="float64"):
+        torch_ops.repro_dot(x32, y32)
+    with pytest.raises(TypeError, match="float64"):
+        torch_ops.dot2(x32, y32)
 
     cuda_lib = os.environ.get("RGSAFEMATH_CUDA_OPS_LIB")
     if cuda_lib and pathlib.Path(cuda_lib).is_file():

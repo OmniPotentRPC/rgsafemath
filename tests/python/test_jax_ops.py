@@ -76,7 +76,6 @@ def test_native_mode_works_without_ffi() -> None:
 
 
 def test_repro_rejects_f32_without_silent_downgrade() -> None:
-    _ensure_registered()
     x32 = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
     with pytest.raises(TypeError, match="float64"):
         jax_ops.repro_sum(x32, mode="repro")

@@ -62,13 +62,34 @@ static inline double rgsafemath_lambert_w0_deriv(double z) {
 }
 
 /*
- * Cancellation-free analytic derivative of phi_1(x) = (exp(x) - 1) / x:
- *   phi_1'(x) = (1 + (x - 1) * phi_1(x)) / x = sum_{k>=0} (k+1) x^k / (k+2)!.
+ * Analytic derivative of phi_1(x) = (exp(x) - 1) / x.
+ * For |x| < 0.5 the degree-13 Taylor series is evaluated with fma so the
+ * closed form does not cancel. Outside that interval the closed form is
+ * (1 + (x - 1) * phi_1(x)) / x. x = 0 stays on the series and returns 0.5.
  */
 static inline double rgsafemath_phi1_deriv(double x) {
-    if (fabs(x) < 1.0e-3) {
-        return 0.5 + x * ((1.0 / 3.0) + x * (0.125 + x * ((1.0 / 30.0) +
-               x * ((1.0 / 144.0) + x * ((1.0 / 840.0) + x * (1.0 / 5760.0))))));
+    if (fabs(x) < 0.5) {
+        static const double c[14] = {
+            0x1.0000000000000p-1,
+            0x1.5555555555555p-2,
+            0x1.0000000000000p-3,
+            0x1.1111111111111p-5,
+            0x1.c71c71c71c71cp-8,
+            0x1.3813813813814p-10,
+            0x1.6c16c16c16c17p-13,
+            0x1.71de3a556c734p-16,
+            0x1.4ce19ae67b348p-19,
+            0x1.0cfeb60f94b0ep-22,
+            0x1.8a86a49f629d1p-26,
+            0x1.08db48ebe51c7p-29,
+            0x1.47eaec91c6540p-33,
+            0x1.78af56a4d411bp-37
+        };
+        double acc = c[13];
+        for (int k = 12; k >= 0; --k) {
+            acc = fma(acc, x, c[k]);
+        }
+        return acc;
     }
     double p1 = rgsafemath_phi1_certified(x);
     return (1.0 + (x - 1.0) * p1) / x;
@@ -105,12 +126,12 @@ static rgsafemath_enzyme_rev_1f64_t rgsafemath_enzyme_rev_erfcx(double x, double
     return r;
 }
 
-void *__enzyme_register_derivative_rgsafemath_erfcx[] = {
+static void *__enzyme_register_derivative_rgsafemath_erfcx[] __attribute__((used)) = {
     (void *)rgsafemath_erfcx_certified,
     (void *)rgsafemath_enzyme_fwd_erfcx,
 };
 
-void *__enzyme_register_gradient_rgsafemath_erfcx[] = {
+static void *__enzyme_register_gradient_rgsafemath_erfcx[] __attribute__((used)) = {
     (void *)rgsafemath_erfcx_certified,
     (void *)rgsafemath_enzyme_aug_erfcx,
     (void *)rgsafemath_enzyme_rev_erfcx,
@@ -134,12 +155,12 @@ static rgsafemath_enzyme_rev_1f64_t rgsafemath_enzyme_rev_w0(double z, double do
     return r;
 }
 
-void *__enzyme_register_derivative_rgsafemath_w0[] = {
+static void *__enzyme_register_derivative_rgsafemath_w0[] __attribute__((used)) = {
     (void *)rgsafemath_lambert_w0_certified,
     (void *)rgsafemath_enzyme_fwd_w0,
 };
 
-void *__enzyme_register_gradient_rgsafemath_w0[] = {
+static void *__enzyme_register_gradient_rgsafemath_w0[] __attribute__((used)) = {
     (void *)rgsafemath_lambert_w0_certified,
     (void *)rgsafemath_enzyme_aug_w0,
     (void *)rgsafemath_enzyme_rev_w0,
@@ -163,12 +184,12 @@ static rgsafemath_enzyme_rev_1f64_t rgsafemath_enzyme_rev_phi1(double x, double 
     return r;
 }
 
-void *__enzyme_register_derivative_rgsafemath_phi1[] = {
+static void *__enzyme_register_derivative_rgsafemath_phi1[] __attribute__((used)) = {
     (void *)rgsafemath_phi1_certified,
     (void *)rgsafemath_enzyme_fwd_phi1,
 };
 
-void *__enzyme_register_gradient_rgsafemath_phi1[] = {
+static void *__enzyme_register_gradient_rgsafemath_phi1[] __attribute__((used)) = {
     (void *)rgsafemath_phi1_certified,
     (void *)rgsafemath_enzyme_aug_phi1,
     (void *)rgsafemath_enzyme_rev_phi1,
@@ -176,8 +197,7 @@ void *__enzyme_register_gradient_rgsafemath_phi1[] = {
 
 /* --- 4. rgsafemath_repro_sum & rgsafemath_sum2 (pointer-buffer VJP/JVP) --- */
 static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_repro_sum(
-    const double *xs, const double *dxs, size_t n, size_t dn) {
-    (void)dn;
+    const double *xs, const double *dxs, size_t n) {
     rgsafemath_enzyme_fwd_f64_t r;
     r.val = rgsafemath_repro_sum(xs, n);
     r.dval = rgsafemath_repro_sum(dxs, n);
@@ -185,35 +205,32 @@ static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_repro_sum(
 }
 
 static double rgsafemath_enzyme_aug_repro_sum(
-    const double *xs, double *dxs, size_t n, size_t dn) {
+    const double *xs, double *dxs, size_t n) {
     (void)dxs;
-    (void)dn;
     return rgsafemath_repro_sum(xs, n);
 }
 
 static void rgsafemath_enzyme_rev_repro_sum(
-    const double *xs, double *dxs, size_t n, size_t dn, double dout) {
+    const double *xs, double *dxs, size_t n, double dout) {
     (void)xs;
-    (void)dn;
     for (size_t i = 0; i < n; ++i) {
         dxs[i] += dout;
     }
 }
 
-void *__enzyme_register_derivative_rgsafemath_repro_sum[] = {
+static void *__enzyme_register_derivative_rgsafemath_repro_sum[] __attribute__((used)) = {
     (void *)rgsafemath_repro_sum,
     (void *)rgsafemath_enzyme_fwd_repro_sum,
 };
 
-void *__enzyme_register_gradient_rgsafemath_repro_sum[] = {
+static void *__enzyme_register_gradient_rgsafemath_repro_sum[] __attribute__((used)) = {
     (void *)rgsafemath_repro_sum,
     (void *)rgsafemath_enzyme_aug_repro_sum,
     (void *)rgsafemath_enzyme_rev_repro_sum,
 };
 
 static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_sum2(
-    const double *xs, const double *dxs, size_t n, size_t dn) {
-    (void)dn;
+    const double *xs, const double *dxs, size_t n) {
     rgsafemath_enzyme_fwd_f64_t r;
     r.val = rgsafemath_sum2(xs, n);
     r.dval = rgsafemath_sum2(dxs, n);
@@ -221,27 +238,25 @@ static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_sum2(
 }
 
 static double rgsafemath_enzyme_aug_sum2(
-    const double *xs, double *dxs, size_t n, size_t dn) {
+    const double *xs, double *dxs, size_t n) {
     (void)dxs;
-    (void)dn;
     return rgsafemath_sum2(xs, n);
 }
 
 static void rgsafemath_enzyme_rev_sum2(
-    const double *xs, double *dxs, size_t n, size_t dn, double dout) {
+    const double *xs, double *dxs, size_t n, double dout) {
     (void)xs;
-    (void)dn;
     for (size_t i = 0; i < n; ++i) {
         dxs[i] += dout;
     }
 }
 
-void *__enzyme_register_derivative_rgsafemath_sum2[] = {
+static void *__enzyme_register_derivative_rgsafemath_sum2[] __attribute__((used)) = {
     (void *)rgsafemath_sum2,
     (void *)rgsafemath_enzyme_fwd_sum2,
 };
 
-void *__enzyme_register_gradient_rgsafemath_sum2[] = {
+static void *__enzyme_register_gradient_rgsafemath_sum2[] __attribute__((used)) = {
     (void *)rgsafemath_sum2,
     (void *)rgsafemath_enzyme_aug_sum2,
     (void *)rgsafemath_enzyme_rev_sum2,
@@ -249,22 +264,20 @@ void *__enzyme_register_gradient_rgsafemath_sum2[] = {
 
 /* --- 5. rgsafemath_log_sum_exp_certified (overflow-free softmax VJP) --- */
 static double rgsafemath_enzyme_aug_lse(
-    const double *xs, double *dxs, size_t n, size_t dn) {
+    const double *xs, double *dxs, size_t n) {
     (void)dxs;
-    (void)dn;
     return rgsafemath_log_sum_exp_certified(xs, n);
 }
 
 static void rgsafemath_enzyme_rev_lse(
-    const double *xs, double *dxs, size_t n, size_t dn, double dout) {
-    (void)dn;
+    const double *xs, double *dxs, size_t n, double dout) {
     double lse = rgsafemath_log_sum_exp_certified(xs, n);
     for (size_t i = 0; i < n; ++i) {
         dxs[i] += dout * rgsafemath_exp_certified(xs[i] - lse);
     }
 }
 
-void *__enzyme_register_gradient_rgsafemath_lse[] = {
+static void *__enzyme_register_gradient_rgsafemath_lse[] __attribute__((used)) = {
     (void *)rgsafemath_log_sum_exp_certified,
     (void *)rgsafemath_enzyme_aug_lse,
     (void *)rgsafemath_enzyme_rev_lse,
@@ -272,23 +285,21 @@ void *__enzyme_register_gradient_rgsafemath_lse[] = {
 
 /* --- 6. rgsafemath_dot2 (compensated inner product VJP) --- */
 static double rgsafemath_enzyme_aug_dot2(
-    const double *x, double *dx, const double *y, double *dy, size_t n, size_t dn) {
+    const double *x, double *dx, const double *y, double *dy, size_t n) {
     (void)dx;
     (void)dy;
-    (void)dn;
     return rgsafemath_dot2(x, y, n);
 }
 
 static void rgsafemath_enzyme_rev_dot2(
-    const double *x, double *dx, const double *y, double *dy, size_t n, size_t dn, double dout) {
-    (void)dn;
+    const double *x, double *dx, const double *y, double *dy, size_t n, double dout) {
     for (size_t i = 0; i < n; ++i) {
         dx[i] += dout * y[i];
         dy[i] += dout * x[i];
     }
 }
 
-void *__enzyme_register_gradient_rgsafemath_dot2[] = {
+static void *__enzyme_register_gradient_rgsafemath_dot2[] __attribute__((used)) = {
     (void *)rgsafemath_dot2,
     (void *)rgsafemath_enzyme_aug_dot2,
     (void *)rgsafemath_enzyme_rev_dot2,

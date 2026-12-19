@@ -1,0 +1,99 @@
+# Meson installs the static archive lib/librgsafemath.a, the C and C++ headers
+# under include/, and (build_fortran defaults to true) lib/librgsafemath_f90.a
+# plus rgsafemath.mod and rgsafemath_ffi.mod. There is no librgsafemath.so and
+# no pkg-config file. hwloc is dlopen'd at runtime as libhwloc.so.15.
+# with_mpi=disabled because this recipe is GCCcore, not a gompi variant.
+easyblock = 'MesonNinja'
+
+name = 'rgsafemath'
+version = '0.7.0'
+
+homepage = 'https://rgsafemath.rgoswami.me'
+description = (
+    'Certified IEEE-754 numerical kernels (error-free transformations, Ozaki-II, '
+    'reproducible summation) with a static C ABI.'
+)
+
+toolchain = {'name': 'GCCcore', 'version': '15.2.0'}
+
+github_account = 'OmniPotentRPC'
+source_urls = [GITHUB_SOURCE]
+sources = ['v%(version)s.tar.gz']
+checksums = ['39da5ff90613ba91aed9e4e2a2e5133dce9364b182ced2e105a9521ab2d5cb51']
+
+builddependencies = [
+    ('Python', '3.14.2'),
+    ('Rust', '1.95.0'),
+    ('Meson', '1.10.2'),
+    ('Ninja', '1.13.2'),
+    ('pkgconf', '2.5.1'),
+]
+dependencies = [
+    ('hwloc', '2.13.0'),
+]
+
+# The v0.7.0 tag predates config/eessi_no_host_cmake.ini. Write it before
+# meson setup so a host CMake under /usr/lib/cmake cannot satisfy a dependency.
+# librgsafemath is a custom_target marked build_always_stale, so meson test
+# reruns cargo. pretestopts carries the same RUSTFLAGS as the build.
+preconfigopts = (
+    "mkdir -p config && "
+    "printf '%s\\n' '[binaries]' "
+    "\"cmake = 'cmake-disabled-for-eessi-purity'\" "
+    "> config/eessi_no_host_cmake.ini && "
+)
+prebuildopts = 'RUSTFLAGS="-C linker=gcc -C target-cpu=native" '
+pretestopts = 'RUSTFLAGS="-C linker=gcc -C target-cpu=native" '
+configopts = (
+    '--native-file=%(builddir)s/rgsafemath-%(version)s/config/eessi_no_host_cmake.ini '
+    '-Dwith_mpi=disabled'
+)
+
+runtest = 'meson'
+
+# bin/rgsafemath-verify links the installed static archive and prints 1
+# when rgsafemath_verify_no_fp_contraction succeeds.
+local_verify_c = ' '.join([
+    "printf '%s\\n'",
+    "'#include <stdio.h>'",
+    "'#include \"rgsafemath.h\"'",
+    "'int main(void) {'",
+    "'    int rc = rgsafemath_verify_no_fp_contraction();'",
+    "'    if (rc != 1) { fprintf(stderr, \"verify failed: %d\\\\n\", rc); return 1; }'",
+    "'    printf(\"1\\\\n\");'",
+    "'    return 0;'",
+    "'}'",
+    '> %(builddir)s/rgsafemath-verify.c',
+])
+
+postinstallcmds = [
+    'mkdir -p %(installdir)s/bin',
+    local_verify_c,
+    'gcc -std=c11 -O2 -ffp-contract=off -I%(installdir)s/include '
+    '%(builddir)s/rgsafemath-verify.c %(installdir)s/lib/librgsafemath.a '
+    '-lm -ldl -lpthread -o %(installdir)s/bin/rgsafemath-verify',
+]
+
+sanity_check_paths = {
+    'files': [
+        'bin/rgsafemath-verify',
+        'lib/librgsafemath.a',
+        'lib/librgsafemath_f90.a',
+        'include/rgsafemath.h',
+        'include/rgsafemath_version.h',
+        'include/rgsafemath.hpp',
+        'include/rgsafemath_dlpack.h',
+        'include/rgsafemath_eigen.hpp',
+        'include/rgsafemath_mpi.h',
+        'include/rgsafemath_ucx.h',
+        'include/rgsafemath_enzyme.h',
+        'include/rgsafemath_highway.h',
+        'include/rgsafemath.mod',
+        'include/rgsafemath_ffi.mod',
+    ],
+    'dirs': [],
+}
+
+sanity_check_commands = ['rgsafemath-verify']
+
+moduleclass = 'numlib'

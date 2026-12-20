@@ -9,6 +9,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   - All ten custom ops register vmap, fake, and a single-level autograd kernel, so `torch.func` `grad`, `jacrev`, `jvp`, and `jacfwd` run on the raw ops.
     `jvp(grad(op))` raises instead of returning a silent zero tangent.
     Nested `jvp` and nested reverse transforms such as `jacrev(jacrev(op))` raise too, and `create_graph` double backward is the second-order path.
+    `torch.func` reverse mode on a tensor that plain autograd records raises too, because an outer `backward` would hold the op output fixed.
     `jvp` of a complex sum or dot keeps the imaginary part.
   - `sum2`, `repro_sum`, `dot2`, `repro_dot`, `log_sum_exp`, `ozaki2_matmul`, and `gemm_exact_residual` return float64 for float16, bfloat16, and float32.
     `erfcx`, `erfcx_deriv`, and `lambert_w0` compute in float64 and round once to the input dtype.

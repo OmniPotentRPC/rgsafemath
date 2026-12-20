@@ -159,6 +159,9 @@ The op output carries only the inner reverse level.
 An outer derivative would hold that output fixed and drop the chain.
 For a second derivative, call ``torch.autograd.grad`` with
 ``create_graph=True``.
+``torch.func`` reverse mode is refused on a tensor that autograd records.
+An outer ``backward`` would hold the op output fixed the same way.
+For a first derivative, detach that input or use ``torch.no_grad()``.
 ``jvp`` when the input already requires grad keeps the reverse edge.
 
 Write ONNX

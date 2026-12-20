@@ -16,7 +16,7 @@ Those notes name three replacements.
 Use ``torch.compile`` to speed a model up inside Python.
 Use ``torch.export`` to capture a model and save it.
 Use ExecuTorch for mobile and edge devices.
-This repository does not build an ExecuTorch delegate.
+ExecuTorch delegates live outside this repository.
 
 The statements below were checked against the PyTorch 2.16 docs.
 They were also checked against tag ``v2.16.0`` where noted.
@@ -30,7 +30,7 @@ ONNX is the ``torch.onnx`` page.
 ``TORCHINDUCTOR_BATCH_INVARIANT`` is an environment variable.
 Tag ``v2.16.0`` reads it in ``torch/_inductor/config.py``.
 The runs below used the CPU wheel ``2.16.0+cpu``.
-No GPU was present, and ``nvcc`` was not on ``PATH``.
+Every run here was on CPU.
 
 Stay in one Python process
 --------------------------
@@ -90,7 +90,7 @@ This host has the CPU wheel, so the artifact ran on CPU.
 
 The LibTorch stable ABI is a separate optional library.
 ``scripts/build_stable_torch.py`` writes ``librgsafemath_stable.so``.
-``pip install`` does not build it and does not need a compiler.
+``pip install`` skips it and needs no compiler.
 Set ``RGSAFEMATH_STABLE_LIB`` to that file before import.
 The C++ library then owns the ``rgsafemath::*`` schemas.
 The Python functions still apply the dtype policy.

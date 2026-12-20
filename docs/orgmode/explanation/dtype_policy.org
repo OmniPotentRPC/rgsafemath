@@ -36,10 +36,10 @@ The true float64 derivative, rounded to float16, can differ.
 =sum2=, =repro_sum=, =dot2=, and =repro_dot= accept complex.
 Each half uses the real kernel.
 The product does not conjugate an operand.
-The result is complex128, not a cast back to a narrower complex dtype.
+The result stays complex128.
 The backward is =grad * conj(other)=.
 =erfcx=, =erfcx_deriv=, =lambert_w0=, and =log_sum_exp= reject complex.
-Both GEMMs reject complex.
+Both matrix products reject complex.
 The error is =TypeError=.
 
 * CUDA is float64 only
@@ -48,7 +48,7 @@ A non-float64 CUDA tensor raises =TypeError= before library lookup.
 The message says the CUDA kernel requires float64.
 There is no host copy.
 This revision checked that with a fake CUDA tensor.
-No GPU was present, so no CUDA kernel was launched.
+CUDA kernels have only been checked this way, on CPU.
 
 * Stored sparse coefficients
 

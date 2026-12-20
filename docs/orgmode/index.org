@@ -289,6 +289,7 @@ GPU =ReproAcc= stays at 0 ULP and order-invariant at N=1e5, 1e6, 1e7.
 
    explanation/ozaki_and_hardware
    explanation/architecture_and_math
+   explanation/dtype_policy
 
 .. toctree::
    :maxdepth: 2
@@ -306,6 +307,7 @@ GPU =ReproAcc= stays at 0 ULP and order-invariant at N=1e5, 1e6, 1e7.
    howto/hpc_mpi_ucx_capnp
    howto/stackhands_hpc
    howto/ml_compiler_ad_integrations
+   howto/pytorch_after_torchscript
 
 .. toctree::
    :maxdepth: 2

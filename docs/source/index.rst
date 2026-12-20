@@ -286,6 +286,7 @@ Documentation map
 
    explanation/ozaki_and_hardware
    explanation/architecture_and_math
+   explanation/dtype_policy
 
 .. toctree::
    :maxdepth: 2
@@ -303,6 +304,7 @@ Documentation map
    howto/hpc_mpi_ucx_capnp
    howto/stackhands_hpc
    howto/ml_compiler_ad_integrations
+   howto/pytorch_after_torchscript
 
 .. toctree::
    :maxdepth: 2

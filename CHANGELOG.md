@@ -4,6 +4,15 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **PyTorch paths after TorchScript (`rgsafemath.torch_ops`):**
+  - All ten custom ops register vmap, fake, and a single-level autograd kernel, so `torch.func` `grad`, `jacrev`, `jvp`, and `jacfwd` run on the raw ops. `jvp(grad(op))` raises instead of returning a silent zero tangent.
+  - `sum2`, `repro_sum`, `dot2`, `repro_dot`, `log_sum_exp`, `ozaki2_matmul`, and `gemm_exact_residual` return float64 for float16, bfloat16, and float32. `erfcx`, `erfcx_deriv`, and `lambert_w0` compute in float64 and round once to the input dtype. Complex sums and dots are bilinear and pull back with `grad * conj(other)`. CUDA stays float64-only.
+  - Sparse sums add stored coefficients, including uncoalesced COO duplicates. Reductions on a replicated DTensor return the full certified value on every rank. Nested tensors raise `TypeError`.
+  - `export`, `run_decompositions`, and `aoti_load_package` bit-match eager for every op. `scripts/build_stable_torch.py` is an optional LibTorch stable-ABI library selected with `RGSAFEMATH_STABLE_LIB`. `pip install` does not build it.
+  - `repro_sum` and `repro_dot` keep one bit pattern across order, thread count, `torch.compile`, export, deterministic algorithms, and `TORCHINDUCTOR_BATCH_INVARIANT`. Ozaki Scheme II on `[1e16, 1, -1e16]` times ones returns 0 inside the bound `0x402800000000000b`.
+  - How-to: `docs/orgmode/howto/pytorch_after_torchscript.org`. Dtype rules: `docs/orgmode/explanation/dtype_policy.org`.
+
 ## [0.9.0] - 2026-12-19
 
 ### Added

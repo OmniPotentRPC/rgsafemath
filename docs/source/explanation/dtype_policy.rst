@@ -125,6 +125,6 @@ Dots and elementwise ops materialize dense zeros.
 ``0 * NaN`` is NaN, and ``erfcx(0)`` is 1.
 CPU fake tensors and meta tensors use the abstract kernels.
 A fake CUDA float64 tensor raises ``DeviceContractError``.
-That is the missing-library error, not a host copy.
+That is the missing-library error.
 A fake CUDA float32 tensor raises ``TypeError`` before that lookup.
 Conjugate and negative-bit views are resolved before DLPack.

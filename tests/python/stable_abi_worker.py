@@ -49,6 +49,19 @@ def check_eager() -> None:
     ref_bf = sm.sum_bf16(bits.contiguous().view(torch.uint16).numpy())
     assert bf.dtype == torch.float64
     assert float(bf) == float(ref_bf)
+    raw_bf = torch.ops.rgsafemath.sum2(bits)
+    assert raw_bf.dtype == torch.float64
+    assert float(raw_bf) == float(ref_bf)
+    raw_repro = torch.ops.rgsafemath.repro_sum(bits)
+    assert raw_repro.dtype == torch.float64
+    ref_repro = sm.repro_sum_bf16(bits.contiguous().view(torch.uint16).numpy())
+    assert float(raw_repro) == float(ref_repro)
+    try:
+        torch.ops.rgsafemath.dot2(bits, bits)
+    except RuntimeError as exc:
+        assert "float64" in str(exc)
+    else:
+        raise AssertionError("raw bfloat16 dot2 did not raise")
     half = torch.tensor([65504.0, 65504.0], dtype=torch.float16)
     wide_half = torch_ops.sum2(half)
     assert wide_half.dtype == torch.float64

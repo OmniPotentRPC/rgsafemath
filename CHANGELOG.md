@@ -15,7 +15,8 @@ All notable changes to `rgsafemath` will be documented in this file.
     `lambert_w0`, `log_sum_exp`, and both matrix products reject every CUDA tensor before that dtype check.
     Integers, bools, float8, and mixed dtypes raise `TypeError`.
   - Sparse sums add stored coefficients, including uncoalesced COO duplicates.
-    `coalesce` of `[1e16, 1, -1e16, 2]` is 2. The certified sum of those coefficients is 3.
+    The certified sum of the uncoalesced `[1e16, 1, -1e16, 2]` at one index is 3.
+    `coalesce` first rounds those duplicates with PyTorch's sum and gives 2.
     Reductions on a sharded DTensor gather first and return the full certified value on every rank.
     A `Partial("sum")` input is reduced by PyTorch before that kernel, so the result is not the certified sum of the stored partials.
     Nested tensors raise `TypeError`.

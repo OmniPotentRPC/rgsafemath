@@ -85,7 +85,8 @@ Each loaded package matched the eager bits.
 The build warned that ``Python.h`` was missing.
 The package still loaded.
 The tutorial's separate C++ runner was not compiled.
-A CUDA build of PyTorch would compile for CUDA.
+The tutorial compiles for CUDA only when the tensors are CUDA.
+That also needs a CUDA build of PyTorch.
 This host has the CPU wheel, so the artifact ran on CPU.
 
 The LibTorch stable ABI is a separate optional library.
@@ -100,7 +101,8 @@ This revision built the CPU library.
 Eager, ``torch.func.jvp``, and the ten ``.pt2`` packages matched.
 ``nvcc`` was absent, so the CUDA launchers were not compiled.
 No CUDA kernel was launched.
-Direct ``torch.ops`` on a non-float64 tensor raises ``RuntimeError``.
+With that library loaded, non-float64 ``torch.ops`` raise ``RuntimeError``.
+bfloat16 ``sum2`` and ``repro_sum`` are the kernels that accept another dtype.
 The public functions still return the dtype-policy result.
 
 Replay a CUDA graph
@@ -113,8 +115,10 @@ It also says the overhead reduction is not guaranteed.
 ``backend="cudagraphs"`` is CUDA graphs with AOT Autograd.
 An AOTInductor package can set ``aot_inductor.cudagraphs``.
 Pass it inside ``inductor_configs``.
-``run_with_lazy_cuda_graphs`` captures each new shape once.
-It then replays that capture.
+``run_with_lazy_cuda_graphs`` runs a new input layout eagerly.
+The first call is not a capture.
+The next call captures that layout.
+Later calls replay the capture.
 Compilation fails when the model cannot be captured.
 The tutorial names CPU ops, host syncs, and side streams.
 It also names ``torch.cond``, ``while_loop``, and mutated inputs.

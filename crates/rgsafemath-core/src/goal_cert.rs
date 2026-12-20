@@ -380,29 +380,7 @@ fn sqrt_nonneg(x: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
     }
-    #[cfg(feature = "std")]
-    {
-        x.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        // The bit-halving seed is off by about 2^56 ulps on subnormals.
-        // sqrt(x) = sqrt(x * 2^52) * 2^-26 brings those inputs into the
-        // normal range, where seven Newton steps stay within 1 ulp.
-        let (z, down) = if x < f64::MIN_POSITIVE {
-            (
-                x * f64::from_bits(0x4330_0000_0000_0000),
-                f64::from_bits(0x3e50_0000_0000_0000),
-            )
-        } else {
-            (x, 1.0)
-        };
-        let mut y = f64::from_bits((z.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
-        for _ in 0..7 {
-            y = 0.5 * (y + z / y);
-        }
-        y * down
-    }
+    crate::siam::sqrt_f64(x)
 }
 
 // Outward rounding of the sharp Loewner interval. A nonzero residual entry
@@ -493,16 +471,7 @@ fn product_residual_trusted(a: f64, b: f64) -> bool {
     }
     let ea = floor_log2(a.abs());
     let eb = floor_log2(b.abs());
-    if ea + eb < -970 {
-        return false;
-    }
-    // Outside this band the no_std software FMA falls back to a*b+c,
-    // whose residual against the rounded product is identically zero.
-    #[cfg(not(feature = "std"))]
-    if !(-479..=479).contains(&ea) || !(-479..=479).contains(&eb) {
-        return false;
-    }
-    true
+    ea + eb >= -970
 }
 #[inline(always)]
 fn mul_up(a: f64, b: f64) -> f64 {
@@ -621,18 +590,10 @@ fn half_down(x: f64) -> f64 {
     if p + p == x { p } else { next_down(p) }
 }
 #[inline(always)]
-fn reciprocal_fma_trusted(d: f64, inv: f64) -> bool {
-    let ed = floor_log2(d.abs());
-    let ei = floor_log2(inv.abs());
-    #[cfg(feature = "std")]
-    {
-        let _ = (ed, ei);
-        true
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        (-479..=479).contains(&ed) && (-479..=479).contains(&ei)
-    }
+fn reciprocal_fma_trusted(_d: f64, _inv: f64) -> bool {
+    // Both std hardware FMA and no_std software_fma compute the exact IEEE-754
+    // fused multiply-add across the entire binary64 exponent range.
+    true
 }
 #[inline(always)]
 fn inv_up(d: f64) -> f64 {

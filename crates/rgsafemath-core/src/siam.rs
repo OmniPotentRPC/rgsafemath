@@ -44,7 +44,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::eft::{Sum2, dot2, two_prod, two_prod_fma, two_sum};
+use crate::eft::{
+    Sum2, dot2, reduce_lanes4, reduce_lanes8, reduce_lanes16, two_prod, two_prod_fma, two_sum,
+};
 use crate::elem::{
     atan_certified, copysign_f64, exp_certified, expm1_certified, ln_certified, ln1p_certified,
 };
@@ -331,56 +333,65 @@ unsafe fn blue_norm2_pass_avx512(x: &[f64]) -> (f64, Sum2) {
     let abs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
     let mut p0 = _mm512_setzero_pd();
     let mut c0 = _mm512_setzero_pd();
-    let mut p1 = _mm512_setzero_pd();
-    let mut c1 = _mm512_setzero_pd();
     let mut m0 = _mm512_setzero_pd();
-    let mut m1 = _mm512_setzero_pd();
 
     let mut i = 0usize;
-    while i + 16 <= n {
-        let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
-        let a1 = unsafe { _mm512_loadu_pd(ptr.add(i + 8)) };
-        let abs0 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a0), abs_mask));
-        let abs1 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a1), abs_mask));
-        m0 = _mm512_max_pd(m0, abs0);
-        m1 = _mm512_max_pd(m1, abs1);
-        unsafe {
-            sq_step(&mut p0, &mut c0, a0);
-            sq_step(&mut p1, &mut c1, a1);
+    if n >= 16 {
+        let mut p1 = _mm512_setzero_pd();
+        let mut c1 = _mm512_setzero_pd();
+        let mut m1 = _mm512_setzero_pd();
+        while i + 16 <= n {
+            let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
+            let a1 = unsafe { _mm512_loadu_pd(ptr.add(i + 8)) };
+            let abs0 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a0), abs_mask));
+            let abs1 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a1), abs_mask));
+            m0 = _mm512_max_pd(m0, abs0);
+            m1 = _mm512_max_pd(m1, abs1);
+            unsafe {
+                sq_step(&mut p0, &mut c0, a0);
+                sq_step(&mut p1, &mut c1, a1);
+            }
+            i += 16;
         }
-        i += 16;
-    }
-    if i + 8 <= n {
-        let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
+        if i + 8 <= n {
+            let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
+            let abs0 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a0), abs_mask));
+            m0 = _mm512_max_pd(m0, abs0);
+            unsafe { sq_step(&mut p0, &mut c0, a0) };
+            i += 8;
+        }
+        m0 = _mm512_max_pd(m0, m1);
+        let t = _mm512_add_pd(p0, p1);
+        let z = _mm512_sub_pd(t, p0);
+        let e = _mm512_add_pd(_mm512_sub_pd(p0, _mm512_sub_pd(t, z)), _mm512_sub_pd(p1, z));
+        p0 = t;
+        c0 = _mm512_add_pd(c0, _mm512_add_pd(e, c1));
+    } else {
+        let a0 = unsafe { _mm512_loadu_pd(ptr) };
         let abs0 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a0), abs_mask));
         m0 = _mm512_max_pd(m0, abs0);
         unsafe { sq_step(&mut p0, &mut c0, a0) };
-        i += 8;
+        i = 8;
     }
-
-    let m_fin = _mm512_max_pd(m0, m1);
-    let t = _mm512_add_pd(p0, p1);
-    let z = _mm512_sub_pd(t, p0);
-    let e = _mm512_add_pd(_mm512_sub_pd(p0, _mm512_sub_pd(t, z)), _mm512_sub_pd(p1, z));
-    let c_fin = _mm512_add_pd(_mm512_add_pd(c0, c1), e);
 
     let mut ma = [0.0_f64; 8];
     let mut pa = [0.0_f64; 8];
     let mut ca = [0.0_f64; 8];
     unsafe {
-        _mm512_storeu_pd(ma.as_mut_ptr(), m_fin);
-        _mm512_storeu_pd(pa.as_mut_ptr(), t);
-        _mm512_storeu_pd(ca.as_mut_ptr(), c_fin);
+        _mm512_storeu_pd(ma.as_mut_ptr(), m0);
+        _mm512_storeu_pd(pa.as_mut_ptr(), p0);
+        _mm512_storeu_pd(ca.as_mut_ptr(), c0);
     }
 
     let mut maxv = ma[0];
-    let mut acc = Sum2::from_parts(pa[0], ca[0]);
-    for lane in 1..8 {
-        if ma[lane] > maxv {
-            maxv = ma[lane];
+    for &mv in &ma[1..] {
+        if mv > maxv {
+            maxv = mv;
         }
-        acc.merge(Sum2::from_parts(pa[lane], ca[lane]));
     }
+    let acc0 = reduce_lanes8(pa, ca);
+    let mut sum = acc0.raw_sum();
+    let mut comp = acc0.raw_comp();
     while i < n {
         let v = unsafe { *ptr.add(i) };
         let av = v.abs();
@@ -389,11 +400,12 @@ unsafe fn blue_norm2_pass_avx512(x: &[f64]) -> (f64, Sum2) {
         }
         let h = v * v;
         let r = v.mul_add(v, -h);
-        let (s, q) = two_sum(acc.raw_sum(), h);
-        acc = Sum2::from_parts(s, acc.raw_comp() + (q + r));
+        let (s, q) = two_sum(sum, h);
+        sum = s;
+        comp += q + r;
         i += 1;
     }
-    (maxv, acc)
+    (maxv, Sum2::from_parts(sum, comp))
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -417,6 +429,20 @@ unsafe fn blue_norm2_pass_avx2_fma(x: &[f64]) -> (f64, Sum2) {
         }
     }
 
+    #[inline(always)]
+    unsafe fn merge_vec(p0: &mut __m256d, c0: &mut __m256d, p1: __m256d, c1: __m256d) {
+        unsafe {
+            let t = _mm256_add_pd(*p0, p1);
+            let z = _mm256_sub_pd(t, *p0);
+            let e = _mm256_add_pd(
+                _mm256_sub_pd(*p0, _mm256_sub_pd(t, z)),
+                _mm256_sub_pd(p1, z),
+            );
+            *c0 = _mm256_add_pd(*c0, _mm256_add_pd(e, c1));
+            *p0 = t;
+        }
+    }
+
     let n = x.len();
     let ptr = x.as_ptr();
     let sign_mask = _mm256_set1_pd(-0.0);
@@ -428,69 +454,82 @@ unsafe fn blue_norm2_pass_avx2_fma(x: &[f64]) -> (f64, Sum2) {
     let mut m1 = _mm256_setzero_pd();
 
     let mut i = 0usize;
-    while i + 8 <= n {
-        let a0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
-        let a1 = unsafe { _mm256_loadu_pd(ptr.add(i + 4)) };
+    if n >= 16 {
+        let mut p2 = _mm256_setzero_pd();
+        let mut c2 = _mm256_setzero_pd();
+        let mut p3 = _mm256_setzero_pd();
+        let mut c3 = _mm256_setzero_pd();
+        let mut m2 = _mm256_setzero_pd();
+        let mut m3 = _mm256_setzero_pd();
+        while i + 16 <= n {
+            let a0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
+            let a1 = unsafe { _mm256_loadu_pd(ptr.add(i + 4)) };
+            let a2 = unsafe { _mm256_loadu_pd(ptr.add(i + 8)) };
+            let a3 = unsafe { _mm256_loadu_pd(ptr.add(i + 12)) };
+            m0 = _mm256_max_pd(m0, _mm256_andnot_pd(sign_mask, a0));
+            m1 = _mm256_max_pd(m1, _mm256_andnot_pd(sign_mask, a1));
+            m2 = _mm256_max_pd(m2, _mm256_andnot_pd(sign_mask, a2));
+            m3 = _mm256_max_pd(m3, _mm256_andnot_pd(sign_mask, a3));
+            unsafe {
+                sq_step(&mut p0, &mut c0, a0);
+                sq_step(&mut p1, &mut c1, a1);
+                sq_step(&mut p2, &mut c2, a2);
+                sq_step(&mut p3, &mut c3, a3);
+            }
+            i += 16;
+        }
+        if i + 8 <= n {
+            let a0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
+            let a1 = unsafe { _mm256_loadu_pd(ptr.add(i + 4)) };
+            m0 = _mm256_max_pd(m0, _mm256_andnot_pd(sign_mask, a0));
+            m1 = _mm256_max_pd(m1, _mm256_andnot_pd(sign_mask, a1));
+            unsafe {
+                sq_step(&mut p0, &mut c0, a0);
+                sq_step(&mut p1, &mut c1, a1);
+            }
+            i += 8;
+        }
+        m0 = _mm256_max_pd(m0, m2);
+        m1 = _mm256_max_pd(m1, m3);
+        unsafe {
+            merge_vec(&mut p0, &mut c0, p2, c2);
+            merge_vec(&mut p1, &mut c1, p3, c3);
+        }
+    } else {
+        let a0 = unsafe { _mm256_loadu_pd(ptr) };
+        let a1 = unsafe { _mm256_loadu_pd(ptr.add(4)) };
         m0 = _mm256_max_pd(m0, _mm256_andnot_pd(sign_mask, a0));
         m1 = _mm256_max_pd(m1, _mm256_andnot_pd(sign_mask, a1));
         unsafe {
             sq_step(&mut p0, &mut c0, a0);
             sq_step(&mut p1, &mut c1, a1);
         }
-        i += 8;
-    }
-    if i + 4 <= n {
-        let a0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
-        m0 = _mm256_max_pd(m0, _mm256_andnot_pd(sign_mask, a0));
-        unsafe { sq_step(&mut p0, &mut c0, a0) };
-        i += 4;
+        i = 8;
     }
 
     let m_fin = _mm256_max_pd(m0, m1);
-    let t = _mm256_add_pd(p0, p1);
-    let z = _mm256_sub_pd(t, p0);
-    let e = _mm256_add_pd(_mm256_sub_pd(p0, _mm256_sub_pd(t, z)), _mm256_sub_pd(p1, z));
-    let c_fin = _mm256_add_pd(_mm256_add_pd(c0, c1), e);
+    unsafe { merge_vec(&mut p0, &mut c0, p1, c1) };
 
     let mut ma = [0.0_f64; 4];
     let mut pa = [0.0_f64; 4];
     let mut ca = [0.0_f64; 4];
     unsafe {
         _mm256_storeu_pd(ma.as_mut_ptr(), m_fin);
-        _mm256_storeu_pd(pa.as_mut_ptr(), t);
-        _mm256_storeu_pd(ca.as_mut_ptr(), c_fin);
+        _mm256_storeu_pd(pa.as_mut_ptr(), p0);
+        _mm256_storeu_pd(ca.as_mut_ptr(), c0);
     }
 
     let mut maxv = ma[0];
-    let mut acc = Sum2::from_parts(pa[0], ca[0]);
-    for lane in 1..4 {
-        if ma[lane] > maxv {
-            maxv = ma[lane];
+    for &mv in &ma[1..] {
+        if mv > maxv {
+            maxv = mv;
         }
-        acc.merge(Sum2::from_parts(pa[lane], ca[lane]));
     }
+    let acc0 = reduce_lanes4(pa, ca);
+    let mut sum = acc0.raw_sum();
+    let mut comp = acc0.raw_comp();
     while i < n {
         let v = unsafe { *ptr.add(i) };
-        let av = v.abs();
-        if av > maxv {
-            maxv = av;
-        }
-        let h = v * v;
-        let r = v.mul_add(v, -h);
-        let (s, q) = two_sum(acc.raw_sum(), h);
-        acc = Sum2::from_parts(s, acc.raw_comp() + (q + r));
-        i += 1;
-    }
-    (maxv, acc)
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
-#[target_feature(enable = "fma")]
-unsafe fn blue_norm2_pass_fma(x: &[f64]) -> (f64, Sum2) {
-    let mut maxv = 0.0_f64;
-    let mut sum = 0.0_f64;
-    let mut comp = 0.0_f64;
-    for &v in x {
         let av = v.abs();
         if av > maxv {
             maxv = av;
@@ -500,20 +539,308 @@ unsafe fn blue_norm2_pass_fma(x: &[f64]) -> (f64, Sum2) {
         let (s, q) = two_sum(sum, h);
         sum = s;
         comp += q + r;
+        i += 1;
+    }
+    (maxv, Sum2::from_parts(sum, comp))
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+unsafe fn blue_norm2_pass_neon(x: &[f64]) -> (f64, Sum2) {
+    use core::arch::aarch64::{
+        float64x2_t, vabsq_f64, vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmaxq_f64, vmulq_f64,
+        vnegq_f64, vst1q_f64, vsubq_f64,
+    };
+
+    #[inline(always)]
+    unsafe fn sq_step(p: &mut float64x2_t, c: &mut float64x2_t, a: float64x2_t) {
+        unsafe {
+            let h = vmulq_f64(a, a);
+            let r = vfmaq_f64(vnegq_f64(h), a, a);
+            let t = vaddq_f64(*p, h);
+            let z = vsubq_f64(t, *p);
+            let q = vaddq_f64(vsubq_f64(*p, vsubq_f64(t, z)), vsubq_f64(h, z));
+            *c = vaddq_f64(*c, vaddq_f64(q, r));
+            *p = t;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn merge_vec(
+        p0: &mut float64x2_t,
+        c0: &mut float64x2_t,
+        p1: float64x2_t,
+        c1: float64x2_t,
+    ) {
+        unsafe {
+            let t = vaddq_f64(*p0, p1);
+            let z = vsubq_f64(t, *p0);
+            let e = vaddq_f64(vsubq_f64(*p0, vsubq_f64(t, z)), vsubq_f64(p1, z));
+            *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
+            *p0 = t;
+        }
+    }
+
+    let n = x.len();
+    let ptr = x.as_ptr();
+    let mut p = [vdupq_n_f64(0.0); 4];
+    let mut c = [vdupq_n_f64(0.0); 4];
+    let mut m = [vdupq_n_f64(0.0); 4];
+    let mut i = 0usize;
+
+    if n >= 16 {
+        let mut p_hi = [vdupq_n_f64(0.0); 4];
+        let mut c_hi = [vdupq_n_f64(0.0); 4];
+        let mut m_hi = [vdupq_n_f64(0.0); 4];
+        while i + 16 <= n {
+            for k in 0..4 {
+                let a_lo = unsafe { vld1q_f64(ptr.add(i + 2 * k)) };
+                let a_hi = unsafe { vld1q_f64(ptr.add(i + 8 + 2 * k)) };
+                m[k] = vmaxq_f64(m[k], vabsq_f64(a_lo));
+                m_hi[k] = vmaxq_f64(m_hi[k], vabsq_f64(a_hi));
+                unsafe {
+                    sq_step(&mut p[k], &mut c[k], a_lo);
+                    sq_step(&mut p_hi[k], &mut c_hi[k], a_hi);
+                }
+            }
+            i += 16;
+        }
+        if i + 8 <= n {
+            for k in 0..4 {
+                let a_lo = unsafe { vld1q_f64(ptr.add(i + 2 * k)) };
+                m[k] = vmaxq_f64(m[k], vabsq_f64(a_lo));
+                unsafe { sq_step(&mut p[k], &mut c[k], a_lo) };
+            }
+            i += 8;
+        }
+        for k in 0..4 {
+            m[k] = vmaxq_f64(m[k], m_hi[k]);
+            unsafe { merge_vec(&mut p[k], &mut c[k], p_hi[k], c_hi[k]) };
+        }
+    } else {
+        for k in 0..4 {
+            let a_lo = unsafe { vld1q_f64(ptr.add(2 * k)) };
+            m[k] = vmaxq_f64(m[k], vabsq_f64(a_lo));
+            unsafe { sq_step(&mut p[k], &mut c[k], a_lo) };
+        }
+        i = 8;
+    }
+
+    m[0] = vmaxq_f64(vmaxq_f64(m[0], m[2]), vmaxq_f64(m[1], m[3]));
+    unsafe {
+        merge_vec(&mut p[0], &mut c[0], p[2], c[2]);
+        merge_vec(&mut p[1], &mut c[1], p[3], c[3]);
+        merge_vec(&mut p[0], &mut c[0], p[1], c[1]);
+    }
+    let mut ma = [0.0_f64; 2];
+    let mut pa = [0.0_f64; 2];
+    let mut ca = [0.0_f64; 2];
+    unsafe {
+        vst1q_f64(ma.as_mut_ptr(), m[0]);
+        vst1q_f64(pa.as_mut_ptr(), p[0]);
+        vst1q_f64(ca.as_mut_ptr(), c[0]);
+    }
+    let mut maxv = if ma[1] > ma[0] { ma[1] } else { ma[0] };
+    let mut acc = Sum2::from_parts(pa[0], ca[0]);
+    acc.merge(Sum2::from_parts(pa[1], ca[1]));
+    while i < n {
+        let v = unsafe { *ptr.add(i) };
+        let av = v.abs();
+        if av > maxv {
+            maxv = av;
+        }
+        acc.add_prod(v, v);
+        i += 1;
+    }
+    (maxv, acc)
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn blue_norm2_pass_fma(x: &[f64]) -> (f64, Sum2) {
+    let n = x.len();
+    if n < 8 {
+        let mut maxv = 0.0_f64;
+        let mut sum = 0.0_f64;
+        let mut comp = 0.0_f64;
+        for &v in x {
+            let av = v.abs();
+            if av > maxv {
+                maxv = av;
+            }
+            let h = v * v;
+            let r = v.mul_add(v, -h);
+            let (s, q) = two_sum(sum, h);
+            sum = s;
+            comp += q + r;
+        }
+        return (maxv, Sum2::from_parts(sum, comp));
+    }
+    if n < 16 {
+        let mut p = [0.0_f64; 8];
+        let mut c = [0.0_f64; 8];
+        let mut maxv = 0.0_f64;
+        for k in 0..8 {
+            let v = x[k];
+            let av = v.abs();
+            if av > maxv {
+                maxv = av;
+            }
+            let h = v * v;
+            let r = v.mul_add(v, -h);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        let acc0 = reduce_lanes8(p, c);
+        let mut sum = acc0.raw_sum();
+        let mut comp = acc0.raw_comp();
+        for &v in &x[8..] {
+            let av = v.abs();
+            if av > maxv {
+                maxv = av;
+            }
+            let h = v * v;
+            let r = v.mul_add(v, -h);
+            let (s, q) = two_sum(sum, h);
+            sum = s;
+            comp += q + r;
+        }
+        return (maxv, Sum2::from_parts(sum, comp));
+    }
+    let mut p = [0.0_f64; 16];
+    let mut c = [0.0_f64; 16];
+    let mut maxv = 0.0_f64;
+    let mut i = 0usize;
+    while i + 16 <= n {
+        for k in 0..16 {
+            let v = x[i + k];
+            let av = v.abs();
+            if av > maxv {
+                maxv = av;
+            }
+            let h = v * v;
+            let r = v.mul_add(v, -h);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        for k in 0..8 {
+            let v = x[i + k];
+            let av = v.abs();
+            if av > maxv {
+                maxv = av;
+            }
+            let h = v * v;
+            let r = v.mul_add(v, -h);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        i += 8;
+    }
+    let acc0 = reduce_lanes16(p, c);
+    let mut sum = acc0.raw_sum();
+    let mut comp = acc0.raw_comp();
+    while i < n {
+        let v = x[i];
+        let av = v.abs();
+        if av > maxv {
+            maxv = av;
+        }
+        let h = v * v;
+        let r = v.mul_add(v, -h);
+        let (s, q) = two_sum(sum, h);
+        sum = s;
+        comp += q + r;
+        i += 1;
     }
     (maxv, Sum2::from_parts(sum, comp))
 }
 
 #[inline]
 fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
+    let n = x.len();
+    if n < 8 {
+        let mut maxv = 0.0_f64;
+        let mut acc = Sum2::new();
+        for &v in x {
+            let av = v.abs();
+            if av > maxv {
+                maxv = av;
+            }
+            acc.add_prod(v, v);
+        }
+        return (maxv, acc);
+    }
+    if n < 16 {
+        let mut p = [0.0_f64; 8];
+        let mut c = [0.0_f64; 8];
+        let mut maxv = 0.0_f64;
+        for k in 0..8 {
+            let v = x[k];
+            let av = v.abs();
+            if av > maxv {
+                maxv = av;
+            }
+            let (h, r) = two_prod_fma(v, v);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        let mut acc = reduce_lanes8(p, c);
+        for &v in &x[8..] {
+            let av = v.abs();
+            if av > maxv {
+                maxv = av;
+            }
+            acc.add_prod(v, v);
+        }
+        return (maxv, acc);
+    }
+    let mut p = [0.0_f64; 16];
+    let mut c = [0.0_f64; 16];
     let mut maxv = 0.0_f64;
-    let mut acc = Sum2::new();
-    for &v in x {
+    let mut i = 0usize;
+    while i + 16 <= n {
+        for k in 0..16 {
+            let v = x[i + k];
+            let av = v.abs();
+            if av > maxv {
+                maxv = av;
+            }
+            let (h, r) = two_prod_fma(v, v);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        for k in 0..8 {
+            let v = x[i + k];
+            let av = v.abs();
+            if av > maxv {
+                maxv = av;
+            }
+            let (h, r) = two_prod_fma(v, v);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        i += 8;
+    }
+    let mut acc = reduce_lanes16(p, c);
+    while i < n {
+        let v = x[i];
         let av = v.abs();
         if av > maxv {
             maxv = av;
         }
         acc.add_prod(v, v);
+        i += 1;
     }
     (maxv, acc)
 }
@@ -594,7 +921,7 @@ pub fn blue_norm2(x: &[f64]) -> f64 {
         return 0.0;
     }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    let (maxv, acc) = if x.len() >= 16 && std::is_x86_feature_detected!("avx512f") {
+    let (maxv, acc) = if x.len() >= 8 && std::is_x86_feature_detected!("avx512f") {
         // Safety: runtime check confirmed AVX-512F.
         unsafe { blue_norm2_pass_avx512(x) }
     } else if x.len() >= 8
@@ -616,7 +943,16 @@ pub fn blue_norm2(x: &[f64]) -> f64 {
             blue_norm2_pass_scalar(x)
         }
     };
-    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let (maxv, acc) = if x.len() >= 8 {
+        unsafe { blue_norm2_pass_neon(x) }
+    } else {
+        blue_norm2_pass_scalar(x)
+    };
+    #[cfg(not(any(
+        all(feature = "std", target_arch = "x86_64"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     let (maxv, acc) = blue_norm2_pass_scalar(x);
 
     if acc.raw_sum().is_finite() && acc.raw_comp().is_finite() {
@@ -737,10 +1073,36 @@ unsafe fn chord_pass_safe_avx512(
         _mm512_storeu_pd(csa.as_mut_ptr(), cs);
     }
 
+    if i + 4 <= n {
+        for k in 0..4 {
+            let ui = unsafe { *px.add(i + k) } * inv_nx;
+            let vi = unsafe { *py.add(i + k) } * inv_ny;
+            let d = ui - vi;
+            let s = ui + vi;
+            let ad = d.abs();
+            let as_ = s.abs();
+            if ad > mda[k] {
+                mda[k] = ad;
+            }
+            if as_ > msa[k] {
+                msa[k] = as_;
+            }
+            let hd = d * d;
+            let rd = d.mul_add(d, -hd);
+            let (td, qd) = two_sum(pda[k], hd);
+            pda[k] = td;
+            cda[k] += qd + rd;
+            let hs = s * s;
+            let rs = s.mul_add(s, -hs);
+            let (ts, qs) = two_sum(psa[k], hs);
+            psa[k] = ts;
+            csa[k] += qs + rs;
+        }
+        i += 4;
+    }
+
     let mut max_d = mda[0];
     let mut max_s = msa[0];
-    let mut diff_sq = Sum2::from_parts(pda[0], cda[0]);
-    let mut sum_sq = Sum2::from_parts(psa[0], csa[0]);
     for lane in 1..8 {
         if mda[lane] > max_d {
             max_d = mda[lane];
@@ -748,9 +1110,13 @@ unsafe fn chord_pass_safe_avx512(
         if msa[lane] > max_s {
             max_s = msa[lane];
         }
-        diff_sq.merge(Sum2::from_parts(pda[lane], cda[lane]));
-        sum_sq.merge(Sum2::from_parts(psa[lane], csa[lane]));
     }
+    let d0 = reduce_lanes8(pda, cda);
+    let s0 = reduce_lanes8(psa, csa);
+    let mut sd = d0.raw_sum();
+    let mut c_d = d0.raw_comp();
+    let mut ss = s0.raw_sum();
+    let mut c_s = s0.raw_comp();
     while i < n {
         let ui = unsafe { *px.add(i) } * inv_nx;
         let vi = unsafe { *py.add(i) } * inv_ny;
@@ -766,15 +1132,22 @@ unsafe fn chord_pass_safe_avx512(
         }
         let hd = d * d;
         let rd = d.mul_add(d, -hd);
-        let (td, qd) = two_sum(diff_sq.raw_sum(), hd);
-        diff_sq = Sum2::from_parts(td, diff_sq.raw_comp() + (qd + rd));
+        let (td, qd) = two_sum(sd, hd);
+        sd = td;
+        c_d += qd + rd;
         let hs = s * s;
         let rs = s.mul_add(s, -hs);
-        let (ts, qs) = two_sum(sum_sq.raw_sum(), hs);
-        sum_sq = Sum2::from_parts(ts, sum_sq.raw_comp() + (qs + rs));
+        let (ts, qs) = two_sum(ss, hs);
+        ss = ts;
+        c_s += qs + rs;
         i += 1;
     }
-    (max_d, diff_sq, max_s, sum_sq)
+    (
+        max_d,
+        Sum2::from_parts(sd, c_d),
+        max_s,
+        Sum2::from_parts(ss, c_s),
+    )
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -803,32 +1176,93 @@ unsafe fn chord_pass_safe_avx2_fma(
         }
     }
 
+    #[inline(always)]
+    unsafe fn merge_vec(p0: &mut __m256d, c0: &mut __m256d, p1: __m256d, c1: __m256d) {
+        unsafe {
+            let t = _mm256_add_pd(*p0, p1);
+            let z = _mm256_sub_pd(t, *p0);
+            let e = _mm256_add_pd(
+                _mm256_sub_pd(*p0, _mm256_sub_pd(t, z)),
+                _mm256_sub_pd(p1, z),
+            );
+            *c0 = _mm256_add_pd(*c0, _mm256_add_pd(e, c1));
+            *p0 = t;
+        }
+    }
+
     let n = x.len();
     let px = x.as_ptr();
     let py = y.as_ptr();
     let sign_mask = _mm256_set1_pd(-0.0);
     let sx = _mm256_set1_pd(inv_nx);
     let sy = _mm256_set1_pd(inv_ny);
-    let mut pd = _mm256_setzero_pd();
-    let mut cd = _mm256_setzero_pd();
-    let mut ps = _mm256_setzero_pd();
-    let mut cs = _mm256_setzero_pd();
-    let mut md = _mm256_setzero_pd();
-    let mut ms = _mm256_setzero_pd();
+    let mut pd0 = _mm256_setzero_pd();
+    let mut cd0 = _mm256_setzero_pd();
+    let mut ps0 = _mm256_setzero_pd();
+    let mut cs0 = _mm256_setzero_pd();
+    let mut md0 = _mm256_setzero_pd();
+    let mut ms0 = _mm256_setzero_pd();
 
     let mut i = 0usize;
-    while i + 4 <= n {
-        let ui = _mm256_mul_pd(unsafe { _mm256_loadu_pd(px.add(i)) }, sx);
-        let vi = _mm256_mul_pd(unsafe { _mm256_loadu_pd(py.add(i)) }, sy);
-        let d = _mm256_sub_pd(ui, vi);
-        let s = _mm256_add_pd(ui, vi);
-        md = _mm256_max_pd(md, _mm256_andnot_pd(sign_mask, d));
-        ms = _mm256_max_pd(ms, _mm256_andnot_pd(sign_mask, s));
-        unsafe {
-            sq_step(&mut pd, &mut cd, d);
-            sq_step(&mut ps, &mut cs, s);
+    if n >= 8 {
+        let mut pd1 = _mm256_setzero_pd();
+        let mut cd1 = _mm256_setzero_pd();
+        let mut ps1 = _mm256_setzero_pd();
+        let mut cs1 = _mm256_setzero_pd();
+        let mut md1 = _mm256_setzero_pd();
+        let mut ms1 = _mm256_setzero_pd();
+        while i + 8 <= n {
+            let ui0 = _mm256_mul_pd(unsafe { _mm256_loadu_pd(px.add(i)) }, sx);
+            let vi0 = _mm256_mul_pd(unsafe { _mm256_loadu_pd(py.add(i)) }, sy);
+            let ui1 = _mm256_mul_pd(unsafe { _mm256_loadu_pd(px.add(i + 4)) }, sx);
+            let vi1 = _mm256_mul_pd(unsafe { _mm256_loadu_pd(py.add(i + 4)) }, sy);
+            let d0 = _mm256_sub_pd(ui0, vi0);
+            let s0 = _mm256_add_pd(ui0, vi0);
+            let d1 = _mm256_sub_pd(ui1, vi1);
+            let s1 = _mm256_add_pd(ui1, vi1);
+            md0 = _mm256_max_pd(md0, _mm256_andnot_pd(sign_mask, d0));
+            ms0 = _mm256_max_pd(ms0, _mm256_andnot_pd(sign_mask, s0));
+            md1 = _mm256_max_pd(md1, _mm256_andnot_pd(sign_mask, d1));
+            ms1 = _mm256_max_pd(ms1, _mm256_andnot_pd(sign_mask, s1));
+            unsafe {
+                sq_step(&mut pd0, &mut cd0, d0);
+                sq_step(&mut ps0, &mut cs0, s0);
+                sq_step(&mut pd1, &mut cd1, d1);
+                sq_step(&mut ps1, &mut cs1, s1);
+            }
+            i += 8;
         }
-        i += 4;
+        if i + 4 <= n {
+            let ui0 = _mm256_mul_pd(unsafe { _mm256_loadu_pd(px.add(i)) }, sx);
+            let vi0 = _mm256_mul_pd(unsafe { _mm256_loadu_pd(py.add(i)) }, sy);
+            let d0 = _mm256_sub_pd(ui0, vi0);
+            let s0 = _mm256_add_pd(ui0, vi0);
+            md0 = _mm256_max_pd(md0, _mm256_andnot_pd(sign_mask, d0));
+            ms0 = _mm256_max_pd(ms0, _mm256_andnot_pd(sign_mask, s0));
+            unsafe {
+                sq_step(&mut pd0, &mut cd0, d0);
+                sq_step(&mut ps0, &mut cs0, s0);
+            }
+            i += 4;
+        }
+        md0 = _mm256_max_pd(md0, md1);
+        ms0 = _mm256_max_pd(ms0, ms1);
+        unsafe {
+            merge_vec(&mut pd0, &mut cd0, pd1, cd1);
+            merge_vec(&mut ps0, &mut cs0, ps1, cs1);
+        }
+    } else {
+        let ui0 = _mm256_mul_pd(unsafe { _mm256_loadu_pd(px) }, sx);
+        let vi0 = _mm256_mul_pd(unsafe { _mm256_loadu_pd(py) }, sy);
+        let d0 = _mm256_sub_pd(ui0, vi0);
+        let s0 = _mm256_add_pd(ui0, vi0);
+        md0 = _mm256_max_pd(md0, _mm256_andnot_pd(sign_mask, d0));
+        ms0 = _mm256_max_pd(ms0, _mm256_andnot_pd(sign_mask, s0));
+        unsafe {
+            sq_step(&mut pd0, &mut cd0, d0);
+            sq_step(&mut ps0, &mut cs0, s0);
+        }
+        i = 4;
     }
 
     let mut mda = [0.0_f64; 4];
@@ -838,18 +1272,16 @@ unsafe fn chord_pass_safe_avx2_fma(
     let mut psa = [0.0_f64; 4];
     let mut csa = [0.0_f64; 4];
     unsafe {
-        _mm256_storeu_pd(mda.as_mut_ptr(), md);
-        _mm256_storeu_pd(msa.as_mut_ptr(), ms);
-        _mm256_storeu_pd(pda.as_mut_ptr(), pd);
-        _mm256_storeu_pd(cda.as_mut_ptr(), cd);
-        _mm256_storeu_pd(psa.as_mut_ptr(), ps);
-        _mm256_storeu_pd(csa.as_mut_ptr(), cs);
+        _mm256_storeu_pd(mda.as_mut_ptr(), md0);
+        _mm256_storeu_pd(msa.as_mut_ptr(), ms0);
+        _mm256_storeu_pd(pda.as_mut_ptr(), pd0);
+        _mm256_storeu_pd(cda.as_mut_ptr(), cd0);
+        _mm256_storeu_pd(psa.as_mut_ptr(), ps0);
+        _mm256_storeu_pd(csa.as_mut_ptr(), cs0);
     }
 
     let mut max_d = mda[0];
     let mut max_s = msa[0];
-    let mut diff_sq = Sum2::from_parts(pda[0], cda[0]);
-    let mut sum_sq = Sum2::from_parts(psa[0], csa[0]);
     for lane in 1..4 {
         if mda[lane] > max_d {
             max_d = mda[lane];
@@ -857,9 +1289,13 @@ unsafe fn chord_pass_safe_avx2_fma(
         if msa[lane] > max_s {
             max_s = msa[lane];
         }
-        diff_sq.merge(Sum2::from_parts(pda[lane], cda[lane]));
-        sum_sq.merge(Sum2::from_parts(psa[lane], csa[lane]));
     }
+    let d0 = reduce_lanes4(pda, cda);
+    let s0 = reduce_lanes4(psa, csa);
+    let mut sd = d0.raw_sum();
+    let mut c_d = d0.raw_comp();
+    let mut ss = s0.raw_sum();
+    let mut c_s = s0.raw_comp();
     while i < n {
         let ui = unsafe { *px.add(i) } * inv_nx;
         let vi = unsafe { *py.add(i) } * inv_ny;
@@ -875,12 +1311,188 @@ unsafe fn chord_pass_safe_avx2_fma(
         }
         let hd = d * d;
         let rd = d.mul_add(d, -hd);
-        let (td, qd) = two_sum(diff_sq.raw_sum(), hd);
-        diff_sq = Sum2::from_parts(td, diff_sq.raw_comp() + (qd + rd));
+        let (td, qd) = two_sum(sd, hd);
+        sd = td;
+        c_d += qd + rd;
         let hs = s * s;
         let rs = s.mul_add(s, -hs);
-        let (ts, qs) = two_sum(sum_sq.raw_sum(), hs);
-        sum_sq = Sum2::from_parts(ts, sum_sq.raw_comp() + (qs + rs));
+        let (ts, qs) = two_sum(ss, hs);
+        ss = ts;
+        c_s += qs + rs;
+        i += 1;
+    }
+    (
+        max_d,
+        Sum2::from_parts(sd, c_d),
+        max_s,
+        Sum2::from_parts(ss, c_s),
+    )
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+unsafe fn chord_pass_safe_neon(
+    x: &[f64],
+    y: &[f64],
+    inv_nx: f64,
+    inv_ny: f64,
+) -> (f64, Sum2, f64, Sum2) {
+    use core::arch::aarch64::{
+        float64x2_t, vabsq_f64, vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmaxq_f64, vmulq_f64,
+        vnegq_f64, vst1q_f64, vsubq_f64,
+    };
+
+    #[inline(always)]
+    unsafe fn sq_step(p: &mut float64x2_t, c: &mut float64x2_t, a: float64x2_t) {
+        unsafe {
+            let h = vmulq_f64(a, a);
+            let r = vfmaq_f64(vnegq_f64(h), a, a);
+            let t = vaddq_f64(*p, h);
+            let z = vsubq_f64(t, *p);
+            let q = vaddq_f64(vsubq_f64(*p, vsubq_f64(t, z)), vsubq_f64(h, z));
+            *c = vaddq_f64(*c, vaddq_f64(q, r));
+            *p = t;
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn merge_vec(
+        p0: &mut float64x2_t,
+        c0: &mut float64x2_t,
+        p1: float64x2_t,
+        c1: float64x2_t,
+    ) {
+        unsafe {
+            let t = vaddq_f64(*p0, p1);
+            let z = vsubq_f64(t, *p0);
+            let e = vaddq_f64(vsubq_f64(*p0, vsubq_f64(t, z)), vsubq_f64(p1, z));
+            *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
+            *p0 = t;
+        }
+    }
+
+    let n = x.len();
+    let px = x.as_ptr();
+    let py = y.as_ptr();
+    let sx = vdupq_n_f64(inv_nx);
+    let sy = vdupq_n_f64(inv_ny);
+    let mut pd = [vdupq_n_f64(0.0); 2];
+    let mut cd = [vdupq_n_f64(0.0); 2];
+    let mut ps = [vdupq_n_f64(0.0); 2];
+    let mut cs = [vdupq_n_f64(0.0); 2];
+    let mut md = [vdupq_n_f64(0.0); 2];
+    let mut ms = [vdupq_n_f64(0.0); 2];
+    let mut i = 0usize;
+
+    if n >= 8 {
+        let mut pd_hi = [vdupq_n_f64(0.0); 2];
+        let mut cd_hi = [vdupq_n_f64(0.0); 2];
+        let mut ps_hi = [vdupq_n_f64(0.0); 2];
+        let mut cs_hi = [vdupq_n_f64(0.0); 2];
+        let mut md_hi = [vdupq_n_f64(0.0); 2];
+        let mut ms_hi = [vdupq_n_f64(0.0); 2];
+        while i + 8 <= n {
+            for k in 0..2 {
+                let ui0 = vmulq_f64(unsafe { vld1q_f64(px.add(i + 2 * k)) }, sx);
+                let vi0 = vmulq_f64(unsafe { vld1q_f64(py.add(i + 2 * k)) }, sy);
+                let ui1 = vmulq_f64(unsafe { vld1q_f64(px.add(i + 4 + 2 * k)) }, sx);
+                let vi1 = vmulq_f64(unsafe { vld1q_f64(py.add(i + 4 + 2 * k)) }, sy);
+                let d0 = vsubq_f64(ui0, vi0);
+                let s0 = vaddq_f64(ui0, vi0);
+                let d1 = vsubq_f64(ui1, vi1);
+                let s1 = vaddq_f64(ui1, vi1);
+                md[k] = vmaxq_f64(md[k], vabsq_f64(d0));
+                ms[k] = vmaxq_f64(ms[k], vabsq_f64(s0));
+                md_hi[k] = vmaxq_f64(md_hi[k], vabsq_f64(d1));
+                ms_hi[k] = vmaxq_f64(ms_hi[k], vabsq_f64(s1));
+                unsafe {
+                    sq_step(&mut pd[k], &mut cd[k], d0);
+                    sq_step(&mut ps[k], &mut cs[k], s0);
+                    sq_step(&mut pd_hi[k], &mut cd_hi[k], d1);
+                    sq_step(&mut ps_hi[k], &mut cs_hi[k], s1);
+                }
+            }
+            i += 8;
+        }
+        if i + 4 <= n {
+            for k in 0..2 {
+                let ui0 = vmulq_f64(unsafe { vld1q_f64(px.add(i + 2 * k)) }, sx);
+                let vi0 = vmulq_f64(unsafe { vld1q_f64(py.add(i + 2 * k)) }, sy);
+                let d0 = vsubq_f64(ui0, vi0);
+                let s0 = vaddq_f64(ui0, vi0);
+                md[k] = vmaxq_f64(md[k], vabsq_f64(d0));
+                ms[k] = vmaxq_f64(ms[k], vabsq_f64(s0));
+                unsafe {
+                    sq_step(&mut pd[k], &mut cd[k], d0);
+                    sq_step(&mut ps[k], &mut cs[k], s0);
+                }
+            }
+            i += 4;
+        }
+        for k in 0..2 {
+            md[k] = vmaxq_f64(md[k], md_hi[k]);
+            ms[k] = vmaxq_f64(ms[k], ms_hi[k]);
+            unsafe {
+                merge_vec(&mut pd[k], &mut cd[k], pd_hi[k], cd_hi[k]);
+                merge_vec(&mut ps[k], &mut cs[k], ps_hi[k], cs_hi[k]);
+            }
+        }
+    } else {
+        for k in 0..2 {
+            let ui0 = vmulq_f64(unsafe { vld1q_f64(px.add(2 * k)) }, sx);
+            let vi0 = vmulq_f64(unsafe { vld1q_f64(py.add(2 * k)) }, sy);
+            let d0 = vsubq_f64(ui0, vi0);
+            let s0 = vaddq_f64(ui0, vi0);
+            md[k] = vmaxq_f64(md[k], vabsq_f64(d0));
+            ms[k] = vmaxq_f64(ms[k], vabsq_f64(s0));
+            unsafe {
+                sq_step(&mut pd[k], &mut cd[k], d0);
+                sq_step(&mut ps[k], &mut cs[k], s0);
+            }
+        }
+        i = 4;
+    }
+
+    md[0] = vmaxq_f64(md[0], md[1]);
+    ms[0] = vmaxq_f64(ms[0], ms[1]);
+    unsafe {
+        merge_vec(&mut pd[0], &mut cd[0], pd[1], cd[1]);
+        merge_vec(&mut ps[0], &mut cs[0], ps[1], cs[1]);
+    }
+    let mut mda = [0.0_f64; 2];
+    let mut msa = [0.0_f64; 2];
+    let mut pda = [0.0_f64; 2];
+    let mut cda = [0.0_f64; 2];
+    let mut psa = [0.0_f64; 2];
+    let mut csa = [0.0_f64; 2];
+    unsafe {
+        vst1q_f64(mda.as_mut_ptr(), md[0]);
+        vst1q_f64(msa.as_mut_ptr(), ms[0]);
+        vst1q_f64(pda.as_mut_ptr(), pd[0]);
+        vst1q_f64(cda.as_mut_ptr(), cd[0]);
+        vst1q_f64(psa.as_mut_ptr(), ps[0]);
+        vst1q_f64(csa.as_mut_ptr(), cs[0]);
+    }
+    let mut max_d = if mda[1] > mda[0] { mda[1] } else { mda[0] };
+    let mut max_s = if msa[1] > msa[0] { msa[1] } else { msa[0] };
+    let mut diff_sq = Sum2::from_parts(pda[0], cda[0]);
+    diff_sq.merge(Sum2::from_parts(pda[1], cda[1]));
+    let mut sum_sq = Sum2::from_parts(psa[0], csa[0]);
+    sum_sq.merge(Sum2::from_parts(psa[1], csa[1]));
+    while i < n {
+        let ui = unsafe { *px.add(i) } * inv_nx;
+        let vi = unsafe { *py.add(i) } * inv_ny;
+        let d = ui - vi;
+        let s = ui + vi;
+        let ad = d.abs();
+        let as_ = s.abs();
+        if ad > max_d {
+            max_d = ad;
+        }
+        if as_ > max_s {
+            max_s = as_;
+        }
+        diff_sq.add_prod(d, d);
+        sum_sq.add_prod(s, s);
         i += 1;
     }
     (max_d, diff_sq, max_s, sum_sq)
@@ -894,15 +1506,183 @@ unsafe fn chord_pass_safe_fma(
     inv_nx: f64,
     inv_ny: f64,
 ) -> (f64, Sum2, f64, Sum2) {
+    let n = x.len();
+    if n < 4 {
+        let mut max_d = 0.0_f64;
+        let mut max_s = 0.0_f64;
+        let mut sd = 0.0_f64;
+        let mut cd = 0.0_f64;
+        let mut ss = 0.0_f64;
+        let mut cs = 0.0_f64;
+        for (&xi, &yi) in x.iter().zip(y.iter()) {
+            let ui = xi * inv_nx;
+            let vi = yi * inv_ny;
+            let d = ui - vi;
+            let s = ui + vi;
+            let ad = d.abs();
+            let as_ = s.abs();
+            if ad > max_d {
+                max_d = ad;
+            }
+            if as_ > max_s {
+                max_s = as_;
+            }
+            let hd = d * d;
+            let rd = d.mul_add(d, -hd);
+            let (td, qd) = two_sum(sd, hd);
+            sd = td;
+            cd += qd + rd;
+            let hs = s * s;
+            let rs = s.mul_add(s, -hs);
+            let (ts, qs) = two_sum(ss, hs);
+            ss = ts;
+            cs += qs + rs;
+        }
+        return (
+            max_d,
+            Sum2::from_parts(sd, cd),
+            max_s,
+            Sum2::from_parts(ss, cs),
+        );
+    }
+    if n < 8 {
+        let mut max_d = 0.0_f64;
+        let mut max_s = 0.0_f64;
+        let mut pd = [0.0_f64; 4];
+        let mut cd = [0.0_f64; 4];
+        let mut ps = [0.0_f64; 4];
+        let mut cs = [0.0_f64; 4];
+        for k in 0..4 {
+            let ui = x[k] * inv_nx;
+            let vi = y[k] * inv_ny;
+            let d = ui - vi;
+            let s = ui + vi;
+            let ad = d.abs();
+            let as_ = s.abs();
+            if ad > max_d {
+                max_d = ad;
+            }
+            if as_ > max_s {
+                max_s = as_;
+            }
+            let hd = d * d;
+            let rd = d.mul_add(d, -hd);
+            let (td, qd) = two_sum(pd[k], hd);
+            pd[k] = td;
+            cd[k] += qd + rd;
+            let hs = s * s;
+            let rs = s.mul_add(s, -hs);
+            let (ts, qs) = two_sum(ps[k], hs);
+            ps[k] = ts;
+            cs[k] += qs + rs;
+        }
+        let d0 = reduce_lanes4(pd, cd);
+        let s0 = reduce_lanes4(ps, cs);
+        let mut sd = d0.raw_sum();
+        let mut c_d = d0.raw_comp();
+        let mut ss = s0.raw_sum();
+        let mut c_s = s0.raw_comp();
+        for i in 4..n {
+            let ui = x[i] * inv_nx;
+            let vi = y[i] * inv_ny;
+            let d = ui - vi;
+            let s = ui + vi;
+            let ad = d.abs();
+            let as_ = s.abs();
+            if ad > max_d {
+                max_d = ad;
+            }
+            if as_ > max_s {
+                max_s = as_;
+            }
+            let hd = d * d;
+            let rd = d.mul_add(d, -hd);
+            let (td, qd) = two_sum(sd, hd);
+            sd = td;
+            c_d += qd + rd;
+            let hs = s * s;
+            let rs = s.mul_add(s, -hs);
+            let (ts, qs) = two_sum(ss, hs);
+            ss = ts;
+            c_s += qs + rs;
+        }
+        return (
+            max_d,
+            Sum2::from_parts(sd, c_d),
+            max_s,
+            Sum2::from_parts(ss, c_s),
+        );
+    }
     let mut max_d = 0.0_f64;
     let mut max_s = 0.0_f64;
-    let mut sd = 0.0_f64;
-    let mut cd = 0.0_f64;
-    let mut ss = 0.0_f64;
-    let mut cs = 0.0_f64;
-    for (&xi, &yi) in x.iter().zip(y.iter()) {
-        let ui = xi * inv_nx;
-        let vi = yi * inv_ny;
+    let mut pd = [0.0_f64; 8];
+    let mut cd = [0.0_f64; 8];
+    let mut ps = [0.0_f64; 8];
+    let mut cs = [0.0_f64; 8];
+    let mut i = 0usize;
+    while i + 8 <= n {
+        for k in 0..8 {
+            let ui = x[i + k] * inv_nx;
+            let vi = y[i + k] * inv_ny;
+            let d = ui - vi;
+            let s = ui + vi;
+            let ad = d.abs();
+            let as_ = s.abs();
+            if ad > max_d {
+                max_d = ad;
+            }
+            if as_ > max_s {
+                max_s = as_;
+            }
+            let hd = d * d;
+            let rd = d.mul_add(d, -hd);
+            let (td, qd) = two_sum(pd[k], hd);
+            pd[k] = td;
+            cd[k] += qd + rd;
+            let hs = s * s;
+            let rs = s.mul_add(s, -hs);
+            let (ts, qs) = two_sum(ps[k], hs);
+            ps[k] = ts;
+            cs[k] += qs + rs;
+        }
+        i += 8;
+    }
+    if i + 4 <= n {
+        for k in 0..4 {
+            let ui = x[i + k] * inv_nx;
+            let vi = y[i + k] * inv_ny;
+            let d = ui - vi;
+            let s = ui + vi;
+            let ad = d.abs();
+            let as_ = s.abs();
+            if ad > max_d {
+                max_d = ad;
+            }
+            if as_ > max_s {
+                max_s = as_;
+            }
+            let hd = d * d;
+            let rd = d.mul_add(d, -hd);
+            let (td, qd) = two_sum(pd[k], hd);
+            pd[k] = td;
+            cd[k] += qd + rd;
+            let hs = s * s;
+            let rs = s.mul_add(s, -hs);
+            let (ts, qs) = two_sum(ps[k], hs);
+            ps[k] = ts;
+            cs[k] += qs + rs;
+        }
+        i += 4;
+    }
+    let d0 = reduce_lanes8(pd, cd);
+    let s0 = reduce_lanes8(ps, cs);
+    let mut sd = d0.raw_sum();
+    let mut c_d = d0.raw_comp();
+    let mut ss = s0.raw_sum();
+    let mut c_s = s0.raw_comp();
+    while i < n {
+        let ui = x[i] * inv_nx;
+        let vi = y[i] * inv_ny;
         let d = ui - vi;
         let s = ui + vi;
         let ad = d.abs();
@@ -917,18 +1697,19 @@ unsafe fn chord_pass_safe_fma(
         let rd = d.mul_add(d, -hd);
         let (td, qd) = two_sum(sd, hd);
         sd = td;
-        cd += qd + rd;
+        c_d += qd + rd;
         let hs = s * s;
         let rs = s.mul_add(s, -hs);
         let (ts, qs) = two_sum(ss, hs);
         ss = ts;
-        cs += qs + rs;
+        c_s += qs + rs;
+        i += 1;
     }
     (
         max_d,
-        Sum2::from_parts(sd, cd),
+        Sum2::from_parts(sd, c_d),
         max_s,
-        Sum2::from_parts(ss, cs),
+        Sum2::from_parts(ss, c_s),
     )
 }
 
@@ -939,13 +1720,141 @@ fn chord_pass_safe_scalar(
     inv_nx: f64,
     inv_ny: f64,
 ) -> (f64, Sum2, f64, Sum2) {
+    let n = x.len();
+    if n < 4 {
+        let mut max_d = 0.0_f64;
+        let mut max_s = 0.0_f64;
+        let mut diff_sq = Sum2::new();
+        let mut sum_sq = Sum2::new();
+        for (&xi, &yi) in x.iter().zip(y.iter()) {
+            let ui = xi * inv_nx;
+            let vi = yi * inv_ny;
+            let d = ui - vi;
+            let s = ui + vi;
+            let ad = d.abs();
+            let as_ = s.abs();
+            if ad > max_d {
+                max_d = ad;
+            }
+            if as_ > max_s {
+                max_s = as_;
+            }
+            diff_sq.add_prod(d, d);
+            sum_sq.add_prod(s, s);
+        }
+        return (max_d, diff_sq, max_s, sum_sq);
+    }
+    if n < 8 {
+        let mut max_d = 0.0_f64;
+        let mut max_s = 0.0_f64;
+        let mut pd = [0.0_f64; 4];
+        let mut cd = [0.0_f64; 4];
+        let mut ps = [0.0_f64; 4];
+        let mut cs = [0.0_f64; 4];
+        for k in 0..4 {
+            let ui = x[k] * inv_nx;
+            let vi = y[k] * inv_ny;
+            let d = ui - vi;
+            let s = ui + vi;
+            let ad = d.abs();
+            let as_ = s.abs();
+            if ad > max_d {
+                max_d = ad;
+            }
+            if as_ > max_s {
+                max_s = as_;
+            }
+            let (hd, rd) = two_prod_fma(d, d);
+            let (td, qd) = two_sum(pd[k], hd);
+            pd[k] = td;
+            cd[k] += qd + rd;
+            let (hs, rs) = two_prod_fma(s, s);
+            let (ts, qs) = two_sum(ps[k], hs);
+            ps[k] = ts;
+            cs[k] += qs + rs;
+        }
+        let mut diff_sq = reduce_lanes4(pd, cd);
+        let mut sum_sq = reduce_lanes4(ps, cs);
+        for i in 4..n {
+            let ui = x[i] * inv_nx;
+            let vi = y[i] * inv_ny;
+            let d = ui - vi;
+            let s = ui + vi;
+            let ad = d.abs();
+            let as_ = s.abs();
+            if ad > max_d {
+                max_d = ad;
+            }
+            if as_ > max_s {
+                max_s = as_;
+            }
+            diff_sq.add_prod(d, d);
+            sum_sq.add_prod(s, s);
+        }
+        return (max_d, diff_sq, max_s, sum_sq);
+    }
     let mut max_d = 0.0_f64;
     let mut max_s = 0.0_f64;
-    let mut diff_sq = Sum2::new();
-    let mut sum_sq = Sum2::new();
-    for (&xi, &yi) in x.iter().zip(y.iter()) {
-        let ui = xi * inv_nx;
-        let vi = yi * inv_ny;
+    let mut pd = [0.0_f64; 8];
+    let mut cd = [0.0_f64; 8];
+    let mut ps = [0.0_f64; 8];
+    let mut cs = [0.0_f64; 8];
+    let mut i = 0usize;
+    while i + 8 <= n {
+        for k in 0..8 {
+            let ui = x[i + k] * inv_nx;
+            let vi = y[i + k] * inv_ny;
+            let d = ui - vi;
+            let s = ui + vi;
+            let ad = d.abs();
+            let as_ = s.abs();
+            if ad > max_d {
+                max_d = ad;
+            }
+            if as_ > max_s {
+                max_s = as_;
+            }
+            let (hd, rd) = two_prod_fma(d, d);
+            let (td, qd) = two_sum(pd[k], hd);
+            pd[k] = td;
+            cd[k] += qd + rd;
+            let (hs, rs) = two_prod_fma(s, s);
+            let (ts, qs) = two_sum(ps[k], hs);
+            ps[k] = ts;
+            cs[k] += qs + rs;
+        }
+        i += 8;
+    }
+    if i + 4 <= n {
+        for k in 0..4 {
+            let ui = x[i + k] * inv_nx;
+            let vi = y[i + k] * inv_ny;
+            let d = ui - vi;
+            let s = ui + vi;
+            let ad = d.abs();
+            let as_ = s.abs();
+            if ad > max_d {
+                max_d = ad;
+            }
+            if as_ > max_s {
+                max_s = as_;
+            }
+            let (hd, rd) = two_prod_fma(d, d);
+            let (td, qd) = two_sum(pd[k], hd);
+            pd[k] = td;
+            cd[k] += qd + rd;
+            let (hs, rs) = two_prod_fma(s, s);
+            let (ts, qs) = two_sum(ps[k], hs);
+            ps[k] = ts;
+            cs[k] += qs + rs;
+        }
+        i += 4;
+    }
+    let mut diff_sq = reduce_lanes8(pd, cd);
+    let mut sum_sq = reduce_lanes8(ps, cs);
+    while i < n {
+        let ui = x[i] * inv_nx;
+        let vi = y[i] * inv_ny;
         let d = ui - vi;
         let s = ui + vi;
         let ad = d.abs();
@@ -958,6 +1867,7 @@ fn chord_pass_safe_scalar(
         }
         diff_sq.add_prod(d, d);
         sum_sq.add_prod(s, s);
+        i += 1;
     }
     (max_d, diff_sq, max_s, sum_sq)
 }
@@ -1087,7 +1997,16 @@ fn chord_norms(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {
                 chord_pass_safe_scalar(x, y, inv_nx, inv_ny)
             }
         };
-    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let (max_d, diff_sq, max_s, sum_sq) = if x.len() >= 4 {
+        unsafe { chord_pass_safe_neon(x, y, inv_nx, inv_ny) }
+    } else {
+        chord_pass_safe_scalar(x, y, inv_nx, inv_ny)
+    };
+    #[cfg(not(any(
+        all(feature = "std", target_arch = "x86_64"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     let (max_d, diff_sq, max_s, sum_sq) = chord_pass_safe_scalar(x, y, inv_nx, inv_ny);
 
     let nd = if max_d == 0.0 {
@@ -2637,6 +3556,188 @@ mod tests {
                 let rec = dr_cm[i] * orig_cm[j * m + i] * dc_cm[j];
                 assert!((rec - a_cm[j * m + i]).abs() < 1e-14);
                 assert!((a_cm[j * m + i] - a_rm[i * n + j]).abs() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_isa_blue_norm2_and_angles_bit_exact() {
+        let mut lengths: Vec<usize> = (0..=67).collect();
+        lengths.extend_from_slice(&[127, 128, 129, 257]);
+        for &n in &lengths {
+            let x: Vec<f64> = (0..n)
+                .map(|i| {
+                    let t = ((i * 29 + 5) as f64) * 0.071;
+                    let (s, c) = crate::special::sincospi_certified(t);
+                    if i % 13 == 0 {
+                        s * 3.5 + 1.0e-7
+                    } else {
+                        c * 1.25
+                    }
+                })
+                .collect();
+            let y: Vec<f64> = (0..n)
+                .map(|i| {
+                    let t = ((i * 29 + 5) as f64) * 0.071;
+                    let (s, c) = crate::special::sincospi_certified(t);
+                    if i % 13 == 0 {
+                        s * 3.5 + 1.0e-7 + 1.0e-12
+                    } else {
+                        c * 1.25 - 1.0e-11 * ((i + 1) as f64)
+                    }
+                })
+                .collect();
+
+            let (ref_max, ref_acc) = blue_norm2_pass_scalar(&x);
+            if n > 0 {
+                assert_eq!(
+                    blue_norm2(&x).to_bits(),
+                    sqrt_f64(ref_acc.value().max(0.0)).to_bits(),
+                    "blue_norm2 dispatch vs scalar n={n}"
+                );
+            }
+            #[cfg(all(feature = "std", target_arch = "x86_64"))]
+            {
+                if n >= 8
+                    && std::is_x86_feature_detected!("avx2")
+                    && std::is_x86_feature_detected!("fma")
+                {
+                    let (m2, a2) = unsafe { blue_norm2_pass_avx2_fma(&x) };
+                    assert_eq!(m2.to_bits(), ref_max.to_bits(), "blue_norm2 avx2 max n={n}");
+                    assert_eq!(
+                        a2.raw_sum().to_bits(),
+                        ref_acc.raw_sum().to_bits(),
+                        "blue_norm2 avx2 sum n={n}"
+                    );
+                    assert_eq!(
+                        a2.raw_comp().to_bits(),
+                        ref_acc.raw_comp().to_bits(),
+                        "blue_norm2 avx2 comp n={n}"
+                    );
+                }
+                if n >= 8 && std::is_x86_feature_detected!("avx512f") {
+                    let (m5, a5) = unsafe { blue_norm2_pass_avx512(&x) };
+                    assert_eq!(
+                        m5.to_bits(),
+                        ref_max.to_bits(),
+                        "blue_norm2 avx512 max n={n}"
+                    );
+                    assert_eq!(
+                        a5.raw_sum().to_bits(),
+                        ref_acc.raw_sum().to_bits(),
+                        "blue_norm2 avx512 sum n={n}"
+                    );
+                    assert_eq!(
+                        a5.raw_comp().to_bits(),
+                        ref_acc.raw_comp().to_bits(),
+                        "blue_norm2 avx512 comp n={n}"
+                    );
+                }
+                #[cfg(not(target_feature = "fma"))]
+                if std::is_x86_feature_detected!("fma") {
+                    let (mf, af) = unsafe { blue_norm2_pass_fma(&x) };
+                    assert_eq!(mf.to_bits(), ref_max.to_bits(), "blue_norm2 fma max n={n}");
+                    assert_eq!(
+                        af.raw_sum().to_bits(),
+                        ref_acc.raw_sum().to_bits(),
+                        "blue_norm2 fma sum n={n}"
+                    );
+                    assert_eq!(
+                        af.raw_comp().to_bits(),
+                        ref_acc.raw_comp().to_bits(),
+                        "blue_norm2 fma comp n={n}"
+                    );
+                }
+            }
+            if n > 0 {
+                let inv_nx = 1.0 / blue_norm2(&x);
+                let inv_ny = 1.0 / blue_norm2(&y);
+                let (rmd, rad, rms, ras) = chord_pass_safe_scalar(&x, &y, inv_nx, inv_ny);
+                #[cfg(all(feature = "std", target_arch = "x86_64"))]
+                {
+                    if n >= 4
+                        && std::is_x86_feature_detected!("avx2")
+                        && std::is_x86_feature_detected!("fma")
+                    {
+                        let (md, ad, ms, as_) =
+                            unsafe { chord_pass_safe_avx2_fma(&x, &y, inv_nx, inv_ny) };
+                        assert_eq!(md.to_bits(), rmd.to_bits(), "chord avx2 md n={n}");
+                        assert_eq!(ms.to_bits(), rms.to_bits(), "chord avx2 ms n={n}");
+                        assert_eq!(
+                            ad.raw_sum().to_bits(),
+                            rad.raw_sum().to_bits(),
+                            "chord avx2 ad.sum n={n}"
+                        );
+                        assert_eq!(
+                            ad.raw_comp().to_bits(),
+                            rad.raw_comp().to_bits(),
+                            "chord avx2 ad.comp n={n}"
+                        );
+                        assert_eq!(
+                            as_.raw_sum().to_bits(),
+                            ras.raw_sum().to_bits(),
+                            "chord avx2 as.sum n={n}"
+                        );
+                        assert_eq!(
+                            as_.raw_comp().to_bits(),
+                            ras.raw_comp().to_bits(),
+                            "chord avx2 as.comp n={n}"
+                        );
+                    }
+                    if n >= 8 && std::is_x86_feature_detected!("avx512f") {
+                        let (md, ad, ms, as_) =
+                            unsafe { chord_pass_safe_avx512(&x, &y, inv_nx, inv_ny) };
+                        assert_eq!(md.to_bits(), rmd.to_bits(), "chord avx512 md n={n}");
+                        assert_eq!(ms.to_bits(), rms.to_bits(), "chord avx512 ms n={n}");
+                        assert_eq!(
+                            ad.raw_sum().to_bits(),
+                            rad.raw_sum().to_bits(),
+                            "chord avx512 ad.sum n={n}"
+                        );
+                        assert_eq!(
+                            ad.raw_comp().to_bits(),
+                            rad.raw_comp().to_bits(),
+                            "chord avx512 ad.comp n={n}"
+                        );
+                        assert_eq!(
+                            as_.raw_sum().to_bits(),
+                            ras.raw_sum().to_bits(),
+                            "chord avx512 as.sum n={n}"
+                        );
+                        assert_eq!(
+                            as_.raw_comp().to_bits(),
+                            ras.raw_comp().to_bits(),
+                            "chord avx512 as.comp n={n}"
+                        );
+                    }
+                    #[cfg(not(target_feature = "fma"))]
+                    if std::is_x86_feature_detected!("fma") {
+                        let (md, ad, ms, as_) =
+                            unsafe { chord_pass_safe_fma(&x, &y, inv_nx, inv_ny) };
+                        assert_eq!(md.to_bits(), rmd.to_bits(), "chord fma md n={n}");
+                        assert_eq!(ms.to_bits(), rms.to_bits(), "chord fma ms n={n}");
+                        assert_eq!(
+                            ad.raw_sum().to_bits(),
+                            rad.raw_sum().to_bits(),
+                            "chord fma ad.sum n={n}"
+                        );
+                        assert_eq!(
+                            ad.raw_comp().to_bits(),
+                            rad.raw_comp().to_bits(),
+                            "chord fma ad.comp n={n}"
+                        );
+                        assert_eq!(
+                            as_.raw_sum().to_bits(),
+                            ras.raw_sum().to_bits(),
+                            "chord fma as.sum n={n}"
+                        );
+                        assert_eq!(
+                            as_.raw_comp().to_bits(),
+                            ras.raw_comp().to_bits(),
+                            "chord fma as.comp n={n}"
+                        );
+                    }
+                }
             }
         }
     }

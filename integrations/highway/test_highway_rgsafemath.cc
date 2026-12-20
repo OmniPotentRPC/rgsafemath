@@ -5,6 +5,7 @@
 #include "rgsafemath.h"
 #include "rgsafemath_highway.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -127,12 +128,23 @@ int main() {
                1000);
   (void)sink;
 
-  const int64_t sum2_ulp = ulp_dist(s_hwy, s_rust);
-  const int64_t dot2_ulp = ulp_dist(d_hwy, d_rust);
-  const int64_t lse_ulp = ulp_dist(lse_hwy, lse_rust);
-  const bool ok = (max_erfcx_ulp <= 1) && (max_exp_ulp <= 1) &&
-                  (max_phi1_ulp <= 1) && (max_phi2_ulp <= 1) &&
-                  (sum2_ulp <= 1) && (dot2_ulp <= 1) && (lse_ulp <= 2);
+  int64_t sum2_ulp = ulp_dist(s_hwy, s_rust);
+  int64_t dot2_ulp = ulp_dist(d_hwy, d_rust);
+  int64_t lse_ulp = ulp_dist(lse_hwy, lse_rust);
+  for (size_t len = 0; len <= 67; ++len) {
+    sum2_ulp = std::max(
+        sum2_ulp, ulp_dist(rgsafemath_hwy_sum2(a.data(), len),
+                           rgsafemath_sum2(a.data(), len)));
+    dot2_ulp = std::max(
+        dot2_ulp, ulp_dist(rgsafemath_hwy_dot2(a.data(), b.data(), len),
+                           rgsafemath_dot2(a.data(), b.data(), len)));
+    lse_ulp = std::max(
+        lse_ulp, ulp_dist(rgsafemath_hwy_log_sum_exp(xs_exp.data(), len),
+                          rgsafemath_log_sum_exp_certified(xs_exp.data(), len)));
+  }
+  const bool ok = (max_erfcx_ulp == 0) && (max_exp_ulp == 0) &&
+                  (max_phi1_ulp == 0) && (max_phi2_ulp == 0) &&
+                  (sum2_ulp == 0) && (dot2_ulp == 0) && (lse_ulp == 0);
 
   std::printf(
       "{\"highway_ok\": %s, \"target\": \"%s\", "

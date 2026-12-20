@@ -428,107 +428,24 @@ fn standard_normals(seed: u64, arm: u64) -> [f64; DIM] {
         let u1 = uniform_open(&mut state);
         let u2 = uniform_open(&mut state);
         let radius = sqrt_f64(-2.0 * ln_f64(u1));
-        let theta = 2.0 * core::f64::consts::PI * u2;
-        out[i] = radius * cos_f64(theta);
+        let (s, c) = crate::special::sincospi_certified(2.0 * u2);
+        out[i] = radius * c;
         if i + 1 < DIM {
-            out[i + 1] = radius * sin_f64(theta);
+            out[i + 1] = radius * s;
         }
         i += 2;
     }
     out
 }
 
+#[inline(always)]
 fn ln_f64(x: f64) -> f64 {
-    #[cfg(feature = "std")]
-    {
-        x.ln()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        if x.is_nan() || x < 0.0 {
-            return f64::NAN;
-        }
-        if x == 0.0 {
-            return f64::NEG_INFINITY;
-        }
-        if x.is_infinite() {
-            return x;
-        }
-        let bits = x.to_bits();
-        let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
-        let mant = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
-        let z = (mant - 1.0) / (mant + 1.0);
-        let z2 = z * z;
-        let mut sum = 0.0;
-        let mut term = z;
-        let mut n = 1.0;
-        for _ in 0..16 {
-            sum += term / n;
-            term *= z2;
-            n += 2.0;
-        }
-        2.0 * sum + (exp as f64) * core::f64::consts::LN_2
-    }
+    crate::elem::ln_certified(x)
 }
 
+#[inline(always)]
 fn sqrt_f64(x: f64) -> f64 {
-    #[cfg(feature = "std")]
-    {
-        x.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        if x <= 0.0 || x.is_nan() {
-            return if x == 0.0 { 0.0 } else { f64::NAN };
-        }
-        if x.is_infinite() {
-            return x;
-        }
-        let mut y = f64::from_bits((x.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
-        for _ in 0..6 {
-            y = 0.5 * (y + x / y);
-        }
-        y
-    }
-}
-
-fn sin_f64(x: f64) -> f64 {
-    #[cfg(feature = "std")]
-    {
-        x.sin()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        let pi = core::f64::consts::PI;
-        let mut y = x % (2.0 * pi);
-        if y > pi {
-            y -= 2.0 * pi;
-        } else if y < -pi {
-            y += 2.0 * pi;
-        }
-        let y2 = y * y;
-        let mut term = y;
-        let mut sum = y;
-        let mut n = 1.0;
-        for _ in 0..10 {
-            term *= -y2 / ((n + 1.0) * (n + 2.0));
-            sum += term;
-            n += 2.0;
-        }
-        sum
-    }
-}
-
-fn cos_f64(x: f64) -> f64 {
-    #[cfg(feature = "std")]
-    {
-        x.cos()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        let pi = core::f64::consts::PI;
-        sin_f64(x + pi / 2.0)
-    }
+    crate::siam::sqrt_f64(x)
 }
 
 fn uniform_open(state: &mut u64) -> f64 {

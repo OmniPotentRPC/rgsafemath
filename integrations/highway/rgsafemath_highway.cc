@@ -130,58 +130,125 @@ static inline void ScalarTwoSum(double a, double b, double &s, double &e) {
   e = (a - (s - bb)) + (b - bb);
 }
 
+static inline void ScalarMergeSum2(double &s0, double &c0, double s1, double c1) {
+  double ts, te;
+  ScalarTwoSum(s0, s1, ts, te);
+  s0 = ts;
+  c0 += te + c1;
+}
+
+static inline void ReduceLanes4(const double s[4], const double c[4],
+                                double &out_s, double &out_c) {
+  double s0 = s[0], c0 = c[0];
+  ScalarMergeSum2(s0, c0, s[2], c[2]);
+  double s1 = s[1], c1 = c[1];
+  ScalarMergeSum2(s1, c1, s[3], c[3]);
+  ScalarMergeSum2(s0, c0, s1, c1);
+  out_s = s0;
+  out_c = c0;
+}
+
+static inline void ReduceLanes8(const double s[8], const double c[8],
+                                double &out_s, double &out_c) {
+  double s4[4], c4[4];
+  for (int k = 0; k < 4; ++k) {
+    s4[k] = s[k];
+    c4[k] = c[k];
+    ScalarMergeSum2(s4[k], c4[k], s[k + 4], c[k + 4]);
+  }
+  ReduceLanes4(s4, c4, out_s, out_c);
+}
+
+static inline void ReduceLanes16(const double s[16], const double c[16],
+                                 double &out_s, double &out_c) {
+  double s8[8], c8[8];
+  for (int k = 0; k < 8; ++k) {
+    s8[k] = s[k];
+    c8[k] = c[k];
+    ScalarMergeSum2(s8[k], c8[k], s[k + 8], c[k + 8]);
+  }
+  ReduceLanes8(s8, c8, out_s, out_c);
+}
+
 // ----------------------------------------------------------------------------
-// 1. Portable Highway Sum2 & Dot2 (dual vector accumulators -> exact merge)
+// 1. Cross-architecture bit-exact Highway Sum2 & Dot2
+//
+// Uses the exact canonical length-indexed lane topology of `rgsafemath_sum2`
+// and `rgsafemath_dot2` (1 lane for n < 8, 8 lanes for 8 <= n < 16, 16 lanes
+// for n >= 16, identical binary merge tree and tail), guaranteeing 0-bit
+// identity across AVX3, AVX2, SSE4, NEON, SVE, RVV, WASM, scalar, and Rust.
 // ----------------------------------------------------------------------------
 
 double Sum2Impl(const double *xs, size_t n) {
-  if (n == 0) return 0.0;
+  if (n < 8) {
+    return rgsafemath_sum2(xs, n);
+  }
   const hn::ScalableTag<double> d;
   const size_t N = hn::Lanes(d);
-  if (n < 2 * N) {
+  // Canonical 16-lane / 8-lane path requires N dividing 8 (covers scalar=1,
+  // SSE4/NEON/WASM=2, AVX2=4, AVX-512/SVE-512=8); wider vectors delegate to
+  // the canonical C ABI implementation.
+  if (N > 8 || (8 % N) != 0) {
     return rgsafemath_sum2(xs, n);
   }
 
-  auto s0 = hn::Zero(d), c0 = hn::Zero(d);
-  auto s1 = hn::Zero(d), c1 = hn::Zero(d);
+  alignas(64) double lane_s[16] = {0.0};
+  alignas(64) double lane_c[16] = {0.0};
   size_t i = 0;
-  for (; i + 2 * N <= n; i += 2 * N) {
-    const auto x0 = hn::LoadU(d, xs + i);
-    const auto x1 = hn::LoadU(d, xs + i + N);
-    hn::Vec<decltype(d)> t0, e0, t1, e1;
-    TwoSumV(d, s0, x0, t0, e0);
-    TwoSumV(d, s1, x1, t1, e1);
-    s0 = t0;
-    c0 = hn::Add(c0, e0);
-    s1 = t1;
-    c1 = hn::Add(c1, e1);
+
+  if (n >= 16) {
+    const size_t groups = 16 / N;
+    for (; i + 16 <= n; i += 16) {
+      for (size_t g = 0; g < groups; ++g) {
+        const size_t off = g * N;
+        auto sv = hn::LoadU(d, lane_s + off);
+        auto cv = hn::LoadU(d, lane_c + off);
+        const auto xv = hn::LoadU(d, xs + i + off);
+        hn::Vec<decltype(d)> tv, ev;
+        TwoSumV(d, sv, xv, tv, ev);
+        hn::StoreU(tv, d, lane_s + off);
+        hn::StoreU(hn::Add(cv, ev), d, lane_c + off);
+      }
+    }
+    if (i + 8 <= n) {
+      const size_t g8 = 8 / N;
+      for (size_t g = 0; g < g8; ++g) {
+        const size_t off = g * N;
+        auto sv = hn::LoadU(d, lane_s + off);
+        auto cv = hn::LoadU(d, lane_c + off);
+        const auto xv = hn::LoadU(d, xs + i + off);
+        hn::Vec<decltype(d)> tv, ev;
+        TwoSumV(d, sv, xv, tv, ev);
+        hn::StoreU(tv, d, lane_s + off);
+        hn::StoreU(hn::Add(cv, ev), d, lane_c + off);
+      }
+      i += 8;
+    }
+    double sum = 0.0, comp = 0.0;
+    ReduceLanes16(lane_s, lane_c, sum, comp);
+    for (; i < n; ++i) {
+      double ts, te;
+      ScalarTwoSum(sum, xs[i], ts, te);
+      sum = ts;
+      comp += te;
+    }
+    return sum + comp;
   }
-  for (; i + N <= n; i += N) {
-    const auto x0 = hn::LoadU(d, xs + i);
-    hn::Vec<decltype(d)> t0, e0;
-    TwoSumV(d, s0, x0, t0, e0);
-    s0 = t0;
-    c0 = hn::Add(c0, e0);
+
+  const size_t g8 = 8 / N;
+  for (size_t g = 0; g < g8; ++g) {
+    const size_t off = g * N;
+    auto sv = hn::LoadU(d, lane_s + off);
+    auto cv = hn::LoadU(d, lane_c + off);
+    const auto xv = hn::LoadU(d, xs + off);
+    hn::Vec<decltype(d)> tv, ev;
+    TwoSumV(d, sv, xv, tv, ev);
+    hn::StoreU(tv, d, lane_s + off);
+    hn::StoreU(hn::Add(cv, ev), d, lane_c + off);
   }
-
-  // Merge s0+c0 and s1+c1 vectorially first.
-  hn::Vec<decltype(d)> ms, me;
-  TwoSumV(d, s0, s1, ms, me);
-  const auto mc = hn::Add(hn::Add(c0, c1), me);
-
-  alignas(64) double lane_s[HWY_LANES(double)];
-  alignas(64) double lane_c[HWY_LANES(double)];
-  hn::StoreU(ms, d, lane_s);
-  hn::StoreU(mc, d, lane_c);
-
   double sum = 0.0, comp = 0.0;
-  for (size_t k = 0; k < N; ++k) {
-    double ts, te;
-    ScalarTwoSum(sum, lane_s[k], ts, te);
-    sum = ts;
-    comp += te + lane_c[k];
-  }
-  for (; i < n; ++i) {
+  ReduceLanes8(lane_s, lane_c, sum, comp);
+  for (i = 8; i < n; ++i) {
     double ts, te;
     ScalarTwoSum(sum, xs[i], ts, te);
     sum = ts;
@@ -191,58 +258,84 @@ double Sum2Impl(const double *xs, size_t n) {
 }
 
 double Dot2Impl(const double *x, const double *y, size_t n) {
-  if (n == 0) return 0.0;
+  if (n < 8) {
+    return rgsafemath_dot2(x, y, n);
+  }
+#if !HWY_NATIVE_FMA
+  // On non-FMA targets delegate to the canonical Boldo-Melquiond exact FMA
+  // implementation so every product error bit matches hardware FMA identically.
+  return rgsafemath_dot2(x, y, n);
+#else
   const hn::ScalableTag<double> d;
   const size_t N = hn::Lanes(d);
-  if (n < 2 * N) {
+  if (N > 8 || (8 % N) != 0) {
     return rgsafemath_dot2(x, y, n);
   }
 
-  auto s0 = hn::Zero(d), c0 = hn::Zero(d);
-  auto s1 = hn::Zero(d), c1 = hn::Zero(d);
+  alignas(64) double lane_s[16] = {0.0};
+  alignas(64) double lane_c[16] = {0.0};
   size_t i = 0;
-  for (; i + 2 * N <= n; i += 2 * N) {
-    const auto vx0 = hn::LoadU(d, x + i);
-    const auto vy0 = hn::LoadU(d, y + i);
-    const auto vx1 = hn::LoadU(d, x + i + N);
-    const auto vy1 = hn::LoadU(d, y + i + N);
-    hn::Vec<decltype(d)> p0, pe0, p1, pe1, t0, te0, t1, te1;
-    TwoProdV(d, vx0, vy0, p0, pe0);
-    TwoProdV(d, vx1, vy1, p1, pe1);
-    TwoSumV(d, s0, p0, t0, te0);
-    TwoSumV(d, s1, p1, t1, te1);
-    s0 = t0;
-    c0 = hn::Add(c0, hn::Add(te0, pe0));
-    s1 = t1;
-    c1 = hn::Add(c1, hn::Add(te1, pe1));
+
+  if (n >= 16) {
+    const size_t groups = 16 / N;
+    for (; i + 16 <= n; i += 16) {
+      for (size_t g = 0; g < groups; ++g) {
+        const size_t off = g * N;
+        auto sv = hn::LoadU(d, lane_s + off);
+        auto cv = hn::LoadU(d, lane_c + off);
+        const auto vx = hn::LoadU(d, x + i + off);
+        const auto vy = hn::LoadU(d, y + i + off);
+        hn::Vec<decltype(d)> pv, pev, tv, tev;
+        TwoProdV(d, vx, vy, pv, pev);
+        TwoSumV(d, sv, pv, tv, tev);
+        hn::StoreU(tv, d, lane_s + off);
+        hn::StoreU(hn::Add(cv, hn::Add(tev, pev)), d, lane_c + off);
+      }
+    }
+    if (i + 8 <= n) {
+      const size_t g8 = 8 / N;
+      for (size_t g = 0; g < g8; ++g) {
+        const size_t off = g * N;
+        auto sv = hn::LoadU(d, lane_s + off);
+        auto cv = hn::LoadU(d, lane_c + off);
+        const auto vx = hn::LoadU(d, x + i + off);
+        const auto vy = hn::LoadU(d, y + i + off);
+        hn::Vec<decltype(d)> pv, pev, tv, tev;
+        TwoProdV(d, vx, vy, pv, pev);
+        TwoSumV(d, sv, pv, tv, tev);
+        hn::StoreU(tv, d, lane_s + off);
+        hn::StoreU(hn::Add(cv, hn::Add(tev, pev)), d, lane_c + off);
+      }
+      i += 8;
+    }
+    double sum = 0.0, comp = 0.0;
+    ReduceLanes16(lane_s, lane_c, sum, comp);
+    for (; i < n; ++i) {
+      rgsafemath_eft_pair_t pr = rgsafemath_two_prod_fma(x[i], y[i]);
+      double ts, te;
+      ScalarTwoSum(sum, pr.hi, ts, te);
+      sum = ts;
+      comp += te + pr.lo;
+    }
+    return sum + comp;
   }
-  for (; i + N <= n; i += N) {
-    const auto vx0 = hn::LoadU(d, x + i);
-    const auto vy0 = hn::LoadU(d, y + i);
-    hn::Vec<decltype(d)> p0, pe0, t0, te0;
-    TwoProdV(d, vx0, vy0, p0, pe0);
-    TwoSumV(d, s0, p0, t0, te0);
-    s0 = t0;
-    c0 = hn::Add(c0, hn::Add(te0, pe0));
+
+  const size_t g8 = 8 / N;
+  for (size_t g = 0; g < g8; ++g) {
+    const size_t off = g * N;
+    auto sv = hn::LoadU(d, lane_s + off);
+    auto cv = hn::LoadU(d, lane_c + off);
+    const auto vx = hn::LoadU(d, x + off);
+    const auto vy = hn::LoadU(d, y + off);
+    hn::Vec<decltype(d)> pv, pev, tv, tev;
+    TwoProdV(d, vx, vy, pv, pev);
+    TwoSumV(d, sv, pv, tv, tev);
+    hn::StoreU(tv, d, lane_s + off);
+    hn::StoreU(hn::Add(cv, hn::Add(tev, pev)), d, lane_c + off);
   }
-
-  hn::Vec<decltype(d)> ms, me;
-  TwoSumV(d, s0, s1, ms, me);
-  const auto mc = hn::Add(hn::Add(c0, c1), me);
-
-  alignas(64) double lane_s[HWY_LANES(double)];
-  alignas(64) double lane_c[HWY_LANES(double)];
-  hn::StoreU(ms, d, lane_s);
-  hn::StoreU(mc, d, lane_c);
-
   double sum = 0.0, comp = 0.0;
-  for (size_t k = 0; k < N; ++k) {
-    double ts, te;
-    ScalarTwoSum(sum, lane_s[k], ts, te);
-    sum = ts;
-    comp += te + lane_c[k];
-  }
-  for (; i < n; ++i) {
+  ReduceLanes8(lane_s, lane_c, sum, comp);
+  for (i = 8; i < n; ++i) {
     rgsafemath_eft_pair_t pr = rgsafemath_two_prod_fma(x[i], y[i]);
     double ts, te;
     ScalarTwoSum(sum, pr.hi, ts, te);
@@ -250,6 +343,7 @@ double Dot2Impl(const double *x, const double *y, size_t n) {
     comp += te + pr.lo;
   }
   return sum + comp;
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -287,6 +381,11 @@ static constexpr uint64_t kErfcxQ[12][2] = {
 };
 
 void ErfcxSliceImpl(const double *xs, double *out, size_t n) {
+#if !HWY_NATIVE_FMA
+  for (size_t i = 0; i < n; ++i) {
+    out[i] = rgsafemath_erfcx_certified(xs[i]);
+  }
+#else
   using D = hn::ScalableTag<double>;
   const D d;
   const size_t N = hn::Lanes(d);
@@ -346,6 +445,7 @@ void ErfcxSliceImpl(const double *xs, double *out, size_t n) {
   for (; i < n; ++i) {
     out[i] = rgsafemath_erfcx_certified(xs[i]);
   }
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -378,6 +478,11 @@ static constexpr uint64_t kExp2Lo[32] = {
 };
 
 void ExpSliceImpl(const double *xs, double *out, size_t n) {
+#if !HWY_NATIVE_FMA
+  for (size_t i = 0; i < n; ++i) {
+    out[i] = rgsafemath_exp_certified(xs[i]);
+  }
+#else
   const hn::ScalableTag<double> d;
   const hn::RebindToSigned<decltype(d)> di;
   const size_t N = hn::Lanes(d);
@@ -448,6 +553,7 @@ void ExpSliceImpl(const double *xs, double *out, size_t n) {
   for (; i < n; ++i) {
     out[i] = rgsafemath_exp_certified(xs[i]);
   }
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -469,6 +575,11 @@ static constexpr uint64_t kPhi2[11] = {
 };
 
 void Phi1SliceImpl(const double *xs, double *out, size_t n) {
+#if !HWY_NATIVE_FMA
+  for (size_t i = 0; i < n; ++i) {
+    out[i] = rgsafemath_phi1_certified(xs[i]);
+  }
+#else
   const hn::ScalableTag<double> d;
   const size_t N = hn::Lanes(d);
   const auto v_half = hn::Set(d, 0.5);
@@ -496,9 +607,15 @@ void Phi1SliceImpl(const double *xs, double *out, size_t n) {
   for (; i < n; ++i) {
     out[i] = rgsafemath_phi1_certified(xs[i]);
   }
+#endif
 }
 
 void Phi2SliceImpl(const double *xs, double *out, size_t n) {
+#if !HWY_NATIVE_FMA
+  for (size_t i = 0; i < n; ++i) {
+    out[i] = rgsafemath_phi2_certified(xs[i]);
+  }
+#else
   const hn::ScalableTag<double> d;
   const size_t N = hn::Lanes(d);
   const auto v_half = hn::Set(d, 0.5);
@@ -529,10 +646,13 @@ void Phi2SliceImpl(const double *xs, double *out, size_t n) {
   for (; i < n; ++i) {
     out[i] = rgsafemath_phi2_certified(xs[i]);
   }
+#endif
 }
 
 double LogSumExpImpl(const double *xs, size_t n) {
-  if (n == 0) return -INFINITY;
+  if (n < 16) {
+    return rgsafemath_log_sum_exp_certified(xs, n);
+  }
   size_t max_idx = 0;
   double max_val = xs[0];
   if (std::isnan(max_val)) return NAN;
@@ -550,16 +670,24 @@ double LogSumExpImpl(const double *xs, size_t n) {
   double sum = 0.0, comp = 0.0;
   for (size_t off = 0; off < n; off += 256) {
     const size_t cn = std::min<size_t>(256, n - off);
+    bool has_any = false;
     for (size_t k = 0; k < cn; ++k) {
       double diff = xs[off + k] - max_val;
-      d_buf[k] = (off + k == max_idx || diff <= -746.0) ? -1000.0 : diff;
+      if (off + k == max_idx || diff <= -746.0) {
+        d_buf[k] = -1000.0;
+      } else {
+        d_buf[k] = diff;
+        has_any = true;
+      }
     }
-    ExpSliceImpl(d_buf, e_buf, cn);
-    double chunk_sum = Sum2Impl(e_buf, cn);
-    double ts, te;
-    ScalarTwoSum(sum, chunk_sum, ts, te);
-    sum = ts;
-    comp += te;
+    if (has_any) {
+      ExpSliceImpl(d_buf, e_buf, cn);
+      double chunk_sum = Sum2Impl(e_buf, cn);
+      double ts, te;
+      ScalarTwoSum(sum, chunk_sum, ts, te);
+      sum = ts;
+      comp += te;
+    }
   }
   return max_val + rgsafemath_ln1p_certified(sum + comp);
 }
@@ -580,41 +708,41 @@ HWY_EXPORT(ExpSliceImpl);
 HWY_EXPORT(Phi1SliceImpl);
 HWY_EXPORT(Phi2SliceImpl);
 HWY_EXPORT(LogSumExpImpl);
-}  // namespace rgsafemath_hwy
 
 extern "C" {
 
 const char *rgsafemath_hwy_target_name(void) {
-  return HWY_DYNAMIC_DISPATCH(rgsafemath_hwy::TargetNameImpl)();
+  return HWY_DYNAMIC_DISPATCH(TargetNameImpl)();
 }
 
 double rgsafemath_hwy_sum2(const double *xs, size_t n) {
-  return HWY_DYNAMIC_DISPATCH(rgsafemath_hwy::Sum2Impl)(xs, n);
+  return HWY_DYNAMIC_DISPATCH(Sum2Impl)(xs, n);
 }
 
 double rgsafemath_hwy_dot2(const double *x, const double *y, size_t n) {
-  return HWY_DYNAMIC_DISPATCH(rgsafemath_hwy::Dot2Impl)(x, y, n);
+  return HWY_DYNAMIC_DISPATCH(Dot2Impl)(x, y, n);
 }
 
 void rgsafemath_hwy_erfcx_slice(const double *xs, double *out, size_t n) {
-  HWY_DYNAMIC_DISPATCH(rgsafemath_hwy::ErfcxSliceImpl)(xs, out, n);
+  HWY_DYNAMIC_DISPATCH(ErfcxSliceImpl)(xs, out, n);
 }
 
 void rgsafemath_hwy_exp_slice(const double *xs, double *out, size_t n) {
-  HWY_DYNAMIC_DISPATCH(rgsafemath_hwy::ExpSliceImpl)(xs, out, n);
+  HWY_DYNAMIC_DISPATCH(ExpSliceImpl)(xs, out, n);
 }
 
 void rgsafemath_hwy_phi1_slice(const double *xs, double *out, size_t n) {
-  HWY_DYNAMIC_DISPATCH(rgsafemath_hwy::Phi1SliceImpl)(xs, out, n);
+  HWY_DYNAMIC_DISPATCH(Phi1SliceImpl)(xs, out, n);
 }
 
 void rgsafemath_hwy_phi2_slice(const double *xs, double *out, size_t n) {
-  HWY_DYNAMIC_DISPATCH(rgsafemath_hwy::Phi2SliceImpl)(xs, out, n);
+  HWY_DYNAMIC_DISPATCH(Phi2SliceImpl)(xs, out, n);
 }
 
 double rgsafemath_hwy_log_sum_exp(const double *xs, size_t n) {
-  return HWY_DYNAMIC_DISPATCH(rgsafemath_hwy::LogSumExpImpl)(xs, n);
+  return HWY_DYNAMIC_DISPATCH(LogSumExpImpl)(xs, n);
 }
 
 }  // extern "C"
+}  // namespace rgsafemath_hwy
 #endif

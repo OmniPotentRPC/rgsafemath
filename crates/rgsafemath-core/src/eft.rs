@@ -710,15 +710,70 @@ pub fn dot2_dekker(x: &[f64], y: &[f64]) -> f64 {
 }
 
 // ============================================================================
-// SOTA SIMD-accelerated Sum2 and Dot2 (AVX-512F -> AVX2+FMA -> NEON -> 4-way)
+// Cross-architecture bit-exact SIMD Sum2 and Dot2
+//
+// Canonical reduction topology depends ONLY on slice length `n` (never on
+// CPUID, `target_arch`, or `target_feature`), so AVX-512F, AVX2+FMA, AArch64
+// NEON, scalar FMA, and `no_std` produce identical IEEE-754 bits:
+//   - n < 8:      1 sequential lane (`sum2_seq` / `dot2_seq`)
+//   - 8 <= n < 16: 8 fixed lanes -> canonical binary-tree merge -> tail 8..n
+//   - n >= 16:    16 fixed lanes -> optional +8 into lanes 0..8 ->
+//                 canonical binary-tree merge -> tail
 // ============================================================================
 
-/// SIMD-accelerated Ogita--Rump--Oishi `Sum2` compensated sum.
+/// Canonical 4-lane binary-tree `Sum2` reduction:
+/// `(0 <- 2, 1 <- 3)`, then `(0 <- 1)`.
 ///
-/// Uses runtime-dispatched AVX-512F (up to 32 independent lanes across 4
-/// accumulators), AVX2 (8 lanes), AArch64 NEON (4 lanes), or 4-way ILP
-/// unrolled scalar accumulators, combined via exact [`Sum2::merge`] tree
-/// reduction.
+/// Pure function of `(s, c)` — bit-identical across every ISA.
+#[inline(always)]
+pub(crate) fn reduce_lanes4(s: [f64; 4], c: [f64; 4]) -> Sum2 {
+    let mut a0 = Sum2::from_parts(s[0], c[0]);
+    a0.merge(Sum2::from_parts(s[2], c[2]));
+    let mut a1 = Sum2::from_parts(s[1], c[1]);
+    a1.merge(Sum2::from_parts(s[3], c[3]));
+    a0.merge(a1);
+    a0
+}
+
+/// Canonical 8-lane binary-tree `Sum2` reduction:
+/// `(k <- k + 4)` for `k in 0..4`, then [`reduce_lanes4`].
+///
+/// Pure function of `(s, c)` — bit-identical across every ISA.
+#[inline(always)]
+pub(crate) fn reduce_lanes8(s: [f64; 8], c: [f64; 8]) -> Sum2 {
+    let mut s4 = [0.0_f64; 4];
+    let mut c4 = [0.0_f64; 4];
+    for k in 0..4 {
+        let mut a = Sum2::from_parts(s[k], c[k]);
+        a.merge(Sum2::from_parts(s[k + 4], c[k + 4]));
+        s4[k] = a.raw_sum();
+        c4[k] = a.raw_comp();
+    }
+    reduce_lanes4(s4, c4)
+}
+
+/// Canonical 16-lane binary-tree `Sum2` reduction:
+/// `(k <- k + 8)` for `k in 0..8`, then [`reduce_lanes8`].
+///
+/// Pure function of `(s, c)` — bit-identical across every ISA.
+#[inline(always)]
+pub(crate) fn reduce_lanes16(s: [f64; 16], c: [f64; 16]) -> Sum2 {
+    let mut s8 = [0.0_f64; 8];
+    let mut c8 = [0.0_f64; 8];
+    for k in 0..8 {
+        let mut a = Sum2::from_parts(s[k], c[k]);
+        a.merge(Sum2::from_parts(s[k + 8], c[k + 8]));
+        s8[k] = a.raw_sum();
+        c8[k] = a.raw_comp();
+    }
+    reduce_lanes8(s8, c8)
+}
+
+/// SIMD-accelerated, cross-architecture bit-exact Ogita--Rump--Oishi `Sum2`.
+///
+/// Uses a single length-indexed lane topology (`1` for `n < 8`, `8` for
+/// `8 <= n < 16`, `16` for `n >= 16`) with an identical binary [`Sum2::merge`]
+/// tree across AVX-512F, AVX2, AArch64 NEON, scalar, and `no_std`.
 #[inline]
 pub fn sum2(values: &[f64]) -> f64 {
     if values.len() < 8 {
@@ -726,7 +781,7 @@ pub fn sum2(values: &[f64]) -> f64 {
     }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        if values.len() >= 32 && std::is_x86_feature_detected!("avx512f") {
+        if std::is_x86_feature_detected!("avx512f") {
             // Safety: runtime check confirmed AVX-512F.
             return unsafe { sum2_avx512(values) };
         }
@@ -739,15 +794,15 @@ pub fn sum2(values: &[f64]) -> f64 {
     {
         return unsafe { sum2_neon(values) };
     }
-    sum2_unrolled4(values)
+    sum2_canonical_scalar(values)
 }
 
-/// SIMD-accelerated Ogita--Rump--Oishi `Dot2` compensated dot product.
+/// SIMD-accelerated, cross-architecture bit-exact Ogita--Rump--Oishi `Dot2`.
 ///
-/// Uses runtime-dispatched AVX-512F (up to 32 independent FMA+TwoSum lanes
-/// across 4 accumulators), AVX2+FMA (8 lanes), AArch64 NEON (4 lanes), scalar
-/// hardware FMA for short slices, or 4-way ILP unrolled scalar accumulators,
-/// combined via exact [`Sum2::merge`] tree reduction.
+/// Uses a single length-indexed lane topology (`1` for `n < 8`, `8` for
+/// `8 <= n < 16`, `16` for `n >= 16`) with an identical binary [`Sum2::merge`]
+/// tree and IEEE-754 FMA product splitting across AVX-512F, AVX2+FMA, AArch64
+/// NEON, scalar FMA, and `no_std`.
 #[inline]
 pub fn dot2(x: &[f64], y: &[f64]) -> f64 {
     assert_eq!(x.len(), y.len(), "dot2: slice lengths differ");
@@ -756,7 +811,7 @@ pub fn dot2(x: &[f64], y: &[f64]) -> f64 {
     }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        if x.len() >= 32 && std::is_x86_feature_detected!("avx512f") {
+        if std::is_x86_feature_detected!("avx512f") {
             // Safety: runtime check confirmed AVX-512F (includes FMA).
             return unsafe { dot2_avx512(x, y) };
         }
@@ -764,57 +819,191 @@ pub fn dot2(x: &[f64], y: &[f64]) -> f64 {
             // Safety: runtime check confirmed AVX2 + FMA.
             return unsafe { dot2_avx2_fma(x, y) };
         }
+        #[cfg(not(target_feature = "fma"))]
+        if std::is_x86_feature_detected!("fma") {
+            // Safety: runtime check confirmed FMA.
+            return unsafe { dot2_canonical_fma(x, y) };
+        }
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         return unsafe { dot2_neon(x, y) };
     }
-    dot2_unrolled4(x, y)
+    dot2_canonical_scalar(x, y)
 }
 
 #[inline]
-fn sum2_unrolled4(values: &[f64]) -> f64 {
-    let mut a0 = Sum2::new();
-    let mut a1 = Sum2::new();
-    let mut a2 = Sum2::new();
-    let mut a3 = Sum2::new();
-    let (chunks, rem) = values.as_chunks::<4>();
-    for ch in chunks {
-        a0.add(ch[0]);
-        a1.add(ch[1]);
-        a2.add(ch[2]);
-        a3.add(ch[3]);
+fn sum2_canonical_scalar(values: &[f64]) -> f64 {
+    let n = values.len();
+    if n < 8 {
+        return sum2_seq(values);
     }
-    for &x in rem {
-        a0.add(x);
+    if n < 16 {
+        let mut s = [0.0_f64; 8];
+        let mut c = [0.0_f64; 8];
+        for k in 0..8 {
+            let (t, e) = two_sum(s[k], values[k]);
+            s[k] = t;
+            c[k] += e;
+        }
+        let mut acc = reduce_lanes8(s, c);
+        for &v in &values[8..] {
+            acc.add(v);
+        }
+        return acc.value();
     }
-    a0.merge(a1);
-    a2.merge(a3);
-    a0.merge(a2);
-    a0.value()
+    let mut s = [0.0_f64; 16];
+    let mut c = [0.0_f64; 16];
+    let mut i = 0usize;
+    while i + 16 <= n {
+        for k in 0..16 {
+            let (t, e) = two_sum(s[k], values[i + k]);
+            s[k] = t;
+            c[k] += e;
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        for k in 0..8 {
+            let (t, e) = two_sum(s[k], values[i + k]);
+            s[k] = t;
+            c[k] += e;
+        }
+        i += 8;
+    }
+    let mut acc = reduce_lanes16(s, c);
+    while i < n {
+        acc.add(values[i]);
+        i += 1;
+    }
+    acc.value()
 }
 
 #[inline]
-fn dot2_unrolled4(x: &[f64], y: &[f64]) -> f64 {
-    let mut a0 = Sum2::new();
-    let mut a1 = Sum2::new();
-    let mut a2 = Sum2::new();
-    let mut a3 = Sum2::new();
-    let (cx, rx) = x.as_chunks::<4>();
-    let (cy, ry) = y.as_chunks::<4>();
-    for (xc, yc) in cx.iter().zip(cy.iter()) {
-        a0.add_prod(xc[0], yc[0]);
-        a1.add_prod(xc[1], yc[1]);
-        a2.add_prod(xc[2], yc[2]);
-        a3.add_prod(xc[3], yc[3]);
+fn dot2_canonical_scalar(x: &[f64], y: &[f64]) -> f64 {
+    let n = x.len();
+    if n < 8 {
+        return dot2_seq(x, y);
     }
-    for (&xv, &yv) in rx.iter().zip(ry.iter()) {
-        a0.add_prod(xv, yv);
+    if n < 16 {
+        let mut p = [0.0_f64; 8];
+        let mut c = [0.0_f64; 8];
+        for k in 0..8 {
+            let (h, r) = two_prod_fma(x[k], y[k]);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        let mut acc = reduce_lanes8(p, c);
+        for i in 8..n {
+            acc.add_prod(x[i], y[i]);
+        }
+        return acc.value();
     }
-    a0.merge(a1);
-    a2.merge(a3);
-    a0.merge(a2);
-    a0.value()
+    let mut p = [0.0_f64; 16];
+    let mut c = [0.0_f64; 16];
+    let mut i = 0usize;
+    while i + 16 <= n {
+        for k in 0..16 {
+            let (h, r) = two_prod_fma(x[i + k], y[i + k]);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        for k in 0..8 {
+            let (h, r) = two_prod_fma(x[i + k], y[i + k]);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        i += 8;
+    }
+    let mut acc = reduce_lanes16(p, c);
+    while i < n {
+        acc.add_prod(x[i], y[i]);
+        i += 1;
+    }
+    acc.value()
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn dot2_canonical_fma(x: &[f64], y: &[f64]) -> f64 {
+    let n = x.len();
+    if n < 8 {
+        return unsafe { dot2_seq_fma(x, y) };
+    }
+    if n < 16 {
+        let mut p = [0.0_f64; 8];
+        let mut c = [0.0_f64; 8];
+        for k in 0..8 {
+            let a = x[k];
+            let b = y[k];
+            let h = a * b;
+            let r = a.mul_add(b, -h);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        let mut acc = reduce_lanes8(p, c);
+        let mut sum = acc.raw_sum();
+        let mut comp = acc.raw_comp();
+        for i in 8..n {
+            let a = x[i];
+            let b = y[i];
+            let h = a * b;
+            let r = a.mul_add(b, -h);
+            let (t, q) = two_sum(sum, h);
+            sum = t;
+            comp += q + r;
+        }
+        acc = Sum2::from_parts(sum, comp);
+        return acc.value();
+    }
+    let mut p = [0.0_f64; 16];
+    let mut c = [0.0_f64; 16];
+    let mut i = 0usize;
+    while i + 16 <= n {
+        for k in 0..16 {
+            let a = x[i + k];
+            let b = y[i + k];
+            let h = a * b;
+            let r = a.mul_add(b, -h);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        for k in 0..8 {
+            let a = x[i + k];
+            let b = y[i + k];
+            let h = a * b;
+            let r = a.mul_add(b, -h);
+            let (t, q) = two_sum(p[k], h);
+            p[k] = t;
+            c[k] += q + r;
+        }
+        i += 8;
+    }
+    let acc = reduce_lanes16(p, c);
+    let mut sum = acc.raw_sum();
+    let mut comp = acc.raw_comp();
+    while i < n {
+        let a = x[i];
+        let b = y[i];
+        let h = a * b;
+        let r = a.mul_add(b, -h);
+        let (t, q) = two_sum(sum, h);
+        sum = t;
+        comp += q + r;
+        i += 1;
+    }
+    sum + comp
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -836,6 +1025,21 @@ unsafe fn sum2_avx2(values: &[f64]) -> f64 {
         }
     }
 
+    #[inline(always)]
+    unsafe fn merge_vec(s0: &mut __m256d, c0: &mut __m256d, s1: __m256d, c1: __m256d) {
+        unsafe {
+            let t = _mm256_add_pd(*s0, s1);
+            let z = _mm256_sub_pd(t, *s0);
+            let e = _mm256_add_pd(
+                _mm256_sub_pd(*s0, _mm256_sub_pd(t, z)),
+                _mm256_sub_pd(s1, z),
+            );
+            // Exact parenthesization matching `Sum2::merge`: `c0 + (e + c1)`.
+            *c0 = _mm256_add_pd(*c0, _mm256_add_pd(e, c1));
+            *s0 = t;
+        }
+    }
+
     let n = values.len();
     let ptr = values.as_ptr();
     let mut s0 = _mm256_setzero_pd();
@@ -844,39 +1048,59 @@ unsafe fn sum2_avx2(values: &[f64]) -> f64 {
     let mut c1 = _mm256_setzero_pd();
 
     let mut i = 0usize;
-    while i + 8 <= n {
-        let x0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
-        let x1 = unsafe { _mm256_loadu_pd(ptr.add(i + 4)) };
+    if n >= 16 {
+        let mut s2 = _mm256_setzero_pd();
+        let mut c2 = _mm256_setzero_pd();
+        let mut s3 = _mm256_setzero_pd();
+        let mut c3 = _mm256_setzero_pd();
+        while i + 16 <= n {
+            let x0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
+            let x1 = unsafe { _mm256_loadu_pd(ptr.add(i + 4)) };
+            let x2 = unsafe { _mm256_loadu_pd(ptr.add(i + 8)) };
+            let x3 = unsafe { _mm256_loadu_pd(ptr.add(i + 12)) };
+            unsafe {
+                two_sum_step(&mut s0, &mut c0, x0);
+                two_sum_step(&mut s1, &mut c1, x1);
+                two_sum_step(&mut s2, &mut c2, x2);
+                two_sum_step(&mut s3, &mut c3, x3);
+            }
+            i += 16;
+        }
+        if i + 8 <= n {
+            let x0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
+            let x1 = unsafe { _mm256_loadu_pd(ptr.add(i + 4)) };
+            unsafe {
+                two_sum_step(&mut s0, &mut c0, x0);
+                two_sum_step(&mut s1, &mut c1, x1);
+            }
+            i += 8;
+        }
+        // Canonical merge: lanes 0..8 <- 8..16.
+        unsafe {
+            merge_vec(&mut s0, &mut c0, s2, c2);
+            merge_vec(&mut s1, &mut c1, s3, c3);
+        }
+    } else {
+        let x0 = unsafe { _mm256_loadu_pd(ptr) };
+        let x1 = unsafe { _mm256_loadu_pd(ptr.add(4)) };
         unsafe {
             two_sum_step(&mut s0, &mut c0, x0);
             two_sum_step(&mut s1, &mut c1, x1);
         }
-        i += 8;
-    }
-    if i + 4 <= n {
-        let x0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
-        unsafe { two_sum_step(&mut s0, &mut c0, x0) };
-        i += 4;
+        i = 8;
     }
 
-    // Merge the two 4-lane vectors into s0/c0 via vector TwoSum
-    let t = _mm256_add_pd(s0, s1);
-    let z = _mm256_sub_pd(t, s0);
-    let e = _mm256_add_pd(_mm256_sub_pd(s0, _mm256_sub_pd(t, z)), _mm256_sub_pd(s1, z));
-    let s_fin = t;
-    let c_fin = _mm256_add_pd(_mm256_add_pd(c0, c1), e);
+    // Canonical merge: lanes 0..4 <- 4..8.
+    unsafe { merge_vec(&mut s0, &mut c0, s1, c1) };
 
     let mut sa = [0.0_f64; 4];
     let mut ca = [0.0_f64; 4];
     unsafe {
-        _mm256_storeu_pd(sa.as_mut_ptr(), s_fin);
-        _mm256_storeu_pd(ca.as_mut_ptr(), c_fin);
+        _mm256_storeu_pd(sa.as_mut_ptr(), s0);
+        _mm256_storeu_pd(ca.as_mut_ptr(), c0);
     }
 
-    let mut acc = Sum2::from_parts(sa[0], ca[0]);
-    for lane in 1..4 {
-        acc.merge(Sum2::from_parts(sa[lane], ca[lane]));
-    }
+    let mut acc = reduce_lanes4(sa, ca);
     while i < n {
         acc.add(unsafe { *ptr.add(i) });
         i += 1;
@@ -907,78 +1131,45 @@ unsafe fn sum2_avx512(values: &[f64]) -> f64 {
     let ptr = values.as_ptr();
     let mut s0 = _mm512_setzero_pd();
     let mut c0 = _mm512_setzero_pd();
-    let mut s1 = _mm512_setzero_pd();
-    let mut c1 = _mm512_setzero_pd();
 
     let mut i = 0usize;
-    if n >= 128 {
-        let mut s2 = _mm512_setzero_pd();
-        let mut c2 = _mm512_setzero_pd();
-        let mut s3 = _mm512_setzero_pd();
-        let mut c3 = _mm512_setzero_pd();
-        while i + 32 <= n {
+    if n >= 16 {
+        let mut s1 = _mm512_setzero_pd();
+        let mut c1 = _mm512_setzero_pd();
+        while i + 16 <= n {
             let x0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
             let x1 = unsafe { _mm512_loadu_pd(ptr.add(i + 8)) };
-            let x2 = unsafe { _mm512_loadu_pd(ptr.add(i + 16)) };
-            let x3 = unsafe { _mm512_loadu_pd(ptr.add(i + 24)) };
             unsafe {
                 two_sum_step(&mut s0, &mut c0, x0);
                 two_sum_step(&mut s1, &mut c1, x1);
-                two_sum_step(&mut s2, &mut c2, x2);
-                two_sum_step(&mut s3, &mut c3, x3);
             }
-            i += 32;
+            i += 16;
         }
-        let t02 = _mm512_add_pd(s0, s2);
-        let z02 = _mm512_sub_pd(t02, s0);
-        let e02 = _mm512_add_pd(
-            _mm512_sub_pd(s0, _mm512_sub_pd(t02, z02)),
-            _mm512_sub_pd(s2, z02),
-        );
-        s0 = t02;
-        c0 = _mm512_add_pd(_mm512_add_pd(c0, c2), e02);
-
-        let t13 = _mm512_add_pd(s1, s3);
-        let z13 = _mm512_sub_pd(t13, s1);
-        let e13 = _mm512_add_pd(
-            _mm512_sub_pd(s1, _mm512_sub_pd(t13, z13)),
-            _mm512_sub_pd(s3, z13),
-        );
-        s1 = t13;
-        c1 = _mm512_add_pd(_mm512_add_pd(c1, c3), e13);
-    }
-    while i + 16 <= n {
-        let x0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
-        let x1 = unsafe { _mm512_loadu_pd(ptr.add(i + 8)) };
-        unsafe {
-            two_sum_step(&mut s0, &mut c0, x0);
-            two_sum_step(&mut s1, &mut c1, x1);
+        if i + 8 <= n {
+            let x0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
+            unsafe { two_sum_step(&mut s0, &mut c0, x0) };
+            i += 8;
         }
-        i += 16;
-    }
-    if i + 8 <= n {
-        let x0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
+        // Canonical merge: lanes 0..8 <- 8..16 with exact `Sum2::merge` parenthesization.
+        let t = _mm512_add_pd(s0, s1);
+        let z = _mm512_sub_pd(t, s0);
+        let e = _mm512_add_pd(_mm512_sub_pd(s0, _mm512_sub_pd(t, z)), _mm512_sub_pd(s1, z));
+        s0 = t;
+        c0 = _mm512_add_pd(c0, _mm512_add_pd(e, c1));
+    } else {
+        let x0 = unsafe { _mm512_loadu_pd(ptr) };
         unsafe { two_sum_step(&mut s0, &mut c0, x0) };
-        i += 8;
+        i = 8;
     }
-
-    let t = _mm512_add_pd(s0, s1);
-    let z = _mm512_sub_pd(t, s0);
-    let e = _mm512_add_pd(_mm512_sub_pd(s0, _mm512_sub_pd(t, z)), _mm512_sub_pd(s1, z));
-    let s_fin = t;
-    let c_fin = _mm512_add_pd(_mm512_add_pd(c0, c1), e);
 
     let mut sa = [0.0_f64; 8];
     let mut ca = [0.0_f64; 8];
     unsafe {
-        _mm512_storeu_pd(sa.as_mut_ptr(), s_fin);
-        _mm512_storeu_pd(ca.as_mut_ptr(), c_fin);
+        _mm512_storeu_pd(sa.as_mut_ptr(), s0);
+        _mm512_storeu_pd(ca.as_mut_ptr(), c0);
     }
 
-    let mut acc = Sum2::from_parts(sa[0], ca[0]);
-    for lane in 1..8 {
-        acc.merge(Sum2::from_parts(sa[lane], ca[lane]));
-    }
+    let mut acc = reduce_lanes8(sa, ca);
     while i < n {
         acc.add(unsafe { *ptr.add(i) });
         i += 1;
@@ -1007,6 +1198,20 @@ unsafe fn dot2_avx2_fma(x: &[f64], y: &[f64]) -> f64 {
         }
     }
 
+    #[inline(always)]
+    unsafe fn merge_vec(p0: &mut __m256d, c0: &mut __m256d, p1: __m256d, c1: __m256d) {
+        unsafe {
+            let t = _mm256_add_pd(*p0, p1);
+            let z = _mm256_sub_pd(t, *p0);
+            let e = _mm256_add_pd(
+                _mm256_sub_pd(*p0, _mm256_sub_pd(t, z)),
+                _mm256_sub_pd(p1, z),
+            );
+            *c0 = _mm256_add_pd(*c0, _mm256_add_pd(e, c1));
+            *p0 = t;
+        }
+    }
+
     let n = x.len();
     let px = x.as_ptr();
     let py = y.as_ptr();
@@ -1016,46 +1221,78 @@ unsafe fn dot2_avx2_fma(x: &[f64], y: &[f64]) -> f64 {
     let mut c1 = _mm256_setzero_pd();
 
     let mut i = 0usize;
-    while i + 8 <= n {
-        let a0 = unsafe { _mm256_loadu_pd(px.add(i)) };
-        let b0 = unsafe { _mm256_loadu_pd(py.add(i)) };
-        let a1 = unsafe { _mm256_loadu_pd(px.add(i + 4)) };
-        let b1 = unsafe { _mm256_loadu_pd(py.add(i + 4)) };
+    if n >= 16 {
+        let mut p2 = _mm256_setzero_pd();
+        let mut c2 = _mm256_setzero_pd();
+        let mut p3 = _mm256_setzero_pd();
+        let mut c3 = _mm256_setzero_pd();
+        while i + 16 <= n {
+            let a0 = unsafe { _mm256_loadu_pd(px.add(i)) };
+            let b0 = unsafe { _mm256_loadu_pd(py.add(i)) };
+            let a1 = unsafe { _mm256_loadu_pd(px.add(i + 4)) };
+            let b1 = unsafe { _mm256_loadu_pd(py.add(i + 4)) };
+            let a2 = unsafe { _mm256_loadu_pd(px.add(i + 8)) };
+            let b2 = unsafe { _mm256_loadu_pd(py.add(i + 8)) };
+            let a3 = unsafe { _mm256_loadu_pd(px.add(i + 12)) };
+            let b3 = unsafe { _mm256_loadu_pd(py.add(i + 12)) };
+            unsafe {
+                dot2_step(&mut p0, &mut c0, a0, b0);
+                dot2_step(&mut p1, &mut c1, a1, b1);
+                dot2_step(&mut p2, &mut c2, a2, b2);
+                dot2_step(&mut p3, &mut c3, a3, b3);
+            }
+            i += 16;
+        }
+        if i + 8 <= n {
+            let a0 = unsafe { _mm256_loadu_pd(px.add(i)) };
+            let b0 = unsafe { _mm256_loadu_pd(py.add(i)) };
+            let a1 = unsafe { _mm256_loadu_pd(px.add(i + 4)) };
+            let b1 = unsafe { _mm256_loadu_pd(py.add(i + 4)) };
+            unsafe {
+                dot2_step(&mut p0, &mut c0, a0, b0);
+                dot2_step(&mut p1, &mut c1, a1, b1);
+            }
+            i += 8;
+        }
+        unsafe {
+            merge_vec(&mut p0, &mut c0, p2, c2);
+            merge_vec(&mut p1, &mut c1, p3, c3);
+        }
+    } else {
+        let a0 = unsafe { _mm256_loadu_pd(px) };
+        let b0 = unsafe { _mm256_loadu_pd(py) };
+        let a1 = unsafe { _mm256_loadu_pd(px.add(4)) };
+        let b1 = unsafe { _mm256_loadu_pd(py.add(4)) };
         unsafe {
             dot2_step(&mut p0, &mut c0, a0, b0);
             dot2_step(&mut p1, &mut c1, a1, b1);
         }
-        i += 8;
-    }
-    if i + 4 <= n {
-        let a0 = unsafe { _mm256_loadu_pd(px.add(i)) };
-        let b0 = unsafe { _mm256_loadu_pd(py.add(i)) };
-        unsafe { dot2_step(&mut p0, &mut c0, a0, b0) };
-        i += 4;
+        i = 8;
     }
 
-    let t = _mm256_add_pd(p0, p1);
-    let z = _mm256_sub_pd(t, p0);
-    let e = _mm256_add_pd(_mm256_sub_pd(p0, _mm256_sub_pd(t, z)), _mm256_sub_pd(p1, z));
-    let p_fin = t;
-    let c_fin = _mm256_add_pd(_mm256_add_pd(c0, c1), e);
+    unsafe { merge_vec(&mut p0, &mut c0, p1, c1) };
 
     let mut pa = [0.0_f64; 4];
     let mut ca = [0.0_f64; 4];
     unsafe {
-        _mm256_storeu_pd(pa.as_mut_ptr(), p_fin);
-        _mm256_storeu_pd(ca.as_mut_ptr(), c_fin);
+        _mm256_storeu_pd(pa.as_mut_ptr(), p0);
+        _mm256_storeu_pd(ca.as_mut_ptr(), c0);
     }
 
-    let mut acc = Sum2::from_parts(pa[0], ca[0]);
-    for lane in 1..4 {
-        acc.merge(Sum2::from_parts(pa[lane], ca[lane]));
-    }
+    let acc = reduce_lanes4(pa, ca);
+    let mut sum = acc.raw_sum();
+    let mut comp = acc.raw_comp();
     while i < n {
-        acc.add_prod(unsafe { *px.add(i) }, unsafe { *py.add(i) });
+        let a = unsafe { *px.add(i) };
+        let b = unsafe { *py.add(i) };
+        let h = a * b;
+        let r = a.mul_add(b, -h);
+        let (t, q) = two_sum(sum, h);
+        sum = t;
+        comp += q + r;
         i += 1;
     }
-    acc.value()
+    sum + comp
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -1084,90 +1321,61 @@ unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
     let py = y.as_ptr();
     let mut p0 = _mm512_setzero_pd();
     let mut c0 = _mm512_setzero_pd();
-    let mut p1 = _mm512_setzero_pd();
-    let mut c1 = _mm512_setzero_pd();
 
     let mut i = 0usize;
-    if n >= 128 {
-        let mut p2 = _mm512_setzero_pd();
-        let mut c2 = _mm512_setzero_pd();
-        let mut p3 = _mm512_setzero_pd();
-        let mut c3 = _mm512_setzero_pd();
-        while i + 32 <= n {
+    if n >= 16 {
+        let mut p1 = _mm512_setzero_pd();
+        let mut c1 = _mm512_setzero_pd();
+        while i + 16 <= n {
             let a0 = unsafe { _mm512_loadu_pd(px.add(i)) };
             let b0 = unsafe { _mm512_loadu_pd(py.add(i)) };
             let a1 = unsafe { _mm512_loadu_pd(px.add(i + 8)) };
             let b1 = unsafe { _mm512_loadu_pd(py.add(i + 8)) };
-            let a2 = unsafe { _mm512_loadu_pd(px.add(i + 16)) };
-            let b2 = unsafe { _mm512_loadu_pd(py.add(i + 16)) };
-            let a3 = unsafe { _mm512_loadu_pd(px.add(i + 24)) };
-            let b3 = unsafe { _mm512_loadu_pd(py.add(i + 24)) };
             unsafe {
                 dot2_step(&mut p0, &mut c0, a0, b0);
                 dot2_step(&mut p1, &mut c1, a1, b1);
-                dot2_step(&mut p2, &mut c2, a2, b2);
-                dot2_step(&mut p3, &mut c3, a3, b3);
             }
-            i += 32;
+            i += 16;
         }
-        let t02 = _mm512_add_pd(p0, p2);
-        let z02 = _mm512_sub_pd(t02, p0);
-        let e02 = _mm512_add_pd(
-            _mm512_sub_pd(p0, _mm512_sub_pd(t02, z02)),
-            _mm512_sub_pd(p2, z02),
-        );
-        p0 = t02;
-        c0 = _mm512_add_pd(_mm512_add_pd(c0, c2), e02);
-
-        let t13 = _mm512_add_pd(p1, p3);
-        let z13 = _mm512_sub_pd(t13, p1);
-        let e13 = _mm512_add_pd(
-            _mm512_sub_pd(p1, _mm512_sub_pd(t13, z13)),
-            _mm512_sub_pd(p3, z13),
-        );
-        p1 = t13;
-        c1 = _mm512_add_pd(_mm512_add_pd(c1, c3), e13);
-    }
-    while i + 16 <= n {
-        let a0 = unsafe { _mm512_loadu_pd(px.add(i)) };
-        let b0 = unsafe { _mm512_loadu_pd(py.add(i)) };
-        let a1 = unsafe { _mm512_loadu_pd(px.add(i + 8)) };
-        let b1 = unsafe { _mm512_loadu_pd(py.add(i + 8)) };
-        unsafe {
-            dot2_step(&mut p0, &mut c0, a0, b0);
-            dot2_step(&mut p1, &mut c1, a1, b1);
+        if i + 8 <= n {
+            let a0 = unsafe { _mm512_loadu_pd(px.add(i)) };
+            let b0 = unsafe { _mm512_loadu_pd(py.add(i)) };
+            unsafe { dot2_step(&mut p0, &mut c0, a0, b0) };
+            i += 8;
         }
-        i += 16;
-    }
-    if i + 8 <= n {
-        let a0 = unsafe { _mm512_loadu_pd(px.add(i)) };
-        let b0 = unsafe { _mm512_loadu_pd(py.add(i)) };
+        let t = _mm512_add_pd(p0, p1);
+        let z = _mm512_sub_pd(t, p0);
+        let e = _mm512_add_pd(_mm512_sub_pd(p0, _mm512_sub_pd(t, z)), _mm512_sub_pd(p1, z));
+        p0 = t;
+        c0 = _mm512_add_pd(c0, _mm512_add_pd(e, c1));
+    } else {
+        let a0 = unsafe { _mm512_loadu_pd(px) };
+        let b0 = unsafe { _mm512_loadu_pd(py) };
         unsafe { dot2_step(&mut p0, &mut c0, a0, b0) };
-        i += 8;
+        i = 8;
     }
-
-    let t = _mm512_add_pd(p0, p1);
-    let z = _mm512_sub_pd(t, p0);
-    let e = _mm512_add_pd(_mm512_sub_pd(p0, _mm512_sub_pd(t, z)), _mm512_sub_pd(p1, z));
-    let p_fin = t;
-    let c_fin = _mm512_add_pd(_mm512_add_pd(c0, c1), e);
 
     let mut pa = [0.0_f64; 8];
     let mut ca = [0.0_f64; 8];
     unsafe {
-        _mm512_storeu_pd(pa.as_mut_ptr(), p_fin);
-        _mm512_storeu_pd(ca.as_mut_ptr(), c_fin);
+        _mm512_storeu_pd(pa.as_mut_ptr(), p0);
+        _mm512_storeu_pd(ca.as_mut_ptr(), c0);
     }
 
-    let mut acc = Sum2::from_parts(pa[0], ca[0]);
-    for lane in 1..8 {
-        acc.merge(Sum2::from_parts(pa[lane], ca[lane]));
-    }
+    let acc = reduce_lanes8(pa, ca);
+    let mut sum = acc.raw_sum();
+    let mut comp = acc.raw_comp();
     while i < n {
-        acc.add_prod(unsafe { *px.add(i) }, unsafe { *py.add(i) });
+        let a = unsafe { *px.add(i) };
+        let b = unsafe { *py.add(i) };
+        let h = a * b;
+        let r = a.mul_add(b, -h);
+        let (t, q) = two_sum(sum, h);
+        sum = t;
+        comp += q + r;
         i += 1;
     }
-    acc.value()
+    sum + comp
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -1187,31 +1395,70 @@ unsafe fn sum2_neon(values: &[f64]) -> f64 {
         }
     }
 
+    #[inline(always)]
+    unsafe fn merge_vec(
+        s0: &mut float64x2_t,
+        c0: &mut float64x2_t,
+        s1: float64x2_t,
+        c1: float64x2_t,
+    ) {
+        unsafe {
+            let t = vaddq_f64(*s0, s1);
+            let z = vsubq_f64(t, *s0);
+            let e = vaddq_f64(vsubq_f64(*s0, vsubq_f64(t, z)), vsubq_f64(s1, z));
+            *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
+            *s0 = t;
+        }
+    }
+
     let n = values.len();
     let ptr = values.as_ptr();
-    let mut s0 = vdupq_n_f64(0.0);
-    let mut c0 = vdupq_n_f64(0.0);
-    let mut s1 = vdupq_n_f64(0.0);
-    let mut c1 = vdupq_n_f64(0.0);
+    let mut s = [vdupq_n_f64(0.0); 4];
+    let mut c = [vdupq_n_f64(0.0); 4];
     let mut i = 0usize;
-    while i + 4 <= n {
-        let x0 = unsafe { vld1q_f64(ptr.add(i)) };
-        let x1 = unsafe { vld1q_f64(ptr.add(i + 2)) };
-        unsafe {
-            two_sum_step(&mut s0, &mut c0, x0);
-            two_sum_step(&mut s1, &mut c1, x1);
+
+    if n >= 16 {
+        let mut s_hi = [vdupq_n_f64(0.0); 4];
+        let mut c_hi = [vdupq_n_f64(0.0); 4];
+        while i + 16 <= n {
+            for k in 0..4 {
+                let x_lo = unsafe { vld1q_f64(ptr.add(i + 2 * k)) };
+                let x_hi = unsafe { vld1q_f64(ptr.add(i + 8 + 2 * k)) };
+                unsafe {
+                    two_sum_step(&mut s[k], &mut c[k], x_lo);
+                    two_sum_step(&mut s_hi[k], &mut c_hi[k], x_hi);
+                }
+            }
+            i += 16;
         }
-        i += 4;
+        if i + 8 <= n {
+            for k in 0..4 {
+                let x_lo = unsafe { vld1q_f64(ptr.add(i + 2 * k)) };
+                unsafe { two_sum_step(&mut s[k], &mut c[k], x_lo) };
+            }
+            i += 8;
+        }
+        for k in 0..4 {
+            unsafe { merge_vec(&mut s[k], &mut c[k], s_hi[k], c_hi[k]) };
+        }
+    } else {
+        for k in 0..4 {
+            let x_lo = unsafe { vld1q_f64(ptr.add(2 * k)) };
+            unsafe { two_sum_step(&mut s[k], &mut c[k], x_lo) };
+        }
+        i = 8;
     }
-    let t = vaddq_f64(s0, s1);
-    let z = vsubq_f64(t, s0);
-    let e = vaddq_f64(vsubq_f64(s0, vsubq_f64(t, z)), vsubq_f64(s1, z));
-    let c_fin = vaddq_f64(vaddq_f64(c0, c1), e);
+
+    unsafe {
+        merge_vec(&mut s[0], &mut c[0], s[2], c[2]);
+        merge_vec(&mut s[1], &mut c[1], s[3], c[3]);
+        merge_vec(&mut s[0], &mut c[0], s[1], c[1]);
+    }
     let mut sa = [0.0_f64; 2];
     let mut ca = [0.0_f64; 2];
     unsafe {
-        vst1q_f64(sa.as_mut_ptr(), t);
-        vst1q_f64(ca.as_mut_ptr(), c_fin);
+        vst1q_f64(sa.as_mut_ptr(), s[0]);
+        vst1q_f64(ca.as_mut_ptr(), c[0]);
     }
     let mut acc = Sum2::from_parts(sa[0], ca[0]);
     acc.merge(Sum2::from_parts(sa[1], ca[1]));
@@ -1242,34 +1489,75 @@ unsafe fn dot2_neon(x: &[f64], y: &[f64]) -> f64 {
         }
     }
 
+    #[inline(always)]
+    unsafe fn merge_vec(
+        p0: &mut float64x2_t,
+        c0: &mut float64x2_t,
+        p1: float64x2_t,
+        c1: float64x2_t,
+    ) {
+        unsafe {
+            let t = vaddq_f64(*p0, p1);
+            let z = vsubq_f64(t, *p0);
+            let e = vaddq_f64(vsubq_f64(*p0, vsubq_f64(t, z)), vsubq_f64(p1, z));
+            *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
+            *p0 = t;
+        }
+    }
+
     let n = x.len();
     let px = x.as_ptr();
     let py = y.as_ptr();
-    let mut p0 = vdupq_n_f64(0.0);
-    let mut c0 = vdupq_n_f64(0.0);
-    let mut p1 = vdupq_n_f64(0.0);
-    let mut c1 = vdupq_n_f64(0.0);
+    let mut p = [vdupq_n_f64(0.0); 4];
+    let mut c = [vdupq_n_f64(0.0); 4];
     let mut i = 0usize;
-    while i + 4 <= n {
-        let a0 = unsafe { vld1q_f64(px.add(i)) };
-        let b0 = unsafe { vld1q_f64(py.add(i)) };
-        let a1 = unsafe { vld1q_f64(px.add(i + 2)) };
-        let b1 = unsafe { vld1q_f64(py.add(i + 2)) };
-        unsafe {
-            dot2_step(&mut p0, &mut c0, a0, b0);
-            dot2_step(&mut p1, &mut c1, a1, b1);
+
+    if n >= 16 {
+        let mut p_hi = [vdupq_n_f64(0.0); 4];
+        let mut c_hi = [vdupq_n_f64(0.0); 4];
+        while i + 16 <= n {
+            for k in 0..4 {
+                let a_lo = unsafe { vld1q_f64(px.add(i + 2 * k)) };
+                let b_lo = unsafe { vld1q_f64(py.add(i + 2 * k)) };
+                let a_hi = unsafe { vld1q_f64(px.add(i + 8 + 2 * k)) };
+                let b_hi = unsafe { vld1q_f64(py.add(i + 8 + 2 * k)) };
+                unsafe {
+                    dot2_step(&mut p[k], &mut c[k], a_lo, b_lo);
+                    dot2_step(&mut p_hi[k], &mut c_hi[k], a_hi, b_hi);
+                }
+            }
+            i += 16;
         }
-        i += 4;
+        if i + 8 <= n {
+            for k in 0..4 {
+                let a_lo = unsafe { vld1q_f64(px.add(i + 2 * k)) };
+                let b_lo = unsafe { vld1q_f64(py.add(i + 2 * k)) };
+                unsafe { dot2_step(&mut p[k], &mut c[k], a_lo, b_lo) };
+            }
+            i += 8;
+        }
+        for k in 0..4 {
+            unsafe { merge_vec(&mut p[k], &mut c[k], p_hi[k], c_hi[k]) };
+        }
+    } else {
+        for k in 0..4 {
+            let a_lo = unsafe { vld1q_f64(px.add(2 * k)) };
+            let b_lo = unsafe { vld1q_f64(py.add(2 * k)) };
+            unsafe { dot2_step(&mut p[k], &mut c[k], a_lo, b_lo) };
+        }
+        i = 8;
     }
-    let t = vaddq_f64(p0, p1);
-    let z = vsubq_f64(t, p0);
-    let e = vaddq_f64(vsubq_f64(p0, vsubq_f64(t, z)), vsubq_f64(p1, z));
-    let c_fin = vaddq_f64(vaddq_f64(c0, c1), e);
+
+    unsafe {
+        merge_vec(&mut p[0], &mut c[0], p[2], c[2]);
+        merge_vec(&mut p[1], &mut c[1], p[3], c[3]);
+        merge_vec(&mut p[0], &mut c[0], p[1], c[1]);
+    }
     let mut pa = [0.0_f64; 2];
     let mut ca = [0.0_f64; 2];
     unsafe {
-        vst1q_f64(pa.as_mut_ptr(), t);
-        vst1q_f64(ca.as_mut_ptr(), c_fin);
+        vst1q_f64(pa.as_mut_ptr(), p[0]);
+        vst1q_f64(ca.as_mut_ptr(), c[0]);
     }
     let mut acc = Sum2::from_parts(pa[0], ca[0]);
     acc.merge(Sum2::from_parts(pa[1], ca[1]));
@@ -1471,7 +1759,7 @@ pub fn gemv_dot2_colmajor(a_cm: &[f64], m: usize, k: usize, x: &[f64], out: &mut
         return;
     }
     if m == 1 {
-        out[0] = dot2(a_cm, x);
+        out[0] = dot2_seq(a_cm, x);
         return;
     }
 
@@ -1962,6 +2250,176 @@ mod tests {
                     assert!(
                         (got - want).abs() <= tol,
                         "gemm mismatch ({m}x{k}x{n}) at ({i},{j}): cm={got} rm={want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cross_isa_sum2_dot2_axpy_bit_exact() {
+        let mut lengths: Vec<usize> = (0..=67).collect();
+        lengths.extend_from_slice(&[127, 128, 129, 257]);
+        let scales = [1.0_f64, 1.0e8, 1.0e-150, 1.0e150];
+        for &n in &lengths {
+            for (case_idx, &scale) in scales.iter().enumerate() {
+                let mut x = vec![0.0_f64; n];
+                let mut y = vec![0.0_f64; n];
+                let mut state = 0x9e37_79b9_7f4a_7c15_u64
+                    ^ ((n as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                    ^ ((case_idx as u64).wrapping_mul(0x94d0_49bb_1331_11eb));
+                for i in 0..n {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) - 0.5;
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let v = ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) - 0.5;
+                    x[i] = if i % 11 == 0 && n > 4 {
+                        1.0e16 * if i % 22 == 0 { 1.0 } else { -1.0 }
+                    } else if i % 17 == 1 {
+                        f64::from_bits(1 + (i as u64))
+                    } else {
+                        scale * u
+                    };
+                    y[i] = if i % 11 == 0 && n > 4 {
+                        1.0
+                    } else {
+                        (scale.recip().clamp(1.0e-150, 1.0e150)) * v
+                    };
+                }
+
+                let ref_s = sum2_canonical_scalar(&x);
+                let got_s = sum2(&x);
+                assert_eq!(
+                    got_s.to_bits(),
+                    ref_s.to_bits(),
+                    "sum2 dispatch vs scalar mismatch n={n} case={case_idx}"
+                );
+                let ref_d = dot2_canonical_scalar(&x, &y);
+                let got_d = dot2(&x, &y);
+                assert_eq!(
+                    got_d.to_bits(),
+                    ref_d.to_bits(),
+                    "dot2 dispatch vs scalar mismatch n={n} case={case_idx}"
+                );
+
+                // Verify m == 1 gemv_dot2_colmajor matches dot2_seq bit-for-bit.
+                let mut y1 = [0.0_f64; 1];
+                gemv_dot2_colmajor(&x, 1, n, &y, &mut y1);
+                assert_eq!(
+                    y1[0].to_bits(),
+                    dot2_seq(&x, &y).to_bits(),
+                    "gemv_dot2_colmajor m=1 mismatch n={n}"
+                );
+
+                #[cfg(all(feature = "std", target_arch = "x86_64"))]
+                {
+                    if n >= 8 && std::is_x86_feature_detected!("avx2") {
+                        let avx2_s = unsafe { sum2_avx2(&x) };
+                        assert_eq!(
+                            avx2_s.to_bits(),
+                            ref_s.to_bits(),
+                            "sum2_avx2 vs scalar mismatch n={n} case={case_idx}"
+                        );
+                    }
+                    if n >= 8 && std::is_x86_feature_detected!("avx512f") {
+                        let avx512_s = unsafe { sum2_avx512(&x) };
+                        assert_eq!(
+                            avx512_s.to_bits(),
+                            ref_s.to_bits(),
+                            "sum2_avx512 vs scalar mismatch n={n} case={case_idx}"
+                        );
+                        let avx512_d = unsafe { dot2_avx512(&x, &y) };
+                        assert_eq!(
+                            avx512_d.to_bits(),
+                            ref_d.to_bits(),
+                            "dot2_avx512 vs scalar mismatch n={n} case={case_idx}"
+                        );
+                    }
+                    if n >= 8
+                        && std::is_x86_feature_detected!("avx2")
+                        && std::is_x86_feature_detected!("fma")
+                    {
+                        let avx2_d = unsafe { dot2_avx2_fma(&x, &y) };
+                        assert_eq!(
+                            avx2_d.to_bits(),
+                            ref_d.to_bits(),
+                            "dot2_avx2_fma vs scalar mismatch n={n} case={case_idx}"
+                        );
+                    }
+                    #[cfg(not(target_feature = "fma"))]
+                    if std::is_x86_feature_detected!("fma") {
+                        let fma_d = unsafe { dot2_canonical_fma(&x, &y) };
+                        assert_eq!(
+                            fma_d.to_bits(),
+                            ref_d.to_bits(),
+                            "dot2_canonical_fma vs scalar mismatch n={n} case={case_idx}"
+                        );
+                    }
+                }
+
+                // axpy_sum2 cross-ISA bit identity
+                let mut s_ref = y.clone();
+                let mut c_ref = vec![0.0_f64; n];
+                axpy_sum2_scalar(&mut s_ref, &mut c_ref, &x, -1.375);
+                #[cfg(all(feature = "std", target_arch = "x86_64"))]
+                {
+                    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+                    {
+                        let mut s2 = y.clone();
+                        let mut c2 = vec![0.0_f64; n];
+                        unsafe { axpy_sum2_avx2_fma(&mut s2, &mut c2, &x, -1.375) };
+                        for i in 0..n {
+                            assert_eq!(
+                                s2[i].to_bits(),
+                                s_ref[i].to_bits(),
+                                "axpy avx2 s[{i}] n={n}"
+                            );
+                            assert_eq!(
+                                c2[i].to_bits(),
+                                c_ref[i].to_bits(),
+                                "axpy avx2 c[{i}] n={n}"
+                            );
+                        }
+                    }
+                    if std::is_x86_feature_detected!("avx512f") {
+                        let mut s5 = y.clone();
+                        let mut c5 = vec![0.0_f64; n];
+                        unsafe { axpy_sum2_avx512(&mut s5, &mut c5, &x, -1.375) };
+                        for i in 0..n {
+                            assert_eq!(
+                                s5[i].to_bits(),
+                                s_ref[i].to_bits(),
+                                "axpy avx512 s[{i}] n={n}"
+                            );
+                            assert_eq!(
+                                c5[i].to_bits(),
+                                c_ref[i].to_bits(),
+                                "axpy avx512 c[{i}] n={n}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Edge cases: signed zeros, Inf, NaN across lengths 0..=33.
+        for n in [1usize, 7, 8, 15, 16, 24, 33] {
+            let neg_zeros = vec![-0.0_f64; n];
+            let s_ref = sum2_canonical_scalar(&neg_zeros);
+            assert_eq!(sum2(&neg_zeros).to_bits(), s_ref.to_bits(), "-0.0 n={n}");
+            #[cfg(all(feature = "std", target_arch = "x86_64"))]
+            {
+                if n >= 8 && std::is_x86_feature_detected!("avx2") {
+                    assert_eq!(unsafe { sum2_avx2(&neg_zeros) }.to_bits(), s_ref.to_bits());
+                }
+                if n >= 8 && std::is_x86_feature_detected!("avx512f") {
+                    assert_eq!(
+                        unsafe { sum2_avx512(&neg_zeros) }.to_bits(),
+                        s_ref.to_bits()
                     );
                 }
             }

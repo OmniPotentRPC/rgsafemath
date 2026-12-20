@@ -57,41 +57,7 @@ fn dd_div(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
     fast_two_sum(q1, q2)
 }
 
-/// `no_std` IEEE-754 `sqrt(x)` for `x >= 0`.
-#[inline]
-fn sqrt_f64(x: f64) -> f64 {
-    #[cfg(feature = "std")]
-    {
-        x.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        if x.is_nan() || x < 0.0 {
-            return f64::NAN;
-        }
-        if x == 0.0 || x.is_infinite() {
-            return x;
-        }
-        // Normalize subnormals by scaling by 2^54 (sqrt scales by 2^-27).
-        let (xm, scale_back) = if x < f64::MIN_POSITIVE {
-            (
-                x * f64::from_bits(0x4350_0000_0000_0000),
-                f64::from_bits(0x3e40_0000_0000_0000),
-            )
-        } else {
-            (x, 1.0)
-        };
-        // Fast bit-level initial guess (~5 bits), 5 Newton iterations -> >100 bits.
-        let mut y = f64::from_bits((xm.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
-        for _ in 0..6 {
-            y = 0.5 * (y + xm / y);
-        }
-        // Correctly-rounded final Newton polish via exact two_prod_fma(y, y).
-        let (yy_hi, yy_lo) = two_prod_fma(y, y);
-        let rem = (xm - yy_hi) - yy_lo;
-        (y + rem / (2.0 * y)) * scale_back
-    }
-}
+use crate::siam::sqrt_f64;
 
 // ============================================================================
 // 1. Mobius (11, 11) c=3.0 Rational Minimax erfcx, erfc, erf (< 0.51 ULP)
@@ -589,7 +555,7 @@ pub fn phi1_certified(x: f64) -> f64 {
             p = fma_f64(p, x, f64::from_bits(PHI1_POLY[i]));
         }
         let (s_hi, s_lo) = two_sum(1.0, 0.5 * x);
-        return s_hi + (s_lo + (x * x) * p);
+        return s_hi + fma_f64(x * x, p, s_lo);
     }
     if x < -40.0 {
         return -1.0 / x;
@@ -629,7 +595,7 @@ pub fn phi2_certified(x: f64) -> f64 {
         }
         let (cx_hi, cx_lo) = two_prod_fma(ONE_SIXTH_HI, x);
         let (s_hi, s_lo) = two_sum(0.5, cx_hi);
-        return s_hi + (s_lo + cx_lo + ONE_SIXTH_LO * x + (x * x) * p);
+        return s_hi + fma_f64(x * x, p, fma_f64(ONE_SIXTH_LO, x, s_lo + cx_lo));
     }
     if x < -1.0e18 {
         return -1.0 / x;
@@ -694,7 +660,7 @@ fn sinpi_kernel(r: f64) -> f64 {
     let tail = (r * w) * p;
     let (h, e) = two_prod_fma(SINPI_C1_HI, r);
     let (s, es) = two_sum(h, tail);
-    s + (es + (e + SINPI_C1_LO * r))
+    s + (es + fma_f64(SINPI_C1_LO, r, e))
 }
 
 #[inline]
@@ -709,7 +675,7 @@ fn cospi_kernel(r: f64) -> f64 {
     let tail = (w * w) * p;
     let (h, e) = two_prod_fma(COSPI_C2_HI, w);
     let (s, es) = two_sum(1.0, h);
-    s + (es + (e + COSPI_C2_LO * w) + tail)
+    s + ((es + fma_f64(COSPI_C2_LO, w, e)) + tail)
 }
 
 /// Exact IEEE-754 `floor(x)` without `std`.
@@ -2514,10 +2480,10 @@ mod tests {
         erfcx_certified_slice(&xs_mix, &mut out);
         for (i, (&x, &y)) in xs_mix.iter().zip(out.iter()).enumerate() {
             let ref_y = erfcx_certified(x);
-            let ulp = (y.to_bits() as i64 - ref_y.to_bits() as i64).abs();
-            assert!(
-                ulp <= 1,
-                "erfcx_slice mismatch at i={i} x={x}: {y} vs {ref_y} (ulp={ulp})"
+            assert_eq!(
+                y.to_bits(),
+                ref_y.to_bits(),
+                "erfcx_slice bit mismatch at i={i} x={x}: {y} vs {ref_y}"
             );
         }
 
@@ -2526,10 +2492,10 @@ mod tests {
         exp_certified_slice(&xs_exp, &mut out_exp);
         for (i, (&x, &y)) in xs_exp.iter().zip(out_exp.iter()).enumerate() {
             let ref_y = exp_certified(x);
-            let ulp = (y.to_bits() as i64 - ref_y.to_bits() as i64).abs();
-            assert!(
-                ulp <= 1,
-                "exp_slice mismatch at i={i} x={x}: {y} vs {ref_y} (ulp={ulp})"
+            assert_eq!(
+                y.to_bits(),
+                ref_y.to_bits(),
+                "exp_slice bit mismatch at i={i} x={x}: {y} vs {ref_y}"
             );
         }
 
@@ -2559,14 +2525,16 @@ mod tests {
         for (i, &x) in xs_trig.iter().enumerate() {
             let rs = sinpi_certified(x);
             let rc = cospi_certified(x);
-            assert!(
-                (out_s[i].to_bits() as i64 - rs.to_bits() as i64).abs() <= 1,
-                "sinpi mismatch at i={i} x={x}: {} vs {rs}",
+            assert_eq!(
+                out_s[i].to_bits(),
+                rs.to_bits(),
+                "sinpi bit mismatch at i={i} x={x}: {} vs {rs}",
                 out_s[i]
             );
-            assert!(
-                (out_c[i].to_bits() as i64 - rc.to_bits() as i64).abs() <= 1,
-                "cospi mismatch at i={i} x={x}: {} vs {rc}",
+            assert_eq!(
+                out_c[i].to_bits(),
+                rc.to_bits(),
+                "cospi bit mismatch at i={i} x={x}: {} vs {rc}",
                 out_c[i]
             );
         }
@@ -2704,5 +2672,105 @@ mod tests {
             "v={v:e}"
         );
         assert_eq!(phi2_certified(f64::NEG_INFINITY), 0.0);
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[test]
+    fn special_slices_cross_isa_bit_exact() {
+        let mut xs_erfcx: alloc::vec::Vec<f64> =
+            (0..137).map(|i| 0.001 + (i as f64) * 0.37).collect();
+        xs_erfcx[0] = 0.0;
+        xs_erfcx[1] = -0.0;
+        xs_erfcx[9] = -1.5;
+        xs_erfcx[25] = 1.0e20;
+        xs_erfcx[33] = f64::INFINITY;
+
+        let mut xs_phi: alloc::vec::Vec<f64> =
+            (0..137).map(|i| -0.5 + (i as f64) / 136.0).collect();
+        xs_phi[0] = -0.0;
+        xs_phi[1] = 0.0;
+        xs_phi[17] = -1.5;
+        xs_phi[35] = 2.5;
+
+        let mut xs_trig: alloc::vec::Vec<f64> =
+            (0..137).map(|i| -9.25 + (i as f64) * 0.137).collect();
+        xs_trig[0] = 0.0;
+        xs_trig[1] = -0.0;
+        xs_trig[2] = -1.0;
+        xs_trig[3] = 1.0;
+        xs_trig[4] = 0.5;
+        xs_trig[5] = -0.5;
+        xs_trig[6] = 1.5;
+        xs_trig[7] = -1.5;
+        xs_trig[8] = 4_503_599_627_370_496.0;
+
+        let check_slice = |label: &str, xs: &[f64], got: &[f64], ref_fn: fn(f64) -> f64| {
+            for (i, (&x, &y)) in xs.iter().zip(got.iter()).enumerate() {
+                let want = ref_fn(x);
+                if want.is_nan() {
+                    assert!(y.is_nan(), "{label} NaN mismatch at {i} x={x}");
+                } else {
+                    assert_eq!(
+                        y.to_bits(),
+                        want.to_bits(),
+                        "{label} bit mismatch at {i} x={x}: {y} ({:#018x}) vs {want} ({:#018x})",
+                        y.to_bits(),
+                        want.to_bits()
+                    );
+                }
+            }
+        };
+
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            let mut out = alloc::vec![0.0_f64; xs_erfcx.len()];
+            unsafe { erfcx_certified_slice_avx2(&xs_erfcx, &mut out) };
+            check_slice("erfcx avx2", &xs_erfcx, &out, erfcx_certified);
+
+            let mut op1 = alloc::vec![0.0_f64; xs_phi.len()];
+            let mut op2 = alloc::vec![0.0_f64; xs_phi.len()];
+            unsafe { phi1_certified_slice_avx2(&xs_phi, &mut op1) };
+            unsafe { phi2_certified_slice_avx2(&xs_phi, &mut op2) };
+            check_slice("phi1 avx2", &xs_phi, &op1, phi1_certified);
+            check_slice("phi2 avx2", &xs_phi, &op2, phi2_certified);
+
+            let mut os = alloc::vec![0.0_f64; xs_trig.len()];
+            let mut oc = alloc::vec![0.0_f64; xs_trig.len()];
+            unsafe { sinpi_certified_slice_avx2(&xs_trig, &mut os) };
+            unsafe { cospi_certified_slice_avx2(&xs_trig, &mut oc) };
+            check_slice("sinpi avx2", &xs_trig, &os, sinpi_certified);
+            check_slice("cospi avx2", &xs_trig, &oc, cospi_certified);
+
+            let mut scs = alloc::vec![0.0_f64; xs_trig.len()];
+            let mut scc = alloc::vec![0.0_f64; xs_trig.len()];
+            unsafe { sincospi_certified_slice_avx2(&xs_trig, &mut scs, &mut scc) };
+            check_slice("sincospi.s avx2", &xs_trig, &scs, sinpi_certified);
+            check_slice("sincospi.c avx2", &xs_trig, &scc, cospi_certified);
+        }
+
+        if std::is_x86_feature_detected!("avx512f") {
+            let mut out = alloc::vec![0.0_f64; xs_erfcx.len()];
+            unsafe { erfcx_certified_slice_avx512(&xs_erfcx, &mut out) };
+            check_slice("erfcx avx512", &xs_erfcx, &out, erfcx_certified);
+
+            let mut op1 = alloc::vec![0.0_f64; xs_phi.len()];
+            let mut op2 = alloc::vec![0.0_f64; xs_phi.len()];
+            unsafe { phi1_certified_slice_avx512(&xs_phi, &mut op1) };
+            unsafe { phi2_certified_slice_avx512(&xs_phi, &mut op2) };
+            check_slice("phi1 avx512", &xs_phi, &op1, phi1_certified);
+            check_slice("phi2 avx512", &xs_phi, &op2, phi2_certified);
+
+            let mut os = alloc::vec![0.0_f64; xs_trig.len()];
+            let mut oc = alloc::vec![0.0_f64; xs_trig.len()];
+            unsafe { sinpi_certified_slice_avx512(&xs_trig, &mut os) };
+            unsafe { cospi_certified_slice_avx512(&xs_trig, &mut oc) };
+            check_slice("sinpi avx512", &xs_trig, &os, sinpi_certified);
+            check_slice("cospi avx512", &xs_trig, &oc, cospi_certified);
+
+            let mut scs = alloc::vec![0.0_f64; xs_trig.len()];
+            let mut scc = alloc::vec![0.0_f64; xs_trig.len()];
+            unsafe { sincospi_certified_slice_avx512(&xs_trig, &mut scs, &mut scc) };
+            check_slice("sincospi.s avx512", &xs_trig, &scs, sinpi_certified);
+            check_slice("sincospi.c avx512", &xs_trig, &scc, cospi_certified);
+        }
     }
 }

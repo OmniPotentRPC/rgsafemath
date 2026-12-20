@@ -794,16 +794,16 @@ pub fn exp_certified(x: f64) -> f64 {
     if x < EXP_UDF_THRESHOLD {
         return 0.0;
     }
-    if abs_f64(x) < 1.110_223_024_625_156_5e-16 {
-        return 1.0 + x;
+    if x == 0.0 {
+        return 1.0;
     }
 
     let k = round_to_i64(x * INV_LN2_32);
     let kf = k as f64;
-    let r_hi = x - kf * LN2_32_HI;
+    let r_hi = fma_f64(-kf, LN2_32_HI, x);
     let (p_lo, p_lo_err) = two_prod_fma(kf, LN2_32_LO);
     let (r, dr1) = two_sum(r_hi, -p_lo);
-    let dr = dr1 - (p_lo_err + kf * LN2_32_LO2);
+    let dr = dr1 - fma_f64(kf, LN2_32_LO2, p_lo_err);
 
     let j = (k & 31) as usize;
     let m = (k >> 5) as i32;
@@ -821,11 +821,11 @@ pub fn exp_certified(x: f64) -> f64 {
     q = fma_f64(q, r, c4);
     q = fma_f64(q, r, c3);
     q = fma_f64(q, r, c2);
-    let poly_hi = dr + (r * r) * q;
+    let poly_hi = fma_f64(r * r, q, dr);
 
     let (pr_hi, pr_lo) = two_prod_fma(th, r);
     let (s_hi, s_lo) = fast_two_sum(th, pr_hi);
-    let delta = (s_lo + pr_lo) + (tl + th * poly_hi + tl * r);
+    let delta = (s_lo + pr_lo) + (tl + fma_f64(th, poly_hi, tl * r));
     scale_pow2_exact_or_ro(s_hi, delta, m)
 }
 
@@ -1533,9 +1533,83 @@ mod tests {
                 } else if ref_y.is_infinite() {
                     assert_eq!(y, ref_y, "inf mismatch at len={len} i={i}");
                 } else {
-                    assert!(
-                        ulp_distance(y, ref_y) <= 1,
-                        "exp_certified_slice mismatch at len={len} i={i} x={x}: {y} vs {ref_y}"
+                    assert_eq!(
+                        y.to_bits(),
+                        ref_y.to_bits(),
+                        "exp_certified_slice bit mismatch at len={len} i={i} x={x}: {y} ({:#018x}) vs {ref_y} ({:#018x})",
+                        y.to_bits(),
+                        ref_y.to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[test]
+    fn exp_certified_cross_isa_bit_exact() {
+        let mut xs = alloc::vec![
+            -746.0,
+            -708.5,
+            -706.0,
+            -10.25,
+            -1.0,
+            -1.110_223_024_625_156_5e-16,
+            -5.551_115_123_125_783e-17,
+            -f64::from_bits(0x3c9f_ffff_ffff_ffff),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            5.551_115_123_125_783e-17,
+            f64::from_bits(0x3c9f_ffff_ffff_ffff),
+            1.110_223_024_625_156_5e-16,
+            0.5,
+            1.0,
+            core::f64::consts::PI,
+            38.11,
+            708.0,
+            709.0,
+            709.5,
+            710.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for i in 0..257 {
+            xs.push(-705.5 + (i as f64) * (1414.0 / 257.0));
+        }
+        let mut ref_out = alloc::vec![0.0_f64; xs.len()];
+        for (dst, &x) in ref_out.iter_mut().zip(xs.iter()) {
+            *dst = exp_certified(x);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            let mut out = alloc::vec![0.0_f64; xs.len()];
+            unsafe { exp_certified_slice_avx2(&xs, &mut out) };
+            for (i, (&got, &want)) in out.iter().zip(ref_out.iter()).enumerate() {
+                if want.is_nan() {
+                    assert!(got.is_nan(), "avx2 NaN mismatch at {i}");
+                } else {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "exp avx2 vs scalar mismatch at {i} x={}",
+                        xs[i]
+                    );
+                }
+            }
+        }
+        if std::is_x86_feature_detected!("avx512f") {
+            let mut out = alloc::vec![0.0_f64; xs.len()];
+            unsafe { exp_certified_slice_avx512(&xs, &mut out) };
+            for (i, (&got, &want)) in out.iter().zip(ref_out.iter()).enumerate() {
+                if want.is_nan() {
+                    assert!(got.is_nan(), "avx512 NaN mismatch at {i}");
+                } else {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "exp avx512 vs scalar mismatch at {i} x={}",
+                        xs[i]
                     );
                 }
             }

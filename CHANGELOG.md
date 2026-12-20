@@ -8,9 +8,12 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **PyTorch paths after TorchScript (`rgsafemath.torch_ops`):**
   - All ten custom ops register vmap, fake, and a single-level autograd kernel, so `torch.func` `grad`, `jacrev`, `jvp`, and `jacfwd` run on the raw ops.
     `jvp(grad(op))` raises instead of returning a silent zero tangent.
+    Nested `jvp` and nested reverse transforms such as `jacrev(jacrev(op))` raise too, and `create_graph` double backward is the second-order path.
+    `jvp` of a complex sum or dot keeps the imaginary part.
   - `sum2`, `repro_sum`, `dot2`, `repro_dot`, `log_sum_exp`, `ozaki2_matmul`, and `gemm_exact_residual` return float64 for float16, bfloat16, and float32.
     `erfcx`, `erfcx_deriv`, and `lambert_w0` compute in float64 and round once to the input dtype.
     Complex sums and dots are bilinear and pull back with `grad * conj(other)`.
+    A complex dot puts every bilinear product in one real reduction, so `[1e16+1e16i, 1]` dot `[1+i, 1]` has real part 1.
     CUDA kernels for the sums, dots, `erfcx`, and `erfcx_deriv` require float64.
     `lambert_w0`, `log_sum_exp`, and both matrix products reject every CUDA tensor before that dtype check.
     Integers, bools, float8, and mixed dtypes raise `TypeError`.

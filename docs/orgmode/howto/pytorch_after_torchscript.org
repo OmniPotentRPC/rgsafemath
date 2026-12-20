@@ -92,6 +92,11 @@ They then call those kernels.
 Unset, the Python custom ops stay in charge.
 This revision built the CPU library.
 Eager, =torch.func.jvp=, and the ten =.pt2= packages matched.
+=torch.compile= with ~fullgraph=True~ matched eager bits.
+Inductor and =aot_eager= were the backends.
+Public =sum2=, =erfcx=, and complex =dot2= kept a =grad_fn=.
+Those gradients matched the registered formulas.
+A float64 =ZeroTensor= reduction kept that edge too.
 =nvcc= was absent, so the CUDA launchers were not compiled.
 No CUDA kernel was launched.
 With that library loaded, non-float64 =torch.ops= raise =RuntimeError=.
@@ -136,6 +141,11 @@ The batch dimension is not folded into a reduction.
 =jvp(grad(op))= raises =RuntimeError=.
 The message says the composition is refused.
 It does not return a silent zero tangent.
+=jvp(jvp(op))= and =jacfwd(jacfwd(op))= are refused the same way.
+=jacrev(jacrev(op))=, =jacrev(grad(op))=, and =grad(grad(op))= are refused too.
+The op output carries only the inner reverse level.
+An outer derivative would hold that output fixed and drop the chain.
+For a second derivative, call =torch.autograd.grad= with ~create_graph=True~.
 =jvp= when the input already requires grad keeps the reverse edge.
 
 * Write ONNX

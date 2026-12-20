@@ -30,6 +30,9 @@ The float16 result is that one rounding.
 
 ``erfcx_deriv(x, erfcx(x))`` on float16 can cancel.
 Below 10 the forward is ``2*x*y - 2/sqrt(pi)``.
+With ``y`` held fixed, the two-argument derivative is piecewise at ``x`` of 10,
+the registered gradient is the right-side one, and ``erfcx_deriv(x, erfcx(x))``
+is continuous there.
 The composed float16 derivative can differ from another rounding.
 That other rounding is the true float64 derivative in float16.
 The kernel against the ``y`` it received is still one rounding.
@@ -43,7 +46,9 @@ Complex values are bilinear
 
 
 ``sum2``, ``repro_sum``, ``dot2``, and ``repro_dot`` accept complex.
-Each half uses the real kernel.
+Sums run the real kernel on each half.
+A dot puts every bilinear product in one real reduction.
+The dot of ``[1e16+1e16i, 1]`` with ``[1+i, 1]`` has real part 1.
 The product does not conjugate an operand.
 The result stays complex128.
 The backward is ``grad * conj(other)``.

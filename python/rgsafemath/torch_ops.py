@@ -29,6 +29,7 @@ from rgsafemath.torch_contract import (
     DTYPE_POLICY,
     DeviceContractError,
     check_tensors,
+    install_tensor_kind_hooks,
     prepare_compute,
     reduction_dtype,
     resolve_views,
@@ -1013,6 +1014,21 @@ torch.library.register_vmap(erfcx_deriv_op, _erfcx_deriv_vmap)
 torch.library.register_vmap(lambert_w0_op, _make_unary_elementwise_vmap(lambert_w0_op))
 torch.library.register_vmap(ozaki2_matmul_op, _ozaki2_matmul_vmap)
 torch.library.register_vmap(gemm_exact_residual_op, _gemm_exact_residual_vmap)
+
+_KIND_HOOK_NOTES = install_tensor_kind_hooks(
+    (
+        "sum2",
+        "repro_sum",
+        "dot2",
+        "repro_dot",
+        "erfcx",
+        "erfcx_deriv",
+        "lambert_w0",
+        "log_sum_exp",
+        "ozaki2_matmul",
+        "gemm_exact_residual",
+    )
+)
 
 _rgs_autograd.restore()
 

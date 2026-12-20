@@ -57,8 +57,7 @@ CUDA kernels and CPU-only ops
 
 ``sum2``, ``repro_sum``, ``dot2``, and ``repro_dot`` have CUDA kernels.
 ``erfcx`` and ``erfcx_deriv`` have CUDA kernels too.
-A non-float64 CUDA tensor on those six raises ``TypeError``.
-That happens before library lookup.
+A non-float64 CUDA tensor on those six raises ``TypeError`` before library lookup.
 The message says the CUDA kernel requires float64.
 ``lambert_w0`` and ``log_sum_exp`` are CPU-only.
 ``ozaki2_matmul`` and ``gemm_exact_residual`` are CPU-only too.

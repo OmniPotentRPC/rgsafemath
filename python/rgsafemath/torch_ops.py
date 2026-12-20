@@ -11,6 +11,10 @@ Device contract:
   or `RGSAFEMATH_CUDA_OPS_LIB`), `repro_sum`, `sum2`, `dot2`, `erfcx`, and
   `erfcx_deriv` execute directly on the active CUDA stream with zero host
   copies and bit-exact CPU/GPU parity on `repro_sum`.
+- Set `RGSAFEMATH_STABLE_LIB` to `librgsafemath_stable.so` before import to
+  let that optional library own the schemas. The public functions still apply
+  the dtype policy, then call the C++ kernels. Unset, this module registers
+  Python custom ops and does not need a C++ compiler.
 """
 
 from __future__ import annotations
@@ -37,6 +41,88 @@ from rgsafemath.torch_contract import (
 
 # Patched before register_autograd so torch.func sees setup_context and jvp.
 _rgs_autograd.install()
+
+_STABLE_LOADED = False
+_STABLE_HAS_CUDA = False
+_STABLE_LIB_PATH: str | None = None
+
+
+def stable_library_loaded() -> bool:
+    """True when ``RGSAFEMATH_STABLE_LIB`` registered the C++ kernels."""
+    return _STABLE_LOADED
+
+
+def stable_cuda_compiled() -> bool:
+    """True when that library contains the CUDA launchers."""
+    return _STABLE_HAS_CUDA
+
+
+def stable_library_path() -> str | None:
+    """Filesystem path of the loaded stable library, if any."""
+    return _STABLE_LIB_PATH
+
+
+def _load_stable_library() -> None:
+    """Load the optional stable library before any Python schema registration.
+
+    A missing variable is the pip-without-a-compiler path.
+    A variable that does not name a file is an error.
+    """
+    global _STABLE_LOADED, _STABLE_HAS_CUDA, _STABLE_LIB_PATH
+    env_path = os.environ.get("RGSAFEMATH_STABLE_LIB")
+    if not env_path:
+        return
+    path = pathlib.Path(env_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"RGSAFEMATH_STABLE_LIB={env_path} is not a file")
+    resolved = str(path.resolve())
+    torch.ops.load_library(resolved)
+    lib = ctypes.CDLL(resolved)
+    lib.rgsafemath_stable_cuda_compiled.restype = ctypes.c_int
+    lib.rgsafemath_stable_cuda_compiled.argtypes = []
+    _STABLE_HAS_CUDA = int(lib.rgsafemath_stable_cuda_compiled()) != 0
+    _STABLE_LIB_PATH = resolved
+    _STABLE_LOADED = True
+
+
+def _define_op(qualname: str):
+    """Register a Python custom op only when the C++ library did not."""
+    if _STABLE_LOADED:
+
+        def _keep(fn):
+            return fn
+
+        return _keep
+    return torch.library.custom_op(qualname, mutates_args=())
+
+
+def _register_fake(op, qualname: str):
+    if _STABLE_LOADED:
+
+        def _deco(fn):
+            torch.library.register_fake(qualname, fn)
+            return fn
+
+        return _deco
+    return op.register_fake
+
+
+def _register_autograd(op, qualname: str, backward, setup_context) -> None:
+    if _STABLE_LOADED:
+        torch.library.register_autograd(qualname, backward, setup_context=setup_context)
+        return
+    op.register_autograd(backward, setup_context=setup_context)
+
+
+def _register_vmap(op, qualname: str, fn) -> None:
+    torch.library.register_vmap(qualname if _STABLE_LOADED else op, fn)
+
+
+def _stable_op(name: str):
+    return getattr(torch.ops.rgsafemath, name)
+
+
+_load_stable_library()
 
 _TWO_OVER_SQRT_PI = 2.0 / math.sqrt(math.pi)
 _INV_SQRT_PI = 1.0 / math.sqrt(math.pi)
@@ -244,7 +330,7 @@ def _route(
     A non-float64 CUDA tensor raises ``TypeError`` before ``_get_cuda_lib``.
     """
     route = check_tensors(tensors, op_name, cuda_ok=cuda_ok)
-    if route == "cuda":
+    if route == "cuda" and not (_STABLE_LOADED and _STABLE_HAS_CUDA):
         _get_cuda_lib(op_name, tensors[0].device)
     return route
 
@@ -311,6 +397,41 @@ def _promote_real(storage: torch.Tensor) -> torch.Tensor:
     if storage.dtype == torch.float64:
         return storage
     return storage.to(dtype=torch.float64)
+
+
+def _stable_real_args(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Promote to float64 for the C++ kernels, keeping bfloat16 sums native."""
+    return tuple(_promote_real(tensor).contiguous() for tensor in tensors)
+
+
+def _stable_reduction(name: str, storage: torch.Tensor) -> torch.Tensor:
+    if storage.dtype.is_complex:
+
+        def kernel(part: torch.Tensor) -> float:
+            promoted = part if part.dtype == torch.float64 else part.to(dtype=torch.float64)
+            return float(_stable_op(name)(promoted.contiguous()))
+
+        return _complex_sum(storage, kernel)
+    if storage.dtype == torch.bfloat16 and name in {"sum2", "repro_sum"}:
+        return _stable_op(name)(storage.contiguous())
+    return _stable_op(name)(_promote_real(storage).contiguous())
+
+
+def _stable_dot(name: str, left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    if left.dtype.is_complex:
+
+        def kernel(a: torch.Tensor, b: torch.Tensor) -> float:
+            return float(_stable_op(name)(*_stable_real_args(a, b)))
+
+        return _complex_dot(left, right, kernel)
+    return _stable_op(name)(*_stable_real_args(left, right))
+
+
+def _cast_stable(out: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
+    """Round one float64 special-function result back to the input dtype."""
+    if source.dtype == torch.float64:
+        return out
+    return out.to(dtype=source.dtype)
 
 
 def _cpu_unary(origin: torch.Tensor, storage: torch.Tensor, kernel) -> torch.Tensor:
@@ -422,12 +543,14 @@ def _erfcx_deriv_np(x_arr: np.ndarray, y_arr: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # 1. rgsafemath::sum2 (zero-copy CPU DLPack or device-resident CUDA kernel)
 # ---------------------------------------------------------------------------
-@torch.library.custom_op("rgsafemath::sum2", mutates_args=())
+@_define_op("rgsafemath::sum2")
 def sum2_op(x: torch.Tensor) -> torch.Tensor:
     route = _route((x,), "sum2", cuda_ok=True)
     storage, structural_zero = prepare_compute(x, "sum2", zero_short_circuit=True)
     if structural_zero:
         return torch.zeros((), dtype=reduction_dtype(x.dtype), device=x.device)
+    if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
+        return _stable_op("sum2")(storage)
     if route == "cuda":
         lib = _get_cuda_lib("sum2", storage.device)
         out = storage.new_empty((), dtype=torch.float64)
@@ -441,10 +564,12 @@ def sum2_op(x: torch.Tensor) -> torch.Tensor:
             )
         _check_cuda_rc(rc, "sum2")
         return out
+    if _STABLE_LOADED:
+        return _stable_reduction("sum2", storage)
     return _cpu_unary(x, storage, _sm.dlpack_sum2)
 
 
-@sum2_op.register_fake
+@_register_fake(sum2_op, "rgsafemath::sum2")
 def _sum2_fake(x: torch.Tensor) -> torch.Tensor:
     _route((x,), "sum2", cuda_ok=True)
     return _abstract_scalar(x, reduction_dtype(x.dtype))
@@ -462,18 +587,20 @@ def _sum2_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     return grad.expand(ctx.x_shape).clone()
 
 
-sum2_op.register_autograd(_sum2_backward, setup_context=_sum2_setup_context)
+_register_autograd(sum2_op, "rgsafemath::sum2", _sum2_backward, _sum2_setup_context)
 
 
 # ---------------------------------------------------------------------------
 # 2. rgsafemath::repro_sum (zero-copy CPU DLPack or bit-exact CUDA ReproAcc)
 # ---------------------------------------------------------------------------
-@torch.library.custom_op("rgsafemath::repro_sum", mutates_args=())
+@_define_op("rgsafemath::repro_sum")
 def repro_sum_op(x: torch.Tensor) -> torch.Tensor:
     route = _route((x,), "repro_sum", cuda_ok=True)
     storage, structural_zero = prepare_compute(x, "repro_sum", zero_short_circuit=True)
     if structural_zero:
         return torch.zeros((), dtype=reduction_dtype(x.dtype), device=x.device)
+    if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
+        return _stable_op("repro_sum")(storage)
     if route == "cuda":
         lib = _get_cuda_lib("repro_sum", storage.device)
         out = storage.new_empty((), dtype=torch.float64)
@@ -497,27 +624,31 @@ def repro_sum_op(x: torch.Tensor) -> torch.Tensor:
                 )
         _check_cuda_rc(rc, "repro_sum")
         return out
+    if _STABLE_LOADED:
+        return _stable_reduction("repro_sum", storage)
     return _cpu_unary(x, storage, _sm.dlpack_repro_sum)
 
 
-@repro_sum_op.register_fake
+@_register_fake(repro_sum_op, "rgsafemath::repro_sum")
 def _repro_sum_fake(x: torch.Tensor) -> torch.Tensor:
     _route((x,), "repro_sum", cuda_ok=True)
     return _abstract_scalar(x, reduction_dtype(x.dtype))
 
 
-repro_sum_op.register_autograd(_sum2_backward, setup_context=_sum2_setup_context)
+_register_autograd(repro_sum_op, "rgsafemath::repro_sum", _sum2_backward, _sum2_setup_context)
 
 
 # ---------------------------------------------------------------------------
 # 3. rgsafemath::dot2 (zero-copy CPU DLPack or device-resident CUDA kernel)
 # ---------------------------------------------------------------------------
-@torch.library.custom_op("rgsafemath::dot2", mutates_args=())
+@_define_op("rgsafemath::dot2")
 def dot2_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     route = _route((x, y), "dot2", cuda_ok=True)
     _require_same_shape(x, y, "dot2")
     left, _ = prepare_compute(x, "dot2", zero_short_circuit=False)
     right, _ = prepare_compute(y, "dot2", zero_short_circuit=False)
+    if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
+        return _stable_op("dot2")(left, right)
     if route == "cuda":
         lib = _get_cuda_lib("dot2", left.device)
         out = left.new_empty((), dtype=torch.float64)
@@ -532,10 +663,12 @@ def dot2_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             )
         _check_cuda_rc(rc, "dot2")
         return out
+    if _STABLE_LOADED:
+        return _stable_dot("dot2", left, right)
     return _cpu_binary(x, left, right, _sm.dlpack_dot2)
 
 
-@dot2_op.register_fake
+@_register_fake(dot2_op, "rgsafemath::dot2")
 def _dot2_fake(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     _route((x, y), "dot2", cuda_ok=True)
     _require_same_shape(x, y, "dot2")
@@ -552,18 +685,20 @@ def _dot2_backward(ctx, grad_output: torch.Tensor):
     return _bilinear_pullback(grad_output, y), _bilinear_pullback(grad_output, x)
 
 
-dot2_op.register_autograd(_dot2_backward, setup_context=_dot2_setup)
+_register_autograd(dot2_op, "rgsafemath::dot2", _dot2_backward, _dot2_setup)
 
 
 # ---------------------------------------------------------------------------
 # 3b. rgsafemath::repro_dot (exact full-exponent dot, CPU DLPack or CUDA)
 # ---------------------------------------------------------------------------
-@torch.library.custom_op("rgsafemath::repro_dot", mutates_args=())
+@_define_op("rgsafemath::repro_dot")
 def repro_dot_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     route = _route((x, y), "repro_dot", cuda_ok=True)
     _require_same_shape(x, y, "repro_dot")
     left, _ = prepare_compute(x, "repro_dot", zero_short_circuit=False)
     right, _ = prepare_compute(y, "repro_dot", zero_short_circuit=False)
+    if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
+        return _stable_op("repro_dot")(left, right)
     if route == "cuda":
         lib = _get_cuda_lib("repro_dot", left.device)
         fn = _cuda_symbol(lib, "rgsafemath_cuda_repro_dot_f64", "repro_dot")
@@ -579,10 +714,12 @@ def repro_dot_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             )
         _check_cuda_rc(rc, "repro_dot")
         return out
+    if _STABLE_LOADED:
+        return _stable_dot("repro_dot", left, right)
     return _cpu_binary(x, left, right, _sm.dlpack_repro_dot)
 
 
-@repro_dot_op.register_fake
+@_register_fake(repro_dot_op, "rgsafemath::repro_dot")
 def _repro_dot_fake(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     route = _route((x, y), "repro_dot", cuda_ok=True)
     _require_same_shape(x, y, "repro_dot")
@@ -595,16 +732,18 @@ def _repro_dot_fake(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return _abstract_scalar(x, reduction_dtype(x.dtype))
 
 
-repro_dot_op.register_autograd(_dot2_backward, setup_context=_dot2_setup)
+_register_autograd(repro_dot_op, "rgsafemath::repro_dot", _dot2_backward, _dot2_setup)
 
 
 # ---------------------------------------------------------------------------
 # 4. rgsafemath::erfcx (single-branch Mobius (11,11), CPU SIMD or CUDA)
 # ---------------------------------------------------------------------------
-@torch.library.custom_op("rgsafemath::erfcx", mutates_args=())
+@_define_op("rgsafemath::erfcx")
 def erfcx_op(x: torch.Tensor) -> torch.Tensor:
     route = _route((x,), "erfcx", cuda_ok=True)
     storage, _ = prepare_compute(x, "erfcx", zero_short_circuit=False)
+    if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
+        return _stable_op("erfcx")(storage)
     if route == "cuda":
         lib = _get_cuda_lib("erfcx", storage.device)
         out = torch.empty_like(storage)
@@ -618,13 +757,16 @@ def erfcx_op(x: torch.Tensor) -> torch.Tensor:
             )
         _check_cuda_rc(rc, "erfcx")
         return out
+    if _STABLE_LOADED:
+        out_t = _stable_op("erfcx")(_promote_real(storage).contiguous())
+        return _cast_stable(out_t, storage)
     work = _promote_real(storage)
     arr = _dlpack_array(work)
     out = _sm.erfcx_certified_slice(arr.reshape(-1)).reshape(arr.shape)
     return _cast_special(out, storage)
 
 
-@erfcx_op.register_fake
+@_register_fake(erfcx_op, "rgsafemath::erfcx")
 def _erfcx_fake(x: torch.Tensor) -> torch.Tensor:
     _route((x,), "erfcx", cuda_ok=True)
     return _abstract_like(x, x.dtype)
@@ -635,12 +777,14 @@ def _erfcx_setup(ctx, inputs, output):
     ctx.save_for_backward(x, output)
 
 
-@torch.library.custom_op("rgsafemath::erfcx_deriv", mutates_args=())
+@_define_op("rgsafemath::erfcx_deriv")
 def erfcx_deriv_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     route = _route((x, y), "erfcx_deriv", cuda_ok=True)
     _require_same_shape(x, y, "erfcx_deriv")
     xs, _ = prepare_compute(x, "erfcx_deriv", zero_short_circuit=False)
     ys, _ = prepare_compute(y, "erfcx_deriv", zero_short_circuit=False)
+    if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
+        return _stable_op("erfcx_deriv")(xs, ys)
     if route == "cuda":
         lib = _get_cuda_lib("erfcx_deriv", xs.device)
         out = torch.empty_like(xs)
@@ -655,13 +799,16 @@ def erfcx_deriv_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             )
         _check_cuda_rc(rc, "erfcx_deriv")
         return out
+    if _STABLE_LOADED:
+        out_t = _stable_op("erfcx_deriv")(*_stable_real_args(xs, ys))
+        return _cast_stable(out_t, xs)
     x_np = _dlpack_array(_promote_real(xs)).reshape(-1)
     y_np = _dlpack_array(_promote_real(ys)).reshape(-1)
     deriv = _erfcx_deriv_np(x_np, y_np).reshape(xs.shape)
     return _cast_special(deriv, xs)
 
 
-@erfcx_deriv_op.register_fake
+@_register_fake(erfcx_deriv_op, "rgsafemath::erfcx_deriv")
 def _erfcx_deriv_fake(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     _route((x, y), "erfcx_deriv", cuda_ok=True)
     _require_same_shape(x, y, "erfcx_deriv")
@@ -698,7 +845,9 @@ def _erfcx_deriv_backward(ctx, grad_output: torch.Tensor):
     return (g64 * df_dx).to(dtype=x.dtype), (g64 * df_dy).to(dtype=y.dtype)
 
 
-erfcx_deriv_op.register_autograd(_erfcx_deriv_backward, setup_context=_erfcx_deriv_setup)
+_register_autograd(
+    erfcx_deriv_op, "rgsafemath::erfcx_deriv", _erfcx_deriv_backward, _erfcx_deriv_setup
+)
 
 
 def _erfcx_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
@@ -706,16 +855,19 @@ def _erfcx_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     return grad_output * erfcx_deriv_op(x, y).to(dtype=grad_output.dtype)
 
 
-erfcx_op.register_autograd(_erfcx_backward, setup_context=_erfcx_setup)
+_register_autograd(erfcx_op, "rgsafemath::erfcx", _erfcx_backward, _erfcx_setup)
 
 
 # ---------------------------------------------------------------------------
 # 5. rgsafemath::lambert_w0 (CPU-only, strict device contract)
 # ---------------------------------------------------------------------------
-@torch.library.custom_op("rgsafemath::lambert_w0", mutates_args=())
+@_define_op("rgsafemath::lambert_w0")
 def lambert_w0_op(z: torch.Tensor) -> torch.Tensor:
     _route((z,), "lambert_w0", cuda_ok=False)
     storage, _ = prepare_compute(z, "lambert_w0", zero_short_circuit=False)
+    if _STABLE_LOADED:
+        out_t = _stable_op("lambert_w0")(_promote_real(storage).contiguous())
+        return _cast_stable(out_t, storage)
     arr = _dlpack_array(_promote_real(storage))
     flat = arr.reshape(-1)
     out = np.array([_sm.lambert_w0_certified(float(v)) for v in flat], dtype=np.float64).reshape(
@@ -724,7 +876,7 @@ def lambert_w0_op(z: torch.Tensor) -> torch.Tensor:
     return _cast_special(out, storage)
 
 
-@lambert_w0_op.register_fake
+@_register_fake(lambert_w0_op, "rgsafemath::lambert_w0")
 def _lambert_w0_fake(z: torch.Tensor) -> torch.Tensor:
     _route((z,), "lambert_w0", cuda_ok=False)
     return _abstract_like(z, z.dtype)
@@ -757,24 +909,26 @@ def _lambert_w0_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     return (grad * deriv).to(dtype=z.dtype)
 
 
-lambert_w0_op.register_autograd(_lambert_w0_backward, setup_context=_lambert_w0_setup)
+_register_autograd(lambert_w0_op, "rgsafemath::lambert_w0", _lambert_w0_backward, _lambert_w0_setup)
 
 
 # ---------------------------------------------------------------------------
 # 6. rgsafemath::log_sum_exp (CPU-only, strict device contract)
 # ---------------------------------------------------------------------------
-@torch.library.custom_op("rgsafemath::log_sum_exp", mutates_args=())
+@_define_op("rgsafemath::log_sum_exp")
 def log_sum_exp_op(x: torch.Tensor) -> torch.Tensor:
     _route((x,), "log_sum_exp", cuda_ok=False)
     storage, structural_zero = prepare_compute(x, "log_sum_exp", zero_short_circuit=True)
     if structural_zero:
         return _real_scalar(_lse_of_zeros(x.numel()), x.device)
+    if _STABLE_LOADED:
+        return _stable_op("log_sum_exp")(_promote_real(storage).contiguous())
     arr = _dlpack_array(_promote_real(storage)).reshape(-1)
     val = _sm.log_sum_exp_certified(arr)
     return _real_scalar(val, x.device)
 
 
-@log_sum_exp_op.register_fake
+@_register_fake(log_sum_exp_op, "rgsafemath::log_sum_exp")
 def _lse_fake(x: torch.Tensor) -> torch.Tensor:
     _route((x,), "log_sum_exp", cuda_ok=False)
     return _abstract_scalar(x, torch.float64)
@@ -792,25 +946,27 @@ def _lse_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     return (grad_output.to(dtype=torch.float64) * probs).to(dtype=x.dtype)
 
 
-log_sum_exp_op.register_autograd(_lse_backward, setup_context=_lse_setup)
+_register_autograd(log_sum_exp_op, "rgsafemath::log_sum_exp", _lse_backward, _lse_setup)
 
 
 # ---------------------------------------------------------------------------
 # 7. rgsafemath::ozaki2_matmul & gemm_exact_residual (CPU-only, strict contract)
 # ---------------------------------------------------------------------------
-@torch.library.custom_op("rgsafemath::ozaki2_matmul", mutates_args=())
+@_define_op("rgsafemath::ozaki2_matmul")
 def ozaki2_matmul_op(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     _route((a, b), "ozaki2_matmul", cuda_ok=False)
     _require_matmul_2d(a, b, "ozaki2_matmul")
     left, _ = prepare_compute(a, "ozaki2_matmul", zero_short_circuit=False)
     right, _ = prepare_compute(b, "ozaki2_matmul", zero_short_circuit=False)
+    if _STABLE_LOADED:
+        return _stable_op("ozaki2_matmul")(*_stable_real_args(left, right))
     an = _dlpack_array(_promote_real(left))
     bn = _dlpack_array(_promote_real(right))
     val, _ = _sm.ozaki2_gemm(an, bn, certified=False)
     return torch.from_numpy(np.ascontiguousarray(val, dtype=np.float64)).to(device=a.device)
 
 
-@ozaki2_matmul_op.register_fake
+@_register_fake(ozaki2_matmul_op, "rgsafemath::ozaki2_matmul")
 def _ozaki2_matmul_fake(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     _route((a, b), "ozaki2_matmul", cuda_ok=False)
     _require_matmul_2d(a, b, "ozaki2_matmul")
@@ -836,10 +992,12 @@ def _ozaki2_matmul_backward(ctx, grad_output: torch.Tensor):
     return left.to(dtype=a.dtype), right.to(dtype=b.dtype)
 
 
-ozaki2_matmul_op.register_autograd(_ozaki2_matmul_backward, setup_context=_ozaki2_matmul_setup)
+_register_autograd(
+    ozaki2_matmul_op, "rgsafemath::ozaki2_matmul", _ozaki2_matmul_backward, _ozaki2_matmul_setup
+)
 
 
-@torch.library.custom_op("rgsafemath::gemm_exact_residual", mutates_args=())
+@_define_op("rgsafemath::gemm_exact_residual")
 def gemm_exact_residual_op(
     a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
 ) -> torch.Tensor:
@@ -848,6 +1006,8 @@ def gemm_exact_residual_op(
     aa, _ = prepare_compute(a, "gemm_exact_residual", zero_short_circuit=False)
     bb, _ = prepare_compute(b, "gemm_exact_residual", zero_short_circuit=False)
     cc, _ = prepare_compute(c, "gemm_exact_residual", zero_short_circuit=False)
+    if _STABLE_LOADED:
+        return _stable_op("gemm_exact_residual")(*_stable_real_args(aa, bb, cc))
     val = _sm.gemm_exact_residual(
         _dlpack_array(_promote_real(aa)),
         _dlpack_array(_promote_real(bb)),
@@ -856,7 +1016,7 @@ def gemm_exact_residual_op(
     return torch.from_numpy(np.ascontiguousarray(val, dtype=np.float64)).to(device=a.device)
 
 
-@gemm_exact_residual_op.register_fake
+@_register_fake(gemm_exact_residual_op, "rgsafemath::gemm_exact_residual")
 def _gemm_exact_residual_fake(
     a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
 ) -> torch.Tensor:
@@ -897,8 +1057,11 @@ def _gemm_exact_residual_backward(ctx, grad_output: torch.Tensor):
     )
 
 
-gemm_exact_residual_op.register_autograd(
-    _gemm_exact_residual_backward, setup_context=_gemm_exact_residual_setup
+_register_autograd(
+    gemm_exact_residual_op,
+    "rgsafemath::gemm_exact_residual",
+    _gemm_exact_residual_backward,
+    _gemm_exact_residual_setup,
 )
 
 
@@ -1004,16 +1167,20 @@ def _gemm_exact_residual_vmap(info, in_dims, a, b, c):
     return torch.stack(slices, dim=0), 0
 
 
-torch.library.register_vmap(sum2_op, _make_unary_reduction_vmap(sum2_op))
-torch.library.register_vmap(repro_sum_op, _make_unary_reduction_vmap(repro_sum_op))
-torch.library.register_vmap(log_sum_exp_op, _make_unary_reduction_vmap(log_sum_exp_op))
-torch.library.register_vmap(dot2_op, _make_binary_reduction_vmap(dot2_op))
-torch.library.register_vmap(repro_dot_op, _make_binary_reduction_vmap(repro_dot_op))
-torch.library.register_vmap(erfcx_op, _make_unary_elementwise_vmap(erfcx_op))
-torch.library.register_vmap(erfcx_deriv_op, _erfcx_deriv_vmap)
-torch.library.register_vmap(lambert_w0_op, _make_unary_elementwise_vmap(lambert_w0_op))
-torch.library.register_vmap(ozaki2_matmul_op, _ozaki2_matmul_vmap)
-torch.library.register_vmap(gemm_exact_residual_op, _gemm_exact_residual_vmap)
+_register_vmap(sum2_op, "rgsafemath::sum2", _make_unary_reduction_vmap(sum2_op))
+_register_vmap(repro_sum_op, "rgsafemath::repro_sum", _make_unary_reduction_vmap(repro_sum_op))
+_register_vmap(
+    log_sum_exp_op, "rgsafemath::log_sum_exp", _make_unary_reduction_vmap(log_sum_exp_op)
+)
+_register_vmap(dot2_op, "rgsafemath::dot2", _make_binary_reduction_vmap(dot2_op))
+_register_vmap(repro_dot_op, "rgsafemath::repro_dot", _make_binary_reduction_vmap(repro_dot_op))
+_register_vmap(erfcx_op, "rgsafemath::erfcx", _make_unary_elementwise_vmap(erfcx_op))
+_register_vmap(erfcx_deriv_op, "rgsafemath::erfcx_deriv", _erfcx_deriv_vmap)
+_register_vmap(lambert_w0_op, "rgsafemath::lambert_w0", _make_unary_elementwise_vmap(lambert_w0_op))
+_register_vmap(ozaki2_matmul_op, "rgsafemath::ozaki2_matmul", _ozaki2_matmul_vmap)
+_register_vmap(
+    gemm_exact_residual_op, "rgsafemath::gemm_exact_residual", _gemm_exact_residual_vmap
+)
 
 _KIND_HOOK_NOTES = install_tensor_kind_hooks(
     (
@@ -1065,6 +1232,9 @@ __all__ = [
     "repro_dot_op",
     "repro_sum",
     "repro_sum_op",
+    "stable_cuda_compiled",
+    "stable_library_loaded",
+    "stable_library_path",
     "sum2",
     "sum2_op",
 ]

@@ -1,0 +1,184 @@
+"""Eager, func, and AOTI checks for the optional stable-ABI library.
+
+Run in a fresh interpreter with ``RGSAFEMATH_STABLE_LIB`` set.
+The parent pytest process has already imported the Python custom ops.
+"""
+
+from __future__ import annotations
+
+import sys
+
+import numpy as np
+import torch
+
+import rgsafemath as sm
+from rgsafemath import torch_ops
+
+
+def _bits(got: torch.Tensor, ref: torch.Tensor) -> None:
+    assert got.dtype == ref.dtype, (got.dtype, ref.dtype)
+    assert got.shape == ref.shape, (got.shape, ref.shape)
+    left = got.detach().contiguous().view(torch.int64).reshape(-1)
+    right = ref.detach().contiguous().view(torch.int64).reshape(-1)
+    assert torch.equal(left, right)
+
+
+def _f64(values: list[float]) -> torch.Tensor:
+    return torch.tensor(values, dtype=torch.float64)
+
+
+def check_eager() -> None:
+    assert torch_ops.stable_library_loaded()
+    assert torch_ops.stable_cuda_compiled() is False
+    cancel = _f64([1.0e16, 1.0, -1.0e16, 2.0])
+    summed = torch_ops.repro_sum(cancel)
+    assert summed.dtype == torch.float64
+    assert float(summed) == 3.0
+    assert float(torch_ops.sum2(cancel)) == 3.0
+    widened = torch_ops.sum2(cancel.to(dtype=torch.float32))
+    assert widened.dtype == torch.float64
+    assert float(widened) == 3.0
+    try:
+        torch.ops.rgsafemath.sum2(cancel.to(dtype=torch.float32))
+    except RuntimeError as exc:
+        assert "float64" in str(exc)
+    else:
+        raise AssertionError("raw float32 sum2 did not raise")
+    bits = cancel.to(dtype=torch.bfloat16)
+    bf = torch_ops.sum2(bits)
+    ref_bf = sm.sum_bf16(bits.contiguous().view(torch.uint16).numpy())
+    assert bf.dtype == torch.float64
+    assert float(bf) == float(ref_bf)
+    half = torch.tensor([65504.0, 65504.0], dtype=torch.float16)
+    wide_half = torch_ops.sum2(half)
+    assert wide_half.dtype == torch.float64
+    assert float(wide_half) == 131008.0
+    other = _f64([0.5, -0.25, 4.0, 8.0])
+    dot_ref = float(sm.dot2(cancel.numpy(), other.numpy()))
+    assert float(torch_ops.dot2(cancel, other)) == dot_ref
+    assert float(torch_ops.repro_dot(cancel, other)) == float(
+        sm.repro_dot(cancel.numpy(), other.numpy())
+    )
+    x = _f64([-1.0, 0.0, 0.5, 12.5])
+    _bits(torch_ops.erfcx(x), torch.from_numpy(np.asarray(sm.erfcx_certified_slice(x.numpy()))))
+    y = torch_ops.erfcx(x)
+    deriv = torch_ops.erfcx_deriv(x, y)
+    ref_d = torch.from_numpy(torch_ops._erfcx_deriv_np(x.numpy(), y.detach().numpy()))
+    _bits(deriv, ref_d)
+    z = _f64([0.0, 0.5, 1.0])
+    lambert = torch.tensor(
+        [sm.lambert_w0_certified(float(v)) for v in z], dtype=torch.float64
+    )
+    _bits(torch_ops.lambert_w0(z), lambert)
+    lse = _f64([1.0, 2.0, 3.0])
+    assert float(torch_ops.log_sum_exp(lse)) == float(sm.log_sum_exp_certified(lse.numpy()))
+    a = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float64)
+    b = torch.tensor([[5.0, 6.0], [7.0, 8.0]], dtype=torch.float64)
+    oz, _bound = sm.ozaki2_gemm(a.numpy(), b.numpy(), certified=False)
+    _bits(torch_ops.ozaki2_matmul(a, b), torch.from_numpy(np.ascontiguousarray(oz)))
+    ga = torch.tensor([[1.0e16, 1.0]], dtype=torch.float64)
+    gb = torch.tensor([[1.0], [1.0]], dtype=torch.float64)
+    gc = torch.tensor([[1.0e16]], dtype=torch.float64)
+    residual = sm.gemm_exact_residual(ga.numpy(), gb.numpy(), gc.numpy())
+    _bits(
+        torch_ops.gemm_exact_residual(ga, gb, gc),
+        torch.from_numpy(np.ascontiguousarray(residual, dtype=np.float64)),
+    )
+    left = torch.tensor([1.0 + 1.0j], dtype=torch.complex128)
+    right = torch.tensor([1.0 - 1.0j], dtype=torch.complex128)
+    product = torch_ops.dot2(left, right)
+    assert product.dtype == torch.complex128
+    assert complex(product) == 2.0 + 0.0j
+
+
+def check_func() -> None:
+    cancel = _f64([1.0e16, 1.0, -1.0e16, 2.0])
+    batched = cancel.unsqueeze(0).repeat(2, 1)
+    mapped = torch.vmap(torch_ops.repro_sum)(batched)
+    assert torch.equal(mapped, torch.tensor([3.0, 3.0], dtype=torch.float64))
+    x = _f64([-1.0, 0.25, 1.5])
+    tangent = torch.ones_like(x)
+
+    def raw(value: torch.Tensor) -> torch.Tensor:
+        return torch.ops.rgsafemath.erfcx(value)
+
+    _primal, derivative = torch.func.jvp(raw, (x,), (tangent,))
+    expect = torch_ops.erfcx_deriv(x, torch_ops.erfcx(x))
+    _bits(derivative, expect)
+
+
+def check_aoti() -> None:
+    cases = {
+        "sum2": (lambda x: torch_ops.sum2(x), (_f64([1.0e16, 1.0, -1.0e16, 2.0]),)),
+        "repro_sum": (lambda x: torch_ops.repro_sum(x), (_f64([1.0e16, 1.0, -1.0e16, 2.0]),)),
+        "dot2": (
+            lambda x, y: torch_ops.dot2(x, y),
+            (_f64([1.0e16, 1.0, -1.0e16]), _f64([1.0, 1.0, 1.0])),
+        ),
+        "repro_dot": (
+            lambda x, y: torch_ops.repro_dot(x, y),
+            (_f64([1.0e16, 1.0, -1.0e16]), _f64([1.0, 1.0, 1.0])),
+        ),
+        "erfcx": (lambda x: torch_ops.erfcx(x), (_f64([-1.0, 0.0, 12.5]),)),
+        "erfcx_deriv": (
+            lambda x, y: torch_ops.erfcx_deriv(x, y),
+            (_f64([-1.0, 0.0, 12.5]), torch_ops.erfcx(_f64([-1.0, 0.0, 12.5]))),
+        ),
+        "lambert_w0": (lambda z: torch_ops.lambert_w0(z), (_f64([0.0, 0.5, 1.0]),)),
+        "log_sum_exp": (lambda x: torch_ops.log_sum_exp(x), (_f64([1.0, 2.0, 3.0]),)),
+        "ozaki2_matmul": (
+            lambda a, b: torch_ops.ozaki2_matmul(a, b),
+            (
+                torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float64),
+                torch.tensor([[5.0, 6.0], [7.0, 8.0]], dtype=torch.float64),
+            ),
+        ),
+        "gemm_exact_residual": (
+            lambda a, b, c: torch_ops.gemm_exact_residual(a, b, c),
+            (
+                torch.tensor([[1.0e16, 1.0]], dtype=torch.float64),
+                torch.tensor([[1.0], [1.0]], dtype=torch.float64),
+                torch.tensor([[1.0e16]], dtype=torch.float64),
+            ),
+        ),
+    }
+    class _Call(torch.nn.Module):
+        def __init__(self, fn) -> None:
+            super().__init__()
+            self._fn = fn
+
+        def forward(self, *args: torch.Tensor) -> torch.Tensor:
+            return self._fn(*args)
+
+    for name, (fn, args) in cases.items():
+        module = _Call(fn)
+        exported = torch.export.export(module, args, strict=False)
+        decomposed = exported.run_decompositions()
+        graph = str(decomposed.graph)
+        assert f"rgsafemath::{name}" in graph or f"rgsafemath.{name}" in graph
+        package = f"/tmp/rgs-stable-{name}.pt2"
+        torch._inductor.aoti_compile_and_package(
+            decomposed,
+            package_path=package,
+            inductor_configs={"max_autotune": False},
+        )
+        runner = torch._inductor.aoti_load_package(package)
+        got = runner(*args)
+        if isinstance(got, (tuple, list)):
+            got = got[0]
+        _bits(got, fn(*args))
+
+
+def main() -> None:
+    check_eager()
+    check_func()
+    check_aoti()
+    print("stable-abi worker ok")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        sys.stderr.write("stable-abi worker failed\n")
+        raise

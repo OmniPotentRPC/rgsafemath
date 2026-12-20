@@ -133,6 +133,7 @@ jobs:
           uv pip install maturin numpy pytest
           uv pip install 'torch==2.16.0' --index-url https://download.pytorch.org/whl/cpu
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+          .venv/bin/python scripts/build_stable_torch.py
           .venv/bin/pytest -v tests/python/
 
   docs-snapper:

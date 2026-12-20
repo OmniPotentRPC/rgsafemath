@@ -11,8 +11,15 @@ Casting that result back to the source dtype can overflow: ``1000`` times
 Each half uses the real kernel, and the product does not conjugate.
 Complex ``erfcx``, Lambert W, ``log_sum_exp``, and the GEMMs raise
 ``TypeError``.
-CUDA kernels are ``float64`` only.
-That check runs before the CUDA library lookup and does not copy to the host.
+``sum2``, ``repro_sum``, ``dot2``, ``repro_dot``, ``erfcx``, and
+``erfcx_deriv`` have CUDA kernels and require ``float64``.
+That check raises ``TypeError`` before the CUDA library lookup.
+``lambert_w0``, ``log_sum_exp``, ``ozaki2_matmul``, and
+``gemm_exact_residual`` have no CUDA kernel.
+Any CUDA tensor on those four raises ``DeviceContractError`` before the
+dtype check.
+Neither path copies to the host.
+Integers, bools, float8, and mixed dtypes raise ``TypeError``.
 
 ``erfcx_deriv(x, erfcx(x))`` in ``float16`` is not one rounding of the
 ``float64`` derivative.
@@ -20,8 +27,8 @@ Below 10 the formula is ``2*x*erfcx(x) - 2/sqrt(pi)``, and those terms
 cancel.
 The single kernel, given the ``y`` it actually received, stays within one
 unit in the last place of that ``y``'s dtype.
-The composed ``float16`` call is several units out because ``erfcx(x)`` was
-already rounded.
+The composed ``float16`` call can be many units in the last place out
+because ``erfcx(x)`` was already rounded.
 """
 
 from __future__ import annotations
@@ -48,6 +55,16 @@ _WIDE_OUTPUT_OPS = frozenset(
     }
 )
 _ELEMENTWISE_OPS = frozenset({"erfcx", "erfcx_deriv", "lambert_w0"})
+_CUDA_KERNEL_OPS = frozenset(
+    {
+        "sum2",
+        "repro_sum",
+        "dot2",
+        "repro_dot",
+        "erfcx",
+        "erfcx_deriv",
+    }
+)
 _SPARSE_SUM_OPS = frozenset({"sum2", "repro_sum"})
 _ZERO_SHORT_CIRCUIT_OPS = frozenset({"sum2", "repro_sum", "log_sum_exp"})
 _SPARSE_LAYOUTS = frozenset(
@@ -88,7 +105,7 @@ for _name in (
         "compute": "float64",
         "output": "float64" if _wide else "input_dtype",
         "complex": _complex,
-        "cuda": "float64_only",
+        "cuda": "float64_only" if _name in _CUDA_KERNEL_OPS else "cpu_only",
     }
 
 
@@ -202,7 +219,9 @@ def check_tensors(
     """Validate kind, device, and dtype. Return ``cpu``, ``cuda``, or ``meta``.
 
     Does not read tensor values.
-    A non-float64 CUDA tensor raises ``TypeError`` before the library lookup.
+    A non-float64 CUDA tensor on a CUDA kernel raises ``TypeError`` before
+    the library lookup.
+    A CUDA tensor on a CPU-only op raises ``DeviceContractError`` first.
     """
     if not tensors:
         raise ValueError(f"rgsafemath::{op_name} received no tensors")

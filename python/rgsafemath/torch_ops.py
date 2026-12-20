@@ -327,7 +327,9 @@ def _route(
 ) -> str:
     """Kind, device, and dtype checks shared by eager ops and fake kernels.
 
-    A non-float64 CUDA tensor raises ``TypeError`` before ``_get_cuda_lib``.
+    A non-float64 CUDA tensor on a CUDA kernel raises ``TypeError`` before
+    ``_get_cuda_lib``.
+    A CPU-only op raises ``DeviceContractError`` and does not call it.
     """
     route = check_tensors(tensors, op_name, cuda_ok=cuda_ok)
     if route == "cuda" and not (_STABLE_LOADED and _STABLE_HAS_CUDA):

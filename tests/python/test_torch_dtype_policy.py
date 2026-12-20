@@ -6,7 +6,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 from rgsafemath import torch_ops
-from rgsafemath.torch_contract import DTYPE_POLICY
+from rgsafemath.torch_contract import DTYPE_POLICY, DeviceContractError
 
 
 def test_policy_table_matches_the_split() -> None:
@@ -19,16 +19,24 @@ def test_policy_table_matches_the_split() -> None:
         "ozaki2_matmul",
         "gemm_exact_residual",
     }
+    cuda_kernels = {"sum2", "repro_sum", "dot2", "repro_dot", "erfcx", "erfcx_deriv"}
     for name, policy in DTYPE_POLICY.items():
         assert policy["compute"] == "float64"
-        assert policy["cuda"] == "float64_only"
+        assert policy["cuda"] == ("float64_only" if name in cuda_kernels else "cpu_only")
         if name in wide:
             assert policy["output"] == "float64"
         else:
             assert policy["output"] == "input_dtype"
     for name in ("sum2", "repro_sum", "dot2", "repro_dot"):
         assert DTYPE_POLICY[name]["complex"] == "bilinear_complex128"
-    for name in ("erfcx", "erfcx_deriv", "lambert_w0", "log_sum_exp", "ozaki2_matmul"):
+    for name in (
+        "erfcx",
+        "erfcx_deriv",
+        "lambert_w0",
+        "log_sum_exp",
+        "ozaki2_matmul",
+        "gemm_exact_residual",
+    ):
         assert DTYPE_POLICY[name]["complex"] == "rejected"
 
 
@@ -145,11 +153,73 @@ def test_complex_specials_and_gemms_are_rejected() -> None:
         torch_ops.gemm_exact_residual(eye, eye, eye)
 
 
+def test_log_sum_exp_returns_float64() -> None:
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        values = torch.zeros(3, dtype=dtype)
+        got = torch_ops.log_sum_exp(values)
+        expect = torch_ops.log_sum_exp(values.to(dtype=torch.float64))
+        assert got.dtype == torch.float64
+        assert got.item() == expect.item()
+
+
+def test_f16_composed_erfcx_deriv_cancels_where_the_terms_are_close() -> None:
+    """The large cancellation is near 8, not only at the negative regression point."""
+    x = torch.tensor([8.734375], dtype=torch.float16)
+    y = torch_ops.erfcx(x)
+    composed = torch_ops.erfcx_deriv(x, y)
+    given = torch_ops.erfcx_deriv(x.to(dtype=torch.float64), y.to(dtype=torch.float64))
+    assert torch.equal(composed, given.to(dtype=torch.float16))
+    true = torch_ops.erfcx_deriv(
+        x.to(dtype=torch.float64), torch_ops.erfcx(x.to(dtype=torch.float64))
+    )
+    assert not torch.equal(composed, true.to(dtype=torch.float16))
+
+
 def test_mixed_dtypes_are_rejected() -> None:
     a = torch.ones(2, 2, dtype=torch.float32)
     b = torch.ones(2, 2, dtype=torch.float64)
     with pytest.raises(TypeError, match="matching dtypes"):
         torch_ops.ozaki2_matmul(a, b)
+    left = torch.ones(4, dtype=torch.float32)
+    right = torch.ones(4, dtype=torch.float64)
+    with pytest.raises(TypeError, match="matching dtypes"):
+        torch_ops.dot2(left, right)
+    low = torch.ones(4, dtype=torch.float16)
+    wide_bf = torch.ones(4, dtype=torch.bfloat16)
+    with pytest.raises(TypeError, match="matching dtypes"):
+        torch_ops.repro_dot(low, wide_bf)
+    c64 = torch.ones(4, dtype=torch.complex64)
+    c128 = torch.ones(4, dtype=torch.complex128)
+    with pytest.raises(TypeError, match="matching dtypes"):
+        torch_ops.dot2(c64, c128)
+    with pytest.raises(TypeError, match="matching dtypes"):
+        torch_ops.erfcx_deriv(low, left)
+    square = torch.ones(2, 2, dtype=torch.float16)
+    other = torch.ones(2, 2, dtype=torch.float32)
+    with pytest.raises(TypeError, match="matching dtypes"):
+        torch_ops.ozaki2_matmul(square, other)
+    with pytest.raises(TypeError, match="matching dtypes"):
+        torch_ops.gemm_exact_residual(square, square, other)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.int8,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+        torch.bool,
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+        torch.float8_e8m0fnu,
+    ],
+)
+def test_integer_bool_and_float8_are_rejected(dtype: torch.dtype) -> None:
+    values = torch.zeros(4, dtype=dtype)
+    for op in (torch_ops.sum2, torch_ops.erfcx, torch_ops.lambert_w0):
+        with pytest.raises(TypeError, match="does not accept"):
+            op(values)
 
 
 def test_cuda_rejects_non_float64_before_the_library_lookup() -> None:
@@ -163,3 +233,57 @@ def test_cuda_rejects_non_float64_before_the_library_lookup() -> None:
         values = torch.empty(4, dtype=torch.float32, device="cuda")
     with pytest.raises(TypeError, match="CUDA kernel requires float64"):
         torch_ops.sum2(values)
+
+
+def _call_on_cuda(name: str, dtype: torch.dtype) -> None:
+    op = getattr(torch_ops, name)
+    if name in {"sum2", "repro_sum", "erfcx", "lambert_w0", "log_sum_exp"}:
+        op(torch.empty(4, dtype=dtype, device="cuda"))
+        return
+    if name in {"dot2", "repro_dot", "erfcx_deriv"}:
+        op(
+            torch.empty(4, dtype=dtype, device="cuda"),
+            torch.empty(4, dtype=dtype, device="cuda"),
+        )
+        return
+    square = torch.empty(2, 2, dtype=dtype, device="cuda")
+    if name == "ozaki2_matmul":
+        op(square, square)
+        return
+    op(square, square, square)
+
+
+def test_cuda_error_split_does_not_look_up_the_library(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not hasattr(torch, "cuda"):
+        pytest.skip("torch.cuda is absent")
+    try:
+        from torch._subclasses.fake_tensor import FakeTensorMode
+    except ImportError:
+        pytest.skip("FakeTensor is absent")
+    calls: list[str] = []
+
+    def boom(op_name: str, device: torch.device) -> None:
+        calls.append(op_name)
+        raise RuntimeError("LIBRARY LOOKUP")
+
+    monkeypatch.setattr(torch_ops, "_get_cuda_lib", boom)
+    kernels = ("sum2", "repro_sum", "dot2", "repro_dot", "erfcx", "erfcx_deriv")
+    cpu_only = ("lambert_w0", "log_sum_exp", "ozaki2_matmul", "gemm_exact_residual")
+    rejected = (torch.float32, torch.float16, torch.int64, torch.bool)
+    with FakeTensorMode():
+        for name in kernels:
+            calls.clear()
+            with pytest.raises(RuntimeError, match="LIBRARY LOOKUP"):
+                _call_on_cuda(name, torch.float64)
+            assert calls == [name]
+            for dtype in rejected:
+                calls.clear()
+                with pytest.raises(TypeError, match="CUDA kernel requires float64"):
+                    _call_on_cuda(name, dtype)
+                assert calls == []
+        for name in cpu_only:
+            for dtype in (torch.float64, *rejected):
+                calls.clear()
+                with pytest.raises(DeviceContractError, match="CPU tensors only"):
+                    _call_on_cuda(name, dtype)
+                assert calls == []

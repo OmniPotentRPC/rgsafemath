@@ -257,8 +257,8 @@ def test_opaque_subclass_has_a_clear_error() -> None:
 
         @classmethod
         def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
-            # PyTorch 2.16 names this _DisableTorchDispatch. The name without
-            # the underscore is absent, so getattr would skip the assertion.
+            # PyTorch 2.16 exposes torch._C._DisableTorchDispatch.
+            # getattr on the public spelling returns None and skips the assertion.
             disabler = getattr(torch._C, "_DisableTorchDispatch", None)
             if disabler is None:
                 return NotImplemented

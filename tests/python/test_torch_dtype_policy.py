@@ -53,7 +53,7 @@ def test_low_precision_cancellation_returns_float64(dtype: torch.dtype, big: flo
     dotted = torch_ops.repro_dot(values, partner)
     assert dotted.dtype == torch.float64
     assert dotted.item() == 1.0
-    # dot2 and log_sum_exp are the same wide policy. The table above does not run them.
+    # dot2 and log_sum_exp follow the same wide policy.
     wide_dot = torch_ops.dot2(values, partner)
     assert wide_dot.dtype == torch.float64
     assert wide_dot.item() == 1.0
@@ -163,7 +163,7 @@ def test_log_sum_exp_returns_float64() -> None:
 
 
 def test_f16_composed_erfcx_deriv_cancels_where_the_terms_are_close() -> None:
-    """The large cancellation is near 8, not only at the negative regression point."""
+    """The large cancellation is near 8, away from the negative regression point."""
     x = torch.tensor([8.734375], dtype=torch.float16)
     y = torch_ops.erfcx(x)
     composed = torch_ops.erfcx_deriv(x, y)

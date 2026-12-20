@@ -141,6 +141,25 @@ def test_complex_sum_and_dot_are_bilinear_complex128() -> None:
     assert torch.equal(right.grad, left.detach().conj())
 
 
+def test_complex_dot_keeps_a_cancelled_unit() -> None:
+    """``[1e16+1e16i, 1]`` dot ``[1+i, 1]`` has real part 1."""
+    x = torch.tensor([1.0e16 + 1.0e16j, 1.0 + 0.0j], dtype=torch.complex128)
+    y = torch.tensor([1.0 + 1.0j, 1.0 + 0.0j], dtype=torch.complex128)
+    for op in (torch_ops.dot2, torch_ops.repro_dot):
+        got = op(x, y)
+        assert got.dtype == torch.complex128
+        assert got.real.item() == 1.0
+        assert got.imag.item() == 2.0e16
+    skipped = torch.tensor(
+        [1.0e16 + 1.0e16j, 0.0j, 1.0 + 0.0j], dtype=torch.complex128
+    )[::2]
+    assert torch_ops.repro_dot(skipped, y).real.item() == 1.0
+    scalar = torch_ops.dot2(torch.tensor(1.0 + 1.0j), torch.tensor(1.0 - 1.0j))
+    assert scalar.item() == 2.0 + 0.0j
+    empty = torch.empty(0, dtype=torch.complex128)
+    assert torch_ops.repro_dot(empty, empty).item() == 0.0j
+
+
 def test_complex_specials_and_gemms_are_rejected() -> None:
     z = torch.tensor([0.2, 0.4], dtype=torch.complex64)
     for op in (torch_ops.erfcx, torch_ops.lambert_w0, torch_ops.log_sum_exp):

@@ -119,6 +119,34 @@ def check_func() -> None:
     expect = torch_ops.erfcx_deriv(x, torch_ops.erfcx(x))
     _bits(derivative, expect)
 
+    positive = _f64([0.25, 0.5, 1.5])
+    for name in ("sum2", "repro_sum", "erfcx", "lambert_w0", "log_sum_exp"):
+        public = getattr(torch_ops, name)
+        native = getattr(torch.ops.rgsafemath, name)
+        for dtype in (torch.float64, torch.float32):
+            point = positive.to(dtype=dtype)
+            _primal, got = torch.func.jvp(public, (point,), (torch.ones_like(point),))
+            _primal, ref = torch.func.jvp(
+                native, (point.to(torch.float64),), (torch.ones_like(point, dtype=torch.float64),)
+            )
+            assert got.abs().sum().item() > 0.0, (name, dtype)
+            assert torch.allclose(got.to(torch.float64), ref, rtol=1.0e-6, atol=0.0), name
+            leaf = point.clone().requires_grad_(True)
+            out = public(leaf)
+            (out.sum() if out.ndim else out).backward()
+            assert leaf.grad is not None and leaf.grad.abs().sum().item() > 0.0, (name, dtype)
+
+    left = torch.tensor([1.0 + 2.0j, 3.0 - 1.0j], dtype=torch.complex128)
+    right = torch.tensor([2.0 - 1.0j, 0.5 + 3.0j], dtype=torch.complex128)
+    step = torch.tensor([0.5 + 1.0j, -1.0 + 0.25j], dtype=torch.complex128)
+    _primal, got = torch.func.jvp(torch_ops.dot2, (left, right), (step, torch.zeros_like(step)))
+    assert complex(got) == complex((step * right).sum())
+    _primal, got = torch.func.jvp(torch_ops.repro_sum, (left,), (step,))
+    assert complex(got) == complex(step.sum())
+    live = left.clone().requires_grad_(True)
+    torch_ops.dot2(live, right).backward(torch.tensor(1.0 + 0.0j, dtype=torch.complex128))
+    assert torch.equal(live.grad, right.conj())
+
 
 def check_aoti() -> None:
     cases = {
@@ -180,11 +208,59 @@ def check_aoti() -> None:
         if isinstance(got, (tuple, list)):
             got = got[0]
         _bits(got, fn(*args))
+        for backend in ("aot_eager", "inductor"):
+            torch._dynamo.reset()
+            compiled = torch.compile(module, fullgraph=True, backend=backend)(*args)
+            if isinstance(compiled, (tuple, list)):
+                compiled = compiled[0]
+            _bits(compiled, fn(*args))
+    zeros = torch._efficientzerotensor(4, dtype=torch.float64)
+    conj = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float64).conj()
+    torch._dynamo.reset()
+    compiled_zeros = torch.compile(_Call(torch_ops.sum2), fullgraph=True, backend="aot_eager")(zeros)
+    assert float(compiled_zeros) == 0.0
+    torch._dynamo.reset()
+    compiled_conj = torch.compile(_Call(torch_ops.sum2), fullgraph=True, backend="aot_eager")(conj)
+    _bits(compiled_conj, torch_ops.sum2(conj))
+
+
+def check_grad() -> None:
+    x = torch.tensor([1.0e16, 1.0, -1.0e16, 2.0], dtype=torch.float64, requires_grad=True)
+    summed = torch_ops.sum2(x)
+    assert summed.grad_fn is not None
+    summed.backward()
+    assert x.grad is not None
+    assert torch.equal(x.grad, torch.ones_like(x))
+    point = torch.tensor([-1.0, 0.25, 1.5], dtype=torch.float64, requires_grad=True)
+    value = torch_ops.erfcx(point)
+    assert value.grad_fn is not None
+    grad = torch.autograd.grad(value.sum(), point)[0]
+    _bits(grad, torch_ops.erfcx_deriv(point.detach(), value.detach()))
+    left = torch.tensor([1.0 + 1.0j], dtype=torch.complex128, requires_grad=True)
+    right = torch.tensor([1.0 - 1.0j], dtype=torch.complex128)
+    product = torch_ops.dot2(left, right)
+    assert product.grad_fn is not None
+    grad_left = torch.autograd.grad(product, left, torch.ones_like(product))[0]
+    assert complex(grad_left) == complex(right.conj())
+    zeros = torch._efficientzerotensor(4, dtype=torch.float64, requires_grad=True)
+    zero_sum = torch_ops.sum2(zeros)
+    assert zero_sum.grad_fn is not None
+    assert torch.equal(zero_sum.detach(), torch.zeros((), dtype=torch.float64))
+    zero_sum.backward()
+    assert zeros.grad is not None
+    assert torch.equal(zeros.grad, torch.ones_like(zeros))
+    zero_lse_in = torch._efficientzerotensor(4, dtype=torch.float64, requires_grad=True)
+    zero_lse = torch_ops.log_sum_exp(zero_lse_in)
+    assert zero_lse.grad_fn is not None
+    _bits(zero_lse, torch_ops.log_sum_exp(torch.zeros(4, dtype=torch.float64)))
+    lse_grad = torch.autograd.grad(zero_lse, zero_lse_in)[0]
+    assert torch.equal(lse_grad, torch.full((4,), 0.25, dtype=torch.float64))
 
 
 def main() -> None:
     check_eager()
     check_func()
+    check_grad()
     check_aoti()
     print("stable-abi worker ok")
 

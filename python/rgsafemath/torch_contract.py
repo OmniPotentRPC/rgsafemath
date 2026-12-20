@@ -8,7 +8,9 @@ Casting that result back to the source dtype can overflow: ``1000`` times
 ``erfcx``, ``erfcx_deriv``, and ``lambert_w0`` upcast, evaluate in
 ``float64``, and round once to the input dtype.
 ``complex64`` and ``complex128`` are bilinear sums and dots only.
-Each half uses the real kernel, and the product does not conjugate.
+Sums run the real kernel on each half.
+A dot puts every bilinear product in one real reduction.
+The product does not conjugate an operand.
 Complex ``erfcx``, Lambert W, ``log_sum_exp``, and the GEMMs raise
 ``TypeError``.
 ``sum2``, ``repro_sum``, ``dot2``, ``repro_dot``, ``erfcx``, and
@@ -267,16 +269,23 @@ def _structural_zero(tensor: torch.Tensor) -> bool:
     return bool(torch._is_zerotensor(tensor))
 
 
-def resolve_views(tensor: torch.Tensor) -> torch.Tensor:
-    """Materialize conj and neg bits, then return a contiguous detached tensor."""
+def resolve_views(tensor: torch.Tensor, *, detach: bool = True) -> torch.Tensor:
+    """Materialize conj and neg bits, then return a contiguous tensor.
+
+    Detach is the default. The stable-library kernels keep the autograd
+    edge so the C++ backward still runs.
+    """
     if torch.is_conj(tensor):
         tensor = torch.resolve_conj(tensor)
     if torch.is_neg(tensor):
         tensor = torch.resolve_neg(tensor)
-    return tensor.detach().contiguous()
+    tensor = tensor.contiguous()
+    if detach:
+        return tensor.detach()
+    return tensor
 
 
-def sparse_coefficients(tensor: torch.Tensor) -> torch.Tensor:
+def sparse_coefficients(tensor: torch.Tensor, *, detach: bool = True) -> torch.Tensor:
     """Stored sparse coefficients, including uncoalesced COO duplicates.
 
     ``coalesce`` first adds duplicates with PyTorch's sum, which rounds.
@@ -290,7 +299,7 @@ def sparse_coefficients(tensor: torch.Tensor) -> torch.Tensor:
         values = tensor._values()
     else:
         values = tensor.values()
-    return resolve_views(values).reshape(-1)
+    return resolve_views(values, detach=detach).reshape(-1)
 
 
 def _unwrap_functional(tensor: torch.Tensor) -> torch.Tensor:
@@ -308,12 +317,15 @@ def prepare_compute(
     op_name: str,
     *,
     zero_short_circuit: bool,
+    detach: bool = True,
 ) -> tuple[torch.Tensor, bool]:
     """Return ``(storage, structural_zero)`` for an eager kernel.
 
     A reduction of a ``ZeroTensor`` does not read the null pointer.
     Dots and elementwise ops receive a dense zero instead, because
     ``0 * NaN`` is ``NaN`` and ``erfcx(0)`` is ``1``.
+    ``detach=False`` keeps the autograd edge for a caller that is not
+    itself inside a custom op, such as the stable-library public functions.
     """
     tensor = _unwrap_functional(tensor)
     if _structural_zero(tensor):
@@ -322,8 +334,8 @@ def prepare_compute(
         dense = torch.zeros(tensor.shape, dtype=tensor.dtype, device=tensor.device)
         return dense, False
     if type(tensor) is torch.Tensor and tensor.layout != torch.strided:
-        return sparse_coefficients(tensor), False
-    return resolve_views(tensor), False
+        return sparse_coefficients(tensor, detach=detach), False
+    return resolve_views(tensor, detach=detach), False
 
 
 _HOOKS_INSTALLED = False

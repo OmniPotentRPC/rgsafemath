@@ -385,13 +385,13 @@ def _complex_sum(storage: torch.Tensor, kernel) -> torch.Tensor:
 
 
 def _complex_dot(x: torch.Tensor, y: torch.Tensor, kernel) -> torch.Tensor:
-    """Bilinear product. Conjugation is applied by resolving views first."""
-    xr = x.real.contiguous()
-    xi = x.imag.contiguous()
-    yr = y.real.contiguous()
-    yi = y.imag.contiguous()
-    real = kernel(xr, yr) - kernel(xi, yi)
-    imag = kernel(xr, yi) + kernel(xi, yr)
+    """Bilinear ``x*y`` in one reduction. Separate halves drop a cancelled unit."""
+    xr = x.real.contiguous().reshape(-1)
+    xi = x.imag.contiguous().reshape(-1)
+    yr = y.real.contiguous().reshape(-1)
+    yi = y.imag.contiguous().reshape(-1)
+    real = kernel(torch.cat((xr, xi)), torch.cat((yr, -yi)))
+    imag = kernel(torch.cat((xr, xi)), torch.cat((yi, yr)))
     return _complex_scalar(real, imag, x.device)
 
 
@@ -406,14 +406,21 @@ def _stable_real_args(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return tuple(_promote_real(tensor).contiguous() for tensor in tensors)
 
 
+def _prepare(tensor: torch.Tensor, op_name: str, *, zero_short_circuit: bool):
+    """Storage for a kernel. The stable path keeps the autograd edge."""
+    return prepare_compute(
+        tensor,
+        op_name,
+        zero_short_circuit=zero_short_circuit,
+        detach=not _STABLE_LOADED,
+    )
+
+
 def _stable_reduction(name: str, storage: torch.Tensor) -> torch.Tensor:
     if storage.dtype.is_complex:
-
-        def kernel(part: torch.Tensor) -> float:
-            promoted = part if part.dtype == torch.float64 else part.to(dtype=torch.float64)
-            return float(_stable_op(name)(promoted.contiguous()))
-
-        return _complex_sum(storage, kernel)
+        real = _stable_op(name)(_promote_real(storage.real).contiguous())
+        imag = _stable_op(name)(_promote_real(storage.imag).contiguous())
+        return torch.complex(real, imag)
     if storage.dtype == torch.bfloat16 and name in {"sum2", "repro_sum"}:
         return _stable_op(name)(storage.contiguous())
     return _stable_op(name)(_promote_real(storage).contiguous())
@@ -421,11 +428,14 @@ def _stable_reduction(name: str, storage: torch.Tensor) -> torch.Tensor:
 
 def _stable_dot(name: str, left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     if left.dtype.is_complex:
-
-        def kernel(a: torch.Tensor, b: torch.Tensor) -> float:
-            return float(_stable_op(name)(*_stable_real_args(a, b)))
-
-        return _complex_dot(left, right, kernel)
+        op = _stable_op(name)
+        xr = left.real.contiguous().reshape(-1)
+        xi = left.imag.contiguous().reshape(-1)
+        yr = right.real.contiguous().reshape(-1)
+        yi = right.imag.contiguous().reshape(-1)
+        real = op(*_stable_real_args(torch.cat((xr, xi)), torch.cat((yr, -yi))))
+        imag = op(*_stable_real_args(torch.cat((xr, xi)), torch.cat((yi, yr))))
+        return torch.complex(real, imag)
     return _stable_op(name)(*_stable_real_args(left, right))
 
 
@@ -455,10 +465,20 @@ def _cpu_binary(
 
 def _cast_special(out: np.ndarray, source: torch.Tensor) -> torch.Tensor:
     """Keep a float64 elementwise result; round every other real dtype once."""
-    tensor = torch.from_numpy(np.ascontiguousarray(out, dtype=np.float64))
+    # ascontiguousarray promotes a 0-d array to shape (1,).
+    tensor = torch.from_numpy(np.ascontiguousarray(out, dtype=np.float64)).reshape(source.shape)
     if source.dtype == torch.float64:
         return tensor.to(device=source.device)
     return tensor.to(dtype=source.dtype)
+
+
+def _stable_dense_zero(tensor: torch.Tensor) -> torch.Tensor:
+    """Dense zeros that still backpropagate into a ZeroTensor.
+
+    The C++ kernel must not read the null storage.
+    Adding a real zero tensor keeps the autograd edge and a valid pointer.
+    """
+    return torch.zeros(tensor.shape, dtype=tensor.dtype, device=tensor.device) + tensor
 
 
 def _lse_of_zeros(numel: int) -> float:
@@ -548,9 +568,11 @@ def _erfcx_deriv_np(x_arr: np.ndarray, y_arr: np.ndarray) -> np.ndarray:
 @_define_op("rgsafemath::sum2")
 def sum2_op(x: torch.Tensor) -> torch.Tensor:
     route = _route((x,), "sum2", cuda_ok=True)
-    storage, structural_zero = prepare_compute(x, "sum2", zero_short_circuit=True)
+    storage, structural_zero = _prepare(x, "sum2", zero_short_circuit=True)
     if structural_zero:
-        return torch.zeros((), dtype=reduction_dtype(x.dtype), device=x.device)
+        if not (_STABLE_LOADED and x.requires_grad and x.device.type == "cpu"):
+            return torch.zeros((), dtype=reduction_dtype(x.dtype), device=x.device)
+        storage = _stable_dense_zero(x)
     if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
         return _stable_op("sum2")(storage)
     if route == "cuda":
@@ -598,9 +620,11 @@ _register_autograd(sum2_op, "rgsafemath::sum2", _sum2_backward, _sum2_setup_cont
 @_define_op("rgsafemath::repro_sum")
 def repro_sum_op(x: torch.Tensor) -> torch.Tensor:
     route = _route((x,), "repro_sum", cuda_ok=True)
-    storage, structural_zero = prepare_compute(x, "repro_sum", zero_short_circuit=True)
+    storage, structural_zero = _prepare(x, "repro_sum", zero_short_circuit=True)
     if structural_zero:
-        return torch.zeros((), dtype=reduction_dtype(x.dtype), device=x.device)
+        if not (_STABLE_LOADED and x.requires_grad and x.device.type == "cpu"):
+            return torch.zeros((), dtype=reduction_dtype(x.dtype), device=x.device)
+        storage = _stable_dense_zero(x)
     if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
         return _stable_op("repro_sum")(storage)
     if route == "cuda":
@@ -647,8 +671,8 @@ _register_autograd(repro_sum_op, "rgsafemath::repro_sum", _sum2_backward, _sum2_
 def dot2_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     route = _route((x, y), "dot2", cuda_ok=True)
     _require_same_shape(x, y, "dot2")
-    left, _ = prepare_compute(x, "dot2", zero_short_circuit=False)
-    right, _ = prepare_compute(y, "dot2", zero_short_circuit=False)
+    left, _ = _prepare(x, "dot2", zero_short_circuit=False)
+    right, _ = _prepare(y, "dot2", zero_short_circuit=False)
     if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
         return _stable_op("dot2")(left, right)
     if route == "cuda":
@@ -697,8 +721,8 @@ _register_autograd(dot2_op, "rgsafemath::dot2", _dot2_backward, _dot2_setup)
 def repro_dot_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     route = _route((x, y), "repro_dot", cuda_ok=True)
     _require_same_shape(x, y, "repro_dot")
-    left, _ = prepare_compute(x, "repro_dot", zero_short_circuit=False)
-    right, _ = prepare_compute(y, "repro_dot", zero_short_circuit=False)
+    left, _ = _prepare(x, "repro_dot", zero_short_circuit=False)
+    right, _ = _prepare(y, "repro_dot", zero_short_circuit=False)
     if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
         return _stable_op("repro_dot")(left, right)
     if route == "cuda":
@@ -743,7 +767,7 @@ _register_autograd(repro_dot_op, "rgsafemath::repro_dot", _dot2_backward, _dot2_
 @_define_op("rgsafemath::erfcx")
 def erfcx_op(x: torch.Tensor) -> torch.Tensor:
     route = _route((x,), "erfcx", cuda_ok=True)
-    storage, _ = prepare_compute(x, "erfcx", zero_short_circuit=False)
+    storage, _ = _prepare(x, "erfcx", zero_short_circuit=False)
     if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
         return _stable_op("erfcx")(storage)
     if route == "cuda":
@@ -783,8 +807,8 @@ def _erfcx_setup(ctx, inputs, output):
 def erfcx_deriv_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     route = _route((x, y), "erfcx_deriv", cuda_ok=True)
     _require_same_shape(x, y, "erfcx_deriv")
-    xs, _ = prepare_compute(x, "erfcx_deriv", zero_short_circuit=False)
-    ys, _ = prepare_compute(y, "erfcx_deriv", zero_short_circuit=False)
+    xs, _ = _prepare(x, "erfcx_deriv", zero_short_circuit=False)
+    ys, _ = _prepare(y, "erfcx_deriv", zero_short_circuit=False)
     if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
         return _stable_op("erfcx_deriv")(xs, ys)
     if route == "cuda":
@@ -854,10 +878,6 @@ _register_autograd(
 
 def _erfcx_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     x, y = ctx.saved_tensors
-    # jacrev does not walk the saved output's grad_fn, so a second jacrev
-    # would hold y fixed and drop dy/dx. Recompute y while grad is on.
-    if torch.is_grad_enabled():
-        y = erfcx_op(x)
     return grad_output * erfcx_deriv_op(x, y).to(dtype=grad_output.dtype)
 
 
@@ -870,7 +890,7 @@ _register_autograd(erfcx_op, "rgsafemath::erfcx", _erfcx_backward, _erfcx_setup)
 @_define_op("rgsafemath::lambert_w0")
 def lambert_w0_op(z: torch.Tensor) -> torch.Tensor:
     _route((z,), "lambert_w0", cuda_ok=False)
-    storage, _ = prepare_compute(z, "lambert_w0", zero_short_circuit=False)
+    storage, _ = _prepare(z, "lambert_w0", zero_short_circuit=False)
     if _STABLE_LOADED:
         out_t = _stable_op("lambert_w0")(_promote_real(storage).contiguous())
         return _cast_stable(out_t, storage)
@@ -897,10 +917,6 @@ def _lambert_w0_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     z, w = ctx.saved_tensors
     if z.dtype == torch.float64:
         z64 = z.to(dtype=torch.float64)
-        # jacrev does not walk a saved output's grad_fn, so a second jacrev
-        # would hold w fixed. Recompute it while grad is enabled.
-        if torch.is_grad_enabled():
-            w = lambert_w0_op(z)
         w64 = w.to(dtype=torch.float64)
         grad = grad_output
     else:
@@ -928,9 +944,11 @@ _register_autograd(lambert_w0_op, "rgsafemath::lambert_w0", _lambert_w0_backward
 @_define_op("rgsafemath::log_sum_exp")
 def log_sum_exp_op(x: torch.Tensor) -> torch.Tensor:
     _route((x,), "log_sum_exp", cuda_ok=False)
-    storage, structural_zero = prepare_compute(x, "log_sum_exp", zero_short_circuit=True)
+    storage, structural_zero = _prepare(x, "log_sum_exp", zero_short_circuit=True)
     if structural_zero:
-        return _real_scalar(_lse_of_zeros(x.numel()), x.device)
+        if not (_STABLE_LOADED and x.requires_grad and x.device.type == "cpu"):
+            return _real_scalar(_lse_of_zeros(x.numel()), x.device)
+        storage = _stable_dense_zero(x)
     if _STABLE_LOADED:
         return _stable_op("log_sum_exp")(_promote_real(storage).contiguous())
     arr = _dlpack_array(_promote_real(storage)).reshape(-1)
@@ -952,10 +970,6 @@ def _lse_setup(ctx, inputs, output):
 def _lse_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     x, lse = ctx.saved_tensors
     source = _resolve_live(x) if torch.is_conj(x) or torch.is_neg(x) else x
-    # jacrev does not walk a saved output's grad_fn, so a second jacrev
-    # would hold the log-sum-exp fixed. Recompute it while grad is enabled.
-    if torch.is_grad_enabled():
-        lse = log_sum_exp_op(source)
     probs = torch.exp(source.to(dtype=torch.float64) - lse)
     return (grad_output.to(dtype=torch.float64) * probs).to(dtype=x.dtype)
 
@@ -970,8 +984,8 @@ _register_autograd(log_sum_exp_op, "rgsafemath::log_sum_exp", _lse_backward, _ls
 def ozaki2_matmul_op(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     _route((a, b), "ozaki2_matmul", cuda_ok=False)
     _require_matmul_2d(a, b, "ozaki2_matmul")
-    left, _ = prepare_compute(a, "ozaki2_matmul", zero_short_circuit=False)
-    right, _ = prepare_compute(b, "ozaki2_matmul", zero_short_circuit=False)
+    left, _ = _prepare(a, "ozaki2_matmul", zero_short_circuit=False)
+    right, _ = _prepare(b, "ozaki2_matmul", zero_short_circuit=False)
     if _STABLE_LOADED:
         return _stable_op("ozaki2_matmul")(*_stable_real_args(left, right))
     an = _dlpack_array(_promote_real(left))
@@ -1017,9 +1031,9 @@ def gemm_exact_residual_op(
 ) -> torch.Tensor:
     _route((a, b, c), "gemm_exact_residual", cuda_ok=False)
     _require_matmul_2d(a, b, "gemm_exact_residual", c)
-    aa, _ = prepare_compute(a, "gemm_exact_residual", zero_short_circuit=False)
-    bb, _ = prepare_compute(b, "gemm_exact_residual", zero_short_circuit=False)
-    cc, _ = prepare_compute(c, "gemm_exact_residual", zero_short_circuit=False)
+    aa, _ = _prepare(a, "gemm_exact_residual", zero_short_circuit=False)
+    bb, _ = _prepare(b, "gemm_exact_residual", zero_short_circuit=False)
+    cc, _ = _prepare(c, "gemm_exact_residual", zero_short_circuit=False)
     if _STABLE_LOADED:
         return _stable_op("gemm_exact_residual")(*_stable_real_args(aa, bb, cc))
     val = _sm.gemm_exact_residual(
@@ -1180,6 +1194,30 @@ def _gemm_exact_residual_vmap(info, in_dims, a, b, c):
     ]
     return torch.stack(slices, dim=0), 0
 
+
+def _opaque_to_dynamo(fn):
+    """Hide a stable-library kernel from Dynamo.
+
+    The C++ library owns the schema, so the kernel is an ordinary function.
+    Dynamo stops on ``torch.is_conj`` and ``torch._is_zerotensor`` because
+    those calls return bools. ``allow_in_graph`` keeps the function opaque
+    to Dynamo. AOTAutograd still traces it, and export still sees the C++ op.
+    """
+    if _STABLE_LOADED:
+        return torch.compiler.allow_in_graph(fn)
+    return fn
+
+
+sum2_op = _opaque_to_dynamo(sum2_op)
+repro_sum_op = _opaque_to_dynamo(repro_sum_op)
+dot2_op = _opaque_to_dynamo(dot2_op)
+repro_dot_op = _opaque_to_dynamo(repro_dot_op)
+erfcx_op = _opaque_to_dynamo(erfcx_op)
+erfcx_deriv_op = _opaque_to_dynamo(erfcx_deriv_op)
+lambert_w0_op = _opaque_to_dynamo(lambert_w0_op)
+log_sum_exp_op = _opaque_to_dynamo(log_sum_exp_op)
+ozaki2_matmul_op = _opaque_to_dynamo(ozaki2_matmul_op)
+gemm_exact_residual_op = _opaque_to_dynamo(gemm_exact_residual_op)
 
 _register_vmap(sum2_op, "rgsafemath::sum2", _make_unary_reduction_vmap(sum2_op))
 _register_vmap(repro_sum_op, "rgsafemath::repro_sum", _make_unary_reduction_vmap(repro_sum_op))

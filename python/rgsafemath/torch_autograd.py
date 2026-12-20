@@ -120,6 +120,22 @@ def _batch_length(tensors, batch_lists, level: int) -> int | None:
     return None
 
 
+def _widen_empty_dim(tensor, batches, level: int):
+    """Replace one empty batch axis with a single zero row.
+
+    ``torch.stack`` cannot build a size-0 leading axis from an empty list.
+    The zero row is discarded after it has supplied the output shape.
+    """
+    if not isinstance(tensor, torch.Tensor):
+        return tensor
+    for batch_level, bdim in batches:
+        if batch_level == level and isinstance(bdim, int) and bdim >= 0 and tensor.shape[bdim] == 0:
+            shape = list(tensor.shape)
+            shape[bdim] = 1
+            return tensor.new_zeros(shape)
+    return tensor
+
+
 def _directional_over_batches(one, primals, p_batches, tangents, t_batches):
     """Apply ``one`` per vmap row. Returns ``(output, tangent, levels)``.
 
@@ -136,6 +152,19 @@ def _directional_over_batches(one, primals, p_batches, tangents, t_batches):
     if length is None:
         output, directional = one(primals, tangents)
         return output, directional, []
+    if length == 0:
+        wide_primals = [
+            _widen_empty_dim(primal, batches, level)
+            for primal, batches in zip(primals, p_batches, strict=True)
+        ]
+        wide_tangents = [
+            _widen_empty_dim(tangent, batches, level)
+            for tangent, batches in zip(tangents, t_batches, strict=True)
+        ]
+        output, directional, levels = _directional_over_batches(
+            one, wide_primals, p_batches, wide_tangents, t_batches
+        )
+        return output.narrow(0, 0, 0), directional.narrow(0, 0, 0), levels
     outputs = []
     directionals = []
     inner_levels: list[int] = []
@@ -210,6 +239,12 @@ def _nested_jvp_active() -> bool:
     return _interpreter_keys().count(kind.Jvp) >= 2
 
 
+def _nested_grad_active() -> bool:
+    """True when this op runs inside two reverse transforms, as in ``jacrev(jacrev(op))``."""
+    kind = torch._C._functorch.TransformType
+    return _interpreter_keys().count(kind.Grad) >= 2
+
+
 def _suspend_functorch(fn):
     """Run fn outside functorch so autograd.grad is legal, then restore layers."""
     saved = []
@@ -222,14 +257,32 @@ def _suspend_functorch(fn):
             torch._C._functorch.push_dynamic_layer_stack(layer)
 
 
+def _with_view_bits(fn):
+    """Run fn with conjugate and negative view bits honored.
+
+    The functorch layer that reached this kernel leaves ``Conjugate`` and
+    ``Negative`` in the excluded dispatch keys. A registered backward's
+    ``grad * other.conj()`` would then ignore the conjugate.
+    """
+    exclude = torch._C._dispatch_tls_local_exclude_set()
+    for key in (torch._C.DispatchKey.Conjugate, torch._C.DispatchKey.Negative):
+        exclude = exclude.remove(key)
+    include = torch._C._dispatch_tls_local_include_set()
+    with torch._C._ForceDispatchKeyGuard(include, exclude):
+        return fn()
+
+
 def _exact_inner(vjp: torch.Tensor, tangent: torch.Tensor) -> torch.Tensor:
     """Exact contraction of a vector-Jacobian row with a tangent.
 
     ``(vjp * tangent).sum()`` uses torch's sum and drops a cancelled unit.
     ``repro_sum([1e16, 1, -1e16])`` must have directional derivative 1.
+    The complex ops are bilinear, so a unit cotangent pulls back to
+    ``conj(J)`` and the row is conjugated before the contraction.
     """
-    left = vjp.detach().reshape(-1).to(dtype=torch.float64)
-    right = tangent.detach().reshape(-1).to(dtype=torch.float64)
+    wide = torch.complex128 if vjp.is_complex() or tangent.is_complex() else torch.float64
+    left = vjp.detach().conj().reshape(-1).to(dtype=wide)
+    right = tangent.detach().reshape(-1).to(dtype=wide)
     return torch.ops.rgsafemath.repro_dot(left, right)
 
 
@@ -269,7 +322,7 @@ def _jvp_from_backward(backward, ctx, output: torch.Tensor, tangents: tuple) -> 
             (directional,) = torch.autograd.grad(acc, grad_out)
         return directional
 
-    return _suspend_functorch(run)
+    return _suspend_functorch(lambda: _with_view_bits(run))
 
 
 def _make_autograd_impl(op, info):
@@ -361,6 +414,13 @@ def _make_autograd_impl(op, info):
                 f"rgsafemath::{op._opname} refuses jvp(jvp(op)). "
                 "The tangent is detached from forward mode, so a second jvp "
                 "would be a silent zero."
+            )
+        if _nested_grad_active():
+            raise RuntimeError(
+                f"rgsafemath::{op._opname} refuses grad(grad(op)). "
+                "The output carries only the inner reverse level, so the outer "
+                "derivative would silently drop the chain through it. "
+                "Use torch.autograd.grad with create_graph=True instead."
             )
         primals = []
         tangents = []

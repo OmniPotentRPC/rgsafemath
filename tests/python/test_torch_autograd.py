@@ -54,6 +54,37 @@ def test_erfcx_deriv_kink_matches_the_right_hand_difference() -> None:
     assert torch.autograd.gradgradcheck(torch_ops.erfcx, (at_kink,))
 
 
+def test_scalar_specials_keep_rank_and_match_a_length_one_grad() -> None:
+    """A 0-dim input stays 0-dim, so scalar backward matches the length-1 row."""
+    scalar = torch.tensor(0.5, dtype=torch.float64, requires_grad=True)
+    got = torch_ops.erfcx(scalar)
+    assert tuple(got.shape) == ()
+    got.backward()
+    row = torch.tensor([0.5], dtype=torch.float64, requires_grad=True)
+    torch_ops.erfcx(row).sum().backward()
+    assert torch.equal(scalar.grad, row.grad[0])
+    deriv = torch_ops.erfcx_deriv(scalar.detach(), got.detach())
+    assert tuple(deriv.shape) == ()
+    assert torch.equal(scalar.grad, deriv)
+
+    scalar_w = torch.tensor(0.3, dtype=torch.float64, requires_grad=True)
+    value = torch_ops.lambert_w0(scalar_w)
+    assert tuple(value.shape) == ()
+    value.backward()
+    row_w = torch.tensor([0.3], dtype=torch.float64, requires_grad=True)
+    torch_ops.lambert_w0(row_w).sum().backward()
+    assert torch.equal(scalar_w.grad, row_w.grad[0])
+
+    assert tuple(torch_ops.erfcx(torch.tensor(-0.25, dtype=torch.float32)).shape) == ()
+    assert tuple(torch_ops.lambert_w0(torch.tensor(0.4, dtype=torch.float32)).shape) == ()
+    assert torch.autograd.gradcheck(
+        torch_ops.erfcx, (torch.tensor(0.5, dtype=torch.float64, requires_grad=True),)
+    )
+    assert torch.autograd.gradcheck(
+        torch_ops.lambert_w0, (torch.tensor(0.3, dtype=torch.float64, requires_grad=True),)
+    )
+
+
 def test_erfcx_gradcheck_uses_deriv_backward() -> None:
     x_lo = torch.tensor([-1.0, 0.0, 1.5, 6.0], dtype=torch.float64, requires_grad=True)
     assert torch.autograd.gradcheck(torch_ops.erfcx, (x_lo,))

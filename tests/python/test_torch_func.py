@@ -90,6 +90,60 @@ def test_grad_jacrev_jvp_jacfwd_on_raw_ops() -> None:
     assert torch.sum(cancelled).item() == 0.0
 
 
+def test_jvp_of_complex_sums_and_dots_keeps_the_imaginary_part() -> None:
+    """The complex ops are bilinear, so the tangent is ``J @ v`` without a conjugate."""
+    x = torch.tensor([1.0 + 2.0j, 3.0 - 1.0j], dtype=torch.complex128)
+    y = torch.tensor([2.0 - 1.0j, 0.5 + 3.0j], dtype=torch.complex128)
+    dx = torch.tensor([0.5 + 1.0j, -1.0 + 0.25j], dtype=torch.complex128)
+    dy = torch.tensor([0.25 - 2.0j, 1.0 + 1.0j], dtype=torch.complex128)
+    for fn in (_RAW.sum2, _RAW.repro_sum):
+        _primal, got = torch.func.jvp(fn, (x,), (dx,), strict=True)
+        _equal(got, dx.sum())
+    for fn in (_RAW.dot2, _RAW.repro_dot):
+        _primal, got = torch.func.jvp(fn, (x, y), (dx, dy), strict=True)
+        _equal(got, (dx * y).sum() + (x * dy).sum())
+    _primal, got = torch.func.jvp(_RAW.sum2, (x.to(torch.complex64),), (dx.to(torch.complex64),))
+    _equal(got, dx.sum())
+
+    cancelled = torch.tensor([1.0e16 + 0.0j, 1.0 + 2.0j, -1.0e16 + 0.0j], dtype=torch.complex128)
+    _primal, got = torch.func.jvp(_RAW.repro_sum, (cancelled,), (cancelled,), strict=True)
+    assert got.item() == 1.0 + 2.0j
+
+
+def test_vmap_jvp_of_a_scalar_erfcx_matches_the_derivative() -> None:
+    rows = torch.tensor([-0.2, 0.5, 12.0], dtype=torch.float64)
+
+    def tangent(value: torch.Tensor) -> torch.Tensor:
+        _primal, out = torch.func.jvp(_RAW.erfcx, (value,), (torch.ones_like(value),), strict=True)
+        return out
+
+    got = torch.vmap(tangent)(rows)
+    _equal(got, torch_ops.erfcx_deriv(rows, torch_ops.erfcx(rows)))
+
+
+def test_empty_vmap_jvp_keeps_a_zero_batch() -> None:
+    def erfcx_tangent(row: torch.Tensor) -> torch.Tensor:
+        _primal, out = torch.func.jvp(_RAW.erfcx, (row,), (torch.ones_like(row),), strict=True)
+        return out
+
+    got = torch.vmap(erfcx_tangent)(torch.empty(0, 3, dtype=torch.float64))
+    assert tuple(got.shape) == (0, 3)
+    assert got.dtype == torch.float64
+    got = torch.vmap(erfcx_tangent, in_dims=1)(torch.empty(3, 0, dtype=torch.float64))
+    assert tuple(got.shape) == (0, 3)
+
+    def sum_tangent(row: torch.Tensor) -> torch.Tensor:
+        _primal, out = torch.func.jvp(_RAW.repro_sum, (row,), (row,), strict=True)
+        return out
+
+    got = torch.vmap(sum_tangent)(torch.empty(0, 4, dtype=torch.float64))
+    assert tuple(got.shape) == (0,)
+    assert got.dtype == torch.float64
+    nested = torch.empty(0, 2, 3, dtype=torch.float64)
+    got = torch.vmap(torch.vmap(erfcx_tangent))(nested)
+    assert tuple(got.shape) == (0, 2, 3)
+
+
 def test_jvp_of_erfcx_matches_the_derivative() -> None:
     x = torch.tensor([-0.5, 0.25, 1.5, 12.0, 25.0], dtype=torch.float64)
     tangent = torch.tensor([0.1, -0.2, 0.3, -0.4, 0.5], dtype=torch.float64)
@@ -212,10 +266,7 @@ def test_nested_jvp_refuses_a_zero_tangent() -> None:
 
 def _double_backward_hessian(fn, primal: torch.Tensor) -> torch.Tensor:
     leaf = primal.detach().clone().requires_grad_(True)
-    out = fn(leaf)
-    if out.ndim > 0:
-        out = out.sum()
-    (grad,) = torch.autograd.grad(out, leaf, create_graph=True)
+    (grad,) = torch.autograd.grad(fn(leaf), leaf, create_graph=True)
     rows = []
     flat = grad.reshape(-1)
     for index in range(flat.numel()):
@@ -224,29 +275,44 @@ def _double_backward_hessian(fn, primal: torch.Tensor) -> torch.Tensor:
     return torch.stack(rows)
 
 
-def test_second_jacrev_keeps_the_chain_through_a_saved_output() -> None:
-    """jacrev(jacrev(op)) must match create_graph double backward."""
+_SECOND_ORDER_CASES = (
+    (lambda u: _RAW.sum2(u) ** 2, lambda u: u.sum() ** 2),
+    (lambda u: _RAW.dot2(u, u) ** 2, lambda u: (u @ u) ** 2),
+    (lambda u: _RAW.log_sum_exp(u) ** 2, lambda u: torch.logsumexp(u, 0) ** 2),
+    (lambda u: (_RAW.erfcx(u) ** 2).sum(), lambda u: (torch.special.erfcx(u) ** 2).sum()),
+    (lambda u: _RAW.erfcx(u).sum(), lambda u: torch.special.erfcx(u).sum()),
+    (lambda u: _RAW.log_sum_exp(u), lambda u: torch.logsumexp(u, 0)),
+)
 
-    def check(op, primal: torch.Tensor) -> None:
-        def value(u: torch.Tensor) -> torch.Tensor:
-            out = op(u)
-            return out.sum() if out.ndim > 0 else out
 
-        got = torch.func.jacrev(torch.func.jacrev(value))(primal)
-        _equal(got, _double_backward_hessian(value, primal))
+def test_nested_reverse_transforms_refuse_a_dropped_chain() -> None:
+    """The op output carries one reverse level, so an outer jacrev would hold it fixed."""
+    x = torch.tensor([0.3, -0.7, 1.1, 8.0, 10.0, 12.0], dtype=torch.float64)
+    z = torch.tensor([1.0e-12, 0.2, 0.5, 1.2], dtype=torch.float64)
+    cases = [(fn, x) for fn, _ref in _SECOND_ORDER_CASES]
+    cases.append((lambda u: _RAW.lambert_w0(u).sum(), z))
+    cases.append((_RAW.log_sum_exp, x))
+    for fn, primal in cases:
+        with pytest.raises(RuntimeError, match="refuses grad"):
+            torch.func.jacrev(torch.func.jacrev(fn))(primal)
+        with pytest.raises(RuntimeError, match="refuses grad"):
+            torch.func.jacrev(torch.func.grad(fn))(primal)
 
-    check(
-        _RAW.erfcx,
-        torch.tensor([-0.25, 0.5, 1.25, 8.0, 10.0, 12.0, 25.0], dtype=torch.float64),
-    )
-    check(
-        _RAW.lambert_w0,
-        torch.tensor([1.0e-12, 0.2, 0.5, 1.2], dtype=torch.float64),
-    )
-    check(
-        _RAW.log_sum_exp,
-        torch.tensor([0.2, -0.4, 1.5, 0.0], dtype=torch.float64),
-    )
+
+def test_double_backward_matches_a_torch_hessian() -> None:
+    """create_graph keeps the chain through the op output and its cotangent."""
+    x = torch.tensor([0.3, -0.7, 1.1, 8.0, 10.0, 12.0], dtype=torch.float64)
+    for fn, ref in _SECOND_ORDER_CASES:
+        got = _double_backward_hessian(fn, x)
+        expect = torch.func.hessian(ref)(x)
+        assert torch.allclose(got, expect, rtol=1.0e-10, atol=0.0)
+    z = torch.tensor([0.2, 0.5, 1.2], dtype=torch.float64)
+    got = _double_backward_hessian(lambda u: _RAW.lambert_w0(u).sum(), z)
+    w = torch_ops.lambert_w0(z)
+    closed = -(w**2) * (w + 2.0) / (z**2 * (1.0 + w) ** 3)
+    assert torch.allclose(torch.diagonal(got), closed, rtol=1.0e-10, atol=0.0)
+    off = got - torch.diag(torch.diagonal(got))
+    assert torch.count_nonzero(off).item() == 0
 
 
 def test_jvp_of_grad_is_the_hessian_vector_or_a_loud_error() -> None:

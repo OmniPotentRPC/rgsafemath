@@ -78,6 +78,20 @@ def test_opcheck(
     assert result == {key: "SUCCESS" for key in _UTILS}
 
 
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32], ids=["f64", "f32"])
+def test_opcheck_zero_dim_elementwise(dtype: torch.dtype) -> None:
+    point = torch.tensor(0.7, dtype=dtype, requires_grad=True)
+    other = torch.tensor(0.3, dtype=dtype, requires_grad=True)
+    for op, args in (
+        (torch_ops.erfcx_op, (point,)),
+        (torch_ops.lambert_w0_op, (point,)),
+        (torch_ops.erfcx_deriv_op, (point, other)),
+    ):
+        assert op(*args).shape == ()
+        result = torch.library.opcheck(op, args, test_utils=_UTILS)
+        assert result == {key: "SUCCESS" for key in _UTILS}
+
+
 def test_opcheck_bf16_sums() -> None:
     values = torch.tensor([1.0, -2.0, 0.5, 4.0], dtype=torch.bfloat16, requires_grad=True)
     skipped = values.detach()[::2].requires_grad_()

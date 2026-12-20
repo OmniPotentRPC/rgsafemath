@@ -25,6 +25,35 @@ def test_erfcx_deriv_gradcheck_low_high_and_mixed() -> None:
     assert torch.autograd.gradgradcheck(torch_ops.erfcx_deriv, (x_mix, y_mix))
 
 
+def test_erfcx_deriv_kink_matches_the_right_hand_difference() -> None:
+    """``x = 10`` takes the series. A central step crosses into ``x < 10``."""
+    x = torch.tensor([10.0], dtype=torch.float64)
+    y = torch.tensor([0.4], dtype=torch.float64)
+    eps = 1.0e-6
+    right = (torch_ops.erfcx_deriv(x + eps, y) - torch_ops.erfcx_deriv(x, y)) / eps
+    left = (torch_ops.erfcx_deriv(x, y) - torch_ops.erfcx_deriv(x - eps, y)) / eps
+    xg = x.detach().clone().requires_grad_(True)
+    yg = y.detach().clone().requires_grad_(True)
+    torch_ops.erfcx_deriv(xg, yg).backward()
+    assert xg.grad is not None and yg.grad is not None
+    assert torch.allclose(xg.grad, right, rtol=1.0e-6, atol=1.0e-8)
+    assert yg.grad.item() == 0.0
+    assert abs(left.item() - xg.grad.item()) > 1.0e-2
+
+    low = torch.tensor([10.0 - 1.0e-3], dtype=torch.float64, requires_grad=True)
+    high = torch.tensor([10.0 + 1.0e-3], dtype=torch.float64, requires_grad=True)
+    y_low = torch.tensor([0.4], dtype=torch.float64, requires_grad=True)
+    y_high = torch.tensor([0.2], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(torch_ops.erfcx_deriv, (low, y_low))
+    assert torch.autograd.gradgradcheck(torch_ops.erfcx_deriv, (low, y_low))
+    assert torch.autograd.gradcheck(torch_ops.erfcx_deriv, (high, y_high))
+    assert torch.autograd.gradgradcheck(torch_ops.erfcx_deriv, (high, y_high))
+
+    at_kink = torch.tensor([8.0, 10.0, 12.0], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(torch_ops.erfcx, (at_kink,))
+    assert torch.autograd.gradgradcheck(torch_ops.erfcx, (at_kink,))
+
+
 def test_erfcx_gradcheck_uses_deriv_backward() -> None:
     x_lo = torch.tensor([-1.0, 0.0, 1.5, 6.0], dtype=torch.float64, requires_grad=True)
     assert torch.autograd.gradcheck(torch_ops.erfcx, (x_lo,))

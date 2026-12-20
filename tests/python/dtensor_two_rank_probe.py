@@ -32,7 +32,7 @@ def _worker(rank: int, world: int, port: int, queue) -> None:
         import torch
         import torch.distributed as dist
         from torch.distributed.device_mesh import init_device_mesh
-        from torch.distributed.tensor import Shard, distribute_tensor
+        from torch.distributed.tensor import DTensor, Partial, Replicate, Shard, distribute_tensor
 
         from rgsafemath import torch_ops
 
@@ -56,6 +56,32 @@ def _worker(rank: int, world: int, port: int, queue) -> None:
         block = torch.tensor([0.0, 1.0, -1.0, 0.5], dtype=torch.float64)
         lse_dt = torch_ops.log_sum_exp(distribute_tensor(block, mesh, [Shard(0)]))
         lse_ref = torch_ops.log_sum_exp(block)
+        # K-dimension shards. Local products are 1e16 and -1e16. Their float
+        # sum is 0. The full residual is -1 and the Ozaki point value is 0.
+        factors = torch.tensor([[1.0e16, 1.0, -1.0e16, 0.0]], dtype=torch.float64)
+        column = torch.ones(4, 1, dtype=torch.float64)
+        zero_c = torch.zeros(1, 1, dtype=torch.float64)
+        oz = torch_ops.ozaki2_matmul(
+            distribute_tensor(factors, mesh, [Shard(1)]),
+            distribute_tensor(column, mesh, [Shard(0)]),
+        )
+        residual = torch_ops.gemm_exact_residual(
+            distribute_tensor(factors, mesh, [Shard(1)]),
+            distribute_tensor(column, mesh, [Shard(0)]),
+            distribute_tensor(zero_c, mesh, [Replicate()]),
+        )
+        # Partial("sum") redistributes with PyTorch's sum before the kernel.
+        # The logical tensor sums to 0. The four stored partials sum to 1.
+        if rank == 0:
+            partial_local = torch.tensor([1.0e16, -1.0e16], dtype=torch.float64)
+        else:
+            partial_local = torch.tensor([1.0, 0.0], dtype=torch.float64)
+        partial = DTensor.from_local(partial_local, mesh, [Partial()], run_check=False)
+        reduced_partial = torch_ops.repro_sum(partial)
+        partial_full_sum = torch_ops.repro_sum(partial.full_tensor()).item()
+        gathered = [torch.empty_like(partial_local) for _ in range(world)]
+        dist.all_gather(gathered, partial_local)
+        partial_stored_sum = torch_ops.repro_sum(torch.cat(gathered)).item()
         queue.put(
             {
                 "rank": rank,
@@ -69,6 +95,14 @@ def _worker(rank: int, world: int, port: int, queue) -> None:
                 "erfcx_placement": str(tuple(erfcx_dt.placements)),
                 "lse_equal": bool(torch.equal(lse_dt.to_local(), lse_ref)),
                 "lse_placement": str(tuple(lse_dt.placements)),
+                "ozaki": oz.to_local().reshape(-1)[0].item(),
+                "ozaki_placement": str(tuple(oz.placements)),
+                "residual": residual.to_local().reshape(-1)[0].item(),
+                "residual_placement": str(tuple(residual.placements)),
+                "partial_sum": reduced_partial.to_local().item(),
+                "partial_placement": str(tuple(reduced_partial.placements)),
+                "partial_full_sum": partial_full_sum,
+                "partial_stored_sum": partial_stored_sum,
             }
         )
         dist.destroy_process_group()

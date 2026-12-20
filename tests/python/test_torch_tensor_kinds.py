@@ -120,7 +120,22 @@ def test_zerotensor_reductions_do_not_dereference_the_null_pointer() -> None:
     assert torch._is_zerotensor(zeros)
     assert zeros.data_ptr() == 0
     assert torch_ops.repro_sum(zeros).item() == 0.0
+    assert torch_ops.repro_sum(zeros).view(torch.int64).item() == 0
     assert torch_ops.sum2(zeros).item() == 0.0
+    negated_zeros = torch.ops.aten._neg_view(zeros)
+    assert torch.is_neg(negated_zeros) and negated_zeros.data_ptr() == 0
+    dense_neg = torch.full((zeros.numel(),), -0.0, dtype=torch.float64)
+    # Dense -0 sums to -0. PyTorch resolves a neg-bit ZeroTensor to dense +0
+    # before the custom op, so that sum is +0.
+    assert torch_ops.repro_sum(dense_neg).view(torch.int64).item() < 0
+    assert torch_ops.repro_sum(negated_zeros).view(torch.int64).item() == 0
+    assert torch_ops.sum2(dense_neg).view(torch.int64).item() == 0
+    assert torch_ops.sum2(negated_zeros).view(torch.int64).item() == 0
+    complex_zeros = torch._efficientzerotensor(2, dtype=torch.complex128)
+    neg_complex = torch.ops.aten._neg_view(complex_zeros)
+    complex_sum = torch_ops.repro_sum(neg_complex)
+    assert complex_sum.real.view(torch.int64).item() == 0
+    assert complex_sum.imag.view(torch.int64).item() == 0
     dense = torch.zeros(5, dtype=torch.float64)
     assert torch_ops.log_sum_exp(zeros).item() == torch_ops.log_sum_exp(dense).item()
 
@@ -160,9 +175,14 @@ def test_sparse_sum_uses_stored_coefficients_not_coalesce() -> None:
     values = torch.tensor([1.0e16, 1.0, -1.0e16, 2.0], dtype=torch.float64)
     coo = torch.sparse_coo_tensor(indices, values, (2, 1))
     assert not coo.is_coalesced()
-    assert coo.coalesce().values()[0].item() == 0.0
+    coalesced = coo.coalesce()
+    assert coalesced.values().tolist() == [0.0, 2.0]
+    assert torch_ops.repro_sum(coalesced).item() == 2.0
     assert torch_ops.repro_sum(coo).item() == 3.0
     assert torch_ops.sum2(coo).item() == 3.0
+    same_index = torch.sparse_coo_tensor(torch.zeros(2, 4, dtype=torch.int64), values, (1, 1))
+    assert same_index.coalesce().values().item() == 2.0
+    assert torch_ops.repro_sum(same_index).item() == 3.0
 
     narrow = torch.tensor([float(2**24), 1.0, -float(2**24)], dtype=torch.float32)
     narrow_index = torch.tensor([[0, 0, 1], [0, 0, 1]])
@@ -206,6 +226,14 @@ def test_dtensor_two_rank_replicated_reduction() -> None:
     assert all(item["lse_equal"] for item in reports)
     assert {item["lse_placement"] for item in reports} == {"(Replicate(),)"}
     assert sorted(item["local_numel"] for item in reports) == [2, 2]
+    assert {item["ozaki"] for item in reports} == {0.0}
+    assert {item["ozaki_placement"] for item in reports} == {"(Replicate(),)"}
+    assert {item["residual"] for item in reports} == {-1.0}
+    assert {item["residual_placement"] for item in reports} == {"(Replicate(),)"}
+    assert {item["partial_sum"] for item in reports} == {0.0}
+    assert {item["partial_full_sum"] for item in reports} == {0.0}
+    assert {item["partial_stored_sum"] for item in reports} == {1.0}
+    assert {item["partial_placement"] for item in reports} == {"(Replicate(),)"}
 
 
 def test_unwrapping_subclass_is_supported() -> None:
@@ -229,13 +257,15 @@ def test_opaque_subclass_has_a_clear_error() -> None:
 
         @classmethod
         def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
-            disabler = getattr(torch._C, "DisableTorchDispatch", None)
+            # PyTorch 2.16 names this _DisableTorchDispatch. The name without
+            # the underscore is absent, so getattr would skip the assertion.
+            disabler = getattr(torch._C, "_DisableTorchDispatch", None)
             if disabler is None:
                 return NotImplemented
             with disabler():
                 return func(*args, **(kwargs or {}))
 
-    if getattr(torch._C, "DisableTorchDispatch", None) is None:
+    if getattr(torch._C, "_DisableTorchDispatch", None) is None:
         return
     with pytest.raises(TypeError, match="__torch_dispatch__"):
         torch_ops.repro_sum(_Reaching((3,)))

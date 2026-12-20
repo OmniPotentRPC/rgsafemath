@@ -210,6 +210,45 @@ def test_nested_jvp_refuses_a_zero_tangent() -> None:
         torch.func.jvp(directional, (x,), (tangent,), strict=True)
 
 
+def _double_backward_hessian(fn, primal: torch.Tensor) -> torch.Tensor:
+    leaf = primal.detach().clone().requires_grad_(True)
+    out = fn(leaf)
+    if out.ndim > 0:
+        out = out.sum()
+    (grad,) = torch.autograd.grad(out, leaf, create_graph=True)
+    rows = []
+    flat = grad.reshape(-1)
+    for index in range(flat.numel()):
+        (row,) = torch.autograd.grad(flat[index], leaf, retain_graph=True)
+        rows.append(row.reshape(-1))
+    return torch.stack(rows)
+
+
+def test_second_jacrev_keeps_the_chain_through_a_saved_output() -> None:
+    """jacrev(jacrev(op)) must match create_graph double backward."""
+
+    def check(op, primal: torch.Tensor) -> None:
+        def value(u: torch.Tensor) -> torch.Tensor:
+            out = op(u)
+            return out.sum() if out.ndim > 0 else out
+
+        got = torch.func.jacrev(torch.func.jacrev(value))(primal)
+        _equal(got, _double_backward_hessian(value, primal))
+
+    check(
+        _RAW.erfcx,
+        torch.tensor([-0.25, 0.5, 1.25, 8.0, 10.0, 12.0, 25.0], dtype=torch.float64),
+    )
+    check(
+        _RAW.lambert_w0,
+        torch.tensor([1.0e-12, 0.2, 0.5, 1.2], dtype=torch.float64),
+    )
+    check(
+        _RAW.log_sum_exp,
+        torch.tensor([0.2, -0.4, 1.5, 0.0], dtype=torch.float64),
+    )
+
+
 def test_jvp_of_grad_is_the_hessian_vector_or_a_loud_error() -> None:
     """Forward-over-reverse must not report a silent zero for a curved op."""
     x = torch.tensor([-0.25, 0.5, 1.25], dtype=torch.float64)

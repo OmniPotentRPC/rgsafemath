@@ -854,6 +854,10 @@ _register_autograd(
 
 def _erfcx_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     x, y = ctx.saved_tensors
+    # jacrev does not walk the saved output's grad_fn, so a second jacrev
+    # would hold y fixed and drop dy/dx. Recompute y while grad is on.
+    if torch.is_grad_enabled():
+        y = erfcx_op(x)
     return grad_output * erfcx_deriv_op(x, y).to(dtype=grad_output.dtype)
 
 
@@ -893,6 +897,10 @@ def _lambert_w0_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     z, w = ctx.saved_tensors
     if z.dtype == torch.float64:
         z64 = z.to(dtype=torch.float64)
+        # jacrev does not walk a saved output's grad_fn, so a second jacrev
+        # would hold w fixed. Recompute it while grad is enabled.
+        if torch.is_grad_enabled():
+            w = lambert_w0_op(z)
         w64 = w.to(dtype=torch.float64)
         grad = grad_output
     else:
@@ -944,6 +952,10 @@ def _lse_setup(ctx, inputs, output):
 def _lse_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     x, lse = ctx.saved_tensors
     source = _resolve_live(x) if torch.is_conj(x) or torch.is_neg(x) else x
+    # jacrev does not walk a saved output's grad_fn, so a second jacrev
+    # would hold the log-sum-exp fixed. Recompute it while grad is enabled.
+    if torch.is_grad_enabled():
+        lse = log_sum_exp_op(source)
     probs = torch.exp(source.to(dtype=torch.float64) - lse)
     return (grad_output.to(dtype=torch.float64) * probs).to(dtype=x.dtype)
 

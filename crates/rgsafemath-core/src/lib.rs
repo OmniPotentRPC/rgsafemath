@@ -37,11 +37,12 @@ pub use centered_crt::{
     CenteredCrtRecommendation, ExactGemmBackend, ExactGemmSelect, ODD_LATTICE_MODULI,
     OutputLatticePacked, OutputLatticePlan, OutputLatticeScaling, OutputLatticeSplitKPartial,
     SplitKPartial, centered_crt_gemm_i64, centered_crt_recommended_mode,
-    centered_crt_split_k_partial, exact_gemm_dispatch, merge_output_lattice_partials,
-    merge_split_k_partials, output_lattice_crt_gemm, output_lattice_exact_gemm,
-    output_lattice_finalize_from_residues, output_lattice_integer_from_residues,
-    output_lattice_mod_add_inplace, output_lattice_pack_residues, output_lattice_split_k_partial,
-    plan_output_lattice, plan_output_lattice_with, residue_gemm_mod_u8,
+    centered_crt_split_k_partial, exact_gemm_dispatch, exact_gemm_dispatch_colmajor,
+    merge_output_lattice_partials, merge_split_k_partials, output_lattice_crt_gemm,
+    output_lattice_exact_gemm, output_lattice_finalize_from_residues,
+    output_lattice_integer_from_residues, output_lattice_mod_add_inplace,
+    output_lattice_pack_residues, output_lattice_split_k_partial, plan_output_lattice,
+    plan_output_lattice_with, residue_gemm_mod_u8,
 };
 pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
 pub use dispatch::{
@@ -54,8 +55,8 @@ pub use dispatch::{
 };
 pub use eft::{
     Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro,
-    fast_two_sum, gemm_dot2, gemv_dot2, sum_k, sum_plain, sum2, sum2_seq, two_prod, two_prod_fma,
-    two_sum, unit_roundoff, verify_no_fp_contraction,
+    fast_two_sum, gemm_dot2, gemm_dot2_colmajor, gemv_dot2, gemv_dot2_colmajor, sum_k, sum_plain,
+    sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 pub use eig_cert::{
     ExactGevError, GevRefineReport, ogita_aishima_sygev_refine,
@@ -70,10 +71,10 @@ pub use elem::{
     LN2_LO, PI_2_HI, PI_2_LO, atan_certified, exp_certified, exp_certified_slice, expm1_certified,
     half_minus_atan_over_pi, ln_certified, ln_reduced, ln1p_certified, one_minus_sum,
 };
-pub use exact::{DenseResidualError, gemm_exact_residual};
+pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
 pub use goal_cert::{
     GoalCertError, GoalCertGpBounds, GoalCertRefineResult, GoalCertResult, goal_cert_gp_posterior,
-    goal_cert_pcg_refine,
+    goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor,
 };
 pub use half::{
     bf16_to_f64, dot_bf16_certified, dot_f16_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
@@ -85,16 +86,17 @@ pub use ordered::{OrderedError, OrderedF64, OrderedOp};
 pub use ozaki::{
     F64_EXACT_INTEGER_MAX, MAX_CRT_CHUNK, OZAKI_II_INT8_MODULI, OzakiError, OzakiGemm, OzakiMode,
     gram_upper_f32, gram_upper_f64, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
-    ozaki2_dot, ozaki2_gemm, ozaki2_gemm_into, u64_values_fit_f64,
+    ozaki2_dot, ozaki2_gemm, ozaki2_gemm_colmajor, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
+    u64_values_fit_f64,
 };
 pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
 pub use siam::{
     WelfordState, acos_certified, acute_angle_rad, angle_rad, asin_certified, asinc_certified,
-    asinc_deriv_certified, atan2_certified, blue_norm2, chan_merge, comp_clenshaw, comp_horner,
-    exact_sum_sign, fab_sum, fast_acc_sum, kahan_triangle_area, ldexp_f64, log_sinh_positive,
-    log1mexp, mgs2_reorthogonalize, robust_complex_div, ruiz_equilibrate,
-    ruiz_equilibrate_with_iters, safe_givens, solve_quadratic_real, subspace_angles_rad,
-    welford_stats,
+    asinc_deriv_certified, atan2_certified, blue_norm2, blue_norm2_rows, chan_merge, comp_clenshaw,
+    comp_horner, exact_sum_sign, fab_sum, fast_acc_sum, kahan_triangle_area, ldexp_f64,
+    log_sinh_positive, log1mexp, mgs2_reorthogonalize, robust_complex_div, ruiz_equilibrate,
+    ruiz_equilibrate_colmajor, ruiz_equilibrate_with_iters, ruiz_equilibrate_with_iters_colmajor,
+    safe_givens, solve_quadratic_real, subspace_angles_rad, welford_stats,
 };
 pub use special::{
     ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified, erfc_certified,

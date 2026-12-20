@@ -4,7 +4,15 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-20
+
 ### Added
+- **Zero-copy column-major (`_cm`) C11, C++20, Eigen3, and Fortran 2008 matrix kernels:**
+  - Added Rust (`*_colmajor`), C11 (`rgsafemath_*_cm`), C++20 (`include/rgsafemath.hpp`), Eigen3 (`include/rgsafemath_eigen.hpp`), and Fortran 2008 (`fortran/src/rgsafemath.f90`) zero-copy column-major entry points for `ruiz_equilibrate`, `gemv_dot2`, `gemm_dot2`, `ozaki2_gemm`, `gemm_exact_residual`, `exact_gemm`, `goal_cert_gp_posterior`, and `goal_cert_pcg_refine`, plus `rgsafemath_blue_norm2_rows` in C11 and C++20.
+  - Column-major matrix products (`gemm_dot2_colmajor`, `ozaki2_gemm_colmajor`, `gemm_exact_residual_colmajor`, `exact_gemm_colmajor`) exploit the transpose identity `(A B)^T = B^T A^T`, avoiding row-major staging allocations and transposes for Eigen, LAPACK, and Fortran callers.
+  - `rgsafemath_eigen.hpp` routes column-major Eigen matrices directly to the `_cm` kernels without allocating temporary `RowMajor` copies.
+- **Header-only double-double (`dd64`) arithmetic in `include/rgsafemath.hpp`:**
+  - Added `rgsafemath::dd64` with `two_sum`, `quick_two_sum`, `two_prod`, `+`, `-`, `*`, `/`, and `sqrt`, guarded by `detail::round_barrier` and function-scoped `#pragma clang fp contract(off)` so inline EFT code remains safe under `-O3 -ffp-contract=fast` without breaking GCC inlining.
 - **PyTorch paths after TorchScript (`rgsafemath.torch_ops`):**
   - All ten custom ops register vmap, fake, and a single-level autograd kernel, so `torch.func` `grad`, `jacrev`, `jvp`, and `jacfwd` run on the raw ops.
     `jvp(grad(op))` raises instead of returning a silent zero tangent.
@@ -33,6 +41,18 @@ All notable changes to `rgsafemath` will be documented in this file.
     Ozaki Scheme II on `[1e16, 1, -1e16]` times ones returns 0 inside the bound `0x402800000000000b`.
   - How-to: `docs/orgmode/howto/pytorch_after_torchscript.org`.
     Dtype rules: `docs/orgmode/explanation/dtype_policy.org`.
+
+### Changed
+- **SIMD-accelerated compensated norms, angles, sums, and orthogonalization (`siam`, `eft`):**
+  - Replaced scalar Blue-norm and Kahan chord-angle loops with fused AVX-512F / AVX2+FMA / AArch64 NEON compensated reductions in `blue_norm2`, `blue_norm2_rows`, `angle_rad`, `acute_angle_rad`, `sum2`, and `dot2`, using tuned multi-accumulator thresholds (`n >= 32` for AVX-512F, `n >= 128` for 4-accumulator unrolling) and zero heap allocations for Kahan angles.
+  - Accelerated `comp_clenshaw`, `mgs2_reorthogonalize`, `subspace_angles_rad`, and `ruiz_equilibrate_colmajor` with fused compensated inner products and column-contiguous memory access.
+  - Paired ABBA median-latency benchmarks (5 interleaved ABBA rounds, 10 runs each, `-O3 -ffp-contract=fast`, Ryzen 9 9950X) against `v0.9.0`: `sum2` `1.02x-1.34x` (`n = 4..65536`), `dot2` `1.00x-3.92x` (`n = 4..65536`, `2.76x` at `n = 4`, `3.92x` at `n = 8`), `blue_norm2` `2.76x-25.72x` (`n = 4..65536`, `292.6 us -> 11.4 us` at `n = 65536`), `angle_rad` `1.67x-20.36x`, `acute_angle_rad` `1.69x-20.21x`, `comp_clenshaw_64` `1.42x`, `mgs2_128x16` `1.62x`, `subspace_angles_128x8` `9.42x`, `eigen_gemv_dot2_256` `8.40x`, `eigen_ruiz_256` `1.52x`, `eigen_goal_cert_gp_96x6` `1.10x`, `eigen_goal_cert_pcg_96x6` `1.11x`, and `dd64_dot64` `1.62x`.
+
+### Fixed
+- **Subnormal underflow in Kahan `angle_rad` and `acute_angle_rad`:**
+  - Rescaled subnormal inputs (`||u||, ||v|| < 2^-511`) by an exact power of two (`ldexp`) before computing Kahan's `2 atan2(||u'|| v' - ||v'|| u'||, ||u'|| v' + ||v'|| u'||)` half-angle formula, eliminating subnormal product underflow. On `1e-160` scale inputs, `angle_rad` and `acute_angle_rad` improve from `9.99994433575848978e-161` (`5.57e-6` relative error) to bit-exact `9.99999999999999989e-161` (0 ULP).
+- **Fortran 2008 module exports (`fortran/src/rgsafemath_ffi.f90`):**
+  - Exported the newly added `_cm` and `blue_norm2_rows` C binding symbols in `rgsafemath_ffi` and cleaned real equality comparisons in `fortran/test/test_rgsafemath.f90` under `-Wall -Wextra -Werror`.
 
 ## [0.9.0] - 2026-12-19
 

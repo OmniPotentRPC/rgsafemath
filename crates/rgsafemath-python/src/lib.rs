@@ -1510,16 +1510,16 @@ fn py_blue_norm2_rows<'py>(
     py: Python<'py>,
     x: PyReadonlyArray2<'_, f64>,
 ) -> PyResult<PyArray1Bound<'py, f64>> {
+    let rows = x.shape()[0];
     let width = x.shape()[1];
     if width == 0 {
         return Err(PyValueError::new_err("the row width must be positive"));
     }
     let data = slice_f64_2d(&x, "x")?;
     let norms = without_gil(py, data, |values| {
-        values
-            .chunks_exact(width)
-            .map(blue_norm2)
-            .collect::<Vec<_>>()
+        let mut out = vec![0.0_f64; rows];
+        rgsafemath_core::blue_norm2_rows(values, rows, width, &mut out);
+        out
     });
     Ok(norms.into_pyarray(py))
 }

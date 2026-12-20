@@ -17,8 +17,10 @@ Built-in protection in rgsafemath
    SIMD FMA intrinsics only where mathematically exact (``two_prod_fma``).
 
 2. **C++20 header:** ``include/rgsafemath.hpp`` guards every inline EFT helper.
-   Clang uses ``#pragma STDC FP_CONTRACT OFF``.
-   GCC uses ``__attribute__((optimize("fp-contract=off")))``.
+   Clang uses function-scoped ``#pragma clang fp contract(off)``.
+   GCC and MSVC use a zero-instruction register value barrier
+   (``rgsafemath::detail::round_barrier``) so ``-O3`` inlining stays enabled and no
+   file-scope pragma leaks into consumer translation units.
    CI verifies the header under ``-O3 -ffp-contract=fast``.
 
 3. **Runtime CI sentinel:** call ``verify_no_fp_contraction()`` in Rust and Python.

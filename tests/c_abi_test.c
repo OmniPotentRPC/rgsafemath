@@ -443,6 +443,89 @@ int main(void) {
         CHECK(bwd < 1.0e-12);
     }
 
+    /* v0.10.0: column-major (_cm) APIs, batched blue_norm2_rows, and sub-1e-154 angles */
+    {
+        /* A (2x3) = [[1e8, 2.0, -1e8], [1.0, 3.0, 4.0]] in column-major order */
+        const double a_cm[6] = {1.0e8, 1.0, 2.0, 3.0, -1.0e8, 4.0};
+        /* B (3x2) = [[1e8, 1.0], [1.5, 2.0], [1e8, 1.0]] in column-major order */
+        const double b_cm[6] = {1.0e8, 1.5, 1.0e8, 1.0, 2.0, 1.0};
+        const double x_vec[3] = {1.0e8, 1.5, 1.0e8};
+        double y_cm[2] = {0.0, 0.0};
+        CHECK(rgsafemath_gemv_dot2_cm(a_cm, 2, 3, x_vec, y_cm) == RGSAFEMATH_OK);
+        CHECK(fabs(y_cm[0] - 3.0) == 0.0);
+        CHECK(fabs(y_cm[1] - (5.0e8 + 4.5)) < 1.0e-7);
+
+        double c_cm[4] = {0.0, 0.0, 0.0, 0.0};
+        CHECK(rgsafemath_gemm_dot2_cm(a_cm, b_cm, 2, 3, 2, c_cm) == RGSAFEMATH_OK);
+        CHECK(fabs(c_cm[0] - 3.0) == 0.0);
+        CHECK(fabs(c_cm[2] - 4.0) == 0.0);
+        CHECK(fabs(c_cm[3] - 11.0) == 0.0);
+
+        double oz_val[4] = {0.0, 0.0, 0.0, 0.0};
+        double oz_bnd[4] = {0.0, 0.0, 0.0, 0.0};
+        CHECK(rgsafemath_ozaki2_gemm_cm(a_cm, b_cm, 2, 3, 2, oz_val, oz_bnd) == RGSAFEMATH_OK);
+        CHECK(fabs(oz_val[0] - 3.0) <= oz_bnd[0]);
+        CHECK(fabs(oz_val[2] - 4.0) <= oz_bnd[2]);
+        CHECK(fabs(oz_val[3] - 11.0) <= oz_bnd[3]);
+
+        double ex_cm[4] = {0.0, 0.0, 0.0, 0.0};
+        CHECK(rgsafemath_exact_gemm_cm(
+                  a_cm, b_cm, 2, 3, 2, RGSAFEMATH_EXACT_GEMM_AUTO, ex_cm) == RGSAFEMATH_OK);
+        CHECK(ex_cm[0] == 3.0 && ex_cm[2] == 4.0 && ex_cm[3] == 11.0);
+
+        double res_cm[4] = {0.0, 0.0, 0.0, 0.0};
+        CHECK(rgsafemath_gemm_exact_residual_cm(a_cm, b_cm, ex_cm, 2, 3, 2, res_cm)
+              == RGSAFEMATH_OK);
+        for (int i = 0; i < 4; ++i) {
+            CHECK(res_cm[i] == 0.0);
+        }
+
+        double ruiz_cm[4] = {1.0e6, 1.0, 1.0, 1.0e-6};
+        double dr[2] = {0.0, 0.0};
+        double dc[2] = {0.0, 0.0};
+        CHECK(rgsafemath_ruiz_equilibrate_cm(ruiz_cm, 2, 2, 32, 1.0e-12, dr, dc)
+              == RGSAFEMATH_OK);
+        CHECK(dr[0] > 0.0 && dr[1] > 0.0 && dc[0] > 0.0 && dc[1] > 0.0);
+
+        const double rows[6] = {3.0e200, -4.0e200, 0.0, 3.0e-200, 4.0e-200, 0.0};
+        double norms[2] = {0.0, 0.0};
+        CHECK(rgsafemath_blue_norm2_rows(rows, 2, 3, norms) == RGSAFEMATH_OK);
+        CHECK(fabs(norms[0] - 5.0e200) <= 1.0e186);
+        CHECK(fabs(norms[1] - 5.0e-200) <= 1.0e-214);
+        CHECK(rgsafemath_blue_norm2_rows(rows, 2, 3, (double *)rows)
+              == RGSAFEMATH_ERR_INVALID_ARG);
+
+        /* Sub-1e-154 angle chord underflow fix */
+        const double ax[2] = {1.0, 0.0};
+        const double ay[2] = {1.0, 1.0e-160};
+        const double ang = rgsafemath_angle_rad(ax, ay, 2);
+        const double ac = rgsafemath_acute_angle_rad(ax, ay, 2);
+        CHECK(fabs(ang - 1.0e-160) <= 1.0e-174);
+        CHECK(fabs(ac - 1.0e-160) <= 1.0e-174);
+
+        /* Column-major goal-certified GP posterior + PCG */
+        const double k_cm[4] = {2.0, 0.5, 0.5, 2.0};
+        const double l_cm[4] = {1.4142135623730951, 0.3535533905932738,
+                                0.0, 1.3693063937629153};
+        const double b_gp_cm[4] = {1.0, -0.5, 0.8, 0.2};
+        const double x_gp_cm[4] = {0.6, -0.4, 0.38, 0.01};
+        const double noise[2] = {0.1, 0.1};
+        const double k_star[1] = {1.2};
+        double mc = 0.0, mw = 0.0, vlo = 0.0, vhi = 0.0, vw = 0.0;
+        uint8_t mask = 0;
+        CHECK(rgsafemath_goal_cert_gp_posterior_cm(
+                  k_cm, b_gp_cm, x_gp_cm, noise, k_star, 2, 2, 1.0e-8, 1.0e-8,
+                  &mc, &mw, &vlo, &vhi, &vw, &mask) == RGSAFEMATH_OK);
+        CHECK(mw > 0.0 && vw >= 0.0 && vlo <= vhi);
+
+        size_t rounds = 0, updates = 0;
+        int32_t converged = 0;
+        CHECK(rgsafemath_goal_cert_pcg_refine_cm(
+                  k_cm, noise, l_cm, b_gp_cm, k_star, 1.0e-8, 1.0e-8, 8, 2, 2,
+                  &mc, &mw, &vlo, &vhi, &vw, &rounds, &updates, &converged) == RGSAFEMATH_OK);
+        CHECK(converged == 1 && mw <= 1.0e-8 && vw <= 1.0e-8);
+    }
+
     printf("C11 ABI tests PASSED\n");
     return EXIT_SUCCESS;
 }

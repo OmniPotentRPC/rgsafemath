@@ -89,12 +89,19 @@ rgsafemath_ordered_t *rgsafemath_ordered_from_wire(const uint8_t *data, size_t n
 /* Compensated dense & sparse linear algebra */
 int32_t rgsafemath_gemv_dot2(
     const double *a, size_t m, size_t k, const double *x, double *out);
+int32_t rgsafemath_gemv_dot2_cm(
+    const double *a, size_t m, size_t k, const double *x, double *out);
 int32_t rgsafemath_gemm_dot2(
     const double *a, const double *b, size_t m, size_t k, size_t n, double *out);
-/* C - A*B for finite row-major binary64, rounded once to nearest-even.
+int32_t rgsafemath_gemm_dot2_cm(
+    const double *a, const double *b, size_t m, size_t k, size_t n, double *out);
+/* C - A*B for finite row-major or column-major (_cm) binary64, rounded once to nearest-even.
  * A[m*k], B[k*n], C[m*n], out[m*n]. No output/input overlap.
  * Zero-length buffers may be NULL. Exact zero is +0. */
 int32_t rgsafemath_gemm_exact_residual(
+    const double *a, const double *b, const double *c,
+    size_t m, size_t k, size_t n, double *out);
+int32_t rgsafemath_gemm_exact_residual_cm(
     const double *a, const double *b, const double *c,
     size_t m, size_t k, size_t n, double *out);
 
@@ -108,6 +115,9 @@ enum {
     RGSAFEMATH_EXACT_GEMM_SPARSE_PANEL = 4
 };
 int32_t rgsafemath_exact_gemm(
+    const double *a, const double *b,
+    size_t m, size_t k, size_t n, uint32_t backend, double *out);
+int32_t rgsafemath_exact_gemm_cm(
     const double *a, const double *b,
     size_t m, size_t k, size_t n, uint32_t backend, double *out);
 
@@ -155,8 +165,23 @@ int32_t rgsafemath_goal_cert_gp_posterior(
     double *out_mean_center, double *out_mean_half_width,
     double *out_var_lo, double *out_var_hi, double *out_var_width,
     uint8_t *out_unfinished_mask);
+int32_t rgsafemath_goal_cert_gp_posterior_cm(
+    const double *k_mat, const double *b_mat, const double *x_mat,
+    const double *noise_floor, const double *k_star_diag,
+    size_t n, size_t m_rhs, double tau_mu, double tau_var,
+    double *out_mean_center, double *out_mean_half_width,
+    double *out_var_lo, double *out_var_hi, double *out_var_width,
+    uint8_t *out_unfinished_mask);
 /* Goal-certified PCG. A bad coarse pivot returns RGSAFEMATH_ERR_PIVOT. */
 int32_t rgsafemath_goal_cert_pcg_refine(
+    const double *k_mat, const double *sigma2, const double *l_mat,
+    const double *b_mat, const double *k_star_star,
+    double tau_mu, double tau_var, size_t max_rounds,
+    size_t n, size_t m_rhs,
+    double *out_mean_center, double *out_mean_half_width,
+    double *out_var_lo, double *out_var_hi, double *out_var_width,
+    size_t *out_rounds_used, size_t *out_column_updates, int32_t *out_converged);
+int32_t rgsafemath_goal_cert_pcg_refine_cm(
     const double *k_mat, const double *sigma2, const double *l_mat,
     const double *b_mat, const double *k_star_star,
     double tau_mu, double tau_var, size_t max_rounds,
@@ -181,6 +206,14 @@ int32_t rgsafemath_csr_dot2_residual(
 int32_t rgsafemath_ozaki2_dot(
     const double *x, const double *y, size_t n, double *out_val, double *out_bound);
 int32_t rgsafemath_ozaki2_gemm(
+    const double *a,
+    const double *b,
+    size_t m,
+    size_t k,
+    size_t n,
+    double *out_val,
+    double *out_bound);
+int32_t rgsafemath_ozaki2_gemm_cm(
     const double *a,
     const double *b,
     size_t m,
@@ -267,6 +300,8 @@ int32_t rgsafemath_gemm_bf16(
 
 /* Kahan Mindless.pdf & SIAM SISC/SIMAX Numerical Safety Primitives */
 double rgsafemath_blue_norm2(const double *x, size_t n);
+int32_t rgsafemath_blue_norm2_rows(
+    const double *data, size_t rows, size_t cols, double *out);
 double rgsafemath_angle_rad(const double *x, const double *y, size_t n);
 double rgsafemath_acute_angle_rad(const double *x, const double *y, size_t n);
 int32_t rgsafemath_subspace_angles_rad(
@@ -281,6 +316,8 @@ double rgsafemath_fab_sum(const double *xs, size_t n, size_t block_size);
 int32_t rgsafemath_welford_variance_pop(
     const double *xs, size_t n, double *out_mean, double *out_var);
 int32_t rgsafemath_ruiz_equilibrate(
+    double *a, size_t m, size_t n, size_t max_iters, double tol, double *out_dr, double *out_dc);
+int32_t rgsafemath_ruiz_equilibrate_cm(
     double *a, size_t m, size_t n, size_t max_iters, double tol, double *out_dr, double *out_dc);
 int32_t rgsafemath_solve_quadratic_real(
     double a, double b, double c, double *out_r1, double *out_r2);

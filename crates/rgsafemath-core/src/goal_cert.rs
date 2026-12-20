@@ -29,7 +29,8 @@
 //! square roots then round away from the interior. A NaN bound becomes
 //! [`GoalCertError::NonFinite`]. An infinite width is returned and stays unfinished.
 
-use crate::exact::{DenseResidualError, gemm_exact_residual};
+use crate::eft::{dot2, gemv_dot2_colmajor};
+use crate::exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
 use alloc::{vec, vec::Vec};
 
 /// Errors returned by [`goal_cert_gp_posterior`] and [`goal_cert_pcg_refine`].
@@ -150,6 +151,78 @@ impl GoalCertResult {
     }
 }
 
+#[inline]
+fn eval_bounds_from_cols<'a>(
+    m_rhs: usize,
+    noise_floor: &[f64],
+    k_star_diag: &[f64],
+    b_col: impl Fn(usize) -> &'a [f64],
+    x_col: impl Fn(usize) -> &'a [f64],
+    r_col: impl Fn(usize) -> &'a [f64],
+) -> Result<GoalCertResult, GoalCertError> {
+    let q = m_rhs - 1;
+    let mut u_diag = vec![0.0f64; m_rhs];
+    for (c, slot) in u_diag.iter_mut().enumerate().take(m_rhs) {
+        *slot = gram_up(r_col(c), noise_floor);
+    }
+
+    let mut mean_center = Vec::with_capacity(q);
+    let mut mean_half_width = Vec::with_capacity(q);
+    let mut var_lo = Vec::with_capacity(q);
+    let mut var_hi = Vec::with_capacity(q);
+    let mut var_width = Vec::with_capacity(q);
+
+    let b0 = b_col(0);
+    let x0 = x_col(0);
+    let r0 = r_col(0);
+
+    for (j, &kss) in k_star_diag.iter().enumerate().take(q) {
+        let col = j + 1;
+        let bc = b_col(col);
+        let xc = x_col(col);
+        let rc = r_col(col);
+        let t_0j = half_b(sum_b(
+            sum_b(dot_bounds(b0, xc), dot_xr(x0, rc)),
+            sum_b(dot_bounds(bc, x0), dot_xr(xc, r0)),
+        ));
+        let u_0j = cross_bounds(r0, rc, noise_floor);
+        let u_jj = u_diag[col];
+        let t_jj = sum_b(dot_bounds(bc, xc), dot_xr(xc, rc));
+        let rad = radius_up(u_diag[0], u_jj);
+        let mean_lo = add_down(add_down(t_0j.0, half_down(u_0j.0)), -rad);
+        let mean_hi = add_up(add_up(t_0j.1, half_up(u_0j.1)), rad);
+        let (center, half) = enclose(mean_lo, mean_hi);
+        let v_hi = add_up(kss, -t_jj.0);
+        let v_lo = add_down(add_down(kss, -t_jj.1), -u_jj);
+        let width = add_up(v_hi, -v_lo);
+        mean_center.push(center);
+        mean_half_width.push(half);
+        var_lo.push(v_lo);
+        var_hi.push(v_hi);
+        var_width.push(width);
+    }
+    if mean_center.iter().any(|v| v.is_nan())
+        || mean_half_width.iter().any(|v| v.is_nan())
+        || var_lo.iter().any(|v| v.is_nan())
+        || var_hi.iter().any(|v| v.is_nan())
+        || var_width.iter().any(|v| v.is_nan())
+        || u_diag.iter().any(|v| v.is_nan())
+    {
+        return Err(GoalCertError::NonFinite);
+    }
+
+    Ok(GoalCertResult {
+        num_queries: q,
+        mean_center,
+        mean_half_width,
+        var_lo,
+        var_hi,
+        var_width,
+        residual: Vec::new(),
+        u_diag,
+    })
+}
+
 /// Evaluate an outward enclosure of the sharp Loewner posterior bounds for an
 /// approximate solve `X ~ K^{-1} B` under `K >= diag(noise_floor) > 0`.
 ///
@@ -221,68 +294,85 @@ pub fn goal_cert_gp_posterior(
         }
     }
 
-    let mut u_diag = vec![0.0f64; m_rhs];
-    for c in 0..m_rhs {
-        u_diag[c] = gram_up(&r_cols[c], noise_floor);
-    }
+    let mut res = eval_bounds_from_cols(
+        m_rhs,
+        noise_floor,
+        k_star_diag,
+        |c| &b_cols[c],
+        |c| &x_cols[c],
+        |c| &r_cols[c],
+    )?;
+    res.residual = residual;
+    Ok(res)
+}
 
-    let mut mean_center = Vec::with_capacity(q);
-    let mut mean_half_width = Vec::with_capacity(q);
-    let mut var_lo = Vec::with_capacity(q);
-    let mut var_hi = Vec::with_capacity(q);
-    let mut var_width = Vec::with_capacity(q);
-
-    for (j, &kss) in k_star_diag.iter().enumerate().take(q) {
-        let col = j + 1;
-        let t_0j = half_b(sum_b(
-            sum_b(
-                dot_bounds(&b_cols[0], &x_cols[col]),
-                dot_xr(&x_cols[0], &r_cols[col]),
-            ),
-            sum_b(
-                dot_bounds(&b_cols[col], &x_cols[0]),
-                dot_xr(&x_cols[col], &r_cols[0]),
-            ),
-        ));
-        let u_0j = cross_bounds(&r_cols[0], &r_cols[col], noise_floor);
-        let u_jj = u_diag[col];
-        let t_jj = sum_b(
-            dot_bounds(&b_cols[col], &x_cols[col]),
-            dot_xr(&x_cols[col], &r_cols[col]),
-        );
-        let rad = radius_up(u_diag[0], u_jj);
-        let mean_lo = add_down(add_down(t_0j.0, half_down(u_0j.0)), -rad);
-        let mean_hi = add_up(add_up(t_0j.1, half_up(u_0j.1)), rad);
-        let (center, half) = enclose(mean_lo, mean_hi);
-        let v_hi = add_up(kss, -t_jj.0);
-        let v_lo = add_down(add_down(kss, -t_jj.1), -u_jj);
-        let width = add_up(v_hi, -v_lo);
-        mean_center.push(center);
-        mean_half_width.push(half);
-        var_lo.push(v_lo);
-        var_hi.push(v_hi);
-        var_width.push(width);
+/// Evaluate an outward enclosure of the sharp Loewner posterior bounds for
+/// **column-major** `K`, `B`, and `X` without any transpose or column-copy overhead.
+///
+/// Layouts (all column-major):
+/// - `k_mat_cm`: `n x n` symmetric covariance matrix `K`
+/// - `b_mat_cm`: `n x m_rhs` RHS matrix `[y, k_*1, ..., k_*q]` (`m_rhs = q + 1 >= 2`)
+/// - `x_mat_cm`: `n x m_rhs` approximate solution matrix `X`
+/// - `noise_floor`: length-`n` strictly positive diagonal lower bound `d_i`
+/// - `k_star_diag`: length-`q` prior query self-covariances `k_{**,j}`
+///
+/// The returned `GoalCertResult::residual` is column-major `n x m_rhs`.
+pub fn goal_cert_gp_posterior_colmajor(
+    k_mat_cm: &[f64],
+    b_mat_cm: &[f64],
+    x_mat_cm: &[f64],
+    noise_floor: &[f64],
+    k_star_diag: &[f64],
+    n: usize,
+    m_rhs: usize,
+) -> Result<GoalCertResult, GoalCertError> {
+    if n == 0 || m_rhs < 2 {
+        return Err(GoalCertError::Shape);
     }
-    if mean_center.iter().any(|v| v.is_nan())
-        || mean_half_width.iter().any(|v| v.is_nan())
-        || var_lo.iter().any(|v| v.is_nan())
-        || var_hi.iter().any(|v| v.is_nan())
-        || var_width.iter().any(|v| v.is_nan())
-        || u_diag.iter().any(|v| v.is_nan())
+    let q = m_rhs - 1;
+    let Some(nn) = n.checked_mul(n) else {
+        return Err(GoalCertError::Shape);
+    };
+    let Some(nm) = n.checked_mul(m_rhs) else {
+        return Err(GoalCertError::Shape);
+    };
+    if k_mat_cm.len() != nn
+        || b_mat_cm.len() != nm
+        || x_mat_cm.len() != nm
+        || noise_floor.len() != n
+        || k_star_diag.len() != q
     {
+        return Err(GoalCertError::Shape);
+    }
+    if noise_floor.iter().any(|&d| !d.is_finite() || d <= 0.0) {
+        return Err(GoalCertError::InvalidNoiseFloor);
+    }
+    if k_star_diag.iter().any(|&v| !v.is_finite()) {
         return Err(GoalCertError::NonFinite);
     }
 
-    Ok(GoalCertResult {
-        num_queries: q,
-        mean_center,
-        mean_half_width,
-        var_lo,
-        var_hi,
-        var_width,
-        residual,
-        u_diag,
-    })
+    // 1. Exact single-rounding column-major residual R = B - K X via transpose duality.
+    let mut residual_cm = vec![0.0f64; nm];
+    gemm_exact_residual_colmajor(k_mat_cm, x_mat_cm, b_mat_cm, n, n, m_rhs, &mut residual_cm)
+        .map_err(|e| match e {
+            DenseResidualError::Shape => GoalCertError::Shape,
+            DenseResidualError::NonFinite => GoalCertError::NonFinite,
+        })?;
+    if residual_cm.iter().any(|v| !v.is_finite()) {
+        return Err(GoalCertError::NonFinite);
+    }
+
+    // 2. Borrow contiguous columns directly (zero transpose copies!).
+    let mut res = eval_bounds_from_cols(
+        m_rhs,
+        noise_floor,
+        k_star_diag,
+        |c| &b_mat_cm[c * n..(c + 1) * n],
+        |c| &x_mat_cm[c * n..(c + 1) * n],
+        |c| &residual_cm[c * n..(c + 1) * n],
+    )?;
+    res.residual = residual_cm;
+    Ok(res)
 }
 
 #[inline]
@@ -318,6 +408,7 @@ fn sqrt_nonneg(x: f64) -> f64 {
 // Outward rounding of the sharp Loewner interval. A nonzero residual entry
 // is widened by one ulp first. An exact zero stays zero, so a zero column
 // keeps a zero width when the collective subnormal mass flushes to zero.
+#[inline(always)]
 fn next_up(x: f64) -> f64 {
     if x.is_nan() || x == f64::INFINITY {
         return x;
@@ -332,6 +423,7 @@ fn next_up(x: f64) -> f64 {
         f64::from_bits(bits - 1)
     }
 }
+#[inline(always)]
 fn next_down(x: f64) -> f64 {
     if x.is_nan() || x == f64::NEG_INFINITY {
         return x;
@@ -346,6 +438,7 @@ fn next_down(x: f64) -> f64 {
         f64::from_bits(bits - 1)
     }
 }
+#[inline(always)]
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let bp = s - a;
@@ -354,6 +447,7 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let da = a - ap;
     (s, da + db)
 }
+#[inline(always)]
 fn add_up(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         return f64::NAN;
@@ -371,6 +465,7 @@ fn add_up(a: f64, b: f64) -> f64 {
     }
     if e > 0.0 { next_up(s) } else { s }
 }
+#[inline(always)]
 fn add_down(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         return f64::NAN;
@@ -388,6 +483,7 @@ fn add_down(a: f64, b: f64) -> f64 {
     }
     if e < 0.0 { next_down(s) } else { s }
 }
+#[inline(always)]
 fn product_residual_trusted(a: f64, b: f64) -> bool {
     if a == 0.0 || b == 0.0 {
         return true;
@@ -408,6 +504,7 @@ fn product_residual_trusted(a: f64, b: f64) -> bool {
     }
     true
 }
+#[inline(always)]
 fn mul_up(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         return f64::NAN;
@@ -431,6 +528,7 @@ fn mul_up(a: f64, b: f64) -> f64 {
         p
     }
 }
+#[inline(always)]
 fn mul_down(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         return f64::NAN;
@@ -506,6 +604,7 @@ fn sqrt_up(x: f64) -> f64 {
     }
     f64::INFINITY
 }
+#[inline(always)]
 fn half_up(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
@@ -513,6 +612,7 @@ fn half_up(x: f64) -> f64 {
     let p = x * 0.5;
     if p + p == x { p } else { next_up(p) }
 }
+#[inline(always)]
 fn half_down(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
@@ -520,6 +620,7 @@ fn half_down(x: f64) -> f64 {
     let p = x * 0.5;
     if p + p == x { p } else { next_down(p) }
 }
+#[inline(always)]
 fn reciprocal_fma_trusted(d: f64, inv: f64) -> bool {
     let ed = floor_log2(d.abs());
     let ei = floor_log2(inv.abs());
@@ -533,6 +634,7 @@ fn reciprocal_fma_trusted(d: f64, inv: f64) -> bool {
         (-479..=479).contains(&ed) && (-479..=479).contains(&ei)
     }
 }
+#[inline(always)]
 fn inv_up(d: f64) -> f64 {
     let inv = 1.0 / d;
     if !inv.is_finite() {
@@ -545,6 +647,7 @@ fn inv_up(d: f64) -> f64 {
         inv
     }
 }
+#[inline(always)]
 fn inv_down(d: f64) -> f64 {
     let inv = 1.0 / d;
     if !inv.is_finite() {
@@ -559,6 +662,7 @@ fn inv_down(d: f64) -> f64 {
         inv
     }
 }
+#[inline(always)]
 fn floor_log2(x: f64) -> i32 {
     let b = x.to_bits() & 0x7fff_ffff_ffff_ffff;
     let exp = ((b >> 52) & 0x7ff) as i32;
@@ -600,6 +704,7 @@ fn zero_residual_u_up(zeros: u64, d_min: f64) -> f64 {
     }
     pow2(exp)
 }
+#[inline(always)]
 fn widen_rn(v: f64) -> (f64, f64) {
     if v == 0.0 {
         return (0.0, 0.0);
@@ -609,9 +714,11 @@ fn widen_rn(v: f64) -> (f64, f64) {
     }
     (next_down(v), next_up(v))
 }
+#[inline(always)]
 fn prod_bounds(a: f64, b: f64) -> (f64, f64) {
     (mul_down(a, b), mul_up(a, b))
 }
+#[inline(always)]
 fn scale_interval(lo: f64, hi: f64, inv_lo: f64, inv_hi: f64) -> (f64, f64) {
     if lo == 0.0 && hi == 0.0 {
         return (0.0, 0.0);
@@ -644,6 +751,7 @@ fn scale_interval(lo: f64, hi: f64, inv_lo: f64, inv_hi: f64) -> (f64, f64) {
     };
     (tlo, thi)
 }
+#[inline(always)]
 fn term_up_interval(lo: f64, hi: f64, d: f64) -> f64 {
     let a = mul_up(lo, lo);
     let b = mul_up(hi, hi);
@@ -660,7 +768,8 @@ fn term_up_interval(lo: f64, hi: f64, d: f64) -> f64 {
     }
     mul_up(sq, inv)
 }
-fn gram_up(r: &[f64], d: &[f64]) -> f64 {
+#[inline(always)]
+fn gram_up_impl(r: &[f64], d: &[f64]) -> f64 {
     let mut s = 0.0;
     let mut zeros = 0u64;
     let mut d_min = f64::INFINITY;
@@ -680,7 +789,22 @@ fn gram_up(r: &[f64], d: &[f64]) -> f64 {
     }
     s
 }
-fn cross_bounds(r0: &[f64], r1: &[f64], d: &[f64]) -> (f64, f64) {
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn gram_up_fma(r: &[f64], d: &[f64]) -> f64 {
+    gram_up_impl(r, d)
+}
+#[inline]
+fn gram_up(r: &[f64], d: &[f64]) -> f64 {
+    #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+    if std::is_x86_feature_detected!("fma") {
+        // Safety: runtime check confirmed hardware FMA.
+        return unsafe { gram_up_fma(r, d) };
+    }
+    gram_up_impl(r, d)
+}
+#[inline(always)]
+fn cross_bounds_impl(r0: &[f64], r1: &[f64], d: &[f64]) -> (f64, f64) {
     let mut lo = 0.0;
     let mut hi = 0.0;
     for i in 0..r0.len() {
@@ -705,7 +829,22 @@ fn cross_bounds(r0: &[f64], r1: &[f64], d: &[f64]) -> (f64, f64) {
     }
     (lo, hi)
 }
-fn dot_bounds(a: &[f64], b: &[f64]) -> (f64, f64) {
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn cross_bounds_fma(r0: &[f64], r1: &[f64], d: &[f64]) -> (f64, f64) {
+    cross_bounds_impl(r0, r1, d)
+}
+#[inline]
+fn cross_bounds(r0: &[f64], r1: &[f64], d: &[f64]) -> (f64, f64) {
+    #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+    if std::is_x86_feature_detected!("fma") {
+        // Safety: runtime check confirmed hardware FMA.
+        return unsafe { cross_bounds_fma(r0, r1, d) };
+    }
+    cross_bounds_impl(r0, r1, d)
+}
+#[inline(always)]
+fn dot_bounds_impl(a: &[f64], b: &[f64]) -> (f64, f64) {
     let mut lo = 0.0;
     let mut hi = 0.0;
     for i in 0..a.len() {
@@ -715,7 +854,22 @@ fn dot_bounds(a: &[f64], b: &[f64]) -> (f64, f64) {
     }
     (lo, hi)
 }
-fn dot_xr(x: &[f64], r: &[f64]) -> (f64, f64) {
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn dot_bounds_fma(a: &[f64], b: &[f64]) -> (f64, f64) {
+    dot_bounds_impl(a, b)
+}
+#[inline]
+fn dot_bounds(a: &[f64], b: &[f64]) -> (f64, f64) {
+    #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+    if std::is_x86_feature_detected!("fma") {
+        // Safety: runtime check confirmed hardware FMA.
+        return unsafe { dot_bounds_fma(a, b) };
+    }
+    dot_bounds_impl(a, b)
+}
+#[inline(always)]
+fn dot_xr_impl(x: &[f64], r: &[f64]) -> (f64, f64) {
     let mut lo = 0.0;
     let mut hi = 0.0;
     for i in 0..x.len() {
@@ -728,6 +882,20 @@ fn dot_xr(x: &[f64], r: &[f64]) -> (f64, f64) {
         hi = add_up(hi, phi);
     }
     (lo, hi)
+}
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn dot_xr_fma(x: &[f64], r: &[f64]) -> (f64, f64) {
+    dot_xr_impl(x, r)
+}
+#[inline]
+fn dot_xr(x: &[f64], r: &[f64]) -> (f64, f64) {
+    #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+    if std::is_x86_feature_detected!("fma") {
+        // Safety: runtime check confirmed hardware FMA.
+        return unsafe { dot_xr_fma(x, r) };
+    }
+    dot_xr_impl(x, r)
 }
 fn sum_b(x: (f64, f64), y: (f64, f64)) -> (f64, f64) {
     (add_down(x.0, y.0), add_up(x.1, y.1))
@@ -1015,6 +1183,226 @@ pub fn goal_cert_pcg_refine(
             for i in 0..n {
                 let idx = i * m_rhs + col;
                 p[idx] = z[idx] + beta * p[idx];
+            }
+            rz[col] = rz_new;
+        }
+        rounds_used += 1;
+    };
+    Ok(refined)
+}
+
+/// Apply `M^{-1} = (L L^T)^{-1}` to the active columns of a **column-major** RHS,
+/// where `l_mat_cm` is column-major lower triangular (`L(i, j)` at `j * n + i`).
+/// Both forward (AXPY) and backward (SIMD `dot2`) triangular solves operate with
+/// 100% unit-stride contiguous memory access.
+fn llt_apply_cm(
+    l_mat_cm: &[f64],
+    rhs_cm: &[f64],
+    n: usize,
+    m: usize,
+    active: &[bool],
+    out_cm: &mut [f64],
+) -> Result<(), GoalCertError> {
+    let mut z = vec![0.0; n];
+    for col in 0..m {
+        if !active[col] {
+            continue;
+        }
+        z.copy_from_slice(&rhs_cm[col * n..(col + 1) * n]);
+        for j in 0..n {
+            let piv = l_mat_cm[j * n + j];
+            if !piv.is_finite() || piv <= 0.0 {
+                return Err(GoalCertError::PivotBreakdown(j));
+            }
+            if !z[j].is_finite() {
+                return Err(GoalCertError::NonFinite);
+            }
+            let zj = z[j] / piv;
+            if !zj.is_finite() {
+                return Err(GoalCertError::NonFinite);
+            }
+            z[j] = zj;
+            let l_sub = &l_mat_cm[j * n + j + 1..(j + 1) * n];
+            for (zi, &lij) in z[j + 1..].iter_mut().zip(l_sub.iter()) {
+                *zi -= lij * zj;
+            }
+        }
+        let x_col = &mut out_cm[col * n..(col + 1) * n];
+        for i in (0..n).rev() {
+            let l_sub = &l_mat_cm[i * n + i + 1..(i + 1) * n];
+            let dot = dot2(l_sub, &x_col[i + 1..n]);
+            let piv = l_mat_cm[i * n + i];
+            let xi = (z[i] - dot) / piv;
+            if !xi.is_finite() {
+                return Err(GoalCertError::NonFinite);
+            }
+            x_col[i] = xi;
+        }
+    }
+    Ok(())
+}
+
+fn matvec_active_cm(
+    k_mat_cm: &[f64],
+    p_cm: &[f64],
+    q_cm: &mut [f64],
+    n: usize,
+    m: usize,
+    active: &[bool],
+) {
+    for col in 0..m {
+        let q_col = &mut q_cm[col * n..(col + 1) * n];
+        if !active[col] {
+            q_col.fill(0.0);
+            continue;
+        }
+        let p_col = &p_cm[col * n..(col + 1) * n];
+        gemv_dot2_colmajor(k_mat_cm, n, n, p_col, q_col);
+    }
+}
+
+/// Goal-certified preconditioned CG on **column-major** `K`, `L`, and `B`
+/// without any row-major transpose or column-copy overhead.
+///
+/// Uses unit-stride column-major triangular solves, SIMD `dot2` inner products,
+/// cache-blocked column-major `gemv_dot2_colmajor` for `K * p`, and zero-copy
+/// [`goal_cert_gp_posterior_colmajor`] certificates.
+#[allow(clippy::too_many_arguments)]
+pub fn goal_cert_pcg_refine_colmajor(
+    k_mat_cm: &[f64],
+    sigma2: &[f64],
+    l_mat_cm: &[f64],
+    b_mat_cm: &[f64],
+    k_star_star: &[f64],
+    tau_mu: f64,
+    tau_var: f64,
+    max_rounds: usize,
+    n: usize,
+    m_rhs: usize,
+) -> Result<GoalCertRefineResult, GoalCertError> {
+    if n == 0 || m_rhs < 2 {
+        return Err(GoalCertError::Shape);
+    }
+    let Some(nn) = n.checked_mul(n) else {
+        return Err(GoalCertError::Shape);
+    };
+    let Some(nm) = n.checked_mul(m_rhs) else {
+        return Err(GoalCertError::Shape);
+    };
+    if k_mat_cm.len() != nn
+        || l_mat_cm.len() != nn
+        || b_mat_cm.len() != nm
+        || sigma2.len() != n
+        || k_star_star.len() != m_rhs - 1
+    {
+        return Err(GoalCertError::Shape);
+    }
+    if !tau_mu.is_finite() || !tau_var.is_finite() || tau_mu < 0.0 || tau_var < 0.0 {
+        return Err(GoalCertError::NonFinite);
+    }
+    first_pivot_breakdown(l_mat_cm, n)?;
+
+    let mut x = vec![0.0; nm];
+    let all_on = vec![true; m_rhs];
+    llt_apply_cm(l_mat_cm, b_mat_cm, n, m_rhs, &all_on, &mut x)?;
+
+    let mut p = vec![0.0; nm];
+    let mut z = vec![0.0; nm];
+    let mut q_mat = vec![0.0; nm];
+    let mut working_r = vec![0.0; nm];
+    let mut rz = vec![0.0; m_rhs];
+    let mut have_dir = vec![false; m_rhs];
+    let mut rounds_used = 0usize;
+    let mut column_updates = 0usize;
+
+    let refined = loop {
+        let cert =
+            goal_cert_gp_posterior_colmajor(k_mat_cm, b_mat_cm, &x, sigma2, k_star_star, n, m_rhs)?;
+        let active = selective_active(&cert, tau_mu, tau_var);
+        let n_active = active.iter().filter(|flag| **flag).count();
+        if n_active == 0 {
+            break GoalCertRefineResult {
+                bounds: cert,
+                rounds_used,
+                column_updates,
+                converged: true,
+            };
+        }
+        if rounds_used >= max_rounds {
+            break GoalCertRefineResult {
+                bounds: cert,
+                rounds_used,
+                column_updates,
+                converged: false,
+            };
+        }
+        let mut need_init = vec![false; m_rhs];
+        let mut any_init = false;
+        for col in 0..m_rhs {
+            if active[col] && !have_dir[col] {
+                need_init[col] = true;
+                any_init = true;
+                working_r[col * n..(col + 1) * n]
+                    .copy_from_slice(&cert.residual[col * n..(col + 1) * n]);
+            }
+        }
+        if any_init {
+            llt_apply_cm(l_mat_cm, &working_r, n, m_rhs, &need_init, &mut z)?;
+            for col in 0..m_rhs {
+                if !need_init[col] {
+                    continue;
+                }
+                let r_col = &working_r[col * n..(col + 1) * n];
+                let z_col = &z[col * n..(col + 1) * n];
+                p[col * n..(col + 1) * n].copy_from_slice(z_col);
+                rz[col] = dot2(r_col, z_col);
+                have_dir[col] = true;
+            }
+        }
+
+        matvec_active_cm(k_mat_cm, &p, &mut q_mat, n, m_rhs, &active);
+        for col in 0..m_rhs {
+            if !active[col] {
+                continue;
+            }
+            let p_col = &p[col * n..(col + 1) * n];
+            let q_col = &q_mat[col * n..(col + 1) * n];
+            let pq = dot2(p_col, q_col);
+            let alpha = if pq > 0.0 && rz[col].is_finite() {
+                rz[col] / pq
+            } else {
+                0.0
+            };
+            if !alpha.is_finite() {
+                return Err(GoalCertError::NonFinite);
+            }
+            let x_col = &mut x[col * n..(col + 1) * n];
+            let r_col = &mut working_r[col * n..(col + 1) * n];
+            for i in 0..n {
+                x_col[i] += alpha * p_col[i];
+                r_col[i] -= alpha * q_col[i];
+            }
+            column_updates += 1;
+        }
+        llt_apply_cm(l_mat_cm, &working_r, n, m_rhs, &active, &mut z)?;
+        for col in 0..m_rhs {
+            if !active[col] {
+                continue;
+            }
+            let r_col = &working_r[col * n..(col + 1) * n];
+            let z_col = &z[col * n..(col + 1) * n];
+            let rz_new = dot2(r_col, z_col);
+            let beta = if rz[col] != 0.0 && rz[col].is_finite() {
+                rz_new / rz[col]
+            } else {
+                0.0
+            };
+            if !beta.is_finite() {
+                return Err(GoalCertError::NonFinite);
+            }
+            let p_col = &mut p[col * n..(col + 1) * n];
+            for i in 0..n {
+                p_col[i] = z_col[i] + beta * p_col[i];
             }
             rz[col] = rz_new;
         }
@@ -1536,5 +1924,118 @@ mod tests {
         nan_bounds.mean_half_width[0] = f64::NAN;
         assert!(nan_bounds.max_mean_half_width().is_nan());
         assert_eq!(nan_bounds.unfinished_queries(1.0e-9, 1.0e-9), vec![0]);
+    }
+
+    #[test]
+    fn goal_cert_colmajor_matches_rowmajor_posterior_and_pcg() {
+        let n = 6usize;
+        let q = 3usize;
+        let m_rhs = q + 1;
+        let mut k_rm = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let d = (i as f64 - j as f64) * 0.45;
+                k_rm[i * n + j] = (-0.5 * d * d).exp() + if i == j { 0.05 } else { 0.0 };
+            }
+        }
+        let mut b_rm = vec![0.0; n * m_rhs];
+        for i in 0..n {
+            b_rm[i * m_rhs] = ((i + 1) as f64 * 0.7).sin();
+            for j in 0..q {
+                let d = (i as f64 - (j as f64 + 0.35)) * 0.45;
+                b_rm[i * m_rhs + (j + 1)] = (-0.5 * d * d).exp();
+            }
+        }
+        let k_star = vec![1.05; q];
+        let noise = vec![0.05; n];
+
+        let l_rm = cholesky_lower(&k_rm, n);
+        // Perturbed preconditioner L_coarse so PCG performs >0 refinement rounds.
+        let mut k_coarse = k_rm.clone();
+        for i in 0..n {
+            k_coarse[i * n + i] += 0.25;
+        }
+        let l_coarse_rm = cholesky_lower(&k_coarse, n);
+
+        let mut x_approx_rm = vec![0.0; n * m_rhs];
+        for c in 0..m_rhs {
+            let b_col: Vec<f64> = (0..n).map(|i| b_rm[i * m_rhs + c]).collect();
+            let x_col = chol_solve_col(&l_rm, &b_col, n);
+            for i in 0..n {
+                x_approx_rm[i * m_rhs + c] = x_col[i] + 1.0e-3 * ((i + c) as f64 - 2.0);
+            }
+        }
+
+        let transpose = |src: &[f64], rows: usize, cols: usize| {
+            let mut dst = vec![0.0; rows * cols];
+            for i in 0..rows {
+                for j in 0..cols {
+                    dst[j * rows + i] = src[i * cols + j];
+                }
+            }
+            dst
+        };
+        let k_cm = transpose(&k_rm, n, n);
+        let b_cm = transpose(&b_rm, n, m_rhs);
+        let x_cm = transpose(&x_approx_rm, n, m_rhs);
+        let l_coarse_cm = transpose(&l_coarse_rm, n, n);
+
+        let cert_rm =
+            goal_cert_gp_posterior(&k_rm, &b_rm, &x_approx_rm, &noise, &k_star, n, m_rhs).unwrap();
+        let cert_cm =
+            goal_cert_gp_posterior_colmajor(&k_cm, &b_cm, &x_cm, &noise, &k_star, n, m_rhs)
+                .unwrap();
+        for j in 0..q {
+            assert_eq!(
+                cert_cm.mean_center[j].to_bits(),
+                cert_rm.mean_center[j].to_bits()
+            );
+            assert_eq!(
+                cert_cm.mean_half_width[j].to_bits(),
+                cert_rm.mean_half_width[j].to_bits()
+            );
+            assert_eq!(cert_cm.var_lo[j].to_bits(), cert_rm.var_lo[j].to_bits());
+            assert_eq!(cert_cm.var_hi[j].to_bits(), cert_rm.var_hi[j].to_bits());
+            assert_eq!(
+                cert_cm.var_width[j].to_bits(),
+                cert_rm.var_width[j].to_bits()
+            );
+        }
+
+        let ref_rm = goal_cert_pcg_refine(
+            &k_rm,
+            &noise,
+            &l_coarse_rm,
+            &b_rm,
+            &k_star,
+            1.0e-10,
+            1.0e-10,
+            24,
+            n,
+            m_rhs,
+        )
+        .unwrap();
+        let ref_cm = goal_cert_pcg_refine_colmajor(
+            &k_cm,
+            &noise,
+            &l_coarse_cm,
+            &b_cm,
+            &k_star,
+            1.0e-10,
+            1.0e-10,
+            24,
+            n,
+            m_rhs,
+        )
+        .unwrap();
+        assert!(ref_rm.converged && ref_cm.converged);
+        assert!(ref_cm.rounds_used > 0);
+        for j in 0..q {
+            assert!((ref_cm.bounds.mean_center[j] - ref_rm.bounds.mean_center[j]).abs() < 1.0e-9);
+            assert!(ref_cm.bounds.mean_half_width[j] <= 1.0e-10);
+            assert!(ref_cm.bounds.var_width[j] <= 1.0e-10);
+            assert!((ref_cm.bounds.var_lo[j] - ref_rm.bounds.var_lo[j]).abs() < 1.0e-9);
+            assert!((ref_cm.bounds.var_hi[j] - ref_rm.bounds.var_hi[j]).abs() < 1.0e-9);
+        }
     }
 }

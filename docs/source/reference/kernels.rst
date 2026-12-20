@@ -150,13 +150,14 @@ Module summary
 
 - ``rgsafemath_core::eft``: ``two_sum``, ``fast_two_sum``, ``two_prod``, ``two_prod_fma``.
   Also ``exact_fma_ro``, ``Sum2``, ``Neumaier``, ``sum2``, ``dot2``, ``sum_k``, ``dot_k``.
-  Matrix EFTs: ``gemv_dot2``, ``gemm_dot2``, and ``csr_dot2_residual``.
+  Matrix EFTs: ``gemv_dot2``, ``gemv_dot2_colmajor``, ``gemm_dot2``,
+  ``gemm_dot2_colmajor``, and ``csr_dot2_residual``.
   Runtime sentinel: ``verify_no_fp_contraction``.
 
 - ``rgsafemath_core::ozaki``: ``OzakiMode``, ``OzakiGemm``, ``ozaki2_gemm``,
-  ``ozaki2_gemm_into``,
-  ``ozaki2_dot``, ``gram_upper_u64``, ``gram_upper_f64``, ``gram_upper_f64_simd``,
-  ``gram_upper_ozaki_ii``, ``u64_values_fit_f64``.
+  ``ozaki2_gemm_colmajor``, ``ozaki2_gemm_into``,
+  ``ozaki2_gemm_into_colmajor``, ``ozaki2_dot``, ``gram_upper_u64``, ``gram_upper_f64``,
+  ``gram_upper_f64_simd``, ``gram_upper_ozaki_ii``, ``u64_values_fit_f64``.
 
 - ``rgsafemath_core::elem``: ``ln_reduced``, ``ln_certified``, ``ln1p_certified``,
   ``exp_certified``, ``exp_certified_slice``, ``expm1_certified``,
@@ -180,15 +181,18 @@ Module summary
   AVX-512F embedded rounding runs when compiled in with ``portable`` off.
   All other builds, including ``no_std``, use the portable residual path.
 
-- ``rgsafemath_core::exact``: ``gemm_exact_residual``, ``DenseResidualError``.
+- ``rgsafemath_core::exact``: ``gemm_exact_residual``, ``gemm_exact_residual_colmajor``,
+  ``DenseResidualError``.
 
 - ``rgsafemath_core::goal_cert``:
-  ``goal_cert_gp_posterior``, ``goal_cert_pcg_refine``, ``GoalCertResult``,
-  ``GoalCertGpBounds``, ``GoalCertRefineResult``, ``GoalCertError``.
+  ``goal_cert_gp_posterior``, ``goal_cert_gp_posterior_colmajor``, ``goal_cert_pcg_refine``,
+  ``goal_cert_pcg_refine_colmajor``, ``GoalCertResult``, ``GoalCertGpBounds``,
+  ``GoalCertRefineResult``, ``GoalCertError``.
 
 - ``rgsafemath_core::centered_crt``: ``CenterMode`` and ``ExactGemmSelect``.
   Integer CRT: ``centered_crt_gemm_i64`` and ``centered_crt_recommended_mode``.
-  Dispatch: ``exact_gemm_dispatch`` and ``output_lattice_exact_gemm``.
+  Dispatch: ``exact_gemm_dispatch``, ``exact_gemm_dispatch_colmajor``, and
+  ``output_lattice_exact_gemm``.
   Residues: ``output_lattice_pack_residues``, ``output_lattice_mod_add_inplace``.
   Finalize: ``output_lattice_finalize_from_residues``.
 
@@ -244,7 +248,9 @@ Module summary
   Angles: ``angle_rad``, ``acute_angle_rad``, and ``subspace_angles_rad``.
   Stats: ``WelfordState``, ``welford_stats``, and ``chan_merge``.
   Polynomials: ``comp_horner`` and ``comp_clenshaw``.
-  Norms and scaling: ``blue_norm2`` and ``ruiz_equilibrate``.
+  Norms and scaling:
+  ``blue_norm2`` (single-pass AVX-512F/AVX2+FMA with Blue fallback), ``blue_norm2_rows``,
+  ``ruiz_equilibrate``, and ``ruiz_equilibrate_colmajor``.
   Orthogonalization: ``safe_givens`` and ``mgs2_reorthogonalize``.
   Exact sums: ``fast_acc_sum``, ``exact_sum_sign``, and ``fab_sum``.
 

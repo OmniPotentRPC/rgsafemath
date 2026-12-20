@@ -392,6 +392,84 @@ inline OzakiGemmResult ozaki2_gemm(
     return res;
 }
 
+/// Column-major `C = A * B` with `A` stored `m x k` and `B` stored `k x n`.
+inline OzakiGemmResult ozaki2_gemm_cm(
+    const double *a, const double *b, std::size_t m, std::size_t k, std::size_t n) {
+    const char *what = "rgsafemath::ozaki2_gemm_cm failed";
+    (void)detail::checked_prod(m, k, what);
+    (void)detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    OzakiGemmResult res;
+    res.value.resize(mn);
+    res.abs_bound.resize(mn);
+    const int32_t rc = rgsafemath_ozaki2_gemm_cm(
+        a,
+        b,
+        m,
+        k,
+        n,
+        mn == 0 ? nullptr : res.value.data(),
+        mn == 0 ? nullptr : res.abs_bound.data());
+    if (rc != RGSAFEMATH_OK) {
+        throw std::invalid_argument(what);
+    }
+    return res;
+}
+
+/// Row-major compensated matrix-vector product `out = A * x`.
+inline void gemv_dot2(
+    const double *a, std::size_t m, std::size_t k, const double *x, double *out) {
+    const char *what = "rgsafemath::gemv_dot2 failed";
+    const std::size_t mk = detail::checked_prod(m, k, what);
+    detail::require_disjoint(a, mk, out, m, sizeof(double), what);
+    detail::require_disjoint(x, k, out, m, sizeof(double), what);
+    detail::require_ok(rgsafemath_gemv_dot2(a, m, k, x, out), what);
+}
+
+/// Column-major compensated matrix-vector product `out = A * x`.
+inline void gemv_dot2_cm(
+    const double *a, std::size_t m, std::size_t k, const double *x, double *out) {
+    const char *what = "rgsafemath::gemv_dot2_cm failed";
+    const std::size_t mk = detail::checked_prod(m, k, what);
+    detail::require_disjoint(a, mk, out, m, sizeof(double), what);
+    detail::require_disjoint(x, k, out, m, sizeof(double), what);
+    detail::require_ok(rgsafemath_gemv_dot2_cm(a, m, k, x, out), what);
+}
+
+/// Row-major compensated matrix-matrix product `out = A * B`.
+inline void gemm_dot2(
+    const double *a,
+    const double *b,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n,
+    double *out) {
+    const char *what = "rgsafemath::gemm_dot2 failed";
+    const std::size_t mk = detail::checked_prod(m, k, what);
+    const std::size_t kn = detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    detail::require_disjoint(a, mk, out, mn, sizeof(double), what);
+    detail::require_disjoint(b, kn, out, mn, sizeof(double), what);
+    detail::require_ok(rgsafemath_gemm_dot2(a, b, m, k, n, out), what);
+}
+
+/// Column-major compensated matrix-matrix product `out = A * B`.
+inline void gemm_dot2_cm(
+    const double *a,
+    const double *b,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n,
+    double *out) {
+    const char *what = "rgsafemath::gemm_dot2_cm failed";
+    const std::size_t mk = detail::checked_prod(m, k, what);
+    const std::size_t kn = detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    detail::require_disjoint(a, mk, out, mn, sizeof(double), what);
+    detail::require_disjoint(b, kn, out, mn, sizeof(double), what);
+    detail::require_ok(rgsafemath_gemm_dot2_cm(a, b, m, k, n, out), what);
+}
+
 /// Move-only RAII wrapper for opt-in logical-order binary64 reductions (`RGO1`).
 ///
 /// Order-independent exact summation (`repro_sum` / `ReproAcc`) remains the
@@ -496,6 +574,25 @@ inline std::vector<double> gemm_exact_residual(
     std::vector<double> out(mn);
     detail::require_ok(
         rgsafemath_gemm_exact_residual(a, b, c, m, k, n, out.empty() ? nullptr : out.data()),
+        what);
+    return out;
+}
+
+/// Exact column-major dense residual `C - A * B` with a single nearest-even rounding.
+inline std::vector<double> gemm_exact_residual_cm(
+    const double *a,
+    const double *b,
+    const double *c,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n) {
+    const char *what = "rgsafemath::gemm_exact_residual_cm failed";
+    (void)detail::checked_prod(m, k, what);
+    (void)detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    std::vector<double> out(mn);
+    detail::require_ok(
+        rgsafemath_gemm_exact_residual_cm(a, b, c, m, k, n, out.empty() ? nullptr : out.data()),
         what);
     return out;
 }
@@ -700,6 +797,52 @@ inline GoalCertGpPosterior goal_cert_gp_posterior(
     return out;
 }
 
+/// Column-major sharp Loewner posterior bounds (`K`, `B`, `X` column-major).
+inline GoalCertGpPosterior goal_cert_gp_posterior_cm(
+    const double *k_mat,
+    const double *b_mat,
+    const double *x_mat,
+    const double *noise_floor,
+    const double *k_star_diag,
+    std::size_t n,
+    std::size_t m_rhs,
+    double tau_mu = 0.0,
+    double tau_var = 0.0,
+    bool write_unfinished = false) {
+    if (m_rhs < 2) {
+        throw std::invalid_argument("rgsafemath::goal_cert_gp_posterior_cm failed");
+    }
+    const std::size_t q = m_rhs - 1;
+    GoalCertGpPosterior out;
+    out.mean_center.resize(q);
+    out.mean_half_width.resize(q);
+    out.var_lo.resize(q);
+    out.var_hi.resize(q);
+    out.var_width.resize(q);
+    if (write_unfinished) {
+        out.unfinished.resize(q);
+    }
+    detail::require_ok(
+        rgsafemath_goal_cert_gp_posterior_cm(
+            k_mat,
+            b_mat,
+            x_mat,
+            noise_floor,
+            k_star_diag,
+            n,
+            m_rhs,
+            tau_mu,
+            tau_var,
+            out.mean_center.data(),
+            out.mean_half_width.data(),
+            out.var_lo.data(),
+            out.var_hi.data(),
+            out.var_width.data(),
+            write_unfinished ? out.unfinished.data() : nullptr),
+        "rgsafemath::goal_cert_gp_posterior_cm failed");
+    return out;
+}
+
 struct GoalCertRefine {
     GoalCertGpPosterior bounds;
     std::size_t rounds_used = 0;
@@ -754,6 +897,54 @@ inline GoalCertRefine goal_cert_pcg_refine(
     return out;
 }
 
+/// Column-major goal-certified PCG (`K`, `L`, `B` column-major).
+inline GoalCertRefine goal_cert_pcg_refine_cm(
+    const double *k_mat,
+    const double *sigma2,
+    const double *l_mat,
+    const double *b_mat,
+    const double *k_star_star,
+    double tau_mu,
+    double tau_var,
+    std::size_t max_rounds,
+    std::size_t n,
+    std::size_t m_rhs) {
+    if (m_rhs < 2) {
+        throw std::invalid_argument("rgsafemath::goal_cert_pcg_refine_cm failed");
+    }
+    const std::size_t q = m_rhs - 1;
+    GoalCertRefine out;
+    out.bounds.mean_center.resize(q);
+    out.bounds.mean_half_width.resize(q);
+    out.bounds.var_lo.resize(q);
+    out.bounds.var_hi.resize(q);
+    out.bounds.var_width.resize(q);
+    std::int32_t converged = 0;
+    detail::require_gev(
+        rgsafemath_goal_cert_pcg_refine_cm(
+            k_mat,
+            sigma2,
+            l_mat,
+            b_mat,
+            k_star_star,
+            tau_mu,
+            tau_var,
+            max_rounds,
+            n,
+            m_rhs,
+            out.bounds.mean_center.data(),
+            out.bounds.mean_half_width.data(),
+            out.bounds.var_lo.data(),
+            out.bounds.var_hi.data(),
+            out.bounds.var_width.data(),
+            &out.rounds_used,
+            &out.column_updates,
+            &converged),
+        "rgsafemath::goal_cert_pcg_refine_cm failed");
+    out.converged = converged != 0;
+    return out;
+}
+
 inline std::vector<double> exact_gemm(
     const double *a,
     const double *b,
@@ -773,9 +964,38 @@ inline std::vector<double> exact_gemm(
     return out;
 }
 
+/// Column-major selectable same-bit exact binary64 GEMM (`A * B`).
+inline std::vector<double> exact_gemm_cm(
+    const double *a,
+    const double *b,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n,
+    ExactGemmBackend backend = ExactGemmBackend::Auto) {
+    const char *what = "rgsafemath::exact_gemm_cm failed";
+    (void)detail::checked_prod(m, k, what);
+    (void)detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    std::vector<double> out(mn);
+    detail::require_ok(
+        rgsafemath_exact_gemm_cm(
+            a, b, m, k, n, static_cast<std::uint32_t>(backend), out.empty() ? nullptr : out.data()),
+        what);
+    return out;
+}
+
 /// Overflow-free Euclidean 2-norm (Blue 1978 / Kahan).
 inline double blue_norm2(const double *x, std::size_t n) noexcept {
     return rgsafemath_blue_norm2(x, n);
+}
+
+/// Batched Euclidean 2-norms for each row of a contiguous row-major `rows x cols` matrix.
+inline void blue_norm2_rows(
+    const double *data, std::size_t rows, std::size_t cols, double *out) {
+    const char *what = "rgsafemath::blue_norm2_rows failed";
+    const std::size_t total = detail::checked_prod(rows, cols, what);
+    detail::require_disjoint(data, total, out, rows, sizeof(double), what);
+    detail::require_ok(rgsafemath_blue_norm2_rows(data, rows, cols, out), what);
 }
 
 /// Singularity-free angle in `[0, pi]` between `x` and `y`.
@@ -922,6 +1142,24 @@ inline void ruiz_equilibrate(
     detail::require_disjoint(out_dr, m, out_dc, n, sizeof(double), what);
     detail::require_ok(
         rgsafemath_ruiz_equilibrate(a, m, n, max_iters, tol, out_dr, out_dc), what);
+}
+
+/// Two-sided Ruiz infinity-norm equilibration on a column-major `m x n` matrix.
+inline void ruiz_equilibrate_cm(
+    double *a,
+    std::size_t m,
+    std::size_t n,
+    std::size_t max_iters,
+    double tol,
+    double *out_dr,
+    double *out_dc) {
+    const char *what = "rgsafemath::ruiz_equilibrate_cm failed";
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    detail::require_disjoint(a, mn, out_dr, m, sizeof(double), what);
+    detail::require_disjoint(a, mn, out_dc, n, sizeof(double), what);
+    detail::require_disjoint(out_dr, m, out_dc, n, sizeof(double), what);
+    detail::require_ok(
+        rgsafemath_ruiz_equilibrate_cm(a, m, n, max_iters, tol, out_dr, out_dc), what);
 }
 
 /// Two-pass DGKS reorthogonalized MGS on a column-major `m x k` matrix. Returns the rank.
@@ -1290,6 +1528,19 @@ inline double blue_norm2(std::span<const double> x) noexcept {
     return blue_norm2(x.data(), x.size());
 }
 
+inline std::vector<double> blue_norm2_rows(
+    std::span<const double> data, std::size_t rows, std::size_t cols) {
+    const char *what = "rgsafemath::blue_norm2_rows shape mismatch";
+    const std::size_t total = detail::checked_prod(rows, cols, what);
+    if (data.size() != total) {
+        throw std::invalid_argument(what);
+    }
+    std::vector<double> out(rows);
+    blue_norm2_rows(
+        data.empty() ? nullptr : data.data(), rows, cols, out.empty() ? nullptr : out.data());
+    return out;
+}
+
 inline double angle_rad(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
         throw std::invalid_argument("rgsafemath::angle_rad length mismatch");
@@ -1355,6 +1606,158 @@ inline void ruiz_equilibrate(
         throw std::invalid_argument("rgsafemath::ruiz_equilibrate shape mismatch");
     }
     ruiz_equilibrate(a.data(), m, n, max_iters, tol, out_dr.data(), out_dc.data());
+}
+
+inline void ruiz_equilibrate_cm(
+    std::span<double> a,
+    std::size_t m,
+    std::size_t n,
+    std::size_t max_iters,
+    double tol,
+    std::span<double> out_dr,
+    std::span<double> out_dc) {
+    if (a.size() != m * n || out_dr.size() != m || out_dc.size() != n) {
+        throw std::invalid_argument("rgsafemath::ruiz_equilibrate_cm shape mismatch");
+    }
+    ruiz_equilibrate_cm(a.data(), m, n, max_iters, tol, out_dr.data(), out_dc.data());
+}
+
+inline std::vector<double> gemv_dot2(
+    std::span<const double> a, std::size_t m, std::size_t k, std::span<const double> x) {
+    const char *what = "rgsafemath::gemv_dot2 shape mismatch";
+    const std::size_t mk = detail::checked_prod(m, k, what);
+    if (a.size() != mk || x.size() != k) {
+        throw std::invalid_argument(what);
+    }
+    std::vector<double> out(m);
+    gemv_dot2(
+        a.empty() ? nullptr : a.data(),
+        m,
+        k,
+        x.empty() ? nullptr : x.data(),
+        out.empty() ? nullptr : out.data());
+    return out;
+}
+
+inline std::vector<double> gemv_dot2_cm(
+    std::span<const double> a, std::size_t m, std::size_t k, std::span<const double> x) {
+    const char *what = "rgsafemath::gemv_dot2_cm shape mismatch";
+    const std::size_t mk = detail::checked_prod(m, k, what);
+    if (a.size() != mk || x.size() != k) {
+        throw std::invalid_argument(what);
+    }
+    std::vector<double> out(m);
+    gemv_dot2_cm(
+        a.empty() ? nullptr : a.data(),
+        m,
+        k,
+        x.empty() ? nullptr : x.data(),
+        out.empty() ? nullptr : out.data());
+    return out;
+}
+
+inline std::vector<double> gemm_dot2(
+    std::span<const double> a,
+    std::span<const double> b,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n) {
+    const char *what = "rgsafemath::gemm_dot2 shape mismatch";
+    const std::size_t mk = detail::checked_prod(m, k, what);
+    const std::size_t kn = detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    if (a.size() != mk || b.size() != kn) {
+        throw std::invalid_argument(what);
+    }
+    std::vector<double> out(mn);
+    gemm_dot2(
+        a.empty() ? nullptr : a.data(),
+        b.empty() ? nullptr : b.data(),
+        m,
+        k,
+        n,
+        out.empty() ? nullptr : out.data());
+    return out;
+}
+
+inline std::vector<double> gemm_dot2_cm(
+    std::span<const double> a,
+    std::span<const double> b,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n) {
+    const char *what = "rgsafemath::gemm_dot2_cm shape mismatch";
+    const std::size_t mk = detail::checked_prod(m, k, what);
+    const std::size_t kn = detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    if (a.size() != mk || b.size() != kn) {
+        throw std::invalid_argument(what);
+    }
+    std::vector<double> out(mn);
+    gemm_dot2_cm(
+        a.empty() ? nullptr : a.data(),
+        b.empty() ? nullptr : b.data(),
+        m,
+        k,
+        n,
+        out.empty() ? nullptr : out.data());
+    return out;
+}
+
+inline OzakiGemmResult ozaki2_gemm_cm(
+    std::span<const double> a,
+    std::span<const double> b,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n) {
+    const char *what = "rgsafemath::ozaki2_gemm_cm shape mismatch";
+    const std::size_t mk = detail::checked_prod(m, k, what);
+    const std::size_t kn = detail::checked_prod(k, n, what);
+    if (a.size() != mk || b.size() != kn) {
+        throw std::invalid_argument(what);
+    }
+    return ozaki2_gemm_cm(
+        a.empty() ? nullptr : a.data(), b.empty() ? nullptr : b.data(), m, k, n);
+}
+
+inline std::vector<double> gemm_exact_residual_cm(
+    std::span<const double> a,
+    std::span<const double> b,
+    std::span<const double> c,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n) {
+    const char *what = "rgsafemath::gemm_exact_residual_cm shape mismatch";
+    const std::size_t mk = detail::checked_prod(m, k, what);
+    const std::size_t kn = detail::checked_prod(k, n, what);
+    const std::size_t mn = detail::checked_prod(m, n, what);
+    if (a.size() != mk || b.size() != kn || c.size() != mn) {
+        throw std::invalid_argument(what);
+    }
+    return gemm_exact_residual_cm(
+        a.empty() ? nullptr : a.data(),
+        b.empty() ? nullptr : b.data(),
+        c.empty() ? nullptr : c.data(),
+        m,
+        k,
+        n);
+}
+
+inline std::vector<double> exact_gemm_cm(
+    std::span<const double> a,
+    std::span<const double> b,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n,
+    ExactGemmBackend backend = ExactGemmBackend::Auto) {
+    const char *what = "rgsafemath::exact_gemm_cm shape mismatch";
+    const std::size_t mk = detail::checked_prod(m, k, what);
+    const std::size_t kn = detail::checked_prod(k, n, what);
+    if (a.size() != mk || b.size() != kn) {
+        throw std::invalid_argument(what);
+    }
+    return exact_gemm_cm(
+        a.empty() ? nullptr : a.data(), b.empty() ? nullptr : b.data(), m, k, n, backend);
 }
 
 inline std::size_t mgs2_reorthogonalize(std::span<double> q, std::size_t m, std::size_t k) {

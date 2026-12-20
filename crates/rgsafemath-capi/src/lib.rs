@@ -10,20 +10,22 @@ mod ordered;
 use core::slice;
 use rgsafemath_core::{
     CenterMode, DispatchPolicy, ExactGemmSelect, HardwareTopology, OzakiMode, ReproAcc, Sum2,
-    TopologySource, atan_certified, bf16_to_f64, centered_crt_gemm_i64, cospi_certified,
-    csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_seq,
-    erf_certified, erfc_certified, erfcx_certified, exact_fma_ro, exact_gemm_dispatch,
-    exp_certified, expm1_certified, f16_to_f64, f64_to_bf16, f64_to_f16, fast_two_sum,
-    gemm_bf16_certified, gemm_dot2, gemm_exact_residual, gemm_f16_certified, gemv_dot2,
-    global_dispatcher_reset, global_dispatcher_set_policy, goal_cert_gp_posterior,
-    goal_cert_pcg_refine, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
+    TopologySource, atan_certified, bf16_to_f64, blue_norm2_rows, centered_crt_gemm_i64,
+    cospi_certified, csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2,
+    dot2_dekker, dot2_seq, erf_certified, erfc_certified, erfcx_certified, exact_fma_ro,
+    exact_gemm_dispatch, exact_gemm_dispatch_colmajor, exp_certified, expm1_certified, f16_to_f64,
+    f64_to_bf16, f64_to_f16, fast_two_sum, gemm_bf16_certified, gemm_dot2, gemm_dot2_colmajor,
+    gemm_exact_residual, gemm_exact_residual_colmajor, gemm_f16_certified, gemv_dot2,
+    gemv_dot2_colmajor, global_dispatcher_reset, global_dispatcher_set_policy,
+    goal_cert_gp_posterior, goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine,
+    goal_cert_pcg_refine_colmajor, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
     half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified, ln_certified,
     ln1p_certified, log_add_exp_certified, log_sum_exp_certified, one_minus_sum,
     output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
-    output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, phi1_certified, phi2_certified,
-    repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, sum_bf16_certified,
-    sum_f16_certified, sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
-    verify_no_fp_contraction,
+    output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
+    phi1_certified, phi2_certified, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16,
+    sinpi_certified, sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_seq, two_prod,
+    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -280,13 +282,13 @@ pub unsafe extern "C" fn rgsafemath_dot_k(x: *const f64, y: *const f64, n: usize
     dot_k(xs, ys, k)
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_gemv_dot2(
+unsafe fn gemv_dot2_impl(
     a: *const f64,
     m: usize,
     k: usize,
     x: *const f64,
     out: *mut f64,
+    col_major: bool,
 ) -> i32 {
     if m == 0 {
         return RGSAFEMATH_OK;
@@ -337,8 +339,35 @@ pub unsafe extern "C" fn rgsafemath_gemv_dot2(
         unsafe { slice::from_raw_parts(x, xlen) }
     };
     let out_s = unsafe { slice::from_raw_parts_mut(out, m) };
-    gemv_dot2(a_s, m, k, x_s, out_s);
+    if col_major {
+        gemv_dot2_colmajor(a_s, m, k, x_s, out_s);
+    } else {
+        gemv_dot2(a_s, m, k, x_s, out_s);
+    }
     RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gemv_dot2(
+    a: *const f64,
+    m: usize,
+    k: usize,
+    x: *const f64,
+    out: *mut f64,
+) -> i32 {
+    unsafe { gemv_dot2_impl(a, m, k, x, out, false) }
+}
+
+/// Column-major compensated matrix-vector product `out = A * x`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gemv_dot2_cm(
+    a: *const f64,
+    m: usize,
+    k: usize,
+    x: *const f64,
+    out: *mut f64,
+) -> i32 {
+    unsafe { gemv_dot2_impl(a, m, k, x, out, true) }
 }
 
 #[unsafe(no_mangle)]
@@ -361,12 +390,29 @@ pub unsafe extern "C" fn rgsafemath_gemm_dot2(
     RGSAFEMATH_OK
 }
 
-/// Compute the row-major dense residual C - A*B, rounded once to nearest even.
-///
-/// Nonempty buffers must be aligned, valid for their full lengths, and the
-/// output must not overlap an input. A zero-length buffer may be null.
+/// Column-major compensated dense matrix multiplication `out = A * B`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_gemm_exact_residual(
+pub unsafe extern "C" fn rgsafemath_gemm_dot2_cm(
+    a: *const f64,
+    b: *const f64,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: *mut f64,
+) -> i32 {
+    if m == 0 || n == 0 {
+        return RGSAFEMATH_OK;
+    }
+    let (a_s, b_s, out_s) = match unsafe { load_mm_f64(a, b, out, m, k, n) } {
+        Ok(bufs) => bufs,
+        Err(rc) => return rc,
+    };
+    gemm_dot2_colmajor(a_s, b_s, m, k, n, out_s);
+    RGSAFEMATH_OK
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_exact_residual_impl(
     a: *const f64,
     b: *const f64,
     c: *const f64,
@@ -374,6 +420,7 @@ pub unsafe extern "C" fn rgsafemath_gemm_exact_residual(
     k: usize,
     n: usize,
     out: *mut f64,
+    col_major: bool,
 ) -> i32 {
     let (Some(al), Some(bl), Some(cl)) = (m.checked_mul(k), k.checked_mul(n), m.checked_mul(n))
     else {
@@ -426,23 +473,51 @@ pub unsafe extern "C" fn rgsafemath_gemm_exact_residual(
             },
         )
     };
-    match gemm_exact_residual(a, b, c, m, k, n, out) {
+    let res = if col_major {
+        gemm_exact_residual_colmajor(a, b, c, m, k, n, out)
+    } else {
+        gemm_exact_residual(a, b, c, m, k, n, out)
+    };
+    match res {
         Ok(()) => RGSAFEMATH_OK,
         Err(rgsafemath_core::DenseResidualError::Shape) => RGSAFEMATH_ERR_SHAPE,
         Err(rgsafemath_core::DenseResidualError::NonFinite) => RGSAFEMATH_ERR_INVALID_ARG,
     }
 }
 
-/// Selectable same-bit exact binary64 GEMM (`A * B`, single nearest-even rounding).
+/// Compute the row-major dense residual C - A*B, rounded once to nearest even.
 ///
-/// `backend`:
-/// - `0`: automatic crossover (`ExactGemmSelect::Auto`)
-/// - `1`: deferred-carry dense bounded-limb engine
-/// - `2`: dyadic-to-odd-ring output-lattice CRT (falls back cleanly past the basis)
-/// - `3`: output-lattice CRT with the sparse mod-256 channel forced on
-/// - `4`: support-aware sparse outer-product panel
+/// Nonempty buffers must be aligned, valid for their full lengths, and the
+/// output must not overlap an input. A zero-length buffer may be null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_exact_gemm(
+pub unsafe extern "C" fn rgsafemath_gemm_exact_residual(
+    a: *const f64,
+    b: *const f64,
+    c: *const f64,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: *mut f64,
+) -> i32 {
+    unsafe { gemm_exact_residual_impl(a, b, c, m, k, n, out, false) }
+}
+
+/// Compute the column-major dense residual C - A*B, rounded once to nearest even.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gemm_exact_residual_cm(
+    a: *const f64,
+    b: *const f64,
+    c: *const f64,
+    m: usize,
+    k: usize,
+    n: usize,
+    out: *mut f64,
+) -> i32 {
+    unsafe { gemm_exact_residual_impl(a, b, c, m, k, n, out, true) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn exact_gemm_impl(
     a: *const f64,
     b: *const f64,
     m: usize,
@@ -450,6 +525,7 @@ pub unsafe extern "C" fn rgsafemath_exact_gemm(
     n: usize,
     backend: u32,
     out: *mut f64,
+    col_major: bool,
 ) -> i32 {
     let select = match backend {
         0 => ExactGemmSelect::Auto,
@@ -500,7 +576,11 @@ pub unsafe extern "C" fn rgsafemath_exact_gemm(
             },
         )
     };
-    let res = exact_gemm_dispatch(a_s, b_s, m, k, n, select);
+    let res = if col_major {
+        exact_gemm_dispatch_colmajor(a_s, b_s, m, k, n, select)
+    } else {
+        exact_gemm_dispatch(a_s, b_s, m, k, n, select)
+    };
     match res {
         Ok(vals) => {
             out_s.copy_from_slice(&vals);
@@ -509,6 +589,41 @@ pub unsafe extern "C" fn rgsafemath_exact_gemm(
         Err(rgsafemath_core::DenseResidualError::Shape) => RGSAFEMATH_ERR_SHAPE,
         Err(rgsafemath_core::DenseResidualError::NonFinite) => RGSAFEMATH_ERR_INVALID_ARG,
     }
+}
+
+/// Selectable same-bit exact binary64 GEMM (`A * B`, single nearest-even rounding).
+///
+/// `backend`:
+/// - `0`: automatic crossover (`ExactGemmSelect::Auto`)
+/// - `1`: deferred-carry dense bounded-limb engine
+/// - `2`: dyadic-to-odd-ring output-lattice CRT (falls back cleanly past the basis)
+/// - `3`: output-lattice CRT with the sparse mod-256 channel forced on
+/// - `4`: support-aware sparse outer-product panel
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_gemm(
+    a: *const f64,
+    b: *const f64,
+    m: usize,
+    k: usize,
+    n: usize,
+    backend: u32,
+    out: *mut f64,
+) -> i32 {
+    unsafe { exact_gemm_impl(a, b, m, k, n, backend, out, false) }
+}
+
+/// Column-major selectable same-bit exact binary64 GEMM (`A * B`, single nearest-even rounding).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_exact_gemm_cm(
+    a: *const f64,
+    b: *const f64,
+    m: usize,
+    k: usize,
+    n: usize,
+    backend: u32,
+    out: *mut f64,
+) -> i32 {
+    unsafe { exact_gemm_impl(a, b, m, k, n, backend, out, true) }
 }
 
 /// C ABI snapshot of detected CPU topology (`libhwloc` / sysfs / CPUID).
@@ -1191,10 +1306,8 @@ pub unsafe extern "C" fn rgsafemath_output_lattice_finalize_from_residues(
     }
 }
 
-/// Sharp Loewner posterior bounds. `out_unfinished_mask` may be null.
-/// When it is set, it receives `m_rhs - 1` bytes under `(tau_mu, tau_var)`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_goal_cert_gp_posterior(
+#[allow(clippy::too_many_arguments)]
+unsafe fn goal_cert_gp_posterior_impl(
     k_mat: *const f64,
     b_mat: *const f64,
     x_mat: *const f64,
@@ -1210,6 +1323,7 @@ pub unsafe extern "C" fn rgsafemath_goal_cert_gp_posterior(
     out_var_hi: *mut f64,
     out_var_width: *mut f64,
     out_unfinished_mask: *mut u8,
+    col_major: bool,
 ) -> i32 {
     if n == 0 || m_rhs < 2 {
         return RGSAFEMATH_ERR_SHAPE;
@@ -1268,7 +1382,12 @@ pub unsafe extern "C" fn rgsafemath_goal_cert_gp_posterior(
         Ok(buf) => buf,
         Err(rc) => return rc,
     };
-    let cert = match goal_cert_gp_posterior(k_s, b_s, x_s, noise_s, ks_s, n, m_rhs) {
+    let cert = if col_major {
+        goal_cert_gp_posterior_colmajor(k_s, b_s, x_s, noise_s, ks_s, n, m_rhs)
+    } else {
+        goal_cert_gp_posterior(k_s, b_s, x_s, noise_s, ks_s, n, m_rhs)
+    };
+    let cert = match cert {
         Ok(cert) => cert,
         Err(err) => return goal_status(err),
     };
@@ -1302,10 +1421,91 @@ pub unsafe extern "C" fn rgsafemath_goal_cert_gp_posterior(
     RGSAFEMATH_OK
 }
 
-/// Goal-certified PCG. Stops when every query meets `(tau_mu, tau_var)`.
-/// A bad coarse pivot returns `RGSAFEMATH_ERR_PIVOT` and does not iterate.
+/// Sharp Loewner posterior bounds. `out_unfinished_mask` may be null.
+/// When it is set, it receives `m_rhs - 1` bytes under `(tau_mu, tau_var)`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_goal_cert_pcg_refine(
+pub unsafe extern "C" fn rgsafemath_goal_cert_gp_posterior(
+    k_mat: *const f64,
+    b_mat: *const f64,
+    x_mat: *const f64,
+    noise_floor: *const f64,
+    k_star_diag: *const f64,
+    n: usize,
+    m_rhs: usize,
+    tau_mu: f64,
+    tau_var: f64,
+    out_mean_center: *mut f64,
+    out_mean_half_width: *mut f64,
+    out_var_lo: *mut f64,
+    out_var_hi: *mut f64,
+    out_var_width: *mut f64,
+    out_unfinished_mask: *mut u8,
+) -> i32 {
+    unsafe {
+        goal_cert_gp_posterior_impl(
+            k_mat,
+            b_mat,
+            x_mat,
+            noise_floor,
+            k_star_diag,
+            n,
+            m_rhs,
+            tau_mu,
+            tau_var,
+            out_mean_center,
+            out_mean_half_width,
+            out_var_lo,
+            out_var_hi,
+            out_var_width,
+            out_unfinished_mask,
+            false,
+        )
+    }
+}
+
+/// Column-major sharp Loewner posterior bounds (`K`, `B`, `X` column-major).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_goal_cert_gp_posterior_cm(
+    k_mat: *const f64,
+    b_mat: *const f64,
+    x_mat: *const f64,
+    noise_floor: *const f64,
+    k_star_diag: *const f64,
+    n: usize,
+    m_rhs: usize,
+    tau_mu: f64,
+    tau_var: f64,
+    out_mean_center: *mut f64,
+    out_mean_half_width: *mut f64,
+    out_var_lo: *mut f64,
+    out_var_hi: *mut f64,
+    out_var_width: *mut f64,
+    out_unfinished_mask: *mut u8,
+) -> i32 {
+    unsafe {
+        goal_cert_gp_posterior_impl(
+            k_mat,
+            b_mat,
+            x_mat,
+            noise_floor,
+            k_star_diag,
+            n,
+            m_rhs,
+            tau_mu,
+            tau_var,
+            out_mean_center,
+            out_mean_half_width,
+            out_var_lo,
+            out_var_hi,
+            out_var_width,
+            out_unfinished_mask,
+            true,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn goal_cert_pcg_refine_impl(
     k_mat: *const f64,
     sigma2: *const f64,
     l_mat: *const f64,
@@ -1324,6 +1524,7 @@ pub unsafe extern "C" fn rgsafemath_goal_cert_pcg_refine(
     out_rounds_used: *mut usize,
     out_column_updates: *mut usize,
     out_converged: *mut i32,
+    col_major: bool,
 ) -> i32 {
     if out_rounds_used.is_null()
         || out_column_updates.is_null()
@@ -1396,9 +1597,16 @@ pub unsafe extern "C" fn rgsafemath_goal_cert_pcg_refine(
         Ok(buf) => buf,
         Err(rc) => return rc,
     };
-    let refined = match goal_cert_pcg_refine(
-        k_s, sigma_s, l_s, b_s, ks_s, tau_mu, tau_var, max_rounds, n, m_rhs,
-    ) {
+    let refined = if col_major {
+        goal_cert_pcg_refine_colmajor(
+            k_s, sigma_s, l_s, b_s, ks_s, tau_mu, tau_var, max_rounds, n, m_rhs,
+        )
+    } else {
+        goal_cert_pcg_refine(
+            k_s, sigma_s, l_s, b_s, ks_s, tau_mu, tau_var, max_rounds, n, m_rhs,
+        )
+    };
+    let refined = match refined {
         Ok(refined) => refined,
         Err(err) => return goal_status(err),
     };
@@ -1428,6 +1636,101 @@ pub unsafe extern "C" fn rgsafemath_goal_cert_pcg_refine(
         *out_converged = i32::from(refined.converged);
     }
     RGSAFEMATH_OK
+}
+
+/// Goal-certified PCG. Stops when every query meets `(tau_mu, tau_var)`.
+/// A bad coarse pivot returns `RGSAFEMATH_ERR_PIVOT` and does not iterate.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_goal_cert_pcg_refine(
+    k_mat: *const f64,
+    sigma2: *const f64,
+    l_mat: *const f64,
+    b_mat: *const f64,
+    k_star_star: *const f64,
+    tau_mu: f64,
+    tau_var: f64,
+    max_rounds: usize,
+    n: usize,
+    m_rhs: usize,
+    out_mean_center: *mut f64,
+    out_mean_half_width: *mut f64,
+    out_var_lo: *mut f64,
+    out_var_hi: *mut f64,
+    out_var_width: *mut f64,
+    out_rounds_used: *mut usize,
+    out_column_updates: *mut usize,
+    out_converged: *mut i32,
+) -> i32 {
+    unsafe {
+        goal_cert_pcg_refine_impl(
+            k_mat,
+            sigma2,
+            l_mat,
+            b_mat,
+            k_star_star,
+            tau_mu,
+            tau_var,
+            max_rounds,
+            n,
+            m_rhs,
+            out_mean_center,
+            out_mean_half_width,
+            out_var_lo,
+            out_var_hi,
+            out_var_width,
+            out_rounds_used,
+            out_column_updates,
+            out_converged,
+            false,
+        )
+    }
+}
+
+/// Column-major goal-certified PCG (`K`, `L`, `B` column-major).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_goal_cert_pcg_refine_cm(
+    k_mat: *const f64,
+    sigma2: *const f64,
+    l_mat: *const f64,
+    b_mat: *const f64,
+    k_star_star: *const f64,
+    tau_mu: f64,
+    tau_var: f64,
+    max_rounds: usize,
+    n: usize,
+    m_rhs: usize,
+    out_mean_center: *mut f64,
+    out_mean_half_width: *mut f64,
+    out_var_lo: *mut f64,
+    out_var_hi: *mut f64,
+    out_var_width: *mut f64,
+    out_rounds_used: *mut usize,
+    out_column_updates: *mut usize,
+    out_converged: *mut i32,
+) -> i32 {
+    unsafe {
+        goal_cert_pcg_refine_impl(
+            k_mat,
+            sigma2,
+            l_mat,
+            b_mat,
+            k_star_star,
+            tau_mu,
+            tau_var,
+            max_rounds,
+            n,
+            m_rhs,
+            out_mean_center,
+            out_mean_half_width,
+            out_var_lo,
+            out_var_hi,
+            out_var_width,
+            out_rounds_used,
+            out_column_updates,
+            out_converged,
+            true,
+        )
+    }
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -1594,8 +1897,8 @@ pub unsafe extern "C" fn rgsafemath_ozaki2_dot(
     RGSAFEMATH_OK
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_ozaki2_gemm(
+#[allow(clippy::too_many_arguments)]
+unsafe fn ozaki2_gemm_impl(
     a: *const f64,
     b: *const f64,
     m: usize,
@@ -1603,6 +1906,7 @@ pub unsafe extern "C" fn rgsafemath_ozaki2_gemm(
     n: usize,
     out_val: *mut f64,
     out_bound: *mut f64,
+    col_major: bool,
 ) -> i32 {
     if m == 0 || n == 0 {
         return RGSAFEMATH_OK;
@@ -1633,7 +1937,12 @@ pub unsafe extern "C" fn rgsafemath_ozaki2_gemm(
         Err(rc) => return rc,
     };
     if out_bound.is_null() {
-        let _ = ozaki2_gemm_into(a_s, b_s, m, k, n, OzakiMode::Accurate, out_val_s, None);
+        if col_major {
+            let _ =
+                ozaki2_gemm_into_colmajor(a_s, b_s, m, k, n, OzakiMode::Accurate, out_val_s, None);
+        } else {
+            let _ = ozaki2_gemm_into(a_s, b_s, m, k, n, OzakiMode::Accurate, out_val_s, None);
+        }
         return RGSAFEMATH_OK;
     }
     let bound_span = match f64_span_mut(out_bound, mn) {
@@ -1659,17 +1968,57 @@ pub unsafe extern "C" fn rgsafemath_ozaki2_gemm(
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let bound_s = unsafe { slice::from_raw_parts_mut(out_bound, mn) };
-    let _ = ozaki2_gemm_into(
-        a_s,
-        b_s,
-        m,
-        k,
-        n,
-        OzakiMode::Certified,
-        out_val_s,
-        Some(bound_s),
-    );
+    if col_major {
+        let _ = ozaki2_gemm_into_colmajor(
+            a_s,
+            b_s,
+            m,
+            k,
+            n,
+            OzakiMode::Certified,
+            out_val_s,
+            Some(bound_s),
+        );
+    } else {
+        let _ = ozaki2_gemm_into(
+            a_s,
+            b_s,
+            m,
+            k,
+            n,
+            OzakiMode::Certified,
+            out_val_s,
+            Some(bound_s),
+        );
+    }
     RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_ozaki2_gemm(
+    a: *const f64,
+    b: *const f64,
+    m: usize,
+    k: usize,
+    n: usize,
+    out_val: *mut f64,
+    out_bound: *mut f64,
+) -> i32 {
+    unsafe { ozaki2_gemm_impl(a, b, m, k, n, out_val, out_bound, false) }
+}
+
+/// Column-major Ozaki Scheme II CRT exact-mantissa GEMM (`out_bound` may be null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_ozaki2_gemm_cm(
+    a: *const f64,
+    b: *const f64,
+    m: usize,
+    k: usize,
+    n: usize,
+    out_val: *mut f64,
+    out_bound: *mut f64,
+) -> i32 {
+    unsafe { ozaki2_gemm_impl(a, b, m, k, n, out_val, out_bound, true) }
 }
 
 #[unsafe(no_mangle)]
@@ -2764,6 +3113,42 @@ pub unsafe extern "C" fn rgsafemath_blue_norm2(x: *const f64, n: usize) -> f64 {
     rgsafemath_core::blue_norm2(slice)
 }
 
+/// Batched Euclidean 2-norms for each row of a contiguous row-major `rows x cols` matrix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_blue_norm2_rows(
+    data: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+) -> i32 {
+    if rows == 0 {
+        return RGSAFEMATH_OK;
+    }
+    let out_span = match f64_span_mut(out, rows) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if cols == 0 {
+        unsafe { slice::from_raw_parts_mut(out, rows) }.fill(0.0);
+        return RGSAFEMATH_OK;
+    }
+    let total = match prod_len(rows, cols, core::mem::size_of::<f64>()) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    let data_span = match f64_span(data, total) {
+        Ok(span) => span,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(data_span, out_span) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let data_s = unsafe { slice::from_raw_parts(data, total) };
+    let out_s = unsafe { slice::from_raw_parts_mut(out, rows) };
+    blue_norm2_rows(data_s, rows, cols, out_s);
+    RGSAFEMATH_OK
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_angle_rad(x: *const f64, y: *const f64, n: usize) -> f64 {
     if n == 0 || x.is_null() || y.is_null() {
@@ -2914,8 +3299,8 @@ pub unsafe extern "C" fn rgsafemath_welford_variance_pop(
     RGSAFEMATH_OK
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_ruiz_equilibrate(
+#[allow(clippy::too_many_arguments)]
+unsafe fn ruiz_equilibrate_impl(
     a: *mut f64,
     m: usize,
     n: usize,
@@ -2923,6 +3308,7 @@ pub unsafe extern "C" fn rgsafemath_ruiz_equilibrate(
     tol: f64,
     out_dr: *mut f64,
     out_dc: *mut f64,
+    col_major: bool,
 ) -> i32 {
     if m == 0 || n == 0 || a.is_null() || out_dr.is_null() || out_dc.is_null() {
         return RGSAFEMATH_ERR_INVALID_ARG;
@@ -2949,13 +3335,12 @@ pub unsafe extern "C" fn rgsafemath_ruiz_equilibrate(
     {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
-    let (dr, dc) = rgsafemath_core::ruiz_equilibrate(
-        unsafe { slice::from_raw_parts_mut(a, mn) },
-        m,
-        n,
-        max_iters,
-        tol,
-    );
+    let a_s = unsafe { slice::from_raw_parts_mut(a, mn) };
+    let (dr, dc) = if col_major {
+        rgsafemath_core::ruiz_equilibrate_colmajor(a_s, m, n, max_iters, tol)
+    } else {
+        rgsafemath_core::ruiz_equilibrate(a_s, m, n, max_iters, tol)
+    };
     if dr.len() != m || dc.len() != n {
         return RGSAFEMATH_ERR_SHAPE;
     }
@@ -2964,6 +3349,33 @@ pub unsafe extern "C" fn rgsafemath_ruiz_equilibrate(
         slice::from_raw_parts_mut(out_dc, n).copy_from_slice(&dc);
     }
     RGSAFEMATH_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_ruiz_equilibrate(
+    a: *mut f64,
+    m: usize,
+    n: usize,
+    max_iters: usize,
+    tol: f64,
+    out_dr: *mut f64,
+    out_dc: *mut f64,
+) -> i32 {
+    unsafe { ruiz_equilibrate_impl(a, m, n, max_iters, tol, out_dr, out_dc, false) }
+}
+
+/// Two-sided Ruiz infinity-norm equilibration on a column-major `m x n` matrix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_ruiz_equilibrate_cm(
+    a: *mut f64,
+    m: usize,
+    n: usize,
+    max_iters: usize,
+    tol: f64,
+    out_dr: *mut f64,
+    out_dc: *mut f64,
+) -> i32 {
+    unsafe { ruiz_equilibrate_impl(a, m, n, max_iters, tol, out_dr, out_dc, true) }
 }
 
 #[unsafe(no_mangle)]

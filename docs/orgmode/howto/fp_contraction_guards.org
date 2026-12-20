@@ -12,8 +12,10 @@ Aggressive compiler flags such as =-ffp-contract=fast= or =-ffast-math= fuse
 1. *Rust core:* Rust never performs implicit FP contraction and emits explicit
    SIMD FMA intrinsics only where mathematically exact (=two_prod_fma=).
 2. *C++20 header:* =include/rgsafemath.hpp= guards every inline EFT helper.
-   Clang uses =#pragma STDC FP_CONTRACT OFF=.
-   GCC uses =__attribute__((optimize("fp-contract=off")))=.
+   Clang uses function-scoped =#pragma clang fp contract(off)=.
+   GCC and MSVC use a zero-instruction register barrier
+   (=rgsafemath::detail::round_barrier=) so =-O3= inlining stays on.
+   No file-scope pragma leaks into consumer translation units.
    CI verifies the header under =-O3 -ffp-contract=fast=.
 3. *Runtime CI sentinel:* call =verify_no_fp_contraction()= in Rust and Python.
    Fortran uses the same name.

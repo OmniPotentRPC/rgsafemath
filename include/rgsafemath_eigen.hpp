@@ -18,18 +18,11 @@
 #include <ostream>
 #include <type_traits>
 
-#if !defined(__GNUC__) || defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#endif
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-#if defined(__GNUC__) && !defined(__clang__)
-#define RGSAFEMATH_EIGEN_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
-#else
-#define RGSAFEMATH_EIGEN_NO_CONTRACT
-#endif
-
+// Prevent implicit FP contraction in inline dd64 helpers without leaking a
+// file-scope pragma into consumer translation units and without attaching
+// GCC's optimize("fp-contract=off") attribute (which blocks inlining into -O3
+// callers). Each helper uses rgsafemath::detail::round_barrier plus a
+// function-scoped Clang pragma, matching include/rgsafemath.hpp.
 namespace rgsafemath {
 
 /// 106-bit IEEE 754 double-double scalar (`hi + lo`, `|lo| <= 0.5 ulp(hi)`).
@@ -51,13 +44,19 @@ struct alignas(16) dd64 {
     [[nodiscard]] constexpr dd64 operator-() const noexcept { return {-hi, -lo}; }
     [[nodiscard]] constexpr dd64 operator+() const noexcept { return *this; }
 
-    RGSAFEMATH_EIGEN_NO_CONTRACT static inline EftPair quick_two_sum(double a, double b) noexcept {
+    static inline EftPair quick_two_sum(double a, double b) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
         const double s = detail::round_barrier(a + b);
         const double e = b - detail::round_barrier(s - a);
         return {s, e};
     }
 
-    RGSAFEMATH_EIGEN_NO_CONTRACT static inline EftPair two_sum(double a, double b) noexcept {
+    static inline EftPair two_sum(double a, double b) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
         const double s = detail::round_barrier(a + b);
         const double v = detail::round_barrier(s - a);
         const double e = (a - detail::round_barrier(s - v)) + (b - v);
@@ -65,26 +64,35 @@ struct alignas(16) dd64 {
     }
 
     static inline EftPair two_prod(double a, double b) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
         const double p = detail::round_barrier(a * b);
         const double e = std::fma(a, b, -p);
         return {p, e};
     }
 
-    RGSAFEMATH_EIGEN_NO_CONTRACT inline dd64 &operator+=(const dd64 &rhs) noexcept {
+    inline dd64 &operator+=(const dd64 &rhs) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
         const auto s = two_sum(hi, rhs.hi);
         const auto t = two_sum(lo, rhs.lo);
-        const auto c = quick_two_sum(s.hi, s.lo + t.hi);
-        const auto r = quick_two_sum(c.hi, c.lo + t.lo);
+        const auto c = quick_two_sum(s.hi, detail::round_barrier(s.lo + t.hi));
+        const auto r = quick_two_sum(c.hi, detail::round_barrier(c.lo + t.lo));
         hi = r.hi;
         lo = r.lo;
         return *this;
     }
 
-    RGSAFEMATH_EIGEN_NO_CONTRACT inline dd64 &operator-=(const dd64 &rhs) noexcept {
+    inline dd64 &operator-=(const dd64 &rhs) noexcept {
         return (*this) += (-rhs);
     }
 
-    RGSAFEMATH_EIGEN_NO_CONTRACT inline dd64 &operator*=(const dd64 &rhs) noexcept {
+    inline dd64 &operator*=(const dd64 &rhs) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
         const auto p = two_prod(hi, rhs.hi);
         const double c = std::fma(hi, rhs.lo, std::fma(lo, rhs.hi, p.lo));
         const auto r = quick_two_sum(p.hi, c);
@@ -93,32 +101,35 @@ struct alignas(16) dd64 {
         return *this;
     }
 
-    RGSAFEMATH_EIGEN_NO_CONTRACT inline dd64 &operator/=(const dd64 &rhs) noexcept {
+    inline dd64 &operator/=(const dd64 &rhs) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
         const double q1 = hi / rhs.hi;
         const dd64 r1 = (*this) - rhs * dd64(q1);
         const double q2 = r1.hi / rhs.hi;
         const dd64 r2 = r1 - rhs * dd64(q2);
         const double q3 = r2.hi / rhs.hi;
         const auto s = quick_two_sum(q1, q2);
-        const auto res = two_sum(s.hi, s.lo + q3);
+        const auto res = two_sum(s.hi, detail::round_barrier(s.lo + q3));
         hi = res.hi;
         lo = res.lo;
         return *this;
     }
 
-    RGSAFEMATH_EIGEN_NO_CONTRACT friend inline dd64 operator+(dd64 a, const dd64 &b) noexcept {
+    friend inline dd64 operator+(dd64 a, const dd64 &b) noexcept {
         a += b;
         return a;
     }
-    RGSAFEMATH_EIGEN_NO_CONTRACT friend inline dd64 operator-(dd64 a, const dd64 &b) noexcept {
+    friend inline dd64 operator-(dd64 a, const dd64 &b) noexcept {
         a -= b;
         return a;
     }
-    RGSAFEMATH_EIGEN_NO_CONTRACT friend inline dd64 operator*(dd64 a, const dd64 &b) noexcept {
+    friend inline dd64 operator*(dd64 a, const dd64 &b) noexcept {
         a *= b;
         return a;
     }
-    RGSAFEMATH_EIGEN_NO_CONTRACT friend inline dd64 operator/(dd64 a, const dd64 &b) noexcept {
+    friend inline dd64 operator/(dd64 a, const dd64 &b) noexcept {
         a /= b;
         return a;
     }
@@ -157,7 +168,10 @@ inline bool isfinite(const dd64 &x) noexcept { return std::isfinite(x.hi) && std
 inline bool isinf(const dd64 &x) noexcept { return std::isinf(x.hi); }
 inline bool isnan(const dd64 &x) noexcept { return std::isnan(x.hi) || std::isnan(x.lo); }
 
-RGSAFEMATH_EIGEN_NO_CONTRACT inline dd64 sqrt(const dd64 &x) noexcept {
+inline dd64 sqrt(const dd64 &x) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     if (x.hi <= 0.0) {
         return x.hi == 0.0 ? dd64(0.0) : dd64(std::numeric_limits<double>::quiet_NaN());
     }
@@ -165,7 +179,7 @@ RGSAFEMATH_EIGEN_NO_CONTRACT inline dd64 sqrt(const dd64 &x) noexcept {
     // One Newton-Heron refinement step doubles 53 bits -> full 106 bits!
     const dd64 s(s0);
     const dd64 rem = x - s * s;
-    const double corr = (rem.hi + rem.lo) / (2.0 * s0);
+    const double corr = detail::round_barrier(rem.hi + rem.lo) / (2.0 * s0);
     const auto r = dd64::quick_two_sum(s0, corr);
     return {r.hi, r.lo};
 }
@@ -373,6 +387,161 @@ inline double dot2(const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObject
     return rgsafemath_dot2(x.data(), y.data(), static_cast<std::size_t>(x.size()));
 }
 
+/// Zero-copy overflow-free Euclidean 2-norm on any contiguous Eigen vector/matrix.
+template <typename Derived>
+inline double blue_norm2(const Eigen::PlainObjectBase<Derived> &v) noexcept {
+    static_assert(std::is_same_v<typename Derived::Scalar, double>);
+    return rgsafemath_blue_norm2(v.data(), static_cast<std::size_t>(v.size()));
+}
+
+/// Zero-copy Kahan angle in `[0, pi]` between two contiguous Eigen vectors.
+template <typename D1, typename D2>
+inline double angle_rad(
+    const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObjectBase<D2> &y) {
+    static_assert(std::is_same_v<typename D1::Scalar, double>);
+    static_assert(std::is_same_v<typename D2::Scalar, double>);
+    if (x.size() != y.size()) {
+        throw std::invalid_argument("rgsafemath::eigen::angle_rad size mismatch");
+    }
+    const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
+    const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
+    const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
+    const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
+    if (!(same_shape && same_order) && !(x_vec && y_vec)) {
+        throw std::invalid_argument("rgsafemath::eigen::angle_rad layout mismatch");
+    }
+    return rgsafemath_angle_rad(x.data(), y.data(), static_cast<std::size_t>(x.size()));
+}
+
+/// Zero-copy Kahan acute axis angle in `[0, pi/2]` between two contiguous Eigen vectors.
+template <typename D1, typename D2>
+inline double acute_angle_rad(
+    const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObjectBase<D2> &y) {
+    static_assert(std::is_same_v<typename D1::Scalar, double>);
+    static_assert(std::is_same_v<typename D2::Scalar, double>);
+    if (x.size() != y.size()) {
+        throw std::invalid_argument("rgsafemath::eigen::acute_angle_rad size mismatch");
+    }
+    const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
+    const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
+    const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
+    const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
+    if (!(same_shape && same_order) && !(x_vec && y_vec)) {
+        throw std::invalid_argument("rgsafemath::eigen::acute_angle_rad layout mismatch");
+    }
+    return rgsafemath_acute_angle_rad(x.data(), y.data(), static_cast<std::size_t>(x.size()));
+}
+
+/// Zero-copy column-major compensated GEMV `A * x`.
+inline Eigen::VectorXd gemv_dot2(const Eigen::MatrixXd &a, const Eigen::VectorXd &x) {
+    if (a.cols() != x.size()) {
+        throw std::invalid_argument("rgsafemath::eigen::gemv_dot2 dimension mismatch");
+    }
+    Eigen::VectorXd out(a.rows());
+    const int32_t rc = rgsafemath_gemv_dot2_cm(
+        a.data(),
+        static_cast<std::size_t>(a.rows()),
+        static_cast<std::size_t>(a.cols()),
+        x.data(),
+        out.data());
+    detail::require_ok(rc, "rgsafemath::eigen::gemv_dot2 failed");
+    return out;
+}
+
+/// Zero-copy column-major compensated GEMM `A * B`.
+inline Eigen::MatrixXd gemm_dot2(const Eigen::MatrixXd &a, const Eigen::MatrixXd &b) {
+    if (a.cols() != b.rows()) {
+        throw std::invalid_argument("rgsafemath::eigen::gemm_dot2 inner dimension mismatch");
+    }
+    Eigen::MatrixXd out(a.rows(), b.cols());
+    const int32_t rc = rgsafemath_gemm_dot2_cm(
+        a.data(),
+        b.data(),
+        static_cast<std::size_t>(a.rows()),
+        static_cast<std::size_t>(a.cols()),
+        static_cast<std::size_t>(b.cols()),
+        out.data());
+    detail::require_ok(rc, "rgsafemath::eigen::gemm_dot2 failed");
+    return out;
+}
+
+/// Zero-copy column-major Ozaki Scheme II certified GEMM returning `(value, abs_bound)`.
+inline std::pair<Eigen::MatrixXd, Eigen::MatrixXd> ozaki2_gemm(
+    const Eigen::MatrixXd &a, const Eigen::MatrixXd &b) {
+    if (a.cols() != b.rows()) {
+        throw std::invalid_argument("rgsafemath::eigen::ozaki2_gemm inner dimension mismatch");
+    }
+    Eigen::MatrixXd val(a.rows(), b.cols());
+    Eigen::MatrixXd bnd(a.rows(), b.cols());
+    const int32_t rc = rgsafemath_ozaki2_gemm_cm(
+        a.data(),
+        b.data(),
+        static_cast<std::size_t>(a.rows()),
+        static_cast<std::size_t>(a.cols()),
+        static_cast<std::size_t>(b.cols()),
+        val.data(),
+        bnd.data());
+    detail::require_ok(rc, "rgsafemath::eigen::ozaki2_gemm failed");
+    return {std::move(val), std::move(bnd)};
+}
+
+/// Zero-copy column-major exact single-rounding residual `C - A * B`.
+inline Eigen::MatrixXd gemm_exact_residual(
+    const Eigen::MatrixXd &a, const Eigen::MatrixXd &b, const Eigen::MatrixXd &c) {
+    if (a.cols() != b.rows() || a.rows() != c.rows() || b.cols() != c.cols()) {
+        throw std::invalid_argument("rgsafemath::eigen::gemm_exact_residual shape mismatch");
+    }
+    Eigen::MatrixXd out(a.rows(), b.cols());
+    const int32_t rc = rgsafemath_gemm_exact_residual_cm(
+        a.data(),
+        b.data(),
+        c.data(),
+        static_cast<std::size_t>(a.rows()),
+        static_cast<std::size_t>(a.cols()),
+        static_cast<std::size_t>(b.cols()),
+        out.data());
+    detail::require_ok(rc, "rgsafemath::eigen::gemm_exact_residual failed");
+    return out;
+}
+
+/// Zero-copy column-major selectable exact binary64 GEMM `A * B`.
+inline Eigen::MatrixXd exact_gemm(
+    const Eigen::MatrixXd &a,
+    const Eigen::MatrixXd &b,
+    ExactGemmBackend backend = ExactGemmBackend::Auto) {
+    if (a.cols() != b.rows()) {
+        throw std::invalid_argument("rgsafemath::eigen::exact_gemm inner dimension mismatch");
+    }
+    Eigen::MatrixXd out(a.rows(), b.cols());
+    const int32_t rc = rgsafemath_exact_gemm_cm(
+        a.data(),
+        b.data(),
+        static_cast<std::size_t>(a.rows()),
+        static_cast<std::size_t>(a.cols()),
+        static_cast<std::size_t>(b.cols()),
+        static_cast<std::uint32_t>(backend),
+        out.data());
+    detail::require_ok(rc, "rgsafemath::eigen::exact_gemm failed");
+    return out;
+}
+
+/// Zero-copy column-major in-place Ruiz equilibration returning `(dr, dc)`.
+inline std::pair<Eigen::VectorXd, Eigen::VectorXd> ruiz_equilibrate(
+    Eigen::MatrixXd &a, std::size_t max_iters = 64, double tol = 1e-12) {
+    Eigen::VectorXd dr(a.rows());
+    Eigen::VectorXd dc(a.cols());
+    const int32_t rc = rgsafemath_ruiz_equilibrate_cm(
+        a.data(),
+        static_cast<std::size_t>(a.rows()),
+        static_cast<std::size_t>(a.cols()),
+        max_iters,
+        tol,
+        dr.data(),
+        dc.data());
+    detail::require_ok(rc, "rgsafemath::eigen::ruiz_equilibrate failed");
+    return {std::move(dr), std::move(dc)};
+}
+
 /// Zero-copy Ozaki Scheme II certified GEMM returning `(value, abs_bound)` Eigen row-major matrices.
 using RowMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
@@ -397,7 +566,5 @@ inline std::pair<RowMatrixXd, RowMatrixXd> ozaki2_gemm(
 
 } // namespace rgsafemath::eigen
 #endif // EIGEN_WORLD_VERSION
-
-#undef RGSAFEMATH_EIGEN_NO_CONTRACT
 
 #endif // RGSAFEMATH_EIGEN_HPP

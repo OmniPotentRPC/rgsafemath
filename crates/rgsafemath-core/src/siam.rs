@@ -295,16 +295,247 @@ pub fn acos_certified(x: f64) -> f64 {
 // 1. Blue (1978) / Kahan Sec.1: Overflow/Underflow-Free L2 Norm
 // ============================================================================
 
-/// Overflow- and underflow-free Euclidean 2-norm `||x||_2` (Blue 1978 / Kahan Sec.1).
-///
-/// Uses exact power-of-two scaling (`ldexp_f64`) by the maximum element exponent
-/// plus compensated [`Sum2`] accumulation of squared terms. Works accurately across
-/// the full IEEE-754 exponent range including `1e308` and subnormals `1e-320`.
-#[must_use]
-pub fn blue_norm2(x: &[f64]) -> f64 {
-    if x.is_empty() {
-        return 0.0;
+/// Safe unscaled-squaring band `[2^-420, 2^480]` for IEEE-754 binary64:
+/// - `maxv <= 2^480` guarantees `n * maxv^2 <= 2^60 * 2^960 = 2^1020 < f64::MAX`,
+///   so squaring and accumulation cannot overflow.
+/// - `maxv >= 2^-420` guarantees `maxv^2 >= 2^-840`, so every term within the
+///   106-bit `Sum2` window (`>= 2^-950`) and its FMA error (`>= 2^-1003`) stays
+///   strictly above `f64::MIN_POSITIVE = 2^-1022` (zero subnormal rounding loss).
+const NORM_SAFE_MIN: f64 = f64::from_bits(((-420 + 1023) as u64) << 52);
+const NORM_SAFE_MAX: f64 = f64::from_bits(((480 + 1023) as u64) << 52);
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn blue_norm2_pass_avx512(x: &[f64]) -> (f64, Sum2) {
+    use core::arch::x86_64::{
+        __m512d, _mm512_add_pd, _mm512_and_si512, _mm512_castpd_si512, _mm512_castsi512_pd,
+        _mm512_fmsub_pd, _mm512_loadu_pd, _mm512_max_pd, _mm512_mul_pd, _mm512_set1_epi64,
+        _mm512_setzero_pd, _mm512_storeu_pd, _mm512_sub_pd,
+    };
+
+    #[inline(always)]
+    unsafe fn sq_step(p: &mut __m512d, c: &mut __m512d, a: __m512d) {
+        unsafe {
+            let h = _mm512_mul_pd(a, a);
+            let r = _mm512_fmsub_pd(a, a, h);
+            let t = _mm512_add_pd(*p, h);
+            let z = _mm512_sub_pd(t, *p);
+            let q = _mm512_add_pd(_mm512_sub_pd(*p, _mm512_sub_pd(t, z)), _mm512_sub_pd(h, z));
+            *c = _mm512_add_pd(*c, _mm512_add_pd(q, r));
+            *p = t;
+        }
     }
+
+    let n = x.len();
+    let ptr = x.as_ptr();
+    let abs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
+    let mut p0 = _mm512_setzero_pd();
+    let mut c0 = _mm512_setzero_pd();
+    let mut p1 = _mm512_setzero_pd();
+    let mut c1 = _mm512_setzero_pd();
+    let mut m0 = _mm512_setzero_pd();
+    let mut m1 = _mm512_setzero_pd();
+
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
+        let a1 = unsafe { _mm512_loadu_pd(ptr.add(i + 8)) };
+        let abs0 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a0), abs_mask));
+        let abs1 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a1), abs_mask));
+        m0 = _mm512_max_pd(m0, abs0);
+        m1 = _mm512_max_pd(m1, abs1);
+        unsafe {
+            sq_step(&mut p0, &mut c0, a0);
+            sq_step(&mut p1, &mut c1, a1);
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
+        let abs0 = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a0), abs_mask));
+        m0 = _mm512_max_pd(m0, abs0);
+        unsafe { sq_step(&mut p0, &mut c0, a0) };
+        i += 8;
+    }
+
+    let m_fin = _mm512_max_pd(m0, m1);
+    let t = _mm512_add_pd(p0, p1);
+    let z = _mm512_sub_pd(t, p0);
+    let e = _mm512_add_pd(_mm512_sub_pd(p0, _mm512_sub_pd(t, z)), _mm512_sub_pd(p1, z));
+    let c_fin = _mm512_add_pd(_mm512_add_pd(c0, c1), e);
+
+    let mut ma = [0.0_f64; 8];
+    let mut pa = [0.0_f64; 8];
+    let mut ca = [0.0_f64; 8];
+    unsafe {
+        _mm512_storeu_pd(ma.as_mut_ptr(), m_fin);
+        _mm512_storeu_pd(pa.as_mut_ptr(), t);
+        _mm512_storeu_pd(ca.as_mut_ptr(), c_fin);
+    }
+
+    let mut maxv = ma[0];
+    let mut acc = Sum2::from_parts(pa[0], ca[0]);
+    for lane in 1..8 {
+        if ma[lane] > maxv {
+            maxv = ma[lane];
+        }
+        acc.merge(Sum2::from_parts(pa[lane], ca[lane]));
+    }
+    while i < n {
+        let v = unsafe { *ptr.add(i) };
+        let av = v.abs();
+        if av > maxv {
+            maxv = av;
+        }
+        let h = v * v;
+        let r = v.mul_add(v, -h);
+        let (s, q) = two_sum(acc.raw_sum(), h);
+        acc = Sum2::from_parts(s, acc.raw_comp() + (q + r));
+        i += 1;
+    }
+    (maxv, acc)
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn blue_norm2_pass_avx2_fma(x: &[f64]) -> (f64, Sum2) {
+    use core::arch::x86_64::{
+        __m256d, _mm256_add_pd, _mm256_andnot_pd, _mm256_fmsub_pd, _mm256_loadu_pd, _mm256_max_pd,
+        _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+
+    #[inline(always)]
+    unsafe fn sq_step(p: &mut __m256d, c: &mut __m256d, a: __m256d) {
+        unsafe {
+            let h = _mm256_mul_pd(a, a);
+            let r = _mm256_fmsub_pd(a, a, h);
+            let t = _mm256_add_pd(*p, h);
+            let z = _mm256_sub_pd(t, *p);
+            let q = _mm256_add_pd(_mm256_sub_pd(*p, _mm256_sub_pd(t, z)), _mm256_sub_pd(h, z));
+            *c = _mm256_add_pd(*c, _mm256_add_pd(q, r));
+            *p = t;
+        }
+    }
+
+    let n = x.len();
+    let ptr = x.as_ptr();
+    let sign_mask = _mm256_set1_pd(-0.0);
+    let mut p0 = _mm256_setzero_pd();
+    let mut c0 = _mm256_setzero_pd();
+    let mut p1 = _mm256_setzero_pd();
+    let mut c1 = _mm256_setzero_pd();
+    let mut m0 = _mm256_setzero_pd();
+    let mut m1 = _mm256_setzero_pd();
+
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let a0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
+        let a1 = unsafe { _mm256_loadu_pd(ptr.add(i + 4)) };
+        m0 = _mm256_max_pd(m0, _mm256_andnot_pd(sign_mask, a0));
+        m1 = _mm256_max_pd(m1, _mm256_andnot_pd(sign_mask, a1));
+        unsafe {
+            sq_step(&mut p0, &mut c0, a0);
+            sq_step(&mut p1, &mut c1, a1);
+        }
+        i += 8;
+    }
+    if i + 4 <= n {
+        let a0 = unsafe { _mm256_loadu_pd(ptr.add(i)) };
+        m0 = _mm256_max_pd(m0, _mm256_andnot_pd(sign_mask, a0));
+        unsafe { sq_step(&mut p0, &mut c0, a0) };
+        i += 4;
+    }
+
+    let m_fin = _mm256_max_pd(m0, m1);
+    let t = _mm256_add_pd(p0, p1);
+    let z = _mm256_sub_pd(t, p0);
+    let e = _mm256_add_pd(_mm256_sub_pd(p0, _mm256_sub_pd(t, z)), _mm256_sub_pd(p1, z));
+    let c_fin = _mm256_add_pd(_mm256_add_pd(c0, c1), e);
+
+    let mut ma = [0.0_f64; 4];
+    let mut pa = [0.0_f64; 4];
+    let mut ca = [0.0_f64; 4];
+    unsafe {
+        _mm256_storeu_pd(ma.as_mut_ptr(), m_fin);
+        _mm256_storeu_pd(pa.as_mut_ptr(), t);
+        _mm256_storeu_pd(ca.as_mut_ptr(), c_fin);
+    }
+
+    let mut maxv = ma[0];
+    let mut acc = Sum2::from_parts(pa[0], ca[0]);
+    for lane in 1..4 {
+        if ma[lane] > maxv {
+            maxv = ma[lane];
+        }
+        acc.merge(Sum2::from_parts(pa[lane], ca[lane]));
+    }
+    while i < n {
+        let v = unsafe { *ptr.add(i) };
+        let av = v.abs();
+        if av > maxv {
+            maxv = av;
+        }
+        let h = v * v;
+        let r = v.mul_add(v, -h);
+        let (s, q) = two_sum(acc.raw_sum(), h);
+        acc = Sum2::from_parts(s, acc.raw_comp() + (q + r));
+        i += 1;
+    }
+    (maxv, acc)
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn blue_norm2_pass_fma(x: &[f64]) -> (f64, Sum2) {
+    let mut maxv = 0.0_f64;
+    let mut sum = 0.0_f64;
+    let mut comp = 0.0_f64;
+    for &v in x {
+        let av = v.abs();
+        if av > maxv {
+            maxv = av;
+        }
+        let h = v * v;
+        let r = v.mul_add(v, -h);
+        let (s, q) = two_sum(sum, h);
+        sum = s;
+        comp += q + r;
+    }
+    (maxv, Sum2::from_parts(sum, comp))
+}
+
+#[inline]
+fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
+    let mut maxv = 0.0_f64;
+    let mut acc = Sum2::new();
+    for &v in x {
+        let av = v.abs();
+        if av > maxv {
+            maxv = av;
+        }
+        acc.add_prod(v, v);
+    }
+    (maxv, acc)
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn blue_norm2_scaled_sum_fma(x: &[f64], exp_max: i32) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut comp = 0.0_f64;
+    for &v in x {
+        let s = ldexp_f64(v, -exp_max);
+        let h = s * s;
+        let r = s.mul_add(s, -h);
+        let (t, q) = two_sum(sum, h);
+        sum = t;
+        comp += q + r;
+    }
+    sum + comp
+}
+
+#[cold]
+fn blue_norm2_scaled(x: &[f64]) -> f64 {
     let mut maxv = 0.0_f64;
     let mut has_inf = false;
     for &v in x {
@@ -326,17 +557,555 @@ pub fn blue_norm2(x: &[f64]) -> f64 {
         return 0.0;
     }
     let exp_max = frexp_exp(maxv);
-    let mut acc = Sum2::new();
-    for &v in x {
-        let s = ldexp_f64(v, -exp_max);
-        acc.add_prod(s, s);
+    #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+    let sq_sum = if std::is_x86_feature_detected!("fma") {
+        // Safety: runtime check confirmed hardware FMA.
+        unsafe { blue_norm2_scaled_sum_fma(x, exp_max) }
+    } else {
+        let mut acc = Sum2::new();
+        for &v in x {
+            let s = ldexp_f64(v, -exp_max);
+            acc.add_prod(s, s);
+        }
+        acc.value()
+    };
+    #[cfg(not(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma"))))]
+    let sq_sum = {
+        let mut acc = Sum2::new();
+        for &v in x {
+            let s = ldexp_f64(v, -exp_max);
+            acc.add_prod(s, s);
+        }
+        acc.value()
+    };
+    ldexp_f64(sqrt_f64(sq_sum.max(0.0)), exp_max)
+}
+
+/// Overflow- and underflow-free Euclidean 2-norm `||x||_2` (Blue 1978 / Kahan Sec.1).
+///
+/// Runs a single-pass SIMD (AVX-512F / AVX2+FMA / scalar FMA) compensated
+/// `Sum2` reduction whenever all entries lie inside the overflow/subnormal-safe
+/// band `[2^-420, 2^480]`, and falls back seamlessly to exact power-of-two
+/// `ldexp_f64` Blue scaling for extreme magnitudes (`1e308`, subnormals `1e-320`)
+/// and non-finite inputs.
+#[must_use]
+pub fn blue_norm2(x: &[f64]) -> f64 {
+    if x.is_empty() {
+        return 0.0;
     }
-    ldexp_f64(sqrt_f64(acc.value().max(0.0)), exp_max)
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    let (maxv, acc) = if x.len() >= 16 && std::is_x86_feature_detected!("avx512f") {
+        // Safety: runtime check confirmed AVX-512F.
+        unsafe { blue_norm2_pass_avx512(x) }
+    } else if x.len() >= 8
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+    {
+        // Safety: runtime check confirmed AVX2 + FMA.
+        unsafe { blue_norm2_pass_avx2_fma(x) }
+    } else {
+        #[cfg(not(target_feature = "fma"))]
+        if std::is_x86_feature_detected!("fma") {
+            // Safety: runtime check confirmed FMA.
+            unsafe { blue_norm2_pass_fma(x) }
+        } else {
+            blue_norm2_pass_scalar(x)
+        }
+        #[cfg(target_feature = "fma")]
+        {
+            blue_norm2_pass_scalar(x)
+        }
+    };
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    let (maxv, acc) = blue_norm2_pass_scalar(x);
+
+    if acc.raw_sum().is_finite() && acc.raw_comp().is_finite() {
+        if (NORM_SAFE_MIN..=NORM_SAFE_MAX).contains(&maxv) {
+            return sqrt_f64(acc.value().max(0.0));
+        }
+        if maxv == 0.0 && acc.raw_sum() == 0.0 && acc.raw_comp() == 0.0 {
+            return 0.0;
+        }
+    }
+    blue_norm2_scaled(x)
+}
+
+/// Batched Euclidean 2-norms for each row of a contiguous row-major `rows x cols`
+/// matrix, bit-identical to calling [`blue_norm2`] on every row.
+pub fn blue_norm2_rows(data: &[f64], rows: usize, cols: usize, out: &mut [f64]) {
+    assert_eq!(
+        data.len(),
+        rows * cols,
+        "blue_norm2_rows: data.len() != rows * cols"
+    );
+    assert_eq!(out.len(), rows, "blue_norm2_rows: out.len() != rows");
+    if rows == 0 {
+        return;
+    }
+    if cols == 0 {
+        out.fill(0.0);
+        return;
+    }
+    #[cfg(feature = "par")]
+    {
+        use rayon::prelude::*;
+        if rows * cols >= 65_536 && rows > 1 {
+            out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                *dst = blue_norm2(&data[r * cols..(r + 1) * cols]);
+            });
+            return;
+        }
+    }
+    for (r, dst) in out.iter_mut().enumerate() {
+        *dst = blue_norm2(&data[r * cols..(r + 1) * cols]);
+    }
 }
 
 // ============================================================================
 // 2. Kahan Sec.12: Singularity-Free Vector Angles (2 * atan2)
 // ============================================================================
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn chord_pass_safe_avx512(
+    x: &[f64],
+    y: &[f64],
+    inv_nx: f64,
+    inv_ny: f64,
+) -> (f64, Sum2, f64, Sum2) {
+    use core::arch::x86_64::{
+        __m512d, _mm512_add_pd, _mm512_and_si512, _mm512_castpd_si512, _mm512_castsi512_pd,
+        _mm512_fmsub_pd, _mm512_loadu_pd, _mm512_max_pd, _mm512_mul_pd, _mm512_set1_epi64,
+        _mm512_set1_pd, _mm512_setzero_pd, _mm512_storeu_pd, _mm512_sub_pd,
+    };
+
+    #[inline(always)]
+    unsafe fn sq_step(p: &mut __m512d, c: &mut __m512d, a: __m512d) {
+        unsafe {
+            let h = _mm512_mul_pd(a, a);
+            let r = _mm512_fmsub_pd(a, a, h);
+            let t = _mm512_add_pd(*p, h);
+            let z = _mm512_sub_pd(t, *p);
+            let q = _mm512_add_pd(_mm512_sub_pd(*p, _mm512_sub_pd(t, z)), _mm512_sub_pd(h, z));
+            *c = _mm512_add_pd(*c, _mm512_add_pd(q, r));
+            *p = t;
+        }
+    }
+
+    let n = x.len();
+    let px = x.as_ptr();
+    let py = y.as_ptr();
+    let abs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
+    let sx = _mm512_set1_pd(inv_nx);
+    let sy = _mm512_set1_pd(inv_ny);
+    let mut pd = _mm512_setzero_pd();
+    let mut cd = _mm512_setzero_pd();
+    let mut ps = _mm512_setzero_pd();
+    let mut cs = _mm512_setzero_pd();
+    let mut md = _mm512_setzero_pd();
+    let mut ms = _mm512_setzero_pd();
+
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let ui = _mm512_mul_pd(unsafe { _mm512_loadu_pd(px.add(i)) }, sx);
+        let vi = _mm512_mul_pd(unsafe { _mm512_loadu_pd(py.add(i)) }, sy);
+        let d = _mm512_sub_pd(ui, vi);
+        let s = _mm512_add_pd(ui, vi);
+        let abs_d = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(d), abs_mask));
+        let abs_s = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(s), abs_mask));
+        md = _mm512_max_pd(md, abs_d);
+        ms = _mm512_max_pd(ms, abs_s);
+        unsafe {
+            sq_step(&mut pd, &mut cd, d);
+            sq_step(&mut ps, &mut cs, s);
+        }
+        i += 8;
+    }
+
+    let mut mda = [0.0_f64; 8];
+    let mut msa = [0.0_f64; 8];
+    let mut pda = [0.0_f64; 8];
+    let mut cda = [0.0_f64; 8];
+    let mut psa = [0.0_f64; 8];
+    let mut csa = [0.0_f64; 8];
+    unsafe {
+        _mm512_storeu_pd(mda.as_mut_ptr(), md);
+        _mm512_storeu_pd(msa.as_mut_ptr(), ms);
+        _mm512_storeu_pd(pda.as_mut_ptr(), pd);
+        _mm512_storeu_pd(cda.as_mut_ptr(), cd);
+        _mm512_storeu_pd(psa.as_mut_ptr(), ps);
+        _mm512_storeu_pd(csa.as_mut_ptr(), cs);
+    }
+
+    let mut max_d = mda[0];
+    let mut max_s = msa[0];
+    let mut diff_sq = Sum2::from_parts(pda[0], cda[0]);
+    let mut sum_sq = Sum2::from_parts(psa[0], csa[0]);
+    for lane in 1..8 {
+        if mda[lane] > max_d {
+            max_d = mda[lane];
+        }
+        if msa[lane] > max_s {
+            max_s = msa[lane];
+        }
+        diff_sq.merge(Sum2::from_parts(pda[lane], cda[lane]));
+        sum_sq.merge(Sum2::from_parts(psa[lane], csa[lane]));
+    }
+    while i < n {
+        let ui = unsafe { *px.add(i) } * inv_nx;
+        let vi = unsafe { *py.add(i) } * inv_ny;
+        let d = ui - vi;
+        let s = ui + vi;
+        let ad = d.abs();
+        let as_ = s.abs();
+        if ad > max_d {
+            max_d = ad;
+        }
+        if as_ > max_s {
+            max_s = as_;
+        }
+        let hd = d * d;
+        let rd = d.mul_add(d, -hd);
+        let (td, qd) = two_sum(diff_sq.raw_sum(), hd);
+        diff_sq = Sum2::from_parts(td, diff_sq.raw_comp() + (qd + rd));
+        let hs = s * s;
+        let rs = s.mul_add(s, -hs);
+        let (ts, qs) = two_sum(sum_sq.raw_sum(), hs);
+        sum_sq = Sum2::from_parts(ts, sum_sq.raw_comp() + (qs + rs));
+        i += 1;
+    }
+    (max_d, diff_sq, max_s, sum_sq)
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn chord_pass_safe_avx2_fma(
+    x: &[f64],
+    y: &[f64],
+    inv_nx: f64,
+    inv_ny: f64,
+) -> (f64, Sum2, f64, Sum2) {
+    use core::arch::x86_64::{
+        __m256d, _mm256_add_pd, _mm256_andnot_pd, _mm256_fmsub_pd, _mm256_loadu_pd, _mm256_max_pd,
+        _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+
+    #[inline(always)]
+    unsafe fn sq_step(p: &mut __m256d, c: &mut __m256d, a: __m256d) {
+        unsafe {
+            let h = _mm256_mul_pd(a, a);
+            let r = _mm256_fmsub_pd(a, a, h);
+            let t = _mm256_add_pd(*p, h);
+            let z = _mm256_sub_pd(t, *p);
+            let q = _mm256_add_pd(_mm256_sub_pd(*p, _mm256_sub_pd(t, z)), _mm256_sub_pd(h, z));
+            *c = _mm256_add_pd(*c, _mm256_add_pd(q, r));
+            *p = t;
+        }
+    }
+
+    let n = x.len();
+    let px = x.as_ptr();
+    let py = y.as_ptr();
+    let sign_mask = _mm256_set1_pd(-0.0);
+    let sx = _mm256_set1_pd(inv_nx);
+    let sy = _mm256_set1_pd(inv_ny);
+    let mut pd = _mm256_setzero_pd();
+    let mut cd = _mm256_setzero_pd();
+    let mut ps = _mm256_setzero_pd();
+    let mut cs = _mm256_setzero_pd();
+    let mut md = _mm256_setzero_pd();
+    let mut ms = _mm256_setzero_pd();
+
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let ui = _mm256_mul_pd(unsafe { _mm256_loadu_pd(px.add(i)) }, sx);
+        let vi = _mm256_mul_pd(unsafe { _mm256_loadu_pd(py.add(i)) }, sy);
+        let d = _mm256_sub_pd(ui, vi);
+        let s = _mm256_add_pd(ui, vi);
+        md = _mm256_max_pd(md, _mm256_andnot_pd(sign_mask, d));
+        ms = _mm256_max_pd(ms, _mm256_andnot_pd(sign_mask, s));
+        unsafe {
+            sq_step(&mut pd, &mut cd, d);
+            sq_step(&mut ps, &mut cs, s);
+        }
+        i += 4;
+    }
+
+    let mut mda = [0.0_f64; 4];
+    let mut msa = [0.0_f64; 4];
+    let mut pda = [0.0_f64; 4];
+    let mut cda = [0.0_f64; 4];
+    let mut psa = [0.0_f64; 4];
+    let mut csa = [0.0_f64; 4];
+    unsafe {
+        _mm256_storeu_pd(mda.as_mut_ptr(), md);
+        _mm256_storeu_pd(msa.as_mut_ptr(), ms);
+        _mm256_storeu_pd(pda.as_mut_ptr(), pd);
+        _mm256_storeu_pd(cda.as_mut_ptr(), cd);
+        _mm256_storeu_pd(psa.as_mut_ptr(), ps);
+        _mm256_storeu_pd(csa.as_mut_ptr(), cs);
+    }
+
+    let mut max_d = mda[0];
+    let mut max_s = msa[0];
+    let mut diff_sq = Sum2::from_parts(pda[0], cda[0]);
+    let mut sum_sq = Sum2::from_parts(psa[0], csa[0]);
+    for lane in 1..4 {
+        if mda[lane] > max_d {
+            max_d = mda[lane];
+        }
+        if msa[lane] > max_s {
+            max_s = msa[lane];
+        }
+        diff_sq.merge(Sum2::from_parts(pda[lane], cda[lane]));
+        sum_sq.merge(Sum2::from_parts(psa[lane], csa[lane]));
+    }
+    while i < n {
+        let ui = unsafe { *px.add(i) } * inv_nx;
+        let vi = unsafe { *py.add(i) } * inv_ny;
+        let d = ui - vi;
+        let s = ui + vi;
+        let ad = d.abs();
+        let as_ = s.abs();
+        if ad > max_d {
+            max_d = ad;
+        }
+        if as_ > max_s {
+            max_s = as_;
+        }
+        let hd = d * d;
+        let rd = d.mul_add(d, -hd);
+        let (td, qd) = two_sum(diff_sq.raw_sum(), hd);
+        diff_sq = Sum2::from_parts(td, diff_sq.raw_comp() + (qd + rd));
+        let hs = s * s;
+        let rs = s.mul_add(s, -hs);
+        let (ts, qs) = two_sum(sum_sq.raw_sum(), hs);
+        sum_sq = Sum2::from_parts(ts, sum_sq.raw_comp() + (qs + rs));
+        i += 1;
+    }
+    (max_d, diff_sq, max_s, sum_sq)
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn chord_pass_safe_fma(
+    x: &[f64],
+    y: &[f64],
+    inv_nx: f64,
+    inv_ny: f64,
+) -> (f64, Sum2, f64, Sum2) {
+    let mut max_d = 0.0_f64;
+    let mut max_s = 0.0_f64;
+    let mut sd = 0.0_f64;
+    let mut cd = 0.0_f64;
+    let mut ss = 0.0_f64;
+    let mut cs = 0.0_f64;
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let ui = xi * inv_nx;
+        let vi = yi * inv_ny;
+        let d = ui - vi;
+        let s = ui + vi;
+        let ad = d.abs();
+        let as_ = s.abs();
+        if ad > max_d {
+            max_d = ad;
+        }
+        if as_ > max_s {
+            max_s = as_;
+        }
+        let hd = d * d;
+        let rd = d.mul_add(d, -hd);
+        let (td, qd) = two_sum(sd, hd);
+        sd = td;
+        cd += qd + rd;
+        let hs = s * s;
+        let rs = s.mul_add(s, -hs);
+        let (ts, qs) = two_sum(ss, hs);
+        ss = ts;
+        cs += qs + rs;
+    }
+    (
+        max_d,
+        Sum2::from_parts(sd, cd),
+        max_s,
+        Sum2::from_parts(ss, cs),
+    )
+}
+
+#[inline]
+fn chord_pass_safe_scalar(
+    x: &[f64],
+    y: &[f64],
+    inv_nx: f64,
+    inv_ny: f64,
+) -> (f64, Sum2, f64, Sum2) {
+    let mut max_d = 0.0_f64;
+    let mut max_s = 0.0_f64;
+    let mut diff_sq = Sum2::new();
+    let mut sum_sq = Sum2::new();
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let ui = xi * inv_nx;
+        let vi = yi * inv_ny;
+        let d = ui - vi;
+        let s = ui + vi;
+        let ad = d.abs();
+        let as_ = s.abs();
+        if ad > max_d {
+            max_d = ad;
+        }
+        if as_ > max_s {
+            max_s = as_;
+        }
+        diff_sq.add_prod(d, d);
+        sum_sq.add_prod(s, s);
+    }
+    (max_d, diff_sq, max_s, sum_sq)
+}
+
+/// Zero-allocation Blue-scaled rescan for underflowing chord norms (`||u +/- v||_2 < 2^-420`),
+/// preventing angles within `~1.5e-154` of `0` or `pi` from flushing to `0.0`.
+#[cold]
+fn chord_norm_rescan_safe(
+    x: &[f64],
+    y: &[f64],
+    inv_nx: f64,
+    inv_ny: f64,
+    max_c: f64,
+    is_sum: bool,
+) -> f64 {
+    let exp_c = frexp_exp(max_c);
+    let mut acc = Sum2::new();
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let ui = xi * inv_nx;
+        let vi = yi * inv_ny;
+        let c = if is_sum { ui + vi } else { ui - vi };
+        let cs = ldexp_f64(c, -exp_c);
+        acc.add_prod(cs, cs);
+    }
+    ldexp_f64(sqrt_f64(acc.value().max(0.0)), exp_c)
+}
+
+#[cold]
+fn chord_norms_extreme(x: &[f64], y: &[f64], nx: f64, ny: f64) -> (f64, f64) {
+    let ex = frexp_exp(nx);
+    let ey = frexp_exp(ny);
+    let ux_scale = 1.0 / ldexp_f64(nx, -ex);
+    let uy_scale = 1.0 / ldexp_f64(ny, -ey);
+
+    let mut max_d = 0.0_f64;
+    let mut max_s = 0.0_f64;
+    let mut diff_sq = Sum2::new();
+    let mut sum_sq = Sum2::new();
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let ui = ldexp_f64(xi, -ex) * ux_scale;
+        let vi = ldexp_f64(yi, -ey) * uy_scale;
+        let d = ui - vi;
+        let s = ui + vi;
+        let ad = d.abs();
+        let as_ = s.abs();
+        if ad > max_d {
+            max_d = ad;
+        }
+        if as_ > max_s {
+            max_s = as_;
+        }
+        diff_sq.add_prod(d, d);
+        sum_sq.add_prod(s, s);
+    }
+    let nd = if max_d == 0.0 {
+        0.0
+    } else if max_d >= NORM_SAFE_MIN {
+        sqrt_f64(diff_sq.value().max(0.0))
+    } else {
+        let exp_d = frexp_exp(max_d);
+        let mut acc = Sum2::new();
+        for (&xi, &yi) in x.iter().zip(y.iter()) {
+            let ui = ldexp_f64(xi, -ex) * ux_scale;
+            let vi = ldexp_f64(yi, -ey) * uy_scale;
+            let cs = ldexp_f64(ui - vi, -exp_d);
+            acc.add_prod(cs, cs);
+        }
+        ldexp_f64(sqrt_f64(acc.value().max(0.0)), exp_d)
+    };
+    let ns = if max_s == 0.0 {
+        0.0
+    } else if max_s >= NORM_SAFE_MIN {
+        sqrt_f64(sum_sq.value().max(0.0))
+    } else {
+        let exp_s = frexp_exp(max_s);
+        let mut acc = Sum2::new();
+        for (&xi, &yi) in x.iter().zip(y.iter()) {
+            let ui = ldexp_f64(xi, -ex) * ux_scale;
+            let vi = ldexp_f64(yi, -ey) * uy_scale;
+            let cs = ldexp_f64(ui + vi, -exp_s);
+            acc.add_prod(cs, cs);
+        }
+        ldexp_f64(sqrt_f64(acc.value().max(0.0)), exp_s)
+    };
+    (nd, ns)
+}
+
+#[inline]
+fn chord_norms(x: &[f64], y: &[f64]) -> Option<(f64, f64)> {
+    if x.len() != y.len() || x.is_empty() {
+        return None;
+    }
+    let nx = blue_norm2(x);
+    let ny = blue_norm2(y);
+    if !(nx > 0.0 && nx.is_finite() && ny > 0.0 && ny.is_finite()) {
+        return None;
+    }
+    if !(NORM_SAFE_MIN..=NORM_SAFE_MAX).contains(&nx)
+        || !(NORM_SAFE_MIN..=NORM_SAFE_MAX).contains(&ny)
+    {
+        return Some(chord_norms_extreme(x, y, nx, ny));
+    }
+    let inv_nx = 1.0 / nx;
+    let inv_ny = 1.0 / ny;
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    let (max_d, diff_sq, max_s, sum_sq) =
+        if x.len() >= 8 && std::is_x86_feature_detected!("avx512f") {
+            // Safety: runtime check confirmed AVX-512F.
+            unsafe { chord_pass_safe_avx512(x, y, inv_nx, inv_ny) }
+        } else if x.len() >= 4
+            && std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+        {
+            // Safety: runtime check confirmed AVX2 + FMA.
+            unsafe { chord_pass_safe_avx2_fma(x, y, inv_nx, inv_ny) }
+        } else {
+            #[cfg(not(target_feature = "fma"))]
+            if std::is_x86_feature_detected!("fma") {
+                // Safety: runtime check confirmed FMA.
+                unsafe { chord_pass_safe_fma(x, y, inv_nx, inv_ny) }
+            } else {
+                chord_pass_safe_scalar(x, y, inv_nx, inv_ny)
+            }
+            #[cfg(target_feature = "fma")]
+            {
+                chord_pass_safe_scalar(x, y, inv_nx, inv_ny)
+            }
+        };
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    let (max_d, diff_sq, max_s, sum_sq) = chord_pass_safe_scalar(x, y, inv_nx, inv_ny);
+
+    let nd = if max_d == 0.0 {
+        0.0
+    } else if max_d >= NORM_SAFE_MIN {
+        sqrt_f64(diff_sq.value().max(0.0))
+    } else {
+        chord_norm_rescan_safe(x, y, inv_nx, inv_ny, max_d, false)
+    };
+    let ns = if max_s == 0.0 {
+        0.0
+    } else if max_s >= NORM_SAFE_MIN {
+        sqrt_f64(sum_sq.value().max(0.0))
+    } else {
+        chord_norm_rescan_safe(x, y, inv_nx, inv_ny, max_s, true)
+    };
+    Some((nd, ns))
+}
 
 /// Kahan `Mindless.pdf` Sec.12 singularity-free angle in `[0, pi]` between vectors `x` and `y`:
 ///
@@ -344,70 +1113,27 @@ pub fn blue_norm2(x: &[f64]) -> f64 {
 ///
 /// Unlike `acos(dot(x, y) / (||x|| ||y||))` (which loses half its significant bits
 /// near `0` and `pi`, collapsing `1e-8 rad` to `0.0`), this preserves full 53-bit
-/// precision down to `1e-16 rad` and never overflows or underflows for extreme norms.
+/// precision down to `~1e-308 rad` (with zero-allocation Blue rescaling whenever a
+/// chord norm underflows `2^-420`) and never overflows or underflows for extreme norms.
 /// Returns `NaN` if `x.len() != y.len()`, either vector is zero, or any element is `NaN`.
 #[must_use]
 pub fn angle_rad(x: &[f64], y: &[f64]) -> f64 {
-    if x.len() != y.len() || x.is_empty() {
+    let Some((nd, ns)) = chord_norms(x, y) else {
         return f64::NAN;
-    }
-    let nx = blue_norm2(x);
-    let ny = blue_norm2(y);
-    if !(nx > 0.0 && nx.is_finite() && ny > 0.0 && ny.is_finite()) {
-        return f64::NAN;
-    }
-    let ex = frexp_exp(nx);
-    let ey = frexp_exp(ny);
-    let ux_scale = 1.0 / ldexp_f64(nx, -ex);
-    let uy_scale = 1.0 / ldexp_f64(ny, -ey);
-
-    let mut diff_sq = Sum2::new();
-    let mut sum_sq = Sum2::new();
-    for (&xi, &yi) in x.iter().zip(y.iter()) {
-        let ui = ldexp_f64(xi, -ex) * ux_scale;
-        let vi = ldexp_f64(yi, -ey) * uy_scale;
-        let d = ui - vi;
-        let s = ui + vi;
-        diff_sq.add_prod(d, d);
-        sum_sq.add_prod(s, s);
-    }
-    2.0 * atan2_certified(
-        sqrt_f64(diff_sq.value().max(0.0)),
-        sqrt_f64(sum_sq.value().max(0.0)),
-    )
+    };
+    2.0 * atan2_certified(nd, ns)
 }
 
 /// Unsigned acute axis angle in `[0, pi/2]` between unsigned directions `x` and `y`
 /// (e.g., Dimer / Lanczos minimum-mode convergence checks).
 ///
-/// Computes `min(angle_rad(x, y), angle_rad(x, -y))` without losing precision near `0`.
+/// Computes `min(angle_rad(x, y), angle_rad(x, -y))` without losing precision near `0`,
+/// including tiny angles below `1.5e-154` rad.
 #[must_use]
 pub fn acute_angle_rad(x: &[f64], y: &[f64]) -> f64 {
-    if x.len() != y.len() || x.is_empty() {
+    let Some((nd, ns)) = chord_norms(x, y) else {
         return f64::NAN;
-    }
-    let nx = blue_norm2(x);
-    let ny = blue_norm2(y);
-    if !(nx > 0.0 && nx.is_finite() && ny > 0.0 && ny.is_finite()) {
-        return f64::NAN;
-    }
-    let ex = frexp_exp(nx);
-    let ey = frexp_exp(ny);
-    let ux_scale = 1.0 / ldexp_f64(nx, -ex);
-    let uy_scale = 1.0 / ldexp_f64(ny, -ey);
-
-    let mut diff_sq = Sum2::new();
-    let mut sum_sq = Sum2::new();
-    for (&xi, &yi) in x.iter().zip(y.iter()) {
-        let ui = ldexp_f64(xi, -ex) * ux_scale;
-        let vi = ldexp_f64(yi, -ey) * uy_scale;
-        let d = ui - vi;
-        let s = ui + vi;
-        diff_sq.add_prod(d, d);
-        sum_sq.add_prod(s, s);
-    }
-    let nd = sqrt_f64(diff_sq.value().max(0.0));
-    let ns = sqrt_f64(sum_sq.value().max(0.0));
+    };
     // Acute angle picks the smaller chord between (u - v) and (u + v)
     let (num, den) = if nd <= ns { (nd, ns) } else { (ns, nd) };
     2.0 * atan2_certified(num, den)
@@ -416,6 +1142,34 @@ pub fn acute_angle_rad(x: &[f64], y: &[f64]) -> f64 {
 // ============================================================================
 // 3. Knyazev & Argentati (SIAM SISC 2002): Principal Subspace Angles
 // ============================================================================
+
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn axpy_comp_col_fma(sum: &mut [f64], comp: &mut [f64], a_col: &[f64], scale: f64) {
+    for ((s, c), &ai) in sum.iter_mut().zip(comp.iter_mut()).zip(a_col.iter()) {
+        let p = ai * scale;
+        let ep = ai.mul_add(scale, -p);
+        let (t, es) = two_sum(*s, p);
+        *s = t;
+        *c += es + ep;
+    }
+}
+
+#[inline]
+fn axpy_comp_col(sum: &mut [f64], comp: &mut [f64], a_col: &[f64], scale: f64) {
+    #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+    if std::is_x86_feature_detected!("fma") {
+        // Safety: runtime check confirmed hardware FMA.
+        unsafe { axpy_comp_col_fma(sum, comp, a_col, scale) };
+        return;
+    }
+    for ((s, c), &ai) in sum.iter_mut().zip(comp.iter_mut()).zip(a_col.iter()) {
+        let (p, ep) = two_prod_fma(ai, scale);
+        let (t, es) = two_sum(*s, p);
+        *s = t;
+        *c += es + ep;
+    }
+}
 
 /// One-sided Hestenes Jacobi SVD singular values of a column-major `m x k` matrix.
 ///
@@ -440,23 +1194,27 @@ fn one_sided_jacobi_svals_desc(mut cols: Vec<f64>, m: usize, k: usize) -> Vec<f6
                     continue;
                 }
                 let scale = np.max(nq);
-                let exp = frexp_exp(scale);
-                let mut sp = Sum2::new();
-                let mut sq = Sum2::new();
-                let mut spq = Sum2::new();
-                for r in 0..m {
-                    let vp = ldexp_f64(cols[p * m + r], -exp);
-                    let vq = ldexp_f64(cols[q * m + r], -exp);
-                    sp.add_prod(vp, vp);
-                    sq.add_prod(vq, vq);
-                    spq.add_prod(vp, vq);
-                }
-                let app = sp.value();
-                let aqq = sq.value();
-                let apq = spq.value();
-                let np_s = ldexp_f64(np, -exp);
-                let nq_s = ldexp_f64(nq, -exp);
-                if apq.abs() <= 1e-15 * np_s * nq_s {
+                let (app, aqq, apq, thresh) = if (NORM_SAFE_MIN..=NORM_SAFE_MAX).contains(&scale) {
+                    let cp = &cols[p * m..(p + 1) * m];
+                    let cq = &cols[q * m..(q + 1) * m];
+                    (dot2(cp, cp), dot2(cq, cq), dot2(cp, cq), 1e-15 * np * nq)
+                } else {
+                    let exp = frexp_exp(scale);
+                    let mut sp = Sum2::new();
+                    let mut sq = Sum2::new();
+                    let mut spq = Sum2::new();
+                    for r in 0..m {
+                        let vp = ldexp_f64(cols[p * m + r], -exp);
+                        let vq = ldexp_f64(cols[q * m + r], -exp);
+                        sp.add_prod(vp, vp);
+                        sq.add_prod(vq, vq);
+                        spq.add_prod(vp, vq);
+                    }
+                    let np_s = ldexp_f64(np, -exp);
+                    let nq_s = ldexp_f64(nq, -exp);
+                    (sp.value(), sq.value(), spq.value(), 1e-15 * np_s * nq_s)
+                };
+                if apq.abs() <= thresh {
                     continue;
                 }
                 converged = false;
@@ -470,11 +1228,14 @@ fn one_sided_jacobi_svals_desc(mut cols: Vec<f64>, m: usize, k: usize) -> Vec<f6
                 };
                 let c = 1.0 / sqrt_f64(1.0 + t * t);
                 let s = t * c;
-                for r in 0..m {
-                    let vp = cols[p * m + r];
-                    let vq = cols[q * m + r];
-                    cols[p * m + r] = c * vp - s * vq;
-                    cols[q * m + r] = s * vp + c * vq;
+                let (left, right) = cols.split_at_mut(q * m);
+                let cp = &mut left[p * m..(p + 1) * m];
+                let cq = &mut right[..m];
+                for (vp, vq) in cp.iter_mut().zip(cq.iter_mut()) {
+                    let op = *vp;
+                    let oq = *vq;
+                    *vp = c * op - s * oq;
+                    *vq = s * op + c * oq;
                 }
             }
         }
@@ -508,27 +1269,27 @@ pub fn subspace_angles_rad(q_a: &[f64], q_b: &[f64], m: usize, pa: usize, pb: us
     } else {
         (q_b, q_a, pb, pa)
     };
-    // 1. M = Q_A^T Q_B (ka x kb, column-major: M(i, j) at j * ka + i) via Sum2
+    // 1. M = Q_A^T Q_B (ka x kb, column-major: M(i, j) at j * ka + i) via SIMD dot2
     let mut mat_m = vec![0.0_f64; ka * kb];
     for j in 0..kb {
+        let bj = &b[j * m..(j + 1) * m];
         for i in 0..ka {
-            let mut acc = Sum2::new();
-            for r in 0..m {
-                acc.add_prod(a[i * m + r], b[j * m + r]);
-            }
-            mat_m[j * ka + i] = acc.value();
+            mat_m[j * ka + i] = dot2(&a[i * m..(i + 1) * m], bj);
         }
     }
-    // 2. Orthogonal residual R = Q_B - Q_A M (m x kb, column-major)
+    // 2. Orthogonal residual R = Q_B - Q_A M (m x kb, column-major) via unit-stride compensated AXPY
     let mut res = vec![0.0_f64; m * kb];
+    let mut comp = vec![0.0_f64; m];
     for j in 0..kb {
-        for r in 0..m {
-            let mut acc = Sum2::new();
-            acc.add(b[j * m + r]);
-            for i in 0..ka {
-                acc.add_prod(-a[i * m + r], mat_m[j * ka + i]);
-            }
-            res[j * m + r] = acc.value();
+        let rcol = &mut res[j * m..(j + 1) * m];
+        rcol.copy_from_slice(&b[j * m..(j + 1) * m]);
+        comp.fill(0.0);
+        for i in 0..ka {
+            let scale = -mat_m[j * ka + i];
+            axpy_comp_col(rcol, &mut comp, &a[i * m..(i + 1) * m], scale);
+        }
+        for (dst, &c) in rcol.iter_mut().zip(comp.iter()) {
+            *dst += c;
         }
     }
     // 3. Direct singular values of M (descending cos) and R (ascending sin)
@@ -863,6 +1624,45 @@ pub fn ruiz_equilibrate_with_iters(
     (dr, dc, iters)
 }
 
+/// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`)
+/// on a **column-major** `m x n` matrix `a_cm` in place, returning `(dr, dc, iters)`.
+///
+/// Exploits the zero-copy transpose duality `(D_r A D_c)^T = D_c A^T D_r` so
+/// column-major callers (Eigen, LAPACK, Fortran) walk `a_cm` in unit-stride
+/// contiguous order without allocating or copying into a row-major temporary.
+#[must_use]
+pub fn ruiz_equilibrate_with_iters_colmajor(
+    a_cm: &mut [f64],
+    m: usize,
+    n: usize,
+    max_iters: usize,
+    tol: f64,
+) -> (Vec<f64>, Vec<f64>, usize) {
+    assert_eq!(
+        a_cm.len(),
+        m * n,
+        "ruiz_equilibrate_colmajor: slice length mismatch"
+    );
+    let (dc, dr, iters) = ruiz_equilibrate_with_iters(a_cm, n, m, max_iters, tol);
+    (dr, dc, iters)
+}
+
+/// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`)
+/// on a **column-major** `m x n` matrix `a_cm` in place to `A_eq = diag(dr) * A * diag(dc)`.
+///
+/// Returns `(dr, dc)` with zero intermediate matrix copies.
+#[must_use]
+pub fn ruiz_equilibrate_colmajor(
+    a_cm: &mut [f64],
+    m: usize,
+    n: usize,
+    max_iters: usize,
+    tol: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let (dr, dc, _) = ruiz_equilibrate_with_iters_colmajor(a_cm, m, n, max_iters, tol);
+    (dr, dc)
+}
+
 /// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`).
 ///
 /// Modifies row-major `m x n` matrix `a` in place to `A_eq = diag(dr) * A * diag(dc)`
@@ -1078,6 +1878,54 @@ pub fn comp_horner(coeffs: &[f64], x: f64) -> f64 {
     s + e
 }
 
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+#[target_feature(enable = "fma")]
+unsafe fn comp_clenshaw_fma(coeffs: &[f64], x: f64) -> (f64, f64) {
+    let two_x = 2.0 * x;
+    let mut b1 = 0.0_f64;
+    let mut db1 = 0.0_f64;
+    let mut b2 = 0.0_f64;
+    let mut db2 = 0.0_f64;
+    let mut l1 = f64::from_bits(coeffs[0].to_bits() & 0x7fff_ffff_ffff_ffff);
+    let mut max_b = 0.0_f64;
+
+    for &ck in coeffs[1..].iter().rev() {
+        let ack = f64::from_bits(ck.to_bits() & 0x7fff_ffff_ffff_ffff);
+        l1 += ack;
+        let p = two_x * b1;
+        let ep = two_x.mul_add(b1, -p);
+        let (s1, es1) = two_sum(p, -b2);
+        let (s2, es2) = two_sum(s1, ck);
+        let db_new = two_x * db1 - db2 + ((ep + es1) + es2);
+        b2 = b1;
+        db2 = db1;
+        b1 = s2;
+        db1 = db_new;
+        let ab1 = f64::from_bits(b1.to_bits() & 0x7fff_ffff_ffff_ffff);
+        if ab1 > max_b {
+            max_b = ab1;
+        }
+    }
+
+    let px = x * b1;
+    let epx = x.mul_add(b1, -px);
+    let (s1, es1) = two_sum(px, -b2);
+    let (s2, es2) = two_sum(s1, coeffs[0]);
+    let db0 = x * db1 - db2 + ((epx + es1) + es2);
+    let value = s2 + db0;
+    if !value.is_finite() {
+        return (value, f64::NAN);
+    }
+
+    let aval = f64::from_bits(value.to_bits() & 0x7fff_ffff_ffff_ffff);
+    let adb0 = f64::from_bits(db0.to_bits() & 0x7fff_ffff_ffff_ffff);
+    let scale = l1.max(max_b).max(aval);
+    let u = 0.5 * f64::EPSILON;
+    let n_ops = coeffs.len() as f64 * 3.0 + 2.0;
+    let bound = u * aval + n_ops * (u * u) * scale + 2.0 * u * adb0;
+    (value, bound)
+}
+
 /// Compensated Clenshaw evaluation of a Chebyshev series
 /// `sum_{k=0}^{n-1} coeffs[k] * T_k(x)` (Jiang, Graillat, Barrio, Yang 2013).
 ///
@@ -1100,6 +1948,11 @@ pub fn comp_clenshaw(coeffs: &[f64], x: f64) -> (f64, f64) {
     }
     if !x.is_finite() {
         return (f64::NAN, f64::NAN);
+    }
+    #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+    if std::is_x86_feature_detected!("fma") {
+        // Safety: runtime check confirmed hardware FMA.
+        return unsafe { comp_clenshaw_fma(coeffs, x) };
     }
 
     let two_x = 2.0 * x;
@@ -1260,26 +2113,27 @@ pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
     let mut rank = 0usize;
     for j in 0..k {
         let col_start = j * m;
+        let (prev_cols, rest) = q.split_at_mut(col_start);
+        let cur = &mut rest[..m];
         // Two passes of Modified Gram-Schmidt (DGKS / Giraud-Gratton-Langou)
         for _pass in 0..2 {
             for i in 0..j {
-                let dot = dot2(&q[i * m..i * m + m], &q[col_start..col_start + m]);
-                for row in 0..m {
-                    q[col_start + row] -= dot * q[i * m + row];
+                let qi = &prev_cols[i * m..(i + 1) * m];
+                let dot = dot2(qi, cur);
+                for (dst, &src) in cur.iter_mut().zip(qi.iter()) {
+                    *dst -= dot * src;
                 }
             }
         }
-        let nrm = blue_norm2(&q[col_start..col_start + m]);
+        let nrm = blue_norm2(cur);
         if nrm > 0.0 && nrm.is_finite() {
             let inv = 1.0 / nrm;
-            for row in 0..m {
-                q[col_start + row] *= inv;
+            for dst in cur.iter_mut() {
+                *dst *= inv;
             }
             rank += 1;
         } else {
-            for row in 0..m {
-                q[col_start + row] = 0.0;
-            }
+            cur.fill(0.0);
         }
     }
     rank
@@ -1662,6 +2516,127 @@ mod tests {
                 }
                 let expected = if i == j { 1.0 } else { 0.0 };
                 assert!((d - expected).abs() < 1e-14, "Q^TQ[{i},{j}]={d:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn blue_norm2_simd_lengths_edges_and_rows() {
+        for n in [
+            0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257,
+        ] {
+            let v: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.37).sin() * 3.5).collect();
+            let got = blue_norm2(&v);
+            let ref_val = blue_norm2_scaled(&v);
+            if n == 0 {
+                assert_eq!(got, 0.0);
+            } else {
+                let rel = (got - ref_val).abs() / ref_val.max(1e-300);
+                assert!(
+                    rel <= 4.0 * f64::EPSILON,
+                    "n={n}: got={got:e} ref={ref_val:e}"
+                );
+            }
+        }
+        assert_eq!(blue_norm2(&[0.0; 33]), 0.0);
+        assert_eq!(blue_norm2(&[-0.0; 17]), 0.0);
+        assert!(blue_norm2(&[1.0, 2.0, f64::NAN, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]).is_nan());
+        let mut with_nan = vec![1.0; 24];
+        with_nan[0] = f64::NAN;
+        assert!(blue_norm2(&with_nan).is_nan());
+        let mut with_inf = vec![1.0; 24];
+        with_inf[19] = f64::INFINITY;
+        assert!(blue_norm2(&with_inf).is_infinite());
+
+        // Batched row norms match blue_norm2 bit-for-bit.
+        let rows = 11usize;
+        let cols = 19usize;
+        let mat: Vec<f64> = (0..rows * cols)
+            .map(|i| {
+                if i / cols == 5 {
+                    1e305
+                } else {
+                    ((i as f64) + 1.0) * 0.1
+                }
+            })
+            .collect();
+        let mut out = vec![0.0; rows];
+        blue_norm2_rows(&mat, rows, cols, &mut out);
+        for r in 0..rows {
+            assert_eq!(
+                out[r].to_bits(),
+                blue_norm2(&mat[r * cols..(r + 1) * cols]).to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn kahan_sec12_sub_1e154_chord_underflow_fixed() {
+        // Previously underflowed to 0.0 because ||u - v||^2 < 2^-1022 for theta < 1.5e-154.
+        for &theta in &[1e-160_f64, 1e-220_f64, 1e-290_f64] {
+            for &n in &[3usize, 12, 33] {
+                let mut x = vec![0.0; n];
+                let mut y = vec![0.0; n];
+                x[0] = 1.0;
+                y[0] = 1.0;
+                y[1] = theta;
+                let a = angle_rad(&x, &y);
+                assert!(
+                    ((a - theta) / theta).abs() < 1e-14,
+                    "n={n}, theta={theta:e}, got={a:e}"
+                );
+                let mut y_neg = vec![0.0; n];
+                y_neg[0] = -1.0;
+                y_neg[1] = theta;
+                let ac = acute_angle_rad(&x, &y_neg);
+                assert!(
+                    ((ac - theta) / theta).abs() < 1e-14,
+                    "acute n={n}, theta={theta:e}, got={ac:e}"
+                );
+                // Simultaneous extreme norm (1e305) + tiny angle (1e-160)
+                let mut xs = vec![0.0; n];
+                let mut ys = vec![0.0; n];
+                xs[0] = 1e305;
+                ys[0] = 1e305;
+                ys[1] = 1e305 * theta;
+                let a_ext = angle_rad(&xs, &ys);
+                assert!(
+                    ((a_ext - theta) / theta).abs() < 1e-14,
+                    "extreme n={n}, theta={theta:e}, got={a_ext:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ruiz_equilibrate_colmajor_matches_rowmajor() {
+        let m = 4usize;
+        let n = 3usize;
+        let mut a_rm = vec![
+            1e4, 1e-4, 1e0, 1e-4, 1e-4, 1e-2, 1e0, 1e-2, 1e4, 1e2, 1e-3, 1e1,
+        ];
+        let mut a_cm = vec![0.0; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                a_cm[j * m + i] = a_rm[i * n + j];
+            }
+        }
+        let orig_cm = a_cm.clone();
+        let (dr_rm, dc_rm, it_rm) = ruiz_equilibrate_with_iters(&mut a_rm, m, n, 50, 1e-12);
+        let (dr_cm, dc_cm, it_cm) =
+            ruiz_equilibrate_with_iters_colmajor(&mut a_cm, m, n, 50, 1e-12);
+        assert_eq!(it_rm, it_cm);
+        for i in 0..m {
+            assert!(((dr_cm[i] - dr_rm[i]) / dr_rm[i]).abs() < 1e-14);
+        }
+        for j in 0..n {
+            assert!(((dc_cm[j] - dc_rm[j]) / dc_rm[j]).abs() < 1e-14);
+        }
+        for i in 0..m {
+            for j in 0..n {
+                let rec = dr_cm[i] * orig_cm[j * m + i] * dc_cm[j];
+                assert!((rec - a_cm[j * m + i]).abs() < 1e-14);
+                assert!((a_cm[j * m + i] - a_rm[i * n + j]).abs() < 1e-14);
             }
         }
     }

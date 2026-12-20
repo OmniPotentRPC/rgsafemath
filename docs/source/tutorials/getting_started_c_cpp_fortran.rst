@@ -48,7 +48,11 @@ Integrator slices are ``phi1_certified_slice`` and ``phi2_certified_slice``.
 Trig slices are ``sinpi_certified_slice`` and ``cospi_certified_slice``.
 Combined trig uses ``sincospi_certified_slice``.
 Kahan/SIAM vector helpers cover ``angle_rad`` and ``welford_variance_pop``.
-Matrix helpers cover ``ruiz_equilibrate`` and ``mgs2_reorthogonalize``.
+Matrix helpers cover ``ruiz_equilibrate``, ``mgs2_reorthogonalize``, and zero-copy
+column-major ``_cm`` entry points (``gemv_dot2_cm``, ``gemm_dot2_cm``, ``ozaki2_gemm_cm``,
+``gemm_exact_residual_cm``, ``exact_gemm_cm``, ``goal_cert_gp_posterior_cm``,
+``goal_cert_pcg_refine_cm``, ``ruiz_equilibrate_cm``) used directly by
+``include/rgsafemath_eigen.hpp``.
 Scalar helpers such as ``solve_quadratic_real`` are also provided.
 
 .. code:: cpp
@@ -108,6 +112,10 @@ Fortran 2008 example
 --------------------
 
 The Fortran module wraps EFT reductions, ``repro_sum``, and ``repro_dot``.
+Native column-major matrix routines (``gemv_dot2``, ``gemm_dot2``,
+``ozaki2_gemm``, ``gemm_exact_residual``, ``exact_gemm``, ``ruiz_equilibrate``)
+call the zero-copy ``_cm`` C ABI entry points directly without transposing
+Fortran arrays.
 Batched SIMD slices include ``exp_certified_slice`` and ``erfcx_certified_slice``.
 Also wrapped are ``sincospi_certified_slice`` and ``sinhc_pair_certified``.
 Core Kahan/SIAM helpers include ``solve_quadratic_real`` and ``blue_norm2``.

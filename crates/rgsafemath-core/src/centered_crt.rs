@@ -2521,6 +2521,22 @@ pub fn exact_gemm_dispatch(
     }
 }
 
+/// Exact column-major `A*B` with an explicit backend. Every finite input rounds
+/// once, to nearest even.
+///
+/// Exploits the zero-copy transpose identity `(A * B)^T = B^T * A^T` so
+/// column-major inputs (`A: m x k`, `B: k x n`) avoid intermediate copies.
+pub fn exact_gemm_dispatch_colmajor(
+    a_cm: &[f64],
+    b_cm: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    backend: ExactGemmSelect,
+) -> Result<Vec<f64>, DenseResidualError> {
+    exact_gemm_dispatch(b_cm, a_cm, n, k, m, backend)
+}
+
 /// Pack per-channel output residues so a later modular add can merge split-K tiles.
 pub fn output_lattice_pack_residues(
     a: &[f64],
@@ -3192,6 +3208,54 @@ mod tests {
             let got = exact_gemm_dispatch(&a, &b, m, k, n, select).unwrap();
             for (i, (got, want)) in got.iter().zip(&reference).enumerate() {
                 assert_eq!(got.to_bits(), want.to_bits(), "{select:?} entry {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_gemm_dispatch_colmajor_is_bit_identical_to_rowmajor() {
+        let (m, k, n) = (5usize, 7usize, 4usize);
+        let mut a_rm = vec![0.0; m * k];
+        let mut b_rm = vec![0.0; k * n];
+        for i in 0..m {
+            for t in 0..k {
+                a_rm[i * k + t] = ((i * 5 + t * 3 + 1) as f64) * ldexp_f64(1.0, -4);
+            }
+        }
+        for t in 0..k {
+            for j in 0..n {
+                b_rm[t * n + j] = (((t + j) as f64) - 4.5) * ldexp_f64(1.0, -3);
+            }
+        }
+        let mut a_cm = vec![0.0; m * k];
+        let mut b_cm = vec![0.0; k * n];
+        for i in 0..m {
+            for t in 0..k {
+                a_cm[t * m + i] = a_rm[i * k + t];
+            }
+        }
+        for t in 0..k {
+            for j in 0..n {
+                b_cm[j * k + t] = b_rm[t * n + j];
+            }
+        }
+        for select in [
+            ExactGemmSelect::Auto,
+            ExactGemmSelect::BoundedLimb,
+            ExactGemmSelect::OutputLatticeCrt,
+            ExactGemmSelect::OutputLatticeLowByte,
+            ExactGemmSelect::SparsePanel,
+        ] {
+            let rm = exact_gemm_dispatch(&a_rm, &b_rm, m, k, n, select).unwrap();
+            let cm = exact_gemm_dispatch_colmajor(&a_cm, &b_cm, m, k, n, select).unwrap();
+            for i in 0..m {
+                for j in 0..n {
+                    assert_eq!(
+                        cm[j * m + i].to_bits(),
+                        rm[i * n + j].to_bits(),
+                        "{select:?} colmajor mismatch at ({i},{j})"
+                    );
+                }
             }
         }
     }

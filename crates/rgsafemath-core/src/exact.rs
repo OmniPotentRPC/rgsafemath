@@ -455,6 +455,24 @@ pub fn gemm_exact_residual(
     gemm_exact_residual_engine(a, b, c, m, k, n, out, ExactResidualEngine::Auto)
 }
 
+/// Compute column-major `C - A*B` with a single binary64 nearest-even rounding
+/// at each output.
+///
+/// Column-major sizes are `A: (m,k)`, `B: (k,n)`, and `C/out: (m,n)`.
+/// Uses the zero-copy transpose identity `(C - A*B)^T = C^T - B^T * A^T` so
+/// column-major inputs (e.g. Eigen, LAPACK, Fortran) avoid all intermediate copies.
+pub fn gemm_exact_residual_colmajor(
+    a_cm: &[f64],
+    b_cm: &[f64],
+    c_cm: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    out_cm: &mut [f64],
+) -> Result<(), DenseResidualError> {
+    gemm_exact_residual(b_cm, a_cm, c_cm, n, k, m, out_cm)
+}
+
 /// Same contract as [`gemm_exact_residual`], with an explicit dense or sparse engine.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_exact_residual_engine(
@@ -660,5 +678,63 @@ mod tests {
             }
         }
         assert_product(&a, &b, m, k, n);
+    }
+
+    #[test]
+    fn gemm_exact_residual_colmajor_is_bit_identical_to_rowmajor() {
+        let (m, k, n) = (5usize, 11usize, 4usize);
+        let mut a_rm = vec![0.0; m * k];
+        let mut b_rm = vec![0.0; k * n];
+        let mut c_rm = vec![0.0; m * n];
+        for i in 0..m {
+            for t in 0..k {
+                a_rm[i * k + t] = ((i * 7 + t * 3 + 1) as f64) * 0.125;
+            }
+        }
+        for t in 0..k {
+            for j in 0..n {
+                b_rm[t * n + j] = (((t as isize) * 5 - (j as isize) * 2) as f64) * 0.25;
+            }
+        }
+        for i in 0..m {
+            for j in 0..n {
+                let mut s = 0.0;
+                for t in 0..k {
+                    s += a_rm[i * k + t] * b_rm[t * n + j];
+                }
+                c_rm[i * n + j] = s + 1.0e-12 * ((i + j + 1) as f64);
+            }
+        }
+        let mut a_cm = vec![0.0; m * k];
+        let mut b_cm = vec![0.0; k * n];
+        let mut c_cm = vec![0.0; m * n];
+        for i in 0..m {
+            for t in 0..k {
+                a_cm[t * m + i] = a_rm[i * k + t];
+            }
+        }
+        for t in 0..k {
+            for j in 0..n {
+                b_cm[j * k + t] = b_rm[t * n + j];
+            }
+        }
+        for i in 0..m {
+            for j in 0..n {
+                c_cm[j * m + i] = c_rm[i * n + j];
+            }
+        }
+        let mut out_rm = vec![0.0; m * n];
+        let mut out_cm = vec![0.0; m * n];
+        gemm_exact_residual(&a_rm, &b_rm, &c_rm, m, k, n, &mut out_rm).unwrap();
+        gemm_exact_residual_colmajor(&a_cm, &b_cm, &c_cm, m, k, n, &mut out_cm).unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                assert_eq!(
+                    out_cm[j * m + i].to_bits(),
+                    out_rm[i * n + j].to_bits(),
+                    "colmajor residual mismatch at ({i},{j})"
+                );
+            }
+        }
     }
 }

@@ -29,6 +29,7 @@ module rgsafemath
   public :: sym_gev_exact_residual, sym_gev_exact_rayleigh, sym_gev_b_orthonormalize
   public :: sym_gev_subset_refine, sym_gev_subset_refine_block2
   public :: ogita_aishima_sygev_refine, spd_solve_refine
+  public :: gemv_dot2, gemm_dot2, ozaki2_gemm, gemm_exact_residual, exact_gemm, ruiz_equilibrate
   public :: rgsafemath_sum2_t, rgsafemath_sum2_init, rgsafemath_sum2_add
   public :: rgsafemath_sum2_add_prod, rgsafemath_sum2_merge, rgsafemath_sum2_value
 
@@ -621,6 +622,137 @@ contains
            int(nrhs, c_size_t), int(iters_in, c_size_t), tol, max_bwd_err, iters_c)
       iters_used = int(iters_c)
     end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine gemv_dot2(a, x, y, ierr)
+    real(wp), intent(in) :: a(:, :), x(:)
+    real(wp), intent(out) :: y(:)
+    integer, intent(out), optional :: ierr
+    integer :: m, k
+    integer(c_int32_t) :: rc
+    m = size(a, 1)
+    k = size(a, 2)
+    if (size(x) /= k .or. size(y) /= m) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (m == 0) then
+      rc = 0_c_int32_t
+    else
+      rc = rgsafemath_gemv_dot2_cm(a, int(m, c_size_t), int(k, c_size_t), x, y)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine gemm_dot2(a, b, c, ierr)
+    real(wp), intent(in) :: a(:, :), b(:, :)
+    real(wp), intent(out) :: c(:, :)
+    integer, intent(out), optional :: ierr
+    integer :: m, k, n
+    integer(c_int32_t) :: rc
+    m = size(a, 1)
+    k = size(a, 2)
+    n = size(b, 2)
+    if (size(b, 1) /= k .or. size(c, 1) /= m .or. size(c, 2) /= n) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (m == 0 .or. n == 0) then
+      rc = 0_c_int32_t
+    else
+      rc = rgsafemath_gemm_dot2_cm(a, b, int(m, c_size_t), int(k, c_size_t), int(n, c_size_t), c)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine ozaki2_gemm(a, b, val, abs_bound, ierr)
+    real(wp), intent(in) :: a(:, :), b(:, :)
+    real(wp), intent(out) :: val(:, :), abs_bound(:, :)
+    integer, intent(out), optional :: ierr
+    integer :: m, k, n
+    integer(c_int32_t) :: rc
+    m = size(a, 1)
+    k = size(a, 2)
+    n = size(b, 2)
+    if (size(b, 1) /= k .or. size(val, 1) /= m .or. size(val, 2) /= n .or. &
+        size(abs_bound, 1) /= m .or. size(abs_bound, 2) /= n) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (m == 0 .or. n == 0) then
+      rc = 0_c_int32_t
+    else
+      rc = rgsafemath_ozaki2_gemm_cm(a, b, int(m, c_size_t), int(k, c_size_t), &
+           int(n, c_size_t), val, abs_bound)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine gemm_exact_residual(a, b, c, out, ierr)
+    real(wp), intent(in) :: a(:, :), b(:, :), c(:, :)
+    real(wp), intent(out) :: out(:, :)
+    integer, intent(out), optional :: ierr
+    integer :: m, k, n
+    integer(c_int32_t) :: rc
+    m = size(a, 1)
+    k = size(a, 2)
+    n = size(b, 2)
+    if (size(b, 1) /= k .or. size(c, 1) /= m .or. size(c, 2) /= n .or. &
+        size(out, 1) /= m .or. size(out, 2) /= n) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (m == 0 .or. n == 0) then
+      rc = 0_c_int32_t
+    else
+      rc = rgsafemath_gemm_exact_residual_cm(a, b, c, int(m, c_size_t), &
+           int(k, c_size_t), int(n, c_size_t), out)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine exact_gemm(a, b, out, backend, ierr)
+    real(wp), intent(in) :: a(:, :), b(:, :)
+    real(wp), intent(out) :: out(:, :)
+    integer, intent(in), optional :: backend
+    integer, intent(out), optional :: ierr
+    integer :: m, k, n, b_id
+    integer(c_int32_t) :: rc
+    m = size(a, 1)
+    k = size(a, 2)
+    n = size(b, 2)
+    b_id = 0
+    if (present(backend)) b_id = backend
+    if (size(b, 1) /= k .or. size(out, 1) /= m .or. size(out, 2) /= n .or. b_id < 0) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    if (m == 0 .or. n == 0) then
+      rc = 0_c_int32_t
+    else
+      rc = rgsafemath_exact_gemm_cm(a, b, int(m, c_size_t), int(k, c_size_t), &
+           int(n, c_size_t), int(b_id, c_int32_t), out)
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine ruiz_equilibrate(a, max_iters, tol, dr, dc, ierr)
+    real(wp), intent(inout) :: a(:, :)
+    integer, intent(in) :: max_iters
+    real(wp), intent(in) :: tol
+    real(wp), intent(out) :: dr(:), dc(:)
+    integer, intent(out), optional :: ierr
+    integer :: m, n
+    integer(c_int32_t) :: rc
+    m = size(a, 1)
+    n = size(a, 2)
+    if (m == 0 .or. n == 0 .or. max_iters < 0 .or. size(dr) /= m .or. size(dc) /= n) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    rc = rgsafemath_ruiz_equilibrate_cm(a, int(m, c_size_t), int(n, c_size_t), &
+         int(max_iters, c_size_t), tol, dr, dc)
     if (present(ierr)) ierr = int(rc)
   end subroutine
 

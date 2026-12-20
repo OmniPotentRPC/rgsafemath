@@ -19,6 +19,9 @@ program test_rgsafemath
   real(wp) :: sb3(3, 2), sx3(3, 2)
   real(wp) :: b2_a(2, 2), b2_s11(1, 1), b2_l11(1, 1), b2_d(1)
   real(wp) :: b2_x(2, 1), b2_lam(1), b2_weyl(1), b2_kato(1), b2_rel
+  real(wp) :: cm_a(2, 3), cm_b(3, 2), cm_x(3), cm_y(2)
+  real(wp) :: cm_c(2, 2), cm_oz(2, 2), cm_ozb(2, 2), cm_ex(2, 2), cm_res(2, 2)
+  real(wp) :: cm_ruiz(2, 2), cm_dr(2), cm_dc(2)
   integer :: g_iters, b2_iters
   integer(int64) :: nan_bits, canon_bits
   type(rgsafemath_sum2_t) :: acc
@@ -293,6 +296,32 @@ program test_rgsafemath
   call sym_gev_subset_refine_block2(b2_a, b2_s11, b2_l11, b2_d, b2_x, b2_lam, &
        -1, 1.0e-12_wp, b2_weyl, b2_kato, b2_rel, b2_iters, ierr)
   if (ierr /= 1) error stop "negative max_iters must return ierr 1"
+
+  ! v0.10.0 zero-copy column-major dense operations
+  cm_a = reshape([1.0e8_wp, 1.0_wp, 2.0_wp, 3.0_wp, -1.0e8_wp, 4.0_wp], [2, 3])
+  cm_b = reshape([1.0e8_wp, 1.5_wp, 1.0e8_wp, 1.0_wp, 2.0_wp, 1.0_wp], [3, 2])
+  cm_x = [1.0e8_wp, 1.5_wp, 1.0e8_wp]
+  call gemv_dot2(cm_a, cm_x, cm_y, ierr)
+  if (ierr /= 0 .or. abs(cm_y(1) - 3.0_wp) > 0.0_wp) error stop "Fortran gemv_dot2 failed"
+  call gemm_dot2(cm_a, cm_b, cm_c, ierr)
+  if (ierr /= 0 .or. abs(cm_c(1, 1) - 3.0_wp) > 0.0_wp .or. &
+      abs(cm_c(1, 2) - 4.0_wp) > 0.0_wp .or. abs(cm_c(2, 2) - 11.0_wp) > 0.0_wp) then
+    error stop "Fortran gemm_dot2 failed"
+  end if
+  call ozaki2_gemm(cm_a, cm_b, cm_oz, cm_ozb, ierr)
+  if (ierr /= 0 .or. abs(cm_oz(1, 1) - 3.0_wp) > cm_ozb(1, 1)) error stop "Fortran ozaki2_gemm failed"
+  call exact_gemm(cm_a, cm_b, cm_ex, ierr=ierr)
+  if (ierr /= 0 .or. abs(cm_ex(1, 1) - 3.0_wp) > 0.0_wp .or. &
+      abs(cm_ex(1, 2) - 4.0_wp) > 0.0_wp) then
+    error stop "Fortran exact_gemm failed"
+  end if
+  call gemm_exact_residual(cm_a, cm_b, cm_ex, cm_res, ierr)
+  if (ierr /= 0 .or. maxval(abs(cm_res)) > 0.0_wp) error stop "Fortran gemm_exact_residual failed"
+  cm_ruiz = reshape([1.0e6_wp, 1.0_wp, 1.0_wp, 1.0e-6_wp], [2, 2])
+  call ruiz_equilibrate(cm_ruiz, 32, 1.0e-12_wp, cm_dr, cm_dc, ierr)
+  if (ierr /= 0 .or. minval(cm_dr) <= 0.0_wp .or. minval(cm_dc) <= 0.0_wp) then
+    error stop "Fortran ruiz_equilibrate failed"
+  end if
 
   print *, "Fortran rgsafemath tests PASSED"
 end program test_rgsafemath

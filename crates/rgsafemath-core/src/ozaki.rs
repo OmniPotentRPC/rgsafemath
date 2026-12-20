@@ -571,6 +571,81 @@ pub fn ozaki2_gemm_into(
     total_moduli
 }
 
+/// SOTA Ozaki Scheme II general binary64 matrix product `C = A * B` for
+/// column-major `A` (`m x k`), `B` (`k x n`), and `out_val` (`m x n`).
+///
+/// Exploits the zero-copy transpose identity `(A * B)^T = B^T * A^T` so
+/// column-major inputs (e.g. Eigen, LAPACK, Fortran) never allocate or copy
+/// into row-major temporaries.
+#[allow(clippy::too_many_arguments)]
+pub fn ozaki2_gemm_into_colmajor(
+    a_cm: &[f64],
+    b_cm: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    mode: OzakiMode,
+    out_val_cm: &mut [f64],
+    out_bound_cm: Option<&mut [f64]>,
+) -> usize {
+    assert_eq!(
+        a_cm.len(),
+        m * k,
+        "ozaki2_gemm_into_colmajor: a_cm.len() != m * k"
+    );
+    assert_eq!(
+        b_cm.len(),
+        k * n,
+        "ozaki2_gemm_into_colmajor: b_cm.len() != k * n"
+    );
+    assert_eq!(
+        out_val_cm.len(),
+        m * n,
+        "ozaki2_gemm_into_colmajor: out_val_cm.len() != m * n"
+    );
+    if let Some(ref ob) = out_bound_cm {
+        assert_eq!(
+            ob.len(),
+            m * n,
+            "ozaki2_gemm_into_colmajor: out_bound_cm.len() != m * n"
+        );
+    }
+    ozaki2_gemm_into(b_cm, a_cm, n, k, m, mode, out_val_cm, out_bound_cm)
+}
+
+/// SOTA Ozaki Scheme II general binary64 matrix product `C = A * B` on
+/// column-major inputs `a_cm` (`m x k`) and `b_cm` (`k x n`), returning
+/// column-major `value` (and optional `abs_bound`) of shape `m x n`.
+pub fn ozaki2_gemm_colmajor(
+    a_cm: &[f64],
+    b_cm: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    mode: OzakiMode,
+) -> OzakiGemm {
+    let mut value = vec![0.0_f64; m * n];
+    let mut abs_bound = matches!(mode, OzakiMode::Certified).then(|| vec![0.0_f64; m * n]);
+    let moduli = ozaki2_gemm_into_colmajor(
+        a_cm,
+        b_cm,
+        m,
+        k,
+        n,
+        mode,
+        &mut value,
+        abs_bound.as_deref_mut(),
+    );
+    OzakiGemm {
+        value,
+        abs_bound,
+        m,
+        n,
+        moduli,
+        sigma: SIGMA,
+    }
+}
+
 /// SOTA Ozaki Scheme II general binary64 matrix product `C = A * B`.
 ///
 /// `a` is row-major `m x k`, `b` is row-major `k x n`.
@@ -1980,5 +2055,54 @@ mod tests {
         assert_eq!(pow2_ceil_scale(1.0).to_bits(), 1.0_f64.to_bits());
         let two_m26 = f64::from_bits((1023u64 - 26) << 52);
         assert_eq!(pow2_ceil_scale(1.0e-8).to_bits(), two_m26.to_bits());
+    }
+
+    #[test]
+    fn ozaki2_gemm_colmajor_matches_rowmajor() {
+        let (m, k, n) = (5usize, 9usize, 4usize);
+        let mut a_rm = vec![0.0; m * k];
+        let mut b_rm = vec![0.0; k * n];
+        for i in 0..m {
+            for t in 0..k {
+                a_rm[i * k + t] = ((i * 11 + t * 7 + 1) as f64).sin() * 1.5;
+            }
+        }
+        for t in 0..k {
+            for j in 0..n {
+                b_rm[t * n + j] = ((t * 5 + j * 13 + 2) as f64).cos() * 0.75;
+            }
+        }
+        let mut a_cm = vec![0.0; m * k];
+        let mut b_cm = vec![0.0; k * n];
+        for i in 0..m {
+            for t in 0..k {
+                a_cm[t * m + i] = a_rm[i * k + t];
+            }
+        }
+        for t in 0..k {
+            for j in 0..n {
+                b_cm[j * k + t] = b_rm[t * n + j];
+            }
+        }
+        for mode in [OzakiMode::Accurate, OzakiMode::Certified] {
+            let rm = ozaki2_gemm(&a_rm, &b_rm, m, k, n, mode);
+            let cm = ozaki2_gemm_colmajor(&a_cm, &b_cm, m, k, n, mode);
+            for i in 0..m {
+                for j in 0..n {
+                    assert_eq!(
+                        cm.value[j * m + i].to_bits(),
+                        rm.value[i * n + j].to_bits(),
+                        "ozaki2_gemm_colmajor value mismatch at ({i},{j}) {mode:?}"
+                    );
+                    if let (Some(cb), Some(rb)) = (&cm.abs_bound, &rm.abs_bound) {
+                        assert_eq!(
+                            cb[j * m + i].to_bits(),
+                            rb[i * n + j].to_bits(),
+                            "ozaki2_gemm_colmajor bound mismatch at ({i},{j}) {mode:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

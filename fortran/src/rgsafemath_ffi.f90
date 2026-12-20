@@ -81,6 +81,12 @@ module rgsafemath_ffi
   public :: rgsafemath_sym_gev_subset_refine_block2_cm
   public :: rgsafemath_ogita_aishima_sygev_refine_cm
   public :: rgsafemath_spd_solve_refine_cm
+  public :: rgsafemath_gemv_dot2_cm
+  public :: rgsafemath_gemm_dot2_cm
+  public :: rgsafemath_ozaki2_gemm_cm
+  public :: rgsafemath_gemm_exact_residual_cm
+  public :: rgsafemath_exact_gemm_cm
+  public :: rgsafemath_ruiz_equilibrate_cm
 
   interface
     function rgsafemath_unit_roundoff() bind(C, name="rgsafemath_unit_roundoff") result(u)
@@ -586,6 +592,62 @@ module rgsafemath_ffi
       real(c_double), value :: tol
       real(c_double), intent(out) :: out_max_bwd
       integer(c_size_t), intent(out) :: out_iters
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_gemv_dot2_cm(a, m, k, x, out) &
+        bind(C, name="rgsafemath_gemv_dot2_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), x(*)
+      integer(c_size_t), value :: m, k
+      real(c_double), intent(out) :: out(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_gemm_dot2_cm(a, b, m, k, n, out) &
+        bind(C, name="rgsafemath_gemm_dot2_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*)
+      integer(c_size_t), value :: m, k, n
+      real(c_double), intent(out) :: out(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_ozaki2_gemm_cm(a, b, m, k, n, out_val, out_bound) &
+        bind(C, name="rgsafemath_ozaki2_gemm_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*)
+      integer(c_size_t), value :: m, k, n
+      real(c_double), intent(out) :: out_val(*), out_bound(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_gemm_exact_residual_cm(a, b, c, m, k, n, out) &
+        bind(C, name="rgsafemath_gemm_exact_residual_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*), c(*)
+      integer(c_size_t), value :: m, k, n
+      real(c_double), intent(out) :: out(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_exact_gemm_cm(a, b, m, k, n, backend, out) &
+        bind(C, name="rgsafemath_exact_gemm_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*)
+      integer(c_size_t), value :: m, k, n
+      integer(c_int32_t), value :: backend
+      real(c_double), intent(out) :: out(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_ruiz_equilibrate_cm(a, m, n, max_iters, tol, out_dr, out_dc) &
+        bind(C, name="rgsafemath_ruiz_equilibrate_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(inout) :: a(*)
+      integer(c_size_t), value :: m, n, max_iters
+      real(c_double), value :: tol
+      real(c_double), intent(out) :: out_dr(*), out_dc(*)
       integer(c_int32_t) :: rc
     end function
   end interface

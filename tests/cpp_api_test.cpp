@@ -669,6 +669,75 @@ int main() {
             false));
     }
 
+    /* v0.10.0: column-major C++20 APIs, blue_norm2_rows, sub-1e-154 angles, and dd64 under -O3 -ffp-contract=fast */
+    {
+        const std::vector<double> a_cm = {1.0e8, 1.0, 2.0, 3.0, -1.0e8, 4.0};
+        const std::vector<double> b_cm = {1.0e8, 1.5, 1.0e8, 1.0, 2.0, 1.0};
+        const std::vector<double> xv = {1.0e8, 1.5, 1.0e8};
+
+        const auto y_cm = rgsafemath::gemv_dot2_cm(a_cm, 2, 3, xv);
+        CHECK(y_cm.size() == 2 && y_cm[0] == 3.0);
+
+        const auto c_cm = rgsafemath::gemm_dot2_cm(a_cm, b_cm, 2, 3, 2);
+        CHECK(c_cm.size() == 4 && c_cm[0] == 3.0 && c_cm[2] == 4.0 && c_cm[3] == 11.0);
+
+        const auto oz_cm = rgsafemath::ozaki2_gemm_cm(a_cm, b_cm, 2, 3, 2);
+        CHECK(std::fabs(oz_cm.value[0] - 3.0) <= oz_cm.abs_bound[0]);
+        CHECK(std::fabs(oz_cm.value[2] - 4.0) <= oz_cm.abs_bound[2]);
+
+        const auto ex_cm = rgsafemath::exact_gemm_cm(a_cm, b_cm, 2, 3, 2);
+        CHECK(ex_cm[0] == 3.0 && ex_cm[2] == 4.0 && ex_cm[3] == 11.0);
+
+        const auto res_cm = rgsafemath::gemm_exact_residual_cm(a_cm, b_cm, ex_cm, 2, 3, 2);
+        for (double v : res_cm) {
+            CHECK(v == 0.0);
+        }
+
+        std::vector<double> ruiz_cm = {1.0e6, 1.0, 1.0, 1.0e-6};
+        std::vector<double> dr(2), dc(2);
+        rgsafemath::ruiz_equilibrate_cm(ruiz_cm, 2, 2, 32, 1.0e-12, dr, dc);
+        CHECK(dr[0] > 0.0 && dr[1] > 0.0 && dc[0] > 0.0 && dc[1] > 0.0);
+
+        const std::vector<double> rows = {3.0e200, -4.0e200, 0.0, 3.0e-200, 4.0e-200, 0.0};
+        const auto norms = rgsafemath::blue_norm2_rows(rows, 2, 3);
+        CHECK(norms.size() == 2);
+        CHECK(std::fabs(norms[0] - 5.0e200) <= 1.0e186);
+        CHECK(std::fabs(norms[1] - 5.0e-200) <= 1.0e-214);
+
+        const std::vector<double> ax = {1.0, 0.0};
+        const std::vector<double> ay = {1.0, 1.0e-160};
+        CHECK(std::fabs(rgsafemath::angle_rad(ax, ay) - 1.0e-160) <= 1.0e-174);
+        CHECK(std::fabs(rgsafemath::acute_angle_rad(ax, ay) - 1.0e-160) <= 1.0e-174);
+
+        const std::vector<double> k_cm = {2.0, 0.5, 0.5, 2.0};
+        const std::vector<double> l_cm = {
+            1.4142135623730951, 0.3535533905932738, 0.0, 1.3693063937629153};
+        const std::vector<double> b_gp_cm = {1.0, -0.5, 0.8, 0.2};
+        const std::vector<double> x_gp_cm = {0.6, -0.4, 0.38, 0.01};
+        const std::vector<double> noise = {0.1, 0.1};
+        const std::vector<double> k_star = {1.2};
+        const auto post_cm = rgsafemath::goal_cert_gp_posterior_cm(
+            k_cm.data(), b_gp_cm.data(), x_gp_cm.data(), noise.data(), k_star.data(),
+            2, 2, 1.0e-8, 1.0e-8, true);
+        CHECK(post_cm.mean_half_width.size() == 1 && post_cm.unfinished.size() == 1);
+        const auto pcg_cm = rgsafemath::goal_cert_pcg_refine_cm(
+            k_cm.data(), noise.data(), l_cm.data(), b_gp_cm.data(), k_star.data(),
+            1.0e-8, 1.0e-8, 8, 2, 2);
+        CHECK(pcg_cm.converged && pcg_cm.bounds.mean_half_width[0] <= 1.0e-8);
+
+        /* dd64 contraction safety under -O3 -ffp-contract=fast without GCC optimize attr */
+        const rgsafemath::dd64 big(1.0e16);
+        const rgsafemath::dd64 one(1.0);
+        const rgsafemath::dd64 cancelled = (big + one) - big;
+        CHECK(static_cast<double>(cancelled) == 1.0);
+        const rgsafemath::dd64 r2 = rgsafemath::sqrt(rgsafemath::dd64(2.0));
+        const rgsafemath::dd64 r2_err = r2 * r2 - rgsafemath::dd64(2.0);
+        CHECK(std::fabs(static_cast<double>(r2_err)) < 1.0e-30);
+        const rgsafemath::dd64 third = rgsafemath::dd64(1.0) / rgsafemath::dd64(3.0);
+        const rgsafemath::dd64 third_err = third * rgsafemath::dd64(3.0) - rgsafemath::dd64(1.0);
+        CHECK(std::fabs(static_cast<double>(third_err)) < 1.0e-30);
+    }
+
     std::cout << "C++20 API tests PASSED\n";
     return EXIT_SUCCESS;
 }

@@ -49,15 +49,32 @@ The backward is ``grad * conj(other)``.
 Both matrix products reject complex.
 The error is ``TypeError``.
 
-CUDA is float64 only
---------------------
+CUDA kernels and CPU-only ops
+-----------------------------
 
 
-A non-float64 CUDA tensor raises ``TypeError`` before library lookup.
+``sum2``, ``repro_sum``, ``dot2``, and ``repro_dot`` have CUDA kernels.
+``erfcx`` and ``erfcx_deriv`` have CUDA kernels too.
+A non-float64 CUDA tensor on those six raises ``TypeError``.
+That happens before library lookup.
 The message says the CUDA kernel requires float64.
-There is no host copy.
-This revision checked that with a fake CUDA tensor.
+``lambert_w0`` and ``log_sum_exp`` are CPU-only.
+``ozaki2_matmul`` and ``gemm_exact_residual`` are CPU-only too.
+Any CUDA tensor on those four raises ``DeviceContractError``.
+That error is raised before the dtype check, including for float64.
+``DTYPE_POLICY`` records ``float64_only`` or ``cpu_only`` for that split.
+There is no host copy on either path.
+This revision checked both paths with a fake CUDA tensor.
 CUDA kernels have only been checked this way, on CPU.
+
+Integers, bools, and mixed dtypes
+---------------------------------
+
+
+Integers, bools, and float8 dtypes raise ``TypeError``.
+The message names the dtype the op does not accept.
+Two operands of different dtypes raise ``TypeError``.
+The message says the op requires matching dtypes.
 
 Stored sparse coefficients
 --------------------------

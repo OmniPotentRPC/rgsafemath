@@ -11,7 +11,9 @@ All notable changes to `rgsafemath` will be documented in this file.
   - `sum2`, `repro_sum`, `dot2`, `repro_dot`, `log_sum_exp`, `ozaki2_matmul`, and `gemm_exact_residual` return float64 for float16, bfloat16, and float32.
     `erfcx`, `erfcx_deriv`, and `lambert_w0` compute in float64 and round once to the input dtype.
     Complex sums and dots are bilinear and pull back with `grad * conj(other)`.
-    CUDA stays float64-only.
+    CUDA kernels for the sums, dots, `erfcx`, and `erfcx_deriv` require float64.
+    `lambert_w0`, `log_sum_exp`, and both matrix products reject every CUDA tensor before that dtype check.
+    Integers, bools, float8, and mixed dtypes raise `TypeError`.
   - Sparse sums add stored coefficients, including uncoalesced COO duplicates.
     Reductions on a replicated DTensor return the full certified value on every rank.
     Nested tensors raise `TypeError`.

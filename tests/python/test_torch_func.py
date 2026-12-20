@@ -1,0 +1,137 @@
+"""torch.func on the raw rgsafemath ops: vmap, grad, jacrev, jvp, jacfwd."""
+
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+from rgsafemath import torch_ops
+
+_RAW = torch.ops.rgsafemath
+
+
+def _equal(got: torch.Tensor, ref: torch.Tensor) -> None:
+    assert got.dtype == ref.dtype
+    assert torch.equal(got, ref)
+
+
+def test_vmap_does_not_fold_a_reduction_batch() -> None:
+    rows = torch.tensor(
+        [[1.0e16, 1.0, -1.0e16, 0.0], [1.0e16, 1.0, -1.0e16, 2.0]],
+        dtype=torch.float64,
+    )
+    for fn in (torch_ops.sum2, _RAW.sum2, torch_ops.repro_sum, _RAW.repro_sum):
+        got = torch.vmap(fn)(rows)
+        _equal(got, torch.tensor([1.0, 3.0], dtype=torch.float64))
+
+
+def test_vmap_matches_a_python_map() -> None:
+    xs = torch.tensor([[1.0e16, 1.0, -1.0e16], [2.0, 3.0, 4.0]], dtype=torch.float64)
+    ys = torch.tensor([[1.0, 1.0, 1.0], [1.0, 0.5, -1.0]], dtype=torch.float64)
+    for fn in (torch_ops.dot2, _RAW.dot2, torch_ops.repro_dot, _RAW.repro_dot):
+        got = torch.vmap(fn)(xs, ys)
+        ref = torch.stack([fn(xs[i], ys[i]) for i in range(xs.shape[0])])
+        _equal(got, ref)
+        assert got[0].item() == 1.0
+
+    rows = torch.linspace(-1.0, 2.0, 12, dtype=torch.float64).reshape(3, 4)
+    for fn in (torch_ops.erfcx, _RAW.erfcx, torch_ops.lambert_w0, _RAW.lambert_w0):
+        sample = rows.clamp(min=0.1) if fn in (torch_ops.lambert_w0, _RAW.lambert_w0) else rows
+        got = torch.vmap(fn)(sample)
+        ref = torch.stack([fn(row) for row in sample])
+        _equal(got, ref)
+
+    y = torch.tensor([0.2, -0.1, 0.4, 0.0], dtype=torch.float64)
+    got = torch.vmap(lambda row: torch_ops.erfcx_deriv(row, y))(rows)
+    ref = torch.stack([torch_ops.erfcx_deriv(row, y) for row in rows])
+    _equal(got, ref)
+
+    left = torch.randn(2, 3, 4, dtype=torch.float64)
+    right = torch.randn(2, 4, 2, dtype=torch.float64)
+    got = torch.vmap(torch_ops.ozaki2_matmul)(left, right)
+    ref = torch.stack([torch_ops.ozaki2_matmul(left[i], right[i]) for i in range(2)])
+    _equal(got, ref)
+    residual_c = torch.randn(2, 3, 2, dtype=torch.float64)
+    got = torch.vmap(torch_ops.gemm_exact_residual)(left, right, residual_c)
+    ref = torch.stack(
+        [torch_ops.gemm_exact_residual(left[i], right[i], residual_c[i]) for i in range(2)]
+    )
+    _equal(got, ref)
+
+
+def test_vmap_empty_batch_and_unbatched_partner() -> None:
+    empty = torch.empty(0, 4, dtype=torch.float64)
+    got = torch.vmap(torch_ops.sum2)(empty)
+    assert tuple(got.shape) == (0,)
+    partner = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float64)
+    rows = torch.tensor([[1.0, 0.0, -1.0, 2.0], [1.0e16, 1.0, -1.0e16, 2.0]], dtype=torch.float64)
+    got = torch.vmap(torch_ops.repro_dot, in_dims=(0, None))(rows, partner)
+    ref = torch.stack([torch_ops.repro_dot(row, partner) for row in rows])
+    _equal(got, ref)
+
+
+def test_grad_jacrev_jvp_jacfwd_on_raw_ops() -> None:
+    x = torch.tensor([1.0, -2.0, 0.5], dtype=torch.float64)
+    tangent = torch.tensor([0.25, 0.5, -1.0], dtype=torch.float64)
+    for fn in (torch_ops.sum2, _RAW.sum2, torch_ops.repro_sum, _RAW.repro_sum):
+        grad = torch.func.grad(fn)(x)
+        _equal(grad, torch.ones_like(x))
+        primal, jvp = torch.func.jvp(fn, (x,), (tangent,), strict=True)
+        assert primal.item() == pytest.approx(fn(x).item())
+        assert jvp.item() == pytest.approx(tangent.sum().item())
+        jac = torch.func.jacrev(fn)(x)
+        _equal(jac, torch.ones_like(x))
+        fwd = torch.func.jacfwd(fn)(x)
+        _equal(fwd, torch.ones_like(x))
+
+    cancelled = torch.tensor([1.0e16, 1.0, -1.0e16], dtype=torch.float64)
+    _primal, jvp = torch.func.jvp(_RAW.repro_sum, (cancelled,), (cancelled,), strict=True)
+    assert jvp.item() == 1.0
+    assert torch.sum(cancelled).item() == 0.0
+
+
+def test_jvp_of_erfcx_matches_the_derivative() -> None:
+    x = torch.tensor([-0.5, 0.25, 1.5, 12.0, 25.0], dtype=torch.float64)
+    tangent = torch.tensor([0.1, -0.2, 0.3, -0.4, 0.5], dtype=torch.float64)
+    _primal, jvp = torch.func.jvp(_RAW.erfcx, (x,), (tangent,), strict=True)
+    y = torch_ops.erfcx(x)
+    expect = torch_ops.erfcx_deriv(x, y) * tangent
+    assert torch.allclose(jvp, expect, rtol=0.0, atol=0.0)
+
+
+def test_jvp_when_the_input_already_requires_grad() -> None:
+    x = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64, requires_grad=True)
+    tangent = torch.tensor([0.5, -1.0, 2.0], dtype=torch.float64)
+    primal, jvp = torch.func.jvp(_RAW.sum2, (x,), (tangent,), strict=True)
+    assert primal.item() == 6.0
+    assert jvp.item() == 1.5
+    assert primal.requires_grad or primal.grad_fn is not None
+    primal.backward()
+    assert torch.equal(x.grad, torch.ones_like(x))
+    # strict=False must not invent a zero tangent either.
+    _primal, loose = torch.func.jvp(torch_ops.sum2, (x,), (tangent,), strict=False)
+    assert loose.item() == 1.5
+
+
+def test_jvp_of_grad_is_the_hessian_vector_or_a_loud_error() -> None:
+    """Forward-over-reverse must not report a silent zero for a curved op."""
+    x = torch.tensor([-0.25, 0.5, 1.25], dtype=torch.float64)
+    tangent = torch.tensor([0.1, -0.2, 0.3], dtype=torch.float64)
+
+    def value(z: torch.Tensor) -> torch.Tensor:
+        return _RAW.erfcx(z).sum()
+
+    try:
+        _grad, hvp = torch.func.jvp(torch.func.grad(value), (x,), (tangent,), strict=True)
+    except RuntimeError as exc:
+        message = str(exc)
+        assert "silent zero" in message or "refuses" in message, message
+        return
+
+    # Finite-difference Hessian-vector product of erfcx's derivative.
+    eps = 1.0e-6
+    plus = torch.func.grad(value)(x + eps * tangent)
+    minus = torch.func.grad(value)(x - eps * tangent)
+    fd = (plus - minus) / (2.0 * eps)
+    assert torch.allclose(hvp, fd, rtol=1.0e-4, atol=1.0e-5)
+    assert hvp.abs().sum().item() > 0.0

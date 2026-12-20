@@ -12,7 +12,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 import rgsafemath
-from rgsafemath import torch_ops
+from rgsafemath import torch_autograd, torch_ops
 
 
 def _is_cpu_device(node: ast.AST) -> bool:
@@ -27,25 +27,30 @@ def _is_cpu_device(node: ast.AST) -> bool:
     return False
 
 
-def test_no_silent_cpu_calls_in_torch_ops_source() -> None:
-    tree = ast.parse(inspect.getsource(torch_ops))
+def _silent_cpu_calls(module) -> list[str]:
+    tree = ast.parse(inspect.getsource(module))
     bad_calls: list[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
         attr = node.func.attr
         if attr == "cpu":
-            bad_calls.append(f"line {node.lineno}: .cpu()")
+            bad_calls.append(f"{module.__name__} line {node.lineno}: .cpu()")
         elif attr == "numpy":
-            bad_calls.append(f"line {node.lineno}: .numpy()")
+            bad_calls.append(f"{module.__name__} line {node.lineno}: .numpy()")
         elif attr == "to":
             candidates = list(node.args)
             for kw in node.keywords:
                 if kw.arg in (None, "device"):
                     candidates.append(kw.value)
             if any(_is_cpu_device(arg) for arg in candidates):
-                bad_calls.append(f"line {node.lineno}: .to(cpu)")
-    assert not bad_calls, f"torch_ops must not silently copy device tensors to CPU: {bad_calls}"
+                bad_calls.append(f"{module.__name__} line {node.lineno}: .to(cpu)")
+    return bad_calls
+
+
+def test_no_silent_cpu_calls_in_torch_ops_source() -> None:
+    bad_calls = _silent_cpu_calls(torch_ops) + _silent_cpu_calls(torch_autograd)
+    assert not bad_calls, f"torch kernels must not silently copy device tensors to CPU: {bad_calls}"
 
 
 def test_cpu_ops_bit_exact_and_autograd() -> None:

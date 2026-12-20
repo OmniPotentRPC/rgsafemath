@@ -24,6 +24,10 @@ import numpy as np
 import torch
 
 import rgsafemath as _sm
+from rgsafemath import torch_autograd as _rgs_autograd
+
+# Patched before register_autograd so torch.func sees setup_context and jvp.
+_rgs_autograd.install()
 
 _TWO_OVER_SQRT_PI = 2.0 / math.sqrt(math.pi)
 _INV_SQRT_PI = 1.0 / math.sqrt(math.pi)
@@ -45,6 +49,8 @@ _ERFCX_DERIV_SERIES = (
     1930140034.3322754,
     26056890463.485718,
 )
+# (2*k+2) * c_k. Derivative of the x >= 10 series in t = x^{-2}.
+_ERFCX_DERIV2_SERIES = tuple((2 * k + 2) * ck for k, ck in enumerate(_ERFCX_DERIV_SERIES))
 
 _CUDA_LIB: ctypes.CDLL | None = None
 
@@ -643,9 +649,42 @@ def _erfcx_deriv_fake(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return _contiguous_f64(x)
 
 
+def _erfcx_deriv_setup(ctx, inputs, output):
+    x, y = inputs
+    ctx.save_for_backward(x, y)
+
+
+def _erfcx_deriv_backward(ctx, grad_output: torch.Tensor):
+    """Partials of the piecewise forward.
+
+    Below 10 the forward is ``2*x*y - 2/sqrt(pi)``, so the partials are
+    ``2*y`` and ``2*x``. At and above 10 the forward ignores ``y`` and the
+    ``x`` partial is the derivative of the alternating series. The unused
+    branch is evaluated at ``x = 1`` so a second derivative does not see
+    ``0 * inf``.
+    """
+    x, y = ctx.saved_tensors
+    x64 = x.to(dtype=torch.float64)
+    y64 = y.to(dtype=torch.float64)
+    g64 = grad_output.to(dtype=torch.float64)
+    hi_mask = x64 >= 10.0
+    safe_x = torch.where(hi_mask, x64, torch.ones_like(x64))
+    t = 1.0 / (safe_x * safe_x)
+    poly = _ERFCX_DERIV2_SERIES[-1]
+    for dk in reversed(_ERFCX_DERIV2_SERIES[:-1]):
+        poly = dk - t * poly
+    df_dx_hi = (_INV_SQRT_PI / (safe_x * safe_x * safe_x)) * poly
+    df_dx = torch.where(hi_mask, df_dx_hi, 2.0 * y64)
+    df_dy = torch.where(hi_mask, torch.zeros_like(x64), 2.0 * x64)
+    return (g64 * df_dx).to(dtype=x.dtype), (g64 * df_dy).to(dtype=y.dtype)
+
+
+erfcx_deriv_op.register_autograd(_erfcx_deriv_backward, setup_context=_erfcx_deriv_setup)
+
+
 def _erfcx_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     x, y = ctx.saved_tensors
-    return grad_output * erfcx_deriv_op(x, y).to(grad_output.dtype)
+    return grad_output * erfcx_deriv_op(x, y).to(dtype=grad_output.dtype)
 
 
 erfcx_op.register_autograd(_erfcx_backward, setup_context=_erfcx_setup)
@@ -789,11 +828,158 @@ def _gemm_exact_residual_fake(
     return a.new_empty((a.shape[0], b.shape[1]), dtype=torch.float64)
 
 
+def _neg_exact_matmul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """One rounding of ``-(left @ right)``, the residual against a zero matrix.
+
+    Ozaki-II and ``torch.matmul`` both return 0 for ``[1e16, 1, -1e16] @ ones``.
+    The exact value is 1. The residual kernel is that product, rounded once.
+    """
+    zeros = torch.zeros(
+        (left.shape[0], right.shape[1]), dtype=torch.float64, device=left.device
+    )
+    return gemm_exact_residual_op(left, right, zeros)
+
+
+def _gemm_exact_residual_setup(ctx, inputs, output):
+    a, b, _c = inputs
+    ctx.save_for_backward(a, b)
+
+
+def _gemm_exact_residual_backward(ctx, grad_output: torch.Tensor):
+    """VJP of ``C - A @ B``: ``dA = -(G @ B^T)``, ``dB = -(A^T @ G)``, ``dC = G``."""
+    a, b = ctx.saved_tensors
+    grad = grad_output.to(device=a.device, dtype=torch.float64)
+    grad_a = _neg_exact_matmul(grad, b.transpose(0, 1))
+    grad_b = _neg_exact_matmul(a.transpose(0, 1), grad)
+    return grad_a, grad_b, grad.to(dtype=grad_output.dtype)
+
+
+gemm_exact_residual_op.register_autograd(
+    _gemm_exact_residual_backward, setup_context=_gemm_exact_residual_setup
+)
+
+
+def _make_unary_elementwise_vmap(op):
+    def _vmap(info, in_dims, x):
+        del info
+        (x_bdim,) = in_dims
+        if x_bdim is None:
+            return op(x), None
+        return op(x), x_bdim
+
+    return _vmap
+
+
+def _erfcx_deriv_vmap(info, in_dims, x, y):
+    x_bdim, y_bdim = in_dims
+    if x_bdim is None and y_bdim is None:
+        return erfcx_deriv_op(x, y), None
+    if x_bdim is not None:
+        x = x.movedim(x_bdim, 0)
+    else:
+        x = x.unsqueeze(0).expand((info.batch_size, *x.shape))
+    if y_bdim is not None:
+        y = y.movedim(y_bdim, 0)
+    else:
+        y = y.unsqueeze(0).expand((info.batch_size, *y.shape))
+    return erfcx_deriv_op(x, y), 0
+
+
+def _make_unary_reduction_vmap(op):
+    def _vmap(info, in_dims, x):
+        (x_bdim,) = in_dims
+        if x_bdim is None:
+            return op(x), None
+        x = x.movedim(x_bdim, 0)
+        if info.batch_size == 0:
+            return x.new_empty((0,), dtype=torch.float64), 0
+        return torch.stack([op(x[i]) for i in range(info.batch_size)], dim=0), 0
+
+    return _vmap
+
+
+def _make_binary_reduction_vmap(op):
+    def _vmap(info, in_dims, x, y):
+        x_bdim, y_bdim = in_dims
+        if x_bdim is None and y_bdim is None:
+            return op(x, y), None
+        x_batched = x.movedim(x_bdim, 0) if x_bdim is not None else None
+        y_batched = y.movedim(y_bdim, 0) if y_bdim is not None else None
+        if info.batch_size == 0:
+            return x.new_empty((0,), dtype=torch.float64), 0
+        slices = [
+            op(
+                x_batched[i] if x_batched is not None else x,
+                y_batched[i] if y_batched is not None else y,
+            )
+            for i in range(info.batch_size)
+        ]
+        return torch.stack(slices, dim=0), 0
+
+    return _vmap
+
+
+def _ozaki2_matmul_vmap(info, in_dims, a, b):
+    a_bdim, b_bdim = in_dims
+    if a_bdim is None and b_bdim is None:
+        return ozaki2_matmul_op(a, b), None
+    a_batched = a.movedim(a_bdim, 0) if a_bdim is not None else None
+    b_batched = b.movedim(b_bdim, 0) if b_bdim is not None else None
+    if info.batch_size == 0:
+        m = a_batched.shape[1] if a_batched is not None else a.shape[0]
+        n = b_batched.shape[2] if b_batched is not None else b.shape[1]
+        return a.new_empty((0, m, n), dtype=torch.float64), 0
+    slices = [
+        ozaki2_matmul_op(
+            a_batched[i] if a_batched is not None else a,
+            b_batched[i] if b_batched is not None else b,
+        )
+        for i in range(info.batch_size)
+    ]
+    return torch.stack(slices, dim=0), 0
+
+
+def _gemm_exact_residual_vmap(info, in_dims, a, b, c):
+    a_bdim, b_bdim, c_bdim = in_dims
+    if a_bdim is None and b_bdim is None and c_bdim is None:
+        return gemm_exact_residual_op(a, b, c), None
+    a_batched = a.movedim(a_bdim, 0) if a_bdim is not None else None
+    b_batched = b.movedim(b_bdim, 0) if b_bdim is not None else None
+    c_batched = c.movedim(c_bdim, 0) if c_bdim is not None else None
+    if info.batch_size == 0:
+        m = a_batched.shape[1] if a_batched is not None else a.shape[0]
+        n = b_batched.shape[2] if b_batched is not None else b.shape[1]
+        return a.new_empty((0, m, n), dtype=torch.float64), 0
+    slices = [
+        gemm_exact_residual_op(
+            a_batched[i] if a_batched is not None else a,
+            b_batched[i] if b_batched is not None else b,
+            c_batched[i] if c_batched is not None else c,
+        )
+        for i in range(info.batch_size)
+    ]
+    return torch.stack(slices, dim=0), 0
+
+
+torch.library.register_vmap(sum2_op, _make_unary_reduction_vmap(sum2_op))
+torch.library.register_vmap(repro_sum_op, _make_unary_reduction_vmap(repro_sum_op))
+torch.library.register_vmap(log_sum_exp_op, _make_unary_reduction_vmap(log_sum_exp_op))
+torch.library.register_vmap(dot2_op, _make_binary_reduction_vmap(dot2_op))
+torch.library.register_vmap(repro_dot_op, _make_binary_reduction_vmap(repro_dot_op))
+torch.library.register_vmap(erfcx_op, _make_unary_elementwise_vmap(erfcx_op))
+torch.library.register_vmap(erfcx_deriv_op, _erfcx_deriv_vmap)
+torch.library.register_vmap(lambert_w0_op, _make_unary_elementwise_vmap(lambert_w0_op))
+torch.library.register_vmap(ozaki2_matmul_op, _ozaki2_matmul_vmap)
+torch.library.register_vmap(gemm_exact_residual_op, _gemm_exact_residual_vmap)
+
+_rgs_autograd.restore()
+
 sum2 = sum2_op
 repro_sum = repro_sum_op
 dot2 = dot2_op
 repro_dot = repro_dot_op
 erfcx = erfcx_op
+erfcx_deriv = erfcx_deriv_op
 lambert_w0 = lambert_w0_op
 log_sum_exp = log_sum_exp_op
 ozaki2_matmul = ozaki2_matmul_op
@@ -804,6 +990,8 @@ __all__ = [
     "dot2",
     "dot2_op",
     "erfcx",
+    "erfcx_deriv",
+    "erfcx_deriv_op",
     "erfcx_op",
     "gemm_exact_residual",
     "gemm_exact_residual_op",

@@ -1,0 +1,77 @@
+"""gradcheck coverage for every rgsafemath custom op, including the exact residual VJP."""
+
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+from rgsafemath import torch_ops
+
+
+def test_erfcx_deriv_gradcheck_low_high_and_mixed() -> None:
+    x_lo = torch.tensor([-1.5, 0.0, 2.5, 8.0], dtype=torch.float64, requires_grad=True)
+    y_lo = torch.tensor([0.3, 1.0, 0.2, 0.07], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(torch_ops.erfcx_deriv, (x_lo, y_lo))
+    assert torch.autograd.gradgradcheck(torch_ops.erfcx_deriv, (x_lo, y_lo))
+
+    x_hi = torch.tensor([11.0, 25.0, 60.0], dtype=torch.float64, requires_grad=True)
+    y_hi = torch.tensor([0.05, 0.02, 0.01], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(torch_ops.erfcx_deriv, (x_hi, y_hi))
+    assert torch.autograd.gradgradcheck(torch_ops.erfcx_deriv, (x_hi, y_hi))
+
+    x_mix = torch.tensor([-0.5, 0.0, 3.0, 12.0, 30.0], dtype=torch.float64, requires_grad=True)
+    y_mix = torch.tensor([1.4, 1.0, 0.18, 0.047, 0.019], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(torch_ops.erfcx_deriv, (x_mix, y_mix))
+    assert torch.autograd.gradgradcheck(torch_ops.erfcx_deriv, (x_mix, y_mix))
+
+
+def test_erfcx_gradcheck_uses_deriv_backward() -> None:
+    x_lo = torch.tensor([-1.0, 0.0, 1.5, 6.0], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(torch_ops.erfcx, (x_lo,))
+    assert torch.autograd.gradgradcheck(torch_ops.erfcx, (x_lo,))
+    x_hi = torch.tensor([12.0, 25.0, 50.0], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(torch_ops.erfcx, (x_hi,))
+    assert torch.autograd.gradgradcheck(torch_ops.erfcx, (x_hi,))
+
+
+def test_gemm_exact_residual_gradcheck() -> None:
+    torch.manual_seed(0)
+    a = torch.randn(3, 4, dtype=torch.float64, requires_grad=True)
+    b = torch.randn(4, 2, dtype=torch.float64, requires_grad=True)
+    c = torch.randn(3, 2, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(torch_ops.gemm_exact_residual, (a, b, c))
+    assert torch.autograd.gradgradcheck(torch_ops.gemm_exact_residual, (a, b, c))
+
+
+def test_gemm_vjp_keeps_the_cancelled_unit() -> None:
+    """``[1e16, 1, -1e16] @ ones`` is 1. matmul and Ozaki-II both return 0."""
+    big = 1.0e16
+    a = torch.tensor([[1.0]], dtype=torch.float64, requires_grad=True)
+    b = torch.tensor([[1.0, 1.0, 1.0]], dtype=torch.float64, requires_grad=True)
+    c = torch.zeros(1, 3, dtype=torch.float64, requires_grad=True)
+    cotangent = torch.tensor([[big, 1.0, -big]], dtype=torch.float64)
+    torch_ops.gemm_exact_residual(a, b, c).backward(cotangent)
+    assert a.grad is not None and a.grad.item() == -1.0
+    assert torch.equal(b.grad, -cotangent)
+    assert torch.equal(c.grad, cotangent)
+    naive = -(cotangent @ b.detach().transpose(0, 1))
+    assert naive.item() == 0.0
+
+
+def test_remaining_ops_gradcheck() -> None:
+    x = torch.tensor([1.2, -0.7, 3.4, 0.5], dtype=torch.float64, requires_grad=True)
+    y = torch.tensor([-0.4, 2.1, 0.8, -1.3], dtype=torch.float64, requires_grad=True)
+    z = torch.tensor([0.2, 0.5, 0.0, 1.5], dtype=torch.float64, requires_grad=True)
+    for op in (torch_ops.sum2, torch_ops.repro_sum, torch_ops.log_sum_exp):
+        assert torch.autograd.gradcheck(op, (x,))
+        assert torch.autograd.gradgradcheck(op, (x,))
+    for op in (torch_ops.dot2, torch_ops.repro_dot):
+        assert torch.autograd.gradcheck(op, (x, y))
+        assert torch.autograd.gradgradcheck(op, (x, y))
+    assert torch.autograd.gradcheck(torch_ops.lambert_w0, (z,))
+    assert torch.autograd.gradgradcheck(torch_ops.lambert_w0, (z,))
+    torch.manual_seed(1)
+    a = torch.randn(3, 4, dtype=torch.float64, requires_grad=True)
+    b = torch.randn(4, 2, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(torch_ops.ozaki2_matmul, (a, b))
+    assert torch.autograd.gradgradcheck(torch_ops.ozaki2_matmul, (a, b))

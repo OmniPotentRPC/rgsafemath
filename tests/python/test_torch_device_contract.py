@@ -12,7 +12,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 import rgsafemath
-from rgsafemath import torch_autograd, torch_ops
+from rgsafemath import torch_autograd, torch_contract, torch_ops
 
 
 def _is_cpu_device(node: ast.AST) -> bool:
@@ -49,7 +49,11 @@ def _silent_cpu_calls(module) -> list[str]:
 
 
 def test_no_silent_cpu_calls_in_torch_ops_source() -> None:
-    bad_calls = _silent_cpu_calls(torch_ops) + _silent_cpu_calls(torch_autograd)
+    bad_calls = (
+        _silent_cpu_calls(torch_ops)
+        + _silent_cpu_calls(torch_autograd)
+        + _silent_cpu_calls(torch_contract)
+    )
     assert not bad_calls, f"torch kernels must not silently copy device tensors to CPU: {bad_calls}"
 
 

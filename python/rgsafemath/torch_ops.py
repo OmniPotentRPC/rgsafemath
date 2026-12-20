@@ -25,6 +25,14 @@ import torch
 
 import rgsafemath as _sm
 from rgsafemath import torch_autograd as _rgs_autograd
+from rgsafemath.torch_contract import (
+    DTYPE_POLICY,
+    DeviceContractError,
+    check_tensors,
+    prepare_compute,
+    reduction_dtype,
+    resolve_views,
+)
 
 # Patched before register_autograd so torch.func sees setup_context and jvp.
 _rgs_autograd.install()
@@ -53,10 +61,6 @@ _ERFCX_DERIV_SERIES = (
 _ERFCX_DERIV2_SERIES = tuple((2 * k + 2) * ck for k, ck in enumerate(_ERFCX_DERIV_SERIES))
 
 _CUDA_LIB: ctypes.CDLL | None = None
-
-
-class DeviceContractError(NotImplementedError):
-    """Raised when an op has no native backend for the input tensor's device."""
 
 
 def register_cuda_ops(lib_path: str | os.PathLike | None = None) -> str:
@@ -228,55 +232,20 @@ def _require_same_device(x: torch.Tensor, y: torch.Tensor, op_name: str) -> None
         )
 
 
-def _reject_non_f64(
-    dtype: torch.dtype, op_name: str, *, cuda: bool, allow_bf16: bool = False
-) -> None:
-    """Refuse a non-float64 tensor before any library or kernel lookup."""
-    if dtype == torch.float64:
-        return
-    if allow_bf16 and not cuda and dtype == torch.bfloat16:
-        return
-    if cuda:
-        raise TypeError(
-            f"rgsafemath::{op_name} CUDA kernel requires float64 (got {dtype}); "
-            "no silent precision downgrade."
-        )
-    raise TypeError(
-        f"rgsafemath::{op_name} requires float64 (got {dtype}); "
-        "no silent precision downgrade."
-    )
-
-
-def _guard_supported(
+def _route(
     tensors: tuple[torch.Tensor, ...],
     op_name: str,
     *,
     cuda_ok: bool,
-    allow_bf16: bool = False,
-) -> None:
-    """Device and dtype contract shared by eager ops and fake kernels.
+) -> str:
+    """Kind, device, and dtype checks shared by eager ops and fake kernels.
 
-    Float32/float16 are rejected before `_get_cuda_lib` and before DLPack.
-    Unsupported devices raise `DeviceContractError` with no host copy.
+    A non-float64 CUDA tensor raises ``TypeError`` before ``_get_cuda_lib``.
     """
-    first = tensors[0]
-    for other in tensors[1:]:
-        _require_same_device(first, other, op_name)
-    cuda = first.device.type == "cuda"
-    if cuda and not cuda_ok:
-        raise DeviceContractError(
-            f"rgsafemath::{op_name} currently supports CPU tensors only (got '{first.device}'). "
-            "Silent host copies (.cpu()) are forbidden."
-        )
-    if not cuda and first.device.type != "cpu":
-        raise DeviceContractError(
-            f"rgsafemath::{op_name} currently supports CPU tensors only (got '{first.device}'). "
-            "Silent host copies (.cpu()) are forbidden."
-        )
-    for tensor in tensors:
-        _reject_non_f64(tensor.dtype, op_name, cuda=cuda, allow_bf16=allow_bf16)
-    if cuda:
-        _get_cuda_lib(op_name, first.device)
+    route = check_tensors(tensors, op_name, cuda_ok=cuda_ok)
+    if route == "cuda":
+        _get_cuda_lib(op_name, tensors[0].device)
+    return route
 
 
 def _require_matmul_2d(
@@ -302,11 +271,6 @@ def _require_matmul_2d(
         )
 
 
-def _contiguous_f64(x: torch.Tensor) -> torch.Tensor:
-    """Fake/meta result with the contiguous layout the eager CPU path returns."""
-    return torch.empty(tuple(x.shape), dtype=torch.float64, device=x.device)
-
-
 def _check_cuda_rc(rc: int, op_name: str) -> None:
     if rc != 0:
         raise RuntimeError(f"rgsafemath CUDA kernel '{op_name}' failed with cudaError {rc}")
@@ -315,6 +279,114 @@ def _check_cuda_rc(rc: int, op_name: str) -> None:
 def _dlpack_array(tensor: torch.Tensor) -> np.ndarray:
     """Zero-copy CPU view. Caller must already have rejected non-CPU devices."""
     return np.from_dlpack(tensor.detach().contiguous())
+
+
+def _real_scalar(value: float, device: torch.device) -> torch.Tensor:
+    return torch.tensor(value, dtype=torch.float64, device=device)
+
+
+def _complex_scalar(real: float, imag: float, device: torch.device) -> torch.Tensor:
+    return torch.tensor(complex(real, imag), dtype=torch.complex128, device=device)
+
+
+def _complex_sum(storage: torch.Tensor, kernel) -> torch.Tensor:
+    real = kernel(storage.real.contiguous())
+    imag = kernel(storage.imag.contiguous())
+    return _complex_scalar(real, imag, storage.device)
+
+
+def _complex_dot(x: torch.Tensor, y: torch.Tensor, kernel) -> torch.Tensor:
+    """Bilinear product. Conjugation is applied by resolving views first."""
+    xr = x.real.contiguous()
+    xi = x.imag.contiguous()
+    yr = y.real.contiguous()
+    yi = y.imag.contiguous()
+    real = kernel(xr, yr) - kernel(xi, yi)
+    imag = kernel(xr, yi) + kernel(xi, yr)
+    return _complex_scalar(real, imag, x.device)
+
+
+def _promote_real(storage: torch.Tensor) -> torch.Tensor:
+    if storage.dtype == torch.float64:
+        return storage
+    return storage.to(dtype=torch.float64)
+
+
+def _cpu_unary(origin: torch.Tensor, storage: torch.Tensor, kernel) -> torch.Tensor:
+    if storage.dtype.is_complex:
+        return _complex_sum(storage, kernel)
+    return _real_scalar(float(kernel(storage)), origin.device)
+
+
+def _cpu_binary(
+    origin: torch.Tensor,
+    left: torch.Tensor,
+    right: torch.Tensor,
+    kernel,
+) -> torch.Tensor:
+    if left.dtype.is_complex:
+        return _complex_dot(left, right, kernel)
+    return _real_scalar(float(kernel(left, right)), origin.device)
+
+
+def _cast_special(out: np.ndarray, source: torch.Tensor) -> torch.Tensor:
+    """Keep a float64 elementwise result; round every other real dtype once."""
+    tensor = torch.from_numpy(np.ascontiguousarray(out, dtype=np.float64))
+    if source.dtype == torch.float64:
+        return tensor.to(device=source.device)
+    return tensor.to(dtype=source.dtype)
+
+
+def _lse_of_zeros(numel: int) -> float:
+    """log_sum_exp of numel zeros, without reading a ZeroTensor pointer."""
+    if numel <= 0:
+        return float("-inf")
+    if numel <= 8192:
+        return float(_sm.log_sum_exp_certified(np.zeros(numel, dtype=np.float64)))
+    return math.log(numel)
+
+
+def _resolve_live(tensor: torch.Tensor) -> torch.Tensor:
+    """Resolve conj and neg bits without detaching the autograd edge."""
+    if torch.is_conj(tensor):
+        tensor = torch.resolve_conj(tensor)
+    if torch.is_neg(tensor):
+        tensor = torch.resolve_neg(tensor)
+    return tensor.contiguous()
+
+
+def _bilinear_pullback(grad_output: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
+    """Wirtinger pullback ``grad * conj(other)`` of a bilinear product."""
+    math_other = _resolve_live(other)
+    if other.dtype == torch.float64:
+        grad = grad_output.to(device=other.device, dtype=torch.float64)
+        return grad * math_other.conj()
+    if other.dtype == torch.complex128:
+        grad = grad_output.to(device=other.device, dtype=torch.complex128)
+        return grad * math_other.conj()
+    high = torch.complex128 if other.is_complex() else torch.float64
+    grad = grad_output.to(device=other.device, dtype=high)
+    return (grad * math_other.to(dtype=high).conj()).to(dtype=other.dtype)
+
+
+def _require_same_shape(x: torch.Tensor, y: torch.Tensor, op_name: str) -> None:
+    if x.shape != y.shape:
+        raise ValueError(
+            f"rgsafemath::{op_name} requires identical shapes, "
+            f"got {tuple(x.shape)} and {tuple(y.shape)}"
+        )
+
+
+def _abstract_scalar(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    if x.layout == torch.strided and not x.is_nested:
+        return x.new_empty((), dtype=dtype)
+    return torch.empty((), dtype=dtype, device=x.device)
+
+
+def _abstract_like(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    if x.layout == torch.strided and not x.is_nested:
+        return x.new_empty(tuple(x.shape), dtype=dtype)
+    return torch.empty(tuple(x.shape), dtype=dtype, device=x.device)
 
 
 def _erfcx_deriv_np(x_arr: np.ndarray, y_arr: np.ndarray) -> np.ndarray:
@@ -351,34 +423,30 @@ def _erfcx_deriv_np(x_arr: np.ndarray, y_arr: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 @torch.library.custom_op("rgsafemath::sum2", mutates_args=())
 def sum2_op(x: torch.Tensor) -> torch.Tensor:
-    _guard_supported((x,), "sum2", cuda_ok=True, allow_bf16=True)
-    xc = x.detach().contiguous()
-    if xc.device.type == "cuda":
-        lib = _get_cuda_lib("sum2", xc.device)
-        out = xc.new_empty((), dtype=torch.float64)
-        with torch.cuda.device(xc.device):
-            stream = torch.cuda.current_stream(xc.device).cuda_stream
+    route = _route((x,), "sum2", cuda_ok=True)
+    storage, structural_zero = prepare_compute(x, "sum2", zero_short_circuit=True)
+    if structural_zero:
+        return torch.zeros((), dtype=reduction_dtype(x.dtype), device=x.device)
+    if route == "cuda":
+        lib = _get_cuda_lib("sum2", storage.device)
+        out = storage.new_empty((), dtype=torch.float64)
+        with torch.cuda.device(storage.device):
+            stream = torch.cuda.current_stream(storage.device).cuda_stream
             rc = lib.rgsafemath_cuda_sum2_f64(
-                ctypes.c_void_p(xc.data_ptr()),
-                ctypes.c_size_t(xc.numel()),
+                ctypes.c_void_p(storage.data_ptr()),
+                ctypes.c_size_t(storage.numel()),
                 ctypes.c_void_p(out.data_ptr()),
                 ctypes.c_void_p(stream),
             )
         _check_cuda_rc(rc, "sum2")
         return out
-    _require_cpu(xc, "sum2")
-    if xc.dtype == torch.bfloat16:
-        bits = _dlpack_array(xc.view(torch.uint16)).reshape(-1)
-        val = _sm.sum_bf16(bits)
-    else:
-        val = _sm.dlpack_sum2(xc)
-    return torch.tensor(val, dtype=torch.float64, device=x.device)
+    return _cpu_unary(x, storage, _sm.dlpack_sum2)
 
 
 @sum2_op.register_fake
 def _sum2_fake(x: torch.Tensor) -> torch.Tensor:
-    _guard_supported((x,), "sum2", cuda_ok=True, allow_bf16=True)
-    return x.new_empty((), dtype=torch.float64)
+    _route((x,), "sum2", cuda_ok=True)
+    return _abstract_scalar(x, reduction_dtype(x.dtype))
 
 
 def _sum2_setup_context(ctx, inputs, output):
@@ -401,44 +469,40 @@ sum2_op.register_autograd(_sum2_backward, setup_context=_sum2_setup_context)
 # ---------------------------------------------------------------------------
 @torch.library.custom_op("rgsafemath::repro_sum", mutates_args=())
 def repro_sum_op(x: torch.Tensor) -> torch.Tensor:
-    _guard_supported((x,), "repro_sum", cuda_ok=True, allow_bf16=True)
-    xc = x.detach().contiguous()
-    if xc.device.type == "cuda":
-        lib = _get_cuda_lib("repro_sum", xc.device)
-        out = xc.new_empty((), dtype=torch.float64)
+    route = _route((x,), "repro_sum", cuda_ok=True)
+    storage, structural_zero = prepare_compute(x, "repro_sum", zero_short_circuit=True)
+    if structural_zero:
+        return torch.zeros((), dtype=reduction_dtype(x.dtype), device=x.device)
+    if route == "cuda":
+        lib = _get_cuda_lib("repro_sum", storage.device)
+        out = storage.new_empty((), dtype=torch.float64)
         rows_fn = getattr(lib, "rgsafemath_cuda_repro_sum_rows_f64", None)
-        with torch.cuda.device(xc.device):
-            stream = torch.cuda.current_stream(xc.device).cuda_stream
+        with torch.cuda.device(storage.device):
+            stream = torch.cuda.current_stream(storage.device).cuda_stream
             if rows_fn is not None:
                 rc = rows_fn(
-                    ctypes.c_void_p(xc.data_ptr()),
+                    ctypes.c_void_p(storage.data_ptr()),
                     ctypes.c_size_t(1),
-                    ctypes.c_size_t(xc.numel()),
+                    ctypes.c_size_t(storage.numel()),
                     ctypes.c_void_p(out.data_ptr()),
                     ctypes.c_void_p(stream),
                 )
             else:
                 rc = lib.rgsafemath_cuda_repro_sum_f64(
-                    ctypes.c_void_p(xc.data_ptr()),
-                    ctypes.c_size_t(xc.numel()),
+                    ctypes.c_void_p(storage.data_ptr()),
+                    ctypes.c_size_t(storage.numel()),
                     ctypes.c_void_p(out.data_ptr()),
                     ctypes.c_void_p(stream),
                 )
         _check_cuda_rc(rc, "repro_sum")
         return out
-    _require_cpu(xc, "repro_sum")
-    if xc.dtype == torch.bfloat16:
-        bits = _dlpack_array(xc.view(torch.uint16)).reshape(-1)
-        val = _sm.repro_sum_bf16(bits)
-    else:
-        val = _sm.dlpack_repro_sum(xc)
-    return torch.tensor(val, dtype=torch.float64, device=x.device)
+    return _cpu_unary(x, storage, _sm.dlpack_repro_sum)
 
 
 @repro_sum_op.register_fake
 def _repro_sum_fake(x: torch.Tensor) -> torch.Tensor:
-    _guard_supported((x,), "repro_sum", cuda_ok=True, allow_bf16=True)
-    return x.new_empty((), dtype=torch.float64)
+    _route((x,), "repro_sum", cuda_ok=True)
+    return _abstract_scalar(x, reduction_dtype(x.dtype))
 
 
 repro_sum_op.register_autograd(_sum2_backward, setup_context=_sum2_setup_context)
@@ -449,42 +513,32 @@ repro_sum_op.register_autograd(_sum2_backward, setup_context=_sum2_setup_context
 # ---------------------------------------------------------------------------
 @torch.library.custom_op("rgsafemath::dot2", mutates_args=())
 def dot2_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    _require_same_device(x, y, "dot2")
-    if x.shape != y.shape:
-        raise ValueError(
-            f"rgsafemath::dot2 requires identical shapes, got {tuple(x.shape)} and {tuple(y.shape)}"
-        )
-    _guard_supported((x, y), "dot2", cuda_ok=True)
-    xc = x.detach().contiguous()
-    yc = y.detach().contiguous()
-    if xc.device.type == "cuda":
-        lib = _get_cuda_lib("dot2", xc.device)
-        out = xc.new_empty((), dtype=torch.float64)
-        with torch.cuda.device(xc.device):
-            stream = torch.cuda.current_stream(xc.device).cuda_stream
+    route = _route((x, y), "dot2", cuda_ok=True)
+    _require_same_shape(x, y, "dot2")
+    left, _ = prepare_compute(x, "dot2", zero_short_circuit=False)
+    right, _ = prepare_compute(y, "dot2", zero_short_circuit=False)
+    if route == "cuda":
+        lib = _get_cuda_lib("dot2", left.device)
+        out = left.new_empty((), dtype=torch.float64)
+        with torch.cuda.device(left.device):
+            stream = torch.cuda.current_stream(left.device).cuda_stream
             rc = lib.rgsafemath_cuda_dot2_f64(
-                ctypes.c_void_p(xc.data_ptr()),
-                ctypes.c_void_p(yc.data_ptr()),
-                ctypes.c_size_t(xc.numel()),
+                ctypes.c_void_p(left.data_ptr()),
+                ctypes.c_void_p(right.data_ptr()),
+                ctypes.c_size_t(left.numel()),
                 ctypes.c_void_p(out.data_ptr()),
                 ctypes.c_void_p(stream),
             )
         _check_cuda_rc(rc, "dot2")
         return out
-    _require_cpu(xc, "dot2")
-    val = _sm.dlpack_dot2(xc, yc)
-    return torch.tensor(val, dtype=torch.float64, device=x.device)
+    return _cpu_binary(x, left, right, _sm.dlpack_dot2)
 
 
 @dot2_op.register_fake
 def _dot2_fake(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    _require_same_device(x, y, "dot2")
-    if x.shape != y.shape:
-        raise ValueError(
-            f"rgsafemath::dot2 requires identical shapes, got {tuple(x.shape)} and {tuple(y.shape)}"
-        )
-    _guard_supported((x, y), "dot2", cuda_ok=True)
-    return x.new_empty((), dtype=torch.float64)
+    _route((x, y), "dot2", cuda_ok=True)
+    _require_same_shape(x, y, "dot2")
+    return _abstract_scalar(x, reduction_dtype(x.dtype))
 
 
 def _dot2_setup(ctx, inputs, output):
@@ -494,8 +548,7 @@ def _dot2_setup(ctx, inputs, output):
 
 def _dot2_backward(ctx, grad_output: torch.Tensor):
     x, y = ctx.saved_tensors
-    grad = grad_output.to(device=x.device, dtype=x.dtype)
-    return grad * y, grad * x
+    return _bilinear_pullback(grad_output, y), _bilinear_pullback(grad_output, x)
 
 
 dot2_op.register_autograd(_dot2_backward, setup_context=_dot2_setup)
@@ -506,49 +559,39 @@ dot2_op.register_autograd(_dot2_backward, setup_context=_dot2_setup)
 # ---------------------------------------------------------------------------
 @torch.library.custom_op("rgsafemath::repro_dot", mutates_args=())
 def repro_dot_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    _require_same_device(x, y, "repro_dot")
-    if x.shape != y.shape:
-        raise ValueError(
-            f"rgsafemath::repro_dot requires identical shapes, got {tuple(x.shape)} and {tuple(y.shape)}"
-        )
-    _guard_supported((x, y), "repro_dot", cuda_ok=True)
-    xc = x.detach().contiguous()
-    yc = y.detach().contiguous()
-    if xc.device.type == "cuda":
-        lib = _get_cuda_lib("repro_dot", xc.device)
+    route = _route((x, y), "repro_dot", cuda_ok=True)
+    _require_same_shape(x, y, "repro_dot")
+    left, _ = prepare_compute(x, "repro_dot", zero_short_circuit=False)
+    right, _ = prepare_compute(y, "repro_dot", zero_short_circuit=False)
+    if route == "cuda":
+        lib = _get_cuda_lib("repro_dot", left.device)
         fn = _cuda_symbol(lib, "rgsafemath_cuda_repro_dot_f64", "repro_dot")
-        out = xc.new_empty((), dtype=torch.float64)
-        with torch.cuda.device(xc.device):
-            stream = torch.cuda.current_stream(xc.device).cuda_stream
+        out = left.new_empty((), dtype=torch.float64)
+        with torch.cuda.device(left.device):
+            stream = torch.cuda.current_stream(left.device).cuda_stream
             rc = fn(
-                ctypes.c_void_p(xc.data_ptr()),
-                ctypes.c_void_p(yc.data_ptr()),
-                ctypes.c_size_t(xc.numel()),
+                ctypes.c_void_p(left.data_ptr()),
+                ctypes.c_void_p(right.data_ptr()),
+                ctypes.c_size_t(left.numel()),
                 ctypes.c_void_p(out.data_ptr()),
                 ctypes.c_void_p(stream),
             )
         _check_cuda_rc(rc, "repro_dot")
         return out
-    _require_cpu(xc, "repro_dot")
-    val = _sm.dlpack_repro_dot(xc, yc)
-    return torch.tensor(val, dtype=torch.float64, device=x.device)
+    return _cpu_binary(x, left, right, _sm.dlpack_repro_dot)
 
 
 @repro_dot_op.register_fake
 def _repro_dot_fake(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    _require_same_device(x, y, "repro_dot")
-    if x.shape != y.shape:
-        raise ValueError(
-            f"rgsafemath::repro_dot requires identical shapes, got {tuple(x.shape)} and {tuple(y.shape)}"
-        )
-    _guard_supported((x, y), "repro_dot", cuda_ok=True)
-    if x.device.type == "cuda":
+    route = _route((x, y), "repro_dot", cuda_ok=True)
+    _require_same_shape(x, y, "repro_dot")
+    if route == "cuda":
         _cuda_symbol(
             _get_cuda_lib("repro_dot", x.device),
             "rgsafemath_cuda_repro_dot_f64",
             "repro_dot",
         )
-    return x.new_empty((), dtype=torch.float64)
+    return _abstract_scalar(x, reduction_dtype(x.dtype))
 
 
 repro_dot_op.register_autograd(_dot2_backward, setup_context=_dot2_setup)
@@ -559,39 +602,31 @@ repro_dot_op.register_autograd(_dot2_backward, setup_context=_dot2_setup)
 # ---------------------------------------------------------------------------
 @torch.library.custom_op("rgsafemath::erfcx", mutates_args=())
 def erfcx_op(x: torch.Tensor) -> torch.Tensor:
-    xc = x.detach().contiguous()
-    if xc.device.type == "cuda":
-        if xc.dtype != torch.float64:
-            raise TypeError(
-                f"rgsafemath::erfcx CUDA kernel requires float64 (got {xc.dtype})"
-            )
-        lib = _get_cuda_lib("erfcx", xc.device)
-        out = torch.empty_like(xc)
-        with torch.cuda.device(xc.device):
-            stream = torch.cuda.current_stream(xc.device).cuda_stream
+    route = _route((x,), "erfcx", cuda_ok=True)
+    storage, _ = prepare_compute(x, "erfcx", zero_short_circuit=False)
+    if route == "cuda":
+        lib = _get_cuda_lib("erfcx", storage.device)
+        out = torch.empty_like(storage)
+        with torch.cuda.device(storage.device):
+            stream = torch.cuda.current_stream(storage.device).cuda_stream
             rc = lib.rgsafemath_cuda_erfcx_f64(
-                ctypes.c_void_p(xc.data_ptr()),
+                ctypes.c_void_p(storage.data_ptr()),
                 ctypes.c_void_p(out.data_ptr()),
-                ctypes.c_size_t(xc.numel()),
+                ctypes.c_size_t(storage.numel()),
                 ctypes.c_void_p(stream),
             )
         _check_cuda_rc(rc, "erfcx")
         return out
-    _require_cpu(xc, "erfcx")
-    if xc.dtype != torch.float64:
-        raise TypeError(
-            f"rgsafemath::erfcx requires float64 (got {xc.dtype}); "
-            "no silent precision downgrade."
-        )
-    arr = _dlpack_array(xc)
+    work = _promote_real(storage)
+    arr = _dlpack_array(work)
     out = _sm.erfcx_certified_slice(arr.reshape(-1)).reshape(arr.shape)
-    return torch.from_numpy(np.ascontiguousarray(out, dtype=np.float64)).to(device=x.device)
+    return _cast_special(out, storage)
 
 
 @erfcx_op.register_fake
 def _erfcx_fake(x: torch.Tensor) -> torch.Tensor:
-    _guard_supported((x,), "erfcx", cuda_ok=True)
-    return _contiguous_f64(x)
+    _route((x,), "erfcx", cuda_ok=True)
+    return _abstract_like(x, x.dtype)
 
 
 def _erfcx_setup(ctx, inputs, output):
@@ -601,52 +636,35 @@ def _erfcx_setup(ctx, inputs, output):
 
 @torch.library.custom_op("rgsafemath::erfcx_deriv", mutates_args=())
 def erfcx_deriv_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    _require_same_device(x, y, "erfcx_deriv")
-    xc = x.detach().contiguous()
-    yc = y.detach().contiguous()
-    if xc.shape != yc.shape:
-        raise ValueError(
-            f"rgsafemath::erfcx_deriv requires identical shapes, got {tuple(xc.shape)} and {tuple(yc.shape)}"
-        )
-    if xc.device.type == "cuda":
-        if xc.dtype != torch.float64 or yc.dtype != torch.float64:
-            raise TypeError(
-                f"rgsafemath::erfcx_deriv CUDA kernel requires float64 (got {xc.dtype}, {yc.dtype})"
-            )
-        lib = _get_cuda_lib("erfcx_deriv", xc.device)
-        out = torch.empty_like(xc)
-        with torch.cuda.device(xc.device):
-            stream = torch.cuda.current_stream(xc.device).cuda_stream
+    route = _route((x, y), "erfcx_deriv", cuda_ok=True)
+    _require_same_shape(x, y, "erfcx_deriv")
+    xs, _ = prepare_compute(x, "erfcx_deriv", zero_short_circuit=False)
+    ys, _ = prepare_compute(y, "erfcx_deriv", zero_short_circuit=False)
+    if route == "cuda":
+        lib = _get_cuda_lib("erfcx_deriv", xs.device)
+        out = torch.empty_like(xs)
+        with torch.cuda.device(xs.device):
+            stream = torch.cuda.current_stream(xs.device).cuda_stream
             rc = lib.rgsafemath_cuda_erfcx_deriv_f64(
-                ctypes.c_void_p(xc.data_ptr()),
-                ctypes.c_void_p(yc.data_ptr()),
+                ctypes.c_void_p(xs.data_ptr()),
+                ctypes.c_void_p(ys.data_ptr()),
                 ctypes.c_void_p(out.data_ptr()),
-                ctypes.c_size_t(xc.numel()),
+                ctypes.c_size_t(xs.numel()),
                 ctypes.c_void_p(stream),
             )
         _check_cuda_rc(rc, "erfcx_deriv")
         return out
-    _require_cpu(xc, "erfcx_deriv")
-    if xc.dtype != torch.float64 or yc.dtype != torch.float64:
-        raise TypeError(
-            f"rgsafemath::erfcx_deriv requires float64 (got {xc.dtype}, {yc.dtype}); "
-            "no silent precision downgrade."
-        )
-    x_np = _dlpack_array(xc).reshape(-1)
-    y_np = _dlpack_array(yc).reshape(-1)
-    deriv = _erfcx_deriv_np(x_np, y_np).reshape(xc.shape)
-    return torch.from_numpy(np.ascontiguousarray(deriv, dtype=np.float64)).to(device=x.device)
+    x_np = _dlpack_array(_promote_real(xs)).reshape(-1)
+    y_np = _dlpack_array(_promote_real(ys)).reshape(-1)
+    deriv = _erfcx_deriv_np(x_np, y_np).reshape(xs.shape)
+    return _cast_special(deriv, xs)
 
 
 @erfcx_deriv_op.register_fake
 def _erfcx_deriv_fake(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    _require_same_device(x, y, "erfcx_deriv")
-    if x.shape != y.shape:
-        raise ValueError(
-            f"rgsafemath::erfcx_deriv requires identical shapes, got {tuple(x.shape)} and {tuple(y.shape)}"
-        )
-    _guard_supported((x, y), "erfcx_deriv", cuda_ok=True)
-    return _contiguous_f64(x)
+    _route((x, y), "erfcx_deriv", cuda_ok=True)
+    _require_same_shape(x, y, "erfcx_deriv")
+    return _abstract_like(x, x.dtype)
 
 
 def _erfcx_deriv_setup(ctx, inputs, output):
@@ -695,24 +713,20 @@ erfcx_op.register_autograd(_erfcx_backward, setup_context=_erfcx_setup)
 # ---------------------------------------------------------------------------
 @torch.library.custom_op("rgsafemath::lambert_w0", mutates_args=())
 def lambert_w0_op(z: torch.Tensor) -> torch.Tensor:
-    _require_cpu(z, "lambert_w0")
-    if z.dtype != torch.float64:
-        raise TypeError(
-            f"rgsafemath::lambert_w0 requires float64 (got {z.dtype}); "
-            "no silent precision downgrade."
-        )
-    arr = _dlpack_array(z.detach())
+    _route((z,), "lambert_w0", cuda_ok=False)
+    storage, _ = prepare_compute(z, "lambert_w0", zero_short_circuit=False)
+    arr = _dlpack_array(_promote_real(storage))
     flat = arr.reshape(-1)
     out = np.array([_sm.lambert_w0_certified(float(v)) for v in flat], dtype=np.float64).reshape(
         arr.shape
     )
-    return torch.from_numpy(out).to(device=z.device)
+    return _cast_special(out, storage)
 
 
 @lambert_w0_op.register_fake
 def _lambert_w0_fake(z: torch.Tensor) -> torch.Tensor:
-    _guard_supported((z,), "lambert_w0", cuda_ok=False)
-    return _contiguous_f64(z)
+    _route((z,), "lambert_w0", cuda_ok=False)
+    return _abstract_like(z, z.dtype)
 
 
 def _lambert_w0_setup(ctx, inputs, output):
@@ -722,8 +736,14 @@ def _lambert_w0_setup(ctx, inputs, output):
 
 def _lambert_w0_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     z, w = ctx.saved_tensors
-    z64 = z.to(torch.float64)
-    w64 = w.to(torch.float64)
+    if z.dtype == torch.float64:
+        z64 = z.to(dtype=torch.float64)
+        w64 = w.to(dtype=torch.float64)
+        grad = grad_output
+    else:
+        z64 = _resolve_live(z).to(dtype=torch.float64)
+        w64 = lambert_w0_op(z64)
+        grad = grad_output.to(dtype=torch.float64)
     near_zero = z64.abs() < 1.0e-8
     safe_z = torch.where(near_zero, torch.ones_like(z64), z64)
     deriv = torch.where(
@@ -731,7 +751,9 @@ def _lambert_w0_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
         1.0 / (torch.exp(w64) * (1.0 + w64)),
         w64 / (safe_z * (1.0 + w64)),
     )
-    return grad_output * deriv.to(grad_output.dtype)
+    if z.dtype == torch.float64:
+        return grad * deriv.to(dtype=grad.dtype)
+    return (grad * deriv).to(dtype=z.dtype)
 
 
 lambert_w0_op.register_autograd(_lambert_w0_backward, setup_context=_lambert_w0_setup)
@@ -742,16 +764,19 @@ lambert_w0_op.register_autograd(_lambert_w0_backward, setup_context=_lambert_w0_
 # ---------------------------------------------------------------------------
 @torch.library.custom_op("rgsafemath::log_sum_exp", mutates_args=())
 def log_sum_exp_op(x: torch.Tensor) -> torch.Tensor:
-    _guard_supported((x,), "log_sum_exp", cuda_ok=False)
-    arr = _dlpack_array(x.detach()).reshape(-1)
+    _route((x,), "log_sum_exp", cuda_ok=False)
+    storage, structural_zero = prepare_compute(x, "log_sum_exp", zero_short_circuit=True)
+    if structural_zero:
+        return _real_scalar(_lse_of_zeros(x.numel()), x.device)
+    arr = _dlpack_array(_promote_real(storage)).reshape(-1)
     val = _sm.log_sum_exp_certified(arr)
-    return torch.tensor(val, dtype=torch.float64, device=x.device)
+    return _real_scalar(val, x.device)
 
 
 @log_sum_exp_op.register_fake
 def _lse_fake(x: torch.Tensor) -> torch.Tensor:
-    _guard_supported((x,), "log_sum_exp", cuda_ok=False)
-    return x.new_empty((), dtype=torch.float64)
+    _route((x,), "log_sum_exp", cuda_ok=False)
+    return _abstract_scalar(x, torch.float64)
 
 
 def _lse_setup(ctx, inputs, output):
@@ -761,8 +786,9 @@ def _lse_setup(ctx, inputs, output):
 
 def _lse_backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
     x, lse = ctx.saved_tensors
-    probs = torch.exp(x.to(torch.float64) - lse)
-    return (grad_output.to(torch.float64) * probs).to(x.dtype)
+    source = _resolve_live(x) if torch.is_conj(x) or torch.is_neg(x) else x
+    probs = torch.exp(source.to(dtype=torch.float64) - lse)
+    return (grad_output.to(dtype=torch.float64) * probs).to(dtype=x.dtype)
 
 
 log_sum_exp_op.register_autograd(_lse_backward, setup_context=_lse_setup)
@@ -773,17 +799,19 @@ log_sum_exp_op.register_autograd(_lse_backward, setup_context=_lse_setup)
 # ---------------------------------------------------------------------------
 @torch.library.custom_op("rgsafemath::ozaki2_matmul", mutates_args=())
 def ozaki2_matmul_op(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    _guard_supported((a, b), "ozaki2_matmul", cuda_ok=False)
+    _route((a, b), "ozaki2_matmul", cuda_ok=False)
     _require_matmul_2d(a, b, "ozaki2_matmul")
-    an = _dlpack_array(a.detach())
-    bn = _dlpack_array(b.detach())
+    left, _ = prepare_compute(a, "ozaki2_matmul", zero_short_circuit=False)
+    right, _ = prepare_compute(b, "ozaki2_matmul", zero_short_circuit=False)
+    an = _dlpack_array(_promote_real(left))
+    bn = _dlpack_array(_promote_real(right))
     val, _ = _sm.ozaki2_gemm(an, bn, certified=False)
     return torch.from_numpy(np.ascontiguousarray(val, dtype=np.float64)).to(device=a.device)
 
 
 @ozaki2_matmul_op.register_fake
 def _ozaki2_matmul_fake(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    _guard_supported((a, b), "ozaki2_matmul", cuda_ok=False)
+    _route((a, b), "ozaki2_matmul", cuda_ok=False)
     _require_matmul_2d(a, b, "ozaki2_matmul")
     return a.new_empty((a.shape[0], b.shape[1]), dtype=torch.float64)
 
@@ -795,9 +823,16 @@ def _ozaki2_matmul_setup(ctx, inputs, output):
 
 def _ozaki2_matmul_backward(ctx, grad_output: torch.Tensor):
     a, b = ctx.saved_tensors
-    return ozaki2_matmul_op(grad_output, b.transpose(0, 1)), ozaki2_matmul_op(
-        a.transpose(0, 1), grad_output
-    )
+    if a.dtype == torch.float64 and b.dtype == torch.float64:
+        return ozaki2_matmul_op(grad_output, b.transpose(0, 1)), ozaki2_matmul_op(
+            a.transpose(0, 1), grad_output
+        )
+    grad = grad_output.to(dtype=torch.float64)
+    aa = _resolve_live(a).to(dtype=torch.float64)
+    bb = _resolve_live(b).to(dtype=torch.float64)
+    left = ozaki2_matmul_op(grad, bb.transpose(0, 1))
+    right = ozaki2_matmul_op(aa.transpose(0, 1), grad)
+    return left.to(dtype=a.dtype), right.to(dtype=b.dtype)
 
 
 ozaki2_matmul_op.register_autograd(_ozaki2_matmul_backward, setup_context=_ozaki2_matmul_setup)
@@ -807,15 +842,16 @@ ozaki2_matmul_op.register_autograd(_ozaki2_matmul_backward, setup_context=_ozaki
 def gemm_exact_residual_op(
     a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
 ) -> torch.Tensor:
-    _require_same_device(a, b, "gemm_exact_residual")
-    _require_same_device(a, c, "gemm_exact_residual")
-    _require_cpu(a, "gemm_exact_residual")
-    _guard_supported((a, b, c), "gemm_exact_residual", cuda_ok=False)
+    _route((a, b, c), "gemm_exact_residual", cuda_ok=False)
     _require_matmul_2d(a, b, "gemm_exact_residual", c)
-    an = _dlpack_array(a.detach())
-    bn = _dlpack_array(b.detach())
-    cn = _dlpack_array(c.detach())
-    val = _sm.gemm_exact_residual(an, bn, cn)
+    aa, _ = prepare_compute(a, "gemm_exact_residual", zero_short_circuit=False)
+    bb, _ = prepare_compute(b, "gemm_exact_residual", zero_short_circuit=False)
+    cc, _ = prepare_compute(c, "gemm_exact_residual", zero_short_circuit=False)
+    val = _sm.gemm_exact_residual(
+        _dlpack_array(_promote_real(aa)),
+        _dlpack_array(_promote_real(bb)),
+        _dlpack_array(_promote_real(cc)),
+    )
     return torch.from_numpy(np.ascontiguousarray(val, dtype=np.float64)).to(device=a.device)
 
 
@@ -823,7 +859,7 @@ def gemm_exact_residual_op(
 def _gemm_exact_residual_fake(
     a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
 ) -> torch.Tensor:
-    _guard_supported((a, b, c), "gemm_exact_residual", cuda_ok=False)
+    _route((a, b, c), "gemm_exact_residual", cuda_ok=False)
     _require_matmul_2d(a, b, "gemm_exact_residual", c)
     return a.new_empty((a.shape[0], b.shape[1]), dtype=torch.float64)
 
@@ -849,9 +885,15 @@ def _gemm_exact_residual_backward(ctx, grad_output: torch.Tensor):
     """VJP of ``C - A @ B``: ``dA = -(G @ B^T)``, ``dB = -(A^T @ G)``, ``dC = G``."""
     a, b = ctx.saved_tensors
     grad = grad_output.to(device=a.device, dtype=torch.float64)
-    grad_a = _neg_exact_matmul(grad, b.transpose(0, 1))
-    grad_b = _neg_exact_matmul(a.transpose(0, 1), grad)
-    return grad_a, grad_b, grad.to(dtype=grad_output.dtype)
+    aa = _resolve_live(a).to(dtype=torch.float64)
+    bb = _resolve_live(b).to(dtype=torch.float64)
+    grad_a = _neg_exact_matmul(grad, bb.transpose(0, 1))
+    grad_b = _neg_exact_matmul(aa.transpose(0, 1), grad)
+    return (
+        grad_a.to(dtype=a.dtype),
+        grad_b.to(dtype=b.dtype),
+        grad.to(dtype=grad_output.dtype),
+    )
 
 
 gemm_exact_residual_op.register_autograd(
@@ -892,7 +934,7 @@ def _make_unary_reduction_vmap(op):
             return op(x), None
         x = x.movedim(x_bdim, 0)
         if info.batch_size == 0:
-            return x.new_empty((0,), dtype=torch.float64), 0
+            return x.new_empty((0,), dtype=reduction_dtype(x.dtype)), 0
         return torch.stack([op(x[i]) for i in range(info.batch_size)], dim=0), 0
 
     return _vmap
@@ -906,7 +948,7 @@ def _make_binary_reduction_vmap(op):
         x_batched = x.movedim(x_bdim, 0) if x_bdim is not None else None
         y_batched = y.movedim(y_bdim, 0) if y_bdim is not None else None
         if info.batch_size == 0:
-            return x.new_empty((0,), dtype=torch.float64), 0
+            return x.new_empty((0,), dtype=reduction_dtype(x.dtype)), 0
         slices = [
             op(
                 x_batched[i] if x_batched is not None else x,
@@ -986,6 +1028,7 @@ ozaki2_matmul = ozaki2_matmul_op
 gemm_exact_residual = gemm_exact_residual_op
 
 __all__ = [
+    "DTYPE_POLICY",
     "DeviceContractError",
     "dot2",
     "dot2_op",

@@ -45,6 +45,15 @@ def test_low_precision_cancellation_returns_float64(dtype: torch.dtype, big: flo
     dotted = torch_ops.repro_dot(values, partner)
     assert dotted.dtype == torch.float64
     assert dotted.item() == 1.0
+    # dot2 and log_sum_exp are the same wide policy. The table above does not run them.
+    wide_dot = torch_ops.dot2(values, partner)
+    assert wide_dot.dtype == torch.float64
+    assert wide_dot.item() == 1.0
+    modest = torch.tensor([0.5, -0.25, 1.5], dtype=dtype)
+    got_lse = torch_ops.log_sum_exp(modest)
+    ref_lse = torch_ops.log_sum_exp(modest.to(dtype=torch.float64))
+    assert got_lse.dtype == torch.float64
+    assert got_lse.item() == ref_lse.item()
 
 
 def test_f16_sum_is_not_cast_back_to_inf() -> None:

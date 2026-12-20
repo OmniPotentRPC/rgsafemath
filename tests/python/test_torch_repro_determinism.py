@@ -79,10 +79,10 @@ def test_repro_matches_reference_bits() -> None:
     y = torch.tensor(y_np, dtype=torch.float64)
     assert _tbits(torch_ops.repro_sum(x)) == _fbits(rgsafemath.repro_sum(x_np))
     assert _tbits(torch_ops.repro_dot(x, y)) == _fbits(rgsafemath.repro_dot(x_np, y_np))
-    assert torch_ops.repro_sum(torch.empty(0, dtype=torch.float64)).item() == 0.0
-    assert torch_ops.repro_dot(
-        torch.empty(0, dtype=torch.float64), torch.empty(0, dtype=torch.float64)
-    ).item() == 0.0
+    empty = torch.empty(0, dtype=torch.float64)
+    # ``== 0.0`` is true for -0.0. The contract is positive zero.
+    assert _tbits(torch_ops.repro_sum(empty)) == _fbits(0.0)
+    assert _tbits(torch_ops.repro_dot(empty, empty)) == _fbits(0.0)
 
 
 def test_permutations_chunk_orders_and_noncontiguous_views() -> None:

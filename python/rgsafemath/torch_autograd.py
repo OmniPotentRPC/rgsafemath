@@ -204,6 +204,12 @@ def _jvp_over_grad_active() -> bool:
     return kind.Jvp in keys and kind.Grad in keys
 
 
+def _nested_jvp_active() -> bool:
+    """True when this op runs inside ``jvp`` of a function that itself calls ``jvp``."""
+    kind = torch._C._functorch.TransformType
+    return _interpreter_keys().count(kind.Jvp) >= 2
+
+
 def _suspend_functorch(fn):
     """Run fn outside functorch so autograd.grad is legal, then restore layers."""
     saved = []
@@ -349,6 +355,12 @@ def _make_autograd_impl(op, info):
                 f"rgsafemath::{op._opname} refuses jvp(grad(op)). "
                 "The reverse-mode formula is not differentiated in forward mode, "
                 "so the gradient tangent would be a silent zero."
+            )
+        if _nested_jvp_active():
+            raise RuntimeError(
+                f"rgsafemath::{op._opname} refuses jvp(jvp(op)). "
+                "The tangent is detached from forward mode, so a second jvp "
+                "would be a silent zero."
             )
         primals = []
         tangents = []

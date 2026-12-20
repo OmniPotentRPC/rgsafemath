@@ -192,6 +192,24 @@ def test_nested_vmap_jvp_of_erfcx_and_the_residual() -> None:
     _equal(got, torch.tensor([[[[-1.0]], [[-1.0]]], [[[-1.0]], [[-3.0]]]], dtype=torch.float64))
 
 
+def test_nested_jvp_refuses_a_zero_tangent() -> None:
+    """The default strict=False jvp must not report 0 for a curved op."""
+    x = torch.tensor([-0.25, 0.5, 1.25], dtype=torch.float64)
+    tangent = torch.tensor([0.1, -0.2, 0.3], dtype=torch.float64)
+
+    def value(z: torch.Tensor) -> torch.Tensor:
+        return _RAW.erfcx(z).sum()
+
+    def directional(z: torch.Tensor) -> torch.Tensor:
+        _primal, inner = torch.func.jvp(value, (z,), (tangent,), strict=False)
+        return inner
+
+    with pytest.raises(RuntimeError, match="refuses"):
+        torch.func.jvp(directional, (x,), (tangent,), strict=False)
+    with pytest.raises(RuntimeError, match="refuses"):
+        torch.func.jvp(directional, (x,), (tangent,), strict=True)
+
+
 def test_jvp_of_grad_is_the_hessian_vector_or_a_loud_error() -> None:
     """Forward-over-reverse must not report a silent zero for a curved op."""
     x = torch.tensor([-0.25, 0.5, 1.25], dtype=torch.float64)

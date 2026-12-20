@@ -33,11 +33,32 @@ def _unwrap_functorch(tensor: torch.Tensor) -> torch.Tensor:
     return current
 
 
+def _physical_bdims(batches, ndim: int):
+    """Rewrite unwrap-time bdims as indexes into the fully peeled tensor.
+
+    A wrapper's ``bdim`` indexes the next tensor's public shape. That shape
+    hides every inner batch dim, so the same integer is not a physical index
+    once more than one vmap is active.
+    """
+    physical = {}
+    hidden: set[int] = set()
+    for level, bdim in reversed(batches):
+        if bdim is None or bdim < 0:
+            physical[level] = bdim
+            continue
+        visible = [dim for dim in range(ndim) if dim not in hidden]
+        phys = visible[bdim] if bdim < len(visible) else bdim
+        physical[level] = phys
+        if isinstance(phys, int) and phys >= 0:
+            hidden.add(phys)
+    return [(level, physical[level]) for level, _bdim in batches]
+
+
 def _peel_functorch(tensor: torch.Tensor):
     """Return the plain value and the vmap batch dims hidden by functorch wrappers.
 
-    Batch entries are outer-to-inner ``(level, bdim)`` pairs. ``bdim`` indexes
-    the value at the moment that wrapper is removed.
+    Batch entries are outer-to-inner ``(level, physical_bdim)`` pairs.
+    ``physical_bdim`` indexes the fully peeled value.
     """
     ft = torch._C._functorch
     batches = []
@@ -52,7 +73,9 @@ def _peel_functorch(tensor: torch.Tensor):
             current = unwrapped
         else:
             current = ft.get_unwrapped(current)
-    return current, batches
+    if not isinstance(current, torch.Tensor):
+        return current, batches
+    return current, _physical_bdims(batches, current.ndim)
 
 
 def _leaf_requires_grad(tensor: torch.Tensor) -> bool:
@@ -150,20 +173,34 @@ def _directional_over_batches(one, primals, p_batches, tangents, t_batches):
 
 
 def _rebatch(tensor: torch.Tensor, levels) -> torch.Tensor:
-    """Hide leading batch dims. ``levels`` is outer-to-inner, which is increasing."""
+    """Hide leading batch dims.
+
+    ``levels[i]`` is the level of leading dimension ``i`` (outer peel first).
+    ``_add_batch_dim`` requires each new level to be greater than the wrapper
+    already on the tensor, so the lowest level is applied first. Its bdim is
+    that leading dimension's index among the dims that are still visible.
+    """
     wrapped = tensor
-    for level in levels:
-        wrapped = torch._C._functorch._add_batch_dim(wrapped, 0, level)
+    hidden: list[int] = []
+    for level in sorted(levels):
+        index = levels.index(level)
+        bdim = index - sum(1 for earlier in hidden if earlier < index)
+        wrapped = torch._C._functorch._add_batch_dim(wrapped, bdim, level)
+        hidden.append(index)
     return wrapped
+
+
+def _interpreter_keys() -> list:
+    stack = torch._C._functorch.get_interpreter_stack()
+    if not stack:
+        return []
+    return [frame.key() for frame in stack]
 
 
 def _jvp_over_grad_active() -> bool:
     """True when this op is the forward inside ``jvp(grad(op))``."""
-    stack = torch._C._functorch.get_interpreter_stack()
-    if not stack:
-        return False
     kind = torch._C._functorch.TransformType
-    keys = {frame.key() for frame in stack}
+    keys = set(_interpreter_keys())
     return kind.Jvp in keys and kind.Grad in keys
 
 

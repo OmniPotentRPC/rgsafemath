@@ -113,6 +113,85 @@ def test_jvp_when_the_input_already_requires_grad() -> None:
     assert loose.item() == 1.5
 
 
+def test_nested_vmap_jvp_matches_mapping_the_rows() -> None:
+    """Nested vmap must not transpose batch axes or drop a cancelled unit."""
+    rows = torch.tensor(
+        [
+            [1.0e16, 1.0, -1.0e16],
+            [2.0, 3.0, 4.0],
+            [5.0, -1.0, 0.5],
+        ],
+        dtype=torch.float64,
+    )
+    shift = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)
+    batch = torch.stack((rows, rows + shift), dim=0)
+
+    def along(row: torch.Tensor) -> torch.Tensor:
+        _primal, tangent = torch.func.jvp(_RAW.repro_sum, (row,), (row,), strict=True)
+        return tangent
+
+    got = torch.vmap(torch.vmap(along))(batch)
+    ref = torch.stack([torch.stack([_RAW.repro_sum(row) for row in plane]) for plane in batch])
+    _equal(got, ref)
+    assert got[0, 0].item() == 1.0
+
+    moved = batch.movedim(0, 1)
+    got = torch.vmap(torch.vmap(along, in_dims=0), in_dims=1)(moved)
+    _equal(got, ref)
+
+    cube = torch.stack((batch, batch + 0.25), dim=0)
+    got = torch.vmap(torch.vmap(torch.vmap(along)))(cube)
+    ref = torch.stack(
+        [
+            torch.stack([torch.stack([_RAW.repro_sum(row) for row in plane]) for plane in slab])
+            for slab in cube
+        ]
+    )
+    _equal(got, ref)
+
+
+def test_nested_vmap_jvp_of_erfcx_and_the_residual() -> None:
+    plane = torch.tensor(
+        [[-0.5, 1.5, 12.0], [8.0, 10.0, 25.0]],
+        dtype=torch.float64,
+    )
+    cube = torch.stack((plane, plane + 0.1), dim=0)
+
+    def deriv_tangent(row: torch.Tensor) -> torch.Tensor:
+        _primal, tangent = torch.func.jvp(
+            _RAW.erfcx, (row,), (torch.ones_like(row),), strict=True
+        )
+        return tangent
+
+    got = torch.vmap(torch.vmap(deriv_tangent))(cube)
+    value = torch_ops.erfcx(cube)
+    _equal(got, torch_ops.erfcx_deriv(cube, value))
+
+    big = 1.0e16
+    a = torch.zeros(2, 2, 1, 3, dtype=torch.float64)
+    a[..., 0, 0] = big
+    a[..., 0, 1] = 1.0
+    a[..., 0, 2] = -big
+    a[1, 1, 0, 1] = 3.0
+    b = torch.ones(2, 2, 3, 1, dtype=torch.float64)
+    c = torch.zeros(2, 2, 1, 1, dtype=torch.float64)
+    da = a.clone()
+    db = torch.zeros_like(b)
+    dc = torch.zeros_like(c)
+
+    def residual_tangent(left, right, bias, dl, dr, dbias):
+        _primal, tangent = torch.func.jvp(
+            _RAW.gemm_exact_residual,
+            (left, right, bias),
+            (dl, dr, dbias),
+            strict=True,
+        )
+        return tangent
+
+    got = torch.vmap(torch.vmap(residual_tangent))(a, b, c, da, db, dc)
+    _equal(got, torch.tensor([[[[-1.0]], [[-1.0]]], [[[-1.0]], [[-3.0]]]], dtype=torch.float64))
+
+
 def test_jvp_of_grad_is_the_hessian_vector_or_a_loud_error() -> None:
     """Forward-over-reverse must not report a silent zero for a curved op."""
     x = torch.tensor([-0.25, 0.5, 1.25], dtype=torch.float64)

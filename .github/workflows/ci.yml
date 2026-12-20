@@ -119,6 +119,22 @@ jobs:
           .venv/bin/python tests/ordered_wire_bridge.py "$tmpdir/partial.bin" "$tmpdir/full.bin"
           /tmp/ordered_wire_bridge verify "$tmpdir/full.bin"
 
+  python-torch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v6
+      - name: Opcheck and torch.func on the CPU wheel
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+        run: |
+          uv venv --python 3.12
+          uv pip install maturin numpy pytest
+          uv pip install 'torch==2.16.0' --index-url https://download.pytorch.org/whl/cpu
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+          .venv/bin/pytest -v tests/python/
+
   docs-snapper:
     runs-on: ubuntu-latest
     permissions:

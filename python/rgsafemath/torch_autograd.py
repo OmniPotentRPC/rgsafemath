@@ -245,6 +245,20 @@ def _nested_grad_active() -> bool:
     return _interpreter_keys().count(kind.Grad) >= 2
 
 
+def _reverse_under_plain_autograd(args) -> bool:
+    """True when ``torch.func`` reverse mode runs on a tensor plain autograd records.
+
+    An outer ``backward`` or ``torch.autograd.grad`` would then hold this op's
+    output fixed, as in ``torch.autograd.grad(grad(op)(x).sum(), x)``.
+    """
+    ft = torch._C._functorch
+    stack = ft.get_interpreter_stack() or []
+    grads = [frame for frame in stack if frame.key() == ft.TransformType.Grad]
+    if not grads or not ft.CGradInterpreterPtr(grads[0]).prevGradMode():
+        return False
+    return any(isinstance(arg, torch.Tensor) and _leaf_requires_grad(arg) for arg in args)
+
+
 def _suspend_functorch(fn):
     """Run fn outside functorch so autograd.grad is legal, then restore layers."""
     saved = []
@@ -421,6 +435,13 @@ def _make_autograd_impl(op, info):
                 "The output carries only the inner reverse level, so the outer "
                 "derivative would silently drop the chain through it. "
                 "Use torch.autograd.grad with create_graph=True instead."
+            )
+        if _reverse_under_plain_autograd(args):
+            raise RuntimeError(
+                f"rgsafemath::{op._opname} refuses torch.func reverse mode on a tensor "
+                "that plain autograd also records. An outer backward would silently "
+                "drop the chain through this op. Detach the input, run the transform "
+                "under torch.no_grad(), or use torch.autograd.grad with create_graph=True."
             )
         primals = []
         tangents = []

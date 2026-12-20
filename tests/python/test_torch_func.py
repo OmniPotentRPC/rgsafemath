@@ -315,6 +315,34 @@ def test_double_backward_matches_a_torch_hessian() -> None:
     assert torch.count_nonzero(off).item() == 0
 
 
+def test_reverse_transform_under_plain_autograd_refuses_a_dropped_chain() -> None:
+    """An outer backward through ``grad(op)`` would hold the op output fixed."""
+    x = torch.tensor([0.3, -0.7, 1.1, 8.0, 10.0, 12.0], dtype=torch.float64)
+    z = torch.tensor([0.2, 0.5, 1.2], dtype=torch.float64)
+    cases = [(fn, x) for fn, _ref in _SECOND_ORDER_CASES]
+    cases.append((lambda u: _RAW.lambert_w0(u).sum(), z))
+    for fn, primal in cases:
+        leaf = primal.clone().requires_grad_(True)
+        for transform in (torch.func.grad, torch.func.jacrev):
+            with pytest.raises(RuntimeError, match="refuses torch.func reverse"):
+                transform(fn)(leaf)
+        with pytest.raises(RuntimeError, match="refuses torch.func reverse"):
+            torch.func.vjp(fn, leaf)
+        with torch.no_grad():
+            first = torch.func.grad(fn)(leaf)
+        _equal(first, torch.func.grad(fn)(primal))
+
+    weights = torch.arange(1.0, 7.0, dtype=torch.float64)
+    near = x[:3]
+
+    def outer(u: torch.Tensor) -> torch.Tensor:
+        (inner,) = torch.autograd.grad(_RAW.log_sum_exp(u), u, create_graph=True)
+        return inner @ weights[:3]
+
+    expect = torch.func.hessian(lambda u: torch.logsumexp(u, 0))(near) @ weights[:3]
+    assert torch.allclose(torch.func.grad(outer)(near), expect, rtol=1.0e-10, atol=0.0)
+
+
 def test_jvp_of_grad_is_the_hessian_vector_or_a_loud_error() -> None:
     """Forward-over-reverse must not report a silent zero for a curved op."""
     x = torch.tensor([-0.25, 0.5, 1.25], dtype=torch.float64)

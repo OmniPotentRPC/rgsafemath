@@ -69,7 +69,9 @@ The message says the op requires matching dtypes.
 =sum2= and =repro_sum= add the stored coefficients.
 An uncoalesced COO tensor keeps duplicate values.
 =coalesce= adds those duplicates with PyTorch's sum.
-Float64 =[1e16, 1, -1e16, 2]= coalesces to 0.
+=[1e16, 1, -1e16]= at one index coalesces to 0.
+A 2 stored at another index stays 2, so the coalesced sum is 2.
+All four values at one index coalesce to 2, not 0.
 The certified sum of the stored coefficients is 3.
 Other ops reject a sparse layout.
 They do not densify it.
@@ -77,7 +79,12 @@ They do not densify it.
 * Replicated batches and rejected nests
 
 A DTensor reduction, dot, =log_sum_exp=, or GEMM is replicated.
-Every rank holds the full certified value.
+Every rank holds the full certified value of the gathered input.
+A shard is gathered before the kernel runs.
+=Partial= inputs are redistributed with PyTorch's reduce op first.
+That redistribution is not a certified sum.
+=Partial("sum")= of =[1e16, -1e16]= and =[1, 0]= has logical sum 0.
+The four stored partials have certified sum 1.
 Elementwise ops may stay sharded.
 A two-rank gloo process checked that placement.
 A nested tensor raises =TypeError=.
@@ -88,8 +95,16 @@ One that reaches the kernel still wrapped raises =TypeError=.
 * Zeros, meta, and view bits
 
 A =ZeroTensor= reduction returns 0 and does not read the null pointer.
+A negative-bit view of a non-empty =ZeroTensor= is a vector of =-0=.
+PyTorch resolves that view to dense =+0= before a custom op runs.
+=repro_sum= of that view is therefore =+0=.
+=repro_sum= of a dense vector of =-0= is =-0=.
+=sum2= of either input stays =+0=.
 =log_sum_exp= of structural zeros matches dense zeros.
 Dots and elementwise ops materialize dense zeros.
 =0 * NaN= is NaN, and =erfcx(0)= is 1.
-Meta and fake tensors use the abstract kernels.
+CPU fake tensors and meta tensors use the abstract kernels.
+A fake CUDA float64 tensor raises =DeviceContractError=.
+That is the missing-library error, not a host copy.
+A fake CUDA float32 tensor raises =TypeError= before that lookup.
 Conjugate and negative-bit views are resolved before DLPack.

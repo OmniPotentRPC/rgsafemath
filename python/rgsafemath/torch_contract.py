@@ -280,8 +280,10 @@ def sparse_coefficients(tensor: torch.Tensor) -> torch.Tensor:
     """Stored sparse coefficients, including uncoalesced COO duplicates.
 
     ``coalesce`` adds duplicates with PyTorch's sum.
-    Float64 ``[1e16, 1, -1e16, 2]`` coalesces to ``0``.
-    The certified sum of those stored coefficients is ``3``.
+    ``[1e16, 1, -1e16]`` at one index coalesces to ``0``.
+    A ``2`` at another index stays, so those four values coalesce to ``2``.
+    All four at one index also coalesce to ``2``.
+    The certified sum of the stored coefficients is ``3``.
     ``values`` refuses an uncoalesced COO tensor, so the buffer is ``_values``.
     """
     if tensor.layout == torch.sparse_coo:

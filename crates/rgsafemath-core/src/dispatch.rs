@@ -193,9 +193,9 @@ impl BayesianDispatcher {
         }
     }
 
-    /// Lowest-cost eligible arm for this context.
-    pub fn select(
-        &mut self,
+    /// Lowest-cost eligible arm for this context without mutating counters.
+    pub(crate) fn select_read_only(
+        &self,
         phi: [f64; DIM],
         crt_eligible: bool,
         low_byte_eligible: bool,
@@ -245,6 +245,17 @@ impl BayesianDispatcher {
                 }
             }
         }
+        best_arm
+    }
+
+    /// Lowest-cost eligible arm for this context.
+    pub fn select(
+        &mut self,
+        phi: [f64; DIM],
+        crt_eligible: bool,
+        low_byte_eligible: bool,
+    ) -> ExactGemmArm {
+        let best_arm = self.select_read_only(phi, crt_eligible, low_byte_eligible);
         self.arms[best_arm.index()].selects = self.arms[best_arm.index()].selects.saturating_add(1);
         best_arm
     }
@@ -361,7 +372,7 @@ pub fn context_features(
     let dense = (m as f64) * (k as f64) * (n as f64);
     let active = active_products as f64;
     let bytes = 8.0 * ((m as f64) * (k as f64) + (k as f64) * (n as f64) + (m as f64) * (n as f64));
-    let l2 = active_topology().l2_bytes_nonzero() as f64;
+    let l2 = cached_l2_bytes_f64();
     [
         1.0,
         ln_f64(1.0 + dense),
@@ -370,6 +381,19 @@ pub fn context_features(
         ln_f64(1.0 + channels as f64),
         ln_f64(1.0 + bytes / l2),
     ]
+}
+
+#[inline]
+fn cached_l2_bytes_f64() -> f64 {
+    #[cfg(feature = "std")]
+    {
+        static L2_BYTES: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        *L2_BYTES.get_or_init(|| HardwareTopology::detect().l2_bytes_nonzero() as f64)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        HardwareTopology::compile_time_default().l2_bytes_nonzero() as f64
+    }
 }
 
 fn active_topology() -> HardwareTopology {
@@ -473,6 +497,14 @@ fn global_lock() -> &'static std::sync::RwLock<BayesianDispatcher> {
 }
 
 #[cfg(feature = "std")]
+static GLOBAL_SELECTS: [std::sync::atomic::AtomicU64; N_ARMS] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+#[cfg(feature = "std")]
 fn write_global<T>(body: impl FnOnce(&mut BayesianDispatcher) -> T) -> T {
     let lock = global_lock();
     let mut guard = lock.write().unwrap_or_else(|err| err.into_inner());
@@ -486,7 +518,11 @@ pub fn global_dispatcher_select(
     crt_eligible: bool,
     low_byte_eligible: bool,
 ) -> ExactGemmArm {
-    write_global(|dispatcher| dispatcher.select(phi, crt_eligible, low_byte_eligible))
+    let lock = global_lock();
+    let guard = lock.read().unwrap_or_else(|err| err.into_inner());
+    let arm = guard.select_read_only(phi, crt_eligible, low_byte_eligible);
+    GLOBAL_SELECTS[arm.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    arm
 }
 
 /// Record one timed execution on the global dispatcher.
@@ -500,13 +536,22 @@ pub fn global_dispatcher_observe(arm: ExactGemmArm, phi: [f64; DIM], elapsed_ns:
 pub fn global_dispatcher_stats() -> DispatcherStats {
     let lock = global_lock();
     let guard = lock.read().unwrap_or_else(|err| err.into_inner());
-    guard.stats()
+    let mut stats = guard.stats();
+    for (dst, atomic) in stats.selects.iter_mut().zip(&GLOBAL_SELECTS) {
+        *dst = dst.saturating_add(atomic.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    stats
 }
 
 /// Restore the cold-start prior and keep the current policy.
 #[cfg(feature = "std")]
 pub fn global_dispatcher_reset() {
-    write_global(BayesianDispatcher::reset);
+    write_global(|dispatcher| {
+        dispatcher.reset();
+        for atomic in &GLOBAL_SELECTS {
+            atomic.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
 }
 
 /// Replace the global policy without clearing the posterior.

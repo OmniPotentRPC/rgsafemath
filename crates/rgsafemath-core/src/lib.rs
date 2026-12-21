@@ -38,11 +38,11 @@ pub use centered_crt::{
     OutputLatticePacked, OutputLatticePlan, OutputLatticeScaling, OutputLatticeSplitKPartial,
     SplitKPartial, centered_crt_gemm_i64, centered_crt_recommended_mode,
     centered_crt_split_k_partial, exact_gemm_dispatch, exact_gemm_dispatch_colmajor,
-    merge_output_lattice_partials, merge_split_k_partials, output_lattice_crt_gemm,
-    output_lattice_exact_gemm, output_lattice_finalize_from_residues,
-    output_lattice_integer_from_residues, output_lattice_mod_add_inplace,
-    output_lattice_pack_residues, output_lattice_split_k_partial, plan_output_lattice,
-    plan_output_lattice_with, residue_gemm_mod_u8,
+    exact_gemm_dispatch_colmajor_into, exact_gemm_dispatch_into, merge_output_lattice_partials,
+    merge_split_k_partials, output_lattice_crt_gemm, output_lattice_exact_gemm,
+    output_lattice_finalize_from_residues, output_lattice_integer_from_residues,
+    output_lattice_mod_add_inplace, output_lattice_pack_residues, output_lattice_split_k_partial,
+    plan_output_lattice, plan_output_lattice_with, residue_gemm_mod_u8,
 };
 pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
 pub use dispatch::{

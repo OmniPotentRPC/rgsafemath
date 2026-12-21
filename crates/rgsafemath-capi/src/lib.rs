@@ -13,10 +13,10 @@ use rgsafemath_core::{
     TopologySource, atan_certified, bf16_to_f64, blue_norm2_rows, centered_crt_gemm_i64,
     cospi_certified, csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2,
     dot2_dekker, dot2_seq, erf_certified, erfc_certified, erfcx_certified, exact_fma_ro,
-    exact_gemm_dispatch, exact_gemm_dispatch_colmajor, exp_certified, expm1_certified, f16_to_f64,
-    f64_to_bf16, f64_to_f16, fast_two_sum, gemm_bf16_certified, gemm_dot2, gemm_dot2_colmajor,
-    gemm_exact_residual, gemm_exact_residual_colmajor, gemm_f16_certified, gemv_dot2,
-    gemv_dot2_colmajor, global_dispatcher_reset, global_dispatcher_set_policy,
+    exact_gemm_dispatch_colmajor_into, exact_gemm_dispatch_into, exp_certified, expm1_certified,
+    f16_to_f64, f64_to_bf16, f64_to_f16, fast_two_sum, gemm_bf16_certified, gemm_dot2,
+    gemm_dot2_colmajor, gemm_exact_residual, gemm_exact_residual_colmajor, gemm_f16_certified,
+    gemv_dot2, gemv_dot2_colmajor, global_dispatcher_reset, global_dispatcher_set_policy,
     goal_cert_gp_posterior, goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine,
     goal_cert_pcg_refine_colmajor, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
     half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified, ln_certified,
@@ -577,15 +577,12 @@ unsafe fn exact_gemm_impl(
         )
     };
     let res = if col_major {
-        exact_gemm_dispatch_colmajor(a_s, b_s, m, k, n, select)
+        exact_gemm_dispatch_colmajor_into(a_s, b_s, m, k, n, select, out_s)
     } else {
-        exact_gemm_dispatch(a_s, b_s, m, k, n, select)
+        exact_gemm_dispatch_into(a_s, b_s, m, k, n, select, out_s)
     };
     match res {
-        Ok(vals) => {
-            out_s.copy_from_slice(&vals);
-            RGSAFEMATH_OK
-        }
+        Ok(()) => RGSAFEMATH_OK,
         Err(rgsafemath_core::DenseResidualError::Shape) => RGSAFEMATH_ERR_SHAPE,
         Err(rgsafemath_core::DenseResidualError::NonFinite) => RGSAFEMATH_ERR_INVALID_ARG,
     }

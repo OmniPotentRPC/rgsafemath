@@ -19,7 +19,7 @@ use crate::dispatch::ExactGemmArm;
 #[cfg(feature = "std")]
 use crate::dispatch::context_features;
 use crate::exact::{
-    DenseResidualError, ExactResidualEngine, gemm_exact_residual, gemm_exact_residual_engine,
+    DenseResidualError, ExactResidualEngine, gemm_exact_residual,
     sparse_live_fraction_exceeds_cutoff,
 };
 use crate::siam::ldexp_f64;
@@ -2480,6 +2480,19 @@ fn prefers_sparse_low_byte(
     saved > 0 && active < saved.saturating_mul(k.max(1))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn exact_product_into(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    out: &mut [f64],
+    engine: ExactResidualEngine,
+) -> Result<(), DenseResidualError> {
+    crate::exact::gemm_exact_product_engine(a, b, m, k, n, out, engine)
+}
+
 fn exact_product(
     a: &[f64],
     b: &[f64],
@@ -2488,11 +2501,67 @@ fn exact_product(
     n: usize,
     engine: ExactResidualEngine,
 ) -> Result<Vec<f64>, DenseResidualError> {
-    let neg_a: Vec<f64> = a.iter().map(|x| -x).collect();
-    let zeros = vec![0.0f64; m.saturating_mul(n)];
-    let mut out = vec![0.0f64; m.saturating_mul(n)];
-    gemm_exact_residual_engine(&neg_a, b, &zeros, m, k, n, &mut out, engine)?;
+    let mn = m.checked_mul(n).ok_or(DenseResidualError::Shape)?;
+    let mut out = vec![0.0f64; mn];
+    exact_product_into(a, b, m, k, n, &mut out, engine)?;
     Ok(out)
+}
+
+/// Exact `A*B` written directly into `out`, with an explicit backend.
+#[allow(clippy::too_many_arguments)]
+pub fn exact_gemm_dispatch_into(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    backend: ExactGemmSelect,
+    out: &mut [f64],
+) -> Result<(), DenseResidualError> {
+    let mn = m.checked_mul(n).ok_or(DenseResidualError::Shape)?;
+    if out.len() != mn {
+        return Err(DenseResidualError::Shape);
+    }
+    match backend {
+        ExactGemmSelect::Auto => {
+            let plan = plan_output_lattice(a, b, m, k, n)?;
+            if plan.active_products == 0 {
+                out.fill(0.0);
+                return Ok(());
+            }
+            execute_planned_product_into(a, b, m, k, n, &plan, out)
+        }
+        ExactGemmSelect::BoundedLimb => {
+            exact_product_into(a, b, m, k, n, out, ExactResidualEngine::DeferredDense)
+        }
+        ExactGemmSelect::SparsePanel => {
+            exact_product_into(a, b, m, k, n, out, ExactResidualEngine::SparseOuter)
+        }
+        ExactGemmSelect::OutputLatticeCrt => {
+            let (vals, _, _) = output_lattice_crt_gemm(a, b, m, k, n, false)?;
+            out.copy_from_slice(&vals);
+            Ok(())
+        }
+        ExactGemmSelect::OutputLatticeLowByte => {
+            let (vals, _, _) = output_lattice_crt_gemm(a, b, m, k, n, true)?;
+            out.copy_from_slice(&vals);
+            Ok(())
+        }
+    }
+}
+
+/// Exact column-major `A*B` written directly into `out_cm`, with an explicit backend.
+#[allow(clippy::too_many_arguments)]
+pub fn exact_gemm_dispatch_colmajor_into(
+    a_cm: &[f64],
+    b_cm: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    backend: ExactGemmSelect,
+    out_cm: &mut [f64],
+) -> Result<(), DenseResidualError> {
+    exact_gemm_dispatch_into(b_cm, a_cm, n, k, m, backend, out_cm)
 }
 
 /// Exact `A*B` with an explicit backend. Every finite input rounds once, to nearest even.
@@ -2678,6 +2747,22 @@ fn execute_planned_product(
     n: usize,
     plan: &OutputLatticePlan,
 ) -> Result<Vec<f64>, DenseResidualError> {
+    let mn = m.checked_mul(n).ok_or(DenseResidualError::Shape)?;
+    let mut out = vec![0.0f64; mn];
+    execute_planned_product_into(a, b, m, k, n, plan, &mut out)?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_planned_product_into(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    plan: &OutputLatticePlan,
+    out: &mut [f64],
+) -> Result<(), DenseResidualError> {
     #[cfg(feature = "std")]
     {
         let channels =
@@ -2697,9 +2782,9 @@ fn execute_planned_product(
             };
         }
         let started = std::time::Instant::now();
-        let out = execute_exact_arm(a, b, m, k, n, arm)?;
+        execute_exact_arm_into(a, b, m, k, n, arm, out)?;
         crate::dispatch::global_dispatcher_observe(arm, phi, started.elapsed().as_nanos());
-        Ok(out)
+        Ok(())
     }
     #[cfg(not(feature = "std"))]
     {
@@ -2714,28 +2799,36 @@ fn execute_planned_product(
                 }
             }
         };
-        execute_exact_arm(a, b, m, k, n, arm)
+        execute_exact_arm_into(a, b, m, k, n, arm, out)
     }
 }
 
-fn execute_exact_arm(
+#[allow(clippy::too_many_arguments)]
+fn execute_exact_arm_into(
     a: &[f64],
     b: &[f64],
     m: usize,
     k: usize,
     n: usize,
     arm: ExactGemmArm,
-) -> Result<Vec<f64>, DenseResidualError> {
+    out: &mut [f64],
+) -> Result<(), DenseResidualError> {
     match arm {
         ExactGemmArm::BoundedLimb => {
-            exact_product(a, b, m, k, n, ExactResidualEngine::DeferredDense)
+            exact_product_into(a, b, m, k, n, out, ExactResidualEngine::DeferredDense)
         }
-        ExactGemmArm::SparsePanel => exact_product(a, b, m, k, n, ExactResidualEngine::SparseOuter),
+        ExactGemmArm::SparsePanel => {
+            exact_product_into(a, b, m, k, n, out, ExactResidualEngine::SparseOuter)
+        }
         ExactGemmArm::OutputLatticeCrt => {
-            output_lattice_crt_gemm(a, b, m, k, n, false).map(|(v, _, _)| v)
+            let (vals, _, _) = output_lattice_crt_gemm(a, b, m, k, n, false)?;
+            out.copy_from_slice(&vals);
+            Ok(())
         }
         ExactGemmArm::OutputLatticeLowByte => {
-            output_lattice_crt_gemm(a, b, m, k, n, true).map(|(v, _, _)| v)
+            let (vals, _, _) = output_lattice_crt_gemm(a, b, m, k, n, true)?;
+            out.copy_from_slice(&vals);
+            Ok(())
         }
     }
 }

@@ -893,6 +893,7 @@ unsafe fn exp_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
 
     let v_lo_bound = _mm256_set1_pd(-706.0);
     let v_hi_bound = _mm256_set1_pd(709.0);
+    let v_udf_bound = _mm256_set1_pd(EXP_UDF_THRESHOLD);
     let v_inv_ln2_32 = _mm256_set1_pd(INV_LN2_32);
     let v_ln2_hi = _mm256_set1_pd(LN2_32_HI);
     let v_ln2_lo = _mm256_set1_pd(LN2_32_LO);
@@ -915,16 +916,25 @@ unsafe fn exp_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
     let mut i = 0usize;
 
     while i + 4 <= n {
-        let vx = _mm256_loadu_pd(xp.add(i));
-        let ge_lo = _mm256_cmp_pd::<_CMP_GE_OQ>(vx, v_lo_bound);
-        let le_hi = _mm256_cmp_pd::<_CMP_LE_OQ>(vx, v_hi_bound);
-        if _mm256_movemask_pd(_mm256_and_pd(ge_lo, le_hi)) != 0xf {
+        let vx_raw = _mm256_loadu_pd(xp.add(i));
+        let ge_lo = _mm256_cmp_pd::<_CMP_GE_OQ>(vx_raw, v_lo_bound);
+        let le_hi = _mm256_cmp_pd::<_CMP_LE_OQ>(vx_raw, v_hi_bound);
+        let normal = _mm256_and_pd(ge_lo, le_hi);
+        let udf = _mm256_cmp_pd::<_CMP_LT_OQ>(vx_raw, v_udf_bound);
+        let udf_mask = _mm256_movemask_pd(udf);
+        if udf_mask == 0xf {
+            _mm256_storeu_pd(op.add(i), v_zero);
+            i += 4;
+            continue;
+        }
+        if _mm256_movemask_pd(_mm256_or_pd(normal, udf)) != 0xf {
             for k in 0..4 {
                 *op.add(i + k) = exp_certified(*xp.add(i + k));
             }
             i += 4;
             continue;
         }
+        let vx = _mm256_blendv_pd(vx_raw, v_zero, udf);
 
         // Round-to-nearest-even integer k (|k| <= 32732 fits in i32).
         let vk32 = _mm256_cvtpd_epi32(_mm256_mul_pd(vx, v_inv_ln2_32));
@@ -969,7 +979,8 @@ unsafe fn exp_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
         // Exact power-of-two normal scaling: 2^m via (m + 1023) << 52.
         let vm64 = _mm256_cvtepi32_epi64(vm32);
         let vscale = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(vm64, v_bias)));
-        _mm256_storeu_pd(op.add(i), _mm256_mul_pd(mant, vscale));
+        let res = _mm256_mul_pd(mant, vscale);
+        _mm256_storeu_pd(op.add(i), _mm256_blendv_pd(res, v_zero, udf));
         i += 4;
     }
 
@@ -987,6 +998,8 @@ unsafe fn exp_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
 
     let v_lo_bound = _mm512_set1_pd(-706.0);
     let v_hi_bound = _mm512_set1_pd(709.0);
+    let v_udf_bound = _mm512_set1_pd(EXP_UDF_THRESHOLD);
+    let v_zero = _mm512_setzero_pd();
     let v_inv_ln2_32 = _mm512_set1_pd(INV_LN2_32);
     let v_ln2_hi = _mm512_set1_pd(LN2_32_HI);
     let v_ln2_lo = _mm512_set1_pd(LN2_32_LO);
@@ -1008,16 +1021,24 @@ unsafe fn exp_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
     let mut i = 0usize;
 
     while i + 8 <= n {
-        let vx = _mm512_loadu_pd(xp.add(i));
-        let ge_lo = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(vx, v_lo_bound);
-        let le_hi = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(vx, v_hi_bound);
-        if (ge_lo & le_hi) != 0xff {
+        let vx_raw = _mm512_loadu_pd(xp.add(i));
+        let ge_lo = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(vx_raw, v_lo_bound);
+        let le_hi = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(vx_raw, v_hi_bound);
+        let normal = ge_lo & le_hi;
+        let udf = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(vx_raw, v_udf_bound);
+        if udf == 0xff {
+            _mm512_storeu_pd(op.add(i), v_zero);
+            i += 8;
+            continue;
+        }
+        if (normal | udf) != 0xff {
             for k in 0..8 {
                 *op.add(i + k) = exp_certified(*xp.add(i + k));
             }
             i += 8;
             continue;
         }
+        let vx = _mm512_mask_mov_pd(vx_raw, udf, v_zero);
 
         // Pure AVX-512F round-to-nearest integer k (|k| <= 32732 fits in i32).
         let vk32 = _mm512_cvtpd_epi32(_mm512_mul_pd(vx, v_inv_ln2_32));
@@ -1063,7 +1084,8 @@ unsafe fn exp_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
         // Exact power-of-two normal scaling: 2^m via (m + 1023) << 52.
         let vm64 = _mm512_cvtepi32_epi64(vm32);
         let vscale = _mm512_castsi512_pd(_mm512_slli_epi64::<52>(_mm512_add_epi64(vm64, v_bias)));
-        _mm512_storeu_pd(op.add(i), _mm512_mul_pd(mant, vscale));
+        let res = _mm512_mul_pd(mant, vscale);
+        _mm512_storeu_pd(op.add(i), _mm512_mask_mov_pd(res, udf, v_zero));
         i += 8;
     }
 

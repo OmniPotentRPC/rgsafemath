@@ -130,7 +130,15 @@ fn finish<const N: usize>(mut prod: [u64; N], base: i32, c: Dyadic) -> f64 {
 }
 
 #[inline]
-fn dot_residual<const N: usize>(a: &[Dyadic], b: &[Dyadic], base: i32, c: f64) -> f64 {
+fn finish_opt<const N: usize>(prod: [u64; N], base: i32, c: Option<f64>) -> f64 {
+    match c {
+        Some(val) => finish(prod, base, Dyadic::from_f64(val)),
+        None => round_signed(prod, base),
+    }
+}
+
+#[inline]
+fn dot_residual<const N: usize>(a: &[Dyadic], b: &[Dyadic], base: i32, c: Option<f64>) -> f64 {
     let mut prod = [0; N];
     for (&x, &y) in a.iter().zip(b) {
         if x.mant != 0 && y.mant != 0 {
@@ -139,11 +147,11 @@ fn dot_residual<const N: usize>(a: &[Dyadic], b: &[Dyadic], base: i32, c: f64) -
             add_shifted(&mut prod, term, shift);
         }
     }
-    finish(prod, base, Dyadic::from_f64(c))
+    finish_opt(prod, base, c)
 }
 
 #[inline]
-fn dot_residual_i128(a: &[Dyadic], b: &[Dyadic], base: i32, c: f64) -> f64 {
+fn dot_residual_i128(a: &[Dyadic], b: &[Dyadic], base: i32, c: Option<f64>) -> f64 {
     let mut prod = 0_i128;
     for (&x, &y) in a.iter().zip(b) {
         if x.mant != 0 && y.mant != 0 {
@@ -151,11 +159,7 @@ fn dot_residual_i128(a: &[Dyadic], b: &[Dyadic], base: i32, c: f64) -> f64 {
             prod -= (i128::from(x.mant) * i128::from(y.mant)) << shift;
         }
     }
-    finish(
-        [prod as u64, (prod >> 64) as u64],
-        base,
-        Dyadic::from_f64(c),
-    )
+    finish_opt([prod as u64, (prod >> 64) as u64], base, c)
 }
 
 // Find a product-only lattice and upper bound using matching contraction
@@ -239,7 +243,7 @@ fn normalize<const N: usize>(d: [i128; N]) -> [u64; N] {
 }
 
 #[inline]
-fn dot_deferred<const N: usize>(a: &[Dyadic], b: &[Dyadic], base: i32, c: f64) -> f64 {
+fn dot_deferred<const N: usize>(a: &[Dyadic], b: &[Dyadic], base: i32, c: Option<f64>) -> f64 {
     let mut d = [0; N];
     for (&x, &y) in a.iter().zip(b) {
         if x.mant != 0 && y.mant != 0 {
@@ -250,7 +254,7 @@ fn dot_deferred<const N: usize>(a: &[Dyadic], b: &[Dyadic], base: i32, c: f64) -
             );
         }
     }
-    finish(normalize(d), base, Dyadic::from_f64(c))
+    finish_opt(normalize(d), base, c)
 }
 
 struct PackedRow {
@@ -260,15 +264,28 @@ struct PackedRow {
     hi: i32,
 }
 
+#[derive(Default)]
+struct SparseRowScratch {
+    s2: Vec<[i128; 2]>,
+    s3: Vec<[i128; 3]>,
+    s4: Vec<[i128; 4]>,
+    s5: Vec<[i128; 5]>,
+    s6: Vec<[i128; 6]>,
+    sfull: Vec<[i128; FULL_LIMBS]>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn packed_row_kernel<const N: usize>(
     a: &[Dyadic],
     row: &[PackedRow],
     values: &[(usize, Dyadic)],
-    c: &[f64],
+    c: Option<&[f64]>,
     out: &mut [f64],
     base: i32,
+    sums: &mut Vec<[i128; N]>,
 ) {
-    let mut sums = vec![[0; N]; out.len()];
+    sums.clear();
+    sums.resize(out.len(), [0; N]);
     for (&x, r) in a.iter().zip(row) {
         if x.mant != 0 {
             for &(j, y) in &values[r.start..r.end] {
@@ -280,8 +297,14 @@ fn packed_row_kernel<const N: usize>(
             }
         }
     }
-    for ((dst, d), &x) in out.iter_mut().zip(sums).zip(c) {
-        *dst = finish(normalize(d), base, Dyadic::from_f64(x));
+    if let Some(cr) = c {
+        for ((dst, &d), &x) in out.iter_mut().zip(sums.iter()).zip(cr) {
+            *dst = finish(normalize(d), base, Dyadic::from_f64(x));
+        }
+    } else {
+        for (dst, &d) in out.iter_mut().zip(sums.iter()) {
+            *dst = round_signed(normalize(d), base);
+        }
     }
 }
 
@@ -298,7 +321,7 @@ pub(crate) fn sparse_live_fraction_exceeds_cutoff(active: u128, dense_work: u128
 fn sparse_residual(
     a: &[Dyadic],
     b: &[f64],
-    c: &[f64],
+    c: Option<&[f64]>,
     out: &mut [f64],
     k: usize,
     n: usize,
@@ -344,9 +367,9 @@ fn sparse_residual(
             hi,
         });
     }
-    let row = |i: usize, out: &mut [f64]| {
+    let row = |scratch: &mut SparseRowScratch, i: usize, out: &mut [f64]| {
         let ar = &a[i * k..(i + 1) * k];
-        let cr = &c[i * n..(i + 1) * n];
+        let cr = c.map(|cs| &cs[i * n..(i + 1) * n]);
         let mut lo = i32::MAX;
         let mut hi = i32::MIN;
         let mut active = 0_usize;
@@ -358,22 +381,34 @@ fn sparse_residual(
             }
         }
         if active == 0 {
-            for (dst, &x) in out.iter_mut().zip(cr) {
-                *dst = if x.to_bits() << 1 == 0 { 0.0 } else { x };
+            if let Some(cr) = cr {
+                for (dst, &x) in out.iter_mut().zip(cr) {
+                    *dst = if x.to_bits() << 1 == 0 { 0.0 } else { x };
+                }
+            } else {
+                out.fill(0.0);
             }
             return;
         }
         let log_count = (usize::BITS - (active - 1).leading_zeros()) as i32;
         match hi + log_count - lo {
-            ..=126 => packed_row_kernel::<2>(ar, &rows, &values, cr, out, lo),
-            127..=190 => packed_row_kernel::<3>(ar, &rows, &values, cr, out, lo),
-            191..=254 => packed_row_kernel::<4>(ar, &rows, &values, cr, out, lo),
-            255..=318 => packed_row_kernel::<5>(ar, &rows, &values, cr, out, lo),
-            319..=382 => packed_row_kernel::<6>(ar, &rows, &values, cr, out, lo),
-            _ => packed_row_kernel::<FULL_LIMBS>(ar, &rows, &values, cr, out, FULL_BASE),
+            ..=126 => packed_row_kernel::<2>(ar, &rows, &values, cr, out, lo, &mut scratch.s2),
+            127..=190 => packed_row_kernel::<3>(ar, &rows, &values, cr, out, lo, &mut scratch.s3),
+            191..=254 => packed_row_kernel::<4>(ar, &rows, &values, cr, out, lo, &mut scratch.s4),
+            255..=318 => packed_row_kernel::<5>(ar, &rows, &values, cr, out, lo, &mut scratch.s5),
+            319..=382 => packed_row_kernel::<6>(ar, &rows, &values, cr, out, lo, &mut scratch.s6),
+            _ => packed_row_kernel::<FULL_LIMBS>(
+                ar,
+                &rows,
+                &values,
+                cr,
+                out,
+                FULL_BASE,
+                &mut scratch.sfull,
+            ),
         }
     };
-    for_rows(out, n, row);
+    for_rows_with_scratch(out, n, SparseRowScratch::default, row);
     true
 }
 
@@ -393,31 +428,71 @@ fn for_rows(out: &mut [f64], n: usize, row: impl Fn(usize, &mut [f64]) + Sync) {
     }
 }
 
+fn for_rows_with_scratch<S>(
+    out: &mut [f64],
+    n: usize,
+    init: impl Fn() -> S + Sync + Send,
+    row: impl Fn(&mut S, usize, &mut [f64]) + Sync,
+) {
+    #[cfg(feature = "par")]
+    {
+        use rayon::prelude::*;
+        if out.len() / n > 1 && rayon::current_num_threads() > 1 {
+            out.par_chunks_mut(n)
+                .enumerate()
+                .for_each_init(init, |scratch, (i, r)| row(scratch, i, r));
+            return;
+        }
+    }
+    let mut scratch = init();
+    for (i, r) in out.chunks_exact_mut(n).enumerate() {
+        row(&mut scratch, i, r);
+    }
+}
+
+fn residual_rows_kernel(
+    a: &[Dyadic],
+    bt: &[Dyadic],
+    c: Option<&[f64]>,
+    out: &mut [f64],
+    k: usize,
+    n: usize,
+    base: i32,
+    kernel: impl Fn(&[Dyadic], &[Dyadic], i32, Option<f64>) -> f64 + Sync,
+) {
+    for_rows(out, n, |i, dest| {
+        let a_row = &a[i * k..(i + 1) * k];
+        if let Some(cs) = c {
+            let c_row = &cs[i * n..(i + 1) * n];
+            for ((value, b), &c_val) in dest.iter_mut().zip(bt.chunks_exact(k)).zip(c_row) {
+                *value = kernel(a_row, b, base, Some(c_val));
+            }
+        } else {
+            for (value, b) in dest.iter_mut().zip(bt.chunks_exact(k)) {
+                *value = kernel(a_row, b, base, None);
+            }
+        }
+    });
+}
+
 fn residual_rows(
     a: &[Dyadic],
     bt: &[Dyadic],
-    c: &[f64],
+    c: Option<&[f64]>,
     out: &mut [f64],
     shape: (usize, usize),
     plan: (i32, i32),
 ) {
     let (k, n) = shape;
     let (base, magnitude_bits) = plan;
-    let row = |i: usize, dest: &mut [f64]| {
-        let a = &a[i * k..(i + 1) * k];
-        for (j, (value, b)) in dest.iter_mut().zip(bt.chunks_exact(k)).enumerate() {
-            let c = c[i * n + j];
-            *value = match magnitude_bits {
-                ..=126 => dot_residual_i128(a, b, base, c),
-                127..=190 => dot_deferred::<3>(a, b, base, c),
-                191..=254 => dot_deferred::<4>(a, b, base, c),
-                255..=318 => dot_deferred::<5>(a, b, base, c),
-                319..=382 => dot_deferred::<6>(a, b, base, c),
-                _ => dot_residual::<FULL_LIMBS>(a, b, FULL_BASE, c),
-            };
-        }
-    };
-    for_rows(out, n, row);
+    match magnitude_bits {
+        ..=126 => residual_rows_kernel(a, bt, c, out, k, n, base, dot_residual_i128),
+        127..=190 => residual_rows_kernel(a, bt, c, out, k, n, base, dot_deferred::<3>),
+        191..=254 => residual_rows_kernel(a, bt, c, out, k, n, base, dot_deferred::<4>),
+        255..=318 => residual_rows_kernel(a, bt, c, out, k, n, base, dot_deferred::<5>),
+        319..=382 => residual_rows_kernel(a, bt, c, out, k, n, base, dot_deferred::<6>),
+        _ => residual_rows_kernel(a, bt, c, out, k, n, FULL_BASE, dot_residual::<FULL_LIMBS>),
+    }
 }
 
 /// Which exact residual engine `gemm_exact_residual_engine` must run.
@@ -473,41 +548,52 @@ pub fn gemm_exact_residual_colmajor(
     gemm_exact_residual(b_cm, a_cm, c_cm, n, k, m, out_cm)
 }
 
-/// Same contract as [`gemm_exact_residual`], with an explicit dense or sparse engine.
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_exact_residual_engine(
+fn gemm_exact_core(
     a: &[f64],
     b: &[f64],
-    c: &[f64],
+    c: Option<&[f64]>,
+    negate_a: bool,
     m: usize,
     k: usize,
     n: usize,
     out: &mut [f64],
     engine: ExactResidualEngine,
 ) -> Result<(), DenseResidualError> {
+    let mn = m.checked_mul(n).ok_or(DenseResidualError::Shape)?;
     if m.checked_mul(k) != Some(a.len())
         || k.checked_mul(n) != Some(b.len())
-        || m.checked_mul(n) != Some(c.len())
-        || out.len() != c.len()
+        || out.len() != mn
+        || c.is_some_and(|cs| cs.len() != mn)
     {
         return Err(DenseResidualError::Shape);
     }
-    if !a.iter().chain(b).chain(c).all(|x| x.is_finite()) {
+    if !a.iter().chain(b).all(|x| x.is_finite())
+        || c.is_some_and(|cs| !cs.iter().all(|x| x.is_finite()))
+    {
         return Err(DenseResidualError::NonFinite);
     }
     if out.is_empty() {
         return Ok(());
     }
     let copy_c = |out: &mut [f64]| {
-        for (dest, &x) in out.iter_mut().zip(c) {
-            *dest = if x.to_bits() << 1 == 0 { 0.0 } else { x };
+        if let Some(cs) = c {
+            for (dest, &x) in out.iter_mut().zip(cs) {
+                *dest = if x.to_bits() << 1 == 0 { 0.0 } else { x };
+            }
+        } else {
+            out.fill(0.0);
         }
     };
     if k == 0 {
         copy_c(out);
         return Ok(());
     }
-    let a: Vec<Dyadic> = a.iter().map(|&x| Dyadic::from_f64(x)).collect();
+    let a: Vec<Dyadic> = if negate_a {
+        a.iter().map(|&x| Dyadic::from_f64(-x)).collect()
+    } else {
+        a.iter().map(|&x| Dyadic::from_f64(x)).collect()
+    };
     // A wholly dense input is a cheap rejection, not a prepass over B twice.
     let mut support = vec![0_usize; k];
     for ar in a.chunks_exact(k) {
@@ -537,6 +623,36 @@ pub fn gemm_exact_residual_engine(
         copy_c(out);
     }
     Ok(())
+}
+
+/// Same contract as [`gemm_exact_residual`], with an explicit dense or sparse engine.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_exact_residual_engine(
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    out: &mut [f64],
+    engine: ExactResidualEngine,
+) -> Result<(), DenseResidualError> {
+    gemm_exact_core(a, b, Some(c), false, m, k, n, out, engine)
+}
+
+/// Compute `A * B` directly into `out` with single nearest-even rounding and no
+/// temporary negated-`A` or zero-`C` buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_exact_product_engine(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    out: &mut [f64],
+    engine: ExactResidualEngine,
+) -> Result<(), DenseResidualError> {
+    gemm_exact_core(a, b, None, true, m, k, n, out, engine)
 }
 
 #[cfg(test)]

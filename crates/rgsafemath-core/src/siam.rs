@@ -545,39 +545,38 @@ unsafe fn blue_norm2_pass_avx2_fma(x: &[f64]) -> (f64, Sum2) {
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
 unsafe fn blue_norm2_pass_neon(x: &[f64]) -> (f64, Sum2) {
     use core::arch::aarch64::{
         float64x2_t, vabsq_f64, vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmaxq_f64, vmulq_f64,
         vnegq_f64, vst1q_f64, vsubq_f64,
     };
 
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     unsafe fn sq_step(p: &mut float64x2_t, c: &mut float64x2_t, a: float64x2_t) {
-        unsafe {
-            let h = vmulq_f64(a, a);
-            let r = vfmaq_f64(vnegq_f64(h), a, a);
-            let t = vaddq_f64(*p, h);
-            let z = vsubq_f64(t, *p);
-            let q = vaddq_f64(vsubq_f64(*p, vsubq_f64(t, z)), vsubq_f64(h, z));
-            *c = vaddq_f64(*c, vaddq_f64(q, r));
-            *p = t;
-        }
+        let h = vmulq_f64(a, a);
+        let r = vfmaq_f64(vnegq_f64(h), a, a);
+        let t = vaddq_f64(*p, h);
+        let z = vsubq_f64(t, *p);
+        let q = vaddq_f64(vsubq_f64(*p, vsubq_f64(t, z)), vsubq_f64(h, z));
+        *c = vaddq_f64(*c, vaddq_f64(q, r));
+        *p = t;
     }
 
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     unsafe fn merge_vec(
         p0: &mut float64x2_t,
         c0: &mut float64x2_t,
         p1: float64x2_t,
         c1: float64x2_t,
     ) {
-        unsafe {
-            let t = vaddq_f64(*p0, p1);
-            let z = vsubq_f64(t, *p0);
-            let e = vaddq_f64(vsubq_f64(*p0, vsubq_f64(t, z)), vsubq_f64(p1, z));
-            *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
-            *p0 = t;
-        }
+        let t = vaddq_f64(*p0, p1);
+        let z = vsubq_f64(t, *p0);
+        let e = vaddq_f64(vsubq_f64(*p0, vsubq_f64(t, z)), vsubq_f64(p1, z));
+        *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
+        *p0 = t;
     }
 
     let n = x.len();
@@ -626,10 +625,12 @@ unsafe fn blue_norm2_pass_neon(x: &[f64]) -> (f64, Sum2) {
     }
 
     m[0] = vmaxq_f64(vmaxq_f64(m[0], m[2]), vmaxq_f64(m[1], m[3]));
+    let (p2, c2, p3, c3) = (p[2], c[2], p[3], c[3]);
     unsafe {
-        merge_vec(&mut p[0], &mut c[0], p[2], c[2]);
-        merge_vec(&mut p[1], &mut c[1], p[3], c[3]);
-        merge_vec(&mut p[0], &mut c[0], p[1], c[1]);
+        merge_vec(&mut p[0], &mut c[0], p2, c2);
+        merge_vec(&mut p[1], &mut c[1], p3, c3);
+        let (p1, c1) = (p[1], c[1]);
+        merge_vec(&mut p[0], &mut c[0], p1, c1);
     }
     let mut ma = [0.0_f64; 2];
     let mut pa = [0.0_f64; 2];
@@ -1330,6 +1331,7 @@ unsafe fn chord_pass_safe_avx2_fma(
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
 unsafe fn chord_pass_safe_neon(
     x: &[f64],
     y: &[f64],
@@ -1341,33 +1343,31 @@ unsafe fn chord_pass_safe_neon(
         vnegq_f64, vst1q_f64, vsubq_f64,
     };
 
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     unsafe fn sq_step(p: &mut float64x2_t, c: &mut float64x2_t, a: float64x2_t) {
-        unsafe {
-            let h = vmulq_f64(a, a);
-            let r = vfmaq_f64(vnegq_f64(h), a, a);
-            let t = vaddq_f64(*p, h);
-            let z = vsubq_f64(t, *p);
-            let q = vaddq_f64(vsubq_f64(*p, vsubq_f64(t, z)), vsubq_f64(h, z));
-            *c = vaddq_f64(*c, vaddq_f64(q, r));
-            *p = t;
-        }
+        let h = vmulq_f64(a, a);
+        let r = vfmaq_f64(vnegq_f64(h), a, a);
+        let t = vaddq_f64(*p, h);
+        let z = vsubq_f64(t, *p);
+        let q = vaddq_f64(vsubq_f64(*p, vsubq_f64(t, z)), vsubq_f64(h, z));
+        *c = vaddq_f64(*c, vaddq_f64(q, r));
+        *p = t;
     }
 
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     unsafe fn merge_vec(
         p0: &mut float64x2_t,
         c0: &mut float64x2_t,
         p1: float64x2_t,
         c1: float64x2_t,
     ) {
-        unsafe {
-            let t = vaddq_f64(*p0, p1);
-            let z = vsubq_f64(t, *p0);
-            let e = vaddq_f64(vsubq_f64(*p0, vsubq_f64(t, z)), vsubq_f64(p1, z));
-            *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
-            *p0 = t;
-        }
+        let t = vaddq_f64(*p0, p1);
+        let z = vsubq_f64(t, *p0);
+        let e = vaddq_f64(vsubq_f64(*p0, vsubq_f64(t, z)), vsubq_f64(p1, z));
+        *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
+        *p0 = t;
     }
 
     let n = x.len();
@@ -1454,9 +1454,10 @@ unsafe fn chord_pass_safe_neon(
 
     md[0] = vmaxq_f64(md[0], md[1]);
     ms[0] = vmaxq_f64(ms[0], ms[1]);
+    let (pd1, cd1, ps1, cs1) = (pd[1], cd[1], ps[1], cs[1]);
     unsafe {
-        merge_vec(&mut pd[0], &mut cd[0], pd[1], cd[1]);
-        merge_vec(&mut ps[0], &mut cs[0], ps[1], cs[1]);
+        merge_vec(&mut pd[0], &mut cd[0], pd1, cd1);
+        merge_vec(&mut ps[0], &mut cs[0], ps1, cs1);
     }
     let mut mda = [0.0_f64; 2];
     let mut msa = [0.0_f64; 2];

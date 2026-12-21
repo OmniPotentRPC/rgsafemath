@@ -794,6 +794,7 @@ pub fn sum2(values: &[f64]) -> f64 {
     {
         return unsafe { sum2_neon(values) };
     }
+    #[allow(unreachable_code)]
     sum2_canonical_scalar(values)
 }
 
@@ -829,6 +830,7 @@ pub fn dot2(x: &[f64], y: &[f64]) -> f64 {
     {
         return unsafe { dot2_neon(x, y) };
     }
+    #[allow(unreachable_code)]
     dot2_canonical_scalar(x, y)
 }
 
@@ -1379,36 +1381,35 @@ unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
 unsafe fn sum2_neon(values: &[f64]) -> f64 {
     use core::arch::aarch64::{
         float64x2_t, vaddq_f64, vdupq_n_f64, vld1q_f64, vst1q_f64, vsubq_f64,
     };
 
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     unsafe fn two_sum_step(s: &mut float64x2_t, c: &mut float64x2_t, x: float64x2_t) {
-        unsafe {
-            let t = vaddq_f64(*s, x);
-            let z = vsubq_f64(t, *s);
-            let e = vaddq_f64(vsubq_f64(*s, vsubq_f64(t, z)), vsubq_f64(x, z));
-            *c = vaddq_f64(*c, e);
-            *s = t;
-        }
+        let t = vaddq_f64(*s, x);
+        let z = vsubq_f64(t, *s);
+        let e = vaddq_f64(vsubq_f64(*s, vsubq_f64(t, z)), vsubq_f64(x, z));
+        *c = vaddq_f64(*c, e);
+        *s = t;
     }
 
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     unsafe fn merge_vec(
         s0: &mut float64x2_t,
         c0: &mut float64x2_t,
         s1: float64x2_t,
         c1: float64x2_t,
     ) {
-        unsafe {
-            let t = vaddq_f64(*s0, s1);
-            let z = vsubq_f64(t, *s0);
-            let e = vaddq_f64(vsubq_f64(*s0, vsubq_f64(t, z)), vsubq_f64(s1, z));
-            *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
-            *s0 = t;
-        }
+        let t = vaddq_f64(*s0, s1);
+        let z = vsubq_f64(t, *s0);
+        let e = vaddq_f64(vsubq_f64(*s0, vsubq_f64(t, z)), vsubq_f64(s1, z));
+        *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
+        *s0 = t;
     }
 
     let n = values.len();
@@ -1449,10 +1450,12 @@ unsafe fn sum2_neon(values: &[f64]) -> f64 {
         i = 8;
     }
 
+    let (s2, c2, s3, c3) = (s[2], c[2], s[3], c[3]);
     unsafe {
-        merge_vec(&mut s[0], &mut c[0], s[2], c[2]);
-        merge_vec(&mut s[1], &mut c[1], s[3], c[3]);
-        merge_vec(&mut s[0], &mut c[0], s[1], c[1]);
+        merge_vec(&mut s[0], &mut c[0], s2, c2);
+        merge_vec(&mut s[1], &mut c[1], s3, c3);
+        let (s1, c1) = (s[1], c[1]);
+        merge_vec(&mut s[0], &mut c[0], s1, c1);
     }
     let mut sa = [0.0_f64; 2];
     let mut ca = [0.0_f64; 2];
@@ -1470,39 +1473,38 @@ unsafe fn sum2_neon(values: &[f64]) -> f64 {
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
 unsafe fn dot2_neon(x: &[f64], y: &[f64]) -> f64 {
     use core::arch::aarch64::{
         float64x2_t, vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vnegq_f64, vst1q_f64,
         vsubq_f64,
     };
 
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     unsafe fn dot2_step(p: &mut float64x2_t, c: &mut float64x2_t, a: float64x2_t, b: float64x2_t) {
-        unsafe {
-            let h = vmulq_f64(a, b);
-            let r = vfmaq_f64(vnegq_f64(h), a, b);
-            let t = vaddq_f64(*p, h);
-            let z = vsubq_f64(t, *p);
-            let q = vaddq_f64(vsubq_f64(*p, vsubq_f64(t, z)), vsubq_f64(h, z));
-            *c = vaddq_f64(*c, vaddq_f64(q, r));
-            *p = t;
-        }
+        let h = vmulq_f64(a, b);
+        let r = vfmaq_f64(vnegq_f64(h), a, b);
+        let t = vaddq_f64(*p, h);
+        let z = vsubq_f64(t, *p);
+        let q = vaddq_f64(vsubq_f64(*p, vsubq_f64(t, z)), vsubq_f64(h, z));
+        *c = vaddq_f64(*c, vaddq_f64(q, r));
+        *p = t;
     }
 
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     unsafe fn merge_vec(
         p0: &mut float64x2_t,
         c0: &mut float64x2_t,
         p1: float64x2_t,
         c1: float64x2_t,
     ) {
-        unsafe {
-            let t = vaddq_f64(*p0, p1);
-            let z = vsubq_f64(t, *p0);
-            let e = vaddq_f64(vsubq_f64(*p0, vsubq_f64(t, z)), vsubq_f64(p1, z));
-            *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
-            *p0 = t;
-        }
+        let t = vaddq_f64(*p0, p1);
+        let z = vsubq_f64(t, *p0);
+        let e = vaddq_f64(vsubq_f64(*p0, vsubq_f64(t, z)), vsubq_f64(p1, z));
+        *c0 = vaddq_f64(*c0, vaddq_f64(e, c1));
+        *p0 = t;
     }
 
     let n = x.len();
@@ -1548,10 +1550,12 @@ unsafe fn dot2_neon(x: &[f64], y: &[f64]) -> f64 {
         i = 8;
     }
 
+    let (p2, c2, p3, c3) = (p[2], c[2], p[3], c[3]);
     unsafe {
-        merge_vec(&mut p[0], &mut c[0], p[2], c[2]);
-        merge_vec(&mut p[1], &mut c[1], p[3], c[3]);
-        merge_vec(&mut p[0], &mut c[0], p[1], c[1]);
+        merge_vec(&mut p[0], &mut c[0], p2, c2);
+        merge_vec(&mut p[1], &mut c[1], p3, c3);
+        let (p1, c1) = (p[1], c[1]);
+        merge_vec(&mut p[0], &mut c[0], p1, c1);
     }
     let mut pa = [0.0_f64; 2];
     let mut ca = [0.0_f64; 2];

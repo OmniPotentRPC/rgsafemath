@@ -1,6 +1,6 @@
 # rgsafemath -- complete machine-readable reference
 
-`rgsafemath` v0.10.0 (MIT, OmniPotentRPC/rgsafemath, https://rgsafemath.rgoswami.me) is a zero-dependency `no_std + alloc` core with a C11 ABI, C++20 wrappers, a Fortran 2008 module, and a Python package. It provides IEEE-754 binary64, f16, and bf16 compensated arithmetic, multi-vendor Q16.112 Ozaki Scheme II CRT matrix products and blocked Cholesky (CUDA, HIP, Intel AMX, AMD Zen 5 VNNI), Kahan Mindless.pdf and SIAM SISC/SIMAX safety primitives, Sollya-certified elementary kernels, AAA/Mobius rational-minimax special functions, directed-rounding interval enclosures, and an exact dyadic-rational oracle.
+`rgsafemath` v0.10.1 (MIT, OmniPotentRPC/rgsafemath, https://rgsafemath.rgoswami.me) is a zero-dependency `no_std + alloc` core with a C11 ABI, C++20 wrappers, a Fortran 2008 module, and a Python package. It provides IEEE-754 binary64, f16, and bf16 compensated arithmetic, multi-vendor Q16.112 Ozaki Scheme II CRT matrix products and blocked Cholesky (CUDA, HIP, Intel AMX, AMD Zen 5 VNNI), Kahan Mindless.pdf and SIAM SISC/SIMAX safety primitives, Sollya-certified elementary kernels, AAA/Mobius rational-minimax special functions, directed-rounding interval enclosures, and an exact dyadic-rational oracle.
 
 Cargo dependency: `rgsafemath-core = "0.10"`. For `no_std + alloc`, set `default-features = false`.
 

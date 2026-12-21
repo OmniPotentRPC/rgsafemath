@@ -4,6 +4,12 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-20
+
+### Fixed
+- **AArch64 NEON compilation (`eft.rs`, `siam.rs`):**
+  - Copy sibling NEON vector lanes before mutable borrows in `sum2_neon`, `dot2_neon`, `blue_norm2_pass_neon`, and `chord_pass_safe_neon`, and mark the NEON helpers with `#[target_feature(enable = "neon")]` so `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` build cleanly without errors or warnings under Rust 2024.
+
 ## [0.10.0] - 2026-12-20
 
 ### Added

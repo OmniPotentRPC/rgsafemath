@@ -18,6 +18,11 @@
 #include <math.h>
 #include <stddef.h>
 
+/* Entry of a registration table. Enzyme reads these tables as arrays of void *, and
+ * ISO C has no conversion from a function pointer to void *, so the cast is marked as
+ * an extension. This keeps the header usable with -Wpedantic -Werror. */
+#define RGSAFEMATH_ENZYME_FN(function) __extension__(void *)(function)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -109,14 +114,14 @@ static rgsafemath_enzyme_rev_1f64_t rgsafemath_enzyme_rev_erfcx(double x, double
 }
 
 static void *__enzyme_register_derivative_rgsafemath_erfcx[] __attribute__((used)) = {
-    (void *)rgsafemath_erfcx_certified,
-    (void *)rgsafemath_enzyme_fwd_erfcx,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_erfcx_certified),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_fwd_erfcx),
 };
 
 static void *__enzyme_register_gradient_rgsafemath_erfcx[] __attribute__((used)) = {
-    (void *)rgsafemath_erfcx_certified,
-    (void *)rgsafemath_enzyme_aug_erfcx,
-    (void *)rgsafemath_enzyme_rev_erfcx,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_erfcx_certified),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_aug_erfcx),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_erfcx),
 };
 
 /* --- 2. rgsafemath_lambert_w0_certified --- */
@@ -138,14 +143,14 @@ static rgsafemath_enzyme_rev_1f64_t rgsafemath_enzyme_rev_w0(double z, double do
 }
 
 static void *__enzyme_register_derivative_rgsafemath_w0[] __attribute__((used)) = {
-    (void *)rgsafemath_lambert_w0_certified,
-    (void *)rgsafemath_enzyme_fwd_w0,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_lambert_w0_certified),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_fwd_w0),
 };
 
 static void *__enzyme_register_gradient_rgsafemath_w0[] __attribute__((used)) = {
-    (void *)rgsafemath_lambert_w0_certified,
-    (void *)rgsafemath_enzyme_aug_w0,
-    (void *)rgsafemath_enzyme_rev_w0,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_lambert_w0_certified),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_aug_w0),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_w0),
 };
 
 /* --- 3. rgsafemath_phi1_certified --- */
@@ -167,14 +172,14 @@ static rgsafemath_enzyme_rev_1f64_t rgsafemath_enzyme_rev_phi1(double x, double 
 }
 
 static void *__enzyme_register_derivative_rgsafemath_phi1[] __attribute__((used)) = {
-    (void *)rgsafemath_phi1_certified,
-    (void *)rgsafemath_enzyme_fwd_phi1,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_phi1_certified),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_fwd_phi1),
 };
 
 static void *__enzyme_register_gradient_rgsafemath_phi1[] __attribute__((used)) = {
-    (void *)rgsafemath_phi1_certified,
-    (void *)rgsafemath_enzyme_aug_phi1,
-    (void *)rgsafemath_enzyme_rev_phi1,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_phi1_certified),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_aug_phi1),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_phi1),
 };
 
 /* --- 4. rgsafemath_repro_sum & rgsafemath_sum2 (pointer-buffer VJP/JVP) --- */
@@ -201,14 +206,14 @@ static void rgsafemath_enzyme_rev_repro_sum(
 }
 
 static void *__enzyme_register_derivative_rgsafemath_repro_sum[] __attribute__((used)) = {
-    (void *)rgsafemath_repro_sum,
-    (void *)rgsafemath_enzyme_fwd_repro_sum,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_repro_sum),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_fwd_repro_sum),
 };
 
 static void *__enzyme_register_gradient_rgsafemath_repro_sum[] __attribute__((used)) = {
-    (void *)rgsafemath_repro_sum,
-    (void *)rgsafemath_enzyme_aug_repro_sum,
-    (void *)rgsafemath_enzyme_rev_repro_sum,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_repro_sum),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_aug_repro_sum),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_repro_sum),
 };
 
 static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_sum2(
@@ -234,14 +239,14 @@ static void rgsafemath_enzyme_rev_sum2(
 }
 
 static void *__enzyme_register_derivative_rgsafemath_sum2[] __attribute__((used)) = {
-    (void *)rgsafemath_sum2,
-    (void *)rgsafemath_enzyme_fwd_sum2,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_sum2),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_fwd_sum2),
 };
 
 static void *__enzyme_register_gradient_rgsafemath_sum2[] __attribute__((used)) = {
-    (void *)rgsafemath_sum2,
-    (void *)rgsafemath_enzyme_aug_sum2,
-    (void *)rgsafemath_enzyme_rev_sum2,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_sum2),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_aug_sum2),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_sum2),
 };
 
 /* --- 5. rgsafemath_log_sum_exp_certified (overflow-free softmax VJP) --- */
@@ -260,9 +265,9 @@ static void rgsafemath_enzyme_rev_lse(
 }
 
 static void *__enzyme_register_gradient_rgsafemath_lse[] __attribute__((used)) = {
-    (void *)rgsafemath_log_sum_exp_certified,
-    (void *)rgsafemath_enzyme_aug_lse,
-    (void *)rgsafemath_enzyme_rev_lse,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_log_sum_exp_certified),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_aug_lse),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_lse),
 };
 
 /* --- 6. rgsafemath_dot2 (compensated inner product VJP) --- */
@@ -282,9 +287,9 @@ static void rgsafemath_enzyme_rev_dot2(
 }
 
 static void *__enzyme_register_gradient_rgsafemath_dot2[] __attribute__((used)) = {
-    (void *)rgsafemath_dot2,
-    (void *)rgsafemath_enzyme_aug_dot2,
-    (void *)rgsafemath_enzyme_rev_dot2,
+    RGSAFEMATH_ENZYME_FN(rgsafemath_dot2),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_aug_dot2),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_dot2),
 };
 
 #ifdef __cplusplus

@@ -257,6 +257,11 @@ double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
 /* Batched SIMD slice entry points (v0.4.0, AVX-512F / AVX2+FMA runtime dispatch) */
 int32_t rgsafemath_exp_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_erfcx_slice(const double *xs, double *out, size_t n);
+/* d/dx erfcx(x) at xs, given ys[i] = erfcx(xs[i]). Below x = 10 it is 2*x*y - 2/sqrt(pi),
+ * where the rounding error of y grows to about 2e-14 of the result. From x = 10 on it is
+ * an asymptotic series that does not read y. */
+int32_t rgsafemath_erfcx_deriv_slice(
+    const double *xs, const double *ys, double *out, size_t n);
 int32_t rgsafemath_phi1_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_phi2_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_sinpi_slice(const double *xs, double *out, size_t n);

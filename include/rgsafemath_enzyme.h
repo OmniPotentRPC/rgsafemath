@@ -24,28 +24,12 @@
 extern "C" {
 #endif
 
-/* 106-bit split of 2 / sqrt(pi) = 1.12837916709551257389615890312154517... */
-#define RGSAFEMATH_TWO_OVER_SQRT_PI_HI 1.1283791670955125585606992899556644260883331298828125
-#define RGSAFEMATH_TWO_OVER_SQRT_PI_LO 1.5335459613165880745464615153517486366579837705288e-17
-#define RGSAFEMATH_INV_SQRT_PI         0.564189583547756286948079451560772585844
-
-/*
- * Cancellation-free analytic derivative: d/dx erfcx(x) = 2*x*erfcx(x) - 2/sqrt(pi).
- *   - For x > 1e4: asymptotic series -1/(sqrt(pi)*x^2) * (1 - 3/(2x^2) + 15/(4x^4) - 105/(8x^6)),
- *     accurate to full binary64 (< 0.52 ULP) all the way to x = 1e150.
- *   - For x <= 1e4: 106-bit EFT evaluation of 2*x*erfcx(x) - (2/sqrt(pi))_{hi+lo},
- *     eliminating catastrophic cancellation up to x = 1e4.
- */
+/* Derivative of erfcx at x. rgsafemath.h describes its error. */
 static inline double rgsafemath_erfcx_deriv(double x) {
-    if (x > 1.0e4) {
-        double inv_x2 = 1.0 / (x * x);
-        double poly = 1.0 + inv_x2 * (-1.5 + inv_x2 * (3.75 - 13.125 * inv_x2));
-        return -(RGSAFEMATH_INV_SQRT_PI * inv_x2) * poly;
-    }
     double y = rgsafemath_erfcx_certified(x);
-    rgsafemath_eft_pair_t p = rgsafemath_two_prod_fma(2.0 * x, y);
-    rgsafemath_eft_pair_t s = rgsafemath_two_sum(p.hi, -RGSAFEMATH_TWO_OVER_SQRT_PI_HI);
-    return s.hi + (s.lo + p.lo - RGSAFEMATH_TWO_OVER_SQRT_PI_LO);
+    double d = 0.0;
+    (void)rgsafemath_erfcx_deriv_slice(&x, &y, &d, 1);
+    return d;
 }
 
 /*

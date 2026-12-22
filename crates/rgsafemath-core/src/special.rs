@@ -6,6 +6,7 @@
 //! - [`erfcx_certified`]: one pole-free Mobius `(11, 11)` rational on
 //!   `t = (x - 3) / (x + 3)` for all `x >= 0` (`exact_rel <= 1.09e-18`,
 //!   `min Q(t) = 0.9014`)
+//! - [`erfcx_deriv`]: its derivative, for automatic-differentiation rules
 //! - [`erfc_certified`] and [`erf_certified`]: exact split of `x^2` with `exp` and
 //!   `erfcx` in double-double, which avoids the ~200-ULP rounding cliff of
 //!   `exp(-x^2)`, and a series on `|x| <= 0.5`
@@ -259,6 +260,72 @@ fma_dispatch! {
     /// evaluates `2 * exp(x^2) - erfcx(-x)` with an exact split of `x^2`. The largest
     /// error found is `0.510 ULP`.
     pub fn erfcx_certified(x: f64) -> f64 => erfcx_inline;
+}
+
+/// `c_k = (2k + 1)!! / 2^k` for `k = 1..=16`. Only the last two products round.
+///
+/// With `t = 1/x^2`, `erfcx'(x) ~ -(1 - c_1 t + c_2 t^2 - ...) t / sqrt(pi)`.
+const ERFCX_DERIV_SERIES: [f64; 16] = {
+    let mut c = [1.5; 16];
+    let mut k = 1;
+    while k < c.len() {
+        c[k] = c[k - 1] * (k as f64 + 1.5);
+        k += 1;
+    }
+    c
+};
+
+/// Body of [`erfcx_deriv`].
+#[inline(always)]
+fn erfcx_deriv_inline(x: f64, y: f64) -> f64 {
+    if x >= 10.0 {
+        // The exact value is below half of the smallest binary64 number.
+        if x > 1.0e162 {
+            return -0.0;
+        }
+        let r = 1.0 / x;
+        // b + b_lo = 1 / (sqrt(pi) x^2)
+        let a = INV_SQRT_PI_HI * r;
+        let a_lo = (fma_f64(-a, x, INV_SQRT_PI_HI) + INV_SQRT_PI_LO) * r;
+        let b = a * r;
+        let b_lo = (fma_f64(-b, x, a) + a_lo) * r;
+        // t + t_lo = 1 / x^2
+        let t = r * r;
+        let t_lo = fma_f64(r, r, -t) + 2.0 * t * fma_f64(-r, x, 1.0);
+
+        let mut tail = ERFCX_DERIV_SERIES[15];
+        for &c in ERFCX_DERIV_SERIES[1..15].iter().rev() {
+            tail = fma_f64(-t, tail, c);
+        }
+        let (q, q_lo) = fma_with_error(-t, tail, ERFCX_DERIV_SERIES[0]);
+        // The sum of the series is 1 - w - w_lo.
+        let w = t * q;
+        let w_lo = fma_f64(t, q, -w) + (t_lo * q + t * q_lo);
+        return -(b + fma_f64(b, -w, b_lo - (b * w_lo + b_lo * w)));
+    }
+    let two_y = 2.0 * y;
+    let p = x * two_y;
+    if !p.is_finite() {
+        return p;
+    }
+    let p_lo = fma_f64(x, two_y, -p);
+    let (s, s_lo) = two_sum(p, -2.0 * INV_SQRT_PI_HI);
+    s + (s_lo + p_lo - 2.0 * INV_SQRT_PI_LO)
+}
+
+fma_dispatch! {
+    /// Derivative of `erfcx` at `x`, given `y = erfcx(x)`.
+    ///
+    /// Below `x = 10` this is `2 x y - 2/sqrt(pi)` in double-double. For `x > 0` the two
+    /// terms cancel, which multiplies the rounding error of `y` by about `2 x^2`, so the
+    /// relative error grows to about `2e-14` at `x = 10`. From there on the value comes
+    /// from 17 terms of the asymptotic series, and `y` is not used. The largest error
+    /// found is then `0.510 ULP` up to `x = 1e152`. Above that the correction term
+    /// underflows and the error stays below 1 ULP.
+    ///
+    /// The automatic-differentiation rules for Enzyme, JAX and PyTorch call this
+    /// function, and the CUDA kernel repeats its steps.
+    pub fn erfcx_deriv(x: f64, y: f64) -> f64 => erfcx_deriv_inline;
 }
 
 /// Double-double Horner step `c + w y` for `|c| > |w y|`. The low part collects the
@@ -1240,6 +1307,20 @@ pub fn erfcx_certified_slice(xs: &[f64], out: &mut [f64]) {
     map_slice::<Erfcx, 1>(xs, [out]);
 }
 
+/// `out[i] = erfcx_deriv(xs[i], ys[i])`, with the same bits.
+///
+/// # Panics
+/// If the slices differ in length.
+pub fn erfcx_deriv_slice(xs: &[f64], ys: &[f64], out: &mut [f64]) {
+    assert!(
+        xs.len() == out.len() && ys.len() == out.len(),
+        "slice lengths differ"
+    );
+    for ((o, &x), &y) in out.iter_mut().zip(xs).zip(ys) {
+        *o = erfcx_deriv(x, y);
+    }
+}
+
 /// `out[i] = phi1_certified(xs[i])`, with the same bits.
 ///
 /// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A vector with an element
@@ -1329,6 +1410,71 @@ mod tests {
         // Large asymptotic: erfcx(1e20) = 1/(sqrt(pi)*1e20)
         let big = erfcx_certified(1.0e20);
         assert!((big - INV_SQRT_PI_HI * 1.0e-20).abs() <= 1.0e-35);
+    }
+
+    #[test]
+    fn erfcx_deriv_matches_known_values() {
+        // Values to 17 digits. Below 10 the tolerance follows the cancellation, 2 x^2 + 1
+        // rounding errors of erfcx(x).
+        let below = [
+            (-2.0, -436.891_996_727_007_4),
+            (0.0, -core::f64::consts::FRAC_2_SQRT_PI),
+            (1.0, -0.273_212_014_783_898_56),
+            (3.0, -0.054_372_260_007_172_87),
+            (9.75, -0.005_843_661_481_610_977),
+        ];
+        for (x, want) in below {
+            let got = erfcx_deriv(x, erfcx_certified(x));
+            let tol = (2.0 * x * x + 1.0) * 1.2e-16 * f64::abs(want);
+            assert!((got - want).abs() <= tol, "x = {x}: {got} vs {want}");
+        }
+        let above = [
+            (10.0, -0.005_559_312_219_060_857),
+            (12.5, -0.003_576_692_069_814_553),
+            (1.0e3, -5.641_887_372_654_967e-7),
+            (9999.0, -5.643_024_299_261_808e-9),
+            (1.0e6, -5.641_895_835_469_1e-13),
+        ];
+        for (x, want) in above {
+            let got = erfcx_deriv(x, f64::NAN);
+            assert!(
+                got.to_bits().abs_diff(f64::to_bits(want)) <= 1,
+                "x = {x}: {got} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn erfcx_deriv_at_the_ends_of_the_range() {
+        // erfcx overflows below -26.6, and its derivative with it.
+        assert_eq!(erfcx_deriv(-30.0, f64::INFINITY), f64::NEG_INFINITY);
+        assert_eq!(
+            erfcx_deriv(f64::NEG_INFINITY, f64::INFINITY),
+            f64::NEG_INFINITY
+        );
+        assert!(erfcx_deriv(f64::NAN, 1.0).is_nan());
+        // 2 x overflows here, 2 y does not.
+        assert_eq!(erfcx_deriv(-1.0e308, 0.0), -2.0 * INV_SQRT_PI_HI);
+
+        // The last results are subnormal, then the value rounds to zero.
+        let exact = INV_SQRT_PI_HI * 1.0e-160 * 1.0e-160;
+        assert_eq!(erfcx_deriv(1.0e160, 0.0), -exact);
+        assert!(erfcx_deriv(4.7e161, 0.0) < 0.0);
+        for x in [4.8e161, 1.0e162, 1.0e163, f64::MAX, f64::INFINITY] {
+            assert_eq!(erfcx_deriv(x, 0.0).to_bits(), (-0.0_f64).to_bits());
+        }
+    }
+
+    #[test]
+    fn erfcx_deriv_slice_returns_the_scalar_bits() {
+        let xs: alloc::vec::Vec<f64> = (0..70).map(|i| f64::from(i) * 0.37 - 9.0).collect();
+        let mut ys = alloc::vec![0.0; xs.len()];
+        erfcx_certified_slice(&xs, &mut ys);
+        let mut out = alloc::vec![0.0; xs.len()];
+        erfcx_deriv_slice(&xs, &ys, &mut out);
+        for ((&x, &y), &d) in xs.iter().zip(&ys).zip(&out) {
+            assert_eq!(d.to_bits(), erfcx_deriv(x, y).to_bits(), "x = {x}");
+        }
     }
 
     #[test]

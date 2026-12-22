@@ -136,6 +136,15 @@ program test_rgsafemath
     end if
   end do
 
+  call erfcx_certified_slice(v_in, v_out1)
+  call erfcx_deriv_slice(v_in, v_out1, v_out2)
+  do idx = 1, 9
+    if (abs(v_out2(idx) - (2.0_wp * v_in(idx) * v_out1(idx) - 2.0_wp / sqrt(acos(-1.0_wp)))) > &
+        4.0e-15_wp) then
+      error stop "erfcx_deriv_slice failed"
+    end if
+  end do
+
   call sinhc_pair_certified(0.0_wp, sh_v, sh_e)
   if (abs(sh_v - 1.0_wp) > 0.0_wp .or. abs(sh_e - 1.0_wp / 3.0_wp) > 0.0_wp) then
     error stop "sinhc_pair_certified(0) failed"

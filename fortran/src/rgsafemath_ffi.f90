@@ -57,6 +57,7 @@ module rgsafemath_ffi
   public :: rgsafemath_log_sum_exp_certified
   public :: rgsafemath_exp_slice
   public :: rgsafemath_erfcx_slice
+  public :: rgsafemath_erfcx_deriv_slice
   public :: rgsafemath_phi1_slice
   public :: rgsafemath_phi2_slice
   public :: rgsafemath_sinpi_slice
@@ -366,6 +367,15 @@ module rgsafemath_ffi
       import :: c_double, c_size_t, c_int32_t
       real(c_double), intent(in) :: xs(*)
       real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_erfcx_deriv_slice(xs, ys, out_d, n) &
+        bind(C, name="rgsafemath_erfcx_deriv_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*), ys(*)
+      real(c_double), intent(out) :: out_d(*)
       integer(c_size_t), value :: n
       integer(c_int32_t) :: rc
     end function

@@ -270,6 +270,14 @@ inline void erfcx_certified_slice(const double *xs, double *out, std::size_t n) 
     detail::require_ok(rgsafemath_erfcx_slice(xs, out, n), what);
 }
 
+/// Derivative of `erfcx` at `xs`, given `ys[i] = erfcx(xs[i])`.
+inline void erfcx_deriv_slice(const double *xs, const double *ys, double *out, std::size_t n) {
+    const char *what = "rgsafemath::erfcx_deriv_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_disjoint(ys, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_erfcx_deriv_slice(xs, ys, out, n), what);
+}
+
 /// Batched certified `phi1`.
 inline void phi1_certified_slice(const double *xs, double *out, std::size_t n) {
     const char *what = "rgsafemath::phi1_certified_slice failed";
@@ -1486,6 +1494,14 @@ inline void erfcx_certified_slice(std::span<const double> xs, std::span<double> 
         throw std::invalid_argument("rgsafemath::erfcx_certified_slice length mismatch");
     }
     erfcx_certified_slice(xs.data(), out.data(), xs.size());
+}
+
+inline void erfcx_deriv_slice(
+    std::span<const double> xs, std::span<const double> ys, std::span<double> out) {
+    if (xs.size() != ys.size() || xs.size() != out.size()) {
+        throw std::invalid_argument("rgsafemath::erfcx_deriv_slice length mismatch");
+    }
+    erfcx_deriv_slice(xs.data(), ys.data(), out.data(), xs.size());
 }
 
 inline void phi1_certified_slice(std::span<const double> xs, std::span<double> out) {

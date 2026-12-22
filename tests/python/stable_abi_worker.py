@@ -76,7 +76,7 @@ def check_eager() -> None:
     _bits(torch_ops.erfcx(x), torch.from_numpy(np.asarray(sm.erfcx_certified_slice(x.numpy()))))
     y = torch_ops.erfcx(x)
     deriv = torch_ops.erfcx_deriv(x, y)
-    ref_d = torch.from_numpy(torch_ops._erfcx_deriv_np(x.numpy(), y.detach().numpy()))
+    ref_d = torch.from_numpy(sm.erfcx_deriv_slice(x.numpy(), y.detach().numpy()))
     _bits(deriv, ref_d)
     z = _f64([0.0, 0.5, 1.0])
     lambert = torch.tensor(

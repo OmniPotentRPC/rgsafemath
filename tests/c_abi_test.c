@@ -1,5 +1,6 @@
 /* MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org> */
 #include "rgsafemath.h"
+#include "rgsafemath_enzyme.h"
 
 #include <float.h>
 #include <math.h>
@@ -78,6 +79,29 @@ int main(void) {
     const double lse_xs[2] = {1000.0, 1000.0};
     CHECK(fabs(rgsafemath_log_sum_exp_certified(lse_xs, 2) - (1000.0 + log(2.0))) < 1e-12);
 
+    /* Derivative rule of rgsafemath_enzyme.h against 20-digit values. The tolerance grows
+       with x up to the series at x = 10, because 2*x*erfcx(x) and 2/sqrt(pi) cancel. */
+    {
+        static const struct {
+            double x, want, tol;
+        } rule[] = {
+            {-2.0, -436.89199672700740222, 4e-16},
+            {0.0, -1.1283791670955125739, 4e-16},
+            {1.0, -0.27321201478389856507, 1e-15},
+            {3.0, -0.054372260007172871380, 5e-15},
+            {9.75, -0.0058436614816109767572, 3e-14},
+            {10.0, -0.0055593122190608567458, 4e-16},
+            {12.5, -0.0035766920698145527735, 4e-16},
+            {1000.0, -5.6418873726549666885e-7, 4e-16},
+            {9999.0, -5.6430242992618085963e-9, 4e-16},
+            {1.0e6, -5.6418958354691000257e-13, 4e-16},
+        };
+        for (size_t i = 0; i < sizeof rule / sizeof rule[0]; ++i) {
+            CHECK(fabs(rgsafemath_erfcx_deriv(rule[i].x) / rule[i].want - 1.0) <= rule[i].tol);
+        }
+        CHECK(rgsafemath_erfcx_deriv(-30.0) == -INFINITY);
+    }
+
     /* v0.5.1+ sincospi, sinhc_pair, comp_clenshaw */
     double sc_s = 0.0, sc_c = 0.0;
     rgsafemath_sincospi(0.25, &sc_s, &sc_c);
@@ -116,6 +140,9 @@ int main(void) {
     double erfcx_out[1] = {0};
     CHECK(rgsafemath_erfcx_slice(erfcx_in, erfcx_out, 1) == RGSAFEMATH_OK);
     CHECK(fabs(erfcx_out[0] - 0.42758357615580706) < 1e-15);
+    double erfcx_slope[1] = {0};
+    CHECK(rgsafemath_erfcx_deriv_slice(erfcx_in, erfcx_out, erfcx_slope, 1) == RGSAFEMATH_OK);
+    CHECK(erfcx_slope[0] == rgsafemath_erfcx_deriv(1.0));
 
     /* Kahan / SIAM primitives */
     const double nrm_xy[2] = {3.0, 4.0};

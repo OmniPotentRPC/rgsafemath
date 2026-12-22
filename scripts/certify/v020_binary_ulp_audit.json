@@ -1,5 +1,5 @@
 {
-  "precision_bits": 216,
+  "precision_bits": 256,
   "audits": [
     {
       "kernel": "erfcx_certified",
@@ -10,67 +10,203 @@
       "gt_100_ulp": 0
     },
     {
+      "kernel": "erfcx_certified (hard cases)",
+      "n_points": 9,
+      "max_ulp": 0.509729,
+      "worst_x": 4.410183061773171,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "erfcx_deriv",
+      "n_points": 4000,
+      "max_ulp": 0.508043,
+      "worst_x": 10.540270135067534,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "erfcx_deriv (hard cases)",
+      "n_points": 7,
+      "max_ulp": 0.509198,
+      "worst_x": 10.001244663300985,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
       "kernel": "erfc_certified",
       "n_points": 5000,
-      "max_ulp": 0.618079,
-      "worst_x": -0.6913827655310625,
-      "gt_051_ulp": 4,
+      "max_ulp": 0.507604,
+      "worst_x": 21.1595531843948,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "erfc_certified (hard cases)",
+      "n_points": 11,
+      "max_ulp": 0.510725,
+      "worst_x": 2.042277382835414,
+      "gt_051_ulp": 7,
       "gt_100_ulp": 0
     },
     {
       "kernel": "erf_certified",
-      "n_points": 4001,
-      "max_ulp": 0.742135,
-      "worst_x": 0.6843421710855427,
-      "gt_051_ulp": 48,
+      "n_points": 6001,
+      "max_ulp": 0.499828,
+      "worst_x": -1.969126758070005e-15,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "erf_certified (hard cases)",
+      "n_points": 10,
+      "max_ulp": 0.504208,
+      "worst_x": 0.5978270027007062,
+      "gt_051_ulp": 0,
       "gt_100_ulp": 0
     },
     {
       "kernel": "lambert_w0_certified",
-      "n_points": 6501,
+      "n_points": 6503,
       "max_ulp": 0.50894,
       "worst_x": -0.36431190614714004,
       "gt_051_ulp": 0,
       "gt_100_ulp": 0
     },
     {
+      "kernel": "lambert_w0_certified (hard cases)",
+      "n_points": 9,
+      "max_ulp": 0.518502,
+      "worst_x": -0.36445855030254487,
+      "gt_051_ulp": 6,
+      "gt_100_ulp": 0
+    },
+    {
       "kernel": "lambert_wm1_certified",
-      "n_points": 4500,
-      "max_ulp": 0.940678,
-      "worst_x": -5.98666270006554e-299,
-      "gt_051_ulp": 9,
+      "n_points": 4502,
+      "max_ulp": 0.500031,
+      "worst_x": -0.13050626554713338,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "lambert_wm1_certified (hard cases)",
+      "n_points": 9,
+      "max_ulp": 0.508604,
+      "worst_x": -0.36461174055816814,
+      "gt_051_ulp": 0,
       "gt_100_ulp": 0
     },
     {
       "kernel": "phi1_certified",
       "n_points": 4001,
-      "max_ulp": 0.516276,
-      "worst_x": -0.4650938908493195,
-      "gt_051_ulp": 1,
+      "max_ulp": 0.500074,
+      "worst_x": 29.833333333333332,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "phi1_certified (hard cases)",
+      "n_points": 10,
+      "max_ulp": 0.518199,
+      "worst_x": -0.49046791534274536,
+      "gt_051_ulp": 3,
       "gt_100_ulp": 0
     },
     {
       "kernel": "phi2_certified",
       "n_points": 4001,
-      "max_ulp": 0.511953,
-      "worst_x": -0.3238872022422843,
-      "gt_051_ulp": 1,
+      "max_ulp": 0.499741,
+      "worst_x": -3.4797166013358253e-12,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "phi2_certified (hard cases)",
+      "n_points": 8,
+      "max_ulp": 0.507676,
+      "worst_x": -1.1628217288026511e+18,
+      "gt_051_ulp": 0,
       "gt_100_ulp": 0
     },
     {
       "kernel": "sinpi_certified",
-      "n_points": 3583,
-      "max_ulp": 0.60515,
-      "worst_x": -3.68,
-      "gt_051_ulp": 36,
+      "n_points": 5191,
+      "max_ulp": 0.499304,
+      "worst_x": 1.8176335802060817e-07,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "sinpi_certified (hard cases)",
+      "n_points": 12,
+      "max_ulp": 0.510592,
+      "worst_x": 0.7591056486274875,
+      "gt_051_ulp": 2,
       "gt_100_ulp": 0
     },
     {
       "kernel": "cospi_certified",
-      "n_points": 3583,
-      "max_ulp": 0.60515,
-      "worst_x": -3.82,
-      "gt_051_ulp": 26,
+      "n_points": 5191,
+      "max_ulp": 0.500001,
+      "worst_x": 29.7154278687852,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "cospi_certified (hard cases)",
+      "n_points": 10,
+      "max_ulp": 0.510786,
+      "worst_x": 1.2502639733933805,
+      "gt_051_ulp": 3,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "sinhc",
+      "n_points": 4000,
+      "max_ulp": 0.4998,
+      "worst_x": 410.1428571428571,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "sinhc (hard cases)",
+      "n_points": 4,
+      "max_ulp": 0.513491,
+      "worst_x": 0.9962859235544549,
+      "gt_051_ulp": 4,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "sinhc_e",
+      "n_points": 4000,
+      "max_ulp": 0.499819,
+      "worst_x": 630.4285714285714,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "sinhc_e (hard cases)",
+      "n_points": 7,
+      "max_ulp": 0.509124,
+      "worst_x": 0.9732220786089261,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "log_sinh_positive",
+      "n_points": 4000,
+      "max_ulp": 0.499907,
+      "worst_x": 14.189326217478317,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "log_sinh_positive (hard cases)",
+      "n_points": 12,
+      "max_ulp": 0.500022,
+      "worst_x": 0.005424834153676061,
+      "gt_051_ulp": 0,
       "gt_100_ulp": 0
     },
     {
@@ -80,6 +216,17 @@
       "worst_x": [
         657.7411633877971,
         678.4093140042744
+      ],
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "log_add_exp_certified (hard cases)",
+      "n_points": 13,
+      "max_ulp": 0.500011,
+      "worst_x": [
+        -4.843713149355266,
+        0.015625
       ],
       "gt_051_ulp": 0,
       "gt_100_ulp": 0

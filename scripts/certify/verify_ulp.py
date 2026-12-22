@@ -1,42 +1,51 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.13"
 # dependencies = [
 #     "mpmath>=1.3",
 # ]
 # ///
 # MIT License
 # Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
-"""200-bit mpmath ULP verification harness for rgsafemath elementary kernels.
+"""256-bit mpmath accuracy audit of the elementary kernels of rgsafemath.
 
-Audits:
-  1. Existing `ln_reduced`, `ln_certified`, `ln1p_certified` parsed directly
-     from `crates/rgsafemath-core/src/elem.rs` across 100,000+ points + edge cases.
-  2. Proposed Sollya/Remez-certified `exp_certified`, `expm1_certified`,
-     `atan_certified`, and `no_std` `half_minus_atan_over_pi` across 100,000+
-     points + edge cases each, in BOTH hardware-FMA (`math.fma`) and non-FMA
-     (Dekker `two_prod` + `exact_fma_ro`) binary64 arithmetic modes.
+The report has one row per kernel and point set. The prefix of the name says what ran:
+
+  elem::            a Python mirror of `crates/rgsafemath-core/src/elem.rs`, with the
+                    logarithm table and constants parsed from that file and the other
+                    coefficients from `certificates.json`
+  binary::          the compiled library (`--lib`) through the C ABI
+  remez_fallback::  the mirror with the coefficients of the mpmath Remez exchange, a
+                    cross-check of the Sollya coefficients that ship
+
+Each kernel runs on 100,000 or more grid and random points, and the library also runs
+on the inputs in `hard_cases.json`, where `sweep_hard_cases.c` found its largest errors.
+
+Exits with status 1 when a shipped kernel exceeds its `max_ulp` in `hard_cases.json`, or
+when the library and the mirror return different bits. Needs Python 3.13 or newer, for
+`math.fma`.
 """
 
 from __future__ import annotations
 
+import argparse
+import ctypes
 import json
 import math
 import random
 import re
 import struct
+import sys
 import time
 from pathlib import Path
 
 import mpmath as mp
-
-# 200+ bit ground truth precision (we use 210 bits for extra guard digits)
-mp.mp.prec = 210
+from hard_case_oracles import EXACT, hard_cases, ulp_error
 
 MIN_NORMAL = float.fromhex("0x1.0p-1022")
-SUBNORMAL_ULP = mp.ldexp(mp.mpf(1), -1074)
 F64_MAX = float.fromhex("0x1.fffffffffffffp+1023")
 F64_MIN_SUBNORMAL = float.fromhex("0x0.0000000000001p-1022")
+MASK64 = (1 << 64) - 1
 
 
 def f64_to_u64(x: float) -> int:
@@ -53,23 +62,6 @@ def next_up(x: float) -> float:
 
 def next_down(x: float) -> float:
     return math.nextafter(x, -math.inf)
-
-
-def ulp_error(got: float, exact: mp.mpf) -> float:
-    """IEEE-754 binary64 ULP error of `got` vs 210-bit `exact`."""
-    if exact == 0:
-        if got == 0.0:
-            return 0.0
-        return float(abs(mp.mpf(got)) / SUBNORMAL_ULP)
-    a = abs(exact)
-    if a < mp.mpf(MIN_NORMAL):
-        u = SUBNORMAL_ULP
-    else:
-        # Exact binary exponent floor(log2(|exact|))
-        _, exp = mp.frexp(a)
-        # frexp returns m in [0.5, 1), exp such that a = m * 2^exp -> floor(log2(a)) = exp - 1
-        u = mp.ldexp(mp.mpf(1), (exp - 1) - 52)
-    return float(abs(mp.mpf(got) - exact) / u)
 
 
 # ============================================================================
@@ -90,141 +82,104 @@ def fast_two_sum(a: float, b: float) -> tuple[float, float]:
     return s, e
 
 
-def veltkamp_split(a: float) -> tuple[float, float]:
-    c = 134_217_729.0 * a
-    hi = c - (c - a)
-    return hi, a - hi
-
-
-def two_prod_dekker(a: float, b: float) -> tuple[float, float]:
+def two_prod(a: float, b: float) -> tuple[float, float]:
     p = a * b
-    ah, al = veltkamp_split(a)
-    bh, bl = veltkamp_split(b)
-    e = ((ah * bh - p) + ah * bl + al * bh) + al * bl
-    return p, e
-
-
-def two_prod_fma(a: float, b: float) -> tuple[float, float]:
-    p = a * b
-    e = math.fma(a, b, -p)
-    return p, e
-
-
-def fma_op(a: float, b: float, c: float, use_fma: bool) -> float:
-    return math.fma(a, b, c) if use_fma else (a * b + c)
-
-
-def two_prod_op(a: float, b: float, use_fma: bool) -> tuple[float, float]:
-    return two_prod_fma(a, b) if use_fma else two_prod_dekker(a, b)
+    return p, math.fma(a, b, -p)
 
 
 # ============================================================================
-# 1. Existing `elem.rs` ln_reduced / ln_certified / ln1p_certified parser
+# 1. Table-driven logarithms of elem.rs
 # ============================================================================
 
 
-def parse_existing_elem_rs(elem_path: Path) -> tuple[list[list[float]], float, float]:
-    text = elem_path.read_text(encoding="utf-8")
-    m_hi = re.search(r"pub const LN2_HI: f64 = f64::from_bits\((0x[0-9a-fA-F_]+)\)", text)
-    m_lo = re.search(r"pub const LN2_LO: f64 = f64::from_bits\((0x[0-9a-fA-F_]+)\)", text)
-    assert m_hi and m_lo, "Could not parse LN2_HI / LN2_LO from elem.rs"
-    ln2_hi = u64_to_f64(int(m_hi.group(1).replace("_", ""), 16))
-    ln2_lo = u64_to_f64(int(m_lo.group(1).replace("_", ""), 16))
+class LogKernels:
+    """`ln_certified` and `ln1p_certified` with the table that elem.rs holds."""
 
-    m_tab = re.search(
-        r"const LN_PANEL_COEFFS: \[\[u64; 9\]; 32\] = \[(.*?)\];", text, re.DOTALL
-    )
-    assert m_tab, "Could not parse LN_PANEL_COEFFS from elem.rs"
-    hex_vals = re.findall(r"0x[0-9a-fA-F_]+", m_tab.group(1))
-    assert len(hex_vals) == 32 * 9, f"Expected 288 coeffs, got {len(hex_vals)}"
-    panels: list[list[float]] = []
-    for k in range(32):
-        row = [u64_to_f64(int(h.replace("_", ""), 16)) for h in hex_vals[k * 9 : (k + 1) * 9]]
-        panels.append(row)
-    return panels, ln2_hi, ln2_lo
+    def __init__(self, elem_path: Path):
+        text = elem_path.read_text(encoding="utf-8")
 
+        def constant(name: str) -> float:
+            m = re.search(rf"const {name}: f64 = f64::from_bits\((0x[0-9a-f_]+)\);", text)
+            if m is None:
+                raise SystemExit(f"no constant {name} in {elem_path}")
+            return u64_to_f64(int(m.group(1), 16))
 
-def ln_reduced_rs(m: float, panels: list[list[float]], use_fma: bool = True) -> float:
-    if m == 1.0:
-        return 0.0
-    panel = int((m - 1.0) * 32.0)
-    if panel >= 32:
-        panel = 31
-    centre = 1.0 + (panel + 0.5) * (1.0 / 32.0)
-    u = m - centre
-    c = panels[panel]
-    acc = c[8]
-    for i in range(7, -1, -1):
-        acc = fma_op(acc, u, c[i], use_fma)
-    return acc
+        self.ln2_hi = constant("LN2_42_HI")
+        self.ln2_lo = constant("LN2_42_LO")
+        body = re.search(
+            r"static LN_TABLE: \[\(f64, u64, u64\); 128\] = \[(.*?)\n\];", text, re.DOTALL
+        )
+        if body is None:
+            raise SystemExit(f"no LN_TABLE in {elem_path}")
+        self.table = [
+            (float(inv), u64_to_f64(int(hi, 16)), u64_to_f64(int(lo, 16)))
+            for inv, hi, lo in re.findall(
+                r"\(([0-9.]+), (0x[0-9a-f_]+), (0x[0-9a-f_]+)\),", body.group(1)
+            )
+        ]
+        if len(self.table) != 128:
+            raise SystemExit(f"LN_TABLE holds {len(self.table)} entries, not 128")
 
+    @staticmethod
+    def _tail(t_hi: float, t_lo: float, r: float) -> tuple[float, float]:
+        s, s_lo = fast_two_sum(t_hi, r)
+        w = r * 134_217_728.0
+        rh = (r + w) - w
+        rl = r - rh
+        h = 0.5 * rh * rh
+        h_lo = 0.5 * rl * (rh + r)
+        hi = s - h
+        e = (s - hi) - h
+        r2 = r * r
+        p = ((1.0 / 3.0 - r * 0.25) + r2 * (0.2 - r * (1.0 / 6.0))) + (r2 * r2) * (
+            (1.0 / 7.0 - r * 0.125) + r2 * (1.0 / 9.0 - r * 0.1)
+        )
+        return hi, ((s_lo + e) - h_lo) + (t_lo + (r * r2) * p)
 
-def ln1p_small_rs(t: float, use_fma: bool = True) -> float:
-    f = t / (2.0 + t)
-    w = f * f
-    p = fma_op(1.0 / 13.0, w, 1.0 / 11.0, use_fma)
-    p = fma_op(p, w, 1.0 / 9.0, use_fma)
-    p = fma_op(p, w, 1.0 / 7.0, use_fma)
-    p = fma_op(p, w, 1.0 / 5.0, use_fma)
-    p = fma_op(p, w, 1.0 / 3.0, use_fma)
-    c = fma_op(2.0 * f, w * p, 0.0, use_fma)
-    h = 0.5 * t * t
-    return t - h + f * (h + c)
+    def _ln_dd(self, x: float) -> tuple[float, float]:
+        ix = f64_to_u64(x)
+        k = 0
+        if ix < 0x0010_0000_0000_0000:
+            ix = f64_to_u64(x * 18_014_398_509_481_984.0)
+            k = -54
+        tmp = (ix - 0x3FE6_0000_0000_0000) & MASK64
+        k += (tmp - ((tmp >> 63) << 64)) >> 52
+        iz = (ix - (tmp & 0xFFF0_0000_0000_0000)) & MASK64
+        inv, l_hi, l_lo = self.table[(tmp >> 45) & 127]
+        z = u64_to_f64(iz)
+        zh = u64_to_f64(iz & 0xFFFF_FFFF_F800_0000)
+        r = (zh * inv - 1.0) + (z - zh) * inv
+        kf = float(k)
+        return self._tail(kf * self.ln2_hi + l_hi, kf * self.ln2_lo + l_lo, r)
 
+    def ln_certified(self, x: float) -> float:
+        if math.isnan(x) or x < 0.0:
+            return math.nan
+        if x == 0.0:
+            return -math.inf
+        if math.isinf(x):
+            return math.inf
+        hi, lo = self._ln_dd(x)
+        return hi + lo
 
-def ln_certified_rs(
-    x: float, panels: list[list[float]], ln2_hi: float, ln2_lo: float, use_fma: bool = True
-) -> float:
-    if math.isnan(x) or x < 0.0:
-        return math.nan
-    if x == 0.0:
-        return -math.inf
-    if math.isinf(x):
-        return math.inf
-    if x == 1.0:
-        return 0.0
-    if 0.9375 <= x <= 1.0625:
-        return ln1p_small_rs(x - 1.0, use_fma)
-    bits = f64_to_u64(x)
-    biased = (bits >> 52) & 0x7FF
-    if biased == 0:
-        scaled = x * float(1 << 54)
-        bits = f64_to_u64(scaled)
-        biased = (bits >> 52) & 0x7FF
-        exp = biased - 1023 - 54
-    else:
-        exp = biased - 1023
-    m = u64_to_f64((bits & ((1 << 52) - 1)) | (1023 << 52))
-    r = ln_reduced_rs(m, panels, use_fma)
-    if exp == 0:
-        return r
-    kf = float(exp)
-    hi, e_hi = two_prod_op(kf, ln2_hi, use_fma)
-    lo = kf * ln2_lo + e_hi
-    s, e = two_sum(hi, r)
-    return s + (e + lo)
-
-
-def ln1p_certified_rs(
-    t: float, panels: list[list[float]], ln2_hi: float, ln2_lo: float, use_fma: bool = True
-) -> float:
-    if math.isnan(t) or t < -1.0:
-        return math.nan
-    if t == -1.0:
-        return -math.inf
-    if t == 0.0:
-        return t
-    if abs(t) <= 0.0625:
-        return ln1p_small_rs(t, use_fma)
-    u = 1.0 + t
-    if math.isinf(u):
-        return math.inf
-    s, err = two_sum(1.0, t)
-    return ln_certified_rs(s, panels, ln2_hi, ln2_lo, use_fma) + err / s
+    def ln1p_certified(self, t: float) -> float:
+        if math.isnan(t) or t < -1.0:
+            return math.nan
+        if t == -1.0:
+            return -math.inf
+        if t == 0.0 or t == math.inf:
+            return t
+        if abs(t) < 0.0078125:
+            hi, lo = self._tail(0.0, 0.0, t)
+        else:
+            s, s_lo = two_sum(1.0, t)
+            hi, lo = self._ln_dd(s)
+            lo += s_lo / s
+        return hi + lo
 
 
 # ============================================================================
-# 2. Proposed Sollya/Remez-certified kernels (exact mirror of Rust proposal)
+# 2. Kernels on the Sollya or Remez coefficients of certificates.json
 # ============================================================================
 
 
@@ -261,7 +216,7 @@ class CertifiedKernels:
         self.exp_udf = u64_to_f64(0xC0874910D52D3052)
 
     @staticmethod
-    def _round_to_i64_no_std(z: float) -> int:
+    def _round_to_i64(z: float) -> int:
         # Exact IEEE round-to-nearest-even for |z| < 2^51 via magic constant 2^52 + 2^51
         MAGIC = 6755399441055744.0  # 1.5 * 2^52
         return int((z + MAGIC) - MAGIC)
@@ -329,23 +284,23 @@ class CertifiedKernels:
         pre = u64_to_f64((rem_shift + 1023) << 52)
         return (s * pre) * u64_to_f64(1)
 
-    def exp_certified(self, x: float, use_fma: bool = True) -> float:
+    def exp_certified(self, x: float) -> float:
         if math.isnan(x):
             return x
         if x > self.exp_ovf:
             return math.inf
         if x < self.exp_udf:
             return 0.0
-        if abs(x) < 1.1102230246251565e-16:  # 2^-53
-            return 1.0 + x
+        if x == 0.0:
+            return 1.0
 
-        k = self._round_to_i64_no_std(x * self.inv_ln2_32)
+        k = self._round_to_i64(x * self.inv_ln2_32)
         kf = float(k)
         # Exact Cody-Waite reduction: kf * ln2_32_hi is BIT-EXACT in f64 (33+16 <= 53 bits)
-        r_hi = x - kf * self.ln2_32_hi
-        p_lo, p_lo_err = two_prod_op(kf, self.ln2_32_lo, use_fma)
+        r_hi = math.fma(-kf, self.ln2_32_hi, x)
+        p_lo, p_lo_err = two_prod(kf, self.ln2_32_lo)
         r, dr1 = two_sum(r_hi, -p_lo)
-        dr = dr1 - (p_lo_err + kf * self.ln2_32_lo2)
+        dr = dr1 - math.fma(kf, self.ln2_32_lo2, p_lo_err)
 
         j = k & 31
         m = k >> 5
@@ -354,22 +309,46 @@ class CertifiedKernels:
 
         # Degree-6 minimax polynomial: exp(r) - 1 = r + r^2 * (c2 + r*(c3 + r*(c4 + r*(c5 + r*c6))))
         c2, c3, c4, c5, c6 = self.exp6
-        q = fma_op(c6, r, c5, use_fma)
-        q = fma_op(q, r, c4, use_fma)
-        q = fma_op(q, r, c3, use_fma)
-        q = fma_op(q, r, c2, use_fma)
-        poly_hi = dr + (r * r) * q
+        q = math.fma(c6, r, c5)
+        q = math.fma(q, r, c4)
+        q = math.fma(q, r, c3)
+        q = math.fma(q, r, c2)
+        poly_hi = math.fma(r * r, q, dr)
 
-        # Exact compensated product th * r eliminates double-rounding even without FMA
-        pr_hi, pr_lo = two_prod_op(th, r, use_fma)
+        pr_hi, pr_lo = two_prod(th, r)
         s_hi, s_lo = fast_two_sum(th, pr_hi)
-        delta = (s_lo + pr_lo) + (tl + th * poly_hi + tl * r)
+        delta = (s_lo + pr_lo) + (tl + math.fma(th, poly_hi, tl * r))
         return self._scale_pow2_exact_or_ro(s_hi, delta, m)
 
-    def expm1_certified(self, x: float, use_fma: bool = True) -> float:
-        if math.isnan(x):
-            return x
-        if x == 0.0:
+    def _expm1_dd(self, x: float) -> tuple[float, float]:
+        """exp(x) - 1 = (T - 1) + T p, with T = 2^(k/32) and p = expm1(x - k ln(2)/32)."""
+        k = self._round_to_i64(x * self.inv_ln2_32)
+        kf = float(k)
+        r_hi = x - kf * self.ln2_32_hi
+        q_lo, q_lo_err = two_prod(kf, self.ln2_32_lo)
+        r, dr1 = two_sum(r_hi, -q_lo)
+        dr = dr1 - (q_lo_err + kf * self.ln2_32_lo2)
+
+        _, c3, c4, c5, c6, c7 = self.expm1_7
+        q = math.fma(c7, r, c6)
+        q = math.fma(q, r, c5)
+        q = math.fma(q, r, c4)
+        q = math.fma(q, r, c3)
+        h, h_lo = two_prod(0.5 * r, r)
+        p, p_err = fast_two_sum(r, h)
+        p_lo = p_err + ((h_lo + (r * r) * (r * q)) + (dr + dr * r))
+
+        scale = self._pow2(k >> 5)
+        t = self.exp2_hi[k & 31] * scale
+        t_lo = self.exp2_lo[k & 31] * scale
+        m, m_err = two_prod(t, p)
+        m_lo = m_err + (t * p_lo + t_lo * p)
+        u, u_lo = two_sum(t, -1.0)
+        v, v_lo = two_sum(u, m)
+        return fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
+
+    def expm1_certified(self, x: float) -> float:
+        if math.isnan(x) or x == 0.0:
             return x  # preserves -0.0
         if x > self.exp_ovf:
             return math.inf
@@ -377,97 +356,55 @@ class CertifiedKernels:
             return -1.0
         if abs(x) < 5.551115123125783e-17:  # 2^-54
             return x
-
-        # Near zero (|x| <= ln(2)/64): direct degree-7 minimax with exact c2 = 0.5
-        if abs(x) <= 0.010830424696249145:
-            _, c3, c4, c5, c6, c7 = self.expm1_7
-            h, h_lo = two_prod_op(0.5 * x, x, use_fma)
-            q = fma_op(c7, x, c6, use_fma)
-            q = fma_op(q, x, c5, use_fma)
-            q = fma_op(q, x, c4, use_fma)
-            q = fma_op(q, x, c3, use_fma)
-            tail = h_lo + (x * x) * (x * q)
-            s, e = two_sum(x, h)
-            return s + (e + tail)
-
-        # For x >= 45.0, exp(x) > 3.4e19 > 2^64, so subtracting 1 changes < 0.00025 ULP
         if x >= 45.0:
-            return self.exp_certified(x, use_fma)
+            return self.exp_certified(x)
+        hi, lo = self._expm1_dd(x)
+        return hi + lo
 
-        k = self._round_to_i64_no_std(x * self.inv_ln2_32)
-        kf = float(k)
-        r_hi = x - kf * self.ln2_32_hi
-        p_lo, p_lo_err = two_prod_op(kf, self.ln2_32_lo, use_fma)
-        r, dr1 = two_sum(r_hi, -p_lo)
-        dr = dr1 - (p_lo_err + kf * self.ln2_32_lo2)
-
-        j = k & 31
-        m = k >> 5
-        scale = self._pow2(m)
-        th = self.exp2_hi[j] * scale
-        tl = self.exp2_lo[j] * scale
-
-        c2, c3, c4, c5, c6 = self.exp6
-        q = fma_op(c6, r, c5, use_fma)
-        q = fma_op(q, r, c4, use_fma)
-        q = fma_op(q, r, c3, use_fma)
-        q = fma_op(q, r, c2, use_fma)
-        poly_hi = dr + (r * r) * q
-
-        # Exact compensated recombination: (th - 1) + th*r + tl + th*poly_hi + tl*r
-        u_hi, u_lo = two_sum(th, -1.0)
-        p_hi, p_lo2 = two_prod_op(th, r, use_fma)
-        v_hi, v_lo = two_sum(u_hi, p_hi)
-        # Note: u_lo + v_lo can be comparable when m <= -2 and u_hi = -1 -> sum carefully
-        w_hi, w_lo = two_sum(u_lo, v_lo)
-        rem = (w_lo + (p_lo2 + tl)) + (th * poly_hi + tl * r)
-        s_hi, s_lo = two_sum(v_hi, w_hi)
-        return s_hi + (s_lo + rem)
-
-    def _atan_unit_hi_lo(self, x: float, use_fma: bool = True) -> tuple[float, float]:
+    def _atan_unit_hi_lo(self, x: float) -> tuple[float, float]:
         """Compute atan(x) for x in [0, 1] as a ~100-bit pair (hi, lo)."""
         c3, c5, c7, c9 = self.atan9
         if x <= 0.015625:  # 1/64
             w = x * x
-            q = fma_op(c9, w, c7, use_fma)
-            q = fma_op(q, w, c5, use_fma)
-            q = fma_op(q, w, c3, use_fma)
+            q = math.fma(c9, w, c7)
+            q = math.fma(q, w, c5)
+            q = math.fma(q, w, c3)
             return x, (x * w) * q
 
-        i = self._round_to_i64_no_std(x * 32.0)
+        i = self._round_to_i64(x * 32.0)
         a = float(i) * (1.0 / 32.0)
         num = x - a  # exact by Sterbenz's Lemma
-        p_hi, p_lo = two_prod_op(x, a, use_fma)
+        p_hi, p_lo = two_prod(x, a)
         d_hi, d_lo1 = two_sum(1.0, p_hi)
         d_lo = d_lo1 + p_lo
         t_hi = num / d_hi
-        q_hi, q_lo = two_prod_op(t_hi, d_hi, use_fma)
+        q_hi, q_lo = two_prod(t_hi, d_hi)
         t_lo = (((num - q_hi) - q_lo) - t_hi * d_lo) / d_hi
 
         w = t_hi * t_hi
-        q = fma_op(c9, w, c7, use_fma)
-        q = fma_op(q, w, c5, use_fma)
-        q = fma_op(q, w, c3, use_fma)
+        q = math.fma(c9, w, c7)
+        q = math.fma(q, w, c5)
+        q = math.fma(q, w, c3)
         poly_tail = (t_hi * w) * q
 
         s, e = two_sum(self.atan_hi[i], t_hi)
         lo = (e + self.atan_lo[i]) + (t_lo + poly_tail)
         return fast_two_sum(s, lo)
 
-    def _atan_inv_hi_lo(self, x: float, use_fma: bool = True) -> tuple[float, float]:
+    def _atan_inv_hi_lo(self, x: float) -> tuple[float, float]:
         """Compute atan(1/x) for x > 1 as a ~100-bit pair (hi, lo)."""
         if x > 1.0e200:
             # 1/x < 1e-200: atan(1/x) = 1/x to > 1000 bits, avoid two_prod underflow
             return 1.0 / x, 0.0
         u_hi = 1.0 / x
-        p_hi, p_lo = two_prod_op(u_hi, x, use_fma)
+        p_hi, p_lo = two_prod(u_hi, x)
         u_lo = ((1.0 - p_hi) - p_lo) / x
-        a_hi, a_lo = self._atan_unit_hi_lo(u_hi, use_fma)
+        a_hi, a_lo = self._atan_unit_hi_lo(u_hi)
         # First-order Taylor correction: atan(u_hi + u_lo) = atan(u_hi) + u_lo / (1 + u_hi^2)
         corr = u_lo / (1.0 + u_hi * u_hi)
         return two_sum(a_hi, a_lo + corr)
 
-    def atan_certified(self, x: float, use_fma: bool = True) -> float:
+    def atan_certified(self, x: float) -> float:
         if math.isnan(x):
             return x
         if x == 0.0:
@@ -479,21 +416,20 @@ class CertifiedKernels:
         if math.isinf(ax) or ax > 1.0e18:
             return math.copysign(self.pi_2_hi, x)
         if ax <= 1.0:
-            hi, lo = self._atan_unit_hi_lo(ax, use_fma)
+            hi, lo = self._atan_unit_hi_lo(ax)
             return math.copysign(hi + lo, x)
-        a_hi, a_lo = self._atan_inv_hi_lo(ax, use_fma)
+        a_hi, a_lo = self._atan_inv_hi_lo(ax)
         w_hi, w_lo = two_sum(self.pi_2_hi, -a_hi)
         res = w_hi + (w_lo + (self.pi_2_lo - a_lo))
         return math.copysign(res, x)
 
-    def _mul_hi_lo(
-        self, a_hi: float, a_lo: float, b_hi: float, b_lo: float, use_fma: bool
-    ) -> tuple[float, float]:
-        p_hi, p_lo = two_prod_op(a_hi, b_hi, use_fma)
+    @staticmethod
+    def _mul_hi_lo(a_hi: float, a_lo: float, b_hi: float, b_lo: float) -> tuple[float, float]:
+        p_hi, p_lo = two_prod(a_hi, b_hi)
         lo = p_lo + (a_hi * b_lo + a_lo * b_hi)
         return two_sum(p_hi, lo)
 
-    def half_minus_atan_over_pi(self, t: float, use_fma: bool = True) -> float:
+    def half_minus_atan_over_pi(self, t: float) -> float:
         if math.isnan(t):
             return t
         if t == math.inf:
@@ -506,26 +442,26 @@ class CertifiedKernels:
                 # then rescale result by 2^-512 with exact/round-to-odd subnormal handling.
                 t_s = t * u64_to_f64((1023 - 512) << 52)
                 q_s = self.frac_1_pi_hi / t_s
-                p_hi, p_lo = two_prod_op(q_s, t_s, use_fma)
+                p_hi, p_lo = two_prod(q_s, t_s)
                 rem_s = (((self.frac_1_pi_hi - p_hi) - p_lo) + self.frac_1_pi_lo) / t_s
                 return self._scale_pow2_exact_or_ro(q_s, rem_s, -512)
-            a_hi, a_lo = self._atan_inv_hi_lo(t, use_fma)
-            p_hi, p_lo = self._mul_hi_lo(a_hi, a_lo, self.frac_1_pi_hi, self.frac_1_pi_lo, use_fma)
+            a_hi, a_lo = self._atan_inv_hi_lo(t)
+            p_hi, p_lo = self._mul_hi_lo(a_hi, a_lo, self.frac_1_pi_hi, self.frac_1_pi_lo)
             return p_hi + p_lo
         if t < -1.0:
             if t < -1.0e18:
                 return 1.0
-            a_hi, a_lo = self._atan_inv_hi_lo(-t, use_fma)
-            p_hi, p_lo = self._mul_hi_lo(a_hi, a_lo, self.frac_1_pi_hi, self.frac_1_pi_lo, use_fma)
+            a_hi, a_lo = self._atan_inv_hi_lo(-t)
+            p_hi, p_lo = self._mul_hi_lo(a_hi, a_lo, self.frac_1_pi_hi, self.frac_1_pi_lo)
             s_hi, s_lo = two_sum(1.0, -p_hi)
             return s_hi + (s_lo - p_lo)
         # |t| <= 1.0: 0.5 - atan(t)/pi
         if t == 0.0:
             return 0.5
-        a_hi, a_lo = self._atan_unit_hi_lo(abs(t), use_fma)
+        a_hi, a_lo = self._atan_unit_hi_lo(abs(t))
         if t < 0.0:
             a_hi, a_lo = -a_hi, -a_lo
-        p_hi, p_lo = self._mul_hi_lo(a_hi, a_lo, self.frac_1_pi_hi, self.frac_1_pi_lo, use_fma)
+        p_hi, p_lo = self._mul_hi_lo(a_hi, a_lo, self.frac_1_pi_hi, self.frac_1_pi_lo)
         s_hi, s_lo = two_sum(0.5, -p_hi)
         return s_hi + (s_lo - p_lo)
 
@@ -537,15 +473,15 @@ class CertifiedKernels:
 
 def gen_ln_reduced_points(rng: random.Random) -> list[float]:
     pts: list[float] = [1.0, next_up(1.0), next_down(2.0)]
-    # Panel boundaries and midpoints + neighbors
-    for k in range(32):
-        b = 1.0 + k / 32.0
-        c = 1.0 + (k + 0.5) / 32.0
+    # Boundaries and midpoints of the 128 table intervals + neighbors
+    for k in range(128):
+        b = 1.0 + k / 128.0
+        c = 1.0 + (k + 0.5) / 128.0
         for p in (b, c):
             pts.extend([next_down(p), p, next_up(p)])
     # Filter to [1, 2)
     pts = [p for p in pts if 1.0 <= p < 2.0]
-    # 100,000 uniform + panel-stratified random points
+    # 100,000 uniform random points
     for _ in range(100_000):
         pts.append(1.0 + rng.random())
     return pts
@@ -562,15 +498,17 @@ def gen_ln_certified_points(rng: random.Random) -> list[float]:
         1e-308,
         1e-300,
         0.5,
-        next_down(0.9375),
-        0.9375,
-        next_up(0.9375),
+        next_down(0.6875),
+        0.6875,
+        next_down(0.9921875),
+        0.9921875,
         next_down(1.0),
         1.0,
         next_up(1.0),
-        next_down(1.0625),
-        1.0625,
-        next_up(1.0625),
+        next_down(1.0078125),
+        1.0078125,
+        next_down(1.375),
+        1.375,
         2.0,
         math.e,
         1e100,
@@ -609,15 +547,15 @@ def gen_ln1p_points(rng: random.Random) -> list[float]:
     pts: list[float] = [
         -1.0 + 1e-15,
         -0.5,
-        next_down(-0.0625),
-        -0.0625,
-        next_up(-0.0625),
+        next_down(-0.0078125),
+        -0.0078125,
+        next_up(-0.0078125),
         -F64_MIN_SUBNORMAL,
         0.0,
         F64_MIN_SUBNORMAL,
-        next_down(0.0625),
-        0.0625,
-        next_up(0.0625),
+        next_down(0.0078125),
+        0.0078125,
+        next_up(0.0078125),
         0.5,
         1.0,
         1e100,
@@ -631,7 +569,7 @@ def gen_ln1p_points(rng: random.Random) -> list[float]:
             v = -v
         if abs(v) <= 0.0625:
             pts.append(v)
-    # 20,000 near seams ±0.0625 and (-1, 0)
+    # 20,000 on (-1, 1)
     for _ in range(20_000):
         pts.append(-0.999999 + 1.999999 * rng.random())
     # 50,000 positive up to F64_MAX
@@ -783,12 +721,39 @@ def gen_acat_points(rng: random.Random) -> list[float]:
     return pts
 
 
-def run_benchmark(
-    name: str,
-    pts: list[float],
-    impl_fn,
-    oracle_fn,
-) -> dict:
+def gen_log1mexp_points(rng: random.Random) -> list[float]:
+    ln2 = math.log(2.0)
+    pts: list[float] = [
+        F64_MIN_SUBNORMAL,
+        MIN_NORMAL,
+        next_down(ln2),
+        ln2,
+        next_up(ln2),
+        1.0,
+        745.0,
+    ]
+    # 40,000 log-uniform arguments below ln(2), where the result is ln(-expm1(-a))
+    for _ in range(40_000):
+        v = math.ldexp(1.0 + rng.random(), rng.randint(-1022, -1))
+        if v <= ln2:
+            pts.append(v)
+    # 30,000 on each side of the switch at ln(2)
+    for _ in range(30_000):
+        pts.append(rng.uniform(0.25 * ln2, ln2))
+        pts.append(rng.uniform(ln2, 4.0 * ln2))
+    # 20,000 up to the underflow of exp(-a)
+    for _ in range(20_000):
+        pts.append(rng.uniform(4.0 * ln2, 745.0))
+    return pts
+
+
+# ============================================================================
+# Audit
+# ============================================================================
+
+
+def audit(name: str, points: list[float], kernel, exact, mirror=None) -> dict:
+    """Largest error of `kernel`, and how often its bits differ from those of `mirror`."""
     t0 = time.perf_counter()
     max_ulp = 0.0
     worst_x = 0.0
@@ -797,9 +762,10 @@ def run_benchmark(
     over_half = 0
     over_052 = 0
     over_1 = 0
-    for x in pts:
-        got = impl_fn(x)
-        ex = oracle_fn(x)
+    mismatches = 0
+    for x in points:
+        got = kernel(x)
+        ex = exact(mp.mpf(x))
         u = ulp_error(got, ex)
         if u > 0.5:
             over_half += 1
@@ -812,10 +778,11 @@ def run_benchmark(
             worst_x = x
             worst_got = got
             worst_exact = mp.nstr(ex, 22)
-    dt = time.perf_counter() - t0
-    return {
+        if mirror is not None and f64_to_u64(mirror(x)) != f64_to_u64(got):
+            mismatches += 1
+    row = {
         "name": name,
-        "n_points": len(pts),
+        "n_points": len(points),
         "max_ulp": max_ulp,
         "worst_x": worst_x,
         "worst_x_hex": f"0x{f64_to_u64(worst_x):016x}",
@@ -824,210 +791,146 @@ def run_benchmark(
         "count_gt_0.50_ulp": over_half,
         "count_gt_0.52_ulp": over_052,
         "count_gt_1.00_ulp": over_1,
-        "elapsed_s": round(dt, 2),
     }
+    if mirror is not None:
+        row["mirror_bit_mismatches"] = mismatches
+    print(
+        f"{name:<44} {len(points):>7} {max_ulp:>9.6f} {over_052:>6} {over_1:>5} "
+        f"{time.perf_counter() - t0:>6.1f}s  {row['worst_x_hex']}",
+        flush=True,
+    )
+    return row
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parent.parent
-    elem_path = repo_root / "crates/rgsafemath-core/src/elem.rs"
-    cert_path = script_dir / "certificates.json"
 
-    if not cert_path.exists():
-        print("certificates.json not found; run remez_certify.py first.", file=sys.stderr)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--lib",
+        type=Path,
+        default=None,
+        help="Path to compiled librgsafemath.so (default: target/release/librgsafemath.so if present)",
+    )
+    parser.add_argument(
+        "--elem",
+        type=Path,
+        default=repo_root / "crates/rgsafemath-core/src/elem.rs",
+        help="Path to crates/rgsafemath-core/src/elem.rs",
+    )
+    parser.add_argument(
+        "--cert",
+        type=Path,
+        default=script_dir / "certificates.json",
+        help="Path to certificates.json",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=script_dir / "ulp_report.json",
+        help="Output JSON report path",
+    )
+    args = parser.parse_args(argv)
+
+    lib_path = args.lib
+    if lib_path is None:
+        default_lib = repo_root / "target/release/librgsafemath.so"
+        if default_lib.exists():
+            lib_path = default_lib
+    if not args.cert.exists():
+        print(f"{args.cert} not found; run remez_certify.py first.", file=sys.stderr)
+        return 1
+    if lib_path is not None and not lib_path.exists():
+        print(f"Compiled library not found: {lib_path}", file=sys.stderr)
         return 1
 
-    cert = json.loads(cert_path.read_text(encoding="utf-8"))
-    panels, ln2_hi, ln2_lo = parse_existing_elem_rs(elem_path)
-    kernels_sollya = CertifiedKernels(cert, use_sollya_coeffs=True)
-    kernels_remez = CertifiedKernels(cert, use_sollya_coeffs=False)
+    cases = hard_cases()
+    cert = json.loads(args.cert.read_text(encoding="utf-8"))
+    logs = LogKernels(args.elem)
+    sollya = CertifiedKernels(cert, use_sollya_coeffs=True)
+    remez = CertifiedKernels(cert, use_sollya_coeffs=False)
 
+    # Deterministic point sets. All generators draw from one stream, in this order.
     rng = random.Random(20261214)
+    points = {
+        "ln_reduced": gen_ln_reduced_points(rng),
+        "ln_certified": gen_ln_certified_points(rng),
+        "ln1p_certified": gen_ln1p_points(rng),
+        "exp_certified": gen_exp_points(rng),
+        "expm1_certified": gen_expm1_points(rng),
+        "atan_certified": gen_atan_points(rng),
+        "half_minus_atan_over_pi": gen_acat_points(rng),
+        "log1mexp": gen_log1mexp_points(rng),
+    }
+    mirror = {
+        "ln_reduced": logs.ln_certified,  # ln_reduced is ln_certified on [1, 2)
+        "ln_certified": logs.ln_certified,
+        "ln1p_certified": logs.ln1p_certified,
+        "exp_certified": sollya.exp_certified,
+        "expm1_certified": sollya.expm1_certified,
+        "atan_certified": sollya.atan_certified,
+        "half_minus_atan_over_pi": sollya.half_minus_atan_over_pi,
+    }
 
-    # Pre-generate deterministic point sets (>= 100,000 points each)
-    pts_ln_red = gen_ln_reduced_points(rng)
-    pts_ln = gen_ln_certified_points(rng)
-    pts_ln1p = gen_ln1p_points(rng)
-    pts_exp = gen_exp_points(rng)
-    pts_expm1 = gen_expm1_points(rng)
-    pts_atan = gen_atan_points(rng)
-    pts_acat = gen_acat_points(rng)
-
-    mp_half = mp.mpf("0.5")
-    mp_pi = mp.pi
-
+    print(f"{'Kernel':<44} {'N':>7} {'Max ULP':>9} {'>0.52':>6} {'>1.0':>5} {'Time':>7}  Worst x")
+    print("-" * 104)
     results = []
+    for kernel, fn in mirror.items():
+        if kernel == "ln_reduced":
+            pts = points[kernel]
+            core = [m for m in pts if m >= 1.0625]
+            results.append(audit("elem::ln_reduced [1,2) ULP", pts, fn, EXACT[kernel]))
+            results.append(audit("elem::ln_reduced [1.0625,2) ULP", core, fn, EXACT[kernel]))
+        else:
+            results.append(audit(f"elem::{kernel}", points[kernel], fn, EXACT[kernel]))
 
-    # 1. Existing elem.rs audit (verbatim + diagnostic breakdown)
-    results.append(
-        run_benchmark(
-            "existing::ln_reduced [1,2) ULP",
-            pts_ln_red,
-            lambda m: ln_reduced_rs(m, panels, True),
-            lambda m: mp.log(mp.mpf(m)),
-        )
-    )
-    pts_ln_red_core = [m for m in pts_ln_red if m >= 1.0625]
-    results.append(
-        run_benchmark(
-            "existing::ln_reduced [1.0625,2) ULP",
-            pts_ln_red_core,
-            lambda m: ln_reduced_rs(m, panels, True),
-            lambda m: mp.log(mp.mpf(m)),
-        )
-    )
-    # Check max absolute error of existing ln_reduced against LN_POLY_ABS_BOUND = 6e-17
-    max_abs_ln_red = max(
-        float(abs(mp.mpf(ln_reduced_rs(m, panels, True)) - mp.log(mp.mpf(m))))
-        for m in pts_ln_red
-    )
-    print(f"Audit: existing::ln_reduced max |err| on [1, 2) = {max_abs_ln_red:.4e} (bound 6.0e-17)")
+    if lib_path is not None:
+        lib = ctypes.CDLL(str(lib_path))
+        for kernel in points:
+            # The C ABI has no ln_reduced of its own.
+            symbol = "ln_certified" if kernel == "ln_reduced" else kernel
+            fn = getattr(lib, f"rgsafemath_{symbol}")
+            fn.argtypes = [ctypes.c_double]
+            fn.restype = ctypes.c_double
+            for label, pts in (
+                (kernel, points[kernel]),
+                (f"{kernel} (hard cases)", cases[kernel]["inputs"]),
+            ):
+                results.append(
+                    audit(f"binary::{label}", pts, fn, EXACT[kernel], mirror.get(kernel))
+                )
 
-    results.append(
-        run_benchmark(
-            "existing::ln_certified (verbatim, BUG)",
-            pts_ln,
-            lambda x: ln_certified_rs(x, panels, ln2_hi, ln2_lo, True),
-            lambda x: mp.log(mp.mpf(x)),
-        )
-    )
-    results.append(
-        run_benchmark(
-            "existing::ln1p_certified (verbatim, BUG)",
-            pts_ln1p,
-            lambda t: ln1p_certified_rs(t, panels, ln2_hi, ln2_lo, True),
-            lambda t: mp.log1p(mp.mpf(t)),
-        )
-    )
-
-    # Diagnostic: verify exact ULP of ln_certified / ln1p_certified if ln1p_small
-    # fixes `t - h + f * (h + c)` -> `(t - h) + (f * h + c)` (where c = 2*f*w*p).
-    def ln1p_small_fixed(t: float, use_fma: bool = True) -> float:
-        f = t / (2.0 + t)
-        w = f * f
-        p = fma_op(1.0 / 13.0, w, 1.0 / 11.0, use_fma)
-        p = fma_op(p, w, 1.0 / 9.0, use_fma)
-        p = fma_op(p, w, 1.0 / 7.0, use_fma)
-        p = fma_op(p, w, 1.0 / 5.0, use_fma)
-        p = fma_op(p, w, 1.0 / 3.0, use_fma)
-        c = (2.0 * f) * (w * p)
-        h, h_lo = two_prod_op(0.5 * t, t, use_fma)
-        s, e = two_sum(t, -h)
-        return s + (e - h_lo + (f * h + c))
-
-    def ln_certified_fixed(x: float) -> float:
-        if 0.9375 <= x <= 1.0625:
-            return ln1p_small_fixed(x - 1.0, True)
-        return ln_certified_rs(x, panels, ln2_hi, ln2_lo, True)
-
-    def ln1p_certified_fixed(t: float) -> float:
-        if abs(t) <= 0.0625:
-            return ln1p_small_fixed(t, True)
-        s, err = two_sum(1.0, t)
-        return ln_certified_fixed(s) + err / s
-
-    results.append(
-        run_benchmark(
-            "fixed::ln_certified (ln1p_small fixed)",
-            pts_ln,
-            ln_certified_fixed,
-            lambda x: mp.log(mp.mpf(x)),
-        )
-    )
-    results.append(
-        run_benchmark(
-            "fixed::ln1p_certified (ln1p_small fixed)",
-            pts_ln1p,
-            ln1p_certified_fixed,
-            lambda t: mp.log1p(mp.mpf(t)),
-        )
-    )
-
-    # 2. Proposed kernels (FMA and non-FMA, Sollya coeffs)
-    for mode_label, use_fma in [("FMA", True), ("non-FMA", False)]:
+    for kernel in ("exp_certified", "expm1_certified", "atan_certified"):
         results.append(
-            run_benchmark(
-                f"proposed::exp_certified ({mode_label})",
-                pts_exp,
-                lambda x, f=use_fma: kernels_sollya.exp_certified(x, f),
-                lambda x: mp.exp(mp.mpf(x)),
-            )
-        )
-        results.append(
-            run_benchmark(
-                f"proposed::expm1_certified ({mode_label})",
-                pts_expm1,
-                lambda x, f=use_fma: kernels_sollya.expm1_certified(x, f),
-                lambda x: mp.expm1(mp.mpf(x)),
-            )
-        )
-        results.append(
-            run_benchmark(
-                f"proposed::atan_certified ({mode_label})",
-                pts_atan,
-                lambda x, f=use_fma: kernels_sollya.atan_certified(x, f),
-                lambda x: mp.atan(mp.mpf(x)),
-            )
-        )
-        results.append(
-            run_benchmark(
-                f"proposed::half_minus_atan_over_pi ({mode_label})",
-                pts_acat,
-                lambda t, f=use_fma: kernels_sollya.half_minus_atan_over_pi(t, f),
-                lambda t: mp.atan(mp.mpf(1) / mp.mpf(t)) / mp_pi
-                if t > 1.0
-                else (
-                    mp.mpf(1) - mp.atan(mp.mpf(1) / mp.mpf(-t)) / mp_pi
-                    if t < -1.0
-                    else mp_half - mp.atan(mp.mpf(t)) / mp_pi
-                ),
+            audit(
+                f"remez_fallback::{kernel} (25k)",
+                points[kernel][:25_000],
+                getattr(remez, kernel),
+                EXACT[kernel],
             )
         )
 
-    # 3. Also verify pure-mpmath Remez fallback coeffs on 25,000 points each
-    results.append(
-        run_benchmark(
-            "remez_fallback::exp_certified (FMA, 25k)",
-            pts_exp[:25_000],
-            lambda x: kernels_remez.exp_certified(x, True),
-            lambda x: mp.exp(mp.mpf(x)),
-        )
-    )
-    results.append(
-        run_benchmark(
-            "remez_fallback::expm1_certified (FMA, 25k)",
-            pts_expm1[:25_000],
-            lambda x: kernels_remez.expm1_certified(x, True),
-            lambda x: mp.expm1(mp.mpf(x)),
-        )
-    )
-    results.append(
-        run_benchmark(
-            "remez_fallback::atan_certified (FMA, 25k)",
-            pts_atan[:25_000],
-            lambda x: kernels_remez.atan_certified(x, True),
-            lambda x: mp.atan(mp.mpf(x)),
-        )
-    )
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    print(f"\nWrote ULP verification report: {args.out}")
 
-    # Print formatted table
-    print(f"{'Kernel':<46} {'N':>8} {'Max ULP':>10} {'>0.52':>7} {'>1.0':>6} {'Time':>6}")
-    print("-" * 90)
+    status = 0
     for r in results:
-        print(
-            f"{r['name']:<46} {r['n_points']:>8} {r['max_ulp']:>10.6f} "
-            f"{r['count_gt_0.52_ulp']:>7} {r['count_gt_1.00_ulp']:>6} {r['elapsed_s']:>5.1f}s"
-        )
-        print(f"    worst x = {r['worst_x']!r} ({r['worst_x_hex']})")
-
-    out_path = script_dir / "ulp_report.json"
-    out_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    print(f"\nWrote ULP verification report: {out_path}")
-    return 0
+        origin, label = r["name"].split("::")
+        limit = cases[label.split(" ")[0]]["max_ulp"]
+        # The Remez fallback coefficients are a cross-check, not a shipped kernel.
+        if origin != "remez_fallback" and r["max_ulp"] > limit:
+            print(f"{r['name']}: {r['max_ulp']:.6f} ULP exceeds {limit} ULP", file=sys.stderr)
+            status = 1
+        if r.get("mirror_bit_mismatches", 0):
+            print(
+                f"{r['name']}: {r['mirror_bit_mismatches']} results differ from the mirror",
+                file=sys.stderr,
+            )
+            status = 1
+    return status
 
 
 if __name__ == "__main__":
-    import sys
-
     raise SystemExit(main())

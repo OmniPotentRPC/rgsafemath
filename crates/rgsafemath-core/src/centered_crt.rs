@@ -14,7 +14,7 @@
 //!    ambiguity), split-K rank-invariant residue reduction before rounding, and
 //!    measured crossover dispatch to [`crate::exact::gemm_exact_residual`].
 
-use crate::cert::{decode_f64, exact_dot_f64};
+use crate::cert::{decode_f64, exact_dot_f64, round_dyadic_limbs};
 use crate::dispatch::ExactGemmArm;
 #[cfg(feature = "std")]
 use crate::dispatch::context_features;
@@ -22,7 +22,6 @@ use crate::exact::{
     DenseResidualError, ExactResidualEngine, gemm_exact_residual,
     sparse_live_fraction_exceeds_cutoff,
 };
-use crate::siam::ldexp_f64;
 use alloc::{vec, vec::Vec};
 
 /// Pairwise-coprime moduli shared with the Q16.112 GPU/CPU Ozaki-II sequence.
@@ -1873,69 +1872,18 @@ fn limbs8_sub_in_place(a: &mut Limbs8, b: &Limbs8, nlimbs: usize) {
     }
 }
 
-#[inline]
-fn limbs8_get_bit(a: &Limbs8, idx: i32, nlimbs: usize) -> bool {
-    if idx < 0 {
-        return false;
-    }
-    let w = (idx as usize) / 64;
-    if w >= nlimbs {
-        return false;
-    }
-    ((a[w] >> ((idx as u32) & 63)) & 1) != 0
-}
-
-#[inline]
-fn limbs8_has_sticky(a: &Limbs8, exclusive: i32, nlimbs: usize) -> bool {
-    if exclusive <= 0 {
-        return false;
-    }
-    let q = (exclusive as usize) / 64;
-    let r = (exclusive as u32) & 63;
-    let lim = q.min(nlimbs);
-    for &word in &a[..lim] {
-        if word != 0 {
-            return true;
-        }
-    }
-    r != 0 && q < nlimbs && (a[q] & ((1u64 << r) - 1)) != 0
-}
-
 fn round_signed_limbs8_to_f64(mut a: Limbs8, e: i32, nlimbs: usize) -> f64 {
+    let a = &mut a[..nlimbs];
     let neg = (a[nlimbs - 1] >> 63) != 0;
     if neg {
         let mut cy = 1u64;
-        for word in &mut a[..nlimbs] {
+        for word in a.iter_mut() {
             let (v, ov) = (!*word).overflowing_add(cy);
             *word = v;
             cy = u64::from(ov);
         }
     }
-    for word in &mut a[nlimbs..8] {
-        *word = 0;
-    }
-    let bits = limbs8_bit_len(&a) as i32;
-    if bits == 0 {
-        return 0.0;
-    }
-    let sh = (bits - 53).max(-1074 - e).max(0);
-    if sh > bits {
-        return if neg { -0.0 } else { 0.0 };
-    }
-    let w = (sh as usize) / 64;
-    let r = (sh as u32) & 63;
-    let mut q = if w < nlimbs { a[w] >> r } else { 0 };
-    if r != 0 && w + 1 < nlimbs {
-        q |= a[w + 1] << (64 - r);
-    }
-    if sh > 0
-        && limbs8_get_bit(&a, sh - 1, nlimbs)
-        && ((q & 1) == 1 || limbs8_has_sticky(&a, sh - 1, nlimbs))
-    {
-        q += 1;
-    }
-    let v = ldexp_f64(q as f64, e + sh);
-    if neg { -v } else { v }
+    round_dyadic_limbs(a, e, neg)
 }
 
 #[inline]
@@ -2837,6 +2785,7 @@ fn execute_exact_arm_into(
 mod tests {
     use super::*;
     use crate::cert::exact_dot_f64;
+    use crate::siam::ldexp_f64;
 
     fn i128_oracle(a: &[i64], b: &[i64], m: usize, k: usize, n: usize) -> Vec<i128> {
         let mut out = vec![0i128; m * n];

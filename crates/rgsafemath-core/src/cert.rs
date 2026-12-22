@@ -977,50 +977,54 @@ impl BigUInt {
 
 /// Round a little-endian unsigned magnitude times a power of two, then apply the sign.
 pub(crate) fn round_dyadic_limbs(limbs: &[u64], exp2: i32, neg: bool) -> f64 {
-    let sign = (neg as u64) << 63;
     let Some(top) = limbs.iter().rposition(|&w| w != 0) else {
-        return f64::from_bits(sign);
+        return round_u128(0, exp2, neg);
     };
-    let bl = (64 * top + 64 - limbs[top].leading_zeros() as usize) as i32;
-    let e = exp2 + bl - 1;
-    if e > 1023 {
-        return f64::from_bits(sign | (0x7ff_u64 << 52));
+    let Some(low) = top.checked_sub(1) else {
+        return round_u128(u128::from(limbs[0]), exp2, neg);
+    };
+    // The two highest limbs hold at least 65 bits, so the rest only decides ties.
+    let sticky = limbs[..low].iter().any(|&w| w != 0);
+    let magnitude = u128::from(limbs[top]) << 64 | u128::from(limbs[low] | u64::from(sticky));
+    round_u128(magnitude, exp2 + 64 * low as i32, neg)
+}
+
+/// `magnitude * 2^exp` rounded to nearest, ties to even, with the sign of `neg`.
+///
+/// If the magnitude has more than 54 bits, bit 0 may stand for anything nonzero below it.
+#[inline]
+pub(crate) fn round_u128(magnitude: u128, exp: i32, neg: bool) -> f64 {
+    let zeros = magnitude.leading_zeros();
+    // The exponent field of the result, if it is a normal number.
+    let field = exp + 127 - zeros as i32 + 1023;
+    if magnitude == 0 || !(1..2047).contains(&field) {
+        return round_u128_outside(magnitude, field, neg);
     }
-    let lsb = if e >= -1022 { bl - 53 } else { -1074 - exp2 };
-    let word = |i: usize| limbs.get(i).copied().unwrap_or(0);
-    let mut m = if lsb <= 0 {
-        word(0) << (-lsb as u32)
+    let top = magnitude << zeros;
+    let kept = (top >> 75) as u64;
+    let up = (top << 53) | u128::from(kept & 1) > 1 << 127;
+    // The highest kept bit adds one to the field, and so does a carry out of the rounding.
+    let bits = (((field - 1) as u64) << 52) + kept + u64::from(up);
+    f64::from_bits(bits | u64::from(neg) << 63)
+}
+
+/// [`round_u128`] for zero, and for an exponent field outside the normal numbers.
+#[cold]
+fn round_u128_outside(magnitude: u128, field: i32, neg: bool) -> f64 {
+    let bits = if magnitude == 0 {
+        0
+    } else if field > 0 {
+        0x7ff << 52
     } else {
-        let shift = lsb as usize;
-        let r = shift % 64;
-        let w = shift / 64;
-        let mut q = word(w) >> r;
-        if r != 0 {
-            q |= word(w + 1) << (64 - r);
-        }
-        let half = shift - 1;
-        let h = half / 64;
-        let hr = half % 64;
-        let hw = word(h);
-        if (hw >> hr) & 1 != 0 {
-            let sticky = hw & ((1_u64 << hr) - 1) != 0 || limbs.iter().take(h).any(|&v| v != 0);
-            q += u64::from(sticky || (q & 1) != 0);
-        }
-        q
+        // Bit 0 of a subnormal number, or of the smallest normal one, is `drop` places up.
+        let top = magnitude << magnitude.leading_zeros();
+        let drop = (76 - field) as u32;
+        let kept = top.checked_shr(drop).unwrap_or(0) as u64;
+        let rest = top.checked_shl(128_u32.saturating_sub(drop)).unwrap_or(0);
+        let up = drop <= 128 && rest | u128::from(kept & 1) > 1 << 127;
+        kept + u64::from(up)
     };
-    let mut biased = if e >= -1022 { e + 1023 } else { 0 };
-    if biased == 0 {
-        if m >= 1_u64 << 52 {
-            biased = 1;
-        }
-    } else if m >= 1_u64 << 53 {
-        m >>= 1;
-        biased += 1;
-        if biased == 2047 {
-            return f64::from_bits(sign | (0x7ff_u64 << 52));
-        }
-    }
-    f64::from_bits(sign | ((biased as u64) << 52) | (m & ((1_u64 << 52) - 1)))
+    f64::from_bits(bits | u64::from(neg) << 63)
 }
 
 /// Decompose a finite `f64` into exact `(neg, significand_u64, exp2_i32)`
@@ -1116,6 +1120,62 @@ mod tests {
     fn exact_oracle_handles_extreme_cancellation() {
         let v = [1.0e100, 1.0e50, 1.0, 1.0e-50, -1.0e100, -1.0e50, -1.0];
         assert_eq!(exact_sum_f64(&v), 1.0e-50);
+    }
+
+    #[test]
+    fn rounding_matches_the_hardware() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let power = |exp: i32| f64::from_bits(((exp + 1023) as u64) << 52);
+        for _ in 0..100_000 {
+            // Zeros at the end make ties.
+            let x = (u128::from(next()) << 64 | u128::from(next())) >> (next() % 128);
+            let x = x & u128::MAX << (next() % 128);
+            let want = x as f64;
+            assert_eq!(round_u128(x, 0, false).to_bits(), want.to_bits(), "{x:#x}");
+            let want = -(want * power(900));
+            assert_eq!(round_u128(x, 900, true).to_bits(), want.to_bits(), "{x:#x}");
+            // Of these two factors only the second rounds, into the subnormal numbers.
+            let y = (x >> 75) as u64;
+            let exp = (next() % 64) as i32;
+            let want = y as f64 * power(-1000) * power(-70 - exp);
+            let got = round_u128(u128::from(y), -1070 - exp, false);
+            assert_eq!(got.to_bits(), want.to_bits(), "{y:#x} * 2^{}", -1070 - exp);
+        }
+    }
+
+    #[test]
+    fn low_limbs_break_ties() {
+        for (kept, even) in [(1_u64 << 52, 1_u64 << 52), ((1 << 52) + 1, (1 << 52) + 2)] {
+            let tie = 2 * kept + 1;
+            for shift in 1..=190 {
+                let (word, bit) = (shift / 64, shift % 64);
+                let mut limbs = [0_u64; 4];
+                limbs[word] = tie << bit;
+                if bit != 0 {
+                    limbs[word + 1] = tie >> (64 - bit);
+                }
+                let round = |limbs: &[u64]| round_dyadic_limbs(limbs, -(shift as i32) - 1, false);
+                assert_eq!(round(&limbs), even as f64);
+                let mut above = limbs;
+                above[0] += 1;
+                assert_eq!(round(&above), (kept + 1) as f64);
+                let mut below = limbs;
+                for limb in &mut below {
+                    let borrow = *limb == 0;
+                    *limb = limb.wrapping_sub(1);
+                    if !borrow {
+                        break;
+                    }
+                }
+                assert_eq!(round(&below), kept as f64);
+            }
+        }
     }
 
     #[test]

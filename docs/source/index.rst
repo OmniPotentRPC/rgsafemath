@@ -63,9 +63,9 @@ rgsafemath
        <div class="rgsm-metric-sub">L40S (27.5-34.6 TF/s) &amp; RTX 5070 (14.6-19.8 TF/s); 12.5-16.9x GFLOP/J</div>
      </div>
      <div class="rgsm-metric-card">
-       <div class="rgsm-metric-value">1.7650 ULP</div>
-       <div class="rgsm-metric-label">216-Bit Audited Kernels</div>
-       <div class="rgsm-metric-sub">17 no_std elementary &amp; special functions; erfcx &lt;= 0.5074 ULP, ln1p observed max 1.7650 ULP</div>
+       <div class="rgsm-metric-value">0.519 ULP</div>
+       <div class="rgsm-metric-label">Largest Error Found</div>
+       <div class="rgsm-metric-sub">20 no_std elementary &amp; special functions, each searched with 10^8 random inputs per interval and checked against 256-bit mpmath</div>
      </div>
      <div class="rgsm-metric-card">
        <div class="rgsm-metric-value">21 repos</div>
@@ -93,7 +93,7 @@ See :doc:`explanation/ozaki_and_hardware` or pick a question below.
      </a>
      <a class="rgsm-qa-card" href="explanation/ozaki_and_hardware.html#two-buckets">
        <p class="rgsm-qa-q">Is rgsafemath just FP64 emulation?</p>
-       <p class="rgsm-qa-a">No. Six of seven layers run natively (SIMD EFTs, <code>ReproAcc</code>, special functions (erfcx &lt;= 0.5074 ULP; ln1p observed max 1.7650 ULP), Kahan/SIAM <code>siam.rs</code>, intervals, MPI/UCX/ML bindings). Layer 7 also beats software FP64 double-double on A100 (2.69x) and MI210 (1.64x).</p>
+       <p class="rgsm-qa-a">No. Six of seven layers run natively (SIMD EFTs, <code>ReproAcc</code>, special functions, Kahan/SIAM <code>siam.rs</code>, intervals, MPI/UCX/ML bindings). Layer 7 also beats software FP64 double-double on A100 (2.69x) and MI210 (1.64x).</p>
      </a>
      <a class="rgsm-qa-card" href="explanation/ozaki_and_hardware.html#hardware-instructions">
        <p class="rgsm-qa-q">What instructions beyond MMA are supported?</p>
@@ -101,7 +101,7 @@ See :doc:`explanation/ozaki_and_hardware` or pick a question below.
      </a>
      <a class="rgsm-qa-card" href="explanation/ozaki_and_hardware.html#hardware-instructions">
        <p class="rgsm-qa-q">Are vector special functions INT8-emulated on L40S?</p>
-       <p class="rgsm-qa-a">No (explicit caveat). <code>erfcx</code>, <code>exp</code>, <code>lambert_w</code>, <code>phi1/2</code>, and <code>sum2</code>/<code>dot2</code> run explicit non-contracted FP64 (<code>--fmad=false</code>) on GPU and SIMD/Highway on CPU to guarantee 0-bit CPU == GPU determinism and &lt;= 0.9407 ULP, with erfcx &lt;= 0.5074 ULP.</p>
+       <p class="rgsm-qa-a">No. <code>erfcx</code>, its derivative, <code>sum2</code> and <code>dot2</code> run on the FP64 units of the GPU without contraction (<code>--fmad=false</code>). <code>erfcx</code> and its derivative return the bits of the CPU kernels. The other special functions run on the CPU, with SIMD or Google Highway.</p>
      </a>
      <a class="rgsm-qa-card" href="reference/kernels.html">
        <p class="rgsm-qa-q">How does this compare with CUB gpu_to_gpu, vanilla xsum, and GEMMul8?</p>
@@ -139,7 +139,7 @@ GPU ``ReproAcc`` stays at 0 ULP and order-invariant at N=1e5, 1e6, 1e7.
       :link-type: doc
 
       AVX-512F, AVX2+FMA, NEON, and single-source Google Highway
-      (SSE4..SVE2/RVV). ``sum2`` reaches **11.08 Gelem/s** (3.93x faster than
+      (SSE2 to AVX-512, NEON, SVE). ``sum2`` reaches **11.08 Gelem/s** (3.93x faster than
       plain scalar at 106-bit precision).
 
    .. grid-item-card:: 2. CPU Ozaki-II CRT (6x21-bit)
@@ -154,10 +154,10 @@ GPU ``ReproAcc`` stays at 0 ULP and order-invariant at N=1e5, 1e6, 1e7.
       :link: reference/kernels
       :link-type: doc
 
-      17 ``no_std`` kernels audited on the compiled ``.so``: ``erfcx``
-      (0.507 ULP; scalar 74.7 ns/call, SIMD slice 11.45 ns/call), ``exp``
-      (0.501 ULP), ``lambert_w0/wm1``,
-      ``phi1/2``, ``sinpi/cospi``, ``log_sum_exp``.
+      ``no_std`` kernels searched for their worst inputs: ``erfcx``
+      (0.510 ULP; slice 6.7 ns per value), ``exp`` (0.502 ULP; 0.53 ns),
+      ``ln``, ``erf``, ``lambert_w0/wm1``, ``phi1/2``, ``sinpi/cospi``,
+      ``log_sum_exp``.
 
    .. grid-item-card:: 4. Tight 1-ULP Intervals & Dyadic Oracle
       :link: explanation/architecture_and_math

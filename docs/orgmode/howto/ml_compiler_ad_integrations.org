@@ -23,8 +23,11 @@ Forward mode uses =__enzyme_register_derivative_*=.
 Reverse mode uses =__enzyme_register_gradient_*=.
 Registered kernels include:
 
-- =erfcx_certified=: 106-bit EFT plus asymptotic tail valid to =x = 1e150=.
-  It reaches =1.79e-16= relative derivative error at =x = 1e6=.
+- =erfcx_certified=: the rule calls =rgsafemath_erfcx_deriv_slice=.
+  The JAX and PyTorch rules call it too, and the CUDA kernel has the same steps.
+  From =x = 10= on it sums the asymptotic series, within 0.51 ULP.
+  Below 10 it forms =2 x y - 2/sqrt(pi)= from the given =y = erfcx(x)=.
+  The rounding error of =y= then shows, up to about 2e-14 near 10.
 - =lambert_w0_certified= and =phi1_certified=: singularity-free at =z = 0=.
 - =repro_sum=, =sum2=, =dot2=, and =log_sum_exp_certified=.
   The last provides an exact compensated softmax pullback.
@@ -98,14 +101,16 @@ It is not a device-contract result, and it is not an =xsum= timing.
 * Portable multi-ISA SIMD via Google Highway (=include/rgsafemath_highway.h=)
 
 C and C++ consumers can use portable runtime-dispatched SIMD via Google Highway.
-This covers every CPU ISA without maintaining per-ISA hand-written intrinsics.
+Highway compiles the same source once for each instruction set.
 =integrations/highway/rgsafemath_highway.cc= builds on =hn::*= primitives.
 It dispatches via =HWY_DYNAMIC_DISPATCH= across reductions and special slices.
 Implemented kernels: =sum2=, =dot2=, =erfcx_slice=, and =exp_slice=.
 Also included: =phi1_slice=, =phi2_slice=, and =log_sum_exp=.
-One translation unit (=-ffp-contract=off -O3=) covers all target ISAs.
-It emits SSE4, AVX2, AVX-512, AVX3_ZEN4, AArch64 NEON, and SVE/SVE2.
-It also covers RISC-V RVV, WASM SIMD128, and scalar variants:
+One translation unit (=-ffp-contract=off -O3=) holds the code of every target.
+The test compares each kernel with the Rust one on every target of the CPU.
+All bits agree with Highway 1.0.7 and 1.4.0 on AVX-512, AVX2 and SSE.
+They also agree under emulation on NEON, and on SVE with 128 to 1024 bits.
+Other targets, such as RISC-V, have not been tested.
 
 #+begin_src bash
 # CMake
@@ -115,7 +120,5 @@ meson setup build -Dwith_highway=auto && meson compile -C build && meson test -C
 #+end_src
 
 On AMD Ryzen 9 9950X, Highway auto-selects =AVX3_ZEN4=.
-It hits *0 ULP* vs certified Rust on =erfcx=, =phi1=, =sum2=, and =dot2=.
-It also hits *0 ULP* on =log_sum_exp= and <= 1 ULP on =exp= and =phi2=.
-Measured rates are *0.26 ns/call* (=phi1=) and *0.84 ns/call* (=exp=).
-Also *1.78 ns/elem* (=log_sum_exp=) and *11.6 ns/call* (=erfcx=).
+One value of =phi1= takes 0.27 ns, of =exp= 1.0 ns and of =erfcx= 9.2 ns.
+One term of =log_sum_exp= takes 2.0 ns.

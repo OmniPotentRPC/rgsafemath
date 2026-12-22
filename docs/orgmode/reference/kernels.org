@@ -31,32 +31,64 @@ runtime AVX-512F dispatch):
 | =cospi_certified= | 1024 | 5.09 us | 4.97 ns/call | 0.605 ULP (IEEE 754-2019 exact zeros) |
 | =log_sum_exp_certified= | 1024 | 7.57 us | 7.39 ns/elem | Blanchard--Higham--Higham + SIMD Sum2 |
 
-* Sollya 8.0, AAA/Mobius, and 216-bit mpmath ULP certification
+* Accuracy of the scalar kernels
 
-Compiled =librgsafemath.so= is audited against 210--216-bit =mpmath=.
-Audits run =scripts/certify/verify_ulp.py=.
-Binary checks also run =scripts/certify/audit_v020_binary_ulp.py=.
-Logarithm maxima are observed peaks of current =elem.rs= under hardware FMA:
+The table lists the largest error that a search found, in ULP.
+It is a measurement, not a proved bound.
 
-| Kernel | Domain / points | Max ULP | Poly / Rational supnorm |
-|--------+-----------------+---------+-------------------------|
-| =exp_certified= | 110,909 (incl. subnormals) | 0.5009 | 1.35e-19 |
-| =expm1_certified= | 100,006 | 0.5108 | 1.20e-20 |
-| =atan_certified= | 100,216 | 0.5000 | 2.00e-22 |
-| =half_minus_atan_over_pi= | 100,246 (up to =3.9e300=) | 0.5000 | 2.00e-22 |
-| =ln_reduced= | =[1, 2)= | 0.9881 | 6.00e-17 |
-| =ln_certified= | Full binary64 | 1.4061 | 6.00e-17 |
-| =ln1p_certified= | =(-1, inf)= | 1.7650 | 6.00e-17 |
-| =erfcx_certified= | 7,001 on =[0, 1e150]= | 0.5074 | 1.09e-18 (Mobius (11,11)) |
-| =erfc_certified= | 5,000 on =[-5, 27.25]= | 0.6181 | 1.09e-18 (subnormal-exact) |
-| =erf_certified= | 4,001 on =[-6, 6]= | 0.7421 | 6.66e-20 (Sollya deg-19) |
-| =lambert_w0_certified= | 6,501 on =[-1/e, 1e100]= | 0.5089 | DD Halley + Puiseux-EFT |
-| =lambert_wm1_certified= | 4,500 on =[-1/e, -1e-300]= | 0.9407 | DD Halley + Puiseux-EFT |
-| =phi1_certified= | 4,001 on =[-50, 50]= | 0.5163 | 1.24e-17 (Sollya deg-12) |
-| =phi2_certified= | 4,001 on =[-50, 50]= | 0.5120 | 1.80e-18 (Sollya deg-12) |
-| =sinpi_certified= | 3,583 on =[-1e6, 1e6]= | 0.6052 | 1.98e-18 (Sollya deg-13) |
-| =cospi_certified= | 3,583 on =[-1e6, 1e6]= | 0.6052 | 2.86e-19 (Sollya deg-12) |
-| =log_add_exp_certified= | 3,004 pairs on =[-1000, 1000]= | 0.4996 | 100% correctly rounded |
+=scripts/certify/sweep_hard_cases.c= draws binary64 numbers uniformly from the
+bit patterns of an interval, so every binade gets the same share.
+It draws 10^8 numbers from each of 134 intervals.
+The intervals end where a kernel changes its algorithm.
+=hard_cases.json= keeps the worst inputs of each kernel.
+
+Two scripts evaluate these inputs and a grid again, against 256-bit =mpmath=:
+=verify_ulp.py= for the elementary kernels and =audit_v020_binary_ulp.py= for
+the special kernels.
+They fail above the stated maximum.
+=tests/certified_hard_cases.rs= repeats the inputs in =cargo test=.
+
+| Kernel | Inputs searched | Largest error | Stated maximum |
+|--------+-----------------+---------------+----------------|
+| =ln_certified=, =ln_reduced= | every positive number | 0.5001 | 0.501 |
+| =ln1p_certified= | above -1, from 2^-30 in magnitude | 0.5001 | 0.501 |
+| =exp_certified= | -745.13 to 709.78 | 0.5013 | 0.502 |
+| =expm1_certified= | -39 to 709.78 | 0.5013 | 0.502 |
+| =atan_certified= | 2^-54 to 1e18 | 0.5002 | 0.501 |
+| =half_minus_atan_over_pi= | -1e18 to the largest number | 0.5003 | 0.501 |
+| =log1mexp= | 2^-1022 to 708 | 0.5013 | 0.502 |
+| =log_sinh_positive= | every positive number outside 0.85 to 0.92 | 0.5001 | 0.501 |
+| =log_add_exp_certified= | -745 to 745 and 2^-6 | 0.5001 | 0.501 |
+| =erf_certified= | 2^-1022 to 6 | 0.5043 | 0.505 |
+| =erfc_certified= | -6.5 to 27.22 | 0.5108 | 0.511 |
+| =erfcx_certified= | -26.6 to 1e150 | 0.5098 | 0.510 |
+| =erfcx_deriv= | 10 to 1e152 | 0.5092 | 0.510 |
+| =lambert_w0_certified= | -1/e to the largest number | 0.5186 | 0.519 |
+| =lambert_wm1_certified= | -1/e to the largest negative number | 0.5087 | 0.509 |
+| =phi1_certified= | -1e300 to 716.35 | 0.5182 | 0.519 |
+| =phi2_certified= | -1e150 to 722.9 | 0.5077 | 0.508 |
+| =sinpi_certified= | 2^-1074 to 2^52 | 0.5106 | 0.511 |
+| =cospi_certified= | 2^-54 to 2^52 | 0.5108 | 0.511 |
+| =sinhc_pair_certified=, sinh(x)/x | 2^-30 to 717 | 0.5135 | 0.514 |
+| =sinhc_pair_certified=, (x cosh(x) - sinh(x))/x^3 | 2^-30 to 723.6 | 0.5092 | 0.510 |
+
+Some results have no such figure:
+
+- =log_sinh_positive= is zero at asinh(1), about 0.8814, and
+  =log_add_exp_certified= can cancel to zero.
+  Near a zero the relative error is not bounded.
+- =erfcx_deriv= subtracts two terms below 10.
+  Its relative error there is at most 2e-16 for negative arguments.
+  For positive ones it grows with the argument, to about 2e-14 at 10.
+- =log_sum_exp_certified= rounds several times and can be off by a few ULP.
+
+The constants come from two places.
+=kernel_tables_derive.py= computes the logarithm table and the polynomials of
+=erf=, =phi1=, =phi2=, =sinpi=, =cospi= and =sinhc_pair=.
+It records their relative errors in =kernel_tables.json=.
+=remez_certify.py= does the same for =exp=, =expm1= and =atan= in
+=certificates.json=.
+The rational function of =erfcx= has a relative error below 1.1e-18.
 
 * Polyglot API parity
 
@@ -70,6 +102,7 @@ A cell of =--= marks kernels not wrapped in Fortran.
 |--------+------+-----+-------+--------------+--------|
 | EFT | =sum2=, =dot2= | =rgsafemath_sum2= | =span= =sum2= | =sum2= | =sum2= |
 | SIMD slice | =erfcx_certified_slice= | =rgsafemath_erfcx_slice= | =span= =erfcx_certified_slice= | =erfcx_certified_slice= | =erfcx_certified_slice= |
+| Derivative | =erfcx_deriv= | =rgsafemath_erfcx_deriv_slice= | =span= =erfcx_deriv_slice= | =erfcx_deriv_slice= | =erfcx_deriv_slice= |
 | sincospi slice | =sincospi_certified_slice= | =rgsafemath_sincospi_slice= | =span= =sincospi_certified_slice= | =sincospi_certified_slice= | =sincospi_certified_slice= |
 | ReproAcc | =repro_sum= | =rgsafemath_repro_sum= | =span= =repro_sum= | =repro_sum= | =repro_sum= |
 | Ozaki-II | =ozaki2_gemm= | =rgsafemath_ozaki2_gemm= | =ozaki2_gemm= | =ozaki2_dot= | =ozaki2_gemm= |
@@ -94,6 +127,7 @@ A cell of =--= marks kernels not wrapped in Fortran.
   =exp_certified=, =exp_certified_slice=, =expm1_certified=,
   =atan_certified=, =half_minus_atan_over_pi=, =one_minus_sum=.
 - =rgsafemath_core::special=: =erfcx_certified= and =erfcx_certified_slice=.
+  Its derivative: =erfcx_deriv= and =erfcx_deriv_slice=.
   Error functions: =erfc_certified= and =erf_certified=.
   Lambert W: =lambert_w0_certified= and =lambert_wm1_certified=.
   Exponential integrators: =phi1_certified= and =phi1_certified_slice=.
@@ -119,6 +153,7 @@ A cell of =--= marks kernels not wrapped in Fortran.
   Integer CRT: =centered_crt_gemm_i64= and =centered_crt_recommended_mode=.
   Dispatch: =exact_gemm_dispatch=,
   =exact_gemm_dispatch_colmajor=, and =output_lattice_exact_gemm=.
+  Both dispatch functions have an =_into= form that writes to a given slice.
   Residues: =output_lattice_pack_residues=, =output_lattice_mod_add_inplace=.
   Finalize: =output_lattice_finalize_from_residues=.
 - =rgsafemath_core::tuned_profiles=: =CpuTunedProfile=, =GpuTunedProfile=,
@@ -192,19 +227,21 @@ Measured on AMD Ryzen 9 9950X (OpenMPI 5 + UCX, GNU MPFR-106, Google Highway
 |-----------+---------------+--------+--------------------------|
 | =repro_sum= (AVX-512F SIMD) | N=65,536 | 32.70 us (2.00 Gelem/s) | Faster than plain 53-bit sum (36.49 us); bit-exact |
 | =ozaki2_gemm= (6x21-bit AVX-512F) | n=64 / n=128 | 341.6 us / 1.65 ms (131x vs MPFR-106) | max_diff = 0 vs MPFR-106 |
-| =erfcx_certified_slice= (AVX-512F / Hwy) | N=1,024 | 11.73 us / 11.89 us (11.5 ns/call) | 0 ULP Hwy vs Rust; ~22,000x vs MPFR-106 |
-| =exp_certified_slice= (AVX-512F / Hwy) | N=1,024 | 1.34 us / 0.86 us (0.84--1.30 ns/call) | <= 1 ULP Hwy vs Rust (10.6--16.4x vs scalar) |
-| =phi1_certified_slice= (AVX-512F / Hwy) | N=1,024 | 0.43 us / 0.27 us (0.26--0.42 ns/call) | 0 ULP Hwy vs Rust (5.6--9.0x vs scalar) |
-| =log_sum_exp_certified= (SIMD / Hwy) | N=1,024 | 3.21 us / 1.82 us (1.78--3.14 ns/elem) | 0 ULP Hwy vs Rust (2.4--4.2x vs scalar) |
+| =erfcx_certified_slice= (AVX-512F / Hwy) | N=1,024 | 6.7 / 9.2 ns per value | Same bits |
+| =exp_certified_slice= (AVX-512F / Hwy) | N=1,024 | 0.53 / 1.0 ns per value | Same bits |
+| =phi1_certified_slice= (AVX-512F / Hwy) | N=1,024 | 0.26 / 0.27 ns per value | Same bits |
+| =log_sum_exp_certified= (AVX-512F / Hwy) | N=4,096 / 1,024 | 2.1 / 2.0 ns per term | Same bits |
 | =Eigen<dd64>= GEMM | n=128 | 13.06 ms (16.5x vs MPFR-106) | max_diff = 0 vs MPFR-106 |
 | Hilbert LU (=Eigen<dd64>=) | n=12, 14, 16 | 4.28e-17, 2.55e-14, 1.41e-10 | =Eigen<double>= fails (0.21--16.1) |
 | =ReproAcc= =MPI_Op= scaling | N=16.8M, P=1..16 | 66.65 ms -> 9.59 ms (6.95x) | Bit-exact =0x420861d10850d382= |
 | =LD_PRELOAD= PMPI drop-in | P=1..16 | Exact pi (=0x400921fb54442d18=) | Plain binary gives 4.0 (27% err) |
 | Direct UCX UCP (Tag + AM) | N=4.19M, P=1..16 | 3.585 ms AM at P=16 (< MPI) | Bit-exact across all 3 transports |
 | Cap'n Proto =ReproAccFrame= | 576 B wire | 161.5 ns / merge | Order-invariant 4-worker merge |
-| Enzyme AD =d/dx erfcx(1e6)= | fwd & rev | rel err 1.79e-16 | Naive AD rel err 4.56e-5 |
+| Enzyme AD =d/dx erfcx(1e6)= | fwd & rev | 0.51 ULP at most | Naive AD rel err 4.56e-5 |
 | JAX XLA FFI =sum2= (=jit=) | N=65,536 | 9.83 us (1.09x vs =jnp.sum=) | Bit-exact with =torch.compile= |
 
+The rows of =erfcx=, =exp=, =phi1=, =log_sum_exp= and Enzyme are from v0.11.0.
+Their arguments lie in the range that the vector code covers.
 The =repro_sum= row is the v0.4.0 AVX-512F measurement at =N = 65536=.
 It is not the single-pass 4096-bucket comparison against Neal's =xsum_large=.
 That comparison is =benchmarks/results/xsum_parity_9950x.json=.

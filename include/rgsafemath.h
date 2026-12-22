@@ -230,7 +230,19 @@ int32_t rgsafemath_gram_upper_f64_simd(
 int32_t rgsafemath_gram_upper_ozaki_ii(
     const uint16_t *rows, size_t n_rows, size_t cols, uint64_t *out_gram, uint64_t *out_mean);
 
-/* Certified Sollya elementary functions & cancellation-free transforms */
+/* Elementary and special functions. They call no libm and return the same bits on every
+ * architecture.
+ *
+ * Largest errors found by a random search, in ULP. These are measurements, not proved
+ * bounds. docs/orgmode/reference/kernels.org describes the search.
+ *   ln 0.501, ln1p 0.501, exp 0.502, expm1 0.502, atan 0.501,
+ *   half_minus_atan_over_pi 0.501, erfcx 0.510, erfc 0.511, erf 0.505,
+ *   lambert_w0 0.519, lambert_wm1 0.509, phi1 0.519, phi2 0.508,
+ *   sinpi 0.511, cospi 0.511, sinhc_pair 0.514 and 0.510, log1mexp 0.502.
+ *
+ * log_add_exp and log_sinh_positive reach 0.501 away from their zeros. Next to a zero
+ * their relative error has no bound. log_sum_exp rounds several times and can be off by a
+ * few ULP. */
 double rgsafemath_ln_certified(double x);
 double rgsafemath_ln1p_certified(double t);
 double rgsafemath_exp_certified(double x);
@@ -239,7 +251,6 @@ double rgsafemath_atan_certified(double x);
 double rgsafemath_half_minus_atan_over_pi(double t);
 double rgsafemath_one_minus_sum(const double *probs, size_t n);
 
-/* Certified AAA/Mobius & Sollya special functions (v0.2.0, < 0.52 ULP, no_std) */
 double rgsafemath_erfcx_certified(double x);
 double rgsafemath_erfc_certified(double x);
 double rgsafemath_erf_certified(double x);

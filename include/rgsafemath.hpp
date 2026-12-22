@@ -152,7 +152,8 @@ inline double exact_fma(double a, double b, double c) noexcept {
     return rgsafemath_exact_fma(a, b, c);
 }
 
-/// ABI-backed Sollya-certified elementary & special functions (`< 0.52 ULP`, `no_std`).
+/// Elementary and special functions without libm. `rgsafemath.h` lists the largest error
+/// found for each.
 inline double ln_certified(double x) noexcept { return rgsafemath_ln_certified(x); }
 inline double ln1p_certified(double t) noexcept { return rgsafemath_ln1p_certified(t); }
 inline double exp_certified(double x) noexcept { return rgsafemath_exp_certified(x); }

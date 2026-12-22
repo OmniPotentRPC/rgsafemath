@@ -86,6 +86,6 @@ interface SafeMathService {
   # Certified Ozaki Scheme II CRT matrix multiplication.
   ozaki2Gemm @3 (a :MatrixOperand, b :MatrixOperand, certified :Bool) -> (result :CertifiedMatrix);
 
-  # Batch evaluation of certified no_std elementary/special kernels (< 1 ULP).
+  # Batch evaluation of certified no_std elementary/special kernels.
   evalSpecialBatch @4 (kernel :SpecialKernel, inputs :List(Float64)) -> (outputs :List(Float64));
 }

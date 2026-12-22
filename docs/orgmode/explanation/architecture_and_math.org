@@ -12,7 +12,7 @@ The EFT basis follows @@rst::cite:`dekkerFloatingpointTechniqueExtending1971`@@.
 =sum2= and =dot2= follow @@rst::cite:`ogitaAccurateSumDot2005`@@.
 They also build on Rump @@rst::cite:`rumpUltimatelyFastAccurate2009`@@.
 Dual SIMD accumulators run 16 =f64= lanes on AVX-512F and 8 on AVX2+FMA.
-Single-source Google Highway covers SSE4 through SVE2 and RVV.
+One Google Highway source covers SSE2 to AVX-512, NEON and SVE.
 Lanes merge via exact =Sum2::merge=, hiding instruction latency.
 106-bit compensated reductions beat scalar uncompensated loops by 3--4x.
 
@@ -37,15 +37,22 @@ See @@rst::cite:`highamAccuracyStabilityNumerical2002`@@ for the framework.
 
 * Layer 3: Sollya and AAA-Mobius elementary & special kernels
 
-=ln_reduced= uses a 32-panel degree-8 Sollya polynomial on \([1, 2]\).
-All polynomial coefficients are exact IEEE-754 bit constants.
-=ln_certified= combines binary exponent splitting with =ln1p_small=.
-Sterbenz-exact =ln1p_small= removes cancellation near \(x = 1\).
-That covers the entire positive binary64 domain, including subnormals.
+Each kernel evaluates its result as an unevaluated sum of two numbers.
+It rounds that sum once, so the error stays close to half an ULP.
+All coefficients and table entries are exact IEEE-754 bit constants.
+
+=ln_certified= splits off the exponent and looks up a reciprocal in 128 entries.
+The product with that reciprocal, less 1, is exact and at most \(2^{-7}\).
+A short series of it is added to the logarithm of the table entry.
+=ln1p_certified= holds \(1 + t\) as an exact sum, so nothing cancels near 0.
+=log1mexp=, =log_sinh_positive=, =log_add_exp= and Lambert W use the same core.
+The domain is every positive binary64 number, subnormal ones included.
+
 The special-function module is =rgsafemath_core::special=.
 =erfcx_certified= uses a single-branch pole-free Mobius (11,11) form.
 AAA guides it @@rst::cite:`nakatsukasaAaaAlgorithmRational2018`@@.
-Max error is 0.5074 ULP on \([0, 10^{150}]\).
+The largest error found on \([-26.6, 10^{150}]\) is 0.5098 ULP.
+See @@rst::doc:`../reference/kernels`@@ for the other kernels.
 It also provides subnormal-exact =erfc_certified= and =erf_certified=.
 Puiseux-EFT powers =lambert_w0_certified= and =lambert_wm1_certified=.
 See @@rst::cite:`corlessLambertWFunction1996`@@ for Lambert W branches.

@@ -25,6 +25,9 @@ pub mod exact;
 pub mod goal_cert;
 pub mod half;
 pub mod hwtopo;
+// The builds without SIMD use only part of it.
+#[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
+mod lanes;
 pub mod ordered;
 pub mod ozaki;
 pub mod repro;
@@ -67,9 +70,9 @@ pub use eig_cert::{
 };
 pub use elem::{
     ATAN_POLY_REL_BOUND, ELEM_CERTIFIED_MAX_ULP, EXP_POLY_REL_BOUND, EXPM1_POLY_REL_BOUND,
-    FRAC_1_PI_HI, FRAC_1_PI_LO, LN_DEGREE, LN_PANEL_WIDTH, LN_PANELS, LN_POLY_ABS_BOUND, LN2_HI,
-    LN2_LO, PI_2_HI, PI_2_LO, atan_certified, exp_certified, exp_certified_slice, expm1_certified,
-    half_minus_atan_over_pi, ln_certified, ln_reduced, ln1p_certified, one_minus_sum,
+    FRAC_1_PI_HI, FRAC_1_PI_LO, LN2_HI, LN2_LO, PI_2_HI, PI_2_LO, atan_certified, exp_certified,
+    exp_certified_slice, expm1_certified, half_minus_atan_over_pi, ln_certified, ln_reduced,
+    ln1p_certified, one_minus_sum,
 };
 pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
 pub use goal_cert::{

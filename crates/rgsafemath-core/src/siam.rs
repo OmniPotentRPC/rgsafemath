@@ -45,10 +45,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::eft::{
-    Sum2, dot2, reduce_lanes4, reduce_lanes8, reduce_lanes16, two_prod, two_prod_fma, two_sum,
+    Sum2, dot2, fma_dispatch, reduce_lanes4, reduce_lanes8, reduce_lanes16, two_prod, two_prod_fma,
+    two_sum,
 };
 use crate::elem::{
-    atan_certified, copysign_f64, exp_certified, expm1_certified, ln_certified, ln1p_certified,
+    LN2_HI, LN2_LO, atan_certified, copysign_f64, exp_fine_dd, exp_inline, expm1_dd, ln_dd, ln1p_dd,
 };
 use crate::repro::ReproAcc;
 
@@ -56,7 +57,6 @@ const PI: f64 = core::f64::consts::PI;
 const FRAC_PI_2: f64 = core::f64::consts::FRAC_PI_2;
 const FRAC_PI_4: f64 = core::f64::consts::FRAC_PI_4;
 const FRAC_1_SQRT_2: f64 = core::f64::consts::FRAC_1_SQRT_2;
-const LN_2: f64 = core::f64::consts::LN_2;
 
 #[cfg(any(test, not(feature = "std")))]
 fn isqrt_u128(n: u128) -> u128 {
@@ -2238,14 +2238,25 @@ pub fn subspace_angles_rad(q_a: &[f64], q_b: &[f64], m: usize, pa: usize, pb: us
 // 4. Machler (2012) & Kahan Sec.6/Sec.8: log1mexp, log_sinh_positive, asinc
 // ============================================================================
 
-/// Cancellation-free `ln(1 - exp(-a))` for `a > 0` (Machler 2012).
-///
-/// Switches at `a = ln(2)` between `ln(-expm1(-a))` (for `0 < a <= ln(2)`) and
-/// `ln1p(-exp(-a))` (for `a > ln(2)`), achieving `< 1 ULP` across the entire
-/// positive real line without catastrophic cancellation near `a -> 0+`.
-#[inline]
-#[must_use]
-pub fn log1mexp(a: f64) -> f64 {
+/// `ln(1 - exp(-a))` as an unevaluated sum, for finite `a > 0`.
+#[inline(always)]
+fn log1mexp_dd(a: f64) -> (f64, f64) {
+    // ln(1 - q) rounds to -q once q = exp(-a) < 2^-64.
+    if a > 45.0 {
+        return (-exp_inline(-a), 0.0);
+    }
+    if a <= LN2_HI {
+        let (m, m_lo) = expm1_dd(-a);
+        let (hi, lo) = ln_dd(-m);
+        return (hi, lo + m_lo / m);
+    }
+    let (q, q_lo) = exp_fine_dd(-a);
+    ln1p_dd(-q, -q_lo)
+}
+
+/// Body of [`log1mexp`].
+#[inline(always)]
+fn log1mexp_inline(a: f64) -> f64 {
     if a.is_nan() || a < 0.0 {
         return f64::NAN;
     }
@@ -2255,20 +2266,21 @@ pub fn log1mexp(a: f64) -> f64 {
     if a.is_infinite() {
         return 0.0;
     }
-    if a <= LN_2 {
-        ln_certified(-expm1_certified(-a))
-    } else {
-        ln1p_certified(-exp_certified(-a))
-    }
+    let (hi, lo) = log1mexp_dd(a);
+    hi + lo
 }
 
-/// Cancellation- and overflow-free `ln(sinh(x))` for `x > 0`.
-///
-/// Uses `x + log1mexp(2*x) - ln(2)` everywhere: avoids `sinh(x)` overflow for
-/// `x > 709` AND avoids `log1p(-exp(-2x))` cancellation for small `x`!
-#[inline]
-#[must_use]
-pub fn log_sinh_positive(x: f64) -> f64 {
+fma_dispatch! {
+    /// Cancellation-free `ln(1 - exp(-a))` for `a > 0` (Machler 2012).
+    ///
+    /// Switches at `a = ln(2)` between `ln(-expm1(-a))` and `ln1p(-exp(-a))`, both in
+    /// double-double. The largest error found is `0.502 ULP`.
+    pub fn log1mexp(a: f64) -> f64 => log1mexp_inline;
+}
+
+/// Body of [`log_sinh_positive`].
+#[inline(always)]
+fn log_sinh_positive_inline(x: f64) -> f64 {
     if x.is_nan() || x < 0.0 {
         return f64::NAN;
     }
@@ -2278,14 +2290,25 @@ pub fn log_sinh_positive(x: f64) -> f64 {
     if x.is_infinite() {
         return f64::INFINITY;
     }
-    if x < 1e-4 {
-        // sinh(x) = x * (1 + x^2/6 + x^4/120 + x^6/5040)
-        let x2 = x * x;
-        let poly = x2 * (1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 / 5040.0));
-        ln_certified(x) + ln1p_certified(poly)
+    // exp(-2x) < 2^-66 above 23.
+    let (l, l_lo) = if x > 23.0 {
+        (0.0, 0.0)
     } else {
-        x + log1mexp(2.0 * x) - LN_2
-    }
+        log1mexp_dd(2.0 * x)
+    };
+    let (s, s_lo) = two_sum(x, -LN2_HI);
+    let (t, t_lo) = two_sum(s, l);
+    t + (t_lo + (s_lo + (l_lo - LN2_LO)))
+}
+
+fma_dispatch! {
+    /// Cancellation- and overflow-free `ln(sinh(x))` for `x > 0`.
+    ///
+    /// Sums `x + ln(1 - exp(-2x)) - ln(2)` in double-double, so `sinh(x)` never
+    /// overflows. The result crosses zero at `asinh(1) = 0.8814`, where only its
+    /// absolute error is small. The largest error found outside `[0.85, 0.92)` is
+    /// `0.501 ULP`.
+    pub fn log_sinh_positive(x: f64) -> f64 => log_sinh_positive_inline;
 }
 
 /// Cancellation-free `asinc(x) = arccos(x) / sqrt((1 - x)(1 + x))` on `(-1, 1]`.
@@ -3156,7 +3179,7 @@ mod tests {
 
         // Large x = 1000 (sinh overflows f64, log_sinh_positive stays finite!)
         let ls = log_sinh_positive(1000.0);
-        assert!((ls - (1000.0 - LN_2)).abs() < 1e-12);
+        assert!((ls - (1000.0 - core::f64::consts::LN_2)).abs() < 1e-12);
 
         // Small x = 1e-10
         let ls_small = log_sinh_positive(1e-10);

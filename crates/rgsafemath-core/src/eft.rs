@@ -411,6 +411,35 @@ pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
     }
 }
 
+/// Public entry of a scalar kernel whose body is an `#[inline(always)]` function.
+///
+/// Without the `fma` target feature, `f64::mul_add` is a call into `libm`. On such an
+/// x86-64 build the entry carries a second copy of the body compiled with `fma` and
+/// runs it when the CPU has the instruction. Both copies perform the same IEEE-754
+/// operations in the same order, so they return the same bits.
+macro_rules! fma_dispatch {
+    ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty => $body:ident;) => {
+        $(#[$meta])*
+        #[inline]
+        #[must_use]
+        pub fn $name($($arg: $ty),+) -> $ret {
+            #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+            {
+                #[target_feature(enable = "fma")]
+                fn with_fma($($arg: $ty),+) -> $ret {
+                    $body($($arg),+)
+                }
+                if std::is_x86_feature_detected!("fma") {
+                    // Safety: runtime check confirmed hardware FMA.
+                    return unsafe { with_fma($($arg),+) };
+                }
+            }
+            $body($($arg),+)
+        }
+    };
+}
+pub(crate) use fma_dispatch;
+
 /// FMA error-free two-product (Algorithm 3.5 of Ogita, Rump & Oishi 2005).
 ///
 /// Returns `(p, e)` with `p = fl(a * b)` and `e = fma(a, b, -p)` so

@@ -3,10 +3,8 @@
  * Enzyme LLVM Automatic Differentiation custom forward-mode and reverse-mode
  * derivative rules for rgsafemath certified kernels.
  *
- * Key numerical feature: analytic derivatives of special functions such as
- * d/dx erfcx(x) = 2*x*erfcx(x) - 2/sqrt(pi) suffer catastrophic cancellation
- * for x >= 1e3 in naive binary64. This header evaluates them via 106-bit EFT
- * and asymptotic expansion so Enzyme AD gradients stay < 1 ULP over [0, 1e100].
+ * Products that feed a sum use fma(), so the bits of a rule do not depend on whether
+ * the compiler contracts them.
  *
  * Usage:
  *   #include "rgsafemath_enzyme.h"
@@ -76,7 +74,7 @@ static inline double rgsafemath_phi1_deriv(double x) {
         return acc;
     }
     double p1 = rgsafemath_phi1_certified(x);
-    return (1.0 + (x - 1.0) * p1) / x;
+    return fma(x - 1.0, p1, 1.0) / x;
 }
 
 /* ============================================================================
@@ -257,7 +255,7 @@ static void rgsafemath_enzyme_rev_lse(
     const double *xs, double *dxs, size_t n, double dout) {
     double lse = rgsafemath_log_sum_exp_certified(xs, n);
     for (size_t i = 0; i < n; ++i) {
-        dxs[i] += dout * rgsafemath_exp_certified(xs[i] - lse);
+        dxs[i] = fma(dout, rgsafemath_exp_certified(xs[i] - lse), dxs[i]);
     }
 }
 
@@ -278,8 +276,8 @@ static double rgsafemath_enzyme_aug_dot2(
 static void rgsafemath_enzyme_rev_dot2(
     const double *x, double *dx, const double *y, double *dy, size_t n, double dout) {
     for (size_t i = 0; i < n; ++i) {
-        dx[i] += dout * y[i];
-        dy[i] += dout * x[i];
+        dx[i] = fma(dout, y[i], dx[i]);
+        dy[i] = fma(dout, x[i], dy[i]);
     }
 }
 

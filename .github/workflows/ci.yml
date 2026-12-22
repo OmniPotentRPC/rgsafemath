@@ -82,8 +82,17 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             emulator: qemu-x86_64 -cpu Nehalem
+          - name: x86-64 Windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: aarch64 macOS
+            os: macos-latest
+            target: aarch64-apple-darwin
     name: bit-exactness (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -99,8 +108,9 @@ jobs:
         run: |
           cargo test -p rgsafemath-core --test kernel_bits --test certified_hard_cases
           cargo test -p rgsafemath-core --no-default-features --test kernel_bits --test certified_hard_cases
+          cargo test -p rgsafemath-core --lib eft::
       - name: Compare the Highway kernels with the Rust kernels
-        if: runner.arch == 'ARM64'
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: |
           sudo apt-get update && sudo apt-get install -y libhwy-dev pkg-config
           cargo build --release -p rgsafemath-capi

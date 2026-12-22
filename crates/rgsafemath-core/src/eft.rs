@@ -397,15 +397,20 @@ fn software_fma(a: f64, b: f64, c: f64) -> f64 {
     combine(sa ^ sb, prod, ea + eb, sc, mc as u128, ec)
 }
 
-/// Whether `f64::mul_add` rounds once on every CPU that can run this build.
+/// Whether `f64::mul_add` is known to round once on every CPU that can run this build.
 ///
-/// It compiles to the instruction, or to a call of `fma` in the C library. On Windows that
-/// function may round incorrectly on a CPU without the instruction.
+/// It compiles to the instruction, or to a call of `fma` in the C library where the build
+/// does not assume the instruction. That call is right in glibc. On Windows it may round
+/// incorrectly, and musl drops the sign of a product that underflows when `c` is zero.
 #[cfg(feature = "std")]
 const MUL_ADD_ROUNDS_ONCE: bool = cfg!(any(
-    not(windows),
-    not(any(target_arch = "x86", target_arch = "x86_64")),
-    target_feature = "fma"
+    target_feature = "fma",
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "powerpc64",
+    target_arch = "riscv64",
+    target_arch = "s390x",
+    all(target_env = "gnu", not(windows)),
 ));
 
 #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]

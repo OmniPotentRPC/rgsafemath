@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
 
 jobs:
   refresh-stats:
@@ -15,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: develop
 
       - name: Fetch registry, GitHub, and Antics stats
         uses: TurtleTech-ehf/meerkat@fabc4405b06f84faa9a1844fda82baf00562c15a # v1
@@ -23,9 +24,16 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Commit updated stats snapshot
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Break the generated page at sentences
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            https://github.com/TurtleTech-ehf/snapper/releases/download/v0.12.0/snapper-fmt-installer.sh | sh
+          PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+          S="$(command -v snapper || command -v snapper-fmt)"
+          "$S" --in-place --config .snapperrc.toml --format org docs/orgmode/stats.org
+
+      - name: Commit the snapshot to develop
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -35,8 +43,5 @@ jobs:
             echo "No stats changes to commit."
             exit 0
           fi
-          git checkout -B chore/update-stats
           git commit -m "chore(stats): refresh public adoption metrics"
-          git push -f origin chore/update-stats
-          gh pr list --head chore/update-stats --state open --json number --jq '.[0].number' | grep -q . || \
-            gh pr create --base main --head chore/update-stats --title "chore(stats): refresh public adoption metrics" --body "Automated weekly Meerkat adoption statistics refresh."
+          git push origin HEAD:develop

@@ -2188,7 +2188,7 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
         Err(err) => return Err(err),
     };
     let cap = cap_any.downcast::<PyCapsule>()?;
-    if !cap.name()?.is_some_and(|name| name == c"dltensor") {
+    if cap.name()?.is_none_or(|name| name != c"dltensor") {
         return Err(PyValueError::new_err(
             "DLPack capsule name must be dltensor",
         ));

@@ -455,8 +455,7 @@ fn residual_rows_kernel(
     bt: &[Dyadic],
     c: Option<&[f64]>,
     out: &mut [f64],
-    k: usize,
-    n: usize,
+    (k, n): (usize, usize),
     base: i32,
     kernel: impl Fn(&[Dyadic], &[Dyadic], i32, Option<f64>) -> f64 + Sync,
 ) {
@@ -483,15 +482,14 @@ fn residual_rows(
     shape: (usize, usize),
     plan: (i32, i32),
 ) {
-    let (k, n) = shape;
     let (base, magnitude_bits) = plan;
     match magnitude_bits {
-        ..=126 => residual_rows_kernel(a, bt, c, out, k, n, base, dot_residual_i128),
-        127..=190 => residual_rows_kernel(a, bt, c, out, k, n, base, dot_deferred::<3>),
-        191..=254 => residual_rows_kernel(a, bt, c, out, k, n, base, dot_deferred::<4>),
-        255..=318 => residual_rows_kernel(a, bt, c, out, k, n, base, dot_deferred::<5>),
-        319..=382 => residual_rows_kernel(a, bt, c, out, k, n, base, dot_deferred::<6>),
-        _ => residual_rows_kernel(a, bt, c, out, k, n, FULL_BASE, dot_residual::<FULL_LIMBS>),
+        ..=126 => residual_rows_kernel(a, bt, c, out, shape, base, dot_residual_i128),
+        127..=190 => residual_rows_kernel(a, bt, c, out, shape, base, dot_deferred::<3>),
+        191..=254 => residual_rows_kernel(a, bt, c, out, shape, base, dot_deferred::<4>),
+        255..=318 => residual_rows_kernel(a, bt, c, out, shape, base, dot_deferred::<5>),
+        319..=382 => residual_rows_kernel(a, bt, c, out, shape, base, dot_deferred::<6>),
+        _ => residual_rows_kernel(a, bt, c, out, shape, FULL_BASE, dot_residual::<FULL_LIMBS>),
     }
 }
 

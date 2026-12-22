@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-18T06:43:19Z",
+  "updated_utc": "2026-12-21T13:57:32Z",
   "project": {
     "name": "rgsafemath",
     "slug": "rgsafemath",
@@ -10,37 +10,37 @@
   "crates": {
     "rgsafemath-core": {
       "name": "rgsafemath-core",
-      "latest_version": "0.6.0",
-      "downloads": 562,
-      "recent_downloads": 562,
-      "versions": 3,
+      "latest_version": "0.10.1",
+      "downloads": 3428,
+      "recent_downloads": 3428,
+      "versions": 9,
       "url": "https://crates.io/crates/rgsafemath-core",
       "status": "ok",
-      "fetched_at": "2026-12-18T06:43:19Z"
+      "fetched_at": "2026-12-21T13:57:32Z"
     },
     "rgsafemath-capi": {
       "name": "rgsafemath-capi",
-      "latest_version": "0.6.0",
-      "downloads": 8,
-      "recent_downloads": 8,
-      "versions": 3,
+      "latest_version": "0.10.1",
+      "downloads": 101,
+      "recent_downloads": 101,
+      "versions": 9,
       "url": "https://crates.io/crates/rgsafemath-capi",
       "status": "ok",
-      "fetched_at": "2026-12-18T06:43:19Z"
+      "fetched_at": "2026-12-21T13:57:32Z"
     }
   },
   "pypi": {
     "rgsafemath": {
       "name": "rgsafemath",
       "url": "https://pypi.org/project/rgsafemath/",
-      "latest_version": "0.6.0",
-      "releases": 2,
-      "downloads": 298,
-      "last_month": 298,
-      "last_week": 298,
-      "last_day": 298,
+      "latest_version": "0.10.1",
+      "releases": 7,
+      "downloads": 2699,
+      "last_month": 2699,
+      "last_week": 2699,
+      "last_day": 584,
       "status": "ok",
-      "fetched_at": "2026-12-18T06:43:19Z"
+      "fetched_at": "2026-12-21T13:57:32Z"
     }
   },
   "conda_forge": {},
@@ -53,12 +53,12 @@
     "forks": 0,
     "watchers": 0,
     "open_issues": 0,
-    "release_count": 9,
-    "latest_tag": "v0.6.0",
-    "release_downloads": 23,
+    "release_count": 14,
+    "latest_tag": "v0.10.1",
+    "release_downloads": 53,
     "contributors": 1,
     "status": "ok",
-    "fetched_at": "2026-12-18T06:43:19Z"
+    "fetched_at": "2026-12-21T13:57:32Z"
   },
   "scholarly": {
     "works": [],
@@ -67,7 +67,7 @@
     "zenodo_downloads": 0,
     "zenodo_views": 0,
     "status": "ok",
-    "fetched_at": "2026-12-18T06:43:19Z"
+    "fetched_at": "2026-12-21T13:57:32Z"
   },
   "antics": {
     "domain": "rgsafemath.rgoswami.me",
@@ -76,21 +76,31 @@
     "period": "30d",
     "embed": false,
     "title": "rgsafemath documentation",
-    "visitor_days": 17,
-    "pageviews": 22,
+    "visitor_days": 46,
+    "pageviews": 50,
     "top_pages": [
       {
         "label": "/",
-        "visitors": 12,
-        "pageviews": 16
+        "visitors": 24,
+        "pageviews": 28
       },
       {
         "label": "Crawler",
-        "visitors": 3,
-        "pageviews": 5
+        "visitors": 16,
+        "pageviews": 18
       },
       {
         "label": "/genindex.html",
+        "visitors": 1,
+        "pageviews": 1
+      },
+      {
+        "label": "/citation.html",
+        "visitors": 1,
+        "pageviews": 1
+      },
+      {
+        "label": "/stats.html",
         "visitors": 1,
         "pageviews": 1
       }
@@ -98,8 +108,8 @@
     "top_sources": [
       {
         "label": "Direct",
-        "visitors": 14,
-        "pageviews": 23
+        "visitors": 42,
+        "pageviews": 54
       },
       {
         "label": "github.com",
@@ -115,35 +125,50 @@
         "label": "bing.com",
         "visitors": 1,
         "pageviews": 1
+      },
+      {
+        "label": "www.aocr.org",
+        "visitors": 1,
+        "pageviews": 1
       }
     ],
     "top_countries": [
       {
         "label": "US",
-        "visitors": 13,
-        "pageviews": 14
+        "visitors": 31,
+        "pageviews": 35
       },
       {
         "label": "NL",
+        "visitors": 7,
+        "pageviews": 11
+      },
+      {
+        "label": "CN",
         "visitors": 3,
         "pageviews": 7
       },
       {
-        "label": "CN",
+        "label": "CO",
+        "visitors": 2,
+        "pageviews": 2
+      },
+      {
+        "label": "DE",
         "visitors": 1,
-        "pageviews": 5
+        "pageviews": 1
       }
     ],
     "status": "ok",
-    "fetched_at": "2026-12-18T06:43:19Z"
+    "fetched_at": "2026-12-21T13:57:32Z"
   },
   "ecosystems": [],
   "totals": {
-    "all_downloads": 891,
-    "crates_downloads": 570,
-    "pypi_downloads": 298,
+    "all_downloads": 6281,
+    "crates_downloads": 3529,
+    "pypi_downloads": 2699,
     "conda_forge_downloads": 0,
-    "github_release_downloads": 23,
+    "github_release_downloads": 53,
     "zenodo_downloads": 0,
     "citations": 0
   },
@@ -171,6 +196,18 @@
       "citations": 0,
       "antics_visitor_days": 17,
       "antics_pageviews": 22
+    },
+    {
+      "date": "2026-12-21",
+      "all_downloads": 6281,
+      "crates_downloads": 3529,
+      "pypi_downloads": 2699,
+      "conda_forge_downloads": 0,
+      "github_releases": 53,
+      "github_stars": 2,
+      "citations": 0,
+      "antics_visitor_days": 46,
+      "antics_pageviews": 50
     }
   ]
 }

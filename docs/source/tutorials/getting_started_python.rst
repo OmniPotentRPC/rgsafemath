@@ -66,8 +66,8 @@ length per atom in each image.
     assert blue_norm2_rows(forces[:, ::-1])[1] == blue_norm2(forces[1, ::-1])
 
 The lengths are ``5e200`` and ``5e-200``.
-Squaring the components directly would overflow in one row and underflow
-in the other.
+Squaring the components directly would overflow in one row and underflow in the
+other.
 Use ``blue_norm2`` for a single length over the entire array.
 An empty component axis gives zero for each row.
 

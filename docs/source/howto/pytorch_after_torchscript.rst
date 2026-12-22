@@ -1,3 +1,4 @@
+=======================================
 Choose a PyTorch path after TorchScript
 =======================================
 
@@ -35,7 +36,6 @@ Every run here was on CPU.
 Stay in one Python process
 --------------------------
 
-
 Eager mode calls each op directly.
 ``torch.compile`` captures regions with TorchDynamo.
 AOT Autograd then captures the backward.
@@ -56,7 +56,6 @@ This revision compiled ``repro_sum`` and ``repro_dot`` on both backends.
 Capture a graph for another process
 -----------------------------------
 
-
 ``torch.export.export`` traces tensor work ahead of time.
 In the 2.16 API reference, ``strict`` defaults to ``False``.
 ``strict=False`` traces through the Python runtime.
@@ -74,7 +73,6 @@ After ``run_decompositions`` the graph still named that op.
 
 Ship a server-side package
 --------------------------
-
 
 AOTInductor takes an exported program.
 ``torch._inductor.aoti_compile_and_package`` writes one PT2 archive.
@@ -113,7 +111,6 @@ The public functions still return the dtype-policy result.
 Replay a CUDA graph
 -------------------
 
-
 ``mode="reduce-overhead"`` uses CUDA graphs.
 The compile page limits that to CUDA-only graphs that do not mutate inputs.
 It also says the overhead reduction is not guaranteed.
@@ -135,7 +132,6 @@ This revision did not capture an ``rgsafemath`` op in a CUDA graph.
 Transform one sample at a time
 ------------------------------
 
-
 ``torch.func`` is marked beta in the 2.16 docs.
 That page documents ``grad``, ``vmap``, and ``vjp``.
 It says those transforms compose.
@@ -153,12 +149,10 @@ The batch dimension is not folded into a reduction.
 The message says the composition is refused.
 It does not return a silent zero tangent.
 ``jvp(jvp(op))`` and ``jacfwd(jacfwd(op))`` are refused the same way.
-``jacrev(jacrev(op))``, ``jacrev(grad(op))``, and ``grad(grad(op))`` are refused
-too.
+``jacrev(jacrev(op))``, ``jacrev(grad(op))``, and ``grad(grad(op))`` are refused too.
 The op output carries only the inner reverse level.
 An outer derivative would hold that output fixed and drop the chain.
-For a second derivative, call ``torch.autograd.grad`` with
-``create_graph=True``.
+For a second derivative, call ``torch.autograd.grad`` with ``create_graph=True``.
 ``torch.func`` reverse mode is refused on a tensor that autograd records.
 An outer ``backward`` would hold the op output fixed the same way.
 For a first derivative, detach that input or use ``torch.no_grad()``.
@@ -166,7 +160,6 @@ For a first derivative, detach that input or use ``torch.no_grad()``.
 
 Write ONNX
 ----------
-
 
 ``torch.onnx.export`` defaults to ``dynamo=True``.
 The 2.16 page records that default as a change in version 2.9.
@@ -180,7 +173,6 @@ It does not register an ONNX translation for ``rgsafemath::*``.
 
 Ask for deterministic kernels
 -----------------------------
-
 
 ``torch.use_deterministic_algorithms(True)`` asks for a deterministic algorithm.
 An op with only a nondeterministic algorithm raises.
@@ -207,7 +199,6 @@ That autotune does not rewrite their kernels.
 
 Which rgsafemath op matches the job
 -----------------------------------
-
 
 ``repro_sum`` rounds one exact sum to nearest even.
 ``repro_dot`` rounds one exact dot to nearest even.

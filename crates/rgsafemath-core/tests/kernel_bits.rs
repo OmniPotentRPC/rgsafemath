@@ -423,8 +423,8 @@ fn over_lengths(mut f: impl FnMut(&[f64], &[f64], &mut Digest)) -> u64 {
 /// Digest of `f` over triples of scalars.
 fn over_triples(mut f: impl FnMut(f64, f64, f64, &mut Digest)) -> u64 {
     let mut digest = Digest::new();
-    for t in vector(77, 3 * POINTS).chunks_exact(3) {
-        f(t[0], t[1], t[2], &mut digest);
+    for &[a, b, c] in vector(77, 3 * POINTS).as_chunks().0 {
+        f(a, b, c, &mut digest);
     }
     digest.0
 }

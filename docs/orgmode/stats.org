@@ -2,7 +2,8 @@
 #+TITLE: Usage & Adoption Statistics
 #+AUTHOR: Rohit Goswami
 
-Public, aggregate adoption and distribution metrics for ~rgsafemath~ are refreshed automatically each week from public registry and scholarly APIs.
+Public, aggregate adoption and distribution metrics for ~rgsafemath~ are
+refreshed automatically each week from public registry and scholarly APIs.
 Machine-readable snapshot (including longitudinal history): [[https://rgsafemath.rgoswami.me/_static/stats.json][stats.json]].
 
 #+begin_export rst
@@ -49,7 +50,9 @@ Machine-readable snapshot (including longitudinal history): [[https://rgsafemath
 
 * Documentation Traffic
 
-Documentation pages on =rgsafemath.rgoswami.me= use cookieless, privacy-respecting [[https://antics.turtletech.us/][Antics]] analytics. View the live read-only public dashboard: [[https://antics.turtletech.us/share/5cfd7f90-5d0f-4d97-a4f4-2c9640dfd9f2][Antics public dashboard]].
+Documentation pages on =rgsafemath.rgoswami.me= use cookieless,
+privacy-respecting [[https://antics.turtletech.us/][Antics]] analytics.
+View the live read-only public dashboard: [[https://antics.turtletech.us/share/5cfd7f90-5d0f-4d97-a4f4-2c9640dfd9f2][Antics public dashboard]].
 
 | Metric (30d snapshot) | Count |
 |---+---|
@@ -66,5 +69,7 @@ Documentation pages on =rgsafemath.rgoswami.me= use cookieless, privacy-respecti
 
 * Updating These Statistics
 
-This page and =docs/source/_static/stats.json= are regenerated automatically each week by =.github/workflows/update_stats.yml= using =TurtleTech-ehf/meerkat=.
+This page and
+=docs/source/_static/stats.json= are regenerated automatically each week by =.github/workflows/update_stats.yml=
+using =TurtleTech-ehf/meerkat=.
 Last updated: *2026-12-21T13:57:32Z*.

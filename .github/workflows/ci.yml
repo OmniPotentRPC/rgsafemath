@@ -76,20 +76,26 @@ jobs:
         include:
           - name: aarch64
             os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          # The libc of the runner needs AVX2, so the emulated test is linked statically.
           - name: x86-64 without FMA
             os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
             emulator: qemu-x86_64 -cpu Nehalem
     name: bit-exactness (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - name: Install the CPU emulator
         if: matrix.emulator
-        run: sudo apt-get update && sudo apt-get install -y qemu-user
+        run: sudo apt-get update && sudo apt-get install -y musl-tools qemu-user
       - name: Compare every kernel with the recorded digests
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ matrix.emulator }}
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER: ${{ matrix.emulator }}
         run: |
           cargo test -p rgsafemath-core --test kernel_bits --test certified_hard_cases
           cargo test -p rgsafemath-core --no-default-features --test kernel_bits --test certified_hard_cases
@@ -98,7 +104,7 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y libhwy-dev pkg-config
           cargo build --release -p rgsafemath-capi
-          c++ -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Iinclude $(pkg-config --cflags libhwy) \
+          c++ -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Iinclude -Iintegrations/highway $(pkg-config --cflags libhwy) \
             integrations/highway/rgsafemath_highway.cc integrations/highway/test_highway_rgsafemath.cc \
             -Ltarget/release -lrgsafemath -Wl,-rpath,"$PWD/target/release" $(pkg-config --libs libhwy) \
             -o /tmp/highway_test

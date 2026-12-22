@@ -1202,8 +1202,17 @@ fn log_add_exp_inline(a: f64, b: f64) -> f64 {
         return hi;
     }
     if d < -700.0 {
-        // exp(d) is near or below the normal range, so its low part is not available.
-        return hi + exp_inline(d);
+        // exp(d) is below 2^-1009.
+        if abs_f64(hi) >= TINY {
+            return hi;
+        }
+        // The sum may be subnormal. It is formed at 2^1000 times its size and rounds once.
+        let (e, e_lo, m) = exp_dd_unscaled(d);
+        let unit = pow2_normal(m + 1000);
+        let (s, s_lo) = two_sum(hi * pow2_normal(1000), e * unit);
+        let (s, s_lo) = two_sum(s, s_lo + e_lo * unit);
+        let sign = copysign_f64(1.0, s);
+        return sign * scale_pow2_exact_or_ro(sign * s, sign * s_lo, -1000);
     }
     let (q, q_lo) = exp_fine_dd(d);
     let (l, l_lo) = ln1p_dd(q, q_lo + q * d_lo);
@@ -1784,6 +1793,46 @@ mod tests {
             (got2 - exp2).abs() <= 4.0 * f64::EPSILON * exp2,
             "got2={got2:e} exp2={exp2:e}"
         );
+    }
+
+    #[test]
+    fn log_add_exp_rounds_once_next_to_the_smallest_numbers() {
+        // The larger argument, the smaller one, and a + exp(b) from bc(1) with 420 digits, all
+        // but the second in units of 2^-1074. ln(1 + exp(b - a)) exp(a) is the same to 300 digits.
+        let unit = f64::from_bits(1);
+        let cases = [
+            (
+                (1_i64 << 52) + 255,
+                -702.0 - 155.0 / 8_796_093_022_208.0,
+                2_705_282_593_025_263_612_i64,
+            ),
+            (0, -705.0, 134_463_868_393_161_102),
+            (0, -744.5, 1),
+            (0, -745.25, 0),
+            (2 * ((1 << 53) - 1), -701.3125, 5_389_154_779_835_264_020),
+            (-(1 << 52), -708.390625, 26_167_477_616_098),
+            (-(1 << 52), -708.40625, -44_060_052_046_891),
+            ((1 << 54) + 4_000_012, -703.5, 620_639_647_846_488_074),
+            ((1 << 54) + 4_000_012, -702.0625, 2_555_161_464_728_400_863),
+        ];
+        for (a, b, want) in cases {
+            let want = (want as f64) * unit;
+            let a = (a as f64) * unit;
+            assert_eq!(
+                log_add_exp_certified(a, b).to_bits(),
+                want.to_bits(),
+                "{a:e} {b}"
+            );
+            assert_eq!(
+                log_add_exp_certified(b, a).to_bits(),
+                want.to_bits(),
+                "{a:e} {b}"
+            );
+        }
+        // A larger number does not notice the smaller one.
+        for a in [TINY, -TINY, 1.0, -1.0] {
+            assert_eq!(log_add_exp_certified(a, a - 701.0), a);
+        }
     }
 
     #[test]

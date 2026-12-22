@@ -1,0 +1,388 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "mpmath>=1.3",
+# ]
+# ///
+# MIT License
+# Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+"""Derive the logarithm table and the polynomial tails of the scalar kernels.
+
+Logarithm table (`LN_TABLE` in `elem.rs`). The 128 intervals split
+`[0.6875, 1.375)`: 80 of width 1/256 below 1 and 48 of width 1/128 above. Each
+entry holds a short reciprocal `inv` of the interval midpoint, so that
+`z * inv - 1` is exact in binary64, and `-ln(inv)` as a high part on a multiple
+of 2^-42 plus a low part. `k * LN2_42_HI + high` is then exact for every binary64
+exponent `k`.
+
+Polynomial tails (`special.rs`). Each kernel sums a power series whose first
+terms decide the last bit of the result. The source stores those as one binary64
+number or as an unevaluated sum of two. The remaining coefficients come from a
+Remez exchange that minimizes the relative error of the whole kernel, given the
+stored leading terms. They are rounded to binary64 one at a time, lowest degree
+first, and the others are fitted again after each rounding.
+
+Usage:
+    kernel_tables_derive.py            write kernel_tables.json
+    kernel_tables_derive.py --write    also write the constants into elem.rs and special.rs
+    kernel_tables_derive.py --check    fail if elem.rs or special.rs holds other constants
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import struct
+import sys
+from dataclasses import dataclass
+from itertools import zip_longest
+from pathlib import Path
+from typing import Callable
+
+import mpmath as mp
+
+mp.mp.prec = 256
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+CORE_SRC = SCRIPT_DIR.parents[1] / "crates" / "rgsafemath-core" / "src"
+
+SERIES_TERMS = 40
+FIT_GRID = 1500
+ERROR_GRID = 6000
+
+
+def to_bits(x: float) -> int:
+    return struct.unpack("<Q", struct.pack("<d", x))[0]
+
+
+def nearest(v: mp.mpf) -> float:
+    """Round to the nearest binary64."""
+    with mp.workprec(53):
+        rounded = +v
+    return float(rounded)
+
+
+def on_grid(v: mp.mpf, bits: int) -> float:
+    """Round to the nearest multiple of 2^-bits."""
+    return float(mp.ldexp(mp.nint(mp.ldexp(v, bits)), -bits))
+
+
+def ln_table() -> dict:
+    ln2 = mp.log(2)
+    ln2_hi = on_grid(ln2, 42)
+    rows: list[tuple[float, float, float]] = []
+    max_r = 0.0
+    for i in range(128):
+        below_one = i < 80
+        width = 2.0**-8 if below_one else 2.0**-7
+        lo = 0.6875 + i * width if below_one else 1.0 + (i - 80) * width
+        hi = lo + width
+        grid = 128.0 if below_one else 256.0
+        # The three intervals around 1 keep inv = 1, so r = z - 1 has no error.
+        inv = 1.0 if 78 <= i <= 80 else round(grid / (lo + width / 2)) / grid
+        ln_inv = mp.mpf(0) if inv == 1.0 else -mp.log(mp.mpf(inv))
+        high = on_grid(ln_inv, 42)
+        r = max(abs(lo * inv - 1.0), abs(hi * inv - 1.0))
+        assert r <= 2.0**-7
+        # ln_tail adds r to the high part with fast_two_sum.
+        assert inv == 1.0 or (r < 2.0**-7 and abs(high) > r)
+        max_r = max(max_r, r)
+        rows.append((inv, high, nearest(ln_inv - high)))
+    return {
+        "LN2_42_HI": ln2_hi,
+        "LN2_42_LO": nearest(ln2 - ln2_hi),
+        "LN_TABLE": rows,
+        "max_abs_r": max_r,
+    }
+
+
+@dataclass(frozen=True)
+class Kernel:
+    """`sum_j coefficient(j) t^j` on `[lo, hi]`.
+
+    The source stores leading coefficient `j` as a sum of `words[j]` binary64
+    numbers. `tail` coefficients of one binary64 number each follow.
+    """
+
+    coefficient: Callable[[int], mp.mpf]
+    words: tuple[int, ...]
+    tail: int
+    lo: mp.mpf
+    hi: mp.mpf
+    label: Callable[[int], str]
+
+    def leading(self) -> list[list[float]]:
+        """The leading coefficients as the source stores them."""
+        rows = []
+        for j, count in enumerate(self.words):
+            rest, row = self.coefficient(j), []
+            for _ in range(count):
+                row.append(nearest(rest))
+                rest -= row[-1]
+            rows.append(row)
+        return rows
+
+
+KERNELS = {
+    # sin(pi r) / r with t = r^2 and |r| <= 1/4
+    "sinpi": Kernel(
+        lambda j: (-1) ** j * mp.pi ** (2 * j + 1) / mp.factorial(2 * j + 1),
+        words=(2, 1),
+        tail=6,
+        lo=mp.mpf(0),
+        hi=mp.mpf(1) / 16,
+        label=lambda j: f"r^{2 * j + 1}",
+    ),
+    # cos(pi r) with t = r^2 and |r| <= 1/4
+    "cospi": Kernel(
+        lambda j: (-1) ** j * mp.pi ** (2 * j) / mp.factorial(2 * j),
+        words=(1, 2, 1),
+        tail=5,
+        lo=mp.mpf(0),
+        hi=mp.mpf(1) / 16,
+        label=lambda j: f"r^{2 * j}",
+    ),
+    # erf(x) / x with t = x^2 and |x| <= 1/2
+    "erf": Kernel(
+        lambda j: (-1) ** j * 2 / (mp.sqrt(mp.pi) * mp.factorial(j) * (2 * j + 1)),
+        words=(2, 2),
+        tail=8,
+        lo=mp.mpf(0),
+        hi=mp.mpf(1) / 4,
+        label=lambda j: f"c{2 * j + 1}",
+    ),
+    # (exp(t) - 1) / t with |t| <= 1/2
+    "phi1": Kernel(
+        lambda j: 1 / mp.factorial(j + 1),
+        words=(1, 1, 1),
+        tail=10,
+        lo=-mp.mpf(1) / 2,
+        hi=mp.mpf(1) / 2,
+        label=lambda j: f"c{j}",
+    ),
+    # (exp(t) - 1 - t) / t^2 with |t| <= 1/2
+    "phi2": Kernel(
+        lambda j: 1 / mp.factorial(j + 2),
+        words=(1, 2, 1),
+        tail=10,
+        lo=-mp.mpf(1) / 2,
+        hi=mp.mpf(1) / 2,
+        label=lambda j: f"c{j}",
+    ),
+    # (x cosh(x) - sinh(x)) / x^3 with t = x^2 and |x| <= 1
+    "sinhc_e": Kernel(
+        lambda j: 2 * (j + 1) / mp.factorial(2 * j + 3),
+        words=(2, 2),
+        tail=6,
+        lo=mp.mpf(0),
+        hi=mp.mpf(1),
+        label=lambda j: f"e{j}",
+    ),
+}
+
+
+def horner(coefficients: list, t: mp.mpf) -> mp.mpf:
+    acc = mp.mpf(0)
+    for c in reversed(coefficients):
+        acc = acc * t + c
+    return acc
+
+
+def chebyshev_grid(lo: mp.mpf, hi: mp.mpf, n: int) -> list[mp.mpf]:
+    """Points that cluster at both ends, without t = 0, where the tail has no weight."""
+    points = [lo + (hi - lo) * (1 - mp.cos(mp.pi * k / n)) / 2 for k in range(n + 1)]
+    return [t for t in points if abs(t) > mp.mpf(2) ** -60]
+
+
+def remez(points: list, target: list, weight: list, n: int) -> list[mp.mpf]:
+    """Coefficients of the polynomial with `n` terms that minimizes
+    `max |weight (target - P)|` over `points`."""
+    last = len(points) - 1
+    reference = [last * (i + 1) // (n + 1) for i in range(n + 1)]
+    coefficients: list[mp.mpf] = []
+    for _ in range(60):
+        system = mp.matrix(n + 1, n + 1)
+        rhs = mp.matrix(n + 1, 1)
+        for row, p in enumerate(reference):
+            for j in range(n):
+                system[row, j] = points[p] ** j
+            system[row, n] = (-1) ** row / weight[p]
+            rhs[row] = target[p]
+        solution = mp.lu_solve(system, rhs)
+        coefficients = [solution[j] for j in range(n)]
+        level = abs(solution[n])
+        errors = [w * (f - horner(coefficients, t)) for t, f, w in zip(points, target, weight)]
+        # One extremum per run of errors with the same sign. Only errors that reach the
+        # level count, so that the level never falls from one exchange to the next.
+        floor = level * (1 - mp.mpf(2) ** -60)
+        extrema: list[int] = []
+        for p, e in enumerate(errors):
+            if abs(e) < floor:
+                continue
+            if extrema and (e > 0) == (errors[extrema[-1]] > 0):
+                if abs(e) > abs(errors[extrema[-1]]):
+                    extrema[-1] = p
+            else:
+                extrema.append(p)
+        while len(extrema) > n + 1:
+            drop_first = abs(errors[extrema[0]]) < abs(errors[extrema[-1]])
+            extrema.pop(0 if drop_first else -1)
+        if len(extrema) < n + 1:
+            raise RuntimeError("the error curve does not alternate often enough")
+        if extrema == reference or max(map(abs, errors)) <= level * (1 + mp.mpf(2) ** -30):
+            return coefficients
+        reference = extrema
+    raise RuntimeError("the Remez exchange did not converge")
+
+
+def relative_error(kernel: Kernel, tail: list[float]) -> mp.mpf:
+    """Largest relative error of the kernel with its stored coefficients."""
+    series = [kernel.coefficient(j) for j in range(SERIES_TERMS)]
+    used = [mp.fsum(row) for row in kernel.leading()] + [mp.mpf(c) for c in tail]
+    difference = [
+        (used[j] if j < len(used) else mp.mpf(0)) - series[j] for j in range(SERIES_TERMS)
+    ]
+    grid = chebyshev_grid(kernel.lo, kernel.hi, ERROR_GRID)
+    return max(abs(horner(difference, t) / horner(series, t)) for t in grid)
+
+
+def fit_tail(kernel: Kernel) -> list[float]:
+    series = [kernel.coefficient(j) for j in range(SERIES_TERMS)]
+    stored = [mp.fsum(row) for row in kernel.leading()]
+    first = len(stored)
+    # The tail also makes up for what the stored leading terms leave out.
+    missing = [exact - held for exact, held in zip(series, stored)]
+    points = chebyshev_grid(kernel.lo, kernel.hi, FIT_GRID)
+    weight = [abs(t**first / horner(series, t)) for t in points]
+    rest = [horner(series[first:], t) + horner(missing, t) / t**first for t in points]
+    rounded: list[float] = []
+    for k in range(kernel.tail):
+        target = [
+            (f - horner([mp.mpf(c) for c in rounded], t)) / t**k for t, f in zip(points, rest)
+        ]
+        scaled = [w * abs(t) ** k for t, w in zip(points, weight)]
+        rounded.append(nearest(remez(points, target, scaled, kernel.tail - k)[0]))
+    return rounded
+
+
+def derive() -> dict:
+    tables = ln_table()
+    result = {
+        "ln": {
+            "LN2_42_HI": hex64(tables["LN2_42_HI"]),
+            "LN2_42_LO": hex64(tables["LN2_42_LO"]),
+            "LN_TABLE": [[inv, hex64(high), hex64(low)] for inv, high, low in tables["LN_TABLE"]],
+            "max_abs_r": tables["max_abs_r"],
+        }
+    }
+    for name, kernel in KERNELS.items():
+        tail = fit_tail(kernel)
+        result[name] = {
+            "interval": [float(kernel.lo), float(kernel.hi)],
+            "leading": [[hex64(v) for v in row] for row in kernel.leading()],
+            "tail": [hex64(c) for c in tail],
+            "relative_error": float(relative_error(kernel, tail)),
+        }
+    return result
+
+
+def hex64(x: float) -> str:
+    digits = f"{to_bits(x):016x}"
+    return "0x" + "_".join(digits[i : i + 4] for i in range(0, 16, 4))
+
+
+def rust_constants(result: dict) -> dict[str, dict[str, str]]:
+    """Source file -> constant name -> Rust initializer, as rustfmt lays it out."""
+
+    def pair(prefix: str, kernel: str, index: int) -> dict[str, str]:
+        hi, lo = result[kernel]["leading"][index]
+        return {
+            f"{prefix}_HI": f"f64::from_bits({hi})",
+            f"{prefix}_LO": f"f64::from_bits({lo})",
+        }
+
+    def labelled_tail(kernel: str) -> list[tuple[str, str]]:
+        label, first = KERNELS[kernel].label, len(KERNELS[kernel].words)
+        return [(c, label(first + i)) for i, c in enumerate(result[kernel]["tail"])]
+
+    def tail(kernel: str) -> str:
+        return "[\n" + "".join(f"    {c}, // {name}\n" for c, name in labelled_tail(kernel)) + "]"
+
+    # One column for sin(pi r), one for cos(pi r).
+    sine, cosine = result["sinpi"]["leading"], result["cospi"]["leading"]
+    columns = zip_longest(labelled_tail("sinpi"), labelled_tail("cospi"), fillvalue=(hex64(0.0), "none"))
+    trig_tail = "".join(f"    [{s}, {c}], // {a} and {b}\n" for (s, a), (c, b) in columns)
+
+    ln = result["ln"]
+    table = "".join(f"    ({inv!r}, {high}, {low}),\n" for inv, high, low in ln["LN_TABLE"])
+    return {
+        "elem.rs": {
+            "LN2_42_HI": f"f64::from_bits({ln['LN2_42_HI']})",
+            "LN2_42_LO": f"f64::from_bits({ln['LN2_42_LO']})",
+            "LN_TABLE": f"[\n{table}]",
+        },
+        "special.rs": {
+            **pair("ERF_C1", "erf", 0),
+            **pair("ERF_C3", "erf", 1),
+            "ERF_TAIL": tail("erf"),
+            "TRIG_D1_HI": f"[{sine[0][0]}, {cosine[1][0]}]",
+            "TRIG_D1_LO": f"[{sine[0][1]}, {cosine[1][1]}]",
+            "TRIG_D2": f"[{sine[1][0]}, {cosine[2][0]}]",
+            "TRIG_TAIL": f"[\n{trig_tail}]",
+            **pair("ONE_SIXTH", "phi2", 1),
+            "ONE_24TH": f"f64::from_bits({result['phi2']['leading'][2][0]})",
+            "PHI1_TAIL": tail("phi1"),
+            "PHI2_TAIL": tail("phi2"),
+            **pair("SINHC_E0", "sinhc_e", 0),
+            **pair("SINHC_E1", "sinhc_e", 1),
+            "SINHC_E_TAIL": tail("sinhc_e"),
+        },
+    }
+
+
+def replace_constants(source: str, constants: dict[str, str]) -> tuple[str, list[str]]:
+    """`source` with every initializer replaced, and the names whose text changed."""
+    changed = []
+    for name, value in constants.items():
+        pattern = re.compile(rf"(\n(?:const|static) {name}: [^=]*= )(.*?)(;\n)", re.DOTALL)
+        found = pattern.findall(source)
+        if len(found) != 1:
+            raise RuntimeError(f"{name}: expected one definition, found {len(found)}")
+        if found[0][1] != value:
+            changed.append(name)
+            source = pattern.sub(lambda m, v=value: m.group(1) + v + m.group(3), source)
+    return source, changed
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--write", action="store_true", help="update elem.rs and special.rs")
+    mode.add_argument("--check", action="store_true", help="compare elem.rs and special.rs")
+    parser.add_argument("--out", type=Path, default=SCRIPT_DIR / "kernel_tables.json")
+    args = parser.parse_args()
+
+    result = derive()
+    print(f"ln: max |r| = {result['ln']['max_abs_r']:.6g}")
+    for name in KERNELS:
+        print(f"{name}: relative error {result[name]['relative_error']:.3e}")
+    if not args.check:
+        args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+    differing = []
+    if args.write or args.check:
+        for file_name, constants in rust_constants(result).items():
+            path = CORE_SRC / file_name
+            source, changed = replace_constants(path.read_text(encoding="utf-8"), constants)
+            differing += [f"{file_name}: {name}" for name in changed]
+            if args.write:
+                path.write_text(source, encoding="utf-8")
+    for entry in differing:
+        print(f"{'updated' if args.write else 'differs from the derived value'}: {entry}")
+    return 1 if args.check and differing else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

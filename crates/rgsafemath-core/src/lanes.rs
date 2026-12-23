@@ -553,7 +553,7 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
         }
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if xs.len() >= 2 {
+    if xs.len() >= 2 && crate::wasm_select::on(crate::wasm_select::ELEM) {
         // Safety: this binary was compiled with simd128, and the slices have one length.
         return unsafe { wasm::map_slice_simd128::<F, OUT>(xs, &mut outs) };
     }

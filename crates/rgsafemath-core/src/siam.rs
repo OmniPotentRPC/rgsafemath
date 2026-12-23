@@ -1300,7 +1300,7 @@ unsafe fn blue_norm2_pass_fma(x: &[f64]) -> (f64, Sum2) {
 }
 
 #[inline]
-fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
+pub(crate) fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
     let n = x.len();
     if n < 8 {
         let mut maxv = 0.0_f64;
@@ -1388,7 +1388,7 @@ fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
 /// of compensated additions done by `f64x2`. The product error stays
 /// [`two_prod_fma`], and the running maximum is the scalar comparison.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn blue_norm2_pass_simd128(x: &[f64]) -> (f64, Sum2) {
+pub(crate) fn blue_norm2_pass_simd128(x: &[f64]) -> (f64, Sum2) {
     use core::arch::wasm32::{
         f64x2_add, f64x2_extract_lane, f64x2_replace_lane, f64x2_splat, f64x2_sub,
     };
@@ -1581,8 +1581,13 @@ pub fn blue_norm2(x: &[f64]) -> f64 {
         blue_norm2_pass_scalar(x)
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let (maxv, acc) = if x.len() >= 8 {
-        blue_norm2_pass_simd128(x)
+    let (maxv, acc) = if x.len() >= 8 && crate::wasm_select::on(crate::wasm_select::BLUE) {
+        if crate::wasm_select::BLUE_F2 {
+            // Safety: this module is compiled with simd128.
+            unsafe { crate::simd_wasm::blue_norm2_pass_simd128(x) }
+        } else {
+            blue_norm2_pass_simd128(x)
+        }
     } else {
         blue_norm2_pass_scalar(x)
     };

@@ -59,6 +59,42 @@ fn veltkamp_split(a: f64) -> (f64, f64) {
     (hi, a - hi)
 }
 
+/// Dekker product error. Equal to `fma(a, b, -p)` when `p == a * b` and both
+/// factors are finite, nonzero, and have unbiased exponents in `[-400, 400]`.
+/// The simd128 lane split inlines the same arithmetic. This function is the
+/// scalar oracle for that split.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline(always)]
+pub(crate) fn dekker_product_error(a: f64, b: f64, p: f64) -> f64 {
+    let (ah, al) = veltkamp_split(a);
+    let (bh, bl) = veltkamp_split(b);
+    ((ah * bh - p) + ah * bl + al * bh) + al * bl
+}
+
+/// Whether [`dekker_product_error`] equals `fma(a, b, -(a * b))`.
+///
+/// The simd128 product split calls this. Native builds keep it for the unit
+/// test that checks the split against the scalar residual.
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_feature = "simd128")),
+    allow(dead_code)
+)]
+#[inline(always)]
+pub(crate) fn dekker_product_exact(a: f64, b: f64) -> bool {
+    if !a.is_finite() || !b.is_finite() || a == 0.0 || b == 0.0 {
+        return false;
+    }
+    let p = a * b;
+    if !p.is_finite() || p == 0.0 {
+        return false;
+    }
+    let in_band = |x: f64| {
+        let exp = ((x.to_bits() >> 52) & 0x7ff) as u32;
+        exp.wrapping_sub(623) <= 800
+    };
+    in_band(a) && in_band(b)
+}
+
 /// Product split `(p, e)` with `p = fl(a * b)` and `e = RN(a * b - p)`.
 ///
 /// `e` matches `fma(a, b, -p)`. It is the exact error whenever that error is a
@@ -916,6 +952,11 @@ pub fn sum2(values: &[f64]) -> f64 {
     {
         return unsafe { sum2_neon(values) };
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if crate::wasm_select::on(crate::wasm_select::SUM2) {
+        // Safety: this module is compiled with simd128.
+        return unsafe { crate::simd_wasm::sum2_simd128(values) };
+    }
     #[allow(unreachable_code)]
     sum2_canonical_scalar(values)
 }
@@ -980,6 +1021,11 @@ fn dot2_wide(x: &[f64], y: &[f64]) -> f64 {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         return unsafe { dot2_neon(x, y) };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if crate::wasm_select::on(crate::wasm_select::DOT2) {
+        // Safety: this module is compiled with simd128, and the lengths match.
+        return unsafe { crate::simd_wasm::dot2_simd128(x, y) };
     }
     #[allow(unreachable_code)]
     dot2_canonical_scalar(x, y)
@@ -2012,6 +2058,14 @@ pub(crate) fn gemv_sum2_colmajor(s: &mut [f64], c: &mut [f64], a: &[f64], lda: u
             return;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if rows >= 2 && crate::wasm_select::on(crate::wasm_select::GEMV) {
+        for (col, xt) in columns {
+            // Safety: this module is compiled with simd128, and the three slices are equally long.
+            unsafe { crate::simd_wasm::axpy_sum2_simd128(s, c, col, xt) };
+        }
+        return;
+    }
     for (col, xt) in columns {
         axpy_sum2_scalar(s, c, col, xt);
     }
@@ -2327,6 +2381,35 @@ mod tests {
             assert_eq!(fs.to_bits(), s.to_bits(), "{a} {b}");
             assert_eq!(fe.to_bits(), e.to_bits(), "{a} {b}");
         }
+    }
+
+    #[test]
+    fn dekker_product_error_matches_fma_inside_the_band() {
+        let mut bits = 0x1234_5678_9abc_def0u64;
+        let mut checked = 0u32;
+        for _ in 0..20_000 {
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let exp_a = 623 + (bits % 801);
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let exp_b = 623 + (bits % 801);
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let frac_a = bits & ((1 << 52) - 1);
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let frac_b = bits & ((1 << 52) - 1);
+            let sign_a = (bits & 1) << 63;
+            let sign_b = ((bits >> 1) & 1) << 63;
+            let a = f64::from_bits(sign_a | (exp_a << 52) | frac_a);
+            let b = f64::from_bits(sign_b | (exp_b << 52) | frac_b);
+            if !dekker_product_exact(a, b) {
+                continue;
+            }
+            let p = a * b;
+            let err = dekker_product_error(a, b, p);
+            let residual = fma_f64(a, b, -p);
+            assert_eq!(err.to_bits(), residual.to_bits(), "a={a:e} b={b:e}");
+            checked += 1;
+        }
+        assert!(checked > 10_000, "checked {checked}");
     }
 
     #[test]

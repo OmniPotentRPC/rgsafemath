@@ -18,6 +18,11 @@ extern crate alloc;
 #[cfg(feature = "std")]
 mod parallel;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd_wasm;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_select;
+
 pub mod batchgeom;
 pub mod binary128;
 pub mod centered_crt;

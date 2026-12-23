@@ -77,11 +77,15 @@ jobs:
           - name: aarch64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          # The libc of the runner needs AVX2, so the emulated test is linked statically.
+          # The libc of the runner needs AVX2, so the emulated tests are linked statically.
           - name: x86-64 without FMA
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             emulator: qemu-x86_64 -cpu Nehalem
+          - name: x86-64 with AVX2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            emulator: qemu-x86_64 -cpu Haswell
           - name: x86-64 Windows
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -108,7 +112,7 @@ jobs:
         run: |
           cargo test -p rgsafemath-core --test kernel_bits --test certified_hard_cases
           cargo test -p rgsafemath-core --no-default-features --test kernel_bits --test certified_hard_cases
-          cargo test -p rgsafemath-core --lib eft::
+          cargo test -p rgsafemath-core --lib -- eft:: exact:: scan::
       - name: Compare the Highway kernels with the Rust kernels
         if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: |
@@ -119,6 +123,23 @@ jobs:
             -Ltarget/release -lrgsafemath -Wl,-rpath,"$PWD/target/release" $(pkg-config --libs libhwy) \
             -o /tmp/highway_test
           /tmp/highway_test
+
+  certification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v6
+      - name: Constants and reference values match their derivation
+        run: |
+          uv run --script scripts/certify/kernel_tables_derive.py --check
+          uv run --script scripts/certify/hard_case_oracles.py --check
+          uv run --script scripts/fit_dispatch_prior.py --check
+      - name: Errors of the compiled library stay below the stated maxima
+        run: |
+          cargo build --release -p rgsafemath-capi
+          uv run --script scripts/certify/verify_ulp.py --lib target/release/librgsafemath.so --out /tmp/ulp_report.json
+          uv run --script scripts/certify/audit_v020_binary_ulp.py target/release/librgsafemath.so /tmp/binary_ulp_audit.json
 
   cmake-and-meson:
     runs-on: ubuntu-latest

@@ -31,6 +31,7 @@ mod lanes;
 pub mod ordered;
 pub mod ozaki;
 pub mod repro;
+mod scan;
 pub mod siam;
 pub mod special;
 pub mod tuned_profiles;

@@ -5,13 +5,18 @@
 //!
 //! The reward is `ln(elapsed_ns)`. Each arm keeps a Gaussian posterior over
 //! a 6-coefficient mean. A rank-1 Sherman-Morrison step updates that
-//! posterior in `O(D^2)` with no heap traffic. Cold-start means are a
-//! log-linear cost model fit to the Ryzen 9 9950X: i128 dense work at about
-//! 1.10 ns/product, packed sparse work at about 2.2 ns/live product (the
-//! `ln(1.8)` dominance guard needs a slightly wider gap than the 55% hard
-//! gate, so the prior crosses near one half), and a CRT mean that is worse
-//! on narrow tiles but better on wide VNNI tiles.
+//! posterior in `O(D^2)` with no heap traffic.
+//!
+//! Before any observation, the two arms without a CRT cost what the model behind
+//! `ExactResidualEngine::Auto` expects, so that the first pick is the engine that
+//! `gemm_exact_residual` would take. The common factor of the two and the costs of
+//! the CRT arms are fits to the products timed in
+//! `benchmarks/results/exact_gemm_arms_9950x.tsv` on the Ryzen 9 9950X.
+//! `crates/rgsafemath-core/examples/exact_gemm_arms.rs` writes that table and
+//! `scripts/fit_dispatch_prior.py` turns it into `COLD_START`. Neither CRT arm
+//! is the fastest on any of those products.
 
+use crate::exact::Expected;
 use crate::hwtopo::HardwareTopology;
 
 const DIM: usize = 6;
@@ -23,14 +28,14 @@ const NOISE_VAR: f64 = 0.25;
 const PRIOR_VAR: f64 = 5.2e-4;
 /// Do not explore an arm whose posterior mean is this much worse.
 const DOMINANCE_LN: f64 = 0.587_786_664_902_119; // ln(1.8)
-const LN_BOUNDED: f64 = 0.095_310_179_804_324_93; // ln(1.10)
-const LN_SPARSE: f64 = 0.795_310_179_804_325; // ln(1.10) + 0.70
-const CRT_LEVEL_GAP: f64 = 4.0;
-const CRT_BIT_COEF: f64 = -1.0;
-const CRT_CHANNEL_COEF: f64 = 0.3;
-const WS_COEF: f64 = 0.02;
-const NO_VNNI_CRT_PENALTY: f64 = 1.2;
-const LOW_BYTE_PENALTY: f64 = 0.15;
+/// Mean of `ln(elapsed_ns)` over [`context_features`] before any observation, in
+/// [`ExactGemmArm::ALL`] order.
+const COLD_START: [[f64; DIM]; N_ARMS] = [
+    [-0.449, 1.0, 0.0, 0.0, 0.0, 0.0],
+    [-0.449, 0.0, 1.0, 0.0, 0.0, 0.0],
+    [2.59, 0.817, 0.0, 0.0, 1.0, 0.0],
+    [2.549, 0.815, 0.0, 0.0, 1.0, 0.0],
+];
 
 /// Bit-exact GEMM implementation the dispatcher can run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,26 +147,11 @@ impl BayesianDispatcher {
             2.2
         };
         let ln_scale = ln_f64(scale);
-        let bounded = [LN_BOUNDED + ln_scale, 1.0, 0.0, 0.0, 0.0, WS_COEF];
-        let sparse = [LN_SPARSE + ln_scale, 0.0, 1.0, 0.0, 0.0, WS_COEF];
-        let crt_level = LN_BOUNDED
-            + CRT_LEVEL_GAP
-            + ln_scale
-            + if topo.has_avx512vnni {
-                0.0
-            } else {
-                NO_VNNI_CRT_PENALTY
-            };
-        let crt = [crt_level, 1.0, 0.0, CRT_BIT_COEF, CRT_CHANNEL_COEF, WS_COEF];
-        let mut low = crt;
-        low[0] += LOW_BYTE_PENALTY;
         Self {
-            arms: [
-                ArmPosterior::new(bounded),
-                ArmPosterior::new(sparse),
-                ArmPosterior::new(crt),
-                ArmPosterior::new(low),
-            ],
+            arms: COLD_START.map(|mut mu| {
+                mu[0] += ln_scale;
+                ArmPosterior::new(mu)
+            }),
             policy,
         }
     }
@@ -359,7 +349,9 @@ impl BayesianDispatcher {
 
 /// Feature vector shared by every arm.
 ///
-/// `[1, ln(1+dense), ln(1+active), ln(1+bit_width), ln(1+channels), ln(1+ws/l2)]`.
+/// `[1, ln(limb), ln(sparse), ln(1+bit_width), ln(1+channels), ln(1+ws/l2)]`, where `limb` and
+/// `sparse` are the nanoseconds that [`ExactGemmArm::BoundedLimb`] and
+/// [`ExactGemmArm::SparsePanel`] are expected to take on one core of a Ryzen 9 9950X.
 #[must_use]
 pub fn context_features(
     m: usize,
@@ -369,37 +361,32 @@ pub fn context_features(
     bit_width: u32,
     channels: usize,
 ) -> [f64; DIM] {
-    let dense = (m as f64) * (k as f64) * (n as f64);
+    let [rows, inner, columns] = [m, k, n].map(|size| size as f64);
     let active = active_products as f64;
-    let bytes = 8.0 * ((m as f64) * (k as f64) + (k as f64) * (n as f64) + (m as f64) * (n as f64));
-    let l2 = cached_l2_bytes_f64();
+    // The nonzero entries of `A`, if zeros are as frequent as in `B`.
+    let share = active / (rows * inner * columns).max(1.0);
+    let entries = rows * inner * sqrt_f64(share);
+    let expected = Expected::new([m, k, n], active, entries, bit_width <= 126);
+    let bytes = 8.0 * (rows * inner + inner * columns + rows * columns);
     [
         1.0,
-        ln_f64(1.0 + dense),
-        ln_f64(1.0 + active),
+        ln_f64(expected.common + expected.dense),
+        ln_f64(expected.common + expected.packed),
         ln_f64(1.0 + f64::from(bit_width)),
         ln_f64(1.0 + channels as f64),
-        ln_f64(1.0 + bytes / l2),
+        ln_f64(1.0 + bytes / cached_l2_bytes_f64()),
     ]
 }
 
 #[inline]
 fn cached_l2_bytes_f64() -> f64 {
-    #[cfg(feature = "std")]
-    {
-        static L2_BYTES: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-        *L2_BYTES.get_or_init(|| HardwareTopology::detect().l2_bytes_nonzero() as f64)
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        HardwareTopology::compile_time_default().l2_bytes_nonzero() as f64
-    }
+    active_topology().l2_bytes_nonzero() as f64
 }
 
 fn active_topology() -> HardwareTopology {
     #[cfg(feature = "std")]
     {
-        *HardwareTopology::detect()
+        *HardwareTopology::detect_core()
     }
     #[cfg(not(feature = "std"))]
     {
@@ -525,6 +512,44 @@ pub fn global_dispatcher_select(
     arm
 }
 
+/// Arm for one product, where `pick(crt, low_byte)` chooses among the eligible arms.
+///
+/// The operands decide which of the two CRT variants runs, and `low_byte` answers that once
+/// a CRT arm leads. The choice is then repeated with only that variant in the race: an arm
+/// that is picked but never timed keeps its cold-start cost and wins every time.
+#[cfg(any(feature = "std", test))]
+fn pick_runnable(
+    pick: impl Fn(bool, bool) -> ExactGemmArm,
+    crt_eligible: bool,
+    low_byte: impl FnOnce() -> bool,
+) -> ExactGemmArm {
+    let arm = pick(crt_eligible, crt_eligible);
+    if !matches!(
+        arm,
+        ExactGemmArm::OutputLatticeCrt | ExactGemmArm::OutputLatticeLowByte
+    ) {
+        return arm;
+    }
+    let low_byte = low_byte();
+    pick(!low_byte, low_byte)
+}
+
+/// Global selection for one product. `low_byte` tells which CRT variant suits its operands.
+#[cfg(feature = "std")]
+pub(crate) fn global_dispatcher_select_for(
+    phi: [f64; DIM],
+    crt_eligible: bool,
+    low_byte: impl FnOnce() -> bool,
+) -> ExactGemmArm {
+    let pick = |crt, low_byte| {
+        let guard = global_lock().read().unwrap_or_else(|err| err.into_inner());
+        guard.select_read_only(phi, crt, low_byte)
+    };
+    let arm = pick_runnable(pick, crt_eligible, low_byte);
+    GLOBAL_SELECTS[arm.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    arm
+}
+
 /// Record one timed execution on the global dispatcher.
 #[cfg(feature = "std")]
 pub fn global_dispatcher_observe(arm: ExactGemmArm, phi: [f64; DIM], elapsed_ns: u128) {
@@ -567,18 +592,9 @@ pub fn arm_name(arm: ExactGemmArm) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{BayesianDispatcher, DispatchPolicy, ExactGemmArm, context_features};
-
-    fn host_vnni() -> bool {
-        #[cfg(feature = "std")]
-        {
-            crate::hwtopo::HardwareTopology::detect().has_avx512vnni
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            crate::hwtopo::HardwareTopology::compile_time_default().has_avx512vnni
-        }
-    }
+    use super::{
+        BayesianDispatcher, DispatchPolicy, ExactGemmArm, context_features, pick_runnable,
+    };
 
     fn cold() -> BayesianDispatcher {
         BayesianDispatcher::new(DispatchPolicy::BayesianLcb { beta: 0.25 })
@@ -602,18 +618,44 @@ mod tests {
                 context_features(96, 96, 96, 20_000, 20, 3),
                 ExactGemmArm::SparsePanel,
             ),
+            (
+                context_features(64, 512, 64, 64 * 512 * 64, 300, 40),
+                ExactGemmArm::BoundedLimb,
+            ),
+            (
+                context_features(64, 512, 64, 64 * 512 * 16, 300, 40),
+                ExactGemmArm::SparsePanel,
+            ),
         ];
         for (phi, want) in cases {
             assert_eq!(lcb.select(phi, true, true), want);
             assert_eq!(analytical.select(phi, true, true), want);
         }
-        let wide = context_features(64, 512, 64, 64 * 512 * 64, 300, 40);
-        let want = if host_vnni() {
-            ExactGemmArm::OutputLatticeCrt
-        } else {
-            ExactGemmArm::BoundedLimb
-        };
-        assert_eq!(lcb.select(wide, true, true), want);
+    }
+
+    #[test]
+    fn cold_start_agrees_with_the_expected_times() {
+        let mut dispatcher = cold();
+        let mut picks = [0; 2];
+        for [m, k, n] in [[1, 512, 512], [8, 1024, 8], [64, 64, 64], [500, 3, 500]] {
+            for share in 0..=20 {
+                for width in [60, 126, 127, 900] {
+                    let products = m * k * n * share / 20;
+                    let phi = context_features(m, k, n, products, width, 12);
+                    assert!(phi.iter().all(|x| x.is_finite()));
+                    let sparse = phi[2] < phi[1];
+                    let want = [ExactGemmArm::BoundedLimb, ExactGemmArm::SparsePanel];
+                    assert_eq!(
+                        dispatcher.select(phi, true, true),
+                        want[usize::from(sparse)]
+                    );
+                    picks[usize::from(sparse)] += 1;
+                }
+            }
+        }
+        assert!(picks.iter().all(|&count| count > 20), "{picks:?}");
+        let empty = context_features(0, 0, 0, 0, 0, 0);
+        assert!(empty.iter().all(|x| x.is_finite()));
     }
 
     #[test]
@@ -630,7 +672,7 @@ mod tests {
         let mut saw_fast = false;
         for _ in 0..12 {
             let arm = dispatcher.select(phi, true, true);
-            let ns = if arm == fast { 3_800_000 } else { 19_600_000 };
+            let ns = if arm == fast { 1_200_000 } else { 3_100_000 };
             dispatcher.observe(arm, phi, ns);
             if arm == fast {
                 saw_fast = true;
@@ -642,6 +684,37 @@ mod tests {
             "faster arm was not selected within 12 observations"
         );
         assert_eq!(dispatcher.select(phi, true, true), fast);
+    }
+
+    #[test]
+    fn a_slow_crt_variant_loses_to_the_limbs() {
+        // Dense 4 x 4 x 4 tile on the Ryzen 9 9950X: 0.4 us with limbs, 26.6 us with CRT.
+        let phi = context_features(4, 4, 4, 64, 80, 11);
+        for low_byte in [false, true] {
+            let mut dispatcher = cold();
+            // Both CRT variants are told they are e^6 faster than the calibrated prior.
+            dispatcher.shift_intercept(ExactGemmArm::OutputLatticeCrt, -6.0);
+            dispatcher.shift_intercept(ExactGemmArm::OutputLatticeLowByte, -6.0);
+            let mut crt = 0;
+            for _ in 0..100 {
+                let pick = |crt, low| dispatcher.select_read_only(phi, crt, low);
+                let arm = pick_runnable(pick, true, || low_byte);
+                let ns = match arm {
+                    ExactGemmArm::BoundedLimb => 400,
+                    ExactGemmArm::SparsePanel => 531,
+                    ExactGemmArm::OutputLatticeCrt | ExactGemmArm::OutputLatticeLowByte => {
+                        assert_eq!(arm == ExactGemmArm::OutputLatticeLowByte, low_byte);
+                        crt += 1;
+                        26_570
+                    }
+                };
+                dispatcher.observe(arm, phi, ns);
+            }
+            assert!(
+                (1..=20).contains(&crt),
+                "{crt} of 100 products took the slow arm"
+            );
+        }
     }
 
     #[test]

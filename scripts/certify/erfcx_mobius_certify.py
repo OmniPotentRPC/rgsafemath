@@ -6,13 +6,17 @@
 #   "numpy>=1.26",
 # ]
 # ///
-"""Single-branch global Mobius rational minimax erfcx(x) on [0, +inf) with < 0.52 ULP!
+"""Derive the quotient of two polynomials that `erfcx_certified` evaluates for x > 0.
 
-Uses c = 2.0 (exact power of 2) and Mobius map t = (x - 2) / (x + 2) in [-1, 1],
-solving for the Chebyshev-Lawson minimax rational P_m(t) / Q_n(t) for
-g(t) = (x + 2) * erfcx(x) in 216-bit mpmath, then evaluating in binary64 with
-EFT-compensated t = (t_hi, t_lo) and compensated final Horner + quotient.
-Also compares directly against Trefethen AAA (barycentric) and Weideman (1994).
+It approximates g(t) = (x + 3) * erfcx(x) by P(t) / Q(t), with t = (x - 3) / (x + 3) in
+[-1, 1] and both polynomials of degree 11. A Chebyshev-Lawson fit in 70-digit
+arithmetic gives the coefficients, each as a sum of two binary64 numbers.
+
+The script reports the least value of |Q| on [-1, 1] and evaluates the quotient in
+double-double at 12,507 arguments. It fails if an error exceeds 0.52 ULP.
+`erfcx_mobius_cert.json` holds the coefficients, the relative error of the fit, and
+the largest error of the evaluation. `audit_v020_binary_ulp.py` measures the kernel of
+the library.
 """
 
 from __future__ import annotations
@@ -20,7 +24,6 @@ from __future__ import annotations
 import ctypes
 import json
 import math
-import sys
 from pathlib import Path
 
 import mpmath as mp
@@ -216,7 +219,7 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
     )
     print(f"Mobius ({deg},{deg}) c={c_val}: exact max_rel={float(max_rel):.3e}, min Q(t)={min_q:.4f}")
 
-    # Split coefficients into (hi, lo) for the top 6 low-order terms (or full DD Horner)
+    # Each coefficient as a sum of two binary64 numbers
     p_hi = [float(v) for v in p_mono]
     p_lo = [float(v - mp.mpf(h)) for v, h in zip(p_mono, p_hi)]
     q_hi = [float(v) for v in q_mono]
@@ -229,7 +232,7 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
         if x == 0.0:
             return 1.0
         if x > 1e15:
-            # First-term asymptotic. The test tail uses erfcx_ref, not this comment.
+            # First term of the asymptotic series
             q1 = inv_sqrt_pi_hi / x
             tp_hi, tp_lo = two_prod(q1, x)
             r = (inv_sqrt_pi_hi - tp_hi) - tp_lo + inv_sqrt_pi_lo
@@ -239,10 +242,7 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
         den = two_sum(x, c_val)
         t = dd_div(num, den)
 
-        # Evaluate P(t) and Q(t) with compensated Horner (high terms in f64, last 6 in DD!)
-        # Actually full DD Horner is only ~11 dd_muls + 11 dd_adds (~25 ns, zero branches!)
-        # Even faster: top terms in f64 (since |t|<=1 and coefficients decay rapidly!),
-        # let's test BOTH hybrid (last k in DD) and full DD!
+        # P(t) and Q(t) in double-double
         pv = (p_hi[-1], p_lo[-1])
         qv = (q_hi[-1], q_lo[-1])
         for k in range(deg - 1, -1, -1):

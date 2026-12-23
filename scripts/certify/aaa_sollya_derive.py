@@ -6,17 +6,21 @@
 #   "numpy>=1.26",
 # ]
 # ///
-"""Trefethen AAA rational approximation + Sollya 8.0 / 210-bit mpmath certification.
+"""Compare rational approximations of erfcx on [0, +inf).
 
-Implements:
-1. Trefethen's AAA (Adaptive Antoulas-Anderson, Nakatsukasa-Sete-Trefethen 2018)
-   barycentric rational approximation on Mobius-mapped semi-infinite domains,
-   comparing against Weideman (1994) rational Chebyshev and Cody (1969) for erfcx(x).
-2. High-precision rational Remez / AAA conversion to polynomial quotient P(t)/Q(t)
-   and barycentric form, plus double-double (hi, lo) splitting for <0.55 ULP binary64.
-3. Lambert W0 / W_{-1} Puiseux-domain minimax rational seed + single-step EFT Fritsch/Halley
-   certification against 210-bit mpmath.
-4. Kassam-Trefethen phi1, phi2 and IEEE 754-2019 sinpi, cospi verification.
+All of them approximate (x + c) * erfcx(x) after a Mobius map of the half line onto a
+bounded interval.
+
+1. The AAA algorithm (Nakatsukasa, Sete & Trefethen 2018), in barycentric form.
+2. Quotients of two polynomials of degree 8, 9, and 10 for three values of c, from a
+   Lawson fit in 65-digit arithmetic.
+
+`aaa_erfcx_report.json` holds the relative error of each fit and its largest error in
+ULP when it is evaluated in binary64. None of them comes near half an ULP, so
+`erfcx_certified` evaluates the quotient of degree 11 from `erfcx_mobius_certify.py` in
+double-double.
+
+If Sollya is installed, the script also runs `special_minimax.sollya` and prints its fits.
 """
 
 from __future__ import annotations
@@ -372,44 +376,25 @@ def mobius_erfcx_rational_chebyshev(c_val: float, m: int, n: int):
 
 
 def main():
-    print("=== Running Sollya 8.0 special_minimax.sollya ===")
-    sollya_path = Path(__file__).parent / "special_minimax.sollya"
-    sollya_bin = shutil.which("sollya")
-    if sollya_bin is None or not sollya_path.is_file():
-        sollya_stdout = "sollya or special_minimax.sollya unavailable; minimax file was not run"
-        print(sollya_stdout)
+    sollya = shutil.which("sollya")
+    if sollya is None:
+        print("special_minimax.sollya was not run: Sollya is not installed")
     else:
-        res = subprocess.run(
-            [sollya_bin, str(sollya_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        sollya_stdout = res.stdout
-        if res.returncode != 0:
-            print(res.stderr)
-            raise SystemExit(res.returncode)
-        print(sollya_stdout)
+        subprocess.run([sollya, str(Path(__file__).with_name("special_minimax.sollya"))], check=True)
 
-    print("=== Running Trefethen AAA Mobius erfcx study ===")
     aaa_info = mobius_erfcx_aaa_study()
-
-    print("=== Running 216-bit Lawson Rational Minimax erfcx sweep ===")
-    best = None
-    for c_val in (2.5, 3.0, 3.5, 4.0):
-        for deg in (7, 8, 9):
-            info = mobius_erfcx_rational_chebyshev(c_val, deg, deg)
-            if best is None or info["max_f64_ulp"] < best["max_f64_ulp"]:
-                best = info
-
+    sweep = [
+        mobius_erfcx_rational_chebyshev(c, degree, degree)
+        for c in (3.0, 3.5, 4.0)
+        for degree in (8, 9, 10)
+    ]
+    summary = ("c", "m", "n", "max_exact_rel", "max_f64_ulp", "worst_x")
     out = {
         "aaa_erfcx": aaa_info,
-        "best_mobius_rational_erfcx": best,
-        "sollya_stdout": sollya_stdout,
+        "sweep": [{key: fit[key] for key in summary} for fit in sweep],
+        "best": min(sweep, key=lambda fit: fit["max_f64_ulp"]),
     }
-    if best is None or best["max_f64_ulp"] > 0.55:
-        raise SystemExit(1)
-    out_path = Path(__file__).parent / "aaa_sollya_report.json"
+    out_path = Path(__file__).with_name("aaa_erfcx_report.json")
     out_path.write_text(json.dumps(out, indent=2))
     print(f"Wrote {out_path}")
 

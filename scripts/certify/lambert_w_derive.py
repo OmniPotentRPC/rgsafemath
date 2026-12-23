@@ -6,17 +6,17 @@
 #   "numpy>=1.26",
 # ]
 # ///
-"""Derive & certify <0.55 ULP no_std Lambert W0(z) and W_{-1}(z) kernels.
+"""Derive the constants of the Lambert W kernels and check a prototype of them.
 
-Combines:
-1. 106-bit EFT branch-point coordinate p = sqrt(2 * (e*z + 1)) with Sollya/mpmath
-   Puiseux minimax polynomial (degree 18 in p on [-0.15, 0.15]) that avoids the
-   0/0 Halley singularity at z -> -1/e.
-2. Double-double residual (w * exp(w) - z) via exact 106-bit exp_hi_lo(w) so a
-   single Fritsch/Halley update achieves < 0.52 ULP across [-1/e, 1e300] (W0)
-   and [-1/e, -1e-300] (W_{-1}).
-3. 210-bit mpmath verification over 40,000 test points spanning branch-point,
-   zero-crossing, moderate, and extreme asymptotic regimes.
+1. The coefficients of the Puiseux series of W0 and W_{-1} at the branch point, in
+   p = sqrt(2 * (e*z + 1)). The kernels sum this series next to z = -1/e, where a
+   Halley step divides zero by zero.
+2. A prototype of both kernels. Its last Halley step takes w * exp(w) - z in
+   double-double.
+3. The errors of the prototype at 10,500 arguments, against mpmath with 65 digits.
+   `lambert_w_report.json` holds the largest ones.
+
+`audit_v020_binary_ulp.py` measures the kernels of the library.
 """
 
 from __future__ import annotations
@@ -53,29 +53,16 @@ def two_prod(a: float, b: float) -> tuple[float, float]:
 
 
 def derive_puiseux_series(n_terms: int = 20):
-    """Exact rational Puiseux coefficients a_k of W(-exp(-1) * (1 - p^2/2)) = -1 + sum_{k>=1} a_k p^k.
-    (Corless, Gonnet, Hare, Jeffrey & Knuth 1996, eq. 4.22)."""
-    # Recurrence: a_0 = -1, a_1 = 1, and for k >= 2:
-    # See Corless et al. 1996: mu_k recurrence:
-    # Compute via mpmath taylor of W( (p^2/2 - 1)/e ) around p = 0!
-    # Easier and exact to 65 digits: use the standard recurrence:
-    # b_0 = -1, b_1 = 1, m_k = ...
-    # Actually: let y(p) = W((p^2/2 - 1)/e) + 1 = sum_{k=1}^N c_k p^k.
-    # Then (y - 1) * exp(y) = p^2/2 - 1  =>  (y - 1) * exp(y) + 1 = p^2 / 2.
-    # Solve coefficient by coefficient in exact mpmath!
-    # Expand exp(y) = 1 + y + y^2/2 + ... and equate powers of p!
-    # Wait: dy/dp * y * exp(y) = p  =>  y * exp(y) * y' = p!
-    # Let's use the exact recursion (Corless et al. 1996, Adv. Comput. Math. 5, 329-359):
-    # c_1 = 1
-    # alpha_k = sum_{j=2}^{k-1} c_j * c_{k+1-j}
-    # c_k = (k-1)/(k+1) * (c_{k-1}/2 + alpha_{k-1}/4) ... let's verify directly by series inversion!
+    """Puiseux coefficients c_k of W((p^2/2 - 1) / e) = -1 + sum_{k>=1} c_k p^k.
+
+    They are the series of eq. 4.22 in Corless, Gonnet, Hare, Jeffrey & Knuth (1996).
+    With y = W + 1 the definition of W reads (y - 1) * exp(y) + 1 = p^2 / 2. So
+    p = g(y) = sqrt(2 * ((y - 1) * exp(y) + 1)), and y(p) is the inverse of that series.
+    """
     N = n_terms
-    # Use mpmath power series: f(y) = 2 * ((y - 1) * exp(y) + 1) = y^2 * (1 + 2/3 y + 1/4 y^2 + ...)
-    # Let g(y) = sqrt(f(y)) = y * sqrt(1 + sum_{m>=1} 2*(m+1)/(m+2)! * y^m) = sum_{k>=1} g_k y^k
-    # Then p = g(y) => invert power series to get y = sum_{k>=1} c_k p^k!
-    # Even simpler: f(y)/y^2 = sum_{m=0}^{N} 2*(m+1)/factorial(m+2) * y^m
+    # g(y)^2 = y^2 * sum_{m>=0} a_m y^m with a_m = 2 * (m + 1) / (m + 2)!
     a = [2 * mp.mpf(m + 1) / mp.factorial(m + 2) for m in range(N + 1)]
-    # Compute h(y) = sqrt(sum a_m y^m), h_0 = 1
+    # h(y) = g(y) / y = sqrt(sum a_m y^m), h_0 = 1
     h = [mp.mpf(0)] * (N + 1)
     h[0] = mp.mpf(1)
     for k in range(1, N + 1):
@@ -190,7 +177,7 @@ def w0_proposed(z: float, c_f64: list[float]) -> float:
         else:
             w = 0.5671432904097838 + (z - 1.0) * 0.3618962566348892
 
-    # 2 Halley iterations (1st standard, 2nd with 106-bit DD residual!)
+    # At most two Halley steps in binary64
     for it in range(3):
         if it < 2:
             ew = math.exp(w)
@@ -201,7 +188,7 @@ def w0_proposed(z: float, c_f64: list[float]) -> float:
             w -= dw
             if abs(dw) <= 1e-13 * (1.0 + abs(w)):
                 break
-    # Final 106-bit DD residual Halley polish -> < 0.51 ULP!
+    # Last Halley step, with the residual in double-double
     e_hi, e_lo = exp_dd_mp(w)
     we_hi, we_lo = two_prod(w, e_hi)
     we_lo += w * e_lo
@@ -249,10 +236,9 @@ def wm1_proposed(z: float, c_f64: list[float]) -> float:
         w -= dw
         if abs(dw) <= 1e-13 * abs(w):
             break
-    # Final 106-bit DD residual Halley polish -> < 0.51 ULP!
-    # Handle underflow of exp(w) for w < -708 (i.e. z near -1e-308) via log-domain Fritsch!
+    # Last Halley step, with the residual in double-double. Below w = -700, where exp(w)
+    # nears the subnormal numbers, a Newton step for w + ln(-w) = ln(-z) replaces it.
     if w < -700.0:
-        # Solve w + ln(-w) - ln(-z) = 0 with DD log!
         lz = mp.log(mp.mpf(-z))
         lw = mp.log(mp.mpf(-w))
         r = float(mp.mpf(w) + lw - lz)
@@ -277,7 +263,7 @@ def main():
     for k in range(1, len(c_f64)):
         print(f"  c[{k:2d}] = {c_f64[k].hex()}  // {c_f64[k]:.17g}")
 
-    # Test W0 over 8,000 points spanning [-1/e + 1e-15, 1e200]
+    # W0 at 6,000 arguments from -1/e + 1e-15 to 1e200
     em1 = float(INV_E_MP)
     zs_w0 = np.concatenate([
         -em1 + np.geomspace(1e-15, 0.05, 1500),
@@ -300,7 +286,7 @@ def main():
             worst_z0 = zf
     print(f"W0 verified ({len(zs_w0)} pts): max_ulp = {max_ulp_w0:.4f} at z = {worst_z0:.17g}")
 
-    # Test W_{-1} over 5,000 points spanning [-1/e + 1e-15, -1e-290]
+    # W_{-1} at 4,500 arguments from -1/e + 1e-15 to -1e-290
     zs_wm1 = np.concatenate([
         -em1 + np.geomspace(1e-15, 0.05, 1500),
         np.linspace(-0.32, -1e-3, 1500),

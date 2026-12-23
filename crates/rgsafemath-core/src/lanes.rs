@@ -658,12 +658,14 @@ pub(crate) mod x86 {
                 if n == 4 {
                     return Self(_mm256_loadu_pd(p));
                 }
-                let mask = first_lanes(n);
-                Self(_mm256_blendv_pd(
-                    _mm256_set1_pd(*p),
-                    _mm256_maskload_pd(p, mask),
-                    _mm256_castsi256_pd(mask),
-                ))
+                // Plain loads: some emulators read the whole vector for a masked load.
+                let first = _mm_load1_pd(p);
+                let (low, high) = match n {
+                    1 => (first, first),
+                    2 => (_mm_loadu_pd(p), first),
+                    _ => (_mm_loadu_pd(p), _mm_loadl_pd(first, p.add(2))),
+                };
+                Self(_mm256_set_m128d(high, low))
             }
         }
         #[inline(always)]

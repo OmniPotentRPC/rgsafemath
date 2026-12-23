@@ -5,6 +5,13 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Symmetric factor (`spd`):**
+  - `SpdFactor` reads the lower triangle of a dense symmetric matrix, in row-major or column-major order, into its own storage or over the caller's. A pivot that is not finite and strictly positive is `SpdFactorError::Pivot` with the column, the Schur complement, and the bound. There is no floor.
+  - `factor_with_shift` adds one stated diagonal shift. `factor_with_shifts` tries a caller-supplied ladder and returns the shift that factored.
+  - The factor solves one or several right-hand sides, runs forward and backward substitution on their own, and returns the log-determinant, the inverse, and a 1-norm condition estimate. `factor_equilibrated` applies the crate's Ruiz scaling and removes it in the solve.
+  - `proves_positive_definite` is the plain-product test in Rump, BIT 46, 433 (2006), Corollary 2.4. `lambda_min_lower` is the minimum shifted diagonal when every off-diagonal entry is zero.
+  - The inner product is Dekker's compensated product. `cargo run --release --example spd_inner_product -p rgsafemath-core -- time`, scored against a 256-bit factor, is the comparison in the module docs. On the Hilbert matrix of order 12 the relative factor error was `0.0199934` (plain) and `1.66032e-6` (compensated). At order 200 the median factor time was `5.924530000e-4` s (plain, 11 samples) and `6.054229000e-3` s (compensated, 11 samples).
+  - C has `rgsafemath_spd_factor_*`. C++ has `rgsafemath::SpdFactor`.
 - **Functions behind error bars and tests (`statistics`):**
   - `ln_gamma_certified` for every real argument, with a largest error of `0.506 ULP` that holds next to the zeros at 1 and 2. Below -2 an absolute error of `2^-63` comes on top.
   - The standard normal distribution: `normal_cdf_certified` and `normal_sf_certified` (`0.511 ULP`, down to subnormal tails), `normal_pdf_certified` (`0.502 ULP`), and the inverses `normal_quantile_certified` and `normal_isf_certified` (`0.508 ULP`).

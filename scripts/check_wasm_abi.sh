@@ -32,9 +32,9 @@ fi
 command -v emcc
 emcc -dumpversion | tee "${LOG_DIR}/wasm_abi_emcc.log"
 
-# The emscripten staticlib link still pulls libstandalonewasm, which references
-# main. The archive is the artifact. The unresolved main is not a kernel failure.
-SIMD_FLAGS="-C target-feature=+simd128 -C link-arg=-sERROR_ON_UNDEFINED_SYMBOLS=0"
+# Leave undefined symbols as link errors. A blanket
+# ERROR_ON_UNDEFINED_SYMBOLS=0 would hide a missing kernel.
+SIMD_FLAGS="-C target-feature=+simd128"
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="${SIMD_FLAGS}" \
   cargo build --locked --release -p rgsafemath-capi \
   --target wasm32-unknown-emscripten --no-default-features \

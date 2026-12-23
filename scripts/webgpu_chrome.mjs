@@ -1,7 +1,7 @@
 // Submit the packaged WGSL from headless Chrome.
 // Stdout is the page text. A host kernel is never computed here.
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -275,9 +275,17 @@ const probeSets = [
   shaderFlags,
 ];
 
+function chromeBinary() {
+  if (process.env.CHROME) return process.env.CHROME;
+  // The google-chrome name on this image is a wrapper that injects its own
+  // debugging port. The stable binary keeps the script's port and profile.
+  if (existsSync("/usr/bin/google-chrome-stable")) return "/usr/bin/google-chrome-stable";
+  return "google-chrome";
+}
+
 function launch(flags, port) {
   return spawn(
-    process.env.CHROME || "google-chrome",
+    chromeBinary(),
     [
       "--headless=new",
       "--no-sandbox",

@@ -176,9 +176,10 @@ if [[ -f "${LOG}/highway.o" && -d /usr/include/hwy ]]; then
   fi
 fi
 try_emxx enzyme integrations/enzyme/test_enzyme_ad.cpp
-if [[ -f "${LOG}/enzyme.o" ]]; then
-  note "BLOCKED enzyme run: the translation unit compiled and no Enzyme LLVM plugin for wasm32-unknown-emscripten is linked, so __enzyme_autodiff was not executed"
-fi
+note "enzyme wasm"
+bash "${ROOT}/scripts/run_enzyme_wasm.sh" | tee -a "${LOG}/notes.txt"
+note "mlir wasm"
+bash "${ROOT}/scripts/run_mlir_wasm.sh" | tee -a "${LOG}/notes.txt"
 try_emcc mlir integrations/mlir/test_mlir_rgsafemath.c
 rgs_probe_integration_headers "${LOG}" "${LIB}"
 
@@ -191,13 +192,8 @@ for cu in integrations/gpu_ozaki/*.cu integrations/jax_ffi/*.cu integrations/gpr
   fi
 done
 
-note "autotune is a host Kernel Tuner driver"
-if grep -n "march=native" integrations/autotune/tune_simd_eft.py >"${LOG}/autotune.txt" 2>&1; then
-  note "BLOCKED autotune: tune_simd_eft.py compiles with the host g++ -march=native, not emcc"
-  cat "${LOG}/autotune.txt" | tee -a "${LOG}/notes.txt"
-else
-  note "BLOCKED autotune: no wasm translation unit"
-fi
+note "autotune wasm"
+bash "${ROOT}/scripts/run_autotune_wasm.sh" | tee -a "${LOG}/notes.txt"
 
 note "webgpu probe"
 if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1; then
@@ -206,17 +202,15 @@ if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >
   if [[ -z "${CHROME:-}" && -x /usr/bin/google-chrome-stable ]]; then
     export CHROME=/usr/bin/google-chrome-stable
   fi
-  if node scripts/webgpu_chrome.mjs >"${LOG}/webgpu.txt" 2>&1; then
+  node scripts/webgpu_chrome.mjs >"${LOG}/webgpu.txt" 2>&1 || true
+  if grep -q 'f4_sum2_overflow fff8000000000000' "${LOG}/webgpu.txt" \
+      && grep -q 'f4_sum2 ' "${LOG}/webgpu.txt"; then
     note "webgpu chrome: browser repro_sum, repro_dot, and sum2 returned numbers"
     note "webgpu chrome sum2 overflow bits are fff8000000000000"
   else
-    if grep -q 'f4_sum2_overflow' "${LOG}/webgpu.txt" \
-        && ! grep -q 'f4_sum2_overflow fff8000000000000' "${LOG}/webgpu.txt"; then
-      note "webgpu sum2 overflow bits did not match native fff8000000000000"
-      cat "${LOG}/webgpu.txt" | tee -a "${LOG}/notes.txt"
-      exit 1
-    fi
-    note "BLOCKED webgpu chrome: scripts/webgpu_chrome.mjs exited nonzero"
+    note "webgpu sum2 overflow bits did not match native fff8000000000000"
+    cat "${LOG}/webgpu.txt" | tee -a "${LOG}/notes.txt"
+    exit 1
   fi
   cat "${LOG}/webgpu.txt" | tee -a "${LOG}/notes.txt"
 else

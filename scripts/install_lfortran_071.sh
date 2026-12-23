@@ -26,10 +26,18 @@ fi
 mamba_dir="${TMPDIR:-/tmp}/micromamba-bin"
 mkdir -p "${mamba_dir}"
 mamba="${mamba_dir}/micromamba"
-if [[ ! -x "${mamba}" ]]; then
-  curl -LsSf \
-    "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-linux-64" \
-    -o "${mamba}"
+# micromamba 2.10.0-1 linux-64, from micromamba-linux-64.sha256 on that release.
+micromamba_sha256="73ffc9f5294c552c6abf3c647a014e3076a19e6dccd01286302e923a1cba9d1d"
+micromamba_url="https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-linux-64"
+mamba_ok() {
+  [[ -x "${mamba}" ]] || return 1
+  echo "${micromamba_sha256}  ${mamba}" | sha256sum -c -
+}
+if ! mamba_ok; then
+  tmp="$(mktemp)"
+  curl -LsSf "${micromamba_url}" -o "${tmp}"
+  echo "${micromamba_sha256}  ${tmp}" | sha256sum -c -
+  mv "${tmp}" "${mamba}"
   chmod +x "${mamba}"
 fi
 

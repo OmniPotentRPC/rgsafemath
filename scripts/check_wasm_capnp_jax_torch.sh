@@ -81,7 +81,7 @@ fi
 if [[ -z "${XLA_INC}" || -z "${TORCH_INC}" ]]; then
   command -v uv >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || fail "python is not on PATH"
   mkdir -p "${WORK}/wheels"
-  if command -v uv >/dev/null 2>&1; then
+  if command -v uv >/dev/null 2>&1 && uv pip download --help >/dev/null 2>&1; then
     uv pip download --python-version 3.12 --only-binary=:all: --no-deps \
       'jaxlib==0.12.2' 'torch==2.16.0' -d "${WORK}/wheels" \
       >"${LOG_DIR}/wheel-download.log" 2>&1 || fail "could not download jaxlib 0.12.2 and torch 2.16.0"

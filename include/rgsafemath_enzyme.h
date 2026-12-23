@@ -8,7 +8,10 @@
  *
  * Usage:
  *   #include "rgsafemath_enzyme.h"
- *   Compile with: clang++ -O3 -fplugin=/path/to/ClangEnzyme-21.so ...
+ *   Compile with: clang++ -O2 -fplugin=/path/to/ClangEnzyme-18.so ...
+ *
+ * Enzyme 0.0.320 duplicates a constant integer in a custom rule and
+ * passes an unused shadow length. The dn arguments are that shadow.
  */
 #ifndef RGSAFEMATH_ENZYME_H
 #define RGSAFEMATH_ENZYME_H
@@ -189,14 +192,16 @@ static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_repro_sum(
 }
 
 static double rgsafemath_enzyme_aug_repro_sum(
-    const double *xs, double *dxs, size_t n) {
+    const double *xs, double *dxs, size_t n, size_t dn) {
     (void)dxs;
+    (void)dn;
     return rgsafemath_repro_sum(xs, n);
 }
 
 static void rgsafemath_enzyme_rev_repro_sum(
-    const double *xs, double *dxs, size_t n, double dout) {
+    const double *xs, double *dxs, size_t n, size_t dn, double dout) {
     (void)xs;
+    (void)dn;
     for (size_t i = 0; i < n; ++i) {
         dxs[i] += dout;
     }
@@ -222,14 +227,16 @@ static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_sum2(
 }
 
 static double rgsafemath_enzyme_aug_sum2(
-    const double *xs, double *dxs, size_t n) {
+    const double *xs, double *dxs, size_t n, size_t dn) {
     (void)dxs;
+    (void)dn;
     return rgsafemath_sum2(xs, n);
 }
 
 static void rgsafemath_enzyme_rev_sum2(
-    const double *xs, double *dxs, size_t n, double dout) {
+    const double *xs, double *dxs, size_t n, size_t dn, double dout) {
     (void)xs;
+    (void)dn;
     for (size_t i = 0; i < n; ++i) {
         dxs[i] += dout;
     }
@@ -248,13 +255,15 @@ static void *__enzyme_register_gradient_rgsafemath_sum2[] __attribute__((used)) 
 
 /* --- 5. rgsafemath_log_sum_exp_certified (overflow-free softmax VJP) --- */
 static double rgsafemath_enzyme_aug_lse(
-    const double *xs, double *dxs, size_t n) {
+    const double *xs, double *dxs, size_t n, size_t dn) {
     (void)dxs;
+    (void)dn;
     return rgsafemath_log_sum_exp_certified(xs, n);
 }
 
 static void rgsafemath_enzyme_rev_lse(
-    const double *xs, double *dxs, size_t n, double dout) {
+    const double *xs, double *dxs, size_t n, size_t dn, double dout) {
+    (void)dn;
     double lse = rgsafemath_log_sum_exp_certified(xs, n);
     for (size_t i = 0; i < n; ++i) {
         dxs[i] = fma(dout, rgsafemath_exp_certified(xs[i] - lse), dxs[i]);
@@ -269,14 +278,18 @@ static void *__enzyme_register_gradient_rgsafemath_lse[] __attribute__((used)) =
 
 /* --- 6. rgsafemath_dot2 (compensated inner product VJP) --- */
 static double rgsafemath_enzyme_aug_dot2(
-    const double *x, double *dx, const double *y, double *dy, size_t n) {
+    const double *x, double *dx, const double *y, double *dy, size_t n,
+    size_t dn) {
     (void)dx;
     (void)dy;
+    (void)dn;
     return rgsafemath_dot2(x, y, n);
 }
 
 static void rgsafemath_enzyme_rev_dot2(
-    const double *x, double *dx, const double *y, double *dy, size_t n, double dout) {
+    const double *x, double *dx, const double *y, double *dy, size_t n,
+    size_t dn, double dout) {
+    (void)dn;
     for (size_t i = 0; i < n; ++i) {
         dx[i] = fma(dout, y[i], dx[i]);
         dy[i] = fma(dout, x[i], dy[i]);

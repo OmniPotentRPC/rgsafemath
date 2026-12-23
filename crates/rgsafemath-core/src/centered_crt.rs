@@ -2590,17 +2590,9 @@ fn execute_planned_product_into(
                 .unwrap_or(0);
         let crt_eligible = channels > 0;
         let phi = context_features(m, k, n, plan.active_products, plan.bit_width, channels);
-        let mut arm = crate::dispatch::global_dispatcher_select(phi, crt_eligible, crt_eligible);
-        if matches!(
-            arm,
-            ExactGemmArm::OutputLatticeCrt | ExactGemmArm::OutputLatticeLowByte
-        ) {
-            arm = if prefers_sparse_low_byte(a, b, m, k, n, plan) {
-                ExactGemmArm::OutputLatticeLowByte
-            } else {
-                ExactGemmArm::OutputLatticeCrt
-            };
-        }
+        let arm = crate::dispatch::global_dispatcher_select_for(phi, crt_eligible, || {
+            prefers_sparse_low_byte(a, b, m, k, n, plan)
+        });
         let started = std::time::Instant::now();
         execute_exact_arm_into(a, b, m, k, n, arm, out)?;
         crate::dispatch::global_dispatcher_observe(arm, phi, started.elapsed().as_nanos());

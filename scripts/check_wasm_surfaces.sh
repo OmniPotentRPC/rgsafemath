@@ -229,10 +229,15 @@ else
 fi
 
 note "webgpu probe"
-node --experimental-webgpu -e '
-const gpu = globalThis.navigator && navigator.gpu;
-console.log(JSON.stringify({navigator_gpu: !!gpu}));
-' >"${LOG}/webgpu.txt" 2>&1 || note "webgpu node probe exited nonzero"
-cat "${LOG}/webgpu.txt" | tee -a "${LOG}/notes.txt"
+if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1; then
+  if node scripts/webgpu_chrome.mjs >"${LOG}/webgpu.txt" 2>&1; then
+    note "webgpu chrome: browser repro_sum, repro_dot, and sum2 returned numbers"
+  else
+    note "BLOCKED webgpu chrome: scripts/webgpu_chrome.mjs exited nonzero"
+  fi
+  cat "${LOG}/webgpu.txt" | tee -a "${LOG}/notes.txt"
+else
+  note "BLOCKED webgpu chrome: google-chrome is not on PATH"
+fi
 
 note "wasm surfaces finished"

@@ -355,60 +355,17 @@ fn sum2_add(sum: vec2<u32>, comp: vec2<u32>, x: vec2<u32>) -> Pair {
     return Pair(ts.s, fadd_bits(comp, ts.e));
 }
 
-fn sum2_merge(sum: vec2<u32>, comp: vec2<u32>, osum: vec2<u32>, ocomp: vec2<u32>) -> Pair {
-    let ts = two_sum_bits(sum, osum);
-    let mid = fadd_bits(ts.e, ocomp);
-    return Pair(ts.s, fadd_bits(comp, mid));
-}
-
 fn sum2_value(sum: vec2<u32>, comp: vec2<u32>) -> vec2<u32> {
     return fadd_bits(sum, comp);
 }
 
-fn reduce4(
-    s: ptr<function, array<vec2<u32>, 4>>,
-    c: ptr<function, array<vec2<u32>, 4>>,
-) -> Pair {
-    let a0 = sum2_merge((*s)[0], (*c)[0], (*s)[2], (*c)[2]);
-    let a1 = sum2_merge((*s)[1], (*c)[1], (*s)[3], (*c)[3]);
-    return sum2_merge(a0.s, a0.e, a1.s, a1.e);
-}
-
-fn reduce8(
-    s: ptr<function, array<vec2<u32>, 8>>,
-    c: ptr<function, array<vec2<u32>, 8>>,
-) -> Pair {
-    var s4: array<vec2<u32>, 4>;
-    var c4: array<vec2<u32>, 4>;
-    for (var k = 0u; k < 4u; k = k + 1u) {
-        let merged = sum2_merge((*s)[k], (*c)[k], (*s)[k + 4u], (*c)[k + 4u]);
-        s4[k] = merged.s;
-        c4[k] = merged.e;
-    }
-    return reduce4(&s4, &c4);
-}
-
-fn reduce16(
-    s: ptr<function, array<vec2<u32>, 16>>,
-    c: ptr<function, array<vec2<u32>, 16>>,
-) -> Pair {
-    var s8: array<vec2<u32>, 8>;
-    var c8: array<vec2<u32>, 8>;
-    for (var k = 0u; k < 8u; k = k + 1u) {
-        let merged = sum2_merge((*s)[k], (*c)[k], (*s)[k + 8u], (*c)[k + 8u]);
-        s8[k] = merged.s;
-        c8[k] = merged.e;
-    }
-    return reduce8(&s8, &c8);
-}
+@group(0) @binding(0) var<storage, read> xs: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read_write> outp: array<u32>;
 
 fn store_pair(bits: vec2<u32>) {
     outp[0] = bits.x;
     outp[1] = bits.y;
 }
-
-@group(0) @binding(0) var<storage, read> xs: array<vec2<u32>>;
-@group(0) @binding(1) var<storage, read_write> outp: array<u32>;
 
 @compute @workgroup_size(1)
 fn main() {
@@ -427,6 +384,9 @@ fn main() {
     outp[1] = bits.y;
 }
 
+// One sequential sum2 chain. The 16-wide merge tree inlined a 67-limb
+// accumulator at every node, and SwiftShader's pipeline compile dropped the
+// Dawn instance ("A valid external Instance reference no longer exists").
 @compute @workgroup_size(1)
 fn sum2_main() {
     let n = arrayLength(&xs);
@@ -436,61 +396,10 @@ fn sum2_main() {
         outp[1] = 0u;
         return;
     }
-    if (n < 8u) {
-        var sum = zero;
-        var comp = zero;
-        for (var i = 0u; i < n; i = i + 1u) {
-            let nxt = sum2_add(sum, comp, xs[i]);
-            sum = nxt.s;
-            comp = nxt.e;
-        }
-        store_pair(sum2_value(sum, comp));
-        return;
-    }
-    if (n < 16u) {
-        var s8: array<vec2<u32>, 8>;
-        var c8: array<vec2<u32>, 8>;
-        for (var k = 0u; k < 8u; k = k + 1u) {
-            let nxt = sum2_add(zero, zero, xs[k]);
-            s8[k] = nxt.s;
-            c8[k] = nxt.e;
-        }
-        let acc = reduce8(&s8, &c8);
-        var sum = acc.s;
-        var comp = acc.e;
-        for (var i = 8u; i < n; i = i + 1u) {
-            let nxt = sum2_add(sum, comp, xs[i]);
-            sum = nxt.s;
-            comp = nxt.e;
-        }
-        store_pair(sum2_value(sum, comp));
-        return;
-    }
-    var s16: array<vec2<u32>, 16>;
-    var c16: array<vec2<u32>, 16>;
-    let chunks = n / 16u;
-    for (var chunk = 0u; chunk < chunks; chunk = chunk + 1u) {
-        let base = chunk * 16u;
-        for (var k = 0u; k < 16u; k = k + 1u) {
-            let nxt = sum2_add(s16[k], c16[k], xs[base + k]);
-            s16[k] = nxt.s;
-            c16[k] = nxt.e;
-        }
-    }
-    var i = chunks * 16u;
-    if (i + 8u <= n) {
-        for (var k = 0u; k < 8u; k = k + 1u) {
-            let nxt = sum2_add(s16[k], c16[k], xs[i + k]);
-            s16[k] = nxt.s;
-            c16[k] = nxt.e;
-        }
-        i = i + 8u;
-    }
-    let acc = reduce16(&s16, &c16);
-    var sum = acc.s;
-    var comp = acc.e;
-    for (var j = i; j < n; j = j + 1u) {
-        let nxt = sum2_add(sum, comp, xs[j]);
+    var sum = zero;
+    var comp = zero;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let nxt = sum2_add(sum, comp, xs[i]);
         sum = nxt.s;
         comp = nxt.e;
     }

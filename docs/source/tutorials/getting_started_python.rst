@@ -341,9 +341,18 @@ on the arrays already in the page.
 ``webgpu.repro_sum`` and ``webgpu.sum2`` run the Dawn WGSL module
 when a Vulkan adapter exists.
 ``webgpu.repro_dot`` runs the wgpu shader for an in-range product.
+``scripts/webgpu_chrome.mjs`` runs the same shaders in headless Chrome.
+On SwiftShader, ``repro_sum`` and ``sum2`` of the length-24 cancellation
+tile both return 8.
+``repro_sum`` of the length-4000 tile returns 1500.
+``repro_dot`` of [1e16, 1, -1e16] with [1, 1, 1] returns 1.
+A product that needs the wide accumulator returns flags, not a host number.
+``sum2`` is one sequential chain.
+The 16-wide merge tree dropped the Dawn instance under SwiftShader.
 WGSL has no ``f64``.
 The shaders emulate the reduction with integer limbs.
-``webgpu.dot2``, ``webgpu.erfcx``, and ``webgpu.erfcx_deriv`` raise ``RuntimeError``.
+``webgpu.dot2``, ``webgpu.erfcx``, and ``webgpu.erfcx_deriv`` raise
+``RuntimeError``.
 A missing adapter raises ``RuntimeError``.
 None of those calls return a host result.
 

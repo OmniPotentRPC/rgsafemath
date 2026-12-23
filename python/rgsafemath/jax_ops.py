@@ -25,6 +25,8 @@ from typing import Literal
 import jax
 import jax.numpy as jnp
 
+from rgsafemath._platform import require_gpu
+
 _REGISTERED_PLATFORMS: set[str] = set()
 _REGISTERED_TARGETS: dict[str, set[str]] = {}
 _LOADED_LIBS: dict[str, ctypes.CDLL] = {}
@@ -144,6 +146,7 @@ def register_xla_ffi(
     """
     cuda = _is_cuda_platform(platform)
     if cuda:
+        require_gpu("JAX CUDA XLA FFI")
         resolved_path = _discover_cuda_ffi_lib(lib_path)
         names = _CUDA_TARGETS
         platform = _cuda_runtime_platform()

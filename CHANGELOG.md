@@ -4,6 +4,11 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **WebAssembly (`wasm32-unknown-emscripten`):**
+  - `scripts/build_pyodide_wheel.sh` builds a PEP 783 wheel for Pyodide 314 (`pyemscripten_2026_0_wasm32`). The driver is CPython 3.14.
+  - The `par` feature is refused on that target. `register_cuda_ops` and a CUDA `register_xla_ffi` raise `RuntimeError` there.
+
 ## [0.11.0] - 2026-12-23
 
 Most elementary and special functions return other bits than in v0.10.1, because their largest errors are smaller.

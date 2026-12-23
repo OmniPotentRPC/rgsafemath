@@ -74,7 +74,7 @@ unsafe fn mut_at<'a, T>(addr: usize, len: usize) -> &'a mut [T] {
 fn without_gil<T, R: Send>(py: Python<'_>, data: &[T], body: impl FnOnce(&[T]) -> R + Send) -> R {
     let addr = data.as_ptr() as usize;
     let len = data.len();
-    py.allow_threads(move || {
+    py.detach(move || {
         // SAFETY: the caller holds the source borrow for this whole call.
         let data = unsafe { ref_at(addr, len) };
         body(data)
@@ -91,7 +91,7 @@ fn without_gil2<T, R: Send>(
     let a_len = a.len();
     let b_addr = b.as_ptr() as usize;
     let b_len = b.len();
-    py.allow_threads(move || {
+    py.detach(move || {
         // SAFETY: both source borrows are held by the caller for this whole call.
         let a = unsafe { ref_at(a_addr, a_len) };
         let b = unsafe { ref_at(b_addr, b_len) };
@@ -109,7 +109,7 @@ fn without_gil_mut<R: Send>(
     let in_len = data.len();
     let out_addr = out.as_mut_ptr() as usize;
     let out_len = out.len();
-    py.allow_threads(move || {
+    py.detach(move || {
         // SAFETY: `data` stays borrowed by the caller. `out` is written only here.
         let data = unsafe { ref_at(in_addr, in_len) };
         let out = unsafe { mut_at(out_addr, out_len) };
@@ -130,7 +130,7 @@ fn without_gil_ab_mut_t<T, R: Send>(
     let b_len = b.len();
     let out_addr = out.as_mut_ptr() as usize;
     let out_len = out.len();
-    py.allow_threads(move || {
+    py.detach(move || {
         // SAFETY: `a` and `b` stay borrowed by the caller. `out` is exclusive here.
         let a = unsafe { ref_at(a_addr, a_len) };
         let b = unsafe { ref_at(b_addr, b_len) };
@@ -620,7 +620,7 @@ fn py_gemm_exact_residual<'py>(
     let b = slice_f64_2d(&b, "b")?.to_vec();
     let c = slice_f64_2d(&c, "c")?.to_vec();
     let out = py
-        .allow_threads(move || {
+        .detach(move || {
             let mut out = vec![0.0; len];
             gemm_exact_residual(&a, &b, &c, m, k, n, &mut out).map(|()| out)
         })
@@ -660,9 +660,7 @@ fn py_goal_cert_gp_posterior<'py>(
     let nf_vec = slice_f64_1d(&noise_floor, "noise_floor")?.to_vec();
     let ks_vec = slice_f64_1d(&k_star_diag, "k_star_diag")?.to_vec();
     let res = py
-        .allow_threads(move || {
-            goal_cert_gp_posterior(&k_vec, &b_vec, &x_vec, &nf_vec, &ks_vec, n, m_rhs)
-        })
+        .detach(move || goal_cert_gp_posterior(&k_vec, &b_vec, &x_vec, &nf_vec, &ks_vec, n, m_rhs))
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
     Ok((
         res.mean_center.into_pyarray(py),
@@ -823,7 +821,7 @@ fn py_exact_gemm<'py>(
     let a_vec = slice_f64_2d(&a, "a")?.to_vec();
     let b_vec = slice_f64_2d(&b, "b")?.to_vec();
     let vals = py
-        .allow_threads(move || exact_gemm_dispatch(&a_vec, &b_vec, m, k, n, select))
+        .detach(move || exact_gemm_dispatch(&a_vec, &b_vec, m, k, n, select))
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
     pyarray2(py, (m, n), vals)
 }
@@ -864,7 +862,7 @@ fn py_centered_crt_gemm_i64<'py>(
         .map_err(|_| PyValueError::new_err("centered_crt_gemm_i64: b must be C-contiguous int64"))?
         .to_vec();
     let gemm = py
-        .allow_threads(move || centered_crt_gemm_i64(&a_vec, &b_vec, m, k, n, center))
+        .detach(move || centered_crt_gemm_i64(&a_vec, &b_vec, m, k, n, center))
         .map_err(crt_py_err)?;
     let mut hi = Vec::with_capacity(gemm.value.len());
     let mut lo = Vec::with_capacity(gemm.value.len());
@@ -904,9 +902,7 @@ fn py_goal_cert_unfinished_queries<'py>(
     let nf_vec = slice_f64_1d(&noise_floor, "noise_floor")?.to_vec();
     let ks_vec = slice_f64_1d(&k_star_diag, "k_star_diag")?.to_vec();
     let res = py
-        .allow_threads(move || {
-            goal_cert_gp_posterior(&k_vec, &b_vec, &x_vec, &nf_vec, &ks_vec, n, m_rhs)
-        })
+        .detach(move || goal_cert_gp_posterior(&k_vec, &b_vec, &x_vec, &nf_vec, &ks_vec, n, m_rhs))
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
     let idx: Vec<i64> = res
         .unfinished_queries(tau_mu, tau_var)
@@ -958,7 +954,7 @@ fn py_goal_cert_pcg_refine<'py>(
     let sigma_vec = slice_f64_1d(&sigma2, "sigma2")?.to_vec();
     let ks_vec = slice_f64_1d(&k_star_star, "k_star_star")?.to_vec();
     let refined = py
-        .allow_threads(move || {
+        .detach(move || {
             goal_cert_pcg_refine(
                 &k_vec, &sigma_vec, &l_vec, &b_vec, &ks_vec, tau_mu, tau_var, max_rounds, n, m_rhs,
             )
@@ -1141,7 +1137,7 @@ fn py_csr_dot2_residual<'py>(
     let r_addr = out_r.as_mut_ptr() as usize;
     let a_addr = out_abs.as_mut_ptr() as usize;
     let n_out = out_r.len();
-    py.allow_threads(move || {
+    py.detach(move || {
         // SAFETY: NumPy inputs stay borrowed by the caller. Output vecs are
         // written only inside this closure and read after the GIL returns.
         let indptr = unsafe { ref_at::<usize>(ip.0, ip.1) };
@@ -1478,7 +1474,7 @@ fn py_sincospi_certified_slice<'py>(
     let in_addr = data.as_ptr() as usize;
     let s_addr = s_out.as_mut_ptr() as usize;
     let c_addr = c_out.as_mut_ptr() as usize;
-    py.allow_threads(move || {
+    py.detach(move || {
         // SAFETY: `data` stays borrowed by the caller. Both outputs are exclusive.
         let xs = unsafe { ref_at(in_addr, n) };
         let s_dst = unsafe { mut_at(s_addr, n) };
@@ -1677,7 +1673,7 @@ fn py_ruiz_equilibrate<'py>(
     let data = slice_f64_2d(&a, "a")?;
     let (m, n) = (a.shape()[0], a.shape()[1]);
     let mut owned = data.to_vec();
-    let (eq, dr, dc, iters) = py.allow_threads(move || {
+    let (eq, dr, dc, iters) = py.detach(move || {
         let (dr, dc, iters) = ruiz_equilibrate_with_iters(&mut owned, m, n, max_iters, tol);
         (owned, dr, dc, iters)
     });
@@ -1733,7 +1729,7 @@ fn py_mgs2_reorthogonalize<'py>(
     let data = slice_f64_2d(&q, "q")?;
     let (m, k) = (q.shape()[0], q.shape()[1]);
     let owned = data.to_vec();
-    let (row, rank) = py.allow_threads(move || {
+    let (row, rank) = py.detach(move || {
         let mut col = row_major_to_col_major(&owned, m, k);
         let rank = mgs2_reorthogonalize(&mut col, m, k);
         (col_major_to_row_major(&col, m, k), rank)
@@ -1901,7 +1897,7 @@ fn py_sym_gev_exact_residual<'py>(
     let x_owned = owned_row_major_f64_2d(&x, "x")?;
     let lam_owned = owned_row_major_f64_1d(&lam, "lam")?;
     let out = py
-        .allow_threads(move || {
+        .detach(move || {
             let mut out = vec![0.0_f64; nm];
             sym_gev_exact_residual(&a_owned, &b_owned, &x_owned, &lam_owned, n, m, &mut out)
                 .map(|()| out)
@@ -1925,7 +1921,7 @@ fn py_sym_gev_exact_rayleigh(
     let a_owned = owned_row_major_f64_2d(&a, "a")?;
     let b_owned = owned_row_major_f64_2d(&b, "b")?;
     let x_owned = owned_row_major_f64_1d(&x, "x")?;
-    py.allow_threads(move || sym_gev_exact_rayleigh(&a_owned, &b_owned, &x_owned, n))
+    py.detach(move || sym_gev_exact_rayleigh(&a_owned, &b_owned, &x_owned, n))
         .map_err(map_gev)
 }
 
@@ -1950,7 +1946,7 @@ fn py_sym_gev_b_orthonormalize<'py>(
     let b_owned = owned_row_major_f64_2d(&b, "b")?;
     let x_owned = owned_row_major_f64_2d(&x, "x")?;
     let (row, err) = py
-        .allow_threads(move || {
+        .detach(move || {
             let mut col = row_major_to_col_major(&x_owned, n, m);
             sym_gev_b_orthonormalize_colmajor(&b_owned, &mut col, n, m)
                 .map(|gram_err| (col_major_to_row_major(&col, n, m), gram_err))
@@ -1984,7 +1980,7 @@ fn py_sym_gev_subset_refine(
     let mut x_owned = owned_row_major_f64_2d(&x, "x")?;
     let mut lam_owned = owned_row_major_f64_1d(&lam, "lam")?;
     let (x_out, lam_out, report) = py
-        .allow_threads(move || {
+        .detach(move || {
             sym_gev_subset_refine(
                 &a_owned,
                 &b_owned,
@@ -2048,7 +2044,7 @@ fn py_sym_gev_subset_refine_block2(
     let x_owned = owned_row_major_f64_2d(&x, "x")?;
     let mut lam_owned = owned_row_major_f64_1d(&lam, "lam")?;
     let (x_out, lam_out, report) = py
-        .allow_threads(move || {
+        .detach(move || {
             let mut x_cm = row_major_to_col_major(&x_owned, n, m);
             let l_cm = row_major_to_col_major(&l11_owned, nb, nb);
             sym_gev_subset_refine_block2_colmajor(
@@ -2093,7 +2089,7 @@ fn py_ogita_aishima_sygev_refine(
     let mut x_owned = owned_row_major_f64_2d(&x, "x")?;
     let mut lam_owned = owned_row_major_f64_1d(&lam, "lam")?;
     let (x_out, lam_out, report) = py
-        .allow_threads(move || {
+        .detach(move || {
             ogita_aishima_sygev_refine(
                 &a_owned,
                 &b_owned,
@@ -2134,7 +2130,7 @@ fn py_spd_solve_refine<'py>(
     let a_owned = owned_row_major_f64_2d(&a, "a")?;
     let rhs_owned = owned_row_major_f64_2d(&rhs, "rhs")?;
     let (x, iters, backward) = py
-        .allow_threads(move || {
+        .detach(move || {
             let mut x = vec![0.0_f64; nm];
             spd_solve_refine(&a_owned, &rhs_owned, &mut x, n, nrhs, max_iters, tol)
                 .map(|(iters, backward)| (x, iters, backward))
@@ -2494,10 +2490,12 @@ fn py_dlpack_repro_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f
     }
 }
 
-// `gil_used = false` parses on PyO3 0.24 with `abi3-py310`. The stable ABI
+// `gil_used = false` parses on PyO3 0.26 with `abi3-py310`. The stable ABI
 // does not expose `PyUnstable_Module_SetGIL`, so the flag is a no-op there.
-// Array kernels still release the GIL through `Python::allow_threads`.
-#[pymodule(gil_used = false)]
+// Array kernels still release the GIL through `Python::detach`.
+// The Emscripten build is not abi3 and must not import that unstable symbol.
+#[cfg_attr(not(target_os = "emscripten"), pymodule(gil_used = false))]
+#[cfg_attr(target_os = "emscripten", pymodule)]
 fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ordered::PyOrderedF64>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

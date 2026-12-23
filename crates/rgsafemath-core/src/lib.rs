@@ -13,6 +13,12 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+// PyEmscripten forbids `-pthread`. A threaded build would not load.
+#[cfg(all(feature = "par", target_os = "emscripten"))]
+compile_error!(
+    "feature `par` needs OS threads, which the PyEmscripten platform does not provide; build this target without `par`"
+);
+
 extern crate alloc;
 
 pub mod centered_crt;

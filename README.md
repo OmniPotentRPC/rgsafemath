@@ -77,6 +77,16 @@ cargo add rgsafemath-core
 pip install rgsafemath
 ```
 
+### Pyodide
+
+```bash
+bash scripts/build_pyodide_wheel.sh
+```
+
+This writes a PEP 783 wheel (`pyemscripten_2026_0_wasm32`) for Pyodide 314.
+The driver is CPython 3.14. The script installs that interpreter with uv when it is missing.
+The threaded `par` kernels and the CUDA and HIP libraries are not in that wheel.
+
 ### CMake, Meson, and Fortran
 
 ```bash

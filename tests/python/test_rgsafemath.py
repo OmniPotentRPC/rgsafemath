@@ -3,6 +3,7 @@
 import importlib.metadata
 import math
 import re
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -19,6 +20,16 @@ _SEMVER = re.compile(
 def test_fp_contraction_guard():
     assert sm.verify_no_fp_contraction() is True
     assert sm.unit_roundoff() == 2.0**-53
+
+
+def test_gpu_gate_matches_the_host():
+    from rgsafemath._platform import require_gpu
+
+    if sys.platform == "emscripten":
+        with pytest.raises(RuntimeError, match="WebAssembly"):
+            require_gpu("CUDA")
+    else:
+        require_gpu("CUDA")
 
 
 def test_sum2_and_dot2_cancellation():

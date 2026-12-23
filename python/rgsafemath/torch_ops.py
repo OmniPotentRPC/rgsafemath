@@ -29,6 +29,7 @@ import torch
 
 import rgsafemath as _sm
 from rgsafemath import torch_autograd as _rgs_autograd
+from rgsafemath._platform import require_gpu
 from rgsafemath.torch_contract import (
     DTYPE_POLICY,
     DeviceContractError,
@@ -136,6 +137,7 @@ _CUDA_LIB: ctypes.CDLL | None = None
 
 def register_cuda_ops(lib_path: str | os.PathLike | None = None) -> str:
     """Load `librgsafemath_cuda_ops.so` for zero-host-copy CUDA execution."""
+    require_gpu("CUDA")
     global _CUDA_LIB
     if lib_path is None:
         lib_path = os.environ.get("RGSAFEMATH_CUDA_OPS_LIB")

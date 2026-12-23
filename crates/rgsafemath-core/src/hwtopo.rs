@@ -170,7 +170,9 @@ fn runtime_isa() -> (bool, bool, bool, bool, bool) {
     }
 }
 
-#[cfg(all(feature = "std", unix))]
+// `wasm32-unknown-emscripten` is `unix`, but libhwloc is a native shared
+// library and a side module must not link `libdl` for it.
+#[cfg(all(feature = "std", unix, not(target_os = "emscripten")))]
 mod hwloc_dl {
     use super::HardwareTopology;
     use super::TopologySource;
@@ -305,12 +307,12 @@ mod hwloc_dl {
     }
 }
 
-#[cfg(all(feature = "std", unix))]
+#[cfg(all(feature = "std", unix, not(target_os = "emscripten")))]
 fn try_hwloc() -> Option<HardwareTopology> {
     hwloc_dl::try_hwloc()
 }
 
-#[cfg(all(feature = "std", not(unix)))]
+#[cfg(all(feature = "std", any(not(unix), target_os = "emscripten")))]
 fn try_hwloc() -> Option<HardwareTopology> {
     None
 }
@@ -537,6 +539,19 @@ mod tests {
         assert!(topo.numa_nodes >= 1);
         assert_eq!(HardwareTopology::detect().l2_bytes, topo.l2_bytes);
         eprintln!("{topo:?}");
+    }
+
+    #[cfg(all(feature = "std", target_os = "emscripten"))]
+    #[test]
+    fn emscripten_probe_is_compile_time_and_scalar() {
+        let topo = HardwareTopology::detect();
+        assert_eq!(topo.source, TopologySource::CompileTime);
+        assert!(!topo.has_avx512f);
+        assert!(!topo.has_avx512vnni);
+        assert!(!topo.has_avx2);
+        assert!(!topo.has_fma);
+        assert!(!topo.has_neon);
+        assert_eq!(topo.runtime_cpu_profile(), crate::PORTABLE_PROFILE);
     }
 
     #[cfg(feature = "std")]

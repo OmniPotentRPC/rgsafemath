@@ -77,6 +77,7 @@
 Rust, C11, C++20, and Python export every kernel family.
 Fortran 2008 binds the same names where a wrapper exists.
 Python adds PEP 561 typing.
+The same extension builds for Pyodide as a PyEmscripten wheel.
 
 * Direct answers to common questions
 

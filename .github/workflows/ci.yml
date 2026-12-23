@@ -134,6 +134,7 @@ jobs:
         run: |
           uv run --script scripts/certify/kernel_tables_derive.py --check
           uv run --script scripts/certify/hard_case_oracles.py --check
+          uv run --script scripts/certify/statistics_oracles.py --check
           uv run --script scripts/fit_dispatch_prior.py --check
       - name: Errors of the compiled library stay below the stated maxima
         run: |

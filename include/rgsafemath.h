@@ -265,6 +265,13 @@ void rgsafemath_sinhc_pair(double x, double *sinhc_out, double *e_out);
 double rgsafemath_log_add_exp_certified(double a, double b);
 double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
 
+/* Functions behind error bars and tests, from the same kernels. Largest errors found:
+ *   ln_gamma 0.506 ULP. Below x = -2, where it has two zeros between any two poles, an
+ *   absolute error of 1.1e-19 comes on top. */
+
+/* ln|Gamma(x)| for every real x, infinite at 0 and at the negative integers. */
+double rgsafemath_ln_gamma_certified(double x);
+
 /* Batched SIMD slice entry points (v0.4.0, AVX-512F / AVX2+FMA runtime dispatch) */
 int32_t rgsafemath_exp_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_erfcx_slice(const double *xs, double *out, size_t n);

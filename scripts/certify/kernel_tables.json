@@ -808,5 +808,87 @@
       "0x3d29_a3f4_b1a3_82ec"
     ],
     "relative_error": 2.0400272146774332e-20
+  },
+  "ln_gamma": {
+    "interval": [
+      -0.5,
+      0.5
+    ],
+    "leading": [
+      [
+        "0x3fdb_0ee6_0720_93ce",
+        "0x3c56_cb90_701f_bfab"
+      ],
+      [
+        "0x3fd4_a34c_c4a6_0fa6",
+        "0x3c71_873d_8912_200c"
+      ],
+      [
+        "0xbfb1_3e00_1a55_7607",
+        "0x3c5f_b68b_e2f8_821f"
+      ],
+      [
+        "0x3f95_1322_ac7d_8483",
+        "0x3c3a_fc89_088c_b729"
+      ]
+    ],
+    "tail": [
+      "0xbf7e_404f_c218_f5f1",
+      "0x3f67_add6_eadb_6c29",
+      "0xbf53_8ac5_c2bf_8f38",
+      "0x3f40_b36a_f863_a115",
+      "0xbf2d_3fd4_c76b_2f03",
+      "0x3f1a_127b_0f0b_8099",
+      "0xbf07_8de5_be5c_ca1c",
+      "0x3ef5_80dc_f27b_68ae",
+      "0xbee3_cbc9_29a6_1c07",
+      "0x3ed2_5979_6698_af3a",
+      "0xbec1_1b38_3eac_b0b6",
+      "0x3eb0_0668_7222_9013",
+      "0xbe9e_23fa_a290_4972",
+      "0x3e8c_7202_33c8_c8b9",
+      "0xbe7b_192c_083a_07b5",
+      "0x3e69_dee2_5cd7_3c11",
+      "0xbe56_e125_a19d_4e06",
+      "0x3e44_f4d9_c586_7e1f",
+      "0xbe3f_48c5_cd01_5b69",
+      "0x3e30_4481_a870_8910"
+    ],
+    "relative_error": 5.0524080492876575e-23
+  },
+  "stirling": {
+    "interval": [
+      0.0,
+      0.015625
+    ],
+    "leading": [
+      [
+        "0x3fb5_5555_5555_5555"
+      ]
+    ],
+    "tail": [
+      "0xbf66_c16c_16c0_16ca",
+      "0x3f4a_019f_fe02_8839",
+      "0xbf43_8100_155a_70d9",
+      "0x3f4b_5e1f_b1fe_8bdb",
+      "0xbf50_c03c_338a_4939",
+      "0xbfaf_62f4_5be8_3e82",
+      "0x4005_1a90_409f_2fc2",
+      "0xc045_453a_15be_3090"
+    ],
+    "relative_error": 5.5510664283444186e-17
+  },
+  "constants": {
+    "HALF_LN_2PI": [
+      "0x3fed_67f1_c864_beb5",
+      "0xbc86_5b5a_1b7f_f5df"
+    ],
+    "HALF_LN_HALF_PI": [
+      "0x3fcc_e6bb_25aa_1316",
+      "0xbc5d_cd49_c8e5_aff6"
+    ],
+    "LN_GAMMA_MAX_ARGUMENT": [
+      "0x7f57_54d9_278b_51a7"
+    ]
   }
 }

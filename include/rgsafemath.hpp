@@ -179,6 +179,7 @@ inline double log_add_exp_certified(double a, double b) noexcept {
 inline double log_sum_exp_certified(const double *xs, std::size_t n) noexcept {
     return rgsafemath_log_sum_exp_certified(xs, n);
 }
+inline double ln_gamma_certified(double x) noexcept { return rgsafemath_ln_gamma_certified(x); }
 
 /// Cancellation-free probability complement `1 - sum(probs)`.
 inline double one_minus_sum(const double *probs, std::size_t n) noexcept {

@@ -326,5 +326,26 @@
       "0xc0136af6b6b09b52",
       "0xc013ad52631396c4"
     ]
+  },
+  "ln_gamma_certified": {
+    "max_ulp": 0.506,
+    "inputs": [
+      "0x3c2468cc3e33dd2b",
+      "0x3fdff88ce5906880",
+      "0x3fe16aa1e2e85a37",
+      "0x3ff7f9415c1cc55b",
+      "0x3ff7f709c142254b",
+      "0x3ff80fe04d820929",
+      "0x3ff82b2a4cbcd648",
+      "0x400398b33b97cdd6",
+      "0x400412d82c4a4df3",
+      "0x40233edf7cb55c80",
+      "0x402302a1d9c5f24a",
+      "0x7dc49995a46add6f",
+      "0xbff7f2f1e666ad4d",
+      "0xbfdede4237b55f50",
+      "0xc032028d6d02b6ca",
+      "0xc0334d10baa147a3"
+    ]
   }
 }

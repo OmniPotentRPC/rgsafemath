@@ -217,6 +217,7 @@ int main() {
     CHECK(std::fabs(rgsafemath::log_sinh_positive(1000.0) - (1000.0 - std::log(2.0))) < 1e-12);
     CHECK(std::fabs(rgsafemath::asinc_certified(1.0) - 1.0) < 1e-15);
     CHECK(std::fabs(rgsafemath::asinc_deriv_certified(1.0) - (-1.0 / 3.0)) < 1e-15);
+    CHECK(std::fabs(rgsafemath::ln_gamma_certified(6.0) - std::log(120.0)) < 1e-15);
 
     const std::vector<double> hard = {1.0e16, 1.0e-16, -1.0e16};
     CHECK(std::fabs(rgsafemath::fast_acc_sum(hard) - 1.0e-16) < 1e-30);

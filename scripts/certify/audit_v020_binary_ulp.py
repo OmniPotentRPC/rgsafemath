@@ -97,6 +97,17 @@ GRIDS = {
         *lin(0.92, 30.0, 1500),
         *geom(30.0, 1e300, 500),
     ],
+    # Between -18 and -2, the zeros of the function are close to binary64 numbers.
+    "ln_gamma_certified": [
+        *geom(5e-324, 0.5, 1000),
+        *lin(0.5, 3.0, 2000),
+        *lin(3.0, 20.0, 1500),
+        *geom(20.0, 2.5e305, 1000),
+        *-geom(5e-324, 0.5, 500),
+        *lin(-0.999, -0.5, 500),
+        *lin(-1.999, -1.001, 500),
+        *-geom(18.01, 1e12 + 0.5, 1000),  # no integer, which would be a pole
+    ],
     "log_add_exp_certified": [
         (1000.0, 1000.0),
         (-1000.0, -1000.0),

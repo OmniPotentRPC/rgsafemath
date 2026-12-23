@@ -40,6 +40,7 @@ fn evaluate(kernel: &str, x: f64) -> f64 {
         "lambert_wm1_certified" => rg::lambert_wm1_certified(x),
         "ln1p_certified" => rg::ln1p_certified(x),
         "ln_certified" => rg::ln_certified(x),
+        "ln_gamma_certified" => rg::ln_gamma_certified(x),
         "ln_reduced" => rg::ln_reduced(x),
         "log1mexp" => rg::log1mexp(x),
         "log_add_exp_certified" => rg::log_add_exp_certified(x, 0.015_625),

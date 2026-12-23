@@ -43,7 +43,7 @@ use crate::lanes::{Kernel, Lanes, fast_two_sum, map_slice, two_sum};
 // ============================================================================
 
 #[inline(always)]
-fn dd_add<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
+pub(crate) fn dd_add<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
     let (s, e) = two_sum(a.0, b.0);
     fast_two_sum(s, e + (a.1 + b.1))
 }
@@ -55,7 +55,7 @@ fn splat_dd<L: Lanes>((hi, lo): (u64, u64)) -> (L, L) {
 }
 
 #[inline(always)]
-fn dd_mul<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
+pub(crate) fn dd_mul<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
     let (p, e) = a.0.two_prod(b.0);
     fast_two_sum(p, e + a.0.fma(b.1, a.1 * b.0))
 }
@@ -331,7 +331,7 @@ fma_dispatch! {
 /// Double-double Horner step `c + w y` for `|c| > |w y|`. The low part collects the
 /// rounding errors of the leading product and sum.
 #[inline(always)]
-fn horner_dd(y: (f64, f64), w: (f64, f64), c: (f64, f64)) -> (f64, f64) {
+pub(crate) fn horner_dd(y: (f64, f64), w: (f64, f64), c: (f64, f64)) -> (f64, f64) {
     let (p, p_err) = two_prod_fma(y.0, w.0);
     let p_lo = fma_f64(y.0, w.1, fma_f64(y.1, w.0, p_err));
     let (s, s_err) = fast_two_sum(c.0, p);
@@ -897,11 +897,18 @@ fn trig_linear<L: Lanes>(w: L, bits: L, i: usize) -> L {
     L::pick(bits, &TRIG_TAIL[i + 1]).fma(w, L::pick(bits, &TRIG_TAIL[i]))
 }
 
+/// `a + b q` as an unevaluated sum.
+#[inline(always)]
+fn trig_sum_dd<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> (L, L) {
+    let (h, h_err) = fma_with_error(b.0, q.0, a);
+    (h, b.0.fma(q.1, b.1.fma(q.0, h_err)))
+}
+
 /// `a + b q` rounded once.
 #[inline(always)]
 fn trig_sum<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> L {
-    let (h, h_err) = fma_with_error(b.0, q.0, a);
-    h + b.0.fma(q.1, b.1.fma(q.0, h_err))
+    let (h, h_lo) = trig_sum_dd(a, b, q);
+    h + h_lo
 }
 
 /// `sin(pi (k / 2 + r))` for the integer `k` in the lowest bits of `t`. Zeros are `+0`.
@@ -1015,6 +1022,23 @@ fn sincospi_extreme(x: f64) -> [f64; 2] {
         SinCosPi::eval(ax - 2.0 * floor_f64(0.5 * ax))
     };
     [s.negate_by_bit(x, 63), c]
+}
+
+/// `|sin(pi ax)|` in double-double for `0 <= ax < 2^52`.
+#[inline(always)]
+pub(crate) fn abs_sinpi_dd(ax: f64) -> (f64, f64) {
+    // ax mod 2, without rounding.
+    let (t, r) = trig_reduce(ax - 2.0 * floor_f64(0.5 * ax));
+    let (w, w_lo) = two_prod_fma(r, r);
+    let q = trig_series(w, w_lo, t);
+    let (h, h_lo) = if t.to_bits() & 1 == 0 {
+        trig_sum_dd(0.0, (r, 0.0), q)
+    } else {
+        trig_sum_dd(1.0, (w, w_lo), q)
+    };
+    // The second term of the series makes h_lo up to 1% of h.
+    let (hi, lo) = fast_two_sum(h, h_lo);
+    if hi < 0.0 { (-hi, -lo) } else { (hi, lo) }
 }
 
 /// Body of [`sinpi_certified`].

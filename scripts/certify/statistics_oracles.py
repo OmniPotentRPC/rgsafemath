@@ -1,0 +1,85 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["mpmath>=1.3"]
+# ///
+# MIT License
+# Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+"""Exact values of the functions of `statistics.rs`, the data of `statistics_oracle.rs`.
+
+The arguments of a function cover its domain: subnormal and huge numbers, random ones in
+between, and the neighbours of its zeros, its poles and the limits of its branches. Every
+value comes from 256-bit mpmath arithmetic. One row per value goes to
+`crates/rgsafemath-core/tests/data/statistics.tsv`:
+
+    function    arguments    y = nearest binary64 of the value    (value - y) / ulp(y)
+
+The numbers are binary64 bit patterns in hexadecimal.
+
+Usage:
+    statistics_oracles.py            write the table
+    statistics_oracles.py --check    fail if the stored table differs
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import sys
+from collections.abc import Callable, Iterator
+
+import mpmath as mp
+from hard_case_oracles import DATA, ln_gamma, table_command, table_row
+
+# Distances from a special point, down to the last place of a number near 1.
+DISTANCES = [2.0**-k for k in (2, 3, 5, 8, 12, 17, 23, 30, 38, 45, 52)]
+
+
+def around(*centers: float) -> list[float]:
+    return [c + s for c in centers for d in DISTANCES for s in (d, -d) if c + s != c]
+
+
+def neighbours(*centers: float) -> list[float]:
+    """Each number between the two binary64 numbers next to it."""
+    return [
+        v for c in centers for v in (math.nextafter(c, -math.inf), c, math.nextafter(c, math.inf))
+    ]
+
+
+def root(f: Callable[[float], mp.mpf], lo: float, hi: float) -> float:
+    """The last binary64 number before a change of sign of `f` in `(lo, hi)`."""
+    sign = mp.sign(f(lo))
+    while (mid := (lo + hi) / 2) not in (lo, hi):
+        lo, hi = (mid, hi) if mp.sign(f(mid)) == sign else (lo, mid)
+    return lo
+
+
+def ln_gamma_cases() -> Iterator[float]:
+    draw = random.Random(1)
+    yield from (2.0**-k for k in (1074, 1060, 1022, 500, 100, 61, 60, 59, 40, 20, 10, 5))
+    yield from around(1.0, 2.0)
+    yield from neighbours(1.5, 2.5, 8.0)
+    yield from (draw.uniform(0.0, 40.0) for _ in range(40))
+    yield from (10.0**k for k in (2, 3, 5, 8, 12, 16, 20, 50, 100, 200, 300, 305))
+    yield float.fromhex("0x1.754d9278b51a7p+1014")  # the last finite value
+    yield from (-(2.0**-k) for k in (1074, 1022, 100, 61, 60, 30, 5))
+    poles = (-1.0, -2.0, -5.0, -17.0, -18.0, -40.0)
+    yield from (x for x in (*around(*poles), *neighbours(*poles)) if x not in poles)
+    yield from (draw.uniform(-40.0, 0.0) for _ in range(40))
+    yield from (-(10.0**k) - 0.5 for k in (2, 3, 5, 8, 12, 15))
+    # Largest errors that sweep_hard_cases.c found between the poles
+    yield from (-2.4570739593524173, -2.4569049281514346, -3.4942748771001466)
+    yield from (-4.4885059183289959, -8.4996891062697557, -17.432352257708068)
+    # ln|Gamma| has two zeros between the poles -n - 1 and -n
+    for n in range(2, 18):
+        middle = float(mp.findroot(mp.digamma, -n - 0.5))
+        yield root(ln_gamma, middle, -n)
+        yield root(ln_gamma, middle, -n - 1)
+
+
+def rows() -> str:
+    return "".join(table_row("ln_gamma", [x], ln_gamma(mp.mpf(x))) for x in ln_gamma_cases())
+
+
+if __name__ == "__main__":
+    sys.exit(table_command(DATA / "statistics.tsv", rows, __doc__.splitlines()[0]))

@@ -20,8 +20,8 @@ use rgsafemath_core::{
     goal_cert_gp_posterior, goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine,
     goal_cert_pcg_refine_colmajor, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
     half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified, ln_certified,
-    ln1p_certified, log_add_exp_certified, log_sum_exp_certified, one_minus_sum,
-    output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
+    ln_gamma_certified, ln1p_certified, log_add_exp_certified, log_sum_exp_certified,
+    one_minus_sum, output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
     output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
     phi1_certified, phi2_certified, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16,
     sinpi_certified, sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_seq, two_prod,
@@ -2291,6 +2291,11 @@ pub unsafe extern "C" fn rgsafemath_log_sum_exp_certified(xs: *const f64, n: usi
         return f64::NAN;
     };
     log_sum_exp_certified(slice)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_ln_gamma_certified(x: f64) -> f64 {
+    ln_gamma_certified(x)
 }
 
 /* --- v0.3.0: Rank-invariant bit-exact superaccumulator (ReproAcc) --- */

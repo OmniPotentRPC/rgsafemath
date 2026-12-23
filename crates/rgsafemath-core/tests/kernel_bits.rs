@@ -328,6 +328,12 @@ const SCALAR_KERNELS: &[Row] = &[
         None,
         &[(1e-20, 400.0)],
     ),
+    (
+        "ln_gamma_certified",
+        rg::ln_gamma_certified,
+        None,
+        &[(5e-324, 2.5e305), (0.01, 30.0), (-30.0, -5e-324)],
+    ),
 ];
 
 const SCALAR_BITS: &[(&str, u64)] = &[
@@ -360,6 +366,7 @@ const SCALAR_BITS: &[(&str, u64)] = &[
     ("sinhc_pair_certified.1", 0x577f_d270_dbc9_bb28),
     ("log_add_exp_certified(x, 1/64)", 0xb96a_bc28_dfa2_d3cc),
     ("log_add_exp_certified(x, -x)", 0x5f8b_c24d_5690_ed5a),
+    ("ln_gamma_certified", 0x6422_48db_ff8d_9d4a),
 ];
 
 #[test]

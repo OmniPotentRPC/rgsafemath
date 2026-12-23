@@ -13,6 +13,9 @@ fi
 
 note() { printf '%s\n' "$*" | tee -a "${LOG}/notes.txt"; }
 
+# shellcheck disable=SC1091
+source "${ROOT}/scripts/wasm_extra_probes.sh"
+
 note "emcc $(emcc -dumpversion)"
 note "rustc $(rustc --version)"
 
@@ -98,36 +101,7 @@ try_lang() {
   fi
 }
 
-fortran_src="${ROOT}/fortran/src/rgsafemath_ffi.f90"
-fortran_ok=0
-for compiler in flang flang-new lfortran; do
-  if ! command -v "${compiler}" >/dev/null 2>&1; then
-    note "fortran: ${compiler} is not on PATH"
-    continue
-  fi
-  for triple in wasm32-unknown-emscripten wasm32-unknown-unknown wasm32-wasi wasm32 wasm32-unknown-wasi; do
-    {
-      echo "compiler $(${compiler} --version | head -n 1)"
-      echo "triple ${triple}"
-      "${compiler}" --target="${triple}" -c "${fortran_src}" -o "${LOG}/fortran-${compiler}-${triple}.o"
-    } >"${LOG}/fortran-${compiler}-${triple}.txt" 2>&1 && fortran_ok=1 || true
-    if [[ "${fortran_ok}" -eq 1 && -f "${LOG}/fortran-${compiler}-${triple}.o" ]]; then
-      note "fortran: ${compiler} wrote an object for ${triple}"
-      break 2
-    fi
-    note "BLOCKED fortran ${compiler} ${triple}"
-    tail -n 8 "${LOG}/fortran-${compiler}-${triple}.txt" | tee -a "${LOG}/notes.txt"
-    fortran_ok=0
-  done
-done
-if [[ "${fortran_ok}" -ne 1 ]]; then
-  note "BLOCKED fortran: no compiler produced a wasm32-unknown-emscripten object"
-  if command -v lfortran >/dev/null 2>&1; then
-    lfortran --print-targets >"${LOG}/fortran-targets.txt" 2>&1 || true
-    note "lfortran registered targets:"
-    cat "${LOG}/fortran-targets.txt" | tee -a "${LOG}/notes.txt"
-  fi
-fi
+rgs_run_fortran_wasm "${LOG}" "${LIB}"
 
 try_emcc() {
   local name="$1"
@@ -205,11 +179,8 @@ try_emxx enzyme integrations/enzyme/test_enzyme_ad.cpp
 if [[ -f "${LOG}/enzyme.o" ]]; then
   note "BLOCKED enzyme run: the translation unit compiled and no Enzyme LLVM plugin for wasm32-unknown-emscripten is linked, so __enzyme_autodiff was not executed"
 fi
-try_emxx capnp integrations/capnp/test_capnp_rgsafemath.cpp
 try_emcc mlir integrations/mlir/test_mlir_rgsafemath.c
-try_emxx torch_stable integrations/torch_stable/rgsafemath_stable.cpp
-try_emxx jax_ffi integrations/jax_ffi/rgsafemath_jax_ffi.cpp
-try_emxx gpridge integrations/gpridge/bench_gpridge_cholesky.cpp
+rgs_probe_integration_headers "${LOG}" "${LIB}"
 
 for cu in integrations/gpu_ozaki/*.cu integrations/jax_ffi/*.cu integrations/gpridge/*.cu; do
   base="$(basename "${cu}" .cu)"

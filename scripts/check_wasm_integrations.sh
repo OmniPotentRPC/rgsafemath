@@ -23,13 +23,6 @@ else
   note "BLOCKER autotune: emit_profiles.py did not parse."
 fi
 
-if command -v capnp >/dev/null 2>&1; then
-  note "capnp is on PATH. The generated C++ still needs the host capnp runtime, which is not a wasm transport."
-  note "BLOCKER capnp: no wasm capnp runtime is linked by this script."
-else
-  note "BLOCKER capnp: capnp is not on PATH, and integrations/capnp/test_capnp_rgsafemath.cpp includes <capnp/message.h>."
-fi
-
 note "BLOCKER enzyme: integrations/enzyme/test_enzyme_ad.cpp calls __enzyme_autodiff. No Enzyme LLVM plugin for wasm32-unknown-emscripten is installed. The header include/rgsafemath_enzyme.h is compiled by tests/c_abi_test.c."
 
 if command -v mlir-opt >/dev/null 2>&1; then
@@ -41,11 +34,13 @@ else
   note "BLOCKER mlir: mlir-opt is not on PATH."
 fi
 
-note "BLOCKER jax_ffi: integrations/jax_ffi/rgsafemath_jax_ffi.cpp includes xla/ffi/api/ffi.h, which this wasm toolchain does not have."
-note "BLOCKER jax_ffi cuda: integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu is CUDA."
-note "BLOCKER torch_stable: integrations/torch_stable/rgsafemath_stable.cpp includes torch/csrc/stable/library.h. Pyodide has no matching libtorch headers."
+note "BLOCKER jax_ffi cuda: integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu is CUDA device code."
 note "BLOCKER gpu_ozaki: the files under integrations/gpu_ozaki are CUDA, HIP, or host AMX/VNNI sources. A browser cannot load them."
-note "BLOCKER gpridge: integrations/gpridge CUDA sources cannot load in a browser."
+
+# shellcheck disable=SC1091
+source "${ROOT}/scripts/wasm_extra_probes.sh"
+rgs_probe_integration_headers "${LOG_DIR}" \
+  "${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
 
 if [[ -f include/rgsafemath_highway.h ]] && command -v em++ >/dev/null 2>&1; then
   hwy_cflags=""

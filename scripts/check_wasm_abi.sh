@@ -109,43 +109,9 @@ if command -v gcc >/dev/null 2>&1; then
   RGSAFEMATH_WASM_RANKS=4 "${LOG_DIR}/collectives_host" | tee "${LOG_DIR}/collectives_host_rank4.txt"
 fi
 
-{
-  echo "fortran probe"
-  compiler=""
-  for candidate in flang-new flang lfortran; do
-    if command -v "${candidate}" >/dev/null 2>&1; then
-      compiler="${candidate}"
-      break
-    fi
-  done
-  if [[ -z "${compiler}" ]]; then
-    echo "BLOCKER fortran: no flang-new, flang, or lfortran on PATH."
-    echo "gfortran is a host compiler and cannot target wasm32-unknown-emscripten."
-    if command -v gfortran >/dev/null 2>&1; then
-      gfortran --version | head -n 1
-    fi
-  else
-    echo "fortran compiler ${compiler}"
-    set +e
-    "${compiler}" --target=wasm32-unknown-emscripten -c fortran/src/rgsafemath_ffi.f90 \
-      -o "${LOG_DIR}/rgsafemath_ffi_wasm.o" >"${LOG_DIR}/fortran_wasm.log" 2>&1
-    rc=$?
-    set -e
-    if [[ "${rc}" -ne 0 ]]; then
-      if grep -E -i "unknown target|unsupported|cannot find|unable to find|error: unknown|not yet implemented|target not implemented|No available targets|LCompilersException|Unhandled exception" "${LOG_DIR}/fortran_wasm.log"; then
-        echo "BLOCKER fortran: ${compiler} does not support wasm32-unknown-emscripten."
-        tail -n 30 "${LOG_DIR}/fortran_wasm.log"
-      else
-        echo "fortran compiler ${compiler} failed while claiming the target" >&2
-        tail -n 40 "${LOG_DIR}/fortran_wasm.log" >&2
-        exit 1
-      fi
-    else
-      echo "compiled ${LOG_DIR}/rgsafemath_ffi_wasm.o"
-      echo "BLOCKER fortran: the object is not a runnable test. The Fortran runtime for wasm was not linked, so fortran/test/test_rgsafemath.f90 was not executed."
-    fi
-  fi
-} | tee "${LOG_DIR}/fortran_wasm.txt"
+# shellcheck disable=SC1091
+source "${ROOT}/scripts/wasm_extra_probes.sh"
+rgs_run_fortran_wasm "${LOG_DIR}" "${LIB}" | tee "${LOG_DIR}/fortran_wasm.txt"
 
 {
   echo "par runtime probe"

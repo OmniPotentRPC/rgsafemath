@@ -139,9 +139,29 @@ One rank and four ranks both run under Node.
 Four ranks need an Emscripten pthread build.
 The four contributions =1e16=, =1=, =-1e16=, and =5= reduce to 6.
 Highway's EMU128 target compiles with =em++= and runs the same kernels in that module.
-LFortran 0.30.0 registers only the x86 and x86-64 targets.
-=lfortran --target=wasm32-unknown-emscripten -c fortran/src/rgsafemath_ffi.f90= exits 1 with
-=LCompilersException: No available targets are compatible with triple "wasm32-unknown-emscripten"=
-and =Internal Compiler Error: Unhandled exception=.
-No WebAssembly object is written, so the Fortran test is not a runnable module.
-=flang-new= is not on PATH in this environment.
+Headless Chrome on SwiftShader returns 8 from =sum2=
+of the length-24 cancellation tile.
+LFortran 0.71.0 registers the wasm32 and wasm64 targets.
+=lfortran --target=wasm32-unknown-emscripten= compiles
+=fortran/src/rgsafemath_ffi.f90=, =fortran/src/rgsafemath.f90=,
+and =fortran/test/test_rgsafemath.f90=.
+=emcc= links those objects with =lfortran_runtime_wasm_emcc.o=
+and the =wasm32-unknown-emscripten= =librgsafemath.a=.
+Node prints =Fortran rgsafemath tests PASSED=.
+=--backend=wasm= compiles the interface and warns that =c_ptr= is unsupported.
+That backend rejects =rgsafemath.f90= because =c_size_t= is =integer(8)=
+where it expects =integer(4)=, so the test is the emscripten module.
+Distro LFortran 0.30.0 still registers only x86 and x86-64.
+The Cap'n Proto test compiles against the generated schema and the host headers.
+Its link stops on undefined =capnp::= symbols.
+The installed =libcapnp.a= is an x86-64 archive, so that test was not executed.
+The JAX FFI translation unit links with =librgsafemath.a=.
+Node loads that module.
+No XLA runtime calls the handlers.
+The stable Torch translation unit compiles against the PyTorch 2.16 headers.
+A program link stops on undefined =torch_library_def_with_tags=
+and =torch_tag_*= symbols.
+=libtorch= is not a wasm library, so those kernels were not executed.
+The gpridge benchmark compiles once the CUDA headers are on the include path.
+Its link stops on =cudaMalloc=, =cudaMemcpy2D=, and =cublasDgemm_v2=.
+That benchmark was not executed.

@@ -28,12 +28,26 @@
 #include <string>
 #include <vector>
 
-#if defined(RGSM_HIP)
+#if defined(RGSM_WASM_CPU)
+#include "rgsafemath_wasm_cuda.h"
+#elif defined(RGSM_HIP)
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #else
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#endif
+
+#if defined(RGSM_GPRIDGE_STATIC)
+extern "C" {
+void* gpr_training_product_create_v1(char* error, size_t capacity);
+void gpr_training_product_destroy_v1(void* workspace);
+int gpr_training_product_gemm_v1(void* workspace, int transpose_a, int transpose_b,
+                                 int64_t m, int64_t n, int64_t k, double alpha,
+                                 const double* a, int64_t lda, const double* b,
+                                 int64_t ldb, double beta, double* c, int64_t ldc,
+                                 char* error, size_t capacity);
+}
 #endif
 
 extern "C" {
@@ -43,6 +57,94 @@ using GemmFn = int (*)(void*, int, int, int64_t, int64_t, int64_t, double,
                        const double*, int64_t, const double*, int64_t, double,
                        double*, int64_t, char*, size_t);
 }
+
+#if defined(RGSM_WASM_CPU)
+// glibc and Emscripten exp differ by one ulp on some arguments. The WebAssembly
+// CPU run and the native CPU run of this same source both use this reduction
+// so the covariance, the factor, and the weights compare bit for bit.
+static double rgsm_exp(double x) {
+  if (!(x == x)) return x;
+  if (x > 709.78271289338397) return INFINITY;
+  if (x < -745.1332191019412) return 0.0;
+  const double inv_ln2 = 0x1.71547652b82fep+0;
+  const double ln2 = 0x1.62e42fefa39efp-1;
+  double n_d = std::floor(x * inv_ln2 + 0.5);
+  double r = x - n_d * ln2;
+  // Horner form of the degree-14 Taylor polynomial. Every rounding is a
+  // plain multiply or add, so both compilers produce the same bits.
+  double p = 0x1.93974a8c07c9dp-37;  // 1/14!
+  p = p * r + 0x1.6124613a86d09p-33; // 1/13!
+  p = p * r + 0x1.1eed8eff8d898p-29; // 1/12!
+  p = p * r + 0x1.ae64567f544e4p-26; // 1/11!
+  p = p * r + 0x1.27e4fb7789f5cp-22; // 1/10!
+  p = p * r + 0x1.71de3a556c734p-19; // 1/9!
+  p = p * r + 0x1.a01a01a01a01ap-16; // 1/8!
+  p = p * r + 0x1.a01a01a01a01ap-13; // 1/7!
+  p = p * r + 0x1.6c16c16c16c17p-10; // 1/6!
+  p = p * r + 0x1.1111111111111p-7;  // 1/5!
+  p = p * r + 0x1.5555555555555p-5;  // 1/4!
+  p = p * r + 0x1.5555555555555p-3;  // 1/3!
+  p = p * r + 0.5;
+  p = p * r + 1.0;
+  p = p * r + 1.0;
+  return std::ldexp(p, static_cast<int>(n_d));
+}
+
+// sin and cos of the geometry. glibc and Emscripten differ by one ulp.
+static double rgsm_sin(double x) {
+  if (!(x == x)) return x;
+  const double two_pi = 0x1.921fb54442d18p+2;
+  const double pi = 0x1.921fb54442d18p+1;
+  const double inv_two_pi = 0x1.45f306dc9c883p-3;
+  double n_d = std::floor(x * inv_two_pi);
+  double r = x - n_d * two_pi;
+  if (r > pi) r -= two_pi;
+  double r2 = r * r;
+  double p = 0x1.259f98b4358adp-103;
+  p = p * r2 + -0x1.d1ab1c2dccea3p-94;
+  p = p * r2 + 0x1.3f3ccdd165fa9p-84;
+  p = p * r2 + -0x1.761b41316381ap-75;
+  p = p * r2 + 0x1.71b8ef6dcf572p-66;
+  p = p * r2 + -0x1.2f49b46814157p-57;
+  p = p * r2 + 0x1.952c77030ad4ap-49;
+  p = p * r2 + -0x1.ae7f3e733b81fp-41;
+  p = p * r2 + 0x1.6124613a86d09p-33;
+  p = p * r2 + -0x1.ae64567f544e4p-26;
+  p = p * r2 + 0x1.71de3a556c734p-19;
+  p = p * r2 + -0x1.a01a01a01a01ap-13;
+  p = p * r2 + 0x1.1111111111111p-7;
+  p = p * r2 + -0x1.5555555555555p-3;
+  p = p * r2 + 1.0;
+  return p * r;
+}
+
+static double rgsm_cos(double x) {
+  if (!(x == x)) return x;
+  const double two_pi = 0x1.921fb54442d18p+2;
+  const double pi = 0x1.921fb54442d18p+1;
+  const double inv_two_pi = 0x1.45f306dc9c883p-3;
+  double n_d = std::floor(x * inv_two_pi);
+  double r = x - n_d * two_pi;
+  if (r > pi) r -= two_pi;
+  double r2 = r * r;
+  double p = 0x1.0a18a2635085dp-98;
+  p = p * r2 + -0x1.88e85fc6a4e5ap-89;
+  p = p * r2 + 0x1.f2cf01972f578p-80;
+  p = p * r2 + -0x1.0ce396db7f853p-70;
+  p = p * r2 + 0x1.e542ba4020225p-62;
+  p = p * r2 + -0x1.6827863b97d97p-53;
+  p = p * r2 + 0x1.ae7f3e733b81fp-45;
+  p = p * r2 + -0x1.93974a8c07c9dp-37;
+  p = p * r2 + 0x1.1eed8eff8d898p-29;
+  p = p * r2 + -0x1.27e4fb7789f5cp-22;
+  p = p * r2 + 0x1.a01a01a01a01ap-16;
+  p = p * r2 + -0x1.6c16c16c16c17p-10;
+  p = p * r2 + 0x1.5555555555555p-5;
+  p = p * r2 + -0.5;
+  p = p * r2 + 1.0;
+  return p;
+}
+#endif
 
 static uint64_t fnv1a_f64(const double *p, size_t n) {
   uint64_t h = 14695981039346656037ULL;
@@ -158,9 +260,15 @@ static void build_sexpat_invdist_gp(int M_images, int A, double sigma_m2, double
     for (int a = 0; a < A; ++a) {
       double angle = 2.0 * M_PI * static_cast<double>(a) / static_cast<double>(A);
       double rad = 1.55 + 0.35 * (a % 2) + 0.45 * s * (a == 0 ? 1.4 : (a == 1 ? -0.5 : 0.15));
+#if defined(RGSM_WASM_CPU)
+      double z = 0.65 * rgsm_sin(angle + 1.1 * s) + (a == 0 ? 0.9 * s : 0.0);
+      R[static_cast<size_t>(m) * F + 3 * a + 0] = rad * rgsm_cos(angle) + 0.06 * (next_u() - 0.5);
+      R[static_cast<size_t>(m) * F + 3 * a + 1] = rad * rgsm_sin(angle) + 0.06 * (next_u() - 0.5);
+#else
       double z = 0.65 * std::sin(angle + 1.1 * s) + (a == 0 ? 0.9 * s : 0.0);
       R[static_cast<size_t>(m) * F + 3 * a + 0] = rad * std::cos(angle) + 0.06 * (next_u() - 0.5);
       R[static_cast<size_t>(m) * F + 3 * a + 1] = rad * std::sin(angle) + 0.06 * (next_u() - 0.5);
+#endif
       R[static_cast<size_t>(m) * F + 3 * a + 2] = z + 0.06 * (next_u() - 0.5);
     }
   }
@@ -224,7 +332,11 @@ static void build_sexpat_invdist_gp(int M_images, int A, double sigma_m2, double
         q += diff * diff * inv_ell2;
         d_vec[p] = diff * inv_ell2;
       }
+#if defined(RGSM_WASM_CPU)
+      double k_val = sigma_m2 * rgsm_exp(-0.5 * q);
+#else
       double k_val = sigma_m2 * std::exp(-0.5 * q);
+#endif
       // gI = JI^T * d_vec, gJ = JJ^T * d_vec
       std::fill(gI.begin(), gI.end(), 0.0);
       std::fill(gJ.begin(), gJ.end(), 0.0);
@@ -383,6 +495,14 @@ static BenchOut run_blocked_cholesky(const std::vector<double> &K_orig,
 }
 
 int main(int argc, char **argv) {
+#if defined(RGSM_GPRIDGE_STATIC)
+  void *dl = nullptr;
+  CreateFn create_fn = gpr_training_product_create_v1;
+  DestroyFn destroy_fn = gpr_training_product_destroy_v1;
+  GemmFn gemm_fn = gpr_training_product_gemm_v1;
+  int max_m = 160;
+  if (argc >= 2) max_m = std::atoi(argv[1]);
+#else
   if (argc < 2) {
     fprintf(stderr, "Usage: %s /path/to/librgsafemath_gpr_training_product.so\n", argv[0]);
     return 1;
@@ -393,13 +513,24 @@ int main(int argc, char **argv) {
   auto destroy_fn = reinterpret_cast<DestroyFn>(dlsym(dl, "gpr_training_product_destroy_v1"));
   auto gemm_fn = reinterpret_cast<GemmFn>(dlsym(dl, "gpr_training_product_gemm_v1"));
   if (!create_fn || !destroy_fn || !gemm_fn) { fprintf(stderr, "missing ABI symbols\n"); return 1; }
+  int max_m = 160;
+#endif
 
   NativeGpuBlas native_gpu;
   printf("{\n  \"benchmark\": \"gpridge_sexpat_invdist_energy_force_cholesky\",\n"
          "  \"kernel\": \"SexpatCF inverse-distance 1/r_ab joint (E, F) derivative covariance\",\n"
+#if defined(RGSM_WASM_CPU)
+         "  \"backend\": \"webassembly-cpu\",\n"
+         "  \"cuda\": false,\n"
+         "  \"note\": \"The blocked Cholesky ran on the CPU. CUDA did not run.\",\n"
+#endif
          "  \"atoms\": 8,\n  \"obs_per_image\": 25,\n  \"runs\": [\n");
   bool first = true;
-  for (int M_images : {80, 160}) {
+  std::vector<int> image_counts;
+  if (max_m >= 80) image_counts.push_back(80);
+  if (max_m >= 160) image_counts.push_back(160);
+  if (image_counts.empty() && max_m > 0) image_counts.push_back(max_m);
+  for (int M_images : image_counts) {
     const int A = 8;
     const int N = M_images * (1 + 3 * A);
     std::vector<double> K, y;
@@ -450,6 +581,6 @@ int main(int argc, char **argv) {
     }
   }
   printf("\n  ]\n}\n");
-  dlclose(dl);
+  if (dl) dlclose(dl);
   return 0;
 }

@@ -14,9 +14,7 @@
  *   STD_TORCH_CHECK, STABLE_TORCH_ERROR_CODE_CHECK
  *   aoti_torch_get_current_cuda_stream (libtorch_cuda.so, not libtorch_cpu.so)
  *
- * CPU numerics call include/rgsafemath.h. erfcx_deriv follows
- * python/rgsafemath/torch_ops.py, not include/rgsafemath_enzyme.h.
- * Compile this file with -ffp-contract=off.
+ * CPU numerics call include/rgsafemath.h.
  */
 
 #include <torch/csrc/stable/library.h>
@@ -164,41 +162,6 @@ const uint16_t* bf16_bits(const Tensor& t, const char* op) {
   return static_cast<const uint16_t*>(raw);
 }
 
-// Python: -(1/sqrt(pi) * t) * poly, with poly = c_k - t * poly and no FMA.
-double mul_exact(double a, double b) {
-  volatile double product = a * b;
-  return product;
-}
-
-double sub_mul(double ck, double t, double poly) {
-  return ck - mul_exact(t, poly);
-}
-
-double erfcx_deriv_at(double x, double y) {
-  // c_k = (2*k+1)!! / 2**k for k = 0..13. Hex literals match the Python
-  // float64 constants in torch_ops.py.
-  constexpr double kInvSqrtPi = 0x1.20dd750429b6dp-1;
-  constexpr double kTwoOverSqrtPi = 0x1.20dd750429b6dp+0;
-  constexpr double kSeries[14] = {
-      0x1.0000000000000p+0,  0x1.8000000000000p+0,  0x1.e000000000000p+1,
-      0x1.a400000000000p+3,  0x1.d880000000000p+5,  0x1.44d8000000000p+8,
-      0x1.07ef800000000p+11, 0x1.eee1100000000p+13, 0x1.06e7908000000p+17,
-      0x1.3832fb9800000p+20, 0x1.99c2ea3780000p+23, 0x1.26841857e4000p+27,
-      0x1.cc2e660954400p+30, 0x1.84472617df160p+34,
-  };
-  // NaN compares false, matching `x >= 10` in the Python mask.
-  if (x >= 10.0) {
-    const double t = 1.0 / mul_exact(x, x);
-    double poly = kSeries[13];
-    for (int i = 12; i >= 0; --i) {
-      poly = sub_mul(kSeries[i], t, poly);
-    }
-    const double neg_inv_t = -mul_exact(kInvSqrtPi, t);
-    return mul_exact(neg_inv_t, poly);
-  }
-  return rgsafemath_exact_fma(mul_exact(2.0, x), y, -kTwoOverSqrtPi);
-}
-
 Tensor sum2_cpu(const Tensor& x) {
   Tensor xc = prepared(x, "sum2");
   STD_TORCH_CHECK(xc.is_cpu(), "rgsafemath::sum2 CPU kernel expected a CPU tensor");
@@ -267,11 +230,9 @@ Tensor erfcx_deriv_cpu(const Tensor& x, const Tensor& y) {
   const double* xs = f64_in(xc, "rgsafemath::erfcx_deriv");
   const double* ys = f64_in(yc, "rgsafemath::erfcx_deriv");
   Tensor out = torch::stable::empty_like(xc);
-  double* dst = f64_out(out, "rgsafemath::erfcx_deriv");
-  const int64_t n = xc.numel();
-  for (int64_t i = 0; i < n; ++i) {
-    dst[i] = erfcx_deriv_at(xs[i], ys[i]);
-  }
+  check_status(
+      rgsafemath_erfcx_deriv_slice(xs, ys, f64_out(out, "rgsafemath::erfcx_deriv"), count_of(xc)),
+      "erfcx_deriv");
   return out;
 }
 

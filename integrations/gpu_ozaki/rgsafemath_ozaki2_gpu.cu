@@ -541,7 +541,8 @@ __global__ void gpu_repro_dot_stage1(const double *x, const double *y,
 }
 
 // ============================================================================
-// 4. GPU Single-Branch Möbius (11,11) erfcx_certified (0.507 ULP on [0,1e150])
+// 4. erfcx for 0 <= x <= 1e15, with the bits of rgsafemath_erfcx_certified. Other
+//    inputs go to the CUDA library; rgsafemath_cuda_ops.cu covers all of them.
 // ============================================================================
 __device__ __constant__ uint64_t kErfcxP[12][2] = {
     {0x3ff12f21ddd9f5e2ULL, 0xbc9961e615856590ULL},

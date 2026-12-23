@@ -152,7 +152,8 @@ inline double exact_fma(double a, double b, double c) noexcept {
     return rgsafemath_exact_fma(a, b, c);
 }
 
-/// ABI-backed Sollya-certified elementary & special functions (`< 0.52 ULP`, `no_std`).
+/// Elementary and special functions without libm. `rgsafemath.h` lists the largest error
+/// found for each.
 inline double ln_certified(double x) noexcept { return rgsafemath_ln_certified(x); }
 inline double ln1p_certified(double t) noexcept { return rgsafemath_ln1p_certified(t); }
 inline double exp_certified(double x) noexcept { return rgsafemath_exp_certified(x); }
@@ -268,6 +269,14 @@ inline void erfcx_certified_slice(const double *xs, double *out, std::size_t n) 
     const char *what = "rgsafemath::erfcx_certified_slice failed";
     detail::require_disjoint(xs, n, out, n, sizeof(double), what);
     detail::require_ok(rgsafemath_erfcx_slice(xs, out, n), what);
+}
+
+/// Derivative of `erfcx` at `xs`, given `ys[i] = erfcx(xs[i])`.
+inline void erfcx_deriv_slice(const double *xs, const double *ys, double *out, std::size_t n) {
+    const char *what = "rgsafemath::erfcx_deriv_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_disjoint(ys, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_erfcx_deriv_slice(xs, ys, out, n), what);
 }
 
 /// Batched certified `phi1`.
@@ -1486,6 +1495,14 @@ inline void erfcx_certified_slice(std::span<const double> xs, std::span<double> 
         throw std::invalid_argument("rgsafemath::erfcx_certified_slice length mismatch");
     }
     erfcx_certified_slice(xs.data(), out.data(), xs.size());
+}
+
+inline void erfcx_deriv_slice(
+    std::span<const double> xs, std::span<const double> ys, std::span<double> out) {
+    if (xs.size() != ys.size() || xs.size() != out.size()) {
+        throw std::invalid_argument("rgsafemath::erfcx_deriv_slice length mismatch");
+    }
+    erfcx_deriv_slice(xs.data(), ys.data(), out.data(), xs.size());
 }
 
 inline void phi1_certified_slice(std::span<const double> xs, std::span<double> out) {

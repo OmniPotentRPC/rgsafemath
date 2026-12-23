@@ -129,7 +129,7 @@ pub const fn default_cpu_profile() -> CpuTunedProfile {
 pub fn runtime_cpu_profile() -> CpuTunedProfile {
     #[cfg(feature = "std")]
     {
-        crate::hwtopo::HardwareTopology::detect().runtime_cpu_profile()
+        crate::hwtopo::HardwareTopology::detect_core().runtime_cpu_profile()
     }
     #[cfg(not(feature = "std"))]
     {

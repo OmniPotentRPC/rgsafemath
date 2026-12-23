@@ -13,10 +13,10 @@ use rgsafemath_core::{
     TopologySource, atan_certified, bf16_to_f64, blue_norm2_rows, centered_crt_gemm_i64,
     cospi_certified, csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2,
     dot2_dekker, dot2_seq, erf_certified, erfc_certified, erfcx_certified, exact_fma_ro,
-    exact_gemm_dispatch, exact_gemm_dispatch_colmajor, exp_certified, expm1_certified, f16_to_f64,
-    f64_to_bf16, f64_to_f16, fast_two_sum, gemm_bf16_certified, gemm_dot2, gemm_dot2_colmajor,
-    gemm_exact_residual, gemm_exact_residual_colmajor, gemm_f16_certified, gemv_dot2,
-    gemv_dot2_colmajor, global_dispatcher_reset, global_dispatcher_set_policy,
+    exact_gemm_dispatch_colmajor_into, exact_gemm_dispatch_into, exp_certified, expm1_certified,
+    f16_to_f64, f64_to_bf16, f64_to_f16, fast_two_sum, gemm_bf16_certified, gemm_dot2,
+    gemm_dot2_colmajor, gemm_exact_residual, gemm_exact_residual_colmajor, gemm_f16_certified,
+    gemv_dot2, gemv_dot2_colmajor, global_dispatcher_reset, global_dispatcher_set_policy,
     goal_cert_gp_posterior, goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine,
     goal_cert_pcg_refine_colmajor, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
     half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified, ln_certified,
@@ -577,15 +577,12 @@ unsafe fn exact_gemm_impl(
         )
     };
     let res = if col_major {
-        exact_gemm_dispatch_colmajor(a_s, b_s, m, k, n, select)
+        exact_gemm_dispatch_colmajor_into(a_s, b_s, m, k, n, select, out_s)
     } else {
-        exact_gemm_dispatch(a_s, b_s, m, k, n, select)
+        exact_gemm_dispatch_into(a_s, b_s, m, k, n, select, out_s)
     };
     match res {
-        Ok(vals) => {
-            out_s.copy_from_slice(&vals);
-            RGSAFEMATH_OK
-        }
+        Ok(()) => RGSAFEMATH_OK,
         Err(rgsafemath_core::DenseResidualError::Shape) => RGSAFEMATH_ERR_SHAPE,
         Err(rgsafemath_core::DenseResidualError::NonFinite) => RGSAFEMATH_ERR_INVALID_ARG,
     }
@@ -3006,6 +3003,33 @@ pub unsafe extern "C" fn rgsafemath_erfcx_slice(xs: *const f64, out: *mut f64, n
     unsafe { map_f64_slice(xs, out, n, rgsafemath_core::erfcx_certified_slice) }
 }
 
+/// Derivative of `erfcx` at `xs`, given `ys[i] = erfcx(xs[i])`. `out` may alias an input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_erfcx_deriv_slice(
+    xs: *const f64,
+    ys: *const f64,
+    out: *mut f64,
+    n: usize,
+) -> i32 {
+    if n == 0 {
+        return RGSAFEMATH_OK;
+    }
+    let (x_span, y_span, out_span) = match (f64_span(xs, n), f64_span(ys, n), f64_span_mut(out, n))
+    {
+        (Ok(x), Ok(y), Ok(o)) => (x, y, o),
+        (Err(rc), _, _) | (_, Err(rc), _) | (_, _, Err(rc)) => return rc,
+    };
+    let (xs, ys) = unsafe { (slice::from_raw_parts(xs, n), slice::from_raw_parts(ys, n)) };
+    if ranges_overlap(x_span, out_span) || ranges_overlap(y_span, out_span) {
+        let mut tmp = vec![0.0; n];
+        rgsafemath_core::erfcx_deriv_slice(xs, ys, &mut tmp);
+        unsafe { core::ptr::copy_nonoverlapping(tmp.as_ptr(), out, n) };
+    } else {
+        rgsafemath_core::erfcx_deriv_slice(xs, ys, unsafe { slice::from_raw_parts_mut(out, n) });
+    }
+    RGSAFEMATH_OK
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_phi1_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
     unsafe { map_f64_slice(xs, out, n, rgsafemath_core::phi1_certified_slice) }
@@ -4259,9 +4283,9 @@ pub unsafe extern "C" fn rgsafemath_spd_solve_refine_cm(
 mod tests {
     use super::{
         RGSAFEMATH_ERR_INVALID_ARG, RGSAFEMATH_ERR_SHAPE, RGSAFEMATH_OK, RgsafemathSum2,
-        rgsafemath_abi_version, rgsafemath_gram_upper_u64, rgsafemath_output_lattice_pack_residues,
-        rgsafemath_ozaki2_dot, rgsafemath_sincospi_slice, rgsafemath_sum2_add,
-        rgsafemath_welford_variance_pop,
+        rgsafemath_abi_version, rgsafemath_erfcx_deriv_slice, rgsafemath_gram_upper_u64,
+        rgsafemath_output_lattice_pack_residues, rgsafemath_ozaki2_dot, rgsafemath_sincospi_slice,
+        rgsafemath_sum2_add, rgsafemath_welford_variance_pop,
     };
 
     #[test]
@@ -4298,6 +4322,32 @@ mod tests {
         };
         assert_eq!(rc, RGSAFEMATH_ERR_SHAPE);
         assert_eq!(nmod, 99);
+    }
+
+    #[test]
+    fn erfcx_deriv_slice_allows_aliased_inputs() {
+        let xs = [-1.0, 0.5, 9.75, 10.0, 1.0e6];
+        let ys = xs.map(rgsafemath_core::erfcx_certified);
+        let mut want = [0.0; 5];
+        let rc =
+            unsafe { rgsafemath_erfcx_deriv_slice(xs.as_ptr(), ys.as_ptr(), want.as_mut_ptr(), 5) };
+        assert_eq!(rc, RGSAFEMATH_OK);
+        assert_eq!(want[3], rgsafemath_core::erfcx_deriv(xs[3], ys[3]));
+
+        let mut over_x = xs;
+        let p = over_x.as_mut_ptr();
+        let rc = unsafe { rgsafemath_erfcx_deriv_slice(p, ys.as_ptr(), p, 5) };
+        assert_eq!((rc, over_x), (RGSAFEMATH_OK, want));
+
+        let mut over_y = ys;
+        let p = over_y.as_mut_ptr();
+        let rc = unsafe { rgsafemath_erfcx_deriv_slice(xs.as_ptr(), p, p, 5) };
+        assert_eq!((rc, over_y), (RGSAFEMATH_OK, want));
+
+        let rc = unsafe {
+            rgsafemath_erfcx_deriv_slice(xs.as_ptr(), core::ptr::null(), want.as_mut_ptr(), 5)
+        };
+        assert_ne!(rc, RGSAFEMATH_OK);
     }
 
     #[test]

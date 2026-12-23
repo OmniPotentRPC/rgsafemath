@@ -975,7 +975,7 @@ __global__ void dot2_rows_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Single-branch Mobius (11,11) erfcx + cancellation-free erfcx_deriv
+// Single-branch Mobius (11,11) erfcx and its derivative
 // ---------------------------------------------------------------------------
 __constant__ uint64_t kErfcxPHi[12] = {
     0x3ff12f21ddd9f5e2ULL, 0xbfd4d78e7808ec33ULL, 0x3ff01ad78cacad4eULL,
@@ -1070,6 +1070,98 @@ __device__ __forceinline__ DD erfcx_pos_dd_dev(double x) {
     return dd_div_dev(dd_div_dev(pv, qv), den);
 }
 
+// 2^(i / 32) as hi + lo.
+__constant__ uint64_t kExp2Hi[32] = {
+    0x3ff0000000000000ULL, 0x3ff059b0d3158574ULL, 0x3ff0b5586cf9890fULL,
+    0x3ff11301d0125b51ULL, 0x3ff172b83c7d517bULL, 0x3ff1d4873168b9aaULL,
+    0x3ff2387a6e756238ULL, 0x3ff29e9df51fdee1ULL, 0x3ff306fe0a31b715ULL,
+    0x3ff371a7373aa9cbULL, 0x3ff3dea64c123422ULL, 0x3ff44e086061892dULL,
+    0x3ff4bfdad5362a27ULL, 0x3ff5342b569d4f82ULL, 0x3ff5ab07dd485429ULL,
+    0x3ff6247eb03a5585ULL, 0x3ff6a09e667f3bcdULL, 0x3ff71f75e8ec5f74ULL,
+    0x3ff7a11473eb0187ULL, 0x3ff82589994cce13ULL, 0x3ff8ace5422aa0dbULL,
+    0x3ff93737b0cdc5e5ULL, 0x3ff9c49182a3f090ULL, 0x3ffa5503b23e255dULL,
+    0x3ffae89f995ad3adULL, 0x3ffb7f76f2fb5e47ULL, 0x3ffc199bdd85529cULL,
+    0x3ffcb720dcef9069ULL, 0x3ffd5818dcfba487ULL, 0x3ffdfc97337b9b5fULL,
+    0x3ffea4afa2a490daULL, 0x3fff50765b6e4540ULL,
+};
+__constant__ uint64_t kExp2Lo[32] = {
+    0x0000000000000000ULL, 0x3c8d73e2a475b465ULL, 0x3c98a62e4adc610bULL,
+    0xbc96c51039449b3aULL, 0xbc819041b9d78a76ULL, 0x3c9e016e00a2643cULL,
+    0x3c99b07eb6c70573ULL, 0x3c8612e8afad1255ULL, 0x3c86f46ad23182e4ULL,
+    0xbc963aeabf42eae2ULL, 0x3c8ada0911f09ebcULL, 0x3c489b7a04ef80d0ULL,
+    0x3c7d4397afec42e2ULL, 0xbc807abe1db13cadULL, 0x3c96324c054647adULL,
+    0xbc9383c17e40b497ULL, 0xbc9bdd3413b26456ULL, 0xbc816e4786887a99ULL,
+    0xbc841577ee04992fULL, 0xbc9d4c1dd41532d8ULL, 0x3c96e9f156864b27ULL,
+    0xbc675fc781b57ebcULL, 0x3c7c7c46b071f2beULL, 0xbc9d2f6edb8d41e1ULL,
+    0x3c97a1cd345dcc81ULL, 0xbc75584f7e54ac3bULL, 0x3c811065895048ddULL,
+    0x3c7503cbd1e949dbULL, 0x3c82ed02d75b3707ULL, 0xbc91a5cd4f184b5cULL,
+    0xbc9e9c23179c2893ULL, 0x3c99d3e12dd8a18bULL,
+};
+// (exp(r) - 1 - r) / r^2 on the reduced range.
+__constant__ uint64_t kExpPoly[5] = {
+    0x3fe0000000000000ULL, 0x3fc555555554afd0ULL, 0x3fa55555555534c2ULL,
+    0x3f8111156a7aa42dULL, 0x3f56c16f8ee77865ULL,
+};
+
+__device__ __forceinline__ double pow2_dev(int m) {
+    return __longlong_as_double(static_cast<long long>(m + 1023) << 52);
+}
+
+// exp(x) = (hi + lo) * 2^m with the steps of exp_dd_unscaled in elem.rs. The CUDA
+// library's exp has other bits.
+__device__ __forceinline__ DD exp_dd_unscaled_dev(double x, int *m) {
+    const double kf = rint(__dmul_rn(x, bits_to_f64(0x40471547652b82feULL)));
+    const int k = static_cast<int>(kf);
+    const double r_hi = __dadd_rn(x, -__dmul_rn(kf, bits_to_f64(0x3f962e42ff000000ULL)));
+    const Sum2State p = two_prod_dev(kf, bits_to_f64(0xbd7718432a1b0e26ULL));
+    const Sum2State r = two_sum_dev(r_hi, -p.s);
+    const double dr = __dadd_rn(
+        r.c, -__dadd_rn(p.c, __dmul_rn(kf, bits_to_f64(0xba09ff0342542fc3ULL))));
+
+    double q = bits_to_f64(kExpPoly[4]);
+    for (int i = 3; i >= 0; --i) {
+        q = __fma_rn(q, r.s, bits_to_f64(kExpPoly[i]));
+    }
+    const double poly = __dadd_rn(dr, __dmul_rn(__dmul_rn(r.s, r.s), q));
+
+    const double th = bits_to_f64(kExp2Hi[k & 31]);
+    const double tl = bits_to_f64(kExp2Lo[k & 31]);
+    const Sum2State pr = two_prod_dev(th, r.s);
+    const Sum2State s = fast_two_sum_dev(th, pr.s);
+    const double delta = __dadd_rn(
+        __dadd_rn(s.c, pr.c),
+        __dadd_rn(__dadd_rn(tl, __dmul_rn(th, poly)), __dmul_rn(tl, r.s)));
+    const Sum2State e = fast_two_sum_dev(s.s, delta);
+    *m = k >> 5;
+    return {e.s, e.c};
+}
+
+// erfcx(-ax) = 2 exp(ax^2) - erfcx(ax) for ax > 0, with the steps of erfcx_inline in
+// special.rs.
+__device__ __forceinline__ double erfcx_neg_dev(double ax) {
+    // 2 exp(ax^2) first overflows at this binary64.
+    if (ax >= 26.628735713751492) {
+        return __longlong_as_double(0x7ff0000000000000LL);
+    }
+    const Sum2State x2 = two_prod_dev(ax, ax);
+    int m = 0;
+    const DD e = exp_dd_unscaled_dev(x2.s, &m);
+    const double corr = __dadd_rn(x2.c, __dmul_rn(__dmul_rn(0.5, x2.c), x2.c));
+    const DD u = dd_mul_dev(e, {1.0, corr});
+    if (ax > 6.5) {
+        // m + 1 reaches 1024, which takes two factors.
+        const int half = (m + 1) / 2;
+        return __dmul_rn(
+            __dmul_rn(__dadd_rn(u.hi, u.lo), pow2_dev(half)), pow2_dev(m + 1 - half));
+    }
+    const double scale = pow2_dev(m + 1);
+    const DD pos = erfcx_pos_dd_dev(ax);
+    const DD r = dd_add_dev(
+        {__dmul_rn(u.hi, scale), __dmul_rn(u.lo, scale)}, {-pos.hi, -pos.lo});
+    return __dadd_rn(r.hi, r.lo);
+}
+
+// Same bits as rgsafemath_erfcx_certified.
 __global__ void erfcx_f64_kernel(const double *x, double *out, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -1087,64 +1179,79 @@ __global__ void erfcx_f64_kernel(const double *x, double *out, size_t n) {
         out[i] = __dadd_rn(r.hi, r.lo);
         return;
     }
-    const double ax = -xi;
-    if (ax > 26.628735713751484) {
-        out[i] = __longlong_as_double(0x7ff0000000000000LL);
-        return;
-    }
-    const Sum2State x2 = two_prod_dev(ax, ax);
-    const double two_e = 2.0 * exp(x2.s) * (1.0 + x2.c + 0.5 * x2.c * x2.c);
-    if (ax > 6.5) {
-        out[i] = two_e;
-        return;
-    }
-    const DD neg = erfcx_pos_dd_dev(ax);
-    out[i] = __dadd_rn(two_e, -__dadd_rn(neg.hi, neg.lo));
+    out[i] = erfcx_neg_dev(-xi);
 }
 
+// ERFCX_DERIV_SERIES of special.rs.
+__constant__ double kErfcxDerivSeries[16] = {
+    1.5,
+    3.75,
+    13.125,
+    59.0625,
+    324.84375,
+    2111.484375,
+    15836.1328125,
+    134607.12890625,
+    1278767.724609375,
+    13427061.1083984375,
+    154411202.74658203125,
+    1930140034.332275390625,
+    26056890463.4857177734375,
+    377824911720.54290771484375,
+    5856286131668.4150390625,
+    96628721172528.84375,
+};
+
+// The derivative of erfcx at x for y = erfcx(x), with the steps of erfcx_deriv_inline in
+// special.rs.
+__device__ __forceinline__ double erfcx_deriv_dev(double x, double y) {
+    const double inv_sqrt_pi_hi = bits_to_f64(0x3fe20dd750429b6dULL);
+    const double inv_sqrt_pi_lo = bits_to_f64(0x3c61ae3a914fed80ULL);
+    if (x >= 10.0) {
+        if (x > 1.0e162) {
+            return -0.0;
+        }
+        const double r = __ddiv_rn(1.0, x);
+        // b + b_lo = 1 / (sqrt(pi) x^2)
+        const double a = __dmul_rn(inv_sqrt_pi_hi, r);
+        const double a_lo =
+            __dmul_rn(__dadd_rn(__fma_rn(-a, x, inv_sqrt_pi_hi), inv_sqrt_pi_lo), r);
+        const double b = __dmul_rn(a, r);
+        const double b_lo = __dmul_rn(__dadd_rn(__fma_rn(-b, x, a), a_lo), r);
+        // t + t_lo = 1 / x^2
+        const double t = __dmul_rn(r, r);
+        const double t_lo = __dadd_rn(
+            __fma_rn(r, r, -t), __dmul_rn(__dmul_rn(2.0, t), __fma_rn(-r, x, 1.0)));
+
+        double tail = kErfcxDerivSeries[15];
+        for (int k = 14; k >= 1; --k) {
+            tail = __fma_rn(-t, tail, kErfcxDerivSeries[k]);
+        }
+        const double q = __fma_rn(-t, tail, kErfcxDerivSeries[0]);
+        const double q_lo = __fma_rn(-t, tail, __dadd_rn(kErfcxDerivSeries[0], -q));
+        // The sum of the series is 1 - w - w_lo.
+        const double w = __dmul_rn(t, q);
+        const double w_lo = __dadd_rn(
+            __fma_rn(t, q, -w), __dadd_rn(__dmul_rn(t_lo, q), __dmul_rn(t, q_lo)));
+        const double cross = __dadd_rn(__dmul_rn(b, w_lo), __dmul_rn(b_lo, w));
+        return -__dadd_rn(b, __fma_rn(b, -w, __dadd_rn(b_lo, -cross)));
+    }
+    const double two_y = __dmul_rn(2.0, y);
+    const Sum2State p = two_prod_dev(x, two_y);
+    if (isnan(p.s) || isinf(p.s)) {
+        return p.s;
+    }
+    const Sum2State s = two_sum_dev(p.s, __dmul_rn(-2.0, inv_sqrt_pi_hi));
+    return __dadd_rn(
+        s.s, __dadd_rn(__dadd_rn(s.c, p.c), -__dmul_rn(2.0, inv_sqrt_pi_lo)));
+}
+
+// Same bits as rgsafemath_erfcx_deriv_slice.
 __global__ void erfcx_deriv_f64_kernel(
     const double *x, const double *y, double *out, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const double xi = x[i];
-    constexpr double TWO_OVER_SQRT_PI_HI =
-        1.1283791670955125585606992899556644260883331298828125;
-    constexpr double TWO_OVER_SQRT_PI_LO =
-        1.5335459613165880745464615153517486366579837705288e-17;
-    constexpr double INV_SQRT_PI = 0.564189583547756286948079451560772585844;
-    if (xi > 1.0e4) {
-        const double inv_x2 = __ddiv_rn(1.0, __dmul_rn(xi, xi));
-        const double poly =
-            1.0 + inv_x2 * (-1.5 + inv_x2 * (3.75 - 13.125 * inv_x2));
-        out[i] = -(INV_SQRT_PI * inv_x2) * poly;
-    } else {
-        const double yi = y[i];
-        const double lin = (2.0 * xi) * yi;
-        // two_prod's FMA error is NaN when the rounded product is not finite.
-        // Finite erfcx(x) near x = -26.6 already makes 2*x*y overflow, and
-        // Inf * finite does too. Inf minus finite 2/sqrt(pi) stays Inf.
-        // 0*Inf stays NaN. y == 0 with finite x is an exact zero product
-        // even when the intermediate 2*x overflows.
-        if (isnan(lin)) {
-            if (yi == 0.0 && !isnan(xi) && !isinf(xi)) {
-                out[i] = __dadd_rn(-TWO_OVER_SQRT_PI_HI, -TWO_OVER_SQRT_PI_LO);
-            } else if (isnan(xi)) {
-                out[i] = xi;
-            } else if (isnan(yi)) {
-                out[i] = yi;
-            } else {
-                out[i] = lin;
-            }
-            return;
-        }
-        if (isinf(lin)) {
-            out[i] = lin;
-            return;
-        }
-        const Sum2State p = two_prod_dev(2.0 * xi, yi);
-        const Sum2State s = two_sum_dev(p.s, -TWO_OVER_SQRT_PI_HI);
-        out[i] = __dadd_rn(s.s, __dadd_rn(__dadd_rn(s.c, p.c), -TWO_OVER_SQRT_PI_LO));
-    }
+    out[i] = erfcx_deriv_dev(x[i], y[i]);
 }
 
 // Stream-ordered partials. Each multi-block call owns its buffer on the

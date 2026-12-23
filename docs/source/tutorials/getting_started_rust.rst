@@ -8,14 +8,14 @@ Add ``rgsafemath-core`` to your ``Cargo.toml``:
 .. code:: toml
 
     [dependencies]
-    rgsafemath-core = "0.10"
+    rgsafemath-core = "0.11"
 
 For ``no_std + alloc`` targets, disable default features:
 
 .. code:: toml
 
     [dependencies]
-    rgsafemath-core = { version = "0.10", default-features = false }
+    rgsafemath-core = { version = "0.11", default-features = false }
 
 Optional Cargo features:
 
@@ -61,9 +61,10 @@ Correctly rounded residual and exact GEMM
 ``gemm_exact_residual`` writes ``C - A*B`` with one binary64 nearest-even rounding.
 Row-major shapes are ``A (m, k)``, ``B (k, n)``, and ``C`` / ``out (m, n)``.
 ``exact_gemm_dispatch`` returns exact ``A*B`` with one final rounding.
-``ExactGemmSelect::Auto`` picks the fastest bit-exact engine.
+``ExactGemmSelect::Auto`` takes the engine with the lowest expected time.
 All four engines agree bit for bit on every finite input.
-Use ``BoundedLimb`` or ``SparsePanel`` for direct limbs and sparse panels.
+``BoundedLimb`` takes a dot product for every output.
+``SparsePanel`` keeps only the nonzero entries.
 Use ``OutputLatticeCrt`` or ``OutputLatticeLowByte`` for output-lattice CRT.
 
 .. code:: rust

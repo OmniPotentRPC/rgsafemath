@@ -43,6 +43,7 @@ from ._rgsafemath import (
     py_erfc_certified,
     py_erfcx_certified,
     py_erfcx_certified_slice,
+    py_erfcx_deriv_slice,
     py_exact_dot,
     py_exact_fma,
     py_exact_gemm,
@@ -496,6 +497,18 @@ def erfcx_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
     return _preserve_shape(py_erfcx_certified_slice, xs)
 
 
+def erfcx_deriv_slice(xs: ArrayLike, ys: ArrayLike) -> NDArray[np.float64]:
+    """Derivative of erfcx at ``xs``, given ``ys = erfcx(xs)``. Keeps ``xs.shape``."""
+    x = np.asarray(xs, dtype=np.float64)
+    y = np.asarray(ys, dtype=np.float64)
+    if x.shape != y.shape:
+        raise ValueError(f"erfcx_deriv_slice needs equal shapes, got {x.shape} and {y.shape}")
+    out = py_erfcx_deriv_slice(
+        np.ascontiguousarray(x.reshape(-1)), np.ascontiguousarray(y.reshape(-1))
+    )
+    return out.reshape(x.shape)
+
+
 def phi1_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
     """Batched certified phi1. The result keeps ``xs.shape``."""
     return _preserve_shape(py_phi1_certified_slice, xs)
@@ -850,6 +863,7 @@ __all__ = [
     "erfc_certified",
     "erfcx_certified",
     "erfcx_certified_slice",
+    "erfcx_deriv_slice",
     "exact_dot",
     "exact_fma",
     "exact_gemm",

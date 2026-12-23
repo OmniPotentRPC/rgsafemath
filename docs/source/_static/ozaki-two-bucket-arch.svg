@@ -126,13 +126,13 @@
   <!-- Bucket 2 Box 1 -->
   <rect x="556" y="146" width="362" height="58" rx="8" fill="#1a1834" stroke="#4338ca" stroke-width="1"/>
   <text x="568" y="164" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">
-    17 Sollya &amp; AAA-Mobius Special Functions
+    20 Elementary &amp; Special Functions
   </text>
   <text x="568" y="180" font-family="ui-monospace, Menlo, monospace" font-size="10.3" fill="#c7d2fe">
-    erfcx (0.507 ULP) | exp (0.501) | lambert_w0/wm1
+    erfcx (0.510 ULP) | exp (0.502) | lambert_w0/wm1
   </text>
   <text x="568" y="195" font-family="ui-monospace, Menlo, monospace" font-size="10.3" fill="#cbd5e1">
-    phi1/2 | sinpi/cospi | log_sum_exp (216-bit audited)
+    phi1/2 | sinpi/cospi | log_sum_exp (256-bit audited)
   </text>
 
   <!-- Bucket 2 Box 2 -->
@@ -141,7 +141,7 @@
     SIMD EFTs &amp; Portable Google Highway
   </text>
   <text x="568" y="247" font-family="ui-monospace, Menlo, monospace" font-size="10.3" fill="#cbd5e1">
-    sum2 (11.1 Gelem/s), dot2 | AVX-512/AVX2/NEON/SVE2/RVV
+    sum2 (11.1 Gelem/s), dot2 | AVX-512/AVX2/NEON/SVE
   </text>
 
   <!-- Bucket 2 Box 3 -->
@@ -162,7 +162,7 @@
     Explicit L40S / RTX 5070 caveat (not INT8-emulated):
   </text>
   <text x="568" y="361" font-family="ui-monospace, Menlo, monospace" font-size="10" fill="#cbd5e1">
-    Keeps full 53-bit &lt;0.5-1 ULP &amp; 0-bit CPU == GPU parity
+    Full 53-bit FP64; erfcx: same bits on CPU and GPU
   </text>
 
   <!-- Bottom Parity Converge Bar -->

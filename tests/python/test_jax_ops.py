@@ -211,6 +211,23 @@ def test_log_sum_exp_and_ozaki_nested_vmap_and_empty() -> None:
     assert empty_mm.shape == (0, 0)
 
 
+@pytest.mark.parametrize(
+    ("x", "want", "tol"),
+    [
+        (0.0, -1.1283791670955125739, 4e-16),
+        (3.0, -0.054372260007172871380, 5e-15),
+        (9.75, -0.0058436614816109767572, 3e-14),
+        (10.0, -0.0055593122190608567458, 4e-16),
+        (1000.0, -5.6418873726549666885e-7, 4e-16),
+        (9999.0, -5.6430242992618085963e-9, 4e-16),
+    ],
+)
+def test_erfcx_gradient_survives_cancellation(x: float, want: float, tol: float) -> None:
+    _ensure_registered()
+    got = float(jax.jit(jax.grad(jax_ops.erfcx))(jnp.float64(x)))
+    assert got == pytest.approx(want, rel=tol, abs=0.0)
+
+
 def test_cuda_xla_ffi_optional() -> None:
     import rgsafemath
 

@@ -1,22 +1,29 @@
 // MIT License
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
-//! Sollya-certified elementary reductions and cancellation-free probability
-//! complements (100% `no_std`, zero `libm` dependency).
+//! Elementary kernels and cancellation-free probability complements
+//! (`no_std`, no `libm` dependency).
 //!
-//! Includes:
-//! - 32-panel degree-8 Sollya-certified [`ln_reduced`] on \([1, 2)\) with
-//!   strict polynomial supnorm bound [`LN_POLY_ABS_BOUND`] \(= 6.0 \times 10^{-17}\)
-//! - Full-domain [`ln_certified`] and [`ln1p_certified`]
-//! - Full-domain Sollya/Remez-certified [`exp_certified`] (`< 0.501 ULP` including
-//!   subnormals via Boldo--Melquiond round-to-odd scaling) and [`expm1_certified`]
-//!   (`< 0.511 ULP`)
-//! - Full-domain Sollya/Remez-certified [`atan_certified`] (`< 0.500 ULP`)
-//! - Cancellation-free `no_std` [`half_minus_atan_over_pi`] (`< 0.500 ULP`,
-//!   avoiding 13+ digits of cancellation in \(0.5 - \arctan(t)/\pi\) for large \(t\))
-//!   and [`one_minus_sum`] via [`crate::eft::sum2`].
+//! Every kernel evaluates a double-double value and rounds it once. Each step is an
+//! IEEE-754 operation with one defined result, so the output bits do not depend on
+//! the architecture, nor on whether an FMA runs in hardware.
+//!
+//! - [`ln_certified`], [`ln_reduced`] and [`ln1p_certified`]: a 128-entry table
+//!   reduces the argument exactly to `|r| <= 2^-7`, followed by a short series
+//! - [`exp_certified`]: 32-entry `2^(j/32)` table and a degree-6 Sollya polynomial,
+//!   with a Boldo--Melquiond round-to-odd step for subnormal results
+//! - [`expm1_certified`]: the same table with a degree-7 polynomial
+//! - [`atan_certified`]: 33-entry `atan(i/32)` table and a degree-9 polynomial
+//! - [`half_minus_atan_over_pi`]: the Cauchy upper tail `0.5 - atan(t)/pi`, which loses
+//!   13 or more digits when it is formed by subtraction at large `t`
+//! - [`one_minus_sum`]: `1 - sum(p)` on the compensated [`Sum2`] accumulator
+//!
+//! The error quoted with each kernel is the largest one found by the random searches of
+//! `scripts/certify/sweep_hard_cases.c`, re-evaluated against 256-bit values. It is a
+//! measurement, not a proved bound. All of them stay below [`ELEM_CERTIFIED_MAX_ULP`].
 
-use crate::eft::{Sum2, fast_two_sum, fma_f64, two_prod_fma, two_sum};
+use crate::eft::{Sum2, fma_dispatch, fma_f64, two_prod_fma};
+use crate::lanes::{Kernel, Lanes, Table32, fast_two_sum, map_slice, two_sum};
 
 #[inline(always)]
 pub(crate) fn abs_f64(x: f64) -> f64 {
@@ -97,447 +104,232 @@ pub(crate) fn scale_pow2_exact_or_ro(hi: f64, lo: f64, m: i32) -> f64 {
     }
 }
 
-/// Width of one panel on \([1, 2)\).
-pub const LN_PANEL_WIDTH: f64 = 1.0 / 32.0;
-/// Number of panels partitioning \([1, 2)\).
-pub const LN_PANELS: usize = 32;
-/// Degree of the minimax polynomial on each panel.
-pub const LN_DEGREE: usize = 8;
-/// Strict upper bound on the absolute polynomial approximation error on \([1, 2)\),
-/// strictly above the Sollya supnorm endpoint `0x1.f48729117040bf06373d6p-55` (~5.43e-17).
-pub const LN_POLY_ABS_BOUND: f64 = 6.0e-17;
 /// `ln(2)` high binary64 part (`f64::consts::LN_2`).
 pub const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_39ef);
 /// `ln(2)` low correction (`ln(2) - LN2_HI` to ~106 bits).
 pub const LN2_LO: f64 = f64::from_bits(0x3c7a_bc9e_3b39_803f);
 
-const _: () = assert!(core::f64::consts::LN_2.to_bits() == 0x3fe6_2e42_fefa_39ef);
-const _: () = assert!(LN_POLY_ABS_BOUND > 5.4e-17 && LN_POLY_ABS_BOUND < 1.0e-15);
+const _: () = assert!(core::f64::consts::LN_2.to_bits() == LN2_HI.to_bits());
 
-/// Low-degree coefficient first. Panel `k` covers `[1 + k/32, 1 + (k+1)/32)`.
-const LN_PANEL_COEFFS: [[u64; 9]; 32] = [
-    // panel 0: m in [1 + 0.00000, 1 + 0.03125)
-    [
-        0x3f8fc0a8b0fc03e4,
-        0x3fef81f81f81f81f,
-        0xbfdf05e09d0dc25d,
-        0x3fd45d2139251403,
-        0xbfce13644413d11b,
-        0x3fc7b0c0432fb9cf,
-        0xbfc37040d6981e5f,
-        0x3fc069f8adcd8f9f,
-        0xbfbb9bff60524bc3,
-    ],
-    // panel 1
-    [
-        0x3fa77458f632dcfc,
-        0x3fee9131abf0b767,
-        0xbfdd32cfecd6a03c,
-        0x3fd2981454982d92,
-        0xbfcaa4698f9b1ef4,
-        0x3fc45c042a20fbcf,
-        0xbfc03498288c038f,
-        0x3fba8cbfea433dc2,
-        0xbfba179899ffcd45,
-    ],
-    // panel 2
-    [
-        0x3fb341d7961bd1d1,
-        0x3fedae6076b981db,
-        0xbfdb87c5115e3d9d,
-        0x3fd1060a8dd4ca79,
-        0xbfc7af5c8e8da674,
-        0x3fc19330a756e9c7,
-        0xbfbb2cfa92b1c4b9,
-        0x3fb59b3fa2602bcb,
-        0xbf95873912fc55f8,
-    ],
-    // panel 3
-    [
-        0x3fba926d3a4ad563,
-        0x3fecd85689039b0b,
-        0xbfda004e00e9edb1,
-        0x3fcf4010d4a0e144,
-        0xbfc5207ecbb39096,
-        0x3fbe786bd26b9c40,
-        0xbfb6e1e46c3544ce,
-        0x3fb1b030acd22be5,
-        0xbfb92e2dc0851b9c,
-    ],
-    // panel 4
-    [
-        0x3fc0d77e7cd08e59,
-        0x3fec0e070381c0e0,
-        0xbfd898926c4781db,
-        0x3fccc060592b9918,
-        0xbfc2e7b3274b02c1,
-        0x3fba84d68b070f14,
-        0xbfb35cacffb6e73e,
-        0x3fad22f70cd5e440,
-        0xbfc0fc88670432c4,
-    ],
-    // panel 5
-    [
-        0x3fc44d2b6ccb7d1e,
-        0x3feb4e81b4e81b4e,
-        0xbfd74d3b7ba72ce5,
-        0x3fca831bdb3344df,
-        0xbfc0f7bffbe9d453,
-        0x3fb72aaa57c3cdd0,
-        0xbfb0761e352a55b6,
-        0x3fa81ddc6f943c16,
-        0xbfc0092e8457011b,
-    ],
-    // panel 6
-    [
-        0x3fc7ab890210d909,
-        0x3fea98ef606a63bd,
-        0xbfd61b5fe5bf7280,
-        0x3fc87fdc6c54774c,
-        0xbfbe8b76982aab08,
-        0x3fb44f6f38b5cb16,
-        0xbfac20efec0c6822,
-        0x3fa40f7fb76c2b8c,
-        0xbfaafae4b3740f45,
-    ],
-    // panel 7
-    [
-        0x3fcaf3c94e80bff3,
-        0x3fe9ec8e951033d9,
-        0xbfd50073827b5dfb,
-        0x3fc6af79878acb69,
-        0xbfbb912f2b12d3a0,
-        0x3fb1ddc51c3b2401,
-        0xbfa822011b0f53d0,
-        0x3fa0c1fabcb24d5a,
-        0x3f862c4a1af67e35,
-    ],
-    // panel 8
-    [
-        0x3fce27076e2af2e6,
-        0x3fe948b0fcd6e9e0,
-        0xbfd3fa39ab5482c8,
-        0x3fc50bd36797c549,
-        0xbfb8f192399b22b2,
-        0x3faf889f532d1e64,
-        0xbfa4c4aff5800987,
-        0x3f9c258b74a132e1,
-        0x3f2663761e3604bf,
-    ],
-    // panel 9
-    [
-        0x3fd0a324e27390e3,
-        0x3fe8acb90f6bf3aa,
-        0xbfd306b9e0b5a0c6,
-        0x3fc38fa774e7c536,
-        0xbfb69ffc911f4ca8,
-        0x3fabe9c692a20174,
-        0xbfa1e3bb0c2af7d7,
-        0x3f97b31689be0de3,
-        0xbfc7365806054816,
-    ],
-    // panel 10
-    [
-        0x3fd22941fbcf7966,
-        0x3fe8181818181818,
-        0xbfd22436485aba9d,
-        0x3fc2366cb50fa4af,
-        0xbfb491cbd17a68e1,
-        0x3fa8c7bc90a281a9,
-        0xbf9f30343322937c,
-        0x3f9413d9b90816df,
-        0x3fc32dd9929f536d,
-    ],
-    // panel 11
-    [
-        0x3fd3a64c556945ea,
-        0x3fe78a4c8178a4c8,
-        0xbfd15123aeb135ce,
-        0x3fc0fc369d9d1cad,
-        0xbfb2be0722347889,
-        0x3fa60f559bd9eb4d,
-        0xbf9b1a23662da3fd,
-        0x3f910fbccac0add6,
-        0x3fb68141bdb7f449,
-    ],
-    // panel 12
-    [
-        0x3fd51aad872df82d,
-        0x3fe702e05c0b8170,
-        0xbfd08c22c6810d04,
-        0x3fbfbb3a0e646fd4,
-        0xbfb11d10f535f981,
-        0x3fa3b0afd2e21738,
-        0xbf9796d3d199c4b5,
-        0x3f8d1cb117a0138f,
-        0xbf9a8b9b3da2e073,
-    ],
-    // panel 13
-    [
-        0x3fd686c81e9b14af,
-        0x3fe6816816816817,
-        0xbfcfa7f4def44d2f,
-        0x3fbdaf50860b94fe,
-        0xbfaf50dba1859dd7,
-        0x3fa19e95f4d1e432,
-        0xbf94b6111c68d258,
-        0x3f88dd1fce8ae5bf,
-        0x3fb8a28d4c00f65f,
-    ],
-    // panel 14
-    [
-        0x3fd7eaf83b82afc3,
-        0x3fe6058160581606,
-        0xbfce4f25ade3ef97,
-        0x3fbbcf8114fffe08,
-        0xbfacb52aff5198b0,
-        0x3f9f9bfca8e16caa,
-        0xbf920763804835e8,
-        0x3f85590bf2f32111,
-        0xbfc72f00f1311f1c,
-    ],
-    // panel 15
-    [
-        0x3fd947941c2116fb,
-        0x3fe58ed2308158ed,
-        0xbfcd0be29cfa2f5a,
-        0x3fba17405384396a,
-        0xbfaa5d8ebe0881e7,
-        0x3f9c6b5045d841dd,
-        0xbf9005cfe0df83f0,
-        0x3f8270c39c6c7c4e,
-        0x3fbd9eba458c4712,
-    ],
-    // panel 16
-    [
-        0x3fda9cec9a9a084a,
-        0x3fe51d07eae2f815,
-        0xbfcbdc69754bec2c,
-        0x3fb8828fcc5b1e08,
-        0xbfa841df75433acc,
-        0x3f999b944ca32c00,
-        0xbf8c623e9be49136,
-        0x3f7fe004fddab0c7,
-        0x3fc8eb1e742d5b55,
-    ],
-    // panel 17
-    [
-        0x3fdbeb4d9da71b7c,
-        0x3fe4afd6a052bf5b,
-        0xbfcabf2503010588,
-        0x3fb70dea7615c49b,
-        0xbfa65b11da2a2bab,
-        0x3f971f9f4b8165f8,
-        0xbf88ee474381444f,
-        0x3f7b885859c7d021,
-        0x3f86515283edf0c0,
-    ],
-    // panel 18
-    [
-        0x3fdd32fe7e00ebd5,
-        0x3fe446f86562d9fb,
-        0xbfc9b2a7c9fde843,
-        0x3fb5b63434609393,
-        0xbfa4a30c2c839aab,
-        0x3f94ec46a502d817,
-        0xbf85e7db3ff5ee4c,
-        0x3f77feded37a71e5,
-        0xbfc62a5d5eb83603,
-    ],
-    // panel 19
-    [
-        0x3fde744261d68788,
-        0x3fe3e22cbce4a902,
-        0xbfc8b5a770f49430,
-        0x3fb478abdc57f344,
-        0xbfa3148230450195,
-        0x3f92f80da3c37190,
-        0xbf83b32dfd7abf1e,
-        0x3f750244da0dabc2,
-        0x3fa7eb59db11bf43,
-    ],
-    // panel 20
-    [
-        0x3fdfaf588f78f31f,
-        0x3fe3813813813814,
-        0xbfc7c6f8c7523152,
-        0x3fb352df4fe617af,
-        0xbfa1aada933e1262,
-        0x3f913adcd69c0ad1,
-        0xbf819407d2e0d58f,
-        0x3f72359b6feb43b5,
-        0x3fb06b20d0890210,
-    ],
-    // panel 21
-    [
-        0x3fe0723e5c1cdf40,
-        0x3fe323e34a2b10bf,
-        0xbfc6e58c4f2688e9,
-        0x3fb242a157da9323,
-        0xbfa062107a722e1a,
-        0x3f8f5b81b3bd37bc,
-        0xbf7ea5d0d22a60ba,
-        0x3f70187922a1dc7d,
-        0xbfd18a71a48fb752,
-    ],
-    // panel 22
-    [
-        0x3fe109f39e2d4c97,
-        0x3fe2c9fb4d812ca0,
-        0xbfc6106b37c90a1d,
-        0x3fb14600f415d5fb,
-        0xbf9e6d37a5fe8880,
-        0x3f8c95946cb19e03,
-        0xbf7bfd268a0acdb0,
-        0x3f6c0fc781249280,
-        0x3f76c4b55b15962a,
-    ],
-    // panel 23
-    [
-        0x3fe19ee6b467c96f,
-        0x3fe27350b8812735,
-        0xbfc546b4b916c246,
-        0x3fb05b41e6b28f2a,
-        0xbf9c4ad1a553efdd,
-        0x3f8a19aadefa1f18,
-        0xbf797c18b3f9f40e,
-        0x3f68cf1ebb1794af,
-        0x3fc6c12245feb0ce,
-    ],
-    // panel 24
-    [
-        0x3fe23130d7bebf43,
-        0x3fe21fb78121fb78,
-        0xbfc4879bc1db1894,
-        0x3faf01ac90c3f78b,
-        0xbf9a577fd026d15a,
-        0x3f87deeed0e686ee,
-        0xbf7782b3113479cc,
-        0x3f65e772cb6dc2a8,
-        0x3fdbb904c90be604,
-    ],
-    // panel 25
-    [
-        0x3fe2c0e9ed448e8c,
-        0x3fe1cf06ada2811d,
-        0xbfc3d264edc9d3d3,
-        0x3fad6ab1fb3a2000,
-        0xbf988e7ca979daa7,
-        0x3f85ddb686576d68,
-        0xbf74d52020d5aba8,
-        0x3f6354d87d975529,
-        0x3fcf322f6026f0d1,
-    ],
-    // panel 26
-    [
-        0x3fe34e289d9ce1d3,
-        0x3fe1811811811812,
-        0xbfc32664b9707cf9,
-        0x3fabef11d4ded0b6,
-        0xbf96eb8be2dcb68c,
-        0x3f840f5c28db7490,
-        0xbf721bf6c41106c8,
-        0x3f60fc7a1abf41ab,
-        0xbfb4a166deafc19c,
-    ],
-    // panel 27
-    [
-        0x3fe3d9026a7156fb,
-        0x3fe135c81135c811,
-        0xbfc282fdebcb2e62,
-        0x3faa8c8991455d0e,
-        0xbf956ae998944b4a,
-        0x3f826e130890266e,
-        0xbf713d0e737242b5,
-        0x3f5e9ae96ca8532d,
-        0x3fd4628b802f79dc,
-    ],
-    // panel 28
-    [
-        0x3fe4618bc21c5ec2,
-        0x3fe0ecf56be69c90,
-        0xbfc1e7a02e6f26a7,
-        0x3fa9410f10d6b325,
-        0xbf9409507876a38b,
-        0x3f80f4d535a531a1,
-        0xbf6bf11288b26ad8,
-        0x3f5b05a0b5d8337d,
-        0xbfdbd64a09252d02,
-    ],
-    // panel 29
-    [
-        0x3fe4e7d811b75bb1,
-        0x3fe0a6810a6810a7,
-        0xbfc153c6ce7a1384,
-        0x3fa80aca4fbb830f,
-        0xbf92c3bacb2893c0,
-        0x3f7f3e6e240c1841,
-        0xbf6ca58a5acf31db,
-        0x3f57d71954b72e93,
-        0x3fd606a5cb926bf4,
-    ],
-    // panel 30
-    [
-        0x3fe56bf9d5b3f399,
-        0x3fe0624dd2f1a9fc,
-        0xbfc0c6f7a0b51484,
-        0x3fa6e80fe03335e3,
-        0xbf91979b07d8221f,
-        0x3f7cd2b314c6d42a,
-        0xbf67940b92cf6764,
-        0x3f5586b39b8ebfaa,
-        0xbfcd03845b4d3685,
-    ],
-    // panel 31
-    [
-        0x3fe5ee02a9241675,
-        0x3fe0204081020408,
-        0xbfc040c2050aa422,
-        0x3fa5d75c1438f819,
-        0xbf90828cc875188c,
-        0x3f7a9fb5b6fec884,
-        0xbf64992378487f09,
-        0x3f535c93b13cdc8c,
-        0xbfd91b9fa9fd1add,
-    ],
+// ============================================================================
+// Table-driven double-double logarithm
+// ============================================================================
+
+/// `ln(2)` on a multiple of `2^-42`, so that `k * LN2_42_HI + L_hi` is exact for
+/// every binary64 exponent `k` and every `L_hi` of [`LN_TABLE`].
+const LN2_42_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
+/// `ln(2) - LN2_42_HI`.
+const LN2_42_LO: f64 = f64::from_bits(0x3d2e_f357_93c7_6730);
+
+/// `(inv, L_hi, L_lo)` for the 128 intervals of `[0.6875, 1.375)`: 80 of width
+/// `2^-8` below 1 and 48 of width `2^-7` above.
+///
+/// `inv` is the reciprocal of the interval midpoint on 7 or 8 fractional bits, so
+/// `z * inv - 1` is exact and at most `2^-7` in magnitude. `L_hi + L_lo` is
+/// `-ln(inv)`, with `L_hi` on a multiple of `2^-42`.
+///
+/// Written by `scripts/certify/kernel_tables_derive.py --write`.
+static LN_TABLE: [(f64, u64, u64); 128] = [
+    (1.453125, 0xbfd7_eaf8_3b82_b000, 0x3cee_4da6_2d0c_25ad),
+    (1.4453125, 0xbfd7_92a5_5fdd_4000, 0xbd3e_89f0_5769_1fea),
+    (1.4375, 0xbfd7_39d7_f6bb_d000, 0xbcba_7389_314f_eb50),
+    (1.4296875, 0xbfd6_e08e_aa2b_a000, 0xbd1e_38c1_3931_8d71),
+    (1.421875, 0xbfd6_86c8_1e9b_1000, 0xbd32_bb11_0af8_4054),
+    (1.4140625, 0xbfd6_2c82_f2b9_c000, 0xbd3e_54bd_bd7c_8a98),
+    (1.40625, 0xbfd5_d1bd_bf58_1000, 0x3d38_d6bd_c9c7_c238),
+    (1.3984375, 0xbfd5_7677_1745_6000, 0x3d36_4ead_9524_d7ca),
+    (1.390625, 0xbfd5_1aad_872e_0000, 0x3d3f_4bd8_db0a_7cc1),
+    (1.3828125, 0xbfd4_be5f_9577_8000, 0x3d3d_7c92_cd9a_d824),
+    (1.375, 0xbfd4_618b_c21c_6000, 0x3d13_d82f_484c_84cc),
+    (1.3671875, 0xbfd4_0430_8686_a000, 0xbd3f_8ef4_3049_f7d3),
+    (1.359375, 0xbfd3_a64c_5569_4000, 0xbd37_a71c_bcd7_35d0),
+    (1.3515625, 0xbfd3_47dd_9a98_8000, 0x3d25_594d_d4c5_8092),
+    (1.34375, 0xbfd2_e8e2_bae1_2000, 0x3d26_7b1e_99b7_2bd8),
+    (1.3359375, 0xbfd2_895a_13de_8000, 0xbd3a_8d7a_d24c_13f0),
+    (1.328125, 0xbfd2_2941_fbcf_8000, 0x3d3a_6976_f5eb_0963),
+    (1.3203125, 0xbfd1_c898_c169_a000, 0x3d38_1410_e5c6_2aff),
+    (1.3125, 0xbfd1_675c_abab_a000, 0xbd38_380e_731f_55c4),
+    (1.3125, 0xbfd1_675c_abab_a000, 0xbd38_380e_731f_55c4),
+    (1.3046875, 0xbfd1_058b_f9ae_5000, 0x3d34_ab9d_817d_52cd),
+    (1.296875, 0xbfd0_a324_e273_9000, 0xbd0c_6bee_7ef4_030e),
+    (1.2890625, 0xbfd0_4025_94b4_d000, 0xbcf0_36b8_9ef4_2d7f),
+    (1.28125, 0xbfcf_b918_6d5e_4000, 0x3d0d_572a_ab99_3c87),
+    (1.2734375, 0xbfce_f0ad_cbdc_6000, 0x3d2b_26b7_9c86_af24),
+    (1.2734375, 0xbfce_f0ad_cbdc_6000, 0x3d2b_26b7_9c86_af24),
+    (1.265625, 0xbfce_2707_6e2b_0000, 0x3d3a_342c_2af0_003c),
+    (1.2578125, 0xbfcd_5c21_6b4f_c000, 0x3d21_ba91_bbca_681b),
+    (1.25, 0xbfcc_8ff7_c79a_a000, 0x3d27_794f_689f_8434),
+    (1.2421875, 0xbfcb_c286_742d_8000, 0xbd39_ac53_f39d_121c),
+    (1.2421875, 0xbfcb_c286_742d_8000, 0xbd39_ac53_f39d_121c),
+    (1.234375, 0xbfca_f3c9_4e80_c000, 0x3cba_4e63_3fcd_9066),
+    (1.2265625, 0xbfca_23bc_1fe2_c000, 0x3d35_39cd_91dc_9f0b),
+    (1.21875, 0xbfc9_525a_9cf4_6000, 0x3d32_9713_7d9f_158f),
+    (1.21875, 0xbfc9_525a_9cf4_6000, 0x3d32_9713_7d9f_158f),
+    (1.2109375, 0xbfc8_7fa0_6520_c000, 0xbd32_2120_4012_02fc),
+    (1.203125, 0xbfc7_ab89_0210_e000, 0x3d2b_db90_7253_4a58),
+    (1.1953125, 0xbfc6_d60f_e719_e000, 0x3d3b_c6e5_5713_4767),
+    (1.1953125, 0xbfc6_d60f_e719_e000, 0x3d3b_c6e5_5713_4767),
+    (1.1875, 0xbfc5_ff30_70a7_a000, 0x3d38_586f_183b_ebf2),
+    (1.1796875, 0xbfc5_26e5_e3a1_c000, 0x3d37_90ba_37fc_5238),
+    (1.1796875, 0xbfc5_26e5_e3a1_c000, 0x3d37_90ba_37fc_5238),
+    (1.171875, 0xbfc4_4d2b_6ccb_8000, 0x3d17_0cc1_6135_783c),
+    (1.1640625, 0xbfc3_71fc_201e_8000, 0xbd3e_e877_9b2d_8abc),
+    (1.1640625, 0xbfc3_71fc_201e_8000, 0xbd3e_e877_9b2d_8abc),
+    (1.15625, 0xbfc2_9552_f820_0000, 0x3d35_b967_f447_1dfc),
+    (1.1484375, 0xbfc1_b72a_d52f_6000, 0xbd2e_80a4_1811_a396),
+    (1.1484375, 0xbfc1_b72a_d52f_6000, 0xbd2e_80a4_1811_a396),
+    (1.140625, 0xbfc0_d77e_7cd0_8000, 0xbd3c_b2cd_2ee2_f482),
+    (1.1328125, 0xbfbf_ec91_31dc_0000, 0x3d35_4555_d1ae_6607),
+    (1.1328125, 0xbfbf_ec91_31dc_0000, 0x3d35_4555_d1ae_6607),
+    (1.125, 0xbfbe_2707_6e2b_0000, 0x3d2a_342c_2af0_003c),
+    (1.1171875, 0xbfbc_5e54_8f5b_c000, 0xbd1d_0c57_585f_be06),
+    (1.1171875, 0xbfbc_5e54_8f5b_c000, 0xbd1d_0c57_585f_be06),
+    (1.109375, 0xbfba_926d_3a4a_c000, 0xbd35_6365_0bd2_2a9c),
+    (1.109375, 0xbfba_926d_3a4a_c000, 0xbd35_6365_0bd2_2a9c),
+    (1.1015625, 0xbfb8_c345_d631_8000, 0xbd3b_20f5_acb4_2a66),
+    (1.09375, 0xbfb6_f0d2_8ae5_8000, 0x3d34_b464_1b66_4613),
+    (1.09375, 0xbfb6_f0d2_8ae5_8000, 0x3d34_b464_1b66_4613),
+    (1.0859375, 0xbfb5_1b07_3f06_0000, 0xbd38_3f69_278e_686a),
+    (1.0859375, 0xbfb5_1b07_3f06_0000, 0xbd38_3f69_278e_686a),
+    (1.078125, 0xbfb3_41d7_961b_c000, 0xbd31_d092_9983_7610),
+    (1.0703125, 0xbfb1_6536_eea3_8000, 0x3d14_7c5e_768f_a309),
+    (1.0703125, 0xbfb1_6536_eea3_8000, 0x3d14_7c5e_768f_a309),
+    (1.0625, 0xbfaf_0a30_c011_8000, 0x3d2d_599e_8336_8e91),
+    (1.0625, 0xbfaf_0a30_c011_8000, 0x3d2d_599e_8336_8e91),
+    (1.0546875, 0xbfab_42dd_7119_8000, 0x3d1c_827a_e5d6_704c),
+    (1.0546875, 0xbfab_42dd_7119_8000, 0x3d1c_827a_e5d6_704c),
+    (1.046875, 0xbfa7_7458_f633_0000, 0x3d31_81dc_e586_af09),
+    (1.0390625, 0xbfa3_9e87_b9fe_8000, 0xbd3e_afd4_80ad_9015),
+    (1.0390625, 0xbfa3_9e87_b9fe_8000, 0xbd3e_afd4_80ad_9015),
+    (1.03125, 0xbf9f_829b_0e78_0000, 0xbd29_8026_7c7e_09e4),
+    (1.03125, 0xbf9f_829b_0e78_0000, 0xbd29_8026_7c7e_09e4),
+    (1.0234375, 0xbf97_b91b_07d6_0000, 0x3d33_b955_b602_ace4),
+    (1.0234375, 0xbf97_b91b_07d6_0000, 0x3d33_b955_b602_ace4),
+    (1.015625, 0xbf8f_c0a8_b0fc_0000, 0xbcdf_1e7c_f6d3_a69c),
+    (1.015625, 0xbf8f_c0a8_b0fc_0000, 0xbcdf_1e7c_f6d3_a69c),
+    (1.0078125, 0xbf7f_e02a_6b10_0000, 0xbd19_e23f_0dda_40e4),
+    (1.0, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000),
+    (1.0, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000),
+    (1.0, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000),
+    (0.98828125, 0x3f88_2448_a388_0000, 0x3d34_5544_12c5_84e0),
+    (0.98046875, 0x3f94_32a9_2598_0000, 0x3d09_8139_9286_37fe),
+    (0.97265625, 0x3f9c_63d2_ec15_0000, 0xbd35_439c_e030_a687),
+    (0.96484375, 0x3fa2_52f3_2f8d_0000, 0x3d28_3e9a_e021_b67b),
+    (0.95703125, 0x3fa6_7c94_f2d4_8000, 0x3d3d_ac20_827c_ca0c),
+    (0.953125, 0x3fa8_94aa_149f_8000, 0x3d39_a19a_8be9_7661),
+    (0.9453125, 0x3fac_cb73_cddd_8000, 0x3d39_65c3_6e09_f5fe),
+    (0.9375, 0x3fb0_8598_b59e_4000, 0xbd17_e5dd_7009_902c),
+    (0.9296875, 0x3fb2_aa04_a447_0000, 0x3d37_a48b_a8b1_cb41),
+    (0.92578125, 0x3fb3_bdf5_a7d2_0000, 0xbd31_9bd0_ad12_5895),
+    (0.91796875, 0x3fb5_e95a_4d97_8000, 0x3d31_cb7c_e1d1_7171),
+    (0.91015625, 0x3fb8_197e_2f41_0000, 0xbd3c_0fe4_60d2_0041),
+    (0.90625, 0x3fb9_335e_5d59_4000, 0x3d23_115c_3abd_47da),
+    (0.8984375, 0x3fbb_6ac8_8dad_4000, 0x3d3b_1bdf_f502_25c7),
+    (0.890625, 0x3fbd_a727_6384_4000, 0x3d1a_8940_1fa7_1733),
+    (0.88671875, 0x3fbe_c739_830a_0000, 0x3d31_1fcb_a80c_dd10),
+    (0.87890625, 0x3fc0_8598_b59e_4000, 0xbd27_e5dd_7009_902c),
+    (0.875, 0x3fc1_178e_8227_e000, 0x3d21_ef78_ce2d_07f2),
+    (0.8671875, 0x3fc2_3d71_2a49_c000, 0x3d10_0d23_8fd3_df5c),
+    (0.86328125, 0x3fc2_d161_0c86_8000, 0x3d03_9d6c_cb81_b4a1),
+    (0.85546875, 0x3fc3_fb45_a599_2000, 0x3d31_9713_c0ca_e559),
+    (0.8515625, 0x3fc4_913d_8333_c000, 0xbd35_3e43_5581_24c4),
+    (0.84375, 0x3fc5_bf40_6b54_4000, 0xbd12_7023_eb68_981c),
+    (0.83984375, 0x3fc6_574e_be8c_2000, 0xbd39_8c1d_34f0_f462),
+    (0.83203125, 0x3fc7_898d_8544_4000, 0x3d38_e67b_e3db_af3f),
+    (0.828125, 0x3fc8_23c1_6551_a000, 0x3d1e_0ddb_9a63_1e83),
+    (0.82421875, 0x3fc8_beaf_eb39_0000, 0xbd07_3d54_aae9_2cd1),
+    (0.81640625, 0x3fc9_f6c4_0708_a000, 0xbd33_37d9_4bcd_3f43),
+    (0.8125, 0x3fca_93ed_3c8a_e000, 0xbd28_7243_5056_2169),
+    (0.80859375, 0x3fcb_31d8_575b_c000, 0x3d3c_794e_562a_63cb),
+    (0.80078125, 0x3fcc_6ffb_c6f0_0000, 0x3d3e_e138_d3a6_9d43),
+    (0.796875, 0x3fcd_1037_f265_6000, 0xbd08_4a7e_75b6_f6e4),
+    (0.79296875, 0x3fcd_b13d_b0d4_8000, 0x3d32_806a_8475_27e6),
+    (0.7890625, 0x3fce_530e_ffe7_2000, 0xbd3f_dbdb_b13f_7c18),
+    (0.78125, 0x3fcf_991c_6cb3_c000, 0xbd39_0d04_cd7c_c834),
+    (0.77734375, 0x3fd0_1eae_5626_c000, 0x3d3a_43dc_fade_85ae),
+    (0.7734375, 0x3fd0_7138_604d_6000, 0xbd3e_7632_4e91_2b17),
+    (0.76953125, 0x3fd0_c42d_6761_6000, 0x3d27_188b_163c_eae9),
+    (0.765625, 0x3fd1_178e_8227_e000, 0x3d31_ef78_ce2d_07f2),
+    (0.7578125, 0x3fd1_bf99_635a_7000, 0xbd31_ac89_575c_2125),
+    (0.75390625, 0x3fd2_1445_6d0e_c000, 0xbd3c_af04_28b7_28a3),
+    (0.75, 0x3fd2_6962_1134_e000, 0xbd31_b61f_1052_2625),
+    (0.74609375, 0x3fd2_bef0_7cdc_9000, 0x3d2a_9cfa_4a50_04f4),
+    (0.7421875, 0x3fd3_14f1_e1d3_6000, 0xbd28_e27a_d321_3cb8),
+    (0.73828125, 0x3fd3_6b67_76be_1000, 0x3d11_6ecd_b0f1_77c8),
+    (0.734375, 0x3fd3_c252_7733_3000, 0x3d18_3b54_b606_bd5c),
+    (0.73046875, 0x3fd4_19b4_23d5_f000, 0xbd3c_e379_226d_e3ec),
 ];
 
-/// Sollya-certified `ln(m)` on `m in [1, 2)`.
-#[inline]
-#[must_use]
-pub fn ln_reduced(m: f64) -> f64 {
-    if m == 1.0 {
-        return 0.0;
-    }
-    // Near m = 1, panel 0 would otherwise subtract ~0.0155 from ~0.0155;
-    // t = m - 1 is bit-exact by Sterbenz's Lemma and evaluates to < 0.52 ULP.
-    if (1.0..1.031_25).contains(&m) {
-        return ln1p_small(m - 1.0);
-    }
-    let scaled = (m - 1.0) * (LN_PANELS as f64);
-    let mut panel = scaled as usize;
-    if panel >= LN_PANELS {
-        panel = LN_PANELS - 1;
-    }
-    let centre = 1.0 + (panel as f64 + 0.5) * LN_PANEL_WIDTH;
-    let u = m - centre;
-    let coeffs = &LN_PANEL_COEFFS[panel];
-    let mut acc = f64::from_bits(coeffs[8]);
-    acc = fma_f64(acc, u, f64::from_bits(coeffs[7]));
-    acc = fma_f64(acc, u, f64::from_bits(coeffs[6]));
-    acc = fma_f64(acc, u, f64::from_bits(coeffs[5]));
-    acc = fma_f64(acc, u, f64::from_bits(coeffs[4]));
-    acc = fma_f64(acc, u, f64::from_bits(coeffs[3]));
-    acc = fma_f64(acc, u, f64::from_bits(coeffs[2]));
-    acc = fma_f64(acc, u, f64::from_bits(coeffs[1]));
-    fma_f64(acc, u, f64::from_bits(coeffs[0]))
+/// `t + ln(1 + r)` as an unevaluated sum, for `|r| <= 2^-7` and either
+/// `|t_hi| > |r|` or `t_hi == 0`.
+#[inline(always)]
+fn ln_tail(t_hi: f64, t_lo: f64, r: f64) -> (f64, f64) {
+    const TWO27: f64 = 134_217_728.0;
+    let (s, s_lo) = fast_two_sum(t_hi, r);
+    // r = rh + rl with rh on 26 bits, so h = rh^2 / 2 is exact without an FMA.
+    let w = r * TWO27;
+    let rh = (r + w) - w;
+    let rl = r - rh;
+    let h = 0.5 * rh * rh;
+    let h_lo = 0.5 * rl * (rh + r);
+    let hi = s - h;
+    let e = (s - hi) - h;
+    // r^3 (1/3 - r/4 + r^2/5 - ... - r^7/10)
+    let r2 = r * r;
+    let p = ((1.0 / 3.0 - r * 0.25) + r2 * (0.2 - r * (1.0 / 6.0)))
+        + (r2 * r2) * ((1.0 / 7.0 - r * 0.125) + r2 * (1.0 / 9.0 - r * 0.1));
+    (hi, ((s_lo + e) - h_lo) + (t_lo + (r * r2) * p))
 }
 
-/// Full-domain Sollya-certified natural logarithm `ln(x)` using exact binary
-/// exponent splitting and compensated `k * (LN2_HI + LN2_LO) + ln_reduced(m)`.
-#[inline]
-#[must_use]
-pub fn ln_certified(x: f64) -> f64 {
+/// `z * inv - 1` without rounding, for a `z` in the interval of the [`LN_TABLE`] entry
+/// `inv`.
+///
+/// `zh` has 26 bits, `z - zh` has 27 and `inv` at most 9, so both products are exact.
+#[inline(always)]
+fn ln_argument(z: f64, inv: f64) -> f64 {
+    let zh = f64::from_bits(z.to_bits() & 0xffff_ffff_f800_0000);
+    (zh * inv - 1.0) + (z - zh) * inv
+}
+
+/// `ln(x)` for finite `x > 0` as an unevaluated sum.
+#[inline(always)]
+pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
+    const TWO54: f64 = 18_014_398_509_481_984.0;
+    let mut ix = x.to_bits();
+    let mut k = 0i64;
+    if ix < 0x0010_0000_0000_0000 {
+        ix = (x * TWO54).to_bits();
+        k = -54;
+    }
+    // x = 2^k z with z in [0.6875, 1.375), which keeps k = 0 on both sides of 1.
+    let tmp = ix.wrapping_sub(0x3fe6_0000_0000_0000);
+    k += (tmp as i64) >> 52;
+    let z = f64::from_bits(ix.wrapping_sub(tmp & 0xfff0_0000_0000_0000));
+    let (inv, l_hi, l_lo) = LN_TABLE[((tmp >> 45) & 127) as usize];
+    let kf = k as f64;
+    ln_tail(
+        kf * LN2_42_HI + f64::from_bits(l_hi),
+        kf * LN2_42_LO + f64::from_bits(l_lo),
+        ln_argument(z, inv),
+    )
+}
+
+/// `ln(1 + t + t_lo)` as an unevaluated sum, for finite `t + t_lo > -1` with
+/// `|t_lo| <= 2^-44 |t|`.
+#[inline(always)]
+pub(crate) fn ln1p_dd(t: f64, t_lo: f64) -> (f64, f64) {
+    if abs_f64(t) < 0.007_812_5 {
+        let (hi, lo) = ln_tail(0.0, 0.0, t);
+        return (hi, lo + (t_lo - t_lo * t));
+    }
+    let (s, s_lo) = two_sum(1.0, t);
+    let (hi, lo) = ln_dd(s);
+    (hi, lo + (s_lo + t_lo) / s)
+}
+
+/// Body of [`ln_certified`], inlined into the kernels that call it.
+#[inline(always)]
+pub(crate) fn ln_inline(x: f64) -> f64 {
     if x.is_nan() || x < 0.0 {
         return f64::NAN;
     }
@@ -547,64 +339,33 @@ pub fn ln_certified(x: f64) -> f64 {
     if x.is_infinite() {
         return f64::INFINITY;
     }
-    if x == 1.0 {
-        return 0.0;
-    }
-    // Near x = 1, t = x - 1 is bit-exact by Sterbenz's Lemma (0.5 <= x <= 2.0);
-    // evaluating ln(1 + t) directly on [0.75, 1.25] avoids cancellation against
-    // exp * ln(2) and keeps full-domain accuracy <= ~1 ULP.
-    if (0.75..=1.25).contains(&x) {
-        return ln1p_small(x - 1.0);
-    }
-    let mut bits = x.to_bits();
-    let mut biased = ((bits >> 52) & 0x7ff) as i32;
-    let exp: i32 = if biased == 0 {
-        // Normalize subnormal by scaling up by 2^54.
-        let scaled = x * (1u64 << 54) as f64;
-        bits = scaled.to_bits();
-        biased = ((bits >> 52) & 0x7ff) as i32;
-        biased - 1023 - 54
-    } else {
-        biased - 1023
-    };
-    let m = f64::from_bits((bits & ((1u64 << 52) - 1)) | (1023u64 << 52));
-    let r = ln_reduced(m);
-    if exp == 0 {
-        return r;
-    }
-    let kf = exp as f64;
-    let (hi, e_hi) = two_prod_fma(kf, LN2_HI);
-    let lo = kf * LN2_LO + e_hi;
-    let (s, e) = two_sum(hi, r);
-    s + (e + lo)
+    let (hi, lo) = ln_dd(x);
+    hi + lo
 }
 
-/// High-accuracy `ln(1 + t)` for `|t| <= 0.25` using the odd hyperbolic
-/// substitution `f = t / (2 + t)`, `ln(1 + t) = 2 * f * (1 + f^2/3 + f^4/5 + ...)`.
-/// Because `|f| <= 1/7`, `f^20 / 21 < 6e-19 << 2^-53`, giving `< 0.52 ULP`
-/// accuracy with zero cancellation near `t = 0`.
+/// Natural logarithm over the full binary64 domain, subnormal inputs included.
+///
+/// `x = 2^k z` with `z` in `[0.6875, 1.375)`. A 128-entry table reduces `z` exactly
+/// to `|r| <= 2^-7`, and the result is summed in double-double and rounded once.
+/// No step needs an FMA. The largest error found is `0.501 ULP`.
 #[inline]
-fn ln1p_small(t: f64) -> f64 {
-    let f = t / (2.0 + t);
-    let w = f * f;
-    let mut p = fma_f64(1.0 / 21.0_f64, w, 1.0 / 19.0);
-    p = fma_f64(p, w, 1.0 / 17.0);
-    p = fma_f64(p, w, 1.0 / 15.0);
-    p = fma_f64(p, w, 1.0 / 13.0);
-    p = fma_f64(p, w, 1.0 / 11.0);
-    p = fma_f64(p, w, 1.0 / 9.0);
-    p = fma_f64(p, w, 1.0 / 7.0);
-    p = fma_f64(p, w, 1.0 / 5.0);
-    p = fma_f64(p, w, 1.0 / 3.0);
-    // Exact identity: 2*f = t - h + f*h where h = 0.5*t^2, so
-    // ln(1 + t) = t - h + f*h + 2*f*w*p with exact EFT recombination.
-    let c = (2.0 * f) * (w * p);
-    let (h, h_lo) = two_prod_fma(0.5 * t, t);
-    let (s, e) = two_sum(t, -h);
-    s + ((e - h_lo) + (f * h + c))
+#[must_use]
+pub fn ln_certified(x: f64) -> f64 {
+    ln_inline(x)
 }
 
-/// Cancellation-free `ln(1 + t)` for `t > -1`, avoiding catastrophic loss when `|t| << 1`.
+/// `ln(m)` for a mantissa `m` in `[1, 2)`. Same kernel and same bits as
+/// [`ln_certified`].
+#[inline]
+#[must_use]
+pub fn ln_reduced(m: f64) -> f64 {
+    ln_inline(m)
+}
+
+/// `ln(1 + t)` for `t > -1` without cancellation near `t = 0`.
+///
+/// `1 + t` is held as an exact two-term sum on the kernel of [`ln_certified`]. The
+/// largest error found is `0.501 ULP`.
 #[inline]
 #[must_use]
 pub fn ln1p_certified(t: f64) -> f64 {
@@ -614,19 +375,11 @@ pub fn ln1p_certified(t: f64) -> f64 {
     if t == -1.0 {
         return f64::NEG_INFINITY;
     }
-    if t == 0.0 {
+    if t == 0.0 || t == f64::INFINITY {
         return t;
     }
-    if abs_f64(t) <= 0.25 {
-        return ln1p_small(t);
-    }
-    let u = 1.0 + t;
-    if u.is_infinite() {
-        return f64::INFINITY;
-    }
-    // Sterbenz/Kahan correction: err is the exact rounding error of (1 + t).
-    let (s, err) = two_sum(1.0, t);
-    ln_certified(s) + err / s
+    let (hi, lo) = ln1p_dd(t, 0.0);
+    hi + lo
 }
 
 // ============================================================================
@@ -645,8 +398,8 @@ pub const EXPM1_POLY_REL_BOUND: f64 = 1.2e-20;
 /// [`atan_certified`] on `|t| <= 1/64` (Sollya 8.0 supnorm: `1.9515e-22`).
 pub const ATAN_POLY_REL_BOUND: f64 = 2.0e-22;
 
-/// Certified full-domain ULP upper bound for [`exp_certified`], [`expm1_certified`],
-/// [`atan_certified`], and [`half_minus_atan_over_pi`].
+/// Upper limit, in ULP, that the certification scripts and tests enforce for the kernels
+/// of this module and the special functions built on them. It is not a proved bound.
 pub const ELEM_CERTIFIED_MAX_ULP: f64 = 0.52;
 
 /// `32 / ln(2)` for Cody--Waite range reduction `k = round(x * 32 / ln(2))`.
@@ -779,305 +532,108 @@ const ATAN_TABLE_HI_LO: [(u64, u64); 33] = [
     (0x3fe9_21fb_5444_2d18, 0x3c81_a626_3314_5c07),
 ];
 
-/// Sollya/Remez-certified exponential `exp(x)` with `< 0.501 ULP` accuracy
-/// across the full IEEE-754 binary64 domain (including subnormals), zero `std`
-/// `libm` dependency.
-#[inline]
-#[must_use]
-pub fn exp_certified(x: f64) -> f64 {
-    if x.is_nan() {
-        return x;
-    }
-    if x > EXP_OVF_THRESHOLD {
-        return f64::INFINITY;
-    }
-    if x < EXP_UDF_THRESHOLD {
-        return 0.0;
-    }
-    if x == 0.0 {
-        return 1.0;
-    }
+/// [`EXP2_TABLE_HI_LO`] in the layouts that the lanes read.
+static EXP2: Table32 = Table32::new(&EXP2_TABLE_HI_LO);
 
-    let k = round_to_i64(x * INV_LN2_32);
-    let kf = k as f64;
-    let r_hi = fma_f64(-kf, LN2_32_HI, x);
-    let (p_lo, p_lo_err) = two_prod_fma(kf, LN2_32_LO);
+/// `exp(x) = (hi + lo) * 2^m` for `|x| <= 750`. Returns `(hi, lo, t)` with `m` in bits 5
+/// and up of `t`.
+///
+/// Writes `x = (32 m + j) ln(2)/32 + r + dr` with integers `m` and `0 <= j < 32`, so that
+/// `exp(x) = 2^m 2^(j/32) exp(r + dr)`.
+#[inline(always)]
+fn exp_unscaled<L: Lanes>(x: L) -> (L, L, L) {
+    let shift = L::splat(6_755_399_441_055_744.0); // 1.5 * 2^52
+    let t = x * L::splat(INV_LN2_32) + shift;
+    let kf = t - shift;
+    let r_hi = (-kf).fma(L::splat(LN2_32_HI), x);
+    let (p_lo, p_lo_err) = kf.two_prod(L::splat(LN2_32_LO));
     let (r, dr1) = two_sum(r_hi, -p_lo);
-    let dr = dr1 - fma_f64(kf, LN2_32_LO2, p_lo_err);
+    let dr = dr1 - kf.fma(L::splat(LN2_32_LO2), p_lo_err);
 
-    let j = (k & 31) as usize;
-    let m = (k >> 5) as i32;
-    let (th_bits, tl_bits) = EXP2_TABLE_HI_LO[j];
-    let th = f64::from_bits(th_bits);
-    let tl = f64::from_bits(tl_bits);
+    let q = L::splat_bits(EXP_POLY6[4])
+        .fma(r, L::splat_bits(EXP_POLY6[3]))
+        .fma(r, L::splat_bits(EXP_POLY6[2]))
+        .fma(r, L::splat_bits(EXP_POLY6[1]))
+        .fma(r, L::splat_bits(EXP_POLY6[0]));
+    let poly_hi = (r * r).fma(q, dr);
 
-    let c2 = f64::from_bits(EXP_POLY6[0]);
-    let c3 = f64::from_bits(EXP_POLY6[1]);
-    let c4 = f64::from_bits(EXP_POLY6[2]);
-    let c5 = f64::from_bits(EXP_POLY6[3]);
-    let c6 = f64::from_bits(EXP_POLY6[4]);
-
-    let mut q = fma_f64(c6, r, c5);
-    q = fma_f64(q, r, c4);
-    q = fma_f64(q, r, c3);
-    q = fma_f64(q, r, c2);
-    let poly_hi = fma_f64(r * r, q, dr);
-
-    let (pr_hi, pr_lo) = two_prod_fma(th, r);
+    let (th, tl) = L::lookup32(t, &EXP2);
+    let (pr_hi, pr_lo) = th.two_prod(r);
     let (s_hi, s_lo) = fast_two_sum(th, pr_hi);
-    let delta = (s_lo + pr_lo) + (tl + fma_f64(th, poly_hi, tl * r));
-    scale_pow2_exact_or_ro(s_hi, delta, m)
+    let delta = (s_lo + pr_lo) + (tl + th.fma(poly_hi, tl * r));
+    (s_hi, delta, t)
 }
 
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-const EXP2_TABLE_HI: [u64; 32] = {
-    let mut t = [0u64; 32];
-    let mut i = 0;
-    while i < 32 {
-        t[i] = EXP2_TABLE_HI_LO[i].0;
-        i += 1;
-    }
-    t
-};
+pub(crate) struct Exp;
 
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-const EXP2_TABLE_LO: [u64; 32] = {
-    let mut t = [0u64; 32];
-    let mut i = 0;
-    while i < 32 {
-        t[i] = EXP2_TABLE_HI_LO[i].1;
-        i += 1;
+impl Kernel<1> for Exp {
+    #[inline(always)]
+    fn covers<L: Lanes>(x: L) -> bool {
+        // Between 706 and 709, [`exp_certified`] returns the same bits.
+        x.zero_where_below(x, EXP_UDF_THRESHOLD)
+            .abs_within(706.0)
+            .all_negative()
     }
-    t
-};
+    #[inline(always)]
+    fn eval<L: Lanes>(x: L) -> [L; 1] {
+        let (hi, lo, t) = exp_unscaled(x.zero_where_below(x, EXP_UDF_THRESHOLD));
+        let y = (hi + lo).scale_by_bits5(t);
+        [y.zero_where_below(x, EXP_UDF_THRESHOLD)]
+    }
+    #[inline(always)]
+    fn scalar(x: f64) -> [f64; 1] {
+        [exp_certified(x)]
+    }
+}
 
-/// Batched Sollya/Remez-certified `exp(x)` over slices (`out[i] = exp_certified(xs[i])`).
+/// Body of [`exp_certified`], inlined into the kernels that call it.
+#[inline(always)]
+pub(crate) fn exp_inline(x: f64) -> f64 {
+    let normal = (-706.0..=709.0).contains(&x);
+    if !normal {
+        if x.is_nan() {
+            return x;
+        }
+        if x > EXP_OVF_THRESHOLD {
+            return f64::INFINITY;
+        }
+        if x < EXP_UDF_THRESHOLD {
+            return 0.0;
+        }
+    }
+    let (hi, lo, t) = exp_unscaled(x);
+    if normal {
+        (hi + lo).scale_by_bits5(t)
+    } else {
+        let m = round_to_i64(x * INV_LN2_32) >> 5;
+        scale_pow2_exact_or_ro(hi, lo, m as i32)
+    }
+}
+
+fma_dispatch! {
+    /// Exponential `exp(x)` over the full binary64 domain, subnormal results included,
+    /// with no `libm` dependency. The largest error found is `0.502 ULP`.
+    pub fn exp_certified(x: f64) -> f64 => exp_inline;
+}
+
+/// `out[i] = exp_certified(xs[i])`, with the same bits.
 ///
-/// Uses runtime-dispatched AVX-512F 8-wide evaluation (pure `avx512f` intrinsics,
-/// exact Cody--Waite triple-double reduction and Sollya degree-6 polynomial) for
-/// normal-range vectors `x in [-706, 709]`, falling back to scalar [`exp_certified`]
-/// for subnormals, overflow, NaN, or tail elements. Preserves `< 0.501 ULP` accuracy.
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A vector with a NaN, an
+/// element above `706`, or a nonzero result below `exp(-706)` is evaluated element by
+/// element.
+///
+/// # Panics
+/// If the slices differ in length.
 #[inline]
 pub fn exp_certified_slice(xs: &[f64], out: &mut [f64]) {
-    assert_eq!(
-        xs.len(),
-        out.len(),
-        "exp_certified_slice: slice lengths differ"
-    );
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    {
-        if std::is_x86_feature_detected!("avx512f") && xs.len() >= 8 {
-            // Safety: runtime check confirmed AVX-512F.
-            unsafe { exp_certified_slice_avx512(xs, out) };
-            return;
-        }
-        if std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-            && xs.len() >= 4
-        {
-            // Safety: runtime check confirmed AVX2 + FMA.
-            unsafe { exp_certified_slice_avx2(xs, out) };
-            return;
-        }
-    }
-    for (dst, &x) in out.iter_mut().zip(xs.iter()) {
-        *dst = exp_certified(x);
-    }
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2", enable = "fma")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn exp_certified_slice_avx2(xs: &[f64], out: &mut [f64]) {
-    use core::arch::x86_64::*;
-
-    let v_lo_bound = _mm256_set1_pd(-706.0);
-    let v_hi_bound = _mm256_set1_pd(709.0);
-    let v_inv_ln2_32 = _mm256_set1_pd(INV_LN2_32);
-    let v_ln2_hi = _mm256_set1_pd(LN2_32_HI);
-    let v_ln2_lo = _mm256_set1_pd(LN2_32_LO);
-    let v_ln2_lo2 = _mm256_set1_pd(LN2_32_LO2);
-    let v_c2 = _mm256_set1_pd(f64::from_bits(EXP_POLY6[0]));
-    let v_c3 = _mm256_set1_pd(f64::from_bits(EXP_POLY6[1]));
-    let v_c4 = _mm256_set1_pd(f64::from_bits(EXP_POLY6[2]));
-    let v_c5 = _mm256_set1_pd(f64::from_bits(EXP_POLY6[3]));
-    let v_c6 = _mm256_set1_pd(f64::from_bits(EXP_POLY6[4]));
-    let v_31_32 = _mm_set1_epi32(31);
-    let v_bias = _mm256_set1_epi64x(1023);
-    let v_zero = _mm256_setzero_pd();
-
-    let hi_ptr = EXP2_TABLE_HI.as_ptr() as *const f64;
-    let lo_ptr = EXP2_TABLE_LO.as_ptr() as *const f64;
-
-    let n = xs.len();
-    let xp = xs.as_ptr();
-    let op = out.as_mut_ptr();
-    let mut i = 0usize;
-
-    while i + 4 <= n {
-        let vx = _mm256_loadu_pd(xp.add(i));
-        let ge_lo = _mm256_cmp_pd::<_CMP_GE_OQ>(vx, v_lo_bound);
-        let le_hi = _mm256_cmp_pd::<_CMP_LE_OQ>(vx, v_hi_bound);
-        if _mm256_movemask_pd(_mm256_and_pd(ge_lo, le_hi)) != 0xf {
-            for k in 0..4 {
-                *op.add(i + k) = exp_certified(*xp.add(i + k));
-            }
-            i += 4;
-            continue;
-        }
-
-        // Round-to-nearest-even integer k (|k| <= 32732 fits in i32).
-        let vk32 = _mm256_cvtpd_epi32(_mm256_mul_pd(vx, v_inv_ln2_32));
-        let vkf = _mm256_cvtepi32_pd(vk32);
-
-        // Cody-Waite triple-double reduction: r + dr = x - k * (ln2/32).
-        let r_hi = _mm256_fnmadd_pd(vkf, v_ln2_hi, vx);
-        let p_lo = _mm256_mul_pd(vkf, v_ln2_lo);
-        let p_lo_err = _mm256_fmsub_pd(vkf, v_ln2_lo, p_lo);
-        let r = _mm256_sub_pd(r_hi, p_lo);
-        let bb = _mm256_sub_pd(r, r_hi);
-        let dr1 = _mm256_add_pd(
-            _mm256_sub_pd(r_hi, _mm256_sub_pd(r, bb)),
-            _mm256_sub_pd(_mm256_sub_pd(v_zero, p_lo), bb),
-        );
-        let dr = _mm256_sub_pd(dr1, _mm256_fmadd_pd(vkf, v_ln2_lo2, p_lo_err));
-
-        // Gather 2^{j/32} = th + tl from L1-resident 32-entry table.
-        let vj32 = _mm_and_si128(vk32, v_31_32);
-        let vm32 = _mm_srai_epi32::<5>(vk32);
-        let vth = _mm256_i32gather_pd::<8>(hi_ptr, vj32);
-        let vtl = _mm256_i32gather_pd::<8>(lo_ptr, vj32);
-
-        // Degree-6 Sollya Horner polynomial.
-        let mut q = _mm256_fmadd_pd(v_c6, r, v_c5);
-        q = _mm256_fmadd_pd(q, r, v_c4);
-        q = _mm256_fmadd_pd(q, r, v_c3);
-        q = _mm256_fmadd_pd(q, r, v_c2);
-        let poly_hi = _mm256_fmadd_pd(_mm256_mul_pd(r, r), q, dr);
-
-        // TwoProd(th, r) + FastTwoSum(th, pr_hi)
-        let pr_hi = _mm256_mul_pd(vth, r);
-        let pr_lo = _mm256_fmsub_pd(vth, r, pr_hi);
-        let s_hi = _mm256_add_pd(vth, pr_hi);
-        let s_lo = _mm256_sub_pd(pr_hi, _mm256_sub_pd(s_hi, vth));
-        let delta = _mm256_add_pd(
-            _mm256_add_pd(s_lo, pr_lo),
-            _mm256_add_pd(vtl, _mm256_fmadd_pd(vth, poly_hi, _mm256_mul_pd(vtl, r))),
-        );
-        let mant = _mm256_add_pd(s_hi, delta);
-
-        // Exact power-of-two normal scaling: 2^m via (m + 1023) << 52.
-        let vm64 = _mm256_cvtepi32_epi64(vm32);
-        let vscale = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(vm64, v_bias)));
-        _mm256_storeu_pd(op.add(i), _mm256_mul_pd(mant, vscale));
-        i += 4;
-    }
-
-    while i < n {
-        *op.add(i) = exp_certified(*xp.add(i));
-        i += 1;
-    }
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[target_feature(enable = "avx512f")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn exp_certified_slice_avx512(xs: &[f64], out: &mut [f64]) {
-    use core::arch::x86_64::*;
-
-    let v_lo_bound = _mm512_set1_pd(-706.0);
-    let v_hi_bound = _mm512_set1_pd(709.0);
-    let v_inv_ln2_32 = _mm512_set1_pd(INV_LN2_32);
-    let v_ln2_hi = _mm512_set1_pd(LN2_32_HI);
-    let v_ln2_lo = _mm512_set1_pd(LN2_32_LO);
-    let v_ln2_lo2 = _mm512_set1_pd(LN2_32_LO2);
-    let v_c2 = _mm512_set1_pd(f64::from_bits(EXP_POLY6[0]));
-    let v_c3 = _mm512_set1_pd(f64::from_bits(EXP_POLY6[1]));
-    let v_c4 = _mm512_set1_pd(f64::from_bits(EXP_POLY6[2]));
-    let v_c5 = _mm512_set1_pd(f64::from_bits(EXP_POLY6[3]));
-    let v_c6 = _mm512_set1_pd(f64::from_bits(EXP_POLY6[4]));
-    let v_31_32 = _mm256_set1_epi32(31);
-    let v_bias = _mm512_set1_epi64(1023);
-
-    let hi_ptr = EXP2_TABLE_HI.as_ptr() as *const f64;
-    let lo_ptr = EXP2_TABLE_LO.as_ptr() as *const f64;
-
-    let n = xs.len();
-    let xp = xs.as_ptr();
-    let op = out.as_mut_ptr();
-    let mut i = 0usize;
-
-    while i + 8 <= n {
-        let vx = _mm512_loadu_pd(xp.add(i));
-        let ge_lo = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(vx, v_lo_bound);
-        let le_hi = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(vx, v_hi_bound);
-        if (ge_lo & le_hi) != 0xff {
-            for k in 0..8 {
-                *op.add(i + k) = exp_certified(*xp.add(i + k));
-            }
-            i += 8;
-            continue;
-        }
-
-        // Pure AVX-512F round-to-nearest integer k (|k| <= 32732 fits in i32).
-        let vk32 = _mm512_cvtpd_epi32(_mm512_mul_pd(vx, v_inv_ln2_32));
-        let vkf = _mm512_cvtepi32_pd(vk32);
-
-        // Cody-Waite triple-double reduction: r + dr = x - k * (ln2/32).
-        let r_hi = _mm512_fnmadd_pd(vkf, v_ln2_hi, vx);
-        let p_lo = _mm512_mul_pd(vkf, v_ln2_lo);
-        let p_lo_err = _mm512_fmsub_pd(vkf, v_ln2_lo, p_lo);
-        // TwoSum(r_hi, -p_lo)
-        let r = _mm512_sub_pd(r_hi, p_lo);
-        let bb = _mm512_sub_pd(r, r_hi);
-        let dr1 = _mm512_add_pd(
-            _mm512_sub_pd(r_hi, _mm512_sub_pd(r, bb)),
-            _mm512_sub_pd(_mm512_sub_pd(_mm512_setzero_pd(), p_lo), bb),
-        );
-        let dr = _mm512_sub_pd(dr1, _mm512_fmadd_pd(vkf, v_ln2_lo2, p_lo_err));
-
-        // Gather 2^{j/32} = th + tl from L1-resident 32-entry table.
-        let vj32 = _mm256_and_si256(vk32, v_31_32);
-        let vm32 = _mm256_srai_epi32::<5>(vk32);
-        let vth = _mm512_i32gather_pd::<8>(vj32, hi_ptr);
-        let vtl = _mm512_i32gather_pd::<8>(vj32, lo_ptr);
-
-        // Degree-6 Sollya Horner polynomial.
-        let mut q = _mm512_fmadd_pd(v_c6, r, v_c5);
-        q = _mm512_fmadd_pd(q, r, v_c4);
-        q = _mm512_fmadd_pd(q, r, v_c3);
-        q = _mm512_fmadd_pd(q, r, v_c2);
-        let poly_hi = _mm512_fmadd_pd(_mm512_mul_pd(r, r), q, dr);
-
-        // TwoProd(th, r) + FastTwoSum(th, pr_hi)
-        let pr_hi = _mm512_mul_pd(vth, r);
-        let pr_lo = _mm512_fmsub_pd(vth, r, pr_hi);
-        let s_hi = _mm512_add_pd(vth, pr_hi);
-        let s_lo = _mm512_sub_pd(pr_hi, _mm512_sub_pd(s_hi, vth));
-        let delta = _mm512_add_pd(
-            _mm512_add_pd(s_lo, pr_lo),
-            _mm512_add_pd(vtl, _mm512_fmadd_pd(vth, poly_hi, _mm512_mul_pd(vtl, r))),
-        );
-        let mant = _mm512_add_pd(s_hi, delta);
-
-        // Exact power-of-two normal scaling: 2^m via (m + 1023) << 52.
-        let vm64 = _mm512_cvtepi32_epi64(vm32);
-        let vscale = _mm512_castsi512_pd(_mm512_slli_epi64::<52>(_mm512_add_epi64(vm64, v_bias)));
-        _mm512_storeu_pd(op.add(i), _mm512_mul_pd(mant, vscale));
-        i += 8;
-    }
-
-    while i < n {
-        *op.add(i) = exp_certified(*xp.add(i));
-        i += 1;
-    }
+    map_slice::<Exp, 1>(xs, [out]);
 }
 
 /// Internal ~100-bit double-double exponential returning `(hi, lo, m)` such that
 /// `exp(x) ~ (hi + lo) * 2^m` with `hi in [1, 2)` and `|lo| <= 0.5 ulp(hi)`.
 ///
 /// Requires finite `x` with `|x| <= 750.0` (caller handles overflow/underflow).
-#[inline]
+#[inline(always)]
 pub(crate) fn exp_dd_unscaled(x: f64) -> (f64, f64, i32) {
     let k = round_to_i64(x * INV_LN2_32);
     let kf = k as f64;
@@ -1086,11 +642,8 @@ pub(crate) fn exp_dd_unscaled(x: f64) -> (f64, f64, i32) {
     let (r, dr1) = two_sum(r_hi, -p_lo);
     let dr = dr1 - (p_lo_err + kf * LN2_32_LO2);
 
-    let j = (k & 31) as usize;
     let m = (k >> 5) as i32;
-    let (th_bits, tl_bits) = EXP2_TABLE_HI_LO[j];
-    let th = f64::from_bits(th_bits);
-    let tl = f64::from_bits(tl_bits);
+    let [th, tl] = EXP2.pairs[(k & 31) as usize];
 
     let c2 = f64::from_bits(EXP_POLY6[0]);
     let c3 = f64::from_bits(EXP_POLY6[1]);
@@ -1112,18 +665,70 @@ pub(crate) fn exp_dd_unscaled(x: f64) -> (f64, f64, i32) {
 }
 
 /// Internal ~100-bit double-double `exp(x)` for moderate `x in [-680, 680]`.
-#[inline]
+#[inline(always)]
 pub(crate) fn exp_dd(x: f64) -> (f64, f64) {
     let (hi, lo, m) = exp_dd_unscaled(x);
     let scale = pow2_normal(m);
     (hi * scale, lo * scale)
 }
 
-/// Cancellation-free Sollya/Remez-certified `exp(x) - 1` with `< 0.511 ULP`
-/// accuracy across the full IEEE-754 binary64 domain, zero `std` `libm` dependency.
-#[inline]
-#[must_use]
-pub fn expm1_certified(x: f64) -> f64 {
+/// Unevaluated product `exp(x) = (T + T_lo) * (1 + p + p_lo)` for `|x| <= 708`, where
+/// `T = 2^(k / 32)` and `p` is `expm1` of the reduced argument.
+///
+/// Returns `((T, T_lo), (p, p_lo))`. `p` carries the square term of the series
+/// exactly, which [`exp_dd`] does not.
+#[inline(always)]
+fn exp_split(x: f64) -> ((f64, f64), (f64, f64)) {
+    let k = round_to_i64(x * INV_LN2_32);
+    let kf = k as f64;
+    let r_hi = x - kf * LN2_32_HI;
+    let (q_lo, q_lo_err) = two_prod_fma(kf, LN2_32_LO);
+    let (r, dr1) = two_sum(r_hi, -q_lo);
+    let dr = dr1 - (q_lo_err + kf * LN2_32_LO2);
+
+    let c3 = f64::from_bits(EXPM1_POLY7[0]);
+    let c4 = f64::from_bits(EXPM1_POLY7[1]);
+    let c5 = f64::from_bits(EXPM1_POLY7[2]);
+    let c6 = f64::from_bits(EXPM1_POLY7[3]);
+    let c7 = f64::from_bits(EXPM1_POLY7[4]);
+
+    let mut q = fma_f64(c7, r, c6);
+    q = fma_f64(q, r, c5);
+    q = fma_f64(q, r, c4);
+    q = fma_f64(q, r, c3);
+    let (h, h_lo) = two_prod_fma(0.5 * r, r);
+    let (p, p_err) = fast_two_sum(r, h);
+    let p_lo = p_err + ((h_lo + (r * r) * (r * q)) + (dr + dr * r));
+
+    let scale = pow2_normal((k >> 5) as i32);
+    let [th, tl] = EXP2.pairs[(k & 31) as usize];
+    ((th * scale, tl * scale), (p, p_lo))
+}
+
+/// `exp(x)` as an unevaluated sum for `|x| <= 708`.
+#[inline(always)]
+pub(crate) fn exp_fine_dd(x: f64) -> (f64, f64) {
+    let ((t, t_lo), (p, p_lo)) = exp_split(x);
+    let (m, m_err) = two_prod_fma(t, p);
+    let m_lo = m_err + (t * p_lo + t_lo * p);
+    let (s, s_lo) = fast_two_sum(t, m);
+    fast_two_sum(s, s_lo + (m_lo + t_lo))
+}
+
+/// `exp(x) - 1` as an unevaluated sum for `|x| <= 708`.
+#[inline(always)]
+pub(crate) fn expm1_dd(x: f64) -> (f64, f64) {
+    let ((t, t_lo), (p, p_lo)) = exp_split(x);
+    let (m, m_err) = two_prod_fma(t, p);
+    let m_lo = m_err + (t * p_lo + t_lo * p);
+    let (u, u_lo) = two_sum(t, -1.0);
+    let (v, v_lo) = two_sum(u, m);
+    fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
+}
+
+/// Body of [`expm1_certified`].
+#[inline(always)]
+pub(crate) fn expm1_inline(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 {
         return x;
     }
@@ -1133,68 +738,24 @@ pub fn expm1_certified(x: f64) -> f64 {
     if x < -39.0 {
         return -1.0;
     }
-    let ax = abs_f64(x);
-    if ax < 5.551_115_123_125_783e-17 {
+    // 2^-54
+    if abs_f64(x) < 5.551_115_123_125_783e-17 {
         return x;
     }
-
-    if ax <= 0.010_830_424_696_249_145 {
-        let c3 = f64::from_bits(EXPM1_POLY7[0]);
-        let c4 = f64::from_bits(EXPM1_POLY7[1]);
-        let c5 = f64::from_bits(EXPM1_POLY7[2]);
-        let c6 = f64::from_bits(EXPM1_POLY7[3]);
-        let c7 = f64::from_bits(EXPM1_POLY7[4]);
-
-        let (h, h_lo) = two_prod_fma(0.5 * x, x);
-        let mut q = fma_f64(c7, x, c6);
-        q = fma_f64(q, x, c5);
-        q = fma_f64(q, x, c4);
-        q = fma_f64(q, x, c3);
-        let tail = h_lo + (x * x) * (x * q);
-        let (s, e) = two_sum(x, h);
-        return s + (e + tail);
-    }
-
     if x >= 45.0 {
-        return exp_certified(x);
+        return exp_inline(x);
     }
-
-    let k = round_to_i64(x * INV_LN2_32);
-    let kf = k as f64;
-    let r_hi = x - kf * LN2_32_HI;
-    let (p_lo, p_lo_err) = two_prod_fma(kf, LN2_32_LO);
-    let (r, dr1) = two_sum(r_hi, -p_lo);
-    let dr = dr1 - (p_lo_err + kf * LN2_32_LO2);
-
-    let j = (k & 31) as usize;
-    let m = (k >> 5) as i32;
-    let scale = pow2_normal(m);
-    let (th_bits, tl_bits) = EXP2_TABLE_HI_LO[j];
-    let th = f64::from_bits(th_bits) * scale;
-    let tl = f64::from_bits(tl_bits) * scale;
-
-    let c2 = f64::from_bits(EXP_POLY6[0]);
-    let c3 = f64::from_bits(EXP_POLY6[1]);
-    let c4 = f64::from_bits(EXP_POLY6[2]);
-    let c5 = f64::from_bits(EXP_POLY6[3]);
-    let c6 = f64::from_bits(EXP_POLY6[4]);
-
-    let mut q = fma_f64(c6, r, c5);
-    q = fma_f64(q, r, c4);
-    q = fma_f64(q, r, c3);
-    q = fma_f64(q, r, c2);
-    let poly_hi = dr + (r * r) * q;
-
-    let (u_hi, u_lo) = two_sum(th, -1.0);
-    let (p_hi, p_lo2) = two_prod_fma(th, r);
-    let (v_hi, v_lo) = two_sum(u_hi, p_hi);
-    let (w_hi, w_lo) = two_sum(u_lo, v_lo);
-    let rem = (w_lo + (p_lo2 + tl)) + (th * poly_hi + tl * r);
-    let (s_hi, s_lo) = two_sum(v_hi, w_hi);
-    s_hi + (s_lo + rem)
+    let (hi, lo) = expm1_dd(x);
+    hi + lo
 }
 
-#[inline]
+fma_dispatch! {
+    /// Cancellation-free `exp(x) - 1` across the full binary64 domain, with no `libm`
+    /// dependency. The largest error found is `0.502 ULP`.
+    pub fn expm1_certified(x: f64) -> f64 => expm1_inline;
+}
+
+#[inline(always)]
 fn atan_unit_hi_lo(x: f64) -> (f64, f64) {
     let c3 = f64::from_bits(ATAN_POLY9[0]);
     let c5 = f64::from_bits(ATAN_POLY9[1]);
@@ -1232,7 +793,7 @@ fn atan_unit_hi_lo(x: f64) -> (f64, f64) {
     fast_two_sum(s, lo)
 }
 
-#[inline]
+#[inline(always)]
 fn atan_inv_hi_lo(x: f64) -> (f64, f64) {
     if x > 1.0e200 {
         return (1.0 / x, 0.0);
@@ -1245,19 +806,16 @@ fn atan_inv_hi_lo(x: f64) -> (f64, f64) {
     two_sum(a_hi, a_lo + corr)
 }
 
-#[inline]
+#[inline(always)]
 fn mul_hi_lo(a_hi: f64, a_lo: f64, b_hi: f64, b_lo: f64) -> (f64, f64) {
     let (p_hi, p_lo) = two_prod_fma(a_hi, b_hi);
     let lo = p_lo + (a_hi * b_lo + a_lo * b_hi);
     two_sum(p_hi, lo)
 }
 
-/// Sollya/Remez-certified arctangent `atan(x)` with `< 0.500 ULP` measured
-/// maximum error across the full IEEE-754 binary64 domain, zero `std` `libm`
-/// dependency.
-#[inline]
-#[must_use]
-pub fn atan_certified(x: f64) -> f64 {
+/// Body of [`atan_certified`].
+#[inline(always)]
+fn atan_inline(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 {
         return x;
     }
@@ -1281,15 +839,15 @@ pub fn atan_certified(x: f64) -> f64 {
     copysign_f64(res, x)
 }
 
-/// Cancellation-free `no_std` Cauchy upper tail `0.5 - atan(t) / pi` with
-/// `< 0.500 ULP` measured maximum error across the full binary64 domain.
-///
-/// For `t > 1`, computes `atan(1 / t) / pi` in compensated ~100-bit arithmetic
-/// (with subnormal-safe `2^-512` scaling for `t > 1e150`), eliminating 13+ digits
-/// of catastrophic cancellation at extreme ACAT test statistics (`t ~ 1e15..f64::MAX`).
-#[inline]
-#[must_use]
-pub fn half_minus_atan_over_pi(t: f64) -> f64 {
+fma_dispatch! {
+    /// Arctangent `atan(x)` over the full binary64 domain, with no `libm` dependency.
+    /// The largest error found is `0.501 ULP`.
+    pub fn atan_certified(x: f64) -> f64 => atan_inline;
+}
+
+/// Body of [`half_minus_atan_over_pi`].
+#[inline(always)]
+fn half_minus_atan_over_pi_inline(t: f64) -> f64 {
     if t.is_nan() {
         return t;
     }
@@ -1333,6 +891,16 @@ pub fn half_minus_atan_over_pi(t: f64) -> f64 {
     s_hi + (s_lo - p_lo)
 }
 
+fma_dispatch! {
+    /// Cauchy upper tail `0.5 - atan(t) / pi` over the full binary64 domain.
+    ///
+    /// For `t > 1` it evaluates `atan(1 / t) / pi` in double-double (scaled by `2^-512`
+    /// for `t > 1e150`), so it keeps the 13 or more digits that the subtraction loses
+    /// at extreme ACAT test statistics (`t ~ 1e15..f64::MAX`). The largest error found
+    /// is `0.501 ULP`.
+    pub fn half_minus_atan_over_pi(t: f64) -> f64 => half_minus_atan_over_pi_inline;
+}
+
 /// Cancellation-free probability complement `1.0 - sum(probs)` using compensated [`Sum2`].
 ///
 /// Accumulates `1.0 - p_0 - p_1 - ...` in ~106-bit compensated arithmetic across
@@ -1371,6 +939,37 @@ pub fn one_minus_sum(probs: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lanes::check_limits;
+
+    #[test]
+    fn exp_lanes_cover_their_interval() {
+        let limits = [706.0, 709.0, EXP_UDF_THRESHOLD, EXP_OVF_THRESHOLD];
+        check_limits::<Exp, 1>(&limits, |x| x < EXP_UDF_THRESHOLD || x.abs() <= 706.0);
+    }
+
+    /// The conditions under which [`ln_dd`] and [`ln_tail`] lose nothing before the series.
+    #[test]
+    fn ln_table_reduces_the_argument_exactly() {
+        let on_grid = |v: f64, bits: i32| (v * pow2_normal(bits)).fract() == 0.0;
+        assert!(on_grid(LN2_42_HI, 42));
+        for (i, &(inv, l_hi, l_lo)) in (0u64..).zip(&LN_TABLE) {
+            let (l_hi, l_lo) = (f64::from_bits(l_hi), f64::from_bits(l_lo));
+            assert!(on_grid(inv, 8) && on_grid(l_hi, 42), "row {i}");
+            assert!((l_hi + l_lo + inv.ln()).abs() <= 1e-16, "row {i}");
+
+            let first = 0x3fe6_0000_0000_0000 + (i << 45);
+            for bits in [first, first + 0x1555_5555_5555, first + 0x1fff_ffff_ffff] {
+                // z * inv - 1 = exact * 2^-unit
+                let unit = 1083 - (bits >> 52) as i32;
+                let significand = (bits & 0x000f_ffff_ffff_ffff | 0x0010_0000_0000_0000) as i64;
+                let exact = significand * (inv * 256.0) as i64 - (1 << unit);
+                let r = ln_argument(f64::from_bits(bits), inv);
+                assert_eq!((r * pow2_normal(unit)) as i64, exact, "row {i}");
+                assert!(r.abs() <= 0.007_812_5, "row {i}");
+                assert!(l_hi.abs() > r.abs() || (inv, l_hi) == (1.0, 0.0), "row {i}");
+            }
+        }
+    }
 
     #[test]
     fn ln_certified_matches_std_ln_within_two_ulps() {
@@ -1578,42 +1177,7 @@ mod tests {
         for i in 0..257 {
             xs.push(-705.5 + (i as f64) * (1414.0 / 257.0));
         }
-        let mut ref_out = alloc::vec![0.0_f64; xs.len()];
-        for (dst, &x) in ref_out.iter_mut().zip(xs.iter()) {
-            *dst = exp_certified(x);
-        }
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            let mut out = alloc::vec![0.0_f64; xs.len()];
-            unsafe { exp_certified_slice_avx2(&xs, &mut out) };
-            for (i, (&got, &want)) in out.iter().zip(ref_out.iter()).enumerate() {
-                if want.is_nan() {
-                    assert!(got.is_nan(), "avx2 NaN mismatch at {i}");
-                } else {
-                    assert_eq!(
-                        got.to_bits(),
-                        want.to_bits(),
-                        "exp avx2 vs scalar mismatch at {i} x={}",
-                        xs[i]
-                    );
-                }
-            }
-        }
-        if std::is_x86_feature_detected!("avx512f") {
-            let mut out = alloc::vec![0.0_f64; xs.len()];
-            unsafe { exp_certified_slice_avx512(&xs, &mut out) };
-            for (i, (&got, &want)) in out.iter().zip(ref_out.iter()).enumerate() {
-                if want.is_nan() {
-                    assert!(got.is_nan(), "avx512 NaN mismatch at {i}");
-                } else {
-                    assert_eq!(
-                        got.to_bits(),
-                        want.to_bits(),
-                        "exp avx512 vs scalar mismatch at {i} x={}",
-                        xs[i]
-                    );
-                }
-            }
-        }
+        crate::lanes::assert_isas_match_scalar::<Exp, 1>(&xs);
     }
 
     #[test]

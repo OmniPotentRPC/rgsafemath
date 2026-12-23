@@ -4,6 +4,80 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-23
+
+Most elementary and special functions return other bits than in v0.10.1, because their largest errors are smaller.
+`exp`, `erfcx`, `atan`, `half_minus_atan_over_pi`, the first output of `sinhc_pair`, the reductions, and the exact products keep their bits.
+A function still returns the same bits on every architecture.
+The speeds below compare medians of both versions on a Ryzen 9 9950X, a Xeon Gold 6248R, and an EPYC 7713.
+`benchmarks/results/v0.10.1_to_v0.11.0` has all of them.
+
+### Added
+- **Derivative of `erfcx` (`special`):**
+  - `erfcx_deriv` and `erfcx_deriv_slice` take `x` and `erfcx(x)`. C has `rgsafemath_erfcx_deriv_slice`; C++, Python, and Fortran have `erfcx_deriv_slice`. The Enzyme, JAX, and PyTorch rules call it.
+  - From `x = 10` on it is an asymptotic series that does not cancel, with a largest error of `0.510 ULP`. Below, the relative error grows to about `2e-14`.
+- **Exact products into a given slice (`centered_crt`):**
+  - `exact_gemm_dispatch_into` and `exact_gemm_dispatch_colmajor_into`. The C ABI calls them and no longer copies the result.
+- **Search for the largest errors (`scripts/certify/sweep_hard_cases.c`):**
+  - It draws 10^8 inputs from each of 134 intervals. `hard_cases.json` keeps the worst 218 inputs of 22 functions. `verify_ulp.py`, `audit_v020_binary_ulp.py`, and `tests/certified_hard_cases.rs` evaluate them again and fail above the documented maxima.
+- **Reference for the exact products (`scripts/certify/exact_product_oracle.py`):**
+  - It compares every engine, the residuals, and the slices of the compiled library with integer arithmetic of its own, on random operands of many kinds. All arrays end or start at a page without access. CI runs it for 90 seconds.
+- **Derivation of the kernel constants (`scripts/certify/kernel_tables_derive.py`):**
+  - It computes the logarithm table and the polynomials of `erf`, `phi1`, `phi2`, `sinpi`, `cospi`, and `sinhc_pair`. `--write` puts them into the sources, and `--check` compares them.
+- **Bit-exactness tests (`tests/kernel_bits.rs`):**
+  - One digest for each of 65 functions, with and without `std`. CI compares them on aarch64 Linux and macOS, on x86-64 Windows, and on emulated x86-64 CPUs without FMA and with AVX2. The tests of the exact products run there too.
+- **Comparison of two builds (`benchmarks/bench_compare.c`):**
+  - It loads two C libraries, times them in interleaved rounds, and counts the outputs that differ. It covers the functions, their slices, and 451 exact products.
+- **Calibration of the dispatcher (`examples/exact_gemm_arms.rs`, `scripts/fit_dispatch_prior.py`):**
+  - The example times the four engines on 252 products. The script fits the starting coefficients of the dispatcher to these times, and `--check` compares them with `dispatch.rs`.
+
+### Changed
+- **Logarithms (`elem`, `siam`, `special`):**
+  - `ln`, `ln1p`, `log1mexp`, `log_sinh_positive`, `log_add_exp`, and Lambert W share a table-driven logarithm in double-double.
+  - Largest errors found, in ULP: `ln` 1.41 to 0.501, `ln1p` 1.78 to 0.501, `log1mexp` 2.53 to 0.502, `log_add_exp` 2.21 to 0.501, `lambert_w0` 1.21 to 0.519, `lambert_wm1` 1.00 to 0.509. `log_sinh_positive` goes from 1.94 to 0.501 below `x = 0.5`.
+  - The constants `LN_DEGREE`, `LN_PANEL_WIDTH`, `LN_PANELS`, and `LN_POLY_ABS_BOUND` are gone.
+- **Error functions, exponential integrators, and trigonometric functions (`elem`, `special`):**
+  - The leading terms carry their rounding errors.
+  - Largest errors found, in ULP: `erf` 0.872 to 0.505, `erfc` 0.676 to 0.511, `expm1` 0.587 to 0.502, `phi1` 0.585 to 0.519, `phi2` 0.538 to 0.508, `sinpi` 0.702 to 0.511, `cospi` 0.700 to 0.511, and the second output of `sinhc_pair` 0.562 to 0.510.
+- **Speed of the functions (`eft`, `lanes`):**
+  - The scalar functions use the FMA instruction whenever the CPU has one, also in a build for baseline x86-64. They are 1.08 to 7.4 times as fast.
+  - The slices of `exp`, `erfcx`, `phi1`, `phi2`, `sinpi`, `cospi`, and `sincospi` share one body with the scalar functions and take four vectors at a time. They are 1.07 to 3.0 times as fast.
+- **Exact products (`exact`):**
+  - `gemm_exact_residual` and `exact_gemm` scan both operands once and give all products of an output a common unit. Up to 126 bits, an entry becomes a 64-bit integer and an output is one 128-bit sum. Wider products add up on a fixed grid of words, and the carries run once per output.
+  - Geometric means over 451 products, on one core of the three CPUs: `bounded_limbs` is 5.27, 4.57, and 4.76 times as fast, `sparse_panel` 2.92, 2.90, and 2.91 times, and `gemm_exact_residual` 3.20, 3.00, and 3.13 times. The few products that got slower take 2 to 11 us and reach at least 0.78 times the former speed.
+  - A short loop stays on the calling thread. A longer one starts there at once, and threads of the pool join it. v0.10.1 woke the pool for every product with more than one row.
+  - `ExactResidualEngine::Auto` compares the expected times of the two engines. `DeferredDense` leaves a product to the packed engine if that is expected to save 30 percent of the time.
+- **Automatic choice of `exact_gemm` (`centered_crt`, `dispatch`):**
+  - The dispatcher starts from a calibration. Its first choice takes 1.007 times as long as the fastest engine on average and 1.36 times at worst, against 1.71 and 382 times with the former coefficients.
+  - `context_features` returns the expected times of both engines in place of the numbers of products. No plan recommends a CRT engine any more.
+  - The plan of a product needs one scan of its operands, which also finds infinities and NaNs.
+- **SPD refinement (`eig_cert`):**
+  - `spd_solve_refine_colmajor` forms the residuals of all right-hand sides in one exact product and uses each of them twice. It is 0.95 to 1.33 times as fast, because the exact factorization takes most of the time.
+- **Weekly statistics:** the workflow commits them to `develop` and no longer keeps a branch.
+
+### Fixed
+- **Slow start of `exact_gemm` with the automatic choice (`centered_crt`, `dispatch`, `hwtopo`):**
+  - The dispatcher could pick one CRT engine, run the other, and credit the time to the one that ran. The picked engine kept its low starting cost and was picked again.
+  - The first product of a process loaded `libhwloc` and counted the whole machine, only for the size of the L2 cache. That took about 3.5 ms on the Ryzen 9 9950X and 80 to 300 ms on the EPYC 7713. A short probe now reads sysfs.
+  - The first products of a process are 21.2, 27.7, and 19.3 times as fast on the three CPUs (geometric means over 136 products), and none is slower. On the Ryzen 9 9950X a dense `32x32x32` product takes 18.5 us instead of 733 us.
+- **Fused multiply-add in builds for baseline x86-64 (`eft`):**
+  - These builds called `fma` of the C library. On Windows it does not always round correctly, and the one of musl returns `+0` for a negative product that underflows. Outside glibc they now use the instruction after a check of the CPU, or an exact software FMA.
+- **`erfcx` on CUDA for negative arguments (`rgsafemath_cuda_ops.cu`):**
+  - It used `exp` of the CUDA library, so 395,211 of 2,000,000 results in `(-26.7, 0)` differed from the CPU on an RTX 5070. Now none differ.
+- **Derivative of `erfcx` in the Enzyme, JAX, CUDA, and PyTorch rules:**
+  - The Enzyme, JAX, and CUDA rules subtracted two nearly equal terms up to `x = 1e4`, with a relative error of up to about `2e-8`. They now use the series from `x = 10` on. The Enzyme and JAX rules return `-inf` instead of NaN where `erfcx` overflows.
+  - The CPU and CUDA rules return the same bits. The macros `RGSAFEMATH_TWO_OVER_SQRT_PI_HI`, `RGSAFEMATH_TWO_OVER_SQRT_PI_LO`, and `RGSAFEMATH_INV_SQRT_PI` of `rgsafemath_enzyme.h` are gone.
+- **Enzyme rules of `phi1`, `log_sum_exp`, and `dot2`:**
+  - They wrote `a * b + c`, which a compiler may fuse or not, so the bits depended on the target. They now call `fma`.
+- **`rgsafemath_enzyme.h` in C with `-Wpedantic -Werror`:** the registration tables compile.
+- **Highway backend on AArch64 (`integrations/highway`):**
+  - The double-double helpers kept vectors in a struct, which SVE types do not allow, so GCC rejected the file. It now compiles with Highway 1.0.7 and 1.4.0. The test runs every vector target of the CPU.
+- **Accuracy figures:**
+  - The header and the documentation gave bounds that `ln`, `ln1p`, `log1mexp`, `erf`, `erfc`, and other functions exceeded. The reference page on the kernels now lists the largest error found for each function and describes the search.
+  - `verify_ulp.py` modelled the logarithms of v0.1.0. It now follows `elem.rs`, and `--lib` measures the compiled library.
+  - `aaa_sollya_derive.py` always ended with an error. It now writes the comparison in `aaa_erfcx_report.json`.
+- **Documentation:** seven pages under `docs/source` had drifted from their Org sources.
+
 ## [0.10.1] - 2026-12-20
 
 ### Fixed

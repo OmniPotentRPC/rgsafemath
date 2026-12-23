@@ -19,20 +19,20 @@ use rgsafemath_core::{
     blue_norm2, centered_crt_gemm_i64, chan_merge, comp_clenshaw, comp_horner, cospi_certified,
     cospi_certified_slice, csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2,
     dot2_dekker, erf_certified, erfc_certified, erfcx_certified, erfcx_certified_slice,
-    exact_dot_f64, exact_fma_ro, exact_gemm_dispatch, exact_sum_f64, exact_sum_sign, exp_certified,
-    exp_certified_slice, expm1_certified, f16_to_f64, fab_sum, fast_acc_sum, gemm_bf16_certified,
-    gemm_dot2, gemm_exact_residual, gemm_f16_certified, gemv_dot2, global_dispatcher_reset,
-    global_dispatcher_set_policy, global_dispatcher_stats, goal_cert_gp_posterior,
-    goal_cert_pcg_refine, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
-    half_minus_atan_over_pi, kahan_triangle_area, lambert_w0_certified, lambert_wm1_certified,
-    ldexp_f64, ln_certified, ln1p_certified, log_add_exp_certified, log_sinh_positive,
-    log_sum_exp_certified, log1mexp, mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm,
-    phi1_certified, phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot,
-    repro_sum, repro_sum_bf16, repro_sum_f16, robust_complex_div, ruiz_equilibrate_with_iters,
-    safe_givens, sincospi_certified, sincospi_certified_slice, sinhc_pair_certified,
-    sinpi_certified, sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad,
-    sum_bf16_certified, sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction,
-    welford_stats,
+    erfcx_deriv_slice, exact_dot_f64, exact_fma_ro, exact_gemm_dispatch, exact_sum_f64,
+    exact_sum_sign, exp_certified, exp_certified_slice, expm1_certified, f16_to_f64, fab_sum,
+    fast_acc_sum, gemm_bf16_certified, gemm_dot2, gemm_exact_residual, gemm_f16_certified,
+    gemv_dot2, global_dispatcher_reset, global_dispatcher_set_policy, global_dispatcher_stats,
+    goal_cert_gp_posterior, goal_cert_pcg_refine, gram_upper_f64_simd, gram_upper_ozaki_ii,
+    gram_upper_u64, half_minus_atan_over_pi, kahan_triangle_area, lambert_w0_certified,
+    lambert_wm1_certified, ldexp_f64, ln_certified, ln1p_certified, log_add_exp_certified,
+    log_sinh_positive, log_sum_exp_certified, log1mexp, mgs2_reorthogonalize, one_minus_sum,
+    ozaki2_dot, ozaki2_gemm, phi1_certified, phi1_certified_slice, phi2_certified,
+    phi2_certified_slice, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16, robust_complex_div,
+    ruiz_equilibrate_with_iters, safe_givens, sincospi_certified, sincospi_certified_slice,
+    sinhc_pair_certified, sinpi_certified, sinpi_certified_slice, solve_quadratic_real,
+    subspace_angles_rad, sum_bf16_certified, sum_f16_certified, sum_k, sum2, unit_roundoff,
+    verify_no_fp_contraction, welford_stats,
 };
 use rgsafemath_core::{
     ExactGevError, GevRefineReport, ogita_aishima_sygev_refine, spd_solve_refine,
@@ -1416,6 +1416,20 @@ fn py_erfcx_certified_slice<'py>(
 }
 
 #[pyfunction]
+fn py_erfcx_deriv_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+    ys: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let xs = slice_f64_1d(&xs, "xs")?;
+    let ys = slice_f64_1d(&ys, "ys")?;
+    require_len(xs.len(), ys.len(), "xs and ys must have identical lengths")?;
+    let mut out = vec![0.0_f64; xs.len()];
+    without_gil_ab_mut(py, xs, ys, &mut out, erfcx_deriv_slice);
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
 fn py_phi1_certified_slice<'py>(
     py: Python<'py>,
     xs: PyReadonlyArray1<'_, f64>,
@@ -2188,7 +2202,7 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
         Err(err) => return Err(err),
     };
     let cap = cap_any.downcast::<PyCapsule>()?;
-    if !cap.name()?.is_some_and(|name| name == c"dltensor") {
+    if cap.name()?.is_none_or(|name| name != c"dltensor") {
         return Err(PyValueError::new_err(
             "DLPack capsule name must be dltensor",
         ));
@@ -2549,6 +2563,7 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_dlpack_repro_dot, m)?)?;
     m.add_function(wrap_pyfunction!(py_exp_certified_slice, m)?)?;
     m.add_function(wrap_pyfunction!(py_erfcx_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_erfcx_deriv_slice, m)?)?;
     m.add_function(wrap_pyfunction!(py_phi1_certified_slice, m)?)?;
     m.add_function(wrap_pyfunction!(py_phi2_certified_slice, m)?)?;
     m.add_function(wrap_pyfunction!(py_sinpi_certified_slice, m)?)?;

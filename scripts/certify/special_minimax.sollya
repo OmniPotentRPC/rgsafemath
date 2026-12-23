@@ -1,10 +1,14 @@
 // MIT License
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 //
-// Sollya 8.0 certification for:
-//   - IEEE 754-2019 sinpi(x), cospi(x) on [-0.25, 0.25]
-//   - Kassam-Trefethen phi1(x) = (exp(x)-1)/x and phi2(x) = (exp(x)-1-x)/x^2 on [-0.5, 0.5]
-//   - erf(x) on [-0.5, 0.5]
+// Minimax polynomials with binary64 and double-double coefficients (Sollya 8.0), and
+// their largest errors, for:
+//   - sin(pi x) and cos(pi x) on [0, 0.25]
+//   - phi1(x) = (exp(x)-1)/x and phi2(x) = (exp(x)-1-x)/x^2 on [-0.5, 0.5]
+//   - erf(x) on [0, 0.5]
+//
+// They serve for comparison. The kernels hold the coefficients that
+// `kernel_tables_derive.py` derives.
 
 prec = 256!;
 verbosity = 0!;

@@ -13,7 +13,6 @@
 #include "xla/ffi/api/ffi.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -307,26 +306,7 @@ static ffi::Error ErfcxDerivF64Impl(
                   out->typed_data() == nullptr)) {
         return ffi::Error::InvalidArgument("erfcx_deriv buffer is null");
     }
-    const double *xp = x.typed_data();
-    const double *yp = y.typed_data();
-    double *op = out->typed_data();
-    constexpr double TWO_OVER_SQRT_PI_HI =
-        1.1283791670955125585606992899556644260883331298828125;
-    constexpr double TWO_OVER_SQRT_PI_LO =
-        1.5335459613165880745464615153517486366579837705288e-17;
-    constexpr double INV_SQRT_PI = 0.564189583547756286948079451560772585844;
-    for (std::size_t i = 0; i < n; ++i) {
-        double xi = xp[i];
-        if (xi > 1.0e4) {
-            double inv_x2 = 1.0 / (xi * xi);
-            double poly = 1.0 + inv_x2 * (-1.5 + inv_x2 * (3.75 - 13.125 * inv_x2));
-            op[i] = -(INV_SQRT_PI * inv_x2) * poly;
-        } else {
-            rgsafemath_eft_pair_t p = rgsafemath_two_prod_fma(2.0 * xi, yp[i]);
-            rgsafemath_eft_pair_t s = rgsafemath_two_sum(p.hi, -TWO_OVER_SQRT_PI_HI);
-            op[i] = s.hi + (s.lo + p.lo - TWO_OVER_SQRT_PI_LO);
-        }
-    }
+    rgsafemath_erfcx_deriv_slice(x.typed_data(), y.typed_data(), out->typed_data(), n);
     return ffi::Error::Success();
 }
 

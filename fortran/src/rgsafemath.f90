@@ -19,7 +19,7 @@ module rgsafemath
   public :: phi1_certified, phi2_certified, sinpi_certified, cospi_certified
   public :: sincospi_certified, sinhc_pair_certified
   public :: log_add_exp_certified, log_sum_exp_certified
-  public :: exp_certified_slice, erfcx_certified_slice
+  public :: exp_certified_slice, erfcx_certified_slice, erfcx_deriv_slice
   public :: phi1_certified_slice, phi2_certified_slice
   public :: sinpi_certified_slice, cospi_certified_slice, sincospi_certified_slice
   public :: repro_sum, repro_dot, fast_acc_sum, fab_sum
@@ -231,6 +231,21 @@ contains
     rc = 0_c_int32_t
     if (n > 0) then
       rc = rgsafemath_erfcx_slice(xs, out_y, int(n, c_size_t))
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  !> Derivative of erfcx at xs, given ys = erfcx(xs).
+  subroutine erfcx_deriv_slice(xs, ys, out_d, ierr)
+    real(wp), intent(in) :: xs(:), ys(:)
+    real(wp), intent(out) :: out_d(:)
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    integer :: n
+    n = min(size(xs), size(ys), size(out_d))
+    rc = 0_c_int32_t
+    if (n > 0) then
+      rc = rgsafemath_erfcx_deriv_slice(xs, ys, out_d, int(n, c_size_t))
     end if
     if (present(ierr)) ierr = int(rc)
   end subroutine

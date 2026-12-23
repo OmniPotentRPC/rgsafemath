@@ -124,28 +124,12 @@ def _stable_op(name: str):
 
 _load_stable_library()
 
-_TWO_OVER_SQRT_PI = 2.0 / math.sqrt(math.pi)
 _INV_SQRT_PI = 1.0 / math.sqrt(math.pi)
-# c_k = (2*k+1)!! / 2**k for k = 0..13. Each value is an exact float64.
-# Horner evaluation stays within 1.5 ulp for x >= 10.
-_ERFCX_DERIV_SERIES = (
-    1.0,
-    1.5,
-    3.75,
-    13.125,
-    59.0625,
-    324.84375,
-    2111.484375,
-    15836.1328125,
-    134607.12890625,
-    1278767.724609375,
-    13427061.108398438,
-    154411202.74658203,
-    1930140034.3322754,
-    26056890463.485718,
+# From x = 10 on, erfcx'(x) = -(c_0 - c_1 t + c_2 t^2 - ...) t / sqrt(pi) with t = 1 / x^2 and
+# c_k = (2k + 1)!! / 2^k. These are (2k + 2) c_k, the coefficients of the second derivative.
+_ERFCX_DERIV2_SERIES = tuple(
+    (2 * k + 2) * math.prod(range(1, 2 * k + 2, 2)) / 2**k for k in range(17)
 )
-# (2*k+2) * c_k. Derivative of the x >= 10 series in t = x^{-2}.
-_ERFCX_DERIV2_SERIES = tuple((2 * k + 2) * ck for k, ck in enumerate(_ERFCX_DERIV_SERIES))
 
 _CUDA_LIB: ctypes.CDLL | None = None
 
@@ -533,35 +517,6 @@ def _abstract_like(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return torch.empty(tuple(x.shape), dtype=dtype, device=x.device)
 
 
-def _erfcx_deriv_np(x_arr: np.ndarray, y_arr: np.ndarray) -> np.ndarray:
-    """d/dx erfcx(x). x >= 10 uses a 14-term series; below that, exact_fma(2*x, y, -2/sqrt(pi))."""
-    if x_arr.shape != y_arr.shape:
-        raise ValueError(
-            f"erfcx derivative inputs must have the same shape, got {x_arr.shape} and {y_arr.shape}"
-        )
-    out = np.empty_like(x_arr, dtype=np.float64)
-    hi_mask = x_arr >= 10.0
-    if np.any(hi_mask):
-        xh = x_arr[hi_mask]
-        t = 1.0 / (xh * xh)
-        poly = _ERFCX_DERIV_SERIES[-1]
-        for ck in reversed(_ERFCX_DERIV_SERIES[:-1]):
-            poly = ck - t * poly
-        out[hi_mask] = -(_INV_SQRT_PI * t) * poly
-    lo_mask = ~hi_mask
-    if np.any(lo_mask):
-        xl = x_arr[lo_mask]
-        yl = y_arr[lo_mask]
-        out[lo_mask] = np.array(
-            [
-                _sm.exact_fma(2.0 * float(xi), float(yi), -_TWO_OVER_SQRT_PI)
-                for xi, yi in zip(xl, yl, strict=True)
-            ],
-            dtype=np.float64,
-        )
-    return out
-
-
 # ---------------------------------------------------------------------------
 # 1. rgsafemath::sum2 (zero-copy CPU DLPack or device-resident CUDA kernel)
 # ---------------------------------------------------------------------------
@@ -830,7 +785,7 @@ def erfcx_deriv_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         return _cast_stable(out_t, xs)
     x_np = _dlpack_array(_promote_real(xs)).reshape(-1)
     y_np = _dlpack_array(_promote_real(ys)).reshape(-1)
-    deriv = _erfcx_deriv_np(x_np, y_np).reshape(xs.shape)
+    deriv = _sm.erfcx_deriv_slice(x_np, y_np).reshape(xs.shape)
     return _cast_special(deriv, xs)
 
 

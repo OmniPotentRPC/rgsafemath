@@ -25,9 +25,13 @@ pub mod exact;
 pub mod goal_cert;
 pub mod half;
 pub mod hwtopo;
+// The builds without SIMD use only part of it.
+#[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
+mod lanes;
 pub mod ordered;
 pub mod ozaki;
 pub mod repro;
+mod scan;
 pub mod siam;
 pub mod special;
 pub mod tuned_profiles;
@@ -38,11 +42,11 @@ pub use centered_crt::{
     OutputLatticePacked, OutputLatticePlan, OutputLatticeScaling, OutputLatticeSplitKPartial,
     SplitKPartial, centered_crt_gemm_i64, centered_crt_recommended_mode,
     centered_crt_split_k_partial, exact_gemm_dispatch, exact_gemm_dispatch_colmajor,
-    merge_output_lattice_partials, merge_split_k_partials, output_lattice_crt_gemm,
-    output_lattice_exact_gemm, output_lattice_finalize_from_residues,
-    output_lattice_integer_from_residues, output_lattice_mod_add_inplace,
-    output_lattice_pack_residues, output_lattice_split_k_partial, plan_output_lattice,
-    plan_output_lattice_with, residue_gemm_mod_u8,
+    exact_gemm_dispatch_colmajor_into, exact_gemm_dispatch_into, merge_output_lattice_partials,
+    merge_split_k_partials, output_lattice_crt_gemm, output_lattice_exact_gemm,
+    output_lattice_finalize_from_residues, output_lattice_integer_from_residues,
+    output_lattice_mod_add_inplace, output_lattice_pack_residues, output_lattice_split_k_partial,
+    plan_output_lattice, plan_output_lattice_with, residue_gemm_mod_u8,
 };
 pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
 pub use dispatch::{
@@ -67,9 +71,9 @@ pub use eig_cert::{
 };
 pub use elem::{
     ATAN_POLY_REL_BOUND, ELEM_CERTIFIED_MAX_ULP, EXP_POLY_REL_BOUND, EXPM1_POLY_REL_BOUND,
-    FRAC_1_PI_HI, FRAC_1_PI_LO, LN_DEGREE, LN_PANEL_WIDTH, LN_PANELS, LN_POLY_ABS_BOUND, LN2_HI,
-    LN2_LO, PI_2_HI, PI_2_LO, atan_certified, exp_certified, exp_certified_slice, expm1_certified,
-    half_minus_atan_over_pi, ln_certified, ln_reduced, ln1p_certified, one_minus_sum,
+    FRAC_1_PI_HI, FRAC_1_PI_LO, LN2_HI, LN2_LO, PI_2_HI, PI_2_LO, atan_certified, exp_certified,
+    exp_certified_slice, expm1_certified, half_minus_atan_over_pi, ln_certified, ln_reduced,
+    ln1p_certified, one_minus_sum,
 };
 pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
 pub use goal_cert::{
@@ -100,10 +104,10 @@ pub use siam::{
 };
 pub use special::{
     ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified, erfc_certified,
-    erfcx_certified, erfcx_certified_slice, lambert_w0_certified, lambert_wm1_certified,
-    log_add_exp_certified, log_sum_exp_certified, phi1_certified, phi1_certified_slice,
-    phi2_certified, phi2_certified_slice, sincospi_certified, sincospi_certified_slice,
-    sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
+    erfcx_certified, erfcx_certified_slice, erfcx_deriv, erfcx_deriv_slice, lambert_w0_certified,
+    lambert_wm1_certified, log_add_exp_certified, log_sum_exp_certified, phi1_certified,
+    phi1_certified_slice, phi2_certified, phi2_certified_slice, sincospi_certified,
+    sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
 };
 pub use tuned_profiles::{
     A100_SM80_PROFILE, ARM_NEON_PROFILE, CpuTunedProfile, GpuTunedProfile, PORTABLE_PROFILE,

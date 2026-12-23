@@ -1,4 +1,6 @@
 /* Standalone timing for the exact residual and selectable exact GEMM backends.
+ * Every time is the median of seven calls after an untimed one. RAYON_NUM_THREADS sets the
+ * number of threads and goes into the output.
  * Link against the C ABI:
  *   cc -O3 -o bench_exact_gemm_residual benchmarks/bench_exact_gemm_residual.c \
  *     -Iinclude target/release/librgsafemath.a -lm -lpthread -ldl
@@ -73,50 +75,46 @@ static void fill(double *a, double *b, size_t m, size_t k, size_t n, double dens
     }
 }
 
-static double median_residual(const double *a, const double *b, const double *c,
-                              double *out, size_t m, size_t k, size_t n, int samples) {
-    double ts[8];
+enum { SAMPLES = 7 };
+
+static double median(double *ts) {
     int i;
-    if (samples > 8) samples = 8;
+    for (i = 1; i < SAMPLES; ++i) {
+        double v = ts[i];
+        int j = i;
+        while (j > 0 && ts[j - 1] > v) {
+            ts[j] = ts[j - 1];
+            --j;
+        }
+        ts[j] = v;
+    }
+    return ts[SAMPLES / 2];
+}
+
+static double median_residual(const double *a, const double *b, const double *c,
+                              double *out, size_t m, size_t k, size_t n) {
+    double ts[SAMPLES];
+    int i;
     if (rgsafemath_gemm_exact_residual(a, b, c, m, k, n, out) != 0) abort();
-    for (i = 0; i < samples; ++i) {
+    for (i = 0; i < SAMPLES; ++i) {
         double t0 = now_ms();
         if (rgsafemath_gemm_exact_residual(a, b, c, m, k, n, out) != 0) abort();
         ts[i] = now_ms() - t0;
     }
-    for (i = 1; i < samples; ++i) {
-        double v = ts[i];
-        int j = i;
-        while (j > 0 && ts[j - 1] > v) {
-            ts[j] = ts[j - 1];
-            --j;
-        }
-        ts[j] = v;
-    }
-    return ts[samples / 2];
+    return median(ts);
 }
 
 static double median_exact(const double *a, const double *b, double *out,
-                           size_t m, size_t k, size_t n, uint32_t backend, int samples) {
-    double ts[8];
+                           size_t m, size_t k, size_t n, uint32_t backend) {
+    double ts[SAMPLES];
     int i;
-    if (samples > 8) samples = 8;
     if (rgsafemath_exact_gemm(a, b, m, k, n, backend, out) != 0) abort();
-    for (i = 0; i < samples; ++i) {
+    for (i = 0; i < SAMPLES; ++i) {
         double t0 = now_ms();
         if (rgsafemath_exact_gemm(a, b, m, k, n, backend, out) != 0) abort();
         ts[i] = now_ms() - t0;
     }
-    for (i = 1; i < samples; ++i) {
-        double v = ts[i];
-        int j = i;
-        while (j > 0 && ts[j - 1] > v) {
-            ts[j] = ts[j - 1];
-            --j;
-        }
-        ts[j] = v;
-    }
-    return ts[samples / 2];
+    return median(ts);
 }
 
 /* Quotes and backslashes only; model names are otherwise copied through. */
@@ -193,11 +191,11 @@ static void one(const char *name, size_t m, size_t k, size_t n, double density, 
         abort();
     }
     fill(a, b, m, k, n, density);
-    residual = median_residual(a, b, c, out_res, m, k, n, 3);
-    auto_ms = median_exact(a, b, out_auto, m, k, n, RGSAFEMATH_EXACT_GEMM_AUTO, 3);
-    crt = median_exact(a, b, out_crt, m, k, n, RGSAFEMATH_EXACT_GEMM_OUTPUT_LATTICE_CRT, 1);
-    bounded = median_exact(a, b, out_bounded, m, k, n, RGSAFEMATH_EXACT_GEMM_BOUNDED_LIMBS, 1);
-    sparse = median_exact(a, b, out_sparse, m, k, n, RGSAFEMATH_EXACT_GEMM_SPARSE_PANEL, 1);
+    residual = median_residual(a, b, c, out_res, m, k, n);
+    auto_ms = median_exact(a, b, out_auto, m, k, n, RGSAFEMATH_EXACT_GEMM_AUTO);
+    crt = median_exact(a, b, out_crt, m, k, n, RGSAFEMATH_EXACT_GEMM_OUTPUT_LATTICE_CRT);
+    bounded = median_exact(a, b, out_bounded, m, k, n, RGSAFEMATH_EXACT_GEMM_BOUNDED_LIMBS);
+    sparse = median_exact(a, b, out_sparse, m, k, n, RGSAFEMATH_EXACT_GEMM_SPARSE_PANEL);
     /* 0 - (-A)*B = +A*B, signed zero included. Negating the residual flips it. */
     for (i = 0; i < m * k; ++i) a[i] = -a[i];
     if (rgsafemath_gemm_exact_residual(a, b, c, m, k, n, out_ref) != 0) abort();
@@ -230,8 +228,11 @@ static void one(const char *name, size_t m, size_t k, size_t n, double density, 
 
 int main(void) {
     char cpu[512];
+    char threads[32];
+    const char *set = getenv("RAYON_NUM_THREADS");
     cpu_model(cpu, sizeof cpu);
-    printf("{\n  \"cpu\": \"%s\",\n  \"cases\": [\n", cpu);
+    json_escape(threads, sizeof threads, set ? set : "unset");
+    printf("{\n  \"cpu\": \"%s\",\n  \"rayon_num_threads\": \"%s\",\n  \"cases\": [\n", cpu, threads);
     one("dense96x768x96", 96, 768, 96, 1.0, 1);
     one("half_dense96x768x96", 96, 768, 96, 0.5, 1);
     one("sparse_lu_panel96", 96, 96, 96, 0.0, 0);

@@ -146,12 +146,34 @@ def _cpu_f64_bits(value: float) -> int:
     return int(np.float64(value).view(np.int64))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU not available")
-def test_cuda_repro_dot_matches_cpu_bits() -> None:
+def _register_cuda_or_skip() -> None:
     cuda_lib = os.environ.get("RGSAFEMATH_CUDA_OPS_LIB")
     if not cuda_lib or not pathlib.Path(cuda_lib).is_file():
         pytest.skip("RGSAFEMATH_CUDA_OPS_LIB not built/set")
     torch_ops.register_cuda_ops(cuda_lib)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU not available")
+def test_cuda_erfcx_and_derivative_match_cpu_bits() -> None:
+    _register_cuda_or_skip()
+    rng = np.random.default_rng(23)
+    magnitudes = 10.0 ** rng.uniform(-300.0, 300.0, 4096)
+    edges = [0.0, -0.0, -6.5, -26.628735713751489, 10.0, 1.0e15, np.inf, -np.inf]
+    x = torch.from_numpy(
+        np.concatenate([rng.uniform(-27.0, 12.0, 65536), magnitudes, -magnitudes, edges])
+    )
+    y = torch_ops.erfcx(x)
+    deriv = torch_ops.erfcx_deriv(x, y)
+    y_gpu = torch_ops.erfcx(x.to("cuda"))
+    deriv_gpu = torch_ops.erfcx_deriv(x.to("cuda"), y_gpu)
+    for got, ref in ((y_gpu, y), (deriv_gpu, deriv)):
+        assert got.device.type == "cuda"
+        assert torch.equal(got.cpu().view(torch.int64), ref.view(torch.int64))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU not available")
+def test_cuda_repro_dot_matches_cpu_bits() -> None:
+    _register_cuda_or_skip()
 
     def _check(x_np: np.ndarray, y_np: np.ndarray | None = None) -> None:
         x = torch.tensor(x_np, device="cuda", dtype=torch.float64)

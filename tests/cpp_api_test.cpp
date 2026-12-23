@@ -161,6 +161,11 @@ int main() {
         });
     CHECK(exp_ok);
     CHECK(erfcx_ok);
+    std::vector<double> erfcx_at(slice_in.size());
+    rgsafemath::erfcx_certified_slice(slice_in, erfcx_at);
+    rgsafemath::erfcx_deriv_slice(slice_in, erfcx_at, slice_out);
+    CHECK(std::fabs(slice_out[0] + 1.1283791670955126) <= 1e-15);
+    CHECK(std::fabs(slice_out[1] + 0.27321201478389857) <= 1e-15);
     CHECK(phi1_ok);
     CHECK(phi2_ok);
     CHECK(sinpi_ok);

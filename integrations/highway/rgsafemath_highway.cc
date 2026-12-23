@@ -2,8 +2,11 @@
 //
 // Portable Google Highway multi-ISA SIMD kernels for rgsafemath.
 // Compile with `-ffp-contract=off -O3` and link with `-lhwy -lrgsafemath`.
-// One target-agnostic implementation automatically dispatches at runtime across
-// AVX3_ZEN4, AVX3, AVX2, SSE4, NEON, SVE, SVE2, RVV, WASM SIMD128, and scalar.
+// Highway compiles this file once per vector target and picks one at run time. Every
+// target returns the bits of the C ABI function of the same name.
+//
+// SVE and RVV vectors have no size at compile time, so they cannot be members of a
+// struct or elements of an array. A double-double is therefore two separate vectors.
 
 #include "rgsafemath.h"
 #include "rgsafemath_highway.h"
@@ -32,12 +35,6 @@ static inline double bits_to_f64(uint64_t b) {
 }
 
 template <class D>
-struct DDVec {
-  hn::Vec<D> hi;
-  hn::Vec<D> lo;
-};
-
-template <class D>
 HWY_INLINE void TwoSumV(D /*d*/, hn::Vec<D> a, hn::Vec<D> b, hn::Vec<D> &s,
                         hn::Vec<D> &e) {
   s = hn::Add(a, b);
@@ -53,8 +50,8 @@ HWY_INLINE void FastTwoSumV(D /*d*/, hn::Vec<D> a, hn::Vec<D> b, hn::Vec<D> &s,
 }
 
 template <class D>
-HWY_INLINE void TwoProdV(D d, hn::Vec<D> a, hn::Vec<D> b, hn::Vec<D> &p,
-                         hn::Vec<D> &e) {
+HWY_INLINE void TwoProdV([[maybe_unused]] D d, hn::Vec<D> a, hn::Vec<D> b,
+                         hn::Vec<D> &p, hn::Vec<D> &e) {
   p = hn::Mul(a, b);
 #if HWY_NATIVE_FMA
   e = hn::MulSub(a, b, p);
@@ -90,38 +87,48 @@ HWY_INLINE void TwoProdV(D d, hn::Vec<D> a, hn::Vec<D> b, hn::Vec<D> &p,
 #endif
 }
 
+// hi + lo = a + b.
 template <class D>
-HWY_INLINE DDVec<D> DDAddV(D d, DDVec<D> a, DDVec<D> b) {
+HWY_INLINE void DDAddV(D d, hn::Vec<D> a_hi, hn::Vec<D> a_lo, hn::Vec<D> b_hi,
+                       hn::Vec<D> b_lo, hn::Vec<D> &hi, hn::Vec<D> &lo) {
   hn::Vec<D> s, e;
-  TwoSumV(d, a.hi, b.hi, s, e);
-  hn::Vec<D> rh, rl;
-  FastTwoSumV(d, s, hn::Add(e, hn::Add(a.lo, b.lo)), rh, rl);
-  return {rh, rl};
+  TwoSumV(d, a_hi, b_hi, s, e);
+  FastTwoSumV(d, s, hn::Add(e, hn::Add(a_lo, b_lo)), hi, lo);
 }
 
+// hi + lo = a * b.
 template <class D>
-HWY_INLINE DDVec<D> DDMulV(D d, DDVec<D> a, DDVec<D> b) {
+HWY_INLINE void DDMulV(D d, hn::Vec<D> a_hi, hn::Vec<D> a_lo, hn::Vec<D> b_hi,
+                       hn::Vec<D> b_lo, hn::Vec<D> &hi, hn::Vec<D> &lo) {
   hn::Vec<D> p, e;
-  TwoProdV(d, a.hi, b.hi, p, e);
-  const auto cross = hn::MulAdd(a.hi, b.lo, hn::Mul(a.lo, b.hi));
-  hn::Vec<D> rh, rl;
-  FastTwoSumV(d, p, hn::Add(e, cross), rh, rl);
-  return {rh, rl};
+  TwoProdV(d, a_hi, b_hi, p, e);
+  const auto cross = hn::MulAdd(a_hi, b_lo, hn::Mul(a_lo, b_hi));
+  FastTwoSumV(d, p, hn::Add(e, cross), hi, lo);
 }
 
+// hi + lo = a / b.
 template <class D>
-HWY_INLINE DDVec<D> DDDivV(D d, DDVec<D> a, DDVec<D> b) {
-  const auto q1 = hn::Div(a.hi, b.hi);
+HWY_INLINE void DDDivV(D d, hn::Vec<D> a_hi, hn::Vec<D> a_lo, hn::Vec<D> b_hi,
+                       hn::Vec<D> b_lo, hn::Vec<D> &hi, hn::Vec<D> &lo) {
+  const auto q1 = hn::Div(a_hi, b_hi);
   hn::Vec<D> p_hi, p_lo;
-  TwoProdV(d, q1, b.hi, p_hi, p_lo);
+  TwoProdV(d, q1, b_hi, p_hi, p_lo);
   hn::Vec<D> r_hi, r_lo;
-  TwoSumV(d, a.hi, hn::Neg(p_hi), r_hi, r_lo);
+  TwoSumV(d, a_hi, hn::Neg(p_hi), r_hi, r_lo);
   const auto r = hn::Add(
-      r_hi, hn::Sub(hn::Add(hn::Sub(r_lo, p_lo), a.lo), hn::Mul(q1, b.lo)));
-  const auto q2 = hn::Div(r, b.hi);
-  hn::Vec<D> rh, rl;
-  FastTwoSumV(d, q1, q2, rh, rl);
-  return {rh, rl};
+      r_hi, hn::Sub(hn::Add(hn::Sub(r_lo, p_lo), a_lo), hn::Mul(q1, b_lo)));
+  const auto q2 = hn::Div(r, b_hi);
+  FastTwoSumV(d, q1, q2, hi, lo);
+}
+
+// One Horner step in double-double: (hi + lo) = (hi + lo) * y + c.
+template <class D>
+HWY_INLINE void DDHornerV(D d, hn::Vec<D> y_hi, hn::Vec<D> y_lo,
+                          const uint64_t c[2], hn::Vec<D> &hi, hn::Vec<D> &lo) {
+  hn::Vec<D> p_hi, p_lo;
+  DDMulV(d, hi, lo, y_hi, y_lo, p_hi, p_lo);
+  DDAddV(d, p_hi, p_lo, hn::Set(d, bits_to_f64(c[0])),
+         hn::Set(d, bits_to_f64(c[1])), hi, lo);
 }
 
 static inline void ScalarTwoSum(double a, double b, double &s, double &e) {
@@ -171,12 +178,11 @@ static inline void ReduceLanes16(const double s[16], const double c[16],
 }
 
 // ----------------------------------------------------------------------------
-// 1. Cross-architecture bit-exact Highway Sum2 & Dot2
+// 1. Sum2 and Dot2
 //
-// Uses the exact canonical length-indexed lane topology of `rgsafemath_sum2`
-// and `rgsafemath_dot2` (1 lane for n < 8, 8 lanes for 8 <= n < 16, 16 lanes
-// for n >= 16, identical binary merge tree and tail), guaranteeing 0-bit
-// identity across AVX3, AVX2, SSE4, NEON, SVE, RVV, WASM, scalar, and Rust.
+// The lane layout of `rgsafemath_sum2` and `rgsafemath_dot2`, whatever the vector
+// length: 1 lane for n < 8, 8 lanes for 8 <= n < 16, 16 lanes for n >= 16, then the
+// same binary merge tree and tail. The result therefore does not depend on the target.
 // ----------------------------------------------------------------------------
 
 double Sum2Impl(const double *xs, size_t n) {
@@ -185,9 +191,8 @@ double Sum2Impl(const double *xs, size_t n) {
   }
   const hn::ScalableTag<double> d;
   const size_t N = hn::Lanes(d);
-  // Canonical 16-lane / 8-lane path requires N dividing 8 (covers scalar=1,
-  // SSE4/NEON/WASM=2, AVX2=4, AVX-512/SVE-512=8); wider vectors delegate to
-  // the canonical C ABI implementation.
+  // The layout needs N to divide 8, which holds up to 512-bit vectors. Wider ones
+  // (SVE, RVV) use the C ABI function.
   if (N > 8 || (8 % N) != 0) {
     return rgsafemath_sum2(xs, n);
   }
@@ -347,7 +352,7 @@ double Dot2Impl(const double *x, const double *y, size_t n) {
 }
 
 // ----------------------------------------------------------------------------
-// 2. Portable Highway Single-Branch Mobius (11,11) erfcx (< 0.508 ULP)
+// 2. erfcx: one Mobius (11,11) rational, with the bits of rgsafemath_erfcx_slice
 // ----------------------------------------------------------------------------
 
 static constexpr uint64_t kErfcxP[12][2] = {
@@ -408,39 +413,35 @@ void ErfcxSliceImpl(const double *xs, double *out, size_t n) {
     hn::Vec<D> nh, nl, dh, dl;
     TwoSumV(d, vx, v_neg_c, nh, nl);
     TwoSumV(d, vx, v_c, dh, dl);
-    const DDVec<D> den{dh, dl};
-    const auto t = DDDivV(d, DDVec<D>{nh, nl}, den);
-    const auto t2 = DDMulV(d, t, t);
+    hn::Vec<D> t_hi, t_lo, y_hi, y_lo;
+    DDDivV(d, nh, nl, dh, dl, t_hi, t_lo);
+    DDMulV(d, t_hi, t_lo, t_hi, t_lo, y_hi, y_lo);
 
-    DDVec<D> pe{hn::Set(d, bits_to_f64(kErfcxP[10][0])),
-                hn::Set(d, bits_to_f64(kErfcxP[10][1]))};
-    DDVec<D> po{hn::Set(d, bits_to_f64(kErfcxP[11][0])),
-                hn::Set(d, bits_to_f64(kErfcxP[11][1]))};
-    DDVec<D> qe{hn::Set(d, bits_to_f64(kErfcxQ[10][0])),
-                hn::Set(d, bits_to_f64(kErfcxQ[10][1]))};
-    DDVec<D> qo{hn::Set(d, bits_to_f64(kErfcxQ[11][0])),
-                hn::Set(d, bits_to_f64(kErfcxQ[11][1]))};
-
+    // Even and odd parts of P and Q in y = t^2.
+    auto pe_hi = hn::Set(d, bits_to_f64(kErfcxP[10][0]));
+    auto pe_lo = hn::Set(d, bits_to_f64(kErfcxP[10][1]));
+    auto po_hi = hn::Set(d, bits_to_f64(kErfcxP[11][0]));
+    auto po_lo = hn::Set(d, bits_to_f64(kErfcxP[11][1]));
+    auto qe_hi = hn::Set(d, bits_to_f64(kErfcxQ[10][0]));
+    auto qe_lo = hn::Set(d, bits_to_f64(kErfcxQ[10][1]));
+    auto qo_hi = hn::Set(d, bits_to_f64(kErfcxQ[11][0]));
+    auto qo_lo = hn::Set(d, bits_to_f64(kErfcxQ[11][1]));
     for (int k = 8; k >= 0; k -= 2) {
-      pe = DDAddV(d, DDMulV(d, pe, t2),
-                  {hn::Set(d, bits_to_f64(kErfcxP[k][0])),
-                   hn::Set(d, bits_to_f64(kErfcxP[k][1]))});
-      po = DDAddV(d, DDMulV(d, po, t2),
-                  {hn::Set(d, bits_to_f64(kErfcxP[k + 1][0])),
-                   hn::Set(d, bits_to_f64(kErfcxP[k + 1][1]))});
-      qe = DDAddV(d, DDMulV(d, qe, t2),
-                  {hn::Set(d, bits_to_f64(kErfcxQ[k][0])),
-                   hn::Set(d, bits_to_f64(kErfcxQ[k][1]))});
-      qo = DDAddV(d, DDMulV(d, qo, t2),
-                  {hn::Set(d, bits_to_f64(kErfcxQ[k + 1][0])),
-                   hn::Set(d, bits_to_f64(kErfcxQ[k + 1][1]))});
+      DDHornerV(d, y_hi, y_lo, kErfcxP[k], pe_hi, pe_lo);
+      DDHornerV(d, y_hi, y_lo, kErfcxP[k + 1], po_hi, po_lo);
+      DDHornerV(d, y_hi, y_lo, kErfcxQ[k], qe_hi, qe_lo);
+      DDHornerV(d, y_hi, y_lo, kErfcxQ[k + 1], qo_hi, qo_lo);
     }
 
-    const auto pv = DDAddV(d, pe, DDMulV(d, t, po));
-    const auto qv = DDAddV(d, qe, DDMulV(d, t, qo));
-    const auto rat = DDDivV(d, pv, qv);
-    const auto res = DDDivV(d, rat, den);
-    hn::StoreU(hn::Add(res.hi, res.lo), d, out + i);
+    // P(t) / Q(t) / (x + 3).
+    hn::Vec<D> m_hi, m_lo, p_hi, p_lo, q_hi, q_lo, r_hi, r_lo;
+    DDMulV(d, t_hi, t_lo, po_hi, po_lo, m_hi, m_lo);
+    DDAddV(d, pe_hi, pe_lo, m_hi, m_lo, p_hi, p_lo);
+    DDMulV(d, t_hi, t_lo, qo_hi, qo_lo, m_hi, m_lo);
+    DDAddV(d, qe_hi, qe_lo, m_hi, m_lo, q_hi, q_lo);
+    DDDivV(d, p_hi, p_lo, q_hi, q_lo, r_hi, r_lo);
+    DDDivV(d, r_hi, r_lo, dh, dl, r_hi, r_lo);
+    hn::StoreU(hn::Add(r_hi, r_lo), d, out + i);
   }
   for (; i < n; ++i) {
     out[i] = rgsafemath_erfcx_certified(xs[i]);
@@ -449,7 +450,8 @@ void ErfcxSliceImpl(const double *xs, double *out, size_t n) {
 }
 
 // ----------------------------------------------------------------------------
-// 3. Portable Highway Sollya degree-6 exp (< 0.501 ULP)
+// 3. exp: 32-entry table and degree-6 polynomial, with the bits of
+//    rgsafemath_exp_slice
 // ----------------------------------------------------------------------------
 
 static constexpr uint64_t kExp2Hi[32] = {
@@ -498,6 +500,7 @@ void ExpSliceImpl(const double *xs, double *out, size_t n) {
   const auto v_c4 = hn::Set(d, bits_to_f64(0x3fa55555555534c2ULL));
   const auto v_c5 = hn::Set(d, bits_to_f64(0x3f8111156a7aa42dULL));
   const auto v_c6 = hn::Set(d, bits_to_f64(0x3f56c16f8ee77865ULL));
+  const auto v_magic = hn::Set(d, 6755399441055744.0);  // 2^52 + 2^51
   const auto v_31 = hn::Set(di, 31);
   const auto v_bias = hn::Set(di, 1023);
 
@@ -520,7 +523,10 @@ void ExpSliceImpl(const double *xs, double *out, size_t n) {
     }
 
     const auto vkf = hn::Round(hn::Mul(vx, v_inv));
-    const auto vk = hn::NearestInt(vkf);
+    // vkf is an integer below 2^51 in magnitude, so this sum is exact and the
+    // difference of the bit patterns is vkf as an int64_t.
+    const auto vk = hn::Sub(hn::BitCast(di, hn::Add(vkf, v_magic)),
+                            hn::BitCast(di, v_magic));
     const auto r_hi = hn::NegMulAdd(vkf, v_ln2_hi, vx);
     hn::Vec<decltype(d)> p_lo, p_lo_err;
     TwoProdV(d, vkf, v_ln2_lo, p_lo, p_lo_err);
@@ -557,96 +563,107 @@ void ExpSliceImpl(const double *xs, double *out, size_t n) {
 }
 
 // ----------------------------------------------------------------------------
-// 4. Portable Highway Kassam-Trefethen phi1 & phi2 (< 0.517 ULP)
+// 4. phi1 and phi2, with the bits of rgsafemath_phi1_slice and
+//    rgsafemath_phi2_slice
 // ----------------------------------------------------------------------------
 
-static constexpr uint64_t kPhi1[11] = {
-    0x3fc5555555555555ULL, 0x3fa5555555555567ULL, 0x3f8111111111129eULL,
-    0x3f56c16c16c0bd12ULL, 0x3f2a01a019f938d0ULL, 0x3efa01a01dd24285ULL,
-    0x3ec71de3b8d16e10ULL, 0x3e927e4703576afaULL, 0x3e5ae61aaee61970ULL,
-    0x3e22003ac30b2746ULL, 0x3de63c49c417bfa0ULL,
+// c0 + c1 x + c2 x^2 + x^3 P(x). The constants and the operations are those of
+// phi_small in special.rs, so both return the same bits.
+struct PhiCoefficients {
+  uint64_t c0, c1, c1_lo, c2;
+  uint64_t tail[10];
 };
 
-static constexpr uint64_t kPhi2[11] = {
-    0x3fa5555555555555ULL, 0x3f81111111111116ULL, 0x3f56c16c16c16f61ULL,
-    0x3f2a01a01a014099ULL, 0x3efa01a019ef4843ULL, 0x3ec71de3a76626fdULL,
-    0x3e927e4fe1a2708aULL, 0x3e5ae63c0ffe9c6eULL, 0x3e21ee82927140f8ULL,
-    0x3de624dcb445ed87ULL, 0x3da9c233c614a863ULL,
+static constexpr PhiCoefficients kPhi1 = {
+    0x3ff0000000000000ULL,  // 1
+    0x3fe0000000000000ULL,  // 1/2
+    0x8000000000000000ULL,  // -0
+    0x3fc5555555555555ULL,  // 1/6
+    {0x3fa555555555558dULL, 0x3f81111111111119ULL, 0x3f56c16c16c00b4eULL,
+     0x3f2a01a01a03df8aULL, 0x3efa01a01fddd605ULL, 0x3ec71de39f02fc3bULL,
+     0x3e927e449f2bf751ULL, 0x3e5ae64f021f01d5ULL, 0x3e22022a76ac1df8ULL,
+     0x3de6164fa40a086bULL},
 };
 
-void Phi1SliceImpl(const double *xs, double *out, size_t n) {
-#if !HWY_NATIVE_FMA
-  for (size_t i = 0; i < n; ++i) {
-    out[i] = rgsafemath_phi1_certified(xs[i]);
+static constexpr PhiCoefficients kPhi2 = {
+    0x3fe0000000000000ULL,  // 1/2
+    0x3fc5555555555555ULL,  // 1/6
+    0x3c65555555555555ULL,  // 1/6, low part
+    0x3fa5555555555555ULL,  // 1/24
+    {0x3f8111111111111dULL, 0x3f56c16c16c16d6cULL, 0x3f2a01a01a00f95aULL,
+     0x3efa01a019fdd0aeULL, 0x3ec71de3a841418aULL, 0x3e927e4fbcd0cec0ULL,
+     0x3e5ae63a020660f6ULL, 0x3e21eecff24b6bb5ULL, 0x3de6268e292a20f8ULL,
+     0x3da94e88489d46d2ULL},
+};
+
+// s = x y + c rounded once, and the rounded value of x y + c - s. Requires
+// |x y| <= |c| / 2, which makes c - s exact.
+template <class D>
+HWY_INLINE void FmaWithErrorV(D /*d*/, hn::Vec<D> x, hn::Vec<D> y,
+                              hn::Vec<D> c, hn::Vec<D> &s, hn::Vec<D> &e) {
+  s = hn::MulAdd(x, y, c);
+  e = hn::MulAdd(x, y, hn::Sub(c, s));
+}
+
+// c[0] + c[2] y + ... + c[8] y^4.
+template <class D>
+HWY_INLINE hn::Vec<D> EverySecondV(D d, hn::Vec<D> y, const uint64_t *c) {
+  auto p = hn::Set(d, bits_to_f64(c[8]));
+  for (int i = 6; i >= 0; i -= 2) {
+    p = hn::MulAdd(p, y, hn::Set(d, bits_to_f64(c[i])));
+  }
+  return p;
+}
+
+// For |x| <= 1/2.
+template <class D>
+HWY_INLINE hn::Vec<D> PhiSmallV(D d, hn::Vec<D> x, const PhiCoefficients &k) {
+  const auto x2 = hn::Mul(x, x);
+  const auto p = hn::MulAdd(EverySecondV(d, x2, k.tail + 1), x,
+                            EverySecondV(d, x2, k.tail));
+  hn::Vec<D> s, s_err, r, r_err;
+  FmaWithErrorV(d, x, hn::Set(d, bits_to_f64(k.c2)),
+                hn::Set(d, bits_to_f64(k.c1)), s, s_err);
+  FmaWithErrorV(d, x, s, hn::Set(d, bits_to_f64(k.c0)), r, r_err);
+  const auto s_lo =
+      hn::MulAdd(x2, p, hn::Add(s_err, hn::Set(d, bits_to_f64(k.c1_lo))));
+  return hn::Add(r, hn::MulAdd(x, s_lo, r_err));
+}
+
+// A vector with an element outside [-1/2, 1/2] goes to `scalar`, element by
+// element.
+HWY_INLINE void PhiSlice(const double *xs, double *out, size_t n,
+                         const PhiCoefficients &k, double (*scalar)(double)) {
+  size_t i = 0;
+#if HWY_NATIVE_FMA
+  using D = hn::ScalableTag<double>;
+  const D d;
+  const size_t N = hn::Lanes(d);
+  const auto half = hn::Set(d, 0.5);
+  for (; i + N <= n; i += N) {
+    const auto x = hn::LoadU(d, xs + i);
+    if (hn::AllTrue(d, hn::Le(hn::Abs(x), half))) {
+      hn::StoreU(PhiSmallV(d, x, k), d, out + i);
+    } else {
+      for (size_t j = i; j < i + N; ++j) {
+        out[j] = scalar(xs[j]);
+      }
+    }
   }
 #else
-  const hn::ScalableTag<double> d;
-  const size_t N = hn::Lanes(d);
-  const auto v_half = hn::Set(d, 0.5);
-  const auto v_neg_half = hn::Set(d, -0.5);
-  const auto v_one = hn::Set(d, 1.0);
-
-  size_t i = 0;
-  for (; i + N <= n; i += N) {
-    const auto vx = hn::LoadU(d, xs + i);
-    if (!hn::AllTrue(d, hn::And(hn::Ge(vx, v_neg_half), hn::Le(vx, v_half)))) {
-      for (size_t k = 0; k < N; ++k) {
-        out[i + k] = rgsafemath_phi1_certified(xs[i + k]);
-      }
-      continue;
-    }
-    auto p = hn::Set(d, bits_to_f64(kPhi1[10]));
-    for (int idx = 9; idx >= 0; --idx) {
-      p = hn::MulAdd(p, vx, hn::Set(d, bits_to_f64(kPhi1[idx])));
-    }
-    hn::Vec<decltype(d)> s_hi, s_lo;
-    TwoSumV(d, v_one, hn::Mul(v_half, vx), s_hi, s_lo);
-    const auto res = hn::Add(s_hi, hn::MulAdd(hn::Mul(vx, vx), p, s_lo));
-    hn::StoreU(res, d, out + i);
-  }
-  for (; i < n; ++i) {
-    out[i] = rgsafemath_phi1_certified(xs[i]);
-  }
+  (void)k;
 #endif
+  for (; i < n; ++i) {
+    out[i] = scalar(xs[i]);
+  }
+}
+
+void Phi1SliceImpl(const double *xs, double *out, size_t n) {
+  PhiSlice(xs, out, n, kPhi1, rgsafemath_phi1_certified);
 }
 
 void Phi2SliceImpl(const double *xs, double *out, size_t n) {
-#if !HWY_NATIVE_FMA
-  for (size_t i = 0; i < n; ++i) {
-    out[i] = rgsafemath_phi2_certified(xs[i]);
-  }
-#else
-  const hn::ScalableTag<double> d;
-  const size_t N = hn::Lanes(d);
-  const auto v_half = hn::Set(d, 0.5);
-  const auto v_neg_half = hn::Set(d, -0.5);
-  const auto v_c1_hi = hn::Set(d, bits_to_f64(0x3fc5555555555555ULL));
-  const auto v_c1_lo = hn::Set(d, bits_to_f64(0x3c65555555555555ULL));
-
-  size_t i = 0;
-  for (; i + N <= n; i += N) {
-    const auto vx = hn::LoadU(d, xs + i);
-    if (!hn::AllTrue(d, hn::And(hn::Ge(vx, v_neg_half), hn::Le(vx, v_half)))) {
-      for (size_t k = 0; k < N; ++k) {
-        out[i + k] = rgsafemath_phi2_certified(xs[i + k]);
-      }
-      continue;
-    }
-    auto p = hn::Set(d, bits_to_f64(kPhi2[10]));
-    for (int idx = 9; idx >= 0; --idx) {
-      p = hn::MulAdd(p, vx, hn::Set(d, bits_to_f64(kPhi2[idx])));
-    }
-    hn::Vec<decltype(d)> cx_hi, cx_lo, s_hi, s_lo;
-    TwoProdV(d, v_c1_hi, vx, cx_hi, cx_lo);
-    TwoSumV(d, v_half, cx_hi, s_hi, s_lo);
-    const auto corr = hn::MulAdd(
-        hn::Mul(vx, vx), p, hn::MulAdd(v_c1_lo, vx, hn::Add(s_lo, cx_lo)));
-    hn::StoreU(hn::Add(s_hi, corr), d, out + i);
-  }
-  for (; i < n; ++i) {
-    out[i] = rgsafemath_phi2_certified(xs[i]);
-  }
-#endif
+  PhiSlice(xs, out, n, kPhi2, rgsafemath_phi2_certified);
 }
 
 double LogSumExpImpl(const double *xs, size_t n) {

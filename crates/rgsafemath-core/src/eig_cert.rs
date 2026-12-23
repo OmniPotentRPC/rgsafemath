@@ -2945,32 +2945,26 @@ fn component_backward(a: &[f64], x: &[f64], rhs: &[f64], residual: &[f64], n: us
     worst
 }
 
-fn spd_backward(
+#[allow(clippy::too_many_arguments)]
+fn spd_residual_and_backward(
     a: &[f64],
+    a_t: &[f64],
     b_cm: &[f64],
     x_cm: &[f64],
     n: usize,
     nrhs: usize,
-    residual: &mut [f64],
+    residuals_cm: &mut [f64],
 ) -> Result<f64, ExactGevError> {
+    // `(B - A X)^T = B^T - X^T A^T`; column-major `B`/`X`/`R` are row-major `B^T`/`X^T`/`R^T`.
+    gemm_exact_residual(x_cm, a_t, b_cm, nrhs, n, n, residuals_cm).map_err(map_dense)?;
     let mut worst = 0.0_f64;
     for col in 0..nrhs {
         let start = col * n;
-        gemm_exact_residual(
-            a,
-            &x_cm[start..start + n],
-            &b_cm[start..start + n],
-            n,
-            n,
-            1,
-            residual,
-        )
-        .map_err(map_dense)?;
         worst = worst.max(component_backward(
             a,
             &x_cm[start..start + n],
             &b_cm[start..start + n],
-            residual,
+            &residuals_cm[start..start + n],
             n,
         ));
     }
@@ -2978,30 +2972,18 @@ fn spd_backward(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn refine_spd_columns(
-    a: &[f64],
-    b_cm: &[f64],
+fn refine_spd_columns_from_residuals(
     x_cm: &mut [f64],
+    residuals_cm: &[f64],
     factor: &SpdFactor,
     n: usize,
     nrhs: usize,
-    residual: &mut [f64],
     dx: &mut [f64],
     y: &mut [f64],
 ) -> Result<(), ExactGevError> {
     for col in 0..nrhs {
         let start = col * n;
-        gemm_exact_residual(
-            a,
-            &x_cm[start..start + n],
-            &b_cm[start..start + n],
-            n,
-            n,
-            1,
-            residual,
-        )
-        .map_err(map_dense)?;
-        solve_spd(factor, residual, dx, y)?;
+        solve_spd(factor, &residuals_cm[start..start + n], dx, y)?;
         for i in 0..n {
             x_cm[start + i] += dx[i];
         }
@@ -3038,7 +3020,29 @@ pub fn spd_solve_refine_colmajor(
         return Ok((0, 0.0));
     }
     let factor = factor_spd(a, n)?;
-    let mut residual = vec![0.0_f64; n];
+    let mut is_sym = true;
+    'sym: for i in 0..n {
+        for j in (i + 1)..n {
+            if a[i * n + j].to_bits() != a[j * n + i].to_bits() {
+                is_sym = false;
+                break 'sym;
+            }
+        }
+    }
+    let a_t_buf;
+    let a_t: &[f64] = if is_sym {
+        a
+    } else {
+        let mut t = vec![0.0_f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                t[j * n + i] = a[i * n + j];
+            }
+        }
+        a_t_buf = t;
+        &a_t_buf
+    };
+    let mut residuals_cm = vec![0.0_f64; nm];
     let mut dx = vec![0.0_f64; n];
     let mut y = vec![0.0_f64; n];
     for col in 0..nrhs {
@@ -3050,22 +3054,12 @@ pub fn spd_solve_refine_colmajor(
             &mut y,
         )?;
     }
-    let mut backward = spd_backward(a, b_cm, x_cm, n, nrhs, &mut residual)?;
+    let mut backward = spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
     let mut iters = 0_usize;
     while iters < max_iters && !(backward <= tol) {
-        refine_spd_columns(
-            a,
-            b_cm,
-            x_cm,
-            &factor,
-            n,
-            nrhs,
-            &mut residual,
-            &mut dx,
-            &mut y,
-        )?;
+        refine_spd_columns_from_residuals(x_cm, &residuals_cm, &factor, n, nrhs, &mut dx, &mut y)?;
         iters += 1;
-        backward = spd_backward(a, b_cm, x_cm, n, nrhs, &mut residual)?;
+        backward = spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
     }
     if !backward.is_finite() {
         return Err(ExactGevError::NonFinite);

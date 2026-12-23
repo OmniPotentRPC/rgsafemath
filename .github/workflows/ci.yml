@@ -69,21 +69,95 @@ jobs:
           c++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -fsanitize=address,undefined -Iinclude tests/cpp_api_test.cpp -Ltarget/release -lrgsafemath -Wl,-rpath,$PWD/target/release -lm -ldl -lpthread -o /tmp/cpp_api_test
           /tmp/cpp_api_test
 
+  bit-exactness:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          # The libc of the runner needs AVX2, so the emulated tests are linked statically.
+          - name: x86-64 without FMA
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            emulator: qemu-x86_64 -cpu Nehalem
+          - name: x86-64 with AVX2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            emulator: qemu-x86_64 -cpu Haswell
+          - name: x86-64 Windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: aarch64 macOS
+            os: macos-15
+            target: aarch64-apple-darwin
+    name: bit-exactness (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install the CPU emulator
+        if: matrix.emulator
+        run: sudo apt-get update && sudo apt-get install -y musl-tools qemu-user
+      - name: Compare every kernel with the recorded digests
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER: ${{ matrix.emulator }}
+        run: |
+          cargo test -p rgsafemath-core --test kernel_bits --test certified_hard_cases
+          cargo test -p rgsafemath-core --no-default-features --test kernel_bits --test certified_hard_cases
+          cargo test -p rgsafemath-core --lib -- eft:: exact:: scan::
+      - name: Compare the Highway kernels with the Rust kernels
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libhwy-dev pkg-config
+          cargo build --release -p rgsafemath-capi
+          c++ -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Iinclude -Iintegrations/highway $(pkg-config --cflags libhwy) \
+            integrations/highway/rgsafemath_highway.cc integrations/highway/test_highway_rgsafemath.cc \
+            -Ltarget/release -lrgsafemath -Wl,-rpath,"$PWD/target/release" $(pkg-config --libs libhwy) \
+            -o /tmp/highway_test
+          /tmp/highway_test
+
+  certification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v6
+      - name: Constants and reference values match their derivation
+        run: |
+          uv run --script scripts/certify/kernel_tables_derive.py --check
+          uv run --script scripts/certify/hard_case_oracles.py --check
+          uv run --script scripts/fit_dispatch_prior.py --check
+      - name: Errors of the compiled library stay below the stated maxima
+        run: |
+          cargo build --release -p rgsafemath-capi
+          uv run --script scripts/certify/verify_ulp.py --lib target/release/librgsafemath.so --out /tmp/ulp_report.json
+          uv run --script scripts/certify/audit_v020_binary_ulp.py target/release/librgsafemath.so /tmp/binary_ulp_audit.json
+      - name: Exact products and slices equal independent references
+        run: uv run --script scripts/certify/exact_product_oracle.py target/release/librgsafemath.so --seconds 90
+
   cmake-and-meson:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install build systems, gfortran, and OpenMPI
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build meson gfortran libopenmpi-dev openmpi-bin
+      - name: Install build systems, gfortran, OpenMPI, and Google Highway
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build meson pkg-config gfortran libopenmpi-dev openmpi-bin libhwy-dev
       - name: CMake build and test
         run: |
-          cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DRGSAFEMATH_WITH_MPI=ON
+          cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DRGSAFEMATH_WITH_MPI=ON -DRGSAFEMATH_WITH_HIGHWAY=ON
           cmake --build build-cmake
           ctest --test-dir build-cmake --output-on-failure
       - name: Meson build and test
         run: |
-          meson setup build-meson . --buildtype=release -Dwith_mpi=enabled
+          meson setup build-meson . --buildtype=release -Dwith_mpi=enabled -Dwith_highway=enabled
           meson compile -C build-meson
           meson test -C build-meson --print-errorlogs
 

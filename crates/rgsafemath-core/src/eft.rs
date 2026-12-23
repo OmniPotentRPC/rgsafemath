@@ -397,19 +397,74 @@ fn software_fma(a: f64, b: f64, c: f64) -> f64 {
     combine(sa ^ sb, prod, ea + eb, sc, mc as u128, ec)
 }
 
-/// Fused multiply-add helper that uses hardware/std `f64::mul_add` when `std`
-/// is enabled and falls back to exact Dekker/Boldo--Melquiond software FMA in `no_std`.
+/// Whether `f64::mul_add` is known to round once on every CPU that can run this build.
+///
+/// It compiles to the instruction, or to a call of `fma` in the C library where the build
+/// does not assume the instruction. That call is right in glibc. On Windows it may round
+/// incorrectly, and musl drops the sign of a product that underflows when `c` is zero.
+#[cfg(feature = "std")]
+const MUL_ADD_ROUNDS_ONCE: bool = cfg!(any(
+    target_feature = "fma",
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "powerpc64",
+    target_arch = "riscv64",
+    target_arch = "s390x",
+    all(target_env = "gnu", not(windows)),
+));
+
+#[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+#[inline]
+#[target_feature(enable = "fma")]
+fn fma_instruction(a: f64, b: f64, c: f64) -> f64 {
+    a.mul_add(b, c)
+}
+
+/// Fused multiply-add that rounds once everywhere: `f64::mul_add` under `std`, and the
+/// exact Dekker/Boldo--Melquiond software FMA under `no_std` and where `f64::mul_add`
+/// cannot be trusted.
 #[inline(always)]
 pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
     #[cfg(feature = "std")]
-    {
-        a.mul_add(b, c)
+    if MUL_ADD_ROUNDS_ONCE {
+        return a.mul_add(b, c);
     }
-    #[cfg(not(feature = "std"))]
-    {
-        exact_fma_ro(a, b, c)
+    #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+    if std::is_x86_feature_detected!("fma") {
+        // Safety: the CPU has the instruction.
+        return unsafe { fma_instruction(a, b, c) };
     }
+    exact_fma_ro(a, b, c)
 }
+
+/// Public entry of a scalar kernel whose body is an `#[inline(always)]` function.
+///
+/// Without the `fma` target feature, `f64::mul_add` is a call into `libm`. On such an
+/// x86-64 build the entry carries a second copy of the body compiled with `fma` and
+/// runs it when the CPU has the instruction. Both copies perform the same IEEE-754
+/// operations in the same order, so they return the same bits.
+macro_rules! fma_dispatch {
+    ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty => $body:ident;) => {
+        $(#[$meta])*
+        #[inline]
+        #[must_use]
+        pub fn $name($($arg: $ty),+) -> $ret {
+            #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+            {
+                #[target_feature(enable = "fma")]
+                fn with_fma($($arg: $ty),+) -> $ret {
+                    $body($($arg),+)
+                }
+                if std::is_x86_feature_detected!("fma") {
+                    // Safety: runtime check confirmed hardware FMA.
+                    return unsafe { with_fma($($arg),+) };
+                }
+            }
+            $body($($arg),+)
+        }
+    };
+}
+pub(crate) use fma_dispatch;
 
 /// FMA error-free two-product (Algorithm 3.5 of Ogita, Rump & Oishi 2005).
 ///
@@ -418,22 +473,18 @@ pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
 /// Under `no_std`, [`two_prod`] returns that same residual.
 #[inline(always)]
 pub fn two_prod_fma(a: f64, b: f64) -> (f64, f64) {
-    #[cfg(feature = "std")]
-    {
+    if cfg!(feature = "std") {
         let p = a * b;
-        let e = a.mul_add(b, -p);
-        (p, e)
-    }
-    #[cfg(not(feature = "std"))]
-    {
+        (p, fma_f64(a, b, -p))
+    } else {
         two_prod(a, b)
     }
 }
 
 /// Boldo--Melquiond (IEEE TC 2008, Algorithm 5.4) round-to-odd exact software
 /// FMA returning the bitwise-exact IEEE-754 fused multiply-add `fma(a, b, c)`
-/// without hardware FMA instructions on normal inputs in range, falling back
-/// to `f64::mul_add` (under `std`) or `software_fma` (under `no_std`) on extreme exponents.
+/// without hardware FMA instructions on normal inputs in range. For extreme exponents
+/// it falls back to `f64::mul_add` where that rounds once, and to integers elsewhere.
 #[inline]
 pub fn exact_fma_ro(a: f64, b: f64, c: f64) -> f64 {
     #[inline(always)]
@@ -445,13 +496,10 @@ pub fn exact_fma_ro(a: f64, b: f64, c: f64) -> f64 {
     #[inline(always)]
     fn fallback(a: f64, b: f64, c: f64) -> f64 {
         #[cfg(feature = "std")]
-        {
-            a.mul_add(b, c)
+        if MUL_ADD_ROUNDS_ONCE {
+            return a.mul_add(b, c);
         }
-        #[cfg(not(feature = "std"))]
-        {
-            software_fma(a, b, c)
-        }
+        software_fma(a, b, c)
     }
 
     let ua = a.to_bits();
@@ -2042,15 +2090,9 @@ pub fn verify_no_fp_contraction() -> bool {
         return false;
     }
 
-    // Round-to-odd exact FMA must match Dekker exact residual (and hardware FMA under std).
-    let fma_sw = exact_fma_ro(a, a, -p_d);
-    if fma_sw.to_bits() != e_d.to_bits() {
-        return false;
-    }
-    #[cfg(feature = "std")]
-    {
-        let fma_hw = a.mul_add(a, -p_d);
-        if fma_hw.to_bits() != fma_sw.to_bits() {
+    // Round-to-odd exact FMA and the FMA of the kernels must match Dekker's exact residual.
+    for fma in [exact_fma_ro(a, a, -p_d), fma_f64(a, a, -p_d)] {
+        if fma.to_bits() != e_d.to_bits() {
             return false;
         }
     }
@@ -2176,6 +2218,34 @@ mod tests {
                 a.mul_add(b, c).to_bits(),
                 "mismatch on ({a}, {b}, {c})"
             );
+        }
+    }
+
+    #[test]
+    fn every_fma_rounds_once() {
+        const EXPONENT: u64 = 0x7ff << 52;
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..30_000 {
+            let [a, b, c] = [next(), next(), next()].map(f64::from_bits);
+            let p = a * b;
+            let c = match i % 3 {
+                0 => c,
+                1 => -p,
+                _ => f64::from_bits((p.to_bits() & EXPONENT) | (c.to_bits() & !EXPONENT)),
+            };
+            let want = software_fma(a, b, c);
+            for got in [fma_f64(a, b, c), exact_fma_ro(a, b, c)] {
+                assert!(
+                    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                    "fma({a:e}, {b:e}, {c:e}) = {want:e}, not {got:e}"
+                );
+            }
         }
     }
 

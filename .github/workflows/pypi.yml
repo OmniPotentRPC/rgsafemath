@@ -247,7 +247,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-emscripten
+          targets: wasm32-unknown-unknown,wasm32-unknown-emscripten
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"

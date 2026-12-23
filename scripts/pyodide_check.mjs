@@ -21,29 +21,20 @@ if (!wheel || !nativePath || !agreePath || !figurePath || !outDir) {
   process.exit(2);
 }
 
-const numericKeys = [
-  "verify_no_fp_contraction",
-  "unit_roundoff",
-  "sum2",
-  "repro_sum",
-  "exact_sum",
-  "dot2",
-  "exact_dot",
-  "repro_dot",
-  "ozaki2_dot",
-  "ozaki2_dot_bound",
-  "gemm_dot2",
-  "exact_gemm",
-  "ozaki2_gemm",
-  "ozaki2_gemm_bound",
-  "exp_certified",
-  "ln_certified",
-  "erfcx_certified_slice",
-  "sinpi_certified",
-  "log1mexp",
-  "blue_norm2_rows",
-  "solve_quadratic_real",
-];
+const vendor = process.env.RGSAFEMATH_VENDOR;
+if (!vendor) {
+  console.error("RGSAFEMATH_VENDOR must hold the pinned chemparseplot and rgpycrumbs trees");
+  process.exit(2);
+}
+
+const platformKeys = new Set([
+  "topology_source",
+  "topology_avx2",
+  "topology_neon",
+  "topology_fma",
+  "gpu_error",
+  "jax_gpu_error",
+]);
 
 const native = JSON.parse(readFileSync(nativePath, "utf8"));
 mkdirSync(outDir, { recursive: true });
@@ -59,6 +50,8 @@ try {
   process.exit(1);
 }
 await pyodide.loadPackage(["micropip", "numpy"]);
+pyodide.FS.mkdirTree("/vendor");
+pyodide.FS.mount(pyodide.FS.filesystems.NODEFS, { root: vendor }, "/vendor");
 const wheelName = wheel.split("/").pop();
 pyodide.FS.writeFile(`/tmp/${wheelName}`, readFileSync(wheel));
 pyodide.FS.writeFile("/tmp/agree.py", readFileSync(agreePath));
@@ -82,6 +75,12 @@ buf.getvalue()
 const wasm = JSON.parse(wasmText);
 writeFileSync(`${outDir}/pyodide.json`, JSON.stringify(wasm, null, 2) + "\n");
 
+const numericKeys = Object.keys(native).filter((key) => !platformKeys.has(key));
+if (numericKeys.length !== 27) {
+  console.error("expected 27 kernel fields, got " + numericKeys.length);
+  console.error(numericKeys.join(", "));
+  process.exit(1);
+}
 const mismatches = [];
 for (const key of numericKeys) {
   if (JSON.stringify(wasm[key]) !== JSON.stringify(native[key])) {
@@ -96,8 +95,11 @@ for (const key of ["topology_avx2", "topology_neon", "topology_fma"]) {
     mismatches.push(key);
   }
 }
-if (!String(wasm.gpu_error || "").includes("WebAssembly")) {
-  mismatches.push("gpu_error");
+for (const key of ["gpu_error", "jax_gpu_error"]) {
+  const text = String(wasm[key] || "");
+  if (!text.includes("WebAssembly") || !text.includes("CUDA") || !text.includes("HIP")) {
+    mismatches.push(key);
+  }
 }
 if (mismatches.length) {
   console.error("Pyodide results differ: " + mismatches.join(", "));
@@ -107,12 +109,10 @@ if (mismatches.length) {
 console.log("kernels agree: " + numericKeys.length + " fields");
 console.log("topology " + wasm.topology_source);
 console.log("gpu " + wasm.gpu_error);
+console.log("jax " + wasm.jax_gpu_error);
 
 await pyodide.loadPackage(["matplotlib", "scipy"]);
 const figureLog = await pyodide.runPythonAsync(`
-import micropip
-await micropip.install(["pint", "click", "packaging", "rich"])
-await micropip.install(["chemparseplot", "rgpycrumbs"], deps=False)
 import io
 import contextlib
 import runpy

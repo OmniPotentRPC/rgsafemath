@@ -14,9 +14,10 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["abi3", "par"]
-# Native wheels keep the stable ABI. Cargo unifies features across targets,
-# so the wasm build turns this off with `--no-default-features` instead of a
-# target-specific dependency. abi3 is not available on Emscripten.
+# Native wheels keep abi3-py310. Cargo unifies features across targets, so
+# the wasm build passes `--no-default-features` instead of a target-specific
+# dependency. The pyemscripten tag is already cp314, so abi3 would not widen
+# Pyodide support.
 abi3 = ["pyo3/abi3-py310"]
 par = ["rgsafemath-core/par"]
 

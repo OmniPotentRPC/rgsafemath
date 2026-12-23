@@ -2493,7 +2493,8 @@ fn py_dlpack_repro_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f
 // `gil_used = false` parses on PyO3 0.26 with `abi3-py310`. The stable ABI
 // does not expose `PyUnstable_Module_SetGIL`, so the flag is a no-op there.
 // Array kernels still release the GIL through `Python::detach`.
-// The Emscripten build is not abi3 and must not import that unstable symbol.
+// This Emscripten build leaves the abi3 feature off, so the module must not
+// import that unstable symbol. The cp314 tag already names this interpreter.
 #[cfg_attr(not(target_os = "emscripten"), pymodule(gil_used = false))]
 #[cfg_attr(target_os = "emscripten", pymodule)]
 fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {

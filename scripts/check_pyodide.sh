@@ -54,7 +54,9 @@ if [[ ! -x "${VENV}/bin/python" ]]; then
   rm -rf "${VENV}"
   PY314="$(command -v python3.14 || true)"
   if [[ -z "${PY314}" ]]; then
-    PY314="$(uv python find 3.14)"
+    echo "CPython 3.14 is required for the native comparison." >&2
+    echo "Provide python3.14 in this environment." >&2
+    exit 1
   fi
   "${PY314}" -m venv "${VENV}"
 fi
@@ -63,9 +65,9 @@ VIRTUAL_ENV="${VENV}" "${VENV}/bin/maturin" develop --release | tee "${LOG_DIR}/
 "${VENV}/bin/python" scripts/pyodide_agree.py | tee "${LOG_DIR}/native.json"
 "${VENV}/bin/pytest" -q tests/python | tee "${LOG_DIR}/native_pytest.log"
 
-WHEEL="$(find dist -name 'rgsafemath-*-pyemscripten_*_wasm32.whl' -print -quit)"
+WHEEL="$(find dist -name 'rgsafemath-*-cp314-cp314-pyemscripten_2026_0_wasm32.whl' -print -quit)"
 if [[ -z "${WHEEL}" ]]; then
-  echo "no pyemscripten wheel in dist/" >&2
+  echo "no cp314-cp314-pyemscripten_2026_0_wasm32 wheel in dist/" >&2
   exit 1
 fi
 echo "wheel ${WHEEL}" | tee "${LOG_DIR}/wheel.txt"
@@ -75,12 +77,53 @@ path = pathlib.Path(sys.argv[1])
 print(hashlib.sha256(path.read_bytes()).hexdigest())
 PY
 
+# These commits import rgsafemath. Older PyPI releases of the same names do not.
+CHEM_SHA="8bde0bd7606596125a93283040e5694201f925ce"
+RG_SHA="2c166aaa731b94f4d3f69118818b4eacd1ba4537"
+VENDOR="${LOG_DIR}/vendor"
+
+fetch_src() {
+  local url="$1"
+  local dest="$2"
+  local tmp extracted
+  tmp="$(mktemp -d)"
+  curl -fsSL "${url}" -o "${tmp}/src.tar.gz"
+  tar -xzf "${tmp}/src.tar.gz" -C "${tmp}"
+  extracted=""
+  local candidate
+  for candidate in "${tmp}"/*/; do
+    if [[ -d "${candidate}" ]]; then
+      extracted="${candidate%/}"
+      break
+    fi
+  done
+  if [[ -z "${extracted}" ]]; then
+    echo "archive did not expand for ${dest}" >&2
+    exit 1
+  fi
+  rm -rf "${dest}"
+  mkdir -p "$(dirname "${dest}")"
+  mv "${extracted}" "${dest}"
+  rm -rf "${tmp}"
+}
+
+if [[ ! -f "${VENDOR}/chemparseplot/chemparseplot/__init__.py" ]]; then
+  fetch_src "https://github.com/HaoZeke/chemparseplot/archive/${CHEM_SHA}.tar.gz" \
+    "${VENDOR}/chemparseplot"
+fi
+if [[ ! -f "${VENDOR}/rgpycrumbs/rgpycrumbs/__init__.py" ]]; then
+  fetch_src "https://github.com/HaoZeke/rgpycrumbs/archive/${RG_SHA}.tar.gz" \
+    "${VENDOR}/rgpycrumbs"
+fi
+
 NODE_DIR="${ROOT}/.pyodide-node"
 mkdir -p "${NODE_DIR}"
 if [[ ! -d "${NODE_DIR}/node_modules/pyodide" ]]; then
-  npm --prefix "${NODE_DIR}" init -y >/dev/null
+  # `npm init` ignores `--prefix` and would write package.json in the repository.
+  # `npm install --prefix` creates that file in the prefix directory.
   npm --prefix "${NODE_DIR}" install pyodide@314.0.8
 fi
+RGSAFEMATH_VENDOR="${VENDOR}" \
 PYODIDE_ENTRY="${NODE_DIR}/node_modules/pyodide/pyodide.mjs" \
   node "${ROOT}/scripts/pyodide_check.mjs" \
     "${ROOT}/${WHEEL}" \

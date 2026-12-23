@@ -172,6 +172,7 @@ fn runtime_isa() -> (bool, bool, bool, bool, bool) {
 
 // `wasm32-unknown-emscripten` is `unix`, but libhwloc is a native shared
 // library and a side module must not link `libdl` for it.
+// `wasm32-unknown-unknown` is not `unix`, so it takes the same fallback.
 #[cfg(all(feature = "std", unix, not(target_os = "emscripten")))]
 mod hwloc_dl {
     use super::HardwareTopology;

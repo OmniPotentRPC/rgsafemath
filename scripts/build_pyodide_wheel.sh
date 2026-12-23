@@ -19,12 +19,13 @@ fi
 export PATH="${HOME}/.local/bin:${PATH}"
 
 if ! command -v rustup >/dev/null 2>&1; then
-  echo "rustup is required to install the wasm32-unknown-emscripten target" >&2
+  echo "rustup is required to install the wasm targets" >&2
   exit 1
 fi
 
 # pyodide-build copies the target sysconfig into lib/pythonX.Y of the
 # isolated build env. That path only matches when the driver is CPython 3.14.
+# The interpreter comes from this environment. The script does not download one.
 ensure_python314() {
   local candidate ver
   for candidate in python3.14 python3; do
@@ -36,12 +37,9 @@ ensure_python314() {
       fi
     fi
   done
-  if ! command -v uv >/dev/null 2>&1; then
-    curl -LsSf https://astral.sh/uv/install.sh | sh >&2
-    export PATH="${HOME}/.local/bin:${PATH}"
-  fi
-  uv python install 3.14 >&2
-  uv python find 3.14
+  echo "CPython 3.14 is required to drive pyodide-build ${PYODIDE_BUILD_VERSION}." >&2
+  echo "Pyodide 314 uses that sysconfig path. Provide python3.14 in this environment." >&2
+  exit 1
 }
 
 PY="$(ensure_python314)"
@@ -62,9 +60,27 @@ if got < want:
 print(f"rustc {line[1]}")
 PY
 
-rustup target add wasm32-unknown-emscripten
+rustup target add wasm32-unknown-unknown wasm32-unknown-emscripten
 
-# uv's CPython is externally managed, and Ubuntu's resolvelib 1.0.1 is not generic.
+# `par` pulls Rayon. Neither wasm target can run those threads.
+refuse_par() {
+  local target="$1"
+  local log="${ROOT}/dist/par-${target}.log"
+  mkdir -p "${ROOT}/dist"
+  if cargo check --locked -p rgsafemath-core --target "${target}" --features par >"${log}" 2>&1; then
+    echo "feature par was accepted on ${target}" >&2
+    exit 1
+  fi
+  echo "par refused on ${target}"
+}
+refuse_par wasm32-unknown-unknown
+refuse_par wasm32-unknown-emscripten
+
+echo "wasm32-unknown-unknown core (std)"
+cargo build --locked --release -p rgsafemath-core --target wasm32-unknown-unknown
+echo "wasm32-unknown-unknown core (no_std)"
+cargo build --locked --release -p rgsafemath-core --target wasm32-unknown-unknown --no-default-features
+
 BUILD_VENV="${ROOT}/.venv-pyodide"
 if [[ ! -x "${BUILD_VENV}/bin/python" ]]; then
   "${PY}" -m venv "${BUILD_VENV}"
@@ -93,8 +109,16 @@ find dist -name 'rgsafemath-*-pyemscripten_*_wasm32.whl' -delete
 # side-module flags from the Pyodide cross-build environment.
 unset CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS
 echo "rustflags $(pyodide config get rustflags)"
-# Default features are abi3 and par. Emscripten has neither.
+# Default features are abi3 and par. The wheel leaves both off.
+# par needs host threads. abi3 would not widen the cp314 pyemscripten tag.
 # maturin reads this PEP 517 setting; a bare Cargo flag is not a config key.
 pyodide build "${ROOT}" --outdir "${ROOT}/dist" \
   -C build-args=--no-default-features
-find dist -name '*.whl' -print
+
+wheel="$(find dist -name 'rgsafemath-*-cp314-cp314-pyemscripten_2026_0_wasm32.whl' -print -quit)"
+if [[ -z "${wheel}" ]]; then
+  echo "no cp314-cp314-pyemscripten_2026_0_wasm32 wheel in dist/" >&2
+  find dist -name '*.whl' -print >&2
+  exit 1
+fi
+echo "wheel ${wheel}"

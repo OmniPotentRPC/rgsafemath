@@ -299,13 +299,28 @@ The driver is CPython 3.14 already present in the environment.
 =bash scripts/check_pyodide.sh= loads that wheel in Pyodide 314 and compares the
 kernels with a native build.
 
-The =par= feature is refused on the whole wasm family.
-=wasm32-unknown-unknown= cannot spawn a thread.
+The Pyodide wheel is built without =par=.
 Pyodide will not load a pthread side module.
-The sequential kernels run on both.
+=par= itself builds for both wasm targets.
+Rayon stays on native hosts.
+An Emscripten build with atomics runs those loops on =std::thread=
+when a second thread starts.
+Every other wasm build runs the same loops in order.
+=wasm32-unknown-unknown= cannot spawn a thread.
 =Instant::now= is not called on =wasm32-unknown-unknown=.
 The product bits do not depend on that clock.
-The kernels match the native build on the agreement set.
+simd128 is enabled for the wheel.
+It covers the lane kernels and =blue_norm2=.
+Each lane's product error is the correctly rounded software FMA.
+The kernels match the native build on the public numeric entries.
+
+=torch_ops=, =torch_autograd=, and =jax_ops= import on Pyodide.
+Pyodide 314 has no Torch wheel and no JAX wheel.
+Those operators evaluate the rgsafemath kernels
+on the arrays already in the page.
+=webgpu= asks for a device and for a binary64 shader.
+A missing device or a missing =f64= type raises =RuntimeError=.
+That call does not return a host result.
 
 CUDA and HIP are not in the WebAssembly build.
 =register_cuda_ops= and a CUDA =register_xla_ffi= raise =RuntimeError= before

@@ -44,7 +44,7 @@ export PATH="${emdir}:${PATH}"
 # Test executables are main modules. NODERAWFS lets them read the crate tests.
 # Keep these off the wheel build: that one must stay a side module.
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
-CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C link-arg=-sNODERAWFS=1 -C link-arg=-sALLOW_MEMORY_GROWTH=1" \
+CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C link-arg=-sNODERAWFS=1 -C link-arg=-sALLOW_MEMORY_GROWTH=1 -C target-feature=+simd128" \
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER=node \
   cargo test -p rgsafemath-core --target wasm32-unknown-emscripten --lib -- --test-threads=1 \
   | tee "${LOG_DIR}/wasm_lib_tests.log"
@@ -131,5 +131,31 @@ PYODIDE_ENTRY="${NODE_DIR}/node_modules/pyodide/pyodide.mjs" \
     "${ROOT}/scripts/pyodide_agree.py" \
     "${ROOT}/scripts/pyodide_figure.py" \
     "${LOG_DIR}" | tee "${LOG_DIR}/pyodide_check.log"
+
+PYODIDE_ENTRY="${NODE_DIR}/node_modules/pyodide/pyodide.mjs" \
+  node "${ROOT}/scripts/wasm_benefit.mjs" \
+    "${ROOT}/${WHEEL}" \
+    "${ROOT}/scripts/pyodide_entries.py" \
+    "${LOG_DIR}/wasm_entries.json" | tee "${LOG_DIR}/wasm_entries.log"
+"${VENV}/bin/python" "${ROOT}/scripts/pyodide_entries.py" > "${LOG_DIR}/native_entries.json"
+"${VENV}/bin/python" - "${LOG_DIR}/native_entries.json" "${LOG_DIR}/wasm_entries.json" <<'PY'
+import json, sys
+native = json.load(open(sys.argv[1]))
+wasm = json.load(open(sys.argv[2]))
+if native["numeric"] != wasm["numeric"]:
+    native_keys = set(native["numeric"])
+    wasm_keys = set(wasm["numeric"])
+    print("only native", sorted(native_keys - wasm_keys))
+    print("only wasm", sorted(wasm_keys - native_keys))
+    for key in sorted(native_keys & wasm_keys):
+        if native["numeric"][key] != wasm["numeric"][key]:
+            print("differ", key)
+            print(" native", native["numeric"][key])
+            print(" wasm", wasm["numeric"][key])
+    raise SystemExit(1)
+print(f"public numeric entries agree: {len(native['numeric'])}")
+PY
+
+bash "${ROOT}/scripts/check_wasm_surfaces.sh" | tee "${LOG_DIR}/wasm_surfaces.log"
 
 echo "pyodide check passed"

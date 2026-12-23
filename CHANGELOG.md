@@ -237,7 +237,9 @@ The one exception is the sign of a NaN, named under Fixed.
   - `sweep_hard_cases.c` covers the functions of one argument with 35 more intervals. `sweep_statistics.c` draws 10^7 to 10^8 samples from each of 45 boxes for the functions of two and three arguments.
 - **WebAssembly (`wasm32-unknown-unknown` and `wasm32-unknown-emscripten`):**
   - `scripts/build_pyodide_wheel.sh` builds the core for `wasm32-unknown-unknown` and a PEP 783 wheel for Pyodide 314 (`cp314-cp314-pyemscripten_2026_0_wasm32`). The driver is CPython 3.14.
-  - `Instant::now` is not called on `wasm32-unknown-unknown`. The `par` feature is refused on the whole wasm family.
+  - `Instant::now` is not called on `wasm32-unknown-unknown`. `par` builds on both wasm targets. Rayon stays on native hosts. WebAssembly runs those loops on `std::thread` when atomics are enabled, and in order otherwise. The Pyodide wheel stays sequential because Pyodide will not load a pthread side module.
+  - simd128 covers the lane kernels and `blue_norm2` when the target is built with `+simd128`. `simd_flags` bit 5 reports it. The product error of each lane still uses the correctly rounded software FMA.
+  - `torch_ops`, `torch_autograd`, and `jax_ops` call the rgsafemath kernels on NumPy arrays in Pyodide. Pyodide 314 has no Torch or JAX wheel. `webgpu` refuses a GPU kernel when there is no device or no binary64 shader, and it does not return a host result.
   - `register_cuda_ops` and a CUDA `register_xla_ffi` raise `RuntimeError` there. A stable library that reports CUDA is refused the same way.
 
 ### Changed

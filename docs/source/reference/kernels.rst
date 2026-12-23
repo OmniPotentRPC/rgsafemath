@@ -718,7 +718,8 @@ That reports ``TopologySource::CompileTime``.
 Selection follows the detected ISA.
 C11 exposes ``rgsafemath_hardware_topology`` for topology snapshots.
 Its ``source`` is 0 compile time, 1 sysfs, or 2 hwloc.
-Its ``simd_flags`` bits are 0 avx512f, 1 avx512vnni, 2 avx2, 3 fma, 4 neon.
+Its ``simd_flags`` bits are 0 avx512f, 1 avx512vnni, 2 avx2, 3 fma,
+4 neon, and 5 simd128.
 C11 also exposes ``rgsafemath_dispatcher_reset``.
 ``rgsafemath_dispatcher_set_policy`` takes 0 analytical or 1 Bayesian LCB.
 Code 2 selects Thompson sampling with seed ``0x5A17C0DE``.

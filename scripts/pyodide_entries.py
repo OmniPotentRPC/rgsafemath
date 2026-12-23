@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Call every public rgsafemath entry and print hex results.
+
+``hardware_topology`` and ``dispatcher_stats`` are included and marked
+platform facts. A later comparison ignores those two objects.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+
+import numpy as np
+
+import rgsafemath as sm
+
+PLATFORM = {"hardware_topology", "dispatcher_stats"}
+
+
+def pack(value):
+    if isinstance(value, dict):
+        return {str(key): pack(item) for key, item in value.items()}
+    if isinstance(value, np.ndarray):
+        flat = np.ascontiguousarray(value)
+        if np.issubdtype(flat.dtype, np.floating):
+            return [float(item).hex() for item in flat.reshape(-1)]
+        if np.issubdtype(flat.dtype, np.integer):
+            return [int(item) for item in flat.reshape(-1)]
+        return [pack(item) for item in flat.reshape(-1)]
+    if isinstance(value, (list, tuple)):
+        return [pack(item) for item in value]
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (np.floating, float)):
+        return float(value).hex()
+    if isinstance(value, (np.integer, int)):
+        return int(value)
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return None
+    raise TypeError(f"cannot pack {type(value)!r}")
+
+
+def calls() -> dict:
+    x = np.array([1.0e16, 1.0, -1.0e16, 0.5], dtype=np.float64)
+    y = np.array([1.0, 2.0, 3.0, 0.25], dtype=np.float64)
+    a = np.array([[2.0, 0.5], [0.5, 2.0]], dtype=np.float64)
+    b = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
+    eye = np.eye(2, dtype=np.float64)
+    vec = np.array([0.25, -0.5], dtype=np.float64)
+    bits = np.array([0x3F80, 0x4000], dtype=np.uint16)
+    half = np.array([1.0, 2.0], dtype=np.float16)
+    indptr = np.array([0, 2, 4], dtype=np.uintp)
+    indices = np.array([0, 1, 0, 1], dtype=np.uintp)
+    data = np.array([1.0e16, 1.0, 2.0, 3.0], dtype=np.float64)
+    csr_x = np.array([[1.0], [-1.0e16]], dtype=np.float64)
+    csr_b = np.array([[0.0], [-3.0e16]], dtype=np.float64)
+    rows = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.uint16)
+    ordered = sm.OrderedF64(1, 2, "sum")
+    ordered.push(0, 1.0)
+    ordered.push(1, 0.5)
+    wire = ordered.to_wire()
+    k_mat = np.array([[2.0, 0.1], [0.1, 2.0]])
+    noise = np.array([0.2, 0.2])
+    b_mat = np.eye(2)
+    x_mat = np.linalg.solve(k_mat, b_mat)
+    # m_rhs is 2, so the starred diagonal has length 1.
+    k_star = np.array([1.0])
+    chol = np.linalg.cholesky(k_mat)
+    return {
+        "__version__": lambda: sm.__version__,
+        "OrderedF64": lambda: sm.OrderedF64.from_wire(wire).finish(),
+        "verify_no_fp_contraction": sm.verify_no_fp_contraction,
+        "unit_roundoff": sm.unit_roundoff,
+        "exact_fma": lambda: sm.exact_fma(1.0e16, 1.0, -1.0e16),
+        "sum2": lambda: sm.sum2(x),
+        "sum_k": lambda: sm.sum_k(x, 3),
+        "dot2": lambda: sm.dot2(x, y),
+        "dot2_dekker": lambda: sm.dot2_dekker(x, y),
+        "dot_k": lambda: sm.dot_k(x, y, 3),
+        "exact_sum": lambda: sm.exact_sum(x),
+        "exact_dot": lambda: sm.exact_dot(x, y),
+        "gemv_dot2": lambda: sm.gemv_dot2(a, vec),
+        "gemm_dot2": lambda: sm.gemm_dot2(a, b),
+        "gemm_exact_residual": lambda: sm.gemm_exact_residual(a, b, a @ b),
+        "hardware_topology": sm.hardware_topology,
+        "dispatcher_stats": sm.dispatcher_stats,
+        "dispatcher_reset": lambda: sm.dispatcher_reset() or "reset",
+        "dispatcher_set_policy": lambda: sm.dispatcher_set_policy("analytical", 0.25) or "set",
+        "exact_gemm": lambda: sm.exact_gemm(a, b, "bounded_limbs"),
+        "centered_crt_gemm_i64": lambda: sm.centered_crt_gemm_i64(
+            np.array([[1, 2], [3, 4]]), np.array([[5, 6], [7, 8]]), "zero"
+        ),
+        "goal_cert_gp_posterior": lambda: sm.goal_cert_gp_posterior(
+            k_mat, b_mat, x_mat, noise, k_star
+        ),
+        "goal_cert_unfinished_queries": lambda: sm.goal_cert_unfinished_queries(
+            k_mat, b_mat, x_mat, noise, k_star, 1.0e-6, 1.0e-6
+        ),
+        "goal_cert_pcg_refine": lambda: sm.goal_cert_pcg_refine(
+            k_mat, noise, chol, b_mat, k_star, 1.0e-6, 1.0e-6, 2
+        ),
+        "ozaki2_dot": lambda: sm.ozaki2_dot(x, y, False),
+        "ozaki2_gemm": lambda: sm.ozaki2_gemm(a, b, False),
+        "gram_upper_u64": lambda: sm.gram_upper_u64(rows),
+        "gram_upper_f64_simd": lambda: sm.gram_upper_f64_simd(rows),
+        "gram_upper_ozaki_ii": lambda: sm.gram_upper_ozaki_ii(rows),
+        "csr_dot2_residual": lambda: sm.csr_dot2_residual(indptr, indices, data, csr_x, csr_b),
+        "ln_certified": lambda: sm.ln_certified(2.0),
+        "ln1p_certified": lambda: sm.ln1p_certified(1.0e-8),
+        "exp_certified": lambda: sm.exp_certified(1.0),
+        "expm1_certified": lambda: sm.expm1_certified(1.0e-8),
+        "atan_certified": lambda: sm.atan_certified(1.0),
+        "half_minus_atan_over_pi": lambda: sm.half_minus_atan_over_pi(1.0e6),
+        "one_minus_sum": lambda: sm.one_minus_sum([0.5, 0.25]),
+        "erfcx_certified": lambda: sm.erfcx_certified(0.0),
+        "erfc_certified": lambda: sm.erfc_certified(0.0),
+        "erf_certified": lambda: sm.erf_certified(0.0),
+        "lambert_w0_certified": lambda: sm.lambert_w0_certified(0.5),
+        "lambert_wm1_certified": lambda: sm.lambert_wm1_certified(-0.1),
+        "phi1_certified": lambda: sm.phi1_certified(0.3),
+        "phi2_certified": lambda: sm.phi2_certified(0.3),
+        "sinpi_certified": lambda: sm.sinpi_certified(0.5),
+        "cospi_certified": lambda: sm.cospi_certified(0.5),
+        "log_add_exp_certified": lambda: sm.log_add_exp_certified(1.0, 2.0),
+        "log_sum_exp_certified": lambda: sm.log_sum_exp_certified(x),
+        "repro_sum": lambda: sm.repro_sum(x),
+        "repro_dot": lambda: sm.repro_dot(x, y),
+        "sum_f16": lambda: sm.sum_f16(half),
+        "sum_bf16": lambda: sm.sum_bf16(bits),
+        "repro_sum_f16": lambda: sm.repro_sum_f16(half),
+        "repro_sum_bf16": lambda: sm.repro_sum_bf16(bits),
+        "dot_f16": lambda: sm.dot_f16(half, half),
+        "dot_bf16": lambda: sm.dot_bf16(bits, bits),
+        "gemm_f16": lambda: sm.gemm_f16(half.reshape(2, 1), half.reshape(1, 2)),
+        "gemm_bf16": lambda: sm.gemm_bf16(bits.reshape(2, 1), bits.reshape(1, 2)),
+        "dlpack_sum2": lambda: sm.dlpack_sum2(x),
+        "dlpack_repro_sum": lambda: sm.dlpack_repro_sum(x),
+        "dlpack_dot2": lambda: sm.dlpack_dot2(x, y),
+        "dlpack_repro_dot": lambda: sm.dlpack_repro_dot(x, y),
+        "exp_certified_slice": lambda: sm.exp_certified_slice(vec),
+        "erfcx_certified_slice": lambda: sm.erfcx_certified_slice(vec),
+        "erfcx_deriv_slice": lambda: sm.erfcx_deriv_slice(vec, sm.erfcx_certified_slice(vec)),
+        "phi1_certified_slice": lambda: sm.phi1_certified_slice(vec),
+        "phi2_certified_slice": lambda: sm.phi2_certified_slice(vec),
+        "sinpi_certified_slice": lambda: sm.sinpi_certified_slice(vec),
+        "cospi_certified_slice": lambda: sm.cospi_certified_slice(vec),
+        "sincospi_certified": lambda: sm.sincospi_certified(0.25),
+        "sincospi_certified_slice": lambda: sm.sincospi_certified_slice(vec),
+        "sinhc_pair_certified": lambda: sm.sinhc_pair_certified(0.5),
+        "ldexp_f64": lambda: sm.ldexp_f64(1.5, -3),
+        "atan2_certified": lambda: sm.atan2_certified(1.0, 1.0),
+        "asin_certified": lambda: sm.asin_certified(0.5),
+        "acos_certified": lambda: sm.acos_certified(0.5),
+        "blue_norm2": lambda: sm.blue_norm2(vec),
+        "blue_norm2_rows": lambda: sm.blue_norm2_rows(a),
+        "angle_rad": lambda: sm.angle_rad(vec, y[:2]),
+        "acute_angle_rad": lambda: sm.acute_angle_rad(vec, y[:2]),
+        "subspace_angles_rad": lambda: sm.subspace_angles_rad(eye, eye),
+        "log1mexp": lambda: sm.log1mexp(1.0),
+        "log_sinh_positive": lambda: sm.log_sinh_positive(1.0),
+        "asinc_certified": lambda: sm.asinc_certified(0.5),
+        "asinc_deriv_certified": lambda: sm.asinc_deriv_certified(0.5),
+        "fast_acc_sum": lambda: sm.fast_acc_sum(x),
+        "exact_sum_sign": lambda: sm.exact_sum_sign(x),
+        "fab_sum": lambda: sm.fab_sum(x, 2),
+        "welford_stats": lambda: sm.welford_stats(x),
+        "chan_merge": lambda: sm.chan_merge(2, 1.0, 0.5, 2, 2.0, 0.25),
+        "ruiz_equilibrate": lambda: sm.ruiz_equilibrate(a, 5, 1.0e-8),
+        "solve_quadratic_real": lambda: sm.solve_quadratic_real(1.0, -3.0, 2.0),
+        "kahan_triangle_area": lambda: sm.kahan_triangle_area(3.0, 4.0, 5.0),
+        "comp_horner": lambda: sm.comp_horner([1.0, 2.0, 3.0], 0.5),
+        "comp_clenshaw": lambda: sm.comp_clenshaw([1.0, 2.0, 3.0], 0.5),
+        "robust_complex_div": lambda: sm.robust_complex_div(1.0, 2.0, 3.0, 4.0),
+        "safe_givens": lambda: sm.safe_givens(3.0, 4.0),
+        "mgs2_reorthogonalize": lambda: sm.mgs2_reorthogonalize(a),
+        "sym_gev_exact_residual": lambda: sm.sym_gev_exact_residual(a, eye, eye, np.array([2.0, 2.0])),
+        "sym_gev_exact_rayleigh": lambda: sm.sym_gev_exact_rayleigh(a, eye, vec),
+        "sym_gev_b_orthonormalize": lambda: sm.sym_gev_b_orthonormalize(eye, eye),
+        "sym_gev_subset_refine": lambda: sm.sym_gev_subset_refine(
+            eye, eye, eye, np.ones(2), 1, 1.0e-8
+        ),
+        "sym_gev_subset_refine_block2": lambda: sm.sym_gev_subset_refine_block2(
+            eye,
+            np.array([[1.0]]),
+            np.array([[1.0]]),
+            np.array([1.0]),
+            eye,
+            np.ones(2),
+            1,
+            1.0e-8,
+        ),
+        "ogita_aishima_sygev_refine": lambda: sm.ogita_aishima_sygev_refine(
+            eye, eye, eye, np.ones(2), 1, 1.0e-8
+        ),
+        "spd_solve_refine": lambda: sm.spd_solve_refine(a, vec, 2, 1.0e-10),
+    }
+
+
+def main() -> None:
+    table = calls()
+    public = list(sm.__all__)
+    missing = [name for name in public if name not in table]
+    extra = [name for name in table if name not in public]
+    if missing or extra:
+        raise SystemExit(f"entry table mismatch missing={missing} extra={extra}")
+    report = {"platform": {}, "numeric": {}}
+    errors = []
+    for name in public:
+        try:
+            packed = pack(table[name]())
+        except Exception as exc:
+            errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            continue
+        bucket = "platform" if name in PLATFORM else "numeric"
+        report[bucket][name] = packed
+    if errors:
+        raise SystemExit("entry calls failed:\n" + "\n".join(errors))
+    print(json.dumps(report, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

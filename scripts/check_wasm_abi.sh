@@ -141,4 +141,7 @@ rgs_run_fortran_wasm "${LOG_DIR}" "${LIB}" | tee "${LOG_DIR}/fortran_wasm.txt"
 
 bash "${ROOT}/scripts/check_wasm_integrations.sh"
 bash "${ROOT}/scripts/check_wasm_capnp_jax_torch.sh"
+bash "${ROOT}/scripts/run_enzyme_wasm.sh"
+bash "${ROOT}/scripts/run_mlir_wasm.sh"
+bash "${ROOT}/scripts/run_autotune_wasm.sh"
 echo "wasm abi check passed"

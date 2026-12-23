@@ -329,9 +329,10 @@ jobs:
         run: bash scripts/check_pyodide.sh
       - name: Install LFortran 0.71.0
         run: bash scripts/install_lfortran_071.sh
-      - name: WebAssembly ABI, collectives, integrations, Cap'n Proto, XLA FFI, and Torch stable ABI
+      - name: WebAssembly ABI, Enzyme, MLIR, autotune, Cap'n Proto, XLA FFI, and Torch
         run: |
           set -euo pipefail
+          python3 -m pip install numpy
           export LFORTRAN="${HOME}/.local/lfortran/bin/lfortran"
           bash scripts/check_wasm_abi.sh
           grep -q 'Fortran rgsafemath tests PASSED' dist/pyodide-logs/fortran_wasm.txt

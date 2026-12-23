@@ -16,23 +16,17 @@ note() {
 
 note "integrations probe $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-note "autotune: integrations/autotune tunes host ISA and GPU profiles."
+note "autotune execution is scripts/run_autotune_wasm.sh."
 if python3 -m py_compile integrations/autotune/emit_profiles.py >>"${LOG}" 2>&1; then
-  note "autotune emit_profiles.py parses. BLOCKER: it does not build a WebAssembly kernel."
+  note "autotune emit_profiles.py parses."
 else
   note "BLOCKER autotune: emit_profiles.py did not parse."
+  exit 1
 fi
 
-note "BLOCKER enzyme: integrations/enzyme/test_enzyme_ad.cpp calls __enzyme_autodiff. No Enzyme LLVM plugin for wasm32-unknown-emscripten is installed. The header include/rgsafemath_enzyme.h is compiled by tests/c_abi_test.c."
+note "enzyme execution is scripts/run_enzyme_wasm.sh."
 
-if command -v mlir-opt >/dev/null 2>&1; then
-  note "mlir-opt is on PATH."
-  if mlir-opt --version >>"${LOG}" 2>&1; then
-    note "BLOCKER mlir: integrations/mlir/rgsafemath_kernels.mlir is not lowered or executed for wasm by this toolchain."
-  fi
-else
-  note "BLOCKER mlir: mlir-opt is not on PATH."
-fi
+note "mlir execution is scripts/run_mlir_wasm.sh."
 
 note "BLOCKER jax_ffi cuda: integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu is CUDA device code."
 note "BLOCKER gpu_ozaki: the files under integrations/gpu_ozaki are CUDA, HIP, or host AMX/VNNI sources. A browser cannot load them."

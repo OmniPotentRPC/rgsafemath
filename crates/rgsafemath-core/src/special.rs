@@ -61,7 +61,7 @@ pub(crate) fn dd_mul<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
 }
 
 #[inline(always)]
-fn dd_div<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
+pub(crate) fn dd_div<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
     let q1 = a.0 / b.0;
     let (p_hi, p_lo) = q1.two_prod(b.0);
     let (r_hi, r_lo) = two_sum(a.0, -p_hi);

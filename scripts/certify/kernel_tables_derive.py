@@ -202,7 +202,7 @@ KERNELS = {
     # x mu(x) with t = 1 / x^2 and x >= 8
     "stirling": Kernel(
         lambda j: mp.bernoulli(2 * j + 2) / ((2 * j + 1) * (2 * j + 2)),
-        words=(1,),
+        words=(2,),
         tail=8,
         lo=mp.mpf(0),
         hi=mp.mpf(1) / 64,
@@ -411,7 +411,8 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
         "statistics.rs": {
             "LN_GAMMA_HEAD": array(labelled_leading("ln_gamma")),
             "LN_GAMMA_TAIL": tail("ln_gamma"),
-            "STIRLING": array(labelled_leading("stirling") + labelled_tail("stirling")),
+            **pair("STIRLING_FIRST", "stirling", 0),
+            "STIRLING_TAIL": tail("stirling"),
             **two_words("HALF_LN_2PI", constants["HALF_LN_2PI"]),
             **two_words("HALF_LN_HALF_PI", constants["HALF_LN_HALF_PI"]),
             "LN_GAMMA_MAX_ARGUMENT": f"f64::from_bits({constants['LN_GAMMA_MAX_ARGUMENT'][0]})",

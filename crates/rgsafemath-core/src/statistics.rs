@@ -24,7 +24,7 @@
 use crate::eft::{fma_dispatch, fma_f64};
 use crate::elem::{abs_f64, ln_dd};
 use crate::lanes::{fast_two_sum, two_sum};
-use crate::special::{abs_sinpi_dd, dd_add, dd_mul, horner_dd};
+use crate::special::{abs_sinpi_dd, dd_add, dd_div, dd_mul, horner_dd};
 
 /// `sum_k c[k] x^k` for a number of terms that is a multiple of 4, as four interleaved
 /// Horner schemes in `x^4`.
@@ -87,19 +87,21 @@ const LN_GAMMA_TAIL: [u64; 20] = [
     0x3e30_4481_a870_8910, // z^24
 ];
 
-/// Coefficients of the correction `mu(x)` of Stirling's formula in odd powers of `1/x`: `1/12`,
-/// followed by minimax coefficients for `x >= 8`
+/// `1/12` to ~106 bits, the first coefficient of the correction `mu(x)` of Stirling's
+/// formula in odd powers of `1/x`.
+const STIRLING_FIRST_HI: f64 = f64::from_bits(0x3fb5_5555_5555_5555);
+const STIRLING_FIRST_LO: f64 = f64::from_bits(0x3c55_5555_5555_5555);
+/// Minimax coefficients of the terms that follow, for `x >= 8`
 /// (`scripts/certify/kernel_tables_derive.py`).
-const STIRLING: [u64; 9] = [
-    0x3fb5_5555_5555_5555, // x^-1
-    0xbf66_c16c_16c0_16ca, // x^-3
-    0x3f4a_019f_fe02_8839, // x^-5
-    0xbf43_8100_155a_70d9, // x^-7
-    0x3f4b_5e1f_b1fe_8bdb, // x^-9
-    0xbf50_c03c_338a_4939, // x^-11
-    0xbfaf_62f4_5be8_3e82, // x^-13
-    0x4005_1a90_409f_2fc2, // x^-15
-    0xc045_453a_15be_3090, // x^-17
+const STIRLING_TAIL: [u64; 8] = [
+    0xbf66_c16c_16c1_6c12, // x^-3
+    0x3f4a_01a0_1a00_ffcc, // x^-5
+    0xbf43_8138_11b8_3b61, // x^-7
+    0x3f4b_951b_b605_08c7, // x^-9
+    0xbf5f_69c0_6672_774e, // x^-11
+    0x3f7a_2695_b2b8_fb48, // x^-13
+    0xbf9c_73b6_8120_5858, // x^-15
+    0x3fbc_54b7_4e7b_7f52, // x^-17
 ];
 
 /// `ln(2 pi) / 2` to ~106 bits.
@@ -127,13 +129,20 @@ fn ln_gamma_near_two(z: f64) -> (f64, f64) {
 }
 
 /// `mu(x) = ln Gamma(x) - (x - 1/2) ln(x) + x - ln(2 pi) / 2` for `x >= 8`, where it is at
-/// most 0.0105.
+/// most 0.0105. The absolute error is about `2^-70`.
 #[inline(always)]
-fn stirling_correction(x: f64) -> f64 {
-    let r = 1.0 / x;
-    let w = r * r;
-    let [first, rest @ ..] = &STIRLING;
-    r * fma_f64(w, polynomial(rest, w), f64::from_bits(*first))
+fn stirling_correction(x: (f64, f64)) -> (f64, f64) {
+    let r = dd_div((1.0, 0.0), x);
+    let (first, first_lo) = dd_mul(r, (STIRLING_FIRST_HI, STIRLING_FIRST_LO));
+    let w = r.0 * r.0;
+    (first, first_lo + r.0 * w * polynomial(&STIRLING_TAIL, w))
+}
+
+/// `c + mu` for a constant `c` of at least 0.1 in magnitude.
+#[inline(always)]
+fn add_correction((c, c_lo): (f64, f64), (mu, mu_lo): (f64, f64)) -> (f64, f64) {
+    let (s, s_lo) = fast_two_sum(c, mu);
+    (s, s_lo + (c_lo + mu_lo))
 }
 
 /// `x (ln(x) - 1)` and `ln(x)` for `x >= 8`.
@@ -152,8 +161,8 @@ fn stirling_main(x: f64) -> ((f64, f64), (f64, f64)) {
 fn ln_gamma_stirling(x: f64) -> (f64, f64) {
     let (main, l) = stirling_main(x);
     let sum = dd_add(main, (-0.5 * l.0, -0.5 * l.1));
-    let constant = (HALF_LN_2PI_HI, HALF_LN_2PI_LO + stirling_correction(x));
-    dd_add(sum, constant)
+    let constant = (HALF_LN_2PI_HI, HALF_LN_2PI_LO);
+    dd_add(sum, add_correction(constant, stirling_correction((x, 0.0))))
 }
 
 /// `ln |Gamma(x)|` for `-18 < x < 8` and `|x| >= 2^-60`, infinite at a pole.
@@ -212,11 +221,8 @@ fn ln_gamma_reflected(x: f64) -> (f64, f64) {
     }
     let (main, l) = stirling_main(y);
     let sum = dd_add(dd_add(main, (0.5 * l.0, 0.5 * l.1)), ln_of_dd(s));
-    let constant = (
-        -HALF_LN_HALF_PI_HI,
-        stirling_correction(y) - HALF_LN_HALF_PI_LO,
-    );
-    let (hi, lo) = dd_add(sum, constant);
+    let constant = (-HALF_LN_HALF_PI_HI, -HALF_LN_HALF_PI_LO);
+    let (hi, lo) = dd_add(sum, add_correction(constant, stirling_correction((y, 0.0))));
     (-hi, -lo)
 }
 

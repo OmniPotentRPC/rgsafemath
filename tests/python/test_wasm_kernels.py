@@ -1,0 +1,59 @@
+"""Numeric agreement of the WebAssembly adapter kernels with rgsafemath."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import rgsafemath as sm
+from rgsafemath import wasm_kernels as wk
+from rgsafemath.webgpu import repro_sum as webgpu_repro_sum
+
+
+def test_reduction_matches_the_kernel_on_every_axis():
+    values = np.array([[1.0e16, 1.0, -1.0e16], [2.0, 3.0, 4.0]])
+    got = wk.jax_reduce("repro", values, 1, False, "repro")
+    want = np.array([sm.repro_sum(row) for row in values])
+    np.testing.assert_array_equal(got.view(np.uint64), want.view(np.uint64))
+    total = wk.jax_reduce("sum2", values, None, False, "accurate")
+    assert float(total) == sm.sum2(values.reshape(-1))
+    native = wk.jax_reduce("repro", values, 0, True, "native")
+    np.testing.assert_allclose(native, np.sum(values, axis=0, keepdims=True))
+
+
+def test_dot_and_complex_bilinear_sum():
+    left = np.array([1.0e16, 1.0, -1.0e16])
+    right = np.ones(3)
+    assert float(wk.jax_dot(left, right, 0, False, "repro")) == sm.repro_dot(left, right)
+    real = np.array([1.0, 2.0])
+    imag = np.array([3.0, 4.0])
+    data = real + 1j * imag
+    got = wk.torch_reduction(data, "sum2")
+    assert got.dtype == np.complex128
+    assert got.real == sm.sum2(real)
+    assert got.imag == sm.sum2(imag)
+
+
+def test_elementwise_rounds_once_to_float32():
+    values = np.array([0.0, 1.0], dtype=np.float32)
+    got = wk.torch_erfcx(values)
+    assert got.dtype == np.float32
+    want = sm.erfcx_certified_slice(values.astype(np.float64)).astype(np.float32)
+    np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+
+
+def test_torch_and_jax_names_match_on_small_inputs():
+    left = np.array([[1.0, 2.0], [3.0, 4.0]])
+    right = np.array([[5.0, 6.0], [7.0, 8.0]])
+    value, _bound = sm.ozaki2_gemm(left, right, certified=False)
+    np.testing.assert_array_equal(wk.torch_ozaki2_matmul(left, right), value)
+    residual = wk.torch_gemm_exact_residual(left, right, left @ right)
+    np.testing.assert_array_equal(residual, sm.gemm_exact_residual(left, right, left @ right))
+    grad = wk.sum2_grad(np.array(2.0), (2, 2))
+    assert grad.shape == (2, 2)
+    assert np.all(grad == 2.0)
+
+
+def test_webgpu_does_not_return_a_host_sum():
+    with pytest.raises(RuntimeError, match="No host result is substituted"):
+        webgpu_repro_sum(np.array([1.0, 2.0, 3.0]))

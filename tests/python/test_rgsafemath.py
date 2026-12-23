@@ -425,8 +425,13 @@ def test_concurrent_gil_release():
         out = sm.erfcx_certified_slice(x)
         return float(out[0])
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        got = [fut.result() for fut in (pool.submit(work, i) for i in range(4))]
+    if sys.platform == "emscripten":
+        # The Pyodide side module is built without pthreads. The four kernels
+        # still have to return the sequential results.
+        got = [work(i) for i in range(4)]
+    else:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            got = [fut.result() for fut in (pool.submit(work, i) for i in range(4))]
     assert got[0] == sm.sum2(x)
     assert got[1] == sm.repro_sum(x)
     assert got[2] == 1.0

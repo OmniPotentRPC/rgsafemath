@@ -168,6 +168,8 @@ def register_xla_ffi(
     actually reports.
     On WebAssembly a CUDA platform raises ``RuntimeError`` before that search.
     """
+    if sys.platform == "emscripten" and not _is_cuda_platform(platform):
+        return "wasm-inproc"
     cuda = _is_cuda_platform(platform)
     if cuda:
         require_gpu("JAX CUDA XLA FFI")
@@ -406,6 +408,10 @@ def repro_sum(
     mode: Literal["repro", "accurate", "native"] = "repro",
 ) -> jax.Array:
     """Bit-exact, order-independent reduction along `axis`."""
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_reduce
+
+        return jax_reduce("repro", x, axis, keepdims, mode)
     arr = jnp.asarray(x)
     if mode == "native":
         return jnp.sum(arr, axis=axis, keepdims=keepdims)
@@ -429,6 +435,10 @@ def sum2(
     mode: Literal["accurate", "repro", "native"] = "accurate",
 ) -> jax.Array:
     """106-bit compensated Ogita-Rump-Oishi reduction along `axis`."""
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_reduce
+
+        return jax_reduce("sum2", x, axis, keepdims, mode)
     arr = jnp.asarray(x)
     if mode == "native":
         return jnp.sum(arr, axis=axis, keepdims=keepdims)
@@ -456,6 +466,10 @@ def repro_dot(
     `mode="repro"` is the full-exponent exact dot, `mode="accurate"` is the
     106-bit `dot2` product, and `mode="native"` is `jnp.sum(x * y)`.
     """
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_dot
+
+        return jax_dot(x, y, axis, keepdims, mode)
     ax = jnp.asarray(x)
     ay = jnp.asarray(y)
     if ax.shape != ay.shape:
@@ -523,6 +537,10 @@ def _erfcx_jvp(primals, tangents):
 
 
 def erfcx(x: jax.Array) -> jax.Array:
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_erfcx
+
+        return jax_erfcx(x)
     arr = jnp.asarray(x)
     _require_registered_f64(arr, "erfcx", "rgsafemath_xla_erfcx_f64")
     return _erfcx_ffi(arr)
@@ -551,6 +569,10 @@ def _lambert_w0_jvp(primals, tangents):
 
 
 def lambert_w0(z: jax.Array) -> jax.Array:
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_lambert_w0
+
+        return jax_lambert_w0(z)
     arr = jnp.asarray(z)
     _require_registered_f64(arr, "lambert_w0", "rgsafemath_xla_lambert_w0_f64")
     return _lambert_w0_ffi(arr)
@@ -583,6 +605,10 @@ def _log_sum_exp_jvp(primals, tangents):
 
 
 def log_sum_exp(x: jax.Array) -> jax.Array:
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_log_sum_exp
+
+        return jax_log_sum_exp(x)
     arr = jnp.asarray(x)
     _require_registered_f64(arr, "log_sum_exp", "rgsafemath_xla_log_sum_exp_rows_f64")
     # One flattened row makes the rows kernel a full reduction. Reshape's
@@ -626,6 +652,10 @@ def _ozaki2_matmul_jvp(primals, tangents):
 
 
 def ozaki2_matmul(a: jax.Array, b: jax.Array) -> jax.Array:
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_ozaki2_matmul
+
+        return jax_ozaki2_matmul(a, b)
     a64 = jnp.asarray(a)
     b64 = jnp.asarray(b)
     _require_registered_f64(a64, "ozaki2_matmul", "rgsafemath_xla_ozaki2_matmul_batched_f64")
@@ -663,6 +693,10 @@ def matmul(
     mode: Literal["repro", "accurate", "native"] = "repro",
 ) -> jax.Array:
     """Drop-in matmul. Non-native modes use batched Ozaki Scheme II GEMM."""
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_matmul
+
+        return jax_matmul(a, b, mode)
     if mode == "native":
         return jnp.matmul(jnp.asarray(a), jnp.asarray(b))
     if mode not in ("repro", "accurate"):

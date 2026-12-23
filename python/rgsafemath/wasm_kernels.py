@@ -1,0 +1,219 @@
+"""rgsafemath kernels for arrays Pyodide already has.
+
+Torch and JAX are not installed in Pyodide 314. These functions are what the
+``torch_ops`` and ``jax_ops`` entry points call there. Reductions and dots are
+binary64. Elementwise specials are evaluated in binary64 and rounded once to
+float32 or float16 when that is the input dtype.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+import rgsafemath as sm
+
+
+def _array(value) -> np.ndarray:
+    data = getattr(value, "_array", None)
+    if data is not None:
+        return np.asarray(data)
+    return np.asarray(value)
+
+
+def _f64(value) -> np.ndarray:
+    return np.asarray(_array(value), dtype=np.float64)
+
+
+def _axes(ndim: int, axis) -> tuple[int, ...]:
+    if axis is None:
+        return tuple(range(ndim))
+    if isinstance(axis, tuple):
+        if len(axis) == 0:
+            return ()
+        return tuple(int(item) % ndim for item in axis)
+    return (int(axis) % ndim,)
+
+
+def _reduce_rows(values: np.ndarray, axis, keepdims: bool, row_fn) -> np.ndarray:
+    values = np.asarray(values, dtype=np.float64)
+    if values.ndim == 0:
+        return np.asarray(row_fn(values.reshape(1)), dtype=np.float64)
+    axes = _axes(values.ndim, axis)
+    if not axes:
+        return values.copy()
+    keep = [index for index in range(values.ndim) if index not in set(axes)]
+    moved = np.transpose(values, keep + list(axes))
+    width = 1
+    for index in axes:
+        width *= values.shape[index]
+    rows = np.ascontiguousarray(moved).reshape(-1, width)
+    out = np.empty(rows.shape[0], dtype=np.float64)
+    for index in range(rows.shape[0]):
+        out[index] = row_fn(rows[index])
+    out = out.reshape(tuple(values.shape[index] for index in keep))
+    if keepdims:
+        for index in sorted(axes):
+            out = np.expand_dims(out, index)
+    return out
+
+
+def _dot_rows(left: np.ndarray, right: np.ndarray, axis: int, keepdims: bool, row_fn) -> np.ndarray:
+    left = np.asarray(left, dtype=np.float64)
+    right = np.asarray(right, dtype=np.float64)
+    if left.shape != right.shape:
+        raise ValueError(f"dot operands differ: {left.shape} and {right.shape}")
+    if left.ndim == 0:
+        return np.asarray(row_fn(left.reshape(1), right.reshape(1)), dtype=np.float64)
+    axis = int(axis) % left.ndim
+    left_m = np.moveaxis(left, axis, -1)
+    right_m = np.moveaxis(right, axis, -1)
+    left_rows = np.ascontiguousarray(left_m).reshape(-1, left_m.shape[-1])
+    right_rows = np.ascontiguousarray(right_m).reshape(-1, right_m.shape[-1])
+    out = np.empty(left_rows.shape[0], dtype=np.float64)
+    for index in range(left_rows.shape[0]):
+        out[index] = row_fn(left_rows[index], right_rows[index])
+    out = out.reshape(left_m.shape[:-1])
+    if keepdims:
+        out = np.expand_dims(out, axis)
+    return out
+
+
+def _sum_kernel(mode: str):
+    if mode == "repro":
+        return sm.repro_sum
+    if mode in ("accurate", "sum2"):
+        return sm.sum2
+    raise ValueError("mode must be 'repro', 'accurate', or 'native'")
+
+
+def _dot_kernel(mode: str):
+    if mode == "repro":
+        return sm.repro_dot
+    if mode in ("accurate", "dot2"):
+        return sm.dot2
+    raise ValueError("mode must be 'repro', 'accurate', or 'native'")
+
+
+def jax_reduce(kind: str, values, axis, keepdims: bool, mode: str) -> np.ndarray:
+    if mode == "native":
+        return np.sum(_array(values), axis=axis, keepdims=keepdims, dtype=np.float64)
+    if kind == "sum2" and mode == "repro":
+        return jax_reduce("repro", values, axis, keepdims, "repro")
+    if kind == "repro" and mode == "accurate":
+        return jax_reduce("sum2", values, axis, keepdims, "accurate")
+    kernel_mode = "repro" if kind == "repro" or mode == "repro" else "accurate"
+    return _reduce_rows(_f64(values), axis, keepdims, _sum_kernel(kernel_mode))
+
+
+def jax_dot(left, right, axis: int, keepdims: bool, mode: str) -> np.ndarray:
+    if mode == "native":
+        return np.sum(_array(left) * _array(right), axis=axis, keepdims=keepdims, dtype=np.float64)
+    return _dot_rows(_f64(left), _f64(right), axis, keepdims, _dot_kernel(mode))
+
+
+def jax_erfcx(values) -> np.ndarray:
+    return sm.erfcx_certified_slice(_f64(values))
+
+
+def jax_lambert_w0(values) -> np.ndarray:
+    data = _f64(values)
+    out = np.empty(data.shape, dtype=np.float64)
+    for index, item in enumerate(data.reshape(-1)):
+        out.reshape(-1)[index] = sm.lambert_w0_certified(float(item))
+    return out
+
+
+def jax_log_sum_exp(values) -> np.ndarray:
+    return np.asarray(sm.log_sum_exp_certified(_f64(values).reshape(-1)), dtype=np.float64)
+
+
+def jax_ozaki2_matmul(left, right) -> np.ndarray:
+    value, _bound = sm.ozaki2_gemm(_f64(left), _f64(right), certified=False)
+    return value
+
+
+def jax_matmul(left, right, mode: str) -> np.ndarray:
+    if mode == "native":
+        return np.matmul(_array(left), _array(right))
+    if mode not in ("repro", "accurate"):
+        raise ValueError("mode must be 'repro', 'accurate', or 'native'")
+    return jax_ozaki2_matmul(left, right)
+
+
+def _complex_parts(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    return np.asarray(values.real, dtype=np.float64), np.asarray(values.imag, dtype=np.float64)
+
+
+def _bilinear_sum(values: np.ndarray, kernel) -> complex:
+    real, imag = _complex_parts(values.reshape(-1))
+    return complex(kernel(real), kernel(imag))
+
+
+def _bilinear_dot(left: np.ndarray, right: np.ndarray, kernel) -> complex:
+    left_r, left_i = _complex_parts(left.reshape(-1))
+    right_r, right_i = _complex_parts(right.reshape(-1))
+    real = kernel(np.concatenate((left_r, left_i)), np.concatenate((right_r, -right_i)))
+    imag = kernel(np.concatenate((left_r, left_i)), np.concatenate((right_i, right_r)))
+    return complex(real, imag)
+
+
+def _round_like(values: np.ndarray, source) -> np.ndarray:
+    dtype = _array(source).dtype
+    if dtype == np.float32:
+        return values.astype(np.float32)
+    if dtype == np.float16:
+        return values.astype(np.float16)
+    return values
+
+
+def torch_reduction(values, kind: str) -> np.ndarray:
+    data = _array(values)
+    kernel = sm.repro_sum if kind == "repro" else sm.sum2
+    if kind == "log_sum_exp":
+        kernel = sm.log_sum_exp_certified
+    if np.iscomplexobj(data):
+        if kind == "log_sum_exp":
+            raise TypeError("log_sum_exp does not accept complex values")
+        return np.asarray(_bilinear_sum(data, kernel), dtype=np.complex128)
+    return np.asarray(kernel(np.asarray(data, dtype=np.float64).reshape(-1)), dtype=np.float64)
+
+
+def torch_dot(left, right, kind: str) -> np.ndarray:
+    a = _array(left)
+    b = _array(right)
+    kernel = sm.repro_dot if kind == "repro" else sm.dot2
+    if np.iscomplexobj(a) or np.iscomplexobj(b):
+        return np.asarray(_bilinear_dot(a, b, kernel), dtype=np.complex128)
+    return np.asarray(
+        kernel(np.asarray(a, dtype=np.float64).reshape(-1), np.asarray(b, dtype=np.float64).reshape(-1)),
+        dtype=np.float64,
+    )
+
+
+def torch_erfcx(values) -> np.ndarray:
+    data = _f64(values)
+    return _round_like(sm.erfcx_certified_slice(data), values)
+
+
+def torch_erfcx_deriv(values, current) -> np.ndarray:
+    return _round_like(sm.erfcx_deriv_slice(_f64(values), _f64(current)), values)
+
+
+def torch_lambert_w0(values) -> np.ndarray:
+    return _round_like(jax_lambert_w0(values), values)
+
+
+def torch_ozaki2_matmul(left, right) -> np.ndarray:
+    return jax_ozaki2_matmul(left, right)
+
+
+def torch_gemm_exact_residual(left, right, target) -> np.ndarray:
+    return sm.gemm_exact_residual(_f64(left), _f64(right), _f64(target))
+
+
+def sum2_grad(grad, shape) -> np.ndarray:
+    return np.broadcast_to(np.asarray(grad, dtype=np.float64), shape).copy()
+
+
+def dot2_grad(grad, other) -> np.ndarray:
+    return np.asarray(grad, dtype=np.float64) * _f64(other)

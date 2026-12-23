@@ -28,12 +28,21 @@ import sys
 import numpy as np
 
 import rgsafemath as _sm
+from rgsafemath import wasm_kernels as _wk
 from rgsafemath._platform import refuse_cuda_stable_library, require_gpu
 
 # Pyodide does not ship Torch. The CUDA entry point still has to import,
 # and it raises before any library search. The schema bindings below need Torch.
+# On Emscripten the operators below compute with rgsafemath kernels on the
+# arrays the caller already has. A stand-in ``torch`` lets the adapter modules import.
 _WASM = sys.platform == "emscripten"
-if not _WASM:
+if _WASM:
+    from rgsafemath.wasm_torch import install as _install_torch_shim
+
+    _install_torch_shim()
+    import torch
+    from rgsafemath.torch_contract import DTYPE_POLICY, DeviceContractError
+else:
     import torch
 
     from rgsafemath import torch_autograd as _rgs_autograd
@@ -552,6 +561,8 @@ def _abstract_like(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 @_define_op("rgsafemath::sum2")
 def sum2_op(x: torch.Tensor) -> torch.Tensor:
+    if _WASM:
+        return _wk.torch_reduction(x, "sum2")
     route = _route((x,), "sum2", cuda_ok=True)
     storage, structural_zero = _prepare(x, "sum2", zero_short_circuit=True)
     if structural_zero:
@@ -604,6 +615,8 @@ _register_autograd(sum2_op, "rgsafemath::sum2", _sum2_backward, _sum2_setup_cont
 # ---------------------------------------------------------------------------
 @_define_op("rgsafemath::repro_sum")
 def repro_sum_op(x: torch.Tensor) -> torch.Tensor:
+    if _WASM:
+        return _wk.torch_reduction(x, "repro")
     route = _route((x,), "repro_sum", cuda_ok=True)
     storage, structural_zero = _prepare(x, "repro_sum", zero_short_circuit=True)
     if structural_zero:
@@ -654,6 +667,8 @@ _register_autograd(repro_sum_op, "rgsafemath::repro_sum", _sum2_backward, _sum2_
 # ---------------------------------------------------------------------------
 @_define_op("rgsafemath::dot2")
 def dot2_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    if _WASM:
+        return _wk.torch_dot(x, y, "dot2")
     route = _route((x, y), "dot2", cuda_ok=True)
     _require_same_shape(x, y, "dot2")
     left, _ = _prepare(x, "dot2", zero_short_circuit=False)
@@ -704,6 +719,8 @@ _register_autograd(dot2_op, "rgsafemath::dot2", _dot2_backward, _dot2_setup)
 # ---------------------------------------------------------------------------
 @_define_op("rgsafemath::repro_dot")
 def repro_dot_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    if _WASM:
+        return _wk.torch_dot(x, y, "repro")
     route = _route((x, y), "repro_dot", cuda_ok=True)
     _require_same_shape(x, y, "repro_dot")
     left, _ = _prepare(x, "repro_dot", zero_short_circuit=False)
@@ -751,6 +768,8 @@ _register_autograd(repro_dot_op, "rgsafemath::repro_dot", _dot2_backward, _dot2_
 # ---------------------------------------------------------------------------
 @_define_op("rgsafemath::erfcx")
 def erfcx_op(x: torch.Tensor) -> torch.Tensor:
+    if _WASM:
+        return _wk.torch_erfcx(x)
     route = _route((x,), "erfcx", cuda_ok=True)
     storage, _ = _prepare(x, "erfcx", zero_short_circuit=False)
     if route == "cuda" and _STABLE_LOADED and _STABLE_HAS_CUDA:
@@ -790,6 +809,8 @@ def _erfcx_setup(ctx, inputs, output):
 
 @_define_op("rgsafemath::erfcx_deriv")
 def erfcx_deriv_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    if _WASM:
+        return _wk.torch_erfcx_deriv(x, y)
     route = _route((x, y), "erfcx_deriv", cuda_ok=True)
     _require_same_shape(x, y, "erfcx_deriv")
     xs, _ = _prepare(x, "erfcx_deriv", zero_short_circuit=False)
@@ -874,6 +895,8 @@ _register_autograd(erfcx_op, "rgsafemath::erfcx", _erfcx_backward, _erfcx_setup)
 # ---------------------------------------------------------------------------
 @_define_op("rgsafemath::lambert_w0")
 def lambert_w0_op(z: torch.Tensor) -> torch.Tensor:
+    if _WASM:
+        return _wk.torch_lambert_w0(z)
     _route((z,), "lambert_w0", cuda_ok=False)
     storage, _ = _prepare(z, "lambert_w0", zero_short_circuit=False)
     if _STABLE_LOADED:
@@ -928,6 +951,8 @@ _register_autograd(lambert_w0_op, "rgsafemath::lambert_w0", _lambert_w0_backward
 # ---------------------------------------------------------------------------
 @_define_op("rgsafemath::log_sum_exp")
 def log_sum_exp_op(x: torch.Tensor) -> torch.Tensor:
+    if _WASM:
+        return _wk.torch_reduction(x, "log_sum_exp")
     _route((x,), "log_sum_exp", cuda_ok=False)
     storage, structural_zero = _prepare(x, "log_sum_exp", zero_short_circuit=True)
     if structural_zero:
@@ -967,6 +992,8 @@ _register_autograd(log_sum_exp_op, "rgsafemath::log_sum_exp", _lse_backward, _ls
 # ---------------------------------------------------------------------------
 @_define_op("rgsafemath::ozaki2_matmul")
 def ozaki2_matmul_op(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    if _WASM:
+        return _wk.torch_ozaki2_matmul(a, b)
     _route((a, b), "ozaki2_matmul", cuda_ok=False)
     _require_matmul_2d(a, b, "ozaki2_matmul")
     left, _ = _prepare(a, "ozaki2_matmul", zero_short_circuit=False)
@@ -1014,6 +1041,8 @@ _register_autograd(
 def gemm_exact_residual_op(
     a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
 ) -> torch.Tensor:
+    if _WASM:
+        return _wk.torch_gemm_exact_residual(a, b, c)
     _route((a, b, c), "gemm_exact_residual", cuda_ok=False)
     _require_matmul_2d(a, b, "gemm_exact_residual", c)
     aa, _ = _prepare(a, "gemm_exact_residual", zero_short_circuit=False)

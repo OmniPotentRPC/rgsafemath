@@ -35,6 +35,13 @@ because ``erfcx(x)`` was already rounded.
 
 from __future__ import annotations
 
+import sys
+
+if sys.platform == "emscripten":
+    from rgsafemath.wasm_torch import install as _install_torch_shim
+
+    _install_torch_shim()
+
 import torch
 
 _REAL_DTYPES = (

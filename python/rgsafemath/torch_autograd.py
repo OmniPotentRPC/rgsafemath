@@ -12,6 +12,13 @@ linearizes the registered backward for forward mode.
 
 from __future__ import annotations
 
+import sys
+
+if sys.platform == "emscripten":
+    from rgsafemath.wasm_torch import install as _install_torch_shim
+
+    _install_torch_shim()
+
 import torch
 import torch.autograd.forward_ad as _fwAD
 from torch._functorch.utils import enable_single_level_autograd_function
@@ -578,6 +585,12 @@ def _make_autograd_impl(op, info):
 
     return autograd_impl
 
+
+
+if sys.platform == "emscripten":
+    from rgsafemath.wasm_kernels import dot2_grad, sum2_grad
+
+    __all__ = ["dot2_grad", "install", "restore", "sum2_grad"]
 
 
 def install() -> None:

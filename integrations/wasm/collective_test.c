@@ -1,4 +1,5 @@
-/* One-rank and two-rank MPI and UCP collectives on the in-process transport.
+/* One-rank, two-rank, and four-rank MPI and UCP collectives.
+ * The transport is an in-process pthread mailbox, not host OpenMPI or UCX.
  * The one-rank Allreduce copies and does not call the user operation.
  */
 #include "rgsafemath.h"
@@ -157,12 +158,96 @@ static void test_two_rank_ucx(void) {
     check(a.am_st == UCS_OK && b.am_st == UCS_OK && a.am_out == 6.0, "two-rank ucp active-message reduce");
 }
 
+static void test_four_rank_mpi(void) {
+    rgsafemath_wasm_mpi_set_world(4);
+    rank_arg_t args[4];
+    memset(args, 0, sizeof(args));
+    args[0].rank = 0;
+    args[0].in[0] = 1.0e16;
+    args[0].n = 1;
+    args[1].rank = 1;
+    args[1].in[0] = 1.0;
+    args[1].n = 1;
+    args[2].rank = 2;
+    args[2].in[0] = -1.0e16;
+    args[2].n = 1;
+    args[3].rank = 3;
+    args[3].in[0] = 5.0;
+    args[3].n = 1;
+    pthread_t threads[4];
+    for (int i = 0; i < 4; ++i) {
+        pthread_create(&threads[i], NULL, mpi_rank, &args[i]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        pthread_join(threads[i], NULL);
+    }
+    check(args[0].rc == 0 && args[1].rc == 0 && args[2].rc == 0 && args[3].rc == 0 &&
+              args[0].out == 6.0 && args[1].out == 6.0 && args[2].out == 6.0 && args[3].out == 6.0,
+        "four-rank repro allreduce");
+    check(args[0].reduced == 6.0, "four-rank repro reduce at root");
+    rgsafemath_wasm_mpi_set_world(1);
+    rgsafemath_wasm_mpi_bind(0);
+}
+
+typedef struct ucx_arg4 {
+    int rank;
+    ucp_worker_h worker;
+    ucp_ep_h eps[4];
+    double in[2];
+    size_t n;
+    double tag_out;
+    ucs_status_t tag_st;
+} ucx_arg4_t;
+
+static void *ucx_rank4(void *raw) {
+    ucx_arg4_t *arg = (ucx_arg4_t *)raw;
+    arg->tag_st = rgsafemath_ucx_allreduce_repro_tag(
+        arg->worker, arg->eps, arg->rank, 4, 7, arg->in, arg->n, &arg->tag_out);
+    return NULL;
+}
+
+static void test_four_rank_ucx(void) {
+    ucp_worker_h workers[4];
+    ucx_arg4_t args[4];
+    memset(args, 0, sizeof(args));
+    for (int i = 0; i < 4; ++i) {
+        workers[i] = rgsafemath_wasm_ucp_worker();
+        args[i].rank = i;
+        args[i].worker = workers[i];
+        args[i].n = 1;
+    }
+    args[0].in[0] = 1.0e16;
+    args[1].in[0] = 1.0;
+    args[2].in[0] = -1.0e16;
+    args[3].in[0] = 5.0;
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            if (i != j) {
+                args[i].eps[j] = rgsafemath_wasm_ucp_ep(workers[j]);
+            }
+        }
+    }
+    pthread_t threads[4];
+    for (int i = 0; i < 4; ++i) {
+        pthread_create(&threads[i], NULL, ucx_rank4, &args[i]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        pthread_join(threads[i], NULL);
+    }
+    check(args[0].tag_st == UCS_OK && args[1].tag_st == UCS_OK && args[2].tag_st == UCS_OK &&
+              args[3].tag_st == UCS_OK && args[0].tag_out == 6.0 && args[1].tag_out == 6.0 &&
+              args[2].tag_out == 6.0 && args[3].tag_out == 6.0,
+        "four-rank ucp tag allreduce");
+}
+
 int main(void) {
     test_one_rank_does_not_call_the_op();
     test_one_rank_repro();
     test_two_rank_mpi();
+    test_four_rank_mpi();
     test_one_rank_ucx();
     test_two_rank_ucx();
+    test_four_rank_ucx();
     if (g_failures != 0) {
         fprintf(stderr, "%d collective checks failed\n", g_failures);
         return 1;

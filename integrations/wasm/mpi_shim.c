@@ -6,6 +6,7 @@
 #include <string.h>
 
 #define SLOT_N 48
+#define WORLD_MAX 4
 
 static int world_size = 1;
 static _Thread_local int world_rank = 0;
@@ -15,8 +16,8 @@ static int type_used[SLOT_N];
 static MPI_User_function *op_fn[SLOT_N];
 static int op_used[SLOT_N];
 
-static unsigned char *slot[2];
-static size_t slot_cap[2];
+static unsigned char *slot[WORLD_MAX];
+static size_t slot_cap[WORLD_MAX];
 static unsigned char *reduced;
 static size_t reduced_cap;
 static int reduce_rc;
@@ -127,7 +128,7 @@ static int collective(
         }
         return MPI_SUCCESS;
     }
-    if (world_size != 2 || world_rank < 0 || world_rank > 1) {
+    if (world_size > WORLD_MAX || world_rank < 0 || world_rank >= world_size) {
         return MPI_ERR_INTERN;
     }
     if (ensure(&slot[world_rank], &slot_cap[world_rank], bytes == 0 ? 1 : bytes) != MPI_SUCCESS) {
@@ -143,7 +144,9 @@ static int collective(
             reduce_rc = MPI_ERR_NO_MEM;
         } else if (bytes > 0) {
             memcpy(reduced, slot[0], bytes);
-            reduce_rc = apply(op, slot[1], reduced, count, datatype);
+            for (int rank = 1; rank < world_size && reduce_rc == MPI_SUCCESS; ++rank) {
+                reduce_rc = apply(op, slot[rank], reduced, count, datatype);
+            }
         }
     }
     barrier();

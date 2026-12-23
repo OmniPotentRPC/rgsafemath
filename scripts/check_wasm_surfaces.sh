@@ -59,6 +59,23 @@ node "${LOG}/collectives.js" >"${LOG}/collectives.txt" 2>&1
 note "mpi and ucp collectives ran"
 cat "${LOG}/collectives.txt"
 
+note "f6 four-rank in-process mpi and ucx mailbox"
+emcc -O2 -std=c11 -Iinclude -Iwasm/mpi -Iwasm/ucx \
+  -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
+  tests/wasm_collectives.c wasm/mpi/mpi_wasm.c wasm/ucx/ucp_wasm.c "${LIB}" \
+  -o "${LOG}/f6_collectives.js" >"${LOG}/f6-rank1-link.txt" 2>&1
+node "${LOG}/f6_collectives.js" 1 >"${LOG}/f6-rank1.txt" 2>&1
+note "f6 one-rank mailbox ran"
+cat "${LOG}/f6-rank1.txt"
+emcc -O2 -pthread -std=c11 -Wno-pthreads-mem-growth -Iinclude -Iwasm/mpi -Iwasm/ucx \
+  -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
+  -sPROXY_TO_PTHREAD -sPTHREAD_POOL_SIZE=8 \
+  tests/wasm_collectives.c wasm/mpi/mpi_wasm.c wasm/ucx/ucp_wasm.c "${PLIB}" \
+  -o "${LOG}/f6_collectives4.js" >"${LOG}/f6-rank4-link.txt" 2>&1
+node "${LOG}/f6_collectives4.js" 4 >"${LOG}/f6-rank4.txt" 2>&1
+note "f6 four-rank mailbox ran"
+cat "${LOG}/f6-rank4.txt"
+
 note "par on emscripten atomics"
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER=node \
@@ -81,23 +98,35 @@ try_lang() {
   fi
 }
 
-fortran_src="${LOG}/probe.f90"
-cat >"${fortran_src}" <<'EOF'
-program probe
-  implicit none
-  print *, "fortran"
-end program probe
-EOF
-if command -v flang >/dev/null 2>&1; then
-  try_lang fortran flang --target=wasm32-unknown-emscripten -c "${fortran_src}" -o "${LOG}/probe.o"
-elif command -v flang-new >/dev/null 2>&1; then
-  try_lang fortran flang-new --target=wasm32-unknown-emscripten -c "${fortran_src}" -o "${LOG}/probe.o"
-elif command -v lfortran >/dev/null 2>&1; then
-  try_lang fortran lfortran --target=wasm32-unknown-emscripten -c "${fortran_src}" -o "${LOG}/probe.o"
-else
-  note "BLOCKED fortran: no flang, flang-new, or lfortran on PATH"
-  { command -v gfortran && gfortran --version | head -n 1 && echo "gfortran has no wasm32-unknown-emscripten target"; } \
-    >"${LOG}/fortran.txt" 2>&1 || true
+fortran_src="${ROOT}/fortran/src/rgsafemath_ffi.f90"
+fortran_ok=0
+for compiler in flang flang-new lfortran; do
+  if ! command -v "${compiler}" >/dev/null 2>&1; then
+    note "fortran: ${compiler} is not on PATH"
+    continue
+  fi
+  for triple in wasm32-unknown-emscripten wasm32-unknown-unknown wasm32-wasi wasm32 wasm32-unknown-wasi; do
+    {
+      echo "compiler $(${compiler} --version | head -n 1)"
+      echo "triple ${triple}"
+      "${compiler}" --target="${triple}" -c "${fortran_src}" -o "${LOG}/fortran-${compiler}-${triple}.o"
+    } >"${LOG}/fortran-${compiler}-${triple}.txt" 2>&1 && fortran_ok=1 || true
+    if [[ "${fortran_ok}" -eq 1 && -f "${LOG}/fortran-${compiler}-${triple}.o" ]]; then
+      note "fortran: ${compiler} wrote an object for ${triple}"
+      break 2
+    fi
+    note "BLOCKED fortran ${compiler} ${triple}"
+    tail -n 8 "${LOG}/fortran-${compiler}-${triple}.txt" | tee -a "${LOG}/notes.txt"
+    fortran_ok=0
+  done
+done
+if [[ "${fortran_ok}" -ne 1 ]]; then
+  note "BLOCKED fortran: no compiler produced a wasm32-unknown-emscripten object"
+  if command -v lfortran >/dev/null 2>&1; then
+    lfortran --print-targets >"${LOG}/fortran-targets.txt" 2>&1 || true
+    note "lfortran registered targets:"
+    cat "${LOG}/fortran-targets.txt" | tee -a "${LOG}/notes.txt"
+  fi
 fi
 
 try_emcc() {
@@ -134,8 +163,48 @@ if [[ -f "${LOG}/cpu_etp.o" ]]; then
   fi
 fi
 
-try_emxx highway integrations/highway/rgsafemath_highway.cc
+if [[ -d /usr/include/hwy ]]; then
+  mkdir -p "${LOG}/hwy-inc"
+  ln -sfn /usr/include/hwy "${LOG}/hwy-inc/hwy"
+  if em++ -c -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway -I"${LOG}/hwy-inc" \
+      integrations/highway/rgsafemath_highway.cc -o "${LOG}/highway.o" >"${LOG}/highway.txt" 2>&1; then
+    note "highway compiled"
+  else
+    note "BLOCKED highway compile"
+    tail -n 12 "${LOG}/highway.txt" | tee -a "${LOG}/notes.txt"
+  fi
+else
+  note "BLOCKED highway: /usr/include/hwy is absent"
+fi
+if [[ -f "${LOG}/highway.o" && -d /usr/include/hwy ]]; then
+  targets="${LOG}/hwy_targets.cc"
+  if [[ ! -s "${targets}" ]]; then
+    curl -fsSL -o "${targets}" \
+      "https://raw.githubusercontent.com/google/highway/1.0.7/hwy/targets.cc" \
+      || true
+  fi
+  if [[ -s "${targets}" ]]; then
+    if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway -I"${LOG}/hwy-inc" \
+        -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
+        integrations/highway/rgsafemath_highway.cc \
+        integrations/highway/test_highway_rgsafemath.cc \
+        "${targets}" "${LIB}" \
+        -o "${LOG}/highway_wasm.js" >"${LOG}/highway-link.txt" 2>&1 \
+        && node "${LOG}/highway_wasm.js" >"${LOG}/highway-run.txt" 2>&1; then
+      note "highway ran"
+      cat "${LOG}/highway-run.txt" | tee -a "${LOG}/notes.txt"
+    else
+      note "BLOCKED highway link or run"
+      tail -n 20 "${LOG}/highway-link.txt" "${LOG}/highway-run.txt" 2>/dev/null | tee -a "${LOG}/notes.txt" || true
+    fi
+  else
+    note "BLOCKED highway: Highway 1.0.7 targets.cc was not downloaded"
+  fi
+fi
 try_emxx enzyme integrations/enzyme/test_enzyme_ad.cpp
+if [[ -f "${LOG}/enzyme.o" ]]; then
+  note "BLOCKED enzyme run: the translation unit compiled and no Enzyme LLVM plugin for wasm32-unknown-emscripten is linked, so __enzyme_autodiff was not executed"
+fi
 try_emxx capnp integrations/capnp/test_capnp_rgsafemath.cpp
 try_emcc mlir integrations/mlir/test_mlir_rgsafemath.c
 try_emxx torch_stable integrations/torch_stable/rgsafemath_stable.cpp

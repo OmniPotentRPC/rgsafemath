@@ -1,6 +1,6 @@
 /* In-process MPI used only by the WebAssembly collective test.
  * Native builds include the system <mpi.h> and never this file.
- * One rank copies. Two ranks run the user operation on pthread workers.
+ * One rank copies. Two or four ranks run the user operation on pthread workers.
  * A one-rank Allreduce does not call the user operation.
  */
 #ifndef RGSAFEMATH_WASM_MPI_H

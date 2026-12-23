@@ -133,111 +133,13 @@ rgs_cuda_inc() {
 rgs_probe_integration_headers() {
   local log="$1"
   local lib="$2"
-  local root gen inc hdr schema
+  local root
   root="$(rgs_root)"
   if [[ -f "${lib}" ]]; then
     lib="$(cd "$(dirname "${lib}")" && pwd)/$(basename "${lib}")"
   fi
 
-  if command -v capnp >/dev/null 2>&1 && [[ -f /usr/include/capnp/message.h && -f /usr/include/kj/io.h ]]; then
-    gen="${log}/capnp-gen"
-    inc="${log}/capnp-inc"
-    rm -rf "${gen}"
-    mkdir -p "${gen}" "${inc}"
-    ln -sfn /usr/include/capnp "${inc}/capnp"
-    ln -sfn /usr/include/kj "${inc}/kj"
-    if capnp compile -oc++:"${gen}" "${root}/schemas/rgsafemath.capnp" \
-        >"${log}/capnp-generate.txt" 2>&1 \
-        && hdr="$(find "${gen}" -name 'rgsafemath.capnp.h' -print -quit)" \
-        && schema="$(find "${gen}" -name 'rgsafemath.capnp.c++' -print -quit)" \
-        && em++ -c -O2 -std=c++20 -fexceptions -I"${root}/include" -I"$(dirname "${hdr}")" -I"${inc}" \
-            "${root}/integrations/capnp/test_capnp_rgsafemath.cpp" -o "${log}/capnp-test.o" \
-            >"${log}/capnp-compile.txt" 2>&1 \
-        && em++ -c -O2 -std=c++20 -fexceptions -I"${root}/include" -I"$(dirname "${hdr}")" -I"${inc}" \
-            "${schema}" -o "${log}/capnp-schema.o" \
-            >>"${log}/capnp-compile.txt" 2>&1; then
-      rgs_note "capnp translation unit compiled against the generated schema and the host headers"
-      if [[ -f "${lib}" ]] && em++ -O2 -std=c++20 -fexceptions -sDISABLE_EXCEPTION_CATCHING=0 \
-          -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
-          "${log}/capnp-test.o" "${log}/capnp-schema.o" "${lib}" \
-          -o "${log}/capnp.js" >"${log}/capnp-link.txt" 2>&1 \
-          && node "${log}/capnp.js" >"${log}/capnp-run.txt" 2>&1; then
-        rgs_note "capnp test ran"
-        cat "${log}/capnp-run.txt" | tee -a "${log}/notes.txt" || true
-      else
-        rgs_note "BLOCKED capnp run: wasm-ld reported undefined capnp:: symbols. The installed libcapnp.a is an x86-64 archive, so the test was not executed."
-        tail -n 8 "${log}/capnp-link.txt" 2>/dev/null | tee -a "${log}/notes.txt" || true
-      fi
-    else
-      rgs_note "BLOCKED capnp compile"
-      tail -n 20 "${log}/capnp-compile.txt" "${log}/capnp-generate.txt" 2>/dev/null | tee -a "${log}/notes.txt" || true
-    fi
-  else
-    rgs_note "BLOCKED capnp: capnp, capnp/message.h, or kj/io.h is not installed."
-  fi
-
-  local xla="" candidate
-  for candidate in "${RGSAFEMATH_XLA_INC:-}" /tmp/xla-inc; do
-    if [[ -n "${candidate}" && -f "${candidate}/xla/ffi/api/ffi.h" ]]; then
-      xla="${candidate}"
-      break
-    fi
-  done
-  if [[ -n "${xla}" && -f "${lib}" ]]; then
-    cat >"${log}/jax_load_main.cpp" <<'EOF'
-#include <cstdio>
-int main() {
-    std::puts("wasm module loaded");
-    return 0;
-}
-EOF
-    if em++ -O2 -std=c++17 -I"${root}/include" -I"${xla}" \
-        -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 \
-        "${root}/integrations/jax_ffi/rgsafemath_jax_ffi.cpp" \
-        "${log}/jax_load_main.cpp" "${lib}" \
-        -o "${log}/jax_ffi.js" >"${log}/jax-link.txt" 2>&1 \
-        && node "${log}/jax_ffi.js" >"${log}/jax-run.txt" 2>&1; then
-      rgs_note "jax ffi wasm module loaded under Node. The XLA handlers were not called."
-      cat "${log}/jax-run.txt" | tee -a "${log}/notes.txt" || true
-    else
-      rgs_note "BLOCKED jax ffi link or load"
-      tail -n 20 "${log}/jax-link.txt" "${log}/jax-run.txt" 2>/dev/null | tee -a "${log}/notes.txt" || true
-    fi
-  elif [[ -z "${xla}" ]]; then
-    rgs_note "BLOCKED jax ffi: xla/ffi/api/ffi.h was not found. Set RGSAFEMATH_XLA_INC."
-  else
-    rgs_note "BLOCKED jax ffi: ${lib} is missing, so the translation unit was not linked."
-  fi
-
-  local torch="" 
-  for candidate in "${RGSAFEMATH_TORCH_INC:-}" /tmp/torch-inc; do
-    if [[ -n "${candidate}" && -f "${candidate}/torch/csrc/stable/library.h" ]]; then
-      torch="${candidate}"
-      break
-    fi
-  done
-  if [[ -n "${torch}" ]]; then
-    if em++ -c -O2 -std=c++17 -I"${root}/include" -I"${torch}" \
-        "${root}/integrations/torch_stable/rgsafemath_stable.cpp" \
-        -o "${log}/torch_stable.o" >"${log}/torch-compile.txt" 2>&1; then
-      rgs_note "torch stable translation unit compiled against the PyTorch 2.16 headers"
-      if [[ -f "${lib}" ]] && em++ -O2 -std=c++17 -I"${root}/include" -I"${torch}" \
-          -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 \
-          "${root}/integrations/torch_stable/rgsafemath_stable.cpp" "${lib}" \
-          -o "${log}/torch_stable.js" >"${log}/torch-link.txt" 2>&1; then
-        rgs_note "torch stable linked"
-      else
-        rgs_note "BLOCKED torch stable run: the program link stops on undefined torch_library_def_with_tags and torch_tag_* symbols. libtorch is not a wasm library, so the kernels were not executed."
-        tail -n 12 "${log}/torch-link.txt" | tee -a "${log}/notes.txt" || true
-      fi
-    else
-      rgs_note "BLOCKED torch stable compile"
-      tail -n 20 "${log}/torch-compile.txt" | tee -a "${log}/notes.txt" || true
-    fi
-  else
-    rgs_note "BLOCKED torch stable: torch/csrc/stable/library.h was not found. Set RGSAFEMATH_TORCH_INC."
-  fi
-
+  rgs_note "capnp, the XLA FFI handlers, and the Torch stable ABI run in scripts/check_wasm_capnp_jax_torch.sh"
   if [[ -f /usr/include/cuda_runtime.h && -f /usr/include/cublas_v2.h ]]; then
     local cuda="${log}/cuda-inc"
     local round missing

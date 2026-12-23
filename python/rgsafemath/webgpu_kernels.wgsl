@@ -329,17 +329,99 @@ fn is_nonfinite(bits: vec2<u32>) -> bool {
     return ((bits.y >> 20u) & 0x7ffu) == 0x7ffu;
 }
 
+fn frac_nonzero(bits: vec2<u32>) -> bool {
+    return (bits.y & 0x000fffffu) != 0u || bits.x != 0u;
+}
+
+fn is_nan_bits(bits: vec2<u32>) -> bool {
+    return ((bits.y >> 20u) & 0x7ffu) == 0x7ffu && frac_nonzero(bits);
+}
+
+fn is_inf_bits(bits: vec2<u32>) -> bool {
+    return ((bits.y >> 20u) & 0x7ffu) == 0x7ffu && !frac_nonzero(bits);
+}
+
+fn quiet_nan_bits(bits: vec2<u32>) -> vec2<u32> {
+    return vec2<u32>(bits.x, bits.y | 0x00080000u);
+}
+
 fn f64_neg(bits: vec2<u32>) -> vec2<u32> {
     return vec2<u32>(bits.x, bits.y ^ 0x80000000u);
 }
 
+// Host SSE returns the first NaN, quieted, with its sign and payload kept.
+// Opposite infinities, and infinities of one sign subtracted, are the
+// negative quiet NaN 0xfff8000000000000. That is the native sum2 result of
+// [1e308, 1e308]. A positive canonical NaN does not match those bits.
+const NEG_QNAN: vec2<u32> = vec2<u32>(0u, 0xfff80000u);
+
+fn ieee_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    if (is_nan_bits(a)) {
+        return quiet_nan_bits(a);
+    }
+    if (is_nan_bits(b)) {
+        return quiet_nan_bits(b);
+    }
+    if (is_inf_bits(a) && is_inf_bits(b)) {
+        let sa = a.y & 0x80000000u;
+        let sb = b.y & 0x80000000u;
+        if (sa != sb) {
+            return NEG_QNAN;
+        }
+        return a;
+    }
+    if (is_inf_bits(a)) {
+        return a;
+    }
+    if (is_inf_bits(b)) {
+        return b;
+    }
+    var state: State;
+    add_bits(&state, a);
+    add_bits(&state, b);
+    return finalize(&state);
+}
+
+fn ieee_sub(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    if (is_nan_bits(a)) {
+        return quiet_nan_bits(a);
+    }
+    if (is_nan_bits(b)) {
+        return quiet_nan_bits(b);
+    }
+    if (is_inf_bits(a) && is_inf_bits(b)) {
+        let sa = a.y & 0x80000000u;
+        let sb = b.y & 0x80000000u;
+        if (sa == sb) {
+            return NEG_QNAN;
+        }
+        return a;
+    }
+    if (is_inf_bits(a)) {
+        return a;
+    }
+    if (is_inf_bits(b)) {
+        return f64_neg(b);
+    }
+    return ieee_add(a, f64_neg(b));
+}
+
+fn knuth_error(a: vec2<u32>, b: vec2<u32>, s: vec2<u32>) -> vec2<u32> {
+    let z = ieee_sub(s, a);
+    return ieee_add(ieee_sub(a, ieee_sub(s, z)), ieee_sub(b, z));
+}
+
 fn two_sum_bits(a: vec2<u32>, b: vec2<u32>) -> Pair {
+    if (is_nan_bits(a) || is_nan_bits(b) || is_inf_bits(a) || is_inf_bits(b)) {
+        let s = ieee_add(a, b);
+        return Pair(s, knuth_error(a, b, s));
+    }
     var state: State;
     add_bits(&state, a);
     add_bits(&state, b);
     let s = finalize(&state);
     if (is_nonfinite(s)) {
-        return Pair(s, vec2<u32>(CANON_NAN_LO, CANON_NAN_HI));
+        return Pair(s, knuth_error(a, b, s));
     }
     add_bits(&state, f64_neg(s));
     let err = finalize(&state);
@@ -347,6 +429,9 @@ fn two_sum_bits(a: vec2<u32>, b: vec2<u32>) -> Pair {
 }
 
 fn fadd_bits(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    if (is_nan_bits(a) || is_nan_bits(b) || is_inf_bits(a) || is_inf_bits(b)) {
+        return ieee_add(a, b);
+    }
     return two_sum_bits(a, b).s;
 }
 

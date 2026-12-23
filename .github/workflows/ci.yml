@@ -323,7 +323,7 @@ jobs:
         run: bash scripts/check_pyodide.sh
       - name: Install LFortran 0.71.0
         run: bash scripts/install_lfortran_071.sh
-      - name: WebAssembly ABI, collectives, and integrations
+      - name: WebAssembly ABI, collectives, integrations, Cap'n Proto, XLA FFI, and Torch stable ABI
         run: |
           set -euo pipefail
           export LFORTRAN="${HOME}/.local/lfortran/bin/lfortran"

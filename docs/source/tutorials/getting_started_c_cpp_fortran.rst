@@ -165,17 +165,17 @@ is unsupported.
 That backend rejects ``rgsafemath.f90`` because ``c_size_t`` is ``integer(8)``
 where it expects ``integer(4)``, so the test is the emscripten module.
 Distro LFortran 0.30.0 still registers only x86 and x86-64.
-The Cap'n Proto test compiles against the generated schema and the host headers.
-Its link stops on undefined ``capnp::`` symbols.
-The installed ``libcapnp.a`` is an x86-64 archive,
-so that test was not executed.
-The JAX FFI translation unit links with ``librgsafemath.a``.
-Node loads that module.
-No XLA runtime calls the handlers.
-The stable Torch translation unit compiles against the PyTorch 2.16 headers.
-A program link stops on undefined ``torch_library_def_with_tags``
-and ``torch_tag_*`` symbols.
-``libtorch`` is not a wasm library, so those kernels were not executed.
+Cap'n Proto 1.1.0 is built with em++ for wasm32-unknown-emscripten.
+Node runs the existing Cap'n Proto test against that library.
+The forward and reverse ReproAcc merges match the native bits.
+The JAX driver builds an XLA FFI call frame and calls each CPU handler.
+That run is the handler ABI, not a JAX runtime.
+The handler results match native rgsafemath.
+The CUDA FFI sources stay refused.
+The Torch CPU kernels run through a shim of the PyTorch 2.16 stable ABI.
+libtorch did not run.
+The CUDA registrations are not compiled.
+Each CPU kernel matches native rgsafemath.
 The gpridge benchmark compiles once the CUDA headers are on the include path.
 Its link stops on ``cudaMalloc``, ``cudaMemcpy2D``, and ``cublasDgemm_v2``.
 That benchmark was not executed.

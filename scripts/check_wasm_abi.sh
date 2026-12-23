@@ -32,7 +32,9 @@ fi
 command -v emcc
 emcc -dumpversion | tee "${LOG_DIR}/wasm_abi_emcc.log"
 
-SIMD_FLAGS="-C target-feature=+simd128"
+# The emscripten staticlib link still pulls libstandalonewasm, which references
+# main. The archive is the artifact. The unresolved main is not a kernel failure.
+SIMD_FLAGS="-C target-feature=+simd128 -C link-arg=-sERROR_ON_UNDEFINED_SYMBOLS=0"
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="${SIMD_FLAGS}" \
   cargo build --locked --release -p rgsafemath-capi \
   --target wasm32-unknown-emscripten --no-default-features \
@@ -138,4 +140,5 @@ rgs_run_fortran_wasm "${LOG_DIR}" "${LIB}" | tee "${LOG_DIR}/fortran_wasm.txt"
 } | tee "${LOG_DIR}/par_runtime.txt"
 
 bash "${ROOT}/scripts/check_wasm_integrations.sh"
+bash "${ROOT}/scripts/check_wasm_capnp_jax_torch.sh"
 echo "wasm abi check passed"

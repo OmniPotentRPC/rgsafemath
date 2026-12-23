@@ -201,9 +201,21 @@ fi
 
 note "webgpu probe"
 if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1; then
+  # The google-chrome name on this image is a wrapper that injects its own
+  # debugging port. The stable binary keeps the script's port and profile.
+  if [[ -z "${CHROME:-}" && -x /usr/bin/google-chrome-stable ]]; then
+    export CHROME=/usr/bin/google-chrome-stable
+  fi
   if node scripts/webgpu_chrome.mjs >"${LOG}/webgpu.txt" 2>&1; then
     note "webgpu chrome: browser repro_sum, repro_dot, and sum2 returned numbers"
+    note "webgpu chrome sum2 overflow bits are fff8000000000000"
   else
+    if grep -q 'f4_sum2_overflow' "${LOG}/webgpu.txt" \
+        && ! grep -q 'f4_sum2_overflow fff8000000000000' "${LOG}/webgpu.txt"; then
+      note "webgpu sum2 overflow bits did not match native fff8000000000000"
+      cat "${LOG}/webgpu.txt" | tee -a "${LOG}/notes.txt"
+      exit 1
+    fi
     note "BLOCKED webgpu chrome: scripts/webgpu_chrome.mjs exited nonzero"
   fi
   cat "${LOG}/webgpu.txt" | tee -a "${LOG}/notes.txt"

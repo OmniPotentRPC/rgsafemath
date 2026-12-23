@@ -46,5 +46,6 @@ locked = true
 # Maturin otherwise ships only .py, .pyi, and py.typed.
 include = [
     "rgsafemath/webgpu_kernels.wgsl",
+    "rgsafemath/webgpu_repro.wgsl",
     "rgsafemath/webgpu_run.mjs",
 ]

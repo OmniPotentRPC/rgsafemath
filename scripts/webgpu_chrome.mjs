@@ -29,6 +29,14 @@ function readF64(bytes) {
   return new Float64Array(copy.buffer)[0];
 }
 
+function hexF64(bytes) {
+  const copy = new Uint8Array(bytes);
+  const view = new DataView(copy.buffer);
+  const hi = view.getUint32(4, true).toString(16).padStart(8, "0");
+  const lo = view.getUint32(0, true).toString(16).padStart(8, "0");
+  return hi + lo;
+}
+
 async function shaderError(module) {
   const info = await module.getCompilationInfo();
   const errors = info.messages.filter((message) => message.type === "error");
@@ -83,7 +91,7 @@ async function runF4(device, code, entry, values) {
   void input;
   void output;
   void bind;
-  return readF64(raw);
+  return { value: readF64(raw), hex: hexF64(raw) };
 }
 
 async function runF5(device, code, values, partner, mode) {
@@ -202,11 +210,13 @@ async function attempt(label, fn) {
     for (let i = 0; i < 8; i += 1) tile.push(1e16, 1, -1e16);
     const only = (location.hash || "").replace("#", "");
     if (only === "sum2") {
-      await attempt("f4_sum2", () => runF4(device, shaderF4, "sum2_main", tile));
+      await attempt("f4_sum2", async () => (await runF4(device, shaderF4, "sum2_main", tile)).value);
+      await attempt("f4_sum2_overflow", async () =>
+        (await runF4(device, shaderF4, "sum2_main", [1e308, 1e308])).hex);
       say("done");
       return;
     }
-    await attempt("f4_repro_sum", () => runF4(device, shaderF4, "main", tile));
+    await attempt("f4_repro_sum", async () => (await runF4(device, shaderF4, "main", tile)).value);
     const wide = [];
     for (let i = 0; i < 1000; i += 1) wide.push(1e16, 1, -1e16, 0.5);
     await attempt("f5_repro_sum", async () => {
@@ -406,7 +416,8 @@ try {
 process.stdout.write("sum2-only " + shaderFlags.join(" ") + "\n" + sum2 + "\n");
 rmSync(dir, { recursive: true, force: true });
 const sum2Ok = /(?:^|\n)f4_sum2 [-+0-9.eE]+(?:\n|$)/.test(sum2);
-if (!sum2Ok) {
+const overflowOk = /f4_sum2_overflow fff8000000000000/.test(sum2);
+if (!sum2Ok || !overflowOk) {
   process.exitCode = 1;
 } else if (!sum2Only && !last.includes("f4_repro_sum") && !last.includes("f5_repro_sum")) {
   process.exitCode = last.includes("adapter present") || last.includes("adapter null") || last.includes("no navigator.gpu") ? 0 : 1;

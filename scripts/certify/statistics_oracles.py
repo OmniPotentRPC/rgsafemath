@@ -60,7 +60,7 @@ def ln_gamma_cases() -> Iterator[float]:
     yield from around(1.0, 2.0)
     yield from neighbours(1.5, 2.5, 8.0)
     yield from (draw.uniform(0.0, 40.0) for _ in range(40))
-    yield from (10.0**k for k in (2, 3, 5, 8, 12, 16, 20, 50, 100, 200, 300, 305))
+    yield from (1e2, 1e3, 1e5, 1e8, 1e12, 1e16, 1e20, 1e50, 1e100, 1e200, 1e300, 1e305)
     yield float.fromhex("0x1.754d9278b51a7p+1014")  # the last finite value
     yield from (-(2.0**-k) for k in (1074, 1022, 100, 61, 60, 30, 5))
     poles = (-1.0, -2.0, -5.0, -17.0, -18.0, -40.0)

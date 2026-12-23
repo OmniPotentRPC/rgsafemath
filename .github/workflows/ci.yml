@@ -108,7 +108,7 @@ jobs:
         run: |
           cargo test -p rgsafemath-core --test kernel_bits --test certified_hard_cases
           cargo test -p rgsafemath-core --no-default-features --test kernel_bits --test certified_hard_cases
-          cargo test -p rgsafemath-core --lib eft::
+          cargo test -p rgsafemath-core --lib -- eft:: exact:: scan::
       - name: Compare the Highway kernels with the Rust kernels
         if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: |

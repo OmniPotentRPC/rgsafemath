@@ -139,3 +139,18 @@ When embedding ``rgsafemath`` as a Meson subproject, pass
       call sincospi_certified_slice(ang, s, c)
       print *, "sum2 =", sum2(xs), "sinpi(0.5) =", s(2)
     end program demo
+
+WebAssembly transports
+----------------------
+
+The in-process mailbox under ``wasm/mpi`` and ``wasm/ucx`` is not host OpenMPI and not host UCX.
+One rank and four ranks both run under Node.
+Four ranks need an Emscripten pthread build.
+The four contributions ``1e16``, ``1``, ``-1e16``, and ``5`` reduce to 6.
+Highway's EMU128 target compiles with ``em++`` and runs the same kernels in that module.
+LFortran 0.30.0 registers only the x86 and x86-64 targets.
+``lfortran --target=wasm32-unknown-emscripten -c fortran/src/rgsafemath_ffi.f90`` exits 1 with
+``LCompilersException: No available targets are compatible with triple "wasm32-unknown-emscripten"``
+and ``Internal Compiler Error: Unhandled exception``.
+No WebAssembly object is written, so the Fortran test is not a runnable module.
+``flang-new`` is not on PATH in this environment.

@@ -325,17 +325,27 @@ Every other wasm build runs the same loops in order.
 ``Instant::now`` is not called on ``wasm32-unknown-unknown``.
 The product bits do not depend on that clock.
 simd128 is enabled for the wheel.
-It covers the lane kernels and ``blue_norm2``.
+The explicit simd128 bodies that beat the scalar wasm loops are ``sum2``,
+``dot2``, ``blue_norm2``, the elementary slices, and ``gemv_dot2``.
 Each lane's product error is the correctly rounded software FMA.
+Relaxed madd is not used.
 The kernels match the native build on the public numeric entries.
+Ozaki-II stays the scalar certified approximation.
+It is not ``exact_gemm``.
+A cancellation product whose exact entry is 8 can come back as 0.
 
 ``torch_ops``, ``torch_autograd``, and ``jax_ops`` import on Pyodide.
 Pyodide 314 has no Torch wheel and no JAX wheel.
 Those operators evaluate the rgsafemath kernels
 on the arrays already in the page.
-``webgpu`` asks for a device and for a binary64 shader.
-A missing device or a missing ``f64`` type raises ``RuntimeError``.
-That call does not return a host result.
+``webgpu.repro_sum`` and ``webgpu.sum2`` run the Dawn WGSL module
+when a Vulkan adapter exists.
+``webgpu.repro_dot`` runs the wgpu shader for an in-range product.
+WGSL has no ``f64``.
+The shaders emulate the reduction with integer limbs.
+``webgpu.dot2``, ``webgpu.erfcx``, and ``webgpu.erfcx_deriv`` raise ``RuntimeError``.
+A missing adapter raises ``RuntimeError``.
+None of those calls return a host result.
 
 CUDA and HIP are not in the WebAssembly build.
 ``register_cuda_ops`` and a CUDA ``register_xla_ffi`` raise ``RuntimeError`` before

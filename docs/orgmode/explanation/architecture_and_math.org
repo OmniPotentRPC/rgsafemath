@@ -234,11 +234,21 @@ The context is
 =[1, ln(dense), ln(packed), ln(1+bit width), ln(1+channels), ln(1+bytes/L2)]=.
 Here =dense= and =packed= are the expected times of the two engines.
 They are the ones that =Auto= of =gemm_exact_residual= compares.
-L2 comes from =HardwareTopology=.
+The size of the L2 cache comes from a short probe that reads sysfs.
+It does not load =libhwloc=, which takes 80 to 300 ms on a machine with 256
+hardware threads.
 The reward is =ln(elapsed_ns)=.
 Each arm keeps a 6-coefficient Gaussian posterior.
 Updates use one rank-1 Sherman-Morrison step with no heap traffic.
 A dominance guard drops any arm worse than the best mean by over =ln(1.8)=.
+The posteriors start from a calibration.
+=examples/exact_gemm_arms.rs= timed the arms on 252 products, on one core of a
+Ryzen 9 9950X.
+=scripts/fit_dispatch_prior.py= fits the starting coefficients to those times.
+The times are in =benchmarks/results/exact_gemm_arms_9950x.tsv=.
+The first choice takes 1.007 times as long as the fastest arm on average, and
+1.36 times at worst.
+A CRT arm is not the fastest one for any of these products.
 =no_std= skips the bandit and uses =OutputLatticePlan::recommended_backend=.
 Every arm rounds the exact product once, to nearest even.
 Changing arms therefore never alters a single output bit.
@@ -253,15 +263,8 @@ Python exposes =hardware_topology=, =dispatcher_stats=, =dispatcher_reset=.
 It also accepts =bayesian_lcb=, =lcb=, or =thompson= (=beta= defaults to 0.25).
 =benchmarks/results/exact_gemm_9950x.json= is the Ryzen 9 9950X receipt.
 Every engine reports =bit_exact= true.
-=dense96x768x96=: =bounded_limbs= 7.5572 ms, =gemm_exact_residual= 7.9885 ms.
-Next: =auto= 8.0882 ms and =sparse_panel= 10.2825 ms.
-=output_lattice_crt= is 11.6732 ms.
-=half_dense96x768x96=: =sparse_panel= 3.7947 ms.
-=gemm_exact_residual= is 4.1515 ms and =auto= is 4.9352 ms.
-=output_lattice_crt= is 9.6654 ms and =bounded_limbs= is 29.4790 ms.
-=sparse_lu_panel96=: =auto= 0.2175 ms is fastest.
-Then =sparse_panel= 0.2332 ms and =gemm_exact_residual= 0.2662 ms.
-=bounded_limbs= is 0.7812 ms and =output_lattice_crt= is 5.3951 ms.
+The reference page on the kernels has its times, and a comparison with v0.10.1.
+See @@rst::doc:`../reference/kernels`@@.
 
 * GPU NVRTC specialization
 

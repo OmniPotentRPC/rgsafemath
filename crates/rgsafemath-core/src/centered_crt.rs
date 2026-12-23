@@ -1164,9 +1164,6 @@ pub fn plan_output_lattice_with(
     {
         return Err(DenseResidualError::Shape);
     }
-    if a.iter().any(|x| !x.is_finite()) || b.iter().any(|x| !x.is_finite()) {
-        return Err(DenseResidualError::NonFinite);
-    }
     match scaling {
         OutputLatticeScaling::Tile => plan_tile_lattice(a, b, m, k, n),
         OutputLatticeScaling::RowColBalanced => plan_balanced_lattice(a, b, m, k, n),
@@ -1179,41 +1176,45 @@ struct AbsTerm {
     exp: i32,
 }
 
-/// Exponent of the odd part of a finite bit pattern, matching [`split_abs`].
-#[inline(always)]
-fn odd_exp_bits(bits: u64) -> i32 {
-    let biased = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & ((1u64 << 52) - 1);
-    if biased == 0 {
-        -1074 + frac.trailing_zeros() as i32
-    } else {
-        // `biased - 1023 - 52` plus the trailing zeros of the explicit significand.
-        biased - 1075 + ((1u64 << 52) | frac).trailing_zeros() as i32
-    }
-}
-
-#[inline(always)]
-fn absorb_col(col: &mut ColScan, x: f64) {
-    let bits = x.to_bits();
-    let abs_bits = bits & 0x7fff_ffff_ffff_ffff;
-    if abs_bits == 0 {
-        return;
-    }
-    col.count += 1;
-    let exp = odd_exp_bits(bits);
-    if exp < col.min_e {
-        col.min_e = exp;
-    }
-    if abs_bits > col.max_bits {
-        col.max_bits = abs_bits;
-    }
-}
-
+/// Summary of the entries with one inner index: a column of `A` or a row of `B`.
 #[derive(Clone, Copy)]
-struct ColScan {
+struct Line {
+    /// Nonzero entries.
     count: usize,
+    /// Exponent of the lowest bit that is set in any entry.
     min_e: i32,
+    /// Bit pattern of the largest magnitude. The patterns are in the order of the magnitudes,
+    /// and those of an infinity or a NaN are above all others.
     max_bits: u64,
+}
+
+impl Line {
+    const EMPTY: Self = Self {
+        count: 0,
+        min_e: i32::MAX,
+        max_bits: 0,
+    };
+
+    /// Takes one more entry, without a branch that zeros in random places would mislead.
+    #[inline(always)]
+    fn add(&mut self, x: f64) {
+        let bits = x.to_bits() & (u64::MAX >> 1);
+        let field = bits >> 52;
+        // One for a normal number, whose significand has a bit above its fraction.
+        let normal = (field + 0x7ff) >> 11;
+        let low = (bits | normal << 52 | 1 << 63).trailing_zeros() as i32;
+        let exp = field as i32 - normal as i32 - 1074 + low;
+        let zero = bits == 0;
+        self.count += usize::from(!zero);
+        self.min_e = self
+            .min_e
+            .min(core::hint::select_unpredictable(zero, i32::MAX, exp));
+        self.max_bits = self.max_bits.max(bits);
+    }
+
+    fn is_finite(&self) -> bool {
+        self.max_bits < f64::INFINITY.to_bits()
+    }
 }
 
 /// `AbsTerm` for a sign-cleared finite bit pattern.
@@ -1263,6 +1264,19 @@ fn hi_term(t: &AbsTerm) -> i32 {
     t.exp + (64 - t.mant.leading_zeros() as i32) - 1
 }
 
+/// Products of the first `i` numbers of [`ODD_LATTICE_MODULI`].
+static ODD_LATTICE_PRODUCTS: [Limbs8; ODD_LATTICE_MODULI.len() + 1] = {
+    let mut products = [[0; 8]; ODD_LATTICE_MODULI.len() + 1];
+    products[0][0] = 1;
+    let mut i = 0;
+    while i < ODD_LATTICE_MODULI.len() {
+        let modulus = ODD_LATTICE_MODULI[i] as u64;
+        products[i + 1] = limbs8_mul_u64_checked(&products[i], modulus).unwrap();
+        i += 1;
+    }
+    products
+};
+
 /// Odd channels required to cover `2B`. `None` when the 308-bit odd basis cannot.
 ///
 /// Same product test as [`select_output_lattice_moduli`] with the mod-256
@@ -1276,20 +1290,8 @@ fn odd_lattice_channel_count(bound: &[u64; 8], saturated: bool, bit_width: u32) 
         return Some(0);
     }
     let twice = limbs8_shl1(bound)?;
-    let mut prod = [1u64, 0, 0, 0, 0, 0, 0, 0];
-    let mut channels = 0usize;
-    for &p in &ODD_LATTICE_MODULI {
-        if limbs8_cmp(&prod, &twice) == core::cmp::Ordering::Greater {
-            return Some(channels);
-        }
-        prod = limbs8_mul_u64_checked(&prod, u64::from(p))?;
-        channels += 1;
-    }
-    if limbs8_cmp(&prod, &twice) == core::cmp::Ordering::Greater {
-        Some(channels)
-    } else {
-        None
-    }
+    let channels = ODD_LATTICE_PRODUCTS.partition_point(|prod| limbs8_cmp(prod, &twice).is_le());
+    (channels < ODD_LATTICE_PRODUCTS.len()).then_some(channels)
 }
 
 /// Bit length of twice the bound, or 4096 for a saturated one.
@@ -1313,87 +1315,48 @@ fn plan_tile_lattice(
     k: usize,
     n: usize,
 ) -> Result<OutputLatticePlan, DenseResidualError> {
-    #[derive(Clone, Copy)]
-    struct Side {
-        min_e: i32,
-        max: AbsTerm,
-        count: usize,
-    }
-    let empty = Side {
-        min_e: i32::MAX,
-        max: AbsTerm { mant: 0, exp: 0 },
-        count: 0,
-    };
-    // Column summaries. The running maximum is the sign-cleared bit pattern:
-    // IEEE absolute order is unsigned integer order, so the hot loop is one
-    // compare instead of a normalized `mag_greater` on every entry.
-    let blank = ColScan {
-        count: 0,
-        min_e: i32::MAX,
-        max_bits: 0,
-    };
-    let mut acol = vec![blank; k];
-    let mut bcol = vec![blank; k];
-    for i in 0..m {
-        for t in 0..k {
-            // `t < k` and both columns were allocated to length `k`.
-            unsafe {
-                absorb_col(acol.get_unchecked_mut(t), *a.get_unchecked(i * k + t));
-            }
+    let mut of_a = vec![Line::EMPTY; k];
+    let mut of_b = vec![Line::EMPTY; k];
+    for row in a.chunks_exact(k.max(1)) {
+        for (line, &x) in of_a.iter_mut().zip(row) {
+            line.add(x);
         }
     }
-    for t in 0..k {
-        let row = &b[t * n..(t + 1) * n];
+    for (line, row) in of_b.iter_mut().zip(b.chunks_exact(n.max(1))) {
+        let mut whole = Line::EMPTY;
         for &x in row {
-            absorb_col(&mut bcol[t], x);
+            whole.add(x);
         }
+        *line = whole;
     }
-    let mut aside = vec![empty; k];
-    let mut bside = vec![empty; k];
-    for t in 0..k {
-        if acol[t].count > 0 {
-            aside[t] = Side {
-                min_e: acol[t].min_e,
-                max: abs_term_from_bits(acol[t].max_bits),
-                count: acol[t].count,
-            };
-        }
-        if bcol[t].count > 0 {
-            bside[t] = Side {
-                min_e: bcol[t].min_e,
-                max: abs_term_from_bits(bcol[t].max_bits),
-                count: bcol[t].count,
-            };
-        }
+    if !of_a.iter().chain(&of_b).all(Line::is_finite) {
+        return Err(DenseResidualError::NonFinite);
     }
+    // The inner indices with a nonzero entry on both sides.
+    let active = || {
+        let pairs = of_a.iter().zip(&of_b);
+        pairs.filter(|(a, b)| a.count > 0 && b.count > 0)
+    };
     let (mut active_products, mut active_entries) = (0usize, 0usize);
-    for t in 0..k {
-        if aside[t].count > 0 && bside[t].count > 0 {
-            active_products =
-                active_products.saturating_add(aside[t].count.saturating_mul(bside[t].count));
-            active_entries += aside[t].count;
-        }
-    }
     let mut e_min = i32::MAX;
-    let mut active_k = 0usize;
-    for t in 0..k {
-        if aside[t].count > 0 && bside[t].count > 0 {
-            active_k += 1;
-            e_min = e_min.min(aside[t].min_e + bside[t].min_e);
-        }
+    for (a, b) in active() {
+        active_products = active_products.saturating_add(a.count.saturating_mul(b.count));
+        active_entries += a.count;
+        e_min = e_min.min(a.min_e + b.min_e);
     }
     let mut bound = [0u64; 8];
     let mut saturated = false;
-    for t in 0..k {
-        if aside[t].count == 0 || bside[t].count == 0 {
-            continue;
-        }
-        let shift = i64::from(aside[t].max.exp) + i64::from(bside[t].max.exp) - i64::from(e_min);
+    for (a, b) in active() {
+        let (a, b) = (
+            abs_term_from_bits(a.max_bits),
+            abs_term_from_bits(b.max_bits),
+        );
+        let shift = i64::from(a.exp) + i64::from(b.exp) - i64::from(e_min);
         if shift < 0 || shift > i64::from(u32::MAX) {
             saturated = true;
             break;
         }
-        let prod = u128::from(aside[t].max.mant) * u128::from(bside[t].max.mant);
+        let prod = u128::from(a.mant) * u128::from(b.mant);
         if !limbs8_add_u128_shl(&mut bound, prod, shift as u32) {
             saturated = true;
             break;
@@ -1406,7 +1369,7 @@ fn plan_tile_lattice(
     let (products, entries) = (active_products as f64, active_entries as f64);
     let expected = Expected::new([m, k, n], products, entries, bit_width <= 126);
     Ok(OutputLatticePlan {
-        lattice_exp: if active_k == 0 { 0 } else { e_min },
+        lattice_exp: if active_products == 0 { 0 } else { e_min },
         bit_width,
         active_products,
         recommended_backend: if expected.packed <= expected.dense {
@@ -1672,14 +1635,15 @@ fn limbs8_add_u256_shl(acc: &mut Limbs8, val: U256, shift: u32) -> bool {
     limbs8_add_u128_shl(acc, val.hi, shift_hi as u32)
 }
 
-fn limbs8_mul_u64_checked(a: &Limbs8, d: u64) -> Option<Limbs8> {
+const fn limbs8_mul_u64_checked(a: &Limbs8, d: u64) -> Option<Limbs8> {
     let mut out = [0u64; 8];
     let mut carry = 0u128;
-    let du = u128::from(d);
-    for i in 0..8 {
-        let v = u128::from(a[i]) * du + carry;
+    let mut i = 0;
+    while i < 8 {
+        let v = a[i] as u128 * d as u128 + carry;
         out[i] = v as u64;
         carry = v >> 64;
+        i += 1;
     }
     if carry == 0 { Some(out) } else { None }
 }
@@ -2763,6 +2727,82 @@ mod tests {
             let rev = merge_split_k_partials(&partials).unwrap();
             assert_eq!(fwd.value, ref_val);
             assert_eq!(rev.value, ref_val);
+        }
+    }
+
+    #[test]
+    fn a_tile_plan_follows_from_the_entries() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let shapes = [(1, 1, 1), (3, 5, 2), (7, 4, 9), (2, 17, 3)];
+        // Exponent fields from the first number on. The last range includes the largest numbers.
+        let ranges = [(1023, 1), (980, 90), (0, 60), (0, 0x7ff)];
+        for ((m, k, n), (field, fields)) in shapes
+            .into_iter()
+            .flat_map(|shape| ranges.map(|range| (shape, range)))
+        {
+            for _ in 0..50 {
+                let mut entry = || {
+                    let sign = next(2) << 63;
+                    let fraction = match next(3) {
+                        0 => 0,
+                        1 => 1 << next(52),
+                        _ => next(1 << 52),
+                    };
+                    let bits = sign | (field + next(fields)) << 52 | fraction;
+                    if next(3) == 0 {
+                        0.0
+                    } else {
+                        f64::from_bits(bits)
+                    }
+                };
+                let a: Vec<f64> = (0..m * k).map(|_| entry()).collect();
+                let b: Vec<f64> = (0..k * n).map(|_| entry()).collect();
+                let plan = plan_output_lattice(&a, &b, m, k, n).unwrap();
+
+                let largest = |terms: &[AbsTerm]| {
+                    let larger = |x, y| if mag_greater(&x, &y) { x } else { y };
+                    terms.iter().copied().reduce(larger).unwrap()
+                };
+                let lowest = |terms: &[AbsTerm]| terms.iter().map(|x| x.exp).min().unwrap();
+                let pairs: Vec<_> = (0..k)
+                    .map(|t| {
+                        let column = (0..m).filter_map(|i| split_abs(a[i * k + t]));
+                        let row = (0..n).filter_map(|j| split_abs(b[t * n + j]));
+                        (column.collect::<Vec<_>>(), row.collect::<Vec<_>>())
+                    })
+                    .filter(|(column, row)| !column.is_empty() && !row.is_empty())
+                    .collect();
+                let products: usize = pairs.iter().map(|(x, y)| x.len() * y.len()).sum();
+                assert_eq!(plan.active_products, products);
+                let unit = pairs.iter().map(|(x, y)| lowest(x) + lowest(y)).min();
+                assert_eq!(plan.lattice_exp, unit.unwrap_or(0));
+                let mut bound = [0; 8];
+                let fits = pairs.iter().all(|(x, y)| {
+                    let (x, y) = (largest(x), largest(y));
+                    let shift = (x.exp + y.exp - plan.lattice_exp) as u32;
+                    let product = u128::from(x.mant) * u128::from(y.mant);
+                    limbs8_add_u128_shl(&mut bound, product, shift)
+                });
+                assert_eq!(plan.bound_saturated, !fits);
+                assert_eq!(plan.bound_limbs, if fits { bound } else { [0; 8] });
+                let moduli = select_output_lattice_moduli(&plan, false);
+                assert_eq!(
+                    odd_lattice_channel_count(&bound, plan.bound_saturated, plan.bit_width),
+                    moduli.map(|(moduli, _, _)| moduli.len())
+                );
+            }
+        }
+        for bad in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let plan = |a: &[f64], b: &[f64]| plan_output_lattice(a, b, 2, 2, 1);
+            let refused = Err(DenseResidualError::NonFinite);
+            assert_eq!(plan(&[1.0, 0.0, bad, 2.0], &[0.0, 1.0]), refused);
+            assert_eq!(plan(&[1.0, 0.0, 3.0, 0.0], &[1.0, bad]), refused);
         }
     }
 

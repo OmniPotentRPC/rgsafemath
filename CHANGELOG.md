@@ -4,6 +4,15 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Functions behind error bars and tests (`statistics`):**
+  - `ln_gamma_certified` for every real argument, with a largest error of `0.506 ULP` that holds next to the zeros at 1 and 2. Below -2 an absolute error of `2^-63` comes on top.
+  - The standard normal distribution: `normal_cdf_certified` and `normal_sf_certified` (`0.511 ULP`, down to subnormal tails), `normal_pdf_certified` (`0.502 ULP`), and the inverses `normal_quantile_certified` and `normal_isf_certified` (`0.508 ULP`).
+  - C has them with the prefix `rgsafemath_`, and C++ in the namespace `rgsafemath`.
+  - The page on the kernels compares their speed and accuracy with `libm`, glibc, and `statrs`.
+- **Reference values for `statistics` (`scripts/certify/statistics_oracles.py`):**
+  - It computes them with 256-bit `mpmath`, and `--check` compares the stored table. `tests/statistics_oracle.rs` holds the functions to their stated errors at these values and checks identities. The random search covers the new functions with 35 more intervals.
+
 ## [0.11.0] - 2026-12-23
 
 Most elementary and special functions return other bits than in v0.10.1, because their largest errors are smaller.

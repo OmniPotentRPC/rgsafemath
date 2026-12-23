@@ -68,6 +68,18 @@ IEEE 754-2019 ``sinpi`` and ``cospi`` have exact integer zeros.
 ``log_add_exp`` and ``log_sum_exp`` follow Blanchard--Higham--Higham.
 See :cite:`blanchardAccuratelyComputingLogSumExp2021`.
 
+The module ``rgsafemath_core::statistics`` has the functions behind error bars.
+``ln_gamma_certified`` steps to an argument within 1/2 of 2.
+There it uses the power series about 2, with both zeros as exact factors.
+From 8 on it uses Stirling's series.
+At these zeros, two other common methods subtract terms of the size of 1.
+One is the formula of Lanczos :cite:`lanczosPrecisionApproximationGamma1964`.
+The other is Stirling's series after an upward shift :cite:`hareComputingPrincipalBranch1997`.
+The probabilities of the normal distribution run the kernels of ``erf`` and
+``erfcx`` on the exact :math:`x^2/2`.
+The quantile starts from the algorithm AS 241 :cite:`wichuraAlgorithm241Percentage1988`.
+One Newton step with a residual in double-double follows.
+
 Layer 4: Exact dyadic-rational oracle and interval enclosures
 -------------------------------------------------------------
 

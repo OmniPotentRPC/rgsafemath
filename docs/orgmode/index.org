@@ -64,7 +64,7 @@
      <div class="rgsm-metric-card">
        <div class="rgsm-metric-value">0.519 ULP</div>
        <div class="rgsm-metric-label">Largest Error Found</div>
-       <div class="rgsm-metric-sub">20 no_std elementary &amp; special functions, each searched with 10^8 random inputs per interval and checked against 256-bit mpmath</div>
+       <div class="rgsm-metric-sub">24 no_std elementary, special &amp; statistics functions, each searched with 10^8 random inputs per interval and checked against 256-bit mpmath</div>
      </div>
      <div class="rgsm-metric-card">
        <div class="rgsm-metric-value">21 repos</div>
@@ -74,7 +74,8 @@
    </div>
 #+END_EXPORT
 
-Rust, C11, C++20, and Python export every kernel family.
+Rust, C11, C++20, and Python export the kernel families.
+The functions of =statistics= are in Rust, C11, and C++20.
 Fortran 2008 binds the same names where a wrapper exists.
 Python adds PEP 561 typing.
 

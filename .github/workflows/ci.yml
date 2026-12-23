@@ -228,3 +228,20 @@ jobs:
           S="$(command -v snapper || command -v snapper-fmt)"
           mapfile -t files < <(find docs/orgmode -type f -name '*.org' | sort)
           "$S" --check --config .snapperrc.toml --format org "${files[@]}"
+
+  pyodide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,wasm32-unknown-emscripten
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: WebAssembly core, PEP 783 wheel, and Pyodide check
+        run: bash scripts/check_pyodide.sh

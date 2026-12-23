@@ -78,6 +78,8 @@ Rust, C11, C++20, and Python export the kernel families.
 The functions of ``statistics`` are in Rust, C11, and C++20.
 Fortran 2008 binds the same names where a wrapper exists.
 Python adds PEP 561 typing.
+The same extension builds for Pyodide as a PyEmscripten wheel.
+The core library also builds for ``wasm32-unknown-unknown``.
 
 Direct answers to common questions
 ----------------------------------

@@ -12,6 +12,10 @@ All notable changes to `rgsafemath` will be documented in this file.
   - The page on the kernels compares their speed and accuracy with `libm`, glibc, and `statrs`.
 - **Reference values for `statistics` (`scripts/certify/statistics_oracles.py`):**
   - It computes them with 256-bit `mpmath`, and `--check` compares the stored table. `tests/statistics_oracle.rs` holds the functions to their stated errors at these values and checks identities. The random search covers the new functions with 35 more intervals.
+- **WebAssembly (`wasm32-unknown-unknown` and `wasm32-unknown-emscripten`):**
+  - `scripts/build_pyodide_wheel.sh` builds the core for `wasm32-unknown-unknown` and a PEP 783 wheel for Pyodide 314 (`cp314-cp314-pyemscripten_2026_0_wasm32`). The driver is CPython 3.14.
+  - `Instant::now` is not called on `wasm32-unknown-unknown`. The `par` feature is refused on the whole wasm family.
+  - `register_cuda_ops` and a CUDA `register_xla_ffi` raise `RuntimeError` there. A stable library that reports CUDA is refused the same way.
 
 ## [0.11.0] - 2026-12-23
 

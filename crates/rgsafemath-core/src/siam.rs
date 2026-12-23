@@ -3433,12 +3433,13 @@ mod tests {
             f64::from_bits(0xfff8_0000_0000_0001),
         ];
         for x in samples {
-            assert_eq!(
-                sqrt_f64_software(x).to_bits(),
-                x.sqrt().to_bits(),
-                "sqrt {:016x}",
-                x.to_bits()
-            );
+            let got = sqrt_f64_software(x);
+            let expect = x.sqrt();
+            // WebAssembly f64.sqrt canonicalizes a NaN payload and its sign bit.
+            if cfg!(target_os = "emscripten") && got.is_nan() && expect.is_nan() {
+                continue;
+            }
+            assert_eq!(got.to_bits(), expect.to_bits(), "sqrt {:016x}", x.to_bits());
         }
     }
 
@@ -3585,6 +3586,11 @@ mod tests {
     }
 
     #[test]
+    // The scalar references are only compared inside the x86_64 blocks.
+    #[cfg_attr(
+        not(all(feature = "std", target_arch = "x86_64")),
+        allow(unused_variables)
+    )]
     fn cross_isa_blue_norm2_and_angles_bit_exact() {
         let mut lengths: Vec<usize> = (0..=67).collect();
         lengths.extend_from_slice(&[127, 128, 129, 257]);

@@ -235,9 +235,36 @@ jobs:
               sys.exit(f"solve_quadratic_real -> {roots}")
           PY
 
+  pyemscripten:
+    name: Pyodide wheel (pyemscripten_2026_0)
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.versions.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,wasm32-unknown-emscripten
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build the wheel and compare it with the native build
+        run: bash scripts/check_pyodide.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pypi-wheels-pyemscripten
+          path: dist/*.whl
+          if-no-files-found: error
+
   publish:
     name: Publish to PyPI
-    needs: [versions, wheels, sdist, smoke]
+    needs: [versions, wheels, sdist, smoke, pyemscripten]
     if: needs.versions.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -659,7 +659,7 @@ pub struct RgsafemathHardwareTopology {
     pub l1d_bytes: u64,
     pub l2_bytes: u64,
     pub l3_bytes: u64,
-    /// Bitmask: bit0=avx512f, bit1=avx512vnni, bit2=avx2, bit3=fma, bit4=neon.
+    /// Bitmask: bit0=avx512f, bit1=avx512vnni, bit2=avx2, bit3=fma, bit4=neon, bit5=simd128.
     pub simd_flags: u32,
 }
 
@@ -693,6 +693,9 @@ pub unsafe extern "C" fn rgsafemath_hardware_topology(out: *mut RgsafemathHardwa
     }
     if topo.has_neon {
         simd_flags |= 1 << 4;
+    }
+    if topo.has_simd128 {
+        simd_flags |= 1 << 5;
     }
     unsafe {
         *out = RgsafemathHardwareTopology {

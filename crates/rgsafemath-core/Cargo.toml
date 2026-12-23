@@ -20,14 +20,18 @@ std = []
 # `cargo test --features portable` is the generic std build: AVX-512F embedded
 # rounding stays off unless the target enables it and this feature is absent.
 portable = []
-par = ["std", "dep:rayon"]
+# Rayon on hosts that have it. WebAssembly keeps the feature and runs the
+# loops on `std::thread` when atomics are enabled, otherwise in order.
+par = ["std", "rayon"]
 ndarray = ["std", "dep:ndarray"]
 serde = ["dep:serde"]
 
 [dependencies]
 ndarray = { workspace = true, optional = true }
-rayon = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true

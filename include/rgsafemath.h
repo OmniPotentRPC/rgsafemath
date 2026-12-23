@@ -527,7 +527,7 @@ typedef struct {
     uint64_t l1d_bytes;
     uint64_t l2_bytes;
     uint64_t l3_bytes;
-    uint32_t simd_flags; /* bit0=avx512f, bit1=avx512vnni, bit2=avx2, bit3=fma, bit4=neon */
+    uint32_t simd_flags; /* bit0=avx512f, bit1=avx512vnni, bit2=avx2, bit3=fma, bit4=neon, bit5=simd128 */
 } rgsafemath_hardware_topology_t;
 
 int32_t rgsafemath_hardware_topology(rgsafemath_hardware_topology_t *out);

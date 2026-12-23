@@ -1384,6 +1384,98 @@ fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
     (maxv, acc)
 }
 
+/// Same partial sums as [`blue_norm2_pass_scalar`], with each independent pair
+/// of compensated additions done by `f64x2`. The product error stays
+/// [`two_prod_fma`], and the running maximum is the scalar comparison.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn blue_norm2_pass_simd128(x: &[f64]) -> (f64, Sum2) {
+    use core::arch::wasm32::{
+        f64x2_add, f64x2_extract_lane, f64x2_replace_lane, f64x2_splat, f64x2_sub,
+    };
+
+    fn bump(maxv: &mut f64, v: f64) {
+        let av = v.abs();
+        if av > *maxv {
+            *maxv = av;
+        }
+    }
+
+    fn accum_pair(p: &mut [f64], c: &mut [f64], k: usize, v0: f64, v1: f64) {
+        let (h0, r0) = two_prod_fma(v0, v0);
+        let (h1, r1) = two_prod_fma(v1, v1);
+        let pa = f64x2_replace_lane::<1>(f64x2_splat(p[k]), p[k + 1]);
+        let ha = f64x2_replace_lane::<1>(f64x2_splat(h0), h1);
+        let s = f64x2_add(pa, ha);
+        let bb = f64x2_sub(s, pa);
+        let err = f64x2_add(f64x2_sub(pa, f64x2_sub(s, bb)), f64x2_sub(ha, bb));
+        p[k] = f64x2_extract_lane::<0>(s);
+        p[k + 1] = f64x2_extract_lane::<1>(s);
+        c[k] += f64x2_extract_lane::<0>(err) + r0;
+        c[k + 1] += f64x2_extract_lane::<1>(err) + r1;
+    }
+
+    let n = x.len();
+    if n < 8 {
+        return blue_norm2_pass_scalar(x);
+    }
+    if n < 16 {
+        let mut p = [0.0_f64; 8];
+        let mut c = [0.0_f64; 8];
+        let mut maxv = 0.0_f64;
+        let mut k = 0;
+        while k < 8 {
+            let v0 = x[k];
+            let v1 = x[k + 1];
+            bump(&mut maxv, v0);
+            bump(&mut maxv, v1);
+            accum_pair(&mut p, &mut c, k, v0, v1);
+            k += 2;
+        }
+        let mut acc = reduce_lanes8(p, c);
+        for &v in &x[8..] {
+            bump(&mut maxv, v);
+            acc.add_prod(v, v);
+        }
+        return (maxv, acc);
+    }
+    let mut p = [0.0_f64; 16];
+    let mut c = [0.0_f64; 16];
+    let mut maxv = 0.0_f64;
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let mut k = 0;
+        while k < 16 {
+            let v0 = x[i + k];
+            let v1 = x[i + k + 1];
+            bump(&mut maxv, v0);
+            bump(&mut maxv, v1);
+            accum_pair(&mut p, &mut c, k, v0, v1);
+            k += 2;
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        let mut k = 0;
+        while k < 8 {
+            let v0 = x[i + k];
+            let v1 = x[i + k + 1];
+            bump(&mut maxv, v0);
+            bump(&mut maxv, v1);
+            accum_pair(&mut p, &mut c, k, v0, v1);
+            k += 2;
+        }
+        i += 8;
+    }
+    let mut acc = reduce_lanes16(p, c);
+    while i < n {
+        let v = x[i];
+        bump(&mut maxv, v);
+        acc.add_prod(v, v);
+        i += 1;
+    }
+    (maxv, acc)
+}
+
 #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
 #[target_feature(enable = "fma")]
 unsafe fn blue_norm2_scaled_sum_fma(x: &[f64], exp_max: i32) -> f64 {
@@ -1488,9 +1580,16 @@ pub fn blue_norm2(x: &[f64]) -> f64 {
     } else {
         blue_norm2_pass_scalar(x)
     };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let (maxv, acc) = if x.len() >= 8 {
+        blue_norm2_pass_simd128(x)
+    } else {
+        blue_norm2_pass_scalar(x)
+    };
     #[cfg(not(any(
         all(feature = "std", target_arch = "x86_64"),
-        all(target_arch = "aarch64", target_feature = "neon")
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let (maxv, acc) = blue_norm2_pass_scalar(x);
 

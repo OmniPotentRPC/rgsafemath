@@ -75,6 +75,28 @@ def ln_gamma(x: mp.mpf) -> mp.mpf:
         return mp.log(mp.pi / abs(x * mp.sinpi(x))) - mp.loggamma(-x)
 
 
+def normal_sf(x: mp.mpf) -> mp.mpf:
+    return mp.erfc(x / mp.sqrt(2)) / 2
+
+
+def normal_pdf(x: mp.mpf) -> mp.mpf:
+    return mp.exp(-x * x / 2) / mp.sqrt(2 * mp.pi)
+
+
+def normal_isf(q: mp.mpf) -> mp.mpf:
+    """The `x` with `normal_sf(x) = q`, by Newton's method on the logarithm of the tail."""
+    if q > mp.mpf(1) / 2:
+        return -normal_isf(1 - q)
+    with mp.extraprec(128):  # for the neighbours of the zero at 1/2
+        x = mp.sqrt(-2 * mp.log(2 * q))
+        while True:
+            tail = normal_sf(x)
+            step = mp.log(tail / q) * tail / normal_pdf(x)
+            x += step
+            if abs(step) <= mp.ldexp(x, -mp.mp.prec // 2 - 8):
+                return x
+
+
 EXACT = {
     "ln_certified": mp.log,
     "ln_reduced": mp.log,
@@ -99,6 +121,9 @@ EXACT = {
     "sinhc": lambda x: mp.sinh(x) / x if x else mp.mpf(1),
     "sinhc_e": lambda x: (x * mp.cosh(x) - mp.sinh(x)) / x**3 if x else mp.mpf(1) / 3,
     "ln_gamma_certified": ln_gamma,
+    "normal_sf_certified": normal_sf,
+    "normal_pdf_certified": normal_pdf,
+    "normal_quantile_certified": lambda p: -normal_isf(p),
 }
 
 

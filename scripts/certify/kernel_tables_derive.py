@@ -23,6 +23,9 @@ a Remez exchange that minimizes the relative error of the whole kernel, given th
 stored leading terms. They are rounded to binary64 one at a time, lowest degree
 first, and the others are fitted again after each rounding.
 
+Start value of the normal quantile (`statistics.rs`). The coefficients are the published
+ones. The script measures their relative error.
+
 Usage:
     kernel_tables_derive.py            write kernel_tables.json
     kernel_tables_derive.py --write    also write the constants into the Rust sources
@@ -215,7 +218,81 @@ KERNELS = {
 SPLIT_CONSTANTS = {
     "HALF_LN_2PI": mp.log(2 * mp.pi) / 2,
     "HALF_LN_HALF_PI": mp.log(mp.pi / 2) / 2,
+    "INV_SQRT_2": 1 / mp.sqrt(2),
+    "INV_SQRT_2PI": 1 / mp.sqrt(2 * mp.pi),
 }
+
+
+@dataclass(frozen=True)
+class StartValue:
+    """One region of the algorithm AS 241 (PPND16) for the normal quantile `x`.
+
+    `x = factor N(r) / D(r)`, where the tail probability gives `(factor, r)`. The
+    coefficients are in ascending powers of `r`, and the region ends at `x = hi`.
+    """
+
+    numerator: str
+    denominator: str
+    reduce: Callable[[mp.mpf], tuple[mp.mpf, mp.mpf]]
+    lo: float
+    hi: float
+
+
+# Wichura (1988), https://doi.org/10.2307/2347330
+AS241 = {
+    "CENTER": StartValue(
+        """3.3871328727963666080 1.3314166789178437745e2 1.9715909503065514427e3
+        1.3731693765509461125e4 4.5921953931549871457e4 6.7265770927008700853e4
+        3.3430575583588128105e4 2.5090809287301226727e3""",
+        """1 4.2313330701600911252e1 6.8718700749205790830e2 5.3941960214247511077e3
+        2.1213794301586595867e4 3.9307895800092710610e4 2.8729085735721942674e4
+        5.2264952788528545610e3""",
+        reduce=lambda t: (0.5 - t, mp.mpf("0.180625") - (0.5 - t) ** 2),
+        lo=1e-3,
+        hi=1.4395,
+    ),
+    "MIDDLE": StartValue(
+        """1.42343711074968357734 4.63033784615654529590 5.76949722146069140550
+        3.64784832476320460504 1.27045825245236838258 2.41780725177450611770e-1
+        2.27238449892691845833e-2 7.74545014278341407640e-4""",
+        """1 2.05319162663775882187 1.67638483018380384940 6.89767334985100004550e-1
+        1.48103976427480074590e-1 1.51986665636164571966e-2 5.47593808499534494600e-4
+        1.05075007164441684324e-9""",
+        reduce=lambda t: (mp.mpf(1), mp.sqrt(-mp.log(t)) - mp.mpf("1.6")),
+        lo=1.4395,
+        hi=6.658,
+    ),
+    "FAR": StartValue(
+        """6.65790464350110377720 5.46378491116411436990 1.78482653991729133580
+        2.96560571828504891230e-1 2.65321895265761230930e-2 1.24266094738807843860e-3
+        2.71155556874348757815e-5 2.01033439929228813265e-7""",
+        """1 5.99832206555887937690e-1 1.36929880922735805310e-1 1.48753612908506148525e-2
+        7.86869131145613259100e-4 1.84631831751005468180e-5 1.42151175831644588870e-7
+        2.04426310338993978564e-15""",
+        reduce=lambda t: (mp.mpf(1), mp.sqrt(-mp.log(t)) - 5),
+        lo=6.658,
+        hi=38.47,
+    ),
+}
+
+
+def start_value(region: StartValue) -> dict:
+    """The coefficients in binary64, and their largest relative error."""
+    rational = [
+        [nearest(mp.mpf(c)) for c in part.split()]
+        for part in (region.numerator, region.denominator)
+    ]
+    worst = mp.mpf(0)
+    for k in range(ERROR_GRID + 1):
+        x = mp.mpf(region.lo) + (mp.mpf(region.hi) - region.lo) * k / ERROR_GRID
+        factor, r = region.reduce(mp.erfc(x / mp.sqrt(2)) / 2)
+        n, d = (horner([mp.mpf(c) for c in part], r) for part in rational)
+        worst = max(worst, abs(factor * n / d / x - 1))
+    return {
+        "interval": [region.lo, region.hi],
+        "rational": [[hex64(c) for c in part] for part in rational],
+        "relative_error": float(worst),
+    }
 
 
 def ln_gamma_max_argument() -> float:
@@ -341,6 +418,7 @@ def derive() -> dict:
         name: [hex64(word) for word in split(value, 2)] for name, value in SPLIT_CONSTANTS.items()
     }
     result["constants"]["LN_GAMMA_MAX_ARGUMENT"] = [hex64(ln_gamma_max_argument())]
+    result["as241"] = {name: start_value(region) for name, region in AS241.items()}
     return result
 
 
@@ -379,6 +457,12 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
     def tail(kernel: str) -> str:
         return array(labelled_tail(kernel))
 
+    def rational(region: str) -> str:
+        """Numerator and denominator, with the power of `r` beside each coefficient."""
+        parts = result["as241"][region]["rational"]
+        rows = ["".join(f"        {c}, // r^{k}\n" for k, c in enumerate(part)) for part in parts]
+        return "[\n" + "".join(f"    [\n{row}    ],\n" for row in rows) + "]"
+
     # One column for sin(pi r), one for cos(pi r).
     sine, cosine = result["sinpi"]["leading"], result["cospi"]["leading"]
     columns = zip_longest(labelled_tail("sinpi"), labelled_tail("cospi"), fillvalue=(hex64(0.0), "none"))
@@ -413,9 +497,13 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
             "LN_GAMMA_TAIL": tail("ln_gamma"),
             **pair("STIRLING_FIRST", "stirling", 0),
             "STIRLING_TAIL": tail("stirling"),
-            **two_words("HALF_LN_2PI", constants["HALF_LN_2PI"]),
-            **two_words("HALF_LN_HALF_PI", constants["HALF_LN_HALF_PI"]),
             "LN_GAMMA_MAX_ARGUMENT": f"f64::from_bits({constants['LN_GAMMA_MAX_ARGUMENT'][0]})",
+            **{f"QUANTILE_{region}": rational(region) for region in AS241},
+            **{
+                name: value
+                for prefix in SPLIT_CONSTANTS
+                for name, value in two_words(prefix, constants[prefix]).items()
+            },
         },
     }
 
@@ -446,6 +534,8 @@ def main() -> int:
     print(f"ln: max |r| = {result['ln']['max_abs_r']:.6g}")
     for name in KERNELS:
         print(f"{name}: relative error {result[name]['relative_error']:.3e}")
+    for name, region in result["as241"].items():
+        print(f"AS 241 {name}: relative error {region['relative_error']:.3e}")
     if not args.check:
         args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 

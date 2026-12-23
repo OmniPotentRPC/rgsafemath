@@ -180,6 +180,19 @@ inline double log_sum_exp_certified(const double *xs, std::size_t n) noexcept {
     return rgsafemath_log_sum_exp_certified(xs, n);
 }
 inline double ln_gamma_certified(double x) noexcept { return rgsafemath_ln_gamma_certified(x); }
+inline double normal_cdf_certified(double x) noexcept {
+    return rgsafemath_normal_cdf_certified(x);
+}
+inline double normal_sf_certified(double x) noexcept { return rgsafemath_normal_sf_certified(x); }
+inline double normal_pdf_certified(double x) noexcept {
+    return rgsafemath_normal_pdf_certified(x);
+}
+inline double normal_quantile_certified(double p) noexcept {
+    return rgsafemath_normal_quantile_certified(p);
+}
+inline double normal_isf_certified(double q) noexcept {
+    return rgsafemath_normal_isf_certified(q);
+}
 
 /// Cancellation-free probability complement `1 - sum(probs)`.
 inline double one_minus_sum(const double *probs, std::size_t n) noexcept {

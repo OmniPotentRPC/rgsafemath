@@ -102,7 +102,7 @@ use crate::siam::sqrt_f64;
 /// [`erfcx_certified`] across `[0, +inf)` (`min Q(t) = 0.9014 > 0`, pole-free).
 pub const ERFCX_MOBIUS_REL_BOUND: f64 = 1.1e-18;
 
-const INV_SQRT_PI_HI: f64 = f64::from_bits(0x3fe2_0dd7_5042_9b6d);
+pub(crate) const INV_SQRT_PI_HI: f64 = f64::from_bits(0x3fe2_0dd7_5042_9b6d);
 const INV_SQRT_PI_LO: f64 = f64::from_bits(0x3c61_ae3a_914f_ed80);
 
 /// Degree-11 numerator `(hi, lo)` of `g(t) = (x + 3) * erfcx(x)` for `t = (x - 3)/(x + 3)`.
@@ -184,7 +184,7 @@ fn erfcx_rational<L: Lanes>(x: L) -> (L, L) {
 
 /// Double-double `erfcx(x)` for `x >= 0`.
 #[inline(always)]
-fn erfcx_pos_dd(x: f64) -> (f64, f64) {
+pub(crate) fn erfcx_pos_dd(x: f64) -> (f64, f64) {
     if x == 0.0 {
         return (1.0, 0.0);
     }
@@ -338,35 +338,44 @@ pub(crate) fn horner_dd(y: (f64, f64), w: (f64, f64), c: (f64, f64)) -> (f64, f6
     (s, s_err + (p_lo + c.1))
 }
 
-/// Double-double `erf(x)` for `2^-900 <= |x| <= 0.5`.
+/// Double-double `erf(x) / x` as a function of `w = x^2`, for `w <= 1/4`.
 ///
-/// The terms up to `x^5` keep their low parts. What follows is below 0.05% of the
+/// The terms up to `w^2` keep their low parts. What follows is below 0.05% of the
 /// result, so its rounding errors stay below 0.002 ULP.
 #[inline(always)]
-fn erf_small_dd(x: f64) -> (f64, f64) {
-    let w = two_prod_fma(x, x);
+pub(crate) fn erf_ratio_dd(w: (f64, f64)) -> (f64, f64) {
     let mut p = f64::from_bits(ERF_TAIL[7]);
     for i in (1..7).rev() {
         p = fma_f64(p, w.0, f64::from_bits(ERF_TAIL[i]));
     }
     let y = fast_two_sum(f64::from_bits(ERF_TAIL[0]), p * w.0);
     let y = horner_dd(y, w, (ERF_C3_HI, ERF_C3_LO));
-    let (q, q_lo) = horner_dd(y, w, (ERF_C1_HI, ERF_C1_LO));
+    horner_dd(y, w, (ERF_C1_HI, ERF_C1_LO))
+}
+
+/// Double-double `erf(x)` for `2^-900 <= |x| <= 0.5`.
+#[inline(always)]
+fn erf_small_dd(x: f64) -> (f64, f64) {
+    let (q, q_lo) = erf_ratio_dd(two_prod_fma(x, x));
     let (h, h_err) = two_prod_fma(x, q);
     fast_two_sum(h, fma_f64(x, q_lo, h_err))
 }
 
-/// `erfc(x) = (hi + lo) * 2^m` for `0.5 < x <= 27.3`.
+/// `exp(-h - l) = (hi + lo) * 2^m` for `|h| <= 750` and `|l| <= 2^-43`.
 ///
-/// Splits `x^2 = h + l` exactly and multiplies `exp(-h) * (1 - l + l^2/2)` by
-/// [`erfcx_pos_dd`], which avoids the ~200-ULP rounding cliff of `exp(-x^2)`.
+/// With `h + l` an exact square, `exp(-h) * (1 - l + l^2/2)` avoids the ~200-ULP
+/// rounding cliff of `exp(-x^2)`.
+#[inline(always)]
+pub(crate) fn exp_minus_dd((h, l): (f64, f64)) -> ((f64, f64), i32) {
+    let (eh, el, m) = exp_dd_unscaled(-h);
+    (dd_mul((eh, el), (1.0, -l + 0.5 * l * l)), m)
+}
+
+/// `erfc(x) = exp(-x^2) * erfcx(x) = (hi + lo) * 2^m` for `0.5 < x <= 27.3`.
 #[inline(always)]
 fn erfc_pos_dd(x: f64) -> (f64, f64, i32) {
-    let (x2_hi, x2_lo) = two_prod_fma(x, x);
-    let (eh, el, m) = exp_dd_unscaled(-x2_hi);
-    let corr = -x2_lo + 0.5 * x2_lo * x2_lo;
-    let e_unscaled = dd_mul((eh, el), (1.0, corr));
-    let (hi, lo) = dd_mul(e_unscaled, erfcx_pos_dd(x));
+    let (e, m) = exp_minus_dd(two_prod_fma(x, x));
+    let (hi, lo) = dd_mul(e, erfcx_pos_dd(x));
     (hi, lo, m)
 }
 

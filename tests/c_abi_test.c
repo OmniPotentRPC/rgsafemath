@@ -165,6 +165,12 @@ int main(void) {
     CHECK(rgsafemath_ln_gamma_certified(2.0) == 0.0);
     CHECK(fabs(rgsafemath_ln_gamma_certified(6.0) - log(120.0)) < 1e-15);
     CHECK(rgsafemath_ln_gamma_certified(-3.0) == HUGE_VAL);
+    CHECK(rgsafemath_normal_cdf_certified(0.0) == 0.5);
+    CHECK(rgsafemath_normal_cdf_certified(-2.0) == rgsafemath_normal_sf_certified(2.0));
+    CHECK(fabs(rgsafemath_normal_sf_certified(2.0) - 0.5 * erfc(sqrt(2.0))) < 1e-16);
+    CHECK(fabs(rgsafemath_normal_pdf_certified(0.0) - 0.3989422804014327) < 1e-15);
+    CHECK(fabs(rgsafemath_normal_quantile_certified(0.975) - 1.959963984540054) < 1e-15);
+    CHECK(rgsafemath_normal_isf_certified(1e-300) == -rgsafemath_normal_quantile_certified(1e-300));
 
     const double hard[3] = {1.0e16, 1.0e-16, -1.0e16};
     CHECK(fabs(rgsafemath_fast_acc_sum(hard, 3) - 1.0e-16) < 1e-30);

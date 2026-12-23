@@ -21,11 +21,12 @@ use rgsafemath_core::{
     goal_cert_pcg_refine_colmajor, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
     half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified, ln_certified,
     ln_gamma_certified, ln1p_certified, log_add_exp_certified, log_sum_exp_certified,
-    one_minus_sum, output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
-    output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
-    phi1_certified, phi2_certified, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16,
-    sinpi_certified, sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_seq, two_prod,
-    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    normal_cdf_certified, normal_isf_certified, normal_pdf_certified, normal_quantile_certified,
+    normal_sf_certified, one_minus_sum, output_lattice_finalize_from_residues,
+    output_lattice_mod_add_inplace, output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into,
+    ozaki2_gemm_into_colmajor, phi1_certified, phi2_certified, repro_dot, repro_sum,
+    repro_sum_bf16, repro_sum_f16, sinpi_certified, sum_bf16_certified, sum_f16_certified, sum_k,
+    sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -2296,6 +2297,31 @@ pub unsafe extern "C" fn rgsafemath_log_sum_exp_certified(xs: *const f64, n: usi
 #[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_ln_gamma_certified(x: f64) -> f64 {
     ln_gamma_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_normal_cdf_certified(x: f64) -> f64 {
+    normal_cdf_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_normal_sf_certified(x: f64) -> f64 {
+    normal_sf_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_normal_pdf_certified(x: f64) -> f64 {
+    normal_pdf_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_normal_quantile_certified(p: f64) -> f64 {
+    normal_quantile_certified(p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_normal_isf_certified(q: f64) -> f64 {
+    normal_isf_certified(q)
 }
 
 /* --- v0.3.0: Rank-invariant bit-exact superaccumulator (ReproAcc) --- */

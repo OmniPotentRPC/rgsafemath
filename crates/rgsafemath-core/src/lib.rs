@@ -110,7 +110,10 @@ pub use special::{
     phi1_certified_slice, phi2_certified, phi2_certified_slice, sincospi_certified,
     sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
 };
-pub use statistics::ln_gamma_certified;
+pub use statistics::{
+    ln_gamma_certified, normal_cdf_certified, normal_isf_certified, normal_pdf_certified,
+    normal_quantile_certified, normal_sf_certified,
+};
 pub use tuned_profiles::{
     A100_SM80_PROFILE, ARM_NEON_PROFILE, CpuTunedProfile, GpuTunedProfile, PORTABLE_PROFILE,
     RTX5070_SM120_PROFILE, X86_AVX2_PROFILE, ZEN5_AVX512_PROFILE, default_cpu_profile,

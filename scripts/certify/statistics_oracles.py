@@ -29,7 +29,15 @@ import sys
 from collections.abc import Callable, Iterator
 
 import mpmath as mp
-from hard_case_oracles import DATA, ln_gamma, table_command, table_row
+from hard_case_oracles import (
+    DATA,
+    ln_gamma,
+    normal_isf,
+    normal_pdf,
+    normal_sf,
+    table_command,
+    table_row,
+)
 
 # Distances from a special point, down to the last place of a number near 1.
 DISTANCES = [2.0**-k for k in (2, 3, 5, 8, 12, 17, 23, 30, 38, 45, 52)]
@@ -77,8 +85,45 @@ def ln_gamma_cases() -> Iterator[float]:
         yield root(ln_gamma, middle, -n - 1)
 
 
+def normal_cases() -> Iterator[float]:
+    """Both signs of numbers up to the last ones with a nonzero density and tail."""
+    draw = random.Random(2)
+    magnitudes = [
+        *(2.0**-k for k in (1074, 1022, 100, 61, 60, 59, 40, 20, 10, 5)),
+        *neighbours(0.7, 8.3, 38.6),
+        *(float(k) for k in range(1, 40)),
+        *(draw.uniform(0.0, 5.0) for _ in range(40)),
+        *(draw.uniform(5.0, 38.6) for _ in range(40)),
+        *(38.4 + 0.02 * k for k in range(10)),
+        100.0,
+        1e300,
+    ]
+    yield from (sign * x for x in magnitudes for sign in (1.0, -1.0))
+
+
+def probability_cases() -> Iterator[float]:
+    draw = random.Random(3)
+    yield from (2.0**-k for k in (1074, 1073, 1060, 1022, 1021, 600, 300, 100, 54, 53))
+    yield from (1e-300, 1e-200, 1e-100, 1e-50, 1e-30, 1e-20, 1e-16, 1e-12, 1e-9, 1e-7, 1e-5)
+    # exp(-25), and the other limits of the start values and of the residual
+    yield from neighbours(1.3887943864964021e-11, 0.075, 0.25, 0.5, 0.75, 0.925)
+    yield from around(0.5)
+    yield from (1e-4, 1e-3, 0.005, 0.01, 0.025, 0.05, 0.1, 0.9, 0.95, 0.975, 0.99, 0.995, 0.999)
+    yield from (1.0 - 2.0**-k for k in (20, 30, 40, 50, 53))
+    yield from (draw.uniform(0.0, 1.0) for _ in range(60))
+    yield from (math.ldexp(draw.uniform(0.5, 1.0), -draw.randrange(1022)) for _ in range(60))
+
+
 def rows() -> str:
-    return "".join(table_row("ln_gamma", [x], ln_gamma(mp.mpf(x))) for x in ln_gamma_cases())
+    tables = (
+        ("ln_gamma", ln_gamma, ln_gamma_cases),
+        ("normal_sf", normal_sf, normal_cases),
+        ("normal_pdf", normal_pdf, normal_cases),
+        ("normal_isf", normal_isf, probability_cases),
+    )
+    return "".join(
+        table_row(name, [x], exact(mp.mpf(x))) for name, exact, cases in tables for x in cases()
+    )
 
 
 if __name__ == "__main__":

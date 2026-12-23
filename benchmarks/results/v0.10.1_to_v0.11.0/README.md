@@ -24,6 +24,9 @@ Files that end in `-8` come from eight threads with a pause of 100 microseconds 
 - `engines-*.tsv`: both engines of v0.11.0 alone, in microseconds, on one thread.
 - `threads-*.tsv`: v0.11.0 on one and on eight threads, in microseconds.
   The columns that end in `idle` have a pause of 2 milliseconds before each sample, after which the threads of the pool are asleep.
+- `first-*.tsv`: `exact_gemm` with the automatic choice of the engine, as mean times over the first products of a process, in microseconds.
+- `criterion-ryzen-9950x.tsv`: Criterion medians of `crates/rgsafemath-core/benches/safemath_bench.rs`, in nanoseconds per benchmark.
+  Three runs of each version took turns on one core.
 
 To repeat a table:
 
@@ -31,6 +34,8 @@ To repeat a table:
 cc -O2 -o bench_compare benchmarks/bench_compare.c -ldl -lm
 RAYON_NUM_THREADS=1 taskset -c 2 ./bench_compare OLD.so NEW.so products < benchmarks/product_tiles.txt
 RAYON_NUM_THREADS=8 ./bench_compare OLD.so NEW.so products 100 < benchmarks/product_tiles.txt
+awk '/^#/ || $5 == 1' benchmarks/product_tiles.txt |
+  RAYON_NUM_THREADS=1 taskset -c 2 ./bench_compare OLD.so NEW.so first
 ```
 
 ## Exact products
@@ -82,6 +87,25 @@ By the time that v0.10.1 needs on one core of the Ryzen 9 9950X, the geometric m
 `Auto` takes the engine with the lower expected time.
 Over the 411 tiles of `engines-*.tsv` with more than one inner index, more than 16 outputs and at least one product, that choice takes 1.004 times as long as the faster engine on the Xeon Gold 6248R (geometric mean) and 1.19 times at worst.
 On the EPYC 7713, which had no part in the fit of the cost constants, it takes 1.006 times as long, and 1.33 times at worst.
+
+### The automatic choice from a cold start
+
+`exact_gemm` with `RGSAFEMATH_EXACT_GEMM_AUTO` learns from the times of its own products which engine to take.
+`first-*.tsv` has the mean time over the first products of a process, for the 136 tiles without zeros.
+Each tile runs in a process of its own.
+Both libraries form it 300 times in turn, or fewer times if it is long, but at least five times.
+The first call is part of the mean, so the probe of the CPU counts too.
+No output differs, and no mean is longer than that of v0.10.1.
+The last three columns are tiles of spread 0.
+
+| CPU | v0.10.1 over v0.11.0 | 4x4x4 | 32x32x32 | 256x256x256 |
+|---|---|---|---|---|
+| Ryzen 9 9950X | 21.2 (1.48 to 926) | 41.4 to 0.76 us | 733 to 18.5 us | 37.5 to 6.28 ms |
+| Xeon Gold 6248R | 27.7 (1.63 to 865) | 174 to 2.04 us | 1990 to 40.8 us | 189 to 13.7 ms |
+| EPYC 7713 | 19.3 (1.92 to 876) | 346 to 2.16 us | 438 to 57.8 us | 61.7 to 19.0 ms |
+
+v0.10.1 loaded `libhwloc` for its first product and counted the whole machine, which takes about 3.5 ms on the Ryzen 9 9950X and 80 to 300 ms on the EPYC 7713.
+Its dispatcher also credited the time of one CRT engine to the other one, so it kept taking a slow engine.
 
 ### Eight threads against one
 

@@ -39,6 +39,7 @@ pub mod repro;
 mod scan;
 pub mod siam;
 pub mod special;
+pub mod statistics;
 pub mod tuned_profiles;
 
 pub use centered_crt::{
@@ -113,6 +114,10 @@ pub use special::{
     lambert_wm1_certified, log_add_exp_certified, log_sum_exp_certified, phi1_certified,
     phi1_certified_slice, phi2_certified, phi2_certified_slice, sincospi_certified,
     sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
+};
+pub use statistics::{
+    ln_gamma_certified, normal_cdf_certified, normal_isf_certified, normal_pdf_certified,
+    normal_quantile_certified, normal_sf_certified,
 };
 pub use tuned_profiles::{
     A100_SM80_PROFILE, ARM_NEON_PROFILE, CpuTunedProfile, GpuTunedProfile, PORTABLE_PROFILE,

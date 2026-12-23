@@ -18,7 +18,7 @@ and writes one row per input to `crates/rgsafemath-core/tests/data/hard_cases.ts
 
 The three numbers are binary64 bit patterns in hexadecimal.
 
-`verify_ulp.py` and `audit_v020_binary_ulp.py` import `EXACT` and `ulp_error` from here.
+`verify_ulp.py`, `audit_v020_binary_ulp.py` and `statistics_oracles.py` import from here.
 
 Usage:
     hard_case_oracles.py            write the table
@@ -32,6 +32,7 @@ import json
 import math
 import struct
 import sys
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import mpmath as mp
@@ -39,7 +40,7 @@ import mpmath as mp
 mp.mp.prec = 256
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-TABLE = SCRIPT_DIR.parents[1] / "crates" / "rgsafemath-core" / "tests" / "data" / "hard_cases.tsv"
+DATA = SCRIPT_DIR.parents[1] / "crates" / "rgsafemath-core" / "tests" / "data"
 
 # Second argument of log_add_exp in the sweep and at the hard cases.
 LOG_ADD_EXP_B = 0.015625
@@ -66,6 +67,36 @@ def erfcx_deriv(x: mp.mpf) -> mp.mpf:
     return -total / (x * x * mp.sqrt(mp.pi))
 
 
+def ln_gamma(x: mp.mpf) -> mp.mpf:
+    """`ln|Gamma(x)|`, with 128 more bits for the neighbours of its zeros."""
+    with mp.extraprec(128):
+        if x > 0:
+            return mp.loggamma(x)
+        return mp.log(mp.pi / abs(x * mp.sinpi(x))) - mp.loggamma(-x)
+
+
+def normal_sf(x: mp.mpf) -> mp.mpf:
+    return mp.erfc(x / mp.sqrt(2)) / 2
+
+
+def normal_pdf(x: mp.mpf) -> mp.mpf:
+    return mp.exp(-x * x / 2) / mp.sqrt(2 * mp.pi)
+
+
+def normal_isf(q: mp.mpf) -> mp.mpf:
+    """The `x` with `normal_sf(x) = q`, by Newton's method on the logarithm of the tail."""
+    if q > mp.mpf(1) / 2:
+        return -normal_isf(1 - q)
+    with mp.extraprec(128):  # for the neighbours of the zero at 1/2
+        x = mp.sqrt(-2 * mp.log(2 * q))
+        while True:
+            tail = normal_sf(x)
+            step = mp.log(tail / q) * tail / normal_pdf(x)
+            x += step
+            if abs(step) <= mp.ldexp(x, -mp.mp.prec // 2 - 8):
+                return x
+
+
 EXACT = {
     "ln_certified": mp.log,
     "ln_reduced": mp.log,
@@ -89,6 +120,10 @@ EXACT = {
     "cospi_certified": mp.cospi,
     "sinhc": lambda x: mp.sinh(x) / x if x else mp.mpf(1),
     "sinhc_e": lambda x: (x * mp.cosh(x) - mp.sinh(x)) / x**3 if x else mp.mpf(1) / 3,
+    "ln_gamma_certified": ln_gamma,
+    "normal_sf_certified": normal_sf,
+    "normal_pdf_certified": normal_pdf,
+    "normal_quantile_certified": lambda p: -normal_isf(p),
 }
 
 
@@ -128,33 +163,38 @@ def hard_cases() -> dict[str, dict]:
     }
 
 
+def table_row(function: str, arguments: Iterable[float], exact: mp.mpf) -> str:
+    """The arguments, the binary64 number nearest to `exact`, and the remainder in ulps."""
+    y = nearest(exact)
+    numbers = (*arguments, y, nearest((exact - y) / math.ulp(y)))
+    return "\t".join((function, *map(to_bits, numbers))) + "\n"
+
+
 def table() -> str:
-    lines = []
-    for kernel, case in hard_cases().items():
-        for x in case["inputs"]:
-            exact = mp.mpf(EXACT[kernel](mp.mpf(x)))
-            y = nearest(exact)
-            remainder = nearest((exact - y) / math.ulp(y))
-            lines.append("\t".join((kernel, to_bits(x), to_bits(y), to_bits(remainder))))
-    return "\n".join(lines) + "\n"
+    return "".join(
+        table_row(kernel, [x], mp.mpf(EXACT[kernel](mp.mpf(x))))
+        for kernel, case in hard_cases().items()
+        for x in case["inputs"]
+    )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def table_command(path: Path, rows: Callable[[], str], description: str) -> int:
+    """Command line that writes the rows to `path`, or compares them with `--check`."""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--check", action="store_true", help="compare the stored table")
     args = parser.parse_args()
 
-    text = table()
+    text = rows()
     if args.check:
-        if TABLE.read_text(encoding="utf-8") != text:
-            print(f"{TABLE.name} differs from the derived values", file=sys.stderr)
+        if path.read_text(encoding="utf-8") != text:
+            print(f"{path.name} differs from the derived values", file=sys.stderr)
             return 1
         return 0
-    TABLE.parent.mkdir(parents=True, exist_ok=True)
-    TABLE.write_text(text, encoding="utf-8")
-    print(f"wrote {text.count(chr(10))} rows to {TABLE}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    print(f"wrote {text.count(chr(10))} rows to {path}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(table_command(DATA / "hard_cases.tsv", table, __doc__.splitlines()[0]))

@@ -217,6 +217,11 @@ int main() {
     CHECK(std::fabs(rgsafemath::log_sinh_positive(1000.0) - (1000.0 - std::log(2.0))) < 1e-12);
     CHECK(std::fabs(rgsafemath::asinc_certified(1.0) - 1.0) < 1e-15);
     CHECK(std::fabs(rgsafemath::asinc_deriv_certified(1.0) - (-1.0 / 3.0)) < 1e-15);
+    CHECK(std::fabs(rgsafemath::ln_gamma_certified(6.0) - std::log(120.0)) < 1e-15);
+    CHECK(rgsafemath::normal_cdf_certified(-2.0) == rgsafemath::normal_sf_certified(2.0));
+    CHECK(std::fabs(rgsafemath::normal_pdf_certified(0.0) - 0.3989422804014327) < 1e-15);
+    CHECK(std::fabs(rgsafemath::normal_quantile_certified(0.975) - 1.959963984540054) < 1e-15);
+    CHECK(rgsafemath::normal_isf_certified(0.025) == -rgsafemath::normal_quantile_certified(0.025));
 
     const std::vector<double> hard = {1.0e16, 1.0e-16, -1.0e16};
     CHECK(std::fabs(rgsafemath::fast_acc_sum(hard) - 1.0e-16) < 1e-30);

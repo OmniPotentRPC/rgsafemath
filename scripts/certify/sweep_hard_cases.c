@@ -41,7 +41,7 @@
 #error "long double must carry at least 64 significand bits"
 #endif
 
-enum { KEEP = 8, MAX_INTERVALS = 12 };
+enum { KEEP = 8, MAX_INTERVALS = 13 };
 
 /* Above the error of every long double reference below, in binary64 ulps. */
 #define SCREEN_MARGIN 0.004
@@ -61,6 +61,7 @@ typedef struct {
   double (*kernel)(double);
   long double (*screen)(double);
   __float128 (*exact)(double);
+  double absolute;                   /* taken off the error before it is counted in ulps */
   interval intervals[MAX_INTERVALS]; /* the first with lo == hi ends the list */
 } certified_kernel;
 
@@ -145,18 +146,18 @@ typedef struct {
     return hi + log1p##S(exp##S(lo - hi));                                                         \
   }                                                                                                \
                                                                                                    \
-  /* Error in binary64 ulps of the binade that holds `exact`. */                                   \
-  static double ulp_error_##S(double got, T exact) {                                               \
+  /* Error beyond `absolute` in binary64 ulps of the binade that holds `exact`. */                 \
+  static double ulp_error_##S(double got, T exact, double absolute) {                              \
     int e;                                                                                         \
-    if (!isfinite(got) || !isfinite(exact)) {                                                      \
-      return HUGE_VAL;                                                                             \
+    if (got == exact) {                                                                            \
+      return 0.0;                                                                                  \
     }                                                                                              \
-    if (exact == 0) {                                                                              \
-      return got == 0.0 ? 0.0 : HUGE_VAL;                                                          \
+    if (!isfinite(got) || !isfinite(exact) || exact == 0) {                                        \
+      return HUGE_VAL;                                                                             \
     }                                                                                              \
     (void)frexp##S(exact, &e);                                                                     \
     e = e - DBL_MANT_DIG < -1074 ? -1074 : e - DBL_MANT_DIG;                                       \
-    return (double)ldexp##S(fabs##S(got - exact), -e);                                             \
+    return (double)ldexp##S(fdim##S(fabs##S(got - exact), absolute), -e);                          \
   }
 
 DEFINE_REFERENCES(long double, l, 24)
@@ -227,6 +228,38 @@ static __float128 ref_lambert_wm1_q(double z) {
 }
 SCREEN_IN_FLOAT128(lambert_wm1)
 
+/* ln|Gamma(x)|. For x < 0 the reflection keeps an absolute error of about 1e-32, which is
+ * not enough next to the zeros there. */
+static __float128 ref_ln_gamma_q(double x) {
+  const __float128 v = x;
+  if (x > 0.0) {
+    return lgammaq(v);
+  }
+  return logq(M_PIq / fabsq(v * ref_sinpi_q(x))) - lgammaq(-v);
+}
+SCREEN_IN_FLOAT128(ln_gamma)
+
+static __float128 ref_normal_sf_q(double x) { return erfcq(x * M_SQRT1_2q) / 2; }
+SCREEN_IN_FLOAT128(normal_sf)
+
+static __float128 normal_density(__float128 x) { return expq(-x * x / 2) / sqrtq(2 * M_PIq); }
+static __float128 ref_normal_pdf_q(double x) { return normal_density(x); }
+SCREEN_IN_FLOAT128(normal_pdf)
+
+/* Two Halley steps on the probability of the shorter tail from the binary64 result. */
+static __float128 ref_normal_quantile_q(double p) {
+  const __float128 tail = p < 0.5 ? (__float128)p : 1 - (__float128)p; /* exact */
+  __float128 x = fabs(rgsafemath_normal_quantile_certified(p));
+  for (int k = 0; k < 2; ++k) {
+    const __float128 z = x * M_SQRT1_2q;
+    const __float128 excess = tail > 0.25 ? 0.5 - tail - erfq(z) / 2 : erfcq(z) / 2 - tail;
+    const __float128 step = excess / normal_density(x);
+    x += step / (1 - x * step / 2);
+  }
+  return p < 0.5 ? -x : x;
+}
+SCREEN_IN_FLOAT128(normal_quantile)
+
 static double erfcx_deriv(double x) {
   const double y = rgsafemath_erfcx_certified(x);
   double d = 0.0;
@@ -250,7 +283,7 @@ static double log_add_exp(double x) {
   return rgsafemath_log_add_exp_certified(x, LOG_ADD_EXP_B);
 }
 
-#define KERNEL(NAME, FUNCTION) #NAME, FUNCTION, ref_##NAME##_l, ref_##NAME##_q
+#define KERNEL(NAME, FUNCTION) #NAME, FUNCTION, ref_##NAME##_l, ref_##NAME##_q, 0.0
 
 static const certified_kernel KERNELS[] = {
     {KERNEL(ln, rgsafemath_ln_certified),
@@ -389,6 +422,45 @@ static const certified_kernel KERNELS[] = {
       {0x1p-30, 0x1p-6},
       {0x1p-6, 1.4},
       {1.4, 745.0}}},
+    /* No interval holds a zero of ln|Gamma| but 1 and 2. */
+    {KERNEL(ln_gamma, rgsafemath_ln_gamma_certified),
+     {{DBL_TRUE_MIN, 0x1p-60},
+      {0x1p-60, 0.5},
+      {0.5, 1.0},
+      {1.0, 1.5},
+      {1.5, 2.0},
+      {2.0, 2.5},
+      {2.5, 8.0},
+      {8.0, 64.0},
+      {64.0, 2.5e305},
+      {-2.0, -1.0},
+      {-1.0, -DBL_TRUE_MIN},
+      {-100.0, -18.0},
+      {-0x1p52, -18.0}}},
+    /* Two zeros between any two poles. The error next to them is absolute. */
+    {"ln_gamma_negative",
+     rgsafemath_ln_gamma_certified,
+     ref_ln_gamma_l,
+     ref_ln_gamma_q,
+     0x1p-63,
+     {{-3.0, -2.0}, {-4.0, -3.0}, {-6.0, -4.0}, {-10.0, -6.0}, {-18.0, -10.0}}},
+    {KERNEL(normal_sf, rgsafemath_normal_sf_certified),
+     {{-8.3, -0.7},
+      {-0.7, -0x1p-60},
+      {0x1p-60, 0.7},
+      {0.7, 8.0},
+      {8.0, 37.5},
+      {37.5, 38.48}}},
+    {KERNEL(normal_pdf, rgsafemath_normal_pdf_certified),
+     {{0x1p-60, 1.0}, {1.0, 8.0}, {8.0, 37.5}, {37.5, 38.57}}},
+    {KERNEL(normal_quantile, rgsafemath_normal_quantile_certified),
+     {{DBL_TRUE_MIN, 1e-300},
+      {1e-300, 1.4e-11},
+      {1.4e-11, 0.075},
+      {0.075, 0.25},
+      {0.25, 0.5},
+      {0.5, 0.75},
+      {0.75, 1.0}}},
 };
 
 static const certified_kernel *find_kernel(const char *name) {
@@ -454,9 +526,9 @@ static void sweep(const certified_kernel *f, interval range, unsigned long long 
   for (unsigned long long k = 0; k < n; ++k) {
     const double x = draw(state, range);
     const double y = f->kernel(x);
-    double ulp = ulp_error_l(y, f->screen(x));
+    double ulp = ulp_error_l(y, f->screen(x), f->absolute);
     if (ulp + SCREEN_MARGIN > worst[KEEP - 1].ulp) {
-      ulp = ulp_error_q(y, f->exact(x));
+      ulp = ulp_error_q(y, f->exact(x), f->absolute);
       keep_worst(worst, x, ulp);
     }
     above_one += ulp > 1.0;

@@ -16,23 +16,27 @@ entry holds a short reciprocal `inv` of the interval midpoint, so that
 of 2^-42 plus a low part. `k * LN2_42_HI + high` is then exact for every binary64
 exponent `k`.
 
-Polynomial tails (`special.rs`). Each kernel sums a power series whose first
-terms decide the last bit of the result. The source stores those as one binary64
-number or as an unevaluated sum of two. The remaining coefficients come from a
-Remez exchange that minimizes the relative error of the whole kernel, given the
+Polynomial tails (`special.rs` and `statistics.rs`). Each kernel sums a power series
+whose first terms decide the last bit of the result. The source stores those as one
+binary64 number or as an unevaluated sum of two. The remaining coefficients come from
+a Remez exchange that minimizes the relative error of the whole kernel, given the
 stored leading terms. They are rounded to binary64 one at a time, lowest degree
 first, and the others are fitted again after each rounding.
 
+Start value of the normal quantile (`statistics.rs`). The coefficients are the published
+ones. The script measures their relative error.
+
 Usage:
     kernel_tables_derive.py            write kernel_tables.json
-    kernel_tables_derive.py --write    also write the constants into elem.rs and special.rs
-    kernel_tables_derive.py --check    fail if elem.rs or special.rs holds other constants
+    kernel_tables_derive.py --write    also write the constants into the Rust sources
+    kernel_tables_derive.py --check    fail if a Rust source holds other constants
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import struct
 import sys
@@ -62,6 +66,15 @@ def nearest(v: mp.mpf) -> float:
     with mp.workprec(53):
         rounded = +v
     return float(rounded)
+
+
+def split(v: mp.mpf, count: int) -> list[float]:
+    """`count` binary64 numbers whose unevaluated sum is closest to `v`."""
+    words: list[float] = []
+    for _ in range(count):
+        words.append(nearest(v))
+        v -= words[-1]
+    return words
 
 
 def on_grid(v: mp.mpf, bits: int) -> float:
@@ -98,12 +111,18 @@ def ln_table() -> dict:
     }
 
 
+def stirling_correction(x: mp.mpf) -> mp.mpf:
+    """`mu(x) = ln Gamma(x) - (x - 1/2) ln(x) + x - ln(2 pi) / 2`."""
+    return mp.loggamma(x) - (x - mp.mpf(1) / 2) * mp.log(x) + x - mp.log(2 * mp.pi) / 2
+
+
 @dataclass(frozen=True)
 class Kernel:
     """`sum_j coefficient(j) t^j` on `[lo, hi]`.
 
     The source stores leading coefficient `j` as a sum of `words[j]` binary64
-    numbers. `tail` coefficients of one binary64 number each follow.
+    numbers. `tail` coefficients of one binary64 number each follow. An asymptotic
+    series has no sum, so its kernel also gives the `function` it stands for.
     """
 
     coefficient: Callable[[int], mp.mpf]
@@ -112,17 +131,11 @@ class Kernel:
     lo: mp.mpf
     hi: mp.mpf
     label: Callable[[int], str]
+    function: Callable[[mp.mpf], mp.mpf] | None = None
 
     def leading(self) -> list[list[float]]:
         """The leading coefficients as the source stores them."""
-        rows = []
-        for j, count in enumerate(self.words):
-            rest, row = self.coefficient(j), []
-            for _ in range(count):
-                row.append(nearest(rest))
-                rest -= row[-1]
-            rows.append(row)
-        return rows
+        return [split(self.coefficient(j), count) for j, count in enumerate(self.words)]
 
 
 KERNELS = {
@@ -180,7 +193,116 @@ KERNELS = {
         hi=mp.mpf(1),
         label=lambda j: f"e{j}",
     ),
+    # ln Gamma(2 + z) / z with |z| <= 1/2
+    "ln_gamma": Kernel(
+        lambda j: (-1) ** (j + 1) * (mp.zeta(j + 1) - 1) / (j + 1) if j else 1 - mp.euler,
+        words=(2, 2, 2, 2),
+        tail=20,
+        lo=-mp.mpf(1) / 2,
+        hi=mp.mpf(1) / 2,
+        label=lambda j: f"z^{j + 1}",
+    ),
+    # x mu(x) with t = 1 / x^2 and x >= 8
+    "stirling": Kernel(
+        lambda j: mp.bernoulli(2 * j + 2) / ((2 * j + 1) * (2 * j + 2)),
+        words=(2,),
+        tail=8,
+        lo=mp.mpf(0),
+        hi=mp.mpf(1) / 64,
+        label=lambda j: f"x^-{2 * j + 1}",
+        function=lambda t: stirling_correction(1 / mp.sqrt(t)) / mp.sqrt(t),
+    ),
 }
+
+# Constants of statistics.rs, each stored as a sum of two binary64 numbers.
+SPLIT_CONSTANTS = {
+    "HALF_LN_2PI": mp.log(2 * mp.pi) / 2,
+    "HALF_LN_HALF_PI": mp.log(mp.pi / 2) / 2,
+    "INV_SQRT_2": 1 / mp.sqrt(2),
+    "INV_SQRT_2PI": 1 / mp.sqrt(2 * mp.pi),
+}
+
+
+@dataclass(frozen=True)
+class StartValue:
+    """One region of the algorithm AS 241 (PPND16) for the normal quantile `x`.
+
+    `x = factor N(r) / D(r)`, where the tail probability gives `(factor, r)`. The
+    coefficients are in ascending powers of `r`, and the region ends at `x = hi`.
+    """
+
+    numerator: str
+    denominator: str
+    reduce: Callable[[mp.mpf], tuple[mp.mpf, mp.mpf]]
+    lo: float
+    hi: float
+
+
+# Wichura (1988), https://doi.org/10.2307/2347330
+AS241 = {
+    "CENTER": StartValue(
+        """3.3871328727963666080 1.3314166789178437745e2 1.9715909503065514427e3
+        1.3731693765509461125e4 4.5921953931549871457e4 6.7265770927008700853e4
+        3.3430575583588128105e4 2.5090809287301226727e3""",
+        """1 4.2313330701600911252e1 6.8718700749205790830e2 5.3941960214247511077e3
+        2.1213794301586595867e4 3.9307895800092710610e4 2.8729085735721942674e4
+        5.2264952788528545610e3""",
+        reduce=lambda t: (0.5 - t, mp.mpf("0.180625") - (0.5 - t) ** 2),
+        lo=1e-3,
+        hi=1.4395,
+    ),
+    "MIDDLE": StartValue(
+        """1.42343711074968357734 4.63033784615654529590 5.76949722146069140550
+        3.64784832476320460504 1.27045825245236838258 2.41780725177450611770e-1
+        2.27238449892691845833e-2 7.74545014278341407640e-4""",
+        """1 2.05319162663775882187 1.67638483018380384940 6.89767334985100004550e-1
+        1.48103976427480074590e-1 1.51986665636164571966e-2 5.47593808499534494600e-4
+        1.05075007164441684324e-9""",
+        reduce=lambda t: (mp.mpf(1), mp.sqrt(-mp.log(t)) - mp.mpf("1.6")),
+        lo=1.4395,
+        hi=6.658,
+    ),
+    "FAR": StartValue(
+        """6.65790464350110377720 5.46378491116411436990 1.78482653991729133580
+        2.96560571828504891230e-1 2.65321895265761230930e-2 1.24266094738807843860e-3
+        2.71155556874348757815e-5 2.01033439929228813265e-7""",
+        """1 5.99832206555887937690e-1 1.36929880922735805310e-1 1.48753612908506148525e-2
+        7.86869131145613259100e-4 1.84631831751005468180e-5 1.42151175831644588870e-7
+        2.04426310338993978564e-15""",
+        reduce=lambda t: (mp.mpf(1), mp.sqrt(-mp.log(t)) - 5),
+        lo=6.658,
+        hi=38.47,
+    ),
+}
+
+
+def start_value(region: StartValue) -> dict:
+    """The coefficients in binary64, and their largest relative error."""
+    rational = [
+        [nearest(mp.mpf(c)) for c in part.split()]
+        for part in (region.numerator, region.denominator)
+    ]
+    worst = mp.mpf(0)
+    for k in range(ERROR_GRID + 1):
+        x = mp.mpf(region.lo) + (mp.mpf(region.hi) - region.lo) * k / ERROR_GRID
+        factor, r = region.reduce(mp.erfc(x / mp.sqrt(2)) / 2)
+        n, d = (horner([mp.mpf(c) for c in part], r) for part in rational)
+        worst = max(worst, abs(factor * n / d / x - 1))
+    return {
+        "interval": [region.lo, region.hi],
+        "rational": [[hex64(c) for c in part] for part in rational],
+        "relative_error": float(worst),
+    }
+
+
+def ln_gamma_max_argument() -> float:
+    """Largest binary64 `x` whose `ln Gamma(x)` rounds to a finite binary64 number."""
+    limit = mp.mpf(2) ** 1024 - mp.mpf(2) ** 970
+    x = mp.mpf("2.5e305")
+    for _ in range(12):
+        x -= (mp.loggamma(x) - limit) / mp.digamma(x)
+    below = nearest(x)
+    return below if mp.loggamma(mp.mpf(below)) < limit else math.nextafter(below, 0.0)
 
 
 def horner(coefficients: list, t: mp.mpf) -> mp.mpf:
@@ -239,24 +361,31 @@ def remez(points: list, target: list, weight: list, n: int) -> list[mp.mpf]:
 
 def relative_error(kernel: Kernel, tail: list[float]) -> mp.mpf:
     """Largest relative error of the kernel with its stored coefficients."""
-    series = [kernel.coefficient(j) for j in range(SERIES_TERMS)]
     used = [mp.fsum(row) for row in kernel.leading()] + [mp.mpf(c) for c in tail]
+    grid = chebyshev_grid(kernel.lo, kernel.hi, ERROR_GRID)
+    if kernel.function is not None:
+        return max(abs(horner(used, t) / kernel.function(t) - 1) for t in grid)
+    series = [kernel.coefficient(j) for j in range(SERIES_TERMS)]
     difference = [
         (used[j] if j < len(used) else mp.mpf(0)) - series[j] for j in range(SERIES_TERMS)
     ]
-    grid = chebyshev_grid(kernel.lo, kernel.hi, ERROR_GRID)
     return max(abs(horner(difference, t) / horner(series, t)) for t in grid)
 
 
 def fit_tail(kernel: Kernel) -> list[float]:
-    series = [kernel.coefficient(j) for j in range(SERIES_TERMS)]
     stored = [mp.fsum(row) for row in kernel.leading()]
     first = len(stored)
-    # The tail also makes up for what the stored leading terms leave out.
-    missing = [exact - held for exact, held in zip(series, stored)]
     points = chebyshev_grid(kernel.lo, kernel.hi, FIT_GRID)
-    weight = [abs(t**first / horner(series, t)) for t in points]
-    rest = [horner(series[first:], t) + horner(missing, t) / t**first for t in points]
+    # The tail also makes up for what the stored leading terms leave out.
+    if kernel.function is not None:
+        values = [kernel.function(t) for t in points]
+        weight = [abs(t**first / f) for t, f in zip(points, values)]
+        rest = [(f - horner(stored, t)) / t**first for t, f in zip(points, values)]
+    else:
+        series = [kernel.coefficient(j) for j in range(SERIES_TERMS)]
+        missing = [exact - held for exact, held in zip(series, stored)]
+        weight = [abs(t**first / horner(series, t)) for t in points]
+        rest = [horner(series[first:], t) + horner(missing, t) / t**first for t in points]
     rounded: list[float] = []
     for k in range(kernel.tail):
         target = [
@@ -285,6 +414,11 @@ def derive() -> dict:
             "tail": [hex64(c) for c in tail],
             "relative_error": float(relative_error(kernel, tail)),
         }
+    result["constants"] = {
+        name: [hex64(word) for word in split(value, 2)] for name, value in SPLIT_CONSTANTS.items()
+    }
+    result["constants"]["LN_GAMMA_MAX_ARGUMENT"] = [hex64(ln_gamma_max_argument())]
+    result["as241"] = {name: start_value(region) for name, region in AS241.items()}
     return result
 
 
@@ -296,26 +430,45 @@ def hex64(x: float) -> str:
 def rust_constants(result: dict) -> dict[str, dict[str, str]]:
     """Source file -> constant name -> Rust initializer, as rustfmt lays it out."""
 
-    def pair(prefix: str, kernel: str, index: int) -> dict[str, str]:
-        hi, lo = result[kernel]["leading"][index]
+    def two_words(prefix: str, words: list[str]) -> dict[str, str]:
+        hi, lo = words
         return {
             f"{prefix}_HI": f"f64::from_bits({hi})",
             f"{prefix}_LO": f"f64::from_bits({lo})",
         }
+
+    def pair(prefix: str, kernel: str, index: int) -> dict[str, str]:
+        return two_words(prefix, result[kernel]["leading"][index])
+
+    def array(rows: list[tuple[str, str]]) -> str:
+        return "[\n" + "".join(f"    {value}, // {name}\n" for value, name in rows) + "]"
+
+    def labelled_leading(kernel: str) -> list[tuple[str, str]]:
+        rows = [", ".join(words) for words in result[kernel]["leading"]]
+        return [
+            (f"({row})" if "," in row else row, KERNELS[kernel].label(i))
+            for i, row in enumerate(rows)
+        ]
 
     def labelled_tail(kernel: str) -> list[tuple[str, str]]:
         label, first = KERNELS[kernel].label, len(KERNELS[kernel].words)
         return [(c, label(first + i)) for i, c in enumerate(result[kernel]["tail"])]
 
     def tail(kernel: str) -> str:
-        return "[\n" + "".join(f"    {c}, // {name}\n" for c, name in labelled_tail(kernel)) + "]"
+        return array(labelled_tail(kernel))
+
+    def rational(region: str) -> str:
+        """Numerator and denominator, with the power of `r` beside each coefficient."""
+        parts = result["as241"][region]["rational"]
+        rows = ["".join(f"        {c}, // r^{k}\n" for k, c in enumerate(part)) for part in parts]
+        return "[\n" + "".join(f"    [\n{row}    ],\n" for row in rows) + "]"
 
     # One column for sin(pi r), one for cos(pi r).
     sine, cosine = result["sinpi"]["leading"], result["cospi"]["leading"]
     columns = zip_longest(labelled_tail("sinpi"), labelled_tail("cospi"), fillvalue=(hex64(0.0), "none"))
     trig_tail = "".join(f"    [{s}, {c}], // {a} and {b}\n" for (s, a), (c, b) in columns)
 
-    ln = result["ln"]
+    ln, constants = result["ln"], result["constants"]
     table = "".join(f"    ({inv!r}, {high}, {low}),\n" for inv, high, low in ln["LN_TABLE"])
     return {
         "elem.rs": {
@@ -339,6 +492,19 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
             **pair("SINHC_E1", "sinhc_e", 1),
             "SINHC_E_TAIL": tail("sinhc_e"),
         },
+        "statistics.rs": {
+            "LN_GAMMA_HEAD": array(labelled_leading("ln_gamma")),
+            "LN_GAMMA_TAIL": tail("ln_gamma"),
+            **pair("STIRLING_FIRST", "stirling", 0),
+            "STIRLING_TAIL": tail("stirling"),
+            "LN_GAMMA_MAX_ARGUMENT": f"f64::from_bits({constants['LN_GAMMA_MAX_ARGUMENT'][0]})",
+            **{f"QUANTILE_{region}": rational(region) for region in AS241},
+            **{
+                name: value
+                for prefix in SPLIT_CONSTANTS
+                for name, value in two_words(prefix, constants[prefix]).items()
+            },
+        },
     }
 
 
@@ -359,8 +525,8 @@ def replace_constants(source: str, constants: dict[str, str]) -> tuple[str, list
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--write", action="store_true", help="update elem.rs and special.rs")
-    mode.add_argument("--check", action="store_true", help="compare elem.rs and special.rs")
+    mode.add_argument("--write", action="store_true", help="update the Rust sources")
+    mode.add_argument("--check", action="store_true", help="compare the Rust sources")
     parser.add_argument("--out", type=Path, default=SCRIPT_DIR / "kernel_tables.json")
     args = parser.parse_args()
 
@@ -368,6 +534,8 @@ def main() -> int:
     print(f"ln: max |r| = {result['ln']['max_abs_r']:.6g}")
     for name in KERNELS:
         print(f"{name}: relative error {result[name]['relative_error']:.3e}")
+    for name, region in result["as241"].items():
+        print(f"AS 241 {name}: relative error {region['relative_error']:.3e}")
     if not args.check:
         args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 

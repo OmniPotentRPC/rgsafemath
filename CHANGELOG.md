@@ -5,6 +5,13 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Functions behind error bars and tests (`statistics`):**
+  - `ln_gamma_certified` for every real argument, with a largest error of `0.506 ULP` that holds next to the zeros at 1 and 2. Below -2 an absolute error of `2^-63` comes on top.
+  - The standard normal distribution: `normal_cdf_certified` and `normal_sf_certified` (`0.511 ULP`, down to subnormal tails), `normal_pdf_certified` (`0.502 ULP`), and the inverses `normal_quantile_certified` and `normal_isf_certified` (`0.508 ULP`).
+  - C has them with the prefix `rgsafemath_`, and C++ in the namespace `rgsafemath`.
+  - The page on the kernels compares their speed and accuracy with `libm`, glibc, and `statrs`.
+- **Reference values for `statistics` (`scripts/certify/statistics_oracles.py`):**
+  - It computes them with 256-bit `mpmath`, and `--check` compares the stored table. `tests/statistics_oracle.rs` holds the functions to their stated errors at these values and checks identities. The random search covers the new functions with 35 more intervals.
 - **WebAssembly (`wasm32-unknown-unknown` and `wasm32-unknown-emscripten`):**
   - `scripts/build_pyodide_wheel.sh` builds the core for `wasm32-unknown-unknown` and a PEP 783 wheel for Pyodide 314 (`cp314-cp314-pyemscripten_2026_0_wasm32`). The driver is CPython 3.14.
   - `Instant::now` is not called on `wasm32-unknown-unknown`. The `par` feature is refused on the whole wasm family.

@@ -328,6 +328,42 @@ const SCALAR_KERNELS: &[Row] = &[
         None,
         &[(1e-20, 400.0)],
     ),
+    (
+        "ln_gamma_certified",
+        rg::ln_gamma_certified,
+        None,
+        &[(5e-324, 2.5e305), (0.01, 30.0), (-30.0, -5e-324)],
+    ),
+    (
+        "normal_sf_certified",
+        rg::normal_sf_certified,
+        None,
+        &[(-9.0, -1e-20), (1e-20, 39.0), (-2.0, 2.0)],
+    ),
+    (
+        "normal_cdf_certified",
+        rg::normal_cdf_certified,
+        None,
+        &[(-39.0, 9.0)],
+    ),
+    (
+        "normal_pdf_certified",
+        rg::normal_pdf_certified,
+        None,
+        &[(1e-20, 39.0), (-3.0, 3.0)],
+    ),
+    (
+        "normal_quantile_certified",
+        rg::normal_quantile_certified,
+        None,
+        &[(5e-324, 0.5), (0.5, 1.0), (0.0, 1.0)],
+    ),
+    (
+        "normal_isf_certified",
+        rg::normal_isf_certified,
+        None,
+        &[(5e-324, 1.0)],
+    ),
 ];
 
 const SCALAR_BITS: &[(&str, u64)] = &[
@@ -360,6 +396,12 @@ const SCALAR_BITS: &[(&str, u64)] = &[
     ("sinhc_pair_certified.1", 0x577f_d270_dbc9_bb28),
     ("log_add_exp_certified(x, 1/64)", 0xb96a_bc28_dfa2_d3cc),
     ("log_add_exp_certified(x, -x)", 0x5f8b_c24d_5690_ed5a),
+    ("ln_gamma_certified", 0x6422_48db_ff8d_9d4a),
+    ("normal_sf_certified", 0x64e2_a432_80dd_8d99),
+    ("normal_cdf_certified", 0xb264_25c9_5bbc_9179),
+    ("normal_pdf_certified", 0x71d4_c47f_5471_23a9),
+    ("normal_quantile_certified", 0x79bd_058c_092b_1ff6),
+    ("normal_isf_certified", 0xb5bb_ed75_8eb5_b03a),
 ];
 
 #[test]

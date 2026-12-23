@@ -38,6 +38,7 @@ pub mod ozaki;
 pub mod repro;
 mod scan;
 pub mod siam;
+pub mod spd;
 pub mod special;
 pub mod statistics;
 pub mod tuned_profiles;
@@ -108,6 +109,7 @@ pub use siam::{
     ruiz_equilibrate_colmajor, ruiz_equilibrate_with_iters, ruiz_equilibrate_with_iters_colmajor,
     safe_givens, solve_quadratic_real, subspace_angles_rad, welford_stats,
 };
+pub use spd::{SpdFactor, SpdFactorError, StorageOrder};
 pub use special::{
     ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified, erfc_certified,
     erfcx_certified, erfcx_certified_slice, erfcx_deriv, erfcx_deriv_slice, lambert_w0_certified,

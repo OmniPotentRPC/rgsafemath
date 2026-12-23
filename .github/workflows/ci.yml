@@ -120,6 +120,23 @@ jobs:
             -o /tmp/highway_test
           /tmp/highway_test
 
+  certification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v6
+      - name: Constants and reference values match their derivation
+        run: |
+          uv run --script scripts/certify/kernel_tables_derive.py --check
+          uv run --script scripts/certify/hard_case_oracles.py --check
+          uv run --script scripts/fit_dispatch_prior.py --check
+      - name: Errors of the compiled library stay below the stated maxima
+        run: |
+          cargo build --release -p rgsafemath-capi
+          uv run --script scripts/certify/verify_ulp.py --lib target/release/librgsafemath.so --out /tmp/ulp_report.json
+          uv run --script scripts/certify/audit_v020_binary_ulp.py target/release/librgsafemath.so /tmp/binary_ulp_audit.json
+
   cmake-and-meson:
     runs-on: ubuntu-latest
     steps:

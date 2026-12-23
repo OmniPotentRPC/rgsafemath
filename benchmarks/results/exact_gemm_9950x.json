@@ -1,8 +1,9 @@
 {
   "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "rayon_num_threads": "1",
   "cases": [
-  {"case": "dense96x768x96", "shape": [96, 768, 96], "gemm_exact_residual_ms": 7.9885, "exact_gemm_auto_ms": 8.0882, "exact_gemm_output_lattice_ms": 11.6732, "bounded_limbs_ms": 7.5572, "sparse_panel_ms": 10.2825, "bit_exact": true},
-  {"case": "half_dense96x768x96", "shape": [96, 768, 96], "gemm_exact_residual_ms": 4.1515, "exact_gemm_auto_ms": 4.9352, "exact_gemm_output_lattice_ms": 9.6654, "bounded_limbs_ms": 29.4790, "sparse_panel_ms": 3.7947, "bit_exact": true},
-  {"case": "sparse_lu_panel96", "shape": [96, 96, 96], "gemm_exact_residual_ms": 0.2662, "exact_gemm_auto_ms": 0.2175, "exact_gemm_output_lattice_ms": 5.3951, "bounded_limbs_ms": 0.7812, "sparse_panel_ms": 0.2332, "bit_exact": true}
+  {"case": "dense96x768x96", "shape": [96, 768, 96], "gemm_exact_residual_ms": 2.2820, "exact_gemm_auto_ms": 2.4783, "exact_gemm_output_lattice_ms": 12.4663, "bounded_limbs_ms": 2.1990, "sparse_panel_ms": 3.6585, "bit_exact": true},
+  {"case": "half_dense96x768x96", "shape": [96, 768, 96], "gemm_exact_residual_ms": 1.3063, "exact_gemm_auto_ms": 1.5634, "exact_gemm_output_lattice_ms": 9.1883, "bounded_limbs_ms": 1.2885, "sparse_panel_ms": 1.3009, "bit_exact": true},
+  {"case": "sparse_lu_panel96", "shape": [96, 96, 96], "gemm_exact_residual_ms": 0.2014, "exact_gemm_auto_ms": 0.2234, "exact_gemm_output_lattice_ms": 5.6042, "bounded_limbs_ms": 0.1971, "sparse_panel_ms": 0.1907, "bit_exact": true}
   ]
 }

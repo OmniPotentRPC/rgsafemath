@@ -405,6 +405,53 @@ int32_t rgsafemath_spd_solve_refine_cm(
     size_t n, size_t nrhs, size_t max_iters, double tol,
     double *out_max_bwd_err, size_t *out_iters);
 
+/* Lower Cholesky factor of a shifted symmetric matrix.
+ * Order is RGSAFEMATH_ORDER_ROW_MAJOR (0) or RGSAFEMATH_ORDER_COL_MAJOR (1).
+ * Only the lower triangle is read. A null out-parameter is skipped.
+ * On RGSAFEMATH_ERR_PIVOT the pivot column, the Schur value, and the bound
+ * are written when those pointers are non-null. The handle is null on failure. */
+#define RGSAFEMATH_ORDER_ROW_MAJOR 0
+#define RGSAFEMATH_ORDER_COL_MAJOR 1
+
+typedef struct rgsafemath_spd_factor rgsafemath_spd_factor;
+
+int32_t rgsafemath_spd_factor_create(
+    const double *a, size_t n, int32_t order, rgsafemath_spd_factor **out,
+    size_t *out_pivot, double *out_value, double *out_bound);
+int32_t rgsafemath_spd_factor_create_shift(
+    const double *a, size_t n, int32_t order, double shift, rgsafemath_spd_factor **out,
+    size_t *out_pivot, double *out_value, double *out_bound);
+int32_t rgsafemath_spd_factor_create_shifts(
+    const double *a, size_t n, int32_t order, const double *shifts, size_t n_shifts,
+    rgsafemath_spd_factor **out, double *out_shift,
+    size_t *out_pivot, double *out_value, double *out_bound);
+int32_t rgsafemath_spd_factor_create_equilibrated(
+    const double *a, size_t n, int32_t order, double shift, size_t max_iters, double tol,
+    rgsafemath_spd_factor **out, size_t *out_pivot, double *out_value, double *out_bound);
+int32_t rgsafemath_spd_factor_create_into(
+    double *a, size_t n, int32_t order, rgsafemath_spd_factor **out,
+    size_t *out_pivot, double *out_value, double *out_bound);
+void rgsafemath_spd_factor_destroy(rgsafemath_spd_factor *factor);
+size_t rgsafemath_spd_factor_dim(const rgsafemath_spd_factor *factor);
+int32_t rgsafemath_spd_factor_order(const rgsafemath_spd_factor *factor);
+double rgsafemath_spd_factor_shift(const rgsafemath_spd_factor *factor);
+int32_t rgsafemath_spd_factor_scale(
+    const rgsafemath_spd_factor *factor, double *out, int32_t *out_present);
+int32_t rgsafemath_spd_factor_lower(const rgsafemath_spd_factor *factor, double *out);
+int32_t rgsafemath_spd_factor_forward(
+    const rgsafemath_spd_factor *factor, const double *b, double *y);
+int32_t rgsafemath_spd_factor_backward(
+    const rgsafemath_spd_factor *factor, const double *y, double *x);
+int32_t rgsafemath_spd_factor_solve(
+    const rgsafemath_spd_factor *factor, const double *b, double *x, size_t nrhs, int32_t order);
+double rgsafemath_spd_factor_log_det(const rgsafemath_spd_factor *factor);
+int32_t rgsafemath_spd_factor_inverse(
+    const rgsafemath_spd_factor *factor, double *out, int32_t order);
+int32_t rgsafemath_spd_factor_cond_one(const rgsafemath_spd_factor *factor, double *out);
+int32_t rgsafemath_spd_factor_proved(const rgsafemath_spd_factor *factor, int32_t *out);
+int32_t rgsafemath_spd_factor_lambda_min_lower(
+    const rgsafemath_spd_factor *factor, double *out, int32_t *out_present);
+
 /* Hardware topology (libhwloc / sysfs / CPUID) and online Bayesian exact-GEMM dispatcher */
 typedef struct {
     uint32_t source; /* 0 = compile_time, 1 = sysfs, 2 = hwloc */

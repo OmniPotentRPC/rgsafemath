@@ -564,6 +564,66 @@ int main(void) {
         CHECK(converged == 1 && mw <= 1.0e-8 && vw <= 1.0e-8);
     }
 
+    {
+        const double a[4] = {4.0, 99.0, 2.0, 5.0};
+        rgsafemath_spd_factor *factor = NULL;
+        size_t pivot = 9;
+        double value = 1.0;
+        double bound = 1.0;
+        CHECK(rgsafemath_spd_factor_create(
+                  a, 2, RGSAFEMATH_ORDER_ROW_MAJOR, &factor, &pivot, &value, &bound) ==
+              RGSAFEMATH_OK);
+        CHECK(factor != NULL);
+        CHECK(rgsafemath_spd_factor_dim(factor) == 2);
+        CHECK(rgsafemath_spd_factor_order(factor) == RGSAFEMATH_ORDER_ROW_MAJOR);
+        double lower[4];
+        CHECK(rgsafemath_spd_factor_lower(factor, lower) == RGSAFEMATH_OK);
+        CHECK(lower[0] == 2.0 && lower[1] == 0.0 && lower[2] == 1.0 && lower[3] == 2.0);
+        double x[2] = {4.0, 2.0};
+        CHECK(rgsafemath_spd_factor_solve(
+                  factor, x, x, 1, RGSAFEMATH_ORDER_ROW_MAJOR) == RGSAFEMATH_OK);
+        CHECK(x[0] == 1.0 && x[1] == 0.0);
+        int32_t proved = 0;
+        CHECK(rgsafemath_spd_factor_proved(factor, &proved) == RGSAFEMATH_OK);
+        CHECK(proved == 1);
+        double cond = 0.0;
+        CHECK(rgsafemath_spd_factor_cond_one(factor, &cond) == RGSAFEMATH_OK);
+        CHECK(cond == 3.0625);
+        rgsafemath_spd_factor_destroy(factor);
+
+        const double semi[4] = {1.0, 1.0, 1.0, 1.0};
+        factor = (rgsafemath_spd_factor *)(uintptr_t)1;
+        CHECK(rgsafemath_spd_factor_create(
+                  semi, 2, RGSAFEMATH_ORDER_ROW_MAJOR, &factor, &pivot, &value, &bound) ==
+              RGSAFEMATH_ERR_PIVOT);
+        CHECK(factor == NULL);
+        CHECK(pivot == 1 && value == 0.0 && bound == 0.0);
+
+        const double zero = 0.0;
+        const double shifts[3] = {0.0, -1.0, 4.0};
+        double used = -1.0;
+        CHECK(rgsafemath_spd_factor_create_shifts(
+                  &zero, 1, RGSAFEMATH_ORDER_COL_MAJOR, shifts, 3, &factor, &used, &pivot, &value,
+                  &bound) == RGSAFEMATH_OK);
+        CHECK(used == 4.0);
+        double root = 0.0;
+        CHECK(rgsafemath_spd_factor_lower(factor, &root) == RGSAFEMATH_OK);
+        CHECK(root == 2.0);
+        int32_t present = 0;
+        double lambda = 0.0;
+        CHECK(rgsafemath_spd_factor_lambda_min_lower(factor, &lambda, &present) == RGSAFEMATH_OK);
+        CHECK(present == 1 && lambda == 4.0);
+        rgsafemath_spd_factor_destroy(factor);
+
+        CHECK(rgsafemath_spd_factor_create(
+                  NULL, 0, RGSAFEMATH_ORDER_ROW_MAJOR, &factor, &pivot, &value, &bound) ==
+              RGSAFEMATH_OK);
+        CHECK(rgsafemath_spd_factor_log_det(factor) == 0.0);
+        CHECK(rgsafemath_spd_factor_cond_one(factor, &cond) == RGSAFEMATH_ERR_SHAPE);
+        rgsafemath_spd_factor_destroy(factor);
+        rgsafemath_spd_factor_destroy(NULL);
+    }
+
     printf("C11 ABI tests PASSED\n");
     return EXIT_SUCCESS;
 }

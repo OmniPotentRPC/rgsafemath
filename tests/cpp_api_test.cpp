@@ -9,6 +9,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -746,6 +747,54 @@ int main() {
         const rgsafemath::dd64 third = rgsafemath::dd64(1.0) / rgsafemath::dd64(3.0);
         const rgsafemath::dd64 third_err = third * rgsafemath::dd64(3.0) - rgsafemath::dd64(1.0);
         CHECK(std::fabs(static_cast<double>(third_err)) < 1.0e-30);
+    }
+
+    {
+        const double a[4] = {4.0, 99.0, 2.0, 5.0};
+        const auto factor = rgsafemath::SpdFactor::factor(a, 2, rgsafemath::SpdFactor::row_major);
+        CHECK(factor.dimension() == 2);
+        CHECK(factor.order() == rgsafemath::SpdFactor::row_major);
+        const auto lower = factor.lower();
+        CHECK(lower.size() == 4 && lower[0] == 2.0 && lower[1] == 0.0 && lower[2] == 1.0 &&
+              lower[3] == 2.0);
+        double x[2] = {4.0, 2.0};
+        factor.solve(x, x, 1, rgsafemath::SpdFactor::row_major);
+        CHECK(x[0] == 1.0 && x[1] == 0.0);
+        CHECK(factor.proves_positive_definite());
+        CHECK(factor.cond_one_norm() == 3.0625);
+        CHECK(!factor.scale().has_value());
+        CHECK(!factor.lambda_min_lower().has_value());
+
+        const double semi[4] = {1.0, 1.0, 1.0, 1.0};
+        CHECK(threw_gev(
+            [&] {
+                (void)rgsafemath::SpdFactor::factor(semi, 2, rgsafemath::SpdFactor::row_major);
+            },
+            true));
+
+        const double zero = 0.0;
+        const double shifts[3] = {0.0, -1.0, 4.0};
+        const auto shifted = rgsafemath::SpdFactor::factor_with_shifts(
+            &zero, 1, rgsafemath::SpdFactor::col_major, shifts, 3);
+        CHECK(shifted.second == 4.0);
+        CHECK(shifted.first.lower()[0] == 2.0);
+        CHECK(shifted.first.lambda_min_lower() == std::optional<double>(4.0));
+
+        std::vector<double> into = {4.0, 2.0, 77.0, 5.0};
+        const auto in_place =
+            rgsafemath::SpdFactor::factor_into(into.data(), 2, rgsafemath::SpdFactor::col_major);
+        CHECK(into[0] == 2.0 && into[1] == 1.0 && into[2] == 0.0 && into[3] == 2.0);
+        CHECK(in_place.lower() == into);
+
+        const double diag[4] = {1.0, 0.0, 0.0, 4.0};
+        const auto scaled = rgsafemath::SpdFactor::factor_equilibrated(
+            diag, 2, rgsafemath::SpdFactor::row_major, 0.0, 8, 1.0e-12);
+        CHECK(scaled.scale().has_value());
+        double solution[2] = {0.0, 0.0};
+        const double rhs[2] = {1.0, 4.0};
+        scaled.solve(rhs, solution, 1, rgsafemath::SpdFactor::col_major);
+        CHECK(solution[0] == 1.0 && solution[1] == 1.0);
+        CHECK(scaled.lambda_min_lower() == std::optional<double>(1.0));
     }
 
     std::cout << "C++20 API tests PASSED\n";

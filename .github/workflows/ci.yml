@@ -140,6 +140,8 @@ jobs:
           cargo build --release -p rgsafemath-capi
           uv run --script scripts/certify/verify_ulp.py --lib target/release/librgsafemath.so --out /tmp/ulp_report.json
           uv run --script scripts/certify/audit_v020_binary_ulp.py target/release/librgsafemath.so /tmp/binary_ulp_audit.json
+      - name: Exact products and slices equal independent references
+        run: uv run --script scripts/certify/exact_product_oracle.py target/release/librgsafemath.so --seconds 90
 
   cmake-and-meson:
     runs-on: ubuntu-latest

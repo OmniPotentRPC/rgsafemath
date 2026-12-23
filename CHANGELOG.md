@@ -20,6 +20,8 @@ The speeds below compare medians of both versions on a Ryzen 9 9950X, a Xeon Gol
   - `exact_gemm_dispatch_into` and `exact_gemm_dispatch_colmajor_into`. The C ABI calls them and no longer copies the result.
 - **Search for the largest errors (`scripts/certify/sweep_hard_cases.c`):**
   - It draws 10^8 inputs from each of 134 intervals. `hard_cases.json` keeps the worst 218 inputs of 22 functions. `verify_ulp.py`, `audit_v020_binary_ulp.py`, and `tests/certified_hard_cases.rs` evaluate them again and fail above the documented maxima.
+- **Reference for the exact products (`scripts/certify/exact_product_oracle.py`):**
+  - It compares every engine, the residuals, and the slices of the compiled library with integer arithmetic of its own, on random operands of many kinds. All arrays end or start at a page without access. CI runs it for 90 seconds.
 - **Derivation of the kernel constants (`scripts/certify/kernel_tables_derive.py`):**
   - It computes the logarithm table and the polynomials of `erf`, `phi1`, `phi2`, `sinpi`, `cospi`, and `sinhc_pair`. `--write` puts them into the sources, and `--check` compares them.
 - **Bit-exactness tests (`tests/kernel_bits.rs`):**

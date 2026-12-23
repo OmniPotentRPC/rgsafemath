@@ -12,6 +12,8 @@
  *
  * Enzyme 0.0.320 duplicates a constant integer in a custom rule and
  * passes an unused shadow length. The dn arguments are that shadow.
+ * ClangEnzyme-21.so built from that same tag against LLVM 21.1.8
+ * accepts these signatures. Its six derivative keys match ClangEnzyme-18.
  */
 #ifndef RGSAFEMATH_ENZYME_H
 #define RGSAFEMATH_ENZYME_H

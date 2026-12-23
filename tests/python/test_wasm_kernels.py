@@ -55,5 +55,15 @@ def test_torch_and_jax_names_match_on_small_inputs():
 
 
 def test_webgpu_does_not_return_a_host_sum():
+    from rgsafemath.webgpu import device_available, dot2, sum2
+
+    values = np.array([1.0e16, 1.0, -1.0e16, 2.0])
+    if not device_available():
+        with pytest.raises(RuntimeError, match="No host result is substituted|WebGPU is absent"):
+            webgpu_repro_sum(values)
+        return
+    got = webgpu_repro_sum(values)
+    assert float(got).hex() == float(sm.repro_sum(values)).hex()
+    assert float(sum2(values)).hex() == float(sm.sum2(values)).hex()
     with pytest.raises(RuntimeError, match="No host result is substituted"):
-        webgpu_repro_sum(np.array([1.0, 2.0, 3.0]))
+        dot2(values, np.ones_like(values))

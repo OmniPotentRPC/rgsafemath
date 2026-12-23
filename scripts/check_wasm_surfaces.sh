@@ -183,7 +183,10 @@ bash "${ROOT}/scripts/run_mlir_wasm.sh" | tee -a "${LOG}/notes.txt"
 try_emcc mlir integrations/mlir/test_mlir_rgsafemath.c
 rgs_probe_integration_headers "${LOG}" "${LIB}"
 
-for cu in integrations/gpu_ozaki/*.cu integrations/jax_ffi/*.cu integrations/gpridge/*.cu; do
+note "gpridge blocked cholesky on the webassembly cpu"
+bash "${ROOT}/scripts/bench_gpridge_wasm.sh" | tee -a "${LOG}/notes.txt"
+
+for cu in integrations/gpu_ozaki/*.cu integrations/jax_ffi/*.cu; do
   base="$(basename "${cu}" .cu)"
   if command -v nvcc >/dev/null 2>&1; then
     note "BLOCKED ${base}: nvcc cannot emit wasm32-unknown-emscripten"
@@ -204,17 +207,23 @@ if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >
   fi
   node scripts/webgpu_chrome.mjs >"${LOG}/webgpu.txt" 2>&1 || true
   if grep -q 'f4_sum2_overflow fff8000000000000' "${LOG}/webgpu.txt" \
-      && grep -q 'f4_sum2 ' "${LOG}/webgpu.txt"; then
-    note "webgpu chrome: browser repro_sum, repro_dot, and sum2 returned numbers"
+      && grep -q 'f4_sum2 ' "${LOG}/webgpu.txt" \
+      && grep -q 'f64 failed 0' "${LOG}/webgpu.txt" \
+      && grep -q 'f64 dot2 cancel3 3ff0000000000000' "${LOG}/webgpu.txt" \
+      && grep -q 'f64 erfcx 3ff0000000000000 3fdb5d8780f956b2' "${LOG}/webgpu.txt" \
+      && grep -q 'f64 erfcx_deriv 3ff0000000000000 bfd17c4e3f17c050' "${LOG}/webgpu.txt" \
+      && ! grep -q 'f64 MISMATCH' "${LOG}/webgpu.txt"; then
+    note "webgpu chrome: browser repro_sum, repro_dot, sum2, dot2, erfcx, and erfcx_deriv matched native bits"
     note "webgpu chrome sum2 overflow bits are fff8000000000000"
   else
-    note "webgpu sum2 overflow bits did not match native fff8000000000000"
+    note "webgpu chrome bits did not match native rgsafemath"
     cat "${LOG}/webgpu.txt" | tee -a "${LOG}/notes.txt"
     exit 1
   fi
   cat "${LOG}/webgpu.txt" | tee -a "${LOG}/notes.txt"
 else
-  note "BLOCKED webgpu chrome: google-chrome is not on PATH"
+  note "webgpu chrome: google-chrome is not on PATH"
+  exit 1
 fi
 
 note "wasm surfaces finished"

@@ -11,6 +11,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "python", "rgsafemath");
 const shaderF4 = readFileSync(join(root, "webgpu_kernels.wgsl"), "utf8");
 const shaderF5 = readFileSync(join(root, "webgpu_repro.wgsl"), "utf8");
+const shaderF64 = readFileSync(join(root, "webgpu_f64.wgsl"), "utf8");
+const f64Cases = JSON.parse(readFileSync(join(here, "webgpu_f64_cases.json"), "utf8"));
 
 const page = `<!DOCTYPE html>
 <meta charset="utf-8">
@@ -18,6 +20,8 @@ const page = `<!DOCTYPE html>
 <script>
 const shaderF4 = ${JSON.stringify(shaderF4)};
 const shaderF5 = ${JSON.stringify(shaderF5)};
+const shaderF64 = ${JSON.stringify(shaderF64)};
+const f64Cases = ${JSON.stringify(f64Cases)};
 const out = document.getElementById("out");
 
 function f64bits(values) {
@@ -172,6 +176,60 @@ async function runF5(device, code, values, partner, mode) {
   return { value, flags };
 }
 
+const f64Pipes = new Map();
+async function runWords(device, code, entry, words) {
+  let pipeline = f64Pipes.get(entry);
+  if (!pipeline) {
+    const module = device.createShaderModule({ code });
+    const failed = await shaderError(module);
+    if (failed) throw new Error(entry + " compile " + failed);
+    pipeline = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module, entryPoint: entry },
+    });
+    f64Pipes.set(entry, pipeline);
+  }
+  const payload = new Uint32Array(words);
+  const input = device.createBuffer({
+    size: payload.byteLength,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  const output = device.createBuffer({
+    size: 8,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+  });
+  const readback = device.createBuffer({
+    size: 8,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(input, 0, payload);
+  const bind = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: input } },
+      { binding: 1, resource: { buffer: output } },
+    ],
+  });
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bind);
+  pass.dispatchWorkgroups(1);
+  pass.end();
+  encoder.copyBufferToBuffer(output, 0, readback, 0, 8);
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+  await readback.mapAsync(GPUMapMode.READ);
+  const raw = new Uint8Array(readback.getMappedRange()).slice();
+  readback.unmap();
+  input.destroy();
+  output.destroy();
+  readback.destroy();
+  void pipeline;
+  void bind;
+  return hexF64(raw);
+}
+
 const lines = [];
 function say(text) {
   lines.push(text);
@@ -213,6 +271,21 @@ async function attempt(label, fn) {
       await attempt("f4_sum2", async () => (await runF4(device, shaderF4, "sum2_main", tile)).value);
       await attempt("f4_sum2_overflow", async () =>
         (await runF4(device, shaderF4, "sum2_main", [1e308, 1e308])).hex);
+      say("done");
+      return;
+    }
+    if (only === "f64") {
+      let failed = 0;
+      for (const item of f64Cases) {
+        const got = await runWords(device, shaderF64, item[0], item[1]);
+        if (got !== item[2]) {
+          failed += 1;
+          say("f64 MISMATCH " + item[3] + " " + got + " " + item[2]);
+        } else {
+          say("f64 " + item[3] + " " + got);
+        }
+      }
+      say("f64 failed " + failed);
       say("done");
       return;
     }
@@ -422,10 +495,20 @@ try {
   sum2 = "error " + (err && err.message ? err.message : err);
 }
 process.stdout.write("sum2-only " + shaderFlags.join(" ") + "\n" + sum2 + "\n");
+let f64 = "not run";
+if (!sum2Only) {
+  try {
+    f64 = await runOnce(shaderFlags, htmlPath + "#f64", 720, shaderUntil);
+  } catch (err) {
+    f64 = "error " + (err && err.message ? err.message : err);
+  }
+  process.stdout.write("f64-only " + shaderFlags.join(" ") + "\n" + f64 + "\n");
+}
 rmSync(dir, { recursive: true, force: true });
 const sum2Ok = /(?:^|\n)f4_sum2 [-+0-9.eE]+(?:\n|$)/.test(sum2);
 const overflowOk = /f4_sum2_overflow fff8000000000000/.test(sum2);
-if (!sum2Ok || !overflowOk) {
+const f64Ok = sum2Only || (/f64 failed 0(?:\n|$)/.test(f64) && /f64 dot2 cancel3 3ff0000000000000/.test(f64) && /f64 erfcx 3ff0000000000000 3fdb5d8780f956b2/.test(f64) && /f64 erfcx_deriv 3ff0000000000000 bfd17c4e3f17c050/.test(f64) && !f64.includes("MISMATCH"));
+if (!sum2Ok || !overflowOk || !f64Ok) {
   process.exitCode = 1;
 } else if (!sum2Only && !last.includes("f4_repro_sum") && !last.includes("f5_repro_sum")) {
   process.exitCode = last.includes("adapter present") || last.includes("adapter null") || last.includes("no navigator.gpu") ? 0 : 1;

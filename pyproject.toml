@@ -47,5 +47,6 @@ locked = true
 include = [
     "rgsafemath/webgpu_kernels.wgsl",
     "rgsafemath/webgpu_repro.wgsl",
+    "rgsafemath/webgpu_f64.wgsl",
     "rgsafemath/webgpu_run.mjs",
 ]

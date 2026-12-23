@@ -325,6 +325,14 @@ jobs:
           sudo apt-get install -y mlir-18-tools llvm-18-dev libclang-18-dev \
             libc++-18-dev libc++abi-18-dev \
             ninja-build cmake clang g++ libzstd-dev zlib1g-dev libtinfo-dev
+      - name: Install Chrome for the WebGPU kernels
+        run: |
+          if ! command -v google-chrome-stable >/dev/null 2>&1; then
+            wget -q -O /tmp/google-chrome-stable_current_amd64.deb \
+              https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+            sudo apt-get install -y /tmp/google-chrome-stable_current_amd64.deb
+          fi
+          command -v google-chrome-stable
       - name: WebAssembly core, PEP 783 wheel, and Pyodide check
         run: bash scripts/check_pyodide.sh
       - name: Install LFortran 0.71.0

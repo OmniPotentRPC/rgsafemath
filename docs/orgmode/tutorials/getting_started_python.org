@@ -336,7 +336,18 @@ A product that needs the wide accumulator returns flags, not a host number.
 The 16-wide merge tree dropped the Dawn instance under SwiftShader.
 WGSL has no =f64=.
 The shaders emulate the reduction with integer limbs.
-=webgpu.dot2=, =webgpu.erfcx=, and =webgpu.erfcx_deriv= raise =RuntimeError=.
+=webgpu.dot2=, =webgpu.erfcx=, and =webgpu.erfcx_deriv= run
+=webgpu_f64.wgsl= in one workgroup.
+WGSL has no =f64=, so that shader uses integer binary64 add, multiply,
+divide, and fused multiply-add.
+An inlined copy of those operations dropped the Chrome device, so the
+shader is one sequential loop and each operation has one call site.
+The =dot2= program keeps the native lane counts: one lane below 8,
+eight lanes from 8 to 15, and sixteen lanes from 16 up, then the tail.
+=erfcx= and =erfcx_deriv= follow the certified scalar steps.
+Headless Chrome on SwiftShader returns the native bits, including =dot2=
+of [1e16, 1, -1e16] with [1, 1, 1], which is 1, and =erfcx(1)=.
+An empty =dot2= is +0 and is not dispatched.
 A missing adapter raises =RuntimeError=.
 None of those calls return a host result.
 

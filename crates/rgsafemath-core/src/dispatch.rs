@@ -380,21 +380,13 @@ pub fn context_features(
 
 #[inline]
 fn cached_l2_bytes_f64() -> f64 {
-    #[cfg(feature = "std")]
-    {
-        static L2_BYTES: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-        *L2_BYTES.get_or_init(|| HardwareTopology::detect().l2_bytes_nonzero() as f64)
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        HardwareTopology::compile_time_default().l2_bytes_nonzero() as f64
-    }
+    active_topology().l2_bytes_nonzero() as f64
 }
 
 fn active_topology() -> HardwareTopology {
     #[cfg(feature = "std")]
     {
-        *HardwareTopology::detect()
+        *HardwareTopology::detect_core()
     }
     #[cfg(not(feature = "std"))]
     {

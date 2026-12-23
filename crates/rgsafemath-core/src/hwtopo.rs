@@ -91,11 +91,27 @@ impl HardwareTopology {
         static CACHE: std::sync::OnceLock<HardwareTopology> = std::sync::OnceLock::new();
         CACHE.get_or_init(probe)
     }
+
+    /// The instruction sets and the L2 size of [`Self::detect`], with the counts of one core.
+    ///
+    /// `libhwloc` reads every CPU for the counts, which takes up to 0.3 s on a machine with
+    /// 256 hardware threads.
+    pub(crate) fn detect_core() -> &'static Self {
+        static CACHE: std::sync::OnceLock<HardwareTopology> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| {
+            let mut topo = Self::compile_time_default();
+            let (_, l2_bytes, _) = sysfs_caches();
+            if l2_bytes > 0 {
+                topo.l2_bytes = l2_bytes;
+            }
+            set_isa(&mut topo);
+            topo
+        })
+    }
 }
 
 #[cfg(feature = "std")]
 fn probe() -> HardwareTopology {
-    let isa = runtime_isa();
     let mut topo = try_hwloc()
         .or_else(try_sysfs)
         .unwrap_or_else(HardwareTopology::compile_time_default);
@@ -112,12 +128,18 @@ fn probe() -> HardwareTopology {
     if topo.numa_nodes == 0 {
         topo.numa_nodes = 1;
     }
+    set_isa(&mut topo);
+    topo
+}
+
+#[cfg(feature = "std")]
+fn set_isa(topo: &mut HardwareTopology) {
+    let isa = runtime_isa();
     topo.has_avx512f = isa.0;
     topo.has_avx512vnni = isa.1;
     topo.has_avx2 = isa.2;
     topo.has_fma = isa.3;
     topo.has_neon = isa.4;
-    topo
 }
 
 #[cfg(feature = "std")]
@@ -386,6 +408,11 @@ fn fill_holes_from_sysfs(topo: &mut HardwareTopology) {
 #[cfg(all(feature = "std", not(target_os = "linux")))]
 fn fill_holes_from_sysfs(_topo: &mut HardwareTopology) {}
 
+#[cfg(all(feature = "std", not(target_os = "linux")))]
+fn sysfs_caches() -> (usize, usize, usize) {
+    (0, 0, 0)
+}
+
 #[cfg(all(feature = "std", target_os = "linux"))]
 fn sysfs_caches() -> (usize, usize, usize) {
     let base = std::path::Path::new("/sys/devices/system/cpu/cpu0/cache");
@@ -510,5 +537,22 @@ mod tests {
         assert!(topo.numa_nodes >= 1);
         assert_eq!(HardwareTopology::detect().l2_bytes, topo.l2_bytes);
         eprintln!("{topo:?}");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_probe_of_one_core_agrees_with_the_full_one() {
+        let core_facts = |topo: &HardwareTopology| {
+            let isa = [
+                topo.has_avx512f,
+                topo.has_avx512vnni,
+                topo.has_avx2,
+                topo.has_fma,
+                topo.has_neon,
+            ];
+            (topo.l2_bytes, isa)
+        };
+        let [full, core] = [HardwareTopology::detect(), HardwareTopology::detect_core()];
+        assert_eq!(core_facts(core), core_facts(full));
     }
 }

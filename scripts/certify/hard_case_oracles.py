@@ -76,7 +76,10 @@ def ln_gamma(x: mp.mpf) -> mp.mpf:
 
 
 def normal_sf(x: mp.mpf) -> mp.mpf:
-    return mp.erfc(x / mp.sqrt(2)) / 2
+    # Without gmpy2, mp.erfc fails if x^2 exceeds the largest binary64 number. The limit
+    # leaves the value at 0 or 1 to far more than the working precision.
+    limit = mp.mpf(1e10)
+    return mp.erfc(max(-limit, min(x, limit)) / mp.sqrt(2)) / 2
 
 
 def normal_pdf(x: mp.mpf) -> mp.mpf:

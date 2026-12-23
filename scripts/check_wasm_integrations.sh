@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Attempt each integrations/ target on WebAssembly and record the blocker.
-# This script exits 0. A recorded blocker is not a claim that the target ran.
+# A recorded blocker is not a claim that the target ran.
+# A Python file that does not parse exits 1.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

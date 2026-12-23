@@ -176,6 +176,12 @@ The Torch CPU kernels run through a shim of the PyTorch 2.16 stable ABI.
 libtorch did not run.
 The CUDA registrations are not compiled.
 Each CPU kernel matches native rgsafemath.
-The gpridge benchmark compiles once the CUDA headers are on the include path.
-Its link stops on ``cudaMalloc``, ``cudaMemcpy2D``, and ``cublasDgemm_v2``.
-That benchmark was not executed.
+The gpridge benchmark runs on the WebAssembly CPU.
+``scripts/bench_gpridge_wasm.sh`` compiles the blocked Cholesky with a CPU
+implementation of the ``cudaMalloc``, ``cudaMemcpy2D``, ``cublasDgemm_v2``, and
+``cublasGemmStridedBatchedEx`` calls that source makes, and it links the
+training product statically.
+The host binary is that same CPU source.
+For ``M=16`` (``N=400``) the factor and the weights match.
+The JSON backend is ``webassembly-cpu``.
+CUDA did not run.

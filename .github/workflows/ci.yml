@@ -328,9 +328,13 @@ jobs:
       - name: Install Chrome for the WebGPU kernels
         run: |
           if ! command -v google-chrome-stable >/dev/null 2>&1; then
-            wget -q -O /tmp/google-chrome-stable_current_amd64.deb \
-              https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-            sudo apt-get install -y /tmp/google-chrome-stable_current_amd64.deb
+            # google-chrome-stable 159.0.8154.112-1.
+            # Same bytes as the unpinned current deb on 2026-12-23, etag 756caed.
+            chrome_url="https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_159.0.8154.112-1_amd64.deb"
+            chrome_sha256="41145cd1d7b45a1e6138cb5dd57af3ceadd500693c011638c9befc8be8cede84"
+            curl -fsSL --retry 3 -o /tmp/google-chrome-stable.deb "${chrome_url}"
+            echo "${chrome_sha256}  /tmp/google-chrome-stable.deb" | sha256sum -c -
+            sudo apt-get install -y /tmp/google-chrome-stable.deb
           fi
           command -v google-chrome-stable
       - name: WebAssembly core, PEP 783 wheel, and Pyodide check

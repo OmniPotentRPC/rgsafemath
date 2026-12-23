@@ -241,6 +241,7 @@ The one exception is the sign of a NaN, named under Fixed.
   - simd128 covers the lane kernels and `blue_norm2` when the target is built with `+simd128`. `simd_flags` bit 5 reports it. The product error of each lane still uses the correctly rounded software FMA.
   - `torch_ops`, `torch_autograd`, and `jax_ops` call the rgsafemath kernels on NumPy arrays in Pyodide. Pyodide 314 has no Torch or JAX wheel. `webgpu` refuses a GPU kernel when there is no device or no binary64 shader, and it does not return a host result.
   - `register_cuda_ops` and a CUDA `register_xla_ffi` raise `RuntimeError` there. A stable library that reports CUDA is refused the same way.
+  - The Pyodide CI job installs conda-forge LFortran 0.71.0 and runs `scripts/check_wasm_abi.sh`. That script runs the Fortran wasm test and requires `Fortran rgsafemath tests PASSED`.
 
 ### Changed
 - **Compensated matrix-vector product (`eft`):**

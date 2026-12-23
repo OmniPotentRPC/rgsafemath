@@ -321,3 +321,11 @@ jobs:
           node-version: "22"
       - name: WebAssembly core, PEP 783 wheel, and Pyodide check
         run: bash scripts/check_pyodide.sh
+      - name: Install LFortran 0.71.0
+        run: bash scripts/install_lfortran_071.sh
+      - name: WebAssembly ABI, collectives, and integrations
+        run: |
+          set -euo pipefail
+          export LFORTRAN="${HOME}/.local/lfortran/bin/lfortran"
+          bash scripts/check_wasm_abi.sh
+          grep -q 'Fortran rgsafemath tests PASSED' dist/pyodide-logs/fortran_wasm.txt

@@ -157,6 +157,9 @@ and ``fortran/test/test_rgsafemath.f90``.
 ``emcc`` links those objects with ``lfortran_runtime_wasm_emcc.o``
 and the ``wasm32-unknown-emscripten`` ``librgsafemath.a``.
 Node prints ``Fortran rgsafemath tests PASSED``.
+The Pyodide CI job installs LFortran 0.71.0 from conda-forge.
+It then runs ``scripts/check_wasm_abi.sh``.
+That script requires the same passing Node line.
 ``--backend=wasm`` compiles the interface and warns that ``c_ptr``
 is unsupported.
 That backend rejects ``rgsafemath.f90`` because ``c_size_t`` is ``integer(8)``

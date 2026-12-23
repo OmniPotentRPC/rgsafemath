@@ -664,7 +664,7 @@ impl Grid {
     fn subtract_many<const TURNS: usize>(&mut self, a: &[Decoded], b: &[Decoded], window: Window) {
         let sums = self
             .eighths
-            .get_or_insert_with(|| vec![0; 2 * 8 * STARTS].try_into().unwrap());
+            .get_or_insert_with(|| Box::new([0; 2 * 8 * STARTS]));
         let (sums, _) = sums.as_chunks_mut::<TURNS>();
         for (a, b) in a.chunks(MANY).zip(b.chunks(MANY)) {
             let mut subtract = |turn: usize, x: Decoded, y: Decoded| {
@@ -797,17 +797,18 @@ fn for_rows<T: Send, S>(
 ) {
     #[cfg(feature = "par")]
     {
+        use std::sync::{Mutex, PoisonError};
         let rows = out.len().div_ceil(n);
         let threads = threads(ns).min(rows);
         if threads > 1 {
             // Each thread takes some of the remaining rows until there are none. This one starts
             // at once, and the others join it when they are awake.
             let some = rows.div_ceil(8 * threads);
-            let parts = std::sync::Mutex::new(out.chunks_mut(some * n).enumerate());
+            let parts = Mutex::new(out.chunks_mut(some * n).enumerate());
             let work = || {
                 let mut scratch = None;
                 loop {
-                    let part = parts.lock().unwrap().next();
+                    let part = parts.lock().unwrap_or_else(PoisonError::into_inner).next();
                     let Some((at, part)) = part else { return };
                     let scratch = scratch.get_or_insert_with(&init);
                     for (i, r) in part.chunks_mut(n).enumerate() {

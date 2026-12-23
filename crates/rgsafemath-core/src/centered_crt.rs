@@ -1271,7 +1271,11 @@ static ODD_LATTICE_PRODUCTS: [Limbs8; ODD_LATTICE_MODULI.len() + 1] = {
     let mut i = 0;
     while i < ODD_LATTICE_MODULI.len() {
         let modulus = ODD_LATTICE_MODULI[i] as u64;
-        products[i + 1] = limbs8_mul_u64_checked(&products[i], modulus).unwrap();
+        // The compiler evaluates this table, so a product beyond 512 bits does not build.
+        products[i + 1] = match limbs8_mul_u64_checked(&products[i], modulus) {
+            Some(product) => product,
+            None => panic!("the product of the odd moduli has more than 512 bits"),
+        };
         i += 1;
     }
     products

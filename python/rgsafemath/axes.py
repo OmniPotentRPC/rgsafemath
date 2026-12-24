@@ -5,6 +5,22 @@ from __future__ import annotations
 import operator
 
 
+def check_scalar_dot_axis(axis: int | tuple[int, ...] | None) -> None:
+    """Axes a 0-d dot may name: ``None``, ``()``, ``-1``, and ``0``.
+
+    Any other index is out of bounds. This is the same rule the host
+    ``repro_dot`` uses before it reduces a scalar.
+    """
+    if axis is None or axis == ():
+        return
+    try:
+        index = operator.index(axis)
+    except TypeError as exc:
+        raise ValueError(f"repro_dot reduces exactly one axis, got {axis!r}") from exc
+    if index not in (-1, 0):
+        raise ValueError(f"axis {index} is out of bounds for array of dimension 0")
+
+
 def normalize_axes(ndim: int, axis: int | tuple[int, ...] | None) -> tuple[int, ...]:
     """Unique axes in ``[-ndim, ndim)``.
 

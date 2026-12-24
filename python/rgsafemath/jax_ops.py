@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import ctypes
 import math
-import operator
 import os
 import pathlib
 import sys
@@ -30,6 +29,7 @@ if sys.platform != "emscripten":
     import jax.numpy as jnp
 
 from rgsafemath._platform import require_gpu
+from rgsafemath.axes import check_scalar_dot_axis
 
 
 class _SkippedJvp:
@@ -459,6 +459,8 @@ def repro_dot(
     ay = jnp.asarray(y)
     if ax.shape != ay.shape:
         raise ValueError(f"repro_dot requires matching shapes, got {ax.shape} and {ay.shape}")
+    if ax.ndim == 0:
+        check_scalar_dot_axis(axis)
     if mode == "native":
         return jnp.sum(ax * ay, axis=axis, keepdims=keepdims)
     if mode == "accurate":
@@ -472,13 +474,6 @@ def repro_dot(
     _require_registered_f64(ax, "repro_dot", target)
     _require_registered_f64(ay, "repro_dot", target)
     if ax.ndim == 0:
-        if not (axis is None or axis == ()):
-            try:
-                a0 = operator.index(axis)
-            except TypeError as exc:
-                raise ValueError(f"repro_dot reduces exactly one axis, got {axis!r}") from exc
-            if a0 not in (-1, 0):
-                raise ValueError(f"axis {a0} is out of bounds for array of dimension 0")
         prod = row_fn(ax.reshape((1,)), ay.reshape((1,)))
         return prod.reshape(())
     axes = _normalize_axes(ax.ndim, axis)

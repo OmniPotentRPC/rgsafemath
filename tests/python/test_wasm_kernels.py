@@ -119,12 +119,27 @@ def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
 
 def test_scalar_checks_the_axis_before_the_kernel():
     scalar = np.float64(3.0)
-    with pytest.raises(ValueError, match="out of bounds"):
+    partner = np.float64(4.0)
+    with pytest.raises(ValueError, match="out of bounds") as reduced:
         wk.jax_reduce("sum2", scalar, 5, False, "accurate")
+    assert type(reduced.value) is ValueError
+    with pytest.raises(ValueError, match="out of bounds") as native_reduced:
+        wk.jax_reduce("sum2", scalar, 5, False, "native")
+    assert type(native_reduced.value) is ValueError
     assert float(wk.jax_reduce("sum2", scalar, None, False, "accurate")) == 3.0
-    with pytest.raises(ValueError, match="out of bounds"):
+    assert float(wk.jax_reduce("sum2", scalar, (), False, "native")) == 3.0
+    with pytest.raises(ValueError, match="out of bounds") as dotted:
         wk.jax_dot(scalar, scalar, 5, False, "repro")
-    assert float(wk.jax_dot(scalar, np.float64(1.0), None, False, "accurate")) == 3.0
+    assert type(dotted.value) is ValueError
+    with pytest.raises(ValueError, match="out of bounds") as native_dotted:
+        wk.jax_dot(scalar, partner, 5, False, "native")
+    assert type(native_dotted.value) is ValueError
+    assert float(wk.jax_dot(scalar, partner, None, False, "accurate")) == 12.0
+    for mode in ("repro", "accurate", "native"):
+        for axis in (-1, 0, None, ()):
+            got = wk.jax_dot(scalar, partner, axis, False, mode)
+            assert float(got) == 12.0
+            assert got.shape == ()
 
 
 def test_native_dot_rejects_unequal_shapes():

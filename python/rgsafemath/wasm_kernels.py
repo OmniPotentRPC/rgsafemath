@@ -12,7 +12,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 import rgsafemath as sm
-from rgsafemath.axes import normalize_axes
+from rgsafemath.axes import check_scalar_dot_axis, normalize_axes
 
 
 def _array(value) -> np.ndarray:
@@ -53,14 +53,21 @@ def _reduce_rows(values: np.ndarray, axis, keepdims: bool, row_fn) -> np.ndarray
     return out
 
 
-def _dot_rows(left: np.ndarray, right: np.ndarray, axis: int, keepdims: bool, row_fn) -> np.ndarray:
+def _dot_rows(
+    left: np.ndarray,
+    right: np.ndarray,
+    axis: int | tuple[int, ...] | None,
+    keepdims: bool,
+    row_fn,
+) -> np.ndarray:
     left = np.asarray(left, dtype=np.float64)
     right = np.asarray(right, dtype=np.float64)
     if left.shape != right.shape:
         raise ValueError(f"dot operands differ: {left.shape} and {right.shape}")
-    chosen = normalize_axes(left.ndim, axis)
     if left.ndim == 0:
+        check_scalar_dot_axis(axis)
         return np.asarray(row_fn(left.reshape(1), right.reshape(1)), dtype=np.float64)
+    chosen = normalize_axes(left.ndim, axis)
     if len(chosen) != 1:
         raise ValueError(f"dot axis must be one axis, got {axis!r}")
     axis = chosen[0]
@@ -103,7 +110,9 @@ def jax_reduce(
     if mode not in ("repro", "accurate", "native"):
         raise ValueError("mode must be 'repro', 'accurate', or 'native'")
     if mode == "native":
-        return np.sum(_array(values), axis=axis, keepdims=keepdims, dtype=np.float64)
+        data = _array(values)
+        _axes(np.asarray(data).ndim, axis)
+        return np.sum(data, axis=axis, keepdims=keepdims, dtype=np.float64)
     if kind == "sum2" and mode == "repro":
         return jax_reduce("repro", values, axis, keepdims, "repro")
     if kind == "repro" and mode == "accurate":
@@ -112,13 +121,21 @@ def jax_reduce(
     return _reduce_rows(_f64(values), axis, keepdims, _sum_kernel(kernel_mode))
 
 
-def jax_dot(left: ArrayLike, right: ArrayLike, axis: int, keepdims: bool, mode: str) -> np.ndarray:
+def jax_dot(
+    left: ArrayLike,
+    right: ArrayLike,
+    axis: int | tuple[int, ...] | None,
+    keepdims: bool,
+    mode: str,
+) -> np.ndarray:
     left_raw = _array(left)
     right_raw = _array(right)
     left_f64 = np.asarray(left_raw, dtype=np.float64)
     right_f64 = np.asarray(right_raw, dtype=np.float64)
     if left_f64.shape != right_f64.shape:
         raise ValueError(f"dot operands differ: {left_f64.shape} and {right_f64.shape}")
+    if left_f64.ndim == 0:
+        check_scalar_dot_axis(axis)
     if mode == "native":
         return np.sum(left_raw * right_raw, axis=axis, keepdims=keepdims, dtype=np.float64)
     return _dot_rows(left_f64, right_f64, axis, keepdims, _dot_kernel(mode))

@@ -199,8 +199,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 - Prepared SIMD stencil runs write every component of an array-of-structures
   cell.
 - A fused stencil center uses `fma_f64`, so that body builds without `std`.
-
-
+- **Incomplete beta function of tiny parameters (`statistics`):**
+  - `beta_inc_certified` keeps the digits of a tail that is small because a parameter is below about `3e-275`. Products in the subnormal range cost it some of them, and for the smallest parameters the tail was negative.
 ## [0.13.0] - 2026-12-24
 
 ### Fixed

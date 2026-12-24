@@ -23,6 +23,7 @@ Usage:
 
 from __future__ import annotations
 
+import itertools
 import math
 import random
 import sys
@@ -167,6 +168,12 @@ def beta_inc_cases() -> Iterator[tuple[float, float, float, float]]:
     # Tails down to the smallest numbers, for an x far below the mean
     yield from ((a, b, x, 1.0) for a, b, x in ((0.5, 1e270, 1e-270), (4.0, 0.5, 1e-80)))
     yield from ((2.5, 0.5, x, 1.0 - x) for x in (0.0, 1e-100, 1.0))
+    # A parameter below 2^-900 or next to it, together with one of any size
+    xs = itertools.cycle((1e-250, 2e-78, 0.4))
+    others = (2.0**-1074, 1e-290, 1e-200, *neighbours(2.0**-600)[:2], 1e-20, 0.75, 9.0, 6.1e19)
+    for a in (2.0**-1074, 1e-295, *neighbours(2.0**-900)[:2]):
+        yield from ((a, b, x, 1.0 - x) for b, x in zip(others, xs))
+        yield from ((b, a, x, 1.0 - x) for b, x in zip(others, xs))
     for _ in range(60):
         a, b = (log_uniform(draw, 1e-3, 1e4) for _ in range(2))
         yield placed(a, b, draw.uniform(-8.0, 8.0))

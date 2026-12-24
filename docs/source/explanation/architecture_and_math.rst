@@ -85,6 +85,18 @@ The probabilities of the normal distribution run the kernels of ``erf`` and
 The quantile starts from the algorithm AS 241 :cite:`wichuraAlgorithm241Percentage1988`.
 One Newton step with a residual in double-double follows.
 
+``ln_beta_certified`` cancels the large parts of its three logarithms by hand,
+like Algorithm 708 :cite:`didonatoAlgorithm708Significant1992`.
+``beta_inc_certified`` returns both tails of the incomplete beta function.
+It computes the tail away from the mean, so a small tail keeps its digits.
+For small parameters that is a power series.
+For the others it is an integral over the logarithm of the odds.
+A Gauss-Legendre rule with 36 nodes serves every pair of parameters, because the
+integrand is analytic :cite:`trefethenGaussQuadratureBetter2008`.
+The Student t distribution runs the same code.
+Its quantile starts from Algorithm 396 :cite:`hillAlgorithm396Students1970`.
+Newton steps for the logarithm of t follow.
+
 Layer 4: Exact dyadic-rational oracle and interval enclosures
 -------------------------------------------------------------
 
@@ -187,6 +199,28 @@ An Ozaki-II Cholesky factor is one allowed preconditioner.
 The intervals are outward-rounded Loewner bounds on mean and variance.
 The residual is ``gemm_exact_residual`` and the grams are ``repro_dot``.
 ``goal_cert_pcg_refine`` runs PCG only on columns past ``(tau_mu, tau_var)``.
+
+Cholesky factor
+---------------
+
+``SpdFactor`` factors a symmetric positive definite matrix, with a shift of its
+diagonal if one is given.
+It forms the columns from left to right.
+See :cite:`highamAccuracyStabilityNumerical2002` for the algorithm.
+Every inner product is a compensated one, in the factor and in the solutions.
+So the product of the factor and its transpose differs from the matrix by at most
+4 units of roundoff per entry, relative to the diagonal, for every order up to
+2^25.
+A pivot that is not positive is an error with its column and its value.
+No entry is ever replaced.
+The condition number is estimated from a few solutions.
+See :cite:`highamFortranCodesEstimating1988` for that method.
+
+A factorization that completes is no proof that every eigenvalue is positive.
+``proves_positive_definite`` gives the proof.
+It factors the matrix after its diagonal was lowered by a bound for all rounding
+errors.
+See :cite:`rumpVerificationPositiveDefiniteness2006` for the theorem.
 
 How the exact products are added
 --------------------------------

@@ -777,15 +777,13 @@ fn box_digest<const N: usize, const M: usize>(
     let mut digest = Digest::new();
     for ranges in boxes {
         // The rotation pairs different points of two equal ranges.
-        let columns: Vec<Vec<f64>> = (0..N)
-            .map(|k| {
-                let mut column = points(ranges[k].0, ranges[k].1);
-                column.rotate_left(k);
-                column
-            })
-            .collect();
-        for i in 0..POINTS {
-            digest.extend(&f(std::array::from_fn(|k| columns[k][i])));
+        let mut columns: [_; N] = std::array::from_fn(|k| {
+            let mut column = points(ranges[k].0, ranges[k].1);
+            column.rotate_left(k);
+            column.into_iter()
+        });
+        for _ in 0..POINTS {
+            digest.extend(&f(columns.each_mut().map(|column| column.next().unwrap())));
         }
     }
     digest.0

@@ -684,13 +684,11 @@ pub(crate) fn exp_dd(x: f64) -> (f64, f64) {
     (hi * scale, lo * scale)
 }
 
-/// Unevaluated product `exp(x) = (T + T_lo) * (1 + p + p_lo)` for `|x| <= 708`, where
-/// `T = 2^(k / 32)` and `p` is `expm1` of the reduced argument.
-///
-/// Returns `((T, T_lo), (p, p_lo))`. `p` carries the square term of the series
-/// exactly, which [`exp_dd`] does not.
+/// `(k, (p, p_lo))` with `exp(x) = 2^(k / 32) (1 + p + p_lo)`, for `|x| <= 2048`. `p` is
+/// `expm1` of the reduced argument and carries the square term of the series exactly,
+/// which [`exp_dd`] does not.
 #[inline(always)]
-fn exp_split(x: f64) -> ((f64, f64), (f64, f64)) {
+fn exp_reduce(x: f64) -> (i64, (f64, f64)) {
     let k = round_to_i64(x * INV_LN2_32);
     let kf = k as f64;
     let r_hi = x - kf * LN2_32_HI;
@@ -711,20 +709,42 @@ fn exp_split(x: f64) -> ((f64, f64), (f64, f64)) {
     let (h, h_lo) = two_prod_fma(0.5 * r, r);
     let (p, p_err) = fast_two_sum(r, h);
     let p_lo = p_err + ((h_lo + (r * r) * (r * q)) + (dr + dr * r));
+    (k, (p, p_lo))
+}
 
+/// Unevaluated product `exp(x) = (T + T_lo) * (1 + p + p_lo)` for `|x| <= 708`, with
+/// `T = 2^(k / 32)` and `p` from [`exp_reduce`].
+#[inline(always)]
+fn exp_split(x: f64) -> ((f64, f64), (f64, f64)) {
+    let (k, p) = exp_reduce(x);
     let scale = pow2_normal((k >> 5) as i32);
     let [th, tl] = EXP2.pairs[(k & 31) as usize];
-    ((th * scale, tl * scale), (p, p_lo))
+    ((th * scale, tl * scale), p)
+}
+
+/// `(T + T_lo) * (1 + p + p_lo)` as an unevaluated sum.
+#[inline(always)]
+fn exp_product((t, t_lo): (f64, f64), (p, p_lo): (f64, f64)) -> (f64, f64) {
+    let (m, m_err) = two_prod_fma(t, p);
+    let m_lo = m_err + (t * p_lo + t_lo * p);
+    let (s, s_lo) = fast_two_sum(t, m);
+    fast_two_sum(s, s_lo + (m_lo + t_lo))
 }
 
 /// `exp(x)` as an unevaluated sum for `|x| <= 708`.
 #[inline(always)]
 pub(crate) fn exp_fine_dd(x: f64) -> (f64, f64) {
-    let ((t, t_lo), (p, p_lo)) = exp_split(x);
-    let (m, m_err) = two_prod_fma(t, p);
-    let m_lo = m_err + (t * p_lo + t_lo * p);
-    let (s, s_lo) = fast_two_sum(t, m);
-    fast_two_sum(s, s_lo + (m_lo + t_lo))
+    let (t, p) = exp_split(x);
+    exp_product(t, p)
+}
+
+/// `exp(x) = (hi + lo) * 2^m` for `|x| <= 2048`, with a relative error of about `2^-73`.
+/// That of [`exp_dd_unscaled`] is `2^-62`.
+#[inline(always)]
+pub(crate) fn exp_fine_unscaled(x: f64) -> ((f64, f64), i32) {
+    let (k, p) = exp_reduce(x);
+    let [th, tl] = EXP2.pairs[(k & 31) as usize];
+    (exp_product((th, tl), p), (k >> 5) as i32)
 }
 
 /// `exp(x) - 1` as an unevaluated sum for `|x| <= 708`.

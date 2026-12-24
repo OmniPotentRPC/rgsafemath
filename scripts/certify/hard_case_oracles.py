@@ -28,6 +28,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import struct
@@ -67,18 +68,137 @@ def erfcx_deriv(x: mp.mpf) -> mp.mpf:
     return -total / (x * x * mp.sqrt(mp.pi))
 
 
-def ln_beta(a: mp.mpf, b: mp.mpf) -> mp.mpf:
-    """`ln B(a, b)`, with more bits for the cancellation of three large logarithms."""
-    with mp.extraprec(128 + max(0, mp.mag(a + b))):
-        return mp.loggamma(a) + mp.loggamma(b) - mp.loggamma(a + b)
-
-
 def ln_gamma(x: mp.mpf) -> mp.mpf:
     """`ln|Gamma(x)|`, with 128 more bits for the neighbours of its zeros."""
     with mp.extraprec(128):
         if x > 0:
             return mp.loggamma(x)
         return mp.log(mp.pi / abs(x * mp.sinpi(x))) - mp.loggamma(-x)
+
+
+def ln_beta(a: mp.mpf, b: mp.mpf) -> mp.mpf:
+    """`ln B(a, b)`, with more bits for the cancellation of three large logarithms."""
+    with mp.extraprec(128 + max(0, mp.mag(a + b))):
+        return mp.loggamma(a) + mp.loggamma(b) - mp.loggamma(a + b)
+
+
+def beta_density(a: mp.mpf, b: mp.mpf, x: mp.mpf, y: mp.mpf) -> mp.mpf:
+    """`x^a y^b / B(a, b)`."""
+    return mp.exp(a * mp.log(x) + b * mp.log(y) - ln_beta(a, b))
+
+
+def beta_series(a: mp.mpf, b: mp.mpf, x: mp.mpf) -> mp.mpf:
+    """`I_x(a, b) / beta_density` as a series with positive terms, https://dlmf.nist.gov/8.17.E8."""
+    total = term = mp.mpf(1)
+    k = 0
+    while term > total * mp.eps:
+        term *= (a + b + k) * x / (a + 1 + k)
+        total += term
+        k += 1
+    return total / a
+
+
+def beta_fraction(a: mp.mpf, b: mp.mpf, x: mp.mpf) -> mp.mpf | None:
+    """The same as a continued fraction, https://dlmf.nist.gov/8.17.E22, or `None` where 4000
+    terms do not suffice."""
+    value = c = mp.mpf(1)
+    d = mp.mpf(0)
+    for k in range(1, 4000):
+        m = k // 2
+        if k % 2:
+            term = -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 2 * m + 1))
+        else:
+            term = m * (b - m) * x / ((a + 2 * m - 1) * (a + 2 * m))
+        d = 1 / (1 + term * d)
+        c = 1 + term / c
+        value *= c * d
+        if abs(c * d - 1) < mp.eps:
+            return 1 / (a * value)
+    return None
+
+
+def beta_quadrature(a: mp.mpf, b: mp.mpf, x: mp.mpf) -> mp.mpf:
+    """The same as an integral over `ln(t / (1 - t))`."""
+    n, precision = a + b, mp.mp.prec
+
+    def integrand(s: mp.mpf) -> mp.mpf:
+        with mp.workprec(precision):
+            return mp.exp(-a * s - n * mp.log1p(x * mp.expm1(-s)))
+
+    with mp.workprec(320):
+        end = 1 / mp.sqrt(n * x * (1 - x))
+        while integrand(end) > mp.ldexp(1, -400):
+            end *= 2
+        # The error estimate of `mp.quad` is absolute, so the integral must not be tiny.
+        scaled = mp.quad(lambda r: integrand(end * r), [0, 0.0625, 0.125, 0.25, 0.5, 1])
+        return end * scaled
+
+
+def beta_tails(a: mp.mpf, b: mp.mpf, u: mp.mpf, v: mp.mpf) -> tuple[mp.mpf, mp.mpf]:
+    """`I_x(a, b)` and `I_y(b, a)` for `x = u / (u + v)` and `y = v / (u + v)`, both with a small
+    relative error. The arguments count as exact."""
+    if u == 0 or v == 0:
+        return (mp.mpf(0), mp.mpf(1)) if u == 0 else (mp.mpf(1), mp.mpf(0))
+    if u > v:
+        upper, lower = beta_tails(b, a, v, u)
+        return lower, upper
+    with mp.extraprec(128 + 2 * max(0, mp.mag(a + b))):
+        x, y = u / (u + v), v / (u + v)
+        density = beta_density(a, b, x, y)
+        if b * x < 1000:
+            # The complement of the series loses the bits by which the other tail is below 1.
+            # The density measures them. A tail below 2^-1200 is 0 for a binary64 number.
+            with mp.extraprec(min(max(0, -mp.mag(density)), 1200)):
+                x, y = u / (u + v), v / (u + v)
+                lower = beta_density(a, b, x, y) * beta_series(a, b, x)
+                return lower, 1 - lower
+        below_mean = b * x <= a * y
+        side = (a, b, x) if below_mean else (b, a, y)
+        integral = beta_fraction(*side)
+        if integral is None:
+            integral = beta_quadrature(*side)
+        tail = density * integral
+        return (tail, 1 - tail) if below_mean else (1 - tail, tail)
+
+
+@functools.lru_cache(maxsize=None)  # one evaluation for the rows of both tails
+def beta_inc(a: mp.mpf, b: mp.mpf, x: mp.mpf, y: mp.mpf) -> tuple[mp.mpf, mp.mpf]:
+    """Both tails for binary64 arguments. The smaller one of `x` and `y` is exact."""
+    small = min(x, y)
+    with mp.extraprec(-mp.mag(small) if small else 0):
+        return beta_tails(a, b, *((x, 1 - x) if x <= y else (1 - y, y)))
+
+
+def student_t_sf(t: mp.mpf, nu: mp.mpf) -> mp.mpf:
+    if t < 0:
+        return 1 - student_t_sf(-t, nu)
+    with mp.extraprec(128 + 2 * max(0, mp.mag(t) if t else 0)):
+        return beta_tails(nu / 2, mp.mpf(1) / 2, nu, t * t)[0] / 2
+
+
+def student_t_isf(q: mp.mpf, nu: mp.mpf) -> mp.mpf:
+    """The `t` with `student_t_sf(t, nu) = q`, infinite above the largest binary64 number.
+
+    Newton's method for `ln t` on the logarithm of the tail, which is a concave function. The
+    start value is an upper bound, because `I_x(a, 1/2) <= x^a`, and the iteration descends."""
+    half, largest = mp.mpf(1) / 2, mp.ldexp(1, 1024)
+    if q == half:
+        return mp.mpf(0)
+    if q > half:
+        return -student_t_isf(1 - q, nu)
+    if q == 0 or student_t_sf(largest, nu) >= q:
+        return mp.inf
+    t = min(largest, mp.sqrt(nu * mp.expm1(-2 * mp.log(2 * q) / nu)))
+    goal = mp.mp.prec + 128  # for the neighbours of the zero at 1/2
+    for precision in (192, goal):
+        with mp.workprec(precision):
+            step = mp.mpf(1)
+            while abs(step) > mp.ldexp(1, -precision // 2 + 56):
+                s = nu + t * t
+                tail, density = student_t_sf(t, nu), beta_density(half, nu / 2, t * t / s, nu / s)
+                step = mp.log(tail / q) * tail / density
+                t *= mp.exp(step)
+    return t
 
 
 def normal_sf(x: mp.mpf) -> mp.mpf:

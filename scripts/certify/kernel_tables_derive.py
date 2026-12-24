@@ -26,6 +26,10 @@ first, and the others are fitted again after each rounding.
 Start value of the normal quantile (`statistics.rs`). The coefficients are the published
 ones. The script measures their relative error.
 
+Quadrature of the incomplete beta function (`statistics.rs`). Nodes and weights of a
+Gauss-Legendre rule on `[0, 1]` as sums of two binary64 numbers. The script measures the
+error of the stored rule on the powers that it integrates exactly.
+
 Usage:
     kernel_tables_derive.py            write kernel_tables.json
     kernel_tables_derive.py --write    also write the constants into the Rust sources
@@ -220,7 +224,40 @@ SPLIT_CONSTANTS = {
     "HALF_LN_HALF_PI": mp.log(mp.pi / 2) / 2,
     "INV_SQRT_2": 1 / mp.sqrt(2),
     "INV_SQRT_2PI": 1 / mp.sqrt(2 * mp.pi),
+    "ONE_THIRD": mp.mpf(1) / 3,
 }
+
+GAUSS_NODES = 36
+
+
+def gauss_legendre(count: int) -> list[tuple[mp.mpf, mp.mpf]]:
+    """Nodes in `(0, 1/2)` and weights of the rule with an even `count` on `[0, 1]`."""
+    rows = []
+    for i in range(count // 2):
+        t = mp.cos(mp.pi * (i + mp.mpf(3) / 4) / (count + mp.mpf(1) / 2))
+        for _ in range(8):  # Newton's method on the Legendre polynomial
+            before, value = mp.mpf(1), t
+            for k in range(2, count + 1):
+                before, value = value, ((2 * k - 1) * t * value - (k - 1) * before) / k
+            slope = count * (t * value - before) / (t * t - 1)
+            t -= value / slope
+        rows.append(((1 - t) / 2, 1 / ((1 - t * t) * slope**2)))
+    return rows
+
+
+def quadrature() -> dict:
+    """The rule in two binary64 numbers each, and its largest relative error on `s^k`."""
+    rows = [tuple(split(v, 2) for v in row) for row in gauss_legendre(GAUSS_NODES)]
+    exact = [tuple(map(mp.fsum, row)) for row in rows]
+    worst = max(
+        abs(mp.fsum(w * (s**k + (1 - s) ** k) for s, w in exact) * (k + 1) - 1)
+        for k in range(2 * GAUSS_NODES)
+    )
+    return {
+        "nodes": [[hex64(v) for v in s] for s, _ in rows],
+        "weights": [[hex64(v) for v in w] for _, w in rows],
+        "relative_error": float(worst),
+    }
 
 
 @dataclass(frozen=True)
@@ -419,6 +456,9 @@ def derive() -> dict:
     }
     result["constants"]["LN_GAMMA_MAX_ARGUMENT"] = [hex64(ln_gamma_max_argument())]
     result["as241"] = {name: start_value(region) for name, region in AS241.items()}
+    # (exp(t) - 1 - t) / t^2
+    result["expm1_gap"] = [[hex64(v) for v in split(1 / mp.factorial(k), 2)] for k in range(2, 7)]
+    result["gauss"] = quadrature()
     return result
 
 
@@ -456,6 +496,9 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
 
     def tail(kernel: str) -> str:
         return array(labelled_tail(kernel))
+
+    def word_pairs(rows: list[list[str]], label: Callable[[int], str]) -> str:
+        return array([(f"({', '.join(words)})", label(i)) for i, words in enumerate(rows)])
 
     def rational(region: str) -> str:
         """Numerator and denominator, with the power of `r` beside each coefficient."""
@@ -499,6 +542,9 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
             "STIRLING_TAIL": tail("stirling"),
             "LN_GAMMA_MAX_ARGUMENT": f"f64::from_bits({constants['LN_GAMMA_MAX_ARGUMENT'][0]})",
             **{f"QUANTILE_{region}": rational(region) for region in AS241},
+            "EXPM1_GAP_HEAD": word_pairs(result["expm1_gap"], lambda i: f"t^{i + 2}"),
+            "GAUSS_NODES": word_pairs(result["gauss"]["nodes"], lambda i: f"s_{i + 1}"),
+            "GAUSS_WEIGHTS": word_pairs(result["gauss"]["weights"], lambda i: f"w_{i + 1}"),
             **{
                 name: value
                 for prefix in SPLIT_CONSTANTS
@@ -536,6 +582,7 @@ def main() -> int:
         print(f"{name}: relative error {result[name]['relative_error']:.3e}")
     for name, region in result["as241"].items():
         print(f"AS 241 {name}: relative error {region['relative_error']:.3e}")
+    print(f"Gauss-Legendre: relative error {result['gauss']['relative_error']:.3e}")
     if not args.check:
         args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 

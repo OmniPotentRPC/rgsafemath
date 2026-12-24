@@ -769,43 +769,69 @@ fn matrix_kernels_return_the_recorded_bits() {
     assert_table(MATRIX_BITS, &rows);
 }
 
-/// Digests of the beta, Student, and Simpson kernels on arguments that stay in the
-/// fast branches. A NaN is refused by [`Digest`], so every argument here is finite
-/// and inside the domain.
+/// Digest of `f` on boxes of arguments, one for each branch of its algorithm.
+fn box_digest<const N: usize, const M: usize>(
+    boxes: &[[(f64, f64); N]],
+    f: impl Fn([f64; N]) -> [f64; M],
+) -> u64 {
+    let mut digest = Digest::new();
+    for ranges in boxes {
+        // The rotation pairs different points of two equal ranges.
+        let columns: Vec<Vec<f64>> = (0..N)
+            .map(|k| {
+                let mut column = points(ranges[k].0, ranges[k].1);
+                column.rotate_left(k);
+                column
+            })
+            .collect();
+        for i in 0..POINTS {
+            digest.extend(&f(std::array::from_fn(|k| columns[k][i])));
+        }
+    }
+    digest.0
+}
+
 #[test]
-fn beta_student_and_simpson_return_the_recorded_bits() {
+fn functions_of_several_arguments_return_the_recorded_bits() {
     let mut rows = Rows::new();
-    let (left, right) = (points(0.5, 20.0), points(0.5, 12.0));
-    let mut beta = Digest::new();
-    for (&a, &b) in left.iter().zip(&right) {
-        beta.push(rg::ln_beta_certified(a, b));
-    }
-    rows.push(("ln_beta_certified", beta.0));
+    let boxes = [
+        [(1e-300, 1.0), (1e-300, 1.0)],
+        [(1e-3, 20.0), (1e-3, 20.0)],
+        [(0.5, 1e5), (10.0, 1e30)],
+    ];
+    let digest = box_digest(&boxes, |[a, b]| [rg::ln_beta_certified(a, b)]);
+    rows.push(("ln_beta_certified", digest));
 
-    let (aa, bb, xx) = (points(0.5, 8.0), points(0.5, 8.0), points(0.05, 0.45));
-    let mut incomplete = Digest::new();
-    for ((&a, &b), &x) in aa.iter().zip(&bb).zip(&xx) {
-        let (lo, hi) = rg::beta_inc_certified(a, b, x, 1.0 - x);
-        incomplete.extend(&[lo, hi]);
-    }
-    rows.push(("beta_inc_certified", incomplete.0));
+    // The third argument is the ratio of x to the mean a / (a + b).
+    let boxes = [
+        [(1e-3, 8.0), (1e-3, 8.0), (0.01, 2.0)],
+        [(0.5, 16.0), (8.0, 1e3), (0.1, 4.0)],
+        [(8.0, 1e3), (8.0, 1e3), (0.5, 1.5)],
+        [(1e3, 1e9), (1e3, 1e9), (0.999, 1.001)],
+    ];
+    let digest = box_digest(&boxes, |[a, b, ratio]| {
+        let x = (a / (a + b) * ratio).min(1.0);
+        rg::beta_inc_certified(a, b, x, 1.0 - x).into()
+    });
+    rows.push(("beta_inc_certified", digest));
 
-    let (ts, nus) = (points(-6.0, 6.0), points(0.5, 16.0));
-    let mut sf = Digest::new();
-    let mut cdf = Digest::new();
-    for (&t, &nu) in ts.iter().zip(&nus) {
-        sf.push(rg::student_t_sf_certified(t, nu));
-        cdf.push(rg::student_t_cdf_certified(t, nu));
-    }
-    rows.push(("student_t_sf_certified", sf.0));
-    rows.push(("student_t_cdf_certified", cdf.0));
+    let boxes = [
+        [(-6.0, 6.0), (0.05, 30.0)],
+        [(1.0, 1e5), (0.01, 10.0)],
+        [(-40.0, 40.0), (30.0, 1e12)],
+    ];
+    let digest = box_digest(&boxes, |[t, nu]| [rg::student_t_sf_certified(t, nu)]);
+    rows.push(("student_t_sf_certified", digest));
+    let digest = box_digest(&boxes, |[t, nu]| [rg::student_t_cdf_certified(t, nu)]);
+    rows.push(("student_t_cdf_certified", digest));
 
-    let ps = points(1.0e-4, 0.999);
-    let mut quantile = Digest::new();
-    for (&p, &nu) in ps.iter().zip(&nus) {
-        quantile.push(rg::student_t_quantile_certified(p, nu));
-    }
-    rows.push(("student_t_quantile_certified", quantile.0));
+    let boxes = [
+        [(1e-3, 0.999), (0.5, 30.0)],
+        [(1e-300, 0.5), (0.5, 30.0)],
+        [(1e-300, 0.5), (30.0, 1e12)],
+    ];
+    let digest = box_digest(&boxes, |[p, nu]| [rg::student_t_quantile_certified(p, nu)]);
+    rows.push(("student_t_quantile_certified", digest));
 
     let mut simpson = Digest::new();
     for intervals in 2..=8 {
@@ -818,11 +844,11 @@ fn beta_student_and_simpson_return_the_recorded_bits() {
     rows.push(("simpson_weights_certified", simpson.0));
 
     const BITS: &[(&str, u64)] = &[
-        ("ln_beta_certified", 0x7e5d_bb96_fd69_2eea),
-        ("beta_inc_certified", 0x69f5_0511_7fd4_4304),
-        ("student_t_sf_certified", 0x7a69_a7cd_c340_29e7),
-        ("student_t_cdf_certified", 0xcf6b_9062_8461_1bb4),
-        ("student_t_quantile_certified", 0x7bdf_48e6_d091_ea43),
+        ("ln_beta_certified", 0xa37c_084f_7f32_7c6a),
+        ("beta_inc_certified", 0x5669_1234_5f2c_826d),
+        ("student_t_sf_certified", 0xd7e1_8e0d_268e_fc7a),
+        ("student_t_cdf_certified", 0xa532_69f6_ca96_272f),
+        ("student_t_quantile_certified", 0xc3fd_b420_ba9a_32f9),
         ("simpson_weights_certified", 0xedd8_0acb_14a2_b411),
     ];
     assert_table(BITS, &rows);

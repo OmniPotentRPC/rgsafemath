@@ -31,11 +31,14 @@ from collections.abc import Callable, Iterator
 import mpmath as mp
 from hard_case_oracles import (
     DATA,
+    beta_inc,
     ln_beta,
     ln_gamma,
     normal_isf,
     normal_pdf,
     normal_sf,
+    student_t_isf,
+    student_t_sf,
     table_command,
     table_row,
 )
@@ -131,111 +134,117 @@ def ln_beta_cases() -> Iterator[tuple[float, float]]:
     for a in (0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0 - 2.0**-10, 1.0 - 2.0**-30):
         b = root(lambda x, a=a: ln_beta(mp.mpf(a), mp.mpf(x)), 1.0, 1e14)
         yield from ((a, x) for x in (b, math.nextafter(b, math.inf)))
+    # Largest errors that sweep_statistics.c found
+    yield from ((1.4898113093547423, 5.0789519149686209), (1.4018325471274895, 1.4329229953889471))
+
+
+def log_uniform(draw: random.Random, lo: float, hi: float) -> float:
+    return math.exp(draw.uniform(math.log(lo), math.log(hi)))
 
 
 def beta_inc_cases() -> Iterator[tuple[float, float, float, float]]:
-    """`(a, b, x, y)` with `y` the binary64 complement of `x`."""
+    """`(a, b, x, y)` with `y` the binary64 complement of `x`, so that the smaller one is exact."""
     draw = random.Random(5)
-    parameters = (1e-6, 0.25, 0.5, 1.0, 1.5, 2.5, 8.0, 20.0, 100.0)
-    xs = (0.0, 1e-6, 0.01, 0.2, 0.3, 0.4, 0.5, 0.8, 0.85, 0.9, 1.0)
-    for a in parameters:
-        for b in parameters:
-            if a > b:
-                continue
-            for x in xs:
-                y = 1.0 - x
-                yield (a, b, x, y)
-    for _ in range(40):
-        a = math.exp(draw.uniform(math.log(1e-3), math.log(50.0)))
-        b = math.exp(draw.uniform(math.log(1e-3), math.log(50.0)))
-        x = draw.random()
-        yield (a, b, x, 1.0 - x)
+
+    def placed(a: float, b: float, distance: float) -> tuple[float, float, float, float]:
+        """`x` at a distance from the mean in standard deviations, taken for `ln x`."""
+        ratio = math.exp(max(-600.0, min(distance * math.sqrt(b / a / (a + b + 1)), 600.0)))
+        x = max(1e-300, min(a / (a + b) * ratio, 1 - 2.0**-20))
+        return a, b, x, 1.0 - x
+
+    grid = (1e-300, 1e-6, 0.25, 1.0, 2.5, 8.0, 12.0, 100.0, 1e4)
+    distances = (-20.0, -3.0, -0.1, 0.5, 4.0, 25.0)
+    yield from (placed(a, b, z) for a in grid for b in grid if a <= b for z in distances)
+    # The limits of the branches: b x = 3, parameters of 8 and 12, and x / y = 1.3 a / b
+    for a in (0.5, *neighbours(8.0)[:2], *neighbours(12.0)[:2]):
+        for b in (*neighbours(8.0)[:2], 50.0):
+            for x in neighbours(3.0 / b, 1.3 * a / (b + 1.3 * a)):
+                yield a, b, x, 1.0 - x
+    for a, b in ((1e8, 1e8), (9.0, 1e100), (1e15, 1e60), (1e28, 1e28)):
+        yield from (placed(a, b, z) for z in (-30.0, -2.0, 0.5, 5.0))
+    yield from (placed(2.0**800, 3 * 2.0**800, z) for z in (0.0, 1e120))
+    # Tails down to the smallest numbers, for an x far below the mean
+    yield from ((a, b, x, 1.0) for a, b, x in ((0.5, 1e270, 1e-270), (4.0, 0.5, 1e-80)))
+    yield from ((2.5, 0.5, x, 1.0 - x) for x in (0.0, 1e-100, 1.0))
+    for _ in range(60):
+        a, b = (log_uniform(draw, 1e-3, 1e4) for _ in range(2))
+        yield placed(a, b, draw.uniform(-8.0, 8.0))
+    # Largest errors that sweep_statistics.c found, on every branch
+    for a, b, x in (
+        (0.002868682940100013, 10.923568204089619, 0.26816581466803963),
+        (5.8317387378710344e-05, 35.142862357343375, 0.082963313353605461),
+        (0.0013149292965958447, 1576764.1424691214, 1.6766056750660481e-06),
+        (0.016747194419775374, 5.2876236628762037, 0.4595627415630481),
+        (8.5214216337566899, 622.48086179200732, 0.01332891735921808),
+        (103.14625005127982, 100.73083773605464, 0.10619608792132171),
+        (107.54873474014718, 188050.31686172931, 0.00014659746166036867),
+    ):
+        yield a, b, x, 1.0 - x
 
 
-def student_sf_cases() -> Iterator[tuple[float, float]]:
+def student_t_sf_cases() -> Iterator[tuple[float, float]]:
     draw = random.Random(6)
-    nus = (1.0, 2.0, 4.0, 0.5, 3.5, 7.5, 30.0, 100.0, 1e4)
-    ts = (0.0, 0.1, 0.5, 1.0, 1.5, 2.0, 5.0, 10.0, 100.0)
-    for nu in nus:
-        for t in ts:
-            yield (t, nu)
-            if t != 0.0:
-                yield (-t, nu)
-    for _ in range(40):
-        yield (draw.uniform(-8.0, 8.0), math.exp(draw.uniform(math.log(0.2), math.log(200.0))))
+    freedoms = (1e-300, 1e-6, 0.25, 1.0, 2.0, 4.0, 7.5, 30.0, 1e3, 1e8, 1e20, *neighbours(2.0**90))
+    ts = (0.0, *neighbours(2.0**-60), 1e-8, 0.1, 1.0, 2.5, 8.0, 30.0, 1e3, 1e20, 1e160, 1e300)
+    yield from ((t, nu) for nu in freedoms for t in ts)
+    yield from ((-t, nu) for nu in freedoms for t in (1e-8, 0.1, 1.0, 2.5, 8.0, 1e20))
+    # The limits of the branches: t^2 = nu, and t^2 (nu - 6) = 6 nu
+    for nu in (7.5, 30.0, 1e3):
+        yield from ((t, nu) for t in neighbours(math.sqrt(nu), math.sqrt(6 * nu / (nu - 6))))
+    for _ in range(60):
+        yield draw.uniform(-8.0, 8.0), log_uniform(draw, 0.01, 1e5)
+    # Largest errors that sweep_statistics.c found, at t or at -t
+    for t, nu in (
+        (3.2135476786117287, 12.290368551068186),
+        (3.1087285144804451, 11.218667366247924),
+        (2.702180673665493, 7.5010332182746904),
+        (2.2758090921230028, 7320.7070301473595),
+    ):
+        yield from ((t, nu), (-t, nu))
 
 
-def student_quantile_cases() -> Iterator[tuple[float, float]]:
+def student_t_quantile_cases() -> Iterator[tuple[float, float]]:
     draw = random.Random(7)
-    nus = (1.0, 2.0, 4.0, 0.5, 7.5, 30.0)
-    ps = (0.0, 1e-6, 0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1.0 - 1e-6, 1.0)
-    for nu in nus:
-        for p in ps:
-            yield (p, nu)
-    for _ in range(20):
-        yield (draw.random(), math.exp(draw.uniform(math.log(0.5), math.log(40.0))))
+    freedoms = (1e-6, 1e-3, 0.02, 0.5, 1.0, 2.0, *neighbours(3.0)[:2], 7.5, 30.0, 1e3, 1e10, 1e25)
+    ps = (
+        *(2.0**-1074, 1e-300, 1e-100, 1e-20, 1e-6, 0.01, 0.1, *neighbours(0.25), 0.4),
+        *(0.5 - 1e-6, 0.5 - 2.0**-54, 0.5 + 2.0**-53, 0.75, 0.975, 1 - 1e-6, 1 - 2.0**-53),
+    )
+    yield from ((p, nu) for nu in freedoms for p in ps)
+    yield from ((p, 3.0) for p in (0.0, 0.5, 1.0))
+    for _ in range(40):
+        yield draw.random(), log_uniform(draw, 0.1, 1e5)
+    # Largest errors that sweep_statistics.c found
+    yield from (
+        (0.35710765230086355, 0.0005163217508237539),
+        (0.0039433970015252959, 0.007678906717578207),
+    )
+    yield from (
+        (0.38927685950384761, 0.00043967013363488113),
+        (0.19457200258302268, 0.0013807590202052134),
+    )
+    yield from (
+        (0.050898323142717694, 3.203277837818661),
+        (0.0052883890296165957, 11.077133694075071),
+    )
 
 
 def rows() -> str:
-    def beta_lo(a: mp.mpf, b: mp.mpf, x: mp.mpf, y: mp.mpf) -> mp.mpf:
-        # `y` is the caller's `1 - x`. It repairs a logarithm; it is not a second
-        # limit. `I_y` differs from `1 - I_x` when `x + y` is 1 only after rounding.
-        del y
-        return mp.betainc(a, b, 0, x, regularized=True)
-
-    def beta_hi(a: mp.mpf, b: mp.mpf, x: mp.mpf, y: mp.mpf) -> mp.mpf:
-        return 1 - beta_lo(a, b, x, y)
-
-    def student_sf(t: mp.mpf, nu: mp.mpf) -> mp.mpf:
-        if t == 0:
-            return mp.mpf("0.5")
-        x = nu / (nu + t * t)
-        tail = mp.betainc(nu / 2, mp.mpf("0.5"), 0, x, regularized=True) / 2
-        return tail if t > 0 else 1 - tail
-
-    def student_quantile(p: mp.mpf, nu: mp.mpf) -> mp.mpf:
-        if p == 0:
-            return -mp.inf
-        if p == 1:
-            return mp.inf
-        if p == mp.mpf("0.5"):
-            return mp.mpf(0)
-        q = 1 - p if p > mp.mpf("0.5") else p
-        lo, hi = mp.mpf(0), mp.mpf(1)
-        for _ in range(200):
-            if student_sf(hi, nu) <= q:
-                break
-            lo = hi
-            hi *= 2
-        else:
-            return mp.inf if p > mp.mpf("0.5") else -mp.inf
-        # One binade, then enough bisections to fix the binary64 result.
-        for _ in range(80):
-            mid = (lo + hi) / 2
-            if mid == lo or mid == hi:
-                break
-            if student_sf(mid, nu) > q:
-                lo = mid
-            else:
-                hi = mid
-        value = (lo + hi) / 2
-        return value if p > mp.mpf("0.5") else -value
-
     tables = (
         ("ln_gamma", ln_gamma, ln_gamma_cases),
         ("normal_sf", normal_sf, normal_cases),
         ("normal_pdf", normal_pdf, normal_cases),
         ("normal_isf", normal_isf, probability_cases),
         ("ln_beta", ln_beta, ln_beta_cases),
-        ("beta_inc_lo", beta_lo, beta_inc_cases),
-        ("beta_inc_hi", beta_hi, beta_inc_cases),
-        ("student_t_sf", student_sf, student_sf_cases),
-        ("student_t_quantile", student_quantile, student_quantile_cases),
+        ("beta_inc_lower", lambda *x: beta_inc(*x)[0], beta_inc_cases),
+        ("beta_inc_upper", lambda *x: beta_inc(*x)[1], beta_inc_cases),
+        ("student_t_sf", student_t_sf, student_t_sf_cases),
+        ("student_t_quantile", lambda p, nu: -student_t_isf(p, nu), student_t_quantile_cases),
     )
     return "".join(
         table_row(name, x, exact(*map(mp.mpf, x)))
         for name, exact, cases in tables
-        for x in (case if isinstance(case, tuple) else (case,) for case in cases())
+        for x in dict.fromkeys(case if isinstance(case, tuple) else (case,) for case in cases())
     )
 
 

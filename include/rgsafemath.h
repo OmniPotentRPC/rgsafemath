@@ -265,19 +265,14 @@ void rgsafemath_sinhc_pair(double x, double *sinhc_out, double *e_out);
 double rgsafemath_log_add_exp_certified(double a, double b);
 double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
 
-/* Functions behind error bars and tests, from the same kernels. Largest errors found
- * by `cargo +1.89.0 test -p rgsafemath-core --test statistics_oracle --release --
- * values_stay_within_the_stated_errors`:
+/* Functions behind error bars and tests, from the same kernels. Largest errors found:
  *   ln_gamma 0.506 ULP. Below x = -2, where it has two zeros between any two poles, an
  *   absolute error of 1.1e-19 comes on top.
  *   normal_cdf and normal_sf 0.511 ULP, normal_pdf 0.502 ULP, normal_quantile and
  *   normal_isf 0.508 ULP.
- *   ln_beta 0.4998984824292378 ULP, plus an absolute error of 5.1341027811617788e-22
- *   on a result smaller than 1e-6.
- *   beta_inc 19.7015816754290647 ULP, plus an absolute error of 4.8569107175459381e-22
- *   on a tail smaller than 1e-6.
- *   student_t_sf and student_t_cdf 0.7061146787012031 ULP.
- *   student_t_quantile 5.8906022012233734 ULP. */
+ *   ln_beta 0.501 ULP. It vanishes on a curve through (1, 1). Next to it an absolute error
+ *   of 8.5e-22 comes on top.
+ *   beta_inc, student_t_sf and student_t_cdf 0.501 ULP, student_t_quantile 0.502 ULP. */
 
 /* ln|Gamma(x)| for every real x, infinite at 0 and at the negative integers. */
 double rgsafemath_ln_gamma_certified(double x);
@@ -292,17 +287,21 @@ double rgsafemath_normal_pdf_certified(double x);
 double rgsafemath_normal_quantile_certified(double p);
 double rgsafemath_normal_isf_certified(double q);
 
-/* ln B(a, b) for nonnegative arguments. Infinite at 0, minus infinity when the larger
- * argument is infinite, and NaN for a negative argument. */
+/* ln B(a, b) for a, b >= 0. It is infinite where an argument is 0, minus infinity where the
+ * larger one is infinite, and NaN for a negative argument. */
 double rgsafemath_ln_beta_certified(double a, double b);
 
-/* Both tails (I_x(a, b), I_y(b, a)) for a > 0, b > 0 and x, y in [0, 1]. y is 1 - x.
- * A null pointer is skipped. The pointers are not written when they alias. */
+/* Both tails of the regularized incomplete beta function for 0 < a, b <= 2^900 and
+ * y = 1 - x: I_x(a, b) goes to lower, and 1 - I_x(a, b) = I_y(b, a) to upper. Each tail
+ * keeps its digits however small it is. The smaller one of x and y counts as exact, so a
+ * caller that knows a small 1 - x passes it as y. Arguments outside of the domain give NaN.
+ * A null pointer is skipped. Nothing is written if both pointers are the same. */
 void rgsafemath_beta_inc_certified(
     double a, double b, double x, double y, double *lower, double *upper);
 
-/* Student t distribution with nu > 0 real degrees of freedom. The survival function,
- * the distribution function, and the quantile. NaN outside that domain. */
+/* Student t distribution with a real number nu > 0 of degrees of freedom: the probability
+ * above t, the one below t, and the t with probability p below it. An infinite nu is the
+ * normal distribution. Arguments outside of the domain give NaN. */
 double rgsafemath_student_t_sf_certified(double t, double nu);
 double rgsafemath_student_t_cdf_certified(double t, double nu);
 double rgsafemath_student_t_quantile_certified(double p, double nu);

@@ -127,15 +127,27 @@ def test_out_of_range_axis_and_duplicate_axis_raise():
 
 
 def test_emscripten_dot_rejects_unequal_shapes(monkeypatch):
-    torch_ops = pytest.importorskip("rgsafemath.torch_ops")
-    monkeypatch.setattr(torch_ops, "_WASM", True)
-    with pytest.raises(ValueError, match="identical shapes"):
-        torch_ops.dot2_op(np.zeros((2, 3)), np.zeros(6))
-    with pytest.raises(ValueError, match="identical shapes"):
-        torch_ops.repro_dot_op(np.zeros((2, 3)), np.zeros(6))
-    cancel = np.array([1.0e16, 1.0, -1.0e16])
-    matched = np.ones(3)
-    assert float(torch_ops.dot2_op(cancel, matched)) == sm.dot2(cancel, matched)
+    monkeypatch.setattr(sys, "platform", "emscripten")
+    saved = {
+        name: sys.modules.pop(name)
+        for name in list(sys.modules)
+        if name == "torch" or name.startswith("torch.") or name.startswith("rgsafemath.torch")
+    }
+    try:
+        import rgsafemath.torch_ops as torch_ops
+
+        with pytest.raises(ValueError, match="identical shapes"):
+            torch_ops.dot2_op(np.zeros((2, 3)), np.zeros(6))
+        with pytest.raises(ValueError, match="identical shapes"):
+            torch_ops.repro_dot_op(np.zeros((2, 3)), np.zeros(6))
+        cancel = np.array([1.0e16, 1.0, -1.0e16])
+        matched = np.ones(3)
+        assert float(torch_ops.dot2_op(cancel, matched)) == sm.dot2(cancel, matched)
+    finally:
+        for name in list(sys.modules):
+            if name == "torch" or name.startswith("torch.") or name.startswith("rgsafemath.torch"):
+                sys.modules.pop(name, None)
+        sys.modules.update(saved)
 
 
 def test_emscripten_device_requests_skip_host_wgpu(monkeypatch):

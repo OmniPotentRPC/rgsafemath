@@ -339,7 +339,7 @@ def require_device() -> dict[str, str]:
     if sys.platform == "emscripten":
         try:
             return _browser_backend().info()
-        except RuntimeError as exc:
+        except (RuntimeError, ImportError) as exc:
             raise WebGPUUnavailable(f"{exc} A host kernel is not substituted.") from exc
     return _backend().info()
 
@@ -354,7 +354,7 @@ def to_device(values) -> GpuArray:
         try:
             backend = _browser_backend()
             buffer = backend.upload(array.reshape(-1))
-        except RuntimeError as exc:
+        except (RuntimeError, ImportError) as exc:
             raise WebGPUUnavailable(f"{exc} A host kernel is not substituted.") from exc
     else:
         backend = _backend()

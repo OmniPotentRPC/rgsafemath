@@ -54,10 +54,19 @@ export PATH="${emdir}:${PATH}"
 } | tee "${LOG_DIR}/emcc.log"
 # Test executables are main modules. NODERAWFS lets them read the crate tests.
 # Keep these off the wheel build: that one must stay a side module.
+# The integration suites cover SpdFactor, the statistics oracles, Simpson, and core::error::Error.
+# The emscripten stack is 8 MiB so those suites can run.
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
-CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C link-arg=-sNODERAWFS=1 -C link-arg=-sALLOW_MEMORY_GROWTH=1 -C target-feature=+simd128" \
+CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C link-arg=-sNODERAWFS=1 -C link-arg=-sALLOW_MEMORY_GROWTH=1 -C link-arg=-sSTACK_SIZE=8388608 -C target-feature=+simd128" \
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER=node \
-  cargo test -p rgsafemath-core --target wasm32-unknown-emscripten --lib -- --test-threads=1 \
+  cargo test -p rgsafemath-core --target wasm32-unknown-emscripten \
+    --lib \
+    --test kernel_bits \
+    --test spd_factor \
+    --test statistics_oracle \
+    --test errors \
+    --test certified_hard_cases \
+    -- --test-threads=1 \
   | tee "${LOG_DIR}/wasm_lib_tests.log"
 
 VENV="${ROOT}/.venv-native"

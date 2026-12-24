@@ -4,6 +4,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Compensated sum of an iterator (`eft`):**
+  - `Sum2` implements `FromIterator<f64>` and `Extend<f64>`. `values.collect::<Sum2>().value()` has the bits of `sum2_seq`.
+
 ## [0.18.3] - 2026-12-29
 
 ### Fixed

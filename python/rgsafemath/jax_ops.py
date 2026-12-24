@@ -441,7 +441,7 @@ def sum2(
 def repro_dot(
     x: jax.Array,
     y: jax.Array,
-    axis: int = -1,
+    axis: int | tuple[int, ...] | None = -1,
     keepdims: bool = False,
     *,
     mode: Literal["repro", "accurate", "native"] = "repro",
@@ -450,6 +450,7 @@ def repro_dot(
 
     `mode="repro"` is the full-exponent exact dot, `mode="accurate"` is the
     106-bit `dot2` product, and `mode="native"` is `jnp.sum(x * y)`.
+    A 0-d native product sums with `axis=None` after the shared axis check.
     """
     if sys.platform == "emscripten":
         from rgsafemath.wasm_kernels import jax_dot
@@ -461,6 +462,9 @@ def repro_dot(
         raise ValueError(f"repro_dot requires matching shapes, got {ax.shape} and {ay.shape}")
     if ax.ndim == 0:
         check_scalar_dot_axis(axis)
+        if mode == "native":
+            # JAX rejects axis 0 and -1 on a 0-d sum after this check accepted them.
+            return jnp.sum(ax * ay, axis=None, keepdims=keepdims)
     if mode == "native":
         return jnp.sum(ax * ay, axis=axis, keepdims=keepdims)
     if mode == "accurate":
@@ -651,7 +655,7 @@ def sum(
 def dot(
     x: jax.Array,
     y: jax.Array,
-    axis: int = -1,
+    axis: int | tuple[int, ...] | None = -1,
     keepdims: bool = False,
     *,
     mode: Literal["repro", "accurate", "native"] = "repro",

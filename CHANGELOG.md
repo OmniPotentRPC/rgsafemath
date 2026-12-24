@@ -11,12 +11,20 @@ All notable changes to `rgsafemath` will be documented in this file.
   - The factor solves one or several right-hand sides, runs forward and backward substitution on their own, and returns the log-determinant, the inverse, and a 1-norm condition estimate. `factor_equilibrated` applies the crate's Ruiz scaling and removes it in the solve.
   - `proves_positive_definite` is the plain-product test in Rump, BIT 46, 433 (2006), Corollary 2.4. `lambda_min_lower` is the minimum shifted diagonal when every off-diagonal entry is zero.
   - The inner product is Dekker's compensated product. `cargo run --release --example spd_inner_product -p rgsafemath-core -- time`, scored against a 256-bit factor, is the comparison in the module docs. On the Hilbert matrix of order 12 the relative factor error was `0.0199934` (plain) and `1.66032e-6` (compensated). At order 200 the median factor time was `5.924530000e-4` s (plain, 11 samples) and `6.054229000e-3` s (compensated, 11 samples).
-  - C has `rgsafemath_spd_factor_*`. C++ has `rgsafemath::SpdFactor`.
+  - C has `rgsafemath_spd_factor_new`, `rgsafemath_spd_factor_new_shift`, `rgsafemath_spd_factor_new_shifts`, `rgsafemath_spd_factor_new_equilibrated`, `rgsafemath_spd_factor_new_into`, and `rgsafemath_spd_factor_free`. A negative count is refused, and forward and backward substitution take several right-hand sides. C++ holds the handle in `std::unique_ptr` with `rgsafemath::SpdFactorFree`.
 - **Functions behind error bars and tests (`statistics`):**
   - `ln_gamma_certified` for every real argument, with a largest error of `0.506 ULP` that holds next to the zeros at 1 and 2. Below -2 an absolute error of `2^-63` comes on top.
   - The standard normal distribution: `normal_cdf_certified` and `normal_sf_certified` (`0.511 ULP`, down to subnormal tails), `normal_pdf_certified` (`0.502 ULP`), and the inverses `normal_quantile_certified` and `normal_isf_certified` (`0.508 ULP`).
   - C has them with the prefix `rgsafemath_`, and C++ in the namespace `rgsafemath`.
+  - `ln_beta_certified` is `ln B(a, b)`. On `tests/data/statistics.tsv` its largest error is `0.4998984824292378 ULP` for a result of absolute value at least `1e-6`, and an absolute error of `5.1341027811617788e-22` comes on top for a smaller result.
+  - `beta_inc_certified` returns both regularized tails. The caller passes `1 - x`. The largest error is `19.7015816754290647 ULP` on a tail of absolute value at least `1e-6`, and an absolute error of `4.8569107175459381e-22` comes on top for a smaller tail.
+  - `student_t_sf_certified`, `student_t_cdf_certified`, and `student_t_quantile_certified` take a real `nu > 0`. The largest errors are `0.7061146787012031 ULP` for the distribution and `5.8906022012233734 ULP` for the quantile.
+  - C and C++ expose those five functions next to the normal distribution.
   - The page on the kernels compares their speed and accuracy with `libm`, glibc, and `statrs`.
+- **Composite Simpson rule (`simpson`):**
+  - `simpson_weights_certified` and `simpson_sum_certified`. An even number of intervals uses the weights `h/3, 4h/3, 2h/3, ..., h/3`. An odd number, at least three, uses that rule on the first `n - 3` intervals and `3h/8` times `1, 3, 3, 1` on the last three. Fewer than two intervals, and a value that is not finite, are `SimpsonError`.
+- **Reference values for the beta function and the Student t distribution:**
+  - `scripts/certify/statistics_oracles.py` stores them in `tests/data/statistics.tsv`. A magnitude past the binary64 range is an infinity. The upper tail in the table is the complement of the lower tail.
 - **Reference values for `statistics` (`scripts/certify/statistics_oracles.py`):**
   - It computes them with 256-bit `mpmath`, and `--check` compares the stored table. `tests/statistics_oracle.rs` holds the functions to their stated errors at these values and checks identities. The random search covers the new functions with 35 more intervals.
 - **WebAssembly (`wasm32-unknown-unknown` and `wasm32-unknown-emscripten`):**

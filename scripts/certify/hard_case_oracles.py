@@ -169,6 +169,35 @@ def beta_inc(a: mp.mpf, b: mp.mpf, x: mp.mpf, y: mp.mpf) -> tuple[mp.mpf, mp.mpf
         return beta_tails(a, b, *((x, 1 - x) if x <= y else (1 - y, y)))
 
 
+@functools.lru_cache(maxsize=None)  # one evaluation for the rows of both parts
+def beta_quantile(a: mp.mpf, b: mp.mpf, p: mp.mpf, q: mp.mpf) -> tuple[mp.mpf, mp.mpf]:
+    """`x` and `1 - x` with `I_x(a, b) = p` for binary64 arguments. The smaller one of `p` and
+    `q` is exact.
+
+    Newton's method for `s = ln(x / (1 - x))` on the logarithm of the lower tail, which is a
+    concave function. It ascends to the root from a point below it."""
+    if p > q:
+        y, x = beta_quantile(b, a, q, p)
+        return x, y
+    if p == 0:
+        return mp.mpf(0), mp.mpf(1)
+    with mp.extraprec(128 + max(0, -mp.mag(a), -mp.mag(b), mp.mag(a + b))):
+        # About the standard deviation of s
+        width = mp.sqrt(1 / a**2 + 1 / a + 1 / b**2 + 1 / b)
+        s, step = mp.log(a / b), width
+        while beta_tails(a, b, mp.exp(s), mp.mpf(1))[0] > p:
+            s -= step
+            step *= 2
+        while abs(step) > mp.ldexp(min(width, 1), -140):
+            odds = mp.exp(s)
+            x, y = odds / (1 + odds), 1 / (1 + odds)
+            tail = beta_tails(a, b, odds, mp.mpf(1))[0]
+            step = mp.log(p / tail) * tail / beta_density(a, b, x, y)
+            s += step
+        odds = mp.exp(s)
+        return odds / (1 + odds), 1 / (1 + odds)
+
+
 def gamma_density(a: mp.mpf, x: mp.mpf) -> mp.mpf:
     """`x^a exp(-x) / Gamma(a)`."""
     return mp.exp(a * mp.log(x) - x - mp.loggamma(a))

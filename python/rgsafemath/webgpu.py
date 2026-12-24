@@ -1,10 +1,10 @@
 """WebGPU dispatch for the shaders that ran.
 
-``repro_sum`` and ``sum2`` use the Dawn WGSL module that matched native bits
-on lavapipe. ``repro_dot`` uses the wgpu shader that matched native bits on
-lavapipe for in-range products. ``dot2`` is the canonical 16-lane product in
-``webgpu_f64.wgsl``, one workgroup per lane. ``erfcx`` and ``erfcx_deriv`` stay
-on the interpreter in that file. Each interpreter step has one call site.
+Emscripten submits ``repro_sum``, ``sum2``, and ``repro_dot`` through
+``navigator.gpu``. Dawn is the host path. ``dot2`` is the canonical 16-lane
+product in ``webgpu_f64.wgsl``, one workgroup per lane. ``erfcx`` and
+``erfcx_deriv`` stay on the interpreter in that file. Each interpreter step
+has one call site.
 An inlined integer ``dot2`` dropped the Chrome device. A missing adapter
 raises ``RuntimeError``.
 This module never calls the host kernel in place of a device result.
@@ -22,6 +22,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 _ABSENT = (
     "WebGPU is absent. "
@@ -196,12 +197,12 @@ def dispatch_many(op_name: str, arrays: list[np.ndarray]) -> list[np.float64]:
     return [np.float64(item) for item in results]
 
 
-def repro_sum(values) -> np.float64:
+def repro_sum(values: ArrayLike) -> np.float64:
     """Order-independent sum on the device. Empty input is the defined ``+0``."""
     return dispatch_many("repro_sum", [np.asarray(values)])[0]
 
 
-def sum2(values) -> np.float64:
+def sum2(values: ArrayLike) -> np.float64:
     """Canonical lane ``sum2`` on the device. Empty input is the defined ``+0``.
 
     Eight or more values use four workgroups of four native lanes.
@@ -229,7 +230,7 @@ def _lane_payload(left: np.ndarray, right: np.ndarray) -> np.ndarray:
     return raw
 
 
-def dot2(x, y) -> np.float64:
+def dot2(x: ArrayLike, y: ArrayLike) -> np.float64:
     """Canonical lane ``dot2`` on the device. Empty input is the defined ``+0``."""
     left = _as_f64_1d(x)
     right = _as_f64_1d(y)
@@ -240,7 +241,7 @@ def dot2(x, y) -> np.float64:
     return dispatch_many("dot2", [_lane_payload(left, right)])[0]
 
 
-def repro_dot(x, y) -> np.float64:
+def repro_dot(x: ArrayLike, y: ArrayLike) -> np.float64:
     """In-range reproducible dot from ``webgpu_repro.wgsl``.
 
     Emscripten submits that shader through ``navigator.gpu``. Other platforms
@@ -256,7 +257,7 @@ def repro_dot(x, y) -> np.float64:
         raise RuntimeError(f"{exc} {_NO_HOST}") from exc
 
 
-def erfcx(values) -> np.ndarray:
+def erfcx(values: ArrayLike) -> np.ndarray:
     """``erfcx`` on the device, one value per dispatch, in input order."""
     from .webgpu_prog import program_erfcx
 
@@ -268,7 +269,7 @@ def erfcx(values) -> np.ndarray:
     return np.asarray(got, dtype=np.float64)
 
 
-def erfcx_deriv(x, y) -> np.ndarray:
+def erfcx_deriv(x: ArrayLike, y: ArrayLike) -> np.ndarray:
     """``erfcx`` derivative on the device. ``y`` is ``erfcx(x)``."""
     from .webgpu_prog import program_erfcx_deriv
 

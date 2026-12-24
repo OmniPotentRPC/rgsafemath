@@ -342,6 +342,10 @@ int main() {
         CHECK(tails.first == 0.3 && tails.second == 0.7);
     }
     {
+        const auto parts = rgsafemath::beta_quantile_certified(2.0, 1.0, 0.0625, 0.9375);
+        CHECK(parts.first == 0.25 && parts.second == 0.75);
+    }
+    {
         const auto tails = rgsafemath::gamma_inc_certified(1.0, 2.0);
         CHECK(tails.first == -rgsafemath::expm1_certified(-2.0));
         CHECK(tails.second == rgsafemath::exp_certified(-2.0));

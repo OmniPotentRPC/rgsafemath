@@ -1301,6 +1301,12 @@ inline std::pair<double, double> beta_inc_certified(double a, double b, double x
     rgsafemath_beta_inc_certified(a, b, x, y, &lower, &upper);
     return {lower, upper};
 }
+inline std::pair<double, double> beta_quantile_certified(double a, double b, double p, double q) noexcept {
+    double x = 0.0;
+    double y = 0.0;
+    rgsafemath_beta_quantile_certified(a, b, p, q, &x, &y);
+    return {x, y};
+}
 inline std::pair<double, double> gamma_inc_certified(double a, double x) noexcept {
     double lower = 0.0;
     double upper = 0.0;

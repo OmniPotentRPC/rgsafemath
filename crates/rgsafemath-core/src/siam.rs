@@ -1582,7 +1582,7 @@ pub fn blue_norm2(x: &[f64]) -> f64 {
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let (maxv, acc) = if x.len() >= 8 && crate::wasm_select::on(crate::wasm_select::BLUE) {
-        if crate::wasm_select::BLUE_F2 {
+        if crate::wasm_select::BLUE_NORM2_VECTOR {
             // Safety: this module is compiled with simd128.
             unsafe { crate::simd_wasm::blue_norm2_pass_simd128(x) }
         } else {

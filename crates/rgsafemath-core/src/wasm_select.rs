@@ -15,12 +15,12 @@ pub const ALL: u32 = SUM2 | DOT2 | BLUE | ELEM | GEMV;
 
 /// Every bit beat the scalar body in one `+simd128` emscripten binary and
 /// matched its bits. Ratios of simd time over scalar time were sum2 0.9485,
-/// dot2 0.4936, blue f2 0.3813, exp 0.9505, erfcx 0.7726, and gemv 0.4854.
-/// The paired-add blue pass was 0.9236 of scalar, slower than the f2 pass.
+/// dot2 0.4936, vector blue_norm2 0.3813, exp 0.9505, erfcx 0.7726, and gemv 0.4854.
+/// The paired-add blue_norm2 pass was 0.9236 of scalar, slower than the vector pass.
 pub const DEFAULT: u32 = ALL;
 
-/// The f2 vector blue pass was faster than the paired-add pass.
-pub const BLUE_F2: bool = true;
+/// The simd128 vector `blue_norm2` pass was faster than the paired-add pass.
+pub const BLUE_NORM2_VECTOR: bool = true;
 
 static MASK: AtomicU32 = AtomicU32::new(DEFAULT);
 
@@ -116,8 +116,8 @@ mod bench {
         set_mask(ALL);
         let sum_simd = crate::eft::sum2(&x);
         let dot_simd = crate::eft::dot2(&x, &y);
-        let blue_f2 = unsafe { crate::simd_wasm::blue_norm2_pass_simd128(&x) };
-        let blue_f1 = crate::siam::blue_norm2_pass_simd128(&x);
+        let blue_vector = unsafe { crate::simd_wasm::blue_norm2_pass_simd128(&x) };
+        let blue_paired = crate::siam::blue_norm2_pass_simd128(&x);
         let mut exp_simd = vec![0.0; exp_x.len()];
         crate::elem::exp_certified_slice(&exp_x, &mut exp_simd);
         let mut erfcx_simd = vec![0.0; erfcx_x.len()];
@@ -127,15 +127,15 @@ mod bench {
 
         assert!(bits_eq(sum_simd, sum_scalar), "sum2 bits");
         assert!(bits_eq(dot_simd, dot_scalar), "dot2 bits");
-        assert!(bits_eq(blue_f1.0, blue_scalar.0), "f1 blue max");
+        assert!(bits_eq(blue_paired.0, blue_scalar.0), "paired blue max");
         assert!(
-            bits_eq(blue_f1.1.value(), blue_scalar.1.value()),
-            "f1 blue sum"
+            bits_eq(blue_paired.1.value(), blue_scalar.1.value()),
+            "paired blue sum"
         );
-        assert!(bits_eq(blue_f2.0, blue_scalar.0), "f2 blue max");
+        assert!(bits_eq(blue_vector.0, blue_scalar.0), "vector blue max");
         assert!(
-            bits_eq(blue_f2.1.value(), blue_scalar.1.value()),
-            "f2 blue sum"
+            bits_eq(blue_vector.1.value(), blue_scalar.1.value()),
+            "vector blue sum"
         );
         assert!(
             exp_simd
@@ -202,7 +202,7 @@ mod bench {
             },
             1,
         );
-        let blue_f1_s = time_min(
+        let blue_paired_s = time_min(
             || {
                 let got = crate::siam::blue_norm2_pass_simd128(std::hint::black_box(&x));
                 got.0 + got.1.value()
@@ -218,7 +218,7 @@ mod bench {
             1,
         );
         set_mask(0);
-        let blue_f2_s = time_min(
+        let blue_vector_s = time_min(
             || {
                 let got =
                     unsafe { crate::simd_wasm::blue_norm2_pass_simd128(std::hint::black_box(&x)) };
@@ -268,12 +268,13 @@ mod bench {
             dot_v / dot_s
         );
         println!(
-            "BENCH blue_f1 n={n} scalar={blue_s:.6e} simd={blue_f1_s:.6e} ratio={:.4}",
-            blue_f1_s / blue_s
+            "BENCH blue_paired n={n} scalar={blue_s:.6e} simd={blue_paired_s:.6e} ratio={:.4}",
+            blue_paired_s / blue_s
         );
         println!(
-            "BENCH blue_f2 n={n} scalar={blue_s:.6e} simd={blue_f2_s:.6e} ratio={:.4} bits=1",
-            blue_f2_s / blue_s
+            "BENCH blue_vector n={n} scalar={blue_s:.6e} \
+             simd={blue_vector_s:.6e} ratio={:.4} bits=1",
+            blue_vector_s / blue_s
         );
         println!(
             "BENCH exp n={} scalar={exp_s:.6e} simd={exp_v:.6e} ratio={:.4} bits=1",
@@ -289,6 +290,6 @@ mod bench {
             "BENCH gemv m={m} k={k} scalar={gemv_s:.6e} simd={gemv_v:.6e} ratio={:.4} bits=1",
             gemv_v / gemv_s
         );
-        let _ = (blue_f1, blue_f2);
+        let _ = (blue_paired, blue_vector);
     }
 }

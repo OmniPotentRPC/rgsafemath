@@ -12,9 +12,15 @@ MLIR lowering (``integrations/mlir/rgsafemath_kernels.mlir``)
 Scientific DSLs in MLIR (``scf``, ``arith``, ``math``, ``memref``) call the C11 ABI.
 Lower through ``mlir-opt``, ``mlir-translate --mlir-to-llvmir``, and ``llc -O3``.
 Link the resulting native object files against ``librgsafemath.so``.
-Naive ``math.exp(x*x) * math.erfc(x)`` returns ``NaN`` at ``x = 30``.
+Naive ``math.exp(x*x) * erfc(x)`` returns ``NaN`` at ``x = 30``.
+``erfc`` is the libm call. MLIR 18 has no ``math.erfc``.
 Naive ``scf.for`` sums lose unit terms under large-magnitude cancellation.
 Certified ABI calls replace both with bit-exact kernels.
+``scripts/run_mlir_wasm.sh`` lowers that module for
+``wasm32-unknown-emscripten`` and links it with ``emcc``.
+Wasm32 ``size_t`` is ``i32``, so that script truncates the length.
+Node runs the driver.
+The certified values match the native driver.
 
 Enzyme LLVM automatic differentiation (``include/rgsafemath_enzyme.h``)
 -----------------------------------------------------------------------
@@ -38,6 +44,18 @@ Registered kernels include:
 
 - ``repro_sum``, ``sum2``, ``dot2``, and ``log_sum_exp_certified``.
   The last provides an exact compensated softmax pullback.
+
+``scripts/run_enzyme_wasm.sh`` emits LLVM 18 bitcode for
+``wasm32-unknown-emscripten``. A constant length is duplicated, so each
+custom rule takes an unused shadow length. The wasm ABI returns the
+forward pair through an sret pointer; the script restores a value
+return, runs ``preserve-nvvm`` then Enzyme, and links with ``em++``.
+Node runs the differentiated test.
+Those derivatives match a native Enzyme run of the same test.
+That native plugin is ClangEnzyme-18.
+ClangEnzyme-21.so built from Enzyme 0.0.320 against LLVM 21.1.8
+accepts the same shadow-length signatures.
+Its six derivative keys match the ClangEnzyme-18 bits.
 
 PyTorch custom operators (``rgsafemath.torch_ops``)
 ---------------------------------------------------
@@ -85,6 +103,8 @@ On RTX 5070 (CUDA 13.4, JAX 0.12.1), JAX CUDA FFI passed 6 tests, skipped 0.
 The PyTorch CUDA zero-host-copy check passed 4 tests.
 Offline row tiles come from ``integrations/jax_ffi/tune_rows_kt.py``.
 ``integrations/autotune/`` times each configuration only after its oracle passes.
+The CPU sweeps compile wasm32 candidates with ``em++`` and run them under Node.
+The CUDA Ozaki tuner is refused on WebAssembly.
 
 A minimal graph:
 

@@ -301,6 +301,8 @@ kernels with a native build.
 
 The Pyodide wheel is built without =par=.
 Pyodide will not load a pthread side module.
+=scripts/build_browser_threads.sh= links a separate main module with
+pthreads. The Pyodide wheel stays single-threaded.
 =par= itself builds for both wasm targets.
 Rayon stays on native hosts.
 An Emscripten build with atomics runs those loops on =std::thread=
@@ -334,6 +336,9 @@ tile both return 8.
 A product that needs the wide accumulator returns flags, not a host number.
 =sum2= is one sequential chain.
 The 16-wide merge tree dropped the Dawn instance under SwiftShader.
+=webgpu.sum2= of eight or more values uses two threads and the same
+add. The bits match the native lane sum. Shorter inputs stay on the
+sequential chain.
 WGSL has no =f64=.
 The shaders emulate the reduction with integer limbs.
 =webgpu.dot2=, =webgpu.erfcx=, and =webgpu.erfcx_deriv= run
@@ -343,7 +348,9 @@ divide, and fused multiply-add.
 An inlined copy of those operations dropped the Chrome device, so the
 shader is one sequential loop and each operation has one call site.
 The =dot2= program keeps the native lane counts: one lane below 8,
-eight lanes from 8 to 15, and sixteen lanes from 16 up, then the tail.
+eight lanes from 8 to 15, and sixteen lanes from 16 up, then one
+8-lane residual when at least eight elements remain, then the scalar
+tail.
 =erfcx= and =erfcx_deriv= follow the certified scalar steps.
 Headless Chrome on SwiftShader returns the native bits, including =dot2=
 of [1e16, 1, -1e16] with [1, 1, 1], which is 1, and =erfcx(1)=.

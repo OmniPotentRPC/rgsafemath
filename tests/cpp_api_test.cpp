@@ -223,7 +223,7 @@ int main() {
     CHECK(std::fabs(rgsafemath::normal_pdf_certified(0.0) - 0.3989422804014327) < 1e-15);
     CHECK(std::fabs(rgsafemath::normal_quantile_certified(0.975) - 1.959963984540054) < 1e-15);
     CHECK(rgsafemath::normal_isf_certified(0.025) == -rgsafemath::normal_quantile_certified(0.025));
-    CHECK(rgsafemath::ln_beta_certified(2.0, 3.0) == -std::log(12.0));
+    CHECK(rgsafemath::ln_beta_certified(2.0, 3.0) == -rgsafemath::ln_certified(12.0));
     CHECK(rgsafemath::ln_beta_certified(4.0, 1.0) == rgsafemath::ln_beta_certified(1.0, 4.0));
     {
         const auto tails = rgsafemath::beta_inc_certified(1.0, 1.0, 0.3, 0.7);

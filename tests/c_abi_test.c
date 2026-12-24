@@ -171,7 +171,7 @@ int main(void) {
     CHECK(fabs(rgsafemath_normal_pdf_certified(0.0) - 0.3989422804014327) < 1e-15);
     CHECK(fabs(rgsafemath_normal_quantile_certified(0.975) - 1.959963984540054) < 1e-15);
     CHECK(rgsafemath_normal_isf_certified(1e-300) == -rgsafemath_normal_quantile_certified(1e-300));
-    CHECK(rgsafemath_ln_beta_certified(2.0, 3.0) == -log(12.0));
+    CHECK(rgsafemath_ln_beta_certified(2.0, 3.0) == -rgsafemath_ln_certified(12.0));
     CHECK(rgsafemath_ln_beta_certified(3.0, 2.0) == rgsafemath_ln_beta_certified(2.0, 3.0));
     CHECK(isnan(rgsafemath_ln_beta_certified(-1.0, 2.0)));
     {

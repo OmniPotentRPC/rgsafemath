@@ -15,11 +15,12 @@ fn worker_count() -> usize {
 
 #[cfg(all(feature = "par", target_os = "emscripten", target_feature = "atomics"))]
 fn worker_count() -> usize {
+    // Four threads total: the caller plus three extras. A larger count makes
+    // `exact` ask for more workers than the strict Emscripten pool has, and
+    // `pthread_create` then blocks in `futex_wait`.
+    const POOL: usize = 4;
     static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
-        let host = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
         let spawned = match std::thread::Builder::new()
             .name("rgsafemath-probe".into())
             .spawn(|| ())
@@ -27,7 +28,7 @@ fn worker_count() -> usize {
             Ok(handle) => handle.join().is_ok(),
             Err(_) => false,
         };
-        if spawned { host.max(2) } else { 1 }
+        if spawned { POOL } else { 1 }
     })
 }
 
@@ -87,12 +88,7 @@ pub(crate) fn join_workers(threads: usize, work: impl Fn() + Sync + Send) {
     }
     #[cfg(all(target_os = "emscripten", target_feature = "atomics"))]
     {
-        std::thread::scope(|scope| {
-            for _ in 1..threads {
-                scope.spawn(|| work());
-            }
-            work();
-        });
+        emscripten_call(threads, work);
     }
     #[cfg(not(any(
         not(target_arch = "wasm32"),
@@ -111,35 +107,112 @@ fn scope_chunks<T: Send>(
     workers: usize,
     body: &(impl Fn(usize, &mut [T]) + Sync + Send),
 ) {
-    let mut rest = data;
-    let mut slices = Vec::new();
+    struct Range {
+        index: usize,
+        start: usize,
+        len: usize,
+    }
+    let mut ranges = Vec::new();
+    let mut rest = 0usize;
     let mut index = 0usize;
     let mut left = workers.max(1);
-    while !rest.is_empty() && left > 0 {
-        let chunks_left = rest.len().div_ceil(chunk);
+    let len = data.len();
+    while rest < len && left > 0 {
+        let chunks_left = (len - rest).div_ceil(chunk);
         let take_chunks = chunks_left.div_ceil(left);
-        let take = (take_chunks * chunk).min(rest.len());
-        let (mine, tail) = rest.split_at_mut(take);
-        slices.push((index, mine));
+        let take = (take_chunks * chunk).min(len - rest);
+        ranges.push(Range {
+            index,
+            start: rest,
+            len: take,
+        });
         index += take_chunks;
-        rest = tail;
+        rest += take;
         left -= 1;
     }
-    let Some((last_index, last)) = slices.pop() else {
+    if ranges.is_empty() {
         return;
-    };
-    std::thread::scope(|scope| {
-        for (index, mine) in slices {
-            scope.spawn(move || {
-                for (j, part) in mine.chunks_mut(chunk).enumerate() {
-                    body(index + j, part);
-                }
-            });
-        }
-        for (j, part) in last.chunks_mut(chunk).enumerate() {
-            body(last_index + j, part);
+    }
+    let base = data.as_mut_ptr() as usize;
+    let ranges_ptr = ranges.as_ptr() as usize;
+    let n = ranges.len();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    emscripten_call(workers, || {
+        let ranges = unsafe { std::slice::from_raw_parts(ranges_ptr as *const Range, n) };
+        let base = base as *mut T;
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            let range = &ranges[i];
+            let slice = unsafe { std::slice::from_raw_parts_mut(base.add(range.start), range.len) };
+            for (j, part) in slice.chunks_mut(chunk).enumerate() {
+                body(range.index + j, part);
+            }
         }
     });
+}
+
+#[cfg(all(feature = "par", target_os = "emscripten", target_feature = "atomics"))]
+thread_local! {
+    static EMSCRIPTEN_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// At most three extra threads, joined before return. A nested call runs inline.
+///
+/// The pointer is valid until the handles are joined. A failed `pthread_create`
+/// runs no further extra threads, so a strict pool cannot grow or block.
+/// `EMSCRIPTEN_DEPTH` is one static so a nested closure sees the caller's depth.
+#[cfg(all(feature = "par", target_os = "emscripten", target_feature = "atomics"))]
+fn emscripten_call<F: Fn() + Sync>(threads: usize, work: F) {
+    use std::thread::JoinHandle;
+
+    if threads <= 1 || EMSCRIPTEN_DEPTH.with(|depth| depth.get()) > 0 {
+        work();
+        return;
+    }
+    unsafe fn trampoline<F: Fn()>(ptr: *const ()) {
+        unsafe { (&*ptr.cast::<F>())() };
+    }
+    struct JoinAll(Vec<JoinHandle<()>>);
+    impl Drop for JoinAll {
+        fn drop(&mut self) {
+            for handle in self.0.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+    struct DepthReset;
+    impl Drop for DepthReset {
+        fn drop(&mut self) {
+            EMSCRIPTEN_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+    let _depth = DepthReset;
+    EMSCRIPTEN_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let extras = (threads - 1).min(3);
+    let addr = std::ptr::from_ref(&work).cast::<()>() as usize;
+    let mut handles = Vec::with_capacity(extras);
+    for _ in 0..extras {
+        let addr = addr;
+        match std::thread::Builder::new()
+            .name("rgsafemath".into())
+            .spawn(move || {
+                EMSCRIPTEN_DEPTH.with(|depth| depth.set(1));
+                unsafe { trampoline::<F>(addr as *const ()) };
+            }) {
+            Ok(handle) => handles.push(handle),
+            Err(_) => break,
+        }
+    }
+    let _joined = JoinAll(handles);
+    work();
+}
+
+/// Threads this build will start, including the caller. One when `par` is off.
+pub fn parallel_workers() -> usize {
+    worker_count()
 }
 
 #[cfg(feature = "par")]

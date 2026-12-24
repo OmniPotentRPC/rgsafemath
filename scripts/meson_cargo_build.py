@@ -58,7 +58,10 @@ def main() -> None:
         cmd.append("--offline")
 
     subprocess.run(cmd, cwd=manifest_dir, check=True)
-    profile_dir = Path(args.target_dir) / args.profile
+    cargo_target = os.environ.get("CARGO_BUILD_TARGET", "").strip()
+    if cargo_target.endswith(".json"):
+        cargo_target = Path(cargo_target).stem
+    profile_dir = Path(args.target_dir) / cargo_target / args.profile
     candidates = [profile_dir / "librgsafemath.a", profile_dir / "rgsafemath.lib"]
     built = next((path for path in candidates if path.is_file()), None)
     if built is None:

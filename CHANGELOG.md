@@ -4,6 +4,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- The Meson Cargo build finds the library under `CARGO_BUILD_TARGET`.
+  It uses that directory when the variable is set.
+
 ### Added
 - Every error type implements `core::error::Error`, with and without the feature `std`, so `?` works in a function that returns a boxed error. `SimpsonError` and `CenteredCrtError` say in words what was refused.
 

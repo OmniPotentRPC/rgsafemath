@@ -25,6 +25,13 @@ def _hex(value: object) -> str:
 
 failed = 0
 print("rgsafemath", sm.__version__, "device_available", gpu.device_available())
+if gpu.device_available():
+    info = repro.require_device()
+    print("require_device", ",".join(f"{key}={info[key]}" for key in sorted(info)))
+    if repro.device_info() != info:
+        failed += 1
+        print("FAIL", "device_info differs from require_device")
+    resident = repro.to_device(np.array([1.0e16, 1.0, -1.0e16]))
 
 
 def check(name: str, fn: Callable[[], object], want: object) -> None:
@@ -135,10 +142,15 @@ check_wide(
     "webgpu_repro.repro_dot wide",
     lambda: repro.repro_dot(np.array([1e200]), np.array([1e200])),
 )
-try:
-    big = gpu.dot2(np.ones(40000), np.ones(40000))
-    native_big = sm.dot2(np.ones(40000), np.ones(40000))
-    print("note dot2 n=40000 returned", _hex(big), "native", _hex(native_big))
-except _CAUGHT as exc:
-    print("note dot2 n=40000 raised", type(exc).__name__, str(exc)[:200])
+native_big = sm.dot2(np.ones(40000), np.ones(40000))
+if _hex(native_big) != "40e3880000000000":
+    failed += 1
+    print("FAIL", "native dot2 n=40000", _hex(native_big))
+check("dot2 ones n=40000", lambda: gpu.dot2(np.ones(40000), np.ones(40000)), native_big)
+if gpu.device_available():
+    check(
+        "webgpu_repro GpuArray repro_sum",
+        lambda: repro.repro_sum(resident),
+        sm.repro_sum(np.array([1.0e16, 1.0, -1.0e16])),
+    )
 print("webgpu python failed", failed)

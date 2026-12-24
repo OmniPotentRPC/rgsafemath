@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -81,13 +82,14 @@ def test_webgpu_does_not_return_a_host_sum():
 def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
     root = Path(__file__).resolve().parents[2]
     shader = (root / "python" / "rgsafemath" / "webgpu_f64.wgsl").read_text()
-    assert "1000000u" in shader
+    assert "4000000u" in shader
+    assert "1000000u" not in shader
     assert "200000u" not in shader
     tail = shader.split("pc = next;", 1)[1]
     assert "0xfff80000u" not in tail
     assert "outp[2] = 1u" in tail
     assert "outp[2] = 0u" in shader
-    assert "1000000u" in shader
+    assert "4000000u" in shader
     assert "fn dot2(" in shader
     assert "fn erfcx(" in shader
     assert "fn erfcx_deriv(" in shader
@@ -109,3 +111,45 @@ def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
     longer = program_dot2([1.0] * 5318, [1.0] * 5318)
     assert len(short) == 25774
     assert len(longer) > len(short)
+
+
+def test_out_of_range_axis_and_duplicate_axis_raise():
+    values = np.array([[1.0e16, 1.0, -1.0e16], [2.0, 3.0, 4.0]])
+    with pytest.raises(ValueError, match="out of bounds"):
+        wk.jax_reduce("sum2", values, 5, False, "accurate")
+    with pytest.raises(ValueError, match="out of bounds"):
+        wk.jax_reduce("repro", values, 5, False, "repro")
+    with pytest.raises(ValueError, match="duplicate axis"):
+        wk.jax_reduce("sum2", values, (0, 0), False, "accurate")
+    got = wk.jax_reduce("sum2", values, -1, False, "accurate")
+    want = np.array([sm.sum2(row) for row in values])
+    np.testing.assert_array_equal(got.view(np.uint64), want.view(np.uint64))
+
+
+def test_emscripten_dot_rejects_unequal_shapes(monkeypatch):
+    torch_ops = pytest.importorskip("rgsafemath.torch_ops")
+    monkeypatch.setattr(torch_ops, "_WASM", True)
+    with pytest.raises(ValueError, match="identical shapes"):
+        torch_ops.dot2_op(np.zeros((2, 3)), np.zeros(6))
+    with pytest.raises(ValueError, match="identical shapes"):
+        torch_ops.repro_dot_op(np.zeros((2, 3)), np.zeros(6))
+    cancel = np.array([1.0e16, 1.0, -1.0e16])
+    matched = np.ones(3)
+    assert float(torch_ops.dot2_op(cancel, matched)) == sm.dot2(cancel, matched)
+
+
+def test_emscripten_device_requests_skip_host_wgpu(monkeypatch):
+    import rgsafemath.webgpu_repro as repro
+
+    monkeypatch.setattr(sys, "platform", "emscripten")
+
+    def host_backend():
+        raise AssertionError("host wgpu backend")
+
+    monkeypatch.setattr(repro, "_backend", host_backend)
+    with pytest.raises(repro.WebGPUUnavailable):
+        repro.require_device()
+    with pytest.raises(repro.WebGPUUnavailable):
+        repro.device_info()
+    with pytest.raises(repro.WebGPUUnavailable):
+        repro.to_device(np.array([1.0, 2.0]))

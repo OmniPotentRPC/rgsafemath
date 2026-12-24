@@ -101,9 +101,42 @@ async function mapCopy(device, encoder, source, size, timeoutMs) {
   return raw;
 }
 
+// A 5318-lane dot2 program is about 100 KiB and finishes well inside two minutes.
+// 40000 lanes are about 640 KiB and about 1.5e6 interpreter steps on SwiftShader.
+function submitBudget(bytes) {
+  const scaled = Math.ceil((bytes / 103128) * 120000 * 4);
+  return Math.max(120000, Math.min(scaled, 600000));
+}
+
+export function adapterInfoJson(adapter) {
+  const info = adapter.info || {};
+  const found = {};
+  for (const key of ["vendor", "architecture", "device", "description"]) {
+    const value = info[key];
+    if (value) found[key] = String(value);
+  }
+  if (typeof adapter.isFallbackAdapter === "boolean") {
+    found.is_fallback_adapter = String(adapter.isFallbackAdapter);
+  }
+  return JSON.stringify(found);
+}
+
+export function uploadStorage(device, bytes) {
+  const size = Math.max(bytes.byteLength, 8);
+  const buf = storage(device, size, COPY_SRC | COPY_DST);
+  if (bytes.byteLength) device.queue.writeBuffer(buf, 0, bytes);
+  return buf;
+}
+
+export async function readStorage(device, buffer, size) {
+  const encoder = device.createCommandEncoder();
+  return mapCopy(device, encoder, buffer, size, 120000);
+}
+
 // One storage input, one storage output, one compute pass.
 // The input size is the byte length. Sum2's parallel path has its own sizes.
-export async function dispatchPair(device, pipeline, input, outBytes, workgroups) {
+export async function dispatchPair(device, pipeline, input, outBytes, workgroups, timeoutMs) {
+  const timeout = timeoutMs ?? submitBudget(input.byteLength);
   const inBuf = storage(device, input.byteLength, COPY_DST);
   const outBuf = storage(device, outBytes, COPY_SRC);
   device.queue.writeBuffer(inBuf, 0, input);
@@ -120,7 +153,7 @@ export async function dispatchPair(device, pipeline, input, outBytes, workgroups
   pass.setBindGroup(0, bind);
   pass.dispatchWorkgroups(workgroups);
   pass.end();
-  const raw = await mapCopy(device, encoder, outBuf, outBytes, 120000);
+  const raw = await mapCopy(device, encoder, outBuf, outBytes, timeout);
   inBuf.destroy();
   outBuf.destroy();
   return raw;
@@ -186,21 +219,25 @@ function reproPipelines(device, code, timeoutMs) {
 
 // ``accum``, then ``main``. The parameter word is three u32 values in a 16-byte buffer.
 // Inputs are at least 8 bytes. The partial buffer is one 67-limb record per thread.
-export async function dispatchRepro(device, code, count, mode, xs, ys) {
+export async function dispatchRepro(device, code, count, mode, xs, ys, xBuffer, yBuffer) {
   const nthreads = count >= 64 ? 64 : Math.max(count, 1);
   const pipes = await reproPipelines(device, code, 120000);
   const own = [];
-  const xPacked = xs && xs.byteLength ? xs : new Uint8Array(8);
-  const yPacked = ys && ys.byteLength ? ys : new Uint8Array(8);
-  const bx = storage(device, Math.max(xPacked.byteLength, 8), COPY_DST);
-  const by = storage(device, Math.max(yPacked.byteLength, 8), COPY_DST);
+  const take = (buffer, bytes) => {
+    if (buffer) return buffer;
+    const packed = bytes && bytes.byteLength ? bytes : new Uint8Array(8);
+    const made = storage(device, Math.max(packed.byteLength, 8), COPY_DST);
+    device.queue.writeBuffer(made, 0, packed);
+    own.push(made);
+    return made;
+  };
+  const bx = take(xBuffer, xs);
+  const by = take(yBuffer, ys);
   const params = new Uint32Array([count, nthreads, mode]);
   const bp = storage(device, 16, COPY_DST);
   const partial = storage(device, nthreads * (67 * 8 + 8), COPY_SRC);
   const bout = storage(device, 16, COPY_SRC);
-  own.push(bx, by, bp, partial, bout);
-  device.queue.writeBuffer(bx, 0, xPacked);
-  device.queue.writeBuffer(by, 0, yPacked);
+  own.push(bp, partial, bout);
   device.queue.writeBuffer(bp, 0, params);
   const bind = device.createBindGroup({
     layout: pipes.layout,

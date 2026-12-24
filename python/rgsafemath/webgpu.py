@@ -126,6 +126,13 @@ def _decode_records(raw: bytes, count: int, entry: str) -> list[np.float64]:
     return values
 
 
+def _node_timeout(payloads: list[bytes]) -> float:
+    """Seconds for one node dispatch. Matches the browser submit budget."""
+    largest = max((len(payload) for payload in payloads), default=0)
+    scaled = (largest / 103128) * 120 * 4
+    return max(180.0, min(scaled + 60.0, 660.0))
+
+
 def _node_dispatch(shader: Path, entry: str, payloads: list[bytes]) -> list[np.float64]:
     if not shader.is_file() or not _RUNNER.is_file():
         raise RuntimeError(f"WebGPU shader is not packaged. {_NO_HOST}")
@@ -135,7 +142,7 @@ def _node_dispatch(shader: Path, entry: str, payloads: list[bytes]) -> list[np.f
             with tempfile.NamedTemporaryFile(delete=False) as handle:
                 handle.write(payload)
                 paths.append(handle.name)
-        code, out, err = _run([str(shader), entry, *paths], 180)
+        code, out, err = _run([str(shader), entry, *paths], _node_timeout(payloads))
     finally:
         for path in paths:
             with contextlib.suppress(OSError):

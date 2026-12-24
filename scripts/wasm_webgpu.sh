@@ -38,6 +38,8 @@ fi
 grep -q 'sum2 ones 4096 40b0000000000000' "${LOG}"
 grep -q 'dot2 ones n=5316 40b4c40000000000' "${LOG}"
 grep -q 'dot2 ones n=5318 40b4c60000000000' "${LOG}"
+grep -q 'dot2 ones n=40000 40e3880000000000' "${LOG}"
+grep -q 'ok   webgpu_repro GpuArray repro_sum ' "${LOG}"
 grep -q 'ok   erfcx slice ' "${LOG}"
 grep -q 'ok   erfcx_deriv slice ' "${LOG}"
 grep -q 'ok   repro_sum tile 4020000000000000' "${LOG}"

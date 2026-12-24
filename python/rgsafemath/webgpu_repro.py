@@ -251,7 +251,41 @@ class _WgpuBackend:
                     destroy()
 
 
+class _BrowserBackend:
+    """Emscripten device, upload, and readback through ``webgpu_dispatch.mjs``."""
+
+    def info(self) -> dict[str, str]:
+        from .webgpu_device import browser_adapter_info
+
+        return browser_adapter_info()
+
+    def upload(self, values: np.ndarray):
+        from .webgpu_device import upload_storage
+
+        data = np.ascontiguousarray(values, dtype=np.float64).reshape(-1)
+        return upload_storage(data.tobytes())
+
+    def read(self, buffer) -> bytes:
+        from .webgpu_device import read_storage
+
+        return read_storage(buffer, int(buffer.size))
+
+    def reduce(
+        self,
+        xs: np.ndarray | None,
+        ys: np.ndarray | None,
+        count: int,
+        mode: int,
+        x_buffer=None,
+        y_buffer=None,
+    ) -> tuple[float, int]:
+        from .webgpu_device import dispatch_repro
+
+        return dispatch_repro(xs, ys, count, mode, x_buffer, y_buffer)
+
+
 _BACKEND: _WgpuBackend | None = None
+_BROWSER: _BrowserBackend | None = None
 
 
 def _backend() -> _WgpuBackend:
@@ -259,6 +293,13 @@ def _backend() -> _WgpuBackend:
     if _BACKEND is None:
         _BACKEND = _WgpuBackend()
     return _BACKEND
+
+
+def _browser_backend() -> _BrowserBackend:
+    global _BROWSER
+    if _BROWSER is None:
+        _BROWSER = _BrowserBackend()
+    return _BROWSER
 
 
 def _host_vector(values) -> np.ndarray:
@@ -291,7 +332,15 @@ def _browser_pair(xs: np.ndarray | None, ys: np.ndarray | None, count: int, mode
 
 
 def require_device() -> dict[str, str]:
-    """Open a WebGPU device, or raise ``WebGPUUnavailable``."""
+    """Open a WebGPU device, or raise ``WebGPUUnavailable``.
+
+    Emscripten uses the browser dispatch owner. Other platforms use host wgpu.
+    """
+    if sys.platform == "emscripten":
+        try:
+            return _browser_backend().info()
+        except RuntimeError as exc:
+            raise WebGPUUnavailable(f"{exc} A host kernel is not substituted.") from exc
     return _backend().info()
 
 
@@ -301,8 +350,15 @@ def device_info() -> dict[str, str]:
 
 def to_device(values) -> GpuArray:
     array = np.ascontiguousarray(values, dtype=np.float64)
-    backend = _backend()
-    buffer = backend.upload(array.reshape(-1))
+    if sys.platform == "emscripten":
+        try:
+            backend = _browser_backend()
+            buffer = backend.upload(array.reshape(-1))
+        except RuntimeError as exc:
+            raise WebGPUUnavailable(f"{exc} A host kernel is not substituted.") from exc
+    else:
+        backend = _backend()
+        buffer = backend.upload(array.reshape(-1))
     return GpuArray(backend, buffer, int(array.size), tuple(int(dim) for dim in array.shape))
 
 

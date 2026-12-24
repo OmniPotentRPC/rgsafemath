@@ -21,6 +21,7 @@ _REPRO_SHADER = Path(__file__).resolve().parent / "webgpu_repro.wgsl"
 _DISPATCH = Path(__file__).resolve().parent / "webgpu_dispatch.mjs"
 _MODULE = None
 _DEVICE = None
+_OPENED = None
 
 
 def navigator_gpu():
@@ -73,19 +74,48 @@ def dispatch_module():
     return _MODULE
 
 
-def browser_device():
-    """One ``GPUDevice`` for every in-page dispatch."""
-    global _DEVICE
-    if _DEVICE is not None:
-        return _DEVICE
+def browser_opened():
+    """The ``openDevice`` record: adapter and device from ``webgpu_dispatch.mjs``."""
+    global _DEVICE, _OPENED
+    if _OPENED is not None:
+        return _OPENED
     gpu = navigator_gpu()
     if gpu is None:
         raise RuntimeError(_ABSENT)
     opened = _run(dispatch_module().openDevice(gpu))
     if not opened:
         raise RuntimeError(_ABSENT)
+    _OPENED = opened
     _DEVICE = opened.device
-    return _DEVICE
+    return opened
+
+
+def browser_device():
+    """One ``GPUDevice`` for every in-page dispatch."""
+    return browser_opened().device
+
+
+def browser_adapter_info() -> dict[str, str]:
+    """Adapter fields from the browser dispatch owner."""
+    import json
+
+    opened = browser_opened()
+    text = dispatch_module().adapterInfoJson(opened.adapter)
+    if not isinstance(text, str):
+        text = str(text)
+    data = json.loads(text)
+    return {str(key): str(value) for key, value in data.items()}
+
+
+def upload_storage(payload: bytes):
+    """A storage buffer filled by ``source.assign`` through the dispatch owner."""
+    return dispatch_module().uploadStorage(browser_device(), assign_bytes(payload))
+
+
+def read_storage(buffer, size: int) -> bytes:
+    """Copy ``size`` bytes from a buffer the dispatch owner created."""
+    raw = _run(dispatch_module().readStorage(browser_device(), buffer, int(size)))
+    return _as_bytes(raw)
 
 
 def _shader_text(shader: Path) -> str:
@@ -125,6 +155,8 @@ def dispatch_repro(
     ys: np.ndarray | None,
     count: int,
     mode: int,
+    x_buffer=None,
+    y_buffer=None,
 ) -> tuple[np.float64, int]:
     """Submit ``webgpu_repro.wgsl`` once. The flags word is the caller's wide bit.
 
@@ -139,8 +171,10 @@ def dispatch_repro(
             _shader_text(_REPRO_SHADER),
             int(count),
             int(mode),
-            assign_bytes(_packed_f64(xs, count)),
-            assign_bytes(_packed_f64(ys, count)),
+            None if x_buffer is not None else assign_bytes(_packed_f64(xs, count)),
+            None if y_buffer is not None else assign_bytes(_packed_f64(ys, count)),
+            x_buffer,
+            y_buffer,
         )
     )
     data = _as_bytes(raw)

@@ -800,7 +800,8 @@ fn binary64_prog() {
     var pc = 0u;
     var steps = 0u;
     loop {
-        if (steps >= 1000000u || pc >= nins) { break; }
+        // A dot2 of 40000 lanes is about 1.5e6 steps. Past this budget the status word stays 1.
+        if (steps >= 4000000u || pc >= nins) { break; }
         steps = steps + 1u;
         let w0 = mem[2u + pc * 2u];
         let w1 = mem[2u + pc * 2u + 1u];

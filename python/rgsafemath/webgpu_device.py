@@ -24,7 +24,7 @@ _DEVICE = None
 _OPENED = None
 
 
-def navigator_gpu():
+def navigator_gpu() -> object | None:
     """The page ``navigator.gpu``, or ``None`` when this is not a browser."""
     try:
         from js import navigator
@@ -33,7 +33,7 @@ def navigator_gpu():
     return getattr(navigator, "gpu", None)
 
 
-def assign_bytes(payload: bytes):
+def assign_bytes(payload: bytes) -> object:
     """A ``Uint8Array`` filled by ``source.assign(payload)``."""
     from js import Uint8Array
 
@@ -58,7 +58,7 @@ def _as_bytes(raw) -> bytes:
     return bytes(data)
 
 
-def dispatch_module():
+def dispatch_module() -> object:
     """The package module, imported from its own file."""
     global _MODULE
     if _MODULE is not None:
@@ -74,7 +74,7 @@ def dispatch_module():
     return _MODULE
 
 
-def browser_opened():
+def browser_opened() -> object:
     """The ``openDevice`` record: adapter and device from ``webgpu_dispatch.mjs``."""
     global _DEVICE, _OPENED
     if _OPENED is not None:
@@ -90,7 +90,7 @@ def browser_opened():
     return opened
 
 
-def browser_device():
+def browser_device() -> object:
     """One ``GPUDevice`` for every in-page dispatch."""
     return browser_opened().device
 
@@ -107,7 +107,7 @@ def browser_adapter_info() -> dict[str, str]:
     return {str(key): str(value) for key, value in data.items()}
 
 
-def upload_storage(payload: bytes):
+def upload_storage(payload: bytes) -> object:
     """A storage buffer filled by ``source.assign`` through the dispatch owner."""
     return dispatch_module().uploadStorage(browser_device(), assign_bytes(payload))
 

@@ -135,22 +135,26 @@ pub fn dist2_ortho_pairs(l: [f64; 3], ps: &[[f64; 3]], qs: &[[f64; 3]], out: &mu
     let n = ps.len().min(qs.len()).min(out.len());
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if have_avx512() {
-        // A masked group of one row is slower than the row.
-        let k = n - (n % 8 == 1) as usize;
-        if k > 0 {
+        if n == 2 || n == 3 {
+            // Safety: runtime check confirmed AVX-512F and DQ, and n is 2 or 3.
+            if unsafe { avx512::dist2_ortho_tiny(l, &ps[..n], &qs[..n], &mut out[..n]) } {
+                return;
+            }
+        }
+        let (ps, qs) = (&ps[..n], &qs[..n]);
+        lanes_and_rows(
+            l,
+            &mut out[..n],
+            |k| {
+                [
+                    qs[k][0] - ps[k][0],
+                    qs[k][1] - ps[k][1],
+                    qs[k][2] - ps[k][2],
+                ]
+            },
             // Safety: runtime check confirmed AVX-512F and DQ.
-            unsafe {
-                avx512::dist2_ortho(l, avx512::From::Rows(&ps[..k]), &qs[..k], &mut out[..k])
-            };
-        }
-        if k < n {
-            let d = [
-                qs[k][0] - ps[k][0],
-                qs[k][1] - ps[k][1],
-                qs[k][2] - ps[k][2],
-            ];
-            out[k] = dist2_ortho_row(l, d);
-        }
+            |out, i| unsafe { avx512::dist2_ortho_pairs(l[0], l[1], l[2], ps, qs, out, i) },
+        );
         return;
     }
     for k in 0..n {
@@ -160,6 +164,38 @@ pub fn dist2_ortho_pairs(l: [f64; 3], ps: &[[f64; 3]], qs: &[[f64; 3]], out: &mu
             qs[k][2] - ps[k][2],
         ];
         out[k] = dist2_ortho_one(l, d);
+    }
+}
+
+/// Squared orthorhombic distances of the differences `d(k)`. `lanes(out, i)`
+/// starts at row `i` and returns the first row of a group of eight it leaves
+/// to the scalar form, or the length of `out`. Those rows run here, outside
+/// the vector function, so none of its constants has to outlive a call.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[inline(always)]
+fn lanes_and_rows(
+    l: [f64; 3],
+    out: &mut [f64],
+    d: impl Fn(usize) -> [f64; 3],
+    lanes: impl Fn(&mut [f64], usize) -> usize,
+) {
+    let n = out.len();
+    if n < 3 {
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = dist2_ortho_row(l, d(k));
+        }
+        return;
+    }
+    let mut i = lanes(out, 0);
+    while i < n {
+        let end = n.min(i + 8);
+        for (k, o) in out.iter_mut().enumerate().take(end).skip(i) {
+            *o = dist2_ortho_one(l, d(k));
+        }
+        if end == n {
+            return;
+        }
+        i = lanes(out, end);
     }
 }
 
@@ -224,15 +260,14 @@ pub fn dist2_ortho_many(l: [f64; 3], p: [f64; 3], qs: &[[f64; 3]], out: &mut [f6
     let n = qs.len().min(out.len());
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if have_avx512() {
-        // A masked group of one row is slower than the row.
-        let k = n - (n % 8 == 1) as usize;
-        if k > 0 {
+        let qs = &qs[..n];
+        lanes_and_rows(
+            l,
+            &mut out[..n],
+            |k| [qs[k][0] - p[0], qs[k][1] - p[1], qs[k][2] - p[2]],
             // Safety: runtime check confirmed AVX-512F and DQ.
-            unsafe { avx512::dist2_ortho(l, avx512::From::Point(p), &qs[..k], &mut out[..k]) };
-        }
-        if k < n {
-            out[k] = dist2_ortho_row(l, [qs[k][0] - p[0], qs[k][1] - p[1], qs[k][2] - p[2]]);
-        }
+            |out, i| unsafe { avx512::dist2_ortho_many(l[0], l[1], l[2], &p, qs, out, i) },
+        );
         return;
     }
     for k in 0..n {
@@ -341,7 +376,11 @@ fn dist2_ortho_row(l: [f64; 3], d: [f64; 3]) -> f64 {
     let mut w = [0.0; 3];
     for k in 0..3 {
         let image = (a[k] * r[k] + 0.499_999_999_999_999_94) as i64 as f64;
-        w[k] = a[k] - l[k] * image;
+        // The quotient rounds, so next to half a box it may name the longer
+        // of two images. The other one is then the shorter.
+        let v = (a[k] - l[k] * image).abs();
+        let next = l[k] - v;
+        w[k] = if next < v { next } else { v };
     }
     (w[0] * w[0] + w[1] * w[1]) + w[2] * w[2]
 }
@@ -416,6 +455,9 @@ mod avx512 {
     /// `|d| / L` at or above this leaves the vector orthorhombic form, whose
     /// `d * (1 / L)` no longer names the image the scalar division names.
     const FAST_IMAGES: f64 = 1.0e6;
+    /// The power of two below [`FAST_IMAGES`], where the orthorhombic
+    /// distances leave the vector form.
+    const LANE_IMAGES: i64 = 1 << 19;
     /// Sizes whose distance matrix is written by mirrored tiles. Below, the
     /// transposes cost more than the square roots they save; above, the
     /// matrix leaves the second-level cache and the strided writes miss.
@@ -425,6 +467,9 @@ mod avx512 {
     /// and a row no longer share the first-level cache, and four rows then read
     /// the points once.
     const FOURS_FROM: usize = 1024;
+    /// Lanes of a vector, then of a second one. Eight from the `k`th slide the
+    /// first down by `k` and fill it from the second.
+    const SLIDE: [i64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     /// From this magnitude a double has no fractional part.
     const INTEGRAL: f64 = 4503599627370496.0;
 
@@ -604,18 +649,6 @@ mod avx512 {
         }
     }
 
-    #[inline(always)]
-    fn row(from: From, qs: &[[f64; 3]], i: usize) -> [f64; 3] {
-        let (q, p) = (
-            qs[i],
-            match from {
-                From::Point(p) => p,
-                From::Rows(ps) => ps[i],
-            },
-        );
-        [q[0] - p[0], q[1] - p[1], q[2] - p[2]]
-    }
-
     /// A lane is a full `scale` boxes long, or NaN.
     #[target_feature(enable = "avx512f,avx512dq")]
     #[inline]
@@ -634,64 +667,252 @@ mod avx512 {
         splat([1.0 / l[0], 1.0 / l[1], 1.0 / l[2]])
     }
 
-    /// Squared orthorhombic distances. While no row is past two boxes the
-    /// folded length is the smallest of `|d|`, `||d| - L|` and `2L - |d|`,
-    /// each exact where it is the smallest, so no image number is needed.
-    /// The first group past that sends the rest of the batch to
-    /// `|d| - L round(|d| / L)`, so a mixed batch mispredicts once.
+    /// Two or three orthorhombic pairs, each row in one 256-bit register
+    /// laid out as [x, y, z, z]. Inside two boxes the near form is used, and
+    /// past them the image form, as in the wide kernels. Returns false when a
+    /// row is LANE_IMAGES boxes long or more, or NaN, and then stores nothing.
     #[target_feature(enable = "avx512f,avx512dq")]
-    pub(super) unsafe fn dist2_ortho(l: [f64; 3], from: From, qs: &[[f64; 3]], out: &mut [f64]) {
+    #[inline]
+    pub(super) unsafe fn dist2_ortho_tiny(
+        l: [f64; 3],
+        ps: &[[f64; 3]],
+        qs: &[[f64; 3]],
+        out: &mut [f64],
+    ) -> bool {
         unsafe {
-            let n = qs.len();
-            let op = out.as_mut_ptr();
-            let lv = splat(l);
-            let pv = start(from);
-            let negative = |w: [V; 3]| {
-                let any = _mm512_ternarylogic_epi64::<0xFE>(
-                    _mm512_castpd_si512(w[0]),
-                    _mm512_castpd_si512(w[1]),
-                    _mm512_castpd_si512(w[2]),
-                );
-                _mm512_movepi64_mask(any) != 0
+            let n = ps.len();
+            let lv = _mm256_setr_pd(l[0], l[1], l[2], l[2]);
+            let rv = _mm256_setr_pd(1.0 / l[0], 1.0 / l[1], 1.0 / l[2], 1.0 / l[2]);
+            let lim = _mm256_set1_pd(LANE_IMAGES as f64);
+            let two = _mm256_set1_pd(2.0);
+            let half = _mm256_set1_pd(0.499_999_999_999_999_94);
+            let sign = _mm256_set1_pd(-0.0);
+            let row = |v: &[[f64; 3]], i: usize| {
+                let p = v.as_ptr().add(i).cast::<f64>();
+                let xy = _mm_loadu_pd(p);
+                let z = _mm_load_sd(p.add(2));
+                _mm256_set_m128d(_mm_movedup_pd(z), xy)
             };
-            let l2 = lv.map(|v| _mm512_add_pd(v, v));
-            let i = groups(0, n, |i, m, live| {
-                let d = diff(from, pv, qs, i, m);
-                let w = [0, 1, 2].map(|k| {
-                    let a = _mm512_abs_pd(d[k]);
-                    let one = _mm512_abs_pd(_mm512_sub_pd(a, lv[k]));
-                    _mm512_min_pd(_mm512_sub_pd(l2[k], a), _mm512_min_pd(one, a))
-                });
-                if negative(w) {
-                    return false;
-                }
-                store_lanes(op.add(i), live, norm2(to_axes(w)));
-                true
-            });
-            if i == n {
-                return;
+            let mut a = [_mm256_setzero_pd(); 3];
+            let mut q = [_mm256_setzero_pd(); 3];
+            let mut bad = 0;
+            let mut far = 0;
+            for i in 0..n {
+                let d = _mm256_sub_pd(row(qs, i), row(ps, i));
+                a[i] = _mm256_andnot_pd(sign, d);
+                q[i] = _mm256_mul_pd(a[i], rv);
+                bad |= _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NLT_UQ>(q[i], lim));
+                far |= _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NLT_UQ>(q[i], two));
             }
-            let rv = recip(l);
-            groups(i, n, |i, m, live| {
-                let d = diff(from, pv, qs, i, m);
-                if past(lv, FAST_IMAGES, d) {
-                    for (k, o) in out.iter_mut().enumerate().skip(i).take(8) {
-                        *o = super::dist2_ortho_one(l, row(from, qs, k));
-                    }
-                    return true;
-                }
-                let w = [0, 1, 2].map(|k| {
-                    let a = _mm512_abs_pd(d[k]);
-                    let q = _mm512_add_pd(
-                        _mm512_mul_pd(a, rv[k]),
-                        _mm512_set1_pd(0.499_999_999_999_999_94),
+            if bad != 0 {
+                return false;
+            }
+            let mut store = |i: usize, w: __m256d| {
+                let s = _mm256_mul_pd(w, w);
+                let xy = _mm256_hadd_pd(s, s);
+                let zz = _mm256_permute2f128_pd::<0x11>(s, s);
+                let t = _mm256_add_pd(xy, zz);
+                *out.as_mut_ptr().add(i) = _mm_cvtsd_f64(_mm256_castpd256_pd128(t));
+            };
+            if far == 0 {
+                for (i, &ai) in a.iter().enumerate().take(n) {
+                    let one = _mm256_sub_pd(ai, lv);
+                    let two_l = _mm256_sub_pd(lv, one);
+                    store(
+                        i,
+                        _mm256_min_pd(two_l, _mm256_min_pd(_mm256_andnot_pd(sign, one), ai)),
                     );
-                    let image = _mm512_roundscale_pd::<0x0B>(q);
-                    _mm512_sub_pd(a, _mm512_mul_pd(lv[k], image))
-                });
-                store_lanes(op.add(i), live, norm2(to_axes(w)));
-                true
-            });
+                }
+            } else {
+                for (i, (&ai, &qi)) in a.iter().zip(q.iter()).enumerate().take(n) {
+                    let t = _mm256_add_pd(qi, half);
+                    let image = _mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(t);
+                    store(i, _mm256_sub_pd(ai, _mm256_mul_pd(lv, image)));
+                }
+            }
+            true
+        }
+    }
+
+    /// Whether every quotient `a (1 / L)` is below two: a double from 2 up, or
+    /// NaN, has its top exponent bit set.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    fn inside_two(q: [V; 3]) -> bool {
+        _mm512_test_epi64_mask(any(q), _mm512_set1_epi64(1 << 62)) == 0
+    }
+
+    /// Squared orthorhombic distances of `a = |d|` with every row inside two
+    /// boxes: the folded length is the shortest of `a`, `|a - L|` and
+    /// `L - (a - L)`, each exact where it is the shortest, so no image number
+    /// is needed. `None` when a row is past two boxes.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    fn near_dist2(l: [V; 3], a: [V; 3]) -> Option<V> {
+        let one = [0, 1, 2].map(|k| _mm512_sub_pd(a[k], l[k]));
+        // Past two boxes `a - L` exceeds `L` even when it rounds.
+        let two = [0, 1, 2].map(|k| _mm512_sub_pd(l[k], one[k]));
+        if _mm512_movepi64_mask(any(two)) != 0 {
+            return None;
+        }
+        Some(norm2([0, 1, 2].map(|k| {
+            _mm512_min_pd(two[k], _mm512_min_pd(_mm512_abs_pd(one[k]), a[k]))
+        })))
+    }
+
+    /// Squared orthorhombic distances of `a = |d|` at any image, `a - L n`
+    /// with `n = trunc(q + 1/2)` for `q = a (1 / L)`. `None` when a row is
+    /// [`LANE_IMAGES`] boxes long or more, or NaN.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    fn image_dist2(l: [V; 3], a: [V; 3], q: [V; 3]) -> Option<V> {
+        // Added to 2^52 and rounded down, a quotient leaves its image number
+        // in the low bits, so one comparison bounds the three axes.
+        let shift = _mm512_set1_pd(INTEGRAL);
+        let n = q.map(|q| {
+            let q = _mm512_add_pd(q, _mm512_set1_pd(0.499_999_999_999_999_94));
+            _mm512_add_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(q, shift)
+        });
+        let most = _mm512_set1_epi64(INTEGRAL.to_bits() as i64 + LANE_IMAGES);
+        if _mm512_cmpge_epu64_mask(any(n), most) != 0 {
+            return None;
+        }
+        Some(norm2([0, 1, 2].map(|k| {
+            _mm512_sub_pd(a[k], _mm512_mul_pd(l[k], _mm512_sub_pd(n[k], shift)))
+        })))
+    }
+
+    /// The bits set in any of three vectors.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    fn any(v: [V; 3]) -> __m512i {
+        let [a, b, c] = v.map(|v| _mm512_castpd_si512(v));
+        _mm512_ternarylogic_epi64::<0xFE>(a, b, c)
+    }
+
+    /// Squared orthorhombic distances from `p` for the rows from `start`, of
+    /// three or more. Returns the first row of a group of eight that needs the
+    /// scalar form, or the row count.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub(super) unsafe fn dist2_ortho_many(
+        lx: f64,
+        ly: f64,
+        lz: f64,
+        p: &[f64; 3],
+        qs: &[[f64; 3]],
+        out: &mut [f64],
+        start: usize,
+    ) -> usize {
+        unsafe {
+            debug_assert_eq!(qs.len(), out.len());
+            let p = p.map(|x| _mm512_set1_pd(x));
+            let qs = qs.as_ptr().cast::<f64>();
+            dist2_ortho(
+                [lx, ly, lz],
+                out,
+                start,
+                |k| _mm512_loadu_pd(qs.add(k)),
+                |q| [0, 1, 2].map(|k| _mm512_sub_pd(q[k], p[k])),
+            )
+        }
+    }
+
+    /// [`dist2_ortho_many`] with a point for each row.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub(super) unsafe fn dist2_ortho_pairs(
+        lx: f64,
+        ly: f64,
+        lz: f64,
+        ps: &[[f64; 3]],
+        qs: &[[f64; 3]],
+        out: &mut [f64],
+        start: usize,
+    ) -> usize {
+        unsafe {
+            debug_assert!(ps.len() == out.len() && qs.len() == out.len());
+            let (ps, qs) = (ps.as_ptr().cast::<f64>(), qs.as_ptr().cast::<f64>());
+            dist2_ortho(
+                [lx, ly, lz],
+                out,
+                start,
+                |k| _mm512_sub_pd(_mm512_loadu_pd(qs.add(k)), _mm512_loadu_pd(ps.add(k))),
+                |d| d,
+            )
+        }
+    }
+
+    /// Both distances. `at` reads eight packed coordinates and `apart` turns a
+    /// group by axis into `d`.
+    ///
+    /// The first group chooses the form of the batch: [`near_dist2`] while the
+    /// rows stay inside two boxes, or [`image_dist2`] at once, so a far batch
+    /// never works out a group twice.
+    ///
+    /// No access leaves the rows. A masked read past the end waits for stores
+    /// to whatever lies there, so a batch below eight rows slides its last
+    /// read back inside, and a longer one ends on a whole group that repeats
+    /// rows.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    unsafe fn dist2_ortho(
+        l: [f64; 3],
+        out: &mut [f64],
+        start: usize,
+        at: impl Fn(usize) -> V,
+        apart: impl Fn([V; 3]) -> [V; 3],
+    ) -> usize {
+        unsafe {
+            let n = out.len();
+            let op = out.as_mut_ptr();
+            let r = l.map(|x| _mm512_set1_pd(1.0 / x));
+            let l = l.map(|x| _mm512_set1_pd(x));
+            let quotients = |a: [V; 3]| [0, 1, 2].map(|k| _mm512_mul_pd(a[k], r[k]));
+            let abs = |v: [V; 3]| apart(to_axes(v)).map(|v| _mm512_abs_pd(v));
+            let group = |i: usize| abs([at(3 * i), at(3 * i + 8), at(3 * i + 16)]);
+            if n <= 8 {
+                debug_assert!(n >= 3);
+                let last = |to: usize| {
+                    let from = _mm512_loadu_si512(SLIDE.as_ptr().add(8 + to - 3 * n).cast());
+                    _mm512_permutex2var_pd(at(3 * n - 8), from, _mm512_setzero_pd())
+                };
+                let a = match n {
+                    8 => group(0),
+                    6 | 7 => abs([at(0), at(8), last(16)]),
+                    _ => abs([at(0), last(8), _mm512_setzero_pd()]),
+                };
+                let q = quotients(a);
+                let d2 = if inside_two(q) {
+                    near_dist2(l, a)
+                } else {
+                    image_dist2(l, a, q)
+                };
+                let Some(d2) = d2 else {
+                    return 0;
+                };
+                store_lanes(op, ((1u32 << n) - 1) as M, d2);
+                return n;
+            }
+            let mut i = start.min(n - 8);
+            let mut a = group(i);
+            if inside_two(quotients(a)) {
+                while let Some(d2) = near_dist2(l, a) {
+                    _mm512_storeu_pd(op.add(i), d2);
+                    if i + 8 == n {
+                        return n;
+                    }
+                    i = (i + 8).min(n - 8);
+                    a = group(i);
+                }
+            }
+            while let Some(d2) = image_dist2(l, a, quotients(a)) {
+                _mm512_storeu_pd(op.add(i), d2);
+                if i + 8 == n {
+                    return n;
+                }
+                i = (i + 8).min(n - 8);
+                a = group(i);
+            }
+            i
         }
     }
 
@@ -1164,6 +1385,59 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// One far row at every place of a near batch, at the lengths where the
+    /// lanes change form (two boxes, and the box count that leaves the lanes)
+    /// and where the nearest image changes.
+    #[test]
+    fn a_far_row_anywhere_keeps_the_scalar_bits() {
+        let l = [8.0, 7.3, 11.1];
+        let mut g = Rng(0x1357_9bdf_0246_8ace);
+        let far = |x: f64| [x.next_down(), x, x.next_up()];
+        for n in 1..=33 {
+            for row in 0..n {
+                for axis in 0..3 {
+                    let edges = [0.5, 1.0, 1.5, 2.0, 524_288.0, 1.0e6, 1.0e9]
+                        .map(|boxes| far(boxes * l[axis]));
+                    for d in edges.concat().into_iter().chain([f64::INFINITY, f64::NAN]) {
+                        let mut qs = g.rows(n, 14.0, &[]);
+                        qs[row][axis] = if row % 2 == 0 { d } else { -d };
+                        let ps = vec![[0.0; 3]; n];
+                        let (mut many, mut pairs) = (vec![-1.0; n], vec![-1.0; n]);
+                        dist2_ortho_many(l, [0.0; 3], &qs, &mut many);
+                        dist2_ortho_pairs(l, &ps, &qs, &mut pairs);
+                        for ((q, a), b) in qs.iter().zip(&many).zip(&pairs) {
+                            let w = dist2_ortho_one(l, *q);
+                            assert!(same(*a, w), "many n={n} row={row} {q:?}: {a:e} {w:e}");
+                            assert!(same(*b, w), "pairs n={n} row={row} {q:?}: {b:e} {w:e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The rows on either side of a batch hold NaN and must stay out of it.
+    #[test]
+    fn a_batch_inside_a_longer_array_reads_and_writes_only_its_rows() {
+        let l = [8.0, 7.3, 11.1];
+        let mut g = Rng(0x0f1e_2d3c_4b5a_6978);
+        for n in 1..=33 {
+            for span in [14.0, 60.0] {
+                let mut ps = vec![[f64::NAN; 3]; n + 16];
+                let mut qs = ps.clone();
+                ps[8..8 + n].copy_from_slice(&g.rows(n, 2.0, &[]));
+                qs[8..8 + n].copy_from_slice(&g.rows(n, span, &[]));
+                let mut out = vec![-1.0; n + 16];
+                dist2_ortho_pairs(l, &ps[8..8 + n], &qs[8..8 + n], &mut out[8..8 + n]);
+                assert!(out[..8].iter().chain(&out[8 + n..]).all(|o| *o == -1.0));
+                assert!(out[8..8 + n].iter().all(|o| *o >= 0.0), "pairs n={n}");
+                dist2_ortho_many(l, ps[8], &qs[8..8 + n], &mut out[8..8 + n]);
+                assert!(out[..8].iter().chain(&out[8 + n..]).all(|o| *o == -1.0));
+                assert!(out[8..8 + n].iter().all(|o| *o >= 0.0), "many n={n}");
             }
         }
     }

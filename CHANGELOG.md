@@ -26,9 +26,12 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ### Fixed
 - **Batch geometry (`batchgeom.rs`):**
-  - Every AVX-512F/DQ kernel stores the bits of its scalar form, for ties, coordinates past 1e6 boxes and non-finite input as well.
+  - Every AVX-512F/DQ kernel stores the bits of its scalar form, for ties, coordinates past 1e6 boxes and non-finite input as well. The exception is an orthorhombic distance past two boxes and within rounding of half a box, where the two forms may name different images of the same length.
   - Batches below eight rows take the vector kernels too, through masked groups.
   - `open_pair_distances` takes a correctly rounded square root by two fused Newton steps instead of `vsqrtpd`.
+  - `dist2_ortho_pairs` and `dist2_ortho_many` choose the near or the image form from the first group of a batch, and no longer read or write past the end of a short one.
+  - A batch of one orthorhombic distance takes the shorter image when the quotient rounds across half a box.
+  - Two or three orthorhombic pairs take a 256-bit kernel that uses the near form inside two boxes and the image form past them.
 - **Frame reductions (`frameops.rs`, `shortframe.rs`):**
   - Below 16 rows, `frame_centroid` and `frame_covariance` use 256-bit compensated kernels, which keep a cancelled term and run faster than the plain loop.
   - `frame_kinetic` sums four or eight rows with no negative mass in the plain four-lane order, since such terms cannot cancel, closes 16 rows through a compensated tree, and compensates the squared speed in full past 16 rows; a negative mass still takes the compensated signed path.

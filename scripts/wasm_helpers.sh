@@ -3,6 +3,7 @@
 # scripts/wasm_surfaces.sh and scripts/check_wasm_abi.sh source this file.
 # Fortran uses LFortran when it registers wasm32. The other probes compile
 # the integration translation units once their headers are on the include path.
+set -euo pipefail
 
 # shellcheck source=SCRIPTDIR/wasm_common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
@@ -197,94 +198,94 @@ rgs_wasm_integrations() {
   ROOT="$(rgs_root)"
   cd "${ROOT}" || exit 1
   wasm_cargo_env
-LOG_DIR="${PYODIDE_LOG_DIR:-${ROOT}/dist/pyodide-logs}"
-mkdir -p "${LOG_DIR}"
-LOG="${LOG_DIR}/wasm_integrations.log"
-: >"${LOG}"
+  LOG_DIR="${PYODIDE_LOG_DIR:-${ROOT}/dist/pyodide-logs}"
+  mkdir -p "${LOG_DIR}"
+  LOG="${LOG_DIR}/wasm_integrations.log"
+  : >"${LOG}"
 
-note() {
-  printf '%s\n' "$*" | tee -a "${LOG}"
-}
+  note() {
+    printf '%s\n' "$*" | tee -a "${LOG}"
+  }
 
-note "integrations probe $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  note "integrations probe $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-note "autotune execution is scripts/run_autotune_wasm.sh."
-if python3 -m py_compile integrations/autotune/emit_profiles.py >>"${LOG}" 2>&1; then
-  note "autotune emit_profiles.py parses."
-else
-  note "BLOCKER autotune: emit_profiles.py did not parse."
-  exit 1
-fi
-
-note "enzyme execution is scripts/run_enzyme_wasm.sh."
-
-note "mlir execution is scripts/run_mlir_wasm.sh."
-
-note "BLOCKER jax_ffi cuda: integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu is CUDA device code."
-note "BLOCKER gpu_ozaki: the files under integrations/gpu_ozaki are CUDA, HIP, or host AMX/VNNI sources. A browser cannot load them."
-
-rgs_probe_integration_headers "${LOG_DIR}" \
-  "${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
-
-if [[ -f include/rgsafemath_highway.h ]] && command -v em++ >/dev/null 2>&1; then
-  hwy_args=()
-  hwy_root=""
-  if hwy_root="$(bash "${ROOT}/scripts/install_highway_headers.sh")"; then
-    mkdir -p "${LOG_DIR}/hwy-inc"
-    ln -sfn "${hwy_root}/hwy" "${LOG_DIR}/hwy-inc/hwy"
-    hwy_args=(-I"${LOG_DIR}/hwy-inc")
-    note "highway headers ${hwy_root}"
+  note "autotune execution is scripts/run_autotune_wasm.sh."
+  if python3 -m py_compile integrations/autotune/emit_profiles.py >>"${LOG}" 2>&1; then
+    note "autotune emit_profiles.py parses."
   else
-    note "BLOCKER highway: headers were not installed"
+    note "BLOCKER autotune: emit_profiles.py did not parse."
     exit 1
   fi
-  note "highway compile attempt"
-  if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway "${hwy_args[@]}" \
-      -c integrations/highway/rgsafemath_highway.cc -o "${LOG_DIR}/highway_wasm.o" \
-      >>"${LOG}" 2>&1; then
-    note "highway: the translation unit compiled to ${LOG_DIR}/highway_wasm.o."
-    targets="${LOG_DIR}/hwy_targets.cc"
-    if [[ ! -s "${targets}" && -n "${hwy_root}" && -f "${hwy_root}/hwy/targets.cc" ]]; then
-      cp "${hwy_root}/hwy/targets.cc" "${targets}"
+
+  note "enzyme execution is scripts/run_enzyme_wasm.sh."
+
+  note "mlir execution is scripts/run_mlir_wasm.sh."
+
+  note "BLOCKER jax_ffi cuda: integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu is CUDA device code."
+  note "BLOCKER gpu_ozaki: the files under integrations/gpu_ozaki are CUDA, HIP, or host AMX/VNNI sources. A browser cannot load them."
+
+  rgs_probe_integration_headers "${LOG_DIR}" \
+    "${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
+
+  if [[ -f include/rgsafemath_highway.h ]] && command -v em++ >/dev/null 2>&1; then
+    hwy_args=()
+    hwy_root=""
+    if hwy_root="$(bash "${ROOT}/scripts/install_highway_headers.sh")"; then
+      mkdir -p "${LOG_DIR}/hwy-inc"
+      ln -sfn "${hwy_root}/hwy" "${LOG_DIR}/hwy-inc/hwy"
+      hwy_args=(-I"${LOG_DIR}/hwy-inc")
+      note "highway headers ${hwy_root}"
+    else
+      note "BLOCKER highway: headers were not installed"
+      exit 1
     fi
-    if [[ ! -s "${targets}" ]]; then
-      curl -fsSL -o "${targets}" \
-        "https://raw.githubusercontent.com/google/highway/1.0.7/hwy/targets.cc" \
-        >>"${LOG}" 2>&1 || true
-    fi
-    lib="${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
-    if [[ -s "${targets}" && -f "${lib}" ]]; then
-      if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway "${hwy_args[@]}" \
-          -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
-          integrations/highway/rgsafemath_highway.cc \
-          integrations/highway/test_highway_rgsafemath.cc \
-          "${targets}" "${lib}" \
-          -o "${LOG_DIR}/highway_wasm.js" >>"${LOG}" 2>&1; then
-        if node "${LOG_DIR}/highway_wasm.js" | tee -a "${LOG}"; then
-          note "highway: test_highway_rgsafemath ran on wasm32-unknown-emscripten."
+    note "highway compile attempt"
+    if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway "${hwy_args[@]}" \
+        -c integrations/highway/rgsafemath_highway.cc -o "${LOG_DIR}/highway_wasm.o" \
+        >>"${LOG}" 2>&1; then
+      note "highway: the translation unit compiled to ${LOG_DIR}/highway_wasm.o."
+      targets="${LOG_DIR}/hwy_targets.cc"
+      if [[ ! -s "${targets}" && -n "${hwy_root}" && -f "${hwy_root}/hwy/targets.cc" ]]; then
+        cp "${hwy_root}/hwy/targets.cc" "${targets}"
+      fi
+      if [[ ! -s "${targets}" ]]; then
+        curl -fsSL -o "${targets}" \
+          "https://raw.githubusercontent.com/google/highway/1.0.7/hwy/targets.cc" \
+          >>"${LOG}" 2>&1 || true
+      fi
+      lib="${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
+      if [[ -s "${targets}" && -f "${lib}" ]]; then
+        if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway "${hwy_args[@]}" \
+            -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
+            integrations/highway/rgsafemath_highway.cc \
+            integrations/highway/test_highway_rgsafemath.cc \
+            "${targets}" "${lib}" \
+            -o "${LOG_DIR}/highway_wasm.js" >>"${LOG}" 2>&1; then
+          if node "${LOG_DIR}/highway_wasm.js" | tee -a "${LOG}"; then
+            note "highway: test_highway_rgsafemath ran on wasm32-unknown-emscripten."
+          else
+            note "highway test ran and reported mismatches. This is a failure, not a missing toolchain."
+            exit 1
+          fi
         else
-          note "highway test ran and reported mismatches. This is a failure, not a missing toolchain."
+          note "BLOCKER highway: the test did not link. libhwy on this host is not a wasm library. See this log."
           exit 1
         fi
       else
-        note "BLOCKER highway: the test did not link. libhwy on this host is not a wasm library. See this log."
+        note "BLOCKER highway: Highway 1.0.7 targets.cc or librgsafemath.a is missing, so the test was not run."
         exit 1
       fi
     else
-      note "BLOCKER highway: Highway 1.0.7 targets.cc or librgsafemath.a is missing, so the test was not run."
+      note "BLOCKER highway: em++ did not compile integrations/highway/rgsafemath_highway.cc. See this log."
       exit 1
     fi
   else
-    note "BLOCKER highway: em++ did not compile integrations/highway/rgsafemath_highway.cc. See this log."
+    note "BLOCKER highway: em++ or include/rgsafemath_highway.h is missing."
     exit 1
   fi
-else
-  note "BLOCKER highway: em++ or include/rgsafemath_highway.h is missing."
-  exit 1
-fi
 
-note "integrations probe finished"
-exit 0
+  note "integrations probe finished"
+  exit 0
 }
 
 # Build Cap'n Proto, call every CPU XLA FFI handler, and run the stable ABI shim.
@@ -295,197 +296,195 @@ rgs_wasm_capnp() {
   ROOT="$(rgs_root)"
   cd "${ROOT}" || exit 1
   wasm_cargo_env
-if [[ -f "${HOME}/emsdk/emsdk_env.sh" ]]; then
-  # shellcheck disable=SC1091
-  source "${HOME}/emsdk/emsdk_env.sh" >/dev/null
-fi
-
-LOG_DIR="${PYODIDE_LOG_DIR:-${ROOT}/dist/pyodide-logs}"
-WORK="${ROOT}/dist/wasm-gap"
-mkdir -p "${LOG_DIR}" "${WORK}"
-
-fail() {
-  echo "rgs_wasm_capnp: $*" >&2
-  exit 1
-}
-
-command -v em++ >/dev/null 2>&1 || fail "em++ is not on PATH"
-command -v emcc >/dev/null 2>&1 || fail "emcc is not on PATH"
-command -v node >/dev/null 2>&1 || fail "node is not on PATH"
-command -v cmake >/dev/null 2>&1 || fail "cmake is not on PATH"
-command -v g++ >/dev/null 2>&1 || fail "g++ is not on PATH"
-command -v gcc >/dev/null 2>&1 || fail "gcc is not on PATH"
-
-WASM_LIB="${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
-NATIVE_LIB="${ROOT}/target/release/librgsafemath.a"
-if [[ ! -f "${WASM_LIB}" ]]; then
-  fail "missing ${WASM_LIB}. Run scripts/check_wasm_abi.sh first."
-fi
-if [[ ! -f "${NATIVE_LIB}" ]]; then
-  cargo build --locked --release -p rgsafemath-capi | tee "${LOG_DIR}/native_capi_gap.log"
-fi
-[[ -f "${NATIVE_LIB}" ]] || fail "missing ${NATIVE_LIB}"
-
-GCC_LIBDIR="/usr/lib/gcc/x86_64-linux-gnu/13"
-if [[ -d "${GCC_LIBDIR}" ]]; then
-  export LIBRARY_PATH="${GCC_LIBDIR}${LIBRARY_PATH:+:${LIBRARY_PATH}}"
-fi
-
-find_inc() {
-  local marker="$1"
-  shift
-  local candidate
-  for candidate in "$@"; do
-    if [[ -n "${candidate}" && -f "${candidate}/${marker}" ]]; then
-      printf '%s\n' "${candidate}"
-      return 0
-    fi
-  done
-  return 1
-}
-
-XLA_INC="${RGSAFEMATH_XLA_INC:-}"
-if [[ -z "${XLA_INC}" ]]; then
-  XLA_INC="$(find_inc xla/ffi/api/ffi.h \
-    /tmp/g3-py/lib/python3.12/site-packages/jaxlib/include \
-    "${WORK}/jaxlib/include" || true)"
-fi
-TORCH_INC="${RGSAFEMATH_TORCH_INC:-}"
-if [[ -z "${TORCH_INC}" ]]; then
-  TORCH_INC="$(find_inc torch/csrc/stable/library.h \
-    /tmp/g3-py/lib/python3.12/site-packages/torch/include \
-    "${WORK}/torch/include" || true)"
-fi
-
-if [[ -z "${XLA_INC}" || -z "${TORCH_INC}" ]]; then
-  command -v uv >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || fail "python is not on PATH"
-  mkdir -p "${WORK}/wheels"
-  if command -v uv >/dev/null 2>&1 && uv pip download --help >/dev/null 2>&1; then
-    uv pip download --python-version 3.12 --only-binary=:all: --no-deps \
-      'jaxlib==0.12.2' 'torch==2.16.0' -d "${WORK}/wheels" \
-      >"${LOG_DIR}/wheel-download.log" 2>&1 || fail "could not download jaxlib 0.12.2 and torch 2.16.0"
-  else
-    python3 -m pip download --python-version 312 --only-binary=:all: --no-deps \
-      'jaxlib==0.12.2' 'torch==2.16.0' -d "${WORK}/wheels" \
-      >"${LOG_DIR}/wheel-download.log" 2>&1 || fail "could not download jaxlib 0.12.2 and torch 2.16.0"
+  if [[ -f "${HOME}/emsdk/emsdk_env.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${HOME}/emsdk/emsdk_env.sh" >/dev/null
   fi
-  python3 scripts/wasm_checks.py extract-headers "${WORK}"
+
+  LOG_DIR="${PYODIDE_LOG_DIR:-${ROOT}/dist/pyodide-logs}"
+  WORK="${ROOT}/dist/wasm-gap"
+  mkdir -p "${LOG_DIR}" "${WORK}"
+
+  fail() {
+    echo "rgs_wasm_capnp: $*" >&2
+    exit 1
+  }
+
+  command -v em++ >/dev/null 2>&1 || fail "em++ is not on PATH"
+  command -v emcc >/dev/null 2>&1 || fail "emcc is not on PATH"
+  command -v node >/dev/null 2>&1 || fail "node is not on PATH"
+  command -v cmake >/dev/null 2>&1 || fail "cmake is not on PATH"
+  command -v g++ >/dev/null 2>&1 || fail "g++ is not on PATH"
+  command -v gcc >/dev/null 2>&1 || fail "gcc is not on PATH"
+
+  WASM_LIB="${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
+  NATIVE_LIB="${ROOT}/target/release/librgsafemath.a"
+  if [[ ! -f "${WASM_LIB}" ]]; then
+    fail "missing ${WASM_LIB}. Run scripts/check_wasm_abi.sh first."
+  fi
+  if [[ ! -f "${NATIVE_LIB}" ]]; then
+    cargo build --locked --release -p rgsafemath-capi | tee "${LOG_DIR}/native_capi_gap.log"
+  fi
+  [[ -f "${NATIVE_LIB}" ]] || fail "missing ${NATIVE_LIB}"
+
+  GCC_LIBDIR="/usr/lib/gcc/x86_64-linux-gnu/13"
+  if [[ -d "${GCC_LIBDIR}" ]]; then
+    export LIBRARY_PATH="${GCC_LIBDIR}${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+  fi
+
+  find_inc() {
+    local marker="$1"
+    shift
+    local candidate
+    for candidate in "$@"; do
+      if [[ -n "${candidate}" && -f "${candidate}/${marker}" ]]; then
+        printf '%s\n' "${candidate}"
+        return 0
+      fi
+    done
+    return 1
+  }
+
+  XLA_INC="${RGSAFEMATH_XLA_INC:-}"
   if [[ -z "${XLA_INC}" ]]; then
-    XLA_INC="$(find "${WORK}/jaxlib" -type d -path '*/jaxlib/include' -print -quit)"
+    XLA_INC="$(find_inc xla/ffi/api/ffi.h \
+      "${WORK}/jaxlib/include" || true)"
   fi
+  TORCH_INC="${RGSAFEMATH_TORCH_INC:-}"
   if [[ -z "${TORCH_INC}" ]]; then
-    TORCH_INC="$(find "${WORK}/torch" -type d -path '*/torch/include' -print -quit)"
+    TORCH_INC="$(find_inc torch/csrc/stable/library.h \
+      "${WORK}/torch/include" || true)"
   fi
-fi
-[[ -f "${XLA_INC}/xla/ffi/api/ffi.h" ]] || fail "xla/ffi/api/ffi.h was not found"
-[[ -f "${TORCH_INC}/torch/csrc/stable/library.h" ]] || fail "torch/csrc/stable/library.h was not found"
 
-CAPNP_URL="https://github.com/capnproto/capnproto/archive/refs/tags/v1.1.0.tar.gz"
-CAPNP_SHA="c0a0d78a07e821f7bae26c7fcac20a9202eb3d639a673b2606b76092a1f35b6b"
-HOST_PREFIX="${CAPNP_HOST_PREFIX:-${WORK}/capnp-host-inst}"
-WASM_PREFIX="${CAPNP_WASM_PREFIX:-${WORK}/capnp-wasm-inst}"
-
-if [[ ! -x "${HOST_PREFIX}/bin/capnp" || ! -f "${WASM_PREFIX}/lib/libcapnp.a" || ! -f "${WASM_PREFIX}/lib/libkj.a" ]]; then
-  tarball="${WORK}/capnproto-1.1.0.tar.gz"
-  if [[ ! -f "${tarball}" ]]; then
-    if [[ -f /tmp/capnproto.tar.gz ]]; then
-      cp /tmp/capnproto.tar.gz "${tarball}"
+  if [[ -z "${XLA_INC}" || -z "${TORCH_INC}" ]]; then
+    command -v uv >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || fail "python is not on PATH"
+    mkdir -p "${WORK}/wheels"
+    if command -v uv >/dev/null 2>&1 && uv pip download --help >/dev/null 2>&1; then
+      uv pip download --python-version 3.12 --only-binary=:all: --no-deps \
+        'jaxlib==0.12.2' 'torch==2.16.0' -d "${WORK}/wheels" \
+        >"${LOG_DIR}/wheel-download.log" 2>&1 || fail "could not download jaxlib 0.12.2 and torch 2.16.0"
     else
-      curl -fsSL -o "${tarball}" "${CAPNP_URL}" || fail "could not download Cap'n Proto 1.1.0"
+      python3 -m pip download --python-version 312 --only-binary=:all: --no-deps \
+        'jaxlib==0.12.2' 'torch==2.16.0' -d "${WORK}/wheels" \
+        >"${LOG_DIR}/wheel-download.log" 2>&1 || fail "could not download jaxlib 0.12.2 and torch 2.16.0"
+    fi
+    python3 scripts/wasm_checks.py extract-headers "${WORK}"
+    if [[ -z "${XLA_INC}" ]]; then
+      XLA_INC="$(find "${WORK}/jaxlib" -type d -path '*/jaxlib/include' -print -quit)"
+    fi
+    if [[ -z "${TORCH_INC}" ]]; then
+      TORCH_INC="$(find "${WORK}/torch" -type d -path '*/torch/include' -print -quit)"
     fi
   fi
-  echo "${CAPNP_SHA}  ${tarball}" | sha256sum -c - || fail "Cap'n Proto 1.1.0 tarball hash mismatch"
-  src="${WORK}/capnproto-1.1.0"
-  if [[ ! -d "${src}/c++" ]]; then
-    tar -xzf "${tarball}" -C "${WORK}"
+  [[ -f "${XLA_INC}/xla/ffi/api/ffi.h" ]] || fail "xla/ffi/api/ffi.h was not found"
+  [[ -f "${TORCH_INC}/torch/csrc/stable/library.h" ]] || fail "torch/csrc/stable/library.h was not found"
+
+  CAPNP_URL="https://github.com/capnproto/capnproto/archive/refs/tags/v1.1.0.tar.gz"
+  CAPNP_SHA="c0a0d78a07e821f7bae26c7fcac20a9202eb3d639a673b2606b76092a1f35b6b"
+  HOST_PREFIX="${CAPNP_HOST_PREFIX:-${WORK}/capnp-host-inst}"
+  WASM_PREFIX="${CAPNP_WASM_PREFIX:-${WORK}/capnp-wasm-inst}"
+
+  if [[ ! -x "${HOST_PREFIX}/bin/capnp" || ! -f "${WASM_PREFIX}/lib/libcapnp.a" || ! -f "${WASM_PREFIX}/lib/libkj.a" ]]; then
+    tarball="${WORK}/capnproto-1.1.0.tar.gz"
+    if [[ ! -f "${tarball}" ]]; then
+      if [[ -f /tmp/capnproto.tar.gz ]]; then
+        cp /tmp/capnproto.tar.gz "${tarball}"
+      else
+        curl -fsSL -o "${tarball}" "${CAPNP_URL}" || fail "could not download Cap'n Proto 1.1.0"
+      fi
+    fi
+    echo "${CAPNP_SHA}  ${tarball}" | sha256sum -c - || fail "Cap'n Proto 1.1.0 tarball hash mismatch"
+    src="${WORK}/capnproto-1.1.0"
+    if [[ ! -d "${src}/c++" ]]; then
+      tar -xzf "${tarball}" -C "${WORK}"
+    fi
+    if [[ ! -x "${HOST_PREFIX}/bin/capnp" ]]; then
+      cmake -S "${src}/c++" -B "${WORK}/capnp-host" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="${HOST_PREFIX}" \
+        -DCMAKE_C_COMPILER=gcc \
+        -DCMAKE_CXX_COMPILER=g++ \
+        -DBUILD_TESTING=OFF \
+        -DWITH_OPENSSL=OFF \
+        >"${LOG_DIR}/capnp-host-configure.txt" 2>&1 || fail "host capnp configure failed"
+      cmake --build "${WORK}/capnp-host" -j"$(nproc)" >"${LOG_DIR}/capnp-host-build.txt" 2>&1 \
+        || fail "host capnp build failed"
+      cmake --install "${WORK}/capnp-host" >"${LOG_DIR}/capnp-host-install.txt" 2>&1 \
+        || fail "host capnp install failed"
+    fi
+    if [[ ! -f "${WASM_PREFIX}/lib/libcapnp.a" ]]; then
+      env -u CC -u CXX \
+        emcmake cmake -S "${src}/c++" -B "${WORK}/capnp-wasm" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="${WASM_PREFIX}" \
+        -DBUILD_TESTING=OFF \
+        -DWITH_OPENSSL=OFF \
+        -DEXTERNAL_CAPNP=ON \
+        -DCAPNP_LITE=ON \
+        -DCMAKE_CXX_FLAGS="-fwasm-exceptions" \
+        -DCMAKE_C_FLAGS="-fwasm-exceptions" \
+        >"${LOG_DIR}/capnp-wasm-configure.txt" 2>&1 || fail "wasm capnp configure failed"
+      PATH="${HOST_PREFIX}/bin:${PATH}" cmake --build "${WORK}/capnp-wasm" -j"$(nproc)" \
+        >"${LOG_DIR}/capnp-wasm-build.txt" 2>&1 || fail "wasm capnp build failed"
+      cmake --install "${WORK}/capnp-wasm" >"${LOG_DIR}/capnp-wasm-install.txt" 2>&1 \
+        || fail "wasm capnp install failed"
+    fi
   fi
-  if [[ ! -x "${HOST_PREFIX}/bin/capnp" ]]; then
-    cmake -S "${src}/c++" -B "${WORK}/capnp-host" \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_INSTALL_PREFIX="${HOST_PREFIX}" \
-      -DCMAKE_C_COMPILER=gcc \
-      -DCMAKE_CXX_COMPILER=g++ \
-      -DBUILD_TESTING=OFF \
-      -DWITH_OPENSSL=OFF \
-      >"${LOG_DIR}/capnp-host-configure.txt" 2>&1 || fail "host capnp configure failed"
-    cmake --build "${WORK}/capnp-host" -j"$(nproc)" >"${LOG_DIR}/capnp-host-build.txt" 2>&1 \
-      || fail "host capnp build failed"
-    cmake --install "${WORK}/capnp-host" >"${LOG_DIR}/capnp-host-install.txt" 2>&1 \
-      || fail "host capnp install failed"
-  fi
-  if [[ ! -f "${WASM_PREFIX}/lib/libcapnp.a" ]]; then
-    env -u CC -u CXX \
-      emcmake cmake -S "${src}/c++" -B "${WORK}/capnp-wasm" \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_INSTALL_PREFIX="${WASM_PREFIX}" \
-      -DBUILD_TESTING=OFF \
-      -DWITH_OPENSSL=OFF \
-      -DEXTERNAL_CAPNP=ON \
-      -DCAPNP_LITE=ON \
-      -DCMAKE_CXX_FLAGS="-fwasm-exceptions" \
-      -DCMAKE_C_FLAGS="-fwasm-exceptions" \
-      >"${LOG_DIR}/capnp-wasm-configure.txt" 2>&1 || fail "wasm capnp configure failed"
-    PATH="${HOST_PREFIX}/bin:${PATH}" cmake --build "${WORK}/capnp-wasm" -j"$(nproc)" \
-      >"${LOG_DIR}/capnp-wasm-build.txt" 2>&1 || fail "wasm capnp build failed"
-    cmake --install "${WORK}/capnp-wasm" >"${LOG_DIR}/capnp-wasm-install.txt" 2>&1 \
-      || fail "wasm capnp install failed"
-  fi
-fi
-[[ -x "${HOST_PREFIX}/bin/capnp" ]] || fail "capnp compiler was not installed"
-[[ -f "${WASM_PREFIX}/lib/libcapnp.a" && -f "${WASM_PREFIX}/lib/libkj.a" ]] || fail "wasm libcapnp or libkj is missing"
+  [[ -x "${HOST_PREFIX}/bin/capnp" ]] || fail "capnp compiler was not installed"
+  [[ -f "${WASM_PREFIX}/lib/libcapnp.a" && -f "${WASM_PREFIX}/lib/libkj.a" ]] || fail "wasm libcapnp or libkj is missing"
 
-gcc -O2 -std=c11 -Wall -Wextra -Werror -Iinclude -Iintegrations/wasm_gap \
-  integrations/wasm_gap/native_kernel_bits.c "${NATIVE_LIB}" -lm \
-  -o "${WORK}/native_kernel_bits" >"${LOG_DIR}/native-bits-build.txt" 2>&1 \
-  || fail "native bit oracle failed to compile"
-"${WORK}/native_kernel_bits" >"${LOG_DIR}/native-bits.txt"
+  gcc -O2 -std=c11 -Wall -Wextra -Werror -Iinclude -Iintegrations/wasm_gap \
+    integrations/wasm_gap/native_kernel_bits.c "${NATIVE_LIB}" -lm \
+    -o "${WORK}/native_kernel_bits" >"${LOG_DIR}/native-bits-build.txt" 2>&1 \
+    || fail "native bit oracle failed to compile"
+  "${WORK}/native_kernel_bits" >"${LOG_DIR}/native-bits.txt"
 
-COMMON=(-O2 -fwasm-exceptions -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608)
-em++ "${COMMON[@]}" -std=c++20 -Iinclude -Iintegrations/wasm_gap -I"${XLA_INC}" \
-  integrations/jax_ffi/rgsafemath_jax_ffi.cpp \
-  integrations/jax_ffi/wasm_ffi_driver.cpp \
-  "${WASM_LIB}" \
-  -o "${WORK}/jax_ffi.js" >"${LOG_DIR}/jax-link.txt" 2>&1 \
-  || fail "XLA FFI handler link failed"
-node "${WORK}/jax_ffi.js" >"${LOG_DIR}/jax-run.txt" || fail "XLA FFI handler run failed"
+  COMMON=(-O2 -fwasm-exceptions -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608)
+  em++ "${COMMON[@]}" -std=c++20 -Iinclude -Iintegrations/wasm_gap -I"${XLA_INC}" \
+    integrations/jax_ffi/rgsafemath_jax_ffi.cpp \
+    integrations/jax_ffi/wasm_ffi_driver.cpp \
+    "${WASM_LIB}" \
+    -o "${WORK}/jax_ffi.js" >"${LOG_DIR}/jax-link.txt" 2>&1 \
+    || fail "XLA FFI handler link failed"
+  node "${WORK}/jax_ffi.js" >"${LOG_DIR}/jax-run.txt" || fail "XLA FFI handler run failed"
 
-em++ "${COMMON[@]}" -std=c++17 -Iinclude -Iintegrations/wasm_gap -I"${TORCH_INC}" \
-  integrations/torch_stable/rgsafemath_stable.cpp \
-  integrations/torch_stable/wasm_stable_shim.cpp \
-  integrations/torch_stable/wasm_stable_driver.cpp \
-  "${WASM_LIB}" \
-  -o "${WORK}/torch_stable.js" >"${LOG_DIR}/torch-link.txt" 2>&1 \
-  || fail "Torch stable ABI shim link failed"
-node "${WORK}/torch_stable.js" >"${LOG_DIR}/torch-run.txt" || fail "Torch stable ABI shim run failed"
+  em++ "${COMMON[@]}" -std=c++17 -Iinclude -Iintegrations/wasm_gap -I"${TORCH_INC}" \
+    integrations/torch_stable/rgsafemath_stable.cpp \
+    integrations/torch_stable/wasm_stable_shim.cpp \
+    integrations/torch_stable/wasm_stable_driver.cpp \
+    "${WASM_LIB}" \
+    -o "${WORK}/torch_stable.js" >"${LOG_DIR}/torch-link.txt" 2>&1 \
+    || fail "Torch stable ABI shim link failed"
+  node "${WORK}/torch_stable.js" >"${LOG_DIR}/torch-run.txt" || fail "Torch stable ABI shim run failed"
 
-python3 scripts/wasm_checks.py ffi-bits \
-  "${LOG_DIR}/native-bits.txt" "${LOG_DIR}/jax-run.txt" "${LOG_DIR}/torch-run.txt"
+  python3 scripts/wasm_checks.py ffi-bits \
+    "${LOG_DIR}/native-bits.txt" "${LOG_DIR}/jax-run.txt" "${LOG_DIR}/torch-run.txt"
 
-GEN="${WORK}/capnp-gen"
-rm -rf "${GEN}"
-mkdir -p "${GEN}"
-PATH="${HOST_PREFIX}/bin:${PATH}" capnp compile -oc++:"${GEN}" schemas/rgsafemath.capnp \
-  >"${LOG_DIR}/capnp-generate.txt" 2>&1 || fail "capnp compile failed"
-SCHEMA="$(find "${GEN}" -name 'rgsafemath.capnp.c++' -print -quit)"
-[[ -n "${SCHEMA}" ]] || fail "generated schema source is missing"
-SCHEMA_DIR="$(dirname "${SCHEMA}")"
+  GEN="${WORK}/capnp-gen"
+  rm -rf "${GEN}"
+  mkdir -p "${GEN}"
+  PATH="${HOST_PREFIX}/bin:${PATH}" capnp compile -oc++:"${GEN}" schemas/rgsafemath.capnp \
+    >"${LOG_DIR}/capnp-generate.txt" 2>&1 || fail "capnp compile failed"
+  SCHEMA="$(find "${GEN}" -name 'rgsafemath.capnp.c++' -print -quit)"
+  [[ -n "${SCHEMA}" ]] || fail "generated schema source is missing"
+  SCHEMA_DIR="$(dirname "${SCHEMA}")"
 
-g++ -O2 -std=c++20 -Iinclude -I"${SCHEMA_DIR}" -I"${HOST_PREFIX}/include" \
-  integrations/capnp/test_capnp_rgsafemath.cpp "${SCHEMA}" \
-  "${NATIVE_LIB}" -L"${HOST_PREFIX}/lib" -lcapnp-rpc -lcapnp -lkj-async -lkj -pthread \
-  -o "${WORK}/capnp_native" >"${LOG_DIR}/capnp-native-build.txt" 2>&1 \
-  || fail "native capnp test failed to link"
-"${WORK}/capnp_native" >"${LOG_DIR}/capnp-native.txt"
+  g++ -O2 -std=c++20 -Iinclude -I"${SCHEMA_DIR}" -I"${HOST_PREFIX}/include" \
+    integrations/capnp/test_capnp_rgsafemath.cpp "${SCHEMA}" \
+    "${NATIVE_LIB}" -L"${HOST_PREFIX}/lib" -lcapnp-rpc -lcapnp -lkj-async -lkj -pthread \
+    -o "${WORK}/capnp_native" >"${LOG_DIR}/capnp-native-build.txt" 2>&1 \
+    || fail "native capnp test failed to link"
+  "${WORK}/capnp_native" >"${LOG_DIR}/capnp-native.txt"
 
-em++ "${COMMON[@]}" -std=c++20 -DCAPNP_LITE -Iinclude -I"${SCHEMA_DIR}" -I"${WASM_PREFIX}/include" \
-  integrations/capnp/test_capnp_rgsafemath.cpp "${SCHEMA}" \
-  "${WASM_LIB}" "${WASM_PREFIX}/lib/libcapnp.a" "${WASM_PREFIX}/lib/libkj.a" \
-  -o "${WORK}/capnp.js" >"${LOG_DIR}/capnp-link.txt" 2>&1 \
-  || fail "wasm capnp test failed to link"
-node "${WORK}/capnp.js" >"${LOG_DIR}/capnp-run.txt" || fail "wasm capnp test failed"
+  em++ "${COMMON[@]}" -std=c++20 -DCAPNP_LITE -Iinclude -I"${SCHEMA_DIR}" -I"${WASM_PREFIX}/include" \
+    integrations/capnp/test_capnp_rgsafemath.cpp "${SCHEMA}" \
+    "${WASM_LIB}" "${WASM_PREFIX}/lib/libcapnp.a" "${WASM_PREFIX}/lib/libkj.a" \
+    -o "${WORK}/capnp.js" >"${LOG_DIR}/capnp-link.txt" 2>&1 \
+    || fail "wasm capnp test failed to link"
+  node "${WORK}/capnp.js" >"${LOG_DIR}/capnp-run.txt" || fail "wasm capnp test failed"
 
-python3 scripts/wasm_checks.py capnp-match \
-  "${LOG_DIR}/capnp-native.txt" "${LOG_DIR}/capnp-run.txt"
+  python3 scripts/wasm_checks.py capnp-match \
+    "${LOG_DIR}/capnp-native.txt" "${LOG_DIR}/capnp-run.txt"
 
-echo "capnp, XLA FFI handlers, and the Torch stable ABI shim passed"
+  echo "capnp, XLA FFI handlers, and the Torch stable ABI shim passed"
 }

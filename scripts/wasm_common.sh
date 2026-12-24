@@ -1,5 +1,6 @@
 # Shared setup for the WebAssembly check scripts.
 # shellcheck shell=bash
+set -euo pipefail
 
 wasm_root() {
   local here

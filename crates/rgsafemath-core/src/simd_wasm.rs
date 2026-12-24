@@ -11,7 +11,7 @@
 
 use core::arch::wasm32::*;
 
-use crate::eft::{Sum2, dekker_product_exact, fma_f64, two_prod_fma, two_sum};
+use crate::eft::{Sum2, fma_f64, two_prod_fma, two_sum};
 
 #[inline(always)]
 unsafe fn load2(ptr: *const f64) -> v128 {
@@ -71,18 +71,62 @@ fn dekker_vec(a: v128, b: v128, p: v128) -> v128 {
     f64x2_add(err, f64x2_mul(al, bl))
 }
 
+/// Exponent field in `[623, 1423]`, the Dekker band of unbiased `[-400, 400]`.
+///
+/// Both `f64` lanes are tested here. A value outside that band, including
+/// zero, a subnormal, an infinity, and a NaN, has an exponent field outside
+/// it, which is the same predicate as [`dekker_product_exact`].
+#[inline(always)]
+fn dekker_band_mask(value: v128) -> v128 {
+    let hi = i32x4_shuffle::<1, 3, 1, 3>(value, value);
+    let exp = i32x4_shr(v128_and(hi, i32x4_splat(0x7fff_ffff)), 20);
+    let ge = i32x4_ge(exp, i32x4_splat(623));
+    let le = i32x4_le(exp, i32x4_splat(1423));
+    v128_and(ge, le)
+}
+
+#[inline(always)]
+fn lanes_in_dekker_band(value: v128) -> bool {
+    i8x16_all_true(dekker_band_mask(value))
+}
+
+/// Every pair of `pairs` vectors at `ptr` is inside the Dekker band.
+#[inline(always)]
+unsafe fn block_in_dekker_band(ptr: *const f64, pairs: usize) -> bool {
+    let mut mask = i32x4_splat(-1);
+    for k in 0..pairs {
+        let value = unsafe { load2(ptr.add(2 * k)) };
+        mask = v128_and(mask, dekker_band_mask(value));
+    }
+    i8x16_all_true(mask)
+}
+
+#[inline(always)]
+fn value_in_dekker_band(value: f64) -> bool {
+    let exp = ((value.to_bits() >> 52) & 0x7ff) as u32;
+    exp.wrapping_sub(623) <= 800
+}
+
 /// `(fl(a*b), fma(a, b, -fl(a*b)))` for both lanes.
+///
+/// The band test stays in the SIMD lanes. A pair outside the band still takes
+/// the scalar residual, so the bits match [`two_prod_fma`].
 #[inline(always)]
 fn product_split(a: v128, b: v128) -> (v128, v128) {
     let h = f64x2_mul(a, b);
+    if lanes_in_dekker_band(a) && lanes_in_dekker_band(b) {
+        return (h, dekker_vec(a, b, h));
+    }
     let (a0, a1) = (lane0(a), lane1(a));
     let (b0, b1) = (lane0(b), lane1(b));
-    let residual = if dekker_product_exact(a0, b0) && dekker_product_exact(a1, b1) {
-        dekker_vec(a, b, h)
-    } else {
-        pack2(fma_f64(a0, b0, -lane0(h)), fma_f64(a1, b1, -lane1(h)))
-    };
+    let residual = pack2(fma_f64(a0, b0, -lane0(h)), fma_f64(a1, b1, -lane1(h)));
     (h, residual)
+}
+
+#[inline(always)]
+fn product_split_dekker(a: v128, b: v128) -> (v128, v128) {
+    let h = f64x2_mul(a, b);
+    (h, dekker_vec(a, b, h))
 }
 
 #[inline(always)]
@@ -107,13 +151,33 @@ fn merge_vec(sum: &mut v128, comp: &mut v128, other_sum: v128, other_comp: v128)
 }
 
 #[inline(always)]
-fn dot_step(sum: &mut v128, comp: &mut v128, a: v128, b: v128) {
-    let (h, residual) = product_split(a, b);
+fn accumulate(sum: &mut v128, comp: &mut v128, h: v128, residual: v128) {
     let total = f64x2_add(*sum, h);
     let z = f64x2_sub(total, *sum);
     let err = f64x2_add(f64x2_sub(*sum, f64x2_sub(total, z)), f64x2_sub(h, z));
     *comp = f64x2_add(*comp, f64x2_add(err, residual));
     *sum = total;
+}
+
+#[inline(always)]
+fn dot_step(sum: &mut v128, comp: &mut v128, a: v128, b: v128) {
+    let (h, residual) = product_split(a, b);
+    accumulate(sum, comp, h, residual);
+}
+
+#[inline(always)]
+fn dot_step_dekker(sum: &mut v128, comp: &mut v128, a: v128, b: v128) {
+    let (h, residual) = product_split_dekker(a, b);
+    accumulate(sum, comp, h, residual);
+}
+
+#[inline(always)]
+fn dot_step_choose(fast: bool, sum: &mut v128, comp: &mut v128, a: v128, b: v128) {
+    if fast {
+        dot_step_dekker(sum, comp, a, b);
+    } else {
+        dot_step(sum, comp, a, b);
+    }
 }
 
 #[inline(always)]
@@ -195,21 +259,25 @@ pub(crate) unsafe fn dot2_simd128(x: &[f64], y: &[f64]) -> f64 {
         let mut sum_hi = [zero(); 4];
         let mut comp_hi = [zero(); 4];
         while i + 16 <= n {
+            let fast =
+                unsafe { block_in_dekker_band(px.add(i), 8) && block_in_dekker_band(py.add(i), 8) };
             for k in 0..4 {
                 let a_lo = unsafe { load2(px.add(i + 2 * k)) };
                 let b_lo = unsafe { load2(py.add(i + 2 * k)) };
                 let a_hi = unsafe { load2(px.add(i + 8 + 2 * k)) };
                 let b_hi = unsafe { load2(py.add(i + 8 + 2 * k)) };
-                dot_step(&mut sum[k], &mut comp[k], a_lo, b_lo);
-                dot_step(&mut sum_hi[k], &mut comp_hi[k], a_hi, b_hi);
+                dot_step_choose(fast, &mut sum[k], &mut comp[k], a_lo, b_lo);
+                dot_step_choose(fast, &mut sum_hi[k], &mut comp_hi[k], a_hi, b_hi);
             }
             i += 16;
         }
         if i + 8 <= n {
+            let fast =
+                unsafe { block_in_dekker_band(px.add(i), 4) && block_in_dekker_band(py.add(i), 4) };
             for k in 0..4 {
                 let a_lo = unsafe { load2(px.add(i + 2 * k)) };
                 let b_lo = unsafe { load2(py.add(i + 2 * k)) };
-                dot_step(&mut sum[k], &mut comp[k], a_lo, b_lo);
+                dot_step_choose(fast, &mut sum[k], &mut comp[k], a_lo, b_lo);
             }
             i += 8;
         }
@@ -217,10 +285,11 @@ pub(crate) unsafe fn dot2_simd128(x: &[f64], y: &[f64]) -> f64 {
             merge_vec(&mut sum[k], &mut comp[k], sum_hi[k], comp_hi[k]);
         }
     } else {
+        let fast = unsafe { block_in_dekker_band(px, 4) && block_in_dekker_band(py, 4) };
         for k in 0..4 {
             let a_lo = unsafe { load2(px.add(2 * k)) };
             let b_lo = unsafe { load2(py.add(2 * k)) };
-            dot_step(&mut sum[k], &mut comp[k], a_lo, b_lo);
+            dot_step_choose(fast, &mut sum[k], &mut comp[k], a_lo, b_lo);
         }
         i = 8;
     }
@@ -239,11 +308,40 @@ pub(crate) unsafe fn dot2_simd128(x: &[f64], y: &[f64]) -> f64 {
 }
 
 /// Elementwise compensated `s += a * x`, any length.
+///
+/// A block of eight entries is tested once. The GEMV kernel below keeps the
+/// same accumulators in registers for the whole inner product.
 #[inline]
 pub(crate) unsafe fn axpy_sum2_simd128(s: &mut [f64], c: &mut [f64], col: &[f64], x_val: f64) {
     let n = s.len();
     let xv = f64x2_splat(x_val);
+    let x_band = value_in_dekker_band(x_val);
     let mut i = 0usize;
+    while i + 8 <= n {
+        let fast = x_band && unsafe { block_in_dekker_band(col.as_ptr().add(i), 4) };
+        for k in 0..4 {
+            let at = i + 2 * k;
+            let a = unsafe { load2(col.as_ptr().add(at)) };
+            let (h, residual) = if fast {
+                product_split_dekker(a, xv)
+            } else {
+                product_split(a, xv)
+            };
+            let sv = unsafe { load2(s.as_ptr().add(at)) };
+            let cv = unsafe { load2(c.as_ptr().add(at)) };
+            let total = f64x2_add(sv, h);
+            let z = f64x2_sub(total, sv);
+            let err = f64x2_add(f64x2_sub(sv, f64x2_sub(total, z)), f64x2_sub(h, z));
+            unsafe {
+                store2(s.as_mut_ptr().add(at), total);
+                store2(
+                    c.as_mut_ptr().add(at),
+                    f64x2_add(cv, f64x2_add(err, residual)),
+                );
+            }
+        }
+        i += 8;
+    }
     while i + 2 <= n {
         let a = unsafe { load2(col.as_ptr().add(i)) };
         let (h, residual) = product_split(a, xv);
@@ -270,6 +368,63 @@ pub(crate) unsafe fn axpy_sum2_simd128(s: &mut [f64], c: &mut [f64], col: &[f64]
     }
 }
 
+/// Column-major `y = A x` with one `v128` sum and one compensation held across `k`.
+///
+/// Each output is the same sequential AXPY as [`axpy_sum2_simd128`]. The pair
+/// is not reloaded on every column.
+#[inline]
+pub(crate) unsafe fn gemv_dot2_simd128(a_cm: &[f64], m: usize, x: &[f64], out: &mut [f64]) {
+    let k = x.len();
+    let a = a_cm.as_ptr();
+    let xp = x.as_ptr();
+    let yp = out.as_mut_ptr();
+    let mut row = 0usize;
+    while row + 2 <= m {
+        let mut sum = zero();
+        let mut comp = zero();
+        let mut t = 0usize;
+        while t < k {
+            let block = (k - t).min(8);
+            let mut x_ok = true;
+            let mut a_ok = true;
+            for u in 0..block {
+                let xt = unsafe { *xp.add(t + u) };
+                x_ok &= value_in_dekker_band(xt);
+                let col = unsafe { load2(a.add((t + u) * m + row)) };
+                a_ok &= lanes_in_dekker_band(col);
+            }
+            let fast = x_ok && a_ok;
+            for u in 0..block {
+                let xt = unsafe { *xp.add(t + u) };
+                let col = unsafe { load2(a.add((t + u) * m + row)) };
+                let xv = f64x2_splat(xt);
+                let (h, residual) = if fast {
+                    product_split_dekker(col, xv)
+                } else {
+                    product_split(col, xv)
+                };
+                accumulate(&mut sum, &mut comp, h, residual);
+            }
+            t += block;
+        }
+        unsafe { store2(yp.add(row), f64x2_add(sum, comp)) };
+        row += 2;
+    }
+    if row < m {
+        let mut s = 0.0;
+        let mut c = 0.0;
+        for t in 0..k {
+            let ai = unsafe { *a.add(t * m + row) };
+            let xt = unsafe { *xp.add(t) };
+            let (h, residual) = two_prod_fma(ai, xt);
+            let (total, err) = two_sum(s, h);
+            s = total;
+            c += err + residual;
+        }
+        unsafe { *yp.add(row) = s + c };
+    }
+}
+
 /// `n >= 8`. Squares use the same tree as [`sum2_simd128`].
 #[inline]
 pub(crate) unsafe fn blue_norm2_pass_simd128(x: &[f64]) -> (f64, Sum2) {
@@ -285,21 +440,23 @@ pub(crate) unsafe fn blue_norm2_pass_simd128(x: &[f64]) -> (f64, Sum2) {
         let mut comp_hi = [zero(); 4];
         let mut max_hi = [zero(); 4];
         while i + 16 <= n {
+            let fast = unsafe { block_in_dekker_band(ptr.add(i), 8) };
             for k in 0..4 {
                 let lo = unsafe { load2(ptr.add(i + 2 * k)) };
                 let hi = unsafe { load2(ptr.add(i + 8 + 2 * k)) };
                 maxv[k] = vmax_abs(maxv[k], lo);
                 max_hi[k] = vmax_abs(max_hi[k], hi);
-                dot_step(&mut sum[k], &mut comp[k], lo, lo);
-                dot_step(&mut sum_hi[k], &mut comp_hi[k], hi, hi);
+                dot_step_choose(fast, &mut sum[k], &mut comp[k], lo, lo);
+                dot_step_choose(fast, &mut sum_hi[k], &mut comp_hi[k], hi, hi);
             }
             i += 16;
         }
         if i + 8 <= n {
+            let fast = unsafe { block_in_dekker_band(ptr.add(i), 4) };
             for k in 0..4 {
                 let lo = unsafe { load2(ptr.add(i + 2 * k)) };
                 maxv[k] = vmax_abs(maxv[k], lo);
-                dot_step(&mut sum[k], &mut comp[k], lo, lo);
+                dot_step_choose(fast, &mut sum[k], &mut comp[k], lo, lo);
             }
             i += 8;
         }
@@ -308,10 +465,11 @@ pub(crate) unsafe fn blue_norm2_pass_simd128(x: &[f64]) -> (f64, Sum2) {
             merge_vec(&mut sum[k], &mut comp[k], sum_hi[k], comp_hi[k]);
         }
     } else {
+        let fast = unsafe { block_in_dekker_band(ptr, 4) };
         for k in 0..4 {
             let lo = unsafe { load2(ptr.add(2 * k)) };
             maxv[k] = vmax_abs(maxv[k], lo);
-            dot_step(&mut sum[k], &mut comp[k], lo, lo);
+            dot_step_choose(fast, &mut sum[k], &mut comp[k], lo, lo);
         }
         i = 8;
     }
@@ -491,6 +649,95 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn scalar_gemv(a_cm: &[f64], m: usize, x: &[f64]) -> Vec<f64> {
+        let mut sum = vec![0.0; m];
+        let mut comp = vec![0.0; m];
+        for (t, &xt) in x.iter().enumerate() {
+            for row in 0..m {
+                let (h, residual) = two_prod_fma(a_cm[t * m + row], xt);
+                let (total, err) = two_sum(sum[row], h);
+                sum[row] = total;
+                comp[row] += err + residual;
+            }
+        }
+        for row in 0..m {
+            sum[row] += comp[row];
+        }
+        sum
+    }
+
+    #[test]
+    fn simd_kernels_match_scalar_bits() {
+        for n in [8usize, 9, 15, 16, 17, 24, 31, 32] {
+            let mut cancel = Vec::new();
+            while cancel.len() < n {
+                cancel.extend_from_slice(&[1.0e16, 1.0, -1.0e16]);
+            }
+            cancel.truncate(n);
+            let normal: Vec<f64> = (0..n).map(|i| (i as f64) * 0.5 - 3.0).collect();
+            let wide: Vec<f64> = (0..n)
+                .map(|i| if i % 2 == 0 { 1.0e308 } else { 1.0e-308 })
+                .collect();
+            for values in [cancel, normal, wide] {
+                let simd = unsafe { sum2_simd128(&values) };
+                let scalar = crate::eft::sum2_canonical_scalar(&values);
+                assert!(same(simd, scalar), "sum2 n={}", values.len());
+                let simd = unsafe { dot2_simd128(&values, &values) };
+                let scalar = crate::eft::dot2_canonical_scalar(&values, &values);
+                assert!(same(simd, scalar), "dot2 n={}", values.len());
+                let (simd_max, simd_sum) = unsafe { blue_norm2_pass_simd128(&values) };
+                let (scalar_max, scalar_sum) = crate::siam::blue_norm2_pass_scalar(&values);
+                assert!(same(simd_max, scalar_max), "blue max n={}", values.len());
+                assert!(
+                    same(simd_sum.value(), scalar_sum.value()),
+                    "blue sum n={}",
+                    values.len()
+                );
+            }
+        }
+
+        for &(m, k) in &[
+            (1usize, 1usize),
+            (2, 1),
+            (3, 5),
+            (7, 9),
+            (8, 8),
+            (15, 3),
+            (16, 17),
+            (17, 4),
+            (24, 9),
+            (33, 2),
+        ] {
+            let mut a_cm = vec![0.0; m * k];
+            let mut x = vec![0.0; k];
+            for t in 0..k {
+                x[t] = if t == 3 {
+                    1.0e308
+                } else {
+                    1.0e16 / (1.0 + t as f64)
+                };
+                for row in 0..m {
+                    a_cm[t * m + row] = if row == t % m {
+                        -1.0e16
+                    } else {
+                        ((row * 3 + t) as f64).sin()
+                    };
+                }
+            }
+            let mut got = vec![0.0; m];
+            unsafe { gemv_dot2_simd128(&a_cm, m, &x, &mut got) };
+            let want = scalar_gemv(&a_cm, m, &x);
+            for row in 0..m {
+                assert!(
+                    same(got[row], want[row]),
+                    "gemv m={m} k={k} row={row}: {:016x} vs {:016x}",
+                    got[row].to_bits(),
+                    want[row].to_bits()
+                );
             }
         }
     }

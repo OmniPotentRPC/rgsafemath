@@ -73,12 +73,9 @@ pub(crate) fn dekker_product_error(a: f64, b: f64, p: f64) -> f64 {
 
 /// Whether [`dekker_product_error`] equals `fma(a, b, -(a * b))`.
 ///
-/// The simd128 product split calls this. Native builds keep it for the unit
-/// test that checks the split against the scalar residual.
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_feature = "simd128")),
-    allow(dead_code)
-)]
+/// The simd128 product split tests the same exponent field in the lanes.
+/// This function remains the scalar statement of that predicate.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 pub(crate) fn dekker_product_exact(a: f64, b: f64) -> bool {
     if !a.is_finite() || !b.is_finite() || a == 0.0 || b == 0.0 {
@@ -1032,7 +1029,7 @@ fn dot2_wide(x: &[f64], y: &[f64]) -> f64 {
 }
 
 #[inline]
-fn sum2_canonical_scalar(values: &[f64]) -> f64 {
+pub(crate) fn sum2_canonical_scalar(values: &[f64]) -> f64 {
     let n = values.len();
     if n < 8 {
         return sum2_seq(values);
@@ -1079,7 +1076,7 @@ fn sum2_canonical_scalar(values: &[f64]) -> f64 {
 }
 
 #[inline]
-fn dot2_canonical_scalar(x: &[f64], y: &[f64]) -> f64 {
+pub(crate) fn dot2_canonical_scalar(x: &[f64], y: &[f64]) -> f64 {
     let n = x.len();
     if n < 8 {
         return dot2_seq(x, y);
@@ -2088,6 +2085,12 @@ pub fn gemv_dot2_colmajor(a_cm: &[f64], m: usize, k: usize, x: &[f64], out: &mut
         out.fill(0.0);
         return;
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if m >= 2 && crate::wasm_select::on(crate::wasm_select::GEMV) {
+        // Safety: this module is compiled with simd128, and the shapes match.
+        unsafe { crate::simd_wasm::gemv_dot2_simd128(a_cm, m, x, out) };
+        return;
+    }
     if m == 1 {
         out[0] = dot2_seq(a_cm, x);
         return;
@@ -2644,6 +2647,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lane_sum2_hex_for_the_webgpu_tree() {
+        let varied: Vec<f64> = (0..24).map(|i| (i as f64 + 1.0) * 0.1).collect();
+        let short: Vec<f64> = (0..9).map(|i| 1.0e16 + (i as f64)).collect();
+        assert_eq!(sum2(&varied).to_bits(), 0x403e_0000_0000_0001);
+        assert_eq!(sum2(&short).to_bits(), 0x4373_fbe8_5edc_9002);
     }
 
     #[test]

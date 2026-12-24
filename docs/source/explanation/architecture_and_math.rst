@@ -100,6 +100,15 @@ The Student t distribution runs the same code.
 Its quantile starts from Algorithm 396 :cite:`hillAlgorithm396Students1970`.
 Newton steps for the logarithm of t follow.
 
+``beta_quantile_certified`` inverts ``beta_inc_certified`` and returns x and 1 - x.
+It is Newton's method for the logarithm of the odds.
+The density gives two more terms of each step.
+The logarithm of either tail is a concave function of the logarithm of the odds,
+so the iteration converges from every start value.
+The first value is the expansion of Carter :cite:`carterApproximationPercentagePoints1947`.
+The algorithm AS 109 starts from it too :cite:`cranRemarkAlgorithms1977`.
+For small parameters and far tails the power series gives the first value.
+
 ``gamma_inc_certified`` returns both tails of the incomplete gamma function.
 This function is the limit of ``beta_inc`` for a growing second parameter.
 The same series serve it, and the same quadrature over the logarithm of x.

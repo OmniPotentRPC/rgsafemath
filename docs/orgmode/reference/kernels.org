@@ -125,7 +125,7 @@ They fail above the stated maximum.
 =tests/certified_hard_cases.rs= repeats the inputs in =cargo test=.
 
 =sweep_statistics.c= searches the functions with two and three arguments.
-It draws 10^7 to 10^8 samples from each of 55 boxes.
+It draws 10^7 to 10^8 samples from each of 71 boxes.
 
 =statistics_oracles.py= computes further values of the functions in =statistics=
 with 256-bit =mpmath=.
@@ -166,6 +166,7 @@ duplication formula of the gamma function.
 | =normal_quantile_certified=, =normal_isf_certified= | every probability | 0.5076 | 0.508 |
 | =ln_beta_certified= | a and b every positive number | 0.5000 | 0.501 |
 | =beta_inc_certified= | a and b 2^-20 to 2^27 | 0.5010 | 0.501 |
+| =beta_quantile_certified= | a and b 2^-10 to 2^27 | 0.5004 | 0.501 |
 | =gamma_inc_certified= | a 2^-20 to 2^27 | 0.5011 | 0.502 |
 | =student_t_sf_certified=, =student_t_cdf_certified= | nu 2^-20 to 2^28 | 0.5002 | 0.501 |
 | =student_t_quantile_certified= | nu 2^-20 to 2^28 | 0.5019 | 0.502 |
@@ -218,6 +219,10 @@ call.
 | =ln_beta_certified= | a and b 8 to 1e6 | 125 | 44.5 | =--= | 68.6 |
 | =beta_inc_certified= | a and b 0.5 to 8 | 952 | =--= | =--= | 252 |
 | =beta_inc_certified= | a and b 8 to 1000 | 5062 | =--= | =--= | 277 |
+| =beta_quantile_certified= | a and b 0.5 to 8 | 2084 | =--= | =--= | 964 |
+| =beta_quantile_certified= | a and b 8 to 1000 | 9236 | =--= | =--= | 1642 |
+| =gamma_inc_certified= | a 0.5 to 8 | 1512 | =--= | =--= | 115 |
+| =gamma_inc_certified= | a 8 to 1000 | 2725 | =--= | =--= | 173 |
 | =student_t_sf_certified= | t 0 to 8, nu 1 to 30 | 1544 | =--= | =--= | 278 |
 | =student_t_sf_certified= | t 0 to 8, nu 30 to 1e4 | 4439 | =--= | =--= | 384 |
 | =student_t_quantile_certified= | p 0.001 to 0.999, nu 1 to 30 | 1065 | =--= | =--= | 1057 |
@@ -228,13 +233,17 @@ Their columns take =erfc(x / sqrt(2)) / 2=, and =exp(-x^2 / 2)= times a
 constant.
 For =ln_beta= the column of =libm= takes three values of =lgamma=.
 The arguments x of =beta_inc= lie between 0.01 and 0.99.
+Those of =gamma_inc= lie between a / 2 and 2 a, and the probabilities of
+=beta_quantile= between 0.001 and 0.999.
+=statrs= takes =exp=, =log= and =pow= from glibc, of version 2.44 in the rows of
+=beta_quantile= and =gamma_inc=.
 
 Most of the other implementations take less time, and round more often.
 This table has the largest error in ULP at the reference values in
 =tests/data/statistics.tsv=.
-The rows of the beta function and of the Student t distribution take the values
-with parameters from 0.1 to 1e6 and a result of at least 1e-300, or 1e-6 for the
-logarithm:
+The rows of the beta function, of the incomplete gamma function and of the
+Student t distribution take the values with parameters from 0.1 to 1e6 and a
+result of at least 1e-300, or 1e-6 for the logarithm:
 
 | Function | =rgsafemath= | =libm= 0.2.16 | glibc 2.43 | =statrs= 0.19.1 |
 |----------+--------------+---------------+------------+-----------------|
@@ -244,6 +253,8 @@ logarithm:
 | =normal_isf_certified= | 0.50 | =--= | =--= | 2.37 |
 | =ln_beta_certified= | 0.50 | 7.4e4 | =--= | 1.9e5 |
 | =beta_inc_certified=, lower tail | 0.50 | =--= | =--= | 1.3e6 |
+| =beta_quantile_certified=, x | 0.50 | =--= | =--= | =--= |
+| =gamma_inc_certified=, lower tail | 0.50 | =--= | =--= | 7.0e15 |
 | =student_t_sf_certified= | 0.50 | =--= | =--= | 8.1e15 |
 | =student_t_quantile_certified= | 0.50 | =--= | =--= | =--= |
 
@@ -253,7 +264,9 @@ The density, and the tail in =libm= and glibc, lose digits to the rounding of
 The three logarithms of =ln_beta= cancel for large parameters.
 In =statrs= the largest error of the Student t distribution is at t = 1e160,
 where the square of t overflows.
-Its quantile has no figure, because it stops with a panic at some of these
+That of the incomplete gamma function is at x = 5e-324, where it returns 0.
+An infinite x, which it refuses, is left out for =statrs=.
+Both quantiles have no figure, because they stop with a panic at some of these
 values.
 
 * Polyglot API parity
@@ -312,6 +325,7 @@ A cell of =--= marks kernels not wrapped in Fortran.
   =normal_pdf_certified=.
   Its inverses: =normal_quantile_certified= and =normal_isf_certified=.
   Beta function: =ln_beta_certified= and =beta_inc_certified=.
+  Its inverse: =beta_quantile_certified=.
   Gamma function: =gamma_inc_certified=.
   Student t distribution: =student_t_sf_certified=, =student_t_cdf_certified=,
   =student_t_quantile_certified=.

@@ -61,6 +61,8 @@ int main(void) {
 
     CHECK(fabs(rgsafemath_ln_certified(exp(1.0)) - 1.0) < 1e-15);
     CHECK(fabs(rgsafemath_ln1p_certified(1e-12) - 1e-12) < 1e-23);
+    CHECK(rgsafemath_log2_certified(0x1p-1074) == -1074.0);
+    CHECK(rgsafemath_log10_certified(1e22) == 22.0);
     CHECK(fabs(rgsafemath_exp_certified(1.0) - exp(1.0)) < 1e-15);
     CHECK(fabs(rgsafemath_expm1_certified(1e-12) - 1e-12) < 1e-23);
     CHECK(fabs(rgsafemath_atan_certified(1.0) - atan(1.0)) < 1e-15);

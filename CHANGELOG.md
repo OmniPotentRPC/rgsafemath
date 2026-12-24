@@ -6,8 +6,14 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ### Added
 - Every error type implements `core::error::Error`, with and without the feature `std`, so `?` works in a function that returns a boxed error. `SimpsonError` and `CenteredCrtError` say in words what was refused.
+- **Logarithms to the bases 2 and 10 (`elem`):**
+  - `log2_certified` and `log10_certified` cover every binary64 number, with a largest error of `0.501 ULP`. A power of the base has its exact logarithm.
 - **Compensated sum of an iterator (`eft`):**
   - `Sum2` implements `FromIterator<f64>` and `Extend<f64>`. `values.collect::<Sum2>().value()` has the bits of `sum2_seq`.
+- **C, C++, Fortran, and Python:**
+  - All four have both logarithms, C with the prefix `rgsafemath_` and C++ in the namespace `rgsafemath`.
+- **Searches (`scripts/certify`):**
+  - `sweep_hard_cases.c` covers both logarithms with 16 intervals.
 
 ## [0.12.0] - 2026-12-24
 

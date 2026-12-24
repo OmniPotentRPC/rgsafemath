@@ -73,6 +73,10 @@ def test_gram_kernels():
 def test_elementary_and_csr():
     assert abs(sm.ln_certified(math.e) - 1.0) < 1e-15
     assert abs(sm.ln1p_certified(1e-12) - 1e-12) < 1e-23
+    assert sm.log2_certified(2.0**-1074) == -1074.0
+    assert abs(sm.log2_certified(10.0) - math.log2(10.0)) < 1e-15
+    assert sm.log10_certified(1e22) == 22.0
+    assert abs(sm.log10_certified(2.0) - math.log10(2.0)) < 1e-16
     assert abs(sm.exp_certified(1.0) - math.e) < 1e-15
     assert abs(sm.expm1_certified(1e-12) - 1e-12) < 1e-23
     assert abs(sm.atan_certified(1.0) - math.pi / 4.0) < 1e-15

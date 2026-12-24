@@ -230,6 +230,8 @@ EXACT = {
     "ln_certified": mp.log,
     "ln_reduced": mp.log,
     "ln1p_certified": mp.log1p,
+    "log2_certified": lambda x: mp.log(x, 2),
+    "log10_certified": mp.log10,
     "log1mexp": log1mexp,
     "log_sinh_positive": lambda x: mp.log(mp.sinh(x)),
     "log_add_exp_certified": lambda x: log_add_exp(x, mp.mpf(LOG_ADD_EXP_B)),

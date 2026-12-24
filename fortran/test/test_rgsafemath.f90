@@ -111,6 +111,12 @@ program test_rgsafemath
     error stop "ln1p_certified failed"
   end if
 
+  p1 = log2_certified(0.125_wp)
+  p2 = log10_certified(1.0e22_wp)
+  if (.not. (abs(p1 + 3.0_wp) <= 0.0_wp .and. abs(p2 - 22.0_wp) <= 0.0_wp)) then
+    error stop "log2_certified or log10_certified failed"
+  end if
+
   call sincospi_certified(0.25_wp, sp, cp)
   if (abs(sp - sqrt(0.5_wp)) > 1.0e-15_wp .or. abs(cp - sqrt(0.5_wp)) > 1.0e-15_wp) then
     error stop "sincospi_certified failed"

@@ -181,6 +181,18 @@ const SCALAR_KERNELS: &[Row] = &[
         &[(-0.999_999, -1e-20), (1e-300, f64::MAX), (-0.5, 1.0)],
     ),
     (
+        "log2_certified",
+        rg::log2_certified,
+        None,
+        &[(5e-324, 1.0), (1.0, f64::MAX), (0.5, 2.0)],
+    ),
+    (
+        "log10_certified",
+        rg::log10_certified,
+        None,
+        &[(5e-324, 1.0), (1.0, f64::MAX), (0.5, 2.0)],
+    ),
+    (
         "log1mexp",
         rg::log1mexp,
         None,
@@ -372,6 +384,8 @@ const SCALAR_BITS: &[(&str, u64)] = &[
     ("ln_certified", 0xa11a_d9d2_770f_6cfd),
     ("ln_reduced", 0x04cf_015b_be2f_f17d),
     ("ln1p_certified", 0xbd32_cb65_9d1a_902b),
+    ("log2_certified", 0xcc04_20fb_25db_ac57),
+    ("log10_certified", 0x1c73_c9dd_a8d7_2fb3),
     ("log1mexp", 0xece2_e275_8670_061a),
     ("log_sinh_positive", 0xcb1b_ebeb_52e1_1820),
     ("atan_certified", 0xcf8b_792b_c317_c91e),

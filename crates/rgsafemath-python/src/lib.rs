@@ -26,13 +26,13 @@ use rgsafemath_core::{
     goal_cert_gp_posterior, goal_cert_pcg_refine, gram_upper_f64_simd, gram_upper_ozaki_ii,
     gram_upper_u64, half_minus_atan_over_pi, kahan_triangle_area, lambert_w0_certified,
     lambert_wm1_certified, ldexp_f64, ln_certified, ln1p_certified, log_add_exp_certified,
-    log_sinh_positive, log_sum_exp_certified, log1mexp, mgs2_reorthogonalize, one_minus_sum,
-    ozaki2_dot, ozaki2_gemm, phi1_certified, phi1_certified_slice, phi2_certified,
-    phi2_certified_slice, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16, robust_complex_div,
-    ruiz_equilibrate_with_iters, safe_givens, sincospi_certified, sincospi_certified_slice,
-    sinhc_pair_certified, sinpi_certified, sinpi_certified_slice, solve_quadratic_real,
-    subspace_angles_rad, sum_bf16_certified, sum_f16_certified, sum_k, sum2, unit_roundoff,
-    verify_no_fp_contraction, welford_stats,
+    log_sinh_positive, log_sum_exp_certified, log1mexp, log2_certified, log10_certified,
+    mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm, phi1_certified,
+    phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot, repro_sum,
+    repro_sum_bf16, repro_sum_f16, robust_complex_div, ruiz_equilibrate_with_iters, safe_givens,
+    sincospi_certified, sincospi_certified_slice, sinhc_pair_certified, sinpi_certified,
+    sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad, sum_bf16_certified,
+    sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction, welford_stats,
 };
 use rgsafemath_core::{
     ExactGevError, GevRefineReport, ogita_aishima_sygev_refine, spd_solve_refine,
@@ -1172,6 +1172,16 @@ fn py_ln_certified(x: f64) -> f64 {
 #[pyfunction]
 fn py_ln1p_certified(t: f64) -> f64 {
     ln1p_certified(t)
+}
+
+#[pyfunction]
+fn py_log2_certified(x: f64) -> f64 {
+    log2_certified(x)
+}
+
+#[pyfunction]
+fn py_log10_certified(x: f64) -> f64 {
+    log10_certified(x)
 }
 
 #[pyfunction]
@@ -2530,6 +2540,8 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_csr_dot2_residual, m)?)?;
     m.add_function(wrap_pyfunction!(py_ln_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_ln1p_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log2_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log10_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_exp_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_expm1_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_atan_certified, m)?)?;

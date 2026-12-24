@@ -13,6 +13,7 @@ module rgsafemath
   public :: exact_fma
   public :: ozaki2_dot
   public :: ln_certified, ln1p_certified, exp_certified, expm1_certified, atan_certified
+  public :: log2_certified, log10_certified
   public :: half_minus_atan_over_pi, one_minus_sum
   public :: erfcx_certified, erfc_certified, erf_certified
   public :: lambert_w0_certified, lambert_wm1_certified
@@ -105,6 +106,16 @@ contains
   real(wp) function ln1p_certified(t) result(r)
     real(wp), intent(in) :: t
     r = rgsafemath_ln1p_certified(t)
+  end function
+
+  real(wp) function log2_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_log2_certified(x)
+  end function
+
+  real(wp) function log10_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_log10_certified(x)
   end function
 
   real(wp) function exp_certified(x) result(r)

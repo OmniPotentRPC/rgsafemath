@@ -11,6 +11,9 @@
 //! - [`ln_certified`], [`ln_reduced`] and [`ln1p_certified`]: a 128-entry table
 //!   reduces the argument exactly to `|r| <= 2^-7`, followed by a short series
 //!   (Tang 1990, <https://doi.org/10.1145/98267.98294>)
+//! - [`log2_certified`] and [`log10_certified`]: the logarithm of the significand from the
+//!   same table times `1 / ln(b)` in double-double, and the exponent added to it. Neither
+//!   rounds before the last step, so every power of the base has its exact logarithm
 //! - [`exp_certified`]: 32-entry `2^(j/32)` table (Tang 1989,
 //!   <https://doi.org/10.1145/63522.214389>) and a degree-6 Sollya polynomial,
 //!   with a Boldo--Melquiond round-to-odd step for subnormal results
@@ -122,6 +125,17 @@ const _: () = assert!(core::f64::consts::LN_2.to_bits() == LN2_HI.to_bits());
 const LN2_42_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
 /// `ln(2) - LN2_42_HI`.
 const LN2_42_LO: f64 = f64::from_bits(0x3d2e_f357_93c7_6730);
+/// `log10(2)` on a multiple of `2^-42`, so that `k * LOG10_2_42_HI` is exact for every
+/// binary64 exponent `k`.
+const LOG10_2_42_HI: f64 = f64::from_bits(0x3fd3_4413_509f_8000);
+/// `log10(2) - LOG10_2_42_HI`.
+const LOG10_2_42_LO: f64 = f64::from_bits(0xbd38_0433_b83b_532a);
+/// `1 / ln(2)` to ~106 bits.
+const INV_LN2_HI: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
+const INV_LN2_LO: f64 = f64::from_bits(0x3c77_77d0_ffda_0d24);
+/// `1 / ln(10)` to ~106 bits.
+const INV_LN10_HI: f64 = f64::from_bits(0x3fdb_cb7b_1526_e50e);
+const INV_LN10_LO: f64 = f64::from_bits(0x3c69_5355_baaa_fad3);
 
 /// `(inv, L_hi, L_lo)` for the 128 intervals of `[0.6875, 1.375)`: 80 of width
 /// `2^-8` below 1 and 48 of width `2^-7` above.
@@ -293,10 +307,10 @@ fn ln_argument(z: f64, inv: f64) -> f64 {
     (zh * inv - 1.0) + (z - zh) * inv
 }
 
-/// `(t, t_lo, r)` with `ln(x) = t + t_lo + ln(1 + r)` and `|r| <= 2^-7`, for finite
-/// `x > 0`. `t` and `r` have no rounding error, and `t + t_lo` has one rounding.
+/// `(k, l, l_lo, r)` with `x = 2^k z`, `ln(z) = l + l_lo + ln(1 + r)` and `|r| <= 2^-7`, for
+/// finite `x > 0`. `k` and `r` have no rounding error.
 #[inline(always)]
-pub(crate) fn ln_reduce(x: f64) -> (f64, f64, f64) {
+fn ln_split(x: f64) -> (f64, f64, f64, f64) {
     const TWO54: f64 = 18_014_398_509_481_984.0;
     let mut ix = x.to_bits();
     let mut k = 0i64;
@@ -309,12 +323,20 @@ pub(crate) fn ln_reduce(x: f64) -> (f64, f64, f64) {
     k += (tmp as i64) >> 52;
     let z = f64::from_bits(ix.wrapping_sub(tmp & 0xfff0_0000_0000_0000));
     let (inv, l_hi, l_lo) = LN_TABLE[((tmp >> 45) & 127) as usize];
-    let kf = k as f64;
     (
-        kf * LN2_42_HI + f64::from_bits(l_hi),
-        kf * LN2_42_LO + f64::from_bits(l_lo),
+        k as f64,
+        f64::from_bits(l_hi),
+        f64::from_bits(l_lo),
         ln_argument(z, inv),
     )
+}
+
+/// `(t, t_lo, r)` with `ln(x) = t + t_lo + ln(1 + r)` and `|r| <= 2^-7`, for finite
+/// `x > 0`. `t` and `r` have no rounding error, and `t + t_lo` has one rounding.
+#[inline(always)]
+pub(crate) fn ln_reduce(x: f64) -> (f64, f64, f64) {
+    let (k, l, l_lo, r) = ln_split(x);
+    (k * LN2_42_HI + l, k * LN2_42_LO + l_lo, r)
 }
 
 /// `ln(x)` for finite `x > 0` as an unevaluated sum.
@@ -390,6 +412,58 @@ pub fn ln1p_certified(t: f64) -> f64 {
     }
     let (hi, lo) = ln1p_dd(t, 0.0);
     hi + lo
+}
+
+/// The logarithm of `x` to the base `b`, given `1 / ln(b)` and `log_b(2)` as unevaluated sums.
+/// The high part of `log_b(2)` times a binary64 exponent has to be exact.
+///
+/// The exponent does not pass through the natural logarithm. It dominates the result outside
+/// of `[0.6875, 1.375)`, where it is not 0.
+#[inline(always)]
+fn log_base(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> f64 {
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x.is_infinite() {
+        return f64::INFINITY;
+    }
+    let (k, l, l_lo, r) = ln_split(x);
+    let (l, l_lo) = ln_tail(l, l_lo, r);
+    let (p, p_lo) = mul_hi_lo(l, l_lo, inv_ln_b.0, inv_ln_b.1);
+    let (s, s_lo) = two_sum(k * log_b_2.0, p);
+    s + (s_lo + (p_lo + k * log_b_2.1))
+}
+
+/// Body of [`log2_certified`].
+#[inline(always)]
+fn log2_inline(x: f64) -> f64 {
+    log_base(x, (INV_LN2_HI, INV_LN2_LO), (1.0, 0.0))
+}
+
+fma_dispatch! {
+    /// Logarithm to the base 2 over the full binary64 domain, subnormal inputs included. The
+    /// largest error found is `0.501 ULP`. The result for a power of two is its exponent.
+    pub fn log2_certified(x: f64) -> f64 => log2_inline;
+}
+
+/// Body of [`log10_certified`].
+#[inline(always)]
+fn log10_inline(x: f64) -> f64 {
+    log_base(
+        x,
+        (INV_LN10_HI, INV_LN10_LO),
+        (LOG10_2_42_HI, LOG10_2_42_LO),
+    )
+}
+
+fma_dispatch! {
+    /// Logarithm to the base 10 over the full binary64 domain, subnormal inputs included. The
+    /// largest error found is `0.501 ULP`. The result for a power of ten that is a binary64
+    /// number, `1` to `1e22`, is its exponent.
+    pub fn log10_certified(x: f64) -> f64 => log10_inline;
 }
 
 // ============================================================================
@@ -1026,6 +1100,50 @@ mod tests {
                 err <= tol,
                 "ln_certified({x}): got={got}, std={exp}, err={err}"
             );
+        }
+    }
+
+    #[test]
+    fn logarithms_of_powers_of_the_base_are_their_exponents() {
+        for k in -1074..=1023 {
+            let power = if k < -1022 {
+                f64::from_bits(1 << (k + 1074))
+            } else {
+                pow2_normal(k)
+            };
+            assert_eq!(log2_certified(power), f64::from(k));
+        }
+        let mut power = 1.0;
+        for n in 0..=22 {
+            assert_eq!(log10_certified(power), f64::from(n));
+            power *= 10.0;
+        }
+        for log in [log2_certified, log10_certified] {
+            assert_eq!(log(1.0).to_bits(), 0);
+            for zero in [0.0, -0.0] {
+                assert_eq!(log(zero), f64::NEG_INFINITY);
+            }
+            assert_eq!(log(f64::INFINITY), f64::INFINITY);
+            for x in [-5e-324, -1.0, f64::NEG_INFINITY, f64::NAN] {
+                assert!(log(x).is_nan(), "x = {x}");
+            }
+        }
+    }
+
+    /// `k log_b(2)` is exact for every binary64 exponent `k`, and the parts of each constant
+    /// fit together.
+    #[test]
+    fn constants_of_the_other_bases_fit_together() {
+        let significand = LOG10_2_42_HI * pow2_normal(42);
+        assert!(significand.fract() == 0.0 && significand < pow2_normal(42));
+        for (inv, log2) in [
+            ((INV_LN2_HI, INV_LN2_LO), (1.0, 0.0)),
+            ((INV_LN10_HI, INV_LN10_LO), (LOG10_2_42_HI, LOG10_2_42_LO)),
+        ] {
+            // log_b(2) = ln(2) / ln(b)
+            let (p, p_lo) = mul_hi_lo(LN2_HI, LN2_LO, inv.0, inv.1);
+            let (s, s_lo) = two_sum(p, -log2.0);
+            assert!((s + (s_lo + p_lo) - log2.1).abs() <= 1e-28);
         }
     }
 

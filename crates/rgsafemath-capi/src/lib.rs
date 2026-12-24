@@ -22,14 +22,14 @@ use rgsafemath_core::{
     gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi,
     lambert_w0_certified, lambert_wm1_certified, ln_beta_certified, ln_certified,
     ln_gamma_certified, ln1p_certified, log_add_exp_certified, log_sum_exp_certified,
-    normal_cdf_certified, normal_isf_certified, normal_pdf_certified, normal_quantile_certified,
-    normal_sf_certified, one_minus_sum, output_lattice_finalize_from_residues,
-    output_lattice_mod_add_inplace, output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into,
-    ozaki2_gemm_into_colmajor, phi1_certified, phi2_certified, proves_positive_definite, repro_dot,
-    repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
-    student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
-    sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
-    verify_no_fp_contraction,
+    log2_certified, log10_certified, normal_cdf_certified, normal_isf_certified,
+    normal_pdf_certified, normal_quantile_certified, normal_sf_certified, one_minus_sum,
+    output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
+    output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
+    phi1_certified, phi2_certified, proves_positive_definite, repro_dot, repro_sum, repro_sum_bf16,
+    repro_sum_f16, sinpi_certified, student_t_cdf_certified, student_t_quantile_certified,
+    student_t_sf_certified, sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_seq, two_prod,
+    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -2203,6 +2203,16 @@ pub extern "C" fn rgsafemath_ln_certified(x: f64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_ln1p_certified(t: f64) -> f64 {
     ln1p_certified(t)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_log2_certified(x: f64) -> f64 {
+    log2_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_log10_certified(x: f64) -> f64 {
+    log10_certified(x)
 }
 
 #[unsafe(no_mangle)]

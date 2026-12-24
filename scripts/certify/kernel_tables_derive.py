@@ -27,9 +27,9 @@ first, and the others are fitted again after each rounding.
 Start value of the normal quantile (`statistics.rs`). The coefficients are the published
 ones. The script measures their relative error.
 
-Quadrature of the incomplete beta function (`statistics.rs`). Nodes and weights of a
-Gauss-Legendre rule on `[0, 1]` as sums of two binary64 numbers. The script measures the
-error of the stored rule on the powers that it integrates exactly.
+Quadrature of the incomplete beta and gamma functions (`statistics.rs`). Nodes and weights
+of a Gauss-Legendre rule on `[0, 1]` as sums of two binary64 numbers. The script measures
+the error of the stored rule on the powers that it integrates exactly.
 
 Usage:
     kernel_tables_derive.py            write kernel_tables.json

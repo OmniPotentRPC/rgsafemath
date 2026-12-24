@@ -1,12 +1,22 @@
-"""Checks the wasm shell scripts used to keep inline."""
+"""WebAssembly checks the shell scripts call.
+
+``rustc-at-least`` checks the compiler version.
+``sha256`` prints one wheel digest.
+``entries-agree`` compares the public numeric entries.
+``extract-headers`` unpacks the jaxlib and torch include trees.
+``ffi-bits`` compares the XLA and Torch logs with native bits.
+``capnp-match`` compares Cap'n Proto frames.
+``enzyme-match`` compares Enzyme derivatives.
+``mlir-rewrite`` retargets an MLIR module to wasm32.
+``mlir-match`` compares the certified MLIR kernels.
+``gpridge-match`` compares the webassembly CPU ridge run with native.
+"""
 
 from __future__ import annotations
 
-import glob
 import hashlib
 import json
 import math
-import os
 import pathlib
 import shutil
 import struct
@@ -54,11 +64,11 @@ def entries_agree(native_path: str, wasm_path: str) -> None:
 
 def extract_headers(work: str) -> None:
     """Unpack jaxlib and torch include trees from the downloaded wheels."""
-    os.makedirs(os.path.join(work, "jaxlib"), exist_ok=True)
-    os.makedirs(os.path.join(work, "torch"), exist_ok=True)
-    for wheel in glob.glob(os.path.join(work, "wheels", "*.whl")):
-        name = os.path.basename(wheel)
-        dest = os.path.join(work, "jaxlib" if name.startswith("jaxlib") else "torch")
+    root = pathlib.Path(work)
+    (root / "jaxlib").mkdir(parents=True, exist_ok=True)
+    (root / "torch").mkdir(parents=True, exist_ok=True)
+    for wheel in (root / "wheels").glob("*.whl"):
+        dest = root / ("jaxlib" if wheel.name.startswith("jaxlib") else "torch")
         with zipfile.ZipFile(wheel) as archive:
             for info in archive.infolist():
                 header = (

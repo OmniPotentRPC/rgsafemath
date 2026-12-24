@@ -90,29 +90,11 @@ fn isqrt_u128(n: u128) -> u128 {
 
 #[cfg(any(test, not(feature = "std")))]
 fn sqrt_f64_software(x: f64) -> f64 {
-    if x.is_nan() {
-        // wasm32-unknown-emscripten canonicalizes every NaN sqrt to +qNaN.
-        // Other targets quiet the payload and keep its sign.
-        if cfg!(all(target_arch = "wasm32", target_os = "emscripten")) {
-            return f64::NAN;
-        }
-        return f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000);
-    }
-    if x < 0.0 {
-        // Invalid square root. The quiet NaN sign follows libm.
-        // x86_64 and wasm32-wasip1 return fff8000000000000.
-        // wasm32-unknown-emscripten returns 7ff8000000000000.
-        return if cfg!(all(target_arch = "wasm32", target_os = "emscripten")) {
-            f64::NAN
-        } else if cfg!(any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "wasm32",
-        )) {
-            -f64::NAN
-        } else {
-            f64::NAN
-        };
+    if x.is_nan() || x < 0.0 {
+        // These bits are this target's f64::sqrt.
+        // Rust 1.93 on emscripten returns +qNaN for a negative argument.
+        // The nightly std rebuilt for the par runtime returns -qNaN for -inf.
+        return x.sqrt();
     }
     if x == 0.0 || x.is_infinite() {
         return x;

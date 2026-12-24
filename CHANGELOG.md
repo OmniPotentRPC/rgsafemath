@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-24
+
 ### Fixed
 - The Meson Cargo build finds the library under `CARGO_BUILD_TARGET`.
   It uses that directory when the variable is set.

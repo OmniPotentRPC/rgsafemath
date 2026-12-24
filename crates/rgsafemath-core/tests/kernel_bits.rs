@@ -796,3 +796,62 @@ fn matrix_kernels_return_the_recorded_bits() {
 
     assert_table(MATRIX_BITS, &rows);
 }
+
+/// Digests of the beta, Student, and Simpson kernels on arguments that stay in the
+/// fast branches. A NaN is refused by [`Digest`], so every argument here is finite
+/// and inside the domain.
+#[test]
+fn beta_student_and_simpson_return_the_recorded_bits() {
+    let mut rows = Rows::new();
+    let (left, right) = (points(0.5, 20.0), points(0.5, 12.0));
+    let mut beta = Digest::new();
+    for (&a, &b) in left.iter().zip(&right) {
+        beta.push(rg::ln_beta_certified(a, b));
+    }
+    rows.push(("ln_beta_certified", beta.0));
+
+    let (aa, bb, xx) = (points(0.5, 8.0), points(0.5, 8.0), points(0.05, 0.45));
+    let mut incomplete = Digest::new();
+    for ((&a, &b), &x) in aa.iter().zip(&bb).zip(&xx) {
+        let (lo, hi) = rg::beta_inc_certified(a, b, x, 1.0 - x);
+        incomplete.extend(&[lo, hi]);
+    }
+    rows.push(("beta_inc_certified", incomplete.0));
+
+    let (ts, nus) = (points(-6.0, 6.0), points(0.5, 16.0));
+    let mut sf = Digest::new();
+    let mut cdf = Digest::new();
+    for (&t, &nu) in ts.iter().zip(&nus) {
+        sf.push(rg::student_t_sf_certified(t, nu));
+        cdf.push(rg::student_t_cdf_certified(t, nu));
+    }
+    rows.push(("student_t_sf_certified", sf.0));
+    rows.push(("student_t_cdf_certified", cdf.0));
+
+    let ps = points(1.0e-4, 0.999);
+    let mut quantile = Digest::new();
+    for (&p, &nu) in ps.iter().zip(&nus) {
+        quantile.push(rg::student_t_quantile_certified(p, nu));
+    }
+    rows.push(("student_t_quantile_certified", quantile.0));
+
+    let mut simpson = Digest::new();
+    for intervals in 2..=8 {
+        let weights =
+            rg::simpson_weights_certified(intervals, 0.0, intervals as f64).expect("weights");
+        simpson.extend(&weights);
+        let samples: Vec<f64> = (0..=intervals).map(|i| i as f64).collect();
+        simpson.push(rg::simpson_sum_certified(&samples, 1.0).expect("sum"));
+    }
+    rows.push(("simpson_weights_certified", simpson.0));
+
+    const BITS: &[(&str, u64)] = &[
+        ("ln_beta_certified", 0x7e5d_bb96_fd69_2eea),
+        ("beta_inc_certified", 0x69f5_0511_7fd4_4304),
+        ("student_t_sf_certified", 0x7a69_a7cd_c340_29e7),
+        ("student_t_cdf_certified", 0xcf6b_9062_8461_1bb4),
+        ("student_t_quantile_certified", 0x7bdf_48e6_d091_ea43),
+        ("simpson_weights_certified", 0xedd8_0acb_14a2_b411),
+    ];
+    assert_table(BITS, &rows);
+}

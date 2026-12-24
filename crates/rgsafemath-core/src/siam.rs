@@ -91,11 +91,24 @@ fn isqrt_u128(n: u128) -> u128 {
 #[cfg(any(test, not(feature = "std")))]
 fn sqrt_f64_software(x: f64) -> f64 {
     if x.is_nan() {
+        // wasm32-unknown-emscripten canonicalizes every NaN sqrt to +qNaN.
+        // Other targets quiet the payload and keep its sign.
+        if cfg!(all(target_arch = "wasm32", target_os = "emscripten")) {
+            return f64::NAN;
+        }
         return f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000);
     }
     if x < 0.0 {
-        // The NaN of an invalid operation is the one of the processor: x86 sets its sign bit.
-        return if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+        // Invalid square root. The quiet NaN sign follows libm.
+        // x86_64 and wasm32-wasip1 return fff8000000000000.
+        // wasm32-unknown-emscripten returns 7ff8000000000000.
+        return if cfg!(all(target_arch = "wasm32", target_os = "emscripten")) {
+            f64::NAN
+        } else if cfg!(any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "wasm32",
+        )) {
             -f64::NAN
         } else {
             f64::NAN
@@ -4696,11 +4709,13 @@ mod tests {
         for x in samples {
             let got = sqrt_f64_software(x);
             let expect = x.sqrt();
-            // WebAssembly f64.sqrt canonicalizes a NaN payload and its sign bit.
-            if cfg!(target_os = "emscripten") && got.is_nan() && expect.is_nan() {
-                continue;
-            }
-            assert_eq!(got.to_bits(), expect.to_bits(), "sqrt {:016x}", x.to_bits());
+            assert_eq!(
+                got.to_bits(),
+                expect.to_bits(),
+                "sqrt {:016x} got {:016x}",
+                x.to_bits(),
+                got.to_bits()
+            );
         }
     }
 

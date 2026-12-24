@@ -62,6 +62,10 @@
 //! quantile of Wichura and the Cornish–Fisher expansion of Hill (1970,
 //! <https://doi.org/10.1145/355598.355600>), then takes Newton steps with the density.
 
+// `!(x > 0)` is true when `x` is NaN, and that is how a domain check refuses NaN.
+// The reversed comparison is false for NaN, so the tests stay in this form.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
+
 use crate::eft::{fma_dispatch, fma_f64, two_prod_fma};
 use crate::elem::{
     abs_f64, copysign_f64, exp_dd_unscaled, exp_fine_dd, exp_inline, expm1_dd, ln_dd, ln_inline,
@@ -1095,7 +1099,7 @@ fn one_side(a: f64, b: f64, x: Dd, y: Dd) -> (f64, f64) {
         // Its complement is `-expm1(a ln x)`, which still has the digits `1 - x^a` loses.
         if lower > 0.5 {
             let upper = neg_expm1_dd(dd_mul((a, 0.0), ln_primary(x, y)));
-            if upper >= 0.0 && upper <= 0.5 {
+            if (0.0..=0.5).contains(&upper) {
                 return (lower, upper);
             }
         }
@@ -1106,7 +1110,7 @@ fn one_side(a: f64, b: f64, x: Dd, y: Dd) -> (f64, f64) {
         let lower = neg_expm1_dd(dd_mul((b, 0.0), ln_y));
         if lower > 0.5 {
             let upper = pow_unit(b, y, x);
-            if upper >= 0.0 && upper <= 0.5 {
+            if (0.0..=0.5).contains(&upper) {
                 return (lower, upper);
             }
         }
@@ -1134,13 +1138,7 @@ fn one_side(a: f64, b: f64, x: Dd, y: Dd) -> (f64, f64) {
     }
     let scaled = dd_div(factor, (a, 0.0));
     let p = exp_front_times(front, scaled);
-    let p = if p < 0.0 {
-        0.0
-    } else if p > 1.0 {
-        1.0
-    } else {
-        p
-    };
+    let p = p.clamp(0.0, 1.0);
     if !(p > 0.5) || !(factor.0 > 0.0) {
         return (p, other_tail(p));
     }
@@ -1165,7 +1163,7 @@ fn one_side(a: f64, b: f64, x: Dd, y: Dd) -> (f64, f64) {
         return (p, other_tail(p));
     }
     let gap = neg_expm1_dd(ln_p);
-    if !(gap >= 0.0 && gap <= 1.0) {
+    if !(0.0..=1.0).contains(&gap) {
         return (p, other_tail(p));
     }
     (other_tail(gap), gap)
@@ -1221,7 +1219,7 @@ fn beta_inc_inline(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
     if !(a > 0.0 && b > 0.0) || !a.is_finite() || !b.is_finite() {
         return (f64::NAN, f64::NAN);
     }
-    if !(x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0) {
+    if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
         return (f64::NAN, f64::NAN);
     }
     if a == b && x == 0.5 && y == 0.5 {
@@ -1429,7 +1427,7 @@ fn positive_quantile(q: f64, nu: f64) -> f64 {
 /// Body of [`student_t_quantile_certified`].
 #[inline(always)]
 fn student_t_quantile_inline(p: f64, nu: f64) -> f64 {
-    if !(p >= 0.0 && p <= 1.0) || !(nu > 0.0) || !nu.is_finite() {
+    if !(0.0..=1.0).contains(&p) || !(nu > 0.0) || !nu.is_finite() {
         return f64::NAN;
     }
     if p == 0.5 {

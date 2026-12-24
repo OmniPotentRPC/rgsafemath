@@ -89,10 +89,8 @@ fn values_stay_within_the_stated_errors() {
         } else {
             ulps
         };
-        if error.is_nan() || error > allowance {
-            if failures.len() < 8 {
-                failures.push(format!("{function}{x:?}: {error:.6} ULP"));
-            }
+        if (error.is_nan() || error > allowance) && failures.len() < 8 {
+            failures.push(format!("{function}{x:?}: {error:.6} ULP"));
         }
         count += 1;
     }

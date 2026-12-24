@@ -4532,6 +4532,7 @@ fn substitute(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn spd_new_shift(
     a: *const f64,
     n: isize,

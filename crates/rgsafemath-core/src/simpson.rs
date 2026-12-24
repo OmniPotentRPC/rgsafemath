@@ -50,22 +50,22 @@ pub fn simpson_weights_certified(
         return Err(SimpsonError::NonFinite);
     }
     let mut weights = alloc::vec![0.0; intervals + 1];
-    let (body, close) = if intervals % 2 == 0 {
+    let (body, close) = if intervals.is_multiple_of(2) {
         (intervals, None)
     } else {
         (intervals - 3, Some(intervals - 3))
     };
     if body > 0 {
         let scale = h / 3.0;
-        for i in 0..=body {
+        for (i, weight) in weights.iter_mut().enumerate().take(body + 1) {
             let coefficient = if i == 0 || i == body {
                 1.0
-            } else if i % 2 == 1 {
+            } else if !i.is_multiple_of(2) {
                 4.0
             } else {
                 2.0
             };
-            weights[i] = coefficient * scale;
+            *weight = coefficient * scale;
         }
     }
     if let Some(start) = close {

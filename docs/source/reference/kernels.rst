@@ -154,7 +154,7 @@ Speed of the Cholesky factor
 The table compares it with a loop over rows that uses ordinary products, on one
 core of a Xeon Platinum 8358.
 A time is the median of 201 interleaved rounds.
-The matrix has the entries exp(-|i - j| / 10), with 0.1 added to the diagonal.
+The matrix has the entries ``exp(-|i - j| / 10)``, with 0.1 added to the diagonal.
 The proof is ``proves_positive_definite``.
 
 .. table::

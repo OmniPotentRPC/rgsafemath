@@ -159,9 +159,16 @@ if [[ -f "${LOG}/cpu_etp.o" ]]; then
   fi
 fi
 
-if [[ -d /usr/include/hwy ]]; then
+hwy_root=""
+if hwy_root="$(bash "${ROOT}/scripts/install_highway_headers.sh")"; then
+  note "highway headers ${hwy_root}"
+else
+  note "BLOCKED highway: headers were not installed"
+  hwy_root=""
+fi
+if [[ -n "${hwy_root}" && -f "${hwy_root}/hwy/highway.h" ]]; then
   mkdir -p "${LOG}/hwy-inc"
-  ln -sfn /usr/include/hwy "${LOG}/hwy-inc/hwy"
+  ln -sfn "${hwy_root}/hwy" "${LOG}/hwy-inc/hwy"
   if em++ -c -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway -I"${LOG}/hwy-inc" \
       integrations/highway/rgsafemath_highway.cc -o "${LOG}/highway.o" >"${LOG}/highway.txt" 2>&1; then
     note "highway compiled"
@@ -169,11 +176,12 @@ if [[ -d /usr/include/hwy ]]; then
     note "BLOCKED highway compile"
     tail -n 12 "${LOG}/highway.txt" | tee -a "${LOG}/notes.txt"
   fi
-else
-  note "BLOCKED highway: /usr/include/hwy is absent"
 fi
-if [[ -f "${LOG}/highway.o" && -d /usr/include/hwy ]]; then
+if [[ -f "${LOG}/highway.o" && -n "${hwy_root}" && -f "${hwy_root}/hwy/highway.h" ]]; then
   targets="${LOG}/hwy_targets.cc"
+  if [[ ! -s "${targets}" && -f "${hwy_root}/hwy/targets.cc" ]]; then
+    cp "${hwy_root}/hwy/targets.cc" "${targets}"
+  fi
   if [[ ! -s "${targets}" ]]; then
     curl -fsSL -o "${targets}" \
       "https://raw.githubusercontent.com/google/highway/1.0.7/hwy/targets.cc" \

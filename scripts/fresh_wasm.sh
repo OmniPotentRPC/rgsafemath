@@ -7,6 +7,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
+export PATH="${HOME}/.local/bin:${PATH}"
 
 if ! command -v python3.14 >/dev/null 2>&1; then
   echo "python3.14 is not on PATH" >&2

@@ -38,7 +38,9 @@ emcc -dumpversion | tee "${LOG_DIR}/wasm_abi_emcc.log"
 SIMD_FLAGS="-C target-feature=+simd128 -C link-arg=-sSIDE_MODULE=2"
 
 install_wasm_nightly() {
-  rustup toolchain install nightly --target wasm32-unknown-emscripten --component rust-src
+  # A version probe auto-installs a bare nightly and then skips rust-src.
+  RUSTUP_AUTO_INSTALL=0 rustup toolchain install nightly \
+    --target wasm32-unknown-emscripten --component rust-src
 }
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="${SIMD_FLAGS}" \
   cargo build --locked --release -p rgsafemath-capi \
@@ -146,13 +148,17 @@ rgs_run_fortran_wasm "${LOG_DIR}" "${LIB}" | tee "${LOG_DIR}/fortran_wasm.txt"
     -p rgsafemath-core --target wasm32-unknown-emscripten --features par --lib \
     --no-run >"${LOG_DIR}/par_runtime.log" 2>&1
   set +e
-  timeout 180 cargo +nightly test -Z build-std=std,panic_unwind --locked \
+  timeout -k 15 180 cargo +nightly test -Z build-std=std,panic_unwind --locked \
     -p rgsafemath-core --target wasm32-unknown-emscripten --features par --lib \
     -- --test-threads=1 >"${LOG_DIR}/par_runtime.log" 2>&1
   rc=$?
   set -e
+  printf '%s\n' "${rc}" >"${LOG_DIR}/par_runtime.rc"
   if [[ "${rc}" -eq 0 ]]; then
     echo "par tests ran on wasm32-unknown-emscripten"
+  elif [[ "${rc}" -eq 124 ]]; then
+    echo "BLOCKER par runtime: cargo test --features par timed out after 180s. The wheel stays sequential. Tail:"
+    tail -n 40 "${LOG_DIR}/par_runtime.log"
   else
     echo "BLOCKER par runtime: cargo test --features par did not run. The wheel stays sequential. Tail:"
     tail -n 40 "${LOG_DIR}/par_runtime.log"
@@ -164,4 +170,8 @@ bash "${ROOT}/scripts/check_wasm_capnp_jax_torch.sh"
 bash "${ROOT}/scripts/run_enzyme_wasm.sh"
 bash "${ROOT}/scripts/run_mlir_wasm.sh"
 bash "${ROOT}/scripts/run_autotune_wasm.sh"
+if [[ -f "${LOG_DIR}/par_runtime.rc" && "$(cat "${LOG_DIR}/par_runtime.rc")" != "0" ]]; then
+  echo "wasm abi check blocked on the par runtime" >&2
+  exit 1
+fi
 echo "wasm abi check passed"

@@ -37,6 +37,12 @@ rgs_run_fortran_wasm() {
     lib="$(cd "$(dirname "${lib}")" && pwd)/$(basename "${lib}")"
   fi
   if ! lf="$(rgs_pick_lfortran)"; then
+    bash "${root}/scripts/install_lfortran_071.sh" || {
+      rgs_note "BLOCKED fortran: LFortran 0.71.0 was not installed."
+      return 1
+    }
+  fi
+  if ! lf="$(rgs_pick_lfortran)"; then
     rgs_note "BLOCKED fortran: no lfortran on PATH registers the wasm32 target."
     if command -v lfortran >/dev/null 2>&1; then
       lfortran --version | head -n 1 | tee -a "${log}/fortran-version.txt"
@@ -44,7 +50,7 @@ rgs_run_fortran_wasm() {
       rgs_note "lfortran registered targets:"
       cat "${log}/fortran-targets.txt" | tee -a "${log}/notes.txt" || true
     fi
-    return 0
+    return 1
   fi
   emcc_bin="$(command -v emcc)"
   emsdk="$(cd "$(dirname "${emcc_bin}")/../.." && pwd)"

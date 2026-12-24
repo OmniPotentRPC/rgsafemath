@@ -39,12 +39,14 @@ rgs_probe_integration_headers "${LOG_DIR}" \
 
 if [[ -f include/rgsafemath_highway.h ]] && command -v em++ >/dev/null 2>&1; then
   hwy_cflags=""
-  if [[ -d /usr/include/hwy ]]; then
+  hwy_root=""
+  if hwy_root="$(bash "${ROOT}/scripts/install_highway_headers.sh")"; then
     mkdir -p "${LOG_DIR}/hwy-inc"
-    ln -sfn /usr/include/hwy "${LOG_DIR}/hwy-inc/hwy"
+    ln -sfn "${hwy_root}/hwy" "${LOG_DIR}/hwy-inc/hwy"
     hwy_cflags="-I${LOG_DIR}/hwy-inc"
-  elif pkg-config --exists libhwy 2>/dev/null; then
-    hwy_cflags="$(pkg-config --cflags libhwy)"
+    note "highway headers ${hwy_root}"
+  else
+    note "BLOCKER highway: headers were not installed"
   fi
   note "highway compile attempt"
   if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway ${hwy_cflags} \
@@ -52,6 +54,9 @@ if [[ -f include/rgsafemath_highway.h ]] && command -v em++ >/dev/null 2>&1; the
       >>"${LOG}" 2>&1; then
     note "highway: the translation unit compiled to ${LOG_DIR}/highway_wasm.o."
     targets="${LOG_DIR}/hwy_targets.cc"
+    if [[ ! -s "${targets}" && -n "${hwy_root}" && -f "${hwy_root}/hwy/targets.cc" ]]; then
+      cp "${hwy_root}/hwy/targets.cc" "${targets}"
+    fi
     if [[ ! -s "${targets}" ]]; then
       curl -fsSL -o "${targets}" \
         "https://raw.githubusercontent.com/google/highway/1.0.7/hwy/targets.cc" \

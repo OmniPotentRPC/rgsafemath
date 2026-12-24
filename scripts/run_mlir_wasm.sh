@@ -36,7 +36,9 @@ if [[ ! -f target/release/librgsafemath.a ]]; then
   cargo build --locked --release -p rgsafemath-capi --no-default-features
 fi
 if [[ ! -f target/wasm32-unknown-emscripten/release/librgsafemath.a ]]; then
-  cargo build --locked --release -p rgsafemath-capi --no-default-features \
+  # SIDE_MODULE=2 is the cdylib link. The static archive is what emcc links below.
+  CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+simd128 -C link-arg=-sSIDE_MODULE=2" \
+    cargo build --locked --release -p rgsafemath-capi --no-default-features \
     --target wasm32-unknown-emscripten
 fi
 

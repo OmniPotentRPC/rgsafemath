@@ -17,6 +17,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **Searches and reference values (`scripts/certify`):**
   - `sweep_hard_cases.c` covers both logarithms with 16 intervals, and `sweep_statistics.c` the incomplete gamma function with 10 boxes. `statistics_oracles.py` has reference values for it.
 
+### Changed
+- **Functions of two and more arguments (`statistics`):**
+  - `ln_beta_certified`, `beta_inc_certified`, `student_t_sf_certified`, `student_t_cdf_certified`, and `student_t_quantile_certified` are compiled once. Every call used to put a copy of the function into the program, of 100 kB for `beta_inc_certified` and `student_t_quantile_certified`. A further call now takes less than 100 bytes. The bits stay the same.
+
 ## [0.12.0] - 2026-12-24
 
 Every function of v0.11.0 returns the same bits as before.

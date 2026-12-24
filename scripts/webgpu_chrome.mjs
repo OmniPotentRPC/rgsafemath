@@ -36,6 +36,7 @@ const page = `<!DOCTYPE html>
 <script type="module">
 import {
   cachedPipelines,
+  dispatchDot2Lanes,
   dispatchPair,
   dispatchRepro,
   dispatchSum2Par,
@@ -86,6 +87,15 @@ async function runWords(device, code, entry, words) {
   const pipes = await cachedPipelines(device, code, [entry]);
   const payload = new Uint8Array(new Uint32Array(words).buffer);
   const raw = await dispatchPair(device, pipes[0], payload, 12, 1);
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const status = view.getUint32(8, true);
+  if (status !== 0) throw new Error("status " + status);
+  return hexF64(raw.subarray(0, 8));
+}
+
+async function runLanes(device, code, words) {
+  const payload = new Uint8Array(new Uint32Array(words).buffer);
+  const raw = await dispatchDot2Lanes(device, code, payload);
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const status = view.getUint32(8, true);
   if (status !== 0) throw new Error("status " + status);
@@ -172,7 +182,10 @@ async function attempt(label, fn) {
     if (only === "f64") {
       let failed = 0;
       for (const item of f64Cases) {
-        const got = await runWords(device, shaderF64, item[0], item[1]);
+        const got =
+          item[0] === "dot2_lanes"
+            ? await runLanes(device, shaderF64, item[1])
+            : await runWords(device, shaderF64, item[0], item[1]);
         if (got !== item[2]) {
           failed += 1;
           say("f64 MISMATCH " + item[3] + " " + got + " " + item[2]);

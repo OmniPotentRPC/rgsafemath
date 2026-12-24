@@ -668,6 +668,7 @@ _register_autograd(repro_sum_op, "rgsafemath::repro_sum", _sum2_backward, _sum2_
 @_define_op("rgsafemath::dot2")
 def dot2_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     if _WASM:
+        _require_same_shape(x, y, "dot2")
         return _wk.torch_dot(x, y, "dot2")
     route = _route((x, y), "dot2", cuda_ok=True)
     _require_same_shape(x, y, "dot2")
@@ -720,6 +721,7 @@ _register_autograd(dot2_op, "rgsafemath::dot2", _dot2_backward, _dot2_setup)
 @_define_op("rgsafemath::repro_dot")
 def repro_dot_op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     if _WASM:
+        _require_same_shape(x, y, "repro_dot")
         return _wk.torch_dot(x, y, "repro")
     route = _route((x, y), "repro_dot", cuda_ok=True)
     _require_same_shape(x, y, "repro_dot")

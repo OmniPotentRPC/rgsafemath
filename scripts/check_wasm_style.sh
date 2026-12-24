@@ -12,6 +12,7 @@ python_files=(
   integrations/autotune/tune_ozaki2_crt.py
   integrations/autotune/tune_simd_eft.py
   integrations/autotune/wasm_runner.py
+  python/rgsafemath/axes.py
   python/rgsafemath/jax_ops.py
   python/rgsafemath/torch_autograd.py
   python/rgsafemath/torch_contract.py

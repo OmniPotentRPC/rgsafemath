@@ -11,6 +11,7 @@ from __future__ import annotations
 import numpy as np
 
 import rgsafemath as sm
+from rgsafemath.axes import normalize_axes
 
 
 def _array(value) -> np.ndarray:
@@ -25,13 +26,7 @@ def _f64(value) -> np.ndarray:
 
 
 def _axes(ndim: int, axis) -> tuple[int, ...]:
-    if axis is None:
-        return tuple(range(ndim))
-    if isinstance(axis, tuple):
-        if len(axis) == 0:
-            return ()
-        return tuple(int(item) % ndim for item in axis)
-    return (int(axis) % ndim,)
+    return normalize_axes(ndim, axis)
 
 
 def _reduce_rows(values: np.ndarray, axis, keepdims: bool, row_fn) -> np.ndarray:
@@ -64,7 +59,10 @@ def _dot_rows(left: np.ndarray, right: np.ndarray, axis: int, keepdims: bool, ro
         raise ValueError(f"dot operands differ: {left.shape} and {right.shape}")
     if left.ndim == 0:
         return np.asarray(row_fn(left.reshape(1), right.reshape(1)), dtype=np.float64)
-    axis = int(axis) % left.ndim
+    chosen = normalize_axes(left.ndim, axis)
+    if len(chosen) != 1:
+        raise ValueError(f"dot axis must be one axis, got {axis!r}")
+    axis = chosen[0]
     left_m = np.moveaxis(left, axis, -1)
     right_m = np.moveaxis(right, axis, -1)
     left_rows = np.ascontiguousarray(left_m).reshape(-1, left_m.shape[-1])

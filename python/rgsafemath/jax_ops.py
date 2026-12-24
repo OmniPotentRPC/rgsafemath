@@ -281,17 +281,9 @@ def _require_registered_f64(x: jax.Array, op_name: str, target: str | None = Non
 
 
 def _normalize_axes(ndim: int, axis: int | tuple[int, ...] | None) -> tuple[int, ...]:
-    if axis is None:
-        return tuple(range(ndim))
-    raw = axis if isinstance(axis, tuple) else (axis,)
-    axes = tuple(operator.index(a) for a in raw)
-    for a in axes:
-        if a < -ndim or a >= ndim:
-            raise ValueError(f"axis {a} is out of bounds for array of dimension {ndim}")
-    norm = tuple(a % ndim for a in axes)
-    if len(set(norm)) != len(norm):
-        raise ValueError(f"duplicate axis in {axis!r}")
-    return norm
+    from rgsafemath.axes import normalize_axes
+
+    return normalize_axes(ndim, axis)
 
 
 # ---------------------------------------------------------------------------

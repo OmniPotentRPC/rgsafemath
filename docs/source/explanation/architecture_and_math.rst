@@ -58,6 +58,9 @@ A short series of it is added to the logarithm of the table entry.
 ``ln1p_certified`` holds :math:`1 + t` as an exact sum, so nothing cancels near 0.
 ``log1mexp``, ``log_sinh_positive``, ``log_add_exp`` and Lambert W use the same core.
 The domain is every positive binary64 number, subnormal ones included.
+``log2_certified`` and ``log10_certified`` read the same table.
+They multiply the logarithm of the significand by a constant in double-double.
+The exponent is added last, so a power of the base has its exact logarithm.
 
 The special-function module is ``rgsafemath_core::special``.
 ``erfcx_certified`` uses a single-branch pole-free Mobius (11,11) form.
@@ -96,6 +99,11 @@ integrand is analytic :cite:`trefethenGaussQuadratureBetter2008`.
 The Student t distribution runs the same code.
 Its quantile starts from Algorithm 396 :cite:`hillAlgorithm396Students1970`.
 Newton steps for the logarithm of t follow.
+
+``gamma_inc_certified`` returns both tails of the incomplete gamma function.
+This function is the limit of ``beta_inc`` for a growing second parameter.
+The same series serve it, and the same quadrature over the logarithm of x.
+The gamma, chi-squared and Poisson distributions take their tails from it.
 
 Layer 4: Exact dyadic-rational oracle and interval enclosures
 -------------------------------------------------------------

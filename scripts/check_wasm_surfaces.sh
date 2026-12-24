@@ -10,6 +10,10 @@ if ! command -v emcc >/dev/null 2>&1; then
   echo "emcc is not on PATH" >&2
   exit 1
 fi
+if ! command -v em++ >/dev/null 2>&1; then
+  echo "em++ is not on PATH" >&2
+  exit 1
+fi
 
 note() { printf '%s\n' "$*" | tee -a "${LOG}/notes.txt"; }
 

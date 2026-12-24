@@ -995,6 +995,7 @@ _register_autograd(log_sum_exp_op, "rgsafemath::log_sum_exp", _lse_backward, _ls
 @_define_op("rgsafemath::ozaki2_matmul")
 def ozaki2_matmul_op(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     if _WASM:
+        _require_matmul_2d(a, b, "ozaki2_matmul")
         return _wk.torch_ozaki2_matmul(a, b)
     _route((a, b), "ozaki2_matmul", cuda_ok=False)
     _require_matmul_2d(a, b, "ozaki2_matmul")

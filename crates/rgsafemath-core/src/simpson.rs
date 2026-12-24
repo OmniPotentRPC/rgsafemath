@@ -1,39 +1,73 @@
 // MIT License
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
-//! Composite Simpson weights and the weighted sum of equally spaced samples.
+//! Composite Simpson rule for equally spaced samples: its weights and the weighted sum.
 //!
-//! An even number of intervals uses the composite rule of the NIST Digital
-//! Library of Mathematical Functions, §3.5(ii), equation 3.5.7
-//! (<https://dlmf.nist.gov/3.5.E7>): with `h = (b - a) / n` and `n` even, the
-//! weights are `h/3` times `1, 4, 2, ..., 4, 1`.
+//! With `n` intervals of length `h`, an even `n` has the weights `h / 3` times
+//! `1, 4, 2, 4, ..., 2, 4, 1` (<https://dlmf.nist.gov/3.5.E7>). With an odd `n` the last three
+//! intervals take the closed Newton-Cotes rule with four nodes, `3 h / 8` times `1, 3, 3, 1`
+//! (<https://dlmf.nist.gov/3.5.iv>). The node that the two rules share adds up both weights.
+//! Either way the rule is exact for polynomials of degree 3.
 //!
-//! An odd number of intervals, at least three, uses that rule on the first
-//! `n - 3` intervals and the closed Newton–Cotes rule on the last three.
-//! §3.5(iv) of the same page defines a closed rule as the integral of the
-//! Lagrange polynomial on the nodes. On four equally spaced nodes that integral
-//! is `3h/8` times `1, 3, 3, 1`. The node shared by the two pieces keeps both
-//! weights. Fewer than two intervals is refused, and so is a value that is not
-//! finite.
+//! In units of `h / 24` every weight is an integer below 33, so a weight is rounded once, and
+//! the sum forms error-free products with integers. The errors stated below hold as long as no
+//! weight and no term other than 0 is smaller than `1e-290`.
 
 use alloc::vec::Vec;
 
-use crate::eft::Sum2;
+use crate::eft::{Sum2, fma_f64, two_prod_fma, two_sum};
 
-/// Why a Simpson call was refused.
+/// Why a Simpson rule was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimpsonError {
     /// Fewer than two intervals.
     Intervals,
-    /// An endpoint, a sample, or a spacing is not finite.
+    /// An argument or the result is not finite.
     NonFinite,
 }
 
-/// Weights of the composite Simpson rule on `intervals` panels of `[a, b]`.
+/// The weights of the `intervals + 1` nodes in units of `4 h / 3`, for at least two intervals.
+/// They are multiples of 1/32, and none exceeds 1.
+fn coefficients(intervals: usize) -> impl Iterator<Item = f64> {
+    // The number of intervals with the weights h / 3 (1, 4, 2, 4, ..., 2, 4, 1)
+    let composite = if intervals.is_multiple_of(2) {
+        intervals
+    } else {
+        intervals - 3
+    };
+    (0..=intervals).map(move |i| {
+        let third = if i > composite || composite == 0 {
+            0.0
+        } else if i == 0 || i == composite {
+            0.25
+        } else if i.is_multiple_of(2) {
+            0.5
+        } else {
+            1.0
+        };
+        let eighth = if i < composite || composite == intervals {
+            0.0
+        } else if i == composite || i == intervals {
+            0.281_25
+        } else {
+            0.843_75
+        };
+        third + eighth
+    })
+}
+
+/// `p q / divisor` for double-double values `p` and `q`, rounded once.
+fn scaled(p: (f64, f64), q: (f64, f64), divisor: f64) -> f64 {
+    let (t, t_err) = two_prod_fma(p.0, q.0);
+    let t_lo = t_err + (p.0 * q.1 + p.1 * q.0);
+    let quotient = t / divisor;
+    quotient + (fma_f64(-quotient, divisor, t) + t_lo) / divisor
+}
+
+/// Weights of the composite Simpson rule with `intervals >= 2` equal intervals on `[a, b]`, one
+/// for each of the `intervals + 1` nodes.
 ///
-/// The vector has `intervals + 1` entries and sums to `b - a` in exact
-/// arithmetic. An even `intervals` is equation 3.5.7. An odd `intervals` closes
-/// with the four-node Newton–Cotes weights on the last three panels.
+/// Every weight is within `0.501 ULP` of its exact value for the given `a` and `b`.
 pub fn simpson_weights_certified(
     intervals: usize,
     a: f64,
@@ -42,61 +76,37 @@ pub fn simpson_weights_certified(
     if intervals < 2 {
         return Err(SimpsonError::Intervals);
     }
-    if !a.is_finite() || !b.is_finite() {
+    let length = two_sum(b, -a);
+    if !length.0.is_finite() {
         return Err(SimpsonError::NonFinite);
     }
-    let h = (b - a) / intervals as f64;
-    if !h.is_finite() {
-        return Err(SimpsonError::NonFinite);
-    }
-    let mut weights = alloc::vec![0.0; intervals + 1];
-    let (body, close) = if intervals.is_multiple_of(2) {
-        (intervals, None)
-    } else {
-        (intervals - 3, Some(intervals - 3))
-    };
-    if body > 0 {
-        let scale = h / 3.0;
-        for (i, weight) in weights.iter_mut().enumerate().take(body + 1) {
-            let coefficient = if i == 0 || i == body {
-                1.0
-            } else if !i.is_multiple_of(2) {
-                4.0
-            } else {
-                2.0
-            };
-            *weight = coefficient * scale;
-        }
-    }
-    if let Some(start) = close {
-        let scale = 3.0 * h / 8.0;
-        for (offset, coefficient) in [1.0, 3.0, 3.0, 1.0].into_iter().enumerate() {
-            weights[start + offset] += coefficient * scale;
-        }
-    }
-    Ok(weights)
+    let divisor = 0.75 * intervals as f64;
+    Ok(coefficients(intervals)
+        .map(|c| scaled((c, 0.0), length, divisor))
+        .collect())
 }
 
-/// Composite Simpson sum of equally spaced `samples`.
+/// Composite Simpson sum of at least three equally spaced `samples` with the distance
+/// `spacing`: the integral of a function over the interval between the first and the last one.
 ///
-/// `samples.len() - 1` is the number of intervals and `spacing` is the step.
-/// The weights are [`simpson_weights_certified`] on an interval of that length,
-/// and the products are accumulated by [`Sum2`].
+/// The terms are added in twice the working precision and the result is rounded once. Against
+/// the exact sum for the given samples and spacing its error is at most `0.501 ULP`, plus
+/// `2 (n u)^2` times the sum of the absolute values of the terms, for `n` samples and
+/// `u = 2^-53`.
 pub fn simpson_sum_certified(samples: &[f64], spacing: f64) -> Result<f64, SimpsonError> {
     if samples.len() < 3 {
         return Err(SimpsonError::Intervals);
     }
-    if !spacing.is_finite() || samples.iter().any(|sample| !sample.is_finite()) {
-        return Err(SimpsonError::NonFinite);
+    let mut sum = Sum2::new();
+    for (c, &sample) in coefficients(samples.len() - 1).zip(samples) {
+        sum.add_prod(c, sample);
     }
-    let intervals = samples.len() - 1;
-    let end = spacing * intervals as f64;
-    let weights = simpson_weights_certified(intervals, 0.0, end)?;
-    let mut acc = Sum2::new();
-    for (weight, sample) in weights.iter().zip(samples) {
-        acc.add_prod(*weight, *sample);
+    let result = scaled(sum.normalized(), (spacing, 0.0), 0.75);
+    if result.is_finite() {
+        Ok(result)
+    } else {
+        Err(SimpsonError::NonFinite)
     }
-    Ok(acc.value())
 }
 
 #[cfg(test)]
@@ -104,90 +114,112 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
+    use crate::cert::exact_dot_f64;
 
-    fn ulp(y: f64) -> f64 {
-        y.abs().next_up() - y.abs()
+    /// The number of intervals that the rule with the weights `h / 3 (1, 4, ..., 4, 1)` covers.
+    fn composite(n: usize) -> usize {
+        if n.is_multiple_of(2) { n } else { n - 3 }
     }
 
+    /// On an interval of length `24 n` the weights are integers: 8 times `1, 4, 2, ...` and 9
+    /// times `1, 3, 3, 1`.
     #[test]
-    fn even_intervals_use_the_one_third_weights() {
-        let weights = simpson_weights_certified(4, 0.0, 2.0).unwrap();
-        let h = 0.5;
-        let scale = h / 3.0;
-        let expected = [scale, 4.0 * scale, 2.0 * scale, 4.0 * scale, scale];
-        assert_eq!(weights, expected);
+    fn weights_are_the_integers_of_the_two_rules() {
+        let rows: [&[f64]; 6] = [
+            &[8.0, 32.0, 8.0],
+            &[9.0, 27.0, 27.0, 9.0],
+            &[8.0, 32.0, 16.0, 32.0, 8.0],
+            &[8.0, 32.0, 17.0, 27.0, 27.0, 9.0],
+            &[8.0, 32.0, 16.0, 32.0, 16.0, 32.0, 8.0],
+            &[8.0, 32.0, 16.0, 32.0, 17.0, 27.0, 27.0, 9.0],
+        ];
+        for (n, expected) in (2..).zip(rows) {
+            let length = 24.0 * n as f64;
+            let weights = simpson_weights_certified(n, -length, 0.0).unwrap();
+            assert_eq!(weights, expected);
+        }
     }
 
+    /// `24 n w - c (b - a)` for the integer `c` that belongs to the weight `w`, without rounding
+    /// before the last operation.
     #[test]
-    fn three_intervals_use_the_three_eighths_weights() {
-        let weights = simpson_weights_certified(3, -1.0, 2.0).unwrap();
-        let h = 1.0;
-        let scale = 3.0 * h / 8.0;
-        assert_eq!(weights, [scale, 3.0 * scale, 3.0 * scale, scale]);
+    fn weights_are_rounded_once() {
+        for (a, b) in [(0.1, 0.7), (-1.0 / 3.0, 1e-9), (1e16, -3.0), (2.5, 2.6)] {
+            for n in [2, 3, 4, 5, 9, 100, 101] {
+                let denominator = 24.0 * n as f64;
+                let integers = simpson_weights_certified(n, 0.0, denominator).unwrap();
+                let weights = simpson_weights_certified(n, a, b).unwrap();
+                for (w, c) in weights.into_iter().zip(integers) {
+                    let error = exact_dot_f64(&[denominator, -c, c], &[w, b, a]) / denominator;
+                    let ulp = w.abs().next_up() - w.abs();
+                    assert!(error.abs() <= 0.501 * ulp, "[{a}, {b}], {n}: {error:e}");
+                }
+            }
+        }
     }
 
+    /// Integer samples have an exact weighted sum, and the result is its quotient by 24. The
+    /// integral of a cubic comes out, and that of `t^4` with the known errors of the two rules:
+    /// `4/15` for two intervals and `9/10` for three.
     #[test]
-    fn an_odd_count_joins_the_two_rules_at_the_shared_node() {
-        let weights = simpson_weights_certified(5, 0.0, 5.0).unwrap();
-        let h = 1.0;
-        let third = h / 3.0;
-        let eighth = 3.0 * h / 8.0;
-        assert_eq!(weights[0], third);
-        assert_eq!(weights[1], 4.0 * third);
-        assert_eq!(weights[2], third + eighth);
-        assert_eq!(weights[3], 3.0 * eighth);
-        assert_eq!(weights[4], 3.0 * eighth);
-        assert_eq!(weights[5], eighth);
-    }
+    fn polynomials_have_their_integrals_up_to_degree_three() {
+        for n in 2..=200_usize {
+            let samples = |f: fn(f64) -> f64| -> Vec<f64> {
+                (0..=n).map(|t| f(t as f64)).collect::<Vec<f64>>()
+            };
+            let t = n as f64;
+            let cubic = samples(|t| ((t - 2.0) * t + 3.0) * t - 5.0);
+            let integral = (((3.0 * t - 8.0) * t + 18.0) * t - 60.0) * t / 12.0;
+            assert_eq!(simpson_sum_certified(&cubic, 1.0), Ok(integral), "n = {n}");
 
-    #[test]
-    fn cubics_come_back_for_both_parities() {
-        let cubic = |t: f64| 0.5 * t * t * t - 0.25 * t * t + 2.0 * t - 1.0;
-        let primitive = |t: f64| 0.125 * t * t * t * t - t * t * t / 12.0 + t * t - t;
-        let exact = primitive(1.0) - primitive(0.0);
-        // Largest error printed by
-        // `cargo +1.89.0 test -p rgsafemath-core --lib cubics_come_back_for_both_parities -- --nocapture`
-        // before this bound: 22 ULP at 3 intervals. The counts 2, 4, 5 and 8 printed
-        // 11, 11, 10 and 11. The gap is the rounding of `h/3` and `3h/8`.
-        let bound = 22.0;
-        for intervals in [2_usize, 3, 4, 5, 8] {
-            let h = 1.0 / intervals as f64;
-            let samples: Vec<f64> = (0..=intervals).map(|i| cubic(h * i as f64)).collect();
-            let got = simpson_sum_certified(&samples, h).unwrap();
-            let err = ((got - exact) / ulp(exact)).abs();
-            assert!(err <= bound, "{intervals}: {err} ULP");
+            let quartic = samples(|t| t * t * t * t);
+            let excess = 4.0 * composite(n) as f64 + if n % 2 == 1 { 27.0 } else { 0.0 };
+            let expected = (6.0 * t * t * t * t * t + excess) / 30.0;
+            assert_eq!(
+                simpson_sum_certified(&quartic, 1.0),
+                Ok(expected),
+                "n = {n}"
+            );
         }
     }
 
     #[test]
-    fn fewer_than_two_intervals_and_non_finite_values_are_refused() {
+    fn terms_that_cancel_leave_the_small_one() {
+        let large = (1_u64 << 60) as f64;
         assert_eq!(
-            simpson_weights_certified(1, 0.0, 1.0),
-            Err(SimpsonError::Intervals)
+            simpson_sum_certified(&[large, 1.0, -large], 1.0),
+            Ok(4.0 / 3.0)
         );
-        assert_eq!(
-            simpson_weights_certified(0, 0.0, 1.0),
-            Err(SimpsonError::Intervals)
-        );
-        assert_eq!(
-            simpson_weights_certified(2, f64::NAN, 1.0),
-            Err(SimpsonError::NonFinite)
-        );
-        assert_eq!(
-            simpson_weights_certified(2, 0.0, f64::INFINITY),
-            Err(SimpsonError::NonFinite)
-        );
-        assert_eq!(
-            simpson_sum_certified(&[1.0, 2.0], 0.1),
-            Err(SimpsonError::Intervals)
-        );
-        assert_eq!(
-            simpson_sum_certified(&[1.0, 2.0, f64::NAN], 0.1),
-            Err(SimpsonError::NonFinite)
-        );
-        assert_eq!(
-            simpson_sum_certified(&[1.0, 2.0, 3.0], f64::NEG_INFINITY),
-            Err(SimpsonError::NonFinite)
-        );
+    }
+
+    #[test]
+    fn too_few_intervals_and_numbers_that_are_not_finite_are_refused() {
+        for n in [0, 1] {
+            assert_eq!(
+                simpson_weights_certified(n, 0.0, 1.0),
+                Err(SimpsonError::Intervals)
+            );
+            assert_eq!(
+                simpson_sum_certified(&[1.0, 2.0][..=n], 0.5),
+                Err(SimpsonError::Intervals)
+            );
+        }
+        for (a, b) in [(f64::NAN, 1.0), (0.0, f64::INFINITY), (f64::MIN, f64::MAX)] {
+            assert_eq!(
+                simpson_weights_certified(2, a, b),
+                Err(SimpsonError::NonFinite)
+            );
+        }
+        for (sample, spacing) in [
+            (f64::NAN, 0.5),
+            (f64::INFINITY, 0.5),
+            (1.0, f64::NEG_INFINITY),
+            (f64::MAX, 8.0),
+        ] {
+            assert_eq!(
+                simpson_sum_certified(&[1.0, 2.0, sample], spacing),
+                Err(SimpsonError::NonFinite)
+            );
+        }
     }
 }

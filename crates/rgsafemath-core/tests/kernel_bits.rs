@@ -833,15 +833,13 @@ fn functions_of_several_arguments_return_the_recorded_bits() {
     let digest = box_digest(&boxes, |[p, nu]| [rg::student_t_quantile_certified(p, nu)]);
     rows.push(("student_t_quantile_certified", digest));
 
-    let mut simpson = Digest::new();
-    for intervals in 2..=8 {
-        let weights =
-            rg::simpson_weights_certified(intervals, 0.0, intervals as f64).expect("weights");
-        simpson.extend(&weights);
-        let samples: Vec<f64> = (0..=intervals).map(|i| i as f64).collect();
-        simpson.push(rg::simpson_sum_certified(&samples, 1.0).expect("sum"));
+    let (mut weights, mut sums) = (Digest::new(), Digest::new());
+    for n in 2..40 {
+        weights.extend(&rg::simpson_weights_certified(n, -0.1, 0.7).expect("weights"));
+        sums.push(rg::simpson_sum_certified(&vector(n as u64, n + 1), 0.1).expect("sum"));
     }
-    rows.push(("simpson_weights_certified", simpson.0));
+    rows.push(("simpson_weights_certified", weights.0));
+    rows.push(("simpson_sum_certified", sums.0));
 
     const BITS: &[(&str, u64)] = &[
         ("ln_beta_certified", 0xa37c_084f_7f32_7c6a),
@@ -849,7 +847,8 @@ fn functions_of_several_arguments_return_the_recorded_bits() {
         ("student_t_sf_certified", 0xd7e1_8e0d_268e_fc7a),
         ("student_t_cdf_certified", 0xa532_69f6_ca96_272f),
         ("student_t_quantile_certified", 0xc3fd_b420_ba9a_32f9),
-        ("simpson_weights_certified", 0xedd8_0acb_14a2_b411),
+        ("simpson_weights_certified", 0x86d9_d29e_6db0_751e),
+        ("simpson_sum_certified", 0xc390_03c5_ea74_6741),
     ];
     assert_table(BITS, &rows);
 }

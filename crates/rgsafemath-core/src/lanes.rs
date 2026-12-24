@@ -1540,6 +1540,82 @@ pub(crate) mod wasm {
         f64x2_extract_lane::<N>(v)
     }
 
+    /// Exponent field of both `f64` lanes, in i32 lanes 0 and 1.
+    #[inline(always)]
+    fn exp_field(value: v128) -> v128 {
+        let hi = i32x4_shuffle::<1, 3, 1, 3>(value, value);
+        i32x4_shr(v128_and(hi, i32x4_splat(0x7fff_ffff)), 20)
+    }
+
+    #[inline(always)]
+    fn both_in_range(value: v128, lo: i32, span: i32) -> bool {
+        let exp = exp_field(value);
+        let ge = i32x4_ge(exp, i32x4_splat(lo));
+        let le = i32x4_le(i32x4_sub(exp, i32x4_splat(lo)), i32x4_splat(span));
+        i32x4_all_true(v128_and(ge, le))
+    }
+
+    /// `fma(a, b, c)` for both lanes when every factor is inside the Dekker band
+    /// and the addend is inside the software-FMA band. The arithmetic is the
+    /// in-range body of [`exact_fma_ro`]. A lane outside that body returns
+    /// `None`, and the caller uses [`fma_f64`].
+    #[inline(always)]
+    fn fma_lanes(a: v128, b: v128, c: v128) -> Option<v128> {
+        // Unbiased exponents [-400, 400]. Zero, NaN, and infinity fall through.
+        if !both_in_range(a, 623, 800) || !both_in_range(b, 623, 800) {
+            return None;
+        }
+        let c0 = i32x4_extract_lane::<0>(exp_field(c));
+        let c1 = i32x4_extract_lane::<1>(exp_field(c));
+        let c_ok = |exp: i32, value: f64| value == 0.0 || (124..=1922).contains(&exp);
+        if !c_ok(c0, lane_f64::<0>(c)) || !c_ok(c1, lane_f64::<1>(c)) {
+            return None;
+        }
+        let p = f64x2_mul(a, b);
+        let splitter = f64x2_splat(134_217_729.0);
+        let ca = f64x2_mul(splitter, a);
+        let cb = f64x2_mul(splitter, b);
+        let ah = f64x2_sub(ca, f64x2_sub(ca, a));
+        let al = f64x2_sub(a, ah);
+        let bh = f64x2_sub(cb, f64x2_sub(cb, b));
+        let bl = f64x2_sub(b, bh);
+        let mut err = f64x2_sub(f64x2_mul(ah, bh), p);
+        err = f64x2_add(err, f64x2_mul(ah, bl));
+        err = f64x2_add(err, f64x2_mul(al, bh));
+        let pe = f64x2_add(err, f64x2_mul(al, bl));
+        let (s, t) = {
+            let sum = f64x2_add(c, p);
+            let z = f64x2_sub(sum, c);
+            let e = f64x2_add(f64x2_sub(c, f64x2_sub(sum, z)), f64x2_sub(p, z));
+            (sum, e)
+        };
+        let (v, ve) = {
+            let sum = f64x2_add(t, pe);
+            let z = f64x2_sub(sum, t);
+            let e = f64x2_add(f64x2_sub(t, f64x2_sub(sum, z)), f64x2_sub(pe, z));
+            (sum, e)
+        };
+        let ve_nz = f64x2_ne(ve, f64x2_splat(0.0));
+        let lsb0 = i64x2_eq(v128_and(v, i64x2_splat(1)), i64x2_splat(0));
+        let inexact = v128_and(ve_nz, lsb0);
+        let signs_differ = i64x2_ne(
+            v128_and(v128_xor(v, ve), i64x2_splat(i64::MIN)),
+            i64x2_splat(0),
+        );
+        let toward = v128_bitselect(i64x2_splat(-1), i64x2_splat(1), signs_differ);
+        let uv = i64x2_add(v, v128_and(toward, inexact));
+        let y = f64x2_add(s, uv);
+        let y_exp = exp_field(y);
+        if lane_f64::<0>(y) == 0.0
+            || lane_f64::<1>(y) == 0.0
+            || i32x4_extract_lane::<0>(y_exp) == 0
+            || i32x4_extract_lane::<1>(y_exp) == 0
+        {
+            return None;
+        }
+        Some(y)
+    }
+
     impl Lanes for V64x2 {
         #[inline(always)]
         fn splat(v: f64) -> Self {
@@ -1547,6 +1623,9 @@ pub(crate) mod wasm {
         }
         #[inline(always)]
         fn fma(self, b: Self, c: Self) -> Self {
+            if let Some(value) = fma_lanes(self.0, b.0, c.0) {
+                return Self(value);
+            }
             let lo = fma_f64(
                 lane_f64::<0>(self.0),
                 lane_f64::<0>(b.0),

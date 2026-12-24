@@ -27,10 +27,10 @@ use rgsafemath_core::{
     normal_quantile_certified, normal_sf_certified, one_minus_sum,
     output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
     output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
-    phi1_certified, phi2_certified, proves_positive_definite, repro_dot, repro_sum, repro_sum_bf16,
-    repro_sum_f16, sinpi_certified, student_t_cdf_certified, student_t_quantile_certified,
-    student_t_sf_certified, sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_seq, two_prod,
-    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    parallel_workers, phi1_certified, phi2_certified, proves_positive_definite, repro_dot,
+    repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
+    student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
+    sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -229,6 +229,11 @@ pub unsafe extern "C" fn rgsafemath_sum_k(values: *const f64, n: usize, k: usize
         return f64::NAN;
     };
     sum_k(slice, k)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_parallel_workers() -> usize {
+    parallel_workers()
 }
 
 #[unsafe(no_mangle)]

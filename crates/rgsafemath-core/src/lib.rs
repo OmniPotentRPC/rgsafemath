@@ -17,6 +17,8 @@ extern crate alloc;
 
 #[cfg(feature = "std")]
 mod parallel;
+#[cfg(feature = "std")]
+pub use parallel::parallel_workers;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod simd_wasm;

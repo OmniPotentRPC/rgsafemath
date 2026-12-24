@@ -128,7 +128,7 @@ fn add_product(bins: ptr<function, array<I64, 67>>, flags: ptr<function, u32>, a
     let p1 = mul32(ma.x, mb.y);
     let p2 = mul32(ma.y, mb.x);
     let p3 = mul32(ma.y, mb.y);
-    var words: array<u32, 6>;
+    var words = array<u32, 6>();
     for (var i = 0; i < 6; i = i + 1) { words[i] = 0u; }
     add_u32_at(&words, 0, p0.x);
     add_u32_at(&words, 1, p0.y);
@@ -176,7 +176,7 @@ fn add_product(bins: ptr<function, array<I64, 67>>, flags: ptr<function, u32>, a
             *flags = *flags | 32u;
             return;
         }
-        var src: array<u32, 6>;
+        var src = array<u32, 6>();
         for (var i = 0; i < 6; i = i + 1) { src[i] = words[i]; }
         let whole = shift_right >> 5;
         let sh = u32(shift_right & 31);
@@ -202,7 +202,7 @@ fn add_product(bins: ptr<function, array<I64, 67>>, flags: ptr<function, u32>, a
     }
     let limb0 = bit0 >> 5;
     let shift = u32(bit0 & 31);
-    var placed: array<u32, 6>;
+    var placed = array<u32, 6>();
     for (var i = 0; i < 6; i = i + 1) { placed[i] = 0u; }
     if (shift == 0u) {
         for (var i = 0; i < 6; i = i + 1) { placed[i] = words[i]; }
@@ -310,7 +310,7 @@ fn finalize(bins_in: array<I64, 67>, flags: u32) -> vec2<u32> {
     var bins = bins_in;
     normalize(&bins);
     let negative = is_neg(bins[LIMBS - 1]);
-    var mag: array<u32, 67>;
+    var mag = array<u32, 67>();
     var top_extra: u32 = 0u;
     if (!negative) {
         for (var i = 0; i < LIMBS - 1; i = i + 1) {
@@ -445,7 +445,7 @@ fn accum(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (tid >= nthreads) { return; }
     let n = params[0];
     let mode = params[2];
-    var bins: array<I64, 67>;
+    var bins = array<I64, 67>();
     for (var i = 0; i < LIMBS; i = i + 1) { bins[i] = z64(); }
     var flags: u32 = 0u;
     var seen: u32 = 0u;
@@ -469,7 +469,7 @@ fn accum(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nthreads = params[1];
-    var bins: array<I64, 67>;
+    var bins = array<I64, 67>();
     for (var i = 0; i < LIMBS; i = i + 1) { bins[i] = z64(); }
     var flags: u32 = 0u;
     for (var t = 0u; t < nthreads; t = t + 1) {

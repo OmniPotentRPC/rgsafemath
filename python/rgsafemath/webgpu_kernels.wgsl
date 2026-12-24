@@ -189,7 +189,7 @@ fn finalize(state: ptr<function, State>) -> vec2<u32> {
     }
     normalize(state);
     let negative = i64_is_neg((*state).bins[66]);
-    var mag: array<u32, 67>;
+    var mag = array<u32, 67>();
     var top_extra: u32 = 0u;
     if (!negative) {
         for (var i = 0u; i < 66u; i = i + 1u) {
@@ -376,7 +376,7 @@ fn ieee_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     if (is_inf_bits(b)) {
         return b;
     }
-    var state: State;
+    var state = State();
     add_bits(&state, a);
     add_bits(&state, b);
     return finalize(&state);
@@ -416,7 +416,7 @@ fn two_sum_bits(a: vec2<u32>, b: vec2<u32>) -> Pair {
         let s = ieee_add(a, b);
         return Pair(s, knuth_error(a, b, s));
     }
-    var state: State;
+    var state = State();
     add_bits(&state, a);
     add_bits(&state, b);
     let s = finalize(&state);
@@ -460,7 +460,7 @@ fn store_pair(bits: vec2<u32>) {
 @compute @workgroup_size(1)
 fn repro_sum() {
     let n = arrayLength(&xs);
-    var state: State;
+    var state = State();
     if (n == 0u) {
         outp[0] = 0u;
         outp[1] = 0u;

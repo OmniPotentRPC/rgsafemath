@@ -22,6 +22,11 @@ struct Parts {
 const POS_INF: vec2<u32> = vec2<u32>(0u, 0x7ff00000u);
 const NEG_INF: vec2<u32> = vec2<u32>(0u, 0xfff00000u);
 const NEG_QNAN: vec2<u32> = vec2<u32>(0u, 0xfff80000u);
+const F64_OP_ADD: u32 = 1u;
+const F64_OP_SUB: u32 = 2u;
+const F64_OP_MUL: u32 = 3u;
+const F64_OP_FMA: u32 = 4u;
+const F64_OP_NEG: u32 = 5u;
 const F64_ZERO: vec2<u32> = vec2<u32>(0u, 0u);
 const F64_ONE: vec2<u32> = vec2<u32>(0u, 0x3ff00000u);
 const F64_TWO: vec2<u32> = vec2<u32>(0u, 0x40000000u);
@@ -203,7 +208,7 @@ fn msb32(x: u32) -> u32 {
 }
 
 fn wide_zero() -> Wide {
-    var w: Wide;
+    var w = Wide();
     return w;
 }
 
@@ -223,7 +228,7 @@ fn wide_top(a: Wide) -> i32 {
 }
 
 fn wide_mant(lo: u32, hi: u32) -> Wide {
-    var w: Wide;
+    var w = Wide();
     w.w[0] = lo;
     w.w[1] = hi;
     return w;
@@ -234,7 +239,7 @@ fn wide_shl(a: Wide, n: u32) -> Wide {
     if (n >= 256u) { return wide_zero(); }
     let words = n >> 5u;
     let bits = n & 31u;
-    var out: Wide;
+    var out = Wide();
     for (var i = 0; i < 8; i = i + 1) {
         let src = i - i32(words);
         if (src >= 0) {
@@ -256,7 +261,7 @@ fn wide_shr(a: Wide, n: u32) -> Wide {
     if (n >= 256u) { return wide_zero(); }
     let words = n >> 5u;
     let bits = n & 31u;
-    var out: Wide;
+    var out = Wide();
     for (var i = 0; i < 8; i = i + 1) {
         let src = i + i32(words);
         if (src < 8) {
@@ -313,7 +318,7 @@ fn wide_ge(a: Wide, b: Wide) -> bool {
 }
 
 fn wide_add(a: Wide, b: Wide) -> Wide {
-    var out: Wide;
+    var out = Wide();
     var carry = 0u;
     for (var i = 0u; i < 8u; i = i + 1u) {
         let sum = a.w[i] + b.w[i];
@@ -327,7 +332,7 @@ fn wide_add(a: Wide, b: Wide) -> Wide {
 }
 
 fn wide_sub(a: Wide, b: Wide) -> Wide {
-    var out: Wide;
+    var out = Wide();
     var borrow = 0u;
     for (var i = 0u; i < 8u; i = i + 1u) {
         let aa = a.w[i];
@@ -453,7 +458,7 @@ fn round_pack(sign: u32, exp_in: i32, mag_in: Wide, sticky_in: bool) -> vec2<u32
         }
         let top = wide_top(mag);
         let exp_unb = exp_lsb + top;
-        var ulp: i32;
+        var ulp = 0;
         if (exp_unb >= -1022) {
             ulp = top - 52;
         } else {
@@ -562,10 +567,10 @@ fn mul53(alo: u32, ahi: u32, blo: u32, bhi: u32) -> Wide {
     let b1 = blo >> 16u;
     let b2 = bhi & 0xffffu;
     let b3 = bhi >> 16u;
-    var out: Wide;
+    var out = Wide();
     // Accumulate 16-bit partial products into 8 limbs of 32, via a 16-slot scratch in the limbs.
     // p[i+j] += ai * bj, with carry.
-    var slot: array<u32, 8>;
+    var slot = array<u32, 8>();
     let av = array<u32, 4>(a0, a1, a2, a3);
     let bv = array<u32, 4>(b0, b1, b2, b3);
     for (var i = 0u; i < 4u; i = i + 1u) {
@@ -622,7 +627,7 @@ fn f64_div(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     let pb = parts_of(b);
     let mb = vec2<u32>(pb.mlo, pb.mhi);
     var rem = vec2<u32>(0u, 0u);
-    var q: Wide;
+    var q = Wide();
     for (var bit = 180; bit >= 0; bit = bit - 1) {
         var incoming = 0u;
         if (bit >= 128) {
@@ -675,8 +680,8 @@ fn f64_fma(a: vec2<u32>, b: vec2<u32>, c: vec2<u32>) -> vec2<u32> {
     let window = top - 250;
     let sp = exp_p - window;
     let sc = pc.exp - window;
-    var pv: Wide;
-    var cv: Wide;
+    var pv = Wide();
+    var cv = Wide();
     if (sp >= 0) { pv = wide_shl(prod, u32(sp)); } else { pv = wide_shr(prod, u32(-sp)); }
     if (sc >= 0) { cv = wide_shl(cmag, u32(sc)); } else { cv = wide_shr(cmag, u32(-sc)); }
     if (sign_p == pc.sign) {
@@ -793,11 +798,12 @@ fn f64_ge(a: vec2<u32>, b: vec2<u32>) -> bool {
 // @f64-split
 // One call to each soft-float operation. Inlining a 16-wide tree dropped the device.
 fn f64_apply(op: u32, a: vec2<u32>, b: vec2<u32>, c: vec2<u32>) -> vec2<u32> {
-    if (op == 1u) { return f64_add(a, b); }
-    if (op == 2u) { return f64_sub(a, b); }
-    if (op == 3u) { return f64_mul(a, b); }
-    if (op == 4u) { return f64_fma(a, b, c); }
-    return f64_neg(a);
+    if (op == F64_OP_ADD) { return f64_add(a, b); }
+    if (op == F64_OP_SUB) { return f64_sub(a, b); }
+    if (op == F64_OP_MUL) { return f64_mul(a, b); }
+    if (op == F64_OP_FMA) { return f64_fma(a, b, c); }
+    if (op == F64_OP_NEG) { return f64_neg(a); }
+    return NEG_QNAN;
 }
 
 fn mem_f64(index: u32) -> vec2<u32> {
@@ -814,19 +820,24 @@ fn dot2_lanes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = mem[0];
     if (mode == 0u && k >= 16u) { return; }
     if (mode == 1u && k != 0u) { return; }
-    var prod_op = array<u32, 11>(3u, 5u, 4u, 1u, 2u, 2u, 2u, 2u, 1u, 1u, 1u);
+    var prod_op = array<u32, 11>(
+        F64_OP_MUL, F64_OP_NEG, F64_OP_FMA, F64_OP_ADD, F64_OP_SUB, F64_OP_SUB,
+        F64_OP_SUB, F64_OP_SUB, F64_OP_ADD, F64_OP_ADD, F64_OP_ADD
+    );
     var prod_a = array<u32, 11>(2u, 4u, 2u, 0u, 7u, 7u, 0u, 4u, 10u, 12u, 1u);
     var prod_b = array<u32, 11>(3u, 0u, 3u, 4u, 0u, 8u, 9u, 8u, 11u, 6u, 13u);
     var prod_c = array<u32, 11>(0u, 0u, 5u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     var prod_dst = array<u32, 11>(4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 1u);
-    var merge_op = array<u32, 8>(1u, 2u, 2u, 2u, 2u, 1u, 1u, 1u);
+    var merge_op = array<u32, 8>(
+        F64_OP_ADD, F64_OP_SUB, F64_OP_SUB, F64_OP_SUB, F64_OP_SUB, F64_OP_ADD, F64_OP_ADD, F64_OP_ADD
+    );
     var merge_a = array<u32, 8>(0u, 7u, 7u, 0u, 2u, 10u, 12u, 1u);
     var merge_b = array<u32, 8>(2u, 0u, 8u, 9u, 8u, 11u, 3u, 13u);
     var merge_c = array<u32, 8>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
     var merge_dst = array<u32, 8>(7u, 8u, 9u, 10u, 11u, 12u, 13u, 1u);
-    var reg: array<vec2<u32>, 16>;
-    var ls: array<vec2<u32>, 16>;
-    var lc: array<vec2<u32>, 16>;
+    var reg = array<vec2<u32>, 16>();
+    var ls = array<vec2<u32>, 16>();
+    var lc = array<vec2<u32>, 16>();
     var a0s = F64_ZERO;
     var a0c = F64_ZERO;
     var a1s = F64_ZERO;
@@ -1031,7 +1042,7 @@ struct Regs {
 fn binary64_prog() {
     let nins = mem[0];
     let data_off = mem[1];
-    var regs: Regs;
+    var regs = Regs();
     var pc = 0u;
     var steps = 0u;
     loop {

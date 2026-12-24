@@ -72,114 +72,55 @@ try {
     console.error(errors.map((message) => `${message.lineNum}: ${message.message}`).join("\n"));
     process.exit(2);
   }
-  const pipeline = device.createComputePipeline({
-    layout: "auto",
-    compute: { module, entryPoint },
-  });
+  const parallel = entryPoint === "sum2_par";
+  const entryNames = parallel
+    ? ["sum2_par_fill", "sum2_par_merge", "sum2_par_tail"]
+    : [entryPoint];
+  const pipelines = entryNames.map((name) =>
+    device.createComputePipeline({
+      layout: "auto",
+      compute: { module, entryPoint: name },
+    }),
+  );
+  const pipeline = pipelines[0];
   const outBytes = entryPoint === "prog_main" ? 12 : 8;
   const parts = [];
-  const sum2Cover = (n) => {
-    if (n < 8) return 0;
-    if (n < 16) return 8;
-    const blocks = Math.floor(n / 16) * 16;
-    return n - blocks >= 8 ? blocks + 8 : blocks;
-  };
-  const sum2FoldWords = (n) => {
-    const pairs = [];
-    if (n >= 16) {
-      for (let lane = 0; lane < 8; lane += 1) pairs.push(lane, 8 + lane);
-    }
-    if (n >= 8) {
-      for (let k = 0; k < 4; k += 1) pairs.push(k, k + 4);
-      pairs.push(0, 2, 1, 3, 0, 1);
-    }
-    return new Uint32Array([pairs.length / 2, ...pairs]);
-  };
-  const pipelines = new Map();
-  const entryPipe = async (entry) => {
-    if (pipelines.has(entry)) return pipelines.get(entry);
-    const made = device.createComputePipeline({
-      layout: "auto",
-      compute: { module, entryPoint: entry },
-    });
-    pipelines.set(entry, made);
-    return made;
-  };
   for (const input of inputs) {
-    if (entryPoint === "sum2_par") {
-      const n = input.byteLength / 8;
-      const partial = Buffer.alloc(320);
-      partial.writeUInt32LE(sum2Cover(n), 64 * 4);
+    if (parallel) {
+      const stateBytes = 320;
       const partialBuf = device.createBuffer({
-        size: partial.byteLength,
+        size: stateBytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
       });
       const inBuf = device.createBuffer({
         size: input.byteLength,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
-      device.queue.writeBuffer(partialBuf, 0, partial);
+      device.queue.writeBuffer(partialBuf, 0, new Uint8Array(stateBytes));
       device.queue.writeBuffer(inBuf, 0, input);
-      if (n >= 8) {
-        const acc = await entryPipe("sum2_par");
-        const accBind = device.createBindGroup({
-          layout: acc.getBindGroupLayout(0),
+      const binds = pipelines.map((pipe) =>
+        device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: inBuf } },
             { binding: 1, resource: { buffer: partialBuf } },
           ],
-        });
-        const accEnc = device.createCommandEncoder();
-        const accPass = accEnc.beginComputePass();
-        accPass.setPipeline(acc);
-        accPass.setBindGroup(0, accBind);
-        accPass.dispatchWorkgroups(1);
-        accPass.end();
-        device.queue.submit([accEnc.finish()]);
-        await device.queue.onSubmittedWorkDone();
-        const foldWords = Buffer.from(sum2FoldWords(n).buffer);
-        const foldBuf = device.createBuffer({
-          size: foldWords.byteLength,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        });
-        device.queue.writeBuffer(foldBuf, 0, foldWords);
-        const fold = await entryPipe("sum2_fold");
-        const foldBind = device.createBindGroup({
-          layout: fold.getBindGroupLayout(0),
-          entries: [
-            { binding: 1, resource: { buffer: partialBuf } },
-            { binding: 2, resource: { buffer: foldBuf } },
-          ],
-        });
-        const foldEnc = device.createCommandEncoder();
-        const foldPass = foldEnc.beginComputePass();
-        foldPass.setPipeline(fold);
-        foldPass.setBindGroup(0, foldBind);
-        foldPass.dispatchWorkgroups(1);
-        foldPass.end();
-        device.queue.submit([foldEnc.finish()]);
-        await device.queue.onSubmittedWorkDone();
-      }
-      const fin = await entryPipe("sum2_finish");
-      const finBind = device.createBindGroup({
-        layout: fin.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: inBuf } },
-          { binding: 1, resource: { buffer: partialBuf } },
-        ],
-      });
+        }),
+      );
       const readBuf = device.createBuffer({
         size: 8,
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
       });
-      const finEnc = device.createCommandEncoder();
-      const finPass = finEnc.beginComputePass();
-      finPass.setPipeline(fin);
-      finPass.setBindGroup(0, finBind);
-      finPass.dispatchWorkgroups(1);
-      finPass.end();
-      finEnc.copyBufferToBuffer(partialBuf, 0, readBuf, 0, 8);
-      device.queue.submit([finEnc.finish()]);
+      const encoder = device.createCommandEncoder();
+      pipelines.forEach((pipe, index) => {
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe);
+        pass.setBindGroup(0, binds[index]);
+        pass.dispatchWorkgroups(entryNames[index] === "sum2_par_fill" ? 4 : 1);
+        pass.end();
+      });
+      encoder.copyBufferToBuffer(partialBuf, 0, readBuf, 0, 8);
+      device.queue.submit([encoder.finish()]);
       await device.queue.onSubmittedWorkDone();
       await readBuf.mapAsync(GPUMapMode.READ);
       parts.push(Buffer.from(new Uint8Array(readBuf.getMappedRange())));

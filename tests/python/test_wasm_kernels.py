@@ -89,8 +89,13 @@ def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
     assert "outp[2] = 1u" in tail
     assert "outp[2] = 0u" in shader
     kernels = (root / "python" / "rgsafemath" / "webgpu_kernels.wgsl").read_text()
-    assert "fn sum2_par(" in kernels
-    assert "workgroup_size(2)" in kernels
+    assert "fn sum2_par_fill(" in kernels
+    assert "fn sum2_par_merge(" in kernels
+    assert "fn sum2_par_tail(" in kernels
+    assert "workgroup_size(4)" in kernels
+    assert "wid.x * 4u" in kernels
+    assert "fn sum2_par_fill4(" not in kernels
+    assert "workgroup_size(2)" not in kernels
     page = (root / "python" / "rgsafemath" / "webgpu.py").read_text()
     assert "one array at a time" not in page
     from rgsafemath.webgpu_prog import execute, program_dot2

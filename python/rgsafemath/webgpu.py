@@ -206,25 +206,8 @@ def _browser_pipeline(device, shader: Path, entry: str):
     return pipeline
 
 
-def _sum2_cover(n: int) -> int:
-    if n < 8:
-        return 0
-    if n < 16:
-        return 8
-    blocks = (n // 16) * 16
-    return blocks + 8 if n - blocks >= 8 else blocks
-
-
-def _sum2_fold_words(n: int) -> bytes:
-    pairs: list[int] = []
-    if n >= 16:
-        for lane in range(8):
-            pairs.extend((lane, 8 + lane))
-    if n >= 8:
-        for lane in range(4):
-            pairs.extend((lane, lane + 4))
-        pairs.extend((0, 2, 1, 3, 0, 1))
-    return np.asarray([len(pairs) // 2, *pairs], dtype=np.uint32).tobytes()
+_PAR_STEPS = ("sum2_par_fill", "sum2_par_merge", "sum2_par_tail")
+_PAR_BYTES = 320
 
 
 def _browser_bytes(payload: bytes):
@@ -246,71 +229,40 @@ def _browser_storage(device, payload: bytes, usage: int):
     return buffer
 
 
-def _browser_submit(device, pipeline, entries: list[dict]) -> None:
+def _browser_sum2_par(shader: Path, payloads: list[bytes]) -> list[np.float64]:
+    """Fill, merge, and tail in one submit. The result is the first 8 bytes."""
+    from js import GPUBufferUsage, GPUMapMode, Uint8Array
     from pyodide.ffi import run_sync, to_js
 
-    bind = device.createBindGroup(
-        _js_dict({"layout": pipeline.getBindGroupLayout(0), "entries": entries})
-    )
-    encoder = device.createCommandEncoder()
-    pass_ = encoder.beginComputePass()
-    pass_.setPipeline(pipeline)
-    pass_.setBindGroup(0, bind)
-    pass_.dispatchWorkgroups(1)
-    pass_.end()
-    device.queue.submit(to_js([encoder.finish()]))
-    run_sync(device.queue.onSubmittedWorkDone())
-
-
-def _browser_sum2_par(shader: Path, payloads: list[bytes]) -> list[np.float64]:
-    """Lane partials, the runtime merge list, then the scalar tail."""
-    from js import GPUBufferUsage, GPUMapMode, Uint8Array
-    from pyodide.ffi import run_sync
-
     device = _browser_device()
-    acc = _browser_pipeline(device, shader, "sum2_par")
-    fold = _browser_pipeline(device, shader, "sum2_fold")
-    finish = _browser_pipeline(device, shader, "sum2_finish")
+    pipelines = [_browser_pipeline(device, shader, step) for step in _PAR_STEPS]
     values: list[np.float64] = []
     for payload in payloads:
-        n = len(payload) // 8
-        header = bytearray(320)
-        header[256:260] = _sum2_cover(n).to_bytes(4, "little")
+        data = _browser_storage(device, payload, GPUBufferUsage.STORAGE)
         partial = _browser_storage(
             device,
-            bytes(header),
+            bytes(_PAR_BYTES),
             GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
         )
-        data = _browser_storage(device, payload, GPUBufferUsage.STORAGE)
-        if n >= 8:
-            _browser_submit(
-                device,
-                acc,
-                [
-                    {"binding": 0, "resource": {"buffer": data}},
-                    {"binding": 1, "resource": {"buffer": partial}},
-                ],
+        encoder = device.createCommandEncoder()
+        for step, pipeline in zip(_PAR_STEPS, pipelines):
+            bind = device.createBindGroup(
+                _js_dict(
+                    {
+                        "layout": pipeline.getBindGroupLayout(0),
+                        "entries": [
+                            {"binding": 0, "resource": {"buffer": data}},
+                            {"binding": 1, "resource": {"buffer": partial}},
+                        ],
+                    }
+                )
             )
-            fold_buf = _browser_storage(
-                device, _sum2_fold_words(n), GPUBufferUsage.STORAGE
-            )
-            _browser_submit(
-                device,
-                fold,
-                [
-                    {"binding": 1, "resource": {"buffer": partial}},
-                    {"binding": 2, "resource": {"buffer": fold_buf}},
-                ],
-            )
-            fold_buf.destroy()
-        _browser_submit(
-            device,
-            finish,
-            [
-                {"binding": 0, "resource": {"buffer": data}},
-                {"binding": 1, "resource": {"buffer": partial}},
-            ],
-        )
+            pass_ = encoder.beginComputePass()
+            pass_.setPipeline(pipeline)
+            pass_.setBindGroup(0, bind)
+            # Fill is four workgroups. Merge and tail are one.
+            pass_.dispatchWorkgroups(4 if step == "sum2_par_fill" else 1)
+            pass_.end()
         read_buf = device.createBuffer(
             _js_dict(
                 {
@@ -319,10 +271,7 @@ def _browser_sum2_par(shader: Path, payloads: list[bytes]) -> list[np.float64]:
                 }
             )
         )
-        encoder = device.createCommandEncoder()
         encoder.copyBufferToBuffer(partial, 0, read_buf, 0, 8)
-        from pyodide.ffi import to_js
-
         device.queue.submit(to_js([encoder.finish()]))
         run_sync(device.queue.onSubmittedWorkDone())
         run_sync(read_buf.mapAsync(GPUMapMode.READ))
@@ -446,7 +395,8 @@ def repro_sum(values) -> np.float64:
 def sum2(values) -> np.float64:
     """Canonical lane ``sum2`` on the device. Empty input is the defined ``+0``.
 
-    Eight or more values use the two-thread tree. Shorter inputs stay sequential.
+    Eight or more values use four workgroups of four native lanes.
+    Shorter inputs stay sequential.
     """
     array = _as_f64_1d(values)
     name = "sum2_par" if array.size >= 8 else "sum2"

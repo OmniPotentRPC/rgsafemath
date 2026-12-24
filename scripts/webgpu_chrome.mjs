@@ -78,7 +78,9 @@ async function shaderError(module) {
   return errors.map((message) => message.lineNum + ": " + message.message).join(" | ");
 }
 
-async function runF4(device, code, entry, values, timeoutMs = 25000) {
+const f4Pipes = new Map();
+async function f4Pipeline(device, code, entry, timeoutMs = 120000) {
+  if (f4Pipes.has(entry)) return f4Pipes.get(entry);
   const module = device.createShaderModule({ code });
   const failed = await Promise.race([
     shaderError(module),
@@ -92,6 +94,12 @@ async function runF4(device, code, entry, values, timeoutMs = 25000) {
     }),
     new Promise((_, reject) => setTimeout(() => reject(new Error(entry + " pipeline timeout")), timeoutMs)),
   ]);
+  f4Pipes.set(entry, pipeline);
+  return pipeline;
+}
+
+async function runF4(device, code, entry, values, timeoutMs = 120000) {
+  const pipeline = await f4Pipeline(device, code, entry, timeoutMs);
   const payload = f64bits(values);
   const input = device.createBuffer({
     size: payload.byteLength,
@@ -140,118 +148,55 @@ async function runF4(device, code, entry, values, timeoutMs = 25000) {
   return { value: readF64(raw), hex: hexF64(raw) };
 }
 
-function sum2Cover(n) {
-  if (n < 8) return 0;
-  if (n < 16) return 8;
-  const blocks = Math.floor(n / 16) * 16;
-  return n - blocks >= 8 ? blocks + 8 : blocks;
-}
-
-function sum2FoldWords(n) {
-  const pairs = [];
-  if (n >= 16) {
-    for (let lane = 0; lane < 8; lane += 1) pairs.push(lane, 8 + lane);
-  }
-  if (n >= 8) {
-    for (let k = 0; k < 4; k += 1) pairs.push(k, k + 4);
-    pairs.push(0, 2, 1, 3, 0, 1);
-  }
-  return new Uint32Array([pairs.length / 2, ...pairs]);
-}
-
-const sum2Pipes = new Map();
-async function sum2Pipe(device, code, entry) {
-  if (sum2Pipes.has(entry)) return sum2Pipes.get(entry);
-  const module = device.createShaderModule({ code });
-  const failed = await shaderError(module);
-  if (failed) throw new Error(entry + " compile " + failed);
-  const pipeline = await device.createComputePipelineAsync({
-    layout: "auto",
-    compute: { module, entryPoint: entry },
-  });
-  sum2Pipes.set(entry, pipeline);
-  return pipeline;
-}
-
-async function sum2Dispatch(device, pipeline, entries) {
-  const bind = device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
-    entries,
-  });
-  const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, bind);
-  pass.dispatchWorkgroups(1);
-  pass.end();
-  device.queue.submit([encoder.finish()]);
-  await device.queue.onSubmittedWorkDone();
-  void bind;
-  void pipeline;
-}
-
 async function runSum2Par(device, code, values) {
-  const n = values.length;
-  const partial = device.createBuffer({
-    size: 320,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-  });
-  const header = new Uint32Array(80);
-  header[64] = sum2Cover(n);
-  device.queue.writeBuffer(partial, 0, header);
+  return runSum2Steps(device, code, values, ["sum2_par_fill", "sum2_par_merge", "sum2_par_tail"]);
+}
+
+async function runSum2Steps(device, code, values, names) {
+  const pipelines = [];
+  for (const name of names) pipelines.push(await f4Pipeline(device, code, name));
   const payload = f64bits(values);
   const input = device.createBuffer({
     size: Math.max(payload.byteLength, 16),
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
-  device.queue.writeBuffer(input, 0, payload);
-  if (n >= 8) {
-    const acc = await sum2Pipe(device, code, "sum2_par");
-    await sum2Dispatch(device, acc, [
-      { binding: 0, resource: { buffer: input } },
-      { binding: 1, resource: { buffer: partial } },
-    ]);
-    const foldWords = sum2FoldWords(n);
-    const foldBuf = device.createBuffer({
-      size: Math.max(foldWords.byteLength, 16),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    device.queue.writeBuffer(foldBuf, 0, foldWords);
-    const fold = await sum2Pipe(device, code, "sum2_fold");
-    await sum2Dispatch(device, fold, [
-      { binding: 1, resource: { buffer: partial } },
-      { binding: 2, resource: { buffer: foldBuf } },
-    ]);
-    void foldBuf;
-  }
-  const fin = await sum2Pipe(device, code, "sum2_finish");
-  const bind = device.createBindGroup({
-    layout: fin.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: input } },
-      { binding: 1, resource: { buffer: partial } },
-    ],
+  const partial = device.createBuffer({
+    size: 320,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
   });
   const readback = device.createBuffer({
     size: 8,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
+  device.queue.writeBuffer(input, 0, payload);
+  device.queue.writeBuffer(partial, 0, new Uint8Array(320));
+  const binds = pipelines.map((pipeline) =>
+    device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: input } },
+        { binding: 1, resource: { buffer: partial } },
+      ],
+    }),
+  );
   const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(fin);
-  pass.setBindGroup(0, bind);
-  pass.dispatchWorkgroups(1);
-  pass.end();
+  pipelines.forEach((pipeline, index) => {
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, binds[index]);
+    pass.dispatchWorkgroups(names[index] === "sum2_par_fill" ? 4 : 1);
+    pass.end();
+  });
   encoder.copyBufferToBuffer(partial, 0, readback, 0, 8);
   device.queue.submit([encoder.finish()]);
   await device.queue.onSubmittedWorkDone();
   await readback.mapAsync(GPUMapMode.READ);
   const raw = new Uint8Array(readback.getMappedRange()).slice();
   readback.unmap();
+  void pipelines;
+  void binds;
   void input;
   void partial;
-  void bind;
-  void fin;
   void readback;
   return { value: readF64(raw), hex: hexF64(raw) };
 }
@@ -439,8 +384,30 @@ async function attempt(label, fn) {
       const short = [];
       for (let i = 0; i < 9; i += 1) short.push(1e16 + i);
       await attempt("f4_sum2_par_short", async () => (await runSum2Par(device, shaderF4, short)).hex);
+      const odd = [-1, 0.1, -1e16, 1e16, -1e16, 1e16, 0.1, 1];
+      await attempt("f4_sum2_par_odd8", async () => (await runSum2Par(device, shaderF4, odd)).hex);
       await attempt("f4_sum2_overflow", async () =>
         (await runF4(device, shaderF4, "sum2_main", [1e308, 1e308])).hex);
+      const ones = [];
+      for (let i = 0; i < 4096; i += 1) ones.push(1);
+      await runF4(device, shaderF4, "sum2_main", ones);
+      const warmed = await runSum2Par(device, shaderF4, ones);
+      let mainMs = 1e9;
+      let parMs = 1e9;
+      let mainGot = warmed;
+      let parGot = warmed;
+      for (let sample = 0; sample < 5; sample += 1) {
+        const mainStart = performance.now();
+        mainGot = await runF4(device, shaderF4, "sum2_main", ones);
+        mainMs = Math.min(mainMs, performance.now() - mainStart);
+        const parStart = performance.now();
+        parGot = await runSum2Par(device, shaderF4, ones);
+        parMs = Math.min(parMs, performance.now() - parStart);
+      }
+      say("f4_sum2_ones " + mainGot.hex);
+      say("f4_sum2_par_ones " + parGot.hex);
+      say("f4_sum2_main_ms " + mainMs.toFixed(1));
+      say("f4_sum2_par_ms " + parMs.toFixed(1));
       say("done");
       return;
     }
@@ -675,7 +642,7 @@ if (!sum2Only) {
   process.stdout.write("f64-only " + shaderFlags.join(" ") + "\n" + f64 + "\n");
 }
 rmSync(dir, { recursive: true, force: true });
-const sum2Ok = /(?:^|\n)f4_sum2 [-+0-9.eE]+(?:\n|$)/.test(sum2) && /(?:^|\n)f4_sum2_par [-+0-9.eE]+(?:\n|$)/.test(sum2) && /f4_sum2_par_hex 403e000000000001/.test(sum2) && /f4_sum2_par_short 4373fbe85edc9002/.test(sum2);
+const sum2Ok = /(?:^|\n)f4_sum2 [-+0-9.eE]+(?:\n|$)/.test(sum2) && /(?:^|\n)f4_sum2_par [-+0-9.eE]+(?:\n|$)/.test(sum2) && /f4_sum2_par_hex 403e000000000001/.test(sum2) && /f4_sum2_par_short 4373fbe85edc9002/.test(sum2) && /f4_sum2_par_odd8 3fc999999999999c/.test(sum2) && /f4_sum2_ones 40b0000000000000/.test(sum2) && /f4_sum2_par_ones 40b0000000000000/.test(sum2) && /f4_sum2_main_ms /.test(sum2) && /f4_sum2_par_ms /.test(sum2);
 const overflowOk = /f4_sum2_overflow fff8000000000000/.test(sum2);
 const f64Ok = sum2Only || (/f64 failed 0(?:\n|$)/.test(f64) && /f64 dot2 cancel3 3ff0000000000000/.test(f64) && /f64 dot2 n=5316 40b4c40000000000/.test(f64) && /f64 dot2 n=5318 40b4c60000000000/.test(f64) && /f64 erfcx 3ff0000000000000 3fdb5d8780f956b2/.test(f64) && /f64 erfcx_deriv 3ff0000000000000 bfd17c4e3f17c050/.test(f64) && !f64.includes("MISMATCH"));
 if (!sum2Ok || !overflowOk || !f64Ok) {

@@ -349,11 +349,14 @@ tile both return 8.
 ``repro_sum`` of the length-4000 tile returns 1500.
 ``repro_dot`` of [1e16, 1, -1e16] with [1, 1, 1] returns 1.
 A product that needs the wide accumulator returns flags, not a host number.
-``sum2`` is one sequential chain.
-The 16-wide merge tree dropped the Dawn instance under SwiftShader.
-``webgpu.sum2`` of eight or more values uses two threads and the same
-add. The bits match the native lane sum. Shorter inputs stay on the
-sequential chain.
+``sum2`` of fewer than eight values is one sequential chain.
+Eight or more values use four workgroups of four native lanes.
+Fill, merge, and the scalar tail are separate entry points, so each
+soft-float operation stays one call site.
+The host dispatches four workgroups for the fill and one for the merge
+and the tail.
+An inlined 16-wide merge tree dropped the Dawn instance under SwiftShader.
+The bits match the native lane sum.
 WGSL has no ``f64``.
 The shaders emulate the reduction with integer limbs.
 ``webgpu.dot2``, ``webgpu.erfcx``, and ``webgpu.erfcx_deriv`` run

@@ -496,94 +496,128 @@ fn sum2_main() {
     store_pair(sum2_value(sum, comp));
 }
 
-// Two threads. Each extra inlined two_sum builds another 67-limb accumulator,
-// and that is what drops SwiftShader. One sum2_add and one sum2_merge stay
-// in this entry. The merge pairs come from foldn so the trip count is not
-// a compile-time constant. n < 8 stays sequential.
-@group(0) @binding(2) var<storage, read> foldn: array<u32>;
+// Four workgroups of four lanes. Fill, merge, and tail are separate entry
+// points so each one inlines a single 67-limb accumulator. One entry that
+// inlines both the add and the merge drops the Dawn instance.
+// The host dispatches four workgroups of fill, then one merge, then one tail.
+// Lengths below 8 stay on sum2_main.
+// Lane i lives at u32 index 16 + 4*i: sum, then compensation.
 
-fn store_lane(lane: u32, s: vec2<u32>, c: vec2<u32>) {
-    let b = lane * 4u;
-    outp[b] = s.x;
-    outp[b + 1u] = s.y;
-    outp[b + 2u] = c.x;
-    outp[b + 3u] = c.y;
+fn lane_at(lane: u32) -> u32 {
+    return 16u + lane * 4u;
 }
 
-fn load_lane(lane: u32) -> Pair {
-    let b = lane * 4u;
-    return Pair(vec2<u32>(outp[b], outp[b + 1u]), vec2<u32>(outp[b + 2u], outp[b + 3u]));
+fn load_u2(at: u32) -> vec2<u32> {
+    return vec2<u32>(outp[at], outp[at + 1u]);
 }
 
-// Lane partials only. The host then runs sum2_fold and sum2_finish.
-// outp holds 16 lanes of (sum, comp) and the covered length at outp[64].
-@compute @workgroup_size(2)
-fn sum2_par(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let t = lid.x;
-    let n = arrayLength(&xs);
-    if (n < 8u) {
+fn store_u2(at: u32, bits: vec2<u32>) {
+    outp[at] = bits.x;
+    outp[at + 1u] = bits.y;
+}
+
+fn sum2_base(n: u32) -> u32 {
+    if (n >= 16u) {
+        var base = (n >> 4u) * 16u;
+        if ((n & 15u) >= 8u) {
+            base = base + 8u;
+        }
+        return base;
+    }
+    if (n >= 8u) {
+        return 8u;
+    }
+    return 0u;
+}
+
+@compute @workgroup_size(4)
+fn sum2_par_fill(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let lane = wid.x * 4u + lid.x;
+    if (lane >= 16u) {
         return;
     }
-    let zero = vec2<u32>(0u, 0u);
-    var part_s = array<vec2<u32>, 8>(zero, zero, zero, zero, zero, zero, zero, zero);
-    var part_c = array<vec2<u32>, 8>(zero, zero, zero, zero, zero, zero, zero, zero);
-    var cover = 8u;
-    if (n >= 16u) {
-        cover = (n / 16u) * 16u;
-        if (n - cover >= 8u) { cover = cover + 8u; }
-    }
-    var i = 0u;
-    loop {
-        if (i >= cover) { break; }
-        let within = i % 16u;
-        let lane = within % 8u;
-        if (lane / 4u == t) {
-            let slot = (lane % 4u) + select(0u, 4u, within >= 8u);
-            let nxt = sum2_add(part_s[slot], part_c[slot], xs[i]);
-            part_s[slot] = nxt.s;
-            part_c[slot] = nxt.e;
-        }
-        i = i + 1u;
-    }
-    let base = 4u * t;
-    var j = 0u;
-    loop {
-        if (j >= 4u) { break; }
-        store_lane(base + j, part_s[j], part_c[j]);
-        store_lane(8u + base + j, part_s[4u + j], part_c[4u + j]);
-        j = j + 1u;
-    }
-}
-
-@compute @workgroup_size(1)
-fn sum2_fold() {
-    let pairs = foldn[0];
-    var k = 0u;
-    loop {
-        if (k >= pairs) { break; }
-        let dst = foldn[1u + 2u * k];
-        let src = foldn[2u + 2u * k];
-        let left = load_lane(dst);
-        let right = load_lane(src);
-        let merged = sum2_merge(left.s, left.e, right.s, right.e);
-        store_lane(dst, merged.s, merged.e);
-        k = k + 1u;
-    }
-}
-
-@compute @workgroup_size(1)
-fn sum2_finish() {
     let n = arrayLength(&xs);
-    let cover = outp[64];
-    var sum = vec2<u32>(outp[0], outp[1]);
-    var comp = vec2<u32>(outp[2], outp[3]);
-    var tail = cover;
-    loop {
-        if (tail >= n) { break; }
-        let nxt = sum2_add(sum, comp, xs[tail]);
-        sum = nxt.s;
-        comp = nxt.e;
-        tail = tail + 1u;
+    let wide = n >= 16u;
+    let blocks = n >> 4u;
+    var trips = 0u;
+    if (wide) {
+        trips = blocks;
+        if ((n & 15u) >= 8u) {
+            trips = trips + 1u;
+        }
+    } else if (n >= 8u) {
+        trips = 1u;
     }
-    store_pair(sum2_value(sum, comp));
+    var sum = vec2<u32>(0u, 0u);
+    var comp = vec2<u32>(0u, 0u);
+    for (var job = 0u; job < trips; job = job + 1u) {
+        var take = false;
+        var index = lane;
+        if (!wide) {
+            take = lane < 8u;
+        } else if (job < blocks) {
+            take = true;
+            index = job * 16u + lane;
+        } else {
+            take = lane < 8u;
+            index = blocks * 16u + lane;
+        }
+        if (take) {
+            let nxt = sum2_add(sum, comp, xs[index]);
+            sum = nxt.s;
+            comp = nxt.e;
+        }
+    }
+    if (n >= 8u) {
+        let at = lane_at(lane);
+        store_u2(at, sum);
+        store_u2(at + 2u, comp);
+    }
+}
+
+@compute @workgroup_size(1)
+fn sum2_par_merge() {
+    let n = arrayLength(&xs);
+    var span = 4u;
+    var merges = 7u;
+    if (n >= 16u) {
+        span = 8u;
+        merges = 15u;
+    }
+    var k = 0u;
+    for (var m = 0u; m < merges; m = m + 1u) {
+        let dest = lane_at(k);
+        let src = lane_at(k + span);
+        let merged = sum2_merge(
+            load_u2(dest),
+            load_u2(dest + 2u),
+            load_u2(src),
+            load_u2(src + 2u),
+        );
+        store_u2(dest, merged.s);
+        store_u2(dest + 2u, merged.e);
+        k = k + 1u;
+        if (k == span) {
+            span = span >> 1u;
+            k = 0u;
+        }
+    }
+}
+
+@compute @workgroup_size(1)
+fn sum2_par_tail() {
+    let n = arrayLength(&xs);
+    let top = lane_at(0u);
+    var acc_s = load_u2(top);
+    var acc_c = load_u2(top + 2u);
+    let start = sum2_base(n);
+    for (var i = start; i < n; i = i + 1u) {
+        let nxt = sum2_add(acc_s, acc_c, xs[i]);
+        acc_s = nxt.s;
+        acc_c = nxt.e;
+    }
+    store_pair(sum2_value(acc_s, acc_c));
 }

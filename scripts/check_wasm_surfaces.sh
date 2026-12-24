@@ -159,12 +159,16 @@ if [[ -f "${LOG}/cpu_etp.o" ]]; then
   fi
 fi
 
+if ! command -v em++ >/dev/null 2>&1; then
+  note "BLOCKED highway: em++ is not on PATH"
+  exit 1
+fi
 hwy_root=""
 if hwy_root="$(bash "${ROOT}/scripts/install_highway_headers.sh")"; then
   note "highway headers ${hwy_root}"
 else
   note "BLOCKED highway: headers were not installed"
-  hwy_root=""
+  exit 1
 fi
 if [[ -n "${hwy_root}" && -f "${hwy_root}/hwy/highway.h" ]]; then
   mkdir -p "${LOG}/hwy-inc"
@@ -175,6 +179,7 @@ if [[ -n "${hwy_root}" && -f "${hwy_root}/hwy/highway.h" ]]; then
   else
     note "BLOCKED highway compile"
     tail -n 12 "${LOG}/highway.txt" | tee -a "${LOG}/notes.txt"
+    exit 1
   fi
 fi
 if [[ -f "${LOG}/highway.o" && -n "${hwy_root}" && -f "${hwy_root}/hwy/highway.h" ]]; then
@@ -200,9 +205,11 @@ if [[ -f "${LOG}/highway.o" && -n "${hwy_root}" && -f "${hwy_root}/hwy/highway.h
     else
       note "BLOCKED highway link or run"
       tail -n 20 "${LOG}/highway-link.txt" "${LOG}/highway-run.txt" 2>/dev/null | tee -a "${LOG}/notes.txt" || true
+      exit 1
     fi
   else
     note "BLOCKED highway: Highway 1.0.7 targets.cc was not downloaded"
+    exit 1
   fi
 fi
 try_emxx enzyme integrations/enzyme/test_enzyme_ad.cpp

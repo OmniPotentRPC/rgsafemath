@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Attempt each integrations/ target on WebAssembly and record the blocker.
 # A recorded blocker is not a claim that the target ran.
-# A Python file that does not parse exits 1.
-set -u
+# A Python file that does not parse exits 1. A Highway failure exits 1.
+set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -47,6 +47,7 @@ if [[ -f include/rgsafemath_highway.h ]] && command -v em++ >/dev/null 2>&1; the
     note "highway headers ${hwy_root}"
   else
     note "BLOCKER highway: headers were not installed"
+    exit 1
   fi
   note "highway compile attempt"
   if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway ${hwy_cflags} \
@@ -78,15 +79,19 @@ if [[ -f include/rgsafemath_highway.h ]] && command -v em++ >/dev/null 2>&1; the
         fi
       else
         note "BLOCKER highway: the test did not link. libhwy on this host is not a wasm library. See this log."
+        exit 1
       fi
     else
       note "BLOCKER highway: Highway 1.0.7 targets.cc or librgsafemath.a is missing, so the test was not run."
+      exit 1
     fi
   else
     note "BLOCKER highway: em++ did not compile integrations/highway/rgsafemath_highway.cc. See this log."
+    exit 1
   fi
 else
   note "BLOCKER highway: em++ or include/rgsafemath_highway.h is missing."
+  exit 1
 fi
 
 note "integrations probe finished"

@@ -1,19 +1,57 @@
-"""Axis bounds shared by the JAX operators and the Emscripten stand-in."""
+"""Axis handling for the Python array consumers.
+
+One owner reads every axis and applies reshape, moveaxis, and the native
+sum through the array's Array API namespace. NumPy, JAX, and Torch integers
+are index-like values, not separate branches.
+"""
 
 from __future__ import annotations
 
 import operator
+import sys
+from types import ModuleType
+
+_NAMESPACE_OPS = ("sum", "reshape", "moveaxis")
+
+
+def array_namespace(array: object) -> ModuleType:
+    """Namespace of an array the caller already converted.
+
+    ``__array_namespace__`` is that namespace. When the converted array has
+    no such method, its module is the namespace.
+    """
+    get_ns = getattr(array, "__array_namespace__", None)
+    if callable(get_ns):
+        return get_ns()
+    module = sys.modules.get(type(array).__module__)
+    if module is not None and all(callable(getattr(module, name, None)) for name in _NAMESPACE_OPS):
+        return module
+    raise TypeError("the array does not provide __array_namespace__")
+
+
+def resolve_axis(axis: int | tuple[int, ...] | None) -> int | tuple[int, ...] | None:
+    """Read an axis once.
+
+    ``None`` means every axis. An empty tuple means no axis. Any other
+    axis is an index-like integer, or a tuple of them.
+    """
+    # Do not compare the axis with ``==`` before this conversion.
+    if axis is None:
+        return None
+    if isinstance(axis, tuple):
+        if len(axis) == 0:
+            return ()
+        return tuple(operator.index(item) for item in axis)
+    return operator.index(axis)
 
 
 def check_scalar_dot_axis(axis: int | tuple[int, ...] | None) -> None:
     """Axes a 0-d dot may name: ``None``, ``()``, ``-1``, and ``0``.
 
-    ``operator.index`` accepts an index-like ``-1`` or ``0``.
-    Any other index is out of bounds. This is the same rule the host
-    ``repro_dot`` uses before it reduces a scalar.
+    The Array API sum allows an axis in ``[-N, N)``. On a 0-d array that
+    interval is empty, so ``-1`` and ``0`` are not legal sum axes. This
+    wider rule still accepts them. The native sum then uses ``axis=None``.
     """
-    # `axis == ()` is an empty array for a NumPy integer.
-    # A JAX integer raises TypeError on that same comparison.
     if axis is None or (isinstance(axis, tuple) and len(axis) == 0):
         return
     try:
@@ -30,10 +68,10 @@ def normalize_axes(ndim: int, axis: int | tuple[int, ...] | None) -> tuple[int, 
     ``None`` selects every axis. A negative axis counts from the end.
     An index outside that range, or a repeated axis, raises ``ValueError``.
     """
-    if axis is None:
+    resolved = resolve_axis(axis)
+    if resolved is None:
         return tuple(range(ndim))
-    raw = axis if isinstance(axis, tuple) else (axis,)
-    axes = tuple(operator.index(item) for item in raw)
+    axes = resolved if isinstance(resolved, tuple) else (resolved,)
     for item in axes:
         if item < -ndim or item >= ndim:
             raise ValueError(f"axis {item} is out of bounds for array of dimension {ndim}")
@@ -41,3 +79,56 @@ def normalize_axes(ndim: int, axis: int | tuple[int, ...] | None) -> tuple[int, 
     if len(set(norm)) != len(norm):
         raise ValueError(f"duplicate axis in {axis!r}")
     return norm
+
+
+def reshape(array: object, shape: tuple[int, ...]):
+    """Reshape through the array's namespace."""
+    return array_namespace(array).reshape(array, shape)
+
+
+def moveaxis(array: object, source: int, destination: int):
+    """Move one axis through the array's namespace."""
+    return array_namespace(array).moveaxis(array, source, destination)
+
+
+def transpose(array: object, axes: tuple[int, ...] | list[int]):
+    """Permute axes through the array's namespace."""
+    return array_namespace(array).transpose(array, axes)
+
+
+def expand_dims(array: object, axis: int | tuple[int, ...]):
+    """Insert axes through the array's namespace."""
+    return array_namespace(array).expand_dims(array, axis=axis)
+
+
+def _namespace_sum(array: object, axis, keepdims: bool, dtype):
+    xp = array_namespace(array)
+    if dtype is None:
+        return xp.sum(array, axis=axis, keepdims=keepdims)
+    return xp.sum(array, axis=axis, keepdims=keepdims, dtype=dtype)
+
+
+def reduction_sum(
+    array: object, axis: int | tuple[int, ...] | None, keepdims: bool = False, *, dtype=None
+):
+    """Native reduction. The shared axis owner checks the bounds first."""
+    resolved = resolve_axis(axis)
+    normalize_axes(array.ndim, resolved)
+    return _namespace_sum(array, resolved, keepdims, dtype)
+
+
+def scalar_dot_sum(
+    array: object, axis: int | tuple[int, ...] | None, keepdims: bool = False, *, dtype=None
+):
+    """Native dot reduction.
+
+    A 0-d product keeps the wider axis rule, then sums every axis.
+    ``-1`` and ``0`` are outside the Array API interval ``[-0, 0)``.
+    A longer array forwards the axis that ``resolve_axis`` read.
+    """
+    if array.ndim == 0:
+        check_scalar_dot_axis(axis)
+        resolved = None
+    else:
+        resolved = resolve_axis(axis)
+    return _namespace_sum(array, resolved, keepdims, dtype)

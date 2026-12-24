@@ -29,7 +29,15 @@ if sys.platform != "emscripten":
     import jax.numpy as jnp
 
 from rgsafemath._platform import require_gpu
-from rgsafemath.axes import check_scalar_dot_axis
+from rgsafemath.axes import (
+    check_scalar_dot_axis,
+    expand_dims,
+    moveaxis,
+    reduction_sum,
+    reshape,
+    scalar_dot_sum,
+    transpose,
+)
 
 
 class _SkippedJvp:
@@ -374,11 +382,11 @@ def _reduce_axes(
     red_width = math.prod(x.shape[i] for i in axes)
     perm = keep + axes
     if perm != tuple(range(nd)):
-        x = jnp.transpose(x, perm)
-    x_2d = jnp.reshape(x, keep_shape + (red_width,))
+        x = transpose(x, perm)
+    x_2d = reshape(x, keep_shape + (red_width,))
     y = row_fn(x_2d)
     if keepdims:
-        y = jnp.expand_dims(y, axis=axes)
+        y = expand_dims(y, axes)
     return y
 
 
@@ -399,7 +407,7 @@ def repro_sum(
         return jax_reduce("repro", x, axis, keepdims, mode)
     arr = jnp.asarray(x)
     if mode == "native":
-        return jnp.sum(arr, axis=axis, keepdims=keepdims)
+        return reduction_sum(arr, axis, keepdims)
     if mode == "accurate":
         return sum2(arr, axis=axis, keepdims=keepdims, mode="accurate")
     if mode != "repro":
@@ -408,7 +416,7 @@ def repro_sum(
     if arr.ndim == 0:
         axes = _normalize_axes(0, axis)
         del axes
-        return _repro_sum_rows(jnp.reshape(arr, (1,)))
+        return _repro_sum_rows(reshape(arr, (1,)))
     return _reduce_axes(arr, axis, keepdims, _repro_sum_rows)
 
 
@@ -426,7 +434,7 @@ def sum2(
         return jax_reduce("sum2", x, axis, keepdims, mode)
     arr = jnp.asarray(x)
     if mode == "native":
-        return jnp.sum(arr, axis=axis, keepdims=keepdims)
+        return reduction_sum(arr, axis, keepdims)
     if mode == "repro":
         return repro_sum(arr, axis=axis, keepdims=keepdims, mode="repro")
     if mode != "accurate":
@@ -434,7 +442,7 @@ def sum2(
     _require_registered_f64(arr, "sum2", "rgsafemath_xla_sum2_rows_f64")
     if arr.ndim == 0:
         _normalize_axes(0, axis)
-        return _sum2_rows(jnp.reshape(arr, (1,)))
+        return _sum2_rows(reshape(arr, (1,)))
     return _reduce_axes(arr, axis, keepdims, _sum2_rows)
 
 
@@ -449,8 +457,8 @@ def repro_dot(
     """Inner product along one `axis`.
 
     `mode="repro"` is the full-exponent exact dot, `mode="accurate"` is the
-    106-bit `dot2` product, and `mode="native"` is `jnp.sum(x * y)`.
-    A 0-d native product sums with `axis=None` after the shared axis check.
+    106-bit `dot2` product, and `mode="native"` sums through the array namespace.
+    A 0-d native product sums every axis after the shared axis check.
     """
     if sys.platform == "emscripten":
         from rgsafemath.wasm_kernels import jax_dot
@@ -462,11 +470,8 @@ def repro_dot(
         raise ValueError(f"repro_dot requires matching shapes, got {ax.shape} and {ay.shape}")
     if ax.ndim == 0:
         check_scalar_dot_axis(axis)
-        if mode == "native":
-            # JAX rejects axis 0 and -1 on a 0-d sum after this check accepted them.
-            return jnp.sum(ax * ay, axis=None, keepdims=keepdims)
     if mode == "native":
-        return jnp.sum(ax * ay, axis=axis, keepdims=keepdims)
+        return scalar_dot_sum(ax * ay, axis, keepdims)
     if mode == "accurate":
         row_fn = _dot2_rows
         target = "rgsafemath_xla_dot2_rows_f64"
@@ -478,18 +483,18 @@ def repro_dot(
     _require_registered_f64(ax, "repro_dot", target)
     _require_registered_f64(ay, "repro_dot", target)
     if ax.ndim == 0:
-        prod = row_fn(ax.reshape((1,)), ay.reshape((1,)))
-        return prod.reshape(())
+        prod = row_fn(reshape(ax, (1,)), reshape(ay, (1,)))
+        return reshape(prod, ())
     axes = _normalize_axes(ax.ndim, axis)
     if len(axes) != 1:
         raise ValueError(f"repro_dot reduces exactly one axis, got {axis!r}")
     norm_ax = axes[0]
     if norm_ax != ax.ndim - 1:
-        ax = jnp.moveaxis(ax, norm_ax, -1)
-        ay = jnp.moveaxis(ay, norm_ax, -1)
+        ax = moveaxis(ax, norm_ax, -1)
+        ay = moveaxis(ay, norm_ax, -1)
     result = row_fn(ax, ay)
     if keepdims:
-        result = jnp.expand_dims(result, axis=norm_ax)
+        result = expand_dims(result, norm_ax)
     return result
 
 

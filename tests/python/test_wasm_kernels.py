@@ -182,6 +182,51 @@ def test_index_like_scalar_dot_axes():
     np.testing.assert_array_equal(forwarded, np.array([3.0, 7.0]))
 
 
+def test_native_ops_use_the_array_namespace():
+    """Reshape, moveaxis, and the native sum call the array's namespace."""
+    from rgsafemath.axes import moveaxis, reduction_sum, reshape, scalar_dot_sum
+
+    class Namespace:
+        def __init__(self):
+            self.sums = []
+            self.shapes = []
+            self.moves = []
+
+        def sum(self, array, axis=None, keepdims=False, dtype=None):
+            self.sums.append((axis, keepdims, dtype))
+            return np.float64(12.0)
+
+        def reshape(self, array, shape):
+            self.shapes.append(shape)
+            return array
+
+        def moveaxis(self, array, source, destination):
+            self.moves.append((source, destination))
+            return array
+
+    class Carrier:
+        def __init__(self, namespace, ndim):
+            self._namespace = namespace
+            self.ndim = ndim
+
+        def __array_namespace__(self):
+            return self._namespace
+
+    namespace = Namespace()
+    scalar = Carrier(namespace, 0)
+    got = scalar_dot_sum(scalar, np.int64(-1), True, dtype=np.float64)
+    assert float(got) == 12.0
+    assert namespace.sums == [(None, True, np.float64)]
+    assert reshape(scalar, (1,)) is scalar
+    assert namespace.shapes == [(1,)]
+    assert moveaxis(scalar, 0, -1) is scalar
+    assert namespace.moves == [(0, -1)]
+    reduction_sum(Carrier(namespace, 1), np.int64(-1), False)
+    assert namespace.sums[-1] == (-1, False, None)
+    with pytest.raises(ValueError, match="out of bounds"):
+        reduction_sum(scalar, np.int64(0), False)
+
+
 def test_native_dot_rejects_unequal_shapes():
     left = np.ones((2, 3))
     right = np.array([1.0, 2.0, 3.0])

@@ -12,7 +12,16 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 import rgsafemath as sm
-from rgsafemath.axes import check_scalar_dot_axis, normalize_axes
+from rgsafemath.axes import (
+    check_scalar_dot_axis,
+    expand_dims,
+    moveaxis,
+    normalize_axes,
+    reduction_sum,
+    reshape,
+    scalar_dot_sum,
+    transpose,
+)
 
 
 def _array(value) -> np.ndarray:
@@ -34,11 +43,11 @@ def _reduce_rows(values: np.ndarray, axis, keepdims: bool, row_fn) -> np.ndarray
     values = np.asarray(values, dtype=np.float64)
     axes = _axes(values.ndim, axis)
     if values.ndim == 0:
-        return np.asarray(row_fn(values.reshape(1)), dtype=np.float64)
+        return np.asarray(row_fn(reshape(values, (1,))), dtype=np.float64)
     if not axes:
         return values.copy()
     keep = [index for index in range(values.ndim) if index not in set(axes)]
-    moved = np.transpose(values, keep + list(axes))
+    moved = transpose(values, keep + list(axes))
     width = 1
     for index in axes:
         width *= values.shape[index]
@@ -46,10 +55,10 @@ def _reduce_rows(values: np.ndarray, axis, keepdims: bool, row_fn) -> np.ndarray
     out = np.empty(rows.shape[0], dtype=np.float64)
     for index in range(rows.shape[0]):
         out[index] = row_fn(rows[index])
-    out = out.reshape(tuple(values.shape[index] for index in keep))
+    out = reshape(out, tuple(values.shape[index] for index in keep))
     if keepdims:
         for index in sorted(axes):
-            out = np.expand_dims(out, index)
+            out = expand_dims(out, index)
     return out
 
 
@@ -66,21 +75,24 @@ def _dot_rows(
         raise ValueError(f"dot operands differ: {left.shape} and {right.shape}")
     if left.ndim == 0:
         check_scalar_dot_axis(axis)
-        return np.asarray(row_fn(left.reshape(1), right.reshape(1)), dtype=np.float64)
+        return np.asarray(
+            row_fn(reshape(left, (1,)), reshape(right, (1,))),
+            dtype=np.float64,
+        )
     chosen = normalize_axes(left.ndim, axis)
     if len(chosen) != 1:
         raise ValueError(f"dot axis must be one axis, got {axis!r}")
     axis = chosen[0]
-    left_m = np.moveaxis(left, axis, -1)
-    right_m = np.moveaxis(right, axis, -1)
+    left_m = moveaxis(left, axis, -1)
+    right_m = moveaxis(right, axis, -1)
     left_rows = np.ascontiguousarray(left_m).reshape(-1, left_m.shape[-1])
     right_rows = np.ascontiguousarray(right_m).reshape(-1, right_m.shape[-1])
     out = np.empty(left_rows.shape[0], dtype=np.float64)
     for index in range(left_rows.shape[0]):
         out[index] = row_fn(left_rows[index], right_rows[index])
-    out = out.reshape(left_m.shape[:-1])
+    out = reshape(out, left_m.shape[:-1])
     if keepdims:
-        out = np.expand_dims(out, axis)
+        out = expand_dims(out, axis)
     return out
 
 
@@ -111,8 +123,7 @@ def jax_reduce(
         raise ValueError("mode must be 'repro', 'accurate', or 'native'")
     if mode == "native":
         data = _array(values)
-        _axes(np.asarray(data).ndim, axis)
-        return np.sum(data, axis=axis, keepdims=keepdims, dtype=np.float64)
+        return reduction_sum(data, axis, keepdims, dtype=np.float64)
     if kind == "sum2" and mode == "repro":
         return jax_reduce("repro", values, axis, keepdims, "repro")
     if kind == "repro" and mode == "accurate":
@@ -137,7 +148,12 @@ def jax_dot(
     if left_f64.ndim == 0:
         check_scalar_dot_axis(axis)
     if mode == "native":
-        return np.sum(left_raw * right_raw, axis=axis, keepdims=keepdims, dtype=np.float64)
+        return scalar_dot_sum(
+            left_raw * right_raw,
+            axis,
+            keepdims,
+            dtype=np.float64,
+        )
     return _dot_rows(left_f64, right_f64, axis, keepdims, _dot_kernel(mode))
 
 

@@ -45,14 +45,9 @@ _probe: bool | None = None
 def _navigator_gpu():
     if sys.platform != "emscripten":
         return None
-    try:
-        from js import navigator
-    except Exception:
-        return None
-    gpu = getattr(navigator, "gpu", None)
-    if gpu is None:
-        return None
-    return gpu
+    from .webgpu_device import navigator_gpu
+
+    return navigator_gpu()
 
 
 def _node() -> str:
@@ -156,204 +151,18 @@ def _node_dispatch(shader: Path, entry: str, payloads: list[bytes]) -> list[np.f
     return _decode_records(out, len(payloads), entry)
 
 
-_browser_cache: dict = {}
-
-
-def _js_dict(mapping):
-    from js import Object
-    from pyodide.ffi import to_js
-
-    return to_js(mapping, dict_converter=Object.fromEntries)
-
-
-def _browser_device():
-    """One ``GPUDevice`` for every in-page dispatch."""
-    if "device" in _browser_cache:
-        return _browser_cache["device"]
-    gpu = _navigator_gpu()
-    if gpu is None:
-        raise RuntimeError(_ABSENT)
-    from pyodide.ffi import run_sync
-
-    adapter = run_sync(gpu.requestAdapter())
-    if not adapter:
-        raise RuntimeError(_ABSENT)
-    device = run_sync(adapter.requestDevice())
-    _browser_cache["device"] = device
-    return device
-
-
-def _browser_pipeline(device, shader: Path, entry: str):
-    key = (str(shader), entry)
-    pipelines = _browser_cache.setdefault("pipelines", {})
-    if key in pipelines:
-        return pipelines[key]
-    from pyodide.ffi import run_sync
-
-    module = device.createShaderModule(_js_dict({"code": shader.read_text()}))
-    info = run_sync(module.getCompilationInfo())
-    messages = list(info.messages)
-    if any(getattr(message, "type", "") == "error" for message in messages):
-        raise RuntimeError(f"WebGPU shader failed to compile. {_NO_HOST}")
-    pipeline = run_sync(
-        device.createComputePipelineAsync(
-            _js_dict(
-                {"layout": "auto", "compute": {"module": module, "entryPoint": entry}}
-            )
-        )
-    )
-    pipelines[key] = pipeline
-    return pipeline
-
-
-_PAR_STEPS = ("sum2_par_fill", "sum2_par_merge", "sum2_par_tail")
-_PAR_BYTES = 320
-
-
-def _browser_bytes(payload: bytes):
-    from js import Uint8Array
-
-    source = Uint8Array.new(len(payload))
-    source.assign(payload)
-    return source
-
-
-def _browser_storage(device, payload: bytes, usage: int):
-    from js import GPUBufferUsage
-
-    buffer = device.createBuffer(
-        _js_dict({"size": max(len(payload), 16), "usage": usage | GPUBufferUsage.COPY_DST})
-    )
-    device.queue.writeBuffer(buffer, 0, _browser_bytes(payload))
-    return buffer
-
-
-def _browser_sum2_par(shader: Path, payloads: list[bytes]) -> list[np.float64]:
-    """Fill, merge, and tail in one submit. The result is the first 8 bytes."""
-    from js import GPUBufferUsage, GPUMapMode, Uint8Array
-    from pyodide.ffi import run_sync, to_js
-
-    device = _browser_device()
-    pipelines = [_browser_pipeline(device, shader, step) for step in _PAR_STEPS]
-    values: list[np.float64] = []
-    for payload in payloads:
-        data = _browser_storage(device, payload, GPUBufferUsage.STORAGE)
-        partial = _browser_storage(
-            device,
-            bytes(_PAR_BYTES),
-            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-        )
-        encoder = device.createCommandEncoder()
-        for step, pipeline in zip(_PAR_STEPS, pipelines):
-            bind = device.createBindGroup(
-                _js_dict(
-                    {
-                        "layout": pipeline.getBindGroupLayout(0),
-                        "entries": [
-                            {"binding": 0, "resource": {"buffer": data}},
-                            {"binding": 1, "resource": {"buffer": partial}},
-                        ],
-                    }
-                )
-            )
-            pass_ = encoder.beginComputePass()
-            pass_.setPipeline(pipeline)
-            pass_.setBindGroup(0, bind)
-            # Fill is four workgroups. Merge and tail are one.
-            pass_.dispatchWorkgroups(4 if step == "sum2_par_fill" else 1)
-            pass_.end()
-        read_buf = device.createBuffer(
-            _js_dict(
-                {
-                    "size": 8,
-                    "usage": GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-                }
-            )
-        )
-        encoder.copyBufferToBuffer(partial, 0, read_buf, 0, 8)
-        device.queue.submit(to_js([encoder.finish()]))
-        run_sync(device.queue.onSubmittedWorkDone())
-        run_sync(read_buf.mapAsync(GPUMapMode.READ))
-        mapped = Uint8Array.new(read_buf.getMappedRange())
-        raw = bytes(mapped.to_py())
-        read_buf.unmap()
-        data.destroy()
-        partial.destroy()
-        read_buf.destroy()
-        values.append(_decode_records(raw, 1, "sum2")[0])
-    return values
-
-
 def _browser_dispatch_many(
     shader: Path, entry: str, payloads: list[bytes]
 ) -> list[np.float64]:
-    """Dispatch each payload on the cached device, in input order."""
-    if entry == "sum2_par":
-        return _browser_sum2_par(shader, payloads)
-    from js import GPUBufferUsage, GPUMapMode, Uint8Array
-    from pyodide.ffi import run_sync, to_js
+    """Dispatch each payload on the shared browser device, in input order."""
+    from .webgpu_device import dispatch_mapped, dispatch_sum2_par
 
-    device = _browser_device()
-    pipeline = _browser_pipeline(device, shader, entry)
+    if entry == "sum2_par":
+        raws = [dispatch_sum2_par(shader, payload) for payload in payloads]
+        return [_decode_records(raw, 1, "sum2")[0] for raw in raws]
     stride = _record_bytes(entry)
-    values: list[np.float64] = []
-    for payload in payloads:
-        source = Uint8Array.new(len(payload))
-        source.assign(payload)
-        in_buf = device.createBuffer(
-            _js_dict(
-                {
-                    "size": len(payload),
-                    "usage": GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-                }
-            )
-        )
-        out_buf = device.createBuffer(
-            _js_dict(
-                {
-                    "size": stride,
-                    "usage": GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-                }
-            )
-        )
-        read_buf = device.createBuffer(
-            _js_dict(
-                {
-                    "size": stride,
-                    "usage": GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-                }
-            )
-        )
-        device.queue.writeBuffer(in_buf, 0, source)
-        bind = device.createBindGroup(
-            _js_dict(
-                {
-                    "layout": pipeline.getBindGroupLayout(0),
-                    "entries": [
-                        {"binding": 0, "resource": {"buffer": in_buf}},
-                        {"binding": 1, "resource": {"buffer": out_buf}},
-                    ],
-                }
-            )
-        )
-        encoder = device.createCommandEncoder()
-        pass_ = encoder.beginComputePass()
-        pass_.setPipeline(pipeline)
-        pass_.setBindGroup(0, bind)
-        pass_.dispatchWorkgroups(1)
-        pass_.end()
-        encoder.copyBufferToBuffer(out_buf, 0, read_buf, 0, stride)
-        device.queue.submit(to_js([encoder.finish()]))
-        run_sync(device.queue.onSubmittedWorkDone())
-        run_sync(read_buf.mapAsync(GPUMapMode.READ))
-        mapped = Uint8Array.new(read_buf.getMappedRange())
-        raw = bytes(mapped.to_py())
-        read_buf.unmap()
-        in_buf.destroy()
-        out_buf.destroy()
-        read_buf.destroy()
-        values.append(_decode_records(raw, 1, entry)[0])
-    return values
+    raws = [dispatch_mapped(shader, entry, payload, stride) for payload in payloads]
+    return [_decode_records(raw, 1, entry)[0] for raw in raws]
 
 
 def dispatch_many(op_name: str, arrays: list[np.ndarray]) -> list[np.float64]:
@@ -424,10 +233,11 @@ def dot2(x, y) -> np.float64:
 
 
 def repro_dot(x, y) -> np.float64:
-    """In-range reproducible dot from the wgpu shader.
+    """In-range reproducible dot from ``webgpu_repro.wgsl``.
 
-    The shader is the one that ran on lavapipe. A missing device raises.
-    This function does not call the host dot.
+    Emscripten submits that shader through ``navigator.gpu``. Other platforms
+    use the wgpu device. A missing device raises. This function does not call
+    the host dot.
     """
     from rgsafemath.webgpu_repro import WebGPUUnavailable, repro_dot as run
 

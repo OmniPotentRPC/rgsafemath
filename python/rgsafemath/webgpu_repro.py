@@ -1,14 +1,16 @@
 """WebGPU kernels for the reproducible sum and the in-range exact dot.
 
-The computation is the WGSL shader. ``repro_sum`` returns the bits that shader
-stored. A missing device raises ``WebGPUUnavailable``. ``sum2``, ``dot2``,
-``erfcx``, and ``erfcx_deriv`` have no binary64 shader and raise
-``WebGPUUnsupported``. Neither path calls a host rgsafemath kernel.
+The computation is ``webgpu_repro.wgsl``. On emscripten, ``repro_sum`` and
+``repro_dot`` submit that shader through ``navigator.gpu``. Other platforms
+use the wgpu device. A missing device raises ``WebGPUUnavailable``.
+``sum2``, ``dot2``, ``erfcx``, and ``erfcx_deriv`` have no binary64 shader
+and raise ``WebGPUUnsupported``. Neither path calls a host rgsafemath kernel.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 
 import numpy as np
 
@@ -742,6 +744,35 @@ def _backend() -> _WgpuBackend:
     return _BACKEND
 
 
+def _host_vector(values) -> np.ndarray:
+    array = np.asarray(values, dtype=np.float64)
+    return np.ascontiguousarray(array, dtype=np.float64).reshape(-1)
+
+
+def _raise_if_wide(flags: int, dot: bool) -> None:
+    if (flags & _WIDE_FLAG) == 0:
+        return
+    if dot:
+        raise WideAccumulatorRequired(
+            "This dot needs the wide full-exponent accumulator. The WebGPU shader "
+            "keeps products whose bits lie in the 67-limb reproducible sum. "
+            "A host kernel is not substituted."
+        )
+    raise WideAccumulatorRequired(
+        "The WebGPU sum overflowed its accumulator. A host kernel is not substituted."
+    )
+
+
+def _browser_pair(xs: np.ndarray | None, ys: np.ndarray | None, count: int, mode: int):
+    """Ask the shared browser owner to submit ``webgpu_repro.wgsl``."""
+    from .webgpu_device import dispatch_repro
+
+    try:
+        return dispatch_repro(xs, ys, count, mode)
+    except RuntimeError as exc:
+        raise WebGPUUnavailable(f"{exc} A host kernel is not substituted.") from exc
+
+
 def require_device() -> dict[str, str]:
     """Open a WebGPU device, or raise ``WebGPUUnavailable``."""
     return _backend().info()
@@ -767,25 +798,40 @@ def _as_pair(values):
 
 def repro_sum(values) -> np.float64:
     """Reproducible sum. The number is the shader's stored result."""
+    if sys.platform == "emscripten" and not isinstance(values, GpuArray):
+        host = _host_vector(values)
+        value, flags = _browser_pair(host, None, int(host.size), 0)
+        _raise_if_wide(flags, False)
+        return value
     count, host, buffer, backend = _as_pair(values)
     value, flags = backend.reduce(host, None, count, 0, x_buffer=buffer)
-    if flags & _WIDE_FLAG:
-        raise WideAccumulatorRequired(
-            "The WebGPU sum overflowed its accumulator. A host kernel is not substituted."
-        )
+    _raise_if_wide(flags, False)
     return value
 
 
 def repro_dot(left, right) -> np.float64:
     """In-range exact dot. Products outside the 67-limb window raise."""
+    if (
+        sys.platform == "emscripten"
+        and not isinstance(left, GpuArray)
+        and not isinstance(right, GpuArray)
+    ):
+        left_host = _host_vector(left)
+        right_host = _host_vector(right)
+        if int(left_host.size) != int(right_host.size):
+            raise ValueError(
+                f"repro_dot lengths differ: {int(left_host.size)} and {int(right_host.size)}"
+            )
+        value, flags = _browser_pair(left_host, right_host, int(left_host.size), 1)
+        _raise_if_wide(flags, True)
+        return value
     left_n, left_host, left_buf, left_backend = _as_pair(left)
     right_n, right_host, right_buf, right_backend = _as_pair(right)
     if left_n != right_n:
         raise ValueError(f"repro_dot lengths differ: {left_n} and {right_n}")
     if left_buf is not None and right_buf is not None and left_backend is not right_backend:
         raise ValueError("repro_dot buffers are on different WebGPU devices")
-    backend = left_backend
-    value, flags = backend.reduce(
+    value, flags = left_backend.reduce(
         left_host,
         right_host,
         left_n,
@@ -793,12 +839,7 @@ def repro_dot(left, right) -> np.float64:
         x_buffer=left_buf,
         y_buffer=right_buf,
     )
-    if flags & _WIDE_FLAG:
-        raise WideAccumulatorRequired(
-            "This dot needs the wide full-exponent accumulator. The WebGPU shader "
-            "keeps products whose bits lie in the 67-limb reproducible sum. "
-            "A host kernel is not substituted."
-        )
+    _raise_if_wide(flags, True)
     return value
 
 

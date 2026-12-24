@@ -277,6 +277,6 @@ fi
 
 note "pyodide webgpu python entries"
 bash "${ROOT}/scripts/check_pyodide_webgpu.sh" "${LOG}" | tee -a "${LOG}/notes.txt"
-note "pyodide webgpu: sum2, dot2, erfcx, erfcx_deriv, and repro_sum matched native bits"
+note "pyodide webgpu: sum2, dot2, erfcx, erfcx_deriv, repro_sum, and repro_dot matched native bits"
 
 note "wasm surfaces finished"

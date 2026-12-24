@@ -1,26 +1,41 @@
 """Call rgsafemath.webgpu from Pyodide and compare it with the native kernels."""
 
+from __future__ import annotations
+
 import time
+from collections.abc import Callable
 
 import numpy as np
 
 import rgsafemath as sm
 from rgsafemath import webgpu as gpu
+from rgsafemath import webgpu_repro as repro
 
-h = lambda v: np.float64(v).tobytes()[::-1].hex()
+try:
+    from pyodide.ffi import JsException
+except ImportError:  # Host runs of this file have no Pyodide.
+    JsException = RuntimeError
+
+_CAUGHT = (RuntimeError, ValueError, TypeError, OSError, MemoryError, OverflowError, JsException)
+
+def _hex(value: object) -> str:
+    return np.float64(value).tobytes()[::-1].hex()
+
+
 failed = 0
 print("rgsafemath", sm.__version__, "device_available", gpu.device_available())
 
 
-def check(name, fn, want):
+def check(name: str, fn: Callable[[], object], want: object) -> None:
+    """Record one kernel. A raised error or a bit mismatch counts as a failure."""
     global failed
     start = time.perf_counter()
     try:
-        got = [h(v) for v in np.atleast_1d(fn())]
-        exp = [h(v) for v in np.atleast_1d(want)]
+        got = [_hex(v) for v in np.atleast_1d(fn())]
+        exp = [_hex(v) for v in np.atleast_1d(want)]
         ok = got == exp
         text = " ".join(got[:4])
-    except Exception as exc:
+    except _CAUGHT as exc:
         ok, text = False, f"{type(exc).__name__}: {exc}"[:300]
     failed += not ok
     print("ok  " if ok else "FAIL", name, text, f"{(time.perf_counter() - start) * 1e3:.1f} ms")
@@ -41,7 +56,7 @@ def check_dot2_long(n, allow_runtime):
         failed += 1
         print("FAIL", name, f"RuntimeError: {exc}"[:300], f"{elapsed:.1f} ms")
         return
-    except Exception as exc:
+    except _CAUGHT as exc:
         failed += 1
         print(
             "FAIL",
@@ -50,9 +65,9 @@ def check_dot2_long(n, allow_runtime):
             f"{(time.perf_counter() - start) * 1e3:.1f} ms",
         )
         return
-    got_hex = h(got)
+    got_hex = _hex(got)
     known = {5316: "40b4c40000000000", 5318: "40b4c60000000000"}[n]
-    ok = got_hex == h(want) and got_hex == known
+    ok = got_hex == _hex(want) and got_hex == known
     failed += not ok
     print("ok  " if ok else "FAIL", name, got_hex, f"{(time.perf_counter() - start) * 1e3:.1f} ms")
 
@@ -62,9 +77,9 @@ rng = np.random.default_rng(7)
 ones = np.ones(4096)
 check("sum2 tile", lambda: gpu.sum2(tile), sm.sum2(tile))
 check("sum2 ones 4096", lambda: gpu.sum2(ones), sm.sum2(ones))
-if h(sm.sum2(ones)) != "40b0000000000000":
+if _hex(sm.sum2(ones)) != "40b0000000000000":
     failed += 1
-    print("FAIL", "sum2 ones 4096 native", h(sm.sum2(ones)))
+    print("FAIL", "sum2 ones 4096 native", _hex(sm.sum2(ones)))
 for n in (1, 3, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 40, 63, 100, 257):
     v = rng.standard_normal(n) * 10.0 ** rng.integers(-12, 12, n)
     check(f"sum2 random n={n}", lambda v=v: gpu.sum2(v), sm.sum2(v))
@@ -83,14 +98,46 @@ xs = np.array([0.0, 1.0, -1.0, 3.0, 10.0, -5.5, 0.125, -20.0, 26.0, 1e-20])
 check("erfcx slice", lambda: gpu.erfcx(xs), sm.erfcx_certified_slice(xs))
 ys = sm.erfcx_certified_slice(xs)
 check("erfcx_deriv slice", lambda: gpu.erfcx_deriv(xs, ys), sm.erfcx_deriv_slice(xs, ys))
-try:
-    got = gpu.repro_dot(np.array([1e16, 1.0, -1e16]), np.ones(3))
-    print("note repro_dot returned", h(got))
-except Exception as exc:
-    print("note repro_dot raised", type(exc).__name__, str(exc)[:300])
+cancel_x = np.array([1e16, 1.0, -1e16])
+cancel_y = np.ones(3)
+native_dot = sm.repro_dot(cancel_x, cancel_y)
+if _hex(native_dot) != _hex(np.float64(1.0)):
+    failed += 1
+    print("FAIL", "native repro_dot cancel3", _hex(native_dot))
+check("webgpu.repro_dot cancel3", lambda: gpu.repro_dot(cancel_x, cancel_y), native_dot)
+check(
+    "webgpu_repro.repro_dot cancel3",
+    lambda: repro.repro_dot(cancel_x, cancel_y),
+    native_dot,
+)
+check("webgpu_repro.repro_sum tile", lambda: repro.repro_sum(tile), sm.repro_sum(tile))
+
+
+def check_wide(name: str, fn: Callable[[], object]) -> None:
+    """``flags & 32`` stays ``WideAccumulatorRequired``. A number is a failure."""
+    global failed
+    try:
+        got = fn()
+    except repro.WideAccumulatorRequired as exc:
+        print("ok  ", name, type(exc).__name__)
+        return
+    except _CAUGHT as exc:
+        failed += 1
+        print("FAIL", name, f"{type(exc).__name__}: {exc}"[:300])
+        return
+    failed += 1
+    print("FAIL", name, "returned", _hex(got))
+
+
+check_wide("webgpu.repro_dot wide", lambda: gpu.repro_dot(np.array([1e200]), np.array([1e200])))
+check_wide(
+    "webgpu_repro.repro_dot wide",
+    lambda: repro.repro_dot(np.array([1e200]), np.array([1e200])),
+)
 try:
     big = gpu.dot2(np.ones(40000), np.ones(40000))
-    print("note dot2 n=40000 returned", h(big), "native", h(sm.dot2(np.ones(40000), np.ones(40000))))
-except Exception as exc:
+    native_big = sm.dot2(np.ones(40000), np.ones(40000))
+    print("note dot2 n=40000 returned", _hex(big), "native", _hex(native_big))
+except _CAUGHT as exc:
     print("note dot2 n=40000 raised", type(exc).__name__, str(exc)[:200])
 print("webgpu python failed", failed)

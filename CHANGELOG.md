@@ -7,6 +7,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [0.13.0] - 2026-12-24
 
 ### Fixed
+- The exported Rust tutorial names `rgsafemath-core` 0.13.
+  A version bump updates that exported copy without emacs.
 - The Meson Cargo build finds the library under `CARGO_BUILD_TARGET`.
   It uses that directory when the variable is set.
 

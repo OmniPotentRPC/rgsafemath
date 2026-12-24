@@ -136,8 +136,9 @@ def main(argv: list[str]) -> int:
     selected = dict(FILES)
     if "--skip-org" not in flags:
         selected.update(ORG_FILES)
-        if "--check" in flags:
-            selected.update(RST_CHECK_FILES)
+        # The exported reST is written here too.
+        # A version bump without emacs still updates that copy.
+        selected.update(RST_CHECK_FILES)
     stale: list[str] = []
     try:
         check_workspace_dep_version()

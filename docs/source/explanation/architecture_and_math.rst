@@ -208,9 +208,9 @@ diagonal if one is given.
 It forms the columns from left to right.
 See :cite:`highamAccuracyStabilityNumerical2002` for the algorithm.
 Every inner product is a compensated one, in the factor and in the solutions.
-So the product of the factor and its transpose differs from the matrix by at most
-4 units of roundoff per entry, relative to the diagonal, for every order up to
-2^25.
+So the product of the factor and its transpose differs from the matrix by at
+most 4 units of roundoff per entry, relative to the diagonal, for every order up
+to 2^25.
 A pivot that is not positive is an error with its column and its value.
 No entry is ever replaced.
 The condition number is estimated from a few solutions.

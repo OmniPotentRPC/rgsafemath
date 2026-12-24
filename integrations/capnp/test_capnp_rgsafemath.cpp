@@ -21,6 +21,16 @@
 #include <cstring>
 #include <vector>
 
+static capnp::ReaderOptions one_frame_options(size_t words) {
+    capnp::ReaderOptions options;
+    // A getter counts its list again on every call. The matrix check reads
+    // both lists twice, and a 14-word frame then needs 22 words. Eight extra
+    // words cover that read and stay on the frame size.
+    options.traversalLimitInWords = words == 0 ? 1 : words + 8;
+    options.nestingLimit = 4;
+    return options;
+}
+
 static uint64_t f64_bits(double x) {
     uint64_t u = 0;
     std::memcpy(&u, &x, sizeof(u));
@@ -50,10 +60,6 @@ static rgsafemath_repro_acc_t unpack_repro_acc(ReproAccFrame::Reader reader) {
 }
 
 int main() {
-    capnp::ReaderOptions reader_options;
-    reader_options.traversalLimitInWords = 8 * 1024 * 1024;
-    reader_options.nestingLimit = 64;
-
     // 1. Federated 4-worker exact ReproAcc accumulation + Cap'n Proto wire transport
     std::vector<double> full = {
         1.0e16, 3.141592653589793, -1.0e15, 1.0e-12,
@@ -79,7 +85,9 @@ int main() {
     auto merge_order = [&](const int order[4]) {
         rgsafemath_repro_acc_t acc = rgsafemath_repro_acc_init();
         for (int idx = 0; idx < 4; ++idx) {
-            capnp::FlatArrayMessageReader reader(wire_frames[order[idx]].asPtr(), reader_options);
+            capnp::FlatArrayMessageReader reader(
+                wire_frames[order[idx]].asPtr(),
+                one_frame_options(wire_frames[order[idx]].size()));
             auto frame = reader.getRoot<ReproAccFrame>();
             rgsafemath_repro_acc_t partial = unpack_repro_acc(frame);
             rgsafemath_repro_acc_merge(&acc, &partial);
@@ -96,8 +104,10 @@ int main() {
     const int N_ITERS = 10000;
     volatile double sink = 0.0;
     for (int it = 0; it < N_ITERS; ++it) {
-        capnp::FlatArrayMessageReader r0(wire_frames[0].asPtr(), reader_options);
-        capnp::FlatArrayMessageReader r1(wire_frames[1].asPtr(), reader_options);
+        capnp::FlatArrayMessageReader r0(
+            wire_frames[0].asPtr(), one_frame_options(wire_frames[0].size()));
+        capnp::FlatArrayMessageReader r1(
+            wire_frames[1].asPtr(), one_frame_options(wire_frames[1].size()));
         rgsafemath_repro_acc_t a0 = unpack_repro_acc(r0.getRoot<ReproAccFrame>());
         rgsafemath_repro_acc_t a1 = unpack_repro_acc(r1.getRoot<ReproAccFrame>());
         rgsafemath_repro_acc_merge(&a0, &a1);
@@ -125,7 +135,8 @@ int main() {
         bnds.set(i, Bnd[i]);
     }
     auto mat_wire = capnp::messageToFlatArray(mat_msg);
-    capnp::FlatArrayMessageReader mat_reader(mat_wire.asPtr(), reader_options);
+    capnp::FlatArrayMessageReader mat_reader(
+        mat_wire.asPtr(), one_frame_options(mat_wire.size()));
     auto cm_in = mat_reader.getRoot<CertifiedMatrix>();
     bool mat_ok = (cm_in.getRows() == 2 && cm_in.getCols() == 2 &&
                    std::fabs(cm_in.getValues()[0] - 0.0) <= cm_in.getAbsBounds()[0] &&
@@ -140,7 +151,8 @@ int main() {
     ec.setIeee754Bits(f64_bits(merged_fwd));
     ec.setMode(PrecisionMode::REPRODUCIBLE);
     auto cert_wire = capnp::messageToFlatArray(cert_msg);
-    capnp::FlatArrayMessageReader cert_reader(cert_wire.asPtr(), reader_options);
+    capnp::FlatArrayMessageReader cert_reader(
+        cert_wire.asPtr(), one_frame_options(cert_wire.size()));
     auto ec_in = cert_reader.getRoot<ErrorCertificate>();
 
     bool ok = (f64_bits(merged_fwd) == f64_bits(ref_sum)) &&

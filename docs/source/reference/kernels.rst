@@ -191,7 +191,7 @@ It is a measurement, not a proved bound.
 
 ``scripts/certify/sweep_hard_cases.c`` draws binary64 numbers uniformly from the
 bit patterns of an interval, so every binade gets the same share.
-It draws 10^8 numbers from each of 169 intervals.
+It draws 10^8 to 10^9 numbers from each of 185 intervals.
 The intervals end where a kernel changes its algorithm.
 ``hard_cases.json`` keeps the worst inputs of each kernel.
 
@@ -202,7 +202,7 @@ They fail above the stated maximum.
 ``tests/certified_hard_cases.rs`` repeats the inputs in ``cargo test``.
 
 ``sweep_statistics.c`` searches the functions with two and three arguments.
-It draws 10^7 to 10^8 samples from each of 45 boxes.
+It draws 10^7 to 10^8 samples from each of 55 boxes.
 
 ``statistics_oracles.py`` computes further values of the functions in ``statistics``
 with 256-bit ``mpmath``.
@@ -220,6 +220,10 @@ duplication formula of the gamma function.
     | ``ln_certified``, ``ln_reduced``                        | every positive number                      |        0.5001 |          0.501 |
     +---------------------------------------------------------+--------------------------------------------+---------------+----------------+
     | ``ln1p_certified``                                      | above -1, from 2^-30 in magnitude          |        0.5001 |          0.501 |
+    +---------------------------------------------------------+--------------------------------------------+---------------+----------------+
+    | ``log2_certified``                                      | every positive number                      |        0.5000 |          0.501 |
+    +---------------------------------------------------------+--------------------------------------------+---------------+----------------+
+    | ``log10_certified``                                     | every positive number                      |        0.5001 |          0.501 |
     +---------------------------------------------------------+--------------------------------------------+---------------+----------------+
     | ``exp_certified``                                       | -745.13 to 709.78                          |        0.5013 |          0.502 |
     +---------------------------------------------------------+--------------------------------------------+---------------+----------------+
@@ -271,6 +275,8 @@ duplication formula of the gamma function.
     +---------------------------------------------------------+--------------------------------------------+---------------+----------------+
     | ``beta_inc_certified``                                  | a and b 2^-20 to 2^27                      |        0.5010 |          0.501 |
     +---------------------------------------------------------+--------------------------------------------+---------------+----------------+
+    | ``gamma_inc_certified``                                 | a 2^-20 to 2^27                            |        0.5011 |          0.502 |
+    +---------------------------------------------------------+--------------------------------------------+---------------+----------------+
     | ``student_t_sf_certified``, ``student_t_cdf_certified`` | nu 2^-20 to 2^28                           |        0.5002 |          0.501 |
     +---------------------------------------------------------+--------------------------------------------+---------------+----------------+
     | ``student_t_quantile_certified``                        | nu 2^-20 to 2^28                           |        0.5019 |          0.502 |
@@ -297,8 +303,9 @@ Some results have no such figure:
 The constants come from two places.
 ``kernel_tables_derive.py`` computes the logarithm table and the polynomials of
 ``erf``, ``phi1``, ``phi2``, ``sinpi``, ``cospi``, ``sinhc_pair`` and ``ln_gamma``.
-It also computes the nodes and the weights of the quadrature in ``beta_inc``.
-It records their relative errors in ``kernel_tables.json``.
+It also computes the nodes and the weights of the quadrature in ``beta_inc`` and
+``gamma_inc``, and the constants of the logarithms to the bases 2 and 10.
+It records the relative errors in ``kernel_tables.json``.
 ``remez_certify.py`` does the same for ``exp``, ``expm1`` and ``atan`` in
 ``certificates.json``.
 The rational function of ``erfcx`` has a relative error below 1.1e-18.
@@ -452,6 +459,7 @@ Module summary
   ``gram_upper_f64_simd``, ``gram_upper_ozaki_ii``, ``u64_values_fit_f64``.
 
 - ``rgsafemath_core::elem``: ``ln_reduced``, ``ln_certified``, ``ln1p_certified``,
+  ``log2_certified``, ``log10_certified``,
   ``exp_certified``, ``exp_certified_slice``, ``expm1_certified``,
   ``atan_certified``, ``half_minus_atan_over_pi``, ``one_minus_sum``.
 
@@ -472,6 +480,7 @@ Module summary
   ``normal_pdf_certified``.
   Its inverses: ``normal_quantile_certified`` and ``normal_isf_certified``.
   Beta function: ``ln_beta_certified`` and ``beta_inc_certified``.
+  Gamma function: ``gamma_inc_certified``.
   Student t distribution: ``student_t_sf_certified``, ``student_t_cdf_certified``,
   ``student_t_quantile_certified``.
 

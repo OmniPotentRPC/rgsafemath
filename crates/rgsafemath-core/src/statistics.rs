@@ -12,6 +12,8 @@
 //!   probability below or above
 //! - [`ln_beta_certified`]: `ln B(a, b)` for nonnegative arguments
 //! - [`beta_inc_certified`]: both tails of the regularized incomplete beta function
+//! - [`gamma_inc_certified`]: both tails of the regularized incomplete gamma function, and
+//!   with them those of the gamma, chi-squared and Poisson distributions
 //! - [`student_t_sf_certified`], [`student_t_cdf_certified`] and
 //!   [`student_t_quantile_certified`]: the Student t distribution for a real number of
 //!   degrees of freedom
@@ -57,6 +59,14 @@
 //! 1976, <https://doi.org/10.1364/AO.15.000668>) takes more and more terms next to the mean
 //! as the parameters grow. The uniform asymptotic expansion that replaces it there (Temme
 //! 1987, <https://doi.org/10.1137/0518118>) needs many coefficients for more than 16 digits.
+//!
+//! **Incomplete gamma function.** `P(a, x)` is the limit of `I_{x / b}(a, b)` for a growing
+//! `b`, and the same methods give it: the power series for `ln P` where `a < 8` and `x <= 3`,
+//! the series with positive terms where `a < 12`, and the integral of the density over the
+//! logarithm of its argument elsewhere. Procedures for 14 digits combine the two series with a
+//! continued fraction (Gautschi 1979, <https://doi.org/10.1145/355853.355863>) and with the
+//! uniform expansion for large parameters (DiDonato and Morris 1986,
+//! <https://doi.org/10.1145/22721.23109>), which have the limits named above.
 //!
 //! **Student t distribution.** The tail above `t > 0` is `I_x(nu / 2, 1 / 2) / 2` at
 //! `x = nu / (nu + t^2)`. The same code runs on `x` and `1 - x` in double-double. The
@@ -785,7 +795,7 @@ fma_dispatch! {
 
 const TWO_M26: f64 = f64::from_bits(0x3e50_0000_0000_0000);
 const TWO_M80: f64 = f64::from_bits(0x3af0_0000_0000_0000);
-/// The largest parameter of the incomplete beta function, `2^900`.
+/// The largest parameter of the incomplete beta and gamma functions, `2^900`.
 const LARGEST_PARAMETER: f64 = f64::from_bits(0x7830_0000_0000_0000);
 
 /// `1/2!` to `1/6!` to ~106 bits, the first coefficients of `exp(t) - 1 - t`.
@@ -1299,7 +1309,199 @@ fma_dispatch! {
 }
 
 // ============================================================================
-// 5. Student t distribution
+// 5. Regularized incomplete gamma function, both tails
+// ============================================================================
+
+/// `S = sum_{n >= 1} (-x)^n / (n! (a + n))` for `x <= 3`, with an absolute error of about
+/// `2^-78`. `P(a, x) = x^a (1 + a S) / Gamma(a + 1)`.
+///
+/// No `x^n / n!` exceeds 4.5. From `2^-26` on it does not need the low part.
+#[inline(always)]
+fn gamma_series(a: f64, x: f64) -> Dd {
+    let (mut product, mut sum) = (ONE, (0.0, 0.0));
+    let mut n = 1.0;
+    while abs_f64(product.0) >= TWO_M26 {
+        product = dd_mul(product, quotient(-x, n));
+        sum = dd_add(sum, dd_div(product, two_sum(a, n)));
+        n += 1.0;
+    }
+    let (mut product, mut rest) = (product.0, 0.0);
+    while abs_f64(product) >= TWO_M80 {
+        product *= -x / n;
+        rest += product / (a + n);
+        n += 1.0;
+    }
+    dd_add(sum, (rest, 0.0))
+}
+
+/// `ln(x^a / Gamma(a + 1))` for `a < 8`, which tends to 0 with `a`.
+#[inline(always)]
+fn ln_gamma_power(a: f64, x: f64) -> Dd {
+    dd_add(dd_mul((a, 0.0), ln_fine((x, 0.0))), ln_gamma_drop(1.0, a))
+}
+
+/// `P(a, x)` and its complement for `a < 8` and `x <= 3`. Both come from the logarithm of
+/// `P(a, x)`, so neither loses digits.
+#[inline(always)]
+fn gamma_tails_by_series(a: f64, x: f64) -> (Scaled, Scaled) {
+    let u = dd_mul((a, 0.0), gamma_series(a, x));
+    let l = dd_add(ln_gamma_power(a, x), ln1p_fine(u, dd_add(ONE, u)));
+    (exp_scaled(l), one_minus_exp(l).into())
+}
+
+/// `sum_{n >= 0} x^n / ((a + 1) ... (a + n))`, whose terms are positive.
+/// `P(a, x) = x^a exp(-x) / Gamma(a + 1)` times this sum.
+#[inline(always)]
+fn gamma_positive_series(a: f64, x: f64) -> Dd {
+    let (mut term, mut sum) = (ONE, ONE);
+    let mut n = 1.0;
+    while term.0 >= TWO_M26 * sum.0 {
+        term = dd_mul(term, dd_div((x, 0.0), two_sum(a, n)));
+        sum = dd_add(sum, term);
+        n += 1.0;
+    }
+    let (mut term, mut rest) = (term.0, 0.0);
+    while term >= TWO_M80 * sum.0 {
+        term *= x / (a + n);
+        rest += term;
+        n += 1.0;
+    }
+    dd_add(sum, (rest, 0.0))
+}
+
+/// `x^a exp(-x) / Gamma(a)` for `a < 8`.
+#[inline(always)]
+fn gamma_density_small(a: f64, x: f64) -> Scaled {
+    exp_scaled(dd_sub(ln_gamma_power(a, x), (x, 0.0))).times((a, 0.0))
+}
+
+/// `x^a exp(-x) / Gamma(a)` for `a >= 8` and `lambda = a - x`.
+///
+/// Stirling's formula leaves `a g(-lambda / a)` with `g(u) = u - ln(1 + u)` in the exponent,
+/// which is not negative.
+#[inline(always)]
+fn gamma_density_large(a: f64, x: f64, lambda: Dd) -> Scaled {
+    let u = dd_div(dd_neg(lambda), (a, 0.0));
+    let gap = dd_mul((a, 0.0), ln1p_gap(u, quotient(x, a)));
+    let mu = stirling_correction((a, 0.0));
+    let root = dd_mul(dd_sqrt((a, 0.0)), (INV_SQRT_2PI_HI, INV_SQRT_2PI_LO));
+    exp_scaled(dd_neg(dd_add(gap, mu))).times(root)
+}
+
+/// The tail of the gamma distribution on the side of `x` away from the mean, for
+/// `lambda = a - x`.
+///
+/// `t = exp(tau) x` turns the tail into `x^a exp(-x) / Gamma(a)` times the integral, with
+/// `E = x (exp(tau) - 1 - tau) - lambda tau`. It is the limit of [`BetaTail`] for a growing `b`,
+/// and the rule has the same small error for `x > 3` on the upper side and for `a >= 12` on the
+/// lower one.
+struct GammaTail {
+    x: f64,
+    lambda: Dd,
+}
+
+impl TailExponent for GammaTail {
+    #[inline(always)]
+    fn lambda(&self) -> f64 {
+        self.lambda.0
+    }
+
+    #[inline(always)]
+    fn curvature(&self) -> f64 {
+        self.x
+    }
+
+    #[inline(always)]
+    fn estimate(&self, tau: f64) -> (f64, f64) {
+        let (x, lambda) = (self.x, self.lambda.0);
+        let e = expm1_inline(tau);
+        (x * (e - tau) - lambda * tau, x * e - lambda)
+    }
+
+    #[inline(always)]
+    fn at(&self, tau: f64) -> (Dd, f64) {
+        let (x, lambda) = (self.x, self.lambda);
+        let gap = expm1_gap(tau);
+        (
+            dd_sub(dd_mul((x, 0.0), gap), dd_mul(lambda, (tau, 0.0))),
+            x * (tau + gap.0) - lambda.0,
+        )
+    }
+}
+
+/// `P(a, x)` and its complement for `x > 0`.
+#[inline(always)]
+fn gamma_tails(a: f64, x: f64) -> (Scaled, Scaled) {
+    if a < 8.0 && x <= 3.0 {
+        return gamma_tails_by_series(a, x);
+    }
+    let lambda = two_sum(a, -x);
+    let density = if a >= 8.0 {
+        gamma_density_large(a, x, lambda)
+    } else {
+        gamma_density_small(a, x)
+    };
+    let below_mean = lambda.0 >= 0.0;
+    let tail = if density.v.0 == 0.0 {
+        density
+    } else if a < 12.0 && lambda.0 >= -0.3 * a {
+        let lower = density.times(dd_div(gamma_positive_series(a, x), (a, 0.0)));
+        return (lower, lower.complement().into());
+    } else {
+        density.times(tail_integral(&GammaTail { x, lambda }))
+    };
+    let other = tail.complement().into();
+    if below_mean {
+        (tail, other)
+    } else {
+        (other, tail)
+    }
+}
+
+/// Body of [`gamma_inc_certified`].
+#[inline(always)]
+fn gamma_inc_inline(a: f64, x: f64) -> (f64, f64) {
+    const TWO_910: f64 = f64::from_bits(0x78d0_0000_0000_0000);
+    const TWO_M200: f64 = f64::from_bits(0x3370_0000_0000_0000);
+    const TWO_M900: f64 = f64::from_bits(0x07b0_0000_0000_0000);
+    if !(a > 0.0 && a <= LARGEST_PARAMETER && x >= 0.0) {
+        return (f64::NAN, f64::NAN);
+    }
+    // From a = 8 on, P(a, x) <= (e x / a)^a is below 2^-1500 for x < 2^-200 a.
+    if x == 0.0 || a >= 8.0 && x / a < TWO_M200 {
+        return (0.0, 1.0);
+    }
+    // The upper tail is below exp(-x / 2).
+    if x > TWO_910 {
+        return (1.0, 0.0);
+    }
+    // The upper tail is proportional to such a small `a`, and the lower one rounds to 1.
+    let shift = if a < TWO_M900 { 200 } else { 0 };
+    let (lower, upper) = gamma_tails(a * pow2_normal(shift), x);
+    let upper = Scaled {
+        v: upper.v,
+        m: upper.m - shift,
+    };
+    (lower.round(), upper.round())
+}
+
+fma_dispatch! {
+    /// Both tails of the regularized incomplete gamma function: `P(a, x)`, the integral of
+    /// `t^(a - 1) exp(-t) / Gamma(a)` from 0 to `x`, and `Q(a, x) = 1 - P(a, x)`, for `a > 0` and
+    /// `x >= 0`.
+    ///
+    /// Each tail has a small relative error until it underflows. The largest one found is
+    /// `0.502 ULP`. The result is NaN for a negative `x`, and for an `a` that is not positive or
+    /// exceeds `2^900`.
+    ///
+    /// A chi-squared variable with `nu` degrees of freedom exceeds `t` with the probability
+    /// `Q(nu / 2, t / 2)`. A Poisson variable with the mean `x` is below the integer `k` with the
+    /// probability `Q(k, x)`.
+    pub fn gamma_inc_certified(a: f64, x: f64) -> (f64, f64) => gamma_inc_inline;
+}
+
+// ============================================================================
+// 6. Student t distribution
 // ============================================================================
 
 /// From `2^90` degrees of freedom on, the distribution is the normal one to `2^-70`, down to

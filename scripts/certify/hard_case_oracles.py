@@ -169,6 +169,57 @@ def beta_inc(a: mp.mpf, b: mp.mpf, x: mp.mpf, y: mp.mpf) -> tuple[mp.mpf, mp.mpf
         return beta_tails(a, b, *((x, 1 - x) if x <= y else (1 - y, y)))
 
 
+def gamma_density(a: mp.mpf, x: mp.mpf) -> mp.mpf:
+    """`x^a exp(-x) / Gamma(a)`."""
+    return mp.exp(a * mp.log(x) - x - mp.loggamma(a))
+
+
+def gamma_series(a: mp.mpf, x: mp.mpf) -> mp.mpf:
+    """`P(a, x) / gamma_density` as a series with positive terms, https://dlmf.nist.gov/8.7.E1."""
+    total = term = mp.mpf(1)
+    n = 0
+    while term > total * mp.eps:
+        n += 1
+        term *= x / (a + n)
+        total += term
+    return total / a
+
+
+def gamma_quadrature(a: mp.mpf, x: mp.mpf) -> mp.mpf:
+    """The tail on the side of `x` away from the mean `a`, divided by `gamma_density`, as an
+    integral over `ln(t)`."""
+    sign, precision = (-1 if x <= a else 1), mp.mp.prec
+
+    def integrand(s: mp.mpf) -> mp.mpf:
+        with mp.workprec(precision):
+            return mp.exp(sign * a * s - x * mp.expm1(sign * s))
+
+    with mp.workprec(320):
+        end = 1 / (abs(a - x) + mp.sqrt(x))
+        while integrand(end) > mp.ldexp(1, -400):
+            end *= 2
+        # The error estimate of `mp.quad` is absolute, so the integral must not be tiny.
+        scaled = mp.quad(lambda r: integrand(end * r), [0, 0.0625, 0.125, 0.25, 0.5, 1])
+        return end * scaled
+
+
+@functools.lru_cache(maxsize=None)  # one evaluation for the rows of both tails
+def gamma_inc(a: mp.mpf, x: mp.mpf) -> tuple[mp.mpf, mp.mpf]:
+    """`P(a, x)` and `Q(a, x)` for binary64 arguments, both with a small relative error."""
+    if x == 0 or x == mp.inf:
+        return (mp.mpf(0), mp.mpf(1)) if x == 0 else (mp.mpf(1), mp.mpf(0))
+    with mp.extraprec(128 + 2 * max(0, mp.mag(a), mp.mag(x))):
+        density = gamma_density(a, x)
+        if x < 1000:
+            # The complement of the series loses the bits by which the other tail is below 1.
+            # The density measures them. A tail below 2^-1200 is 0 for a binary64 number.
+            with mp.extraprec(min(max(0, -mp.mag(density)), 1200)):
+                lower = gamma_density(a, x) * gamma_series(a, x)
+                return lower, 1 - lower
+        tail = density * gamma_quadrature(a, x)
+        return (tail, 1 - tail) if x <= a else (1 - tail, tail)
+
+
 def student_t_sf(t: mp.mpf, nu: mp.mpf) -> mp.mpf:
     if t < 0:
         return 1 - student_t_sf(-t, nu)

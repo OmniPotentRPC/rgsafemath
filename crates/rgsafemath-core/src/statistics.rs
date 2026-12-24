@@ -785,6 +785,8 @@ fma_dispatch! {
 
 const TWO_M26: f64 = f64::from_bits(0x3e50_0000_0000_0000);
 const TWO_M80: f64 = f64::from_bits(0x3af0_0000_0000_0000);
+/// The largest parameter of the incomplete beta function, `2^900`.
+const LARGEST_PARAMETER: f64 = f64::from_bits(0x7830_0000_0000_0000);
 
 /// `1/2!` to `1/6!` to ~106 bits, the first coefficients of `exp(t) - 1 - t`.
 const EXPM1_GAP_HEAD: [(u64, u64); 5] = [
@@ -1095,25 +1097,31 @@ fn beta_density_large(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> Scaled {
     exp_scaled(dd_neg(dd_add(exponent, mu))).times(root)
 }
 
-/// The length on which the exponent of [`beta_tail_integral`] stays below 48, to 1%.
+/// A tail that is the integral of `exp(-E(tau))` from `tau = 0` on. `E` is convex, with
+/// `E(0) = 0` and `E'(0) = -lambda`. The path leads away from the mean of the distribution, for
+/// `lambda >= 0` towards a negative `tau`.
+trait TailExponent {
+    fn lambda(&self) -> f64;
+    /// `E''(0)`
+    fn curvature(&self) -> f64;
+    /// `E(tau)` and `E'(tau)` in binary64
+    fn estimate(&self, tau: f64) -> (f64, f64);
+    /// `E(tau)`, and `E'(tau)` in binary64
+    fn at(&self, tau: f64) -> (Dd, f64);
+}
+
+/// The length on which `E` stays below 48, to 1%.
 #[inline(always)]
-fn tail_length(n: f64, x: f64, y: f64, lambda: f64) -> f64 {
-    let slope = abs_f64(lambda);
-    let curvature = n * x * y;
+fn tail_length(exponent: &impl TailExponent, sign: f64) -> f64 {
+    let slope = abs_f64(exponent.lambda());
     // The positive root of slope s + curvature s^2 / 2 = 48
-    let mut s = 96.0 / (slope + sqrt_f64(slope * slope + 96.0 * curvature));
+    let mut s = 96.0 / (slope + sqrt_f64(slope * slope + 96.0 * exponent.curvature()));
     if s <= 0.01 {
         return s;
     }
-    let sign = if lambda < 0.0 { 1.0 } else { -1.0 };
     for _ in 0..20 {
-        let tau = sign * s;
-        let e = expm1_inline(tau);
-        let w = x * e;
-        let (l, l_lo) = ln1p_dd(w, 0.0);
-        let exponent = n * ((l - x * tau) + l_lo) - lambda * tau;
-        let derivative = sign * (curvature * e / (1.0 + w) - lambda);
-        let step = (exponent - 48.0) / derivative;
+        let (value, derivative) = exponent.estimate(sign * s);
+        let step = (value - 48.0) / (sign * derivative);
         s -= step;
         if abs_f64(step) <= 0.01 * s {
             break;
@@ -1122,22 +1130,12 @@ fn tail_length(n: f64, x: f64, y: f64, lambda: f64) -> f64 {
     s
 }
 
-/// The tail on the side of `x` away from the mean, divided by `x^a y^b / B(a, b)`, for
-/// `n = a + b` and `lambda = a y - b x`. For `lambda >= 0` it is the lower one.
-///
-/// The logarithm of the odds is the variable: `t / (1 - t) = exp(tau) x / y` turns the tail
-/// into the integral of `exp(-E)` from `tau = 0` on, with `w = x (exp(tau) - 1)` and
-///
-/// `E = n (ln(1 + w) - x tau) - lambda tau
-///    = n (x (exp(tau) - 1 - tau) - (w - ln(1 + w))) - lambda tau`.
-///
-/// `E` is convex, and the integrand is analytic around the path. The rule with 36 nodes has a
-/// relative error below `2^-63` for `b x > 3` on the upper side and for `a >= 12` on the
-/// lower one. What it leaves out is below `exp(-48)`.
+/// The integral of a [`TailExponent`]. The integrand is analytic around the path, and what the
+/// rule leaves out is below `exp(-48)`.
 #[inline(always)]
-fn beta_tail_integral(n: Dd, x: Dd, y: Dd, lambda: Dd) -> Dd {
-    let length = tail_length(n.0, x.0, y.0, lambda.0);
-    let curvature = n.0 * x.0 * y.0;
+fn tail_integral(exponent: &impl TailExponent) -> Dd {
+    let sign = if exponent.lambda() < 0.0 { 1.0 } else { -1.0 };
+    let length = tail_length(exponent, sign);
     let mut sum = (0.0, 0.0);
     for (&(node, node_lo), &(weight, weight_lo)) in GAUSS_NODES.iter().zip(&GAUSS_WEIGHTS) {
         let near = dd_mul(
@@ -1145,16 +1143,10 @@ fn beta_tail_integral(n: Dd, x: Dd, y: Dd, lambda: Dd) -> Dd {
             (f64::from_bits(node), f64::from_bits(node_lo)),
         );
         let mut values = (0.0, 0.0);
-        for s in [near, dd_sub((length, 0.0), near)] {
-            let (tau, tau_lo) = if lambda.0 < 0.0 { s } else { dd_neg(s) };
-            let gap = expm1_gap(tau);
-            let rise = dd_add((tau, 0.0), gap);
-            let w = dd_mul(x, rise);
-            let v = dd_add(ONE, w);
-            let inner = dd_sub(dd_mul(x, gap), ln1p_gap(w, v));
-            let (e, e_lo) = dd_sub(dd_mul(n, inner), dd_mul(lambda, (tau, 0.0)));
+        for (s, s_lo) in [near, dd_sub((length, 0.0), near)] {
+            let (tau, tau_lo) = (sign * s, sign * s_lo);
+            let ((e, e_lo), slope) = exponent.at(tau);
             // E'(tau) carries the low part of the node.
-            let slope = curvature * rise.0 / v.0 - lambda.0;
             let Scaled { v, m } = exp_scaled((-e, -(e_lo + tau_lo * slope)));
             let scale = pow2_normal(m);
             values = dd_add(values, (v.0 * scale, v.1 * scale));
@@ -1163,6 +1155,74 @@ fn beta_tail_integral(n: Dd, x: Dd, y: Dd, lambda: Dd) -> Dd {
         sum = dd_add(sum, dd_mul(values, weight));
     }
     dd_mul(sum, (length, 0.0))
+}
+
+/// The tail of the beta distribution on the side of `x` away from the mean, for `n = a + b`
+/// and `lambda = a y - b x`.
+///
+/// The logarithm of the odds is the variable: `t / (1 - t) = exp(tau) x / y` turns the tail
+/// into `x^a y^b / B(a, b)` times the integral, with `w = x (exp(tau) - 1)` and
+///
+/// `E = n (ln(1 + w) - x tau) - lambda tau
+///    = n (x (exp(tau) - 1 - tau) - (w - ln(1 + w))) - lambda tau`.
+struct BetaTail {
+    n: Dd,
+    x: Dd,
+    lambda: Dd,
+    /// `n x y`
+    curvature: f64,
+}
+
+impl TailExponent for BetaTail {
+    #[inline(always)]
+    fn lambda(&self) -> f64 {
+        self.lambda.0
+    }
+
+    #[inline(always)]
+    fn curvature(&self) -> f64 {
+        self.curvature
+    }
+
+    #[inline(always)]
+    fn estimate(&self, tau: f64) -> (f64, f64) {
+        let (n, x, lambda) = (self.n.0, self.x.0, self.lambda.0);
+        let e = expm1_inline(tau);
+        let w = x * e;
+        let (l, l_lo) = ln1p_dd(w, 0.0);
+        (
+            n * ((l - x * tau) + l_lo) - lambda * tau,
+            self.curvature * e / (1.0 + w) - lambda,
+        )
+    }
+
+    #[inline(always)]
+    fn at(&self, tau: f64) -> (Dd, f64) {
+        let gap = expm1_gap(tau);
+        let rise = dd_add((tau, 0.0), gap);
+        let w = dd_mul(self.x, rise);
+        let v = dd_add(ONE, w);
+        let inner = dd_sub(dd_mul(self.x, gap), ln1p_gap(w, v));
+        (
+            dd_sub(dd_mul(self.n, inner), dd_mul(self.lambda, (tau, 0.0))),
+            self.curvature * rise.0 / v.0 - self.lambda.0,
+        )
+    }
+}
+
+/// The tail on the side of `x` away from the mean, divided by `x^a y^b / B(a, b)`, for
+/// `n = a + b` and `lambda = a y - b x`. For `lambda >= 0` it is the lower one.
+///
+/// The rule with 36 nodes has a relative error below `2^-63` for `b x > 3` on the upper side
+/// and for `a >= 12` on the lower one.
+#[inline(always)]
+fn beta_tail_integral(n: Dd, x: Dd, y: Dd, lambda: Dd) -> Dd {
+    tail_integral(&BetaTail {
+        n,
+        x,
+        lambda,
+        curvature: n.0 * x.0 * y.0,
+    })
 }
 
 /// `I_x(a, b)` and its complement for `x <= y = 1 - x` and `lambda = a y - b x`.
@@ -1201,9 +1261,8 @@ fn beta_tails(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> (Scaled, Scaled) {
 /// Body of [`beta_inc_certified`].
 #[inline(always)]
 fn beta_inc_inline(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
-    const LARGEST: f64 = f64::from_bits(0x7830_0000_0000_0000); // 2^900
     const TWO_M50: f64 = f64::from_bits(0x3cd0_0000_0000_0000);
-    let parameters = a > 0.0 && b > 0.0 && a <= LARGEST && b <= LARGEST;
+    let parameters = a > 0.0 && b > 0.0 && a <= LARGEST_PARAMETER && b <= LARGEST_PARAMETER;
     let parts = x >= 0.0 && y >= 0.0 && abs_f64((x + y) - 1.0) <= TWO_M50;
     if !(parameters && parts) {
         return (f64::NAN, f64::NAN);

@@ -57,8 +57,8 @@ cmake -G Ninja -S "${src}/enzyme" -B "${build}" \
   -DENZYME_CLANG=ON \
   -DENZYME_MLIR=OFF \
   -DENZYME_FLANG=OFF \
-  -DCMAKE_BUILD_TYPE=Release
-ninja -C "${build}" "LLVMEnzyme-18" "ClangEnzyme-18"
+  -DCMAKE_BUILD_TYPE=Release >&2
+ninja -C "${build}" "LLVMEnzyme-18" "ClangEnzyme-18" >&2
 
 built_opt="$(find "${build}" -name 'LLVMEnzyme-18.so' -type f | head -n 1)"
 built_clang="$(find "${build}" -name 'ClangEnzyme-18.so' -type f | head -n 1)"

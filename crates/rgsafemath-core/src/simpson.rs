@@ -101,6 +101,8 @@ pub fn simpson_sum_certified(samples: &[f64], spacing: f64) -> Result<f64, Simps
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
 
     fn ulp(y: f64) -> f64 {

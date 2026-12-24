@@ -786,7 +786,8 @@ fma_dispatch! {
     ///
     /// The largest error found is `0.501 ULP`. The function vanishes on a curve through
     /// `(1, 1)`. Next to it an absolute error of `2^-70` (`8.5e-22`) comes on top.
-    pub fn ln_beta_certified(a: f64, b: f64) -> f64 => ln_beta_inline;
+    pub fn ln_beta_certified(a: f64, b: f64) -> f64
+        => #[inline(never)] ln_beta_inline;
 }
 
 // ============================================================================
@@ -1305,7 +1306,8 @@ fma_dispatch! {
     /// complement. A caller that knows a small `1 - x` passes it as `y` and keeps its
     /// digits. The result is NaN for `x` or `y` below 0, for an `x + y` that differs from 1
     /// by more than `2^-50`, and for a parameter that is not positive or exceeds `2^900`.
-    pub fn beta_inc_certified(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) => beta_inc_inline;
+    pub fn beta_inc_certified(a: f64, b: f64, x: f64, y: f64) -> (f64, f64)
+        => #[inline(never)] beta_inc_inline;
 }
 
 // ============================================================================
@@ -1497,7 +1499,8 @@ fma_dispatch! {
     /// A chi-squared variable with `nu` degrees of freedom exceeds `t` with the probability
     /// `Q(nu / 2, t / 2)`. A Poisson variable with the mean `x` is below the integer `k` with the
     /// probability `Q(k, x)`.
-    pub fn gamma_inc_certified(a: f64, x: f64) -> (f64, f64) => gamma_inc_inline;
+    pub fn gamma_inc_certified(a: f64, x: f64) -> (f64, f64)
+        => #[inline(never)] gamma_inc_inline;
 }
 
 // ============================================================================
@@ -1737,7 +1740,8 @@ fma_dispatch! {
     /// another `nu`.
     ///
     /// The largest error found is `0.501 ULP`, down to the underflow of the tail.
-    pub fn student_t_sf_certified(t: f64, nu: f64) -> f64 => student_t_sf_inline;
+    pub fn student_t_sf_certified(t: f64, nu: f64) -> f64
+        => #[inline(never)] student_t_sf_inline;
 }
 
 /// Probability that a Student t variable with `nu > 0` degrees of freedom is below `t`. The
@@ -1768,5 +1772,6 @@ fma_dispatch! {
     ///
     /// The distribution is symmetric: for a small probability `q` above `t`, take
     /// `-student_t_quantile_certified(q, nu)`, which keeps every digit of `q`.
-    pub fn student_t_quantile_certified(p: f64, nu: f64) -> f64 => student_t_quantile_inline;
+    pub fn student_t_quantile_certified(p: f64, nu: f64) -> f64
+        => #[inline(never)] student_t_quantile_inline;
 }

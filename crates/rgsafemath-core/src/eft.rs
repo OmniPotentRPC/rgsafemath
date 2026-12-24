@@ -444,6 +444,9 @@ pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
 /// x86-64 build the entry carries a second copy of the body compiled with `fma` and
 /// runs it when the CPU has the instruction. Both copies perform the same IEEE-754
 /// operations in the same order, so they return the same bits.
+///
+/// A call site gets a copy of the body. A large one takes the form
+/// `=> #[inline(never)] BODY`, which compiles it once and calls it.
 macro_rules! fma_dispatch {
     ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty => $body:ident;) => {
         $(#[$meta])*
@@ -462,6 +465,18 @@ macro_rules! fma_dispatch {
                 }
             }
             $body($($arg),+)
+        }
+    };
+    ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty
+        => #[inline(never)] $body:ident;) => {
+        $(#[$meta])*
+        #[inline(never)]
+        #[must_use]
+        pub fn $name($($arg: $ty),+) -> $ret {
+            $crate::eft::fma_dispatch! {
+                pub fn entry($($arg: $ty),+) -> $ret => $body;
+            }
+            entry($($arg),+)
         }
     };
 }

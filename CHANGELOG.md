@@ -176,7 +176,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 - The optional length-3 header dot checks the top byte of each entry.
   A maximum in `[0x27, 0x57]` returns the same plain sum as the C ABI.
   Other inputs keep the existing short path.
-
+- **Functions of two and more arguments (`statistics`):**
+  - `ln_beta_certified`, `beta_inc_certified`, `student_t_sf_certified`, `student_t_cdf_certified`, and `student_t_quantile_certified` are compiled once. Every call used to put a copy of the function into the program, of 100 kB for `beta_inc_certified` and `student_t_quantile_certified`. A further call now takes less than 100 bytes. The bits stay the same.
 
 ### Fixed
 - The WebAssembly build compiles again.

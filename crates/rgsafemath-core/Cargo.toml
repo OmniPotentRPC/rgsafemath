@@ -34,9 +34,14 @@ serde = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 
 [dev-dependencies]
+ndarray.workspace = true
+
+# proptest's timeout feature pulls wait-timeout, which builds only on unix and
+# windows. The library tests do not use it. Keep it off wasm32-wasip1 so
+# `cargo test --lib` can run there.
+[target.'cfg(not(target_os = "wasi"))'.dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true
-ndarray.workspace = true
 
 [[bench]]
 name = "safemath_bench"

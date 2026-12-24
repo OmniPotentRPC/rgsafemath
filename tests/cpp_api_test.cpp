@@ -9,6 +9,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -222,6 +223,15 @@ int main() {
     CHECK(std::fabs(rgsafemath::normal_pdf_certified(0.0) - 0.3989422804014327) < 1e-15);
     CHECK(std::fabs(rgsafemath::normal_quantile_certified(0.975) - 1.959963984540054) < 1e-15);
     CHECK(rgsafemath::normal_isf_certified(0.025) == -rgsafemath::normal_quantile_certified(0.025));
+    CHECK(rgsafemath::ln_beta_certified(2.0, 3.0) == -rgsafemath::ln_certified(12.0));
+    CHECK(rgsafemath::ln_beta_certified(4.0, 1.0) == rgsafemath::ln_beta_certified(1.0, 4.0));
+    {
+        const auto tails = rgsafemath::beta_inc_certified(1.0, 1.0, 0.3, 0.7);
+        CHECK(tails.first == 0.3 && tails.second == 0.7);
+    }
+    CHECK(rgsafemath::student_t_cdf_certified(-2.0, 5.0) == rgsafemath::student_t_sf_certified(2.0, 5.0));
+    CHECK(rgsafemath::student_t_quantile_certified(0.5, 7.0) == 0.0);
+    CHECK(std::isnan(rgsafemath::student_t_sf_certified(0.0, -1.0)));
 
     const std::vector<double> hard = {1.0e16, 1.0e-16, -1.0e16};
     CHECK(std::fabs(rgsafemath::fast_acc_sum(hard) - 1.0e-16) < 1e-30);
@@ -746,6 +756,39 @@ int main() {
         const rgsafemath::dd64 third = rgsafemath::dd64(1.0) / rgsafemath::dd64(3.0);
         const rgsafemath::dd64 third_err = third * rgsafemath::dd64(3.0) - rgsafemath::dd64(1.0);
         CHECK(std::fabs(static_cast<double>(third_err)) < 1.0e-30);
+    }
+
+    {
+        using rgsafemath::SpdFactor;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double a[4] = {4.0, nan, 2.0, 5.0};
+        SpdFactor first(a, 2, SpdFactor::row_major);
+        const SpdFactor factor = std::move(first);
+        CHECK(factor.dimension() == 2 && factor.shift() == 0.0);
+        CHECK((factor.lower(SpdFactor::row_major) == std::vector<double>{2.0, 0.0, 1.0, 2.0}));
+        CHECK((factor.inverse() == std::vector<double>{0.3125, -0.125, -0.125, 0.25}));
+        CHECK(factor.log_det() == 4.0 * rgsafemath::ln_certified(2.0));
+        CHECK(factor.cond_one_norm() == 3.0625);
+        double x[2] = {8.0, 8.0};
+        factor.forward(x, x);
+        CHECK(x[0] == 4.0 && x[1] == 2.0);
+        factor.backward(x, x);
+        CHECK(x[0] == 1.5 && x[1] == 1.0);
+        const double b[4] = {8.0, 4.0, 8.0, 2.0};
+        double solution[4];
+        factor.solve(b, solution, 2, SpdFactor::row_major);
+        CHECK(solution[0] == 1.5 && solution[1] == 1.0 && solution[2] == 1.0 && solution[3] == 0.0);
+        CHECK(threw_gev([&] { (void)first.lower(SpdFactor::row_major); }, false));
+        CHECK(threw_gev([&] { factor.solve(b, solution, 2, 7); }, false));
+
+        const double ones[4] = {1.0, 1.0, 1.0, 1.0};
+        CHECK(threw_gev([&] { (void)SpdFactor(ones, 2, SpdFactor::row_major); }, true));
+        CHECK(threw_gev([&] { (void)SpdFactor(nullptr, 2, SpdFactor::row_major); }, false));
+        const double shifts[2] = {0.0, 3.0};
+        CHECK(SpdFactor(ones, 2, SpdFactor::row_major, shifts, 2).shift() == 3.0);
+        CHECK(SpdFactor(ones, 2, SpdFactor::row_major, 3.0).lower(SpdFactor::row_major)[0] == 2.0);
+        CHECK(rgsafemath::proves_positive_definite(a, 2, SpdFactor::row_major, -2.0));
+        CHECK(!rgsafemath::proves_positive_definite(ones, 2, SpdFactor::row_major));
     }
 
     std::cout << "C++20 API tests PASSED\n";

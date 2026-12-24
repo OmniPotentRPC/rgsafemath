@@ -1697,8 +1697,8 @@ pub fn gemv_dot2(a: &[f64], m: usize, k: usize, x: &[f64], out: &mut [f64]) {
 #[target_feature(enable = "avx512f")]
 unsafe fn axpy_sum2_avx512(s: &mut [f64], c: &mut [f64], col: &[f64], x_val: f64) {
     use core::arch::x86_64::{
-        _mm512_add_pd, _mm512_fmsub_pd, _mm512_loadu_pd, _mm512_mul_pd, _mm512_set1_pd,
-        _mm512_storeu_pd, _mm512_sub_pd,
+        __mmask8, _mm512_add_pd, _mm512_fmsub_pd, _mm512_loadu_pd, _mm512_mask_storeu_pd,
+        _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set1_pd, _mm512_storeu_pd, _mm512_sub_pd,
     };
     let n = s.len();
     let ps = s.as_mut_ptr();
@@ -1721,14 +1721,21 @@ unsafe fn axpy_sum2_avx512(s: &mut [f64], c: &mut [f64], col: &[f64], x_val: f64
         }
         i += 8;
     }
-    while i < n {
-        let a = col[i];
-        let h = a * x_val;
-        let r = a.mul_add(x_val, -h);
-        let (t, q) = two_sum(s[i], h);
-        s[i] = t;
-        c[i] += q + r;
-        i += 1;
+    if i < n {
+        // The last `n - i < 8` rows in one masked step.
+        let rows: __mmask8 = (1 << (n - i)) - 1;
+        unsafe {
+            let av = _mm512_maskz_loadu_pd(rows, pa.add(i));
+            let sv = _mm512_maskz_loadu_pd(rows, ps.add(i));
+            let cv = _mm512_maskz_loadu_pd(rows, pc.add(i));
+            let h = _mm512_mul_pd(av, xv);
+            let r = _mm512_fmsub_pd(av, xv, h);
+            let t = _mm512_add_pd(sv, h);
+            let z = _mm512_sub_pd(t, sv);
+            let q = _mm512_add_pd(_mm512_sub_pd(sv, _mm512_sub_pd(t, z)), _mm512_sub_pd(h, z));
+            _mm512_mask_storeu_pd(ps.add(i), rows, t);
+            _mm512_mask_storeu_pd(pc.add(i), rows, _mm512_add_pd(cv, _mm512_add_pd(q, r)));
+        }
     }
 }
 
@@ -1793,6 +1800,50 @@ fn axpy_sum2_scalar(s: &mut [f64], c: &mut [f64], col: &[f64], x_val: f64) {
     }
 }
 
+/// `(s, c) += sum_t a_t * x[t]` with the columns `a_t = a[t * lda..][..s.len()]`, first to last.
+///
+/// Every row runs the operations of [`Sum2::add_prod`] on its pair `(s[i], c[i])`, so its bits
+/// depend neither on the vector length nor on the other rows.
+pub(crate) fn gemv_sum2_colmajor(s: &mut [f64], c: &mut [f64], a: &[f64], lda: usize, x: &[f64]) {
+    let rows = s.len();
+    assert_eq!(c.len(), rows, "gemv_sum2_colmajor: c.len() != s.len()");
+    if rows == 0 {
+        return;
+    }
+    let columns = x
+        .iter()
+        .enumerate()
+        .map(|(t, &xt)| (&a[t * lda..t * lda + rows], xt));
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            for (col, xt) in columns {
+                // Safety: runtime check confirmed AVX-512F, and the three slices are equally long.
+                unsafe { axpy_sum2_avx512(s, c, col, xt) };
+            }
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            for (col, xt) in columns {
+                // Safety: runtime check confirmed AVX2 + FMA, and the three slices are equally long.
+                unsafe { axpy_sum2_avx2_fma(s, c, col, xt) };
+            }
+            return;
+        }
+        #[cfg(not(target_feature = "fma"))]
+        if std::is_x86_feature_detected!("fma") {
+            for (col, xt) in columns {
+                // Safety: runtime check confirmed FMA.
+                unsafe { axpy_sum2_scalar_fma(s, c, col, xt) };
+            }
+            return;
+        }
+    }
+    for (col, xt) in columns {
+        axpy_sum2_scalar(s, c, col, xt);
+    }
+}
+
 /// Compensated column-major dense matrix-vector product `y = A * x` via unit-stride
 /// compensated AXPY (`Dot2` precision per output row, zero matrix transpose and zero
 /// heap allocation).
@@ -1815,14 +1866,6 @@ pub fn gemv_dot2_colmajor(a_cm: &[f64], m: usize, k: usize, x: &[f64], out: &mut
         return;
     }
 
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    let use_avx512 = std::is_x86_feature_detected!("avx512f");
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    let use_avx2_fma =
-        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
-    #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
-    let use_fma = std::is_x86_feature_detected!("fma");
-
     const MB: usize = 1024;
     let mut s_buf = [0.0_f64; MB];
     let mut c_buf = [0.0_f64; MB];
@@ -1835,29 +1878,7 @@ pub fn gemv_dot2_colmajor(a_cm: &[f64], m: usize, k: usize, x: &[f64], out: &mut
         s.fill(0.0);
         c.fill(0.0);
 
-        for (t, &xt) in x.iter().enumerate() {
-            let col = &a_cm[t * m + i0..t * m + i0 + len];
-            #[cfg(all(feature = "std", target_arch = "x86_64"))]
-            {
-                if use_avx512 && len >= 8 {
-                    // Safety: runtime check confirmed AVX-512F.
-                    unsafe { axpy_sum2_avx512(s, c, col, xt) };
-                    continue;
-                }
-                if use_avx2_fma && len >= 4 {
-                    // Safety: runtime check confirmed AVX2 + FMA.
-                    unsafe { axpy_sum2_avx2_fma(s, c, col, xt) };
-                    continue;
-                }
-                #[cfg(not(target_feature = "fma"))]
-                if use_fma {
-                    // Safety: runtime check confirmed FMA.
-                    unsafe { axpy_sum2_scalar_fma(s, c, col, xt) };
-                    continue;
-                }
-            }
-            axpy_sum2_scalar(s, c, col, xt);
-        }
+        gemv_sum2_colmajor(s, c, &a_cm[i0..], m, x);
 
         let dst = &mut out[i0..i0 + len];
         for idx in 0..len {

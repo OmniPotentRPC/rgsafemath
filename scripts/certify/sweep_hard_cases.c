@@ -27,21 +27,16 @@
  * Each kernel splits its domain where its algorithm changes branch.
  */
 
-#include <float.h>
-#include <math.h>
-#include <quadmath.h>
-#include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
+#include "random_search.h"
 #include "rgsafemath.h"
 
 #if LDBL_MANT_DIG < 64
 #error "long double must carry at least 64 significand bits"
 #endif
 
-enum { KEEP = 8, MAX_INTERVALS = 13 };
+enum { MAX_INTERVALS = 13 };
 
 /* Above the error of every long double reference below, in binary64 ulps. */
 #define SCREEN_MARGIN 0.004
@@ -52,11 +47,6 @@ enum { KEEP = 8, MAX_INTERVALS = 13 };
 #define LOG_ADD_EXP_B 0x1p-6
 
 typedef struct {
-  double lo;
-  double hi;
-} interval;
-
-typedef struct {
   const char *name;
   double (*kernel)(double);
   long double (*screen)(double);
@@ -64,11 +54,6 @@ typedef struct {
   double absolute;                   /* taken off the error before it is counted in ulps */
   interval intervals[MAX_INTERVALS]; /* the first with lo == hi ends the list */
 } certified_kernel;
-
-typedef struct {
-  double x;
-  double ulp;
-} hard_case;
 
 /* clang-format off */
 /* Every reference in the type T, whose math functions end in S. TERMS is the length of
@@ -144,22 +129,10 @@ typedef struct {
     const T hi = fmax(x, LOG_ADD_EXP_B);                                                           \
     const T lo = fmin(x, LOG_ADD_EXP_B);                                                           \
     return hi + log1p##S(exp##S(lo - hi));                                                         \
-  }                                                                                                \
-                                                                                                   \
-  /* Error beyond `absolute` in binary64 ulps of the binade that holds `exact`. */                 \
-  static double ulp_error_##S(double got, T exact, double absolute) {                              \
-    int e;                                                                                         \
-    if (got == exact) {                                                                            \
-      return 0.0;                                                                                  \
-    }                                                                                              \
-    if (!isfinite(got) || !isfinite(exact) || exact == 0) {                                        \
-      return HUGE_VAL;                                                                             \
-    }                                                                                              \
-    (void)frexp##S(exact, &e);                                                                     \
-    e = e - DBL_MANT_DIG < -1074 ? -1074 : e - DBL_MANT_DIG;                                       \
-    return (double)ldexp##S(fdim##S(fabs##S(got - exact), absolute), -e);                          \
   }
 
+DEFINE_ULP_ERROR(long double, l)
+DEFINE_ULP_ERROR(__float128, q)
 DEFINE_REFERENCES(long double, l, 24)
 DEFINE_REFERENCES(__float128, q, 36)
 
@@ -472,56 +445,9 @@ static const certified_kernel *find_kernel(const char *name) {
   return NULL;
 }
 
-static uint64_t to_bits(double x) {
-  uint64_t bits;
-  memcpy(&bits, &x, sizeof bits);
-  return bits;
-}
-
-static double from_bits(uint64_t bits) {
-  double x;
-  memcpy(&x, &bits, sizeof x);
-  return x;
-}
-
-static uint64_t splitmix64(uint64_t *state) {
-  uint64_t z = (*state += UINT64_C(0x9E3779B97F4A7C15));
-  z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
-  z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
-  return z ^ (z >> 31);
-}
-
-/* A binary64 number of [range.lo, range.hi), each with equal probability. The
- * interval must not hold 0, so its bit patterns are consecutive integers. */
-static double draw(uint64_t *state, interval range) {
-  const uint64_t first = to_bits(range.lo);
-  const uint64_t last = to_bits(range.hi);
-  const uint64_t count = range.lo > 0.0 ? last - first : first - last;
-  const uint64_t offset = (uint64_t)(((unsigned __int128)splitmix64(state) * count) >> 64);
-  return from_bits(range.lo > 0.0 ? first + offset : first - offset);
-}
-
-static void keep_worst(hard_case worst[KEEP], double x, double ulp) {
-  int i = KEEP - 1;
-  if (ulp <= worst[i].ulp) {
-    return;
-  }
-  for (int k = 0; k < KEEP; ++k) {
-    if (worst[k].ulp > 0.0 && worst[k].x == x) {
-      return;
-    }
-  }
-  while (i > 0 && worst[i - 1].ulp < ulp) {
-    worst[i] = worst[i - 1];
-    --i;
-  }
-  worst[i].x = x;
-  worst[i].ulp = ulp;
-}
-
 static void sweep(const certified_kernel *f, interval range, unsigned long long n,
                   uint64_t *state) {
-  hard_case worst[KEEP] = {{0.0, 0.0}};
+  hard_case worst[KEEP] = {0};
   unsigned long long above_one = 0;
   for (unsigned long long k = 0; k < n; ++k) {
     const double x = draw(state, range);
@@ -529,16 +455,12 @@ static void sweep(const certified_kernel *f, interval range, unsigned long long 
     double ulp = ulp_error_l(y, f->screen(x), f->absolute);
     if (ulp + SCREEN_MARGIN > worst[KEEP - 1].ulp) {
       ulp = ulp_error_q(y, f->exact(x), f->absolute);
-      keep_worst(worst, x, ulp);
+      keep_worst(worst, &(hard_case){{x}, ulp});
     }
     above_one += ulp > 1.0;
   }
   printf("%s [%.17g, %.17g) N=%llu above_1_ulp=%llu\n", f->name, range.lo, range.hi, n, above_one);
-  for (int i = 0; i < KEEP && worst[i].ulp > 0.0; ++i) {
-    printf("  %.6f  0x%016llX  %.17g\n", worst[i].ulp, (unsigned long long)to_bits(worst[i].x),
-           worst[i].x);
-  }
-  fflush(stdout);
+  print_worst(worst, 1);
 }
 
 int main(int argc, char **argv) {
@@ -563,7 +485,7 @@ int main(int argc, char **argv) {
   state = argc > 3 ? strtoull(argv[3], NULL, 10) : 1;
   if (argc == 6) {
     const interval range = {strtod(argv[4], NULL), strtod(argv[5], NULL)};
-    if (!(range.lo < range.hi) || !(range.lo > 0.0 || range.hi < 0.0)) {
+    if (!is_one_signed(range)) {
       fprintf(stderr, "need LO < HI on the same side of 0\n");
       return 2;
     }

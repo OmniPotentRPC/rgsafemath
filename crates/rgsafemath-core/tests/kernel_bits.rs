@@ -596,6 +596,7 @@ const MATRIX_BITS: &[(&str, u64)] = &[
     ("spd_solve_refine_colmajor", 0xfddc_33f6_a7ed_c863),
     ("goal_cert_pcg_refine_colmajor", 0x30ba_5cbf_58ab_724e),
     ("ogita_aishima_sygev_refine_colmajor", 0x00ea_c112_128d_3d67),
+    ("spd_factor", 0x64d9_94e0_d913_3a43),
 ];
 
 #[test]
@@ -749,5 +750,103 @@ fn matrix_kernels_return_the_recorded_bits() {
     .expect("definite overlap");
     row("ogita_aishima_sygev_refine_colmajor", &[&vectors, &values]);
 
+    let factor = rg::SpdFactor::factor_with_shift(&spd[..], n, rg::StorageOrder::ColMajor, 0.25)
+        .expect("definite matrix");
+    let mut x = rhs.clone();
+    factor
+        .solve(&mut x, 3, rg::StorageOrder::ColMajor)
+        .expect("finite solution");
+    row(
+        "spd_factor",
+        &[
+            &factor.lower(rg::StorageOrder::ColMajor),
+            &x,
+            &factor.inverse().expect("finite inverse"),
+            &[factor.log_det(), factor.cond_one_norm()],
+        ],
+    );
+
     assert_table(MATRIX_BITS, &rows);
+}
+
+/// Digest of `f` on boxes of arguments, one for each branch of its algorithm.
+fn box_digest<const N: usize, const M: usize>(
+    boxes: &[[(f64, f64); N]],
+    f: impl Fn([f64; N]) -> [f64; M],
+) -> u64 {
+    let mut digest = Digest::new();
+    for ranges in boxes {
+        // The rotation pairs different points of two equal ranges.
+        let mut columns: [_; N] = std::array::from_fn(|k| {
+            let mut column = points(ranges[k].0, ranges[k].1);
+            column.rotate_left(k);
+            column.into_iter()
+        });
+        for _ in 0..POINTS {
+            digest.extend(&f(columns.each_mut().map(|column| column.next().unwrap())));
+        }
+    }
+    digest.0
+}
+
+#[test]
+fn functions_of_several_arguments_return_the_recorded_bits() {
+    let mut rows = Rows::new();
+    let boxes = [
+        [(1e-300, 1.0), (1e-300, 1.0)],
+        [(1e-3, 20.0), (1e-3, 20.0)],
+        [(0.5, 1e5), (10.0, 1e30)],
+    ];
+    let digest = box_digest(&boxes, |[a, b]| [rg::ln_beta_certified(a, b)]);
+    rows.push(("ln_beta_certified", digest));
+
+    // The third argument is the ratio of x to the mean a / (a + b).
+    let boxes = [
+        [(1e-3, 8.0), (1e-3, 8.0), (0.01, 2.0)],
+        [(0.5, 16.0), (8.0, 1e3), (0.1, 4.0)],
+        [(8.0, 1e3), (8.0, 1e3), (0.5, 1.5)],
+        [(1e3, 1e9), (1e3, 1e9), (0.999, 1.001)],
+    ];
+    let digest = box_digest(&boxes, |[a, b, ratio]| {
+        let x = (a / (a + b) * ratio).min(1.0);
+        rg::beta_inc_certified(a, b, x, 1.0 - x).into()
+    });
+    rows.push(("beta_inc_certified", digest));
+
+    let boxes = [
+        [(-6.0, 6.0), (0.05, 30.0)],
+        [(1.0, 1e5), (0.01, 10.0)],
+        [(-40.0, 40.0), (30.0, 1e12)],
+    ];
+    let digest = box_digest(&boxes, |[t, nu]| [rg::student_t_sf_certified(t, nu)]);
+    rows.push(("student_t_sf_certified", digest));
+    let digest = box_digest(&boxes, |[t, nu]| [rg::student_t_cdf_certified(t, nu)]);
+    rows.push(("student_t_cdf_certified", digest));
+
+    let boxes = [
+        [(1e-3, 0.999), (0.5, 30.0)],
+        [(1e-300, 0.5), (0.5, 30.0)],
+        [(1e-300, 0.5), (30.0, 1e12)],
+    ];
+    let digest = box_digest(&boxes, |[p, nu]| [rg::student_t_quantile_certified(p, nu)]);
+    rows.push(("student_t_quantile_certified", digest));
+
+    let (mut weights, mut sums) = (Digest::new(), Digest::new());
+    for n in 2..40 {
+        weights.extend(&rg::simpson_weights_certified(n, -0.1, 0.7).expect("weights"));
+        sums.push(rg::simpson_sum_certified(&vector(n as u64, n + 1), 0.1).expect("sum"));
+    }
+    rows.push(("simpson_weights_certified", weights.0));
+    rows.push(("simpson_sum_certified", sums.0));
+
+    const BITS: &[(&str, u64)] = &[
+        ("ln_beta_certified", 0xa37c_084f_7f32_7c6a),
+        ("beta_inc_certified", 0x5669_1234_5f2c_826d),
+        ("student_t_sf_certified", 0xd7e1_8e0d_268e_fc7a),
+        ("student_t_cdf_certified", 0xa532_69f6_ca96_272f),
+        ("student_t_quantile_certified", 0xc3fd_b420_ba9a_32f9),
+        ("simpson_weights_certified", 0x86d9_d29e_6db0_751e),
+        ("simpson_sum_certified", 0xc390_03c5_ea74_6741),
+    ];
+    assert_table(BITS, &rows);
 }

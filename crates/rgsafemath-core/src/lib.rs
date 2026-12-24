@@ -38,6 +38,8 @@ pub mod ozaki;
 pub mod repro;
 mod scan;
 pub mod siam;
+pub mod simpson;
+pub mod spd;
 pub mod special;
 pub mod statistics;
 pub mod tuned_profiles;
@@ -108,6 +110,8 @@ pub use siam::{
     ruiz_equilibrate_colmajor, ruiz_equilibrate_with_iters, ruiz_equilibrate_with_iters_colmajor,
     safe_givens, solve_quadratic_real, subspace_angles_rad, welford_stats,
 };
+pub use simpson::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
+pub use spd::{SpdFactor, SpdFactorError, StorageOrder, proves_positive_definite};
 pub use special::{
     ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified, erfc_certified,
     erfcx_certified, erfcx_certified_slice, erfcx_deriv, erfcx_deriv_slice, lambert_w0_certified,
@@ -116,8 +120,9 @@ pub use special::{
     sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
 };
 pub use statistics::{
-    ln_gamma_certified, normal_cdf_certified, normal_isf_certified, normal_pdf_certified,
-    normal_quantile_certified, normal_sf_certified,
+    beta_inc_certified, ln_beta_certified, ln_gamma_certified, normal_cdf_certified,
+    normal_isf_certified, normal_pdf_certified, normal_quantile_certified, normal_sf_certified,
+    student_t_cdf_certified, student_t_quantile_certified, student_t_sf_certified,
 };
 pub use tuned_profiles::{
     A100_SM80_PROFILE, ARM_NEON_PROFILE, CpuTunedProfile, GpuTunedProfile, PORTABLE_PROFILE,

@@ -269,7 +269,10 @@ double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
  *   ln_gamma 0.506 ULP. Below x = -2, where it has two zeros between any two poles, an
  *   absolute error of 1.1e-19 comes on top.
  *   normal_cdf and normal_sf 0.511 ULP, normal_pdf 0.502 ULP, normal_quantile and
- *   normal_isf 0.508 ULP. */
+ *   normal_isf 0.508 ULP.
+ *   ln_beta 0.501 ULP. It vanishes on a curve through (1, 1). Next to it an absolute error
+ *   of 8.5e-22 comes on top.
+ *   beta_inc, student_t_sf and student_t_cdf 0.501 ULP, student_t_quantile 0.502 ULP. */
 
 /* ln|Gamma(x)| for every real x, infinite at 0 and at the negative integers. */
 double rgsafemath_ln_gamma_certified(double x);
@@ -283,6 +286,25 @@ double rgsafemath_normal_pdf_certified(double x);
  * tail probability to the function of its side: 1 - q has fewer digits. */
 double rgsafemath_normal_quantile_certified(double p);
 double rgsafemath_normal_isf_certified(double q);
+
+/* ln B(a, b) for a, b >= 0. It is infinite where an argument is 0, minus infinity where the
+ * larger one is infinite, and NaN for a negative argument. */
+double rgsafemath_ln_beta_certified(double a, double b);
+
+/* Both tails of the regularized incomplete beta function for 0 < a, b <= 2^900 and
+ * y = 1 - x: I_x(a, b) goes to lower, and 1 - I_x(a, b) = I_y(b, a) to upper. Each tail
+ * keeps its digits however small it is. The smaller one of x and y counts as exact, so a
+ * caller that knows a small 1 - x passes it as y. Arguments outside of the domain give NaN.
+ * A null pointer is skipped. Nothing is written if both pointers are the same. */
+void rgsafemath_beta_inc_certified(
+    double a, double b, double x, double y, double *lower, double *upper);
+
+/* Student t distribution with a real number nu > 0 of degrees of freedom: the probability
+ * above t, the one below t, and the t with probability p below it. An infinite nu is the
+ * normal distribution. Arguments outside of the domain give NaN. */
+double rgsafemath_student_t_sf_certified(double t, double nu);
+double rgsafemath_student_t_cdf_certified(double t, double nu);
+double rgsafemath_student_t_quantile_certified(double p, double nu);
 
 /* Batched SIMD slice entry points (v0.4.0, AVX-512F / AVX2+FMA runtime dispatch) */
 int32_t rgsafemath_exp_slice(const double *xs, double *out, size_t n);
@@ -404,6 +426,41 @@ int32_t rgsafemath_spd_solve_refine_cm(
     const double *a, const double *b, double *x,
     size_t n, size_t nrhs, size_t max_iters, double tol,
     double *out_max_bwd_err, size_t *out_iters);
+
+/* Cholesky factor L of A + shift I, from the lower triangle of a symmetric A of order n.
+ * Every int32_t order is one of the two constants. */
+#define RGSAFEMATH_ORDER_ROW_MAJOR 0
+#define RGSAFEMATH_ORDER_COL_MAJOR 1
+
+typedef struct rgsafemath_spd_factor rgsafemath_spd_factor;
+
+/* Uses the first of the shifts for which the factorization completes; n_shifts = 0 is no shift.
+ * RGSAFEMATH_ERR_PIVOT: column and value of the pivot that is not finite and positive, for the
+ * last shift, are written where these pointers are not null. *out is null after every error. */
+int32_t rgsafemath_spd_factor_new(
+    const double *a, size_t n, int32_t order, const double *shifts, size_t n_shifts,
+    rgsafemath_spd_factor **out, size_t *out_column, double *out_value);
+void rgsafemath_spd_factor_free(rgsafemath_spd_factor *factor);
+size_t rgsafemath_spd_factor_dim(const rgsafemath_spd_factor *factor);
+double rgsafemath_spd_factor_shift(const rgsafemath_spd_factor *factor);
+double rgsafemath_spd_factor_log_det(const rgsafemath_spd_factor *factor);
+/* Estimate of the condition number in the 1-norm, a lower bound but for rounding errors. */
+double rgsafemath_spd_factor_cond_one(const rgsafemath_spd_factor *factor);
+/* n * n values: L with zeros above the diagonal, and the symmetric inverse of A + shift I. */
+int32_t rgsafemath_spd_factor_lower(
+    const rgsafemath_spd_factor *factor, double *out, int32_t order);
+int32_t rgsafemath_spd_factor_inverse(const rgsafemath_spd_factor *factor, double *out);
+/* Solutions of L x = b, L^T x = b and (A + shift I) x = b for nrhs columns. x may be b. A solution
+ * that is not finite is RGSAFEMATH_ERR_INVALID_ARG. */
+int32_t rgsafemath_spd_factor_forward(
+    const rgsafemath_spd_factor *factor, const double *b, double *x, size_t nrhs, int32_t order);
+int32_t rgsafemath_spd_factor_backward(
+    const rgsafemath_spd_factor *factor, const double *b, double *x, size_t nrhs, int32_t order);
+int32_t rgsafemath_spd_factor_solve(
+    const rgsafemath_spd_factor *factor, const double *b, double *x, size_t nrhs, int32_t order);
+/* Writes 1 when A + shift I is proved to be positive definite. 0 is no statement. */
+int32_t rgsafemath_proves_positive_definite(
+    const double *a, size_t n, int32_t order, double shift, int32_t *out);
 
 /* Hardware topology (libhwloc / sysfs / CPUID) and online Bayesian exact-GEMM dispatcher */
 typedef struct {

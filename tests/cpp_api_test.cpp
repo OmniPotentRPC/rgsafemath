@@ -229,6 +229,11 @@ int main() {
         const auto tails = rgsafemath::beta_inc_certified(1.0, 1.0, 0.3, 0.7);
         CHECK(tails.first == 0.3 && tails.second == 0.7);
     }
+    {
+        const auto tails = rgsafemath::gamma_inc_certified(1.0, 2.0);
+        CHECK(tails.first == -rgsafemath::expm1_certified(-2.0));
+        CHECK(tails.second == rgsafemath::exp_certified(-2.0));
+    }
     CHECK(rgsafemath::log2_certified(8.0) == 3.0 && rgsafemath::log10_certified(0x1p-1074) < -323.0);
     CHECK(rgsafemath::student_t_cdf_certified(-2.0, 5.0) == rgsafemath::student_t_sf_certified(2.0, 5.0));
     CHECK(rgsafemath::student_t_quantile_certified(0.5, 7.0) == 0.0);

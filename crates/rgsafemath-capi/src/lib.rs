@@ -15,13 +15,13 @@ use rgsafemath_core::{
     dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_seq, erf_certified,
     erfc_certified, erfcx_certified, exact_fma_ro, exact_gemm_dispatch_colmajor_into,
     exact_gemm_dispatch_into, exp_certified, expm1_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
-    fast_two_sum, gemm_bf16_certified, gemm_dot2, gemm_dot2_colmajor, gemm_exact_residual,
-    gemm_exact_residual_colmajor, gemm_f16_certified, gemv_dot2, gemv_dot2_colmajor,
-    global_dispatcher_reset, global_dispatcher_set_policy, goal_cert_gp_posterior,
-    goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor,
-    gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi,
-    lambert_w0_certified, lambert_wm1_certified, ln_beta_certified, ln_certified,
-    ln_gamma_certified, ln1p_certified, log_add_exp_certified, log_sum_exp_certified,
+    fast_two_sum, gamma_inc_certified, gemm_bf16_certified, gemm_dot2, gemm_dot2_colmajor,
+    gemm_exact_residual, gemm_exact_residual_colmajor, gemm_f16_certified, gemv_dot2,
+    gemv_dot2_colmajor, global_dispatcher_reset, global_dispatcher_set_policy,
+    goal_cert_gp_posterior, goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine,
+    goal_cert_pcg_refine_colmajor, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
+    half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified, ln_beta_certified,
+    ln_certified, ln_gamma_certified, ln1p_certified, log_add_exp_certified, log_sum_exp_certified,
     log2_certified, log10_certified, normal_cdf_certified, normal_isf_certified,
     normal_pdf_certified, normal_quantile_certified, normal_sf_certified, one_minus_sum,
     output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
@@ -2342,6 +2342,24 @@ pub extern "C" fn rgsafemath_ln_beta_certified(a: f64, b: f64) -> f64 {
     ln_beta_certified(a, b)
 }
 
+/// Writes the two tails of a distribution.
+///
+/// A null pointer is left untouched. The two outputs are not written when they
+/// are the same pointer, which would make the tails alias.
+///
+/// # Safety
+/// `lower` and `upper` are null or writable.
+unsafe fn write_tails(tails: (f64, f64), lower: *mut f64, upper: *mut f64) {
+    if !lower.is_null() && core::ptr::eq(lower, upper) {
+        return;
+    }
+    for (value, out) in [(tails.0, lower), (tails.1, upper)] {
+        if !out.is_null() && out.is_aligned() {
+            unsafe { *out = value };
+        }
+    }
+}
+
 /// Both tails of the regularized incomplete beta function.
 ///
 /// A null pointer is left untouched. The two outputs are not written when they
@@ -2358,16 +2376,24 @@ pub unsafe extern "C" fn rgsafemath_beta_inc_certified(
     lower: *mut f64,
     upper: *mut f64,
 ) {
-    if !lower.is_null() && !upper.is_null() && core::ptr::eq(lower, upper) {
-        return;
-    }
-    let (lo, hi) = beta_inc_certified(a, b, x, y);
-    if !lower.is_null() && lower.is_aligned() {
-        unsafe { *lower = lo };
-    }
-    if !upper.is_null() && upper.is_aligned() {
-        unsafe { *upper = hi };
-    }
+    unsafe { write_tails(beta_inc_certified(a, b, x, y), lower, upper) }
+}
+
+/// Both tails of the regularized incomplete gamma function.
+///
+/// A null pointer is left untouched. The two outputs are not written when they
+/// are the same pointer, which would make the tails alias.
+///
+/// # Safety
+/// `lower` and `upper` are null or writable and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gamma_inc_certified(
+    a: f64,
+    x: f64,
+    lower: *mut f64,
+    upper: *mut f64,
+) {
+    unsafe { write_tails(gamma_inc_certified(a, x), lower, upper) }
 }
 
 #[unsafe(no_mangle)]

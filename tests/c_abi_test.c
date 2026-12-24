@@ -188,6 +188,20 @@ int main(void) {
         rgsafemath_beta_inc_certified(1.0, 1.0, -0.1, 1.1, &lower, &upper);
         CHECK(isnan(lower) && isnan(upper));
     }
+    {
+        double lower = 0.0, upper = 0.0;
+        rgsafemath_gamma_inc_certified(1.0, 2.0, &lower, &upper);
+        CHECK(lower == -rgsafemath_expm1_certified(-2.0));
+        CHECK(upper == rgsafemath_exp_certified(-2.0));
+        upper = 0.0;
+        rgsafemath_gamma_inc_certified(1.0, 2.0, NULL, &upper);
+        CHECK(upper == rgsafemath_exp_certified(-2.0));
+        lower = 1.0;
+        rgsafemath_gamma_inc_certified(1.0, 2.0, &lower, &lower);
+        CHECK(lower == 1.0);
+        rgsafemath_gamma_inc_certified(1.0, -0.5, &lower, &upper);
+        CHECK(isnan(lower) && isnan(upper));
+    }
     CHECK(rgsafemath_student_t_sf_certified(0.0, 3.5) == 0.5);
     CHECK(rgsafemath_student_t_cdf_certified(-1.0, 4.0) == rgsafemath_student_t_sf_certified(1.0, 4.0));
     CHECK(rgsafemath_student_t_quantile_certified(0.75, 1.0) == 1.0);

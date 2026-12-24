@@ -32,6 +32,7 @@ import mpmath as mp
 from hard_case_oracles import (
     DATA,
     beta_inc,
+    gamma_inc,
     ln_beta,
     ln_gamma,
     normal_isf,
@@ -182,6 +183,44 @@ def beta_inc_cases() -> Iterator[tuple[float, float, float, float]]:
         yield a, b, x, 1.0 - x
 
 
+def gamma_inc_cases() -> Iterator[tuple[float, float]]:
+    draw = random.Random(8)
+
+    def placed(a: float, distance: float) -> tuple[float, float]:
+        """`x` at a distance from the mean in standard deviations, taken for `ln x`."""
+        return a, a * math.exp(distance / math.sqrt(a))
+
+    grid = (1.0, 2.5, *neighbours(8.0)[:2], *neighbours(12.0)[:2], 100.0, 1e4, 1e8, 1e15, 1e60)
+    distances = (-38.0, -20.0, -3.0, -0.1, 0.0, 0.5, 4.0, 25.0)
+    yield from (placed(a, z) for a in grid for z in distances)
+    yield from (placed(2.0**900, z) for z in (0.0, 1e120))
+    # Small parameters, down to the smallest number, and tails down to it
+    small = (2.0**-1074, 1e-300, *neighbours(2.0**-900)[:2], 1e-20, 1e-6, 0.01, 0.25, 0.5, 5.5)
+    xs = (2.0**-1074, 1e-300, 1e-100, 1e-9, 0.1, 1.0, *neighbours(3.0)[1:], 20.0, 700.0, 740.0)
+    yield from ((a, x) for a in small for x in xs)
+    # The limits of the branches: x = 3, parameters of 8 and 12, and x = 1.3 a
+    for a in (2.75, *neighbours(8.0)[:2], *neighbours(12.0)[:2]):
+        yield from ((a, x) for x in neighbours(3.0, 1.3 * a))
+    # The lower tail far below the mean, and the ends of the domain
+    yield from ((8.0, 2.0**-197), (8.0, 2.0**-134), (40.0, 2.0**-25), (1e3, 180.0), (1e3, 175.0))
+    yield from ((a, x) for a in (0.5, 30.0) for x in (0.0, 1e5, sys.float_info.max, math.inf))
+    for _ in range(80):
+        yield placed(log_uniform(draw, 1e-2, 1e6), draw.uniform(-8.0, 8.0))
+    # Largest errors that sweep_statistics.c found, on every branch
+    yield from (
+        (0.0018988334044848501, 2.9479556059903218),
+        (0.18489264230692293, 2.9780221684720503),
+        (0.00023714294748582339, 448.66860524110479),
+        (2.2138560095146227, 31.351296815994715),
+        (9.6001208722102049, 10.462288774418914),
+        (10.057358968518535, 0.52307213256734353),
+        (25.990834124400205, 480.41453116032989),
+        (104.59005690070899, 23.5953095751318),
+        (17911707.995744091, 18055518.486236013),
+        (35273133.244238123, 35109704.225386679),
+    )
+
+
 def student_t_sf_cases() -> Iterator[tuple[float, float]]:
     draw = random.Random(6)
     freedoms = (1e-300, 1e-6, 0.25, 1.0, 2.0, 4.0, 7.5, 30.0, 1e3, 1e8, 1e20, *neighbours(2.0**90))
@@ -238,6 +277,8 @@ def rows() -> str:
         ("ln_beta", ln_beta, ln_beta_cases),
         ("beta_inc_lower", lambda *x: beta_inc(*x)[0], beta_inc_cases),
         ("beta_inc_upper", lambda *x: beta_inc(*x)[1], beta_inc_cases),
+        ("gamma_inc_lower", lambda *x: gamma_inc(*x)[0], gamma_inc_cases),
+        ("gamma_inc_upper", lambda *x: gamma_inc(*x)[1], gamma_inc_cases),
         ("student_t_sf", student_t_sf, student_t_sf_cases),
         ("student_t_quantile", lambda p, nu: -student_t_isf(p, nu), student_t_quantile_cases),
     )

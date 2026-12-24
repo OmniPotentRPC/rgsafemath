@@ -120,9 +120,10 @@ pub use special::{
     sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
 };
 pub use statistics::{
-    beta_inc_certified, ln_beta_certified, ln_gamma_certified, normal_cdf_certified,
-    normal_isf_certified, normal_pdf_certified, normal_quantile_certified, normal_sf_certified,
-    student_t_cdf_certified, student_t_quantile_certified, student_t_sf_certified,
+    beta_inc_certified, gamma_inc_certified, ln_beta_certified, ln_gamma_certified,
+    normal_cdf_certified, normal_isf_certified, normal_pdf_certified, normal_quantile_certified,
+    normal_sf_certified, student_t_cdf_certified, student_t_quantile_certified,
+    student_t_sf_certified,
 };
 pub use tuned_profiles::{
     A100_SM80_PROFILE, ARM_NEON_PROFILE, CpuTunedProfile, GpuTunedProfile, PORTABLE_PROFILE,

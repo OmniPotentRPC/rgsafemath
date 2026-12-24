@@ -28,6 +28,8 @@ fn evaluate(function: &str, x: &[f64]) -> (f64, f64, f64) {
         "ln_beta" => (rg::ln_beta_certified(x[0], x[1]), 0.501, TWO_M70),
         "beta_inc_lower" => (rg::beta_inc_certified(x[0], x[1], x[2], x[3]).0, 0.501, 0.0),
         "beta_inc_upper" => (rg::beta_inc_certified(x[0], x[1], x[2], x[3]).1, 0.501, 0.0),
+        "gamma_inc_lower" => (rg::gamma_inc_certified(x[0], x[1]).0, 0.502, 0.0),
+        "gamma_inc_upper" => (rg::gamma_inc_certified(x[0], x[1]).1, 0.502, 0.0),
         "student_t_sf" => (rg::student_t_sf_certified(x[0], x[1]), 0.501, 0.0),
         "student_t_quantile" => (rg::student_t_quantile_certified(x[0], x[1]), 0.502, 0.0),
         _ => panic!("no function for the row {function}"),
@@ -558,6 +560,128 @@ fn beta_inc_at_the_ends_of_its_domain() {
     ] {
         let (lower, upper) = f(a, b, x, y);
         assert!(lower.is_nan() && upper.is_nan(), "{a} {b} {x} {y}");
+    }
+}
+
+/// `Q(1, x) = exp(-x)`, `Q(2, x) = (1 + x) exp(-x)`, and `Q(1/2, t^2) = erfc(t)`. The squares
+/// here are exact.
+#[test]
+fn gamma_inc_has_its_closed_forms() {
+    for x in arguments(0.01, 60.0).chain([5e-324, 1e-300, 1e-17, 300.0, 700.0]) {
+        let (lower, upper) = rg::gamma_inc_certified(1.0, x);
+        assert_identity(&[lower, rg::expm1_certified(-x)], 1.02, x);
+        assert_identity(&[upper, -rg::exp_certified(-x)], 1.02, x);
+        let (_, upper) = rg::gamma_inc_certified(2.0, x);
+        assert_identity(&[upper, -(1.0 + x) * rg::exp_certified(-x)], 2.1, x);
+    }
+    for i in 0..=1700 {
+        let t = f64::from(i) / 64.0;
+        let (lower, upper) = rg::gamma_inc_certified(0.5, t * t);
+        assert_identity(&[lower, -rg::erf_certified(t)], 1.02, t);
+        assert_identity(&[upper, -rg::erfc_certified(t)], 1.02, t);
+    }
+}
+
+/// Arguments on every branch of the algorithm: the parameter, and `x` as a ratio to it.
+fn gamma_inc_arguments() -> impl Iterator<Item = [f64; 2]> {
+    const PARAMETERS: [f64; 11] = [
+        0.01, 0.5, 2.25, 7.0, 7.5, 8.0, 11.5, 40.25, 300.5, 5000.5, 1e6,
+    ];
+    PARAMETERS.into_iter().flat_map(|a| {
+        [0.5, 0.9, 1.0, 1.1, 1.29, 1.31, 2.0, 5.0]
+            .into_iter()
+            .map(move |ratio| [a, a * ratio])
+    })
+}
+
+/// `P(a, x) - P(a + 1, x) = x^a exp(-x) / Gamma(a + 1)`, on both sides of each branch limit.
+///
+/// The right side is an exponential of a sum. An error of five units in its rounding, relative
+/// to the size of the terms, covers the products and the additions.
+#[test]
+fn gamma_inc_satisfies_the_recurrence() {
+    for [a, x] in gamma_inc_arguments() {
+        let terms = [
+            a * rg::ln_certified(x),
+            -x,
+            -rg::ln_gamma_certified(a + 1.0),
+        ];
+        let step = rg::exp_certified(rg::sum2(&terms));
+        let size: f64 = terms.iter().map(|t| t.abs()).sum();
+        let (lower, upper) = rg::gamma_inc_certified(a, x);
+        let (next_lower, next_upper) = rg::gamma_inc_certified(a + 1.0, x);
+        for (large, small) in [(lower, next_lower), (next_upper, upper)] {
+            let error = rg::sum2(&[large, -small, -step]);
+            let allowance = 1.01 * ulp(large) + (2.5 * size + 1.0) * f64::EPSILON * step;
+            assert!(error.abs() <= allowance, "{a} {x}: {error:e} of {large:e}");
+        }
+    }
+}
+
+/// `I_{x / b}(a, b)` tends to `P(a, x)` as `b` grows, and `x / b` is exact for a power of two.
+/// The two tails sum to one.
+#[test]
+fn gamma_inc_is_the_limit_of_the_beta_function() {
+    let b = 2.0_f64.powi(200);
+    for [a, x] in gamma_inc_arguments() {
+        let (lower, upper) = rg::gamma_inc_certified(a, x);
+        let limit = rg::beta_inc_certified(a, b, x / b, 1.0);
+        assert_identity(&[lower, -limit.0], 1.02, x);
+        assert_identity(&[upper, -limit.1], 1.02, x);
+        assert_identity(&[lower, upper, -1.0], 1.02, x);
+    }
+}
+
+/// The probability below the mean tends to `1/2 + 1 / (3 sqrt(2 pi a))`. The standard deviation
+/// is `sqrt(a)`, so from `a = 2^120` on, the next binary64 number is more than 100 of them away.
+#[test]
+fn gamma_inc_for_huge_parameters() {
+    let f = rg::gamma_inc_certified;
+    let density = rg::normal_pdf_certified(0.0);
+    for k in [100, 300, 600, 900] {
+        let a = 2.0_f64.powi(k);
+        let first = density / 3.0 * 2.0_f64.powi(-k / 2);
+        assert_eq!(f(a, a), (0.5 + first, 0.5 - first), "a = 2^{k}");
+        let (below, above) = if k >= 120 {
+            (a.next_down(), a.next_up())
+        } else {
+            let far = 40.0 * 2.0_f64.powi(k / 2);
+            (a - far, a + far)
+        };
+        assert_eq!(f(a, below), (0.0, 1.0), "a = 2^{k}");
+        assert_eq!(f(a, above), (1.0, 0.0), "a = 2^{k}");
+    }
+}
+
+#[test]
+fn gamma_inc_at_the_ends_of_its_domain() {
+    let f = rg::gamma_inc_certified;
+    for a in [5e-324, 1e-300, 0.5, 7.0, 12.0, 1e8, 1e270] {
+        assert_eq!(f(a, 0.0), (0.0, 1.0), "a = {a}");
+        assert_eq!(f(a, f64::INFINITY), (1.0, 0.0), "a = {a}");
+        assert_eq!(f(a, f64::MAX), (1.0, 0.0), "a = {a}");
+    }
+    for a in [8.0, 1e8, 1e270] {
+        assert_eq!(f(a, 5e-324), (0.0, 1.0), "a = {a}");
+    }
+    // Q(a, x) = a E1(x) for a tiny parameter, with E1(1) = 0.219383934395520273677...
+    let e1 = 0.219_383_934_395_520_29;
+    for k in [-1000, -901, -900, -899, -300] {
+        let a = 2.0_f64.powi(k);
+        assert_eq!(f(a, 1.0), (1.0, a * e1), "a = 2^{k}");
+    }
+    for (a, x) in [
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (1e290, 1.0),
+        (f64::INFINITY, 1.0),
+        (f64::NAN, 1.0),
+        (1.0, -5e-324),
+        (1.0, f64::NEG_INFINITY),
+        (1.0, f64::NAN),
+    ] {
+        let (lower, upper) = f(a, x);
+        assert!(lower.is_nan() && upper.is_nan(), "{a} {x}");
     }
 }
 

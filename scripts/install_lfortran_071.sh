@@ -46,7 +46,7 @@ mkdir -p "${MAMBA_ROOT_PREFIX}"
 "${mamba}" create -y -p "${prefix}" -c conda-forge lfortran=0.71.0
 
 if ! ready; then
-  echo "LFortran 0.71.0 did not land at ${bin}" >&2
+  echo "LFortran 0.71.0 is absent at ${bin}" >&2
   exit 1
 fi
 "${bin}" --version

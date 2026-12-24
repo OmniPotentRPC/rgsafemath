@@ -522,7 +522,7 @@ int main(int argc, char **argv) {
 #if defined(RGSM_WASM_CPU)
          "  \"backend\": \"webassembly-cpu\",\n"
          "  \"cuda\": false,\n"
-         "  \"note\": \"The blocked Cholesky ran on the CPU. CUDA did not run.\",\n"
+         "  \"note\": \"The blocked Cholesky ran on the CPU. The CUDA device path was not used.\",\n"
 #endif
          "  \"atoms\": 8,\n  \"obs_per_image\": 25,\n  \"runs\": [\n");
   bool first = true;

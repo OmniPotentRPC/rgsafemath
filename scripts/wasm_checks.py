@@ -276,8 +276,8 @@ def gpridge_match(host_path: str, wasm_path: str) -> None:
                 f"{name} is not the webassembly cpu backend: "
                 f"{doc.get('backend')!r} cuda={doc.get('cuda')!r}"
             )
-        if "CUDA did not run" not in doc.get("note", ""):
-            raise SystemExit(f"{name} note does not say CUDA did not run")
+        if "CUDA device path was not used" not in doc.get("note", ""):
+            raise SystemExit(f"{name} note does not say the CUDA device path was not used")
     if len(host["runs"]) != len(wasm["runs"]) or not host["runs"]:
         raise SystemExit("run count differs")
     skip = {"native_wall_ms", "native_gemm_ms", "rgsafemath_wall_ms", "rgsafemath_gemm_ms"}

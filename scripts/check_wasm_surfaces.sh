@@ -20,7 +20,8 @@ note "emcc $(emcc -dumpversion)"
 note "rustc $(rustc --version)"
 
 note "c api staticlib"
-cargo build --locked --release -p rgsafemath-capi --target wasm32-unknown-emscripten \
+CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+simd128 -C link-arg=-sSIDE_MODULE=2" \
+  cargo build --locked --release -p rgsafemath-capi --target wasm32-unknown-emscripten \
   >"${LOG}/capi-build.log" 2>&1
 LIB="${CARGO_TARGET_DIR:-${ROOT}/target}/wasm32-unknown-emscripten/release/librgsafemath.a"
 
@@ -30,6 +31,25 @@ emcc -O2 -std=c11 -Iinclude \
   -o "${LOG}/c_abi_test.js" >"${LOG}/c_abi_link.log" 2>&1
 node "${LOG}/c_abi_test.js" >"${LOG}/c_abi_test.txt" 2>&1
 note "c abi ran"
+emcc -O2 -std=c11 -Iinclude \
+  -sALLOW_MEMORY_GROWTH=1 -sNODERAWFS=1 \
+  tests/c/test_abi.c "${LIB}" \
+  -o "${LOG}/test_abi.js" >"${LOG}/test_abi_link.log" 2>&1
+node "${LOG}/test_abi.js" >"${LOG}/test_abi.txt" 2>&1
+grep -q 'sum2_overflow fff8000000000000' "${LOG}/test_abi.txt"
+grep -q 'C11 ABI tests PASSED' "${LOG}/test_abi.txt"
+note "test_abi overflow bits are fff8000000000000"
+cat > "${LOG}/missing_symbol.c" <<'EOF'
+extern double rgsafemath_symbol_that_does_not_exist(void);
+int main(void) { return rgsafemath_symbol_that_does_not_exist() == 0.0; }
+EOF
+if emcc -O2 -std=c11 -sALLOW_MEMORY_GROWTH=1 \
+    "${LOG}/missing_symbol.c" "${LIB}" \
+    -o "${LOG}/missing_symbol.js" >"${LOG}/missing_symbol.txt" 2>&1; then
+  note "missing symbol linked"
+  exit 1
+fi
+note "missing symbol stayed a link error"
 
 em++ -O2 -std=c++20 -fexceptions -Iinclude \
   -sALLOW_MEMORY_GROWTH=1 -sNODERAWFS=1 -sDISABLE_EXCEPTION_CATCHING=0 \
@@ -43,7 +63,7 @@ note "c++ abi ran"
 # still a bootstrap flag on this toolchain.
 rustup component add rust-src >/dev/null
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
-CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+atomics,+simd128,+bulk-memory,+mutable-globals -C link-arg=-pthread" \
+CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+atomics,+simd128,+bulk-memory,+mutable-globals -C link-arg=-pthread -C link-arg=-sSIDE_MODULE=2" \
 RUSTC_BOOTSTRAP=1 \
   cargo build -Z build-std=std,panic_unwind --release -p rgsafemath-capi \
     --target wasm32-unknown-emscripten \
@@ -82,13 +102,15 @@ cat "${LOG}/f6-rank4.txt"
 note "par on emscripten atomics"
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER=node \
-CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+atomics,+simd128,+bulk-memory,+mutable-globals -C link-arg=-pthread -C link-arg=-sUSE_PTHREADS=1 -C link-arg=-sPTHREAD_POOL_SIZE=4 -C link-arg=-sALLOW_MEMORY_GROWTH=1 -C link-arg=-sNODERAWFS=1 -C link-arg=-sEXIT_RUNTIME=1" \
+CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+atomics,+simd128,+bulk-memory,+mutable-globals -C link-arg=-pthread -C link-arg=-sUSE_PTHREADS=1 -C link-arg=-sPTHREAD_POOL_SIZE=4 -C link-arg=-sPTHREAD_POOL_SIZE_STRICT=4 -C link-arg=-sALLOW_MEMORY_GROWTH=1 -C link-arg=-sNODERAWFS=1 -C link-arg=-sEXIT_RUNTIME=1" \
 RUSTC_BOOTSTRAP=1 \
   cargo test -Z build-std=std,panic_unwind -p rgsafemath-core --features par \
     --target wasm32-unknown-emscripten --target-dir "${ROOT}/target/wasm-pthread" \
     --lib emscripten_par_uses_more_than_one_worker -- --test-threads=1 \
   >"${LOG}/par-pthread.txt" 2>&1
 note "par pthread test ran"
+note "browser pthread main module"
+bash "${ROOT}/scripts/build_browser_threads.sh" | tee -a "${LOG}/notes.txt"
 
 try_lang() {
   local name="$1"
@@ -208,8 +230,16 @@ if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >
   node scripts/webgpu_chrome.mjs >"${LOG}/webgpu.txt" 2>&1 || true
   if grep -q 'f4_sum2_overflow fff8000000000000' "${LOG}/webgpu.txt" \
       && grep -q 'f4_sum2 ' "${LOG}/webgpu.txt" \
+      && grep -q 'f4_sum2_par 8' "${LOG}/webgpu.txt" \
+      && grep -q 'f4_sum2_par_hex 403e000000000001' "${LOG}/webgpu.txt" \
+      && grep -q 'f4_sum2_par_short 4373fbe85edc9002' "${LOG}/webgpu.txt" \
+      && grep -q 'f4_repro_sum 8' "${LOG}/webgpu.txt" \
+      && grep -q 'f5_repro_sum 1500 flags 8' "${LOG}/webgpu.txt" \
+      && grep -q 'f5_repro_dot 1 flags 8' "${LOG}/webgpu.txt" \
       && grep -q 'f64 failed 0' "${LOG}/webgpu.txt" \
       && grep -q 'f64 dot2 cancel3 3ff0000000000000' "${LOG}/webgpu.txt" \
+      && grep -q 'f64 dot2 n=5316 40b4c40000000000' "${LOG}/webgpu.txt" \
+      && grep -q 'f64 dot2 n=5318 40b4c60000000000' "${LOG}/webgpu.txt" \
       && grep -q 'f64 erfcx 3ff0000000000000 3fdb5d8780f956b2' "${LOG}/webgpu.txt" \
       && grep -q 'f64 erfcx_deriv 3ff0000000000000 bfd17c4e3f17c050' "${LOG}/webgpu.txt" \
       && ! grep -q 'f64 MISMATCH' "${LOG}/webgpu.txt"; then

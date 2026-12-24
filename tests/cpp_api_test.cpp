@@ -223,6 +223,15 @@ int main() {
     CHECK(std::fabs(rgsafemath::normal_pdf_certified(0.0) - 0.3989422804014327) < 1e-15);
     CHECK(std::fabs(rgsafemath::normal_quantile_certified(0.975) - 1.959963984540054) < 1e-15);
     CHECK(rgsafemath::normal_isf_certified(0.025) == -rgsafemath::normal_quantile_certified(0.025));
+    CHECK(rgsafemath::ln_beta_certified(2.0, 3.0) == -std::log(12.0));
+    CHECK(rgsafemath::ln_beta_certified(4.0, 1.0) == rgsafemath::ln_beta_certified(1.0, 4.0));
+    {
+        const auto tails = rgsafemath::beta_inc_certified(1.0, 1.0, 0.3, 0.7);
+        CHECK(tails.first == 0.3 && tails.second == 0.7);
+    }
+    CHECK(rgsafemath::student_t_cdf_certified(-2.0, 5.0) == rgsafemath::student_t_sf_certified(2.0, 5.0));
+    CHECK(rgsafemath::student_t_quantile_certified(0.5, 7.0) == 0.0);
+    CHECK(std::isnan(rgsafemath::student_t_sf_certified(0.0, -1.0)));
 
     const std::vector<double> hard = {1.0e16, 1.0e-16, -1.0e16};
     CHECK(std::fabs(rgsafemath::fast_acc_sum(hard) - 1.0e-16) < 1e-30);
@@ -795,6 +804,54 @@ int main() {
         scaled.solve(rhs, solution, 1, rgsafemath::SpdFactor::col_major);
         CHECK(solution[0] == 1.0 && solution[1] == 1.0);
         CHECK(scaled.lambda_min_lower() == std::optional<double>(1.0));
+
+        const double columns[4] = {4.0, 2.0, 99.0, 5.0};
+        auto moved_from = rgsafemath::SpdFactor::factor(columns, 2, rgsafemath::SpdFactor::col_major);
+        auto moved_to = std::move(moved_from);
+        CHECK(moved_to.order() == rgsafemath::SpdFactor::col_major);
+        CHECK(moved_to.shift() == 0.0);
+        CHECK(std::isfinite(moved_to.log_det()));
+        CHECK(threw_gev([&] { (void)moved_from.dimension(); }, false));
+        const std::vector<double> several = {4.0, 2.0, 2.0, 5.0};
+        std::vector<double> image(4);
+        std::vector<double> back(4);
+        moved_to.forward(several, image, 2, rgsafemath::SpdFactor::col_major);
+        CHECK(image[0] == 2.0 && image[1] == 0.0 && image[2] == 1.0 && image[3] == 2.0);
+        moved_to.backward(image, back, 2, rgsafemath::SpdFactor::col_major);
+        CHECK(back[0] == 1.0 && back[1] == 0.0 && back[2] == 0.0 && back[3] == 1.0);
+        const auto inv = moved_to.inverse(rgsafemath::SpdFactor::col_major);
+        CHECK(inv[0] == 0.3125 && inv[1] == -0.125 && inv[2] == -0.125 && inv[3] == 0.25);
+
+        const std::vector<double> short_row = {4.0, 2.0};
+        CHECK(threw_gev(
+            [&] {
+                (void)rgsafemath::SpdFactor::factor(
+                    std::span<const double>(short_row), 2, rgsafemath::SpdFactor::row_major);
+            },
+            false));
+        CHECK(threw_gev(
+            [&] { (void)rgsafemath::SpdFactor::factor(a, -2, rgsafemath::SpdFactor::row_major); },
+            false));
+        CHECK(threw_gev(
+            [&] {
+                (void)rgsafemath::SpdFactor::factor(
+                    a, std::numeric_limits<std::ptrdiff_t>::max(), rgsafemath::SpdFactor::row_major);
+            },
+            false));
+        CHECK(threw_gev(
+            [&] { (void)rgsafemath::SpdFactor::factor(nullptr, 2, rgsafemath::SpdFactor::col_major); },
+            false));
+        CHECK(threw_gev(
+            [&] { factor.forward(several.data(), image.data(), -1, rgsafemath::SpdFactor::row_major); },
+            false));
+        const auto empty = rgsafemath::SpdFactor::factor(nullptr, 0, rgsafemath::SpdFactor::row_major);
+        CHECK(empty.log_det() == 0.0);
+        CHECK(threw_gev([&] { (void)empty.cond_one_norm(); }, false));
+        const double one = 1.0;
+        const auto shifted_one = rgsafemath::SpdFactor::factor_with_shift(
+            &one, 1, rgsafemath::SpdFactor::row_major, 3.0);
+        CHECK(shifted_one.shift() == 3.0);
+        CHECK(shifted_one.lower()[0] == 2.0);
     }
 
     std::cout << "C++20 API tests PASSED\n";

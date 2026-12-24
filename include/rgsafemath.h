@@ -265,11 +265,19 @@ void rgsafemath_sinhc_pair(double x, double *sinhc_out, double *e_out);
 double rgsafemath_log_add_exp_certified(double a, double b);
 double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
 
-/* Functions behind error bars and tests, from the same kernels. Largest errors found:
+/* Functions behind error bars and tests, from the same kernels. Largest errors found
+ * by `cargo +1.89.0 test -p rgsafemath-core --test statistics_oracle --release --
+ * values_stay_within_the_stated_errors`:
  *   ln_gamma 0.506 ULP. Below x = -2, where it has two zeros between any two poles, an
  *   absolute error of 1.1e-19 comes on top.
  *   normal_cdf and normal_sf 0.511 ULP, normal_pdf 0.502 ULP, normal_quantile and
- *   normal_isf 0.508 ULP. */
+ *   normal_isf 0.508 ULP.
+ *   ln_beta 0.4998984824292378 ULP, plus an absolute error of 5.1341027811617788e-22
+ *   on a result smaller than 1e-6.
+ *   beta_inc 19.7015816754290647 ULP, plus an absolute error of 4.8569107175459381e-22
+ *   on a tail smaller than 1e-6.
+ *   student_t_sf and student_t_cdf 0.7061146787012031 ULP.
+ *   student_t_quantile 5.8906022012233734 ULP. */
 
 /* ln|Gamma(x)| for every real x, infinite at 0 and at the negative integers. */
 double rgsafemath_ln_gamma_certified(double x);
@@ -283,6 +291,21 @@ double rgsafemath_normal_pdf_certified(double x);
  * tail probability to the function of its side: 1 - q has fewer digits. */
 double rgsafemath_normal_quantile_certified(double p);
 double rgsafemath_normal_isf_certified(double q);
+
+/* ln B(a, b) for nonnegative arguments. Infinite at 0, minus infinity when the larger
+ * argument is infinite, and NaN for a negative argument. */
+double rgsafemath_ln_beta_certified(double a, double b);
+
+/* Both tails (I_x(a, b), I_y(b, a)) for a > 0, b > 0 and x, y in [0, 1]. y is 1 - x.
+ * A null pointer is skipped. The pointers are not written when they alias. */
+void rgsafemath_beta_inc_certified(
+    double a, double b, double x, double y, double *lower, double *upper);
+
+/* Student t distribution with nu > 0 real degrees of freedom. The survival function,
+ * the distribution function, and the quantile. NaN outside that domain. */
+double rgsafemath_student_t_sf_certified(double t, double nu);
+double rgsafemath_student_t_cdf_certified(double t, double nu);
+double rgsafemath_student_t_quantile_certified(double p, double nu);
 
 /* Batched SIMD slice entry points (v0.4.0, AVX-512F / AVX2+FMA runtime dispatch) */
 int32_t rgsafemath_exp_slice(const double *xs, double *out, size_t n);
@@ -408,30 +431,34 @@ int32_t rgsafemath_spd_solve_refine_cm(
 /* Lower Cholesky factor of a shifted symmetric matrix.
  * Order is RGSAFEMATH_ORDER_ROW_MAJOR (0) or RGSAFEMATH_ORDER_COL_MAJOR (1).
  * Only the lower triangle is read. A null out-parameter is skipped.
+ * Counts are signed: a negative count is RGSAFEMATH_ERR_INVALID_ARG, and a
+ * product that does not fit is RGSAFEMATH_ERR_SHAPE. A null pointer with a
+ * positive count is RGSAFEMATH_ERR_INVALID_ARG.
  * On RGSAFEMATH_ERR_PIVOT the pivot column, the Schur value, and the bound
- * are written when those pointers are non-null. The handle is null on failure. */
+ * are written when those pointers are non-null. The handle is null on failure.
+ * forward and backward solve L Y = B and L^T X = Y for nrhs columns. */
 #define RGSAFEMATH_ORDER_ROW_MAJOR 0
 #define RGSAFEMATH_ORDER_COL_MAJOR 1
 
 typedef struct rgsafemath_spd_factor rgsafemath_spd_factor;
 
-int32_t rgsafemath_spd_factor_create(
-    const double *a, size_t n, int32_t order, rgsafemath_spd_factor **out,
+int32_t rgsafemath_spd_factor_new(
+    const double *a, ptrdiff_t n, int32_t order, rgsafemath_spd_factor **out,
     size_t *out_pivot, double *out_value, double *out_bound);
-int32_t rgsafemath_spd_factor_create_shift(
-    const double *a, size_t n, int32_t order, double shift, rgsafemath_spd_factor **out,
+int32_t rgsafemath_spd_factor_new_shift(
+    const double *a, ptrdiff_t n, int32_t order, double shift, rgsafemath_spd_factor **out,
     size_t *out_pivot, double *out_value, double *out_bound);
-int32_t rgsafemath_spd_factor_create_shifts(
-    const double *a, size_t n, int32_t order, const double *shifts, size_t n_shifts,
+int32_t rgsafemath_spd_factor_new_shifts(
+    const double *a, ptrdiff_t n, int32_t order, const double *shifts, ptrdiff_t n_shifts,
     rgsafemath_spd_factor **out, double *out_shift,
     size_t *out_pivot, double *out_value, double *out_bound);
-int32_t rgsafemath_spd_factor_create_equilibrated(
-    const double *a, size_t n, int32_t order, double shift, size_t max_iters, double tol,
+int32_t rgsafemath_spd_factor_new_equilibrated(
+    const double *a, ptrdiff_t n, int32_t order, double shift, ptrdiff_t max_iters, double tol,
     rgsafemath_spd_factor **out, size_t *out_pivot, double *out_value, double *out_bound);
-int32_t rgsafemath_spd_factor_create_into(
-    double *a, size_t n, int32_t order, rgsafemath_spd_factor **out,
+int32_t rgsafemath_spd_factor_new_into(
+    double *a, ptrdiff_t n, int32_t order, rgsafemath_spd_factor **out,
     size_t *out_pivot, double *out_value, double *out_bound);
-void rgsafemath_spd_factor_destroy(rgsafemath_spd_factor *factor);
+void rgsafemath_spd_factor_free(rgsafemath_spd_factor *factor);
 size_t rgsafemath_spd_factor_dim(const rgsafemath_spd_factor *factor);
 int32_t rgsafemath_spd_factor_order(const rgsafemath_spd_factor *factor);
 double rgsafemath_spd_factor_shift(const rgsafemath_spd_factor *factor);
@@ -439,11 +466,11 @@ int32_t rgsafemath_spd_factor_scale(
     const rgsafemath_spd_factor *factor, double *out, int32_t *out_present);
 int32_t rgsafemath_spd_factor_lower(const rgsafemath_spd_factor *factor, double *out);
 int32_t rgsafemath_spd_factor_forward(
-    const rgsafemath_spd_factor *factor, const double *b, double *y);
+    const rgsafemath_spd_factor *factor, const double *b, double *y, ptrdiff_t nrhs, int32_t order);
 int32_t rgsafemath_spd_factor_backward(
-    const rgsafemath_spd_factor *factor, const double *y, double *x);
+    const rgsafemath_spd_factor *factor, const double *y, double *x, ptrdiff_t nrhs, int32_t order);
 int32_t rgsafemath_spd_factor_solve(
-    const rgsafemath_spd_factor *factor, const double *b, double *x, size_t nrhs, int32_t order);
+    const rgsafemath_spd_factor *factor, const double *b, double *x, ptrdiff_t nrhs, int32_t order);
 double rgsafemath_spd_factor_log_det(const rgsafemath_spd_factor *factor);
 int32_t rgsafemath_spd_factor_inverse(
     const rgsafemath_spd_factor *factor, double *out, int32_t order);

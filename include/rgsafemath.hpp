@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -193,6 +194,24 @@ inline double normal_quantile_certified(double p) noexcept {
 }
 inline double normal_isf_certified(double q) noexcept {
     return rgsafemath_normal_isf_certified(q);
+}
+inline double ln_beta_certified(double a, double b) noexcept {
+    return rgsafemath_ln_beta_certified(a, b);
+}
+inline std::pair<double, double> beta_inc_certified(double a, double b, double x, double y) noexcept {
+    double lower = 0.0;
+    double upper = 0.0;
+    rgsafemath_beta_inc_certified(a, b, x, y, &lower, &upper);
+    return {lower, upper};
+}
+inline double student_t_sf_certified(double t, double nu) noexcept {
+    return rgsafemath_student_t_sf_certified(t, nu);
+}
+inline double student_t_cdf_certified(double t, double nu) noexcept {
+    return rgsafemath_student_t_cdf_certified(t, nu);
+}
+inline double student_t_quantile_certified(double p, double nu) noexcept {
+    return rgsafemath_student_t_quantile_certified(p, nu);
 }
 
 /// Cancellation-free probability complement `1 - sum(probs)`.
@@ -2008,36 +2027,64 @@ inline void require_spd(
     }
     throw std::invalid_argument(what);
 }
+
+inline void require_square(std::size_t got, std::ptrdiff_t n, const char *what) {
+    if (n < 0) {
+        throw std::invalid_argument(what);
+    }
+    const auto need = checked_prod(static_cast<std::size_t>(n), static_cast<std::size_t>(n), what);
+    if (got != need) {
+        throw std::invalid_argument(what);
+    }
+}
+
+inline void require_rhs(std::size_t got, std::size_t n, std::ptrdiff_t nrhs, const char *what) {
+    if (nrhs < 0) {
+        throw std::invalid_argument(what);
+    }
+    const auto need = checked_prod(n, static_cast<std::size_t>(nrhs), what);
+    if (got != need) {
+        throw std::invalid_argument(what);
+    }
+}
 } // namespace detail
 
-/// Lower factor of a shifted symmetric matrix. A pivot failure throws
-/// `std::runtime_error`. A shape or storage failure throws `std::invalid_argument`.
+/// Deletes a factor by `rgsafemath_spd_factor_free`, including a null handle.
+struct SpdFactorFree {
+    void operator()(rgsafemath_spd_factor *factor) const noexcept {
+        rgsafemath_spd_factor_free(factor);
+    }
+};
+
+/// Lower factor of a shifted symmetric matrix. The handle is a `std::unique_ptr`
+/// with [`SpdFactorFree`]. A pivot failure throws `std::runtime_error`. A shape,
+/// null, negative, or wrong-length failure throws `std::invalid_argument`.
 class SpdFactor {
 public:
     static constexpr int row_major = RGSAFEMATH_ORDER_ROW_MAJOR;
     static constexpr int col_major = RGSAFEMATH_ORDER_COL_MAJOR;
 
-    static SpdFactor factor(const double *a, std::size_t n, int order) {
+    static SpdFactor factor(const double *a, std::ptrdiff_t n, int order) {
         return from_create([&](rgsafemath_spd_factor **out, std::size_t *pivot, double *value, double *bound) {
-            return rgsafemath_spd_factor_create(a, n, order, out, pivot, value, bound);
+            return rgsafemath_spd_factor_new(a, n, order, out, pivot, value, bound);
         });
     }
 
-    static SpdFactor factor_with_shift(const double *a, std::size_t n, int order, double shift) {
+    static SpdFactor factor_with_shift(const double *a, std::ptrdiff_t n, int order, double shift) {
         return from_create([&](rgsafemath_spd_factor **out, std::size_t *pivot, double *value, double *bound) {
-            return rgsafemath_spd_factor_create_shift(a, n, order, shift, out, pivot, value, bound);
+            return rgsafemath_spd_factor_new_shift(a, n, order, shift, out, pivot, value, bound);
         });
     }
 
     static std::pair<SpdFactor, double> factor_with_shifts(
-        const double *a, std::size_t n, int order, const double *shifts, std::size_t n_shifts) {
+        const double *a, std::ptrdiff_t n, int order, const double *shifts, std::ptrdiff_t n_shifts) {
         rgsafemath_spd_factor *handle = nullptr;
         std::size_t pivot = 0;
         double value = 0.0;
         double bound = 0.0;
         double used = 0.0;
         detail::require_spd(
-            rgsafemath_spd_factor_create_shifts(
+            rgsafemath_spd_factor_new_shifts(
                 a, n, order, shifts, n_shifts, &handle, &used, &pivot, &value, &bound),
             pivot,
             value,
@@ -2048,61 +2095,77 @@ public:
 
     static SpdFactor factor_equilibrated(
         const double *a,
-        std::size_t n,
+        std::ptrdiff_t n,
         int order,
         double shift,
-        std::size_t max_iters,
+        std::ptrdiff_t max_iters,
         double tol) {
         return from_create([&](rgsafemath_spd_factor **out, std::size_t *pivot, double *value, double *bound) {
-            return rgsafemath_spd_factor_create_equilibrated(
+            return rgsafemath_spd_factor_new_equilibrated(
                 a, n, order, shift, max_iters, tol, out, pivot, value, bound);
         });
     }
 
-    static SpdFactor factor_into(double *a, std::size_t n, int order) {
+    static SpdFactor factor_into(double *a, std::ptrdiff_t n, int order) {
         return from_create([&](rgsafemath_spd_factor **out, std::size_t *pivot, double *value, double *bound) {
-            return rgsafemath_spd_factor_create_into(a, n, order, out, pivot, value, bound);
+            return rgsafemath_spd_factor_new_into(a, n, order, out, pivot, value, bound);
         });
     }
 
-    SpdFactor(const SpdFactor &) = delete;
-    SpdFactor &operator=(const SpdFactor &) = delete;
-
-    SpdFactor(SpdFactor &&other) noexcept : handle_(other.handle_) { other.handle_ = nullptr; }
-
-    SpdFactor &operator=(SpdFactor &&other) noexcept {
-        if (this != &other) {
-            reset();
-            handle_ = other.handle_;
-            other.handle_ = nullptr;
-        }
-        return *this;
+#if defined(__cplusplus) && __cplusplus >= 202002L
+    static SpdFactor factor(std::span<const double> a, std::ptrdiff_t n, int order) {
+        detail::require_square(a.size(), n, "rgsafemath::SpdFactor::factor");
+        return factor(a.empty() ? nullptr : a.data(), n, order);
     }
 
-    ~SpdFactor() { reset(); }
+    static SpdFactor factor_with_shift(std::span<const double> a, std::ptrdiff_t n, int order, double shift) {
+        detail::require_square(a.size(), n, "rgsafemath::SpdFactor::factor_with_shift");
+        return factor_with_shift(a.empty() ? nullptr : a.data(), n, order, shift);
+    }
+
+    static std::pair<SpdFactor, double> factor_with_shifts(
+        std::span<const double> a, std::ptrdiff_t n, int order, std::span<const double> shifts) {
+        detail::require_square(a.size(), n, "rgsafemath::SpdFactor::factor_with_shifts");
+        if (shifts.size() > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+            throw std::invalid_argument("rgsafemath::SpdFactor::factor_with_shifts");
+        }
+        return factor_with_shifts(
+            a.empty() ? nullptr : a.data(),
+            n,
+            order,
+            shifts.empty() ? nullptr : shifts.data(),
+            static_cast<std::ptrdiff_t>(shifts.size()));
+    }
+#endif
+
+    SpdFactor(const SpdFactor &) = delete;
+    SpdFactor &operator=(const SpdFactor &) = delete;
+    SpdFactor(SpdFactor &&) noexcept = default;
+    SpdFactor &operator=(SpdFactor &&) noexcept = default;
+    ~SpdFactor() = default;
 
     std::size_t dimension() const {
         require_handle("rgsafemath::SpdFactor::dimension");
-        return rgsafemath_spd_factor_dim(handle_);
+        return rgsafemath_spd_factor_dim(handle_.get());
     }
 
     int order() const {
         require_handle("rgsafemath::SpdFactor::order");
-        return rgsafemath_spd_factor_order(handle_);
+        return rgsafemath_spd_factor_order(handle_.get());
     }
 
     double shift() const {
         require_handle("rgsafemath::SpdFactor::shift");
-        return rgsafemath_spd_factor_shift(handle_);
+        return rgsafemath_spd_factor_shift(handle_.get());
     }
 
     std::optional<std::vector<double>> scale() const {
         require_handle("rgsafemath::SpdFactor::scale");
-        const std::size_t n = rgsafemath_spd_factor_dim(handle_);
+        const std::size_t n = rgsafemath_spd_factor_dim(handle_.get());
         std::vector<double> out(n);
         int32_t present = 0;
         detail::require_ok(
-            rgsafemath_spd_factor_scale(handle_, n == 0 ? nullptr : out.data(), &present),
+            rgsafemath_spd_factor_scale(handle_.get(), n == 0 ? nullptr : out.data(), &present),
             "rgsafemath::SpdFactor::scale failed");
         if (present == 0) {
             return std::nullopt;
@@ -2112,45 +2175,71 @@ public:
 
     std::vector<double> lower() const {
         require_handle("rgsafemath::SpdFactor::lower");
-        const std::size_t n = rgsafemath_spd_factor_dim(handle_);
-        std::vector<double> out(n * n);
+        const std::size_t n = rgsafemath_spd_factor_dim(handle_.get());
+        const std::size_t nn = detail::checked_prod(n, n, "rgsafemath::SpdFactor::lower");
+        std::vector<double> out(nn);
         detail::require_ok(
-            rgsafemath_spd_factor_lower(handle_, out.empty() ? nullptr : out.data()),
+            rgsafemath_spd_factor_lower(handle_.get(), out.empty() ? nullptr : out.data()),
             "rgsafemath::SpdFactor::lower failed");
         return out;
     }
 
-    void forward(const double *b, double *y) const {
+    void forward(const double *b, double *y, std::ptrdiff_t nrhs, int order) const {
         require_handle("rgsafemath::SpdFactor::forward");
         detail::require_ok(
-            rgsafemath_spd_factor_forward(handle_, b, y), "rgsafemath::SpdFactor::forward failed");
+            rgsafemath_spd_factor_forward(handle_.get(), b, y, nrhs, order),
+            "rgsafemath::SpdFactor::forward failed");
     }
 
-    void backward(const double *y, double *x) const {
+    void backward(const double *y, double *x, std::ptrdiff_t nrhs, int order) const {
         require_handle("rgsafemath::SpdFactor::backward");
         detail::require_ok(
-            rgsafemath_spd_factor_backward(handle_, y, x),
+            rgsafemath_spd_factor_backward(handle_.get(), y, x, nrhs, order),
             "rgsafemath::SpdFactor::backward failed");
     }
 
-    void solve(const double *b, double *x, std::size_t nrhs, int order) const {
+    void solve(const double *b, double *x, std::ptrdiff_t nrhs, int order) const {
         require_handle("rgsafemath::SpdFactor::solve");
         detail::require_ok(
-            rgsafemath_spd_factor_solve(handle_, b, x, nrhs, order),
+            rgsafemath_spd_factor_solve(handle_.get(), b, x, nrhs, order),
             "rgsafemath::SpdFactor::solve failed");
     }
 
+#if defined(__cplusplus) && __cplusplus >= 202002L
+    void forward(std::span<const double> b, std::span<double> y, std::ptrdiff_t nrhs, int order) const {
+        const char *what = "rgsafemath::SpdFactor::forward";
+        detail::require_rhs(b.size(), dimension(), nrhs, what);
+        detail::require_rhs(y.size(), dimension(), nrhs, what);
+        forward(b.empty() ? nullptr : b.data(), y.empty() ? nullptr : y.data(), nrhs, order);
+    }
+
+    void backward(std::span<const double> y, std::span<double> x, std::ptrdiff_t nrhs, int order) const {
+        const char *what = "rgsafemath::SpdFactor::backward";
+        detail::require_rhs(y.size(), dimension(), nrhs, what);
+        detail::require_rhs(x.size(), dimension(), nrhs, what);
+        backward(y.empty() ? nullptr : y.data(), x.empty() ? nullptr : x.data(), nrhs, order);
+    }
+
+    void solve(std::span<const double> b, std::span<double> x, std::ptrdiff_t nrhs, int order) const {
+        const char *what = "rgsafemath::SpdFactor::solve";
+        detail::require_rhs(b.size(), dimension(), nrhs, what);
+        detail::require_rhs(x.size(), dimension(), nrhs, what);
+        solve(b.empty() ? nullptr : b.data(), x.empty() ? nullptr : x.data(), nrhs, order);
+    }
+#endif
+
     double log_det() const {
         require_handle("rgsafemath::SpdFactor::log_det");
-        return rgsafemath_spd_factor_log_det(handle_);
+        return rgsafemath_spd_factor_log_det(handle_.get());
     }
 
     std::vector<double> inverse(int order) const {
         require_handle("rgsafemath::SpdFactor::inverse");
-        const std::size_t n = rgsafemath_spd_factor_dim(handle_);
-        std::vector<double> out(n * n);
+        const std::size_t n = rgsafemath_spd_factor_dim(handle_.get());
+        const std::size_t nn = detail::checked_prod(n, n, "rgsafemath::SpdFactor::inverse");
+        std::vector<double> out(nn);
         detail::require_ok(
-            rgsafemath_spd_factor_inverse(handle_, out.empty() ? nullptr : out.data(), order),
+            rgsafemath_spd_factor_inverse(handle_.get(), out.empty() ? nullptr : out.data(), order),
             "rgsafemath::SpdFactor::inverse failed");
         return out;
     }
@@ -2159,7 +2248,7 @@ public:
         require_handle("rgsafemath::SpdFactor::cond_one_norm");
         double out = 0.0;
         detail::require_spd(
-            rgsafemath_spd_factor_cond_one(handle_, &out),
+            rgsafemath_spd_factor_cond_one(handle_.get(), &out),
             0,
             0.0,
             0.0,
@@ -2171,7 +2260,7 @@ public:
         require_handle("rgsafemath::SpdFactor::proves_positive_definite");
         int32_t out = 0;
         detail::require_ok(
-            rgsafemath_spd_factor_proved(handle_, &out),
+            rgsafemath_spd_factor_proved(handle_.get(), &out),
             "rgsafemath::SpdFactor::proves_positive_definite failed");
         return out == 1;
     }
@@ -2181,7 +2270,7 @@ public:
         double out = 0.0;
         int32_t present = 0;
         detail::require_ok(
-            rgsafemath_spd_factor_lambda_min_lower(handle_, &out, &present),
+            rgsafemath_spd_factor_lambda_min_lower(handle_.get(), &out, &present),
             "rgsafemath::SpdFactor::lambda_min_lower failed");
         if (present == 0) {
             return std::nullopt;
@@ -2213,14 +2302,7 @@ private:
         }
     }
 
-    void reset() noexcept {
-        if (handle_ != nullptr) {
-            rgsafemath_spd_factor_destroy(handle_);
-            handle_ = nullptr;
-        }
-    }
-
-    rgsafemath_spd_factor *handle_;
+    std::unique_ptr<rgsafemath_spd_factor, SpdFactorFree> handle_;
 };
 
 } // namespace rgsafemath

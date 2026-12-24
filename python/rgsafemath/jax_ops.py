@@ -120,9 +120,7 @@ def _discover_cuda_ffi_lib(lib_path: str | os.PathLike | None = None) -> pathlib
     if env_path:
         path = pathlib.Path(env_path).resolve()
         if not path.is_file():
-            raise FileNotFoundError(
-                f"RGSAFEMATH_JAX_CUDA_FFI_LIB does not exist: {path}"
-            )
+            raise FileNotFoundError(f"RGSAFEMATH_JAX_CUDA_FFI_LIB does not exist: {path}")
         return path
     search_dirs = [pathlib.Path(__file__).resolve().parent]
     cpu_env = os.environ.get("RGSAFEMATH_JAX_FFI_LIB")
@@ -145,10 +143,11 @@ def _is_cuda_platform(platform: str) -> bool:
 def _cuda_runtime_platform() -> str:
     """Platform string JAX attaches to a CUDA device."""
     for name in ("cuda", "gpu"):
+        devs = ()
         try:
             devs = jax.devices(name)
         except Exception:
-            continue
+            devs = ()
         if devs:
             return devs[0].platform
     return "cuda"
@@ -209,9 +208,7 @@ def register_xla_ffi(
         }
         missing = sorted(required - found)
         if missing:
-            raise RuntimeError(
-                f"CUDA XLA FFI library {resolved} is missing handlers: {missing}"
-            )
+            raise RuntimeError(f"CUDA XLA FFI library {resolved} is missing handlers: {missing}")
     elif not found:
         raise RuntimeError(f"No rgsafemath XLA FFI symbols found in {resolved}")
     _REGISTERED_TARGETS[platform] = found
@@ -253,9 +250,7 @@ def _array_platform(x: jax.Array) -> str:
     return jax.default_backend()
 
 
-def _require_registered_f64(
-    x: jax.Array, op_name: str, target: str | None = None
-) -> None:
+def _require_registered_f64(x: jax.Array, op_name: str, target: str | None = None) -> None:
     if x.dtype != jnp.float64:
         raise TypeError(
             f"rgsafemath.jax_ops.{op_name} requires float64 (got {x.dtype}); "
@@ -285,9 +280,7 @@ def _require_registered_f64(
         )
 
 
-def _normalize_axes(
-    ndim: int, axis: int | tuple[int, ...] | None
-) -> tuple[int, ...]:
+def _normalize_axes(ndim: int, axis: int | tuple[int, ...] | None) -> tuple[int, ...]:
     if axis is None:
         return tuple(range(ndim))
     raw = axis if isinstance(axis, tuple) else (axis,)
@@ -491,13 +484,9 @@ def repro_dot(
             try:
                 a0 = operator.index(axis)
             except TypeError as exc:
-                raise ValueError(
-                    f"repro_dot reduces exactly one axis, got {axis!r}"
-                ) from exc
+                raise ValueError(f"repro_dot reduces exactly one axis, got {axis!r}") from exc
             if a0 not in (-1, 0):
-                raise ValueError(
-                    f"axis {a0} is out of bounds for array of dimension 0"
-                )
+                raise ValueError(f"axis {a0} is out of bounds for array of dimension 0")
         prod = row_fn(ax.reshape((1,)), ay.reshape((1,)))
         return prod.reshape(())
     axes = _normalize_axes(ax.ndim, axis)
@@ -519,9 +508,7 @@ def repro_dot(
 @_custom_jvp
 def _erfcx_ffi(x64: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(x64.shape, jnp.float64)
-    return jax.ffi.ffi_call(
-        "rgsafemath_xla_erfcx_f64", out_type, vmap_method="broadcast_all"
-    )(x64)
+    return jax.ffi.ffi_call("rgsafemath_xla_erfcx_f64", out_type, vmap_method="broadcast_all")(x64)
 
 
 @_erfcx_ffi.defjvp
@@ -552,9 +539,9 @@ def erfcx(x: jax.Array) -> jax.Array:
 @_custom_jvp
 def _lambert_w0_ffi(z64: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(z64.shape, jnp.float64)
-    return jax.ffi.ffi_call(
-        "rgsafemath_xla_lambert_w0_f64", out_type, vmap_method="broadcast_all"
-    )(z64)
+    return jax.ffi.ffi_call("rgsafemath_xla_lambert_w0_f64", out_type, vmap_method="broadcast_all")(
+        z64
+    )
 
 
 @_lambert_w0_ffi.defjvp

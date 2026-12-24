@@ -302,10 +302,7 @@ def sparse_coefficients(tensor: torch.Tensor, *, detach: bool = True) -> torch.T
     The certified sum of the uncoalesced stored coefficients is ``3``.
     ``values`` refuses an uncoalesced COO tensor, so the buffer is ``_values``.
     """
-    if tensor.layout == torch.sparse_coo:
-        values = tensor._values()
-    else:
-        values = tensor.values()
+    values = tensor._values() if tensor.layout == torch.sparse_coo else tensor.values()
     return resolve_views(values, detach=detach).reshape(-1)
 
 

@@ -372,7 +372,6 @@ def _make_autograd_impl(op, info):
             )
 
     def setup_context(ctx, inputs, output) -> None:
-        metadata = inputs[-1]
         operands = inputs[:-1]
         setup = info._setup_context_fn
         if setup is not None:
@@ -546,6 +545,7 @@ def _make_autograd_impl(op, info):
                     primal = _fwAD.unpack_dual(arg).primal
                     leaf = _unwrap_functorch(primal)
                     plain_args.append(leaf if leaf.requires_grad else primal)
+
                 def connect():
                     # Apply outside the jvp interpreter. A Function result
                     # created while that interpreter is active is a level
@@ -584,7 +584,6 @@ def _make_autograd_impl(op, info):
             return op.redispatch(keyset & torch._C._after_autograd_keyset, *args, **kwargs)
 
     return autograd_impl
-
 
 
 if sys.platform == "emscripten":

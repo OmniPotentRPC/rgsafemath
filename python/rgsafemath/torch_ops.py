@@ -41,6 +41,7 @@ if _WASM:
 
     _install_torch_shim()
     import torch
+
     from rgsafemath.torch_contract import DTYPE_POLICY, DeviceContractError
 else:
     import torch
@@ -53,7 +54,6 @@ else:
         install_tensor_kind_hooks,
         prepare_compute,
         reduction_dtype,
-        resolve_views,
     )
 
     # Patched before register_autograd so torch.func sees setup_context and jvp.
@@ -1038,9 +1038,7 @@ _register_autograd(
 
 
 @_define_op("rgsafemath::gemm_exact_residual")
-def gemm_exact_residual_op(
-    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
-) -> torch.Tensor:
+def gemm_exact_residual_op(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
     if _WASM:
         return _wk.torch_gemm_exact_residual(a, b, c)
     _route((a, b, c), "gemm_exact_residual", cuda_ok=False)
@@ -1059,9 +1057,7 @@ def gemm_exact_residual_op(
 
 
 @_register_fake(gemm_exact_residual_op, "rgsafemath::gemm_exact_residual")
-def _gemm_exact_residual_fake(
-    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
-) -> torch.Tensor:
+def _gemm_exact_residual_fake(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
     _route((a, b, c), "gemm_exact_residual", cuda_ok=False)
     _require_matmul_2d(a, b, "gemm_exact_residual", c)
     return a.new_empty((a.shape[0], b.shape[1]), dtype=torch.float64)
@@ -1073,9 +1069,7 @@ def _neg_exact_matmul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     Ozaki-II and ``torch.matmul`` both return 0 for ``[1e16, 1, -1e16] @ ones``.
     The exact value is 1. The residual kernel is that product, rounded once.
     """
-    zeros = torch.zeros(
-        (left.shape[0], right.shape[1]), dtype=torch.float64, device=left.device
-    )
+    zeros = torch.zeros((left.shape[0], right.shape[1]), dtype=torch.float64, device=left.device)
     return gemm_exact_residual_op(left, right, zeros)
 
 
@@ -1244,9 +1238,7 @@ _register_vmap(erfcx_op, "rgsafemath::erfcx", _make_unary_elementwise_vmap(erfcx
 _register_vmap(erfcx_deriv_op, "rgsafemath::erfcx_deriv", _erfcx_deriv_vmap)
 _register_vmap(lambert_w0_op, "rgsafemath::lambert_w0", _make_unary_elementwise_vmap(lambert_w0_op))
 _register_vmap(ozaki2_matmul_op, "rgsafemath::ozaki2_matmul", _ozaki2_matmul_vmap)
-_register_vmap(
-    gemm_exact_residual_op, "rgsafemath::gemm_exact_residual", _gemm_exact_residual_vmap
-)
+_register_vmap(gemm_exact_residual_op, "rgsafemath::gemm_exact_residual", _gemm_exact_residual_vmap)
 
 if not _WASM:
     _KIND_HOOK_NOTES = install_tensor_kind_hooks(

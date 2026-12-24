@@ -4,7 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -29,10 +29,18 @@ if (generated.status !== 0) {
 }
 for (const item of JSON.parse(generated.stdout)) f64Cases.push(item);
 
+const dispatchHref = pathToFileURL(join(root, "webgpu_dispatch.mjs")).href;
 const page = `<!DOCTYPE html>
 <meta charset="utf-8">
 <pre id="out">pending</pre>
-<script>
+<script type="module">
+import {
+  cachedPipelines,
+  dispatchPair,
+  dispatchRepro,
+  dispatchSum2Par,
+  openDevice,
+} from ${JSON.stringify(dispatchHref)};
 const shaderKernels = ${JSON.stringify(shaderKernels)};
 const shaderRepro = ${JSON.stringify(shaderRepro)};
 const shaderF64 = ${JSON.stringify(shaderF64)};
@@ -56,266 +64,30 @@ function hexF64(bytes) {
   return hi + lo;
 }
 
-async function shaderError(module) {
-  const info = await module.getCompilationInfo();
-  const errors = info.messages.filter((message) => message.type === "error");
-  if (!errors.length) return "";
-  return errors.map((message) => message.lineNum + ": " + message.message).join(" | ");
-}
-
-const kernelPipes = new Map();
-async function kernelPipeline(device, code, entry, timeoutMs = 120000) {
-  if (kernelPipes.has(entry)) return kernelPipes.get(entry);
-  const module = device.createShaderModule({ code });
-  const failed = await Promise.race([
-    shaderError(module),
-    new Promise((_, reject) => setTimeout(() => reject(new Error(entry + " module timeout")), timeoutMs)),
-  ]);
-  if (failed) throw new Error(entry + " compile " + failed);
-  const pipeline = await Promise.race([
-    device.createComputePipelineAsync({
-      layout: "auto",
-      compute: { module, entryPoint: entry },
-    }),
-    new Promise((_, reject) => setTimeout(() => reject(new Error(entry + " pipeline timeout")), timeoutMs)),
-  ]);
-  kernelPipes.set(entry, pipeline);
-  return pipeline;
-}
-
 async function runKernel(device, code, entry, values, timeoutMs = 120000) {
-  const pipeline = await kernelPipeline(device, code, entry, timeoutMs);
-  const payload = f64bits(values);
-  const input = device.createBuffer({
-    size: payload.byteLength,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  const output = device.createBuffer({
-    size: 8,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-  });
-  const readback = device.createBuffer({
-    size: 8,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  });
-  device.queue.writeBuffer(input, 0, payload);
-  const bind = device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: input } },
-      { binding: 1, resource: { buffer: output } },
-    ],
-  });
-  const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, bind);
-  pass.dispatchWorkgroups(1);
-  pass.end();
-  encoder.copyBufferToBuffer(output, 0, readback, 0, 8);
-  device.queue.submit([encoder.finish()]);
-  await Promise.race([
-    device.queue.onSubmittedWorkDone(),
-    new Promise((_, reject) => setTimeout(() => reject(new Error(entry + " submit timeout")), timeoutMs)),
-  ]);
-  await Promise.race([
-    readback.mapAsync(GPUMapMode.READ),
-    new Promise((_, reject) => setTimeout(() => reject(new Error(entry + " map timeout")), timeoutMs)),
-  ]);
-  const raw = new Uint8Array(readback.getMappedRange()).slice();
-  readback.unmap();
-  // The GPU process still owns these until the map finishes. Dropping the
-  // JavaScript wrappers early is the InstanceDropped loss.
-  void pipeline;
-  void input;
-  void output;
-  void bind;
+  const pipes = await cachedPipelines(device, code, [entry], timeoutMs);
+  const raw = await dispatchPair(device, pipes[0], f64bits(values), 8, 1);
   return { value: readF64(raw), hex: hexF64(raw) };
 }
 
 async function runSum2Par(device, code, values) {
-  return runSum2Steps(device, code, values, ["sum2_par_fill", "sum2_par_merge", "sum2_par_tail"]);
-}
-
-async function runSum2Steps(device, code, values, names) {
-  const pipelines = [];
-  for (const name of names) pipelines.push(await kernelPipeline(device, code, name));
-  const payload = f64bits(values);
-  const input = device.createBuffer({
-    size: Math.max(payload.byteLength, 16),
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  const partial = device.createBuffer({
-    size: 320,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-  });
-  const readback = device.createBuffer({
-    size: 8,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  });
-  device.queue.writeBuffer(input, 0, payload);
-  device.queue.writeBuffer(partial, 0, new Uint8Array(320));
-  const binds = pipelines.map((pipeline) =>
-    device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: input } },
-        { binding: 1, resource: { buffer: partial } },
-      ],
-    }),
-  );
-  const encoder = device.createCommandEncoder();
-  pipelines.forEach((pipeline, index) => {
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, binds[index]);
-    pass.dispatchWorkgroups(names[index] === "sum2_par_fill" ? 4 : 1);
-    pass.end();
-  });
-  encoder.copyBufferToBuffer(partial, 0, readback, 0, 8);
-  device.queue.submit([encoder.finish()]);
-  await device.queue.onSubmittedWorkDone();
-  await readback.mapAsync(GPUMapMode.READ);
-  const raw = new Uint8Array(readback.getMappedRange()).slice();
-  readback.unmap();
-  void pipelines;
-  void binds;
-  void input;
-  void partial;
-  void readback;
+  const raw = await dispatchSum2Par(device, code, f64bits(values));
   return { value: readF64(raw), hex: hexF64(raw) };
 }
 
 async function runRepro(device, code, values, partner, mode) {
-  const count = values.length;
-  const nthreads = count >= 64 ? 64 : Math.max(count, 1);
-  const module = device.createShaderModule({ code });
-  const failed = await shaderError(module);
-  if (failed) throw new Error("repro compile " + failed);
-  const xs = f64bits(values);
   const ys = f64bits(partner && partner.length ? partner : [0]);
-  const params = new Uint32Array([count, nthreads, mode]);
-  const partialBytes = nthreads * (67 * 8 + 8);
-
-  function storage(size, extra) {
-    return device.createBuffer({
-      size,
-      usage: GPUBufferUsage.STORAGE | extra,
-    });
-  }
-  const bx = storage(xs.byteLength, GPUBufferUsage.COPY_DST);
-  const by = storage(Math.max(ys.byteLength, 8), GPUBufferUsage.COPY_DST);
-  const bp = storage(16, GPUBufferUsage.COPY_DST);
-  const bpartial = storage(partialBytes, GPUBufferUsage.COPY_SRC);
-  const bout = storage(16, GPUBufferUsage.COPY_SRC);
-  device.queue.writeBuffer(bx, 0, xs);
-  device.queue.writeBuffer(by, 0, ys);
-  device.queue.writeBuffer(bp, 0, params);
-  const layout = device.createBindGroupLayout({
-    entries: [0, 1, 2, 3, 4].map((binding) => ({
-      binding,
-      visibility: GPUShaderStage.COMPUTE,
-      buffer: { type: binding === 2 || binding === 3 ? "storage" : "read-only-storage" },
-    })),
-  });
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
-  const bind = device.createBindGroup({
-    layout,
-    entries: [
-      { binding: 0, resource: { buffer: bx } },
-      { binding: 1, resource: { buffer: bp } },
-      { binding: 2, resource: { buffer: bpartial } },
-      { binding: 3, resource: { buffer: bout } },
-      { binding: 4, resource: { buffer: by } },
-    ],
-  });
-  function pipeline(entry) {
-    return device.createComputePipeline({
-      layout: pipelineLayout,
-      compute: { module, entryPoint: entry },
-    });
-  }
-  const accum = pipeline("accum");
-  const reduce = pipeline("main");
-  const encoder = device.createCommandEncoder();
-  const first = encoder.beginComputePass();
-  first.setPipeline(accum);
-  first.setBindGroup(0, bind);
-  first.dispatchWorkgroups(Math.ceil(nthreads / 64));
-  first.end();
-  const second = encoder.beginComputePass();
-  second.setPipeline(reduce);
-  second.setBindGroup(0, bind);
-  second.dispatchWorkgroups(1);
-  second.end();
-  const readback = device.createBuffer({
-    size: 16,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  });
-  encoder.copyBufferToBuffer(bout, 0, readback, 0, 16);
-  device.queue.submit([encoder.finish()]);
-  await device.queue.onSubmittedWorkDone();
-  await readback.mapAsync(GPUMapMode.READ);
-  const raw = new Uint8Array(readback.getMappedRange()).slice();
-  readback.unmap();
-  const value = readF64(raw);
-  const flagCopy = new Uint8Array(raw);
-  const flags = new Uint32Array(flagCopy.buffer)[2];
-  return { value, flags };
+  const raw = await dispatchRepro(device, code, values.length, mode, f64bits(values), ys);
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  return { value: readF64(raw), flags: view.getUint32(8, true) };
 }
 
-const f64Pipes = new Map();
 async function runWords(device, code, entry, words) {
-  let pipeline = f64Pipes.get(entry);
-  if (!pipeline) {
-    const module = device.createShaderModule({ code });
-    const failed = await shaderError(module);
-    if (failed) throw new Error(entry + " compile " + failed);
-    pipeline = await device.createComputePipelineAsync({
-      layout: "auto",
-      compute: { module, entryPoint: entry },
-    });
-    f64Pipes.set(entry, pipeline);
-  }
-  const payload = new Uint32Array(words);
-  const input = device.createBuffer({
-    size: payload.byteLength,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  const output = device.createBuffer({
-    size: 12,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-  });
-  const readback = device.createBuffer({
-    size: 12,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  });
-  device.queue.writeBuffer(input, 0, payload);
-  const bind = device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: input } },
-      { binding: 1, resource: { buffer: output } },
-    ],
-  });
-  const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, bind);
-  pass.dispatchWorkgroups(1);
-  pass.end();
-  encoder.copyBufferToBuffer(output, 0, readback, 0, 12);
-  device.queue.submit([encoder.finish()]);
-  await device.queue.onSubmittedWorkDone();
-  await readback.mapAsync(GPUMapMode.READ);
-  const raw = new Uint8Array(readback.getMappedRange()).slice();
-  readback.unmap();
-  input.destroy();
-  output.destroy();
-  readback.destroy();
-  void pipeline;
-  void bind;
-  const status = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(8, true);
+  const pipes = await cachedPipelines(device, code, [entry]);
+  const payload = new Uint8Array(new Uint32Array(words).buffer);
+  const raw = await dispatchPair(device, pipes[0], payload, 12, 1);
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const status = view.getUint32(8, true);
   if (status !== 0) throw new Error("status " + status);
   return hexF64(raw.subarray(0, 8));
 }
@@ -340,11 +112,13 @@ async function attempt(label, fn) {
       say("no navigator.gpu");
       return;
     }
-    const adapter = await navigator.gpu.requestAdapter();
-    if (!adapter) {
+    const opened = await openDevice(navigator.gpu);
+    if (!opened) {
       say("adapter null");
       return;
     }
+    const adapter = opened.adapter;
+    const device = opened.device;
     const info = adapter.info || {};
     say("adapter present");
     say("vendor " + (info.vendor || ""));
@@ -352,7 +126,6 @@ async function attempt(label, fn) {
     say("device " + (info.device || ""));
     say("description " + (info.description || ""));
     say("isFallbackAdapter " + String(info.isFallbackAdapter));
-    const device = await adapter.requestDevice();
     say("device ok");
     device.lost.then((info) => {
       say("device lost " + (info && info.message ? info.message : info));

@@ -61,7 +61,9 @@ def decimal_dot(left: np.ndarray, right: np.ndarray) -> float:
         return float(total)
 
 
-def row(name: str, n: int, rgs, numpy_value, reference: float, seconds: float, numpy_seconds: float) -> dict:
+def row(
+    name: str, n: int, rgs, numpy_value, reference: float, seconds: float, numpy_seconds: float
+) -> dict:
     got = float(np.asarray(rgs).reshape(-1)[0])
     other = float(np.asarray(numpy_value).reshape(-1)[0])
     return {
@@ -94,7 +96,9 @@ def main() -> dict:
 
     seconds, got = minimum(lambda: sm.sum2(cancel))
     nseconds, ngot = minimum(lambda: np.sum(cancel))
-    rows.append(row("sum2_cancellation", cancel.size, got, ngot, math.fsum(cancel), seconds, nseconds))
+    rows.append(
+        row("sum2_cancellation", cancel.size, got, ngot, math.fsum(cancel), seconds, nseconds)
+    )
 
     seconds, got = minimum(lambda: sm.sum2(normal))
     nseconds, ngot = minimum(lambda: np.sum(normal))
@@ -109,11 +113,15 @@ def main() -> dict:
     ones = np.ones_like(cancel)
     seconds, got = minimum(lambda: sm.dot2(cancel, ones))
     nseconds, ngot = minimum(lambda: np.dot(cancel, ones))
-    rows.append(row("dot2_cancellation", cancel.size, got, ngot, math.fsum(cancel), seconds, nseconds))
+    rows.append(
+        row("dot2_cancellation", cancel.size, got, ngot, math.fsum(cancel), seconds, nseconds)
+    )
 
     seconds, got = minimum(lambda: sm.repro_sum(cancel))
     nseconds, ngot = minimum(lambda: np.sum(cancel))
-    rows.append(row("repro_sum_cancellation", cancel.size, got, ngot, math.fsum(cancel), seconds, nseconds))
+    rows.append(
+        row("repro_sum_cancellation", cancel.size, got, ngot, math.fsum(cancel), seconds, nseconds)
+    )
 
     seconds, got = minimum(lambda: sm.blue_norm2(normal[:65_536]))
     sample = normal[:65_536]
@@ -139,10 +147,7 @@ def main() -> dict:
     rows.append(row("exp_one", 1, exp_one[0], math.exp(1.0), ref, seconds, nseconds))
     rows[-1]["slice_n"] = int(exp_x.size)
     rows[-1]["slice_seconds"] = slice_seconds
-    gaps = [
-        ulp_distance(float(a), float(b))
-        for a, b in zip(got, ngot, strict=True)
-    ]
+    gaps = [ulp_distance(float(a), float(b)) for a, b in zip(got, ngot, strict=True)]
     rows[-1]["slice_numpy_max_ulps"] = max(gaps)
     rows[-1]["slice_matches_numpy"] = max(gaps) == 0
 
@@ -178,10 +183,13 @@ def main() -> dict:
             "n": 24,
             "rgs_hex": float(ozaki[0, 0]).hex(),
             "numpy_hex": float(ngot[0, 0]).hex(),
-            "reference_hex": float(8.0).hex(),
+            "reference_hex": (8.0).hex(),
             "rgs_ulps": ulp_distance(float(ozaki[0, 0]), 8.0),
             "numpy_ulps": ulp_distance(float(ngot[0, 0]), 8.0),
-            "note": "Ozaki-II is not an exact product. A zero here is a lost cancellation, not a certified sum.",
+            "note": (
+                "Ozaki-II is not an exact product. "
+                "A zero here is a lost cancellation, not a certified sum."
+            ),
         }
     )
 
@@ -190,7 +198,11 @@ def main() -> dict:
         "platform": platform.platform(),
         "python": platform.python_version(),
         "numpy": np.__version__,
-        "topology": {key: topo[key] for key in topo if key in ("source", "logical_cpus", "has_simd128", "has_avx512f", "has_avx2")},
+        "topology": {
+            key: topo[key]
+            for key in topo
+            if key in ("source", "logical_cpus", "has_simd128", "has_avx512f", "has_avx2")
+        },
         "rows": rows,
     }
 

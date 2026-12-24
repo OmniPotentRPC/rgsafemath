@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
+
 import rgsafemath as sm
 
 _SEMVER = re.compile(
@@ -491,10 +492,7 @@ def test_centered_crt_and_goal_cert():
     a = np.array([[1000, -3], [2, 4]], dtype=np.int64)
     b = np.array([[5, 6], [7, -8]], dtype=np.int64)
     ref = [
-        [
-            int(a[i, 0]) * int(b[0, j]) + int(a[i, 1]) * int(b[1, j])
-            for j in range(2)
-        ]
+        [int(a[i, 0]) * int(b[0, j]) + int(a[i, 1]) * int(b[1, j]) for j in range(2)]
         for i in range(2)
     ]
     for mode in ("zero", "fp32", "fp64", "mean", "mean_fp32", "mean_fp64"):

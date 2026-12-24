@@ -3,6 +3,8 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
+import { cachedPipelines, dispatchPair, dispatchSum2Par, openDevice } from "./webgpu_dispatch.mjs";
+
 const absent =
   "WebGPU is absent. CUDA and HIP are not part of this WebAssembly build. " +
   "Their libraries are not loaded, and no host result is substituted.";
@@ -23,14 +25,13 @@ try {
   process.exit(3);
 }
 
-const { create, globals } = webgpu;
-const { GPUBufferUsage, GPUMapMode } = globals;
+const { create } = webgpu;
+const gpu = create(["backend=vulkan"]);
+globalThis.__rgsafemathWebgpu = gpu;
 
 if (process.argv[2] === "--probe") {
-  const probe = create(["backend=vulkan"]);
-  globalThis.__rgsafemathWebgpu = probe;
-  const found = await probe.requestAdapter();
-  if (!found) {
+  const opened = await openDevice(gpu);
+  if (!opened) {
     console.error(absent);
     process.exit(3);
   }
@@ -54,116 +55,35 @@ const inputs = inputPaths.map((inputPath) => {
   return input;
 });
 
-// Read inputs before creating the device. A gap after requestAdapter
-// lets Dawn drop the process before requestDevice resolves.
-const gpu = create(["backend=vulkan"]);
-globalThis.__rgsafemathWebgpu = gpu;
-const adapter = await gpu.requestAdapter();
-if (!adapter) {
+const opened = await openDevice(gpu);
+if (!opened) {
   console.error(absent);
   process.exit(3);
 }
-const device = await adapter.requestDevice();
+const { device } = opened;
+const programEntries = new Set(["dot2", "erfcx", "erfcx_deriv"]);
+const outBytes = programEntries.has(entryPoint) ? 12 : 8;
+
 try {
-  const module = device.createShaderModule({ code });
-  const info = await module.getCompilationInfo();
-  const errors = info.messages.filter((message) => message.type === "error");
-  if (errors.length) {
-    console.error(errors.map((message) => `${message.lineNum}: ${message.message}`).join("\n"));
-    process.exit(2);
-  }
-  const parallel = entryPoint === "sum2_par";
-  const entryNames = parallel ? ["sum2_par_fill", "sum2_par_merge", "sum2_par_tail"] : [entryPoint];
-  const pipelines = entryNames.map((name) =>
-    device.createComputePipeline({
-      layout: "auto",
-      compute: { module, entryPoint: name },
-    }),
-  );
-  const pipeline = pipelines[0];
-  const outBytes =
-    entryPoint === "dot2" || entryPoint === "erfcx" || entryPoint === "erfcx_deriv" ? 12 : 8;
   const parts = [];
+  let pipeline = null;
+  if (entryPoint !== "sum2_par") {
+    const pipes = await cachedPipelines(device, code, [entryPoint]);
+    pipeline = pipes[0];
+  }
   for (const input of inputs) {
-    if (parallel) {
-      const stateBytes = 320;
-      const partialBuf = device.createBuffer({
-        size: stateBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-      });
-      const inBuf = device.createBuffer({
-        size: input.byteLength,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      });
-      device.queue.writeBuffer(partialBuf, 0, new Uint8Array(stateBytes));
-      device.queue.writeBuffer(inBuf, 0, input);
-      const binds = pipelines.map((pipe) =>
-        device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: inBuf } },
-            { binding: 1, resource: { buffer: partialBuf } },
-          ],
-        }),
-      );
-      const readBuf = device.createBuffer({
-        size: 8,
-        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-      });
-      const encoder = device.createCommandEncoder();
-      pipelines.forEach((pipe, index) => {
-        const pass = encoder.beginComputePass();
-        pass.setPipeline(pipe);
-        pass.setBindGroup(0, binds[index]);
-        pass.dispatchWorkgroups(entryNames[index] === "sum2_par_fill" ? 4 : 1);
-        pass.end();
-      });
-      encoder.copyBufferToBuffer(partialBuf, 0, readBuf, 0, 8);
-      device.queue.submit([encoder.finish()]);
-      await device.queue.onSubmittedWorkDone();
-      await readBuf.mapAsync(GPUMapMode.READ);
-      parts.push(Buffer.from(new Uint8Array(readBuf.getMappedRange())));
-      readBuf.unmap();
-      continue;
+    const raw =
+      entryPoint === "sum2_par"
+        ? await dispatchSum2Par(device, code, input)
+        : await dispatchPair(device, pipeline, input, outBytes, 1);
+    if (outBytes === 12 && raw.length >= 12) {
+      const status = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(8, true);
+      if (status !== 0) {
+        console.error("WebGPU program status " + status);
+        process.exit(1);
+      }
     }
-    const inBuf = device.createBuffer({
-      size: input.byteLength,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    const outBuf = device.createBuffer({
-      size: outBytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-    });
-    const readBuf = device.createBuffer({
-      size: outBytes,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-    });
-    device.queue.writeBuffer(inBuf, 0, input);
-    const bind = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: inBuf } },
-        { binding: 1, resource: { buffer: outBuf } },
-      ],
-    });
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bind);
-    pass.dispatchWorkgroups(1);
-    pass.end();
-    encoder.copyBufferToBuffer(outBuf, 0, readBuf, 0, outBytes);
-    device.queue.submit([encoder.finish()]);
-    await device.queue.onSubmittedWorkDone();
-    await readBuf.mapAsync(GPUMapMode.READ);
-    // Copy before unmap. The mapped range is detached by unmap.
-    const raw = Buffer.from(new Uint8Array(readBuf.getMappedRange()));
-    readBuf.unmap();
-    if (outBytes === 12 && raw.readUInt32LE(8) !== 0) {
-      console.error("WebGPU program status " + raw.readUInt32LE(8));
-      process.exit(1);
-    }
-    parts.push(raw);
+    parts.push(Buffer.from(raw));
   }
   const output = Buffer.concat(parts);
   if (!process.stdout.write(output)) {

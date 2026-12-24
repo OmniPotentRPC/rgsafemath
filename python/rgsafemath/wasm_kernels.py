@@ -185,7 +185,9 @@ def torch_dot(left, right, kind: str) -> np.ndarray:
     if np.iscomplexobj(a) or np.iscomplexobj(b):
         return np.asarray(_bilinear_dot(a, b, kernel), dtype=np.complex128)
     return np.asarray(
-        kernel(np.asarray(a, dtype=np.float64).reshape(-1), np.asarray(b, dtype=np.float64).reshape(-1)),
+        kernel(
+            np.asarray(a, dtype=np.float64).reshape(-1), np.asarray(b, dtype=np.float64).reshape(-1)
+        ),
         dtype=np.float64,
     )
 

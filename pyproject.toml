@@ -49,6 +49,7 @@ include = [
     "rgsafemath/webgpu_repro.wgsl",
     "rgsafemath/webgpu_f64.wgsl",
     "rgsafemath/webgpu_run.mjs",
+    "rgsafemath/webgpu_dispatch.mjs",
 ]
 
 [tool.ruff]

@@ -19,12 +19,10 @@ import math
 import os
 import pathlib
 import socket
-import subprocess
 import sys
 import tempfile
 
 import numpy as np
-
 from wasm_runner import EMCC_FLAGS, compile_js, emit_llvm, run_js
 
 MODULI = (
@@ -100,7 +98,7 @@ def crt_one(residues: list[int], moduli: tuple[int, ...] = MODULI) -> int:
     """Garner reconstruction. `residues[i]` is already reduced modulo `moduli[i]`."""
     value = 0
     product = 1
-    for residue, modulus in zip(residues, moduli):
+    for residue, modulus in zip(residues, moduli, strict=True):
         term = ((residue - value) % modulus) * pow(product % modulus, -1, modulus) % modulus
         value += term * product
         product *= modulus
@@ -368,7 +366,8 @@ static void micro_tile(
                 | (static_cast<uint32_t>(ar[3]) << 24);
             const __m256i va = _mm256_set1_epi32(static_cast<int>(ap));
             for (int v = 0; v < kVec; ++v) {
-                const __m256i vb = _mm256_load_si256(reinterpret_cast<const __m256i *>(pk + v * kLanes));
+                const __m256i vb = _mm256_load_si256(
+                    reinterpret_cast<const __m256i *>(pk + v * kLanes));
                 acc[r][v] = _mm256_dpbusd_epi32(acc[r][v], va, vb);
             }
         }
@@ -442,8 +441,10 @@ extern "C" float bench_ozaki(
     const uint8_t *a, const uint8_t *b, uint64_t *c, int m, int n, int k) {
     const size_t residue_bytes = sizeof(uint32_t) * static_cast<size_t>(14 * m * n);
     const size_t packed_elems = static_cast<size_t>(KC / 4) * static_cast<size_t>(NR);
-    uint32_t *residues = static_cast<uint32_t *>(std::aligned_alloc(64, (residue_bytes + 63u) & ~size_t{63}));
-    uint32_t *packed = static_cast<uint32_t *>(std::aligned_alloc(64, (packed_elems * sizeof(uint32_t) + 63u) & ~size_t{63}));
+    uint32_t *residues = static_cast<uint32_t *>(
+        std::aligned_alloc(64, (residue_bytes + 63u) & ~size_t{63}));
+    uint32_t *packed = static_cast<uint32_t *>(
+        std::aligned_alloc(64, (packed_elems * sizeof(uint32_t) + 63u) & ~size_t{63}));
     auto t0 = std::chrono::steady_clock::now();
     for (int rep = 0; rep < /*REPS*/; ++rep) {
         rgsm_ozaki(a, b, c, m, n, k, residues, packed);
@@ -498,7 +499,8 @@ __device__ __forceinline__ unsigned barrett_reduce(unsigned x, unsigned p, unsig
 #endif
 }
 
-__device__ __forceinline__ unsigned mod_small(unsigned long long lo, unsigned long long hi, unsigned m) {
+__device__ __forceinline__ unsigned mod_small(
+    unsigned long long lo, unsigned long long hi, unsigned m) {
     unsigned two64 = 1u;
     for (int i = 0; i < 64; ++i) {
         two64 = (two64 * 2u) % m;
@@ -506,7 +508,8 @@ __device__ __forceinline__ unsigned mod_small(unsigned long long lo, unsigned lo
     return static_cast<unsigned>((lo % m + (hi % m) * two64) % m);
 }
 
-__device__ __forceinline__ void mul_u32(unsigned long long &lo, unsigned long long &hi, unsigned factor) {
+__device__ __forceinline__ void mul_u32(
+    unsigned long long &lo, unsigned long long &hi, unsigned factor) {
     const unsigned long long mask = 0xffffffffull;
     const unsigned long long lo0 = lo & mask;
     const unsigned long long lo1 = lo >> 32;
@@ -625,7 +628,8 @@ extern "C" __global__ void ozaki2_crt(
             unsigned acc = 0;
             unsigned partial = 0;
             for (int kk = 0; kk < k; ++kk) {
-                partial += static_cast<unsigned>(A[i * k + kk]) * static_cast<unsigned>(B[kk * n + j]);
+                partial += static_cast<unsigned>(A[i * k + kk])
+                    * static_cast<unsigned>(B[kk * n + j]);
                 if (((kk + 1) % K_CHUNK) == 0) {
                     const unsigned reduced = barrett_reduce(partial, p, mu, shift);
                     acc = barrett_reduce(acc + reduced, p, mu, shift);
@@ -638,7 +642,8 @@ extern "C" __global__ void ozaki2_crt(
             }
             residues[s] = acc;
         }
-        C[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(j)] = crt14(residues);
+        C[static_cast<size_t>(i) * static_cast<size_t>(n)
+            + static_cast<size_t>(j)] = crt14(residues);
     }
 }
 """
@@ -682,7 +687,9 @@ def _in_temp(fn):
             os.chdir(orig)
 
 
-def _run_ozaki_wasm(source: str, mr: int, nr: int, kc: int, a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, float, pathlib.Path]:
+def _run_ozaki_wasm(
+    source: str, mr: int, nr: int, kc: int, a: np.ndarray, b: np.ndarray
+) -> tuple[np.ndarray, float, pathlib.Path]:
     """Compile one tile with emcc, run it under Node, and return (C, milliseconds, source path)."""
     seq = getattr(_run_ozaki_wasm, "seq", 0) + 1
     _run_ozaki_wasm.seq = seq
@@ -716,7 +723,8 @@ int main(int argc, char **argv) {
     fclose(bf);
     float ms = bench_ozaki(a, b, c, m, n, k);
     FILE *cf = fopen(argv[6], "wb");
-    if (!cf || fwrite(c, sizeof(uint64_t), (size_t)m * (size_t)n, cf) != (size_t)m * (size_t)n) return 4;
+    if (!cf || fwrite(c, sizeof(uint64_t), (size_t)m * (size_t)n, cf)
+        != (size_t)m * (size_t)n) return 4;
     fclose(cf);
     printf("%.9g\n", (double)ms);
     return 0;
@@ -763,7 +771,9 @@ def _summarize(profiles: list[dict]) -> dict:
     untuned = next(
         row
         for row in profiles
-        if row["MR"] == UNTUNED_CPU["MR"] and row["NR"] == UNTUNED_CPU["NR"] and row["KC"] == UNTUNED_CPU["KC"]
+        if row["MR"] == UNTUNED_CPU["MR"]
+        and row["NR"] == UNTUNED_CPU["NR"]
+        and row["KC"] == UNTUNED_CPU["KC"]
     )
     ordered = sorted(profiles, key=lambda row: (row["MR"], row["NR"], row["KC"]))
     return {
@@ -841,7 +851,7 @@ def run_gpu(arch: str) -> dict:
         import kernel_tuner as kt
     except ImportError:
         print("kernel_tuner not installed", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(2) from None
     check_wide_crt()
     m, n, k = GPU_SHAPE
     a, b = make_factors(m, n, k)
@@ -879,7 +889,8 @@ def run_gpu(arch: str) -> dict:
         rejected = True
     else:
         rejected = (
-            len(_valid_profiles(lossy_results, ("BLOCK_M", "BLOCK_N", "K_CHUNK", "CRT_UNROLL"))) == 0
+            len(_valid_profiles(lossy_results, ("BLOCK_M", "BLOCK_N", "K_CHUNK", "CRT_UNROLL")))
+            == 0
         )
     if not rejected:
         raise RuntimeError("lossy GPU Barrett/truncated-modulus kernel was not rejected")
@@ -895,7 +906,16 @@ def run_gpu(arch: str) -> dict:
     profiles = _valid_profiles(results, ("BLOCK_M", "BLOCK_N", "K_CHUNK", "CRT_UNROLL"))
     if not profiles:
         raise RuntimeError("no GPU Ozaki profile passed the CRT gate")
-    best = min(profiles, key=lambda row: (row["time_ms"], row["BLOCK_M"], row["BLOCK_N"], row["K_CHUNK"], row["CRT_UNROLL"]))
+    best = min(
+        profiles,
+        key=lambda row: (
+            row["time_ms"],
+            row["BLOCK_M"],
+            row["BLOCK_N"],
+            row["K_CHUNK"],
+            row["CRT_UNROLL"],
+        ),
+    )
     return {
         "kind": "ozaki2_crt",
         "backend": "gpu",
@@ -909,12 +929,17 @@ def run_gpu(arch: str) -> dict:
         "device": env,
         "profiles_verified": len(profiles),
         "tuned": best,
-        "profiles": sorted(profiles, key=lambda row: (row["BLOCK_M"], row["BLOCK_N"], row["K_CHUNK"], row["CRT_UNROLL"])),
+        "profiles": sorted(
+            profiles,
+            key=lambda row: (row["BLOCK_M"], row["BLOCK_N"], row["K_CHUNK"], row["CRT_UNROLL"]),
+        ),
     }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Tune Ozaki-II s=14 CRT GEMM tiles under an exact CRT gate.")
+    parser = argparse.ArgumentParser(
+        description="Tune Ozaki-II s=14 CRT GEMM tiles under an exact CRT gate."
+    )
     parser.add_argument("--backend", choices=("cpu", "gpu"), required=True)
     parser.add_argument("--out", type=pathlib.Path, default=None)
     parser.add_argument(
@@ -922,11 +947,16 @@ def main() -> int:
         action="store_true",
         help="CPU only: one accurate wasm tile, one lossy tile, and a wasm32 IR check.",
     )
-    parser.add_argument("--arch", default="sm_120", help="nvcc arch for --backend gpu (sm_120 or sm_80).")
+    parser.add_argument(
+        "--arch", default="sm_120", help="nvcc arch for --backend gpu (sm_120 or sm_80)."
+    )
     cli = parser.parse_args()
     if cli.smoke:
         if cli.backend != "cpu":
-            print("--smoke is the host CRT/VNNI check; GPU execution is --backend gpu", file=sys.stderr)
+            print(
+                "--smoke is the host CRT/VNNI check; GPU execution is --backend gpu",
+                file=sys.stderr,
+            )
             return 2
         _in_temp(smoke_cpu)
         return 0

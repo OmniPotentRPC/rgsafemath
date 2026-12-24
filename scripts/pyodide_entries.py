@@ -8,7 +8,6 @@ platform facts. A later comparison ignores those two objects.
 from __future__ import annotations
 
 import json
-import sys
 
 import numpy as np
 
@@ -177,7 +176,9 @@ def calls() -> dict:
         "robust_complex_div": lambda: sm.robust_complex_div(1.0, 2.0, 3.0, 4.0),
         "safe_givens": lambda: sm.safe_givens(3.0, 4.0),
         "mgs2_reorthogonalize": lambda: sm.mgs2_reorthogonalize(a),
-        "sym_gev_exact_residual": lambda: sm.sym_gev_exact_residual(a, eye, eye, np.array([2.0, 2.0])),
+        "sym_gev_exact_residual": lambda: sm.sym_gev_exact_residual(
+            a, eye, eye, np.array([2.0, 2.0])
+        ),
         "sym_gev_exact_rayleigh": lambda: sm.sym_gev_exact_rayleigh(a, eye, vec),
         "sym_gev_b_orthonormalize": lambda: sm.sym_gev_b_orthonormalize(eye, eye),
         "sym_gev_subset_refine": lambda: sm.sym_gev_subset_refine(

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Ruff, shellcheck, and Prettier for the WebAssembly sources.
-# The ruff file list is the WASM Python this work owns. The rest of the tree
-# keeps the formatting it already has.
+# The ruff file list is every Python file this work adds or changes.
+# The rest of the tree keeps the formatting it already has.
 set -euo pipefail
 # shellcheck source=SCRIPTDIR/wasm_common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
@@ -9,13 +9,28 @@ ROOT="$(wasm_root)"
 cd "${ROOT}" || exit 1
 
 python_files=(
+  integrations/autotune/tune_ozaki2_crt.py
+  integrations/autotune/tune_simd_eft.py
+  integrations/autotune/wasm_runner.py
+  python/rgsafemath/jax_ops.py
+  python/rgsafemath/torch_autograd.py
+  python/rgsafemath/torch_contract.py
+  python/rgsafemath/torch_ops.py
+  python/rgsafemath/wasm_kernels.py
+  python/rgsafemath/wasm_torch.py
   python/rgsafemath/webgpu.py
   python/rgsafemath/webgpu_device.py
   python/rgsafemath/webgpu_repro.py
   python/rgsafemath/webgpu_prog.py
+  scripts/enzyme_wasm_sret.py
+  scripts/pyodide_entries.py
   scripts/pyodide_webgpu_probe.py
-  scripts/webgpu_long_dot.py
+  scripts/wasm_benefit.py
   scripts/wasm_checks.py
+  scripts/wasm_verify.py
+  scripts/webgpu_long_dot.py
+  tests/python/test_rgsafemath.py
+  tests/python/test_wasm_gpu.py
   tests/python/test_wasm_kernels.py
 )
 shell_files=(
@@ -37,6 +52,7 @@ shell_files=(
   scripts/bench_gpridge_wasm.sh
 )
 js_files=(
+  python/rgsafemath/webgpu_dispatch.mjs
   python/rgsafemath/webgpu_run.mjs
   scripts/webgpu_chrome.mjs
   scripts/pyodide_webgpu_chrome.mjs

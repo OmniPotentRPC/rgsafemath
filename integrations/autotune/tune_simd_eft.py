@@ -20,11 +20,9 @@ import math
 import os
 import pathlib
 import socket
-import sys
 import tempfile
 
 import numpy as np
-
 from wasm_runner import EMCC_FLAGS, compile_js, run_js
 
 UNROLL_CHOICES = (4, 8, 16, 32)
@@ -116,11 +114,9 @@ def _kernel_source(kind: str, *, lossy: bool, reps: int) -> str:
     if kind == "sum2":
         signature = "const double *x, double *out, int n"
         call = "rgsm_compute(x, n)"
-        extra_args = ""
     else:
         signature = "const double *x, const double *y, double *out, int n"
         call = "rgsm_compute(x, y, n)"
-        extra_args = ", const double *y"
     if lossy:
         # volatile keeps a strict left-to-right IEEE reduction. At -O3 GCC's
         # vectorizer otherwise reassociates a plain `s += x[i]` and can hide
@@ -296,16 +292,15 @@ extern "C" float {name}({signature}) {{
 """
 
 
-def _candidate_ms(kind: str, n: int, x, y, ref, unroll: int, prefetch: int, lossy: bool) -> float | None:
+def _candidate_ms(
+    kind: str, n: int, x, y, ref, unroll: int, prefetch: int, lossy: bool
+) -> float | None:
     """Return the kernel time when the ULP gate passes, otherwise None."""
     reps = _reps_for(n)
     source = _kernel_source(kind, lossy=lossy, reps=reps)
     symbol = "bench_sum2" if kind == "sum2" else "bench_dot2"
     out = np.zeros(1, dtype=np.float64)
-    if kind == "sum2":
-        arrays = [x, out, np.int32(n)]
-    else:
-        arrays = [x, y, out, np.int32(n)]
+    arrays = [x, out, np.int32(n)] if kind == "sum2" else [x, y, out, np.int32(n)]
     _compile_and_call(source, symbol, arrays, unroll=unroll, prefetch=prefetch)
     if ulp_distance(float(out[0]), float(ref[0])) > ULP_TOLERANCE:
         return None
@@ -334,7 +329,9 @@ def _compile_and_call(
     work = pathlib.Path.cwd()
     seq = getattr(_compile_and_call, "seq", 0) + 1
     _compile_and_call.seq = seq
-    header = f"#define UNROLL_LANES {unroll}\n#define PREFETCH_DIST {prefetch}\n#define kernel_tuner 1\n"
+    header = (
+        f"#define UNROLL_LANES {unroll}\n#define PREFETCH_DIST {prefetch}\n#define kernel_tuner 1\n"
+    )
     inputs = [np.ascontiguousarray(arr) for arr in args[:-1]]
     out = inputs[-1]
     if out.shape != (1,) or out.dtype != np.float64:
@@ -348,11 +345,11 @@ def _compile_and_call(
         paths.append(path)
     out_path = work / f"out_{seq}.bin"
     if symbol == "bench_sum2":
-        decl = "extern \"C\" float bench_sum2(const double *x, double *out, int n);"
+        decl = 'extern "C" float bench_sum2(const double *x, double *out, int n);'
         call = "float ms = bench_sum2(x0, &outv, n);"
         reads = 1
     elif symbol == "bench_dot2":
-        decl = "extern \"C\" float bench_dot2(const double *x, const double *y, double *out, int n);"
+        decl = 'extern "C" float bench_dot2(const double *x, const double *y, double *out, int n);'
         call = "float ms = bench_dot2(x0, x1, &outv, n);"
         reads = 2
     else:
@@ -412,10 +409,7 @@ def smoke() -> None:
         source = _kernel_source(kind, lossy=lossy, reps=reps)
         symbol = "bench_sum2" if kind == "sum2" else "bench_dot2"
         out = np.zeros(1, dtype=np.float64)
-        if kind == "sum2":
-            arrays = [x, out, np.int32(n)]
-        else:
-            arrays = [x, y, out, np.int32(n)]
+        arrays = [x, out, np.int32(n)] if kind == "sum2" else [x, y, out, np.int32(n)]
         _compile_and_call(source, symbol, arrays, unroll=unroll, prefetch=prefetch)
         dist = ulp_distance(float(out[0]), float(ref[0]))
         if lossy:
@@ -443,7 +437,8 @@ def _summarize(profiles: list[dict]) -> dict:
     untuned = next(
         row
         for row in profiles
-        if row["UNROLL_LANES"] == UNTUNED["UNROLL_LANES"] and row["PREFETCH_DIST"] == UNTUNED["PREFETCH_DIST"]
+        if row["UNROLL_LANES"] == UNTUNED["UNROLL_LANES"]
+        and row["PREFETCH_DIST"] == UNTUNED["PREFETCH_DIST"]
     )
     speedup = untuned["time_ms"] / best["time_ms"]
     ordered = sorted(profiles, key=lambda row: (row["UNROLL_LANES"], row["PREFETCH_DIST"]))
@@ -525,9 +520,13 @@ def run_sweep() -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Tune Sum2/Dot2 unroll and prefetch under a 1 ULP gate.")
+    parser = argparse.ArgumentParser(
+        description="Tune Sum2/Dot2 unroll and prefetch under a 1 ULP gate."
+    )
     parser.add_argument("--out", type=pathlib.Path, default=None, help="Write the sweep JSON here.")
-    parser.add_argument("--smoke", action="store_true", help="Compile one accurate and one lossy kernel and exit.")
+    parser.add_argument(
+        "--smoke", action="store_true", help="Compile one accurate and one lossy kernel and exit."
+    )
     cli = parser.parse_args()
     if cli.smoke:
         _in_temp(smoke)

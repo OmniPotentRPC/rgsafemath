@@ -48,7 +48,7 @@ em++ "${common[@]}" -fno-vectorize -fno-slp-vectorize -fexceptions \
 "${host}" 16 >"${LOG}/host.json" 2>"${LOG}/host.err"
 node "${wasm}" 16 >"${LOG}/wasm.json" 2>"${LOG}/wasm.err"
 
-grep -q 'calls=1' "${LOG}/host.err"
-grep -q 'calls=1' "${LOG}/wasm.err"
+grep -E -q '(^|[[:space:]])calls=1([[:space:]]|$)' "${LOG}/host.err"
+grep -E -q '(^|[[:space:]])calls=1([[:space:]]|$)' "${LOG}/wasm.err"
 
 python3 scripts/wasm_checks.py gpridge-match "${LOG}/host.json" "${LOG}/wasm.json"

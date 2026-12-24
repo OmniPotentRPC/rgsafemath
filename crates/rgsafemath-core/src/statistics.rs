@@ -934,6 +934,24 @@ impl From<Dd> for Scaled {
     }
 }
 
+/// `ln(tail / p)`, with a small relative error where the two are close.
+#[inline(always)]
+fn ln_ratio(tail: Scaled, p: f64) -> f64 {
+    if tail.m < -2000 {
+        return f64::NEG_INFINITY;
+    }
+    // p / 2^m in two exact steps, because 2^-m can overflow.
+    let step = tail.m / 2;
+    let goal = p * pow2_normal(-step) * pow2_normal(step - tail.m);
+    let excess = ((tail.v.0 - goal) + tail.v.1) / goal;
+    if abs_f64(excess) <= 0.5 {
+        let (l, l_lo) = ln1p_dd(excess, 0.0);
+        l + l_lo
+    } else {
+        ln_inline(tail.v.0 / goal)
+    }
+}
+
 /// `exp(x)` for `x <= 1`. A value below `exp(-2000)` is 0.
 #[inline(always)]
 fn exp_scaled((x, x_lo): Dd) -> Scaled {
@@ -992,19 +1010,22 @@ fn ln_part(p: Dd, q: Dd) -> Dd {
     ln1p_fine(dd_neg(q), p)
 }
 
-/// `ln(a B(a, b))`, which tends to 0 with `a`.
+/// `ln(c B(a, b))` for one or both of `c = a` and `c = b`. It tends to 0 with `c`.
 #[inline(always)]
-fn ln_beta_times_first(a: f64, b: f64) -> Dd {
-    let (c, d) = if a <= b { (a, b) } else { (b, a) };
-    if c >= 8.0 {
-        return dd_add(ln_beta_large(c, d), ln_fine((a, 0.0)));
+fn ln_beta_times<const N: usize>(a: f64, b: f64, factors: [f64; N]) -> [Dd; N] {
+    let (small, large) = if a <= b { (a, b) } else { (b, a) };
+    if small >= 8.0 {
+        let l = ln_beta_large(small, large);
+        return factors.map(|c| dd_add(l, ln_fine((c, 0.0))));
     }
-    let l = ln_beta_times_small(c, d);
-    if a <= b {
-        l
-    } else {
-        dd_add(l, dd_sub(ln_fine((a, 0.0)), ln_fine((b, 0.0))))
-    }
+    let l = ln_beta_times_small(small, large);
+    factors.map(|c| {
+        if c == small {
+            l
+        } else {
+            dd_add(l, dd_sub(ln_fine((c, 0.0)), ln_fine((small, 0.0))))
+        }
+    })
 }
 
 /// `a y - b x` for binary64 numbers `a`, `b` and `x`. It is `a + b` times the distance of `x`
@@ -1240,22 +1261,28 @@ fn beta_tail_integral(n: Dd, x: Dd, y: Dd, lambda: Dd) -> Dd {
     })
 }
 
-/// `I_x(a, b)` and its complement for `x <= y = 1 - x` and `lambda = a y - b x`.
+/// `x^a y^b / B(a, b)` for `lambda = a y - b x`.
 #[inline(always)]
-fn beta_tails(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> (Scaled, Scaled) {
-    if b * x.0 <= 3.0 {
-        return beta_tails_by_series(a, b, x, ln_fine(x), ln_beta_times_first(a, b));
+fn beta_density(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> Scaled {
+    if a >= 8.0 && b >= 8.0 {
+        return beta_density_large(a, b, x, y, lambda);
     }
-    let density = if a >= 8.0 && b >= 8.0 {
-        beta_density_large(a, b, x, y, lambda)
-    } else {
-        let (ln_x, ln_y) = (ln_part(x, y), ln_part(y, x));
-        if a <= b {
-            beta_density_small(a, b, ln_x, ln_y, ln_beta_times_small(a, b))
-        } else {
-            beta_density_small(b, a, ln_y, ln_x, ln_beta_times_small(b, a))
-        }
-    };
+    let (a, b, x, y) = if a <= b { (a, b, x, y) } else { (b, a, y, x) };
+    let ln_ab = ln_beta_times_small(a, b);
+    beta_density_small(a, b, ln_part(x, y), ln_part(y, x), ln_ab)
+}
+
+/// `I_x(a, b)` and its complement for `x <= y = 1 - x`, `b x > 3` and `lambda = a y - b x`, given
+/// `x^a y^b / B(a, b)`.
+#[inline(always)]
+fn beta_tails_by_density(
+    a: f64,
+    b: f64,
+    x: Dd,
+    y: Dd,
+    lambda: Dd,
+    density: Scaled,
+) -> (Scaled, Scaled) {
     let below_mean = lambda.0 >= 0.0;
     let tail = if density.v.0 == 0.0 {
         density
@@ -1271,6 +1298,26 @@ fn beta_tails(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> (Scaled, Scaled) {
     } else {
         (other, tail)
     }
+}
+
+/// `I_x(a, b)` and its complement for `x <= y = 1 - x` and `lambda = a y - b x`.
+#[inline(always)]
+fn beta_tails(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> (Scaled, Scaled) {
+    if b * x.0 <= 3.0 {
+        let [ln_ab] = ln_beta_times(a, b, [a]);
+        return beta_tails_by_series(a, b, x, ln_fine(x), ln_ab);
+    }
+    let density = beta_density(a, b, x, y, lambda);
+    beta_tails_by_density(a, b, x, y, lambda, density)
+}
+
+/// Whether both parameters are in the domain, and `x` and `y` the parts of 1.
+#[inline(always)]
+fn beta_arguments(a: f64, b: f64, x: f64, y: f64) -> bool {
+    const TWO_M50: f64 = f64::from_bits(0x3cd0_0000_0000_0000);
+    let parameters = a > 0.0 && b > 0.0 && a <= LARGEST_PARAMETER && b <= LARGEST_PARAMETER;
+    let parts = x >= 0.0 && y >= 0.0 && abs_f64((x + y) - 1.0) <= TWO_M50;
+    parameters && parts
 }
 
 /// The exponents of the factors `2^m` that `a` and `b` take before the incomplete beta function.
@@ -1294,10 +1341,7 @@ fn tiny_parameter_shifts(a: f64, b: f64) -> (i32, i32) {
 /// Body of [`beta_inc_certified`].
 #[inline(always)]
 fn beta_inc_inline(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
-    const TWO_M50: f64 = f64::from_bits(0x3cd0_0000_0000_0000);
-    let parameters = a > 0.0 && b > 0.0 && a <= LARGEST_PARAMETER && b <= LARGEST_PARAMETER;
-    let parts = x >= 0.0 && y >= 0.0 && abs_f64((x + y) - 1.0) <= TWO_M50;
-    if !(parameters && parts) {
+    if !beta_arguments(a, b, x, y) {
         return (f64::NAN, f64::NAN);
     }
     if x == 0.0 {
@@ -1669,17 +1713,7 @@ impl StudentT {
         for _ in 0..60 {
             let at = self.at(t);
             let p = if central { at.center } else { at.tail }.times_pow2(-1);
-            // q / 2^m in two exact steps, because 2^-m can overflow.
-            let step = p.m / 2;
-            let goal = if central { 0.5 - q } else { q };
-            let goal = goal * pow2_normal(-step) * pow2_normal(step - p.m);
-            let excess = ((p.v.0 - goal) + p.v.1) / goal;
-            let ln_ratio = if abs_f64(excess) <= 0.5 {
-                let (l, l_lo) = ln1p_dd(excess, 0.0);
-                l + l_lo
-            } else {
-                ln_inline(p.v.0 / goal)
-            };
+            let value = ln_ratio(p, if central { 0.5 - q } else { q });
             // The first three derivatives of ln p for ln t, the last two divided by the first
             let ratio = at.density.v.0 / p.v.0 * pow2_normal(at.density.m - p.m);
             let first = if central { ratio } else { -ratio };
@@ -1687,7 +1721,7 @@ impl StudentT {
             let alpha = (self.nu + 1.0) / (1.0 + x);
             let second = 1.0 - alpha - first;
             let third = second * second - 2.0 * alpha * (x / (1.0 + x)) - first * second;
-            let newton = -ln_ratio / first;
+            let newton = -value / first;
             if abs_f64(newton) > 0.125 {
                 t *= exp_inline(newton.clamp(-1.0, 1.0));
                 continue;

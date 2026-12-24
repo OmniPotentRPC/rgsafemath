@@ -34,7 +34,12 @@ emcc -dumpversion | tee "${LOG_DIR}/wasm_abi_emcc.log"
 
 # Leave undefined symbols as link errors. A blanket
 # ERROR_ON_UNDEFINED_SYMBOLS=0 would hide a missing kernel.
-SIMD_FLAGS="-C target-feature=+simd128"
+# SIDE_MODULE belongs on this cdylib link only. Cargo test still needs main.
+SIMD_FLAGS="-C target-feature=+simd128 -C link-arg=-sSIDE_MODULE=2"
+
+install_wasm_nightly() {
+  rustup toolchain install nightly --target wasm32-unknown-emscripten --component rust-src
+}
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="${SIMD_FLAGS}" \
   cargo build --locked --release -p rgsafemath-capi \
   --target wasm32-unknown-emscripten --no-default-features \
@@ -50,6 +55,23 @@ emcc "${COMMON[@]}" -std=c11 -Iinclude \
   tests/c_abi_test.c "${LIB}" \
   -o "${LOG_DIR}/c_abi_wasm.js"
 node "${LOG_DIR}/c_abi_wasm.js" | tee "${LOG_DIR}/c_abi_wasm.txt"
+
+emcc "${COMMON[@]}" -std=c11 -Iinclude \
+  tests/c/test_abi.c "${LIB}" \
+  -o "${LOG_DIR}/test_abi.js"
+node "${LOG_DIR}/test_abi.js" | tee "${LOG_DIR}/test_abi.txt"
+grep -q 'sum2_overflow fff8000000000000' "${LOG_DIR}/test_abi.txt"
+grep -q 'C11 ABI tests PASSED' "${LOG_DIR}/test_abi.txt"
+
+cat > "${LOG_DIR}/missing_symbol.c" <<'EOF'
+extern double rgsafemath_symbol_that_does_not_exist(void);
+int main(void) { return rgsafemath_symbol_that_does_not_exist() == 0.0; }
+EOF
+if emcc "${COMMON[@]}" -std=c11 "${LOG_DIR}/missing_symbol.c" "${LIB}" \
+    -o "${LOG_DIR}/missing_symbol.js" >"${LOG_DIR}/missing_symbol.txt" 2>&1; then
+  echo "a missing symbol linked into the main module" >&2
+  exit 1
+fi
 
 em++ "${COMMON[@]}" -std=c++20 -fexceptions -sDISABLE_EXCEPTION_CATCHING=0 -Iinclude \
   tests/cpp_api_test.cpp "${LIB}" \
@@ -78,12 +100,9 @@ if link_rank4 "${LIB}" >"${LOG_DIR}/collectives_rank4_link.txt" 2>&1; then
 fi
 if [[ "${rank4_ok}" -ne 1 ]]; then
   echo "rebuilding the static library with atomics via -Z build-std" | tee "${LOG_DIR}/collectives_rank4_atomic.txt"
-  if ! rustc +nightly --version >/dev/null 2>&1; then
-    rustup toolchain install nightly --target wasm32-unknown-emscripten --component rust-src \
-      >>"${LOG_DIR}/collectives_rank4_atomic.txt" 2>&1 || true
-  fi
+  install_wasm_nightly >>"${LOG_DIR}/collectives_rank4_atomic.txt" 2>&1
   ATOMIC_DIR="${ROOT}/target/wasm-atomic-nightly"
-  CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C panic=abort -C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals" \
+  CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C panic=abort -C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals -C link-arg=-sSIDE_MODULE=2" \
     cargo +nightly build -Z build-std=std,panic_abort --locked --release -p rgsafemath-capi \
     --target wasm32-unknown-emscripten --no-default-features \
     --target-dir "${ATOMIC_DIR}" \
@@ -117,16 +136,17 @@ rgs_run_fortran_wasm "${LOG_DIR}" "${LIB}" | tee "${LOG_DIR}/fortran_wasm.txt"
 
 {
   echo "par runtime probe"
+  install_wasm_nightly >"${LOG_DIR}/par_runtime.log" 2>&1
+  export CARGO_TARGET_DIR="${ROOT}/target/wasm-par"
+  export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc
+  export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals -C link-arg=-pthread -C link-arg=-sPTHREAD_POOL_SIZE=4 -C link-arg=-sPTHREAD_POOL_SIZE_STRICT=4 -C link-arg=-sALLOW_MEMORY_GROWTH=1 -C link-arg=-sEXIT_RUNTIME=1 -C link-arg=-Wno-pthreads-mem-growth -C link-arg=-sNODERAWFS=1"
+  export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER=node
+  # The standard library rebuild is not the probe. The 180s bound covers the run.
+  cargo +nightly test -Z build-std=std,panic_unwind --locked \
+    -p rgsafemath-core --target wasm32-unknown-emscripten --features par --lib \
+    --no-run >"${LOG_DIR}/par_runtime.log" 2>&1
   set +e
-  if ! rustc +nightly --version >/dev/null 2>&1; then
-    rustup toolchain install nightly --target wasm32-unknown-emscripten --component rust-src \
-      >"${LOG_DIR}/par_runtime.log" 2>&1
-  fi
-  CARGO_TARGET_DIR="${ROOT}/target/wasm-par" \
-  CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
-  CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals -C link-arg=-pthread -C link-arg=-sPTHREAD_POOL_SIZE=4 -C link-arg=-sALLOW_MEMORY_GROWTH=1 -C link-arg=-sEXIT_RUNTIME=1 -C link-arg=-Wno-pthreads-mem-growth -C link-arg=-sNODERAWFS=1" \
-  CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER=node \
-    cargo +nightly test -Z build-std=std,panic_unwind --locked \
+  timeout 180 cargo +nightly test -Z build-std=std,panic_unwind --locked \
     -p rgsafemath-core --target wasm32-unknown-emscripten --features par --lib \
     -- --test-threads=1 >"${LOG_DIR}/par_runtime.log" 2>&1
   rc=$?

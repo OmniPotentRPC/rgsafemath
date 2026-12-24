@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 _SHADER = Path(__file__).resolve().parent / "webgpu_repro.wgsl"
 
@@ -42,7 +43,7 @@ class GpuArray:
 
     device = "webgpu"
 
-    def __init__(self, backend, buffer, count: int, shape: tuple[int, ...]):
+    def __init__(self, backend: object, buffer: object, count: int, shape: tuple[int, ...]) -> None:
         self._backend = backend
         self._buffer = buffer
         self._count = count
@@ -88,7 +89,7 @@ class _WgpuBackend:
             ) from exc
         try:
             adapter = wgpu.gpu.request_adapter_sync(power_preference="low-power")
-        except Exception as exc:
+        except (RuntimeError, TypeError, ValueError, KeyError, wgpu.GPUError) as exc:
             raise WebGPUUnavailable(
                 "WebGPU adapter request failed. A host kernel is not substituted. "
                 f"{type(exc).__name__}: {exc}. " + _navigator_note()
@@ -100,7 +101,7 @@ class _WgpuBackend:
             )
         try:
             device = adapter.request_device_sync()
-        except Exception as exc:
+        except (RuntimeError, TypeError, ValueError, KeyError, wgpu.GPUError) as exc:
             raise WebGPUUnavailable(
                 "WebGPU device request failed. A host kernel is not substituted. "
                 f"{type(exc).__name__}: {exc}."
@@ -348,7 +349,7 @@ def device_info() -> dict[str, str]:
     return require_device()
 
 
-def to_device(values) -> GpuArray:
+def to_device(values: ArrayLike) -> GpuArray:
     array = np.ascontiguousarray(values, dtype=np.float64)
     if sys.platform == "emscripten":
         try:
@@ -362,14 +363,15 @@ def to_device(values) -> GpuArray:
     return GpuArray(backend, buffer, int(array.size), tuple(int(dim) for dim in array.shape))
 
 
-def _as_pair(values):
+def _as_pair(values: ArrayLike | GpuArray):
     if isinstance(values, GpuArray):
         return values._count, None, values._buffer, values._backend
     array = np.ascontiguousarray(np.asarray(values, dtype=np.float64), dtype=np.float64)
-    return int(array.size), array.reshape(-1), None, _backend()
+    backend = _browser_backend() if sys.platform == "emscripten" else _backend()
+    return int(array.size), array.reshape(-1), None, backend
 
 
-def repro_sum(values) -> np.float64:
+def repro_sum(values: ArrayLike | GpuArray) -> np.float64:
     """Reproducible sum. The number is the shader's stored result."""
     if sys.platform == "emscripten" and not isinstance(values, GpuArray):
         host = _host_vector(values)
@@ -382,7 +384,7 @@ def repro_sum(values) -> np.float64:
     return value
 
 
-def repro_dot(left, right) -> np.float64:
+def repro_dot(left: ArrayLike | GpuArray, right: ArrayLike | GpuArray) -> np.float64:
     """In-range exact dot. Products outside the 67-limb window raise."""
     if (
         sys.platform == "emscripten"
@@ -424,19 +426,19 @@ def _refuse_binary64(name: str) -> None:
     )
 
 
-def sum2(*_args, **_kwargs):
+def sum2(*_args: object, **_kwargs: object) -> None:
     _refuse_binary64("sum2")
 
 
-def dot2(*_args, **_kwargs):
+def dot2(*_args: object, **_kwargs: object) -> None:
     _refuse_binary64("dot2")
 
 
-def erfcx(*_args, **_kwargs):
+def erfcx(*_args: object, **_kwargs: object) -> None:
     _refuse_binary64("erfcx")
 
 
-def erfcx_deriv(*_args, **_kwargs):
+def erfcx_deriv(*_args: object, **_kwargs: object) -> None:
     _refuse_binary64("erfcx_deriv")
 
 

@@ -89,7 +89,12 @@ fn sqrt_f64_software(x: f64) -> f64 {
         return f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000);
     }
     if x < 0.0 {
-        return -f64::NAN;
+        // The NaN of an invalid operation is the one of the processor: x86 sets its sign bit.
+        return if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+            -f64::NAN
+        } else {
+            f64::NAN
+        };
     }
     if x == 0.0 || x.is_infinite() {
         return x;

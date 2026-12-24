@@ -5,6 +5,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 Every function of v0.11.0 returns the same bits as before.
+The one exception is the sign of a NaN, named under Fixed.
 
 ### Added
 - **Cholesky factor of a symmetric positive definite matrix (`spd`):**
@@ -37,6 +38,10 @@ Every function of v0.11.0 returns the same bits as before.
 ### Changed
 - **Compensated matrix-vector product (`eft`):**
   - With AVX-512, `gemv_dot2_colmajor` takes the last rows of a column in one masked step instead of up to seven scalar ones.
+
+### Fixed
+- **Square root of builds without `std` (`siam`):**
+  - For a negative number it returns the NaN of the processor, as the instruction does. Its sign bit was set on every processor, which is right on x86 only.
 
 ## [0.11.0] - 2026-12-23
 

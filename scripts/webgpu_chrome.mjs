@@ -1,6 +1,6 @@
 // Submit the packaged WGSL from headless Chrome.
 // Stdout is the page text. A host kernel is never computed here.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -13,6 +13,36 @@ const shaderF4 = readFileSync(join(root, "webgpu_kernels.wgsl"), "utf8");
 const shaderF5 = readFileSync(join(root, "webgpu_repro.wgsl"), "utf8");
 const shaderF64 = readFileSync(join(root, "webgpu_f64.wgsl"), "utf8");
 const f64Cases = JSON.parse(readFileSync(join(here, "webgpu_f64_cases.json"), "utf8"));
+const generated = spawnSync(
+  process.env.RGSAFEMATH_PYTHON || "python3",
+  [
+    "-c",
+    [
+      "import importlib.util, json",
+      "from pathlib import Path",
+      "path = Path('python/rgsafemath/webgpu_prog.py')",
+      "spec = importlib.util.spec_from_file_location('webgpu_prog', path)",
+      "mod = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(mod)",
+      "cases = []",
+      "for n, hexbits in ((5316, '40b4c40000000000'), (5318, '40b4c60000000000')):",
+      "    ones = [1.0] * n",
+      "    cases.append(['prog_main', mod.program_dot2(ones, ones), hexbits, f'dot2 n={n}'])",
+      "print(json.dumps(cases))",
+    ].join("\n"),
+  ],
+  {
+    cwd: join(here, ".."),
+    env: { ...process.env, PYTHONPATH: join(here, "..", "python") },
+    encoding: "utf8",
+  },
+);
+if (generated.status !== 0) {
+  process.stderr.write(generated.stderr || "");
+  process.stderr.write("could not build the long dot2 programs\n");
+  process.exit(1);
+}
+for (const item of JSON.parse(generated.stdout)) f64Cases.push(item);
 
 const page = `<!DOCTYPE html>
 <meta charset="utf-8">
@@ -48,14 +78,20 @@ async function shaderError(module) {
   return errors.map((message) => message.lineNum + ": " + message.message).join(" | ");
 }
 
-async function runF4(device, code, entry, values) {
+async function runF4(device, code, entry, values, timeoutMs = 25000) {
   const module = device.createShaderModule({ code });
-  const failed = await shaderError(module);
+  const failed = await Promise.race([
+    shaderError(module),
+    new Promise((_, reject) => setTimeout(() => reject(new Error(entry + " module timeout")), timeoutMs)),
+  ]);
   if (failed) throw new Error(entry + " compile " + failed);
-  const pipeline = await device.createComputePipelineAsync({
-    layout: "auto",
-    compute: { module, entryPoint: entry },
-  });
+  const pipeline = await Promise.race([
+    device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module, entryPoint: entry },
+    }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error(entry + " pipeline timeout")), timeoutMs)),
+  ]);
   const payload = f64bits(values);
   const input = device.createBuffer({
     size: payload.byteLength,
@@ -85,8 +121,14 @@ async function runF4(device, code, entry, values) {
   pass.end();
   encoder.copyBufferToBuffer(output, 0, readback, 0, 8);
   device.queue.submit([encoder.finish()]);
-  await device.queue.onSubmittedWorkDone();
-  await readback.mapAsync(GPUMapMode.READ);
+  await Promise.race([
+    device.queue.onSubmittedWorkDone(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error(entry + " submit timeout")), timeoutMs)),
+  ]);
+  await Promise.race([
+    readback.mapAsync(GPUMapMode.READ),
+    new Promise((_, reject) => setTimeout(() => reject(new Error(entry + " map timeout")), timeoutMs)),
+  ]);
   const raw = new Uint8Array(readback.getMappedRange()).slice();
   readback.unmap();
   // The GPU process still owns these until the map finishes. Dropping the
@@ -95,6 +137,122 @@ async function runF4(device, code, entry, values) {
   void input;
   void output;
   void bind;
+  return { value: readF64(raw), hex: hexF64(raw) };
+}
+
+function sum2Cover(n) {
+  if (n < 8) return 0;
+  if (n < 16) return 8;
+  const blocks = Math.floor(n / 16) * 16;
+  return n - blocks >= 8 ? blocks + 8 : blocks;
+}
+
+function sum2FoldWords(n) {
+  const pairs = [];
+  if (n >= 16) {
+    for (let lane = 0; lane < 8; lane += 1) pairs.push(lane, 8 + lane);
+  }
+  if (n >= 8) {
+    for (let k = 0; k < 4; k += 1) pairs.push(k, k + 4);
+    pairs.push(0, 2, 1, 3, 0, 1);
+  }
+  return new Uint32Array([pairs.length / 2, ...pairs]);
+}
+
+const sum2Pipes = new Map();
+async function sum2Pipe(device, code, entry) {
+  if (sum2Pipes.has(entry)) return sum2Pipes.get(entry);
+  const module = device.createShaderModule({ code });
+  const failed = await shaderError(module);
+  if (failed) throw new Error(entry + " compile " + failed);
+  const pipeline = await device.createComputePipelineAsync({
+    layout: "auto",
+    compute: { module, entryPoint: entry },
+  });
+  sum2Pipes.set(entry, pipeline);
+  return pipeline;
+}
+
+async function sum2Dispatch(device, pipeline, entries) {
+  const bind = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries,
+  });
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bind);
+  pass.dispatchWorkgroups(1);
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+  void bind;
+  void pipeline;
+}
+
+async function runSum2Par(device, code, values) {
+  const n = values.length;
+  const partial = device.createBuffer({
+    size: 320,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  const header = new Uint32Array(80);
+  header[64] = sum2Cover(n);
+  device.queue.writeBuffer(partial, 0, header);
+  const payload = f64bits(values);
+  const input = device.createBuffer({
+    size: Math.max(payload.byteLength, 16),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(input, 0, payload);
+  if (n >= 8) {
+    const acc = await sum2Pipe(device, code, "sum2_par");
+    await sum2Dispatch(device, acc, [
+      { binding: 0, resource: { buffer: input } },
+      { binding: 1, resource: { buffer: partial } },
+    ]);
+    const foldWords = sum2FoldWords(n);
+    const foldBuf = device.createBuffer({
+      size: Math.max(foldWords.byteLength, 16),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(foldBuf, 0, foldWords);
+    const fold = await sum2Pipe(device, code, "sum2_fold");
+    await sum2Dispatch(device, fold, [
+      { binding: 1, resource: { buffer: partial } },
+      { binding: 2, resource: { buffer: foldBuf } },
+    ]);
+    void foldBuf;
+  }
+  const fin = await sum2Pipe(device, code, "sum2_finish");
+  const bind = device.createBindGroup({
+    layout: fin.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: input } },
+      { binding: 1, resource: { buffer: partial } },
+    ],
+  });
+  const readback = device.createBuffer({
+    size: 8,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+  });
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(fin);
+  pass.setBindGroup(0, bind);
+  pass.dispatchWorkgroups(1);
+  pass.end();
+  encoder.copyBufferToBuffer(partial, 0, readback, 0, 8);
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+  await readback.mapAsync(GPUMapMode.READ);
+  const raw = new Uint8Array(readback.getMappedRange()).slice();
+  readback.unmap();
+  void input;
+  void partial;
+  void bind;
+  void fin;
+  void readback;
   return { value: readF64(raw), hex: hexF64(raw) };
 }
 
@@ -195,11 +353,11 @@ async function runWords(device, code, entry, words) {
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
   const output = device.createBuffer({
-    size: 8,
+    size: 12,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
   });
   const readback = device.createBuffer({
-    size: 8,
+    size: 12,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
   device.queue.writeBuffer(input, 0, payload);
@@ -216,7 +374,7 @@ async function runWords(device, code, entry, words) {
   pass.setBindGroup(0, bind);
   pass.dispatchWorkgroups(1);
   pass.end();
-  encoder.copyBufferToBuffer(output, 0, readback, 0, 8);
+  encoder.copyBufferToBuffer(output, 0, readback, 0, 12);
   device.queue.submit([encoder.finish()]);
   await device.queue.onSubmittedWorkDone();
   await readback.mapAsync(GPUMapMode.READ);
@@ -227,7 +385,9 @@ async function runWords(device, code, entry, words) {
   readback.destroy();
   void pipeline;
   void bind;
-  return hexF64(raw);
+  const status = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(8, true);
+  if (status !== 0) throw new Error("status " + status);
+  return hexF64(raw.subarray(0, 8));
 }
 
 const lines = [];
@@ -264,11 +424,21 @@ async function attempt(label, fn) {
     say("isFallbackAdapter " + String(info.isFallbackAdapter));
     const device = await adapter.requestDevice();
     say("device ok");
+    device.lost.then((info) => {
+      say("device lost " + (info && info.message ? info.message : info));
+    });
     const tile = [];
     for (let i = 0; i < 8; i += 1) tile.push(1e16, 1, -1e16);
     const only = (location.hash || "").replace("#", "");
     if (only === "sum2") {
       await attempt("f4_sum2", async () => (await runF4(device, shaderF4, "sum2_main", tile)).value);
+      await attempt("f4_sum2_par", async () => (await runSum2Par(device, shaderF4, tile)).value);
+      const varied = [];
+      for (let i = 0; i < 24; i += 1) varied.push((i + 1) * 0.1);
+      await attempt("f4_sum2_par_hex", async () => (await runSum2Par(device, shaderF4, varied)).hex);
+      const short = [];
+      for (let i = 0; i < 9; i += 1) short.push(1e16 + i);
+      await attempt("f4_sum2_par_short", async () => (await runSum2Par(device, shaderF4, short)).hex);
       await attempt("f4_sum2_overflow", async () =>
         (await runF4(device, shaderF4, "sum2_main", [1e308, 1e308])).hex);
       say("done");
@@ -490,7 +660,7 @@ if (!sum2Only) {
 }
 let sum2 = "not run";
 try {
-  sum2 = await runOnce(shaderFlags, htmlPath + "#sum2", 80, shaderUntil);
+  sum2 = await runOnce(shaderFlags, htmlPath + "#sum2", 600, shaderUntil);
 } catch (err) {
   sum2 = "error " + (err && err.message ? err.message : err);
 }
@@ -498,16 +668,16 @@ process.stdout.write("sum2-only " + shaderFlags.join(" ") + "\n" + sum2 + "\n");
 let f64 = "not run";
 if (!sum2Only) {
   try {
-    f64 = await runOnce(shaderFlags, htmlPath + "#f64", 720, shaderUntil);
+    f64 = await runOnce(shaderFlags, htmlPath + "#f64", 1600, shaderUntil);
   } catch (err) {
     f64 = "error " + (err && err.message ? err.message : err);
   }
   process.stdout.write("f64-only " + shaderFlags.join(" ") + "\n" + f64 + "\n");
 }
 rmSync(dir, { recursive: true, force: true });
-const sum2Ok = /(?:^|\n)f4_sum2 [-+0-9.eE]+(?:\n|$)/.test(sum2);
+const sum2Ok = /(?:^|\n)f4_sum2 [-+0-9.eE]+(?:\n|$)/.test(sum2) && /(?:^|\n)f4_sum2_par [-+0-9.eE]+(?:\n|$)/.test(sum2) && /f4_sum2_par_hex 403e000000000001/.test(sum2) && /f4_sum2_par_short 4373fbe85edc9002/.test(sum2);
 const overflowOk = /f4_sum2_overflow fff8000000000000/.test(sum2);
-const f64Ok = sum2Only || (/f64 failed 0(?:\n|$)/.test(f64) && /f64 dot2 cancel3 3ff0000000000000/.test(f64) && /f64 erfcx 3ff0000000000000 3fdb5d8780f956b2/.test(f64) && /f64 erfcx_deriv 3ff0000000000000 bfd17c4e3f17c050/.test(f64) && !f64.includes("MISMATCH"));
+const f64Ok = sum2Only || (/f64 failed 0(?:\n|$)/.test(f64) && /f64 dot2 cancel3 3ff0000000000000/.test(f64) && /f64 dot2 n=5316 40b4c40000000000/.test(f64) && /f64 dot2 n=5318 40b4c60000000000/.test(f64) && /f64 erfcx 3ff0000000000000 3fdb5d8780f956b2/.test(f64) && /f64 erfcx_deriv 3ff0000000000000 bfd17c4e3f17c050/.test(f64) && !f64.includes("MISMATCH"));
 if (!sum2Ok || !overflowOk || !f64Ok) {
   process.exitCode = 1;
 } else if (!sum2Only && !last.includes("f4_repro_sum") && !last.includes("f5_repro_sum")) {

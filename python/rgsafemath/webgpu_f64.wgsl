@@ -801,7 +801,7 @@ fn prog_main() {
     var pc = 0u;
     var steps = 0u;
     loop {
-        if (steps >= 200000u || pc >= nins) { break; }
+        if (steps >= 1000000u || pc >= nins) { break; }
         steps = steps + 1u;
         let w0 = mem[2u + pc * 2u];
         let w1 = mem[2u + pc * 2u + 1u];
@@ -815,6 +815,7 @@ fn prog_main() {
         if (op == 0u) {
             outp[0] = regs.v[rd].x;
             outp[1] = regs.v[rd].y;
+            outp[2] = 0u;
             return;
         } else if (op == 1u) {
             let base = data_off + imm * 2u;
@@ -865,5 +866,6 @@ fn prog_main() {
         pc = next;
     }
     outp[0] = 0u;
-    outp[1] = 0xfff80000u;
+    outp[1] = 0u;
+    outp[2] = 1u;
 }

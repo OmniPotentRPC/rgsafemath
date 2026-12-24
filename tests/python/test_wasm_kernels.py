@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -72,3 +75,28 @@ def test_webgpu_does_not_return_a_host_sum():
     deriv = erfcx_deriv(xs, np.array([sm.erfcx_certified(1.0)]))
     want = sm.erfcx_deriv_slice(xs, np.array([sm.erfcx_certified(1.0)]))
     assert float(deriv[0]).hex() == float(want[0]).hex()
+    long = np.ones(24)
+    assert float(sum2(long)).hex() == float(sm.sum2(long)).hex()
+
+
+def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
+    root = Path(__file__).resolve().parents[2]
+    shader = (root / "python" / "rgsafemath" / "webgpu_f64.wgsl").read_text()
+    assert "1000000u" in shader
+    assert "200000u" not in shader
+    tail = shader.split("pc = next;", 1)[1]
+    assert "0xfff80000u" not in tail
+    assert "outp[2] = 1u" in tail
+    assert "outp[2] = 0u" in shader
+    kernels = (root / "python" / "rgsafemath" / "webgpu_kernels.wgsl").read_text()
+    assert "fn sum2_par(" in kernels
+    assert "workgroup_size(2)" in kernels
+    page = (root / "python" / "rgsafemath" / "webgpu.py").read_text()
+    assert "one array at a time" not in page
+    from rgsafemath.webgpu_prog import execute, program_dot2
+
+    assert inspect.signature(execute).parameters["limit"].default == 1_000_000
+    short = program_dot2([1.0] * 5316, [1.0] * 5316)
+    longer = program_dot2([1.0] * 5318, [1.0] * 5318)
+    assert short[0] > 0
+    assert longer[0] > short[0]

@@ -34,6 +34,7 @@ _RUNNER = _HERE / "webgpu_run.mjs"
 _ENTRIES = {
     "repro_sum": ("main", _SHADER),
     "sum2": ("sum2_main", _SHADER),
+    "sum2_par": ("sum2_par", _SHADER),
     "dot2": ("prog_main", _SHADER_F64),
     "erfcx": ("prog_main", _SHADER_F64),
     "erfcx_deriv": ("prog_main", _SHADER_F64),
@@ -106,13 +107,28 @@ def _as_f64_1d(values) -> np.ndarray:
     return np.ascontiguousarray(values, dtype=np.float64).reshape(-1)
 
 
-def _decode_many(raw: bytes, count: int) -> list[np.float64]:
-    if len(raw) != 8 * count:
+def _record_bytes(entry: str) -> int:
+    """``prog_main`` appends a status word. Other kernels stay 8 bytes."""
+    return 12 if entry == "prog_main" else 8
+
+
+def _decode_records(raw: bytes, count: int, entry: str) -> list[np.float64]:
+    stride = _record_bytes(entry)
+    if len(raw) != stride * count:
         raise RuntimeError(
             f"WebGPU returned {len(raw)} bytes for {count} results. {_NO_HOST}"
         )
-    view = np.frombuffer(raw, dtype=np.float64).copy()
-    return [np.float64(view[i]) for i in range(count)]
+    values: list[np.float64] = []
+    for index in range(count):
+        chunk = raw[index * stride : (index + 1) * stride]
+        if stride == 12:
+            status = int.from_bytes(chunk[8:12], "little")
+            if status != 0:
+                raise RuntimeError(
+                    f"WebGPU program status {status}. The stored word is not a value. {_NO_HOST}"
+                )
+        values.append(np.float64(np.frombuffer(chunk[:8], dtype=np.float64).copy()[0]))
+    return values
 
 
 def _node_dispatch(shader: Path, entry: str, payloads: list[bytes]) -> list[np.float64]:
@@ -137,71 +153,104 @@ def _node_dispatch(shader: Path, entry: str, payloads: list[bytes]) -> list[np.f
     if code != 0:
         detail = err.strip() or f"webgpu runner exited {code}"
         raise RuntimeError(f"{detail} {_NO_HOST}")
-    return _decode_many(out, len(payloads))
+    return _decode_records(out, len(payloads), entry)
 
 
-def _browser_dispatch(shader: Path, entry: str, payload: bytes) -> np.float64:
-    """Dispatch one array through ``navigator.gpu``. Failure does not use the host."""
+_browser_cache: dict = {}
+
+
+def _js_dict(mapping):
+    from js import Object
+    from pyodide.ffi import to_js
+
+    return to_js(mapping, dict_converter=Object.fromEntries)
+
+
+def _browser_device():
+    """One ``GPUDevice`` for every in-page dispatch."""
+    if "device" in _browser_cache:
+        return _browser_cache["device"]
     gpu = _navigator_gpu()
     if gpu is None:
         raise RuntimeError(_ABSENT)
-    from js import GPUBufferUsage, GPUMapMode, Object, Uint8Array
-    from pyodide.ffi import run_sync, to_js
+    from pyodide.ffi import run_sync
 
     adapter = run_sync(gpu.requestAdapter())
     if not adapter:
         raise RuntimeError(_ABSENT)
     device = run_sync(adapter.requestDevice())
-    module = device.createShaderModule(
-        to_js({"code": shader.read_text()}, dict_converter=Object.fromEntries)
-    )
+    _browser_cache["device"] = device
+    return device
+
+
+def _browser_pipeline(device, shader: Path, entry: str):
+    key = (str(shader), entry)
+    pipelines = _browser_cache.setdefault("pipelines", {})
+    if key in pipelines:
+        return pipelines[key]
+    from pyodide.ffi import run_sync
+
+    module = device.createShaderModule(_js_dict({"code": shader.read_text()}))
     info = run_sync(module.getCompilationInfo())
     messages = list(info.messages)
     if any(getattr(message, "type", "") == "error" for message in messages):
         raise RuntimeError(f"WebGPU shader failed to compile. {_NO_HOST}")
     pipeline = run_sync(
         device.createComputePipelineAsync(
-            to_js(
-                {"layout": "auto", "compute": {"module": module, "entryPoint": entry}},
-                dict_converter=Object.fromEntries,
+            _js_dict(
+                {"layout": "auto", "compute": {"module": module, "entryPoint": entry}}
             )
         )
     )
+    pipelines[key] = pipeline
+    return pipeline
+
+
+def _sum2_cover(n: int) -> int:
+    if n < 8:
+        return 0
+    if n < 16:
+        return 8
+    blocks = (n // 16) * 16
+    return blocks + 8 if n - blocks >= 8 else blocks
+
+
+def _sum2_fold_words(n: int) -> bytes:
+    pairs: list[int] = []
+    if n >= 16:
+        for lane in range(8):
+            pairs.extend((lane, 8 + lane))
+    if n >= 8:
+        for lane in range(4):
+            pairs.extend((lane, lane + 4))
+        pairs.extend((0, 2, 1, 3, 0, 1))
+    return np.asarray([len(pairs) // 2, *pairs], dtype=np.uint32).tobytes()
+
+
+def _browser_bytes(payload: bytes):
+    from js import Uint8Array
+    from pyodide.ffi import to_js
+
     source = Uint8Array.new(len(payload))
     source.assign(to_js(list(payload)))
-    in_buf = device.createBuffer(
-        to_js(
-            {
-                "size": len(payload),
-                "usage": GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-            },
-            dict_converter=Object.fromEntries,
-        )
+    return source
+
+
+def _browser_storage(device, payload: bytes, usage: int):
+    from js import GPUBufferUsage
+
+    buffer = device.createBuffer(
+        _js_dict({"size": max(len(payload), 16), "usage": usage | GPUBufferUsage.COPY_DST})
     )
-    out_buf = device.createBuffer(
-        to_js(
-            {"size": 8, "usage": GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC},
-            dict_converter=Object.fromEntries,
-        )
-    )
-    read_buf = device.createBuffer(
-        to_js(
-            {"size": 8, "usage": GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST},
-            dict_converter=Object.fromEntries,
-        )
-    )
-    device.queue.writeBuffer(in_buf, 0, source)
+    device.queue.writeBuffer(buffer, 0, _browser_bytes(payload))
+    return buffer
+
+
+def _browser_submit(device, pipeline, entries: list[dict]) -> None:
+    from pyodide.ffi import run_sync, to_js
+
     bind = device.createBindGroup(
-        to_js(
-            {
-                "layout": pipeline.getBindGroupLayout(0),
-                "entries": [
-                    {"binding": 0, "resource": {"buffer": in_buf}},
-                    {"binding": 1, "resource": {"buffer": out_buf}},
-                ],
-            },
-            dict_converter=Object.fromEntries,
-        )
+        _js_dict({"layout": pipeline.getBindGroupLayout(0), "entries": entries})
     )
     encoder = device.createCommandEncoder()
     pass_ = encoder.beginComputePass()
@@ -209,14 +258,154 @@ def _browser_dispatch(shader: Path, entry: str, payload: bytes) -> np.float64:
     pass_.setBindGroup(0, bind)
     pass_.dispatchWorkgroups(1)
     pass_.end()
-    encoder.copyBufferToBuffer(out_buf, 0, read_buf, 0, 8)
     device.queue.submit(to_js([encoder.finish()]))
     run_sync(device.queue.onSubmittedWorkDone())
-    run_sync(read_buf.mapAsync(GPUMapMode.READ))
-    mapped = Uint8Array.new(read_buf.getMappedRange())
-    raw = bytes(mapped.to_py())
-    read_buf.unmap()
-    return _decode_many(raw, 1)[0]
+
+
+def _browser_sum2_par(shader: Path, payloads: list[bytes]) -> list[np.float64]:
+    """Lane partials, the runtime merge list, then the scalar tail."""
+    from js import GPUBufferUsage, GPUMapMode, Uint8Array
+    from pyodide.ffi import run_sync
+
+    device = _browser_device()
+    acc = _browser_pipeline(device, shader, "sum2_par")
+    fold = _browser_pipeline(device, shader, "sum2_fold")
+    finish = _browser_pipeline(device, shader, "sum2_finish")
+    values: list[np.float64] = []
+    for payload in payloads:
+        n = len(payload) // 8
+        header = bytearray(320)
+        header[256:260] = _sum2_cover(n).to_bytes(4, "little")
+        partial = _browser_storage(
+            device,
+            bytes(header),
+            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+        )
+        data = _browser_storage(device, payload, GPUBufferUsage.STORAGE)
+        if n >= 8:
+            _browser_submit(
+                device,
+                acc,
+                [
+                    {"binding": 0, "resource": {"buffer": data}},
+                    {"binding": 1, "resource": {"buffer": partial}},
+                ],
+            )
+            fold_buf = _browser_storage(
+                device, _sum2_fold_words(n), GPUBufferUsage.STORAGE
+            )
+            _browser_submit(
+                device,
+                fold,
+                [
+                    {"binding": 1, "resource": {"buffer": partial}},
+                    {"binding": 2, "resource": {"buffer": fold_buf}},
+                ],
+            )
+            fold_buf.destroy()
+        _browser_submit(
+            device,
+            finish,
+            [
+                {"binding": 0, "resource": {"buffer": data}},
+                {"binding": 1, "resource": {"buffer": partial}},
+            ],
+        )
+        read_buf = device.createBuffer(
+            _js_dict(
+                {
+                    "size": 8,
+                    "usage": GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+                }
+            )
+        )
+        encoder = device.createCommandEncoder()
+        encoder.copyBufferToBuffer(partial, 0, read_buf, 0, 8)
+        from pyodide.ffi import to_js
+
+        device.queue.submit(to_js([encoder.finish()]))
+        run_sync(device.queue.onSubmittedWorkDone())
+        run_sync(read_buf.mapAsync(GPUMapMode.READ))
+        mapped = Uint8Array.new(read_buf.getMappedRange())
+        raw = bytes(mapped.to_py())
+        read_buf.unmap()
+        data.destroy()
+        partial.destroy()
+        read_buf.destroy()
+        values.append(_decode_records(raw, 1, "sum2")[0])
+    return values
+
+
+def _browser_dispatch_many(
+    shader: Path, entry: str, payloads: list[bytes]
+) -> list[np.float64]:
+    """Dispatch each payload on the cached device, in input order."""
+    if entry == "sum2_par":
+        return _browser_sum2_par(shader, payloads)
+    from js import GPUBufferUsage, GPUMapMode, Uint8Array
+    from pyodide.ffi import run_sync, to_js
+
+    device = _browser_device()
+    pipeline = _browser_pipeline(device, shader, entry)
+    stride = _record_bytes(entry)
+    values: list[np.float64] = []
+    for payload in payloads:
+        source = Uint8Array.new(len(payload))
+        source.assign(to_js(list(payload)))
+        in_buf = device.createBuffer(
+            _js_dict(
+                {
+                    "size": len(payload),
+                    "usage": GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+                }
+            )
+        )
+        out_buf = device.createBuffer(
+            _js_dict(
+                {
+                    "size": stride,
+                    "usage": GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+                }
+            )
+        )
+        read_buf = device.createBuffer(
+            _js_dict(
+                {
+                    "size": stride,
+                    "usage": GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+                }
+            )
+        )
+        device.queue.writeBuffer(in_buf, 0, source)
+        bind = device.createBindGroup(
+            _js_dict(
+                {
+                    "layout": pipeline.getBindGroupLayout(0),
+                    "entries": [
+                        {"binding": 0, "resource": {"buffer": in_buf}},
+                        {"binding": 1, "resource": {"buffer": out_buf}},
+                    ],
+                }
+            )
+        )
+        encoder = device.createCommandEncoder()
+        pass_ = encoder.beginComputePass()
+        pass_.setPipeline(pipeline)
+        pass_.setBindGroup(0, bind)
+        pass_.dispatchWorkgroups(1)
+        pass_.end()
+        encoder.copyBufferToBuffer(out_buf, 0, read_buf, 0, stride)
+        device.queue.submit(to_js([encoder.finish()]))
+        run_sync(device.queue.onSubmittedWorkDone())
+        run_sync(read_buf.mapAsync(GPUMapMode.READ))
+        mapped = Uint8Array.new(read_buf.getMappedRange())
+        raw = bytes(mapped.to_py())
+        read_buf.unmap()
+        in_buf.destroy()
+        out_buf.destroy()
+        read_buf.destroy()
+        values.append(_decode_records(raw, 1, entry)[0])
+    return values
 
 
 def dispatch_many(op_name: str, arrays: list[np.ndarray]) -> list[np.float64]:
@@ -239,12 +428,9 @@ def dispatch_many(op_name: str, arrays: list[np.ndarray]) -> list[np.float64]:
     if sys.platform == "emscripten":
         if not device_available():
             raise RuntimeError(_ABSENT)
-        if len(payloads) != 1:
-            raise RuntimeError(
-                "The in-page WebGPU path dispatches one array at a time. "
-                + _NO_HOST
-            )
-        results[slots[0]] = _browser_dispatch(shader, entry, payloads[0])
+        got = _browser_dispatch_many(shader, entry, payloads)
+        for slot, value in zip(slots, got):
+            results[slot] = value
         return [np.float64(item) for item in results]
     got = _node_dispatch(shader, entry, payloads)
     for slot, value in zip(slots, got):
@@ -258,8 +444,13 @@ def repro_sum(values) -> np.float64:
 
 
 def sum2(values) -> np.float64:
-    """Canonical lane ``sum2`` on the device. Empty input is the defined ``+0``."""
-    return dispatch_many("sum2", [np.asarray(values)])[0]
+    """Canonical lane ``sum2`` on the device. Empty input is the defined ``+0``.
+
+    Eight or more values use the two-thread tree. Shorter inputs stay sequential.
+    """
+    array = _as_f64_1d(values)
+    name = "sum2_par" if array.size >= 8 else "sum2"
+    return dispatch_many(name, [array])[0]
 
 
 def _program_array(words: list[int]) -> np.ndarray:

@@ -480,7 +480,7 @@ def _scale_pow2(hi: int, lo: int, exponent: int) -> int:
     return sf64.f64_mul(sf64.f64_mul(total, _pow2_normal(exponent + 1074)), 1)
 
 
-def execute(words: list[int], limit: int = 200000) -> int:
+def execute(words: list[int], limit: int = 1000000) -> int:
     """Run one program with the same integer operations the shader calls."""
     import sf64
 

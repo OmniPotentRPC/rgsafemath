@@ -212,10 +212,9 @@ _PAR_BYTES = 320
 
 def _browser_bytes(payload: bytes):
     from js import Uint8Array
-    from pyodide.ffi import to_js
 
     source = Uint8Array.new(len(payload))
-    source.assign(to_js(list(payload)))
+    source.assign(payload)
     return source
 
 
@@ -300,7 +299,7 @@ def _browser_dispatch_many(
     values: list[np.float64] = []
     for payload in payloads:
         source = Uint8Array.new(len(payload))
-        source.assign(to_js(list(payload)))
+        source.assign(payload)
         in_buf = device.createBuffer(
             _js_dict(
                 {

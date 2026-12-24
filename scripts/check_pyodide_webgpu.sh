@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Import rgsafemath.webgpu inside Pyodide in Chrome.
+# A TypeError or a bit mismatch exits 1.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOG_DIR="${1:-${PYODIDE_WEBGPU_LOG_DIR:-${ROOT}/dist/pyodide-webgpu}}"
+mkdir -p "${LOG_DIR}"
+LOG="${LOG_DIR}/pyodide-webgpu.txt"
+
+wheel="$(find "${ROOT}/dist" -name 'rgsafemath-*-cp314-cp314-pyemscripten_2026_0_wasm32.whl' -print -quit)"
+pyodide_dir="${ROOT}/.pyodide-node/node_modules/pyodide"
+if [[ -z "${wheel}" || ! -f "${pyodide_dir}/pyodide.mjs" ]]; then
+  printf '%s\n' "pyodide webgpu: wheel or Pyodide is missing" | tee "${LOG}"
+  exit 1
+fi
+if [[ -z "${CHROME:-}" && -x /usr/bin/google-chrome-stable ]]; then
+  export CHROME=/usr/bin/google-chrome-stable
+fi
+
+set +e
+node "${ROOT}/scripts/pyodide_webgpu_chrome.mjs" \
+  "${pyodide_dir}" "${wheel}" "${ROOT}/scripts/pyodide_webgpu_probe.py" \
+  >"${LOG}" 2>&1
+rc=$?
+set -e
+cat "${LOG}"
+if [[ "${rc}" -ne 0 ]]; then
+  printf '%s\n' "pyodide webgpu: Python entries failed" >&2
+  exit 1
+fi
+if grep -q 'TypeError' "${LOG}"; then
+  printf '%s\n' "pyodide webgpu: TypeError" >&2
+  exit 1
+fi
+grep -q 'sum2 ones 4096 40b0000000000000' "${LOG}"
+grep -q 'dot2 ones n=5316 40b4c40000000000' "${LOG}"
+grep -Eq 'dot2 ones n=5318 (40b4c60000000000|RuntimeError)' "${LOG}"
+grep -q 'ok   erfcx slice ' "${LOG}"
+grep -q 'ok   erfcx_deriv slice ' "${LOG}"
+grep -q 'ok   repro_sum tile ' "${LOG}"
+grep -q 'webgpu python failed 0' "${LOG}"

@@ -170,6 +170,8 @@ bash "${ROOT}/scripts/check_wasm_capnp_jax_torch.sh"
 bash "${ROOT}/scripts/run_enzyme_wasm.sh"
 bash "${ROOT}/scripts/run_mlir_wasm.sh"
 bash "${ROOT}/scripts/run_autotune_wasm.sh"
+echo "pyodide webgpu python entries"
+bash "${ROOT}/scripts/check_pyodide_webgpu.sh" "${LOG_DIR}"
 if [[ -f "${LOG_DIR}/par_runtime.rc" && "$(cat "${LOG_DIR}/par_runtime.rc")" != "0" ]]; then
   echo "wasm abi check blocked on the par runtime" >&2
   exit 1

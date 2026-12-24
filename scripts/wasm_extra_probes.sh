@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by the wasm surface scripts. Not an executable entry point.
 # Fortran uses LFortran when it registers wasm32. The other probes compile
 # the integration translation units once their headers are on the include path.
@@ -11,7 +12,7 @@ rgs_note() {
 }
 
 rgs_root() {
-  (cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+  (cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd || exit 1)
 }
 
 rgs_pick_lfortran() {
@@ -34,7 +35,7 @@ rgs_run_fortran_wasm() {
   local root lf emcc_bin emsdk prefix runtime work
   root="$(rgs_root)"
   if [[ -f "${lib}" ]]; then
-    lib="$(cd "$(dirname "${lib}")" && pwd)/$(basename "${lib}")"
+    lib="$(cd "$(dirname "${lib}")" && pwd || exit 1)/$(basename "${lib}")"
   fi
   if ! lf="$(rgs_pick_lfortran)"; then
     bash "${root}/scripts/install_lfortran_071.sh" || {
@@ -48,14 +49,14 @@ rgs_run_fortran_wasm() {
       lfortran --version | head -n 1 | tee -a "${log}/fortran-version.txt"
       lfortran --print-targets >"${log}/fortran-targets.txt" 2>&1 || true
       rgs_note "lfortran registered targets:"
-      cat "${log}/fortran-targets.txt" | tee -a "${log}/notes.txt" || true
+      tee -a "${log}/notes.txt" < "${log}/fortran-targets.txt" || true
     fi
     return 1
   fi
   emcc_bin="$(command -v emcc)"
-  emsdk="$(cd "$(dirname "${emcc_bin}")/../.." && pwd)"
+  emsdk="$(cd "$(dirname "${emcc_bin}")/../.." && pwd || exit 1)"
   export EMSDK_PATH="${emsdk}"
-  prefix="$(cd "$(dirname "${lf}")/.." && pwd)"
+  prefix="$(cd "$(dirname "${lf}")/.." && pwd || exit 1)"
   runtime="${prefix}/share/lfortran/lib/lfortran_runtime_wasm_emcc.o"
   if [[ ! -f "${runtime}" ]]; then
     rgs_note "BLOCKED fortran: ${runtime} is missing, so the test was not linked."
@@ -69,7 +70,7 @@ rgs_run_fortran_wasm() {
   rm -rf "${work}"
   mkdir -p "${work}"
   (
-    cd "${work}"
+    cd "${work}" || exit 1
     "${lf}" --version
     "${lf}" --print-targets
     "${lf}" --target=wasm32-unknown-emscripten -c \
@@ -92,7 +93,7 @@ rgs_run_fortran_wasm() {
     return 1
   fi
   (
-    cd "${work}"
+    cd "${work}" || exit 1
     "${lf}" --backend=wasm -c "${root}/fortran/src/rgsafemath_ffi.f90" -o ffi-custom.wasm
     "${lf}" --backend=wasm -c "${root}/fortran/src/rgsafemath.f90" -o mod-custom.wasm
     "${lf}" --backend=wasm -c "${root}/fortran/test/test_rgsafemath.f90" -o test-custom.wasm
@@ -142,17 +143,17 @@ rgs_probe_integration_headers() {
   local root
   root="$(rgs_root)"
   if [[ -f "${lib}" ]]; then
-    lib="$(cd "$(dirname "${lib}")" && pwd)/$(basename "${lib}")"
+    lib="$(cd "$(dirname "${lib}")" && pwd || exit 1)/$(basename "${lib}")"
   fi
 
   rgs_note "capnp, the XLA FFI handlers, and the Torch stable ABI run in scripts/check_wasm_capnp_jax_torch.sh"
   if [[ -f /usr/include/cuda_runtime.h && -f /usr/include/cublas_v2.h ]]; then
     local cuda="${log}/cuda-inc"
-    local round missing
+    local missing
     rm -rf "${cuda}"
     rgs_cuda_inc "${cuda}"
     : >"${log}/gpridge-compile.txt"
-    for round in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
       rm -f "${log}/gpridge.o"
       if em++ -c -O2 -std=c++17 -I"${root}/include" -I"${cuda}" \
           "${root}/integrations/gpridge/bench_gpridge_cholesky.cpp" \
@@ -174,7 +175,7 @@ rgs_probe_integration_headers() {
           -o "${log}/gpridge.js" >"${log}/gpridge-link.txt" 2>&1 \
           && node "${log}/gpridge.js" >"${log}/gpridge-run.txt" 2>&1; then
         rgs_note "gpridge ran"
-        cat "${log}/gpridge-run.txt" | tee -a "${log}/notes.txt" || true
+        tee -a "${log}/notes.txt" < "${log}/gpridge-run.txt" || true
       else
         rgs_note "BLOCKED gpridge run: the link stops on undefined cudaMalloc, cudaMemcpy2D, cudaDeviceSynchronize, and cublasDgemm_v2. The benchmark was not executed."
         tail -n 12 "${log}/gpridge-link.txt" | tee -a "${log}/notes.txt" || true

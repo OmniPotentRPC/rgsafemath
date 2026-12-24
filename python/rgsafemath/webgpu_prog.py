@@ -51,7 +51,9 @@ class Asm:
             seen.add(reg)
             self.free.append(reg)
 
-    def emit(self, op: int, rd: int = 0, ra: int = 0, rb: int = 0, rc: int = 0, imm: int | str = 0) -> None:
+    def emit(
+        self, op: int, rd: int = 0, ra: int = 0, rb: int = 0, rc: int = 0, imm: int | str = 0
+    ) -> None:
         self.ins.append([op, rd, ra, rb, rc, imm])
 
     def const(self, bits: int) -> int:
@@ -215,7 +217,12 @@ class Asm:
                 item[5] = self.labels[item[5]]
         words = [len(self.ins), 0]
         for op, rd, ra, rb, rc, imm in self.ins:
-            words.append((int(op) & 255) | ((int(rd) & 255) << 8) | ((int(ra) & 255) << 16) | ((int(rb) & 255) << 24))
+            words.append(
+                (int(op) & 255)
+                | ((int(rd) & 255) << 8)
+                | ((int(ra) & 255) << 16)
+                | ((int(rb) & 255) << 24)
+            )
             words.append((int(rc) & 255) | ((int(imm) & 0xFFFFFF) << 8))
         words[1] = len(words)
         for bits in self.data:
@@ -372,191 +379,6 @@ def program_dot2(xs: list[float], ys: list[float]) -> list[int]:
     return asm.finish(asm.add(asm.copy(acc_s), asm.copy(acc_c)))
 
 
-def _is_nan(bits: int) -> bool:
-    hi = (bits >> 32) & 0xFFFFFFFF
-    lo = bits & 0xFFFFFFFF
-    return (hi & 0x7FF00000) == 0x7FF00000 and ((hi & 0xFFFFF) != 0 or lo != 0)
-
-
-def _is_inf(bits: int) -> bool:
-    hi = (bits >> 32) & 0xFFFFFFFF
-    lo = bits & 0xFFFFFFFF
-    return (hi & 0x7FFFFFFF) == 0x7FF00000 and lo == 0
-
-
-def _is_zero(bits: int) -> bool:
-    return (bits & 0x7FFFFFFFFFFFFFFF) == 0
-
-
-def _f64_lt(left: int, right: int) -> bool:
-    left_sign = (left >> 63) & 1
-    right_sign = (right >> 63) & 1
-    if left_sign != right_sign:
-        if _is_zero(left) and _is_zero(right):
-            return False
-        return left_sign == 1
-    if left_sign == 0:
-        return left < right
-    return right < left
-
-
-def _f64_to_i32(bits: int) -> int:
-    sign = (bits >> 63) & 1
-    biased = (bits >> 52) & 0x7FF
-    if biased == 0:
-        return 0
-    exponent = biased - 1023
-    sig = (bits & ((1 << 52) - 1)) | (1 << 52)
-    shift = exponent - 52
-    if shift >= 0:
-        sig <<= shift
-    else:
-        sig >>= -shift
-    low = sig & 0xFFFFFFFF
-    if low >= 0x80000000:
-        low -= 0x100000000
-    if sign:
-        low = -low
-    return low
-
-
-def _i32_to_f64(value: int) -> int:
-    if value == 0:
-        return 0
-    sign = 0
-    mag = value
-    if value < 0:
-        sign = 1
-        mag = -value
-    top = mag.bit_length() - 1
-    shift = 52 - top
-    sig = mag << shift if shift >= 0 else mag >> -shift
-    lo = sig & 0xFFFFFFFF
-    hi = (sign << 31) | ((top + 1023) << 20) | ((sig >> 32) & 0xFFFFF)
-    return lo | (hi << 32)
-
-
-def _pow2_normal(exponent: int) -> int:
-    return (exponent + 1023) << 52
-
-
-def _scale_pow2(hi: int, lo: int, exponent: int) -> int:
-    import sf64
-
-    total = sf64.f64_add(hi, lo)
-    err = sf64.f64_sub(lo, sf64.f64_sub(total, hi))
-    bits = total
-    biased = (bits >> 52) & 0x7FF
-    effective = (biased - 1023) + exponent
-    if effective >= -1022:
-        if -1022 <= exponent <= 1023:
-            return sf64.f64_mul(total, _pow2_normal(exponent))
-        half = int(exponent / 2)
-        return sf64.f64_mul(
-            sf64.f64_mul(total, _pow2_normal(half)),
-            _pow2_normal(exponent - half),
-        )
-    shift = -1022 - effective
-    if shift == 1:
-        if (bits & 1) != 0:
-            if _f64_lt(0, err) or (_is_zero(err) and (bits & 2) != 0):
-                bits = (bits + 1) & 0xFFFFFFFFFFFFFFFF
-            else:
-                bits = (bits - 1) & 0xFFFFFFFFFFFFFFFF
-            total = bits
-    elif shift <= 54:
-        if not _is_zero(err) and (bits & 1) == 0:
-            if _f64_lt(0, err):
-                bits = (bits + 1) & 0xFFFFFFFFFFFFFFFF
-            else:
-                bits = (bits - 1) & 0xFFFFFFFFFFFFFFFF
-            total = bits
-    else:
-        return 0
-    if exponent >= -1022:
-        return sf64.f64_mul(total, _pow2_normal(exponent))
-    if exponent >= -1074:
-        return sf64.f64_mul(total, 1 << (exponent + 1074))
-    return sf64.f64_mul(sf64.f64_mul(total, _pow2_normal(exponent + 1074)), 1)
-
-
-def execute(words: list[int], limit: int = 1000000) -> int:
-    """Run one program with the same integer operations the shader calls."""
-    import sf64
-
-    count = words[0]
-    data_off = words[1]
-    regs = [0] * 256
-    pc = 0
-    for _step in range(limit):
-        if pc >= count:
-            break
-        word0 = words[2 + pc * 2]
-        word1 = words[2 + pc * 2 + 1]
-        op = word0 & 255
-        rd = (word0 >> 8) & 255
-        ra = (word0 >> 16) & 255
-        rb = (word0 >> 24) & 255
-        rc = word1 & 255
-        imm = word1 >> 8
-        nxt = pc + 1
-        if op == HALT:
-            return regs[rd]
-        if op == LOAD:
-            base = data_off + imm * 2
-            regs[rd] = words[base] | (words[base + 1] << 32)
-        elif op == ADD:
-            regs[rd] = sf64.f64_add(regs[ra], regs[rb])
-        elif op == SUB:
-            regs[rd] = sf64.f64_sub(regs[ra], regs[rb])
-        elif op == MUL:
-            regs[rd] = sf64.f64_mul(regs[ra], regs[rb])
-        elif op == DIV:
-            regs[rd] = sf64.f64_div(regs[ra], regs[rb])
-        elif op == FMA:
-            regs[rd] = sf64.f64_fma(regs[ra], regs[rb], regs[rc])
-        elif op == NEG:
-            regs[rd] = regs[ra] ^ (1 << 63)
-        elif op == COPY:
-            regs[rd] = regs[ra]
-        elif op == JMP:
-            nxt = imm
-        elif op == JGT:
-            if not _is_nan(regs[ra]) and not _is_nan(regs[rb]) and _f64_lt(regs[rb], regs[ra]):
-                nxt = imm
-        elif op == JGE:
-            if not _is_nan(regs[ra]) and not _is_nan(regs[rb]) and not _f64_lt(regs[ra], regs[rb]):
-                nxt = imm
-        elif op == JNAN:
-            if _is_nan(regs[ra]):
-                nxt = imm
-        elif op == JINF:
-            if _is_inf(regs[ra]):
-                nxt = imm
-        elif op == JZ:
-            if _is_zero(regs[ra]):
-                nxt = imm
-        elif op == I32:
-            value = imm if imm < 0x800000 else imm - 16777216
-            regs[rd] = _i32_to_f64(value)
-        elif op == LDX:
-            index = _f64_to_i32(regs[ra])
-            base = data_off + index * 2
-            regs[rd] = words[base] | (words[base + 1] << 32)
-        elif op == SCALE:
-            regs[rd] = _scale_pow2(regs[ra], regs[rb], _f64_to_i32(regs[rc]))
-        elif op == SHR:
-            regs[rd] = _i32_to_f64(_f64_to_i32(regs[ra]) >> imm)
-        elif op == ANDI:
-            regs[rd] = _i32_to_f64(_f64_to_i32(regs[ra]) & imm)
-        elif op == POW2:
-            regs[rd] = _pow2_normal(_f64_to_i32(regs[ra]))
-        else:
-            raise RuntimeError(f"opcode {op} at {pc}")
-        pc = nxt
-    raise RuntimeError("program did not halt")
-
-
 EXP2_BITS = (
     (0x3FF0000000000000, 0x0000000000000000),
     (0x3FF059B0D3158574, 0x3C8D73E2A475B465),
@@ -665,12 +487,18 @@ def _emit_rational(asm: Asm, xreg: int) -> tuple[int, int]:
     qe = _pair(asm, ERFCX_Q_BITS, 10)
     qo = _pair(asm, ERFCX_Q_BITS, 11)
     for index in (8, 6, 4, 2, 0):
-        pe = asm.dd_add(*asm.dd_mul(pe[0], pe[1], asm.copy(t2_h), asm.copy(t2_l)), *_pair(asm, ERFCX_P_BITS, index))
+        pe = asm.dd_add(
+            *asm.dd_mul(pe[0], pe[1], asm.copy(t2_h), asm.copy(t2_l)),
+            *_pair(asm, ERFCX_P_BITS, index),
+        )
         po = asm.dd_add(
             *asm.dd_mul(po[0], po[1], asm.copy(t2_h), asm.copy(t2_l)),
             *_pair(asm, ERFCX_P_BITS, index + 1),
         )
-        qe = asm.dd_add(*asm.dd_mul(qe[0], qe[1], asm.copy(t2_h), asm.copy(t2_l)), *_pair(asm, ERFCX_Q_BITS, index))
+        qe = asm.dd_add(
+            *asm.dd_mul(qe[0], qe[1], asm.copy(t2_h), asm.copy(t2_l)),
+            *_pair(asm, ERFCX_Q_BITS, index),
+        )
         qo = asm.dd_add(
             *asm.dd_mul(qo[0], qo[1], asm.copy(t2_h), asm.copy(t2_l)),
             *_pair(asm, ERFCX_Q_BITS, index + 1),

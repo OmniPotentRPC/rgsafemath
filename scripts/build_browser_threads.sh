@@ -1,19 +1,11 @@
 #!/usr/bin/env bash
 # Main-module pthread build. The Pyodide wheel stays single-threaded.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "${ROOT}"
-
-if [[ -f /usr/local/cargo/env ]]; then
-  # shellcheck disable=SC1091
-  source /usr/local/cargo/env
-fi
-if [[ -f "${HOME}/.cargo/env" ]]; then
-  # shellcheck disable=SC1091
-  source "${HOME}/.cargo/env"
-fi
-export PATH="${HOME}/.local/bin:${PATH}"
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+cd "${ROOT}" || exit 1
+wasm_cargo_env
 
 if ! command -v emcc >/dev/null 2>&1; then
   pyodide_bin="${ROOT}/.venv-pyodide/bin/pyodide"

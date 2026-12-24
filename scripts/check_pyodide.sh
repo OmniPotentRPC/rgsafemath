@@ -1,18 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
-
-if [[ -f /usr/local/cargo/env ]]; then
-  # shellcheck disable=SC1091
-  source /usr/local/cargo/env
-fi
-if [[ -f "${HOME}/.cargo/env" ]]; then
-  # shellcheck disable=SC1091
-  source "${HOME}/.cargo/env"
-fi
-export PATH="${HOME}/.local/bin:${PATH}"
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+cd "${ROOT}" || exit 1
+wasm_cargo_env
 
 # Test flags belong on the cargo test command below. A leftover value here
 # would show up as the wheel's rustflags.
@@ -71,11 +63,7 @@ if [[ -z "${WHEEL}" ]]; then
   exit 1
 fi
 echo "wheel ${WHEEL}" | tee "${LOG_DIR}/wheel.txt"
-python3 - "${WHEEL}" <<'PY' | tee -a "${LOG_DIR}/wheel.txt"
-import hashlib, pathlib, sys
-path = pathlib.Path(sys.argv[1])
-print(hashlib.sha256(path.read_bytes()).hexdigest())
-PY
+python3 scripts/wasm_checks.py sha256 "${WHEEL}" | tee -a "${LOG_DIR}/wheel.txt"
 
 # These commits import rgsafemath. Older PyPI releases of the same names do not.
 CHEM_SHA="8bde0bd7606596125a93283040e5694201f925ce"
@@ -138,23 +126,8 @@ PYODIDE_ENTRY="${NODE_DIR}/node_modules/pyodide/pyodide.mjs" \
     "${ROOT}/scripts/pyodide_entries.py" \
     "${LOG_DIR}/wasm_entries.json" | tee "${LOG_DIR}/wasm_entries.log"
 "${VENV}/bin/python" "${ROOT}/scripts/pyodide_entries.py" > "${LOG_DIR}/native_entries.json"
-"${VENV}/bin/python" - "${LOG_DIR}/native_entries.json" "${LOG_DIR}/wasm_entries.json" <<'PY'
-import json, sys
-native = json.load(open(sys.argv[1]))
-wasm = json.load(open(sys.argv[2]))
-if native["numeric"] != wasm["numeric"]:
-    native_keys = set(native["numeric"])
-    wasm_keys = set(wasm["numeric"])
-    print("only native", sorted(native_keys - wasm_keys))
-    print("only wasm", sorted(wasm_keys - native_keys))
-    for key in sorted(native_keys & wasm_keys):
-        if native["numeric"][key] != wasm["numeric"][key]:
-            print("differ", key)
-            print(" native", native["numeric"][key])
-            print(" wasm", wasm["numeric"][key])
-    raise SystemExit(1)
-print(f"public numeric entries agree: {len(native['numeric'])}")
-PY
+"${VENV}/bin/python" scripts/wasm_checks.py entries-agree \
+  "${LOG_DIR}/native_entries.json" "${LOG_DIR}/wasm_entries.json"
 
 bash "${ROOT}/scripts/check_wasm_surfaces.sh" | tee "${LOG_DIR}/wasm_surfaces.log"
 

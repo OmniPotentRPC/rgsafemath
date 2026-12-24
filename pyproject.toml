@@ -50,3 +50,31 @@ include = [
     "rgsafemath/webgpu_f64.wgsl",
     "rgsafemath/webgpu_run.mjs",
 ]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = [
+    "docs",
+    "integrations",
+    "fortran",
+    "scripts/certify",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "S"]
+ignore = [
+    "S101",  # assert allowed in pytest suites
+    "S603",  # subprocess with explicit arg list reviewed per callsite
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["rgsafemath"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"

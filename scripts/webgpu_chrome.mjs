@@ -9,28 +9,13 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "python", "rgsafemath");
-const shaderF4 = readFileSync(join(root, "webgpu_kernels.wgsl"), "utf8");
-const shaderF5 = readFileSync(join(root, "webgpu_repro.wgsl"), "utf8");
+const shaderKernels = readFileSync(join(root, "webgpu_kernels.wgsl"), "utf8");
+const shaderRepro = readFileSync(join(root, "webgpu_repro.wgsl"), "utf8");
 const shaderF64 = readFileSync(join(root, "webgpu_f64.wgsl"), "utf8");
 const f64Cases = JSON.parse(readFileSync(join(here, "webgpu_f64_cases.json"), "utf8"));
 const generated = spawnSync(
   process.env.RGSAFEMATH_PYTHON || "python3",
-  [
-    "-c",
-    [
-      "import importlib.util, json",
-      "from pathlib import Path",
-      "path = Path('python/rgsafemath/webgpu_prog.py')",
-      "spec = importlib.util.spec_from_file_location('webgpu_prog', path)",
-      "mod = importlib.util.module_from_spec(spec)",
-      "spec.loader.exec_module(mod)",
-      "cases = []",
-      "for n, hexbits in ((5316, '40b4c40000000000'), (5318, '40b4c60000000000')):",
-      "    ones = [1.0] * n",
-      "    cases.append(['prog_main', mod.program_dot2(ones, ones), hexbits, f'dot2 n={n}'])",
-      "print(json.dumps(cases))",
-    ].join("\n"),
-  ],
+  [join(here, "webgpu_long_dot.py")],
   {
     cwd: join(here, ".."),
     env: { ...process.env, PYTHONPATH: join(here, "..", "python") },
@@ -48,8 +33,8 @@ const page = `<!DOCTYPE html>
 <meta charset="utf-8">
 <pre id="out">pending</pre>
 <script>
-const shaderF4 = ${JSON.stringify(shaderF4)};
-const shaderF5 = ${JSON.stringify(shaderF5)};
+const shaderKernels = ${JSON.stringify(shaderKernels)};
+const shaderRepro = ${JSON.stringify(shaderRepro)};
 const shaderF64 = ${JSON.stringify(shaderF64)};
 const f64Cases = ${JSON.stringify(f64Cases)};
 const out = document.getElementById("out");
@@ -78,9 +63,9 @@ async function shaderError(module) {
   return errors.map((message) => message.lineNum + ": " + message.message).join(" | ");
 }
 
-const f4Pipes = new Map();
-async function f4Pipeline(device, code, entry, timeoutMs = 120000) {
-  if (f4Pipes.has(entry)) return f4Pipes.get(entry);
+const kernelPipes = new Map();
+async function kernelPipeline(device, code, entry, timeoutMs = 120000) {
+  if (kernelPipes.has(entry)) return kernelPipes.get(entry);
   const module = device.createShaderModule({ code });
   const failed = await Promise.race([
     shaderError(module),
@@ -94,12 +79,12 @@ async function f4Pipeline(device, code, entry, timeoutMs = 120000) {
     }),
     new Promise((_, reject) => setTimeout(() => reject(new Error(entry + " pipeline timeout")), timeoutMs)),
   ]);
-  f4Pipes.set(entry, pipeline);
+  kernelPipes.set(entry, pipeline);
   return pipeline;
 }
 
-async function runF4(device, code, entry, values, timeoutMs = 120000) {
-  const pipeline = await f4Pipeline(device, code, entry, timeoutMs);
+async function runKernel(device, code, entry, values, timeoutMs = 120000) {
+  const pipeline = await kernelPipeline(device, code, entry, timeoutMs);
   const payload = f64bits(values);
   const input = device.createBuffer({
     size: payload.byteLength,
@@ -154,7 +139,7 @@ async function runSum2Par(device, code, values) {
 
 async function runSum2Steps(device, code, values, names) {
   const pipelines = [];
-  for (const name of names) pipelines.push(await f4Pipeline(device, code, name));
+  for (const name of names) pipelines.push(await kernelPipeline(device, code, name));
   const payload = f64bits(values);
   const input = device.createBuffer({
     size: Math.max(payload.byteLength, 16),
@@ -201,7 +186,7 @@ async function runSum2Steps(device, code, values, names) {
   return { value: readF64(raw), hex: hexF64(raw) };
 }
 
-async function runF5(device, code, values, partner, mode) {
+async function runRepro(device, code, values, partner, mode) {
   const count = values.length;
   const nthreads = count >= 64 ? 64 : Math.max(count, 1);
   const module = device.createShaderModule({ code });
@@ -376,38 +361,38 @@ async function attempt(label, fn) {
     for (let i = 0; i < 8; i += 1) tile.push(1e16, 1, -1e16);
     const only = (location.hash || "").replace("#", "");
     if (only === "sum2") {
-      await attempt("f4_sum2", async () => (await runF4(device, shaderF4, "sum2_main", tile)).value);
-      await attempt("f4_sum2_par", async () => (await runSum2Par(device, shaderF4, tile)).value);
+      await attempt("sum2", async () => (await runKernel(device, shaderKernels, "sum2", tile)).value);
+      await attempt("sum2_par", async () => (await runSum2Par(device, shaderKernels, tile)).value);
       const varied = [];
       for (let i = 0; i < 24; i += 1) varied.push((i + 1) * 0.1);
-      await attempt("f4_sum2_par_hex", async () => (await runSum2Par(device, shaderF4, varied)).hex);
+      await attempt("sum2_par_hex", async () => (await runSum2Par(device, shaderKernels, varied)).hex);
       const short = [];
       for (let i = 0; i < 9; i += 1) short.push(1e16 + i);
-      await attempt("f4_sum2_par_short", async () => (await runSum2Par(device, shaderF4, short)).hex);
+      await attempt("sum2_par_short", async () => (await runSum2Par(device, shaderKernels, short)).hex);
       const odd = [-1, 0.1, -1e16, 1e16, -1e16, 1e16, 0.1, 1];
-      await attempt("f4_sum2_par_odd8", async () => (await runSum2Par(device, shaderF4, odd)).hex);
-      await attempt("f4_sum2_overflow", async () =>
-        (await runF4(device, shaderF4, "sum2_main", [1e308, 1e308])).hex);
+      await attempt("sum2_par_odd8", async () => (await runSum2Par(device, shaderKernels, odd)).hex);
+      await attempt("sum2_overflow", async () =>
+        (await runKernel(device, shaderKernels, "sum2", [1e308, 1e308])).hex);
       const ones = [];
       for (let i = 0; i < 4096; i += 1) ones.push(1);
-      await runF4(device, shaderF4, "sum2_main", ones);
-      const warmed = await runSum2Par(device, shaderF4, ones);
+      await runKernel(device, shaderKernels, "sum2", ones);
+      const warmed = await runSum2Par(device, shaderKernels, ones);
       let mainMs = 1e9;
       let parMs = 1e9;
       let mainGot = warmed;
       let parGot = warmed;
       for (let sample = 0; sample < 5; sample += 1) {
         const mainStart = performance.now();
-        mainGot = await runF4(device, shaderF4, "sum2_main", ones);
+        mainGot = await runKernel(device, shaderKernels, "sum2", ones);
         mainMs = Math.min(mainMs, performance.now() - mainStart);
         const parStart = performance.now();
-        parGot = await runSum2Par(device, shaderF4, ones);
+        parGot = await runSum2Par(device, shaderKernels, ones);
         parMs = Math.min(parMs, performance.now() - parStart);
       }
-      say("f4_sum2_ones " + mainGot.hex);
-      say("f4_sum2_par_ones " + parGot.hex);
-      say("f4_sum2_main_ms " + mainMs.toFixed(1));
-      say("f4_sum2_par_ms " + parMs.toFixed(1));
+      say("sum2_ones " + mainGot.hex);
+      say("sum2_par_ones " + parGot.hex);
+      say("sum2_main_ms " + mainMs.toFixed(1));
+      say("sum2_par_ms " + parMs.toFixed(1));
       say("done");
       return;
     }
@@ -426,19 +411,19 @@ async function attempt(label, fn) {
       say("done");
       return;
     }
-    await attempt("f4_repro_sum", async () => (await runF4(device, shaderF4, "main", tile)).value);
+    await attempt("repro_sum", async () => (await runKernel(device, shaderKernels, "repro_sum", tile)).value);
     const wide = [];
     for (let i = 0; i < 1000; i += 1) wide.push(1e16, 1, -1e16, 0.5);
-    await attempt("f5_repro_sum", async () => {
-      const got = await runF5(device, shaderF5, wide, [0], 0);
+    await attempt("repro_wgsl_sum", async () => {
+      const got = await runRepro(device, shaderRepro, wide, [0], 0);
       return got.value + " flags " + got.flags;
     });
-    await attempt("f5_repro_dot", async () => {
-      const got = await runF5(device, shaderF5, [1e16, 1, -1e16], [1, 1, 1], 1);
+    await attempt("repro_dot", async () => {
+      const got = await runRepro(device, shaderRepro, [1e16, 1, -1e16], [1, 1, 1], 1);
       return got.value + " flags " + got.flags;
     });
-    await attempt("f5_huge", async () => {
-      const got = await runF5(device, shaderF5, [1e200], [1e200], 1);
+    await attempt("repro_dot_huge", async () => {
+      const got = await runRepro(device, shaderRepro, [1e200], [1e200], 1);
       return got.value + " flags " + got.flags;
     });
   } catch (err) {
@@ -478,7 +463,12 @@ const shaderFlags = [
   "--disable-gpu-watchdog",
 ];
 const probeSets = [
-  ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-angle=vulkan", "--use-vulkan=swiftshader"],
+  [
+    "--enable-unsafe-webgpu",
+    "--enable-features=Vulkan",
+    "--use-angle=vulkan",
+    "--use-vulkan=swiftshader",
+  ],
   ["--enable-unsafe-webgpu", "--enable-features=WebGPU,Vulkan", "--use-vulkan=swiftshader"],
   ["--enable-unsafe-webgpu", "--use-gl=angle", "--use-angle=swiftshader"],
   ["--enable-unsafe-webgpu", "--enable-features=WebGPU"],
@@ -515,7 +505,9 @@ function launch(flags, port) {
 async function browserEndpoint(port) {
   for (let attempt = 0; attempt < 40; attempt += 1) {
     try {
-      const version = await fetch(`http://127.0.0.1:${port}/json/version`).then((res) => res.json());
+      const version = await fetch(`http://127.0.0.1:${port}/json/version`).then((res) =>
+        res.json(),
+      );
       if (version.webSocketDebuggerUrl) return version.webSocketDebuggerUrl;
     } catch {
       // Chrome is still binding the port.
@@ -607,15 +599,16 @@ const shaderUntil = (text) =>
   text.startsWith("adapter null") ||
   text.startsWith("no navigator");
 const sum2Only = process.env.RGSAFEMATH_CHROME_SUM2_ONLY === "1";
-if (!sum2Only) for (const flags of probeSets) {
-  let text = "chrome did not start";
-  try {
-    text = await runOnce(flags, probePath, 20, probeUntil);
-  } catch (err) {
-    text = "error " + (err && err.message ? err.message : err);
+if (!sum2Only)
+  for (const flags of probeSets) {
+    let text = "chrome did not start";
+    try {
+      text = await runOnce(flags, probePath, 20, probeUntil);
+    } catch (err) {
+      text = "error " + (err && err.message ? err.message : err);
+    }
+    process.stdout.write("probe " + flags.join(" ") + "\n" + text + "\n");
   }
-  process.stdout.write("probe " + flags.join(" ") + "\n" + text + "\n");
-}
 let last = "chrome did not start";
 if (!sum2Only) {
   try {
@@ -642,11 +635,33 @@ if (!sum2Only) {
   process.stdout.write("f64-only " + shaderFlags.join(" ") + "\n" + f64 + "\n");
 }
 rmSync(dir, { recursive: true, force: true });
-const sum2Ok = /(?:^|\n)f4_sum2 [-+0-9.eE]+(?:\n|$)/.test(sum2) && /(?:^|\n)f4_sum2_par [-+0-9.eE]+(?:\n|$)/.test(sum2) && /f4_sum2_par_hex 403e000000000001/.test(sum2) && /f4_sum2_par_short 4373fbe85edc9002/.test(sum2) && /f4_sum2_par_odd8 3fc999999999999c/.test(sum2) && /f4_sum2_ones 40b0000000000000/.test(sum2) && /f4_sum2_par_ones 40b0000000000000/.test(sum2) && /f4_sum2_main_ms /.test(sum2) && /f4_sum2_par_ms /.test(sum2);
-const overflowOk = /f4_sum2_overflow fff8000000000000/.test(sum2);
-const f64Ok = sum2Only || (/f64 failed 0(?:\n|$)/.test(f64) && /f64 dot2 cancel3 3ff0000000000000/.test(f64) && /f64 dot2 n=5316 40b4c40000000000/.test(f64) && /f64 dot2 n=5318 40b4c60000000000/.test(f64) && /f64 erfcx 3ff0000000000000 3fdb5d8780f956b2/.test(f64) && /f64 erfcx_deriv 3ff0000000000000 bfd17c4e3f17c050/.test(f64) && !f64.includes("MISMATCH"));
+const sum2Ok =
+  /(?:^|\n)sum2 [-+0-9.eE]+(?:\n|$)/.test(sum2) &&
+  /(?:^|\n)sum2_par [-+0-9.eE]+(?:\n|$)/.test(sum2) &&
+  /sum2_par_hex 403e000000000001/.test(sum2) &&
+  /sum2_par_short 4373fbe85edc9002/.test(sum2) &&
+  /sum2_par_odd8 3fc999999999999c/.test(sum2) &&
+  /sum2_ones 40b0000000000000/.test(sum2) &&
+  /sum2_par_ones 40b0000000000000/.test(sum2) &&
+  /sum2_main_ms /.test(sum2) &&
+  /sum2_par_ms /.test(sum2);
+const overflowOk = /sum2_overflow fff8000000000000/.test(sum2);
+const f64Ok =
+  sum2Only ||
+  (/f64 failed 0(?:\n|$)/.test(f64) &&
+    /f64 dot2 cancel3 3ff0000000000000/.test(f64) &&
+    /f64 dot2 n=5316 40b4c40000000000/.test(f64) &&
+    /f64 dot2 n=5318 40b4c60000000000/.test(f64) &&
+    /f64 erfcx 3ff0000000000000 3fdb5d8780f956b2/.test(f64) &&
+    /f64 erfcx_deriv 3ff0000000000000 bfd17c4e3f17c050/.test(f64) &&
+    !f64.includes("MISMATCH"));
 if (!sum2Ok || !overflowOk || !f64Ok) {
   process.exitCode = 1;
-} else if (!sum2Only && !last.includes("f4_repro_sum") && !last.includes("f5_repro_sum")) {
-  process.exitCode = last.includes("adapter present") || last.includes("adapter null") || last.includes("no navigator.gpu") ? 0 : 1;
+} else if (!sum2Only && !last.includes("repro_sum") && !last.includes("repro_wgsl_sum")) {
+  process.exitCode =
+    last.includes("adapter present") ||
+    last.includes("adapter null") ||
+    last.includes("no navigator.gpu")
+      ? 0
+      : 1;
 }

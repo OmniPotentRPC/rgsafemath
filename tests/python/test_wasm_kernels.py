@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from pathlib import Path
 
 import numpy as np
@@ -88,6 +87,10 @@ def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
     assert "0xfff80000u" not in tail
     assert "outp[2] = 1u" in tail
     assert "outp[2] = 0u" in shader
+    assert "1000000u" in shader
+    assert "fn dot2(" in shader
+    assert "fn erfcx(" in shader
+    assert "fn erfcx_deriv(" in shader
     kernels = (root / "python" / "rgsafemath" / "webgpu_kernels.wgsl").read_text()
     assert "fn sum2_par_fill(" in kernels
     assert "fn sum2_par_merge(" in kernels
@@ -98,9 +101,10 @@ def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
     assert "workgroup_size(2)" not in kernels
     page = (root / "python" / "rgsafemath" / "webgpu.py").read_text()
     assert "one array at a time" not in page
-    from rgsafemath.webgpu_prog import execute, program_dot2
+    assert "fn repro_sum(" in kernels
+    assert "fn sum2(" in kernels
+    from rgsafemath.webgpu_prog import program_dot2
 
-    assert inspect.signature(execute).parameters["limit"].default == 1_000_000
     short = program_dot2([1.0] * 5316, [1.0] * 5316)
     longer = program_dot2([1.0] * 5318, [1.0] * 5318)
     assert len(short) == 25774

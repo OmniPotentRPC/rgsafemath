@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Lower the MLIR kernels to LLVM IR for wasm32-unknown-emscripten and run them.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "${ROOT}"
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+cd "${ROOT}" || exit 1
+wasm_cargo_env
 LOG="${MLIR_LOG_DIR:-${ROOT}/dist/mlir-wasm}"
 mkdir -p "${LOG}"
 
@@ -49,41 +51,8 @@ if [[ -z "${layout}" ]]; then
   layout="e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
 fi
 
-python3 - "${ROOT}/integrations/mlir/rgsafemath_kernels.mlir" "${LOG}/kernels.mlir" "${layout}" <<'PY'
-import pathlib, sys
-src, dest, layout = sys.argv[1:]
-text = pathlib.Path(src).read_text(encoding="utf-8")
-old = "module {"
-if old not in text:
-    raise SystemExit("module header not found")
-repl = (
-    'module attributes {llvm.target_triple = "wasm32-unknown-emscripten", '
-    'llvm.data_layout = "' + layout + '"} {'
-)
-text = text.replace(old, repl, 1)
-# wasm32 size_t is i32. The pack entry the C driver calls still takes i64.
-old_decl = """  func.func private @rgsafemath_repro_sum(!llvm.ptr, i64) -> f64
-  func.func private @rgsafemath_dot2(!llvm.ptr, !llvm.ptr, i64) -> f64
-  func.func private @rgsafemath_log_sum_exp_certified(!llvm.ptr, i64) -> f64
-"""
-new_decl = """  func.func private @rgsafemath_repro_sum(!llvm.ptr, i32) -> f64
-  func.func private @rgsafemath_dot2(!llvm.ptr, !llvm.ptr, i32) -> f64
-  func.func private @rgsafemath_log_sum_exp_certified(!llvm.ptr, i32) -> f64
-"""
-old_body = """    %rs = func.call @rgsafemath_repro_sum(%xptr, %n) : (!llvm.ptr, i64) -> f64
-    %dp = func.call @rgsafemath_dot2(%xptr, %yptr, %n) : (!llvm.ptr, !llvm.ptr, i64) -> f64
-    %lse = func.call @rgsafemath_log_sum_exp_certified(%yptr, %n) : (!llvm.ptr, i64) -> f64
-"""
-new_body = """    %nw = arith.trunci %n : i64 to i32
-    %rs = func.call @rgsafemath_repro_sum(%xptr, %nw) : (!llvm.ptr, i32) -> f64
-    %dp = func.call @rgsafemath_dot2(%xptr, %yptr, %nw) : (!llvm.ptr, !llvm.ptr, i32) -> f64
-    %lse = func.call @rgsafemath_log_sum_exp_certified(%yptr, %nw) : (!llvm.ptr, i32) -> f64
-"""
-if old_decl not in text or old_body not in text:
-    raise SystemExit("wasm size_t rewrite did not match the MLIR")
-text = text.replace(old_decl, new_decl, 1).replace(old_body, new_body, 1)
-pathlib.Path(dest).write_text(text, encoding="utf-8")
-PY
+python3 scripts/wasm_checks.py mlir-rewrite \
+  "${ROOT}/integrations/mlir/rgsafemath_kernels.mlir" "${LOG}/kernels.mlir" "${layout}"
 
 # index stays i64 so the published C driver (int64_t sizes) still matches.
 # Pointers follow the wasm32 data layout.
@@ -132,24 +101,5 @@ clang -O2 -std=c11 -Iinclude \
   -o "${LOG}/mlir_native" >"${LOG}/native-link.txt" 2>&1
 "${LOG}/mlir_native" | tee "${LOG}/mlir-native.json"
 
-python3 - "${LOG}/mlir-wasm.json" "${LOG}/mlir-native.json" <<'PY'
-import json, pathlib, struct, sys
-
-def load(path):
-    text = pathlib.Path(path).read_text(encoding="utf-8").strip().splitlines()[-1]
-    return json.loads(text)
-
-def bits(value):
-    return struct.pack("<d", float(value)).hex()
-
-wasm = load(sys.argv[1])
-native = load(sys.argv[2])
-if not wasm.get("mlir_ok") or not native.get("mlir_ok"):
-    raise SystemExit(f"mlir_ok wasm={wasm.get('mlir_ok')} native={native.get('mlir_ok')}")
-for key in ("mlir_cert_rate", "mlir_cert_pack"):
-    if bits(wasm[key]) != bits(native[key]):
-        raise SystemExit(f"{key} wasm {wasm[key]} native {native[key]}")
-print("mlir wasm certified kernels match native")
-print(f"mlir_cert_rate {bits(wasm['mlir_cert_rate'])}")
-print(f"mlir_cert_pack {bits(wasm['mlir_cert_pack'])}")
-PY
+python3 scripts/wasm_checks.py mlir-match \
+  "${LOG}/mlir-wasm.json" "${LOG}/mlir-native.json"

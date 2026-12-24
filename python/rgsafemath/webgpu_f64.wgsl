@@ -793,8 +793,7 @@ struct Regs {
 @group(0) @binding(0) var<storage, read> mem: array<u32>;
 @group(0) @binding(1) var<storage, read_write> outp: array<u32>;
 
-@compute @workgroup_size(1)
-fn prog_main() {
+fn binary64_prog() {
     let nins = mem[0];
     let data_off = mem[1];
     var regs: Regs;
@@ -869,3 +868,19 @@ fn prog_main() {
     outp[1] = 0u;
     outp[2] = 1u;
 }
+
+@compute @workgroup_size(1)
+fn dot2() {
+    binary64_prog();
+}
+
+@compute @workgroup_size(1)
+fn erfcx() {
+    binary64_prog();
+}
+
+@compute @workgroup_size(1)
+fn erfcx_deriv() {
+    binary64_prog();
+}
+

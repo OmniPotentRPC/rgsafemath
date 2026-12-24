@@ -1573,17 +1573,7 @@ pub(crate) mod wasm {
             return None;
         }
         let p = f64x2_mul(a, b);
-        let splitter = f64x2_splat(134_217_729.0);
-        let ca = f64x2_mul(splitter, a);
-        let cb = f64x2_mul(splitter, b);
-        let ah = f64x2_sub(ca, f64x2_sub(ca, a));
-        let al = f64x2_sub(a, ah);
-        let bh = f64x2_sub(cb, f64x2_sub(cb, b));
-        let bl = f64x2_sub(b, bh);
-        let mut err = f64x2_sub(f64x2_mul(ah, bh), p);
-        err = f64x2_add(err, f64x2_mul(ah, bl));
-        err = f64x2_add(err, f64x2_mul(al, bh));
-        let pe = f64x2_add(err, f64x2_mul(al, bl));
+        let pe = crate::simd_wasm::dekker_vec(a, b, p);
         let (s, t) = {
             let sum = f64x2_add(c, p);
             let z = f64x2_sub(sum, c);

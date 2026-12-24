@@ -2,8 +2,8 @@
 
 ``repro_sum`` and ``sum2`` use the Dawn WGSL module that matched native bits
 on lavapipe. ``repro_dot`` uses the wgpu shader that matched native bits on
-lavapipe for in-range products. ``dot2``, ``erfcx``, and ``erfcx_deriv`` use one sequential interpreter
-in ``webgpu_f64.wgsl``. Each arithmetic operation has one call site.
+lavapipe for in-range products. ``dot2``, ``erfcx``, and ``erfcx_deriv`` use one
+sequential interpreter in ``webgpu_f64.wgsl``. Each arithmetic operation has one call site.
 An inlined integer ``dot2`` dropped the Chrome device. A missing adapter
 raises ``RuntimeError``.
 This module never calls the host kernel in place of a device result.
@@ -13,6 +13,7 @@ zero-length storage buffer is not a ``vec2<u32>`` array.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import sys
@@ -32,13 +33,14 @@ _SHADER = _HERE / "webgpu_kernels.wgsl"
 _SHADER_F64 = _HERE / "webgpu_f64.wgsl"
 _RUNNER = _HERE / "webgpu_run.mjs"
 _ENTRIES = {
-    "repro_sum": ("main", _SHADER),
-    "sum2": ("sum2_main", _SHADER),
+    "repro_sum": ("repro_sum", _SHADER),
+    "sum2": ("sum2", _SHADER),
     "sum2_par": ("sum2_par", _SHADER),
-    "dot2": ("prog_main", _SHADER_F64),
-    "erfcx": ("prog_main", _SHADER_F64),
-    "erfcx_deriv": ("prog_main", _SHADER_F64),
+    "dot2": ("dot2", _SHADER_F64),
+    "erfcx": ("erfcx", _SHADER_F64),
+    "erfcx_deriv": ("erfcx_deriv", _SHADER_F64),
 }
+_F64_ENTRIES = frozenset({"dot2", "erfcx", "erfcx_deriv"})
 _probe: bool | None = None
 
 
@@ -103,16 +105,14 @@ def _as_f64_1d(values) -> np.ndarray:
 
 
 def _record_bytes(entry: str) -> int:
-    """``prog_main`` appends a status word. Other kernels stay 8 bytes."""
-    return 12 if entry == "prog_main" else 8
+    """The binary64 interpreter appends a status word. Other kernels stay 8 bytes."""
+    return 12 if entry in _F64_ENTRIES else 8
 
 
 def _decode_records(raw: bytes, count: int, entry: str) -> list[np.float64]:
     stride = _record_bytes(entry)
     if len(raw) != stride * count:
-        raise RuntimeError(
-            f"WebGPU returned {len(raw)} bytes for {count} results. {_NO_HOST}"
-        )
+        raise RuntimeError(f"WebGPU returned {len(raw)} bytes for {count} results. {_NO_HOST}")
     values: list[np.float64] = []
     for index in range(count):
         chunk = raw[index * stride : (index + 1) * stride]
@@ -132,17 +132,14 @@ def _node_dispatch(shader: Path, entry: str, payloads: list[bytes]) -> list[np.f
     paths: list[str] = []
     try:
         for payload in payloads:
-            handle = tempfile.NamedTemporaryFile(delete=False)
-            handle.write(payload)
-            handle.close()
-            paths.append(handle.name)
+            with tempfile.NamedTemporaryFile(delete=False) as handle:
+                handle.write(payload)
+                paths.append(handle.name)
         code, out, err = _run([str(shader), entry, *paths], 180)
     finally:
         for path in paths:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(path)
-            except OSError:
-                pass
     if code == 3:
         raise RuntimeError(_ABSENT)
     if code != 0:
@@ -151,9 +148,7 @@ def _node_dispatch(shader: Path, entry: str, payloads: list[bytes]) -> list[np.f
     return _decode_records(out, len(payloads), entry)
 
 
-def _browser_dispatch_many(
-    shader: Path, entry: str, payloads: list[bytes]
-) -> list[np.float64]:
+def _browser_dispatch_many(shader: Path, entry: str, payloads: list[bytes]) -> list[np.float64]:
     """Dispatch each payload on the shared browser device, in input order."""
     from .webgpu_device import dispatch_mapped, dispatch_sum2_par
 
@@ -186,11 +181,11 @@ def dispatch_many(op_name: str, arrays: list[np.ndarray]) -> list[np.float64]:
         if not device_available():
             raise RuntimeError(_ABSENT)
         got = _browser_dispatch_many(shader, entry, payloads)
-        for slot, value in zip(slots, got):
+        for slot, value in zip(slots, got, strict=True):
             results[slot] = value
         return [np.float64(item) for item in results]
     got = _node_dispatch(shader, entry, payloads)
-    for slot, value in zip(slots, got):
+    for slot, value in zip(slots, got, strict=True):
         results[slot] = value
     return [np.float64(item) for item in results]
 
@@ -239,7 +234,8 @@ def repro_dot(x, y) -> np.float64:
     use the wgpu device. A missing device raises. This function does not call
     the host dot.
     """
-    from rgsafemath.webgpu_repro import WebGPUUnavailable, repro_dot as run
+    from rgsafemath.webgpu_repro import WebGPUUnavailable
+    from rgsafemath.webgpu_repro import repro_dot as run
 
     try:
         return run(x, y)

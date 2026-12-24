@@ -18,6 +18,7 @@ except ImportError:  # Host runs of this file have no Pyodide.
 
 _CAUGHT = (RuntimeError, ValueError, TypeError, OSError, MemoryError, OverflowError, JsException)
 
+
 def _hex(value: object) -> str:
     return np.float64(value).tobytes()[::-1].hex()
 

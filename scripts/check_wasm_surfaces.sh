@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Build the wasm surfaces that this toolchain can run, and record the rest.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "${ROOT}"
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+cd "${ROOT}" || exit 1
+wasm_cargo_env
 LOG="${WASM_SURFACE_LOG_DIR:-${ROOT}/dist/wasm-surfaces}"
 mkdir -p "${LOG}"
 
@@ -205,7 +208,7 @@ if [[ -f "${LOG}/highway.o" && -n "${hwy_root}" && -f "${hwy_root}/hwy/highway.h
         -o "${LOG}/highway_wasm.js" >"${LOG}/highway-link.txt" 2>&1 \
         && node "${LOG}/highway_wasm.js" >"${LOG}/highway-run.txt" 2>&1; then
       note "highway ran"
-      cat "${LOG}/highway-run.txt" | tee -a "${LOG}/notes.txt"
+      tee -a "${LOG}/notes.txt" < "${LOG}/highway-run.txt"
     else
       note "BLOCKED highway link or run"
       tail -n 20 "${LOG}/highway-link.txt" "${LOG}/highway-run.txt" 2>/dev/null | tee -a "${LOG}/notes.txt" || true
@@ -247,14 +250,14 @@ if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >
     export CHROME=/usr/bin/google-chrome-stable
   fi
   node scripts/webgpu_chrome.mjs >"${LOG}/webgpu.txt" 2>&1 || true
-  if grep -q 'f4_sum2_overflow fff8000000000000' "${LOG}/webgpu.txt" \
-      && grep -q 'f4_sum2 ' "${LOG}/webgpu.txt" \
-      && grep -q 'f4_sum2_par 8' "${LOG}/webgpu.txt" \
-      && grep -q 'f4_sum2_par_hex 403e000000000001' "${LOG}/webgpu.txt" \
-      && grep -q 'f4_sum2_par_short 4373fbe85edc9002' "${LOG}/webgpu.txt" \
-      && grep -q 'f4_repro_sum 8' "${LOG}/webgpu.txt" \
-      && grep -q 'f5_repro_sum 1500 flags 8' "${LOG}/webgpu.txt" \
-      && grep -q 'f5_repro_dot 1 flags 8' "${LOG}/webgpu.txt" \
+  if grep -q 'sum2_overflow fff8000000000000' "${LOG}/webgpu.txt" \
+      && grep -q 'sum2 ' "${LOG}/webgpu.txt" \
+      && grep -q 'sum2_par 8' "${LOG}/webgpu.txt" \
+      && grep -q 'sum2_par_hex 403e000000000001' "${LOG}/webgpu.txt" \
+      && grep -q 'sum2_par_short 4373fbe85edc9002' "${LOG}/webgpu.txt" \
+      && grep -q 'repro_sum 8' "${LOG}/webgpu.txt" \
+      && grep -q 'repro_wgsl_sum 1500 flags 8' "${LOG}/webgpu.txt" \
+      && grep -q 'repro_dot 1 flags 8' "${LOG}/webgpu.txt" \
       && grep -q 'f64 failed 0' "${LOG}/webgpu.txt" \
       && grep -q 'f64 dot2 cancel3 3ff0000000000000' "${LOG}/webgpu.txt" \
       && grep -q 'f64 dot2 n=5316 40b4c40000000000' "${LOG}/webgpu.txt" \
@@ -266,10 +269,10 @@ if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >
     note "webgpu chrome sum2 overflow bits are fff8000000000000"
   else
     note "webgpu chrome bits did not match native rgsafemath"
-    cat "${LOG}/webgpu.txt" | tee -a "${LOG}/notes.txt"
+    tee -a "${LOG}/notes.txt" < "${LOG}/webgpu.txt"
     exit 1
   fi
-  cat "${LOG}/webgpu.txt" | tee -a "${LOG}/notes.txt"
+  tee -a "${LOG}/notes.txt" < "${LOG}/webgpu.txt"
 else
   note "webgpu chrome: google-chrome is not on PATH"
   exit 1

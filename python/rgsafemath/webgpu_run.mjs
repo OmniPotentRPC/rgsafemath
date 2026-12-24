@@ -73,9 +73,7 @@ try {
     process.exit(2);
   }
   const parallel = entryPoint === "sum2_par";
-  const entryNames = parallel
-    ? ["sum2_par_fill", "sum2_par_merge", "sum2_par_tail"]
-    : [entryPoint];
+  const entryNames = parallel ? ["sum2_par_fill", "sum2_par_merge", "sum2_par_tail"] : [entryPoint];
   const pipelines = entryNames.map((name) =>
     device.createComputePipeline({
       layout: "auto",
@@ -83,7 +81,8 @@ try {
     }),
   );
   const pipeline = pipelines[0];
-  const outBytes = entryPoint === "prog_main" ? 12 : 8;
+  const outBytes =
+    entryPoint === "dot2" || entryPoint === "erfcx" || entryPoint === "erfcx_deriv" ? 12 : 8;
   const parts = [];
   for (const input of inputs) {
     if (parallel) {

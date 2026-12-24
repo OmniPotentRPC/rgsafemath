@@ -2,8 +2,10 @@
 # Import rgsafemath.webgpu inside Pyodide in Chrome.
 # A TypeError or a bit mismatch exits 1.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+wasm_cargo_env
 LOG_DIR="${1:-${PYODIDE_WEBGPU_LOG_DIR:-${ROOT}/dist/pyodide-webgpu}}"
 mkdir -p "${LOG_DIR}"
 LOG="${LOG_DIR}/pyodide-webgpu.txt"

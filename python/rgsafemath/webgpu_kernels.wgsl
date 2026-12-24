@@ -458,7 +458,7 @@ fn store_pair(bits: vec2<u32>) {
 }
 
 @compute @workgroup_size(1)
-fn main() {
+fn repro_sum() {
     let n = arrayLength(&xs);
     var state: State;
     if (n == 0u) {
@@ -478,7 +478,7 @@ fn main() {
 // accumulator at every node, and SwiftShader's pipeline compile dropped the
 // Dawn instance ("A valid external Instance reference no longer exists").
 @compute @workgroup_size(1)
-fn sum2_main() {
+fn sum2() {
     let n = arrayLength(&xs);
     let zero = vec2<u32>(0u, 0u);
     if (n == 0u) {
@@ -500,7 +500,7 @@ fn sum2_main() {
 // points so each one inlines a single 67-limb accumulator. One entry that
 // inlines both the add and the merge drops the Dawn instance.
 // The host dispatches four workgroups of fill, then one merge, then one tail.
-// Lengths below 8 stay on sum2_main.
+// Lengths below 8 stay on sum2.
 // Lane i lives at u32 index 16 + 4*i: sum, then compensation.
 
 fn lane_at(lane: u32) -> u32 {

@@ -1,22 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+cd "${ROOT}" || exit 1
 
 PYODIDE_BUILD_VERSION="${PYODIDE_BUILD_VERSION:-0.39.4}"
 PYODIDE_VERSION="${PYODIDE_VERSION:-314.0.8}"
 MIN_RUST="1.93.0"
 
-if [[ -f /usr/local/cargo/env ]]; then
-  # shellcheck disable=SC1091
-  source /usr/local/cargo/env
-fi
-if [[ -f "${HOME}/.cargo/env" ]]; then
-  # shellcheck disable=SC1091
-  source "${HOME}/.cargo/env"
-fi
-export PATH="${HOME}/.local/bin:${PATH}"
+wasm_cargo_env
 
 if ! command -v rustup >/dev/null 2>&1; then
   echo "rustup is required to install the wasm targets" >&2
@@ -45,20 +38,8 @@ ensure_python314() {
 PY="$(ensure_python314)"
 echo "driver ${PY}"
 
-python3 - "${MIN_RUST}" <<'PY'
-import subprocess
-import sys
-
-want = tuple(int(part) for part in sys.argv[1].split("."))
-line = subprocess.check_output(["rustc", "--version"], text=True).split()
-got = tuple(int(part) for part in line[1].split(".")[:3])
-if got < want:
-    sys.exit(
-        f"rustc {line[1]} is older than {sys.argv[1]}; "
-        "Pyodide 314 needs that for wasm32-unknown-emscripten"
-    )
-print(f"rustc {line[1]}")
-PY
+python3 scripts/wasm_checks.py rustc-at-least "${MIN_RUST}" \
+  "Pyodide 314 needs that for wasm32-unknown-emscripten"
 
 rustup target add wasm32-unknown-unknown wasm32-unknown-emscripten
 

@@ -57,7 +57,7 @@ fn vmax_abs(current: v128, value: v128) -> v128 {
 
 /// Dekker product error, lane by lane. Callers have already checked the band.
 #[inline(always)]
-fn dekker_vec(a: v128, b: v128, p: v128) -> v128 {
+pub(crate) fn dekker_vec(a: v128, b: v128, p: v128) -> v128 {
     let splitter = f64x2_splat(134_217_729.0);
     let ca = f64x2_mul(splitter, a);
     let ah = f64x2_sub(ca, f64x2_sub(ca, a));

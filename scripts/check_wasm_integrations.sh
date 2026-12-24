@@ -2,10 +2,12 @@
 # Attempt each integrations/ target on WebAssembly and record the blocker.
 # A recorded blocker is not a claim that the target ran.
 # A Python file that does not parse exits 1. A Highway failure exits 1.
-set -uo pipefail
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+set -euo pipefail
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+cd "${ROOT}" || exit 1
+wasm_cargo_env
 LOG_DIR="${PYODIDE_LOG_DIR:-${ROOT}/dist/pyodide-logs}"
 mkdir -p "${LOG_DIR}"
 LOG="${LOG_DIR}/wasm_integrations.log"
@@ -38,19 +40,19 @@ rgs_probe_integration_headers "${LOG_DIR}" \
   "${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
 
 if [[ -f include/rgsafemath_highway.h ]] && command -v em++ >/dev/null 2>&1; then
-  hwy_cflags=""
+  hwy_args=()
   hwy_root=""
   if hwy_root="$(bash "${ROOT}/scripts/install_highway_headers.sh")"; then
     mkdir -p "${LOG_DIR}/hwy-inc"
     ln -sfn "${hwy_root}/hwy" "${LOG_DIR}/hwy-inc/hwy"
-    hwy_cflags="-I${LOG_DIR}/hwy-inc"
+    hwy_args=(-I"${LOG_DIR}/hwy-inc")
     note "highway headers ${hwy_root}"
   else
     note "BLOCKER highway: headers were not installed"
     exit 1
   fi
   note "highway compile attempt"
-  if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway ${hwy_cflags} \
+  if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway "${hwy_args[@]}" \
       -c integrations/highway/rgsafemath_highway.cc -o "${LOG_DIR}/highway_wasm.o" \
       >>"${LOG}" 2>&1; then
     note "highway: the translation unit compiled to ${LOG_DIR}/highway_wasm.o."
@@ -65,7 +67,7 @@ if [[ -f include/rgsafemath_highway.h ]] && command -v em++ >/dev/null 2>&1; the
     fi
     lib="${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
     if [[ -s "${targets}" && -f "${lib}" ]]; then
-      if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway ${hwy_cflags} \
+      if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway "${hwy_args[@]}" \
           -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
           integrations/highway/rgsafemath_highway.cc \
           integrations/highway/test_highway_rgsafemath.cc \

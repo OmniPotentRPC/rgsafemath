@@ -3,23 +3,16 @@
 # handler, and run the CPU stable-ABI kernels through the wasm shim.
 # A missing compiler, header, or library fails this script.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+cd "${ROOT}" || exit 1
+wasm_cargo_env
 
 if [[ -f "${HOME}/emsdk/emsdk_env.sh" ]]; then
   # shellcheck disable=SC1091
   source "${HOME}/emsdk/emsdk_env.sh" >/dev/null
 fi
-if [[ -f /usr/local/cargo/env ]]; then
-  # shellcheck disable=SC1091
-  source /usr/local/cargo/env
-fi
-if [[ -f "${HOME}/.cargo/env" ]]; then
-  # shellcheck disable=SC1091
-  source "${HOME}/.cargo/env"
-fi
-export PATH="${HOME}/.local/bin:${PATH}"
 
 LOG_DIR="${PYODIDE_LOG_DIR:-${ROOT}/dist/pyodide-logs}"
 WORK="${ROOT}/dist/wasm-gap"
@@ -90,20 +83,7 @@ if [[ -z "${XLA_INC}" || -z "${TORCH_INC}" ]]; then
       'jaxlib==0.12.2' 'torch==2.16.0' -d "${WORK}/wheels" \
       >"${LOG_DIR}/wheel-download.log" 2>&1 || fail "could not download jaxlib 0.12.2 and torch 2.16.0"
   fi
-  python3 - "${WORK}" <<'PY'
-import glob, os, sys, zipfile
-work = sys.argv[1]
-os.makedirs(os.path.join(work, "jaxlib"), exist_ok=True)
-os.makedirs(os.path.join(work, "torch"), exist_ok=True)
-for wheel in glob.glob(os.path.join(work, "wheels", "*.whl")):
-    name = os.path.basename(wheel)
-    dest = os.path.join(work, "jaxlib" if name.startswith("jaxlib") else "torch")
-    with zipfile.ZipFile(wheel) as zf:
-        for info in zf.infolist():
-            if "/include/" in info.filename or info.filename.startswith("jaxlib/include") or info.filename.startswith("torch/include"):
-                zf.extract(info, dest)
-print("headers extracted")
-PY
+  python3 scripts/wasm_checks.py extract-headers "${WORK}"
   if [[ -z "${XLA_INC}" ]]; then
     XLA_INC="$(find "${WORK}/jaxlib" -type d -path '*/jaxlib/include' -print -quit)"
   fi
@@ -192,58 +172,8 @@ em++ "${COMMON[@]}" -std=c++17 -Iinclude -Iintegrations/wasm_gap -I"${TORCH_INC}
   || fail "Torch stable ABI shim link failed"
 node "${WORK}/torch_stable.js" >"${LOG_DIR}/torch-run.txt" || fail "Torch stable ABI shim run failed"
 
-python3 - "${LOG_DIR}/native-bits.txt" "${LOG_DIR}/jax-run.txt" "${LOG_DIR}/torch-run.txt" <<'PY'
-import sys
-native = {}
-for line in open(sys.argv[1]):
-    line = line.strip()
-    if not line or line.startswith("note ") or line.startswith("called "):
-        continue
-    key, _, rest = line.partition(" ")
-    native[key] = rest
-required = {
-    sys.argv[2]: [
-        "sum2", "sum2_overflow", "repro_sum", "sum2_rows", "repro_sum_rows",
-        "dot2_rows", "repro_dot_rows", "erfcx", "erfcx_deriv", "lambert_w0",
-        "log_sum_exp", "log_sum_exp_rows", "ozaki2", "ozaki2_batch", "dot2", "repro_dot",
-    ],
-    sys.argv[3]: [
-        "sum2", "sum2_overflow", "repro_sum", "dot2", "repro_dot", "erfcx",
-        "erfcx_deriv", "lambert_w0", "log_sum_exp", "ozaki2", "gemm_residual", "sum2_bf16",
-    ],
-}
-notes = {
-    sys.argv[2]: "note XLA FFI handler ABI, not a JAX runtime",
-    sys.argv[3]: "note stable ABI shim; libtorch did not run",
-}
-fail = 0
-for path, keys in required.items():
-    text = open(path).read()
-    if notes[path] not in text:
-        print("missing note in", path)
-        fail = 1
-    got = {}
-    for line in text.splitlines():
-        if line.startswith("note ") or line.startswith("called ") or not line.strip():
-            continue
-        key, _, rest = line.partition(" ")
-        got[key] = rest
-    for key in keys:
-        if key not in got:
-            print("missing", key, "in", path)
-            fail = 1
-        elif got[key] != native.get(key):
-            print("mismatch", key)
-            print(" native", native.get(key))
-            print(" wasm  ", got[key])
-            fail = 1
-        else:
-            print("match", path.rsplit("/", 1)[-1], key, got[key])
-if "note cuda compiled 0" not in open(sys.argv[3]).read():
-    print("cuda was compiled into the stable ABI object")
-    fail = 1
-sys.exit(fail)
-PY
+python3 scripts/wasm_checks.py ffi-bits \
+  "${LOG_DIR}/native-bits.txt" "${LOG_DIR}/jax-run.txt" "${LOG_DIR}/torch-run.txt"
 
 GEN="${WORK}/capnp-gen"
 rm -rf "${GEN}"
@@ -268,23 +198,7 @@ em++ "${COMMON[@]}" -std=c++20 -DCAPNP_LITE -Iinclude -I"${SCHEMA_DIR}" -I"${WAS
   || fail "wasm capnp test failed to link"
 node "${WORK}/capnp.js" >"${LOG_DIR}/capnp-run.txt" || fail "wasm capnp test failed"
 
-python3 - "${LOG_DIR}/capnp-native.txt" "${LOG_DIR}/capnp-run.txt" <<'PY'
-import json, sys
-def last(path):
-    lines = [line for line in open(path) if line.startswith("{")]
-    if not lines:
-        raise SystemExit("no json in " + path)
-    return json.loads(lines[-1])
-native = last(sys.argv[1])
-wasm = last(sys.argv[2])
-if not native["capnp_ok"] or not wasm["capnp_ok"]:
-    raise SystemExit("capnp_ok is false")
-for key in ("ref_hex", "fwd_hex", "rev_hex"):
-    if native[key] != wasm[key]:
-        raise SystemExit(f"{key} native {native[key]} wasm {wasm[key]}")
-if native["ref_hex"] != native["fwd_hex"] or native["ref_hex"] != native["rev_hex"]:
-    raise SystemExit("serialized merge does not match the reference")
-print("capnp match", native["ref_hex"], "frame_bytes", wasm["frame_bytes"])
-PY
+python3 scripts/wasm_checks.py capnp-match \
+  "${LOG_DIR}/capnp-native.txt" "${LOG_DIR}/capnp-run.txt"
 
 echo "capnp, XLA FFI handlers, and the Torch stable ABI shim passed"

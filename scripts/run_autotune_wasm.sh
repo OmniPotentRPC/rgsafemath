@@ -2,9 +2,11 @@
 # Run the CPU autotune correctness gates on wasm32 kernels.
 # The CUDA tuner is refused: it is not a WebAssembly object.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "${ROOT}"
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+cd "${ROOT}" || exit 1
+wasm_cargo_env
 LOG="${AUTOTUNE_LOG_DIR:-${ROOT}/dist/autotune-wasm}"
 mkdir -p "${LOG}"
 

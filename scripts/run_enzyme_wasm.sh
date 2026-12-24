@@ -2,9 +2,11 @@
 # Differentiate integrations/enzyme/test_enzyme_ad.cpp for wasm32 and run it.
 # Compare the printed derivatives with a native Enzyme run of the same test.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "${ROOT}"
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+cd "${ROOT}" || exit 1
+wasm_cargo_env
 LOG="${ENZYME_LOG_DIR:-${ROOT}/dist/enzyme-wasm}"
 mkdir -p "${LOG}"
 
@@ -87,32 +89,5 @@ clang++-18 -O2 -std=c++20 --gcc-install-dir="${gcc_dir}" \
   -o "${LOG}/enzyme_native" -lm >"${LOG}/native-link.txt" 2>&1
 "${LOG}/enzyme_native" | tee "${LOG}/enzyme-native.json"
 
-python3 - "${LOG}/enzyme-wasm.json" "${LOG}/enzyme-native.json" <<'PY'
-import json, math, pathlib, struct, sys
-
-def load(path):
-    text = pathlib.Path(path).read_text(encoding="utf-8").strip().splitlines()[-1]
-    return json.loads(text)
-
-def bits(value):
-    return struct.pack("<d", float(value)).hex()
-
-wasm = load(sys.argv[1])
-native = load(sys.argv[2])
-if not wasm.get("enzyme_ok") or not native.get("enzyme_ok"):
-    raise SystemExit(f"enzyme_ok wasm={wasm.get('enzyme_ok')} native={native.get('enzyme_ok')}")
-keys = (
-    "d_alpha_rev",
-    "d_alpha_fwd",
-    "d_beta_rev",
-    "d_beta_fwd",
-    "d_erfcx_enzyme_rev",
-    "d_erfcx_enzyme_fwd",
-)
-for key in keys:
-    if not math.isfinite(wasm[key]) or bits(wasm[key]) != bits(native[key]):
-        raise SystemExit(f"{key} wasm {wasm[key]} native {native[key]}")
-print("enzyme wasm derivatives match native")
-for key in keys:
-    print(f"{key} {bits(wasm[key])}")
-PY
+python3 scripts/wasm_checks.py enzyme-match \
+  "${LOG}/enzyme-wasm.json" "${LOG}/enzyme-native.json"

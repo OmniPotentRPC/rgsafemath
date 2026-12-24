@@ -23,24 +23,32 @@ import ctypes
 import math
 import os
 import pathlib
+import sys
 
 import numpy as np
-import torch
 
 import rgsafemath as _sm
-from rgsafemath import torch_autograd as _rgs_autograd
-from rgsafemath.torch_contract import (
-    DTYPE_POLICY,
-    DeviceContractError,
-    check_tensors,
-    install_tensor_kind_hooks,
-    prepare_compute,
-    reduction_dtype,
-    resolve_views,
-)
+from rgsafemath._platform import refuse_cuda_stable_library, require_gpu
 
-# Patched before register_autograd so torch.func sees setup_context and jvp.
-_rgs_autograd.install()
+# Pyodide does not ship Torch. The CUDA entry point still has to import,
+# and it raises before any library search. The schema bindings below need Torch.
+_WASM = sys.platform == "emscripten"
+if not _WASM:
+    import torch
+
+    from rgsafemath import torch_autograd as _rgs_autograd
+    from rgsafemath.torch_contract import (
+        DTYPE_POLICY,
+        DeviceContractError,
+        check_tensors,
+        install_tensor_kind_hooks,
+        prepare_compute,
+        reduction_dtype,
+        resolve_views,
+    )
+
+    # Patched before register_autograd so torch.func sees setup_context and jvp.
+    _rgs_autograd.install()
 
 _STABLE_LOADED = False
 _STABLE_HAS_CUDA = False
@@ -76,18 +84,25 @@ def _load_stable_library() -> None:
     if not path.is_file():
         raise FileNotFoundError(f"RGSAFEMATH_STABLE_LIB={env_path} is not a file")
     resolved = str(path.resolve())
+    if _WASM:
+        lib = ctypes.CDLL(resolved)
+        lib.rgsafemath_stable_cuda_compiled.restype = ctypes.c_int
+        lib.rgsafemath_stable_cuda_compiled.argtypes = []
+        refuse_cuda_stable_library(int(lib.rgsafemath_stable_cuda_compiled()) != 0)
+        return
     torch.ops.load_library(resolved)
     lib = ctypes.CDLL(resolved)
     lib.rgsafemath_stable_cuda_compiled.restype = ctypes.c_int
     lib.rgsafemath_stable_cuda_compiled.argtypes = []
     _STABLE_HAS_CUDA = int(lib.rgsafemath_stable_cuda_compiled()) != 0
+    refuse_cuda_stable_library(_STABLE_HAS_CUDA)
     _STABLE_LIB_PATH = resolved
     _STABLE_LOADED = True
 
 
 def _define_op(qualname: str):
     """Register a Python custom op only when the C++ library did not."""
-    if _STABLE_LOADED:
+    if _WASM or _STABLE_LOADED:
 
         def _keep(fn):
             return fn
@@ -97,6 +112,12 @@ def _define_op(qualname: str):
 
 
 def _register_fake(op, qualname: str):
+    if _WASM:
+
+        def _deco(fn):
+            return fn
+
+        return _deco
     if _STABLE_LOADED:
 
         def _deco(fn):
@@ -108,6 +129,8 @@ def _register_fake(op, qualname: str):
 
 
 def _register_autograd(op, qualname: str, backward, setup_context) -> None:
+    if _WASM:
+        return
     if _STABLE_LOADED:
         torch.library.register_autograd(qualname, backward, setup_context=setup_context)
         return
@@ -115,6 +138,8 @@ def _register_autograd(op, qualname: str, backward, setup_context) -> None:
 
 
 def _register_vmap(op, qualname: str, fn) -> None:
+    if _WASM:
+        return
     torch.library.register_vmap(qualname if _STABLE_LOADED else op, fn)
 
 
@@ -135,7 +160,12 @@ _CUDA_LIB: ctypes.CDLL | None = None
 
 
 def register_cuda_ops(lib_path: str | os.PathLike | None = None) -> str:
-    """Load `librgsafemath_cuda_ops.so` for zero-host-copy CUDA execution."""
+    """Load `librgsafemath_cuda_ops.so` for zero-host-copy CUDA execution.
+
+    WebAssembly raises ``RuntimeError`` before the search. CUDA and HIP are
+    not compiled into that build.
+    """
+    require_gpu("CUDA")
     global _CUDA_LIB
     if lib_path is None:
         lib_path = os.environ.get("RGSAFEMATH_CUDA_OPS_LIB")
@@ -1158,9 +1188,9 @@ def _opaque_to_dynamo(fn):
     those calls return bools. ``allow_in_graph`` keeps the function opaque
     to Dynamo. AOTAutograd still traces it, and export still sees the C++ op.
     """
-    if _STABLE_LOADED:
-        return torch.compiler.allow_in_graph(fn)
-    return fn
+    if _WASM or not _STABLE_LOADED:
+        return fn
+    return torch.compiler.allow_in_graph(fn)
 
 
 sum2_op = _opaque_to_dynamo(sum2_op)
@@ -1189,22 +1219,22 @@ _register_vmap(
     gemm_exact_residual_op, "rgsafemath::gemm_exact_residual", _gemm_exact_residual_vmap
 )
 
-_KIND_HOOK_NOTES = install_tensor_kind_hooks(
-    (
-        "sum2",
-        "repro_sum",
-        "dot2",
-        "repro_dot",
-        "erfcx",
-        "erfcx_deriv",
-        "lambert_w0",
-        "log_sum_exp",
-        "ozaki2_matmul",
-        "gemm_exact_residual",
+if not _WASM:
+    _KIND_HOOK_NOTES = install_tensor_kind_hooks(
+        (
+            "sum2",
+            "repro_sum",
+            "dot2",
+            "repro_dot",
+            "erfcx",
+            "erfcx_deriv",
+            "lambert_w0",
+            "log_sum_exp",
+            "ozaki2_matmul",
+            "gemm_exact_residual",
+        )
     )
-)
-
-_rgs_autograd.restore()
+    _rgs_autograd.restore()
 
 sum2 = sum2_op
 repro_sum = repro_sum_op

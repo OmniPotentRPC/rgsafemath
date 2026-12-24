@@ -20,10 +20,34 @@ import math
 import operator
 import os
 import pathlib
+import sys
 from typing import Literal
 
-import jax
-import jax.numpy as jnp
+# Pyodide has no JAX package. A CUDA registration still has to import and
+# raise before any library search, so the import is native-only.
+if sys.platform != "emscripten":
+    import jax
+    import jax.numpy as jnp
+
+from rgsafemath._platform import require_gpu
+
+
+class _SkippedJvp:
+    def __init__(self, function):
+        self.function = function
+
+    def __call__(self, *args, **kwargs):
+        return self.function(*args, **kwargs)
+
+    def defjvp(self, jvp):
+        return jvp
+
+
+def _custom_jvp(fn):
+    if sys.platform == "emscripten":
+        return _SkippedJvp(fn)
+    return jax.custom_jvp(fn)
+
 
 _REGISTERED_PLATFORMS: set[str] = set()
 _REGISTERED_TARGETS: dict[str, set[str]] = {}
@@ -141,9 +165,11 @@ def register_xla_ffi(
     `rgsafemath_jax_cuda_ffi_register`, so host handlers are never bound onto
     CUDA. Targets are registered under the platform string the CUDA device
     actually reports.
+    On WebAssembly a CUDA platform raises ``RuntimeError`` before that search.
     """
     cuda = _is_cuda_platform(platform)
     if cuda:
+        require_gpu("JAX CUDA XLA FFI")
         resolved_path = _discover_cuda_ffi_lib(lib_path)
         names = _CUDA_TARGETS
         platform = _cuda_runtime_platform()
@@ -275,7 +301,7 @@ def _normalize_axes(
 # ---------------------------------------------------------------------------
 # Row-batched primitives (jit + nested vmap + custom_jvp / grad)
 # ---------------------------------------------------------------------------
-@jax.custom_jvp
+@_custom_jvp
 def _repro_sum_rows(x: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(x.shape[:-1], jnp.float64)
     return jax.ffi.ffi_call(
@@ -292,7 +318,7 @@ def _repro_sum_rows_jvp(primals, tangents):
     return _repro_sum_rows(x), jnp.sum(dx, axis=-1)
 
 
-@jax.custom_jvp
+@_custom_jvp
 def _sum2_rows(x: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(x.shape[:-1], jnp.float64)
     return jax.ffi.ffi_call(
@@ -309,7 +335,7 @@ def _sum2_rows_jvp(primals, tangents):
     return _sum2_rows(x), jnp.sum(dx, axis=-1)
 
 
-@jax.custom_jvp
+@_custom_jvp
 def _repro_dot_rows(x: jax.Array, y: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(x.shape[:-1], jnp.float64)
     return jax.ffi.ffi_call(
@@ -326,7 +352,7 @@ def _repro_dot_rows_jvp(primals, tangents):
     return _repro_dot_rows(x, y), jnp.sum(dx * y + x * dy, axis=-1)
 
 
-@jax.custom_jvp
+@_custom_jvp
 def _dot2_rows(x: jax.Array, y: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(x.shape[:-1], jnp.float64)
     return jax.ffi.ffi_call(
@@ -475,7 +501,7 @@ def repro_dot(
 # ---------------------------------------------------------------------------
 # 2. erfcx (single-branch Mobius (11,11) XLA FFI + EFT/asymptotic JVP/VJP)
 # ---------------------------------------------------------------------------
-@jax.custom_jvp
+@_custom_jvp
 def _erfcx_ffi(x64: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(x64.shape, jnp.float64)
     return jax.ffi.ffi_call(
@@ -504,7 +530,7 @@ def erfcx(x: jax.Array) -> jax.Array:
 # ---------------------------------------------------------------------------
 # 3. lambert_w0 (Puiseux-EFT XLA FFI + singularity-free JVP/VJP)
 # ---------------------------------------------------------------------------
-@jax.custom_jvp
+@_custom_jvp
 def _lambert_w0_ffi(z64: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(z64.shape, jnp.float64)
     return jax.ffi.ffi_call(
@@ -532,7 +558,7 @@ def lambert_w0(z: jax.Array) -> jax.Array:
 # ---------------------------------------------------------------------------
 # 4. log_sum_exp (Blanchard-Higham-Higham XLA FFI + overflow-free softmax JVP)
 # ---------------------------------------------------------------------------
-@jax.custom_jvp
+@_custom_jvp
 def _log_sum_exp_ffi(x64: jax.Array) -> jax.Array:
     # Rows kernel reduces the last axis. Its output rank is input rank minus 1.
     out_type = jax.ShapeDtypeStruct(x64.shape[:-1], jnp.float64)
@@ -567,7 +593,7 @@ def log_sum_exp(x: jax.Array) -> jax.Array:
 # ---------------------------------------------------------------------------
 # 5. ozaki2_matmul (Ozaki Scheme II CRT GEMM inside XLA + custom_jvp)
 # ---------------------------------------------------------------------------
-@jax.custom_jvp
+@_custom_jvp
 def _ozaki2_matmul_ffi(a64: jax.Array, b64: jax.Array) -> jax.Array:
     if a64.ndim < 2 or b64.ndim < 2:
         raise ValueError(

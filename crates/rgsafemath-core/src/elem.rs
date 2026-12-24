@@ -10,7 +10,9 @@
 //!
 //! - [`ln_certified`], [`ln_reduced`] and [`ln1p_certified`]: a 128-entry table
 //!   reduces the argument exactly to `|r| <= 2^-7`, followed by a short series
-//! - [`exp_certified`]: 32-entry `2^(j/32)` table and a degree-6 Sollya polynomial,
+//!   (Tang 1990, <https://doi.org/10.1145/98267.98294>)
+//! - [`exp_certified`]: 32-entry `2^(j/32)` table (Tang 1989,
+//!   <https://doi.org/10.1145/63522.214389>) and a degree-6 Sollya polynomial,
 //!   with a Boldo--Melquiond round-to-odd step for subnormal results
 //! - [`expm1_certified`]: the same table with a degree-7 polynomial
 //! - [`atan_certified`]: 33-entry `atan(i/32)` table and a degree-9 polynomial
@@ -112,7 +114,7 @@ pub const LN2_LO: f64 = f64::from_bits(0x3c7a_bc9e_3b39_803f);
 const _: () = assert!(core::f64::consts::LN_2.to_bits() == LN2_HI.to_bits());
 
 // ============================================================================
-// Table-driven double-double logarithm
+// Table-driven double-double logarithm, after Tang (1990, doi:10.1145/98267.98294)
 // ============================================================================
 
 /// `ln(2)` on a multiple of `2^-42`, so that `k * LN2_42_HI + L_hi` is exact for
@@ -291,9 +293,10 @@ fn ln_argument(z: f64, inv: f64) -> f64 {
     (zh * inv - 1.0) + (z - zh) * inv
 }
 
-/// `ln(x)` for finite `x > 0` as an unevaluated sum.
+/// `(t, t_lo, r)` with `ln(x) = t + t_lo + ln(1 + r)` and `|r| <= 2^-7`, for finite
+/// `x > 0`. `t` and `r` have no rounding error, and `t + t_lo` has one rounding.
 #[inline(always)]
-pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
+pub(crate) fn ln_reduce(x: f64) -> (f64, f64, f64) {
     const TWO54: f64 = 18_014_398_509_481_984.0;
     let mut ix = x.to_bits();
     let mut k = 0i64;
@@ -307,11 +310,18 @@ pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
     let z = f64::from_bits(ix.wrapping_sub(tmp & 0xfff0_0000_0000_0000));
     let (inv, l_hi, l_lo) = LN_TABLE[((tmp >> 45) & 127) as usize];
     let kf = k as f64;
-    ln_tail(
+    (
         kf * LN2_42_HI + f64::from_bits(l_hi),
         kf * LN2_42_LO + f64::from_bits(l_lo),
         ln_argument(z, inv),
     )
+}
+
+/// `ln(x)` for finite `x > 0` as an unevaluated sum.
+#[inline(always)]
+pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
+    let (t_hi, t_lo, r) = ln_reduce(x);
+    ln_tail(t_hi, t_lo, r)
 }
 
 /// `ln(1 + t + t_lo)` as an unevaluated sum, for finite `t + t_lo > -1` with
@@ -402,7 +412,9 @@ pub const ATAN_POLY_REL_BOUND: f64 = 2.0e-22;
 /// of this module and the special functions built on them. It is not a proved bound.
 pub const ELEM_CERTIFIED_MAX_ULP: f64 = 0.52;
 
-/// `32 / ln(2)` for Cody--Waite range reduction `k = round(x * 32 / ln(2))`.
+/// `32 / ln(2)` for the Cody--Waite range reduction `k = round(x * 32 / ln(2))`
+/// (Cody and Waite, Software Manual for the Elementary Functions, Prentice-Hall 1980, with a
+/// notice at <https://doi.org/10.1016/0096-0551(81)90076-x>).
 const INV_LN2_32: f64 = f64::from_bits(0x4047_1547_652b_82fe);
 /// High 33-bit part of `ln(2)/32` (bottom 20 mantissa bits zero -> `k * LN2_32_HI` is bit-exact).
 const LN2_32_HI: f64 = f64::from_bits(0x3f96_2e42_ff00_0000);
@@ -672,13 +684,11 @@ pub(crate) fn exp_dd(x: f64) -> (f64, f64) {
     (hi * scale, lo * scale)
 }
 
-/// Unevaluated product `exp(x) = (T + T_lo) * (1 + p + p_lo)` for `|x| <= 708`, where
-/// `T = 2^(k / 32)` and `p` is `expm1` of the reduced argument.
-///
-/// Returns `((T, T_lo), (p, p_lo))`. `p` carries the square term of the series
-/// exactly, which [`exp_dd`] does not.
+/// `(k, (p, p_lo))` with `exp(x) = 2^(k / 32) (1 + p + p_lo)`, for `|x| <= 2048`. `p` is
+/// `expm1` of the reduced argument and carries the square term of the series exactly,
+/// which [`exp_dd`] does not.
 #[inline(always)]
-fn exp_split(x: f64) -> ((f64, f64), (f64, f64)) {
+fn exp_reduce(x: f64) -> (i64, (f64, f64)) {
     let k = round_to_i64(x * INV_LN2_32);
     let kf = k as f64;
     let r_hi = x - kf * LN2_32_HI;
@@ -699,20 +709,42 @@ fn exp_split(x: f64) -> ((f64, f64), (f64, f64)) {
     let (h, h_lo) = two_prod_fma(0.5 * r, r);
     let (p, p_err) = fast_two_sum(r, h);
     let p_lo = p_err + ((h_lo + (r * r) * (r * q)) + (dr + dr * r));
+    (k, (p, p_lo))
+}
 
+/// Unevaluated product `exp(x) = (T + T_lo) * (1 + p + p_lo)` for `|x| <= 708`, with
+/// `T = 2^(k / 32)` and `p` from [`exp_reduce`].
+#[inline(always)]
+fn exp_split(x: f64) -> ((f64, f64), (f64, f64)) {
+    let (k, p) = exp_reduce(x);
     let scale = pow2_normal((k >> 5) as i32);
     let [th, tl] = EXP2.pairs[(k & 31) as usize];
-    ((th * scale, tl * scale), (p, p_lo))
+    ((th * scale, tl * scale), p)
+}
+
+/// `(T + T_lo) * (1 + p + p_lo)` as an unevaluated sum.
+#[inline(always)]
+fn exp_product((t, t_lo): (f64, f64), (p, p_lo): (f64, f64)) -> (f64, f64) {
+    let (m, m_err) = two_prod_fma(t, p);
+    let m_lo = m_err + (t * p_lo + t_lo * p);
+    let (s, s_lo) = fast_two_sum(t, m);
+    fast_two_sum(s, s_lo + (m_lo + t_lo))
 }
 
 /// `exp(x)` as an unevaluated sum for `|x| <= 708`.
 #[inline(always)]
 pub(crate) fn exp_fine_dd(x: f64) -> (f64, f64) {
-    let ((t, t_lo), (p, p_lo)) = exp_split(x);
-    let (m, m_err) = two_prod_fma(t, p);
-    let m_lo = m_err + (t * p_lo + t_lo * p);
-    let (s, s_lo) = fast_two_sum(t, m);
-    fast_two_sum(s, s_lo + (m_lo + t_lo))
+    let (t, p) = exp_split(x);
+    exp_product(t, p)
+}
+
+/// `exp(x) = (hi + lo) * 2^m` for `|x| <= 2048`, with a relative error of about `2^-73`.
+/// That of [`exp_dd_unscaled`] is `2^-62`.
+#[inline(always)]
+pub(crate) fn exp_fine_unscaled(x: f64) -> ((f64, f64), i32) {
+    let (k, p) = exp_reduce(x);
+    let [th, tl] = EXP2.pairs[(k & 31) as usize];
+    (exp_product((th, tl), p), (k >> 5) as i32)
 }
 
 /// `exp(x) - 1` as an unevaluated sum for `|x| <= 708`.

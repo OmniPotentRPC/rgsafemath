@@ -7,9 +7,9 @@
 //! failure modes identified in Kahan's *How Futile are Mindless Assessments of
 //! Roundoff in Floating-Point Computation?* and SIAM SISC/SIMAX literature:
 //!
-//! - **Blue (1978) / Kahan Sec.1**: [`blue_norm2`] - overflow/underflow-free
-//!   exact power-of-two scaled Euclidean norm across the entire IEEE-754 range
-//!   (including `1e308` and subnormals `1e-320`).
+//! - **Blue (ACM TOMS 1978, DOI: 10.1145/355769.355771) / Kahan Sec.1**: [`blue_norm2`] -
+//!   overflow/underflow-free exact power-of-two scaled Euclidean norm across the
+//!   entire IEEE-754 range (including `1e308` and subnormals `1e-320`).
 //! - **Kahan Sec.12**: [`angle_rad`], [`acute_angle_rad`] - singularity-free
 //!   `2 * atan2(|| ||y|| x - ||x|| y ||, || ||y|| x + ||x|| y ||)` with full
 //!   53-bit precision down to `1e-16` rad (where `acos(dot)` loses half its bits).
@@ -19,7 +19,8 @@
 //! - **Machler (2012) & Kahan Sec.6/Sec.8**: [`log1mexp`], [`log_sinh_positive`],
 //!   [`asinc_certified`], [`asinc_deriv_certified`] - cancellation-free
 //!   `ln(1 - exp(-a))`, `ln(sinh(x))`, and `arccos(x) / sqrt((1-x)(1+x))` + analytic derivative.
-//! - **Chan, Golub & LeVeque (1983) / Higham *ASNA* Sec.1.9**: [`WelfordState`],
+//! - **Chan, Golub & LeVeque (The American Statistician 1983, DOI:
+//!   10.1080/00031305.1983.10483115) / Higham *ASNA* Sec.1.9**: [`WelfordState`],
 //!   [`welford_stats`], [`chan_merge`] - guaranteed non-negative single-pass
 //!   and parallel variance decomposition.
 //! - **Higham, Pranesh & Zounon (SIAM SISC 2019, DOI: 10.1137/18M1229511)**:
@@ -31,14 +32,15 @@
 //!   EFT-compensated discriminant + Citardauq roots.
 //! - **Kahan (2000)**: [`kahan_triangle_area`] - needle-like triangle Heron area
 //!   with overflow/underflow scaling.
-//! - **Graillat, Langlois & Louvet (2009)**: [`comp_horner`] - EFT-compensated
-//!   Horner polynomial evaluation (~106-bit effective intermediate precision).
+//! - **Graillat, Langlois & Louvet (Japan J. Indust. Appl. Math. 2009, DOI:
+//!   10.1007/BF03186531)**: [`comp_horner`] - EFT-compensated Horner polynomial
+//!   evaluation (~106-bit effective intermediate precision).
 //! - **Baudin & Smith (2012, arXiv:1210.4539)**: [`robust_complex_div`] -
 //!   overflow/underflow-safe complex division.
 //! - **Anderson (ACM TOMS 2017, Algorithm 978, DOI: 10.1145/3061665)**:
 //!   [`safe_givens`] - safe-scaled Givens rotation (`DLARTG`).
-//! - **Bjorck & Paige (SIAM SIMAX 1992) / Giraud, Gratton & Langou (2005)**:
-//!   [`mgs2_reorthogonalize`] - two-pass DGKS reorthogonalized MGS with
+//! - **Bjorck & Paige (SIAM SIMAX 1992, DOI: 10.1137/0613015) / Giraud, Gratton &
+//!   Langou (2005)**: [`mgs2_reorthogonalize`] - two-pass DGKS reorthogonalized MGS with
 //!   `O(u)` orthogonality even for `kappa(A) ~ 1e12`.
 
 use alloc::vec;
@@ -87,7 +89,12 @@ fn sqrt_f64_software(x: f64) -> f64 {
         return f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000);
     }
     if x < 0.0 {
-        return -f64::NAN;
+        // The NaN of an invalid operation is the one of the processor: x86 sets its sign bit.
+        return if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+            -f64::NAN
+        } else {
+            f64::NAN
+        };
     }
     if x == 0.0 || x.is_infinite() {
         return x;
@@ -3433,12 +3440,13 @@ mod tests {
             f64::from_bits(0xfff8_0000_0000_0001),
         ];
         for x in samples {
-            assert_eq!(
-                sqrt_f64_software(x).to_bits(),
-                x.sqrt().to_bits(),
-                "sqrt {:016x}",
-                x.to_bits()
-            );
+            let got = sqrt_f64_software(x);
+            let expect = x.sqrt();
+            // WebAssembly f64.sqrt canonicalizes a NaN payload and its sign bit.
+            if cfg!(target_os = "emscripten") && got.is_nan() && expect.is_nan() {
+                continue;
+            }
+            assert_eq!(got.to_bits(), expect.to_bits(), "sqrt {:016x}", x.to_bits());
         }
     }
 
@@ -3585,6 +3593,11 @@ mod tests {
     }
 
     #[test]
+    // The scalar references are only compared inside the x86_64 blocks.
+    #[cfg_attr(
+        not(all(feature = "std", target_arch = "x86_64")),
+        allow(unused_variables)
+    )]
     fn cross_isa_blue_norm2_and_angles_bit_exact() {
         let mut lengths: Vec<usize> = (0..=67).collect();
         lengths.extend_from_slice(&[127, 128, 129, 257]);

@@ -2541,6 +2541,25 @@ fn execute_planned_product(
     Ok(out)
 }
 
+#[cfg(feature = "std")]
+fn monotonic_start() -> Option<std::time::Instant> {
+    // `wasm32-unknown-unknown` has no monotonic clock, and `Instant::now`
+    // panics there. Emscripten does have one.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        None
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        Some(std::time::Instant::now())
+    }
+}
+
+#[cfg(feature = "std")]
+fn monotonic_elapsed_ns(started: Option<std::time::Instant>) -> u128 {
+    started.map(|start| start.elapsed().as_nanos()).unwrap_or(0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_planned_product_into(
     a: &[f64],
@@ -2561,9 +2580,9 @@ fn execute_planned_product_into(
         let arm = crate::dispatch::global_dispatcher_select_for(phi, crt_eligible, || {
             prefers_sparse_low_byte(a, b, m, k, n, plan)
         });
-        let started = std::time::Instant::now();
+        let started = monotonic_start();
         execute_exact_arm_into(a, b, m, k, n, arm, out)?;
-        crate::dispatch::global_dispatcher_observe(arm, phi, started.elapsed().as_nanos());
+        crate::dispatch::global_dispatcher_observe(arm, phi, monotonic_elapsed_ns(started));
         Ok(())
     }
     #[cfg(not(feature = "std"))]

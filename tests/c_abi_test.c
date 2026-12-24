@@ -161,6 +161,37 @@ int main(void) {
     CHECK(fabs(rgsafemath_log1mexp(a_small) - (log(a_small) - 0.5 * a_small)) < 1e-14);
     CHECK(fabs(rgsafemath_log_sinh_positive(1000.0) - (1000.0 - log(2.0))) < 1e-12);
 
+    /* Functions behind error bars and tests */
+    CHECK(rgsafemath_ln_gamma_certified(2.0) == 0.0);
+    CHECK(fabs(rgsafemath_ln_gamma_certified(6.0) - log(120.0)) < 1e-15);
+    CHECK(rgsafemath_ln_gamma_certified(-3.0) == HUGE_VAL);
+    CHECK(rgsafemath_normal_cdf_certified(0.0) == 0.5);
+    CHECK(rgsafemath_normal_cdf_certified(-2.0) == rgsafemath_normal_sf_certified(2.0));
+    CHECK(fabs(rgsafemath_normal_sf_certified(2.0) - 0.5 * erfc(sqrt(2.0))) < 1e-16);
+    CHECK(fabs(rgsafemath_normal_pdf_certified(0.0) - 0.3989422804014327) < 1e-15);
+    CHECK(fabs(rgsafemath_normal_quantile_certified(0.975) - 1.959963984540054) < 1e-15);
+    CHECK(rgsafemath_normal_isf_certified(1e-300) == -rgsafemath_normal_quantile_certified(1e-300));
+    CHECK(rgsafemath_ln_beta_certified(2.0, 3.0) == -rgsafemath_ln_certified(12.0));
+    CHECK(rgsafemath_ln_beta_certified(3.0, 2.0) == rgsafemath_ln_beta_certified(2.0, 3.0));
+    CHECK(isnan(rgsafemath_ln_beta_certified(-1.0, 2.0)));
+    {
+        double lower = 0.0, upper = 0.0;
+        rgsafemath_beta_inc_certified(1.0, 1.0, 0.3, 0.7, &lower, &upper);
+        CHECK(lower == 0.3 && upper == 0.7);
+        rgsafemath_beta_inc_certified(1.0, 1.0, 0.3, 0.7, NULL, &upper);
+        CHECK(upper == 0.7);
+        lower = 1.0;
+        rgsafemath_beta_inc_certified(1.0, 1.0, 0.3, 0.7, &lower, &lower);
+        CHECK(lower == 1.0);
+        rgsafemath_beta_inc_certified(1.0, 1.0, -0.1, 1.1, &lower, &upper);
+        CHECK(isnan(lower) && isnan(upper));
+    }
+    CHECK(rgsafemath_student_t_sf_certified(0.0, 3.5) == 0.5);
+    CHECK(rgsafemath_student_t_cdf_certified(-1.0, 4.0) == rgsafemath_student_t_sf_certified(1.0, 4.0));
+    CHECK(rgsafemath_student_t_quantile_certified(0.75, 1.0) == 1.0);
+    CHECK(isnan(rgsafemath_student_t_sf_certified(1.0, 0.0)));
+    CHECK(isnan(rgsafemath_student_t_quantile_certified(1.5, 2.0)));
+
     const double hard[3] = {1.0e16, 1.0e-16, -1.0e16};
     CHECK(fabs(rgsafemath_fast_acc_sum(hard, 3) - 1.0e-16) < 1e-30);
     CHECK(rgsafemath_exact_sum_sign(hard, 3) == 1);
@@ -551,6 +582,93 @@ int main(void) {
                   k_cm, noise, l_cm, b_gp_cm, k_star, 1.0e-8, 1.0e-8, 8, 2, 2,
                   &mc, &mw, &vlo, &vhi, &vw, &rounds, &updates, &converged) == RGSAFEMATH_OK);
         CHECK(converged == 1 && mw <= 1.0e-8 && vw <= 1.0e-8);
+    }
+
+    {
+        /* A = L L^T with L = [2 0; 1 2]. The NaN above the diagonal is not read. */
+        const double a[4] = {4.0, NAN, 2.0, 5.0};
+        rgsafemath_spd_factor *factor = NULL;
+        CHECK(rgsafemath_spd_factor_new(
+                  a, 2, RGSAFEMATH_ORDER_ROW_MAJOR, NULL, 0, &factor, NULL, NULL) == RGSAFEMATH_OK);
+        CHECK(rgsafemath_spd_factor_dim(factor) == 2);
+        CHECK(rgsafemath_spd_factor_shift(factor) == 0.0);
+        double out[4];
+        CHECK(rgsafemath_spd_factor_lower(factor, out, RGSAFEMATH_ORDER_ROW_MAJOR) == RGSAFEMATH_OK);
+        CHECK(out[0] == 2.0 && out[1] == 0.0 && out[2] == 1.0 && out[3] == 2.0);
+        CHECK(rgsafemath_spd_factor_lower(factor, out, RGSAFEMATH_ORDER_COL_MAJOR) == RGSAFEMATH_OK);
+        CHECK(out[0] == 2.0 && out[1] == 1.0 && out[2] == 0.0 && out[3] == 2.0);
+        CHECK(rgsafemath_spd_factor_inverse(factor, out) == RGSAFEMATH_OK);
+        CHECK(out[0] == 0.3125 && out[1] == -0.125 && out[2] == -0.125 && out[3] == 0.25);
+        CHECK(rgsafemath_spd_factor_log_det(factor) == 4.0 * rgsafemath_ln_certified(2.0));
+        CHECK(rgsafemath_spd_factor_cond_one(factor) == 3.0625);
+
+        const double b[2] = {8.0, 8.0};
+        double x[2];
+        CHECK(rgsafemath_spd_factor_forward(factor, b, x, 1, RGSAFEMATH_ORDER_COL_MAJOR) ==
+              RGSAFEMATH_OK);
+        CHECK(x[0] == 4.0 && x[1] == 2.0);
+        CHECK(rgsafemath_spd_factor_backward(factor, x, x, 1, RGSAFEMATH_ORDER_COL_MAJOR) ==
+              RGSAFEMATH_OK);
+        CHECK(x[0] == 1.5 && x[1] == 1.0);
+        double columns[4] = {8.0, 4.0, 8.0, 2.0};
+        CHECK(rgsafemath_spd_factor_solve(
+                  factor, columns, columns, 2, RGSAFEMATH_ORDER_ROW_MAJOR) == RGSAFEMATH_OK);
+        CHECK(columns[0] == 1.5 && columns[1] == 1.0 && columns[2] == 1.0 && columns[3] == 0.0);
+        const double infinite[2] = {INFINITY, 0.0};
+        CHECK(rgsafemath_spd_factor_solve(factor, infinite, x, 1, RGSAFEMATH_ORDER_COL_MAJOR) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_spd_factor_solve(factor, b, NULL, 1, RGSAFEMATH_ORDER_COL_MAJOR) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_spd_factor_solve(factor, b, x, 1, 2) == RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_spd_factor_solve(factor, b, x, SIZE_MAX, RGSAFEMATH_ORDER_COL_MAJOR) ==
+              RGSAFEMATH_ERR_SHAPE);
+        rgsafemath_spd_factor_free(factor);
+
+        const double ones[4] = {1.0, 1.0, 1.0, 1.0};
+        const double shifts[2] = {0.0, 3.0};
+        size_t column = 9;
+        double value = 1.0;
+        CHECK(rgsafemath_spd_factor_new(
+                  ones, 2, RGSAFEMATH_ORDER_COL_MAJOR, shifts, 1, &factor, &column, &value) ==
+              RGSAFEMATH_ERR_PIVOT);
+        CHECK(factor == NULL && column == 1 && value == 0.0);
+        CHECK(rgsafemath_spd_factor_new(
+                  ones, 2, RGSAFEMATH_ORDER_COL_MAJOR, shifts, 2, &factor, &column, &value) ==
+              RGSAFEMATH_OK);
+        CHECK(rgsafemath_spd_factor_shift(factor) == 3.0);
+        rgsafemath_spd_factor_free(factor);
+        CHECK(rgsafemath_spd_factor_new(
+                  NULL, 2, RGSAFEMATH_ORDER_COL_MAJOR, NULL, 0, &factor, &column, &value) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(factor == NULL);
+        CHECK(rgsafemath_spd_factor_new(
+                  ones, SIZE_MAX, RGSAFEMATH_ORDER_COL_MAJOR, NULL, 0, &factor, &column, &value) ==
+              RGSAFEMATH_ERR_SHAPE);
+        CHECK(rgsafemath_spd_factor_new(ones, 2, 2, NULL, 0, &factor, &column, &value) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+
+        CHECK(rgsafemath_spd_factor_new(
+                  NULL, 0, RGSAFEMATH_ORDER_ROW_MAJOR, NULL, 0, &factor, NULL, NULL) ==
+              RGSAFEMATH_OK);
+        CHECK(rgsafemath_spd_factor_log_det(factor) == 0.0);
+        CHECK(rgsafemath_spd_factor_solve(factor, NULL, NULL, 3, RGSAFEMATH_ORDER_ROW_MAJOR) ==
+              RGSAFEMATH_OK);
+        rgsafemath_spd_factor_free(factor);
+        rgsafemath_spd_factor_free(NULL);
+        CHECK(rgsafemath_spd_factor_dim(NULL) == 0);
+        CHECK(isnan(rgsafemath_spd_factor_log_det(NULL)));
+        CHECK(rgsafemath_spd_factor_lower(NULL, out, RGSAFEMATH_ORDER_ROW_MAJOR) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+
+        int32_t proved = 9;
+        CHECK(rgsafemath_proves_positive_definite(
+                  a, 2, RGSAFEMATH_ORDER_ROW_MAJOR, -2.0, &proved) == RGSAFEMATH_OK);
+        CHECK(proved == 1);
+        CHECK(rgsafemath_proves_positive_definite(
+                  ones, 2, RGSAFEMATH_ORDER_ROW_MAJOR, 0.0, &proved) == RGSAFEMATH_OK);
+        CHECK(proved == 0);
+        CHECK(rgsafemath_proves_positive_definite(
+                  ones, 2, RGSAFEMATH_ORDER_ROW_MAJOR, 0.0, NULL) == RGSAFEMATH_ERR_INVALID_ARG);
     }
 
     printf("C11 ABI tests PASSED\n");

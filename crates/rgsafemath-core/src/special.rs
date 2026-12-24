@@ -43,7 +43,7 @@ use crate::lanes::{Kernel, Lanes, fast_two_sum, map_slice, two_sum};
 // ============================================================================
 
 #[inline(always)]
-fn dd_add<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
+pub(crate) fn dd_add<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
     let (s, e) = two_sum(a.0, b.0);
     fast_two_sum(s, e + (a.1 + b.1))
 }
@@ -55,13 +55,13 @@ fn splat_dd<L: Lanes>((hi, lo): (u64, u64)) -> (L, L) {
 }
 
 #[inline(always)]
-fn dd_mul<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
+pub(crate) fn dd_mul<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
     let (p, e) = a.0.two_prod(b.0);
     fast_two_sum(p, e + a.0.fma(b.1, a.1 * b.0))
 }
 
 #[inline(always)]
-fn dd_div<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
+pub(crate) fn dd_div<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
     let q1 = a.0 / b.0;
     let (p_hi, p_lo) = q1.two_prod(b.0);
     let (r_hi, r_lo) = two_sum(a.0, -p_hi);
@@ -102,7 +102,7 @@ use crate::siam::sqrt_f64;
 /// [`erfcx_certified`] across `[0, +inf)` (`min Q(t) = 0.9014 > 0`, pole-free).
 pub const ERFCX_MOBIUS_REL_BOUND: f64 = 1.1e-18;
 
-const INV_SQRT_PI_HI: f64 = f64::from_bits(0x3fe2_0dd7_5042_9b6d);
+pub(crate) const INV_SQRT_PI_HI: f64 = f64::from_bits(0x3fe2_0dd7_5042_9b6d);
 const INV_SQRT_PI_LO: f64 = f64::from_bits(0x3c61_ae3a_914f_ed80);
 
 /// Degree-11 numerator `(hi, lo)` of `g(t) = (x + 3) * erfcx(x)` for `t = (x - 3)/(x + 3)`.
@@ -184,7 +184,7 @@ fn erfcx_rational<L: Lanes>(x: L) -> (L, L) {
 
 /// Double-double `erfcx(x)` for `x >= 0`.
 #[inline(always)]
-fn erfcx_pos_dd(x: f64) -> (f64, f64) {
+pub(crate) fn erfcx_pos_dd(x: f64) -> (f64, f64) {
     if x == 0.0 {
         return (1.0, 0.0);
     }
@@ -331,42 +331,51 @@ fma_dispatch! {
 /// Double-double Horner step `c + w y` for `|c| > |w y|`. The low part collects the
 /// rounding errors of the leading product and sum.
 #[inline(always)]
-fn horner_dd(y: (f64, f64), w: (f64, f64), c: (f64, f64)) -> (f64, f64) {
+pub(crate) fn horner_dd(y: (f64, f64), w: (f64, f64), c: (f64, f64)) -> (f64, f64) {
     let (p, p_err) = two_prod_fma(y.0, w.0);
     let p_lo = fma_f64(y.0, w.1, fma_f64(y.1, w.0, p_err));
     let (s, s_err) = fast_two_sum(c.0, p);
     (s, s_err + (p_lo + c.1))
 }
 
-/// Double-double `erf(x)` for `2^-900 <= |x| <= 0.5`.
+/// Double-double `erf(x) / x` as a function of `w = x^2`, for `w <= 1/4`.
 ///
-/// The terms up to `x^5` keep their low parts. What follows is below 0.05% of the
+/// The terms up to `w^2` keep their low parts. What follows is below 0.05% of the
 /// result, so its rounding errors stay below 0.002 ULP.
 #[inline(always)]
-fn erf_small_dd(x: f64) -> (f64, f64) {
-    let w = two_prod_fma(x, x);
+pub(crate) fn erf_ratio_dd(w: (f64, f64)) -> (f64, f64) {
     let mut p = f64::from_bits(ERF_TAIL[7]);
     for i in (1..7).rev() {
         p = fma_f64(p, w.0, f64::from_bits(ERF_TAIL[i]));
     }
     let y = fast_two_sum(f64::from_bits(ERF_TAIL[0]), p * w.0);
     let y = horner_dd(y, w, (ERF_C3_HI, ERF_C3_LO));
-    let (q, q_lo) = horner_dd(y, w, (ERF_C1_HI, ERF_C1_LO));
+    horner_dd(y, w, (ERF_C1_HI, ERF_C1_LO))
+}
+
+/// Double-double `erf(x)` for `2^-900 <= |x| <= 0.5`.
+#[inline(always)]
+fn erf_small_dd(x: f64) -> (f64, f64) {
+    let (q, q_lo) = erf_ratio_dd(two_prod_fma(x, x));
     let (h, h_err) = two_prod_fma(x, q);
     fast_two_sum(h, fma_f64(x, q_lo, h_err))
 }
 
-/// `erfc(x) = (hi + lo) * 2^m` for `0.5 < x <= 27.3`.
+/// `exp(-h - l) = (hi + lo) * 2^m` for `|h| <= 750` and `|l| <= 2^-43`.
 ///
-/// Splits `x^2 = h + l` exactly and multiplies `exp(-h) * (1 - l + l^2/2)` by
-/// [`erfcx_pos_dd`], which avoids the ~200-ULP rounding cliff of `exp(-x^2)`.
+/// With `h + l` an exact square, `exp(-h) * (1 - l + l^2/2)` avoids the ~200-ULP
+/// rounding cliff of `exp(-x^2)`.
+#[inline(always)]
+pub(crate) fn exp_minus_dd((h, l): (f64, f64)) -> ((f64, f64), i32) {
+    let (eh, el, m) = exp_dd_unscaled(-h);
+    (dd_mul((eh, el), (1.0, -l + 0.5 * l * l)), m)
+}
+
+/// `erfc(x) = exp(-x^2) * erfcx(x) = (hi + lo) * 2^m` for `0.5 < x <= 27.3`.
 #[inline(always)]
 fn erfc_pos_dd(x: f64) -> (f64, f64, i32) {
-    let (x2_hi, x2_lo) = two_prod_fma(x, x);
-    let (eh, el, m) = exp_dd_unscaled(-x2_hi);
-    let corr = -x2_lo + 0.5 * x2_lo * x2_lo;
-    let e_unscaled = dd_mul((eh, el), (1.0, corr));
-    let (hi, lo) = dd_mul(e_unscaled, erfcx_pos_dd(x));
+    let (e, m) = exp_minus_dd(two_prod_fma(x, x));
+    let (hi, lo) = dd_mul(e, erfcx_pos_dd(x));
     (hi, lo, m)
 }
 
@@ -897,11 +906,18 @@ fn trig_linear<L: Lanes>(w: L, bits: L, i: usize) -> L {
     L::pick(bits, &TRIG_TAIL[i + 1]).fma(w, L::pick(bits, &TRIG_TAIL[i]))
 }
 
+/// `a + b q` as an unevaluated sum.
+#[inline(always)]
+fn trig_sum_dd<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> (L, L) {
+    let (h, h_err) = fma_with_error(b.0, q.0, a);
+    (h, b.0.fma(q.1, b.1.fma(q.0, h_err)))
+}
+
 /// `a + b q` rounded once.
 #[inline(always)]
 fn trig_sum<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> L {
-    let (h, h_err) = fma_with_error(b.0, q.0, a);
-    h + b.0.fma(q.1, b.1.fma(q.0, h_err))
+    let (h, h_lo) = trig_sum_dd(a, b, q);
+    h + h_lo
 }
 
 /// `sin(pi (k / 2 + r))` for the integer `k` in the lowest bits of `t`. Zeros are `+0`.
@@ -1015,6 +1031,23 @@ fn sincospi_extreme(x: f64) -> [f64; 2] {
         SinCosPi::eval(ax - 2.0 * floor_f64(0.5 * ax))
     };
     [s.negate_by_bit(x, 63), c]
+}
+
+/// `|sin(pi ax)|` in double-double for `0 <= ax < 2^52`.
+#[inline(always)]
+pub(crate) fn abs_sinpi_dd(ax: f64) -> (f64, f64) {
+    // ax mod 2, without rounding.
+    let (t, r) = trig_reduce(ax - 2.0 * floor_f64(0.5 * ax));
+    let (w, w_lo) = two_prod_fma(r, r);
+    let q = trig_series(w, w_lo, t);
+    let (h, h_lo) = if t.to_bits() & 1 == 0 {
+        trig_sum_dd(0.0, (r, 0.0), q)
+    } else {
+        trig_sum_dd(1.0, (w, w_lo), q)
+    };
+    // The second term of the series makes h_lo up to 1% of h.
+    let (hi, lo) = fast_two_sum(h, h_lo);
+    if hi < 0.0 { (-hi, -lo) } else { (hi, lo) }
 }
 
 /// Body of [`sinpi_certified`].

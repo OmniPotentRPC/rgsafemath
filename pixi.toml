@@ -1,7 +1,7 @@
 [workspace]
 name = "rgsafemath"
 # [[[cog import rgsafemath_version as v; cog.outl(f'version = "{v.VERSION}"')]]]
-version = "0.11.0"
+version = "0.12.0"
 # [[[end]]]
 description = "Certified compensated floating-point, Ozaki-II GEMM, and Sollya elementary kernels"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
@@ -37,6 +37,8 @@ test-nostd = "cargo test -p rgsafemath-core --no-default-features"
 lint = "cargo clippy --workspace --all-targets -- -D warnings"
 bench = "cargo bench -p rgsafemath-core --bench safemath_bench"
 build-python = "maturin develop --release"
+build-pyodide = "bash scripts/build_pyodide_wheel.sh"
+check-pyodide = "bash scripts/check_pyodide.sh"
 test-python = { cmd = "pytest tests/python", depends-on = ["build-python"] }
 snapper-check = { cmd = "bash -lc 'set -euo pipefail; S=$(command -v snapper || command -v snapper-fmt); mapfile -t f < <(find docs/orgmode -type f -name \"*.org\" | sort); \"$S\" --check --config .snapperrc.toml --format org \"${f[@]}\"'", description = "Semantic line-break check on docs/orgmode" }
 snapper-fix = { cmd = "bash -lc 'set -euo pipefail; S=$(command -v snapper || command -v snapper-fmt); mapfile -t f < <(find docs/orgmode -type f -name \"*.org\" | sort); \"$S\" --in-place --config .snapperrc.toml --format org \"${f[@]}\"'", description = "Apply semantic line breaks to docs/orgmode" }

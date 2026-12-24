@@ -17,7 +17,7 @@ rgsafemath
        and strict-device JAX CUDA XLA FFI / PyTorch zero-host-copy.
      </p>
      <div class="rgsm-hero-pills">
-       <span>v0.11.0</span>
+       <span>v0.12.0</span>
        <span>8 Archs / 0-Bit Diff</span>
        <span>Exact GEMM + Goal Cert</span>
        <span>ReproAcc Beats xsum</span>
@@ -65,7 +65,7 @@ rgsafemath
      <div class="rgsm-metric-card">
        <div class="rgsm-metric-value">0.519 ULP</div>
        <div class="rgsm-metric-label">Largest Error Found</div>
-       <div class="rgsm-metric-sub">20 no_std elementary &amp; special functions, each searched with 10^8 random inputs per interval and checked against 256-bit mpmath</div>
+       <div class="rgsm-metric-sub">28 no_std elementary, special &amp; statistics functions, each searched with 10^7 to 10^8 random inputs per interval and checked against 256-bit mpmath</div>
      </div>
      <div class="rgsm-metric-card">
        <div class="rgsm-metric-value">21 repos</div>
@@ -74,9 +74,13 @@ rgsafemath
      </div>
    </div>
 
-Rust, C11, C++20, and Python export every kernel family.
+Rust, C11, C++20, and Python export the kernel families.
+The functions of ``statistics`` and the Cholesky factor are in Rust, C11, and
+C++20.
 Fortran 2008 binds the same names where a wrapper exists.
 Python adds PEP 561 typing.
+The same extension builds for Pyodide as a PyEmscripten wheel.
+The core library also builds for ``wasm32-unknown-unknown``.
 
 Direct answers to common questions
 ----------------------------------

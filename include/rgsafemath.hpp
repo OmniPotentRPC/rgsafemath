@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -178,6 +180,38 @@ inline double log_add_exp_certified(double a, double b) noexcept {
 }
 inline double log_sum_exp_certified(const double *xs, std::size_t n) noexcept {
     return rgsafemath_log_sum_exp_certified(xs, n);
+}
+inline double ln_gamma_certified(double x) noexcept { return rgsafemath_ln_gamma_certified(x); }
+inline double normal_cdf_certified(double x) noexcept {
+    return rgsafemath_normal_cdf_certified(x);
+}
+inline double normal_sf_certified(double x) noexcept { return rgsafemath_normal_sf_certified(x); }
+inline double normal_pdf_certified(double x) noexcept {
+    return rgsafemath_normal_pdf_certified(x);
+}
+inline double normal_quantile_certified(double p) noexcept {
+    return rgsafemath_normal_quantile_certified(p);
+}
+inline double normal_isf_certified(double q) noexcept {
+    return rgsafemath_normal_isf_certified(q);
+}
+inline double ln_beta_certified(double a, double b) noexcept {
+    return rgsafemath_ln_beta_certified(a, b);
+}
+inline std::pair<double, double> beta_inc_certified(double a, double b, double x, double y) noexcept {
+    double lower = 0.0;
+    double upper = 0.0;
+    rgsafemath_beta_inc_certified(a, b, x, y, &lower, &upper);
+    return {lower, upper};
+}
+inline double student_t_sf_certified(double t, double nu) noexcept {
+    return rgsafemath_student_t_sf_certified(t, nu);
+}
+inline double student_t_cdf_certified(double t, double nu) noexcept {
+    return rgsafemath_student_t_cdf_certified(t, nu);
+}
+inline double student_t_quantile_certified(double p, double nu) noexcept {
+    return rgsafemath_student_t_quantile_certified(p, nu);
 }
 
 /// Cancellation-free probability complement `1 - sum(probs)`.
@@ -1979,6 +2013,104 @@ inline SpdRefineResult spd_solve_refine_cm(
         tol);
 }
 #endif
+
+/// Cholesky factor `L` of `A + shift I`, from the lower triangle of a symmetric `A` of order `n`.
+///
+/// A pivot that is not finite and positive throws `std::runtime_error`, every other failure
+/// `std::invalid_argument`. The object can be moved but not copied.
+class SpdFactor {
+public:
+    static constexpr int row_major = RGSAFEMATH_ORDER_ROW_MAJOR;
+    static constexpr int col_major = RGSAFEMATH_ORDER_COL_MAJOR;
+
+    SpdFactor(const double *a, std::size_t n, int order, double shift = 0.0)
+        : SpdFactor(a, n, order, &shift, 1) {}
+
+    /// Uses the first of `shifts` for which the factorization completes, see `shift()`.
+    SpdFactor(
+        const double *a, std::size_t n, int order, const double *shifts, std::size_t n_shifts) {
+        rgsafemath_spd_factor *handle = nullptr;
+        std::size_t column = 0;
+        double value = 0.0;
+        const int32_t rc =
+            rgsafemath_spd_factor_new(a, n, order, shifts, n_shifts, &handle, &column, &value);
+        handle_.reset(handle);
+        if (rc == RGSAFEMATH_ERR_PIVOT) {
+            char text[128];
+            std::snprintf(
+                text, sizeof text,
+                "rgsafemath::SpdFactor: pivot %.17g of column %zu is not finite and positive",
+                value, column);
+            throw std::runtime_error(text);
+        }
+        detail::require_ok(rc, "rgsafemath::SpdFactor: invalid matrix");
+    }
+
+    std::size_t dimension() const noexcept { return rgsafemath_spd_factor_dim(handle_.get()); }
+    double shift() const noexcept { return rgsafemath_spd_factor_shift(handle_.get()); }
+    double log_det() const noexcept { return rgsafemath_spd_factor_log_det(handle_.get()); }
+    double cond_one_norm() const noexcept { return rgsafemath_spd_factor_cond_one(handle_.get()); }
+
+    /// `L` with zeros above the diagonal.
+    std::vector<double> lower(int order) const {
+        std::vector<double> out(dimension() * dimension());
+        detail::require_ok(
+            rgsafemath_spd_factor_lower(handle_.get(), out.data(), order),
+            "rgsafemath::SpdFactor::lower failed");
+        return out;
+    }
+
+    /// The symmetric inverse of `A + shift I`.
+    std::vector<double> inverse() const {
+        std::vector<double> out(dimension() * dimension());
+        detail::require_ok(
+            rgsafemath_spd_factor_inverse(handle_.get(), out.data()),
+            "rgsafemath::SpdFactor::inverse failed");
+        return out;
+    }
+
+    /// Solves `L x = b` for `nrhs` columns. `x` may be `b`, here and in the next two.
+    void forward(
+        const double *b, double *x, std::size_t nrhs = 1, int order = col_major) const {
+        detail::require_ok(
+            rgsafemath_spd_factor_forward(handle_.get(), b, x, nrhs, order),
+            "rgsafemath::SpdFactor::forward failed");
+    }
+
+    /// Solves `L^T x = b`.
+    void backward(
+        const double *b, double *x, std::size_t nrhs = 1, int order = col_major) const {
+        detail::require_ok(
+            rgsafemath_spd_factor_backward(handle_.get(), b, x, nrhs, order),
+            "rgsafemath::SpdFactor::backward failed");
+    }
+
+    /// Solves `(A + shift I) x = b`.
+    void solve(const double *b, double *x, std::size_t nrhs = 1, int order = col_major) const {
+        detail::require_ok(
+            rgsafemath_spd_factor_solve(handle_.get(), b, x, nrhs, order),
+            "rgsafemath::SpdFactor::solve failed");
+    }
+
+private:
+    struct Free {
+        void operator()(rgsafemath_spd_factor *factor) const noexcept {
+            rgsafemath_spd_factor_free(factor);
+        }
+    };
+    std::unique_ptr<rgsafemath_spd_factor, Free> handle_;
+};
+
+/// Proves that `A + shift I` is positive definite, from its lower triangle. `false` is no
+/// statement.
+inline bool proves_positive_definite(
+    const double *a, std::size_t n, int order, double shift = 0.0) {
+    int32_t proved = 0;
+    detail::require_ok(
+        rgsafemath_proves_positive_definite(a, n, order, shift, &proved),
+        "rgsafemath::proves_positive_definite failed");
+    return proved == 1;
+}
 
 } // namespace rgsafemath
 

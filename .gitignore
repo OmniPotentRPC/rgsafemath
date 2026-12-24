@@ -1,4 +1,5 @@
 /target
+/dist
 /build
 /builddir
 /docs/_build
@@ -22,4 +23,8 @@
 .tools/
 .work/
 .venv/
+.venv-native/
+.venv-pyodide/
+.pyodide-node/
 crates/rgsafemath-python/Cargo.lock
+crates/rgsafemath-python/target/

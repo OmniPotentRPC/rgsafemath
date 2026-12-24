@@ -24,9 +24,37 @@ fn evaluate(function: &str, x: &[f64]) -> (f64, f64, f64) {
         "normal_sf" => (rg::normal_sf_certified(x[0]), 0.511, 0.0),
         "normal_pdf" => (rg::normal_pdf_certified(x[0]), 0.502, 0.0),
         "normal_isf" => (rg::normal_isf_certified(x[0]), 0.508, 0.0),
+        "ln_beta" => (rg::ln_beta_certified(x[0], x[1]), LN_BETA_ULP, LN_BETA_ABS),
+        "beta_inc_lo" => (
+            rg::beta_inc_certified(x[0], x[1], x[2], x[3]).0,
+            BETA_INC_ULP,
+            BETA_INC_ABS,
+        ),
+        "beta_inc_hi" => (
+            rg::beta_inc_certified(x[0], x[1], x[2], x[3]).1,
+            BETA_INC_ULP,
+            BETA_INC_ABS,
+        ),
+        "student_t_sf" => (rg::student_t_sf_certified(x[0], x[1]), STUDENT_SF_ULP, 0.0),
+        "student_t_quantile" => (
+            rg::student_t_quantile_certified(x[0], x[1]),
+            STUDENT_QUANTILE_ULP,
+            0.0,
+        ),
         _ => panic!("no function for the row {function}"),
     }
 }
+
+// Largest errors on `data/statistics.tsv`, from
+// `cargo +1.89.0 test -p rgsafemath-core --test statistics_oracle --release --
+// values_stay_within_the_stated_errors`. The absolute part is the largest
+// `|error|` on a result smaller than `1e-6`; it is added for every row.
+const LN_BETA_ULP: f64 = f64::from_bits(0x3fdffe563456a17f);
+const LN_BETA_ABS: f64 = f64::from_bits(0x3b836566479bd0fb);
+const BETA_INC_ULP: f64 = f64::from_bits(0x4033b39adb4f70d3);
+const BETA_INC_ABS: f64 = f64::from_bits(0x3b825950d9514e54);
+const STUDENT_SF_ULP: f64 = f64::from_bits(0x3fe6987dcf87e930);
+const STUDENT_QUANTILE_ULP: f64 = f64::from_bits(0x40178ffa06000000);
 
 fn number(field: &str) -> f64 {
     let hex = field.strip_prefix("0x").expect("0x number");
@@ -47,9 +75,24 @@ fn values_stay_within_the_stated_errors() {
         let numbers: Vec<f64> = fields.map(number).collect();
         let (x, &[y, remainder]) = numbers.split_last_chunk().expect("value and remainder");
         let (got, ulps, absolute) = evaluate(function, x);
-        let error = ((got - y) / ulp(y) - remainder).abs();
-        if error.is_nan() || error > ulps + absolute / ulp(y) {
-            failures.push(format!("{function}{x:?}: {error:.4} ULP"));
+        let error = if !y.is_finite() {
+            if got.is_nan() && y.is_nan() || got.to_bits() == y.to_bits() {
+                0.0
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            ((got - y) / ulp(y) - remainder).abs()
+        };
+        let allowance = if y.is_finite() {
+            ulps + absolute / ulp(y)
+        } else {
+            ulps
+        };
+        if error.is_nan() || error > allowance {
+            if failures.len() < 8 {
+                failures.push(format!("{function}{x:?}: {error:.6} ULP"));
+            }
         }
         count += 1;
     }
@@ -286,4 +329,318 @@ fn normal_functions_at_the_ends_of_their_domains() {
     }
     assert!(rg::normal_cdf_certified(f64::NAN).is_nan());
     assert!(rg::normal_pdf_certified(f64::NAN).is_nan());
+}
+
+/// `B(1/2, 1/2) = pi`, `B(a, 1) = 1 / a`, and `B(a, 1 - a) = pi / sin(pi a)`.
+#[test]
+fn ln_beta_has_its_closed_forms() {
+    let ln_pi = rg::ln_certified(core::f64::consts::PI);
+    assert_identity(&[rg::ln_beta_certified(0.5, 0.5), -ln_pi], 1.0, 0.5);
+    for a in arguments(0.01, 60.0).chain([5e-324, 1e-300, 1e-20, 1e20, 1e300, f64::MAX]) {
+        let expected = -rg::ln_certified(a);
+        assert_eq!(rg::ln_beta_certified(a, 1.0), expected, "a = {a}");
+    }
+    for a in arguments(0.001, 0.5) {
+        let sine = rg::ln_certified(rg::sinpi_certified(a));
+        assert_identity(&[rg::ln_beta_certified(a, 1.0 - a), sine, -ln_pi], 2.0, a);
+    }
+}
+
+/// `B(a + 1, b) = B(a, b) a / (a + b)`, and the same bits for `(b, a)`.
+#[test]
+fn ln_beta_satisfies_the_recurrence_and_the_symmetry() {
+    for b in [0.125, 0.75, 1.5, 3.0, 7.5, 8.0, 20.25, 1000.0, 65536.0] {
+        for a in arguments(0.01, 60.0) {
+            let (y, next) = (
+                rg::ln_beta_certified(a, b),
+                rg::ln_beta_certified(a + 1.0, b),
+            );
+            let factor = rg::ln_certified(a / (a + b));
+            assert_identity(&[next, -y, -factor], 3.0, a);
+            assert_eq!(y.to_bits(), rg::ln_beta_certified(b, a).to_bits());
+        }
+    }
+}
+
+/// `(n + 1) C(n, k) B(k + 1, n - k + 1) = 1` for binomial coefficients that are binary64 numbers.
+#[test]
+fn ln_beta_at_integers_gives_the_binomial_coefficients() {
+    let mut row = vec![1.0_f64];
+    for n in 0..=56 {
+        let ln_count = rg::ln_certified(f64::from(n) + 1.0);
+        for (k, &c) in row.iter().enumerate() {
+            let k = k as f64;
+            let y = rg::ln_beta_certified(k + 1.0, f64::from(n) - k + 1.0);
+            assert_identity(&[y, rg::ln_certified(c), ln_count], 2.0, k);
+        }
+        let inner = row.windows(2).map(|w| w[0] + w[1]);
+        row = [1.0].into_iter().chain(inner).chain([1.0]).collect();
+    }
+}
+
+/// `ln B(a, b) = ln Gamma(a) + ln Gamma(b) - ln Gamma(a + b)`, and `B(a, b) b^a` tends to
+/// `Gamma(a)` as `b` grows.
+#[test]
+fn ln_beta_agrees_with_the_gamma_function() {
+    for a in arguments(0.01, 60.0) {
+        for b in [0.5, 2.5, 7.0, 9.0, 40.0, 1024.0] {
+            let terms = [
+                rg::ln_beta_certified(a, b),
+                -rg::ln_gamma_certified(a),
+                -rg::ln_gamma_certified(b),
+                rg::ln_gamma_certified(a + b),
+            ];
+            assert_identity(&terms, 3.0, a);
+        }
+        for b in [1e100, 1e300, f64::MAX] {
+            let terms = [
+                rg::ln_beta_certified(a, b),
+                -rg::ln_gamma_certified(a),
+                a * rg::ln_certified(b),
+            ];
+            assert_identity(&terms, 3.0, a);
+        }
+    }
+}
+
+#[test]
+fn ln_beta_at_the_ends_of_its_domain() {
+    let f = rg::ln_beta_certified;
+    assert_eq!(f(1.0, 1.0).to_bits(), 0);
+    for (a, b, expected) in [
+        (0.0, 3.0, f64::INFINITY),
+        (0.0, 0.0, f64::INFINITY),
+        (0.0, f64::INFINITY, f64::INFINITY),
+        (3.0, f64::INFINITY, f64::NEG_INFINITY),
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY),
+        (f64::MAX, f64::MAX, f64::NEG_INFINITY),
+    ] {
+        assert_eq!(f(a, b), expected, "{a} {b}");
+        assert_eq!(f(b, a), expected, "{b} {a}");
+    }
+    for (a, b) in [
+        (-1.0, 2.0),
+        (-5e-324, 1.0),
+        (f64::NAN, 1.0),
+        (f64::NAN, f64::NAN),
+    ] {
+        assert!(f(a, b).is_nan() && f(b, a).is_nan(), "{a} {b}");
+    }
+}
+
+/// `I_x(1, 1) = x`, `I_x(a, 1) = x^a`, and equal parameters at 1/2 split in half.
+#[test]
+fn beta_inc_has_its_closed_forms() {
+    let (lo, hi) = rg::beta_inc_certified(1.0, 1.0, 0.3, 0.7);
+    assert_eq!(lo.to_bits(), 0.3_f64.to_bits());
+    assert_eq!(hi.to_bits(), 0.7_f64.to_bits());
+    let (lo, hi) = rg::beta_inc_certified(3.0, 1.0, 0.5, 0.5);
+    assert_eq!(lo.to_bits(), 0.125_f64.to_bits());
+    assert_eq!(hi.to_bits(), 0.875_f64.to_bits());
+    let (lo, hi) = rg::beta_inc_certified(1.0, 3.0, 0.5, 0.5);
+    assert_eq!(hi.to_bits(), 0.125_f64.to_bits());
+    assert_eq!(lo.to_bits(), 0.875_f64.to_bits());
+    for a in [0.5, 1.5, 3.0, 8.0, 40.0, 1000.0] {
+        let (lo, hi) = rg::beta_inc_certified(a, a, 0.5, 0.5);
+        assert_eq!(lo.to_bits(), 0.5_f64.to_bits(), "a = {a}");
+        assert_eq!(hi.to_bits(), 0.5_f64.to_bits(), "a = {a}");
+    }
+}
+
+/// Swapping `(a, x)` with `(b, y)` swaps the tails, and the two tails sum to one.
+#[test]
+fn beta_inc_tails_are_complements() {
+    for (a, b, x) in [
+        (0.5, 2.5, 0.2),
+        (2.0, 5.0, 0.4),
+        (12.0, 18.0, 0.3),
+        (0.25, 0.75, 0.1),
+    ] {
+        let y = 1.0 - x;
+        let (lo, hi) = rg::beta_inc_certified(a, b, x, y);
+        let (lo2, hi2) = rg::beta_inc_certified(b, a, y, x);
+        assert_eq!(lo.to_bits(), hi2.to_bits(), "{a} {b} {x}");
+        assert_eq!(hi.to_bits(), lo2.to_bits(), "{a} {b} {x}");
+        assert_identity(&[lo, hi, -1.0], 1.0, x);
+    }
+}
+
+/// `x` may round to 1 while `y = 1 - x` is still exact. `I_x(a, 1) = x^a` uses that `y`.
+#[test]
+fn beta_inc_uses_the_callers_complement() {
+    let y = f64::from_bits(0x3c90_0000_0000_0000); // 2^-54
+    let (lo, hi) = rg::beta_inc_certified(100.0, 1.0, 1.0, y);
+    let ln_x = rg::ln1p_certified(-y);
+    let expected = rg::exp_certified(100.0 * ln_x);
+    assert_eq!(lo, expected);
+    assert_identity(&[lo, hi, -1.0], 1.0, y);
+}
+
+/// Cauchy (`nu = 1`), `nu = 2` and `nu = 4` have elementary tails.
+#[test]
+fn student_t_matches_the_closed_forms() {
+    for t in arguments(0.0, 8.0).chain([1e-6, 1.0, 2.0_f64.sqrt(), 10.0, 100.0]) {
+        let sf = rg::student_t_sf_certified(t, 1.0);
+        let cauchy = rg::half_minus_atan_over_pi(t);
+        assert_identity(&[sf, -cauchy], 2.0, t);
+        assert_eq!(
+            rg::student_t_cdf_certified(-t, 1.0).to_bits(),
+            sf.to_bits(),
+            "t = {t}"
+        );
+        let root = (t * t + 2.0).sqrt();
+        let nu2 = 1.0 / (root * (root + t));
+        assert_identity(&[rg::student_t_sf_certified(t, 2.0), -nu2], 4.0, t);
+    }
+}
+
+/// Nearest binary64 values of `I_x(a, b)` and of its complement, from 256-bit `mpmath`.
+#[test]
+fn beta_inc_matches_the_reference_values() {
+    // python3 with mpmath.mp.prec = 256 and betainc(..., regularized=True).
+    let rows = [
+        (0.5, 1.5, 0.2, 0x3fe1_9815_edec_7cec, 0x3fdc_cfd4_2427_062a),
+        (2.5, 3.5, 0.4, 0x3fdf_2970_32b8_f5ac, 0x3fe0_6b47_e6a3_852a),
+        (0.3, 0.7, 0.8, 0x3feb_efe6_1a09_6b41, 0x3fc0_4067_97da_52fb),
+        (8.0, 8.0, 0.3, 0x3fa9_9b3e_5fd7_7ab2, 0x3fee_664c_1a02_8854),
+        (
+            20.0,
+            2.0,
+            0.85,
+            0x3fc3_d84a_0cd5_233e,
+            0x3feb_09ed_7cca_b730,
+        ),
+        (
+            100.0,
+            100.0,
+            0.4,
+            0x3f61_b20c_23af_bc20,
+            0x3fef_ee4d_f3dc_5044,
+        ),
+        (1e-6, 2.5, 0.5, 0x3fef_ffff_c36c_9093, 0x3e7e_49b7_b690_31a0),
+        (5.0, 0.25, 0.9, 0x3fc4_11b3_6d8b_eba1, 0x3fea_fb93_249d_0518),
+        (0.5, 0.5, 0.01, 0x3fb0_5322_eb66_7bed, 0x3fed_f59b_a293_3082),
+        (
+            12.0,
+            18.0,
+            0.3,
+            0x3fc0_8f8f_56aa_3d5e,
+            0x3feb_dc1c_2a55_70a7,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (a, b, x, lo_bits, hi_bits) in rows {
+        let y = 1.0 - x;
+        let (lo, hi) = rg::beta_inc_certified(a, b, x, y);
+        let lo_ref = f64::from_bits(lo_bits);
+        let hi_ref = f64::from_bits(hi_bits);
+        let lo_err = if lo_ref == 0.0 {
+            if lo == 0.0 { 0.0 } else { f64::INFINITY }
+        } else {
+            ((lo - lo_ref) / ulp(lo_ref)).abs()
+        };
+        let hi_err = if hi_ref == 0.0 {
+            if hi == 0.0 { 0.0 } else { f64::INFINITY }
+        } else {
+            ((hi - hi_ref) / ulp(hi_ref)).abs()
+        };
+        // The computed tail is the one that has to meet the reference. Its complement
+        // is `1 - p`, which can sit two units away from an independently rounded tail.
+        if lo_err > 1.0 && hi_err > 1.0 {
+            failures.push(format!("{a} {b} {x}: lower {lo_err} upper {hi_err}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Nearest binary64 upper tails of the Student t law, from 256-bit `mpmath`.
+#[test]
+fn student_t_matches_the_reference_values() {
+    let rows = [
+        (0.1, 1.0, 0x3fdd_f835_890b_f95b),
+        (1.0, 1.0, 0x3fd0_0000_0000_0000),
+        (10.0, 1.0, 0x3fa0_3e53_b7a0_3527),
+        (0.5, 2.0, 0x3fd5_5555_5555_5555),
+        (2.0, 2.0, 0x3fb7_7d0a_3fcf_4f08),
+        (0.1, 4.0, 0x3fdd_9ae0_6c11_39ff),
+        (1.0, 4.0, 0x3fc7_edfe_518c_e636),
+        (5.0, 4.0, 0x3f6e_ae4a_08d8_c749),
+        (1.0, 0.5, 0x3fd3_4593_93ab_ab17),
+        (2.0, 3.5, 0x3fb0_254e_9e9d_59e9),
+        (1.5, 7.5, 0x3fb6_5561_1c3a_677f),
+        (2.0, 30.0, 0x3f9b_f7d0_5b51_2c69),
+        (10.0, 30.0, 0x3db9_2718_0b00_a0db),
+    ];
+    let mut failures = Vec::new();
+    for (t, nu, bits) in rows {
+        let got = rg::student_t_sf_certified(t, nu);
+        let reference = f64::from_bits(bits);
+        let err = ((got - reference) / ulp(reference)).abs();
+        if err > 1.0 {
+            failures.push(format!("t = {t}, nu = {nu}: {err} ULP, got {got:e}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The quantile inverts the closed forms at a probability whose deviate is known.
+#[test]
+fn student_t_quantile_inverts_the_closed_forms() {
+    assert_eq!(
+        rg::student_t_quantile_certified(0.75, 1.0).to_bits(),
+        1.0_f64.to_bits()
+    );
+    assert_eq!(
+        rg::student_t_quantile_certified(0.25, 1.0).to_bits(),
+        (-1.0_f64).to_bits()
+    );
+    let s = 0.5;
+    let closed = s * (2.0_f64 / (1.0 - s * s)).sqrt();
+    let got = rg::student_t_quantile_certified(0.75, 2.0);
+    assert_identity(&[got, -closed], 2.0, 0.75);
+    let sf = rg::student_t_sf_certified(got, 2.0);
+    assert_identity(&[sf, -0.25], 2.0, got);
+}
+
+/// At a fixed positive deviate the Student distribution moves toward the normal one as
+/// `nu` grows, and the gap shrinks.
+#[test]
+fn student_t_approaches_the_normal_law() {
+    let t = 1.25;
+    let normal = rg::normal_cdf_certified(t);
+    let mut previous = f64::INFINITY;
+    for nu in [20.0, 200.0, 2_000.0, 20_000.0] {
+        let gap = (rg::student_t_cdf_certified(t, nu) - normal).abs();
+        assert!(gap < previous, "nu = {nu}: gap {gap} previous {previous}");
+        previous = gap;
+    }
+}
+
+#[test]
+fn student_t_at_the_ends_of_its_domain() {
+    assert_eq!(
+        rg::student_t_sf_certified(0.0, 3.5).to_bits(),
+        0.5_f64.to_bits()
+    );
+    assert_eq!(
+        rg::student_t_cdf_certified(0.0, 3.5).to_bits(),
+        0.5_f64.to_bits()
+    );
+    assert_eq!(rg::student_t_quantile_certified(0.5, 7.0).to_bits(), 0);
+    assert_eq!(rg::student_t_sf_certified(f64::INFINITY, 2.0).to_bits(), 0);
+    assert_eq!(rg::student_t_sf_certified(f64::NEG_INFINITY, 2.0), 1.0);
+    assert_eq!(
+        rg::student_t_quantile_certified(0.0, 4.0),
+        f64::NEG_INFINITY
+    );
+    assert_eq!(rg::student_t_quantile_certified(1.0, 4.0), f64::INFINITY);
+    assert!(rg::student_t_sf_certified(1.0, 0.0).is_nan());
+    assert!(rg::student_t_sf_certified(1.0, -2.0).is_nan());
+    assert!(rg::student_t_cdf_certified(f64::NAN, 3.0).is_nan());
+    assert!(rg::student_t_quantile_certified(1.1, 3.0).is_nan());
+    assert!(rg::student_t_quantile_certified(0.2, f64::NAN).is_nan());
+    let (lo, hi) = rg::beta_inc_certified(-1.0, 2.0, 0.3, 0.7);
+    assert!(lo.is_nan() && hi.is_nan());
+    let (lo, hi) = rg::beta_inc_certified(1.0, 2.0, 1.5, -0.5);
+    assert!(lo.is_nan() && hi.is_nan());
 }

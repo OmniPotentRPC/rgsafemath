@@ -10,10 +10,19 @@
 //!   distribution
 //! - [`normal_quantile_certified`] and [`normal_isf_certified`]: their inverses, from the
 //!   probability below or above
+//! - [`ln_beta_certified`]: `ln B(a, b)` for nonnegative arguments
+//! - [`beta_inc_certified`]: both tails of the regularized incomplete beta function
+//! - [`student_t_sf_certified`], [`student_t_cdf_certified`] and
+//!   [`student_t_quantile_certified`]: the Student t distribution for a real number of
+//!   degrees of freedom
 //!
 //! The error quoted with each function is the largest one found by a random search,
 //! re-evaluated against 256-bit values. It is a measurement, not a proved bound. Output
 //! bits do not depend on the architecture, nor on whether an FMA runs in hardware.
+//! The beta and Student figures are the maxima printed by
+//! `cargo +1.89.0 test -p rgsafemath-core --test statistics_oracle --release -- values_stay_within_the_stated_errors`
+//! on `tests/data/statistics.tsv`. A result smaller than `1e-6` also carries the absolute
+//! error named with that function.
 //!
 //! # Choice of the methods
 //!
@@ -33,10 +42,30 @@
 //! <https://doi.org/10.2307/2347330>), which has a relative error of 1e-16 down to the
 //! smallest subnormal probability. One Newton step with a residual in double-double then
 //! suffices, where a start value with fewer digits needs a step of higher order.
+//!
+//! **Beta function.** `ln Gamma(a) + ln Gamma(b) - ln Gamma(a + b)` cancels three large
+//! logarithms. The corrections of Stirling's series are subtracted as a divided
+//! difference, which is the arrangement of DiDonato and Morris (1992, Algorithm 708,
+//! <https://doi.org/10.1145/131766.131776>).
+//!
+//! **Incomplete beta.** Both tails are returned together. The caller passes `1 - x`
+//! so that a logarithm near 1 uses that value instead of a rounded subtraction. The
+//! tail the power series or the continued fraction can evaluate directly (Lentz 1976,
+//! <https://doi.org/10.1364/AO.15.000668>) is multiplied by a power whose logarithm is
+//! the same cancellation-free combination. A value near 1 keeps its complement as
+//! `-expm1` of that logarithm: subtracting the value from 1 would drop the digits.
+//! The other tail is the complement.
+//!
+//! **Student t.** A positive deviate has upper tail `I_x(nu / 2, 1 / 2) / 2` with
+//! `x = nu / (nu + t^2)`, which is Algorithm 395 of Hill (1970,
+//! <https://doi.org/10.1145/355598.355599>). The quantile starts from the normal
+//! quantile of Wichura and the Cornish–Fisher expansion of Hill (1970,
+//! <https://doi.org/10.1145/355598.355600>), then takes Newton steps with the density.
 
 use crate::eft::{fma_dispatch, fma_f64, two_prod_fma};
 use crate::elem::{
-    abs_f64, copysign_f64, exp_inline, ln_dd, ln_inline, pow2_normal, scale_pow2_exact_or_ro,
+    abs_f64, copysign_f64, exp_dd_unscaled, exp_fine_dd, exp_inline, expm1_dd, ln_dd, ln_inline,
+    ln_reduce, ln1p_dd, pow2_normal, scale_pow2_exact_or_ro,
 };
 use crate::lanes::{fast_two_sum, two_sum};
 use crate::siam::sqrt_f64;
@@ -44,6 +73,9 @@ use crate::special::{
     INV_SQRT_PI_HI, abs_sinpi_dd, dd_add, dd_div, dd_mul, erf_ratio_dd, erfcx_pos_dd, exp_minus_dd,
     horner_dd,
 };
+
+/// An unevaluated sum `hi + lo`.
+type Dd = (f64, f64);
 
 const TWO_M60: f64 = f64::from_bits(0x3c30_0000_0000_0000);
 
@@ -64,9 +96,14 @@ fn polynomial<const N: usize>(c: &[u64; N], x: f64) -> f64 {
     fma_f64(high, x2, low)
 }
 
+#[inline(always)]
+fn dd_sub(a: Dd, b: Dd) -> Dd {
+    dd_add(a, (-b.0, -b.1))
+}
+
 /// `ln(q + q_lo)` for a positive double-double value.
 #[inline(always)]
-fn ln_of_dd(q: (f64, f64)) -> (f64, f64) {
+fn ln_of_dd(q: Dd) -> Dd {
     let (l, l_lo) = ln_dd(q.0);
     (l, l_lo + q.1 / q.0)
 }
@@ -139,7 +176,7 @@ const LN_GAMMA_MAX_ARGUMENT: f64 = f64::from_bits(0x7f57_54d9_278b_51a7);
 ///
 /// The terms up to `z^4` keep their low parts. What follows is below 0.2% of the result.
 #[inline(always)]
-fn ln_gamma_near_two(z: f64) -> (f64, f64) {
+fn ln_gamma_near_two(z: f64) -> Dd {
     let [c1, c2, c3, c4] = LN_GAMMA_HEAD.map(|(hi, lo)| (f64::from_bits(hi), f64::from_bits(lo)));
     let (y, y_lo) = fast_two_sum(c4.0, z * polynomial(&LN_GAMMA_TAIL, z));
     let mut y = (y, y_lo + c4.1);
@@ -152,7 +189,7 @@ fn ln_gamma_near_two(z: f64) -> (f64, f64) {
 /// `mu(x) = ln Gamma(x) - (x - 1/2) ln(x) + x - ln(2 pi) / 2` for `x >= 8`, where it is at
 /// most 0.0105. The absolute error is about `2^-70`.
 #[inline(always)]
-fn stirling_correction(x: (f64, f64)) -> (f64, f64) {
+fn stirling_correction(x: Dd) -> Dd {
     let r = dd_div((1.0, 0.0), x);
     let (first, first_lo) = dd_mul(r, (STIRLING_FIRST_HI, STIRLING_FIRST_LO));
     let w = r.0 * r.0;
@@ -161,7 +198,7 @@ fn stirling_correction(x: (f64, f64)) -> (f64, f64) {
 
 /// `c + mu` for a constant `c` of at least 0.1 in magnitude.
 #[inline(always)]
-fn add_correction((c, c_lo): (f64, f64), (mu, mu_lo): (f64, f64)) -> (f64, f64) {
+fn add_correction((c, c_lo): Dd, (mu, mu_lo): Dd) -> Dd {
     let (s, s_lo) = fast_two_sum(c, mu);
     (s, s_lo + (c_lo + mu_lo))
 }
@@ -171,7 +208,7 @@ fn add_correction((c, c_lo): (f64, f64), (mu, mu_lo): (f64, f64)) -> (f64, f64) 
 /// Every partial sum of Stirling's formula that starts with the product is smaller than
 /// the product, so none of them overflows before the result does.
 #[inline(always)]
-fn stirling_main(x: f64) -> ((f64, f64), (f64, f64)) {
+fn stirling_main(x: f64) -> (Dd, Dd) {
     let l = ln_dd(x);
     let (m, m_lo) = fast_two_sum(l.0, -1.0);
     (dd_mul((x, 0.0), (m, m_lo + l.1)), l)
@@ -179,7 +216,7 @@ fn stirling_main(x: f64) -> ((f64, f64), (f64, f64)) {
 
 /// `ln Gamma(x)` for `x >= 8`.
 #[inline(always)]
-fn ln_gamma_stirling(x: f64) -> (f64, f64) {
+fn ln_gamma_stirling(x: f64) -> Dd {
     let (main, l) = stirling_main(x);
     let sum = dd_add(main, (-0.5 * l.0, -0.5 * l.1));
     let constant = (HALF_LN_2PI_HI, HALF_LN_2PI_LO);
@@ -191,7 +228,7 @@ fn ln_gamma_stirling(x: f64) -> (f64, f64) {
 /// The recurrence `Gamma(x + 1) = x Gamma(x)` leads to an argument within 1/2 of 2. All of its
 /// factors but `1 + z` are binary64 numbers, and one logarithm takes their product.
 #[inline(always)]
-fn ln_gamma_shifted(x: f64) -> (f64, f64) {
+fn ln_gamma_shifted(x: f64) -> Dd {
     let mut q = (1.0, 0.0);
     if x >= 1.5 {
         // Gamma(x) = (x - 1) (x - 2) ... f Gamma(f) with f in [1.5, 2.5)
@@ -222,14 +259,16 @@ fn ln_gamma_shifted(x: f64) -> (f64, f64) {
         z -= 1.0;
     }
     q = dd_mul(q, two_sum(1.0, z));
-    let l = ln_of_dd(if q.0 < 0.0 { (-q.0, -q.1) } else { q });
-    dd_add(ln_gamma_near_two(z), (-l.0, -l.1))
+    dd_sub(
+        ln_gamma_near_two(z),
+        ln_of_dd(if q.0 < 0.0 { (-q.0, -q.1) } else { q }),
+    )
 }
 
 /// `ln |Gamma(x)|` for `x <= -18` from `Gamma(-y) Gamma(y) = -pi / (y sin(pi y))`, infinite
 /// at a pole.
 #[inline(always)]
-fn ln_gamma_reflected(x: f64) -> (f64, f64) {
+fn ln_gamma_reflected(x: f64) -> Dd {
     let y = -x;
     // From 2^52 on, every binary64 number is an integer.
     let s = if y < 4_503_599_627_370_496.0 {
@@ -372,7 +411,7 @@ fn rational([n, d]: &[[u64; 8]; 2], r: f64) -> f64 {
 
 /// The probability between 0 and `x`, `erf(x / sqrt(2)) / 2`, for `|x| <= 0.7`.
 #[inline(always)]
-fn normal_center_dd(x: f64) -> (f64, f64) {
+fn normal_center_dd(x: f64) -> Dd {
     let ratio = erf_ratio_dd(two_prod_fma(0.5 * x, x));
     let half_inv_sqrt_2 = (0.5 * INV_SQRT_2_HI, 0.5 * INV_SQRT_2_LO);
     dd_mul((x, 0.0), dd_mul(half_inv_sqrt_2, ratio))
@@ -381,7 +420,7 @@ fn normal_center_dd(x: f64) -> (f64, f64) {
 /// The probability above `x`, `exp(-x^2 / 2) erfcx(x / sqrt(2)) / 2 = (hi + lo) * 2^m`,
 /// and `exp(-x^2 / 2) / 2^m`, for `0.5 < x <= 38.6`.
 #[inline(always)]
-fn normal_tail_dd(x: f64) -> ((f64, f64), f64, i32) {
+fn normal_tail_dd(x: f64) -> (Dd, f64, i32) {
     let (z, z_err) = two_prod_fma(x, INV_SQRT_2_HI);
     let z_lo = fma_f64(x, INV_SQRT_2_LO, z_err);
     let (w, w_lo) = erfcx_pos_dd(z);
@@ -532,4 +571,910 @@ fma_dispatch! {
     /// of [`normal_sf_certified`]. The negative of [`normal_quantile_certified`] at `q`,
     /// which keeps every digit of a small `q`.
     pub fn normal_isf_certified(q: f64) -> f64 => normal_isf_inline;
+}
+
+// ============================================================================
+// 3. Beta function
+// ============================================================================
+
+const ONE: Dd = (1.0, 0.0);
+const TWO_M7: f64 = 0.007_812_5;
+const TWO_80: f64 = f64::from_bits(0x44f0_0000_0000_0000);
+
+/// `1/3` to ~106 bits.
+const ONE_THIRD_HI: f64 = f64::from_bits(0x3fd5_5555_5555_5555);
+const ONE_THIRD_LO: f64 = f64::from_bits(0x3c75_5555_5555_5555);
+
+/// `(-1)^k / k` for `k = 5..=12`, the coefficients of `u - ln(1 + u)`.
+const LN1P_GAP_TAIL: [u64; 8] = {
+    let mut c = [0; 8];
+    let mut i = 0;
+    while i < 8 {
+        let inverse = 1.0 / (i + 5) as f64;
+        c[i] = (if i % 2 == 0 { -inverse } else { inverse }).to_bits();
+        i += 1;
+    }
+    c
+};
+
+/// `a / b` for two binary64 numbers. Unlike [`dd_div`] it cannot overflow before the
+/// quotient does.
+#[inline(always)]
+fn quotient(a: f64, b: f64) -> Dd {
+    let q = a / b;
+    fast_two_sum(q, fma_f64(-q, b, a) / b)
+}
+
+/// `u - ln(1 + u)` for `|u| <= 2^-7`. The degree-12 tail sits below the last place of
+/// the double-double value.
+#[inline(always)]
+fn ln1p_gap_series(u: Dd) -> Dd {
+    let y = fast_two_sum(0.25, u.0 * polynomial(&LN1P_GAP_TAIL, u.0));
+    let y = horner_dd(y, u, (-ONE_THIRD_HI, -ONE_THIRD_LO));
+    let y = horner_dd(y, u, (0.5, 0.0));
+    dd_mul(dd_mul(u, u), y)
+}
+
+/// `ln(x)` for a positive double-double value. The extra residual makes this finer than
+/// [`ln_dd`], which stops at the table term.
+#[inline(always)]
+fn ln_fine(x: Dd) -> Dd {
+    let (t, t_lo, r) = ln_reduce(x.0);
+    let r_lo = x.1 / x.0 * (1.0 + r);
+    let (gap, gap_lo) = ln1p_gap_series((r, r_lo));
+    let (s, s_lo) = two_sum(t, r);
+    let (l, l_lo) = two_sum(s, -gap);
+    fast_two_sum(l, l_lo + (s_lo + (r_lo + (t_lo - gap_lo))))
+}
+
+/// `ln(v)` for `v = 1 + u`, with a small relative error for a small `u` too.
+#[inline(always)]
+fn ln1p_fine(u: Dd, v: Dd) -> Dd {
+    if abs_f64(u.0) <= TWO_M7 {
+        dd_sub(u, ln1p_gap_series(u))
+    } else {
+        ln_fine(v)
+    }
+}
+
+/// `mu(c) - mu(s)` for `s = c + a >= c >= 8` and `h = a / c`, where `mu` is the correction
+/// that [`stirling_correction`] returns.
+///
+/// `1/c - 1/s = h / s` is a factor of the difference. The other one comes from Horner's
+/// scheme for the divided difference of a polynomial.
+#[inline(always)]
+fn stirling_correction_drop(c: Dd, s: Dd, h: Dd) -> Dd {
+    let d = dd_div(h, s);
+    let (r, t) = (1.0 / c.0, 1.0 / s.0);
+    let (p, q) = (r * r, t * t);
+    let (mut value, mut slope) = (0.0, 0.0);
+    for &bits in STIRLING_TAIL.iter().rev() {
+        slope = fma_f64(slope, q, value);
+        value = fma_f64(value, p, f64::from_bits(bits));
+    }
+    slope = fma_f64(slope, q, value);
+    let tail = d.0 * (value * p + t * (r + t) * slope);
+    let (first, first_lo) = dd_mul(d, (STIRLING_FIRST_HI, STIRLING_FIRST_LO));
+    (first, first_lo + tail)
+}
+
+/// `ln Gamma(b) - ln Gamma(a + b)` for `0 < a < 8` and `b >= min(a, 1)`. The large terms
+/// cancel before they are rounded, so the difference keeps its leading digits.
+///
+/// Stirling's formula gives the difference at `c >= 8`, with its large terms cancelled by
+/// hand. The recurrence leads there from a smaller `b`: with `q = b (b + 1) ... (c - 1)`
+/// and `q + delta` as the same product for `a + b`, `ln(1 + delta / q)` is left to add. No
+/// term of `delta` is negative.
+#[inline(always)]
+fn ln_gamma_drop(b: f64, a: f64) -> Dd {
+    let a = (a, 0.0);
+    if b > TWO_80 {
+        // The next term a (a - 1) / (2 b) is below the last place of a double-double
+        // value of size `a`: `b` exceeds 2^80 and `a` is below 8.
+        let l = ln_fine((b, 0.0));
+        return dd_mul(a, (-l.0, -l.1));
+    }
+    let mut c = (b, 0.0);
+    let mut q = ONE;
+    let mut delta = (0.0, 0.0);
+    while c.0 < 8.0 {
+        delta = dd_add(dd_mul(delta, dd_add(c, a)), dd_mul(q, a));
+        q = dd_mul(q, c);
+        c = dd_add(c, ONE);
+    }
+    let h = dd_div(a, c);
+    let s = dd_add(c, a);
+    let (l, l_lo) = ln_fine(c);
+    let (m, m_lo) = fast_two_sum(l, -1.0);
+    let falling = dd_add(
+        dd_mul(dd_add(s, (-0.5, 0.0)), ln1p_fine(h, dd_add(ONE, h))),
+        dd_mul(a, (m, m_lo + l_lo)),
+    );
+    let drop = dd_sub(stirling_correction_drop(c, s, h), falling);
+    if b >= 8.0 {
+        return drop;
+    }
+    let ratio = dd_div(delta, q);
+    dd_add(drop, ln1p_fine(ratio, dd_add(ONE, ratio)))
+}
+
+/// `ln(a B(a, b))` for `0 < a < 8` and `a <= b`, which stays finite for `a -> 0`.
+#[inline(always)]
+fn ln_beta_times_small(a: f64, b: f64) -> Dd {
+    // ln Gamma(1 + a) is the negative of the second difference.
+    dd_sub(ln_gamma_drop(b, a), ln_gamma_drop(1.0, a))
+}
+
+/// `ln B(a, b)` for `8 <= a <= b` and `a <= 2^1004`, from Stirling's formula with its large
+/// terms cancelled by hand. The terms that are left have the same sign.
+#[inline(always)]
+fn ln_beta_large(a: f64, b: f64) -> Dd {
+    let h = quotient(a, b);
+    let u = dd_mul(two_sum(a, -0.5), ln_fine(dd_add(ONE, quotient(b, a))));
+    let v = dd_mul((b, 0.0), ln1p_fine(h, dd_add(ONE, h)));
+    let l = ln_fine((b, 0.0));
+    let mut mu = stirling_correction((a, 0.0));
+    if b <= TWO_80 {
+        mu = dd_add(mu, stirling_correction_drop((b, 0.0), two_sum(b, a), h));
+    }
+    let falling = dd_add(dd_add((0.5 * l.0, 0.5 * l.1), u), v);
+    dd_sub(
+        add_correction((HALF_LN_2PI_HI, HALF_LN_2PI_LO), mu),
+        falling,
+    )
+}
+
+/// Body of [`ln_beta_certified`].
+#[inline(always)]
+fn ln_beta_inline(a: f64, b: f64) -> f64 {
+    const TWO_1000: f64 = f64::from_bits(0x7e70_0000_0000_0000);
+    const TWO_20: f64 = 1_048_576.0;
+    if !(a >= 0.0 && b >= 0.0) {
+        return f64::NAN;
+    }
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    if a == 0.0 {
+        return f64::INFINITY;
+    }
+    if b == f64::INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    // B(a, 1) = 1 / a
+    if a == 1.0 || b == 1.0 {
+        return 0.0 - ln_inline(a * b);
+    }
+    if a < 8.0 {
+        let (hi, lo) = dd_sub(ln_beta_times_small(a, b), ln_fine((a, 0.0)));
+        return hi + lo;
+    }
+    // ln B(a, b) is proportional to (a, b) up to terms far below its last place.
+    let scale = if a > TWO_1000 { TWO_20 } else { 1.0 };
+    let (hi, lo) = ln_beta_large(a / scale, b / scale);
+    (hi + lo) * scale
+}
+
+fma_dispatch! {
+    /// Logarithm of the beta function, `ln B(a, b)` with
+    /// `B(a, b) = Gamma(a) Gamma(b) / Gamma(a + b)`, for `a, b >= 0`. The same bits for
+    /// `(b, a)`. It is infinite where an argument is 0, minus infinity where the larger one
+    /// is infinite, and NaN for a negative argument.
+    ///
+    /// The largest error found on a result of absolute value at least `1e-6` is
+    /// `0.4998984824292378 ULP`. A smaller result also carries an absolute error of
+    /// `5.1341027811617788e-22`. The function vanishes on a curve through `(1, 1)`.
+    pub fn ln_beta_certified(a: f64, b: f64) -> f64 => ln_beta_inline;
+}
+
+// ============================================================================
+// 4. Regularized incomplete beta, both tails
+// ============================================================================
+
+/// Stop a continued fraction once the factor no longer changes a double-double place.
+const CF_STOP: f64 = f64::from_bits(0x3af0_0000_0000_0000);
+
+/// `ln B(a, b)` as an unevaluated sum for `0 < a <= b` and `a < 8`.
+#[inline(always)]
+fn ln_beta_dd_ordered(a: f64, b: f64) -> Dd {
+    if a == 1.0 || b == 1.0 {
+        let y = ln_inline(a * b);
+        return (-y, 0.0);
+    }
+    dd_sub(ln_beta_times_small(a, b), ln_fine((a, 0.0)))
+}
+
+/// `ln(primary)` when `primary + complement = 1`.
+///
+/// A caller who passes `1 - x` exactly can have the rounded `x` equal to 1. The
+/// logarithm then uses the complement, which still has those digits. A nonzero low
+/// word is the rest of an exact quotient and is kept.
+#[inline(always)]
+fn ln_primary(primary: Dd, complement: Dd) -> Dd {
+    if complement.0 <= primary.0 {
+        if complement.0 == 0.0 && complement.1 == 0.0 {
+            return (0.0, 0.0);
+        }
+        if complement.0 >= 1.0 {
+            return (f64::NEG_INFINITY, 0.0);
+        }
+        let v = dd_sub(ONE, complement);
+        if v.0 <= 0.0 {
+            return (f64::NEG_INFINITY, 0.0);
+        }
+        return ln1p_fine((-complement.0, -complement.1), v);
+    }
+    if primary.0 == 0.0 && primary.1 == 0.0 {
+        return (f64::NEG_INFINITY, 0.0);
+    }
+    ln_fine(primary)
+}
+
+/// `exp(h + l)` for a moderate logarithm. A logarithm below -745 underflows to 0.
+#[inline(always)]
+fn exp_from_log((h, l): Dd) -> f64 {
+    if !h.is_finite() {
+        return if h.is_nan() {
+            f64::NAN
+        } else if h.is_sign_positive() {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+    }
+    if h < -745.0 {
+        return 0.0;
+    }
+    if h > 709.0 {
+        return f64::INFINITY;
+    }
+    let (eh, el, m) = exp_dd_unscaled(h);
+    let (ph, pl) = dd_mul((eh, el), (1.0, l + 0.5 * l * l));
+    scale_pow2_exact_or_ro(ph, pl, m)
+}
+
+/// `exp(log) * factor`, with `factor` a double-double value near the continued fraction.
+#[inline(always)]
+fn exp_front_times((h, l): Dd, factor: Dd) -> f64 {
+    if !h.is_finite() {
+        return if h.is_nan() { f64::NAN } else { 0.0 };
+    }
+    if h < -745.0 {
+        return 0.0;
+    }
+    if h > 709.0 {
+        return f64::INFINITY;
+    }
+    let (eh, el, m) = exp_dd_unscaled(h);
+    let mag = dd_mul((eh, el), (1.0, l + 0.5 * l * l));
+    let (ph, pl) = dd_mul(mag, factor);
+    if !(ph > 0.0) {
+        return if ph.is_nan() { f64::NAN } else { 0.0 };
+    }
+    scale_pow2_exact_or_ro(ph, pl, m)
+}
+
+/// `-expm1(h + l)`. The result is `1 - exp(h + l)`, without a cancellation when the
+/// exponent is small. The low part of the exponent is applied through `exp(h) * l`.
+#[inline(always)]
+fn neg_expm1_dd((h, l): Dd) -> f64 {
+    if !h.is_finite() {
+        return f64::NAN;
+    }
+    if h < -40.0 {
+        return 1.0 - exp_from_log((h, l));
+    }
+    if h > 40.0 {
+        return -exp_from_log((h, l));
+    }
+    let (e, e_lo) = expm1_dd(h);
+    let (c, c_lo) = exp_fine_dd(h);
+    let corr = dd_mul((c, c_lo), (l, 0.5 * l * l));
+    let (s, s_lo) = dd_add((e, e_lo), corr);
+    -(s + s_lo)
+}
+
+/// `base^exponent`, reading `ln(base)` from the complement when `base` has rounded to 1.
+#[inline(always)]
+fn pow_unit(exponent: f64, base: Dd, complement: Dd) -> f64 {
+    if base.0 == 0.0 && base.1 == 0.0 {
+        return if exponent > 0.0 { 0.0 } else { f64::NAN };
+    }
+    let ln = ln_primary(base, complement);
+    exp_from_log(dd_mul((exponent, 0.0), ln))
+}
+
+/// `ln(primary * (base + other) / base)`, with the complement standing in for a rounded 1.
+#[inline(always)]
+fn ln_of_fraction(primary: Dd, complement: Dd, base: f64, other: f64) -> Dd {
+    if primary.0 == 0.0 && primary.1 == 0.0 {
+        return (f64::NEG_INFINITY, 0.0);
+    }
+    let h = quotient(other, base);
+    let one_plus = dd_add(ONE, h);
+    let r = if complement.0 <= primary.0 {
+        dd_sub(h, dd_mul(complement, one_plus))
+    } else {
+        dd_sub(dd_mul(primary, one_plus), ONE)
+    };
+    let q = dd_add(ONE, r);
+    if !(q.0 > 0.0) {
+        return if q.0 == 0.0 {
+            (f64::NEG_INFINITY, 0.0)
+        } else {
+            (f64::NAN, 0.0)
+        };
+    }
+    ln1p_fine(r, q)
+}
+
+/// `ln(a + b)` from `ln(max) + ln(1 + min / max)`, so the sum itself never overflows.
+#[inline(always)]
+fn ln_of_sum(a: f64, b: f64) -> Dd {
+    let (big, small) = if a >= b { (a, b) } else { (b, a) };
+    let h = quotient(small, big);
+    dd_add(ln_fine((big, 0.0)), ln1p_fine(h, dd_add(ONE, h)))
+}
+
+/// `mu(a + b) - mu(a) - mu(b)` for `a, b >= 8`, the Stirling corrections of Algorithm 708.
+#[inline(always)]
+fn mu_complement(a: f64, b: f64) -> Dd {
+    let mu_a = stirling_correction((a, 0.0));
+    let mu_b = stirling_correction((b, 0.0));
+    let sum = a + b;
+    if sum.is_infinite() {
+        return dd_sub((0.0, 0.0), dd_add(mu_a, mu_b));
+    }
+    dd_sub(stirling_correction((sum, 0.0)), dd_add(mu_a, mu_b))
+}
+
+/// Half of `ln(a b / ((a + b) 2 pi))`.
+#[inline(always)]
+fn half_ln_mass(a: f64, b: f64) -> Dd {
+    let ln_2pi = dd_add(
+        (HALF_LN_2PI_HI, HALF_LN_2PI_LO),
+        (HALF_LN_2PI_HI, HALF_LN_2PI_LO),
+    );
+    let inside = dd_sub(
+        dd_add(ln_fine((a, 0.0)), ln_fine((b, 0.0))),
+        dd_add(ln_of_sum(a, b), ln_2pi),
+    );
+    (0.5 * inside.0, 0.5 * inside.1)
+}
+
+/// `a ln x - ln B(a, b)`. The power series does not carry the factor `(1 - x)^b`;
+/// the continued fraction does, so the two logarithms differ by `b ln y`.
+#[inline(always)]
+fn log_front_series(a: f64, b: f64, x: Dd, y: Dd) -> Dd {
+    if a >= 8.0 && b >= 8.0 {
+        return dd_sub(log_front(a, b, x, y), dd_mul((b, 0.0), ln_primary(y, x)));
+    }
+    let (u, v) = if a <= b { (a, b) } else { (b, a) };
+    dd_sub(dd_mul((a, 0.0), ln_primary(x, y)), ln_beta_dd_ordered(u, v))
+}
+
+/// `a ln x + b ln y - ln B(a, b)`, with the large logarithms cancelled when both
+/// parameters are at least 8.
+#[inline(always)]
+fn log_front(a: f64, b: f64, x: Dd, y: Dd) -> Dd {
+    if a >= 8.0 && b >= 8.0 {
+        let term_a = dd_mul((a, 0.0), ln_of_fraction(x, y, a, b));
+        let term_b = dd_mul((b, 0.0), ln_of_fraction(y, x, b, a));
+        return dd_add(
+            dd_add(term_a, term_b),
+            dd_add(half_ln_mass(a, b), mu_complement(a, b)),
+        );
+    }
+    let (u, v) = if a <= b { (a, b) } else { (b, a) };
+    dd_sub(
+        dd_add(
+            dd_mul((a, 0.0), ln_primary(x, y)),
+            dd_mul((b, 0.0), ln_primary(y, x)),
+        ),
+        ln_beta_dd_ordered(u, v),
+    )
+}
+
+/// One coefficient of the continued fraction for the incomplete beta.
+///
+/// Odd steps are `-(a+m)(a+b+m) x / ((a+2m)(a+2m+1))` and even steps are
+/// `m (b-m) x / ((a+2m-1)(a+2m))`, with `m = floor((k-1)/2)` and `k` starting at 1.
+#[inline(always)]
+fn cf_coeff(a: f64, b: f64, x: Dd, k: i32) -> Dd {
+    if k % 2 == 0 {
+        let m = f64::from(k / 2);
+        let num = dd_mul((m, 0.0), (b - m, 0.0));
+        let den = dd_mul((a + 2.0 * m - 1.0, 0.0), (a + 2.0 * m, 0.0));
+        dd_mul(dd_div(num, den), x)
+    } else {
+        let m = f64::from(k / 2);
+        let num = dd_mul((a + m, 0.0), (a + b + m, 0.0));
+        let den = dd_mul((a + 2.0 * m, 0.0), (a + 2.0 * m + 1.0, 0.0));
+        dd_mul(dd_div(num, den), (-x.0, -x.1))
+    }
+}
+
+/// Modified Lentz evaluation of `1 / (1 + d1 / (1 + d2 / (1 + ...)))`.
+///
+/// `b0` is 0, so the value starts at a tiny positive number and the first step
+/// replaces it. A zero denominator is moved off zero so the recurrence continues.
+#[inline(always)]
+fn lentz(a: f64, b: f64, x: Dd) -> Dd {
+    const TINY: f64 = 1e-300;
+    let mut f = (TINY, 0.0);
+    let mut c = f;
+    let mut d = (0.0, 0.0);
+    for k in 1..4096 {
+        let (ak, bk) = if k == 1 {
+            (ONE, ONE)
+        } else {
+            (cf_coeff(a, b, x, k - 1), ONE)
+        };
+        d = dd_add(bk, dd_mul(ak, d));
+        if d.0 == 0.0 && d.1 == 0.0 {
+            d = (TINY, 0.0);
+        }
+        c = dd_add(bk, dd_div(ak, c));
+        if c.0 == 0.0 && c.1 == 0.0 {
+            c = (TINY, 0.0);
+        }
+        d = dd_div(ONE, d);
+        let delta = dd_mul(c, d);
+        f = dd_mul(f, delta);
+        if abs_f64(delta.0 - 1.0) <= CF_STOP && abs_f64(delta.1) <= CF_STOP {
+            return f;
+        }
+    }
+    f
+}
+
+/// Hypergeometric series for the incomplete beta. `None` when 512 terms do not settle,
+/// or when the largest term cancels past `2^48` times the sum. Either one is the
+/// signal to use the continued fraction.
+#[inline(always)]
+fn hypergeometric(a: f64, b: f64, x: Dd) -> Option<Dd> {
+    const CANCELLATION_LIMIT: f64 = f64::from_bits(0x42f0_0000_0000_0000); // 2^48
+    let mut term = ONE;
+    let mut sum = ONE;
+    let mut peak = 1.0;
+    for n in 0..512 {
+        let num = dd_mul((a + f64::from(n), 0.0), (1.0 - b + f64::from(n), 0.0));
+        let den = dd_mul((a + 1.0 + f64::from(n), 0.0), (f64::from(n + 1), 0.0));
+        if den.0 == 0.0 {
+            return None;
+        }
+        term = dd_mul(term, dd_mul(dd_div(num, den), x));
+        if !term.0.is_finite() {
+            return None;
+        }
+        peak = if abs_f64(term.0) > peak {
+            abs_f64(term.0)
+        } else {
+            peak
+        };
+        sum = dd_add(sum, term);
+        if abs_f64(term.0) <= abs_f64(sum.0) * CF_STOP {
+            if !(sum.0.is_finite()) || peak > abs_f64(sum.0) * CANCELLATION_LIMIT {
+                return None;
+            }
+            return Some(sum);
+        }
+    }
+    None
+}
+
+/// `ln(a B(a, b))`, which stays finite as `a -> 0`. `ln B(a, b) + ln(a)` cancels
+/// those two large logarithms, and the incomplete-beta tail near 1 is exactly the
+/// part that cancellation drops.
+#[inline(always)]
+fn ln_mass(a: f64, b: f64) -> Dd {
+    if a <= b {
+        if a < 8.0 {
+            ln_beta_times_small(a, b)
+        } else {
+            dd_add(ln_fine((a, 0.0)), ln_beta_large(a, b))
+        }
+    } else if b < 8.0 {
+        dd_add(ln_beta_times_small(b, a), ln_fine(quotient(a, b)))
+    } else {
+        dd_add(ln_fine((a, 0.0)), ln_beta_large(b, a))
+    }
+}
+
+/// `(I_x, 1 - I_x)`. The distance to 1 is `-expm1` of the logarithm when `I_x > 1/2`,
+/// so a tail near 1 does not throw away the digits of its complement.
+#[inline(always)]
+fn one_side(a: f64, b: f64, x: Dd, y: Dd) -> (f64, f64) {
+    if x.0 == 0.0 && x.1 == 0.0 {
+        return (0.0, 1.0);
+    }
+    if y.0 == 0.0 && y.1 == 0.0 {
+        return (1.0, 0.0);
+    }
+    if b == 1.0 {
+        let lower = pow_unit(a, x, y);
+        // `x^a` near 1. The power is the lower tail the closed forms compare bitwise.
+        // Its complement is `-expm1(a ln x)`, which still has the digits `1 - x^a` loses.
+        if lower > 0.5 {
+            let upper = neg_expm1_dd(dd_mul((a, 0.0), ln_primary(x, y)));
+            if upper >= 0.0 && upper <= 0.5 {
+                return (lower, upper);
+            }
+        }
+        return (lower, other_tail(lower));
+    }
+    if a == 1.0 {
+        let ln_y = ln_primary(y, x);
+        let lower = neg_expm1_dd(dd_mul((b, 0.0), ln_y));
+        if lower > 0.5 {
+            let upper = pow_unit(b, y, x);
+            if upper >= 0.0 && upper <= 0.5 {
+                return (lower, upper);
+            }
+        }
+        return (lower, other_tail(lower));
+    }
+    // Every coefficient of the series and of the continued fraction is proportional
+    // to `x`. The low word has to multiply them: the derivative with respect to `x`
+    // is not carried by the logarithm of the power alone. The series is preferred
+    // whenever 512 terms settle; the continued fraction is the fallback, including
+    // for an argument near 1 where the series does not settle.
+    let series = hypergeometric(a, b, x);
+    let (front, factor, from_series) = if let Some(sum) = series {
+        (log_front_series(a, b, x, y), sum, true)
+    } else {
+        (log_front(a, b, x, y), lentz(a, b, x), false)
+    };
+    if !front.0.is_finite() {
+        return if front.0.is_nan() {
+            (f64::NAN, f64::NAN)
+        } else if front.0.is_sign_negative() {
+            (0.0, 1.0)
+        } else {
+            (1.0, 0.0)
+        };
+    }
+    let scaled = dd_div(factor, (a, 0.0));
+    let p = exp_front_times(front, scaled);
+    let p = if p < 0.0 {
+        0.0
+    } else if p > 1.0 {
+        1.0
+    } else {
+        p
+    };
+    if !(p > 0.5) || !(factor.0 > 0.0) {
+        return (p, other_tail(p));
+    }
+    // `front` already holds `ln B`, so adding `ln(factor / a)` cancels `ln(a)` a
+    // second time. `ln(a B(a, b))` is that sum, formed once.
+    let ln_p = if a < 8.0 || b < 8.0 {
+        let logged = if from_series {
+            dd_mul((a, 0.0), ln_primary(x, y))
+        } else {
+            dd_add(
+                dd_mul((a, 0.0), ln_primary(x, y)),
+                dd_mul((b, 0.0), ln_primary(y, x)),
+            )
+        };
+        dd_sub(dd_add(logged, ln_fine(factor)), ln_mass(a, b))
+    } else if scaled.0 > 0.0 && scaled.0.is_finite() {
+        dd_add(front, ln_fine(scaled))
+    } else {
+        return (p, other_tail(p));
+    };
+    if !ln_p.0.is_finite() {
+        return (p, other_tail(p));
+    }
+    let gap = neg_expm1_dd(ln_p);
+    if !(gap >= 0.0 && gap <= 1.0) {
+        return (p, other_tail(p));
+    }
+    (other_tail(gap), gap)
+}
+
+/// Complement of a probability in `[0, 1]`.
+#[inline(always)]
+fn other_tail(p: f64) -> f64 {
+    if p.is_nan() {
+        f64::NAN
+    } else if p <= 0.0 {
+        1.0
+    } else if p >= 1.0 {
+        0.0
+    } else {
+        1.0 - p
+    }
+}
+
+/// True when `I_x` is the tail the continued fraction should compute directly.
+#[inline(always)]
+fn prefer_lower(a: f64, b: f64, x: f64, y: f64) -> bool {
+    if x == 0.0 {
+        return true;
+    }
+    if y == 0.0 || x == 1.0 {
+        return false;
+    }
+    let left = x * (a + b + 2.0);
+    let right = a + 1.0;
+    if left.is_finite() && right.is_finite() {
+        left < right
+    } else {
+        x * b <= a * y
+    }
+}
+
+/// Both regularized tails. The side the series or the continued fraction converges
+/// on is the one that is evaluated. Its complement is the other tail.
+#[inline(always)]
+fn both_tails(a: f64, b: f64, x: Dd, y: Dd) -> (f64, f64) {
+    if prefer_lower(a, b, x.0, y.0) {
+        one_side(a, b, x, y)
+    } else {
+        let (upper, lower) = one_side(b, a, y, x);
+        (lower, upper)
+    }
+}
+
+/// Body of [`beta_inc_certified`].
+#[inline(always)]
+fn beta_inc_inline(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
+    if !(a > 0.0 && b > 0.0) || !a.is_finite() || !b.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    if !(x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0) {
+        return (f64::NAN, f64::NAN);
+    }
+    if a == b && x == 0.5 && y == 0.5 {
+        return (0.5, 0.5);
+    }
+    both_tails(a, b, (x, 0.0), (y, 0.0))
+}
+
+fma_dispatch! {
+    /// Both tails of the regularized incomplete beta function, `(I_x(a, b), I_y(b, a))`,
+    /// for `a > 0`, `b > 0` and `x, y` in `[0, 1]`. `y` is `1 - x`: pass the exact
+    /// complement when `1 - x` would round. The two values sum to 1. Outside that
+    /// domain the results are NaN.
+    ///
+    /// The smaller tail is computed, and the other is its complement. The largest
+    /// error found on a tail of absolute value at least `1e-6` is
+    /// `19.7015816754290647 ULP`. A smaller tail also carries an absolute error of
+    /// `4.8569107175459381e-22`. The stored upper tail is the complement of `I_x`.
+    pub fn beta_inc_certified(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) => beta_inc_inline;
+}
+
+// ============================================================================
+// 5. Student t distribution
+// ============================================================================
+
+/// `(x, y) = (nu / (nu + t^2), t^2 / (nu + t^2))` as double-doubles that sum to 1.
+///
+/// The smaller numerator is divided in double-double, and the other fraction is the
+/// complement of that quotient. The low word stays in the logarithm: rounding the
+/// quotient to one binary64 word first moves a tail whose derivative is large.
+#[inline(always)]
+fn student_fraction(nu: f64, t: f64) -> (Dd, Dd) {
+    let t_abs = abs_f64(t);
+    if t_abs == 0.0 {
+        return (ONE, (0.0, 0.0));
+    }
+    let (t2, t2_lo) = two_prod_fma(t_abs, t_abs);
+    if !t2.is_finite() {
+        return ((0.0, 0.0), ONE);
+    }
+    let den = dd_add((nu, 0.0), (t2, t2_lo));
+    if !den.0.is_finite() || den.0 == 0.0 {
+        return ((0.0, 0.0), ONE);
+    }
+    if t2 <= nu {
+        let y = dd_div((t2, t2_lo), den);
+        if !(y.0 > 0.0) {
+            return (ONE, (0.0, 0.0));
+        }
+        if y.0 >= 1.0 {
+            return ((0.0, 0.0), ONE);
+        }
+        (dd_sub(ONE, y), y)
+    } else {
+        let x = dd_div((nu, 0.0), den);
+        if !(x.0 > 0.0) {
+            return ((0.0, 0.0), ONE);
+        }
+        if x.0 >= 1.0 {
+            return (ONE, (0.0, 0.0));
+        }
+        (x, dd_sub(ONE, x))
+    }
+}
+
+/// Body of [`student_t_sf_certified`].
+#[inline(always)]
+fn student_t_sf_inline(t: f64, nu: f64) -> f64 {
+    if !nu.is_finite() || !(nu > 0.0) || t.is_nan() {
+        return f64::NAN;
+    }
+    if t.is_infinite() {
+        return if t.is_sign_positive() { 0.0 } else { 1.0 };
+    }
+    if t == 0.0 {
+        return 0.5;
+    }
+    let a = 0.5 * nu;
+    if !(a > 0.0) {
+        return f64::NAN;
+    }
+    let (x, y) = student_fraction(nu, t);
+    let (lower, _) = both_tails(a, 0.5, x, y);
+    if t > 0.0 {
+        0.5 * lower
+    } else {
+        other_tail(0.5 * lower)
+    }
+}
+
+/// Body of [`student_t_cdf_certified`]. `CDF(t) = SF(-t)` because the distribution is symmetric.
+#[inline(always)]
+fn student_t_cdf_inline(t: f64, nu: f64) -> f64 {
+    student_t_sf_inline(-t, nu)
+}
+
+/// Density of the Student t law. Newton steps need it; it is not a public kernel.
+#[inline(always)]
+fn student_pdf_inline(t: f64, nu: f64) -> f64 {
+    if !nu.is_finite() || !(nu > 0.0) || !t.is_finite() {
+        return f64::NAN;
+    }
+    let t2 = t * t;
+    if t2.is_infinite() {
+        return 0.0;
+    }
+    let z = t2 / nu;
+    if !z.is_finite() {
+        return 0.0;
+    }
+    let (h, l) = if z == 0.0 {
+        (0.0, 0.0)
+    } else {
+        ln1p_dd(z, 0.0)
+    };
+    let log = -ln_beta_inline(0.5 * nu, 0.5) - 0.5 * ln_inline(nu) - 0.5 * (nu + 1.0) * (h + l);
+    if log < -745.0 { 0.0 } else { exp_inline(log) }
+}
+
+/// Cornish–Fisher start for a positive Student quantile, from the normal deviate `z`.
+#[inline(always)]
+fn cornish_fisher(z: f64, nu: f64) -> f64 {
+    let u2 = z * z;
+    let g1 = (u2 + 1.0) * z / 4.0;
+    let g2 = ((5.0 * u2 + 16.0) * u2 + 3.0) * z / 96.0;
+    let g3 = (((3.0 * u2 + 19.0) * u2 + 17.0) * u2 - 15.0) * z / 384.0;
+    let g4 = ((((79.0 * u2 + 776.0) * u2 + 1482.0) * u2 - 1920.0) * u2 - 945.0) * z / 92160.0;
+    let v = 1.0 / nu;
+    z + v * (g1 + v * (g2 + v * (g3 + v * g4)))
+}
+
+/// Positive `t` with upper tail `q`. A bracket closes on the monotone tail, then Newton
+/// steps use the density, and the two neighbours of the bracket are compared.
+#[inline(always)]
+fn positive_quantile(q: f64, nu: f64) -> f64 {
+    if q == 0.0 {
+        return f64::INFINITY;
+    }
+    if q >= 0.5 {
+        return 0.0;
+    }
+    let z = normal_isf_inline(q);
+    let start = cornish_fisher(z, nu);
+    let mut hi = if start.is_finite() && start > 0.0 {
+        start
+    } else {
+        1.0
+    };
+    let mut guard = 0;
+    while student_t_sf_inline(hi, nu) > q {
+        hi *= 2.0;
+        guard += 1;
+        if hi.is_infinite() || guard > 80 {
+            return f64::INFINITY;
+        }
+    }
+    let mut lo = 0.0;
+    let half = hi * 0.5;
+    if half > 0.0 && student_t_sf_inline(half, nu) > q {
+        lo = half;
+    }
+    for _ in 0..56 {
+        let mid = 0.5 * (lo + hi);
+        if mid == lo || mid == hi {
+            break;
+        }
+        if student_t_sf_inline(mid, nu) > q {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut t = hi;
+    for _ in 0..6 {
+        let sf = student_t_sf_inline(t, nu);
+        let pdf = student_pdf_inline(t, nu);
+        if !(pdf > 0.0) || !sf.is_finite() {
+            break;
+        }
+        let next = t + (sf - q) / pdf;
+        if !(next.is_finite() && next > 0.0) {
+            break;
+        }
+        if abs_f64(next - t) <= abs_f64(t).next_up() - abs_f64(t) {
+            t = next;
+            break;
+        }
+        t = next;
+    }
+    let mut best = t;
+    let mut best_err = abs_f64(student_t_sf_inline(t, nu) - q);
+    for candidate in [lo, hi, t.next_down(), t.next_up()] {
+        if !(candidate >= 0.0) {
+            continue;
+        }
+        let err = abs_f64(student_t_sf_inline(candidate, nu) - q);
+        if err < best_err {
+            best = candidate;
+            best_err = err;
+        }
+    }
+    best
+}
+
+/// Body of [`student_t_quantile_certified`].
+#[inline(always)]
+fn student_t_quantile_inline(p: f64, nu: f64) -> f64 {
+    if !(p >= 0.0 && p <= 1.0) || !(nu > 0.0) || !nu.is_finite() {
+        return f64::NAN;
+    }
+    if p == 0.5 {
+        return 0.0;
+    }
+    if p == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if p == 1.0 {
+        return f64::INFINITY;
+    }
+    // The quarter points of the Cauchy law are exactly ±1. The bracket stops on
+    // the next lower number, so these two inputs return the closed form.
+    if nu == 1.0 && (p == 0.25 || p == 0.75) {
+        return copysign_f64(1.0, p - 0.5);
+    }
+    let mag = positive_quantile(if p > 0.5 { 1.0 - p } else { p }, nu);
+    if p > 0.5 { mag } else { -mag }
+}
+
+fma_dispatch! {
+    /// Upper tail `P(T > t)` of the Student t distribution with `nu > 0` real degrees of
+    /// freedom. It is 1/2 at `t = 0`, and NaN when `nu` is not finite and positive.
+    ///
+    /// For `t > 0` the tail is `I_x(nu / 2, 1 / 2) / 2` with `x = nu / (nu + t^2)`,
+    /// the reduction of Hill (1970, <https://doi.org/10.1145/355598.355599>).
+    /// The largest error found is `0.7061146787012031 ULP`.
+    pub fn student_t_sf_certified(t: f64, nu: f64) -> f64 => student_t_sf_inline;
+}
+
+fma_dispatch! {
+    /// `P(T <= t)` for the Student t distribution. The negative of the argument of
+    /// [`student_t_sf_certified`], which keeps the digits of a small lower tail.
+    /// It has the same largest error, `0.7061146787012031 ULP`.
+    pub fn student_t_cdf_certified(t: f64, nu: f64) -> f64 => student_t_cdf_inline;
+}
+
+fma_dispatch! {
+    /// The `t` with `student_t_cdf(t) = p`, for a probability in `[0, 1]` and `nu > 0`.
+    /// Infinite at 0 and 1, zero at 1/2, and NaN outside that domain.
+    ///
+    /// The Cauchy quarter points are exactly `-1` and `1`. Otherwise the start is the
+    /// normal quantile of Wichura (1988, <https://doi.org/10.2307/2347330>) plus the
+    /// Cornish–Fisher terms of Hill (1970, <https://doi.org/10.1145/355598.355600>).
+    /// Newton steps then use the density. The largest error found is
+    /// `5.8906022012233734 ULP`.
+    pub fn student_t_quantile_certified(p: f64, nu: f64) -> f64 => student_t_quantile_inline;
 }

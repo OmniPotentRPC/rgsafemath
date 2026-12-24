@@ -31,6 +31,7 @@ from collections.abc import Callable, Iterator
 import mpmath as mp
 from hard_case_oracles import (
     DATA,
+    ln_beta,
     ln_gamma,
     normal_isf,
     normal_pdf,
@@ -114,15 +115,127 @@ def probability_cases() -> Iterator[float]:
     yield from (math.ldexp(draw.uniform(0.5, 1.0), -draw.randrange(1022)) for _ in range(60))
 
 
+def ln_beta_cases() -> Iterator[tuple[float, float]]:
+    draw = random.Random(4)
+    grid = [
+        *(2.0**-k for k in (1074, 1022, 300, 60, 20, 7, 1)),
+        *neighbours(1.0, 8.0),
+        *(1.5, 2.0, 3.25, 7.5, 9.0, 20.5, 100.0, 1e3, 1e5, 1e8, 1e15),
+        *neighbours(2.0**80),
+        *(1e50, 1e100, 2.0**1000, 1e305),
+    ]
+    yield from ((a, b) for i, b in enumerate(grid) for a in grid[: i + 1])
+    yield from ((a, sys.float_info.max) for a in grid)
+    yield from ((draw.uniform(0.0, 10.0), draw.uniform(0.0, 10.0)) for _ in range(60))
+    # The two numbers around the curve B(a, b) = 1
+    for a in (0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0 - 2.0**-10, 1.0 - 2.0**-30):
+        b = root(lambda x, a=a: ln_beta(mp.mpf(a), mp.mpf(x)), 1.0, 1e14)
+        yield from ((a, x) for x in (b, math.nextafter(b, math.inf)))
+
+
+def beta_inc_cases() -> Iterator[tuple[float, float, float, float]]:
+    """`(a, b, x, y)` with `y` the binary64 complement of `x`."""
+    draw = random.Random(5)
+    parameters = (1e-6, 0.25, 0.5, 1.0, 1.5, 2.5, 8.0, 20.0, 100.0)
+    xs = (0.0, 1e-6, 0.01, 0.2, 0.3, 0.4, 0.5, 0.8, 0.85, 0.9, 1.0)
+    for a in parameters:
+        for b in parameters:
+            if a > b:
+                continue
+            for x in xs:
+                y = 1.0 - x
+                yield (a, b, x, y)
+    for _ in range(40):
+        a = math.exp(draw.uniform(math.log(1e-3), math.log(50.0)))
+        b = math.exp(draw.uniform(math.log(1e-3), math.log(50.0)))
+        x = draw.random()
+        yield (a, b, x, 1.0 - x)
+
+
+def student_sf_cases() -> Iterator[tuple[float, float]]:
+    draw = random.Random(6)
+    nus = (1.0, 2.0, 4.0, 0.5, 3.5, 7.5, 30.0, 100.0, 1e4)
+    ts = (0.0, 0.1, 0.5, 1.0, 1.5, 2.0, 5.0, 10.0, 100.0)
+    for nu in nus:
+        for t in ts:
+            yield (t, nu)
+            if t != 0.0:
+                yield (-t, nu)
+    for _ in range(40):
+        yield (draw.uniform(-8.0, 8.0), math.exp(draw.uniform(math.log(0.2), math.log(200.0))))
+
+
+def student_quantile_cases() -> Iterator[tuple[float, float]]:
+    draw = random.Random(7)
+    nus = (1.0, 2.0, 4.0, 0.5, 7.5, 30.0)
+    ps = (0.0, 1e-6, 0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1.0 - 1e-6, 1.0)
+    for nu in nus:
+        for p in ps:
+            yield (p, nu)
+    for _ in range(20):
+        yield (draw.random(), math.exp(draw.uniform(math.log(0.5), math.log(40.0))))
+
+
 def rows() -> str:
+    def beta_lo(a: mp.mpf, b: mp.mpf, x: mp.mpf, y: mp.mpf) -> mp.mpf:
+        # `y` is the caller's `1 - x`. It repairs a logarithm; it is not a second
+        # limit. `I_y` differs from `1 - I_x` when `x + y` is 1 only after rounding.
+        del y
+        return mp.betainc(a, b, 0, x, regularized=True)
+
+    def beta_hi(a: mp.mpf, b: mp.mpf, x: mp.mpf, y: mp.mpf) -> mp.mpf:
+        return 1 - beta_lo(a, b, x, y)
+
+    def student_sf(t: mp.mpf, nu: mp.mpf) -> mp.mpf:
+        if t == 0:
+            return mp.mpf("0.5")
+        x = nu / (nu + t * t)
+        tail = mp.betainc(nu / 2, mp.mpf("0.5"), 0, x, regularized=True) / 2
+        return tail if t > 0 else 1 - tail
+
+    def student_quantile(p: mp.mpf, nu: mp.mpf) -> mp.mpf:
+        if p == 0:
+            return -mp.inf
+        if p == 1:
+            return mp.inf
+        if p == mp.mpf("0.5"):
+            return mp.mpf(0)
+        q = 1 - p if p > mp.mpf("0.5") else p
+        lo, hi = mp.mpf(0), mp.mpf(1)
+        for _ in range(200):
+            if student_sf(hi, nu) <= q:
+                break
+            lo = hi
+            hi *= 2
+        else:
+            return mp.inf if p > mp.mpf("0.5") else -mp.inf
+        # One binade, then enough bisections to fix the binary64 result.
+        for _ in range(80):
+            mid = (lo + hi) / 2
+            if mid == lo or mid == hi:
+                break
+            if student_sf(mid, nu) > q:
+                lo = mid
+            else:
+                hi = mid
+        value = (lo + hi) / 2
+        return value if p > mp.mpf("0.5") else -value
+
     tables = (
         ("ln_gamma", ln_gamma, ln_gamma_cases),
         ("normal_sf", normal_sf, normal_cases),
         ("normal_pdf", normal_pdf, normal_cases),
         ("normal_isf", normal_isf, probability_cases),
+        ("ln_beta", ln_beta, ln_beta_cases),
+        ("beta_inc_lo", beta_lo, beta_inc_cases),
+        ("beta_inc_hi", beta_hi, beta_inc_cases),
+        ("student_t_sf", student_sf, student_sf_cases),
+        ("student_t_quantile", student_quantile, student_quantile_cases),
     )
     return "".join(
-        table_row(name, [x], exact(mp.mpf(x))) for name, exact, cases in tables for x in cases()
+        table_row(name, x, exact(*map(mp.mpf, x)))
+        for name, exact, cases in tables
+        for x in (case if isinstance(case, tuple) else (case,) for case in cases())
     )
 
 

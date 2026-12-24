@@ -291,9 +291,10 @@ fn ln_argument(z: f64, inv: f64) -> f64 {
     (zh * inv - 1.0) + (z - zh) * inv
 }
 
-/// `ln(x)` for finite `x > 0` as an unevaluated sum.
+/// `(t, t_lo, r)` with `ln(x) = t + t_lo + ln(1 + r)` and `|r| <= 2^-7`, for finite
+/// `x > 0`. `t` and `r` have no rounding error, and `t + t_lo` has one rounding.
 #[inline(always)]
-pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
+pub(crate) fn ln_reduce(x: f64) -> (f64, f64, f64) {
     const TWO54: f64 = 18_014_398_509_481_984.0;
     let mut ix = x.to_bits();
     let mut k = 0i64;
@@ -307,11 +308,18 @@ pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
     let z = f64::from_bits(ix.wrapping_sub(tmp & 0xfff0_0000_0000_0000));
     let (inv, l_hi, l_lo) = LN_TABLE[((tmp >> 45) & 127) as usize];
     let kf = k as f64;
-    ln_tail(
+    (
         kf * LN2_42_HI + f64::from_bits(l_hi),
         kf * LN2_42_LO + f64::from_bits(l_lo),
         ln_argument(z, inv),
     )
+}
+
+/// `ln(x)` for finite `x > 0` as an unevaluated sum.
+#[inline(always)]
+pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
+    let (t_hi, t_lo, r) = ln_reduce(x);
+    ln_tail(t_hi, t_lo, r)
 }
 
 /// `ln(1 + t + t_lo)` as an unevaluated sum, for finite `t + t_lo > -1` with
@@ -402,7 +410,9 @@ pub const ATAN_POLY_REL_BOUND: f64 = 2.0e-22;
 /// of this module and the special functions built on them. It is not a proved bound.
 pub const ELEM_CERTIFIED_MAX_ULP: f64 = 0.52;
 
-/// `32 / ln(2)` for Cody--Waite range reduction `k = round(x * 32 / ln(2))`.
+/// `32 / ln(2)` for the Cody--Waite range reduction `k = round(x * 32 / ln(2))`
+/// (Cody and Waite, Software Manual for the Elementary Functions, Prentice-Hall, 1980;
+/// <https://doi.org/10.1016/0096-0551(81)90076-x>).
 const INV_LN2_32: f64 = f64::from_bits(0x4047_1547_652b_82fe);
 /// High 33-bit part of `ln(2)/32` (bottom 20 mantissa bits zero -> `k * LN2_32_HI` is bit-exact).
 const LN2_32_HI: f64 = f64::from_bits(0x3f96_2e42_ff00_0000);

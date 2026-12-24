@@ -67,6 +67,12 @@ def erfcx_deriv(x: mp.mpf) -> mp.mpf:
     return -total / (x * x * mp.sqrt(mp.pi))
 
 
+def ln_beta(a: mp.mpf, b: mp.mpf) -> mp.mpf:
+    """`ln B(a, b)`, with more bits for the cancellation of three large logarithms."""
+    with mp.extraprec(128 + max(0, mp.mag(a + b))):
+        return mp.loggamma(a) + mp.loggamma(b) - mp.loggamma(a + b)
+
+
 def ln_gamma(x: mp.mpf) -> mp.mpf:
     """`ln|Gamma(x)|`, with 128 more bits for the neighbours of its zeros."""
     with mp.extraprec(128):
@@ -144,7 +150,17 @@ def last_place(v: mp.mpf) -> int:
 
 
 def nearest(v: mp.mpf) -> float:
-    """Round once to the nearest binary64."""
+    """Round once to the nearest binary64.
+
+    A magnitude of at least 2^1024 is an infinity. `math.ldexp` raises
+    `OverflowError` for that conversion, and the table has to keep the argument.
+    """
+    if not mp.isfinite(v):
+        if mp.isnan(v):
+            return math.nan
+        return math.inf if v > 0 else -math.inf
+    if mp.fabs(v) >= mp.power(2, 1024):
+        return math.inf if v > 0 else -math.inf
     return math.ldexp(int(mp.nint(mp.ldexp(v, -last_place(v)))), last_place(v))
 
 
@@ -169,7 +185,13 @@ def hard_cases() -> dict[str, dict]:
 def table_row(function: str, arguments: Iterable[float], exact: mp.mpf) -> str:
     """The arguments, the binary64 number nearest to `exact`, and the remainder in ulps."""
     y = nearest(exact)
-    numbers = (*arguments, y, nearest((exact - y) / math.ulp(y)))
+    if math.isfinite(y):
+        remainder = nearest((exact - y) / math.ulp(y))
+    else:
+        # An infinite or NaN result has no last place. The remainder is zero when
+        # the function returns that same non-finite value.
+        remainder = 0.0
+    numbers = (*arguments, y, remainder)
     return "\t".join((function, *map(to_bits, numbers))) + "\n"
 
 

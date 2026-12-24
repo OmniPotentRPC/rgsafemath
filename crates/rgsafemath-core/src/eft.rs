@@ -634,6 +634,27 @@ impl Sum2 {
     }
 }
 
+/// Adds the values in the order of the iterator, as [`Sum2::add`] does.
+impl Extend<f64> for Sum2 {
+    #[inline]
+    fn extend<I: IntoIterator<Item = f64>>(&mut self, values: I) {
+        values.into_iter().for_each(|x| self.add(x));
+    }
+}
+
+/// Compensated sum of values that no slice holds, `values.collect::<Sum2>().value()`.
+///
+/// It adds one value after the other and gives the bits of [`sum2_seq`]. From eight values on,
+/// [`sum2`] adds the values of a slice in another order.
+impl FromIterator<f64> for Sum2 {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = f64>>(values: I) -> Self {
+        let mut sum = Self::new();
+        sum.extend(values);
+        sum
+    }
+}
+
 /// Neumaier compensated sum accumulator (improved Kahan--Babuska).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -2455,6 +2476,25 @@ mod tests {
                 assert_eq!(rs[k].to_bits(), r.to_bits(), "r256 {k}");
             }
         }
+    }
+
+    #[test]
+    fn sum2_of_an_iterator_has_the_bits_of_the_sequential_sum() {
+        for n in [0, 1, 3, 7, 8, 100] {
+            let v: Vec<f64> = (0..n)
+                .map(|i| if i % 2 == 0 { 1.0e16 } else { -1.0e16 } + 1.0 / f64::from(i + 1))
+                .collect();
+            let sum: Sum2 = v.iter().copied().collect();
+            assert_eq!(sum.value().to_bits(), sum2_seq(&v).to_bits(), "n={n}");
+
+            let (head, tail) = v.split_at(v.len() / 2);
+            let mut parts = Sum2::new();
+            parts.extend(head.iter().copied());
+            parts.extend(tail.iter().copied());
+            assert_eq!(parts, sum, "n={n}");
+        }
+        let cancelling = [1.0e16, 3.75, -1.0e16];
+        assert_eq!(cancelling.into_iter().collect::<Sum2>().value(), 3.75);
     }
 
     #[test]

@@ -96,7 +96,8 @@ All notable changes to `rgsafemath` will be documented in this file.
   Clang names `__float128` where that keyword exists.
   Clang on aarch64 Linux names `long double`.
   The float64 kernels stay the default.
-
+- **Compensated sum of an iterator (`eft`):**
+  - `Sum2` implements `FromIterator<f64>` and `Extend<f64>`. `values.collect::<Sum2>().value()` has the bits of `sum2_seq`.
 
 ### Changed
 - `exact_gemm` with the automatic backend computes most outputs with about twice the working precision.

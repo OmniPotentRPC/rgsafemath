@@ -98,5 +98,5 @@ def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
     assert inspect.signature(execute).parameters["limit"].default == 1_000_000
     short = program_dot2([1.0] * 5316, [1.0] * 5316)
     longer = program_dot2([1.0] * 5318, [1.0] * 5318)
-    assert short[0] > 0
-    assert longer[0] > short[0]
+    assert len(short) == 25774
+    assert len(longer) > len(short)

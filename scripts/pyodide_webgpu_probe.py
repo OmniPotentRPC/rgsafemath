@@ -94,7 +94,7 @@ check(
     sm.dot2(np.array([1e16, 1, -1e16]), np.ones(3)),
 )
 check_dot2_long(5316, allow_runtime=False)
-check_dot2_long(5318, allow_runtime=True)
+check_dot2_long(5318, allow_runtime=False)
 xs = np.array([0.0, 1.0, -1.0, 3.0, 10.0, -5.5, 0.125, -20.0, 26.0, 1e-20])
 check("erfcx slice", lambda: gpu.erfcx(xs), sm.erfcx_certified_slice(xs))
 ys = sm.erfcx_certified_slice(xs)

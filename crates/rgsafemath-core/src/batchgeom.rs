@@ -210,6 +210,12 @@ pub fn dist2_wrap_pairs(
 ) {
     let n = ps.len().min(qs.len()).min(out.len());
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if n <= 4 && have_avx512() {
+        // Safety: runtime check confirmed AVX-512F and DQ.
+        unsafe { avx512::short_dist2_wrap_pairs(h, hinv, &ps[..n], &qs[..n], &mut out[..n]) };
+        return;
+    }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if have_avx512() {
         // Safety: runtime check confirmed AVX-512F and DQ.
         unsafe {
@@ -398,6 +404,12 @@ pub fn wrap_many(
     out: &mut [[f64; 3]],
 ) {
     let n = diffs.len().min(out.len());
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if n <= 4 && have_avx512() {
+        // Safety: runtime check confirmed AVX-512F and DQ.
+        unsafe { avx512::short_wrap_many(h, hinv, &diffs[..n], &mut out[..n]) };
+        return;
+    }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if have_avx512() {
         // Safety: runtime check confirmed AVX-512F and DQ.
@@ -1031,6 +1043,190 @@ mod avx512 {
                 store_lanes(op.add(i), live, norm2(mul(h, r)));
                 true
             });
+        }
+    }
+
+    type W = __m256d;
+
+    /// Up to four packed rows as three 256-bit vectors in memory order.
+    /// Lanes past the rows are zero, and no load reaches past the rows.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    unsafe fn load_short(rows: &[[f64; 3]]) -> [W; 3] {
+        unsafe {
+            let p = rows.as_ptr().cast::<f64>();
+            let z = _mm_setzero_pd();
+            match rows.len() {
+                1 => [
+                    _mm256_set_m128d(_mm_load_sd(p.add(2)), _mm_loadu_pd(p)),
+                    _mm256_setzero_pd(),
+                    _mm256_setzero_pd(),
+                ],
+                2 => [
+                    _mm256_loadu_pd(p),
+                    _mm256_set_m128d(z, _mm_loadu_pd(p.add(4))),
+                    _mm256_setzero_pd(),
+                ],
+                3 => [
+                    _mm256_loadu_pd(p),
+                    _mm256_loadu_pd(p.add(4)),
+                    _mm256_set_m128d(z, _mm_load_sd(p.add(8))),
+                ],
+                _ => [
+                    _mm256_loadu_pd(p),
+                    _mm256_loadu_pd(p.add(4)),
+                    _mm256_loadu_pd(p.add(8)),
+                ],
+            }
+        }
+    }
+
+    /// Four packed rows of a general cell as x, y and z.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    fn short_axes([a, b, c]: [W; 3]) -> [W; 3] {
+        // a = [x0 y0 z0 x1], b = [y1 z1 x2 y2], c = [z2 x3 y3 z3]
+        let (a, b, c) = (
+            _mm512_castpd256_pd512(a),
+            _mm512_castpd256_pd512(b),
+            _mm512_castpd256_pd512(c),
+        );
+        let x = _mm512_permutex2var_pd(a, idx([0, 3, 10, 13, 0, 0, 0, 0]), b);
+        let x = _mm512_permutex2var_pd(x, idx([0, 1, 2, 9, 0, 0, 0, 0]), c);
+        let y = _mm512_permutex2var_pd(a, idx([1, 8, 11, 0, 0, 0, 0, 0]), b);
+        let y = _mm512_permutex2var_pd(y, idx([0, 1, 2, 10, 0, 0, 0, 0]), c);
+        let z = _mm512_permutex2var_pd(a, idx([2, 9, 0, 0, 0, 0, 0, 0]), b);
+        let z = _mm512_permutex2var_pd(z, idx([0, 1, 8, 11, 0, 0, 0, 0]), c);
+        [
+            _mm512_castpd512_pd256(x),
+            _mm512_castpd512_pd256(y),
+            _mm512_castpd512_pd256(z),
+        ]
+    }
+
+    /// Inverse of short_axes.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    fn short_rows([x, y, z]: [W; 3]) -> [W; 3] {
+        let (x, y, z) = (
+            _mm512_castpd256_pd512(x),
+            _mm512_castpd256_pd512(y),
+            _mm512_castpd256_pd512(z),
+        );
+        let a = _mm512_permutex2var_pd(x, idx([0, 8, 0, 1, 0, 0, 0, 0]), y);
+        let a = _mm512_permutex2var_pd(a, idx([0, 1, 8, 3, 0, 0, 0, 0]), z);
+        let b = _mm512_permutex2var_pd(y, idx([1, 0, 0, 2, 0, 0, 0, 0]), z);
+        let b = _mm512_permutex2var_pd(b, idx([0, 9, 2, 3, 0, 0, 0, 0]), z);
+        let b = _mm512_permutex2var_pd(b, idx([0, 1, 10, 3, 0, 0, 0, 0]), x);
+        let c = _mm512_permutex2var_pd(z, idx([2, 0, 0, 3, 0, 0, 0, 0]), x);
+        let c = _mm512_permutex2var_pd(c, idx([0, 11, 3, 3, 0, 0, 0, 0]), x);
+        let c = _mm512_permutex2var_pd(c, idx([0, 1, 11, 3, 0, 0, 0, 0]), y);
+        [
+            _mm512_castpd512_pd256(a),
+            _mm512_castpd512_pd256(b),
+            _mm512_castpd512_pd256(c),
+        ]
+    }
+
+    /// The engine wrap of four general-cell differences, halves away from zero.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    fn short_wrap(h: &[[f64; 3]; 3], hinv: &[[f64; 3]; 3], d: [W; 3]) -> [W; 3] {
+        let mul = |m: &[[f64; 3]; 3], v: [W; 3]| -> [W; 3] {
+            [0, 1, 2].map(|k| {
+                _mm256_add_pd(
+                    _mm256_add_pd(
+                        _mm256_mul_pd(_mm256_set1_pd(m[0][k]), v[0]),
+                        _mm256_mul_pd(_mm256_set1_pd(m[1][k]), v[1]),
+                    ),
+                    _mm256_mul_pd(_mm256_set1_pd(m[2][k]), v[2]),
+                )
+            })
+        };
+        let half = _mm256_set1_pd(0.499_999_999_999_999_94);
+        let sign = _mm256_set1_pd(-0.0);
+        let r = mul(hinv, d).map(|v| {
+            let signed = _mm256_or_pd(_mm256_and_pd(v, sign), half);
+            _mm256_sub_pd(
+                v,
+                _mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(_mm256_add_pd(
+                    v, signed,
+                )),
+            )
+        });
+        mul(h, r)
+    }
+
+    /// Squared general-cell distances of one to four packed pairs.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub(super) unsafe fn short_dist2_wrap_pairs(
+        h: &[[f64; 3]; 3],
+        hinv: &[[f64; 3]; 3],
+        ps: &[[f64; 3]],
+        qs: &[[f64; 3]],
+        out: &mut [f64],
+    ) {
+        unsafe {
+            let n = qs.len();
+            if n == 0 {
+                return;
+            }
+            let q = load_short(qs);
+            let p = load_short(ps);
+            let d = short_axes([0, 1, 2].map(|k| _mm256_sub_pd(q[k], p[k])));
+            let [x, y, z] = short_wrap(h, hinv, d);
+            let s = _mm256_add_pd(
+                _mm256_add_pd(_mm256_mul_pd(x, x), _mm256_mul_pd(y, y)),
+                _mm256_mul_pd(z, z),
+            );
+            let o = out.as_mut_ptr();
+            match n {
+                1 => _mm_store_sd(o, _mm256_castpd256_pd128(s)),
+                2 => _mm_storeu_pd(o, _mm256_castpd256_pd128(s)),
+                3 => {
+                    _mm_storeu_pd(o, _mm256_castpd256_pd128(s));
+                    _mm_store_sd(o.add(2), _mm256_extractf128_pd::<1>(s));
+                }
+                _ => _mm256_storeu_pd(o, s),
+            }
+        }
+    }
+
+    /// General-cell wrap of one to four packed differences.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub(super) unsafe fn short_wrap_many(
+        h: &[[f64; 3]; 3],
+        hinv: &[[f64; 3]; 3],
+        diffs: &[[f64; 3]],
+        out: &mut [[f64; 3]],
+    ) {
+        unsafe {
+            let n = diffs.len();
+            if n == 0 {
+                return;
+            }
+            let [a, b, c] = short_rows(short_wrap(h, hinv, short_axes(load_short(diffs))));
+            let o = out.as_mut_ptr().cast::<f64>();
+            match n {
+                1 => {
+                    _mm_storeu_pd(o, _mm256_castpd256_pd128(a));
+                    _mm_store_sd(o.add(2), _mm256_extractf128_pd::<1>(a));
+                }
+                2 => {
+                    _mm256_storeu_pd(o, a);
+                    _mm_storeu_pd(o.add(4), _mm256_castpd256_pd128(b));
+                }
+                3 => {
+                    _mm256_storeu_pd(o, a);
+                    _mm256_storeu_pd(o.add(4), b);
+                    _mm_store_sd(o.add(8), _mm256_castpd256_pd128(c));
+                }
+                _ => {
+                    _mm256_storeu_pd(o, a);
+                    _mm256_storeu_pd(o.add(4), b);
+                    _mm256_storeu_pd(o.add(8), c);
+                }
+            }
         }
     }
 

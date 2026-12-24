@@ -9,13 +9,13 @@ mod ordered;
 
 use core::slice;
 use rgsafemath_core::{
-    CenterMode, DispatchPolicy, ExactGemmSelect, HardwareTopology, OzakiMode, ReproAcc, Sum2,
-    TopologySource, atan_certified, beta_inc_certified, bf16_to_f64, blue_norm2_rows,
-    centered_crt_gemm_i64, cospi_certified, csr_dot2_residual, dot_bf16_certified,
-    dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_seq, erf_certified, erfc_certified,
-    erfcx_certified, exact_fma_ro, exact_gemm_dispatch_colmajor_into, exact_gemm_dispatch_into,
-    exp_certified, expm1_certified, f16_to_f64, f64_to_bf16, f64_to_f16, fast_two_sum,
-    gemm_bf16_certified, gemm_dot2, gemm_dot2_colmajor, gemm_exact_residual,
+    CenterMode, DispatchPolicy, ExactGemmSelect, HardwareTopology, OzakiMode, ReproAcc, SpdFactor,
+    SpdFactorError, StorageOrder, Sum2, TopologySource, atan_certified, beta_inc_certified,
+    bf16_to_f64, blue_norm2_rows, centered_crt_gemm_i64, cospi_certified, csr_dot2_residual,
+    dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_seq, erf_certified,
+    erfc_certified, erfcx_certified, exact_fma_ro, exact_gemm_dispatch_colmajor_into,
+    exact_gemm_dispatch_into, exp_certified, expm1_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
+    fast_two_sum, gemm_bf16_certified, gemm_dot2, gemm_dot2_colmajor, gemm_exact_residual,
     gemm_exact_residual_colmajor, gemm_f16_certified, gemv_dot2, gemv_dot2_colmajor,
     global_dispatcher_reset, global_dispatcher_set_policy, goal_cert_gp_posterior,
     goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor,
@@ -25,8 +25,8 @@ use rgsafemath_core::{
     normal_cdf_certified, normal_isf_certified, normal_pdf_certified, normal_quantile_certified,
     normal_sf_certified, one_minus_sum, output_lattice_finalize_from_residues,
     output_lattice_mod_add_inplace, output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into,
-    ozaki2_gemm_into_colmajor, phi1_certified, phi2_certified, repro_dot, repro_sum,
-    repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
+    ozaki2_gemm_into_colmajor, phi1_certified, phi2_certified, proves_positive_definite, repro_dot,
+    repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
     student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
     sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
     verify_no_fp_contraction,
@@ -4361,778 +4361,247 @@ pub unsafe extern "C" fn rgsafemath_spd_solve_refine_cm(
     }
 }
 
-/// Opaque lower factor of a shifted symmetric matrix.
-pub struct RgsafemathSpdFactor {
-    inner: rgsafemath_core::SpdFactor,
-}
+/// Opaque Cholesky factor of `A + shift I`.
+pub struct RgsafemathSpdFactor(SpdFactor);
 
-struct PivotOut {
-    pivot: *mut usize,
-    value: *mut f64,
-    bound: *mut f64,
-}
-
-fn storage_order(order: i32) -> Result<rgsafemath_core::StorageOrder, i32> {
+fn storage_order(order: i32) -> Result<StorageOrder, i32> {
     match order {
-        0 => Ok(rgsafemath_core::StorageOrder::RowMajor),
-        1 => Ok(rgsafemath_core::StorageOrder::ColMajor),
+        0 => Ok(StorageOrder::RowMajor),
+        1 => Ok(StorageOrder::ColMajor),
         _ => Err(RGSAFEMATH_ERR_INVALID_ARG),
     }
 }
 
-fn spd_status(err: rgsafemath_core::SpdFactorError) -> i32 {
+fn spd_status(err: SpdFactorError) -> i32 {
     match err {
-        rgsafemath_core::SpdFactorError::Shape => RGSAFEMATH_ERR_SHAPE,
-        rgsafemath_core::SpdFactorError::Pivot { .. } => RGSAFEMATH_ERR_PIVOT,
+        SpdFactorError::Shape => RGSAFEMATH_ERR_SHAPE,
+        SpdFactorError::Pivot { .. } => RGSAFEMATH_ERR_PIVOT,
+        SpdFactorError::NonFinite { .. } => RGSAFEMATH_ERR_INVALID_ARG,
     }
-}
-
-fn store_pivot(err: rgsafemath_core::SpdFactorError, out: PivotOut) -> i32 {
-    if let rgsafemath_core::SpdFactorError::Pivot {
-        pivot,
-        value,
-        bound,
-    } = err
-    {
-        unsafe {
-            if !out.pivot.is_null() {
-                if !out.pivot.is_aligned() {
-                    return RGSAFEMATH_ERR_INVALID_ARG;
-                }
-                *out.pivot = pivot;
-            }
-            if !out.value.is_null() {
-                if !out.value.is_aligned() {
-                    return RGSAFEMATH_ERR_INVALID_ARG;
-                }
-                *out.value = value;
-            }
-            if !out.bound.is_null() {
-                if !out.bound.is_aligned() {
-                    return RGSAFEMATH_ERR_INVALID_ARG;
-                }
-                *out.bound = bound;
-            }
-        }
-    }
-    spd_status(err)
-}
-
-fn clear_handle(out: *mut *mut RgsafemathSpdFactor) {
-    if !out.is_null() && out.is_aligned() {
-        unsafe { *out = core::ptr::null_mut() };
-    }
-}
-
-fn publish_factor(factor: rgsafemath_core::SpdFactor, out: *mut *mut RgsafemathSpdFactor) -> i32 {
-    if out.is_null() || !out.is_aligned() {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
-    unsafe {
-        *out = Box::into_raw(Box::new(RgsafemathSpdFactor { inner: factor }));
-    }
-    RGSAFEMATH_OK
-}
-
-fn finish_factor(
-    built: Result<rgsafemath_core::SpdFactor, rgsafemath_core::SpdFactorError>,
-    out: *mut *mut RgsafemathSpdFactor,
-    pivot: PivotOut,
-) -> i32 {
-    match built {
-        Ok(factor) => publish_factor(factor, out),
-        Err(err) => {
-            clear_handle(out);
-            store_pivot(err, pivot)
-        }
-    }
-}
-
-fn factor_ref<'a>(
-    factor: *const RgsafemathSpdFactor,
-) -> Result<&'a rgsafemath_core::SpdFactor, i32> {
-    if factor.is_null() || !factor.is_aligned() {
-        return Err(RGSAFEMATH_ERR_INVALID_ARG);
-    }
-    Ok(unsafe { &(*factor).inner })
-}
-
-/// A panic must not cross the ABI. The caller sees an invalid argument, or NaN
-/// when the function returns a number, and no handle is published after a panic.
-fn guard_status(body: impl FnOnce() -> i32) -> i32 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
-        .unwrap_or(RGSAFEMATH_ERR_INVALID_ARG)
-}
-
-fn guard_f64(body: impl FnOnce() -> f64) -> f64 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(f64::NAN)
-}
-
-fn guard_usize(body: impl FnOnce() -> usize) -> usize {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(0)
-}
-
-/// A negative count is not a length. Overflow of a product is a shape error.
-fn nonneg(n: isize) -> Result<usize, i32> {
-    usize::try_from(n).map_err(|_| RGSAFEMATH_ERR_INVALID_ARG)
-}
-
-fn square_len(n: isize) -> Result<usize, i32> {
-    let n = nonneg(n)?;
-    n.checked_mul(n).ok_or(RGSAFEMATH_ERR_SHAPE)
-}
-
-fn rhs_index(
-    order: rgsafemath_core::StorageOrder,
-    n: usize,
-    nrhs: usize,
-    row: usize,
-    column: usize,
-) -> usize {
-    match order {
-        rgsafemath_core::StorageOrder::RowMajor => row * nrhs + column,
-        rgsafemath_core::StorageOrder::ColMajor => column * n + row,
-    }
-}
-
-fn copy_rhs(ptr: *const f64, len: usize) -> Result<Vec<f64>, i32> {
-    let view = unsafe { view_f64(ptr, len) }?;
-    Ok(view.to_vec())
-}
-
-/// One triangular substitution for each right-hand side. `src` is a private copy,
-/// so `src` and `dst` may have aliased in the caller.
-fn substitute(
-    factor: &rgsafemath_core::SpdFactor,
-    src: &[f64],
-    dst: &mut [f64],
-    nrhs: usize,
-    order: rgsafemath_core::StorageOrder,
-    forward: bool,
-) -> Result<(), rgsafemath_core::SpdFactorError> {
-    let n = factor.dimension();
-    if n == 0 || nrhs == 0 {
-        return Ok(());
-    }
-    let mut column = vec![0.0; n];
-    let mut image = vec![0.0; n];
-    for column_index in 0..nrhs {
-        for row in 0..n {
-            column[row] = src[rhs_index(order, n, nrhs, row, column_index)];
-        }
-        if forward {
-            factor.forward(&column, &mut image)?;
-        } else {
-            factor.backward(&column, &mut image)?;
-        }
-        for row in 0..n {
-            dst[rhs_index(order, n, nrhs, row, column_index)] = image[row];
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn spd_new_shift(
-    a: *const f64,
-    n: isize,
-    order: i32,
-    shift: f64,
-    out: *mut *mut RgsafemathSpdFactor,
-    out_pivot: *mut usize,
-    out_value: *mut f64,
-    out_bound: *mut f64,
-) -> i32 {
-    let pivot = PivotOut {
-        pivot: out_pivot,
-        value: out_value,
-        bound: out_bound,
-    };
-    let order = match storage_order(order) {
-        Ok(order) => order,
-        Err(rc) => {
-            clear_handle(out);
-            return rc;
-        }
-    };
-    let nn = match square_len(n) {
-        Ok(nn) => nn,
-        Err(rc) => {
-            clear_handle(out);
-            return rc;
-        }
-    };
-    let matrix = match unsafe { view_f64(a, nn) } {
-        Ok(matrix) => matrix,
-        Err(rc) => {
-            clear_handle(out);
-            return rc;
-        }
-    };
-    let width = nonneg(n).unwrap_or(0);
-    finish_factor(
-        rgsafemath_core::SpdFactor::factor_with_shift(matrix, width, order, shift),
-        out,
-        pivot,
-    )
-}
-
-/// # Safety
-/// `a` addresses `n * n` values when `n > 0`. `out` is writable. Pivot pointers
-/// are either null or writable and aligned. A negative `n` is refused.
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_new(
-    a: *const f64,
-    n: isize,
-    order: i32,
-    out: *mut *mut RgsafemathSpdFactor,
-    out_pivot: *mut usize,
-    out_value: *mut f64,
-    out_bound: *mut f64,
-) -> i32 {
-    guard_status(|| unsafe {
-        spd_new_shift(a, n, order, 0.0, out, out_pivot, out_value, out_bound)
-    })
-}
-
-/// # Safety
-/// Same as [`rgsafemath_spd_factor_new`].
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_new_shift(
-    a: *const f64,
-    n: isize,
-    order: i32,
-    shift: f64,
-    out: *mut *mut RgsafemathSpdFactor,
-    out_pivot: *mut usize,
-    out_value: *mut f64,
-    out_bound: *mut f64,
-) -> i32 {
-    guard_status(|| unsafe {
-        spd_new_shift(a, n, order, shift, out, out_pivot, out_value, out_bound)
-    })
-}
-
-/// # Safety
-/// `shifts` addresses `n_shifts` values when `n_shifts > 0`. `out_shift` is
-/// null or writable. The matrix follows [`rgsafemath_spd_factor_new`].
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_new_shifts(
-    a: *const f64,
-    n: isize,
-    order: i32,
-    shifts: *const f64,
-    n_shifts: isize,
-    out: *mut *mut RgsafemathSpdFactor,
-    out_shift: *mut f64,
-    out_pivot: *mut usize,
-    out_value: *mut f64,
-    out_bound: *mut f64,
-) -> i32 {
-    guard_status(|| unsafe {
-        let pivot = PivotOut {
-            pivot: out_pivot,
-            value: out_value,
-            bound: out_bound,
-        };
-        let order = match storage_order(order) {
-            Ok(order) => order,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let nn = match square_len(n) {
-            Ok(nn) => nn,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let count = match nonneg(n_shifts) {
-            Ok(count) => count,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let matrix = match view_f64(a, nn) {
-            Ok(matrix) => matrix,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let ladder = match view_f64(shifts, count) {
-            Ok(ladder) => ladder,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let width = nonneg(n).unwrap_or(0);
-        match rgsafemath_core::SpdFactor::factor_with_shifts(matrix, width, order, ladder) {
-            Ok((factor, shift)) => {
-                if !out_shift.is_null() {
-                    if !out_shift.is_aligned() {
-                        clear_handle(out);
-                        return RGSAFEMATH_ERR_INVALID_ARG;
-                    }
-                    *out_shift = shift;
-                }
-                publish_factor(factor, out)
-            }
-            Err(err) => {
-                clear_handle(out);
-                store_pivot(err, pivot)
-            }
-        }
-    })
-}
-
-/// # Safety
-/// Same as [`rgsafemath_spd_factor_new`]. A negative iteration count is refused.
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_new_equilibrated(
-    a: *const f64,
-    n: isize,
-    order: i32,
-    shift: f64,
-    max_iters: isize,
-    tol: f64,
-    out: *mut *mut RgsafemathSpdFactor,
-    out_pivot: *mut usize,
-    out_value: *mut f64,
-    out_bound: *mut f64,
-) -> i32 {
-    guard_status(|| unsafe {
-        let pivot = PivotOut {
-            pivot: out_pivot,
-            value: out_value,
-            bound: out_bound,
-        };
-        let order = match storage_order(order) {
-            Ok(order) => order,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let nn = match square_len(n) {
-            Ok(nn) => nn,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let iters = match nonneg(max_iters) {
-            Ok(iters) => iters,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let matrix = match view_f64(a, nn) {
-            Ok(matrix) => matrix,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let width = nonneg(n).unwrap_or(0);
-        finish_factor(
-            rgsafemath_core::SpdFactor::factor_equilibrated(
-                matrix, width, order, shift, iters, tol,
-            ),
-            out,
-            pivot,
-        )
-    })
-}
-
-/// # Safety
-/// `a` is writable for `n * n` values and is overwritten by `L`.
-#[allow(clippy::too_many_arguments)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_new_into(
-    a: *mut f64,
-    n: isize,
-    order: i32,
-    out: *mut *mut RgsafemathSpdFactor,
-    out_pivot: *mut usize,
-    out_value: *mut f64,
-    out_bound: *mut f64,
-) -> i32 {
-    guard_status(|| unsafe {
-        let pivot = PivotOut {
-            pivot: out_pivot,
-            value: out_value,
-            bound: out_bound,
-        };
-        let order = match storage_order(order) {
-            Ok(order) => order,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let nn = match square_len(n) {
-            Ok(nn) => nn,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let matrix = match view_f64_mut(a, nn) {
-            Ok(matrix) => matrix,
-            Err(rc) => {
-                clear_handle(out);
-                return rc;
-            }
-        };
-        let width = nonneg(n).unwrap_or(0);
-        finish_factor(
-            rgsafemath_core::SpdFactor::factor_into(matrix, width, order),
-            out,
-            pivot,
-        )
-    })
-}
-
-/// # Safety
-/// `factor` is null or a handle returned by a new function and not yet freed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_free(factor: *mut RgsafemathSpdFactor) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if !factor.is_null() && factor.is_aligned() {
-            drop(unsafe { Box::from_raw(factor) });
-        }
-    }));
 }
 
 /// # Safety
 /// `factor` is null or a live handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_dim(factor: *const RgsafemathSpdFactor) -> usize {
-    guard_usize(|| factor_ref(factor).map(|f| f.dimension()).unwrap_or(0))
-}
-
-/// # Safety
-/// `factor` is null or a live handle. A null handle returns `-1`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_order(factor: *const RgsafemathSpdFactor) -> i32 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match factor_ref(factor) {
-        Ok(factor) => match factor.order() {
-            rgsafemath_core::StorageOrder::RowMajor => 0,
-            rgsafemath_core::StorageOrder::ColMajor => 1,
-        },
-        Err(_) => -1,
-    }))
-    .unwrap_or(-1)
-}
-
-/// # Safety
-/// `factor` is null or a live handle. A null handle returns NaN.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_shift(factor: *const RgsafemathSpdFactor) -> f64 {
-    guard_f64(|| factor_ref(factor).map(|f| f.shift()).unwrap_or(f64::NAN))
-}
-
-/// # Safety
-/// `out` addresses `n` values when the factor has a scale and `out` is non-null.
-/// `out_present` is null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_scale(
-    factor: *const RgsafemathSpdFactor,
-    out: *mut f64,
-    out_present: *mut i32,
-) -> i32 {
-    guard_status(|| unsafe {
-        let factor = match factor_ref(factor) {
-            Ok(factor) => factor,
-            Err(rc) => return rc,
-        };
-        let present = match factor.scale() {
-            Some(scale) => {
-                if let Err(rc) = f64_span_mut(out, scale.len()) {
-                    return rc;
-                }
-                if !scale.is_empty() {
-                    core::ptr::copy_nonoverlapping(scale.as_ptr(), out, scale.len());
-                }
-                1
-            }
-            None => 0,
-        };
-        if !out_present.is_null() {
-            if !out_present.is_aligned() {
-                return RGSAFEMATH_ERR_INVALID_ARG;
-            }
-            *out_present = present;
-        }
-        RGSAFEMATH_OK
-    })
-}
-
-/// # Safety
-/// `out` addresses `n * n` writable values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_lower(
-    factor: *const RgsafemathSpdFactor,
-    out: *mut f64,
-) -> i32 {
-    guard_status(|| unsafe {
-        let factor = match factor_ref(factor) {
-            Ok(factor) => factor,
-            Err(rc) => return rc,
-        };
-        let lower = factor.lower();
-        if let Err(rc) = f64_span_mut(out, lower.len()) {
-            return rc;
-        }
-        if !lower.is_empty() {
-            core::ptr::copy_nonoverlapping(lower.as_ptr(), out, lower.len());
-        }
-        RGSAFEMATH_OK
-    })
-}
-
-unsafe fn spd_triangular(
-    factor: *const RgsafemathSpdFactor,
-    src: *const f64,
-    dst: *mut f64,
-    nrhs: isize,
-    order: i32,
-    forward: bool,
-) -> i32 {
-    let factor = match factor_ref(factor) {
-        Ok(factor) => factor,
-        Err(rc) => return rc,
-    };
-    let nrhs = match nonneg(nrhs) {
-        Ok(nrhs) => nrhs,
-        Err(rc) => return rc,
-    };
-    let order = match storage_order(order) {
-        Ok(order) => order,
-        Err(rc) => return rc,
-    };
-    let need = match factor.dimension().checked_mul(nrhs) {
-        Some(need) => need,
-        None => return RGSAFEMATH_ERR_SHAPE,
-    };
-    let rhs = match copy_rhs(src, need) {
-        Ok(rhs) => rhs,
-        Err(rc) => return rc,
-    };
-    let out = match unsafe { view_f64_mut(dst, need) } {
-        Ok(out) => out,
-        Err(rc) => return rc,
-    };
-    match substitute(factor, &rhs, out, nrhs, order, forward) {
-        Ok(()) => RGSAFEMATH_OK,
-        Err(err) => spd_status(err),
+unsafe fn spd_factor<'a>(factor: *const RgsafemathSpdFactor) -> Result<&'a SpdFactor, i32> {
+    match unsafe { factor.as_ref() } {
+        Some(factor) => Ok(&factor.0),
+        None => Err(RGSAFEMATH_ERR_INVALID_ARG),
     }
 }
 
 /// # Safety
-/// `b` and `y` each address `n * nrhs` values in `order`. They may alias; `b` is copied first.
+/// `a` addresses `n * n` readable values and `shifts` addresses `n_shifts` of them. `out`
+/// is writable. `out_column` and `out_value` are null or writable.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_new(
+    a: *const f64,
+    n: usize,
+    order: i32,
+    shifts: *const f64,
+    n_shifts: usize,
+    out: *mut *mut RgsafemathSpdFactor,
+    out_column: *mut usize,
+    out_value: *mut f64,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    unsafe { *out = core::ptr::null_mut() };
+    let run = || {
+        let order = storage_order(order)?;
+        let nn = n.checked_mul(n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let a = unsafe { view_f64(a, nn) }?;
+        let shifts = match unsafe { view_f64(shifts, n_shifts) }? {
+            [] => &[0.0],
+            shifts => shifts,
+        };
+        SpdFactor::factor_with_shifts(a, n, order, shifts).map_err(|err| {
+            if let SpdFactorError::Pivot { column, value } = err {
+                if !out_column.is_null() && out_column.is_aligned() {
+                    unsafe { *out_column = column };
+                }
+                if !out_value.is_null() && out_value.is_aligned() {
+                    unsafe { *out_value = value };
+                }
+            }
+            spd_status(err)
+        })
+    };
+    match run() {
+        Ok(factor) => {
+            unsafe { *out = Box::into_raw(Box::new(RgsafemathSpdFactor(factor))) };
+            RGSAFEMATH_OK
+        }
+        Err(rc) => rc,
+    }
+}
+
+/// # Safety
+/// `factor` is null or a live handle, which this call ends.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_free(factor: *mut RgsafemathSpdFactor) {
+    if !factor.is_null() {
+        drop(unsafe { Box::from_raw(factor) });
+    }
+}
+
+/// # Safety
+/// `factor` is null, which gives 0, or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_dim(factor: *const RgsafemathSpdFactor) -> usize {
+    unsafe { spd_factor(factor) }.map_or(0, SpdFactor::dimension)
+}
+
+/// # Safety
+/// `factor` is null, which gives a NaN, or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_shift(factor: *const RgsafemathSpdFactor) -> f64 {
+    unsafe { spd_factor(factor) }.map_or(f64::NAN, SpdFactor::shift)
+}
+
+/// # Safety
+/// `factor` is null, which gives a NaN, or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_log_det(factor: *const RgsafemathSpdFactor) -> f64 {
+    unsafe { spd_factor(factor) }.map_or(f64::NAN, SpdFactor::log_det)
+}
+
+/// # Safety
+/// `factor` is null, which gives a NaN, or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_cond_one(factor: *const RgsafemathSpdFactor) -> f64 {
+    unsafe { spd_factor(factor) }.map_or(f64::NAN, SpdFactor::cond_one_norm)
+}
+
+/// # Safety
+/// `factor` is null or a live handle. `out` addresses `dim * dim` writable values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_lower(
+    factor: *const RgsafemathSpdFactor,
+    out: *mut f64,
+    order: i32,
+) -> i32 {
+    let run = || Ok(unsafe { spd_factor(factor) }?.lower(storage_order(order)?));
+    match run() {
+        Ok(lower) => unsafe { store_f64(out, &lower) },
+        Err(rc) => rc,
+    }
+}
+
+/// # Safety
+/// `factor` is null or a live handle. `out` addresses `dim * dim` writable values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_inverse(
+    factor: *const RgsafemathSpdFactor,
+    out: *mut f64,
+) -> i32 {
+    match unsafe { spd_factor(factor) }.and_then(|factor| factor.inverse().map_err(spd_status)) {
+        Ok(inverse) => unsafe { store_f64(out, &inverse) },
+        Err(rc) => rc,
+    }
+}
+
+type SpdSolve = fn(&SpdFactor, &mut [f64], usize, StorageOrder) -> Result<(), SpdFactorError>;
+
+/// Moves `b` to `x` and runs `solve` there.
+///
+/// # Safety
+/// `factor` is null or a live handle. `b` addresses `dim * nrhs` readable values and `x` as
+/// many writable ones.
+unsafe fn spd_solve(
+    factor: *const RgsafemathSpdFactor,
+    b: *const f64,
+    x: *mut f64,
+    nrhs: usize,
+    order: i32,
+    solve: SpdSolve,
+) -> i32 {
+    let run = || {
+        let factor = unsafe { spd_factor(factor) }?;
+        let order = storage_order(order)?;
+        let len = factor
+            .dimension()
+            .checked_mul(nrhs)
+            .ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        f64_span(b, len)?;
+        f64_span_mut(x, len)?;
+        if len > 0 {
+            unsafe { core::ptr::copy(b, x, len) };
+        }
+        solve(factor, unsafe { view_f64_mut(x, len) }?, nrhs, order).map_err(spd_status)
+    };
+    run().err().unwrap_or(RGSAFEMATH_OK)
+}
+
+/// # Safety
+/// `factor` is null or a live handle. `b` addresses `dim * nrhs` readable values and `x` as
+/// many writable ones; both may be the same.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_spd_factor_forward(
     factor: *const RgsafemathSpdFactor,
     b: *const f64,
-    y: *mut f64,
-    nrhs: isize,
+    x: *mut f64,
+    nrhs: usize,
     order: i32,
 ) -> i32 {
-    guard_status(|| unsafe { spd_triangular(factor, b, y, nrhs, order, true) })
+    unsafe { spd_solve(factor, b, x, nrhs, order, SpdFactor::forward) }
 }
 
 /// # Safety
-/// `y` and `x` each address `n * nrhs` values in `order`. They may alias; `y` is copied first.
+/// Same as [`rgsafemath_spd_factor_forward`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_spd_factor_backward(
     factor: *const RgsafemathSpdFactor,
-    y: *const f64,
+    b: *const f64,
     x: *mut f64,
-    nrhs: isize,
+    nrhs: usize,
     order: i32,
 ) -> i32 {
-    guard_status(|| unsafe { spd_triangular(factor, y, x, nrhs, order, false) })
+    unsafe { spd_solve(factor, b, x, nrhs, order, SpdFactor::backward) }
 }
 
 /// # Safety
-/// `b` and `x` each address `n * nrhs` values. They may alias; `b` is copied first.
+/// Same as [`rgsafemath_spd_factor_forward`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_spd_factor_solve(
     factor: *const RgsafemathSpdFactor,
     b: *const f64,
     x: *mut f64,
-    nrhs: isize,
+    nrhs: usize,
     order: i32,
 ) -> i32 {
-    guard_status(|| unsafe {
-        let factor = match factor_ref(factor) {
-            Ok(factor) => factor,
-            Err(rc) => return rc,
-        };
-        let nrhs = match nonneg(nrhs) {
-            Ok(nrhs) => nrhs,
-            Err(rc) => return rc,
-        };
-        let order = match storage_order(order) {
-            Ok(order) => order,
-            Err(rc) => return rc,
-        };
-        let need = match factor.dimension().checked_mul(nrhs) {
-            Some(need) => need,
-            None => return RGSAFEMATH_ERR_SHAPE,
-        };
-        let rhs = match copy_rhs(b, need) {
-            Ok(rhs) => rhs,
-            Err(rc) => return rc,
-        };
-        let dst = match view_f64_mut(x, need) {
-            Ok(dst) => dst,
-            Err(rc) => return rc,
-        };
-        match factor.solve(&rhs, dst, nrhs, order) {
-            Ok(()) => RGSAFEMATH_OK,
-            Err(err) => spd_status(err),
-        }
-    })
+    unsafe { spd_solve(factor, b, x, nrhs, order, SpdFactor::solve) }
 }
 
 /// # Safety
-/// `factor` is null or a live handle. A null handle returns NaN.
+/// `a` addresses `n * n` readable values. `out` is writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_log_det(factor: *const RgsafemathSpdFactor) -> f64 {
-    guard_f64(|| factor_ref(factor).map(|f| f.log_det()).unwrap_or(f64::NAN))
-}
-
-/// # Safety
-/// `out` addresses `n * n` writable values.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_inverse(
-    factor: *const RgsafemathSpdFactor,
-    out: *mut f64,
+pub unsafe extern "C" fn rgsafemath_proves_positive_definite(
+    a: *const f64,
+    n: usize,
     order: i32,
-) -> i32 {
-    guard_status(|| unsafe {
-        let factor = match factor_ref(factor) {
-            Ok(factor) => factor,
-            Err(rc) => return rc,
-        };
-        let order = match storage_order(order) {
-            Ok(order) => order,
-            Err(rc) => return rc,
-        };
-        let nn = match factor.dimension().checked_mul(factor.dimension()) {
-            Some(nn) => nn,
-            None => return RGSAFEMATH_ERR_SHAPE,
-        };
-        let dst = match view_f64_mut(out, nn) {
-            Ok(dst) => dst,
-            Err(rc) => return rc,
-        };
-        match factor.inverse(dst, order) {
-            Ok(()) => RGSAFEMATH_OK,
-            Err(err) => spd_status(err),
-        }
-    })
-}
-
-/// # Safety
-/// `out` is writable and aligned.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_cond_one(
-    factor: *const RgsafemathSpdFactor,
-    out: *mut f64,
-) -> i32 {
-    guard_status(|| unsafe {
-        let factor = match factor_ref(factor) {
-            Ok(factor) => factor,
-            Err(rc) => return rc,
-        };
-        if out.is_null() || !out.is_aligned() {
-            return RGSAFEMATH_ERR_INVALID_ARG;
-        }
-        match factor.cond_one_norm() {
-            Ok(cond) => {
-                *out = cond;
-                RGSAFEMATH_OK
-            }
-            Err(err) => spd_status(err),
-        }
-    })
-}
-
-/// # Safety
-/// `out` is writable and aligned.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_proved(
-    factor: *const RgsafemathSpdFactor,
+    shift: f64,
     out: *mut i32,
 ) -> i32 {
-    guard_status(|| unsafe {
-        let factor = match factor_ref(factor) {
-            Ok(factor) => factor,
-            Err(rc) => return rc,
-        };
-        if out.is_null() || !out.is_aligned() {
-            return RGSAFEMATH_ERR_INVALID_ARG;
+    if out.is_null() || !out.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let run = || {
+        let order = storage_order(order)?;
+        let nn = n.checked_mul(n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let a = unsafe { view_f64(a, nn) }?;
+        proves_positive_definite(a, n, order, shift).map_err(spd_status)
+    };
+    match run() {
+        Ok(proved) => {
+            unsafe { *out = i32::from(proved) };
+            RGSAFEMATH_OK
         }
-        *out = if factor.proves_positive_definite() {
-            1
-        } else {
-            0
-        };
-        RGSAFEMATH_OK
-    })
+        Err(rc) => rc,
+    }
 }
 
-/// # Safety
-/// `out` is null or writable. `out_present` is null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_spd_factor_lambda_min_lower(
-    factor: *const RgsafemathSpdFactor,
-    out: *mut f64,
-    out_present: *mut i32,
-) -> i32 {
-    guard_status(|| unsafe {
-        let factor = match factor_ref(factor) {
-            Ok(factor) => factor,
-            Err(rc) => return rc,
-        };
-        match factor.lambda_min_lower() {
-            Some(bound) => {
-                if out.is_null() || !out.is_aligned() {
-                    return RGSAFEMATH_ERR_INVALID_ARG;
-                }
-                *out = bound;
-                if !out_present.is_null() {
-                    if !out_present.is_aligned() {
-                        return RGSAFEMATH_ERR_INVALID_ARG;
-                    }
-                    *out_present = 1;
-                }
-            }
-            None => {
-                if !out_present.is_null() {
-                    if !out_present.is_aligned() {
-                        return RGSAFEMATH_ERR_INVALID_ARG;
-                    }
-                    *out_present = 0;
-                }
-            }
-        }
-        RGSAFEMATH_OK
-    })
-}
 #[cfg(test)]
 mod tests {
     use super::{
@@ -5297,61 +4766,5 @@ mod tests {
         };
         assert_eq!(rc, RGSAFEMATH_ERR_INVALID_ARG);
         assert_eq!(nmod, 99);
-    }
-
-    #[test]
-    fn spd_factor_reports_a_semidefinite_pivot_and_solves_a_definite_matrix() {
-        let semi = [1.0, 1.0, 1.0, 1.0];
-        let mut handle = core::ptr::dangling_mut::<super::RgsafemathSpdFactor>();
-        let mut pivot = 9usize;
-        let mut value = 3.0;
-        let mut bound = 4.0;
-        let rc = unsafe {
-            super::rgsafemath_spd_factor_new(
-                semi.as_ptr(),
-                2,
-                0,
-                &mut handle,
-                &mut pivot,
-                &mut value,
-                &mut bound,
-            )
-        };
-        assert_eq!(rc, super::RGSAFEMATH_ERR_PIVOT);
-        assert!(handle.is_null());
-        assert_eq!((pivot, value, bound), (1, 0.0, 0.0));
-        unsafe { super::rgsafemath_spd_factor_free(core::ptr::null_mut()) };
-        let rc = unsafe {
-            super::rgsafemath_spd_factor_new(
-                semi.as_ptr(),
-                -1,
-                0,
-                &mut handle,
-                &mut pivot,
-                &mut value,
-                &mut bound,
-            )
-        };
-        assert_eq!(rc, super::RGSAFEMATH_ERR_INVALID_ARG);
-
-        let a = [4.0, 99.0, 2.0, 5.0];
-        let rc = unsafe {
-            super::rgsafemath_spd_factor_new(
-                a.as_ptr(),
-                2,
-                0,
-                &mut handle,
-                &mut pivot,
-                &mut value,
-                &mut bound,
-            )
-        };
-        assert_eq!(rc, RGSAFEMATH_OK);
-        let mut x = [4.0, 2.0];
-        let rc =
-            unsafe { super::rgsafemath_spd_factor_solve(handle, x.as_ptr(), x.as_mut_ptr(), 1, 0) };
-        assert_eq!(rc, RGSAFEMATH_OK);
-        assert_eq!(x, [1.0, 0.0]);
-        unsafe { super::rgsafemath_spd_factor_free(handle) };
     }
 }

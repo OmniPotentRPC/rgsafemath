@@ -596,7 +596,7 @@ const MATRIX_BITS: &[(&str, u64)] = &[
     ("spd_solve_refine_colmajor", 0xfddc_33f6_a7ed_c863),
     ("goal_cert_pcg_refine_colmajor", 0x30ba_5cbf_58ab_724e),
     ("ogita_aishima_sygev_refine_colmajor", 0x00ea_c112_128d_3d67),
-    ("spd_factor", 0x8269_512d_d25d_ae4c),
+    ("spd_factor", 0x64d9_94e0_d913_3a43),
 ];
 
 #[test]
@@ -750,47 +750,19 @@ fn matrix_kernels_return_the_recorded_bits() {
     .expect("definite overlap");
     row("ogita_aishima_sygev_refine_colmajor", &[&vectors, &values]);
 
-    // Diagonally dominant, so the factor and the positive-definiteness proof both finish.
-    let spd_n = 7usize;
-    let spd_a = symmetric(14, spd_n, 0.25, |i| 3.0 + (i as f64));
-    let row_factor =
-        rg::SpdFactor::factor(&spd_a, spd_n, rg::StorageOrder::RowMajor).expect("definite");
-    let col_factor =
-        rg::SpdFactor::factor(&spd_a, spd_n, rg::StorageOrder::ColMajor).expect("definite");
-    assert!(row_factor.proves_positive_definite());
-    assert_eq!(
-        row_factor.log_det().to_bits(),
-        col_factor.log_det().to_bits()
-    );
-    let mut rhs = vector(15, spd_n);
-    for value in &mut rhs {
-        *value = value.abs();
-    }
-    let mut solution = vec![0.0; spd_n];
-    row_factor
-        .solve(&rhs, &mut solution, 1, rg::StorageOrder::RowMajor)
-        .expect("solve");
-    let mut inverse = vec![0.0; spd_n * spd_n];
-    col_factor
-        .inverse(&mut inverse, rg::StorageOrder::ColMajor)
-        .expect("inverse");
-    let cond = row_factor.cond_one_norm().expect("condition");
+    let factor = rg::SpdFactor::factor_with_shift(&spd[..], n, rg::StorageOrder::ColMajor, 0.25)
+        .expect("definite matrix");
+    let mut x = rhs.clone();
+    factor
+        .solve(&mut x, 3, rg::StorageOrder::ColMajor)
+        .expect("finite solution");
     row(
         "spd_factor",
         &[
-            row_factor.lower(),
-            col_factor.lower(),
-            &solution,
-            &inverse,
-            &[
-                row_factor.log_det(),
-                if row_factor.proves_positive_definite() {
-                    1.0
-                } else {
-                    0.0
-                },
-                cond,
-            ],
+            &factor.lower(rg::StorageOrder::ColMajor),
+            &x,
+            &factor.inverse().expect("finite inverse"),
+            &[factor.log_det(), factor.cond_one_norm()],
         ],
     );
 

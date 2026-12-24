@@ -759,99 +759,36 @@ int main() {
     }
 
     {
-        const double a[4] = {4.0, 99.0, 2.0, 5.0};
-        const auto factor = rgsafemath::SpdFactor::factor(a, 2, rgsafemath::SpdFactor::row_major);
-        CHECK(factor.dimension() == 2);
-        CHECK(factor.order() == rgsafemath::SpdFactor::row_major);
-        const auto lower = factor.lower();
-        CHECK(lower.size() == 4 && lower[0] == 2.0 && lower[1] == 0.0 && lower[2] == 1.0 &&
-              lower[3] == 2.0);
-        double x[2] = {4.0, 2.0};
-        factor.solve(x, x, 1, rgsafemath::SpdFactor::row_major);
-        CHECK(x[0] == 1.0 && x[1] == 0.0);
-        CHECK(factor.proves_positive_definite());
+        using rgsafemath::SpdFactor;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double a[4] = {4.0, nan, 2.0, 5.0};
+        SpdFactor first(a, 2, SpdFactor::row_major);
+        const SpdFactor factor = std::move(first);
+        CHECK(factor.dimension() == 2 && factor.shift() == 0.0);
+        CHECK((factor.lower(SpdFactor::row_major) == std::vector<double>{2.0, 0.0, 1.0, 2.0}));
+        CHECK((factor.inverse() == std::vector<double>{0.3125, -0.125, -0.125, 0.25}));
+        CHECK(factor.log_det() == 4.0 * rgsafemath::ln_certified(2.0));
         CHECK(factor.cond_one_norm() == 3.0625);
-        CHECK(!factor.scale().has_value());
-        CHECK(!factor.lambda_min_lower().has_value());
+        double x[2] = {8.0, 8.0};
+        factor.forward(x, x);
+        CHECK(x[0] == 4.0 && x[1] == 2.0);
+        factor.backward(x, x);
+        CHECK(x[0] == 1.5 && x[1] == 1.0);
+        const double b[4] = {8.0, 4.0, 8.0, 2.0};
+        double solution[4];
+        factor.solve(b, solution, 2, SpdFactor::row_major);
+        CHECK(solution[0] == 1.5 && solution[1] == 1.0 && solution[2] == 1.0 && solution[3] == 0.0);
+        CHECK(threw_gev([&] { (void)first.lower(SpdFactor::row_major); }, false));
+        CHECK(threw_gev([&] { factor.solve(b, solution, 2, 7); }, false));
 
-        const double semi[4] = {1.0, 1.0, 1.0, 1.0};
-        CHECK(threw_gev(
-            [&] {
-                (void)rgsafemath::SpdFactor::factor(semi, 2, rgsafemath::SpdFactor::row_major);
-            },
-            true));
-
-        const double zero = 0.0;
-        const double shifts[3] = {0.0, -1.0, 4.0};
-        const auto shifted = rgsafemath::SpdFactor::factor_with_shifts(
-            &zero, 1, rgsafemath::SpdFactor::col_major, shifts, 3);
-        CHECK(shifted.second == 4.0);
-        CHECK(shifted.first.lower()[0] == 2.0);
-        CHECK(shifted.first.lambda_min_lower() == std::optional<double>(4.0));
-
-        std::vector<double> into = {4.0, 2.0, 77.0, 5.0};
-        const auto in_place =
-            rgsafemath::SpdFactor::factor_into(into.data(), 2, rgsafemath::SpdFactor::col_major);
-        CHECK(into[0] == 2.0 && into[1] == 1.0 && into[2] == 0.0 && into[3] == 2.0);
-        CHECK(in_place.lower() == into);
-
-        const double diag[4] = {1.0, 0.0, 0.0, 4.0};
-        const auto scaled = rgsafemath::SpdFactor::factor_equilibrated(
-            diag, 2, rgsafemath::SpdFactor::row_major, 0.0, 8, 1.0e-12);
-        CHECK(scaled.scale().has_value());
-        double solution[2] = {0.0, 0.0};
-        const double rhs[2] = {1.0, 4.0};
-        scaled.solve(rhs, solution, 1, rgsafemath::SpdFactor::col_major);
-        CHECK(solution[0] == 1.0 && solution[1] == 1.0);
-        CHECK(scaled.lambda_min_lower() == std::optional<double>(1.0));
-
-        const double columns[4] = {4.0, 2.0, 99.0, 5.0};
-        auto moved_from = rgsafemath::SpdFactor::factor(columns, 2, rgsafemath::SpdFactor::col_major);
-        auto moved_to = std::move(moved_from);
-        CHECK(moved_to.order() == rgsafemath::SpdFactor::col_major);
-        CHECK(moved_to.shift() == 0.0);
-        CHECK(std::isfinite(moved_to.log_det()));
-        CHECK(threw_gev([&] { (void)moved_from.dimension(); }, false));
-        const std::vector<double> several = {4.0, 2.0, 2.0, 5.0};
-        std::vector<double> image(4);
-        std::vector<double> back(4);
-        moved_to.forward(several, image, 2, rgsafemath::SpdFactor::col_major);
-        CHECK(image[0] == 2.0 && image[1] == 0.0 && image[2] == 1.0 && image[3] == 2.0);
-        moved_to.backward(image, back, 2, rgsafemath::SpdFactor::col_major);
-        CHECK(back[0] == 1.0 && back[1] == 0.0 && back[2] == 0.0 && back[3] == 1.0);
-        const auto inv = moved_to.inverse(rgsafemath::SpdFactor::col_major);
-        CHECK(inv[0] == 0.3125 && inv[1] == -0.125 && inv[2] == -0.125 && inv[3] == 0.25);
-
-        const std::vector<double> short_row = {4.0, 2.0};
-        CHECK(threw_gev(
-            [&] {
-                (void)rgsafemath::SpdFactor::factor(
-                    std::span<const double>(short_row), 2, rgsafemath::SpdFactor::row_major);
-            },
-            false));
-        CHECK(threw_gev(
-            [&] { (void)rgsafemath::SpdFactor::factor(a, -2, rgsafemath::SpdFactor::row_major); },
-            false));
-        CHECK(threw_gev(
-            [&] {
-                (void)rgsafemath::SpdFactor::factor(
-                    a, std::numeric_limits<std::ptrdiff_t>::max(), rgsafemath::SpdFactor::row_major);
-            },
-            false));
-        CHECK(threw_gev(
-            [&] { (void)rgsafemath::SpdFactor::factor(nullptr, 2, rgsafemath::SpdFactor::col_major); },
-            false));
-        CHECK(threw_gev(
-            [&] { factor.forward(several.data(), image.data(), -1, rgsafemath::SpdFactor::row_major); },
-            false));
-        const auto empty = rgsafemath::SpdFactor::factor(nullptr, 0, rgsafemath::SpdFactor::row_major);
-        CHECK(empty.log_det() == 0.0);
-        CHECK(threw_gev([&] { (void)empty.cond_one_norm(); }, false));
-        const double one = 1.0;
-        const auto shifted_one = rgsafemath::SpdFactor::factor_with_shift(
-            &one, 1, rgsafemath::SpdFactor::row_major, 3.0);
-        CHECK(shifted_one.shift() == 3.0);
-        CHECK(shifted_one.lower()[0] == 2.0);
+        const double ones[4] = {1.0, 1.0, 1.0, 1.0};
+        CHECK(threw_gev([&] { (void)SpdFactor(ones, 2, SpdFactor::row_major); }, true));
+        CHECK(threw_gev([&] { (void)SpdFactor(nullptr, 2, SpdFactor::row_major); }, false));
+        const double shifts[2] = {0.0, 3.0};
+        CHECK(SpdFactor(ones, 2, SpdFactor::row_major, shifts, 2).shift() == 3.0);
+        CHECK(SpdFactor(ones, 2, SpdFactor::row_major, 3.0).lower(SpdFactor::row_major)[0] == 2.0);
+        CHECK(rgsafemath::proves_positive_definite(a, 2, SpdFactor::row_major, -2.0));
+        CHECK(!rgsafemath::proves_positive_definite(ones, 2, SpdFactor::row_major));
     }
 
     std::cout << "C++20 API tests PASSED\n";

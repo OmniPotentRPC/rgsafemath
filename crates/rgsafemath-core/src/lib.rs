@@ -111,7 +111,7 @@ pub use siam::{
     safe_givens, solve_quadratic_real, subspace_angles_rad, welford_stats,
 };
 pub use simpson::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
-pub use spd::{SpdFactor, SpdFactorError, StorageOrder};
+pub use spd::{SpdFactor, SpdFactorError, StorageOrder, proves_positive_definite};
 pub use special::{
     ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified, erfc_certified,
     erfcx_certified, erfcx_certified_slice, erfcx_deriv, erfcx_deriv_slice, lambert_w0_certified,

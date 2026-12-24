@@ -301,19 +301,19 @@ kernels with a native build.
 
 The Pyodide wheel is built without =par=.
 Pyodide will not load a pthread side module.
-=scripts/build_browser_threads.sh= links a separate main module with
-pthreads. The Pyodide wheel stays single-threaded.
+=scripts/build_browser_threads.sh= links a separate main module with pthreads.
+The Pyodide wheel stays single-threaded.
 =par= itself builds for both wasm targets.
 Rayon stays on native hosts.
-An Emscripten build with atomics runs those loops on =std::thread=
-when a second thread starts.
+An Emscripten build with atomics runs those loops on =std::thread= when a second
+thread starts.
 Every other wasm build runs the same loops in order.
 =wasm32-unknown-unknown= cannot spawn a thread.
 =Instant::now= is not called on =wasm32-unknown-unknown=.
 The product bits do not depend on that clock.
 simd128 is enabled for the wheel.
-The explicit simd128 bodies that beat the scalar wasm loops are =sum2=,
-=dot2=, =blue_norm2=, the elementary slices, and =gemv_dot2=.
+The explicit simd128 bodies that beat the scalar wasm loops are =sum2=, =dot2=,
+=blue_norm2=, the elementary slices, and =gemv_dot2=.
 Each lane's product error is the correctly rounded software FMA.
 Relaxed madd is not used.
 The kernels match the native build on the public numeric entries.
@@ -323,40 +323,40 @@ A cancellation product whose exact entry is 8 can come back as 0.
 
 =torch_ops=, =torch_autograd=, and =jax_ops= import on Pyodide.
 Pyodide 314 has no Torch wheel and no JAX wheel.
-Those operators evaluate the rgsafemath kernels
-on the arrays already in the page.
-=webgpu.repro_sum= and =webgpu.sum2= run the Dawn WGSL module
-when a Vulkan adapter exists.
-=webgpu.repro_dot= runs the wgpu shader for an in-range product.
+Those operators evaluate the rgsafemath kernels on the arrays already in the
+page.
+On emscripten, =webgpu.repro_sum=, =webgpu.sum2=, and =webgpu.repro_dot= submit
+the shader through navigator.gpu.
+The host path runs the Dawn WGSL module when a Vulkan adapter exists.
+=webgpu.repro_dot= is the in-range product on that same device.
 =scripts/webgpu_chrome.mjs= runs the same shaders in headless Chrome.
-On SwiftShader, =repro_sum= and =sum2= of the length-24 cancellation
-tile both return 8.
+On SwiftShader, =repro_sum= and =sum2= of the length-24 cancellation tile both
+return 8.
 =repro_sum= of the length-4000 tile returns 1500.
 =repro_dot= of [1e16, 1, -1e16] with [1, 1, 1] returns 1.
 A product that needs the wide accumulator returns flags, not a host number.
 =sum2= of fewer than eight values is one sequential chain.
 Eight or more values use four workgroups of four native lanes.
-Fill, merge, and the scalar tail are separate entry points, so each
-soft-float operation stays one call site.
-The host dispatches four workgroups for the fill, one for the merge,
-and one for the tail.
+Fill, merge, and the scalar tail are separate entry points, so each soft-float
+operation stays one call site.
+The host dispatches four workgroups for the fill, one for the merge, and one for
+the tail.
 An inlined 16-wide merge tree dropped the Dawn instance under SwiftShader.
 The bits match the native lane sum.
 WGSL has no =f64=.
 The shaders emulate the reduction with integer limbs.
-=webgpu.dot2=, =webgpu.erfcx=, and =webgpu.erfcx_deriv= run
-=webgpu_f64.wgsl= in one workgroup.
-WGSL has no =f64=, so that shader uses integer binary64 add, multiply,
-divide, and fused multiply-add.
-An inlined copy of those operations dropped the Chrome device, so the
-shader is one sequential loop and each operation has one call site.
-The =dot2= program keeps the native lane counts: one lane below 8,
-eight lanes from 8 to 15, and sixteen lanes from 16 up, then one
-8-lane residual when at least eight elements remain, then the scalar
-tail.
+=webgpu.dot2=, =webgpu.erfcx=, and =webgpu.erfcx_deriv= run =webgpu_f64.wgsl= in
+one workgroup.
+WGSL has no =f64=, so that shader uses integer binary64 add, multiply, divide,
+and fused multiply-add.
+An inlined copy of those operations dropped the Chrome device, so the shader is
+one sequential loop and each operation has one call site.
+The =dot2= program keeps the native lane counts: one lane below 8, eight lanes
+from 8 to 15, and sixteen lanes from 16 up, then one 8-lane residual when at
+least eight elements remain, then the scalar tail.
 =erfcx= and =erfcx_deriv= follow the certified scalar steps.
-Headless Chrome on SwiftShader returns the native bits, including =dot2=
-of [1e16, 1, -1e16] with [1, 1, 1], which is 1, and =erfcx(1)=.
+Headless Chrome on SwiftShader returns the native bits, including =dot2= of
+[1e16, 1, -1e16] with [1, 1, 1], which is 1, and =erfcx(1)=.
 An empty =dot2= is +0 and is not dispatched.
 A missing adapter raises =RuntimeError=.
 None of those calls return a host result.

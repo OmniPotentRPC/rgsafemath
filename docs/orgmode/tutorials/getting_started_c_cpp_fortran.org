@@ -134,26 +134,27 @@ end program demo
 
 * WebAssembly transports
 
-The in-process mailbox under =wasm/mpi= and =wasm/ucx= is not host OpenMPI and not host UCX.
+The in-process mailbox under =wasm/mpi= and =wasm/ucx= is not host OpenMPI and
+not host UCX.
 One rank and four ranks both run under Node.
 Four ranks need an Emscripten pthread build.
 The four contributions =1e16=, =1=, =-1e16=, and =5= reduce to 6.
-Highway's EMU128 target compiles with =em++= and runs the same kernels in that module.
-Headless Chrome on SwiftShader returns 8 from =sum2=
-of the length-24 cancellation tile.
+Highway's EMU128 target compiles with =em++= and runs the same kernels in that
+module.
+Headless Chrome on SwiftShader returns 8 from =sum2= of the length-24
+cancellation tile.
 LFortran 0.71.0 registers the wasm32 and wasm64 targets.
 =lfortran --target=wasm32-unknown-emscripten= compiles
-=fortran/src/rgsafemath_ffi.f90=, =fortran/src/rgsafemath.f90=,
-and =fortran/test/test_rgsafemath.f90=.
-=emcc= links those objects with =lfortran_runtime_wasm_emcc.o=
-and the =wasm32-unknown-emscripten= =librgsafemath.a=.
+=fortran/src/rgsafemath_ffi.f90=, =fortran/src/rgsafemath.f90=, and =fortran/test/test_rgsafemath.f90=.
+=emcc= links those objects with =lfortran_runtime_wasm_emcc.o= and the
+=wasm32-unknown-emscripten= =librgsafemath.a=.
 Node prints =Fortran rgsafemath tests PASSED=.
 The Pyodide CI job installs LFortran 0.71.0 from conda-forge.
 It then runs =scripts/check_wasm_abi.sh=.
 That script requires the same passing Node line.
 =--backend=wasm= compiles the interface and warns that =c_ptr= is unsupported.
-That backend rejects =rgsafemath.f90= because =c_size_t= is =integer(8)=
-where it expects =integer(4)=, so the test is the emscripten module.
+That backend rejects =rgsafemath.f90= because =c_size_t= is =integer(8)= where
+it expects =integer(4)=, so the test is the emscripten module.
 Distro LFortran 0.30.0 still registers only x86 and x86-64.
 Cap'n Proto 1.1.0 is built with em++ for wasm32-unknown-emscripten.
 Node runs the existing Cap'n Proto test against that library.
@@ -169,8 +170,8 @@ Each CPU kernel matches native rgsafemath.
 The gpridge benchmark runs on the WebAssembly CPU.
 =scripts/bench_gpridge_wasm.sh= compiles the blocked Cholesky with a CPU
 implementation of the =cudaMalloc=, =cudaMemcpy2D=, =cublasDgemm_v2=, and
-=cublasGemmStridedBatchedEx= calls that source makes, and it links the
-training product statically.
+=cublasGemmStridedBatchedEx= calls that source makes, and it links the training
+product statically.
 The host binary is that same CPU source.
 For =M=16= (=N=400=) the factor and the weights match.
 The JSON backend is =webassembly-cpu=.

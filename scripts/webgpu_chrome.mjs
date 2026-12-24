@@ -438,6 +438,8 @@ const f64Ok =
     /f64 dot2 cancel3 3ff0000000000000/.test(f64) &&
     /f64 dot2 n=5316 40b4c40000000000/.test(f64) &&
     /f64 dot2 n=5318 40b4c60000000000/.test(f64) &&
+    /f64 dot2 mixed n=5316 c0714e0000000000/.test(f64) &&
+    /f64 dot2 cancel n=5316 3d2b8170ef54646d/.test(f64) &&
     /f64 erfcx 3ff0000000000000 3fdb5d8780f956b2/.test(f64) &&
     /f64 erfcx_deriv 3ff0000000000000 bfd17c4e3f17c050/.test(f64) &&
     !f64.includes("MISMATCH"));

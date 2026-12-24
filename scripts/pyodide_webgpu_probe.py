@@ -147,6 +147,49 @@ if _hex(native_big) != "40e3880000000000":
     failed += 1
     print("FAIL", "native dot2 n=40000", _hex(native_big))
 check("dot2 ones n=40000", lambda: gpu.dot2(np.ones(40000), np.ones(40000)), native_big)
+mixed = np.empty(40000, dtype=np.float64)
+mixed[0::4] = 1.0e16
+mixed[1::4] = 1.0
+mixed[2::4] = -1.0e16
+mixed[3::4] = 0.25
+weights = np.empty(40000, dtype=np.float64)
+weights[0::3] = 1.0
+weights[1::3] = -2.0
+weights[2::3] = 0.5
+check(
+    "dot2 mixed n=40000",
+    lambda mixed=mixed, weights=weights: gpu.dot2(mixed, weights),
+    sm.dot2(mixed, weights),
+)
+cancel = np.empty(40000, dtype=np.float64)
+cancel[0::4] = 1.0e16
+cancel[1::4] = 1.0
+cancel[2::4] = -1.0e16
+cancel[3::4] = 0.1
+cancel_w = np.empty(40000, dtype=np.float64)
+cancel_w[0::3] = 1.0
+cancel_w[1::3] = -1.0
+cancel_w[2::3] = 1.0e-16
+check(
+    "dot2 cancel n=40000",
+    lambda cancel=cancel, cancel_w=cancel_w: gpu.dot2(cancel, cancel_w),
+    sm.dot2(cancel, cancel_w),
+)
+long_rng = np.random.default_rng(7)
+random_x = long_rng.standard_normal(40000)
+random_y = long_rng.standard_normal(40000)
+check(
+    "dot2 random n=40000",
+    lambda random_x=random_x, random_y=random_y: gpu.dot2(random_x, random_y),
+    sm.dot2(random_x, random_y),
+)
+odd_x = long_rng.standard_normal(40007)
+odd_y = long_rng.standard_normal(40007)
+check(
+    "dot2 random n=40007",
+    lambda odd_x=odd_x, odd_y=odd_y: gpu.dot2(odd_x, odd_y),
+    sm.dot2(odd_x, odd_y),
+)
 if gpu.device_available():
     check(
         "webgpu_repro GpuArray repro_sum",

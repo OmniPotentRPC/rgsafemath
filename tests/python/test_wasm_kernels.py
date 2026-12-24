@@ -92,6 +92,8 @@ def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
     assert "1000000u" in shader
     assert "fn dot2_lanes(" in shader
     assert "fn f64_apply(" in shader
+    assert "F64_OP_NEG" in shader
+    assert "var w = Wide();" in shader
     assert "fn dot2(" in shader
     assert "fn erfcx(" in shader
     assert "fn erfcx_deriv(" in shader
@@ -113,6 +115,31 @@ def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
     longer = program_dot2([1.0] * 5318, [1.0] * 5318)
     assert len(short) == 25774
     assert len(longer) > len(short)
+
+
+def test_scalar_checks_the_axis_before_the_kernel():
+    scalar = np.float64(3.0)
+    with pytest.raises(ValueError, match="out of bounds"):
+        wk.jax_reduce("sum2", scalar, 5, False, "accurate")
+    assert float(wk.jax_reduce("sum2", scalar, None, False, "accurate")) == 3.0
+    with pytest.raises(ValueError, match="out of bounds"):
+        wk.jax_dot(scalar, scalar, 5, False, "repro")
+    assert float(wk.jax_dot(scalar, np.float64(1.0), None, False, "accurate")) == 3.0
+
+
+def test_native_dot_rejects_unequal_shapes():
+    left = np.ones((2, 3))
+    right = np.array([1.0, 2.0, 3.0])
+    with pytest.raises(ValueError, match="dot operands differ"):
+        wk.jax_dot(left, right, -1, False, "native")
+
+
+def test_unknown_reduction_mode_raises():
+    values = np.array([1.0, 2.0, 3.0])
+    with pytest.raises(ValueError, match="mode must be"):
+        wk.jax_reduce("sum2", values, None, False, "nope")
+    assert float(wk.jax_reduce("sum2", values, None, False, "repro")) == sm.repro_sum(values)
+    assert float(wk.jax_reduce("repro", values, None, False, "accurate")) == sm.sum2(values)
 
 
 def test_out_of_range_axis_and_duplicate_axis_raise():
@@ -142,6 +169,8 @@ def test_emscripten_dot_rejects_unequal_shapes(monkeypatch):
             torch_ops.dot2_op(np.zeros((2, 3)), np.zeros(6))
         with pytest.raises(ValueError, match="identical shapes"):
             torch_ops.repro_dot_op(np.zeros((2, 3)), np.zeros(6))
+        with pytest.raises(ValueError, match="expects 2D"):
+            torch_ops.ozaki2_matmul_op(np.ones(4), np.ones((4, 2)))
         cancel = np.array([1.0e16, 1.0, -1.0e16])
         matched = np.ones(3)
         assert float(torch_ops.dot2_op(cancel, matched)) == sm.dot2(cancel, matched)
@@ -167,3 +196,10 @@ def test_emscripten_device_requests_skip_host_wgpu(monkeypatch):
         repro.device_info()
     with pytest.raises(repro.WebGPUUnavailable):
         repro.to_device(np.array([1.0, 2.0]))
+    count, _host, buffer, backend = repro._as_pair(np.array([1.0, 2.0, 3.0]))
+    assert count == 3
+    assert buffer is None
+    assert isinstance(backend, repro._BrowserBackend)
+    resident = repro.GpuArray(backend, object(), 3, (3,))
+    with pytest.raises(RuntimeError, match="WebGPU is absent"):
+        repro.repro_dot(resident, np.array([1.0, 2.0, 3.0]))

@@ -9,6 +9,7 @@ float32 or float16 when that is the input dtype.
 from __future__ import annotations
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 import rgsafemath as sm
 from rgsafemath.axes import normalize_axes
@@ -31,9 +32,9 @@ def _axes(ndim: int, axis) -> tuple[int, ...]:
 
 def _reduce_rows(values: np.ndarray, axis, keepdims: bool, row_fn) -> np.ndarray:
     values = np.asarray(values, dtype=np.float64)
+    axes = _axes(values.ndim, axis)
     if values.ndim == 0:
         return np.asarray(row_fn(values.reshape(1)), dtype=np.float64)
-    axes = _axes(values.ndim, axis)
     if not axes:
         return values.copy()
     keep = [index for index in range(values.ndim) if index not in set(axes)]
@@ -57,9 +58,9 @@ def _dot_rows(left: np.ndarray, right: np.ndarray, axis: int, keepdims: bool, ro
     right = np.asarray(right, dtype=np.float64)
     if left.shape != right.shape:
         raise ValueError(f"dot operands differ: {left.shape} and {right.shape}")
+    chosen = normalize_axes(left.ndim, axis)
     if left.ndim == 0:
         return np.asarray(row_fn(left.reshape(1), right.reshape(1)), dtype=np.float64)
-    chosen = normalize_axes(left.ndim, axis)
     if len(chosen) != 1:
         raise ValueError(f"dot axis must be one axis, got {axis!r}")
     axis = chosen[0]
@@ -92,7 +93,15 @@ def _dot_kernel(mode: str):
     raise ValueError("mode must be 'repro', 'accurate', or 'native'")
 
 
-def jax_reduce(kind: str, values, axis, keepdims: bool, mode: str) -> np.ndarray:
+def jax_reduce(
+    kind: str,
+    values: ArrayLike,
+    axis: int | tuple[int, ...] | None,
+    keepdims: bool,
+    mode: str,
+) -> np.ndarray:
+    if mode not in ("repro", "accurate", "native"):
+        raise ValueError("mode must be 'repro', 'accurate', or 'native'")
     if mode == "native":
         return np.sum(_array(values), axis=axis, keepdims=keepdims, dtype=np.float64)
     if kind == "sum2" and mode == "repro":
@@ -103,17 +112,23 @@ def jax_reduce(kind: str, values, axis, keepdims: bool, mode: str) -> np.ndarray
     return _reduce_rows(_f64(values), axis, keepdims, _sum_kernel(kernel_mode))
 
 
-def jax_dot(left, right, axis: int, keepdims: bool, mode: str) -> np.ndarray:
+def jax_dot(left: ArrayLike, right: ArrayLike, axis: int, keepdims: bool, mode: str) -> np.ndarray:
+    left_raw = _array(left)
+    right_raw = _array(right)
+    left_f64 = np.asarray(left_raw, dtype=np.float64)
+    right_f64 = np.asarray(right_raw, dtype=np.float64)
+    if left_f64.shape != right_f64.shape:
+        raise ValueError(f"dot operands differ: {left_f64.shape} and {right_f64.shape}")
     if mode == "native":
-        return np.sum(_array(left) * _array(right), axis=axis, keepdims=keepdims, dtype=np.float64)
-    return _dot_rows(_f64(left), _f64(right), axis, keepdims, _dot_kernel(mode))
+        return np.sum(left_raw * right_raw, axis=axis, keepdims=keepdims, dtype=np.float64)
+    return _dot_rows(left_f64, right_f64, axis, keepdims, _dot_kernel(mode))
 
 
-def jax_erfcx(values) -> np.ndarray:
+def jax_erfcx(values: ArrayLike) -> np.ndarray:
     return sm.erfcx_certified_slice(_f64(values))
 
 
-def jax_lambert_w0(values) -> np.ndarray:
+def jax_lambert_w0(values: ArrayLike) -> np.ndarray:
     data = _f64(values)
     out = np.empty(data.shape, dtype=np.float64)
     for index, item in enumerate(data.reshape(-1)):
@@ -121,16 +136,16 @@ def jax_lambert_w0(values) -> np.ndarray:
     return out
 
 
-def jax_log_sum_exp(values) -> np.ndarray:
+def jax_log_sum_exp(values: ArrayLike) -> np.ndarray:
     return np.asarray(sm.log_sum_exp_certified(_f64(values).reshape(-1)), dtype=np.float64)
 
 
-def jax_ozaki2_matmul(left, right) -> np.ndarray:
+def jax_ozaki2_matmul(left: ArrayLike, right: ArrayLike) -> np.ndarray:
     value, _bound = sm.ozaki2_gemm(_f64(left), _f64(right), certified=False)
     return value
 
 
-def jax_matmul(left, right, mode: str) -> np.ndarray:
+def jax_matmul(left: ArrayLike, right: ArrayLike, mode: str) -> np.ndarray:
     if mode == "native":
         return np.matmul(_array(left), _array(right))
     if mode not in ("repro", "accurate"):
@@ -164,7 +179,7 @@ def _round_like(values: np.ndarray, source) -> np.ndarray:
     return values
 
 
-def torch_reduction(values, kind: str) -> np.ndarray:
+def torch_reduction(values: ArrayLike, kind: str) -> np.ndarray:
     data = _array(values)
     kernel = sm.repro_sum if kind == "repro" else sm.sum2
     if kind == "log_sum_exp":
@@ -176,7 +191,7 @@ def torch_reduction(values, kind: str) -> np.ndarray:
     return np.asarray(kernel(np.asarray(data, dtype=np.float64).reshape(-1)), dtype=np.float64)
 
 
-def torch_dot(left, right, kind: str) -> np.ndarray:
+def torch_dot(left: ArrayLike, right: ArrayLike, kind: str) -> np.ndarray:
     a = _array(left)
     b = _array(right)
     kernel = sm.repro_dot if kind == "repro" else sm.dot2
@@ -190,30 +205,30 @@ def torch_dot(left, right, kind: str) -> np.ndarray:
     )
 
 
-def torch_erfcx(values) -> np.ndarray:
+def torch_erfcx(values: ArrayLike) -> np.ndarray:
     data = _f64(values)
     return _round_like(sm.erfcx_certified_slice(data), values)
 
 
-def torch_erfcx_deriv(values, current) -> np.ndarray:
+def torch_erfcx_deriv(values: ArrayLike, current: ArrayLike) -> np.ndarray:
     return _round_like(sm.erfcx_deriv_slice(_f64(values), _f64(current)), values)
 
 
-def torch_lambert_w0(values) -> np.ndarray:
+def torch_lambert_w0(values: ArrayLike) -> np.ndarray:
     return _round_like(jax_lambert_w0(values), values)
 
 
-def torch_ozaki2_matmul(left, right) -> np.ndarray:
+def torch_ozaki2_matmul(left: ArrayLike, right: ArrayLike) -> np.ndarray:
     return jax_ozaki2_matmul(left, right)
 
 
-def torch_gemm_exact_residual(left, right, target) -> np.ndarray:
+def torch_gemm_exact_residual(left: ArrayLike, right: ArrayLike, target: ArrayLike) -> np.ndarray:
     return sm.gemm_exact_residual(_f64(left), _f64(right), _f64(target))
 
 
-def sum2_grad(grad, shape) -> np.ndarray:
+def sum2_grad(grad: ArrayLike, shape: tuple[int, ...]) -> np.ndarray:
     return np.broadcast_to(np.asarray(grad, dtype=np.float64), shape).copy()
 
 
-def dot2_grad(grad, other) -> np.ndarray:
+def dot2_grad(grad: ArrayLike, other: ArrayLike) -> np.ndarray:
     return np.asarray(grad, dtype=np.float64) * _f64(other)

@@ -541,6 +541,29 @@ fn beta_inc_uses_a_small_complement_of_the_caller() {
     );
 }
 
+/// `1 - I_x(a, 1) = 1 - x^a` tends to `-a ln(x)`. For two tiny parameters `I_x(a, b)` tends to
+/// `b / (a + b)`.
+#[test]
+fn beta_inc_for_tiny_parameters() {
+    let f = rg::beta_inc_certified;
+    let scales = [-1022, -1000, -901, -900, -899, -600, -300].map(|k| 2.0_f64.powi(k));
+    for a in scales.into_iter().chain([5e-324, 1e-320, 1e-310]) {
+        let small = a * core::f64::consts::LN_2;
+        assert_eq!(f(a, 1.0, 0.5, 0.5), (1.0, small), "a = {a:e}");
+        assert_eq!(f(1.0, a, 0.5, 0.5), (small, 1.0), "a = {a:e}");
+        for x in [1e-300, 0.25, 0.5] {
+            assert_eq!(f(a, a, x, 1.0 - x), (0.5, 0.5), "a = {a:e}");
+            assert_eq!(f(a, 3.0 * a, x, 1.0 - x), (0.75, 0.25), "a = {a:e}");
+        }
+    }
+    for (k, l) in [(-1000, -400), (-1000, -700), (-901, -899), (-1022, -600)] {
+        let (a, b) = (2.0_f64.powi(k), 2.0_f64.powi(l));
+        let ratio = 2.0_f64.powi(k - l);
+        let expected = (1.0 / (1.0 + ratio), ratio / (1.0 + ratio));
+        assert_eq!(f(a, b, 0.25, 0.75), expected, "2^{k} 2^{l}");
+    }
+}
+
 #[test]
 fn beta_inc_at_the_ends_of_its_domain() {
     let f = rg::beta_inc_certified;

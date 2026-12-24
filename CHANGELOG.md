@@ -21,6 +21,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **Functions of two and more arguments (`statistics`):**
   - `ln_beta_certified`, `beta_inc_certified`, `student_t_sf_certified`, `student_t_cdf_certified`, and `student_t_quantile_certified` are compiled once. Every call used to put a copy of the function into the program, of 100 kB for `beta_inc_certified` and `student_t_quantile_certified`. A further call now takes less than 100 bytes. The bits stay the same.
 
+### Fixed
+- **Incomplete beta function of tiny parameters (`statistics`):**
+  - `beta_inc_certified` keeps the digits of a tail that is small because a parameter is below about `3e-275`. Products in the subnormal range cost it some of them, and for the smallest parameters the tail was negative.
+
 ## [0.12.0] - 2026-12-24
 
 Every function of v0.11.0 returns the same bits as before.

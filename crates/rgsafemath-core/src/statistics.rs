@@ -798,6 +798,10 @@ const TWO_M26: f64 = f64::from_bits(0x3e50_0000_0000_0000);
 const TWO_M80: f64 = f64::from_bits(0x3af0_0000_0000_0000);
 /// The largest parameter of the incomplete beta and gamma functions, `2^900`.
 const LARGEST_PARAMETER: f64 = f64::from_bits(0x7830_0000_0000_0000);
+/// The products of a parameter below `2^-900` can lose digits. It takes the factor
+/// `2^TINY_SHIFT` first.
+const TINY_PARAMETER: f64 = f64::from_bits(0x07b0_0000_0000_0000);
+const TINY_SHIFT: i32 = 200;
 
 /// `1/2!` to `1/6!` to ~106 bits, the first coefficients of `exp(t) - 1 - t`.
 const EXPM1_GAP_HEAD: [(u64, u64); 5] = [
@@ -892,12 +896,12 @@ impl Scaled {
         }
     }
 
-    /// Half of the value.
+    /// `self * 2^m`
     #[inline(always)]
-    fn half(self) -> Self {
+    fn times_pow2(self, m: i32) -> Self {
         Self {
             v: self.v,
-            m: self.m - 1,
+            m: self.m + m,
         }
     }
 
@@ -1269,6 +1273,24 @@ fn beta_tails(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> (Scaled, Scaled) {
     }
 }
 
+/// The exponents of the factors `2^m` that `a` and `b` take before the incomplete beta function.
+///
+/// Where both parameters are tiny, the function depends on their ratio alone. Elsewhere the
+/// upper tail is proportional to a tiny `a`, and the lower one to a tiny `b`, while the other
+/// tail rounds to 1. What this leaves out is below `2^-98`.
+#[inline(always)]
+fn tiny_parameter_shifts(a: f64, b: f64) -> (i32, i32) {
+    const TWO_M600: f64 = f64::from_bits(0x1a70_0000_0000_0000);
+    let shift = |c: f64, other: f64| {
+        if c < TINY_PARAMETER || c < TWO_M600 && other < TINY_PARAMETER {
+            TINY_SHIFT
+        } else {
+            0
+        }
+    };
+    (shift(a, b), shift(b, a))
+}
+
 /// Body of [`beta_inc_certified`].
 #[inline(always)]
 fn beta_inc_inline(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
@@ -1287,7 +1309,11 @@ fn beta_inc_inline(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
     let swap = x > y;
     let (a, b, x) = if swap { (b, a, y) } else { (a, b, x) };
     let y = two_sum(1.0, -x);
+    let (a_shift, b_shift) = tiny_parameter_shifts(a, b);
+    let (a, b) = (a * pow2_normal(a_shift), b * pow2_normal(b_shift));
     let (lower, upper) = beta_tails(a, b, (x, 0.0), y, excess(a, b, x, y));
+    let lower = lower.times_pow2((a_shift - b_shift).min(0));
+    let upper = upper.times_pow2((b_shift - a_shift).min(0));
     if swap {
         (upper.round(), lower.round())
     } else {
@@ -1465,7 +1491,6 @@ fn gamma_tails(a: f64, x: f64) -> (Scaled, Scaled) {
 fn gamma_inc_inline(a: f64, x: f64) -> (f64, f64) {
     const TWO_910: f64 = f64::from_bits(0x78d0_0000_0000_0000);
     const TWO_M200: f64 = f64::from_bits(0x3370_0000_0000_0000);
-    const TWO_M900: f64 = f64::from_bits(0x07b0_0000_0000_0000);
     if !(a > 0.0 && a <= LARGEST_PARAMETER && x >= 0.0) {
         return (f64::NAN, f64::NAN);
     }
@@ -1478,13 +1503,9 @@ fn gamma_inc_inline(a: f64, x: f64) -> (f64, f64) {
         return (1.0, 0.0);
     }
     // The upper tail is proportional to such a small `a`, and the lower one rounds to 1.
-    let shift = if a < TWO_M900 { 200 } else { 0 };
+    let shift = if a < TINY_PARAMETER { TINY_SHIFT } else { 0 };
     let (lower, upper) = gamma_tails(a * pow2_normal(shift), x);
-    let upper = Scaled {
-        v: upper.v,
-        m: upper.m - shift,
-    };
-    (lower.round(), upper.round())
+    (lower.round(), upper.times_pow2(-shift).round())
 }
 
 fma_dispatch! {
@@ -1647,7 +1668,7 @@ impl StudentT {
         let central = q >= 0.25;
         for _ in 0..60 {
             let at = self.at(t);
-            let p = if central { at.center } else { at.tail }.half();
+            let p = if central { at.center } else { at.tail }.times_pow2(-1);
             // q / 2^m in two exact steps, because 2^-m can overflow.
             let step = p.m / 2;
             let goal = if central { 0.5 - q } else { q };
@@ -1726,7 +1747,7 @@ fn student_t_sf_inline(t: f64, nu: f64) -> f64 {
     if at == f64::INFINITY {
         return if t > 0.0 { 0.0 } else { 1.0 };
     }
-    let tail = StudentT::new(nu).at(at).tail.half();
+    let tail = StudentT::new(nu).at(at).tail.times_pow2(-1);
     if t > 0.0 {
         tail.round()
     } else {

@@ -142,6 +142,46 @@ def test_scalar_checks_the_axis_before_the_kernel():
             assert got.shape == ()
 
 
+def test_index_like_scalar_dot_axes():
+    """A 0-d stand-in dot accepts an index-like axis in every mode."""
+    scalar = np.float64(3.0)
+    partner = np.float64(4.0)
+    product_bits = int(np.float64(12.0).view(np.uint64))
+    axes = [
+        np.int64(-1),
+        np.int64(0),
+        np.asarray(-1, dtype=np.int64),
+        np.asarray(0, dtype=np.int64),
+    ]
+    try:
+        import jax.numpy as jnp
+    except ImportError:
+        jnp = None
+    if jnp is not None:
+        axes.extend(
+            (
+                jnp.int64(-1),
+                jnp.int64(0),
+                jnp.asarray(-1),
+                jnp.asarray(0),
+            )
+        )
+    for mode in ("repro", "accurate", "native"):
+        for axis in axes:
+            for keepdims in (False, True):
+                got = wk.jax_dot(scalar, partner, axis, keepdims, mode)
+                assert got.shape == ()
+                bits = int(np.asarray(got, dtype=np.float64).view(np.uint64))
+                assert bits == product_bits
+        with pytest.raises(ValueError, match="out of bounds") as raised:
+            wk.jax_dot(scalar, partner, np.int64(1), False, mode)
+        assert any(frame.name == "check_scalar_dot_axis" for frame in raised.traceback)
+    grid = np.array([[1.0, 2.0], [3.0, 4.0]])
+    ones = np.ones((2, 2))
+    forwarded = wk.jax_dot(grid, ones, np.int64(-1), False, "native")
+    np.testing.assert_array_equal(forwarded, np.array([3.0, 7.0]))
+
+
 def test_native_dot_rejects_unequal_shapes():
     left = np.ones((2, 3))
     right = np.array([1.0, 2.0, 3.0])

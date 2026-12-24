@@ -5,8 +5,14 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Logarithms to the bases 2 and 10 (`elem`):**
+  - `log2_certified` and `log10_certified` cover every binary64 number, with a largest error of `0.501 ULP`. A power of the base has its exact logarithm.
 - **Compensated sum of an iterator (`eft`):**
   - `Sum2` implements `FromIterator<f64>` and `Extend<f64>`. `values.collect::<Sum2>().value()` has the bits of `sum2_seq`.
+- **C, C++, Fortran, and Python:**
+  - All four have both logarithms, C with the prefix `rgsafemath_` and C++ in the namespace `rgsafemath`.
+- **Searches (`scripts/certify`):**
+  - `sweep_hard_cases.c` covers both logarithms with 16 intervals.
 
 ## [0.18.3] - 2026-12-29
 

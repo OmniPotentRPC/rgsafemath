@@ -18,7 +18,7 @@ and writes one row per input to `crates/rgsafemath-core/tests/data/hard_cases.ts
 
 The three numbers are binary64 bit patterns in hexadecimal.
 
-`verify_ulp.py` and `audit_v020_binary_ulp.py` import `EXACT` and `ulp_error` from here.
+`verify_ulp.py`, `audit_v020_binary_ulp.py` and `statistics_oracles.py` import from here.
 
 Usage:
     hard_case_oracles.py            write the table
@@ -28,10 +28,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import struct
 import sys
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import mpmath as mp
@@ -39,7 +41,7 @@ import mpmath as mp
 mp.mp.prec = 256
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-TABLE = SCRIPT_DIR.parents[1] / "crates" / "rgsafemath-core" / "tests" / "data" / "hard_cases.tsv"
+DATA = SCRIPT_DIR.parents[1] / "crates" / "rgsafemath-core" / "tests" / "data"
 
 # Second argument of log_add_exp in the sweep and at the hard cases.
 LOG_ADD_EXP_B = 0.015625
@@ -66,6 +68,164 @@ def erfcx_deriv(x: mp.mpf) -> mp.mpf:
     return -total / (x * x * mp.sqrt(mp.pi))
 
 
+def ln_gamma(x: mp.mpf) -> mp.mpf:
+    """`ln|Gamma(x)|`, with 128 more bits for the neighbours of its zeros."""
+    with mp.extraprec(128):
+        if x > 0:
+            return mp.loggamma(x)
+        return mp.log(mp.pi / abs(x * mp.sinpi(x))) - mp.loggamma(-x)
+
+
+def ln_beta(a: mp.mpf, b: mp.mpf) -> mp.mpf:
+    """`ln B(a, b)`, with more bits for the cancellation of three large logarithms."""
+    with mp.extraprec(128 + max(0, mp.mag(a + b))):
+        return mp.loggamma(a) + mp.loggamma(b) - mp.loggamma(a + b)
+
+
+def beta_density(a: mp.mpf, b: mp.mpf, x: mp.mpf, y: mp.mpf) -> mp.mpf:
+    """`x^a y^b / B(a, b)`."""
+    return mp.exp(a * mp.log(x) + b * mp.log(y) - ln_beta(a, b))
+
+
+def beta_series(a: mp.mpf, b: mp.mpf, x: mp.mpf) -> mp.mpf:
+    """`I_x(a, b) / beta_density` as a series with positive terms, https://dlmf.nist.gov/8.17.E8."""
+    total = term = mp.mpf(1)
+    k = 0
+    while term > total * mp.eps:
+        term *= (a + b + k) * x / (a + 1 + k)
+        total += term
+        k += 1
+    return total / a
+
+
+def beta_fraction(a: mp.mpf, b: mp.mpf, x: mp.mpf) -> mp.mpf | None:
+    """The same as a continued fraction, https://dlmf.nist.gov/8.17.E22, or `None` where 4000
+    terms do not suffice."""
+    value = c = mp.mpf(1)
+    d = mp.mpf(0)
+    for k in range(1, 4000):
+        m = k // 2
+        if k % 2:
+            term = -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 2 * m + 1))
+        else:
+            term = m * (b - m) * x / ((a + 2 * m - 1) * (a + 2 * m))
+        d = 1 / (1 + term * d)
+        c = 1 + term / c
+        value *= c * d
+        if abs(c * d - 1) < mp.eps:
+            return 1 / (a * value)
+    return None
+
+
+def beta_quadrature(a: mp.mpf, b: mp.mpf, x: mp.mpf) -> mp.mpf:
+    """The same as an integral over `ln(t / (1 - t))`."""
+    n, precision = a + b, mp.mp.prec
+
+    def integrand(s: mp.mpf) -> mp.mpf:
+        with mp.workprec(precision):
+            return mp.exp(-a * s - n * mp.log1p(x * mp.expm1(-s)))
+
+    with mp.workprec(320):
+        end = 1 / mp.sqrt(n * x * (1 - x))
+        while integrand(end) > mp.ldexp(1, -400):
+            end *= 2
+        # The error estimate of `mp.quad` is absolute, so the integral must not be tiny.
+        scaled = mp.quad(lambda r: integrand(end * r), [0, 0.0625, 0.125, 0.25, 0.5, 1])
+        return end * scaled
+
+
+def beta_tails(a: mp.mpf, b: mp.mpf, u: mp.mpf, v: mp.mpf) -> tuple[mp.mpf, mp.mpf]:
+    """`I_x(a, b)` and `I_y(b, a)` for `x = u / (u + v)` and `y = v / (u + v)`, both with a small
+    relative error. The arguments count as exact."""
+    if u == 0 or v == 0:
+        return (mp.mpf(0), mp.mpf(1)) if u == 0 else (mp.mpf(1), mp.mpf(0))
+    if u > v:
+        upper, lower = beta_tails(b, a, v, u)
+        return lower, upper
+    with mp.extraprec(128 + 2 * max(0, mp.mag(a + b))):
+        x, y = u / (u + v), v / (u + v)
+        density = beta_density(a, b, x, y)
+        if b * x < 1000:
+            # The complement of the series loses the bits by which the other tail is below 1.
+            # The density measures them. A tail below 2^-1200 is 0 for a binary64 number.
+            with mp.extraprec(min(max(0, -mp.mag(density)), 1200)):
+                x, y = u / (u + v), v / (u + v)
+                lower = beta_density(a, b, x, y) * beta_series(a, b, x)
+                return lower, 1 - lower
+        below_mean = b * x <= a * y
+        side = (a, b, x) if below_mean else (b, a, y)
+        integral = beta_fraction(*side)
+        if integral is None:
+            integral = beta_quadrature(*side)
+        tail = density * integral
+        return (tail, 1 - tail) if below_mean else (1 - tail, tail)
+
+
+@functools.lru_cache(maxsize=None)  # one evaluation for the rows of both tails
+def beta_inc(a: mp.mpf, b: mp.mpf, x: mp.mpf, y: mp.mpf) -> tuple[mp.mpf, mp.mpf]:
+    """Both tails for binary64 arguments. The smaller one of `x` and `y` is exact."""
+    small = min(x, y)
+    with mp.extraprec(-mp.mag(small) if small else 0):
+        return beta_tails(a, b, *((x, 1 - x) if x <= y else (1 - y, y)))
+
+
+def student_t_sf(t: mp.mpf, nu: mp.mpf) -> mp.mpf:
+    if t < 0:
+        return 1 - student_t_sf(-t, nu)
+    with mp.extraprec(128 + 2 * max(0, mp.mag(t) if t else 0)):
+        return beta_tails(nu / 2, mp.mpf(1) / 2, nu, t * t)[0] / 2
+
+
+def student_t_isf(q: mp.mpf, nu: mp.mpf) -> mp.mpf:
+    """The `t` with `student_t_sf(t, nu) = q`, infinite above the largest binary64 number.
+
+    Newton's method for `ln t` on the logarithm of the tail, which is a concave function. The
+    start value is an upper bound, because `I_x(a, 1/2) <= x^a`, and the iteration descends."""
+    half, largest = mp.mpf(1) / 2, mp.ldexp(1, 1024)
+    if q == half:
+        return mp.mpf(0)
+    if q > half:
+        return -student_t_isf(1 - q, nu)
+    if q == 0 or student_t_sf(largest, nu) >= q:
+        return mp.inf
+    t = min(largest, mp.sqrt(nu * mp.expm1(-2 * mp.log(2 * q) / nu)))
+    goal = mp.mp.prec + 128  # for the neighbours of the zero at 1/2
+    for precision in (192, goal):
+        with mp.workprec(precision):
+            step = mp.mpf(1)
+            while abs(step) > mp.ldexp(1, -precision // 2 + 56):
+                s = nu + t * t
+                tail, density = student_t_sf(t, nu), beta_density(half, nu / 2, t * t / s, nu / s)
+                step = mp.log(tail / q) * tail / density
+                t *= mp.exp(step)
+    return t
+
+
+def normal_sf(x: mp.mpf) -> mp.mpf:
+    # Without gmpy2, mp.erfc fails if x^2 exceeds the largest binary64 number. The limit
+    # leaves the value at 0 or 1 to far more than the working precision.
+    limit = mp.mpf(1e10)
+    return mp.erfc(max(-limit, min(x, limit)) / mp.sqrt(2)) / 2
+
+
+def normal_pdf(x: mp.mpf) -> mp.mpf:
+    return mp.exp(-x * x / 2) / mp.sqrt(2 * mp.pi)
+
+
+def normal_isf(q: mp.mpf) -> mp.mpf:
+    """The `x` with `normal_sf(x) = q`, by Newton's method on the logarithm of the tail."""
+    if q > mp.mpf(1) / 2:
+        return -normal_isf(1 - q)
+    with mp.extraprec(128):  # for the neighbours of the zero at 1/2
+        x = mp.sqrt(-2 * mp.log(2 * q))
+        while True:
+            tail = normal_sf(x)
+            step = mp.log(tail / q) * tail / normal_pdf(x)
+            x += step
+            if abs(step) <= mp.ldexp(x, -mp.mp.prec // 2 - 8):
+                return x
+
+
 EXACT = {
     "ln_certified": mp.log,
     "ln_reduced": mp.log,
@@ -89,6 +249,10 @@ EXACT = {
     "cospi_certified": mp.cospi,
     "sinhc": lambda x: mp.sinh(x) / x if x else mp.mpf(1),
     "sinhc_e": lambda x: (x * mp.cosh(x) - mp.sinh(x)) / x**3 if x else mp.mpf(1) / 3,
+    "ln_gamma_certified": ln_gamma,
+    "normal_sf_certified": normal_sf,
+    "normal_pdf_certified": normal_pdf,
+    "normal_quantile_certified": lambda p: -normal_isf(p),
 }
 
 
@@ -106,7 +270,17 @@ def last_place(v: mp.mpf) -> int:
 
 
 def nearest(v: mp.mpf) -> float:
-    """Round once to the nearest binary64."""
+    """Round once to the nearest binary64.
+
+    A magnitude of at least 2^1024 is an infinity. `math.ldexp` raises
+    `OverflowError` for that conversion, and the table has to keep the argument.
+    """
+    if not mp.isfinite(v):
+        if mp.isnan(v):
+            return math.nan
+        return math.inf if v > 0 else -math.inf
+    if mp.fabs(v) >= mp.power(2, 1024):
+        return math.inf if v > 0 else -math.inf
     return math.ldexp(int(mp.nint(mp.ldexp(v, -last_place(v)))), last_place(v))
 
 
@@ -128,33 +302,44 @@ def hard_cases() -> dict[str, dict]:
     }
 
 
+def table_row(function: str, arguments: Iterable[float], exact: mp.mpf) -> str:
+    """The arguments, the binary64 number nearest to `exact`, and the remainder in ulps."""
+    y = nearest(exact)
+    if math.isfinite(y):
+        remainder = nearest((exact - y) / math.ulp(y))
+    else:
+        # An infinite or NaN result has no last place. The remainder is zero when
+        # the function returns that same non-finite value.
+        remainder = 0.0
+    numbers = (*arguments, y, remainder)
+    return "\t".join((function, *map(to_bits, numbers))) + "\n"
+
+
 def table() -> str:
-    lines = []
-    for kernel, case in hard_cases().items():
-        for x in case["inputs"]:
-            exact = mp.mpf(EXACT[kernel](mp.mpf(x)))
-            y = nearest(exact)
-            remainder = nearest((exact - y) / math.ulp(y))
-            lines.append("\t".join((kernel, to_bits(x), to_bits(y), to_bits(remainder))))
-    return "\n".join(lines) + "\n"
+    return "".join(
+        table_row(kernel, [x], mp.mpf(EXACT[kernel](mp.mpf(x))))
+        for kernel, case in hard_cases().items()
+        for x in case["inputs"]
+    )
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+def table_command(path: Path, rows: Callable[[], str], description: str) -> int:
+    """Command line that writes the rows to `path`, or compares them with `--check`."""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--check", action="store_true", help="compare the stored table")
     args = parser.parse_args()
 
-    text = table()
+    text = rows()
     if args.check:
-        if TABLE.read_text(encoding="utf-8") != text:
-            print(f"{TABLE.name} differs from the derived values", file=sys.stderr)
+        if path.read_text(encoding="utf-8") != text:
+            print(f"{path.name} differs from the derived values", file=sys.stderr)
             return 1
         return 0
-    TABLE.parent.mkdir(parents=True, exist_ok=True)
-    TABLE.write_text(text, encoding="utf-8")
-    print(f"wrote {text.count(chr(10))} rows to {TABLE}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    print(f"wrote {text.count(chr(10))} rows to {path}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(table_command(DATA / "hard_cases.tsv", table, __doc__.splitlines()[0]))

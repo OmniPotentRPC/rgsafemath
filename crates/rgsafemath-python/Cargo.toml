@@ -1,6 +1,6 @@
 [package]
 name = "rgsafemath-python"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -12,7 +12,18 @@ description = "Python bindings (PyO3 + NumPy) for rgsafemath certified numerics.
 name = "_rgsafemath"
 crate-type = ["cdylib"]
 
+[features]
+default = ["abi3", "par"]
+# Native wheels keep abi3-py310. Cargo unifies features across targets, so
+# the wasm build passes `--no-default-features` instead of a target-specific
+# dependency. The pyemscripten tag is already cp314, so abi3 would not widen
+# Pyodide support.
+abi3 = ["pyo3/abi3-py310"]
+par = ["rgsafemath-core/par"]
+
 [dependencies]
-rgsafemath-core = { path = "../rgsafemath-core", features = ["std", "par"] }
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
-numpy = "0.24"
+rgsafemath-core = { path = "../rgsafemath-core", features = ["std"] }
+# 0.26 is the last PyO3 before the `FromPyObject` break that still builds
+# against CPython 3.14, which Pyodide 314 uses.
+pyo3 = { version = "0.26", features = ["extension-module"] }
+numpy = "0.26"

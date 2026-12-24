@@ -9,23 +9,27 @@ mod ordered;
 
 use core::slice;
 use rgsafemath_core::{
-    CenterMode, DispatchPolicy, ExactGemmSelect, HardwareTopology, OzakiMode, ReproAcc, Sum2,
-    TopologySource, atan_certified, bf16_to_f64, blue_norm2_rows, centered_crt_gemm_i64,
-    cospi_certified, csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2,
-    dot2_dekker, dot2_seq, erf_certified, erfc_certified, erfcx_certified, exact_fma_ro,
-    exact_gemm_dispatch_colmajor_into, exact_gemm_dispatch_into, exp_certified, expm1_certified,
-    f16_to_f64, f64_to_bf16, f64_to_f16, fast_two_sum, gemm_bf16_certified, gemm_dot2,
-    gemm_dot2_colmajor, gemm_exact_residual, gemm_exact_residual_colmajor, gemm_f16_certified,
-    gemv_dot2, gemv_dot2_colmajor, global_dispatcher_reset, global_dispatcher_set_policy,
-    goal_cert_gp_posterior, goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine,
-    goal_cert_pcg_refine_colmajor, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
-    half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified, ln_certified,
-    ln1p_certified, log_add_exp_certified, log_sum_exp_certified, one_minus_sum,
-    output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
-    output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
-    phi1_certified, phi2_certified, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16,
-    sinpi_certified, sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_seq, two_prod,
-    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    CenterMode, DispatchPolicy, ExactGemmSelect, HardwareTopology, OzakiMode, ReproAcc, SpdFactor,
+    SpdFactorError, StorageOrder, Sum2, TopologySource, atan_certified, beta_inc_certified,
+    bf16_to_f64, blue_norm2_rows, centered_crt_gemm_i64, cospi_certified, csr_dot2_residual,
+    dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_seq, erf_certified,
+    erfc_certified, erfcx_certified, exact_fma_ro, exact_gemm_dispatch_colmajor_into,
+    exact_gemm_dispatch_into, exp_certified, expm1_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
+    fast_two_sum, gemm_bf16_certified, gemm_dot2, gemm_dot2_colmajor, gemm_exact_residual,
+    gemm_exact_residual_colmajor, gemm_f16_certified, gemv_dot2, gemv_dot2_colmajor,
+    global_dispatcher_reset, global_dispatcher_set_policy, goal_cert_gp_posterior,
+    goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor,
+    gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi,
+    lambert_w0_certified, lambert_wm1_certified, ln_beta_certified, ln_certified,
+    ln_gamma_certified, ln1p_certified, log_add_exp_certified, log_sum_exp_certified,
+    normal_cdf_certified, normal_isf_certified, normal_pdf_certified, normal_quantile_certified,
+    normal_sf_certified, one_minus_sum, output_lattice_finalize_from_residues,
+    output_lattice_mod_add_inplace, output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into,
+    ozaki2_gemm_into_colmajor, phi1_certified, phi2_certified, proves_positive_definite, repro_dot,
+    repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
+    student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
+    sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
+    verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -2293,6 +2297,84 @@ pub unsafe extern "C" fn rgsafemath_log_sum_exp_certified(xs: *const f64, n: usi
     log_sum_exp_certified(slice)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_ln_gamma_certified(x: f64) -> f64 {
+    ln_gamma_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_normal_cdf_certified(x: f64) -> f64 {
+    normal_cdf_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_normal_sf_certified(x: f64) -> f64 {
+    normal_sf_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_normal_pdf_certified(x: f64) -> f64 {
+    normal_pdf_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_normal_quantile_certified(p: f64) -> f64 {
+    normal_quantile_certified(p)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_normal_isf_certified(q: f64) -> f64 {
+    normal_isf_certified(q)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_ln_beta_certified(a: f64, b: f64) -> f64 {
+    ln_beta_certified(a, b)
+}
+
+/// Both tails of the regularized incomplete beta function.
+///
+/// A null pointer is left untouched. The two outputs are not written when they
+/// are the same pointer, which would make the tails alias.
+///
+/// # Safety
+/// `lower` and `upper` are null or writable and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_beta_inc_certified(
+    a: f64,
+    b: f64,
+    x: f64,
+    y: f64,
+    lower: *mut f64,
+    upper: *mut f64,
+) {
+    if !lower.is_null() && !upper.is_null() && core::ptr::eq(lower, upper) {
+        return;
+    }
+    let (lo, hi) = beta_inc_certified(a, b, x, y);
+    if !lower.is_null() && lower.is_aligned() {
+        unsafe { *lower = lo };
+    }
+    if !upper.is_null() && upper.is_aligned() {
+        unsafe { *upper = hi };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_student_t_sf_certified(t: f64, nu: f64) -> f64 {
+    student_t_sf_certified(t, nu)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_student_t_cdf_certified(t: f64, nu: f64) -> f64 {
+    student_t_cdf_certified(t, nu)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_student_t_quantile_certified(p: f64, nu: f64) -> f64 {
+    student_t_quantile_certified(p, nu)
+}
+
 /* --- v0.3.0: Rank-invariant bit-exact superaccumulator (ReproAcc) --- */
 
 #[unsafe(no_mangle)]
@@ -4276,6 +4358,247 @@ pub unsafe extern "C" fn rgsafemath_spd_solve_refine_cm(
             RGSAFEMATH_OK
         }
         Err(err) => gev_status(err),
+    }
+}
+
+/// Opaque Cholesky factor of `A + shift I`.
+pub struct RgsafemathSpdFactor(SpdFactor);
+
+fn storage_order(order: i32) -> Result<StorageOrder, i32> {
+    match order {
+        0 => Ok(StorageOrder::RowMajor),
+        1 => Ok(StorageOrder::ColMajor),
+        _ => Err(RGSAFEMATH_ERR_INVALID_ARG),
+    }
+}
+
+fn spd_status(err: SpdFactorError) -> i32 {
+    match err {
+        SpdFactorError::Shape => RGSAFEMATH_ERR_SHAPE,
+        SpdFactorError::Pivot { .. } => RGSAFEMATH_ERR_PIVOT,
+        SpdFactorError::NonFinite { .. } => RGSAFEMATH_ERR_INVALID_ARG,
+    }
+}
+
+/// # Safety
+/// `factor` is null or a live handle.
+unsafe fn spd_factor<'a>(factor: *const RgsafemathSpdFactor) -> Result<&'a SpdFactor, i32> {
+    match unsafe { factor.as_ref() } {
+        Some(factor) => Ok(&factor.0),
+        None => Err(RGSAFEMATH_ERR_INVALID_ARG),
+    }
+}
+
+/// # Safety
+/// `a` addresses `n * n` readable values and `shifts` addresses `n_shifts` of them. `out`
+/// is writable. `out_column` and `out_value` are null or writable.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_new(
+    a: *const f64,
+    n: usize,
+    order: i32,
+    shifts: *const f64,
+    n_shifts: usize,
+    out: *mut *mut RgsafemathSpdFactor,
+    out_column: *mut usize,
+    out_value: *mut f64,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    unsafe { *out = core::ptr::null_mut() };
+    let run = || {
+        let order = storage_order(order)?;
+        let nn = n.checked_mul(n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let a = unsafe { view_f64(a, nn) }?;
+        let shifts = match unsafe { view_f64(shifts, n_shifts) }? {
+            [] => &[0.0],
+            shifts => shifts,
+        };
+        SpdFactor::factor_with_shifts(a, n, order, shifts).map_err(|err| {
+            if let SpdFactorError::Pivot { column, value } = err {
+                if !out_column.is_null() && out_column.is_aligned() {
+                    unsafe { *out_column = column };
+                }
+                if !out_value.is_null() && out_value.is_aligned() {
+                    unsafe { *out_value = value };
+                }
+            }
+            spd_status(err)
+        })
+    };
+    match run() {
+        Ok(factor) => {
+            unsafe { *out = Box::into_raw(Box::new(RgsafemathSpdFactor(factor))) };
+            RGSAFEMATH_OK
+        }
+        Err(rc) => rc,
+    }
+}
+
+/// # Safety
+/// `factor` is null or a live handle, which this call ends.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_free(factor: *mut RgsafemathSpdFactor) {
+    if !factor.is_null() {
+        drop(unsafe { Box::from_raw(factor) });
+    }
+}
+
+/// # Safety
+/// `factor` is null, which gives 0, or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_dim(factor: *const RgsafemathSpdFactor) -> usize {
+    unsafe { spd_factor(factor) }.map_or(0, SpdFactor::dimension)
+}
+
+/// # Safety
+/// `factor` is null, which gives a NaN, or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_shift(factor: *const RgsafemathSpdFactor) -> f64 {
+    unsafe { spd_factor(factor) }.map_or(f64::NAN, SpdFactor::shift)
+}
+
+/// # Safety
+/// `factor` is null, which gives a NaN, or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_log_det(factor: *const RgsafemathSpdFactor) -> f64 {
+    unsafe { spd_factor(factor) }.map_or(f64::NAN, SpdFactor::log_det)
+}
+
+/// # Safety
+/// `factor` is null, which gives a NaN, or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_cond_one(factor: *const RgsafemathSpdFactor) -> f64 {
+    unsafe { spd_factor(factor) }.map_or(f64::NAN, SpdFactor::cond_one_norm)
+}
+
+/// # Safety
+/// `factor` is null or a live handle. `out` addresses `dim * dim` writable values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_lower(
+    factor: *const RgsafemathSpdFactor,
+    out: *mut f64,
+    order: i32,
+) -> i32 {
+    let run = || Ok(unsafe { spd_factor(factor) }?.lower(storage_order(order)?));
+    match run() {
+        Ok(lower) => unsafe { store_f64(out, &lower) },
+        Err(rc) => rc,
+    }
+}
+
+/// # Safety
+/// `factor` is null or a live handle. `out` addresses `dim * dim` writable values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_inverse(
+    factor: *const RgsafemathSpdFactor,
+    out: *mut f64,
+) -> i32 {
+    match unsafe { spd_factor(factor) }.and_then(|factor| factor.inverse().map_err(spd_status)) {
+        Ok(inverse) => unsafe { store_f64(out, &inverse) },
+        Err(rc) => rc,
+    }
+}
+
+type SpdSolve = fn(&SpdFactor, &mut [f64], usize, StorageOrder) -> Result<(), SpdFactorError>;
+
+/// Moves `b` to `x` and runs `solve` there.
+///
+/// # Safety
+/// `factor` is null or a live handle. `b` addresses `dim * nrhs` readable values and `x` as
+/// many writable ones.
+unsafe fn spd_solve(
+    factor: *const RgsafemathSpdFactor,
+    b: *const f64,
+    x: *mut f64,
+    nrhs: usize,
+    order: i32,
+    solve: SpdSolve,
+) -> i32 {
+    let run = || {
+        let factor = unsafe { spd_factor(factor) }?;
+        let order = storage_order(order)?;
+        let len = factor
+            .dimension()
+            .checked_mul(nrhs)
+            .ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        f64_span(b, len)?;
+        f64_span_mut(x, len)?;
+        if len > 0 {
+            unsafe { core::ptr::copy(b, x, len) };
+        }
+        solve(factor, unsafe { view_f64_mut(x, len) }?, nrhs, order).map_err(spd_status)
+    };
+    run().err().unwrap_or(RGSAFEMATH_OK)
+}
+
+/// # Safety
+/// `factor` is null or a live handle. `b` addresses `dim * nrhs` readable values and `x` as
+/// many writable ones; both may be the same.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_forward(
+    factor: *const RgsafemathSpdFactor,
+    b: *const f64,
+    x: *mut f64,
+    nrhs: usize,
+    order: i32,
+) -> i32 {
+    unsafe { spd_solve(factor, b, x, nrhs, order, SpdFactor::forward) }
+}
+
+/// # Safety
+/// Same as [`rgsafemath_spd_factor_forward`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_backward(
+    factor: *const RgsafemathSpdFactor,
+    b: *const f64,
+    x: *mut f64,
+    nrhs: usize,
+    order: i32,
+) -> i32 {
+    unsafe { spd_solve(factor, b, x, nrhs, order, SpdFactor::backward) }
+}
+
+/// # Safety
+/// Same as [`rgsafemath_spd_factor_forward`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_solve(
+    factor: *const RgsafemathSpdFactor,
+    b: *const f64,
+    x: *mut f64,
+    nrhs: usize,
+    order: i32,
+) -> i32 {
+    unsafe { spd_solve(factor, b, x, nrhs, order, SpdFactor::solve) }
+}
+
+/// # Safety
+/// `a` addresses `n * n` readable values. `out` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_proves_positive_definite(
+    a: *const f64,
+    n: usize,
+    order: i32,
+    shift: f64,
+    out: *mut i32,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let run = || {
+        let order = storage_order(order)?;
+        let nn = n.checked_mul(n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let a = unsafe { view_f64(a, nn) }?;
+        proves_positive_definite(a, n, order, shift).map_err(spd_status)
+    };
+    match run() {
+        Ok(proved) => {
+            unsafe { *out = i32::from(proved) };
+            RGSAFEMATH_OK
+        }
+        Err(rc) => rc,
     }
 }
 

@@ -281,3 +281,33 @@ sm.dispatcher_reset()
 
 The wheel ships =rgsafemath/py.typed= and =rgsafemath/__init__.pyi=.
 Type checkers like mypy and pyright resolve all exported kernels from that stub.
+
+* Pyodide
+
+The Python extension is a supported =wasm32-unknown-emscripten= target.
+=scripts/build_pyodide_wheel.sh= also builds the core for
+=wasm32-unknown-unknown=.
+That core is built with =std= and without it.
+It writes a PEP 783 wheel for Pyodide 314.
+The platform tag is =cp314-cp314-pyemscripten_2026_0_wasm32=.
+That tag already names CPython 3.14.
+An abi3 wheel would not load on any other Pyodide.
+Micropip installs the wheel in the browser or in Node.
+The build uses Rust 1.93 or newer and the Pyodide cross environment.
+The driver is CPython 3.14 already present in the environment.
+=bash scripts/check_pyodide.sh= loads that wheel in Pyodide 314 and compares the
+kernels with a native build.
+
+The =par= feature is refused on the whole wasm family.
+=wasm32-unknown-unknown= cannot spawn a thread.
+Pyodide will not load a pthread side module.
+The sequential kernels run on both.
+=Instant::now= is not called on =wasm32-unknown-unknown=.
+The product bits do not depend on that clock.
+The kernels match the native build on the agreement set.
+
+CUDA and HIP are not in the WebAssembly build.
+=register_cuda_ops= and a CUDA =register_xla_ffi= raise =RuntimeError= before
+any library search.
+A stable library that reports CUDA is refused the same way.
+The call does not copy device buffers to the host and does not invent a result.

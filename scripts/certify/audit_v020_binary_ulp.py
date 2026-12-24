@@ -46,6 +46,13 @@ TRIG_GRID = [
     *-geom(1e-12, 1e6, 1500),
     *(sign * 2.0**k for sign in (1, -1) for k in range(54)),
 ]
+# The last tail and the last density above 0 are at 38.48 and 38.57.
+NORMAL_GRID = [
+    *lin(-8.3, 0.0, 1000),
+    *geom(1e-12, 0.7, 500),
+    *lin(0.7, 38.0, 3000),
+    *lin(38.0, 38.6, 500),
+]
 SINHC_GRID = [*geom(1e-8, 1.0, 1500), *lin(1.0, 715.0, 2500)]
 
 GRIDS = {
@@ -96,6 +103,24 @@ GRIDS = {
         *lin(0.1, 0.85, 1500),
         *lin(0.92, 30.0, 1500),
         *geom(30.0, 1e300, 500),
+    ],
+    # Between -18 and -2, the zeros of the function are close to binary64 numbers.
+    "ln_gamma_certified": [
+        *geom(5e-324, 0.5, 1000),
+        *lin(0.5, 3.0, 2000),
+        *lin(3.0, 20.0, 1500),
+        *geom(20.0, 2.5e305, 1000),
+        *-geom(5e-324, 0.5, 500),
+        *lin(-0.999, -0.5, 500),
+        *lin(-1.999, -1.001, 500),
+        *-geom(18.01, 1e12 + 0.5, 1000),  # no integer, which would be a pole
+    ],
+    "normal_sf_certified": NORMAL_GRID,
+    "normal_pdf_certified": NORMAL_GRID,
+    "normal_quantile_certified": [
+        *geom(5e-324, 1e-3, 2000),
+        *lin(1e-3, 0.999, 3000),
+        *(1.0 - geom(1e-15, 1e-3, 500)),
     ],
     "log_add_exp_certified": [
         (1000.0, 1000.0),

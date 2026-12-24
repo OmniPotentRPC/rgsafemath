@@ -1,0 +1,1511 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
+//! Functions behind error bars and tests, on double-double arithmetic (`no_std`, no
+//! `libm` dependency).
+//!
+//! - [`ln_gamma_certified`]: `ln |Gamma(x)|` for every real `x`
+//! - [`normal_cdf_certified`], [`normal_sf_certified`] and [`normal_pdf_certified`]: the
+//!   probability below `x`, the one above it, and the density of the standard normal
+//!   distribution
+//! - [`normal_quantile_certified`] and [`normal_isf_certified`]: their inverses, from the
+//!   probability below or above
+//! - [`ln_beta_certified`]: `ln B(a, b)` for nonnegative arguments
+//! - [`beta_inc_certified`]: both tails of the regularized incomplete beta function
+//! - [`student_t_sf_certified`], [`student_t_cdf_certified`] and
+//!   [`student_t_quantile_certified`]: the Student t distribution for a real number of
+//!   degrees of freedom
+//!
+//! The error quoted with each function is the largest one found by a random search,
+//! re-evaluated against 256-bit values. It is a measurement, not a proved bound. Output
+//! bits do not depend on the architecture, nor on whether an FMA runs in hardware.
+//!
+//! # Choice of the methods
+//!
+//! **Gamma function.** The recurrence leads to an argument within 1/2 of 2, where the
+//! power series about 2 has both zeros as exact factors. The formula of Lanczos (1964,
+//! <https://doi.org/10.1137/0701008>) and Stirling's series after an upward shift (Hare
+//! 1997, <https://doi.org/10.1006/jagm.1997.0881>) subtract rounded terms of the size of 1
+//! there, which leaves no relative accuracy. Rational fits with the same factors exist
+//! (Cody and Hillstrom 1967, <https://doi.org/10.2307/2004160>). Here the coefficients
+//! `(zeta(k) - 1) / k` fall like `2^-k`, so a polynomial of degree 24 has a relative error
+//! of 5e-23 and needs no division. Stirling's series takes over at 8.
+//!
+//! **Normal distribution.** `erfc(x / sqrt(2)) / 2` loses up to 700 ULP in the tail, because
+//! the rounding error of `x / sqrt(2)` grows by the factor `x^2`. The kernels of
+//! [`crate::special`] therefore run on the exact `x^2 / 2` and on `x / sqrt(2)` in
+//! double-double. The quantile starts from the algorithm AS 241 of Wichura (1988,
+//! <https://doi.org/10.2307/2347330>), which has a relative error of 1e-16 down to the
+//! smallest subnormal probability. One Newton step with a residual in double-double then
+//! suffices, where a start value with fewer digits needs a step of higher order.
+//!
+//! **Beta function.** The three large logarithms in
+//! `ln Gamma(a) + ln Gamma(b) - ln Gamma(a + b)` cancel. Stirling's formula for them is
+//! combined by hand, so that their large parts cancel before they are rounded, and a
+//! divided difference gives what is left of its correction series. DiDonato and Morris
+//! (1992, Algorithm 708, <https://doi.org/10.1145/131766.131776>) arrange the terms in the
+//! same way for 14 digits. The recurrence leads a small argument to 8.
+//!
+//! **Incomplete beta function.** Each tail has to keep its digits when it is small. For
+//! `b x <= 3` the power series in DiDonato and Morris gives `ln I_x`, and `-expm1` of it is
+//! the other tail. Elsewhere the tail on the side of `x` away from the mean is formed, and
+//! the other one is its complement, which is not small. For `a < 12` a power series with
+//! positive terms gives the lower tail. In the other cases the tail is the integral of the
+//! density over the logarithm of the odds. The integrand is analytic, so a Gauss-Legendre
+//! rule converges geometrically (Trefethen 2008, <https://doi.org/10.1137/060659831>), and
+//! one fixed number of nodes serves every pair of parameters. A continued fraction (Lentz
+//! 1976, <https://doi.org/10.1364/AO.15.000668>) takes more and more terms next to the mean
+//! as the parameters grow. The uniform asymptotic expansion that replaces it there (Temme
+//! 1987, <https://doi.org/10.1137/0518118>) needs many coefficients for more than 16 digits.
+//!
+//! **Student t distribution.** The tail above `t > 0` is `I_x(nu / 2, 1 / 2) / 2` at
+//! `x = nu / (nu + t^2)`. The same code runs on `x` and `1 - x` in double-double. The
+//! quantile solves `ln P(T > t) = ln q` for `ln t` by Newton's method with a residual in
+//! double-double. It starts from Hill (1970, Algorithm 396,
+//! <https://doi.org/10.1145/355598.355600>), and for `nu < 3` from the first terms of the
+//! power series.
+
+// `!(x > 0)` is true when `x` is NaN, and that is how a domain check refuses NaN.
+// The reversed comparison is false for NaN, so the tests stay in this form.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
+
+use crate::eft::{fma_dispatch, fma_f64, two_prod_fma};
+use crate::elem::{
+    PI_2_HI, abs_f64, copysign_f64, exp_fine_unscaled, exp_inline, expm1_dd, expm1_inline, ln_dd,
+    ln_inline, ln_reduce, ln1p_dd, pow2_normal, scale_pow2_exact_or_ro,
+};
+use crate::lanes::{fast_two_sum, two_sum};
+use crate::siam::sqrt_f64;
+use crate::special::{
+    INV_SQRT_PI_HI, abs_sinpi_dd, dd_add, dd_div, dd_mul, erf_ratio_dd, erfcx_pos_dd, exp_minus_dd,
+    horner_dd,
+};
+
+/// An unevaluated sum `hi + lo`.
+type Dd = (f64, f64);
+
+const TWO_M60: f64 = f64::from_bits(0x3c30_0000_0000_0000);
+
+/// `sum_k c[k] x^k` for a number of terms that is a multiple of 4, as four interleaved
+/// Horner schemes in `x^4`.
+#[inline(always)]
+fn polynomial<const N: usize>(c: &[u64; N], x: f64) -> f64 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let mut sums = [0.0; 4];
+    for row in c.as_chunks::<4>().0.iter().rev() {
+        for (sum, &bits) in sums.iter_mut().zip(row) {
+            *sum = fma_f64(*sum, x4, f64::from_bits(bits));
+        }
+    }
+    let low = fma_f64(sums[1], x, sums[0]);
+    let high = fma_f64(sums[3], x, sums[2]);
+    fma_f64(high, x2, low)
+}
+
+#[inline(always)]
+fn dd_sub(a: Dd, b: Dd) -> Dd {
+    dd_add(a, (-b.0, -b.1))
+}
+
+/// `ln(q + q_lo)` for a positive double-double value.
+#[inline(always)]
+fn ln_of_dd(q: Dd) -> Dd {
+    let (l, l_lo) = ln_dd(q.0);
+    (l, l_lo + q.1 / q.0)
+}
+
+// ============================================================================
+// 1. Logarithm of the gamma function
+// ============================================================================
+
+/// First coefficients of `ln Gamma(2 + z)` to ~106 bits: `1 - gamma` and
+/// `(-1)^k (zeta(k) - 1) / k`.
+const LN_GAMMA_HEAD: [(u64, u64); 4] = [
+    (0x3fdb_0ee6_0720_93ce, 0x3c56_cb90_701f_bfab), // z^1
+    (0x3fd4_a34c_c4a6_0fa6, 0x3c71_873d_8912_200c), // z^2
+    (0xbfb1_3e00_1a55_7607, 0x3c5f_b68b_e2f8_821f), // z^3
+    (0x3f95_1322_ac7d_8483, 0x3c3a_fc89_088c_b729), // z^4
+];
+/// Minimax coefficients of the remaining terms on `|z| <= 1/2`, fitted with the ones above
+/// held at their exact values (`scripts/certify/kernel_tables_derive.py`).
+const LN_GAMMA_TAIL: [u64; 20] = [
+    0xbf7e_404f_c218_f5f1, // z^5
+    0x3f67_add6_eadb_6c29, // z^6
+    0xbf53_8ac5_c2bf_8f38, // z^7
+    0x3f40_b36a_f863_a115, // z^8
+    0xbf2d_3fd4_c76b_2f03, // z^9
+    0x3f1a_127b_0f0b_8099, // z^10
+    0xbf07_8de5_be5c_ca1c, // z^11
+    0x3ef5_80dc_f27b_68ae, // z^12
+    0xbee3_cbc9_29a6_1c07, // z^13
+    0x3ed2_5979_6698_af3a, // z^14
+    0xbec1_1b38_3eac_b0b6, // z^15
+    0x3eb0_0668_7222_9013, // z^16
+    0xbe9e_23fa_a290_4972, // z^17
+    0x3e8c_7202_33c8_c8b9, // z^18
+    0xbe7b_192c_083a_07b5, // z^19
+    0x3e69_dee2_5cd7_3c11, // z^20
+    0xbe56_e125_a19d_4e06, // z^21
+    0x3e44_f4d9_c586_7e1f, // z^22
+    0xbe3f_48c5_cd01_5b69, // z^23
+    0x3e30_4481_a870_8910, // z^24
+];
+
+/// `1/12` to ~106 bits, the first coefficient of the correction `mu(x)` of Stirling's
+/// formula in odd powers of `1/x`.
+const STIRLING_FIRST_HI: f64 = f64::from_bits(0x3fb5_5555_5555_5555);
+const STIRLING_FIRST_LO: f64 = f64::from_bits(0x3c55_5555_5555_5555);
+/// Minimax coefficients of the terms that follow, for `x >= 8`
+/// (`scripts/certify/kernel_tables_derive.py`).
+const STIRLING_TAIL: [u64; 8] = [
+    0xbf66_c16c_16c1_6c12, // x^-3
+    0x3f4a_01a0_1a00_ffcc, // x^-5
+    0xbf43_8138_11b8_3b61, // x^-7
+    0x3f4b_951b_b605_08c7, // x^-9
+    0xbf5f_69c0_6672_774e, // x^-11
+    0x3f7a_2695_b2b8_fb48, // x^-13
+    0xbf9c_73b6_8120_5858, // x^-15
+    0x3fbc_54b7_4e7b_7f52, // x^-17
+];
+
+/// `ln(2 pi) / 2` to ~106 bits.
+const HALF_LN_2PI_HI: f64 = f64::from_bits(0x3fed_67f1_c864_beb5);
+const HALF_LN_2PI_LO: f64 = f64::from_bits(0xbc86_5b5a_1b7f_f5df);
+/// `ln(pi / 2) / 2` to ~106 bits.
+const HALF_LN_HALF_PI_HI: f64 = f64::from_bits(0x3fcc_e6bb_25aa_1316);
+const HALF_LN_HALF_PI_LO: f64 = f64::from_bits(0xbc5d_cd49_c8e5_aff6);
+
+/// The largest argument whose `ln Gamma` rounds to a finite binary64 number.
+const LN_GAMMA_MAX_ARGUMENT: f64 = f64::from_bits(0x7f57_54d9_278b_51a7);
+
+/// `ln Gamma(2 + z)` for `|z| <= 1/2`, with `z` as an exact factor.
+///
+/// The terms up to `z^4` keep their low parts. What follows is below 0.2% of the result.
+#[inline(always)]
+fn ln_gamma_near_two(z: f64) -> Dd {
+    let [c1, c2, c3, c4] = LN_GAMMA_HEAD.map(|(hi, lo)| (f64::from_bits(hi), f64::from_bits(lo)));
+    let (y, y_lo) = fast_two_sum(c4.0, z * polynomial(&LN_GAMMA_TAIL, z));
+    let mut y = (y, y_lo + c4.1);
+    for c in [c3, c2, c1] {
+        y = horner_dd(y, (z, 0.0), c);
+    }
+    dd_mul(y, (z, 0.0))
+}
+
+/// `mu(x) = ln Gamma(x) - (x - 1/2) ln(x) + x - ln(2 pi) / 2` for `x >= 8`, where it is at
+/// most 0.0105. The absolute error is about `2^-70`.
+#[inline(always)]
+fn stirling_correction(x: Dd) -> Dd {
+    let r = dd_div((1.0, 0.0), x);
+    let (first, first_lo) = dd_mul(r, (STIRLING_FIRST_HI, STIRLING_FIRST_LO));
+    let w = r.0 * r.0;
+    (first, first_lo + r.0 * w * polynomial(&STIRLING_TAIL, w))
+}
+
+/// `c + mu` for a constant `c` of at least 0.1 in magnitude.
+#[inline(always)]
+fn add_correction((c, c_lo): Dd, (mu, mu_lo): Dd) -> Dd {
+    let (s, s_lo) = fast_two_sum(c, mu);
+    (s, s_lo + (c_lo + mu_lo))
+}
+
+/// `x (ln(x) - 1)` and `ln(x)` for `x >= 8`.
+///
+/// Every partial sum of Stirling's formula that starts with the product is smaller than
+/// the product, so none of them overflows before the result does.
+#[inline(always)]
+fn stirling_main(x: f64) -> (Dd, Dd) {
+    let l = ln_dd(x);
+    let (m, m_lo) = fast_two_sum(l.0, -1.0);
+    (dd_mul((x, 0.0), (m, m_lo + l.1)), l)
+}
+
+/// `ln Gamma(x)` for `x >= 8`.
+#[inline(always)]
+fn ln_gamma_stirling(x: f64) -> Dd {
+    let (main, l) = stirling_main(x);
+    let sum = dd_add(main, (-0.5 * l.0, -0.5 * l.1));
+    let constant = (HALF_LN_2PI_HI, HALF_LN_2PI_LO);
+    dd_add(sum, add_correction(constant, stirling_correction((x, 0.0))))
+}
+
+/// `ln |Gamma(x)|` for `-18 < x < 8` and `|x| >= 2^-60`, infinite at a pole.
+///
+/// The recurrence `Gamma(x + 1) = x Gamma(x)` leads to an argument within 1/2 of 2. All of its
+/// factors but `1 + z` are binary64 numbers, and one logarithm takes their product.
+#[inline(always)]
+fn ln_gamma_shifted(x: f64) -> Dd {
+    let mut q = (1.0, 0.0);
+    if x >= 1.5 {
+        // Gamma(x) = (x - 1) (x - 2) ... f Gamma(f) with f in [1.5, 2.5)
+        let mut f = x;
+        while f >= 2.5 {
+            f -= 1.0;
+            q = dd_mul(q, (f, 0.0));
+        }
+        let near_two = ln_gamma_near_two(f - 2.0);
+        return if x < 2.5 {
+            near_two
+        } else {
+            dd_add(ln_of_dd(q), near_two)
+        };
+    }
+    // Gamma(x) = Gamma(2 + z) / (x (x + 1) ... (z + 1))
+    let mut z = x;
+    while z < -0.5 {
+        q = dd_mul(q, (z, 0.0));
+        z += 1.0;
+    }
+    if z == 0.0 {
+        return (f64::INFINITY, 0.0);
+    }
+    if z < 0.5 {
+        q = dd_mul(q, (z, 0.0));
+    } else {
+        z -= 1.0;
+    }
+    q = dd_mul(q, two_sum(1.0, z));
+    dd_sub(
+        ln_gamma_near_two(z),
+        ln_of_dd(if q.0 < 0.0 { (-q.0, -q.1) } else { q }),
+    )
+}
+
+/// `ln |Gamma(x)|` for `x <= -18` from `Gamma(-y) Gamma(y) = -pi / (y sin(pi y))`, infinite
+/// at a pole.
+#[inline(always)]
+fn ln_gamma_reflected(x: f64) -> Dd {
+    let y = -x;
+    // From 2^52 on, every binary64 number is an integer.
+    let s = if y < 4_503_599_627_370_496.0 {
+        abs_sinpi_dd(y)
+    } else {
+        (0.0, 0.0)
+    };
+    if s.0 == 0.0 {
+        return (f64::INFINITY, 0.0);
+    }
+    let (main, l) = stirling_main(y);
+    let sum = dd_add(dd_add(main, (0.5 * l.0, 0.5 * l.1)), ln_of_dd(s));
+    let constant = (-HALF_LN_HALF_PI_HI, -HALF_LN_HALF_PI_LO);
+    let (hi, lo) = dd_add(sum, add_correction(constant, stirling_correction((y, 0.0))));
+    (-hi, -lo)
+}
+
+/// Body of [`ln_gamma_certified`].
+#[inline(always)]
+fn ln_gamma_inline(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x > LN_GAMMA_MAX_ARGUMENT || x == 0.0 {
+        return f64::INFINITY;
+    }
+    let (hi, lo) = if x >= 8.0 {
+        ln_gamma_stirling(x)
+    } else if abs_f64(x) < TWO_M60 {
+        // Gamma(x) = 1 / x to 2^-60
+        let (l, l_lo) = ln_dd(abs_f64(x));
+        (-l, -l_lo)
+    } else if x > -18.0 {
+        ln_gamma_shifted(x)
+    } else {
+        ln_gamma_reflected(x)
+    };
+    hi + lo
+}
+
+fma_dispatch! {
+    /// Logarithm of the absolute value of the gamma function, `ln |Gamma(x)|`, for every
+    /// real `x`. It is infinite at zero and at the negative integers.
+    ///
+    /// The largest error found is `0.506 ULP`, next to the zeros at 1 and 2 too. Below
+    /// `x = -2` the function has two zeros between any two poles. There an absolute error
+    /// of `2^-63` (`1.1e-19`) comes on top.
+    pub fn ln_gamma_certified(x: f64) -> f64 => ln_gamma_inline;
+}
+
+// ============================================================================
+// 2. Normal distribution
+// ============================================================================
+
+/// `1 / sqrt(2)` to ~106 bits.
+const INV_SQRT_2_HI: f64 = f64::from_bits(0x3fe6_a09e_667f_3bcd);
+const INV_SQRT_2_LO: f64 = f64::from_bits(0xbc8b_dd34_13b2_6456);
+/// `1 / sqrt(2 pi)` to ~106 bits.
+const INV_SQRT_2PI_HI: f64 = f64::from_bits(0x3fd9_8845_33d4_3651);
+const INV_SQRT_2PI_LO: f64 = f64::from_bits(0xbc7c_bc0d_30eb_fd15);
+
+/// Numerator and denominator of the algorithm AS 241 (PPND16) of Wichura (1988,
+/// <https://doi.org/10.2307/2347330>) for `|p - 1/2| <= 0.425`, with
+/// `r = 0.425^2 - (p - 1/2)^2`.
+const QUANTILE_CENTER: [[u64; 8]; 2] = [
+    [
+        0x400b_18d9_1e9e_ef75, // r^0
+        0x4060_a488_8b1a_436e, // r^1
+        0x409e_ce5d_2213_c0cc, // r^2
+        0x40ca_d1d8_cd4e_e71d, // r^3
+        0x40e6_6c3e_869b_752a, // r^4
+        0x40f0_6c1c_55b7_8f20, // r^5
+        0x40e0_52d2_6b2e_45e4, // r^6
+        0x40a3_9a29_6f7d_925e, // r^7
+    ],
+    [
+        0x3ff0_0000_0000_0000, // r^0
+        0x4045_281b_386e_1ab5, // r^1
+        0x4085_797e_fdc8_b3f7, // r^2
+        0x40b5_1232_2e75_c89f, // r^3
+        0x40d4_b772_d5d6_5266, // r^4
+        0x40e3_317c_aa64_f4be, // r^5
+        0x40dc_0e45_7cb1_ae76, // r^6
+        0x40b4_6a7e_ca98_4b69, // r^7
+    ],
+];
+/// The same for smaller tail probabilities `t >= exp(-25)`, with
+/// `r = sqrt(-ln(t)) - 1.6`.
+const QUANTILE_MIDDLE: [[u64; 8]; 2] = [
+    [
+        0x3ff6_c665_fde9_526a, // r^0
+        0x4012_8577_48ca_b19b, // r^1
+        0x4017_13f7_1462_256a, // r^2
+        0x400d_2ecb_1a3d_02c4, // r^3
+        0x3ff4_53cc_0853_75b2, // r^4
+        0x3fce_f2ab_b9b8_5c37, // r^5
+        0x3f97_44eb_6c45_ec67, // r^6
+        0x3f49_615a_c0b7_ace9, // r^7
+    ],
+    [
+        0x3ff0_0000_0000_0000, // r^0
+        0x4000_6cef_bb46_a449, // r^1
+        0x3ffa_d278_e652_6633, // r^2
+        0x3fe6_1292_f233_85c9, // r^3
+        0x3fc2_f512_3394_f040, // r^4
+        0x3f8f_207a_7eab_17bf, // r^5
+        0x3f41_f18c_bfdf_2728, // r^6
+        0x3e12_0d3f_6864_39e4, // r^7
+    ],
+];
+/// The same for `t < exp(-25)`, with `r = sqrt(-ln(t)) - 5`.
+const QUANTILE_FAR: [[u64; 8]; 2] = [
+    [
+        0x401a_a1b1_c13e_e526, // r^0
+        0x4015_daea_6e87_5003, // r^1
+        0x3ffc_8ea6_461f_a445, // r^2
+        0x3fd2_fad9_3152_55cf, // r^3
+        0x3f9b_2b41_193b_4ee7, // r^4
+        0x3f54_5c19_0842_5345, // r^5
+        0x3efc_6ec6_cc59_e02a, // r^6
+        0x3e8a_fb74_d693_bf93, // r^7
+    ],
+    [
+        0x3ff0_0000_0000_0000, // r^0
+        0x3fe3_31d3_4fc7_d77f, // r^1
+        0x3fc1_86eb_1834_43fb, // r^2
+        0x3f8e_76f9_3215_462a, // r^3
+        0x3f49_c8bc_979d_c5d7, // r^4
+        0x3ef3_5c2c_4963_74bf, // r^5
+        0x3e83_1446_f740_b9e0, // r^6
+        0x3ce2_69bf_f1f8_c190, // r^7
+    ],
+];
+
+/// `N(r) / D(r)` from the coefficients of the numerator and the denominator.
+#[inline(always)]
+fn rational([n, d]: &[[u64; 8]; 2], r: f64) -> f64 {
+    polynomial(n, r) / polynomial(d, r)
+}
+
+/// The probability between 0 and `x`, `erf(x / sqrt(2)) / 2`, for `|x| <= 0.7`.
+#[inline(always)]
+fn normal_center_dd(x: f64) -> Dd {
+    let ratio = erf_ratio_dd(two_prod_fma(0.5 * x, x));
+    let half_inv_sqrt_2 = (0.5 * INV_SQRT_2_HI, 0.5 * INV_SQRT_2_LO);
+    dd_mul((x, 0.0), dd_mul(half_inv_sqrt_2, ratio))
+}
+
+/// The probability above `x`, `exp(-x^2 / 2) erfcx(x / sqrt(2)) / 2 = (hi + lo) * 2^m`,
+/// and `exp(-x^2 / 2) / 2^m`, for `0.5 < x <= 38.6`.
+#[inline(always)]
+fn normal_tail_dd(x: f64) -> (Dd, f64, i32) {
+    let (z, z_err) = two_prod_fma(x, INV_SQRT_2_HI);
+    let z_lo = fma_f64(x, INV_SQRT_2_LO, z_err);
+    let (w, w_lo) = erfcx_pos_dd(z);
+    // erfcx'(z) = 2 (z erfcx(z) - 1 / sqrt(pi))
+    let slope = 2.0 * fma_f64(z, w, -INV_SQRT_PI_HI);
+    let (e, m) = exp_minus_dd(two_prod_fma(0.5 * x, x));
+    let tail = dd_mul(e, (0.5 * w, 0.5 * fma_f64(z_lo, slope, w_lo)));
+    (tail, e.0, m)
+}
+
+/// Body of [`normal_sf_certified`].
+#[inline(always)]
+fn normal_sf_inline(x: f64) -> f64 {
+    let ax = abs_f64(x);
+    if ax < TWO_M60 {
+        return 0.5;
+    }
+    if ax <= 0.7 {
+        let (c, c_lo) = normal_center_dd(-x);
+        let (s, s_lo) = fast_two_sum(0.5, c);
+        return s + (s_lo + c_lo);
+    }
+    if x.is_nan() {
+        return x;
+    }
+    // The tail is below 2^-1075.
+    if x > 38.6 {
+        return 0.0;
+    }
+    // The tail is below 2^-54.
+    if x < -8.3 {
+        return 1.0;
+    }
+    let ((t, t_lo), _, m) = normal_tail_dd(ax);
+    if x > 0.0 {
+        return scale_pow2_exact_or_ro(t, t_lo, m);
+    }
+    let scale = pow2_normal(m);
+    let (s, s_lo) = fast_two_sum(1.0, -t * scale);
+    s + (s_lo - t_lo * scale)
+}
+
+fma_dispatch! {
+    /// Probability that a standard normal variable exceeds `x`,
+    /// `erfc(x / sqrt(2)) / 2`, down to subnormal underflow near `x = 38.5`. The largest
+    /// error found is `0.511 ULP`.
+    pub fn normal_sf_certified(x: f64) -> f64 => normal_sf_inline;
+}
+
+/// Body of [`normal_cdf_certified`].
+#[inline(always)]
+fn normal_cdf_inline(x: f64) -> f64 {
+    normal_sf_inline(-x)
+}
+
+fma_dispatch! {
+    /// Probability that a standard normal variable is below `x`. The same bits as
+    /// [`normal_sf_certified`] at `-x`.
+    pub fn normal_cdf_certified(x: f64) -> f64 => normal_cdf_inline;
+}
+
+/// Body of [`normal_pdf_certified`].
+#[inline(always)]
+fn normal_pdf_inline(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    // The density is below 2^-1075.
+    if abs_f64(x) > 38.6 {
+        return 0.0;
+    }
+    let (e, m) = exp_minus_dd(two_prod_fma(0.5 * x, x));
+    let (d, d_lo) = dd_mul(e, (INV_SQRT_2PI_HI, INV_SQRT_2PI_LO));
+    scale_pow2_exact_or_ro(d, d_lo, m)
+}
+
+fma_dispatch! {
+    /// Density of the standard normal distribution, `exp(-x^2 / 2) / sqrt(2 pi)`. The
+    /// largest error found is `0.502 ULP`.
+    pub fn normal_pdf_certified(x: f64) -> f64 => normal_pdf_inline;
+}
+
+/// `|x|` for `q = |p - 1/2|` and the smaller tail probability `t = 1/2 - q`, with a
+/// relative error of about 1e-16.
+#[inline(always)]
+fn normal_quantile_start(q: f64, t: f64) -> f64 {
+    if q <= 0.425 {
+        return q * rational(&QUANTILE_CENTER, 0.180_625 - q * q);
+    }
+    let r = sqrt_f64(-ln_inline(t));
+    if r <= 5.0 {
+        rational(&QUANTILE_MIDDLE, r - 1.6)
+    } else {
+        rational(&QUANTILE_FAR, r - 5.0)
+    }
+}
+
+/// Body of [`normal_quantile_certified`].
+#[inline(always)]
+fn normal_quantile_inline(p: f64) -> f64 {
+    if !(p > 0.0 && p < 1.0) {
+        return if p == 0.0 {
+            f64::NEG_INFINITY
+        } else if p == 1.0 {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        };
+    }
+    // t is exact for every p, and the difference for t >= 1/4.
+    let signed = p - 0.5;
+    let q = abs_f64(signed);
+    let t = if signed < 0.0 { p } else { 1.0 - p };
+    let x = normal_quantile_start(q, t);
+    // One Newton step. Its error is about x^3 1e-32.
+    let step = if t >= 0.25 {
+        let (c, c_lo) = normal_center_dd(x);
+        ((q - c) - c_lo) / (INV_SQRT_2PI_HI * exp_inline(-0.5 * x * x))
+    } else {
+        let ((s, s_lo), e, m) = normal_tail_dd(x);
+        // t / 2^m in two exact steps, because 2^-m can overflow.
+        let half = m / 2;
+        let t = t * pow2_normal(-half) * pow2_normal(half - m);
+        ((s - t) + s_lo) / (INV_SQRT_2PI_HI * e)
+    };
+    copysign_f64(x + step, signed)
+}
+
+fma_dispatch! {
+    /// Quantile of the standard normal distribution: the `x` with
+    /// `normal_cdf(x) = p`. It is infinite at 0 and 1, and NaN outside of `[0, 1]`. The
+    /// largest error found is `0.508 ULP`.
+    ///
+    /// For a probability near 1, use [`normal_isf_certified`] with the small tail
+    /// probability above `x`.
+    pub fn normal_quantile_certified(p: f64) -> f64 => normal_quantile_inline;
+}
+
+/// Body of [`normal_isf_certified`].
+#[inline(always)]
+fn normal_isf_inline(q: f64) -> f64 {
+    // A subtraction, so that the zero at q = 1/2 is +0.
+    0.0 - normal_quantile_inline(q)
+}
+
+fma_dispatch! {
+    /// The `x` that a standard normal variable exceeds with probability `q`, the inverse
+    /// of [`normal_sf_certified`]. The negative of [`normal_quantile_certified`] at `q`,
+    /// which keeps every digit of a small `q`.
+    pub fn normal_isf_certified(q: f64) -> f64 => normal_isf_inline;
+}
+
+// ============================================================================
+// 3. Beta function
+// ============================================================================
+
+const ONE: Dd = (1.0, 0.0);
+const TWO_M7: f64 = 0.007_812_5;
+const TWO_80: f64 = f64::from_bits(0x44f0_0000_0000_0000);
+
+/// `1/3` to ~106 bits.
+const ONE_THIRD_HI: f64 = f64::from_bits(0x3fd5_5555_5555_5555);
+const ONE_THIRD_LO: f64 = f64::from_bits(0x3c75_5555_5555_5555);
+
+/// `(-1)^k / k` for `k = 5..=12`, the coefficients of `u - ln(1 + u)`.
+const LN1P_GAP_TAIL: [u64; 8] = {
+    let mut c = [0; 8];
+    let mut i = 0;
+    while i < 8 {
+        let inverse = 1.0 / (i + 5) as f64;
+        c[i] = (if i % 2 == 0 { -inverse } else { inverse }).to_bits();
+        i += 1;
+    }
+    c
+};
+
+/// `a / b` for two binary64 numbers. Unlike [`dd_div`] it cannot overflow before the
+/// quotient does.
+#[inline(always)]
+fn quotient(a: f64, b: f64) -> Dd {
+    let q = a / b;
+    fast_two_sum(q, fma_f64(-q, b, a) / b)
+}
+
+/// `u - ln(1 + u)` for `|u| <= 2^-7`. The degree-12 tail sits below the last place of
+/// the double-double value.
+#[inline(always)]
+fn ln1p_gap_series(u: Dd) -> Dd {
+    let y = fast_two_sum(0.25, u.0 * polynomial(&LN1P_GAP_TAIL, u.0));
+    let y = horner_dd(y, u, (-ONE_THIRD_HI, -ONE_THIRD_LO));
+    let y = horner_dd(y, u, (0.5, 0.0));
+    dd_mul(dd_mul(u, u), y)
+}
+
+/// `ln(x)` for a positive double-double value. The extra residual makes this finer than
+/// [`ln_dd`], which stops at the table term.
+#[inline(always)]
+fn ln_fine(x: Dd) -> Dd {
+    let (t, t_lo, r) = ln_reduce(x.0);
+    let r_lo = x.1 / x.0 * (1.0 + r);
+    let (gap, gap_lo) = ln1p_gap_series((r, r_lo));
+    let (s, s_lo) = two_sum(t, r);
+    let (l, l_lo) = two_sum(s, -gap);
+    fast_two_sum(l, l_lo + (s_lo + (r_lo + (t_lo - gap_lo))))
+}
+
+/// `ln(v)` for `v = 1 + u`, with a small relative error for a small `u` too.
+#[inline(always)]
+fn ln1p_fine(u: Dd, v: Dd) -> Dd {
+    if abs_f64(u.0) <= TWO_M7 {
+        dd_sub(u, ln1p_gap_series(u))
+    } else {
+        ln_fine(v)
+    }
+}
+
+/// `mu(c) - mu(s)` for `s = c + a >= c >= 8` and `h = a / c`, where `mu` is the correction
+/// that [`stirling_correction`] returns.
+///
+/// `1/c - 1/s = h / s` is a factor of the difference. The other one comes from Horner's
+/// scheme for the divided difference of a polynomial.
+#[inline(always)]
+fn stirling_correction_drop(c: Dd, s: Dd, h: Dd) -> Dd {
+    let d = dd_div(h, s);
+    let (r, t) = (1.0 / c.0, 1.0 / s.0);
+    let (p, q) = (r * r, t * t);
+    let (mut value, mut slope) = (0.0, 0.0);
+    for &bits in STIRLING_TAIL.iter().rev() {
+        slope = fma_f64(slope, q, value);
+        value = fma_f64(value, p, f64::from_bits(bits));
+    }
+    slope = fma_f64(slope, q, value);
+    let tail = d.0 * (value * p + t * (r + t) * slope);
+    let (first, first_lo) = dd_mul(d, (STIRLING_FIRST_HI, STIRLING_FIRST_LO));
+    (first, first_lo + tail)
+}
+
+/// `ln Gamma(b) - ln Gamma(a + b)` for `0 < a < 8` and `b >= min(a, 1)`. The large terms
+/// cancel before they are rounded, so the difference keeps its leading digits.
+///
+/// Stirling's formula gives the difference at `c >= 8`, with its large terms cancelled by
+/// hand. The recurrence leads there from a smaller `b`: with `q = b (b + 1) ... (c - 1)`
+/// and `q + delta` as the same product for `a + b`, `ln(1 + delta / q)` is left to add. No
+/// term of `delta` is negative.
+#[inline(always)]
+fn ln_gamma_drop(b: f64, a: f64) -> Dd {
+    let a = (a, 0.0);
+    if b > TWO_80 {
+        // The next term a (a - 1) / (2 b) is below the last place of a double-double
+        // value of size `a`: `b` exceeds 2^80 and `a` is below 8.
+        let l = ln_fine((b, 0.0));
+        return dd_mul(a, (-l.0, -l.1));
+    }
+    let mut c = (b, 0.0);
+    let mut q = ONE;
+    let mut delta = (0.0, 0.0);
+    while c.0 < 8.0 {
+        delta = dd_add(dd_mul(delta, dd_add(c, a)), dd_mul(q, a));
+        q = dd_mul(q, c);
+        c = dd_add(c, ONE);
+    }
+    let h = dd_div(a, c);
+    let s = dd_add(c, a);
+    let (l, l_lo) = ln_fine(c);
+    let (m, m_lo) = fast_two_sum(l, -1.0);
+    let falling = dd_add(
+        dd_mul(dd_add(s, (-0.5, 0.0)), ln1p_fine(h, dd_add(ONE, h))),
+        dd_mul(a, (m, m_lo + l_lo)),
+    );
+    let drop = dd_sub(stirling_correction_drop(c, s, h), falling);
+    if b >= 8.0 {
+        return drop;
+    }
+    let ratio = dd_div(delta, q);
+    dd_add(drop, ln1p_fine(ratio, dd_add(ONE, ratio)))
+}
+
+/// `ln(a B(a, b))` for `0 < a < 8` and `a <= b`, which stays finite for `a -> 0`.
+#[inline(always)]
+fn ln_beta_times_small(a: f64, b: f64) -> Dd {
+    // ln Gamma(1 + a) is the negative of the second difference.
+    dd_sub(ln_gamma_drop(b, a), ln_gamma_drop(1.0, a))
+}
+
+/// `mu(a) + mu(b) - mu(a + b)` for `8 <= a <= b` and `h = a / b`, the correction of Stirling's
+/// formula for the beta function.
+#[inline(always)]
+fn beta_correction(a: f64, b: f64, h: Dd) -> Dd {
+    let mu = stirling_correction((a, 0.0));
+    if b > TWO_80 {
+        return mu;
+    }
+    dd_add(mu, stirling_correction_drop((b, 0.0), two_sum(b, a), h))
+}
+
+/// `ln B(a, b)` for `8 <= a <= b` and `a <= 2^1004`, from Stirling's formula with its large
+/// terms cancelled by hand. The terms that are left have the same sign.
+#[inline(always)]
+fn ln_beta_large(a: f64, b: f64) -> Dd {
+    let h = quotient(a, b);
+    let u = dd_mul(two_sum(a, -0.5), ln_fine(dd_add(ONE, quotient(b, a))));
+    let v = dd_mul((b, 0.0), ln1p_fine(h, dd_add(ONE, h)));
+    let l = ln_fine((b, 0.0));
+    let mu = beta_correction(a, b, h);
+    let falling = dd_add(dd_add((0.5 * l.0, 0.5 * l.1), u), v);
+    dd_sub(
+        add_correction((HALF_LN_2PI_HI, HALF_LN_2PI_LO), mu),
+        falling,
+    )
+}
+
+/// Body of [`ln_beta_certified`].
+#[inline(always)]
+fn ln_beta_inline(a: f64, b: f64) -> f64 {
+    const TWO_1000: f64 = f64::from_bits(0x7e70_0000_0000_0000);
+    const TWO_20: f64 = 1_048_576.0;
+    if !(a >= 0.0 && b >= 0.0) {
+        return f64::NAN;
+    }
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    if a == 0.0 {
+        return f64::INFINITY;
+    }
+    if b == f64::INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    // B(a, 1) = 1 / a
+    if a == 1.0 || b == 1.0 {
+        return 0.0 - ln_inline(a * b);
+    }
+    if a < 8.0 {
+        let (hi, lo) = dd_sub(ln_beta_times_small(a, b), ln_fine((a, 0.0)));
+        return hi + lo;
+    }
+    // ln B(a, b) is proportional to (a, b) up to terms far below its last place.
+    let scale = if a > TWO_1000 { TWO_20 } else { 1.0 };
+    let (hi, lo) = ln_beta_large(a / scale, b / scale);
+    (hi + lo) * scale
+}
+
+fma_dispatch! {
+    /// Logarithm of the beta function, `ln B(a, b)` with
+    /// `B(a, b) = Gamma(a) Gamma(b) / Gamma(a + b)`, for `a, b >= 0`. The same bits for
+    /// `(b, a)`. It is infinite where an argument is 0, minus infinity where the larger one
+    /// is infinite, and NaN for a negative argument.
+    ///
+    /// The largest error found is `0.501 ULP`. The function vanishes on a curve through
+    /// `(1, 1)`. Next to it an absolute error of `2^-70` (`8.5e-22`) comes on top.
+    pub fn ln_beta_certified(a: f64, b: f64) -> f64 => ln_beta_inline;
+}
+
+// ============================================================================
+// 4. Regularized incomplete beta function, both tails
+// ============================================================================
+
+const TWO_M26: f64 = f64::from_bits(0x3e50_0000_0000_0000);
+const TWO_M80: f64 = f64::from_bits(0x3af0_0000_0000_0000);
+
+/// `1/2!` to `1/6!` to ~106 bits, the first coefficients of `exp(t) - 1 - t`.
+const EXPM1_GAP_HEAD: [(u64, u64); 5] = [
+    (0x3fe0_0000_0000_0000, 0x0000_0000_0000_0000), // t^2
+    (0x3fc5_5555_5555_5555, 0x3c65_5555_5555_5555), // t^3
+    (0x3fa5_5555_5555_5555, 0x3c45_5555_5555_5555), // t^4
+    (0x3f81_1111_1111_1111, 0x3c01_1111_1111_1111), // t^5
+    (0x3f56_c16c_16c1_6c17, 0xbbef_49f4_9f49_f49f), // t^6
+];
+/// `1/7!` to `1/18!`. Every factorial here is a binary64 number.
+const EXPM1_GAP_TAIL: [u64; 12] = {
+    let mut c = [0; 12];
+    let mut factorial = 720.0;
+    let mut i = 0;
+    while i < 12 {
+        factorial *= (i + 7) as f64;
+        c[i] = (1.0 / factorial).to_bits();
+        i += 1;
+    }
+    c
+};
+
+/// Nodes in `(0, 1/2)` of the Gauss-Legendre rule with 36 nodes on `[0, 1]`. The others
+/// are their complements.
+const GAUSS_NODES: [(u64, u64); 18] = [
+    (0x3f51_c5d9_95b4_9aae, 0xbbdb_f47f_d5c4_b33a), // s_1
+    (0x3f77_5ff8_dec7_1321, 0x3c04_486a_a0e2_83ad), // s_2
+    (0x3f8c_a4c5_e08a_662d, 0x3c13_581e_fb37_dbb5), // s_3
+    (0x3f9a_7bf6_a0a5_c8b5, 0xbc1c_2508_be5a_40ef), // s_4
+    (0x3fa5_1edd_a84d_6e28, 0xbc4f_da17_e5b2_1db8), // s_5
+    (0x3fae_bceb_aa66_634c, 0xbc3a_99c6_cfcb_3c7f), // s_6
+    (0x3fb5_02f5_c4a8_129c, 0xbc51_4b29_2b3c_307d), // s_7
+    (0x3fbb_723c_f388_9a1e, 0xbc3a_3fe3_d742_9208), // s_8
+    (0x3fc1_500c_a64e_0cfb, 0x3c36_e389_b6b7_bf97), // s_9
+    (0x3fc5_3f77_bdcb_5e43, 0x3c5c_2772_6876_49e3), // s_10
+    (0x3fc9_7fea_5d7e_60c1, 0xbc6d_37e3_972a_e6a8), // s_11
+    (0x3fce_0955_8dd4_2678, 0x3c41_b9aa_3491_2279), // s_12
+    (0x3fd1_6990_0467_73e8, 0xbc33_d5f9_d191_9760), // s_13
+    (0x3fd3_ea1b_4330_c3eb, 0x3c5b_2234_b94f_d97c), // s_14
+    (0x3fd6_818e_77f9_1252, 0xbc5e_97a8_f255_9fea), // s_15
+    (0x3fd9_2b00_2d3a_a1c0, 0xbc7b_5bc1_a154_ec35), // s_16
+    (0x3fdb_e164_d28a_601a, 0x3c76_6d4b_c1b7_4278), // s_17
+    (0x3fde_9f98_4c8d_85d0, 0xbc6f_8f00_6cac_d3eb), // s_18
+];
+/// The weights of `GAUSS_NODES`.
+const GAUSS_WEIGHTS: [(u64, u64); 18] = [
+    (0x3f66_cc14_7efc_76a1, 0xbbf0_a534_ba58_2133), // w_1
+    (0x3f7a_73ad_1974_9358, 0x3c1a_83ae_d8c5_57e0), // w_2
+    (0x3f84_aa76_90bf_ff5c, 0xbc1a_cd15_cc34_199b), // w_3
+    (0x3f8b_f42b_7a3f_baa4, 0x3c11_7bbb_f11c_8a05), // w_4
+    (0x3f91_8478_fca8_f60a, 0xbc32_ab79_2665_32d4), // w_5
+    (0x3f94_edaa_9ad5_3f0b, 0x3c3f_222a_3255_e233), // w_6
+    (0x3f98_2f32_65a1_0904, 0x3c18_bed0_a4ac_464f), // w_7
+    (0x3f9b_42e4_2270_4f07, 0xbc2d_d36a_3558_1556), // w_8
+    (0x3f9e_22ea_b524_9d50, 0xbc30_eece_696b_cde7), // w_9
+    (0x3fa0_64e9_8348_421d, 0x3c46_1fef_9731_87f3), // w_10
+    (0x3fa1_994b_25a0_9e6c, 0xbc4f_005d_d02f_ae12), // w_11
+    (0x3fa2_ac51_c29b_9d8b, 0x3c32_b3ac_fa60_15c0), // w_12
+    (0x3fa3_9bf4_14a6_4bb6, 0x3c4d_560f_4901_a182), // w_13
+    (0x3fa4_666b_eb11_0c18, 0x3c20_7104_72f6_10e5), // w_14
+    (0x3fa5_0a39_86a4_8c7e, 0x3c3b_e8f8_1676_70c8), // w_15
+    (0x3fa5_8626_70d2_d5c7, 0x3c41_7b31_6e8a_26bc), // w_16
+    (0x3fa5_d947_c812_8c04, 0x3c42_1a5b_9942_8340), // w_17
+    (0x3fa6_02ff_fd01_de47, 0xbc42_7dd3_8f5d_d90d), // w_18
+];
+
+#[inline(always)]
+fn dd_neg((hi, lo): Dd) -> Dd {
+    (-hi, -lo)
+}
+
+#[inline(always)]
+fn dd_sqrt(q: Dd) -> Dd {
+    let s = sqrt_f64(q.0);
+    let (p, p_err) = two_prod_fma(s, s);
+    fast_two_sum(s, ((q.0 - p) - p_err + q.1) / (2.0 * s))
+}
+
+/// `(v.0 + v.1) * 2^m`, so that a probability below the range of binary64 keeps its digits.
+#[derive(Clone, Copy)]
+struct Scaled {
+    v: Dd,
+    m: i32,
+}
+
+impl Scaled {
+    #[inline(always)]
+    fn times(self, factor: Dd) -> Self {
+        Self {
+            v: dd_mul(self.v, factor),
+            m: self.m,
+        }
+    }
+
+    /// Half of the value.
+    #[inline(always)]
+    fn half(self) -> Self {
+        Self {
+            v: self.v,
+            m: self.m - 1,
+        }
+    }
+
+    /// `1 - self` for a value between 0 and 1.
+    #[inline(always)]
+    fn complement(self) -> Dd {
+        if self.m < -120 {
+            return ONE;
+        }
+        let scale = pow2_normal(self.m);
+        let (s, s_lo) = two_sum(1.0, -self.v.0 * scale);
+        fast_two_sum(s, s_lo - self.v.1 * scale)
+    }
+
+    /// The nearest binary64 number, rounded once.
+    #[inline(always)]
+    fn round(self) -> f64 {
+        if self.m == 0 {
+            self.v.0 + self.v.1
+        } else {
+            scale_pow2_exact_or_ro(self.v.0, self.v.1, self.m)
+        }
+    }
+}
+
+impl From<Dd> for Scaled {
+    #[inline(always)]
+    fn from(v: Dd) -> Self {
+        Self { v, m: 0 }
+    }
+}
+
+/// `exp(x)` for `x <= 1`. A value below `exp(-2000)` is 0.
+#[inline(always)]
+fn exp_scaled((x, x_lo): Dd) -> Scaled {
+    if x < -2000.0 {
+        return Scaled::from((0.0, 0.0));
+    }
+    let (v, m) = exp_fine_unscaled(x);
+    Scaled {
+        v: dd_mul(v, (1.0, x_lo)),
+        m,
+    }
+}
+
+/// `1 - exp(l)` for `l <= 0`, with a small relative error next to 0 too.
+#[inline(always)]
+fn one_minus_exp(l: Dd) -> Dd {
+    if l.0 < -0.5 {
+        return exp_scaled(l).complement();
+    }
+    let (gap, gap_lo) = expm1_gap(l.0);
+    let (s, s_lo) = two_sum(-l.0, -gap);
+    fast_two_sum(s, s_lo - (gap_lo + l.1 * (1.0 - s)))
+}
+
+/// `exp(t) - 1 - t` for `|t| <= 700`, with a small relative error.
+#[inline(always)]
+fn expm1_gap(t: f64) -> Dd {
+    if abs_f64(t) > 0.25 {
+        let (e, e_lo) = expm1_dd(t);
+        let (s, s_lo) = two_sum(e, -t);
+        return fast_two_sum(s, s_lo + e_lo);
+    }
+    let [c2, c3, c4, c5, c6] =
+        EXPM1_GAP_HEAD.map(|(hi, lo)| (f64::from_bits(hi), f64::from_bits(lo)));
+    let (y, y_lo) = fast_two_sum(c6.0, t * polynomial(&EXPM1_GAP_TAIL, t));
+    let mut y = (y, y_lo + c6.1);
+    for c in [c5, c4, c3, c2] {
+        y = horner_dd(y, (t, 0.0), c);
+    }
+    dd_mul(two_prod_fma(t, t), y)
+}
+
+/// `u - ln(1 + u)` for `v = 1 + u`, with a small relative error.
+#[inline(always)]
+fn ln1p_gap(u: Dd, v: Dd) -> Dd {
+    if abs_f64(u.0) <= TWO_M7 {
+        ln1p_gap_series(u)
+    } else {
+        dd_sub(u, ln_fine(v))
+    }
+}
+
+/// `ln(p)` for `p + q = 1`.
+#[inline(always)]
+fn ln_part(p: Dd, q: Dd) -> Dd {
+    ln1p_fine(dd_neg(q), p)
+}
+
+/// `ln(a B(a, b))`, which tends to 0 with `a`.
+#[inline(always)]
+fn ln_beta_times_first(a: f64, b: f64) -> Dd {
+    let (c, d) = if a <= b { (a, b) } else { (b, a) };
+    if c >= 8.0 {
+        return dd_add(ln_beta_large(c, d), ln_fine((a, 0.0)));
+    }
+    let l = ln_beta_times_small(c, d);
+    if a <= b {
+        l
+    } else {
+        dd_add(l, dd_sub(ln_fine((a, 0.0)), ln_fine((b, 0.0))))
+    }
+}
+
+/// `a y - b x` for binary64 numbers `a`, `b` and `x`. It is `a + b` times the distance of `x`
+/// from the mean `a / (a + b)`.
+///
+/// The exact products cancel next to the mean. Four passes of error-free sums over them give
+/// the result as if in fivefold precision.
+#[inline(always)]
+fn excess(a: f64, b: f64, x: f64, y: Dd) -> Dd {
+    let (p, p_err) = two_prod_fma(a, y.0);
+    let (q, q_err) = two_prod_fma(-b, x);
+    let (r, r_err) = two_prod_fma(a, y.1);
+    let mut t = [r_err, q_err, p_err, r, q, p];
+    for _ in 0..4 {
+        for i in 1..6 {
+            (t[i], t[i - 1]) = two_sum(t[i], t[i - 1]);
+        }
+    }
+    fast_two_sum(t[5], (((t[0] + t[1]) + t[2]) + t[3]) + t[4])
+}
+
+/// `S = sum_{n >= 1} x^n / (a + n) prod_{k <= n} (k - b) / k` for `x <= 1/2` and `b x <= 3`,
+/// with an absolute error of about `2^-78`. `I_x(a, b) = x^a (1 + a S) / (a B(a, b))`.
+///
+/// The product of `x^n` and the factors stays below 5. From `2^-26` on it does not need the
+/// low parts.
+#[inline(always)]
+fn beta_series(a: f64, b: f64, x: Dd) -> Dd {
+    let (mut product, mut sum) = (ONE, (0.0, 0.0));
+    let mut n = 1.0;
+    while abs_f64(product.0) >= TWO_M26 {
+        let factor = dd_div(two_sum(n, -b), (n, 0.0));
+        product = dd_mul(product, dd_mul(x, factor));
+        sum = dd_add(sum, dd_div(product, two_sum(a, n)));
+        n += 1.0;
+    }
+    let (mut product, mut rest) = (product.0, 0.0);
+    while abs_f64(product) >= TWO_M80 {
+        product *= x.0 * ((n - b) / n);
+        rest += product / (a + n);
+        n += 1.0;
+    }
+    dd_add(sum, (rest, 0.0))
+}
+
+/// `I_x(a, b)` and its complement for `x <= 1/2` and `b x <= 3`, given `ln(x)` and
+/// `ln(a B(a, b))`. Both come from the logarithm of `I_x`, so neither loses digits.
+#[inline(always)]
+fn beta_tails_by_series(a: f64, b: f64, x: Dd, ln_x: Dd, ln_ab: Dd) -> (Scaled, Scaled) {
+    let u = dd_mul((a, 0.0), beta_series(a, b, x));
+    let power = dd_sub(dd_mul((a, 0.0), ln_x), ln_ab);
+    let l = dd_add(power, ln1p_fine(u, dd_add(ONE, u)));
+    (exp_scaled(l), one_minus_exp(l).into())
+}
+
+/// `sum_{n >= 0} x^n prod_{k < n} (a + b + k) / (a + 1 + k)`, whose terms are positive.
+/// `I_x(a, b) = x^a y^b / (a B(a, b))` times this sum.
+#[inline(always)]
+fn beta_positive_series(a: f64, b: f64, x: Dd) -> Dd {
+    let c = two_sum(a, b);
+    let (mut term, mut sum) = (ONE, ONE);
+    let mut k = 0.0;
+    while term.0 >= TWO_M26 * sum.0 {
+        let factor = dd_div(dd_add(c, (k, 0.0)), two_sum(a, k + 1.0));
+        term = dd_mul(term, dd_mul(x, factor));
+        sum = dd_add(sum, term);
+        k += 1.0;
+    }
+    let (mut term, mut rest) = (term.0, 0.0);
+    while term >= TWO_M80 * sum.0 {
+        term *= x.0 * ((c.0 + k) / (a + (k + 1.0)));
+        rest += term;
+        k += 1.0;
+    }
+    dd_add(sum, (rest, 0.0))
+}
+
+/// `x^a y^b / B(a, b)` for `a < 8` and `a <= b`, given the logarithms of `x`, of `y` and of
+/// `a B(a, b)`.
+#[inline(always)]
+fn beta_density_small(a: f64, b: f64, ln_x: Dd, ln_y: Dd, ln_ab: Dd) -> Scaled {
+    let l = dd_add(dd_mul((a, 0.0), ln_x), dd_mul((b, 0.0), ln_y));
+    exp_scaled(dd_sub(l, ln_ab)).times((a, 0.0))
+}
+
+/// `x^a y^b / B(a, b)` for `a, b >= 8` and `lambda = a y - b x`.
+///
+/// Stirling's formula for the beta function leaves `a g(-lambda / a) + b g(lambda / b)` with
+/// `g(u) = u - ln(1 + u)` in the exponent. Both terms are positive.
+#[inline(always)]
+fn beta_density_large(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> Scaled {
+    let n = two_sum(a, b);
+    let gap = |c: f64, part: Dd, distance: Dd| {
+        let u = dd_div(distance, (c, 0.0));
+        let v = dd_div(dd_mul(part, n), (c, 0.0));
+        dd_mul((c, 0.0), ln1p_gap(u, v))
+    };
+    let exponent = dd_add(gap(a, x, dd_neg(lambda)), gap(b, y, lambda));
+    let (small, large) = if a <= b { (a, b) } else { (b, a) };
+    let h = quotient(small, large);
+    let mu = beta_correction(small, large, h);
+    // a b / (a + b)
+    let mass = dd_div((small, 0.0), dd_add(ONE, h));
+    let root = dd_mul(dd_sqrt(mass), (INV_SQRT_2PI_HI, INV_SQRT_2PI_LO));
+    exp_scaled(dd_neg(dd_add(exponent, mu))).times(root)
+}
+
+/// The length on which the exponent of [`beta_tail_integral`] stays below 48, to 1%.
+#[inline(always)]
+fn tail_length(n: f64, x: f64, y: f64, lambda: f64) -> f64 {
+    let slope = abs_f64(lambda);
+    let curvature = n * x * y;
+    // The positive root of slope s + curvature s^2 / 2 = 48
+    let mut s = 96.0 / (slope + sqrt_f64(slope * slope + 96.0 * curvature));
+    if s <= 0.01 {
+        return s;
+    }
+    let sign = if lambda < 0.0 { 1.0 } else { -1.0 };
+    for _ in 0..20 {
+        let tau = sign * s;
+        let e = expm1_inline(tau);
+        let w = x * e;
+        let (l, l_lo) = ln1p_dd(w, 0.0);
+        let exponent = n * ((l - x * tau) + l_lo) - lambda * tau;
+        let derivative = sign * (curvature * e / (1.0 + w) - lambda);
+        let step = (exponent - 48.0) / derivative;
+        s -= step;
+        if abs_f64(step) <= 0.01 * s {
+            break;
+        }
+    }
+    s
+}
+
+/// The tail on the side of `x` away from the mean, divided by `x^a y^b / B(a, b)`, for
+/// `n = a + b` and `lambda = a y - b x`. For `lambda >= 0` it is the lower one.
+///
+/// The logarithm of the odds is the variable: `t / (1 - t) = exp(tau) x / y` turns the tail
+/// into the integral of `exp(-E)` from `tau = 0` on, with `w = x (exp(tau) - 1)` and
+///
+/// `E = n (ln(1 + w) - x tau) - lambda tau
+///    = n (x (exp(tau) - 1 - tau) - (w - ln(1 + w))) - lambda tau`.
+///
+/// `E` is convex, and the integrand is analytic around the path. The rule with 36 nodes has a
+/// relative error below `2^-63` for `b x > 3` on the upper side and for `a >= 12` on the
+/// lower one. What it leaves out is below `exp(-48)`.
+#[inline(always)]
+fn beta_tail_integral(n: Dd, x: Dd, y: Dd, lambda: Dd) -> Dd {
+    let length = tail_length(n.0, x.0, y.0, lambda.0);
+    let curvature = n.0 * x.0 * y.0;
+    let mut sum = (0.0, 0.0);
+    for (&(node, node_lo), &(weight, weight_lo)) in GAUSS_NODES.iter().zip(&GAUSS_WEIGHTS) {
+        let near = dd_mul(
+            (length, 0.0),
+            (f64::from_bits(node), f64::from_bits(node_lo)),
+        );
+        let mut values = (0.0, 0.0);
+        for s in [near, dd_sub((length, 0.0), near)] {
+            let (tau, tau_lo) = if lambda.0 < 0.0 { s } else { dd_neg(s) };
+            let gap = expm1_gap(tau);
+            let rise = dd_add((tau, 0.0), gap);
+            let w = dd_mul(x, rise);
+            let v = dd_add(ONE, w);
+            let inner = dd_sub(dd_mul(x, gap), ln1p_gap(w, v));
+            let (e, e_lo) = dd_sub(dd_mul(n, inner), dd_mul(lambda, (tau, 0.0)));
+            // E'(tau) carries the low part of the node.
+            let slope = curvature * rise.0 / v.0 - lambda.0;
+            let Scaled { v, m } = exp_scaled((-e, -(e_lo + tau_lo * slope)));
+            let scale = pow2_normal(m);
+            values = dd_add(values, (v.0 * scale, v.1 * scale));
+        }
+        let weight = (f64::from_bits(weight), f64::from_bits(weight_lo));
+        sum = dd_add(sum, dd_mul(values, weight));
+    }
+    dd_mul(sum, (length, 0.0))
+}
+
+/// `I_x(a, b)` and its complement for `x <= y = 1 - x` and `lambda = a y - b x`.
+#[inline(always)]
+fn beta_tails(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> (Scaled, Scaled) {
+    if b * x.0 <= 3.0 {
+        return beta_tails_by_series(a, b, x, ln_fine(x), ln_beta_times_first(a, b));
+    }
+    let density = if a >= 8.0 && b >= 8.0 {
+        beta_density_large(a, b, x, y, lambda)
+    } else {
+        let (ln_x, ln_y) = (ln_part(x, y), ln_part(y, x));
+        if a <= b {
+            beta_density_small(a, b, ln_x, ln_y, ln_beta_times_small(a, b))
+        } else {
+            beta_density_small(b, a, ln_y, ln_x, ln_beta_times_small(b, a))
+        }
+    };
+    let below_mean = lambda.0 >= 0.0;
+    let tail = if density.v.0 == 0.0 {
+        density
+    } else if a < 12.0 && lambda.0 >= -0.3 * a * y.0 {
+        let lower = density.times(dd_div(beta_positive_series(a, b, x), (a, 0.0)));
+        return (lower, lower.complement().into());
+    } else {
+        density.times(beta_tail_integral(two_sum(a, b), x, y, lambda))
+    };
+    let other = tail.complement().into();
+    if below_mean {
+        (tail, other)
+    } else {
+        (other, tail)
+    }
+}
+
+/// Body of [`beta_inc_certified`].
+#[inline(always)]
+fn beta_inc_inline(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
+    const LARGEST: f64 = f64::from_bits(0x7830_0000_0000_0000); // 2^900
+    const TWO_M50: f64 = f64::from_bits(0x3cd0_0000_0000_0000);
+    let parameters = a > 0.0 && b > 0.0 && a <= LARGEST && b <= LARGEST;
+    let parts = x >= 0.0 && y >= 0.0 && abs_f64((x + y) - 1.0) <= TWO_M50;
+    if !(parameters && parts) {
+        return (f64::NAN, f64::NAN);
+    }
+    if x == 0.0 {
+        return (0.0, 1.0);
+    }
+    if y == 0.0 {
+        return (1.0, 0.0);
+    }
+    let swap = x > y;
+    let (a, b, x) = if swap { (b, a, y) } else { (a, b, x) };
+    let y = two_sum(1.0, -x);
+    let (lower, upper) = beta_tails(a, b, (x, 0.0), y, excess(a, b, x, y));
+    if swap {
+        (upper.round(), lower.round())
+    } else {
+        (lower.round(), upper.round())
+    }
+}
+
+fma_dispatch! {
+    /// Both tails of the regularized incomplete beta function: `I_x(a, b)` and
+    /// `1 - I_x(a, b) = I_y(b, a)`, for `a, b > 0` and `y = 1 - x`.
+    ///
+    /// Each tail has a small relative error until it underflows. The largest one found is
+    /// `0.501 ULP`.
+    ///
+    /// The smaller one of `x` and `y` counts as exact, and the other one is its rounded
+    /// complement. A caller that knows a small `1 - x` passes it as `y` and keeps its
+    /// digits. The result is NaN for `x` or `y` below 0, for an `x + y` that differs from 1
+    /// by more than `2^-50`, and for a parameter that is not positive or exceeds `2^900`.
+    pub fn beta_inc_certified(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) => beta_inc_inline;
+}
+
+// ============================================================================
+// 5. Student t distribution
+// ============================================================================
+
+/// From `2^90` degrees of freedom on, the distribution is the normal one to `2^-70`, down to
+/// the underflow of the tail.
+const NORMAL_FREEDOM: f64 = f64::from_bits(0x4590_0000_0000_0000);
+
+/// The Student t distribution with `0 < nu < 2^90` degrees of freedom.
+struct StudentT {
+    nu: f64,
+    ln_nu: Dd,
+    /// `ln(B(1/2, nu / 2) / 2)`
+    ln_center: Dd,
+    /// `ln(nu B(1/2, nu / 2) / 2)`
+    ln_tail: Dd,
+}
+
+/// `P(|T| < t)`, `P(|T| > t)` and `t f(t)` with the density `f`.
+struct StudentTails {
+    center: Scaled,
+    tail: Scaled,
+    density: Scaled,
+}
+
+impl StudentT {
+    #[inline(always)]
+    fn new(nu: f64) -> Self {
+        let ln_nu = ln_fine((nu, 0.0));
+        let (ln_center, ln_tail) = if nu < 1.0 {
+            let ln_tail = ln_beta_times_small(0.5 * nu, 0.5);
+            (dd_sub(ln_tail, ln_nu), ln_tail)
+        } else {
+            let ln_center = ln_beta_times_small(0.5, 0.5 * nu);
+            (ln_center, dd_add(ln_center, ln_nu))
+        };
+        Self {
+            nu,
+            ln_nu,
+            ln_center,
+            ln_tail,
+        }
+    }
+
+    /// The probabilities at a finite `t >= 2^-60`.
+    ///
+    /// With `x = nu / (nu + t^2)` and `y = 1 - x`, they are `I_y(1/2, nu / 2)` and
+    /// `I_x(nu / 2, 1/2)`.
+    #[inline(always)]
+    fn at(&self, t: f64) -> StudentTails {
+        const TWO_M110: f64 = f64::from_bits(0x3910_0000_0000_0000);
+        let half_nu = 0.5 * self.nu;
+        if self.nu / t / t < TWO_M110 {
+            // x = nu / t^2, and the power series is 1.
+            let l = ln_fine((t, 0.0));
+            let ln_x = dd_sub(self.ln_nu, (2.0 * l.0, 2.0 * l.1));
+            let l = dd_sub(dd_mul((half_nu, 0.0), ln_x), self.ln_tail);
+            let tail = exp_scaled(l);
+            return StudentTails {
+                center: one_minus_exp(l).into(),
+                tail,
+                density: tail.times((half_nu, 0.0)),
+            };
+        }
+        let t2 = two_prod_fma(t, t);
+        let s = dd_add(t2, (self.nu, 0.0));
+        let (x, y) = (dd_div((self.nu, 0.0), s), dd_div(t2, s));
+        let (ln_x, ln_y) = (ln_part(x, y), ln_part(y, x));
+        let density = beta_density_small(0.5, half_nu, ln_y, ln_x, self.ln_center);
+        let (center, tail) = if x.0 <= 0.5 {
+            let (tail, center) = beta_tails_by_series(half_nu, 0.5, x, ln_x, self.ln_tail);
+            (center, tail)
+        } else if half_nu * y.0 <= 3.0 {
+            beta_tails_by_series(0.5, half_nu, y, ln_y, self.ln_center)
+        } else {
+            let lambda = dd_mul((0.5 * x.0, 0.5 * x.1), dd_sub(ONE, t2));
+            let tail = density.times(beta_tail_integral(two_sum(half_nu, 0.5), y, x, lambda));
+            (tail.complement().into(), tail)
+        };
+        StudentTails {
+            center,
+            tail,
+            density,
+        }
+    }
+
+    /// A start value for the `t > 0` with `P(T > t) = q`, `0 < q < 1/2`. It is infinite if `t`
+    /// exceeds the range of binary64.
+    #[inline(always)]
+    fn isf_start(&self, q: f64) -> f64 {
+        let nu = self.nu;
+        if nu >= 3.0 {
+            return hill_start(q, nu);
+        }
+        // The first terms of beta_series.
+        let series = |a: f64, b: f64, x: f64| {
+            let (mut product, mut sum) = (1.0, 0.0);
+            for n in 1..8 {
+                let n = f64::from(n);
+                product *= x * (n - b) / n;
+                sum += product / (a + n);
+            }
+            a * sum
+        };
+        let a = 0.5 * nu;
+        // P(|T| > t) = x^a (1 + a S(x)) / (a B(a, 1/2)) for x up to about 1/2
+        let l = (ln_inline(2.0 * q) + self.ln_tail.0) / a;
+        if l < -0.5 {
+            let mut ln_x = l;
+            for _ in 0..3 {
+                ln_x = l - ln_inline(1.0 + series(a, 0.5, exp_inline(ln_x))) / a;
+            }
+            let ln_t = 0.5 * (self.ln_nu.0 + ln_inline(1.0 - exp_inline(ln_x)) - ln_x);
+            return if ln_t > 710.0 {
+                f64::INFINITY
+            } else {
+                exp_inline(if ln_t > 709.0 { 709.0 } else { ln_t })
+            };
+        }
+        // P(|T| < t) = y^(1/2) (1 + S(y) / 2) / (B(1/2, a) / 2)
+        let root = (1.0 - 2.0 * q) * exp_inline(self.ln_center.0);
+        let mut r = root;
+        for _ in 0..3 {
+            r = root / (1.0 + series(0.5, a, r * r));
+        }
+        sqrt_f64(nu / (1.0 - r * r)) * r
+    }
+
+    /// The `t > 0` with `P(T > t) = q` for `0 < q < 1/2`.
+    ///
+    /// Newton's method with two more terms solves for `ln t` on the logarithm of the tail, or
+    /// of the probability between 0 and `t` from `q = 1/4` on. Both are concave, which makes
+    /// the iteration converge from every start value. They bend little, so that a step of
+    /// `2^-16` leaves an error of about `2^-62`.
+    #[inline(always)]
+    fn isf(&self, q: f64) -> f64 {
+        const TWO_M16: f64 = f64::from_bits(0x3ef0_0000_0000_0000);
+        let mut t = self.isf_start(q);
+        if t == f64::INFINITY {
+            return t;
+        }
+        let central = q >= 0.25;
+        for _ in 0..60 {
+            let at = self.at(t);
+            let p = if central { at.center } else { at.tail }.half();
+            // q / 2^m in two exact steps, because 2^-m can overflow.
+            let step = p.m / 2;
+            let goal = if central { 0.5 - q } else { q };
+            let goal = goal * pow2_normal(-step) * pow2_normal(step - p.m);
+            let excess = ((p.v.0 - goal) + p.v.1) / goal;
+            let ln_ratio = if abs_f64(excess) <= 0.5 {
+                let (l, l_lo) = ln1p_dd(excess, 0.0);
+                l + l_lo
+            } else {
+                ln_inline(p.v.0 / goal)
+            };
+            // The first three derivatives of ln p for ln t, the last two divided by the first
+            let ratio = at.density.v.0 / p.v.0 * pow2_normal(at.density.m - p.m);
+            let first = if central { ratio } else { -ratio };
+            let x = self.nu / t / t;
+            let alpha = (self.nu + 1.0) / (1.0 + x);
+            let second = 1.0 - alpha - first;
+            let third = second * second - 2.0 * alpha * (x / (1.0 + x)) - first * second;
+            let newton = -ln_ratio / first;
+            if abs_f64(newton) > 0.125 {
+                t *= exp_inline(newton.clamp(-1.0, 1.0));
+                continue;
+            }
+            let cubic = 0.5 * second * second - third / 6.0;
+            let change = newton * (1.0 + newton * (cubic * newton - 0.5 * second));
+            t += t * expm1_inline(change);
+            if abs_f64(newton) <= TWO_M16 {
+                break;
+            }
+        }
+        t
+    }
+}
+
+/// Start value of the quantile for `nu >= 3`: the `t` with `P(T > t) = q` from Algorithm 396 of
+/// Hill (1970, <https://doi.org/10.1145/355598.355600>), an expansion about the normal
+/// quantile or, in the far tail, about the power law.
+#[inline(always)]
+fn hill_start(q: f64, nu: f64) -> f64 {
+    let a = 1.0 / (nu - 0.5);
+    let b = 48.0 / (a * a);
+    let mut c = ((20_700.0 * a / b - 98.0) * a - 16.0) * a + 96.36;
+    let d = ((94.5 / (b + c) - 3.0) / b + 1.0) * sqrt_f64(a * PI_2_HI) * nu;
+    let y = exp_inline(2.0 / nu * ln_inline(2.0 * q * d));
+    let square = if y > 0.05 + a {
+        let x = -normal_quantile_start(0.5 - q, q);
+        let y = x * x;
+        if nu < 5.0 {
+            c += 0.3 * (nu - 4.5) * (x + 0.6);
+        }
+        c += (((0.05 * d * x - 5.0) * x - 7.0) * x - 2.0) * x + b;
+        let y = ((((0.4 * y + 6.3) * y + 36.0) * y + 94.5) / c - y - 3.0) / b;
+        let y = (y + 1.0) * x;
+        expm1_inline(a * y * y)
+    } else {
+        let tail = ((nu + 6.0) / (nu * y) - 0.089 * d - 0.822) * (nu + 2.0) * 3.0;
+        let first = (1.0 / tail + 0.5 / (nu + 4.0)) * y - 1.0;
+        first * (nu + 1.0) / (nu + 2.0) + 1.0 / y
+    };
+    sqrt_f64(nu * square)
+}
+
+/// Body of [`student_t_sf_certified`].
+#[inline(always)]
+fn student_t_sf_inline(t: f64, nu: f64) -> f64 {
+    if t.is_nan() || !(nu > 0.0) {
+        return f64::NAN;
+    }
+    if nu >= NORMAL_FREEDOM {
+        return normal_sf_inline(t);
+    }
+    let at = abs_f64(t);
+    if at < TWO_M60 {
+        return 0.5;
+    }
+    if at == f64::INFINITY {
+        return if t > 0.0 { 0.0 } else { 1.0 };
+    }
+    let tail = StudentT::new(nu).at(at).tail.half();
+    if t > 0.0 {
+        tail.round()
+    } else {
+        tail.complement().0
+    }
+}
+
+fma_dispatch! {
+    /// Probability that a Student t variable with `nu > 0` degrees of freedom exceeds `t`.
+    /// `nu` is a real number, and infinity stands for the normal distribution. NaN for
+    /// another `nu`.
+    ///
+    /// The largest error found is `0.501 ULP`, down to the underflow of the tail.
+    pub fn student_t_sf_certified(t: f64, nu: f64) -> f64 => student_t_sf_inline;
+}
+
+/// Probability that a Student t variable with `nu > 0` degrees of freedom is below `t`. The
+/// same bits as [`student_t_sf_certified`] at `-t`, so a small probability keeps its digits.
+#[inline]
+#[must_use]
+pub fn student_t_cdf_certified(t: f64, nu: f64) -> f64 {
+    student_t_sf_certified(-t, nu)
+}
+
+/// Body of [`student_t_quantile_certified`].
+#[inline(always)]
+fn student_t_quantile_inline(p: f64, nu: f64) -> f64 {
+    if !(nu > 0.0) {
+        return f64::NAN;
+    }
+    if nu >= NORMAL_FREEDOM || !(p > 0.0 && p < 1.0) || p == 0.5 {
+        return normal_quantile_inline(p);
+    }
+    let q = if p < 0.5 { p } else { 1.0 - p };
+    copysign_f64(StudentT::new(nu).isf(q), p - 0.5)
+}
+
+fma_dispatch! {
+    /// Quantile of the Student t distribution with `nu > 0` degrees of freedom: the `t` with
+    /// `student_t_cdf(t, nu) = p`. It is infinite at 0 and 1, and NaN outside of `[0, 1]` or
+    /// for another `nu`. The largest error found is `0.502 ULP`.
+    ///
+    /// The distribution is symmetric: for a small probability `q` above `t`, take
+    /// `-student_t_quantile_certified(q, nu)`, which keeps every digit of `q`.
+    pub fn student_t_quantile_certified(p: f64, nu: f64) -> f64 => student_t_quantile_inline;
+}

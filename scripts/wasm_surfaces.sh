@@ -89,22 +89,22 @@ node "${LOG}/collectives.js" >"${LOG}/collectives.txt" 2>&1
 note "mpi and ucp collectives ran"
 cat "${LOG}/collectives.txt"
 
-note "f6 four-rank in-process mpi and ucx mailbox"
+note "in-process mpi and ucx mailbox"
 emcc -O2 -std=c11 -Iinclude -Iwasm/mpi -Iwasm/ucx \
   -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
   tests/wasm_collectives.c wasm/mpi/mpi_wasm.c wasm/ucx/ucp_wasm.c "${LIB}" \
-  -o "${LOG}/f6_collectives.js" >"${LOG}/f6-rank1-link.txt" 2>&1
-node "${LOG}/f6_collectives.js" 1 >"${LOG}/f6-rank1.txt" 2>&1
-note "f6 one-rank mailbox ran"
-cat "${LOG}/f6-rank1.txt"
+  -o "${LOG}/mailbox_rank1.js" >"${LOG}/mailbox-rank1-link.txt" 2>&1
+node "${LOG}/mailbox_rank1.js" 1 >"${LOG}/mailbox-rank1.txt" 2>&1
+note "one-rank mailbox ran"
+cat "${LOG}/mailbox-rank1.txt"
 emcc -O2 -pthread -std=c11 -Wno-pthreads-mem-growth -Iinclude -Iwasm/mpi -Iwasm/ucx \
   -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
   -sPROXY_TO_PTHREAD -sPTHREAD_POOL_SIZE=8 \
   tests/wasm_collectives.c wasm/mpi/mpi_wasm.c wasm/ucx/ucp_wasm.c "${PLIB}" \
-  -o "${LOG}/f6_collectives4.js" >"${LOG}/f6-rank4-link.txt" 2>&1
-node "${LOG}/f6_collectives4.js" 4 >"${LOG}/f6-rank4.txt" 2>&1
-note "f6 four-rank mailbox ran"
-cat "${LOG}/f6-rank4.txt"
+  -o "${LOG}/mailbox_rank4.js" >"${LOG}/mailbox-rank4-link.txt" 2>&1
+node "${LOG}/mailbox_rank4.js" 4 >"${LOG}/mailbox-rank4.txt" 2>&1
+note "four-rank mailbox ran"
+cat "${LOG}/mailbox-rank4.txt"
 
 note "par on emscripten atomics"
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
@@ -249,15 +249,18 @@ if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >
   if [[ -z "${CHROME:-}" && -x /usr/bin/google-chrome-stable ]]; then
     export CHROME=/usr/bin/google-chrome-stable
   fi
-  node scripts/webgpu_chrome.mjs >"${LOG}/webgpu.txt" 2>&1 || true
+  node scripts/webgpu_chrome.mjs >"${LOG}/webgpu.txt" 2>&1
   if grep -q 'sum2_overflow fff8000000000000' "${LOG}/webgpu.txt" \
       && grep -q 'sum2 ' "${LOG}/webgpu.txt" \
       && grep -q 'sum2_par 8' "${LOG}/webgpu.txt" \
       && grep -q 'sum2_par_hex 403e000000000001' "${LOG}/webgpu.txt" \
       && grep -q 'sum2_par_short 4373fbe85edc9002' "${LOG}/webgpu.txt" \
+      && grep -q 'sum2_ones 40b0000000000000' "${LOG}/webgpu.txt" \
+      && grep -q 'sum2_par_ones 40b0000000000000' "${LOG}/webgpu.txt" \
       && grep -q 'repro_sum 8' "${LOG}/webgpu.txt" \
       && grep -q 'repro_wgsl_sum 1500 flags 8' "${LOG}/webgpu.txt" \
       && grep -q 'repro_dot 1 flags 8' "${LOG}/webgpu.txt" \
+      && grep -q 'repro_dot_huge 0 flags 32' "${LOG}/webgpu.txt" \
       && grep -q 'f64 failed 0' "${LOG}/webgpu.txt" \
       && grep -q 'f64 dot2 cancel3 3ff0000000000000' "${LOG}/webgpu.txt" \
       && grep -q 'f64 dot2 n=5316 40b4c40000000000' "${LOG}/webgpu.txt" \

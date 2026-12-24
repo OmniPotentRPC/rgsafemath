@@ -428,13 +428,12 @@ const f64Ok =
     /f64 erfcx 3ff0000000000000 3fdb5d8780f956b2/.test(f64) &&
     /f64 erfcx_deriv 3ff0000000000000 bfd17c4e3f17c050/.test(f64) &&
     !f64.includes("MISMATCH"));
-if (!sum2Ok || !overflowOk || !f64Ok) {
+const reproOk =
+  sum2Only ||
+  (/(?:^|\n)repro_sum 8(?:\n|$)/.test(last) &&
+    /(?:^|\n)repro_wgsl_sum 1500 flags 8(?:\n|$)/.test(last) &&
+    /(?:^|\n)repro_dot 1 flags 8(?:\n|$)/.test(last) &&
+    /(?:^|\n)repro_dot_huge 0 flags 32(?:\n|$)/.test(last));
+if (!sum2Ok || !overflowOk || !f64Ok || !reproOk) {
   process.exitCode = 1;
-} else if (!sum2Only && !last.includes("repro_sum") && !last.includes("repro_wgsl_sum")) {
-  process.exitCode =
-    last.includes("adapter present") ||
-    last.includes("adapter null") ||
-    last.includes("no navigator.gpu")
-      ? 0
-      : 1;
 }

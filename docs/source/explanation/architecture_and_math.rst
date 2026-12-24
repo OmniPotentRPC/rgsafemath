@@ -46,6 +46,11 @@ Layer 3: Sollya and AAA-Mobius elementary & special kernels
 Each kernel evaluates its result as an unevaluated sum of two numbers.
 It rounds that sum once, so the error stays close to half an ULP.
 All coefficients and table entries are exact IEEE-754 bit constants.
+The logarithm and the exponential read tables, as Tang proposed.
+See :cite:`tangTabledrivenImplementationLogarithm1990` for the
+logarithm.
+See :cite:`tangTabledrivenImplementationExponential1989` for the
+exponential.
 
 ``ln_certified`` splits off the exponent and looks up a reciprocal in 128 entries.
 The product with that reciprocal, less 1, is exact and at most :math:`2^{-7}`.

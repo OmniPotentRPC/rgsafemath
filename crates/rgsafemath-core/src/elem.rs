@@ -10,7 +10,9 @@
 //!
 //! - [`ln_certified`], [`ln_reduced`] and [`ln1p_certified`]: a 128-entry table
 //!   reduces the argument exactly to `|r| <= 2^-7`, followed by a short series
-//! - [`exp_certified`]: 32-entry `2^(j/32)` table and a degree-6 Sollya polynomial,
+//!   (Tang 1990, <https://doi.org/10.1145/98267.98294>)
+//! - [`exp_certified`]: 32-entry `2^(j/32)` table (Tang 1989,
+//!   <https://doi.org/10.1145/63522.214389>) and a degree-6 Sollya polynomial,
 //!   with a Boldo--Melquiond round-to-odd step for subnormal results
 //! - [`expm1_certified`]: the same table with a degree-7 polynomial
 //! - [`atan_certified`]: 33-entry `atan(i/32)` table and a degree-9 polynomial
@@ -112,7 +114,7 @@ pub const LN2_LO: f64 = f64::from_bits(0x3c7a_bc9e_3b39_803f);
 const _: () = assert!(core::f64::consts::LN_2.to_bits() == LN2_HI.to_bits());
 
 // ============================================================================
-// Table-driven double-double logarithm
+// Table-driven double-double logarithm, after Tang (1990, doi:10.1145/98267.98294)
 // ============================================================================
 
 /// `ln(2)` on a multiple of `2^-42`, so that `k * LN2_42_HI + L_hi` is exact for
@@ -411,8 +413,8 @@ pub const ATAN_POLY_REL_BOUND: f64 = 2.0e-22;
 pub const ELEM_CERTIFIED_MAX_ULP: f64 = 0.52;
 
 /// `32 / ln(2)` for the Cody--Waite range reduction `k = round(x * 32 / ln(2))`
-/// (Cody and Waite, Software Manual for the Elementary Functions, Prentice-Hall, 1980;
-/// <https://doi.org/10.1016/0096-0551(81)90076-x>).
+/// (Cody and Waite, Software Manual for the Elementary Functions, Prentice-Hall 1980, with a
+/// notice at <https://doi.org/10.1016/0096-0551(81)90076-x>).
 const INV_LN2_32: f64 = f64::from_bits(0x4047_1547_652b_82fe);
 /// High 33-bit part of `ln(2)/32` (bottom 20 mantissa bits zero -> `k * LN2_32_HI` is bit-exact).
 const LN2_32_HI: f64 = f64::from_bits(0x3f96_2e42_ff00_0000);

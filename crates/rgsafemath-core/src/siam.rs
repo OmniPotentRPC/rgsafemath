@@ -93,9 +93,9 @@ fn sqrt_f64_software(x: f64) -> f64 {
     // `x.sqrt()` is a std method, so only `feature = "std"` calls it.
     // Without std, a NaN is quieted and keeps its sign and payload.
     // A negative input, including -inf, returns `-f64::NAN`.
-    // On rustc 1.89.0 with emscripten 5.0.3, libm and `f64x2.sqrt` of a
-    // negative input return `7ff8000000000000`.
-    // On rustc 1.101.0 with emscripten 5.0.3 they return `fff8000000000000`.
+    // A runtime negative `f64.sqrt` and `f64x2.sqrt` on emscripten 5.0.3
+    // return `fff8000000000000` on both rustc 1.89.0 and rustc 1.101.0.
+    // A constant-folded `(-1.0).sqrt()` can materialize `7ff8000000000000`.
     // The no_std arm stays on the negative quiet NaN.
     if x.is_nan() || x < 0.0 {
         #[cfg(feature = "std")]

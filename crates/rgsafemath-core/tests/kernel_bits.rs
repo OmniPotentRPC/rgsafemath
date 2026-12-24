@@ -827,6 +827,17 @@ fn functions_of_several_arguments_return_the_recorded_bits() {
     });
     rows.push(("beta_inc_certified", digest));
 
+    let boxes = [
+        [(1e-3, 8.0), (1e-3, 8.0), (1e-3, 0.5)],
+        [(0.5, 1e3), (0.5, 1e3), (1e-300, 0.5)],
+        [(1e3, 1e9), (1e3, 1e9), (1e-3, 0.5)],
+        [(1e-300, 1e-3), (1e-300, 1.0), (1e-300, 0.5)],
+    ];
+    let digest = box_digest(&boxes, |[a, b, p]| {
+        rg::beta_quantile_certified(a, b, p, 1.0 - p).into()
+    });
+    rows.push(("beta_quantile_certified", digest));
+
     let boxes = [[(1e-3, 8.0), (1e-3, 3.0)], [(1e-3, 12.0), (3.0, 40.0)]];
     let digest = box_digest(&boxes, |[a, x]| rg::gamma_inc_certified(a, x).into());
     rows.push(("gamma_inc_certified(a, x)", digest));
@@ -865,6 +876,7 @@ fn functions_of_several_arguments_return_the_recorded_bits() {
     const BITS: &[(&str, u64)] = &[
         ("ln_beta_certified", 0xa37c_084f_7f32_7c6a),
         ("beta_inc_certified", 0x5669_1234_5f2c_826d),
+        ("beta_quantile_certified", 0x2dbc_60dc_6869_c93e),
         ("gamma_inc_certified(a, x)", 0x5161_31c5_0987_0b04),
         ("gamma_inc_certified(a, a r)", 0x33bc_a4c3_c3ab_6910),
         ("student_t_sf_certified", 0xd7e1_8e0d_268e_fc7a),

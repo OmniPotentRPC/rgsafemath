@@ -189,6 +189,19 @@ int main(void) {
         CHECK(isnan(lower) && isnan(upper));
     }
     {
+        double x = 0.0, y = 0.0;
+        rgsafemath_beta_quantile_certified(2.0, 1.0, 0.0625, 0.9375, &x, &y);
+        CHECK(x == 0.25 && y == 0.75);
+        y = 0.0;
+        rgsafemath_beta_quantile_certified(1.0, 2.0, 1.0, 0x1p-80, NULL, &y);
+        CHECK(y == 0x1p-40);
+        x = 2.0;
+        rgsafemath_beta_quantile_certified(2.0, 1.0, 0.0625, 0.9375, &x, &x);
+        CHECK(x == 2.0);
+        rgsafemath_beta_quantile_certified(0.0, 1.0, 0.5, 0.5, &x, &y);
+        CHECK(isnan(x) && isnan(y));
+    }
+    {
         double lower = 0.0, upper = 0.0;
         rgsafemath_gamma_inc_certified(1.0, 2.0, &lower, &upper);
         CHECK(lower == -rgsafemath_expm1_certified(-2.0));

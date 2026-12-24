@@ -11,20 +11,20 @@ use core::slice;
 use rgsafemath_core::{
     CenterMode, DispatchPolicy, ExactGemmSelect, HardwareTopology, OzakiMode, ReproAcc, SpdFactor,
     SpdFactorError, StorageOrder, Sum2, TopologySource, atan_certified, beta_inc_certified,
-    bf16_to_f64, blue_norm2_rows, centered_crt_gemm_i64, cospi_certified, csr_dot2_residual,
-    dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_seq, erf_certified,
-    erfc_certified, erfcx_certified, exact_fma_ro, exact_gemm_dispatch_colmajor_into,
-    exact_gemm_dispatch_into, exp_certified, expm1_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
-    fast_two_sum, gamma_inc_certified, gemm_bf16_certified, gemm_dot2, gemm_dot2_colmajor,
-    gemm_exact_residual, gemm_exact_residual_colmajor, gemm_f16_certified, gemv_dot2,
-    gemv_dot2_colmajor, global_dispatcher_reset, global_dispatcher_set_policy,
-    goal_cert_gp_posterior, goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine,
-    goal_cert_pcg_refine_colmajor, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
-    half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified, ln_beta_certified,
-    ln_certified, ln_gamma_certified, ln1p_certified, log_add_exp_certified, log_sum_exp_certified,
-    log2_certified, log10_certified, normal_cdf_certified, normal_isf_certified,
-    normal_pdf_certified, normal_quantile_certified, normal_sf_certified, one_minus_sum,
-    output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
+    beta_quantile_certified, bf16_to_f64, blue_norm2_rows, centered_crt_gemm_i64, cospi_certified,
+    csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_seq,
+    erf_certified, erfc_certified, erfcx_certified, exact_fma_ro,
+    exact_gemm_dispatch_colmajor_into, exact_gemm_dispatch_into, exp_certified, expm1_certified,
+    f16_to_f64, f64_to_bf16, f64_to_f16, fast_two_sum, gamma_inc_certified, gemm_bf16_certified,
+    gemm_dot2, gemm_dot2_colmajor, gemm_exact_residual, gemm_exact_residual_colmajor,
+    gemm_f16_certified, gemv_dot2, gemv_dot2_colmajor, global_dispatcher_reset,
+    global_dispatcher_set_policy, goal_cert_gp_posterior, goal_cert_gp_posterior_colmajor,
+    goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor, gram_upper_f64_simd, gram_upper_ozaki_ii,
+    gram_upper_u64, half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified,
+    ln_beta_certified, ln_certified, ln_gamma_certified, ln1p_certified, log_add_exp_certified,
+    log_sum_exp_certified, log2_certified, log10_certified, normal_cdf_certified,
+    normal_isf_certified, normal_pdf_certified, normal_quantile_certified, normal_sf_certified,
+    one_minus_sum, output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
     output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
     phi1_certified, phi2_certified, proves_positive_definite, repro_dot, repro_sum, repro_sum_bf16,
     repro_sum_f16, sinpi_certified, student_t_cdf_certified, student_t_quantile_certified,
@@ -2342,18 +2342,18 @@ pub extern "C" fn rgsafemath_ln_beta_certified(a: f64, b: f64) -> f64 {
     ln_beta_certified(a, b)
 }
 
-/// Writes the two tails of a distribution.
+/// Writes the two results of a function.
 ///
 /// A null pointer is left untouched. The two outputs are not written when they
-/// are the same pointer, which would make the tails alias.
+/// are the same pointer, which would make the results alias.
 ///
 /// # Safety
-/// `lower` and `upper` are null or writable.
-unsafe fn write_tails(tails: (f64, f64), lower: *mut f64, upper: *mut f64) {
-    if !lower.is_null() && core::ptr::eq(lower, upper) {
+/// `first` and `second` are null or writable.
+unsafe fn write_pair(results: (f64, f64), first: *mut f64, second: *mut f64) {
+    if !first.is_null() && core::ptr::eq(first, second) {
         return;
     }
-    for (value, out) in [(tails.0, lower), (tails.1, upper)] {
+    for (value, out) in [(results.0, first), (results.1, second)] {
         if !out.is_null() && out.is_aligned() {
             unsafe { *out = value };
         }
@@ -2376,7 +2376,26 @@ pub unsafe extern "C" fn rgsafemath_beta_inc_certified(
     lower: *mut f64,
     upper: *mut f64,
 ) {
-    unsafe { write_tails(beta_inc_certified(a, b, x, y), lower, upper) }
+    unsafe { write_pair(beta_inc_certified(a, b, x, y), lower, upper) }
+}
+
+/// Quantile of the beta distribution, and its difference from 1.
+///
+/// A null pointer is left untouched. The two outputs are not written when they
+/// are the same pointer, which would make the results alias.
+///
+/// # Safety
+/// `x` and `y` are null or writable and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_beta_quantile_certified(
+    a: f64,
+    b: f64,
+    p: f64,
+    q: f64,
+    x: *mut f64,
+    y: *mut f64,
+) {
+    unsafe { write_pair(beta_quantile_certified(a, b, p, q), x, y) }
 }
 
 /// Both tails of the regularized incomplete gamma function.
@@ -2393,7 +2412,7 @@ pub unsafe extern "C" fn rgsafemath_gamma_inc_certified(
     lower: *mut f64,
     upper: *mut f64,
 ) {
-    unsafe { write_tails(gamma_inc_certified(a, x), lower, upper) }
+    unsafe { write_pair(gamma_inc_certified(a, x), lower, upper) }
 }
 
 #[unsafe(no_mangle)]

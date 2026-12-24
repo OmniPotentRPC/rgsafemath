@@ -33,9 +33,11 @@ import mpmath as mp
 from hard_case_oracles import (
     DATA,
     beta_inc,
+    beta_quantile,
     gamma_inc,
     ln_beta,
     ln_gamma,
+    nearest,
     normal_isf,
     normal_pdf,
     normal_sf,
@@ -190,6 +192,54 @@ def beta_inc_cases() -> Iterator[tuple[float, float, float, float]]:
         yield a, b, x, 1.0 - x
 
 
+def beta_quantile_cases() -> Iterator[tuple[float, float, float, float]]:
+    """`(a, b, p, q)` with `q` the binary64 complement of `p`, so that the smaller one is exact."""
+    draw = random.Random(9)
+    small = itertools.cycle((2.0**-1074, 1e-300, 1e-100, 1e-20, 1e-6, 0.01, 0.5))
+
+    def from_p(a: float, b: float, p: float) -> tuple[float, float, float, float]:
+        return a, b, p, 1.0 - p
+
+    grid = (0.01, 0.25, 1.0, 2.5, 8.0, 12.0, 100.0, 1e4, 1e8, 1e60)
+    for a, b in itertools.product(grid, grid):
+        yield from (from_p(a, b, p) for p in (next(small), draw.random()))
+    for _ in range(60):
+        a, b = (log_uniform(draw, 1e-2, 1e4) for _ in range(2))
+        yield from_p(a, b, math.ldexp(draw.uniform(0.5, 1.0), -draw.randrange(60)))
+    # Both parameters next to 2^60 or above, up to the largest ones
+    for a, b in itertools.product((*neighbours(2.0**60)[:2], 1e25, 2.0**900), repeat=2):
+        yield from_p(a, b, next(small))
+    # The limits of the branches: b x = 3, parameters of 8 and 12, and x = 1/2
+    for a, b in itertools.product((0.5, *neighbours(8.0)[:2], *neighbours(12.0)[:2]), (8.0, 50.0)):
+        for x in (*neighbours(3.0 / b), 0.5):
+            yield from_p(a, b, nearest(beta_inc(*map(mp.mpf, (a, b, x, 1.0 - x)))[0]))
+    # A small b. Here 1 - x is in the range of binary64 only for a probability below 745 b.
+    ratios = itertools.cycle((0.001, 0.3, 1.0, 4.0, 30.0, 700.0, 800.0))
+    for b in (2.0**-1074, 1e-300, *neighbours(2.0**-900)[:2], 1e-200, 1e-60, 1e-20, 1e-9):
+        yield from (from_p(a, b, b * next(ratios)) for a in (1e-5, 0.6, 3.0, 40.0, 1e9, 1e80))
+    # Two small parameters with ln(x / (1 - x)) = 1 / c
+    exponents = (26, 27, 40, 100, 149, 150, 151, 299, 300, 301, 449, 450, 451, 530)
+    for m, c in zip(exponents, itertools.cycle((0.0015, 0.01, 0.25, 1.0, 50.0))):
+        a, b, p = c * 2.0**-m, c * 2.0 ** (-2 * m), 2.0**-m
+        yield from ((a, b, p, 1.0 - p), (b, a, 1.0 - p, p))
+    yield from (from_p(3.0, 0.5, p) for p in (0.0, 1.0))
+    # Largest errors that sweep_statistics.c found, on every branch
+    for a, b, p in (
+        (0.048787456105246388, 0.034669467452054792, 0.044633693943663559),
+        (0.017254837964582596, 3.0517512956000488, 0.45652743594068013),
+        (0.050657633788630266, 197.67882303999036, 0.10011982031377714),
+        (6.2181821043203902, 0.14080497879304352, 0.0016034050702817939),
+        (5.5645443376014674, 0.0023995055945333025, 1.847664627137738e-05),
+        (6.1802746242552127, 4.1240677349478405, 0.25400005291505934),
+        (6.9464226148354129, 4.6538974229378933, 0.29316017359539576),
+        (1.3340242764068491, 117405717.32753533, 0.39124969711116819),
+        (98.903439744549985, 0.056463073912843664, 0.00097985115628555731),
+        (19.737189767928506, 0.0018370855797852081, 2.3186546099029154e-05),
+        (129481223.68403579, 0.0036612996135161197, 0.00011353317857343502),
+    ):
+        yield from_p(a, b, p)
+
+
 def gamma_inc_cases() -> Iterator[tuple[float, float]]:
     draw = random.Random(8)
 
@@ -284,6 +334,8 @@ def rows() -> str:
         ("ln_beta", ln_beta, ln_beta_cases),
         ("beta_inc_lower", lambda *x: beta_inc(*x)[0], beta_inc_cases),
         ("beta_inc_upper", lambda *x: beta_inc(*x)[1], beta_inc_cases),
+        ("beta_quantile_x", lambda *x: beta_quantile(*x)[0], beta_quantile_cases),
+        ("beta_quantile_y", lambda *x: beta_quantile(*x)[1], beta_quantile_cases),
         ("gamma_inc_lower", lambda *x: gamma_inc(*x)[0], gamma_inc_cases),
         ("gamma_inc_upper", lambda *x: gamma_inc(*x)[1], gamma_inc_cases),
         ("student_t_sf", student_t_sf, student_t_sf_cases),

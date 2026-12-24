@@ -274,8 +274,8 @@ double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
  *   normal_isf 0.508 ULP.
  *   ln_beta 0.501 ULP. It vanishes on a curve through (1, 1). Next to it an absolute error
  *   of 8.5e-22 comes on top.
- *   beta_inc, student_t_sf and student_t_cdf 0.501 ULP, gamma_inc and student_t_quantile
- *   0.502 ULP. */
+ *   beta_inc, beta_quantile, student_t_sf and student_t_cdf 0.501 ULP, gamma_inc and
+ *   student_t_quantile 0.502 ULP. */
 
 /* ln|Gamma(x)| for every real x, infinite at 0 and at the negative integers. */
 double rgsafemath_ln_gamma_certified(double x);
@@ -301,6 +301,14 @@ double rgsafemath_ln_beta_certified(double a, double b);
  * A null pointer is skipped. Nothing is written if both pointers are the same. */
 void rgsafemath_beta_inc_certified(
     double a, double b, double x, double y, double *lower, double *upper);
+
+/* Quantile of the beta distribution for 0 < a, b <= 2^900 and q = 1 - p: the x with
+ * I_x(a, b) = p goes to x, and 1 - x to y. Each of the two keeps its digits however small it
+ * is. The smaller one of p and q counts as exact, so a caller with a small probability above x
+ * passes it as q. Arguments outside of the domain give NaN. A null pointer is skipped. Nothing
+ * is written if both pointers are the same. */
+void rgsafemath_beta_quantile_certified(
+    double a, double b, double p, double q, double *x, double *y);
 
 /* Both tails of the regularized incomplete gamma function for 0 < a <= 2^900 and x >= 0:
  * P(a, x), the integral of t^(a - 1) exp(-t) / Gamma(a) from 0 to x, goes to lower, and

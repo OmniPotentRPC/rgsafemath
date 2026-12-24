@@ -125,6 +125,27 @@ static double beta_inc_error(double *x) {
   return fmax(ulp_error_q(lower, exact.lower, 0.0), ulp_error_q(upper, exact.upper, 0.0));
 }
 
+/* The larger error of x and 1 - x. The reference is a Newton step from the result for the
+ * logarithm of the odds x / (1 - x), which squares the relative error. A result of 0 needs a root
+ * below half of the smallest number. */
+static double beta_quantile_error(double *x) {
+  double part;
+  double rest;
+  rgsafemath_beta_quantile_certified(x[0], x[1], x[2], 1.0 - x[2], &part, &rest);
+  const __float128 small = fmaxq(fmin(part, rest), DBL_TRUE_MIN / 2.0Q);
+  const __float128 u = part <= rest ? small : 1 - small;
+  const __float128 v = part <= rest ? 1 - small : small;
+  const tails exact = ref_beta_tails(x[0], x[1], u, v);
+  const __float128 step = logq(x[2] / exact.lower) * exact.lower / exact.density;
+  if (part == 0.0 || rest == 0.0) {
+    return part == 0.0 && rest == 1.0 && step <= 0 || rest == 0.0 && part == 1.0 && step >= 0
+               ? 0.0
+               : HUGE_VAL;
+  }
+  const __float128 odds = u / v * expq(step);
+  return fmax(ulp_error_q(part, odds / (1 + odds), 0.0), ulp_error_q(rest, 1 / (1 + odds), 0.0));
+}
+
 /* P(a, x) Gamma(a) / (x^a exp(-x)) as the series https://dlmf.nist.gov/8.7.E1 */
 static __float128 gamma_series(__float128 a, __float128 x) {
   __float128 term = 1 / a;
@@ -235,6 +256,25 @@ static const statistics_function FUNCTIONS[] = {
       {{0x1p-20, 16.0}, {1024.0, 0x1p27}, {-40.0, -0x1p-6}},
       {{16.0, 0x1p20}, {1024.0, 0x1p27}, {0x1p-6, 40.0}},
       {{16.0, 0x1p20}, {1024.0, 0x1p27}, {-40.0, -0x1p-6}}}},
+    {"beta_quantile",
+     3,
+     beta_quantile_error,
+     {{{0x1p-10, 1.0}, {0x1p-10, 1.0}, {0x1p-10, 0.5}},
+      {{0x1p-10, 1.0}, {1.0, 8.0}, {0x1p-10, 0.5}},
+      {{0x1p-10, 1.0}, {8.0, 0x1p27}, {0x1p-10, 0.5}},
+      {{1.0, 8.0}, {0x1p-10, 1.0}, {0x1p-10, 0.5}},
+      {{1.0, 8.0}, {0x1p-10, 1.0}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{1.0, 8.0}, {1.0, 8.0}, {0x1p-10, 0.5}},
+      {{1.0, 8.0}, {1.0, 8.0}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{1.0, 8.0}, {8.0, 0x1p27}, {0x1p-10, 0.5}},
+      {{1.0, 8.0}, {8.0, 0x1p27}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{8.0, 1024.0}, {0x1p-10, 8.0}, {0x1p-10, 0.5}},
+      {{8.0, 1024.0}, {0x1p-10, 8.0}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{8.0, 1024.0}, {8.0, 1024.0}, {0x1p-10, 0.5}},
+      {{8.0, 1024.0}, {8.0, 1024.0}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{8.0, 0x1p20}, {1024.0, 0x1p27}, {0x1p-10, 0.5}},
+      {{8.0, 0x1p20}, {1024.0, 0x1p27}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{1024.0, 0x1p27}, {0x1p-10, 0x1p20}, {DBL_TRUE_MIN, 0.5}}}},
     {"gamma_inc",
      2,
      gamma_inc_error,

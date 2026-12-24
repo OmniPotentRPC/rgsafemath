@@ -117,7 +117,7 @@ pub use elem::{
     exp_certified_slice_inplace, expm1_certified, expm1_certified_slice,
     expm1_certified_slice_parallel, half_minus_atan_over_pi, ln_certified, ln_certified_slice,
     ln_fast, ln_fast_slice, ln_reduced, ln1p_certified, ln1p_certified_slice,
-    ln1p_certified_slice_parallel, one_minus_sum,
+    ln1p_certified_slice_parallel, log2_certified, log10_certified, one_minus_sum,
 };
 pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
 pub use goal_cert::{

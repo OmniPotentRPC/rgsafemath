@@ -96,8 +96,14 @@ All notable changes to `rgsafemath` will be documented in this file.
   Clang names `__float128` where that keyword exists.
   Clang on aarch64 Linux names `long double`.
   The float64 kernels stay the default.
+- **Logarithms to the bases 2 and 10 (`elem`):**
+  - `log2_certified` and `log10_certified` cover every binary64 number, with a largest error of `0.501 ULP`. A power of the base has its exact logarithm.
 - **Compensated sum of an iterator (`eft`):**
   - `Sum2` implements `FromIterator<f64>` and `Extend<f64>`. `values.collect::<Sum2>().value()` has the bits of `sum2_seq`.
+- **C, C++, Fortran, and Python:**
+  - All four have both logarithms, C with the prefix `rgsafemath_` and C++ in the namespace `rgsafemath`.
+- **Searches (`scripts/certify`):**
+  - `sweep_hard_cases.c` covers both logarithms with 16 intervals.
 
 ### Changed
 - `exact_gemm` with the automatic backend computes most outputs with about twice the working precision.

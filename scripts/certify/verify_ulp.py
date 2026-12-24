@@ -862,6 +862,8 @@ def main(argv: list[str] | None = None) -> int:
         "atan_certified": gen_atan_points(rng),
         "half_minus_atan_over_pi": gen_acat_points(rng),
         "log1mexp": gen_log1mexp_points(rng),
+        "log2_certified": gen_ln_certified_points(rng),
+        "log10_certified": gen_ln_certified_points(rng),
     }
     mirror = {
         "ln_reduced": logs.ln_certified,  # ln_reduced is ln_certified on [1, 2)

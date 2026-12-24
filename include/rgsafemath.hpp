@@ -1250,6 +1250,8 @@ inline double ln_certified(double x) noexcept { return rgsafemath_ln_certified(x
 /// `ln_fast` stays within 1 ULP of `ln_certified`.
 inline double ln_fast(double x) noexcept { return rgsafemath_ln_fast(x); }
 inline double ln1p_certified(double t) noexcept { return rgsafemath_ln1p_certified(t); }
+inline double log2_certified(double x) noexcept { return rgsafemath_log2_certified(x); }
+inline double log10_certified(double x) noexcept { return rgsafemath_log10_certified(x); }
 inline double exp_certified(double x) noexcept { return rgsafemath_exp_certified(x); }
 inline double expm1_certified(double x) noexcept { return rgsafemath_expm1_certified(x); }
 inline double atan_certified(double x) noexcept { return rgsafemath_atan_certified(x); }

@@ -238,7 +238,7 @@ int32_t rgsafemath_gram_upper_ozaki_ii(
  *
  * Largest errors found by a random search, in ULP. These are measurements, not proved
  * bounds. docs/orgmode/reference/kernels.org describes the search.
- *   ln 0.501, ln1p 0.501, exp 0.502, expm1 0.502, atan 0.501,
+ *   ln 0.501, ln1p 0.501, log2 0.501, log10 0.501, exp 0.502, expm1 0.502, atan 0.501,
  *   half_minus_atan_over_pi 0.501, erfcx 0.510, erfcx_deriv 0.503, erfc 0.511, erf 0.505,
  *   lambert_w0 0.519, lambert_wm1 0.509, phi1 0.519, phi2 0.508,
  *   sinpi 0.511, cospi 0.511, sinhc_pair 0.514 and 0.510, log1mexp 0.502.
@@ -252,6 +252,8 @@ double rgsafemath_ln_certified(double x);
  * ln_fast stays within 1 ULP of ln_certified. */
 double rgsafemath_ln_fast(double x);
 double rgsafemath_ln1p_certified(double t);
+double rgsafemath_log2_certified(double x);
+double rgsafemath_log10_certified(double x);
 double rgsafemath_exp_certified(double x);
 double rgsafemath_expm1_certified(double x);
 double rgsafemath_atan_certified(double x);

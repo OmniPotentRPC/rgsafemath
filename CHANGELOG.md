@@ -19,6 +19,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ### Added
 - Every error type implements `core::error::Error`, with and without the feature `std`, so `?` works in a function that returns a boxed error. `SimpsonError` and `CenteredCrtError` say in words what was refused.
+- **Frame kernels (`frameops.rs`):**
+  - `frame_sum`, `frame_centroid`, `frame_covariance`, `frame_sqdist` and `frame_kinetic` accumulate with Sum2 and Dot2 on eight-wide AVX-512F lanes.
+  - `frame_pair_distances`, `frame_min_image` and the Horn quaternion Kabsch kernels serve frame geometry.
+  - `frame_exact_*` kernels return the correctly rounded sums through a certified pre-pass and `ReproAcc`.
 
 ## [0.12.0] - 2026-12-24
 

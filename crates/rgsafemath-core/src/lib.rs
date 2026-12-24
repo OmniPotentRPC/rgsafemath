@@ -27,6 +27,7 @@ pub mod eft;
 pub mod eig_cert;
 pub mod elem;
 pub mod exact;
+pub mod frameops;
 pub mod goal_cert;
 pub mod half;
 pub mod hwtopo;

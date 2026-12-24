@@ -1625,7 +1625,7 @@ pub fn repro_dot(x: &[f64], y: &[f64]) -> f64 {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     let dispatched = if std::is_x86_feature_detected!("avx512f")
         && std::is_x86_feature_detected!("avx512dq")
-        && n >= 16
+        && n >= 8
     {
         // Safety: runtime check confirmed AVX-512F and AVX-512DQ.
         unsafe { repro_dot_avx512(&mut acc, &mut ext, &x[..n], &y[..n]) };

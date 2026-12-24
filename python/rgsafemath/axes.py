@@ -8,10 +8,13 @@ import operator
 def check_scalar_dot_axis(axis: int | tuple[int, ...] | None) -> None:
     """Axes a 0-d dot may name: ``None``, ``()``, ``-1``, and ``0``.
 
+    ``operator.index`` accepts an index-like ``-1`` or ``0``.
     Any other index is out of bounds. This is the same rule the host
     ``repro_dot`` uses before it reduces a scalar.
     """
-    if axis is None or axis == ():
+    # `axis == ()` is an empty array for a NumPy integer.
+    # A JAX integer raises TypeError on that same comparison.
+    if axis is None or (isinstance(axis, tuple) and len(axis) == 0):
         return
     try:
         index = operator.index(axis)

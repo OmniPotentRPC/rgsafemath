@@ -804,9 +804,9 @@ def repro_dot(left, right) -> np.float64:
 
 def _refuse_binary64(name: str) -> None:
     raise WebGPUUnsupported(
-        f"WebGPU has no binary64 arithmetic, so rgsafemath.webgpu.{name} is refused. "
-        "sum2, dot2, erfcx, and erfcx_deriv need a correctly rounded binary64 "
-        "add, multiply, and fused multiply-add. A host kernel is not substituted."
+        f"WebGPU has no binary64 arithmetic, so rgsafemath.webgpu_repro.{name} is refused. "
+        f"rgsafemath.webgpu.{name} runs the integer binary64 shader. "
+        "A host kernel is not substituted."
     )
 
 

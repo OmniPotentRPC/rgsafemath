@@ -39,8 +39,8 @@ class Asm:
         reg = self.nreg
         self.nreg += 1
         self.maxreg = max(self.maxreg, reg + 1)
-        if self.maxreg > 256:
-            raise RuntimeError("soft-float program needs more than 256 registers")
+        if self.maxreg > 128:
+            raise RuntimeError("soft-float program needs more than 128 registers")
         return reg
 
     def kill(self, *regs: int) -> None:

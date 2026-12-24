@@ -338,8 +338,8 @@ A product that needs the wide accumulator returns flags, not a host number.
 Eight or more values use four workgroups of four native lanes.
 Fill, merge, and the scalar tail are separate entry points, so each
 soft-float operation stays one call site.
-The host dispatches four workgroups for the fill and one for the merge
-and the tail.
+The host dispatches four workgroups for the fill, one for the merge,
+and one for the tail.
 An inlined 16-wide merge tree dropped the Dawn instance under SwiftShader.
 The bits match the native lane sum.
 WGSL has no =f64=.

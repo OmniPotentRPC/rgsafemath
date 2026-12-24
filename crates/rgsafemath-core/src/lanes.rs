@@ -1489,8 +1489,9 @@ pub(crate) mod x86 {
     }
 }
 
-/// Two binary64 lanes. The product error uses [`fma_f64`], one lane at a time:
-/// WebAssembly has no correctly rounded `f64x2` fused multiply-add.
+/// Two binary64 lanes. WebAssembly has no correctly rounded `f64x2` fused
+/// multiply-add. Inside the Dekker band both lanes use the in-range software
+/// FMA. A pair outside that band uses [`fma_f64`], one lane at a time.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod wasm {
     use super::{Add, Div, Kernel, Lanes, Mul, Neg, Sub, Table32, fma_f64, map_scalar};

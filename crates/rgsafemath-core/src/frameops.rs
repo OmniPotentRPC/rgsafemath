@@ -5,7 +5,6 @@
 
 use crate::eft::{Sum2, two_prod_fma, two_sum};
 use crate::repro::ReproAcc;
-use alloc::vec;
 
 /// One packed coordinate row.
 pub type Row = [f64; 3];
@@ -189,66 +188,6 @@ pub fn frame_kinetic(m: &[f64], v: &[Row]) -> f64 {
     acc.value()
 }
 
-/// Pairwise Euclidean distances of packed rows, `n x n` row-major.
-pub fn frame_pair_distances(r: &[Row], out: &mut [f64]) {
-    let n = r.len();
-    assert_eq!(out.len(), n * n);
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 8 && have_avx512() {
-        unsafe { avx::pair_distances(r, out) };
-        return;
-    }
-    for i in 0..n {
-        for j in 0..n {
-            let mut acc = Sum2::new();
-            for k in 0..3 {
-                let (d, de) = two_sum(r[i][k], -r[j][k]);
-                acc.add_prod(d, d);
-                acc.add(2.0 * d * de);
-            }
-            out[i * n + j] = acc.value().max(0.0).sqrt();
-        }
-    }
-}
-
-/// Minimum-image displacements.
-pub fn frame_min_image(
-    dr: &[Row],
-    cell: &[[f64; 3]; 3],
-    inv: &[[f64; 3]; 3],
-    pbc: [bool; 3],
-    out: &mut [Row],
-) {
-    let n = dr.len().min(out.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 8 && have_avx512() {
-        unsafe { avx::min_image(dr, cell, inv, pbc, out) };
-        return;
-    }
-    for i in 0..n {
-        let p = dr[i];
-        let mut f = [0.0; 3];
-        for k in 0..3 {
-            let mut acc = Sum2::new();
-            for d in 0..3 {
-                acc.add_prod(p[d], inv[d][k]);
-            }
-            f[k] = acc.value();
-            if pbc[k] {
-                f[k] -= f[k].round_ties_even();
-            }
-        }
-        for k in 0..3 {
-            let mut acc = Sum2::new();
-            for d in 0..3 {
-                acc.add_prod(f[d], cell[d][k]);
-            }
-            out[i][k] = acc.value();
-        }
-    }
-}
-
-/// Horn's 4x4 quaternion matrix from a 3x3 covariance.
 pub fn horn_matrix(h: &[[f64; 3]; 3]) -> [[f64; 4]; 4] {
     let sxx = h[0][0];
     let sxy = h[0][1];
@@ -1460,71 +1399,6 @@ mod avx {
     }
 
     #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn pair_distances(r: &[[f64; 3]], out: &mut [f64]) {
-        unsafe {
-            let n = r.len();
-            let rp = r.as_ptr() as *const f64;
-            let op = out.as_mut_ptr();
-            let np = (n + 7) & !7;
-            let mut sx = vec![0.0f64; np];
-            let mut sy = vec![0.0f64; np];
-            let mut sz = vec![0.0f64; np];
-            let mut i = 0usize;
-            while i + 8 <= n {
-                let (x, y, z) = load8(rp.add(3 * i));
-                _mm512_storeu_pd(sx.as_mut_ptr().add(i), x);
-                _mm512_storeu_pd(sy.as_mut_ptr().add(i), y);
-                _mm512_storeu_pd(sz.as_mut_ptr().add(i), z);
-                i += 8;
-            }
-            while i < n {
-                sx[i] = r[i][0];
-                sy[i] = r[i][1];
-                sz[i] = r[i][2];
-                i += 1;
-            }
-            let xp = sx.as_ptr();
-            let yp = sy.as_ptr();
-            let zp = sz.as_ptr();
-            let mut i = 0usize;
-            while i < n {
-                let x0 = _mm512_set1_pd(*xp.add(i));
-                let y0 = _mm512_set1_pd(*yp.add(i));
-                let z0 = _mm512_set1_pd(*zp.add(i));
-                let mut j = 0usize;
-                while j + 16 <= n {
-                    for off in [0usize, 8] {
-                        let dx = _mm512_sub_pd(x0, _mm512_loadu_pd(xp.add(j + off)));
-                        let dy = _mm512_sub_pd(y0, _mm512_loadu_pd(yp.add(j + off)));
-                        let dz = _mm512_sub_pd(z0, _mm512_loadu_pd(zp.add(j + off)));
-                        let s =
-                            _mm512_fmadd_pd(dx, dx, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dz, dz)));
-                        _mm512_storeu_pd(op.add(i * n + j + off), _mm512_sqrt_pd(s));
-                    }
-                    j += 16;
-                }
-                if j + 8 <= n {
-                    let dx = _mm512_sub_pd(x0, _mm512_loadu_pd(xp.add(j)));
-                    let dy = _mm512_sub_pd(y0, _mm512_loadu_pd(yp.add(j)));
-                    let dz = _mm512_sub_pd(z0, _mm512_loadu_pd(zp.add(j)));
-                    let s = _mm512_fmadd_pd(dx, dx, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dz, dz)));
-                    _mm512_storeu_pd(op.add(i * n + j), _mm512_sqrt_pd(s));
-                    j += 8;
-                }
-                if j < n {
-                    let mask = ((1u16 << (n - j)) - 1) as u8;
-                    let dx = _mm512_sub_pd(x0, _mm512_loadu_pd(xp.add(j)));
-                    let dy = _mm512_sub_pd(y0, _mm512_loadu_pd(yp.add(j)));
-                    let dz = _mm512_sub_pd(z0, _mm512_loadu_pd(zp.add(j)));
-                    let s = _mm512_fmadd_pd(dx, dx, _mm512_fmadd_pd(dy, dy, _mm512_mul_pd(dz, dz)));
-                    _mm512_mask_storeu_pd(op.add(i * n + j), mask, _mm512_sqrt_pd(s));
-                }
-                i += 1;
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
     pub(super) unsafe fn exact_centroid(r: &[[f64; 3]], w: &[f64], n: usize) -> Option<[f64; 3]> {
         unsafe {
             let rp = r.as_ptr() as *const f64;
@@ -1747,64 +1621,6 @@ mod avx {
             run.finish()
         }
     }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn min_image(
-        dr: &[[f64; 3]],
-        cell: &[[f64; 3]; 3],
-        inv: &[[f64; 3]; 3],
-        pbc: [bool; 3],
-        out: &mut [[f64; 3]],
-    ) {
-        unsafe {
-            let n = dr.len();
-            let dp = dr.as_ptr() as *const f64;
-            let op = out.as_mut_ptr() as *mut f64;
-            let mut i = 0usize;
-            while i + 8 <= n {
-                let (x, y, z) = load8(dp.add(3 * i));
-                let xs = [x, y, z];
-                let mut f = [_mm512_setzero_pd(); 3];
-                for k in 0..3 {
-                    let mut fr = _mm512_mul_pd(xs[0], _mm512_set1_pd(inv[0][k]));
-                    fr = _mm512_fmadd_pd(xs[1], _mm512_set1_pd(inv[1][k]), fr);
-                    fr = _mm512_fmadd_pd(xs[2], _mm512_set1_pd(inv[2][k]), fr);
-                    if pbc[k] {
-                        fr = _mm512_sub_pd(
-                            fr,
-                            _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
-                                fr,
-                            ),
-                        );
-                    }
-                    f[k] = fr;
-                }
-                let mut o = [_mm512_setzero_pd(); 3];
-                for k in 0..3 {
-                    let mut s = _mm512_mul_pd(f[0], _mm512_set1_pd(cell[0][k]));
-                    s = _mm512_fmadd_pd(f[1], _mm512_set1_pd(cell[1][k]), s);
-                    s = _mm512_fmadd_pd(f[2], _mm512_set1_pd(cell[2][k]), s);
-                    o[k] = s;
-                }
-                store8(op.add(3 * i), o[0], o[1], o[2]);
-                i += 8;
-            }
-            while i < n {
-                let p = dr[i];
-                let mut f = [0.0; 3];
-                for k in 0..3 {
-                    f[k] = (p[0] * inv[0][k] + p[1] * inv[1][k]) + p[2] * inv[2][k];
-                    if pbc[k] {
-                        f[k] -= f[k].round_ties_even();
-                    }
-                }
-                for k in 0..3 {
-                    out[i][k] = (f[0] * cell[0][k] + f[1] * cell[1][k]) + f[2] * cell[2][k];
-                }
-                i += 1;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1828,65 +1644,6 @@ mod tests {
         assert_eq!(frame_sum(&x), 2.0);
         let y = [1e16, 1.0, 1.0, 0.0];
         assert_eq!(frame_sum(&y), 1e16 + 2.0);
-    }
-
-    #[test]
-    fn frame_pair_distances_are_symmetric_and_zero_on_the_diagonal() {
-        let r = cloud(21, 7);
-        let n = r.len();
-        let mut out = vec![f64::NAN; n * n];
-        frame_pair_distances(&r, &mut out);
-        for i in 0..n {
-            assert_eq!(out[i * n + i], 0.0);
-            for j in 0..n {
-                let dx = r[i][0] - r[j][0];
-                let dy = r[i][1] - r[j][1];
-                let dz = r[i][2] - r[j][2];
-                let want = (dx * dx + dy * dy + dz * dz).sqrt();
-                assert!((out[i * n + j] - want).abs() <= 4.0 * f64::EPSILON * want.max(1.0));
-                assert_eq!(out[i * n + j].to_bits(), out[j * n + i].to_bits());
-            }
-        }
-    }
-
-    #[test]
-    fn frame_min_image_wraps_a_skewed_cell() {
-        let cell = [[8.0, 0.4, 0.1], [0.2, 7.0, 0.3], [0.1, 0.2, 9.0]];
-        let inv = invert3(&cell);
-        let r = cloud(19, 3);
-        let mut out = vec![[0.0; 3]; 19];
-        frame_min_image(&r, &cell, &inv, [true; 3], &mut out);
-        for i in 0..r.len() {
-            let mut f = [0.0; 3];
-            for k in 0..3 {
-                f[k] = r[i][0] * inv[0][k] + r[i][1] * inv[1][k] + r[i][2] * inv[2][k];
-                f[k] -= f[k].round_ties_even();
-                assert!(f[k].abs() <= 0.5 + 1e-12);
-            }
-            let mut back = [0.0; 3];
-            for k in 0..3 {
-                back[k] = f[0] * cell[0][k] + f[1] * cell[1][k] + f[2] * cell[2][k];
-                assert!((back[k] - out[i][k]).abs() < 1e-12);
-            }
-        }
-    }
-
-    fn invert3(a: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
-        let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
-            - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
-            + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
-        let mut o = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                let i1 = (i + 1) % 3;
-                let i2 = (i + 2) % 3;
-                let j1 = (j + 1) % 3;
-                let j2 = (j + 2) % 3;
-                o[j][i] = (a[i1][j1] * a[i2][j2] - a[i1][j2] * a[i2][j1]) / det;
-                let _ = (i1, i2);
-            }
-        }
-        o
     }
 
     #[test]

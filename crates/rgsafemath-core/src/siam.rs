@@ -225,7 +225,7 @@ pub fn ldexp_f64(x: f64, mut exp: i32) -> f64 {
 
 /// Unbiased binary exponent `e` of finite nonzero `x` such that `|x| in [0.5, 1) * 2^e`.
 #[inline]
-fn frexp_exp(x: f64) -> i32 {
+pub(crate) fn frexp_exp(x: f64) -> i32 {
     let bits = x.abs().to_bits();
     let exp_raw = ((bits >> 52) & 0x7ff) as i32;
     if exp_raw == 0 {
@@ -310,8 +310,8 @@ pub fn acos_certified(x: f64) -> f64 {
 /// - `maxv >= 2^-420` guarantees `maxv^2 >= 2^-840`, so every term within the
 ///   106-bit `Sum2` window (`>= 2^-950`) and its FMA error (`>= 2^-1003`) stays
 ///   strictly above `f64::MIN_POSITIVE = 2^-1022` (zero subnormal rounding loss).
-const NORM_SAFE_MIN: f64 = f64::from_bits(((-420 + 1023) as u64) << 52);
-const NORM_SAFE_MAX: f64 = f64::from_bits(((480 + 1023) as u64) << 52);
+pub(crate) const NORM_SAFE_MIN: f64 = f64::from_bits(((-420 + 1023) as u64) << 52);
+pub(crate) const NORM_SAFE_MAX: f64 = f64::from_bits(((480 + 1023) as u64) << 52);
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]

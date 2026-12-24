@@ -20,6 +20,7 @@ compile_error!("feature `par` needs host threads and is not part of a WebAssembl
 
 extern crate alloc;
 
+pub mod batchgeom;
 pub mod centered_crt;
 pub mod cert;
 pub mod dispatch;
@@ -31,6 +32,9 @@ pub mod frameops;
 pub mod goal_cert;
 pub mod half;
 pub mod hwtopo;
+pub mod s1frame;
+pub mod s2frame;
+pub mod s4geom;
 // The builds without SIMD use only part of it.
 #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
 mod lanes;

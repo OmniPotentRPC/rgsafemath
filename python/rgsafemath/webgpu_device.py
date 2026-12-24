@@ -112,7 +112,7 @@ def upload_storage(payload: bytes):
     return dispatch_module().uploadStorage(browser_device(), assign_bytes(payload))
 
 
-def read_storage(buffer, size: int) -> bytes:
+def read_storage(buffer: object, size: int) -> bytes:
     """Copy ``size`` bytes from a buffer the dispatch owner created."""
     raw = _run(dispatch_module().readStorage(browser_device(), buffer, int(size)))
     return _as_bytes(raw)
@@ -164,8 +164,8 @@ def dispatch_repro(
     ys: np.ndarray | None,
     count: int,
     mode: int,
-    x_buffer=None,
-    y_buffer=None,
+    x_buffer: object | None = None,
+    y_buffer: object | None = None,
 ) -> tuple[np.float64, int]:
     """Submit ``webgpu_repro.wgsl`` once. The flags word is the caller's wide bit.
 

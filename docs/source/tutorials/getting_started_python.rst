@@ -360,15 +360,19 @@ An inlined 16-wide merge tree dropped the Dawn instance under SwiftShader.
 The bits match the native lane sum.
 WGSL has no ``f64``.
 The shaders emulate the reduction with integer limbs.
-``webgpu.dot2``, ``webgpu.erfcx``, and ``webgpu.erfcx_deriv`` run ``webgpu_f64.wgsl`` in
-one workgroup.
+``webgpu.erfcx`` and ``webgpu.erfcx_deriv`` run ``webgpu_f64.wgsl`` in one workgroup.
+``webgpu.dot2`` runs the same binary64 operations as sixteen workgroups.
+Each workgroup is one lane, and a second dispatch merges those lanes.
 WGSL has no ``f64``, so that shader uses integer binary64 add, multiply, divide,
 and fused multiply-add.
-An inlined copy of those operations dropped the Chrome device, so the shader is
-one sequential loop and each operation has one call site.
-The ``dot2`` program keeps the native lane counts: one lane below 8, eight lanes
-from 8 to 15, and sixteen lanes from 16 up, then one 8-lane residual when at
-least eight elements remain, then the scalar tail.
+An inlined copy of those operations dropped the Chrome device.
+The lane kernel calls each operation from one site.
+The interpreter for ``erfcx`` stays a sequential loop with one site per operation.
+The lane counts match the native product.
+One lane is used below 8, and eight lanes from 8 to 15.
+Sixteen lanes run from 16 up.
+One 8-lane residual follows when at least eight elements remain.
+The scalar tail is last.
 ``erfcx`` and ``erfcx_deriv`` follow the certified scalar steps.
 Headless Chrome on SwiftShader returns the native bits, including ``dot2`` of
 [1e16, 1, -1e16] with [1, 1, 1], which is 1, and ``erfcx(1)``.

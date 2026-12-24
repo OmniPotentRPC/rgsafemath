@@ -19,20 +19,38 @@ const types = {
   ".wasm": "application/wasm",
   ".json": "application/json",
 };
-const html = `<!doctype html><pre id=out>pending</pre><script type=module>
-const out=document.getElementById('out');const lines=[];const say=(t)=>{lines.push(t);out.textContent=lines.join("\\n")};
-try{
- const {loadPyodide}=await import('/pyodide/pyodide.mjs');
- const py=await loadPyodide({indexURL:'/pyodide/',packageBaseUrl:'https://cdn.jsdelivr.net/pyodide/v314.0.8/full/',stdout:say,stderr:say});
- say('pyodide '+py.version+' jspi '+(typeof WebAssembly.Suspending));
- await py.loadPackage(['micropip','numpy']);
- const w=new Uint8Array(await (await fetch('/wheel')).arrayBuffer());
- py.FS.writeFile('/tmp/${wheelName}',w);
- await py.runPythonAsync("import micropip\\nawait micropip.install('emfs:/tmp/${wheelName}',deps=False)");
- const src=await (await fetch('/script.py')).text();
- await py.runPythonAsync(src);
- say('done');
-}catch(e){say('error '+(e&&e.stack?e.stack:e));say('done')}
+const html = `<!doctype html>
+<pre id="out">pending</pre>
+<script type="module">
+  const out = document.getElementById("out");
+  const lines = [];
+  const say = (text) => {
+    lines.push(text);
+    out.textContent = lines.join("\\n");
+  };
+  try {
+    const { loadPyodide } = await import("/pyodide/pyodide.mjs");
+    const py = await loadPyodide({
+      indexURL: "/pyodide/",
+      packageBaseUrl: "https://cdn.jsdelivr.net/pyodide/v314.0.8/full/",
+      stdout: say,
+      stderr: say,
+    });
+    say("pyodide " + py.version + " jspi " + typeof WebAssembly.Suspending);
+    await py.loadPackage(["micropip", "numpy"]);
+    const wheelBytes = new Uint8Array(await (await fetch("/wheel")).arrayBuffer());
+    py.FS.writeFile("/tmp/${wheelName}", wheelBytes);
+    await py.runPythonAsync(
+      "import micropip\\nawait micropip.install('emfs:/tmp/${wheelName}',deps=False)",
+    );
+    const source = await (await fetch("/script.py")).text();
+    await py.runPythonAsync(source);
+    say("done");
+  } catch (error) {
+    const detail = error && error.stack ? error.stack : error;
+    say("error " + detail);
+    say("done");
+  }
 </script>`;
 const server = createServer((req, res) => {
   const url = req.url.split("?")[0];

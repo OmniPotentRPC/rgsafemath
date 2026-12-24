@@ -35,15 +35,12 @@ python_files=(
 )
 shell_files=(
   scripts/wasm_common.sh
-  scripts/wasm_extra_probes.sh
+  scripts/wasm_helpers.sh
   scripts/check_wasm_style.sh
   scripts/fresh_wasm.sh
-  scripts/check_pyodide.sh
-  scripts/check_pyodide_webgpu.sh
   scripts/check_wasm_abi.sh
-  scripts/check_wasm_capnp_jax_torch.sh
-  scripts/check_wasm_integrations.sh
-  scripts/check_wasm_surfaces.sh
+  scripts/wasm_surfaces.sh
+  scripts/wasm_webgpu.sh
   scripts/build_pyodide_wheel.sh
   scripts/build_browser_threads.sh
   scripts/run_autotune_wasm.sh

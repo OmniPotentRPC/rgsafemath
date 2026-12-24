@@ -125,7 +125,7 @@ if command -v gcc >/dev/null 2>&1; then
 fi
 
 # shellcheck disable=SC1091
-source "${ROOT}/scripts/wasm_extra_probes.sh"
+source "${ROOT}/scripts/wasm_helpers.sh"
 rgs_run_fortran_wasm "${LOG_DIR}" "${LIB}" | tee "${LOG_DIR}/fortran_wasm.txt"
 
 {
@@ -157,13 +157,14 @@ rgs_run_fortran_wasm "${LOG_DIR}" "${LIB}" | tee "${LOG_DIR}/fortran_wasm.txt"
   fi
 } | tee "${LOG_DIR}/par_runtime.txt"
 
-bash "${ROOT}/scripts/check_wasm_integrations.sh"
-bash "${ROOT}/scripts/check_wasm_capnp_jax_torch.sh"
+# Subshells keep each helper's toolchain PATH and its exit inside that helper.
+( rgs_wasm_integrations )
+( rgs_wasm_capnp )
 bash "${ROOT}/scripts/run_enzyme_wasm.sh"
 bash "${ROOT}/scripts/run_mlir_wasm.sh"
 bash "${ROOT}/scripts/run_autotune_wasm.sh"
 echo "pyodide webgpu python entries"
-bash "${ROOT}/scripts/check_pyodide_webgpu.sh" "${LOG_DIR}"
+bash "${ROOT}/scripts/wasm_webgpu.sh" "${LOG_DIR}"
 if [[ -f "${LOG_DIR}/par_runtime.rc" && "$(cat "${LOG_DIR}/par_runtime.rc")" != "0" ]]; then
   echo "wasm abi check blocked on the par runtime" >&2
   exit 1

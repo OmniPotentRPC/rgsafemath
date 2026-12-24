@@ -21,7 +21,7 @@ fi
 note() { printf '%s\n' "$*" | tee -a "${LOG}/notes.txt"; }
 
 # shellcheck disable=SC1091
-source "${ROOT}/scripts/wasm_extra_probes.sh"
+source "${ROOT}/scripts/wasm_helpers.sh"
 
 note "emcc $(emcc -dumpversion)"
 note "rustc $(rustc --version)"
@@ -279,7 +279,7 @@ else
 fi
 
 note "pyodide webgpu python entries"
-bash "${ROOT}/scripts/check_pyodide_webgpu.sh" "${LOG}" | tee -a "${LOG}/notes.txt"
+bash "${ROOT}/scripts/wasm_webgpu.sh" "${LOG}" | tee -a "${LOG}/notes.txt"
 note "pyodide webgpu: sum2, dot2, erfcx, erfcx_deriv, repro_sum, and repro_dot matched native bits"
 
 note "wasm surfaces finished"

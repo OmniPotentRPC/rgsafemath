@@ -47,12 +47,18 @@ shell_files=(
   scripts/run_enzyme_wasm.sh
   scripts/run_mlir_wasm.sh
   scripts/bench_gpridge_wasm.sh
+  scripts/install_enzyme_llvm18.sh
+  scripts/install_highway_headers.sh
+  scripts/install_lfortran_071.sh
 )
 js_files=(
   python/rgsafemath/webgpu_dispatch.mjs
   python/rgsafemath/webgpu_run.mjs
   scripts/webgpu_chrome.mjs
   scripts/pyodide_webgpu_chrome.mjs
+  scripts/pyodide_check.mjs
+  scripts/wasm_benefit.mjs
+  scripts/wasm_verify.mjs
 )
 
 if ! command -v ruff >/dev/null 2>&1; then

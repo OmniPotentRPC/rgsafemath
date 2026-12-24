@@ -6,7 +6,9 @@ const wheel = process.argv[2];
 const script = process.argv[3];
 const outPath = process.argv[4];
 if (!pyodideEntry || !wheel || !script) {
-  console.error("usage: PYODIDE_ENTRY=... node scripts/wasm_benefit.mjs WHEEL SCRIPT.py [OUT.json]");
+  console.error(
+    "usage: PYODIDE_ENTRY=... node scripts/wasm_benefit.mjs WHEEL SCRIPT.py [OUT.json]",
+  );
   process.exit(2);
 }
 const { loadPyodide } = await import(pathToFileURL(pyodideEntry).href);

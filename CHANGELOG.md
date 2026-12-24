@@ -24,6 +24,18 @@ All notable changes to `rgsafemath` will be documented in this file.
   - `frame_pair_distances`, `frame_min_image` and the Horn quaternion Kabsch kernels serve frame geometry.
   - `frame_exact_*` kernels return the correctly rounded sums through a certified pre-pass and `ReproAcc`.
 
+### Fixed
+- **Batch geometry (`batchgeom.rs`):**
+  - Every AVX-512F/DQ kernel stores the bits of its scalar form, for ties, coordinates past 1e6 boxes and non-finite input as well.
+  - Batches below eight rows take the vector kernels too, through masked groups.
+  - `open_pair_distances` takes a correctly rounded square root by two fused Newton steps instead of `vsqrtpd`.
+- **Frame reductions (`frameops.rs`, `shortframe.rs`):**
+  - Below 16 rows, `frame_centroid` and `frame_covariance` use 256-bit compensated kernels, which keep a cancelled term and run faster than the plain loop.
+  - `frame_kinetic` sums four or eight rows with no negative mass in the plain four-lane order, since such terms cannot cancel, closes 16 rows through a compensated tree, and compensates the squared speed in full past 16 rows; a negative mass still takes the compensated signed path.
+  - `frame_singular_values` takes the two small singular values from the cofactors, so a rank-1 frame gets noise of order eps rather than sqrt(eps).
+  - `shortframe::short_sum` and `shortframe::short_sqdist` give the four-lane fixed-order sum and squared distance in SSE2 registers, with no feature test.
+  - `horn_eigen` takes one more inverse-iteration step on its eigenvector, so `frame_kabsch_rotation` stays accurate when the top two Horn eigenvalues are close.
+
 ## [0.12.0] - 2026-12-24
 
 Every function of v0.11.0 returns the same bits as before.

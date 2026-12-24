@@ -985,4 +985,47 @@ mod tests {
             "rel {rel} got {got} ref {reference}"
         );
     }
+
+    #[test]
+    fn rmsd3_short_paths_and_scaling_match_exact() {
+        for &n in &[1usize, 2, 3, 4, 5, 7, 8, 12, 16, 24, 33] {
+            let a: Vec<[f64; 3]> = (0..n)
+                .map(|i| {
+                    let f = i as f64;
+                    [(f * 1.1).sin(), (f * 2.3).cos(), (f * 0.7).sin() * 3.0]
+                })
+                .collect();
+            let b: Vec<[f64; 3]> = (0..n)
+                .map(|i| {
+                    let f = i as f64;
+                    [(f * 0.9).cos(), (f * 1.7).sin(), (f * 1.3).cos() * 2.5]
+                })
+                .collect();
+            let got = rmsd3(&a, &b);
+            let mut acc = ReproAcc::new();
+            for i in 0..n {
+                for d in 0..3 {
+                    let diff = a[i][d] - b[i][d];
+                    acc.add_prod(diff, diff);
+                }
+            }
+            let exact = (acc.finalize() / n as f64).sqrt();
+            assert!(
+                (got - exact).abs() <= 4.0 * f64::EPSILON * exact.max(1.0),
+                "n={n}: got={got} exact={exact}"
+            );
+        }
+        assert_eq!(rmsd3(&[], &[]), 0.0);
+        // Extreme scaling at n = 4 (exercises the 12-element fast path fallback).
+        let big = [[1e200, 0.0, 0.0]; 4];
+        let zero = [[0.0; 3]; 4];
+        let got_big = rmsd3(&big, &zero);
+        assert!((got_big - 1e200).abs() <= 4.0 * f64::EPSILON * 1e200);
+        let tiny = [[1e-200, 0.0, 0.0]; 4];
+        let got_tiny = rmsd3(&tiny, &zero);
+        assert!((got_tiny - 1e-200).abs() <= 4.0 * f64::EPSILON * 1e-200);
+        let mut with_nan = [[0.0; 3]; 4];
+        with_nan[2][1] = f64::NAN;
+        assert!(rmsd3(&with_nan, &zero).is_nan());
+    }
 }

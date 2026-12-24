@@ -35,6 +35,7 @@ pub mod hwtopo;
 pub mod s1frame;
 pub mod s2frame;
 pub mod s4geom;
+pub mod shortframe;
 // The builds without SIMD use only part of it.
 #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
 mod lanes;

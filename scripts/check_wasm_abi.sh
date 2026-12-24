@@ -38,7 +38,8 @@ CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="${SIMD_FLAGS}" \
   cargo build --locked --release -p rgsafemath-capi \
   --target wasm32-unknown-emscripten --no-default-features \
   | tee "${LOG_DIR}/wasm_capi.log"
-LIB="${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
+TARGET_DIR="$(wasm_target_dir)"
+LIB="${TARGET_DIR}/wasm32-unknown-emscripten/release/librgsafemath.a"
 if [[ ! -f "${LIB}" ]]; then
   echo "missing ${LIB}" >&2
   exit 1
@@ -118,7 +119,7 @@ if command -v gcc >/dev/null 2>&1; then
   gcc -O2 -std=c11 -Wall -Wextra -Werror -pthread \
     -Iinclude -Iwasm/mpi -Iwasm/ucx \
     tests/wasm_collectives.c wasm/mpi/mpi_wasm.c wasm/ucx/ucp_wasm.c \
-    "${ROOT}/target/release/librgsafemath.a" -lm -ldl -lpthread \
+    "${TARGET_DIR}/release/librgsafemath.a" -lm -ldl -lpthread \
     -o "${LOG_DIR}/collectives_host"
   RGSAFEMATH_WASM_RANKS=1 "${LOG_DIR}/collectives_host" | tee "${LOG_DIR}/collectives_host_rank1.txt"
   RGSAFEMATH_WASM_RANKS=4 "${LOG_DIR}/collectives_host" | tee "${LOG_DIR}/collectives_host_rank4.txt"

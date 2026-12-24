@@ -225,7 +225,7 @@ rgs_wasm_integrations() {
   note "BLOCKER gpu_ozaki: the files under integrations/gpu_ozaki are CUDA, HIP, or host AMX/VNNI sources. A browser cannot load them."
 
   rgs_probe_integration_headers "${LOG_DIR}" \
-    "${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
+    "$(wasm_target_dir)/wasm32-unknown-emscripten/release/librgsafemath.a"
 
   if [[ -f include/rgsafemath_highway.h ]] && command -v em++ >/dev/null 2>&1; then
     hwy_args=()
@@ -253,7 +253,7 @@ rgs_wasm_integrations() {
           "https://raw.githubusercontent.com/google/highway/1.0.7/hwy/targets.cc" \
           >>"${LOG}" 2>&1 || true
       fi
-      lib="${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
+      lib="$(wasm_target_dir)/wasm32-unknown-emscripten/release/librgsafemath.a"
       if [[ -s "${targets}" && -f "${lib}" ]]; then
         if em++ -O2 -std=c++17 -ffp-contract=off -Iinclude -Iintegrations/highway "${hwy_args[@]}" \
             -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
@@ -317,8 +317,8 @@ rgs_wasm_capnp() {
   command -v g++ >/dev/null 2>&1 || fail "g++ is not on PATH"
   command -v gcc >/dev/null 2>&1 || fail "gcc is not on PATH"
 
-  WASM_LIB="${ROOT}/target/wasm32-unknown-emscripten/release/librgsafemath.a"
-  NATIVE_LIB="${ROOT}/target/release/librgsafemath.a"
+  WASM_LIB="$(wasm_target_dir)/wasm32-unknown-emscripten/release/librgsafemath.a"
+  NATIVE_LIB="$(wasm_target_dir)/release/librgsafemath.a"
   if [[ ! -f "${WASM_LIB}" ]]; then
     fail "missing ${WASM_LIB}. Run scripts/check_wasm_abi.sh first."
   fi

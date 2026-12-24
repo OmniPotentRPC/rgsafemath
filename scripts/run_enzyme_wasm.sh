@@ -28,10 +28,11 @@ if [[ ! -f "${plugin}" || ! -f "${clang_plugin}" ]]; then
   exit 1
 fi
 
-if [[ ! -f target/release/librgsafemath.a ]]; then
+TARGET_DIR="$(wasm_target_dir)"
+if [[ ! -f "${TARGET_DIR}/release/librgsafemath.a" ]]; then
   cargo build --locked --release -p rgsafemath-capi --no-default-features
 fi
-if [[ ! -f target/wasm32-unknown-emscripten/release/librgsafemath.a ]]; then
+if [[ ! -f "${TARGET_DIR}/wasm32-unknown-emscripten/release/librgsafemath.a" ]]; then
   # SIDE_MODULE=2 is the cdylib link. The static archive is what emcc links below.
   CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+simd128 -C link-arg=-sSIDE_MODULE=2" \
     cargo build --locked --release -p rgsafemath-capi --no-default-features \
@@ -77,7 +78,7 @@ llc-18 -mtriple=wasm32-unknown-emscripten -filetype=obj \
   "${LOG}/enzyme.enz.bc" -o "${LOG}/enzyme.enz.o" >"${LOG}/llc.txt" 2>&1
 
 em++ -O2 "${LOG}/enzyme.enz.o" \
-  target/wasm32-unknown-emscripten/release/librgsafemath.a \
+  "${TARGET_DIR}/wasm32-unknown-emscripten/release/librgsafemath.a" \
   -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
   -o "${LOG}/enzyme.js" >"${LOG}/link.txt" 2>&1
 node "${LOG}/enzyme.js" | tee "${LOG}/enzyme-wasm.json"
@@ -85,7 +86,7 @@ node "${LOG}/enzyme.js" | tee "${LOG}/enzyme-wasm.json"
 gcc_dir="$(dirname "$(g++ -print-file-name=libstdc++.so)")"
 clang++-18 -O2 -std=c++20 --gcc-install-dir="${gcc_dir}" \
   -fplugin="${clang_plugin}" -Iinclude \
-  integrations/enzyme/test_enzyme_ad.cpp target/release/librgsafemath.a \
+  integrations/enzyme/test_enzyme_ad.cpp "${TARGET_DIR}/release/librgsafemath.a" \
   -o "${LOG}/enzyme_native" -lm >"${LOG}/native-link.txt" 2>&1
 "${LOG}/enzyme_native" | tee "${LOG}/enzyme-native.json"
 

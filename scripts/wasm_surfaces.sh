@@ -30,7 +30,7 @@ note "c api staticlib"
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+simd128 -C link-arg=-sSIDE_MODULE=2" \
   cargo build --locked --release -p rgsafemath-capi --target wasm32-unknown-emscripten \
   >"${LOG}/capi-build.log" 2>&1
-LIB="${CARGO_TARGET_DIR:-${ROOT}/target}/wasm32-unknown-emscripten/release/librgsafemath.a"
+LIB="$(wasm_target_dir)/wasm32-unknown-emscripten/release/librgsafemath.a"
 
 emcc -O2 -std=c11 -Iinclude \
   -sALLOW_MEMORY_GROWTH=1 -sNODERAWFS=1 \

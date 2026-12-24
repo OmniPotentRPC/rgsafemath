@@ -8,6 +8,16 @@ wasm_root() {
   (cd "${here}/.." && pwd)
 }
 
+wasm_target_dir() {
+  local root
+  root="$(wasm_root)"
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    printf '%s\n' "${CARGO_TARGET_DIR}"
+  else
+    printf '%s\n' "${root}/target"
+  fi
+}
+
 wasm_cargo_env() {
   if [[ -f /usr/local/cargo/env ]]; then
     # shellcheck disable=SC1091

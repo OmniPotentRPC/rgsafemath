@@ -34,10 +34,11 @@ for tool in emcc em++ node clang llc-18; do
   fi
 done
 
-if [[ ! -f target/release/librgsafemath.a ]]; then
+TARGET_DIR="$(wasm_target_dir)"
+if [[ ! -f "${TARGET_DIR}/release/librgsafemath.a" ]]; then
   cargo build --locked --release -p rgsafemath-capi --no-default-features
 fi
-if [[ ! -f target/wasm32-unknown-emscripten/release/librgsafemath.a ]]; then
+if [[ ! -f "${TARGET_DIR}/wasm32-unknown-emscripten/release/librgsafemath.a" ]]; then
   # SIDE_MODULE=2 is the cdylib link. The static archive is what emcc links below.
   CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+simd128 -C link-arg=-sSIDE_MODULE=2" \
     cargo build --locked --release -p rgsafemath-capi --no-default-features \
@@ -78,7 +79,7 @@ llc-18 -mtriple=wasm32-unknown-emscripten -filetype=obj \
 
 emcc -O2 -std=c11 -Iinclude \
   integrations/mlir/test_mlir_rgsafemath.c "${LOG}/kernels.o" \
-  target/wasm32-unknown-emscripten/release/librgsafemath.a \
+  "${TARGET_DIR}/wasm32-unknown-emscripten/release/librgsafemath.a" \
   -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
   -o "${LOG}/mlir.js" >"${LOG}/link.txt" 2>&1
 node "${LOG}/mlir.js" | tee "${LOG}/mlir-wasm.json"
@@ -97,7 +98,7 @@ node "${LOG}/mlir.js" | tee "${LOG}/mlir-wasm.json"
 llc-18 -filetype=obj "${LOG}/kernels-host.ll" -o "${LOG}/kernels-host.o"
 clang -O2 -std=c11 -Iinclude \
   integrations/mlir/test_mlir_rgsafemath.c "${LOG}/kernels-host.o" \
-  target/release/librgsafemath.a -lm \
+  "${TARGET_DIR}/release/librgsafemath.a" -lm \
   -o "${LOG}/mlir_native" >"${LOG}/native-link.txt" 2>&1
 "${LOG}/mlir_native" | tee "${LOG}/mlir-native.json"
 

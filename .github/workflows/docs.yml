@@ -38,6 +38,7 @@ jobs:
           cp -r target/doc/* docs/_build/html/rustdoc/
           cp -r docs/_build/doxygen/html/* docs/_build/html/c-api/
           cp -r docs/_build/ford/* docs/_build/html/fortran/
+          python docs/tools/api_controls.py docs/_build/html/{rustdoc,c-api,fortran}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: docs/_build/html

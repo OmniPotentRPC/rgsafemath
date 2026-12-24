@@ -1,25 +1,6 @@
 <footer class="sy-foot">
   <div class="sy-foot-inner sy-container mx-auto">
-    <nav aria-label="Site services" style="display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:.25rem .75rem;margin:1.5rem auto;padding:0 .5rem">
-      <a href="https://antics.turtletech.us/share/5cfd7f90-5d0f-4d97-a4f4-2c9640dfd9f2" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;min-height:44px;max-width:100%">
-        <img src="{{ pathto('_static/badges/antics-badge.svg', 1) }}" width="172" height="36" alt="Stats by Antics"
-             style="max-width:100%;height:auto" loading="lazy" referrerpolicy="no-referrer">
-      </a>
-      <a href="{{ 'https://scimap.rgoswami.me/reports/rgsafemath#adoption' if pagename == 'stats' else pathto('stats') }}" style="display:inline-flex;align-items:center;min-height:44px;max-width:100%">
-        <img src="{{ pathto('_static/badges/meerkat-badge.svg', 1) }}" width="188" height="36" alt="Tracked with Meerkat"
-             style="max-width:100%;height:auto" loading="lazy" referrerpolicy="no-referrer">
-      </a>
-      <a href="https://snapper.turtletech.us/community/" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;min-height:44px;max-width:100%">
-        <img src="{{ pathto('_static/badges/snapper-badge.svg', 1) }}" width="172" height="36" alt="Read with Snapper"
-             style="max-width:100%;height:auto" loading="lazy" referrerpolicy="no-referrer">
-      </a>
-      <a href="{{ 'https://scimap.rgoswami.me/reports/rgsafemath#citation' if pagename == 'citation' else pathto('citation') }}" style="display:inline-flex;align-items:center;min-height:44px;max-width:100%">
-        <img src="{{ pathto('_static/badges/ookcite-badge.svg', 1) }}" width="172" height="36" alt="Cite with OokCite"
-             style="max-width:100%;height:auto" loading="lazy" referrerpolicy="no-referrer">
-      </a>
-      <span style="color:var(--sy-c-text-weak);font-size:0.9em"><button type="button" class="sembr-toggle" aria-pressed="false" title="Toggle Snapper semantic line breaks (one sentence per line)">semantic line breaks: <span class="sembr-state">off</span></button></span>
-      <span style="color:var(--sy-c-text-weak);font-size:0.9em">provided by <a href="https://turtletech.us/" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline">TurtleTech ehf</a></span>
-    </nav>
+    {% include "partials/reader-controls.html" %}
     <div class="sy-foot-reserved md:flex justify-between items-center">
       {% include "components/foot-copyright.html" %}
       {% include "partials/foot-socials.html" %}

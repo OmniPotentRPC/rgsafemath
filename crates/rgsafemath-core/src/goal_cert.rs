@@ -62,6 +62,8 @@ impl core::fmt::Display for GoalCertError {
     }
 }
 
+impl core::error::Error for GoalCertError {}
+
 /// Posterior enclosure returned by [`goal_cert_gp_posterior`].
 ///
 /// Same value as [`GoalCertResult`]. The name is the one used by the

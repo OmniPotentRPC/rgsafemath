@@ -45,6 +45,8 @@ impl core::fmt::Display for DenseResidualError {
     }
 }
 
+impl core::error::Error for DenseResidualError {}
+
 // ============================================================================
 // Signed numbers of several words
 // ============================================================================

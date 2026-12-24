@@ -102,10 +102,25 @@ pub struct SplitKPartial {
 /// Errors returned by centered residue lifting.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CenteredCrtError {
+    /// The slices do not have the lengths that the dimensions ask for.
     Shape,
+    /// An integer needs more than 128 bits, or the moduli do not cover twice the radius.
     RadiusExceedsBasis,
+    /// There is no partial product, or their dimensions differ.
     IncompatibleSplitK,
 }
+
+impl core::fmt::Display for CenteredCrtError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Shape => "incompatible dimensions for the exact integer product",
+            Self::RadiusExceedsBasis => "exact integer product exceeds 128 bits or the moduli",
+            Self::IncompatibleSplitK => "no partial products, or their dimensions differ",
+        })
+    }
+}
+
+impl core::error::Error for CenteredCrtError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct U256 {

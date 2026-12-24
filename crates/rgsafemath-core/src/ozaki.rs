@@ -1528,8 +1528,7 @@ impl core::fmt::Display for OzakiError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for OzakiError {}
+impl core::error::Error for OzakiError {}
 
 /// Returns `true` when every `u64` value converts to `f64` with zero rounding.
 #[inline]

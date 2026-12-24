@@ -79,8 +79,7 @@ impl core::fmt::Display for SpdFactorError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for SpdFactorError {}
+impl core::error::Error for SpdFactorError {}
 
 /// Lower Cholesky factor `L` of `A + shift I`.
 ///

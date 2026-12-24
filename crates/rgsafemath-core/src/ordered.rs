@@ -60,6 +60,8 @@ impl core::fmt::Display for OrderedError {
     }
 }
 
+impl core::error::Error for OrderedError {}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Block {
     level: u8,

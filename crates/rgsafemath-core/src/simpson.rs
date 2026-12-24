@@ -26,6 +26,17 @@ pub enum SimpsonError {
     NonFinite,
 }
 
+impl core::fmt::Display for SimpsonError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Intervals => "a Simpson rule needs at least two intervals",
+            Self::NonFinite => "an argument or the result of the Simpson rule is not finite",
+        })
+    }
+}
+
+impl core::error::Error for SimpsonError {}
+
 /// The weights of the `intervals + 1` nodes in units of `4 h / 3`, for at least two intervals.
 /// They are multiples of 1/32, and none exceeds 1.
 fn coefficients(intervals: usize) -> impl Iterator<Item = f64> {

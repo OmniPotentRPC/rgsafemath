@@ -76,8 +76,7 @@ impl core::fmt::Display for ExactGevError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ExactGevError {}
+impl core::error::Error for ExactGevError {}
 
 /// Certified refinement summary for a symmetric definite pencil.
 #[derive(Clone, Debug, PartialEq)]

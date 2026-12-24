@@ -4,6 +4,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Every error type implements `core::error::Error`, with and without the feature `std`, so `?` works in a function that returns a boxed error. `SimpsonError` and `CenteredCrtError` say in words what was refused.
+
 ## [0.12.0] - 2026-12-24
 
 Every function of v0.11.0 returns the same bits as before.

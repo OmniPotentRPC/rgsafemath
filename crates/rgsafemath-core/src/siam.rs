@@ -90,9 +90,13 @@ fn isqrt_u128(n: u128) -> u128 {
 
 #[cfg(any(test, not(feature = "std")))]
 fn sqrt_f64_software(x: f64) -> f64 {
-    // `f64::sqrt` is a std method, so the no_std arm cannot call it.
-    // The measured `f64.sqrt` instruction quiets a NaN and keeps its sign.
-    // A negative input, including -inf, is the canonical -qNaN.
+    // `x.sqrt()` is a std method, so only `feature = "std"` calls it.
+    // Without std, a NaN is quieted and keeps its sign and payload.
+    // A negative input, including -inf, returns `-f64::NAN`.
+    // On rustc 1.89.0 with emscripten 5.0.3, libm and `f64x2.sqrt` of a
+    // negative input return `7ff8000000000000`.
+    // On rustc 1.101.0 with emscripten 5.0.3 they return `fff8000000000000`.
+    // The no_std arm stays on the negative quiet NaN.
     if x.is_nan() || x < 0.0 {
         #[cfg(feature = "std")]
         {
@@ -4677,6 +4681,30 @@ mod tests {
         assert!(!cf.is_sign_negative(), "c bits {:016x}", cf.to_bits());
         assert_eq!(sf, -1.0);
         assert_eq!(rf, -2.0);
+    }
+
+    #[cfg(not(feature = "std"))]
+    #[test]
+    fn software_sqrt_no_std_matches_the_wasm_nan_bits() {
+        assert_eq!(sqrt_f64_software(-1.0).to_bits(), 0xfff8_0000_0000_0000);
+        assert_eq!(
+            sqrt_f64_software(f64::NEG_INFINITY).to_bits(),
+            0xfff8_0000_0000_0000
+        );
+        let signaling = f64::from_bits(0x7ff0_0000_0000_0001);
+        assert_eq!(
+            sqrt_f64_software(signaling).to_bits(),
+            0x7ff8_0000_0000_0001
+        );
+        let negative = f64::from_bits(0xfff0_0000_0000_0001);
+        assert_eq!(sqrt_f64_software(negative).to_bits(), 0xfff8_0000_0000_0001);
+        assert_eq!(sqrt_f64_software(-0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(sqrt_f64_software(0.0).to_bits(), 0);
+        assert_eq!(sqrt_f64_software(4.0), 2.0);
+        assert_eq!(
+            sqrt_f64_software(f64::INFINITY).to_bits(),
+            f64::INFINITY.to_bits()
+        );
     }
 
     #[cfg(feature = "std")]

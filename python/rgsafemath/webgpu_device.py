@@ -135,6 +135,15 @@ def dispatch_mapped(shader: Path, entry: str, payload: bytes, out_bytes: int) ->
     return _as_bytes(raw)
 
 
+def dispatch_dot2_lanes(shader: Path, payload: bytes) -> bytes:
+    """Sixteen lane workgroups, then the canonical merge. The result is 12 bytes."""
+    device = browser_device()
+    raw = _run(
+        dispatch_module().dispatchDot2Lanes(device, _shader_text(shader), assign_bytes(payload))
+    )
+    return _as_bytes(raw)
+
+
 def dispatch_sum2_par(shader: Path, payload: bytes) -> bytes:
     """Fill, merge, and tail in one submit. The result is the first 8 bytes."""
     device = browser_device()

@@ -82,14 +82,16 @@ def test_webgpu_does_not_return_a_host_sum():
 def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
     root = Path(__file__).resolve().parents[2]
     shader = (root / "python" / "rgsafemath" / "webgpu_f64.wgsl").read_text()
-    assert "4000000u" in shader
-    assert "1000000u" not in shader
+    assert "1000000u" in shader
     assert "200000u" not in shader
+    assert "4000000u" not in shader
     tail = shader.split("pc = next;", 1)[1]
     assert "0xfff80000u" not in tail
     assert "outp[2] = 1u" in tail
     assert "outp[2] = 0u" in shader
-    assert "4000000u" in shader
+    assert "1000000u" in shader
+    assert "fn dot2_lanes(" in shader
+    assert "fn f64_apply(" in shader
     assert "fn dot2(" in shader
     assert "fn erfcx(" in shader
     assert "fn erfcx_deriv(" in shader

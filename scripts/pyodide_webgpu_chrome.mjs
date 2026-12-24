@@ -134,7 +134,7 @@ try {
       pending.set(++id, resolve);
       ws.send(JSON.stringify({ id, method, params }));
     });
-  for (let i = 0; i < 2000; i++) {
+  for (let i = 0; i < 1200; i++) {
     const got = await send("Runtime.evaluate", {
       expression: "document.getElementById('out').textContent",
       returnByValue: true,

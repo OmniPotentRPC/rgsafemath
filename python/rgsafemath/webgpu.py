@@ -2,8 +2,9 @@
 
 ``repro_sum`` and ``sum2`` use the Dawn WGSL module that matched native bits
 on lavapipe. ``repro_dot`` uses the wgpu shader that matched native bits on
-lavapipe for in-range products. ``dot2``, ``erfcx``, and ``erfcx_deriv`` use one
-sequential interpreter in ``webgpu_f64.wgsl``. Each arithmetic operation has one call site.
+lavapipe for in-range products. ``dot2`` is the canonical 16-lane product in
+``webgpu_f64.wgsl``, one workgroup per lane. ``erfcx`` and ``erfcx_deriv`` stay
+on the interpreter in that file. Each interpreter step has one call site.
 An inlined integer ``dot2`` dropped the Chrome device. A missing adapter
 raises ``RuntimeError``.
 This module never calls the host kernel in place of a device result.
@@ -36,11 +37,11 @@ _ENTRIES = {
     "repro_sum": ("repro_sum", _SHADER),
     "sum2": ("sum2", _SHADER),
     "sum2_par": ("sum2_par", _SHADER),
-    "dot2": ("dot2", _SHADER_F64),
+    "dot2": ("dot2_lanes", _SHADER_F64),
     "erfcx": ("erfcx", _SHADER_F64),
     "erfcx_deriv": ("erfcx_deriv", _SHADER_F64),
 }
-_F64_ENTRIES = frozenset({"dot2", "erfcx", "erfcx_deriv"})
+_F64_ENTRIES = frozenset({"dot2", "dot2_lanes", "erfcx", "erfcx_deriv"})
 _probe: bool | None = None
 
 
@@ -126,13 +127,6 @@ def _decode_records(raw: bytes, count: int, entry: str) -> list[np.float64]:
     return values
 
 
-def _node_timeout(payloads: list[bytes]) -> float:
-    """Seconds for one node dispatch. Matches the browser submit budget."""
-    largest = max((len(payload) for payload in payloads), default=0)
-    scaled = (largest / 103128) * 120 * 4
-    return max(180.0, min(scaled + 60.0, 660.0))
-
-
 def _node_dispatch(shader: Path, entry: str, payloads: list[bytes]) -> list[np.float64]:
     if not shader.is_file() or not _RUNNER.is_file():
         raise RuntimeError(f"WebGPU shader is not packaged. {_NO_HOST}")
@@ -142,7 +136,7 @@ def _node_dispatch(shader: Path, entry: str, payloads: list[bytes]) -> list[np.f
             with tempfile.NamedTemporaryFile(delete=False) as handle:
                 handle.write(payload)
                 paths.append(handle.name)
-        code, out, err = _run([str(shader), entry, *paths], _node_timeout(payloads))
+        code, out, err = _run([str(shader), entry, *paths], 180)
     finally:
         for path in paths:
             with contextlib.suppress(OSError):
@@ -162,6 +156,11 @@ def _browser_dispatch_many(shader: Path, entry: str, payloads: list[bytes]) -> l
     if entry == "sum2_par":
         raws = [dispatch_sum2_par(shader, payload) for payload in payloads]
         return [_decode_records(raw, 1, "sum2")[0] for raw in raws]
+    if entry == "dot2_lanes":
+        from .webgpu_device import dispatch_dot2_lanes
+
+        raws = [dispatch_dot2_lanes(shader, payload) for payload in payloads]
+        return [_decode_records(raw, 1, entry)[0] for raw in raws]
     stride = _record_bytes(entry)
     raws = [dispatch_mapped(shader, entry, payload, stride) for payload in payloads]
     return [_decode_records(raw, 1, entry)[0] for raw in raws]
@@ -220,18 +219,25 @@ def _program_array(words: list[int]) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.float64)
 
 
+def _lane_payload(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """n, padding, x, then y. The lane shader reads this as u32 pairs."""
+    n = int(left.size)
+    raw = np.zeros(1 + n * 2, dtype=np.float64)
+    raw[:1].view(np.uint32)[0] = n
+    raw[1 : 1 + n] = left
+    raw[1 + n :] = right
+    return raw
+
+
 def dot2(x, y) -> np.float64:
     """Canonical lane ``dot2`` on the device. Empty input is the defined ``+0``."""
-    from .webgpu_prog import program_dot2
-
     left = _as_f64_1d(x)
     right = _as_f64_1d(y)
     if left.shape != right.shape:
         raise ValueError("dot2: slice lengths differ")
     if left.size == 0:
         return np.float64(0.0)
-    words = program_dot2([float(item) for item in left], [float(item) for item in right])
-    return dispatch_many("dot2", [_program_array(words)])[0]
+    return dispatch_many("dot2", [_lane_payload(left, right)])[0]
 
 
 def repro_dot(x, y) -> np.float64:

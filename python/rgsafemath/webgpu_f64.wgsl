@@ -1,6 +1,7 @@
 // IEEE-754 binary64 add, mul, div, and fma, then the dot2 / erfcx kernels.
 // WGSL has no f64. The limb code matches the host operations those kernels use.
-// One workgroup walks the inputs in order. It does not build a wide reduction tree.
+// dot2_lanes is the canonical 16-lane product, one workgroup per lane.
+// erfcx stays on the interpreter so each arithmetic step has one call site.
 
 struct Wide {
     w: array<u32, 8>,
@@ -786,12 +787,246 @@ fn f64_ge(a: vec2<u32>, b: vec2<u32>) -> bool {
     return !f64_lt(a, b);
 }
 
+@group(0) @binding(0) var<storage, read> mem: array<u32>;
+@group(0) @binding(1) var<storage, read_write> outp: array<u32>;
+
+// @f64-split
+// One call to each soft-float operation. Inlining a 16-wide tree dropped the device.
+fn f64_apply(op: u32, a: vec2<u32>, b: vec2<u32>, c: vec2<u32>) -> vec2<u32> {
+    if (op == 1u) { return f64_add(a, b); }
+    if (op == 2u) { return f64_sub(a, b); }
+    if (op == 3u) { return f64_mul(a, b); }
+    if (op == 4u) { return f64_fma(a, b, c); }
+    return f64_neg(a);
+}
+
+fn mem_f64(index: u32) -> vec2<u32> {
+    let base = 2u + index * 2u;
+    return vec2<u32>(mem[base], mem[base + 1u]);
+}
+
+// mode 0: sixteen workgroups, one lane each. mode 1: merge, tail, and the final add.
+// The programs are two_prod_fma, two_sum, and the host merge, one soft-float op per step.
+@compute @workgroup_size(1)
+fn dot2_lanes(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let mode = outp[3];
+    let k = gid.x;
+    let n = mem[0];
+    if (mode == 0u && k >= 16u) { return; }
+    if (mode == 1u && k != 0u) { return; }
+    var prod_op = array<u32, 11>(3u, 5u, 4u, 1u, 2u, 2u, 2u, 2u, 1u, 1u, 1u);
+    var prod_a = array<u32, 11>(2u, 4u, 2u, 0u, 7u, 7u, 0u, 4u, 10u, 12u, 1u);
+    var prod_b = array<u32, 11>(3u, 0u, 3u, 4u, 0u, 8u, 9u, 8u, 11u, 6u, 13u);
+    var prod_c = array<u32, 11>(0u, 0u, 5u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    var prod_dst = array<u32, 11>(4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 1u);
+    var merge_op = array<u32, 8>(1u, 2u, 2u, 2u, 2u, 1u, 1u, 1u);
+    var merge_a = array<u32, 8>(0u, 7u, 7u, 0u, 2u, 10u, 12u, 1u);
+    var merge_b = array<u32, 8>(2u, 0u, 8u, 9u, 8u, 11u, 3u, 13u);
+    var merge_c = array<u32, 8>(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    var merge_dst = array<u32, 8>(7u, 8u, 9u, 10u, 11u, 12u, 13u, 1u);
+    var reg: array<vec2<u32>, 16>;
+    var ls: array<vec2<u32>, 16>;
+    var lc: array<vec2<u32>, 16>;
+    var a0s = F64_ZERO;
+    var a0c = F64_ZERO;
+    var a1s = F64_ZERO;
+    var a1c = F64_ZERO;
+    let full = n - (n % 16u);
+    var tail = full;
+    if (full + 8u <= n) { tail = full + 8u; }
+    var kind = 0u;
+    if (mode == 1u) {
+        kind = 3u;
+        for (var lane = 0u; lane < 16u; lane = lane + 1u) {
+            let base = 4u + lane * 4u;
+            ls[lane] = vec2<u32>(outp[base], outp[base + 1u]);
+            lc[lane] = vec2<u32>(outp[base + 2u], outp[base + 3u]);
+        }
+    }
+    var cursor = 0u;
+    var step = 0u;
+    var program = 0u;
+    var loaded = false;
+    var dest = 0u;
+    var guard = 0u;
+    loop {
+        if (guard >= 1000000u) {
+            outp[0] = 0u;
+            outp[1] = 0u;
+            outp[2] = 1u;
+            return;
+        }
+        guard = guard + 1u;
+        if (!loaded) {
+            if (kind == 0u) {
+                let index = k + cursor * 16u;
+                if (index >= full) {
+                    kind = 1u;
+                    cursor = 0u;
+                    continue;
+                }
+                reg[2] = mem_f64(index);
+                reg[3] = mem_f64(n + index);
+                program = 0u;
+                step = 0u;
+                loaded = true;
+                cursor = cursor + 1u;
+            } else if (kind == 1u) {
+                if (k < 8u && full + 8u <= n && cursor == 0u) {
+                    reg[2] = mem_f64(full + k);
+                    reg[3] = mem_f64(n + full + k);
+                    program = 0u;
+                    step = 0u;
+                    loaded = true;
+                    cursor = 1u;
+                } else {
+                    kind = 2u;
+                }
+                continue;
+            } else if (kind == 2u) {
+                let base = 4u + k * 4u;
+                outp[base] = reg[0].x;
+                outp[base + 1u] = reg[0].y;
+                outp[base + 2u] = reg[1].x;
+                outp[base + 3u] = reg[1].y;
+                return;
+            } else if (kind == 3u) {
+                if (n < 16u || cursor >= 8u) {
+                    kind = 4u;
+                    cursor = 0u;
+                    continue;
+                }
+                reg[0] = ls[cursor];
+                reg[1] = lc[cursor];
+                reg[2] = ls[cursor + 8u];
+                reg[3] = lc[cursor + 8u];
+                dest = cursor;
+                program = 1u;
+                step = 0u;
+                loaded = true;
+                cursor = cursor + 1u;
+            } else if (kind == 4u) {
+                if (cursor >= 4u) {
+                    kind = 5u;
+                    continue;
+                }
+                reg[0] = ls[cursor];
+                reg[1] = lc[cursor];
+                reg[2] = ls[cursor + 4u];
+                reg[3] = lc[cursor + 4u];
+                dest = cursor;
+                program = 1u;
+                step = 0u;
+                loaded = true;
+                cursor = cursor + 1u;
+            } else if (kind == 5u) {
+                reg[0] = ls[0];
+                reg[1] = lc[0];
+                reg[2] = ls[2];
+                reg[3] = lc[2];
+                dest = 16u;
+                program = 1u;
+                step = 0u;
+                loaded = true;
+            } else if (kind == 6u) {
+                reg[0] = ls[1];
+                reg[1] = lc[1];
+                reg[2] = ls[3];
+                reg[3] = lc[3];
+                dest = 17u;
+                program = 1u;
+                step = 0u;
+                loaded = true;
+            } else if (kind == 7u) {
+                reg[0] = a0s;
+                reg[1] = a0c;
+                reg[2] = a1s;
+                reg[3] = a1c;
+                dest = 18u;
+                program = 1u;
+                step = 0u;
+                loaded = true;
+            } else if (kind == 8u) {
+                if (cursor >= n) {
+                    kind = 9u;
+                    continue;
+                }
+                reg[2] = mem_f64(cursor);
+                reg[3] = mem_f64(n + cursor);
+                program = 0u;
+                step = 0u;
+                loaded = true;
+                cursor = cursor + 1u;
+            } else if (kind == 9u) {
+                program = 2u;
+                step = 0u;
+                loaded = true;
+            } else {
+                outp[0] = reg[0].x;
+                outp[1] = reg[0].y;
+                outp[2] = 0u;
+                return;
+            }
+        }
+        var op = 0u;
+        var ia = 0u;
+        var ib = 0u;
+        var ic = 0u;
+        var idst = 0u;
+        if (program == 0u) {
+            op = prod_op[step];
+            ia = prod_a[step];
+            ib = prod_b[step];
+            ic = prod_c[step];
+            idst = prod_dst[step];
+        } else if (program == 1u) {
+            op = merge_op[step];
+            ia = merge_a[step];
+            ib = merge_b[step];
+            ic = merge_c[step];
+            idst = merge_dst[step];
+        } else {
+            op = 1u;
+            ia = 0u;
+            ib = 1u;
+            idst = 0u;
+        }
+        reg[idst] = f64_apply(op, reg[ia], reg[ib], reg[ic]);
+        step = step + 1u;
+        if (program == 0u && step == 11u) {
+            reg[0] = reg[7];
+            step = 0u;
+            loaded = false;
+        } else if (program == 1u && step == 8u) {
+            reg[0] = reg[7];
+            if (dest < 16u) {
+                ls[dest] = reg[0];
+                lc[dest] = reg[1];
+            } else if (dest == 16u) {
+                a0s = reg[0];
+                a0c = reg[1];
+                kind = 6u;
+            } else if (dest == 17u) {
+                a1s = reg[0];
+                a1c = reg[1];
+                kind = 7u;
+            } else {
+                kind = 8u;
+                cursor = tail;
+            }
+            step = 0u;
+            loaded = false;
+        } else if (program == 2u) {
+            kind = 10u;
+            loaded = false;
+        }
+    }
+}
+
+// @f64-interp
 struct Regs {
     v: array<vec2<u32>, 128>,
 }
-
-@group(0) @binding(0) var<storage, read> mem: array<u32>;
-@group(0) @binding(1) var<storage, read_write> outp: array<u32>;
 
 fn binary64_prog() {
     let nins = mem[0];
@@ -800,8 +1035,8 @@ fn binary64_prog() {
     var pc = 0u;
     var steps = 0u;
     loop {
-        // A dot2 of 40000 lanes is about 1.5e6 steps. Past this budget the status word stays 1.
-        if (steps >= 4000000u || pc >= nins) { break; }
+        // The chrome programs stay under this budget. Past it the status word stays 1.
+        if (steps >= 1000000u || pc >= nins) { break; }
         steps = steps + 1u;
         let w0 = mem[2u + pc * 2u];
         let w1 = mem[2u + pc * 2u + 1u];

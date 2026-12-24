@@ -65,7 +65,21 @@ async function compilePipeline(device, module, entryPoint, layout, timeoutMs) {
   return device.createComputePipeline(desc);
 }
 
+// The lane product and the interpreter are separate modules. One module that
+// held both dropped the SwiftShader device.
+function sliceF64(code, entries) {
+  const splitAt = code.indexOf("// @f64-split\n");
+  const interpAt = code.indexOf("// @f64-interp\n");
+  if (splitAt < 0 || interpAt < 0) return code;
+  const soft = code.slice(0, splitAt);
+  const lane = code.slice(splitAt, interpAt);
+  const interp = code.slice(interpAt);
+  const wantLane = entries.some((entry) => entry === "dot2_lanes");
+  return wantLane ? soft + lane : soft + interp;
+}
+
 export async function cachedPipelines(device, code, entries, timeoutMs = 120000) {
+  code = sliceF64(code, entries);
   const key = `auto\n${entries.join("\n")}\n${code}`;
   return cached(device, key, async () => {
     const module = device.createShaderModule({ code });
@@ -101,11 +115,9 @@ async function mapCopy(device, encoder, source, size, timeoutMs) {
   return raw;
 }
 
-// A 5318-lane dot2 program is about 100 KiB and finishes well inside two minutes.
-// 40000 lanes are about 640 KiB and about 1.5e6 interpreter steps on SwiftShader.
-function submitBudget(bytes) {
-  const scaled = Math.ceil((bytes / 103128) * 120000 * 4);
-  return Math.max(120000, Math.min(scaled, 600000));
+// A 5318-lane interpreter program is about 100 KiB and finishes inside two minutes.
+function submitBudget(_bytes) {
+  return 120000;
 }
 
 export function adapterInfoJson(adapter) {
@@ -156,6 +168,44 @@ export async function dispatchPair(device, pipeline, input, outBytes, workgroups
   const raw = await mapCopy(device, encoder, outBuf, outBytes, timeout);
   inBuf.destroy();
   outBuf.destroy();
+  return raw;
+}
+
+const DOT2_LANE_BYTES = 272;
+
+// Sixteen lane workgroups, then one merge. The first 12 bytes are the value and status.
+// Word 3 of the scratch buffer is the pass: 0 builds lanes, 1 merges them.
+export async function dispatchDot2Lanes(device, code, input, timeoutMs = 120000) {
+  const pipes = await cachedPipelines(device, code, ["dot2_lanes"], timeoutMs);
+  const scratch = storage(device, DOT2_LANE_BYTES, COPY_DST | COPY_SRC);
+  const inBuf = storage(device, input.byteLength, COPY_DST);
+  device.queue.writeBuffer(scratch, 0, new Uint8Array(DOT2_LANE_BYTES));
+  device.queue.writeBuffer(inBuf, 0, input);
+  const bind = device.createBindGroup({
+    layout: pipes[0].getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: inBuf } },
+      { binding: 1, resource: { buffer: scratch } },
+    ],
+  });
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipes[0]);
+  pass.setBindGroup(0, bind);
+  pass.dispatchWorkgroups(16);
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+  await withTimeout(device.queue.onSubmittedWorkDone(), timeoutMs, "dot2 lanes");
+  device.queue.writeBuffer(scratch, 12, new Uint32Array([1]));
+  const encoder2 = device.createCommandEncoder();
+  const pass2 = encoder2.beginComputePass();
+  pass2.setPipeline(pipes[0]);
+  pass2.setBindGroup(0, bind);
+  pass2.dispatchWorkgroups(1);
+  pass2.end();
+  const raw = await mapCopy(device, encoder2, scratch, 12, timeoutMs);
+  inBuf.destroy();
+  scratch.destroy();
   return raw;
 }
 

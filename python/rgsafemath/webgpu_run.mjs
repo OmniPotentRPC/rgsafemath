@@ -3,7 +3,13 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-import { cachedPipelines, dispatchPair, dispatchSum2Par, openDevice } from "./webgpu_dispatch.mjs";
+import {
+  cachedPipelines,
+  dispatchDot2Lanes,
+  dispatchPair,
+  dispatchSum2Par,
+  openDevice,
+} from "./webgpu_dispatch.mjs";
 
 const absent =
   "WebGPU is absent. CUDA and HIP are not part of this WebAssembly build. " +
@@ -61,7 +67,7 @@ if (!opened) {
   process.exit(3);
 }
 const { device } = opened;
-const programEntries = new Set(["dot2", "erfcx", "erfcx_deriv"]);
+const programEntries = new Set(["dot2", "dot2_lanes", "erfcx", "erfcx_deriv"]);
 const outBytes = programEntries.has(entryPoint) ? 12 : 8;
 
 try {
@@ -75,7 +81,9 @@ try {
     const raw =
       entryPoint === "sum2_par"
         ? await dispatchSum2Par(device, code, input)
-        : await dispatchPair(device, pipeline, input, outBytes, 1);
+        : entryPoint === "dot2_lanes"
+          ? await dispatchDot2Lanes(device, code, input)
+          : await dispatchPair(device, pipeline, input, outBytes, 1);
     if (outBytes === 12 && raw.length >= 12) {
       const status = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getUint32(8, true);
       if (status !== 0) {

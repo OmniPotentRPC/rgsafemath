@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-24
+
 Every function of v0.11.0 returns the same bits as before.
 The one exception is the sign of a NaN, named under Fixed.
 

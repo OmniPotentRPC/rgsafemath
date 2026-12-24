@@ -90,11 +90,21 @@ fn isqrt_u128(n: u128) -> u128 {
 
 #[cfg(any(test, not(feature = "std")))]
 fn sqrt_f64_software(x: f64) -> f64 {
+    // `f64::sqrt` is a std method, so the no_std arm cannot call it.
+    // The measured `f64.sqrt` instruction quiets a NaN and keeps its sign.
+    // A negative input, including -inf, is the canonical -qNaN.
     if x.is_nan() || x < 0.0 {
-        // These bits are this target's f64::sqrt.
-        // Rust 1.93 on emscripten returns +qNaN for a negative argument.
-        // The nightly std rebuilt for the par runtime returns -qNaN for -inf.
-        return x.sqrt();
+        #[cfg(feature = "std")]
+        {
+            return x.sqrt();
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            if x.is_nan() {
+                return f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000);
+            }
+            return -f64::NAN;
+        }
     }
     if x == 0.0 || x.is_infinite() {
         return x;

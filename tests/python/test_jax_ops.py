@@ -75,6 +75,41 @@ def test_native_mode_works_without_ffi() -> None:
     np.testing.assert_allclose(np.asarray(y), np.array([3.0, 7.0]))
 
 
+def test_native_scalar_dot_accepts_the_shared_axes() -> None:
+    """A 0-d native dot returns the product for every axis the shared rule accepts."""
+    jax.config.update("jax_enable_x64", True)
+    left = jnp.asarray(np.float64(3.0))
+    right = jnp.asarray(np.float64(4.0))
+    assert left.ndim == 0
+    product = np.float64(12.0)
+
+    def check(got: jax.Array, label: str) -> None:
+        assert got.shape == (), (label, got.shape)
+        assert float(got) == float(product)
+        bits = int(np.asarray(got, dtype=np.float64).view(np.uint64))
+        assert bits == int(product.view(np.uint64)), (label, hex(bits))
+
+    check(jax_ops.repro_dot(left, right, mode="native"), "default")
+    for axis in (None, (), -1, 0):
+        for keepdims in (False, True):
+            check(
+                jax_ops.repro_dot(left, right, axis=axis, keepdims=keepdims, mode="native"),
+                f"axis={axis!r} keepdims={keepdims}",
+            )
+    with pytest.raises(ValueError, match=r"axis 1 is out of bounds") as raised:
+        jax_ops.repro_dot(left, right, axis=1, mode="native")
+    assert any(frame.name == "check_scalar_dot_axis" for frame in raised.traceback)
+    with pytest.raises(ValueError, match="exactly one axis") as many:
+        jax_ops.repro_dot(left, right, axis=(0, 1), mode="native")
+    assert any(frame.name == "check_scalar_dot_axis" for frame in many.traceback)
+    grid = jnp.asarray([[1.0, 2.0], [3.0, 4.0]])
+    ones = jnp.ones((2, 2))
+    by_column = np.asarray(jax_ops.repro_dot(grid, ones, axis=0, mode="native"))
+    by_row = np.asarray(jax_ops.repro_dot(grid, ones, axis=-1, mode="native"))
+    np.testing.assert_array_equal(by_column, np.array([4.0, 6.0]))
+    np.testing.assert_array_equal(by_row, np.array([3.0, 7.0]))
+
+
 def test_repro_rejects_f32_without_silent_downgrade() -> None:
     x32 = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
     with pytest.raises(TypeError, match="float64"):

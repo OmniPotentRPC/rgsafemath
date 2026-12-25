@@ -2572,7 +2572,6 @@ mod tests {
         assert_eq!(phi2_certified(f64::NEG_INFINITY), 0.0);
     }
 
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
     #[test]
     fn special_slices_cross_isa_bit_exact() {
         use crate::lanes::assert_isas_match_scalar;
@@ -2621,7 +2620,6 @@ mod tests {
     }
 
     /// Vectors with arguments from all branches of a function, on every instruction set.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
     #[test]
     fn mixed_arguments_match_scalar_on_every_instruction_set() {
         use crate::lanes::assert_isas_match_scalar;

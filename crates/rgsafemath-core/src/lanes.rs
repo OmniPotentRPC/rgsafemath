@@ -3,8 +3,8 @@
 
 //! One kernel body for a single binary64 and for SIMD vectors of them.
 //!
-//! A kernel written over [`Lanes`] compiles to the scalar function and to its AVX2 and
-//! AVX-512F slices. Every lane goes through the same IEEE-754 operations in the same
+//! A kernel written over [`Lanes`] compiles to the scalar function and to its slices for AVX2,
+//! AVX-512F and NEON. Every lane goes through the same IEEE-754 operations in the same
 //! order, so a slice returns the bits of the scalar function.
 //!
 //! Vector code here and in the kernels consists of `#[inline(always)]` functions. A closure,
@@ -15,7 +15,10 @@ use core::ops::{Add, Div, Mul, Neg, Sub};
 
 use crate::eft::{fma_f64, two_prod_fma};
 
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[cfg(any(
+    all(feature = "std", target_arch = "x86_64"),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 mod map;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon;
@@ -456,6 +459,35 @@ pub(crate) fn check_limits<F: Kernel<OUT>, const OUT: usize>(
     }
 }
 
+/// Reads `len` numbers from the first pointer and writes to each of the others.
+///
+/// # Safety
+/// The pointers are valid for `len` numbers. The first one may be equal to one of the others.
+/// Apart from that, the memory behind them does not overlap.
+type Map<const OUT: usize> = unsafe fn(*const f64, [*mut f64; OUT], usize);
+
+/// The fastest way of this CPU to evaluate the kernel `F` for `len` numbers. For less than four
+/// of them it is [`Kernel::scalar`], like without vectors.
+#[inline]
+fn best<F: Kernel<OUT>, const OUT: usize>(len: usize) -> Option<Map<OUT>> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if len >= 4 {
+        return Some(neon::map::<F, OUT>);
+    }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if len >= 4 {
+        if len >= 8 && std::is_x86_feature_detected!("avx512f") {
+            return Some(x86::map_avx512::<F, OUT>);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return Some(x86::map_avx2::<F, OUT>);
+        }
+    }
+    // Not every target has vectors.
+    let _ = len;
+    None
+}
+
 /// Writes output `o` of the kernel `F` at `xs[i]` to `outs[o][i]`.
 ///
 /// # Panics
@@ -466,8 +498,7 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
         outs.iter().all(|out| out.len() == xs.len()),
         "slice lengths differ"
     );
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if let Some(map) = x86::best::<F, OUT>(xs.len()) {
+    if let Some(map) = best::<F, OUT>(xs.len()) {
         let outs = outs.each_mut().map(|out| out.as_mut_ptr());
         // Safety: the slices have one length and do not overlap.
         return unsafe { map(xs.as_ptr(), outs, xs.len()) };
@@ -503,8 +534,7 @@ pub(crate) const PART: usize = 1024;
 /// Replaces each element of `buf` by its image under the kernel `F`.
 #[inline]
 pub(crate) fn map_slice_inplace<F: Kernel<1>>(buf: &mut [f64]) {
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if let Some(map) = x86::best::<F, 1>(buf.len()) {
+    if let Some(map) = best::<F, 1>(buf.len()) {
         let p = buf.as_mut_ptr();
         // Safety: the one output is the input.
         return unsafe { map(p, [p], buf.len()) };
@@ -514,25 +544,15 @@ pub(crate) fn map_slice_inplace<F: Kernel<1>>(buf: &mut [f64]) {
     }
 }
 
-/// Runs the kernel `F` on every SIMD instruction set of this CPU, for slices of many
-/// lengths, and compares the bits with [`Kernel::scalar`].
-#[cfg(all(test, feature = "std", target_arch = "x86_64"))]
+/// Runs the kernel `F` over slices of many lengths, on every SIMD instruction set of this CPU as
+/// well, and compares the bits with [`Kernel::scalar`].
+#[cfg(test)]
 pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f64]) {
-    let mut isas: alloc::vec::Vec<(&str, map::Map<OUT>)> = alloc::vec::Vec::new();
-    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        isas.push(("avx2", x86::map_avx2::<F, OUT>));
-    }
-    if std::is_x86_feature_detected!("avx512f") {
-        isas.push(("avx512f", x86::map_avx512::<F, OUT>));
-    }
-
     const UNTOUCHED: f64 = 12_345.0;
-    for (isa, map) in isas {
+    let check = |isa: &str, map: &dyn Fn(&[f64], [&mut [f64]; OUT])| {
         for n in (0..=17).chain(xs.len() - 9..=xs.len()) {
             let mut buffers = [(); OUT].map(|()| alloc::vec![UNTOUCHED; n + 8]);
-            let outs = buffers.each_mut().map(|b| b.as_mut_ptr());
-            // Safety: the CPU has the instruction set, and there is room for `n` numbers.
-            unsafe { map(xs.as_ptr(), outs, n) };
+            map(&xs[..n], buffers.each_mut().map(|b| &mut b[..n]));
             for (i, &x) in xs[..n].iter().enumerate() {
                 for (o, want) in F::scalar(x).into_iter().enumerate() {
                     let got = buffers[o][i];
@@ -547,12 +567,29 @@ pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f
                 "{isa}, length {n}"
             );
         }
+    };
+    check("best", &map_slice::<F, OUT>);
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        let on = |map: Map<OUT>| {
+            move |xs: &[f64], mut outs: [&mut [f64]; OUT]| {
+                let outs = outs.each_mut().map(|out| out.as_mut_ptr());
+                // Safety: the CPU has the instruction set, and the slices have one length.
+                unsafe { map(xs.as_ptr(), outs, xs.len()) }
+            }
+        };
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            check("avx2", &on(x86::map_avx2::<F, OUT>));
+        }
+        if std::is_x86_feature_detected!("avx512f") {
+            check("avx512f", &on(x86::map_avx512::<F, OUT>));
+        }
     }
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub(crate) mod x86 {
-    use super::map::{Map, Open, Vector, finish, map_vectors};
+    use super::map::{Open, Vector, finish, map_vectors};
     use super::{Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128};
     use core::arch::x86_64::*;
 
@@ -1003,24 +1040,8 @@ pub(crate) mod x86 {
         unsafe { _mm256_cmpgt_epi64(_mm256_set1_epi64x(n as i64), _mm256_setr_epi64x(0, 1, 2, 3)) }
     }
 
-    /// The fastest way of this CPU to evaluate the kernel `F` for `len` numbers. For less than
-    /// four of them it is [`Kernel::scalar`], like without vectors.
-    #[inline]
-    pub(super) fn best<F: Kernel<OUT>, const OUT: usize>(len: usize) -> Option<Map<OUT>> {
-        if len < 4 {
-            return None;
-        }
-        if len >= 8 && std::is_x86_feature_detected!("avx512f") {
-            return Some(map_avx512::<F, OUT>);
-        }
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            return Some(map_avx2::<F, OUT>);
-        }
-        None
-    }
-
     /// # Safety
-    /// As for [`Map`]. The CPU has AVX-512F.
+    /// As for [`super::Map`]. The CPU has AVX-512F.
     #[target_feature(enable = "avx512f")]
     pub(super) unsafe fn map_avx512<F: Kernel<OUT>, const OUT: usize>(
         xs: *const f64,
@@ -1031,7 +1052,7 @@ pub(crate) mod x86 {
     }
 
     /// # Safety
-    /// As for [`Map`]. The CPU has AVX2 and FMA.
+    /// As for [`super::Map`]. The CPU has AVX2 and FMA.
     #[target_feature(enable = "avx2", enable = "fma")]
     pub(super) unsafe fn map_avx2<F: Kernel<OUT>, const OUT: usize>(
         xs: *const f64,

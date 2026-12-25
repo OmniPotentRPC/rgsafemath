@@ -10,13 +10,6 @@ use core::mem::MaybeUninit;
 
 use super::{Kernel, Lanes, Pair};
 
-/// Reads `len` numbers from the first pointer and writes to each of the others.
-///
-/// # Safety
-/// The pointers are valid for `len` numbers. The first one may be equal to one of the others.
-/// Apart from that, the memory behind them does not overlap.
-pub(super) type Map<const OUT: usize> = unsafe fn(*const f64, [*mut f64; OUT], usize);
-
 /// Lanes that lie next to each other in memory.
 pub(super) trait Vector: Lanes {
     const WIDTH: usize;
@@ -64,7 +57,7 @@ impl<V: Vector> Vector for Pair<V> {
 /// leaves open.
 ///
 /// # Safety
-/// As for [`Map`]. The CPU has the instructions of `V`.
+/// As for [`super::Map`]. The CPU has the instructions of `V`.
 #[inline(always)]
 pub(super) unsafe fn map_vectors<V: Vector, F: Kernel<OUT>, const OUT: usize>(
     xs: *const f64,

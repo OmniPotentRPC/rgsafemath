@@ -9,12 +9,13 @@
 use core::arch::aarch64::*;
 use core::ops::{Add, Div, Mul, Neg, Sub};
 
+use super::map::{Open, Vector, finish, map_vectors};
 use super::packed::Four;
-use super::{Lanes, Pair, Table32, Table128};
+use super::{Kernel, Lanes, Pair, Table32, Table128};
 
 // Safety of the intrinsics in this module: the compiler enables NEON for the whole crate when
 // it builds this module. Loads and stores go through references to arrays of the size they
-// touch.
+// touch, except for those of `Vector`.
 
 /// Two lanes.
 #[derive(Clone, Copy)]
@@ -177,6 +178,50 @@ impl Lanes for Neon {
         let count = -i64::from(SHIFT);
         Self::from_bits(unsafe { vshlq_u64(self.to_bits(), vdupq_n_s64(count)) })
     }
+}
+
+impl Vector for Neon {
+    const WIDTH: usize = 2;
+    #[inline(always)]
+    unsafe fn load(p: *const f64, n: usize) -> Self {
+        Self(unsafe {
+            if n == 2 {
+                vld1q_f64(p)
+            } else {
+                vld1q_dup_f64(p)
+            }
+        })
+    }
+    #[inline(always)]
+    unsafe fn store(self, p: *mut f64, n: usize) {
+        unsafe {
+            if n == 2 {
+                vst1q_f64(p, self.0);
+            } else {
+                vst1q_lane_f64::<0>(p, self.0);
+            }
+        }
+    }
+    #[inline(always)]
+    fn positive(self) -> u32 {
+        let bits = self.to_bits();
+        let (low, high) = unsafe { (vgetq_lane_u64::<0>(bits), vgetq_lane_u64::<1>(bits)) };
+        (!low >> 63 | (!high >> 63) << 1) as u32
+    }
+    #[inline(never)]
+    unsafe fn finish<F: Kernel<OUT>, const OUT: usize>(open: &mut Open, outs: [*mut f64; OUT]) {
+        unsafe { finish::<Pair<Self>, F, OUT>(open, outs) }
+    }
+}
+
+/// # Safety
+/// As for [`super::Map`].
+pub(super) unsafe fn map<F: Kernel<OUT>, const OUT: usize>(
+    xs: *const f64,
+    outs: [*mut f64; OUT],
+    len: usize,
+) {
+    unsafe { map_vectors::<Neon, F, OUT>(xs, outs, len) }
 }
 
 /// `[a[0], b[1]]`.

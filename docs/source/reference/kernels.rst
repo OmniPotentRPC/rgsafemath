@@ -557,8 +557,8 @@ Module summary
   Stats: ``WelfordState``, ``welford_stats``, and ``chan_merge``.
   Polynomials: ``comp_horner`` and ``comp_clenshaw``.
   Norms and scaling:
-  ``blue_norm2`` (AVX-512F/AVX2+FMA with Blue fallback), ``blue_norm2_rows``, ``dot2_rows``, ``ruiz_equilibrate``,
-  and ``ruiz_equilibrate_colmajor``.
+  ``blue_norm2`` (AVX-512F/AVX2+FMA with Blue fallback), ``blue_norm2_rows``, ``dot2_rows``,
+  ``ruiz_equilibrate``, and ``ruiz_equilibrate_colmajor``.
   Orthogonalization: ``safe_givens`` and ``mgs2_reorthogonalize``.
   Exact sums: ``fast_acc_sum``, ``exact_sum_sign``, and ``fab_sum``.
 

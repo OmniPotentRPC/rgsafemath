@@ -35,6 +35,32 @@ pub(crate) trait Four: Lanes {
     /// `self` in the lanes where `other` is the same number. The others become the NaN with all
     /// bits set, and the second result tells whether there are any.
     fn agree(self, other: Self) -> (Self, bool);
+    /// The first `a` numbers at `first`, then the first `b` numbers at `then`, then zeros.
+    ///
+    /// # Safety
+    /// These numbers can be read, and `a + b` is at most the number of lanes.
+    unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self;
+    /// Writes the lanes `from..until`, each to its own place after `to`.
+    ///
+    /// # Safety
+    /// These places can be written, and `until` is at most the number of lanes.
+    unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize);
+    /// Writes all lanes, and past the caches if the CPU can do that. [`fence`] orders such
+    /// writes before later ones.
+    ///
+    /// # Safety
+    /// `to` has a multiple of 64 as its address, and all lanes can be written there.
+    unsafe fn stream(self, to: *mut f64);
+}
+
+/// Orders the writes of [`Eight::stream`] before all later writes of this thread.
+#[inline]
+pub(crate) fn fence() {
+    #[cfg(target_arch = "x86_64")]
+    // Safety: SSE is part of x86_64.
+    unsafe {
+        core::arch::x86_64::_mm_sfence();
+    }
 }
 
 /// Eight lanes. The methods act as those of [`Four`] with the same names.
@@ -50,6 +76,9 @@ pub(crate) trait Eight: Lanes {
     fn columns(packed: [Self; 3]) -> [Self; 3];
     fn packed(columns: [Self; 3]) -> [Self; 3];
     fn agree(self, other: Self) -> (Self, bool);
+    unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self;
+    unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize);
+    unsafe fn stream(self, to: *mut f64);
 
     /// Eight rows in packed form.
     #[inline(always)]
@@ -130,6 +159,36 @@ impl<F: Four> Eight for Pair<F> {
     fn agree(self, other: Self) -> (Self, bool) {
         let ((a, p), (b, q)) = (self.0.agree(other.0), self.1.agree(other.1));
         (Self(a, b), p | q)
+    }
+    #[inline(always)]
+    unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
+        let low = if a < 4 { a } else { 4 };
+        let rest = if b < 4 - low { b } else { 4 - low };
+        let (next, more) = (first.wrapping_add(low), then.wrapping_add(rest));
+        // Safety: the two halves read the numbers that the caller names.
+        unsafe {
+            Self(
+                F::join(first, low, then, rest),
+                F::join(next, a - low, more, b - rest),
+            )
+        }
+    }
+    #[inline(always)]
+    unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize) {
+        let (a, b) = (from.min(4), until.min(4));
+        // Safety: the two halves write the places that the caller names.
+        unsafe {
+            self.0.store_lanes(to, a, b);
+            self.1.store_lanes(to.wrapping_add(4), from - a, until - b);
+        }
+    }
+    #[inline(always)]
+    unsafe fn stream(self, to: *mut f64) {
+        // Safety: the caller names eight places.
+        unsafe {
+            self.0.stream(to);
+            self.1.stream(to.add(4));
+        }
     }
 }
 
@@ -227,6 +286,33 @@ impl Four for Numbers {
             }
         }
         (Self::load(&x), differ)
+    }
+    #[inline(always)]
+    unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
+        let mut lanes = [0.0; 4];
+        for (i, lane) in lanes.iter_mut().enumerate().take(a + b) {
+            // Safety: the caller names these numbers.
+            *lane = unsafe {
+                if i < a {
+                    *first.add(i)
+                } else {
+                    *then.add(i - a)
+                }
+            };
+        }
+        Self::load(&lanes)
+    }
+    #[inline(always)]
+    unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize) {
+        for (i, x) in self.array().into_iter().enumerate().take(until).skip(from) {
+            // Safety: the caller names these places.
+            unsafe { *to.add(i) = x };
+        }
+    }
+    #[inline(always)]
+    unsafe fn stream(self, to: *mut f64) {
+        // Safety: the caller names four places.
+        unsafe { self.store_lanes(to, 0, 4) }
     }
 }
 
@@ -451,6 +537,42 @@ mod x86 {
                 (x, _mm256_movemask_pd(differ) != 0)
             }
         }
+        #[inline(always)]
+        unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
+            unsafe {
+                let (x, all) = (four_below(a), four_below(a + b));
+                let y = _mm256_andnot_si256(x, all);
+                let (x, y) = (
+                    _mm256_maskload_pd(first, x),
+                    _mm256_maskload_pd(then.wrapping_sub(a), y),
+                );
+                Self(_mm256_or_pd(x, y))
+            }
+        }
+        #[inline(always)]
+        unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize) {
+            unsafe {
+                let mask = _mm256_andnot_si256(four_below(from), four_below(until));
+                _mm256_maskstore_pd(to, mask, self.0);
+            }
+        }
+        #[inline(always)]
+        unsafe fn stream(self, to: *mut f64) {
+            unsafe { _mm256_stream_pd(to, self.0) }
+        }
+    }
+
+    /// All bits set in the lanes before `lane <= 4`.
+    #[inline(always)]
+    unsafe fn four_below(lane: usize) -> __m256i {
+        static SLIDE: [i64; 8] = [-1, -1, -1, -1, 0, 0, 0, 0];
+        unsafe { _mm256_loadu_si256(SLIDE.as_ptr().add(4 - lane).cast()) }
+    }
+
+    /// The mask of the lanes before `lane <= 8`.
+    #[inline(always)]
+    fn eight_below(lane: usize) -> __mmask8 {
+        (0xff_u32 >> (8 - lane)) as __mmask8
     }
 
     /// Lanes `i` of the sixteen lanes of `a` and `b`, except where `mask` takes lane `j` of
@@ -558,6 +680,23 @@ mod x86 {
                 (Self(_mm512_mask_blend_pd(differ, self.0, nan)), differ != 0)
             }
         }
+        #[inline(always)]
+        unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
+            let (x, all) = (eight_below(a), eight_below(a + b));
+            unsafe {
+                let first = _mm512_maskz_loadu_pd(x, first);
+                Self(_mm512_mask_loadu_pd(first, all & !x, then.wrapping_sub(a)))
+            }
+        }
+        #[inline(always)]
+        unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize) {
+            let mask = eight_below(until) & !eight_below(from);
+            unsafe { _mm512_mask_storeu_pd(to, mask, self.0) }
+        }
+        #[inline(always)]
+        unsafe fn stream(self, to: *mut f64) {
+            unsafe { _mm512_stream_pd(to, self.0) }
+        }
     }
 }
 
@@ -610,6 +749,32 @@ mod tests {
                     assert_eq!(x.to_bits(), want.to_bits(), "lane {lane} of the last {k}");
                 }
             }
+
+            let (p, q) = (v.map(|x| x + 20.0), v.map(|x| x + 40.0));
+            for a in 0..=8 {
+                for b in 0..=8 - a {
+                    // Safety: both arrays hold eight numbers.
+                    let joined = eight(unsafe { E::join(p.as_ptr(), a, q.as_ptr(), b) });
+                    let mut want = [0.0; 8];
+                    want[..a].copy_from_slice(&p[..a]);
+                    want[a..a + b].copy_from_slice(&q[..b]);
+                    assert_eq!(joined, want, "{a} and {b}");
+                }
+                for until in a..=8 {
+                    let (mut to, mut want) = (q, q);
+                    // Safety: the array holds eight numbers.
+                    unsafe { E::load(&p).store_lanes(to.as_mut_ptr(), a, until) };
+                    want[a..until].copy_from_slice(&p[a..until]);
+                    assert_eq!(to, want, "{a} to {until}");
+                }
+            }
+            #[repr(align(64))]
+            struct Line([f64; 8]);
+            let mut line = Line([0.0; 8]);
+            // Safety: the array holds eight numbers and starts at a multiple of 64.
+            unsafe { E::load(&p).stream(line.0.as_mut_ptr()) };
+            fence();
+            assert_eq!(line.0, p);
 
             let (p, _) = four.as_flattened().as_chunks::<4>();
             let p = [

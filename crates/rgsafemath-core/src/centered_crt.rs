@@ -20,11 +20,10 @@ use crate::dispatch::{
     ExactGemmArm, arm_features, context_features, expect_of_crt, global_dispatcher_observe,
     global_dispatcher_select_for,
 };
-#[cfg(feature = "std")]
-use crate::exact::certified_ns;
 use crate::exact::{
-    DenseResidualError, ExactResidualEngine, Expected, FEW, FULL_BASE, Statistics, beats_a_scan,
-    certified_product, largest, live_operands, run_product,
+    DenseResidualError, ExactResidualEngine, Expected, FEW, FULL_BASE, Statistics, certified_ns,
+    certified_product, largest, live_operands, run_product, sampled_numbers, scan_ns,
+    wants_live_operands,
 };
 use crate::scan::{self, Fields};
 use alloc::{vec, vec::Vec};
@@ -2093,6 +2092,9 @@ impl Clock {
     }
 }
 
+/// Expected nanoseconds for a choice of the dispatcher and for what it learns from that.
+const DISPATCH_NS: f64 = 500.0;
+
 /// `A B` for [`ExactGemmSelect::Auto`]. One pass over the operands serves the dispatcher and the
 /// engine.
 fn auto_product_into(
@@ -2109,11 +2111,17 @@ fn auto_product_into(
         return Err(DenseResidualError::Shape);
     }
     if !out.is_empty()
+        && wants_live_operands(sizes, false)
         && let Some((a, b, k)) = live_operands(a, b, sizes)?
     {
         return auto_product_into(&a, &b, [m, k, n], out);
     }
-    if k <= 1 || out.len() <= FEW || beats_a_scan(sizes, false) {
+    // A small product is done before the dispatcher has an answer.
+    let is_small = || {
+        let numbers = sampled_numbers((a, b), sizes);
+        certified_ns(sizes, numbers, false) < scan_ns(sizes) + DISPATCH_NS
+    };
+    if k <= 1 || out.len() <= FEW || is_small() {
         if certified_product(a, b, sizes, out)? {
             return Ok(());
         }
@@ -2145,7 +2153,8 @@ fn fastest_product(
     let (numbers, bits) = (statistics.numbers(), statistics.lattice().1 as u32);
     let (channels, low_byte) = channels_for_bits(bits).unwrap_or_default();
     let phi = context_features(m, k, n, numbers[0], bits, channels);
-    let mut phis = arm_features(phi, certified_ns(sizes, numbers, false));
+    let certified = certified_ns(sizes, numbers.map(|count| count as f64), false);
+    let mut phis = arm_features(phi, certified);
     expect_of_crt(&mut phis, residues::expected_ns(sizes, channels));
     let arm = global_dispatcher_select_for(phis, channels > 0, || low_byte);
     let engine = match arm {

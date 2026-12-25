@@ -189,6 +189,13 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `BayesianDispatcher::from_topology` is the same as `BayesianDispatcher::new`, because the topology no longer changes the start.
 
 ### Fixed
+- The WebAssembly build compiles again.
+  The norm window caps the length at `2^40` in 64 bits.
+- The C++ header test runs on a CPU without AVX or FMA.
+  That test and the later C and C++ linkage units use `-march=x86-64`.
+  That job runs on ubuntu-24.04, whose compiler and C library are baseline.
+- The C++ header caps the norm window at `2^40` in 64 bits.
+  A 32-bit SSE2 unit can include the header again.
 - A wide reproducible binary128 dot uses the full bin array when it drops a
   product. A dropped tail can have the other sign, cancel, or carry through
   the kept bits into the round bit.

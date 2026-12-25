@@ -23,7 +23,8 @@ mod convert;
 #[cfg(target_arch = "x86_64")]
 mod dot_x86;
 mod elem;
-#[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
+// Only the x86_64 and aarch64 slice kernels add finite normals this way.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod fast;
 #[cfg(target_arch = "x86_64")]
 mod lane;
@@ -36,11 +37,6 @@ mod simd_mul;
 mod simd_neon;
 #[cfg(target_arch = "x86_64")]
 mod simd_x86;
-// Other targets take the integer root of this module and nothing else.
-#[cfg_attr(
-    not(any(target_arch = "x86_64", target_arch = "aarch64")),
-    allow(dead_code)
-)]
 mod sqrt_td;
 mod text;
 mod u256;

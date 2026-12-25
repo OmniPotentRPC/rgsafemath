@@ -14,6 +14,9 @@ static=
 if [ "${RGSAFEMATH_STATIC:-0}" = 1 ]; then
     static=-static
 fi
+# Optional architecture flag for the C and C++ linkage units.
+# The no-FMA emulator job sets `-march=x86-64`.
+march=${RGSAFEMATH_MARCH:-}
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 "$cxx" -std=c++20 -O0 -march=x86-64 -mavx512f -mfma -ffp-contract=off -I"$root/include" \
@@ -47,8 +50,10 @@ int main() {
 }
 EOF
 
-"$cc" -std=c11 -Wall -Wextra -Werror -I"$root/include" -c "$out/link.c" -o "$out/link.o"
-"$cxx" -std=c++20 -Wall -Wextra -Werror -I"$root/include" "$out/link.cpp" "$out/link.o" \
+"$cc" -std=c11 -Wall -Wextra -Werror $march -I"$root/include" -c "$out/link.c" -o "$out/link.o"
+# `$static` follows `RGSAFEMATH_STATIC`.
+# An emulated CPU then does not load the runner loader.
+"$cxx" -std=c++20 -Wall -Wextra -Werror $march $static -I"$root/include" "$out/link.cpp" "$out/link.o" \
     -L"$lib" -lrgsafemath -Wl,-rpath,"$lib" -ldl -lpthread -lm -o "$out/link_test"
 "$@" "$out/link_test"
 echo "header linkage test passed"

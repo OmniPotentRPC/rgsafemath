@@ -33,7 +33,7 @@ import math
 import random
 import sys
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from fractions import Fraction
 
 import numpy as np
@@ -420,50 +420,58 @@ def goal_cert_pcg_refine(lib: ctypes.CDLL, tally: Tally) -> None:
 # ============================================================================
 
 
-def pencils(draw: np.random.Generator) -> Iterator[tuple[str, np.ndarray, np.ndarray]]:
-    for case in range(250):
-        n = int(draw.integers(1, 5))
+def pencils(draw: np.random.Generator, blocks: int) -> Iterator[tuple[str, np.ndarray, np.ndarray]]:
+    """Symmetric `a` and `b`, where `b` has `blocks` equal blocks on its diagonal."""
+    for case in range(300):
+        size = int(draw.integers(1, 5 if blocks == 1 else 3))
+        n = blocks * size
         g = draw.uniform(-1, 1, (n, n))
-        a = np.tril(g) + np.tril(g, -1).T
+        a = symmetric(g)
         if case % 3 == 1:
             # Two eigenvalues close to each other
             q, _ = np.linalg.qr(g)
-            a = q @ np.diag([1.0, 1.0 + 2.0 ** -int(draw.integers(1, 52)), 2.0, -1.0][:n]) @ q.T
-            a = np.tril(a) + np.tril(a, -1).T
+            values = [1.0, 1.0 + 2.0 ** -int(draw.integers(1, 52)), 2.0, -1.0]
+            a = symmetric(q @ np.diag(values[:n]) @ q.T)
         elif case % 3 == 2:
             a = almost_singular(draw, n)
-        b = almost_singular(draw, n) * 1e-6 + np.diag(draw.uniform(0.5, 2.0, n))
-        b = np.tril(b) + np.tril(b, -1).T
+        b = almost_singular(draw, size)
+        b = b / max(b.max(), 1.0) + 2.0 ** -int(draw.integers(0, 50)) * np.diag(
+            draw.uniform(1, 2, size)
+        )
+        b = np.kron(np.eye(blocks), symmetric(b))
         for p, q in ((0, 0), (-1000, 0), (900, 0), (0, -900), (-500, 500)):
             yield f"case {case} 2^{p} 2^{q}", scaled(a, p), scaled(b, q)
 
 
-def check_eigenvalues(lib: ctypes.CDLL, tally: Tally, name: str, seed: int, full: bool) -> None:
-    sizes = [SIZE, SIZE] if full else [SIZE, SIZE, SIZE]
-    kernel = function(
-        lib, name, STATUS, *[ARRAY] * 4, *sizes, REAL, ARRAY, ARRAY, ctypes.POINTER(REAL), COUNT
-    )
+def symmetric(matrix: np.ndarray) -> np.ndarray:
+    return np.tril(matrix) + np.tril(matrix, -1).T
+
+
+def check_eigenvalues(
+    tally: Tally, seed: int, refine: Callable[..., int], blocks: int = 1, full: bool = False
+) -> None:
+    """`refine` gets the pencil, approximate vectors by columns, the number of iterations, and
+    the arrays for the eigenvalues and for the two bounds."""
     draw = np.random.default_rng(seed)
-    residual, used = REAL(), SIZE()
-    for label, a, b in pencils(draw):
+    for label, a, b in pencils(draw, blocks):
         exact_a, exact_b = rational(a), rational(b)
         if not is_positive_definite(exact_b):
             continue
         n = len(a)
         # The pencil of the unscaled matrices gives the approximate vectors.
         unit_a, unit_b = a / max(np.abs(a).max(), 5e-324), b / np.abs(b).max()
-        lower = np.linalg.inv(np.linalg.cholesky(unit_b))
+        try:
+            lower = np.linalg.inv(np.linalg.cholesky(unit_b))
+        except np.linalg.LinAlgError:
+            continue
         _, vectors_y = np.linalg.eigh(lower @ unit_a @ lower.T)
         m = n if full else int(draw.integers(1, n + 1))
         for rounds in (0, 1, 5):
             for noise in (0.0, 2.0**-30, 2.0**-4):
                 x = (lower.T @ vectors_y)[:, :m]
-                x = x + noise * draw.uniform(-1, 1, x.shape)
-                # Column-major, so the transpose
-                x = np.ascontiguousarray(x.T)
+                x = np.ascontiguousarray((x + noise * draw.uniform(-1, 1, x.shape)).T)
                 eigenvalues, weyl, kato = np.zeros(m), np.zeros(m), np.zeros(m)
-                size = (n, rounds) if full else (n, m, rounds)
-                status = kernel(a, b, x, eigenvalues, *size, 0.0, weyl, kato, residual, used)
+                status = refine(a, b, x, rounds, eigenvalues, weyl, kato)
                 for j in range(m):
                     where = f"{label} n={n} rounds={rounds} noise={noise} column {j}"
                     for kind, bound in (("Weyl", weyl[j]), ("Kato", kato[j])):
@@ -478,12 +486,53 @@ def check_eigenvalues(lib: ctypes.CDLL, tally: Tally, name: str, seed: int, full
                         tally.verdict(f"{where} {kind}", 0.0 if found > 0 else math.inf)
 
 
+OUTPUTS = (ARRAY, ARRAY, ctypes.POINTER(REAL), COUNT)
+
+
 def sym_gev_subset_refine_cm(lib: ctypes.CDLL, tally: Tally) -> None:
-    check_eigenvalues(lib, tally, "sym_gev_subset_refine_cm", 26, full=False)
+    kernel = function(
+        lib, "sym_gev_subset_refine_cm", STATUS, *[ARRAY] * 4, SIZE, SIZE, SIZE, REAL, *OUTPUTS
+    )
+
+    def refine(a, b, x, rounds, eigenvalues, *bounds):
+        sizes = (len(a), len(x), rounds)
+        return kernel(a, b, x, eigenvalues, *sizes, 0.0, *bounds, REAL(), SIZE())
+
+    check_eigenvalues(tally, 26, refine)
 
 
 def ogita_aishima_sygev_refine_cm(lib: ctypes.CDLL, tally: Tally) -> None:
-    check_eigenvalues(lib, tally, "ogita_aishima_sygev_refine_cm", 27, full=True)
+    kernel = function(
+        lib, "ogita_aishima_sygev_refine_cm", STATUS, *[ARRAY] * 4, SIZE, SIZE, REAL, *OUTPUTS
+    )
+
+    def refine(a, b, x, rounds, eigenvalues, *bounds):
+        return kernel(a, b, x, eigenvalues, len(a), rounds, 0.0, *bounds, REAL(), SIZE())
+
+    check_eigenvalues(tally, 27, refine, full=True)
+
+
+def sym_gev_subset_refine_block2_cm(lib: ctypes.CDLL, tally: Tally) -> None:
+    kernel = function(
+        lib, "sym_gev_subset_refine_block2_cm", STATUS,
+        *[ARRAY] * 6, SIZE, SIZE, SIZE, REAL, *OUTPUTS,
+    )  # fmt: skip
+
+    def refine(a, b, x, rounds, eigenvalues, *bounds):
+        size = len(a) // 2
+        block = np.ascontiguousarray(b[:size, :size])
+        scale = 1.0 / np.sqrt(np.diag(block))
+        try:
+            factor = np.linalg.cholesky(scale[:, None] * block * scale)
+        except np.linalg.LinAlgError:
+            return 1
+        by_columns = np.ascontiguousarray(factor.T)
+        sizes = (size, len(x), rounds)
+        return kernel(
+            a, block, by_columns, scale, x, eigenvalues, *sizes, 0.0, *bounds, REAL(), SIZE()
+        )
+
+    check_eigenvalues(tally, 29, refine, blocks=2)
 
 
 def proves_positive_definite(lib: ctypes.CDLL, tally: Tally) -> None:
@@ -520,6 +569,7 @@ KERNELS = (
     goal_cert_gp_posterior,
     goal_cert_pcg_refine,
     sym_gev_subset_refine_cm,
+    sym_gev_subset_refine_block2_cm,
     ogita_aishima_sygev_refine_cm,
     proves_positive_definite,
 )

@@ -196,4 +196,31 @@ if gpu.device_available():
         lambda: repro.repro_sum(resident),
         sm.repro_sum(np.array([1.0e16, 1.0, -1.0e16])),
     )
+
+
+def check_not_silent_zero(name: str, fn: Callable[[], object], native: object) -> None:
+    """Accept the native bits or a raised failure. A result of 0.0 fails."""
+    global failed
+    start = time.perf_counter()
+    native_hex = _hex(native)
+    try:
+        got_hex = _hex(fn())
+    except _CAUGHT as exc:
+        elapsed = (time.perf_counter() - start) * 1e3
+        print("ok  ", name, f"{type(exc).__name__}: {exc}"[:300], f"{elapsed:.1f} ms")
+        return
+    elapsed = (time.perf_counter() - start) * 1e3
+    ok = got_hex == native_hex and got_hex != "0000000000000000"
+    failed += not ok
+    print("ok  " if ok else "FAIL", name, got_hex, f"{elapsed:.1f} ms")
+
+
+over = np.ones(16_777_232)
+check_not_silent_zero("sum2 ones n=16777232", lambda: gpu.sum2(over), sm.sum2(over))
+long_ones = np.ones(1_456_000)
+check_not_silent_zero(
+    "dot2 ones n=1456000",
+    lambda: gpu.dot2(long_ones, long_ones),
+    sm.dot2(long_ones, long_ones),
+)
 print("webgpu python failed", failed)

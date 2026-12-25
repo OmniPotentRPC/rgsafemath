@@ -52,4 +52,14 @@ grep -q 'ok   webgpu_repro.repro_dot cancel3 3ff0000000000000' "${LOG}"
 grep -q 'ok   webgpu_repro.repro_sum tile 4020000000000000' "${LOG}"
 grep -q 'ok   webgpu.repro_dot wide WideAccumulatorRequired' "${LOG}"
 grep -q 'ok   webgpu_repro.repro_dot wide WideAccumulatorRequired' "${LOG}"
+grep -q 'ok   sum2 ones n=16777232 ' "${LOG}"
+grep -q 'ok   dot2 ones n=1456000 ' "${LOG}"
+if grep -q 'ok   sum2 ones n=16777232 0000000000000000' "${LOG}"; then
+  printf '%s\n' "pyodide webgpu: oversized sum2 returned 0.0" >&2
+  exit 1
+fi
+if grep -q 'ok   dot2 ones n=1456000 0000000000000000' "${LOG}"; then
+  printf '%s\n' "pyodide webgpu: long dot2 returned 0.0" >&2
+  exit 1
+fi
 grep -q 'webgpu python failed 0' "${LOG}"

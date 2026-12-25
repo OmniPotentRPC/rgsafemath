@@ -109,16 +109,28 @@ pub fn f64_to_f16(x: f64) -> u16 {
 /// Exact for every finite normal, subnormal, signed zero, infinity, and NaN.
 #[inline]
 pub fn bf16_to_f64(bits: u16) -> f64 {
-    let magnitude = bits & 0x7fff;
-    if magnitude < 1 << 7 {
-        // Zero or a subnormal number, so a multiple of 2^-133. A conversion from binary32 can take
-        // it for zero.
-        let unit = f64::from_bits((1023 - 133) << 52);
-        let x = f64::from(magnitude) * unit;
-        return if bits == magnitude { x } else { -x };
-    }
     // The number has the upper 16 bits of a binary32 number.
-    f64::from(f32::from_bits(u32::from(bits) << 16))
+    widened(u32::from(bits) << 16)
+}
+
+/// The binary32 number with these bits. The instruction for this conversion can take a subnormal
+/// number for zero in another floating-point environment, and it signals some NaNs.
+#[inline]
+pub(crate) fn widened(bits: u32) -> f64 {
+    let sign = u64::from(bits >> 31) << 63;
+    let magnitude = u64::from(bits & 0x7fff_ffff);
+    let magnitude = match magnitude >> 23 {
+        0 if magnitude == 0 => 0,
+        // A multiple of 2^-149. Its highest bit adds one to the exponent.
+        0 => {
+            let top = magnitude.ilog2();
+            (u64::from(1022 - 149 + top) << 52) + (magnitude << (52 - top))
+        }
+        0xff if magnitude == 0xff << 23 => 0x7ff << 52,
+        0xff => (0xfff << 51) | (magnitude << 29),
+        _ => ((1023 - 127) << 52) + (magnitude << 29),
+    };
+    f64::from_bits(sign | magnitude)
 }
 
 /// Round `binary64` (`f64`) to `bfloat16` (`u16` bits) using exact

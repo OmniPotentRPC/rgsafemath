@@ -31,8 +31,6 @@
 //! measurement, not a proved bound. All of them stay below [`ELEM_CERTIFIED_MAX_ULP`].
 
 use crate::eft::{Sum2, fma_dispatch, fma_f64, two_prod_fma};
-#[cfg(feature = "par")]
-use crate::environment::in_default;
 use crate::lanes::{
     Kernel, Lanes, Table32, Table128, fast_two_sum, map_slice, map_slice_inplace,
     map_slice_parallel, map_slice_switch, map_switch_parallel, sign_not, sign_or, two_sum,
@@ -2112,7 +2110,7 @@ pub fn atan2_certified_slice_parallel(ys: &[f64], xs: &[f64], out: &mut [f64]) {
             ys.par_chunks(chunk)
                 .zip(xs.par_chunks(chunk))
                 .zip(out.par_chunks_mut(chunk))
-                .for_each(|((y, x), o)| in_default(|| atan2_certified_slice(y, x, o)));
+                .for_each(|((y, x), o)| atan2_certified_slice(y, x, o));
             return;
         }
     }

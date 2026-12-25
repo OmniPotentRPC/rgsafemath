@@ -1595,7 +1595,7 @@ pub fn fused_norm_dot_parallel(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
             let parts = x
                 .par_chunks(chunk)
                 .zip(y.par_chunks(chunk))
-                .map(|(a, b)| in_default(|| fused_parts(a, b)))
+                .map(|(a, b)| fused_parts(a, b))
                 .reduce(FusedParts::zero, |mut a, b| {
                     a.sum_x.merge(b.sum_x);
                     a.sum_y.merge(b.sum_y);

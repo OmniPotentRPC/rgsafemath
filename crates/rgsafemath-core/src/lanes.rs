@@ -14,8 +14,6 @@
 use core::ops::{Add, Div, Mul, Neg, Range, Sub};
 
 use crate::eft::{fma_f64, two_prod_fma};
-#[cfg(feature = "par")]
-use crate::environment::in_default;
 
 pub(crate) mod packed;
 pub(crate) mod raised;
@@ -489,7 +487,7 @@ where
             let chunk = (xs.len() / threads).max(256);
             xs.par_chunks(chunk)
                 .zip(out.par_chunks_mut(chunk))
-                .for_each(|(a, b)| in_default(|| map_slice_switch::<A, B, C, D>(a, b)));
+                .for_each(|(a, b)| map_slice_switch::<A, B, C, D>(a, b));
             return;
         }
     }
@@ -571,7 +569,7 @@ pub(crate) fn map_slice_parallel<F: Kernel<1>>(xs: &[f64], out: &mut [f64]) {
             let chunk = (xs.len() / threads).max(256);
             xs.par_chunks(chunk)
                 .zip(out.par_chunks_mut(chunk))
-                .for_each(|(a, b)| in_default(|| map_slice::<F, 1>(a, [b])));
+                .for_each(|(a, b)| map_slice::<F, 1>(a, [b]));
             return;
         }
     }

@@ -414,13 +414,14 @@ pub(crate) fn arm_features(phi: [f64; DIM], certified: f64) -> ArmFeatures {
 /// vectors that a CPU has, and that is known.
 #[cfg(feature = "std")]
 pub(crate) fn expect_of_crt(phis: &mut ArmFeatures, ns: f64) {
+    let ns = ln_f64(ns);
     for arm in [
         ExactGemmArm::OutputLatticeCrt,
         ExactGemmArm::OutputLatticeLowByte,
     ] {
         let (phi, mean) = (&mut phis[arm.index()], COLD_START[arm.index()]);
         let others = dot(*phi, mean) - phi[1] * mean[1];
-        phi[1] = (ln_f64(ns) - others) / mean[1];
+        phi[1] = (ns - others) / mean[1];
     }
 }
 

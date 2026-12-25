@@ -2196,7 +2196,9 @@ fn fastest_product(
     };
     let phi = context_features(m, k, n, numbers[0] as usize, bits, channels);
     let mut phis = arm_features(phi, certified_ns(sizes, numbers, None));
-    expect_of_crt(&mut phis, residues::expected_ns(sizes, channels));
+    if channels > 0 {
+        expect_of_crt(&mut phis, residues::expected_ns(sizes, channels));
+    }
     let arm = global_dispatcher_select_for(phis, channels > 0, || low_byte);
     let engine = match arm {
         ExactGemmArm::BoundedLimb => {

@@ -1385,7 +1385,7 @@ pub(crate) fn expected_ns(sizes: [usize; 3], numbers: [f64; 2], share_of_c: Opti
     if !fused() {
         return f64::INFINITY;
     }
-    let [m, k, n] = sizes.map(|size| size as f64);
+    let [m, k, _] = sizes.map(|size| size as f64);
     let [products, entries] = numbers;
     let three = share_of_c.is_some();
     let first = first_pass_ns(sizes, entries / (m * k), three);

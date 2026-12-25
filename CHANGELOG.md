@@ -20,7 +20,6 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **Batches of distances and wraps (`batchgeom`):** functions for open, orthorhombic and general periodic cells.
   - `open_dist2_many`, `open_pair_distances`, `dist2_ortho_many`, `dist2_ortho_pairs`, `dist2_wrap_many`, `dist2_wrap_pairs`, `wrap_ortho_many` and `wrap_many` store the bits of a plain loop over the rows.
     With AVX-512F and DQ they take eight rows at a time.
-
 - A Morton, Hilbert, or Peano tile side above 1 stores one contiguous brick at
   that curve index.
   Inside the brick the last axis varies fastest, so face neighbors are fixed
@@ -67,7 +66,6 @@ All notable changes to `rgsafemath` will be documented in this file.
 - Optional memory walks for the plain norm and dot.
 - Optional grid storage orders for scalars and 3-vectors.
 - Optional masked-tail and unguarded length-3 plain norm and dot.
-
 - **Optional IEEE binary128 (`binary128`)** is a software encoding.
   It has one sign bit and a 15-bit exponent.
   Its significand is 113 bits.
@@ -125,7 +123,6 @@ All notable changes to `rgsafemath` will be documented in this file.
 - The Python bindings build with PyO3 0.30 and the `numpy` crate 0.30.
   Rust 1.101 cannot compile the `numpy` crate 0.26 to 0.28 for 64-bit Windows.
 - `crates/rgsafemath-python/Cargo.lock` is tracked, and wheels and source builds of the Python package use it.
-
 - Binary128 square root normalizes a run of short subnormals in AVX-512
   registers before the same correctly rounded residual.
 - A reproducible binary128 dot whose least bits fit the leading bins is summed
@@ -195,7 +192,6 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `output_lattice_split_k_partial` returns the error `Shape` for a tile with a product that is not on the lattice of the plan.
   An exact product cannot follow from the residues of such a tile, and no error said so.
 - `output_lattice_finalize_from_residues` and `output_lattice_integer_from_residues` return the error `Shape` for moduli with a common factor and for an impossible lattice exponent.
-
 - The binary128 square root of a short subnormal keeps every significand bit.
 - The blocked stencil zeros only the padding cells of a padded tile.
 - Prepared SIMD stencil runs write every component of an array-of-structures

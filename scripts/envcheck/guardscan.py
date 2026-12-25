@@ -50,6 +50,18 @@ MOVE = re.compile(r"f(ld|st|stp)(s|l|t)?$")
 target = re.compile(r"^(?:[wx]\d+, )?(?:#\d+, )?([0-9a-f]+)(?: <|$)")
 
 starts = set(functions)
+# Slots of the table through which code of a shared library calls functions, also its own.
+slots = {}
+by_name = {name: at for at, name in names.items()}
+relocations = subprocess.run([objdump, "-R", "-C", library], stdout=subprocess.PIPE, text=True,
+                             errors="replace").stdout
+for line in relocations.splitlines():
+    found = re.match(r"^([0-9a-f]+)\s+R_\w+\s+(\S+)$", line)
+    if found:
+        own = re.match(r"\*ABS\*\+0x([0-9a-f]+)$", found[2])
+        to = int(own[1], 16) if own else by_name.get(found[2].split("@")[0])
+        # A name that is not from this library is no function here.
+        slots[int(found[1], 16)] = to if to in starts else found[2]
 base = None
 if arch == "x86" and not wide:
     # The table of offsets of code that does not depend on its place.
@@ -61,9 +73,27 @@ if arch == "x86" and not wide:
     base = found.most_common(1)[0][0] if found else None
 
 
+def slot(code, i):
+    """What the slot of the table holds that this instruction reads, or nothing."""
+    _, name, args = code[i]
+    if arch == "x86":
+        found = re.search(r"\(%rip\)\s+# ([0-9a-f]+)", args)
+        return slots.get(int(found[1], 16)) if found else None
+    now = re.match(r"(x\d+), \[(x\d+)(?:, #(\d+))?\]$", args) if name == "ldr" else None
+    if now:
+        for _, before, page in reversed(code[max(0, i - 40):i]):
+            found = re.match(r"(x\d+), ([0-9a-f]+)", page) if before == "adrp" else None
+            if found and found[1] == now[2]:
+                return slots.get(int(found[2], 16) + int(now[3] or 0))
+    return None
+
+
 def taken(code, i):
     """The function whose address this instruction takes."""
     at, name, args = code[i]
+    held = slot(code, i)
+    if held in starts:
+        return held
     if arch == "x86":
         if not name.startswith("lea") and name not in ("mov", "movl", "push"):
             return None
@@ -143,12 +173,20 @@ def analyze(start):
             to = int(found[1], 16) if found else None
             if name in ("call", "bl"):
                 if to is None:
-                    remarks.append(f"{at:x}: {name} {args}")
+                    if slot(code, i) is None:
+                        remarks.append(f"{at:x}: {name} {args}")
                 else:
                     calls.add(to)
             elif name == "blr":
-                remarks.append(f"{at:x}: {name} {args}")
+                known = any(
+                    code[t][2].startswith(args.strip() + ",") and slot(code, t) is not None
+                    for t in range(max(0, i - 40), i)
+                )
+                if not known:
+                    remarks.append(f"{at:x}: {name} {args}")
             elif name in ("jmp", "b"):
+                if to is None and slot(code, i) is not None:
+                    break
                 if to is None:
                     # A table of jumps: blocks that no other jump reaches.
                     remarks.append(f"{at:x}: {name} {args}")
@@ -218,11 +256,13 @@ for at in sorted(done, key=lambda at: names[at]):
     if real or moves:
         print(f"\n{names[at][:150]} at {at:x}: {len(real)} instructions, {moves} moves of the x87 unit")
         print(f"    from {path(at)}")
-        for x in sorted(real)[:60]:
+        for x in sorted(real)[:12]:
             print(f"    {x[0]:x}: {x[1]} {x[2]}")
         total.update(x[1] for x in real)
 print("\nall:", dict(total))
-print("\nindirect calls and jumps outside a guard:")
+print("\nunknown calls and jumps outside a guard, without those of the standard library:")
+other = re.compile(r"@plt|\b(core|std|alloc|rayon\w*|crossbeam\w*|gimli|addr2line|__rustc)::|^_|_plt$")
 for at in sorted(done, key=lambda at: names[at]):
-    if done[at][2] and "writes the register" not in done[at][2]:
-        print(f"{names[at][:110]}: {'; '.join(done[at][2][:12])}")
+    remarks = done[at][2]
+    if remarks and "writes the register" not in remarks and not other.search(names[at]):
+        print(f"{names[at][:110]}: {'; '.join(remarks[:6])}")

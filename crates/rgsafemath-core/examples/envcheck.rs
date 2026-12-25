@@ -6,6 +6,7 @@
 //!     envcheck bounds SEED ROUNDS    enclosures and proofs against exact numbers
 //!     envcheck pool NAME             parallel functions after the pool started in that environment
 //!     envcheck time                  what a guard costs
+//!     envcheck short                 the time of short calls
 #![allow(clippy::all)]
 use rgsafemath_core::binary128;
 use rgsafemath_core::exact::{ExactResidualEngine, gemm_exact_residual_engine};
@@ -215,8 +216,12 @@ const SHAPES: &[[usize; 3]] = &[
     [33, 70, 29],
 ];
 
+/// `2^e`, also for a subnormal number.
 fn two(e: i32) -> f64 {
-    f64::from_bits(((1023 + e) as u64) << 52)
+    f64::from_bits(match e {
+        -1074..-1022 => 1 << (e + 1074),
+        _ => ((1023 + e) as u64) << 52,
+    })
 }
 
 impl Matrices {
@@ -1043,6 +1048,7 @@ struct Count {
 
 fn exact(seed: u64, rounds: usize) -> bool {
     let mut fine = true;
+    let mut same = (0_usize, 0_usize, 0_usize);
     println!(
         "{:<40} {:<16} {:>8} {:>10} {:>8} {:>8}  flags outside the guard (IE DE ZE OE UE PE)",
         "function", "environment", "calls", "results", "wrong", "in calls"
@@ -1083,10 +1089,7 @@ fn exact(seed: u64, rounds: usize) -> bool {
         if quiet {
             let calls: usize = counts.iter().map(|c| c.calls).sum();
             let results: usize = counts.iter().map(|c| c.results).sum();
-            println!(
-                "{name:<40} {:<16} {calls:>8} {results:>10} {:>8} {:>8}",
-                "all", 0, 0
-            );
+            same = (same.0 + 1, same.1 + calls, same.2 + results);
             continue;
         }
         for (c, (env, _)) in counts.iter().zip(register::ENVS) {
@@ -1097,6 +1100,10 @@ fn exact(seed: u64, rounds: usize) -> bool {
             );
         }
     }
+    println!(
+        "same bits and no flag: {} functions, {} calls, {} results",
+        same.0, same.1, same.2
+    );
     fine
 }
 
@@ -1430,6 +1437,113 @@ fn factors(r: &mut Rng, tiny: bool, len: usize) -> (Vec<f64>, Vec<f64>) {
     (one(), one())
 }
 
+/// A pencil with known eigenvalues: `A = S^T D S` and `B = S^T S`, each times a power of two, for
+/// a matrix `S` of integers whose inverse also has integers.
+struct Pencil {
+    n: usize,
+    /// Eigenpairs that are refined.
+    m: usize,
+    a: Vec<f64>,
+    b: Vec<f64>,
+    /// Approximate eigenvectors by columns, and their eigenvalues.
+    x: Vec<f64>,
+    near: Vec<f64>,
+    /// All eigenvalues.
+    values: Vec<f64>,
+}
+
+impl Pencil {
+    fn new(r: &mut Rng, tiny: bool, all: bool) -> Self {
+        let n = 2 + r.below(4);
+        let m = if all { n } else { 1 + r.below(n) };
+        let unit = |i: usize| (i % (n + 1) == 0) as i64;
+        let mut s: Vec<i64> = (0..n * n).map(unit).collect();
+        let mut inverse = s.clone();
+        for _ in 0..2 * n {
+            let (i, j) = (r.below(n), r.below(n));
+            if i != j {
+                let c = if r.chance(50) { 1 } else { -1 };
+                for t in 0..n {
+                    s[i * n + t] += c * s[j * n + t];
+                    inverse[t * n + j] -= c * inverse[t * n + i];
+                }
+            }
+        }
+        let (of_a, of_b) = if tiny {
+            [
+                (-1060, 0),
+                (-1000, 30),
+                (-1040, -1040),
+                (-1030, -20),
+                (-1050, -1000),
+            ][r.below(5)]
+        } else {
+            (0, 0)
+        };
+        let d: Vec<i64> = (0..n).map(|_| r.below(1001) as i64 - 500).collect();
+        let form = |d: &dyn Fn(usize) -> i64, scale: i32| -> Vec<f64> {
+            let entry = |i: usize, j: usize| -> i64 {
+                (0..n).map(|k| s[k * n + i] * d(k) * s[k * n + j]).sum()
+            };
+            (0..n * n)
+                .map(|t| entry(t / n, t % n) as f64 * two(scale))
+                .collect()
+        };
+        let (a, b) = (form(&|k| d[k], of_a), form(&|_| 1, of_b));
+        let values: Vec<f64> = d.iter().map(|&d| d as f64 * two(of_a - of_b)).collect();
+        let mut off = || 1.0 + 1e-7 * (r.below(2001) as f64 - 1000.0) / 1000.0;
+        let near = values[..m].iter().map(|x| x * off()).collect();
+        let x = (0..n * m)
+            .map(|t| inverse[t % n * n + t / n] as f64 * off())
+            .collect();
+        Self {
+            n,
+            m,
+            a,
+            b,
+            x,
+            near,
+            values,
+        }
+    }
+    /// The refined eigenvalues, and the two kinds of radii.
+    fn refined(&self, iterations: usize, all: bool) -> Vec<u64> {
+        let (mut x, mut near) = (self.x.clone(), self.near.clone());
+        let (a, b, n, m) = (&self.a, &self.b, self.n, self.m);
+        let report = if all {
+            ogita_aishima_sygev_refine_colmajor(a, b, &mut x, &mut near, n, iterations, 1e-13)
+        } else {
+            sym_gev_subset_refine_colmajor(a, b, &mut x, &mut near, n, m, iterations, 1e-13)
+        };
+        let Ok(report) = report else {
+            return Vec::new();
+        };
+        let mut all = bits(&near);
+        all.extend(bits(&report.weyl_eig_bounds));
+        all.extend(bits(&report.kato_temple_bounds));
+        all
+    }
+    fn is_wrong(&self, all: &[u64]) -> bool {
+        let (near, radii) = all.split_at(self.m);
+        radii.iter().enumerate().any(|(i, &radius)| {
+            let radius = f64::from_bits(radius);
+            let minus = Exact::new().with(-f64::from_bits(near[i % self.m]));
+            let is_near = |&x: &f64| minus.clone().with(x).is_in(-radius, radius);
+            radius.is_finite() && !self.values.iter().any(is_near)
+        })
+    }
+}
+
+fn radii(r: &mut Rng, tiny: bool, all: bool) -> (Call, Box<dyn Fn(&[u64]) -> [bool; 2]>) {
+    let p = std::rc::Rc::new(Pencil::new(r, tiny, all));
+    let q = p.clone();
+    let iterations = r.below(4);
+    (
+        Box::new(move || p.refined(iterations, all)),
+        Box::new(move |all| [!all.is_empty(), !all.is_empty() && q.is_wrong(all)]),
+    )
+}
+
 /// `K = D + M M^T` with small integers, `B = K X` and an approximation of `X`.
 struct Posterior {
     n: usize,
@@ -1692,6 +1806,40 @@ fn claims() -> Vec<(&'static str, Claim)> {
                     x.map_or(Vec::new(), |x| bounds_of(&x.bounds))
                 }),
                 Box::new(move |all| [!all.is_empty(), !all.is_empty() && q.is_wrong(all)]),
+            )
+        }),
+        ("sym_gev_subset_refine, radii", |r, tiny| {
+            radii(r, tiny, false)
+        }),
+        ("ogita_aishima_sygev_refine, radii", |r, tiny| {
+            radii(r, tiny, true)
+        }),
+        ("comp_clenshaw", |r, tiny| {
+            // The Chebyshev polynomials of these arguments are binary64 numbers.
+            let x = [0.0, 0.5, 1.0, -1.0, 2.0, -3.0][r.below(6)];
+            let len = 2 + r.below(12);
+            let c: Vec<f64> = (0..len)
+                .map(|_| match tiny {
+                    true if r.chance(50) => r.tiny(),
+                    true => r.near(-1022, 20),
+                    false => r.near(-3, 20),
+                })
+                .collect();
+            let mut t = vec![1.0, x];
+            while t.len() < len {
+                t.push(2.0 * x * t[t.len() - 1] - t[t.len() - 2]);
+            }
+            let sum = dot_of(&c, &t[..len]);
+            (
+                Box::new(move || {
+                    let (value, bound) = comp_clenshaw(&c, x);
+                    vec![value.to_bits(), bound.to_bits()]
+                }),
+                Box::new(move |e| {
+                    let [value, bound] = [f64::from_bits(e[0]), f64::from_bits(e[1])];
+                    let error = sum.clone().with(-value);
+                    [bound.is_finite(), !error.is_in(-bound, bound)]
+                }),
             )
         }),
         ("proves_positive_definite, singular", |r, tiny| {
@@ -2040,6 +2188,135 @@ mod time {
     }
 }
 
+/// Median of the nanoseconds for a call of `f`.
+fn nanoseconds(f: &dyn Fn() -> u64) -> f64 {
+    let mut times: Vec<f64> = (0..41)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            for _ in 0..2000 {
+                black_box(f());
+            }
+            start.elapsed().as_nanos() as f64 / 2000.0
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times[times.len() / 2]
+}
+
+/// Short calls of functions that have a guard or another conversion now.
+fn short() {
+    let mut r = Rng(4);
+    println!("ns per call, by the number of elements");
+    print!("{:<34}", "function");
+    for n in [1, 2, 4, 8, 64, 1024] {
+        print!(" {n:>9}");
+    }
+    println!();
+    let small: Vec<u16> = (0..1024).map(|_| f64_to_bf16(r.near(-4, 8))).collect();
+    let single: Vec<f32> = (0..1024).map(|_| r.near(-4, 8) as f32).collect();
+    let x: Vec<f64> = (0..1024).map(|_| r.near(-4, 8)).collect();
+    let wide: Vec<Binary128> = x.iter().map(|&x| Binary128::from_f64(x)).collect();
+    let out = std::cell::RefCell::new(vec![Binary128::ZERO; 1024]);
+    let opts = |arith: u32| Binary128Opts {
+        arith,
+        ..Default::default()
+    };
+    let functions: Vec<(&str, Box<dyn Fn(usize) -> u64>)> = vec![
+        (
+            "repro_sum_bf16",
+            Box::new(|n| repro_sum_bf16(&small[..n]).to_bits()),
+        ),
+        (
+            "sum_bf16_certified",
+            Box::new(|n| sum_bf16_certified(&small[..n]).to_bits()),
+        ),
+        (
+            "dot_bf16_certified",
+            Box::new(|n| dot_bf16_certified(&small[..n], &small[1024 - n..]).to_bits()),
+        ),
+        (
+            "bf16_to_f64, each number",
+            Box::new(|n| {
+                small[..n]
+                    .iter()
+                    .map(|&x| bf16_to_f64(x).to_bits())
+                    .fold(0, |a, b| a ^ b)
+            }),
+        ),
+        (
+            "Binary128::from_bf16, each",
+            Box::new(|n| {
+                small[..n]
+                    .iter()
+                    .map(|&x| Binary128::from_bf16(x).to_bits().1)
+                    .fold(0, |a, b| a ^ b)
+            }),
+        ),
+        (
+            "Binary128::from_f32, each",
+            Box::new(|n| {
+                single[..n]
+                    .iter()
+                    .map(|&x| Binary128::from_f32(x).to_bits().1)
+                    .fold(0, |a, b| a ^ b)
+            }),
+        ),
+        (
+            "exact_sum_f64",
+            Box::new(|n| exact_sum_f64(&x[..n]).to_bits()),
+        ),
+        (
+            "Interval::dot_enclosure",
+            Box::new(|n| {
+                Interval::dot_enclosure(&x[..n], &x[1024 - n..])
+                    .hi
+                    .to_bits()
+            }),
+        ),
+        (
+            "binary128::sum",
+            Box::new(|n| binary128::sum(&wide[..n], opts(0)).to_bits().0),
+        ),
+        (
+            "binary128::sum, approximate",
+            Box::new(|n| binary128::sum(&wide[..n], opts(1)).to_bits().0),
+        ),
+        (
+            "binary128::dot",
+            Box::new(|n| {
+                binary128::dot(&wide[..n], &wide[1024 - n..], opts(0))
+                    .to_bits()
+                    .0
+            }),
+        ),
+        (
+            "binary128::add_slice",
+            Box::new(|n| {
+                let mut out = out.borrow_mut();
+                binary128::add_slice(&wide[..n], &wide[1024 - n..], &mut out[..n], opts(0))
+                    .unwrap();
+                out[0].to_bits().0
+            }),
+        ),
+        (
+            "binary128::mul_slice, approximate",
+            Box::new(|n| {
+                let mut out = out.borrow_mut();
+                binary128::mul_slice(&wide[..n], &wide[1024 - n..], &mut out[..n], opts(1))
+                    .unwrap();
+                out[0].to_bits().0
+            }),
+        ),
+    ];
+    for (name, f) in &functions {
+        print!("{name:<34}");
+        for n in [1, 2, 4, 8, 64, 1024] {
+            print!(" {:>9.2}", nanoseconds(&|| f(black_box(n))));
+        }
+        println!();
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (seed, rounds) = (number_or(&args, 2, 1), number_or(&args, 3, 200) as usize);
@@ -2059,7 +2336,8 @@ fn main() {
         "pool" => pool(&args[2]),
         #[cfg(target_arch = "x86_64")]
         "time" => time::main(),
-        _ => panic!("exact, traps, scalars, bounds, pool or time"),
+        "short" => short(),
+        _ => panic!("exact, traps, scalars, bounds, pool, time or short"),
     }
 }
 

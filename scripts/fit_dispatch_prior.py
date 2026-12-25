@@ -48,11 +48,13 @@ def costs(name: str) -> np.ndarray:
 def features(t: np.ndarray) -> np.ndarray:
     """`context_features` of `dispatch.rs`, with `Expected::new` of `exact.rs`."""
     m, k, n, active, width = (t[name] for name in ("m", "k", "n", "active", "width"))
-    call, operand = costs("COMMON_COSTS")
+    call, operand, any_output = costs("COMMON_COSTS")
     per_regime = np.stack([costs("WIDE_COSTS"), costs("NARROW_COSTS")])
     each, row, product, entry, output = per_regime[(width <= 126).astype(int)].T
-    entries = m * k * np.sqrt(active / (m * k * n))
-    common = call + operand * k * (m + n) + output * m * n
+    share = active / (m * k * n)
+    entries = m * k * np.sqrt(share)
+    reached = 1 - (1 - share) ** k
+    common = call + operand * k * (m + n) + (any_output + output * reached) * m * n
     dense = (each * n + row) * m * k
     packed = product * active + entry * entries
     working_set = 8 * (m * k + k * n + m * n)

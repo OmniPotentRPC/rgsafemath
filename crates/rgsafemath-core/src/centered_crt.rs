@@ -2102,7 +2102,7 @@ impl Clock {
 }
 
 /// Expected nanoseconds for a choice of the dispatcher and for what it learns from that.
-const DISPATCH_NS: f64 = 200.0;
+const DISPATCH_NS: f64 = 500.0;
 
 /// `A B` for [`ExactGemmSelect::Auto`]. One pass over the operands serves the dispatcher and the
 /// engine.
@@ -2132,7 +2132,7 @@ fn auto_product_into(
     } else {
         sampled_numbers((a, b), sizes)
     };
-    let certified = certified_ns(sizes, sample, false);
+    let certified = certified_ns(sizes, sample, None);
     if small || certified < scan_ns(sizes) + DISPATCH_NS {
         if certified_product(a, b, sizes, out)? {
             return Ok(());
@@ -2151,16 +2151,16 @@ fn auto_product_into(
     fastest_product((a, b), sizes, Ok(&statistics), None, started, out)
 }
 
-/// Whether certificates are so far ahead that a sample of the entries is enough to choose them.
+/// Whether certificates are expected to take less time than all other arms on the narrowest
+/// lattice. Then a sample of the entries is enough to choose them.
 ///
 /// `sample` has the numbers of nonzero products and of nonzero entries of `A` that follow from it,
 /// and `certified` is the time that is expected for them.
 #[cfg(feature = "std")]
 fn is_clear(sizes: [usize; 3], sample: [f64; 2], certified: f64) -> bool {
-    const AHEAD: f64 = 3.0;
     let engine = Expected::new(sizes, sample[0], sample[1], true).least();
     // One vector of moduli is the least that a CRT arm needs.
-    AHEAD * certified < engine.min(residues::expected_ns(sizes, 1))
+    certified < engine.min(residues::expected_ns(sizes, 1))
 }
 
 /// The engine always needs the statistics.
@@ -2195,7 +2195,7 @@ fn fastest_product(
         Err(sample) => (sample, 0, (0, false)),
     };
     let phi = context_features(m, k, n, numbers[0] as usize, bits, channels);
-    let mut phis = arm_features(phi, certified_ns(sizes, numbers, false));
+    let mut phis = arm_features(phi, certified_ns(sizes, numbers, None));
     expect_of_crt(&mut phis, residues::expected_ns(sizes, channels));
     let arm = global_dispatcher_select_for(phis, channels > 0, || low_byte);
     let engine = match arm {

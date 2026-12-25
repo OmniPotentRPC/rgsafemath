@@ -409,11 +409,11 @@ impl Statistics {
     }
 
     /// Whether sums with a certificate are expected to take less time for `C - A B` than both
-    /// engines, if there are more than [`FEW`] outputs.
-    fn prefers_certificates(&self, sizes: [usize; 3]) -> bool {
+    /// engines, if there are more than [`FEW`] outputs. `share_of_c` is the part of the entries of
+    /// `C` that are not zero.
+    fn prefers_certificates(&self, sizes: [usize; 3], share_of_c: f64) -> bool {
         let numbers = self.numbers().map(|count| count as f64);
-        let engine = self.expected(sizes).least_with(sizes[0] * sizes[2]);
-        certified_ns(sizes, numbers, true) < engine
+        certified_ns(sizes, numbers, Some(share_of_c)) < self.expected(sizes).least_with_c()
     }
 }
 
@@ -1409,10 +1409,11 @@ impl Tile<'_> {
     }
 }
 
-/// Expected nanoseconds for a call, and for an entry of an operand.
-const COMMON_COSTS: [f64; 2] = [300.0, 0.3];
+/// Expected nanoseconds for a call, for an entry of an operand, and for an output.
+const COMMON_COSTS: [f64; 3] = [300.0, 0.3, 0.6];
 /// Expected nanoseconds for a product and for an entry of `A` in the dense engine, for a nonzero
-/// product and for a nonzero entry of `A` in the packed engine, and for an output.
+/// product and for a nonzero entry of `A` in the packed engine, and for an output that a nonzero
+/// product reaches.
 const NARROW_COSTS: [f64; 5] = [0.4, 0.9, 0.8, 3.5, 2.0];
 /// [`NARROW_COSTS`] for products on the grid.
 const WIDE_COSTS: [f64; 5] = [0.8, 1.0, 1.4, 4.5, 16.0];
@@ -1428,19 +1429,23 @@ pub(crate) struct Expected {
     pub(crate) dense: f64,
     /// For the products in the packed engine.
     pub(crate) packed: f64,
+    /// How many outputs a nonzero product reaches.
+    reached: f64,
 }
 
 impl Expected {
     /// For `products` nonzero products of `entries` nonzero entries of `A`, on a lattice of at
     /// most 126 bits if it is `narrow`.
     pub(crate) fn new(sizes: [usize; 3], products: f64, entries: f64, narrow: bool) -> Self {
+        let reached = reached_share(sizes, products);
         let [m, k, n] = sizes.map(|size| size as f64);
-        let [call, operand] = COMMON_COSTS;
+        let [call, operand, any] = COMMON_COSTS;
         let [each, row, product, entry, output] = if narrow { NARROW_COSTS } else { WIDE_COSTS };
         Self {
-            common: call + operand * k * (m + n) + output * m * n,
+            common: call + operand * k * (m + n) + (any + output * reached) * m * n,
             dense: (each * n + row) * m * k,
             packed: product * products + entry * entries,
+            reached: reached * m * n,
         }
     }
 
@@ -1449,11 +1454,29 @@ impl Expected {
         self.common + self.dense.min(self.packed)
     }
 
-    /// The same for `C - A B` with as many entries of `C`.
-    fn least_with(self, entries: usize) -> f64 {
+    /// The same for `C - A B`. An entry of `C` that no product reaches is the output.
+    fn least_with_c(self) -> f64 {
         const ENTRY_OF_C: f64 = 4.5;
-        self.least() + ENTRY_OF_C * entries as f64
+        self.least() + ENTRY_OF_C * self.reached
     }
+}
+
+/// The part of the outputs that a nonzero product reaches, if the zeros are in random places.
+fn reached_share([m, k, n]: [usize; 3], products: f64) -> f64 {
+    let all = m as f64 * k as f64 * n as f64;
+    1.0 - power((1.0 - products / all.max(1.0)).max(0.0), k)
+}
+
+fn power(mut x: f64, mut exponent: usize) -> f64 {
+    let mut power = 1.0;
+    while exponent > 0 {
+        if exponent % 2 == 1 {
+            power *= x;
+        }
+        x *= x;
+        exponent /= 2;
+    }
+    power
 }
 
 /// With this many outputs, one set of statistics for each operand is enough. More of them would
@@ -1570,12 +1593,14 @@ fn gemm_exact_core(
         Some(c) => certified::residual((a, b, c), sizes, out),
         None => Ok(false),
     };
+    let few = mn <= FEW;
+    let share_of_c = c.filter(|_| certified && !few).map_or(0.0, nonzero_share);
     // Without the statistics, the products may need the wide grid or not.
     let at_once = certified
-        && (mn <= FEW || {
+        && (few || {
             let numbers = sampled_numbers((a, b), sizes);
             let engine = Expected::new(sizes, numbers[0], numbers[1], true);
-            certified_ns(sizes, numbers, true) < engine.least_with(mn)
+            certified_ns(sizes, numbers, Some(share_of_c)) < engine.least_with_c()
         });
     if at_once && certify(out)? {
         return Ok(());
@@ -1585,7 +1610,8 @@ fn gemm_exact_core(
         copy_c(c, out);
         return Ok(());
     }
-    if certified && !at_once && statistics.prefers_certificates(sizes) && certify(out)? {
+    if certified && !at_once && statistics.prefers_certificates(sizes, share_of_c) && certify(out)?
+    {
         return Ok(());
     }
     let engine = match way {
@@ -2250,6 +2276,24 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_output_without_products_takes_less_time() {
+        let sizes = [256, 16, 256];
+        let [m, k, n] = sizes.map(|size| size as f64);
+        let reached = |products| super::reached_share(sizes, products);
+        assert_eq!((reached(0.0), reached(m * k * n)), (0.0, 1.0));
+        assert!((reached(m * k * n / 2.0) - (1.0 - 0.5_f64.powi(16))).abs() < 1e-12);
+        // Nothing divides by zero.
+        assert_eq!(super::reached_share([0, 0, 0], 0.0), 0.0);
+        for narrow in [true, false] {
+            let expected = |products| Expected::new(sizes, products, m * k, narrow);
+            let of_c = |products| expected(products).least_with_c() - expected(products).least();
+            assert!(expected(1e3).common < 0.6 * expected(m * k * n).common);
+            // An entry of `C` that meets no products is the output.
+            assert!(of_c(0.0) == 0.0 && of_c(1e3) > 0.0 && of_c(1e3) < 0.1 * of_c(m * k * n));
         }
     }
 

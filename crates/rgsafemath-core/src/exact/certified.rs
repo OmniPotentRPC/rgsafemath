@@ -24,7 +24,9 @@
 //! zero. One or two columns would not fill the lanes. There, the lanes share the products of each
 //! output, or the rows of `A` take the place of the columns if there are only few products.
 
-use super::{DenseResidualError, ExactResidualEngine, Way, gemm_exact_core, is_finite};
+use super::{
+    DenseResidualError, ExactResidualEngine, Way, gemm_exact_core, is_finite, reached_share,
+};
 use crate::lanes::Lanes;
 use crate::lanes::packed::{Eight, Job, dispatch, fused, has_wide_registers};
 use crate::lanes::raised::{Errors, Raised, Scale, power_above};
@@ -1378,37 +1380,26 @@ pub(crate) fn wants_live_operands(sizes: [usize; 3], three: bool) -> bool {
 
 /// Nanoseconds that [`product`] or [`residual`] is expected to take on one core, or infinity on a
 /// CPU where it does not run. `numbers` counts the products and the entries of `A` that are not
-/// zero.
-pub(crate) fn expected_ns(sizes: [usize; 3], numbers: [f64; 2], three: bool) -> f64 {
+/// zero, and `share_of_c` is the part of the entries of `C` that are not zero, if there is a `C`.
+pub(crate) fn expected_ns(sizes: [usize; 3], numbers: [f64; 2], share_of_c: Option<f64>) -> f64 {
     if !fused() {
         return f64::INFINITY;
     }
     let [m, k, n] = sizes.map(|size| size as f64);
     let [products, entries] = numbers;
+    let three = share_of_c.is_some();
     let first = first_pass_ns(sizes, entries / (m * k), three);
     if sizes[2] <= 2 {
         return first;
     }
-    // The share of outputs that a product reaches, if the zeros are in random places. The others
-    // cost time together with their seven neighbours. With few products, many outputs are also
+    // Outputs without any term cost time, together with their seven neighbours. The zeros of `C`
+    // are often in the places that no product reaches. With few products, many outputs are also
     // too small for the first pass.
-    let one = 1.0 - power((1.0 - products / (m * k * n)).max(0.0), sizes[1]);
+    let one = reached_share(sizes, products).max(share_of_c.unwrap_or(0.0));
     let four = one * one * one * one;
     let [.., empty] = costs(sizes[2], three);
     let again = empty + 2.0 * entries / m;
     first + again * (1.0 - four * four) * m * sizes[2].div_ceil(8) as f64
-}
-
-fn power(mut x: f64, mut exponent: usize) -> f64 {
-    let mut power = 1.0;
-    while exponent > 0 {
-        if exponent % 2 == 1 {
-            power *= x;
-        }
-        x *= x;
-        exponent /= 2;
-    }
-    power
 }
 
 /// `A B` with each output correctly rounded, or `false` if the exact engine is the better choice.
@@ -1994,7 +1985,7 @@ mod tests {
         let sizes = [64, 100, 60];
         let [m, k, n] = sizes.map(|size| size as f64);
         let first = first_pass_ns(sizes, 1.0, false);
-        let ns = |share: f64| expected_ns(sizes, [share * m * k * n, m * k], false);
+        let ns = |share: f64| expected_ns(sizes, [share * m * k * n, m * k], None);
         if !fused() {
             assert_eq!(ns(1.0), f64::INFINITY);
             return;
@@ -2004,8 +1995,15 @@ mod tests {
         // Without any product, this is so in all eight groups of columns.
         let [.., empty] = costs(sizes[2], false);
         assert!((ns(0.0) - first - (empty + 2.0 * k) * m * 8.0).abs() < 1e-6 * first);
+        // An entry of `C` is a term as well.
+        let with_c = |products, share| expected_ns(sizes, [products, m * k], Some(share));
+        let first_with_c = first_pass_ns(sizes, 1.0, true);
+        assert!((with_c(0.0, 1.0) / first_with_c - 1.0).abs() < 1e-9);
+        assert!(with_c(0.0, 0.0) > with_c(0.0, 0.9) && with_c(0.0, 0.9) > first_with_c);
+        // It is enough if there is one of the two.
+        assert_eq!(with_c(m * k * n, 0.0), with_c(m * k * n, 1.0));
         // Zeros of `A` save products.
-        let sparse = |share| expected_ns(sizes, [m * k * n, share * m * k], false);
+        let sparse = |share| expected_ns(sizes, [m * k * n, share * m * k], None);
         assert!(sparse(0.1) < 0.6 * first && sparse(0.6) < first);
     }
 

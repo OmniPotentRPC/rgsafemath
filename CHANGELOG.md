@@ -120,7 +120,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   Their bits are the same as before.
 - The factor behind `spd_solve_refine` and the refinement of eigenpairs takes eight rows and eight columns at a time, with the same bits.
 - With the automatic backend, the dispatcher and the engine share one scan of the operands.
-  There is none where a sample of the entries shows that certificates are far ahead.
+  There is none where a sample of the entries shows that certificates should be the fastest way.
 - The scan finds the exact last digit of a set of entries, also where that is a power of two.
 - The Python bindings build with PyO3 0.30 and the `numpy` crate 0.30.
   Rust 1.101 cannot compile the `numpy` crate 0.26 to 0.28 for 64-bit Windows.

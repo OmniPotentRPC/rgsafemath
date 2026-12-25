@@ -315,6 +315,7 @@ row.
 =Auto= computes the expected time of both engines and of the certificates, and
 takes the fastest way.
 Those times follow from the numbers of outputs, products, and nonzero entries.
+An engine is quick with the outputs that no nonzero product reaches.
 For a small product, a sample of the entries tells these numbers.
 =SparseOuter= is the packed engine.
 =DeferredDense= is the dense engine.
@@ -391,7 +392,7 @@ They tell about how many zeros there are.
 A small product has its certificates before a dispatcher could choose.
 It never asks one, and neither does one with at most 16 outputs.
 With =std=, all others query =BayesianDispatcher=.
-Often certificates should be three times as fast as every engine.
+Often they already show that certificates should be the fastest way.
 Then the dispatcher decides with these few entries.
 Otherwise a scan of the operands serves the dispatcher and the engine.
 The default policy is =DispatchPolicy::BayesianLcb=.

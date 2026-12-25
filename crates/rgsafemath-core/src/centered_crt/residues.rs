@@ -1142,7 +1142,7 @@ pub(super) fn expected_ns([m, k, n]: [usize; 3], moduli: usize) -> f64 {
         Isa::Vnni => [3e3, 31.0, 2.8, 0.02, 30.0],
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         Isa::Avx2 => [3e3, 40.0, 4.0, 0.19, 31.0],
-        Isa::Plain => [3e3, 100.0, 8.0, 1.0, 40.0],
+        Isa::Plain => [3e3, 100.0, 19.0, 2.6, 90.0],
     };
     let each = entry * k * (m + n) + product * m * k * n + output * m * n;
     call + inner * k + groups * each

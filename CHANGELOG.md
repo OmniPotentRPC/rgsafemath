@@ -5,27 +5,15 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- **Frame kernels (`frameops.rs`):**
-  - `frame_sum`, `frame_centroid`, `frame_covariance`, `frame_sqdist` and `frame_kinetic` accumulate with Sum2 and Dot2 on eight-wide AVX-512F lanes.
-  - `frame_pair_distances`, `frame_min_image` and the Horn quaternion Kabsch kernels serve frame geometry.
-  - `frame_exact_*` kernels return the correctly rounded sums through a certified pre-pass and `ReproAcc`.
-
-### Fixed
-- **Batch geometry (`batchgeom.rs`):**
-  - Every AVX-512F/DQ kernel stores the bits of its scalar form, for ties, coordinates past 1e6 boxes and non-finite input as well. The exception is an orthorhombic distance past two boxes and within rounding of half a box, where the two forms may name different images of the same length.
-  - Batches below eight rows take the vector kernels too, through masked groups.
-  - `open_pair_distances` takes a correctly rounded square root by two fused Newton steps instead of `vsqrtpd`.
-  - `dist2_ortho_pairs` and `dist2_ortho_many` choose the near or the image form from the first group of a batch, and no longer read or write past the end of a short one.
-  - A batch of one orthorhombic distance takes the shorter image when the quotient rounds across half a box.
-  - Two or three orthorhombic pairs take a 256-bit kernel that uses the near form inside two boxes and the image form past them.
-- **Frame reductions (`frameops.rs`, `shortframe.rs`):**
-  - Below 16 rows, `frame_centroid` and `frame_covariance` use 256-bit compensated kernels, which keep a cancelled term and run faster than the plain loop.
-  - `frame_kinetic` sums four or eight rows with no negative mass in the plain four-lane order, since such terms cannot cancel, closes 16 rows through a compensated tree, and compensates the squared speed in full past 16 rows; a negative mass still takes the compensated signed path.
-  - `frame_mean` and `frame_sum` of 12 and 24 values stay on the compensated sum, so a term far below the largest keeps its low bits.
-  - `frame_mean` loads the last group of a batch as a whole vector inside the slice, so no masked load reaches past its end, and a value that is not finite gives the mean of the plain sum, an infinity where the compensated sum alone would be NaN.
-  - `frame_singular_values` takes the two small singular values from the cofactors, so a rank-1 frame gets noise of order eps rather than sqrt(eps).
-  - `shortframe::short_sum` and `shortframe::short_sqdist` give the four-lane fixed-order sum and squared distance in SSE2 registers, with no feature test.
-  - `horn_eigen` takes one more inverse-iteration step on its eigenvector, so `frame_kabsch_rotation` stays accurate when the top two Horn eigenvalues are close.
+- **Frames (`frameops`):** reductions, rotation and alignment of slices of coordinate rows.
+  Every function does the same operations in the same order on every CPU and in every build, so its result has the same bits.
+  - `frame_sum`, `frame_mean`, `frame_centroid`, `frame_covariance`, `frame_centered_covariance` and `frame_kinetic` keep what their additions and products round away.
+  - `frame_exact_sum`, `frame_exact_mean`, `frame_exact_centroid`, `frame_exact_covariance`, `frame_exact_kinetic` and `frame_exact_sqdist` return the exact value, correctly rounded.
+    They certify the rounding of a compensated sum, and need `ReproAcc` only where that fails.
+  - `frame_rmsd`, `frame_rotate`, `frame_kabsch_rotation` and `frame_singular_values` compare and align two frames.
+- **Batches of distances and wraps (`batchgeom`):** functions for open, orthorhombic and general periodic cells.
+  - `open_dist2_many`, `open_pair_distances`, `dist2_ortho_many`, `dist2_ortho_pairs`, `dist2_wrap_many`, `dist2_wrap_pairs`, `wrap_ortho_many` and `wrap_many` store the bits of a plain loop over the rows.
+    With AVX-512F and DQ they take eight rows at a time.
 
 ### Changed
 - The Python bindings build with PyO3 0.30 and the `numpy` crate 0.30.

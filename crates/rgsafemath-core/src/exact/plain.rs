@@ -299,7 +299,8 @@ mod tests {
             let unit = exponents[0] + exponents[1];
             for (digits_c, above, fits) in [(40, 0, true), (20, -1, false), (20, 33, false)] {
                 let c = integers(digits_c, unit + above);
-                if !c.iter().all(|c| c.is_finite()) {
+                // Such numbers do not exist below `2^-1074` or above all finite ones.
+                if unit + above < -1074 || !c.iter().all(|c| c.is_finite()) {
                     continue;
                 }
                 let suits = suits && digits == 23 && fits;

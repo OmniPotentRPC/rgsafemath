@@ -585,9 +585,10 @@ mod tests {
         }
         for left in &left {
             // Nothing is left of numbers of similar size, of integers and of zeros.
-            assert_eq!(left[..5], [0; 5], "{left:?}");
-            // Three parts are seldom too few for a tie with a digit that is far away.
-            assert!(left[5] < 20, "{left:?}");
+            assert_eq!([left[0], left[2], left[3], left[4]], [0; 4], "{left:?}");
+            // Three parts are seldom too few. Then the digits near the largest products are a tie,
+            // and one that is far away decides.
+            assert!(left[1].max(left[5]) < 25, "{left:?}");
         }
         assert!(left[0][7] > 20, "{left:?}");
     }

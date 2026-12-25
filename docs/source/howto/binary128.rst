@@ -41,7 +41,8 @@ It then uses the same triple-double residual as the scalar root.
 The other tiers call that scalar root.
 The reproducible product keeps an exact 384-bit window and rounds once.
 A wider span keeps the terms near the largest exponent.
-The rest of that sum is a sticky bit when the magnitude guard holds.
+The rest of that sum is a sticky bit when the magnitude guard passes and every
+dropped product has the sign of the kept sum.
 A reproducible product whose exponents fit in one 384-bit window adds those
 exact products with AVX-512 IFMA on x86_64.
 The rounded bits match the scalar window.

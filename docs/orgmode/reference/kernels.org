@@ -780,7 +780,8 @@ A wide nonnegative reproducible dot whose largest product is at least 2^16384 is
 positive infinity.
 Toward zero, that dot is the largest finite value.
 A product outside that window keeps the terms near the largest exponent.
-The rest of that sum is a sticky bit when the magnitude guard holds.
+The rest of that sum is a sticky bit when the magnitude guard passes and every
+dropped product has the sign of the kept sum.
 Any other span uses the full bin array.
 The blocked reproducible product keeps that same window.
 The plain product applies one fused multiply-add per term, in =k= order.

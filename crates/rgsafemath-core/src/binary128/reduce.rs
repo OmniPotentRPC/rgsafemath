@@ -1557,7 +1557,8 @@ fn cluster_dot(
     }
     let anchor = max_lsb - CLUSTER_MARGIN;
     let mut bins = [0i64; CLUSTER_BINS];
-    let mut skipped = false;
+    // Bit 0: an omitted product is positive. Bit 1: one is negative.
+    let mut omit = 0u32;
     let mut flags = 0u32;
     for i in 0..len {
         match prod_kind(x[i], y[i]) {
@@ -1568,7 +1569,8 @@ fn cluster_dot(
             ProdKind::Finite { lsb } => {
                 flags |= NONZERO;
                 if lsb < anchor {
-                    skipped = true;
+                    let prod_sign = ((x[i].hi ^ y[i].hi) >> 63) as u32;
+                    omit |= if prod_sign == 0 { 1 } else { 2 };
                     continue;
                 }
                 let ea = (x[i].hi >> 48) & 0x7fff;
@@ -1582,7 +1584,7 @@ fn cluster_dot(
             }
         }
     }
-    cluster_round(&mut bins, anchor, skipped, flags, len, opts)
+    cluster_round(&mut bins, anchor, omit, flags, len, opts)
 }
 
 #[inline(always)]
@@ -1686,7 +1688,7 @@ fn cluster_negate(bins: &mut [i64; CLUSTER_BINS]) -> bool {
 fn cluster_round(
     bins: &mut [i64; CLUSTER_BINS],
     anchor: i32,
-    skipped: bool,
+    omit: u32,
     flags: u32,
     len: usize,
     opts: Binary128Opts,
@@ -1712,7 +1714,7 @@ fn cluster_round(
         }
     }
     let Some(h) = highest else {
-        if skipped {
+        if omit != 0 {
             return None;
         }
         return Some(signed_zero(flags));
@@ -1725,7 +1727,13 @@ fn cluster_round(
     }
     let exp0 = anchor + (start as i32) * 32;
     let low_sticky = bins[..start].iter().any(|bin| *bin != 0);
-    if skipped {
+    if omit != 0 {
+        // Sticky stands in for omitted products only when all of them have
+        // the sign of the kept sum.
+        let reinforces = if sign == 0 { omit == 1 } else { omit == 2 };
+        if !reinforces {
+            return None;
+        }
         let top = bins[h] as u32;
         let bit = 31 - top.leading_zeros();
         let msb_exp = exp0 + ((h - start) as i32) * 32 + bit as i32;
@@ -1738,7 +1746,7 @@ fn cluster_round(
         sign,
         exp0,
         mag,
-        low_sticky || skipped,
+        low_sticky || omit != 0,
         round_mode(opts),
     ))
 }
@@ -1999,6 +2007,53 @@ mod window_tests {
     }
 
     #[test]
+    #[test]
+    fn cancelled_tail_does_not_bump_an_exact_tie() {
+        let near = repro(Arith::Correct as u32);
+        let pow2 = |exp: i32, neg: bool| {
+            let field = (exp + 16_383) as u64;
+            let mut hi = field << 48;
+            if neg {
+                hi |= 1u64 << 63;
+            }
+            Binary128::from_bits(0, hi)
+        };
+        // 2^200 + 2^87 is the tie between 2^200 and the next binary128 value.
+        // The two tiny products cancel, so the exact sum is that tie.
+        // Tie-to-even keeps 2^200. A sticky bit in place of the tail rounds up.
+        let x = [
+            pow2(100, false),
+            pow2(40, false),
+            pow2(-100, false),
+            pow2(-100, false),
+        ];
+        let y = [
+            pow2(100, false),
+            pow2(47, false),
+            pow2(-101, false),
+            pow2(-101, true),
+        ];
+        let expect = pow2(200, false);
+        assert_eq!(slow(&x, &y, near), expect);
+        assert!(super::cluster_dot(&x, &y, x.len(), near).is_none());
+        assert_eq!(dot_one(&x, &y, 1, x.len(), near), expect);
+        let mut parallel = near;
+        parallel.threads = 4;
+        parallel.share = 1;
+        assert_eq!(super::repro_dot(&x, &y, parallel), expect);
+        let zero = repro(Arith::TowardZero as u32);
+        assert_eq!(dot_one(&x, &y, 1, x.len(), zero), slow(&x, &y, zero));
+        // Least bits 200 apart still sit inside the 400-bit margin, so the
+        // leading bins own every product and the rounded value matches.
+        let x = [pow2(100, false), pow2(0, false)];
+        let y = [pow2(100, false), pow2(0, false)];
+        assert!(super::cluster_dot(&x, &y, x.len(), near).is_some());
+        assert_eq!(dot_one(&x, &y, 1, x.len(), near), slow(&x, &y, near));
+        assert_eq!(dot_one(&x, &y, 1, x.len(), near), pow2(200, false));
+    }
+
+    #[test]
+
     fn cluster_bin_refuses_an_overflowing_add() {
         let mut bins = [0i64; super::CLUSTER_BINS];
         bins[0] = i64::MAX - 5;
@@ -2027,5 +2082,60 @@ mod window_tests {
         let expect = slow(&x, &y, near);
         assert_eq!(dot_one(&x, &y, 1, x.len(), near), expect);
         assert_eq!(dot_one(&x, &y, 1, x.len(), zero), slow(&x, &y, zero));
+    }
+
+    /// `(1 + 2^-111) * (1 + 2^-2) = 1.25 + 2^-111 + 2^-113` is an exact tie.
+    /// The last kept bit is even, so a cancelled or negative sticky tail must
+    /// not round away from zero.
+    #[test]
+    fn wide_dot_tail_does_not_invent_sticky() {
+        let near = repro(Arith::Correct as u32);
+        let a = Binary128::from_bits(2, 0x3fff_0000_0000_0000);
+        let b = Binary128::from_bits(0, 0x3fff_0000_0000_0000 | (1 << 46));
+        let tiny = Binary128::from_bits(1, 0);
+        let neg_tiny = Binary128::from_bits(1, 0x8000_0000_0000_0000);
+        let negative = [a, Binary128::ONE];
+        let negative_y = [b, neg_tiny];
+        assert_eq!(
+            dot_one(&negative, &negative_y, 1, 2, near),
+            slow(&negative, &negative_y, near),
+            "negative tail below a tie"
+        );
+        let cancel_x = [a, tiny, Binary128::ONE];
+        let cancel_y = [b, Binary128::ONE, neg_tiny];
+        assert_eq!(
+            dot_one(&cancel_x, &cancel_y, 1, 3, near),
+            slow(&cancel_x, &cancel_y, near),
+            "cancelled tail under a tie"
+        );
+        let up_x = [a, tiny];
+        let up_y = [b, Binary128::ONE];
+        assert!(super::cluster_dot(&up_x, &up_y, 2, near).is_some());
+        assert_eq!(
+            dot_one(&up_x, &up_y, 1, 2, near),
+            slow(&up_x, &up_y, near),
+            "positive tail still rounds the tie up"
+        );
+        let neg_b = Binary128::from_bits(b.lo, b.hi | (1 << 63));
+        let down_x = [a, tiny];
+        let down_y = [neg_b, neg_tiny];
+        assert!(super::cluster_dot(&down_x, &down_y, 2, near).is_some());
+        assert_eq!(
+            dot_one(&down_x, &down_y, 1, 2, near),
+            slow(&down_x, &down_y, near),
+            "negative tail makes a negative tie more negative"
+        );
+        let mut threaded = near;
+        threaded.threads = 4;
+        assert_eq!(
+            crate::binary128::dot(&negative, &negative_y, threaded),
+            slow(&negative, &negative_y, near),
+            "parallel negative tail"
+        );
+        assert_eq!(
+            crate::binary128::dot(&cancel_x, &cancel_y, threaded),
+            slow(&cancel_x, &cancel_y, near),
+            "parallel cancelled tail"
+        );
     }
 }

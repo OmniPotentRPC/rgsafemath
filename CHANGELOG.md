@@ -35,6 +35,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `crates/rgsafemath-python/Cargo.lock` is tracked, and wheels and source builds of the Python package use it.
 
 ### Fixed
+- A wide reproducible binary128 dot uses the full bin array when a dropped
+  product has the other sign or the dropped products cancel.
 - `exact_gemm`, `gemm_dot2`, `ozaki2_gemm` and `blue_norm2_rows` return in a forked child process, such as a worker of `multiprocessing` on Linux.
   A child has no threads in its pool, and 0.13.0 waited for them forever.
 - A parallel loop ends when its rows are done, also while threads of the pool are still asleep.

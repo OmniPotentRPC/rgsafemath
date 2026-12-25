@@ -4,7 +4,7 @@
 //! Batch distance and wrap arithmetic for linkcell and minimage.
 //!
 //! Every function stores the bits of a plain loop over its rows on every CPU and in every
-//! build. With AVX-512F and DQ it takes eight rows at a time.
+//! build. With AVX-512F and DQ it takes eight rows at a time, and otherwise four.
 //!
 //! # Orthorhombic images
 //!
@@ -13,6 +13,12 @@
 //! of the result depend on the image that the quotient names. The vector kernels take
 //! `d (1 / L)` instead of `d / L`. Both name the same image unless the folded length is next
 //! to half a box, and rows with such a length are divided after all.
+//!
+//! An infinite edge belongs to an axis without images, along which all differences are finite.
+
+use crate::lanes::packed::dispatch;
+
+mod fours;
 
 /// Open squared Euclidean distances from `p` to each row of `qs`.
 ///
@@ -20,25 +26,36 @@
 #[inline]
 pub fn open_dist2_many(p: [f64; 3], qs: &[[f64; 3]], out: &mut [f64]) {
     let n = qs.len().min(out.len());
-    let mut k = 0;
+    let (qs, out) = (&qs[..n], &mut out[..n]);
+    let one_by_one = |qs: &[[f64; 3]], out: &mut [f64]| {
+        for (q, out) in qs.iter().zip(out) {
+            *out = norm2([q[0] - p[0], q[1] - p[1], q[2] - p[2]]);
+        }
+    };
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if have_avx512() {
-        k = lane_rows(n);
+        let k = lane_rows(n);
         if k > 0 {
             // Safety: runtime check confirmed AVX-512F and DQ.
             unsafe { avx512::open_dist2(p, &qs[..k], &mut out[..k]) };
         }
-        if k == n {
-            return;
-        }
+        return one_by_one(&qs[k..], &mut out[k..]);
     }
-    while k < n {
-        let x = qs[k][0] - p[0];
-        let y = qs[k][1] - p[1];
-        let z = qs[k][2] - p[2];
-        out[k] = (x * x + y * y) + z * z;
-        k += 1;
+    if n >= 4 {
+        return dispatch(fours::Distances {
+            cell: fours::Open,
+            from: Start::Point(p),
+            to: qs,
+            out,
+        });
     }
+    one_by_one(qs, out);
+}
+
+/// `(x x + y y) + z z`.
+#[inline(always)]
+fn norm2([x, y, z]: [f64; 3]) -> f64 {
+    (x * x + y * y) + z * z
 }
 
 /// Rows of an open batch that the eight-lane kernel takes; the rest go
@@ -119,6 +136,9 @@ pub fn open_pair_distances(r: &[[f64; 3]], out: &mut [f64]) {
         }
         return;
     }
+    if n >= 4 {
+        return dispatch(fours::Pairs { points: r, out });
+    }
     for i in 0..n {
         for j in 0..n {
             let x = r[i][0] - r[j][0];
@@ -155,13 +175,16 @@ pub fn dist2_ortho_pairs(l: [f64; 3], ps: &[[f64; 3]], qs: &[[f64; 3]], out: &mu
             return;
         }
     }
+    if n >= 4 {
+        return dispatch(fours::Distances {
+            cell: fours::Ortho::new(l),
+            from: Start::Rows(ps),
+            to: qs,
+            out,
+        });
+    }
     for ((p, q), out) in ps.iter().zip(qs).zip(out) {
-        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-        *out = if n < 3 {
-            dist2_ortho_row(l, d)
-        } else {
-            dist2_ortho_one(l, d)
-        };
+        *out = dist2_ortho_row(l, [q[0] - p[0], q[1] - p[1], q[2] - p[2]]);
     }
 }
 
@@ -176,34 +199,30 @@ pub fn dist2_wrap_pairs(
     out: &mut [f64],
 ) {
     let n = ps.len().min(qs.len()).min(out.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n <= 4 && have_avx512() {
-        // Safety: runtime check confirmed AVX-512F and DQ.
-        unsafe { avx512::short_dist2_wrap_pairs(h, hinv, &ps[..n], &qs[..n], &mut out[..n]) };
-        return;
-    }
+    let (ps, qs, out) = (&ps[..n], &qs[..n], &mut out[..n]);
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if have_avx512() {
         // Safety: runtime check confirmed AVX-512F and DQ.
         unsafe {
-            avx512::dist2_wrap(
-                h,
-                hinv,
-                avx512::From::Rows(&ps[..n]),
-                &qs[..n],
-                &mut out[..n],
-            )
-        };
+            if n <= 4 {
+                avx512::short_dist2_wrap_pairs(h, hinv, ps, qs, out);
+            } else {
+                avx512::dist2_wrap(h, hinv, Start::Rows(ps), qs, out);
+            }
+        }
         return;
     }
-    for k in 0..n {
-        let d = [
-            qs[k][0] - ps[k][0],
-            qs[k][1] - ps[k][1],
-            qs[k][2] - ps[k][2],
-        ];
-        let w = wrap_one(h, hinv, d);
-        out[k] = (w[0] * w[0] + w[1] * w[1]) + w[2] * w[2];
+    if n >= 4 {
+        return dispatch(fours::Distances {
+            cell: fours::General { h, hinv },
+            from: Start::Rows(ps),
+            to: qs,
+            out,
+        });
+    }
+    for ((p, q), out) in ps.iter().zip(qs).zip(out) {
+        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        *out = norm2(wrap_one(h, hinv, d));
     }
 }
 
@@ -215,15 +234,23 @@ pub fn dist2_wrap_pairs(
 #[inline]
 pub fn wrap_ortho_many(l: [f64; 3], diffs: &[[f64; 3]], out: &mut [[f64; 3]]) {
     let n = diffs.len().min(out.len());
+    let (diffs, out) = (&diffs[..n], &mut out[..n]);
     // One row costs the masked group more than the scalar wrap.
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if n >= 2 && have_avx512() {
         // Safety: runtime check confirmed AVX-512F and DQ.
-        unsafe { avx512::wrap_ortho(l, &diffs[..n], &mut out[..n]) };
+        unsafe { avx512::wrap_ortho(l, diffs, out) };
         return;
     }
-    for i in 0..n {
-        out[i] = wrap_ortho_one(l, diffs[i]);
+    if n >= 4 {
+        return dispatch(fours::OrthoWraps {
+            cell: fours::Ortho::new(l),
+            diffs,
+            out,
+        });
+    }
+    for (d, out) in diffs.iter().zip(out) {
+        *out = wrap_ortho_one(l, *d);
     }
 }
 
@@ -238,13 +265,16 @@ pub fn dist2_ortho_many(l: [f64; 3], p: [f64; 3], qs: &[[f64; 3]], out: &mut [f6
         unsafe { avx512::dist2_ortho_many(l[0], l[1], l[2], &p, qs, out) };
         return;
     }
+    if n >= 4 {
+        return dispatch(fours::Distances {
+            cell: fours::Ortho::new(l),
+            from: Start::Point(p),
+            to: qs,
+            out,
+        });
+    }
     for (q, out) in qs.iter().zip(out) {
-        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-        *out = if n < 3 {
-            dist2_ortho_row(l, d)
-        } else {
-            dist2_ortho_one(l, d)
-        };
+        *out = dist2_ortho_row(l, [q[0] - p[0], q[1] - p[1], q[2] - p[2]]);
     }
 }
 
@@ -259,22 +289,30 @@ pub fn dist2_wrap_many(
     out: &mut [f64],
 ) {
     let n = qs.len().min(out.len());
+    let (qs, out) = (&qs[..n], &mut out[..n]);
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if have_avx512() {
         // Safety: runtime check confirmed AVX-512F and DQ.
-        unsafe { avx512::dist2_wrap(h, hinv, avx512::From::Point(p), &qs[..n], &mut out[..n]) };
+        unsafe { avx512::dist2_wrap(h, hinv, Start::Point(p), qs, out) };
         return;
     }
-    for k in 0..n {
-        let d = [qs[k][0] - p[0], qs[k][1] - p[1], qs[k][2] - p[2]];
-        let w = wrap_one(h, hinv, d);
-        out[k] = (w[0] * w[0] + w[1] * w[1]) + w[2] * w[2];
+    if n >= 4 {
+        return dispatch(fours::Distances {
+            cell: fours::General { h, hinv },
+            from: Start::Point(p),
+            to: qs,
+            out,
+        });
+    }
+    for (q, out) in qs.iter().zip(out) {
+        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        *out = norm2(wrap_one(h, hinv, d));
     }
 }
 
 #[inline(always)]
 fn floor_fast(x: f64) -> f64 {
-    if x.abs() < 4503599627370496.0 {
+    if x.abs() < INTEGRAL {
         let t = x as i64 as f64;
         if t > x { t - 1.0 } else { t }
     } else {
@@ -332,6 +370,30 @@ fn dist2_ortho_one(l: [f64; 3], d: [f64; 3]) -> f64 {
     (w[0] * w[0] + w[1] * w[1]) + w[2] * w[2]
 }
 
+/// Rows and columns of a block of tiles in a distance matrix. The tiles of one block and the
+/// mirrored ones write to few pages.
+const BLOCK: usize = 64;
+
+/// The point that a distance starts from: one for the batch, or one for each row.
+#[derive(Clone, Copy)]
+enum Start<'a> {
+    Point([f64; 3]),
+    Rows(&'a [[f64; 3]]),
+}
+
+/// From this magnitude on a double has no fractional part.
+const INTEGRAL: f64 = 4_503_599_627_370_496.0;
+
+/// The largest double below one half. Halves added with it round away from zero.
+const BELOW_HALF: f64 = 0.499_999_999_999_999_94;
+
+/// What one image adds on each axis. An infinite edge has one image, and zero here keeps its
+/// product with the image number from being NaN.
+#[inline(always)]
+fn steps(l: [f64; 3]) -> [f64; 3] {
+    l.map(|l| if l < f64::INFINITY { l } else { 0.0 })
+}
+
 /// From this many boxes on, a reciprocal no longer names the image of a division.
 const LANE_IMAGES: f64 = 524_288.0;
 
@@ -348,7 +410,7 @@ fn dist2_ortho_row(l: [f64; 3], d: [f64; 3]) -> f64 {
     for k in 0..3 {
         let a = d[k].abs();
         // The conversion saturates, and the comparison below then fails.
-        let image = (a * r[k] + 0.499_999_999_999_999_94) as i64 as f64;
+        let image = (a * r[k] + BELOW_HALF) as i64 as f64;
         w[k] = (a - l[k] * image).abs();
         same &= (a < LANE_IMAGES * l[k]) & (w[k] <= SAME_IMAGE * l[k]);
     }
@@ -379,27 +441,35 @@ pub fn wrap_many(
     out: &mut [[f64; 3]],
 ) {
     let n = diffs.len().min(out.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n <= 4 && have_avx512() {
-        // Safety: runtime check confirmed AVX-512F and DQ.
-        unsafe { avx512::short_wrap_many(h, hinv, &diffs[..n], &mut out[..n]) };
-        return;
-    }
+    let (diffs, out) = (&diffs[..n], &mut out[..n]);
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if have_avx512() {
         // Safety: runtime check confirmed AVX-512F and DQ.
-        unsafe { avx512::wrap(h, hinv, &diffs[..n], &mut out[..n]) };
+        unsafe {
+            if n <= 4 {
+                avx512::short_wrap_many(h, hinv, diffs, out);
+            } else {
+                avx512::wrap(h, hinv, diffs, out);
+            }
+        }
         return;
     }
-    for i in 0..n {
-        out[i] = wrap_one(h, hinv, diffs[i]);
+    if n >= 4 {
+        return dispatch(fours::Wraps {
+            cell: fours::General { h, hinv },
+            diffs,
+            out,
+        });
+    }
+    for (d, out) in diffs.iter().zip(out) {
+        *out = wrap_one(h, hinv, *d);
     }
 }
 
 #[inline(always)]
 fn round_away(x: f64) -> f64 {
-    if x.abs() < 4503599627370496.0 {
-        let t = x + 0.499_999_999_999_999_94_f64.copysign(x);
+    if x.abs() < INTEGRAL {
+        let t = x + BELOW_HALF.copysign(x);
         t as i64 as f64
     } else {
         x
@@ -429,26 +499,20 @@ fn have_avx512() -> bool {
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod avx512 {
-    use super::{LANE_IMAGES, SAME_IMAGE};
+    use super::{BELOW_HALF, BLOCK, INTEGRAL, LANE_IMAGES, SAME_IMAGE, Start, steps};
     use core::arch::x86_64::*;
 
     type V = __m512d;
     type M = __mmask8;
 
-    /// Sizes whose distance matrix is written by mirrored tiles. Below, the
-    /// transposes cost more than the square roots they save; above, the
-    /// matrix leaves the second-level cache and the strided writes miss.
+    /// From this size on a distance matrix is written by mirrored tiles. Below,
+    /// the transposes cost more than the square roots that they save.
     const MIRRORED_FROM: usize = 16;
-    const MIRRORED: usize = 448;
-    /// From this size four rows of the matrix are written together. The points
-    /// and a row no longer share the first-level cache, and four rows then read
-    /// the points once.
-    const FOURS_FROM: usize = 1024;
+    /// Points whose axes fit on the stack.
+    const FEW: usize = 448;
     /// Lanes of a vector, then of a second one. Eight from the `k`th slide the
     /// first down by `k` and fill it from the second.
     const SLIDE: [i64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-    /// From this magnitude a double has no fractional part.
-    const INTEGRAL: f64 = 4503599627370496.0;
 
     /// Runs `f(row, load masks, row mask)` on groups of eight rows from
     /// `from`, the last one masked. Stops at the first group `f` refuses and
@@ -592,22 +656,15 @@ mod avx512 {
         )
     }
 
-    /// The point a distance starts from: one for the batch, or one per row.
-    #[derive(Clone, Copy)]
-    pub(super) enum From<'a> {
-        Point([f64; 3]),
-        Rows(&'a [[f64; 3]]),
-    }
-
     /// `q - p` on packed rows, zero where the mask is clear.
     #[target_feature(enable = "avx512f,avx512dq")]
     #[inline]
-    unsafe fn diff(from: From, pv: [V; 3], qs: &[[f64; 3]], i: usize, m: [M; 3]) -> [V; 3] {
+    unsafe fn diff(from: Start, pv: [V; 3], qs: &[[f64; 3]], i: usize, m: [M; 3]) -> [V; 3] {
         unsafe {
             let q = load(qs.as_ptr().add(i).cast(), m);
             let p = match from {
-                From::Point(_) => pv,
-                From::Rows(ps) => load(ps.as_ptr().add(i).cast(), m),
+                Start::Point(_) => pv,
+                Start::Rows(ps) => load(ps.as_ptr().add(i).cast(), m),
             };
             [
                 _mm512_maskz_sub_pd(m[0], q[0], p[0]),
@@ -619,10 +676,10 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq")]
     #[inline]
-    fn start(from: From) -> [V; 3] {
+    fn start(from: Start) -> [V; 3] {
         match from {
-            From::Point(p) => splat(p),
-            From::Rows(_) => [_mm512_setzero_pd(); 3],
+            Start::Point(p) => splat(p),
+            Start::Rows(_) => [_mm512_setzero_pd(); 3],
         }
     }
 
@@ -655,7 +712,7 @@ mod avx512 {
             let rv = _mm256_setr_pd(1.0 / l[0], 1.0 / l[1], 1.0 / l[2], 1.0 / l[2]);
             let lim = _mm256_set1_pd(LANE_IMAGES);
             let two = _mm256_set1_pd(2.0);
-            let half = _mm256_set1_pd(0.499_999_999_999_999_94);
+            let half = _mm256_set1_pd(BELOW_HALF);
             let sign = _mm256_set1_pd(-0.0);
             let row = |v: &[[f64; 3]], i: usize| {
                 let p = v.as_ptr().add(i).cast::<f64>();
@@ -735,9 +792,10 @@ mod avx512 {
     }
 
     /// Squared orthorhombic distances of `a = |d|` at any image, `a - L n`
-    /// with `n = trunc(q + 1/2)` for `q = a (1 / L)`. `most` is [`SAME_IMAGE`]
-    /// boxes. `None` when a row has to be divided: it is folded to more than
-    /// that, is [`LANE_IMAGES`] boxes long or more, or NaN.
+    /// with `n = trunc(q + 1/2)` for `q = a (1 / L)`. `l` has the [`steps`],
+    /// and `most` is [`SAME_IMAGE`] boxes. `None` when a row has to be
+    /// divided: it is folded to more than that, is [`LANE_IMAGES`] boxes long
+    /// or more, or NaN.
     #[target_feature(enable = "avx512f,avx512dq")]
     #[inline]
     fn image_dist2(l: [V; 3], most: [V; 3], a: [V; 3], q: [V; 3]) -> Option<V> {
@@ -745,7 +803,7 @@ mod avx512 {
         // in the low bits, so one comparison bounds the three axes.
         let shift = _mm512_set1_pd(INTEGRAL);
         let n = q.map(|q| {
-            let q = _mm512_add_pd(q, _mm512_set1_pd(0.499_999_999_999_999_94));
+            let q = _mm512_add_pd(q, _mm512_set1_pd(BELOW_HALF));
             _mm512_add_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(q, shift)
         });
         let last = _mm512_set1_epi64(INTEGRAL.to_bits() as i64 + LANE_IMAGES as i64);
@@ -876,10 +934,11 @@ mod avx512 {
             let op = out.as_mut_ptr();
             let r = l.map(|x| _mm512_set1_pd(1.0 / x));
             let most = l.map(|x| _mm512_set1_pd(SAME_IMAGE * x));
+            let step = steps(l).map(|x| _mm512_set1_pd(x));
             let l = l.map(|x| _mm512_set1_pd(x));
             let abs = |d: [V; 3]| d.map(|d| _mm512_abs_pd(d));
             let quotients = |a: [V; 3]| [0, 1, 2].map(|k| _mm512_mul_pd(a[k], r[k]));
-            let any_image = |d: [V; 3], a: [V; 3], q: [V; 3]| match image_dist2(l, most, a, q) {
+            let any_image = |d: [V; 3], a: [V; 3], q: [V; 3]| match image_dist2(step, most, a, q) {
                 Some(d2) => d2,
                 None => divided_dist2(l, d),
             };
@@ -1011,6 +1070,16 @@ mod avx512 {
         if tie | huge != 0 { None } else { Some(r) }
     }
 
+    /// `r`, the fraction of `s`, with the sign of `s` where that is a zero. The
+    /// instructions make `+0.0` of `-0.0`, and the scalar form keeps it.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    fn signed(r: [V; 3], s: [V; 3]) -> [V; 3] {
+        // A lane takes the second operand if that is of class 2, a zero.
+        let table = _mm512_set1_epi64(1 << (4 * 2));
+        [0, 1, 2].map(|k| _mm512_fixupimm_pd::<0>(r[k], s[k], table))
+    }
+
     /// `s - round(s)`, halves away from zero.
     #[target_feature(enable = "avx512f,avx512dq")]
     #[inline]
@@ -1018,7 +1087,7 @@ mod avx512 {
         s.map(|v| {
             let signed = _mm512_or_pd(
                 _mm512_and_pd(v, _mm512_set1_pd(-0.0)),
-                _mm512_set1_pd(0.499_999_999_999_999_94),
+                _mm512_set1_pd(BELOW_HALF),
             );
             _mm512_sub_pd(v, _mm512_roundscale_pd::<0x0B>(_mm512_add_pd(v, signed)))
         })
@@ -1030,7 +1099,7 @@ mod avx512 {
     pub(super) unsafe fn dist2_wrap(
         h: &[[f64; 3]; 3],
         hinv: &[[f64; 3]; 3],
-        from: From,
+        from: Start,
         qs: &[[f64; 3]],
         out: &mut [f64],
     ) {
@@ -1150,16 +1219,15 @@ mod avx512 {
                 )
             })
         };
-        let half = _mm256_set1_pd(0.499_999_999_999_999_94);
+        let half = _mm256_set1_pd(BELOW_HALF);
         let sign = _mm256_set1_pd(-0.0);
         let r = mul(hinv, d).map(|v| {
             let signed = _mm256_or_pd(_mm256_and_pd(v, sign), half);
-            _mm256_sub_pd(
-                v,
-                _mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(_mm256_add_pd(
-                    v, signed,
-                )),
-            )
+            let n = _mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(_mm256_add_pd(
+                v, signed,
+            ));
+            // The integer zero has no sign, so `-0.0` stays `-0.0`.
+            _mm256_sub_pd(v, _mm256_add_pd(n, _mm256_setzero_pd()))
         });
         mul(h, r)
     }
@@ -1248,17 +1316,18 @@ mod avx512 {
         unsafe {
             let n = diffs.len();
             let i = groups(0, n, |i, m, _| {
-                let d = to_axes(load(diffs.as_ptr().add(i).cast(), m));
-                let Some(r) = reduce(mul(hinv, d)) else {
+                let s = mul(hinv, to_axes(load(diffs.as_ptr().add(i).cast(), m)));
+                let Some(r) = reduce(s) else {
                     return false;
                 };
-                store(out.as_mut_ptr().add(i).cast(), m, to_rows(mul(h, r)));
+                let w = mul(h, signed(r, s));
+                store(out.as_mut_ptr().add(i).cast(), m, to_rows(w));
                 true
             });
             groups(i, n, |i, m, _| {
-                let d = to_axes(load(diffs.as_ptr().add(i).cast(), m));
-                let r = reduce_away(mul(hinv, d));
-                store(out.as_mut_ptr().add(i).cast(), m, to_rows(mul(h, r)));
+                let s = mul(hinv, to_axes(load(diffs.as_ptr().add(i).cast(), m)));
+                let w = mul(h, signed(reduce_away(s), s));
+                store(out.as_mut_ptr().add(i).cast(), m, to_rows(w));
                 true
             });
         }
@@ -1391,72 +1460,62 @@ mod avx512 {
         [w0, w1, w2, w3, w4, w5, w6, w7]
     }
 
-    /// The distance matrix of up to [`MIRRORED`] points: the upper triangle
-    /// in tiles of eight by eight, and each tile once more transposed. The
-    /// two entries of a pair square the same three differences.
+    /// Writes the distance matrix from its upper triangle in tiles of eight by
+    /// eight, and each tile once more transposed. The two entries of a pair
+    /// square the same three differences.
     #[target_feature(enable = "avx512f,avx512dq")]
-    unsafe fn pairs_mirrored(r: &[[f64; 3]], out: &mut [f64]) {
+    unsafe fn pairs_mirrored(ax: [*const f64; 3], n: usize, op: *mut f64) {
         unsafe {
-            let n = r.len();
-            debug_assert!(n <= MIRRORED && out.len() == n * n);
-            let op = out.as_mut_ptr();
-            let mut stack = core::mem::MaybeUninit::<[f64; 3 * MIRRORED]>::uninit();
-            let ax = split(r, n.next_multiple_of(8), stack.as_mut_ptr().cast());
             let put = |i: usize, j: usize, tile: [V; 8]| {
                 let live = 0xff >> (8 - (n - j).min(8));
                 for (q, v) in tile.into_iter().enumerate().take(n - i) {
                     store_lanes(op.add((i + q) * n + j), live, v);
                 }
             };
-            for i in (0..n).step_by(8) {
-                for j in (i..n).step_by(8) {
-                    let mut tile = [_mm512_setzero_pd(); 8];
-                    for (q, v) in tile.iter_mut().enumerate() {
-                        *v = row8(ax, i + q, j);
-                    }
-                    put(i, j, tile);
-                    if j != i {
-                        put(j, i, transpose(tile));
+            for a in (0..n).step_by(BLOCK) {
+                for b in (a..n).step_by(BLOCK) {
+                    for i in (a..n.min(a + BLOCK)).step_by(8) {
+                        for j in (b.max(i)..n.min(b + BLOCK)).step_by(8) {
+                            let mut tile = [_mm512_setzero_pd(); 8];
+                            for (q, v) in tile.iter_mut().enumerate() {
+                                *v = row8(ax, i + q, j);
+                            }
+                            put(i, j, tile);
+                            if j != i {
+                                put(j, i, transpose(tile));
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    /// The distance matrix, a full row at a time so the writes stay in order.
+    /// The distance matrix.
     #[target_feature(enable = "avx512f,avx512dq")]
     pub(super) unsafe fn pairs(r: &[[f64; 3]], out: &mut [f64]) {
         unsafe {
             let n = r.len();
             debug_assert_eq!(out.len(), n * n);
-            if (MIRRORED_FROM..=MIRRORED).contains(&n) {
-                return pairs_mirrored(r, out);
-            }
             let op = out.as_mut_ptr();
             let np = n.next_multiple_of(8);
-            let mut stack = core::mem::MaybeUninit::<[f64; 3 * MIRRORED]>::uninit();
+            let mut stack = core::mem::MaybeUninit::<[f64; 3 * FEW]>::uninit();
             let mut heap = alloc::vec::Vec::<f64>::new();
-            let axes: *mut f64 = if np <= MIRRORED {
+            let axes: *mut f64 = if np <= FEW {
                 stack.as_mut_ptr().cast()
             } else {
                 heap.reserve_exact(3 * np);
                 heap.as_mut_ptr()
             };
             let ax = split(r, np, axes);
-            let rows = |from: usize, many: usize| {
+            if n >= MIRRORED_FROM {
+                return pairs_mirrored(ax, n, op);
+            }
+            for i in 0..n {
                 groups(0, n, |j, _, live| {
-                    for i in from..from + many {
-                        store_lanes(op.add(i * n + j), live, row8(ax, i, j));
-                    }
+                    store_lanes(op.add(i * n + j), live, row8(ax, i, j));
                     true
                 });
-            };
-            let whole = if n >= FOURS_FROM { n - n % 4 } else { 0 };
-            for i in (0..whole).step_by(4) {
-                rows(i, 4);
-            }
-            for i in whole..n {
-                rows(i, 1);
             }
         }
     }
@@ -1465,6 +1524,8 @@ mod avx512 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lanes::packed::testing::on_every_isa;
+    use crate::lanes::packed::{Eight, Job};
     use alloc::{vec, vec::Vec};
 
     #[test]
@@ -1558,13 +1619,36 @@ mod tests {
     /// The odd values a batch of one test may hold: none, ties, all.
     const MIXES: [&[f64]; 3] = [&[], ODD.split_at(9).0, &ODD];
 
+    /// [`MIXES`] for a cell with these edges. A difference along an infinite one is finite.
+    fn mixes(l: [f64; 3]) -> [&'static [f64]; 3] {
+        if l.into_iter().all(f64::is_finite) {
+            MIXES
+        } else {
+            [MIXES[0], MIXES[1], &ODD[..13]]
+        }
+    }
+
     #[test]
     fn orthorhombic_kernels_store_the_scalar_bits() {
-        let l = [8.0, 7.3, 11.1];
+        orthorhombic_kernels_match([8.0, 7.3, 11.1]);
+    }
+
+    #[test]
+    fn an_axis_with_an_infinite_edge_has_no_images() {
+        orthorhombic_kernels_match([8.0, f64::INFINITY, 11.1]);
+        orthorhombic_kernels_match([f64::INFINITY; 3]);
+        // The first axis takes its third image, and the second one stays as it is.
+        let l = [10.0, f64::INFINITY, 10.0];
+        let mut d2 = [0.0; 5];
+        dist2_ortho_many(l, [0.0; 3], &[[28.0, 40.0, 1.0]; 5], &mut d2);
+        assert_eq!(d2, [4.0 + 1600.0 + 1.0; 5]);
+    }
+
+    fn orthorhombic_kernels_match(l: [f64; 3]) {
         let mut g = Rng(0x2545_f491_4f6c_dd1d);
         for n in lengths() {
             for span in [1.0, 14.0, 60.0, 1.0e5, 1.0e9, 1.0e19] {
-                for odd in MIXES {
+                for odd in mixes(l) {
                     let (ps, qs) = (g.rows(n, 2.0, &[]), g.rows(n, span, odd));
                     let p = [0.0, 0.5, -0.25];
                     let mut d2 = vec![-1.0; n];
@@ -1724,11 +1808,199 @@ mod tests {
                         for (q, o) in qs.iter().zip(&out) {
                             let w = wrap_one(&h, &hinv, *q);
                             assert!(
-                                (0..3).all(|k| o[k] == w[k] || same(o[k], w[k])),
+                                (0..3).all(|k| same(o[k], w[k])),
                                 "wrap n={n} span={span} {q:?}: {o:?} {w:?}"
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_many_keeps_the_sign_of_a_zero() {
+        let eighth = [[0.125, 0.0, 0.0], [0.0, 0.125, 0.0], [0.0, 0.0, 0.125]];
+        let eight = [[8.0, 0.0, 0.0], [0.0, 8.0, 0.0], [0.0, 0.0, 8.0]];
+        for n in 1..=17 {
+            let mut out = vec![[1.0; 3]; n];
+            wrap_many(&eight, &eighth, &vec![[-0.0, -1.0, -2.0]; n], &mut out);
+            for row in out {
+                assert_eq!(row.map(f64::to_bits), [-0.0, -1.0, -2.0].map(f64::to_bits));
+            }
+        }
+    }
+
+    /// Every kernel for four rows, for each kind of vector.
+    #[derive(Clone, Copy)]
+    struct Fours<'a> {
+        l: [f64; 3],
+        h: &'a [[f64; 3]; 3],
+        hinv: &'a [[f64; 3]; 3],
+        ps: &'a [[f64; 3]],
+        qs: &'a [[f64; 3]],
+    }
+
+    impl Job for Fours<'_> {
+        type Out = [Vec<f64>; 9];
+        #[inline(always)]
+        fn run<E: Eight>(self) -> Self::Out {
+            let Self { l, h, hinv, ps, qs } = self;
+            let n = qs.len();
+            let mut many = [(); 3].map(|()| vec![-1.0; n]);
+            let mut pairs = many.clone();
+            let mut wraps = [(); 2].map(|()| vec![[-1.0; 3]; n]);
+            let mut matrix = vec![-1.0; n * n];
+            let ortho = fours::Ortho::new(l);
+            let general = fours::General { h, hinv };
+            for (start, out) in [
+                (Start::Point(ps[0]), &mut many),
+                (Start::Rows(ps), &mut pairs),
+            ] {
+                let [open, orthorhombic, skew] = out;
+                fours::Distances {
+                    cell: fours::Open,
+                    from: start,
+                    to: qs,
+                    out: open,
+                }
+                .run::<E>();
+                fours::Distances {
+                    cell: ortho,
+                    from: start,
+                    to: qs,
+                    out: orthorhombic,
+                }
+                .run::<E>();
+                fours::Distances {
+                    cell: general,
+                    from: start,
+                    to: qs,
+                    out: skew,
+                }
+                .run::<E>();
+            }
+            fours::OrthoWraps {
+                cell: ortho,
+                diffs: qs,
+                out: &mut wraps[0],
+            }
+            .run::<E>();
+            fours::Wraps {
+                cell: general,
+                diffs: qs,
+                out: &mut wraps[1],
+            }
+            .run::<E>();
+            fours::Pairs {
+                points: qs,
+                out: &mut matrix,
+            }
+            .run::<E>();
+            let ([a, b, c], [d, e, f]) = (many, pairs);
+            let [g, h] = wraps.map(|rows| rows.as_flattened().to_vec());
+            [a, b, c, d, e, f, g, h, matrix]
+        }
+    }
+
+    impl Fours<'_> {
+        /// The same results from the scalar forms.
+        fn row_by_row(self) -> [Vec<f64>; 9] {
+            let Self { l, h, hinv, ps, qs } = self;
+            let minus = |q: [f64; 3], p: [f64; 3]| [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            let distances = |p: &dyn Fn(usize) -> [f64; 3], f: &dyn Fn([f64; 3]) -> f64| {
+                let rows = qs.iter().enumerate();
+                rows.map(|(i, q)| f(minus(*q, p(i)))).collect::<Vec<_>>()
+            };
+            let ortho = |d| dist2_ortho_one(l, d);
+            let skew = |d| norm2(wrap_one(h, hinv, d));
+            let wraps = |f: &dyn Fn([f64; 3]) -> [f64; 3]| {
+                let rows: Vec<_> = qs.iter().map(|q| f(*q)).collect();
+                rows.as_flattened().to_vec()
+            };
+            let mut matrix = Vec::new();
+            for a in qs {
+                matrix.extend(qs.iter().map(|b| norm2(minus(*a, *b)).sqrt()));
+            }
+            [
+                distances(&|_| ps[0], &norm2),
+                distances(&|_| ps[0], &ortho),
+                distances(&|_| ps[0], &skew),
+                distances(&|i| ps[i], &norm2),
+                distances(&|i| ps[i], &ortho),
+                distances(&|i| ps[i], &skew),
+                wraps(&|d| wrap_ortho_one(l, d)),
+                wraps(&|d| wrap_one(h, hinv, d)),
+                matrix,
+            ]
+        }
+    }
+
+    #[test]
+    fn four_rows_at_a_time_store_the_scalar_bits() {
+        let eighth = [[0.125, 0.0, 0.0], [0.0, 0.125, 0.0], [0.0, 0.0, 0.125]];
+        let eight = [[8.0, 0.0, 0.0], [0.0, 8.0, 0.0], [0.0, 0.0, 8.0]];
+        let h = [[8.0, 0.4, 0.1], [0.2, 7.0, 0.3], [0.1, 0.2, 9.0]];
+        let hinv = [
+            [0.125_16, -0.007_1, -0.001_1],
+            [-0.003_5, 0.143_3, -0.004_7],
+            [-0.001_3, -0.003_1, 0.111_2],
+        ];
+        let mut g = Rng(0x6a09_e667_f3bc_c908);
+        for (l, h, hinv) in [
+            ([8.0; 3], &eight, &eighth),
+            ([8.0, 7.3, 11.1], &h, &hinv),
+            ([8.0, 7.3, f64::INFINITY], &h, &hinv),
+        ] {
+            for n in (4..=21).chain([64, 101]) {
+                for span in [1.0, 14.0, 60.0, 1.0e5, 1.0e9, 1.0e19] {
+                    for odd in mixes(l) {
+                        let (ps, qs) = (g.rows(n, 2.0, &[]), g.rows(n, span, odd));
+                        let (ps, qs) = (&ps[..], &qs[..]);
+                        let job = Fours { l, h, hinv, ps, qs };
+                        let want = job.row_by_row();
+                        for (isa, got) in on_every_isa(job) {
+                            for (k, (got, want)) in got.iter().zip(&want).enumerate() {
+                                for (i, (a, b)) in got.iter().zip(want).enumerate() {
+                                    assert!(
+                                        same(*a, *b),
+                                        "{isa}, kernel {k}, n={n} span={span}, place {i}: {a:e} {b:e}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The matrix of more points than have mirrored tiles.
+    #[test]
+    fn four_rows_of_a_large_matrix_store_the_scalar_bits() {
+        let points = Rng(0xbb67_ae85_84ca_a73b).rows(451, 20.0, &[]);
+        #[derive(Clone, Copy)]
+        struct Matrix<'a>(&'a [[f64; 3]]);
+        impl Job for Matrix<'_> {
+            type Out = Vec<f64>;
+            #[inline(always)]
+            fn run<E: Eight>(self) -> Vec<f64> {
+                let points = self.0;
+                let mut out = vec![-1.0; points.len() * points.len()];
+                let job = fours::Pairs {
+                    points,
+                    out: &mut out,
+                };
+                job.run::<E>();
+                out
+            }
+        }
+        for (isa, got) in on_every_isa(Matrix(&points)) {
+            let mut got = got.iter();
+            for a in &points {
+                for b in &points {
+                    let want = norm2([a[0] - b[0], a[1] - b[1], a[2] - b[2]]).sqrt();
+                    assert_eq!(got.next().unwrap().to_bits(), want.to_bits(), "{isa}");
                 }
             }
         }

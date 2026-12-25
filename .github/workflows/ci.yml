@@ -161,6 +161,16 @@ jobs:
           meson setup build-meson . --buildtype=release -Dwith_mpi=enabled -Dwith_highway=enabled
           meson compile -C build-meson
           meson test -C build-meson --print-errorlogs
+      - name: CMake and Meson with CARGO_BUILD_TARGET
+        env:
+          CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+        run: |
+          cmake -S . -B build-cmake-target -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake-target
+          ctest --test-dir build-cmake-target --output-on-failure
+          meson setup build-meson-target . --buildtype=release
+          meson compile -C build-meson-target
+          meson test -C build-meson-target --print-errorlogs
 
   python:
     runs-on: ubuntu-latest

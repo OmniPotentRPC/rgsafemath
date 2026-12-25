@@ -485,15 +485,16 @@ mod avx512 {
         }
     }
 
-    /// Packed rows as they lie in memory, zero where the mask is clear.
+    /// Packed rows as they lie in memory, zero where the mask is clear. The
+    /// address of a vector whose mask is empty can lie past the rows.
     #[target_feature(enable = "avx512f,avx512dq")]
     #[inline]
     unsafe fn load(p: *const f64, m: [M; 3]) -> [V; 3] {
         unsafe {
             [
                 load_lanes(p, m[0]),
-                load_lanes(p.add(8), m[1]),
-                load_lanes(p.add(16), m[2]),
+                load_lanes(p.wrapping_add(8), m[1]),
+                load_lanes(p.wrapping_add(16), m[2]),
             ]
         }
     }

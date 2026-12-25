@@ -845,3 +845,48 @@ fn complex_quotient_and_rotation() {
     }
     assert_none(&faults);
 }
+
+/// Between two neighbours of a 16-bit format, the middle goes to the one with an even last bit,
+/// and every other number to the nearer one. Beyond the largest number the next power of two
+/// takes the place of infinity.
+fn check_16_bit_format(largest: u16, to_f64: fn(u16) -> f64, from_f64: fn(f64) -> u16) {
+    let next_power_of_two = 2.0 * to_f64(largest) - to_f64(largest - 1);
+    for low in 0..=largest {
+        let high = low + 1;
+        let above = if low == largest {
+            next_power_of_two
+        } else {
+            to_f64(high)
+        };
+        let middle = 0.5 * (to_f64(low) + above);
+        let even = if low % 2 == 0 { low } else { high };
+        for (x, expected) in [
+            (to_f64(low), low),
+            (middle.next_down(), low),
+            (middle, even),
+            (middle.next_up(), high),
+        ] {
+            assert_eq!(from_f64(x), expected, "{x:e}");
+            assert_eq!(from_f64(-x), 0x8000 | expected, "{:e}", -x);
+        }
+    }
+    for x in [f64::MAX, INF] {
+        assert_eq!(from_f64(x), largest + 1);
+        assert_eq!(from_f64(-x), 0x8000 | (largest + 1));
+    }
+    for x in NANS.map(f64::from_bits) {
+        assert!(to_f64(from_f64(x)).is_nan());
+    }
+}
+
+#[test]
+fn conversions_to_16_bits_are_rounded_once() {
+    assert_eq!(
+        (rg::f16_to_f64(1), rg::f16_to_f64(0x7bff)),
+        (2.0_f64.powi(-24), 65504.0)
+    );
+    check_16_bit_format(0x7bff, rg::f16_to_f64, rg::f64_to_f16);
+    assert_eq!(rg::bf16_to_f64(1), 2.0_f64.powi(-133));
+    assert_eq!(rg::bf16_to_f64(0x7f7f), 255.0 * 2.0_f64.powi(120));
+    check_16_bit_format(0x7f7f, rg::bf16_to_f64, rg::f64_to_bf16);
+}

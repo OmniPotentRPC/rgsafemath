@@ -87,14 +87,21 @@ pub fn simpson_weights_certified(
     if intervals < 2 {
         return Err(SimpsonError::Intervals);
     }
-    let length = two_sum(b, -a);
+    let mut length = two_sum(b, -a);
+    let mut divisor = 0.75 * intervals as f64;
     if !length.0.is_finite() {
-        return Err(SimpsonError::NonFinite);
+        // `b - a` can overflow when no weight does. The halves of such numbers are exact.
+        length = two_sum(0.5 * b, -0.5 * a);
+        divisor *= 0.5;
     }
-    let divisor = 0.75 * intervals as f64;
-    Ok(coefficients(intervals)
+    let weights: Vec<f64> = coefficients(intervals)
         .map(|c| scaled((c, 0.0), length, divisor))
-        .collect())
+        .collect();
+    if weights.iter().all(|w| w.is_finite()) {
+        Ok(weights)
+    } else {
+        Err(SimpsonError::NonFinite)
+    }
 }
 
 /// Composite Simpson sum of at least three equally spaced `samples` with the distance
@@ -108,11 +115,19 @@ pub fn simpson_sum_certified(samples: &[f64], spacing: f64) -> Result<f64, Simps
     if samples.len() < 3 {
         return Err(SimpsonError::Intervals);
     }
-    let mut sum = Sum2::new();
-    for (c, &sample) in coefficients(samples.len() - 1).zip(samples) {
-        sum.add_prod(c, sample);
+    let integral = |factor: f64| {
+        let mut sum = Sum2::new();
+        for (c, &sample) in coefficients(samples.len() - 1).zip(samples) {
+            sum.add_prod(c, factor * sample);
+        }
+        scaled(sum.normalized(), (spacing, 0.0), 0.75)
+    };
+    let mut result = integral(1.0);
+    if !result.is_finite() {
+        // The sum can overflow when its product with the spacing does not.
+        let factor = 1.0 / (1_u64 << 60) as f64;
+        result = integral(factor) / factor;
     }
-    let result = scaled(sum.normalized(), (spacing, 0.0), 0.75);
     if result.is_finite() {
         Ok(result)
     } else {
@@ -201,6 +216,24 @@ mod tests {
             simpson_sum_certified(&[large, 1.0, -large], 1.0),
             Ok(4.0 / 3.0)
         );
+    }
+
+    #[test]
+    fn a_length_or_a_sum_that_overflows_does_not_matter() {
+        // The weights are 1/6, 4/6, 2/6, 4/6 and 1/6 of `b / 2 - a / 2`.
+        let weights = simpson_weights_certified(4, f64::MIN, f64::MAX).unwrap();
+        let halves = simpson_weights_certified(4, 0.0, f64::MAX).unwrap();
+        for (w, half) in weights.into_iter().zip(halves) {
+            assert_eq!(w, 2.0 * half);
+        }
+        let largest = [f64::MAX; 3];
+        assert_eq!(simpson_sum_certified(&largest, 0.5), Ok(f64::MAX));
+        let samples = [f64::MAX, f64::MAX, -f64::MAX, -f64::MAX, f64::MAX];
+        // `(1 + 4 - 2 - 4 + 1) / 3` is zero.
+        assert_eq!(simpson_sum_certified(&samples, 3.0), Ok(0.0));
+        let tiny = f64::from_bits(1);
+        let expected = simpson_sum_certified(&[1.0; 5], tiny * f64::MAX);
+        assert_eq!(simpson_sum_certified(&[f64::MAX; 5], tiny), expected);
     }
 
     #[test]

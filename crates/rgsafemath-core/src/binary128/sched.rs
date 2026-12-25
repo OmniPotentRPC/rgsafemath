@@ -106,11 +106,30 @@ const REDUCTION_SHARE: usize = 4096;
 /// Four workers through 16384 elements were slower than that caller.
 const SLICE_SHARE: usize = 32768;
 
+/// Square root is heavy enough that four workers pay off at 16384 elements.
+/// 512 elements stay on the caller: four workers lose to one thread there.
+const SQRT_SHARE: usize = 4096;
+
+/// `share == 0` selects `fallback`. Any other value is the caller's floor.
+fn share_floor(share: u32, fallback: usize) -> usize {
+    if share == 0 { fallback } else { share as usize }
+}
+
 /// Thread request for an elementwise slice.
 /// A short slice returns one so the caller does not wake the pool.
-pub(super) fn element_threads(n: usize, requested: u32) -> u32 {
+pub(super) fn element_threads(n: usize, requested: u32, share: u32) -> u32 {
+    split_threads(n, requested, share, SLICE_SHARE)
+}
+
+/// Square-root request. The built-in floor is lower than the other slices.
+pub(super) fn sqrt_threads(n: usize, requested: u32, share: u32) -> u32 {
+    split_threads(n, requested, share, SQRT_SHARE)
+}
+
+fn split_threads(n: usize, requested: u32, share: u32, fallback: usize) -> u32 {
     let threads = thread_count(requested, n);
-    if threads <= 1 || n < threads.saturating_mul(SLICE_SHARE) {
+    let floor = share_floor(share, fallback);
+    if threads <= 1 || n < threads.saturating_mul(floor) {
         1
     } else {
         requested
@@ -122,6 +141,7 @@ pub(super) fn element_threads(n: usize, requested: u32) -> u32 {
 pub(super) fn run<T: Send>(
     n: usize,
     requested: u32,
+    share: u32,
     f: impl Fn(usize, usize) -> T + Sync,
 ) -> Vec<T> {
     let threads = thread_count(requested, n);
@@ -133,7 +153,8 @@ pub(super) fn run<T: Send>(
     // A short reduction costs less on the calling thread than a wake of the
     // pool. The ranges stay the ones the workers would have owned, so the
     // partial results combine in the same order.
-    if n < threads.saturating_mul(REDUCTION_SHARE) {
+    let floor = share_floor(share, REDUCTION_SHARE);
+    if n < threads.saturating_mul(floor) {
         return parts.into_iter().map(|(lo, hi)| f(lo, hi)).collect();
     }
     #[cfg(feature = "par")]

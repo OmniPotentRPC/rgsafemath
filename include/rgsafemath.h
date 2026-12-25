@@ -640,7 +640,8 @@ int32_t rgsafemath_grid_neighbors_stencil(const rgsafemath_grid_neighbors_t *nb,
  * block: 0 blocked, 1 unblocked.
  * tier: 0 auto, 1 scalar, 2 SSE2, 3 AVX2, 4 AVX-512, 5 NEON.
  * threads: 0 or 1 runs on the calling thread.
- * prefetch and streaming: nonzero turns those on. */
+ * prefetch and streaming: nonzero turns those on.
+ * share: elements per worker before a split. 0 keeps the built-in floor. */
 typedef struct rgsafemath_binary128 {
     uint64_t lo;
     uint64_t hi;
@@ -654,6 +655,7 @@ typedef struct rgsafemath_binary128_opts {
     uint32_t tier;
     uint32_t prefetch;
     uint32_t streaming;
+    uint32_t share;
 } rgsafemath_binary128_opts_t;
 
 int32_t rgsafemath_binary128_add(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b, rgsafemath_binary128_t *out);

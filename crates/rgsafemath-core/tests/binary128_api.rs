@@ -12,6 +12,7 @@ fn opts(acc: Acc, threads: u32) -> Binary128Opts {
         tier: 1,
         prefetch: 0,
         streaming: 0,
+        share: 0,
     }
 }
 

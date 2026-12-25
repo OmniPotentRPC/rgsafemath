@@ -13,7 +13,8 @@
 //! Basic operations round to nearest, ties to even. [`Arith::Approximate`]
 //! is a double-double path beside that default. Elementwise loops, reductions,
 //! and products take [`Binary128Opts`] so the tier, the accumulator, the
-//! blocking, the thread count, prefetch, and streaming stores stay selectable.
+//! blocking, the thread count, the short-slice floor, prefetch, and streaming
+//! stores stay selectable.
 
 mod approx;
 mod arith;
@@ -374,6 +375,8 @@ pub enum Tier {
 ///
 /// A zeroed value is the default: correctly rounded, plain accumulation,
 /// blocked products, one thread, automatic tier, prefetch off, streaming off.
+/// `share` is the element count per worker before a split.
+/// Zero keeps the built-in floor, which leaves a short slice on the caller.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binary128Opts {
@@ -384,6 +387,7 @@ pub struct Binary128Opts {
     pub tier: u32,
     pub prefetch: u32,
     pub streaming: u32,
+    pub share: u32,
 }
 
 impl Default for Binary128Opts {
@@ -396,6 +400,7 @@ impl Default for Binary128Opts {
             tier: Tier::Auto as u32,
             prefetch: 0,
             streaming: 0,
+            share: 0,
         }
     }
 }
@@ -410,6 +415,7 @@ impl Binary128Opts {
             tier: 0,
             prefetch: 0,
             streaming: 0,
+            share: 0,
         }
     }
 }

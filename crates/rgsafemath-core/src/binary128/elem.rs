@@ -105,7 +105,7 @@ pub fn add_slice(
     opts: Binary128Opts,
 ) -> Result<(), Binary128Error> {
     same_len(&[a.len(), b.len(), out.len()])?;
-    let threads = sched::element_threads(a.len(), opts.threads);
+    let threads = sched::element_threads(a.len(), opts.threads, opts.share);
     sched::for_rows(a.len(), 1, threads, out, |lo, hi, rows| {
         add_range(&a[lo..hi], &b[lo..hi], rows, opts, false);
     });
@@ -120,7 +120,7 @@ pub fn sub_slice(
     opts: Binary128Opts,
 ) -> Result<(), Binary128Error> {
     same_len(&[a.len(), b.len(), out.len()])?;
-    let threads = sched::element_threads(a.len(), opts.threads);
+    let threads = sched::element_threads(a.len(), opts.threads, opts.share);
     sched::for_rows(a.len(), 1, threads, out, |lo, hi, rows| {
         add_range(&a[lo..hi], &b[lo..hi], rows, opts, true);
     });
@@ -135,7 +135,7 @@ pub fn mul_slice(
     opts: Binary128Opts,
 ) -> Result<(), Binary128Error> {
     same_len(&[a.len(), b.len(), out.len()])?;
-    let threads = sched::element_threads(a.len(), opts.threads);
+    let threads = sched::element_threads(a.len(), opts.threads, opts.share);
     sched::for_rows(a.len(), 1, threads, out, |lo, hi, rows| {
         if opts.arith != 0 {
             let aa = &a[lo..hi];
@@ -159,7 +159,7 @@ pub fn div_slice(
     opts: Binary128Opts,
 ) -> Result<(), Binary128Error> {
     same_len(&[a.len(), b.len(), out.len()])?;
-    let threads = sched::element_threads(a.len(), opts.threads);
+    let threads = sched::element_threads(a.len(), opts.threads, opts.share);
     sched::for_rows(a.len(), 1, threads, out, |lo, hi, rows| {
         if opts.arith != 0 {
             let aa = &a[lo..hi];
@@ -182,7 +182,7 @@ pub fn sqrt_slice(
     opts: Binary128Opts,
 ) -> Result<(), Binary128Error> {
     same_len(&[a.len(), out.len()])?;
-    let threads = sched::element_threads(a.len(), opts.threads);
+    let threads = sched::sqrt_threads(a.len(), opts.threads, opts.share);
     sched::for_rows(a.len(), 1, threads, out, |lo, hi, rows| {
         if opts.arith != 0 {
             map1(&a[lo..hi], rows, opts, arith::sqrt_with);
@@ -202,7 +202,7 @@ pub fn fma_slice(
     opts: Binary128Opts,
 ) -> Result<(), Binary128Error> {
     same_len(&[a.len(), b.len(), c.len(), out.len()])?;
-    let threads = sched::element_threads(a.len(), opts.threads);
+    let threads = sched::element_threads(a.len(), opts.threads, opts.share);
     sched::for_rows(a.len(), 1, threads, out, |lo, hi, rows| {
         if opts.arith != 0 {
             let aa = &a[lo..hi];

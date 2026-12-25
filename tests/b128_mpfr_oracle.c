@@ -449,7 +449,7 @@ int main(void) {
     rgsafemath_binary128_t one = {0, 0x3fff000000000000ULL};
     rgsafemath_binary128_t xs[4] = {one, na, nb, one};
     rgsafemath_binary128_t ys[4] = {one, one, one, one};
-    rgsafemath_binary128_opts_t o = {0, 0, 0, 1, 1, 0, 0};
+    rgsafemath_binary128_opts_t o = {0, 0, 0, 1, 1, 0, 0, 0};
     for (uint32_t acc = 0; acc < 3; ++acc) {
         o.accumulate = acc;
         rgsafemath_binary128_t got = {0, 0};

@@ -261,6 +261,52 @@ unsafe fn all_normal(hi: __m512i) -> bool {
     sign == 0 && sub == 0 && special == 0
 }
 
+/// Nonnegative values whose exponent field is zero, including zeros.
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn all_subnormal(hi: __m512i) -> bool {
+    let sign = _mm512_movepi64_mask(hi);
+    let exp = _mm512_and_si512(_mm512_srli_epi64(hi, 48), splat_i(0x7fff));
+    let live = _mm512_cmpneq_epu64_mask(exp, _mm512_setzero_si512());
+    sign == 0 && live == 0
+}
+
+/// Normalize eight nonnegative subnormals the way `norm_lane` does.
+/// A zero lane is reported in the mask and must not use the returned exponent.
+#[inline]
+#[target_feature(enable = "avx512f,avx512cd")]
+unsafe fn prepare_sub(lo: __m512i, hi: __m512i) -> (__m512i, __m512i, __m512i, __mmask8) {
+    let frac_hi = _mm512_and_si512(hi, splat_i(0x0000_ffff_ffff_ffff));
+    let lz_hi = _mm512_lzcnt_epi64(frac_hi);
+    let lz_lo = _mm512_lzcnt_epi64(lo);
+    let hi_zero = _mm512_cmpeq_epi64_mask(frac_hi, _mm512_setzero_si512());
+    let lo_zero = _mm512_cmpeq_epi64_mask(lo, _mm512_setzero_si512());
+    let zeros = hi_zero & lo_zero;
+    let lz = _mm512_mask_add_epi64(lz_hi, hi_zero, lz_lo, splat_i(64));
+    let sh = _mm512_sub_epi64(lz, splat_i(15));
+    let wide = _mm512_cmp_epu64_mask(sh, splat_i(64), _MM_CMPINT_NLT);
+    let sh_hi = _mm512_sub_epi64(sh, splat_i(64));
+    let wide_hi = _mm512_sllv_epi64(lo, sh_hi);
+    let narrow_lo = _mm512_sllv_epi64(lo, sh);
+    let narrow_hi = _mm512_sllv_epi64(frac_hi, sh);
+    let down = _mm512_sub_epi64(splat_i(64), sh);
+    let mut carried = _mm512_srlv_epi64(lo, down);
+    let sh_nz = _mm512_cmpneq_epu64_mask(sh, _mm512_setzero_si512());
+    carried = _mm512_maskz_mov_epi64(sh_nz, carried);
+    let narrow_hi = _mm512_or_si512(narrow_hi, carried);
+    let mut sig_lo = _mm512_mask_blend_epi64(wide, narrow_lo, _mm512_setzero_si512());
+    let mut sig_hi = _mm512_mask_blend_epi64(wide, narrow_hi, wide_hi);
+    // `-16494` is the least subnormal place, before the normalizing shift.
+    let mut e = _mm512_sub_epi64(splat_i((-16494i64) as u64), sh);
+    let odd = _mm512_test_epi64_mask(e, splat_i(1));
+    let sig_lo2 = _mm512_slli_epi64(sig_lo, 1);
+    let sig_hi2 = _mm512_or_si512(_mm512_slli_epi64(sig_hi, 1), _mm512_srli_epi64(sig_lo, 63));
+    sig_lo = _mm512_mask_blend_epi64(odd, sig_lo, sig_lo2);
+    sig_hi = _mm512_mask_blend_epi64(odd, sig_hi, sig_hi2);
+    e = _mm512_mask_sub_epi64(e, odd, e, splat_i(1));
+    (sig_lo, sig_hi, e, zeros)
+}
+
 /// Positive normals. The implicit bit is already at position 112, so the only
 /// extra shift is the one that makes the exponent even.
 #[inline]
@@ -557,12 +603,77 @@ unsafe fn sqrt8_slow(src: *const Binary128, out: *mut Binary128, streaming: bool
     commit(out, src, olo, ohi, bad | zeros, streaming);
 }
 
+/// Square a run of subnormal chunks. `i` addresses the first chunk.
+/// The returned index is the first lane that is not part of that run.
+#[target_feature(enable = "avx512f,avx512dq,avx512cd,fma")]
+unsafe fn sqrt_sub_run(
+    a: &[Binary128],
+    out: &mut [Binary128],
+    mut i: usize,
+    prefetch: bool,
+    streaming: bool,
+) -> usize {
+    let n = a.len();
+    let (lo0, hi0) = super::load8(a.as_ptr().add(i));
+    let (slo, shi, mut e, mut zeros) = prepare_sub(lo0, hi0);
+    let mut y = vsqrt_td(split_sig(slo, shi));
+    loop {
+        if i + 16 > n {
+            let (olo, ohi, bad) = pack_root(y, e);
+            commit(
+                out.as_mut_ptr().add(i),
+                a.as_ptr().add(i),
+                olo,
+                ohi,
+                bad | zeros,
+                streaming,
+            );
+            i += 8;
+            break;
+        }
+        if prefetch && i + 64 < n {
+            _mm_prefetch(a.as_ptr().add(i + 64).cast::<i8>(), _MM_HINT_T0);
+        }
+        let (lo1, hi1) = super::load8(a.as_ptr().add(i + 8));
+        if !all_subnormal(hi1) {
+            let (olo, ohi, bad) = pack_root(y, e);
+            commit(
+                out.as_mut_ptr().add(i),
+                a.as_ptr().add(i),
+                olo,
+                ohi,
+                bad | zeros,
+                streaming,
+            );
+            i += 8;
+            break;
+        }
+        let (slo1, shi1, e1, z1) = prepare_sub(lo1, hi1);
+        let y1 = vsqrt_td(split_sig(slo1, shi1));
+        let (olo, ohi, bad) = pack_root(y, e);
+        commit(
+            out.as_mut_ptr().add(i),
+            a.as_ptr().add(i),
+            olo,
+            ohi,
+            bad | zeros,
+            streaming,
+        );
+        y = y1;
+        e = e1;
+        zeros = z1;
+        i += 8;
+    }
+    i
+}
+
 #[target_feature(enable = "avx512f,avx512dq,fma")]
 pub(super) unsafe fn sqrt_slice(
     a: &[Binary128],
     out: &mut [Binary128],
     prefetch: bool,
     streaming: bool,
+    cd: bool,
 ) {
     let n = a.len();
     let mut i = 0;
@@ -633,10 +744,13 @@ pub(super) unsafe fn sqrt_slice(
                 bad,
                 streaming,
             );
+            i += 8;
+        } else if cd && all_subnormal(hi) {
+            i = sqrt_sub_run(a, out, i, prefetch, streaming);
         } else {
             sqrt8_slow(a.as_ptr().add(i), out.as_mut_ptr().add(i), streaming);
+            i += 8;
         }
-        i += 8;
     }
     if i < n {
         super::sqrt_avx2(&a[i..], &mut out[i..], false, streaming);

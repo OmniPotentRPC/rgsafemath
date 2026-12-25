@@ -120,7 +120,7 @@ fn acc(opts: Binary128Opts) -> Acc {
 }
 
 fn plain_sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
-    let parts = sched::run(xs.len(), opts.threads, |lo, hi| {
+    let parts = sched::run(xs.len(), opts.threads, opts.share, |lo, hi| {
         let mut s = Binary128::ZERO;
         for &x in &xs[lo..hi] {
             s = add_one(s, x, opts);
@@ -139,7 +139,7 @@ fn plain_sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
 }
 
 fn plain_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
-    let parts = sched::run(x.len(), opts.threads, |lo, hi| {
+    let parts = sched::run(x.len(), opts.threads, opts.share, |lo, hi| {
         if opts.arith == 0 {
             plain_chain(&x[lo..hi], &y[lo..hi])
         } else {
@@ -324,7 +324,7 @@ fn two_prod(a: Binary128, b: Binary128, opts: Binary128Opts) -> (Binary128, Bina
 }
 
 fn comp_sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
-    let parts = sched::run(xs.len(), opts.threads, |lo, hi| {
+    let parts = sched::run(xs.len(), opts.threads, opts.share, |lo, hi| {
         let mut c = Comp::new();
         for &x in &xs[lo..hi] {
             c = c.add(x, opts);
@@ -344,7 +344,7 @@ fn comp_sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
 }
 
 fn comp_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
-    let parts = sched::run(x.len(), opts.threads, |lo, hi| {
+    let parts = sched::run(x.len(), opts.threads, opts.share, |lo, hi| {
         let mut c = Comp::new();
         for i in lo..hi {
             c = c.add_prod(x[i], y[i], opts);
@@ -644,7 +644,7 @@ fn place(mag: U256, digit: u128, bit: u32) -> U256 {
 }
 
 fn repro_sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
-    let parts = sched::run(xs.len(), opts.threads, |lo, hi| {
+    let parts = sched::run(xs.len(), opts.threads, opts.share, |lo, hi| {
         let mut acc = Exact::new();
         for &x in &xs[lo..hi] {
             acc.add_value(x);
@@ -664,7 +664,14 @@ fn repro_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128
     if sched::thread_count(opts.threads, x.len()) <= 1 {
         return dot_one(x, y, 1, x.len(), opts);
     }
-    let parts = sched::run(x.len(), opts.threads, |lo, hi| {
+    // A wide exponent span is dominated by its leading products.
+    // Unit data stays on the parallel tile, so this probe is a few lanes.
+    if wide_sample(x, y)
+        && let Some(value) = cluster_dot(x, y, x.len(), opts)
+    {
+        return value;
+    }
+    let parts = sched::run(x.len(), opts.threads, opts.share, |lo, hi| {
         partial_part(&x[lo..hi], &y[lo..hi])
     });
     let mut acc = None;
@@ -697,6 +704,21 @@ pub(super) fn dot_one(
         let x = &x[..len];
         if let Some(acc) = super::dot_x86::accum_unit(x, y) {
             return super::dot_x86::round_wide(acc, round_mode(opts));
+        }
+        if wide_sample(x, y)
+            && let Some(value) = cluster_dot(x, y, len, opts)
+        {
+            return value;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    if stride == 1 {
+        let x = &x[..len];
+        let y = &y[..len];
+        if wide_sample(x, y)
+            && let Some(value) = cluster_dot(x, y, len, opts)
+        {
+            return value;
         }
     }
     let mut win = Window::new();
@@ -1321,6 +1343,260 @@ impl Window {
     }
 }
 
+/// Products whose least bits lie in this many places share one small bin row.
+/// A narrower span stays on the 384-bit window.
+const CLUSTER_MARGIN: i32 = 400;
+const CLUSTER_DEFER: i32 = 100;
+const CLUSTER_BINS: usize = 24;
+
+enum ProdKind {
+    Special,
+    Zero(u32),
+    Finite { lsb: i32 },
+}
+
+fn factor_lsb(exp: u64) -> i32 {
+    if exp == 0 {
+        round::SUB_LSB
+    } else {
+        exp as i32 - round::EXP_BIAS - 112
+    }
+}
+
+fn prod_kind(a: Binary128, b: Binary128) -> ProdKind {
+    let ea = (a.hi >> 48) & 0x7fff;
+    let eb = (b.hi >> 48) & 0x7fff;
+    if ea == 0x7fff || eb == 0x7fff {
+        return ProdKind::Special;
+    }
+    if is_zero_mag(a, ea) || is_zero_mag(b, eb) {
+        return ProdKind::Zero(((a.hi ^ b.hi) >> 63) as u32);
+    }
+    ProdKind::Finite {
+        lsb: factor_lsb(ea) + factor_lsb(eb),
+    }
+}
+
+/// True when a few lanes already span more than the fast window.
+fn wide_sample(x: &[Binary128], y: &[Binary128]) -> bool {
+    let n = x.len().min(y.len());
+    if n < 2 {
+        return false;
+    }
+    let mut min_l = i32::MAX;
+    let mut max_l = i32::MIN;
+    let mut saw = false;
+    for i in [0, n / 3, (2 * n) / 3, n - 1] {
+        match prod_kind(x[i], y[i]) {
+            ProdKind::Special => return true,
+            ProdKind::Zero(_) => {}
+            ProdKind::Finite { lsb } => {
+                saw = true;
+                min_l = min_l.min(lsb);
+                max_l = max_l.max(lsb);
+            }
+        }
+    }
+    saw && max_l.saturating_sub(min_l) > CLUSTER_DEFER
+}
+
+fn ceil_log2(n: usize) -> i32 {
+    if n <= 1 {
+        0
+    } else {
+        (usize::BITS - (n - 1).leading_zeros()) as i32
+    }
+}
+
+/// Exact rounding of a wide dot from the products near the largest exponent.
+/// `None` leaves the full bin array to own the sum.
+fn cluster_dot(
+    x: &[Binary128],
+    y: &[Binary128],
+    len: usize,
+    opts: Binary128Opts,
+) -> Option<Binary128> {
+    if len == 0 {
+        return Some(Binary128::ZERO);
+    }
+    let mut max_lsb = i32::MIN;
+    let mut min_lsb = i32::MAX;
+    let mut saw = false;
+    for i in 0..len {
+        match prod_kind(x[i], y[i]) {
+            ProdKind::Special => return None,
+            ProdKind::Zero(_) => {}
+            ProdKind::Finite { lsb } => {
+                saw = true;
+                max_lsb = max_lsb.max(lsb);
+                min_lsb = min_lsb.min(lsb);
+            }
+        }
+    }
+    if !saw || max_lsb.saturating_sub(min_lsb) <= CLUSTER_DEFER {
+        return None;
+    }
+    let anchor = max_lsb - CLUSTER_MARGIN;
+    let mut bins = [0i64; CLUSTER_BINS];
+    let mut skipped = false;
+    let mut flags = 0u32;
+    for i in 0..len {
+        match prod_kind(x[i], y[i]) {
+            ProdKind::Special => return None,
+            ProdKind::Zero(sign) => {
+                flags |= if sign == 0 { POS_ZERO } else { NEG_ZERO };
+            }
+            ProdKind::Finite { lsb } => {
+                flags |= NONZERO;
+                if lsb < anchor {
+                    skipped = true;
+                    continue;
+                }
+                let ea = (x[i].hi >> 48) & 0x7fff;
+                let eb = (y[i].hi >> 48) & 0x7fff;
+                let fa = mag_factor(x[i], ea);
+                let fb = mag_factor(y[i], eb);
+                let prod = widening_mul(fa.sig, fb.sig);
+                if !cluster_add(&mut bins, anchor, fa.sign ^ fb.sign, lsb, prod) {
+                    return None;
+                }
+            }
+        }
+    }
+    cluster_round(&mut bins, anchor, skipped, flags, len, opts)
+}
+
+fn cluster_add(
+    bins: &mut [i64; CLUSTER_BINS],
+    anchor: i32,
+    sign: u32,
+    lsb: i32,
+    mag: U256,
+) -> bool {
+    if mag.is_zero() {
+        return true;
+    }
+    let bit_pos = lsb - anchor;
+    if bit_pos < 0 {
+        return false;
+    }
+    let limb0 = (bit_pos / 32) as usize;
+    let shift = (bit_pos % 32) as u32;
+    let mut carry = 0u64;
+    for chunk in 0..8 {
+        let digit = limb32(mag, chunk);
+        let combined = (digit << shift) + carry;
+        let low = (combined & 0xffff_ffff) as i64;
+        let idx = limb0 + chunk;
+        if idx >= CLUSTER_BINS {
+            if low != 0 {
+                return false;
+            }
+        } else if sign == 0 {
+            bins[idx] += low;
+        } else {
+            bins[idx] -= low;
+        }
+        carry = combined >> 32;
+    }
+    if carry != 0 {
+        let idx = limb0 + 8;
+        if idx >= CLUSTER_BINS {
+            return false;
+        }
+        if sign == 0 {
+            bins[idx] += carry as i64;
+        } else {
+            bins[idx] -= carry as i64;
+        }
+    }
+    true
+}
+
+fn cluster_norm(bins: &mut [i64; CLUSTER_BINS]) {
+    let mut carry = 0i64;
+    let (head, tail) = bins.split_at_mut(CLUSTER_BINS - 1);
+    for bin in head {
+        let value = *bin + carry;
+        *bin = value & 0xffff_ffff;
+        carry = value >> 32;
+    }
+    tail[0] += carry;
+}
+
+fn cluster_negate(bins: &mut [i64; CLUSTER_BINS]) {
+    let mut borrow = 0i64;
+    let (head, tail) = bins.split_at_mut(CLUSTER_BINS - 1);
+    for bin in head {
+        let mut value = -*bin - borrow;
+        if value < 0 {
+            value += 1i64 << 32;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        *bin = value;
+    }
+    tail[0] = -tail[0] - borrow;
+}
+
+fn cluster_round(
+    bins: &mut [i64; CLUSTER_BINS],
+    anchor: i32,
+    skipped: bool,
+    flags: u32,
+    len: usize,
+    opts: Binary128Opts,
+) -> Option<Binary128> {
+    cluster_norm(bins);
+    let mut sign = 0u32;
+    if bins[CLUSTER_BINS - 1] < 0 {
+        sign = 1;
+        cluster_negate(bins);
+        cluster_norm(bins);
+    }
+    if bins[CLUSTER_BINS - 1] < 0 || bins[CLUSTER_BINS - 1] >= (1i64 << 32) {
+        return None;
+    }
+    let mut highest = None;
+    for i in (0..CLUSTER_BINS).rev() {
+        if bins[i] != 0 {
+            highest = Some(i);
+            break;
+        }
+    }
+    let Some(h) = highest else {
+        if skipped {
+            return None;
+        }
+        return Some(signed_zero(flags));
+    };
+    let start = h.saturating_sub(7);
+    let mut mag = U256::zero();
+    for (offset, bin) in bins[start..=h].iter().enumerate() {
+        let digit = (*bin as u32) as u128;
+        mag = place(mag, digit, (offset * 32) as u32);
+    }
+    let exp0 = anchor + (start as i32) * 32;
+    let low_sticky = bins[..start].iter().any(|bin| *bin != 0);
+    if skipped {
+        let top = bins[h] as u32;
+        let bit = 31 - top.leading_zeros();
+        let msb_exp = exp0 + ((h - start) as i32) * 32 + bit as i32;
+        let guard = 339 + ceil_log2(len);
+        if msb_exp < anchor + guard {
+            return None;
+        }
+    }
+    Some(round_mag(
+        sign,
+        exp0,
+        mag,
+        low_sticky || skipped,
+        round_mode(opts),
+    ))
+}
+
 fn span_fits(lsb: i32) -> bool {
     let top = i64::from(lsb) + 383 - i64::from(MIN_EXP);
     top >= 0 && top < i64::from(LIMBS as u32) * 32
@@ -1501,6 +1777,27 @@ mod window_tests {
             Binary128::from_bits(1, 0x3fff_0000_0000_0000),
         ];
         check(&hi_x, &hi_y, near);
+        let mut wide_x = Vec::new();
+        let mut wide_y = Vec::new();
+        let mut state = 99u64;
+        for i in 0..256u64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let field = 1 + ((i.wrapping_mul(17).wrapping_add(state)) % 0x7ffd);
+            let hi = (field << 48) | (state & 0x0000_ffff_ffff_ffff);
+            wide_x.push(Binary128::from_bits(state, hi));
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let field = 1 + ((i.wrapping_mul(29).wrapping_add(state)) % 0x7ffd);
+            let sign = (state & 2) << 62;
+            let hi = sign | (field << 48) | (state & 0x0000_ffff_ffff_fffe);
+            wide_y.push(Binary128::from_bits(state.wrapping_mul(3), hi));
+        }
+        check(&wide_x, &wide_y, near);
+        check(&wide_x, &wide_y, zero);
+        for value in &mut wide_y {
+            value.hi &= !(1u64 << 63);
+        }
+        assert!(super::cluster_dot(&wide_x, &wide_y, wide_x.len(), near).is_some());
+        check(&wide_x, &wide_y, near);
         let mut special_x = unit(16, 21, false);
         let mut special_y = unit(16, 22, false);
         special_x[4] = Binary128::INFINITY;

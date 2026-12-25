@@ -29,6 +29,7 @@ module rgsafemath_ffi
   !> threads: 0 or 1 runs on the calling thread.
   !> tier: 0 auto, 1 scalar, 2 SSE2, 3 AVX2, 4 AVX-512, 5 NEON.
   !> prefetch and streaming: nonzero turns those on.
+  !> share: elements per worker before a split. 0 keeps the built-in floor.
   !> Pass c_loc(opts) for the opts argument of a binary128 call.
   type, bind(C), public :: rgsafemath_binary128_opts_t
     integer(c_int32_t) :: arith = 0
@@ -38,6 +39,7 @@ module rgsafemath_ffi
     integer(c_int32_t) :: tier = 0
     integer(c_int32_t) :: prefetch = 0
     integer(c_int32_t) :: streaming = 0
+    integer(c_int32_t) :: share = 0
   end type rgsafemath_binary128_opts_t
 
   public :: rgsafemath_binary128_add, rgsafemath_binary128_sub

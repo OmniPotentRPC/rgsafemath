@@ -24,6 +24,9 @@ Options
 
 ``Binary128Opts`` selects arithmetic, accumulation, and blocking.
 It also selects the thread count, the SIMD tier, prefetch, and streaming.
+``share`` is the element count per worker before a split.
+Zero keeps the built-in floor, so a short slice stays on the caller.
+Square root uses a lower floor than the other elementwise slices.
 Correctly rounded nearest-even arithmetic is the default.
 An invalid operation returns the positive canonical quiet NaN.
 A NaN operand keeps its sign and payload, and the first NaN wins.

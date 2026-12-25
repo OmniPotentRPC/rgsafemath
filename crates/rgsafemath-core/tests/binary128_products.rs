@@ -14,6 +14,7 @@ fn opts(block: Block, acc: Acc, threads: u32) -> Binary128Opts {
         tier: Tier::Scalar as u32,
         prefetch: 1,
         streaming: 1,
+        share: 0,
     }
 }
 

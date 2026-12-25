@@ -47,6 +47,12 @@ All notable changes to `rgsafemath` will be documented in this file.
 - A fused stencil center uses `fma_f64`, so that body builds without `std`.
 
 ### Changed
+- Binary128 square root normalizes a run of short subnormals in AVX-512
+  registers before the same correctly rounded residual.
+- A reproducible binary128 dot whose exponents span more than one window
+  rounds from the leading products and keeps the exact bits.
+  `share` selects how many elements a worker needs before a split.
+  Zero keeps the built-in floor, so a short slice stays on the caller.
 - `blue_norm2` uses a fast two-sum when the new square fits in the running sum.
   A larger square, and every non-finite value, stays on the two-sum kernel.
   The certified bits stay the same.

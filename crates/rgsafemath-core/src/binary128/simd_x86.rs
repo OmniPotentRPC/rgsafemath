@@ -1134,7 +1134,8 @@ pub(super) unsafe fn sqrt_avx512(
 ) {
     #[cfg(feature = "std")]
     if std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("avx512dq") {
-        sqrt_avx::sqrt_slice(a, out, prefetch, streaming);
+        let cd = std::is_x86_feature_detected!("avx512cd");
+        sqrt_avx::sqrt_slice(a, out, prefetch, streaming, cd);
         return;
     }
     map1_wide(
@@ -1337,7 +1338,7 @@ unsafe fn map2_wide(
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
-    use super::super::{Binary128, Binary128Opts, Tier, add_slice, sub_slice};
+    use super::super::{Binary128, Binary128Opts, Tier, add_slice, sqrt_slice, sub_slice};
 
     #[test]
     fn lanes_match_scalar_add() {
@@ -1504,6 +1505,34 @@ mod tests {
                     values[i]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn avx512_sqrt_matches_scalar_on_subnormals() {
+        if !std::is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let mut values = Vec::new();
+        for i in 0..4096u64 {
+            let lo = i.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(3);
+            values.push(Binary128::from_bits(lo | 1, (i & 0xff) << 16));
+        }
+        values.push(Binary128::from_bits(3, 0));
+        values.push(Binary128::from_bits(1, 0));
+        values.push(Binary128::from_bits(1, 1 << 16));
+        values.push(Binary128::from_bits(u64::MAX, 0x0000_ffff_ffff_ffff));
+        values.push(Binary128::ZERO);
+        let mut opts = Binary128Opts::correct();
+        opts.tier = Tier::Scalar as u32;
+        let mut expect = vec![Binary128::ZERO; values.len()];
+        sqrt_slice(&values, &mut expect, opts).unwrap();
+        opts.tier = Tier::Avx512 as u32;
+        opts.threads = 4;
+        let mut got = vec![Binary128::NAN; values.len()];
+        sqrt_slice(&values, &mut got, opts).unwrap();
+        for (i, (got, expect)) in got.iter().zip(&expect).enumerate() {
+            assert_eq!(got, expect, "subnormal lane {i} in {:?}", values[i]);
         }
     }
 

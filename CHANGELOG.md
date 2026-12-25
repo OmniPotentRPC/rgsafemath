@@ -4,21 +4,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
-## [0.13.0] - 2026-12-24
-
-### Fixed
-- The exported Rust tutorial names `rgsafemath-core` 0.13.
-  A version bump updates that exported copy without emacs.
-- The Meson and CMake builds find the library under `CARGO_BUILD_TARGET`.
-  They use that directory when the variable is set.
-  CMake keeps the target in the cache variable `RGSAFEMATH_CARGO_TARGET`.
-  CMake requires 3.22.
-  On a Windows host, CMake treats a backslash in a target path as a separator.
-  CMake copies that library to `rgsafemath-stage/`.
-  A backslash in the target path stays in the Cargo output directory on Linux.
-
 ### Added
-- Every error type implements `core::error::Error`, with and without the feature `std`, so `?` works in a function that returns a boxed error. `SimpsonError` and `CenteredCrtError` say in words what was refused.
 - **Frame kernels (`frameops.rs`):**
   - `frame_sum`, `frame_centroid`, `frame_covariance`, `frame_sqdist` and `frame_kinetic` accumulate with Sum2 and Dot2 on eight-wide AVX-512F lanes.
   - `frame_pair_distances`, `frame_min_image` and the Horn quaternion Kabsch kernels serve frame geometry.
@@ -41,6 +27,21 @@ All notable changes to `rgsafemath` will be documented in this file.
   - `shortframe::short_sum` and `shortframe::short_sqdist` give the four-lane fixed-order sum and squared distance in SSE2 registers, with no feature test.
   - `horn_eigen` takes one more inverse-iteration step on its eigenvector, so `frame_kabsch_rotation` stays accurate when the top two Horn eigenvalues are close.
 
+## [0.13.0] - 2026-12-24
+
+### Fixed
+- The exported Rust tutorial names `rgsafemath-core` 0.13.
+  A version bump updates that exported copy without emacs.
+- The Meson and CMake builds find the library under `CARGO_BUILD_TARGET`.
+  They use that directory when the variable is set.
+  CMake keeps the target in the cache variable `RGSAFEMATH_CARGO_TARGET`.
+  CMake requires 3.22.
+  On a Windows host, CMake treats a backslash in a target path as a separator.
+  CMake copies that library to `rgsafemath-stage/`.
+  A backslash in the target path stays in the Cargo output directory on Linux.
+
+### Added
+- Every error type implements `core::error::Error`, with and without the feature `std`, so `?` works in a function that returns a boxed error. `SimpsonError` and `CenteredCrtError` say in words what was refused.
 ## [0.12.0] - 2026-12-24
 
 Every function of v0.11.0 returns the same bits as before.

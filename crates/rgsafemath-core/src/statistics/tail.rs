@@ -185,7 +185,7 @@ impl<X: Exponent> Job for Integral<X> {
 
 /// The sum of all lanes of `sum + rest`.
 #[inline(always)]
-fn sum_of_lanes<E: Eight>(sum: E, rest: E) -> Dd {
+pub(super) fn sum_of_lanes<E: Eight>(sum: E, rest: E) -> Dd {
     let [a, b] = sum.halves();
     let [a_rest, b_rest] = rest.halves();
     let (t, t_err) = two_sum(a, b);

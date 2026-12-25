@@ -220,8 +220,10 @@ fn copy_eight(from: &[f64; 8], to: &mut [f64]) {
     }
 }
 
-/// Copies the columns of `from`, which has `n` of them, one after the other.
+/// Copies the columns of `from`, which has `n` of them, one after the other. There is room for as
+/// many numbers in `to`.
 fn transpose(from: &[f64], n: usize, to: &mut [f64]) {
+    assert_eq!(from.len(), to.len());
     let columns = to.chunks_exact_mut(from.len() / n);
     for (j, column) in columns.enumerate() {
         for (to, row) in column.iter_mut().zip(from.chunks_exact(n)) {
@@ -609,10 +611,6 @@ impl Block<'_> {
     #[inline(always)]
     fn second_pass<E: Eight>(&mut self) -> bool {
         let product = self.product;
-        if product.n <= 2 {
-            // The first pass has tried this for every single output.
-            return true;
-        }
         let Product { a, b, k, n, .. } = *product;
         let [count, words] = self.sizes();
         let [live, digits] = rows_len(count, k);
@@ -998,7 +996,8 @@ impl Job for Block<'_> {
     type Out = bool;
     #[inline(always)]
     fn run<E: Eight>(mut self) -> bool {
-        self.first_pass::<E>() && self.second_pass::<E>()
+        // For a single output, the first pass has tried all that the second one does.
+        self.first_pass::<E>() && (self.product.n <= 2 || self.second_pass::<E>())
     }
 }
 
@@ -1343,10 +1342,10 @@ fn certify(
     }
 
     let (row_groups, groups) = (m.div_ceil(8), n.div_ceil(8));
-    let pairs = if n == 2 { k.div_ceil(4) } else { 0 };
+    let pairs = if n == 2 { b.len() } else { 0 };
     // A small product does without the heap.
     let (mut few, mut many) = ([[0.0; 8]; 64], Vec::new());
-    let len = row_groups + groups + pairs + work_len(m.min(ROWS), k, groups);
+    let len = row_groups + groups + pairs.div_ceil(8) + work_len(m.min(ROWS), k, groups);
     let buffer = if len <= few.len() {
         &mut few[..]
     } else {
@@ -1355,10 +1354,10 @@ fn certify(
     };
     let (row_powers, rest) = buffer.split_at_mut(row_groups);
     let (powers, rest) = rest.split_at_mut(groups);
-    let (columns, work) = rest.split_at_mut(pairs);
+    let (columns, work) = rest.split_at_mut(pairs.div_ceil(8));
 
     let row_powers = &mut row_powers.as_flattened_mut()[..m];
-    let columns = columns.as_flattened_mut();
+    let columns = &mut columns.as_flattened_mut()[..pairs];
     let product = Product::new((a, b, c), sign, [k, n], row_powers, powers, columns);
     let Some(product) = product else {
         return Ok(false);
@@ -1398,7 +1397,9 @@ mod tests {
             };
             assert_eq!(block.first_pass::<E>(), open(block.out) > 0);
             let first = block.out.to_vec();
-            assert_eq!(block.second_pass::<E>(), open(block.out) > 0);
+            if product.n > 2 {
+                assert_eq!(block.second_pass::<E>(), open(block.out) > 0);
+            }
             [first, out]
         }
     }

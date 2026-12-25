@@ -32,10 +32,6 @@ pub mod frameops;
 pub mod goal_cert;
 pub mod half;
 pub mod hwtopo;
-pub mod s1frame;
-pub mod s2frame;
-pub mod s4geom;
-pub mod shortframe;
 // The builds without SIMD use only part of it.
 #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
 mod lanes;
@@ -49,6 +45,30 @@ pub mod spd;
 pub mod special;
 pub mod statistics;
 pub mod tuned_profiles;
+
+/// The former name of [`frameops::frame_kinetic`].
+#[doc(hidden)]
+pub mod s1frame {
+    pub use crate::frameops::frame_kinetic as kinetic2;
+}
+
+/// The former name of [`frameops::frame_exact_centroid`].
+#[doc(hidden)]
+pub mod s2frame {
+    pub use crate::frameops::frame_exact_centroid as repro_weighted_rows;
+}
+
+/// The former name of [`frameops::frame_rmsd`].
+#[doc(hidden)]
+pub mod s4geom {
+    pub use crate::frameops::frame_rmsd as rmsd3;
+}
+
+/// The sum under the root of [`frameops::frame_rmsd`] for a short frame.
+#[doc(hidden)]
+pub mod shortframe {
+    pub use crate::frameops::short_sqdist;
+}
 
 pub use centered_crt::{
     CENTERED_MODULI, CenterMode, CenteredCrtError, CenteredCrtGemm, CenteredCrtModeCost,

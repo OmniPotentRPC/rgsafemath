@@ -1,675 +1,463 @@
-//! Compensated frame kernels for operation libraries.
-//!
-//! Reductions use Ogita--Rump--Oishi error-free transformations.
-//! On AVX-512F the loops are vectorized. Alignment uses Horn's quaternion.
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
-use crate::eft::{Sum2, two_prod_fma, two_sum};
-use crate::repro::ReproAcc;
+//! Reductions, rotation and alignment of frames. A frame is a slice of coordinate rows.
+//!
+//! # The same bits everywhere
+//!
+//! Every function does the same IEEE-754 operations in the same order on every CPU and in
+//! every build, so its result has the same bits. The order depends on the number of rows
+//! alone. Eight rows fill three vectors of eight lanes, each of the three adds to its own
+//! running sum, and the lanes meet at the end. Short frames go row by row, because folding
+//! the lanes would take longer than they save. If the number of rows is no multiple of
+//! eight, the last eight rows form one more block, in which the rows that an earlier block
+//! has counted weigh nothing.
+//!
+//! # Accuracy
+//!
+//! Sums, means, centroids, covariances and kinetic energies keep what their additions and
+//! products round away. The result is about as good as one computed in twice the precision
+//! and rounded at the end (Ogita, Rump and Oishi, SIAM J. Sci. Comput. 26, 2005). A term
+//! that is not finite makes such a result NaN, unless the function says otherwise.
+//!
+//! The functions with `exact` in their name return the exact value, correctly rounded, which
+//! does not depend on the order of the rows either. They run the same sums together with a
+//! bound of the error that is left. If the bound cannot settle the last bit, [`ReproAcc`]
+//! adds the terms without any error. No product may overflow, and bits below `2^-1074` do
+//! not count.
+
+use core::cell::LazyCell;
+
+use crate::eft::two_prod_fma;
+use crate::lanes::Lanes;
+use crate::lanes::packed::{Eight, Four, Job, dispatch};
+use crate::lanes::sum::{Acc, underflow};
+use crate::repro::{ReproAcc, repro_sum};
+use crate::siam::{frexp_exp, ldexp_f64, sqrt_f64};
+
+mod align;
+
+pub use align::{FrameAlign, frame_kabsch_rotation, frame_singular_values};
 
 /// One packed coordinate row.
 pub type Row = [f64; 3];
 
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-static AVX512_CACHE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// From this many rows on, the centroid and the covariances take eight rows at a time.
+const BLOCKS_FROM: usize = 16;
 
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
+/// An upper bound of the number of terms in a lane, for `n` rows or numbers.
 #[inline(always)]
-fn avx512_cached() -> bool {
-    AVX512_CACHE.load(core::sync::atomic::Ordering::Relaxed) >= 2
+fn per_lane(n: usize) -> usize {
+    BLOCKS_FROM + n / 8
 }
 
+/// The last eight items, if blocks of eight leave any item out, and how many those are.
 #[inline(always)]
-fn have_avx512() -> bool {
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    {
-        use core::sync::atomic::Ordering;
-        let c = AVX512_CACHE.load(Ordering::Relaxed);
-        if c != 0 {
-            return c >= 2;
+fn left_out<T>(items: &[T]) -> Option<(&[T; 8], usize)> {
+    match (items.len() % 8, items.last_chunk()) {
+        (1.., Some(last)) => Some((last, items.len() % 8)),
+        _ => None,
+    }
+}
+
+/// The length of a slice as a number. It always fits an `i64`, and from there the conversion
+/// is one instruction.
+#[inline(always)]
+fn count(n: usize) -> f64 {
+    n as i64 as f64
+}
+
+/// `(x0 + x4 + x1 + x5) + (x2 + x6 + x3 + x7)`, from the inside out.
+#[inline(always)]
+fn add_lanes<E: Eight>(x: E) -> f64 {
+    let [low, high] = x.halves();
+    let [a, b, c, d] = (low + high).array();
+    (a + b) + (c + d)
+}
+
+/// Sum of eight numbers or more. The blocks of eight go to two running sums in turn.
+#[derive(Clone, Copy)]
+struct Sum<'a, const CERT: bool>(&'a [f64]);
+
+impl<const CERT: bool> Job for Sum<'_, CERT> {
+    type Out = Acc<f64, CERT>;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Self::Out {
+        let (blocks, _) = self.0.as_chunks();
+        let tail = left_out(self.0);
+        let mut even = Acc::new(E::load(&blocks[0]));
+        let mut odd = Acc::new(match (blocks.get(1), tail) {
+            (Some(block), _) => E::load(block),
+            (None, Some((last, k))) => E::load(last).and(E::last(k)),
+            (None, None) => return even.fold8(),
+        });
+        if blocks.len() > 1 {
+            let (pairs, single) = blocks[2..].as_chunks::<2>();
+            for [a, b] in pairs {
+                even = even.add(E::load(a));
+                odd = odd.add(E::load(b));
+            }
+            if let [a] = single {
+                even = even.add(E::load(a));
+            }
+            if let Some((last, k)) = tail {
+                let last = E::load(last).and(E::last(k));
+                if single.is_empty() {
+                    even = even.add(last);
+                } else {
+                    odd = odd.add(last);
+                }
+            }
         }
-        let f = std::is_x86_feature_detected!("avx512f");
-        let dqvl = f
-            && std::is_x86_feature_detected!("avx512dq")
-            && std::is_x86_feature_detected!("avx512vl");
-        let code = if dqvl {
-            3
-        } else if f {
-            2
-        } else {
-            1
-        };
-        AVX512_CACHE.store(code, Ordering::Relaxed);
-        f
-    }
-    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-    {
-        false
-    }
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[cold]
-#[inline(never)]
-fn detect_avx512dq(cache: &core::sync::atomic::AtomicU8) -> bool {
-    let yes = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512dq");
-    cache.store(
-        if yes { 2 } else { 1 },
-        core::sync::atomic::Ordering::Relaxed,
-    );
-    yes
-}
-
-#[inline(always)]
-fn have_avx512dq() -> bool {
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    {
-        use core::sync::atomic::{AtomicU8, Ordering};
-        static CACHE: AtomicU8 = AtomicU8::new(0);
-        let c = CACHE.load(Ordering::Relaxed);
-        if c != 0 {
-            return c == 2;
-        }
-        detect_avx512dq(&CACHE)
-    }
-    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-    {
-        false
+        even.merge(odd).fold8()
     }
 }
 
 #[inline(always)]
-fn have_avx2_fma() -> bool {
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    {
-        use core::sync::atomic::{AtomicU8, Ordering};
-        static CACHE: AtomicU8 = AtomicU8::new(0);
-        let c = CACHE.load(Ordering::Relaxed);
-        if c != 0 {
-            return c == 2;
-        }
-        let yes = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
-        CACHE.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
-        yes
+fn sum<const CERT: bool>(x: &[f64]) -> Acc<f64, CERT> {
+    if x.len() >= 8 {
+        return dispatch(Sum(x));
     }
-    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-    {
-        false
+    let Some((&first, others)) = x.split_first() else {
+        return Acc::new(0.0);
+    };
+    let mut sum = Acc::new(first);
+    for &x in others {
+        sum = sum.add(x);
     }
+    sum
 }
 
-/// Below this many rows the centroid and covariance run row by row in
-/// 256-bit lanes, where the AVX-512 kernels would mostly fold.
-const ROWS_SHORT_BELOW: usize = 16;
-
-/// Sum of a slice with Sum2.
-#[inline]
+/// Compensated sum.
+#[must_use]
 pub fn frame_sum(x: &[f64]) -> f64 {
-    let n = x.len();
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 8 && avx512_cached() {
-        return unsafe { avx::mean_impl::<false>(x) };
-    }
-    sum_cold(x)
+    sum::<false>(x).value()
 }
 
-#[cold]
-#[inline(never)]
-fn sum_cold(x: &[f64]) -> f64 {
-    let n = x.len();
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 8 && have_avx512() {
-        return unsafe { avx::mean_impl::<false>(x) };
-    }
-    short_sum(x)
-}
-
-#[inline]
-fn short_sum(x: &[f64]) -> f64 {
-    let n = x.len();
-    if n <= 3 {
-        return match n {
-            0 => 0.0,
-            1 => x[0],
-            2 => x[0] + x[1],
-            _ => {
-                let (s, e) = two_sum(x[0], x[1]);
-                let (s2, e2) = two_sum(s, x[2]);
-                s2 + (e + e2)
-            }
-        };
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        use core::arch::x86_64::*;
-        unsafe {
-            let p = x.as_ptr();
-            let mut s0 = _mm_loadu_pd(p);
-            let mut s1 = _mm_loadu_pd(p.add(2));
-            if n == 4 {
-                let t = _mm_add_pd(s0, s1);
-                let b = _mm_sub_pd(t, s0);
-                let c = _mm_add_pd(_mm_sub_pd(s0, _mm_sub_pd(t, b)), _mm_sub_pd(s1, b));
-                let hi = _mm_unpackhi_pd(t, t);
-                let hc = _mm_unpackhi_pd(c, c);
-                let u = _mm_add_sd(t, hi);
-                let bb = _mm_sub_sd(u, t);
-                let ee = _mm_add_sd(_mm_sub_sd(t, _mm_sub_sd(u, bb)), _mm_sub_sd(hi, bb));
-                let cc = _mm_add_sd(_mm_add_sd(c, hc), ee);
-                return _mm_cvtsd_f64(_mm_add_sd(u, cc));
-            }
-            let mut c0 = _mm_setzero_pd();
-            let mut c1 = _mm_setzero_pd();
-            let mut i = 4usize;
-            while i + 4 <= n {
-                let a0 = _mm_loadu_pd(p.add(i));
-                let a1 = _mm_loadu_pd(p.add(i + 2));
-                let t0 = _mm_add_pd(s0, a0);
-                let b0 = _mm_sub_pd(t0, s0);
-                let e0 = _mm_add_pd(_mm_sub_pd(s0, _mm_sub_pd(t0, b0)), _mm_sub_pd(a0, b0));
-                c0 = _mm_add_pd(c0, e0);
-                s0 = t0;
-                let t1 = _mm_add_pd(s1, a1);
-                let b1 = _mm_sub_pd(t1, s1);
-                let e1 = _mm_add_pd(_mm_sub_pd(s1, _mm_sub_pd(t1, b1)), _mm_sub_pd(a1, b1));
-                c1 = _mm_add_pd(c1, e1);
-                s1 = t1;
-                i += 4;
-            }
-            if i + 2 <= n {
-                let a0 = _mm_loadu_pd(p.add(i));
-                let t0 = _mm_add_pd(s0, a0);
-                let b0 = _mm_sub_pd(t0, s0);
-                let e0 = _mm_add_pd(_mm_sub_pd(s0, _mm_sub_pd(t0, b0)), _mm_sub_pd(a0, b0));
-                c0 = _mm_add_pd(c0, e0);
-                s0 = t0;
-                i += 2;
-            }
-            let t = _mm_add_pd(s0, s1);
-            let b = _mm_sub_pd(t, s0);
-            let e = _mm_add_pd(_mm_sub_pd(s0, _mm_sub_pd(t, b)), _mm_sub_pd(s1, b));
-            let c = _mm_add_pd(_mm_add_pd(c0, c1), e);
-            let hi = _mm_unpackhi_pd(t, t);
-            let hc = _mm_unpackhi_pd(c, c);
-            let u = _mm_add_sd(t, hi);
-            let bb = _mm_sub_sd(u, t);
-            let ee = _mm_add_sd(_mm_sub_sd(t, _mm_sub_sd(u, bb)), _mm_sub_sd(hi, bb));
-            let cc = _mm_add_sd(_mm_add_sd(c, hc), ee);
-            let mut acc = Sum2::from_parts(_mm_cvtsd_f64(u), _mm_cvtsd_f64(cc));
-            while i < n {
-                acc.add(*p.add(i));
-                i += 1;
-            }
-            acc.value()
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        crate::eft::sum2(x)
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn mean_cold(x: &[f64]) -> f64 {
-    let n = x.len();
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 8 && have_avx512() {
-        return unsafe { avx::mean_impl::<true>(x) };
-    }
-    short_sum(x) / (n as i64) as f64
-}
-
-/// Mean of a slice with Sum2. A value that is not finite gives the mean of
-/// the plain sum, whose infinity the compensation would turn into NaN.
-#[inline]
+/// Mean by a compensated sum. If the sum is not finite, the result is the infinity or NaN of
+/// plain arithmetic. The mean of no numbers is NaN.
+#[must_use]
 pub fn frame_mean(x: &[f64]) -> f64 {
-    let m = mean_sum2(x);
-    if m.is_nan() {
-        return x.iter().sum::<f64>() / (x.len() as i64) as f64;
-    }
-    m
+    sum::<false>(x).value_or_plain() / count(x.len())
 }
 
-#[inline(always)]
-fn mean_sum2(x: &[f64]) -> f64 {
-    let n = x.len();
-    if n < 8 {
-        return short_sum(x) / (n as i64) as f64;
+/// The exact sum, correctly rounded. It has the bits of [`repro_sum`].
+#[must_use]
+pub fn frame_exact_sum(x: &[f64]) -> f64 {
+    let sum = sum::<true>(x);
+    match sum.rounded(per_lane(x.len()), 0.0) {
+        Some(sum) => sum,
+        None => settle_sum(sum, x),
     }
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 8 && avx512_cached() {
-        return unsafe { avx::mean_impl::<true>(x) };
-    }
-    mean_cold(x)
 }
 
+/// The correctly rounded sum of `x` that a certificate leaves open. For a few numbers of
+/// similar size this is common, because their sum often lies half way between two numbers.
 #[cold]
 #[inline(never)]
-fn centroid_cold(r: &[Row], w: &[f64]) -> Row {
-    let n = r.len().min(w.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if r.len() == w.len() && n >= 1 && have_avx512() {
-        return unsafe { avx::centroid(r, w) };
-    }
-    let mut acc = [Sum2::new(); 3];
-    for i in 0..n {
-        for d in 0..3 {
-            acc[d].add_prod(w[i], r[i][d]);
-        }
-    }
-    [acc[0].value(), acc[1].value(), acc[2].value()]
-}
-
-/// Weighted centroid of packed rows, `sum_i w_i r_i`.
-#[inline]
-pub fn frame_centroid(r: &[Row], w: &[f64]) -> Row {
-    let n = r.len().min(w.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if r.len() == w.len() && (1..ROWS_SHORT_BELOW).contains(&n) && have_avx2_fma() {
-        return unsafe { avx2::centroid_short(r, w) };
-    }
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if r.len() == w.len() && n >= 1 && avx512_cached() {
-        return unsafe { avx::centroid(r, w) };
-    }
-    centroid_cold(r, w)
-}
-
-#[cold]
-#[inline(never)]
-fn covariance_cold(a: &[Row], b: &[Row], w: &[f64]) -> [[f64; 3]; 3] {
-    let n = a.len().min(b.len()).min(w.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if a.len() == n && b.len() == n && w.len() == n && n >= 1 && have_avx512() {
-        return unsafe { avx::covariance(a, b, w) };
-    }
-    let mut acc = [[Sum2::new(); 3]; 3];
-    for i in 0..n {
-        for j in 0..3 {
-            let (wa, wa_e) = two_prod_fma(w[i], a[i][j]);
-            for k in 0..3 {
-                acc[j][k].add_prod(wa, b[i][k]);
-                acc[j][k].add(wa_e * b[i][k]);
-            }
-        }
-    }
-    let mut out = [[0.0; 3]; 3];
-    for j in 0..3 {
-        for k in 0..3 {
-            out[j][k] = acc[j][k].value();
-        }
-    }
-    out
-}
-
-/// Weighted covariance `H[j][k] = sum_i w_i a_i[j] b_i[k]`.
-#[inline]
-pub fn frame_covariance(a: &[Row], b: &[Row], w: &[f64]) -> [[f64; 3]; 3] {
-    let n = a.len().min(b.len()).min(w.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if a.len() == n && b.len() == n && w.len() == n && n < ROWS_SHORT_BELOW && have_avx2_fma() {
-        return unsafe { avx2::covariance_short(a, b, w) };
-    }
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if a.len() == n && b.len() == n && w.len() == n && n >= 1 && avx512_cached() {
-        return unsafe { avx::covariance(a, b, w) };
-    }
-    covariance_cold(a, b, w)
-}
-
-#[cold]
-#[inline(never)]
-fn sqdist_cold(a: &[Row], b: &[Row]) -> f64 {
-    let n = a.len().min(b.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if a.len() == b.len() && n >= 1 && have_avx512() {
-        return unsafe { avx::sqdist(a, b) };
-    }
-    let mut acc = Sum2::new();
-    for i in 0..n {
-        for d in 0..3 {
-            let (dh, de) = two_sum(a[i][d], -b[i][d]);
-            acc.add_prod(dh, dh);
-            acc.add(2.0 * dh * de);
-        }
-    }
-    acc.value()
-}
-
-/// Sum of squared differences `sum_i |a_i - b_i|^2`, compensated.
-#[inline]
-pub fn frame_sqdist(a: &[Row], b: &[Row]) -> f64 {
-    let n = a.len().min(b.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if a.len() == b.len() && n >= 1 && avx512_cached() {
-        return unsafe { avx::sqdist(a, b) };
-    }
-    sqdist_cold(a, b)
-}
-
-#[cold]
-#[inline(never)]
-fn kinetic_cold(m: &[f64], v: &[Row]) -> f64 {
-    let n = m.len().min(v.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if m.len() == v.len() && n >= 1 && have_avx512() {
-        return unsafe { avx::kinetic(m, v) };
-    }
-    if m.len() == v.len() && (n == 4 || n == 8) && m.iter().all(|mi| !mi.is_sign_negative()) {
-        let t = |i: usize| {
-            let q = (v[i][0] * v[i][0] + v[i][1] * v[i][1]) + v[i][2] * v[i][2];
-            0.5 * m[i] * q
-        };
-        let mut lane = [t(0), t(1), t(2), t(3)];
-        if n == 8 {
-            lane[0] += t(4);
-            lane[1] += t(5);
-            lane[2] += t(6);
-            lane[3] += t(7);
-        }
-        let out = (lane[0] + lane[1]) + (lane[2] + lane[3]);
-        if out.is_finite() {
-            return out;
-        }
-    }
-    let mut acc = Sum2::new();
-    for i in 0..n {
-        let hm = 0.5 * m[i];
-        for &u in &v[i] {
-            let (p, pe) = two_prod_fma(u, u);
-            acc.add_prod(hm, p);
-            acc.add(hm * pe);
-        }
-    }
-    acc.value()
-}
-
-/// Kinetic energy `sum_i 0.5 m_i |v_i|^2`.
-///
-/// Both the velocity squares `v_i[d]^2` and the products with `0.5 * m_i` are
-/// split with error-free FMA residuals and accumulated with Sum2.
-#[inline]
-pub fn frame_kinetic(m: &[f64], v: &[Row]) -> f64 {
-    let n = m.len().min(v.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if m.len() == v.len() && n >= 1 && avx512_cached() {
-        return unsafe { avx::kinetic(m, v) };
-    }
-    kinetic_cold(m, v)
-}
-
-pub fn horn_matrix(h: &[[f64; 3]; 3]) -> [[f64; 4]; 4] {
-    let sxx = h[0][0];
-    let sxy = h[0][1];
-    let sxz = h[0][2];
-    let syx = h[1][0];
-    let syy = h[1][1];
-    let syz = h[1][2];
-    let szx = h[2][0];
-    let szy = h[2][1];
-    let szz = h[2][2];
-    [
-        [sxx + syy + szz, syz - szy, szx - sxz, sxy - syx],
-        [syz - szy, sxx - syy - szz, sxy + syx, szx + sxz],
-        [szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy],
-        [sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz],
-    ]
-}
-
-/// Largest eigenpair of Horn's matrix.
-///
-/// Uses the closed-form characteristic polynomial of Horn's traceless
-/// key matrix (Theobald, Acta Cryst. A 2005) and Newton iteration for its
-/// largest root, then recovers the eigenvector from the symmetric 4x4
-/// adjugate of `K - λI`.
-pub fn horn_eigen(h: &[[f64; 3]; 3]) -> (f64, [f64; 4]) {
-    let k = horn_matrix(h);
-    let h_frob2 = h[0][0] * h[0][0]
-        + h[0][1] * h[0][1]
-        + h[0][2] * h[0][2]
-        + h[1][0] * h[1][0]
-        + h[1][1] * h[1][1]
-        + h[1][2] * h[1][2]
-        + h[2][0] * h[2][0]
-        + h[2][1] * h[2][1]
-        + h[2][2] * h[2][2];
-    let det_h = h[0][0] * (h[1][1] * h[2][2] - h[1][2] * h[2][1])
-        - h[0][1] * (h[1][0] * h[2][2] - h[1][2] * h[2][0])
-        + h[0][2] * (h[1][0] * h[2][1] - h[1][1] * h[2][0]);
-    let ks0 = k[0][0] * k[1][1] - k[0][1] * k[1][0];
-    let ks1 = k[0][0] * k[1][2] - k[0][2] * k[1][0];
-    let ks2 = k[0][0] * k[1][3] - k[0][3] * k[1][0];
-    let ks3 = k[0][1] * k[1][2] - k[0][2] * k[1][1];
-    let ks4 = k[0][1] * k[1][3] - k[0][3] * k[1][1];
-    let ks5 = k[0][2] * k[1][3] - k[0][3] * k[1][2];
-    let kc5 = k[2][2] * k[3][3] - k[2][3] * k[3][2];
-    let kc4 = k[2][1] * k[3][3] - k[2][3] * k[3][1];
-    let kc3 = k[2][1] * k[3][2] - k[2][2] * k[3][1];
-    let kc2 = k[2][0] * k[3][3] - k[2][3] * k[3][0];
-    let kc1 = k[2][0] * k[3][2] - k[2][2] * k[3][0];
-    let kc0 = k[2][0] * k[3][1] - k[2][1] * k[3][0];
-    let c1 = -2.0 * h_frob2;
-    let c2 = -8.0 * det_h;
-    let c3 = ks0 * kc5 - ks1 * kc4 + ks2 * kc3 + ks3 * kc2 - ks4 * kc1 + ks5 * kc0;
-
-    let mut bound = 0.0f64;
-    for row4 in &k {
-        let row = row4[0].abs() + row4[1].abs() + row4[2].abs() + row4[3].abs();
-        bound = bound.max(row);
-    }
-    let mut lam = bound;
-    let tol = 4e-16 * bound.max(1e-300);
-    for _ in 0..40 {
-        let x2 = lam * lam;
-        let p = (x2 + c1) * x2 + c2 * lam + c3;
-        let d = (4.0 * x2 + 2.0 * c1) * lam + c2;
-        if d == 0.0 {
-            break;
-        }
-        let step = p / d;
-        lam -= step;
-        if step.abs() <= tol {
-            break;
-        }
-    }
-    // Null vector of symmetric M = K - λI: column of adj(M) with largest norm.
-    let mut m = k;
-    m[0][0] -= lam;
-    m[1][1] -= lam;
-    m[2][2] -= lam;
-    m[3][3] -= lam;
-    let s0 = m[0][0] * m[1][1] - m[0][1] * m[1][0];
-    let s1 = m[0][0] * m[1][2] - m[0][2] * m[1][0];
-    let s2 = m[0][0] * m[1][3] - m[0][3] * m[1][0];
-    let s3 = m[0][1] * m[1][2] - m[0][2] * m[1][1];
-    let s4 = m[0][1] * m[1][3] - m[0][3] * m[1][1];
-    let c5 = m[2][2] * m[3][3] - m[2][3] * m[3][2];
-    let c4 = m[2][1] * m[3][3] - m[2][3] * m[3][1];
-    let c3m = m[2][1] * m[3][2] - m[2][2] * m[3][1];
-    let c2m = m[2][0] * m[3][3] - m[2][3] * m[3][0];
-    let c1m = m[2][0] * m[3][2] - m[2][2] * m[3][0];
-    let c0m = m[2][0] * m[3][1] - m[2][1] * m[3][0];
-    let a00 = m[1][1] * c5 - m[1][2] * c4 + m[1][3] * c3m;
-    let a01 = -m[1][0] * c5 + m[1][2] * c2m - m[1][3] * c1m;
-    let a02 = m[1][0] * c4 - m[1][1] * c2m + m[1][3] * c0m;
-    let a03 = -m[1][0] * c3m + m[1][1] * c1m - m[1][2] * c0m;
-    let a11 = m[0][0] * c5 - m[0][2] * c2m + m[0][3] * c1m;
-    let a12 = -m[0][0] * c4 + m[0][1] * c2m - m[0][3] * c0m;
-    let a13 = m[0][0] * c3m - m[0][1] * c1m + m[0][2] * c0m;
-    let a22 = m[3][3] * s0 - m[3][1] * s2 + m[3][0] * s4;
-    let a23 = -m[3][2] * s0 + m[3][1] * s1 - m[3][0] * s3;
-    let a33 = m[2][2] * s0 - m[2][1] * s1 + m[2][0] * s3;
-    let cols = [
-        [a00, a01, a02, a03],
-        [a01, a11, a12, a13],
-        [a02, a12, a22, a23],
-        [a03, a13, a23, a33],
-    ];
-    let mut best = [1.0f64, 0.0, 0.0, 0.0];
-    let mut best_n = -1.0;
-    for cand in cols {
-        let nrm = cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2] + cand[3] * cand[3];
-        if nrm > best_n {
-            best_n = nrm;
-            best = cand;
-        }
-    }
-    if best_n <= 0.0 {
-        return (lam, [1.0, 0.0, 0.0, 0.0]);
-    }
-    // One more inverse-iteration step, adj(M) times the chosen column, removes most of the
-    // other eigenvectors that the rounding of λ leaves in it.
-    let c = best;
-    for (i, col) in cols.iter().enumerate() {
-        best[i] = col[0] * c[0] + col[1] * c[1] + col[2] * c[2] + col[3] * c[3];
-    }
-    best_n = best[0] * best[0] + best[1] * best[1] + best[2] * best[2] + best[3] * best[3];
-    if !(best_n > 0.0 && best_n.is_finite()) {
-        best = c;
-        best_n = c[0] * c[0] + c[1] * c[1] + c[2] * c[2] + c[3] * c[3];
-    }
-    let inv = 1.0 / crate::siam::sqrt_f64(best_n);
-    for x in best.iter_mut() {
-        *x *= inv;
-    }
-    if best[0] < 0.0 {
-        for x in best.iter_mut() {
-            *x = -*x;
-        }
-    }
-    (lam, best)
-}
-
-/// Rotation matrix of a unit quaternion, row form `p @ R`.
-pub fn quaternion_rotation(q: [f64; 4]) -> [[f64; 3]; 3] {
-    let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
-    [
-        [
-            w * w + x * x - y * y - z * z,
-            2.0 * (x * y - w * z),
-            2.0 * (x * z + w * y),
-        ],
-        [
-            2.0 * (x * y + w * z),
-            w * w - x * x + y * y - z * z,
-            2.0 * (y * z - w * x),
-        ],
-        [
-            2.0 * (x * z - w * y),
-            2.0 * (y * z + w * x),
-            w * w - x * x - y * y + z * z,
-        ],
-    ]
-}
-
-/// Result of one Kabsch alignment.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FrameAlign {
-    pub rotation: [[f64; 3]; 3],
-    pub lambda: f64,
-}
-
-pub fn frame_kabsch_rotation(h: &[[f64; 3]; 3]) -> FrameAlign {
-    let (lambda, q) = horn_eigen(h);
-    FrameAlign {
-        rotation: quaternion_rotation(q),
-        lambda,
-    }
-}
-
-/// Singular values of a 3x3 matrix, descending, with cofactor-accurate small singular values.
-pub fn frame_singular_values(h: &[[f64; 3]; 3]) -> [f64; 3] {
-    let mut scale = 0.0f64;
-    for row in h {
-        for &v in row {
-            scale = scale.max(v.abs());
-        }
-    }
-    if scale == 0.0 || !scale.is_finite() {
-        return [scale, scale, scale];
-    }
-    let inv = 1.0 / scale;
-    let mut a = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            a[i][j] = h[i][j] * inv;
-        }
-    }
-    let mut g = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            g[i][j] = a[0][i] * a[0][j] + a[1][i] * a[1][j] + a[2][i] * a[2][j];
-        }
-    }
-    // Largest eigenvalue of G = A^T A via the symmetric 3x3 cubic.
-    let p1 = g[0][1] * g[0][1] + g[0][2] * g[0][2] + g[1][2] * g[1][2];
-    let q = (g[0][0] + g[1][1] + g[2][2]) / 3.0;
-    let p2 = (g[0][0] - q) * (g[0][0] - q)
-        + (g[1][1] - q) * (g[1][1] - q)
-        + (g[2][2] - q) * (g[2][2] - q)
-        + 2.0 * p1;
-    let p = crate::siam::sqrt_f64((p2 / 6.0).max(0.0));
-    let e1 = if p > 0.0 {
-        let mut b = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                b[i][j] = (g[i][j] - if i == j { q } else { 0.0 }) / p;
-            }
-        }
-        let r = 0.5
-            * (b[0][0] * (b[1][1] * b[2][2] - b[1][2] * b[2][1])
-                - b[0][1] * (b[1][0] * b[2][2] - b[1][2] * b[2][0])
-                + b[0][2] * (b[1][0] * b[2][1] - b[1][1] * b[2][0]));
-        let phi = if r <= -1.0 {
-            core::f64::consts::PI / 3.0
-        } else if r >= 1.0 {
-            0.0
+fn settle_sum(sum: Acc<f64, true>, x: &[f64]) -> f64 {
+    let smallest = x.iter().fold(f64::INFINITY, |smallest, x| {
+        let x = x.abs();
+        if x != 0.0 && x < smallest {
+            x
         } else {
-            crate::siam::acos_certified(r) / 3.0
-        };
-        q + 2.0 * p * cos_f64(phi)
-    } else {
-        g[0][0].max(g[1][1]).max(g[2][2])
-    };
-    let s0 = crate::siam::sqrt_f64(e1.max(0.0));
-    if s0 == 0.0 {
-        return [0.0, 0.0, 0.0];
+            smallest
+        }
+    });
+    if !sum.has_exact_errors(smallest) {
+        return repro_sum(x);
     }
-    // Recover s1 and s2 from the 2x2 cofactors and determinant of A so rank-1 inputs
-    // have O(eps * s0) instead of O(sqrt(eps) * s0) noise.
-    let c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1];
-    let c01 = a[1][2] * a[2][0] - a[1][0] * a[2][2];
-    let c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
-    let c10 = a[0][2] * a[2][1] - a[0][1] * a[2][2];
-    let c11 = a[0][0] * a[2][2] - a[0][2] * a[2][0];
-    let c12 = a[0][1] * a[2][0] - a[0][0] * a[2][1];
-    let c20 = a[0][1] * a[1][2] - a[0][2] * a[1][1];
-    let c21 = a[0][2] * a[1][0] - a[0][0] * a[1][2];
-    let c22 = a[0][0] * a[1][1] - a[0][1] * a[1][0];
-    let det_a = (a[0][0] * c00 + a[0][1] * c01 + a[0][2] * c02).abs();
-    let m2_sq = c00 * c00
-        + c01 * c01
-        + c02 * c02
-        + c10 * c10
-        + c11 * c11
-        + c12 * c12
-        + c20 * c20
-        + c21 * c21
-        + c22 * c22;
-    let prod_sq = (det_a / s0) * (det_a / s0);
-    let s12_sum = ((m2_sq - prod_sq) / (s0 * s0)).max(0.0);
-    let disc = crate::siam::sqrt_f64((s12_sum * s12_sum - 4.0 * prod_sq).max(0.0));
-    let s1 = crate::siam::sqrt_f64((0.5 * (s12_sum + disc)).max(0.0)).min(s0);
-    let s2 = if s1 > 0.0 {
-        (det_a / (s0 * s1)).min(s1)
-    } else {
-        0.0
-    };
-    [s0 * scale, s1 * scale, s2 * scale]
+    let sum = sum.value();
+    if sum == 0.0 {
+        return zero(x.len(), |i| x[i].is_sign_negative());
+    }
+    sum
 }
 
-/// Weighted covariance of rows centered on `ca` and `cb`.
-#[inline]
+/// The exact sum, correctly rounded, over the count.
+#[must_use]
+pub fn frame_exact_mean(x: &[f64]) -> f64 {
+    frame_exact_sum(x) / count(x.len())
+}
+
+/// `sum_i w_i r_i`.
+#[derive(Clone, Copy)]
+struct Centroid<'a, const CERT: bool> {
+    r: &'a [Row],
+    w: &'a [f64],
+}
+
+impl<const CERT: bool> Centroid<'_, CERT> {
+    #[inline(always)]
+    fn by_row<F: Four>(self) -> Acc<F, CERT> {
+        let mut rows = self.r.iter().zip(self.w);
+        let Some((r, &w)) = rows.next() else {
+            return Acc::new(F::splat(0.0));
+        };
+        let mut sum = Acc::product(F::row(r), F::splat(w));
+        for (r, &w) in rows {
+            sum = sum.add_product(F::row(r), F::splat(w));
+        }
+        sum
+    }
+
+    #[inline(always)]
+    fn by_block<E: Eight>(self) -> Acc<E::Half, CERT> {
+        #[inline(always)]
+        fn add<E: Eight, const CERT: bool>(sums: &mut [Acc<E, CERT>; 3], r: &[Row; 8], w: E) {
+            let (r, w) = (E::load_rows(r), w.thrice());
+            for k in 0..3 {
+                sums[k] = sums[k].add_product(r[k], w[k]);
+            }
+        }
+        let ((r, _), (w, _)) = (self.r.as_chunks(), self.w.as_chunks());
+        let ([p, q, s], [u, v, t]) = (E::load_rows(&r[0]), E::load(&w[0]).thrice());
+        let mut sums = [Acc::product(p, u), Acc::product(q, v), Acc::product(s, t)];
+        for (r, w) in r[1..].iter().zip(&w[1..]) {
+            add(&mut sums, r, E::load(w));
+        }
+        if let (Some((r, k)), Some((w, _))) = (left_out(self.r), left_out(self.w)) {
+            add(&mut sums, r, E::load(w).and(E::last(k)));
+        }
+        Acc::fold8_rows(sums)
+    }
+
+    /// The sums of the three columns, then one without a meaning.
+    #[inline(always)]
+    fn sums<E: Eight>(self) -> Acc<E::Half, CERT> {
+        if self.r.len() < BLOCKS_FROM {
+            self.by_row()
+        } else {
+            self.by_block::<E>()
+        }
+    }
+}
+
+// A short frame takes less time than it takes to pass the parts of its sums on in memory, so
+// the compensated jobs add them up while they are still in vectors.
+impl Job for Centroid<'_, false> {
+    type Out = Row;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Row {
+        let [x, y, z, _] = self.sums::<E>().value().array();
+        [x, y, z]
+    }
+}
+
+impl Job for Centroid<'_, true> {
+    type Out = [Acc<f64, true>; 3];
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Self::Out {
+        let [x, y, z, _] = self.sums::<E>().numbers();
+        [x, y, z]
+    }
+}
+
+/// Weighted centroid `sum_i w_i r_i`, compensated.
+///
+/// # Panics
+/// If the slices differ in length.
+#[must_use]
+pub fn frame_centroid(r: &[Row], w: &[f64]) -> Row {
+    assert_eq!(r.len(), w.len(), "frame_centroid: slice lengths differ");
+    dispatch(Centroid::<false> { r, w })
+}
+
+/// The exact centroid `sum_i w_i r_i`, correctly rounded.
+///
+/// # Panics
+/// If the slices differ in length.
+#[must_use]
+pub fn frame_exact_centroid(r: &[Row], w: &[f64]) -> Row {
+    let n = r.len();
+    assert_eq!(n, w.len(), "frame_exact_centroid: slice lengths differ");
+    let sums = dispatch(Centroid::<true> { r, w });
+    let tiny = underflow(n, 0.0);
+    let ordinary = LazyCell::new(|| ordinary(&[r.as_flattened(), w]));
+    settle(sums, n, tiny, &|| *ordinary, &|d, i| [w[i], r[i][d]])
+}
+
+/// `H[j][k] = sum_i w_i a_i[j] b_i[k]`, where the rows are taken relative to the two centers
+/// if `CENTERED`.
+#[derive(Clone, Copy)]
+struct Covariance<'a, const CENTERED: bool, const CERT: bool> {
+    a: &'a [Row],
+    b: &'a [Row],
+    w: &'a [f64],
+    centers: [Row; 2],
+}
+
+/// The entries `00 01 02 10` and `11 12 20 21` of a matrix in the lanes of two sums, then
+/// the entry `22`.
+type Entries<F, const CERT: bool> = ([Acc<F, CERT>; 2], Acc<f64, CERT>);
+
+/// The matrix with these entries, in the order of [`Entries`].
+#[inline(always)]
+fn matrix<T>([a, b, c, d]: [T; 4], [e, f, g, h]: [T; 4], i: T) -> [[T; 3]; 3] {
+    [[a, b, c], [d, e, f], [g, h, i]]
+}
+
+impl<const CENTERED: bool, const CERT: bool> Covariance<'_, CENTERED, CERT> {
+    /// The products of one row, as `(hi + lo) * b` for three vectors. Their lanes are the
+    /// entries `00 01 02 10` and `11 12 20 21` of `H`, and `22` is lane 2 of the third one.
+    #[inline(always)]
+    fn row<F: Four>([ca, cb]: [F; 2], a: &Row, b: &Row, w: f64) -> [((F, F), F); 3] {
+        let (mut a, mut b) = (F::row(a), F::row(b));
+        if CENTERED {
+            (a, b) = (a - ca, b - cb);
+        }
+        let (hi, lo) = F::splat(w).two_prod(a);
+        let ([hi0, hi1, _], [lo0, lo1, _]) = (hi.thrice(), lo.thrice());
+        let [b0, b1] = b.cycle();
+        [((hi0, lo0), b0), ((hi1, lo1), b1), ((hi, lo), b)]
+    }
+
+    #[inline(always)]
+    fn by_row<F: Four>(self) -> (Entries<F, CERT>, f64) {
+        let mut rows = self.a.iter().zip(self.b).zip(self.w);
+        let Some(((a, b), &w)) = rows.next() else {
+            return (([Acc::new(F::splat(0.0)); 2], Acc::new(0.0)), 0.0);
+        };
+        let [ca, cb] = &self.centers;
+        let centers = [F::row(ca), F::row(cb)];
+        let [(p, x), (q, y), (r, z)] = Self::row(centers, a, b, w);
+        let mut sums = (
+            Acc::product3(p, x),
+            Acc::product3(q, y),
+            Acc::product3(r, z),
+        );
+        let mut third = z.abs();
+        for ((a, b), &w) in rows {
+            let [(p, x), (q, y), (r, z)] = Self::row(centers, a, b, w);
+            sums.0 = sums.0.add_product3(p, x);
+            sums.1 = sums.1.add_product3(q, y);
+            sums.2 = sums.2.add_product3(r, z);
+            if CERT {
+                third = third + z.abs();
+            }
+        }
+        let [_, _, last, _] = sums.2.numbers();
+        let third = if CERT {
+            let [x, y, z, _] = third.array();
+            x + y + z
+        } else {
+            0.0
+        };
+        (([sums.0, sums.1], last), third)
+    }
+
+    /// The columns of eight rows of `a` or `b`.
+    #[inline(always)]
+    fn columns<E: Eight>(rows: &[Row; 8], center: &Row) -> [E; 3] {
+        let [x, y, z] = E::columns(E::load_rows(rows));
+        if !CENTERED {
+            return [x, y, z];
+        }
+        let [cx, cy, cz] = *center;
+        [x - E::splat(cx), y - E::splat(cy), z - E::splat(cz)]
+    }
+
+    #[inline(always)]
+    fn by_block<E: Eight>(self) -> (Entries<E::Half, CERT>, f64) {
+        /// Adds to `sums`, or replaces them by the products of the `FIRST` block.
+        #[inline(always)]
+        fn add<E: Eight, const CERT: bool, const FIRST: bool>(
+            sums: &mut [[Acc<E, CERT>; 3]; 3],
+            third: &mut E,
+            a: [E; 3],
+            b: [E; 3],
+            w: E,
+        ) {
+            for j in 0..3 {
+                let (wa, row) = (w.two_prod(a[j]), &mut sums[j]);
+                for k in 0..3 {
+                    row[k] = if FIRST {
+                        Acc::product3(wa, b[k])
+                    } else {
+                        row[k].add_product3(wa, b[k])
+                    };
+                }
+            }
+            if CERT {
+                *third = *third + (b[0].abs() + (b[1].abs() + b[2].abs()));
+            }
+        }
+        let [ca, cb] = &self.centers;
+        let ((a, _), (b, _), (w, _)) = (self.a.as_chunks(), self.b.as_chunks(), self.w.as_chunks());
+        let zero = E::splat(0.0);
+        let mut sums = [[Acc::<E, CERT>::new(zero); 3]; 3];
+        let mut third = zero;
+        let (a0, b0) = (Self::columns(&a[0], ca), Self::columns(&b[0], cb));
+        add::<E, CERT, true>(&mut sums, &mut third, a0, b0, E::load(&w[0]));
+        for ((a, b), w) in a[1..].iter().zip(&b[1..]).zip(&w[1..]) {
+            let (a, b) = (Self::columns(a, ca), Self::columns(b, cb));
+            add::<E, CERT, false>(&mut sums, &mut third, a, b, E::load(w));
+        }
+        if let (Some((a, k)), Some((b, _)), Some((w, _))) =
+            (left_out(self.a), left_out(self.b), left_out(self.w))
+        {
+            let (a, b) = (Self::columns(a, ca), Self::columns(b, cb));
+            let w = E::load(w).and(E::last(k));
+            add::<E, CERT, false>(&mut sums, &mut third, a, b, w);
+        }
+        let [[h00, h01, h02], [h10, h11, h12], [h20, h21, h22]] = sums;
+        let first = Acc::fold8_each([h00, h01, h02, h10]);
+        let second = Acc::fold8_each([h11, h12, h20, h21]);
+        let third = if CERT { add_lanes(third) } else { 0.0 };
+        (([first, second], h22.fold8()), third)
+    }
+
+    /// The sums, and with `CERT` a number that no factor `b_i[k]` exceeds.
+    #[inline(always)]
+    fn sums<E: Eight>(self) -> (Entries<E::Half, CERT>, f64) {
+        if self.a.len() < BLOCKS_FROM {
+            self.by_row()
+        } else {
+            self.by_block::<E>()
+        }
+    }
+}
+
+impl<const CENTERED: bool> Job for Covariance<'_, CENTERED, false> {
+    type Out = [[f64; 3]; 3];
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Self::Out {
+        let (([p, q], last), _) = self.sums::<E>();
+        matrix(p.value().array(), q.value().array(), last.value())
+    }
+}
+
+impl<const CENTERED: bool> Job for Covariance<'_, CENTERED, true> {
+    type Out = ([[Acc<f64, true>; 3]; 3], f64);
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Self::Out {
+        let (([p, q], last), third) = self.sums::<E>();
+        (matrix(p.numbers(), q.numbers(), last), third)
+    }
+}
+
+/// Weighted covariance `H[j][k] = sum_i w_i a_i[j] b_i[k]`, compensated.
+///
+/// # Panics
+/// If the slices differ in length.
+#[must_use]
+pub fn frame_covariance(a: &[Row], b: &[Row], w: &[f64]) -> [[f64; 3]; 3] {
+    let lengths = [b.len(), w.len()];
+    assert_eq!(
+        [a.len(); 2],
+        lengths,
+        "frame_covariance: slice lengths differ"
+    );
+    let centers = [[0.0; 3]; 2];
+    dispatch(Covariance::<false, false> { a, b, w, centers })
+}
+
+/// Weighted covariance `H[j][k] = sum_i w_i (a_i[j] - ca[j]) (b_i[k] - cb[k])`. The
+/// differences are rounded, and the sum of their products is compensated.
+///
+/// # Panics
+/// If the slices differ in length.
+#[must_use]
 pub fn frame_centered_covariance(
     a: &[Row],
     b: &[Row],
@@ -677,2710 +465,1043 @@ pub fn frame_centered_covariance(
     ca: Row,
     cb: Row,
 ) -> [[f64; 3]; 3] {
-    let n = a.len().min(b.len()).min(w.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if a.len() == n && b.len() == n && w.len() == n && n >= 8 && have_avx512() {
-        return unsafe { avx::centered_cov(a, b, w, ca, cb, n) };
-    }
-    centered_cov_scalar(a, b, w, ca, cb, n)
+    let lengths = [b.len(), w.len()];
+    assert_eq!(
+        [a.len(); 2],
+        lengths,
+        "frame_centered_covariance: slice lengths differ"
+    );
+    let centers = [ca, cb];
+    dispatch(Covariance::<true, false> { a, b, w, centers })
 }
 
-/// Apply a row-form rotation to centered rows and shift by `cr`.
+/// The exact covariance `H[j][k] = sum_i w_i a_i[j] b_i[k]`, correctly rounded.
+///
+/// # Panics
+/// If the slices differ in length.
+#[must_use]
+pub fn frame_exact_covariance(a: &[Row], b: &[Row], w: &[f64]) -> [[f64; 3]; 3] {
+    let n = a.len();
+    let lengths = [b.len(), w.len()];
+    assert_eq!(
+        [n; 2], lengths,
+        "frame_exact_covariance: slice lengths differ"
+    );
+    let centers = [[0.0; 3]; 2];
+    let (sums, third) = dispatch(Covariance::<false, true> { a, b, w, centers });
+    let [[h00, h01, h02], [h10, h11, h12], [h20, h21, h22]] = sums;
+    let sums = [h00, h01, h02, h10, h11, h12, h20, h21, h22];
+    let ordinary = LazyCell::new(|| ordinary(&[a.as_flattened(), b.as_flattened(), w]));
+    let h = settle(sums, n, underflow(n, third), &|| *ordinary, &|jk, i| {
+        [w[i], a[i][jk / 3], b[i][jk % 3]]
+    });
+    [[h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6], h[7], h[8]]]
+}
+
+/// `sum_i m_i |v_i|^2`, or nothing if a mass has its sign bit set.
+#[derive(Clone, Copy)]
+struct Kinetic<'a> {
+    m: &'a [f64],
+    v: &'a [Row],
+}
+
+/// `m |v|^2` in plain arithmetic.
+#[inline(always)]
+fn twice_energy<L: Lanes>(m: L, [x, y, z]: [L; 3]) -> L {
+    m * ((x * x + y * y) + z * z)
+}
+
+impl Job for Kinetic<'_> {
+    type Out = Option<f64>;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Option<f64> {
+        #[inline(always)]
+        fn add<E: Eight>(sums: &mut [Acc<E, false>; 3], m: E, v: &[Row; 8]) {
+            let (m, v) = (m.thrice(), E::load_rows(v));
+            for k in 0..3 {
+                sums[k] = sums[k].add_product_upward(m[k], v[k] * v[k]);
+            }
+        }
+        let Self { m, v } = self;
+        if let (Ok(m), Ok(v)) = (<&[f64; 8]>::try_from(m), <&[Row; 8]>::try_from(v)) {
+            let m = E::load(m);
+            let sum = add_lanes(twice_energy(m, E::columns(E::load_rows(v))));
+            return if (-m).all_negative() { Some(sum) } else { None };
+        }
+        if let (Ok(m), Ok(v)) = (<&[f64; 4]>::try_from(m), <&[Row; 4]>::try_from(v)) {
+            let (m, (v, _)) = (E::Half::load(m), v.as_flattened().as_chunks());
+            let v = [
+                E::Half::load(&v[0]),
+                E::Half::load(&v[1]),
+                E::Half::load(&v[2]),
+            ];
+            let [a, b, c, d] = twice_energy(m, E::Half::columns(v)).array();
+            let sum = (a + b) + (c + d);
+            return if (-m).all_negative() { Some(sum) } else { None };
+        }
+        if m.len() < 8 {
+            let mut sum = Acc::<E::Half, false>::new(E::Half::splat(0.0));
+            for (&m, v) in m.iter().zip(v) {
+                if m.is_sign_negative() {
+                    return None;
+                }
+                let v = E::Half::row(v);
+                sum = sum.add_product_upward(E::Half::splat(m), v * v);
+            }
+            return Some(sum.fold4().value());
+        }
+        let mut sums = [Acc::new(E::splat(0.0)); 3];
+        // The sign bit of a lane stays set while no mass in that lane has one.
+        let mut unsigned = E::splat(-0.0);
+        for (m, v) in m.as_chunks().0.iter().zip(v.as_chunks().0) {
+            let m = E::load(m);
+            unsigned = unsigned.and(-m);
+            add(&mut sums, m, v);
+        }
+        if let (Some((m, k)), Some((v, _))) = (left_out(m), left_out(v)) {
+            let m = E::load(m).and(E::last(k));
+            unsigned = unsigned.and(-m);
+            add(&mut sums, m, v);
+        }
+        let [p, q, r] = sums;
+        let sum = p.merge(q).merge(r).fold8().value();
+        if unsigned.all_negative() {
+            Some(sum)
+        } else {
+            None
+        }
+    }
+}
+
+/// `sum_i m_i |v_i|^2` for masses of any sign, whose terms may cancel.
+#[derive(Clone, Copy)]
+struct SignedKinetic<'a, const CERT: bool> {
+    m: &'a [f64],
+    v: &'a [Row],
+}
+
+impl<const CERT: bool> Job for SignedKinetic<'_, CERT> {
+    /// The sum, and with `CERT` a number that no mass exceeds.
+    type Out = (Acc<f64, CERT>, f64);
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Self::Out {
+        #[inline(always)]
+        fn add<E: Eight, const CERT: bool>(
+            sums: &mut [Acc<E, CERT>; 3],
+            third: &mut E,
+            m: E,
+            v: &[Row; 8],
+        ) {
+            if CERT {
+                *third = *third + m.abs();
+            }
+            let (m, v) = (m.thrice(), E::load_rows(v));
+            for k in 0..3 {
+                sums[k] = sums[k].add_product3(v[k].two_prod(v[k]), m[k]);
+            }
+        }
+        let Self { m, v } = self;
+        if m.len() < 8 {
+            let mut sum = Acc::new(E::Half::splat(0.0));
+            let mut third = 0.0;
+            for (&m, v) in m.iter().zip(v) {
+                let v = E::Half::row(v);
+                sum = sum.add_product3(v.two_prod(v), E::Half::splat(m));
+                third += m.abs();
+            }
+            return (sum.fold4(), third);
+        }
+        let zero = E::splat(0.0);
+        let (mut sums, mut third) = ([Acc::new(zero); 3], zero);
+        for (m, v) in m.as_chunks().0.iter().zip(v.as_chunks().0) {
+            add(&mut sums, &mut third, E::load(m), v);
+        }
+        if let (Some((m, k)), Some((v, _))) = (left_out(m), left_out(v)) {
+            add(&mut sums, &mut third, E::load(m).and(E::last(k)), v);
+        }
+        let [p, q, r] = sums;
+        let third = if CERT { add_lanes(third) } else { 0.0 };
+        (p.merge(q).merge(r).fold8(), third)
+    }
+}
+
+/// Kinetic energy `sum_i 0.5 m_i |v_i|^2`.
+///
+/// Without a negative mass no terms cancel. The sum then keeps the errors of its additions
+/// and of the products with the masses, and is within two units in the last place of the
+/// exact value. Four and eight rows go through plain arithmetic, which is as good for so few
+/// terms and faster. With a negative mass the errors of the squares count as well.
+///
+/// A sum that leaves the range of binary64 is that of plain arithmetic.
+///
+/// # Panics
+/// If the slices differ in length.
+#[must_use]
+pub fn frame_kinetic(m: &[f64], v: &[Row]) -> f64 {
+    assert_eq!(m.len(), v.len(), "frame_kinetic: slice lengths differ");
+    let twice = match dispatch(Kinetic { m, v }) {
+        Some(sum) => sum,
+        None => dispatch(SignedKinetic::<false> { m, v }).0.value(),
+    };
+    if twice.is_finite() {
+        0.5 * twice
+    } else {
+        plain_kinetic(m, v)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn plain_kinetic(m: &[f64], v: &[Row]) -> f64 {
+    let terms = m.iter().zip(v).map(|(&m, &v)| twice_energy(0.5 * m, v));
+    terms.fold(0.0, |sum, term| sum + term)
+}
+
+/// The exact kinetic energy `sum_i 0.5 m_i |v_i|^2`, correctly rounded.
+///
+/// # Panics
+/// If the slices differ in length.
+#[must_use]
+pub fn frame_exact_kinetic(m: &[f64], v: &[Row]) -> f64 {
+    // Twice the smallest normal number. From here on, a number can be halved exactly.
+    const HALVES: f64 = 2.0 * f64::MIN_POSITIVE;
+    let n = m.len();
+    assert_eq!(n, v.len(), "frame_exact_kinetic: slice lengths differ");
+    let (sum, third) = dispatch(SignedKinetic::<true> { m, v });
+    if let Some(twice) = sum.rounded(per_lane(n), underflow(3 * n, third))
+        && (HALVES..=f64::MAX).contains(&twice.abs())
+    {
+        return 0.5 * twice;
+    }
+    let v = v.as_flattened();
+    settle_open(sum, 3 * n, &|| ordinary(&[m, v]), &|i| {
+        let (m, v) = (m[i / 3], v[i]);
+        // If both are below `HALVES`, no bit of the product counts.
+        if m.abs() >= HALVES {
+            [v, v, 0.5 * m]
+        } else {
+            [0.5 * v, v, m]
+        }
+    })
+}
+
+/// `sum_i |a_i - b_i|^2` in plain arithmetic.
+#[derive(Clone, Copy)]
+struct SquaredDistance<'a> {
+    a: &'a [Row],
+    b: &'a [Row],
+}
+
+/// Eight packed rows `a - b`.
+#[inline(always)]
+fn differences<E: Eight>(a: &[Row; 8], b: &[Row; 8]) -> [E; 3] {
+    let (a, b) = (E::load_rows(a), E::load_rows(b));
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// [`differences`] in the last `k` rows and zeros in the others.
+#[inline(always)]
+fn last_differences<E: Eight>(a: &[Row; 8], b: &[Row; 8], k: usize) -> [E; 3] {
+    let (d, keep) = (differences::<E>(a, b), E::last(k).thrice());
+    [d[0].and(keep[0]), d[1].and(keep[1]), d[2].and(keep[2])]
+}
+
+impl SquaredDistance<'_> {
+    /// Row `i` goes to sum `i mod 4`, except that the last `n mod 4` rows go to the first
+    /// sums in order. Needs no vectors.
+    #[inline(always)]
+    fn by_row(self) -> f64 {
+        #[inline(always)]
+        fn square([ax, ay, az]: &Row, [bx, by, bz]: &Row) -> f64 {
+            let (x, y, z) = (ax - bx, ay - by, az - bz);
+            (x * x + y * y) + z * z
+        }
+        let ((a, a_rest), (b, b_rest)) = (self.a.as_chunks::<4>(), self.b.as_chunks::<4>());
+        let mut sums = [0.0; 4];
+        for (a, b) in a.iter().zip(b) {
+            for (sum, (a, b)) in sums.iter_mut().zip(a.iter().zip(b)) {
+                *sum += square(a, b);
+            }
+        }
+        for (sum, (a, b)) in sums.iter_mut().zip(a_rest.iter().zip(b_rest)) {
+            *sum += square(a, b);
+        }
+        (sums[0] + sums[1]) + (sums[2] + sums[3])
+    }
+}
+
+impl Job for SquaredDistance<'_> {
+    type Out = f64;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> f64 {
+        #[inline(always)]
+        fn add<E: Eight>(sums: &mut [E; 3], d: [E; 3]) {
+            for k in 0..3 {
+                sums[k] = sums[k] + d[k] * d[k];
+            }
+        }
+        let Self { a, b } = self;
+        let mut sums = [E::splat(0.0); 3];
+        for (a, b) in a.as_chunks().0.iter().zip(b.as_chunks().0) {
+            add(&mut sums, differences(a, b));
+        }
+        if let (Some((a, k)), Some((b, _))) = (left_out(a), left_out(b)) {
+            add(&mut sums, last_differences(a, b, k));
+        }
+        add_lanes((sums[0] + sums[1]) + sums[2])
+    }
+}
+
+/// `sum_i |a_i - b_i|^2` with a certificate, for the rounded differences.
+#[derive(Clone, Copy)]
+struct ExactSquaredDistance<'a> {
+    a: &'a [Row],
+    b: &'a [Row],
+}
+
+impl Job for ExactSquaredDistance<'_> {
+    type Out = Acc<f64, true>;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Self::Out {
+        #[inline(always)]
+        fn add<E: Eight>(sums: &mut [Acc<E, true>; 3], d: [E; 3]) {
+            for k in 0..3 {
+                sums[k] = sums[k].add_product(d[k], d[k]);
+            }
+        }
+        let Self { a, b } = self;
+        if a.len() < 8 {
+            let mut sum = Acc::new(E::Half::splat(0.0));
+            for (a, b) in a.iter().zip(b) {
+                let d = E::Half::row(a) - E::Half::row(b);
+                sum = sum.add_product(d, d);
+            }
+            return sum.fold4();
+        }
+        let mut sums = [Acc::new(E::splat(0.0)); 3];
+        for (a, b) in a.as_chunks().0.iter().zip(b.as_chunks().0) {
+            add(&mut sums, differences(a, b));
+        }
+        if let (Some((a, k)), Some((b, _))) = (left_out(a), left_out(b)) {
+            add(&mut sums, last_differences(a, b, k));
+        }
+        let [p, q, r] = sums;
+        p.merge(q).merge(r).fold8()
+    }
+}
+
+/// Root mean square deviation `sqrt(sum_i |a_i - b_i|^2 / n)`, and zero for empty frames.
+///
+/// The squares are added in plain arithmetic, because none of them is negative. The result
+/// does not overflow or vanish with the squares: if they leave the range of binary64, they
+/// are computed again from scaled differences.
+///
+/// # Panics
+/// If the slices differ in length.
+#[must_use]
+pub fn frame_rmsd(a: &[Row], b: &[Row]) -> f64 {
+    let n = a.len();
+    assert_eq!(n, b.len(), "frame_rmsd: slice lengths differ");
+    // Down to here the squares that vanish are too small to matter.
+    const SMALLEST: f64 = f64::from_bits((1023 - 900) << 52);
+    let job = SquaredDistance { a, b };
+    let sum = if n < BLOCKS_FROM {
+        job.by_row()
+    } else {
+        dispatch(job)
+    };
+    if (SMALLEST..=f64::MAX).contains(&sum) {
+        sqrt_f64(sum / count(n))
+    } else {
+        rmsd_scaled(a.as_flattened(), b.as_flattened(), sum)
+    }
+}
+
+/// The sum of squares that [`frame_rmsd`] divides by the number of rows for a short frame.
+#[doc(hidden)]
+#[must_use]
+pub fn short_sqdist(a: &[Row], b: &[Row]) -> f64 {
+    assert_eq!(a.len(), b.len(), "short_sqdist: slice lengths differ");
+    SquaredDistance { a, b }.by_row()
+}
+
+/// [`frame_rmsd`] from differences that are scaled to a largest magnitude below one.
+#[cold]
+#[inline(never)]
+fn rmsd_scaled(a: &[f64], b: &[f64], sum: f64) -> f64 {
+    let mut largest = 0.0f64;
+    for (a, b) in a.iter().zip(b) {
+        largest = largest.max((a - b).abs());
+    }
+    if sum.is_nan() || largest == 0.0 || largest.is_infinite() {
+        return if sum.is_nan() { sum } else { largest };
+    }
+    let exponent = frexp_exp(largest);
+    let mut sum = 0.0;
+    for (a, b) in a.iter().zip(b) {
+        let d = ldexp_f64(a - b, -exponent);
+        sum += d * d;
+    }
+    ldexp_f64(sqrt_f64(sum / count(a.len() / 3)), exponent)
+}
+
+/// The exact sum `sum_i |a_i - b_i|^2` over the rounded differences, correctly rounded.
+///
+/// # Panics
+/// If the slices differ in length.
+#[must_use]
+pub fn frame_exact_sqdist(a: &[Row], b: &[Row]) -> f64 {
+    let n = a.len();
+    assert_eq!(n, b.len(), "frame_exact_sqdist: slice lengths differ");
+    let sum = dispatch(ExactSquaredDistance { a, b });
+    let (a, b) = (a.as_flattened(), b.as_flattened());
+    match sum.rounded(per_lane(n), underflow(3 * n, 0.0)) {
+        Some(sum) => sum,
+        None => settle_open(sum, 3 * n, &|| a == b, &|i| [a[i] - b[i]; 2]),
+    }
+}
+
+/// `out_i = (m_i - from) R + to` for eight rows or more.
+struct Rotate<'a> {
+    m: &'a [Row],
+    rot: &'a [[f64; 3]; 3],
+    from: Row,
+    to: Row,
+    out: &'a mut [Row],
+}
+
+/// One row, or one in every lane.
+#[inline(always)]
+fn rotate<L: Lanes>([x, y, z]: [L; 3], rot: &[[f64; 3]; 3], from: Row, to: Row) -> [L; 3] {
+    #[inline(always)]
+    fn coordinate<L: Lanes>([x, y, z]: [L; 3], rot: &[[f64; 3]; 3], k: usize, to: f64) -> L {
+        let [a, b, c] = [rot[0][k], rot[1][k], rot[2][k]];
+        ((x * L::splat(a) + y * L::splat(b)) + z * L::splat(c)) + L::splat(to)
+    }
+    let p = [
+        x - L::splat(from[0]),
+        y - L::splat(from[1]),
+        z - L::splat(from[2]),
+    ];
+    [
+        coordinate(p, rot, 0, to[0]),
+        coordinate(p, rot, 1, to[1]),
+        coordinate(p, rot, 2, to[2]),
+    ]
+}
+
+impl Job for Rotate<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<E: Eight>(self) {
+        #[inline(always)]
+        fn block<E: Eight>(
+            m: &[Row; 8],
+            rot: &[[f64; 3]; 3],
+            from: Row,
+            to: Row,
+            out: &mut [Row; 8],
+        ) {
+            let columns = rotate(E::columns(E::load_rows(m)), rot, from, to);
+            E::store_rows(E::packed(columns), out);
+        }
+        let Self {
+            m,
+            rot,
+            from,
+            to,
+            out,
+        } = self;
+        for (m, out) in m.as_chunks().0.iter().zip(out.as_chunks_mut().0) {
+            block::<E>(m, rot, from, to, out);
+        }
+        // Some rows of the last whole block come out a second time, with the same bits.
+        if let (Some((m, _)), Some(out)) = (left_out(m), out.last_chunk_mut()) {
+            block::<E>(m, rot, from, to, out);
+        }
+    }
+}
+
+/// Rotates the rows of `m` about `cm` with a rotation in row form and moves `cm` to `cr`:
+/// `out_i = (m_i - cm) R + cr`, in plain arithmetic.
+///
+/// # Panics
+/// If the slices differ in length.
 pub fn frame_rotate(m: &[Row], rot: &[[f64; 3]; 3], cm: Row, cr: Row, out: &mut [Row]) {
-    let n = m.len().min(out.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 8 && have_avx512() {
-        unsafe { avx::rotate(m, rot, cm, cr, out, n) };
+    assert_eq!(m.len(), out.len(), "frame_rotate: slice lengths differ");
+    if m.len() < 8 {
+        for (m, out) in m.iter().zip(out) {
+            *out = rotate(*m, rot, cm, cr);
+        }
         return;
     }
-    for i in 0..n {
-        let p = [m[i][0] - cm[0], m[i][1] - cm[1], m[i][2] - cm[2]];
-        for k in 0..3 {
-            out[i][k] = (p[0] * rot[0][k] + p[1] * rot[1][k]) + p[2] * rot[2][k] + cr[k];
-        }
-    }
+    let (from, to) = (cm, cr);
+    dispatch(Rotate {
+        m,
+        rot,
+        from,
+        to,
+        out,
+    });
 }
 
-/// Kabsch alignment of `mobile` onto `reference`.
-///
-/// Returns the rotation matrix in row form and the RMSD.
-pub fn frame_kabsch(
-    reference: &[Row],
-    mobile: &[Row],
-    w: &[f64],
-) -> ([[f64; 3]; 3], f64, Row, Row) {
-    let n = reference.len().min(mobile.len()).min(w.len());
-    let cr = frame_centroid(&reference[..n], &w[..n]);
-    let cm = frame_centroid(&mobile[..n], &w[..n]);
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    let h = if n >= 8 && have_avx512() {
-        unsafe { avx::centered_cov(reference, mobile, w, cr, cm, n) }
-    } else {
-        centered_cov_scalar(reference, mobile, w, cr, cm, n)
-    };
-    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-    let h = centered_cov_scalar(reference, mobile, w, cr, cm, n);
-    let al = frame_kabsch_rotation(&h);
-    let rot = al.rotation;
-    // Theobald: the RMSD follows from the largest eigenvalue of Horn's matrix.
-    let mut e0 = 0.0;
-    for i in 0..n {
-        let pa = [
-            reference[i][0] - cr[0],
-            reference[i][1] - cr[1],
-            reference[i][2] - cr[2],
-        ];
-        let pb = [
-            mobile[i][0] - cm[0],
-            mobile[i][1] - cm[1],
-            mobile[i][2] - cm[2],
-        ];
-        e0 += w[i]
-            * (pa[0] * pa[0]
-                + pa[1] * pa[1]
-                + pa[2] * pa[2]
-                + pb[0] * pb[0]
-                + pb[1] * pb[1]
-                + pb[2] * pb[2]);
-    }
-    let rmsd = crate::siam::sqrt_f64((e0 - 2.0 * al.lambda).max(0.0));
-    (rot, rmsd, cr, cm)
-}
-
-fn centered_cov_scalar(
-    a: &[Row],
-    b: &[Row],
-    w: &[f64],
-    ca: Row,
-    cb: Row,
+/// The correctly rounded values of `N` exact sums of `n` products each. Product `i` of sum
+/// `s` has the factors `term(s, i)`, and `tiny` is an [`underflow`]. For `zero` see
+/// [`settle_open`].
+#[inline(always)]
+fn settle<const N: usize, const F: usize>(
+    sums: [Acc<f64, true>; N],
     n: usize,
-) -> [[f64; 3]; 3] {
-    let mut acc = [[Sum2::new(); 3]; 3];
-    for i in 0..n {
-        for j in 0..3 {
-            let (wa, we) = two_prod_fma(w[i], a[i][j] - ca[j]);
-            for k in 0..3 {
-                let bb = b[i][k] - cb[k];
-                acc[j][k].add_prod(wa, bb);
-                acc[j][k].add(we * bb);
-            }
-        }
-    }
-    let mut out = [[0.0; 3]; 3];
-    for j in 0..3 {
-        for k in 0..3 {
-            out[j][k] = acc[j][k].value();
-        }
-    }
-    out
+    tiny: f64,
+    zero: &dyn Fn() -> bool,
+    term: &dyn Fn(usize, usize) -> [f64; F],
+) -> [f64; N] {
+    core::array::from_fn(|s| match sums[s].rounded(per_lane(n), tiny) {
+        Some(sum) => sum,
+        None => settle_open(sums[s], n, zero, &|i| term(s, i)),
+    })
 }
 
-/// Exactly rounded sum.
-pub fn frame_exact_sum(x: &[f64]) -> f64 {
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if x.len() >= 32
-        && have_avx512dq()
-        && let Some(v) = unsafe { avx::exact_sum_dq(x) }
-    {
-        return v;
+/// The correctly rounded value of a sum of `n` products with the factors `term(i)` that its
+/// certificate leaves open. If `sum` is zero and nothing was rounded away, `is_zero` tells
+/// whether all errors were large enough to be seen, so that the exact sum is zero as well.
+#[cold]
+#[inline(never)]
+fn settle_open<const F: usize>(
+    sum: Acc<f64, true>,
+    n: usize,
+    is_zero: &dyn Fn() -> bool,
+    term: &dyn Fn(usize) -> [f64; F],
+) -> f64 {
+    if !(sum.is_zero() && is_zero()) {
+        let sum = exact_sum_of_products(n, term);
+        if sum != 0.0 {
+            return sum;
+        }
     }
-    crate::repro::repro_sum(x)
+    zero(n, |i| {
+        let signs = term(i).map(f64::is_sign_negative);
+        signs.into_iter().fold(false, |a, b| a ^ b)
+    })
 }
 
-/// Exactly rounded mean.
-pub fn frame_exact_mean(x: &[f64]) -> f64 {
-    frame_exact_sum(x) / (x.len() as i64) as f64
-}
-
-/// Exactly rounded weighted centroid.
-pub fn frame_exact_centroid(r: &[Row], w: &[f64]) -> Row {
-    let n = r.len().min(w.len());
-    let mut out = [0.0; 3];
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 1
-        && have_avx512()
-        && let Some(c) = unsafe { avx::exact_centroid(r, w, n) }
-    {
-        return c;
-    }
-    for d in 0..3 {
-        let mut acc = ReproAcc::new();
-        let mut i = 0;
-        while i < n {
-            let end = (i + 64).min(n);
-            let mut xs = [0.0; 64];
-            for k in i..end {
-                xs[k - i] = r[k][d];
-            }
-            acc.add_dot_slice(&w[i..end], &xs[..end - i]);
-            i = end;
-        }
-        out[d] = acc.finalize();
-    }
-    out
-}
-
-mod certlane {
-    const U: f64 = f64::EPSILON * 0.5;
-    const TWO_U: f64 = 2.0 * U;
-    const BUMP: f64 = 16.0 * U;
-
-    #[inline(always)]
-    fn next_up(x: f64) -> f64 {
-        if x.is_nan() || x == f64::INFINITY {
-            return x;
-        }
-        if x == 0.0 {
-            return f64::from_bits(1);
-        }
-        let bits = x.to_bits();
-        if x > 0.0 {
-            f64::from_bits(bits + 1)
-        } else {
-            f64::from_bits(bits - 1)
-        }
-    }
-
-    #[inline(always)]
-    fn next_down(x: f64) -> f64 {
-        -next_up(-x)
-    }
-
-    #[inline(always)]
-    fn bad(x: f64) -> u64 {
-        let b = x.to_bits();
-        let exp = b & 0x7ff0_0000_0000_0000;
-        let frac = b & 0x000f_ffff_ffff_ffff;
-        u64::from((exp == 0 && frac != 0) || exp == 0x7ff0_0000_0000_0000)
-    }
-
-    pub(super) struct Run {
-        sum: f64,
-        comp: f64,
-        sigma: f64,
-        flags: u64,
-    }
-
-    impl Run {
-        pub(super) fn new() -> Self {
-            Run {
-                sum: 0.0,
-                comp: 0.0,
-                sigma: 0.0,
-                flags: 0,
-            }
-        }
-        #[inline(always)]
-        pub(super) fn push(&mut self, x: f64) {
-            let (a, b) = if self.sum.abs() >= x.abs() {
-                (self.sum, x)
-            } else {
-                (x, self.sum)
-            };
-            let t = a + b;
-            let delta = (a - t) + b;
-            let c_new = self.comp + delta;
-            let scale = self.comp.abs() + delta.abs();
-            let incr = TWO_U * scale;
-            self.sigma += incr;
-            self.sigma += self.sigma * BUMP;
-            self.flags |= bad(x)
-                | bad(t)
-                | bad(delta)
-                | bad(c_new)
-                | u64::from(scale != 0.0 && incr == 0.0)
-                | u64::from(!self.sigma.is_finite());
-            self.comp = c_new;
-            self.sum = t;
-        }
-        #[inline(always)]
-        pub(super) fn inject(&mut self, g: f64) {
-            if g == 0.0 {
-                return;
-            }
-            if !matches!(g.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater))
-                || g.is_subnormal()
-            {
-                self.flags |= 1;
-                return;
-            }
-            self.sigma += g;
-            self.sigma += self.sigma * BUMP;
-            if !self.sigma.is_finite() || self.sigma < g {
-                self.flags |= 1;
-            }
-        }
-        #[inline(always)]
-        pub(super) fn finish(self) -> Option<f64> {
-            if self.flags != 0 || !self.sigma.is_finite() {
-                return None;
-            }
-            let (a, b) = if self.sum.abs() >= self.comp.abs() {
-                (self.sum, self.comp)
-            } else {
-                (self.comp, self.sum)
-            };
-            if (a != 0.0 && !a.is_normal()) || (b != 0.0 && !b.is_normal()) {
-                return None;
-            }
-            let result = a + b;
-            if !(result == 0.0 || result.is_normal()) {
-                return None;
-            }
-            let delta = (a - result) + b;
-            if !(delta == 0.0 || delta.is_normal()) {
-                return None;
-            }
-            if result == 0.0 {
-                return if self.sigma == 0.0 && delta == 0.0 {
-                    Some(0.0)
-                } else {
-                    None
-                };
-            }
-            let up = next_up(result);
-            let down = next_down(result);
-            if !up.is_finite() || !down.is_finite() {
-                return None;
-            }
-            let gap = ((up - result) * 0.5).min((result - down) * 0.5);
-            let raw = delta.abs() + self.sigma;
-            let err = if raw == 0.0 { 0.0 } else { next_up(raw) };
-            if err < gap { Some(result) } else { None }
-        }
-        #[inline(always)]
-        pub(super) fn prod(&mut self, a: f64, b: f64) {
-            self.flags |= bad(a) | bad(b);
-            let hi = a * b;
-            let lo = crate::eft::fma_f64(a, b, -hi);
-            self.flags |= bad(hi) | bad(lo);
-            self.push(hi);
-            if lo != 0.0 {
-                self.push(lo);
-            }
-        }
-        #[inline(always)]
-        pub(super) fn prod3(&mut self, a: f64, b: f64, c: f64) {
-            let hi = a * b;
-            let lo = crate::eft::fma_f64(a, b, -hi);
-            let h1 = hi * c;
-            let l1 = crate::eft::fma_f64(hi, c, -h1);
-            self.flags |= bad(a) | bad(b) | bad(c) | bad(hi) | bad(lo);
-            self.push(h1);
-            if l1 != 0.0 {
-                self.push(l1);
-            }
-            if lo != 0.0 {
-                let h2 = lo * c;
-                let l2 = crate::eft::fma_f64(lo, c, -h2);
-                self.flags |= bad(h2) | bad(l2);
-                self.push(h2);
-                if l2 != 0.0 {
-                    self.push(l2);
-                }
-            }
-        }
+/// The zero that `n` terms add up to. It is negative if all of them are, as in plain
+/// arithmetic.
+fn zero(n: usize, negative: impl Fn(usize) -> bool) -> f64 {
+    if n > 0 && (0..n).all(negative) {
+        -0.0
+    } else {
+        0.0
     }
 }
 
-/// Exactly rounded sum of the products of three factors.
-fn exact_dot3_tile(buf: &mut [f64], a: f64, b: f64, c: f64, k: &mut usize) {
+/// Whether each of these numbers is zero or not below `2^-300`. The errors of a product of
+/// three of them are multiples of `2^-1056`, so none of them can vanish.
+fn ordinary(numbers: &[&[f64]]) -> bool {
+    const SMALLEST: f64 = f64::from_bits((1023 - 300) << 52);
+    numbers.iter().all(|x| {
+        // Without an early end the loop runs on vectors.
+        let small = |x: &f64| (*x != 0.0) & (x.abs() < SMALLEST);
+        !x.iter().fold(false, |any, x| any | small(x))
+    })
+}
+
+/// The exact sum of `n` products of two or three factors, correctly rounded.
+fn exact_sum_of_products<const F: usize>(n: usize, term: &dyn Fn(usize) -> [f64; F]) -> f64 {
+    const BLOCK: usize = 64;
+    let mut sum = ReproAcc::new();
+    for start in (0..n).step_by(BLOCK) {
+        let len = BLOCK.min(n - start);
+        let mut factors = [[0.0; BLOCK]; F];
+        for k in 0..len {
+            for (column, factor) in factors.iter_mut().zip(term(start + k)) {
+                column[k] = factor;
+            }
+        }
+        if let [a, b] = &factors[..] {
+            sum.add_dot_slice(&a[..len], &b[..len]);
+            continue;
+        }
+        // The parts of all products, without those that are zero.
+        let mut parts = [0.0; 4 * BLOCK];
+        let mut used = 0;
+        for k in 0..len {
+            for part in split_product([factors[0][k], factors[1][k], factors[2][k]]) {
+                parts[used] = part;
+                used += usize::from(part != 0.0);
+            }
+        }
+        sum.add_slice(&parts[..used]);
+    }
+    sum.finalize()
+}
+
+/// Four numbers whose sum is the exact product of three, down to the smallest number.
+fn split_product(factors: [f64; 3]) -> [f64; 4] {
+    if factors.iter().any(|x| *x == 0.0 || !x.is_finite()) {
+        // Only the signs of the other factors matter, and they cannot overflow or vanish.
+        let special = |x: &f64| *x == 0.0 || !x.is_finite();
+        let [a, b, c] = factors.map(|x| if special(&x) { x } else { 1f64.copysign(x) });
+        return [a * b * c, 0.0, 0.0, 0.0];
+    }
+    // A product of two factors may leave the range in which the product of all three lies.
+    let scale = factors.map(frexp_exp);
+    let far = scale.iter().any(|e| !(-300..=300).contains(e));
+    let [mut a, mut b, mut c] = factors;
+    if far {
+        a = ldexp_f64(a, -scale[0]);
+        b = ldexp_f64(b, -scale[1]);
+        c = ldexp_f64(c, -scale[2]);
+    }
     let (hi, lo) = two_prod_fma(a, b);
-    let (h1, l1) = two_prod_fma(hi, c);
-    buf[*k] = h1;
-    buf[*k + 1] = l1;
-    *k += 2;
-    let (h2, l2) = two_prod_fma(lo, c);
-    buf[*k] = h2;
-    buf[*k + 1] = l2;
-    *k += 2;
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-mod certavx {
-    use core::arch::x86_64::*;
-
-    const U: f64 = f64::EPSILON * 0.5;
-    /// `vfpclasspd` mask: QNaN (0x01) | +Inf (0x08) | -Inf (0x10) | Denormal (0x20) | SNaN (0x80).
-    pub(super) const BAD_CLASS_IMM: i32 = 0xB9;
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    pub(super) unsafe fn badv(x: __m512d) -> u8 {
-        let b = _mm512_castpd_si512(x);
-        let abs = _mm512_and_si512(b, _mm512_set1_epi64(0x7fff_ffff_ffff_ffff));
-        let exp = _mm512_and_si512(b, _mm512_set1_epi64(0x7ff0_0000_0000_0000));
-        let zero = _mm512_setzero_si512();
-        let is_sub = _mm512_cmpeq_epi64_mask(exp, zero);
-        let nz = _mm512_cmpneq_epi64_mask(abs, zero);
-        let is_inf = _mm512_cmpeq_epi64_mask(exp, _mm512_set1_epi64(0x7ff0_0000_0000_0000));
-        (is_sub & nz) | is_inf
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq")]
-    #[inline]
-    pub(super) unsafe fn badv_dq(x: __m512d) -> u8 {
-        _mm512_fpclass_pd_mask::<BAD_CLASS_IMM>(x)
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    pub(super) unsafe fn flag(x: __m512d, flags: &mut u8) {
-        *flags |= unsafe { badv(x) };
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    pub(super) unsafe fn foldrun(
-        sum: __m512d,
-        comp: __m512d,
-        sigma: __m512d,
-    ) -> super::certlane::Run {
-        unsafe {
-            let mut sa = [0.0; 8];
-            let mut ca = [0.0; 8];
-            let mut ga = [0.0; 8];
-            _mm512_storeu_pd(sa.as_mut_ptr(), sum);
-            _mm512_storeu_pd(ca.as_mut_ptr(), comp);
-            _mm512_storeu_pd(ga.as_mut_ptr(), sigma);
-            let mut run = super::certlane::Run::new();
-            for k in 0..8 {
-                run.inject(ga[k]);
-                run.push(sa[k]);
-                run.push(ca[k]);
-            }
-            run
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    pub(super) unsafe fn push(
-        sum: &mut __m512d,
-        comp: &mut __m512d,
-        sigma: &mut __m512d,
-        flags: &mut u8,
-        x: __m512d,
-    ) {
-        unsafe {
-            let zero = _mm512_setzero_pd();
-            let sa = _mm512_abs_pd(*sum);
-            let xa = _mm512_abs_pd(x);
-            let ge = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(sa, xa);
-            let a = _mm512_mask_blend_pd(ge, x, *sum);
-            let b = _mm512_mask_blend_pd(ge, *sum, x);
-            let t = _mm512_add_pd(a, b);
-            let delta = _mm512_add_pd(_mm512_sub_pd(a, t), b);
-            let c_new = _mm512_add_pd(*comp, delta);
-            let scale = _mm512_add_pd(_mm512_abs_pd(*comp), _mm512_abs_pd(delta));
-            let incr = _mm512_mul_pd(_mm512_set1_pd(2.0 * U), scale);
-            let s_next = _mm512_add_pd(*sigma, incr);
-            let s_bumped = _mm512_fmadd_pd(s_next, _mm512_set1_pd(16.0 * U), s_next);
-            let uflow = _mm512_cmp_pd_mask::<_CMP_NEQ_OQ>(scale, zero)
-                & _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(incr, zero);
-            *flags |= badv(x) | badv(t) | badv(delta) | badv(c_new) | badv(s_bumped) | uflow;
-            *sigma = s_bumped;
-            *comp = c_new;
-            *sum = t;
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq")]
-    #[inline]
-    pub(super) unsafe fn push_dq(
-        sum: &mut __m512d,
-        comp: &mut __m512d,
-        sigma: &mut __m512d,
-        flags: &mut u8,
-        x: __m512d,
-    ) {
-        unsafe {
-            let zero = _mm512_setzero_pd();
-            let sa = _mm512_abs_pd(*sum);
-            let xa = _mm512_abs_pd(x);
-            let ge = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(sa, xa);
-            let a = _mm512_mask_blend_pd(ge, x, *sum);
-            let b = _mm512_mask_blend_pd(ge, *sum, x);
-            let t = _mm512_add_pd(a, b);
-            let delta = _mm512_add_pd(_mm512_sub_pd(a, t), b);
-            let c_new = _mm512_add_pd(*comp, delta);
-            let scale = _mm512_add_pd(_mm512_abs_pd(*comp), _mm512_abs_pd(delta));
-            let incr = _mm512_mul_pd(_mm512_set1_pd(2.0 * U), scale);
-            let s_next = _mm512_add_pd(*sigma, incr);
-            let s_bumped = _mm512_fmadd_pd(s_next, _mm512_set1_pd(16.0 * U), s_next);
-            let uflow = _mm512_cmp_pd_mask::<_CMP_NEQ_OQ>(scale, zero)
-                & _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(incr, zero);
-            *flags |= badv_dq(x)
-                | badv_dq(t)
-                | badv_dq(delta)
-                | badv_dq(c_new)
-                | badv_dq(s_bumped)
-                | uflow;
-            *sigma = s_bumped;
-            *comp = c_new;
-            *sum = t;
-        }
-    }
-}
-
-/// Exactly rounded weighted covariance.
-pub fn frame_exact_covariance(a: &[Row], b: &[Row], w: &[f64]) -> [[f64; 3]; 3] {
-    let n = a.len().min(b.len()).min(w.len());
-    let mut out = [[0.0; 3]; 3];
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 1 && have_avx512() {
-        let got = if have_avx512dq() {
-            unsafe { avx::exact_covariance_dq(a, b, w, n) }
-        } else {
-            unsafe { avx::exact_covariance(a, b, w, n) }
-        };
-        if let Some(h) = got {
-            return h;
-        }
-    }
-    for j in 0..3 {
-        for k in 0..3 {
-            let mut acc = ReproAcc::new();
-            let mut i = 0;
-            while i < n {
-                let end = (i + 64).min(n);
-                let mut buf = [0.0; 256];
-                let mut m = 0;
-                for t in i..end {
-                    exact_dot3_tile(&mut buf, w[t], a[t][j], b[t][k], &mut m);
-                }
-                acc.add_slice(&buf[..m]);
-                i = end;
-            }
-            out[j][k] = acc.finalize();
-        }
-    }
-    out
-}
-
-/// Exactly rounded kinetic energy of the IEEE terms `0.5 m_i |v_i|^2`.
-pub fn frame_exact_kinetic(m: &[f64], v: &[Row]) -> f64 {
-    let n = m.len().min(v.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 1 && have_avx512() {
-        let got = if have_avx512dq() {
-            unsafe { avx::exact_kinetic_dq(m, v, n) }
-        } else {
-            unsafe { avx::exact_kinetic(m, v, n) }
-        };
-        if let Some(x) = got {
-            return x;
-        }
-    }
-    exact_kinetic_by_acc(m, v, n)
-}
-
-fn exact_kinetic_by_acc(m: &[f64], v: &[Row], n: usize) -> f64 {
-    let mut acc = ReproAcc::new();
-    let mut i = 0;
-    while i < n {
-        let end = (i + 64).min(n);
-        let mut buf = [0.0; 768];
-        let mut k = 0;
-        for t in i..end {
-            let hm = 0.5 * m[t];
-            for &u in &v[t] {
-                exact_dot3_tile(&mut buf, hm, u, u, &mut k);
-            }
-        }
-        acc.add_slice(&buf[..k]);
-        i = end;
-    }
-    acc.finalize()
-}
-
-/// Exactly rounded sum of squared differences.
-pub fn frame_exact_sqdist(a: &[Row], b: &[Row]) -> f64 {
-    let n = a.len().min(b.len());
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 1 && have_avx512() {
-        let got = if have_avx512dq() {
-            unsafe { avx::exact_sqdist_dq(a, b, n) }
-        } else {
-            unsafe { avx::exact_sqdist(a, b, n) }
-        };
-        if let Some(x) = got {
-            return x;
-        }
-    }
-    let mut acc = ReproAcc::new();
-    let mut i = 0;
-    while i < n {
-        let end = (i + 64).min(n);
-        let mut xs = [0.0; 192];
-        let mut ys = [0.0; 192];
-        let mut k = 0;
-        for j in i..end {
-            for d in 0..3 {
-                let diff = a[j][d] - b[j][d];
-                xs[k] = diff;
-                ys[k] = diff;
-                k += 1;
-            }
-        }
-        acc.add_dot_slice(&xs[..k], &ys[..k]);
-        i = end;
-    }
-    acc.finalize()
-}
-
-#[allow(dead_code)]
-fn _keep_repro(x: f64) -> f64 {
-    let mut a = ReproAcc::new();
-    a.add(x);
-    a.finalize()
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-mod avx2 {
-    use super::Sum2;
-    use core::arch::x86_64::*;
-
-    /// One row of Dot2: `(s, c) += x * y` with `xe * y` added to `c`.
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    unsafe fn dot2_row(s: &mut __m256d, c: &mut __m256d, x: __m256d, xe: __m256d, y: __m256d) {
-        let h = _mm256_mul_pd(x, y);
-        let e = _mm256_fmadd_pd(xe, y, _mm256_fmsub_pd(x, y, h));
-        let t = _mm256_add_pd(*s, h);
-        let z = _mm256_sub_pd(t, *s);
-        let q = _mm256_add_pd(_mm256_sub_pd(*s, _mm256_sub_pd(t, z)), _mm256_sub_pd(h, z));
-        *c = _mm256_add_pd(*c, _mm256_add_pd(q, e));
-        *s = t;
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    fn two_sum(a: __m256d, b: __m256d) -> (__m256d, __m256d) {
-        let t = _mm256_add_pd(a, b);
-        let z = _mm256_sub_pd(t, a);
-        (
-            t,
-            _mm256_add_pd(_mm256_sub_pd(a, _mm256_sub_pd(t, z)), _mm256_sub_pd(b, z)),
-        )
-    }
-
-    /// One Dot2 step: `(s, c) += a * b`.
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    fn dot2_step(s: &mut __m256d, c: &mut __m256d, a: __m256d, b: __m256d) {
-        let h = _mm256_mul_pd(a, b);
-        let e = _mm256_fmsub_pd(a, b, h);
-        let (t, q) = two_sum(*s, h);
-        *c = _mm256_add_pd(*c, _mm256_add_pd(q, e));
-        *s = t;
-    }
-
-    /// Weighted centroid of a short frame: lane `d` of each row update is
-    /// `w_i r_i[d]`, so the lanes are the three outputs and need no fold.
-    #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn centroid_short(r: &[[f64; 3]], w: &[f64]) -> [f64; 3] {
-        unsafe {
-            let n = r.len();
-            let rp = r.as_ptr() as *const f64;
-            let three = _mm256_setr_epi64x(-1, -1, -1, 0);
-            let zero = _mm256_setzero_pd();
-            let (mut s0, mut c0, mut s1, mut c1) = (zero, zero, zero, zero);
-            let row = |i: usize| {
-                // Rows before the last may read the next row into lane 3, which no output uses.
-                let rr = if i + 1 < n {
-                    _mm256_loadu_pd(rp.add(3 * i))
-                } else {
-                    _mm256_maskload_pd(rp.add(3 * i), three)
-                };
-                (rr, _mm256_set1_pd(*w.get_unchecked(i)))
-            };
-            let mut i = 0usize;
-            while i + 2 <= n {
-                let (r0, w0) = row(i);
-                let (r1, w1) = row(i + 1);
-                dot2_step(&mut s0, &mut c0, w0, r0);
-                dot2_step(&mut s1, &mut c1, w1, r1);
-                i += 2;
-            }
-            if i < n {
-                let (r0, w0) = row(i);
-                dot2_step(&mut s0, &mut c0, w0, r0);
-            }
-            let (t, e) = two_sum(s0, s1);
-            let mut out = [0.0; 4];
-            _mm256_storeu_pd(
-                out.as_mut_ptr(),
-                _mm256_add_pd(t, _mm256_add_pd(_mm256_add_pd(c0, c1), e)),
-            );
-            [out[0], out[1], out[2]]
-        }
-    }
-
-    /// Weighted covariance of a short frame, one row at a time.
-    ///
-    /// Each row updates `H[0][0] .. H[1][0]`, `H[1][1] .. H[2][1]` and, in
-    /// lane 2 of a third accumulator, `H[2][2]`, so no lane needs a
-    /// horizontal fold.
-    #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn covariance_short(
-        a: &[[f64; 3]],
-        b: &[[f64; 3]],
-        w: &[f64],
-    ) -> [[f64; 3]; 3] {
-        unsafe {
-            let n = a.len();
-            let ap = a.as_ptr() as *const f64;
-            let bp = b.as_ptr() as *const f64;
-            let three = _mm256_setr_epi64x(-1, -1, -1, 0);
-            let zero = _mm256_setzero_pd();
-            let (mut s0, mut c0) = (zero, zero);
-            let (mut s1, mut c1) = (zero, zero);
-            let (mut s2, mut c2) = (zero, zero);
-            for i in 0..n {
-                let ar = _mm256_maskload_pd(ap.add(3 * i), three);
-                let br = _mm256_maskload_pd(bp.add(3 * i), three);
-                let wv = _mm256_set1_pd(*w.get_unchecked(i));
-                let wa = _mm256_mul_pd(wv, ar);
-                let we = _mm256_fmsub_pd(wv, ar, wa);
-                dot2_row(
-                    &mut s0,
-                    &mut c0,
-                    _mm256_permute4x64_pd::<0b01_00_00_00>(wa),
-                    _mm256_permute4x64_pd::<0b01_00_00_00>(we),
-                    _mm256_permute4x64_pd::<0b00_10_01_00>(br),
-                );
-                dot2_row(
-                    &mut s1,
-                    &mut c1,
-                    _mm256_permute4x64_pd::<0b10_10_01_01>(wa),
-                    _mm256_permute4x64_pd::<0b10_10_01_01>(we),
-                    _mm256_permute4x64_pd::<0b01_00_10_01>(br),
-                );
-                dot2_row(&mut s2, &mut c2, wa, we, br);
-            }
-            let mut hs = [0.0; 12];
-            let mut hc = [0.0; 12];
-            _mm256_storeu_pd(hs.as_mut_ptr(), s0);
-            _mm256_storeu_pd(hs.as_mut_ptr().add(4), s1);
-            _mm256_storeu_pd(hs.as_mut_ptr().add(8), s2);
-            _mm256_storeu_pd(hc.as_mut_ptr(), c0);
-            _mm256_storeu_pd(hc.as_mut_ptr().add(4), c1);
-            _mm256_storeu_pd(hc.as_mut_ptr().add(8), c2);
-            let v = |t: usize| Sum2::from_parts(hs[t], hc[t]).value();
-            [[v(0), v(1), v(2)], [v(3), v(4), v(5)], [v(6), v(7), v(10)]]
-        }
-    }
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-mod avx {
-    use super::*;
-    use core::arch::x86_64::*;
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn load8(p: *const f64) -> (__m512d, __m512d, __m512d) {
-        unsafe {
-            let v0 = _mm512_loadu_pd(p);
-            let v1 = _mm512_loadu_pd(p.add(8));
-            let v2 = _mm512_loadu_pd(p.add(16));
-            deint(v0, v1, v2)
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn deint4_256(v0: __m256d, v1: __m256d, v2: __m256d) -> (__m256d, __m256d, __m256d) {
-        let t0 = _mm256_permute4x64_pd::<0b10_01_11_00>(v0);
-        let t2 = _mm256_permute4x64_pd::<0b10_01_11_00>(v2);
-        let u0 = _mm256_unpacklo_pd(v1, t2);
-        let u1 = _mm256_unpackhi_pd(v1, t2);
-        let x = _mm256_permute2f128_pd::<0x30>(t0, u0);
-        let yz = _mm256_permute2f128_pd::<0x21>(t0, v1);
-        let yzp = _mm256_permute4x64_pd::<0b11_01_10_00>(yz);
-        let y = _mm256_permute2f128_pd::<0x30>(yzp, u1);
-        let z = _mm256_permute2f128_pd::<0x21>(yzp, t2);
-        (x, y, z)
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn load4_256(p: *const f64) -> (__m256d, __m256d, __m256d) {
-        unsafe {
-            let v0 = _mm256_loadu_pd(p);
-            let v1 = _mm256_loadu_pd(p.add(4));
-            let v2 = _mm256_loadu_pd(p.add(8));
-            deint4_256(v0, v1, v2)
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn merge512(s0: __m512d, c0: __m512d, s1: __m512d, c1: __m512d) -> (__m512d, __m512d) {
-        let t = _mm512_add_pd(s0, s1);
-        let bb = _mm512_sub_pd(t, s0);
-        let e = _mm512_add_pd(
-            _mm512_sub_pd(s0, _mm512_sub_pd(t, bb)),
-            _mm512_sub_pd(s1, bb),
-        );
-        (t, _mm512_add_pd(_mm512_add_pd(c0, c1), e))
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn merge256(s0: __m256d, c0: __m256d, s1: __m256d, c1: __m256d) -> (__m256d, __m256d) {
-        let t = _mm256_add_pd(s0, s1);
-        let bb = _mm256_sub_pd(t, s0);
-        let e = _mm256_add_pd(
-            _mm256_sub_pd(s0, _mm256_sub_pd(t, bb)),
-            _mm256_sub_pd(s1, bb),
-        );
-        (t, _mm256_add_pd(_mm256_add_pd(c0, c1), e))
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn merge128(s0: __m128d, c0: __m128d, s1: __m128d, c1: __m128d) -> (__m128d, __m128d) {
-        let t = _mm_add_pd(s0, s1);
-        let bb = _mm_sub_pd(t, s0);
-        let e = _mm_add_pd(_mm_sub_pd(s0, _mm_sub_pd(t, bb)), _mm_sub_pd(s1, bb));
-        (t, _mm_add_pd(_mm_add_pd(c0, c1), e))
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn fold128(t: __m128d, cc: __m128d) -> Sum2 {
-        let t0 = _mm_cvtsd_f64(t);
-        let t1 = _mm_cvtsd_f64(_mm_unpackhi_pd(t, t));
-        let c0 = _mm_cvtsd_f64(cc);
-        let c1 = _mm_cvtsd_f64(_mm_unpackhi_pd(cc, cc));
-        let (u, eu) = two_sum(t0, t1);
-        Sum2::from_parts(u, (c0 + c1) + eu)
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn fold256(s: __m256d, c: __m256d) -> Sum2 {
-        unsafe {
-            let (t, cc) = merge128(
-                _mm256_castpd256_pd128(s),
-                _mm256_castpd256_pd128(c),
-                _mm256_extractf128_pd::<1>(s),
-                _mm256_extractf128_pd::<1>(c),
-            );
-            fold128(t, cc)
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn fold(s: __m512d, c: __m512d) -> Sum2 {
-        let sl = _mm512_castpd512_pd256(s);
-        let sh = _mm512_extractf64x4_pd::<1>(s);
-        let cl = _mm512_castpd512_pd256(c);
-        let ch = _mm512_extractf64x4_pd::<1>(c);
-        let (s2, c2) = unsafe { merge256(sl, cl, sh, ch) };
-        unsafe { fold256(s2, c2) }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn transpose4_256(v: [__m256d; 4]) -> [__m256d; 4] {
-        let t0 = _mm256_unpacklo_pd(v[0], v[1]);
-        let t1 = _mm256_unpackhi_pd(v[0], v[1]);
-        let t2 = _mm256_unpacklo_pd(v[2], v[3]);
-        let t3 = _mm256_unpackhi_pd(v[2], v[3]);
-        [
-            _mm256_permute2f128_pd::<0x20>(t0, t2),
-            _mm256_permute2f128_pd::<0x20>(t1, t3),
-            _mm256_permute2f128_pd::<0x31>(t0, t2),
-            _mm256_permute2f128_pd::<0x31>(t1, t3),
-        ]
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn fold4_256(s: [__m256d; 4], c: [__m256d; 4]) -> [Sum2; 4] {
-        unsafe {
-            let st = transpose4_256(s);
-            let ct = transpose4_256(c);
-            let (s01, c01) = merge256(st[0], ct[0], st[1], ct[1]);
-            let (s23, c23) = merge256(st[2], ct[2], st[3], ct[3]);
-            let (sr, cr) = merge256(s01, c01, s23, c23);
-            let mut sa = [0.0; 4];
-            let mut ca = [0.0; 4];
-            _mm256_storeu_pd(sa.as_mut_ptr(), sr);
-            _mm256_storeu_pd(ca.as_mut_ptr(), cr);
-            [
-                Sum2::from_parts(sa[0], ca[0]),
-                Sum2::from_parts(sa[1], ca[1]),
-                Sum2::from_parts(sa[2], ca[2]),
-                Sum2::from_parts(sa[3], ca[3]),
-            ]
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn fold4_512(s: [__m512d; 4], c: [__m512d; 4]) -> [Sum2; 4] {
-        unsafe {
-            let (s0, c0) = merge256(
-                _mm512_castpd512_pd256(s[0]),
-                _mm512_castpd512_pd256(c[0]),
-                _mm512_extractf64x4_pd::<1>(s[0]),
-                _mm512_extractf64x4_pd::<1>(c[0]),
-            );
-            let (s1, c1) = merge256(
-                _mm512_castpd512_pd256(s[1]),
-                _mm512_castpd512_pd256(c[1]),
-                _mm512_extractf64x4_pd::<1>(s[1]),
-                _mm512_extractf64x4_pd::<1>(c[1]),
-            );
-            let (s2, c2) = merge256(
-                _mm512_castpd512_pd256(s[2]),
-                _mm512_castpd512_pd256(c[2]),
-                _mm512_extractf64x4_pd::<1>(s[2]),
-                _mm512_extractf64x4_pd::<1>(c[2]),
-            );
-            let (s3, c3) = merge256(
-                _mm512_castpd512_pd256(s[3]),
-                _mm512_castpd512_pd256(c[3]),
-                _mm512_extractf64x4_pd::<1>(s[3]),
-                _mm512_extractf64x4_pd::<1>(c[3]),
-            );
-            fold4_256([s0, s1, s2, s3], [c0, c1, c2, c3])
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn step_prod(s: &mut __m512d, c: &mut __m512d, a: __m512d, b: __m512d) {
-        let h = _mm512_mul_pd(a, b);
-        let e = _mm512_fmsub_pd(a, b, h);
-        let t = _mm512_add_pd(*s, h);
-        let z = _mm512_sub_pd(t, *s);
-        let q = _mm512_add_pd(_mm512_sub_pd(*s, _mm512_sub_pd(t, z)), _mm512_sub_pd(h, z));
-        *c = _mm512_add_pd(*c, _mm512_add_pd(q, e));
-        *s = t;
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn step_add(s: &mut __m512d, c: &mut __m512d, a: __m512d) {
-        let t = _mm512_add_pd(*s, a);
-        let bb = _mm512_sub_pd(t, *s);
-        let e = _mm512_add_pd(
-            _mm512_sub_pd(*s, _mm512_sub_pd(t, bb)),
-            _mm512_sub_pd(a, bb),
-        );
-        *c = _mm512_add_pd(*c, e);
-        *s = t;
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn mean_n12_sum2<const DIV: bool>(a0: __m256d, a1: __m256d, a2: __m256d) -> f64 {
-        unsafe {
-            let t0 = _mm256_add_pd(a0, a1);
-            let b0 = _mm256_sub_pd(t0, a0);
-            let e0 = _mm256_add_pd(
-                _mm256_sub_pd(a0, _mm256_sub_pd(t0, b0)),
-                _mm256_sub_pd(a1, b0),
-            );
-            let t1 = _mm256_add_pd(t0, a2);
-            let b1 = _mm256_sub_pd(t1, t0);
-            let e1 = _mm256_add_pd(
-                _mm256_sub_pd(t0, _mm256_sub_pd(t1, b1)),
-                _mm256_sub_pd(a2, b1),
-            );
-            let sum = fold256(t1, _mm256_add_pd(e0, e1)).value();
-            if DIV { sum / 12.0 } else { sum }
-        }
-    }
-
-    /// The last `k` of the `n >= 8` values at `p` in the top `k` lanes, the
-    /// others zero. A masked load of the first `k` lanes reaches past the
-    /// slice, and past a page that costs it an assist.
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn tail(p: *const f64, n: usize, k: usize) -> __m512d {
-        unsafe { _mm512_maskz_mov_pd((0xff00u16 >> k) as u8, _mm512_loadu_pd(p.add(n - 8))) }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn mean_impl<const DIV: bool>(x: &[f64]) -> f64 {
-        unsafe {
-            let n = x.len();
-            let p = x.as_ptr();
-            let fin = |v: f64| if DIV { v / (n as i64) as f64 } else { v };
-            if n == 12 {
-                return mean_n12_sum2::<DIV>(
-                    _mm256_loadu_pd(p),
-                    _mm256_loadu_pd(p.add(4)),
-                    _mm256_loadu_pd(p.add(8)),
-                );
-            }
-            if n <= 16 {
-                if n == 8 {
-                    let a0 = _mm256_loadu_pd(p);
-                    let a1 = _mm256_loadu_pd(p.add(4));
-                    let t = _mm256_add_pd(a0, a1);
-                    let b = _mm256_sub_pd(t, a0);
-                    let e =
-                        _mm256_add_pd(_mm256_sub_pd(a0, _mm256_sub_pd(t, b)), _mm256_sub_pd(a1, b));
-                    return fin(fold256(t, e).value());
-                }
-                let s0 = _mm512_loadu_pd(p);
-                let a1 = tail(p, n, n - 8);
-                let t = _mm512_add_pd(s0, a1);
-                let bb = _mm512_sub_pd(t, s0);
-                let e = _mm512_add_pd(
-                    _mm512_sub_pd(s0, _mm512_sub_pd(t, bb)),
-                    _mm512_sub_pd(a1, bb),
-                );
-                return fin(fold(t, e).value());
-            }
-            if n <= 32 {
-                if n == 24 {
-                    let a0 = _mm512_loadu_pd(p);
-                    let a1 = _mm512_loadu_pd(p.add(8));
-                    let a2 = _mm512_loadu_pd(p.add(16));
-                    let t0 = _mm512_add_pd(a0, a1);
-                    let b0 = _mm512_sub_pd(t0, a0);
-                    let e0 = _mm512_add_pd(
-                        _mm512_sub_pd(a0, _mm512_sub_pd(t0, b0)),
-                        _mm512_sub_pd(a1, b0),
-                    );
-                    let t1 = _mm512_add_pd(t0, a2);
-                    let b1 = _mm512_sub_pd(t1, t0);
-                    let e1 = _mm512_add_pd(
-                        _mm512_sub_pd(t0, _mm512_sub_pd(t1, b1)),
-                        _mm512_sub_pd(a2, b1),
-                    );
-                    return fin(fold(t1, _mm512_add_pd(e0, e1)).value());
-                }
-                let mut s0 = _mm512_loadu_pd(p);
-                let mut s1 = _mm512_loadu_pd(p.add(8));
-                let c0;
-                let mut c1 = _mm512_setzero_pd();
-                if n >= 24 {
-                    let a2 = _mm512_loadu_pd(p.add(16));
-                    let t = _mm512_add_pd(s0, a2);
-                    let bb = _mm512_sub_pd(t, s0);
-                    c0 = _mm512_add_pd(
-                        _mm512_sub_pd(s0, _mm512_sub_pd(t, bb)),
-                        _mm512_sub_pd(a2, bb),
-                    );
-                    s0 = t;
-                    if n > 24 {
-                        let a3 = tail(p, n, n - 24);
-                        let t1 = _mm512_add_pd(s1, a3);
-                        let bb1 = _mm512_sub_pd(t1, s1);
-                        c1 = _mm512_add_pd(
-                            _mm512_sub_pd(s1, _mm512_sub_pd(t1, bb1)),
-                            _mm512_sub_pd(a3, bb1),
-                        );
-                        s1 = t1;
-                    }
-                } else {
-                    let a2 = tail(p, n, n - 16);
-                    let t = _mm512_add_pd(s0, a2);
-                    let bb = _mm512_sub_pd(t, s0);
-                    c0 = _mm512_add_pd(
-                        _mm512_sub_pd(s0, _mm512_sub_pd(t, bb)),
-                        _mm512_sub_pd(a2, bb),
-                    );
-                    s0 = t;
-                }
-                let (s, c) = merge512(s0, c0, s1, c1);
-                return fin(fold(s, c).value());
-            }
-            let mut s0 = _mm512_loadu_pd(p);
-            let mut s1 = _mm512_loadu_pd(p.add(8));
-            let mut s2 = _mm512_loadu_pd(p.add(16));
-            let mut s3 = _mm512_loadu_pd(p.add(24));
-            let mut c0 = _mm512_setzero_pd();
-            let mut c1 = _mm512_setzero_pd();
-            let mut c2 = _mm512_setzero_pd();
-            let mut c3 = _mm512_setzero_pd();
-            let mut i = 32usize;
-            while i + 32 <= n {
-                step_add(&mut s0, &mut c0, _mm512_loadu_pd(p.add(i)));
-                step_add(&mut s1, &mut c1, _mm512_loadu_pd(p.add(i + 8)));
-                step_add(&mut s2, &mut c2, _mm512_loadu_pd(p.add(i + 16)));
-                step_add(&mut s3, &mut c3, _mm512_loadu_pd(p.add(i + 24)));
-                i += 32;
-            }
-            if i + 16 <= n {
-                step_add(&mut s0, &mut c0, _mm512_loadu_pd(p.add(i)));
-                step_add(&mut s1, &mut c1, _mm512_loadu_pd(p.add(i + 8)));
-                i += 16;
-            }
-            if i + 8 <= n {
-                step_add(&mut s2, &mut c2, _mm512_loadu_pd(p.add(i)));
-                i += 8;
-            }
-            if i < n {
-                step_add(&mut s3, &mut c3, tail(p, n, n - i));
-            }
-            let (s02, c02) = merge512(s0, c0, s2, c2);
-            let (s13, c13) = merge512(s1, c1, s3, c3);
-            let (s, c) = merge512(s02, c02, s13, c13);
-            fin(fold(s, c).value())
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn add_prod_fma(acc: &mut Sum2, a: f64, b: f64) {
-        let h = a * b;
-        let r = crate::eft::fma_f64(a, b, -h);
-        let (t, q) = two_sum(acc.raw_sum(), h);
-        *acc = Sum2::from_parts(t, acc.raw_comp() + (q + r));
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn centroid(r: &[[f64; 3]], w: &[f64]) -> [f64; 3] {
-        unsafe {
-            let n = r.len();
-            let rp = r.as_ptr() as *const f64;
-            let wp = w.as_ptr();
-            if n < 8 {
-                if n >= 4 {
-                    let ww = _mm256_loadu_pd(wp);
-                    let w0 = _mm256_permute4x64_pd::<0b01_00_00_00>(ww);
-                    let w1 = _mm256_permute4x64_pd::<0b10_10_01_01>(ww);
-                    let w2 = _mm256_permute4x64_pd::<0b11_11_11_10>(ww);
-                    let v0 = _mm256_loadu_pd(rp);
-                    let v1 = _mm256_loadu_pd(rp.add(4));
-                    let v2 = _mm256_loadu_pd(rp.add(8));
-                    let s0 = _mm256_mul_pd(w0, v0);
-                    let c0 = _mm256_fmsub_pd(w0, v0, s0);
-                    let s1 = _mm256_mul_pd(w1, v1);
-                    let c1 = _mm256_fmsub_pd(w1, v1, s1);
-                    let s2 = _mm256_mul_pd(w2, v2);
-                    let c2 = _mm256_fmsub_pd(w2, v2, s2);
-                    let (sx, sy, sz) = deint4_256(s0, s1, s2);
-                    let (cx, cy, cz) = deint4_256(c0, c1, c2);
-                    let mut acc = [fold256(sx, cx), fold256(sy, cy), fold256(sz, cz)];
-                    let mut i = 4usize;
-                    while i < n {
-                        let wi = *wp.add(i);
-                        add_prod_fma(&mut acc[0], wi, r[i][0]);
-                        add_prod_fma(&mut acc[1], wi, r[i][1]);
-                        add_prod_fma(&mut acc[2], wi, r[i][2]);
-                        i += 1;
-                    }
-                    return [acc[0].value(), acc[1].value(), acc[2].value()];
-                }
-                let mut acc = [Sum2::new(); 3];
-                for (i, row) in r.iter().enumerate().take(n) {
-                    let wi = *wp.add(i);
-                    add_prod_fma(&mut acc[0], wi, row[0]);
-                    add_prod_fma(&mut acc[1], wi, row[1]);
-                    add_prod_fma(&mut acc[2], wi, row[2]);
-                }
-                return [acc[0].value(), acc[1].value(), acc[2].value()];
-            }
-            let i0 = _mm512_setr_epi64(0, 0, 0, 1, 1, 1, 2, 2);
-            let i1 = _mm512_setr_epi64(2, 3, 3, 3, 4, 4, 4, 5);
-            let i2 = _mm512_setr_epi64(5, 5, 6, 6, 6, 7, 7, 7);
-            let ww = _mm512_loadu_pd(wp);
-            let w0 = _mm512_permutexvar_pd(i0, ww);
-            let w1 = _mm512_permutexvar_pd(i1, ww);
-            let w2 = _mm512_permutexvar_pd(i2, ww);
-            let v0 = _mm512_loadu_pd(rp);
-            let v1 = _mm512_loadu_pd(rp.add(8));
-            let v2 = _mm512_loadu_pd(rp.add(16));
-            let mut s0 = _mm512_mul_pd(w0, v0);
-            let mut c0 = _mm512_fmsub_pd(w0, v0, s0);
-            let mut s1 = _mm512_mul_pd(w1, v1);
-            let mut c1 = _mm512_fmsub_pd(w1, v1, s1);
-            let mut s2 = _mm512_mul_pd(w2, v2);
-            let mut c2 = _mm512_fmsub_pd(w2, v2, s2);
-            let mut i = 8usize;
-            while i + 8 <= n {
-                let ww = _mm512_loadu_pd(wp.add(i));
-                let w0 = _mm512_permutexvar_pd(i0, ww);
-                let w1 = _mm512_permutexvar_pd(i1, ww);
-                let w2 = _mm512_permutexvar_pd(i2, ww);
-                step_prod(&mut s0, &mut c0, w0, _mm512_loadu_pd(rp.add(3 * i)));
-                step_prod(&mut s1, &mut c1, w1, _mm512_loadu_pd(rp.add(3 * i + 8)));
-                step_prod(&mut s2, &mut c2, w2, _mm512_loadu_pd(rp.add(3 * i + 16)));
-                i += 8;
-            }
-            let (sx0, sy0, sz0) = deint(s0, s1, s2);
-            let (cx0, cy0, cz0) = deint(c0, c1, c2);
-            let mut acc = [fold(sx0, cx0), fold(sy0, cy0), fold(sz0, cz0)];
-            while i < n {
-                let wi = *wp.add(i);
-                add_prod_fma(&mut acc[0], wi, r[i][0]);
-                add_prod_fma(&mut acc[1], wi, r[i][1]);
-                add_prod_fma(&mut acc[2], wi, r[i][2]);
-                i += 1;
-            }
-            [acc[0].value(), acc[1].value(), acc[2].value()]
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn deint(v0: __m512d, v1: __m512d, v2: __m512d) -> (__m512d, __m512d, __m512d) {
-        let x01 = _mm512_permutex2var_pd(v0, _mm512_setr_epi64(0, 3, 6, 9, 12, 15, 0, 0), v1);
-        let x = _mm512_mask_permutexvar_pd(
-            x01,
-            0b1100_0000,
-            _mm512_setr_epi64(0, 0, 0, 0, 0, 0, 2, 5),
-            v2,
-        );
-        let y01 = _mm512_permutex2var_pd(v0, _mm512_setr_epi64(1, 4, 7, 10, 13, 0, 0, 0), v1);
-        let y = _mm512_mask_permutexvar_pd(
-            y01,
-            0b1110_0000,
-            _mm512_setr_epi64(0, 0, 0, 0, 0, 0, 3, 6),
-            v2,
-        );
-        let z01 = _mm512_permutex2var_pd(v0, _mm512_setr_epi64(2, 5, 8, 11, 14, 0, 0, 0), v1);
-        let z = _mm512_mask_permutexvar_pd(
-            z01,
-            0b1110_0000,
-            _mm512_setr_epi64(0, 0, 0, 0, 0, 1, 4, 7),
-            v2,
-        );
-        (x, y, z)
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn centered_cov(
-        a: &[[f64; 3]],
-        b: &[[f64; 3]],
-        w: &[f64],
-        ca: [f64; 3],
-        cb: [f64; 3],
-        n: usize,
-    ) -> [[f64; 3]; 3] {
-        unsafe {
-            let ap = a.as_ptr() as *const f64;
-            let bp = b.as_ptr() as *const f64;
-            let wp = w.as_ptr();
-            let mut s = [[_mm512_setzero_pd(); 3]; 3];
-            let mut c = [[_mm512_setzero_pd(); 3]; 3];
-            let ca0 = _mm512_set1_pd(ca[0]);
-            let ca1 = _mm512_set1_pd(ca[1]);
-            let ca2 = _mm512_set1_pd(ca[2]);
-            let cb0 = _mm512_set1_pd(cb[0]);
-            let cb1 = _mm512_set1_pd(cb[1]);
-            let cb2 = _mm512_set1_pd(cb[2]);
-            let mut i = 0usize;
-            if n >= 8 {
-                let (ax, ay, az) = load8(ap);
-                let (bx, by, bz) = load8(bp);
-                let ww = _mm512_loadu_pd(wp);
-                let aa = [
-                    _mm512_sub_pd(ax, ca0),
-                    _mm512_sub_pd(ay, ca1),
-                    _mm512_sub_pd(az, ca2),
-                ];
-                let bb = [
-                    _mm512_sub_pd(bx, cb0),
-                    _mm512_sub_pd(by, cb1),
-                    _mm512_sub_pd(bz, cb2),
-                ];
-                for j in 0..3 {
-                    let wa = _mm512_mul_pd(ww, aa[j]);
-                    let wa_e = _mm512_fmsub_pd(ww, aa[j], wa);
-                    for k in 0..3 {
-                        let h = _mm512_mul_pd(wa, bb[k]);
-                        let e = _mm512_fmadd_pd(wa_e, bb[k], _mm512_fmsub_pd(wa, bb[k], h));
-                        s[j][k] = h;
-                        c[j][k] = e;
-                    }
-                }
-                i = 8;
-            }
-            while i + 8 <= n {
-                let (ax, ay, az) = load8(ap.add(3 * i));
-                let (bx, by, bz) = load8(bp.add(3 * i));
-                let ww = _mm512_loadu_pd(wp.add(i));
-                let aa = [
-                    _mm512_sub_pd(ax, ca0),
-                    _mm512_sub_pd(ay, ca1),
-                    _mm512_sub_pd(az, ca2),
-                ];
-                let bb = [
-                    _mm512_sub_pd(bx, cb0),
-                    _mm512_sub_pd(by, cb1),
-                    _mm512_sub_pd(bz, cb2),
-                ];
-                for j in 0..3 {
-                    let wa = _mm512_mul_pd(ww, aa[j]);
-                    let wa_e = _mm512_fmsub_pd(ww, aa[j], wa);
-                    for k in 0..3 {
-                        let h = _mm512_mul_pd(wa, bb[k]);
-                        let e = _mm512_fmadd_pd(wa_e, bb[k], _mm512_fmsub_pd(wa, bb[k], h));
-                        let t = _mm512_add_pd(s[j][k], h);
-                        let z = _mm512_sub_pd(t, s[j][k]);
-                        let q = _mm512_add_pd(
-                            _mm512_sub_pd(s[j][k], _mm512_sub_pd(t, z)),
-                            _mm512_sub_pd(h, z),
-                        );
-                        c[j][k] = _mm512_add_pd(c[j][k], _mm512_add_pd(q, e));
-                        s[j][k] = t;
-                    }
-                }
-                i += 8;
-            }
-            let r0 = fold4_512(
-                [s[0][0], s[0][1], s[0][2], s[1][0]],
-                [c[0][0], c[0][1], c[0][2], c[1][0]],
-            );
-            let r1 = fold4_512(
-                [s[1][1], s[1][2], s[2][0], s[2][1]],
-                [c[1][1], c[1][2], c[2][0], c[2][1]],
-            );
-            let mut acc = [
-                [r0[0], r0[1], r0[2]],
-                [r0[3], r1[0], r1[1]],
-                [r1[2], r1[3], fold(s[2][2], c[2][2])],
-            ];
-            while i < n {
-                let wi = *wp.add(i);
-                for j in 0..3 {
-                    let da = a[i][j] - ca[j];
-                    let wa = wi * da;
-                    let wa_e = crate::eft::fma_f64(wi, da, -wa);
-                    for k in 0..3 {
-                        let db = b[i][k] - cb[k];
-                        add_prod_fma(&mut acc[j][k], wa, db);
-                        acc[j][k].add(wa_e * db);
-                    }
-                }
-                i += 1;
-            }
-            [
-                [acc[0][0].value(), acc[0][1].value(), acc[0][2].value()],
-                [acc[1][0].value(), acc[1][1].value(), acc[1][2].value()],
-                [acc[2][0].value(), acc[2][1].value(), acc[2][2].value()],
-            ]
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn covariance(a: &[[f64; 3]], b: &[[f64; 3]], w: &[f64]) -> [[f64; 3]; 3] {
-        unsafe {
-            let n = a.len();
-            let ap = a.as_ptr() as *const f64;
-            let bp = b.as_ptr() as *const f64;
-            let wp = w.as_ptr();
-            if n < 8 {
-                if n >= 4 {
-                    let (ax, ay, az) = load4_256(ap);
-                    let (bx, by, bz) = load4_256(bp);
-                    let ww = _mm256_loadu_pd(wp);
-                    let aa = [ax, ay, az];
-                    let bb = [bx, by, bz];
-                    let mut s = [[_mm256_setzero_pd(); 3]; 3];
-                    let mut c = [[_mm256_setzero_pd(); 3]; 3];
-                    for j in 0..3 {
-                        let wa = _mm256_mul_pd(ww, aa[j]);
-                        let wa_e = _mm256_fmsub_pd(ww, aa[j], wa);
-                        for k in 0..3 {
-                            let h = _mm256_mul_pd(wa, bb[k]);
-                            let e = _mm256_fmadd_pd(wa_e, bb[k], _mm256_fmsub_pd(wa, bb[k], h));
-                            s[j][k] = h;
-                            c[j][k] = e;
-                        }
-                    }
-                    let r0 = fold4_256(
-                        [s[0][0], s[0][1], s[0][2], s[1][0]],
-                        [c[0][0], c[0][1], c[0][2], c[1][0]],
-                    );
-                    let r1 = fold4_256(
-                        [s[1][1], s[1][2], s[2][0], s[2][1]],
-                        [c[1][1], c[1][2], c[2][0], c[2][1]],
-                    );
-                    let mut acc = [
-                        [r0[0], r0[1], r0[2]],
-                        [r0[3], r1[0], r1[1]],
-                        [r1[2], r1[3], fold256(s[2][2], c[2][2])],
-                    ];
-                    let mut t = 4usize;
-                    while t < n {
-                        let wt = *wp.add(t);
-                        for j in 0..3 {
-                            let aj = a[t][j];
-                            let wa = wt * aj;
-                            let wa_e = crate::eft::fma_f64(wt, aj, -wa);
-                            for k in 0..3 {
-                                let bk = b[t][k];
-                                add_prod_fma(&mut acc[j][k], wa, bk);
-                                acc[j][k].add(wa_e * bk);
-                            }
-                        }
-                        t += 1;
-                    }
-                    return [
-                        [acc[0][0].value(), acc[0][1].value(), acc[0][2].value()],
-                        [acc[1][0].value(), acc[1][1].value(), acc[1][2].value()],
-                        [acc[2][0].value(), acc[2][1].value(), acc[2][2].value()],
-                    ];
-                }
-                let mut acc = [[Sum2::new(); 3]; 3];
-                for t in 0..n {
-                    let wt = *wp.add(t);
-                    for j in 0..3 {
-                        let aj = a[t][j];
-                        let wa = wt * aj;
-                        let wa_e = crate::eft::fma_f64(wt, aj, -wa);
-                        for k in 0..3 {
-                            let bk = b[t][k];
-                            add_prod_fma(&mut acc[j][k], wa, bk);
-                            acc[j][k].add(wa_e * bk);
-                        }
-                    }
-                }
-                return [
-                    [acc[0][0].value(), acc[0][1].value(), acc[0][2].value()],
-                    [acc[1][0].value(), acc[1][1].value(), acc[1][2].value()],
-                    [acc[2][0].value(), acc[2][1].value(), acc[2][2].value()],
-                ];
-            }
-            let (ax, ay, az) = load8(ap);
-            let (bx, by, bz) = load8(bp);
-            let ww = _mm512_loadu_pd(wp);
-            let aa = [ax, ay, az];
-            let bb = [bx, by, bz];
-            let mut s = [[_mm512_setzero_pd(); 3]; 3];
-            let mut c = [[_mm512_setzero_pd(); 3]; 3];
-            for j in 0..3 {
-                let wa = _mm512_mul_pd(ww, aa[j]);
-                let wa_e = _mm512_fmsub_pd(ww, aa[j], wa);
-                for k in 0..3 {
-                    let h = _mm512_mul_pd(wa, bb[k]);
-                    let e = _mm512_fmadd_pd(wa_e, bb[k], _mm512_fmsub_pd(wa, bb[k], h));
-                    s[j][k] = h;
-                    c[j][k] = e;
-                }
-            }
-            let mut i = 8usize;
-            while i + 8 <= n {
-                let (ax, ay, az) = load8(ap.add(3 * i));
-                let (bx, by, bz) = load8(bp.add(3 * i));
-                let ww = _mm512_loadu_pd(wp.add(i));
-                let aa = [ax, ay, az];
-                let bb = [bx, by, bz];
-                for j in 0..3 {
-                    let wa = _mm512_mul_pd(ww, aa[j]);
-                    let wa_e = _mm512_fmsub_pd(ww, aa[j], wa);
-                    for k in 0..3 {
-                        let h = _mm512_mul_pd(wa, bb[k]);
-                        let e = _mm512_fmadd_pd(wa_e, bb[k], _mm512_fmsub_pd(wa, bb[k], h));
-                        let t = _mm512_add_pd(s[j][k], h);
-                        let z = _mm512_sub_pd(t, s[j][k]);
-                        let q = _mm512_add_pd(
-                            _mm512_sub_pd(s[j][k], _mm512_sub_pd(t, z)),
-                            _mm512_sub_pd(h, z),
-                        );
-                        c[j][k] = _mm512_add_pd(c[j][k], _mm512_add_pd(q, e));
-                        s[j][k] = t;
-                    }
-                }
-                i += 8;
-            }
-            let r0 = fold4_512(
-                [s[0][0], s[0][1], s[0][2], s[1][0]],
-                [c[0][0], c[0][1], c[0][2], c[1][0]],
-            );
-            let r1 = fold4_512(
-                [s[1][1], s[1][2], s[2][0], s[2][1]],
-                [c[1][1], c[1][2], c[2][0], c[2][1]],
-            );
-            let mut acc = [
-                [r0[0], r0[1], r0[2]],
-                [r0[3], r1[0], r1[1]],
-                [r1[2], r1[3], fold(s[2][2], c[2][2])],
-            ];
-            while i < n {
-                let wi = *wp.add(i);
-                for j in 0..3 {
-                    let aj = a[i][j];
-                    let wa = wi * aj;
-                    let wa_e = crate::eft::fma_f64(wi, aj, -wa);
-                    for k in 0..3 {
-                        let bk = b[i][k];
-                        add_prod_fma(&mut acc[j][k], wa, bk);
-                        acc[j][k].add(wa_e * bk);
-                    }
-                }
-                i += 1;
-            }
-            [
-                [acc[0][0].value(), acc[0][1].value(), acc[0][2].value()],
-                [acc[1][0].value(), acc[1][1].value(), acc[1][2].value()],
-                [acc[2][0].value(), acc[2][1].value(), acc[2][2].value()],
-            ]
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn sqdist(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
-        unsafe {
-            let m = 3 * a.len();
-            let ap = a.as_ptr() as *const f64;
-            let bp = b.as_ptr() as *const f64;
-            if m <= 8 {
-                let mask = ((1u16 << m) - 1) as u8;
-                let d0 = _mm512_sub_pd(
-                    _mm512_maskz_loadu_pd(mask, ap),
-                    _mm512_maskz_loadu_pd(mask, bp),
-                );
-                let s0 = _mm512_mul_pd(d0, d0);
-                let c0 = _mm512_fmsub_pd(d0, d0, s0);
-                return fold(s0, c0).value();
-            }
-            let d0 = _mm512_sub_pd(_mm512_loadu_pd(ap), _mm512_loadu_pd(bp));
-            let mut s0 = _mm512_mul_pd(d0, d0);
-            let mut c0 = _mm512_fmsub_pd(d0, d0, s0);
-            if m < 16 {
-                let mask = ((1u16 << (m - 8)) - 1) as u8;
-                let d1 = _mm512_sub_pd(
-                    _mm512_maskz_loadu_pd(mask, ap.add(8)),
-                    _mm512_maskz_loadu_pd(mask, bp.add(8)),
-                );
-                step_prod(&mut s0, &mut c0, d1, d1);
-                return fold(s0, c0).value();
-            }
-            let d1 = _mm512_sub_pd(_mm512_loadu_pd(ap.add(8)), _mm512_loadu_pd(bp.add(8)));
-            let mut s1 = _mm512_mul_pd(d1, d1);
-            let mut c1 = _mm512_fmsub_pd(d1, d1, s1);
-            let mut i = 16usize;
-            while i + 16 <= m {
-                let d0 = _mm512_sub_pd(_mm512_loadu_pd(ap.add(i)), _mm512_loadu_pd(bp.add(i)));
-                let d1 = _mm512_sub_pd(
-                    _mm512_loadu_pd(ap.add(i + 8)),
-                    _mm512_loadu_pd(bp.add(i + 8)),
-                );
-                step_prod(&mut s0, &mut c0, d0, d0);
-                step_prod(&mut s1, &mut c1, d1, d1);
-                i += 16;
-            }
-            if i + 8 <= m {
-                let d0 = _mm512_sub_pd(_mm512_loadu_pd(ap.add(i)), _mm512_loadu_pd(bp.add(i)));
-                step_prod(&mut s0, &mut c0, d0, d0);
-                i += 8;
-            }
-            if i < m {
-                let mask = ((1u16 << (m - i)) - 1) as u8;
-                let d0 = _mm512_sub_pd(
-                    _mm512_maskz_loadu_pd(mask, ap.add(i)),
-                    _mm512_maskz_loadu_pd(mask, bp.add(i)),
-                );
-                step_prod(&mut s0, &mut c0, d0, d0);
-            }
-            let (s, c) = merge512(s0, c0, s1, c1);
-            fold(s, c).value()
-        }
-    }
-
-    /// Branchless compensated step for `s + c += w * u^2` using
-    /// `qr = fmsub(w, p, z)` to fuse `(h - z) + re` into a single FMA.
-    /// Fast compensated squared speed `q + qe = x^2 + y^2 + z^2` (512-bit) for
-    /// non-negative masses: all three coordinate squares are split with FMA
-    /// residuals `(ex, ey, ez)`, giving relative error <= 2u for any n.
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn sq3_fast_512(x: __m512d, y: __m512d, z: __m512d) -> (__m512d, __m512d) {
-        let px = _mm512_mul_pd(x, x);
-        let ex = _mm512_fmsub_pd(x, x, px);
-        let py = _mm512_mul_pd(y, y);
-        let ey = _mm512_fmsub_pd(y, y, py);
-        let pz = _mm512_mul_pd(z, z);
-        let ez = _mm512_fmsub_pd(z, z, pz);
-        let q = _mm512_add_pd(_mm512_add_pd(px, py), pz);
-        let qe = _mm512_add_pd(_mm512_add_pd(ex, ey), ez);
-        (q, qe)
-    }
-
-    /// Full Knuth-compensated squared speed `q + qe = x^2 + y^2 + z^2` (512-bit)
-    /// used when negative masses can cancel coordinate sums across atoms.
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn sq3_512(x: __m512d, y: __m512d, z: __m512d) -> (__m512d, __m512d) {
-        let px = _mm512_mul_pd(x, x);
-        let ex = _mm512_fmsub_pd(x, x, px);
-        let py = _mm512_mul_pd(y, y);
-        let t1 = _mm512_add_pd(px, py);
-        let b1 = _mm512_sub_pd(t1, px);
-        let e1 = _mm512_add_pd(
-            _mm512_sub_pd(px, _mm512_sub_pd(t1, b1)),
-            _mm512_fmsub_pd(y, y, b1),
-        );
-        let pz = _mm512_mul_pd(z, z);
-        let q = _mm512_add_pd(t1, pz);
-        let b2 = _mm512_sub_pd(q, t1);
-        let e2 = _mm512_add_pd(
-            _mm512_sub_pd(t1, _mm512_sub_pd(q, b2)),
-            _mm512_fmsub_pd(z, z, b2),
-        );
-        (q, _mm512_add_pd(_mm512_add_pd(ex, e1), e2))
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[cold]
-    #[inline(never)]
-    unsafe fn kinetic_signed(m: &[f64], v: &[[f64; 3]]) -> f64 {
-        unsafe {
-            let n = m.len();
-            let vp = v.as_ptr() as *const f64;
-            let mp = m.as_ptr();
-            let mut s0 = _mm512_setzero_pd();
-            let mut c0 = _mm512_setzero_pd();
-            let mut s1 = _mm512_setzero_pd();
-            let mut c1 = _mm512_setzero_pd();
-            let mut i = 0usize;
-            while i + 16 <= n {
-                let (x0, y0, z0) = load8(vp.add(3 * i));
-                let (x1, y1, z1) = load8(vp.add(3 * i + 24));
-                let w0 = _mm512_loadu_pd(mp.add(i));
-                let w1 = _mm512_loadu_pd(mp.add(i + 8));
-                let (q0, qe0) = sq3_512(x0, y0, z0);
-                let (q1, qe1) = sq3_512(x1, y1, z1);
-                step_kinetic_q_branchless(&mut s0, &mut c0, w0, q0, qe0);
-                step_kinetic_q_branchless(&mut s1, &mut c1, w1, q1, qe1);
-                i += 16;
-            }
-            if i + 8 <= n {
-                let (x0, y0, z0) = load8(vp.add(3 * i));
-                let w0 = _mm512_loadu_pd(mp.add(i));
-                let (q0, qe0) = sq3_512(x0, y0, z0);
-                step_kinetic_q_branchless(&mut s0, &mut c0, w0, q0, qe0);
-                i += 8;
-            }
-            let (s, c) = merge512(s0, c0, s1, c1);
-            let mut acc = fold(s, c);
-            while i < n {
-                add_kinetic_scalar_fma(&mut acc, *mp.add(i), *v.get_unchecked(i));
-                i += 1;
-            }
-            let out = 0.5 * acc.value();
-            if out.is_finite() {
-                return out;
-            }
-            kinetic_half_scaled(m, v)
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn step_kinetic_q_branchless(
-        s: &mut __m512d,
-        c: &mut __m512d,
-        w: __m512d,
-        q: __m512d,
-        qe: __m512d,
-    ) {
-        let h = _mm512_mul_pd(w, q);
-        let t = _mm512_add_pd(*s, h);
-        let z = _mm512_sub_pd(t, *s);
-        let s_err = _mm512_sub_pd(*s, _mm512_sub_pd(t, z));
-        let qr = _mm512_fmsub_pd(w, q, z);
-        let c1 = _mm512_fmadd_pd(w, qe, *c);
-        *c = _mm512_add_pd(c1, _mm512_add_pd(s_err, qr));
-        *s = t;
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn step_kinetic_q_fast(
-        s: __m512d,
-        c: &mut __m512d,
-        w: __m512d,
-        q: __m512d,
-        qe: __m512d,
-    ) -> (__m512d, __m512d, u8) {
-        let h = _mm512_mul_pd(w, q);
-        let t = _mm512_add_pd(s, h);
-        let z = _mm512_sub_pd(t, s);
-        let qr = _mm512_fmsub_pd(w, q, z);
-        let bad = _mm512_cmp_pd_mask::<_CMP_NGE_UQ>(s, h);
-        let c1 = _mm512_fmadd_pd(w, qe, *c);
-        *c = _mm512_add_pd(c1, qr);
-        (t, z, bad)
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn add_kinetic_scalar_fma(acc: &mut Sum2, hm: f64, row: [f64; 3]) {
-        for u in row {
-            let p = u * u;
-            let pe = crate::eft::fma_f64(u, u, -p);
-            unsafe { add_prod_fma(acc, hm, p) };
-            acc.add(hm * pe);
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[cold]
-    #[inline(never)]
-    unsafe fn kinetic_half_scaled(m: &[f64], v: &[[f64; 3]]) -> f64 {
-        let mut acc = Sum2::new();
-        for i in 0..m.len() {
-            unsafe {
-                add_kinetic_scalar_fma(&mut acc, 0.5 * *m.get_unchecked(i), *v.get_unchecked(i))
-            };
-        }
-        acc.value()
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[cold]
-    #[inline(never)]
-    unsafe fn kinetic_tiny(m: &[f64], v: &[[f64; 3]]) -> f64 {
-        let mut acc = Sum2::new();
-        for i in 0..m.len() {
-            unsafe {
-                add_kinetic_scalar_fma(&mut acc, 0.5 * *m.get_unchecked(i), *v.get_unchecked(i))
-            };
-        }
-        acc.value()
-    }
-
-    /// Sum of the lanes of `s + c`, where every lane of `s` is non-negative, so a
-    /// max/min Fast2Sum at each halving carries the rounding of the close into `c`.
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn close8_nonneg(s: __m512d, c: __m512d) -> f64 {
-        let (a, b) = (_mm512_castpd512_pd256(s), _mm512_extractf64x4_pd::<1>(s));
-        let s4 = _mm256_add_pd(a, b);
-        let e4 = _mm256_add_pd(_mm256_sub_pd(_mm256_max_pd(a, b), s4), _mm256_min_pd(a, b));
-        let c4 = _mm256_add_pd(
-            _mm256_add_pd(_mm512_castpd512_pd256(c), _mm512_extractf64x4_pd::<1>(c)),
-            e4,
-        );
-        unsafe { close4_nonneg(s4, c4) }
-    }
-
-    /// Four rows with no negative mass, in the four-lane order of a plain loop:
-    /// `0.5 m q` per row with `q = (x^2 + y^2) + z^2`, closed as `(t0 + t1) + (t2 + t3)`.
-    /// The terms cannot cancel, and closing them with compensation costs more than the call.
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn kinetic4_lanes(mv: __m256d, vp: *const f64) -> f64 {
-        unsafe {
-            let sq = |p: *const f64| {
-                let x = _mm256_loadu_pd(p);
-                _mm256_mul_pd(x, x)
-            };
-            let a = _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(sq(vp)), sq(vp.add(4)));
-            let b = _mm512_castpd256_pd512(sq(vp.add(8)));
-            let axis = |i: [i64; 4]| {
-                _mm512_castpd512_pd256(_mm512_permutex2var_pd(
-                    a,
-                    _mm512_setr_epi64(i[0], i[1], i[2], i[3], 0, 0, 0, 0),
-                    b,
-                ))
-            };
-            let q = _mm256_add_pd(
-                _mm256_add_pd(axis([0, 3, 6, 9]), axis([1, 4, 7, 10])),
-                axis([2, 5, 8, 11]),
-            );
-            let t = _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(0.5), mv), q);
-            let h = _mm256_hadd_pd(t, t);
-            _mm_cvtsd_f64(_mm_add_sd(
-                _mm256_castpd256_pd128(h),
-                _mm256_extractf128_pd::<1>(h),
-            ))
-        }
-    }
-
-    /// [`kinetic4_lanes`] on eight rows: lane `k` holds `t_k + t_(k+4)`.
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn kinetic8_lanes(w: __m512d, vp: *const f64) -> f64 {
-        unsafe {
-            let (x, y, z) = load8(vp);
-            let q = _mm512_add_pd(
-                _mm512_add_pd(_mm512_mul_pd(x, x), _mm512_mul_pd(y, y)),
-                _mm512_mul_pd(z, z),
-            );
-            let t = _mm512_mul_pd(_mm512_mul_pd(_mm512_set1_pd(0.5), w), q);
-            let l = _mm256_add_pd(_mm512_castpd512_pd256(t), _mm512_extractf64x4_pd::<1>(t));
-            let h = _mm256_hadd_pd(l, l);
-            _mm_cvtsd_f64(_mm_add_sd(
-                _mm256_castpd256_pd128(h),
-                _mm256_extractf128_pd::<1>(h),
-            ))
-        }
-    }
-
-    /// [`close8_nonneg`] on four lanes.
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn close4_nonneg(s: __m256d, c: __m256d) -> f64 {
-        let (a, b) = (_mm256_castpd256_pd128(s), _mm256_extractf128_pd::<1>(s));
-        let s2 = _mm_add_pd(a, b);
-        let e2 = _mm_add_pd(_mm_sub_pd(_mm_max_pd(a, b), s2), _mm_min_pd(a, b));
-        let c2 = _mm_add_pd(
-            _mm_add_pd(_mm256_castpd256_pd128(c), _mm256_extractf128_pd::<1>(c)),
-            e2,
-        );
-        let y = _mm_unpackhi_pd(s2, s2);
-        let s1 = _mm_add_sd(s2, y);
-        let e1 = _mm_add_sd(_mm_sub_sd(_mm_max_sd(s2, y), s1), _mm_min_sd(s2, y));
-        let c1 = _mm_add_sd(_mm_add_sd(c2, _mm_unpackhi_pd(c2, c2)), e1);
-        _mm_cvtsd_f64(_mm_add_sd(s1, c1))
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn kinetic(m: &[f64], v: &[[f64; 3]]) -> f64 {
-        unsafe {
-            let n = m.len();
-            let vp = v.as_ptr() as *const f64;
-            let mp = m.as_ptr();
-            if n < 8 {
-                if n >= 4 {
-                    let mv = _mm256_loadu_pd(mp);
-                    if _mm256_movemask_pd(mv) != 0 {
-                        return kinetic_signed(m, v);
-                    }
-                    if n == 4 {
-                        let out = kinetic4_lanes(mv, vp);
-                        if out.is_finite() {
-                            return out;
-                        }
-                        return kinetic_half_scaled(m, v);
-                    }
-                    let w0 = _mm256_permute4x64_pd::<0b01_00_00_00>(mv);
-                    let w1 = _mm256_permute4x64_pd::<0b10_10_01_01>(mv);
-                    let w2 = _mm256_permute4x64_pd::<0b11_11_11_10>(mv);
-                    let v0 = _mm256_loadu_pd(vp);
-                    let v1 = _mm256_loadu_pd(vp.add(4));
-                    let v2 = _mm256_loadu_pd(vp.add(8));
-                    let p0 = _mm256_mul_pd(v0, v0);
-                    let pe0 = _mm256_fmsub_pd(v0, v0, p0);
-                    let h0 = _mm256_mul_pd(w0, p0);
-                    let e0 = _mm256_fmadd_pd(w0, pe0, _mm256_fmsub_pd(w0, p0, h0));
-                    let p1 = _mm256_mul_pd(v1, v1);
-                    let pe1 = _mm256_fmsub_pd(v1, v1, p1);
-                    let h1 = _mm256_mul_pd(w1, p1);
-                    let e1 = _mm256_fmadd_pd(w1, pe1, _mm256_fmsub_pd(w1, p1, h1));
-                    let p2 = _mm256_mul_pd(v2, v2);
-                    let pe2 = _mm256_fmsub_pd(v2, v2, p2);
-                    let h2 = _mm256_mul_pd(w2, p2);
-                    let e2 = _mm256_fmadd_pd(w2, pe2, _mm256_fmsub_pd(w2, p2, h2));
-                    let s = _mm256_add_pd(_mm256_add_pd(h0, h1), h2);
-                    let c = _mm256_add_pd(_mm256_add_pd(e0, e1), e2);
-                    let mut acc = fold256(s, c);
-                    let mut i = 4usize;
-                    while i < n {
-                        let mi = *mp.add(i);
-                        if mi < 0.0 {
-                            return kinetic_signed(m, v);
-                        }
-                        add_kinetic_scalar_fma(&mut acc, mi, *v.get_unchecked(i));
-                        i += 1;
-                    }
-                    let out = 0.5 * acc.value();
-                    if out.is_finite() {
-                        return out;
-                    }
-                    return kinetic_half_scaled(m, v);
-                }
-                return kinetic_tiny(m, v);
-            }
-            let zero = _mm512_setzero_pd();
-            let w0 = _mm512_loadu_pd(mp);
-            if _mm512_cmp_pd_mask::<_CMP_LT_OQ>(w0, zero) != 0 {
-                return kinetic_signed(m, v);
-            }
-            if n == 8 {
-                let out = kinetic8_lanes(w0, vp);
-                if out.is_finite() {
-                    return out;
-                }
-                return kinetic_half_scaled(m, v);
-            }
-            let (x0, y0, z0) = load8(vp);
-            let (q0, qe0) = sq3_fast_512(x0, y0, z0);
-            let mut s0 = _mm512_mul_pd(w0, q0);
-            let mut c0 = _mm512_fmadd_pd(w0, qe0, _mm512_fmsub_pd(w0, q0, s0));
-            if n < 16 {
-                let mut acc = fold(s0, c0);
-                let mut i = 8usize;
-                while i < n {
-                    let mi = *mp.add(i);
-                    if mi < 0.0 {
-                        return kinetic_signed(m, v);
-                    }
-                    add_kinetic_scalar_fma(&mut acc, mi, *v.get_unchecked(i));
-                    i += 1;
-                }
-                let out = 0.5 * acc.value();
-                if out.is_finite() {
-                    return out;
-                }
-                return kinetic_half_scaled(m, v);
-            }
-            let w1 = _mm512_loadu_pd(mp.add(8));
-            if _mm512_cmp_pd_mask::<_CMP_LT_OQ>(w1, zero) != 0 {
-                return kinetic_signed(m, v);
-            }
-            let (x1, y1, z1) = load8(vp.add(24));
-            let (q1, qe1) = sq3_fast_512(x1, y1, z1);
-            let mut s1 = _mm512_mul_pd(w1, q1);
-            let mut c1 = _mm512_fmadd_pd(w1, qe1, _mm512_fmsub_pd(w1, q1, s1));
-            if n == 16 {
-                let s8 = _mm512_add_pd(s0, s1);
-                let e8 = _mm512_add_pd(
-                    _mm512_sub_pd(_mm512_max_pd(s0, s1), s8),
-                    _mm512_min_pd(s0, s1),
-                );
-                let out = 0.5 * close8_nonneg(s8, _mm512_add_pd(_mm512_add_pd(c0, c1), e8));
-                if out.is_finite() {
-                    return out;
-                }
-                return kinetic_half_scaled(m, v);
-            }
-            let mut i = 16usize;
-            let warm_end = n.min(32);
-            while i + 16 <= warm_end {
-                let w0 = _mm512_loadu_pd(mp.add(i));
-                let w1 = _mm512_loadu_pd(mp.add(i + 8));
-                if (_mm512_cmp_pd_mask::<_CMP_LT_OQ>(w0, zero)
-                    | _mm512_cmp_pd_mask::<_CMP_LT_OQ>(w1, zero))
-                    != 0
-                {
-                    return kinetic_signed(m, v);
-                }
-                let (x0, y0, z0) = load8(vp.add(3 * i));
-                let (x1, y1, z1) = load8(vp.add(3 * i + 24));
-                let (q0, qe0) = sq3_512(x0, y0, z0);
-                let (q1, qe1) = sq3_512(x1, y1, z1);
-                step_kinetic_q_branchless(&mut s0, &mut c0, w0, q0, qe0);
-                step_kinetic_q_branchless(&mut s1, &mut c1, w1, q1, qe1);
-                i += 16;
-            }
-            while i + 16 <= n {
-                let w0 = _mm512_loadu_pd(mp.add(i));
-                let w1 = _mm512_loadu_pd(mp.add(i + 8));
-                if (_mm512_cmp_pd_mask::<_CMP_LT_OQ>(w0, zero)
-                    | _mm512_cmp_pd_mask::<_CMP_LT_OQ>(w1, zero))
-                    != 0
-                {
-                    return kinetic_signed(m, v);
-                }
-                let (x0, y0, z0) = load8(vp.add(3 * i));
-                let (x1, y1, z1) = load8(vp.add(3 * i + 24));
-                let (q0, qe0) = sq3_512(x0, y0, z0);
-                let (q1, qe1) = sq3_512(x1, y1, z1);
-                let (t0, z0, b0) = step_kinetic_q_fast(s0, &mut c0, w0, q0, qe0);
-                let (t1, z1, b1) = step_kinetic_q_fast(s1, &mut c1, w1, q1, qe1);
-                if (b0 | b1) != 0 {
-                    c0 = _mm512_add_pd(c0, _mm512_sub_pd(s0, _mm512_sub_pd(t0, z0)));
-                    c1 = _mm512_add_pd(c1, _mm512_sub_pd(s1, _mm512_sub_pd(t1, z1)));
-                }
-                s0 = t0;
-                s1 = t1;
-                i += 16;
-            }
-            if i + 8 <= n {
-                let w0 = _mm512_loadu_pd(mp.add(i));
-                if _mm512_cmp_pd_mask::<_CMP_LT_OQ>(w0, zero) != 0 {
-                    return kinetic_signed(m, v);
-                }
-                let (x0, y0, z0) = load8(vp.add(3 * i));
-                let (q0, qe0) = sq3_512(x0, y0, z0);
-                step_kinetic_q_branchless(&mut s0, &mut c0, w0, q0, qe0);
-                i += 8;
-            }
-            let (s, c) = merge512(s0, c0, s1, c1);
-            let mut acc = fold(s, c);
-            while i < n {
-                let mi = *mp.add(i);
-                if mi < 0.0 {
-                    return kinetic_signed(m, v);
-                }
-                add_kinetic_scalar_fma(&mut acc, mi, *v.get_unchecked(i));
-                i += 1;
-            }
-            let out = 0.5 * acc.value();
-            if out.is_finite() {
-                return out;
-            }
-            kinetic_half_scaled(m, v)
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    #[inline]
-    unsafe fn store8(p: *mut f64, x: __m512d, y: __m512d, z: __m512d) {
-        unsafe {
-            let a = _mm512_permutex2var_pd(x, _mm512_setr_epi64(0, 8, 0, 1, 9, 0, 2, 10), y);
-            let a = _mm512_mask_permutexvar_pd(
-                a,
-                0b0010_0100,
-                _mm512_setr_epi64(0, 0, 0, 0, 0, 1, 0, 0),
-                z,
-            );
-            let b = _mm512_permutex2var_pd(x, _mm512_setr_epi64(0, 3, 11, 0, 4, 12, 0, 5), y);
-            let b = _mm512_mask_permutexvar_pd(
-                b,
-                0b0100_1001,
-                _mm512_setr_epi64(2, 0, 0, 3, 0, 0, 4, 0),
-                z,
-            );
-            let c = _mm512_permutex2var_pd(x, _mm512_setr_epi64(13, 0, 6, 14, 0, 7, 15, 0), y);
-            let c = _mm512_mask_permutexvar_pd(
-                c,
-                0b1001_0010,
-                _mm512_setr_epi64(0, 5, 0, 0, 6, 0, 0, 7),
-                z,
-            );
-            _mm512_storeu_pd(p, a);
-            _mm512_storeu_pd(p.add(8), b);
-            _mm512_storeu_pd(p.add(16), c);
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn rotate(
-        m: &[[f64; 3]],
-        rot: &[[f64; 3]; 3],
-        cm: [f64; 3],
-        cr: [f64; 3],
-        out: &mut [[f64; 3]],
-        n: usize,
-    ) {
-        unsafe {
-            let mp = m.as_ptr() as *const f64;
-            let op = out.as_mut_ptr() as *mut f64;
-            let mut i = 0usize;
-            while i + 8 <= n {
-                let (x, y, z) = load8(mp.add(3 * i));
-                let px = _mm512_sub_pd(x, _mm512_set1_pd(cm[0]));
-                let py = _mm512_sub_pd(y, _mm512_set1_pd(cm[1]));
-                let pz = _mm512_sub_pd(z, _mm512_set1_pd(cm[2]));
-                let mut o = [_mm512_setzero_pd(); 3];
-                for k in 0..3 {
-                    let t0 = _mm512_mul_pd(px, _mm512_set1_pd(rot[0][k]));
-                    let t1 = _mm512_fmadd_pd(py, _mm512_set1_pd(rot[1][k]), t0);
-                    let t2 = _mm512_fmadd_pd(pz, _mm512_set1_pd(rot[2][k]), t1);
-                    o[k] = _mm512_add_pd(t2, _mm512_set1_pd(cr[k]));
-                }
-                store8(op.add(3 * i), o[0], o[1], o[2]);
-                i += 8;
-            }
-            while i < n {
-                let p = [m[i][0] - cm[0], m[i][1] - cm[1], m[i][2] - cm[2]];
-                for k in 0..3 {
-                    out[i][k] = (p[0] * rot[0][k] + p[1] * rot[1][k]) + p[2] * rot[2][k] + cr[k];
-                }
-                i += 1;
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn exact_centroid(r: &[[f64; 3]], w: &[f64], n: usize) -> Option<[f64; 3]> {
-        unsafe {
-            if n < 8 {
-                let mut out = [0.0; 3];
-                for d in 0..3 {
-                    let mut run = certlane::Run::new();
-                    for t in 0..n {
-                        run.prod(w[t], r[t][d]);
-                    }
-                    out[d] = run.finish()?;
-                }
-                return Some(out);
-            }
-            let rp = r.as_ptr() as *const f64;
-            let wp = w.as_ptr();
-            let mut sum = [_mm512_setzero_pd(); 3];
-            let mut comp = [_mm512_setzero_pd(); 3];
-            let mut sig = [_mm512_setzero_pd(); 3];
-            let mut flags = 0u8;
-            let mut i = 0usize;
-            while i + 8 <= n {
-                let (x, y, z) = load8(rp.add(3 * i));
-                let ww = _mm512_loadu_pd(wp.add(i));
-                certavx::flag(ww, &mut flags);
-                let xs = [x, y, z];
-                for d in 0..3 {
-                    let hi = _mm512_mul_pd(ww, xs[d]);
-                    let lo = _mm512_fmsub_pd(ww, xs[d], hi);
-                    certavx::flag(xs[d], &mut flags);
-                    certavx::push(&mut sum[d], &mut comp[d], &mut sig[d], &mut flags, hi);
-                    certavx::push(&mut sum[d], &mut comp[d], &mut sig[d], &mut flags, lo);
-                }
-                i += 8;
-            }
-            if flags != 0 {
-                return None;
-            }
-            let mut out = [0.0; 3];
-            for d in 0..3 {
-                let mut run = certavx::foldrun(sum[d], comp[d], sig[d]);
-                let mut t = i;
-                while t < n {
-                    run.prod(w[t], r[t][d]);
-                    t += 1;
-                }
-                out[d] = run.finish()?;
-            }
-            Some(out)
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn exact_covariance(
-        a: &[[f64; 3]],
-        b: &[[f64; 3]],
-        w: &[f64],
-        n: usize,
-    ) -> Option<[[f64; 3]; 3]> {
-        unsafe {
-            if n < 8 {
-                let mut out = [[0.0; 3]; 3];
-                for j in 0..3 {
-                    for k in 0..3 {
-                        let mut run = certlane::Run::new();
-                        for t in 0..n {
-                            run.prod3(w[t], a[t][j], b[t][k]);
-                        }
-                        out[j][k] = run.finish()?;
-                    }
-                }
-                return Some(out);
-            }
-            let ap = a.as_ptr() as *const f64;
-            let bp = b.as_ptr() as *const f64;
-            let wp = w.as_ptr();
-            let mut sum = [[_mm512_setzero_pd(); 3]; 3];
-            let mut comp = [[_mm512_setzero_pd(); 3]; 3];
-            let mut sig = [[_mm512_setzero_pd(); 3]; 3];
-            let mut flags = 0u8;
-            let mut i = 0usize;
-            while i + 8 <= n {
-                let (ax, ay, az) = load8(ap.add(3 * i));
-                let (bx, by, bz) = load8(bp.add(3 * i));
-                let ww = _mm512_loadu_pd(wp.add(i));
-                let aa = [ax, ay, az];
-                let bb = [bx, by, bz];
-                certavx::flag(ww, &mut flags);
-                for &b in &bb {
-                    certavx::flag(b, &mut flags);
-                }
-                for j in 0..3 {
-                    let hi = _mm512_mul_pd(ww, aa[j]);
-                    let lo = _mm512_fmsub_pd(ww, aa[j], hi);
-                    certavx::flag(aa[j], &mut flags);
-                    certavx::flag(hi, &mut flags);
-                    certavx::flag(lo, &mut flags);
-                    for k in 0..3 {
-                        let h1 = _mm512_mul_pd(hi, bb[k]);
-                        let l1 = _mm512_fmsub_pd(hi, bb[k], h1);
-                        let h2 = _mm512_mul_pd(lo, bb[k]);
-                        let l2 = _mm512_fmsub_pd(lo, bb[k], h2);
-                        certavx::push(
-                            &mut sum[j][k],
-                            &mut comp[j][k],
-                            &mut sig[j][k],
-                            &mut flags,
-                            h1,
-                        );
-                        certavx::push(
-                            &mut sum[j][k],
-                            &mut comp[j][k],
-                            &mut sig[j][k],
-                            &mut flags,
-                            l1,
-                        );
-                        certavx::push(
-                            &mut sum[j][k],
-                            &mut comp[j][k],
-                            &mut sig[j][k],
-                            &mut flags,
-                            h2,
-                        );
-                        certavx::push(
-                            &mut sum[j][k],
-                            &mut comp[j][k],
-                            &mut sig[j][k],
-                            &mut flags,
-                            l2,
-                        );
-                    }
-                }
-                i += 8;
-            }
-            if flags != 0 {
-                return None;
-            }
-            let mut out = [[0.0; 3]; 3];
-            for j in 0..3 {
-                for k in 0..3 {
-                    let mut run = certavx::foldrun(sum[j][k], comp[j][k], sig[j][k]);
-                    let mut t = i;
-                    while t < n {
-                        run.prod3(w[t], a[t][j], b[t][k]);
-                        t += 1;
-                    }
-                    out[j][k] = run.finish()?;
-                }
-            }
-            Some(out)
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq")]
-    pub(super) unsafe fn exact_covariance_dq(
-        a: &[[f64; 3]],
-        b: &[[f64; 3]],
-        w: &[f64],
-        n: usize,
-    ) -> Option<[[f64; 3]; 3]> {
-        unsafe {
-            if n < 8 {
-                let mut out = [[0.0; 3]; 3];
-                for j in 0..3 {
-                    for k in 0..3 {
-                        let mut run = certlane::Run::new();
-                        for t in 0..n {
-                            run.prod3(w[t], a[t][j], b[t][k]);
-                        }
-                        out[j][k] = run.finish()?;
-                    }
-                }
-                return Some(out);
-            }
-            let ap = a.as_ptr() as *const f64;
-            let bp = b.as_ptr() as *const f64;
-            let wp = w.as_ptr();
-            let mut sum = [[_mm512_setzero_pd(); 3]; 3];
-            let mut comp = [[_mm512_setzero_pd(); 3]; 3];
-            let mut sig = [[_mm512_setzero_pd(); 3]; 3];
-            let mut flags = 0u8;
-            let mut i = 0usize;
-            while i + 8 <= n {
-                let (ax, ay, az) = load8(ap.add(3 * i));
-                let (bx, by, bz) = load8(bp.add(3 * i));
-                let ww = _mm512_loadu_pd(wp.add(i));
-                let aa = [ax, ay, az];
-                let bb = [bx, by, bz];
-                flags |= certavx::badv_dq(ww);
-                for &b in &bb {
-                    flags |= certavx::badv_dq(b);
-                }
-                for j in 0..3 {
-                    let hi = _mm512_mul_pd(ww, aa[j]);
-                    let lo = _mm512_fmsub_pd(ww, aa[j], hi);
-                    flags |= certavx::badv_dq(aa[j]) | certavx::badv_dq(hi) | certavx::badv_dq(lo);
-                    for k in 0..3 {
-                        let h1 = _mm512_mul_pd(hi, bb[k]);
-                        let l1 = _mm512_fmsub_pd(hi, bb[k], h1);
-                        let h2 = _mm512_mul_pd(lo, bb[k]);
-                        let l2 = _mm512_fmsub_pd(lo, bb[k], h2);
-                        certavx::push_dq(
-                            &mut sum[j][k],
-                            &mut comp[j][k],
-                            &mut sig[j][k],
-                            &mut flags,
-                            h1,
-                        );
-                        certavx::push_dq(
-                            &mut sum[j][k],
-                            &mut comp[j][k],
-                            &mut sig[j][k],
-                            &mut flags,
-                            l1,
-                        );
-                        certavx::push_dq(
-                            &mut sum[j][k],
-                            &mut comp[j][k],
-                            &mut sig[j][k],
-                            &mut flags,
-                            h2,
-                        );
-                        certavx::push_dq(
-                            &mut sum[j][k],
-                            &mut comp[j][k],
-                            &mut sig[j][k],
-                            &mut flags,
-                            l2,
-                        );
-                    }
-                }
-                i += 8;
-            }
-            if flags != 0 {
-                return None;
-            }
-            let mut out = [[0.0; 3]; 3];
-            for j in 0..3 {
-                for k in 0..3 {
-                    let mut run = certavx::foldrun(sum[j][k], comp[j][k], sig[j][k]);
-                    let mut t = i;
-                    while t < n {
-                        run.prod3(w[t], a[t][j], b[t][k]);
-                        t += 1;
-                    }
-                    out[j][k] = run.finish()?;
-                }
-            }
-            Some(out)
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn exact_kinetic(m: &[f64], v: &[[f64; 3]], n: usize) -> Option<f64> {
-        unsafe {
-            if n < 8 {
-                let mut run = certlane::Run::new();
-                for t in 0..n {
-                    let hm = 0.5 * m[t];
-                    for &u in &v[t] {
-                        run.prod3(hm, u, u);
-                    }
-                }
-                return run.finish();
-            }
-            let vp = v.as_ptr() as *const f64;
-            let mp = m.as_ptr();
-            let zero = _mm512_setzero_pd();
-            let half = _mm512_set1_pd(0.5);
-            let i0 = _mm512_setr_epi64(0, 0, 0, 1, 1, 1, 2, 2);
-            let i1 = _mm512_setr_epi64(2, 3, 3, 3, 4, 4, 4, 5);
-            let i2 = _mm512_setr_epi64(5, 5, 6, 6, 6, 7, 7, 7);
-            let mut sum = zero;
-            let mut comp = zero;
-            let mut sig = zero;
-            let mut flags = 0u8;
-            let mut i = 0usize;
-            while i + 8 <= n {
-                let ww = _mm512_mul_pd(half, _mm512_loadu_pd(mp.add(i)));
-                flags |= certavx::badv(ww);
-                let ws = [
-                    _mm512_permutexvar_pd(i0, ww),
-                    _mm512_permutexvar_pd(i1, ww),
-                    _mm512_permutexvar_pd(i2, ww),
-                ];
-                let vs = [
-                    _mm512_loadu_pd(vp.add(3 * i)),
-                    _mm512_loadu_pd(vp.add(3 * i + 8)),
-                    _mm512_loadu_pd(vp.add(3 * i + 16)),
-                ];
-                for k in 0..3 {
-                    let w = ws[k];
-                    let u = vs[k];
-                    let hi = _mm512_mul_pd(w, u);
-                    let lo = _mm512_fmsub_pd(w, u, hi);
-                    let h1 = _mm512_mul_pd(hi, u);
-                    let l1 = _mm512_fmsub_pd(hi, u, h1);
-                    flags |= certavx::badv(u) | certavx::badv(hi) | certavx::badv(lo);
-                    certavx::push(&mut sum, &mut comp, &mut sig, &mut flags, h1);
-                    if _mm512_cmp_pd_mask::<_CMP_NEQ_UQ>(l1, zero) != 0 {
-                        certavx::push(&mut sum, &mut comp, &mut sig, &mut flags, l1);
-                    }
-                    if _mm512_cmp_pd_mask::<_CMP_NEQ_UQ>(lo, zero) != 0 {
-                        let h2 = _mm512_mul_pd(lo, u);
-                        let l2 = _mm512_fmsub_pd(lo, u, h2);
-                        certavx::push(&mut sum, &mut comp, &mut sig, &mut flags, h2);
-                        if _mm512_cmp_pd_mask::<_CMP_NEQ_UQ>(l2, zero) != 0 {
-                            certavx::push(&mut sum, &mut comp, &mut sig, &mut flags, l2);
-                        }
-                    }
-                }
-                i += 8;
-            }
-            if flags != 0 {
-                return None;
-            }
-            let mut run = certavx::foldrun(sum, comp, sig);
-            while i < n {
-                let hm = 0.5 * m[i];
-                for &u in &v[i] {
-                    run.prod3(hm, u, u);
-                }
-                i += 1;
-            }
-            run.finish()
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq")]
-    pub(super) unsafe fn exact_sum_dq(x: &[f64]) -> Option<f64> {
-        unsafe {
-            let n = x.len();
-            let p = x.as_ptr();
-            let zero = _mm512_setzero_pd();
-            let mut s0 = zero;
-            let mut c0 = zero;
-            let mut g0 = zero;
-            let mut s1 = zero;
-            let mut c1 = zero;
-            let mut g1 = zero;
-            let mut flags = 0u8;
-            let mut i = 0usize;
-            while i + 16 <= n {
-                let a0 = _mm512_loadu_pd(p.add(i));
-                let a1 = _mm512_loadu_pd(p.add(i + 8));
-                flags |= certavx::badv_dq(a0) | certavx::badv_dq(a1);
-                certavx::push_dq(&mut s0, &mut c0, &mut g0, &mut flags, a0);
-                certavx::push_dq(&mut s1, &mut c1, &mut g1, &mut flags, a1);
-                i += 16;
-            }
-            while i + 8 <= n {
-                let a0 = _mm512_loadu_pd(p.add(i));
-                flags |= certavx::badv_dq(a0);
-                certavx::push_dq(&mut s0, &mut c0, &mut g0, &mut flags, a0);
-                i += 8;
-            }
-            if flags != 0 {
-                return None;
-            }
-            let mut run = certavx::foldrun(s0, c0, g0);
-            let mut sa = [0.0; 8];
-            let mut ca = [0.0; 8];
-            let mut ga = [0.0; 8];
-            _mm512_storeu_pd(sa.as_mut_ptr(), s1);
-            _mm512_storeu_pd(ca.as_mut_ptr(), c1);
-            _mm512_storeu_pd(ga.as_mut_ptr(), g1);
-            for k in 0..8 {
-                run.inject(ga[k]);
-                run.push(sa[k]);
-                run.push(ca[k]);
-            }
-            while i < n {
-                run.push(*p.add(i));
-                i += 1;
-            }
-            run.finish()
-        }
-    }
-
-    /// Fewer than eight atoms, their packed components in three lanes of
-    /// eight: `0.5 m v v` splits exactly into four products, all pushed.
-    #[target_feature(enable = "avx512f,avx512dq")]
-    unsafe fn short_exact_kinetic_dq(m: &[f64], v: &[[f64; 3]], n: usize) -> Option<f64> {
-        unsafe {
-            let mut mass = [0.0f64; 24];
-            let mut vel = [0.0f64; 24];
-            for t in 0..n {
-                let hm = 0.5 * m[t];
-                for d in 0..3 {
-                    mass[3 * t + d] = hm;
-                    vel[3 * t + d] = v[t][d];
-                }
-            }
-            let zero = _mm512_setzero_pd();
-            let (mut sum, mut comp, mut sig, mut flags) = (zero, zero, zero, 0u8);
-            for q in 0..(3 * n).div_ceil(8) {
-                let a = _mm512_loadu_pd(mass.as_ptr().add(8 * q));
-                let b = _mm512_loadu_pd(vel.as_ptr().add(8 * q));
-                let hi = _mm512_mul_pd(a, b);
-                let lo = _mm512_fmsub_pd(a, b, hi);
-                let h1 = _mm512_mul_pd(hi, b);
-                let l1 = _mm512_fmsub_pd(hi, b, h1);
-                let h2 = _mm512_mul_pd(lo, b);
-                let l2 = _mm512_fmsub_pd(lo, b, h2);
-                flags |= certavx::badv_dq(a)
-                    | certavx::badv_dq(b)
-                    | certavx::badv_dq(hi)
-                    | certavx::badv_dq(lo)
-                    | certavx::badv_dq(h2)
-                    | certavx::badv_dq(l2);
-                for x in [h1, l1, h2, l2] {
-                    certavx::push_dq(&mut sum, &mut comp, &mut sig, &mut flags, x);
-                }
-            }
-            if flags != 0 {
-                return None;
-            }
-            certavx::foldrun(sum, comp, sig).finish()
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq")]
-    pub(super) unsafe fn exact_kinetic_dq(m: &[f64], v: &[[f64; 3]], n: usize) -> Option<f64> {
-        unsafe {
-            if n < 8 {
-                return short_exact_kinetic_dq(m, v, n);
-            }
-            let vp = v.as_ptr() as *const f64;
-            let mp = m.as_ptr();
-            let zero = _mm512_setzero_pd();
-            let half = _mm512_set1_pd(0.5);
-            let i0 = _mm512_setr_epi64(0, 0, 0, 1, 1, 1, 2, 2);
-            let i1 = _mm512_setr_epi64(2, 3, 3, 3, 4, 4, 4, 5);
-            let i2 = _mm512_setr_epi64(5, 5, 6, 6, 6, 7, 7, 7);
-            let mut sum = zero;
-            let mut comp = zero;
-            let mut sig = zero;
-            let mut flags = 0u8;
-            let mut i = 0usize;
-            while i + 8 <= n {
-                let ww = _mm512_mul_pd(half, _mm512_loadu_pd(mp.add(i)));
-                flags |= certavx::badv_dq(ww);
-                let ws = [
-                    _mm512_permutexvar_pd(i0, ww),
-                    _mm512_permutexvar_pd(i1, ww),
-                    _mm512_permutexvar_pd(i2, ww),
-                ];
-                let vs = [
-                    _mm512_loadu_pd(vp.add(3 * i)),
-                    _mm512_loadu_pd(vp.add(3 * i + 8)),
-                    _mm512_loadu_pd(vp.add(3 * i + 16)),
-                ];
-                for k in 0..3 {
-                    let w = ws[k];
-                    let u = vs[k];
-                    let hi = _mm512_mul_pd(w, u);
-                    let lo = _mm512_fmsub_pd(w, u, hi);
-                    let h1 = _mm512_mul_pd(hi, u);
-                    let l1 = _mm512_fmsub_pd(hi, u, h1);
-                    flags |= certavx::badv_dq(u) | certavx::badv_dq(hi) | certavx::badv_dq(lo);
-                    certavx::push_dq(&mut sum, &mut comp, &mut sig, &mut flags, h1);
-                    if _mm512_cmp_pd_mask::<_CMP_NEQ_UQ>(l1, zero) != 0 {
-                        certavx::push_dq(&mut sum, &mut comp, &mut sig, &mut flags, l1);
-                    }
-                    if _mm512_cmp_pd_mask::<_CMP_NEQ_UQ>(lo, zero) != 0 {
-                        let h2 = _mm512_mul_pd(lo, u);
-                        let l2 = _mm512_fmsub_pd(lo, u, h2);
-                        certavx::push_dq(&mut sum, &mut comp, &mut sig, &mut flags, h2);
-                        if _mm512_cmp_pd_mask::<_CMP_NEQ_UQ>(l2, zero) != 0 {
-                            certavx::push_dq(&mut sum, &mut comp, &mut sig, &mut flags, l2);
-                        }
-                    }
-                }
-                i += 8;
-            }
-            if flags != 0 {
-                return None;
-            }
-            let mut run = certavx::foldrun(sum, comp, sig);
-            while i < n {
-                let hm = 0.5 * m[i];
-                for &u in &v[i] {
-                    run.prod3(hm, u, u);
-                }
-                i += 1;
-            }
-            run.finish()
-        }
-    }
-
-    #[target_feature(enable = "avx512f")]
-    pub(super) unsafe fn exact_sqdist(a: &[[f64; 3]], b: &[[f64; 3]], n: usize) -> Option<f64> {
-        unsafe {
-            let ap = a.as_ptr() as *const f64;
-            let bp = b.as_ptr() as *const f64;
-            let m = 3 * n;
-            if m < 8 {
-                let mut run = certlane::Run::new();
-                for t in 0..m {
-                    let da = *ap.add(t);
-                    let db = *bp.add(t);
-                    let d = da - db;
-                    run.prod(d, d);
-                }
-                return run.finish();
-            }
-            let mut sum = _mm512_setzero_pd();
-            let mut comp = _mm512_setzero_pd();
-            let mut sig = _mm512_setzero_pd();
-            let mut flags = 0u8;
-            let mut i = 0usize;
-            while i + 8 <= m {
-                let da = _mm512_loadu_pd(ap.add(i));
-                let db = _mm512_loadu_pd(bp.add(i));
-                let d = _mm512_sub_pd(da, db);
-                let hi = _mm512_mul_pd(d, d);
-                let lo = _mm512_fmsub_pd(d, d, hi);
-                certavx::flag(da, &mut flags);
-                certavx::flag(db, &mut flags);
-                certavx::flag(d, &mut flags);
-                certavx::push(&mut sum, &mut comp, &mut sig, &mut flags, hi);
-                certavx::push(&mut sum, &mut comp, &mut sig, &mut flags, lo);
-                i += 8;
-            }
-            if flags != 0 {
-                return None;
-            }
-            let mut run = certavx::foldrun(sum, comp, sig);
-            while i < m {
-                let d = *ap.add(i) - *bp.add(i);
-                run.prod(d, d);
-                i += 1;
-            }
-            run.finish()
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq")]
-    pub(super) unsafe fn exact_sqdist_dq(a: &[[f64; 3]], b: &[[f64; 3]], n: usize) -> Option<f64> {
-        unsafe {
-            let ap = a.as_ptr() as *const f64;
-            let bp = b.as_ptr() as *const f64;
-            let m = 3 * n;
-            if m < 8 {
-                let mut run = certlane::Run::new();
-                for t in 0..m {
-                    let da = *ap.add(t);
-                    let db = *bp.add(t);
-                    let d = da - db;
-                    run.prod(d, d);
-                }
-                return run.finish();
-            }
-            let mut sum = _mm512_setzero_pd();
-            let mut comp = _mm512_setzero_pd();
-            let mut sig = _mm512_setzero_pd();
-            let mut flags = 0u8;
-            let mut i = 0usize;
-            while i + 8 <= m {
-                let da = _mm512_loadu_pd(ap.add(i));
-                let db = _mm512_loadu_pd(bp.add(i));
-                let d = _mm512_sub_pd(da, db);
-                let hi = _mm512_mul_pd(d, d);
-                let lo = _mm512_fmsub_pd(d, d, hi);
-                flags |= certavx::badv_dq(da) | certavx::badv_dq(db) | certavx::badv_dq(d);
-                certavx::push_dq(&mut sum, &mut comp, &mut sig, &mut flags, hi);
-                certavx::push_dq(&mut sum, &mut comp, &mut sig, &mut flags, lo);
-                i += 8;
-            }
-            if flags != 0 {
-                return None;
-            }
-            let mut run = certavx::foldrun(sum, comp, sig);
-            while i < m {
-                let d = *ap.add(i) - *bp.add(i);
-                run.prod(d, d);
-                i += 1;
-            }
-            run.finish()
-        }
-    }
-}
-
-#[inline]
-fn cos_f64(x: f64) -> f64 {
-    #[cfg(feature = "std")]
-    {
-        x.cos()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        crate::special::cospi_certified(x / core::f64::consts::PI)
-    }
-}
-
-#[cfg(test)]
-#[inline]
-fn sin_f64(x: f64) -> f64 {
-    #[cfg(feature = "std")]
-    {
-        x.sin()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        crate::special::sinpi_certified(x / core::f64::consts::PI)
-    }
+    let ((p, q), (r, s)) = (two_prod_fma(hi, c), two_prod_fma(lo, c));
+    let parts = [p, q, r, s];
+    if far {
+        return parts.map(|x| ldexp_f64(x, scale.iter().sum()));
+    }
+    parts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eft::sum2;
+    use crate::lanes::packed::testing::{Bits, on_every_isa};
     use alloc::vec;
     use alloc::vec::Vec;
 
-    /// `mobile = reference @ Q` holds exactly for the rotation `Q = Qn / 25` of the integer
-    /// quaternion (1, 2, 2, 4) on multiples of 100, so the optimal `R` is `Q^T`, and the
-    /// flat, elongated clouds leave a small gap between the top two Horn eigenvalues.
+    /// Every remainder of eight on both sides of each change of method.
+    const LENGTHS: core::ops::Range<usize> = 0..76;
+
+    struct Frames {
+        a: Vec<Row>,
+        b: Vec<Row>,
+        w: Vec<f64>,
+    }
+
+    impl Frames {
+        fn new(bits: &mut Bits, n: usize, spread: u64) -> Self {
+            let mut rows = || -> Vec<Row> {
+                (0..n)
+                    .map(|_| core::array::from_fn(|_| bits.number(spread)))
+                    .collect()
+            };
+            let (a, b) = (rows(), rows());
+            let w = (0..n).map(|_| bits.number(spread)).collect();
+            Self { a, b, w }
+        }
+
+        /// The products of the second half cancel those of the first, but for the last bit of
+        /// a factor.
+        fn cancelling(bits: &mut Bits, n: usize, spread: u64) -> Self {
+            let mut frames = Self::new(bits, n, spread);
+            for i in 0..n / 2 {
+                let j = n / 2 + i;
+                frames.a[j] = frames.a[i].map(|x| -x.next_up());
+                frames.b[j] = frames.b[i];
+                frames.w[j] = frames.w[i];
+            }
+            frames
+        }
+    }
+
+    /// The exact sum of products of three factors, one product at a time.
+    fn exact(terms: impl IntoIterator<Item = [f64; 3]>) -> f64 {
+        let mut sum = ReproAcc::new();
+        for [a, b, c] in terms {
+            let (hi, lo) = two_prod_fma(a, b);
+            sum.add_prod(hi, c);
+            sum.add_prod(lo, c);
+        }
+        sum.finalize()
+    }
+
+    fn assert_near(got: f64, want: f64, terms: impl Iterator<Item = f64>, what: &str) {
+        let all: f64 = terms.map(f64::abs).sum();
+        let bound = f64::EPSILON * want.abs() + 1e-28 * all;
+        assert!((got - want).abs() <= bound, "{what}: {got:e} for {want:e}");
+    }
+
+    fn two(exponent: i32) -> f64 {
+        ldexp_f64(1.0, exponent)
+    }
+
+    fn rotation(turns: f64) -> [[f64; 3]; 3] {
+        let (s, c) = crate::special::sincospi_certified(2.0 * turns);
+        [
+            [c, s, 0.0],
+            [-0.6 * s, 0.6 * c, 0.8],
+            [0.8 * s, -0.8 * c, 0.6],
+        ]
+    }
+
+    #[derive(Clone, Copy)]
+    struct Rotated<'a>(&'a [Row], &'a [[f64; 3]; 3], [Row; 2]);
+
+    impl Job for Rotated<'_> {
+        type Out = Vec<Row>;
+        #[inline(always)]
+        fn run<E: Eight>(self) -> Vec<Row> {
+            let Self(m, rot, [from, to]) = self;
+            let mut rows = vec![[0.0; 3]; m.len()];
+            let out = &mut rows[..];
+            Rotate {
+                m,
+                rot,
+                from,
+                to,
+                out,
+            }
+            .run::<E>();
+            rows
+        }
+    }
+
     #[test]
-    fn kabsch_rotation_recovers_an_exact_rotation_of_thin_clouds() {
-        let (a, b, c, d) = (1i64, 2i64, 2i64, 4i64);
-        let qn = [
-            [
-                a * a + b * b - c * c - d * d,
-                2 * (b * c - a * d),
-                2 * (b * d + a * c),
-            ],
-            [
-                2 * (b * c + a * d),
-                a * a - b * b + c * c - d * d,
-                2 * (c * d - a * b),
-            ],
-            [
-                2 * (b * d - a * c),
-                2 * (c * d + a * b),
-                a * a - b * b - c * c + d * d,
-            ],
-        ];
-        let mut s = 11u64;
-        let mut r = move |k: i64| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 33) % (2 * k as u64 + 1)) as i64 - k
-        };
-        let mut worst = 0.0f64;
-        for &n in &[3usize, 4] {
-            for _ in 0..400 {
-                let pts: Vec<[i64; 3]> = (0..n)
-                    .map(|_| [100 * r(10_000), 100 * r(1000), 100 * r(100)])
-                    .collect();
-                let refr: Vec<Row> = pts.iter().map(|p| p.map(|x| x as f64)).collect();
-                let mob: Vec<Row> = pts
-                    .iter()
-                    .map(|p| {
-                        let mut o = [0.0; 3];
-                        for k in 0..3 {
-                            o[k] = ((0..3).map(|l| p[l] * qn[l][k]).sum::<i64>() / 25) as f64;
-                        }
-                        o
-                    })
-                    .collect();
-                let w = vec![1.0 / n as f64; n];
-                let (ca, cb) = (frame_centroid(&refr, &w), frame_centroid(&mob, &w));
-                let h = frame_centered_covariance(&refr, &mob, &w, ca, cb);
-                if frame_singular_values(&h)[1] == 0.0 {
-                    continue;
-                }
-                let rot = frame_kabsch_rotation(&h).rotation;
-                for j in 0..3 {
-                    for k in 0..3 {
-                        worst = worst.max((rot[j][k] - qn[k][j] as f64 / 25.0).abs());
+    fn every_isa_returns_the_same_bits() {
+        fn check<J: Job + Copy>(job: J, bits: impl Fn(J::Out) -> Vec<u64>, what: &str, n: usize) {
+            let mut all = on_every_isa(job)
+                .into_iter()
+                .map(|(isa, out)| (isa, bits(out)));
+            let (_, first) = all.next().unwrap();
+            for (isa, out) in all {
+                assert_eq!(out, first, "{what} of {n} rows with {isa}");
+            }
+        }
+        fn sums<const CERT: bool>(s: &[Acc<f64, CERT>]) -> Vec<u64> {
+            s.iter().flat_map(|s| s.bits()).collect()
+        }
+        fn numbers(x: &[f64]) -> Vec<u64> {
+            x.iter().map(|x| x.to_bits()).collect()
+        }
+        fn check_sums<const CERT: bool>(frames: &Frames) {
+            let (a, w, n) = (&frames.a[..], &frames.w[..], frames.w.len());
+            let flat = a.as_flattened();
+            if flat.len() >= 8 {
+                check(Sum::<CERT>(flat), |s| sums(&[s]), "sum", n);
+            }
+            let job = SignedKinetic::<CERT> { m: w, v: a };
+            check(job, |(s, _)| sums(&[s]), "signed kinetic energy", n);
+        }
+        fn check_matrices<const CENTERED: bool>(frames: &Frames) {
+            let (a, b, w, n) = (&frames.a[..], &frames.b[..], &frames.w[..], frames.w.len());
+            let centers = [[0.1, -0.2, 0.3], [1.1, 0.7, -0.4]];
+            let job = Covariance::<CENTERED, false> { a, b, w, centers };
+            check(job, |h| numbers(h.as_flattened()), "covariance", n);
+            let job = Covariance::<CENTERED, true> { a, b, w, centers };
+            let bits = |(h, third): ([[_; 3]; 3], f64)| {
+                let mut bits = sums(h.as_flattened());
+                bits.push(third.to_bits());
+                bits
+            };
+            check(job, bits, "certified covariance", n);
+        }
+        let mut bits = Bits(1);
+        for n in LENGTHS.chain([130, 517]) {
+            for spread in [0, 4, 60] {
+                for frames in [
+                    Frames::new(&mut bits, n, spread),
+                    Frames::cancelling(&mut bits, n, spread),
+                ] {
+                    check_sums::<false>(&frames);
+                    check_sums::<true>(&frames);
+                    check_matrices::<false>(&frames);
+                    check_matrices::<true>(&frames);
+                    let (a, b, w) = (&frames.a[..], &frames.b[..], &frames.w[..]);
+                    let job = Centroid::<false> { r: a, w };
+                    check(job, |s| numbers(&s), "centroid", n);
+                    let job = Centroid::<true> { r: a, w };
+                    check(job, |s| sums(&s), "certified centroid", n);
+                    let m: Vec<f64> = frames.w.iter().map(|w| w.abs()).collect();
+                    let job = Kinetic { m: &m, v: a };
+                    check(job, |s| vec![s.unwrap().to_bits()], "kinetic energy", n);
+                    check(
+                        SquaredDistance { a, b },
+                        |s| vec![s.to_bits()],
+                        "distance",
+                        n,
+                    );
+                    check(ExactSquaredDistance { a, b }, |s| sums(&[s]), "distance", n);
+                    let job = Rotated(
+                        a,
+                        &rotation(0.1),
+                        [b, a].map(|r| r.first().copied().unwrap_or([0.0; 3])),
+                    );
+                    if n >= 8 {
+                        check(job, |r| numbers(r.as_flattened()), "rotation", n);
                     }
                 }
             }
         }
-        assert!(worst < 1e-10, "rotation error {worst:e}");
+    }
+
+    /// The block at the end of a frame repeats some rows, which must not count twice.
+    #[test]
+    fn every_row_counts_once() {
+        for n in LENGTHS {
+            for i in 0..n {
+                let mut a = vec![[0.0; 3]; n];
+                let (mut b, mut w) = (a.clone(), vec![1.0; n]);
+                a[i] = [1.0, 2.0, 4.0];
+                b[i] = [8.0, 64.0, 512.0];
+                w[i] = 3.0;
+                let h = [
+                    [24.0, 192.0, 1536.0],
+                    [48.0, 384.0, 3072.0],
+                    [96.0, 768.0, 6144.0],
+                ];
+                let zero = [0.0; 3];
+                assert_eq!(frame_sum(&w), n as f64 + 2.0);
+                assert_eq!(frame_exact_sum(&w), n as f64 + 2.0);
+                assert_eq!(frame_mean(&w), (n as f64 + 2.0) / n as f64);
+                assert_eq!(frame_exact_mean(&w), (n as f64 + 2.0) / n as f64);
+                assert_eq!(frame_centroid(&a, &w), [3.0, 6.0, 12.0]);
+                assert_eq!(frame_exact_centroid(&a, &w), [3.0, 6.0, 12.0]);
+                assert_eq!(frame_covariance(&a, &b, &w), h);
+                assert_eq!(frame_centered_covariance(&a, &b, &w, zero, zero), h);
+                assert_eq!(frame_exact_covariance(&a, &b, &w), h);
+                assert_eq!(frame_kinetic(&w, &a), 31.5);
+                assert_eq!(frame_exact_kinetic(&w, &a), 31.5);
+                w[i] = -3.0;
+                assert_eq!(frame_kinetic(&w, &a), -31.5);
+                assert_eq!(frame_exact_kinetic(&w, &a), -31.5);
+                assert_eq!(frame_exact_sqdist(&a, &vec![zero; n]), 21.0);
+                let rmsd = sqrt_f64(21.0 / n as f64);
+                assert_eq!(frame_rmsd(&a, &vec![zero; n]), rmsd);
+            }
+        }
+    }
+
+    #[test]
+    fn compensated_kernels_are_as_good_as_twice_the_precision() {
+        let mut bits = Bits(2);
+        for n in LENGTHS {
+            for spread in [0, 1, 20] {
+                for Frames { a, b, w } in [
+                    Frames::new(&mut bits, n, spread),
+                    Frames::cancelling(&mut bits, n, spread),
+                ] {
+                    let flat = a.as_flattened();
+                    let want = exact(flat.iter().map(|&x| [x, 1.0, 1.0]));
+                    assert_near(frame_sum(flat), want, flat.iter().copied(), "sum");
+                    let c = frame_centroid(&a, &w);
+                    let h = frame_covariance(&a, &b, &w);
+                    for j in 0..3 {
+                        let terms = || (0..n).map(|i| [w[i], a[i][j], 1.0]);
+                        let plain = terms().map(|[a, b, _]| a * b);
+                        assert_near(c[j], exact(terms()), plain, "centroid");
+                        for k in 0..3 {
+                            let terms = || (0..n).map(|i| [w[i], a[i][j], b[i][k]]);
+                            let plain = terms().map(|[a, b, c]| a * b * c);
+                            assert_near(h[j][k], exact(terms()), plain, "covariance");
+                        }
+                    }
+                    let terms = || (0..3 * n).map(|i| [flat[i], flat[i], 0.5 * w[i / 3]]);
+                    let plain = terms().map(|[a, b, c]| a * b * c);
+                    if w.iter().any(|w| *w < 0.0) {
+                        assert_near(
+                            frame_kinetic(&w, &a),
+                            exact(terms()),
+                            plain,
+                            "kinetic energy",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn centering_subtracts_the_centers_from_each_row() {
+        let mut bits = Bits(3);
+        let (ca, cb) = ([0.5, -1.25, 0.1], [3.7, 0.2, -0.9]);
+        for n in LENGTHS {
+            let Frames { a, b, w } = Frames::new(&mut bits, n, 2);
+            let less = |r: &[Row], c: Row| -> Vec<Row> {
+                r.iter()
+                    .map(|r| [r[0] - c[0], r[1] - c[1], r[2] - c[2]])
+                    .collect()
+            };
+            assert_eq!(
+                frame_centered_covariance(&a, &b, &w, ca, cb),
+                frame_covariance(&less(&a, ca), &less(&b, cb), &w),
+            );
+        }
+    }
+
+    #[test]
+    fn exact_kernels_round_the_exact_value_once() {
+        let mut bits = Bits(4);
+        for n in LENGTHS.chain([200, 1000]) {
+            for spread in [0, 3, 100, 300] {
+                for Frames { a, b, w } in [
+                    Frames::new(&mut bits, n, spread),
+                    Frames::cancelling(&mut bits, n, spread),
+                ] {
+                    let flat = a.as_flattened();
+                    assert_eq!(frame_exact_sum(flat).to_bits(), repro_sum(flat).to_bits());
+                    let c = frame_exact_centroid(&a, &w);
+                    let h = frame_exact_covariance(&a, &b, &w);
+                    for j in 0..3 {
+                        assert_eq!(c[j], exact((0..n).map(|i| [w[i], a[i][j], 1.0])));
+                        for k in 0..3 {
+                            assert_eq!(h[j][k], exact((0..n).map(|i| [w[i], a[i][j], b[i][k]])));
+                        }
+                    }
+                    let half = |i: usize| [flat[i], flat[i], 0.5 * w[i / 3]];
+                    assert_eq!(frame_exact_kinetic(&w, &a), exact((0..3 * n).map(half)));
+                    let d = |i: usize| flat[i] - b.as_flattened()[i];
+                    let squares = (0..3 * n).map(|i| [d(i), d(i), 1.0]);
+                    assert_eq!(frame_exact_sqdist(&a, &b), exact(squares));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_exact_sum_half_way_between_two_numbers_is_the_even_one() {
+        let big = two(53);
+        assert_eq!(frame_exact_sum(&[big, 1.0]), big);
+        assert_eq!(frame_exact_sum(&[big + 2.0, 1.0]), big + 4.0);
+        assert_eq!(frame_exact_sum(&[-big, -1.0]), -big);
+        // A tiny number settles it.
+        assert_eq!(frame_exact_sum(&[big, 1.0, two(-1000)]), big + 2.0);
+        assert_eq!(frame_exact_sum(&[big, 1.0, -two(-1000)]), big);
+        assert_eq!(
+            frame_exact_sum(&[big, 1.0, -big, -1.0]).to_bits(),
+            0.0f64.to_bits()
+        );
+        // Numbers of the same size hit many such cases.
+        let mut bits = Bits(3);
+        for n in LENGTHS {
+            for _ in 0..100 {
+                let x: Vec<f64> = (0..n).map(|_| bits.number(0)).collect();
+                assert_eq!(frame_exact_sum(&x).to_bits(), repro_sum(&x).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn exact_kernels_do_not_depend_on_the_order_of_the_rows() {
+        let mut bits = Bits(5);
+        for n in LENGTHS {
+            let Frames {
+                mut a,
+                mut b,
+                mut w,
+            } = Frames::cancelling(&mut bits, n, 40);
+            let mut all = || {
+                let (c, h) = (
+                    frame_exact_centroid(&a, &w),
+                    frame_exact_covariance(&a, &b, &w),
+                );
+                let (e, d) = (frame_exact_kinetic(&w, &a), frame_exact_sqdist(&a, &b));
+                a.reverse();
+                b.reverse();
+                w.reverse();
+                (c, h, e, d)
+            };
+            assert_eq!(all(), all());
+        }
+    }
+
+    /// A planar frame has many sums of zeros. As in plain arithmetic, such a sum is negative
+    /// only if all of its terms are.
+    #[test]
+    fn exact_zeros_keep_the_sign_of_plain_arithmetic() {
+        for n in 1..40 {
+            let a = vec![[-0.0, 0.0, 1.5]; n];
+            let b = vec![[2.0, -2.0, -0.0]; n];
+            let w = vec![0.25; n];
+            let zeros = [-0.0, 0.0];
+            let c = frame_exact_centroid(&a, &w);
+            assert_eq!([c[0], c[1]].map(f64::to_bits), zeros.map(f64::to_bits));
+            let h = frame_exact_covariance(&a, &b, &w);
+            assert_eq!(
+                [h[0][0], h[0][1]].map(f64::to_bits),
+                zeros.map(f64::to_bits)
+            );
+            assert_eq!(
+                [h[1][1], h[1][0]].map(f64::to_bits),
+                zeros.map(f64::to_bits)
+            );
+            assert_eq!(
+                frame_exact_sum(&vec![-0.0; n]).to_bits(),
+                (-0.0f64).to_bits()
+            );
+            assert_eq!(frame_exact_sqdist(&a, &a).to_bits(), 0);
+            let still = vec![[0.0; 3]; n];
+            assert_eq!(frame_exact_kinetic(&w, &still).to_bits(), 0);
+            // 1 - 1
+            let mut w = vec![0.0; n + 1];
+            (w[0], w[n]) = (1.0, -1.0);
+            assert_eq!(frame_exact_centroid(&vec![[1.0; 3]; n + 1], &w), [0.0; 3]);
+        }
+        assert_eq!(frame_exact_centroid(&[], &[]).map(f64::to_bits), [0; 3]);
+        assert_eq!(frame_exact_sum(&[]).to_bits(), 0);
+    }
+
+    /// The product of two factors vanishes, or overflows, but that of all three does not.
+    #[test]
+    fn exact_products_survive_factors_far_from_one() {
+        for n in [1, 5, 8, 17, 40] {
+            let mut a = vec![[0.0; 3]; n];
+            let (mut b, mut w) = (a.clone(), vec![0.0; n]);
+            for (x, y, z) in [(-700, -600, 1000), (-1074, -500, 1020), (800, 700, -900)] {
+                (w[n / 2], a[n / 2][1], b[n / 2][2]) = (two(x), 1.5 * two(y), two(z));
+                let h = frame_exact_covariance(&a, &b, &w);
+                assert_eq!(h[1][2], 1.5 * two(x + y + z), "n = {n}");
+            }
+            (w[n / 2], a[n / 2]) = (two(-900), [3.0 * two(700), 0.0, 0.0]);
+            assert_eq!(frame_exact_kinetic(&w, &a), 4.5 * two(500), "n = {n}");
+        }
+    }
+
+    #[test]
+    fn kinetic_energy_keeps_the_ends_of_the_range() {
+        for n in [1, 4, 5, 8, 9, 16, 20] {
+            for i in [0, n / 2, n - 1] {
+                let (mut m, mut v) = (vec![1.0; n], vec![[0.0; 3]; n]);
+                let mut check = |mass: f64, speed: Row, want: f64| {
+                    (m[i], v[i]) = (mass, speed);
+                    assert_eq!(frame_kinetic(&m, &v), want, "row {i} of {n}");
+                    assert_eq!(frame_exact_kinetic(&m, &v), want, "row {i} of {n}");
+                };
+                // Half of the smallest mass is no binary64 number.
+                check(two(-1074), [two(500), 0.0, 0.0], two(-75));
+                // Twice the energy is none either.
+                check(2.0, [two(511), two(511), 0.0], two(1023));
+                check(-2.0, [two(511), two(511), 0.0], -two(1023));
+                check(1.0, [two(600), 0.0, 0.0], f64::INFINITY);
+                check(1.0, [0.0, f64::INFINITY, 0.0], f64::INFINITY);
+                check(f64::INFINITY, [1.0; 3], f64::INFINITY);
+                v[i] = [0.0, f64::NAN, 0.0];
+                assert!(frame_kinetic(&m, &v).is_nan() && frame_exact_kinetic(&m, &v).is_nan());
+            }
+        }
     }
 
     fn ulps_apart(a: f64, b: f64) -> u64 {
-        (a.to_bits() as i64 - b.to_bits() as i64).unsigned_abs()
+        a.to_bits().abs_diff(b.to_bits())
     }
 
-    /// `1 + y^2 + y^2` rounds to 1 in every row when `y^2` is just under half an ulp of 1,
-    /// so a squared speed that drops the rounding of its two additions loses about 2^-52
-    /// of the total, near two ulps when the sum sits high in its binade.
+    /// `1 + y^2 + y^2` rounds to 1 in every row when `y^2` is just under half an ulp of 1. A
+    /// kernel that adds the squares of a row first and drops that error loses about `2^-52`
+    /// of the total.
     #[test]
-    fn kinetic_keeps_the_rounding_of_the_squared_speed_past_16_rows() {
-        let y = crate::siam::sqrt_f64(2.0f64.powi(-53)) * (1.0 - 1e-6);
+    fn kinetic_energy_keeps_the_rounding_of_the_squared_speed() {
+        let y = sqrt_f64(two(-53)) * (1.0 - 1e-6);
         let n = 62;
         let m = vec![1.0; n];
         let v = vec![[1.0, y, y]; n];
-        let got = frame_kinetic(&m, &v);
-        let want = frame_exact_kinetic(&m, &v);
+        let (got, want) = (frame_kinetic(&m, &v), frame_exact_kinetic(&m, &v));
         assert!(ulps_apart(got, want) <= 1, "got {got:e} want {want:e}");
     }
 
     #[test]
-    fn kinetic_of_16_rows_is_within_one_ulp_of_the_rounded_sum() {
+    fn kinetic_energy_of_16_rows_is_within_one_ulp() {
         let mut worst = 0;
-        for seed in 1..3000u64 {
+        for seed in 1..3000 {
             let v = cloud(16, seed);
             let m: Vec<f64> = (0..16).map(|i| 1.0 + (i % 5) as f64 * 0.3).collect();
             worst = worst.max(ulps_apart(
@@ -3389,6 +1510,23 @@ mod tests {
             ));
         }
         assert!(worst <= 1, "{worst} ulps");
+    }
+
+    /// `(1 + 2^-27)^2 = 1 + 2^-26 + 2^-54`, and the last term is the error of the square.
+    #[test]
+    fn a_negative_mass_brings_out_the_errors_of_the_squares() {
+        let x = 1.0 + two(-27);
+        for n in 2..40 {
+            let (mut m, mut v) = (vec![0.0; n], vec![[0.0; 3]; n]);
+            (m[0], v[0]) = (2.0, [x, 0.0, 0.0]);
+            (m[1], v[1]) = (-2.0, [1.0, 0.0, 0.0]);
+            let want = two(-26) + two(-54);
+            assert_eq!(frame_exact_kinetic(&m, &v), want);
+            assert!((frame_kinetic(&m, &v) - want).abs() <= 4.0 * f64::EPSILON * want);
+            let (m, v) = (vec![2.0; n], vec![[x; 3]; n]);
+            let want = frame_exact_kinetic(&m, &v);
+            assert!((frame_kinetic(&m, &v) - want).abs() <= 2.0 * f64::EPSILON * want);
+        }
     }
 
     fn cloud(n: usize, seed: u64) -> Vec<Row> {
@@ -3409,10 +1547,13 @@ mod tests {
             x[0] = 1e16;
             x[1] = 1.0;
             x[n - 1] = -1e16;
+            assert_eq!(frame_sum(&x), 1.0, "n={n}");
             assert_eq!(frame_mean(&x), 1.0 / n as f64, "n={n}");
             x[n / 2] = f64::INFINITY;
             assert_eq!(frame_mean(&x), f64::INFINITY, "n={n}");
         }
+        assert!(frame_mean(&[]).is_nan());
+        assert_eq!(frame_sum(&[]), 0.0);
     }
 
     #[test]
@@ -3421,19 +1562,15 @@ mod tests {
             let mut x = vec![0.0; n];
             x[0] = 1.0;
             x[1] = 1.0 + f64::EPSILON;
-            x[2] = 2f64.powi(-40);
-            x[3] = 2f64.powi(-59);
+            x[2] = two(-40);
+            x[3] = two(-59);
             let want = if n == 12 {
                 0.166_666_666_666_742_49
             } else {
                 0.083_333_333_333_371_24
             };
             assert_eq!(frame_mean(&x), want, "n={n}");
-            assert_eq!(
-                frame_sum(&x),
-                2.0 + 2.0 * f64::EPSILON + 2f64.powi(-40),
-                "n={n}"
-            );
+            assert_eq!(frame_sum(&x), 2.0 + 2.0 * f64::EPSILON + two(-40), "n={n}");
         }
     }
 
@@ -3446,238 +1583,27 @@ mod tests {
     }
 
     #[test]
-    fn horn_rotation_recovers_a_known_rotation() {
-        let a = cloud(40, 5);
-        let (c, s) = (cos_f64(0.4), sin_f64(0.4));
-        let b: Vec<Row> = a
-            .iter()
-            .map(|p| [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]])
-            .collect();
-        let w = vec![1.0 / 40.0; 40];
-        let (rot, rmsd, _, _) = frame_kabsch(&a, &b, &w);
-        assert!(rmsd < 1e-12, "{}", rmsd);
-        let det = rot[0][0] * (rot[1][1] * rot[2][2] - rot[1][2] * rot[2][1])
-            - rot[0][1] * (rot[1][0] * rot[2][2] - rot[1][2] * rot[2][0])
-            + rot[0][2] * (rot[1][0] * rot[2][1] - rot[1][1] * rot[2][0]);
-        assert!((det - 1.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn frame_exact_reductions_round_the_exact_sum() {
-        let r = cloud(40, 9);
-        let w = vec![0.025; 40];
-        let c = frame_exact_centroid(&r, &w);
-        for d in 0..3 {
-            let col: Vec<f64> = r.iter().map(|p| p[d]).collect();
-            assert_eq!(c[d].to_bits(), crate::repro::repro_dot(&w, &col).to_bits());
-        }
-        let flat: Vec<f64> = r.iter().flatten().copied().collect();
-        assert_eq!(
-            frame_exact_sum(&flat).to_bits(),
-            crate::repro::repro_sum(&flat).to_bits()
-        );
-    }
-
-    #[test]
-    fn frame_kernels_match_small_values() {
-        let r = [[1.0, 2.0, 3.0]; 16];
-        let w = [0.0625; 16];
-        assert_eq!(frame_centroid(&r, &w), [1.0, 2.0, 3.0]);
-        let h = frame_covariance(&r, &r, &w);
-        assert_eq!(h[0][0], 1.0);
-        assert_eq!(h[0][2], 3.0);
-        assert_eq!(frame_sqdist(&r, &r), 0.0);
-        assert_eq!(frame_kinetic(&[2.0; 16], &r), 224.0);
-    }
-
-    #[test]
-    fn kinetic_compensates_squared_speed_residual() {
-        // (1 + 2^-27)^2 = 1 + 2^-26 + 2^-54; uncompensated v*v drops the 2^-54 term.
-        let eps = 2.0f64.powi(-27);
-        let vx = 1.0 + eps;
-        for &n in &[2usize, 4, 5, 8, 12, 16, 24, 33] {
-            let m_pos = vec![2.0; n];
-            let v_pos = vec![[vx, vx, vx]; n];
-            let exact_pos = frame_exact_kinetic(&m_pos, &v_pos);
-            let got_pos = frame_kinetic(&m_pos, &v_pos);
-            let err_pos = (got_pos - exact_pos).abs();
-            assert!(
-                err_pos <= 2.0 * f64::EPSILON * exact_pos,
-                "pos n={n}: got={got_pos:.17e} exact={exact_pos:.17e} err={err_pos:.3e}"
-            );
-            // Cancellation between +m*(1+2^-27)^2 and -m*1^2 isolates the 2^-54 square tail.
-            let mut m_sgn = vec![0.0; n];
-            let mut v_sgn = vec![[0.0; 3]; n];
-            m_sgn[0] = 2.0;
-            m_sgn[1] = -2.0;
-            v_sgn[0] = [vx, 0.0, 0.0];
-            v_sgn[1] = [1.0, 0.0, 0.0];
-            let exact_sgn = frame_exact_kinetic(&m_sgn, &v_sgn);
-            let got_sgn = frame_kinetic(&m_sgn, &v_sgn);
-            assert!(
-                (got_sgn - exact_sgn).abs() <= 4.0 * f64::EPSILON * exact_sgn.abs(),
-                "signed n={n}: got={got_sgn:.17e} exact={exact_sgn:.17e}"
-            );
-        }
-    }
-
-    #[test]
-    fn singular_values_rank1_axis_aligned_and_rotated_below_tol() {
-        let axis = [[0.0, 0.0, 1.25], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
-        let s_axis = frame_singular_values(&axis);
-        assert!((s_axis[0] - 1.25).abs() < 1e-14);
-        assert!(s_axis[1] <= 1e-12 * s_axis[0], "s_axis={s_axis:?}");
-        let u = [1.3, -2.7, 0.9];
-        let v = [-0.5, 1.8, 2.1];
-        let mut rot = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                rot[i][j] = u[i] * v[j];
-            }
-        }
-        let s_rot = frame_singular_values(&rot);
-        assert!(s_rot[1] <= 1e-12 * s_rot[0], "s_rot={s_rot:?}");
-    }
-
-    #[test]
-    fn mean_and_sum_short_paths_match_sum2_and_edges() {
-        for n in 0..=33usize {
-            let x: Vec<f64> = (0..n)
-                .map(|i| sin_f64((i as f64) * 1.13 + 0.5) * 4.5)
-                .collect();
-            let s_got = frame_sum(&x);
-            let s_ref = crate::repro::repro_sum(&x);
-            if n == 0 {
-                assert_eq!(s_got, 0.0);
-                assert!(frame_mean(&x).is_nan());
-                continue;
-            }
-            let scale = s_ref.abs().max(1.0);
-            assert!(
-                (s_got - s_ref).abs() <= 2.0 * f64::EPSILON * scale,
-                "sum n={n}: got={s_got} ref={s_ref}"
-            );
-            let m_got = frame_mean(&x);
-            let m_ref = s_ref / n as f64;
-            assert!(
-                (m_got - m_ref).abs() <= 2.0 * f64::EPSILON * m_ref.abs().max(1.0),
-                "mean n={n}: got={m_got} ref={m_ref}"
-            );
-        }
-        for &n in &[12usize, 24] {
-            // Heavy cancellation must fall back to Sum2 and keep the low bits.
-            let mut cancel = vec![0.0; n];
-            cancel[0] = 1e16;
-            cancel[1] = 1.0;
-            cancel[n - 1] = -1e16;
-            assert_eq!(frame_sum(&cancel), 1.0);
-            assert_eq!(frame_mean(&cancel), 1.0 / n as f64);
-            // NaN in every lane must propagate NaN.
+    fn sums_of_special_values_are_those_of_sum2() {
+        for n in 1..40 {
             for lane in 0..n {
-                let mut v = vec![1.0; n];
-                v[lane] = f64::NAN;
-                assert!(frame_sum(&v).is_nan(), "n={n} lane={lane}");
-                assert!(frame_mean(&v).is_nan(), "n={n} lane={lane}");
+                let mut x = vec![1.0; n];
+                x[lane] = f64::NAN;
+                assert!(frame_sum(&x).is_nan(), "n={n} lane={lane}");
+                assert!(frame_mean(&x).is_nan(), "n={n} lane={lane}");
+                x[lane] = f64::INFINITY;
+                assert!(!frame_sum(&x).is_finite());
+                assert_eq!(frame_sum(&x).is_nan(), sum2(&x).is_nan());
             }
-            // Non-finite inputs must bypass the fixed-point path and match Sum2.
-            let mut inf_v = vec![1.0; n];
-            inf_v[n / 2] = f64::INFINITY;
-            assert!(!frame_sum(&inf_v).is_finite());
-            assert_eq!(
-                frame_sum(&inf_v).is_nan(),
-                crate::eft::sum2(&inf_v).is_nan()
-            );
-            let neg0 = vec![-0.0; n];
-            assert_eq!(
-                frame_sum(&neg0).to_bits(),
-                crate::eft::sum2(&neg0).to_bits()
-            );
-            // Subnormals and huge values.
-            let sub = vec![1e-315; n];
-            assert!((frame_mean(&sub) - 1e-315).abs() <= 1e-322);
+            let zeros = vec![-0.0; n];
+            assert_eq!(frame_sum(&zeros).to_bits(), sum2(&zeros).to_bits());
+            let small = vec![1e-315; n];
+            assert!((frame_mean(&small) - 1e-315).abs() <= 1e-322);
         }
     }
 
     #[test]
-    fn horn_closed_form_matches_identity_and_180_degree_rotations() {
-        for &n in &[4usize, 8, 16] {
-            let a = cloud(n, 17);
-            let w = vec![1.0 / n as f64; n];
-            let (rot_id, rmsd_id, _, _) = frame_kabsch(&a, &a, &w);
-            assert!(rmsd_id < 1e-13, "id n={n} rmsd={rmsd_id}");
-            for (i, row) in rot_id.iter().enumerate() {
-                assert!((row[i] - 1.0).abs() < 1e-12);
-            }
-            // 180 degree rotation about z: (x, y, z) -> (-x, -y, z).
-            let b: Vec<Row> = a.iter().map(|p| [-p[0], -p[1], p[2]]).collect();
-            let (rot_pi, rmsd_pi, _, _) = frame_kabsch(&a, &b, &w);
-            assert!(rmsd_pi < 1e-12, "pi n={n} rmsd={rmsd_pi}");
-            let det = rot_pi[0][0] * (rot_pi[1][1] * rot_pi[2][2] - rot_pi[1][2] * rot_pi[2][1])
-                - rot_pi[0][1] * (rot_pi[1][0] * rot_pi[2][2] - rot_pi[1][2] * rot_pi[2][0])
-                + rot_pi[0][2] * (rot_pi[1][0] * rot_pi[2][1] - rot_pi[1][1] * rot_pi[2][0]);
-            assert!((det - 1.0).abs() < 1e-12);
-        }
-    }
-
-    #[test]
-    fn exact_frame_kernels_match_repro_across_short_and_long_lengths() {
-        for &n in &[1usize, 3, 4, 7, 8, 12, 16, 24, 32, 33, 40] {
-            let a = cloud(n, 21 + n as u64);
-            let b = cloud(n, 91 + n as u64);
-            let w: Vec<f64> = (0..n).map(|i| 1.0 + (i % 5) as f64 * 0.25).collect();
-            let flat: Vec<f64> = a.iter().flatten().copied().collect();
-            assert_eq!(
-                frame_exact_sum(&flat).to_bits(),
-                crate::repro::repro_sum(&flat).to_bits(),
-                "exact_sum n={n}"
-            );
-            let mut acc_k = ReproAcc::new();
-            for i in 0..n {
-                for &u in &a[i] {
-                    let (hi, lo) = two_prod_fma(u, u);
-                    acc_k.add_prod(0.5 * w[i], hi);
-                    acc_k.add_prod(0.5 * w[i], lo);
-                }
-            }
-            assert_eq!(
-                frame_exact_kinetic(&w, &a).to_bits(),
-                acc_k.finalize().to_bits(),
-                "exact_kinetic n={n}"
-            );
-            let cov = frame_exact_covariance(&a, &b, &w);
-            for j in 0..3 {
-                for k in 0..3 {
-                    let mut acc = ReproAcc::new();
-                    for i in 0..n {
-                        let (hi, lo) = two_prod_fma(a[i][j], b[i][k]);
-                        acc.add_prod(w[i], hi);
-                        acc.add_prod(w[i], lo);
-                    }
-                    assert_eq!(
-                        cov[j][k].to_bits(),
-                        acc.finalize().to_bits(),
-                        "exact_cov n={n} ({j},{k})"
-                    );
-                }
-            }
-            let mut acc_sq = ReproAcc::new();
-            for i in 0..n {
-                for d in 0..3 {
-                    let diff = a[i][d] - b[i][d];
-                    acc_sq.add_prod(diff, diff);
-                }
-            }
-            assert_eq!(
-                frame_exact_sqdist(&a, &b).to_bits(),
-                acc_sq.finalize().to_bits(),
-                "exact_sqdist n={n}"
-            );
-        }
-    }
-
-    #[test]
-    fn frame_covariance_keeps_cancelled_terms_at_every_length() {
-        for n in 3..=40 {
+    fn covariance_keeps_cancelled_terms_at_every_length() {
+        for n in 3..76 {
             let mut a = vec![[0.0; 3]; n];
             a[0] = [1e17; 3];
             a[n / 2] = [-1e17; 3];
@@ -3690,57 +1616,79 @@ mod tests {
     }
 
     #[test]
-    fn short_centroid_and_covariance_stay_within_the_dot2_bound() {
-        for n in 1..=40 {
-            let a = cloud(n, 30 + n as u64);
-            let b = cloud(n, 70 + n as u64);
-            let w: Vec<f64> = (0..n).map(|i| 0.5 + i as f64 * 0.01).collect();
-            let h = frame_covariance(&a, &b, &w);
-            let x = frame_exact_covariance(&a, &b, &w);
-            for j in 0..3 {
-                for k in 0..3 {
-                    let abs: f64 = (0..n).map(|i| (w[i] * a[i][j] * b[i][k]).abs()).sum();
-                    let tol = x[j][k].abs() * f64::EPSILON + abs * 1e-28;
-                    assert!((h[j][k] - x[j][k]).abs() <= tol, "n = {n} ({j}, {k})");
-                }
+    fn rmsd_is_the_root_of_the_mean_square() {
+        for n in LENGTHS.skip(1).chain([130, 517]) {
+            let (a, b) = (cloud(n, 7 + n as u64), cloud(n, 70 + n as u64));
+            let want = sqrt_f64(frame_exact_sqdist(&a, &b) / n as f64);
+            let got = frame_rmsd(&a, &b);
+            // At most one addition per block and row, and half of their errors after the root.
+            let bound = (n as f64 / 8.0 + 8.0) * f64::EPSILON / 2.0 * want;
+            assert!((got - want).abs() <= bound, "n = {n}: {got:e} for {want:e}");
+            assert_eq!(frame_rmsd(&a, &a), 0.0);
+        }
+        assert_eq!(frame_rmsd(&[], &[]), 0.0);
+    }
+
+    /// The squares leave the range of binary64 long before the result does.
+    #[test]
+    fn rmsd_does_not_depend_on_the_scale() {
+        for n in [1, 7, 15, 16, 33] {
+            let mut a = vec![[3.0, 0.0, 4.0]; n];
+            let zero = vec![[0.0; 3]; n];
+            assert_eq!(frame_rmsd(&a, &zero), 5.0);
+            for exponent in [-1074, -1000, -600, -500, -440, 500, 600, 1020] {
+                let scale = |x: f64| ldexp_f64(x, exponent);
+                let scaled: Vec<Row> = a.iter().map(|r| r.map(scale)).collect();
+                assert_eq!(frame_rmsd(&scaled, &zero), scale(5.0), "2^{exponent}");
             }
-            let c = frame_centroid(&a, &w);
-            let xc = frame_exact_centroid(&a, &w);
-            for d in 0..3 {
-                let abs: f64 = (0..n).map(|i| (w[i] * a[i][d]).abs()).sum();
-                let tol = xc[d].abs() * f64::EPSILON + abs * 1e-28;
-                assert!((c[d] - xc[d]).abs() <= tol, "n = {n} centroid {d}");
+            a[n / 2][1] = f64::INFINITY;
+            assert_eq!(frame_rmsd(&a, &zero), f64::INFINITY);
+            assert!(frame_rmsd(&a, &a).is_nan());
+            a[n / 2][1] = f64::NAN;
+            assert!(frame_rmsd(&a, &zero).is_nan());
+        }
+    }
+
+    #[test]
+    fn every_row_of_a_rotated_frame_has_the_bits_of_that_row_alone() {
+        let mut bits = Bits(6);
+        let (from, to) = ([0.3, -0.1, 7.0], [1.5, 0.0, -2.5]);
+        for n in LENGTHS {
+            let (rot, a) = (rotation(0.37), Frames::new(&mut bits, n, 3).a);
+            let mut out = vec![[f64::NAN; 3]; n];
+            frame_rotate(&a, &rot, from, to, &mut out);
+            for (row, out) in a.iter().zip(&out) {
+                let mut alone = [[0.0; 3]];
+                frame_rotate(&[*row], &rot, from, to, &mut alone);
+                assert_eq!(alone, [*out], "{n} rows");
             }
         }
     }
 
-    /// Below eight atoms the packed accumulator stores the exact sum, so it
-    /// matches the tiled accumulator bit for bit, also across binades and
-    /// where a term underflows.
+    #[cfg(feature = "std")]
     #[test]
-    fn short_exact_kinetic_stores_the_bits_of_the_tiled_sum() {
-        let mut s = 7u64;
-        let mut r = move || {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            s
-        };
-        for case in 0..20_000 {
-            let n = 1 + case % 7;
-            let spread = [4, 60, 400][case % 3];
-            let mut x = || {
-                let u = r();
-                let e = (u % spread) as i32 - (spread / 2) as i32;
-                let f = 1.0 + (u >> 11) as f64 / (1u64 << 53) as f64;
-                let f = if u & 1 == 0 { -f } else { f };
-                f * 2.0f64.powi(e)
-            };
-            let v: Vec<Row> = (0..n).map(|_| [x(), x(), x()]).collect();
-            let m: Vec<f64> = (0..n).map(|_| x().abs()).collect();
-            let got = frame_exact_kinetic(&m, &v);
-            let want = exact_kinetic_by_acc(&m, &v, n);
-            assert_eq!(got.to_bits(), want.to_bits(), "n = {n} case {case}");
+    fn frames_of_different_length_are_refused() {
+        fn refuses(f: impl FnOnce() + core::panic::UnwindSafe) -> bool {
+            std::panic::catch_unwind(f).is_err()
         }
+        let (r, w) = ([[1.0; 3]; 9], [1.0; 9]);
+        let zero = [0.0; 3];
+        assert!(refuses(|| _ = frame_centroid(&r, &w[1..])));
+        assert!(refuses(|| _ = frame_exact_centroid(&r[1..], &w)));
+        assert!(refuses(|| _ = frame_covariance(&r, &r[1..], &w)));
+        assert!(refuses(|| _ = frame_covariance(&r, &r, &w[1..])));
+        assert!(refuses(
+            || _ = frame_centered_covariance(&r[1..], &r, &w, zero, zero)
+        ));
+        assert!(refuses(|| _ = frame_exact_covariance(&r, &r, &w[1..])));
+        assert!(refuses(|| _ = frame_kinetic(&w, &r[1..])));
+        assert!(refuses(|| _ = frame_exact_kinetic(&w[1..], &r)));
+        assert!(refuses(|| _ = frame_rmsd(&r, &r[1..])));
+        assert!(refuses(|| _ = frame_exact_sqdist(&r[1..], &r)));
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(refuses(move || {
+            let mut out = [[0.0; 3]; 8];
+            frame_rotate(&r, &identity, zero, zero, &mut out);
+        }));
     }
 }

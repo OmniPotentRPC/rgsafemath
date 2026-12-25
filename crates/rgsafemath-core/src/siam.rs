@@ -3472,6 +3472,19 @@ mod tests {
     }
 
     #[test]
+    fn blue_norm2_is_within_four_ulps_of_the_exact_norm() {
+        let v: Vec<f64> = (0..257)
+            .map(|i| crate::special::sinpi_certified(i as f64 * 0.1178) * 3.5)
+            .collect();
+        let want = sqrt_f64(crate::repro::repro_dot(&v, &v));
+        let got = blue_norm2(&v);
+        assert!(
+            (got - want).abs() <= 4.0 * f64::EPSILON * want,
+            "{got} for {want}"
+        );
+    }
+
+    #[test]
     fn blue_norm2_simd_lengths_edges_and_rows() {
         for n in [
             0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257,

@@ -1247,6 +1247,8 @@ inline double ln_certified(double x) noexcept { return rgsafemath_ln_certified(x
 /// `ln_fast` stays within 1 ULP of `ln_certified`.
 inline double ln_fast(double x) noexcept { return rgsafemath_ln_fast(x); }
 inline double ln1p_certified(double t) noexcept { return rgsafemath_ln1p_certified(t); }
+inline double log2_certified(double x) noexcept { return rgsafemath_log2_certified(x); }
+inline double log10_certified(double x) noexcept { return rgsafemath_log10_certified(x); }
 inline double exp_certified(double x) noexcept { return rgsafemath_exp_certified(x); }
 inline double expm1_certified(double x) noexcept { return rgsafemath_expm1_certified(x); }
 inline double atan_certified(double x) noexcept { return rgsafemath_atan_certified(x); }
@@ -1294,6 +1296,18 @@ inline std::pair<double, double> beta_inc_certified(double a, double b, double x
     double lower = 0.0;
     double upper = 0.0;
     rgsafemath_beta_inc_certified(a, b, x, y, &lower, &upper);
+    return {lower, upper};
+}
+inline std::pair<double, double> beta_quantile_certified(double a, double b, double p, double q) noexcept {
+    double x = 0.0;
+    double y = 0.0;
+    rgsafemath_beta_quantile_certified(a, b, p, q, &x, &y);
+    return {x, y};
+}
+inline std::pair<double, double> gamma_inc_certified(double a, double x) noexcept {
+    double lower = 0.0;
+    double upper = 0.0;
+    rgsafemath_gamma_inc_certified(a, x, &lower, &upper);
     return {lower, upper};
 }
 inline double student_t_sf_certified(double t, double nu) noexcept {

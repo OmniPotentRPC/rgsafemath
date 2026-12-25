@@ -33,8 +33,8 @@ use rgsafemath_core::{
     gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi, kahan_triangle_area,
     lambert_w0_certified, lambert_wm1_certified, ldexp_f64, ln_certified, ln_certified_slice,
     ln_fast, ln_fast_slice, ln1p_certified, ln1p_certified_slice, ln1p_certified_slice_parallel,
-    log_add_exp_certified, log_sinh_positive, log_sum_exp_certified, log1mexp,
-    mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm, phi1_certified,
+    log_add_exp_certified, log_sinh_positive, log_sum_exp_certified, log1mexp, log2_certified,
+    log10_certified, mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm, phi1_certified,
     phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot, repro_sum,
     repro_sum_bf16, repro_sum_f16, robust_complex_div, ruiz_equilibrate_with_iters, safe_givens,
     sincospi_certified, sincospi_certified_slice, sinhc_pair_certified, sinpi_certified,
@@ -1297,6 +1297,16 @@ fn py_ln_fast(x: f64) -> f64 {
 #[pyfunction]
 fn py_ln1p_certified(t: f64) -> f64 {
     ln1p_certified(t)
+}
+
+#[pyfunction]
+fn py_log2_certified(x: f64) -> f64 {
+    log2_certified(x)
+}
+
+#[pyfunction]
+fn py_log10_certified(x: f64) -> f64 {
+    log10_certified(x)
 }
 
 #[pyfunction]
@@ -2848,6 +2858,8 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_ln_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_ln_fast, m)?)?;
     m.add_function(wrap_pyfunction!(py_ln1p_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log2_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log10_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_exp_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_expm1_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_atan_certified, m)?)?;

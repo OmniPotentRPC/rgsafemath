@@ -2,6 +2,8 @@
   "ln": {
     "LN2_42_HI": "0x3fe6_2e42_fefa_3800",
     "LN2_42_LO": "0x3d2e_f357_93c7_6730",
+    "LOG10_2_42_HI": "0x3fd3_4413_509f_8000",
+    "LOG10_2_42_LO": "0xbd38_0433_b83b_532a",
     "LN_TABLE": [
       [
         1.453125,
@@ -880,6 +882,14 @@
     "relative_error": 3.992513521739477e-21
   },
   "constants": {
+    "INV_LN2": [
+      "0x3ff7_1547_652b_82fe",
+      "0x3c77_77d0_ffda_0d24"
+    ],
+    "INV_LN10": [
+      "0x3fdb_cb7b_1526_e50e",
+      "0x3c69_5355_baaa_fad3"
+    ],
     "HALF_LN_2PI": [
       "0x3fed_67f1_c864_beb5",
       "0xbc86_5b5a_1b7f_f5df"

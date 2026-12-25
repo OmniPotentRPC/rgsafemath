@@ -117,7 +117,7 @@ pub use elem::{
     exp_certified_slice_inplace, expm1_certified, expm1_certified_slice,
     expm1_certified_slice_parallel, half_minus_atan_over_pi, ln_certified, ln_certified_slice,
     ln_fast, ln_fast_slice, ln_reduced, ln1p_certified, ln1p_certified_slice,
-    ln1p_certified_slice_parallel, one_minus_sum,
+    ln1p_certified_slice_parallel, log2_certified, log10_certified, one_minus_sum,
 };
 pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
 pub use goal_cert::{
@@ -170,9 +170,10 @@ pub use special::{
     sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
 };
 pub use statistics::{
-    beta_inc_certified, ln_beta_certified, ln_gamma_certified, normal_cdf_certified,
-    normal_isf_certified, normal_pdf_certified, normal_quantile_certified, normal_sf_certified,
-    student_t_cdf_certified, student_t_quantile_certified, student_t_sf_certified,
+    beta_inc_certified, beta_quantile_certified, gamma_inc_certified, ln_beta_certified,
+    ln_gamma_certified, normal_cdf_certified, normal_isf_certified, normal_pdf_certified,
+    normal_quantile_certified, normal_sf_certified, student_t_cdf_certified,
+    student_t_quantile_certified, student_t_sf_certified,
 };
 pub use tuned_profiles::{
     A100_SM80_PROFILE, ARM_NEON_PROFILE, CpuTunedProfile, GpuTunedProfile, PORTABLE_PROFILE,

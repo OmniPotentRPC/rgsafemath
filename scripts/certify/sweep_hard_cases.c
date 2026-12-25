@@ -61,6 +61,8 @@ typedef struct {
 #define DEFINE_REFERENCES(T, S, TERMS)                                                             \
   static T ref_ln_##S(double x) { return log##S(x); }                                              \
   static T ref_ln1p_##S(double t) { return log1p##S(t); }                                          \
+  static T ref_log2_##S(double x) { return log2##S(x); }                                           \
+  static T ref_log10_##S(double x) { return log10##S(x); }                                         \
   static T ref_exp_##S(double x) { return exp##S(x); }                                             \
   static T ref_expm1_##S(double x) { return expm1##S(x); }                                         \
   static T ref_atan_##S(double x) { return atan##S(x); }                                           \
@@ -278,6 +280,24 @@ static const certified_kernel KERNELS[] = {
       {0.25, 1.0},
       {1.0, 3.0},
       {3.0, 64.0},
+      {64.0, DBL_MAX}}},
+    {KERNEL(log2, rgsafemath_log2_certified),
+     {{DBL_TRUE_MIN, 0x1p-10},
+      {0x1p-10, 0.5},
+      {0.5, 0.6875},
+      {0.6875, 1.0},
+      {1.0, 1.375},
+      {1.375, 2.0},
+      {2.0, 64.0},
+      {64.0, DBL_MAX}}},
+    {KERNEL(log10, rgsafemath_log10_certified),
+     {{DBL_TRUE_MIN, 0x1p-10},
+      {0x1p-10, 0.5},
+      {0.5, 0.6875},
+      {0.6875, 1.0},
+      {1.0, 1.375},
+      {1.375, 2.0},
+      {2.0, 64.0},
       {64.0, DBL_MAX}}},
     {KERNEL(log1mexp, rgsafemath_log1mexp),
      {{DBL_MIN, 0x1p-7},

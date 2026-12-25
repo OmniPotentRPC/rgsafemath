@@ -96,7 +96,18 @@ All notable changes to `rgsafemath` will be documented in this file.
   Clang names `__float128` where that keyword exists.
   Clang on aarch64 Linux names `long double`.
   The float64 kernels stay the default.
-
+- **Logarithms to the bases 2 and 10 (`elem`):**
+  - `log2_certified` and `log10_certified` cover every binary64 number, with a largest error of `0.501 ULP`. A power of the base has its exact logarithm.
+- **Incomplete gamma function (`statistics`):**
+  - `gamma_inc_certified` returns both tails of the regularized incomplete gamma function, each within `0.502 ULP`, for a parameter up to `2^900`. They are the tails of the gamma, chi-squared, and Poisson distributions.
+- **Quantile of the beta distribution (`statistics`):**
+  - `beta_quantile_certified` inverts `beta_inc_certified`. It takes a probability and its complement and returns `x` and `1 - x`, each within `0.501 ULP`, for parameters up to `2^900`.
+- **Compensated sum of an iterator (`eft`):**
+  - `Sum2` implements `FromIterator<f64>` and `Extend<f64>`. `values.collect::<Sum2>().value()` has the bits of `sum2_seq`.
+- **C, C++, Fortran, and Python:**
+  - C has both logarithms, `gamma_inc_certified` and `beta_quantile_certified` with the prefix `rgsafemath_`, and C++ in the namespace `rgsafemath`. Fortran and Python have both logarithms.
+- **Searches and reference values (`scripts/certify`):**
+  - `sweep_hard_cases.c` covers both logarithms with 16 intervals, and `sweep_statistics.c` the incomplete gamma function with 10 boxes and the beta quantile with 16. `statistics_oracles.py` has reference values for both.
 
 ### Changed
 - `exact_gemm` with the automatic backend and `gemm_exact_residual` compute most outputs with about twice the working precision.
@@ -171,7 +182,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 - The optional length-3 header dot checks the top byte of each entry.
   A maximum in `[0x27, 0x57]` returns the same plain sum as the C ABI.
   Other inputs keep the existing short path.
-
+- **Functions of two and more arguments (`statistics`):**
+  - `ln_beta_certified`, `beta_inc_certified`, `student_t_sf_certified`, `student_t_cdf_certified`, and `student_t_quantile_certified` are compiled once. Every call used to put a copy of the function into the program, of 100 kB for `beta_inc_certified` and `student_t_quantile_certified`. A further call now takes less than 100 bytes. The bits stay the same.
 
 ### Fixed
 - A wide reproducible binary128 dot uses the full bin array when it drops a
@@ -189,7 +201,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 - Prepared SIMD stencil runs write every component of an array-of-structures
   cell.
 - A fused stencil center uses `fma_f64`, so that body builds without `std`.
-
+- **Incomplete beta function of tiny parameters (`statistics`):**
+  - `beta_inc_certified` keeps the digits of a tail that is small because a parameter is below about `3e-275`. Products in the subnormal range cost it some of them, and for the smallest parameters the tail was negative.
 
 ## [0.13.0] - 2026-12-24
 

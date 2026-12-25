@@ -1187,7 +1187,7 @@ impl Operands<'_> {
             // Zeros save time. A sample of them takes much less than the threads can save.
             ns = ns_for(nonzero_share(a));
         }
-        if narrow::fits(k, n) {
+        if narrow::fits([m, k, n]) {
             return narrow::certify(self, out, ns);
         }
 
@@ -1312,8 +1312,8 @@ impl Operands<'_> {
 }
 
 /// [`Costs`] on this CPU for sums of three parts, or of two.
-fn costs([_, k, n]: [usize; 3], three: bool) -> Costs {
-    let all = if narrow::fits(k, n) {
+fn costs(sizes: [usize; 3], three: bool) -> Costs {
+    let all = if narrow::fits(sizes) {
         &NARROW_COSTS
     } else {
         &COSTS
@@ -1324,8 +1324,8 @@ fn costs([_, k, n]: [usize; 3], three: bool) -> Costs {
 /// Nanoseconds that an inner index is expected to take in the first pass. `share` is the part of
 /// the entries of `A` that are not zero.
 fn index_ns(sizes: [usize; 3], share: f64, three: bool) -> f64 {
-    let ([m, k, n], [each, of_a, of_b, ..]) = (sizes, costs(sizes, three));
-    let lanes = if narrow::fits(k, n) {
+    let ([m, _, n], [each, of_a, of_b, ..]) = (sizes, costs(sizes, three));
+    let lanes = if narrow::fits(sizes) {
         n as f64
     } else {
         // All rows of `A` in a tile have to be zero in the same place.
@@ -1364,7 +1364,7 @@ pub(crate) fn expected_ns(sizes: [usize; 3], numbers: [f64; 2], share_of_c: Opti
     let [products, entries] = numbers;
     let three = share_of_c.is_some();
     let first = first_pass_ns(sizes, entries / (m * k), three);
-    if narrow::fits(sizes[1], sizes[2]) {
+    if narrow::fits(sizes) {
         return first;
     }
     // Outputs without any term cost time, together with their seven neighbours. The zeros of `C`
@@ -1440,7 +1440,7 @@ mod tests {
             let Self(product, m) = self;
             let Operands { b, k, n, .. } = product.operands;
             let mut out = vec![0.0; m * n];
-            if narrow::fits(k, n) {
+            if narrow::fits([m, k, n]) {
                 let column = |j: usize| b[j..].iter().step_by(n).copied();
                 let columns: Vec<f64> = (0..n).flat_map(column).collect();
                 let narrow = narrow::Narrow {
@@ -2064,6 +2064,8 @@ mod tests {
             [300, 70, 3],
             [81, 2100, 4],
             // A few products for each output.
+            [1000, 3, 3],
+            [501, 45, 4],
             [500, 5, 1],
             [77, 2, 2],
             [4000, 15, 2],

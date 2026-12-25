@@ -21,6 +21,9 @@ use crate::shared::{for_rows, threads};
 use alloc::{vec, vec::Vec};
 use core::ops::Range;
 
+#[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+mod arm;
+
 /// Moduli in one vector.
 const LANES: usize = 16;
 /// The largest number of vectors for all moduli. No more than 54 numbers up to 256 are without a
@@ -149,6 +152,10 @@ enum Isa {
     Avx2,
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     Vnni,
+    #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+    Dot,
+    #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+    Matrix,
 }
 
 /// What the order of the residues in memory depends on.
@@ -191,8 +198,23 @@ impl Form {
 impl Isa {
     /// Those that this CPU has, and the best one is the last.
     fn all() -> impl DoubleEndedIterator<Item = Self> {
-        #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+        #[cfg(not(all(
+            feature = "std",
+            any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_endian = "little")
+            )
+        )))]
         let vectors = [None; 2];
+        #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+        let vectors = {
+            use std::arch::is_aarch64_feature_detected as has;
+            let dot = has!("dotprod");
+            [
+                dot.then_some(Self::Dot),
+                (dot && has!("i8mm")).then_some(Self::Matrix),
+            ]
+        };
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         let vectors = {
             use std::is_x86_feature_detected as has;
@@ -216,6 +238,10 @@ impl Isa {
             Self::Avx2 => Form::of::<x86::Pairs>(),
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             Self::Vnni => Form::of::<x86::Bytes>(),
+            #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+            Self::Dot => Form::of::<arm::Bytes<false>>(),
+            #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+            Self::Matrix => Form::of::<arm::Bytes<true>>(),
         }
     }
 
@@ -227,6 +253,10 @@ impl Isa {
             Self::Avx2 => unsafe { x86::run_avx2(job) },
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             Self::Vnni => unsafe { x86::run_vnni(job) },
+            #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+            Self::Dot => unsafe { arm::run_dot(job) },
+            #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+            Self::Matrix => unsafe { arm::run_matrix(job) },
         }
     }
 }
@@ -1289,6 +1319,8 @@ pub(super) fn expected_ns([m, k, n]: [usize; 3], moduli: usize) -> f64 {
         Isa::Vnni => VNNI_COSTS,
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         Isa::Avx2 => AVX2_COSTS,
+        #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+        Isa::Dot | Isa::Matrix => PLAIN_COSTS,
         Isa::Plain => PLAIN_COSTS,
     };
     let each = entry * k * (m + n) + product * m * k * n + output * m * n;

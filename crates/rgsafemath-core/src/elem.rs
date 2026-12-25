@@ -32,9 +32,10 @@
 
 use crate::accurate;
 use crate::eft::{Sum2, fma_dispatch, fma_f64, two_prod_fma};
+use crate::lanes::packed::{Eight, Job, dispatch, fused};
 use crate::lanes::{
-    Kernel, Lanes, Table32, Table128, fast_two_sum, map_slice, map_slice_inplace,
-    map_slice_parallel, map_slice_switch, map_switch_parallel, sign_not, sign_or, two_sum,
+    Kernel, Lanes, PART, Table32, Table128, fast_two_sum, map_slice, map_slice_inplace,
+    map_slice_parallel, quotient, two_sum,
 };
 
 #[inline(always)]
@@ -283,20 +284,17 @@ pub(crate) static LN_TABLE: [(f64, u64, u64); 128] = [
     (0.73046875, 0x3fd4_19b4_23d5_f000, 0xbd3c_e379_226d_e3ec),
 ];
 
-/// [`LN_TABLE`] in the three rows that [`Lanes::lookup128`] gathers.
-static LN_LANES: Table128 = ln_lanes();
-
-const fn ln_lanes() -> Table128 {
-    let (mut inv, mut hi, mut lo) = ([0.0; 128], [0.0; 128], [0.0; 128]);
-    let mut i = 0;
-    while i < 128 {
-        inv[i] = LN_TABLE[i].0;
-        hi[i] = f64::from_bits(LN_TABLE[i].1);
-        lo[i] = f64::from_bits(LN_TABLE[i].2);
-        i += 1;
+/// [`LN_TABLE`] in the layout that [`Lanes::lookup128`] reads.
+static LN_LANES: Table128 = {
+    let mut rows = [[0.0; 4]; 128];
+    let mut j = 0;
+    while j < 128 {
+        let (inv, hi, lo) = LN_TABLE[j];
+        rows[j] = [inv, f64::from_bits(hi), f64::from_bits(lo), 0.0];
+        j += 1;
     }
-    Table128 { inv, hi, lo }
-}
+    Table128(rows)
+};
 
 /// `t + ln(1 + r)` as an unevaluated sum, for `|r| <= 2^-7` and either
 /// `|t_hi| > |r|` or `t_hi == 0`.
@@ -333,23 +331,31 @@ fn ln_argument<L: Lanes>(z: L, inv: L) -> L {
     (zh * inv - L::splat(1.0)) + (z - zh) * inv
 }
 
-/// `ln(x)` for finite `x > 0`, as the unevaluated sum from [`ln_dd`]. The operations are the
-/// same, one lane at a time.
+/// [`ln_split`] in every lane, for the numbers from `f64::MIN_POSITIVE` to `f64::MAX`.
 #[inline(always)]
-fn ln_dd_lanes<L: Lanes>(x: L) -> (L, L) {
-    const TWO54: f64 = 18_014_398_509_481_984.0;
-    const SUB_BIAS: u64 = (-54i64) as u64;
-    let sub = x.ult_bit(0x0010_0000_0000_0000);
-    let ix = L::blend(sub, x, x * L::splat(TWO54));
-    let k0 = L::blend(sub, L::splat_bits(0), L::splat_bits(SUB_BIAS));
-    let tmp = ix.sub_bits(0x3fe6_0000_0000_0000);
-    let k = k0.add_bits(tmp.sar_bits::<52>());
-    let z = ix.sub_bits_lanes(tmp.and_mask(0xfff0_0000_0000_0000));
-    let (inv, l_hi, l_lo) = L::lookup128(tmp.shr_bits::<45>(), &LN_LANES);
-    let kf = k.i64_bits_to_f64();
-    let t_hi = kf * L::splat(LN2_42_HI) + l_hi;
-    let t_lo = kf * L::splat(LN2_42_LO) + l_lo;
-    ln_tail(t_hi, t_lo, ln_argument(z, inv))
+fn ln_split_lanes<L: Lanes>(x: L) -> (L, L, L, L) {
+    // x = 2^k z with z in [0.6875, 1.375). Adding 0.625 to the mantissa carries into the exponent
+    // for a mantissa from 1.375 on, so that the exponent becomes that of 2^k.
+    let w = x.add_bits(0x000a_0000_0000_0000);
+    let z = w
+        .and_mask(0x000f_ffff_ffff_ffff)
+        .add_bits(0x3fe6_0000_0000_0000);
+    // An integer below 2^52 in the mantissa of 2^52 adds itself.
+    const TWO52: f64 = 4_503_599_627_370_496.0;
+    let biased = w.shr_bits::<52>().add_bits(TWO52.to_bits());
+    let k = biased - L::splat(TWO52 + 1023.0);
+    let (inv, l, l_lo) = L::lookup128(w.shr_bits::<45>(), &LN_LANES);
+    // No rounding error, as in [`ln_argument`].
+    (k, l, l_lo, z.fma(inv, L::splat(-1.0)))
+}
+
+/// [`ln_reduce`] in every lane, for the numbers of [`ln_split_lanes`].
+#[inline(always)]
+fn ln_reduce_lanes<L: Lanes>(x: L) -> (L, L, L) {
+    let (k, l, l_lo, r) = ln_split_lanes(x);
+    // The first of the two has no rounding error.
+    let t = k.fma(L::splat(LN2_42_HI), l);
+    (t, k * L::splat(LN2_42_LO) + l_lo, r)
 }
 
 /// `(k, l, l_lo, r)` with `x = 2^k z`, `ln(z) = l + l_lo + ln(1 + r)` and `|r| <= 2^-7`, for
@@ -391,11 +397,14 @@ pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
     ln_tail(t_hi, t_lo, r)
 }
 
+/// `2^-7`. Below it, [`ln1p_dd`] needs no table.
+const LN1P_SMALL: f64 = 0.007_812_5;
+
 /// `ln(1 + t + t_lo)` as an unevaluated sum, for finite `t + t_lo > -1` with
 /// `|t_lo| <= 2^-44 |t|`.
 #[inline(always)]
 pub(crate) fn ln1p_dd(t: f64, t_lo: f64) -> (f64, f64) {
-    if abs_f64(t) < 0.007_812_5 {
+    if abs_f64(t) < LN1P_SMALL {
         let (hi, lo) = ln_tail(0.0, 0.0, t);
         return (hi, lo + (t_lo - t_lo * t));
     }
@@ -424,17 +433,11 @@ fn round_checked<L: Lanes>(hi: L, lo: L, margin: f64) -> (L, L) {
     (y, (moved - y).abs_within(0.0))
 }
 
-/// Bound on the relative error of [`ln_dd`].
+/// Bound on the relative error of [`ln_dd`], and of the same steps in the lanes.
 ///
 /// The terms from `r^3` on have eight rounding errors, `2^-53 |r|^3 / 3` each. They matter
 /// most for `x` next to `1 +- 2^-7`, where the result is `r`.
 pub(crate) const LN_ERROR: f64 = 1.9e-20;
-
-/// `ln(x)` for finite `x > 0`, rounded by [`round_checked`].
-#[inline(always)]
-fn ln_checked<L: Lanes>((hi, lo): (L, L)) -> (L, L) {
-    round_checked(hi, lo, const { margin(LN_ERROR) })
-}
 
 /// Body of [`ln_certified`].
 #[inline(always)]
@@ -442,7 +445,8 @@ pub(crate) fn ln_correct(x: f64) -> f64 {
     if !(x > 0.0 && x < f64::INFINITY) {
         return ln_inline(x);
     }
-    let (y, right) = ln_checked(ln_dd(x));
+    let (hi, lo) = ln_dd(x);
+    let (y, right) = round_checked(hi, lo, const { margin(LN_ERROR) });
     if right.all_negative() {
         y
     } else {
@@ -480,39 +484,25 @@ fma_dispatch! {
 pub(crate) struct Ln;
 
 impl Kernel<1> for Ln {
+    const NS: f64 = 1.5;
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        x.all_positive_finite()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        Self::eval_checked(x).0
-    }
-    #[inline(always)]
-    fn eval_checked<L: Lanes>(x: L) -> ([L; 1], Option<L>) {
-        let (y, right) = ln_checked(ln_dd_lanes(x));
-        ([y], Some(right))
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
+        let (t, t_lo, r) = ln_reduce_lanes(x);
+        let (hi, lo) = ln_tail(t, t_lo, r);
+        let (y, right) = round_checked(hi, lo, const { margin(LN_ERROR) });
+        ([y], right.and(x.within(f64::MIN_POSITIVE, f64::MAX)))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [ln_certified(x)]
     }
-    #[inline(always)]
-    fn repairs_uncovered_lanes() -> bool {
-        true
-    }
-    #[inline(always)]
-    fn lane_in_domain(x: f64) -> bool {
-        x > 0.0 && x.is_finite()
-    }
 }
 
 /// `out[i] = ln_certified(xs[i])`, with the same bits.
 ///
-/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A lane that holds a
-/// NaN, a zero, a negative, or an infinity uses `ln_certified`, and so does a lane whose
-/// result is too close to the middle between two numbers. The other lanes stay on the
-/// vector kernel.
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A subnormal number, a zero, a
+/// negative number, an infinity and a NaN are evaluated on their own, and so is a number whose
+/// logarithm is too close to the middle between two numbers.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -521,27 +511,13 @@ pub fn ln_certified_slice(xs: &[f64], out: &mut [f64]) {
     map_slice::<Ln, 1>(xs, [out]);
 }
 
-/// `ln(x)` for finite `x > 0`, with the reduction of [`ln_dd_lanes`] and a
-/// shorter tail.
+/// `t + t_lo + ln(1 + r)` with a shorter tail than [`ln_tail`], rounded.
 ///
 /// [`fast_two_sum`] keeps the cancellation between the table value and `r`.
 /// The tail is an eighth-degree Horner form, and each product is an FMA.
 #[inline(always)]
-fn ln_fast_finite<L: Lanes>(x: L) -> L {
-    const TWO54: f64 = 18_014_398_509_481_984.0;
-    const SUB_BIAS: u64 = (-54i64) as u64;
-    let sub = x.ult_bit(0x0010_0000_0000_0000);
-    let ix = L::blend(sub, x, x * L::splat(TWO54));
-    let k0 = L::blend(sub, L::splat_bits(0), L::splat_bits(SUB_BIAS));
-    let tmp = ix.sub_bits(0x3fe6_0000_0000_0000);
-    let k = k0.add_bits(tmp.sar_bits::<52>());
-    let z = ix.sub_bits_lanes(tmp.and_mask(0xfff0_0000_0000_0000));
-    let (inv, l_hi, l_lo) = L::lookup128(tmp.shr_bits::<45>(), &LN_LANES);
-    let kf = k.i64_bits_to_f64();
-    let t_hi = kf * L::splat(LN2_42_HI) + l_hi;
-    let t_lo = kf * L::splat(LN2_42_LO) + l_lo;
-    let r = ln_argument(z, inv);
-    let (s, s_lo) = fast_two_sum(t_hi, r);
+fn ln_fast_tail<L: Lanes>((t, t_lo, r): (L, L, L)) -> L {
+    let (s, s_lo) = fast_two_sum(t, r);
     let p = (-r).fma(
         (-r).fma(
             (-r).fma(
@@ -574,7 +550,7 @@ fn ln_fast_inline(x: f64) -> f64 {
     if x.is_infinite() {
         return f64::INFINITY;
     }
-    ln_fast_finite(x)
+    ln_fast_tail(ln_reduce(x))
 }
 
 fma_dispatch! {
@@ -589,33 +565,21 @@ fma_dispatch! {
 pub(crate) struct LnFast;
 
 impl Kernel<1> for LnFast {
+    const NS: f64 = 1.0;
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        x.all_positive_finite()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [ln_fast_finite(x)]
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
+        let y = ln_fast_tail(ln_reduce_lanes(x));
+        ([y], x.within(f64::MIN_POSITIVE, f64::MAX))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [ln_fast(x)]
     }
-    #[inline(always)]
-    fn repairs_uncovered_lanes() -> bool {
-        true
-    }
-    #[inline(always)]
-    fn lane_in_domain(x: f64) -> bool {
-        x > 0.0 && x.is_finite()
-    }
 }
 
 /// `out[i] = ln_fast(xs[i])`, with the same bits.
 ///
-/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A lane that holds a
-/// NaN, a zero, a negative, or an infinity uses `ln_fast`. The other lanes stay
-/// on the vector kernel. [`ln_certified_slice`] remains the default.
+/// Runs like [`ln_certified_slice`], which remains the default.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -656,54 +620,30 @@ fma_dispatch! {
     pub fn ln1p_certified(t: f64) -> f64 => crate::quick::ln1p, else ln1p_inline;
 }
 
-/// `|t| < 2^-7`, the cutoff in [`ln1p_dd`].
-const LN1P_SMALL: f64 = 0.007_812_5;
-
-fn ln1p_fast<L: Lanes>(t: L) -> L {
-    // Sign bit set for `-0.5 <= t <= 1e6`, excluding zero.
-    let wide = t.abs().abs_within(1.0e6);
-    let lo = t + L::splat(0.5);
-    let zero = t.abs().sub_bits(1);
-    wide.and_not(lo).and_not(zero)
-}
-
-/// [`ln1p_dd`] with a zero low part, on every lane, then one rounding.
-#[inline(always)]
-fn ln1p_lanes<L: Lanes>(t: L) -> L {
-    let limit = f64::from_bits(LN1P_SMALL.to_bits() - 1);
-    let small = t.abs().abs_within(limit).shr_bits::<63>();
-    let (hi_s, lo_s) = ln_tail(L::splat(0.0), L::splat(0.0), t);
-    let lo_s = lo_s + (L::splat(0.0) - L::splat(0.0) * t);
-    let (s, s_lo) = two_sum(L::splat(1.0), t);
-    let (hi_b, lo_b) = ln_dd_lanes(s);
-    let lo_b = lo_b + s_lo / s;
-    let hi = L::blend(small, hi_b, hi_s);
-    let lo = L::blend(small, lo_b, lo_s);
-    hi + lo
-}
-
 struct Ln1p;
 
 impl Kernel<1> for Ln1p {
+    const NS: f64 = 2.0;
+    /// [`ln1p_dd`] in every lane, rounded once.
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        ln1p_fast(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [ln1p_lanes(x)]
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
+        const BELOW: f64 = f64::from_bits(LN1P_SMALL.to_bits() - 1);
+        let zero = L::splat(0.0);
+        let (s, s_lo) = two_sum(L::splat(1.0), x);
+        let (t, t_lo, r) = ln_reduce_lanes(s);
+        let ax = x.abs();
+        let t = ax.choose(BELOW, zero, t);
+        let t_lo = ax.choose(BELOW, zero, t_lo);
+        let r = ax.choose(BELOW, x, r);
+        let (hi, lo) = ln_tail(t, t_lo, r);
+        let y = hi + (lo + ax.choose(BELOW, zero, s_lo / s));
+        // The result for -0.0 is -0.0. The finite numbers above -1 have a finite s > 0.
+        let done = s.within(f64::MIN_POSITIVE, f64::MAX);
+        ([y.with_sign_of(x)], done)
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [ln1p_certified(x)]
-    }
-    #[inline(always)]
-    fn repairs_uncovered_lanes() -> bool {
-        true
-    }
-    #[inline(always)]
-    fn lane_in_domain(x: f64) -> bool {
-        Self::covers(x)
     }
 }
 
@@ -985,23 +925,14 @@ pub(crate) fn exp_unscaled<L: Lanes>(x: L) -> (L, L, L) {
 pub(crate) struct Exp;
 
 impl Kernel<1> for Exp {
+    const NS: f64 = 0.7;
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        // Between 706 and 709, [`exp_certified`] returns the same bits.
-        x.zero_where_below(x, EXP_UDF_THRESHOLD)
-            .abs_within(706.0)
-            .all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        Self::eval_checked(x).0
-    }
-    #[inline(always)]
-    fn eval_checked<L: Lanes>(x: L) -> ([L; 1], Option<L>) {
-        let (hi, lo, t) = exp_unscaled(x.zero_where_below(x, EXP_UDF_THRESHOLD));
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
+        let above = x.zero_where_below(x, EXP_UDF_THRESHOLD);
+        let (hi, lo, t) = exp_unscaled(above);
         let (y, right) = round_checked(hi, lo, const { margin(EXP_ERROR) });
         let y = y.scale_by_bits5(t).zero_where_below(x, EXP_UDF_THRESHOLD);
-        ([y], Some(right))
+        ([y], right.and(above.abs_within(706.0)))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -1066,10 +997,8 @@ fma_dispatch! {
 
 /// `out[i] = exp_certified(xs[i])`, with the same bits.
 ///
-/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A vector with a NaN, an
-/// element above `706`, or a nonzero result below `exp(-706)` is evaluated element by
-/// element. `exp_certified` replaces a lane whose result is too close to the middle between
-/// two numbers.
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A NaN, an argument above `706`,
+/// and one with a nonzero result below `exp(-706)` are evaluated on their own.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -1131,7 +1060,8 @@ pub(crate) fn exp_dd_unscaled_lanes<L: Lanes>(x: L) -> (L, L, L) {
     let shift = L::splat(6_755_399_441_055_744.0);
     let t = x * L::splat(INV_LN2_32) + shift;
     let kf = t - shift;
-    let r_hi = x - kf * L::splat(LN2_32_HI);
+    // The product has no rounding error.
+    let r_hi = (-kf).fma(L::splat(LN2_32_HI), x);
     let (p_lo, p_lo_err) = kf.two_prod(L::splat(LN2_32_LO));
     let (r, dr1) = two_sum(r_hi, -p_lo);
     let dr = dr1 - (p_lo_err + kf * L::splat(LN2_32_LO2));
@@ -1224,6 +1154,38 @@ pub(crate) fn exp_fine_unscaled(x: f64) -> ((f64, f64), i32) {
     (exp_product((th, tl), p), (k >> 5) as i32)
 }
 
+/// `exp(x)` as an unevaluated sum in every lane, for `|x| <= 700`.
+///
+/// The relative error is below `2^-64`. That of [`exp_fine_dd`] is smaller, at a higher cost.
+/// `exp(0)` is exactly `(1, 0)`.
+#[inline(always)]
+pub(crate) fn exp_pair_lanes<L: Lanes>(x: L) -> (L, L) {
+    let shift = L::splat(6_755_399_441_055_744.0); // 1.5 * 2^52
+    let t = x.fma(L::splat(INV_LN2_32), shift);
+    let k = shift - t;
+    // The first step is exact, and r + r_lo is off by less than 2^-76.
+    let r_hi = k.fma(L::splat(LN2_32_HI), x);
+    let r = k.fma(L::splat(LN2_32_LO), r_hi);
+    let r_lo = k.fma(L::splat(LN2_32_LO), r_hi - r);
+
+    // exp(r + r_lo) = 1 + r + w
+    let q = L::splat_bits(EXPM1_POLY7[4])
+        .fma(r, L::splat_bits(EXPM1_POLY7[3]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[2]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[1]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[0]))
+        .fma(r, L::splat(0.5));
+    let w = (r * r).fma(q, r_lo);
+
+    // (T + T_lo) (1 + r + w), where T - s is exact.
+    let (th, tl) = L::lookup32(t, &EXP2);
+    let s = th.fma(r, th);
+    let s_lo = th.fma(r, th - s);
+    let (hi, lo) = fast_two_sum(s, (s_lo + tl) + th.fma(w, tl * r));
+    let scale = L::splat(1.0).scale_by_bits5(t);
+    (hi * scale, lo * scale)
+}
+
 /// `exp(x) - 1` as an unevaluated sum for `|x| <= 708`.
 #[inline(always)]
 pub(crate) fn expm1_dd(x: f64) -> (f64, f64) {
@@ -1267,15 +1229,6 @@ fma_dispatch! {
 /// `2^-54`. [`expm1_inline`] returns `x` below this magnitude.
 const EXPM1_TINY: f64 = 5.551_115_123_125_783e-17;
 
-/// Sign bit set on the lanes where [`expm1_inline`] uses [`expm1_dd`].
-fn expm1_fast<L: Lanes>(x: L) -> L {
-    let hi = x - L::splat(45.0);
-    let lo = x + L::splat(39.0);
-    let mag = x.abs() - L::splat(EXPM1_TINY);
-    let finite = x.abs().abs_within(100.0);
-    hi.and_not(lo).and_not(mag).and(finite)
-}
-
 /// [`exp_split`] on every lane.
 ///
 /// The reduction is the same multiply and subtract as the scalar split.
@@ -1286,7 +1239,8 @@ fn exp_split_lanes<L: Lanes>(x: L) -> ((L, L), (L, L)) {
     let shift = L::splat(6_755_399_441_055_744.0);
     let t = x * L::splat(INV_LN2_32) + shift;
     let kf = t - shift;
-    let r_hi = x - kf * L::splat(LN2_32_HI);
+    // The product has no rounding error.
+    let r_hi = (-kf).fma(L::splat(LN2_32_HI), x);
     let (q_lo, q_lo_err) = kf.two_prod(L::splat(LN2_32_LO));
     let (r, dr1) = two_sum(r_hi, -q_lo);
     let dr = dr1 - (q_lo_err + kf * L::splat(LN2_32_LO2));
@@ -1321,25 +1275,18 @@ fn expm1_lanes<L: Lanes>(x: L) -> L {
 struct Expm1;
 
 impl Kernel<1> for Expm1 {
+    const NS: f64 = 1.4;
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        expm1_fast(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [expm1_lanes(x)]
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
+        const TINY: f64 = f64::from_bits(EXPM1_TINY.to_bits() - 1);
+        const END: f64 = f64::from_bits(45.0_f64.to_bits() - 1);
+        // expm1(-39) rounds to -1.
+        let y = expm1_lanes(L::splat(-39.0).larger(x));
+        ([x.abs().choose(TINY, x, y)], x.at_most(END))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [expm1_certified(x)]
-    }
-    #[inline(always)]
-    fn repairs_uncovered_lanes() -> bool {
-        true
-    }
-    #[inline(always)]
-    fn lane_in_domain(x: f64) -> bool {
-        Self::covers(x)
     }
 }
 
@@ -1466,325 +1413,102 @@ const fn atan_table_head() -> [(u64, u64); 32] {
     out
 }
 
-/// The first 32 entries of [`ATAN_TABLE_HI_LO`]. Index 32 is the tie at `31.5 / 32`.
+/// The first 32 entries of [`ATAN_TABLE_HI_LO`].
 static ATAN32: Table32 = Table32::new(&atan_table_head());
 
-/// Largest `|x|` whose `round(x * 32)` stays below 32.
-const ATAN_FAST_END: f64 = 0.984_375;
-
-/// Smallest positive value whose reciprocal is strictly below [`ATAN_FAST_END`].
-const ATAN_INV_MIN: f64 = f64::from_bits(0x3ff0_4104_1041_0411);
-
-const ATAN_INV_PREV: f64 = f64::from_bits(ATAN_INV_MIN.to_bits() - 1);
-
-const _: () = assert!((1.0 / ATAN_INV_MIN) < ATAN_FAST_END);
-const _: () = assert!((1.0 / ATAN_INV_PREV) >= ATAN_FAST_END);
-
+/// [`atan_unit_hi_lo`] in every lane for `0 <= u <= 1`, before its last normalization.
+///
+/// The sum of the two parts has the bits of [`atan_inline`], zeros and tiny numbers included.
 #[inline(always)]
-fn atan_fast<L: Lanes>(x: L) -> L {
-    let end = f64::from_bits(ATAN_FAST_END.to_bits() - 1);
-    x.abs().abs_within(end)
-}
-
-/// Sign bit set where [`atan_inline`] does not need the 33rd table entry.
-fn atan_domain<L: Lanes>(x: L) -> L {
-    let ax = x.abs();
-    let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
-    let huge = sign_not(ax.abs_within(1.0e18)).and(not_nan);
-    let u = L::splat(1.0) / ax;
-    let inverse = atan_fast(u).and(ax.abs_within(1.0e18)).and(not_nan);
-    sign_or(sign_or(atan_fast(x), huge), inverse)
-}
-
-/// [`atan_unit_hi_lo`] on a non-negative lane, as the unrounded pair.
-#[inline(always)]
-fn atan_unit_dd<L: Lanes>(ax: L) -> (L, L) {
-    let c3 = L::splat_bits(ATAN_POLY9[0]);
-    let c5 = L::splat_bits(ATAN_POLY9[1]);
-    let c7 = L::splat_bits(ATAN_POLY9[2]);
-    let c9 = L::splat_bits(ATAN_POLY9[3]);
-    let w = ax * ax;
-    let q = c9.fma(w, c7).fma(w, c5).fma(w, c3);
-    let poly_lo = (ax * w) * q;
-
-    let shift = L::splat(6_755_399_441_055_744.0);
-    let t = ax * L::splat(32.0) + shift;
+fn atan_unit_lanes<L: Lanes>(u: L) -> (L, L) {
+    let one = L::splat(1.0);
+    let shift = L::splat(6_755_399_441_055_744.0); // 1.5 * 2^52
+    let t = u * L::splat(32.0) + shift;
     let a = (t - shift) * L::splat(1.0 / 32.0);
-    let num = ax - a;
-    let (p_hi, p_lo) = ax.two_prod(a);
-    let (d_hi, d_lo1) = two_sum(L::splat(1.0), p_hi);
-    let d_lo = d_lo1 + p_lo;
-    let t_hi = num / d_hi;
-    let (q_hi, q_lo) = t_hi.two_prod(d_hi);
-    let t_lo = (((num - q_hi) - q_lo) - t_hi * d_lo) / d_hi;
-    let tw = t_hi * t_hi;
-    let tq = c9.fma(tw, c7).fma(tw, c5).fma(tw, c3);
-    let (ah, al) = L::lookup32(t, &ATAN32);
-    let (s, e) = two_sum(ah, t_hi);
-    let acc = (e + al) + (t_lo + (t_hi * tw) * tq);
-    let (table_hi, table_lo) = fast_two_sum(s, acc);
-    let poly_bit = ax.abs_within(0.015_625).shr_bits::<63>();
-    (
-        L::blend(poly_bit, table_hi, ax),
-        L::blend(poly_bit, table_lo, poly_lo),
-    )
+
+    // q + q_lo = (u - a) / (1 + u a), where u - a has no rounding error
+    let num = u - a;
+    let (p, p_lo) = u.two_prod(a);
+    let (den, den_lo) = fast_two_sum(one, p);
+    let den_lo = den_lo + p_lo;
+    let y = one / den;
+    let q = quotient(num, den, y);
+    let q_lo = quotient((-q).fma(den, num) - q * den_lo, den, y);
+
+    let w = q * q;
+    let c = L::splat_bits(ATAN_POLY9[3])
+        .fma(w, L::splat_bits(ATAN_POLY9[2]))
+        .fma(w, L::splat_bits(ATAN_POLY9[1]))
+        .fma(w, L::splat_bits(ATAN_POLY9[0]));
+
+    // The table in the registers has no room for the entry of a = 1.
+    const LAST: f64 = f64::from_bits(0.984_375_f64.to_bits() - 1);
+    let (th, tl) = L::lookup32(t, &ATAN32);
+    let th = u.choose(LAST, th, L::splat_bits(ATAN_TABLE_HI_LO[32].0));
+    let tl = u.choose(LAST, tl, L::splat_bits(ATAN_TABLE_HI_LO[32].1));
+    let (s, s_lo) = fast_two_sum(th, q);
+    (s, (s_lo + tl) + (q_lo + (q * w) * c))
 }
 
-/// [`atan_unit_hi_lo`] on a non-negative lane, then one rounding.
+/// `atan(x)` for `|x| <= 1`.
 #[inline(always)]
-fn atan_positive_lanes<L: Lanes>(ax: L) -> L {
-    let (hi, lo) = atan_unit_dd(ax);
-    hi + lo
+fn atan_short<L: Lanes>(x: L) -> L {
+    let (hi, lo) = atan_unit_lanes(x.abs());
+    (hi + lo).with_sign_of(x)
 }
 
-/// [`atan_inv_hi_lo`] followed by the `pi/2` subtraction, for `ax` whose
-/// reciprocal sits in the 32-entry table.
+/// `atan(x)` for every `x` but a NaN.
 #[inline(always)]
-fn atan_inv_rounded<L: Lanes>(ax: L) -> L {
-    let u_hi = L::splat(1.0) / ax;
-    let (p_hi, p_lo) = u_hi.two_prod(ax);
-    let u_lo = ((L::splat(1.0) - p_hi) - p_lo) / ax;
-    let (a_hi, a_lo) = atan_unit_dd(u_hi);
-    let corr = u_lo / (L::splat(1.0) + u_hi * u_hi);
-    let (b_hi, b_lo) = two_sum(a_hi, a_lo + corr);
-    let (w_hi, w_lo) = two_sum(L::splat(PI_2_HI), -b_hi);
-    w_hi + (w_lo + (L::splat(PI_2_LO) - b_lo))
-}
+fn atan_long<L: Lanes>(x: L) -> L {
+    let one = L::splat(1.0);
+    // From 1e18 on, the result is pi/2, rounded.
+    let ax = x.abs().smaller(L::splat(1.0e18));
+    // Above 1, atan(ax) = pi/2 - atan(1 / ax).
+    let inv = one / ax;
+    let u = ax.choose(1.0, ax, inv);
+    let (s, s_lo) = atan_unit_lanes(u);
 
-/// [`atan_unit_hi_lo`] where `round(ax * 32)` is 32, so the lookup would alias entry 0.
-///
-/// `ax` is non-negative and the tiny polynomial does not apply. The pair is unrounded.
-#[inline(always)]
-fn atan_index32_dd<L: Lanes>(ax: L) -> (L, L) {
-    let c3 = L::splat_bits(ATAN_POLY9[0]);
-    let c5 = L::splat_bits(ATAN_POLY9[1]);
-    let c7 = L::splat_bits(ATAN_POLY9[2]);
-    let c9 = L::splat_bits(ATAN_POLY9[3]);
-    let shift = L::splat(6_755_399_441_055_744.0);
-    let t = ax * L::splat(32.0) + shift;
-    let a = (t - shift) * L::splat(1.0 / 32.0);
-    let num = ax - a;
-    let (p_hi, p_lo) = ax.two_prod(a);
-    let (d_hi, d_lo1) = two_sum(L::splat(1.0), p_hi);
-    let d_lo = d_lo1 + p_lo;
-    let t_hi = num / d_hi;
-    let (q_hi, q_lo) = t_hi.two_prod(d_hi);
-    let t_lo = (((num - q_hi) - q_lo) - t_hi * d_lo) / d_hi;
-    let tw = t_hi * t_hi;
-    let tq = c9.fma(tw, c7).fma(tw, c5).fma(tw, c3);
-    let ah = L::splat_bits(ATAN_TABLE_HI_LO[32].0);
-    let al = L::splat_bits(ATAN_TABLE_HI_LO[32].1);
-    let (s, e) = two_sum(ah, t_hi);
-    let acc = (e + al) + (t_lo + (t_hi * tw) * tq);
-    fast_two_sum(s, acc)
-}
+    // [`atan_inv_hi_lo`]. Its normalization depends on the size of 1 / ax.
+    let inv_lo = quotient((-inv).fma(ax, one), ax, inv);
+    let (hi, lo) = fast_two_sum(s, s_lo);
+    let (hi, lo) = (u.choose(0.015_625, s, hi), u.choose(0.015_625, s_lo, lo));
+    let (hi, lo) = fast_two_sum(hi, lo + inv_lo / (one + inv * inv));
+    let (w, w_lo) = fast_two_sum(L::splat(PI_2_HI), -hi);
+    let outer = w + (w_lo + (L::splat(PI_2_LO) - lo));
 
-/// The 33rd table entry, rounded once, with the sign of `x`.
-#[inline(always)]
-fn atan_index32_signed<L: Lanes>(x: L) -> L {
-    let (hi, lo) = atan_index32_dd(x.abs());
-    (hi + lo).negate_by_bit(x, 63)
-}
-
-/// Reciprocal reduction through the 33rd entry, for `1 < ax < ATAN_INV_MIN`.
-#[inline(always)]
-fn atan_gap_inv_signed<L: Lanes>(x: L) -> L {
-    let ax = x.abs();
-    let u_hi = L::splat(1.0) / ax;
-    let (p_hi, p_lo) = u_hi.two_prod(ax);
-    let u_lo = ((L::splat(1.0) - p_hi) - p_lo) / ax;
-    let (a_hi, a_lo) = atan_index32_dd(u_hi);
-    let corr = u_lo / (L::splat(1.0) + u_hi * u_hi);
-    let (b_hi, b_lo) = two_sum(a_hi, a_lo + corr);
-    let (w_hi, w_lo) = two_sum(L::splat(PI_2_HI), -b_hi);
-    let mag = w_hi + (w_lo + (L::splat(PI_2_LO) - b_lo));
-    mag.negate_by_bit(x, 63)
-}
-
-/// Sign bit set on the half-open band that needs [`ATAN_TABLE_HI_LO`] entry 32.
-#[inline(always)]
-fn atan_gap_mask<L: Lanes>(x: L) -> L {
-    let ax = x.abs();
-    let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
-    let below_end = ax.abs_within(f64::from_bits(ATAN_FAST_END.to_bits() - 1));
-    let below_inv = ax.abs_within(ATAN_INV_PREV);
-    sign_not(below_end).and(below_inv).and(not_nan)
-}
-
-/// [`atan_inline`] on the 33rd-entry band.
-///
-/// A vector on one side of 1 skips the other side.
-#[inline(always)]
-fn atan_gap_lanes<L: Lanes>(x: L) -> L {
-    let ax = x.abs();
-    if ax.abs_within(1.0).all_negative() {
-        return atan_index32_signed(x);
-    }
-    if sign_not(ax.abs_within(1.0)).all_negative() {
-        return atan_gap_inv_signed(x);
-    }
-    let direct = atan_index32_signed(x);
-    let inv = atan_gap_inv_signed(x);
-    L::blend(ax.abs_within(1.0).shr_bits::<63>(), inv, direct)
-}
-
-#[inline(always)]
-fn atan_lanes<L: Lanes>(x: L) -> L {
-    let cubic_end = f64::from_bits(1.0e-8_f64.to_bits() - 1);
-    let ident_end = f64::from_bits(2.0e-10_f64.to_bits() - 1);
-    let cubic = x - (x * x) * (x * L::splat(1.0 / 3.0));
-    let ident_bit = x.abs().abs_within(ident_end).shr_bits::<63>();
-    let small = L::blend(ident_bit, cubic, x);
-    let wide = atan_positive_lanes(x.abs()).negate_by_bit(x, 63);
-    let small_bit = x.abs().abs_within(cubic_end).shr_bits::<63>();
-    L::blend(small_bit, wide, small)
-}
-
-/// [`atan_inline`] on every lane that [`atan_domain`] accepts.
-///
-/// A vector that lies entirely inside one branch skips the other branches.
-/// The 33rd table entry is [`AtanGap`], not this body.
-#[inline(always)]
-fn atan_wide<L: Lanes>(x: L) -> L {
-    if atan_fast(x).all_negative() {
-        return atan_lanes(x);
-    }
-    let ax = x.abs();
-    let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
-    let huge = sign_not(ax.abs_within(1.0e18)).and(not_nan);
-    if huge.all_negative() {
-        return L::splat(PI_2_HI).negate_by_bit(x, 63);
-    }
-    let inverse = sign_not(ax.abs_within(ATAN_INV_PREV)).and(ax.abs_within(1.0e18));
-    if inverse.all_negative() {
-        return atan_inv_rounded(ax).negate_by_bit(x, 63);
-    }
-    let direct = atan_lanes(x);
-    let inv = atan_inv_rounded(ax).negate_by_bit(x, 63);
-    let pi = L::splat(PI_2_HI).negate_by_bit(x, 63);
-    let y = L::blend(atan_fast(x).shr_bits::<63>(), inv, direct);
-    L::blend(huge.shr_bits::<63>(), y, pi)
-}
-
-/// `|x|` below the 32-entry table, including the tiny-argument shortcuts.
-struct AtanDirect;
-
-impl Kernel<1> for AtanDirect {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        atan_fast(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [atan_lanes(x)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [atan_certified(x)]
-    }
-}
-
-#[inline(always)]
-fn atan_outer_mask<L: Lanes>(x: L) -> L {
-    let ax = x.abs();
-    let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
-    sign_not(ax.abs_within(ATAN_INV_PREV)).and(not_nan)
-}
-
-/// Reciprocal reduction, or the infinite result past `1e18`.
-#[inline(always)]
-fn atan_outer_lanes<L: Lanes>(x: L) -> L {
-    let ax = x.abs();
-    let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
-    let huge = sign_not(ax.abs_within(1.0e18)).and(not_nan);
-    if huge.all_negative() {
-        return L::splat(PI_2_HI).negate_by_bit(x, 63);
-    }
-    let inv = atan_inv_rounded(ax).negate_by_bit(x, 63);
-    if sign_not(huge).all_negative() {
-        return inv;
-    }
-    L::blend(
-        huge.shr_bits::<63>(),
-        inv,
-        L::splat(PI_2_HI).negate_by_bit(x, 63),
-    )
-}
-
-struct AtanOuter;
-
-impl Kernel<1> for AtanOuter {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        atan_outer_mask(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [atan_outer_lanes(x)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [atan_certified(x)]
-    }
-}
-
-struct AtanGap;
-
-impl Kernel<1> for AtanGap {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        atan_gap_mask(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [atan_gap_lanes(x)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [atan_certified(x)]
-    }
+    ax.choose(1.0, s + s_lo, outer).with_sign_of(x)
 }
 
 struct Atan;
 
 impl Kernel<1> for Atan {
-    const SEPARATE: bool = true;
+    const NS: f64 = 2.0;
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        atan_domain(x).all_negative()
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
+        ([atan_short(x)], x.abs_within(1.0))
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [atan_wide(x)]
+    fn full<L: Lanes>(x: L) -> ([L; 1], L) {
+        // A NaN keeps its bits.
+        let y = x.choose(f64::INFINITY, atan_long(x), x);
+        ([y], L::splat(-0.0))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [atan_certified(x)]
     }
-    #[inline(always)]
-    fn repairs_uncovered_lanes() -> bool {
-        true
-    }
-    #[inline(always)]
-    fn lane_in_domain(x: f64) -> bool {
-        atan_domain(x).is_sign_negative()
-    }
 }
 
 /// `out[i] = atan_certified(xs[i])`, with the same bits.
 ///
-/// Magnitudes from `0.984375` up to `1.015873015873016`, not including the
-/// upper end, use the 33rd table entry. Every other finite argument uses the
-/// 32-entry table or the reciprocal reduction.
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them, for every argument. It is fastest
+/// for arguments from `-1` to `1`.
 ///
 /// # Panics
 /// If the slices differ in length.
 #[inline]
 pub fn atan_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<AtanDirect, AtanOuter, AtanGap, Atan>(xs, out);
+    map_slice::<Atan, 1>(xs, [out]);
 }
 
 /// [`atan_certified_slice`] over chunks on the thread pool.
@@ -1795,157 +1519,47 @@ pub fn atan_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn atan_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<AtanDirect, AtanOuter, AtanGap, Atan>(xs, out);
+    map_slice_parallel::<Atan>(xs, out);
 }
 
+/// The tangent of `asin(x)`. A NaN for `|x| > 1`.
 #[inline(always)]
-fn asin_fast<L: Lanes>(x: L) -> L {
-    x.abs().abs_within(0.5)
-}
-
-/// Largest `|x|` whose `asin` ratio stays inside the 32-entry arctangent table.
-///
-/// The next float produces a ratio of `0.984375`, which the vector table does not hold.
-const ASIN_DIRECT_MAX: f64 = f64::from_bits(0x3fe6_72d4_5595_636f);
-
-/// Smallest `|x|` whose `asin` ratio is at least [`ATAN_INV_MIN`].
-const ASIN_OUTER_MIN: f64 = f64::from_bits(0x3fe6_ce0c_87b4_3442);
-
-#[inline(always)]
-fn asin_direct_mask<L: Lanes>(x: L) -> L {
-    x.abs().abs_within(ASIN_DIRECT_MAX)
-}
-
-#[inline(always)]
-fn asin_outer_class<L: Lanes>(x: L) -> L {
-    let ax = x.abs();
-    let prev = f64::from_bits(ASIN_OUTER_MIN.to_bits() - 1);
-    sign_not(ax.abs_within(prev)).and(ax.abs_within(1.0))
-}
-
-/// `|x|` strictly between the 32-entry ratio and the reciprocal ratio.
-#[inline(always)]
-fn asin_gap_mask<L: Lanes>(x: L) -> L {
-    let ax = x.abs();
-    let above = sign_not(ax.abs_within(ASIN_DIRECT_MAX));
-    let below = ax.abs_within(f64::from_bits(ASIN_OUTER_MIN.to_bits() - 1));
-    above.and(below)
-}
-
-/// [`asin_certified`] where `|x| <= 0.5`. The second argument of `atan2` stays positive,
-/// so the call is `atan` of the same ratio.
-#[inline(always)]
-fn asin_lanes<L: Lanes>(x: L) -> L {
-    let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
-    atan_lanes(x / s)
-}
-
-fn asin_domain<L: Lanes>(x: L) -> L {
-    let inside = x.abs().abs_within(1.0);
-    let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
-    inside.and(atan_domain(x / s))
-}
-
-/// [`asin_certified`] on `[-1, 1]`. A ratio that lands in the arctangent gap is
-/// overwritten by the scalar function.
-#[inline(always)]
-fn asin_wide<L: Lanes>(x: L) -> L {
-    let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
-    atan_wide(x / s)
-}
-
-struct AsinSmall;
-
-impl Kernel<1> for AsinSmall {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        asin_direct_mask(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [asin_lanes(x)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [crate::siam::asin_certified(x)]
-    }
-}
-
-struct AsinOuter;
-
-impl Kernel<1> for AsinOuter {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        asin_outer_class(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
-        [atan_outer_lanes(x / s)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [crate::siam::asin_certified(x)]
-    }
-}
-
-struct AsinGap;
-
-impl Kernel<1> for AsinGap {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        asin_gap_mask(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
-        [atan_gap_lanes(x / s)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [crate::siam::asin_certified(x)]
-    }
+fn tan_of_asin<L: Lanes>(x: L) -> L {
+    let one = L::splat(1.0);
+    x / ((one - x) * (one + x)).sqrt()
 }
 
 struct Asin;
 
 impl Kernel<1> for Asin {
-    const SEPARATE: bool = true;
+    const NS: f64 = 3.0;
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        asin_domain(x).all_negative()
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
+        // The ratio is below 1 here.
+        ([atan_short(tan_of_asin(x))], x.abs_within(0.7))
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        if asin_fast(x).all_negative() {
-            return [asin_lanes(x)];
-        }
-        [asin_wide(x)]
+    fn full<L: Lanes>(x: L) -> ([L; 1], L) {
+        let y = atan_long(tan_of_asin(x));
+        let y = x.abs().choose(1.0, y, L::splat(f64::NAN));
+        ([y], L::splat(-0.0))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [crate::siam::asin_certified(x)]
     }
-    #[inline(always)]
-    fn repairs_uncovered_lanes() -> bool {
-        true
-    }
-    #[inline(always)]
-    fn lane_in_domain(x: f64) -> bool {
-        asin_domain(x).is_sign_negative()
-    }
 }
 
 /// `out[i] = asin_certified(xs[i])`, with the same bits.
+///
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them, for every argument. It is fastest
+/// for arguments from `-0.7` to `0.7`.
 ///
 /// # Panics
 /// If the slices differ in length.
 #[inline]
 pub fn asin_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<AsinSmall, AsinOuter, AsinGap, Asin>(xs, out);
+    map_slice::<Asin, 1>(xs, [out]);
 }
 
 /// [`asin_certified_slice`] over chunks on the thread pool.
@@ -1956,171 +1570,48 @@ pub fn asin_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn asin_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<AsinSmall, AsinOuter, AsinGap, Asin>(xs, out);
+    map_slice_parallel::<Asin>(xs, out);
 }
 
-/// Lowest `x` whose `atan` argument in [`acos_certified`] stays below [`ATAN_FAST_END`].
-const ACOS_FAST_LO: f64 = 0.05;
-
-/// Lowest `x` whose `acos` ratio stays inside the 32-entry arctangent table.
-const ACOS_DIRECT_MIN: f64 = f64::from_bits(0x3f90_1ffe_fbf8_0030);
-
-/// Highest `x` whose `acos` ratio is at least [`ATAN_INV_MIN`].
-const ACOS_OUTER_MAX: f64 = f64::from_bits(0xbf90_1ffe_fbf8_0030);
-
+/// The tangent of `acos(x) / 2`, which has no sign. A NaN for `|x| > 1`.
 #[inline(always)]
-fn acos_fast<L: Lanes>(x: L) -> L {
-    let finite = x.abs().abs_within(2.0);
-    let lo = -(x - L::splat(ACOS_FAST_LO));
-    let hi = -(L::splat(1.0) - x);
-    finite.and(lo).and(hi)
-}
-
-#[inline(always)]
-fn acos_direct_mask<L: Lanes>(x: L) -> L {
-    let not_nan = x.abs().sub_bits(0x7ff0_0000_0000_0001);
-    let lo = -(x - L::splat(ACOS_DIRECT_MIN));
-    let hi = -(L::splat(1.0) - x);
-    lo.and(hi).and(not_nan)
-}
-
-#[inline(always)]
-fn acos_outer_class<L: Lanes>(x: L) -> L {
-    let not_nan = x.abs().sub_bits(0x7ff0_0000_0000_0001);
-    let lo = -(x - L::splat(-1.0));
-    let hi = -(L::splat(ACOS_OUTER_MAX) - x);
-    lo.and(hi).and(not_nan)
-}
-
-/// `x` strictly between the reciprocal ratio and the 32-entry ratio.
-#[inline(always)]
-fn acos_gap_mask<L: Lanes>(x: L) -> L {
-    let not_nan = x.abs().sub_bits(0x7ff0_0000_0000_0001);
-    let lo_bound = f64::from_bits(ACOS_OUTER_MAX.to_bits() + 1);
-    let hi_bound = f64::from_bits(ACOS_DIRECT_MIN.to_bits() - 1);
-    let lo = -(x - L::splat(lo_bound));
-    let hi = -(L::splat(hi_bound) - x);
-    lo.and(hi).and(not_nan)
-}
-
-/// [`acos_certified`] on `[0.05, 1]`. Both square roots are non-negative and the
-/// second one is positive, so `atan2` is `atan` of the ratio.
-#[inline(always)]
-fn acos_lanes<L: Lanes>(x: L) -> L {
-    let a = (L::splat(1.0) - x).sqrt();
-    let b = (L::splat(1.0) + x).sqrt();
-    L::splat(2.0) * atan_lanes(a / b)
-}
-
-fn acos_domain<L: Lanes>(x: L) -> L {
-    let inside = x.abs().abs_within(1.0);
-    let a = (L::splat(1.0) - x).sqrt();
-    let b = (L::splat(1.0) + x).sqrt();
-    inside.and(atan_domain(a / b))
-}
-
-/// [`acos_certified`] on `[-1, 1]`, except ratios in the arctangent gap.
-#[inline(always)]
-fn acos_wide<L: Lanes>(x: L) -> L {
-    let a = (L::splat(1.0) - x).sqrt();
-    let b = (L::splat(1.0) + x).sqrt();
-    L::splat(2.0) * atan_wide(a / b)
-}
-
-struct AcosSmall;
-
-impl Kernel<1> for AcosSmall {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        acos_direct_mask(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [acos_lanes(x)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [crate::siam::acos_certified(x)]
-    }
-}
-
-struct AcosOuter;
-
-impl Kernel<1> for AcosOuter {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        acos_outer_class(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        let a = (L::splat(1.0) - x).sqrt();
-        let b = (L::splat(1.0) + x).sqrt();
-        [L::splat(2.0) * atan_outer_lanes(a / b)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [crate::siam::acos_certified(x)]
-    }
-}
-
-struct AcosGap;
-
-impl Kernel<1> for AcosGap {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        acos_gap_mask(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        let a = (L::splat(1.0) - x).sqrt();
-        let b = (L::splat(1.0) + x).sqrt();
-        [L::splat(2.0) * atan_gap_lanes(a / b)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [crate::siam::acos_certified(x)]
-    }
+fn tan_of_half_acos<L: Lanes>(x: L) -> L {
+    let one = L::splat(1.0);
+    (one - x).sqrt() / (one + x).sqrt()
 }
 
 struct Acos;
 
 impl Kernel<1> for Acos {
-    const SEPARATE: bool = true;
+    const NS: f64 = 3.0;
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        acos_domain(x).all_negative()
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
+        // The ratio is at most 1 here.
+        let y = L::splat(2.0) * atan_short(tan_of_half_acos(x));
+        ([y], x.within(0.0, 1.0))
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        if acos_fast(x).all_negative() {
-            return [acos_lanes(x)];
-        }
-        [acos_wide(x)]
+    fn full<L: Lanes>(x: L) -> ([L; 1], L) {
+        let y = L::splat(2.0) * atan_long(tan_of_half_acos(x));
+        let y = x.abs().choose(1.0, y, L::splat(f64::NAN));
+        ([y], L::splat(-0.0))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [crate::siam::acos_certified(x)]
     }
-    #[inline(always)]
-    fn repairs_uncovered_lanes() -> bool {
-        true
-    }
-    #[inline(always)]
-    fn lane_in_domain(x: f64) -> bool {
-        acos_domain(x).is_sign_negative()
-    }
 }
 
 /// `out[i] = acos_certified(xs[i])`, with the same bits.
+///
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them, for every argument. It is fastest
+/// for arguments from `0` to `1`.
 ///
 /// # Panics
 /// If the slices differ in length.
 #[inline]
 pub fn acos_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<AcosSmall, AcosOuter, AcosGap, Acos>(xs, out);
+    map_slice::<Acos, 1>(xs, [out]);
 }
 
 /// [`acos_certified_slice`] over chunks on the thread pool.
@@ -2131,72 +1622,83 @@ pub fn acos_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn acos_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<AcosSmall, AcosOuter, AcosGap, Acos>(xs, out);
+    map_slice_parallel::<Acos>(xs, out);
 }
 
-/// One uniform-sign block of [`atan2_certified`].
-///
-/// A block whose `x` values are all positive, or all negative, and all finite,
-/// is `atan(y/x)` plus `pi` with the sign of `y` when `x` is negative.
-/// Anything else, including a zero `x`, uses [`atan2_certified`] on each pair.
-fn atan2_chunk(ys: &[f64], xs: &[f64], out: &mut [f64]) {
-    let n = ys.len();
-    let mut ratio = [0.0; 32];
-    let mut neg = false;
-    let mut k = 0;
-    while k < n {
-        let x = xs[k];
-        let y = ys[k];
-        let pos = x > 0.0;
-        if !x.is_finite() || !y.is_finite() || x == 0.0 || (k > 0 && pos == neg) {
-            let mut j = 0;
-            while j < n {
-                out[j] = crate::siam::atan2_certified(ys[j], xs[j]);
-                j += 1;
-            }
-            return;
+/// `out[i] = atan2_certified(ys[i], xs[i])`.
+struct Atan2<'a> {
+    ys: &'a [f64],
+    xs: &'a [f64],
+    out: &'a mut [f64],
+}
+
+impl Job for Atan2<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<E: Eight>(self) {
+        let (ys, last_y) = self.ys.as_chunks();
+        let (xs, last_x) = self.xs.as_chunks();
+        let (out, last) = self.out.as_chunks_mut();
+        for ((y, x), out) in ys.iter().zip(xs).zip(out) {
+            atan2_eight(E::load(y), E::load(x), out);
         }
-        neg = !pos;
-        ratio[k] = y / x;
-        k += 1;
+        if !last.is_empty() {
+            let mut eight = [0.0; 8];
+            atan2_eight(
+                E::load_part(last_y, 0.0),
+                E::load_part(last_x, 1.0),
+                &mut eight,
+            );
+            last.copy_from_slice(&eight[..last.len()]);
+        }
     }
-    atan_certified_slice(&ratio[..n], out);
-    if neg {
-        let pi = core::f64::consts::PI;
-        k = 0;
-        while k < n {
-            out[k] = if ys[k].is_sign_negative() {
-                out[k] - pi
-            } else {
-                out[k] + pi
-            };
-            k += 1;
+}
+
+#[inline(always)]
+fn atan2_eight<E: Eight>(y: E, x: E, out: &mut [f64; 8]) {
+    let ratio = y / x;
+    let angle = atan_long(ratio);
+    // An x with a sign, -0.0 too, turns the angle by half a circle.
+    let turned = angle + E::splat(core::f64::consts::PI).with_sign_of(y);
+    E::blend(x.shr_bits::<63>(), angle, turned).store(out);
+    // 0 / 0, inf / inf or a NaN
+    if !ratio.abs_within(f64::INFINITY).all_negative() {
+        atan2_special(y.lanes(), x.lanes(), out);
+    }
+}
+
+/// The lanes without a ratio.
+#[cold]
+#[inline(never)]
+fn atan2_special(ys: [f64; 8], xs: [f64; 8], out: &mut [f64; 8]) {
+    for ((y, x), out) in ys.into_iter().zip(xs).zip(out) {
+        if (y / x).is_nan() {
+            *out = crate::siam::atan2_certified(y, x);
         }
     }
 }
 
 /// `out[i] = atan2_certified(ys[i], xs[i])`, with the same bits.
 ///
-/// A run of 32 pairs with one sign of finite nonzero `x` uses the arctangent
-/// slice. A mixed sign, a zero, or a non-finite value uses [`atan2_certified`].
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A pair of two zeros or two
+/// infinities and one with a NaN are evaluated on their own.
 ///
 /// # Panics
 /// If the slices differ in length.
-#[inline]
 pub fn atan2_certified_slice(ys: &[f64], xs: &[f64], out: &mut [f64]) {
     assert!(
         ys.len() == xs.len() && ys.len() == out.len(),
         "slice lengths differ"
     );
-    let mut i = 0;
-    while i < ys.len() {
-        let n = (ys.len() - i).min(32);
-        atan2_chunk(&ys[i..i + n], &xs[i..i + n], &mut out[i..i + n]);
-        i += n;
+    if fused() {
+        return dispatch(Atan2 { ys, xs, out });
+    }
+    for ((&y, &x), out) in ys.iter().zip(xs).zip(out) {
+        *out = crate::siam::atan2_certified(y, x);
     }
 }
 
-/// [`atan2_certified_slice`] over chunks on the thread pool.
+/// [`atan2_certified_slice`] on several threads, for slices that are worth it.
 ///
 /// Without feature `par` this is the serial slice.
 ///
@@ -2204,20 +1706,21 @@ pub fn atan2_certified_slice(ys: &[f64], xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn atan2_certified_slice_parallel(ys: &[f64], xs: &[f64], out: &mut [f64]) {
-    #[cfg(feature = "par")]
-    {
-        if ys.len() >= 4096 {
-            use rayon::prelude::*;
-            let threads = rayon::current_num_threads().max(1);
-            let chunk = (ys.len() / threads).max(256);
-            ys.par_chunks(chunk)
-                .zip(xs.par_chunks(chunk))
-                .zip(out.par_chunks_mut(chunk))
-                .for_each(|((y, x), o)| atan2_certified_slice(y, x, o));
-            return;
-        }
-    }
-    atan2_certified_slice(ys, xs, out);
+    assert!(
+        ys.len() == xs.len() && ys.len() == out.len(),
+        "slice lengths differ"
+    );
+    let ns = 4.0 * out.len() as f64;
+    crate::shared::for_rows(
+        out,
+        PART,
+        ns,
+        || (),
+        |(), i, out| {
+            let part = i * PART..i * PART + out.len();
+            atan2_certified_slice(&ys[part.clone()], &xs[part], out);
+        },
+    );
 }
 
 /// Body of [`half_minus_atan_over_pi`].
@@ -2315,36 +1818,55 @@ pub fn one_minus_sum(probs: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::lanes::check_limits;
+    use crate::lanes::packed::testing::{Bits, on_every_isa};
 
-    fn atan_scalar_domain(x: f64) -> bool {
-        if x.is_nan() {
-            return false;
-        }
-        let ax = abs_f64(x);
-        if ax < ATAN_FAST_END {
-            return true;
-        }
-        if ax > 1.0e18 || ax.is_infinite() {
-            return true;
-        }
-        let u = 1.0 / ax;
-        u < ATAN_FAST_END && ax <= 1.0e18
+    /// [`Atan2`] with an output of its own.
+    #[derive(Clone, Copy)]
+    struct Atan2Lanes<'a> {
+        ys: &'a [f64],
+        xs: &'a [f64],
     }
 
-    fn asin_scalar_domain(x: f64) -> bool {
-        if !(-1.0..=1.0).contains(&x) {
-            return false;
+    impl Job for Atan2Lanes<'_> {
+        type Out = alloc::vec::Vec<f64>;
+        #[inline(always)]
+        fn run<E: Eight>(self) -> Self::Out {
+            let mut out = alloc::vec![0.0; self.ys.len()];
+            let (ys, xs) = (self.ys, self.xs);
+            Atan2 {
+                ys,
+                xs,
+                out: &mut out,
+            }
+            .run::<E>();
+            out
         }
-        let r = x / crate::siam::sqrt_f64((1.0 - x) * (1.0 + x));
-        atan_scalar_domain(r)
     }
 
-    fn acos_scalar_domain(x: f64) -> bool {
-        if !(-1.0..=1.0).contains(&x) {
-            return false;
+    /// Vectors with arguments from all branches of a function, on every instruction set.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[test]
+    fn mixed_arguments_match_scalar_on_every_instruction_set() {
+        use crate::lanes::assert_isas_match_scalar;
+
+        let ends = [0.0, 5.0e-324, 1.0, f64::MAX, f64::INFINITY, f64::NAN];
+        for spread in [3, 9, 70, 1022] {
+            let mut random = Bits(spread);
+            let xs: alloc::vec::Vec<f64> = (0..3000)
+                .map(|i| match i % 40 {
+                    7 => ends[i / 40 % 6].copysign(random.number(1)),
+                    _ => random.number(spread),
+                })
+                .collect();
+            assert_isas_match_scalar::<Exp, 1>(&xs);
+            assert_isas_match_scalar::<Expm1, 1>(&xs);
+            assert_isas_match_scalar::<Ln, 1>(&xs);
+            assert_isas_match_scalar::<LnFast, 1>(&xs);
+            assert_isas_match_scalar::<Ln1p, 1>(&xs);
+            assert_isas_match_scalar::<Atan, 1>(&xs);
+            assert_isas_match_scalar::<Asin, 1>(&xs);
+            assert_isas_match_scalar::<Acos, 1>(&xs);
         }
-        let r = crate::siam::sqrt_f64(1.0 - x) / crate::siam::sqrt_f64(1.0 + x);
-        atan_scalar_domain(r)
     }
 
     #[test]
@@ -2364,6 +1886,18 @@ mod tests {
     }
 
     #[test]
+    fn exp_pair_lanes_are_good_to_64_bits() {
+        assert_eq!(exp_pair_lanes(0.0), (1.0, 0.0));
+        let mut bits = Bits(5);
+        for _ in 0..20_000 {
+            let x = 0.34 * bits.number(10);
+            let ((hi, lo), (fine, fine_lo)) = (exp_pair_lanes(x), exp_fine_dd(x));
+            let error = (hi - fine) + (lo - fine_lo);
+            assert!(error.abs() <= pow2_normal(-64) * fine, "{x:e}: {error:e}");
+        }
+    }
+
+    #[test]
     fn exp_lanes_cover_their_interval() {
         let limits = [706.0, 709.0, EXP_UDF_THRESHOLD, EXP_OVF_THRESHOLD];
         check_limits::<Exp, 1>(&limits, |x| x < EXP_UDF_THRESHOLD || x.abs() <= 706.0);
@@ -2372,7 +1906,7 @@ mod tests {
     #[test]
     fn ln1p_slice_matches_scalar() {
         let limits = [-0.5, 1.0e6, LN1P_SMALL, 0.0, -1.0, 1.0];
-        check_limits::<Ln1p, 1>(&limits, |t| (-0.5..=1.0e6).contains(&t) && t != 0.0);
+        check_limits::<Ln1p, 1>(&limits, |t| t > -1.0 && t.is_finite());
         let xs = [
             -0.5,
             -0.1,
@@ -2438,6 +1972,35 @@ mod tests {
                 xs[i]
             );
         }
+        // Every pair of these numbers with both signs
+        let mut some = alloc::vec::Vec::new();
+        for v in [
+            0.0,
+            5.0e-324,
+            f64::MIN_POSITIVE,
+            1.0e-160,
+            1.0e-9,
+            0.5,
+            63.0,
+            64.0,
+            65.0,
+            1.0e18,
+            1.0e160,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            some.extend([v, -v]);
+        }
+        let n = some.len();
+        let ys: alloc::vec::Vec<f64> = (0..n * n).map(|i| some[i / n]).collect();
+        let xs: alloc::vec::Vec<f64> = (0..n * n).map(|i| some[i % n]).collect();
+        for (isa, out) in on_every_isa(Atan2Lanes { ys: &ys, xs: &xs }) {
+            for ((&y, &x), got) in ys.iter().zip(&xs).zip(out) {
+                let want = crate::siam::atan2_certified(y, x);
+                assert_eq!(got.to_bits(), want.to_bits(), "{isa}: {y:e} {x:e}");
+            }
+        }
         let mut wide_y = [0.2; 40];
         let mut wide_x = [0.7; 40];
         wide_y[3] = -0.3;
@@ -2455,8 +2018,8 @@ mod tests {
 
     #[test]
     fn asin_acos_slices_match_scalar() {
-        check_limits::<Asin, 1>(&[0.5, 1.0, ATAN_FAST_END], asin_scalar_domain);
-        check_limits::<Acos, 1>(&[ACOS_FAST_LO, 1.0, -1.0, 0.0], acos_scalar_domain);
+        check_limits::<Asin, 1>(&[0.5, 0.7, 1.0, 0.984_375], |_| true);
+        check_limits::<Acos, 1>(&[0.05, 1.0, -1.0, 0.0], |_| true);
         let xs = [
             -1.0,
             -0.5,
@@ -2487,22 +2050,23 @@ mod tests {
                 "acos {x}"
             );
         }
-        // Class bounds are one float wide. Walk a window on each side.
+        // The arctangent changes its formula where the ratio is 1, and the last entry of its
+        // table begins at 63/64. Walk a window on each side.
         let mut edge = alloc::vec::Vec::new();
-        for base in [
-            ASIN_DIRECT_MAX,
-            ASIN_OUTER_MIN,
-            ACOS_DIRECT_MIN,
-            ACOS_OUTER_MAX,
-        ] {
-            let mut x = base;
-            for _ in 0..64 {
-                x = x.next_down();
-            }
-            for _ in 0..128 {
-                edge.push(x);
-                edge.push(-x);
-                x = x.next_up();
+        for ratio in [0.984_375, 1.0, 1.0 / 0.984_375_f64] {
+            let square = ratio * ratio;
+            let asin_edge = ratio / crate::siam::sqrt_f64(1.0 + square);
+            let acos_edge = (1.0 - square) / (1.0 + square);
+            for base in [asin_edge, acos_edge] {
+                let mut x: f64 = base;
+                for _ in 0..64 {
+                    x = x.next_down();
+                }
+                for _ in 0..128 {
+                    edge.push(x);
+                    edge.push(-x);
+                    x = x.next_up();
+                }
             }
         }
         let mut ao = alloc::vec![0.0; edge.len()];
@@ -2526,17 +2090,19 @@ mod tests {
     #[test]
     fn atan_slice_matches_scalar() {
         let limits = [
-            ATAN_FAST_END,
-            ATAN_INV_MIN,
+            0.984_375,
+            1.0 / 0.984_375,
             0.015_625,
             1.0e-8,
             2.0e-10,
             0.5,
             -0.5,
             1.0e18,
+            1.0,
             2.0,
+            64.0,
         ];
-        check_limits::<Atan, 1>(&limits, atan_scalar_domain);
+        check_limits::<Atan, 1>(&limits, |_| true);
         let xs = [
             0.0,
             -0.0,
@@ -2551,7 +2117,7 @@ mod tests {
             -0.5,
             0.9,
             -0.9,
-            ATAN_FAST_END,
+            0.984_375,
             1.0,
             2.0,
             f64::NAN,
@@ -2564,7 +2130,7 @@ mod tests {
         }
         // A whole vector on each side of the 33rd entry, plus the tie at 1.
         let mut band = alloc::vec::Vec::new();
-        for seed in [1.0, ATAN_FAST_END, ATAN_INV_PREV, 1.01] {
+        for seed in [1.0_f64, 0.984_375, 1.0 / 0.984_375, 1.01] {
             band.extend(core::iter::repeat_n(seed, 40));
             band.extend(core::iter::repeat_n(-seed, 40));
             let mut x = seed;
@@ -2590,9 +2156,7 @@ mod tests {
     #[test]
     fn expm1_slice_matches_scalar() {
         let limits = [-39.0, 45.0, EXPM1_TINY, 0.015625, 1.0, -1.0, 20.0];
-        check_limits::<Expm1, 1>(&limits, |x| {
-            (-39.0..45.0).contains(&x) && x.abs() >= EXPM1_TINY
-        });
+        check_limits::<Expm1, 1>(&limits, |x| x < 45.0);
         let mut xs = alloc::vec::Vec::new();
         let mut v = -39.0_f64;
         while v < 45.0 {
@@ -3035,13 +2599,14 @@ mod tests {
     }
 
     #[test]
-    fn ln_lanes_cover_positive_finites() {
-        let limits = [0.0, f64::MIN_POSITIVE, f64::MAX];
-        check_limits::<Ln, 1>(&limits, |x| x.is_finite() && x > 0.0);
+    fn ln_lanes_cover_positive_normal_numbers() {
+        let limits = [0.0, f64::MIN_POSITIVE, f64::MAX, 0.6875, 1.375];
+        check_limits::<Ln, 1>(&limits, |x| x.is_normal() && x > 0.0);
+        check_limits::<LnFast, 1>(&limits, |x| x.is_normal() && x > 0.0);
     }
 
     #[test]
-    fn ln_finite_positive_matches_scalar_bits() {
+    fn ln_slice_matches_scalar_bits_at_every_power_of_two() {
         let mut xs = alloc::vec![
             f64::from_bits(1),
             f64::from_bits(0x000f_ffff_ffff_ffff),
@@ -3063,8 +2628,9 @@ mod tests {
         for exp in -1022i32..=1023 {
             xs.push(f64::from_bits(((exp + 1023) as u64) << 52));
         }
-        for x in xs {
-            let got = Ln::eval(x)[0];
+        let mut out = alloc::vec![0.0; xs.len()];
+        ln_certified_slice(&xs, &mut out);
+        for (x, got) in xs.into_iter().zip(out) {
             let want = ln_certified(x);
             assert_eq!(
                 got.to_bits(),

@@ -138,3 +138,74 @@ pub(crate) fn log10(x: f64) -> f64 {
     let (neg, m, e) = ln_fixed(x);
     round_u128(mul_high(m, INV_LN10), e - 1, neg)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elem;
+
+    /// Numbers with random bits in `[2^low, 2^high)`, both signs, the same in every run.
+    fn numbers(low: i32, high: i32) -> impl Iterator<Item = f64> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        core::iter::repeat_with(move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let exponent = low + (state >> 32) as i32 % (high - low);
+            let significand = f64::from_bits(state >> 63 << 63 | 1023 << 52 | state << 12 >> 12);
+            crate::siam::ldexp_f64(significand, exponent)
+        })
+        .take(50_000)
+    }
+
+    #[track_caller]
+    fn assert_same(name: &str, x: f64, found: f64, expected: f64) {
+        assert_eq!(found.to_bits(), expected.to_bits(), "{name}, {x:e}");
+    }
+
+    #[test]
+    fn kernels_and_integers_agree() {
+        for x in numbers(-60, 10) {
+            if (-706.0..709.0).contains(&x) {
+                assert_same("exp", x, exp(x), elem::exp_correct(x));
+            }
+        }
+        // The arguments around 1, and those over the whole range with the subnormal numbers.
+        let near = numbers(-52, -1).map(|d| 1.0 + d);
+        for x in near.chain(numbers(-1074, 1024).map(f64::abs)) {
+            if x != 1.0 {
+                assert_same("ln", x, ln(x), elem::ln_correct(x));
+                assert_same("log2", x, log2(x), elem::log2_inline(x));
+                assert_same("log10", x, log10(x), elem::log10_inline(x));
+            }
+        }
+    }
+
+    #[test]
+    fn exact_logarithms_have_no_error() {
+        for k in -1074..1024 {
+            if k != 0 {
+                let x = crate::siam::ldexp_f64(1.0, k);
+                assert_eq!(log2(x), f64::from(k));
+            }
+        }
+        for (k, x) in ["1e1", "1e2", "1e5", "1e11", "1e22"]
+            .iter()
+            .zip([1.0, 2.0, 5.0, 11.0, 22.0])
+        {
+            assert_eq!(log10(k.parse().unwrap()), x);
+        }
+    }
+
+    #[test]
+    fn subnormal_exponentials_are_rounded_once() {
+        // The largest argument with a result of 0, and the next one.
+        assert_eq!(exp(-745.133_219_101_941_2), 0.0);
+        assert_eq!(exp(-745.133_219_101_941_1), f64::from_bits(1));
+        // Two results next to the smallest normal number.
+        for x in [-708.396_418_532_264_1, -708.396_418_532_264_2] {
+            let y = exp(x) / f64::MIN_POSITIVE;
+            assert!((y - 1.0).abs() < 1e-12, "{x:e}: {y:e}");
+        }
+    }
+}

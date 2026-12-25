@@ -13,6 +13,9 @@
 //! A distance is `K + Q` and some room. `K` and `Q` bound the relative errors of the two
 //! sums. They add up the largest rounding errors of the steps, in units of `2^-53`, and the
 //! error of the polynomials. The tests measure the distance.
+//!
+//! `exp`, `ln`, `log2` and `log10` return the number that is nearest to the exact result. So
+//! `Q` alone is enough for them, whatever the kernel does.
 
 use crate::eft::{fast_two_sum, two_sum};
 use crate::elem::{
@@ -96,10 +99,10 @@ fn expm1_tail(r: f64, r2: f64) -> f64 {
     fma(fma(c5, r, c4), r2, fma(c3, r, 0.5))
 }
 
-/// `K = 1.9e-19`, of which the polynomial takes `1.35e-19`. `Q = 7.3e-20`: the rounding error
-/// of `r` is `2^-67`, and those of `h * r`, of the last sum and the two of `p` are `2^-66.5`
-/// each. The product of `l` and `r` is left out. It is at most three times that.
-const EXP_DISTANCE: f64 = 2.7e-19;
+/// Bound on the relative error of [`exp_sum`]. The rounding error of `r` is `2^-67`, and those
+/// of `h * r`, of the last sum and the two of `p` are `2^-66.5` each. The product of `l` and
+/// `r` is left out. It is at most three times that. The sum is `7.3e-20`.
+const EXP_ERROR: f64 = 7.5e-20;
 
 /// `exp(x) = (hi + lo) 2^m` for `|x| < 706`.
 #[inline(always)]
@@ -118,7 +121,7 @@ fn exp_sum(x: f64) -> Option<((f64, f64), u64)> {
 #[inline(always)]
 pub(crate) fn exp(x: f64) -> Option<f64> {
     let (sum, m) = exp_sum(x)?;
-    Some(scale(settle(sum, const { margin(EXP_DISTANCE) })?, m))
+    Some(scale(settle(sum, const { margin(EXP_ERROR) })?, m))
 }
 
 /// `K = 4.5e-20`. `Q = 2.5e-20` comes from the roundings of the square term. It is at most
@@ -152,8 +155,9 @@ pub(crate) fn expm1(x: f64) -> Option<f64> {
     settle(expm1_sum(x)?, const { margin(EXPM1_DISTANCE) })
 }
 
-/// `K = 1.8e-20` and `Q = 3.6e-20`, both next to `x = 1`, where `r` is the leading term.
-const LN_DISTANCE: f64 = 6e-20;
+/// Bound on the relative error of [`ln_sum`] and of [`ln1p_sum`]. It is `3.6e-20` next to
+/// `x = 1`, where `r` is the leading term.
+const LN_ERROR: f64 = 4e-20;
 
 /// `(k, [l, l_lo], r, slope)` with `ln(x) = k ln(2) + l + l_lo + ln(1 + r)`, `|r| <= 2^-7` and
 /// `r = slope * x - 1`, for a normal `x > 0`. Neither `k` nor `r` has a rounding error.
@@ -201,7 +205,7 @@ fn ln_sum(x: f64) -> Option<(f64, f64)> {
 /// [`crate::elem::ln_certified`]
 #[inline(always)]
 pub(crate) fn ln(x: f64) -> Option<f64> {
-    settle(ln_sum(x)?, const { margin(LN_DISTANCE) })
+    settle(ln_sum(x)?, const { margin(LN_ERROR) })
 }
 
 /// `ln(1 + t)` for a normal `t > -1`.
@@ -225,14 +229,18 @@ fn ln1p_sum(t: f64) -> Option<(f64, f64)> {
     Some(ln_tail(fma(k, LN2_42_HI, l), l_lo, r))
 }
 
+/// `K = 1.8e-20`, also next to `x = 1`.
+const LN1P_DISTANCE: f64 = LN_ERROR + 2e-20;
+
 /// [`crate::elem::ln1p_certified`]
 #[inline(always)]
 pub(crate) fn ln1p(t: f64) -> Option<f64> {
-    settle(ln1p_sum(t)?, const { margin(LN_DISTANCE) })
+    settle(ln1p_sum(t)?, const { margin(LN1P_DISTANCE) })
 }
 
-/// `K = 3e-20` and `Q = 4.1e-20`. They are those of [`ln`] and the roundings of the product.
-const LOG_BASE_DISTANCE: f64 = 8e-20;
+/// Bound on the relative error of [`log_base_sum`]. It is that of [`ln_sum`] and the
+/// roundings of the product, `4.1e-20` in total.
+const LOG_BASE_ERROR: f64 = 4.5e-20;
 
 /// The logarithm to the base `b` for a normal `x > 0`, given `1 / ln(b)` and `log_b(2)` as
 /// unevaluated sums.
@@ -268,13 +276,13 @@ fn log10_sum(x: f64) -> Option<(f64, f64)> {
 /// [`crate::elem::log2_certified`]
 #[inline(always)]
 pub(crate) fn log2(x: f64) -> Option<f64> {
-    settle(log2_sum(x)?, const { margin(LOG_BASE_DISTANCE) })
+    settle(log2_sum(x)?, const { margin(LOG_BASE_ERROR) })
 }
 
 /// [`crate::elem::log10_certified`]
 #[inline(always)]
 pub(crate) fn log10(x: f64) -> Option<f64> {
-    settle(log10_sum(x)?, const { margin(LOG_BASE_DISTANCE) })
+    settle(log10_sum(x)?, const { margin(LOG_BASE_ERROR) })
 }
 
 /// `K = 1.1e-19` and `Q = 6e-20`, both from the roundings of `t^3 / 3` for `x` near `2^-6`.
@@ -486,7 +494,7 @@ mod tests {
     const EXP: Path = Path {
         name: "exp",
         public: elem::exp_certified,
-        kernel: elem::exp_inline,
+        kernel: elem::exp_correct,
         quick: exp,
         sums: |x| {
             let ((hi, lo), m) = exp_sum(x)?;
@@ -497,9 +505,9 @@ mod tests {
                 (kernel * kernel_power, kernel_lo * kernel_power),
             ])
         },
-        distance: EXP_DISTANCE,
+        distance: EXP_ERROR + elem::EXP_ERROR,
         range: [-640.0, 705.0],
-        left: 0.026,
+        left: 0.0025,
     };
     const EXPM1: Path = Path {
         name: "expm1",
@@ -514,12 +522,12 @@ mod tests {
     const LN: Path = Path {
         name: "ln",
         public: elem::ln_certified,
-        kernel: elem::ln_inline,
+        kernel: elem::ln_correct,
         quick: ln,
         sums: |x| Some([ln_sum(x)?, elem::ln_dd(x)]),
-        distance: LN_DISTANCE,
+        distance: LN_ERROR + elem::LN_ERROR,
         range: [1e-300, 1e300],
-        left: 0.002,
+        left: 0.0015,
     };
     const LN1P: Path = Path {
         name: "ln1p",
@@ -527,7 +535,7 @@ mod tests {
         kernel: elem::ln1p_inline,
         quick: ln1p,
         sums: |t| Some([ln1p_sum(t)?, elem::ln1p_dd(t, 0.0)]),
-        distance: LN_DISTANCE,
+        distance: LN1P_DISTANCE,
         range: [-0.99, 4.0],
         left: 0.002,
     };
@@ -540,9 +548,9 @@ mod tests {
             let kernel = elem::log_base_dd(x, (INV_LN2_HI, INV_LN2_LO), (1.0, 0.0));
             Some([log2_sum(x)?, kernel])
         },
-        distance: LOG_BASE_DISTANCE,
+        distance: LOG_BASE_ERROR + elem::LOG_BASE_ERROR,
         range: [0.1, 9.0],
-        left: 0.003,
+        left: 0.0015,
     };
     const LOG10: Path = Path {
         name: "log10",

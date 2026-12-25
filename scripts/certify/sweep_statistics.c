@@ -2,7 +2,8 @@
  * Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
  *
  * Dense random search for the least accurate inputs of the functions of statistics.rs
- * with more than one argument. sweep_hard_cases.c does the same for one argument.
+ * with more than one argument, and of log_sum_exp. sweep_hard_cases.c does the same for one
+ * argument.
  *
  * Every argument is drawn uniformly from the bit patterns of its interval, so each binade
  * in it gets the same number of points. A __float128 reference measures each sample. It is
@@ -226,6 +227,22 @@ static double student_t_quantile_error(double *x) {
   return ulp_error_q(t, t + t * excess / exact.density, 0.0);
 }
 
+/* The slice holds x[0], x[0] + x[1], x[0] + x[2], and up to 37 more numbers between the last
+ * two. Below 0, the result has a zero, and the error next to it is absolute. */
+static double log_sum_exp_error(double *x) {
+  const interval between = {fmin(x[1], x[2]), fmax(x[1], x[2])};
+  const double absolute = x[0] < 0.0 ? -0x1p-62 * x[0] : 0.0;
+  uint64_t state = to_bits(x[1]) ^ to_bits(x[2]);
+  const int n = 3 + (int)(splitmix64(&state) % 38);
+  double xs[40] = {x[0]};
+  __float128 sum = 0;
+  for (int i = 1; i < n; ++i) {
+    xs[i] = x[0] + (i < 3 ? x[i] : draw(&state, between));
+    sum += expq((__float128)xs[i] - x[0]);
+  }
+  return ulp_error_q(rgsafemath_log_sum_exp_certified(xs, (size_t)n), x[0] + log1pq(sum), absolute);
+}
+
 static const statistics_function FUNCTIONS[] = {
     {"ln_beta",
      2,
@@ -316,6 +333,20 @@ static const statistics_function FUNCTIONS[] = {
       {{DBL_TRUE_MIN, 0.25}, {1024.0, 0x1p28}},
       {{0x1p-10, 0.25}, {1024.0, 0x1p28}},
       {{0.25, 0.5}, {1024.0, 0x1p28}}}},
+    {"log_sum_exp",
+     3,
+     log_sum_exp_error,
+     {{{0x1p-10, 1.0}, {-1.0, -0x1p-20}, {-1.0, -0x1p-20}},
+      {{1.0, 64.0}, {-40.0, -0x1p-10}, {-40.0, -0x1p-10}},
+      {{0x1p-60, 0x1p-10}, {-60.0, -1.0}, {-60.0, -1.0}},
+      {{0x1p-600, 0x1p-60}, {-500.0, -40.0}, {-500.0, -40.0}},
+      {{DBL_TRUE_MIN, 0x1p-600}, {-780.0, -400.0}, {-780.0, -400.0}},
+      {{64.0, 0x1p70}, {-600.0, -0x1p-10}, {-600.0, -0x1p-10}},
+      {{-64.0, -1.0}, {-10.0, -0x1p-20}, {-10.0, -0x1p-20}},
+      {{-1.0, -0x1p-10}, {-40.0, -0x1p-10}, {-40.0, -0x1p-10}},
+      {{-0x1p-10, -0x1p-60}, {-60.0, -1.0}, {-60.0, -1.0}},
+      {{-0x1p-600, -DBL_TRUE_MIN}, {-780.0, -400.0}, {-780.0, -400.0}},
+      {{-0x1p70, -64.0}, {-600.0, -0x1p-10}, {-600.0, -0x1p-10}}}},
 };
 
 static const statistics_function *find_function(const char *name) {

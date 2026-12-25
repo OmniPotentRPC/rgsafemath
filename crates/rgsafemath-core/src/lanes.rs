@@ -549,10 +549,15 @@ pub(crate) fn map_slice_inplace<F: Kernel<1>>(buf: &mut [f64]) {
 #[cfg(test)]
 pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f64]) {
     const UNTOUCHED: f64 = 12_345.0;
-    let check = |isa: &str, map: &dyn Fn(&[f64], [&mut [f64]; OUT])| {
+    let check = |isa: &str, map: Option<Map<OUT>>| {
         for n in (0..=17).chain(xs.len() - 9..=xs.len()) {
             let mut buffers = [(); OUT].map(|()| alloc::vec![UNTOUCHED; n + 8]);
-            map(&xs[..n], buffers.each_mut().map(|b| &mut b[..n]));
+            let outs = buffers.each_mut();
+            match map {
+                None => map_slice::<F, OUT>(&xs[..n], outs.map(|out| &mut out[..n])),
+                // Safety: the CPU has the instruction set, and all buffers have `n` numbers.
+                Some(map) => unsafe { map(xs.as_ptr(), outs.map(|out| out.as_mut_ptr()), n) },
+            }
             for (i, &x) in xs[..n].iter().enumerate() {
                 for (o, want) in F::scalar(x).into_iter().enumerate() {
                     let got = buffers[o][i];
@@ -568,21 +573,14 @@ pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f
             );
         }
     };
-    check("best", &map_slice::<F, OUT>);
+    check("best", None);
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        let on = |map: Map<OUT>| {
-            move |xs: &[f64], mut outs: [&mut [f64]; OUT]| {
-                let outs = outs.each_mut().map(|out| out.as_mut_ptr());
-                // Safety: the CPU has the instruction set, and the slices have one length.
-                unsafe { map(xs.as_ptr(), outs, xs.len()) }
-            }
-        };
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            check("avx2", &on(x86::map_avx2::<F, OUT>));
+            check("avx2", Some(x86::map_avx2::<F, OUT>));
         }
         if std::is_x86_feature_detected!("avx512f") {
-            check("avx512f", &on(x86::map_avx512::<F, OUT>));
+            check("avx512f", Some(x86::map_avx512::<F, OUT>));
         }
     }
 }

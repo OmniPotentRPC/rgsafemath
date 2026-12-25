@@ -14,6 +14,8 @@ All notable changes to `rgsafemath` will be documented in this file.
   CMake keeps the target in the cache variable `RGSAFEMATH_CARGO_TARGET`.
   CMake requires 3.22.
   On a Windows host, CMake treats a backslash in a target path as a separator.
+  CMake copies that library to `rgsafemath-stage/`.
+  A backslash in the target path stays in the Cargo output directory on Linux.
 
 ### Added
 - Every error type implements `core::error::Error`, with and without the feature `std`, so `?` works in a function that returns a boxed error. `SimpsonError` and `CenteredCrtError` say in words what was refused.

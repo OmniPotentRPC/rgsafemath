@@ -392,9 +392,9 @@ They tell about how many zeros there are.
 A small product has its certificates before a dispatcher could choose.
 It never asks one, and neither does one with at most 16 outputs.
 With =std=, all others query =BayesianDispatcher=.
-Often they already show that certificates should be the fastest way.
-Then the dispatcher decides with these few entries.
-Otherwise a scan of the operands serves the dispatcher and the engine.
+The 64 entries often show that certificates should be the fastest way.
+Then the dispatcher decides without a scan of the operands.
+Otherwise one scan serves the dispatcher and the engine.
 The default policy is =DispatchPolicy::BayesianLcb=.
 The arms are =BoundedLimb=, =SparsePanel=, =OutputLatticeCrt=, and
 =OutputLatticeLowByte=.
@@ -403,14 +403,13 @@ In =Auto=, =BoundedLimb= certifies as many outputs as it can, and the dense
 engine computes the others.
 CRT and low-byte arms require a positive odd-lattice channel count.
 The operands settle which of these two fits, and only that one competes.
-Its expected time also depends on the vector instructions of the CPU.
 The context is
 =[1, ln(dense), ln(packed), ln(1+bit width), ln(1+channels), ln(1+bytes/L2)]=.
 Here =dense= and =packed= are the expected times of the two engines.
 They are the ones that =Auto= of =gemm_exact_residual= compares.
-For =BoundedLimb=, =dense= is the expected time of the certificates where that
-is shorter.
-For a CRT arm, it is the number that leads to the expected time of that arm.
+The time of the certificates takes the place of =dense= where it is shorter.
+For a CRT arm, the expected time of that arm does.
+It depends on the vector instructions of the CPU.
 The size of the L2 cache comes from a short probe that reads sysfs.
 It does not load =libhwloc=, which takes 80 to 300 ms on a machine with 256
 hardware threads.
@@ -419,14 +418,18 @@ Each arm keeps a 6-coefficient Gaussian posterior.
 Updates use one rank-1 Sherman-Morrison step with no heap traffic.
 A dominance guard drops any arm worse than the best mean by over =ln(1.8)=.
 The posteriors start from a calibration.
-=examples/exact_gemm_arms.rs= timed the arms on 252 products, on one core of a
+=examples/exact_gemm_arms.rs= times the arms on 252 products, on one core of a
 Ryzen 9 9950X.
-=scripts/fit_dispatch_prior.py= fits the starting coefficients to those times.
 The times are in =benchmarks/results/exact_gemm_arms_9950x.tsv=.
-They are those of the engines alone, without certificates.
-The first choice takes 1.007 times as long as the fastest arm on average, and
-1.36 times at worst.
-A CRT arm is not the fastest one for any of these products.
+=scripts/fit_dispatch_prior.py= fits one factor between the expected times of
+both engines and the measured ones.
+Then the first choice among the arms alone takes 1.02 times as long as the
+fastest one, as a geometric mean, and 1.72 times at worst.
+A CRT arm is the fastest one for 62 of the products.
+=auto= is faster than every arm alone, as long as most entries are not zero.
+For dense operands it takes 0.20 times as long as the fastest arm.
+With few nonzero entries, it is slower than one of them for 26 products.
+These take up to 1.65 times as long, or up to 0.5 microseconds longer.
 =no_std= skips the bandit and uses =OutputLatticePlan::recommended_backend=.
 Every arm rounds the exact product once, to nearest even.
 Changing arms therefore never alters a single output bit.

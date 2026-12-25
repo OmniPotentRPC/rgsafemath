@@ -34,10 +34,10 @@ const DOMINANCE_LN: f64 = 0.587_786_664_902_119; // ln(1.8)
 /// A CRT arm costs as much as the dense engine, unless its context comes from
 /// [`expect_of_crt`].
 const COLD_START: [[f64; DIM]; N_ARMS] = [
-    [-0.116, 1.0, 0.0, 0.0, 0.0, 0.0],
-    [-0.116, 0.0, 1.0, 0.0, 0.0, 0.0],
-    [-0.116, 1.0, 0.0, 0.0, 0.0, 0.0],
-    [-0.116, 1.0, 0.0, 0.0, 0.0, 0.0],
+    [-0.135, 1.0, 0.0, 0.0, 0.0, 0.0],
+    [-0.135, 0.0, 1.0, 0.0, 0.0, 0.0],
+    [-0.135, 1.0, 0.0, 0.0, 0.0, 0.0],
+    [-0.135, 1.0, 0.0, 0.0, 0.0, 0.0],
 ];
 
 /// Bit-exact GEMM implementation the dispatcher can run.

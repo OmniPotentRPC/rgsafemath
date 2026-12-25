@@ -50,7 +50,7 @@ impl WakeUp {
         if !pays {
             // The estimate shrinks with every loop that is not shared because of it. So one of
             // many such loops tries again.
-            let less = wake_up - wake_up / 64;
+            let less = wake_up - wake_up / 256;
             self.0.store(less, Ordering::Relaxed);
         }
         pays
@@ -391,9 +391,9 @@ mod tests {
 
         // A single late thread keeps a few loops to themselves, and many of them do so for long.
         wake_up.learn(late, true);
-        assert!((1..20).contains(&alone()));
+        assert!((1..50).contains(&alone()));
         (0..20).for_each(|_| wake_up.learn(late, false));
-        assert!((50..200).contains(&alone()));
+        assert!((200..500).contains(&alone()));
 
         // That none came during a short loop says nothing.
         (0..20).for_each(|_| wake_up.learn(late, true));

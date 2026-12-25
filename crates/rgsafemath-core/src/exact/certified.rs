@@ -25,7 +25,8 @@
 //! output, or the rows of `A` take the place of the columns if there are only few products.
 
 use super::{
-    DenseResidualError, ExactResidualEngine, Way, gemm_exact_core, is_finite, reached_share,
+    DenseResidualError, ExactResidualEngine, Way, gemm_exact_core, is_finite, nonzero_share,
+    reached_share,
 };
 use crate::lanes::Lanes;
 use crate::lanes::packed::{Eight, Job, dispatch, fused, has_wide_registers};
@@ -160,9 +161,13 @@ fn rows_len(rows: usize, k: usize) -> [usize; 2] {
     [(rows * k.div_ceil(BITS)).div_ceil(8), rows.div_ceil(8)]
 }
 
-/// Vectors for a block with `rows` rows and `groups` groups of columns: for its rows, for the copy
-/// of a strip, and for the sums between two copies.
-fn work_len(rows: usize, k: usize, groups: usize) -> usize {
+/// Vectors for a block with `rows` rows and `groups` groups of columns of a product with `n`
+/// columns: for its rows, for the copy of a strip, and for the sums between two copies.
+/// [`Block::dots`] needs none of them.
+fn work_len(rows: usize, [k, n]: [usize; 2], groups: usize) -> usize {
+    if n <= 2 {
+        return 0;
+    }
     let [live, digits] = rows_len(rows, k);
     let sums = if k > DEPTH { 3 * rows } else { 0 };
     live + digits + WIDEST.min(groups) * (k.min(DEPTH) + sums)
@@ -1211,7 +1216,7 @@ impl Product<'_> {
         let rows = m.div_ceil(4 * threads).next_multiple_of(4).min(ROWS);
         // Every task makes copies of its own, which many rows can share.
         if rows >= 16 || groups < 4 * threads {
-            let buffer = || vec![[0.0; 8]; work_len(rows, k, groups)];
+            let buffer = || vec![[0.0; 8]; work_len(rows, [k, n], groups)];
             for_rows(out, rows * n, ns, buffer, |work, i, out| {
                 let some = block([i * rows, 0], n, out, work);
                 open.fetch_or(some, Ordering::Relaxed);
@@ -1221,7 +1226,7 @@ impl Product<'_> {
         // Every task has some of the columns, and they are in one place until all are done.
         let some = groups.div_ceil(4 * threads).next_multiple_of(WIDEST);
         let mut parts = vec![0.0; m * n];
-        let buffer = || vec![[0.0; 8]; work_len(m, k, some)];
+        let buffer = || vec![[0.0; 8]; work_len(m, [k, n], some)];
         for_rows(&mut parts, m * 8 * some, ns, buffer, |work, i, out| {
             let some = block([0, i * some], out.len() / m, out, work);
             open.fetch_or(some, Ordering::Relaxed);
@@ -1467,13 +1472,17 @@ fn certify(
 
     let (row_groups, groups) = (m.div_ceil(8), n.div_ceil(8));
     let pairs = if n == 2 { b.len() } else { 0 };
-    // A small product does without the heap.
-    let (mut few, mut many) = ([[0.0; 8]; 64], Vec::new());
-    let len = row_groups + groups + pairs.div_ceil(8) + work_len(m.min(ROWS), k, groups);
-    let buffer = if len <= few.len() {
+    let len = row_groups + groups + pairs.div_ceil(8) + work_len(m.min(ROWS), [k, n], groups);
+    // A small product does without the heap, and the smallest ones without most of the zeros.
+    let (mut fewest, mut few, mut many);
+    let buffer = if len <= 16 {
+        fewest = [[0.0; 8]; 16];
+        &mut fewest[..]
+    } else if len <= 64 {
+        few = [[0.0; 8]; 64];
         &mut few[..]
     } else {
-        many.resize(len, [0.0; 8]);
+        many = vec![[0.0; 8]; len];
         &mut many[..]
     };
     let (row_powers, rest) = buffer.split_at_mut(row_groups);
@@ -1486,7 +1495,12 @@ fn certify(
     let Some(product) = product else {
         return Ok(false);
     };
-    let ns = first_pass_ns([m, k, n], 1.0, c.is_some());
+    let ns_for = |share| first_pass_ns([m, k, n], share, c.is_some());
+    let mut ns = ns_for(1.0);
+    if threads(ns) > 1 {
+        // Zeros save time. A sample of them takes much less than the threads can save.
+        ns = ns_for(nonzero_share(a));
+    }
     if product.compute(out, ns, work) {
         product.settle(out)?;
     }
@@ -1517,7 +1531,10 @@ mod tests {
                 first_group: 0,
                 width: product.n,
                 out: &mut out,
-                work: &mut vec![[0.0; 8]; work_len(m, product.k, product.groups.len())],
+                work: &mut vec![
+                    [0.0; 8];
+                    work_len(m, [product.k, product.n], product.groups.len())
+                ],
             };
             assert_eq!(block.first_pass::<E>(), open(block.out) > 0);
             let first = block.out.to_vec();

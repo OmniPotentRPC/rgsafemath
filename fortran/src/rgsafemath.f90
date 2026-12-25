@@ -978,6 +978,7 @@ contains
     if (present(ierr)) ierr = int(rc)
   end subroutine
 
+  ! A matrix with a NaN or an infinity gives NaN in a, dr and dc, with ierr = 0.
   subroutine ruiz_equilibrate(a, max_iters, tol, dr, dc, ierr)
     real(wp), intent(inout) :: a(:, :)
     integer, intent(in) :: max_iters

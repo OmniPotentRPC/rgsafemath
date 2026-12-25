@@ -3410,6 +3410,9 @@ pub fn chan_merge(a: WelfordState, b: WelfordState) -> WelfordState {
 /// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`),
 /// returning `(dr, dc, iters)` where `iters` is the exact number of scaling passes applied
 /// before `max_dev <= tol` or `max_iters` is reached.
+///
+/// A matrix with a NaN or an infinity has no such scaling. `a`, `dr` and `dc` are then all NaN,
+/// and `iters` is 0.
 #[must_use]
 pub fn ruiz_equilibrate_with_iters(
     a: &mut [f64],
@@ -3422,6 +3425,12 @@ pub fn ruiz_equilibrate_with_iters(
     let mut dr = vec![1.0_f64; m];
     let mut dc = vec![1.0_f64; n];
     if m == 0 || n == 0 {
+        return (dr, dc, 0);
+    }
+    if !a.iter().all(|v| v.is_finite()) {
+        a.fill(f64::NAN);
+        dr.fill(f64::NAN);
+        dc.fill(f64::NAN);
         return (dr, dc, 0);
     }
     let mut r_inf = vec![0.0_f64; m];
@@ -3525,7 +3534,8 @@ pub fn ruiz_equilibrate_with_iters_colmajor(
 /// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`)
 /// on a **column-major** `m x n` matrix `a_cm` in place to `A_eq = diag(dr) * A * diag(dc)`.
 ///
-/// Returns `(dr, dc)` with zero intermediate matrix copies.
+/// Returns `(dr, dc)` with zero intermediate matrix copies. A matrix with a NaN or an infinity
+/// gives NaN in `a_cm`, `dr` and `dc`.
 #[must_use]
 pub fn ruiz_equilibrate_colmajor(
     a_cm: &mut [f64],
@@ -3544,6 +3554,7 @@ pub fn ruiz_equilibrate_colmajor(
 /// so that every nonzero row and column has `l_inf` norm within `tol` of `1.0`.
 /// Returns `(dr, dc)`. Essential before half-precision or INT8 CRT quantization of
 /// mixed-unit scientific matrices (e.g. joint energy+force GP kernels).
+/// A matrix with a NaN or an infinity gives NaN in `a`, `dr` and `dc`.
 pub fn ruiz_equilibrate(
     a: &mut [f64],
     m: usize,
@@ -4006,6 +4017,17 @@ pub fn safe_givens(f: f64, g: f64) -> (f64, f64, f64) {
 // 13. Bjorck--Paige (SIMAX 1992) & Giraud--Gratton--Langou (2005): MGS2
 // ============================================================================
 
+/// `2^900`. The norm of a column with a larger entry can overflow, and the reciprocal of a
+/// subnormal norm can too. A power of two scales such a column without changing its direction.
+const MGS2_LARGE: f64 = f64::from_bits((1023 + 900) << 52);
+
+#[inline]
+fn scale_by(x: &mut [f64], factor: f64) {
+    for v in x {
+        *v *= factor;
+    }
+}
+
 /// Two-pass DGKS reorthogonalized Modified Gram--Schmidt (`MGS2`) on a
 /// column-major `m x k` matrix `q` in place.
 ///
@@ -4013,6 +4035,10 @@ pub fn safe_givens(f: f64, g: f64) -> (f64, f64, f64) {
 /// (`kappa(A) ~ 1e12`, e.g. Lauchli/Hilbert) where single-pass MGS loses all
 /// orthogonality. Uses [`blue_norm2`] for overflow-safe column normalization.
 /// Returns the numerical rank (number of nonzero orthonormal columns).
+///
+/// Every finite column keeps its direction, however large or small it is. A column with a NaN or
+/// an infinity has no direction, and neither has any column after it. Those columns are then all
+/// NaN, and the rank counts only the columns before them.
 pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
     assert_eq!(
         q.len(),
@@ -4024,6 +4050,10 @@ pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
         let col_start = j * m;
         let (prev_cols, rest) = q.split_at_mut(col_start);
         let cur = &mut rest[..m];
+        let largest = cur.iter().fold(0.0_f64, |max, v| max.max(v.abs()));
+        if largest > MGS2_LARGE {
+            scale_by(cur, 1.0 / MGS2_LARGE);
+        }
         // Two passes of Modified Gram-Schmidt (DGKS / Giraud-Gratton-Langou)
         for _pass in 0..2 {
             for i in 0..j {
@@ -4034,12 +4064,17 @@ pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
                 }
             }
         }
-        let nrm = blue_norm2(cur);
-        if nrm > 0.0 && nrm.is_finite() {
-            let inv = 1.0 / nrm;
-            for dst in cur.iter_mut() {
-                *dst *= inv;
-            }
+        let mut nrm = blue_norm2(cur);
+        if nrm > 0.0 && nrm < f64::MIN_POSITIVE {
+            scale_by(cur, MGS2_LARGE);
+            nrm = blue_norm2(cur);
+        }
+        if !nrm.is_finite() {
+            rest.fill(f64::NAN);
+            break;
+        }
+        if nrm > 0.0 {
+            scale_by(cur, 1.0 / nrm);
             rank += 1;
         } else {
             cur.fill(0.0);
@@ -4431,6 +4466,28 @@ mod tests {
     }
 
     #[test]
+    fn ruiz_equilibrate_reports_an_entry_that_is_not_finite() {
+        let good = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for at in 0..6 {
+                for colmajor in [false, true] {
+                    let mut a = good;
+                    a[at] = bad;
+                    let (dr, dc, iters) = if colmajor {
+                        ruiz_equilibrate_with_iters_colmajor(&mut a, 2, 3, 50, 1e-12)
+                    } else {
+                        ruiz_equilibrate_with_iters(&mut a, 2, 3, 50, 1e-12)
+                    };
+                    assert_eq!((dr.len(), dc.len(), iters), (2, 3, 0));
+                    assert!(a.iter().chain(&dr).chain(&dc).all(|v| v.is_nan()));
+                }
+            }
+        }
+        let (dr, dc, iters) = ruiz_equilibrate_with_iters(&mut [], 2, 0, 50, 1e-12);
+        assert_eq!((dr, dc, iters), (vec![1.0; 2], vec![], 0));
+    }
+
+    #[test]
     fn ruiz_equilibrate_mixed_scale_matrix() {
         // Mixed-scale 3x3 matrix (energy + force blocks spanning 1e8)
         let mut a = [1e4, 1e-4, 1e0, 1e-4, 1e-4, 1e-2, 1e0, 1e-2, 1e4];
@@ -4697,6 +4754,47 @@ mod tests {
                 continue;
             }
             assert_eq!(got.to_bits(), expect.to_bits(), "sqrt {:016x}", x.to_bits());
+        }
+    }
+
+    #[test]
+    fn mgs2_reports_a_column_that_is_not_finite() {
+        let good = [3.0, 4.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 2.0];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for at in 0..9 {
+                let mut q = good;
+                q[at] = bad;
+                let clean = at / 3;
+                assert_eq!(mgs2_reorthogonalize(&mut q, 3, 3), clean);
+                let mut expected = good;
+                mgs2_reorthogonalize(&mut expected[..3 * clean], 3, clean);
+                assert_eq!(q[..3 * clean], expected[..3 * clean]);
+                assert!(q[3 * clean..].iter().all(|v| v.is_nan()));
+            }
+        }
+        // A zero or a dependent column still gives a zero column and a lower rank.
+        let mut q = [3.0, 4.0, 0.0, 0.0, 0.0, 2.0];
+        assert_eq!(mgs2_reorthogonalize(&mut q, 2, 3), 2);
+        assert_eq!(q[2..4], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn mgs2_keeps_the_direction_of_large_and_small_columns() {
+        for scale in [
+            1.0,
+            2.0_f64.powi(1022),
+            2.0_f64.powi(-1022),
+            2.0_f64.powi(-1060),
+        ] {
+            let mut q = [scale, scale, scale, scale, 0.0, scale];
+            let mut unit = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0];
+            assert_eq!(mgs2_reorthogonalize(&mut unit, 3, 2), 2);
+            assert_eq!(mgs2_reorthogonalize(&mut q, 3, 2), 2);
+            for (a, b) in q.iter().zip(&unit) {
+                assert!((a - b).abs() < 1e-3, "{scale:e}: {q:?}");
+            }
+            assert!((blue_norm2(&q[..3]) - 1.0).abs() < 1e-15);
+            assert!((blue_norm2(&q[3..]) - 1.0).abs() < 1e-15);
         }
     }
 

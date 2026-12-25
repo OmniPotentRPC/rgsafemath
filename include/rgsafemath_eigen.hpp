@@ -168,12 +168,17 @@ inline bool isfinite(const dd64 &x) noexcept { return detail::f64_finite(x.hi) &
 inline bool isinf(const dd64 &x) noexcept { return detail::f64_inf(x.hi); }
 inline bool isnan(const dd64 &x) noexcept { return detail::f64_nan(x.hi) || detail::f64_nan(x.lo); }
 
+/// Square root to 106 bits. NaN below zero, and infinity for infinity.
 inline dd64 sqrt(const dd64 &x) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     if (x.hi <= 0.0) {
         return x.hi == 0.0 ? dd64(0.0) : dd64(std::numeric_limits<double>::quiet_NaN());
+    }
+    // The Newton step below would subtract infinities.
+    if (detail::f64_inf(x.hi)) {
+        return x;
     }
     const double s0 = std::sqrt(x.hi);
     // One Newton-Heron refinement step doubles 53 bits -> full 106 bits!
@@ -280,8 +285,9 @@ inline Interval abs(const Interval &x) noexcept {
     if (x.hi <= 0.0) return {-x.hi, -x.lo};
     return {0.0, std::max(-x.lo, x.hi)};
 }
+/// Square roots of the nonnegative numbers in `x`. NaN if `x` has none.
 inline Interval sqrt(const Interval &x) noexcept {
-    if (x.has_nan()) return Interval::nan();
+    if (x.has_nan() || x.hi < 0.0) return Interval::nan();
     return {Interval::down(std::sqrt(std::max(0.0, x.lo))),
             Interval::up(std::sqrt(std::max(0.0, x.hi)))};
 }
@@ -677,7 +683,8 @@ inline Eigen::MatrixXd exact_gemm(
     return out;
 }
 
-/// Zero-copy column-major in-place Ruiz equilibration returning `(dr, dc)`.
+/// Zero-copy column-major in-place Ruiz equilibration returning `(dr, dc)`. A matrix with a NaN
+/// or an infinity gives NaN in `a`, `dr` and `dc`.
 inline std::pair<Eigen::VectorXd, Eigen::VectorXd> ruiz_equilibrate(
     Eigen::MatrixXd &a, std::size_t max_iters = 64, double tol = 1e-12) {
     Eigen::VectorXd dr(a.rows());

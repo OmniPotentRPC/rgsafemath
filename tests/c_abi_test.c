@@ -321,6 +321,9 @@ int main(void) {
         1.0, 0.0, 0.0, eps,
     };
     CHECK(rgsafemath_mgs2_reorthogonalize(q, 4, 3) == 3);
+    double q_bad[4] = {3.0, 4.0, 1.0, NAN};
+    CHECK(rgsafemath_mgs2_reorthogonalize(q_bad, 2, 2) == 1);
+    CHECK(!isnan(q_bad[0]) && !isnan(q_bad[1]) && isnan(q_bad[2]) && isnan(q_bad[3]));
     for (size_t i = 0; i < 3; ++i) {
         for (size_t j = 0; j < 3; ++j) {
             double d = 0.0;
@@ -630,6 +633,12 @@ int main(void) {
         CHECK(rgsafemath_ruiz_equilibrate_cm(ruiz_cm, 2, 2, 32, 1.0e-12, dr, dc)
               == RGSAFEMATH_OK);
         CHECK(dr[0] > 0.0 && dr[1] > 0.0 && dc[0] > 0.0 && dc[1] > 0.0);
+        ruiz_cm[1] = NAN;
+        CHECK(rgsafemath_ruiz_equilibrate_cm(ruiz_cm, 2, 2, 32, 1.0e-12, dr, dc)
+              == RGSAFEMATH_OK);
+        for (int i = 0; i < 2; ++i) {
+            CHECK(isnan(dr[i]) && isnan(dc[i]) && isnan(ruiz_cm[i]) && isnan(ruiz_cm[2 + i]));
+        }
 
         const double rows[6] = {3.0e200, -4.0e200, 0.0, 3.0e-200, 4.0e-200, 0.0};
         double norms[2] = {0.0, 0.0};

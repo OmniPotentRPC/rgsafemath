@@ -37,7 +37,9 @@ typedef struct rgsafemath_eft_pair {
     double lo;
 } rgsafemath_eft_pair_t;
 
-typedef struct rgsafemath_sum2 {
+/* The tag differs from the name of the function `rgsafemath_sum2`. A C++ compiler reports a struct
+ * whose constructor has the name of a function. */
+typedef struct rgsafemath_sum2_state {
     double sum;
     double comp;
 } rgsafemath_sum2_t;

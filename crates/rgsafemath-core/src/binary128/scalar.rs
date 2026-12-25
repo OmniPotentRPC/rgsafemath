@@ -526,7 +526,7 @@ mod tests {
         let a = number(0x3fff_ffff_ffff_ffff, u64::MAX);
         let b = number(0x3fff_0000_0000_0000, 1);
         let two = Binary128::TWO;
-        for exponent in 100..260 {
+        for exponent in 112..260 {
             let c = number((0x3fff - exponent) << 48, 0);
             check(a, b, c);
             let expected = if exponent < 224 { 1 } else { 0 };

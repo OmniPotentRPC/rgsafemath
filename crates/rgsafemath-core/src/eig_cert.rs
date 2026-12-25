@@ -426,7 +426,33 @@ fn matvec_exact(mat: &[f64], x: &[f64], n: usize, out: &mut [f64]) {
     }
 }
 
-fn residual_into(a: &[f64], b: &[f64], x: &[f64], lambda: f64, n: usize, out: &mut [f64]) {
+/// Power of two that keeps an entry representable when its rounded value underflows to zero.
+const LIFT: i32 = 2000;
+
+/// `acc * 2^LIFT`, rounded once, if the entry `acc` was rounded to zero. Zero for every other
+/// entry and for an entry that is exactly zero. An entry that is too small even after the lift
+/// gives the smallest positive number, which is above it.
+fn lost_to_underflow(acc: &[u64; TRIPLE_LIMBS], rounded: f64) -> f64 {
+    if rounded != 0.0 || acc.iter().all(|&limb| limb == 0) {
+        return 0.0;
+    }
+    let lifted = round_signed(*acc, TRIPLE_BASE + LIFT);
+    if lifted == 0.0 {
+        f64::from_bits(1)
+    } else {
+        lifted
+    }
+}
+
+/// Gives `put` the index and the exact value of each entry of `A x - lambda B x`.
+fn residual_into(
+    a: &[f64],
+    b: &[f64],
+    x: &[f64],
+    lambda: f64,
+    n: usize,
+    mut put: impl FnMut(usize, &[u64; TRIPLE_LIMBS]),
+) {
     for i in 0..n {
         let mut acc = [0_u64; TRIPLE_LIMBS];
         let row = i * n;
@@ -447,7 +473,7 @@ fn residual_into(a: &[f64], b: &[f64], x: &[f64], lambda: f64, n: usize, out: &m
                 add_exact_triple(&mut acc, -lambda, bij, xj);
             }
         }
-        out[i] = round_signed(acc, TRIPLE_BASE);
+        put(i, &acc);
     }
 }
 
@@ -549,12 +575,19 @@ struct ScaledNorm {
     exp: i32,
 }
 
-fn scaled_product_norm(d: &[f64], v: &[f64], buf: &mut [f64]) -> ScaledNorm {
+/// Norm of the products `d_i v_i`. `lost`, if it is not empty, has `v_i * 2^LIFT` for each `v_i`
+/// that was rounded to zero.
+fn scaled_product_norm(d: &[f64], v: &[f64], lost: &[f64], buf: &mut [f64]) -> ScaledNorm {
     let n = d.len().min(v.len()).min(buf.len());
+    let entry = |i: usize| match lost.get(i) {
+        Some(&lifted) if v[i] == 0.0 => (lifted, LIFT),
+        _ => (v[i], 0),
+    };
     let mut max_e: Option<i32> = None;
     for i in 0..n {
-        if let (Some(ed), Some(ev)) = (ilogb_floor(d[i]), ilogb_floor(v[i])) {
-            let e = ed.saturating_add(ev);
+        let (vi, lift) = entry(i);
+        if let (Some(ed), Some(ev)) = (ilogb_floor(d[i]), ilogb_floor(vi)) {
+            let e = ed + ev - lift;
             max_e = Some(max_e.map_or(e, |m| m.max(e)));
         }
     }
@@ -562,11 +595,12 @@ fn scaled_product_norm(d: &[f64], v: &[f64], buf: &mut [f64]) -> ScaledNorm {
         return ScaledNorm { mant: 0.0, exp: 0 };
     };
     for i in 0..n {
-        buf[i] = match (ilogb_floor(d[i]), ilogb_floor(v[i])) {
+        let (vi, lift) = entry(i);
+        buf[i] = match (ilogb_floor(d[i]), ilogb_floor(vi)) {
             (Some(ed), Some(ev)) => {
                 let di_u = ldexp_f64(d[i].abs(), -ed);
-                let vi_u = ldexp_f64(v[i].abs(), -ev);
-                ldexp_f64(di_u * vi_u, ed.saturating_add(ev) - max_e)
+                let vi_u = ldexp_f64(vi.abs(), -ev);
+                ldexp_f64(di_u * vi_u, ed + ev - lift - max_e)
             }
             _ => 0.0,
         };
@@ -658,6 +692,7 @@ fn scaled_norm_div(num: ScaledNorm, den: ScaledNorm) -> f64 {
 fn scaled_pair_residual(
     d: &[f64],
     residual: &[f64],
+    lost: &[f64],
     ax: &[f64],
     bx: &[f64],
     lambda: f64,
@@ -669,10 +704,16 @@ fn scaled_pair_residual(
     {
         f64::INFINITY
     } else {
-        let num_s = scaled_product_norm(d, residual, dr);
-        let ax_s = scaled_product_norm(d, ax, dax);
-        let bx_s = scaled_norm_mul_abs(scaled_product_norm(d, bx, dbx), lambda.abs());
-        scaled_norm_div(num_s, scaled_norm_add(ax_s, bx_s))
+        let num_s = scaled_product_norm(d, residual, lost, dr);
+        let ax_s = scaled_product_norm(d, ax, &[], dax);
+        let bx_s = scaled_norm_mul_abs(scaled_product_norm(d, bx, &[], dbx), lambda.abs());
+        let den_s = scaled_norm_add(ax_s, bx_s);
+        if den_s.mant == 0.0 && num_s.mant > 0.0 {
+            // `A x` and `B x` underflowed too. The exact ratio is at most one.
+            1.0
+        } else {
+            scaled_norm_div(num_s, den_s)
+        }
     };
     scale_copy(d, residual, dr);
     scale_copy(d, ax, dax);
@@ -1171,7 +1212,14 @@ fn overlap_matvec(overlap: OverlapKind<'_>, x: &[f64], out: &mut [f64]) {
     }
 }
 
-fn residual_block2(a: &[f64], s11: &[f64], x: &[f64], lambda: f64, nb: usize, out: &mut [f64]) {
+fn residual_block2(
+    a: &[f64],
+    s11: &[f64],
+    x: &[f64],
+    lambda: f64,
+    nb: usize,
+    mut put: impl FnMut(usize, &[u64; TRIPLE_LIMBS]),
+) {
     let n = nb * 2;
     for i in 0..n {
         let mut acc = [0_u64; TRIPLE_LIMBS];
@@ -1195,7 +1243,7 @@ fn residual_block2(a: &[f64], s11: &[f64], x: &[f64], lambda: f64, nb: usize, ou
                 }
             }
         }
-        out[i] = round_signed(acc, TRIPLE_BASE);
+        put(i, &acc);
     }
 }
 
@@ -1205,11 +1253,11 @@ fn overlap_residual(
     x: &[f64],
     lambda: f64,
     n: usize,
-    out: &mut [f64],
+    put: impl FnMut(usize, &[u64; TRIPLE_LIMBS]),
 ) {
     match overlap {
-        OverlapKind::Dense { b, .. } => residual_into(a, b, x, lambda, n, out),
-        OverlapKind::Block2 { s11, nb, .. } => residual_block2(a, s11, x, lambda, nb, out),
+        OverlapKind::Dense { b, .. } => residual_into(a, b, x, lambda, n, put),
+        OverlapKind::Block2 { s11, nb, .. } => residual_block2(a, s11, x, lambda, nb, put),
     }
 }
 
@@ -1615,7 +1663,9 @@ fn line_search(
             && xbx_try > 0.0
             && lam_try.is_finite()
         {
-            overlap_residual(a, overlap, &ws.trial, lam_try, n, &mut ws.r_try);
+            overlap_residual(a, overlap, &ws.trial, lam_try, n, |i, acc| {
+                ws.r_try[i] = round_signed(*acc, TRIPLE_BASE);
+            });
             scale_copy(&ws.scale, &ws.r_try, &mut ws.dr);
             let dr_try = blue_norm2(&ws.dr);
             let force = first_step && attempt == 0 && eta.abs() > 1e-12;
@@ -2025,6 +2075,8 @@ struct ColMetric {
 struct RefineWorkspace {
     column: Vec<f64>,
     residual: Vec<f64>,
+    /// Residual entries that were rounded to zero, times `2^LIFT`.
+    lost: Vec<f64>,
     ax: Vec<f64>,
     bx: Vec<f64>,
     dr: Vec<f64>,
@@ -2060,6 +2112,7 @@ impl RefineWorkspace {
         Ok(Self {
             column: vec![0.0; n],
             residual: vec![0.0; n],
+            lost: vec![0.0; n],
             ax: vec![0.0; n],
             bx: vec![0.0; n],
             dr: vec![0.0; n],
@@ -2104,12 +2157,16 @@ fn measure_column(
     lambda: f64,
     n: usize,
 ) -> ColMetric {
-    overlap_residual(a, overlap, &ws.column, lambda, n, &mut ws.residual);
+    overlap_residual(a, overlap, &ws.column, lambda, n, |i, acc| {
+        ws.residual[i] = round_signed(*acc, TRIPLE_BASE);
+        ws.lost[i] = lost_to_underflow(acc, ws.residual[i]);
+    });
     matvec_exact(a, &ws.column, n, &mut ws.ax);
     overlap_matvec(overlap, &ws.column, &mut ws.bx);
     let (rel, dr_now) = scaled_pair_residual(
         &ws.scale,
         &ws.residual,
+        &ws.lost,
         &ws.ax,
         &ws.bx,
         lambda,
@@ -2423,7 +2480,9 @@ pub fn sym_gev_exact_residual(
         for (j, slot) in column.iter_mut().enumerate() {
             *slot = x[j * m + k];
         }
-        residual_into(a, b, &column, lambda[k], n, &mut entry);
+        residual_into(a, b, &column, lambda[k], n, |i, acc| {
+            entry[i] = round_signed(*acc, TRIPLE_BASE);
+        });
         for (i, value) in entry.iter().enumerate() {
             r_out[i * m + k] = *value;
         }
@@ -2446,14 +2505,9 @@ pub fn sym_gev_exact_residual_colmajor(
     checked_residual_buffers(x_cm, lambda, r_cm_out, n, m)?;
     for k in 0..m {
         let start = k * n;
-        residual_into(
-            a,
-            b,
-            &x_cm[start..start + n],
-            lambda[k],
-            n,
-            &mut r_cm_out[start..start + n],
-        );
+        residual_into(a, b, &x_cm[start..start + n], lambda[k], n, |i, acc| {
+            r_cm_out[start + i] = round_signed(*acc, TRIPLE_BASE);
+        });
     }
     Ok(())
 }
@@ -2825,15 +2879,35 @@ pub fn ogita_aishima_sygev_refine(
     Ok(report)
 }
 
+/// `(rhs - a^T x) * 2^LIFT`, rounded once.
+fn lifted_residual(a: &[f64], x: &[f64], rhs: f64) -> f64 {
+    let mut acc = [0_u64; FULL_LIMBS];
+    add_exact_prod(&mut acc, rhs, 1.0, FULL_BASE);
+    for (&aij, &xj) in a.iter().zip(x) {
+        add_exact_prod(&mut acc, -aij, xj, FULL_BASE);
+    }
+    round_signed(acc, FULL_BASE + LIFT)
+}
+
+/// Backward error `|r_i| / (|b_i| + sum_j |a_ij x_j|)` of one row. Zero only for a residual that
+/// is exactly zero.
 fn row_backward(a: &[f64], x: &[f64], rhs: f64, residual: f64, i: usize, n: usize) -> f64 {
     if !residual.is_finite() || !rhs.is_finite() {
         return f64::INFINITY;
     }
+    let row = i * n;
+    let (residual, lift) = if residual == 0.0 {
+        if !all_finite(&a[row..row + n]) || !all_finite(&x[..n]) {
+            return f64::INFINITY;
+        }
+        (lifted_residual(&a[row..row + n], &x[..n], rhs), LIFT)
+    } else {
+        (residual, 0)
+    };
     if residual == 0.0 {
         return 0.0;
     }
     let mut max_e = ilogb_floor(rhs);
-    let row = i * n;
     for j in 0..n {
         if !a[row + j].is_finite() || !x[j].is_finite() {
             return f64::INFINITY;
@@ -2863,7 +2937,10 @@ fn row_backward(a: &[f64], x: &[f64], rhs: f64, residual: f64, i: usize, n: usiz
     if acc == 0.0 || !acc.is_finite() {
         return f64::INFINITY;
     }
-    let num = ldexp_f64(ldexp_f64(residual.abs(), -er), er.saturating_sub(max_e));
+    let num = ldexp_f64(
+        ldexp_f64(residual.abs(), -er),
+        (er - lift).saturating_sub(max_e),
+    );
     let contrib = num / acc;
     if !contrib.is_finite() {
         f64::INFINITY
@@ -3605,6 +3682,7 @@ mod tests {
         let (rel, _) = scaled_pair_residual(
             &[1.0],
             &[tiny],
+            &[0.0],
             &[tiny],
             &[0.0],
             0.0,
@@ -3624,6 +3702,7 @@ mod tests {
         let (rel, _) = scaled_pair_residual(
             &[1.0],
             &[huge],
+            &[0.0],
             &[huge],
             &[huge],
             huge,
@@ -3632,6 +3711,77 @@ mod tests {
             &mut dbx,
         );
         assert!(rel > pow2(-1024) && rel < pow2(-1020), "rel {rel:e}");
+    }
+
+    #[test]
+    fn row_backward_reports_a_residual_that_underflowed() {
+        // K X = 2^-972 (1 - 2^-104), so the residual 2^-1076 rounds to zero.
+        let k = pow2(-1022) + f64::from_bits(1);
+        let x = [((1_u64 << 52) - 1) as f64 * 0.25];
+        let error = row_backward(&[k], &x, pow2(-972), 0.0, 0, 1);
+        assert!(
+            error >= pow2(-105) && error <= pow2(-104),
+            "underflowed residual: {error:e}"
+        );
+        assert_eq!(row_backward(&[k], &[2.0], 2.0 * k, 0.0, 0, 1), 0.0);
+        assert_eq!(row_backward(&[0.0], &[1.0], 0.0, 0.0, 0, 1), 0.0);
+
+        // The products are 2^-1080 and 2^-1200, below every binary64 number.
+        let a = [pow2(-600), pow2(-600)];
+        let x = [pow2(-480), pow2(-600)];
+        let error = row_backward(&a, &x, 0.0, 0.0, 0, 2);
+        assert!((1.0..1.0 + 1e-15).contains(&error), "{error:e}");
+        let x = [x[0], -x[0]];
+        assert_eq!(row_backward(&a, &x, 0.0, 0.0, 0, 2), 0.0);
+
+        let mut x = [0.0];
+        let (_, error) =
+            spd_solve_refine_colmajor(&[3e-181], &[1e-310], &mut x, 1, 1, 0, 1.0).unwrap();
+        assert!((4.57e-17..4.59e-17).contains(&error), "{error:e}");
+    }
+
+    #[test]
+    fn lost_to_underflow_is_zero_only_for_zero() {
+        let mut acc = [0_u64; TRIPLE_LIMBS];
+        assert_eq!(lost_to_underflow(&acc, 0.0), 0.0);
+        let least = f64::from_bits(1);
+        add_exact_triple(&mut acc, least, least, least);
+        assert_eq!(lost_to_underflow(&acc, 0.0), least);
+        let mut acc = [0_u64; TRIPLE_LIMBS];
+        add_exact_triple(&mut acc, -pow2(-1000), pow2(-1000), 1.0);
+        assert_eq!(lost_to_underflow(&acc, -0.0), -1.0);
+        assert_eq!(lost_to_underflow(&acc, 1.0), 0.0);
+    }
+
+    #[test]
+    fn relative_residual_reports_an_underflow() {
+        // B is no even power of two, so A X - lambda B X is not zero, but it is below 2^-1075.
+        let (a, b) = ([f64::from_bits(1 << 14)], [3.0 * pow2(-62)]);
+        let mut x = [1.0 / sqrt_f64(b[0])];
+        let mut lambda = [a[0] / b[0]];
+        let report =
+            sym_gev_subset_refine_colmajor(&a, &b, &mut x, &mut lambda, 1, 1, 3, 1e-14).unwrap();
+        let mut residual = [1.0];
+        sym_gev_exact_residual(&a, &b, &x, &lambda, 1, 1, &mut residual).unwrap();
+        assert_eq!(residual, [0.0]);
+        let rel = report.max_rel_residual;
+        assert!(rel > 0.0 && rel < 1e-15, "{rel:e}");
+        assert!(report.converged);
+
+        // Every term is exact, so the residual is zero.
+        let (b, mut x) = ([pow2(-60)], [pow2(30)]);
+        let mut lambda = [a[0] / b[0]];
+        let report =
+            sym_gev_subset_refine_colmajor(&a, &b, &mut x, &mut lambda, 1, 1, 3, 0.0).unwrap();
+        assert_eq!(report.max_rel_residual, 0.0);
+        assert!(report.converged);
+
+        // A x underflows to zero and lambda does too.
+        let (a, b) = ([f64::from_bits(1)], [pow2(1000)]);
+        let (mut x, mut lambda) = ([pow2(-500)], [0.0]);
+        let report =
+            sym_gev_subset_refine_colmajor(&a, &b, &mut x, &mut lambda, 1, 1, 1, 1e-14).unwrap();
+        assert_eq!((lambda[0], report.max_rel_residual), (0.0, 1.0));
     }
 
     #[test]

@@ -196,8 +196,21 @@ struct alignas(16) Interval {
     constexpr Interval(int x) noexcept : lo(static_cast<double>(x)), hi(static_cast<double>(x)) {}
 
     [[nodiscard]] constexpr double width() const noexcept { return hi - lo; }
-    [[nodiscard]] constexpr double mid() const noexcept { return 0.5 * (lo + hi); }
+    /// Midpoint, finite for finite ends. Large ends are halved first, so that their sum cannot overflow.
+    [[nodiscard]] constexpr double mid() const noexcept {
+        constexpr double big = 0.5 * std::numeric_limits<double>::max();
+        if (lo > big || lo < -big || hi > big || hi < -big) {
+            return 0.5 * lo + 0.5 * hi;
+        }
+        return 0.5 * (lo + hi);
+    }
     [[nodiscard]] constexpr bool contains(double x) const noexcept { return lo <= x && x <= hi; }
+    /// `true` if an end is NaN. `std::min` and `std::max` drop a NaN, so functions that use them
+    /// check this first and return `nan()`.
+    [[nodiscard]] bool has_nan() const noexcept { return detail::f64_nan(lo) || detail::f64_nan(hi); }
+    [[nodiscard]] static constexpr Interval nan() noexcept {
+        return {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
+    }
 
     static inline double down(double x) noexcept {
         return std::nextafter(x, -std::numeric_limits<double>::infinity());
@@ -216,6 +229,7 @@ struct alignas(16) Interval {
         return {down(a.lo - b.hi), up(a.hi - b.lo)};
     }
     friend inline Interval operator*(const Interval &a, const Interval &b) noexcept {
+        if (a.has_nan() || b.has_nan()) return nan();
         const double p1 = a.lo * b.lo;
         const double p2 = a.lo * b.hi;
         const double p3 = a.hi * b.lo;
@@ -223,6 +237,7 @@ struct alignas(16) Interval {
         return {down(std::min({p1, p2, p3, p4})), up(std::max({p1, p2, p3, p4}))};
     }
     friend inline Interval operator/(const Interval &a, const Interval &b) noexcept {
+        if (a.has_nan() || b.has_nan()) return nan();
         if (b.lo <= 0.0 && b.hi >= 0.0) {
             return {-std::numeric_limits<double>::infinity(),
                     std::numeric_limits<double>::infinity()};
@@ -260,11 +275,13 @@ struct alignas(16) Interval {
 };
 
 inline Interval abs(const Interval &x) noexcept {
+    if (x.has_nan()) return Interval::nan();
     if (x.lo >= 0.0) return x;
     if (x.hi <= 0.0) return {-x.hi, -x.lo};
     return {0.0, std::max(-x.lo, x.hi)};
 }
 inline Interval sqrt(const Interval &x) noexcept {
+    if (x.has_nan()) return Interval::nan();
     return {Interval::down(std::sqrt(std::max(0.0, x.lo))),
             Interval::up(std::sqrt(std::max(0.0, x.hi)))};
 }

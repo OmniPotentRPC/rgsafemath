@@ -13,6 +13,11 @@ use crate::eft::unit_roundoff;
 /// Higham's \(\gamma_n = \frac{n u}{1 - n u}\) for \(n u < 1\), else `f64::INFINITY`.
 #[inline]
 pub fn gamma(n: usize) -> f64 {
+    gamma_of_count(n as u64)
+}
+
+#[inline]
+fn gamma_of_count(n: u64) -> f64 {
     let nu = (n as f64) * unit_roundoff();
     if nu >= 1.0 {
         return f64::INFINITY;
@@ -75,7 +80,7 @@ impl ErrorClass {
     /// Relative forward-error upper bound \(\gamma_k\).
     #[inline]
     pub fn rel_bound(self) -> f64 {
-        gamma(self.0 as usize)
+        gamma_of_count(self.0)
     }
 }
 
@@ -134,10 +139,10 @@ impl Interval {
         self.hi - self.lo
     }
 
-    /// Midpoint `0.5 * (lo + hi)`.
+    /// Midpoint `(lo + hi) / 2`, finite for every pair of finite endpoints.
     #[inline]
     pub fn midpoint(self) -> f64 {
-        0.5 * (self.lo + self.hi)
+        self.lo.midpoint(self.hi)
     }
 
     /// Encloses every real number that rounds to `p`: the exact result of one binary64
@@ -1305,6 +1310,36 @@ mod tests {
         let v = [1.0e35, 1.0e18, 3.5, -1.0e35, -1.0e18];
         assert_eq!(sum_k(&v, 4), exact_sum_f64(&v));
         assert_ne!(sum2(&v), exact_sum_f64(&v));
+    }
+
+    #[test]
+    fn error_class_counts_above_32_bits_are_not_cut() {
+        assert_eq!(ErrorClass(5).rel_bound(), gamma(5));
+        for count in [1_u64 << 32, (1 << 32) + 5, 1 << 40, (1 << 53) - 1] {
+            let bound = ErrorClass(count).rel_bound();
+            assert!(
+                bound >= count as f64 * unit_roundoff(),
+                "{count}: {bound:e}"
+            );
+        }
+        assert_eq!(ErrorClass(1 << 53).rel_bound(), f64::INFINITY);
+        assert_eq!(ErrorClass(u64::MAX).rel_bound(), f64::INFINITY);
+    }
+
+    #[test]
+    fn midpoint_stays_finite_and_keeps_its_bits() {
+        let mid = |lo, hi| Interval { lo, hi }.midpoint();
+        assert_eq!(mid(1.7e308, 1.75e308), 1.725e308);
+        assert_eq!(mid(f64::MAX, f64::MAX), f64::MAX);
+        assert_eq!(mid(-f64::MAX, -f64::MAX), -f64::MAX);
+        assert_eq!(mid(-f64::MAX, f64::MAX), 0.0);
+        let tiny = f64::from_bits(1);
+        for (lo, hi) in [(0.1, 0.3), (-1.0, 3.0), (tiny, tiny), (tiny, 3.0 * tiny)] {
+            assert_eq!(mid(lo, hi).to_bits(), (0.5 * (lo + hi)).to_bits());
+        }
+        assert!(mid(f64::NAN, 1.0).is_nan());
+        assert!(mid(f64::NEG_INFINITY, f64::INFINITY).is_nan());
+        assert_eq!(mid(1.0, f64::INFINITY), f64::INFINITY);
     }
 
     #[test]

@@ -165,7 +165,8 @@ pub fn dist2_ortho_pairs(l: [f64; 3], ps: &[[f64; 3]], qs: &[[f64; 3]], out: &mu
     }
 }
 
-/// Squared general-cell minimum-image distances for packed pair lists.
+/// Squared general-cell minimum-image distances for packed pair lists, with the
+/// images of [`wrap_many`].
 #[inline]
 pub fn dist2_wrap_pairs(
     h: &[[f64; 3]; 3],
@@ -247,8 +248,8 @@ pub fn dist2_ortho_many(l: [f64; 3], p: [f64; 3], qs: &[[f64; 3]], out: &mut [f6
     }
 }
 
-/// Squared minimum-image distances from p to each row of qs in a
-/// general cell. h holds the lattice vectors as columns.
+/// Squared minimum-image distances from `p` to each row of `qs` in a general
+/// cell, with the images of [`wrap_many`].
 #[inline]
 pub fn dist2_wrap_many(
     h: &[[f64; 3]; 3],
@@ -359,9 +360,17 @@ fn dist2_ortho_row(l: [f64; 3], d: [f64; 3]) -> f64 {
 
 /// Fractional minimum-image wrap of packed differences.
 ///
-/// `h` holds the lattice vectors as columns and `hinv` is its inverse.
+/// `h[i]` is lattice vector `i`, and `hinv` is the inverse of the matrix with
+/// these rows.
 /// Each fractional coordinate is reduced by the integer nearest to it, with
-/// halves rounded away from zero, which is the engine wrap.
+/// halves rounded away from zero.
+///
+/// This finds the shortest image of a difference if that image is shorter than
+/// half of the smallest height of the cell, which is its volume divided by its
+/// largest face.
+/// For a longer one in a skewed cell, another image can be shorter than the
+/// result. With the lattice vectors (8, 0, 0), (-4, 4, 0) and (0, 0, 8), the
+/// smallest height is 4, and (3.5, 1, 0) becomes (-4.5, 1, 0).
 #[inline]
 pub fn wrap_many(
     h: &[[f64; 3]; 3],

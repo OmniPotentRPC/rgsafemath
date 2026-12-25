@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import pathlib
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -133,6 +134,29 @@ def test_axis_keepdims_jit_nested_vmap_and_grad() -> None:
     np.testing.assert_array_equal(
         dot_out.view(np.uint64), np.full((2,), expected_tiny, dtype=np.float64).view(np.uint64)
     )
+
+
+def test_subnormal_numbers_count_on_the_cpu() -> None:
+    """XLA takes subnormal numbers for zeros on the threads of the CPU. Exact sums do not."""
+    _ensure_registered()
+    tiny = math.ldexp(1.0, -1074)
+    x = np.array(
+        [
+            [tiny, 3 * tiny, -5 * tiny, 0.0],
+            [math.ldexp(1.5, -1030), -math.ldexp(1.25, -1040), tiny, math.ldexp(1.0, -1022)],
+            [math.ldexp(1.0, -600), math.ldexp(1.0, -1025), math.ldexp(-1.0, -1023), 7 * tiny],
+        ]
+    )
+    y = np.array([[math.ldexp(1.0, e) for e in (0, 400, 410, 395)]] * 3)
+
+    def exact(terms) -> float:
+        return float(sum(terms, Fraction(0)))
+
+    sums = np.asarray(jax.jit(jax_ops.repro_sum, static_argnames="axis")(x, axis=-1))
+    _bits_equal(sums, [exact(map(Fraction, row)) for row in x])
+    dots = np.asarray(jax.jit(jax_ops.repro_dot)(x, y))
+    products = ((Fraction(a) * Fraction(b) for a, b in zip(*rows)) for rows in zip(x, y))
+    _bits_equal(dots, [exact(row) for row in products])
 
 
 def test_repro_dot_modes_keepdims_and_aliases() -> None:

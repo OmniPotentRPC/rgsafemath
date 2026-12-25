@@ -27,6 +27,7 @@
 
 use crate::cert::round_u128;
 use crate::eft::fma_f64;
+use crate::environment::in_default;
 use crate::lanes::packed::{Eight, Job, dispatch};
 use crate::scan::{self, Bounds, Fields, Group};
 use crate::shared::{for_rows, threads};
@@ -1692,7 +1693,7 @@ pub fn gemm_exact_residual_engine(
         ExactResidualEngine::Auto => Way::Certified,
         engine => Way::Engine(engine),
     };
-    gemm_exact_core(a, b, Some(c), false, m, k, n, out, way)
+    in_default(|| gemm_exact_core(a, b, Some(c), false, m, k, n, out, way))
 }
 
 /// Compute `A * B` directly into `out` with single nearest-even rounding and no

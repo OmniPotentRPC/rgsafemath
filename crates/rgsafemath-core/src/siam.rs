@@ -57,6 +57,7 @@ use crate::eft::{reduce_m256_sum2, reduce_m512_sum2};
 use crate::elem::{
     LN2_HI, LN2_LO, atan_certified, copysign_f64, exp_fine_dd, exp_inline, expm1_dd, ln_dd, ln1p_dd,
 };
+use crate::environment::in_default;
 use crate::repro::ReproAcc;
 use crate::shared::for_rows;
 
@@ -3573,13 +3574,17 @@ pub fn exact_sum_sign(xs: &[f64]) -> i8 {
     let mut acc = ReproAcc::new();
     acc.add_slice(xs);
     let v = acc.finalize();
-    if v.is_nan() || v == 0.0 {
-        0
-    } else if v > 0.0 {
-        1
-    } else {
-        -1
-    }
+    // In another environment, a subnormal number can be equal to zero. A test of the bits does
+    // not help, because the compiler makes that comparison from it.
+    in_default(|| {
+        if v.is_nan() || v == 0.0 {
+            0
+        } else if v.is_sign_positive() {
+            1
+        } else {
+            -1
+        }
+    })
 }
 
 /// Fast and Accurate Block Summation (`FABsum`, Blanchard--Higham--Mary SIAM SISC 2020,

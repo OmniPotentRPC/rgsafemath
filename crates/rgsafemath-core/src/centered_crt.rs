@@ -20,6 +20,7 @@ use crate::dispatch::{
     ExactGemmArm, arm_features, context_features, expect_of_crt, global_dispatcher_observe,
     global_dispatcher_select_for,
 };
+use crate::environment::in_default;
 use crate::exact::{
     DenseResidualError, ExactResidualEngine, Expected, FEW, FULL_BASE, Statistics, certified_ns,
     certified_product, largest, live_operands, run_product, sampled_numbers, scan_ns,
@@ -792,7 +793,7 @@ pub fn centered_crt_gemm_i64(
     {
         return Err(CenteredCrtError::Shape);
     }
-    let (center, radius) = compute_center_and_radius(a, b, m, k, n, mode)?;
+    let (center, radius) = in_default(|| compute_center_and_radius(a, b, m, k, n, mode))?;
     let (s, big_p) = select_modulus_count(radius)?;
     let mut residues = Vec::with_capacity(s);
     for &modulus in &CENTERED_MODULI[..s] {
@@ -829,7 +830,7 @@ pub fn centered_crt_recommended_mode(
         radius: 0,
     }; 6];
     for (slot, &mode) in CENTER_MODES.iter().enumerate() {
-        let radius = match compute_center_and_radius(a, b, m, k, n, mode) {
+        let radius = match in_default(|| compute_center_and_radius(a, b, m, k, n, mode)) {
             Ok((_center, radius)) => radius,
             Err(CenteredCrtError::RadiusExceedsBasis) => {
                 costs[slot] = CenteredCrtModeCost {
@@ -906,7 +907,8 @@ pub fn centered_crt_split_k_partial(
     {
         return Err(CenteredCrtError::Shape);
     }
-    let (center_wide, radius) = compute_center_and_radius(a_tile, b_tile, m, k_tile, n, mode)?;
+    let (center_wide, radius) =
+        in_default(|| compute_center_and_radius(a_tile, b_tile, m, k_tile, n, mode))?;
     // One partial whose center does not fit in i128 fails closed. The direct
     // GEMM keeps that center in I256 and can still return the product.
     let mut center = Vec::with_capacity(center_wide.len());
@@ -1069,10 +1071,10 @@ pub fn plan_output_lattice_with(
     {
         return Err(DenseResidualError::Shape);
     }
-    match scaling {
+    in_default(|| match scaling {
         OutputLatticeScaling::Tile => Ok(Tile::of((a, b), [m, k, n])?.0.plan),
         OutputLatticeScaling::RowColBalanced => plan_balanced_lattice(a, b, m, k, n),
-    }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1082,9 +1084,6 @@ struct AbsTerm {
 }
 
 fn split_abs(x: f64) -> Option<AbsTerm> {
-    if x == 0.0 {
-        return None;
-    }
     let (_, mant, exp) = decode_f64(x);
     if mant == 0 {
         return None;
@@ -1720,7 +1719,8 @@ pub fn output_lattice_crt_gemm(
     use_sparse_low_byte: bool,
 ) -> Result<(Vec<f64>, OutputLatticePlan, usize), DenseResidualError> {
     let mut out = vec![0.0; product_shape(a, b, [m, k, n])?];
-    let (plan, channels) = crt_product_into(a, b, [m, k, n], use_sparse_low_byte, &mut out)?;
+    let (plan, channels) =
+        in_default(|| crt_product_into(a, b, [m, k, n], use_sparse_low_byte, &mut out))?;
     Ok((out, plan, channels))
 }
 
@@ -1770,10 +1770,13 @@ pub fn output_lattice_split_k_partial(
 ) -> Result<OutputLatticeSplitKPartial, DenseResidualError> {
     let (operands, sizes) = ((a_tile, b_tile), [m, k_tile, n]);
     let outputs = product_shape(a_tile, b_tile, sizes)?;
-    let (tile, _) = Tile::of(operands, sizes)?;
-    let moduli = select_output_lattice_moduli(global_plan, use_sparse_low_byte)
-        .ok_or(DenseResidualError::Shape)?;
-    let packed = tile.residues(operands, sizes, global_plan, &moduli)?;
+    let moduli = select_output_lattice_moduli(global_plan, use_sparse_low_byte);
+    let (moduli, packed) = in_default(|| {
+        let (tile, _) = Tile::of(operands, sizes)?;
+        let moduli = moduli.ok_or(DenseResidualError::Shape)?;
+        let packed = tile.residues(operands, sizes, global_plan, &moduli)?;
+        Ok((moduli, packed))
+    })?;
     let residues = (0..moduli.len()).map(|h| packed[h * outputs..][..outputs].to_vec());
     Ok(OutputLatticeSplitKPartial {
         m,
@@ -1862,7 +1865,7 @@ pub fn exact_gemm_dispatch_into(
     if out.len() != product_shape(a, b, [m, k, n])? {
         return Err(DenseResidualError::Shape);
     }
-    match backend {
+    in_default(|| match backend {
         ExactGemmSelect::Auto => auto_product_into(a, b, [m, k, n], out),
         ExactGemmSelect::BoundedLimb => {
             exact_product_into(a, b, m, k, n, out, ExactResidualEngine::DeferredDense)
@@ -1876,7 +1879,7 @@ pub fn exact_gemm_dispatch_into(
         ExactGemmSelect::OutputLatticeLowByte => {
             crt_product_into(a, b, [m, k, n], true, out).map(|_| ())
         }
-    }
+    })
 }
 
 /// Exact column-major `A*B` written directly into `out_cm`, with an explicit backend.
@@ -1933,21 +1936,23 @@ pub fn output_lattice_pack_residues(
     use_sparse_low_byte: bool,
 ) -> Result<OutputLatticePacked, DenseResidualError> {
     product_shape(a, b, [m, k, n])?;
-    let (tile, _) = Tile::of((a, b), [m, k, n])?;
-    let plan = tile.plan;
-    let Some(moduli) = select_output_lattice_moduli(&plan, use_sparse_low_byte) else {
-        return Ok(OutputLatticePacked {
+    in_default(|| {
+        let (tile, _) = Tile::of((a, b), [m, k, n])?;
+        let plan = tile.plan;
+        let Some(moduli) = select_output_lattice_moduli(&plan, use_sparse_low_byte) else {
+            return Ok(OutputLatticePacked {
+                plan,
+                moduli: Vec::new(),
+                packed: Vec::new(),
+                covered: false,
+            });
+        };
+        Ok(OutputLatticePacked {
             plan,
-            moduli: Vec::new(),
-            packed: Vec::new(),
-            covered: false,
-        });
-    };
-    Ok(OutputLatticePacked {
-        plan,
-        packed: tile.residues((a, b), [m, k, n], &plan, &moduli)?,
-        moduli,
-        covered: true,
+            packed: tile.residues((a, b), [m, k, n], &plan, &moduli)?,
+            moduli,
+            covered: true,
+        })
     })
 }
 
@@ -1994,7 +1999,7 @@ pub fn output_lattice_finalize_from_residues(
     let moduli = Moduli::checked(moduli).ok_or(DenseResidualError::Shape)?;
     let mut out = vec![0.0; outputs];
     if !packed.is_empty() {
-        residues::outputs(&moduli, packed, lattice_exp, &mut out);
+        in_default(|| residues::outputs(&moduli, packed, lattice_exp, &mut out));
     }
     Ok(out)
 }
@@ -2055,26 +2060,30 @@ pub fn output_lattice_exact_gemm(
     k: usize,
     n: usize,
 ) -> Result<(Vec<f64>, OutputLatticePlan), DenseResidualError> {
-    let sizes = [m, k, n];
-    let mut out = vec![0.0; product_shape(a, b, sizes)?];
+    let mut out = vec![0.0; product_shape(a, b, [m, k, n])?];
+    let plan = in_default(|| planned_product_into(a, b, [m, k, n], &mut out))?;
+    Ok((out, plan))
+}
+
+/// [`output_lattice_exact_gemm`] for operands and outputs of the right lengths.
+fn planned_product_into(
+    a: &[f64],
+    b: &[f64],
+    sizes: [usize; 3],
+    out: &mut [f64],
+) -> Result<OutputLatticePlan, DenseResidualError> {
     let started = Clock::start();
     let (tile, statistics) = Tile::of((a, b), sizes)?;
     let plan = tile.plan;
     if let Some(statistics) = statistics.filter(|statistics| !statistics.is_zero()) {
+        let [m, k, n] = sizes;
         if k == 1 {
-            exact_product_into(a, b, m, k, n, &mut out, ExactResidualEngine::Auto)?;
+            exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto)?;
         } else {
-            fastest_product(
-                (a, b),
-                sizes,
-                Ok(&statistics),
-                Some(tile),
-                started,
-                &mut out,
-            )?;
+            fastest_product((a, b), sizes, Ok(&statistics), Some(tile), started, out)?;
         }
     }
-    Ok((out, plan))
+    Ok(plan)
 }
 
 /// The time that a product takes, on a target with a clock.

@@ -1052,12 +1052,13 @@ pub fn exact_sum_f64(values: &[f64]) -> f64 {
     let mut min_exp = i32::MAX;
     for &x in values {
         if !x.is_finite() {
-            return values.iter().copied().sum();
-        }
-        if x == 0.0 {
-            continue;
+            // Finite numbers do not change an infinity, but their sum can overflow.
+            return values.iter().copied().filter(|x| !x.is_finite()).sum();
         }
         let (neg, m, e) = decode_f64(x);
+        if m == 0 {
+            continue;
+        }
         min_exp = min_exp.min(e);
         terms.push((neg, u128::from(m), e));
     }
@@ -1077,14 +1078,15 @@ pub fn exact_dot_f64(x: &[f64], y: &[f64]) -> f64 {
         if !a.is_finite() || !b.is_finite() {
             return f64::NAN;
         }
-        if a == 0.0 || b == 0.0 {
-            continue;
-        }
         let (na, ma, ea) = decode_f64(a);
         let (nb, mb, eb) = decode_f64(b);
+        let product = u128::from(ma) * u128::from(mb);
+        if product == 0 {
+            continue;
+        }
         let e = ea + eb;
         min_exp = min_exp.min(e);
-        terms.push((na ^ nb, u128::from(ma) * u128::from(mb), e));
+        terms.push((na ^ nb, product, e));
     }
     if terms.is_empty() {
         return 0.0;
@@ -1120,6 +1122,15 @@ mod tests {
     fn exact_oracle_handles_extreme_cancellation() {
         let v = [1.0e100, 1.0e50, 1.0, 1.0e-50, -1.0e100, -1.0e50, -1.0];
         assert_eq!(exact_sum_f64(&v), 1.0e-50);
+    }
+
+    #[test]
+    fn an_infinity_stays_next_to_numbers_whose_sum_overflows() {
+        let (large, inf) = (f64::MAX, f64::INFINITY);
+        assert_eq!(exact_sum_f64(&[large, large, -inf]), -inf);
+        assert_eq!(exact_sum_f64(&[-large, -large, 1.0, inf, inf]), inf);
+        assert!(exact_sum_f64(&[1.0, inf, -inf]).is_nan());
+        assert!(exact_sum_f64(&[inf, f64::NAN]).is_nan());
     }
 
     #[test]

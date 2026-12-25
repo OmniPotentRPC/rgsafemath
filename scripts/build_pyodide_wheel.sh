@@ -1,22 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+cd "${ROOT}" || exit 1
 
 PYODIDE_BUILD_VERSION="${PYODIDE_BUILD_VERSION:-0.39.4}"
 PYODIDE_VERSION="${PYODIDE_VERSION:-314.0.8}"
 MIN_RUST="1.93.0"
 
-if [[ -f /usr/local/cargo/env ]]; then
-  # shellcheck disable=SC1091
-  source /usr/local/cargo/env
-fi
-if [[ -f "${HOME}/.cargo/env" ]]; then
-  # shellcheck disable=SC1091
-  source "${HOME}/.cargo/env"
-fi
-export PATH="${HOME}/.local/bin:${PATH}"
+wasm_cargo_env
 
 if ! command -v rustup >/dev/null 2>&1; then
   echo "rustup is required to install the wasm targets" >&2
@@ -45,36 +38,27 @@ ensure_python314() {
 PY="$(ensure_python314)"
 echo "driver ${PY}"
 
-python3 - "${MIN_RUST}" <<'PY'
-import subprocess
-import sys
-
-want = tuple(int(part) for part in sys.argv[1].split("."))
-line = subprocess.check_output(["rustc", "--version"], text=True).split()
-got = tuple(int(part) for part in line[1].split(".")[:3])
-if got < want:
-    sys.exit(
-        f"rustc {line[1]} is older than {sys.argv[1]}; "
-        "Pyodide 314 needs that for wasm32-unknown-emscripten"
-    )
-print(f"rustc {line[1]}")
-PY
+python3 scripts/wasm_checks.py rustc-at-least "${MIN_RUST}" \
+  "Pyodide 314 needs that for wasm32-unknown-emscripten"
 
 rustup target add wasm32-unknown-unknown wasm32-unknown-emscripten
 
-# `par` pulls Rayon. Neither wasm target can run those threads.
-refuse_par() {
+# `par` stays available on wasm. Rayon is not linked there. An Emscripten
+# build with atomics runs the loops on std::thread when a second thread
+# actually starts. Every other wasm build runs them on the calling thread.
+require_par() {
   local target="$1"
   local log="${ROOT}/dist/par-${target}.log"
   mkdir -p "${ROOT}/dist"
-  if cargo check --locked -p rgsafemath-core --target "${target}" --features par >"${log}" 2>&1; then
-    echo "feature par was accepted on ${target}" >&2
+  if ! cargo check --locked -p rgsafemath-core --target "${target}" --features par >"${log}" 2>&1; then
+    echo "feature par did not build on ${target}" >&2
+    cat "${log}" >&2
     exit 1
   fi
-  echo "par refused on ${target}"
+  echo "par builds on ${target}"
 }
-refuse_par wasm32-unknown-unknown
-refuse_par wasm32-unknown-emscripten
+require_par wasm32-unknown-unknown
+require_par wasm32-unknown-emscripten
 
 echo "wasm32-unknown-unknown core (std)"
 cargo build --locked --release -p rgsafemath-core --target wasm32-unknown-unknown
@@ -108,9 +92,14 @@ find dist -name 'rgsafemath-*-pyemscripten_*_wasm32.whl' -delete
 # cargo test sets runner flags on this target. Those must not replace the
 # side-module flags from the Pyodide cross-build environment.
 unset CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS
-echo "rustflags $(pyodide config get rustflags)"
+base="$(pyodide config get rustflags)"
+base="${base%\"}"
+base="${base#\"}"
+# pyodide's variable replaces .cargo/config.toml, so simd128 has to be repeated.
+export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="${base} -C target-feature=+simd128"
+echo "rustflags ${CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS}"
 # Default features are abi3 and par. The wheel leaves both off.
-# par needs host threads. abi3 would not widen the cp314 pyemscripten tag.
+# A pthread side module does not load in Pyodide. abi3 would not widen the tag.
 # maturin reads this PEP 517 setting; a bare Cargo flag is not a config key.
 pyodide build "${ROOT}" --outdir "${ROOT}/dist" \
   -C build-args=--no-default-features

@@ -71,6 +71,39 @@ fn veltkamp_split(a: f64) -> (f64, f64) {
     (hi, a - hi)
 }
 
+/// Dekker product error. Equal to `fma(a, b, -p)` when `p == a * b` and both
+/// factors are finite, nonzero, and have unbiased exponents in `[-400, 400]`.
+/// The simd128 lane split inlines the same arithmetic. This function is the
+/// scalar oracle for that split.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline(always)]
+pub(crate) fn dekker_product_error(a: f64, b: f64, p: f64) -> f64 {
+    let (ah, al) = veltkamp_split(a);
+    let (bh, bl) = veltkamp_split(b);
+    ((ah * bh - p) + ah * bl + al * bh) + al * bl
+}
+
+/// Whether [`dekker_product_error`] equals `fma(a, b, -(a * b))`.
+///
+/// The simd128 product split tests the same exponent field in the lanes.
+/// This function remains the scalar statement of that predicate.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline(always)]
+pub(crate) fn dekker_product_exact(a: f64, b: f64) -> bool {
+    if !a.is_finite() || !b.is_finite() || a == 0.0 || b == 0.0 {
+        return false;
+    }
+    let p = a * b;
+    if !p.is_finite() || p == 0.0 {
+        return false;
+    }
+    let in_band = |x: f64| {
+        let exp = ((x.to_bits() >> 52) & 0x7ff) as u32;
+        exp.wrapping_sub(623) <= 800
+    };
+    in_band(a) && in_band(b)
+}
+
 /// Product split `(p, e)` with `p = fl(a * b)` and `e = RN(a * b - p)`.
 ///
 /// `e` matches `fma(a, b, -p)`. It is the exact error whenever that error is a
@@ -373,19 +406,27 @@ fn combine(s1: u64, m1: u128, e1: i32, s2: u64, m2: u128, e2: i32) -> f64 {
 }
 
 fn software_fma(a: f64, b: f64, c: f64) -> f64 {
+    // An input NaN becomes the canonical quiet NaN. A single quiet NaN with
+    // finite other operands keeps its sign and payload in `f64::mul_add` on
+    // x86-64 and on wasm32. Two NaNs, a signaling addend, and an invalid
+    // product added to a payload do not pick the same bits in libm, in the
+    // fma instruction, and on wasm32, so an input NaN stays canonical.
     if a.is_nan() || b.is_nan() || c.is_nan() {
         return f64::NAN;
     }
     let a_inf = a.is_infinite();
     let b_inf = b.is_infinite();
     let c_inf = c.is_infinite();
+    // An invalid product, or an infinity added to an infinity of the opposite
+    // sign, is the indefinite quiet NaN. `f64::mul_add` returns that pattern
+    // on x86-64 and on wasm32. `kinetic2` of an overflowing square follows it.
     if (a_inf || b_inf) && (a == 0.0 || b == 0.0) {
-        return f64::NAN;
+        return -f64::NAN;
     }
     if (a_inf || b_inf) && c_inf {
         let prod_neg = (a.to_bits() >> 63) ^ (b.to_bits() >> 63);
         if prod_neg != (c.to_bits() >> 63) {
-            return f64::NAN;
+            return -f64::NAN;
         }
         return c;
     }
@@ -1033,6 +1074,11 @@ fn sum2_wide(values: &[f64]) -> f64 {
     {
         return unsafe { sum2_neon(values) };
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if crate::wasm_select::on(crate::wasm_select::SUM2) {
+        // Safety: this module is compiled with simd128.
+        return unsafe { crate::simd_wasm::sum2_simd128(values) };
+    }
     #[allow(unreachable_code)]
     sum2_canonical_scalar(values)
 }
@@ -1098,12 +1144,17 @@ fn dot2_wide(x: &[f64], y: &[f64]) -> f64 {
     {
         return unsafe { dot2_neon(x, y) };
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if crate::wasm_select::on(crate::wasm_select::DOT2) {
+        // Safety: this module is compiled with simd128, and the lengths match.
+        return unsafe { crate::simd_wasm::dot2_simd128(x, y) };
+    }
     #[allow(unreachable_code)]
     dot2_canonical_scalar(x, y)
 }
 
 #[inline]
-fn sum2_canonical_scalar(values: &[f64]) -> f64 {
+pub(crate) fn sum2_canonical_scalar(values: &[f64]) -> f64 {
     let n = values.len();
     if n < 8 {
         return sum2_seq(values);
@@ -1150,7 +1201,7 @@ fn sum2_canonical_scalar(values: &[f64]) -> f64 {
 }
 
 #[inline]
-fn dot2_canonical_scalar(x: &[f64], y: &[f64]) -> f64 {
+pub(crate) fn dot2_canonical_scalar(x: &[f64], y: &[f64]) -> f64 {
     let n = x.len();
     if n < 8 {
         return dot2_seq(x, y);
@@ -2138,6 +2189,14 @@ pub(crate) fn gemv_sum2_colmajor(s: &mut [f64], c: &mut [f64], a: &[f64], lda: u
             return;
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if rows >= 2 && crate::wasm_select::on(crate::wasm_select::GEMV) {
+        for (col, xt) in columns {
+            // Safety: this module is compiled with simd128, and the three slices are equally long.
+            unsafe { crate::simd_wasm::axpy_sum2_simd128(s, c, col, xt) };
+        }
+        return;
+    }
     for (col, xt) in columns {
         axpy_sum2_scalar(s, c, col, xt);
     }
@@ -2158,6 +2217,12 @@ pub fn gemv_dot2_colmajor(a_cm: &[f64], m: usize, k: usize, x: &[f64], out: &mut
     }
     if k == 0 {
         out.fill(0.0);
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if m >= 2 && crate::wasm_select::on(crate::wasm_select::GEMV) {
+        // Safety: this module is compiled with simd128, and the shapes match.
+        unsafe { crate::simd_wasm::gemv_dot2_simd128(a_cm, m, x, out) };
         return;
     }
     if m == 1 {
@@ -2645,6 +2710,35 @@ mod tests {
     }
 
     #[test]
+    fn dekker_product_error_matches_fma_inside_the_band() {
+        let mut bits = 0x1234_5678_9abc_def0u64;
+        let mut checked = 0u32;
+        for _ in 0..20_000 {
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let exp_a = 623 + (bits % 801);
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let exp_b = 623 + (bits % 801);
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let frac_a = bits & ((1 << 52) - 1);
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let frac_b = bits & ((1 << 52) - 1);
+            let sign_a = (bits & 1) << 63;
+            let sign_b = ((bits >> 1) & 1) << 63;
+            let a = f64::from_bits(sign_a | (exp_a << 52) | frac_a);
+            let b = f64::from_bits(sign_b | (exp_b << 52) | frac_b);
+            if !dekker_product_exact(a, b) {
+                continue;
+            }
+            let p = a * b;
+            let err = dekker_product_error(a, b, p);
+            let residual = fma_f64(a, b, -p);
+            assert_eq!(err.to_bits(), residual.to_bits(), "a={a:e} b={b:e}");
+            checked += 1;
+        }
+        assert!(checked > 10_000, "checked {checked}");
+    }
+
+    #[test]
     fn simd_sum2_matches_exact_across_lengths() {
         for n in [0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 127, 257] {
             let mut v = vec![0.0; n];
@@ -2828,6 +2922,160 @@ mod tests {
     }
 
     #[test]
+    fn invalid_fma_is_the_indefinite_nan() {
+        // A constant-folded invalid `mul_add` can materialize `7ff8000000000000`.
+        // The runtime value on x86-64 and wasm32 is the indefinite quiet NaN.
+        let indefinite = (-f64::NAN).to_bits();
+        let cases = [
+            (0.0, f64::INFINITY, 1.0),
+            (-0.0, f64::INFINITY, 1.0),
+            (1.125, f64::INFINITY, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY),
+            (f64::NEG_INFINITY, 2.0, f64::INFINITY),
+            (f64::INFINITY, 0.0, -3.0),
+            // `kinetic2` residual of an overflowing square.
+            (0.5, f64::INFINITY, f64::NEG_INFINITY),
+            (0.5, f64::NEG_INFINITY, f64::INFINITY),
+        ];
+        for (a, b, c) in cases {
+            let (a, b, c) = (
+                core::hint::black_box(a),
+                core::hint::black_box(b),
+                core::hint::black_box(c),
+            );
+            let want = a.mul_add(b, c).to_bits();
+            assert_eq!(want, indefinite, "mul_add ({a}, {b}, {c})");
+            assert_eq!(
+                software_fma(a, b, c).to_bits(),
+                want,
+                "software ({a}, {b}, {c})"
+            );
+            assert_eq!(
+                exact_fma_ro(a, b, c).to_bits(),
+                want,
+                "exact ({a}, {b}, {c})"
+            );
+            assert_eq!(fma_f64(a, b, c).to_bits(), want, "fma ({a}, {b}, {c})");
+        }
+    }
+
+    #[test]
+    fn software_fma_matches_mul_add_when_no_input_is_nan() {
+        let specials = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            3.5,
+            -3.5,
+            1.0e16,
+            -1.0e16,
+            1.0e-20,
+            1.0e200,
+            -1.0e200,
+            1.0e308,
+            -1.0e308,
+            1.0e-320,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(1),
+            f64::from_bits(0x8000_0000_0000_0001),
+            f64::from_bits(0x0010_0000_0000_0000),
+        ];
+        for &a in &specials {
+            for &b in &specials {
+                for &c in &specials {
+                    check_software_fma(a, b, c);
+                }
+            }
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..8_000 {
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                f64::from_bits(state)
+            };
+            check_software_fma(next(), next(), next());
+        }
+    }
+
+    #[test]
+    fn software_fma_keeps_the_sign_of_an_underflowed_product() {
+        // The exact product is below the smallest subnormal, so IEEE-754
+        // rounds fma(a, b, ±0) to a zero with the sign of a*b.
+        let tiny = f64::from_bits(1);
+        let neg = 0x8000_0000_0000_0000u64;
+        let cases = [
+            (0.5, -tiny, 0.0, neg),
+            (0.5, -tiny, -0.0, neg),
+            (0.5, tiny, -0.0, 0),
+            (-0.5, tiny, 0.0, neg),
+            (-0.5, -tiny, 0.0, 0),
+            (f64::MIN_POSITIVE, -tiny, 0.0, neg),
+        ];
+        for (a, b, c, bits) in cases {
+            let (a, b, c) = (
+                core::hint::black_box(a),
+                core::hint::black_box(b),
+                core::hint::black_box(c),
+            );
+            assert_eq!(software_fma(a, b, c).to_bits(), bits, "software");
+            assert_eq!(exact_fma_ro(a, b, c).to_bits(), bits, "exact");
+            assert_eq!(fma_f64(a, b, c).to_bits(), bits, "fma");
+        }
+    }
+
+    fn check_software_fma(a: f64, b: f64, c: f64) {
+        if a.is_nan() || b.is_nan() || c.is_nan() {
+            return;
+        }
+        let (a, b, c) = (
+            core::hint::black_box(a),
+            core::hint::black_box(b),
+            core::hint::black_box(c),
+        );
+        let got = software_fma(a, b, c);
+        let want = a.mul_add(b, c);
+        if got.to_bits() == want.to_bits() {
+            return;
+        }
+        // wasi-libc fma, like musl, returns +0 when a nonzero product
+        // underflows and the addend is zero. The multiply keeps the sign,
+        // and that sign is the IEEE-754 result.
+        let flushed =
+            a != 0.0 && b != 0.0 && c == 0.0 && (a * b).to_bits() & 0x7fff_ffff_ffff_ffff == 0;
+        if flushed {
+            let sign = (a.to_bits() ^ b.to_bits()) & 0x8000_0000_0000_0000;
+            assert_eq!(
+                got.to_bits(),
+                sign,
+                "fma({a:e}, {b:e}, {c:e}) software {:016x} ieee {:016x}",
+                got.to_bits(),
+                sign
+            );
+            assert!(
+                want.to_bits() == sign || want.to_bits() == 0,
+                "fma({a:e}, {b:e}, {c:e}) mul_add {:016x} is not a zero",
+                want.to_bits()
+            );
+            return;
+        }
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "fma({a:e}, {b:e}, {c:e}) software {:016x} mul_add {:016x}",
+            got.to_bits(),
+            want.to_bits()
+        );
+    }
+
+    #[test]
     fn exact_fma_ro_matches_ieee_fma_on_stress_values() {
         let cases = [
             (1.0 + 2.0_f64.powi(-27), 1.0 + 2.0_f64.powi(-27), -1.0),
@@ -2876,6 +3124,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lane_sum2_hex_for_the_webgpu_tree() {
+        let varied: Vec<f64> = (0..24).map(|i| (i as f64 + 1.0) * 0.1).collect();
+        let short: Vec<f64> = (0..9).map(|i| 1.0e16 + (i as f64)).collect();
+        assert_eq!(sum2(&varied).to_bits(), 0x403e_0000_0000_0001);
+        assert_eq!(sum2(&short).to_bits(), 0x4373_fbe8_5edc_9002);
     }
 
     #[test]

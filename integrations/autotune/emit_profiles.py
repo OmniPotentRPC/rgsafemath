@@ -84,6 +84,12 @@ def measured_cpu(simd: dict, ozaki: dict) -> dict:
 def combine(simd: dict, ozaki: dict, gpu_ozaki: dict | None, gpu_repro: dict | None) -> dict:
     if ozaki.get("backend") not in (None, "cpu"):
         raise SystemExit("ozaki JSON must be a --backend cpu sweep")
+    for label, sweep in (("simd", simd), ("ozaki", ozaki)):
+        target = str(sweep["hardware"].get("kernel_target", ""))
+        if target.startswith("wasm32"):
+            raise SystemExit(
+                f"{label} JSON is a {target} sweep; tuned_profiles.rs holds native tiles"
+            )
     flags = simd["hardware"]["isa_flags"]
     isa_path = ozaki.get("isa_path")
     if isa_path is None:

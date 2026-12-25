@@ -95,8 +95,8 @@ int main() {
 
 =rgsafemath_hardware_topology= fills =rgsafemath_hardware_topology_t=.
 =source= is 0 for the compile-time snapshot, 1 for sysfs, and 2 for hwloc.
-=simd_flags= bit0 is AVX-512F, bit1 AVX-512 VNNI, bit2 AVX2, bit3 FMA, and bit4
-NEON.
+=simd_flags= bit0 is AVX-512F, bit1 AVX-512 VNNI, bit2 AVX2, bit3 FMA, bit4
+NEON, and bit5 simd128.
 =rgsafemath_dispatcher_set_policy(policy, beta)= takes 0 (analytical), 1
 (Bayesian LCB; =beta= must be finite and nonnegative), or 2 (Thompson, seed
 =0x5A17C0DE=).
@@ -131,3 +131,50 @@ program demo
   print *, "sum2 =", sum2(xs), "sinpi(0.5) =", s(2)
 end program demo
 #+END_SRC
+
+* WebAssembly transports
+
+The in-process mailbox under =wasm/mpi= and =wasm/ucx= is not host OpenMPI and
+not host UCX.
+One rank and four ranks both run under Node.
+Four ranks need an Emscripten pthread build.
+The four contributions =1e16=, =1=, =-1e16=, and =5= reduce to 6.
+Highway's EMU128 target compiles with =em++= and runs the same kernels in that
+module.
+Headless Chrome on SwiftShader returns 8 from =sum2= of the length-24
+cancellation tile.
+LFortran 0.71.0 registers the wasm32 and wasm64 targets.
+=lfortran --target=wasm32-unknown-emscripten= compiles three sources.
+The interface is =fortran/src/rgsafemath_ffi.f90=.
+The module is =fortran/src/rgsafemath.f90=.
+The test is =fortran/test/test_rgsafemath.f90=.
+=emcc= links those objects with =lfortran_runtime_wasm_emcc.o= and the
+=wasm32-unknown-emscripten= =librgsafemath.a=.
+Node prints =Fortran rgsafemath tests PASSED=.
+The Pyodide CI job installs LFortran 0.71.0 from conda-forge.
+It then runs =scripts/check_wasm_abi.sh=.
+That script requires the same passing Node line.
+=--backend=wasm= compiles the interface and warns that =c_ptr= is unsupported.
+That backend rejects =rgsafemath.f90= because =c_size_t= is =integer(8)= where
+it expects =integer(4)=, so the test is the emscripten module.
+Distro LFortran 0.30.0 still registers only x86 and x86-64.
+Cap'n Proto 1.1.0 is built with em++ for wasm32-unknown-emscripten.
+Node runs the existing Cap'n Proto test against that library.
+The forward and reverse ReproAcc merges match the native bits.
+The JAX driver builds an XLA FFI call frame and calls each CPU handler.
+That run is the handler ABI, not a JAX runtime.
+The handler results match native rgsafemath.
+The CUDA FFI sources stay refused.
+The Torch CPU kernels run through a shim of the PyTorch 2.16 stable ABI.
+The shim prints =note stable ABI shim; libtorch did not run=.
+The CUDA registrations are not compiled.
+Each CPU kernel matches native rgsafemath.
+The gpridge benchmark runs on the WebAssembly CPU.
+=scripts/bench_gpridge_wasm.sh= compiles the blocked Cholesky with a CPU
+implementation of the =cudaMalloc=, =cudaMemcpy2D=, =cublasDgemm_v2=, and
+=cublasGemmStridedBatchedEx= calls that source makes, and it links the training
+product statically.
+The host binary is that same CPU source.
+For =M=16= (=N=400=) the factor and the weights match.
+The JSON backend is =webassembly-cpu=.
+The benchmark launches the CPU source only.

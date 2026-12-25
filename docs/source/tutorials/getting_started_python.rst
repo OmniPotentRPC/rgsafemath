@@ -312,16 +312,70 @@ An abi3 wheel would not load on any other Pyodide.
 Micropip installs the wheel in the browser or in Node.
 The build uses Rust 1.93 or newer and the Pyodide cross environment.
 The driver is CPython 3.14 already present in the environment.
-``bash scripts/check_pyodide.sh`` loads that wheel in Pyodide 314 and compares the
+``bash scripts/fresh_wasm.sh`` loads that wheel in Pyodide 314 and compares the
 kernels with a native build.
 
-The ``par`` feature is refused on the whole wasm family.
-``wasm32-unknown-unknown`` cannot spawn a thread.
+The Pyodide wheel is built without ``par``.
 Pyodide will not load a pthread side module.
-The sequential kernels run on both.
+``scripts/build_browser_threads.sh`` links a separate main module with pthreads.
+The Pyodide wheel stays single-threaded.
+``par`` itself builds for both wasm targets.
+Rayon stays on native hosts.
+An Emscripten build with atomics runs those loops on ``std::thread`` when a second
+thread starts.
+Every other wasm build runs the same loops in order.
+``wasm32-unknown-unknown`` cannot spawn a thread.
 ``Instant::now`` is not called on ``wasm32-unknown-unknown``.
 The product bits do not depend on that clock.
-The kernels match the native build on the agreement set.
+simd128 is enabled for the wheel.
+The explicit simd128 bodies that beat the scalar wasm loops are ``sum2``, ``dot2``,
+``blue_norm2``, the elementary slices, and ``gemv_dot2``.
+Each lane's product error is the correctly rounded software FMA.
+Relaxed madd is not used.
+The kernels match the native build on the public numeric entries.
+Ozaki-II stays the scalar certified approximation.
+It is not ``exact_gemm``.
+A cancellation product whose exact entry is 8 can come back as 0.
+
+``torch_ops``, ``torch_autograd``, and ``jax_ops`` import on Pyodide.
+Pyodide 314 has no Torch wheel and no JAX wheel.
+Those operators evaluate the rgsafemath kernels on the arrays already in the
+page.
+On emscripten, ``webgpu.repro_sum``, ``webgpu.sum2``, and ``webgpu.repro_dot`` submit
+the shader through navigator.gpu.
+The host path runs the Dawn WGSL module when a Vulkan adapter exists.
+``webgpu.repro_dot`` is the in-range product on that same device.
+``scripts/webgpu_chrome.mjs`` runs the same shaders in headless Chrome.
+On SwiftShader, ``repro_sum`` and ``sum2`` of the length-24 cancellation tile both
+return 8.
+``repro_sum`` of the length-4000 tile returns 1500.
+``repro_dot`` of [1e16, 1, -1e16] with [1, 1, 1] returns 1.
+A product that needs the wide accumulator returns flags, not a host number.
+``sum2`` of fewer than eight values is one sequential chain.
+Eight or more values use four workgroups of four native lanes.
+Fill, merge, and the scalar tail are separate entry points, so each soft-float
+operation stays one call site.
+The host dispatches four workgroups for the fill, one for the merge, and one for
+the tail.
+The bits match the native lane sum.
+WGSL has no ``f64``.
+The shaders emulate the reduction with integer limbs.
+``webgpu.erfcx`` and ``webgpu.erfcx_deriv`` run ``webgpu_f64.wgsl`` in one workgroup.
+``webgpu.dot2`` runs those integer add, multiply, divide, and fused multiply-add
+operations as sixteen workgroups.
+Each workgroup is one lane, and a second dispatch merges those lanes.
+The lane kernel calls each operation from one site.
+The interpreter for ``erfcx`` stays a sequential loop with one site per operation.
+The lane counts match the native product.
+One lane is used below 8, and eight lanes from 8 to 15.
+Sixteen lanes run from 16 up.
+One 8-lane residual follows when at least eight elements remain.
+The scalar tail is last.
+``erfcx`` and ``erfcx_deriv`` follow the certified scalar steps.
+Headless Chrome on SwiftShader returns the native bits, including ``dot2`` of
+[1e16, 1, -1e16] with [1, 1, 1], which is 1, and ``erfcx(1)``.
+An empty ``dot2`` is +0 and is not dispatched.
+A missing adapter raises ``RuntimeError`` and does not substitute a host result.
 
 CUDA and HIP are not in the WebAssembly build.
 ``register_cuda_ops`` and a CUDA ``register_xla_ffi`` raise ``RuntimeError`` before

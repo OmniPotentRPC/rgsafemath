@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, develop]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -179,11 +180,19 @@ jobs:
           meson test -C build-meson-target --print-errorlogs
 
   python:
-    runs-on: ubuntu-latest
+    name: python (${{ matrix.python-version }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.12", "3.14"]
+        include:
+          - os: windows-2022
+            python-version: "3.12"
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
@@ -196,11 +205,13 @@ jobs:
         run: |
           uv venv --python ${{ matrix.python-version }}
           uv pip install maturin numpy pytest mypy
-          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
-          .venv/bin/pytest -v tests/python/
-          .venv/bin/python -c 'import importlib.metadata, rgsafemath; assert rgsafemath.__version__ == importlib.metadata.version("rgsafemath")'
-          .venv/bin/mypy --strict python/rgsafemath/__init__.pyi
+          source .venv/bin/activate 2>/dev/null || source .venv/Scripts/activate
+          maturin develop --release
+          pytest -v tests/python/
+          python -c 'import importlib.metadata, rgsafemath; assert rgsafemath.__version__ == importlib.metadata.version("rgsafemath")'
+          mypy --strict python/rgsafemath/__init__.pyi
       - name: Ordered wire C and Python bridge
+        if: runner.os == 'Linux'
         run: |
           cargo build --release -p rgsafemath-capi
           cc -std=c11 -Wall -Wextra -Werror -Iinclude \

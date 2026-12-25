@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use rgsafemath_core::binary128::{Acc, Binary128, Binary128Opts, add_slice, dot, gemm};
+use rgsafemath_core::binary128::{Acc, Binary128, Binary128Opts, add_slice, dot, gemm, sqrt_slice};
 
 fn main() {
     let tenth = Binary128::parse("0.1").expect("0.1");
@@ -57,7 +57,29 @@ fn bench() {
             mixed_r / n as f64 * 1e9
         );
     }
-    for n in [64usize, 128] {
+    for n in [512usize, 16384] {
+        let normals = unit_vec(n, 4);
+        let subs = subnormal_vec(n, 9);
+        let sqrt_n = median_sqrt(&normals, plain_opts(count));
+        let sqrt_s = median_sqrt(&subs, plain_opts(count));
+        println!(
+            "sqrt-normal threads {count} n {n} median {sqrt_n:.9} s  {:.2} ns/elem",
+            sqrt_n / n as f64 * 1e9
+        );
+        println!(
+            "sqrt-subnormal threads {count} n {n} median {sqrt_s:.9} s  {:.2} ns/elem",
+            sqrt_s / n as f64 * 1e9
+        );
+        let (fx, fy) = full_pair(n, 21);
+        let full_r = median_dot(&fx, &fy, repro_opts(count));
+        println!(
+            "repro-full threads {count} n {n} median {full_r:.9} s  {:.2} ns/elem  bits {:016x}:{:016x}",
+            full_r / n as f64 * 1e9,
+            dot(&fx, &fy, repro_opts(count)).hi,
+            dot(&fx, &fy, repro_opts(count)).lo
+        );
+    }
+    for n in [32usize, 64, 128] {
         let (a, b) = unit_pair(n * n, 31);
         let mut c = vec![Binary128::ZERO; n * n];
         let flops = (n * n * n) as f64;
@@ -81,7 +103,80 @@ fn bench() {
             "gemm-repro threads {count} n {n} median {repro_s:.9} s  {:.2} ns/fma",
             repro_s / flops * 1e9
         );
+        let repro_m = median_gemm(&ma, &mb, &mut c, n, repro);
+        println!(
+            "gemm-repro-mixed threads {count} n {n} median {repro_m:.9} s  {:.2} ns/fma  bits {:016x}:{:016x}",
+            repro_m / flops * 1e9,
+            c[0].hi,
+            c[0].lo
+        );
+        let (fa, fb) = full_pair(n * n, 31);
+        let repro_f = median_gemm(&fa, &fb, &mut c, n, repro);
+        println!(
+            "gemm-repro-full threads {count} n {n} median {repro_f:.9} s  {:.2} ns/fma  bits {:016x}:{:016x}",
+            repro_f / flops * 1e9,
+            c[0].hi,
+            c[0].lo
+        );
     }
+}
+
+fn plain_opts(threads: u32) -> Binary128Opts {
+    let mut opts = Binary128Opts::correct();
+    opts.threads = threads;
+    opts
+}
+
+fn repro_opts(threads: u32) -> Binary128Opts {
+    let mut opts = plain_opts(threads);
+    opts.accumulate = Acc::Reproducible as u32;
+    opts
+}
+
+fn median_sqrt(x: &[Binary128], opts: Binary128Opts) -> f64 {
+    let mut out = vec![Binary128::ZERO; x.len()];
+    for _ in 0..2 {
+        sqrt_slice(x, &mut out, opts).unwrap();
+        std::hint::black_box(&out[0]);
+    }
+    let mut samples = Vec::with_capacity(31);
+    for _ in 0..31 {
+        let start = Instant::now();
+        sqrt_slice(x, &mut out, opts).unwrap();
+        std::hint::black_box(&out[0]);
+        samples.push(start.elapsed().as_secs_f64());
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    samples[15]
+}
+
+fn unit_vec(n: usize, seed: u64) -> Vec<Binary128> {
+    unit_pair(n, seed).0
+}
+
+fn subnormal_vec(n: usize, seed: u64) -> Vec<Binary128> {
+    let mut state = seed;
+    (0..n)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            Binary128::from_bits(state | 1, 0)
+        })
+        .collect()
+}
+
+fn full_pair(n: usize, seed: u64) -> (Vec<Binary128>, Vec<Binary128>) {
+    let mut x = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let field = 1 + ((i as u64).wrapping_mul(17).wrapping_add(seed) % 0x7ffd);
+        let hi = (field << 48) | (seed.wrapping_add(i as u64) & 0x0000_ffff_ffff_ffff);
+        x.push(Binary128::from_bits(seed.wrapping_add(i as u64), hi));
+        let field = 1 + ((i as u64).wrapping_mul(29).wrapping_add(seed) % 0x7ffd);
+        let hi =
+            (field << 48) | (seed.wrapping_mul(3).wrapping_add(i as u64) & 0x0000_ffff_ffff_fffe);
+        y.push(Binary128::from_bits(i as u64, hi));
+    }
+    (x, y)
 }
 
 fn median_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> f64 {

@@ -6,8 +6,8 @@
  *
  * Every argument is drawn uniformly from the bit patterns of its interval, so each binade
  * in it gets the same number of points. A __float128 reference measures each sample. It is
- * good for parameters up to about 1e9 of the incomplete beta function and the Student t
- * distribution. statistics_oracles.py covers the others with 256-bit mpmath.
+ * good for parameters up to about 1e9 of the incomplete beta and gamma functions and the
+ * Student t distribution. statistics_oracles.py covers the others with 256-bit mpmath.
  *
  * Build, from the repository root after cargo build --release:
  *   gcc -O2 -ffp-contract=off -Iinclude scripts/certify/sweep_statistics.c \
@@ -90,19 +90,20 @@ static __float128 beta_fraction(__float128 a, __float128 b, __float128 x) {
 }
 
 typedef struct {
-  __float128 lower;   /* I_x(a, b) */
-  __float128 upper;   /* I_y(b, a) */
-  __float128 density; /* x^a y^b / B(a, b) */
-} beta_tails;
+  __float128 lower;
+  __float128 upper;
+  __float128 density;
+} tails;
 
-static beta_tails ref_beta_tails(double a, double b, __float128 x, __float128 y) {
+/* I_x(a, b), I_y(b, a), and x^a y^b / B(a, b) */
+static tails ref_beta_tails(double a, double b, __float128 x, __float128 y) {
   const __float128 density = expq(a * logq(x) + b * logq(y) - ref_ln_beta(a, b));
   if (x * ((__float128)a + b + 2) < (__float128)a + 1) {
     const __float128 lower = density * beta_fraction(a, b, x);
-    return (beta_tails){lower, 1 - lower, density};
+    return (tails){lower, 1 - lower, density};
   }
   const __float128 upper = density * beta_fraction(b, a, y);
-  return (beta_tails){1 - upper, upper, density};
+  return (tails){1 - upper, upper, density};
 }
 
 /* The larger error of the two tails. The third argument comes in as a distance from the mean
@@ -119,13 +120,88 @@ static double beta_inc_error(double *x) {
     x[1] = a;
     x[2] = 1.0 - x[2];
   }
-  const beta_tails exact = ref_beta_tails(x[0], x[1], x[2], 1 - (__float128)x[2]);
+  const tails exact = ref_beta_tails(x[0], x[1], x[2], 1 - (__float128)x[2]);
   rgsafemath_beta_inc_certified(x[0], x[1], x[2], 1.0 - x[2], &lower, &upper);
   return fmax(ulp_error_q(lower, exact.lower, 0.0), ulp_error_q(upper, exact.upper, 0.0));
 }
 
+/* The larger error of x and 1 - x. The reference is a Newton step from the result for the
+ * logarithm of the odds x / (1 - x), which squares the relative error. A result of 0 needs a root
+ * below half of the smallest number. */
+static double beta_quantile_error(double *x) {
+  double part;
+  double rest;
+  rgsafemath_beta_quantile_certified(x[0], x[1], x[2], 1.0 - x[2], &part, &rest);
+  const __float128 small = fmaxq(fmin(part, rest), DBL_TRUE_MIN / 2.0Q);
+  const __float128 u = part <= rest ? small : 1 - small;
+  const __float128 v = part <= rest ? 1 - small : small;
+  const tails exact = ref_beta_tails(x[0], x[1], u, v);
+  const __float128 step = logq(x[2] / exact.lower) * exact.lower / exact.density;
+  if (part == 0.0 || rest == 0.0) {
+    return part == 0.0 && rest == 1.0 && step <= 0 || rest == 0.0 && part == 1.0 && step >= 0
+               ? 0.0
+               : HUGE_VAL;
+  }
+  const __float128 odds = u / v * expq(step);
+  return fmax(ulp_error_q(part, odds / (1 + odds), 0.0), ulp_error_q(rest, 1 / (1 + odds), 0.0));
+}
+
+/* P(a, x) Gamma(a) / (x^a exp(-x)) as the series https://dlmf.nist.gov/8.7.E1 */
+static __float128 gamma_series(__float128 a, __float128 x) {
+  __float128 term = 1 / a;
+  __float128 sum = term;
+  for (int n = 1; term > 0x1p-110 * sum; ++n) {
+    term *= x / (a + n);
+    sum += term;
+  }
+  return sum;
+}
+
+/* Q(a, x) Gamma(a) / (x^a exp(-x)) for x > a + 1, as the even part of the continued fraction
+ * https://dlmf.nist.gov/8.9.E2 */
+static __float128 gamma_fraction(__float128 a, __float128 x) {
+  __float128 b = x + 1 - a;
+  __float128 d = 1 / b;
+  __float128 value = d;
+  __float128 c = HUGE_VAL;
+  for (int n = 1;; ++n) {
+    const __float128 term = n * (a - n);
+    b += 2;
+    d = 1 / (b + term * d);
+    c = b + term / c;
+    value *= c * d;
+    if (fabsq(c * d - 1) < 0x1p-104) {
+      return value;
+    }
+  }
+}
+
+/* P(a, x), Q(a, x), and x^a exp(-x) / Gamma(a) */
+static tails ref_gamma_tails(double a, __float128 x) {
+  const __float128 density = expq(a * logq(x) - x - lgammaq(a));
+  if (x < (__float128)a + 1) {
+    const __float128 lower = density * gamma_series(a, x);
+    return (tails){lower, 1 - lower, density};
+  }
+  const __float128 upper = density * gamma_fraction(a, x);
+  return (tails){1 - upper, upper, density};
+}
+
+/* The larger error of the two tails. From a = 8 on, the second argument comes in as a
+ * distance from the mean in standard deviations. */
+static double gamma_inc_error(double *x) {
+  double lower;
+  double upper;
+  if (x[0] >= 8.0) {
+    x[1] = x[0] * exp(x[1] / sqrt(x[0]));
+  }
+  const tails exact = ref_gamma_tails(x[0], x[1]);
+  rgsafemath_gamma_inc_certified(x[0], x[1], &lower, &upper);
+  return fmax(ulp_error_q(lower, exact.lower, 0.0), ulp_error_q(upper, exact.upper, 0.0));
+}
+
 /* P(|T| > t) as the lower tail for the arguments (nu / 2, 1/2) */
-static beta_tails ref_student_t(double t, double nu) {
+static tails ref_student_t(double t, double nu) {
   const __float128 t2 = (__float128)t * t;
   return ref_beta_tails(0.5 * nu, 0.5, nu / (nu + t2), t2 / (nu + t2));
 }
@@ -141,7 +217,7 @@ static double student_t_sf_error(double *x) {
  * the relative error. An infinite result needs P(T > DBL_MAX) >= p. */
 static double student_t_quantile_error(double *x) {
   const double t = -rgsafemath_student_t_quantile_certified(x[0], x[1]);
-  const beta_tails exact = ref_student_t(isfinite(t) ? t : DBL_MAX, x[1]);
+  const tails exact = ref_student_t(isfinite(t) ? t : DBL_MAX, x[1]);
   const __float128 excess =
       x[0] < 0.25 ? exact.lower / 2 - x[0] : (0.5 - (__float128)x[0]) - exact.upper / 2;
   if (!isfinite(t)) {
@@ -180,6 +256,38 @@ static const statistics_function FUNCTIONS[] = {
       {{0x1p-20, 16.0}, {1024.0, 0x1p27}, {-40.0, -0x1p-6}},
       {{16.0, 0x1p20}, {1024.0, 0x1p27}, {0x1p-6, 40.0}},
       {{16.0, 0x1p20}, {1024.0, 0x1p27}, {-40.0, -0x1p-6}}}},
+    {"beta_quantile",
+     3,
+     beta_quantile_error,
+     {{{0x1p-10, 1.0}, {0x1p-10, 1.0}, {0x1p-10, 0.5}},
+      {{0x1p-10, 1.0}, {1.0, 8.0}, {0x1p-10, 0.5}},
+      {{0x1p-10, 1.0}, {8.0, 0x1p27}, {0x1p-10, 0.5}},
+      {{1.0, 8.0}, {0x1p-10, 1.0}, {0x1p-10, 0.5}},
+      {{1.0, 8.0}, {0x1p-10, 1.0}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{1.0, 8.0}, {1.0, 8.0}, {0x1p-10, 0.5}},
+      {{1.0, 8.0}, {1.0, 8.0}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{1.0, 8.0}, {8.0, 0x1p27}, {0x1p-10, 0.5}},
+      {{1.0, 8.0}, {8.0, 0x1p27}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{8.0, 1024.0}, {0x1p-10, 8.0}, {0x1p-10, 0.5}},
+      {{8.0, 1024.0}, {0x1p-10, 8.0}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{8.0, 1024.0}, {8.0, 1024.0}, {0x1p-10, 0.5}},
+      {{8.0, 1024.0}, {8.0, 1024.0}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{8.0, 0x1p20}, {1024.0, 0x1p27}, {0x1p-10, 0.5}},
+      {{8.0, 0x1p20}, {1024.0, 0x1p27}, {DBL_TRUE_MIN, 0x1p-10}},
+      {{1024.0, 0x1p27}, {0x1p-10, 0x1p20}, {DBL_TRUE_MIN, 0.5}}}},
+    {"gamma_inc",
+     2,
+     gamma_inc_error,
+     {{{0x1p-20, 8.0}, {0x1p-60, 3.0}},
+      {{0x1p-3, 8.0}, {0x1p-3, 3.0}},
+      {{0x1p-20, 8.0}, {3.0, 745.0}},
+      {{0.5, 8.0}, {3.0, 32.0}},
+      {{8.0, 12.0}, {0x1p-6, 40.0}},
+      {{8.0, 12.0}, {-40.0, -0x1p-6}},
+      {{12.0, 1024.0}, {0x1p-6, 40.0}},
+      {{12.0, 1024.0}, {-40.0, -0x1p-6}},
+      {{1024.0, 0x1p27}, {0x1p-6, 40.0}},
+      {{1024.0, 0x1p27}, {-40.0, -0x1p-6}}}},
     {"student_t_sf",
      2,
      student_t_sf_error,

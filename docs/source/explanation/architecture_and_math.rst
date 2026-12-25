@@ -58,6 +58,9 @@ A short series of it is added to the logarithm of the table entry.
 ``ln1p_certified`` holds :math:`1 + t` as an exact sum, so nothing cancels near 0.
 ``log1mexp``, ``log_sinh_positive``, ``log_add_exp`` and Lambert W use the same core.
 The domain is every positive binary64 number, subnormal ones included.
+``log2_certified`` and ``log10_certified`` read the same table.
+They multiply the logarithm of the significand by a constant in double-double.
+The exponent is added last, so a power of the base has its exact logarithm.
 
 The special-function module is ``rgsafemath_core::special``.
 ``erfcx_certified`` uses a single-branch pole-free Mobius (11,11) form.
@@ -96,6 +99,20 @@ integrand is analytic :cite:`trefethenGaussQuadratureBetter2008`.
 The Student t distribution runs the same code.
 Its quantile starts from Algorithm 396 :cite:`hillAlgorithm396Students1970`.
 Newton steps for the logarithm of t follow.
+
+``beta_quantile_certified`` inverts ``beta_inc_certified`` and returns x and 1 - x.
+It is Newton's method for the logarithm of the odds.
+The density gives two more terms of each step.
+The logarithm of either tail is a concave function of the logarithm of the odds,
+so the iteration converges from every start value.
+The first value is the expansion of Carter :cite:`carterApproximationPercentagePoints1947`.
+The algorithm AS 109 starts from it too :cite:`cranRemarkAlgorithms1977`.
+For small parameters and far tails the power series gives the first value.
+
+``gamma_inc_certified`` returns both tails of the incomplete gamma function.
+This function is the limit of ``beta_inc`` for a growing second parameter.
+The same series serve it, and the same quadrature over the logarithm of x.
+The gamma, chi-squared and Poisson distributions take their tails from it.
 
 Layer 4: Exact dyadic-rational oracle and interval enclosures
 -------------------------------------------------------------

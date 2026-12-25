@@ -189,6 +189,18 @@ const SCALAR_KERNELS: &[Row] = &[
         &[(-0.999_999, -1e-20), (1e-300, f64::MAX), (-0.5, 1.0)],
     ),
     (
+        "log2_certified",
+        rg::log2_certified,
+        None,
+        &[(5e-324, 1.0), (1.0, f64::MAX), (0.5, 2.0)],
+    ),
+    (
+        "log10_certified",
+        rg::log10_certified,
+        None,
+        &[(5e-324, 1.0), (1.0, f64::MAX), (0.5, 2.0)],
+    ),
+    (
         "log1mexp",
         rg::log1mexp,
         None,
@@ -387,6 +399,8 @@ const SCALAR_BITS: &[(&str, u64)] = &[
     ("ln_fast", 0xc535_c00b_ee05_3bc6),
     ("ln_reduced", 0x04cf_015b_be2f_f17d),
     ("ln1p_certified", 0xbd32_cb65_9d1a_902b),
+    ("log2_certified", 0xcc04_20fb_25db_ac57),
+    ("log10_certified", 0x1c73_c9dd_a8d7_2fb3),
     ("log1mexp", 0xece2_e275_8670_061a),
     ("log_sinh_positive", 0xcb1b_ebeb_52e1_1820),
     ("atan_certified", 0xcf8b_792b_c317_c91e),
@@ -830,6 +844,26 @@ fn functions_of_several_arguments_return_the_recorded_bits() {
     rows.push(("beta_inc_certified", digest));
 
     let boxes = [
+        [(1e-3, 8.0), (1e-3, 8.0), (1e-3, 0.5)],
+        [(0.5, 1e3), (0.5, 1e3), (1e-300, 0.5)],
+        [(1e3, 1e9), (1e3, 1e9), (1e-3, 0.5)],
+        [(1e-300, 1e-3), (1e-300, 1.0), (1e-300, 0.5)],
+    ];
+    let digest = box_digest(&boxes, |[a, b, p]| {
+        rg::beta_quantile_certified(a, b, p, 1.0 - p).into()
+    });
+    rows.push(("beta_quantile_certified", digest));
+
+    let boxes = [[(1e-3, 8.0), (1e-3, 3.0)], [(1e-3, 12.0), (3.0, 40.0)]];
+    let digest = box_digest(&boxes, |[a, x]| rg::gamma_inc_certified(a, x).into());
+    rows.push(("gamma_inc_certified(a, x)", digest));
+    let boxes = [[(8.0, 1e3), (0.5, 1.5)], [(1e3, 1e9), (0.999, 1.001)]];
+    let digest = box_digest(&boxes, |[a, ratio]| {
+        rg::gamma_inc_certified(a, a * ratio).into()
+    });
+    rows.push(("gamma_inc_certified(a, a r)", digest));
+
+    let boxes = [
         [(-6.0, 6.0), (0.05, 30.0)],
         [(1.0, 1e5), (0.01, 10.0)],
         [(-40.0, 40.0), (30.0, 1e12)],
@@ -858,6 +892,9 @@ fn functions_of_several_arguments_return_the_recorded_bits() {
     const BITS: &[(&str, u64)] = &[
         ("ln_beta_certified", 0xa37c_084f_7f32_7c6a),
         ("beta_inc_certified", 0x5669_1234_5f2c_826d),
+        ("beta_quantile_certified", 0x2dbc_60dc_6869_c93e),
+        ("gamma_inc_certified(a, x)", 0x5161_31c5_0987_0b04),
+        ("gamma_inc_certified(a, a r)", 0x33bc_a4c3_c3ab_6910),
         ("student_t_sf_certified", 0xd7e1_8e0d_268e_fc7a),
         ("student_t_cdf_certified", 0xa532_69f6_ca96_272f),
         ("student_t_quantile_certified", 0xc3fd_b420_ba9a_32f9),

@@ -51,6 +51,48 @@
       "0x3f7ab7a74d23e6e4"
     ]
   },
+  "log2_certified": {
+    "max_ulp": 0.501,
+    "inputs": [
+      "0x38eafc2e47cfbebc",
+      "0x1ce6a098c16e0363",
+      "0x3f72c67dbc02fa0d",
+      "0x3f70d94a38054739",
+      "0x3fe080997f7ab71f",
+      "0x3fe1903ab6a85b6f",
+      "0x3fefcb8a25077651",
+      "0x3fefc2fdd6093d31",
+      "0x3ff01b6a742ac4cd",
+      "0x3ff01c8aaf2d6e53",
+      "0x3ff8422224181775",
+      "0x3ffce64c59566eb6",
+      "0x40111bd2c8a07b49",
+      "0x4011ca0963dac915",
+      "0x4e9707c678ab5174",
+      "0x5f3df2ecd3b9ac81"
+    ]
+  },
+  "log10_certified": {
+    "max_ulp": 0.501,
+    "inputs": [
+      "0x3858a162e6b27b20",
+      "0x1b06614758efa8af",
+      "0x3fbdfec7d5523d40",
+      "0x3f620dd3bb83abc0",
+      "0x3fe4863b96d3e9f6",
+      "0x3fe49960a89b5935",
+      "0x3fefc257e283df9d",
+      "0x3fefc32311cb6185",
+      "0x3ff01f48da418c2a",
+      "0x3ff01fc276cc2828",
+      "0x3ffbc4e84a37ade1",
+      "0x3ff74a2ec362ef61",
+      "0x4044f2da5ca91f9f",
+      "0x401c0b506dd6ce36",
+      "0x5f4f8c35d447fdcb",
+      "0x41da3827a59da17f"
+    ]
+  },
   "log1mexp": {
     "max_ulp": 0.502,
     "inputs": [

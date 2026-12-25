@@ -100,7 +100,9 @@ from ._rgsafemath import (
     py_ln_certified_slice,
     py_ln_fast,
     py_ln_fast_slice,
+    py_log10_certified,
     py_log1mexp,
+    py_log2_certified,
     py_log_add_exp_certified,
     py_log_sinh_positive,
     py_log_sum_exp_certified,
@@ -422,6 +424,14 @@ def ln_fast_slice(xs: ArrayLike) -> NDArray[np.float64]:
 
 def ln1p_certified(t: float) -> float:
     return py_ln1p_certified(float(t))
+
+
+def log2_certified(x: float) -> float:
+    return py_log2_certified(float(x))
+
+
+def log10_certified(x: float) -> float:
+    return py_log10_certified(float(x))
 
 
 def exp_certified(x: float) -> float:
@@ -1100,7 +1110,9 @@ __all__ = [
     "ln_certified_slice",
     "ln_fast",
     "ln_fast_slice",
+    "log10_certified",
     "log1mexp",
+    "log2_certified",
     "log_add_exp_certified",
     "log_sinh_positive",
     "log_sum_exp_certified",

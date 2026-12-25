@@ -118,6 +118,8 @@ int main(void) {
         }
     }
     CHECK(fabs(rgsafemath_ln1p_certified(1e-12) - 1e-12) < 1e-23);
+    CHECK(rgsafemath_log2_certified(0x1p-1074) == -1074.0);
+    CHECK(rgsafemath_log10_certified(1e22) == 22.0);
     CHECK(fabs(rgsafemath_exp_certified(1.0) - exp(1.0)) < 1e-15);
     CHECK(fabs(rgsafemath_expm1_certified(1e-12) - 1e-12) < 1e-23);
     CHECK(fabs(rgsafemath_atan_certified(1.0) - atan(1.0)) < 1e-15);
@@ -270,6 +272,33 @@ int main(void) {
         rgsafemath_beta_inc_certified(1.0, 1.0, 0.3, 0.7, &lower, &lower);
         CHECK(lower == 1.0);
         rgsafemath_beta_inc_certified(1.0, 1.0, -0.1, 1.1, &lower, &upper);
+        CHECK(isnan(lower) && isnan(upper));
+    }
+    {
+        double x = 0.0, y = 0.0;
+        rgsafemath_beta_quantile_certified(2.0, 1.0, 0.0625, 0.9375, &x, &y);
+        CHECK(x == 0.25 && y == 0.75);
+        y = 0.0;
+        rgsafemath_beta_quantile_certified(1.0, 2.0, 1.0, 0x1p-80, NULL, &y);
+        CHECK(y == 0x1p-40);
+        x = 2.0;
+        rgsafemath_beta_quantile_certified(2.0, 1.0, 0.0625, 0.9375, &x, &x);
+        CHECK(x == 2.0);
+        rgsafemath_beta_quantile_certified(0.0, 1.0, 0.5, 0.5, &x, &y);
+        CHECK(isnan(x) && isnan(y));
+    }
+    {
+        double lower = 0.0, upper = 0.0;
+        rgsafemath_gamma_inc_certified(1.0, 2.0, &lower, &upper);
+        CHECK(lower == -rgsafemath_expm1_certified(-2.0));
+        CHECK(upper == rgsafemath_exp_certified(-2.0));
+        upper = 0.0;
+        rgsafemath_gamma_inc_certified(1.0, 2.0, NULL, &upper);
+        CHECK(upper == rgsafemath_exp_certified(-2.0));
+        lower = 1.0;
+        rgsafemath_gamma_inc_certified(1.0, 2.0, &lower, &lower);
+        CHECK(lower == 1.0);
+        rgsafemath_gamma_inc_certified(1.0, -0.5, &lower, &upper);
         CHECK(isnan(lower) && isnan(upper));
     }
     CHECK(rgsafemath_student_t_sf_certified(0.0, 3.5) == 0.5);

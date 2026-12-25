@@ -72,6 +72,8 @@ module rgsafemath_ffi
   public :: rgsafemath_ln_certified
   public :: rgsafemath_ln_fast
   public :: rgsafemath_ln1p_certified
+  public :: rgsafemath_log2_certified
+  public :: rgsafemath_log10_certified
   public :: rgsafemath_exp_certified
   public :: rgsafemath_expm1_certified
   public :: rgsafemath_atan_certified
@@ -286,6 +288,18 @@ module rgsafemath_ffi
     function rgsafemath_ln1p_certified(t) bind(C, name="rgsafemath_ln1p_certified") result(r)
       import :: c_double
       real(c_double), value :: t
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_log2_certified(x) bind(C, name="rgsafemath_log2_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_log10_certified(x) bind(C, name="rgsafemath_log10_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
       real(c_double) :: r
     end function
 

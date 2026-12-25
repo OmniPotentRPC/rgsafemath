@@ -208,28 +208,18 @@ fn alone<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
     work()
 }
 
-/// What a function returns for a null pointer and for a misaligned one.
-#[derive(Clone, Copy)]
-struct Refusal {
-    null: u64,
-    misaligned: u64,
-}
-
-const STATUS: Refusal = Refusal {
-    null: RGSAFEMATH_ERR_INVALID_ARG as u64,
-    misaligned: RGSAFEMATH_ERR_INVALID_ARG as u64,
-};
-const NOTHING: Refusal = Refusal {
-    null: 0,
-    misaligned: 0,
-};
+/// What a function with a status returns for a buffer that it cannot use.
+const STATUS: u64 = RGSAFEMATH_ERR_INVALID_ARG as u64;
+/// The same for a function that returns nothing or an integer.
+const NOTHING: u64 = 0;
 
 /// Checks a function and gives what it returns for good buffers.
-fn check_any(name: &'static str, refusal: Refusal, buffers: &[Buffer], call: Call) -> u64 {
+fn check_any(name: &'static str, refused: u64, buffers: &[Buffer], call: Call) -> u64 {
     alone(name, || {
         let good = run(buffers, Side::End, call, |_| {});
         assert_eq!(run(buffers, Side::Start, call, |_| {}), good, "{name}");
-        let before: Vec<Vec<u8>> = buffers.iter().map(|b| b.contents.clone()).collect();
+        let before = buffers.iter().map(|b| b.contents.clone()).collect();
+        let refusal: Outcome = (refused, before);
         for (i, buffer) in buffers.iter().enumerate() {
             if buffer.contents.is_empty() {
                 continue;
@@ -238,17 +228,15 @@ fn check_any(name: &'static str, refusal: Refusal, buffers: &[Buffer], call: Cal
             if buffer.optional {
                 assert_eq!(null.0, good.0, "{name}: no buffer {i}");
             } else {
-                let refused = (refusal.null, before.clone());
-                assert_eq!(null, refused, "{name}: buffer {i} is null");
+                assert_eq!(null, refusal, "{name}: buffer {i} is null");
             }
             if buffer.align > 1 {
                 let odd = run(buffers, Side::End, call, |p| p[i] = p[i].wrapping_add(1));
-                let refused = (refusal.misaligned, before.clone());
-                assert_eq!(odd, refused, "{name}: buffer {i} is misaligned");
+                assert_eq!(odd, refusal, "{name}: buffer {i} is misaligned");
             }
             for k in 0..buffers.len() {
                 if k != i && buffer.access != Access::Read {
-                    check_overlap(name, refusal, buffers, call, [i, k]);
+                    check_overlap(name, refused, buffers, call, [i, k]);
                 }
             }
         }
@@ -257,7 +245,7 @@ fn check_any(name: &'static str, refusal: Refusal, buffers: &[Buffer], call: Cal
 }
 
 /// Calls the function with output `i` over the start, and over the end of buffer `k`.
-fn check_overlap(name: &str, refusal: Refusal, buffers: &[Buffer], call: Call, [i, k]: [usize; 2]) {
+fn check_overlap(name: &str, refused: u64, buffers: &[Buffer], call: Call, [i, k]: [usize; 2]) {
     let (out, other) = (&buffers[i], &buffers[k]);
     let shared = out.align.max(other.align);
     if out.contents.len() < shared || other.contents.len() < shared {
@@ -279,7 +267,7 @@ fn check_overlap(name: &str, refusal: Refusal, buffers: &[Buffer], call: Call, [
         let place = format!("{name}: buffer {i} lies over buffer {k} from byte {offset}");
         let over = region.contents();
         let allowed = out.over_inputs && other.access == Access::Read;
-        if reply == refusal.null && over == both && !allowed {
+        if reply == refused && over == both && !allowed {
             for (after, buffer) in after.iter().zip(buffers) {
                 assert_eq!(after, &buffer.contents, "{place}");
             }
@@ -310,19 +298,9 @@ fn check_void(name: &'static str, buffers: &[Buffer], call: impl Fn(&[*mut u8]))
     });
 }
 
-/// Checks a function that returns a number: `null` for a null pointer, and NaN for a misaligned
-/// one.
-fn check_value(
-    name: &'static str,
-    null: f64,
-    buffers: &[Buffer],
-    call: impl Fn(&[*mut u8]) -> f64,
-) {
-    let refusal = Refusal {
-        null: null.to_bits(),
-        misaligned: f64::NAN.to_bits(),
-    };
-    check_any(name, refusal, buffers, &|p| call(p).to_bits());
+/// Checks a function that returns a number, which is NaN for a buffer that it cannot use.
+fn check_value(name: &'static str, buffers: &[Buffer], call: impl Fn(&[*mut u8]) -> f64) {
+    check_any(name, f64::NAN.to_bits(), buffers, &|p| call(p).to_bits());
 }
 
 /// Checks a call that ends with the error `code` after a look at the values of its inputs.
@@ -467,32 +445,27 @@ fn values_of_vectors() {
     type Two = unsafe extern "C" fn(*const f64, *const f64, usize) -> f64;
     type OneHalf = unsafe extern "C" fn(*const u16, usize) -> f64;
     type TwoHalf = unsafe extern "C" fn(*const u16, *const u16, usize) -> f64;
-    const NAN: f64 = f64::NAN;
-    let one: [(&str, f64, One); 9] = [
-        ("sum2", 0.0, rgsafemath_sum2),
-        ("sum2_seq", 0.0, rgsafemath_sum2_seq),
-        ("repro_sum", 0.0, rgsafemath_repro_sum),
-        ("one_minus_sum", 1.0, rgsafemath_one_minus_sum),
-        (
-            "log_sum_exp",
-            f64::NEG_INFINITY,
-            rgsafemath_log_sum_exp_certified,
-        ),
-        ("blue_norm2", NAN, rgsafemath_blue_norm2),
-        ("norm2_plain", NAN, rgsafemath_norm2_plain),
-        ("norm2_plain_masked", NAN, rgsafemath_norm2_plain_masked),
-        ("fast_acc_sum", NAN, rgsafemath_fast_acc_sum),
+    let one: [(&str, One); 9] = [
+        ("sum2", rgsafemath_sum2),
+        ("sum2_seq", rgsafemath_sum2_seq),
+        ("repro_sum", rgsafemath_repro_sum),
+        ("one_minus_sum", rgsafemath_one_minus_sum),
+        ("log_sum_exp", rgsafemath_log_sum_exp_certified),
+        ("blue_norm2", rgsafemath_blue_norm2),
+        ("norm2_plain", rgsafemath_norm2_plain),
+        ("norm2_plain_masked", rgsafemath_norm2_plain_masked),
+        ("fast_acc_sum", rgsafemath_fast_acc_sum),
     ];
-    let two: [(&str, f64, Two); 9] = [
-        ("dot2", 0.0, rgsafemath_dot2),
-        ("dot2_seq", 0.0, rgsafemath_dot2_seq),
-        ("dot2_dekker", 0.0, rgsafemath_dot2_dekker),
-        ("dot_plain_simd", 0.0, rgsafemath_dot_plain_simd),
-        ("dot_plain_masked", 0.0, rgsafemath_dot_plain_masked),
-        ("repro_dot", 0.0, rgsafemath_repro_dot),
-        ("angle_rad", NAN, rgsafemath_angle_rad),
-        ("angle_rad_plain", NAN, rgsafemath_angle_rad_plain),
-        ("acute_angle_rad", NAN, rgsafemath_acute_angle_rad),
+    let two: [(&str, Two); 9] = [
+        ("dot2", rgsafemath_dot2),
+        ("dot2_seq", rgsafemath_dot2_seq),
+        ("dot2_dekker", rgsafemath_dot2_dekker),
+        ("dot_plain_simd", rgsafemath_dot_plain_simd),
+        ("dot_plain_masked", rgsafemath_dot_plain_masked),
+        ("repro_dot", rgsafemath_repro_dot),
+        ("angle_rad", rgsafemath_angle_rad),
+        ("angle_rad_plain", rgsafemath_angle_rad_plain),
+        ("acute_angle_rad", rgsafemath_acute_angle_rad),
     ];
     let one_half: [(&str, OneHalf); 4] = [
         ("sum_f16", rgsafemath_sum_f16),
@@ -508,31 +481,29 @@ fn values_of_vectors() {
         let (x, y) = (input(&reals(n)), input(&reals(n + 1)[1..]));
         let xy = [x.clone(), y];
         let x = [x];
-        for (name, null, f) in one {
-            check_value(name, null, &x, |p| unsafe { f(p[0].cast(), n) });
+        for (name, f) in one {
+            check_value(name, &x, |p| unsafe { f(p[0].cast(), n) });
         }
-        for (name, null, f) in two {
-            check_value(name, null, &xy, |p| unsafe {
-                f(p[0].cast(), p[1].cast(), n)
-            });
+        for (name, f) in two {
+            check_value(name, &xy, |p| unsafe { f(p[0].cast(), p[1].cast(), n) });
         }
         for k in [2, 3, 5] {
-            check_value("sum_k", 0.0, &x, |p| unsafe {
+            check_value("sum_k", &x, |p| unsafe {
                 rgsafemath_sum_k(p[0].cast(), n, k)
             });
-            check_value("dot_k", 0.0, &xy, |p| unsafe {
+            check_value("dot_k", &xy, |p| unsafe {
                 rgsafemath_dot_k(p[0].cast(), p[1].cast(), n, k)
             });
         }
         for block in [0, 1, 7, 1 << 20] {
-            check_value("fab_sum", NAN, &x, |p| unsafe {
+            check_value("fab_sum", &x, |p| unsafe {
                 rgsafemath_fab_sum(p[0].cast(), n, block)
             });
         }
-        check_value("comp_horner", NAN, &x, |p| unsafe {
+        check_value("comp_horner", &x, |p| unsafe {
             rgsafemath_comp_horner(p[0].cast(), n, 0.99)
         });
-        check_value("comp_clenshaw", NAN, &x, |p| unsafe {
+        check_value("comp_clenshaw", &x, |p| unsafe {
             rgsafemath_comp_clenshaw(p[0].cast(), n, 0.99, null_mut())
         });
         let small = reals(n.min(2000));
@@ -543,41 +514,33 @@ fn values_of_vectors() {
         let ab = [a.clone(), b];
         let a = [a];
         for (name, f) in one_half {
-            check_value(name, 0.0, &a, |p| unsafe { f(p[0].cast(), n) });
+            check_value(name, &a, |p| unsafe { f(p[0].cast(), n) });
         }
         for (name, f) in two_half {
-            check_value(name, 0.0, &ab, |p| unsafe {
-                f(p[0].cast(), p[1].cast(), n)
-            });
+            check_value(name, &ab, |p| unsafe { f(p[0].cast(), p[1].cast(), n) });
         }
     }
     let (x, y) = (input(&reals(3)), input(&[1.0, 2.0, 3.0]));
-    check_value(
-        "norm2_plain_unguarded3",
-        NAN,
-        slice::from_ref(&x),
-        |p| unsafe { rgsafemath_norm2_plain_unguarded3(p[0].cast()) },
-    );
-    check_value("dot_plain_unguarded3", NAN, &[x, y], |p| unsafe {
+    check_value("norm2_plain_unguarded3", slice::from_ref(&x), |p| unsafe {
+        rgsafemath_norm2_plain_unguarded3(p[0].cast())
+    });
+    check_value("dot_plain_unguarded3", &[x, y], |p| unsafe {
         rgsafemath_dot_plain_unguarded3(p[0].cast(), p[1].cast())
     });
 }
 
 #[test]
 fn memory_walks() {
-    for n in lengths().skip(1) {
+    for n in lengths() {
         let (x, y) = (input(&reals(n)), input(&reals(n + 1)[1..]));
         for walk in 0..7 {
             // Walk and prefetch bytes, the profile flag, and three sizes in elements.
             let options = [walk | 640 << 32, walk % 2, 100, 33, 48_u64];
             let options_at = options.as_ptr().cast();
-            check_value(
-                "norm2_plain_walk",
-                f64::NAN,
-                slice::from_ref(&x),
-                |p| unsafe { rgsafemath_norm2_plain_walk(p[0].cast(), n, options_at) },
-            );
-            check_value("dot_plain_walk", 0.0, &[x.clone(), y.clone()], |p| unsafe {
+            check_value("norm2_plain_walk", slice::from_ref(&x), |p| unsafe {
+                rgsafemath_norm2_plain_walk(p[0].cast(), n, options_at)
+            });
+            check_value("dot_plain_walk", &[x.clone(), y.clone()], |p| unsafe {
                 rgsafemath_dot_plain_walk(p[0].cast(), p[1].cast(), n, options_at)
             });
         }
@@ -585,11 +548,10 @@ fn memory_walks() {
         let serial = input(&[0_u64; 5]).or_null();
         check_value(
             "norm2_plain_walk",
-            f64::NAN,
             &[x.clone(), serial.clone()],
             |p| unsafe { rgsafemath_norm2_plain_walk(p[0].cast(), n, p[1].cast()) },
         );
-        check_value("dot_plain_walk", 0.0, &[x, y, serial], |p| unsafe {
+        check_value("dot_plain_walk", &[x, y, serial], |p| unsafe {
             rgsafemath_dot_plain_walk(p[0].cast(), p[1].cast(), n, p[2].cast())
         });
     }
@@ -712,8 +674,8 @@ fn accumulators() {
     check_void("repro_acc_merge", &buffers, |p| unsafe {
         rgsafemath_repro_acc_merge(p[0].cast(), p[1].cast());
     });
-    check_any("repro_acc_finalize", NOTHING, &[input(&[filled])], &|p| {
-        unsafe { rgsafemath_repro_acc_finalize(p[0].cast()) }.to_bits()
+    check_value("repro_acc_finalize", &[input(&[filled])], |p| unsafe {
+        rgsafemath_repro_acc_finalize(p[0].cast())
     });
     for n in lengths() {
         let buffers = [change(&[empty]), input(&reals(n))];
@@ -2037,16 +1999,9 @@ fn ordered_states() {
         unsafe { rgsafemath_ordered_write_wire(state, wire.as_mut_ptr(), len) },
         0
     );
-    let refusal = Refusal {
-        null: 6,
-        misaligned: 6,
-    };
-    check_any(
-        "ordered_write_wire",
-        refusal,
-        &[output::<u8>(len)],
-        &|p| unsafe { rgsafemath_ordered_write_wire(state, p[0], len) as u64 },
-    );
+    check_any("ordered_write_wire", 6, &[output::<u8>(len)], &|p| unsafe {
+        rgsafemath_ordered_write_wire(state, p[0], len) as u64
+    });
     let from_wire: Call = &|p| unsafe {
         let copy = rgsafemath_ordered_from_wire(p[0], len);
         let size = rgsafemath_ordered_wire_size(copy);

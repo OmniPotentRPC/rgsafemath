@@ -15,6 +15,11 @@ pub(crate) fn status(run: impl FnOnce() -> Result<(), i32>) -> i32 {
     run().err().unwrap_or(RGSAFEMATH_OK)
 }
 
+/// Value of a function that returns no status. It is NaN if the checks in `run` fail.
+pub(crate) fn value(run: impl FnOnce() -> Result<f64, i32>) -> f64 {
+    run().unwrap_or(f64::NAN)
+}
+
 /// Number of entries of a `rows x cols` matrix.
 pub(crate) fn area(rows: usize, cols: usize) -> Result<usize, i32> {
     rows.checked_mul(cols).ok_or(RGSAFEMATH_ERR_SHAPE)

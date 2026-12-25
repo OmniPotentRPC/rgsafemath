@@ -11,7 +11,7 @@ mod ordered;
 
 use buffers::{
     Span, area, elem_span, load, map_f64_slice, map_f64_slice_parallel, map_slices, optional_span,
-    separate, status, store, store_optional, view, view_beside, view_mut,
+    separate, status, store, store_optional, value, view, view_beside, view_mut,
 };
 use rgsafemath_core::{
     CenterMode, DenseResidualError, DispatchPolicy, ExactGemmSelect, ExactGevError,
@@ -206,110 +206,42 @@ pub extern "C" fn rgsafemath_sum2_value(acc: RgsafemathSum2) -> f64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sum2(values: *const f64, n: usize) -> f64 {
-    if n == 0 || values.is_null() {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(values, n) }) else {
-        return f64::NAN;
-    };
-    sum2(slice)
+    value(|| Ok(sum2(unsafe { view(values, n) }?)))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sum2_seq(values: *const f64, n: usize) -> f64 {
-    if n == 0 || values.is_null() {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(values, n) }) else {
-        return f64::NAN;
-    };
-    sum2_seq(slice)
+    value(|| Ok(sum2_seq(unsafe { view(values, n) }?)))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sum_k(values: *const f64, n: usize, k: usize) -> f64 {
-    if n == 0 || values.is_null() {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(values, n) }) else {
-        return f64::NAN;
-    };
-    sum_k(slice, k)
+    value(|| Ok(sum_k(unsafe { view(values, n) }?, k)))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_dot2(x: *const f64, y: *const f64, n: usize) -> f64 {
-    if n == 0 || x.is_null() || y.is_null() {
-        return 0.0;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, n) }) else {
-        return f64::NAN;
-    };
-    // Lengths below 8 stay on the sequential kernel so the wide frame
-    // is not allocated for a 3-element product.
-    if n < 8 {
-        return dot2_seq(xs, ys);
-    }
-    dot2(xs, ys)
+    value(|| unsafe { Ok(dot2(view(x, n)?, view(y, n)?)) })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_dot_plain_simd(x: *const f64, y: *const f64, n: usize) -> f64 {
-    if n == 0 || x.is_null() || y.is_null() {
-        return 0.0;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, n) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::dot_plain_simd(xs, ys)
+    value(|| unsafe { Ok(rgsafemath_core::dot_plain_simd(view(x, n)?, view(y, n)?)) })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_dot2_seq(x: *const f64, y: *const f64, n: usize) -> f64 {
-    if n == 0 || x.is_null() || y.is_null() {
-        return 0.0;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, n) }) else {
-        return f64::NAN;
-    };
-    dot2_seq(xs, ys)
+    value(|| unsafe { Ok(dot2_seq(view(x, n)?, view(y, n)?)) })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_dot2_dekker(x: *const f64, y: *const f64, n: usize) -> f64 {
-    if n == 0 || x.is_null() || y.is_null() {
-        return 0.0;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, n) }) else {
-        return f64::NAN;
-    };
-    dot2_dekker(xs, ys)
+    value(|| unsafe { Ok(dot2_dekker(view(x, n)?, view(y, n)?)) })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_dot_k(x: *const f64, y: *const f64, n: usize, k: usize) -> f64 {
-    if n == 0 || x.is_null() || y.is_null() {
-        return 0.0;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, n) }) else {
-        return f64::NAN;
-    };
-    dot_k(xs, ys, k)
+    value(|| unsafe { Ok(dot_k(view(x, n)?, view(y, n)?, k)) })
 }
 
 type Gemv = fn(&[f64], usize, usize, &[f64], &mut [f64]);
@@ -1432,13 +1364,7 @@ pub extern "C" fn rgsafemath_half_minus_atan_over_pi(t: f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_one_minus_sum(probs: *const f64, n: usize) -> f64 {
-    if n == 0 || probs.is_null() {
-        return 1.0;
-    }
-    let Ok(slice) = (unsafe { view(probs, n) }) else {
-        return f64::NAN;
-    };
-    one_minus_sum(slice)
+    value(|| Ok(one_minus_sum(unsafe { view(probs, n) }?)))
 }
 
 #[unsafe(no_mangle)]
@@ -1499,13 +1425,7 @@ pub extern "C" fn rgsafemath_log_add_exp_certified(a: f64, b: f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_log_sum_exp_certified(xs: *const f64, n: usize) -> f64 {
-    if n == 0 || xs.is_null() {
-        return f64::NEG_INFINITY;
-    }
-    let Ok(slice) = (unsafe { view(xs, n) }) else {
-        return f64::NAN;
-    };
-    log_sum_exp_certified(slice)
+    value(|| Ok(log_sum_exp_certified(unsafe { view(xs, n) }?)))
 }
 
 #[unsafe(no_mangle)]
@@ -1680,35 +1600,17 @@ pub unsafe extern "C" fn rgsafemath_repro_acc_merge(dst: *mut ReproAcc, other: *
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_acc_finalize(acc: *const ReproAcc) -> f64 {
-    if acc.is_null() || !acc.is_aligned() {
-        return 0.0;
-    }
-    unsafe { (*acc).finalize() }
+    value(|| Ok(unsafe { view(acc, 1) }?[0].finalize()))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_sum(xs: *const f64, n: usize) -> f64 {
-    if n == 0 || xs.is_null() {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(xs, n) }) else {
-        return f64::NAN;
-    };
-    repro_sum(slice)
+    value(|| Ok(repro_sum(unsafe { view(xs, n) }?)))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_dot(x: *const f64, y: *const f64, n: usize) -> f64 {
-    if n == 0 || x.is_null() || y.is_null() {
-        return 0.0;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, n) }) else {
-        return f64::NAN;
-    };
-    repro_dot(xs, ys)
+    value(|| unsafe { Ok(repro_dot(view(x, n)?, view(y, n)?)) })
 }
 
 /* --- v0.3.0: IEEE 754 binary16 (f16) & bfloat16 (bf16) kernels --- */
@@ -1735,74 +1637,32 @@ pub extern "C" fn rgsafemath_f64_to_bf16(x: f64) -> u16 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sum_f16(bits: *const u16, n: usize) -> f64 {
-    if n == 0 || bits.is_null() {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(bits, n) }) else {
-        return f64::NAN;
-    };
-    sum_f16_certified(slice)
+    value(|| Ok(sum_f16_certified(unsafe { view(bits, n) }?)))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sum_bf16(bits: *const u16, n: usize) -> f64 {
-    if n == 0 || bits.is_null() {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(bits, n) }) else {
-        return f64::NAN;
-    };
-    sum_bf16_certified(slice)
+    value(|| Ok(sum_bf16_certified(unsafe { view(bits, n) }?)))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_sum_f16(bits: *const u16, n: usize) -> f64 {
-    if n == 0 || bits.is_null() {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(bits, n) }) else {
-        return f64::NAN;
-    };
-    repro_sum_f16(slice)
+    value(|| Ok(repro_sum_f16(unsafe { view(bits, n) }?)))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_repro_sum_bf16(bits: *const u16, n: usize) -> f64 {
-    if n == 0 || bits.is_null() {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(bits, n) }) else {
-        return f64::NAN;
-    };
-    repro_sum_bf16(slice)
+    value(|| Ok(repro_sum_bf16(unsafe { view(bits, n) }?)))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_dot_f16(a: *const u16, b: *const u16, n: usize) -> f64 {
-    if n == 0 || a.is_null() || b.is_null() {
-        return 0.0;
-    }
-    let Ok(av) = (unsafe { view(a, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(bv) = (unsafe { view(b, n) }) else {
-        return f64::NAN;
-    };
-    dot_f16_certified(av, bv)
+    value(|| unsafe { Ok(dot_f16_certified(view(a, n)?, view(b, n)?)) })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_dot_bf16(a: *const u16, b: *const u16, n: usize) -> f64 {
-    if n == 0 || a.is_null() || b.is_null() {
-        return 0.0;
-    }
-    let Ok(av) = (unsafe { view(a, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(bv) = (unsafe { view(b, n) }) else {
-        return f64::NAN;
-    };
-    dot_bf16_certified(av, bv)
+    value(|| unsafe { Ok(dot_bf16_certified(view(a, n)?, view(b, n)?)) })
 }
 
 #[unsafe(no_mangle)]
@@ -2356,13 +2216,7 @@ pub unsafe extern "C" fn rgsafemath_sinhc_pair(x: f64, sinhc_out: *mut f64, e_ou
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_blue_norm2(x: *const f64, n: usize) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::blue_norm2(slice)
+    value(|| Ok(rgsafemath_core::blue_norm2(unsafe { view(x, n) }?)))
 }
 
 /// One pass of the certified norm of `x`, the certified norm of `y`, and `dot2`.
@@ -2437,13 +2291,7 @@ pub unsafe extern "C" fn rgsafemath_place_local(buf: *mut f64, n: usize) -> i32 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_norm2_plain(x: *const f64, n: usize) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::norm2_plain(slice)
+    value(|| Ok(rgsafemath_core::norm2_plain(unsafe { view(x, n) }?)))
 }
 
 /// Batched Euclidean 2-norms for each row of a contiguous row-major `rows x cols` matrix.
@@ -2487,30 +2335,12 @@ pub unsafe extern "C" fn rgsafemath_dot2_rows(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_angle_rad(x: *const f64, y: *const f64, n: usize) -> f64 {
-    if n == 0 || x.is_null() || y.is_null() {
-        return f64::NAN;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, n) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::angle_rad(xs, ys)
+    value(|| unsafe { Ok(rgsafemath_core::angle_rad(view(x, n)?, view(y, n)?)) })
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_angle_rad_plain(x: *const f64, y: *const f64, n: usize) -> f64 {
-    if n == 0 || x.is_null() || y.is_null() {
-        return f64::NAN;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, n) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::angle_rad_plain(xs, ys)
+    value(|| unsafe { Ok(rgsafemath_core::angle_rad_plain(view(x, n)?, view(y, n)?)) })
 }
 
 /// Angle plus both input norms. The angle matches `rgsafemath_angle_rad`.
@@ -2546,16 +2376,7 @@ pub unsafe extern "C" fn rgsafemath_acute_angle_rad_with_norms(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_acute_angle_rad(x: *const f64, y: *const f64, n: usize) -> f64 {
-    if n == 0 || x.is_null() || y.is_null() {
-        return f64::NAN;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, n) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::acute_angle_rad(xs, ys)
+    value(|| unsafe { Ok(rgsafemath_core::acute_angle_rad(view(x, n)?, view(y, n)?)) })
 }
 
 #[unsafe(no_mangle)]
@@ -2600,13 +2421,7 @@ pub extern "C" fn rgsafemath_asinc_deriv_certified(x: f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_fast_acc_sum(xs: *const f64, n: usize) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(xs, n) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::fast_acc_sum(slice)
+    value(|| Ok(rgsafemath_core::fast_acc_sum(unsafe { view(xs, n) }?)))
 }
 
 #[unsafe(no_mangle)]
@@ -2622,13 +2437,12 @@ pub unsafe extern "C" fn rgsafemath_exact_sum_sign(xs: *const f64, n: usize) -> 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_fab_sum(xs: *const f64, n: usize, block_size: usize) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-    let Ok(slice) = (unsafe { view(xs, n) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::fab_sum(slice, block_size)
+    value(|| {
+        Ok(rgsafemath_core::fab_sum(
+            unsafe { view(xs, n) }?,
+            block_size,
+        ))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2742,13 +2556,12 @@ pub unsafe extern "C" fn rgsafemath_comp_horner(
     n_coeffs: usize,
     x: f64,
 ) -> f64 {
-    if n_coeffs == 0 {
-        return 0.0;
-    }
-    let Ok(coeffs_s) = (unsafe { view(coeffs, n_coeffs) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::comp_horner(coeffs_s, x)
+    value(|| {
+        Ok(rgsafemath_core::comp_horner(
+            unsafe { view(coeffs, n_coeffs) }?,
+            x,
+        ))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2758,29 +2571,17 @@ pub unsafe extern "C" fn rgsafemath_comp_clenshaw(
     x: f64,
     err_out: *mut f64,
 ) -> f64 {
-    if !err_out.is_null() && !err_out.is_aligned() {
+    if optional_span(err_out, 1).is_err() {
         return f64::NAN;
     }
-    if n == 0 {
-        if !err_out.is_null() {
-            unsafe { *err_out = 0.0 };
-        }
-        return 0.0;
-    }
-    let coeffs_s = match unsafe { view(coeffs, n) } {
-        Ok(buf) => buf,
-        Err(_) => {
-            if !err_out.is_null() {
-                unsafe { *err_out = f64::NAN };
-            }
-            return f64::NAN;
-        }
+    let (value, error) = match unsafe { view(coeffs, n) } {
+        Ok(coeffs) => rgsafemath_core::comp_clenshaw(coeffs, x),
+        Err(_) => (f64::NAN, f64::NAN),
     };
-    let (val, err) = rgsafemath_core::comp_clenshaw(coeffs_s, x);
     if !err_out.is_null() {
-        unsafe { *err_out = err };
+        unsafe { *err_out = error };
     }
-    val
+    value
 }
 
 #[unsafe(no_mangle)]
@@ -3338,15 +3139,14 @@ pub struct rgsafemath_walk_options_t {
 /// Same as [`load`].
 unsafe fn walk_options_from(
     opts: *const rgsafemath_walk_options_t,
-) -> Option<rgsafemath_core::WalkOptions> {
+) -> Result<rgsafemath_core::WalkOptions, i32> {
     use rgsafemath_core::{MemoryWalk, PrefetchDistance, WalkOptions};
     if opts.is_null() {
-        return Some(WalkOptions::default());
+        return Ok(WalkOptions::default());
     }
-    let o = unsafe { load(opts) }.ok()?;
-    let walk = MemoryWalk::from_code(o.walk)?;
-    Some(WalkOptions {
-        walk,
+    let o = unsafe { load(opts) }?;
+    Ok(WalkOptions {
+        walk: MemoryWalk::from_code(o.walk).ok_or(RGSAFEMATH_ERR_INVALID_ARG)?,
         prefetch: if o.prefetch_from_profile != 0 {
             PrefetchDistance::Profile
         } else {
@@ -3365,16 +3165,13 @@ pub unsafe extern "C" fn rgsafemath_norm2_plain_walk(
     n: usize,
     opts: *const rgsafemath_walk_options_t,
 ) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Some(o) = (unsafe { walk_options_from(opts) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::norm2_plain_walk(xs, o)
+    value(|| {
+        let opts = unsafe { walk_options_from(opts) }?;
+        Ok(rgsafemath_core::norm2_plain_walk(
+            unsafe { view(x, n) }?,
+            opts,
+        ))
+    })
 }
 
 /// Optional plain dot under a memory walk.
@@ -3385,31 +3182,17 @@ pub unsafe extern "C" fn rgsafemath_dot_plain_walk(
     n: usize,
     opts: *const rgsafemath_walk_options_t,
 ) -> f64 {
-    if n == 0 || x.is_null() || y.is_null() {
-        return 0.0;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, n) }) else {
-        return f64::NAN;
-    };
-    let Some(o) = (unsafe { walk_options_from(opts) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::dot_plain_walk(xs, ys, o)
+    value(|| {
+        let opts = unsafe { walk_options_from(opts) }?;
+        let (x, y) = unsafe { (view(x, n)?, view(y, n)?) };
+        Ok(rgsafemath_core::dot_plain_walk(x, y, opts))
+    })
 }
 
 /// Optional masked-tail norm.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_norm2_plain_masked(x: *const f64, n: usize) -> f64 {
-    if n == 0 {
-        return 0.0;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::norm2_plain_masked(xs)
+    value(|| Ok(rgsafemath_core::norm2_plain_masked(unsafe { view(x, n) }?)))
 }
 
 /// Optional masked-tail dot.
@@ -3419,37 +3202,28 @@ pub unsafe extern "C" fn rgsafemath_dot_plain_masked(
     y: *const f64,
     n: usize,
 ) -> f64 {
-    if n == 0 || x.is_null() || y.is_null() {
-        return 0.0;
-    }
-    let Ok(xs) = (unsafe { view(x, n) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, n) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::dot_plain_masked(xs, ys)
+    value(|| unsafe { Ok(rgsafemath_core::dot_plain_masked(view(x, n)?, view(y, n)?)) })
 }
 
 /// Optional unguarded length-3 norm.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_norm2_plain_unguarded3(x: *const f64) -> f64 {
-    let Ok(xs) = (unsafe { view(x, 3) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::norm2_plain_unguarded3([xs[0], xs[1], xs[2]])
+    value(|| {
+        Ok(rgsafemath_core::norm2_plain_unguarded3(unsafe {
+            load(x.cast())
+        }?))
+    })
 }
 
 /// Optional unguarded length-3 dot.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_dot_plain_unguarded3(x: *const f64, y: *const f64) -> f64 {
-    let Ok(xs) = (unsafe { view(x, 3) }) else {
-        return f64::NAN;
-    };
-    let Ok(ys) = (unsafe { view(y, 3) }) else {
-        return f64::NAN;
-    };
-    rgsafemath_core::dot_plain_unguarded3([xs[0], xs[1], xs[2]], [ys[0], ys[1], ys[2]])
+    value(|| unsafe {
+        Ok(rgsafemath_core::dot_plain_unguarded3(
+            load(x.cast())?,
+            load(y.cast())?,
+        ))
+    })
 }
 
 /// Storage layout of a grid.
@@ -3766,20 +3540,7 @@ mod borders;
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DLDataType, DLDevice, DLTensor, K_DL_CPU, K_DL_FLOAT, RGSAFEMATH_ERR_INVALID_ARG,
-        RGSAFEMATH_ERR_SHAPE, RGSAFEMATH_OK, RgsafemathSum2, rgsafemath_abi_version,
-        rgsafemath_acute_angle_rad_with_norms, rgsafemath_angle_rad_with_norms,
-        rgsafemath_csr_dot2_residual, rgsafemath_dlpack_dot2, rgsafemath_dlpack_repro_sum,
-        rgsafemath_erfcx_deriv_slice, rgsafemath_exp_slice, rgsafemath_fused_norm_dot,
-        rgsafemath_fused_norm_dot_parallel, rgsafemath_gram_upper_u64, rgsafemath_grid_cell,
-        rgsafemath_grid_from_row_major, rgsafemath_grid_index, rgsafemath_grid_layout_t,
-        rgsafemath_grid_neighbors_free, rgsafemath_grid_neighbors_new,
-        rgsafemath_grid_neighbors_stencil, rgsafemath_grid_scalars, rgsafemath_grid_stencil,
-        rgsafemath_grid_stencil_with, rgsafemath_grid_to_row_major,
-        rgsafemath_output_lattice_pack_residues, rgsafemath_ozaki2_dot, rgsafemath_sincospi_slice,
-        rgsafemath_sum2_add, rgsafemath_welford_variance_pop,
-    };
+    use super::*;
     use core::ptr;
 
     /// Address inside of `raw` where only a byte can lie.
@@ -3839,6 +3600,53 @@ mod tests {
             extent: [extent, extent, 1],
             tile: [0; 3],
         }
+    }
+
+    #[test]
+    fn a_vector_without_elements_needs_no_buffer() {
+        type One = unsafe extern "C" fn(*const f64, usize) -> f64;
+        type Two = unsafe extern "C" fn(*const f64, *const f64, usize) -> f64;
+        let one: [(One, f64); 9] = [
+            (rgsafemath_sum2, 0.0),
+            (rgsafemath_sum2_seq, 0.0),
+            (rgsafemath_repro_sum, 0.0),
+            (rgsafemath_fast_acc_sum, 0.0),
+            (rgsafemath_blue_norm2, 0.0),
+            (rgsafemath_norm2_plain, 0.0),
+            (rgsafemath_norm2_plain_masked, 0.0),
+            (rgsafemath_one_minus_sum, 1.0),
+            (rgsafemath_log_sum_exp_certified, f64::NEG_INFINITY),
+        ];
+        let two: [(Two, f64); 9] = [
+            (rgsafemath_dot2, 0.0),
+            (rgsafemath_dot2_seq, 0.0),
+            (rgsafemath_dot2_dekker, 0.0),
+            (rgsafemath_repro_dot, 0.0),
+            (rgsafemath_dot_plain_simd, 0.0),
+            (rgsafemath_dot_plain_masked, 0.0),
+            (rgsafemath_angle_rad, f64::NAN),
+            (rgsafemath_angle_rad_plain, f64::NAN),
+            (rgsafemath_acute_angle_rad, f64::NAN),
+        ];
+        let null = ptr::null();
+        for (f, value) in one {
+            assert_eq!(unsafe { f(null, 0) }.to_bits(), value.to_bits());
+        }
+        for (f, value) in two {
+            assert_eq!(unsafe { f(null, null, 0) }.to_bits(), value.to_bits());
+        }
+        let others = unsafe {
+            [
+                rgsafemath_sum_k(null, 0, 3),
+                rgsafemath_dot_k(null, null, 0, 3),
+                rgsafemath_fab_sum(null, 0, 8),
+                rgsafemath_comp_horner(null, 0, 2.0),
+                rgsafemath_comp_clenshaw(null, 0, 2.0, ptr::null_mut()),
+                rgsafemath_norm2_plain_walk(null, 0, ptr::null()),
+                rgsafemath_dot_plain_walk(null, null, 0, ptr::null()),
+            ]
+        };
+        assert_eq!(others.map(f64::to_bits), [0; 7]);
     }
 
     #[test]

@@ -12,7 +12,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 - The Meson and CMake builds find the library under `CARGO_BUILD_TARGET`.
   They use that directory when the variable is set.
   CMake keeps the target in the cache variable `RGSAFEMATH_CARGO_TARGET`.
-  CMake requires 3.22 and accepts a Windows target path with backslashes.
+  CMake requires 3.22.
+  On a Windows host, CMake treats a backslash in a target path as a separator.
 
 ### Added
 - Every error type implements `core::error::Error`, with and without the feature `std`, so `?` works in a function that returns a boxed error. `SimpsonError` and `CenteredCrtError` say in words what was refused.

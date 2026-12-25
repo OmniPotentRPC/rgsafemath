@@ -39,6 +39,10 @@
 //! `l (d + 1) h` or `l (2 d + 1) g`. Fewer than `l` merges and the last use of `c` are then off by
 //! at most `l^2 (d + 1) u h`, or by twice that with `g`.
 //!
+//! [`gather`](Raised::gather) merges the eight lanes of each of eight sums. It first takes away what
+//! they start from. The lanes that are left are multiples of `2 h` or of `2 g`, and all of them
+//! together are below `2^53` of these. So nothing is rounded there either.
+//!
 //! [`ends`](Raised::ends) subtracts and adds a little more than all errors together. Both results
 //! are the exact sum, correctly rounded, if they are the same number.
 
@@ -213,6 +217,30 @@ impl<L: Lanes, const THREE: bool> Raised<L, THREE> {
 }
 
 impl<E: Eight, const THREE: bool> Raised<E, THREE> {
+    /// Eight sums in one. Lane `i` has the products of all lanes of `sums[i]`. All of them start from
+    /// the same `scale`.
+    #[inline(always)]
+    pub(crate) fn gather(sums: &[Self; 8], scale: Scale<E>) -> Self {
+        let zero = E::splat(0.0);
+        let (mut s, mut t, mut c) = ([zero; 8], [zero; 8], [zero; 8]);
+        for (i, sum) in sums.iter().enumerate() {
+            s[i] = sum.s - scale.start;
+            if THREE {
+                t[i] = sum.t - scale.step;
+            }
+            c[i] = sum.c;
+        }
+        Self {
+            s: E::totals(s) + scale.start,
+            t: if THREE {
+                E::totals(t) + scale.step
+            } else {
+                zero
+            },
+            c: E::totals(c),
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn load([s, t, c]: &[[f64; 8]; 3]) -> Self {
         Self {
@@ -383,6 +411,32 @@ mod tests {
         }
     }
 
+    /// Eight sums, and eight lanes share each of them. All of them have the products of `a` and `b`,
+    /// but the lanes start at another vector in every sum.
+    #[derive(Clone, Copy)]
+    struct Gathered<'a, const THREE: bool> {
+        a: &'a [[f64; 8]],
+        b: &'a [[f64; 8]],
+        top: f64,
+    }
+
+    impl<const THREE: bool> Job for Gathered<'_, THREE> {
+        type Out = Parts;
+        #[inline(always)]
+        fn run<E: Eight>(self) -> Parts {
+            let k = self.a.len();
+            let scale = Scale::new(E::splat(self.top), Errors::new::<THREE>(8 * k, k, 8));
+            let mut sums = [Raised::<E, THREE>::new(scale); 8];
+            for (i, sum) in sums.iter_mut().enumerate() {
+                for t in 0..k {
+                    let t = (t + i) % k;
+                    *sum = sum.add_product(E::load(&self.a[t]), E::load(&self.b[t]));
+                }
+            }
+            parts(Raised::gather(&sums, scale), scale)
+        }
+    }
+
     /// The parts on every kind of vector, which must have the same bits.
     fn same_parts(job: impl Job<Out = Parts> + Copy, what: &str) -> Parts {
         let results = on_every_isa(job);
@@ -467,9 +521,9 @@ mod tests {
         [a, b]
     }
 
-    fn errors_stay_within_their_bounds<const THREE: bool>() -> [Seen; 2] {
+    fn errors_stay_within_their_bounds<const THREE: bool>() -> [Seen; 3] {
         let mut bits = Bits(1);
-        let [mut lanes, mut shared] = [Seen::default(), Seen::default()];
+        let [mut lanes, mut shared, mut gathered] = [(); 3].map(|()| Seen::default());
         for case in 0..6000 {
             let (k, depth) = (1 + case % 97, [1, 2, 7, 256][case / 97 % 4]);
             let [a, b] = factors(&mut bits, k, case, case % 3 == 0);
@@ -487,38 +541,39 @@ mod tests {
                 assert!(sums[0][lane].abs() < 0.5 * top[lane]);
                 lanes.check((&a, &b), lane..lane + 1, (&sums, lane), &what);
             }
-            let shares = Shared::<THREE> {
-                a: &a,
-                b: &b,
-                top: 8.0 * top.into_iter().fold(0.0, f64::max),
-            };
-            let sum = same_parts(shares, &what);
-            shared.check((&a, &b), 0..8, (&sum, 0), &what);
+            let (a, b) = (a.as_slice(), b.as_slice());
+            let top = 8.0 * top.into_iter().fold(0.0, f64::max);
+            let sum = same_parts(Shared::<THREE> { a, b, top }, &what);
+            shared.check((a, b), 0..8, (&sum, 0), &what);
+            let sums = same_parts(Gathered::<THREE> { a, b, top }, &what);
+            gathered.check((a, b), 0..8, (&sums, case % 8), &what);
         }
-        [lanes, shared]
+        [lanes, shared, gathered]
     }
 
     #[test]
     fn sums_of_two_parts_stay_within_their_bound() {
-        let [lanes, shared] = errors_stay_within_their_bounds::<false>();
+        let [lanes, shared, gathered] = errors_stay_within_their_bounds::<false>();
         // The bound is no wild guess, and there are sums on both sides of the certificate.
         assert!(
             lanes.worst > 1e-3 && shared.worst > 1e-5,
             "{lanes:?}, {shared:?}"
         );
-        for seen in [&lanes, &shared] {
+        assert!(gathered.worst > 1e-5, "{gathered:?}");
+        for seen in [&lanes, &shared, &gathered] {
             assert!(seen.certified > 100 && seen.open > 100, "{seen:?}");
         }
     }
 
     #[test]
     fn sums_of_three_parts_stay_within_their_bound() {
-        let [lanes, shared] = errors_stay_within_their_bounds::<true>();
+        let [lanes, shared, gathered] = errors_stay_within_their_bounds::<true>();
         assert!(
             lanes.worst > 1e-3 && shared.worst > 1e-5,
             "{lanes:?}, {shared:?}"
         );
-        for seen in [&lanes, &shared] {
+        assert!(gathered.worst > 1e-5, "{gathered:?}");
+        for seen in [&lanes, &shared, &gathered] {
             assert!(seen.certified > 100 && seen.open > 100, "{seen:?}");
         }
     }

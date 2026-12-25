@@ -190,8 +190,9 @@ Some results have no such figure:
 The constants come from two places.
 =kernel_tables_derive.py= computes the logarithm table and the polynomials of
 =erf=, =phi1=, =phi2=, =sinpi=, =cospi=, =sinhc_pair= and =ln_gamma=.
-It also computes the nodes and the weights of the quadrature in =beta_inc= and
-=gamma_inc=, and the constants of the logarithms to the bases 2 and 10.
+It also computes the nodes and the weights of the quadrature in =beta_inc=.
+=gamma_inc= takes the same nodes and weights.
+The constants of the logarithms to the bases 2 and 10 come from it too.
 It records the relative errors in =kernel_tables.json=.
 =remez_certify.py= does the same for =exp=, =expm1= and =atan= in
 =certificates.json=.
@@ -237,8 +238,8 @@ Their columns take =erfc(x / sqrt(2)) / 2=, and =exp(-x^2 / 2)= times a
 constant.
 For =ln_beta= the column of =libm= takes three values of =lgamma=.
 The arguments x of =beta_inc= lie between 0.01 and 0.99.
-Those of =gamma_inc= lie between a / 2 and 2 a, and the probabilities of
-=beta_quantile= between 0.001 and 0.999.
+Those of =gamma_inc= lie between a / 2 and 2 a.
+The probabilities of =beta_quantile= lie between 0.001 and 0.999.
 =statrs= takes =exp=, =log= and =pow= from glibc, of version 2.44 in the rows of
 =beta_quantile= and =gamma_inc=.
 
@@ -313,10 +314,9 @@ A cell of =--= marks kernels not wrapped in Fortran.
   =gram_upper_f64_simd=, =gram_upper_ozaki_ii=, =u64_values_fit_f64=.
 - =rgsafemath_core::elem=: =ln_reduced=,
   =ln_certified=, =ln_certified_slice=, =ln_fast=, =ln_fast_slice=,
-  =ln1p_certified=, =log2_certified=, =log10_certified=,
-  =exp_certified=, =exp_certified_slice=,
-  =expm1_certified=, =atan_certified=, =half_minus_atan_over_pi=,
-  =one_minus_sum=.
+  =ln1p_certified=, =log2_certified=, =log10_certified=, =exp_certified=,
+  =exp_certified_slice=, =expm1_certified=, =atan_certified=,
+  =half_minus_atan_over_pi=, =one_minus_sum=.
 - =rgsafemath_core::special=: =erfcx_certified= and =erfcx_certified_slice=.
   Its derivative: =erfcx_deriv_certified= and =erfcx_deriv_certified_slice=.
   From the value at hand: =erfcx_deriv= and =erfcx_deriv_slice=.

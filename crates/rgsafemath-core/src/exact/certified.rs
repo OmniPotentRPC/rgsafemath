@@ -1360,7 +1360,7 @@ fn index_ns([m, _, n]: [usize; 3], share: f64, three: bool) -> f64 {
             _ => 2,
         };
         let zero = (0..rows).fold(1.0, |zero, _| zero * (1.0 - share));
-        (1.0 - zero) * n.next_multiple_of(8) as f64
+        (1.0 - zero) * 8.0 * n.div_ceil(8) as f64
     };
     (each * lanes + of_a) * m as f64 + of_b * n as f64
 }
@@ -1369,13 +1369,14 @@ fn index_ns([m, _, n]: [usize; 3], share: f64, three: bool) -> f64 {
 /// there is an entry of `C` for each output. `share` is the part of the entries of `A` that are not
 /// zero.
 fn first_pass_ns(sizes: [usize; 3], share: f64, three: bool) -> f64 {
-    let [m, k, n] = sizes;
+    let [m, k, n] = sizes.map(|size| size as f64);
     if is_transposed(sizes) {
-        let copies = (m + n) * k + 2 * m * n;
-        return first_pass_ns([n, k, m], share, three) + COPY_NS * copies as f64;
+        let copies = (m + n) * k + 2.0 * m * n;
+        let transposed = [sizes[2], sizes[1], sizes[0]];
+        return first_pass_ns(transposed, share, three) + COPY_NS * copies;
     }
-    let [_, _, _, output, _] = costs(n, three);
-    CALL_NS + index_ns(sizes, share, three) * k as f64 + output * (m * n) as f64
+    let [_, _, _, output, _] = costs(sizes[2], three);
+    CALL_NS + index_ns(sizes, share, three) * k + output * (m * n)
 }
 
 /// Whether it pays to look for inner indices that meet only zeros before the first pass.

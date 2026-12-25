@@ -49,8 +49,12 @@ All notable changes to `rgsafemath` will be documented in this file.
 ### Changed
 - Binary128 square root normalizes a run of short subnormals in AVX-512
   registers before the same correctly rounded residual.
-- A reproducible binary128 dot whose exponents span more than one window
-  rounds from the leading products and keeps the exact bits.
+- A reproducible binary128 dot whose exponents span more than one window rounds
+  from the leading products and keeps the exact bits.
+  Exponents that fit in one 384-bit window add the exact products with AVX-512
+  IFMA, and those bits match the scalar window.
+  A wide nonnegative dot whose largest product is at least `2^16384` is positive
+  infinity, or the largest finite value toward zero.
   `share` selects how many elements a worker needs before a split.
   Zero keeps the built-in floor, so a short slice stays on the caller.
 - `blue_norm2` uses a fast two-sum when the new square fits in the running sum.

@@ -666,10 +666,13 @@ fn repro_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128
     }
     // A wide exponent span is dominated by its leading products.
     // Unit data stays on the parallel tile, so this probe is a few lanes.
-    if wide_sample(x, y)
-        && let Some(value) = cluster_dot(x, y, x.len(), opts)
-    {
-        return value;
+    if wide_sample(x, y) {
+        if let Some(value) = try_positive_overflow(x, y, 1, x.len(), opts) {
+            return value;
+        }
+        if let Some(value) = cluster_dot(x, y, x.len(), opts) {
+            return value;
+        }
     }
     let parts = sched::run(x.len(), opts.threads, opts.share, |lo, hi| {
         partial_part(&x[lo..hi], &y[lo..hi])
@@ -684,6 +687,63 @@ fn repro_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128
     match acc {
         Some(part) => finish_part(part, opts),
         None => Binary128::ZERO,
+    }
+}
+
+fn exponent_field(v: Binary128) -> u64 {
+    (v.hi >> 48) & 0x7fff
+}
+
+fn magnitude_zero(v: Binary128) -> bool {
+    v.lo == 0 && (v.hi & 0x7fff_ffff_ffff_ffff) == 0
+}
+
+/// Nearest overflow is infinity. Toward zero stops at the largest finite value.
+fn positive_overflow(opts: Binary128Opts) -> Binary128 {
+    if opts.arith == Arith::TowardZero as u32 {
+        Binary128::from_bits(u64::MAX, 0x7ffe_ffff_ffff_ffff)
+    } else {
+        Binary128::INFINITY
+    }
+}
+
+/// `Some` when every product is nonnegative and finite and one product is at
+/// least `2^16384`. Later nonnegative terms cannot bring that sum back.
+/// A special, a negative finite product, or an approximate request returns
+/// `None` so the general sum still runs.
+fn try_positive_overflow(
+    x: &[Binary128],
+    y: &[Binary128],
+    stride: usize,
+    len: usize,
+    opts: Binary128Opts,
+) -> Option<Binary128> {
+    if len == 0 || opts.arith == Arith::Approximate as u32 {
+        return None;
+    }
+    let mut saw = false;
+    for i in 0..len {
+        let a = x[i];
+        let b = y[i * stride];
+        let ea = exponent_field(a);
+        let eb = exponent_field(b);
+        if ea == 0x7fff || eb == 0x7fff {
+            return None;
+        }
+        let negative = ((a.hi ^ b.hi) >> 63) == 1;
+        if negative && !magnitude_zero(a) && !magnitude_zero(b) {
+            return None;
+        }
+        // Two normals whose unbiased exponents sum to at least 16384.
+        // The product is then at least 2^16384.
+        if ea >= 1 && eb >= 1 && ea + eb >= 49_150 {
+            saw = true;
+        }
+    }
+    if saw {
+        Some(positive_overflow(opts))
+    } else {
+        None
     }
 }
 
@@ -705,20 +765,29 @@ pub(super) fn dot_one(
         if let Some(acc) = super::dot_x86::accum_unit(x, y) {
             return super::dot_x86::round_wide(acc, round_mode(opts));
         }
-        if wide_sample(x, y)
-            && let Some(value) = cluster_dot(x, y, len, opts)
-        {
-            return value;
+        if let Some(span) = super::dot_x86::accum_span(x, y) {
+            return super::dot_x86::round_anchored(span.acc, span.anchor, round_mode(opts));
+        }
+        if wide_sample(x, y) {
+            if let Some(value) = try_positive_overflow(x, y, 1, len, opts) {
+                return value;
+            }
+            if let Some(value) = cluster_dot(x, y, len, opts) {
+                return value;
+            }
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
     if stride == 1 {
         let x = &x[..len];
         let y = &y[..len];
-        if wide_sample(x, y)
-            && let Some(value) = cluster_dot(x, y, len, opts)
-        {
-            return value;
+        if wide_sample(x, y) {
+            if let Some(value) = try_positive_overflow(x, y, 1, len, opts) {
+                return value;
+            }
+            if let Some(value) = cluster_dot(x, y, len, opts) {
+                return value;
+            }
         }
     }
     let mut win = Window::new();
@@ -789,22 +858,30 @@ fn unit_dot4(
     opts: Binary128Opts,
 ) -> Option<[Binary128; 4]> {
     let mut out = [Binary128::ZERO; 4];
+    let mode = round_mode(opts);
     for j in 0..4 {
-        let acc = super::dot_x86::accum_unit(row, cols[j])?;
-        out[j] = super::dot_x86::round_wide(acc, round_mode(opts));
+        if let Some(acc) = super::dot_x86::accum_unit(row, cols[j]) {
+            out[j] = super::dot_x86::round_wide(acc, mode);
+            continue;
+        }
+        if let Some(span) = super::dot_x86::accum_span(row, cols[j]) {
+            out[j] = super::dot_x86::round_anchored(span.acc, span.anchor, mode);
+            continue;
+        }
+        return None;
     }
     Some(out)
 }
 
 #[cfg(target_arch = "x86_64")]
-fn window_from_wide(acc: super::dot_x86::WideAcc) -> Window {
+fn window_from_wide(acc: super::dot_x86::WideAcc, anchor: i32) -> Window {
     Window {
         pos: Limbs { w: acc.pos },
         neg: Limbs { w: acc.neg },
         hot_ea: 0,
         hot_eb: 0,
         hot: false,
-        anchor: -224,
+        anchor,
         anchored: acc.saw,
         flags: if acc.saw { NONZERO } else { 0 },
     }
@@ -813,7 +890,10 @@ fn window_from_wide(acc: super::dot_x86::WideAcc) -> Window {
 fn partial_part(x: &[Binary128], y: &[Binary128]) -> Part {
     #[cfg(target_arch = "x86_64")]
     if let Some(acc) = super::dot_x86::accum_unit(x, y) {
-        return Part::Fast(window_from_wide(acc));
+        return Part::Fast(window_from_wide(acc, -224));
+    }
+    if let Some(span) = super::dot_x86::accum_span(x, y) {
+        return Part::Fast(window_from_wide(span.acc, span.anchor));
     }
     let mut win = Window::new();
     for i in 0..x.len() {
@@ -1765,6 +1845,29 @@ mod window_tests {
         }
         check(&spread_x, &spread_y, near);
         check(&spread_x, &spread_y, zero);
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        if super::super::dot_x86::ifma_ready() {
+            assert!(super::super::dot_x86::accum_span(&spread_x, &spread_y).is_some());
+        }
+        let spread_cols = [
+            spread_x.clone(),
+            spread_y.clone(),
+            spread_x.clone(),
+            spread_y.clone(),
+        ];
+        let got = dot4_exact(
+            &spread_x,
+            [
+                &spread_cols[0],
+                &spread_cols[1],
+                &spread_cols[2],
+                &spread_cols[3],
+            ],
+            near,
+        );
+        for j in 0..4 {
+            assert_eq!(got[j], slow(&spread_x, &spread_cols[j], near));
+        }
         // Far exponents spill out of the window and must still match.
         let hi_x = [
             Binary128::from_bits(1, 0x7ffe_0000_0000_0000),
@@ -1798,6 +1901,11 @@ mod window_tests {
         }
         assert!(super::cluster_dot(&wide_x, &wide_y, wide_x.len(), near).is_some());
         check(&wide_x, &wide_y, near);
+        let huge = Binary128::from_bits(0, 0x7ffe_0000_0000_0000);
+        let two = Binary128::from_bits(0, 0x4000_0000_0000_0000);
+        check(&[huge, Binary128::ONE], &[two, Binary128::ONE], near);
+        check(&[huge, Binary128::ONE], &[two, Binary128::ONE], zero);
+        assert_eq!(dot_one(&[huge], &[two], 1, 1, near), Binary128::INFINITY);
         let mut special_x = unit(16, 21, false);
         let mut special_y = unit(16, 22, false);
         special_x[4] = Binary128::INFINITY;

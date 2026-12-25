@@ -351,6 +351,38 @@ fn repro_rows(
             panel += 8;
         }
     }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if super::dot_x86::ifma_ready() {
+        let mut packed = vec![Binary128::ZERO; k * 8];
+        while panel + 8 <= n {
+            for lane in 0..8 {
+                let col = &columns[(panel + lane) * k..(panel + lane + 1) * k];
+                for p in 0..k {
+                    packed[p * 8 + lane] = col[p];
+                }
+            }
+            let mut done = true;
+            for i in 0..rows {
+                let row = &a[i * k..(i + 1) * k];
+                let Some(spans) = super::dot_x86::accum_span_packed(row, &packed, k) else {
+                    done = false;
+                    break;
+                };
+                for lane in 0..8 {
+                    let value = super::dot_x86::round_anchored(
+                        spans[lane].acc,
+                        spans[lane].anchor,
+                        reduce_mode(opts),
+                    );
+                    store(&mut c[i * n + panel + lane], value, opts.streaming != 0);
+                }
+            }
+            if !done {
+                break;
+            }
+            panel += 8;
+        }
+    }
     while panel < n {
         let panel_end = (panel + 16).min(n);
         for i in 0..rows {

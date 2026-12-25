@@ -41,6 +41,12 @@ Multiplication, division, square root, and fma use those lanes.
 An odd tail stays on the scalar kernel.
 The plain dot and the matrix product use that same fused multiply-add.
 The blocked and unblocked products apply it in ``k`` order, so they match.
+A reproducible product whose exponents fit in one 384-bit window adds those
+exact products with AVX-512 IFMA on x86_64.
+The rounded bits match the scalar window.
+A wide nonnegative reproducible dot whose largest product is at least 2^16384 is
+positive infinity.
+Toward zero, that dot is the largest finite value.
 The plain product packs ``B`` by columns into panels of 16 columns.
 On x86_64 with ``std``, the pack needs BMI2 and ``k`` of at most 1024.
 Every entry is at least 1 and below 2.

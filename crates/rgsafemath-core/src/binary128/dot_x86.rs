@@ -125,6 +125,11 @@ pub(super) fn tile_unit_plain(
 
 /// Round a finished unit-binade window. Bit 0 has weight `2^-224`.
 pub(super) fn round_wide(acc: WideAcc, mode: RoundMode) -> Binary128 {
+    round_anchored(acc, -224, mode)
+}
+
+/// Round a finished window whose bit 0 has weight `2^anchor`.
+pub(super) fn round_anchored(acc: WideAcc, anchor: i32, mode: RoundMode) -> Binary128 {
     if !acc.saw {
         return Binary128::ZERO;
     }
@@ -132,8 +137,151 @@ pub(super) fn round_wide(acc: WideAcc, mode: RoundMode) -> Binary128 {
     if mag.iter().all(|w| *w == 0) {
         return Binary128::ZERO;
     }
-    let (kept, exp0, lost) = top_u256(mag, -224);
+    let (kept, exp0, lost) = top_u256(mag, anchor);
     round_mag(sign, exp0, kept, lost, mode)
+}
+
+/// Exact dot whose product least-bits share one 384-bit window.
+/// `anchor` is the weight of bit 0. `None` when a value is not a finite
+/// normal or the products do not fit.
+#[derive(Clone, Copy)]
+pub(super) struct SpanAcc {
+    pub acc: WideAcc,
+    pub anchor: i32,
+}
+
+/// `ea + eb - 2 * bias - 224`, the weight of a normal product's least bit.
+const PROD_LSB_BIAS: i32 = 32_990;
+/// A 226-bit product shifted by this many bits still ends inside 384 bits.
+const SPAN_LIMIT: i32 = 158;
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+pub(super) fn accum_span(x: &[Binary128], y: &[Binary128]) -> Option<SpanAcc> {
+    if !ifma_ready() {
+        return None;
+    }
+    let n = x.len().min(y.len());
+    let anchor = span_anchor(x, y, n)?;
+    let acc = unsafe { accum_span_ifma(x, y, n, anchor)? };
+    Some(SpanAcc { acc, anchor })
+}
+
+#[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+pub(super) fn accum_span(_x: &[Binary128], _y: &[Binary128]) -> Option<SpanAcc> {
+    None
+}
+
+/// Eight exact dots. `packed` holds `k` groups of eight column entries.
+/// Each column keeps its own anchor. `None` when any column leaves the window.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+pub(super) fn accum_span_packed(
+    row: &[Binary128],
+    packed: &[Binary128],
+    k: usize,
+) -> Option<[SpanAcc; 8]> {
+    if !ifma_ready() {
+        return None;
+    }
+    let anchors = span_anchors_packed(row, packed, k)?;
+    unsafe { accum_span_packed_ifma(row, packed, k, anchors) }
+}
+
+#[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+pub(super) fn accum_span_packed(
+    _row: &[Binary128],
+    _packed: &[Binary128],
+    _k: usize,
+) -> Option<[SpanAcc; 8]> {
+    None
+}
+
+fn normal_exp(v: Binary128) -> Option<i32> {
+    let exp = ((v.hi >> 48) & 0x7fff) as i32;
+    if exp == 0 || exp == 0x7fff {
+        None
+    } else {
+        Some(exp)
+    }
+}
+
+fn prod_lsb(a: Binary128, b: Binary128) -> Option<i32> {
+    Some(normal_exp(a)? + normal_exp(b)? - PROD_LSB_BIAS)
+}
+
+fn span_anchor(x: &[Binary128], y: &[Binary128], n: usize) -> Option<i32> {
+    if n == 0 {
+        return None;
+    }
+    let mut min_l = i32::MAX;
+    let mut max_l = i32::MIN;
+    for i in 0..n {
+        let lsb = prod_lsb(x[i], y[i])?;
+        min_l = min_l.min(lsb);
+        max_l = max_l.max(lsb);
+        if max_l.saturating_sub(min_l) > SPAN_LIMIT {
+            return None;
+        }
+    }
+    Some(min_l)
+}
+
+fn span_anchors_packed(row: &[Binary128], packed: &[Binary128], k: usize) -> Option<[i32; 8]> {
+    if k == 0 || row.len() < k || packed.len() < k.saturating_mul(8) {
+        return None;
+    }
+    let mut min_l = [i32::MAX; 8];
+    let mut max_l = [i32::MIN; 8];
+    for p in 0..k {
+        let ea = normal_exp(row[p])?;
+        for lane in 0..8 {
+            let eb = normal_exp(packed[p * 8 + lane])?;
+            let lsb = ea + eb - PROD_LSB_BIAS;
+            min_l[lane] = min_l[lane].min(lsb);
+            max_l[lane] = max_l[lane].max(lsb);
+            if max_l[lane].saturating_sub(min_l[lane]) > SPAN_LIMIT {
+                return None;
+            }
+        }
+    }
+    Some(min_l)
+}
+
+fn add_scalar_shifted(acc: &mut [u64; 6], prod: [u64; 4], shift: u32) -> bool {
+    if shift > SPAN_LIMIT as u32 {
+        return false;
+    }
+    let words = (shift / 64) as usize;
+    let bits = shift % 64;
+    let mut src = [0u64; 5];
+    if bits == 0 {
+        src[0] = prod[0];
+        src[1] = prod[1];
+        src[2] = prod[2];
+        src[3] = prod[3];
+    } else {
+        let down = 64 - bits;
+        src[0] = prod[0] << bits;
+        src[1] = (prod[0] >> down) | (prod[1] << bits);
+        src[2] = (prod[1] >> down) | (prod[2] << bits);
+        src[3] = (prod[2] >> down) | (prod[3] << bits);
+        src[4] = prod[3] >> down;
+    }
+    if words == 2 && src[4] != 0 {
+        return false;
+    }
+    let mut carry = 0u64;
+    for dest in 0..6 {
+        let limb = if dest >= words && dest - words < 5 {
+            src[dest - words]
+        } else {
+            0
+        };
+        let (sum, c1) = acc[dest].overflowing_add(limb);
+        let (sum, c2) = sum.overflowing_add(carry);
+        acc[dest] = sum;
+        carry = u64::from(c1) + u64::from(c2);
+    }
+    carry == 0
 }
 
 fn diff_mag(pos: [u64; 6], neg: [u64; 6]) -> (u32, [u64; 6]) {
@@ -207,30 +355,32 @@ fn msb6(mag: [u64; 6]) -> Option<u32> {
 }
 
 fn shr6(mag: [u64; 6], shift: u32) -> ([u64; 6], bool) {
-    let mut sticky = false;
+    if shift == 0 {
+        return (mag, false);
+    }
+    if shift >= 384 {
+        let sticky = mag.iter().any(|word| *word != 0);
+        return ([0; 6], sticky);
+    }
+    let words = (shift / 64) as usize;
+    let bits = shift % 64;
+    let mut sticky = mag[..words].iter().any(|word| *word != 0);
+    if bits != 0 && mag[words] & ((1u64 << bits) - 1) != 0 {
+        sticky = true;
+    }
     let mut out = [0u64; 6];
-    for bit in 0..384 {
-        if !bit6(mag, bit) {
-            continue;
-        }
-        if bit < shift {
-            sticky = true;
-        } else if bit - shift < 384 {
-            set_bit(&mut out, bit - shift);
+    if bits == 0 {
+        out[..6 - words].copy_from_slice(&mag[words..6]);
+    } else {
+        let down = 64 - bits;
+        for i in 0..(6 - words) {
+            let src = i + words;
+            let lo = mag[src] >> bits;
+            let hi = if src + 1 < 6 { mag[src + 1] << down } else { 0 };
+            out[i] = lo | hi;
         }
     }
     (out, sticky)
-}
-
-fn bit6(mag: [u64; 6], bit: u32) -> bool {
-    if bit >= 384 {
-        return false;
-    }
-    mag[(bit / 64) as usize] >> (bit % 64) & 1 == 1
-}
-
-fn set_bit(mag: &mut [u64; 6], bit: u32) {
-    mag[(bit / 64) as usize] |= 1u64 << (bit % 64);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -268,6 +418,247 @@ unsafe fn accum_unit_ifma(x: &[Binary128], y: &[Binary128]) -> Option<WideAcc> {
         i += 1;
     }
     Some(acc)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512cd,avx512dq,avx512ifma")]
+unsafe fn accum_span_ifma(
+    x: &[Binary128],
+    y: &[Binary128],
+    n: usize,
+    anchor: i32,
+) -> Option<WideAcc> {
+    let mut pos = [zero8(); 6];
+    let mut neg = [zero8(); 6];
+    let anchor_v = _mm512_set1_epi64(i64::from(anchor));
+    let mut i = 0;
+    while i + 8 <= n {
+        let (xp0, xp1, _, _, xsign, xexp, xok) = load_normal8(x.as_ptr().add(i));
+        let (yp0, yp1, _, _, ysign, yexp, yok) = load_normal8(y.as_ptr().add(i));
+        if xok != 0xff || yok != 0xff {
+            return None;
+        }
+        let (p0, p1, p2, p3) = mul8(xp0, xp1, zero8(), zero8(), yp0, yp1, zero8(), zero8());
+        let sign = _mm512_movepi64_mask(_mm512_xor_si512(xsign, ysign));
+        let lsb = _mm512_sub_epi64(
+            _mm512_add_epi64(xexp, yexp),
+            _mm512_set1_epi64(i64::from(PROD_LSB_BIAS)),
+        );
+        let shift = _mm512_sub_epi64(lsb, anchor_v);
+        add_shifted(&mut pos, &mut neg, p0, p1, p2, p3, shift, sign)?;
+        i += 8;
+    }
+    let mut acc = WideAcc::empty();
+    acc.pos = fold8(pos)?;
+    acc.neg = fold8(neg)?;
+    acc.saw = i != 0;
+    while i < n {
+        let lsb = prod_lsb(x[i], y[i])?;
+        let shift = lsb.checked_sub(anchor)?;
+        if shift < 0 {
+            return None;
+        }
+        let prod = mul_scalar(x[i], y[i]);
+        let slot = if ((x[i].hi ^ y[i].hi) >> 63) == 1 {
+            &mut acc.neg
+        } else {
+            &mut acc.pos
+        };
+        if !add_scalar_shifted(slot, prod, shift as u32) {
+            return None;
+        }
+        acc.saw = true;
+        i += 1;
+    }
+    Some(acc)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512cd,avx512dq,avx512ifma")]
+unsafe fn accum_span_packed_ifma(
+    row: &[Binary128],
+    packed: &[Binary128],
+    k: usize,
+    anchors: [i32; 8],
+) -> Option<[SpanAcc; 8]> {
+    let mut pos = [zero8(); 6];
+    let mut neg = [zero8(); 6];
+    let anchor_v = _mm512_set_epi64(
+        i64::from(anchors[7]),
+        i64::from(anchors[6]),
+        i64::from(anchors[5]),
+        i64::from(anchors[4]),
+        i64::from(anchors[3]),
+        i64::from(anchors[2]),
+        i64::from(anchors[1]),
+        i64::from(anchors[0]),
+    );
+    for p in 0..k {
+        let (bp0, bp1, _, _, bsign, bexp, bok) = load_normal8(packed.as_ptr().add(p * 8));
+        if bok != 0xff {
+            return None;
+        }
+        let (ap0, ap1, _, _) = splat_sig(row[p]);
+        let (q0, q1, q2, q3) = mul8(ap0, ap1, zero8(), zero8(), bp0, bp1, zero8(), zero8());
+        let row_neg = _mm512_set1_epi64(((row[p].hi >> 63) as i64).wrapping_neg());
+        let sign = _mm512_movepi64_mask(_mm512_xor_si512(bsign, row_neg));
+        let aexp = _mm512_set1_epi64(i64::from(normal_exp(row[p])?));
+        let lsb = _mm512_sub_epi64(
+            _mm512_add_epi64(aexp, bexp),
+            _mm512_set1_epi64(i64::from(PROD_LSB_BIAS)),
+        );
+        let shift = _mm512_sub_epi64(lsb, anchor_v);
+        add_shifted(&mut pos, &mut neg, q0, q1, q2, q3, shift, sign)?;
+    }
+    let lanes = lanes_to_wide(pos, neg, k != 0)?;
+    let mut out = [SpanAcc {
+        acc: WideAcc::empty(),
+        anchor: 0,
+    }; 8];
+    for lane in 0..8 {
+        out[lane] = SpanAcc {
+            acc: lanes[lane],
+            anchor: anchors[lane],
+        };
+    }
+    Some(out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+unsafe fn add_shifted(
+    pos: &mut [__m512i; 6],
+    neg: &mut [__m512i; 6],
+    p0: __m512i,
+    p1: __m512i,
+    p2: __m512i,
+    p3: __m512i,
+    shift: __m512i,
+    sign: __mmask8,
+) -> Option<()> {
+    let zero = zero8();
+    let neg_shift = _mm512_movepi64_mask(shift);
+    let too_far = _mm512_cmp_epu64_mask(
+        _mm512_set1_epi64(i64::from(SPAN_LIMIT)),
+        shift,
+        _MM_CMPINT_LT,
+    );
+    if neg_shift != 0 || too_far != 0 {
+        return None;
+    }
+    let bits = _mm512_and_si512(shift, _mm512_set1_epi64(63));
+    let words = _mm512_srli_epi64(shift, 6);
+    let inv = _mm512_and_si512(_mm512_sub_epi64(zero, bits), _mm512_set1_epi64(63));
+    let nz = _mm512_cmp_epu64_mask(bits, zero, _MM_CMPINT_NE);
+    let nz_mask = _mm512_maskz_mov_epi64(nz, _mm512_set1_epi64(-1));
+    let s0 = _mm512_sllv_epi64(p0, bits);
+    let s1 = _mm512_or_si512(
+        _mm512_sllv_epi64(p1, bits),
+        _mm512_and_si512(_mm512_srlv_epi64(p0, inv), nz_mask),
+    );
+    let s2 = _mm512_or_si512(
+        _mm512_sllv_epi64(p2, bits),
+        _mm512_and_si512(_mm512_srlv_epi64(p1, inv), nz_mask),
+    );
+    let s3 = _mm512_or_si512(
+        _mm512_sllv_epi64(p3, bits),
+        _mm512_and_si512(_mm512_srlv_epi64(p2, inv), nz_mask),
+    );
+    let s4 = _mm512_and_si512(_mm512_srlv_epi64(p3, inv), nz_mask);
+    let spilled = _mm512_cmpeq_epi64_mask(words, _mm512_set1_epi64(2))
+        & _mm512_cmp_epu64_mask(s4, zero, _MM_CMPINT_NE);
+    if spilled != 0 {
+        return None;
+    }
+    let placed = place_words([s0, s1, s2, s3, s4], words);
+    add_signed6(pos, neg, placed, sign)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+unsafe fn place_words(src: [__m512i; 5], words: __m512i) -> [__m512i; 6] {
+    let zero = zero8();
+    let one = _mm512_set1_epi64(1);
+    let two = _mm512_set1_epi64(2);
+    let m0 = _mm512_cmpeq_epi64_mask(words, zero);
+    let m1 = _mm512_cmpeq_epi64_mask(words, one);
+    let m2 = _mm512_cmpeq_epi64_mask(words, two);
+    let mut out = [zero; 6];
+    for dest in 0..6 {
+        let w0 = if dest < 5 { src[dest] } else { zero };
+        let w1 = if dest == 0 { zero } else { src[dest - 1] };
+        let w2 = if dest < 2 { zero } else { src[dest - 2] };
+        let mixed = _mm512_mask_blend_epi64(m1, _mm512_mask_blend_epi64(m2, zero, w2), w1);
+        out[dest] = _mm512_mask_blend_epi64(m0, mixed, w0);
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+unsafe fn add_signed6(
+    pos: &mut [__m512i; 6],
+    neg: &mut [__m512i; 6],
+    src: [__m512i; 6],
+    sign: __mmask8,
+) -> Option<()> {
+    let mut pos_src = [zero8(); 6];
+    let mut neg_src = [zero8(); 6];
+    for i in 0..6 {
+        pos_src[i] = _mm512_maskz_mov_epi64(!sign, src[i]);
+        neg_src[i] = _mm512_maskz_mov_epi64(sign, src[i]);
+    }
+    add_side(pos, pos_src)?;
+    add_side(neg, neg_src)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn add_side(acc: &mut [__m512i; 6], src: [__m512i; 6]) -> Option<()> {
+    let mut carry = zero8();
+    for i in 0..6 {
+        let (w, c) = adc(acc[i], src[i], carry);
+        acc[i] = w;
+        carry = c;
+    }
+    if _mm512_cmp_epu64_mask(carry, zero8(), _MM_CMPINT_NE) != 0 {
+        None
+    } else {
+        Some(())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+unsafe fn load_normal8(
+    p: *const Binary128,
+) -> (
+    __m512i,
+    __m512i,
+    __m512i,
+    __m512i,
+    __m512i,
+    __m512i,
+    __mmask8,
+) {
+    let raw0 = _mm512_loadu_si512(p.cast::<__m512i>());
+    let raw1 = _mm512_loadu_si512(p.add(4).cast::<__m512i>());
+    let lo_idx = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+    let hi_idx = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+    let lo = _mm512_permutex2var_epi64(raw0, lo_idx, raw1);
+    let hi = _mm512_permutex2var_epi64(raw0, hi_idx, raw1);
+    let frac = _mm512_set1_epi64(0x0000_ffff_ffff_ffffu64 as i64);
+    let hidden = _mm512_set1_epi64(1i64 << 48);
+    let high = _mm512_or_si512(_mm512_and_si512(hi, frac), hidden);
+    let exp = _mm512_srli_epi64(
+        _mm512_and_si512(hi, _mm512_set1_epi64(0x7fff_0000_0000_0000u64 as i64)),
+        48,
+    );
+    let zero_exp = _mm512_cmpeq_epi64_mask(exp, zero8());
+    let special = _mm512_cmpeq_epi64_mask(exp, _mm512_set1_epi64(0x7fff));
+    let ok = !(zero_exp | special);
+    let sign = _mm512_srai_epi64(hi, 63);
+    (lo, high, zero8(), zero8(), sign, exp, ok)
 }
 
 #[cfg(target_arch = "x86_64")]

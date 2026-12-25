@@ -46,6 +46,10 @@ mod lanes;
 mod opt;
 pub mod ordered;
 pub mod ozaki;
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod quick;
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod quick_tables;
 pub mod repro;
 mod scan;
 mod shared;

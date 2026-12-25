@@ -197,6 +197,17 @@ All notable changes to `rgsafemath` will be documented in this file.
 - Prepared SIMD stencil runs write every component of an array-of-structures
   cell.
 - A fused stencil center uses `fma_f64`, so that body builds without `std`.
+- `sqrt`, `abs`, `*` and `/` of a C++ `Interval` with a NaN end return NaN.
+  They dropped the NaN and returned an interval of numbers.
+- `Interval::midpoint` and the C++ `Interval::mid` stay finite for large ends.
+  The C++ comparisons use `mid`, so they order large intervals again.
+- `ErrorClass::rel_bound` uses the full 64-bit count on a 32-bit target.
+  It dropped the high half, and a count of `2^32` had a bound of zero.
+- The backward error of `spd_solve_refine` and `max_rel_residual` of the
+  generalized eigenproblem are zero only for an exact zero residual.
+  They were also zero for a residual that underflowed.
+- The variances of `WelfordState` and the `m2` of `chan_merge` keep a NaN.
+  They turned it into zero.
 
 
 ## [0.13.0] - 2026-12-24

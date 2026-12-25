@@ -125,6 +125,27 @@ int main() {
     CHECK(std::fabs(static_cast<double>(s2 * s2 - rgsafemath::dd64(2.0))) < 1e-30);
     const rgsafemath::Interval iv = rgsafemath::Interval(1.0) / rgsafemath::Interval(3.0);
     CHECK(iv.lo < 1.0 / 3.0 && iv.hi > 1.0 / 3.0);
+    {
+        using rgsafemath::Interval;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const auto all_nan = [](const Interval &v) { return std::isnan(v.lo) && std::isnan(v.hi); };
+        for (const Interval &bad : {Interval(nan), Interval(1.0, nan), Interval(nan, 1.0), Interval(-inf, nan)}) {
+            CHECK(all_nan(sqrt(bad)));
+            CHECK(all_nan(abs(bad)));
+            CHECK(all_nan(bad * Interval(2.0, 3.0)));
+            CHECK(all_nan(Interval(2.0, 3.0) * bad));
+            CHECK(all_nan(bad / Interval(-1.0, 1.0)));
+            CHECK(all_nan(Interval(2.0, 3.0) / bad));
+        }
+        const Interval root = sqrt(Interval(4.0, 9.0));
+        CHECK(root.lo < 2.0 && root.lo > 1.999 && root.hi > 3.0 && root.hi < 3.001);
+        CHECK(sqrt(Interval(-1.0, 4.0)).contains(0.0));
+        CHECK(Interval(1.7e308, 1.75e308).mid() == 1.725e308);
+        CHECK(Interval(-1.75e308, -1.7e308).mid() == -1.725e308);
+        CHECK(Interval(5e-324, 5e-324).mid() == 5e-324);
+        CHECK(Interval(1.7e308, 1.71e308) < Interval(1.75e308, 1.76e308));
+    }
 
     // v0.3.0: f16/bf16 & zero-copy DLPack DLTensor dispatch
     std::vector<uint16_t> f16_max(100, rgsafemath_f64_to_f16(65504.0));

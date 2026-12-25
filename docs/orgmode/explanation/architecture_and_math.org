@@ -369,9 +369,14 @@ If sysfs is unreadable, =compile_time_default= supplies a one-core topology.
 =runtime_cpu_profile= selects Zen 5 AVX-512, AVX2, NEON, or portable tiles.
 Selection uses the detected ISA, not the compiler =-C target-cpu=.
 
-With =std= and more than 16 outputs, =ExactGemmSelect::Auto= queries
-=BayesianDispatcher=.
-One scan of the operands serves the dispatcher and the engine.
+=ExactGemmSelect::Auto= first looks at 64 entries of each operand.
+They tell about how many zeros there are.
+A small product has its certificates before a dispatcher could choose.
+It never asks one, and neither does one with at most 16 outputs.
+With =std=, all others query =BayesianDispatcher=.
+Often certificates should be three times as fast as every engine.
+Then the dispatcher decides with these few entries.
+Otherwise a scan of the operands serves the dispatcher and the engine.
 The default policy is =DispatchPolicy::BayesianLcb=.
 The arms are =BoundedLimb=, =SparsePanel=, =OutputLatticeCrt=, and
 =OutputLatticeLowByte=.
@@ -380,12 +385,14 @@ In =Auto=, =BoundedLimb= certifies as many outputs as it can, and the dense
 engine computes the others.
 CRT and low-byte arms require a positive odd-lattice channel count.
 The operands settle which of these two fits, and only that one competes.
+Its expected time also depends on the vector instructions of the CPU.
 The context is
 =[1, ln(dense), ln(packed), ln(1+bit width), ln(1+channels), ln(1+bytes/L2)]=.
 Here =dense= and =packed= are the expected times of the two engines.
 They are the ones that =Auto= of =gemm_exact_residual= compares.
 For =BoundedLimb=, =dense= is the expected time of the certificates where that
 is shorter.
+For a CRT arm, it is the number that leads to the expected time of that arm.
 The size of the L2 cache comes from a short probe that reads sysfs.
 It does not load =libhwloc=, which takes 80 to 300 ms on a machine with 256
 hardware threads.

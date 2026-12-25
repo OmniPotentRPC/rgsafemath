@@ -560,7 +560,7 @@ Modulus 256 is wrapping byte addition.
 =rgsafemath_mpi_reduce_output_lattice_residues= reduces those bytes.
 The =MPI_Op= is commutative.
 The root rounds only after that reduction.
-Garner reconstruction stays inside the finalize step.
+Only that last step needs all residues of an output.
 
 =goal_cert_gp_posterior= returns outward-rounded Loewner intervals.
 The intervals cover the mean and the variance.

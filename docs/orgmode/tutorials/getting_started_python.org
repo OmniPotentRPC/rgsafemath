@@ -172,6 +172,7 @@ Aliases =analytical_only= and =lcb= are also accepted.
 * Correctly rounded residual
 
 =gemm_exact_residual(a, b, c)= returns =C - A @ B= with one rounding.
+It also certifies most outputs without exact sums.
 Inputs are converted to =float64=.
 Nonfinite values are rejected.
 

@@ -22,14 +22,18 @@ All notable changes to `rgsafemath` will be documented in this file.
     With AVX-512F and DQ they take eight rows at a time.
 
 ### Changed
-- `exact_gemm` with the automatic backend computes most outputs with about twice the working precision.
+- `exact_gemm` with the automatic backend and `gemm_exact_residual` compute most outputs with about twice the working precision.
   A bound for the error certifies that such an output is the exact one, rounded once.
   The exact engines compute only the others, so every bit is the same as before.
-  The other backends do not change.
+- The backends `output_lattice_crt` and `output_lattice_sparse_low_byte` work with the residues for sixteen moduli at a time, and on all threads.
+  A fraction of 128 bits decides how almost every output rounds, so the integer behind it is rarely needed.
+  Their bits are the same as before.
 - `repro_sum` and `repro_dot` certify the rounding of a compensated sum, and need an accumulator only where that fails.
   Their bits are the same as before.
 - The factor behind `spd_solve_refine` and the refinement of eigenpairs takes eight rows and eight columns at a time, with the same bits.
 - With the automatic backend, the dispatcher and the engine share one scan of the operands.
+  There is none where a sample of the entries shows that certificates are far ahead.
+- The scan finds the exact last digit of a set of entries, also where that is a power of two.
 - The Python bindings build with PyO3 0.30 and the `numpy` crate 0.30.
   Rust 1.101 cannot compile the `numpy` crate 0.26 to 0.28 for 64-bit Windows.
 - `crates/rgsafemath-python/Cargo.lock` is tracked, and wheels and source builds of the Python package use it.
@@ -38,6 +42,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `exact_gemm`, `gemm_dot2`, `ozaki2_gemm` and `blue_norm2_rows` return in a forked child process, such as a worker of `multiprocessing` on Linux.
   A child has no threads in its pool, and 0.13.0 waited for them forever.
 - A parallel loop ends when its rows are done, also while threads of the pool are still asleep.
+- `output_lattice_split_k_partial` returns the error `Shape` for a tile with a product that is not on the lattice of the plan.
+  An exact product cannot follow from the residues of such a tile, and no error said so.
+- `output_lattice_finalize_from_residues` and `output_lattice_integer_from_residues` return the error `Shape` for moduli with a common factor and for an impossible lattice exponent.
 
 ## [0.13.0] - 2026-12-24
 

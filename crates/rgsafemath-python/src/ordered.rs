@@ -1,69 +1,140 @@
 // MIT License
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
-use numpy::PyReadonlyArray1;
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
-use rgsafemath_core::{OrderedError, OrderedF64, OrderedOp};
+//! Sums that depend on the positions of the numbers, and not on the order in which they arrive.
 
-fn error(err: OrderedError) -> PyErr {
-    PyValueError::new_err(err.to_string())
+use std::sync::{Mutex, MutexGuard};
+
+use numpy::{PyUntypedArray, PyUntypedArrayMethods};
+use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
+use pyo3::types::PyBytes;
+use rgsafemath_core::{OrderedError, OrderedF64 as State, OrderedOp};
+
+use crate::arguments::{named, value_error};
+use crate::arrays::{integers, run};
+
+/// Reduction of ``length`` numbers in the order of their positions.
+///
+/// The numbers can arrive in any order and in several objects, which ``merge`` puts together.
+/// The result always has the bits of the same tree of operations over the positions 0 to
+/// ``length - 1``. ``operation`` is ``sum``, ``product`` or ``difference``. Only objects with the
+/// same ``stream``, ``length`` and ``operation`` can be merged.
+///
+/// An object can be copied and pickled, and used from several threads.
+///
+/// >>> left, right = rgsafemath.OrderedF64(7, 4), rgsafemath.OrderedF64(7, 4)
+/// >>> left.push(3, 1.0); right.push(1, 1.0); left.push(0, 1e16); right.push(2, -1e16)
+/// >>> left.merge(right)
+/// >>> left.finish() == (1e16 + 1.0) + (-1e16 + 1.0)
+/// True
+#[pyclass(frozen, module = "rgsafemath")]
+pub struct OrderedF64(Mutex<State>);
+
+impl OrderedF64 {
+    fn state(&self, py: Python<'_>) -> MutexGuard<'_, State> {
+        let state = self.0.lock_py_attached(py);
+        state.expect("a panic in another call has left the state undefined")
+    }
 }
 
-/// A binary64 reduction that carries the stable logical positions of its operands.
-#[pyclass(name = "OrderedF64", module = "rgsafemath")]
-pub(super) struct PyOrderedF64(OrderedF64);
+fn error(err: OrderedError) -> PyErr {
+    value_error(err)
+}
+
+/// The argument `name`, an integer of 64 bits without a sign.
+fn word(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u64> {
+    value.extract().map_err(|err| named(value.py(), name, err))
+}
 
 #[pymethods]
-impl PyOrderedF64 {
+impl OrderedF64 {
     #[new]
     #[pyo3(signature = (stream, length, operation="sum"))]
-    fn new(stream: u64, length: u64, operation: &str) -> PyResult<Self> {
-        let op = match operation {
+    fn new(
+        stream: &Bound<'_, PyAny>,
+        length: &Bound<'_, PyAny>,
+        operation: &str,
+    ) -> PyResult<Self> {
+        let operation = match operation {
             "sum" => OrderedOp::Sum,
             "product" => OrderedOp::Product,
             "difference" => OrderedOp::Difference,
             _ => return Err(error(OrderedError::Invalid)),
         };
-        OrderedF64::new(stream, length, op).map(Self).map_err(error)
+        let state = State::new(word(stream, "stream")?, word(length, "length")?, operation);
+        Ok(Self(Mutex::new(state.map_err(error)?)))
     }
 
-    fn push(&mut self, index: u64, value: f64) -> PyResult<()> {
-        self.0.push(index, value).map_err(error)
+    /// Adds the number ``value`` at the position ``index``.
+    fn push(&self, index: &Bound<'_, PyAny>, value: f64) -> PyResult<()> {
+        let position = word(index, "index")?;
+        self.state(index.py()).push(position, value).map_err(error)
     }
 
-    fn push_bits(&mut self, index: u64, bits: u64) -> PyResult<()> {
-        self.0.push_bits(index, bits).map_err(error)
+    /// Adds the number with the given bits at the position ``index``.
+    fn push_bits(&self, index: &Bound<'_, PyAny>, bits: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (position, bits) = (word(index, "index")?, word(bits, "bits")?);
+        self.state(index.py())
+            .push_bits(position, bits)
+            .map_err(error)
     }
 
-    fn push_span_bits(&mut self, start: u64, values: PyReadonlyArray1<'_, u64>) -> PyResult<()> {
-        let bits = values
-            .as_slice()
-            .map_err(|_| PyValueError::new_err("values must be contiguous u64"))?;
-        self.0.push_span_bits(start, bits).map_err(error)
+    /// Adds the numbers with the bits ``values``, a uint64 array, from the position ``start`` on.
+    fn push_span_bits(&self, start: &Bound<'_, PyAny>, values: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (py, start) = (start.py(), word(start, "start")?);
+        if let Ok(array) = values.cast::<PyUntypedArray>()
+            && !array.is_c_contiguous()
+        {
+            return Err(value_error("values must be contiguous"));
+        }
+        let values = integers::<u64>(values, "values")?;
+        let (bits, mut state) = (&values[..], self.state(py));
+        let state = &mut *state;
+        run(py, bits.len().saturating_mul(16), || {
+            state.push_span_bits(start, bits)
+        })
+        .map_err(error)
     }
 
-    fn merge(&mut self, other: &Self) -> PyResult<()> {
-        self.0.merge(&other.0).map_err(error)
+    /// Adds the numbers of ``other``, whose positions must be different.
+    fn merge(&self, py: Python<'_>, other: &Bound<'_, Self>) -> PyResult<()> {
+        // The copy lets two threads merge two objects into each other.
+        let other = other.get().state(py).clone();
+        self.state(py).merge(&other).map_err(error)
     }
 
-    fn finish_bits(&self) -> PyResult<u64> {
-        self.0.finish_bits().map_err(error)
+    /// Bits of the result, for which every position needs a number.
+    fn finish_bits(&self, py: Python<'_>) -> PyResult<u64> {
+        self.state(py).finish_bits().map_err(error)
     }
 
-    fn finish(&self) -> PyResult<f64> {
-        self.0.finish().map_err(error)
+    /// The result, for which every position needs a number.
+    fn finish(&self, py: Python<'_>) -> PyResult<f64> {
+        self.state(py).finish().map_err(error)
     }
 
-    fn block_count(&self) -> usize {
-        self.0.block_count()
+    /// Number of partial results that the object stores.
+    fn block_count(&self, py: Python<'_>) -> usize {
+        self.state(py).block_count()
     }
 
+    /// The object as bytes, the same on every machine.
     fn to_wire<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        Ok(PyBytes::new(py, &self.0.to_wire().map_err(error)?))
+        let bytes = self.state(py).to_wire().map_err(error)?;
+        Ok(PyBytes::new(py, &bytes))
     }
 
+    /// The object that ``to_wire`` has turned into ``data``.
     #[staticmethod]
     fn from_wire(data: &[u8]) -> PyResult<Self> {
-        OrderedF64::from_wire(data).map(Self).map_err(error)
+        Ok(Self(Mutex::new(State::from_wire(data).map_err(error)?)))
+    }
+
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyBytes>,))> {
+        let from_wire = slf.get_type().getattr("from_wire")?;
+        Ok((from_wire, (slf.get().to_wire(slf.py())?,)))
     }
 }

@@ -1,0 +1,450 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
+//! Eigenvalues, linear systems and bases. A matrix is a 2-D array.
+
+use numpy::IntoPyArray;
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::*;
+use pyo3::types::PyTuple;
+use rgsafemath_core::{ExactGevError, GevRefineReport};
+
+use crate::arguments::{count, nonnegative, refused, value_error};
+use crate::arrays::{
+    Array, Numbers, Output, Vector, addresses, check_memory, new_array, product_work, reals, run,
+};
+
+/// Angles in radians between the spaces that the columns of ``q_a`` and of ``q_b`` span.
+///
+/// The columns of each matrix are orthogonal and have the length 1. The angles are in ascending
+/// order, one for each column of the matrix that has fewer.
+///
+/// >>> rgsafemath.subspace_angles_rad([[1.0], [0.0]], [[0.0], [1.0]])
+/// array([1.57079633])
+#[pyfunction]
+pub fn subspace_angles_rad<'py>(
+    q_a: &Bound<'py, PyAny>,
+    q_b: &Bound<'py, PyAny>,
+) -> PyResult<Vector<'py>> {
+    let py = q_a.py();
+    let (q_a, q_b) = (reals(q_a, "q_a")?, reals(q_b, "q_b")?);
+    let ((m, k), (rows, n)) = (q_a.matrix("q_a")?, q_b.matrix("q_b")?);
+    if rows != m {
+        return Err(value_error(format!(
+            "q_a and q_b must have the same number of rows, got {m} and {rows}"
+        )));
+    }
+    if m != 0 {
+        check_memory(py, &[k, n])?;
+    }
+    let (a, b) = (&q_a[..], &q_b[..]);
+    let angles = run(py, product_work(16, [m, k, n]), || {
+        rgsafemath_core::subspace_angles_rad(&transposed(a, m, k), &transposed(b, m, n), m, k, n)
+    });
+    Ok(angles.into_pyarray(py))
+}
+
+/// Scales the rows and the columns of ``a`` until the largest magnitude in each is near 1.
+///
+/// Returns ``(scaled, rows, columns, iterations)``. Up to rounding, ``scaled`` is
+/// ``rows[:, None] * a * columns``. The iteration ends if the largest magnitudes differ from 1 by
+/// at most ``tol``, or after ``max_iters`` steps.
+///
+/// >>> scaled, rows, columns, iterations = rgsafemath.ruiz_equilibrate([[4.0, 0.0], [0.0, 1.0]])
+/// >>> scaled
+/// array([[1., 0.],
+///        [0., 1.]])
+#[pyfunction]
+#[pyo3(signature = (a, max_iters=100, tol=1e-12))]
+pub fn ruiz_equilibrate<'py>(
+    a: &Bound<'py, PyAny>,
+    max_iters: i64,
+    tol: f64,
+) -> PyResult<(Array<'py>, Vector<'py>, Vector<'py>, usize)> {
+    let py = a.py();
+    let max_iters = count(max_iters, "max_iters")?;
+    let a = reals(a, "a")?;
+    let (m, n) = a.matrix("a")?;
+    let mut scaled = Output::new(py, &[m, n])?;
+    let (a, elements) = (&a[..], scaled.elements());
+    let (rows, columns, iterations) = run(py, a.len().saturating_mul(32), || {
+        elements.copy_from_slice(a);
+        rgsafemath_core::ruiz_equilibrate_with_iters(elements, m, n, max_iters, tol)
+    });
+    let (rows, columns) = (rows.into_pyarray(py), columns.into_pyarray(py));
+    Ok((scaled.finish()?, rows, columns, iterations))
+}
+
+/// Orthonormal basis of the columns of ``q``.
+///
+/// Returns ``(basis, rank)``. ``basis`` has the shape of ``q``. A column of ``q`` that depends on
+/// the ones before it gives a column of zeros, and ``rank`` counts the others.
+///
+/// >>> basis, rank = rgsafemath.mgs2_reorthogonalize([[3.0, 0.0], [4.0, 0.0]])
+/// >>> basis
+/// array([[0.6, 0. ],
+///        [0.8, 0. ]])
+/// >>> rank
+/// 1
+#[pyfunction]
+pub fn mgs2_reorthogonalize<'py>(q: &Bound<'py, PyAny>) -> PyResult<(Array<'py>, usize)> {
+    let py = q.py();
+    let q = reals(q, "q")?;
+    let (m, k) = q.matrix("q")?;
+    let q = &q[..];
+    let (basis, rank) = run(py, product_work(16, [m, k, k]), || {
+        let mut columns = transposed(q, m, k);
+        let rank = rgsafemath_core::mgs2_reorthogonalize(&mut columns, m, k);
+        (transposed(&columns, k, m), rank)
+    });
+    Ok((new_array(py, &[m, k], basis)?, rank))
+}
+
+/// ``a @ x - b @ x @ diag(lam)``, each element rounded once from its exact value.
+///
+/// ``a`` and ``b`` are ``(n, n)`` matrices. The columns of the ``(n, m)`` matrix ``x`` are
+/// approximate eigenvectors for the ``m`` eigenvalues ``lam``. ``out`` is an array for the result.
+///
+/// >>> rgsafemath.sym_gev_exact_residual([[2.0]], [[1.0]], [[3.0]], [1.5])
+/// array([[1.5]])
+#[pyfunction]
+#[pyo3(signature = (a, b, x, lam, *, out=None))]
+pub fn sym_gev_exact_residual<'py>(
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    lam: &Bound<'py, PyAny>,
+    out: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Array<'py>> {
+    let py = a.py();
+    let (a, b, x, lam) = (
+        reals(a, "a")?,
+        reals(b, "b")?,
+        reals(x, "x")?,
+        reals(lam, "lam")?,
+    );
+    let n = same_square(&a, &b)?;
+    let m = vectors(&x, &lam, n)?;
+    let (a, b, x, lam) = (&a[..], &b[..], &x[..], &lam[..]);
+    let inputs = [addresses(a), addresses(b), addresses(x), addresses(lam)];
+    let mut result = Output::place(py, out, &[n, m], &inputs)?;
+    let residual = result.elements();
+    run(py, product_work(8, [n, n, m]), || {
+        rgsafemath_core::sym_gev_exact_residual(a, b, x, lam, n, m, residual)
+    })
+    .map_err(|err| failed(err, &[("a", a), ("b", b), ("x", x), ("lam", lam)]))?;
+    result.finish()
+}
+
+/// Rayleigh quotient of the vector ``x`` for the ``(n, n)`` matrices ``a`` and ``b``.
+///
+/// Returns ``(quotient, x @ a @ x, x @ b @ x)``, each from exact sums. ``x @ b @ x`` must be
+/// positive.
+///
+/// >>> rgsafemath.sym_gev_exact_rayleigh([[1.0, 0.0], [0.0, 3.0]], np.eye(2), [1.0, 1.0])
+/// (2.0, 4.0, 2.0)
+#[pyfunction]
+pub fn sym_gev_exact_rayleigh(
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+) -> PyResult<(f64, f64, f64)> {
+    let py = a.py();
+    let (a, b, x) = (reals(a, "a")?, reals(b, "b")?, reals(x, "x")?);
+    let n = same_square(&a, &b)?;
+    x.check_len("x", n)?;
+    let (a, b, x) = (&a[..], &b[..], &x[..]);
+    run(py, product_work(8, [n, n, 1]), || {
+        rgsafemath_core::sym_gev_exact_rayleigh(a, b, x, n)
+    })
+    .map_err(|err| failed(err, &[("a", a), ("b", b), ("x", x)]))
+}
+
+/// Makes the columns of ``x`` orthonormal in the inner product ``v @ b @ w``.
+///
+/// ``b`` is a symmetric positive definite ``(n, n)`` matrix, and ``x`` has the shape ``(n, m)``.
+/// Returns ``(basis, error)``, where ``error`` is the largest magnitude of an element of
+/// ``basis.T @ b @ basis - np.eye(m)``.
+///
+/// >>> basis, error = rgsafemath.sym_gev_b_orthonormalize([[4.0]], [[3.0]])
+/// >>> basis
+/// array([[0.5]])
+#[pyfunction]
+pub fn sym_gev_b_orthonormalize<'py>(
+    b: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+) -> PyResult<(Array<'py>, f64)> {
+    let py = b.py();
+    let (b, x) = (reals(b, "b")?, reals(x, "x")?);
+    let (n, (_, m)) = (b.square("b")?, x.matrix("x")?);
+    x.check_shape("x", &[n, m])?;
+    let (b, x) = (&b[..], &x[..]);
+    let (basis, error) = run(py, product_work(64, [n, n, m]), || {
+        let mut columns = transposed(x, n, m);
+        // A symmetric matrix is the same in both orders.
+        rgsafemath_core::sym_gev_b_orthonormalize_colmajor(b, &mut columns, n, m)
+            .map(|error| (transposed(&columns, m, n), error))
+    })
+    .map_err(|err| failed(err, &[("b", b), ("x", x)]))?;
+    Ok((new_array(py, &[n, m], basis)?, error))
+}
+
+/// The dictionary that describes improved eigenvalues and eigenvectors.
+#[derive(IntoPyObject)]
+pub struct Refined<'py> {
+    x: Array<'py>,
+    lam: Vector<'py>,
+    iters_used: usize,
+    max_rel_residual: f64,
+    max_b_orth_err: f64,
+    weyl_eig_bounds: Vector<'py>,
+    kato_temple_bounds: Vector<'py>,
+    converged: bool,
+}
+
+/// Improves approximate eigenvalues and eigenvectors of ``a @ x = lam * b @ x``.
+///
+/// ``a`` is a symmetric and ``b`` a symmetric positive definite ``(n, n)`` matrix. The columns of
+/// the ``(n, m)`` matrix ``x`` belong to the ``m`` numbers ``lam``. At most ``max_iters`` steps
+/// run, until the relative residuals are at most ``tol``.
+///
+/// Returns a dictionary with these entries:
+///
+/// - ``x`` and ``lam``: the improved vectors and values,
+/// - ``iters_used``: the number of steps,
+/// - ``max_rel_residual``: the largest relative residual,
+/// - ``max_b_orth_err``: the largest magnitude of an element of ``x.T @ b @ x - np.eye(m)``,
+/// - ``weyl_eig_bounds`` and ``kato_temple_bounds``: two bounds of the error of each value,
+/// - ``converged``: whether every vector meets ``tol``.
+///
+/// >>> a, b = np.diag([1.0, 3.0]), np.eye(2)
+/// >>> refined = rgsafemath.sym_gev_subset_refine(a, b, x=[[1.0], [0.01]], lam=[1.1])
+/// >>> refined["lam"]
+/// array([1.])
+/// >>> refined["converged"]
+/// True
+#[pyfunction]
+#[pyo3(signature = (a, b, x, lam, max_iters=4, tol=1e-13))]
+pub fn sym_gev_subset_refine<'py>(
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    lam: &Bound<'py, PyAny>,
+    max_iters: i64,
+    tol: f64,
+) -> PyResult<Refined<'py>> {
+    let (max_iters, tol) = (count(max_iters, "max_iters")?, nonnegative(tol, "tol")?);
+    let (a, b, x, lam) = (
+        reals(a, "a")?,
+        reals(b, "b")?,
+        reals(x, "x")?,
+        reals(lam, "lam")?,
+    );
+    let n = same_square(&a, &b)?;
+    let (a, b) = (&a[..], &b[..]);
+    refine(n, &x, &lam, &[("a", a), ("b", b)], |x, lam, m| {
+        rgsafemath_core::sym_gev_subset_refine(a, b, x, lam, n, m, max_iters, tol)
+    })
+}
+
+/// ``sym_gev_subset_refine`` for a ``b`` that has the matrix ``s11`` twice on its diagonal.
+///
+/// ``s11`` has the shape ``(n / 2, n / 2)``, and the rest of ``b`` is zero. ``l11`` is the lower
+/// Cholesky factor of ``diag(d_scale) @ s11 @ diag(d_scale)`` with ``n / 2`` positive numbers
+/// ``d_scale``. The result is a dictionary like that of ``sym_gev_subset_refine``.
+///
+/// >>> a, one = np.diag([1.0, 3.0]), [[1.0]]
+/// >>> refined = rgsafemath.sym_gev_subset_refine_block2(
+/// ...     a, s11=one, l11=one, d_scale=[1.0], x=[[1.0], [0.01]], lam=[1.1])
+/// >>> refined["lam"]
+/// array([1.])
+#[pyfunction]
+#[pyo3(signature = (a, s11, l11, d_scale, x, lam, max_iters=4, tol=1e-13))]
+#[allow(clippy::too_many_arguments)]
+pub fn sym_gev_subset_refine_block2<'py>(
+    a: &Bound<'py, PyAny>,
+    s11: &Bound<'py, PyAny>,
+    l11: &Bound<'py, PyAny>,
+    d_scale: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    lam: &Bound<'py, PyAny>,
+    max_iters: i64,
+    tol: f64,
+) -> PyResult<Refined<'py>> {
+    let (max_iters, tol) = (count(max_iters, "max_iters")?, nonnegative(tol, "tol")?);
+    let (a, s11, l11) = (reals(a, "a")?, reals(s11, "s11")?, reals(l11, "l11")?);
+    let (d_scale, x, lam) = (
+        reals(d_scale, "d_scale")?,
+        reals(x, "x")?,
+        reals(lam, "lam")?,
+    );
+    let half = s11.square("s11")?;
+    let n = 2 * half;
+    a.check_shape("a", &[n, n])?;
+    l11.check_shape("l11", &[half, half])?;
+    d_scale.check_len("d_scale", half)?;
+    let (a, s, l, d) = (&a[..], &s11[..], &l11[..], &d_scale[..]);
+    let inputs = [("a", a), ("s11", s), ("l11", l), ("d_scale", d)];
+    refine(n, &x, &lam, &inputs, |x, lam, m| {
+        let l = transposed(l, half, half);
+        let mut columns = transposed(x, n, m);
+        let report = rgsafemath_core::sym_gev_subset_refine_block2_colmajor(
+            a,
+            s,
+            &l,
+            d,
+            &mut columns,
+            lam,
+            half,
+            m,
+            max_iters,
+            tol,
+        )?;
+        x.copy_from_slice(&transposed(&columns, m, n));
+        Ok(report)
+    })
+}
+
+/// Improves all eigenvalues and eigenvectors of ``a @ x = lam * b @ x`` at once.
+///
+/// The arguments are those of ``sym_gev_subset_refine`` with an ``(n, n)`` matrix ``x`` and ``n``
+/// numbers ``lam``. The result is a dictionary like that of ``sym_gev_subset_refine``.
+///
+/// >>> a, b = np.diag([1.0, 3.0]), np.eye(2)
+/// >>> x = [[1.0, -0.01], [0.01, 1.0]]
+/// >>> refined = rgsafemath.ogita_aishima_sygev_refine(a, b, x, lam=[1.1, 2.9])
+/// >>> refined["lam"]
+/// array([1., 3.])
+#[pyfunction]
+#[pyo3(signature = (a, b, x, lam, max_iters=8, tol=1e-13))]
+pub fn ogita_aishima_sygev_refine<'py>(
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    lam: &Bound<'py, PyAny>,
+    max_iters: i64,
+    tol: f64,
+) -> PyResult<Refined<'py>> {
+    let (max_iters, tol) = (count(max_iters, "max_iters")?, nonnegative(tol, "tol")?);
+    let (a, b, x, lam) = (
+        reals(a, "a")?,
+        reals(b, "b")?,
+        reals(x, "x")?,
+        reals(lam, "lam")?,
+    );
+    let n = same_square(&a, &b)?;
+    x.check_shape("x", &[n, n])?;
+    let (a, b) = (&a[..], &b[..]);
+    refine(n, &x, &lam, &[("a", a), ("b", b)], |x, lam, n| {
+        rgsafemath_core::ogita_aishima_sygev_refine(a, b, x, lam, n, max_iters, tol)
+    })
+}
+
+/// Solution ``x`` of ``a @ x = b`` for a symmetric positive definite ``(n, n)`` matrix ``a``.
+///
+/// ``b`` has the shape ``(n,)`` or ``(n, m)``. A Cholesky factor gives a first solution, and at
+/// most ``max_iters`` steps with exact residuals improve it until its error is at most ``tol``.
+///
+/// Returns ``(x, iterations, error)``. ``x`` has the shape of ``b``. ``error`` is the size of the
+/// smallest relative change of the elements of ``a`` and ``b`` that makes ``x`` exact.
+///
+/// >>> x, iterations, error = rgsafemath.spd_solve_refine([[4.0, 1.0], [1.0, 3.0]], [6.0, 7.0])
+/// >>> x
+/// array([1., 2.])
+#[pyfunction]
+#[pyo3(signature = (a, b, max_iters=4, tol=1e-14))]
+pub fn spd_solve_refine<'py>(
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    max_iters: i64,
+    tol: f64,
+) -> PyResult<(Array<'py>, usize, f64)> {
+    let py = a.py();
+    let (max_iters, tol) = (count(max_iters, "max_iters")?, nonnegative(tol, "tol")?);
+    let (a, b) = (reals(a, "a")?, reals(b, "b")?);
+    let n = a.square("a")?;
+    let m = match *b.shape() {
+        [rows] if rows == n => 1,
+        [rows, columns] if rows == n => columns,
+        ref shape => {
+            return Err(value_error(format!(
+                "b must have the shape ({n},) or ({n}, m), got {}",
+                PyTuple::new(py, shape)?
+            )));
+        }
+    };
+    let mut solution = Output::new(py, b.shape())?;
+    let (a, b, x) = (&a[..], &b[..], solution.elements());
+    let (iterations, error) = run(py, product_work(1, [n, n, n.saturating_add(m)]), || {
+        x.fill(0.0);
+        rgsafemath_core::spd_solve_refine(a, b, x, n, m, max_iters, tol)
+    })
+    .map_err(|err| failed(err, &[("a", a), ("b", b)]))?;
+    Ok((solution.finish()?, iterations, error))
+}
+
+/// Runs `kernel` on copies of the vectors `x` and the values `lam`, and describes the result.
+fn refine<'py>(
+    n: usize,
+    x: &Numbers<'py, f64>,
+    lam: &Numbers<'py, f64>,
+    matrices: &[(&str, &[f64])],
+    kernel: impl FnOnce(&mut [f64], &mut [f64], usize) -> Result<GevRefineReport, ExactGevError> + Send,
+) -> PyResult<Refined<'py>> {
+    let py = x.py();
+    let m = vectors(x, lam, n)?;
+    let (mut improved_x, mut improved_lam) = (x.to_vec(), lam.to_vec());
+    let report = run(py, product_work(64, [n, n, m]), || {
+        kernel(&mut improved_x, &mut improved_lam, m)
+    })
+    .map_err(|err| {
+        failed(
+            err,
+            &[matrices, &[("x", &x[..]), ("lam", &lam[..])]].concat(),
+        )
+    })?;
+    Ok(Refined {
+        x: new_array(py, &[n, m], improved_x)?,
+        lam: improved_lam.into_pyarray(py),
+        iters_used: report.iters_used,
+        max_rel_residual: report.max_rel_residual,
+        max_b_orth_err: report.max_b_orth_err,
+        weyl_eig_bounds: report.weyl_eig_bounds.into_pyarray(py),
+        kato_temple_bounds: report.kato_temple_bounds.into_pyarray(py),
+        converged: report.converged,
+    })
+}
+
+/// The number of rows of the square matrices `a` and `b`, which have the same shape.
+fn same_square(a: &Numbers<'_, f64>, b: &Numbers<'_, f64>) -> PyResult<usize> {
+    let n = a.square("a")?;
+    b.check_shape("b", &[n, n])?;
+    Ok(n)
+}
+
+/// The number of columns of `x`, which has `n` rows, and of values `lam`.
+fn vectors(x: &Numbers<'_, f64>, lam: &Numbers<'_, f64>, n: usize) -> PyResult<usize> {
+    let (_, m) = x.matrix("x")?;
+    x.check_shape("x", &[n, m])?;
+    lam.check_len("lam", m)?;
+    Ok(m)
+}
+
+/// The columns, one after the other, of a matrix whose rows are one after the other in `elements`.
+fn transposed(elements: &[f64], rows: usize, columns: usize) -> Vec<f64> {
+    let mut transposed = Vec::with_capacity(elements.len());
+    for j in 0..columns {
+        transposed.extend((0..rows).map(|i| elements[i * columns + j]));
+    }
+    transposed
+}
+
+/// The Python error for `err`. A breakdown of the computation is a `RuntimeError`.
+fn failed(err: ExactGevError, inputs: &[(&str, &[f64])]) -> PyErr {
+    match err {
+        ExactGevError::PivotBreakdown(_) | ExactGevError::NotConverged => {
+            PyRuntimeError::new_err(err.to_string())
+        }
+        _ => refused(err, inputs),
+    }
+}

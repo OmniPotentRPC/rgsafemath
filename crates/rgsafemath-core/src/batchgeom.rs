@@ -1,9 +1,18 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
 //! Batch distance and wrap arithmetic for linkcell and minimage.
 //!
-//! `open_dist2_many` is the open squared Euclidean distance from one point
-//! to packed rows. `wrap_many` is the fractional minimum-image wrap of
-//! packed differences. Both keep the plain rounded products of the
-//! libraries that call them, eight lanes at a time on AVX-512F.
+//! Every function stores the bits of a plain loop over its rows on every CPU and in every
+//! build. With AVX-512F and DQ it takes eight rows at a time.
+//!
+//! # Orthorhombic images
+//!
+//! An axis folds a difference `d` to `d - L floor(d / L + 1/2)`, and one step of `L` more if
+//! that is outside `[-L/2, L/2)`. For more than two boxes the product is rounded, so the bits
+//! of the result depend on the image that the quotient names. The vector kernels take
+//! `d (1 / L)` instead of `d / L`. Both name the same image unless the folded length is next
+//! to half a box, and rows with such a length are divided after all.
 
 /// Open squared Euclidean distances from `p` to each row of `qs`.
 ///
@@ -133,69 +142,26 @@ pub const fn open_pair_distances_on_lanes(n: usize) -> bool {
 #[inline]
 pub fn dist2_ortho_pairs(l: [f64; 3], ps: &[[f64; 3]], qs: &[[f64; 3]], out: &mut [f64]) {
     let n = ps.len().min(qs.len()).min(out.len());
+    let (ps, qs, out) = (&ps[..n], &qs[..n], &mut out[..n]);
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if have_avx512() {
-        if n == 2 || n == 3 {
-            // Safety: runtime check confirmed AVX-512F and DQ, and n is 2 or 3.
-            if unsafe { avx512::dist2_ortho_tiny(l, &ps[..n], &qs[..n], &mut out[..n]) } {
-                return;
-            }
-        }
-        let (ps, qs) = (&ps[..n], &qs[..n]);
-        lanes_and_rows(
-            l,
-            &mut out[..n],
-            |k| {
-                [
-                    qs[k][0] - ps[k][0],
-                    qs[k][1] - ps[k][1],
-                    qs[k][2] - ps[k][2],
-                ]
-            },
-            // Safety: runtime check confirmed AVX-512F and DQ.
-            |out, i| unsafe { avx512::dist2_ortho_pairs(l[0], l[1], l[2], ps, qs, out, i) },
-        );
-        return;
-    }
-    for k in 0..n {
-        let d = [
-            qs[k][0] - ps[k][0],
-            qs[k][1] - ps[k][1],
-            qs[k][2] - ps[k][2],
-        ];
-        out[k] = dist2_ortho_one(l, d);
-    }
-}
-
-/// Squared orthorhombic distances of the differences `d(k)`. `lanes(out, i)`
-/// starts at row `i` and returns the first row of a group of eight it leaves
-/// to the scalar form, or the length of `out`. Those rows run here, outside
-/// the vector function, so none of its constants has to outlive a call.
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[inline(always)]
-fn lanes_and_rows(
-    l: [f64; 3],
-    out: &mut [f64],
-    d: impl Fn(usize) -> [f64; 3],
-    lanes: impl Fn(&mut [f64], usize) -> usize,
-) {
-    let n = out.len();
-    if n < 3 {
-        for (k, o) in out.iter_mut().enumerate() {
-            *o = dist2_ortho_row(l, d(k));
-        }
-        return;
-    }
-    let mut i = lanes(out, 0);
-    while i < n {
-        let end = n.min(i + 8);
-        for (k, o) in out.iter_mut().enumerate().take(end).skip(i) {
-            *o = dist2_ortho_one(l, d(k));
-        }
-        if end == n {
+    if n >= 2 && have_avx512() {
+        // Safety: runtime check confirmed AVX-512F and DQ, and n is 2 or 3.
+        if n <= 3 && unsafe { avx512::dist2_ortho_tiny(l, ps, qs, out) } {
             return;
         }
-        i = lanes(out, end);
+        if n >= 3 {
+            // Safety: runtime check confirmed AVX-512F and DQ, and the lengths agree.
+            unsafe { avx512::dist2_ortho_pairs(l[0], l[1], l[2], ps, qs, out) };
+            return;
+        }
+    }
+    for ((p, q), out) in ps.iter().zip(qs).zip(out) {
+        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        *out = if n < 3 {
+            dist2_ortho_row(l, d)
+        } else {
+            dist2_ortho_one(l, d)
+        };
     }
 }
 
@@ -264,21 +230,20 @@ pub fn wrap_ortho_many(l: [f64; 3], diffs: &[[f64; 3]], out: &mut [[f64; 3]]) {
 #[inline]
 pub fn dist2_ortho_many(l: [f64; 3], p: [f64; 3], qs: &[[f64; 3]], out: &mut [f64]) {
     let n = qs.len().min(out.len());
+    let (qs, out) = (&qs[..n], &mut out[..n]);
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if have_avx512() {
-        let qs = &qs[..n];
-        lanes_and_rows(
-            l,
-            &mut out[..n],
-            |k| [qs[k][0] - p[0], qs[k][1] - p[1], qs[k][2] - p[2]],
-            // Safety: runtime check confirmed AVX-512F and DQ.
-            |out, i| unsafe { avx512::dist2_ortho_many(l[0], l[1], l[2], &p, qs, out, i) },
-        );
+    if n >= 3 && have_avx512() {
+        // Safety: runtime check confirmed AVX-512F and DQ, and the lengths agree.
+        unsafe { avx512::dist2_ortho_many(l[0], l[1], l[2], &p, qs, out) };
         return;
     }
-    for k in 0..n {
-        let d = [qs[k][0] - p[0], qs[k][1] - p[1], qs[k][2] - p[2]];
-        out[k] = dist2_ortho_one(l, d);
+    for (q, out) in qs.iter().zip(out) {
+        let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        *out = if n < 3 {
+            dist2_ortho_row(l, d)
+        } else {
+            dist2_ortho_one(l, d)
+        };
     }
 }
 
@@ -366,27 +331,28 @@ fn dist2_ortho_one(l: [f64; 3], d: [f64; 3]) -> f64 {
     (w[0] * w[0] + w[1] * w[1]) + w[2] * w[2]
 }
 
-/// [`dist2_ortho_one`] without a branch on the image: `|d| - L n` with
-/// `n = trunc(|d| (1 / L) + 1/2)`, the arithmetic of
-/// the eight-lane kernel past its first form. Beyond a million boxes, or
-/// for a NaN, it takes [`dist2_ortho_one`].
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
+/// From this many boxes on, a reciprocal no longer names the image of a division.
+const LANE_IMAGES: f64 = 524_288.0;
+
+/// Below [`LANE_IMAGES`] boxes, `a / L` and `a (1 / L)` round to the same integer if the
+/// folded length is at most this many boxes. Their errors are below `2^-31` boxes.
+const SAME_IMAGE: f64 = 0.5 - 1.0 / 1_048_576.0;
+
+/// [`dist2_ortho_one`] without a branch on the image, by the arithmetic of the eight-lane
+/// kernel past two boxes. Where that may name another image it takes [`dist2_ortho_one`].
 #[inline(always)]
 fn dist2_ortho_row(l: [f64; 3], d: [f64; 3]) -> f64 {
     let r = [1.0 / l[0], 1.0 / l[1], 1.0 / l[2]];
-    let a = [d[0].abs(), d[1].abs(), d[2].abs()];
-    let near = (a[0] < 1.0e6 * l[0]) & (a[1] < 1.0e6 * l[1]) & (a[2] < 1.0e6 * l[2]);
-    if !near {
-        return dist2_ortho_one(l, d);
-    }
-    let mut w = [0.0; 3];
+    let (mut w, mut same) = ([0.0; 3], true);
     for k in 0..3 {
-        let image = (a[k] * r[k] + 0.499_999_999_999_999_94) as i64 as f64;
-        // The quotient rounds, so next to half a box it may name the longer
-        // of two images. The other one is then the shorter.
-        let v = (a[k] - l[k] * image).abs();
-        let next = l[k] - v;
-        w[k] = if next < v { next } else { v };
+        let a = d[k].abs();
+        // The conversion saturates, and the comparison below then fails.
+        let image = (a * r[k] + 0.499_999_999_999_999_94) as i64 as f64;
+        w[k] = (a - l[k] * image).abs();
+        same &= (a < LANE_IMAGES * l[k]) & (w[k] <= SAME_IMAGE * l[k]);
+    }
+    if !same {
+        return dist2_ortho_one(l, d);
     }
     (w[0] * w[0] + w[1] * w[1]) + w[2] * w[2]
 }
@@ -445,31 +411,20 @@ fn wrap_one(h: &[[f64; 3]; 3], hinv: &[[f64; 3]; 3], d: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[inline(always)]
 fn have_avx512() -> bool {
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    {
-        std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512dq")
-    }
-    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-    {
-        false
-    }
+    std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512dq")
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod avx512 {
+    use super::{LANE_IMAGES, SAME_IMAGE};
     use core::arch::x86_64::*;
 
     type V = __m512d;
     type M = __mmask8;
 
-    /// `|d| / L` at or above this leaves the vector orthorhombic form, whose
-    /// `d * (1 / L)` no longer names the image the scalar division names.
-    const FAST_IMAGES: f64 = 1.0e6;
-    /// The power of two below [`FAST_IMAGES`], where the orthorhombic
-    /// distances leave the vector form.
-    const LANE_IMAGES: i64 = 1 << 19;
     /// Sizes whose distance matrix is written by mirrored tiles. Below, the
     /// transposes cost more than the square roots they save; above, the
     /// matrix leaves the second-level cache and the strided writes miss.
@@ -661,28 +616,21 @@ mod avx512 {
         }
     }
 
-    /// A lane is a full `scale` boxes long, or NaN.
+    /// A lane of `d` is as long as that of `most` or longer, or NaN.
     #[target_feature(enable = "avx512f,avx512dq")]
     #[inline]
-    fn past(l: [V; 3], scale: f64, d: [V; 3]) -> bool {
-        let s = _mm512_set1_pd(scale);
+    fn past(most: [V; 3], d: [V; 3]) -> bool {
         let mut over = 0;
         for k in 0..3 {
-            over |= _mm512_cmp_pd_mask::<_CMP_NLT_UQ>(_mm512_abs_pd(d[k]), _mm512_mul_pd(l[k], s));
+            over |= _mm512_cmp_pd_mask::<_CMP_NLT_UQ>(_mm512_abs_pd(d[k]), most[k]);
         }
         over != 0
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq")]
-    #[inline]
-    fn recip(l: [f64; 3]) -> [V; 3] {
-        splat([1.0 / l[0], 1.0 / l[1], 1.0 / l[2]])
     }
 
     /// Two or three orthorhombic pairs, each row in one 256-bit register
     /// laid out as [x, y, z, z]. Inside two boxes the near form is used, and
     /// past them the image form, as in the wide kernels. Returns false when a
-    /// row is LANE_IMAGES boxes long or more, or NaN, and then stores nothing.
+    /// row has to be divided, and the caller then stores all rows.
     #[target_feature(enable = "avx512f,avx512dq")]
     #[inline]
     pub(super) unsafe fn dist2_ortho_tiny(
@@ -695,7 +643,7 @@ mod avx512 {
             let n = ps.len();
             let lv = _mm256_setr_pd(l[0], l[1], l[2], l[2]);
             let rv = _mm256_setr_pd(1.0 / l[0], 1.0 / l[1], 1.0 / l[2], 1.0 / l[2]);
-            let lim = _mm256_set1_pd(LANE_IMAGES as f64);
+            let lim = _mm256_set1_pd(LANE_IMAGES);
             let two = _mm256_set1_pd(2.0);
             let half = _mm256_set1_pd(0.499_999_999_999_999_94);
             let sign = _mm256_set1_pd(-0.0);
@@ -735,14 +683,18 @@ mod avx512 {
                         _mm256_min_pd(two_l, _mm256_min_pd(_mm256_andnot_pd(sign, one), ai)),
                     );
                 }
-            } else {
-                for (i, (&ai, &qi)) in a.iter().zip(q.iter()).enumerate().take(n) {
-                    let t = _mm256_add_pd(qi, half);
-                    let image = _mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(t);
-                    store(i, _mm256_sub_pd(ai, _mm256_mul_pd(lv, image)));
-                }
+                return true;
             }
-            true
+            let most = _mm256_mul_pd(lv, _mm256_set1_pd(SAME_IMAGE));
+            let mut same = true;
+            for (i, (&ai, &qi)) in a.iter().zip(q.iter()).enumerate().take(n) {
+                let t = _mm256_add_pd(qi, half);
+                let image = _mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(t);
+                let w = _mm256_andnot_pd(sign, _mm256_sub_pd(ai, _mm256_mul_pd(lv, image)));
+                same &= _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LE_OQ>(w, most)) == 0xf;
+                store(i, w);
+            }
+            same
         }
     }
 
@@ -773,11 +725,12 @@ mod avx512 {
     }
 
     /// Squared orthorhombic distances of `a = |d|` at any image, `a - L n`
-    /// with `n = trunc(q + 1/2)` for `q = a (1 / L)`. `None` when a row is
-    /// [`LANE_IMAGES`] boxes long or more, or NaN.
+    /// with `n = trunc(q + 1/2)` for `q = a (1 / L)`. `most` is [`SAME_IMAGE`]
+    /// boxes. `None` when a row has to be divided: it is folded to more than
+    /// that, is [`LANE_IMAGES`] boxes long or more, or NaN.
     #[target_feature(enable = "avx512f,avx512dq")]
     #[inline]
-    fn image_dist2(l: [V; 3], a: [V; 3], q: [V; 3]) -> Option<V> {
+    fn image_dist2(l: [V; 3], most: [V; 3], a: [V; 3], q: [V; 3]) -> Option<V> {
         // Added to 2^52 and rounded down, a quotient leaves its image number
         // in the low bits, so one comparison bounds the three axes.
         let shift = _mm512_set1_pd(INTEGRAL);
@@ -785,13 +738,54 @@ mod avx512 {
             let q = _mm512_add_pd(q, _mm512_set1_pd(0.499_999_999_999_999_94));
             _mm512_add_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(q, shift)
         });
-        let most = _mm512_set1_epi64(INTEGRAL.to_bits() as i64 + LANE_IMAGES);
-        if _mm512_cmpge_epu64_mask(any(n), most) != 0 {
+        let last = _mm512_set1_epi64(INTEGRAL.to_bits() as i64 + LANE_IMAGES as i64);
+        let far = _mm512_cmpge_epu64_mask(any(n), last);
+        let w = [0, 1, 2].map(|k| {
+            _mm512_abs_pd(_mm512_sub_pd(
+                a[k],
+                _mm512_mul_pd(l[k], _mm512_sub_pd(n[k], shift)),
+            ))
+        });
+        // The sign bit of a lane is set where `most` is below the length.
+        let over = [0, 1, 2].map(|k| _mm512_sub_pd(most[k], w[k]));
+        if far | _mm512_movepi64_mask(any(over)) != 0 {
             return None;
         }
-        Some(norm2([0, 1, 2].map(|k| {
-            _mm512_sub_pd(a[k], _mm512_mul_pd(l[k], _mm512_sub_pd(n[k], shift)))
-        })))
+        Some(norm2(w))
+    }
+
+    /// Squared orthorhombic distances of `d` for any input, by the operations
+    /// of the scalar form.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    fn divided_dist2(l: [V; 3], d: [V; 3]) -> V {
+        norm2([0, 1, 2].map(|k| {
+            let half = _mm512_mul_pd(l[k], _mm512_set1_pd(0.5));
+            let a = _mm512_abs_pd(d[k]);
+            let past_one = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(a, l[k]);
+            let near = _mm512_min_pd(_mm512_sub_pd(l[k], a), a);
+            _mm512_mask_mov_pd(near, past_one, divided_wrap(l[k], half, d[k]))
+        }))
+    }
+
+    /// `d - L floor(d / L + 1/2)`, and one step of `L` more where that is
+    /// outside `[-L/2, L/2)`.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    fn divided_wrap(l: V, half: V, d: V) -> V {
+        let q = _mm512_add_pd(_mm512_div_pd(d, l), _mm512_set1_pd(0.5));
+        let image = _mm512_roundscale_pd::<0x09>(q);
+        fold(l, half, _mm512_sub_pd(d, _mm512_mul_pd(l, image)))
+    }
+
+    /// `w` in `[-L/2, L/2)` after at most one step of `L`, for `|w| < L`.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    fn fold(l: V, half: V, w: V) -> V {
+        let up = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(w, _mm512_sub_pd(_mm512_setzero_pd(), half));
+        let w = _mm512_add_pd(w, _mm512_maskz_mov_pd(up, l));
+        let down = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(w, half);
+        _mm512_mask_sub_pd(w, down, w, l)
     }
 
     /// The bits set in any of three vectors.
@@ -802,9 +796,7 @@ mod avx512 {
         _mm512_ternarylogic_epi64::<0xFE>(a, b, c)
     }
 
-    /// Squared orthorhombic distances from `p` for the rows from `start`, of
-    /// three or more. Returns the first row of a group of eight that needs the
-    /// scalar form, or the row count.
+    /// Squared orthorhombic distances from `p` for three rows or more.
     #[target_feature(enable = "avx512f,avx512dq")]
     pub(super) unsafe fn dist2_ortho_many(
         lx: f64,
@@ -813,8 +805,7 @@ mod avx512 {
         p: &[f64; 3],
         qs: &[[f64; 3]],
         out: &mut [f64],
-        start: usize,
-    ) -> usize {
+    ) {
         unsafe {
             debug_assert_eq!(qs.len(), out.len());
             let p = p.map(|x| _mm512_set1_pd(x));
@@ -822,7 +813,6 @@ mod avx512 {
             dist2_ortho(
                 [lx, ly, lz],
                 out,
-                start,
                 |k| _mm512_loadu_pd(qs.add(k)),
                 |q| [0, 1, 2].map(|k| _mm512_sub_pd(q[k], p[k])),
             )
@@ -838,15 +828,13 @@ mod avx512 {
         ps: &[[f64; 3]],
         qs: &[[f64; 3]],
         out: &mut [f64],
-        start: usize,
-    ) -> usize {
+    ) {
         unsafe {
             debug_assert!(ps.len() == out.len() && qs.len() == out.len());
             let (ps, qs) = (ps.as_ptr().cast::<f64>(), qs.as_ptr().cast::<f64>());
             dist2_ortho(
                 [lx, ly, lz],
                 out,
-                start,
                 |k| _mm512_sub_pd(_mm512_loadu_pd(qs.add(k)), _mm512_loadu_pd(ps.add(k))),
                 |d| d,
             )
@@ -869,62 +857,68 @@ mod avx512 {
     unsafe fn dist2_ortho(
         l: [f64; 3],
         out: &mut [f64],
-        start: usize,
         at: impl Fn(usize) -> V,
         apart: impl Fn([V; 3]) -> [V; 3],
-    ) -> usize {
+    ) {
         unsafe {
             let n = out.len();
+            debug_assert!(n >= 3);
             let op = out.as_mut_ptr();
             let r = l.map(|x| _mm512_set1_pd(1.0 / x));
+            let most = l.map(|x| _mm512_set1_pd(SAME_IMAGE * x));
             let l = l.map(|x| _mm512_set1_pd(x));
+            let abs = |d: [V; 3]| d.map(|d| _mm512_abs_pd(d));
             let quotients = |a: [V; 3]| [0, 1, 2].map(|k| _mm512_mul_pd(a[k], r[k]));
-            let abs = |v: [V; 3]| apart(to_axes(v)).map(|v| _mm512_abs_pd(v));
-            let group = |i: usize| abs([at(3 * i), at(3 * i + 8), at(3 * i + 16)]);
+            let any_image = |d: [V; 3], a: [V; 3], q: [V; 3]| match image_dist2(l, most, a, q) {
+                Some(d2) => d2,
+                None => divided_dist2(l, d),
+            };
+            let group = |i: usize| apart(to_axes([at(3 * i), at(3 * i + 8), at(3 * i + 16)]));
             if n <= 8 {
-                debug_assert!(n >= 3);
                 let last = |to: usize| {
                     let from = _mm512_loadu_si512(SLIDE.as_ptr().add(8 + to - 3 * n).cast());
                     _mm512_permutex2var_pd(at(3 * n - 8), from, _mm512_setzero_pd())
                 };
-                let a = match n {
+                let d = match n {
                     8 => group(0),
-                    6 | 7 => abs([at(0), at(8), last(16)]),
-                    _ => abs([at(0), last(8), _mm512_setzero_pd()]),
+                    6 | 7 => apart(to_axes([at(0), at(8), last(16)])),
+                    _ => apart(to_axes([at(0), last(8), _mm512_setzero_pd()])),
                 };
+                let a = abs(d);
                 let q = quotients(a);
-                let d2 = if inside_two(q) {
+                let near = if inside_two(q) {
                     near_dist2(l, a)
                 } else {
-                    image_dist2(l, a, q)
+                    None
                 };
-                let Some(d2) = d2 else {
-                    return 0;
+                let d2 = match near {
+                    Some(d2) => d2,
+                    None => any_image(d, a, q),
                 };
                 store_lanes(op, ((1u32 << n) - 1) as M, d2);
-                return n;
+                return;
             }
-            let mut i = start.min(n - 8);
-            let mut a = group(i);
-            if inside_two(quotients(a)) {
-                while let Some(d2) = near_dist2(l, a) {
+            let mut i = 0;
+            let mut d = group(i);
+            if inside_two(quotients(abs(d))) {
+                while let Some(d2) = near_dist2(l, abs(d)) {
                     _mm512_storeu_pd(op.add(i), d2);
                     if i + 8 == n {
-                        return n;
+                        return;
                     }
                     i = (i + 8).min(n - 8);
-                    a = group(i);
+                    d = group(i);
                 }
             }
-            while let Some(d2) = image_dist2(l, a, quotients(a)) {
-                _mm512_storeu_pd(op.add(i), d2);
+            loop {
+                let a = abs(d);
+                _mm512_storeu_pd(op.add(i), any_image(d, a, quotients(a)));
                 if i + 8 == n {
-                    return n;
+                    return;
                 }
                 i = (i + 8).min(n - 8);
-                a = group(i);
+                d = group(i);
             }
-            i
         }
     }
 
@@ -936,39 +930,42 @@ mod avx512 {
             let n = diffs.len();
             let lv = splat(l);
             let half = lv.map(|v| _mm512_mul_pd(v, _mm512_set1_pd(0.5)));
-            let low = half.map(|v| _mm512_sub_pd(_mm512_setzero_pd(), v));
-            let fold = |w: V, k: usize| {
-                let up = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(w, low[k]);
-                let w = _mm512_add_pd(w, _mm512_maskz_mov_pd(up, lv[k]));
-                let down = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(w, half[k]);
-                _mm512_mask_sub_pd(w, down, w, lv[k])
-            };
             let i = groups(0, n, |i, m, _| {
                 let d = load(diffs.as_ptr().add(i).cast(), m);
-                if past(lv, 1.0, d) {
+                if past(lv, d) {
                     return false;
                 }
-                let w = [fold(d[0], 0), fold(d[1], 1), fold(d[2], 2)];
+                let w = [0, 1, 2].map(|k| fold(lv[k], half[k], d[k]));
                 store(out.as_mut_ptr().add(i).cast(), m, w);
                 true
             });
             if i == n {
                 return;
             }
-            let rv = recip(l);
+            let rv = splat(l.map(|x| 1.0 / x));
+            let most = splat(l.map(|x| SAME_IMAGE * x));
+            let last = splat(l.map(|x| LANE_IMAGES * x));
             groups(i, n, |i, m, _| {
                 let d = load(diffs.as_ptr().add(i).cast(), m);
-                if past(lv, FAST_IMAGES, d) {
-                    for j in i..n.min(i + 8) {
-                        out[j] = super::wrap_ortho_one(l, diffs[j]);
-                    }
-                    return true;
-                }
-                let w = [0, 1, 2].map(|k| {
+                let mut w = [0, 1, 2].map(|k| {
                     let q = _mm512_add_pd(_mm512_mul_pd(d[k], rv[k]), _mm512_set1_pd(0.5));
                     let image = _mm512_roundscale_pd::<0x09>(q);
-                    fold(_mm512_sub_pd(d[k], _mm512_mul_pd(lv[k], image)), k)
+                    let w = _mm512_sub_pd(d[k], _mm512_mul_pd(lv[k], image));
+                    // -0.0 folds to +0.0, as in the selects.
+                    _mm512_add_pd(w, _mm512_setzero_pd())
                 });
+                if past(most, w) | past(last, d) {
+                    // Another image may be the right one, so take the operations
+                    // of the scalar form.
+                    for k in 0..3 {
+                        let past_one = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(_mm512_abs_pd(d[k]), lv[k]);
+                        w[k] = _mm512_mask_mov_pd(
+                            fold(lv[k], half[k], d[k]),
+                            past_one,
+                            divided_wrap(lv[k], half[k], d[k]),
+                        );
+                    }
+                }
                 store(out.as_mut_ptr().add(i).cast(), m, w);
                 true
             });
@@ -1576,9 +1573,52 @@ mod tests {
                     for (q, o) in qs.iter().zip(&out) {
                         let w = wrap_ortho_one(l, *q);
                         assert!(
-                            (0..3).all(|k| o[k] == w[k] || same(o[k], w[k])),
+                            (0..3).all(|k| same(o[k], w[k])),
                             "wrap n={n} span={span} {q:?}: {o:?} {w:?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Differences of `k + 1/2` boxes and their neighbours. The product of the box and its
+    /// count is rounded here, and a kernel that names another image than the scalar form
+    /// returns other bits.
+    #[test]
+    fn far_ties_keep_the_scalar_bits() {
+        let l = [7.3, 11.1, 0.7];
+        let mut g = Rng(0x5851_f42d_4c95_7f2d);
+        let images = [
+            0u32, 1, 2, 3, 4, 5, 6, 7, 100, 1001, 262_143, 524_287, 600_000,
+        ];
+        for n in 1..=19 {
+            for image in images {
+                for axis in 0..3 {
+                    let mut tie = (image as f64 + 0.5) * l[axis];
+                    for _ in 0..4 {
+                        tie = tie.next_down();
+                    }
+                    for step in 0..9 {
+                        let row = g.next() as usize % n;
+                        let mut qs = g.rows(n, 60.0, &[]);
+                        qs[row][axis] = if step % 2 == 0 { tie } else { -tie };
+                        tie = tie.next_up();
+                        let zeros = vec![[0.0; 3]; n];
+                        let (mut many, mut pairs) = (vec![-1.0; n], vec![-1.0; n]);
+                        let mut wrapped = zeros.clone();
+                        dist2_ortho_many(l, [0.0; 3], &qs, &mut many);
+                        dist2_ortho_pairs(l, &zeros, &qs, &mut pairs);
+                        wrap_ortho_many(l, &qs, &mut wrapped);
+                        for (i, q) in qs.iter().enumerate() {
+                            let (d2, w) = (dist2_ortho_one(l, *q), wrap_ortho_one(l, *q));
+                            assert!(same(many[i], d2), "many n={n} {q:?}");
+                            assert!(same(pairs[i], d2), "pairs n={n} {q:?}");
+                            assert!(
+                                (0..3).all(|k| same(wrapped[i][k], w[k])),
+                                "wrap n={n} {q:?}"
+                            );
+                        }
                     }
                 }
             }

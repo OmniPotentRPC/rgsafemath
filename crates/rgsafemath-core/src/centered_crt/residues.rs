@@ -74,6 +74,8 @@ const _: () = {
 trait Sixteen: Copy {
     /// How many numbers share a lane.
     const SHARE: usize;
+    /// Whether there are registers for 24 sums at a time, and not only for 4.
+    const MANY: bool;
     fn splat(x: u32) -> Self;
     fn load(from: &Line) -> Self;
     fn store(self, to: &mut Line);
@@ -104,6 +106,8 @@ enum Isa {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     Avx2,
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    Avx512,
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
     Vnni,
     /// Everything that `Vnni` has, and products of whole tiles.
     #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
@@ -118,9 +122,11 @@ impl Isa {
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         let vectors = {
             use std::is_x86_feature_detected as has;
-            let vnni = has!("avx512f") && has!("avx512bw") && has!("avx512vnni");
+            let avx512 = has!("avx512f") && has!("avx512bw");
+            let vnni = avx512 && has!("avx512vnni");
             [
                 (has!("avx2") && has!("fma"), Self::Avx2),
+                (avx512, Self::Avx512),
                 (vnni, Self::Vnni),
                 #[cfg(target_os = "linux")]
                 (vnni && amx::is_possible(), Self::Amx),
@@ -141,6 +147,8 @@ impl Isa {
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             Self::Avx2 => x86::Pairs::SHARE,
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
+            Self::Avx512 => x86::Wide::SHARE,
+            #[cfg(all(feature = "std", target_arch = "x86_64"))]
             _ => x86::Bytes::SHARE,
         }
     }
@@ -151,7 +159,7 @@ impl Isa {
         match self {
             Self::Plain => SHORT,
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
-            Self::Avx2 => SHORT,
+            Self::Avx2 | Self::Avx512 => SHORT,
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             Self::Vnni => 512 / if cfg!(test) { 4 } else { 1 },
             #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
@@ -167,7 +175,7 @@ impl Isa {
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             Self::Avx2 => ([4, 32], 4),
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
-            Self::Vnni => ([8, 32], 6),
+            Self::Avx512 | Self::Vnni => ([8, 32], 6),
             #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
             Self::Amx => ([16, 64], 8),
         }
@@ -179,6 +187,8 @@ impl Isa {
             // Safety: only `all` makes these values, after it has checked the CPU.
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             Self::Avx2 => unsafe { x86::run_avx2(job) },
+            #[cfg(all(feature = "std", target_arch = "x86_64"))]
+            Self::Avx512 => unsafe { x86::run_avx512(job) },
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             _ => unsafe { x86::run_vnni(job) },
         }
@@ -210,6 +220,7 @@ impl Words {
 
 impl Sixteen for Words {
     const SHARE: usize = 2;
+    const MANY: bool = false;
     #[inline(always)]
     fn splat(x: u32) -> Self {
         Self([x; LANES])
@@ -258,7 +269,7 @@ mod x86 {
     use super::{Job, Line, Sixteen};
     use core::arch::x86_64::*;
 
-    // Safety of the intrinsics in this module: only the two functions at the end create vectors,
+    // Safety of the intrinsics in this module: only the functions at the end create vectors,
     // and their callers check the CPU. Loads and stores go through references to a whole line.
 
     /// Two residues of 16 bits in each lane. The first register has the first eight lanes.
@@ -295,6 +306,7 @@ mod x86 {
 
     impl Sixteen for Pairs {
         const SHARE: usize = 2;
+        const MANY: bool = false;
         #[inline(always)]
         fn splat(x: u32) -> Self {
             let x = unsafe { _mm256_set1_epi32(x as i32) };
@@ -342,12 +354,65 @@ mod x86 {
         }
     }
 
+    /// The same in one register.
+    #[derive(Clone, Copy)]
+    pub(super) struct Wide(__m512i);
+
+    impl Sixteen for Wide {
+        const SHARE: usize = 2;
+        const MANY: bool = true;
+        #[inline(always)]
+        fn splat(x: u32) -> Self {
+            Self(unsafe { _mm512_set1_epi32(x as i32) })
+        }
+        #[inline(always)]
+        fn load(from: &Line) -> Self {
+            Self(unsafe { _mm512_load_si512(core::ptr::from_ref(from).cast()) })
+        }
+        #[inline(always)]
+        fn store(self, to: &mut Line) {
+            unsafe { _mm512_store_si512(core::ptr::from_mut(to).cast(), self.0) };
+        }
+        #[inline(always)]
+        fn dots(self, x: Self, y: Self) -> Self {
+            Self(unsafe { _mm512_add_epi32(self.0, _mm512_madd_epi16(x.0, y.0)) })
+        }
+        #[inline(always)]
+        fn fold(self, power: Self) -> Self {
+            unsafe {
+                let half = _mm512_set1_epi32(1 << 15);
+                let x = _mm512_xor_si512(_mm512_add_epi32(self.0, half), half);
+                Self(_mm512_madd_epi16(x, power.0))
+            }
+        }
+        #[inline(always)]
+        fn scale(self, by: Self, plus: Self) -> Self {
+            unsafe {
+                let (by, plus) = (_mm512_castsi512_ps(by.0), _mm512_castsi512_ps(plus.0));
+                let x = _mm512_cvtepi32_ps(self.0);
+                Self(_mm512_castps_si512(_mm512_fmadd_ps(x, by, plus)))
+            }
+        }
+        #[inline(always)]
+        fn put(self, place: usize, from: Self) -> Self {
+            unsafe {
+                Self(if place == 0 {
+                    _mm512_mask_mov_epi16(self.0, 0x5555_5555, from.0)
+                } else {
+                    let from = _mm512_slli_epi32::<16>(from.0);
+                    _mm512_mask_mov_epi16(self.0, 0xaaaa_aaaa, from)
+                })
+            }
+        }
+    }
+
     /// Four residues of eight bits in each lane.
     #[derive(Clone, Copy)]
     pub(super) struct Bytes(__m512i);
 
     impl Sixteen for Bytes {
         const SHARE: usize = 4;
+        const MANY: bool = true;
         #[inline(always)]
         fn splat(x: u32) -> Self {
             Self(unsafe { _mm512_set1_epi32(x as i32) })
@@ -392,6 +457,13 @@ mod x86 {
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
     pub(super) unsafe fn run_vnni<J: Job>(job: J) -> J::Out {
         job.run::<Bytes>()
+    }
+
+    /// # Safety
+    /// The CPU must have AVX-512F and AVX-512BW.
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub(super) unsafe fn run_avx512<J: Job>(job: J) -> J::Out {
+        job.run::<Wide>()
     }
 
     /// # Safety
@@ -897,8 +969,7 @@ impl Job for Products<'_> {
         for h in 0..self.blocks.moduli {
             let mut group = 0;
             while group < self.groups {
-                // With four residues in a lane, there are registers for more sums.
-                if S::SHARE == 4 && self.groups - group >= 3 {
+                if S::MANY && self.groups - group >= 3 {
                     self.strip::<S, 3>(h, group);
                     group += 3;
                 } else {
@@ -917,7 +988,7 @@ impl Products<'_> {
         let mut row = 0;
         while row < self.rows {
             let left = self.rows - row;
-            if S::SHARE == 4 && left >= 8 {
+            if S::MANY && left >= 8 {
                 self.tile::<S, 8, C>(h, group, row);
                 row += 8;
             } else if left >= 4 {
@@ -1327,7 +1398,7 @@ pub(super) fn expected_ns([m, k, n]: [usize; 3], moduli: usize) -> f64 {
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         Isa::Avx2 => AVX2_COSTS,
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        Isa::Vnni => VNNI_COSTS,
+        Isa::Avx512 | Isa::Vnni => VNNI_COSTS,
         #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
         Isa::Amx => AMX_COSTS,
     };

@@ -6,6 +6,8 @@
 //! work stays on the calling thread.
 //! A short split also stays on the calling thread, on the same ranges.
 
+#[cfg(feature = "par")]
+use crate::shared::for_rows_on;
 use alloc::vec::Vec;
 
 /// How many threads actually run. `requested == 0` means one thread.
@@ -71,24 +73,13 @@ pub(super) fn for_rows(
             rest = tail;
         }
         let cpus = allowed_cpus();
-        let body = &body;
-        let cpus = &cpus;
-        rayon::in_place_scope(|scope| {
-            let mut slices = slices.into_iter().enumerate();
-            let first = slices.next();
-            for (i, (lo, hi, rows)) in slices {
-                scope.spawn(move |_| {
-                    let saved = pin_to(worker_cpu(cpus, i));
-                    body(lo, hi, rows);
-                    restore(saved);
-                });
-            }
-            if let Some((i, (lo, hi, rows))) = first {
-                let saved = pin_to(worker_cpu(cpus, i));
-                body(lo, hi, rows);
-                restore(saved);
-            }
-        });
+        let slice = |(): &mut (), i: usize, slice: &mut [(usize, usize, &mut [_])]| {
+            let (lo, hi, rows) = &mut slice[0];
+            let saved = pin_to(worker_cpu(&cpus, i));
+            body(*lo, *hi, rows);
+            restore(saved);
+        };
+        for_rows_on(parts.len(), &mut slices, 1, || (), slice);
     }
     #[cfg(not(feature = "par"))]
     {
@@ -160,27 +151,14 @@ pub(super) fn run<T: Send>(
     #[cfg(feature = "par")]
     {
         let cpus = allowed_cpus();
-        let f = &f;
-        let cpus = &cpus;
         let mut slots: Vec<Option<T>> = (0..parts.len()).map(|_| None).collect();
-        rayon::in_place_scope(|scope| {
-            let mut slots = slots.iter_mut().enumerate();
-            let first = slots.next();
-            for (i, slot) in slots {
-                let (lo, hi) = parts[i];
-                scope.spawn(move |_| {
-                    let saved = pin_to(worker_cpu(cpus, i));
-                    *slot = Some(f(lo, hi));
-                    restore(saved);
-                });
-            }
-            if let Some((i, slot)) = first {
-                let (lo, hi) = parts[i];
-                let saved = pin_to(worker_cpu(cpus, i));
-                *slot = Some(f(lo, hi));
-                restore(saved);
-            }
-        });
+        let slot = |(): &mut (), i: usize, slot: &mut [Option<T>]| {
+            let (lo, hi) = parts[i];
+            let saved = pin_to(worker_cpu(&cpus, i));
+            slot[0] = Some(f(lo, hi));
+            restore(saved);
+        };
+        for_rows_on(parts.len(), &mut slots, 1, || (), slot);
         slots
             .into_iter()
             .map(|slot| slot.expect("each range ran"))

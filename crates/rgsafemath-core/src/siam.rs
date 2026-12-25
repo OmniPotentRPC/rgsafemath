@@ -1590,24 +1590,16 @@ pub fn fused_norm_dot_parallel(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
         // A worker launch costs more than the arithmetic, and the serial
         // kernel keeps the bits of the three separate calls.
         if threads > 1 && x.len() >= 4096 {
-            use rayon::prelude::*;
             let chunk = (x.len() / threads).max(256);
-            let parts = x
-                .par_chunks(chunk)
-                .zip(y.par_chunks(chunk))
-                .map(|(a, b)| fused_parts(a, b))
-                .reduce(FusedParts::zero, |mut a, b| {
-                    a.sum_x.merge(b.sum_x);
-                    a.sum_y.merge(b.sum_y);
-                    a.dot.merge(b.dot);
-                    if b.max_x > a.max_x {
-                        a.max_x = b.max_x;
-                    }
-                    if b.max_y > a.max_y {
-                        a.max_y = b.max_y;
-                    }
-                    a
-                });
+            let mut parts = alloc::vec![FusedParts::zero(); x.len().div_ceil(chunk)];
+            // Expected nanoseconds for a pair of entries.
+            let ns = 0.5 * x.len() as f64;
+            let part = |(): &mut (), i: usize, out: &mut [FusedParts]| {
+                let part = i * chunk..((i + 1) * chunk).min(x.len());
+                out[0] = fused_parts(&x[part.clone()], &y[part]);
+            };
+            for_rows(&mut parts, 1, ns, || (), part);
+            let parts = FusedParts::merge(&parts);
             return (
                 finish_fast(parts.max_x, parts.sum_x).unwrap_or_else(|| blue_norm2(x)),
                 finish_fast(parts.max_y, parts.sum_y).unwrap_or_else(|| blue_norm2(y)),
@@ -1618,6 +1610,7 @@ pub fn fused_norm_dot_parallel(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
     fused_norm_dot(x, y)
 }
 
+#[derive(Clone, Copy)]
 struct FusedParts {
     max_x: f64,
     sum_x: Sum2,
@@ -1635,6 +1628,28 @@ impl FusedParts {
             sum_y: Sum2::new(),
             dot: Sum2::new(),
         }
+    }
+
+    /// The parts merged in pairs, and those pairs again, until one is left.
+    #[cfg(feature = "par")]
+    fn merge(parts: &[Self]) -> Self {
+        let (mut a, b) = match *parts {
+            [one] => (Self::zero(), one),
+            _ => {
+                let (a, b) = parts.split_at(parts.len() / 2);
+                (Self::merge(a), Self::merge(b))
+            }
+        };
+        a.sum_x.merge(b.sum_x);
+        a.sum_y.merge(b.sum_y);
+        a.dot.merge(b.dot);
+        if b.max_x > a.max_x {
+            a.max_x = b.max_x;
+        }
+        if b.max_y > a.max_y {
+            a.max_y = b.max_y;
+        }
+        a
     }
 }
 

@@ -2093,7 +2093,8 @@ pub fn atan2_certified_slice(ys: &[f64], xs: &[f64], out: &mut [f64]) {
     }
 }
 
-/// [`atan2_certified_slice`] over chunks on the thread pool.
+/// [`atan2_certified_slice`] with the same bits. Threads of the pool share a slice that takes
+/// long.
 ///
 /// Without feature `par` this is the serial slice.
 ///
@@ -2101,20 +2102,14 @@ pub fn atan2_certified_slice(ys: &[f64], xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn atan2_certified_slice_parallel(ys: &[f64], xs: &[f64], out: &mut [f64]) {
-    #[cfg(feature = "par")]
-    {
-        if ys.len() >= 4096 {
-            use rayon::prelude::*;
-            let threads = rayon::current_num_threads().max(1);
-            let chunk = (ys.len() / threads).max(256);
-            ys.par_chunks(chunk)
-                .zip(xs.par_chunks(chunk))
-                .zip(out.par_chunks_mut(chunk))
-                .for_each(|((y, x), o)| atan2_certified_slice(y, x, o));
-            return;
-        }
-    }
-    atan2_certified_slice(ys, xs, out);
+    assert!(
+        ys.len() == xs.len() && ys.len() == out.len(),
+        "slice lengths differ"
+    );
+    crate::shared::for_parts(out, |at, out| {
+        let part = at..at + out.len();
+        atan2_certified_slice(&ys[part.clone()], &xs[part], out);
+    });
 }
 
 /// Body of [`half_minus_atan_over_pi`].
@@ -2511,6 +2506,36 @@ mod tests {
         expm1_certified_slice_parallel(&xs, &mut out);
         for (x, y) in xs.iter().zip(out.iter()) {
             assert_eq!(y.to_bits(), expm1_certified(*x).to_bits(), "par {x:e}");
+        }
+    }
+
+    /// Also if the lengths differ only in a part that another thread would compute.
+    #[cfg(feature = "std")]
+    #[test]
+    fn parallel_slices_panic_if_the_lengths_differ() {
+        let panics = |call: &mut dyn FnMut()| {
+            let call = std::panic::AssertUnwindSafe(call);
+            std::panic::catch_unwind(call).is_err()
+        };
+        for (inputs, outputs) in [(5000, 5001), (5000, 9000), (9000, 5000), (3, 4)] {
+            let (xs, mut out) = (alloc::vec![0.5; inputs], alloc::vec![0.0; outputs]);
+            for slice in [
+                ln1p_certified_slice_parallel,
+                expm1_certified_slice_parallel,
+                atan_certified_slice_parallel,
+                asin_certified_slice_parallel,
+                acos_certified_slice_parallel,
+            ] {
+                assert!(panics(&mut || slice(&xs, &mut out)), "{inputs} {outputs}");
+            }
+            assert!(panics(&mut || atan2_certified_slice_parallel(
+                &xs, &xs, &mut out
+            )));
+            let ys = alloc::vec![0.5; outputs];
+            assert!(panics(&mut || atan2_certified_slice_parallel(
+                &ys, &xs, &mut out
+            )));
+            assert!(out.iter().all(|&y| y == 0.0));
         }
     }
 

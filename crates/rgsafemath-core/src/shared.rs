@@ -9,6 +9,8 @@
 //! the pool can therefore be asleep, busy, or gone, as they are in a forked child process.
 
 #[cfg(feature = "par")]
+use core::ops::Range;
+#[cfg(feature = "par")]
 use core::sync::atomic::AtomicUsize;
 #[cfg(feature = "par")]
 use place::update;
@@ -45,6 +47,10 @@ const THREAD_NS: f64 = if cfg!(test) { 1e3 } else { 5e3 };
 #[cfg(feature = "par")]
 const PART_NS: f64 = if cfg!(test) { 0.0 } else { 1e3 };
 
+/// Elements in each part of [`for_parts`]. They take much longer than a look at the clock.
+#[cfg(feature = "par")]
+const PART: usize = 512;
+
 /// Threads for a loop that is expected to take `ns` nanoseconds.
 pub(crate) fn threads(ns: f64) -> usize {
     #[cfg(feature = "par")]
@@ -66,80 +72,98 @@ pub(crate) fn for_rows<T: Send, S>(
     init: impl Fn() -> S + Sync,
     row: impl Fn(&mut S, usize, &mut [T]) + Sync,
 ) {
+    share(threads(ns), ns, out, n, init, row);
+}
+
+/// [`for_rows`] with `most` threads at most. Every row is worth a part of its own.
+pub(crate) fn for_rows_on<T: Send, S>(
+    most: usize,
+    out: &mut [T],
+    n: usize,
+    init: impl Fn() -> S + Sync,
+    row: impl Fn(&mut S, usize, &mut [T]) + Sync,
+) {
+    let ns = f64::INFINITY;
+    share(threads(ns).min(most), ns, out, n, init, row);
+}
+
+/// Runs `map` on parts of `out`, with the index where each of them begins. Nobody has to know
+/// how long that takes, because the calling thread measures it on the first part.
+pub(crate) fn for_parts<T: Send>(out: &mut [T], map: impl Fn(usize, &mut [T]) + Sync) {
+    #[cfg(feature = "par")]
+    if out.len() >= 8 * PART && threads(f64::INFINITY) > 1 {
+        let start = std::time::Instant::now();
+        let (first, rest) = out.split_at_mut(PART);
+        map(0, first);
+        let ns = start.elapsed().as_nanos() as f64 * (rest.len() as f64 / PART as f64);
+        let row = |(): &mut (), i: usize, part: &mut [T]| map((i + 1) * PART, part);
+        return for_rows(rest, PART, ns, || (), row);
+    }
+    map(0, out);
+}
+
+fn share<T: Send, S>(
+    threads: usize,
+    ns: f64,
+    out: &mut [T],
+    n: usize,
+    init: impl Fn() -> S + Sync,
+    row: impl Fn(&mut S, usize, &mut [T]) + Sync,
+) {
     if out.is_empty() {
         return;
     }
     #[cfg(feature = "par")]
     {
         let (len, rows) = (out.len(), out.len().div_ceil(n));
-        let threads = threads(ns).min(rows);
+        let threads = threads.min(rows);
         if threads > 1 {
             let least = (rows as f64 * (PART_NS / ns)) as usize;
-            let out = Out(out.as_mut_ptr());
-            for_each(threads, rows, least, init, |scratch, i| {
-                // Safety: row `i` is a part of `out`, and it is the task of one thread.
-                row(scratch, i, unsafe { out.part(i * n, n.min(len - i * n)) });
+            // Part of the rows that are left. The last parts are short, so all threads end
+            // together, also when some of them are slower or have come late.
+            let end = |first: usize| {
+                let left = rows - first;
+                first + left.div_ceil(2 * threads).max(least).min(left)
+            };
+            let take = |first: usize| (first < rows).then(|| end(first));
+            let next = Line(AtomicUsize::new(0));
+            let out = Shared(out.as_mut_ptr());
+            return team::run(threads - 1, &|| {
+                let mut scratch = None;
+                while let Some(first) = update(&next.0, take) {
+                    let range = first * n..(end(first) * n).min(len);
+                    // Safety: the counter gives these rows to this thread alone.
+                    let rows = unsafe { out.part(range) }.chunks_mut(n);
+                    let scratch = scratch.get_or_insert_with(&init);
+                    rows.enumerate()
+                        .for_each(|(i, out)| row(scratch, first + i, out));
+                }
             });
-            return;
         }
     }
     #[cfg(not(feature = "par"))]
-    let _ = ns;
+    let _ = (threads, ns);
     let mut scratch = init();
-    for (i, r) in out.chunks_mut(n).enumerate() {
-        row(&mut scratch, i, r);
+    for (i, out) in out.chunks_mut(n).enumerate() {
+        row(&mut scratch, i, out);
     }
 }
 
-/// Runs `task` for every number below `count` on as many as `threads` threads. Each of them
-/// makes scratch of its own with `init`, and takes at least `least` tasks at a time while there
-/// are so many.
+/// The output of a loop, which its threads write in parts.
 #[cfg(feature = "par")]
-pub(crate) fn for_each<S>(
-    threads: usize,
-    count: usize,
-    least: usize,
-    init: impl Fn() -> S + Sync,
-    task: impl Fn(&mut S, usize) + Sync,
-) {
-    let next = Line(AtomicUsize::new(0));
-    // Part of the tasks that are left. The last parts are short, so all threads end together,
-    // also when some of them are slower or have come late.
-    let end = |first: usize| {
-        let left = count - first;
-        first + left.div_ceil(2 * threads).max(least).min(left)
-    };
-    let work = || {
-        let mut scratch = None;
-        while let Some(first) = update(&next.0, |first| (first < count).then(|| end(first))) {
-            let scratch = scratch.get_or_insert_with(&init);
-            (first..end(first)).for_each(|i| task(scratch, i));
-        }
-    };
-    if threads > 1 && count > 1 {
-        team::run(threads.min(count) - 1, &work);
-    } else {
-        work();
-    }
-}
+struct Shared<T>(*mut T);
 
-/// An output that threads write in parts.
+// Safety: a thread gets elements to write with [`Shared::part`] only, and nobody else has them.
 #[cfg(feature = "par")]
-pub(crate) struct Out<T>(pub(crate) *mut T);
-
-// Safety: [`Out::part`] is the only use, and its caller keeps the parts apart.
-#[cfg(feature = "par")]
-unsafe impl<T: Send> Sync for Out<T> {}
+unsafe impl<T: Send> Sync for Shared<T> {}
 
 #[cfg(feature = "par")]
-impl<T> Out<T> {
-    /// The `len` elements from `at` on.
-    ///
+impl<T> Shared<T> {
     /// # Safety
-    /// They are inside the output, and nobody else uses them.
+    /// The elements exist, and nobody else uses them.
     #[allow(clippy::mut_from_ref)]
-    pub(crate) unsafe fn part(&self, at: usize, len: usize) -> &mut [T] {
-        unsafe { core::slice::from_raw_parts_mut(self.0.add(at), len) }
+    unsafe fn part(&self, part: Range<usize>) -> &mut [T] {
+        unsafe { core::slice::from_raw_parts_mut(self.0.add(part.start), part.len()) }
     }
 }
 
@@ -154,7 +178,7 @@ mod tests {
     use alloc::{sync::Arc, vec, vec::Vec};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Barrier, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Long enough for every thread of the pool.
     const LONG: f64 = 1e9;
@@ -178,6 +202,82 @@ mod tests {
                 assert!(out.iter().enumerate().all(|(at, &x)| x == at / n + 1));
             }
         }
+    }
+
+    #[test]
+    fn parts_of_unknown_cost_cover_the_output_once() {
+        for len in [0, 1, PART, 8 * PART - 1, 8 * PART, 20 * PART + 3] {
+            let mut out = vec![0; len];
+            for_parts(&mut out, |at, part| {
+                assert_eq!(at % PART, 0);
+                part.iter_mut()
+                    .enumerate()
+                    .for_each(|(i, x)| *x += at + i + 1);
+            });
+            assert!(out.iter().enumerate().all(|(at, &x)| x == at + 1));
+        }
+    }
+
+    /// Threads stay awake between the loops of some callers, come late to those of others, and
+    /// belong to different pools.
+    #[test]
+    fn loops_of_several_callers_do_not_mix() {
+        let rounds = if cfg!(miri) { 10 } else { 3000 };
+        let caller = |seed: usize| {
+            for round in 0..rounds {
+                let (len, n) = (1 + (31 * seed + 7 * round) % 97, 1 + round % 3);
+                let mut out = vec![0; len];
+                for_rows(&mut out, n, LONG, || (), |(), i, row| row.fill(round + i));
+                assert!(out.iter().enumerate().all(|(at, &x)| x == round + at / n));
+                if round % 100 == 0 {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build();
+        std::thread::scope(|scope| {
+            for seed in 0..4 {
+                scope.spawn(move || caller(seed));
+            }
+            pool.unwrap().install(|| caller(4));
+        });
+    }
+
+    /// A child has none of the threads that its parent has started.
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "a process cannot fork there")]
+    #[test]
+    fn a_loop_ends_in_a_forked_child() {
+        const NO_WAIT: i32 = 1;
+        const KILL: i32 = 9;
+        unsafe extern "C" {
+            fn fork() -> i32;
+            fn waitpid(child: i32, status: *mut i32, options: i32) -> i32;
+            fn kill(child: i32, signal: i32) -> i32;
+            fn _exit(status: i32) -> !;
+        }
+        let mut out = vec![0; 1000];
+        let mut runs = |times: usize| {
+            for_rows(&mut out, 1, LONG, || (), |(), i, row| row[0] += i);
+            out.iter().enumerate().all(|(i, &x)| x == times * i)
+        };
+        assert!(runs(1));
+        // Safety: the loop neither allocates nor waits for a lock, so the child can run it.
+        let child = unsafe { fork() };
+        if child == 0 {
+            unsafe { _exit(i32::from(!runs(2))) };
+        }
+        assert!(child > 0);
+        let (start, mut status) = (Instant::now(), 0);
+        while unsafe { waitpid(child, &mut status, NO_WAIT) } == 0 {
+            if start.elapsed() > Duration::from_secs(20) {
+                unsafe { kill(child, KILL) };
+                unsafe { waitpid(child, &mut status, 0) };
+                panic!("the loop of the child does not end");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(status, 0);
     }
 
     /// The pool is as good as gone while each of its threads waits for this test.

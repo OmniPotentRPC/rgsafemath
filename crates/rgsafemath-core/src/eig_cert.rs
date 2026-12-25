@@ -33,6 +33,10 @@ use crate::exact::{
 use crate::siam::{blue_norm2, ldexp_f64, sqrt_f64};
 use alloc::{vec, vec::Vec};
 
+mod factor;
+
+use factor::{SpdFactor, factor_spd};
+
 /// Limbs of the signed superaccumulator for a product of three binary64 values.
 ///
 /// `100 * 64 = 6400` bits. With [`TRIPLE_BASE`] this covers every finite
@@ -101,11 +105,6 @@ struct Pivot {
     k: usize,
     two: bool,
     partner: usize,
-}
-
-struct SpdFactor {
-    d: Vec<f64>,
-    l: Vec<f64>,
 }
 
 #[inline]
@@ -456,65 +455,6 @@ fn scale_copy(d: &[f64], v: &[f64], out: &mut [f64]) {
     for (dst, (&di, &vi)) in out.iter_mut().zip(d.iter().zip(v.iter())) {
         *dst = di * vi;
     }
-}
-
-/// One rounding of `d_i B_ij d_j - sum_k L_ik L_jk`.
-///
-/// A running `f64` subtraction rounds `1 - c^2` to the wrong side of a tie
-/// when `c = 1 - 2^{-27}`, and the resulting pivot makes `||r||_{B^{-1}}`
-/// smaller than the distance to the spectrum.
-fn chol_dot(di: f64, bij: f64, dj: f64, prev: &[(usize, f64)], row_l: &[f64]) -> f64 {
-    let mut acc = [0_u64; TRIPLE_LIMBS];
-    add_exact_triple(&mut acc, di, bij, dj);
-    for &(k, ljk) in prev {
-        let lik = row_l[k];
-        if lik != 0.0 {
-            add_exact_prod(&mut acc, -lik, ljk, TRIPLE_BASE);
-        }
-    }
-    round_signed(acc, TRIPLE_BASE)
-}
-
-fn factor_spd(mat: &[f64], n: usize) -> Result<SpdFactor, ExactGevError> {
-    let mut d = vec![0.0_f64; n];
-    for i in 0..n {
-        let diag = mat[i * n + i];
-        if !diag.is_finite() || diag <= 0.0 {
-            return Err(ExactGevError::NonPositiveOverlap);
-        }
-        d[i] = 1.0 / sqrt_f64(diag);
-    }
-    let mut l = vec![0.0_f64; n * n];
-    let mut nz_j: Vec<(usize, f64)> = Vec::with_capacity(n);
-    for j in 0..n {
-        nz_j.clear();
-        let j_row = j * n;
-        for k in 0..j {
-            let ljk = l[j_row + k];
-            if ljk != 0.0 {
-                nz_j.push((k, ljk));
-            }
-        }
-        let sum = chol_dot(d[j], mat[j_row + j], d[j], &nz_j, &l[j_row..]);
-        if !sum.is_finite() || sum <= 0.0 {
-            return Err(ExactGevError::PivotBreakdown(j));
-        }
-        let ljj = sqrt_f64(sum);
-        l[j_row + j] = ljj;
-        let dj = d[j];
-        for i in (j + 1)..n {
-            let i_row = i * n;
-            let dot = chol_dot(d[i], mat[i_row + j], dj, &nz_j, &l[i_row..]);
-            if dot != 0.0 {
-                let entry = dot / ljj;
-                if !entry.is_finite() {
-                    return Err(ExactGevError::PivotBreakdown(j));
-                }
-                l[i_row + j] = entry;
-            }
-        }
-    }
-    Ok(SpdFactor { d, l })
 }
 
 fn forward_scaled(f: &SpdFactor, rhs: &[f64], y: &mut [f64]) -> Result<(), ExactGevError> {

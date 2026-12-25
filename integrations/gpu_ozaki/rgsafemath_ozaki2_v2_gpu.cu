@@ -691,28 +691,32 @@ __global__ void compute_scales_B_kernel(const double *__restrict__ B, int K, int
   if (cs_gain_out) cs_gain_out[col] = ozaki_cs_gain(sumsq, scale_exp, maxv, K);
 }
 
-// Rows of residues are padded to a multiple of 64 bytes, so four residues always
-// form an aligned word.
+// The BLAS refuses INT8 products of many shapes. It takes those with sides that are
+// multiples of 32 and rows of residues that are multiples of 64, so the residues are
+// padded with zeros to such a shape. Four residues of a row form an aligned word.
 __host__ __device__ __forceinline__ int residue_pitch(int K) { return (K + 63) & ~63; }
+__host__ __device__ __forceinline__ int padded_rows(int rows) { return (rows + 31) & ~31; }
 
-// A (M x K, row-major) -> s planes of M x pitch residues. blockDim = (32, 8).
+// A (M x K, row-major) -> s planes of padded_rows(M) x pitch residues.
+// blockDim = (32, 8).
 template <int S_FIXED>
 __global__ void quantize_A_v2_kernel(const double *__restrict__ A, const int *__restrict__ alpha,
                                      int M, int K, int s_dyn, int8_t *__restrict__ A_mod) {
   const int k = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
   const int row = blockIdx.y * blockDim.y + threadIdx.y;
-  if (row >= M || k >= K) return;
   const size_t pitch = residue_pitch(K);
+  if (row >= padded_rows(M) || k >= residue_pitch(K)) return;
   const double *src = A + static_cast<size_t>(row) * K + k;
   double x[4];
   #pragma unroll
-  for (int i = 0; i < 4; ++i) x[i] = (k + i < K) ? src[i] : 0.0;
-  store_residues<S_FIXED>(x, alpha[row], s_dyn, A_mod + static_cast<size_t>(row) * pitch + k,
-                          static_cast<size_t>(M) * pitch);
+  for (int i = 0; i < 4; ++i) x[i] = (row < M && k + i < K) ? src[i] : 0.0;
+  store_residues<S_FIXED>(x, (row < M) ? alpha[row] : 0, s_dyn,
+                          A_mod + static_cast<size_t>(row) * pitch + k, padded_rows(M) * pitch);
 }
 
-// B (K x N, row-major) -> s planes of N x pitch residues of its transpose. A tile of
-// 64 rows and 32 columns is transposed in shared memory. blockDim = (32, 8).
+// B (K x N, row-major) -> s planes of padded_rows(N) x pitch residues of its
+// transpose. A block transposes 64 rows and 32 columns in shared memory, so the
+// blocks cover the padding too. blockDim = (32, 8).
 template <int S_FIXED>
 __global__ void quantize_BT_v2_kernel(const double *__restrict__ B, const int *__restrict__ beta,
                                       int K, int N, int s_dyn, int8_t *__restrict__ BT_mod) {
@@ -735,14 +739,11 @@ __global__ void quantize_BT_v2_kernel(const double *__restrict__ B, const int *_
   for (int i = 0; i < 32; i += 16) {
     const int tn = 2 * ty + (tx >> 4) + i;
     const int col = bn + tn;
-    if (bk + tk < K && col < N) {
-      double x[4];
-      #pragma unroll
-      for (int j = 0; j < 4; ++j) x[j] = tile[tk + j][tn];
-      store_residues<S_FIXED>(x, beta[col], s_dyn,
-                              BT_mod + static_cast<size_t>(col) * pitch + bk + tk,
-                              static_cast<size_t>(N) * pitch);
-    }
+    double x[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) x[j] = tile[tk + j][tn];
+    store_residues<S_FIXED>(x, (col < N) ? beta[col] : 0, s_dyn,
+                            BT_mod + static_cast<size_t>(col) * pitch + bk + tk, padded_rows(N) * pitch);
   }
 }
 
@@ -1091,8 +1092,8 @@ struct Tile {
   int cols;
 };
 
-// C_mod holds s planes of tile.rows x tile.cols sums. With lower_only the entries
-// above the diagonal of C stay as they are.
+// C_mod holds s planes of padded_rows(tile.rows) x padded_rows(tile.cols) sums. With
+// lower_only the entries above the diagonal of C stay as they are.
 template <int S_FIXED>
 __global__ void reconstruct_kernel(const int32_t *__restrict__ C_mod,
                                             const int *__restrict__ alpha,
@@ -1116,8 +1117,9 @@ __global__ void reconstruct_kernel(const int32_t *__restrict__ C_mod,
   const int row = tile.row + tile_row;
   const int col = tile.col + tile_col;
   if (lower_only && col > row) return;
-  const size_t plane = static_cast<size_t>(tile.rows) * tile.cols;
-  const int32_t *sums = C_mod + static_cast<size_t>(tile_row) * tile.cols + tile_col;
+  const size_t pitch = padded_rows(tile.cols);
+  const size_t plane = padded_rows(tile.rows) * pitch;
+  const int32_t *sums = C_mod + tile_row * pitch + tile_col;
   const size_t idx = static_cast<size_t>(row) * N + col;
 
   int a_sh = alpha[row];
@@ -1245,13 +1247,15 @@ __global__ void dd_accum_inplace_kernel(double *__restrict__ acc_hi,
 // with 14 moduli, are read right after they are written, and no other sums are kept.
 static constexpr int kTileRows = 768;
 static constexpr int kTileCols = 1024;
+static_assert(kTileRows % 32 == 0 && kTileCols % 32 == 0, "only the last tiles have padding");
 
 // Bytes for the residues of rows x K entries, and for the sums of an M x N product.
 static size_t residue_bytes(int rows, int K, int s) {
-  return static_cast<size_t>(s) * rows * residue_pitch(K);
+  return static_cast<size_t>(s) * padded_rows(rows) * residue_pitch(K);
 }
 static size_t sum_bytes(int M, int N, int s) {
-  return static_cast<size_t>(s) * std::min(M, kTileRows) * std::min(N, kTileCols) * sizeof(int32_t);
+  return static_cast<size_t>(s) * padded_rows(std::min(M, kTileRows)) * padded_rows(std::min(N, kTileCols)) *
+         sizeof(int32_t);
 }
 
 // Calls f with s as a type where there is a kernel for s, and with 0 elsewhere.
@@ -1304,8 +1308,8 @@ static void run_ozaki2_v2_tiles(blasHandle_t handle, const double *dA, const int
                                 const double *d_nb, const double *d_eb,
                                 double *dC_hi, double *dC_lo) {
   const int pitch = residue_pitch(K);
-  const long long planeA = static_cast<long long>(M) * pitch;
-  const long long planeB = static_cast<long long>(N) * pitch;
+  const long long planeA = static_cast<long long>(padded_rows(M)) * pitch;
+  const long long planeB = static_cast<long long>(padded_rows(N)) * pitch;
   const int32_t one = 1, zero = 0;
   for (int row = 0; row < M; row += kTileRows) {
     const int rows = std::min(kTileRows, M - row);
@@ -1314,17 +1318,19 @@ static void run_ozaki2_v2_tiles(blasHandle_t handle, const double *dA, const int
       const Tile tile = {row, col, rows, std::min(kTileCols, width - col)};
       const int8_t *a = dA_mod + static_cast<size_t>(row) * pitch;
       const int8_t *b = op.residues + static_cast<size_t>(col) * pitch;
-      const long long planeC = static_cast<long long>(tile.rows) * tile.cols;
+      const int m = padded_rows(tile.rows);
+      const int n = padded_rows(tile.cols);
+      const long long planeC = static_cast<long long>(m) * n;
 #ifdef RGSM_HIP
       BLAS_CHECK(hipblasGemmStridedBatchedEx(
-          handle, HIPBLAS_OP_T, HIPBLAS_OP_N, tile.cols, tile.rows, K, &one,
+          handle, HIPBLAS_OP_T, HIPBLAS_OP_N, n, m, pitch, &one,
           b, HIP_R_8I, pitch, planeB, a, HIP_R_8I, pitch, planeA, &zero,
-          dC_mod, HIP_R_32I, tile.cols, planeC, s, HIPBLAS_COMPUTE_32I, HIPBLAS_GEMM_DEFAULT));
+          dC_mod, HIP_R_32I, n, planeC, s, HIPBLAS_COMPUTE_32I, HIPBLAS_GEMM_DEFAULT));
 #else
       BLAS_CHECK(cublasGemmStridedBatchedEx(
-          handle, CUBLAS_OP_T, CUBLAS_OP_N, tile.cols, tile.rows, K, &one,
+          handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, pitch, &one,
           b, CUDA_R_8I, pitch, planeB, a, CUDA_R_8I, pitch, planeA, &zero,
-          dC_mod, CUDA_R_32I, tile.cols, planeC, s, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+          dC_mod, CUDA_R_32I, n, planeC, s, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 #endif
       with_moduli(s, [&](auto tag) {
         reconstruct_kernel<decltype(tag)::value><<<blocks_for(tile.cols, 32, tile.rows, 8), kBlock2d>>>(
@@ -1357,7 +1363,7 @@ static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const doub
   }
   with_moduli(s, [&](auto tag) {
     constexpr int S = decltype(tag)::value;
-    quantize_A_v2_kernel<S><<<blocks_for(K, 128, M, 8), kBlock2d>>>(dA, d_alpha, M, K, s, dA_mod);
+    quantize_A_v2_kernel<S><<<blocks_for(K, 128, padded_rows(M), 8), kBlock2d>>>(dA, d_alpha, M, K, s, dA_mod);
     quantize_BT_v2_kernel<S><<<blocks_for(N, 32, K, 64), kBlock2d>>>(dB, d_beta, K, N, s, dBT_mod);
   });
   const SecondOperand op = {dBT_mod, d_beta, dB, static_cast<size_t>(N), 1};
@@ -1376,7 +1382,7 @@ static void run_ozaki2_v2_syrk(blasHandle_t handle, const double *dA, double *dC
   const CrtTables T = begin_ozaki2_v2(K, s);
   compute_scales_A_kernel<<<N, 256>>>(dA, N, K, T.log2_P, use_cs_l2, d_alpha, nullptr, nullptr);
   with_moduli(s, [&](auto tag) {
-    quantize_A_v2_kernel<decltype(tag)::value><<<blocks_for(K, 128, N, 8), kBlock2d>>>(
+    quantize_A_v2_kernel<decltype(tag)::value><<<blocks_for(K, 128, padded_rows(N), 8), kBlock2d>>>(
         dA, d_alpha, N, K, s, dA_mod);
   });
   const SecondOperand op = {dA_mod, d_alpha, dA, 1, static_cast<size_t>(K)};
@@ -1588,7 +1594,8 @@ static long verify(blasHandle_t handle) {
     }
   };
   const struct { int M, N, K; } shapes[] = {
-      {96, 96, 96}, {64, 64, 1000}, {kTileRows + 32, kTileCols + 32, 64}};
+      {1, 1, 1}, {7, 5, 3}, {96, 96, 96}, {33, 65, 129}, {64, 64, 1000}, {20, 48, 257}, {1, 33, 4099},
+      {300, 1, 2050}, {kTileRows + 2, kTileCols + 6, 65}};
   for (const auto &shape : shapes) {
     const int M = shape.M, N = shape.N, K = shape.K, L = std::max(M, N);
     const size_t entries = static_cast<size_t>(L) * L;

@@ -5,8 +5,7 @@ Emscripten submits ``repro_sum``, ``sum2``, and ``repro_dot`` through
 product in ``webgpu_f64.wgsl``, one workgroup per lane. ``erfcx`` and
 ``erfcx_deriv`` stay on the interpreter in that file. Each interpreter step
 has one call site.
-An inlined integer ``dot2`` dropped the Chrome device. A missing adapter
-raises ``RuntimeError``.
+A missing adapter raises ``RuntimeError``.
 This module never calls the host kernel in place of a device result.
 An empty reduction is the defined ``+0`` and is not dispatched, because a
 zero-length storage buffer is not a ``vec2<u32>`` array.

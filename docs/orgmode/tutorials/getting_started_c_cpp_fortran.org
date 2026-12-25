@@ -144,8 +144,10 @@ module.
 Headless Chrome on SwiftShader returns 8 from =sum2= of the length-24
 cancellation tile.
 LFortran 0.71.0 registers the wasm32 and wasm64 targets.
-=lfortran --target=wasm32-unknown-emscripten= compiles
-=fortran/src/rgsafemath_ffi.f90=, =fortran/src/rgsafemath.f90=, and =fortran/test/test_rgsafemath.f90=.
+=lfortran --target=wasm32-unknown-emscripten= compiles three sources.
+The interface is =fortran/src/rgsafemath_ffi.f90=.
+The module is =fortran/src/rgsafemath.f90=.
+The test is =fortran/test/test_rgsafemath.f90=.
 =emcc= links those objects with =lfortran_runtime_wasm_emcc.o= and the
 =wasm32-unknown-emscripten= =librgsafemath.a=.
 Node prints =Fortran rgsafemath tests PASSED=.
@@ -164,7 +166,7 @@ That run is the handler ABI, not a JAX runtime.
 The handler results match native rgsafemath.
 The CUDA FFI sources stay refused.
 The Torch CPU kernels run through a shim of the PyTorch 2.16 stable ABI.
-libtorch did not run.
+The shim prints =note stable ABI shim; libtorch did not run=.
 The CUDA registrations are not compiled.
 Each CPU kernel matches native rgsafemath.
 The gpridge benchmark runs on the WebAssembly CPU.
@@ -175,4 +177,4 @@ product statically.
 The host binary is that same CPU source.
 For =M=16= (=N=400=) the factor and the weights match.
 The JSON backend is =webassembly-cpu=.
-CUDA did not run.
+The benchmark launches the CPU source only.

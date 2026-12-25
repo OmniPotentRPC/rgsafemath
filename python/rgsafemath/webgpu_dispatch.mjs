@@ -64,8 +64,8 @@ async function compilePipeline(device, module, entryPoint, layout, timeoutMs) {
   return device.createComputePipeline(desc);
 }
 
-// The lane product and the interpreter are separate modules. One module that
-// held both dropped the SwiftShader device.
+// The lane product and the interpreter stay in separate modules.
+// One shader module that contains both loses the SwiftShader device.
 function sliceF64(code, entries) {
   const splitAt = code.indexOf("// @f64-split\n");
   const interpAt = code.indexOf("// @f64-interp\n");

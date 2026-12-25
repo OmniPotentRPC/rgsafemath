@@ -97,11 +97,29 @@ All notable changes to `rgsafemath` will be documented in this file.
   Clang on aarch64 Linux names `long double`.
   The float64 kernels stay the default.
 - **WebAssembly (`wasm32-unknown-unknown` and `wasm32-unknown-emscripten`):**
-  - `par` builds on both wasm targets. Rayon stays on native hosts. WebAssembly runs those loops on `std::thread` when atomics are enabled, and in order otherwise. The Pyodide wheel stays sequential because Pyodide will not load a pthread side module.
-  - simd128 covers the lane kernels and `blue_norm2` when the target is built with `+simd128`. `simd_flags` bit 5 reports it. The product error of each lane still uses the correctly rounded software FMA.
-  - `torch_ops`, `torch_autograd`, and `jax_ops` call the rgsafemath kernels on NumPy arrays in Pyodide. Pyodide 314 has no Torch or JAX wheel. `webgpu` refuses a GPU kernel when there is no device or no binary64 shader, and it does not return a host result.
-  - The Pyodide CI job installs conda-forge LFortran 0.71.0 and runs `scripts/check_wasm_abi.sh`. That script runs the Fortran wasm test and requires `Fortran rgsafemath tests PASSED`.
-  - `scripts/fresh_wasm.sh` runs the core library tests and the `kernel_bits`, `spd_factor`, `statistics_oracle`, `errors`, and `certified_hard_cases` suites on `wasm32-unknown-emscripten`.
+  - `par` builds on both wasm targets.
+    Rayon stays on native hosts.
+    WebAssembly runs those loops on `std::thread` when atomics are enabled, and
+    in order otherwise.
+    The Pyodide wheel stays sequential because Pyodide will not load a pthread
+    side module.
+  - simd128 covers the lane kernels and `blue_norm2` when the target is built
+    with `+simd128`.
+    `simd_flags` bit 5 reports it.
+    The product error of each lane still uses the correctly rounded software
+    FMA.
+  - `torch_ops`, `torch_autograd`, and `jax_ops` call the rgsafemath kernels on
+    NumPy arrays in Pyodide.
+    Pyodide 314 has no Torch or JAX wheel.
+    `webgpu` refuses a GPU kernel when there is no device or no binary64 shader,
+    and it does not return a host result.
+  - The Pyodide CI job installs conda-forge LFortran 0.71.0 and runs
+    `scripts/check_wasm_abi.sh`.
+    That script runs the Fortran wasm test and requires
+    `Fortran rgsafemath tests PASSED`.
+  - `scripts/fresh_wasm.sh` runs the core library tests and the `kernel_bits`,
+    `spd_factor`, `statistics_oracle`, `errors`, and `certified_hard_cases`
+    suites on `wasm32-unknown-emscripten`.
 
 ### Changed
 - `exact_gemm` with the automatic backend computes most outputs with about twice the working precision.

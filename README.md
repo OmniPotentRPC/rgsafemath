@@ -99,7 +99,8 @@ bash scripts/build_pyodide_wheel.sh
 This writes a PEP 783 wheel (`cp314-cp314-pyemscripten_2026_0_wasm32`) for Pyodide 314.
 The driver is CPython 3.14, which this environment must already provide.
 The script also builds the core for `wasm32-unknown-unknown`.
-`bash scripts/fresh_wasm.sh` loads that wheel in Pyodide 314 and compares the kernels with a native build.
+`bash scripts/fresh_wasm.sh` loads that wheel in Pyodide 314 and compares the
+kernels with a native build.
 The Pyodide wheel stays single-threaded.
 The `par` feature builds on both wasm targets.
 An Emscripten build with atomics runs those loops on `std::thread`.

@@ -356,16 +356,13 @@ Fill, merge, and the scalar tail are separate entry points, so each soft-float
 operation stays one call site.
 The host dispatches four workgroups for the fill, one for the merge, and one for
 the tail.
-An inlined 16-wide merge tree dropped the Dawn instance under SwiftShader.
 The bits match the native lane sum.
 WGSL has no ``f64``.
 The shaders emulate the reduction with integer limbs.
 ``webgpu.erfcx`` and ``webgpu.erfcx_deriv`` run ``webgpu_f64.wgsl`` in one workgroup.
-``webgpu.dot2`` runs the same binary64 operations as sixteen workgroups.
+``webgpu.dot2`` runs those integer add, multiply, divide, and fused multiply-add
+operations as sixteen workgroups.
 Each workgroup is one lane, and a second dispatch merges those lanes.
-WGSL has no ``f64``, so that shader uses integer binary64 add, multiply, divide,
-and fused multiply-add.
-An inlined copy of those operations dropped the Chrome device.
 The lane kernel calls each operation from one site.
 The interpreter for ``erfcx`` stays a sequential loop with one site per operation.
 The lane counts match the native product.
@@ -377,8 +374,7 @@ The scalar tail is last.
 Headless Chrome on SwiftShader returns the native bits, including ``dot2`` of
 [1e16, 1, -1e16] with [1, 1, 1], which is 1, and ``erfcx(1)``.
 An empty ``dot2`` is +0 and is not dispatched.
-A missing adapter raises ``RuntimeError``.
-None of those calls return a host result.
+A missing adapter raises ``RuntimeError`` and does not substitute a host result.
 
 CUDA and HIP are not in the WebAssembly build.
 ``register_cuda_ops`` and a CUDA ``register_xla_ffi`` raise ``RuntimeError`` before

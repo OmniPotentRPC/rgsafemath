@@ -1,10 +1,11 @@
-"""Type stubs for the rgsafemath Python API."""
+"""Types of the Python package rgsafemath. The documentation is that of the compiled module."""
 
-
-from typing import Any, Literal, TypedDict, TypeAlias
+from typing import Any, Literal, TypeAlias, TypedDict, final, type_check_only
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+
+__version__: str
 
 ExactBackend: TypeAlias = Literal[
     "auto",
@@ -14,40 +15,440 @@ ExactBackend: TypeAlias = Literal[
     "output_lattice_sparse_low_byte",
 ]
 CenterModeName: TypeAlias = Literal["zero", "fp32", "fp64", "mean", "mean_fp32", "mean_fp64"]
+DispatchPolicyName: TypeAlias = Literal[
+    "analytical", "analytical_only", "bayesian_lcb", "lcb", "thompson"
+]
 
-__version__: str
+@type_check_only
+class GevRefineReport(TypedDict):
+    x: NDArray[np.float64]
+    lam: NDArray[np.float64]
+    iters_used: int
+    max_rel_residual: float
+    max_b_orth_err: float
+    weyl_eig_bounds: NDArray[np.float64]
+    kato_temple_bounds: NDArray[np.float64]
+    converged: bool
 
-def verify_no_fp_contraction() -> bool: ...
-def unit_roundoff() -> float: ...
-def exact_fma(a: float, b: float, c: float) -> float: ...
-def sum2(values: ArrayLike) -> float: ...
-def sum_k(values: ArrayLike, k: int = 3) -> float: ...
-def binary128_add(a: ArrayLike, b: ArrayLike, threads: int = 1) -> NDArray[np.uint64]: ...
-def binary128_sum(values: ArrayLike, threads: int = 1, accumulate: int = 0) -> tuple[int, int]: ...
-def binary128_dot(
-    x: ArrayLike, y: ArrayLike, threads: int = 1, accumulate: int = 0
-) -> tuple[int, int]: ...
-def binary128_format(lo: int, hi: int) -> str: ...
-def binary128_parse(text: str) -> tuple[int, int]: ...
-def binary128_from_f64(value: float) -> tuple[int, int]: ...
-def dot2(x: ArrayLike, y: ArrayLike) -> float: ...
-def dot2_dekker(x: ArrayLike, y: ArrayLike) -> float: ...
-def dot_k(x: ArrayLike, y: ArrayLike, k: int = 3) -> float: ...
-def exact_sum(values: ArrayLike) -> float: ...
-def exact_dot(x: ArrayLike, y: ArrayLike) -> float: ...
-def gemv_dot2(a: ArrayLike, x: ArrayLike) -> NDArray[np.float64]: ...
-def gemm_dot2(a: ArrayLike, b: ArrayLike) -> NDArray[np.float64]: ...
-def gemm_exact_residual(a: ArrayLike, b: ArrayLike, c: ArrayLike) -> NDArray[np.float64]: ...
-def hardware_topology() -> dict[str, Any]: ...
-def dispatcher_stats() -> dict[str, Any]: ...
-def dispatcher_reset() -> None: ...
-def dispatcher_set_policy(policy: str, beta: float = 0.25) -> None: ...
-def exact_gemm(
-    a: ArrayLike, b: ArrayLike, backend: ExactBackend = "auto"
-) -> NDArray[np.float64]: ...
+# Functions of numbers
+
+def acos_certified(x: float) -> float:
+    """Arc cosine of ``x`` in radians. It is NaN outside of ``[-1, 1]``."""
+
+def asin_certified(x: float) -> float:
+    """Arc sine of ``x`` in radians. It is NaN outside of ``[-1, 1]``."""
+
+def asinc_certified(x: float) -> float:
+    """``acos(x) / sqrt(1 - x**2)`` for ``-1 < x <= 1``, with the limit 1 at ``x = 1``."""
+
+def asinc_deriv_certified(x: float) -> float:
+    """Derivative of ``asinc_certified``, with the limit -1/3 at ``x = 1``."""
+
+def atan2_certified(y: float, x: float) -> float:
+    """Angle of the point ``(x, y)`` in radians, from -pi to pi."""
+
+def atan_certified(x: float) -> float:
+    """Arc tangent of ``x`` in radians."""
+
+def chan_merge(
+    a_count: int, a_mean: float, a_m2: float, b_count: int, b_mean: float, b_m2: float
+) -> tuple[int, float, float]:
+    """Merges the statistics of two samples into those of all their values."""
+
+def cospi_certified(x: float) -> float:
+    """``cos(pi * x)``, exactly zero for ``x`` halfway between two integers."""
+
+def erf_certified(x: float) -> float:
+    """Error function ``erf(x)``."""
+
+def erfc_certified(x: float) -> float:
+    """Complementary error function ``1 - erf(x)``, down to the smallest subnormal number."""
+
+def erfcx_certified(x: float) -> float:
+    """Scaled complementary error function ``exp(x**2) * erfc(x)``."""
+
+def erfcx_deriv_certified(x: float) -> float:
+    """Derivative ``2 * x * erfcx(x) - 2 / sqrt(pi)`` of ``erfcx``, without its cancellation."""
+
+def exact_fma(a: float, b: float, c: float) -> float:
+    """``a * b + c`` with a single rounding, also on a machine without such an instruction."""
+
+def exp_certified(x: float) -> float:
+    """Exponential function ``e**x``, subnormal results included."""
+
+def expm1_certified(x: float) -> float:
+    """``exp(x) - 1`` without cancellation near zero."""
+
+def half_minus_atan_over_pi(t: float) -> float:
+    """Upper tail ``0.5 - atan(t) / pi`` of the Cauchy distribution, also for a very large ``t``."""
+
+def kahan_triangle_area(a: float, b: float, c: float) -> float:
+    """Area of the triangle with the side lengths ``a``, ``b`` and ``c``, also for a needle."""
+
+def lambert_w0_certified(z: float) -> float:
+    """Principal branch of the Lambert function: ``w * exp(w) = z`` for ``z >= -1/e``."""
+
+def lambert_wm1_certified(z: float) -> float:
+    """Branch -1 of the Lambert function: ``w * exp(w) = z`` with ``w <= -1`` for ``-1/e <= z < 0``."""
+
+def ldexp_f64(x: float, exp: int) -> float:
+    """``x * 2**exp`` with a single rounding. An overflow gives an infinity."""
+
+def ln1p_certified(t: float) -> float:
+    """``ln(1 + t)`` without cancellation near zero."""
+
+def ln_certified(x: float) -> float:
+    """Natural logarithm of ``x``, subnormal arguments included."""
+
+def ln_fast(x: float) -> float:
+    """Natural logarithm of ``x`` with a shorter series than ``ln_certified``."""
+
+def log10_certified(x: float) -> float:
+    """Logarithm of ``x`` to the base 10, exact for the powers of ten from 1 to 1e22."""
+
+def log1mexp(a: float) -> float:
+    """``ln(1 - exp(-a))`` for ``a > 0`` without cancellation."""
+
+def log2_certified(x: float) -> float:
+    """Logarithm of ``x`` to the base 2, exact for the powers of two."""
+
+def log_add_exp_certified(a: float, b: float) -> float:
+    """``ln(exp(a) + exp(b))`` without overflow."""
+
+def log_sinh_positive(x: float) -> float:
+    """``ln(sinh(x))`` for ``x > 0`` without overflow."""
+
+def phi1_certified(x: float) -> float:
+    """``(exp(x) - 1) / x``, with the limit 1 at zero."""
+
+def phi2_certified(x: float) -> float:
+    """``(exp(x) - 1 - x) / x**2``, with the limit 1/2 at zero."""
+
+def robust_complex_div(ar: float, ai: float, br: float, bi: float) -> tuple[float, float]:
+    """Real and imaginary part of ``(ar + 1j * ai) / (br + 1j * bi)``, without overflow on the way."""
+
+def safe_givens(f: float, g: float) -> tuple[float, float, float]:
+    """Givens rotation ``(c, s, r)`` with ``c * f + s * g = r`` and ``c * g - s * f = 0``."""
+
+def sincospi_certified(x: float) -> tuple[float, float]:
+    """``(sin(pi * x), cos(pi * x))`` with the bits of ``sinpi_certified`` and ``cospi_certified``."""
+
+def sinhc_pair_certified(x: float) -> tuple[float, float]:
+    """``(sinh(x) / x, (x * cosh(x) - sinh(x)) / x**3)``, with the limits 1 and 1/3 at zero."""
+
+def sinpi_certified(x: float) -> float:
+    """``sin(pi * x)``, exactly zero for an integer ``x``."""
+
+def solve_quadratic_real(a: float, b: float, c: float) -> tuple[float, float] | None:
+    """Real solutions ``(low, high)`` of ``a * x**2 + b * x + c = 0``, or None without any."""
+
+def unit_roundoff() -> float:
+    """Unit roundoff of a Python float, ``2**-53``."""
+
+def verify_no_fp_contraction() -> bool:
+    """True if this build keeps the rounding errors that the exact transformations rely on."""
+
+# Functions of each element of an array
+
+def acos_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``acos_certified`` of each element of ``xs``."""
+
+def acos_certified_slice_parallel(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``acos_certified_slice`` on several threads, with the same bits."""
+
+def asin_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``asin_certified`` of each element of ``xs``."""
+
+def asin_certified_slice_parallel(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``asin_certified_slice`` on several threads, with the same bits."""
+
+def atan2_certified_slice(
+    ys: ArrayLike, xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``atan2_certified`` of each pair of elements of ``ys`` and ``xs``, which have equal shapes."""
+
+def atan2_certified_slice_parallel(
+    ys: ArrayLike, xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``atan2_certified_slice`` on several threads, with the same bits."""
+
+def atan_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``atan_certified`` of each element of ``xs``."""
+
+def atan_certified_slice_parallel(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``atan_certified_slice`` on several threads, with the same bits."""
+
+def cospi_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``cospi_certified`` of each element of ``xs``."""
+
+def erf_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``erf_certified`` of each element of ``xs``."""
+
+def erf_certified_slice_parallel(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``erf_certified_slice`` on several threads, with the same bits."""
+
+def erfc_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``erfc_certified`` of each element of ``xs``."""
+
+def erfc_certified_slice_parallel(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``erfc_certified_slice`` on several threads, with the same bits."""
+
+def erfcx_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``erfcx_certified`` of each element of ``xs``."""
+
+def erfcx_deriv_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``erfcx_deriv_certified`` of each element of ``xs``."""
+
+def erfcx_deriv_slice(
+    xs: ArrayLike, ys: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Derivative of ``erfcx`` at each element of ``xs``, given ``ys = erfcx_certified_slice(xs)``."""
+
+def exp_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``exp_certified`` of each element of ``xs``."""
+
+def expm1_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``expm1_certified`` of each element of ``xs``."""
+
+def expm1_certified_slice_parallel(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``expm1_certified_slice`` on several threads, with the same bits."""
+
+def ln1p_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``ln1p_certified`` of each element of ``xs``."""
+
+def ln1p_certified_slice_parallel(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``ln1p_certified_slice`` on several threads, with the same bits."""
+
+def ln_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``ln_certified`` of each element of ``xs``."""
+
+def ln_fast_slice(xs: ArrayLike, *, out: NDArray[np.float64] | None = None) -> NDArray[np.float64]:
+    """``ln_fast`` of each element of ``xs``."""
+
+def phi1_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``phi1_certified`` of each element of ``xs``."""
+
+def phi2_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``phi2_certified`` of each element of ``xs``."""
+
+def sincospi_certified_slice(
+    xs: ArrayLike, *, out: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """``sinpi_certified`` and ``cospi_certified`` of each element of ``xs``."""
+
+def sinpi_certified_slice(
+    xs: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``sinpi_certified`` of each element of ``xs``."""
+
+# Sums, dot products and other reductions
+
+def acute_angle_rad(x: ArrayLike, y: ArrayLike) -> float:
+    """Angle between the lines along ``x`` and ``y`` in radians, from 0 to pi/2."""
+
+def angle_rad(x: ArrayLike, y: ArrayLike) -> float:
+    """Angle between the vectors ``x`` and ``y`` in radians, accurate also for nearly parallel ones."""
+
+def blue_norm2(x: ArrayLike) -> float:
+    """Euclidean length of ``x`` without overflow or underflow on the way."""
+
+def blue_norm2_rows(x: ArrayLike, *, out: NDArray[np.float64] | None = None) -> NDArray[np.float64]:
+    """Euclidean length of each row of ``x``, that is along its last axis."""
+
+def comp_clenshaw(coeffs: ArrayLike, x: float) -> tuple[float, float]:
+    """Value at ``x`` of the Chebyshev series with the coefficients ``coeffs``, that of ``T_0``
+    first.
+    """
+
+def comp_horner(coeffs: ArrayLike, x: float) -> float:
+    """Value at ``x`` of the polynomial whose coefficients are ``coeffs``, the leading one first."""
+
+def dot2(x: ArrayLike, y: ArrayLike) -> float:
+    """Compensated dot product of ``x`` and ``y``: as accurate as in twice the precision."""
+
+def dot2_dekker(x: ArrayLike, y: ArrayLike) -> float:
+    """Compensated dot product of ``x`` and ``y`` without a fused multiply-add."""
+
+def dot_bf16(a: ArrayLike, b: ArrayLike) -> float:
+    """Compensated dot product of bfloat16 numbers, given by their bits or as bfloat16 arrays."""
+
+def dot_f16(a: ArrayLike, b: ArrayLike) -> float:
+    """Compensated dot product of ``a`` and ``b``, which are converted to float16 first."""
+
+def dot_k(x: ArrayLike, y: ArrayLike, k: int = 3) -> float:
+    """Dot product of ``x`` and ``y`` as accurate as in ``k`` times the precision."""
+
+def exact_dot(x: ArrayLike, y: ArrayLike) -> float:
+    """Exact dot product of ``x`` and ``y``, rounded once to the nearest number."""
+
+def exact_sum(values: ArrayLike) -> float:
+    """Exact sum of ``values``, rounded once to the nearest number."""
+
+def exact_sum_sign(xs: ArrayLike) -> int:
+    """Sign of the exact sum of ``xs``: -1, 0 or 1. With a NaN it is 0."""
+
+def fab_sum(xs: ArrayLike, block_size: int = 64) -> float:
+    """Sum of ``xs`` with compensation between blocks of ``block_size`` numbers only."""
+
+def fast_acc_sum(xs: ArrayLike) -> float:
+    """Sum of ``xs`` from its exact value, also if nearly everything cancels."""
+
+def log_sum_exp_certified(xs: ArrayLike) -> float:
+    """``ln(sum(exp(xs)))`` without overflow."""
+
+def one_minus_sum(probs: ArrayLike) -> float:
+    """``1 - sum(probs)`` with a compensated sum, which keeps the digits of a small difference."""
+
+def repro_dot(x: ArrayLike, y: ArrayLike) -> float:
+    """Exact dot product of ``x`` and ``y``, rounded once to the nearest number."""
+
+def repro_sum(xs: ArrayLike) -> float:
+    """Exact sum of ``xs``, rounded once to the nearest number."""
+
+def repro_sum_bf16(bits: ArrayLike) -> float:
+    """Exact sum of bfloat16 numbers, given by their bits or as a bfloat16 array, rounded once."""
+
+def repro_sum_f16(arr: ArrayLike) -> float:
+    """Exact sum of the elements of ``arr``, which are converted to float16 first, rounded once."""
+
+def sum2(values: ArrayLike) -> float:
+    """Compensated sum of ``values``: as accurate as in twice the precision, rounded at the end."""
+
+def sum_bf16(bits: ArrayLike) -> float:
+    """Compensated sum of bfloat16 numbers, given by their bits or as a bfloat16 array."""
+
+def sum_f16(arr: ArrayLike) -> float:
+    """Compensated sum of the elements of ``arr``, which are converted to float16 first."""
+
+def sum_k(values: ArrayLike, k: int = 3) -> float:
+    """Sum of ``values`` as accurate as in ``k`` times the precision, rounded at the end."""
+
+def welford_stats(xs: ArrayLike) -> tuple[int, float, float, float, float]:
+    """Number, mean and variances of ``xs`` without the cancellation of the textbook formula."""
+
+# Products of matrices
+
 def centered_crt_gemm_i64(
     a: ArrayLike, b: ArrayLike, mode: CenterModeName = "mean"
-) -> tuple[Any, int]: ...
+) -> tuple[Any, int]:
+    """Exact product of the matrices ``a`` and ``b`` of 64-bit integers."""
+
+def csr_dot2_residual(
+    indptr: ArrayLike, indices: ArrayLike, data: ArrayLike, x: ArrayLike, b: ArrayLike
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Compensated ``b - a @ x`` for a sparse matrix ``a``."""
+
+def exact_gemm(
+    a: ArrayLike,
+    b: ArrayLike,
+    backend: ExactBackend = "auto",
+    *,
+    out: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """Product of the matrices ``a`` and ``b``, each element rounded once from its exact value."""
+
+def gemm_bf16(
+    a: ArrayLike, b: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Compensated product of bfloat16 matrices, given by their bits or as bfloat16 arrays."""
+
+def gemm_dot2(
+    a: ArrayLike, b: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Product of the ``(m, k)`` matrix ``a`` and the ``(k, n)`` matrix ``b``."""
+
+def gemm_exact_residual(
+    a: ArrayLike, b: ArrayLike, c: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """``c - a @ b``, each element rounded once from its exact value."""
+
+def gemm_f16(
+    a: ArrayLike, b: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Compensated product of the matrices ``a`` and ``b``, which are converted to float16 first."""
+
+def gemv_dot2(
+    a: ArrayLike, x: ArrayLike, *, out: NDArray[np.float64] | None = None
+) -> NDArray[np.float64]:
+    """Product of the ``(m, k)`` matrix ``a`` and the vector ``x`` of ``k`` numbers."""
+
+def gram_upper_f64_simd(rows: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """``gram_upper_u64`` with float64 results. They are exact as long as they are below ``2**53``."""
+
+def gram_upper_ozaki_ii(rows: ArrayLike) -> tuple[NDArray[np.uint64], NDArray[np.uint64]]:
+    """``gram_upper_u64`` through products of 8-bit residues, with the same results."""
+
+def gram_upper_u64(rows: ArrayLike) -> tuple[NDArray[np.uint64], NDArray[np.uint64]]:
+    """Exact Gram matrix of the columns of ``rows``, whose elements fit in uint16."""
+
+def ozaki2_dot(x: ArrayLike, y: ArrayLike, certified: bool = True) -> tuple[float, float | None]:
+    """Dot product of ``x`` and ``y`` through integers modulo several primes."""
+
+def ozaki2_gemm(
+    a: ArrayLike, b: ArrayLike, certified: bool = True
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    """Product of the matrices ``a`` and ``b`` through integers modulo several primes."""
+
+# The choice of the algorithm of `exact_gemm`
+
+def dispatcher_reset() -> None:
+    """Forgets what ``exact_gemm`` has measured in this process. The policy stays."""
+
+def dispatcher_set_policy(policy: DispatchPolicyName, beta: float = 0.25) -> None:
+    """Sets how ``exact_gemm`` chooses its algorithm in this process. Every choice gives the same
+    bits.
+    """
+
+def dispatcher_stats() -> dict[str, Any]:
+    """The policy of ``exact_gemm``, and what it has measured in this process, as a dictionary."""
+
+def hardware_topology() -> dict[str, Any]:
+    """The processor as ``exact_gemm`` sees it, as a dictionary."""
+
+# Bounds for Gaussian processes
+
 def goal_cert_gp_posterior(
     k_mat: ArrayLike,
     b_mat: ArrayLike,
@@ -60,16 +461,9 @@ def goal_cert_gp_posterior(
     NDArray[np.float64],
     NDArray[np.float64],
     NDArray[np.float64],
-]: ...
-def goal_cert_unfinished_queries(
-    k_mat: ArrayLike,
-    b_mat: ArrayLike,
-    x_mat: ArrayLike,
-    noise_floor: ArrayLike,
-    k_star_diag: ArrayLike,
-    tau_mu: float,
-    tau_var: float,
-) -> NDArray[np.int64]: ...
+]:
+    """Bounds of the mean and the variance of a Gaussian process from an approximate solution."""
+
 def goal_cert_pcg_refine(
     k_mat: ArrayLike,
     sigma2: ArrayLike,
@@ -88,139 +482,64 @@ def goal_cert_pcg_refine(
     int,
     int,
     bool,
-]: ...
-def ozaki2_dot(
-    x: ArrayLike, y: ArrayLike, certified: bool = True
-) -> tuple[float, float | None]: ...
-def ozaki2_gemm(
-    a: ArrayLike, b: ArrayLike, certified: bool = True
-) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]: ...
-def gram_upper_u64(rows: ArrayLike) -> tuple[NDArray[np.uint64], NDArray[np.uint64]]: ...
-def gram_upper_f64_simd(rows: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
-def gram_upper_ozaki_ii(rows: ArrayLike) -> tuple[NDArray[np.uint64], NDArray[np.uint64]]: ...
-def csr_dot2_residual(
-    indptr: ArrayLike,
-    indices: ArrayLike,
-    data: ArrayLike,
-    x: ArrayLike,
-    b: ArrayLike,
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
-def ln_certified(x: float) -> float: ...
-def ln_certified_slice(xs: ArrayLike) -> NDArray[np.float64]: ...
-def ln_fast(x: float) -> float: ...
-def ln_fast_slice(xs: ArrayLike) -> NDArray[np.float64]: ...
-def ln1p_certified(t: float) -> float: ...
-def log2_certified(x: float) -> float: ...
-def log10_certified(x: float) -> float: ...
-def exp_certified(x: float) -> float: ...
-def expm1_certified(x: float) -> float: ...
-def atan_certified(x: float) -> float: ...
-def half_minus_atan_over_pi(t: float) -> float: ...
-def one_minus_sum(probs: ArrayLike) -> float: ...
-def erfcx_certified(x: float) -> float: ...
-def erfcx_deriv_certified(x: float) -> float: ...
-def erfc_certified(x: float) -> float: ...
-def erf_certified(x: float) -> float: ...
-def lambert_w0_certified(z: float) -> float: ...
-def lambert_wm1_certified(z: float) -> float: ...
-def phi1_certified(x: float) -> float: ...
-def phi2_certified(x: float) -> float: ...
-def sinpi_certified(x: float) -> float: ...
-def cospi_certified(x: float) -> float: ...
-def log_add_exp_certified(a: float, b: float) -> float: ...
-def log_sum_exp_certified(xs: ArrayLike) -> float: ...
-def repro_sum(xs: ArrayLike) -> float: ...
-def repro_dot(x: ArrayLike, y: ArrayLike) -> float: ...
-def sum_f16(arr: ArrayLike) -> float: ...
-def sum_bf16(bits: ArrayLike) -> float: ...
-def repro_sum_f16(arr: ArrayLike) -> float: ...
-def repro_sum_bf16(bits: ArrayLike) -> float: ...
-def dot_f16(a: ArrayLike, b: ArrayLike) -> float: ...
-def dot_bf16(a: ArrayLike, b: ArrayLike) -> float: ...
-def gemm_f16(a: ArrayLike, b: ArrayLike) -> NDArray[np.float64]: ...
-def gemm_bf16(a: ArrayLike, b: ArrayLike) -> NDArray[np.float64]: ...
-def dlpack_sum2(tensor: object) -> float: ...
-def dlpack_repro_sum(tensor: object) -> float: ...
-def dlpack_dot2(x: object, y: object) -> float: ...
-def dlpack_repro_dot(x: object, y: object) -> float: ...
-def exp_certified_slice(xs: ArrayLike) -> NDArray[np.float64]: ...
-def erfcx_certified_slice(xs: ArrayLike) -> NDArray[np.float64]: ...
-def erfcx_deriv_certified_slice(xs: ArrayLike) -> NDArray[np.float64]: ...
-def erfcx_deriv_slice(xs: ArrayLike, ys: ArrayLike) -> NDArray[np.float64]: ...
-def phi1_certified_slice(xs: ArrayLike) -> NDArray[np.float64]: ...
-def phi2_certified_slice(xs: ArrayLike) -> NDArray[np.float64]: ...
-def sinpi_certified_slice(xs: ArrayLike) -> NDArray[np.float64]: ...
-def cospi_certified_slice(xs: ArrayLike) -> NDArray[np.float64]: ...
-def sincospi_certified(x: float) -> tuple[float, float]: ...
-def sincospi_certified_slice(
-    xs: ArrayLike,
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
-def sinhc_pair_certified(x: float) -> tuple[float, float]: ...
-def ldexp_f64(x: float, exp: int) -> float: ...
-def atan2_certified(y: float, x: float) -> float: ...
-def asin_certified(x: float) -> float: ...
-def acos_certified(x: float) -> float: ...
-def blue_norm2(x: ArrayLike) -> float: ...
-def blue_norm2_rows(x: ArrayLike) -> NDArray[np.float64]: ...
-def angle_rad(x: ArrayLike, y: ArrayLike) -> float: ...
-def acute_angle_rad(x: ArrayLike, y: ArrayLike) -> float: ...
-def subspace_angles_rad(q_a: ArrayLike, q_b: ArrayLike) -> NDArray[np.float64]: ...
-def log1mexp(a: float) -> float: ...
-def log_sinh_positive(x: float) -> float: ...
-def asinc_certified(x: float) -> float: ...
-def asinc_deriv_certified(x: float) -> float: ...
-def fast_acc_sum(xs: ArrayLike) -> float: ...
-def exact_sum_sign(xs: ArrayLike) -> int: ...
-def fab_sum(xs: ArrayLike, block_size: int = 64) -> float: ...
-def welford_stats(xs: ArrayLike) -> tuple[int, float, float, float, float]: ...
-def chan_merge(
-    a_count: int,
-    a_mean: float,
-    a_m2: float,
-    b_count: int,
-    b_mean: float,
-    b_m2: float,
-) -> tuple[int, float, float]: ...
+]:
+    """Solves for the mean and the variance of a Gaussian process until their bounds are narrow."""
+
+def goal_cert_unfinished_queries(
+    k_mat: ArrayLike,
+    b_mat: ArrayLike,
+    x_mat: ArrayLike,
+    noise_floor: ArrayLike,
+    k_star_diag: ArrayLike,
+    tau_mu: float,
+    tau_var: float,
+) -> NDArray[np.int64]:
+    """Queries whose bounds are wider than the tolerances."""
+
+# Eigenvalues, linear systems and bases
+
+def mgs2_reorthogonalize(q: ArrayLike) -> tuple[NDArray[np.float64], int]:
+    """Orthonormal basis of the columns of ``q``."""
+
+def ogita_aishima_sygev_refine(
+    a: ArrayLike, b: ArrayLike, x: ArrayLike, lam: ArrayLike, max_iters: int = 8, tol: float = 1e-13
+) -> GevRefineReport:
+    """Improves all eigenvalues and eigenvectors of ``a @ x = lam * b @ x`` at once."""
+
 def ruiz_equilibrate(
-    a: ArrayLike,
-    max_iters: int = 100,
-    tol: float = 1e-12,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], int]: ...
-def solve_quadratic_real(a: float, b: float, c: float) -> tuple[float, float] | None: ...
-def kahan_triangle_area(a: float, b: float, c: float) -> float: ...
-def comp_horner(coeffs: ArrayLike, x: float) -> float: ...
-def comp_clenshaw(coeffs: ArrayLike, x: float) -> tuple[float, float]: ...
-def robust_complex_div(ar: float, ai: float, br: float, bi: float) -> tuple[float, float]: ...
-def safe_givens(f: float, g: float) -> tuple[float, float, float]: ...
-def mgs2_reorthogonalize(q: ArrayLike) -> tuple[NDArray[np.float64], int]: ...
+    a: ArrayLike, max_iters: int = 100, tol: float = 1e-12
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], int]:
+    """Scales the rows and the columns of ``a`` until the largest magnitude in each is near 1."""
+
+def spd_solve_refine(
+    a: ArrayLike, b: ArrayLike, max_iters: int = 4, tol: float = 1e-14
+) -> tuple[NDArray[np.float64], int, float]:
+    """Solution ``x`` of ``a @ x = b`` for a symmetric positive definite ``(n, n)`` matrix ``a``."""
+
+def subspace_angles_rad(q_a: ArrayLike, q_b: ArrayLike) -> NDArray[np.float64]:
+    """Angles in radians between the spaces that the columns of ``q_a`` and of ``q_b`` span."""
+
+def sym_gev_b_orthonormalize(b: ArrayLike, x: ArrayLike) -> tuple[NDArray[np.float64], float]:
+    """Makes the columns of ``x`` orthonormal in the inner product ``v @ b @ w``."""
+
+def sym_gev_exact_rayleigh(a: ArrayLike, b: ArrayLike, x: ArrayLike) -> tuple[float, float, float]:
+    """Rayleigh quotient of the vector ``x`` for the ``(n, n)`` matrices ``a`` and ``b``."""
+
 def sym_gev_exact_residual(
-    a: ArrayLike, b: ArrayLike, x: ArrayLike, lam: ArrayLike
-) -> NDArray[np.float64]: ...
-def sym_gev_exact_rayleigh(
-    a: ArrayLike, b: ArrayLike, x: ArrayLike
-) -> tuple[float, float, float]: ...
-def sym_gev_b_orthonormalize(
-    b: ArrayLike, x: ArrayLike
-) -> tuple[NDArray[np.float64], float]: ...
-class GevRefineReport(TypedDict):
-    x: NDArray[np.float64]
-    lam: NDArray[np.float64]
-    iters_used: int
-    max_rel_residual: float
-    max_b_orth_err: float
-    weyl_eig_bounds: NDArray[np.float64]
-    kato_temple_bounds: NDArray[np.float64]
-    converged: bool
-
-
-def sym_gev_subset_refine(
     a: ArrayLike,
     b: ArrayLike,
     x: ArrayLike,
     lam: ArrayLike,
-    max_iters: int = 4,
-    tol: float = 1e-13,
-) -> GevRefineReport: ...
+    *,
+    out: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """``a @ x - b @ x @ diag(lam)``, each element rounded once from its exact value."""
+
+def sym_gev_subset_refine(
+    a: ArrayLike, b: ArrayLike, x: ArrayLike, lam: ArrayLike, max_iters: int = 4, tol: float = 1e-13
+) -> GevRefineReport:
+    """Improves approximate eigenvalues and eigenvectors of ``a @ x = lam * b @ x``."""
+
 def sym_gev_subset_refine_block2(
     a: ArrayLike,
     s11: ArrayLike,
@@ -230,33 +549,110 @@ def sym_gev_subset_refine_block2(
     lam: ArrayLike,
     max_iters: int = 4,
     tol: float = 1e-13,
-) -> GevRefineReport: ...
-def ogita_aishima_sygev_refine(
-    a: ArrayLike,
-    b: ArrayLike,
-    x: ArrayLike,
-    lam: ArrayLike,
-    max_iters: int = 8,
-    tol: float = 1e-13,
-) -> GevRefineReport: ...
-def spd_solve_refine(
-    a: ArrayLike,
-    b: ArrayLike,
-    max_iters: int = 4,
-    tol: float = 1e-14,
-) -> tuple[NDArray[np.float64], int, float]: ...
+) -> GevRefineReport:
+    """``sym_gev_subset_refine`` for a ``b`` that has the matrix ``s11`` twice on its diagonal."""
+
+# Numbers in the format binary128
+
+def binary128_add(
+    a: ArrayLike, b: ArrayLike, threads: int = 1, *, out: NDArray[np.uint64] | None = None
+) -> NDArray[np.uint64]:
+    """Sum of each pair of the binary128 numbers ``a`` and ``b``, rounded to the nearest one."""
+
+def binary128_dot(
+    x: ArrayLike, y: ArrayLike, threads: int = 1, accumulate: Literal[0, 1, 2] = 0
+) -> tuple[int, int]:
+    """Dot product of the binary128 numbers ``x`` and ``y``, uint64 arrays of the shape ``(n, 2)``."""
+
+def binary128_format(lo: int, hi: int) -> str:
+    """Decimal text of the binary128 number with the low bits ``lo`` and the high bits ``hi``."""
+
+def binary128_from_f64(value: float) -> tuple[int, int]:
+    """The low and the high 64 bits of ``value`` in the format binary128, which holds it exactly."""
+
+def binary128_parse(text: str) -> tuple[int, int]:
+    """The binary128 number nearest to the decimal or hexadecimal number ``text``."""
+
+def binary128_sum(
+    values: ArrayLike, threads: int = 1, accumulate: Literal[0, 1, 2] = 0
+) -> tuple[int, int]:
+    """Sum of the binary128 numbers in ``values``, a uint64 array of the shape ``(n, 2)``."""
+
+# Tensors of other packages
+
+def dlpack_dot2(x: object, y: object) -> float:
+    """Compensated dot product of two tensors of the same dtype, read in place."""
+
+def dlpack_repro_dot(x: object, y: object) -> float:
+    """Exact dot product of two tensors of the same dtype, read in place and rounded once."""
+
+def dlpack_repro_sum(tensor: object) -> float:
+    """Exact sum of the elements of ``tensor``, read in place and rounded once."""
+
+def dlpack_sum2(tensor: object) -> float:
+    """Compensated sum of the elements of ``tensor``, read in place."""
+
+# Sums that depend on the positions of the numbers
+
+@final
+class OrderedF64:
+    """Reduction of ``length`` numbers in the order of their positions."""
+
+    def __new__(
+        cls,
+        stream: int,
+        length: int,
+        operation: Literal["sum", "product", "difference"] = "sum",
+    ) -> OrderedF64: ...
+    def push(self, index: int, value: float) -> None:
+        """Adds the number ``value`` at the position ``index``."""
+
+    def push_bits(self, index: int, bits: int) -> None:
+        """Adds the number with the given bits at the position ``index``."""
+
+    def push_span_bits(self, start: int, values: ArrayLike) -> None:
+        """Adds the numbers with the bits ``values``, a uint64 array, from the position ``start``
+        on.
+        """
+
+    def merge(self, other: OrderedF64) -> None:
+        """Adds the numbers of ``other``, whose positions must be different."""
+
+    def finish(self) -> float:
+        """The result, for which every position needs a number."""
+
+    def finish_bits(self) -> int:
+        """Bits of the result, for which every position needs a number."""
+
+    def block_count(self) -> int:
+        """Number of partial results that the object stores."""
+
+    def to_wire(self) -> bytes:
+        """The object as bytes, the same on every machine."""
+
+    @staticmethod
+    def from_wire(data: bytes) -> OrderedF64:
+        """The object that ``to_wire`` has turned into ``data``."""
 
 __all__ = [
     "OrderedF64",
     "__version__",
     "acos_certified",
+    "acos_certified_slice",
+    "acos_certified_slice_parallel",
     "acute_angle_rad",
     "angle_rad",
     "asin_certified",
+    "asin_certified_slice",
+    "asin_certified_slice_parallel",
     "asinc_certified",
     "asinc_deriv_certified",
     "atan2_certified",
+    "atan2_certified_slice",
+    "atan2_certified_slice_parallel",
     "atan_certified",
+    "atan_certified_slice",
+    "atan_certified_slice_parallel",
     "binary128_add",
     "binary128_dot",
     "binary128_format",
@@ -285,7 +681,11 @@ __all__ = [
     "dot_f16",
     "dot_k",
     "erf_certified",
+    "erf_certified_slice",
+    "erf_certified_slice_parallel",
     "erfc_certified",
+    "erfc_certified_slice",
+    "erfc_certified_slice_parallel",
     "erfcx_certified",
     "erfcx_certified_slice",
     "erfcx_deriv_certified",
@@ -299,6 +699,8 @@ __all__ = [
     "exp_certified",
     "exp_certified_slice",
     "expm1_certified",
+    "expm1_certified_slice",
+    "expm1_certified_slice_parallel",
     "fab_sum",
     "fast_acc_sum",
     "gemm_bf16",
@@ -319,8 +721,12 @@ __all__ = [
     "lambert_wm1_certified",
     "ldexp_f64",
     "ln1p_certified",
+    "ln1p_certified_slice",
+    "ln1p_certified_slice_parallel",
     "ln_certified",
+    "ln_certified_slice",
     "ln_fast",
+    "ln_fast_slice",
     "log10_certified",
     "log1mexp",
     "log2_certified",
@@ -364,17 +770,3 @@ __all__ = [
     "verify_no_fp_contraction",
     "welford_stats",
 ]
-
-
-class OrderedF64:
-    def __init__(self, stream: int, length: int, operation: str = "sum") -> None: ...
-    def push(self, index: int, value: float) -> None: ...
-    def push_bits(self, index: int, bits: int) -> None: ...
-    def push_span_bits(self, start: int, values: NDArray[np.uint64]) -> None: ...
-    def merge(self, other: OrderedF64) -> None: ...
-    def finish(self) -> float: ...
-    def finish_bits(self) -> int: ...
-    def block_count(self) -> int: ...
-    def to_wire(self) -> bytes: ...
-    @staticmethod
-    def from_wire(data: bytes) -> OrderedF64: ...

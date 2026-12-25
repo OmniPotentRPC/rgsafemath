@@ -10,6 +10,12 @@
 //! Designed as a zero-bloat Rust core with C11, C++20, Fortran 2008, and Python
 //! bindings for the OmniPotentRPC / `scimap` scientific ecosystem (`amsel`,
 //! `rsx-rs`, `rgpot`, `rgmin`, `rgsaddle`, `rgflux`, `rgdesc`).
+//!
+//! # Floating-point environment
+//!
+//! The exact functions return the same bits in every floating-point environment of x86-64 and
+//! AArch64, for example where the calling program rounds up or takes subnormal numbers for zeros.
+//! They leave that environment as it is. All other functions need the default one.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 

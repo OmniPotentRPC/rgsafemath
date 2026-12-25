@@ -21,6 +21,11 @@ extern "C" {
 #define RGSAFEMATH_ERR_PIVOT       4
 #define RGSAFEMATH_ERR_NOT_CONVERGED 5
 
+/* Exact products and residuals, reproducible and exact sums, exact functions of frames, and
+ * binary128 return the same bits in every floating-point environment of x86-64 and AArch64: in all
+ * rounding modes, and where subnormal numbers count as zeros. They leave the environment of the
+ * caller as it is. All other functions need the default environment. */
+
 typedef struct rgsafemath_version {
     uint32_t major;
     uint32_t minor;

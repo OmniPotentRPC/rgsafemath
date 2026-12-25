@@ -210,6 +210,12 @@ All notable changes to `rgsafemath` will be documented in this file.
 - Prepared SIMD stencil runs write every component of an array-of-structures
   cell.
 - A fused stencil center uses `fma_f64`, so that body builds without `std`.
+- The exact functions return the same bits in every floating-point environment of x86-64 and AArch64.
+  In 0.13.0, another rounding mode could change exact products and residuals.
+  Where subnormal numbers count as zeros, `repro_dot`, `ReproAcc::add_prod`, `exact_sum_f64`, `exact_dot_f64`, `exact_sum_sign`, `repro_sum_bf16` and the exact products lost them.
+  All of them now do their own work in the default environment and then return to that of the caller.
+- `exact_sum_f64` returns the infinity among its numbers also where the sum of the others overflows to the other one.
+  That was a NaN.
 - **Incomplete beta function of tiny parameters (`statistics`):**
   - `beta_inc_certified` keeps the digits of a tail that is small because a parameter is below about `3e-275`. Products in the subnormal range cost it some of them, and for the smallest parameters the tail was negative.
 

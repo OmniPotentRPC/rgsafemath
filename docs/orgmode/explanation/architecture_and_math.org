@@ -376,6 +376,38 @@ So parts of the inner indices can run on different machines, and the result is
 rounded once.
 =rgsafemath_mpi.h= reduces them with a commutative =MPI_Op=.
 
+* Exact results in every floating-point environment
+
+A program can change how its floating-point operations work.
+Interval arithmetic rounds up or down.
+Programs that GCC links with =-ffast-math= take subnormal numbers for zeros, and
+so does PyTorch on request.
+Fortran programs often stop at an overflow.
+These settings belong to a thread, and every library that it calls works with
+them.
+
+The exact functions return the same bits with all settings of x86-64 and
+AArch64.
+They read the control register first, which takes less than a nanosecond.
+With other settings than the default ones, they change it for their own work.
+The thread then gets its settings back, and the exceptions that it has collected
+stay known.
+This holds for these functions:
+
+- The exact products and residuals, their plans, and their residues.
+- =repro_sum=, =repro_dot=, =ReproAcc=, =exact_sum_f64=, =exact_dot_f64=, and
+  =exact_sum_sign=.
+- The functions for frames whose name starts with =frame_exact=.
+- =sym_gev_exact_residual= and =sym_gev_exact_rayleigh=.
+- The functions for binary128.
+
+All other functions need the default settings.
+They round to the nearest number, subnormal numbers count, and no exception
+stops the program.
+The error bounds hold only there, and so do the proofs of
+=proves_positive_definite= and =goal_cert_gp_posterior=.
+WebAssembly has no other settings.
+
 * Runtime topology and bit-exact dispatch
 
 =HardwareTopology::detect= is a process-wide probe.

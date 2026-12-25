@@ -16,12 +16,14 @@ Certified ABI calls replace both with bit-exact kernels.
 
 Naive AD with Enzyme (=ClangEnzyme=) suffers cancellation in =erfcx(x)=.
 The expression =2 x erfcx(x) - 2 / sqrt(pi)= loses digits for large =x=.
-At =x = 1e6=, naive AD hits =4.56e-5= relative error.
+At =x = 1e6=, its relative error is 4.6e-5, even with a correctly rounded
+=erfcx=.
 Differentiating =lambert_w0(z)= or =phi1(z)= also hits =0/0= singularities.
-Include =include/rgsafemath_enzyme.h= to register exact Enzyme AD rules.
+Include =include/rgsafemath_enzyme.h= to register rules without these faults.
 Forward mode uses =__enzyme_register_derivative_*=.
 Reverse mode uses =__enzyme_register_gradient_*=.
-Registered kernels include:
+Both modes have rules for the first four kernels, and only reverse mode for the
+last two:
 
 - =erfcx_certified=: the rule calls =rgsafemath_erfcx_deriv_certified=.
   One rational function gives the difference itself, within 0.51 ULP everywhere.
@@ -31,16 +33,26 @@ Registered kernels include:
   From =x = 10= on it sums the asymptotic series, within 0.51 ULP.
   Below 10 it forms =2 x y - 2/sqrt(pi)=.
   The rounding error of =y= then shows, up to about 2e-14 near 10.
-- =lambert_w0_certified= and =phi1_certified=: singularity-free at =z = 0=.
-- =repro_sum=, =sum2=, =dot2=, and =log_sum_exp_certified=.
-  The last provides an exact compensated softmax pullback.
+- =lambert_w0_certified=: the quotient =w / (z (1 + w))= has another form near
+  =z = 0=.
+- =phi1_certified=: a polynomial replaces the quotient near =x = 0=.
+- =repro_sum= and =sum2=: the derivative of a sum is the sum of the derivatives.
+- =log_sum_exp_certified=: the pullback multiplies by =exp(x_i - y)=, with the
+  rounded result =y=.
+  Its relative error can therefore reach about 1e-16 times the size of =y=.
+- =dot2=: the pullback multiplies by the entries of the other vector.
 
 * PyTorch custom operators (=rgsafemath.torch_ops=)
 
-=python/rgsafemath/torch_ops.py= registers ops via =torch.library.custom_op=.
-Reductions: =rgsafemath::sum2=, =rgsafemath::repro_sum=, and =rgsafemath::dot2=.
-Special ops: =rgsafemath::erfcx= and =rgsafemath::lambert_w0=.
-Log-space and GEMM: =rgsafemath::log_sum_exp= and =rgsafemath::ozaki2_matmul=.
+=python/rgsafemath/torch_ops.py= registers ten operators.
+They use =torch.library.custom_op=.
+Reductions: =rgsafemath::sum2=,
+=rgsafemath::repro_sum=, =rgsafemath::dot2=, and =rgsafemath::repro_dot=.
+Special functions: =rgsafemath::erfcx=,
+=rgsafemath::erfcx_deriv=, =rgsafemath::lambert_w0=, and
+=rgsafemath::log_sum_exp=.
+Matrix products:
+=rgsafemath::ozaki2_matmul= and =rgsafemath::gemm_exact_residual=.
 Each op includes =register_fake= abstract shapes and =register_autograd= rules:
 
 #+begin_src python
@@ -53,38 +65,46 @@ def loss_fn(x, y):
 #+end_src
 
 Zero-copy DLPack supports =float64=, =float32=, =float16=, and =bfloat16=.
-CPU helpers are =rgsafemath.dlpack_sum2=, =dlpack_repro_sum=, =dlpack_dot2=.
+CPU helpers are =rgsafemath.dlpack_sum2=, =dlpack_repro_sum=, =dlpack_dot2=, and
+=dlpack_repro_dot=.
 A non-CPU tensor with no native kernel raises =DeviceContractError=.
 It is not copied to the host.
 =register_cuda_ops= loads =librgsafemath_cuda_ops.so= for the CUDA stream.
 Its source is =integrations/gpu_ozaki/rgsafemath_cuda_ops.cu=.
-=rgsafemath::gemm_exact_residual= stays on CPU with the same device check.
+It has kernels for the four reductions, =erfcx=, and =erfcx_deriv=.
+The other four operators stay on the CPU, with the same device check.
 
 * JAX native XLA FFI (=rgsafemath.jax_ops= and =integrations/jax_ffi/=)
 
 =integrations/jax_ffi/rgsafemath_jax_ffi.cpp= builds a native XLA FFI library.
-Handlers export via =XLA_FFI_DEFINE_HANDLER_SYMBOL= with zero Python overhead.
-=python/rgsafemath/jax_ops.py= binds them with =jax.ffi.register_ffi_target=.
-Calls dispatch through =jax.ffi.ffi_call=.
-AD rules use =@jax.custom_jvp= and =@jax.custom_vjp=.
-Row reductions take =axis= and =keepdims=, including nested =vmap=.
-=mode="repro"= and =mode="accurate"= require strict =float64=.
-There is no silent downgrade when =jax_enable_x64= is false.
-Device arrays are never silently copied to the host.
+Handlers export via =XLA_FFI_DEFINE_HANDLER_SYMBOL=, so no call goes through
+Python.
 The CPU library is not a default CMake or Meson target.
-Build it against =jax.ffi.include_dir()= and link =librgsafemath=.
-CUDA handlers live in =integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu=.
-They keep float64 buffers on the XLA stream and never call =cudaMemcpy=.
-On RTX 5070 (CUDA 13.4, JAX 0.12.1), JAX CUDA FFI passed 6 tests, skipped 0.
-The PyTorch CUDA zero-host-copy check passed 4 tests.
-Offline row tiles come from =integrations/jax_ffi/tune_rows_kt.py=.
-=integrations/autotune/= times each configuration only after its oracle passes.
+This command builds it against the headers of JAX:
 
+#+begin_src bash
+xla=$(python -c 'import jax; print(jax.ffi.include_dir())')
+c++ -std=c++17 -O2 -ffp-contract=off -fopenmp -shared -fPIC -Iinclude \
+    -isystem "$xla" integrations/jax_ffi/rgsafemath_jax_ffi.cpp \
+    target/release/librgsafemath.a -lm -ldl -lpthread \
+    -o librgsafemath_jax_ffi.so
+export RGSAFEMATH_JAX_FFI_LIB=$PWD/librgsafemath_jax_ffi.so
+#+end_src
+
+=register_xla_ffi= in =python/rgsafemath/jax_ops.py= loads that library.
+It takes a path, the variable =RGSAFEMATH_JAX_FFI_LIB=, or a file next to the
+package.
+It then binds the handlers with =jax.ffi.register_ffi_target=.
 A minimal graph:
 
 #+begin_src python
 import jax
+
+jax.config.update("jax_enable_x64", True)
+
 from rgsafemath import jax_ops as rgj
+
+rgj.register_xla_ffi()
 
 @jax.jit
 def objective(x):
@@ -94,12 +114,27 @@ grad_fn = jax.jit(jax.grad(objective))
 batched = jax.jit(jax.vmap(rgj.repro_sum))
 #+end_src
 
-Inside =jax.jit= on Ryzen 9 9950X (=N = 65,536=), FFI =sum2= runs in 9.83 us.
-That 106-bit AVX-512F kernel is 1.09x faster than 53-bit =jnp.sum= (10.74 us).
-Both =torch.compile(fullgraph=True)= and =jax.jit= match bit-for-bit.
-They yield identical 64-bit IEEE-754 hex across thread counts and permutations.
-That 9.83 us figure is the v0.4.0 CPU =sum2= measurement.
-It is not a device-contract result, and it is not an =xsum= timing.
+Calls dispatch through =jax.ffi.ffi_call=.
+The AD rules use =@jax.custom_jvp=.
+Each rule is linear in the tangent, so JAX transposes it for reverse mode.
+Row reductions take =axis= and =keepdims=, including nested =vmap=.
+=mode="repro"= and =mode="accurate"= require strict =float64=.
+They raise an error when =jax_enable_x64= is false.
+Device arrays are never silently copied to the host.
+
+CUDA handlers live in =integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu=.
+They keep float64 buffers on the XLA stream and never call =cudaMemcpy=.
+The CUDA tests of both bindings passed on an RTX 5070 on 18 December 2026, with
+CUDA 13.4 and JAX 0.12.1.
+The continuous integration has no GPU.
+Offline row tiles come from =integrations/jax_ffi/tune_rows_kt.py=.
+=integrations/autotune/= times each configuration only after its oracle passes.
+
+=repro_sum= and =repro_dot= give the same bits in =torch.compile=, in =jax.jit=,
+and in Python.
+These bits do not depend on the number of threads or on the order of the terms.
+On the CPU, =sum2= also gives the same bits in all three.
+Another order of the terms can change its last bits.
 
 * Portable multi-ISA SIMD via Google Highway (=include/rgsafemath_highway.h=)
 
@@ -123,5 +158,4 @@ meson setup build -Dwith_highway=auto && meson compile -C build && meson test -C
 #+end_src
 
 On AMD Ryzen 9 9950X, Highway auto-selects =AVX3_ZEN4=.
-One value of =phi1= takes 0.27 ns, of =exp= 1.0 ns and of =erfcx= 9.2 ns.
-One term of =log_sum_exp= takes 2.0 ns.
+The times of its kernels stand beside those of the Rust slices in @@rst::doc:`../reference/kernels`@@.

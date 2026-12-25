@@ -519,6 +519,17 @@ __device__ __forceinline__ double ozaki_cs_gain(double sumsq, int scale_exp, dou
   return log2(infu / l2u);
 }
 
+__device__ __forceinline__ uint64_t magnitude_bits(double x) {
+  return static_cast<uint64_t>(__double_as_longlong(x)) & 0x7FFFFFFFFFFFFFFFULL;
+}
+
+// The binary32 number nearest to |x| 2^(1023 - ref), ties to even, from the bits of |x|.
+__device__ __forceinline__ float scaled_magnitude(uint64_t u, int ref) {
+  const uint64_t w = u - (static_cast<uint64_t>(static_cast<int64_t>(ref - 127)) << 52);
+  const uint32_t f = static_cast<uint32_t>((w + 0x0FFFFFFFULL + ((w >> 29) & 1ULL)) >> 29);
+  return __int_as_float(static_cast<int>(f));
+}
+
 // Largest and smallest nonzero magnitude of a run of entries, and the sum of the
 // squares of its normal entries in units of 4^(ref - 1023).
 struct ScaleScan {
@@ -541,15 +552,12 @@ __device__ __forceinline__ ScaleScan scan_entries(const double *__restrict__ x, 
     for (int j = 0; j < UNROLL; ++j) v[j] = (i + j < n) ? x[static_cast<size_t>(i + j) * stride] : 0.0;
     #pragma unroll
     for (int j = 0; j < UNROLL; ++j) {
-      const uint64_t u = static_cast<uint64_t>(__double_as_longlong(v[j])) & 0x7FFFFFFFFFFFFFFFULL;
+      const uint64_t u = magnitude_bits(v[j]);
       const int eb = static_cast<int>(u >> 52);
       if (u > a.u_max) a.u_max = u;
       if (u != 0ULL && u < a.u_min) a.u_min = u;
       if (a.ref == 0) a.ref = eb;
-      // The binary32 number nearest to |x| 2^(1023 - ref), ties to even.
-      const uint64_t w = u - (static_cast<uint64_t>(static_cast<int64_t>(a.ref - 127)) << 52);
-      const uint32_t f = static_cast<uint32_t>((w + 0x0FFFFFFFULL + ((w >> 29) & 1ULL)) >> 29);
-      const float s = (eb >= cut) ? __int_as_float(static_cast<int>(f)) : 0.0f;
+      const float s = (eb >= cut) ? scaled_magnitude(u, a.ref) : 0.0f;
       a.sumsq = __fmaf_rn(s, s, a.sumsq);
     }
   }
@@ -655,38 +663,117 @@ __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int
   }
 }
 
-// One thread per column.
+// Rows that a block of 8 warps reads at a time from its 32 columns.
+static constexpr int kScanRows = 64;
+
+// Scans rows 0 to K - 1 of the columns of a block. Every warp reads 8 of 64 rows and
+// writes their magnitudes to shared memory, as binary32 numbers in units of
+// 2^(ref - 1023). Meanwhile the first warp adds the squares of the 64 rows before, one
+// by one in the order of the rows, and it alone returns the sum. The first scan finds
+// the extremes of the rows of each thread, and takes its unit from the largest entry of
+// the first 64 rows.
+template <bool kFirst>
+__device__ __forceinline__ ScaleScan scan_columns(const double *__restrict__ B, int K, int N, int col,
+                                                  int ref, int cut, float (*s_mag)[kScanRows][32],
+                                                  uint64_t (*s_max)[32]) {
+  constexpr int kLoads = kScanRows / 8;
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+  ScaleScan a = {0ULL, ~0ULL, ref, 0.0f};
+  for (int k = 0, half = 0;; k += kScanRows, half ^= 1) {
+    uint64_t u[kLoads];
+    #pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+      const int row = k + 8 * j + ty;
+      u[j] = (row < K && col < N) ? magnitude_bits(B[static_cast<size_t>(row) * N + col]) : 0ULL;
+    }
+    if (ty == 0 && k > 0) {
+      #pragma unroll 8
+      for (int r = 0; r < kScanRows; ++r) {
+        const float s = s_mag[half ^ 1][r][tx];
+        a.sumsq = __fmaf_rn(s, s, a.sumsq);
+      }
+    }
+    if (k >= K) return a;
+    if (kFirst) {
+      #pragma unroll
+      for (int j = 0; j < kLoads; ++j) {
+        if (u[j] > a.u_max) a.u_max = u[j];
+        if (u[j] != 0ULL && u[j] < a.u_min) a.u_min = u[j];
+      }
+      if (k == 0) {
+        s_max[ty][tx] = a.u_max;
+        __syncthreads();
+        a.ref = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+          const int eb = static_cast<int>(s_max[w][tx] >> 52);
+          if (eb > a.ref) a.ref = eb;
+        }
+        if (a.ref == 0) a.ref = 1023;
+      }
+    }
+    #pragma unroll
+    for (int j = 0; j < kLoads; ++j) {
+      s_mag[half][8 * j + ty][tx] =
+          (static_cast<int>(u[j] >> 52) >= cut) ? scaled_magnitude(u[j], a.ref) : 0.0f;
+    }
+    __syncthreads();
+  }
+}
+
+// 32 columns per block. blockDim = (32, 8).
 __global__ void compute_scales_B_kernel(const double *__restrict__ B, int K, int N,
                                         double log2_P, int use_cs_l2,
                                         int *__restrict__ beta_out,
                                         double *__restrict__ cs_gain_out,
                                         int *__restrict__ dr_bits_out = nullptr) {
-  constexpr int kLoads = 16;
-  const int col = blockIdx.x * blockDim.x + threadIdx.x;
-  if (col >= N) return;
-  const double *x = B + col;
-  const size_t stride = static_cast<size_t>(N);
-  const ScaleScan a = scan_entries<kLoads>(x, stride, K, 0, 1);
-  if (a.u_max == 0ULL || a.u_max >= 0x7FF0000000000000ULL) {
-    beta_out[col] = (a.u_max == 0ULL) ? 0 : kScaleNonFinite;
+  __shared__ float s_mag[2][kScanRows][32];
+  __shared__ uint64_t s_max[8][32];
+  __shared__ uint64_t s_min[8][32];
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+  const int col = blockIdx.x * blockDim.x + tx;
+  const ScaleScan a = scan_columns<true>(B, K, N, col, 0, 1, s_mag, s_max);
+  s_max[ty][tx] = a.u_max;
+  s_min[ty][tx] = a.u_min;
+  __syncthreads();
+  uint64_t u_max = 0ULL;
+  uint64_t u_min = ~0ULL;
+  #pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    if (s_max[w][tx] > u_max) u_max = s_max[w][tx];
+    if (s_min[w][tx] < u_min) u_min = s_min[w][tx];
+  }
+
+  // As for the rows of A: the sum of the first scan serves when every entry counts and
+  // the unit is near the largest one. Otherwise the block reads its columns again.
+  const int exp_max_raw = static_cast<int>(u_max >> 52);
+  const bool finite = u_max != 0ULL && exp_max_raw < 0x7FF;
+  const bool use_f32 = finite && exp_max_raw >= 40;
+  const int cut = exp_max_raw - 30;
+  const int up = exp_max_raw - a.ref;
+  const bool again = use_f32 && (static_cast<int>(u_min >> 52) < cut || up > 30 || up < -30);
+  float sum = again ? 0.0f : a.sumsq * __int_as_float((127 - 2 * up) << 23);
+  if (__syncthreads_or(again)) {
+    const float second = scan_columns<false>(B, K, N, col, exp_max_raw, cut, s_mag, s_max).sumsq;
+    if (again) sum = second;
+  }
+
+  if (ty != 0 || col >= N) return;
+  if (!finite) {
+    beta_out[col] = (u_max == 0ULL) ? 0 : kScaleNonFinite;
     if (cs_gain_out) cs_gain_out[col] = 0.0;
     if (dr_bits_out) dr_bits_out[col] = 0;
     return;
   }
-  const double maxv = __longlong_as_double(static_cast<long long>(a.u_max));
-  const int exp_max_raw = static_cast<int>(a.u_max >> 52);
-  const int exp_max = frexp_exponent(a.u_max);
-  double sumsq;
-  int scale_exp;
-  if (exp_max_raw >= 40) {
-    const float sum = scan_sumsq<kLoads>(a, x, stride, K, exp_max_raw);
-    sumsq = static_cast<double>(sum) * fp32_sumsq_inflate(K) + static_cast<double>(K) * 0x1p-60;
-    scale_exp = exp_max_raw - 1023;
-  } else {
-    sumsq = scan_sumsq_f64(x, stride, K, exp_max) * fp64_sumsq_inflate(K);
-    scale_exp = exp_max;
-  }
-  if (dr_bits_out) dr_bits_out[col] = exp_max - frexp_exponent(a.u_min);
+  const double maxv = __longlong_as_double(static_cast<long long>(u_max));
+  const int exp_max = frexp_exponent(u_max);
+  const double sumsq =
+      use_f32 ? static_cast<double>(sum) * fp32_sumsq_inflate(K) + static_cast<double>(K) * 0x1p-60
+              : scan_sumsq_f64(B + col, static_cast<size_t>(N), K, exp_max) * fp64_sumsq_inflate(K);
+  const int scale_exp = use_f32 ? exp_max_raw - 1023 : exp_max;
+  if (dr_bits_out) dr_bits_out[col] = exp_max - frexp_exponent(u_min);
   beta_out[col] = ozaki_row_shift(sumsq, scale_exp, maxv, exp_max, K, use_cs_l2, log2_P);
   if (cs_gain_out) cs_gain_out[col] = ozaki_cs_gain(sumsq, scale_exp, maxv, K);
 }
@@ -1356,7 +1443,7 @@ static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const doub
                                double *d_nb = nullptr, double *d_eb = nullptr) {
   const CrtTables T = begin_ozaki2_v2(K, s);
   compute_scales_A_kernel<<<M, 256>>>(dA, M, K, T.log2_P, use_cs_l2, d_alpha, d_cs_A, d_dr_A);
-  compute_scales_B_kernel<<<(N + 31) / 32, 32>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, d_cs_B, d_dr_B);
+  compute_scales_B_kernel<<<(N + 31) / 32, kBlock2d>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, d_cs_B, d_dr_B);
   if (round_mode == RGSM_ROUND_INTERVAL && d_na && d_ea && d_nb && d_eb) {
     compute_quant_err_A_kernel<<<(M + 255) / 256, 256>>>(dA, d_alpha, M, K, d_na, d_ea);
     compute_quant_err_B_kernel<<<(N + 255) / 256, 256>>>(dB, d_beta, K, N, d_nb, d_eb);
@@ -1410,7 +1497,7 @@ static void run_ozaki2_v2_hybrid_split_gemm(blasHandle_t handle, const double *d
   GPU_CHECK(gpuMalloc(&dT_lo, totC * sizeof(double)));
 
   compute_scales_A_kernel<<<M, th>>>(dA, M, K, T.log2_P, use_cs_l2, d_alpha, nullptr, nullptr);
-  compute_scales_B_kernel<<<(N + 31) / 32, 32>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, nullptr, nullptr);
+  compute_scales_B_kernel<<<(N + 31) / 32, kBlock2d>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, nullptr, nullptr);
   split_A_high_low_kernel<<<(totA + th - 1) / th, th>>>(dA, d_alpha, M, K, 4, dA_hi, dA_lo);
   split_B_high_low_kernel<<<(totB + th - 1) / th, th>>>(dB, d_beta, K, N, 4, dB_hi, dB_lo);
 
@@ -1538,8 +1625,8 @@ static double repro_finalize(const HostReproAcc &in) {
 // 7. Exact comparison on the host
 // ============================================================================
 
-// Entry (i, k) of a test matrix.
-static double test_entry(int kind, int i, uint64_t random) {
+// Entry k of row i of a test matrix.
+static double test_entry(int kind, int i, int k, uint64_t random) {
   const double unit = static_cast<double>(static_cast<int64_t>(random >> 11) - (1LL << 52)) * 0x1p-52;
   const int digit = static_cast<int>(random % 1009);
   switch (kind) {
@@ -1548,7 +1635,9 @@ static double test_entry(int kind, int i, uint64_t random) {
     case 2: return std::ldexp(unit, (i % 5 - 2) * 300 + digit % 9); // rows of any size
     case 3: return std::ldexp(unit, -1040 - digit % 34);            // subnormal numbers
     case 4: return std::ldexp(1.0, -988 + digit % 10);              // near the binary64 norms
-    case 5: return digit % 7 ? (digit % 2 ? 0.0 : -0.0) : unit;     // zeros of both signs
+    case 5:                                                         // zeros of both signs, some rows begin with 70
+      if (digit % 7 || (i % 3 && k < 70)) return digit % 2 ? 0.0 : -0.0;
+      return std::ldexp(unit, i % 3 == 2 ? -200 : 0);
     case 6: return digit % 2 ? 1.0 : -1.0;                          // norms at powers of two
     case 7: return std::ldexp(unit, 512 + digit % 2);               // products that overflow
     default:                                                        // NaN and infinities
@@ -1608,12 +1697,12 @@ static long verify(blasHandle_t handle) {
       uint64_t rng = 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(kind);
       const auto next = [&rng] { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
       for (int i = 0; i < M; ++i) {
-        for (int k = 0; k < K; ++k) A[static_cast<size_t>(i) * K + k] = test_entry(kind, i, next());
+        for (int k = 0; k < K; ++k) A[static_cast<size_t>(i) * K + k] = test_entry(kind, i, k, next());
       }
       for (int j = 0; j < N; ++j) {
         for (int k = 0; k < K; ++k) {
           // Subnormal rows meet subnormal columns, and columns that make normal products.
-          const double b = std::ldexp(test_entry(kind, j, next()), kind == 3 && j % 2 ? 1060 : 0);
+          const double b = std::ldexp(test_entry(kind, j, k, next()), kind == 3 && j % 2 ? 1060 : 0);
           BT[static_cast<size_t>(j) * K + k] = B[static_cast<size_t>(k) * N + j] = b;
         }
       }

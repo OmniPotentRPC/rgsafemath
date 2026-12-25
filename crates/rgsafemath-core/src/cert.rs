@@ -140,14 +140,53 @@ impl Interval {
         0.5 * (self.lo + self.hi)
     }
 
-    /// Outward rounding enclosure of a single rounded binary64 operation.
+    /// Encloses every real number that rounds to `p`: the exact result of one binary64
+    /// operation, rounded to nearest, whose computed result is `p`.
+    ///
+    /// The exact result of an operation that underflows or overflows is not `p`, so these are
+    /// intervals too:
+    ///
+    /// | `p`     | interval           |
+    /// |---------|--------------------|
+    /// | `+0`    | `[+0, 2^-1074]`    |
+    /// | `-0`    | `[-2^-1074, -0]`   |
+    /// | `+inf`  | `[f64::MAX, +inf]` |
+    /// | `-inf`  | `[-inf, -f64::MAX]`|
+    /// | NaN     | `[NaN, NaN]`       |
+    ///
+    /// Rounding keeps the sign of the exact result, so the sign of a zero tells its side. Pass
+    /// the result as it was computed: `p + 0.0` and `p.abs()` lose that sign.
+    ///
+    /// `p` alone does not tell an exact zero from an underflow. Use [`Interval::point`] for a
+    /// value that is known to be exact.
+    ///
+    /// ```
+    /// use rgsafemath_core::Interval;
+    ///
+    /// assert_eq!(Interval::widen(1e-200 * 1e-200), Interval::new(0.0, 5e-324));
+    /// assert_eq!(Interval::widen(-1e-200 * 1e-200), Interval::new(-5e-324, 0.0));
+    /// assert_eq!(Interval::widen(f64::MAX + f64::MAX), Interval::new(f64::MAX, f64::INFINITY));
+    /// assert_eq!(Interval::point(0.0), Interval::new(0.0, 0.0));
+    /// ```
     #[inline]
     pub fn widen(p: f64) -> Self {
-        if p == 0.0 {
-            return Self::point(0.0);
+        if p.is_nan() {
+            return Self::point(p);
         }
-        if !p.is_finite() {
-            return Self { lo: p, hi: p };
+        if p == 0.0 || p.is_infinite() {
+            let (near, far) = if p == 0.0 {
+                (0.0, f64::from_bits(1))
+            } else {
+                (f64::MAX, f64::INFINITY)
+            };
+            return if p.is_sign_negative() {
+                Self {
+                    lo: -far,
+                    hi: -near,
+                }
+            } else {
+                Self { lo: near, hi: far }
+            };
         }
         let mag = (unit_roundoff() * p.abs()).next_up();
         Self {
@@ -1227,6 +1266,29 @@ mod tests {
             y * Interval::point(0.5),
             Interval::new(0.0, f64::from_bits(1))
         );
+    }
+
+    #[test]
+    fn widen_encloses_what_a_zero_or_an_infinity_stands_for() {
+        let bits = |iv: Interval| (iv.lo.to_bits(), iv.hi.to_bits());
+        let tiny = f64::from_bits(1);
+        for (p, lo, hi) in [
+            (0.0, 0.0, tiny),
+            (-0.0, -tiny, -0.0),
+            (f64::INFINITY, f64::MAX, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY, -f64::MAX),
+        ] {
+            assert_eq!(bits(Interval::widen(p)), bits(Interval { lo, hi }), "{p:?}");
+        }
+        for nan in [f64::NAN, -f64::NAN] {
+            let iv = Interval::widen(nan);
+            assert!(iv.lo.is_nan() && iv.hi.is_nan());
+        }
+        for p in [tiny, f64::MIN_POSITIVE, 1.0, f64::MAX] {
+            let iv = Interval::widen(p);
+            assert!(iv.lo < p && p < iv.hi, "{p:e}");
+            assert_eq!(bits(Interval::widen(-p)), bits(-iv), "{p:e}");
+        }
     }
 
     #[test]

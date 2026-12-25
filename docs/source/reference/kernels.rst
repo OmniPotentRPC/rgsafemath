@@ -485,6 +485,9 @@ Module summary
   Oracles: ``exact_sum_f64`` and ``exact_dot_f64``.
   Finite ``Interval`` ops move <= 1 ULP outward: ``+``, ``-``, ``\*``, ``div_scalar``.
   Dependency-aware ``square()`` obeys the same 1 ULP bound.
+  ``Interval::widen`` turns the rounded result of one operation into an enclosure.
+  A zero becomes ``[0, 5e-324]`` and an infinity ``[f64::MAX, inf]``.
+  ``Interval::point`` is for a value that is exact.
   AVX-512F embedded rounding runs when compiled in with ``portable`` off.
   All other builds, including ``no_std``, use the portable residual path.
 
@@ -556,6 +559,7 @@ Module summary
   Angles: ``angle_rad``, ``acute_angle_rad``, and ``subspace_angles_rad``.
   Stats: ``WelfordState``, ``welford_stats``, and ``chan_merge``.
   Polynomials: ``comp_horner`` and ``comp_clenshaw``.
+  The bound of ``comp_clenshaw`` includes underflow.
   Norms and scaling:
   ``blue_norm2`` (AVX-512F/AVX2+FMA with Blue fallback), ``blue_norm2_rows``, ``dot2_rows``,
   ``ruiz_equilibrate``, and ``ruiz_equilibrate_colmajor``.
@@ -752,6 +756,7 @@ It certifies an approximate solve of SPD ``K >`` diag(noise\_floor) > 0=.
 A coarse Ozaki-II Cholesky factor is one allowed preconditioner.
 It does not have to be a factor of ``K``.
 The residual is ``gemm_exact_residual``.
+A residual that underflowed to zero still widens the interval.
 Grams and quadratic forms use ``repro_dot``.
 The Python result stays a 5-tuple.
 ``goal_cert_unfinished_queries`` lists columns past ``(tau_mu, tau_var)``.

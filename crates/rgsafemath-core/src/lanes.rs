@@ -14,7 +14,7 @@
 use core::ops::{Add, Div, Mul, Neg, Range, Sub};
 
 use crate::eft::{fma_f64, two_prod_fma};
-use crate::shared::for_parts;
+use crate::shared::for_numbers;
 
 pub(crate) mod packed;
 pub(crate) mod raised;
@@ -482,7 +482,7 @@ where
     D: Kernel<1>,
 {
     assert!(xs.len() == out.len(), "slice lengths differ");
-    for_parts(out, |at, out| {
+    for_numbers(out, |at, out| {
         map_slice_switch::<A, B, C, D>(&xs[at..][..out.len()], out);
     });
 }
@@ -555,7 +555,7 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
 #[inline]
 pub(crate) fn map_slice_parallel<F: Kernel<1>>(xs: &[f64], out: &mut [f64]) {
     assert!(xs.len() == out.len(), "slice lengths differ");
-    for_parts(out, |at, out| {
+    for_numbers(out, |at, out| {
         map_slice::<F, 1>(&xs[at..][..out.len()], [out]);
     });
 }

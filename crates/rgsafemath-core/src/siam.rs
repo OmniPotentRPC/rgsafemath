@@ -59,7 +59,7 @@ use crate::elem::{
 };
 use crate::environment::in_default;
 use crate::repro::ReproAcc;
-use crate::shared::for_rows;
+use crate::shared::for_parts;
 
 const PI: f64 = core::f64::consts::PI;
 const FRAC_PI_2: f64 = core::f64::consts::FRAC_PI_2;
@@ -1542,10 +1542,11 @@ pub fn blue_norm2_rows(data: &[f64], rows: usize, cols: usize, out: &mut [f64]) 
     }
     // Expected nanoseconds for a row and for an entry.
     let ns = 5.0 * rows as f64 + 0.15 * data.len() as f64;
-    let row = |(): &mut (), r: usize, dst: &mut [f64]| {
-        dst[0] = blue_norm2(&data[r * cols..][..cols]);
-    };
-    for_rows(out, 1, ns, || (), row);
+    for_parts(out, 1, ns, |at, out| {
+        for (r, dst) in (at..).zip(out) {
+            *dst = blue_norm2(&data[r * cols..][..cols]);
+        }
+    });
 }
 
 /// One pass of `||x||_2`, `||y||_2`, and `dot2(x, y)`.
@@ -1567,7 +1568,7 @@ pub fn fused_norm_dot(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
     )
 }
 
-/// [`fused_norm_dot`] over chunks, merged left to right.
+/// [`fused_norm_dot`] over one chunk for each thread, merged in pairs.
 ///
 /// Each chunk uses the same vector kernel as the serial pass.
 /// The merge is a different sum than one serial pass, so the bits can change.
@@ -1593,12 +1594,13 @@ pub fn fused_norm_dot_parallel(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
             let chunk = (x.len() / threads).max(256);
             let mut parts = alloc::vec![FusedParts::zero(); x.len().div_ceil(chunk)];
             // Expected nanoseconds for a pair of entries.
-            let ns = 0.5 * x.len() as f64;
-            let part = |(): &mut (), i: usize, out: &mut [FusedParts]| {
-                let part = i * chunk..((i + 1) * chunk).min(x.len());
-                out[0] = fused_parts(&x[part.clone()], &y[part]);
-            };
-            for_rows(&mut parts, 1, ns, || (), part);
+            let ns = 0.7 * x.len() as f64;
+            for_parts(&mut parts, 1, ns, |at, parts| {
+                for (i, part) in (at..).zip(parts) {
+                    let chunk = i * chunk..((i + 1) * chunk).min(x.len());
+                    *part = fused_parts(&x[chunk.clone()], &y[chunk]);
+                }
+            });
             let parts = FusedParts::merge(&parts);
             return (
                 finish_fast(parts.max_x, parts.sum_x).unwrap_or_else(|| blue_norm2(x)),

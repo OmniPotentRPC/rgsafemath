@@ -2106,7 +2106,7 @@ pub fn atan2_certified_slice_parallel(ys: &[f64], xs: &[f64], out: &mut [f64]) {
         ys.len() == xs.len() && ys.len() == out.len(),
         "slice lengths differ"
     );
-    crate::shared::for_parts(out, |at, out| {
+    crate::shared::for_numbers(out, |at, out| {
         let part = at..at + out.len();
         atan2_certified_slice(&ys[part.clone()], &xs[part], out);
     });

@@ -31,14 +31,18 @@ mod sync {
     pub(super) const TURNS: usize = 200;
 }
 
-/// Expected time in nanoseconds from which threads of the pool share a loop. A sleeping thread
-/// takes a few microseconds to wake up on a desktop, and about twenty on a server. The unit
-/// tests share much shorter loops.
+/// Expected time in nanoseconds from which a loop wakes up threads of the pool. That takes them a
+/// few microseconds on a desktop, and about twenty on a server. Threads that are awake share
+/// shorter loops, too. The limits of the unit tests are much lower.
 #[cfg(feature = "par")]
-const SHARED_NS: f64 = if cfg!(test) { 2e3 } else { 4e4 };
+const WAKE_NS: f64 = if cfg!(test) { 2e3 } else { 4e4 };
 
-/// Expected time for each thread of a shared loop. Several threads wake up together and take
-/// hardly longer than one, so this is much less than [`SHARED_NS`].
+/// Expected time for each thread that a loop wakes up. It costs the calling thread a few
+/// microseconds to do so.
+#[cfg(feature = "par")]
+const WOKEN_NS: f64 = if cfg!(test) { 1e3 } else { 1e4 };
+
+/// Expected time for each thread of a shared loop.
 #[cfg(feature = "par")]
 const THREAD_NS: f64 = if cfg!(test) { 1e3 } else { 5e3 };
 
@@ -47,15 +51,16 @@ const THREAD_NS: f64 = if cfg!(test) { 1e3 } else { 5e3 };
 #[cfg(feature = "par")]
 const PART_NS: f64 = if cfg!(test) { 0.0 } else { 1e3 };
 
-/// Elements in each part of [`for_parts`]. They take much longer than a look at the clock.
-#[cfg(feature = "par")]
-const PART: usize = 512;
-
 /// Threads for a loop that is expected to take `ns` nanoseconds.
 pub(crate) fn threads(ns: f64) -> usize {
     #[cfg(feature = "par")]
-    if ns >= SHARED_NS {
-        return rayon::current_num_threads().min((ns / THREAD_NS) as usize);
+    if ns >= 2.0 * THREAD_NS {
+        let most = if ns < WAKE_NS {
+            1 + team::awake()
+        } else {
+            rayon::current_num_threads()
+        };
+        return most.min((ns / THREAD_NS) as usize);
     }
     #[cfg(not(feature = "par"))]
     let _ = ns;
@@ -72,7 +77,7 @@ pub(crate) fn for_rows<T: Send, S>(
     init: impl Fn() -> S + Sync,
     row: impl Fn(&mut S, usize, &mut [T]) + Sync,
 ) {
-    share(threads(ns), ns, out, n, init, row);
+    share(threads(ns), ns, out, n, init, each_row(n, row));
 }
 
 /// [`for_rows`] with `most` threads at most. Every row is worth a part of its own.
@@ -84,31 +89,58 @@ pub(crate) fn for_rows_on<T: Send, S>(
     row: impl Fn(&mut S, usize, &mut [T]) + Sync,
 ) {
     let ns = f64::INFINITY;
-    share(threads(ns).min(most), ns, out, n, init, row);
+    share(threads(ns).min(most), ns, out, n, init, each_row(n, row));
 }
 
-/// Runs `map` on parts of `out`, with the index where each of them begins. Nobody has to know
-/// how long that takes, because the calling thread measures it on the first part.
-pub(crate) fn for_parts<T: Send>(out: &mut [T], map: impl Fn(usize, &mut [T]) + Sync) {
+fn each_row<T, S>(
+    n: usize,
+    row: impl Fn(&mut S, usize, &mut [T]) + Sync,
+) -> impl Fn(&mut S, usize, &mut [T]) + Sync {
+    move |scratch, first, part| {
+        for (i, out) in part.chunks_mut(n).enumerate() {
+            row(scratch, first + i, out);
+        }
+    }
+}
+
+/// Runs `map` on parts of `out`, with the index where each of them begins. All parts but the last
+/// have a multiple of `n` elements. `ns` is the expected time of all of them.
+pub(crate) fn for_parts<T: Send>(
+    out: &mut [T],
+    n: usize,
+    ns: f64,
+    map: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let map = |(): &mut (), first: usize, part: &mut [T]| map(first * n, part);
+    share(threads(ns), ns, out, n, || (), map);
+}
+
+/// [`for_parts`] for a function of numbers that takes an unknown time. The calling thread
+/// measures it on the first of them.
+pub(crate) fn for_numbers(out: &mut [f64], map: impl Fn(usize, &mut [f64]) + Sync) {
+    // They take much longer than a look at the clock.
     #[cfg(feature = "par")]
-    if out.len() >= 8 * PART && threads(f64::INFINITY) > 1 {
+    const FIRST: usize = 128;
+    #[cfg(feature = "par")]
+    if out.len() >= 32 * FIRST && threads(f64::INFINITY) > 1 {
         let start = std::time::Instant::now();
-        let (first, rest) = out.split_at_mut(PART);
+        let (first, rest) = out.split_at_mut(FIRST);
         map(0, first);
-        let ns = start.elapsed().as_nanos() as f64 * (rest.len() as f64 / PART as f64);
-        let row = |(): &mut (), i: usize, part: &mut [T]| map((i + 1) * PART, part);
-        return for_rows(rest, PART, ns, || (), row);
+        let ns = start.elapsed().as_nanos() as f64 * (rest.len() as f64 / FIRST as f64);
+        return for_parts(rest, FIRST / 2, ns, |at, part| map(FIRST + at, part));
     }
     map(0, out);
 }
 
+/// Runs `work` on parts of `out` that have whole rows of `n` elements, with the index of the
+/// first row.
 fn share<T: Send, S>(
     threads: usize,
     ns: f64,
     out: &mut [T],
     n: usize,
     init: impl Fn() -> S + Sync,
-    row: impl Fn(&mut S, usize, &mut [T]) + Sync,
+    work: impl Fn(&mut S, usize, &mut [T]) + Sync,
 ) {
     if out.is_empty() {
         return;
@@ -128,25 +160,25 @@ fn share<T: Send, S>(
             let take = |first: usize| (first < rows).then(|| end(first));
             let next = Line(AtomicUsize::new(0));
             let out = Shared(out.as_mut_ptr());
-            return team::run(threads - 1, &|| {
+            let woken = if ns < WAKE_NS {
+                0
+            } else {
+                (ns / WOKEN_NS) as usize
+            };
+            return team::run(threads - 1, woken, &|| {
                 let mut scratch = None;
                 while let Some(first) = update(&next.0, take) {
-                    let range = first * n..(end(first) * n).min(len);
+                    let part = first * n..(end(first) * n).min(len);
                     // Safety: the counter gives these rows to this thread alone.
-                    let rows = unsafe { out.part(range) }.chunks_mut(n);
-                    let scratch = scratch.get_or_insert_with(&init);
-                    rows.enumerate()
-                        .for_each(|(i, out)| row(scratch, first + i, out));
+                    let part = unsafe { out.part(part) };
+                    work(scratch.get_or_insert_with(&init), first, part);
                 }
             });
         }
     }
     #[cfg(not(feature = "par"))]
     let _ = (threads, ns);
-    let mut scratch = init();
-    for (i, out) in out.chunks_mut(n).enumerate() {
-        row(&mut scratch, i, out);
-    }
+    work(&mut init(), 0, out);
 }
 
 /// The output of a loop, which its threads write in parts.
@@ -205,16 +237,22 @@ mod tests {
     }
 
     #[test]
-    fn parts_of_unknown_cost_cover_the_output_once() {
-        for len in [0, 1, PART, 8 * PART - 1, 8 * PART, 20 * PART + 3] {
-            let mut out = vec![0; len];
-            for_parts(&mut out, |at, part| {
-                assert_eq!(at % PART, 0);
-                part.iter_mut()
+    fn parts_cover_the_output_once() {
+        for len in [0, 1, 64, 4095, 4096, 10_003] {
+            let mut out = vec![0.0; len];
+            let map = |at: usize, part: &mut [f64]| {
+                assert!(at % 64 == 0 && (part.len() % 64 == 0 || at + part.len() == len));
+                for (i, x) in part.iter_mut().enumerate() {
+                    *x += (at + i + 1) as f64;
+                }
+            };
+            for_parts(&mut out, 64, LONG, map);
+            for_numbers(&mut out, map);
+            assert!(
+                out.iter()
                     .enumerate()
-                    .for_each(|(i, x)| *x += at + i + 1);
-            });
-            assert!(out.iter().enumerate().all(|(at, &x)| x == at + 1));
+                    .all(|(at, &x)| x == 2.0 * (at + 1) as f64)
+            );
         }
     }
 

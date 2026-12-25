@@ -60,9 +60,18 @@ struct Call {
     began: Instant,
 }
 
+/// Threads that come to a loop of this thread without being asked.
+pub(super) fn awake() -> usize {
+    if rayon::current_thread_index().is_none() {
+        AWAKE.0.load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
+
 /// Runs `work` on this thread, and on as many as `helpers` threads of the pool that come before
-/// it returns.
-pub(super) fn run(helpers: usize, work: &Work<'_>) {
+/// it returns. It wakes up `woken` of them at most.
+pub(super) fn run(helpers: usize, woken: usize, work: &Work<'_>) {
     let lowest_free = |taken: usize| Some(taken | taken.checked_add(1)?);
     let Some(taken) = update(&TAKEN.0, lowest_free) else {
         return work();
@@ -76,13 +85,14 @@ pub(super) fn run(helpers: usize, work: &Work<'_>) {
             // These come without being asked. One that goes looks at `OPEN` once more.
             helpers = helpers.saturating_sub(AWAKE.0.load(Ordering::SeqCst));
         }
-        if helpers > 0 && (!global || global_pool_lives()) {
+        let asked = helpers.min(woken);
+        if asked > 0 && (!global || global_pool_lives()) {
             let call = Call {
                 place,
                 global,
                 began: Instant::now(),
             };
-            call.ask(helpers);
+            call.ask(asked);
         }
         work();
     });

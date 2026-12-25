@@ -843,7 +843,7 @@ fn fill_sumsq_partials(
     partials: &mut [f64],
 ) {
     // Expected nanoseconds for an entry.
-    let ns = 0.1 * x.len() as f64;
+    let ns = 0.14 * x.len() as f64;
     let part = |(): &mut (), k: usize, out: &mut [f64]| {
         let part = k * chunk..((k + 1) * chunk).min(x.len());
         out[0] = chunk_sumsq(&x[part], walk, ahead);
@@ -934,7 +934,7 @@ fn fill_dot_partials(
     partials: &mut [f64],
 ) {
     // Expected nanoseconds for a pair of entries.
-    let ns = 0.2 * x.len() as f64;
+    let ns = 0.3 * x.len() as f64;
     let part = |(): &mut (), k: usize, out: &mut [f64]| {
         let part = k * chunk..((k + 1) * chunk).min(x.len());
         out[0] = chunk_dot(&x[part.clone()], &y[part], walk, ahead);

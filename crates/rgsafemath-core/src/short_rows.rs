@@ -10,9 +10,7 @@
 use crate::eft::dot2;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::eft::{Sum2, isa_flags};
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::shared::for_parts;
-use crate::shared::for_rows;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::siam::{blue_norm2, finish_fast};
 
@@ -22,18 +20,19 @@ use crate::siam::{blue_norm2, finish_fast};
 /// The caller then uses one [`blue_norm2`] per row.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub(crate) fn pack_norm_rows(data: &[f64], rows: usize, cols: usize, out: &mut [f64]) -> bool {
-    if cols == 0 || cols >= 8 || rows < 8 {
+    let isa = isa_flags();
+    let vectors = isa.avx512f || isa.avx2 && isa.fma;
+    if cols == 0 || cols >= 8 || rows < 8 || !vectors {
         return false;
     }
-    let isa = isa_flags();
-    let kernel: unsafe fn(&[f64], usize, usize, &mut [f64]) = if isa.avx512f {
+    let kernel = if isa.avx512f {
         norm_rows_avx512
-    } else if isa.avx2 && isa.fma {
-        norm_rows_avx2
     } else {
-        return false;
+        norm_rows_avx2
     };
-    for_parts(out, |at, out| {
+    // Expected nanoseconds for an entry.
+    let ns = 0.5 * data.len() as f64;
+    for_parts(out, 64, ns, |at, out| {
         let part = &data[at * cols..][..out.len() * cols];
         // Safety: the CPU has the instructions of this kernel.
         unsafe { kernel(part, out.len(), cols, out) };
@@ -68,28 +67,29 @@ pub fn dot2_rows(x: &[f64], y: &[f64], rows: usize, cols: usize, out: &mut [f64]
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if cols < 8 && rows >= 8 {
         let isa = isa_flags();
-        let kernel: Option<unsafe fn(&[f64], &[f64], usize, usize, &mut [f64])> = if isa.avx512f {
-            Some(dot_rows_avx512)
-        } else if isa.avx2 && isa.fma {
-            Some(dot_rows_avx2)
-        } else {
-            None
-        };
-        if let Some(kernel) = kernel {
-            for_parts(out, |at, out| {
+        if isa.avx512f || isa.avx2 && isa.fma {
+            let kernel = if isa.avx512f {
+                dot_rows_avx512
+            } else {
+                dot_rows_avx2
+            };
+            // Expected nanoseconds for an entry.
+            let ns = 0.4 * x.len() as f64;
+            return for_parts(out, 64, ns, |at, out| {
                 let part = at * cols..(at + out.len()) * cols;
                 // Safety: the CPU has the instructions of this kernel.
                 unsafe { kernel(&x[part.clone()], &y[part], out.len(), cols, out) };
             });
-            return;
         }
     }
     // Expected nanoseconds for a row and for an entry.
-    let ns = 5.0 * rows as f64 + 0.25 * x.len() as f64;
-    let row = |(): &mut (), r: usize, out: &mut [f64]| {
-        out[0] = dot2(&x[r * cols..][..cols], &y[r * cols..][..cols]);
-    };
-    for_rows(out, 1, ns, || (), row);
+    let ns = 10.0 * rows as f64 + 0.25 * x.len() as f64;
+    for_parts(out, 1, ns, |at, out| {
+        for (r, dst) in (at..).zip(out) {
+            let row = r * cols..(r + 1) * cols;
+            *dst = dot2(&x[row.clone()], &y[row]);
+        }
+    });
 }
 
 /// Out of line so a short dot inside an AVX-512 body keeps the scalar NaN bits.

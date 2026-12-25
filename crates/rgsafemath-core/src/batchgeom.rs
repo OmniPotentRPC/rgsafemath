@@ -401,9 +401,9 @@ fn round_away(x: f64) -> f64 {
 #[allow(clippy::needless_range_loop)]
 fn wrap_one(h: &[[f64; 3]; 3], hinv: &[[f64; 3]; 3], d: [f64; 3]) -> [f64; 3] {
     let mut s = [0.0; 3];
-    for k in 0..3 {
+    for (k, slot) in s.iter_mut().enumerate() {
         let f = (hinv[0][k] * d[0] + hinv[1][k] * d[1]) + hinv[2][k] * d[2];
-        s[k] = f - round_away(f);
+        *slot = f - round_away(f);
     }
     [
         (h[0][0] * s[0] + h[1][0] * s[1]) + h[2][0] * s[2],

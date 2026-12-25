@@ -25,3 +25,9 @@ par = ["rgsafemath-core/par"]
 rgsafemath-core = { path = "../rgsafemath-core", features = ["std"] }
 pyo3 = { version = "0.30", features = ["extension-module"] }
 numpy = "0.30"
+
+# The crate is not a member of the workspace, so the profile of the workspace does not apply.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

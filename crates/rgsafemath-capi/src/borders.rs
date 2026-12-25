@@ -248,7 +248,7 @@ fn check_any(name: &'static str, refusal: Refusal, buffers: &[Buffer], call: Cal
             }
             for k in 0..buffers.len() {
                 if k != i && buffer.access != Access::Read {
-                    check_overlap(name, refusal, buffers, call, &good, [i, k]);
+                    check_overlap(name, refusal, buffers, call, [i, k]);
                 }
             }
         }
@@ -257,14 +257,7 @@ fn check_any(name: &'static str, refusal: Refusal, buffers: &[Buffer], call: Cal
 }
 
 /// Calls the function with output `i` over the start, and over the end of buffer `k`.
-fn check_overlap(
-    name: &str,
-    refusal: Refusal,
-    buffers: &[Buffer],
-    call: Call,
-    good: &Outcome,
-    [i, k]: [usize; 2],
-) {
+fn check_overlap(name: &str, refusal: Refusal, buffers: &[Buffer], call: Call, [i, k]: [usize; 2]) {
     let (out, other) = (&buffers[i], &buffers[k]);
     let shared = out.align.max(other.align);
     if out.contents.len() < shared || other.contents.len() < shared {
@@ -279,31 +272,27 @@ fn check_overlap(
             both.extend_from_slice(rest);
         }
         let region = Pages::new(&both, Side::End, READ | WRITE);
-        let (reply, after) = run(buffers, Side::End, call, |p| {
+        let (reply, mut after) = run(buffers, Side::End, call, |p| {
             p[k] = region.start;
             p[i] = region.start.wrapping_add(offset);
         });
         let place = format!("{name}: buffer {i} lies over buffer {k} from byte {offset}");
         let over = region.contents();
-        let refused = reply == refusal.null && over == both;
         let allowed = out.over_inputs && other.access == Access::Read;
-        if refused && !allowed {
+        if reply == refusal.null && over == both && !allowed {
             for (after, buffer) in after.iter().zip(buffers) {
                 assert_eq!(after, &buffer.contents, "{place}");
             }
             continue;
         }
-        assert!(other.access == Access::Read && reply == good.0, "{place}");
-        if out.access == Access::Change {
-            continue;
-        }
-        for (j, buffer) in buffers.iter().enumerate() {
-            if j == i {
-                assert_eq!(over[offset..][..good.1[i].len()], good.1[i], "{place}");
-            } else if buffer.access != Access::Read {
-                assert_eq!(after[j], good.1[j], "{place}");
-            }
-        }
+        assert!(other.access == Access::Read, "{place}");
+        // The results are those of separate buffers with the same contents.
+        let bytes = offset..offset + out.contents.len();
+        let mut apart = buffers.to_vec();
+        apart[i].contents = both[bytes.clone()].to_vec();
+        after[i] = over[bytes].to_vec();
+        let expected = run(&apart, Side::End, call, |_| {});
+        assert_eq!((reply, after), expected, "{place}");
     }
 }
 
@@ -563,9 +552,12 @@ fn values_of_vectors() {
         }
     }
     let (x, y) = (input(&reals(3)), input(&[1.0, 2.0, 3.0]));
-    check_value("norm2_plain_unguarded3", NAN, &[x.clone()], |p| unsafe {
-        rgsafemath_norm2_plain_unguarded3(p[0].cast())
-    });
+    check_value(
+        "norm2_plain_unguarded3",
+        NAN,
+        slice::from_ref(&x),
+        |p| unsafe { rgsafemath_norm2_plain_unguarded3(p[0].cast()) },
+    );
     check_value("dot_plain_unguarded3", NAN, &[x, y], |p| unsafe {
         rgsafemath_dot_plain_unguarded3(p[0].cast(), p[1].cast())
     });
@@ -573,20 +565,33 @@ fn values_of_vectors() {
 
 #[test]
 fn memory_walks() {
-    for n in lengths() {
-        let (x, y) = (reals(n), reals(n + 1));
+    for n in lengths().skip(1) {
+        let (x, y) = (input(&reals(n)), input(&reals(n + 1)[1..]));
         for walk in 0..7 {
             // Walk and prefetch bytes, the profile flag, and three sizes in elements.
-            let options = input(&[walk | 640 << 32, walk % 2, 100, 33, 48_u64]).or_null();
-            let buffers = [input(&x), options.clone()];
-            check_value("norm2_plain_walk", f64::NAN, &buffers, |p| unsafe {
-                rgsafemath_norm2_plain_walk(p[0].cast(), n, p[1].cast())
-            });
-            let buffers = [input(&x), input(&y[1..]), options];
-            check_value("dot_plain_walk", 0.0, &buffers, |p| unsafe {
-                rgsafemath_dot_plain_walk(p[0].cast(), p[1].cast(), n, p[2].cast())
+            let options = [walk | 640 << 32, walk % 2, 100, 33, 48_u64];
+            let options_at = options.as_ptr().cast();
+            check_value(
+                "norm2_plain_walk",
+                f64::NAN,
+                slice::from_ref(&x),
+                |p| unsafe { rgsafemath_norm2_plain_walk(p[0].cast(), n, options_at) },
+            );
+            check_value("dot_plain_walk", 0.0, &[x.clone(), y.clone()], |p| unsafe {
+                rgsafemath_dot_plain_walk(p[0].cast(), p[1].cast(), n, options_at)
             });
         }
+        // Without options the walk is the serial one.
+        let serial = input(&[0_u64; 5]).or_null();
+        check_value(
+            "norm2_plain_walk",
+            f64::NAN,
+            &[x.clone(), serial.clone()],
+            |p| unsafe { rgsafemath_norm2_plain_walk(p[0].cast(), n, p[1].cast()) },
+        );
+        check_value("dot_plain_walk", 0.0, &[x, y, serial], |p| unsafe {
+            rgsafemath_dot_plain_walk(p[0].cast(), p[1].cast(), n, p[2].cast())
+        });
     }
 }
 
@@ -647,7 +652,8 @@ fn several_results_of_vectors() {
 /// These functions skip an output that they cannot write, and write none if both are the same.
 #[test]
 fn pairs_of_results() {
-    let calls: [(&'static str, &dyn Fn(*mut f64, *mut f64)); 5] = [
+    type Pair<'a> = &'a dyn Fn(*mut f64, *mut f64);
+    let calls: [(&str, Pair); 5] = [
         ("sincospi", &|a, b| unsafe {
             rgsafemath_sincospi(0.3, a, b);
         }),
@@ -749,18 +755,17 @@ fn dense_products() {
         ("gemm_f16", rgsafemath_gemm_f16),
         ("gemm_bf16", rgsafemath_gemm_bf16),
     ];
-    for [m, k, n] in SHAPES {
-        let (a, b) = (input(&reals(m * k)), input(&reals(k * n)));
+    // A product without an entry returns before it looks at a buffer.
+    for [m, k, _] in SHAPES.into_iter().filter(|[m, ..]| *m > 0) {
         for (name, f) in gemv {
-            let buffers = [a.clone(), input(&reals(k)), output::<f64>(m)];
+            let buffers = [input(&reals(m * k)), input(&reals(k)), output::<f64>(m)];
             check(name, &buffers, |p| unsafe {
                 f(p[0].cast(), m, k, p[1].cast(), p[2].cast())
             });
         }
-        // A product without an entry returns before it looks at a buffer.
-        if m * n == 0 {
-            continue;
-        }
+    }
+    for [m, k, n] in SHAPES.into_iter().filter(|[m, _, n]| m * n > 0) {
+        let (a, b) = (input(&reals(m * k)), input(&reals(k * n)));
         let out = output::<f64>(m * n);
         for (name, f) in gemm {
             let buffers = [a.clone(), b.clone(), out.clone()];
@@ -936,7 +941,7 @@ fn integer_products_and_residues() {
                 output::<i32>(1).or_null(),
             ];
             check("output_lattice_pack_residues", &buffers, |p| unsafe {
-                let status = rgsafemath_output_lattice_pack_residues(
+                rgsafemath_output_lattice_pack_residues(
                     p[0].cast(),
                     p[1].cast(),
                     m,
@@ -950,8 +955,7 @@ fn integer_products_and_residues() {
                     p[4].cast(),
                     p[5].cast(),
                     p[6].cast(),
-                );
-                status
+                )
             });
             let status = unsafe {
                 rgsafemath_output_lattice_pack_residues(
@@ -1466,30 +1470,28 @@ fn cholesky_factors() {
         }
     }
     // The second pivot is negative.
-    let a = [1.0, 2.0, 2.0, 1.0];
     let buffers = [
         output::<*mut RgsafemathSpdFactor>(1),
         output::<usize>(1).or_null(),
         output::<f64>(1).or_null(),
+        input(&[1.0, 2.0, 2.0, 1.0]),
+        input(&[0.0, 0.5]),
     ];
-    check_any("spd_factor_new", STATUS, &buffers, &|p| unsafe {
-        let status = rgsafemath_spd_factor_new(
-            a.as_ptr(),
-            2,
-            0,
-            null(),
-            0,
-            p[0].cast(),
-            p[1].cast(),
-            p[2].cast(),
-        );
-        if !p[0].is_null() && p[0].cast::<usize>().is_aligned() {
-            // The handle is null after every error. The pattern takes its place again.
-            assert!(p[0].cast::<*mut u8>().read().is_null());
-            ptr::write_bytes(p[0], 0x5a, 8);
+    let status = check_any("spd_factor_new", STATUS, &buffers, &|p| unsafe {
+        let handle = p[0].cast::<usize>();
+        let usable = !handle.is_null() && handle.is_aligned();
+        let before = if usable { handle.read() } else { 0 };
+        let (a, shifts) = (p[3].cast(), p[4].cast());
+        let (column, value) = (p[1].cast(), p[2].cast());
+        let status = rgsafemath_spd_factor_new(a, 2, 0, shifts, 2, p[0].cast(), column, value);
+        if usable {
+            // The handle is null after every error. The old bytes take its place again.
+            assert_eq!(handle.read(), 0);
+            handle.write(before);
         }
         status as u64
     });
+    assert_eq!(status, RGSAFEMATH_ERR_PIVOT as u64);
 }
 
 #[test]
@@ -1614,7 +1616,8 @@ fn grid(layout: &[u64; 8], vector: u64, extent: [u64; 3]) {
     }
     let dim = layout[0] as u32 as usize;
     let cells: u64 = extent[..dim].iter().product();
-    let components = if vector == 0 { 1 } else { dim };
+    // A vector has three components in a grid of two dimensions too.
+    let components = if vector == 0 { 1 } else { 3 };
     let layout = input(layout);
     let rows = reals(cells as usize * components);
     let buffers = [layout.clone(), input(&rows), output::<f64>(len)];
@@ -2087,8 +2090,8 @@ fn ordered_states() {
 /// Sizes of zero, small ones, and sizes with products and byte counts that overflow.
 const SIZES: [usize; 6] = [0, 1, 3, 1 << 31, 1 << 62, usize::MAX];
 
-/// Calls a function with null pointers for all buffers and with every choice of sizes. It
-/// returns at once, and never reads or allocates.
+/// Calls a function with null pointers for all buffers and with every choice of sizes. It returns
+/// one of the codes of the header at once, and never reads or allocates.
 fn check_sizes<const N: usize>(name: &'static str, call: impl Fn([usize; N]) -> i32) {
     alone(name, || {
         for code in 0..SIZES.len().pow(N as u32) {
@@ -2099,7 +2102,7 @@ fn check_sizes<const N: usize>(name: &'static str, call: impl Fn([usize; N]) -> 
                 size
             });
             let status = call(sizes);
-            assert!((0..=2).contains(&status), "{name} {sizes:?}: {status}");
+            assert!((0..=5).contains(&status), "{name} {sizes:?}: {status}");
         }
     });
 }

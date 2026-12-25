@@ -3140,10 +3140,12 @@ pub unsafe extern "C" fn rgsafemath_spd_factor_new(
     status(|| {
         let out_span = elem_span(out, 1)?;
         unsafe { *out = core::ptr::null_mut() };
-        let pivot = [optional_span(out_column, 1)?, optional_span(out_value, 1)?];
-        separate(&[out_span], &pivot)?;
+        let (column, value) = (optional_span(out_column, 1)?, optional_span(out_value, 1)?);
+        let nn = area(n, n)?;
+        let inputs = [elem_span(a, nn)?, elem_span(shifts, n_shifts)?];
+        separate(&[out_span, column, value], &inputs)?;
         let order = storage_order(order)?;
-        let a = unsafe { view(a, area(n, n)?) }?;
+        let a = unsafe { view(a, nn) }?;
         let shifts: &[f64] = match unsafe { view(shifts, n_shifts) }? {
             [] => &[0.0],
             shifts => shifts,

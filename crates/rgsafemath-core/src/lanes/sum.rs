@@ -309,17 +309,6 @@ impl Acc<f64, true> {
         (low == high && low != 0.0).then_some(low)
     }
 
-    /// Whether [`value`](Self::value) is the exact sum, correctly rounded, because nothing was
-    /// lost in the sum of the errors. `smallest` is the smallest magnitude of all numbers in
-    /// the sum but zeros. There must be no products.
-    ///
-    /// The errors are multiples of the last place of the smallest number. As long as their
-    /// magnitudes add up to less than that number, no sum of them needs more than 53 bits.
-    #[inline(always)]
-    pub(crate) fn has_exact_errors(self, smallest: f64) -> bool {
-        self.g < smallest
-    }
-
     /// Whether the sum is zero and nothing was rounded away. The exact sum is then zero as
     /// well, unless a product came near the smallest numbers.
     #[inline(always)]

@@ -19,764 +19,333 @@
 #include <cstddef>
 #include <cstdint>
 
-// Kernel Tuner overrides the CTA size at compile time. The shared reduction
-// buffer is this size; it must be a power of two in [32, 1024].
-#ifndef RGS_CUDA_REPRO_BLOCK_SIZE
-#define RGS_CUDA_REPRO_BLOCK_SIZE 256
-#endif
-
 namespace {
 
-static constexpr int kReproBlock = RGS_CUDA_REPRO_BLOCK_SIZE;
-static_assert(kReproBlock >= 32 && kReproBlock <= 1024, "RGS_CUDA_REPRO_BLOCK_SIZE out of range");
-static_assert((kReproBlock & (kReproBlock - 1)) == 0, "RGS_CUDA_REPRO_BLOCK_SIZE must be a power of two");
-
-static constexpr int REPRO_LIMBS = 67;
-static constexpr int MIN_EXP = -1074;
-static constexpr int FULL_LIMBS = 67;
-static constexpr int FULL_BASE = -2148;
-// Flush carries well before an i64 limb can overflow. 4096 * 2^32 < 2^45.
-static constexpr int NORMALIZE_INTERVAL = 4096;
-static constexpr uint64_t CANONICAL_NAN_BITS = 0x7ff8000000000000ULL;
-
-static constexpr uint32_t FLAG_HAS_NAN = 1u << 0;
-static constexpr uint32_t FLAG_HAS_POS_INF = 1u << 1;
-static constexpr uint32_t FLAG_HAS_NEG_INF = 1u << 2;
-static constexpr uint32_t FLAG_HAS_POS_ZERO_OR_NONZERO = 1u << 3;
-static constexpr uint32_t FLAG_HAS_NEG_ZERO = 1u << 4;
-
-struct GpuReproPartial {
-    int64_t bins[REPRO_LIMBS];
-    uint32_t flags;
-    uint32_t pad;
-};
-
-__device__ __forceinline__ void atomic_add_i64(int64_t *addr, int64_t val) {
-    atomicAdd(reinterpret_cast<unsigned long long *>(addr),
-              static_cast<unsigned long long>(val));
-}
-
-__device__ __forceinline__ void repro_normalize_bins(int64_t *bins) {
-    int64_t carry = 0;
-    for (int i = 0; i < REPRO_LIMBS - 1; ++i) {
-        const int64_t v = bins[i] + carry;
-        carry = v >> 32;
-        bins[i] = v & 0xffffffffLL;
-    }
-    bins[REPRO_LIMBS - 1] += carry;
-}
-
-// Thread-private exact add. Carries are flushed every NORMALIZE_INTERVAL
-// finite nonzero values so a limb cannot approach the i64 limit.
-__device__ __forceinline__ void repro_add_local(
-    int64_t *bins, uint32_t *flags, int *pending, double x) {
-    const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(x));
-    const uint32_t exp_bits = static_cast<uint32_t>((bits >> 52) & 0x7ffULL);
-    const uint64_t frac = bits & ((1ULL << 52) - 1ULL);
-    const bool neg = (bits >> 63) != 0ULL;
-
-    if (exp_bits == 0x7ffu) {
-        if (frac != 0ULL) {
-            *flags |= FLAG_HAS_NAN;
-        } else if (neg) {
-            *flags |= FLAG_HAS_NEG_INF;
-        } else {
-            *flags |= FLAG_HAS_POS_INF;
-        }
-        return;
-    }
-
-    if (exp_bits == 0u && frac == 0ULL) {
-        *flags |= neg ? FLAG_HAS_NEG_ZERO : FLAG_HAS_POS_ZERO_OR_NONZERO;
-        return;
-    }
-
-    *flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-
-    uint64_t mant = 0ULL;
-    uint32_t bit_pos = 0u;
-    if (exp_bits == 0u) {
-        mant = frac;
-        bit_pos = 0u;
-    } else {
-        mant = (1ULL << 52) | frac;
-        bit_pos = exp_bits - 1u;
-    }
-
-    const uint32_t limb = bit_pos >> 5;
-    const uint32_t shift = bit_pos & 31u;
-    const uint64_t lo = (mant << shift) & 0xffffffffULL;
-    const uint64_t upper = mant >> (32u - shift);
-    const uint64_t mid = upper & 0xffffffffULL;
-    const uint64_t hi = upper >> 32;
-
-    const int64_t s = neg ? -1LL : 1LL;
-    if (lo != 0ULL) {
-        bins[limb] += s * static_cast<int64_t>(lo);
-    }
-    if (mid != 0ULL) {
-        bins[limb + 1u] += s * static_cast<int64_t>(mid);
-    }
-    if (hi != 0ULL) {
-        bins[limb + 2u] += s * static_cast<int64_t>(hi);
-    }
-
-    *pending += 1;
-    if (*pending >= NORMALIZE_INTERVAL) {
-        repro_normalize_bins(bins);
-        *pending = 0;
-    }
-}
-
-__device__ __forceinline__ void repro_clear_bins(int64_t *bins, uint32_t *flags, int *pending) {
-    for (int i = 0; i < REPRO_LIMBS; ++i) {
-        bins[i] = 0;
-    }
-    *flags = 0u;
-    *pending = 0;
-}
-
-__device__ __forceinline__ void repro_merge_local_to_shared(
-    int64_t *bins, uint32_t flags, int64_t *s_bins, uint32_t *s_flags) {
-    repro_normalize_bins(bins);
-    for (int i = 0; i < REPRO_LIMBS; ++i) {
-        if (bins[i] != 0) {
-            atomic_add_i64(&s_bins[i], bins[i]);
-        }
-    }
-    if (flags != 0u) {
-        atomicOr(s_flags, flags);
-    }
-}
-
-__device__ __forceinline__ double repro_finalize_bins(
-    int64_t *bins, uint32_t flags) {
-    if ((flags & FLAG_HAS_NAN) != 0u) {
-        return __longlong_as_double(static_cast<long long>(CANONICAL_NAN_BITS));
-    }
-    const bool has_pos_inf = (flags & FLAG_HAS_POS_INF) != 0u;
-    const bool has_neg_inf = (flags & FLAG_HAS_NEG_INF) != 0u;
-    if (has_pos_inf && has_neg_inf) {
-        return __longlong_as_double(static_cast<long long>(CANONICAL_NAN_BITS));
-    }
-    if (has_pos_inf) {
-        return __longlong_as_double(0x7ff0000000000000LL);
-    }
-    if (has_neg_inf) {
-        return __longlong_as_double(static_cast<long long>(0xfff0000000000000ULL));
-    }
-
-    int64_t carry = 0;
-    for (int i = 0; i < REPRO_LIMBS - 1; ++i) {
-        const int64_t v = bins[i] + carry;
-        carry = v >> 32;
-        bins[i] = v & 0xffffffffLL;
-    }
-    bins[REPRO_LIMBS - 1] += carry;
-
-    const bool negative = bins[REPRO_LIMBS - 1] < 0;
-    uint32_t mag[REPRO_LIMBS];
-    uint64_t top_extra = 0ULL;
-
-    if (!negative) {
-        for (int i = 0; i < REPRO_LIMBS - 1; ++i) {
-            mag[i] = static_cast<uint32_t>(bins[i]);
-        }
-        const uint64_t top = static_cast<uint64_t>(bins[REPRO_LIMBS - 1]);
-        mag[REPRO_LIMBS - 1] = static_cast<uint32_t>(top & 0xffffffffULL);
-        top_extra = top >> 32;
-    } else {
-        int64_t borrow = 0;
-        for (int i = 0; i < REPRO_LIMBS - 1; ++i) {
-            const int64_t v = -bins[i] - borrow;
-            if (v < 0) {
-                mag[i] = static_cast<uint32_t>(v + (1LL << 32));
-                borrow = 1;
-            } else {
-                mag[i] = static_cast<uint32_t>(v);
-                borrow = 0;
-            }
-        }
-        const uint64_t top = static_cast<uint64_t>(-bins[REPRO_LIMBS - 1] - borrow);
-        mag[REPRO_LIMBS - 1] = static_cast<uint32_t>(top & 0xffffffffULL);
-        top_extra = top >> 32;
-    }
-
-    if (top_extra > 0ULL) {
-        return __longlong_as_double(static_cast<long long>(
-            negative ? 0xfff0000000000000ULL : 0x7ff0000000000000ULL));
-    }
-
-    int hi_idx = -1;
-    for (int i = REPRO_LIMBS - 1; i >= 0; --i) {
-        if (mag[i] != 0u) {
-            hi_idx = i;
-            break;
-        }
-    }
-    if (hi_idx < 0) {
-        const bool only_neg_zero =
-            ((flags & FLAG_HAS_NEG_ZERO) != 0u) &&
-            ((flags & FLAG_HAS_POS_ZERO_OR_NONZERO) == 0u);
-        return only_neg_zero ? -0.0 : 0.0;
-    }
-
-    const int bit_in_limb = 31 - __clz(static_cast<int>(mag[hi_idx]));
-    const int msb_bit = hi_idx * 32 + bit_in_limb;
-    const int e_msb = msb_bit + MIN_EXP;
-    if (e_msb > 1023) {
-        return __longlong_as_double(static_cast<long long>(
-            negative ? 0xfff0000000000000ULL : 0x7ff0000000000000ULL));
-    }
-
-    const uint64_t sign_bit = negative ? (1ULL << 63) : 0ULL;
-    if (e_msb < -1022) {
-        const uint64_t lo_w = static_cast<uint64_t>(mag[0]);
-        const uint64_t hi_w = static_cast<uint64_t>(mag[1]) & ((1ULL << 20) - 1ULL);
-        return __longlong_as_double(static_cast<long long>(sign_bit | lo_w | (hi_w << 32)));
-    }
-
-    const int lsb_bit = msb_bit - 52;
-    const int l0 = lsb_bit >> 5;
-    const uint32_t s = static_cast<uint32_t>(lsb_bit & 31);
-    const uint64_t w0 = static_cast<uint64_t>(mag[l0]);
-    const uint64_t w1 = (l0 + 1 < REPRO_LIMBS) ? static_cast<uint64_t>(mag[l0 + 1]) : 0ULL;
-    const uint64_t w2 = (s > 11u && l0 + 2 < REPRO_LIMBS) ? static_cast<uint64_t>(mag[l0 + 2]) : 0ULL;
-    uint64_t sig = ((w0 >> s) | (w1 << (32u - s)) | (s > 11u ? (w2 << (64u - s)) : 0ULL)) &
-                   ((1ULL << 53) - 1ULL);
-
-    if (lsb_bit > 0) {
-        const int gbit = lsb_bit - 1;
-        const int gl = gbit >> 5;
-        const uint32_t gb = static_cast<uint32_t>(gbit & 31);
-        const uint64_t guard = (static_cast<uint64_t>(mag[gl]) >> gb) & 1ULL;
-        bool sticky = (gb > 0u) && ((mag[gl] & ((1u << gb) - 1u)) != 0u);
-        if (!sticky) {
-            for (int k = 0; k < gl; ++k) {
-                if (mag[k] != 0u) {
-                    sticky = true;
-                    break;
-                }
-            }
-        }
-        if (guard == 1ULL && (sticky || ((sig & 1ULL) == 1ULL))) {
-            sig += 1ULL;
-        }
-    }
-
-    uint64_t biased_exp = static_cast<uint64_t>(e_msb + 1023);
-    if (sig == (1ULL << 53)) {
-        sig >>= 1;
-        biased_exp += 1ULL;
-        if (biased_exp >= 0x7ffULL) {
-            return __longlong_as_double(static_cast<long long>(
-                negative ? 0xfff0000000000000ULL : 0x7ff0000000000000ULL));
-        }
-    }
-
-    const uint64_t frac = sig & ((1ULL << 52) - 1ULL);
-    return __longlong_as_double(static_cast<long long>(sign_bit | (biased_exp << 52) | frac));
-}
-
-__device__ void block_repro_sum(const double *x, size_t n, double *out) {
-    __shared__ int64_t s_bins[REPRO_LIMBS];
-    __shared__ uint32_t s_flags;
-
-    int64_t bins[REPRO_LIMBS];
-    uint32_t flags = 0u;
-    int pending = 0;
-    repro_clear_bins(bins, &flags, &pending);
-    for (size_t i = static_cast<size_t>(threadIdx.x); i < n; i += static_cast<size_t>(blockDim.x)) {
-        repro_add_local(bins, &flags, &pending, x[i]);
-    }
-
-    for (int i = threadIdx.x; i < REPRO_LIMBS; i += blockDim.x) {
-        s_bins[i] = 0;
-    }
-    if (threadIdx.x == 0) {
-        s_flags = 0u;
-    }
-    __syncthreads();
-    repro_merge_local_to_shared(bins, flags, s_bins, &s_flags);
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        repro_normalize_bins(s_bins);
-        out[0] = (n == 0) ? 0.0 : repro_finalize_bins(s_bins, s_flags);
-    }
-    __syncthreads();
-}
-
-__global__ void repro_sum_single_block_kernel(const double *x, size_t n, double *out) {
-    block_repro_sum(x, n, out);
-}
-
-__global__ void repro_sum_stage1_kernel(
-    const double *x, size_t n, GpuReproPartial *partials) {
-    __shared__ int64_t s_bins[REPRO_LIMBS];
-    __shared__ uint32_t s_flags;
-
-    int64_t bins[REPRO_LIMBS];
-    uint32_t flags = 0u;
-    int pending = 0;
-    repro_clear_bins(bins, &flags, &pending);
-
-    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
-        repro_add_local(bins, &flags, &pending, x[i]);
-    }
-
-    for (int i = threadIdx.x; i < REPRO_LIMBS; i += blockDim.x) {
-        s_bins[i] = 0;
-    }
-    if (threadIdx.x == 0) {
-        s_flags = 0u;
-    }
-    __syncthreads();
-    repro_merge_local_to_shared(bins, flags, s_bins, &s_flags);
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        repro_normalize_bins(s_bins);
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < REPRO_LIMBS; i += blockDim.x) {
-        partials[blockIdx.x].bins[i] = s_bins[i];
-    }
-    if (threadIdx.x == 0) {
-        partials[blockIdx.x].flags = s_flags;
-    }
-}
-
-__global__ void repro_sum_stage2_kernel(
-    const GpuReproPartial *partials, int n_blocks, double *out) {
-    __shared__ int64_t s_bins[REPRO_LIMBS];
-    __shared__ uint32_t s_flags;
-
-    for (int limb = threadIdx.x; limb < REPRO_LIMBS; limb += blockDim.x) {
-        int64_t acc = 0;
-        for (int b = 0; b < n_blocks; ++b) {
-            acc += partials[b].bins[limb];
-        }
-        s_bins[limb] = acc;
-    }
-    if (threadIdx.x == 0) {
-        uint32_t f = 0u;
-        for (int b = 0; b < n_blocks; ++b) {
-            f |= partials[b].flags;
-        }
-        s_flags = f;
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0) {
-        repro_normalize_bins(s_bins);
-        out[0] = repro_finalize_bins(s_bins, s_flags);
-    }
-}
-
-__global__ void repro_sum_rows_kernel(
-    const double *x, size_t rows, size_t width, double *out) {
-    for (size_t row = static_cast<size_t>(blockIdx.x); row < rows; row += static_cast<size_t>(gridDim.x)) {
-        block_repro_sum(x + row * width, width, out + row);
-    }
-}
+// Threads per block of sum2 and dot2. Their results depend on it.
+static constexpr int kReproBlock = 256;
 
 // ---------------------------------------------------------------------------
-// Exact repro_dot: fast two_prod into ReproAcc, extreme products on a
-// base-2^-2148 67-limb lattice (same split as CPU repro_dot).
+// Exact sums and dot products, rounded once
+//
+// An accumulator has the value of the sum of limb[i] 2^(32 i - 2148), which holds
+// every product of two binary64 numbers without an error. A limb has 64 bits, so
+// an addition passes no carry on. Only the limbs of [lo, hi) are in use, five or
+// six of them for most data, and only they are cleared, merged and rounded.
+// All of this is integer arithmetic: the order of the terms and the number of
+// threads do not change the result.
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ void add_shifted_full(uint64_t *acc, __int128 term, int shift) {
-    if (shift < 0) {
-        return;
-    }
-    const int start = shift / 64;
-    const int r = shift - start * 64;
-    const uint64_t lo = static_cast<uint64_t>(term);
-    const uint64_t hi = static_cast<uint64_t>(term >> 64);
-    const uint64_t sign = term < 0 ? ~0ULL : 0ULL;
-    bool carry = false;
-    for (int j = 0; start + j < FULL_LIMBS; ++j) {
-        uint64_t word = 0ULL;
-        if (r == 0) {
-            word = (j == 0) ? lo : ((j == 1) ? hi : sign);
-        } else if (j == 0) {
-            word = lo << r;
-        } else if (j == 1) {
-            word = (hi << r) | (lo >> (64 - r));
-        } else if (j == 2) {
-            word = (sign << r) | (hi >> (64 - r));
-        } else {
-            word = sign;
-        }
-        if (j >= (r == 0 ? 2 : 3) && carry == (sign != 0ULL)) {
-            break;
-        }
-        uint64_t *dst = &acc[start + j];
-        const uint64_t s1 = *dst + word;
-        const bool c1 = s1 < *dst;
-        const uint64_t s2 = s1 + (carry ? 1ULL : 0ULL);
-        const bool c2 = s2 < s1;
-        *dst = s2;
-        carry = c1 || c2;
-    }
-}
+static constexpr int kLimbs = 132;
+static constexpr int kLimbExp = -2148;
 
-__device__ __forceinline__ uint64_t ext_word(const uint64_t *limbs, int i) {
-    return (i < 0 || i >= FULL_LIMBS) ? 0ULL : limbs[i];
-}
+static constexpr uint32_t kSawNan = 1u << 0;
+static constexpr uint32_t kSawPosInf = 1u << 1;
+static constexpr uint32_t kSawNegInf = 1u << 2;
+static constexpr uint32_t kSawNegZero = 1u << 3;
+static constexpr uint32_t kSawPosZeroOrNonzero = 1u << 4;
 
-__device__ double round_dyadic_full(const uint64_t *limbs, int exp2, bool neg) {
-    const uint64_t sign = neg ? (1ULL << 63) : 0ULL;
-    int top = -1;
-    for (int i = FULL_LIMBS - 1; i >= 0; --i) {
-        if (limbs[i] != 0ULL) {
-            top = i;
-            break;
-        }
-    }
-    if (top < 0) {
-        return __longlong_as_double(static_cast<long long>(sign));
-    }
-    const int lz = __clzll(limbs[top]);
-    const int bl = 64 * top + 64 - lz;
-    const int e = exp2 + bl - 1;
-    if (e > 1023) {
-        return __longlong_as_double(static_cast<long long>(sign | (0x7ffULL << 52)));
-    }
-    const int lsb = (e >= -1022) ? (bl - 53) : (-1074 - exp2);
-    uint64_t m = 0ULL;
-    if (lsb <= 0) {
-        const int sh = -lsb;
-        m = (sh >= 64) ? 0ULL : (ext_word(limbs, 0) << static_cast<uint32_t>(sh));
-    } else {
-        const int r = lsb % 64;
-        const int w = lsb / 64;
-        uint64_t q = ext_word(limbs, w) >> r;
-        if (r != 0) {
-            q |= ext_word(limbs, w + 1) << (64 - r);
-        }
-        const int half = lsb - 1;
-        const int h = half / 64;
-        const int hr = half - h * 64;
-        const uint64_t hw = ext_word(limbs, h);
-        if (((hw >> hr) & 1ULL) != 0ULL) {
-            bool sticky = (hr > 0) && ((hw & ((1ULL << hr) - 1ULL)) != 0ULL);
-            if (!sticky) {
-                const int lim = h < FULL_LIMBS ? h : FULL_LIMBS;
-                for (int i = 0; i < lim; ++i) {
-                    if (limbs[i] != 0ULL) {
-                        sticky = true;
-                        break;
-                    }
-                }
-            }
-            if (sticky || ((q & 1ULL) != 0ULL)) {
-                q += 1ULL;
-            }
-        }
-        m = q;
-    }
-    int biased = (e >= -1022) ? (e + 1023) : 0;
-    if (biased == 0) {
-        if (m >= (1ULL << 52)) {
-            biased = 1;
-        }
-    } else if (m >= (1ULL << 53)) {
-        m >>= 1;
-        biased += 1;
-        if (biased == 2047) {
-            return __longlong_as_double(static_cast<long long>(sign | (0x7ffULL << 52)));
-        }
-    }
-    const uint64_t frac = m & ((1ULL << 52) - 1ULL);
-    return __longlong_as_double(
-        static_cast<long long>(sign | (static_cast<uint64_t>(biased) << 52) | frac));
-}
-
-__device__ double round_signed_full(uint64_t *acc) {
-    const bool neg = (acc[FULL_LIMBS - 1] >> 63) != 0ULL;
-    if (neg) {
-        bool carry = true;
-        for (int i = 0; i < FULL_LIMBS; ++i) {
-            const uint64_t flipped = ~acc[i];
-            const uint64_t add = carry ? 1ULL : 0ULL;
-            const uint64_t s = flipped + add;
-            carry = s < flipped;
-            acc[i] = s;
-        }
-    }
-    return round_dyadic_full(acc, FULL_BASE, neg);
-}
-
-__device__ void merge_bins_into_ext(int64_t *bins, uint64_t *ext) {
-    repro_normalize_bins(bins);
-    for (int idx = 0; idx < REPRO_LIMBS; ++idx) {
-        if (bins[idx] != 0) {
-            add_shifted_full(ext, static_cast<__int128>(bins[idx]), 1074 + idx * 32);
-        }
-    }
-}
-
-__device__ double finalize_repro_dot(int64_t *bins, uint32_t flags, int has_ext, uint64_t *ext) {
-    if (has_ext) {
-        if ((flags & FLAG_HAS_NAN) != 0u) {
-            return __longlong_as_double(static_cast<long long>(CANONICAL_NAN_BITS));
-        }
-        const bool has_pos_inf = (flags & FLAG_HAS_POS_INF) != 0u;
-        const bool has_neg_inf = (flags & FLAG_HAS_NEG_INF) != 0u;
-        if (has_pos_inf && has_neg_inf) {
-            return __longlong_as_double(static_cast<long long>(CANONICAL_NAN_BITS));
-        }
-        if (has_pos_inf) {
-            return __longlong_as_double(0x7ff0000000000000LL);
-        }
-        if (has_neg_inf) {
-            return __longlong_as_double(static_cast<long long>(0xfff0000000000000ULL));
-        }
-        merge_bins_into_ext(bins, ext);
-        return round_signed_full(ext);
-    }
-    repro_normalize_bins(bins);
-    return repro_finalize_bins(bins, flags);
-}
-
-__device__ void decode_f64_dev(double x, int &neg, uint64_t &mant, int &exp2) {
-    const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(x));
-    neg = (bits >> 63) != 0ULL ? 1 : 0;
-    const int biased = static_cast<int>((bits >> 52) & 0x7ffULL);
-    const uint64_t frac = bits & ((1ULL << 52) - 1ULL);
-    if (biased == 0) {
-        mant = frac;
-        exp2 = -1074;
-    } else {
-        mant = (1ULL << 52) | frac;
-        exp2 = biased - 1023 - 52;
-    }
-}
-
-struct ThreadDot {
-    int64_t bins[REPRO_LIMBS];
+struct ExactSum {
+    int64_t limb[kLimbs];
+    int lo;
+    int hi;
     uint32_t flags;
-    int pending;
-    int has_ext;
-    uint64_t ext[FULL_LIMBS];
 };
 
-__device__ void thread_dot_clear(ThreadDot &a) {
-    for (int i = 0; i < REPRO_LIMBS; ++i) {
-        a.bins[i] = 0;
-    }
-    for (int i = 0; i < FULL_LIMBS; ++i) {
-        a.ext[i] = 0ULL;
-    }
+__device__ __forceinline__ void clear(ExactSum &a) {
+    a.lo = kLimbs;
+    a.hi = 0;
     a.flags = 0u;
-    a.pending = 0;
-    a.has_ext = 0;
 }
 
-__device__ __forceinline__ bool f64_nonfinite(double x) {
-    const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(x));
-    return ((bits >> 52) & 0x7ffULL) == 0x7ffULL;
+// Takes the limbs [lo, hi) into use, lo < hi.
+__device__ __forceinline__ void cover(ExactSum &a, int lo, int hi) {
+    if (a.lo >= a.hi) a.lo = a.hi = lo;
+    while (a.lo > lo) a.limb[--a.lo] = 0;
+    while (a.hi < hi) a.limb[a.hi++] = 0;
 }
 
-__device__ void repro_add_prod(ThreadDot &a, double x, double y) {
-    const bool special = f64_nonfinite(x) || f64_nonfinite(y) || (x == 0.0) || (y == 0.0);
-    if (special) {
-        repro_add_local(a.bins, &a.flags, &a.pending, __dmul_rn(x, y));
-        return;
+// Adds w 2^(bit - 2148) or its negative. w has W words, of which the last is 0.
+template <int W>
+__device__ __forceinline__ void add_words(
+    ExactSum &a, const uint32_t (&w)[W], uint32_t bit, bool negative) {
+    const int at = static_cast<int>(bit >> 5);
+    if (at < a.lo || at + W > a.hi) cover(a, at, at + W);
+    // -v = ~v + 1 in two's complement. Its words below the last one count as
+    // unsigned numbers, the last one as a signed number.
+    const uint32_t flip = negative ? ~0u : 0u;
+    uint32_t below = 0u;
+#pragma unroll
+    for (int j = 0; j < W; ++j) {
+        const uint32_t v = __funnelshift_l(below, w[j], bit) ^ flip;
+        below = w[j];
+        const int64_t part = (j + 1 < W) ? static_cast<int64_t>(static_cast<uint64_t>(v))
+                                         : static_cast<int64_t>(static_cast<int32_t>(v));
+        a.limb[at + j] += (j == 0) ? part + static_cast<int64_t>(flip & 1u) : part;
     }
-    const double p = __dmul_rn(x, y);
-    const uint64_t pbits = static_cast<uint64_t>(__double_as_longlong(p));
-    const uint32_t p_exp = static_cast<uint32_t>((pbits >> 52) & 0x7ffULL);
-    const bool fast_ok = (p_exp - 54u) < (2047u - 54u);
-    if (fast_ok) {
-        const double e = __fma_rn(x, y, -p);
-        repro_add_local(a.bins, &a.flags, &a.pending, p);
-        if (e != 0.0) {
-            repro_add_local(a.bins, &a.flags, &a.pending, e);
+}
+
+__device__ __forceinline__ void add_not_finite(ExactSum &a, double x) {
+    a.flags |= isnan(x) ? kSawNan : ((x > 0.0) ? kSawPosInf : kSawNegInf);
+}
+
+// Adds x, or x y for a dot product.
+template <bool kDot>
+__device__ __forceinline__ void add_term(ExactSum &a, double x, double y) {
+    const uint32_t xh = static_cast<uint32_t>(__double2hiint(x));
+    const uint32_t xl = static_cast<uint32_t>(__double2loint(x));
+    const uint32_t ex = (xh >> 20) & 0x7ffu;
+    const uint32_t mx = (xh & 0xfffffu) | ((ex != 0u) ? 0x100000u : 0u);
+    if constexpr (kDot) {
+        const uint32_t yh = static_cast<uint32_t>(__double2hiint(y));
+        const uint32_t yl = static_cast<uint32_t>(__double2loint(y));
+        const uint32_t ey = (yh >> 20) & 0x7ffu;
+        const uint32_t my = (yh & 0xfffffu) | ((ey != 0u) ? 0x100000u : 0u);
+        const bool negative = ((xh ^ yh) >> 31) != 0u;
+        if (ex == 0x7ffu || ey == 0x7ffu) {
+            add_not_finite(a, __dmul_rn(x, y));
+            return;
         }
-        return;
-    }
-    a.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-    if (a.has_ext == 0) {
-        for (int i = 0; i < FULL_LIMBS; ++i) {
-            a.ext[i] = 0ULL;
+        if ((mx | xl) == 0u || (my | yl) == 0u) {
+            a.flags |= negative ? kSawNegZero : kSawPosZeroOrNonzero;
+            return;
         }
-        a.has_ext = 1;
-    }
-    int na = 0;
-    int nb = 0;
-    uint64_t ma = 0ULL;
-    uint64_t mb = 0ULL;
-    int ea = 0;
-    int eb = 0;
-    decode_f64_dev(x, na, ma, ea);
-    decode_f64_dev(y, nb, mb, eb);
-    __int128 prod = static_cast<__int128>(ma) * static_cast<__int128>(mb);
-    if ((na ^ nb) != 0) {
-        prod = -prod;
-    }
-    add_shifted_full(a.ext, prod, ea + eb - FULL_BASE);
-}
-
-__device__ void ext_add_inplace(uint64_t *dst, const uint64_t *src) {
-    bool carry = false;
-    for (int i = 0; i < FULL_LIMBS; ++i) {
-        const uint64_t s1 = dst[i] + src[i];
-        const bool c1 = s1 < dst[i];
-        const uint64_t s2 = s1 + (carry ? 1ULL : 0ULL);
-        const bool c2 = s2 < s1;
-        dst[i] = s2;
-        carry = c1 || c2;
+        a.flags |= kSawPosZeroOrNonzero;
+        const uint64_t p0 = static_cast<uint64_t>(xl) * yl;
+        const uint64_t p1 = static_cast<uint64_t>(xl) * my + static_cast<uint64_t>(mx) * yl + (p0 >> 32);
+        const uint64_t p2 = static_cast<uint64_t>(mx) * my + (p1 >> 32);
+        const uint32_t w[5] = {static_cast<uint32_t>(p0), static_cast<uint32_t>(p1),
+                               static_cast<uint32_t>(p2), static_cast<uint32_t>(p2 >> 32), 0u};
+        // The last bits of x and y count 2^(max(ex, 1) - 1075) and 2^(max(ey, 1) - 1075).
+        add_words(a, w, max(ex, 1u) + max(ey, 1u) - 2u, negative);
+    } else {
+        const bool negative = (xh >> 31) != 0u;
+        if (ex == 0x7ffu) {
+            add_not_finite(a, x);
+            return;
+        }
+        if ((mx | xl) == 0u) {
+            a.flags |= negative ? kSawNegZero : kSawPosZeroOrNonzero;
+            return;
+        }
+        a.flags |= kSawPosZeroOrNonzero;
+        const uint32_t w[3] = {xl, mx, 0u};
+        add_words(a, w, max(ex, 1u) + 1073u, negative);
     }
 }
 
-struct GpuDotPartial {
-    int64_t bins[REPRO_LIMBS];
-    uint32_t flags;
-    int has_ext;
-    uint64_t ext[FULL_LIMBS];
-};
+// Adds the terms first, first + stride, ... below end. kInFlight of them are read at
+// a time, because the bandwidth of the memory needs many loads under way.
+template <bool kDot>
+__device__ __forceinline__ void add_terms(
+    ExactSum &a, const double *x, const double *y, size_t first, size_t end, size_t stride) {
+    constexpr int kInFlight = 8;
+    for (size_t i = first; i < end; i += kInFlight * stride) {
+        double u[kInFlight];
+        double v[kInFlight];
+#pragma unroll
+        for (int j = 0; j < kInFlight; ++j) {
+            const size_t k = i + j * stride;
+            u[j] = (k < end) ? x[k] : 0.0;
+            v[j] = (kDot && k < end) ? y[k] : 0.0;
+        }
+#pragma unroll
+        for (int j = 0; j < kInFlight; ++j) {
+            if (i + j * stride < end) add_term<kDot>(a, u[j], v[j]);
+        }
+    }
+}
 
-// Whole-block cooperative repro_dot. `out` receives one binary64.
-__device__ void block_repro_dot(const double *x, const double *y, size_t n, double *out) {
-    __shared__ int64_t s_bins[REPRO_LIMBS];
+// Passes the carries on. Every limb but the top one is in [0, 2^32) afterwards, so
+// the sums of 2^30 accumulators still fit.
+__device__ __forceinline__ void pass_carries(ExactSum &a) {
+    for (int i = a.lo; i + 1 < a.hi; ++i) {
+        a.limb[i + 1] += a.limb[i] >> 32;
+        a.limb[i] &= 0xffffffffLL;
+    }
+}
+
+// Leaves the sum over the 32 threads of a warp in each of them.
+__device__ __forceinline__ void merge_warp(ExactSum &a) {
+    pass_carries(a);
+    int lo = a.lo;
+    int hi = a.hi;
+    uint32_t flags = a.flags;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        lo = min(lo, __shfl_xor_sync(~0u, lo, d));
+        hi = max(hi, __shfl_xor_sync(~0u, hi, d));
+        flags |= __shfl_xor_sync(~0u, flags, d);
+    }
+    a.flags = flags;
+    if (lo >= hi) return;
+    cover(a, lo, hi);
+    for (int i = lo; i < hi; ++i) {
+        long long v = a.limb[i];
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(~0u, v, d);
+        a.limb[i] = v;
+    }
+}
+
+// Leaves the sum over a block of kExactBlock threads in thread 0. The threads of a
+// warp hold the same sum, so each limb of it comes from one of them.
+static constexpr int kExactBlock = 256;
+static_assert(kExactBlock >= kLimbs, "one thread clears one limb");
+
+__device__ __forceinline__ void merge_block(ExactSum &a) {
+    __shared__ unsigned long long s_limb[kLimbs];
+    __shared__ int s_lo;
+    __shared__ int s_hi;
     __shared__ uint32_t s_flags;
-    __shared__ unsigned int s_has_ext;
-    __shared__ uint64_t s_ext[FULL_LIMBS];
-
-    ThreadDot local;
-    thread_dot_clear(local);
-    for (size_t i = static_cast<size_t>(threadIdx.x); i < n; i += static_cast<size_t>(blockDim.x)) {
-        repro_add_prod(local, x[i], y[i]);
-    }
-
-    for (int i = threadIdx.x; i < REPRO_LIMBS; i += blockDim.x) {
-        s_bins[i] = 0;
-    }
-    for (int i = threadIdx.x; i < FULL_LIMBS; i += blockDim.x) {
-        s_ext[i] = 0ULL;
-    }
-    if (threadIdx.x == 0) {
+    const int tid = threadIdx.x;
+    if (tid < kLimbs) s_limb[tid] = 0ULL;
+    if (tid == 0) {
+        s_lo = kLimbs;
+        s_hi = 0;
         s_flags = 0u;
-        s_has_ext = 0;
     }
     __syncthreads();
-    repro_merge_local_to_shared(local.bins, local.flags, s_bins, &s_flags);
-    if (local.has_ext) {
-        atomicOr(&s_has_ext, 1u);
+    for (int i = (a.lo & ~31) + (tid & 31); i < a.hi; i += 32) {
+        if (i >= a.lo) atomicAdd(&s_limb[i], static_cast<unsigned long long>(a.limb[i]));
+    }
+    if ((tid & 31) == 0) {
+        atomicMin(&s_lo, a.lo);
+        atomicMax(&s_hi, a.hi);
+        atomicOr(&s_flags, a.flags);
     }
     __syncthreads();
-
-    if (s_has_ext) {
-        for (int t = 0; t < blockDim.x; ++t) {
-            if (threadIdx.x == t && local.has_ext) {
-                ext_add_inplace(s_ext, local.ext);
-            }
-            __syncthreads();
-        }
-    }
-
-    if (threadIdx.x == 0) {
-        if (n == 0) {
-            out[0] = 0.0;
-        } else {
-            out[0] = finalize_repro_dot(s_bins, s_flags, s_has_ext, s_ext);
-        }
-    }
-    __syncthreads();
-}
-
-__global__ void repro_dot_single_block_kernel(
-    const double *x, const double *y, size_t n, double *out) {
-    block_repro_dot(x, y, n, out);
-}
-
-__global__ void repro_dot_stage1_kernel(
-    const double *x, const double *y, size_t n, GpuDotPartial *partials) {
-    __shared__ int64_t s_bins[REPRO_LIMBS];
-    __shared__ uint32_t s_flags;
-    __shared__ unsigned int s_has_ext;
-    __shared__ uint64_t s_ext[FULL_LIMBS];
-
-    ThreadDot local;
-    thread_dot_clear(local);
-    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
-        repro_add_prod(local, x[i], y[i]);
-    }
-
-    for (int i = threadIdx.x; i < REPRO_LIMBS; i += blockDim.x) {
-        s_bins[i] = 0;
-    }
-    for (int i = threadIdx.x; i < FULL_LIMBS; i += blockDim.x) {
-        s_ext[i] = 0ULL;
-    }
-    if (threadIdx.x == 0) {
-        s_flags = 0u;
-        s_has_ext = 0;
-    }
-    __syncthreads();
-    repro_merge_local_to_shared(local.bins, local.flags, s_bins, &s_flags);
-    if (local.has_ext) {
-        atomicOr(&s_has_ext, 1u);
-    }
-    __syncthreads();
-    if (s_has_ext) {
-        for (int t = 0; t < blockDim.x; ++t) {
-            if (threadIdx.x == t && local.has_ext) {
-                ext_add_inplace(s_ext, local.ext);
-            }
-            __syncthreads();
-        }
-    }
-    if (threadIdx.x == 0) {
-        repro_normalize_bins(s_bins);
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < REPRO_LIMBS; i += blockDim.x) {
-        partials[blockIdx.x].bins[i] = s_bins[i];
-    }
-    for (int i = threadIdx.x; i < FULL_LIMBS; i += blockDim.x) {
-        partials[blockIdx.x].ext[i] = s_ext[i];
-    }
-    if (threadIdx.x == 0) {
-        partials[blockIdx.x].flags = s_flags;
-        partials[blockIdx.x].has_ext = s_has_ext;
+    if (tid == 0) {
+        a.lo = s_lo;
+        a.hi = s_hi;
+        a.flags = s_flags;
+        for (int i = a.lo; i < a.hi; ++i) a.limb[i] = static_cast<int64_t>(s_limb[i]);
     }
 }
 
-__global__ void repro_dot_stage2_kernel(const GpuDotPartial *partials, int n_blocks, double *out) {
-    if (threadIdx.x != 0) {
-        return;
+// The sum rounded to the nearest binary64, ties to even. Changes the limbs.
+__device__ double round_exact(ExactSum &a) {
+    const uint32_t infinities = a.flags & (kSawPosInf | kSawNegInf);
+    if ((a.flags & kSawNan) != 0u || infinities == (kSawPosInf | kSawNegInf)) {
+        return __longlong_as_double(0x7ff8000000000000LL);
     }
-    int64_t bins[REPRO_LIMBS];
-    uint64_t ext[FULL_LIMBS];
-    for (int i = 0; i < REPRO_LIMBS; ++i) {
-        bins[i] = 0;
+    if (infinities != 0u) {
+        const double inf = __longlong_as_double(0x7ff0000000000000LL);
+        return (infinities == kSawPosInf) ? inf : -inf;
     }
-    for (int i = 0; i < FULL_LIMBS; ++i) {
-        ext[i] = 0ULL;
+    // Sign and magnitude. top is the part above the limbs, in units of limb[hi].
+    int64_t top = 0;
+    for (int i = a.lo; i < a.hi; ++i) {
+        const int64_t v = a.limb[i] + top;
+        a.limb[i] = v & 0xffffffffLL;
+        top = v >> 32;
     }
-    uint32_t flags = 0u;
-    int has_ext = 0;
-    for (int b = 0; b < n_blocks; ++b) {
-        for (int i = 0; i < REPRO_LIMBS; ++i) {
-            bins[i] += partials[b].bins[i];
+    const bool negative = top < 0;
+    if (negative) {
+        int64_t c = 1;
+        for (int i = a.lo; i < a.hi; ++i) {
+            c += a.limb[i] ^ 0xffffffffLL;
+            a.limb[i] = c & 0xffffffffLL;
+            c >>= 32;
         }
-        flags |= partials[b].flags;
-        if (partials[b].has_ext) {
-            ext_add_inplace(ext, partials[b].ext);
-            has_ext = 1;
-        }
+        top = ~top + c;
     }
-    out[0] = finalize_repro_dot(bins, flags, has_ext, ext);
+    const auto word = [&](int i) -> uint64_t {
+        if (i < a.lo || i > a.hi + 1) return 0ULL;
+        if (i < a.hi) return static_cast<uint64_t>(a.limb[i]);
+        return (i == a.hi) ? (static_cast<uint64_t>(top) & 0xffffffffULL) : (static_cast<uint64_t>(top) >> 32);
+    };
+    int high = a.hi + 1;
+    while (high >= a.lo && word(high) == 0ULL) --high;
+    if (high < a.lo) return (a.flags == kSawNegZero) ? -0.0 : 0.0;
+
+    const int lead = 32 * high + 31 - __clz(static_cast<int>(word(high)));
+    const int e = lead + kLimbExp;
+    const uint64_t sign = negative ? (1ULL << 63) : 0ULL;
+    if (e > 1023) return __longlong_as_double(static_cast<long long>(sign | (0x7ffULL << 52)));
+
+    // Bit `last` counts one unit in the last place of the result.
+    const int last = max(lead - 52, -1074 - kLimbExp);
+    const int k = last >> 5;
+    const int s = last & 31;
+    uint64_t sig = (word(k) >> s) | (word(k + 1) << (32 - s));
+    if (s > 0) sig |= word(k + 2) << (64 - s);
+    const int half = last - 1;
+    const uint64_t half_word = word(half >> 5);
+    if (((half_word >> (half & 31)) & 1ULL) != 0ULL) {
+        bool up = (sig & 1ULL) != 0ULL || (half_word & ((1ULL << (half & 31)) - 1ULL)) != 0ULL;
+        for (int i = a.lo; i < (half >> 5) && !up; ++i) up = word(i) != 0ULL;
+        if (up) sig += 1ULL;
+    }
+    // The leading bit of sig and a carry out of it add to the exponent field.
+    const uint64_t field = (e >= -1022) ? static_cast<uint64_t>(e + 1022) : 0ULL;
+    return __longlong_as_double(static_cast<long long>(sign | ((field << 52) + sig)));
 }
 
-__global__ void repro_dot_rows_kernel(
+// Sums of rows of `width` terms by one thread each.
+template <bool kDot>
+__global__ void exact_by_thread_kernel(
     const double *x, const double *y, size_t rows, size_t width, double *out) {
-    for (size_t row = static_cast<size_t>(blockIdx.x); row < rows; row += static_cast<size_t>(gridDim.x)) {
-        block_repro_dot(x + row * width, y + row * width, width, out + row);
+    const size_t row = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    ExactSum a;
+    clear(a);
+    add_terms<kDot>(a, x, y, row * width, (row + 1) * width, 1);
+    out[row] = round_exact(a);
+}
+
+// The same by one warp each.
+template <bool kDot>
+__global__ void exact_by_warp_kernel(
+    const double *x, const double *y, size_t rows, size_t width, double *out) {
+    const size_t row = static_cast<size_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= rows) return;
+    const int lane = threadIdx.x % 32;
+    ExactSum a;
+    clear(a);
+    add_terms<kDot>(a, x, y, row * width + lane, (row + 1) * width, 32);
+    merge_warp(a);
+    if (lane == 0) out[row] = round_exact(a);
+}
+
+// The same by one block each. With parts > 1, one block sums one part of a row
+// and leaves it in `partial` for exact_from_parts_kernel.
+template <bool kDot>
+__global__ void exact_by_block_kernel(
+    const double *x, const double *y, size_t width, int parts, double *out, ExactSum *partial) {
+    const size_t row = blockIdx.x / parts;
+    const size_t chunk = (width + parts - 1) / parts;
+    const size_t begin = min((blockIdx.x % parts) * chunk, width);
+    const size_t end = min(begin + chunk, width);
+    ExactSum a;
+    clear(a);
+    add_terms<kDot>(a, x, y, row * width + begin + threadIdx.x, row * width + end, blockDim.x);
+    merge_warp(a);
+    merge_block(a);
+    if (threadIdx.x != 0) return;
+    if (parts == 1) {
+        out[row] = round_exact(a);
+        return;
     }
+    ExactSum &p = partial[blockIdx.x];
+    p.lo = a.lo;
+    p.hi = a.hi;
+    p.flags = a.flags;
+    for (int i = a.lo; i < a.hi; ++i) p.limb[i] = a.limb[i];
+}
+
+__global__ void exact_from_parts_kernel(const ExactSum *partial, int parts, double *out) {
+    const ExactSum *p = partial + static_cast<size_t>(blockIdx.x) * parts;
+    ExactSum a;
+    clear(a);
+    for (int j = threadIdx.x; j < parts; j += blockDim.x) {
+        const int lo = p[j].lo;
+        const int hi = p[j].hi;
+        a.flags |= p[j].flags;
+        if (lo < hi) cover(a, lo, hi);
+        for (int i = lo; i < hi; ++i) a.limb[i] += p[j].limb[i];
+    }
+    merge_warp(a);
+    merge_block(a);
+    if (threadIdx.x == 0) out[blockIdx.x] = round_exact(a);
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,10 +827,9 @@ __global__ void erfcx_deriv_f64_kernel(
 // caller stream: no process-global scratch, no cudaMalloc/cudaFree device
 // sync, and no cross-stream alias. Partials stay on device (no host copy).
 template <typename T>
-static cudaError_t alloc_partials(int blocks, cudaStream_t stream, T **out) {
+static cudaError_t alloc_partials(size_t count, cudaStream_t stream, T **out) {
     void *raw = nullptr;
-    const cudaError_t err = cudaMallocAsync(
-        &raw, static_cast<size_t>(blocks) * sizeof(T), stream);
+    const cudaError_t err = cudaMallocAsync(&raw, count * sizeof(T), stream);
     *out = static_cast<T *>(raw);
     return err;
 }
@@ -1274,6 +842,10 @@ static int finish_async_scratch(void *ptr, cudaStream_t stream, cudaError_t laun
     }
     return static_cast<int>(free_err);
 }
+
+// Threads that keep the device busy, and the fewest terms that are worth a block.
+static constexpr size_t kFillThreads = size_t(1) << 16;
+static constexpr size_t kPartTerms = 8192;
 
 static int blocks_for(size_t n) {
     if (n == 0) {
@@ -1294,68 +866,63 @@ static int row_grid(size_t rows) {
     return static_cast<int>(rows < 65535u ? rows : 65535u);
 }
 
+// The exact sums, or dot products, of `rows` rows of `width` terms.
+template <bool kDot>
+static int launch_exact(const double *x, const double *y, size_t rows, size_t width,
+                        double *out, void *stream_ptr) {
+    if (rows == 0) return 0;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    // Threads for each row: enough to fill the device, at most one per term.
+    const size_t threads = std::min(width, kFillThreads / rows);
+    if (threads < 32) {
+        exact_by_thread_kernel<kDot><<<(rows + kExactBlock - 1) / kExactBlock, kExactBlock, 0, stream>>>(
+            x, y, rows, width, out);
+        return static_cast<int>(cudaGetLastError());
+    }
+    if (threads < kExactBlock) {
+        exact_by_warp_kernel<kDot><<<(rows * 32 + kExactBlock - 1) / kExactBlock, kExactBlock, 0, stream>>>(
+            x, y, rows, width, out);
+        return static_cast<int>(cudaGetLastError());
+    }
+    const int parts = static_cast<int>(
+        std::max<size_t>(std::min(threads / kExactBlock, width / kPartTerms), 1));
+    if (parts == 1) {
+        exact_by_block_kernel<kDot><<<rows, kExactBlock, 0, stream>>>(x, y, width, 1, out, nullptr);
+        return static_cast<int>(cudaGetLastError());
+    }
+    ExactSum *partial = nullptr;
+    const cudaError_t alloc_err = alloc_partials(rows * parts, stream, &partial);
+    if (alloc_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return static_cast<int>(alloc_err);
+    }
+    exact_by_block_kernel<kDot><<<rows * parts, kExactBlock, 0, stream>>>(x, y, width, parts, out, partial);
+    exact_from_parts_kernel<<<rows, kExactBlock, 0, stream>>>(partial, parts, out);
+    return finish_async_scratch(partial, stream, cudaGetLastError());
+}
+
 } // namespace
 
 extern "C" {
 
 int rgsafemath_cuda_repro_sum_f64(
     const double *d_x, size_t n, double *d_out, void *stream_ptr) {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-    if (n <= static_cast<size_t>(kReproBlock) * static_cast<size_t>(NORMALIZE_INTERVAL)) {
-        repro_sum_single_block_kernel<<<1, kReproBlock, 0, stream>>>(d_x, n, d_out);
-        return static_cast<int>(cudaGetLastError());
-    }
-    const int blocks = blocks_for(n);
-    GpuReproPartial *partials = nullptr;
-    const cudaError_t alloc_err = alloc_partials(blocks, stream, &partials);
-    if (alloc_err != cudaSuccess) {
-        (void)cudaGetLastError();
-        return static_cast<int>(alloc_err);
-    }
-    repro_sum_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, n, partials);
-    repro_sum_stage2_kernel<<<1, kReproBlock, 0, stream>>>(partials, blocks, d_out);
-    return finish_async_scratch(partials, stream, cudaGetLastError());
+    return launch_exact<false>(d_x, nullptr, 1, n, d_out, stream_ptr);
 }
 
 int rgsafemath_cuda_repro_sum_rows_f64(
     const double *d_x, size_t rows, size_t width, double *d_out, void *stream_ptr) {
-    if (rows == 0) return 0;
-    if (rows == 1) {
-        return rgsafemath_cuda_repro_sum_f64(d_x, width, d_out, stream_ptr);
-    }
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-    repro_sum_rows_kernel<<<row_grid(rows), kReproBlock, 0, stream>>>(d_x, rows, width, d_out);
-    return static_cast<int>(cudaGetLastError());
+    return launch_exact<false>(d_x, nullptr, rows, width, d_out, stream_ptr);
 }
 
 int rgsafemath_cuda_repro_dot_f64(
     const double *d_x, const double *d_y, size_t n, double *d_out, void *stream_ptr) {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-    if (n <= static_cast<size_t>(kReproBlock) * static_cast<size_t>(NORMALIZE_INTERVAL)) {
-        repro_dot_single_block_kernel<<<1, kReproBlock, 0, stream>>>(d_x, d_y, n, d_out);
-        return static_cast<int>(cudaGetLastError());
-    }
-    const int blocks = blocks_for(n);
-    GpuDotPartial *partials = nullptr;
-    const cudaError_t alloc_err = alloc_partials(blocks, stream, &partials);
-    if (alloc_err != cudaSuccess) {
-        (void)cudaGetLastError();
-        return static_cast<int>(alloc_err);
-    }
-    repro_dot_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, d_y, n, partials);
-    repro_dot_stage2_kernel<<<1, 1, 0, stream>>>(partials, blocks, d_out);
-    return finish_async_scratch(partials, stream, cudaGetLastError());
+    return launch_exact<true>(d_x, d_y, 1, n, d_out, stream_ptr);
 }
 
 int rgsafemath_cuda_repro_dot_rows_f64(
     const double *d_x, const double *d_y, size_t rows, size_t width, double *d_out, void *stream_ptr) {
-    if (rows == 0) return 0;
-    if (rows == 1) {
-        return rgsafemath_cuda_repro_dot_f64(d_x, d_y, width, d_out, stream_ptr);
-    }
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-    repro_dot_rows_kernel<<<row_grid(rows), kReproBlock, 0, stream>>>(d_x, d_y, rows, width, d_out);
-    return static_cast<int>(cudaGetLastError());
+    return launch_exact<true>(d_x, d_y, rows, width, d_out, stream_ptr);
 }
 
 int rgsafemath_cuda_sum2_f64(

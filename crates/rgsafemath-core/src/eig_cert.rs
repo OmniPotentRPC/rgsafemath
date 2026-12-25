@@ -37,9 +37,11 @@ use alloc::{vec, vec::Vec};
 
 mod factor;
 mod radius;
+mod skew;
 
 use factor::{SpdFactor, factor_spd};
 use radius::Radii;
+pub(crate) use skew::{add_skew, is_symmetric};
 
 /// Limbs of the signed superaccumulator for a product of three binary64 values.
 ///
@@ -132,39 +134,6 @@ fn all_finite(values: &[f64]) -> bool {
 #[inline]
 fn square_len(n: usize) -> Result<usize, ExactGevError> {
     n.checked_mul(n).ok_or(ExactGevError::Shape)
-}
-
-/// Whether a matrix with `n` rows is equal to its transpose. The rows go in groups, so that the
-/// columns stay in the cache.
-pub(crate) fn is_symmetric(mat: &[f64], n: usize) -> bool {
-    (0..n).step_by(16).all(|start| {
-        let end = n.min(start + 16);
-        (0..end).all(|j| (start.max(j + 1)..end).all(|i| mat[i * n + j] == mat[j * n + i]))
-    })
-}
-
-/// Adds an upper bound of `scale * sum_j |m_ij - m_ji| |v_j|` to each `out_i`. For a matrix that
-/// is not symmetric, `scale = 1/2` bounds what its symmetric part does otherwise to `v`.
-pub(crate) fn add_skew(mat: &[f64], v: &[f64], scale: f64, out: &mut [f64]) {
-    let n = v.len();
-    // Each term has two roundings, and the sum has `n`. A product that underflows is too small by
-    // less than `2^-1074`.
-    let roundings = 1.0 + (2 * n + 16) as f64 * unit_roundoff();
-    let underflow = n as f64 * f64::from_bits(1);
-    for (block, out) in out.chunks_mut(8).enumerate() {
-        let from = 8 * block;
-        let mut sums = [0.0; 8];
-        for (j, v) in v.iter().enumerate() {
-            let column = &mat[j * n + from..][..out.len()];
-            for (i, (sum, m_ji)) in sums.iter_mut().zip(column).enumerate() {
-                *sum += (mat[(from + i) * n + j] - m_ji).abs() * v.abs();
-            }
-        }
-        for (out, sum) in out.iter_mut().zip(sums) {
-            let sum = add_up(mul_up(sum, roundings), underflow);
-            *out = add_up(*out, mul_up(sum, scale));
-        }
-    }
 }
 
 fn check_pair(a: &[f64], b: &[f64], n: usize) -> Result<(), ExactGevError> {

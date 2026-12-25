@@ -474,9 +474,8 @@ fn repro_sum() {
     outp[1] = bits.y;
 }
 
-// One sequential sum2 chain. The 16-wide merge tree inlined a 67-limb
-// accumulator at every node, and SwiftShader's pipeline compile dropped the
-// Dawn instance ("A valid external Instance reference no longer exists").
+// One sequential sum2 chain. A 16-wide merge keeps a 67-limb accumulator at
+// every node, and SwiftShader rejects that pipeline.
 @compute @workgroup_size(1)
 fn sum2() {
     let n = arrayLength(&xs);

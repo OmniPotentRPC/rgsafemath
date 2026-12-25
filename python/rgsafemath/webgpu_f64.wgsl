@@ -702,8 +702,7 @@ fn f64_fma(a: vec2<u32>, b: vec2<u32>, c: vec2<u32>) -> vec2<u32> {
 
 // The dot2 and erfcx programs below are a bytecode loop. Each soft-float
 // operation has one call site, so the pipeline is not a copy of the operation
-// at every arithmetic step. A 16-wide inline of those operations dropped the
-// Chrome device.
+// at every arithmetic step.
 
 fn fast_two_sum(a: vec2<u32>, b: vec2<u32>) -> Pair {
     let s = f64_add(a, b);
@@ -796,7 +795,7 @@ fn f64_ge(a: vec2<u32>, b: vec2<u32>) -> bool {
 @group(0) @binding(1) var<storage, read_write> outp: array<u32>;
 
 // @f64-split
-// One call to each soft-float operation. Inlining a 16-wide tree dropped the device.
+// One call to each soft-float operation.
 fn f64_apply(op: u32, a: vec2<u32>, b: vec2<u32>, c: vec2<u32>) -> vec2<u32> {
     if (op == F64_OP_ADD) { return f64_add(a, b); }
     if (op == F64_OP_SUB) { return f64_sub(a, b); }

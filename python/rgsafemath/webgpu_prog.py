@@ -1,6 +1,6 @@
 """Bytecode for the WebGPU soft-float interpreter.
 
-The Chrome device dropped when dot2 and erfcx were inlined into one pipeline.
+``dot2`` and ``erfcx`` stay in separate pipelines.
 These programs keep one call site per arithmetic operation. Branches and the
 dot2 tail are jumps, so the pipeline is not unrolled.
 """

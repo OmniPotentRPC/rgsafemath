@@ -79,7 +79,8 @@ pub(crate) fn for_indexed_chunks_mut<T: Send>(
 /// Starts `work` and does not wait for it.
 ///
 /// Native `par` builds use Rayon. Emscripten with atomics uses `std::thread`
-/// and does not join that thread. Every other build starts nothing.
+/// and does not join that thread. At most three of those threads run at once.
+/// Every other build starts nothing.
 #[cfg(feature = "par")]
 pub(crate) fn spawn_detached(work: impl FnOnce() + Send + 'static) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -89,10 +90,44 @@ pub(crate) fn spawn_detached(work: impl FnOnce() + Send + 'static) -> bool {
     }
     #[cfg(all(target_os = "emscripten", target_feature = "atomics"))]
     {
-        return std::thread::Builder::new()
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // The strict pool is four threads, and the caller is one of them.
+        // A spawn past that cap starts a Node worker that cannot reserve its
+        // code range. The caller keeps the loop when this returns false.
+        static LIVE: AtomicUsize = AtomicUsize::new(0);
+        const CAP: usize = 3;
+        let reserved = loop {
+            let now = LIVE.load(Ordering::Relaxed);
+            if now >= CAP {
+                break false;
+            }
+            if LIVE
+                .compare_exchange_weak(now, now + 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                break true;
+            }
+        };
+        if !reserved {
+            let _ = work;
+            return false;
+        }
+        let spawned = std::thread::Builder::new()
             .name("rgsafemath".into())
-            .spawn(work)
-            .is_ok();
+            .spawn(move || {
+                struct Release;
+                impl Drop for Release {
+                    fn drop(&mut self) {
+                        LIVE.fetch_sub(1, Ordering::Release);
+                    }
+                }
+                let _release = Release;
+                work();
+            });
+        if spawned.is_err() {
+            LIVE.fetch_sub(1, Ordering::Release);
+        }
+        spawned.is_ok()
     }
     #[cfg(not(any(
         not(target_arch = "wasm32"),

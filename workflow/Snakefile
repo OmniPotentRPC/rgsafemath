@@ -365,7 +365,7 @@ rule ci_hygiene:
             PATH="$(dirname "$UVX_BIN"):$PATH" bash scripts/set-version.sh --check
         else
             python3 ci/version/sync_versions.py --check
-            python3 docs/render_llms.py --check
+            python3 docs/render_index.py --check
         fi
         cargo fmt --manifest-path crates/rgsafemath-python/Cargo.toml -- --check
         PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo clippy --manifest-path crates/rgsafemath-python/Cargo.toml --lib -- -D warnings

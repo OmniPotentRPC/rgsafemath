@@ -15,6 +15,8 @@ use core::ops::{Add, Div, Mul, Neg, Sub};
 
 use crate::eft::{fma_f64, two_prod_fma};
 
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod map;
 pub(crate) mod packed;
 pub(crate) mod raised;
 pub(crate) mod sum;
@@ -514,7 +516,7 @@ pub(crate) fn map_slice_inplace<F: Kernel<1>>(buf: &mut [f64]) {
 /// lengths, and compares the bits with [`Kernel::scalar`].
 #[cfg(all(test, feature = "std", target_arch = "x86_64"))]
 pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f64]) {
-    let mut isas: alloc::vec::Vec<(&str, x86::Map<OUT>)> = alloc::vec::Vec::new();
+    let mut isas: alloc::vec::Vec<(&str, map::Map<OUT>)> = alloc::vec::Vec::new();
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         isas.push(("avx2", x86::map_avx2::<F, OUT>));
     }
@@ -548,9 +550,9 @@ pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub(crate) mod x86 {
+    use super::map::{Map, Open, Vector, finish, map_vectors};
     use super::{Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128};
     use core::arch::x86_64::*;
-    use core::mem::MaybeUninit;
 
     // Safety of the intrinsics in this module: `Zmm` and `Ymm` are private to `lanes`, and
     // only `#[target_feature]` functions create them, the two at the end and the two of
@@ -931,21 +933,8 @@ pub(crate) mod x86 {
         unsafe { _mm256_set_m128d(_mm_loadu_pd(q), _mm_loadu_pd(p)) }
     }
 
-    trait Vector: Lanes {
-        const WIDTH: usize;
-        /// Whether it needs AVX-512F. The others need AVX2 and FMA.
-        const AVX512: bool;
-        /// Reads `n` numbers, `1 <= n <= WIDTH`. The other lanes repeat the first one.
-        unsafe fn load(p: *const f64, n: usize) -> Self;
-        /// Writes the first `n` lanes.
-        unsafe fn store(self, p: *mut f64, n: usize);
-        /// Bit `i` is set for a lane `i` without a sign.
-        fn positive(self) -> u32;
-    }
-
     impl Vector for Zmm {
         const WIDTH: usize = 8;
-        const AVX512: bool = true;
         #[inline(always)]
         unsafe fn load(p: *const f64, n: usize) -> Self {
             unsafe { Self(_mm512_mask_loadu_pd(_mm512_set1_pd(*p), 0xff >> (8 - n), p)) }
@@ -961,11 +950,15 @@ pub(crate) mod x86 {
                 _mm512_testn_epi64_mask(_mm512_castpd_si512(self.0), sign).into()
             }
         }
+        #[target_feature(enable = "avx512f")]
+        #[inline(never)]
+        unsafe fn finish<F: Kernel<OUT>, const OUT: usize>(open: &mut Open, outs: [*mut f64; OUT]) {
+            unsafe { finish::<Pair<Self>, F, OUT>(open, outs) }
+        }
     }
 
     impl Vector for Ymm {
         const WIDTH: usize = 4;
-        const AVX512: bool = false;
         #[inline(always)]
         unsafe fn load(p: *const f64, n: usize) -> Self {
             unsafe {
@@ -996,40 +989,17 @@ pub(crate) mod x86 {
         fn positive(self) -> u32 {
             unsafe { _mm256_movemask_pd(self.0) as u32 ^ 0xf }
         }
+        #[target_feature(enable = "avx2", enable = "fma")]
+        #[inline(never)]
+        unsafe fn finish<F: Kernel<OUT>, const OUT: usize>(open: &mut Open, outs: [*mut f64; OUT]) {
+            unsafe { finish::<Pair<Self>, F, OUT>(open, outs) }
+        }
     }
 
     #[inline(always)]
     unsafe fn first_lanes(n: usize) -> __m256i {
         unsafe { _mm256_cmpgt_epi64(_mm256_set1_epi64x(n as i64), _mm256_setr_epi64x(0, 1, 2, 3)) }
     }
-
-    /// Reads and writes whole pairs only, `n == WIDTH`.
-    impl<V: Vector> Vector for Pair<V> {
-        const WIDTH: usize = 2 * V::WIDTH;
-        const AVX512: bool = V::AVX512;
-        #[inline(always)]
-        unsafe fn load(p: *const f64, _: usize) -> Self {
-            unsafe { Self(V::load(p, V::WIDTH), V::load(p.add(V::WIDTH), V::WIDTH)) }
-        }
-        #[inline(always)]
-        unsafe fn store(self, p: *mut f64, _: usize) {
-            unsafe {
-                self.0.store(p, V::WIDTH);
-                self.1.store(p.add(V::WIDTH), V::WIDTH);
-            }
-        }
-        #[inline(always)]
-        fn positive(self) -> u32 {
-            self.0.positive() | self.1.positive() << V::WIDTH
-        }
-    }
-
-    /// Reads `len` numbers from the first pointer and writes to each of the others.
-    ///
-    /// # Safety
-    /// The pointers are valid for `len` numbers. The first one may be equal to one of the others.
-    /// Apart from that, the memory behind them does not overlap.
-    pub(super) type Map<const OUT: usize> = unsafe fn(*const f64, [*mut f64; OUT], usize);
 
     /// The fastest way of this CPU to evaluate the kernel `F` for `len` numbers. For less than
     /// four of them it is [`Kernel::scalar`], like without vectors.
@@ -1067,226 +1037,5 @@ pub(crate) mod x86 {
         len: usize,
     ) {
         unsafe { map_vectors::<Ymm, F, OUT>(xs, outs, len) }
-    }
-
-    /// Runs [`Kernel::quick`] on four vectors at a time, and [`finish`] on the arguments that it
-    /// leaves open.
-    ///
-    /// # Safety
-    /// As for [`Map`]. The CPU has the instructions of `V`.
-    #[inline(always)]
-    unsafe fn map_vectors<V: Vector, F: Kernel<OUT>, const OUT: usize>(
-        xs: *const f64,
-        outs: [*mut f64; OUT],
-        len: usize,
-    ) {
-        let mut open = Open::new();
-        let mut i = 0;
-        unsafe {
-            while len - i >= 4 * V::WIDTH {
-                some::<Pair<Pair<V>>, F, OUT>(xs, outs, i, 4 * V::WIDTH, &mut open);
-                i += 4 * V::WIDTH;
-            }
-            while i < len {
-                let n = if len - i < V::WIDTH {
-                    len - i
-                } else {
-                    V::WIDTH
-                };
-                some::<V, F, OUT>(xs, outs, i, n, &mut open);
-                i += n;
-            }
-            if open.count > 0 {
-                finish::<V, F, OUT>(&mut open, outs);
-            }
-        }
-    }
-
-    /// The `n <= V::WIDTH` numbers from `i` on.
-    ///
-    /// # Safety
-    /// As for [`map_vectors`].
-    #[inline(always)]
-    unsafe fn some<V: Vector, F: Kernel<OUT>, const OUT: usize>(
-        xs: *const f64,
-        outs: [*mut f64; OUT],
-        i: usize,
-        n: usize,
-        open: &mut Open,
-    ) {
-        unsafe {
-            let x = V::load(xs.add(i), n);
-            let (ys, done) = F::quick(x);
-            store(ys, outs, i, n);
-            if !done.all_negative() {
-                open.add(x, done.positive() & (u32::MAX >> (32 - n)), i);
-                if open.count >= Open::MANY {
-                    finish::<V, F, OUT>(open, outs);
-                }
-            }
-        }
-    }
-
-    /// Arguments that wait for [`finish`], and their places in the slice.
-    struct Open {
-        count: usize,
-        xs: [MaybeUninit<f64>; Self::ROOM],
-        places: [MaybeUninit<usize>; Self::ROOM],
-    }
-
-    impl Open {
-        const MANY: usize = 64;
-        /// One call of [`Open::add`] brings up to 32 numbers, and [`finish`] fills up a pair of
-        /// vectors.
-        const ROOM: usize = Self::MANY + 48;
-
-        #[inline(always)]
-        fn new() -> Self {
-            Self {
-                count: 0,
-                xs: [const { MaybeUninit::uninit() }; Self::ROOM],
-                places: [const { MaybeUninit::uninit() }; Self::ROOM],
-            }
-        }
-
-        /// Adds the lanes of `x` that `lanes` has a bit for. Lane 0 is at `i` in the slice.
-        ///
-        /// # Safety
-        /// The CPU has the instructions of `V`.
-        #[inline(always)]
-        unsafe fn add<V: Vector>(&mut self, x: V, mut lanes: u32, i: usize) {
-            let mut all = [0.0; 32];
-            unsafe { x.store(all.as_mut_ptr(), V::WIDTH) };
-            while lanes != 0 {
-                let lane = lanes.trailing_zeros() as usize;
-                self.xs[self.count].write(all[lane]);
-                self.places[self.count].write(i + lane);
-                self.count += 1;
-                lanes &= lanes - 1;
-            }
-        }
-    }
-
-    /// Computes the results for the numbers in `open` with [`Kernel::full`], or else with
-    /// [`Kernel::scalar`], and empties it.
-    ///
-    /// It stays a call. In the loop of [`map_vectors`], its code would slow down that of
-    /// [`Kernel::quick`].
-    ///
-    /// # Safety
-    /// As for [`map_vectors`].
-    #[inline(always)]
-    unsafe fn finish<V: Vector, F: Kernel<OUT>, const OUT: usize>(
-        open: &mut Open,
-        outs: [*mut f64; OUT],
-    ) {
-        unsafe {
-            if V::AVX512 {
-                finish_avx512::<F, OUT>(open, outs)
-            } else {
-                finish_avx2::<F, OUT>(open, outs)
-            }
-        }
-    }
-
-    /// # Safety
-    /// As for [`finish`]. The CPU has AVX-512F.
-    #[target_feature(enable = "avx512f")]
-    #[inline(never)]
-    unsafe fn finish_avx512<F: Kernel<OUT>, const OUT: usize>(
-        open: &mut Open,
-        outs: [*mut f64; OUT],
-    ) {
-        unsafe { finish_inline::<Pair<Zmm>, F, OUT>(open, outs) }
-    }
-
-    /// # Safety
-    /// As for [`finish`]. The CPU has AVX2 and FMA.
-    #[target_feature(enable = "avx2", enable = "fma")]
-    #[inline(never)]
-    unsafe fn finish_avx2<F: Kernel<OUT>, const OUT: usize>(
-        open: &mut Open,
-        outs: [*mut f64; OUT],
-    ) {
-        unsafe { finish_inline::<Pair<Ymm>, F, OUT>(open, outs) }
-    }
-
-    /// Body of [`finish`].
-    ///
-    /// # Safety
-    /// As for [`finish`].
-    #[inline(always)]
-    unsafe fn finish_inline<V: Vector, F: Kernel<OUT>, const OUT: usize>(
-        open: &mut Open,
-        outs: [*mut f64; OUT],
-    ) {
-        let count = open.count;
-        open.count = 0;
-        // Safety: the first `count` numbers and places are there.
-        unsafe {
-            let last = open.xs[count - 1];
-            open.xs[count..][..V::WIDTH].fill(last);
-            let xs: *const f64 = open.xs.as_ptr().cast();
-            let places: *const usize = open.places.as_ptr().cast();
-            let mut k = 0;
-            while k < count {
-                let (ys, done) = F::full(V::load(xs.add(k), V::WIDTH));
-                let mut results = [[0.0; 16]; OUT];
-                let mut o = 0;
-                while o < OUT {
-                    ys[o].store(results[o].as_mut_ptr(), V::WIDTH);
-                    o += 1;
-                }
-                let still_open = done.positive();
-                let n = if count - k < V::WIDTH {
-                    count - k
-                } else {
-                    V::WIDTH
-                };
-                for lane in 0..n {
-                    let place = *places.add(k + lane);
-                    if still_open >> lane & 1 == 1 {
-                        write_scalar::<F, OUT>(*xs.add(k + lane), outs, place);
-                    } else {
-                        for (out, y) in outs.iter().zip(&results) {
-                            *out.add(place) = y[lane];
-                        }
-                    }
-                }
-                k += V::WIDTH;
-            }
-        }
-    }
-
-    /// # Safety
-    /// `place` is in the slices that `outs` point to.
-    #[cold]
-    #[inline(never)]
-    unsafe fn write_scalar<F: Kernel<OUT>, const OUT: usize>(
-        x: f64,
-        outs: [*mut f64; OUT],
-        place: usize,
-    ) {
-        for (out, y) in outs.into_iter().zip(F::scalar(x)) {
-            unsafe { *out.add(place) = y };
-        }
-    }
-
-    /// Writes the first `n` lanes of each output from index `i` on.
-    ///
-    /// # Safety
-    /// As for [`some`].
-    #[inline(always)]
-    unsafe fn store<V: Vector, const OUT: usize>(
-        ys: [V; OUT],
-        outs: [*mut f64; OUT],
-        i: usize,
-        n: usize,
-    ) {
-        let mut o = 0;
-        while o < OUT {
-            unsafe { ys[o].store(outs[o].add(i), n) };
-            o += 1;
-        }
     }
 }

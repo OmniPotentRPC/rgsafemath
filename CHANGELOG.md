@@ -218,6 +218,11 @@ All notable changes to `rgsafemath` will be documented in this file.
   It ignored a NaN and returned scales for the other entries.
 - `+`, `-`, `*` and `/` of the C++ `dd64` return infinity for an infinite operand and for an overflow, and zero for a finite value over infinity.
   They returned NaN. Finite results keep their bits.
+- `sum2`, `dot2` and the other compensated sums and products return the infinity of plain arithmetic for an infinite term and for a sum that overflows.
+  They returned NaN, because an infinity has no error to compensate.
+  The same holds for `Sum2`, `Neumaier`, `sum_k`, `dot_k`, `fab_sum`, `comp_horner`, `comp_clenshaw`, `gemv_dot2`, `gemm_dot2`, `dot2_rows`, `csr_dot2_residual`, the compensated binary128 reductions, and the Highway and CUDA kernels.
+  `frame_sum`, `frame_centroid` and the frame covariances follow the same rule.
+  Finite results keep their bits.
 
 
 ## [0.13.0] - 2026-12-24

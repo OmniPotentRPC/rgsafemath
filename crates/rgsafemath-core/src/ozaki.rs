@@ -17,7 +17,7 @@
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 
-use crate::eft::{two_sum, unit_roundoff};
+use crate::eft::{compensated, two_sum, unit_roundoff};
 use crate::shared::for_rows;
 
 /// Accurate reconstructs the binary64 product. Certified additionally attaches
@@ -558,7 +558,7 @@ pub fn ozaki2_gemm_into(
                         };
                     }
                 } else if num_chunks > 1 {
-                    let sum = out_val[idx] + comp[idx];
+                    let sum = compensated(out_val[idx], comp[idx]);
                     out_val[idx] = sum;
                     if certified && let Some(ref mut bmat) = out_bound {
                         let sum_round = ((u * sum.abs()).next_up() * (num_chunks as f64)).next_up();
@@ -1327,7 +1327,7 @@ pub fn ozaki2_dot(x: &[f64], y: &[f64], mode: OzakiMode) -> (f64, Option<f64>, u
         chunk_start = chunk_end;
     }
 
-    let sum = value + comp;
+    let sum = compensated(value, comp);
     value = sum;
     if let Some(bmat) = bound.as_mut() {
         let sum_round = ((u * sum.abs()).next_up() * (num_chunks as f64)).next_up();
@@ -1705,6 +1705,19 @@ pub fn gram_upper_ozaki_ii(rows: &[u16], cols: usize) -> Result<(Vec<u64>, Vec<u
 mod tests {
     use super::*;
     use crate::cert::exact_dot_f64;
+
+    /// More terms than one chunk holds, and chunks whose sum leaves the range of binary64.
+    #[test]
+    fn a_product_of_several_chunks_that_overflows_is_infinite() {
+        let k = 3 * MAX_CRT_CHUNK;
+        let x = vec![1e152; k];
+        let y = vec![4e151; k];
+        assert_eq!(crate::eft::dot_plain(&x, &y), f64::INFINITY);
+        let (value, bound, _) = ozaki2_dot(&x, &y, OzakiMode::Certified);
+        assert_eq!((value, bound), (f64::INFINITY, Some(f64::INFINITY)));
+        let product = ozaki2_gemm(&x, &y, 1, k, 1, OzakiMode::Accurate);
+        assert_eq!(product.value, [f64::INFINITY]);
+    }
 
     #[test]
     fn ozaki2_gemm_matches_exact_oracle_and_certifies_bound() {

@@ -27,6 +27,11 @@ All notable changes to `rgsafemath` will be documented in this file.
   - `shortframe::short_sum` and `shortframe::short_sqdist` give the four-lane fixed-order sum and squared distance in SSE2 registers, with no feature test.
   - `horn_eigen` takes one more inverse-iteration step on its eigenvector, so `frame_kabsch_rotation` stays accurate when the top two Horn eigenvalues are close.
 
+### Changed
+- The Python bindings build with PyO3 0.30 and the `numpy` crate 0.30.
+  Rust 1.101 cannot compile the `numpy` crate 0.26 to 0.28 for 64-bit Windows.
+- `crates/rgsafemath-python/Cargo.lock` is tracked, and wheels and source builds of the Python package use it.
+
 ## [0.13.0] - 2026-12-24
 
 ### Fixed
@@ -42,6 +47,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ### Added
 - Every error type implements `core::error::Error`, with and without the feature `std`, so `?` works in a function that returns a boxed error. `SimpsonError` and `CenteredCrtError` say in words what was refused.
+
 ## [0.12.0] - 2026-12-24
 
 Every function of v0.11.0 returns the same bits as before.

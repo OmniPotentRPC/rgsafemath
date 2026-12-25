@@ -24,6 +24,14 @@ fn bench() {
         .ok()
         .and_then(|text| text.parse::<u32>().ok())
         .unwrap_or(1);
+    // Feature `par` is what lets `BENCH_THREADS` leave the caller.
+    // Build with `--features par` to time that request.
+    // Built-in floors in `sched`: 4096 for a square root and a reduction,
+    // 32768 for an elementwise slice. Below `threads * floor` the call stays
+    // on the caller. `share` 0 selects those floors.
+    if !cfg!(feature = "par") && count > 1 {
+        println!("feature par is off, so requested {count} stays on the caller");
+    }
     for n in [512usize, 16384, 1_000_000] {
         let (x, y) = unit_pair(n, 21);
         let mut plain = Binary128Opts::correct();
@@ -33,27 +41,32 @@ fn bench() {
         let plain_s = median_dot(&x, &y, plain);
         let repro_s = median_dot(&x, &y, repro);
         println!(
-            "dot threads {count} n {n} median {plain_s:.9} s  {:.2} ns/elem",
+            "dot requested {count} workers {} n {n} median {plain_s:.9} s  {:.2} ns/elem",
+            workers(count, n, 4096),
             plain_s / n as f64 * 1e9
         );
         println!(
-            "repro threads {count} n {n} median {repro_s:.9} s  {:.2} ns/elem",
+            "repro requested {count} workers {} n {n} median {repro_s:.9} s  {:.2} ns/elem",
+            workers(count, n, 4096),
             repro_s / n as f64 * 1e9
         );
         let add_s = median_add(&x, &y, plain);
         println!(
-            "add threads {count} n {n} median {add_s:.9} s  {:.2} ns/elem",
+            "add requested {count} workers {} n {n} median {add_s:.9} s  {:.2} ns/elem",
+            workers(count, n, 32_768),
             add_s / n as f64 * 1e9
         );
         let (mx, my) = mixed_pair(n, 21);
         let mixed_s = median_dot(&mx, &my, plain);
         let mixed_r = median_dot(&mx, &my, repro);
         println!(
-            "dot-mixed threads {count} n {n} median {mixed_s:.9} s  {:.2} ns/elem",
+            "dot-mixed requested {count} workers {} n {n} median {mixed_s:.9} s  {:.2} ns/elem",
+            workers(count, n, 4096),
             mixed_s / n as f64 * 1e9
         );
         println!(
-            "repro-mixed threads {count} n {n} median {mixed_r:.9} s  {:.2} ns/elem",
+            "repro-mixed requested {count} workers {} n {n} median {mixed_r:.9} s  {:.2} ns/elem",
+            workers(count, n, 4096),
             mixed_r / n as f64 * 1e9
         );
     }
@@ -63,20 +76,24 @@ fn bench() {
         let sqrt_n = median_sqrt(&normals, plain_opts(count));
         let sqrt_s = median_sqrt(&subs, plain_opts(count));
         println!(
-            "sqrt-normal threads {count} n {n} median {sqrt_n:.9} s  {:.2} ns/elem",
+            "sqrt-normal requested {count} workers {} n {n} median {sqrt_n:.9} s  {:.2} ns/elem",
+            workers(count, n, 4096),
             sqrt_n / n as f64 * 1e9
         );
         println!(
-            "sqrt-subnormal threads {count} n {n} median {sqrt_s:.9} s  {:.2} ns/elem",
+            "sqrt-subnormal requested {count} workers {} n {n} median {sqrt_s:.9} s  {:.2} ns/elem",
+            workers(count, n, 4096),
             sqrt_s / n as f64 * 1e9
         );
         let (fx, fy) = full_pair(n, 21);
         let full_r = median_dot(&fx, &fy, repro_opts(count));
+        let full_bits = dot(&fx, &fy, repro_opts(count));
         println!(
-            "repro-full threads {count} n {n} median {full_r:.9} s  {:.2} ns/elem  bits {:016x}:{:016x}",
+            "repro-full requested {count} workers {} n {n} median {full_r:.9} s  {:.2} ns/elem  bits {:016x}:{:016x}",
+            workers(count, n, 4096),
             full_r / n as f64 * 1e9,
-            dot(&fx, &fy, repro_opts(count)).hi,
-            dot(&fx, &fy, repro_opts(count)).lo
+            full_bits.hi,
+            full_bits.lo
         );
     }
     for n in [32usize, 64, 128] {
@@ -87,25 +104,29 @@ fn bench() {
         opts.threads = count;
         let seconds = median_gemm(&a, &b, &mut c, n, opts);
         println!(
-            "gemm threads {count} n {n} median {seconds:.9} s  {:.2} ns/fma",
+            "gemm requested {count} workers {} n {n} median {seconds:.9} s  {:.2} ns/fma",
+            row_workers(count, n),
             seconds / flops * 1e9
         );
         let (ma, mb) = mixed_pair(n * n, 31);
         let mixed = median_gemm(&ma, &mb, &mut c, n, opts);
         println!(
-            "gemm-mixed threads {count} n {n} median {mixed:.9} s  {:.2} ns/fma",
+            "gemm-mixed requested {count} workers {} n {n} median {mixed:.9} s  {:.2} ns/fma",
+            row_workers(count, n),
             mixed / flops * 1e9
         );
         let mut repro = opts;
         repro.accumulate = Acc::Reproducible as u32;
         let repro_s = median_gemm(&a, &b, &mut c, n, repro);
         println!(
-            "gemm-repro threads {count} n {n} median {repro_s:.9} s  {:.2} ns/fma",
+            "gemm-repro requested {count} workers {} n {n} median {repro_s:.9} s  {:.2} ns/fma",
+            row_workers(count, n),
             repro_s / flops * 1e9
         );
         let repro_m = median_gemm(&ma, &mb, &mut c, n, repro);
         println!(
-            "gemm-repro-mixed threads {count} n {n} median {repro_m:.9} s  {:.2} ns/fma  bits {:016x}:{:016x}",
+            "gemm-repro-mixed requested {count} workers {} n {n} median {repro_m:.9} s  {:.2} ns/fma  bits {:016x}:{:016x}",
+            row_workers(count, n),
             repro_m / flops * 1e9,
             c[0].hi,
             c[0].lo
@@ -113,12 +134,39 @@ fn bench() {
         let (fa, fb) = full_pair(n * n, 31);
         let repro_f = median_gemm(&fa, &fb, &mut c, n, repro);
         println!(
-            "gemm-repro-full threads {count} n {n} median {repro_f:.9} s  {:.2} ns/fma  bits {:016x}:{:016x}",
+            "gemm-repro-full requested {count} workers {} n {n} median {repro_f:.9} s  {:.2} ns/fma  bits {:016x}:{:016x}",
+            row_workers(count, n),
             repro_f / flops * 1e9,
             c[0].hi,
             c[0].lo
         );
     }
+}
+
+/// Workers the built-in floor actually starts. One means the caller.
+/// Without feature `par` the library never leaves the caller.
+fn workers(requested: u32, n: usize, floor: usize) -> u32 {
+    if !cfg!(feature = "par") {
+        return 1;
+    }
+    let threads = if requested == 0 { 1 } else { requested };
+    if threads <= 1 || n < (threads as usize).saturating_mul(floor) {
+        1
+    } else {
+        threads
+    }
+}
+
+/// Matrix products split by row, with no element floor.
+/// Without feature `par` the library never leaves the caller.
+fn row_workers(requested: u32, rows: usize) -> u32 {
+    if !cfg!(feature = "par") {
+        return 1;
+    }
+    let threads = if requested == 0 { 1 } else { requested };
+    let cap = rows.max(1) as u32;
+    let threads = threads.min(cap);
+    if threads <= 1 { 1 } else { threads }
 }
 
 fn plain_opts(threads: u32) -> Binary128Opts {

@@ -39,9 +39,14 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::eft::{Sum2, gemv_sum2_colmajor, two_sum, unit_roundoff};
+use crate::eft::{Sum2, two_sum, unit_roundoff};
 use crate::elem::{ln_certified, pow2_normal};
-use crate::siam::sqrt_f64;
+use crate::environment::in_default;
+use crate::shared::for_rows;
+
+mod triangle;
+
+use triangle::{Triangle, product_ns};
 
 /// Storage of a dense matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,33 +99,59 @@ impl core::error::Error for SpdFactorError {}
 /// ```
 #[derive(Clone, Debug)]
 pub struct SpdFactor {
-    n: usize,
-    /// By columns: `L`, and `-L^T` above the diagonal, so that the columns and the rows of the
-    /// factor are both contiguous.
-    l: Vec<f64>,
+    lower: Triangle,
+    /// `L^T` with its rows and its columns in the opposite order, which is a lower triangle too.
+    reversed: Triangle,
     shift: f64,
     /// 1-norm of `A + shift I`.
     norm: f64,
 }
 
+/// The lower triangle of a symmetric matrix in the storage of the caller.
+#[derive(Clone, Copy)]
+struct Stored<'a> {
+    a: &'a [f64],
+    down: usize,
+    right: usize,
+}
+
+impl<'a> Stored<'a> {
+    fn new(a: &'a [f64], n: usize, order: StorageOrder) -> Result<Self, SpdFactorError> {
+        if n.checked_mul(n) != Some(a.len()) {
+            return Err(SpdFactorError::Shape);
+        }
+        let [down, right] = match order {
+            StorageOrder::RowMajor => [n, 1],
+            StorageOrder::ColMajor => [1, n],
+        };
+        Ok(Self { a, down, right })
+    }
+
+    /// The entry in row `i` and column `j <= i`.
+    #[inline(always)]
+    fn at(self, i: usize, j: usize) -> f64 {
+        self.a[i * self.down + j * self.right]
+    }
+}
+
 impl SpdFactor {
-    /// Factors `A` of order `n`. A `Vec` becomes the storage of the factor, a slice is copied.
+    /// Factors `A` of order `n`.
     pub fn factor(
-        a: impl Into<Vec<f64>>,
+        a: impl AsRef<[f64]>,
         n: usize,
         order: StorageOrder,
     ) -> Result<Self, SpdFactorError> {
-        Self::build(a.into(), n, order, 0.0)
+        Self::build(a.as_ref(), n, order, 0.0)
     }
 
     /// Factors `A + shift I`, whose diagonal is rounded once.
     pub fn factor_with_shift(
-        a: impl Into<Vec<f64>>,
+        a: impl AsRef<[f64]>,
         n: usize,
         order: StorageOrder,
         shift: f64,
     ) -> Result<Self, SpdFactorError> {
-        Self::build(a.into(), n, order, shift)
+        Self::build(a.as_ref(), n, order, shift)
     }
 
     /// Factors `A + shift I` with the first of `shifts` for which the factorization completes.
@@ -134,7 +165,7 @@ impl SpdFactor {
     ) -> Result<Self, SpdFactorError> {
         let mut result = Err(SpdFactorError::Shape);
         for &shift in shifts {
-            result = Self::build(a.to_vec(), n, order, shift);
+            result = Self::build(a, n, order, shift);
             if !matches!(result, Err(SpdFactorError::Pivot { .. })) {
                 break;
             }
@@ -142,49 +173,36 @@ impl SpdFactor {
         result
     }
 
-    // With `t = m_ij - sum_{k<j} L_ik L_jk` the pair `(high, low)` gives a `v` with
+    // With `t = m_ij - sum_{k<j} L_ik L_jk` the pair of a compensated sum gives a `v` with
     // `|v - t| <= u |t| + gamma_{j+1}^2 (|m_ij| + sum_{k<j} |L_ik L_jk|)`. The quotient adds
     // `u |v|`, the root `2 u |v|`. Hence `|M - L L^T|_ij` is at most
     // `3 u |L_ij L_jj| + 2 gamma_{n+2}^2 (|L| |L^T|)_ij`, and by the Cauchy-Schwarz inequality
     // `(3 u + 2 gamma_{n+2}^2) sqrt(m_ii m_jj)`, terms in `u^2` included.
-    fn build(
-        mut l: Vec<f64>,
-        n: usize,
-        order: StorageOrder,
-        shift: f64,
-    ) -> Result<Self, SpdFactorError> {
-        lower_by_columns(&mut l, n, order)?;
-        let mut low = vec![0.0; n];
-        for j in 0..n {
-            l[j * n + j] += shift;
-        }
-        let norm = one_norm(&l, n, &mut low);
-        for j in 0..n {
-            let (done, rest) = l.split_at_mut(j * n);
-            let (minus_row, high) = rest[..n].split_at_mut(j);
-            let low = &mut low[j..];
-            low.fill(0.0);
-            gemv_sum2_colmajor(high, low, &done[j..], n, minus_row);
-            let value = high[0] + low[0];
-            if !(value > 0.0 && value.is_finite()) {
-                return Err(SpdFactorError::Pivot { column: j, value });
-            }
-            let root = sqrt_f64(value);
-            high[0] = root;
-            for (h, c) in high[1..].iter_mut().zip(&low[1..]) {
-                *h = (*h + *c) / root;
-            }
-            for i in j + 1..n {
-                l[i * n + j] = -l[j * n + i];
-            }
-        }
-        Ok(Self { n, l, shift, norm })
+    fn build(a: &[f64], n: usize, order: StorageOrder, shift: f64) -> Result<Self, SpdFactorError> {
+        let a = Stored::new(a, n, order)?;
+        in_default(|| {
+            let mut lower = Triangle::from_fn(n, |i, j| {
+                let entry = a.at(i, j);
+                if i == j { entry + shift } else { entry }
+            });
+            let norm = lower.symmetric_norm();
+            lower
+                .factor::<true>()
+                .map_err(|(column, value)| SpdFactorError::Pivot { column, value })?;
+            let reversed = Triangle::from_fn(n, |i, j| lower.at(n - 1 - j, n - 1 - i));
+            Ok(Self {
+                lower,
+                reversed,
+                shift,
+                norm,
+            })
+        })
     }
 
     /// Order of the matrix.
     #[must_use]
     pub fn dimension(&self) -> usize {
-        self.n
+        self.lower.order()
     }
 
     /// The shift that was added to the diagonal.
@@ -196,15 +214,15 @@ impl SpdFactor {
     /// `L` with zeros above the diagonal.
     #[must_use]
     pub fn lower(&self, order: StorageOrder) -> Vec<f64> {
-        let n = self.n;
+        let n = self.dimension();
         let mut out = vec![0.0; n * n];
-        for j in 0..n {
-            for i in j..n {
+        for i in 0..n {
+            for j in 0..=i {
                 let index = match order {
                     StorageOrder::RowMajor => i * n + j,
                     StorageOrder::ColMajor => j * n + i,
                 };
-                out[index] = self.l[j * n + i];
+                out[index] = self.lower.at(i, j);
             }
         }
         out
@@ -217,7 +235,7 @@ impl SpdFactor {
         nrhs: usize,
         order: StorageOrder,
     ) -> Result<(), SpdFactorError> {
-        self.each_column(x, nrhs, order, |x, low| self.forward_column(x, low, 0))
+        self.each_column(x, nrhs, order, [true, false])
     }
 
     /// Replaces the `nrhs` columns of `x` by the solutions of `L^T y = x`.
@@ -227,7 +245,7 @@ impl SpdFactor {
         nrhs: usize,
         order: StorageOrder,
     ) -> Result<(), SpdFactorError> {
-        self.each_column(x, nrhs, order, |x, low| self.backward_column(x, low, 0))
+        self.each_column(x, nrhs, order, [false, true])
     }
 
     /// Replaces the `nrhs` columns of `x` by the solutions of `(A + shift I) y = x`.
@@ -237,34 +255,52 @@ impl SpdFactor {
         nrhs: usize,
         order: StorageOrder,
     ) -> Result<(), SpdFactorError> {
-        self.each_column(x, nrhs, order, |x, low| {
-            self.forward_column(x, low, 0);
-            self.backward_column(x, low, 0);
-        })
+        self.each_column(x, nrhs, order, [true, true])
     }
 
     /// `ln det(A + shift I)`, 0 for the empty matrix.
     #[must_use]
     pub fn log_det(&self) -> f64 {
-        let mut sum = Sum2::new();
-        for j in 0..self.n {
-            sum.add(ln_certified(self.l[j * self.n + j]));
-        }
-        2.0 * sum.value()
+        in_default(|| {
+            let mut sum = Sum2::new();
+            for j in 0..self.dimension() {
+                sum.add(ln_certified(self.lower.at(j, j)));
+            }
+            2.0 * sum.value()
+        })
     }
 
     /// The inverse of `A + shift I`. Entries `(i, j)` and `(j, i)` are the same number.
     pub fn inverse(&self) -> Result<Vec<f64>, SpdFactorError> {
-        let n = self.n;
+        let n = self.dimension();
         let mut out = vec![0.0; n * n];
-        let mut low = vec![0.0; n];
-        for j in 0..n {
-            let x = &mut out[j * n..(j + 1) * n];
-            x[j] = 1.0;
-            self.forward_column(x, &mut low, j);
-            self.backward_column(x, &mut low, j);
-            for i in j + 1..n {
-                out[i * n + j] = out[j * n + i];
+        let ns = product_ns(true) * (n as f64) * (n as f64) * (n as f64) / 3.0;
+        in_default(|| {
+            let scratch = || vec![[0.0; 8]; n];
+            for_rows(&mut out, 8 * n, ns, scratch, |x, block, columns| {
+                // Eight columns of the unit matrix. Their solutions are zero before row `first`
+                // in the first step, and not needed there in the second.
+                let first = 8 * block;
+                x.fill([0.0; 8]);
+                for (c, x) in x[first..].iter_mut().take(8).enumerate() {
+                    x[c] = 1.0;
+                }
+                self.lower.solve(x, block);
+                let x = &mut x[first..];
+                x.reverse();
+                self.reversed.solve(x, 0);
+                for (c, column) in columns.chunks_exact_mut(n).enumerate() {
+                    for (out, x) in column[first + c..].iter_mut().rev().zip(&*x) {
+                        *out = x[c];
+                    }
+                }
+            });
+        });
+        for first in (0..n).step_by(8) {
+            for i in first..n {
+                for j in first..i.min(first + 8) {
+                    out[i * n + j] = out[j * n + i];
+                }
             }
         }
         all_finite(&out)?;
@@ -279,20 +315,22 @@ impl SpdFactor {
     /// matrix has the condition number 1.
     #[must_use]
     pub fn cond_one_norm(&self) -> f64 {
-        let n = self.n;
-        if n == 0 {
+        if self.dimension() == 0 {
             return 1.0;
         }
-        let mut low = vec![0.0; n];
-        let mut apply_inverse = |x: &mut [f64]| {
-            self.forward_column(x, &mut low, 0);
-            self.backward_column(x, &mut low, 0);
+        in_default(|| self.norm * self.norm_of_inverse())
+    }
+
+    fn norm_of_inverse(&self) -> f64 {
+        let n = self.dimension();
+        let apply_inverse = |x: &mut [f64]| {
+            self.apply(x.as_chunks_mut::<1>().0, [true, true]);
             x.iter().map(|v| v.abs()).sum::<f64>()
         };
         let mut x = vec![1.0 / n as f64; n];
         let mut norm = apply_inverse(&mut x);
         if n == 1 {
-            return self.norm * norm;
+            return norm;
         }
         let mut signs = vec![0.0; n];
         let mut column = None;
@@ -329,65 +367,76 @@ impl SpdFactor {
             let size = 1.0 + i as f64 / (n - 1) as f64;
             *v = if i % 2 == 0 { size } else { -size };
         }
-        self.norm * norm.max(2.0 * apply_inverse(&mut x) / (3 * n) as f64)
+        norm.max(2.0 * apply_inverse(&mut x) / (3 * n) as f64)
     }
 
-    /// Runs `solve` on each column of `x`, with room for the low parts of its sums.
+    /// Solves with `L` if the first of `parts` is set, and then with `L^T` if the second one is.
     fn each_column(
         &self,
         x: &mut [f64],
         nrhs: usize,
         order: StorageOrder,
-        solve: impl Fn(&mut [f64], &mut [f64]),
+        parts: [bool; 2],
     ) -> Result<(), SpdFactorError> {
-        let n = self.n;
+        let n = self.dimension();
         if n.checked_mul(nrhs) != Some(x.len()) {
             return Err(SpdFactorError::Shape);
         }
         if x.is_empty() {
             return Ok(());
         }
-        let mut low = vec![0.0; n];
-        if nrhs == 1 || order == StorageOrder::ColMajor {
-            for column in x.chunks_exact_mut(n) {
-                solve(column, &mut low);
+        let at = |i: usize, r: usize| match order {
+            StorageOrder::RowMajor => i * nrhs + r,
+            StorageOrder::ColMajor => r * n + i,
+        };
+        in_default(|| {
+            if nrhs == 1 {
+                self.apply(x.as_chunks_mut::<1>().0, parts);
+                return;
             }
-        } else {
-            let mut column = vec![0.0; n];
-            for r in 0..nrhs {
-                for i in 0..n {
-                    column[i] = x[i * nrhs + r];
+            // Eight columns at a time share what is read of the factor.
+            let blocks = nrhs / 8;
+            let mut eight = vec![[0.0; 8]; blocks * n];
+            let ns = product_ns(true) * (n as f64) * (n as f64) * (8 * blocks) as f64;
+            let solve = |(): &mut (), block: usize, y: &mut [[f64; 8]]| {
+                for (i, y) in y.iter_mut().enumerate() {
+                    for (r, y) in y.iter_mut().enumerate() {
+                        *y = x[at(i, 8 * block + r)];
+                    }
                 }
-                solve(&mut column, &mut low);
-                for i in 0..n {
-                    x[i * nrhs + r] = column[i];
+                self.apply(y, parts);
+            };
+            for_rows(&mut eight, n, ns, || (), solve);
+            for (block, y) in eight.chunks_exact(n).enumerate() {
+                for (i, y) in y.iter().enumerate() {
+                    for (r, y) in y.iter().enumerate() {
+                        x[at(i, 8 * block + r)] = *y;
+                    }
                 }
             }
-        }
+            let mut one = vec![[0.0; 1]; n];
+            for r in 8 * blocks..nrhs {
+                for (i, y) in one.iter_mut().enumerate() {
+                    y[0] = x[at(i, r)];
+                }
+                self.apply(&mut one, parts);
+                for (i, y) in one.iter().enumerate() {
+                    x[at(i, r)] = y[0];
+                }
+            }
+        });
         all_finite(x)
     }
 
-    /// `x <- L^-1 x` for an `x` that is zero before the entry `from`.
-    fn forward_column(&self, x: &mut [f64], low: &mut [f64], from: usize) {
-        let n = self.n;
-        low[from..].fill(0.0);
-        for j in from..n {
-            let column = &self.l[j * n + j..(j + 1) * n];
-            let y = (x[j] + low[j]) / column[0];
-            x[j] = y;
-            gemv_sum2_colmajor(&mut x[j + 1..], &mut low[j + 1..], &column[1..], n, &[-y]);
+    /// See [`Self::each_column`]. `x` has one column in each lane.
+    fn apply<const W: usize>(&self, x: &mut [[f64; W]], [forward, backward]: [bool; 2]) {
+        if forward {
+            self.lower.solve(x, 0);
         }
-    }
-
-    /// `x <- L^-T x` in the entries from `to` on.
-    fn backward_column(&self, x: &mut [f64], low: &mut [f64], to: usize) {
-        let n = self.n;
-        low[to..].fill(0.0);
-        for i in (to..n).rev() {
-            let minus_row = &self.l[i * n..=i * n + i];
-            let y = (x[i] + low[i]) / minus_row[i];
-            x[i] = y;
-            gemv_sum2_colmajor(&mut x[to..i], &mut low[to..i], &minus_row[to..i], n, &[y]);
+        if backward {
+            x.reverse();
+            self.reversed.solve(x, 0);
+            x.reverse();
         }
     }
 }
@@ -396,7 +445,7 @@ impl SpdFactor {
 ///
 /// `A` is the symmetric matrix with this lower triangle, and the shift is added without a
 /// rounding error. `Ok(true)` for the shift `-s` therefore proves that every eigenvalue of `A`
-/// is larger than `s`. A `Vec` is used as work space, a slice is copied.
+/// is larger than `s`.
 ///
 /// The proof is that of Rump (BIT Numer. Math. 46, 433, 2006,
 /// <https://doi.org/10.1007/s10543-006-0056-1>): an ordinary Cholesky factorization completes
@@ -404,19 +453,18 @@ impl SpdFactor {
 /// `n^2 u / 2` times the diagonal, so `false` is the answer for a matrix whose smallest eigenvalue
 /// is positive but below it, once the diagonal is scaled to 1.
 pub fn proves_positive_definite(
-    a: impl Into<Vec<f64>>,
+    a: impl AsRef<[f64]>,
     n: usize,
     order: StorageOrder,
     shift: f64,
 ) -> Result<bool, SpdFactorError> {
-    let mut m = a.into();
-    lower_by_columns(&mut m, n, order)?;
-    Ok(completes_below(&mut m, n, shift))
+    let a = Stored::new(a.as_ref(), n, order)?;
+    Ok(in_default(|| completes_below(a, n, shift)))
 }
 
-// `m` holds the lower triangle by columns. A diagonal matrix of powers of two scales `A + shift I`
-// to `M` with a diagonal in [1, 4), and the factorization runs on `M - c I`. If it completes, then
-// (Higham 2002, Theorem 10.3 with the index of each inner product)
+// A diagonal matrix of powers of two scales `A + shift I` to `M` with a diagonal in [1, 4), and
+// the factorization runs on `M - c I`. If it completes, then (Higham 2002, Theorem 10.3 with the
+// index of each inner product)
 //
 //     R^T R = M - c I + E,   |E_ij| <= d_i d_j,   d_j^2 = gamma_{j+2} / (1 - gamma_{j+2}) m_jj,
 //
@@ -424,78 +472,35 @@ pub fn proves_positive_definite(
 // The norm of `E` is at most `sum_j d_j^2 <= c`, and `x^T M x = |R x|^2 + x^T (c I - E) x` is
 // positive for every nonzero `x`, because the diagonal of `R` is. The factor on `c` covers the
 // rounding of the sum itself and at most `(n + 2) 2^-1074` of underflow in each entry.
-fn completes_below(m: &mut [f64], n: usize, shift: f64) -> bool {
+fn completes_below(a: Stored<'_>, n: usize, shift: f64) -> bool {
     if n > 1 << 25 {
         return false;
     }
     let u = unit_roundoff();
-    let mut scale = vec![0_i32; n];
+    // For each row the diagonal of `M` and the exponent of its scale.
+    let mut rows = vec![(0.0, 0_i32); n];
     let mut c = 0.0;
-    for j in 0..n {
-        let (sum, error) = two_sum(m[j * n + j], shift);
+    for (j, row) in rows.iter_mut().enumerate() {
+        let (sum, error) = two_sum(a.at(j, j), shift);
         let diagonal = if error >= 0.0 { sum } else { sum.next_down() };
         if !(sum < f64::INFINITY && diagonal >= f64::MIN_POSITIVE) {
             return false;
         }
-        scale[j] = -((diagonal.to_bits() >> 52) as i32 - 1023).div_euclid(2);
-        let diagonal = diagonal * pow2_normal(2 * scale[j]);
-        m[j * n + j] = diagonal;
+        let scale = -((diagonal.to_bits() >> 52) as i32 - 1023).div_euclid(2);
+        let diagonal = diagonal * pow2_normal(2 * scale);
+        *row = (diagonal, scale);
         c += (j + 3) as f64 * u * diagonal;
     }
     c *= 1.0 + 2.0 * (n + 8) as f64 * u;
-    for j in 0..n {
-        let (done, rest) = m.split_at_mut(j * n);
-        let column = &mut rest[j..n];
-        column[0] = (column[0] - c).next_down();
-        for (t, s) in column[1..].iter_mut().zip(&scale[j + 1..]) {
-            *t *= pow2_normal(scale[j] + s);
+    let mut m = Triangle::from_fn(n, |i, j| {
+        let ((diagonal, down), (_, right)) = (rows[i], rows[j]);
+        if i == j {
+            (diagonal - c).next_down()
+        } else {
+            a.at(i, j) * pow2_normal(down + right)
         }
-        for k in 0..j {
-            let factor = &done[k * n + j..(k + 1) * n];
-            let l_jk = factor[0];
-            for (t, l_ik) in column.iter_mut().zip(factor) {
-                *t -= l_ik * l_jk;
-            }
-        }
-        let pivot = column[0];
-        if !(pivot > 0.0 && pivot.is_finite()) {
-            return false;
-        }
-        let root = sqrt_f64(pivot);
-        column[0] = root;
-        for t in &mut column[1..] {
-            *t /= root;
-        }
-    }
-    true
-}
-
-/// Moves the lower triangle of a matrix of order `n` to where the storage by columns has it.
-fn lower_by_columns(a: &mut [f64], n: usize, order: StorageOrder) -> Result<(), SpdFactorError> {
-    if n.checked_mul(n) != Some(a.len()) {
-        return Err(SpdFactorError::Shape);
-    }
-    if order == StorageOrder::RowMajor {
-        for j in 0..n {
-            for i in j + 1..n {
-                a[j * n + i] = a[i * n + j];
-            }
-        }
-    }
-    Ok(())
-}
-
-/// 1-norm of the symmetric matrix with this lower triangle, `sums` being zero on entry.
-fn one_norm(lower: &[f64], n: usize, sums: &mut [f64]) -> f64 {
-    for j in 0..n {
-        sums[j] += lower[j * n + j].abs();
-        for i in j + 1..n {
-            let size = lower[j * n + i].abs();
-            sums[i] += size;
-            sums[j] += size;
-        }
-    }
-    sums.iter().fold(0.0, |norm, &sum| norm.max(sum))
+    });
+    m.factor::<false>().is_ok()
 }
 
 fn all_finite(x: &[f64]) -> Result<(), SpdFactorError> {

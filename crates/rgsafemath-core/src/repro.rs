@@ -54,7 +54,7 @@ const OVERLAP_CHUNK: usize = 1536;
 
 /// Canonical IEEE 754 quiet NaN bit pattern (sign 0, zero payload) so NaN
 /// propagation is strictly order- and rank-independent across merges.
-const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+pub(crate) const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 
 const FLAG_HAS_NAN: u32 = 1 << 0;
 const FLAG_HAS_POS_INF: u32 = 1 << 1;

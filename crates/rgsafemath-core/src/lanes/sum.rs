@@ -287,16 +287,24 @@ impl<const CERT: bool> Acc<f64, CERT> {
 }
 
 impl<L: Lanes> Acc<L, true> {
-    /// Both ends of the interval that the certificate of this module gives, rounded. If they are
-    /// the same number and not zero, it is the exact sum, correctly rounded. `terms` bounds the
-    /// number of terms in a lane, and `tiny` is an [`underflow`].
+    /// Two numbers and the bound that the certificate of this module gives for the difference
+    /// between their sum and the exact sum. `terms` bounds the number of terms in a lane, and
+    /// `tiny` is an [`underflow`].
     #[inline(always)]
-    pub(crate) fn ends(self, terms: usize, tiny: f64) -> [L; 2] {
+    pub(crate) fn parts(self, terms: usize, tiny: f64) -> [L; 3] {
         const U: f64 = f64::EPSILON / 2.0;
-        // Four units more than the errors need cover the rounding of this function.
+        // Four units more than the errors need cover the rounding of `ends`.
         let units = (terms as f64 + 16.0) * (1.0 + 1.0 / 1024.0);
         let bound = L::splat(units * U) * self.g + L::splat(tiny);
-        [self.s + (self.c - bound), self.s + (self.c + bound)]
+        [self.s, self.c, bound]
+    }
+
+    /// Both ends of the interval that [`Acc::parts`] gives, rounded. If they are the same number
+    /// and not zero, it is the exact sum, correctly rounded.
+    #[inline(always)]
+    pub(crate) fn ends(self, terms: usize, tiny: f64) -> [L; 2] {
+        let [s, c, bound] = self.parts(terms, tiny);
+        [s + (c - bound), s + (c + bound)]
     }
 }
 

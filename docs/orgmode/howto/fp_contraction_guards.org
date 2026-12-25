@@ -29,8 +29,8 @@ gone.
    Rust fuses nothing on its own.
    The kernels call an FMA instruction only where they want one, as in
    =two_prod_fma=.
-2. *C++ headers:* the compiler builds the inline functions of
-   =rgsafemath.hpp= and =rgsafemath_eigen.hpp= with your flags.
+2. *C++ headers:* the compiler builds the inline functions of =rgsafemath.hpp=
+   and =rgsafemath_eigen.hpp= with your flags.
    There =rgsafemath::detail::round_barrier= stands behind each operation that
    must not be fused.
    With GCC and Clang on x86-64 and on 64-bit Arm it is an empty assembly

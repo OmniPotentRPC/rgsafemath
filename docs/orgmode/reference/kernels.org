@@ -577,12 +577,13 @@ Python returns a Python int, or an object array, plus the pass count.
 
 =output_lattice_pack_residues= packs channel-major uint8 residues.
 =output_lattice_mod_add_inplace= adds them modulo an odd lattice modulus.
+Both bytes must be below that modulus, as packed residues are.
 Modulus 256 is wrapping byte addition.
 =output_lattice_finalize_from_residues= rounds once, to nearest even.
 =rgsafemath_mpi_reduce_output_lattice_residues= reduces those bytes.
 The =MPI_Op= is commutative.
 The root rounds only after that reduction.
-Garner reconstruction stays inside the finalize step.
+Only that last step needs all residues of an output.
 
 =goal_cert_gp_posterior= returns outward-rounded Loewner intervals.
 The intervals cover the mean and the variance.

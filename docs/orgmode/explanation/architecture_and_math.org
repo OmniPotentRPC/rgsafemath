@@ -256,17 +256,27 @@ Two kinds of sums have such a bound.
 
 =repro_sum= and =repro_dot= start with a compensated sum.
 =exact_gemm= with =auto= starts with a raised sum for every output.
+=gemm_exact_residual= does the same.
 Its power of two comes from the largest entry in a row of =A= and the largest
 one in a column of =B=.
-An output that is far below that gets a compensated sum.
-An output without a product of two nonzero entries is zero.
+An output that is far below that gets a second raised sum.
+There, the power of two comes from the magnitudes of its own products.
+An output without a product of two nonzero entries needs no sum.
+
+An entry of =C= often cancels almost all of the products in =C - A B=.
+The sum for a residual therefore also keeps what its first two parts round away.
+Sometimes all terms are multiples of a power of two that is above the bound.
+Then nothing was rounded, and this decides ties and zeros too.
+
 The exact engines of the next section compute what is left.
-These are ties, outputs whose terms cancel almost completely, and results next
-to the smallest numbers.
+These are sums almost half way between two numbers, and results next to the
+smallest numbers.
+There are also sums that cancel almost completely, although the sizes of their
+terms are very different.
 The Cholesky factor in =eig_cert= uses raised sums as well.
 
-On a CPU without a fused multiply-add, products and that factor use exact sums
-only.
+On a CPU without a fused multiply-add, products, residuals and that factor use
+exact sums only.
 The other backends of =exact_gemm= never use a certificate.
 So each of them checks =auto= independently.
 
@@ -302,8 +312,11 @@ The dense engine takes a dot product for every output.
 The packed engine keeps only the nonzero entries.
 It adds the products of an entry of =A= and a row of =B= to the outputs of a
 row.
-=Auto= computes the expected time of both engines and takes the faster one.
+=Auto= computes the expected time of both engines and of the certificates, and
+takes the fastest way.
 Those times follow from the numbers of outputs, products, and nonzero entries.
+An engine is quick with the outputs that no nonzero product reaches.
+For a small product, a sample of the entries tells these numbers.
 =SparseOuter= is the packed engine.
 =DeferredDense= is the dense engine.
 It leaves a tile to the packed engine only if that should save 30 percent of the
@@ -312,7 +325,8 @@ time.
 Some shapes have a shorter way.
 With a single inner index, an output is one fused multiply-add.
 With at most 16 outputs, each operand has one set of statistics.
-Inner indices that meet only zeros are then taken out first.
+Inner indices that meet only zeros are taken out first.
+Some products are too fast for that to pay, and keep them.
 With few rows, the dense engine converts =B= in blocks of eight columns.
 
 Every step is an integer operation, a power of two, or one rounding.
@@ -331,6 +345,69 @@ The code of version 0.11.0 ran on a Xeon Gold 6248R and on an EPYC 7713.
 The two runs compared 3.4 million matrix products in every engine and layout.
 All 43 billion outputs had the right bits.
 
+* Exact products from residues
+
+An integer matrix product also works modulo small numbers.
+Take several numbers without common factors, whose product is large enough.
+The residues of an output modulo all of them then determine the output.
+This is the Chinese remainder theorem.
+The engines =output_lattice_crt= and =output_lattice_sparse_low_byte= use it.
+
+- Every inner index has a unit that makes its entries of both operands integers.
+  An output is then an integer \(Z\) times one power of two.
+- An entry becomes its residues modulo odd numbers below 256.
+  The engine takes the smallest set whose product \(P\) is above \(2 |Z|\), and
+  there are up to 46 numbers.
+  The second engine also takes 256.
+- One vector holds the residues for sixteen moduli.
+  With AVX-512 VNNI, one instruction adds up the products of four entries with
+  four others, modulo sixteen numbers.
+  With AVX2, it is two entries with two others.
+- The sums become residues again after at most \(2^{14}\) inner indices.
+- The residues of an output give \(Z / P\) without its integer part.
+  A fraction of 128 bits holds it, and its error has a bound.
+  Vu found signs with such fractions.
+  See @@rst::cite:`vuEfficientImplementationsChinese1985`@@.
+  Here the fraction decides how almost every output rounds.
+- Where it does not, 64-bit words add up \(Z\) itself.
+
+Processes can also exchange the residues, one byte for each modulus.
+So parts of the inner indices can run on different machines, and the result is
+rounded once.
+=rgsafemath_mpi.h= reduces them with a commutative =MPI_Op=.
+
+* Exact results in every floating-point environment
+
+A program can change how its floating-point operations work.
+Interval arithmetic rounds up or down.
+Programs that GCC links with =-ffast-math= take subnormal numbers for zeros, and
+so does PyTorch on request.
+Fortran programs often stop at an overflow.
+These settings belong to a thread, and every library that it calls works with
+them.
+
+The exact functions return the same bits with all settings of x86-64 and
+AArch64.
+They read the control register first, which takes 1 to 5 nanoseconds.
+With other settings than the default ones, they change it for their own work.
+The thread then gets its settings back, and the exceptions that it has collected
+stay known.
+This holds for these functions:
+
+- The exact products and residuals, their plans, and their residues.
+- =repro_sum=, =repro_dot=, =ReproAcc=, =exact_sum_f64=, =exact_dot_f64=, and
+  =exact_sum_sign=.
+- The functions for frames whose name starts with =frame_exact=.
+- =sym_gev_exact_residual= and =sym_gev_exact_rayleigh=.
+- The functions for binary128.
+
+All other functions need the default settings.
+They round to the nearest number, subnormal numbers count, and no exception
+stops the program.
+The error bounds hold only there, and so do the proofs of
+=proves_positive_definite= and =goal_cert_gp_posterior=.
+WebAssembly has no other settings.
+
 * Runtime topology and bit-exact dispatch
 
 =HardwareTopology::detect= is a process-wide probe.
@@ -342,9 +419,15 @@ If sysfs is unreadable, =compile_time_default= supplies a one-core topology.
 =runtime_cpu_profile= selects Zen 5 AVX-512, AVX2, NEON, or portable tiles.
 Selection uses the detected ISA, not the compiler =-C target-cpu=.
 
-With =std= and more than 16 outputs, =ExactGemmSelect::Auto= queries
-=BayesianDispatcher=.
-One scan of the operands serves the dispatcher and the engine.
+=ExactGemmSelect::Auto= first looks at 64 entries of each operand.
+They tell about how many zeros there are.
+A product with at most 16 outputs never asks a dispatcher.
+Neither does a small one, unless that sample has no nonzero product.
+Its certificates take less time than the choice.
+With =std=, all others query =BayesianDispatcher=.
+The 64 entries often show that certificates should be the fastest way.
+Then the dispatcher decides without a scan of the operands.
+Otherwise one scan serves the dispatcher and the engine.
 The default policy is =DispatchPolicy::BayesianLcb=.
 The arms are =BoundedLimb=, =SparsePanel=, =OutputLatticeCrt=, and
 =OutputLatticeLowByte=.
@@ -357,8 +440,9 @@ The context is
 =[1, ln(dense), ln(packed), ln(1+bit width), ln(1+channels), ln(1+bytes/L2)]=.
 Here =dense= and =packed= are the expected times of the two engines.
 They are the ones that =Auto= of =gemm_exact_residual= compares.
-For =BoundedLimb=, =dense= is the expected time of the certificates where that
-is shorter.
+The time of the certificates takes the place of =dense= where it is shorter.
+For a CRT arm, the expected time of that arm does.
+Both depend on the vector instructions of the CPU.
 The size of the L2 cache comes from a short probe that reads sysfs.
 It does not load =libhwloc=, which takes 80 to 300 ms on a machine with 256
 hardware threads.
@@ -366,15 +450,20 @@ The reward is =ln(elapsed_ns)=.
 Each arm keeps a 6-coefficient Gaussian posterior.
 Updates use one rank-1 Sherman-Morrison step with no heap traffic.
 A dominance guard drops any arm worse than the best mean by over =ln(1.8)=.
-The posteriors start from a calibration.
-=examples/exact_gemm_arms.rs= timed the arms on 252 products, on one core of a
+The posteriors start from a calibration, the same on every CPU.
+Both engines run the same scalar code everywhere.
+=examples/exact_gemm_arms.rs= times the arms on 252 products, on one core of a
 Ryzen 9 9950X.
-=scripts/fit_dispatch_prior.py= fits the starting coefficients to those times.
 The times are in =benchmarks/results/exact_gemm_arms_9950x.tsv=.
-They are those of the engines alone, without certificates.
-The first choice takes 1.007 times as long as the fastest arm on average, and
-1.36 times at worst.
-A CRT arm is not the fastest one for any of these products.
+=scripts/fit_dispatch_prior.py= fits one factor between the expected times of
+both engines and the measured ones.
+Then the first choice among the arms alone takes 1.02 times as long as the
+fastest one, as a geometric mean, and 1.72 times at worst.
+A CRT arm is the fastest one for 62 of the products.
+=auto= is faster than every arm alone, as long as most entries are not zero.
+For dense operands it takes 0.20 times as long as the fastest arm.
+With few nonzero entries, it is slower than one of them for 26 products.
+These take up to 1.65 times as long, or up to 0.5 microseconds longer.
 =no_std= skips the bandit and uses =OutputLatticePlan::recommended_backend=.
 Every arm rounds the exact product once, to nearest even.
 Changing arms therefore never alters a single output bit.

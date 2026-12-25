@@ -108,14 +108,23 @@ All notable changes to `rgsafemath` will be documented in this file.
   - `sweep_hard_cases.c` covers both logarithms with 16 intervals, and `sweep_statistics.c` the incomplete gamma function with 10 boxes and the beta quantile with 16. `statistics_oracles.py` has reference values for both.
 
 ### Changed
-- `exact_gemm` with the automatic backend computes most outputs with about twice the working precision.
+- `exact_gemm` with the automatic backend and `gemm_exact_residual` compute most outputs with about twice the working precision.
   A bound for the error certifies that such an output is the exact one, rounded once.
   The exact engines compute only the others, so every bit is the same as before.
-  The other backends do not change.
+- The backends `output_lattice_crt` and `output_lattice_sparse_low_byte` work with the residues for sixteen moduli at a time, and on all threads.
+  A fraction of 128 bits decides how almost every output rounds, so the integer behind it is rarely needed.
+  Their bits are the same as before.
 - `repro_sum` and `repro_dot` certify the rounding of a compensated sum, and need an accumulator only where that fails.
   Their bits are the same as before.
 - The factor behind `spd_solve_refine` and the refinement of eigenpairs takes eight rows and eight columns at a time, with the same bits.
 - With the automatic backend, the dispatcher and the engine share one scan of the operands.
+  There is none where a sample of the entries shows that certificates should be the fastest way.
+- `BayesianDispatcher` starts from the same expected times on every CPU.
+  It multiplied them by up to 2.2 on a CPU without AVX-512, although the engines run the same code there.
+  With such a start it could stay with the slower engine.
+- The scan finds the exact last digit of a set of entries, also where that is a power of two.
+- The slices of `erf`, `erfc`, `atan`, `asin` and `acos` take two vectors at a time, with the same bits.
+  Taking four was slower, and the compiler needed twice the memory for the C library.
 - The Python bindings build with PyO3 0.30 and the `numpy` crate 0.30.
   Rust 1.101 cannot compile the `numpy` crate 0.26 to 0.28 for 64-bit Windows.
 - `crates/rgsafemath-python/Cargo.lock` is tracked, and wheels and source builds of the Python package use it.
@@ -178,6 +187,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **Functions of two and more arguments (`statistics`):**
   - `ln_beta_certified`, `beta_inc_certified`, `student_t_sf_certified`, `student_t_cdf_certified`, and `student_t_quantile_certified` are compiled once. Every call used to put a copy of the function into the program, of 100 kB for `beta_inc_certified` and `student_t_quantile_certified`. A further call now takes less than 100 bytes. The bits stay the same.
 
+### Deprecated
+- `BayesianDispatcher::from_topology` is the same as `BayesianDispatcher::new`, because the topology no longer changes the start.
+
 ### Fixed
 - The WebAssembly build compiles again.
   The norm window caps the length at `2^40` in 64 bits.
@@ -192,11 +204,20 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `exact_gemm`, `gemm_dot2`, `ozaki2_gemm` and `blue_norm2_rows` return in a forked child process, such as a worker of `multiprocessing` on Linux.
   A child has no threads in its pool, and 0.13.0 waited for them forever.
 - A parallel loop ends when its rows are done, also while threads of the pool are still asleep.
+- `output_lattice_split_k_partial` returns the error `Shape` for a tile with a product that is not on the lattice of the plan.
+  An exact product cannot follow from the residues of such a tile, and no error said so.
+- `output_lattice_finalize_from_residues` and `output_lattice_integer_from_residues` return the error `Shape` for moduli with a common factor and for an impossible lattice exponent.
 - The binary128 square root of a short subnormal keeps every significand bit.
 - The blocked stencil zeros only the padding cells of a padded tile.
 - Prepared SIMD stencil runs write every component of an array-of-structures
   cell.
 - A fused stencil center uses `fma_f64`, so that body builds without `std`.
+- The exact functions return the same bits in every floating-point environment of x86-64 and AArch64.
+  In 0.13.0, another rounding mode could change exact products and residuals.
+  Where subnormal numbers count as zeros, `repro_dot`, `ReproAcc::add_prod`, `exact_sum_f64`, `exact_dot_f64`, `exact_sum_sign`, `repro_sum_bf16` and the exact products lost them.
+  All of them now compute in the default environment and then return to that of the caller, or use integers only.
+- `exact_sum_f64` returns the infinity among its numbers also where the sum of the others overflows to the other one.
+  That was a NaN.
 - **Incomplete beta function of tiny parameters (`statistics`):**
   - `beta_inc_certified` keeps the digits of a tail that is small because a parameter is below about `3e-275`. Products in the subnormal range cost it some of them, and for the smallest parameters the tail was negative.
 

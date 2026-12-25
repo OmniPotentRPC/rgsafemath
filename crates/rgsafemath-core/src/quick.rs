@@ -17,7 +17,7 @@
 use crate::eft::{fast_two_sum, two_sum};
 use crate::elem::{
     INV_LN2_32, INV_LN2_HI, INV_LN2_LO, INV_LN10_HI, INV_LN10_LO, LN_TABLE, LN2_42_HI, LN2_42_LO,
-    LN2_HI, LN2_LO, LOG10_2_42_HI, LOG10_2_42_LO, PI_2_HI, PI_2_LO, abs_f64, copysign_f64,
+    LN2_HI, LN2_LO, LOG10_2_42_HI, LOG10_2_42_LO, PI_2_HI, PI_2_LO, abs_f64, copysign_f64, margin,
 };
 use crate::quick_tables::{
     ATAN, ATAN_TAIL, ERF, ERFCX, ERFCX_NEAR, ERFCX_SERIES, EXP_TAIL, EXP2_COARSE, EXP2_FINE,
@@ -44,18 +44,8 @@ fn within(x: f64, lo: f64, hi: f64) -> bool {
     x.to_bits().wrapping_sub(lo.to_bits()) < hi.to_bits() - lo.to_bits()
 }
 
-/// The factor of [`settle`] for a relative distance.
-const fn margin(distance: f64) -> f64 {
-    // 2^54
-    1.0 / (1.0 - 18_014_398_509_481_984.0 * distance)
-}
-
 /// `hi + lo` rounded, if every number within the relative distance of `margin` around that
-/// sum rounds to the same. Requires `|hi| >= |lo|`.
-///
-/// `rest` has no rounding error. If `margin * rest` does not reach past the middle between
-/// `y` and its neighbour at the distance `d`, then `rest` stays away from that middle by at
-/// least `2^54 distance d / 2`. That is `distance * |y|` or more, because `|y| <= 2^53 d`.
+/// sum rounds to the same. This is [`crate::elem::round_checked`] with an instruction less.
 #[inline(always)]
 fn settle((hi, lo): (f64, f64), margin: f64) -> Option<f64> {
     let y = hi + lo;

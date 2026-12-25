@@ -408,6 +408,16 @@ pub(crate) trait Kernel<const OUT: usize> {
     /// The function itself, with the bits of [`Kernel::eval`] wherever that is valid.
     fn scalar(x: f64) -> [f64; OUT];
 
+    /// [`Kernel::eval`], and a vector with the sign bit set in every lane where that is known
+    /// to be right. The loops fill the other lanes with [`Kernel::scalar`]. `None` stands for
+    /// a vector that is right in every lane.
+    ///
+    /// A kernel with its own version is not [`Kernel::SEPARATE`].
+    #[inline(always)]
+    fn eval_checked<L: Lanes>(x: L) -> ([L; OUT], Option<L>) {
+        (Self::eval(x), None)
+    }
+
     /// When this is true, a vector that fails [`Kernel::covers`] is still evaluated,
     /// and each lane outside [`Kernel::lane_in_domain`] is overwritten by [`Kernel::scalar`].
     /// Other kernels leave the whole chunk on the scalar path.
@@ -1178,19 +1188,21 @@ pub(crate) mod x86 {
         }
     }
 
-    /// Overwrites lanes outside the vector domain. The other lanes already hold `eval`.
+    /// Overwrites lanes outside the vector domain and those without a sign in `right`. The
+    /// other lanes already hold `eval`.
     #[inline(never)]
     #[cold]
-    fn repair_uncovered<F: Kernel<OUT>, const OUT: usize>(
+    fn repair_lanes<F: Kernel<OUT>, const OUT: usize>(
         xs: &[f64],
         outs: &mut [&mut [f64]; OUT],
         i: usize,
         n: usize,
+        right: &[f64; 32],
     ) {
         let mut lane = 0;
         while lane < n {
             let v = xs[i + lane];
-            if !F::lane_in_domain(v) {
+            if !right[lane].is_sign_negative() || !F::lane_in_domain(v) {
                 let y = F::scalar(v);
                 let mut o = 0;
                 while o < OUT {
@@ -1216,30 +1228,47 @@ pub(crate) mod x86 {
     ) -> bool {
         unsafe {
             let x = V::load(xs.as_ptr().add(i), n);
-            if F::covers(x) {
-                let y = eval_lanes::<V, F, OUT, ISA>(x);
-                let mut o = 0;
-                while o < OUT {
-                    y[o].store(outs[o].as_mut_ptr().add(i), n);
-                    o += 1;
-                }
-                return true;
+            let covered = F::covers(x);
+            if !covered && !F::repairs_uncovered_lanes() {
+                return false;
             }
-            if F::repairs_uncovered_lanes() {
-                let y = eval_lanes::<V, F, OUT, ISA>(x);
-                let mut o = 0;
-                while o < OUT {
-                    y[o].store(outs[o].as_mut_ptr().add(i), n);
-                    o += 1;
-                }
-                repair_uncovered::<F, OUT>(xs, outs, i, n);
-                return true;
+            let (y, right) = eval_lanes::<V, F, OUT, ISA>(x);
+            let mut o = 0;
+            while o < OUT {
+                y[o].store(outs[o].as_mut_ptr().add(i), n);
+                o += 1;
             }
-            false
+            if !covered || !all_right(right) {
+                repair_lanes::<F, OUT>(xs, outs, i, n, &to_array(right));
+            }
+            true
         }
     }
 
-    /// [`Kernel::eval`], inlined into the slice loop unless the kernel asks to be separate.
+    /// Whether the answer of [`Kernel::eval_checked`] is right in every lane.
+    #[inline(always)]
+    fn all_right<V: Vector>(right: Option<V>) -> bool {
+        match right {
+            Some(right) => right.all_negative(),
+            None => true,
+        }
+    }
+
+    /// The lanes of `v`, or negative numbers. The widest vector here has 32 lanes.
+    ///
+    /// # Safety
+    /// The CPU must have the instructions of `V`.
+    #[inline(always)]
+    unsafe fn to_array<V: Vector>(v: Option<V>) -> [f64; 32] {
+        let mut lanes = [-1.0; 32];
+        if let Some(v) = v {
+            unsafe { v.store(lanes.as_mut_ptr(), V::WIDTH) };
+        }
+        lanes
+    }
+
+    /// [`Kernel::eval_checked`], inlined into the slice loop unless the kernel asks to be
+    /// separate.
     ///
     /// # Safety
     /// `ISA` must be `512` only when the CPU has AVX-512F, and `256` only when it has
@@ -1247,18 +1276,18 @@ pub(crate) mod x86 {
     #[inline(always)]
     unsafe fn eval_lanes<V: Vector, F: Kernel<OUT>, const OUT: usize, const ISA: u32>(
         x: V,
-    ) -> [V; OUT] {
-        unsafe {
-            if F::SEPARATE {
-                if ISA == 512 {
-                    separate_avx512::<V, F, OUT>(x)
-                } else {
-                    separate_avx2::<V, F, OUT>(x)
-                }
-            } else {
-                F::eval(x)
-            }
+    ) -> ([V; OUT], Option<V>) {
+        if !F::SEPARATE {
+            return F::eval_checked(x);
         }
+        let y = unsafe {
+            if ISA == 512 {
+                separate_avx512::<V, F, OUT>(x)
+            } else {
+                separate_avx2::<V, F, OUT>(x)
+            }
+        };
+        (y, None)
     }
 
     /// # Safety
@@ -1327,23 +1356,19 @@ pub(crate) mod x86 {
     {
         unsafe {
             let x = V::load(xs.as_ptr().add(i), n);
-            let y = if A::covers(x) {
-                eval_lanes::<V, A, 1, ISA>(x)[0]
+            let ([y], right) = if A::covers(x) {
+                eval_lanes::<V, A, 1, ISA>(x)
             } else if B::covers(x) {
-                eval_lanes::<V, B, 1, ISA>(x)[0]
+                eval_lanes::<V, B, 1, ISA>(x)
             } else if C::covers(x) {
-                eval_lanes::<V, C, 1, ISA>(x)[0]
-            } else if D::covers(x) {
-                eval_lanes::<V, D, 1, ISA>(x)[0]
-            } else if D::repairs_uncovered_lanes() {
-                let y = eval_lanes::<V, D, 1, ISA>(x)[0];
-                y.store(out.as_mut_ptr().add(i), n);
-                repair_uncovered::<D, 1>(xs, &mut [out], i, n);
-                return;
+                eval_lanes::<V, C, 1, ISA>(x)
             } else {
-                map_scalar::<D, 1>(xs, &mut [out], i..i + n);
+                if !map_vector::<V, D, 1, ISA>(xs, &mut [out], i, n) {
+                    map_scalar::<D, 1>(xs, &mut [out], i..i + n);
+                }
                 return;
             };
+            debug_assert!(right.is_none(), "a class without a check");
             y.store(out.as_mut_ptr().add(i), n);
         }
     }
@@ -1407,26 +1432,18 @@ pub(crate) mod x86 {
         unsafe {
             let ptr = buf.as_mut_ptr();
             let x = V::load(ptr.add(i), n);
-            if F::covers(x) {
-                F::eval(x)[0].store(ptr.add(i), n);
-                return true;
+            let covered = F::covers(x);
+            if !covered && !F::repairs_uncovered_lanes() {
+                return false;
             }
-            if F::repairs_uncovered_lanes() {
-                // The widest vector here is 32 lanes. Save them before the store.
-                let mut saved = [0.0_f64; 32];
-                x.store(saved.as_mut_ptr(), n);
-                F::eval(x)[0].store(ptr.add(i), n);
-                let mut lane = 0;
-                while lane < n {
-                    let v = saved[lane];
-                    if !F::lane_in_domain(v) {
-                        *ptr.add(i + lane) = F::scalar(v)[0];
-                    }
-                    lane += 1;
-                }
-                return true;
+            let ([y], right) = F::eval_checked(x);
+            y.store(ptr.add(i), n);
+            if !covered || !all_right(right) {
+                // The store has replaced the arguments.
+                let (xs, out) = (to_array(Some(x)), &mut buf[i..i + n]);
+                repair_lanes::<F, 1>(&xs, &mut [out], 0, n, &to_array(right));
             }
-            false
+            true
         }
     }
 

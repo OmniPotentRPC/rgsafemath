@@ -30,6 +30,7 @@
 //! `scripts/certify/sweep_hard_cases.c`, re-evaluated against 256-bit values. It is a
 //! measurement, not a proved bound. All of them stay below [`ELEM_CERTIFIED_MAX_ULP`].
 
+use crate::accurate;
 use crate::eft::{Sum2, fma_dispatch, fma_f64, two_prod_fma};
 use crate::lanes::{
     Kernel, Lanes, Table32, Table128, fast_two_sum, map_slice, map_slice_inplace,
@@ -332,7 +333,8 @@ fn ln_argument<L: Lanes>(z: L, inv: L) -> L {
     (zh * inv - L::splat(1.0)) + (z - zh) * inv
 }
 
-/// `ln(x)` for finite `x > 0`, as the unevaluated sum from [`ln_dd`].
+/// `ln(x)` for finite `x > 0`, as the unevaluated sum from [`ln_dd`]. The operations are the
+/// same, one lane at a time.
 #[inline(always)]
 fn ln_dd_lanes<L: Lanes>(x: L) -> (L, L) {
     const TWO54: f64 = 18_014_398_509_481_984.0;
@@ -348,13 +350,6 @@ fn ln_dd_lanes<L: Lanes>(x: L) -> (L, L) {
     let t_hi = kf * L::splat(LN2_42_HI) + l_hi;
     let t_lo = kf * L::splat(LN2_42_LO) + l_lo;
     ln_tail(t_hi, t_lo, ln_argument(z, inv))
-}
-
-/// `ln(x)` for finite `x > 0`. The operations are those of [`ln_dd`], one lane at a time.
-#[inline(always)]
-fn ln_finite_positive<L: Lanes>(x: L) -> L {
-    let (hi, lo) = ln_dd_lanes(x);
-    hi + lo
 }
 
 /// `(k, l, l_lo, r)` with `x = 2^k z`, `ln(z) = l + l_lo + ln(1 + r)` and `|r| <= 2^-7`, for
@@ -409,7 +404,53 @@ pub(crate) fn ln1p_dd(t: f64, t_lo: f64) -> (f64, f64) {
     (hi, lo + (s_lo + t_lo) / s)
 }
 
-/// Body of [`ln_certified`], inlined into the kernels that call it.
+/// The factor of [`round_checked`] for a relative distance.
+pub(crate) const fn margin(distance: f64) -> f64 {
+    // 2^54
+    1.0 / (1.0 - 18_014_398_509_481_984.0 * distance)
+}
+
+/// `hi + lo` rounded, and the sign bit set in the lanes where every number within the relative
+/// distance of `margin` around that sum rounds to the same. Requires `|hi| >= |lo|`.
+///
+/// `rest` has no rounding error. If `margin * rest` does not reach past the middle between
+/// `y` and its neighbour at the distance `d`, then `rest` stays away from that middle by at
+/// least `2^54 distance d / 2`. That is `distance * |y|` or more, because `|y| <= 2^53 d`.
+#[inline(always)]
+fn round_checked<L: Lanes>(hi: L, lo: L, margin: f64) -> (L, L) {
+    let y = hi + lo;
+    let rest = lo - (y - hi);
+    let moved = y + rest * L::splat(margin);
+    (y, (moved - y).abs_within(0.0))
+}
+
+/// Bound on the relative error of [`ln_dd`].
+///
+/// The terms from `r^3` on have eight rounding errors, `2^-53 |r|^3 / 3` each. They matter
+/// most for `x` next to `1 +- 2^-7`, where the result is `r`.
+pub(crate) const LN_ERROR: f64 = 1.9e-20;
+
+/// `ln(x)` for finite `x > 0`, rounded by [`round_checked`].
+#[inline(always)]
+fn ln_checked<L: Lanes>((hi, lo): (L, L)) -> (L, L) {
+    round_checked(hi, lo, const { margin(LN_ERROR) })
+}
+
+/// Body of [`ln_certified`].
+#[inline(always)]
+pub(crate) fn ln_correct(x: f64) -> f64 {
+    if !(x > 0.0 && x < f64::INFINITY) {
+        return ln_inline(x);
+    }
+    let (y, right) = ln_checked(ln_dd(x));
+    if right.all_negative() {
+        y
+    } else {
+        accurate::ln(x)
+    }
+}
+
+/// `ln(x)` with one rounding of [`ln_dd`], inlined into the kernels that call it.
 #[inline(always)]
 pub(crate) fn ln_inline(x: f64) -> f64 {
     if x.is_nan() || x < 0.0 {
@@ -426,12 +467,14 @@ pub(crate) fn ln_inline(x: f64) -> f64 {
 }
 
 fma_dispatch! {
-    /// Natural logarithm over the full binary64 domain, subnormal inputs included.
+    /// Natural logarithm over the full binary64 domain, subnormal inputs included, rounded
+    /// correctly.
     ///
     /// `x = 2^k z` with `z` in `[0.6875, 1.375)`. A 128-entry table reduces `z` exactly
     /// to `|r| <= 2^-7`, and the result is summed in double-double and rounded once.
-    /// No step needs an FMA. The largest error found is `0.501 ULP`.
-    pub fn ln_certified(x: f64) -> f64 => crate::quick::ln, else ln_inline;
+    /// No step needs an FMA. One argument in 2900 is too close to the middle between two
+    /// numbers. Its logarithm comes from 128-bit integers.
+    pub fn ln_certified(x: f64) -> f64 => crate::quick::ln, else ln_correct;
 }
 
 pub(crate) struct Ln;
@@ -443,7 +486,12 @@ impl Kernel<1> for Ln {
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [ln_finite_positive(x)]
+        Self::eval_checked(x).0
+    }
+    #[inline(always)]
+    fn eval_checked<L: Lanes>(x: L) -> ([L; 1], Option<L>) {
+        let (y, right) = ln_checked(ln_dd_lanes(x));
+        ([y], Some(right))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -462,8 +510,9 @@ impl Kernel<1> for Ln {
 /// `out[i] = ln_certified(xs[i])`, with the same bits.
 ///
 /// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A lane that holds a
-/// NaN, a zero, a negative, or an infinity uses `ln_certified`. The other lanes
-/// stay on the vector kernel.
+/// NaN, a zero, a negative, or an infinity uses `ln_certified`, and so does a lane whose
+/// result is too close to the middle between two numbers. The other lanes stay on the
+/// vector kernel.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -472,7 +521,7 @@ pub fn ln_certified_slice(xs: &[f64], out: &mut [f64]) {
     map_slice::<Ln, 1>(xs, [out]);
 }
 
-/// `ln(x)` for finite `x > 0`, with the reduction of [`ln_finite_positive`] and a
+/// `ln(x)` for finite `x > 0`, with the reduction of [`ln_dd_lanes`] and a
 /// shorter tail.
 ///
 /// [`fast_two_sum`] keeps the cancellation between the table value and `r`.
@@ -693,9 +742,18 @@ pub(crate) fn log_base_dd(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> 
     (s, s_lo + (p_lo + k * log_b_2.1))
 }
 
-/// [`log_base_dd`] rounded once, with the values of a logarithm at the other `x`.
+/// Bound on the relative error of [`log_base_dd`]. The product with `1 / ln(b)` adds three
+/// rounding errors to those of [`ln_dd`], and leaves out the product of the low parts.
+pub(crate) const LOG_BASE_ERROR: f64 = 3e-20;
+
+/// [`log_base_dd`] rounded correctly, with the values of a logarithm at the other `x`.
 #[inline(always)]
-fn log_base(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> f64 {
+fn log_base(
+    x: f64,
+    inv_ln_b: (f64, f64),
+    log_b_2: (f64, f64),
+    accurate: impl Fn(f64) -> f64,
+) -> f64 {
     if x.is_nan() || x < 0.0 {
         return f64::NAN;
     }
@@ -706,18 +764,19 @@ fn log_base(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> f64 {
         return f64::INFINITY;
     }
     let (hi, lo) = log_base_dd(x, inv_ln_b, log_b_2);
-    hi + lo
+    let (y, right) = round_checked(hi, lo, const { margin(LOG_BASE_ERROR) });
+    if right.all_negative() { y } else { accurate(x) }
 }
 
 /// Body of [`log2_certified`].
 #[inline(always)]
 pub(crate) fn log2_inline(x: f64) -> f64 {
-    log_base(x, (INV_LN2_HI, INV_LN2_LO), (1.0, 0.0))
+    log_base(x, (INV_LN2_HI, INV_LN2_LO), (1.0, 0.0), accurate::log2)
 }
 
 fma_dispatch! {
-    /// Logarithm to the base 2 over the full binary64 domain, subnormal inputs included. The
-    /// largest error found is `0.501 ULP`. The result for a power of two is its exponent.
+    /// Logarithm to the base 2 over the full binary64 domain, subnormal inputs included,
+    /// rounded correctly. The result for a power of two is its exponent.
     pub fn log2_certified(x: f64) -> f64 => crate::quick::log2, else log2_inline;
 }
 
@@ -728,13 +787,14 @@ pub(crate) fn log10_inline(x: f64) -> f64 {
         x,
         (INV_LN10_HI, INV_LN10_LO),
         (LOG10_2_42_HI, LOG10_2_42_LO),
+        accurate::log10,
     )
 }
 
 fma_dispatch! {
-    /// Logarithm to the base 10 over the full binary64 domain, subnormal inputs included. The
-    /// largest error found is `0.501 ULP`. The result for a power of ten that is a binary64
-    /// number, `1` to `1e22`, is its exponent.
+    /// Logarithm to the base 10 over the full binary64 domain, subnormal inputs included,
+    /// rounded correctly. The result for a power of ten that is a binary64 number, `1` to
+    /// `1e22`, is its exponent.
     pub fn log10_certified(x: f64) -> f64 => crate::quick::log10, else log10_inline;
 }
 
@@ -934,9 +994,14 @@ impl Kernel<1> for Exp {
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
+        Self::eval_checked(x).0
+    }
+    #[inline(always)]
+    fn eval_checked<L: Lanes>(x: L) -> ([L; 1], Option<L>) {
         let (hi, lo, t) = exp_unscaled(x.zero_where_below(x, EXP_UDF_THRESHOLD));
-        let y = (hi + lo).scale_by_bits5(t);
-        [y.zero_where_below(x, EXP_UDF_THRESHOLD)]
+        let (y, right) = round_checked(hi, lo, const { margin(EXP_ERROR) });
+        let y = y.scale_by_bits5(t).zero_where_below(x, EXP_UDF_THRESHOLD);
+        ([y], Some(right))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -944,7 +1009,29 @@ impl Kernel<1> for Exp {
     }
 }
 
-/// Body of [`exp_certified`], inlined into the kernels that call it.
+/// Bound on the relative error of [`exp_unscaled`].
+///
+/// The polynomial takes [`EXP_POLY_REL_BOUND`]. The square term is at most `2^-14` of the
+/// result and has six rounding errors, `3.4e-20` in total. The products `dr * r` and
+/// `tl * r^2 / 2`, which are left out, are below `1e-20` each.
+pub(crate) const EXP_ERROR: f64 = 1.9e-19;
+
+/// Body of [`exp_certified`].
+#[inline(always)]
+pub(crate) fn exp_correct(x: f64) -> f64 {
+    if (-706.0..=709.0).contains(&x) {
+        let (hi, lo, t) = exp_unscaled(x);
+        let (y, right) = round_checked(hi, lo, const { margin(EXP_ERROR) });
+        if right.all_negative() {
+            return y.scale_by_bits5(t);
+        }
+    } else if !(EXP_UDF_THRESHOLD..=EXP_OVF_THRESHOLD).contains(&x) {
+        return exp_inline(x);
+    }
+    accurate::exp(x)
+}
+
+/// `exp(x)` with one rounding of [`exp_unscaled`], inlined into the kernels that call it.
 #[inline(always)]
 pub(crate) fn exp_inline(x: f64) -> f64 {
     let normal = (-706.0..=709.0).contains(&x);
@@ -969,16 +1056,20 @@ pub(crate) fn exp_inline(x: f64) -> f64 {
 }
 
 fma_dispatch! {
-    /// Exponential `exp(x)` over the full binary64 domain, subnormal results included,
-    /// with no `libm` dependency. The largest error found is `0.502 ULP`.
-    pub fn exp_certified(x: f64) -> f64 => crate::quick::exp, else exp_inline;
+    /// Exponential `exp(x)` over the full binary64 domain, subnormal results included, rounded
+    /// correctly, with no `libm` dependency.
+    ///
+    /// One argument in 290 is too close to the middle between two numbers for the
+    /// double-double sum. Its result comes from 128-bit integers, and so does a subnormal one.
+    pub fn exp_certified(x: f64) -> f64 => crate::quick::exp, else exp_correct;
 }
 
 /// `out[i] = exp_certified(xs[i])`, with the same bits.
 ///
 /// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A vector with a NaN, an
 /// element above `706`, or a nonzero result below `exp(-706)` is evaluated element by
-/// element.
+/// element. `exp_certified` replaces a lane whose result is too close to the middle between
+/// two numbers.
 ///
 /// # Panics
 /// If the slices differ in length.

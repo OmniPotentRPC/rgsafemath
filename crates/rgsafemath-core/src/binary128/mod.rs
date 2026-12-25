@@ -42,6 +42,9 @@ mod text;
 mod u256;
 mod wide;
 
+pub(crate) use u256::{U256, widening_mul};
+pub(crate) use wide::div_u256_u128;
+
 /// IEEE 754 binary128 in little-endian limb order.
 ///
 /// `lo` holds significand bits 0 through 63. `hi` holds the sign, the exponent,

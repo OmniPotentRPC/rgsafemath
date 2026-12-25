@@ -26,6 +26,7 @@ compile_error!("feature `par` needs host threads and is not part of a WebAssembl
 
 extern crate alloc;
 
+mod accurate;
 pub mod batchgeom;
 pub mod binary128;
 pub mod centered_crt;

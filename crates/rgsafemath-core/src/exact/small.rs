@@ -4,42 +4,34 @@
 //! `A B` and `C - A B` for small matrices, with a certificate for the rounding of each output.
 //!
 //! For a few rows and columns, what [`certified`](super::certified) prepares takes longer than its
-//! sums. Here a first loop adds up the magnitudes of the products of an output. They give the
-//! power of two at which its [`Raised`] sum starts, and nothing else has to be known.
+//! sums. Here a first loop adds up the magnitudes of the products of each output. They give the
+//! power of two at which its [`Raised`] sum starts, however far apart the entries are, and nothing
+//! else has to be known.
 //!
-//! If a certificate is missing, all outputs get sums of three parts. The last digits of the
-//! entries then tell which of these sums are exact, so that zeros and ties are certain as well.
-//! What is left after that needs one of the ways for products of any size.
+//! If the two ends of a sum differ, the last digits of the entries tell whether it has an error at
+//! all. That is how zeros and ties get their certificates. If this does not help, all outputs start
+//! again with sums of three parts. What is left after that needs one of the ways for products of
+//! any size.
 
-use super::certified::{POWER, inverse_digit, inverse_digits};
+use super::certified::{POWER, inverse_digits};
+use super::is_nonzero;
 use crate::lanes::Lanes;
 use crate::lanes::packed::{Eight, Four, Job, dispatch, fused};
 use crate::lanes::raised::{Errors, Raised, Scale};
 use core::mem::MaybeUninit;
 
 /// The largest number of rows, of inner indices and of columns.
-const MOST: usize = 16;
+const MOST: usize = 32;
 
 /// `2^-400`. The product of two numbers that are not smaller is far above the smallest numbers.
 const TINY: f64 = f64::from_bits((1023 - 400) << 52);
 
-fn is_small([m, k, n]: [usize; 3]) -> bool {
-    (1..=MOST).contains(&m) && (2..=MOST).contains(&k) && (1..=MOST).contains(&n) && fused()
-}
-
 /// `A B` with each output correctly rounded. If the matrices are not small, if an entry is not
 /// finite, or if an output is not certain, the result is `false` and nothing is written.
 pub(crate) fn product((a, b): (&[f64], &[f64]), sizes: [usize; 3], out: &mut [f64]) -> bool {
-    let terms = Terms {
-        a,
-        b,
-        c: None,
-        sign: 1.0,
-        sizes,
-    };
+    let terms = Terms::new((a, b, None), 1.0, sizes);
     is_small(sizes)
-        && (dispatch(Small::<false, false>(terms, &mut *out))
-            || dispatch(Small::<true, true>(terms, out)))
+        && (dispatch(Small::<false>(terms, &mut *out)) || dispatch(Small::<true>(terms, out)))
 }
 
 /// `C - A B` in the same way as [`product`].
@@ -48,20 +40,16 @@ pub(super) fn residual(
     sizes: [usize; 3],
     out: &mut [f64],
 ) -> bool {
-    let terms = Terms {
-        a,
-        b,
-        c: Some(c),
-        sign: -1.0,
-        sizes,
-    };
-    // The entry of `C` often cancels almost all of the products.
-    is_small(sizes)
-        && (dispatch(Small::<true, false>(terms, &mut *out))
-            || dispatch(Small::<true, true>(terms, out)))
+    // The entries of `C` often cancel most of the products, and then two parts are not enough.
+    let terms = Terms::new((a, b, Some(c)), -1.0, sizes);
+    is_small(sizes) && dispatch(Small::<true>(terms, out))
 }
 
-/// The outputs are `sign (A B - C)`.
+fn is_small([m, k, n]: [usize; 3]) -> bool {
+    (1..=MOST).contains(&m) && (2..=MOST).contains(&k) && (1..=MOST).contains(&n) && fused()
+}
+
+/// The outputs are `sign (A B - C)`, for `m` rows, `k` inner indices and `n` columns.
 #[derive(Clone, Copy)]
 struct Terms<'a> {
     a: &'a [f64],
@@ -69,13 +57,152 @@ struct Terms<'a> {
     c: Option<&'a [f64]>,
     sign: f64,
     sizes: [usize; 3],
+    /// All matrices are stored by columns, and not by rows.
+    by_columns: bool,
 }
 
-/// Computes all outputs with sums of `THREE` parts or of two, and with or without a look at the
-/// last `DIGITS` of the entries.
-struct Small<'a, const THREE: bool, const DIGITS: bool>(Terms<'a>, &'a mut [f64]);
+impl<'a> Terms<'a> {
+    fn new(
+        (a, b, c): (&'a [f64], &'a [f64], Option<&'a [f64]>),
+        sign: f64,
+        sizes: [usize; 3],
+    ) -> Self {
+        Self {
+            a,
+            b,
+            c,
+            sign,
+            sizes,
+            by_columns: false,
+        }
+    }
 
-/// Vectors for `N` neighbouring columns.
+    /// The same for the transposed outputs, which are the product of `B` and `A`, transposed.
+    #[inline(always)]
+    fn transposed(self) -> Self {
+        let [m, k, n] = self.sizes;
+        Self {
+            a: self.b,
+            b: self.a,
+            sizes: [n, k, m],
+            by_columns: !self.by_columns,
+            ..self
+        }
+    }
+
+    /// Where the entries of a matrix are.
+    #[inline(always)]
+    fn places(&self, rows: usize, columns: usize) -> Places {
+        if self.by_columns {
+            Places {
+                row: 1,
+                column: rows,
+            }
+        } else {
+            Places {
+                row: columns,
+                column: 1,
+            }
+        }
+    }
+}
+
+/// How far apart the entries of a matrix are.
+#[derive(Clone, Copy)]
+struct Places {
+    /// From one row to the next.
+    row: usize,
+    /// From one column to the next.
+    column: usize,
+}
+
+impl Places {
+    #[inline(always)]
+    fn of(self, i: usize, j: usize) -> usize {
+        i * self.row + j * self.column
+    }
+
+    /// `N` neighbours in a row, from the entry in row `i` and column `j` on. After the end of the
+    /// row come any other entries.
+    #[inline(always)]
+    fn neighbours<const N: usize>(self, matrix: &[f64], i: usize, j: usize) -> [f64; N] {
+        let from = &matrix[self.of(i, j)..];
+        if self.column == 1
+            && let Some(neighbours) = from.first_chunk()
+        {
+            return *neighbours;
+        }
+        let mut neighbours = [from[0]; N];
+        for (x, from) in neighbours.iter_mut().zip(from.chunks(self.column)) {
+            *x = from[0];
+        }
+        neighbours
+    }
+
+    /// Writes `N` neighbours. Those after the end of the row take the place of other entries, which
+    /// are in later rows and in the first columns.
+    #[inline(always)]
+    fn write<V: Columns<N>, const N: usize>(
+        self,
+        neighbours: V,
+        matrix: &mut [f64],
+        i: usize,
+        j: usize,
+    ) {
+        let to = &mut matrix[self.of(i, j)..];
+        if self.column == 1
+            && let Some(to) = to.first_chunk_mut()
+        {
+            neighbours.store(to);
+            return;
+        }
+        let mut numbers = [0.0; N];
+        neighbours.store(&mut numbers);
+        for (to, x) in to.chunks_mut(self.column).zip(numbers) {
+            to[0] = x;
+        }
+    }
+}
+
+/// Computes all outputs with sums of `THREE` parts or of two.
+struct Small<'a, const THREE: bool>(Terms<'a>, &'a mut [f64]);
+
+impl<const THREE: bool> Job for Small<'_, THREE> {
+    /// Whether every output has a certificate. If not, nothing is written.
+    type Out = bool;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> bool {
+        let Self(mut terms, out) = self;
+        let wide = E::REGISTERS >= 32;
+        // Outputs in a column are neighbours in the transposed product.
+        let [m, _, n] = terms.sizes;
+        let lanes = if wide { 8 } else { 4 };
+        if 2 * n * m.div_ceil(lanes) <= m * n.div_ceil(lanes) {
+            terms = terms.transposed();
+        }
+        // Several rows of outputs, so that none of them waits for its own sums, and not more of
+        // them than there are registers.
+        if terms.sizes[2] <= 4 {
+            if THREE {
+                compute::<E::Half, 4, THREE, 2>(terms, out)
+            } else {
+                compute::<E::Half, 4, THREE, 4>(terms, out)
+            }
+        } else if wide {
+            if THREE {
+                compute::<E, 8, THREE, 2>(terms, out)
+            } else {
+                compute::<E, 8, THREE, 4>(terms, out)
+            }
+        } else if THREE {
+            compute::<E, 8, THREE, 1>(terms, out)
+        } else {
+            compute::<E, 8, THREE, 2>(terms, out)
+        }
+    }
+}
+
+/// Vectors for `N` neighbours in a row.
 trait Columns<const N: usize>: Lanes {
     fn load(from: &[f64; N]) -> Self;
     fn store(self, to: &mut [f64; N]);
@@ -128,137 +255,222 @@ impl<T: Copy, const N: usize> Few<T, N> {
         }
     }
 
+    /// Adds the value only if `really` is true. There must be room for it in any case.
     #[inline(always)]
-    fn push(&mut self, value: T) {
+    fn push_if(&mut self, really: bool, value: T) {
         self.values[self.len] = MaybeUninit::new(value);
-        self.len += 1;
+        self.len += usize::from(really);
     }
 
     #[inline(always)]
     fn values(&self) -> &[T] {
-        // Safety: `push` has written the first `len` values.
+        // Safety: every value was written before it was counted.
         unsafe { core::slice::from_raw_parts(self.values.as_ptr().cast(), self.len) }
     }
 }
 
-/// The first `N` numbers. The last one takes the place of those that are missing.
+/// Neighbours in a row of `B`.
+#[derive(Clone, Copy)]
+struct RowOfB<V> {
+    /// How far the entry of `A` that they meet is from the first one in its row.
+    of_a: usize,
+    entries: V,
+    magnitudes: V,
+}
+
+/// `N` neighbouring columns of the outputs.
+struct Strip<'a, V, const N: usize> {
+    terms: Terms<'a>,
+    errors: Errors,
+    first: usize,
+    /// Without rows that have only zeros in these columns.
+    rows_b: &'a [RowOfB<V>],
+    /// One divided by the last digits of the columns of `B`. Nothing until somebody needs them.
+    digits: Option<V>,
+    /// The sign bits tell that no sum of magnitudes is below `TINY^2`.
+    large: V,
+}
+
+impl<V: Columns<N>, const N: usize> Strip<'_, V, N> {
+    /// Adds the outputs in `R` rows to `outputs`. Returns whether all of them have a certificate.
+    ///
+    /// Every loop over these rows has a constant number of steps. Only then do the sums stay in
+    /// registers alone.
+    #[inline(always)]
+    fn tile<const THREE: bool, const R: usize, const O: usize>(
+        &mut self,
+        row: usize,
+        outputs: &mut Few<V, O>,
+    ) -> bool {
+        let Terms { a, c, sign, .. } = self.terms;
+        let [m, k, n] = self.terms.sizes;
+        let (of_a, of_c) = (self.terms.places(m, k), self.terms.places(m, n));
+        let (mut rows_a, mut entries) = ([a; R], [[0.0; N]; R]);
+        for r in 0..R {
+            rows_a[r] = &a[of_a.of(row + r, 0)..];
+            if let Some(c) = c {
+                entries[r] = of_c.neighbours(c, row + r, self.first);
+            }
+        }
+
+        let mut magnitudes = [V::splat(0.0); R];
+        for r in 0..R {
+            magnitudes[r] = V::load(&entries[r]).abs();
+        }
+        for b in self.rows_b {
+            for r in 0..R {
+                let a = V::splat(rows_a[r][b.of_a]).abs();
+                magnitudes[r] = a.fma(b.magnitudes, magnitudes[r]);
+            }
+        }
+        let mut scales = [Scale::new(magnitudes[0], self.errors); R];
+        let mut sums = [Raised::<V, THREE>::new(scales[0]); R];
+        for r in 0..R {
+            let small = magnitudes[r].sub_bits((TINY * TINY).to_bits());
+            self.large = self.large.and_not(small);
+            // This is more than four times the sum, in spite of its rounding errors.
+            let top = (V::splat(10.0) * magnitudes[r]).and(V::splat_bits(POWER));
+            scales[r] = Scale::new(top, self.errors);
+            sums[r] = Raised::new(scales[r]);
+            if c.is_some() {
+                sums[r] = sums[r].add_product(V::load(&entries[r]), V::splat(-1.0));
+            }
+        }
+        for b in self.rows_b {
+            for r in 0..R {
+                sums[r] = sums[r].add_product(V::splat(rows_a[r][b.of_a]), b.entries);
+            }
+        }
+
+        let (sign, zero) = (V::splat(sign), V::splat(0.0));
+        let (mut tile, mut open) = ([zero; R], false);
+        for r in 0..R {
+            let [low, high] = sums[r].ends(scales[r]);
+            let (output, differ) = low.fma(sign, zero).agree(high.fma(sign, zero));
+            tile[r] = output;
+            open |= differ;
+        }
+        if open {
+            open = false;
+            let of_b = self.digits();
+            for r in 0..R {
+                let of_a = inverse_digits(self.rows_b.iter().map(|b| [rows_a[r][b.of_a]]));
+                let of_c = V::load(&inverse_digits([entries[r]].into_iter()));
+                let inverse = V::splat(of_a[0]).fma(of_b, of_c);
+                let [low, high] = sums[r].ends(scales[r].unless_exact(inverse));
+                let (output, differ) = low.fma(sign, zero).agree(high.fma(sign, zero));
+                tile[r] = output;
+                open |= differ;
+            }
+        }
+        for output in &tile {
+            outputs.push_if(true, *output);
+        }
+        !open
+    }
+
+    /// See [`inverse_digits`].
+    #[inline(always)]
+    fn digits(&mut self) -> V {
+        if let Some(digits) = self.digits {
+            return digits;
+        }
+        let Terms { b, sizes, .. } = self.terms;
+        let of_b = self.terms.places(sizes[1], sizes[2]);
+        let rows = (0..sizes[1]).map(|t| of_b.neighbours(b, t, self.first));
+        let digits = V::load(&inverse_digits(rows));
+        self.digits = Some(digits);
+        digits
+    }
+}
+
+/// Whether every number is zero, or finite and at least [`TINY`].
 #[inline(always)]
-fn start_of<const N: usize>(from: &[f64]) -> [f64; N] {
-    match from.first_chunk() {
-        Some(start) => *start,
-        None => core::array::from_fn(|j| from[j.min(from.len() - 1)]),
+fn are_usual<V: Columns<N>, const N: usize>(numbers: &[f64]) -> bool {
+    let one_row = Places { row: 0, column: 1 };
+    let mut all = V::splat_bits(u64::MAX);
+    for at in (0..numbers.len()).step_by(N) {
+        let x = V::load(&one_row.neighbours(numbers, 0, at)).abs();
+        // Below `TINY` the first difference has a sign, and the second one has it only for a zero.
+        let tiny = x.sub_bits(TINY.to_bits()).and_not(x.sub_bits(1));
+        all = all.and(x.abs_within(f64::MAX)).and_not(tiny);
     }
+    all.all_negative()
 }
 
-/// Whether every number is zero or at least [`TINY`].
-fn none_is_tiny(numbers: &[f64]) -> bool {
-    // Zero comes last in this order.
-    let place = |x: f64| (x.to_bits() << 1).wrapping_sub(1);
-    let fold = |all, x: &f64| all & (place(*x) >= place(TINY));
-    numbers.iter().fold(true, fold)
-}
+/// Computes all outputs in vectors of `N` neighbours, up to `R` rows at a time. Returns whether all
+/// of them have a certificate, and writes them only then.
+#[inline(always)]
+fn compute<V: Columns<N>, const N: usize, const THREE: bool, const R: usize>(
+    terms: Terms,
+    out: &mut [f64],
+) -> bool {
+    let Terms { a, b, c, .. } = terms;
+    let [m, k, n] = terms.sizes;
+    let (of_a, of_b) = (terms.places(m, k), terms.places(k, n));
+    // The inner indices with an entry in `A` that is not zero.
+    let mut inner = Few::<usize, MOST>::new();
+    for t in 0..k {
+        inner.push_if((0..m).any(|i| is_nonzero(a[of_a.of(i, t)])), t);
+    }
 
-impl<const THREE: bool, const DIGITS: bool> Job for Small<'_, THREE, DIGITS> {
-    /// Whether every output has a certificate.
-    type Out = bool;
-    #[inline(always)]
-    fn run<E: Eight>(self) -> bool {
-        let [_, _, n] = self.0.sizes;
-        if n <= 4 {
-            self.compute::<E::Half, 4>()
-        } else {
-            self.compute::<E, 8>()
+    let mut all = inner.values().len() == k;
+    let mut large = V::splat_bits(u64::MAX);
+    let mut outputs = Few::<V, { MOST * MOST / 8 }>::new();
+    for first in (0..n.div_ceil(N)).rev().map(|strip| N * strip) {
+        let mut rows_b = Few::<RowOfB<V>, MOST>::new();
+        for &t in inner.values() {
+            let entries = V::load(&of_b.neighbours(b, t, first));
+            let magnitudes = entries.abs();
+            let row = RowOfB {
+                of_a: of_a.of(0, t),
+                entries,
+                magnitudes,
+            };
+            // Only a zero becomes a negative number.
+            rows_b.push_if(!magnitudes.sub_bits(1).all_negative(), row);
+        }
+        all &= rows_b.values().len() == k;
+        let mut strip = Strip {
+            terms,
+            errors: Errors::new::<THREE>(k + 1, k + 1, 1),
+            first,
+            rows_b: rows_b.values(),
+            digits: None,
+            large,
+        };
+        let mut row = 0;
+        while row < m {
+            let (certain, taken) = match m - row {
+                left if left >= R => (strip.tile::<THREE, R, _>(row, &mut outputs), R),
+                2 | 3 if R > 2 => (strip.tile::<THREE, 2, _>(row, &mut outputs), 2),
+                _ => (strip.tile::<THREE, 1, _>(row, &mut outputs), 1),
+            };
+            if !certain {
+                return false;
+            }
+            row += taken;
+        }
+        large = strip.large;
+    }
+    // A product can be too small for the sum of the magnitudes, and then its output is not certain.
+    // What is left out can meet an entry that is not finite.
+    if !(all && large.all_negative()) {
+        let matrices = [a, b, c.unwrap_or(&[])];
+        for matrix in matrices {
+            if !are_usual::<V, N>(matrix) {
+                return false;
+            }
         }
     }
-}
 
-impl<const THREE: bool, const DIGITS: bool> Small<'_, THREE, DIGITS> {
-    #[inline(always)]
-    fn compute<V: Columns<N>, const N: usize>(self) -> bool {
-        let Self(
-            Terms {
-                a,
-                b,
-                c,
-                sign,
-                sizes,
-            },
-            out,
-        ) = self;
-        let [m, k, n] = sizes;
-        let with_c = c.is_some();
-        let (zero, sign) = (V::splat(0.0), V::splat(sign));
-        let errors = Errors::new::<THREE>(k + 1, k + 1, 1);
-        let mut outputs = Few::<V, { 2 * MOST }>::new();
-        // Its sign bits tell that no sum of magnitudes is below `TINY^2`.
-        let mut large = V::splat_bits(u64::MAX);
-
-        // Where a row has too few columns for a vector, the next lanes belong to the next row.
-        for first in (0..n.div_ceil(N)).rev().map(|group| N * group) {
-            let mut rows_b = Few::<[V; 2], MOST>::new();
-            for t in 0..k {
-                let b = V::load(&start_of(&b[t * n + first..]));
-                rows_b.push([b, b.abs()]);
-            }
-            let rows_b = rows_b.values();
-            let mut of_b = zero;
-            if DIGITS {
-                let rows = (0..k).map(|t| start_of(&b[t * n + first..]));
-                of_b = V::load(&inverse_digits(rows));
-            }
-            for i in 0..m {
-                let a = &a[i * k..][..k];
-                let entries = c.map_or([0.0; N], |c| start_of(&c[i * n + first..]));
-                let c = V::load(&entries);
-                let mut magnitudes = c.abs();
-                for (&a, [_, b]) in a.iter().zip(rows_b) {
-                    magnitudes = V::splat(a).abs().fma(*b, magnitudes);
-                }
-                large = large.and_not(magnitudes.sub_bits((TINY * TINY).to_bits()));
-
-                // This is more than four times their sum, in spite of the rounding errors.
-                let top = (V::splat(10.0) * magnitudes).and(V::splat_bits(POWER));
-                let mut scale = Scale::new(top, errors);
-                let mut sum = Raised::<V, THREE>::new(scale);
-                if with_c {
-                    sum = sum.add_product(c, V::splat(-1.0));
-                }
-                for (&a, [b, _]) in a.iter().zip(rows_b) {
-                    sum = sum.add_product(V::splat(a), *b);
-                }
-                if DIGITS {
-                    let of_c = V::load(&inverse_digits([entries].into_iter()));
-                    scale = scale.unless_exact(V::splat(inverse_digit(a)).fma(of_b, of_c));
-                }
-                let [low, high] = sum.ends(scale);
-                let (output, open) = low.fma(sign, zero).agree(high.fma(sign, zero));
-                if open {
-                    return false;
-                }
-                outputs.push(output);
-            }
+    let (places, mut outputs) = (terms.places(m, n), outputs.values().iter());
+    for first in (0..n.div_ceil(N)).rev().map(|strip| N * strip) {
+        for (row, output) in (0..m).zip(&mut outputs) {
+            places.write(*output, out, row, first);
         }
-        // Without tiny entries, a smaller sum of magnitudes is that of an output without products.
-        if !large.all_negative() && ![a, b, c.unwrap_or(&[])].into_iter().all(none_is_tiny) {
-            return false;
-        }
-
-        // The lanes for the next row are written first, and its own outputs take their place.
-        let mut outputs = outputs.values().iter();
-        for first in (0..n.div_ceil(N)).rev().map(|group| N * group) {
-            for (i, output) in (0..m).zip(&mut outputs) {
-                let out = &mut out[i * n + first..];
-                if let Some(out) = out.first_chunk_mut() {
-                    output.store(out);
-                } else {
-                    let mut last = [0.0; N];
-                    output.store(&mut last);
-                    out.iter_mut().zip(last).for_each(|(out, x)| *out = x);
-                }
-            }
-        }
-        true
     }
+    true
 }
 
 #[cfg(test)]
@@ -272,30 +484,44 @@ mod tests {
     /// Bits that no output has.
     const UNTOUCHED: f64 = f64::from_bits(0x7ff8_0000_dead_beef);
 
-    /// The outputs after a call, and whether they have their certificates.
-    #[derive(Clone, Copy)]
-    struct Outputs<'a, const THREE: bool, const DIGITS: bool>(Terms<'a>);
+    fn is_untouched(out: &[f64]) -> bool {
+        out.iter().all(|x| x.to_bits() == UNTOUCHED.to_bits())
+    }
 
-    impl<const THREE: bool, const DIGITS: bool> Job for Outputs<'_, THREE, DIGITS> {
-        type Out = (bool, Vec<u64>);
+    /// All outputs, if they are certain.
+    #[derive(Clone, Copy)]
+    struct Outputs<'a, const THREE: bool>(Terms<'a>);
+
+    impl<const THREE: bool> Job for Outputs<'_, THREE> {
+        type Out = Option<Vec<f64>>;
         #[inline(always)]
         fn run<E: Eight>(self) -> Self::Out {
             let [m, _, n] = self.0.sizes;
             let mut out = vec![UNTOUCHED; m * n];
-            let done = Small::<THREE, DIGITS>(self.0, &mut out).run::<E>();
-            (done, out.iter().map(|x| x.to_bits()).collect())
+            let done = Small::<THREE>(self.0, &mut out).run::<E>();
+            assert!(done || is_untouched(&out));
+            done.then_some(out)
         }
     }
 
+    /// Checks the outputs with every kind of vector, and returns whether all of them are certain.
+    fn certain<const THREE: bool>(terms: Terms, want: &[f64], what: &str) -> bool {
+        let results = on_every_isa(Outputs::<THREE>(terms));
+        for (isa, out) in &results {
+            let Some(out) = out else { continue };
+            let same = out
+                .iter()
+                .zip(want)
+                .all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(same, "{isa}, {what}: {out:e?}, not {want:e?}");
+        }
+        results.iter().all(|(_, out)| out.is_some())
+    }
+
     /// The outputs from big integers.
-    fn exact(terms: &Terms) -> Vec<u64> {
-        let Terms {
-            a,
-            b,
-            c,
-            sign,
-            sizes: [_, k, n],
-        } = *terms;
+    fn exact(terms: &Terms) -> Vec<f64> {
+        let Terms { a, b, c, sign, .. } = *terms;
+        let [_, k, n] = terms.sizes;
         let mut out = Vec::new();
         for (i, row) in a.chunks_exact(k).enumerate() {
             let left = [row, &[c.map_or(0.0, |_| -1.0)]].concat();
@@ -303,29 +529,10 @@ mod tests {
                 let column = b[j..].iter().step_by(n).map(|b| sign * b);
                 let entry = c.map_or(0.0, |c| sign * c[i * n + j]);
                 let right: Vec<f64> = column.chain([entry]).collect();
-                out.push(exact_dot_f64(&left, &right).to_bits());
+                out.push(exact_dot_f64(&left, &right));
             }
         }
         out
-    }
-
-    /// Checks a call on every kind of vector, and returns whether the outputs are certain.
-    fn certain<const THREE: bool, const DIGITS: bool>(
-        terms: Terms,
-        want: &[u64],
-        what: &str,
-    ) -> bool {
-        let results = on_every_isa(Outputs::<THREE, DIGITS>(terms));
-        for (isa, (done, out)) in &results {
-            assert_eq!(*done, results[0].1.0, "{isa}, {what}");
-            if *done {
-                assert_eq!(out, want, "{isa}, {what}");
-            } else {
-                let untouched = |x: &u64| *x == UNTOUCHED.to_bits();
-                assert!(out.iter().all(untouched), "{isa}, {what}");
-            }
-        }
-        results[0].1.0
     }
 
     const KINDS: usize = 9;
@@ -334,17 +541,17 @@ mod tests {
         let entry = |_| {
             let zero = bits.next() % 3 == 0;
             match kind {
-                // Ordinary numbers.
+                // Numbers of similar size, and any others.
                 0 => bits.number(2),
-                1 => bits.number(20),
+                1 => bits.number(200),
                 // Integers, whose products often cancel each other.
                 2 => (bits.next() % 9) as f64 - 4.0,
-                // Many zeros of both signs.
+                // Zeros of both signs, few or many of them.
                 3 if zero => 0.0 * bits.number(1),
-                3 => bits.number(5),
-                // Numbers with one digit.
-                4 => ldexp_f64(1.0, (bits.next() % 80) as i32 - 40),
-                5 => bits.number(200),
+                4 if bits.next() % 8 != 0 => 0.0 * bits.number(1),
+                3 | 4 => bits.number(5),
+                // Numbers with a single digit.
+                5 => ldexp_f64(1.0, (bits.next() % 80) as i32 - 40),
                 // Products around the smallest numbers.
                 6 if zero => 0.0,
                 6 => bits.number(20) * ldexp_f64(1.0, -540),
@@ -359,97 +566,61 @@ mod tests {
     #[test]
     fn every_output_is_the_exact_sum_rounded_once() {
         let mut bits = Bits(11);
-        // For every kind of operand, and for `A B`, for `C - A B` with the rounded product, with any
-        // `C` and with zeros: how many products the first and the second call decide, and how many
-        // they leave.
-        let mut counts = [[[0; 3]; KINDS]; 4];
-        for case in 0..150 * KINDS {
-            let mut size = |least: u64| (least + bits.next() % (17 - least)) as usize;
-            let mut sizes = [size(1), size(2), size(1)];
-            if case / KINDS % 3 == 0 {
-                sizes = sizes.map(|size| 2 + size % 3);
-            }
-            let ([m, k, n], kind) = (sizes, case % KINDS);
+        // How many products of each kind are left after sums of two and of three parts. Then the
+        // same for `C - A B`, always with three parts, where `C` is the rounded product, or any
+        // matrix, or zero.
+        let mut left = [[0; KINDS]; 5];
+        for case in 0..200 * KINDS {
+            let most = if case % 10 == 0 { MOST } else { 10 };
+            let mut size = |least: usize| least + bits.next() as usize % (most + 1 - least);
+            let (sizes, kind) = ([size(1), size(2), size(1)], case % KINDS);
+            let [m, k, n] = sizes;
             let (a, b) = (
                 operand(&mut bits, m * k, kind),
                 operand(&mut bits, k * n, kind),
             );
-            let (a, b) = (a.as_slice(), b.as_slice());
-            let product = Terms {
-                a,
-                b,
-                c: None,
-                sign: 1.0,
-                sizes,
-            };
+            let product = Terms::new((&a, &b, None), 1.0, sizes);
             let want = exact(&product);
             let what = alloc::format!("{sizes:?}, kind {kind}");
-            let first = certain::<false, false>(product, &want, &what);
-            let second = certain::<true, true>(product, &want, &what);
-            let count = |counts: &mut [i32; 3], [first, second]: [bool; 2]| {
-                counts[if first { 0 } else { 2 - usize::from(second) }] += 1;
-            };
-            count(&mut counts[0][kind], [first, second]);
+            left[0][kind] += i32::from(!certain::<false>(product, &want, &what));
+            left[1][kind] += i32::from(!certain::<true>(product, &want, &what));
 
-            let rounded: Vec<f64> = want.iter().map(|&x| f64::from_bits(x)).collect();
-            let any = operand(&mut bits, m * n, kind);
-            let zeros = vec![-0.0; m * n];
-            for (which, c) in [rounded, any, zeros].iter().enumerate() {
-                if !c.iter().all(|c| c.is_finite()) {
-                    continue;
+            let some = [want, operand(&mut bits, m * n, kind), vec![-0.0; m * n]];
+            for (c, left) in some.iter().zip(&mut left[2..]) {
+                if c.iter().all(|c| c.is_finite()) {
+                    let residual = Terms::new((&a, &b, Some(c)), -1.0, sizes);
+                    let want = exact(&residual);
+                    let what = alloc::format!("{what}, less {c:e?}");
+                    left[kind] += i32::from(!certain::<true>(residual, &want, &what));
                 }
-                let residual = Terms {
-                    c: Some(c.as_slice()),
-                    sign: -1.0,
-                    ..product
-                };
-                let (want, what) = (exact(&residual), alloc::format!("{what}, C {which}"));
-                let first = certain::<true, false>(residual, &want, &what);
-                let second = certain::<true, true>(residual, &want, &what);
-                count(&mut counts[1 + which][kind], [first, second]);
             }
         }
-        for (which, counts) in counts.iter().enumerate() {
-            let [ordinary, near, integers, sparse, digits, _, _, huge, _] = counts;
-            // The first call is enough for numbers of similar size, with or without zeros.
-            for [_, second, left] in [ordinary, near, sparse] {
-                assert!(*second <= 2 && *left == 0, "{which}: {counts:?}");
-            }
-            // The second one is there for zeros and ties.
-            for [_, second, left] in [integers, digits] {
-                assert!(*second > 5 && *left == 0, "{which}: {counts:?}");
-            }
-            assert!(huge[2] > 5 || which > 0, "{which}: {counts:?}");
+        for (which, left) in left.iter().enumerate() {
+            // Two parts are enough for all numbers of similar size, for integers and for zeros.
+            assert_eq!(left[..5], [0; 5], "{which}");
+            // They are often not enough for a tie with a digit that is far away.
+            assert!(which == 0 || left[5] < 20, "{which}: {left:?}");
         }
-    }
-
-    #[test]
-    fn larger_matrices_and_single_products_are_left() {
-        for sizes in [[17, 2, 2], [2, 17, 2], [2, 2, 17], [2, 1, 2]] {
-            let [m, k, n] = sizes;
-            let (a, b, mut out) = (vec![1.0; m * k], vec![1.0; k * n], vec![UNTOUCHED; m * n]);
-            assert!(!product((&a, &b), sizes, &mut out));
-            assert!(!residual((&a, &b, &vec![1.0; m * n]), sizes, &mut out));
-            assert!(out.iter().all(|x| x.to_bits() == UNTOUCHED.to_bits()));
-        }
+        assert!(left[0][5] > 5 && left[0][7] > 20, "{left:?}");
     }
 
     #[test]
     fn entries_that_are_not_finite_leave_everything_as_it_is() {
         for x in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
-            for n in [1, 3, 4, 5, 8, 11] {
-                let (a, b, c) = (vec![0.0; 6], vec![0.0; 3 * n], vec![0.0; 2 * n]);
-                for at in 0..6 + 5 * n {
-                    let (mut a, mut b, mut c) = (a.clone(), b.clone(), c.clone());
-                    let mut all = a.iter_mut().chain(&mut b).chain(&mut c);
-                    *all.nth(at).unwrap() = x;
-                    let sizes = [2, 3, n];
-                    let mut out = vec![UNTOUCHED; 2 * n];
-                    assert!(!residual((&a, &b, &c), sizes, &mut out));
-                    if at < 6 + 3 * n {
-                        assert!(!product((&a, &b), sizes, &mut out));
+            for (m, n) in [(2, 1), (2, 3), (2, 5), (3, 11), (9, 1), (17, 2)] {
+                let (len_a, len_b) = (3 * m, 3 * n);
+                for at in 0..len_a + len_b + m * n {
+                    // It meets other numbers, or nothing but zeros.
+                    for y in [0.0, 1.0] {
+                        let mut all = vec![y; len_a + len_b + m * n];
+                        all[at] = x;
+                        let (a, rest) = all.split_at(len_a);
+                        let (b, c) = rest.split_at(len_b);
+                        let mut out = vec![UNTOUCHED; m * n];
+                        assert!(!residual((a, b, c), [m, 3, n], &mut out));
+                        assert!(at >= len_a + len_b || !product((a, b), [m, 3, n], &mut out));
+                        assert!(is_untouched(&out));
                     }
-                    assert!(out.iter().all(|x| x.to_bits() == UNTOUCHED.to_bits()));
                 }
             }
         }
@@ -461,11 +632,24 @@ mod tests {
         let tiny = ldexp_f64(1.0, -600);
         let mut out = [UNTOUCHED; 2];
         for a in [[tiny, 0.0], [tiny, tiny]] {
-            let done = product((&a, &[tiny, 0.0, 0.0, 0.0]), [1, 2, 2], &mut out);
-            assert!(!done && out[0].to_bits() == UNTOUCHED.to_bits());
+            assert!(!product((&a, &[tiny, 0.0, 0.0, 0.0]), [1, 2, 2], &mut out));
+            assert!(is_untouched(&out));
         }
         // Without such a product, zeros of any sign give a zero.
         let done = product((&[-0.0, 1.0], &[1.0, -1.0, -0.0, 0.0]), [1, 2, 2], &mut out);
-        assert_eq!((done, out.map(f64::to_bits)), (fused(), [0; 2]));
+        assert!(done == fused() && (!done || out.map(f64::to_bits) == [0; 2]));
+    }
+
+    #[test]
+    fn larger_matrices_and_single_products_are_left() {
+        const MORE: usize = MOST + 1;
+        for sizes in [[MORE, 2, 2], [2, MORE, 2], [2, 2, MORE], [2, 1, 2]] {
+            let [m, k, n] = sizes;
+            let (a, b, c) = (vec![1.0; m * k], vec![1.0; k * n], vec![1.0; m * n]);
+            let mut out = vec![UNTOUCHED; m * n];
+            assert!(!product((&a, &b), sizes, &mut out));
+            assert!(!residual((&a, &b, &c), sizes, &mut out));
+            assert!(is_untouched(&out));
+        }
     }
 }

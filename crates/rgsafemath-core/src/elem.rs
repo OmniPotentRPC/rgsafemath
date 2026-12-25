@@ -361,21 +361,19 @@ fn ln_dd_lanes<L: Lanes>(x: L) -> (L, L) {
     ln_tail(t_hi, t_lo, r)
 }
 
-/// `ln(x + x_lo)` as an unevaluated sum, for a normal `x > 0` and `|x_lo| <= 2^-44 x`. The
-/// absolute error of the part that is not in the table is about `2^-75`.
+/// `ln(1 + t + t_lo)` as an unevaluated sum, for `t > -1 + 2^-40` and `|t_lo| <= 2^-44 |t|`. The
+/// absolute error is about `2^-75`, and next to 0 the relative error is as small.
 #[inline(always)]
-pub(crate) fn ln_of_dd_lanes<L: Lanes>(x: L, x_lo: L) -> (L, L) {
-    let (t, t_lo, r, q) = ln_reduce_lanes(x, L::splat_bits(0));
-    let r_lo = x_lo * q;
-    let (hi, lo) = ln_tail(t, t_lo, r);
+pub(crate) fn ln1p_dd_lanes<L: Lanes>(t: L, t_lo: L) -> (L, L) {
+    const TWO_M8: f64 = 1.0 / 256.0;
+    let (x, x_err) = two_sum(L::splat(1.0), t);
+    let (l, l_lo, r, q) = ln_reduce_lanes(x, L::splat_bits(0));
+    // The table has ln(1) = 0 next to 1, where `t` itself keeps the digits that `x` loses.
+    let near = t.abs_within(TWO_M8).shr_bits::<63>();
+    let r = L::blend(near, r, t);
+    let r_lo = L::blend(near, (x_err + t_lo) * q, t_lo);
+    let (hi, lo) = ln_tail(l, l_lo, r);
     (hi, lo + (r_lo - r_lo * r))
-}
-
-/// `ln(1 + t + t_lo)` as an unevaluated sum, for `|t| <= 2^-7` and `|t_lo| <= 2^-44 |t|`.
-#[inline(always)]
-pub(crate) fn ln1p_small_lanes<L: Lanes>(t: L, t_lo: L) -> (L, L) {
-    let (hi, lo) = ln_tail(L::splat(0.0), L::splat(0.0), t);
-    (hi, lo + (t_lo - t_lo * t))
 }
 
 /// `ln(x)` for finite `x > 0`. The operations are those of [`ln_dd`], one lane at a time.
@@ -429,7 +427,8 @@ pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
 #[inline(always)]
 pub(crate) fn ln1p_dd(t: f64, t_lo: f64) -> (f64, f64) {
     if abs_f64(t) < 0.007_812_5 {
-        return ln1p_small_lanes(t, t_lo);
+        let (hi, lo) = ln_tail(0.0, 0.0, t);
+        return (hi, lo + (t_lo - t_lo * t));
     }
     let (s, s_lo) = two_sum(1.0, t);
     let (hi, lo) = ln_dd(s);

@@ -48,7 +48,8 @@
 //! combined by hand, so that their large parts cancel before they are rounded, and a
 //! divided difference gives what is left of its correction series. DiDonato and Morris
 //! (1992, Algorithm 708, <https://doi.org/10.1145/131766.131776>) arrange the terms in the
-//! same way for 14 digits. The recurrence leads a small argument to 8.
+//! same way for 14 digits. Eight steps of the recurrence lead a small argument above 8, and
+//! one vector takes their logarithms.
 //!
 //! **Incomplete beta function.** Each tail has to keep its digits when it is small. For
 //! `b x <= 3`, and for `a < 12` up to the mean, the power series in DiDonato and Morris gives
@@ -95,9 +96,11 @@
 use crate::eft::{fma_dispatch, fma_f64, two_prod_fma};
 use crate::elem::{
     PI_2_HI, abs_f64, copysign_f64, exp_fine_unscaled, exp_inline, expm1_dd, expm1_inline, ln_dd,
-    ln_inline, ln_reduce, ln1p_certified, ln1p_dd, pow2_normal, scale_pow2_exact_or_ro,
+    ln_inline, ln_reduce, ln1p_certified, ln1p_dd, ln1p_dd_lanes, pow2_normal,
+    scale_pow2_exact_or_ro,
 };
-use crate::lanes::{fast_two_sum, two_sum};
+use crate::lanes::packed::{Eight, Job, dispatch};
+use crate::lanes::{Lanes, fast_two_sum, two_sum};
 use crate::siam::sqrt_f64;
 use crate::special::{
     INV_SQRT_PI_HI, abs_sinpi_dd, dd_add, dd_div, dd_mul, erf_ratio_dd, erfcx_pos_dd, exp_minus_dd,
@@ -107,7 +110,7 @@ use crate::special::{
 mod series;
 mod tail;
 use series::{beta_series, gamma_series};
-use tail::{beta_tail_integral, gamma_tail_integral};
+use tail::{beta_tail_integral, gamma_tail_integral, sum_of_lanes};
 
 /// An unevaluated sum `hi + lo`.
 type Dd = (f64, f64);
@@ -693,44 +696,57 @@ fn stirling_correction_drop(c: Dd, s: Dd, h: Dd) -> Dd {
     (first, first_lo + tail)
 }
 
+/// The sum of `ln(1 + a / (b + k))` for `k` from 0 to 7.
+#[derive(Clone, Copy)]
+struct EightSteps {
+    a: f64,
+    b: f64,
+}
+
+impl Job for EightSteps {
+    type Out = Dd;
+
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Dd {
+        let k = E::load(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        let (a, (d, d_lo)) = (E::splat(self.a), two_sum(E::splat(self.b), k));
+        let inverse = E::splat(1.0) / d;
+        let t = a * inverse;
+        let left = (-t).fma(d, a) - t * d_lo;
+        let (l, l_lo) = ln1p_dd_lanes(t, left * inverse);
+        sum_of_lanes(l, l_lo)
+    }
+}
+
 /// `ln Gamma(b) - ln Gamma(a + b)` for `0 < a < 12` and `b >= min(a, 1)`. The large terms
 /// cancel before they are rounded, so the difference keeps its leading digits.
 ///
 /// Stirling's formula gives the difference at `c >= 8`, with its large terms cancelled by
-/// hand. The recurrence leads there from a smaller `b`: with `q = b (b + 1) ... (c - 1)`
-/// and `q + delta` as the same product for `a + b`, `ln(1 + delta / q)` is left to add. No
-/// term of `delta` is negative.
+/// hand. For a smaller `b`, eight steps of the recurrence lead to `c = b + 8`.
 #[inline(always)]
 fn ln_gamma_drop(b: f64, a: f64) -> Dd {
-    let a = (a, 0.0);
     if b > TWO_80 {
         // The next term a (a - 1) / (2 b) is below the last place of a double-double
-        // value of size `a`: `b` exceeds 2^80 and `a` is below 8.
+        // value of size `a`: `b` exceeds 2^80 and `a` is below 12.
         let l = ln_fine((b, 0.0));
-        return dd_mul(a, (-l.0, -l.1));
+        return dd_mul((a, 0.0), (-l.0, -l.1));
     }
-    let mut c = (b, 0.0);
-    let mut q = ONE;
-    let mut delta = (0.0, 0.0);
-    while c.0 < 8.0 {
-        delta = dd_add(dd_mul(delta, dd_add(c, a)), dd_mul(q, a));
-        q = dd_mul(q, c);
-        c = dd_add(c, ONE);
-    }
-    let h = dd_div(a, c);
-    let s = dd_add(c, a);
+    let near = b < 8.0;
+    let c = if near { fast_two_sum(8.0, b) } else { (b, 0.0) };
+    let h = dd_div((a, 0.0), c);
+    let s = dd_add(c, (a, 0.0));
     let (l, l_lo) = ln_fine(c);
     let (m, m_lo) = fast_two_sum(l, -1.0);
     let falling = dd_add(
         dd_mul(dd_add(s, (-0.5, 0.0)), ln1p_fine(h, dd_add(ONE, h))),
-        dd_mul(a, (m, m_lo + l_lo)),
+        dd_mul((a, 0.0), (m, m_lo + l_lo)),
     );
     let drop = dd_sub(stirling_correction_drop(c, s, h), falling);
-    if b >= 8.0 {
-        return drop;
+    if near {
+        dd_add(drop, dispatch(EightSteps { a, b }))
+    } else {
+        drop
     }
-    let ratio = dd_div(delta, q);
-    dd_add(drop, ln1p_fine(ratio, dd_add(ONE, ratio)))
 }
 
 /// `ln(a B(a, b))` for `0 < a < 8` and `a <= b`, which stays finite for `a -> 0`.

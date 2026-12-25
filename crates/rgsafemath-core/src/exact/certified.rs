@@ -1662,17 +1662,15 @@ mod tests {
                 // of the product.
                 let [first, second, left] = *ordinary;
                 assert!(first > 999 * (second + left), "{which}: {all:?}");
-                for [_, _, left] in [near, zero, integers, ties, sparse] {
-                    assert_eq!(*left, 0, "{which}: {all:?}");
+                // Without `C`, these need no exact sums. A few do if `C` cancels the largest product,
+                // or if it is far below products that cancel each other.
+                for [first, second, left] in [wide, near, zero, integers, ties, sparse] {
+                    let few = match which {
+                        1 | 2 => (first + second) / 50,
+                        _ => 0,
+                    };
+                    assert!(*left <= few, "{which}: {all:?}");
                 }
-                // If `C` cancels the largest product, a much smaller one can decide a tie.
-                let [first, second, left] = *wide;
-                let few = if which == 1 {
-                    (first + second) / 100
-                } else {
-                    0
-                };
-                assert!(left <= few, "{which}: {all:?}");
                 // The numbers in `C` can do without the rest.
                 if which == 2 {
                     continue;

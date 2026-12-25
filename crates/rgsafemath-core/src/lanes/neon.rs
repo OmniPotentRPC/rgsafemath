@@ -322,6 +322,24 @@ impl Four for Pair<Neon> {
         let (y, b) = agree(self.1, other.1);
         (Self(x, y), !Self(a, b).all_negative())
     }
+    #[inline(always)]
+    fn from_i32_bits(from: &[u32; 4]) -> Self {
+        unsafe {
+            let x = vreinterpretq_s32_u32(vld1q_u32(from.as_ptr()));
+            let (first, last) = (vmovl_s32(vget_low_s32(x)), vmovl_high_s32(x));
+            Self(Neon(vcvtq_f64_s64(first)), Neon(vcvtq_f64_s64(last)))
+        }
+    }
+    #[inline(always)]
+    fn low_bits(self) -> [u32; 4] {
+        let mut to = [0; 4];
+        unsafe {
+            let first = vreinterpretq_u32_f64(self.0.0);
+            let last = vreinterpretq_u32_f64(self.1.0);
+            vst1q_u32(to.as_mut_ptr(), vuzp1q_u32(first, last));
+        }
+        to
+    }
 }
 
 /// `x` with all bits set in the lanes where `y` is another number, and a mask of the others.

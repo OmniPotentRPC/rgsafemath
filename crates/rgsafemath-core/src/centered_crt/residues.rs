@@ -30,6 +30,8 @@ use core::ops::Range;
 
 #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
 mod amx;
+#[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+mod arm;
 
 /// Lanes in a line, lines in a tile, rows of `A` in a panel and columns of `B` in a group.
 const LANES: usize = 16;
@@ -70,6 +72,10 @@ const _: () = {
     assert!(sum < 1 << 31 && SHORT as u64 * largest * largest + folded < 1 << 31);
 };
 
+/// Whether four numbers that share a lane have no sign in the first factor of [`Sixteen::dots`].
+/// The instructions of x86-64 need that. Those of 64-bit Arm need a sign in both factors.
+const UNSIGNED: bool = cfg!(target_arch = "x86_64");
+
 /// Sixteen lanes of 32 bits. Two signed numbers of 16 bits share a lane, or four of 8 bits.
 trait Sixteen: Copy {
     /// How many numbers share a lane.
@@ -79,9 +85,15 @@ trait Sixteen: Copy {
     fn splat(x: u32) -> Self;
     fn load(from: &Line) -> Self;
     fn store(self, to: &mut Line);
-    /// Adds the products of the numbers that share a lane. They are signed, but those of `x` are
-    /// not if they have eight bits.
+    /// Adds the products of the numbers that share a lane. They are signed, except for four
+    /// numbers of `x` if [`UNSIGNED`] is set.
     fn dots(self, x: Self, y: Self) -> Self;
+    /// The same for bytes without a sign. If those of `x` have none in `dots` either, or if only
+    /// two numbers share a lane, those of `y` are 128 less.
+    #[inline(always)]
+    fn dots_of_bytes(self, x: Self, y: Self) -> Self {
+        self.dots(x, y)
+    }
     /// Makes room for the products of another block. A lane becomes its lower half plus the
     /// product of its upper half and the upper half of `power`, which is `2^16` modulo `p`. The
     /// lower half of `power` is one. Sums with four products in a step have room enough.
@@ -89,7 +101,8 @@ trait Sixteen: Copy {
     /// Multiplies the lanes by a binary32 number and adds another one. Lanes with four numbers are
     /// binary32 numbers, and the others are integers.
     fn scale(self, by: Self, plus: Self) -> Self;
-    /// Replaces the number at one place of each lane by the lowest one of `from`.
+    /// Replaces the number at one place of each lane by the lowest one of `from`. Those at higher
+    /// places are any numbers after that.
     fn put(self, place: usize, from: Self) -> Self;
 }
 
@@ -112,13 +125,31 @@ enum Isa {
     /// Everything that `Vnni` has, and products of whole tiles.
     #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
     Amx,
+    /// `SDOT`.
+    #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+    Dot,
+    /// `SDOT` for the residues, and `SMMLA` for their products.
+    #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+    Matrix,
 }
 
 impl Isa {
     /// Those that this CPU has, and the best one is the last.
     fn all() -> impl DoubleEndedIterator<Item = Self> {
-        #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+        #[cfg(not(all(
+            feature = "std",
+            any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_endian = "little")
+            )
+        )))]
         let vectors: [(bool, Self); 0] = [];
+        #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+        let vectors = {
+            use std::arch::is_aarch64_feature_detected as has;
+            let dot = has!("dotprod");
+            [(dot, Self::Dot), (dot && has!("i8mm"), Self::Matrix)]
+        };
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         let vectors = {
             use std::is_x86_feature_detected as has;
@@ -150,6 +181,8 @@ impl Isa {
             Self::Avx512 => x86::Wide::SHARE,
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             _ => x86::Bytes::SHARE,
+            #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+            Self::Dot | Self::Matrix => arm::Bytes::SHARE,
         }
     }
 
@@ -164,6 +197,8 @@ impl Isa {
             Self::Vnni => 512 / if cfg!(test) { 4 } else { 1 },
             #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
             Self::Amx => 1024 / if cfg!(test) { 4 } else { 1 },
+            #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+            Self::Dot | Self::Matrix => 1024 / if cfg!(test) { 4 } else { 1 },
         }
     }
 
@@ -178,6 +213,8 @@ impl Isa {
             Self::Avx512 | Self::Vnni => ([8, 32], 6),
             #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
             Self::Amx => ([16, 64], 8),
+            #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+            Self::Dot | Self::Matrix => ([4, 32], 4),
         }
     }
 
@@ -191,6 +228,8 @@ impl Isa {
             Self::Avx512 => unsafe { x86::run_avx512(job) },
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             _ => unsafe { x86::run_vnni(job) },
+            #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+            Self::Dot | Self::Matrix => unsafe { arm::run(job) },
         }
     }
 
@@ -200,6 +239,13 @@ impl Isa {
             && let Some(registers) = amx::Registers::new()
         {
             return job.with_tiles(&registers);
+        }
+        // Safety: as in [`Isa::run`].
+        #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+        match self {
+            Self::Plain => {}
+            Self::Dot => return unsafe { job.with_dots() },
+            Self::Matrix => return unsafe { job.with_matrices() },
         }
         self.run(job);
     }
@@ -573,6 +619,18 @@ fn fold_power(p: u32) -> u32 {
 /// Bits in a digit of an entry. Its magnitude is at most `2^30`.
 const DIGIT: u32 = 31;
 
+/// What [`split`] first adds to a digit whose parts share a lane.
+///
+/// The highest bit gives a digit without a sign. The other bits belong to the parts below the
+/// highest one. Each of these parts is a signed number once its highest bit has changed.
+const fn excess(share: usize) -> u32 {
+    match share {
+        2 => 1 << 15,
+        _ if UNSIGNED => 1 << 31,
+        _ => 0x0080_8080,
+    }
+}
+
 /// `3/2 2^23` as a binary32 number. Added to a number with a small magnitude, it rounds that to an
 /// integer, which is then in the lowest bits.
 const ROUND: u32 = 0x4b40_0000;
@@ -592,8 +650,9 @@ struct Reduction {
 }
 
 impl Reduction {
-    /// For numbers with so many digits. Residues of eight bits are between 0 and 255 for the
-    /// `first` factor of [`Sixteen::dots`]. All others have about the smallest possible magnitude.
+    /// For numbers with so many digits. If [`UNSIGNED`] is set, residues of eight bits are between
+    /// 0 and 255 for the `first` factor of [`Sixteen::dots`]. All others have about the smallest
+    /// possible magnitude.
     fn new(p: u32, share: usize, digits: usize, first: bool) -> Self {
         let inverse = (1.0 / p as f32).to_bits();
         if share == 2 {
@@ -604,12 +663,16 @@ impl Reduction {
                 minus: p.wrapping_neg() & 0xffff,
             };
         }
-        // Each digit is 2^31 too large, so that it has no sign.
-        let excess =
-            (1..=digits as u32).fold(0, |sum, i| sum + (pow2_signed_mod((DIGIT * i) as i32, p)));
+        // Each digit without a sign is 2^31 too large.
+        let digits = if UNSIGNED { digits as u32 } else { 0 };
+        let excess = (1..=digits).fold(0, |sum, i| sum + (pow2_signed_mod((DIGIT * i) as i32, p)));
         // The residues of the first factor move up by half of the modulus. The step that takes
         // away a multiple of `p` also adds this, as another multiple modulo 256.
-        let half = if first && p != 256 { p.div_ceil(2) } else { 0 };
+        let half = if first && UNSIGNED && p != 256 {
+            p.div_ceil(2)
+        } else {
+            0
+        };
         let more = match half {
             0 => 0,
             half => (256 - half) * mod_inv_u32(p, 256) % 256,
@@ -698,9 +761,8 @@ impl<'a> Encoder<'a> {
 
         let blocks = Blocks::new(moduli, spans.len().min(DEEP));
         let (share, each) = (blocks.share, 32 / blocks.share as u32);
-        // A digit without a sign, or one with a signed lower half.
-        let excess = if share == 4 { 1_u64 << 31 } else { 1 << 15 };
-        let place = |i: usize| ldexp_f64(((3 << 51) + excess) as f64, (DIGIT * i as u32) as i32);
+        let place = (3 << 51) + u64::from(excess(share));
+        let place = |i: usize| ldexp_f64(place as f64, (DIGIT * i as u32) as i32);
         let list = || moduli.moduli.iter().map(|&p| u32::from(p));
         let mut weights = Vec::with_capacity(moduli.moduli.len() * digits);
         for p in list() {
@@ -760,6 +822,12 @@ impl<'a> Encoder<'a> {
                 digits,
                 to: &mut to[at..],
             });
+            #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+            if self.moduli.isa == Isa::Matrix {
+                for tile in to[at..].iter_mut().step_by(self.blocks.tiles) {
+                    arm::pair_up(tile, lines, side == 0);
+                }
+            }
         }
     }
 }
@@ -843,8 +911,8 @@ fn sixteen<E: Eight>(from: &[f64]) -> [E; 2] {
 /// `share` lines after the one before it.
 #[inline(always)]
 fn split<E: Eight>(mut x: [E; 2], places: &[f64], to: &mut [Line], [place, share]: [usize; 2]) {
-    // The lower half of a digit gets its sign back.
-    let flip = if share == 4 { 0 } else { 1 << 15 };
+    // The parts of a digit below the highest one get their sign.
+    let flip = excess(share) & (u32::MAX >> 1);
     let lines = to[place..].iter_mut().step_by(share);
     for (line, &place) in lines.zip(places).rev() {
         // The sum is a multiple of the weight of the digit, and the rest is at most half of that.
@@ -1477,6 +1545,8 @@ pub(super) fn expected_ns([m, k, n]: [usize; 3], moduli: usize) -> f64 {
         Isa::Avx512 | Isa::Vnni => VNNI_COSTS,
         #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
         Isa::Amx => AMX_COSTS,
+        #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+        Isa::Dot | Isa::Matrix => PLAIN_COSTS,
     };
     // A tile has all lanes for each group of columns.
     let [m, k, n] = [m, k, n.next_multiple_of(LANES)].map(|size| size as f64);
@@ -1709,7 +1779,8 @@ pub(super) fn outputs(moduli: &Moduli<'_>, residues: &[u8], exponent: i32, out: 
 /// column.
 struct RowOfBytes<'a> {
     a: &'a [u8],
-    /// The entries of `B` minus 128, with a part for each group of columns.
+    /// The entries of `B` as [`Sixteen::dots_of_bytes`] needs them, with a part for each group of
+    /// columns.
     b: &'a [Line],
     sums: &'a mut [Line],
 }
@@ -1726,7 +1797,7 @@ impl Job for RowOfBytes<'_> {
                 for (i, &x) in x.iter().enumerate() {
                     all |= u32::from(x) << (32 / S::SHARE * i);
                 }
-                sum = sum.dots(S::splat(all), S::load(b));
+                sum = sum.dots_of_bytes(S::splat(all), S::load(b));
             }
             sum.store(sums);
         }
@@ -1738,6 +1809,7 @@ pub(super) fn product_of_bytes(a: &[u8], b: &[u8], [k, n]: [usize; 2]) -> Vec<u6
     let mut out = vec![0; a.len() / k * n];
     let (isa, groups) = (Isa::best(), n.div_ceil(LANES));
     let (share, bits) = (isa.share(), 32 / isa.share());
+    let less = if share == 4 && !UNSIGNED { 0 } else { 128 };
     for start in (0..k).step_by(DEEP) {
         let inner = start..k.min(start + DEEP);
         let lines = inner.len().div_ceil(share);
@@ -1746,7 +1818,7 @@ pub(super) fn product_of_bytes(a: &[u8], b: &[u8], [k, n]: [usize; 2]) -> Vec<u6
             for (g, row) in row.chunks(LANES).enumerate() {
                 let line = &mut of_b[g * lines + t / share];
                 for (lane, &y) in line.0.iter_mut().zip(row) {
-                    let y = (i32::from(y) - 128) as u32 & (u32::MAX >> (32 - bits));
+                    let y = (i32::from(y) - less) as u32 & (u32::MAX >> (32 - bits));
                     *lane |= y << (bits * (t % share));
                 }
             }
@@ -1765,7 +1837,7 @@ pub(super) fn product_of_bytes(a: &[u8], b: &[u8], [k, n]: [usize; 2]) -> Vec<u6
                     b: of_b,
                     sums: &mut *sums,
                 });
-                let taken = 128 * row.iter().map(|&x| i64::from(x)).sum::<i64>();
+                let taken = i64::from(less) * row.iter().map(|&x| i64::from(x)).sum::<i64>();
                 for (out, sums) in out.chunks_mut(LANES).zip(sums) {
                     for (out, sum) in out.iter_mut().zip(sums.0) {
                         *out += (i64::from(sum as i32) + taken) as u64;
@@ -2161,6 +2233,7 @@ mod tests {
         const COUNT: i32 = 64;
         for isa in Isa::all() {
             let bytes = isa.share() == 4;
+            let unsigned = bytes && UNSIGNED;
             let halves = HALVES.iter().filter(|_| !bytes);
             for &p in ODD_LATTICE_MODULI.iter().chain(&[256]).chain(halves) {
                 let p = i32::from(p);
@@ -2168,7 +2241,7 @@ mod tests {
                 // their turn. For the others, some between so many multiples have.
                 let whole = bytes && p == 255;
                 let digits = if whole { 11 } else { 3 };
-                // Four parts of a digit without a sign, or two parts with one.
+                // Four parts of a digit with or without a sign, or two parts with one.
                 let one = if bytes {
                     4 * 255 * 128
                 } else {
@@ -2184,13 +2257,13 @@ mod tests {
                     let reduction = Reduction::new(p as u32, isa.share(), digits as usize, first);
                     // The digits are larger than they should be if they have no sign.
                     let excess = |i| pow2_signed_mod(DIGIT as i32 * i, p as u32) as i32;
-                    let excess = if bytes {
+                    let excess = if unsigned {
                         (1..=digits).map(excess).sum()
                     } else {
                         0
                     };
                     // Where the nearest multiple changes.
-                    let half = if first && bytes { 0 } else { p / 2 };
+                    let half = if first && unsigned { 0 } else { p / 2 };
                     let mut lines = [ZEROS; COUNT as usize / LANES];
                     for at in (-limit..limit - COUNT).step_by(step as usize) {
                         let near = (excess + half - at).rem_euclid(p) - COUNT / 2;
@@ -2203,7 +2276,7 @@ mod tests {
                         });
                         let lanes = lines.iter().flat_map(|line| line.0);
                         for (lane, sum) in lanes.zip(start..) {
-                            let (x, largest) = match (bytes, first) {
+                            let (x, largest) = match (bytes, first && unsigned) {
                                 (true, true) => (i32::from(lane as u8), 255),
                                 (true, false) => (i32::from(lane as i8), 128),
                                 _ => (i32::from(lane as i16), p / 2 + p / 75 + 1),

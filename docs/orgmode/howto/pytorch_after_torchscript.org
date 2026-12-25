@@ -230,14 +230,15 @@ Ties-to-even rounds that tie to 0.
 The bound is =0x1.800000000000bp+3=.
 That value is about 12.00000000000002.
 The error 1 lies inside it.
-Ozaki, Uchino, and Imamura, arXiv:2504.08009, is Scheme II.
+Ozaki, Uchino, and Imamura describe Scheme II @@rst::cite:`ozakiOzakiSchemeIi2025`@@.
+The numbers here are those of the preprint, arXiv:2504.08009.
 Algorithm 1 converts scaled entries to integers.
 The listed steps truncate.
 The caption also names round-to-nearest-even.
 This kernel uses ties-to-even.
 The note after Figure 3 says accuracy depends on the scaling.
 It also depends on how widely the magnitudes spread.
-Uchino, Ozaki, and Imamura, arXiv:2602.02549, bound that wide range.
+Uchino, Ozaki, and Imamura bound that wide range @@rst::cite:`uchinoErrorAnalysisOzakiII2026`@@.
 Theorem 2 assumes each modulus is at most 256.
 This kernel keeps 53-bit integers and six 21-bit primes.
 Theorem 2 is not this certificate.

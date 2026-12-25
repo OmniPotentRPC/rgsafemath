@@ -29,7 +29,7 @@ measurement is not written into the native profiles.
 
 ```sh
 uv venv /tmp/rgsm-kt
-uv pip install --python /tmp/rgsm-kt/bin/python numpy
+uv pip install --python /tmp/rgsm-kt/bin/python kernel-tuner numpy
 
 /tmp/rgsm-kt/bin/python integrations/autotune/tune_simd_eft.py \
   --out /tmp/rgsm_eft.json

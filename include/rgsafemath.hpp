@@ -665,8 +665,11 @@ static inline bool norm_sum_in_window(double sum, std::size_t n) noexcept {
     if (sum <= 0.0 || !f64_finite(sum) || sum > f64_from_bits(0x71f0000000000000ULL)) {
         return false;
     }
-    const double scale = n > (std::size_t{1} << 40) ? static_cast<double>(std::size_t{1} << 40)
-                                                    : static_cast<double>(n);
+    // `1 << 40` does not fit in a 32-bit `std::size_t`.
+    // The cap is a `std::uint64_t`.
+    const std::uint64_t wide = n;
+    const std::uint64_t cap = std::uint64_t{1} << 40;
+    const double scale = static_cast<double>(wide < cap ? wide : cap);
     return sum >= scale * f64_from_bits(0x07b0000000000000ULL);
 }
 

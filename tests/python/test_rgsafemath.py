@@ -458,6 +458,26 @@ def test_csr_dot2_residual_validates_indices_and_indptr():
         sm.csr_dot2_residual([0, 1], [3], [1.0], x, b)
 
 
+def test_a_compensated_sum_keeps_an_infinity():
+    big = float(np.finfo(np.float64).max)
+    for n in (1, 3, 7, 8, 15, 16, 33):
+        ones = np.ones(n)
+        for i in range(n):
+            x = ones.copy()
+            x[i] = -np.inf
+            assert sm.sum2(x) == -np.inf
+            assert sm.dot2(x, ones) == -np.inf
+            assert sm.dot2_dekker(ones, x) == -np.inf
+            assert sm.sum_k(x, 3) == -np.inf
+            assert sm.dot_k(x, ones, 3) == -np.inf
+            assert sm.gemv_dot2(x[None, :], ones)[0] == -np.inf
+            assert sm.gemm_dot2(x[None, :], ones[:, None])[0, 0] == -np.inf
+            x[i - 1] = np.inf
+            assert n == 1 or np.isnan(sm.sum2(x))
+    assert sm.sum2(np.array([big, big, 1.0])) == np.inf
+    assert sm.dot2(np.array([big, 1.0]), np.array([2.0, 1.0])) == np.inf
+
+
 def _bits(value: float) -> int:
     return int(np.array(value, dtype=np.float64).view(np.uint64))
 

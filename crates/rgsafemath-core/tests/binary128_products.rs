@@ -308,3 +308,21 @@ fn unit_interval_unblocked_and_prefetch_match() {
         }
     }
 }
+
+/// The compensated product of a row with an infinity is that infinity.
+#[test]
+fn a_compensated_product_keeps_an_infinity() {
+    for k in [1, 5, 40] {
+        let mut a = unit_interval(2 * k, 3);
+        let b = unit_interval(k * 9, 9);
+        a[k / 2] = Binary128::NEG_INFINITY;
+        let o = opts(Block::Blocked, Acc::Compensated, 1);
+        let mut c = vec![Binary128::NAN; 18];
+        gemm(&a, &b, &mut c, 2, 9, k, o).unwrap();
+        assert!(c[..9].iter().all(|&c| c == Binary128::NEG_INFINITY));
+        assert!(c[9..].iter().all(|c| c.is_finite()));
+        let mut y = vec![Binary128::NAN; 2];
+        gemv(&a, 2, k, &b[..k], &mut y, o).unwrap();
+        assert!(y[0] == Binary128::NEG_INFINITY && y[1].is_finite());
+    }
+}

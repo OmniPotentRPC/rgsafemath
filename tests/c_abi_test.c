@@ -158,6 +158,24 @@ int main(void) {
         CHECK(rgsafemath_erfcx_deriv(-30.0) == -INFINITY);
     }
 
+    /* A compensated sum that is not finite is that of plain arithmetic. */
+    for (size_t n = 1; n <= 40; ++n) {
+        for (size_t i = 0; i < n; ++i) {
+            double x[40], ones[40], out[2];
+            for (size_t k = 0; k < n; ++k) x[k] = ones[k] = 1.0;
+            x[i] = -INFINITY;
+            CHECK(rgsafemath_sum2(x, n) == -INFINITY && rgsafemath_sum2_seq(x, n) == -INFINITY);
+            CHECK(rgsafemath_dot2(x, ones, n) == -INFINITY && rgsafemath_dot2_dekker(ones, x, n) == -INFINITY);
+            CHECK(rgsafemath_dot2_rows(x, ones, 1, n, out) == RGSAFEMATH_OK && out[0] == -INFINITY);
+            rgsafemath_sum2_t left = rgsafemath_sum2_init(), right = rgsafemath_sum2_init();
+            for (size_t k = 0; k < n; ++k) rgsafemath_sum2_add(k < n / 2 ? &left : &right, x[k]);
+            rgsafemath_sum2_merge(&left, right);
+            CHECK(rgsafemath_sum2_value(left) == -INFINITY);
+            x[(i + 1) % n] = INFINITY;
+            CHECK(n == 1 || (isnan(rgsafemath_sum2(x, n)) && isnan(rgsafemath_dot2(x, ones, n))));
+        }
+    }
+
     /* v0.5.1+ sincospi, sinhc_pair, comp_clenshaw */
     double sc_s = 0.0, sc_c = 0.0;
     rgsafemath_sincospi(0.25, &sc_s, &sc_c);

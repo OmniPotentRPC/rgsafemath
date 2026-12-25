@@ -195,7 +195,7 @@ pub unsafe extern "C" fn rgsafemath_sum2_merge(dst: *mut RgsafemathSum2, other: 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_sum2_value(acc: RgsafemathSum2) -> f64 {
-    acc.sum + acc.comp
+    Sum2::from_parts(acc.sum, acc.comp).value()
 }
 
 #[unsafe(no_mangle)]

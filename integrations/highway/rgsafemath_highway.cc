@@ -137,6 +137,11 @@ static inline void ScalarTwoSum(double a, double b, double &s, double &e) {
   e = (a - (s - bb)) + (b - bb);
 }
 
+// `sum + comp`, or `sum` alone where it is not finite, as in `Sum2::value`.
+static inline double Compensated(double sum, double comp) {
+  return std::isfinite(sum) ? sum + comp : sum;
+}
+
 static inline void ScalarMergeSum2(double &s0, double &c0, double s1, double c1) {
   double ts, te;
   ScalarTwoSum(s0, s1, ts, te);
@@ -237,7 +242,7 @@ double Sum2Impl(const double *xs, size_t n) {
       sum = ts;
       comp += te;
     }
-    return sum + comp;
+    return Compensated(sum, comp);
   }
 
   const size_t g8 = 8 / N;
@@ -259,7 +264,7 @@ double Sum2Impl(const double *xs, size_t n) {
     sum = ts;
     comp += te;
   }
-  return sum + comp;
+  return Compensated(sum, comp);
 }
 
 double Dot2Impl(const double *x, const double *y, size_t n) {
@@ -322,7 +327,7 @@ double Dot2Impl(const double *x, const double *y, size_t n) {
       sum = ts;
       comp += te + pr.lo;
     }
-    return sum + comp;
+    return Compensated(sum, comp);
   }
 
   const size_t g8 = 8 / N;
@@ -347,7 +352,7 @@ double Dot2Impl(const double *x, const double *y, size_t n) {
     sum = ts;
     comp += te + pr.lo;
   }
-  return sum + comp;
+  return Compensated(sum, comp);
 #endif
 }
 

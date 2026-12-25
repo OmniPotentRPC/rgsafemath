@@ -288,7 +288,9 @@ impl Comp {
 
     fn add_prod(self, a: Binary128, b: Binary128, opts: Binary128Opts) -> Self {
         let (p, e) = two_prod(a, b, opts);
-        self.add(p, opts).add(e, opts)
+        let sum = self.add(p, opts);
+        // The error of a product that is not finite is a NaN or the opposite infinity.
+        if p.is_finite() { sum.add(e, opts) } else { sum }
     }
 
     fn merge(self, other: Self, opts: Binary128Opts) -> Self {
@@ -297,8 +299,13 @@ impl Comp {
         Self { sum: s, err }
     }
 
+    /// The errors of a sum that is not finite are no numbers, so such a sum stays as it is.
     fn finish(self, opts: Binary128Opts) -> Binary128 {
-        add_one(self.sum, self.err, opts)
+        if self.sum.is_finite() {
+            add_one(self.sum, self.err, opts)
+        } else {
+            self.sum
+        }
     }
 }
 

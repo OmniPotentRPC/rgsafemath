@@ -678,11 +678,22 @@ pub fn ln1p_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
     map_slice_parallel::<Ln1p>(xs, out);
 }
 
-/// The logarithm of `x` to the base `b`, given `1 / ln(b)` and `log_b(2)` as unevaluated sums.
-/// The high part of `log_b(2)` times a binary64 exponent has to be exact.
+/// The logarithm of a finite `x > 0` to the base `b` as an unevaluated sum, given `1 / ln(b)`
+/// and `log_b(2)` as unevaluated sums. The high part of `log_b(2)` times a binary64 exponent
+/// has to be exact.
 ///
 /// The exponent does not pass through the natural logarithm. It dominates the result outside
 /// of `[0.6875, 1.375)`, where it is not 0.
+#[inline(always)]
+pub(crate) fn log_base_dd(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> (f64, f64) {
+    let (k, l, l_lo, r) = ln_split(x);
+    let (l, l_lo) = ln_tail(l, l_lo, r);
+    let (p, p_lo) = mul_hi_lo(l, l_lo, inv_ln_b.0, inv_ln_b.1);
+    let (s, s_lo) = two_sum(k * log_b_2.0, p);
+    (s, s_lo + (p_lo + k * log_b_2.1))
+}
+
+/// [`log_base_dd`] rounded once, with the values of a logarithm at the other `x`.
 #[inline(always)]
 fn log_base(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> f64 {
     if x.is_nan() || x < 0.0 {
@@ -694,11 +705,8 @@ fn log_base(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> f64 {
     if x.is_infinite() {
         return f64::INFINITY;
     }
-    let (k, l, l_lo, r) = ln_split(x);
-    let (l, l_lo) = ln_tail(l, l_lo, r);
-    let (p, p_lo) = mul_hi_lo(l, l_lo, inv_ln_b.0, inv_ln_b.1);
-    let (s, s_lo) = two_sum(k * log_b_2.0, p);
-    s + (s_lo + (p_lo + k * log_b_2.1))
+    let (hi, lo) = log_base_dd(x, inv_ln_b, log_b_2);
+    hi + lo
 }
 
 /// Body of [`log2_certified`].
@@ -753,7 +761,7 @@ pub const ELEM_CERTIFIED_MAX_ULP: f64 = 0.52;
 /// `32 / ln(2)` for the Cody--Waite range reduction `k = round(x * 32 / ln(2))`
 /// (Cody and Waite, Software Manual for the Elementary Functions, Prentice-Hall 1980, with a
 /// notice at <https://doi.org/10.1016/0096-0551(81)90076-x>).
-const INV_LN2_32: f64 = f64::from_bits(0x4047_1547_652b_82fe);
+pub(crate) const INV_LN2_32: f64 = f64::from_bits(0x4047_1547_652b_82fe);
 /// High 33-bit part of `ln(2)/32` (bottom 20 mantissa bits zero -> `k * LN2_32_HI` is bit-exact).
 const LN2_32_HI: f64 = f64::from_bits(0x3f96_2e42_ff00_0000);
 /// Second Cody--Waite chunk of `ln(2)/32` (~86 bits combined).
@@ -891,7 +899,7 @@ static EXP2: Table32 = Table32::new(&EXP2_TABLE_HI_LO);
 /// Writes `x = (32 m + j) ln(2)/32 + r + dr` with integers `m` and `0 <= j < 32`, so that
 /// `exp(x) = 2^m 2^(j/32) exp(r + dr)`.
 #[inline(always)]
-fn exp_unscaled<L: Lanes>(x: L) -> (L, L, L) {
+pub(crate) fn exp_unscaled<L: Lanes>(x: L) -> (L, L, L) {
     let shift = L::splat(6_755_399_441_055_744.0); // 1.5 * 2^52
     let t = x * L::splat(INV_LN2_32) + shift;
     let kf = t - shift;
@@ -1323,30 +1331,32 @@ fn mul_hi_lo(a_hi: f64, a_lo: f64, b_hi: f64, b_lo: f64) -> (f64, f64) {
     two_sum(p_hi, lo)
 }
 
+/// `atan(x)` for `2e-10 <= x <= 1e18` as an unevaluated sum.
+#[inline(always)]
+pub(crate) fn atan_dd(x: f64) -> (f64, f64) {
+    if x < 1.0e-8 {
+        return (x, -((x * x) * (x * (1.0 / 3.0))));
+    }
+    if x <= 1.0 {
+        return atan_unit_hi_lo(x);
+    }
+    let (a_hi, a_lo) = atan_inv_hi_lo(x);
+    let (w_hi, w_lo) = two_sum(PI_2_HI, -a_hi);
+    (w_hi, w_lo + (PI_2_LO - a_lo))
+}
+
 /// Body of [`atan_certified`].
 #[inline(always)]
 pub(crate) fn atan_inline(x: f64) -> f64 {
-    if x.is_nan() || x == 0.0 {
+    let ax = abs_f64(x);
+    if x.is_nan() || ax < 2.0e-10 {
         return x;
     }
-    let ax = abs_f64(x);
-    if ax < 1.0e-8 {
-        if ax < 2.0e-10 {
-            return x;
-        }
-        return x - (x * x) * (x * (1.0 / 3.0));
-    }
-    if ax.is_infinite() || ax > 1.0e18 {
+    if ax > 1.0e18 {
         return copysign_f64(PI_2_HI, x);
     }
-    if ax <= 1.0 {
-        let (hi, lo) = atan_unit_hi_lo(ax);
-        return copysign_f64(hi + lo, x);
-    }
-    let (a_hi, a_lo) = atan_inv_hi_lo(ax);
-    let (w_hi, w_lo) = two_sum(PI_2_HI, -a_hi);
-    let res = w_hi + (w_lo + (PI_2_LO - a_lo));
-    copysign_f64(res, x)
+    let (hi, lo) = atan_dd(ax);
+    copysign_f64(hi + lo, x)
 }
 
 fma_dispatch! {

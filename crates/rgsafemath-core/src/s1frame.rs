@@ -232,7 +232,7 @@ fn rmsd_of(moved: &[[f64; 3]], reference: &[[f64; 3]]) -> f64 {
     if n == 0 {
         return 0.0;
     }
-    (sumsq_diff2(moved, reference) / n as f64).sqrt()
+    crate::siam::sqrt_f64(sumsq_diff2(moved, reference) / n as f64)
 }
 
 fn centroid_scalar(w: &[f64], r: &[[f64; 3]]) -> [f64; 3] {
@@ -249,8 +249,8 @@ fn kinetic_scalar(m: &[f64], v: &[[f64; 3]]) -> f64 {
     let mut acc = Sum2::new();
     for (&mass, p) in m.iter().zip(v.iter()) {
         let half = 0.5 * mass;
-        for k in 0..3 {
-            let (h, r) = prod(p[k], p[k]);
+        for &pk in p {
+            let (h, r) = prod(pk, pk);
             let (s, e) = prod(half, h);
             acc.add(s);
             acc.add(e);
@@ -298,7 +298,7 @@ fn sumsq_scalar(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
 #[inline]
 fn prod(a: f64, b: f64) -> (f64, f64) {
     let h = a * b;
-    (h, a.mul_add(b, -h))
+    (h, crate::eft::fma_f64(a, b, -h))
 }
 
 const RANK0_TOL: f64 = 1e-12;
@@ -317,9 +317,9 @@ fn rotation_from_cov(h: &[f64; 9]) -> Option<[[f64; 3]; 3]> {
     }
     let (eig, _) = jacobi_sym3(&g);
     let mut s = [
-        eig[0].abs().sqrt(),
-        eig[1].abs().sqrt(),
-        eig[2].abs().sqrt(),
+        crate::siam::sqrt_f64(eig[0].abs()),
+        crate::siam::sqrt_f64(eig[1].abs()),
+        crate::siam::sqrt_f64(eig[2].abs()),
     ];
     s.sort_by(|a, b| b.total_cmp(a));
     if s[0] <= RANK0_TOL || s[1] <= AXIS_RANK_TOL * s[0] {
@@ -334,8 +334,8 @@ fn rotation_from_cov(h: &[f64; 9]) -> Option<[[f64; 3]; 3]> {
         }
     }
     let q = [vecs[best], vecs[4 + best], vecs[8 + best], vecs[12 + best]];
-    let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-    if !(norm > 0.0) {
+    let norm = crate::siam::sqrt_f64(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if !matches!(norm.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater)) {
         return None;
     }
     let (w, x, y, z) = (q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm);
@@ -461,11 +461,11 @@ fn jacobi_sym4(a: &mut [f64; 16]) -> ([f64; 4], [f64; 16]) {
 fn jacobi_cs(app: f64, aqq: f64, apq: f64) -> (f64, f64) {
     let tau = (aqq - app) / (2.0 * apq);
     let t = if tau >= 0.0 {
-        1.0 / (tau + (1.0 + tau * tau).sqrt())
+        1.0 / (tau + crate::siam::sqrt_f64(1.0 + tau * tau))
     } else {
-        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        -1.0 / (-tau + crate::siam::sqrt_f64(1.0 + tau * tau))
     };
-    let c = 1.0 / (1.0 + t * t).sqrt();
+    let c = 1.0 / crate::siam::sqrt_f64(1.0 + t * t);
     (c, t * c)
 }
 
@@ -514,10 +514,10 @@ fn rotate_vec4(v: &mut [f64; 16], p: usize, q: usize, c: f64, s: f64) {
 #[target_feature(enable = "fma")]
 #[inline]
 unsafe fn det3_fma(m: &[f64; 9]) -> f64 {
-    let c0 = m[4].mul_add(m[8], -(m[5] * m[7]));
-    let c1 = m[3].mul_add(m[8], -(m[5] * m[6]));
-    let c2 = m[3].mul_add(m[7], -(m[4] * m[6]));
-    m[0].mul_add(c0, (-m[1]).mul_add(c1, m[2] * c2))
+    let c0 = crate::eft::fma_f64(m[4], m[8], -(m[5] * m[7]));
+    let c1 = crate::eft::fma_f64(m[3], m[8], -(m[5] * m[6]));
+    let c2 = crate::eft::fma_f64(m[3], m[7], -(m[4] * m[6]));
+    crate::eft::fma_f64(m[0], c0, crate::eft::fma_f64(-m[1], c1, m[2] * c2))
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -642,9 +642,10 @@ mod avx {
             while i < n {
                 let p = *v.get_unchecked(i);
                 let hm = 0.5 * *mp.add(i);
-                let sq = p[0].mul_add(p[0], p[1].mul_add(p[1], p[2] * p[2]));
+                let sq =
+                    crate::eft::fma_f64(p[0], p[0], crate::eft::fma_f64(p[1], p[1], p[2] * p[2]));
                 let h = hm * sq;
-                let r = hm.mul_add(sq, -h);
+                let r = crate::eft::fma_f64(hm, sq, -h);
                 let (t, q) = two_sum(acc.raw_sum(), h);
                 acc = Sum2::from_parts(t, acc.raw_comp() + (q + r));
                 i += 1;
@@ -745,11 +746,11 @@ mod avx {
                     for (k, acc) in [&mut a0, &mut a1, &mut a2].into_iter().enumerate() {
                         let bk = b[i][k];
                         let h1 = aj * bk;
-                        let r1 = aj.mul_add(bk, -h1);
+                        let r1 = crate::eft::fma_f64(aj, bk, -h1);
                         let h2 = w[i] * h1;
-                        let r2 = w[i].mul_add(h1, -h2);
+                        let r2 = crate::eft::fma_f64(w[i], h1, -h2);
                         let h3 = w[i] * r1;
-                        let r3 = w[i].mul_add(r1, -h3);
+                        let r3 = crate::eft::fma_f64(w[i], r1, -h3);
                         acc.add(h2);
                         acc.add(r2);
                         acc.add(h3);
@@ -767,8 +768,36 @@ mod avx {
 }
 
 #[cfg(test)]
+#[inline]
+fn cos_f64(x: f64) -> f64 {
+    #[cfg(feature = "std")]
+    {
+        x.cos()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        crate::special::cospi_certified(x / core::f64::consts::PI)
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn sin_f64(x: f64) -> f64 {
+    #[cfg(feature = "std")]
+    {
+        x.sin()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        crate::special::sinpi_certified(x / core::f64::consts::PI)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     fn lcg(s: &mut u64) -> f64 {
         *s = s
@@ -855,7 +884,7 @@ mod tests {
         let a: Vec<[f64; 3]> = (0..n)
             .map(|_| [lcg(&mut s), lcg(&mut s), lcg(&mut s)])
             .collect();
-        let (c, sn) = (0.4f64.cos(), 0.4f64.sin());
+        let (c, sn) = (cos_f64(0.4), sin_f64(0.4));
         let b: Vec<[f64; 3]> = a
             .iter()
             .map(|p| {

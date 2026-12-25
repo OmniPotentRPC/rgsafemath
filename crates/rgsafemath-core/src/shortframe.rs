@@ -69,6 +69,7 @@ pub fn short_sqdist(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{short_sqdist, short_sum};
+    use alloc::vec::Vec;
 
     fn lanes(x: &[f64]) -> f64 {
         let mut l = [0.0f64; 4];

@@ -107,7 +107,7 @@ pub fn repro_kinetic(mass: &[f64], vel: &[[f64; 3]]) -> f64 {
         for i in 0..k {
             half[i] = 0.5 * mass[off + i];
         }
-        for d in 0..3 {
+        for d in [0usize, 1, 2] {
             for i in 0..k {
                 let (p, e) = two_prod_fma(vel[off + i][d], vel[off + i][d]);
                 primary[i] = p;
@@ -123,7 +123,7 @@ pub fn repro_kinetic(mass: &[f64], vel: &[[f64; 3]]) -> f64 {
 
 fn add_prod(sum: &mut f64, comp: &mut f64, a: f64, b: f64) {
     let h = a * b;
-    let r = a.mul_add(b, -h);
+    let r = crate::eft::fma_f64(a, b, -h);
     let t = *sum + h;
     let z = t - *sum;
     let e = (*sum - (t - z)) + (h - z);
@@ -352,6 +352,8 @@ mod tests {
     };
     use crate::cert::{exact_dot_f64, exact_sum_f64};
     use crate::repro::repro_dot;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     fn rows_of(n: usize, seed: u64) -> (Vec<[f64; 3]>, Vec<f64>, Vec<f64>) {
         let mut rows = vec![[0.0; 3]; n];
@@ -448,8 +450,8 @@ mod tests {
         let mut pieces = Vec::new();
         for (m, v) in mass.iter().zip(&rows) {
             let half = 0.5 * m;
-            for d in 0..3 {
-                let (sq, sq_err) = crate::eft::two_prod_fma(v[d], v[d]);
+            for &vd in v {
+                let (sq, sq_err) = crate::eft::two_prod_fma(vd, vd);
                 let (p, e) = crate::eft::two_prod_fma(half, sq);
                 pieces.push(p);
                 pieces.push(e);

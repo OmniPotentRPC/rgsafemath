@@ -44,7 +44,7 @@ impl Acc {
     #[inline(always)]
     fn add_prod(&mut self, a: f64, b: f64) {
         let h = a * b;
-        let r = a.mul_add(b, -h);
+        let r = crate::eft::fma_f64(a, b, -h);
         let s = self.sum + h;
         let z = s - self.sum;
         let q = (self.sum - (s - z)) + (h - z);
@@ -103,7 +103,7 @@ pub fn rmsd3(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
     }
     let (max_abs, acc) = sumsq_diff(flat_rows(a), flat_rows(b));
     if acc.raw_sum().is_finite() && acc.raw_comp().is_finite() && in_band(max_abs) {
-        return (acc.value().max(0.0) / n as f64).sqrt();
+        return crate::siam::sqrt_f64(acc.value().max(0.0) / n as f64);
     }
     // The sum of squares of a 1e200 separation is not a finite f64. Scale,
     // take the root, then scale back, which is the RMSD itself.
@@ -292,7 +292,7 @@ fn rmsd_scaled(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
         }
     }
     let n = a.len() as f64;
-    ldexp_f64((acc.value().max(0.0) / n).sqrt(), exp)
+    ldexp_f64(crate::siam::sqrt_f64(acc.value().max(0.0) / n), exp)
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -460,9 +460,9 @@ fn kabsch_rotation(
     let mut order = [0usize, 1, 2];
     order.sort_by(|&i, &j| eval[j].total_cmp(&eval[i]));
     let singular = [
-        eval[order[0]].max(0.0).sqrt(),
-        eval[order[1]].max(0.0).sqrt(),
-        eval[order[2]].max(0.0).sqrt(),
+        crate::siam::sqrt_f64(eval[order[0]].max(0.0)),
+        crate::siam::sqrt_f64(eval[order[1]].max(0.0)),
+        crate::siam::sqrt_f64(eval[order[2]].max(0.0)),
     ];
     if singular[0] <= rank0_tol || singular[1] <= axis_tol * singular[0] {
         return (None, singular);
@@ -472,7 +472,9 @@ fn kabsch_rotation(
         for row in 0..3 {
             v[row][col] = evec[row][order[col]];
         }
-        let nrm = (v[0][col] * v[0][col] + v[1][col] * v[1][col] + v[2][col] * v[2][col]).sqrt();
+        let nrm = crate::siam::sqrt_f64(
+            v[0][col] * v[0][col] + v[1][col] * v[1][col] + v[2][col] * v[2][col],
+        );
         if nrm > 0.0 {
             for row in 0..3 {
                 v[row][col] /= nrm;
@@ -487,7 +489,7 @@ fn kabsch_rotation(
         ]
     };
     let unit = |vec: [f64; 3]| -> [f64; 3] {
-        let nrm = (vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]).sqrt();
+        let nrm = crate::siam::sqrt_f64(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]);
         if nrm == 0.0 {
             vec
         } else {
@@ -563,8 +565,8 @@ fn jacobi_sym3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
                 continue;
             }
             let tau = (aqq - app) / (2.0 * apq);
-            let t = tau.signum() / (tau.abs() + (1.0 + tau * tau).sqrt());
-            let c = 1.0 / (1.0 + t * t).sqrt();
+            let t = tau.signum() / (tau.abs() + crate::siam::sqrt_f64(1.0 + tau * tau));
+            let c = 1.0 / crate::siam::sqrt_f64(1.0 + t * t);
             let s = t * c;
             let mut old_p = [0.0; 3];
             let mut old_q = [0.0; 3];
@@ -707,7 +709,7 @@ unsafe fn norm2_rows3_avx512(data: &[f64], rows: usize, out: &mut [f64]) {
         if ad > maxv {
             maxv = ad;
         }
-        *dst.add(i) = (x * x + y * y + z * z).sqrt();
+        *dst.add(i) = crate::siam::sqrt_f64(x * x + y * y + z * z);
         i += 1;
     }
     if nan != 0 || !maxv.is_finite() || !in_band(maxv) {
@@ -822,6 +824,32 @@ unsafe fn covariance_avx512(
 }
 
 #[cfg(test)]
+#[inline]
+fn cos_f64(x: f64) -> f64 {
+    #[cfg(feature = "std")]
+    {
+        x.cos()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        crate::special::cospi_certified(x / core::f64::consts::PI)
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn sin_f64(x: f64) -> f64 {
+    #[cfg(feature = "std")]
+    {
+        x.sin()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        crate::special::sinpi_certified(x / core::f64::consts::PI)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::repro::ReproAcc;
@@ -852,8 +880,8 @@ mod tests {
                 _ => 1.0,
             };
             data.extend_from_slice(&[
-                scale * (i as f64).sin(),
-                scale * (i as f64).cos(),
+                scale * sin_f64(i as f64),
+                scale * cos_f64(i as f64),
                 scale * 0.5,
             ]);
         }
@@ -881,7 +909,7 @@ mod tests {
         let a = [[1e200, 0.0, 0.0], [0.0, 0.0, 0.0]];
         let b = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
         let got = rmsd3(&a, &b);
-        let expect = 1e200 / 2.0f64.sqrt();
+        let expect = 1e200 / crate::siam::sqrt_f64(2.0f64);
         assert!(got.is_finite());
         assert!((got - expect).abs() / expect < 1e-12, "got {got}");
     }
@@ -897,7 +925,7 @@ mod tests {
                 acc.add_prod(d, d);
             }
         }
-        let reference = (acc.finalize().max(0.0) / a.len() as f64).sqrt();
+        let reference = crate::siam::sqrt_f64(acc.finalize().max(0.0) / a.len() as f64);
         let got = rmsd3(&a, &b);
         let rel = (got - reference).abs() / reference;
         assert!(rel <= 1e-12, "rel {rel} got {got} ref {reference}");
@@ -972,13 +1000,13 @@ mod tests {
 
     #[test]
     fn four_chain_norm_stays_inside_the_blue_band_contract() {
-        let v: Vec<f64> = (0..257).map(|i| ((i as f64) * 0.37).sin() * 3.5).collect();
+        let v: Vec<f64> = (0..257).map(|i| sin_f64((i as f64) * 0.37) * 3.5).collect();
         let got = blue_norm2(&v);
         let mut acc = ReproAcc::new();
         for &x in &v {
             acc.add_prod(x, x);
         }
-        let reference = acc.finalize().max(0.0).sqrt();
+        let reference = crate::siam::sqrt_f64(acc.finalize().max(0.0));
         let rel = (got - reference).abs() / reference;
         assert!(
             rel <= 4.0 * f64::EPSILON,
@@ -992,13 +1020,13 @@ mod tests {
             let a: Vec<[f64; 3]> = (0..n)
                 .map(|i| {
                     let f = i as f64;
-                    [(f * 1.1).sin(), (f * 2.3).cos(), (f * 0.7).sin() * 3.0]
+                    [sin_f64(f * 1.1), cos_f64(f * 2.3), sin_f64(f * 0.7) * 3.0]
                 })
                 .collect();
             let b: Vec<[f64; 3]> = (0..n)
                 .map(|i| {
                     let f = i as f64;
-                    [(f * 0.9).cos(), (f * 1.7).sin(), (f * 1.3).cos() * 2.5]
+                    [cos_f64(f * 0.9), sin_f64(f * 1.7), cos_f64(f * 1.3) * 2.5]
                 })
                 .collect();
             let got = rmsd3(&a, &b);
@@ -1009,7 +1037,7 @@ mod tests {
                     acc.add_prod(diff, diff);
                 }
             }
-            let exact = (acc.finalize() / n as f64).sqrt();
+            let exact = crate::siam::sqrt_f64(acc.finalize() / n as f64);
             assert!(
                 (got - exact).abs() <= 4.0 * f64::EPSILON * exact.max(1.0),
                 "n={n}: got={got} exact={exact}"

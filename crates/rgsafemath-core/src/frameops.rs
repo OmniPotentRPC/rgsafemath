@@ -265,7 +265,7 @@ fn centroid_cold(r: &[Row], w: &[f64]) -> Row {
 pub fn frame_centroid(r: &[Row], w: &[f64]) -> Row {
     let n = r.len().min(w.len());
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if r.len() == w.len() && n < ROWS_SHORT_BELOW && n >= 1 && have_avx2_fma() {
+    if r.len() == w.len() && (1..ROWS_SHORT_BELOW).contains(&n) && have_avx2_fma() {
         return unsafe { avx2::centroid_short(r, w) };
     }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -355,11 +355,27 @@ fn kinetic_cold(m: &[f64], v: &[Row]) -> f64 {
     if m.len() == v.len() && n >= 1 && have_avx512() {
         return unsafe { avx::kinetic(m, v) };
     }
+    if m.len() == v.len() && (n == 4 || n == 8) && m.iter().all(|mi| !mi.is_sign_negative()) {
+        let t = |i: usize| {
+            let q = (v[i][0] * v[i][0] + v[i][1] * v[i][1]) + v[i][2] * v[i][2];
+            0.5 * m[i] * q
+        };
+        let mut lane = [t(0), t(1), t(2), t(3)];
+        if n == 8 {
+            lane[0] += t(4);
+            lane[1] += t(5);
+            lane[2] += t(6);
+            lane[3] += t(7);
+        }
+        let out = (lane[0] + lane[1]) + (lane[2] + lane[3]);
+        if out.is_finite() {
+            return out;
+        }
+    }
     let mut acc = Sum2::new();
     for i in 0..n {
         let hm = 0.5 * m[i];
-        for d in 0..3 {
-            let u = v[i][d];
+        for &u in &v[i] {
             let (p, pe) = two_prod_fma(u, u);
             acc.add_prod(hm, p);
             acc.add(hm * pe);
@@ -437,8 +453,8 @@ pub fn horn_eigen(h: &[[f64; 3]; 3]) -> (f64, [f64; 4]) {
     let c3 = ks0 * kc5 - ks1 * kc4 + ks2 * kc3 + ks3 * kc2 - ks4 * kc1 + ks5 * kc0;
 
     let mut bound = 0.0f64;
-    for i in 0..4 {
-        let row = k[i][0].abs() + k[i][1].abs() + k[i][2].abs() + k[i][3].abs();
+    for row4 in &k {
+        let row = row4[0].abs() + row4[1].abs() + row4[2].abs() + row4[3].abs();
         bound = bound.max(row);
     }
     let mut lam = bound;
@@ -512,7 +528,7 @@ pub fn horn_eigen(h: &[[f64; 3]; 3]) -> (f64, [f64; 4]) {
         best = c;
         best_n = c[0] * c[0] + c[1] * c[1] + c[2] * c[2] + c[3] * c[3];
     }
-    let inv = 1.0 / best_n.sqrt();
+    let inv = 1.0 / crate::siam::sqrt_f64(best_n);
     for x in best.iter_mut() {
         *x *= inv;
     }
@@ -592,7 +608,7 @@ pub fn frame_singular_values(h: &[[f64; 3]; 3]) -> [f64; 3] {
         + (g[1][1] - q) * (g[1][1] - q)
         + (g[2][2] - q) * (g[2][2] - q)
         + 2.0 * p1;
-    let p = (p2 / 6.0).max(0.0).sqrt();
+    let p = crate::siam::sqrt_f64((p2 / 6.0).max(0.0));
     let e1 = if p > 0.0 {
         let mut b = [[0.0; 3]; 3];
         for i in 0..3 {
@@ -609,13 +625,13 @@ pub fn frame_singular_values(h: &[[f64; 3]; 3]) -> [f64; 3] {
         } else if r >= 1.0 {
             0.0
         } else {
-            r.acos() / 3.0
+            crate::siam::acos_certified(r) / 3.0
         };
-        q + 2.0 * p * phi.cos()
+        q + 2.0 * p * cos_f64(phi)
     } else {
         g[0][0].max(g[1][1]).max(g[2][2])
     };
-    let s0 = e1.max(0.0).sqrt();
+    let s0 = crate::siam::sqrt_f64(e1.max(0.0));
     if s0 == 0.0 {
         return [0.0, 0.0, 0.0];
     }
@@ -642,8 +658,8 @@ pub fn frame_singular_values(h: &[[f64; 3]; 3]) -> [f64; 3] {
         + c22 * c22;
     let prod_sq = (det_a / s0) * (det_a / s0);
     let s12_sum = ((m2_sq - prod_sq) / (s0 * s0)).max(0.0);
-    let disc = (s12_sum * s12_sum - 4.0 * prod_sq).max(0.0).sqrt();
-    let s1 = (0.5 * (s12_sum + disc)).max(0.0).sqrt().min(s0);
+    let disc = crate::siam::sqrt_f64((s12_sum * s12_sum - 4.0 * prod_sq).max(0.0));
+    let s1 = crate::siam::sqrt_f64((0.5 * (s12_sum + disc)).max(0.0)).min(s0);
     let s2 = if s1 > 0.0 {
         (det_a / (s0 * s1)).min(s1)
     } else {
@@ -696,17 +712,14 @@ pub fn frame_kabsch(
     let n = reference.len().min(mobile.len()).min(w.len());
     let cr = frame_centroid(&reference[..n], &w[..n]);
     let cm = frame_centroid(&mobile[..n], &w[..n]);
-    let h;
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 8 && have_avx512() {
-        h = unsafe { avx::centered_cov(reference, mobile, w, cr, cm, n) };
+    let h = if n >= 8 && have_avx512() {
+        unsafe { avx::centered_cov(reference, mobile, w, cr, cm, n) }
     } else {
-        h = centered_cov_scalar(reference, mobile, w, cr, cm, n);
-    }
+        centered_cov_scalar(reference, mobile, w, cr, cm, n)
+    };
     #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-    {
-        h = centered_cov_scalar(reference, mobile, w, cr, cm, n);
-    }
+    let h = centered_cov_scalar(reference, mobile, w, cr, cm, n);
     let al = frame_kabsch_rotation(&h);
     let rot = al.rotation;
     // Theobald: the RMSD follows from the largest eigenvalue of Horn's matrix.
@@ -730,7 +743,7 @@ pub fn frame_kabsch(
                 + pb[1] * pb[1]
                 + pb[2] * pb[2]);
     }
-    let rmsd = (e0 - 2.0 * al.lambda).max(0.0).sqrt();
+    let rmsd = crate::siam::sqrt_f64((e0 - 2.0 * al.lambda).max(0.0));
     (rot, rmsd, cr, cm)
 }
 
@@ -765,10 +778,11 @@ fn centered_cov_scalar(
 /// Exactly rounded sum.
 pub fn frame_exact_sum(x: &[f64]) -> f64 {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if x.len() >= 32 && have_avx512dq() {
-        if let Some(v) = unsafe { avx::exact_sum_dq(x) } {
-            return v;
-        }
+    if x.len() >= 32
+        && have_avx512dq()
+        && let Some(v) = unsafe { avx::exact_sum_dq(x) }
+    {
+        return v;
     }
     crate::repro::repro_sum(x)
 }
@@ -783,10 +797,11 @@ pub fn frame_exact_centroid(r: &[Row], w: &[f64]) -> Row {
     let n = r.len().min(w.len());
     let mut out = [0.0; 3];
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 1 && have_avx512() {
-        if let Some(c) = unsafe { avx::exact_centroid(r, w, n) } {
-            return c;
-        }
+    if n >= 1
+        && have_avx512()
+        && let Some(c) = unsafe { avx::exact_centroid(r, w, n) }
+    {
+        return c;
     }
     for d in 0..3 {
         let mut acc = ReproAcc::new();
@@ -883,7 +898,9 @@ mod certlane {
             if g == 0.0 {
                 return;
             }
-            if !(g > 0.0) || g.is_subnormal() {
+            if !matches!(g.partial_cmp(&0.0), Some(core::cmp::Ordering::Greater))
+                || g.is_subnormal()
+            {
                 self.flags |= 1;
                 return;
             }
@@ -935,7 +952,7 @@ mod certlane {
         pub(super) fn prod(&mut self, a: f64, b: f64) {
             self.flags |= bad(a) | bad(b);
             let hi = a * b;
-            let lo = a.mul_add(b, -hi);
+            let lo = crate::eft::fma_f64(a, b, -hi);
             self.flags |= bad(hi) | bad(lo);
             self.push(hi);
             if lo != 0.0 {
@@ -945,9 +962,9 @@ mod certlane {
         #[inline(always)]
         pub(super) fn prod3(&mut self, a: f64, b: f64, c: f64) {
             let hi = a * b;
-            let lo = a.mul_add(b, -hi);
+            let lo = crate::eft::fma_f64(a, b, -hi);
             let h1 = hi * c;
-            let l1 = hi.mul_add(c, -h1);
+            let l1 = crate::eft::fma_f64(hi, c, -h1);
             self.flags |= bad(a) | bad(b) | bad(c) | bad(hi) | bad(lo);
             self.push(h1);
             if l1 != 0.0 {
@@ -955,7 +972,7 @@ mod certlane {
             }
             if lo != 0.0 {
                 let h2 = lo * c;
-                let l2 = lo.mul_add(c, -h2);
+                let l2 = crate::eft::fma_f64(lo, c, -h2);
                 self.flags |= bad(h2) | bad(l2);
                 self.push(h2);
                 if l2 != 0.0 {
@@ -1167,8 +1184,8 @@ fn exact_kinetic_by_acc(m: &[f64], v: &[Row], n: usize) -> f64 {
         let mut k = 0;
         for t in i..end {
             let hm = 0.5 * m[t];
-            for d in 0..3 {
-                exact_dot3_tile(&mut buf, hm, v[t][d], v[t][d], &mut k);
+            for &u in &v[t] {
+                exact_dot3_tile(&mut buf, hm, u, u, &mut k);
             }
         }
         acc.add_slice(&buf[..k]);
@@ -1357,7 +1374,6 @@ mod avx2 {
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
-
 mod avx {
     use super::*;
     use core::arch::x86_64::*;
@@ -1719,7 +1735,7 @@ mod avx {
     #[inline]
     unsafe fn add_prod_fma(acc: &mut Sum2, a: f64, b: f64) {
         let h = a * b;
-        let r = a.mul_add(b, -h);
+        let r = crate::eft::fma_f64(a, b, -h);
         let (t, q) = two_sum(acc.raw_sum(), h);
         *acc = Sum2::from_parts(t, acc.raw_comp() + (q + r));
     }
@@ -1759,11 +1775,11 @@ mod avx {
                     return [acc[0].value(), acc[1].value(), acc[2].value()];
                 }
                 let mut acc = [Sum2::new(); 3];
-                for i in 0..n {
+                for (i, row) in r.iter().enumerate().take(n) {
                     let wi = *wp.add(i);
-                    add_prod_fma(&mut acc[0], wi, r[i][0]);
-                    add_prod_fma(&mut acc[1], wi, r[i][1]);
-                    add_prod_fma(&mut acc[2], wi, r[i][2]);
+                    add_prod_fma(&mut acc[0], wi, row[0]);
+                    add_prod_fma(&mut acc[1], wi, row[1]);
+                    add_prod_fma(&mut acc[2], wi, row[2]);
                 }
                 return [acc[0].value(), acc[1].value(), acc[2].value()];
             }
@@ -1933,7 +1949,7 @@ mod avx {
                 for j in 0..3 {
                     let da = a[i][j] - ca[j];
                     let wa = wi * da;
-                    let wa_e = wi.mul_add(da, -wa);
+                    let wa_e = crate::eft::fma_f64(wi, da, -wa);
                     for k in 0..3 {
                         let db = b[i][k] - cb[k];
                         add_prod_fma(&mut acc[j][k], wa, db);
@@ -1995,7 +2011,7 @@ mod avx {
                         for j in 0..3 {
                             let aj = a[t][j];
                             let wa = wt * aj;
-                            let wa_e = wt.mul_add(aj, -wa);
+                            let wa_e = crate::eft::fma_f64(wt, aj, -wa);
                             for k in 0..3 {
                                 let bk = b[t][k];
                                 add_prod_fma(&mut acc[j][k], wa, bk);
@@ -2016,7 +2032,7 @@ mod avx {
                     for j in 0..3 {
                         let aj = a[t][j];
                         let wa = wt * aj;
-                        let wa_e = wt.mul_add(aj, -wa);
+                        let wa_e = crate::eft::fma_f64(wt, aj, -wa);
                         for k in 0..3 {
                             let bk = b[t][k];
                             add_prod_fma(&mut acc[j][k], wa, bk);
@@ -2090,7 +2106,7 @@ mod avx {
                 for j in 0..3 {
                     let aj = a[i][j];
                     let wa = wi * aj;
-                    let wa_e = wi.mul_add(aj, -wa);
+                    let wa_e = crate::eft::fma_f64(wi, aj, -wa);
                     for k in 0..3 {
                         let bk = b[i][k];
                         add_prod_fma(&mut acc[j][k], wa, bk);
@@ -2296,10 +2312,9 @@ mod avx {
     #[target_feature(enable = "avx512f")]
     #[inline]
     unsafe fn add_kinetic_scalar_fma(acc: &mut Sum2, hm: f64, row: [f64; 3]) {
-        for d in 0..3 {
-            let u = row[d];
+        for u in row {
             let p = u * u;
-            let pe = u.mul_add(u, -p);
+            let pe = crate::eft::fma_f64(u, u, -p);
             unsafe { add_prod_fma(acc, hm, p) };
             acc.add(hm * pe);
         }
@@ -2754,8 +2769,8 @@ mod avx {
                 let aa = [ax, ay, az];
                 let bb = [bx, by, bz];
                 certavx::flag(ww, &mut flags);
-                for k in 0..3 {
-                    certavx::flag(bb[k], &mut flags);
+                for &b in &bb {
+                    certavx::flag(b, &mut flags);
                 }
                 for j in 0..3 {
                     let hi = _mm512_mul_pd(ww, aa[j]);
@@ -2855,8 +2870,8 @@ mod avx {
                 let aa = [ax, ay, az];
                 let bb = [bx, by, bz];
                 flags |= certavx::badv_dq(ww);
-                for k in 0..3 {
-                    flags |= certavx::badv_dq(bb[k]);
+                for &b in &bb {
+                    flags |= certavx::badv_dq(b);
                 }
                 for j in 0..3 {
                     let hi = _mm512_mul_pd(ww, aa[j]);
@@ -2925,8 +2940,8 @@ mod avx {
                 let mut run = certlane::Run::new();
                 for t in 0..n {
                     let hm = 0.5 * m[t];
-                    for d in 0..3 {
-                        run.prod3(hm, v[t][d], v[t][d]);
+                    for &u in &v[t] {
+                        run.prod3(hm, u, u);
                     }
                 }
                 return run.finish();
@@ -2985,8 +3000,8 @@ mod avx {
             let mut run = certavx::foldrun(sum, comp, sig);
             while i < n {
                 let hm = 0.5 * m[i];
-                for d in 0..3 {
-                    run.prod3(hm, v[i][d], v[i][d]);
+                for &u in &v[i] {
+                    run.prod3(hm, u, u);
                 }
                 i += 1;
             }
@@ -3147,8 +3162,8 @@ mod avx {
             let mut run = certavx::foldrun(sum, comp, sig);
             while i < n {
                 let hm = 0.5 * m[i];
-                for d in 0..3 {
-                    run.prod3(hm, v[i][d], v[i][d]);
+                for &u in &v[i] {
+                    run.prod3(hm, u, u);
                 }
                 i += 1;
             }
@@ -3249,9 +3264,36 @@ mod avx {
     }
 }
 
+#[inline]
+fn cos_f64(x: f64) -> f64 {
+    #[cfg(feature = "std")]
+    {
+        x.cos()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        crate::special::cospi_certified(x / core::f64::consts::PI)
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn sin_f64(x: f64) -> f64 {
+    #[cfg(feature = "std")]
+    {
+        x.sin()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        crate::special::sinpi_certified(x / core::f64::consts::PI)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     /// `mobile = reference @ Q` holds exactly for the rotation `Q = Qn / 25` of the integer
     /// quaternion (1, 2, 2, 4) on multiples of 100, so the optimal `R` is `Q^T`, and the
@@ -3326,7 +3368,7 @@ mod tests {
     /// of the total, near two ulps when the sum sits high in its binade.
     #[test]
     fn kinetic_keeps_the_rounding_of_the_squared_speed_past_16_rows() {
-        let y = 2.0f64.powi(-53).sqrt() * (1.0 - 1e-6);
+        let y = crate::siam::sqrt_f64(2.0f64.powi(-53)) * (1.0 - 1e-6);
         let n = 62;
         let m = vec![1.0; n];
         let v = vec![[1.0, y, y]; n];
@@ -3406,7 +3448,7 @@ mod tests {
     #[test]
     fn horn_rotation_recovers_a_known_rotation() {
         let a = cloud(40, 5);
-        let (c, s) = (0.4f64.cos(), 0.4f64.sin());
+        let (c, s) = (cos_f64(0.4), sin_f64(0.4));
         let b: Vec<Row> = a
             .iter()
             .map(|p| [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]])
@@ -3501,7 +3543,7 @@ mod tests {
     fn mean_and_sum_short_paths_match_sum2_and_edges() {
         for n in 0..=33usize {
             let x: Vec<f64> = (0..n)
-                .map(|i| ((i as f64) * 1.13 + 0.5).sin() * 4.5)
+                .map(|i| sin_f64((i as f64) * 1.13 + 0.5) * 4.5)
                 .collect();
             let s_got = frame_sum(&x);
             let s_ref = crate::repro::repro_sum(&x);
@@ -3563,8 +3605,8 @@ mod tests {
             let w = vec![1.0 / n as f64; n];
             let (rot_id, rmsd_id, _, _) = frame_kabsch(&a, &a, &w);
             assert!(rmsd_id < 1e-13, "id n={n} rmsd={rmsd_id}");
-            for i in 0..3 {
-                assert!((rot_id[i][i] - 1.0).abs() < 1e-12);
+            for (i, row) in rot_id.iter().enumerate() {
+                assert!((row[i] - 1.0).abs() < 1e-12);
             }
             // 180 degree rotation about z: (x, y, z) -> (-x, -y, z).
             let b: Vec<Row> = a.iter().map(|p| [-p[0], -p[1], p[2]]).collect();
@@ -3591,8 +3633,8 @@ mod tests {
             );
             let mut acc_k = ReproAcc::new();
             for i in 0..n {
-                for d in 0..3 {
-                    let (hi, lo) = two_prod_fma(a[i][d], a[i][d]);
+                for &u in &a[i] {
+                    let (hi, lo) = two_prod_fma(u, u);
                     acc_k.add_prod(0.5 * w[i], hi);
                     acc_k.add_prod(0.5 * w[i], lo);
                 }

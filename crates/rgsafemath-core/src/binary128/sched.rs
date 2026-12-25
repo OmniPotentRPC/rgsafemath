@@ -204,40 +204,71 @@ fn worker_cpu(cpus: &[usize], i: usize) -> Option<usize> {
 }
 
 /// CPUs the process is allowed to run on, in ascending order.
+///
+/// The calling thread's own mask can be one CPU when OpenMP has bound that
+/// thread. The union of every thread in this process keeps the CPUs those
+/// threads still hold.
 #[cfg(feature = "par")]
 fn allowed_cpus() -> Vec<usize> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        let mut mask = [0u8; 128];
-        let rc: i64;
-        unsafe {
-            core::arch::asm!(
-                "syscall",
-                in("rax") 204u64,
-                in("rdi") 0u64,
-                in("rsi") mask.len(),
-                in("rdx") mask.as_mut_ptr(),
-                lateout("rax") rc,
-                clobber_abi("system"),
-            );
-        }
-        // The raw syscall returns the copied mask length in bytes on success.
-        if rc <= 0 || rc as usize > mask.len() {
-            return Vec::new();
-        }
-        let mut cpus = Vec::new();
-        for (index, byte) in mask.iter().enumerate() {
-            for bit in 0..8 {
-                if byte & (1 << bit) != 0 {
-                    cpus.push(index * 8 + bit);
+        static CACHED: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+        CACHED
+            .get_or_init(|| {
+                let Some(mut mask) = affinity() else {
+                    return Vec::new();
+                };
+                if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+                    for task in tasks.flatten() {
+                        let name = task.file_name();
+                        let Some(tid) = name.to_str().and_then(|t| t.parse::<u64>().ok()) else {
+                            continue;
+                        };
+                        if let Some(other) = thread_affinity(tid) {
+                            for (slot, byte) in mask.iter_mut().zip(other.iter()) {
+                                *slot |= *byte;
+                            }
+                        }
+                    }
                 }
-            }
-        }
-        cpus
+                let mut cpus = Vec::new();
+                for (index, byte) in mask.iter().enumerate() {
+                    for bit in 0..8 {
+                        if byte & (1 << bit) != 0 {
+                            cpus.push(index * 8 + bit);
+                        }
+                    }
+                }
+                cpus
+            })
+            .clone()
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
         Vec::new()
+    }
+}
+
+/// Affinity mask of one thread in this process.
+#[cfg(all(feature = "par", target_os = "linux", target_arch = "x86_64"))]
+fn thread_affinity(tid: u64) -> Option<[u8; 128]> {
+    let mut mask = [0u8; 128];
+    let rc: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            in("rax") 204u64,
+            in("rdi") tid,
+            in("rsi") mask.len(),
+            in("rdx") mask.as_mut_ptr(),
+            lateout("rax") rc,
+            clobber_abi("system"),
+        );
+    }
+    if rc <= 0 || rc as usize > mask.len() {
+        None
+    } else {
+        Some(mask)
     }
 }
 
@@ -313,16 +344,14 @@ mod tests {
         let cpus = allowed_cpus();
         assert!(!cpus.is_empty());
         let mask = affinity().expect("sched_getaffinity");
-        let mut seen = 0usize;
         for (index, byte) in mask.iter().enumerate() {
             for bit in 0..8 {
                 if byte & (1 << bit) != 0 {
-                    assert_eq!(cpus.get(seen), Some(&(index * 8 + bit)));
-                    seen += 1;
+                    assert!(cpus.contains(&(index * 8 + bit)));
                 }
             }
         }
-        assert_eq!(seen, cpus.len());
+        assert!(cpus.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]

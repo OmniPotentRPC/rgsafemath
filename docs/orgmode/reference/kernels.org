@@ -117,12 +117,21 @@ bit patterns of an interval, so every binade gets the same share.
 It draws 10^8 to 10^9 numbers from each of 185 intervals.
 The intervals end where a kernel changes its algorithm.
 =hard_cases.json= keeps the worst inputs of each kernel.
+It also holds inputs that others have published: those where other libraries
+have their largest errors, from [[https://members.loria.fr/PZimmermann/papers/accuracy.pdf][Accuracy of Mathematical Functions]] by Gladman
+and others, and those that are hardest to round, from [[https://core-math.gitlabpages.inria.fr][CORE-MATH]].
 
 Two scripts evaluate these inputs and a grid again, against 256-bit =mpmath=:
 =verify_ulp.py= for the elementary kernels and =audit_v020_binary_ulp.py= for
 the special kernels.
 They fail above the stated maximum.
 =tests/certified_hard_cases.rs= repeats the inputs in =cargo test=.
+
+=edge_search.py= visits inputs that a random search does not meet.
+They are powers of two, numbers with few bits, and the neighbours of zeros,
+poles, table entries and limits of the algorithms.
+For functions with several arguments they are combinations of such numbers.
+Its reference is the ball arithmetic of Arb, which encloses each exact value.
 
 =sweep_statistics.c= searches the functions with two and three arguments.
 It draws 10^7 to 10^8 samples from each of 71 boxes.
@@ -134,6 +143,11 @@ neighbours of zeros and poles, and probabilities down to the smallest binary64
 number.
 =tests/statistics_oracle.rs= compares them, and checks identities such as the
 duplication formula of the gamma function.
+
+=tests/special_values.rs= compares the results at zeros, poles, infinities and
+NaN with Annex F of the C standard.
+=bounds_search.py= compares the error bounds of the matrix kernels, of
+=comp_clenshaw= and of =ozaki2_dot= with exact arithmetic.
 
 | Kernel | Inputs searched | Largest error | Stated maximum |
 |--------+-----------------+---------------+----------------|

@@ -1,3 +1,6 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
 //! Optional placement of a buffer on the calling thread's memory node.
 //!
 //! The values in the buffer stay as they were.

@@ -218,9 +218,9 @@ def check_not_silent_zero(name: str, fn: Callable[[], object], native: object) -
 over = np.ones(16_777_232)
 check_not_silent_zero("sum2 ones n=16777232", lambda: gpu.sum2(over), sm.sum2(over))
 long_ones = np.ones(1_456_000)
-check_not_silent_zero(
-    "dot2 ones n=1456000",
-    lambda: gpu.dot2(long_ones, long_ones),
-    sm.dot2(long_ones, long_ones),
-)
+native_long = sm.dot2(long_ones, long_ones)
+if _hex(native_long) != "4136378000000000":
+    failed += 1
+    print("FAIL", "native dot2 n=1456000", _hex(native_long))
+check("dot2 ones n=1456000", lambda: gpu.dot2(long_ones, long_ones), native_long)
 print("webgpu python failed", failed)

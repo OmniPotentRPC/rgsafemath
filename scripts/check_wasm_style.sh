@@ -30,6 +30,7 @@ python_files=(
   scripts/wasm_checks.py
   scripts/wasm_verify.py
   scripts/webgpu_long_dot.py
+  tests/python/test_dot2_lane_budget.py
   tests/python/test_jax_ops.py
   tests/python/test_rgsafemath.py
   tests/python/test_wasm_gpu.py

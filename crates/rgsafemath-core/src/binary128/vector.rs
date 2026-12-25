@@ -378,7 +378,7 @@ fn add_product<W: Words>(
     }
     let x_field = W::select(less, c_field, field);
     let y_field = W::select(less, field, c_field);
-    let y = shift_right(y, x_field - y_field);
+    y = shift_right(y, x_field - y_field);
     // The next steps need bit 253 or 254 as the leading bit of `x`, unless `y` is zero.
     let alone = (y[0] | y[1] | y[2] | y[3]).is_zero();
     let sure = W::either(alone, W::splat((1 << 61) - 1).lt(x[3]));

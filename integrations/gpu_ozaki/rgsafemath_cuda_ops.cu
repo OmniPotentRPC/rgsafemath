@@ -824,9 +824,61 @@ __device__ __forceinline__ Sum2State sum2_merge(Sum2State a, Sum2State b) {
     return {t.s, __dadd_rn(a.c, __dadd_rn(t.c, b.c))};
 }
 
-// `sum + comp`, or `sum` alone where it is not finite, matching `Sum2::value`.
-__device__ __forceinline__ double sum2_value(Sum2State acc) {
-    return f64_nonfinite(acc.s) ? acc.s : __dadd_rn(acc.s, acc.c);
+// The exact sum for one thread, rounded once, or `sum` if that is NaN.
+__device__ __noinline__ double exact_sum_or(double sum, const double *x, size_t n) {
+    int64_t bins[REPRO_LIMBS];
+    uint32_t flags = 0u;
+    int pending = 0;
+    repro_clear_bins(bins, &flags, &pending);
+    for (size_t i = 0; i < n; ++i) {
+        repro_add_local(bins, &flags, &pending, x[i]);
+    }
+    repro_normalize_bins(bins);
+    const double exact = repro_finalize_bins(bins, flags);
+    return exact != exact ? sum : exact;
+}
+
+__device__ __noinline__ double exact_dot_or(
+    double sum, const double *x, const double *y, size_t n) {
+    ThreadDot acc;
+    thread_dot_clear(acc);
+    for (size_t i = 0; i < n; ++i) {
+        repro_add_prod(acc, x[i], y[i]);
+    }
+    const double exact = finalize_repro_dot(acc.bins, acc.flags, acc.has_ext, acc.ext);
+    return exact != exact ? sum : exact;
+}
+
+// Writes `sum + comp`. Every thread of the block calls this with the same `acc`. Where a term or a
+// running sum overflowed, the block takes the exact sum instead, rounded once. If that is NaN,
+// `acc.s` is NaN as well.
+__device__ void block_finish_sum(Sum2State acc, const double *x, size_t n, double *out) {
+    const double value = __dadd_rn(acc.s, acc.c);
+    if (f64_nonfinite(value)) {
+        block_repro_sum(x, n, out);
+        if (threadIdx.x == 0 && out[0] != out[0]) {
+            out[0] = acc.s;
+        }
+    } else if (threadIdx.x == 0) {
+        out[0] = value;
+    }
+    __syncthreads();
+}
+
+// Writes `sum + comp`. Every thread of the block calls this with the same `acc`. Where a term or a
+// running sum overflowed, the block takes the exact sum instead, rounded once. If that is NaN,
+// `acc.s` is NaN as well.
+__device__ void block_finish_dot(Sum2State acc, const double *x, const double *y, size_t n, double *out) {
+    const double value = __dadd_rn(acc.s, acc.c);
+    if (f64_nonfinite(value)) {
+        block_repro_dot(x, y, n, out);
+        if (threadIdx.x == 0 && out[0] != out[0]) {
+            out[0] = acc.s;
+        }
+    } else if (threadIdx.x == 0) {
+        out[0] = value;
+    }
+    __syncthreads();
 }
 
 __global__ void sum2_stage1_kernel(const double *x, size_t n, Sum2State *partials) {
@@ -874,14 +926,32 @@ __global__ void dot2_stage1_kernel(
     }
 }
 
-__global__ void sum2_stage2_kernel(const Sum2State *partials, int n_blocks, double *out) {
+__global__ void sum2_stage2_kernel(
+    const Sum2State *partials, int n_blocks, const double *x, size_t n, double *out) {
+    __shared__ Sum2State total;
     if (threadIdx.x == 0) {
         Sum2State acc{0.0, 0.0};
         for (int b = 0; b < n_blocks; ++b) {
             acc = sum2_merge(acc, partials[b]);
         }
-        out[0] = sum2_value(acc);
+        total = acc;
     }
+    __syncthreads();
+    block_finish_sum(total, x, n, out);
+}
+
+__global__ void dot2_stage2_kernel(
+    const Sum2State *partials, int n_blocks, const double *x, const double *y, size_t n, double *out) {
+    __shared__ Sum2State total;
+    if (threadIdx.x == 0) {
+        Sum2State acc{0.0, 0.0};
+        for (int b = 0; b < n_blocks; ++b) {
+            acc = sum2_merge(acc, partials[b]);
+        }
+        total = acc;
+    }
+    __syncthreads();
+    block_finish_dot(total, x, y, n, out);
 }
 
 __device__ void sum2_sequential(const double *x, size_t n, double *out) {
@@ -889,7 +959,8 @@ __device__ void sum2_sequential(const double *x, size_t n, double *out) {
     for (size_t i = 0; i < n; ++i) {
         acc = sum2_add(acc, x[i]);
     }
-    out[0] = sum2_value(acc);
+    const double value = __dadd_rn(acc.s, acc.c);
+    out[0] = f64_nonfinite(value) ? exact_sum_or(acc.s, x, n) : value;
 }
 
 __device__ void dot2_sequential(const double *x, const double *y, size_t n, double *out) {
@@ -897,7 +968,8 @@ __device__ void dot2_sequential(const double *x, const double *y, size_t n, doub
     for (size_t i = 0; i < n; ++i) {
         acc = sum2_add_prod(acc, x[i], y[i]);
     }
-    out[0] = sum2_value(acc);
+    const double value = __dadd_rn(acc.s, acc.c);
+    out[0] = f64_nonfinite(value) ? exact_dot_or(acc.s, x, y, n) : value;
 }
 
 __global__ void sum2_seq_kernel(const double *x, size_t n, double *out) {
@@ -933,10 +1005,7 @@ __device__ void block_sum2(const double *x, size_t n, double *out) {
         }
         __syncthreads();
     }
-    if (threadIdx.x == 0) {
-        out[0] = (n == 0) ? 0.0 : sum2_value(s_buf[0]);
-    }
-    __syncthreads();
+    block_finish_sum(s_buf[0], x, n, out);
 }
 
 __device__ void block_dot2(const double *x, const double *y, size_t n, double *out) {
@@ -960,10 +1029,7 @@ __device__ void block_dot2(const double *x, const double *y, size_t n, double *o
         }
         __syncthreads();
     }
-    if (threadIdx.x == 0) {
-        out[0] = (n == 0) ? 0.0 : sum2_value(s_buf[0]);
-    }
-    __syncthreads();
+    block_finish_dot(s_buf[0], x, y, n, out);
 }
 
 __global__ void sum2_rows_kernel(const double *x, size_t rows, size_t width, double *out) {
@@ -1378,7 +1444,7 @@ int rgsafemath_cuda_sum2_f64(
         return static_cast<int>(alloc_err);
     }
     sum2_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, n, partials);
-    sum2_stage2_kernel<<<1, 1, 0, stream>>>(partials, blocks, d_out);
+    sum2_stage2_kernel<<<1, kReproBlock, 0, stream>>>(partials, blocks, d_x, n, d_out);
     return finish_async_scratch(partials, stream, cudaGetLastError());
 }
 
@@ -1405,7 +1471,7 @@ int rgsafemath_cuda_dot2_f64(
         return static_cast<int>(alloc_err);
     }
     dot2_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, d_y, n, partials);
-    sum2_stage2_kernel<<<1, 1, 0, stream>>>(partials, blocks, d_out);
+    dot2_stage2_kernel<<<1, kReproBlock, 0, stream>>>(partials, blocks, d_x, d_y, n, d_out);
     return finish_async_scratch(partials, stream, cudaGetLastError());
 }
 

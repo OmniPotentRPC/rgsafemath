@@ -117,6 +117,38 @@ int main() {
         const double large[3] = {most, most, 1.0};
         const double unit[3] = {1.0, 1.0, 1.0};
         CHECK(rgsafemath::dot2(large, unit, 3) == inf && rgsafemath::dot2(large, unit, 2) == inf);
+        // Terms, products and running sums that leave the range where the sum does not.
+        const double term = -3.5594711432566133e307;
+        for (std::size_t n = 2; n <= 40; ++n) {
+            for (std::size_t i = 0; i < n; ++i) {
+                std::vector<double> x(n, 0.0), half(n), two(n, 512.0);
+                const std::vector<double> ones(n, 1.0);
+                x[i] = term;
+                x[(i + 1) % n] = most;
+                if (n > 3) {
+                    x[(i + 2) % n] = most;
+                    x[(i + 3) % n] = -most;
+                }
+                for (std::size_t k = 0; k < n; ++k) half[k] = x[k] / 512.0;
+                CHECK(rgsafemath::sum2(x) == term + most);
+                CHECK(rgsafemath::dot2(x, ones) == term + most);
+                CHECK(rgsafemath::dot2(two, half) == term + most);
+            }
+        }
+        for (const double sign : {1.0, -1.0}) {
+            for (double other = most; other > 0x1p960; other *= 0.7) {
+                const double a = -sign * other, b = sign * most;
+                rgsafemath::Sum2 sums, products, left, right;
+                for (const double v : {a, b}) {
+                    sums.add(v);
+                    products.add_prod(v, 1.0);
+                }
+                left.add(a);
+                right.add(b);
+                left.merge(right);
+                CHECK(sums.value() == a + b && products.value() == a + b && left.value() == a + b);
+            }
+        }
     }
 
     auto oz = rgsafemath::ozaki2_dot(xs, ys);
@@ -186,6 +218,15 @@ int main() {
             CHECK(is(dd64(inf) / dd64(2.0), inf) && is(dd64(1.0) / dd64(0.0), inf) && is(dd64(1.0) / dd64(-0.0), -inf));
             CHECK(is(dd64(1.0) / dd64(inf), 0.0) && is(dd64(1.0) / dd64(-inf), -0.0));
             CHECK(is(dd64(max) + dd64(max), inf) && is(dd64(-max) * dd64(2.0), -inf) && is(dd64(max) / dd64(0.5), inf));
+            // `max` as an operand, where a step on the way to the error overflows.
+            for (double other = max; other > 0x1p960; other *= 0.7) {
+                for (const double sign : {1.0, -1.0}) {
+                    const dd64 a(-sign * other, sign * 0x1p880), b(sign * max, sign * 0x1p900);
+                    const dd64 half = dd64(a.hi / 2, a.lo / 2) + dd64(b.hi / 2, b.lo / 2);
+                    const dd64 twice(2 * half.hi, 2 * half.lo);
+                    CHECK(isfinite(a + b) && a + b == twice && b + a == twice && a - (-b) == twice);
+                }
+            }
             // Only the low parts carry these over the largest double.
             const double below_half_ulp = std::nextafter(std::ldexp(1.0, 970), 0.0);
             CHECK(is(dd64(max, below_half_ulp) + dd64(below_half_ulp), inf));

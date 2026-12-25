@@ -157,16 +157,29 @@ pub extern "C" fn rgsafemath_sum2_init() -> RgsafemathSum2 {
     }
 }
 
+/// Adds `x + low` as [`Sum2`] does. In a function of its own, the test of the error is faster than
+/// its test of the term. A NaN error means that `x` is `±f64::MAX` or that something is not finite.
+#[inline(always)]
+fn sum2_step(state: &mut RgsafemathSum2, x: f64, low: f64) {
+    let (sum, error) = two_sum(state.sum, x);
+    if error.is_nan() {
+        let mut s = Sum2::from_parts(state.sum, state.comp);
+        s.merge(Sum2::from_parts(x, low));
+        state.sum = s.raw_sum();
+        state.comp = s.raw_comp();
+        return;
+    }
+    state.sum = sum;
+    state.comp += error + low;
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sum2_add(acc: *mut RgsafemathSum2, x: f64) {
     if acc.is_null() || !acc.is_aligned() {
         return;
     }
-    let state = unsafe { &mut *acc };
-    let mut s = Sum2::from_parts(state.sum, state.comp);
-    s.add(x);
-    state.sum = s.raw_sum();
-    state.comp = s.raw_comp();
+    // Negative zero, because adding it changes nothing.
+    sum2_step(unsafe { &mut *acc }, x, -0.0);
 }
 
 #[unsafe(no_mangle)]
@@ -174,11 +187,8 @@ pub unsafe extern "C" fn rgsafemath_sum2_add_prod(acc: *mut RgsafemathSum2, a: f
     if acc.is_null() || !acc.is_aligned() {
         return;
     }
-    let state = unsafe { &mut *acc };
-    let mut s = Sum2::from_parts(state.sum, state.comp);
-    s.add_prod(a, b);
-    state.sum = s.raw_sum();
-    state.comp = s.raw_comp();
+    let (product, error) = two_prod_fma(a, b);
+    sum2_step(unsafe { &mut *acc }, product, error);
 }
 
 #[unsafe(no_mangle)]
@@ -186,11 +196,7 @@ pub unsafe extern "C" fn rgsafemath_sum2_merge(dst: *mut RgsafemathSum2, other: 
     if dst.is_null() || !dst.is_aligned() {
         return;
     }
-    let state = unsafe { &mut *dst };
-    let mut s = Sum2::from_parts(state.sum, state.comp);
-    s.merge(Sum2::from_parts(other.sum, other.comp));
-    state.sum = s.raw_sum();
-    state.comp = s.raw_comp();
+    sum2_step(unsafe { &mut *dst }, other.sum, other.comp);
 }
 
 #[unsafe(no_mangle)]

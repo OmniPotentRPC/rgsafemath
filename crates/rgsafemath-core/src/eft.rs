@@ -16,7 +16,9 @@
 //!   residual kernel ([`csr_dot2_residual`]) for iterative refinement and
 //!   backward-error certificates.
 
+use crate::repro::{repro_dot, repro_sum};
 use crate::shared::for_rows;
+use crate::wide_sum::exact_sum_of;
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 
@@ -29,13 +31,23 @@ pub const fn unit_roundoff() -> f64 {
 /// Knuth's error-free two-sum (Algorithm 3.1 of Ogita, Rump & Oishi 2005).
 ///
 /// Returns `(s, e)` with `s = fl(a + b)` and `a + b == s + e` exactly in
-/// real arithmetic whenever `s` does not overflow.
+/// real arithmetic whenever `s` does not overflow. The one exception is
+/// `b = ±f64::MAX`, for which `s - a` can overflow and then makes `e` NaN.
 #[inline(always)]
 pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
     let z = s - a;
     let e = (a - (s - z)) + (b - z);
     (s, e)
+}
+
+/// [`two_sum`] without that exception: `s - a` cannot overflow once the operands are swapped.
+#[inline(always)]
+fn two_sum_wide(a: f64, b: f64) -> (f64, f64) {
+    if b.abs() == f64::MAX {
+        return two_sum(b, a);
+    }
+    two_sum(a, b)
 }
 
 /// Dekker's fast two-sum assuming `|a| >= |b|`.
@@ -544,6 +556,47 @@ pub(crate) fn compensated(sum: f64, comp: f64) -> f64 {
     if sum.is_finite() { sum + comp } else { sum }
 }
 
+/// `sum + comp` for the running sum of `values`.
+///
+/// An infinity on the way, or an error that overflowed, says little about the sum itself.
+/// Where the result is not finite, the exact sum is taken instead, rounded once.
+#[inline(always)]
+pub(crate) fn finish_sum(sum: f64, comp: f64, values: &[f64]) -> f64 {
+    #[cold]
+    #[inline(never)]
+    fn exact(sum: f64, values: &[f64]) -> f64 {
+        number_or(repro_sum(values), sum)
+    }
+    let value = sum + comp;
+    if value.is_finite() {
+        value
+    } else {
+        exact(sum, values)
+    }
+}
+
+/// [`finish_sum`] for the running sum of the products `x[i] * y[i]`.
+#[inline(always)]
+pub(crate) fn finish_dot(sum: f64, comp: f64, x: &[f64], y: &[f64]) -> f64 {
+    #[cold]
+    #[inline(never)]
+    fn exact(sum: f64, x: &[f64], y: &[f64]) -> f64 {
+        number_or(repro_dot(x, y), sum)
+    }
+    let value = sum + comp;
+    if value.is_finite() {
+        value
+    } else {
+        exact(sum, x, y)
+    }
+}
+
+/// `exact`, or `sum` if that is NaN. The running sum is NaN as well then, and it keeps the
+/// payload of the first one.
+pub(crate) fn number_or(exact: f64, sum: f64) -> f64 {
+    if exact.is_nan() { sum } else { exact }
+}
+
 /// Running Ogita--Rump--Oishi `Sum2` compensated accumulator.
 ///
 /// Maintains `(sum, comp)` such that `sum + comp` approximates the exact sum
@@ -585,7 +638,7 @@ impl Sum2 {
     /// Add `x` into the compensated sum using Knuth's [`two_sum`].
     #[inline(always)]
     pub fn add(&mut self, x: f64) {
-        let (s, e) = two_sum(self.sum, x);
+        let (s, e) = two_sum_wide(self.sum, x);
         self.sum = s;
         self.comp += e;
     }
@@ -594,7 +647,7 @@ impl Sum2 {
     #[inline(always)]
     pub fn add_prod(&mut self, a: f64, b: f64) {
         let (h, r) = two_prod_fma(a, b);
-        let (s, q) = two_sum(self.sum, h);
+        let (s, q) = two_sum_wide(self.sum, h);
         self.sum = s;
         self.comp += q + r;
     }
@@ -603,7 +656,7 @@ impl Sum2 {
     #[inline(always)]
     pub fn add_prod_dekker(&mut self, a: f64, b: f64) {
         let (h, r) = two_prod(a, b);
-        let (s, q) = two_sum(self.sum, h);
+        let (s, q) = two_sum_wide(self.sum, h);
         self.sum = s;
         self.comp += q + r;
     }
@@ -611,12 +664,41 @@ impl Sum2 {
     /// Merge another [`Sum2`] accumulator into `self` (for parallel fold/reduce).
     #[inline(always)]
     pub fn merge(&mut self, other: Self) {
+        let (s, e) = two_sum_wide(self.sum, other.sum);
+        self.sum = s;
+        self.comp += e + other.comp;
+    }
+
+    /// [`Sum2::add`] for a kernel that ends in [`finish_sum`]. The error of adding `±f64::MAX`
+    /// may be NaN.
+    #[inline(always)]
+    pub(crate) fn step(&mut self, x: f64) {
+        let (s, e) = two_sum(self.sum, x);
+        self.sum = s;
+        self.comp += e;
+    }
+
+    /// [`Sum2::add_prod`] for a kernel that ends in [`finish_dot`].
+    #[inline(always)]
+    pub(crate) fn step_prod(&mut self, a: f64, b: f64) {
+        let (h, r) = two_prod_fma(a, b);
+        let (s, q) = two_sum(self.sum, h);
+        self.sum = s;
+        self.comp += q + r;
+    }
+
+    /// [`Sum2::merge`] for a kernel that ends in [`finish_sum`] or [`finish_dot`].
+    #[inline(always)]
+    pub(crate) fn join(&mut self, other: Self) {
         let (s, e) = two_sum(self.sum, other.sum);
         self.sum = s;
         self.comp += e + other.comp;
     }
 
     /// Final compensated value `fl(sum + comp)`.
+    ///
+    /// The accumulator does not keep its terms, so a running sum that overflows stays infinite
+    /// also if later terms would bring it back. [`sum2`] and [`dot2`] return the finite sum.
     ///
     /// A sum that is not finite is returned as it is, which is the infinity or NaN of plain
     /// arithmetic. The errors of such a sum are no numbers.
@@ -728,9 +810,9 @@ pub fn dot_plain(x: &[f64], y: &[f64]) -> f64 {
 pub fn sum2_seq(values: &[f64]) -> f64 {
     let mut acc = Sum2::new();
     for &x in values {
-        acc.add(x);
+        acc.step(x);
     }
-    acc.value()
+    finish_sum(acc.sum, acc.comp, values)
 }
 
 /// Strictly sequential left-to-right Ogita--Rump--Oishi `Dot2` (FMA).
@@ -744,11 +826,21 @@ pub fn dot2_seq(x: &[f64], y: &[f64]) -> f64 {
             return unsafe { dot2_seq_fma(x, y) };
         }
     }
+    dot2_seq_scalar(x, y)
+}
+
+/// Without FMA instructions every step calls `fma`. Its own function keeps the registers that
+/// needs out of [`dot2_seq`].
+#[cfg_attr(
+    all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")),
+    inline(never)
+)]
+fn dot2_seq_scalar(x: &[f64], y: &[f64]) -> f64 {
     let mut acc = Sum2::new();
     for (&a, &b) in x.iter().zip(y.iter()) {
-        acc.add_prod(a, b);
+        acc.step_prod(a, b);
     }
-    acc.value()
+    finish_dot(acc.sum, acc.comp, x, y)
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
@@ -763,7 +855,7 @@ unsafe fn dot2_seq_fma(x: &[f64], y: &[f64]) -> f64 {
         sum = s;
         comp += q + r;
     }
-    compensated(sum, comp)
+    finish_dot(sum, comp, x, y)
 }
 
 /// `Dot2` using Dekker's non-FMA two-product.
@@ -774,7 +866,7 @@ pub fn dot2_dekker(x: &[f64], y: &[f64]) -> f64 {
     for (&a, &b) in x.iter().zip(y.iter()) {
         acc.add_prod_dekker(a, b);
     }
-    acc.value()
+    finish_dot(acc.sum, acc.comp, x, y)
 }
 
 // ============================================================================
@@ -796,10 +888,10 @@ pub fn dot2_dekker(x: &[f64], y: &[f64]) -> f64 {
 #[inline(always)]
 pub(crate) fn reduce_lanes4(s: [f64; 4], c: [f64; 4]) -> Sum2 {
     let mut a0 = Sum2::from_parts(s[0], c[0]);
-    a0.merge(Sum2::from_parts(s[2], c[2]));
+    a0.join(Sum2::from_parts(s[2], c[2]));
     let mut a1 = Sum2::from_parts(s[1], c[1]);
-    a1.merge(Sum2::from_parts(s[3], c[3]));
-    a0.merge(a1);
+    a1.join(Sum2::from_parts(s[3], c[3]));
+    a0.join(a1);
     a0
 }
 
@@ -813,7 +905,7 @@ pub(crate) fn reduce_lanes8(s: [f64; 8], c: [f64; 8]) -> Sum2 {
     let mut c4 = [0.0_f64; 4];
     for k in 0..4 {
         let mut a = Sum2::from_parts(s[k], c[k]);
-        a.merge(Sum2::from_parts(s[k + 4], c[k + 4]));
+        a.join(Sum2::from_parts(s[k + 4], c[k + 4]));
         s4[k] = a.raw_sum();
         c4[k] = a.raw_comp();
     }
@@ -830,7 +922,7 @@ pub(crate) fn reduce_lanes16(s: [f64; 16], c: [f64; 16]) -> Sum2 {
     let mut c8 = [0.0_f64; 8];
     for k in 0..8 {
         let mut a = Sum2::from_parts(s[k], c[k]);
-        a.merge(Sum2::from_parts(s[k + 8], c[k + 8]));
+        a.join(Sum2::from_parts(s[k + 8], c[k + 8]));
         s8[k] = a.raw_sum();
         c8[k] = a.raw_comp();
     }
@@ -920,6 +1012,12 @@ pub fn sum2(values: &[f64]) -> f64 {
     if values.len() < 8 {
         return sum2_seq(values);
     }
+    sum2_wide(values)
+}
+
+/// The wide kernels of [`sum2`]. Their large frame stays out of a short call.
+#[inline(never)]
+fn sum2_wide(values: &[f64]) -> f64 {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         if std::is_x86_feature_detected!("avx512f") {
@@ -1020,9 +1118,9 @@ fn sum2_canonical_scalar(values: &[f64]) -> f64 {
         }
         let mut acc = reduce_lanes8(s, c);
         for &v in &values[8..] {
-            acc.add(v);
+            acc.step(v);
         }
-        return acc.value();
+        return finish_sum(acc.sum, acc.comp, values);
     }
     let mut s = [0.0_f64; 16];
     let mut c = [0.0_f64; 16];
@@ -1045,10 +1143,10 @@ fn sum2_canonical_scalar(values: &[f64]) -> f64 {
     }
     let mut acc = reduce_lanes16(s, c);
     while i < n {
-        acc.add(values[i]);
+        acc.step(values[i]);
         i += 1;
     }
-    acc.value()
+    finish_sum(acc.sum, acc.comp, values)
 }
 
 #[inline]
@@ -1068,9 +1166,9 @@ fn dot2_canonical_scalar(x: &[f64], y: &[f64]) -> f64 {
         }
         let mut acc = reduce_lanes8(p, c);
         for i in 8..n {
-            acc.add_prod(x[i], y[i]);
+            acc.step_prod(x[i], y[i]);
         }
-        return acc.value();
+        return finish_dot(acc.sum, acc.comp, x, y);
     }
     let mut p = [0.0_f64; 16];
     let mut c = [0.0_f64; 16];
@@ -1095,10 +1193,10 @@ fn dot2_canonical_scalar(x: &[f64], y: &[f64]) -> f64 {
     }
     let mut acc = reduce_lanes16(p, c);
     while i < n {
-        acc.add_prod(x[i], y[i]);
+        acc.step_prod(x[i], y[i]);
         i += 1;
     }
-    acc.value()
+    finish_dot(acc.sum, acc.comp, x, y)
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
@@ -1133,7 +1231,7 @@ unsafe fn dot2_canonical_fma(x: &[f64], y: &[f64]) -> f64 {
             comp += q + r;
         }
         acc = Sum2::from_parts(sum, comp);
-        return acc.value();
+        return finish_dot(acc.sum, acc.comp, x, y);
     }
     let mut p = [0.0_f64; 16];
     let mut c = [0.0_f64; 16];
@@ -1175,7 +1273,7 @@ unsafe fn dot2_canonical_fma(x: &[f64], y: &[f64]) -> f64 {
         comp += q + r;
         i += 1;
     }
-    compensated(sum, comp)
+    finish_dot(sum, comp, x, y)
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -1267,10 +1365,10 @@ unsafe fn sum2_avx2(values: &[f64]) -> f64 {
 
     let mut acc = unsafe { reduce_m256_sum2(s0, c0) };
     while i < n {
-        acc.add(unsafe { *ptr.add(i) });
+        acc.step(unsafe { *ptr.add(i) });
         i += 1;
     }
-    acc.value()
+    finish_sum(acc.sum, acc.comp, values)
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -1329,10 +1427,10 @@ unsafe fn sum2_avx512(values: &[f64]) -> f64 {
 
     let mut acc = unsafe { reduce_m512_sum2(s0, c0) };
     while i < n {
-        acc.add(unsafe { *ptr.add(i) });
+        acc.step(unsafe { *ptr.add(i) });
         i += 1;
     }
-    acc.value()
+    finish_sum(acc.sum, acc.comp, values)
 }
 
 /// Products of a 1..7 element tail, computed in AVX-512 lanes.
@@ -1523,7 +1621,7 @@ unsafe fn dot2_avx2_fma(x: &[f64], y: &[f64]) -> f64 {
         comp += q + r;
         i += 1;
     }
-    compensated(sum, comp)
+    finish_dot(sum, comp, x, y)
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -1617,7 +1715,7 @@ unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
         comp += q + r;
         i += 1;
     }
-    compensated(sum, comp)
+    finish_dot(sum, comp, x, y)
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -1704,12 +1802,12 @@ unsafe fn sum2_neon(values: &[f64]) -> f64 {
         vst1q_f64(ca.as_mut_ptr(), c[0]);
     }
     let mut acc = Sum2::from_parts(sa[0], ca[0]);
-    acc.merge(Sum2::from_parts(sa[1], ca[1]));
+    acc.join(Sum2::from_parts(sa[1], ca[1]));
     while i < n {
-        acc.add(unsafe { *ptr.add(i) });
+        acc.step(unsafe { *ptr.add(i) });
         i += 1;
     }
-    acc.value()
+    finish_sum(acc.sum, acc.comp, values)
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -1804,12 +1902,12 @@ unsafe fn dot2_neon(x: &[f64], y: &[f64]) -> f64 {
         vst1q_f64(ca.as_mut_ptr(), c[0]);
     }
     let mut acc = Sum2::from_parts(pa[0], ca[0]);
-    acc.merge(Sum2::from_parts(pa[1], ca[1]));
+    acc.join(Sum2::from_parts(pa[1], ca[1]));
     while i < n {
-        acc.add_prod(unsafe { *px.add(i) }, unsafe { *py.add(i) });
+        acc.step_prod(unsafe { *px.add(i) }, unsafe { *py.add(i) });
         i += 1;
     }
-    acc.value()
+    finish_dot(acc.sum, acc.comp, x, y)
 }
 
 // ============================================================================
@@ -1844,20 +1942,11 @@ pub fn sum_k(values: &[f64], k: usize) -> f64 {
     for &x in &work[1..] {
         total += x;
     }
-    finite_or(total, || sum_plain(values))
-}
-
-/// `total`, or the result of plain arithmetic if neither of the two is finite. The errors of a
-/// sum that is not finite are no numbers.
-#[inline]
-fn finite_or(total: f64, plain: impl FnOnce() -> f64) -> f64 {
-    if !total.is_finite() {
-        let plain = plain();
-        if !plain.is_finite() {
-            return plain;
-        }
+    if total.is_finite() {
+        total
+    } else {
+        number_or(repro_sum(values), sum_plain(values))
     }
-    total
 }
 
 /// Ogita--Rump--Oishi `DotK` (Algorithm 5.10): \(K\)-fold precision compensated
@@ -1879,7 +1968,12 @@ pub fn dot_k(x: &[f64], y: &[f64], k: usize) -> f64 {
         terms.push(p);
         terms.push(e);
     }
-    finite_or(sum_k(&terms, k), || dot_plain(x, y))
+    let total = sum_k(&terms, k);
+    if total.is_finite() {
+        total
+    } else {
+        number_or(repro_dot(x, y), dot_plain(x, y))
+    }
 }
 
 // ============================================================================
@@ -2086,10 +2180,31 @@ pub fn gemv_dot2_colmajor(a_cm: &[f64], m: usize, k: usize, x: &[f64], out: &mut
         gemv_sum2_colmajor(s, c, &a_cm[i0..], m, x);
 
         let dst = &mut out[i0..i0 + len];
+        let mut finite = true;
         for idx in 0..len {
-            dst[idx] = compensated(s[idx], c[idx]);
+            dst[idx] = s[idx] + c[idx];
+            finite &= dst[idx].is_finite();
+        }
+        if !finite {
+            settle_rows(dst, s, &a_cm[i0..], m, x);
         }
         i0 += len;
+    }
+}
+
+/// Replaces the values that are not finite by the exact sums of their rows, as in
+/// [`finish_dot`]. `s` holds the running sums.
+#[cold]
+#[inline(never)]
+fn settle_rows(values: &mut [f64], s: &[f64], a: &[f64], lda: usize, x: &[f64]) {
+    for (i, value) in values.iter_mut().enumerate() {
+        if !value.is_finite() {
+            let terms = x
+                .iter()
+                .enumerate()
+                .map(|(t, &xt)| [a[t * lda + i], xt, 1.0]);
+            *value = number_or(exact_sum_of(terms), s[i]);
+        }
     }
 }
 
@@ -2238,7 +2353,13 @@ pub fn csr_dot2_residual(
                 c += q - e;
                 a_sum += aij.abs() * xj.abs();
             }
-            out_r[row * rhs_cols + col] = compensated(s, c);
+            let mut value = s + c;
+            if !value.is_finite() {
+                let terms = (start..end).map(|i| [-data[i], x[indices[i] * rhs_cols + col], 1.0]);
+                let first = [b[row * rhs_cols + col], 1.0, 1.0];
+                value = number_or(exact_sum_of(core::iter::once(first).chain(terms)), s);
+            }
+            out_r[row * rhs_cols + col] = value;
             if let Some(ref mut abs_buf) = out_abs {
                 abs_buf[row * rhs_cols + col] = a_sum;
             }
@@ -2277,7 +2398,13 @@ unsafe fn csr_dot2_residual_fma(
                 c += q - e;
                 a_sum += aij.abs() * xj.abs();
             }
-            out_r[row * rhs_cols + col] = compensated(s, c);
+            let mut value = s + c;
+            if !value.is_finite() {
+                let terms = (start..end).map(|i| [-data[i], x[indices[i] * rhs_cols + col], 1.0]);
+                let first = [b[row * rhs_cols + col], 1.0, 1.0];
+                value = number_or(exact_sum_of(core::iter::once(first).chain(terms)), s);
+            }
+            out_r[row * rhs_cols + col] = value;
             if let Some(ref mut abs_buf) = out_abs {
                 abs_buf[row * rhs_cols + col] = a_sum;
             }

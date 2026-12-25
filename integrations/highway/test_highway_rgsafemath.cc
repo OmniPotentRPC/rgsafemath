@@ -138,6 +138,23 @@ int main() {
         }
       }
     }
+    // The largest numbers cancel, so the sum is finite and a running sum may not be.
+    for (size_t len = 2; len <= 67; ++len) {
+      for (size_t i = 0; i < len; ++i) {
+        const double term = -3.5594711432566133e307;
+        std::vector<double> x(len, 0.0), y(len, 1.0), half(len), two(len, 512.0);
+        x[i] = term;
+        x[(i + 1) % len] = most;
+        if (len > 9) {
+          x[(i + 3) % len] = most;
+          x[(i + 9) % len] = -most;
+        }
+        for (size_t k = 0; k < len; ++k) half[k] = x[k] / 512.0;
+        sum2 += rgsafemath_hwy_sum2(x.data(), len) != term + most;
+        dot2 += rgsafemath_hwy_dot2(x.data(), y.data(), len) != term + most;
+        dot2 += rgsafemath_hwy_dot2(half.data(), two.data(), len) != term + most;
+      }
+    }
     for_lengths(exponents.size(), [&](size_t len) {
       lse += !same(rgsafemath_hwy_log_sum_exp(exponents.data(), len),
                    rgsafemath_log_sum_exp_certified(exponents.data(), len));

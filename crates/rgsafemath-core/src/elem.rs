@@ -32,6 +32,7 @@ use crate::lanes::{
     Kernel, Lanes, Table32, Table128, fast_two_sum, map_slice, map_slice_inplace,
     map_slice_parallel, map_slice_switch, map_switch_parallel, sign_not, sign_or, two_sum,
 };
+use crate::wide_sum::exact_sum_of;
 
 #[inline(always)]
 pub(crate) fn abs_f64(x: f64) -> f64 {
@@ -2114,24 +2115,35 @@ pub fn one_minus_sum(probs: &[f64]) -> f64 {
         let mut a3 = Sum2::new();
         let (chunks, remainder) = probs.as_chunks::<4>();
         for chunk in chunks {
-            a0.add(-chunk[0]);
-            a1.add(-chunk[1]);
-            a2.add(-chunk[2]);
-            a3.add(-chunk[3]);
+            a0.step(-chunk[0]);
+            a1.step(-chunk[1]);
+            a2.step(-chunk[2]);
+            a3.step(-chunk[3]);
         }
         for &p in remainder {
-            a0.add(-p);
+            a0.step(-p);
         }
-        a0.merge(a1);
-        a2.merge(a3);
-        a0.merge(a2);
-        return a0.value();
+        a0.join(a1);
+        a2.join(a3);
+        a0.join(a2);
+        return complement(a0, probs);
     }
     let mut acc = Sum2::from_value(1.0);
     for &p in probs {
-        acc.add(-p);
+        acc.step(-p);
     }
-    acc.value()
+    complement(acc, probs)
+}
+
+/// The value of the running sum `acc`, or that of the exact sum where it is not finite.
+#[inline]
+fn complement(acc: Sum2, probs: &[f64]) -> f64 {
+    let value = acc.value();
+    if value.is_finite() {
+        return value;
+    }
+    let terms = probs.iter().map(|&p| [-1.0, p, 1.0]);
+    exact_sum_of(core::iter::once([1.0; 3]).chain(terms))
 }
 
 #[cfg(test)]

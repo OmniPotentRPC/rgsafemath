@@ -223,6 +223,16 @@ All notable changes to `rgsafemath` will be documented in this file.
   The same holds for `Sum2`, `Neumaier`, `sum_k`, `dot_k`, `fab_sum`, `comp_horner`, `comp_clenshaw`, `gemv_dot2`, `gemm_dot2`, `dot2_rows`, `csr_dot2_residual`, the compensated binary128 reductions, and the Highway and CUDA kernels.
   `frame_sum`, `frame_centroid` and the frame covariances follow the same rule.
   Finite results keep their bits.
+- The same functions return the finite sum where only a term, a product, a running sum or an error of it overflows.
+  `sum2` of `[-3.5594711432566133e307, 1.7976931348623157e308]` was NaN, and `[MAX, MAX, -MAX]` was infinite.
+  They now take the exact sum in that case and round it once.
+  A true overflow is still infinite.
+  This also covers `one_minus_sum`, `simpson_sum_certified`, `fused_norm_dot`, `ozaki2_dot`, `ozaki2_gemm`, the exact frame functions, and `norm2` of binary128 numbers.
+  A streaming `Sum2` does not keep its terms.
+  It now takes `MAX` as a term, but stays infinite once its running sum has overflowed.
+- `frame_mean` and `frame_exact_mean` of finite numbers are finite, also where the sum is not.
+- `+` and `-` of the C++ `dd64` return the finite sum for a second operand of `MAX` or `-MAX`.
+  Some of these sums were infinite.
 
 
 ## [0.13.0] - 2026-12-24

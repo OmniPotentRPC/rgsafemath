@@ -177,7 +177,7 @@ pub fn f64_to_bf16(x: f64) -> u16 {
 pub fn sum_f16_certified(bits: &[u16]) -> f64 {
     let mut acc = Sum2::new();
     for &b in bits {
-        acc.add(f16_to_f64(b));
+        acc.step(f16_to_f64(b));
     }
     acc.value()
 }
@@ -187,7 +187,7 @@ pub fn sum_f16_certified(bits: &[u16]) -> f64 {
 pub fn sum_bf16_certified(bits: &[u16]) -> f64 {
     let mut acc = Sum2::new();
     for &b in bits {
-        acc.add(bf16_to_f64(b));
+        acc.step(bf16_to_f64(b));
     }
     acc.value()
 }
@@ -218,7 +218,7 @@ pub fn dot_f16_certified(a: &[u16], b: &[u16]) -> f64 {
     let n = a.len().min(b.len());
     let mut acc = Sum2::new();
     for i in 0..n {
-        acc.add_prod(f16_to_f64(a[i]), f16_to_f64(b[i]));
+        acc.step_prod(f16_to_f64(a[i]), f16_to_f64(b[i]));
     }
     acc.value()
 }
@@ -229,7 +229,7 @@ pub fn dot_bf16_certified(a: &[u16], b: &[u16]) -> f64 {
     let n = a.len().min(b.len());
     let mut acc = Sum2::new();
     for i in 0..n {
-        acc.add_prod(bf16_to_f64(a[i]), bf16_to_f64(b[i]));
+        acc.step_prod(bf16_to_f64(a[i]), bf16_to_f64(b[i]));
     }
     acc.value()
 }
@@ -243,7 +243,7 @@ pub fn gemm_f16_certified(a: &[u16], b: &[u16], m: usize, k: usize, n: usize, ou
         for j in 0..n {
             let mut acc = Sum2::new();
             for p in 0..k {
-                acc.add_prod(f16_to_f64(a[i * k + p]), f16_to_f64(b[p * n + j]));
+                acc.step_prod(f16_to_f64(a[i * k + p]), f16_to_f64(b[p * n + j]));
             }
             out[i * n + j] = acc.value();
         }
@@ -259,7 +259,7 @@ pub fn gemm_bf16_certified(a: &[u16], b: &[u16], m: usize, k: usize, n: usize, o
         for j in 0..n {
             let mut acc = Sum2::new();
             for p in 0..k {
-                acc.add_prod(bf16_to_f64(a[i * k + p]), bf16_to_f64(b[p * n + j]));
+                acc.step_prod(bf16_to_f64(a[i * k + p]), bf16_to_f64(b[p * n + j]));
             }
             out[i * n + j] = acc.value();
         }

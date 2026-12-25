@@ -35,9 +35,10 @@ namespace rgsafemath {
 
 /// 106-bit IEEE 754 double-double scalar (`hi + lo`, `|lo| <= 0.5 ulp(hi)`).
 ///
-/// `+`, `-`, `*` and `/` give the same infinity or NaN as `double`, with `lo == 0`. The error
-/// terms of such a result are `inf - inf`, so each operator tests its result once. That branch
-/// costs less than a mask on the error terms, which adds to the latency of every operation.
+/// `+`, `-`, `*` and `/` give the same infinity or NaN as `double`, with `lo == 0`, and a finite
+/// value where `double` gives one. The error terms of an infinity are `inf - inf`, so each operator
+/// tests its result once. That branch costs less than a mask on the error terms, which adds to the
+/// latency of every operation.
 ///
 /// Trivially copyable, 16-byte aligned, zero heap allocation — drop-in scalar
 /// for `Eigen::Matrix<rgsafemath::dd64, Dynamic, Dynamic>`.
@@ -93,8 +94,8 @@ struct alignas(16) dd64 {
         const auto c = quick_two_sum(s.hi, detail::round_barrier(s.lo + t.hi));
         const auto r = quick_two_sum(c.hi, detail::round_barrier(c.lo + t.lo));
         if (RGSAFEMATH_DD64_UNLIKELY(!detail::f64_finite(r.hi))) {
-            // `s.hi`, or its overflow when the low parts carry it over. `t.hi` keeps their NaN.
-            return *this = detail::round_barrier(s.hi + s.hi) + t.hi;
+            // The barrier copies `t.lo` here, on the rare path, and not in every pass of a loop.
+            return *this = add_special(s.hi, {t.hi, detail::round_barrier(t.lo)});
         }
         hi = r.hi;
         lo = r.lo;
@@ -169,6 +170,24 @@ struct alignas(16) dd64 {
     }
 
 private:
+    /// The sum for rounded high parts `s` and low parts `t`, where the usual steps gave no number.
+    static inline dd64 add_special(double s, const EftPair &t) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        constexpr double largest = std::numeric_limits<double>::max();
+        if (s > -largest && s < largest && detail::f64_finite(t.hi)) {
+            // `two_sum(a, b)` overflows for a finite `s` only if `b` is the largest double or its
+            // negative and `s` is half a unit, 2^970, further from zero than `a + b`.
+            const double e = s > 0.0 ? -0x1p970 : 0x1p970;
+            const auto c = quick_two_sum(s, detail::round_barrier(e + t.hi));
+            const auto r = quick_two_sum(c.hi, detail::round_barrier(c.lo + t.lo));
+            return {r.hi, r.lo};
+        }
+        // `s`, or its overflow when the low parts carry it over. `t.hi` keeps their NaN.
+        return detail::round_barrier(s + s) + t.hi;
+    }
+
     /// `a - b q` for a finite result.
     static inline EftPair remainder(const EftPair &a, const dd64 &b, double q) noexcept {
 #if defined(__clang__)

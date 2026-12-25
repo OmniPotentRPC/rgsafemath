@@ -1667,7 +1667,7 @@ unsafe fn repair_bits4(mask: __m256i) -> u8 {
 #[target_feature(enable = "avx512f")]
 #[inline]
 unsafe fn repair_bits8(mask: __m512i) -> u8 {
-    _mm512_movepi64_mask(mask)
+    _mm512_cmplt_epi64_mask(mask, _mm512_setzero_si512())
 }
 
 #[target_feature(enable = "sse2")]

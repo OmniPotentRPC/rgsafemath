@@ -9,10 +9,13 @@
 //!
 //! The first step computes more planes, rows and columns than the tile has, and each further step
 //! fewer, until the last one computes the tile alone. No tile waits for another one.
+//!
+//! A few steps form a group, whose planes fit into the first-level cache. A group goes on by a
+//! whole band of planes before the next group does.
 
 use super::super::Boundary;
 use super::bricks::Bricks;
-use super::sheet::{Kind, Rows, Sheet};
+use super::sheet::{Kind, Rows, Sheet, stream_rows};
 use crate::lanes::packed::{Eight, Job, dispatch, fence};
 use alloc::vec::Vec;
 
@@ -50,32 +53,36 @@ impl Grid<'_> {
         }
     }
 
-    /// Copies a part of a row to `row`, or back to the grid with `BACK`.
-    unsafe fn copy_row<const BACK: bool>(
-        self,
-        width: usize,
-        line: [usize; 2],
-        part: [usize; 2],
-        row: *mut f64,
-    ) {
-        let (at, plane, step) = match self {
-            Self::Bricks { at, bricks } => {
-                // Safety: as for this function.
-                return unsafe { bricks.copy_row::<BACK>(at, width, line, part, row) };
-            }
-            Self::Flat { at, plane, row } => (at, plane, row),
-        };
+    /// Copies a part of a row to `row`.
+    unsafe fn copy_row(self, width: usize, line: [usize; 2], part: [usize; 2], row: *mut f64) {
         // Safety: the caller names a part of a row in the grid, and as many places in `row`.
         unsafe {
-            let cells = at.add(line[0] * plane + line[1] * step + part[0]);
-            let n = part[1] - part[0];
-            if BACK {
-                cells.copy_from_nonoverlapping(row, n);
-            } else {
-                row.copy_from_nonoverlapping(cells, n);
+            match self {
+                Self::Bricks { at, bricks } => {
+                    bricks.copy_row::<false>(at, width, line, part, row);
+                }
+                Self::Flat {
+                    at,
+                    plane,
+                    row: step,
+                } => {
+                    let cells = at.add(line[0] * plane + line[1] * step + part[0]);
+                    row.copy_from_nonoverlapping(cells, part[1] - part[0]);
+                }
             }
         }
     }
+}
+
+/// How the steps of a sweep take turns.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Pace {
+    /// Steps of a group.
+    pub(super) group: usize,
+    /// Planes that a step computes before the next step of its group goes on.
+    pub(super) few: usize,
+    /// Planes that a group computes before the next group goes on.
+    pub(super) band: usize,
 }
 
 /// Steps that go through a grid together.
@@ -86,9 +93,8 @@ pub(super) struct Sweep<'a> {
     pub(super) boundary: Boundary,
     pub(super) kind: Kind,
     pub(super) steps: usize,
-    /// Planes that a step computes before the next step goes on.
-    pub(super) band: usize,
-    /// Whether the last step writes past the caches.
+    pub(super) pace: Pace,
+    /// Whether the last step writes past the caches where it writes whole rows.
     pub(super) stream: bool,
     pub(super) from: Grid<'a>,
     pub(super) to: Grid<'a>,
@@ -96,6 +102,64 @@ pub(super) struct Sweep<'a> {
 
 // Safety: the tiles of a sweep write to different cells of the output, and only read the input.
 unsafe impl Sync for Sweep<'_> {}
+
+/// Memory that one thread uses for all its tiles.
+#[derive(Default)]
+pub(super) struct Scratch {
+    rings: Vec<f64>,
+    levels: Vec<Level>,
+}
+
+/// The planes of one step that are in memory, where step zero is the input.
+#[derive(Clone, Copy)]
+struct Level {
+    /// The place of the first cell of the grid if it was in the first slot.
+    at: *mut f64,
+    /// Distances between the slots and between rows.
+    plane: usize,
+    row: usize,
+    /// Planes that have a place. Those of a grid have one each, and a ring has the last ones.
+    slots: isize,
+    ring: bool,
+    /// A plane and its slot. The planes around it are in the slots around this one.
+    known: Span,
+    /// What the step computes on each axis, or reads for step zero.
+    own: [Span; 3],
+    /// What the next step can read.
+    has: [Span; 3],
+    /// The cells before and after a row that the step computes, in the level before. Nothing
+    /// stands for zeros.
+    sides: [Option<isize>; 2],
+}
+
+impl Level {
+    #[inline(always)]
+    fn slot(&self, z: isize) -> isize {
+        let mut slot = self.known[1] + z - self.known[0];
+        if slot < 0 {
+            slot += self.slots;
+        } else if slot >= self.slots {
+            slot -= self.slots;
+        }
+        if 0 <= slot && slot < self.slots {
+            slot
+        } else {
+            slot.rem_euclid(self.slots)
+        }
+    }
+
+    #[inline(always)]
+    fn cell(&self, z: isize, r: isize, i: isize) -> *mut f64 {
+        self.at
+            .wrapping_offset(self.slot(z) * self.plane as isize + r * self.row as isize + i)
+    }
+
+    /// Planes from `z` on that follow each other in memory.
+    #[inline(always)]
+    fn run(&self, z: isize) -> isize {
+        self.slots - self.slot(z)
+    }
+}
 
 impl Sweep<'_> {
     /// The same sweep for part `k` of both grids, whose parts are `apart` scalars from each
@@ -115,143 +179,130 @@ impl Sweep<'_> {
     /// Both grids have the size of this sweep. Nothing else writes to the input or uses the
     /// tile of the output. A row of the tile, and what the steps need at its sides, has at most
     /// [`LONGEST`](super::sheet::LONGEST) scalars with the zero boundary.
-    pub(super) unsafe fn tile(&self, scratch: &mut Vec<f64>, tile: [Span; 3]) {
-        let mut work = Tile {
-            sweep: *self,
-            tile,
-            rings: core::ptr::null_mut(),
-            direct: [false; 2],
-            wide: [0; 3],
-            corner: [0; 2],
-        };
-        let inside = |axis| {
-            let [lo, hi] = work.span(axis, 0);
-            lo >= 0 && hi <= self.size[axis] as isize
-        };
-        work.direct = [
-            matches!(self.from, Grid::Flat { .. }) && inside(1) && inside(2),
-            matches!(self.to, Grid::Flat { .. }),
-        ];
-        let first = usize::from(work.direct[0]);
-        let rings = self.steps + 1 - first - usize::from(work.direct[1]);
-        if rings > 0 {
-            let ([a, b], [p, q]) = (work.span(1, first), work.span(2, first));
-            let row = ((q - p) as usize).next_multiple_of(8);
-            let plane = row * (b - a) as usize;
-            work.wide = [plane * (self.band + 2), plane, row];
-            work.corner = [a, p];
-            let need = rings * work.wide[0] + 7;
-            if scratch.capacity() < need {
-                *scratch = Vec::with_capacity(need);
+    pub(super) unsafe fn tile(&self, scratch: &mut Scratch, tile: [Span; 3]) {
+        let Scratch { rings, levels } = scratch;
+        let whole = self.size.map(|n| [0, n as isize]);
+        let own = |t: usize| [0, 1, 2].map(|axis| self.span(axis, tile[axis], t));
+        let input = own(0);
+        let inside = [1, 2]
+            .into_iter()
+            .all(|axis| input[axis][0] >= 0 && input[axis][1] <= whole[axis][1]);
+        // The grid itself serves as a level where the steps need nothing else.
+        let grid = |t: usize| match (self.from, self.to) {
+            (Grid::Flat { at, plane, row }, _) if t == 0 && inside => Some((at, plane, row)),
+            (_, Grid::Flat { at, plane, row }) if t == self.steps && !self.stream => {
+                Some((at, plane, row))
             }
-            let start = scratch.as_mut_ptr();
-            work.rings = start.wrapping_add((start as usize / 8).wrapping_neg() % 8);
+            _ => None,
+        };
+        let slots = |t: usize| {
+            let last = t > 0 && t < self.steps && t % self.pace.group == 0;
+            2 + if last { self.pace.band } else { self.pace.few }
+        };
+        // The first ring has the most rows and the longest ones.
+        let [_, rows, cells] = own(usize::from(grid(0).is_some()));
+        let row = ((cells[1] - cells[0]) as usize).next_multiple_of(8);
+        let plane = row * (rows[1] - rows[0]) as usize;
+        let count: usize = (0..=self.steps)
+            .map(|t| if grid(t).is_none() { slots(t) } else { 0 })
+            .sum();
+        let need = count * plane + 7;
+        if rings.capacity() < need {
+            *rings = Vec::with_capacity(need);
         }
-        dispatch(work);
-    }
-}
-
-/// The planes of one step that are in memory.
-#[derive(Clone, Copy)]
-struct Level {
-    /// The place of the first cell of the grid if it was there.
-    at: *mut f64,
-    /// Distances between planes and between rows.
-    plane: usize,
-    row: usize,
-    /// Plane `z` is in slot `z mod slots`.
-    slots: isize,
-    /// What a sheet can read, on each axis.
-    has: [Span; 3],
-}
-
-impl Level {
-    #[inline(always)]
-    fn slot(&self, z: isize) -> isize {
-        if 0 <= z && z < self.slots {
-            z
-        } else {
-            z.rem_euclid(self.slots)
+        let start = rings.as_mut_ptr();
+        let mut ring = start.wrapping_add((start as usize / 8).wrapping_neg() % 8);
+        levels.clear();
+        for t in 0..=self.steps {
+            let own = own(t);
+            let sides = levels.last().map_or([None; 2], |before| {
+                self.sides(tile[2] == whole[2], before.has[2], own[2])
+            });
+            levels.push(if let Some((at, plane, row)) = grid(t) {
+                Level {
+                    at,
+                    plane,
+                    row,
+                    slots: whole[0][1],
+                    ring: false,
+                    known: [0; 2],
+                    own,
+                    has: whole,
+                    sides,
+                }
+            } else {
+                let at = ring.wrapping_offset(-(rows[0] * row as isize + cells[0]));
+                ring = ring.wrapping_add(slots(t) * plane);
+                Level {
+                    at,
+                    plane,
+                    row,
+                    slots: slots(t) as isize,
+                    ring: true,
+                    known: [own[0][0], 0],
+                    own,
+                    has: own,
+                    sides,
+                }
+            });
         }
+        dispatch(Tile {
+            sweep: self,
+            levels,
+        });
     }
 
-    #[inline(always)]
-    fn cell(&self, z: isize, r: isize, i: isize) -> *mut f64 {
-        self.at
-            .wrapping_offset(self.slot(z) * self.plane as isize + r * self.row as isize + i)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Tile<'a> {
-    sweep: Sweep<'a>,
-    tile: [Span; 3],
-    /// Memory for the planes between the input and the output.
-    rings: *mut f64,
-    /// Whether the first step reads the input itself, and the last one writes the output.
-    direct: [bool; 2],
-    /// Distances between the rings, between planes, and between rows.
-    wide: [usize; 3],
-    /// The first row and the first scalar in a ring.
-    corner: [isize; 2],
-}
-
-impl Tile<'_> {
     /// What step `t` computes on an axis, or reads for `t = 0`. A row has whole cells, and as
     /// many before the tile that it begins with a multiple of eight. Some cells at its ends can
     /// have a wrong value that no cell of the tile depends on.
-    #[inline(always)]
-    fn span(&self, axis: usize, t: usize) -> Span {
-        let n = self.sweep.size[axis] as isize;
-        let [lo, hi] = self.tile[axis];
+    fn span(&self, axis: usize, [lo, hi]: Span, t: usize) -> Span {
+        let n = self.size[axis] as isize;
         if axis > 0 && [lo, hi] == [0, n] {
             return [0, n];
         }
-        let mut more = self.sweep.steps - t;
+        let mut more = self.steps - t;
         if axis == 2 {
-            more = more.next_multiple_of(8) * self.sweep.kind.width;
+            more = more.next_multiple_of(8) * self.kind.width;
         }
         let more = more as isize;
-        match self.sweep.boundary {
+        match self.boundary {
             Boundary::Periodic => [lo - more, hi + more],
             Boundary::Zero | Boundary::Clamp => [(lo - more).max(0), (hi + more).min(n)],
         }
     }
 
-    #[inline(always)]
-    fn level(&self, t: usize) -> Level {
-        let sweep = &self.sweep;
-        let direct = if t == 0 {
-            self.direct[0].then_some(sweep.from)
-        } else if t == sweep.steps {
-            self.direct[1].then_some(sweep.to)
-        } else {
-            None
+    /// The first scalars of the cells before and after the scalars `p..q` of a row, if the level
+    /// before `has` these ones. Nothing stands for zeros, also where a wrong value is as good as
+    /// any other. The tile can have `whole` rows.
+    fn sides(&self, whole: bool, has: Span, [p, q]: Span) -> [Option<isize>; 2] {
+        let (n, width) = (self.size[2] as isize, self.kind.width as isize);
+        let beyond = |own: isize, other: isize| match self.boundary {
+            Boundary::Zero => None,
+            Boundary::Clamp => Some(own),
+            Boundary::Periodic => whole.then_some(other),
         };
-        if let Some(Grid::Flat { at, plane, row }) = direct {
-            return Level {
-                at,
-                plane,
-                row,
-                slots: sweep.size[0] as isize,
-                has: sweep.size.map(|n| [0, n as isize]),
-            };
-        }
-        let ring = t - usize::from(self.direct[0]);
-        let [step, plane, row] = self.wide;
-        let [a, p] = self.corner;
-        Level {
-            at: self
-                .rings
-                .wrapping_add(ring * step)
-                .wrapping_offset(-(a * row as isize + p)),
-            plane,
-            row,
-            slots: sweep.band as isize + 2,
-            has: [self.span(0, t), self.span(1, t), self.span(2, t)],
-        }
+        [
+            if has[0] <= p - width {
+                Some(p - width)
+            } else {
+                beyond(p, n - width)
+            },
+            if q + width <= has[1] {
+                Some(q)
+            } else {
+                beyond(q - width, 0)
+            },
+        ]
     }
+}
 
+struct Tile<'a> {
+    sweep: &'a Sweep<'a>,
+    /// One level for each step, after the input.
+    levels: &'a mut [Level],
+}
+
+impl Tile<'_> {
     /// The plane or row that has the values for `i`, which can be outside of the grid. Nothing
     /// stands for zeros.
     #[inline(always)]
@@ -267,38 +318,12 @@ impl Tile<'_> {
         }
     }
 
-    /// The first scalars of the cells before and after the scalars `p..q` of a row. Nothing
-    /// stands for zeros, also where a wrong value is as good as any other.
-    #[inline(always)]
-    fn sides(&self, has: Span, [p, q]: Span) -> [Option<isize>; 2] {
-        let (n, width) = (self.sweep.size[2] as isize, self.sweep.kind.width as isize);
-        let [lo, hi] = has;
-        let whole = self.tile[2] == [0, n];
-        let beyond = |own: isize, other: isize| match self.sweep.boundary {
-            Boundary::Zero => None,
-            Boundary::Clamp => Some(own),
-            Boundary::Periodic => whole.then_some(other),
-        };
-        [
-            if lo <= p - width {
-                Some(p - width)
-            } else {
-                beyond(p, n - width)
-            },
-            if q + width <= hi {
-                Some(q)
-            } else {
-                beyond(q - width, 0)
-            },
-        ]
-    }
-
     /// Copies planes of the input to their ring.
     unsafe fn read(&self, planes: Span) {
-        let sweep = &self.sweep;
+        let sweep = self.sweep;
+        let to = &self.levels[0];
         let [_, rows, len] = sweep.size.map(|n| n as isize);
-        let ([a, b], [p, q]) = (self.span(1, 0), self.span(2, 0));
-        let to = self.level(0);
+        let [_, [a, b], [p, q]] = to.own;
         for z in planes[0]..planes[1] {
             for r in a..b {
                 let line = [
@@ -312,7 +337,7 @@ impl Tile<'_> {
                     // Safety: the row and its part belong to the grid, and the ring has a place
                     // for every scalar of the span.
                     unsafe {
-                        sweep.from.copy_row::<false>(
+                        sweep.from.copy_row(
                             sweep.kind.width,
                             line,
                             [at as usize, end as usize],
@@ -326,22 +351,54 @@ impl Tile<'_> {
     }
 
     /// Copies planes of the last step from their ring to the output.
-    unsafe fn write(&self, planes: Span) {
-        let sweep = &self.sweep;
-        let [_, [a, b], [p, q]] = self.tile;
-        let from = self.level(sweep.steps);
-        for z in planes[0]..planes[1] {
-            for r in a..b {
-                // Safety: this is a part of the tile, and the ring has it.
+    #[inline(always)]
+    unsafe fn write<E: Eight>(&self, planes: Span) {
+        let sweep = self.sweep;
+        let from = &self.levels[sweep.steps];
+        let [_, [a, b], [p, q]] = from.own;
+        let mut z = planes[0];
+        while z < planes[1] {
+            // Rows that follow each other in both places go together.
+            let (step, count, planes) = if sweep.kind.three {
+                (from.row, b - a, 1)
+            } else {
+                let count = from.run(z).min(planes[1] - z);
+                (from.plane, count, count)
+            };
+            let len = (q - p) as usize;
+            for k in 0..count {
+                let (z, r) = if sweep.kind.three {
+                    (z, a + k)
+                } else {
+                    (z + k, a)
+                };
+                let row = from.cell(z, r, p);
+                // Safety: these are parts of the tile, and the ring has them.
                 unsafe {
-                    sweep.to.copy_row::<true>(
-                        sweep.kind.width,
-                        [z as usize, r as usize],
-                        [p as usize, q as usize],
-                        from.cell(z, r, p),
-                    );
+                    match sweep.to {
+                        Grid::Flat {
+                            at,
+                            plane,
+                            row: next,
+                        } => {
+                            let to = at.wrapping_offset(z * plane as isize + r * next as isize + p);
+                            if len == sweep.size[2] {
+                                stream_rows::<E>(row, step, count as usize, len, to);
+                                break;
+                            }
+                            stream_rows::<E>(row, 0, 1, len, to);
+                        }
+                        Grid::Bricks { at, bricks } => bricks.copy_row::<true>(
+                            at,
+                            sweep.kind.width,
+                            [z as usize, r as usize],
+                            [p as usize, q as usize],
+                            row,
+                        ),
+                    }
                 }
             }
+            z += planes;
         }
     }
 
@@ -349,9 +406,8 @@ impl Tile<'_> {
     #[inline(always)]
     unsafe fn step<E: Eight>(&self, t: usize, planes: Span) {
         let kind = &self.sweep.kind;
-        let (from, to) = (self.level(t - 1), self.level(t));
-        let ([a, b], [p, q]) = (self.span(1, t), self.span(2, t));
-        let sides = self.sides(from.has[2], [p, q]);
+        let (from, to) = (&self.levels[t - 1], &self.levels[t]);
+        let [_, [a, b], [p, q]] = to.own;
         let rows = |z: isize, r: isize, i: isize, step: usize| Rows {
             at: from.cell(z, r, i),
             step,
@@ -364,17 +420,14 @@ impl Tile<'_> {
             Some(r) => rows(z, r, p, 0).at,
             None => Rows::ZERO.at,
         };
-        let stream = self.sweep.stream && self.direct[1] && t == self.sweep.steps;
         let mut z = planes[0];
         while z < planes[1] {
             // The planes of a 2D grid are rows, and one sheet has those that follow each other
-            // in both rings.
+            // in both levels.
             let (steps, count) = if kind.three {
                 ([from.row, to.row], 1)
             } else {
-                let count = (planes[1] - z)
-                    .min(from.slots - from.slot(z))
-                    .min(to.slots - to.slot(z));
+                let count = (planes[1] - z).min(from.run(z)).min(to.run(z));
                 ([from.plane, to.plane], count)
             };
             let sheet = Sheet {
@@ -385,7 +438,7 @@ impl Tile<'_> {
                 } else {
                     [plane(z - 1).at, plane(z + count).at]
                 },
-                sides: sides.map(|side| match side {
+                sides: to.sides.map(|side| match side {
                     Some(i) => rows(z, a, i, steps[0]),
                     None => Rows::ZERO,
                 }),
@@ -395,8 +448,36 @@ impl Tile<'_> {
                 len: (q - p) as usize,
             };
             // Safety: the step before has computed all rows that the sheet reads.
-            unsafe { kind.run::<E>(sheet, stream) };
+            unsafe { kind.run::<E>(sheet) };
             z += count;
+        }
+    }
+
+    /// Computes the planes of level `t` from the edge `old` on until the edge `new`. Step `t` is
+    /// `t - 1` planes behind these edges, and the input is one plane ahead.
+    #[inline(always)]
+    unsafe fn advance<E: Eight>(&mut self, t: usize, old: isize, new: isize) {
+        let ([lo, hi], late) = (self.levels[t].own[0], t as isize - 1);
+        let planes = [lo.max(old - late), hi.min(new - late)];
+        if planes[0] >= planes[1] {
+            return;
+        }
+        // Safety: `Sweep::tile` has made the rings, and each of them has the planes that the
+        // next step needs now.
+        unsafe {
+            let ring = self.levels[t].ring;
+            if t > 0 {
+                self.step::<E>(t, planes);
+            } else if ring {
+                self.read(planes);
+            }
+            if ring {
+                if t == self.sweep.steps {
+                    self.write::<E>(planes);
+                }
+                let level = &mut self.levels[t];
+                level.known = [planes[1], level.slot(planes[1])];
+            }
         }
     }
 }
@@ -404,38 +485,31 @@ impl Tile<'_> {
 impl Job for Tile<'_> {
     type Out = ();
     #[inline(always)]
-    fn run<E: Eight>(self) {
+    fn run<E: Eight>(mut self) {
         let steps = self.sweep.steps;
-        let band = self.sweep.band as isize;
-        // The first step has done its planes below `edge`, and step `t` is `t - 1` behind.
-        let mut edge = self.span(0, 1)[0];
-        let mut old = edge - 2;
-        let mut done = false;
-        while !done {
-            edge += band;
-            let mut t = 0;
-            while t <= steps {
-                let [lo, hi] = self.span(0, t);
-                let late = t as isize - 1;
-                let planes = [lo.max(old - late), hi.min(edge - late)];
-                if planes[0] < planes[1] {
-                    // Safety: `Sweep::tile` has made the rings, and each of them has the planes
-                    // that the next step needs now.
-                    unsafe {
-                        if t > 0 {
-                            self.step::<E>(t, planes);
-                        } else if !self.direct[0] {
-                            self.read(planes);
-                        }
-                        if t == steps && !self.direct[1] {
-                            self.write(planes);
-                        }
+        let Pace { group, few, band } = self.sweep.pace;
+        let mut old = self.levels[1].own[0][0] - 2;
+        let end = self.levels[steps].own[0][1] + steps as isize - 1;
+        while old < end {
+            let new = old + band as isize;
+            // The input goes with the first group.
+            let mut first = 0;
+            while first <= steps {
+                let last = steps.min(if first == 0 { group } else { first + group - 1 });
+                let mut near = old;
+                while near < new {
+                    let next = new.min(near + few as isize);
+                    let mut t = first;
+                    while t <= last {
+                        // Safety: the levels before have done one plane more.
+                        unsafe { self.advance::<E>(t, near, next) };
+                        t += 1;
                     }
+                    near = next;
                 }
-                done = t == steps && edge - late >= hi;
-                t += 1;
+                first = last + 1;
             }
-            old = edge;
+            old = new;
         }
         if self.sweep.stream {
             fence();

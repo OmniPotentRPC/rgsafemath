@@ -12,7 +12,7 @@
 use super::{Boundary, GridLayout, VectorLayout};
 use crate::environment::in_default;
 use crate::lanes::packed::dispatch;
-use crate::shared::for_rows;
+use crate::shared::{for_rows, threads};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -25,7 +25,7 @@ use bricks::BrickStep;
 pub(super) use bricks::Bricks;
 use plan::Plan;
 use sheet::{Form, Kind, LONGEST};
-use sweep::{Grid, Sweep};
+use sweep::{Grid, Scratch, Sweep};
 
 /// Arithmetic body of a face-neighbor stencil.
 ///
@@ -389,6 +389,17 @@ impl<'a> Stencil<'a> {
         }
     }
 
+    /// Nanoseconds for a loop over all parts.
+    fn time(&self) -> f64 {
+        self.opts
+            .time(self.parts * self.size.iter().product::<usize>())
+    }
+
+    /// Threads that share the tiles.
+    fn threads(&self) -> usize {
+        threads(self.time())
+    }
+
     fn run(&self, input: &[f64], output: &mut [f64]) {
         let steps = self.opts.steps.max(1) as usize;
         let brick = self.bricks.volume() * self.kind.width;
@@ -412,17 +423,18 @@ impl<'a> Stencil<'a> {
         let part = output.len() / self.parts;
         let time = self.opts.time(output.len());
         for (input, output) in input.chunks(part).zip(output.chunks_mut(part)) {
+            let stream = self.opts.memory == StencilMemory::Streaming;
             for_rows(
                 output,
                 chunk * brick,
                 time,
-                || (),
-                |_, k, output| {
+                || vec![0.0; if stream { brick } else { 0 }],
+                |between, k, output| {
                     dispatch(BrickStep {
                         bricks: self.bricks,
                         boundary: self.boundary,
                         kind: self.kind,
-                        stream: self.opts.memory == StencilMemory::Streaming,
+                        between: stream.then_some(between.as_mut_ptr()),
                         input: input.as_ptr(),
                         place: k * chunk,
                         output: output.as_mut_ptr(),
@@ -481,7 +493,7 @@ impl<'a> Stencil<'a> {
                 boundary: self.boundary,
                 kind: self.kind,
                 steps: steps / count + usize::from(k < steps % count),
-                band: plan.band,
+                pace: plan.pace,
                 stream: plan.stream,
                 from: from.0,
                 to: to.0,
@@ -500,14 +512,11 @@ impl<'a> Stencil<'a> {
         let unit = [1, 1, self.kind.width];
         let count = [0, 1, 2].map(|axis| self.bricks.size[axis].div_ceil(plan.tile[axis]));
         let each: usize = count.iter().product();
-        let time = self
-            .opts
-            .time(self.parts * self.size.iter().product::<usize>());
         for_rows(
             &mut vec![(); self.parts * each],
             1,
-            time,
-            Vec::new,
+            self.time(),
+            Scratch::default,
             |scratch, k, _| {
                 let (part, k) = (k / each, k % each);
                 let at = [
@@ -800,7 +809,11 @@ mod tests {
                     1 + below(rows),
                     [cells, 8 * (1 + below(4))][below(2)],
                 ],
-                band: 1 + below(5),
+                pace: sweep::Pace {
+                    group: 1 + below(5),
+                    few: 1 + below(4),
+                    band: 1 + below(9),
+                },
                 stream: below(2) == 0,
             };
             let mut got = vec![1.5; n];

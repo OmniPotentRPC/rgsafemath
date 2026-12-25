@@ -7,7 +7,7 @@
 //! row-major grid is one brick, and a curve through single cells has bricks of one cell.
 
 use super::super::{Boundary, GridLayout, GridOrder, VectorLayout};
-use super::sheet::{Kind, Rows, Sheet};
+use super::sheet::{Kind, Rows, Sheet, stream_rows};
 use crate::lanes::packed::{Eight, Job, fence};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -263,7 +263,8 @@ pub(super) struct BrickStep<'a> {
     pub(super) bricks: &'a Bricks,
     pub(super) boundary: Boundary,
     pub(super) kind: Kind,
-    pub(super) stream: bool,
+    /// Memory for one brick that is on its way past the caches, or nothing.
+    pub(super) between: Option<*mut f64>,
     /// All bricks of the input.
     pub(super) input: *const f64,
     /// The place of the first brick.
@@ -285,14 +286,18 @@ impl Job for BrickStep<'_> {
             // output these ones.
             unsafe {
                 let output = self.output.add(k * step);
+                let to = self.between.unwrap_or(output);
                 if let Some(brick) = brick {
-                    self.brick::<E>(brick, output);
+                    self.brick::<E>(brick, to);
                 }
-                self.bricks.clear_brick(brick, output, self.kind.width);
+                self.bricks.clear_brick(brick, to, self.kind.width);
+                if to != output {
+                    stream_rows::<E>(to, 0, 1, step, output);
+                }
             }
             k += 1;
         }
-        if self.stream {
+        if self.between.is_some() {
             fence();
         }
     }
@@ -356,7 +361,7 @@ impl BrickStep<'_> {
                 ..sheet(0)
             };
             // Safety: the caller names the brick of the output, and all others are the input.
-            unsafe { self.kind.run::<E>(sheet, self.stream) };
+            unsafe { self.kind.run::<E>(sheet) };
             return;
         }
         let mut k = 0;
@@ -378,7 +383,7 @@ impl BrickStep<'_> {
                 ..sheet(z)
             };
             // Safety: as before.
-            unsafe { self.kind.run::<E>(sheet, self.stream) };
+            unsafe { self.kind.run::<E>(sheet) };
             k += 1;
         }
     }

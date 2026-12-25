@@ -4,6 +4,7 @@
 //! How a grid is cut into tiles.
 
 use super::sheet::LONGEST;
+use super::sweep::Pace;
 use super::{Stencil, StencilMemory};
 
 /// Tiles and steps that go together. The result does not depend on them.
@@ -14,8 +15,7 @@ pub(super) struct Plan {
     /// Planes, rows, and cells of a row in a tile. The last number is a multiple of eight, or the
     /// tile has whole rows.
     pub(super) tile: [usize; 3],
-    /// Planes that a step computes before the next step goes on.
-    pub(super) band: usize,
+    pub(super) pace: Pace,
     /// Whether the last step writes past the caches.
     pub(super) stream: bool,
 }
@@ -29,18 +29,31 @@ impl Plan {
         if cells > most {
             tile[2] = (most - 2 * together.next_multiple_of(8)) / 8 * 8;
         }
+        let threads = stencil.threads();
         if stencil.opts.chunk_cells > 0 {
             tile[0] = stencil.opts.chunk_cells.div_ceil(rows * cells).min(planes);
+        } else if threads > 1 {
+            // The steps compute the planes near the border of two tiles twice.
+            let fair = planes.div_ceil(threads);
+            tile[0] = planes.div_ceil(4 * threads).max(8 * together).min(fair);
         }
+        let stream = stencil.opts.memory == StencilMemory::Streaming;
+        let band = if stencil.kind.three {
+            1
+        } else if together == 1 && !stream {
+            tile[0]
+        } else {
+            8
+        };
         Self {
             steps: together,
             tile,
-            band: if together == 1 && !stencil.kind.three {
-                tile[0]
-            } else {
-                4
+            pace: Pace {
+                group: together,
+                few: band,
+                band,
             },
-            stream: stencil.opts.memory == StencilMemory::Streaming,
+            stream,
         }
     }
 }

@@ -3,9 +3,8 @@
 
 //! The stencil on consecutive rows of one plane.
 //!
-//! Rows are read and written in vectors of eight numbers. The first and the last vector of a row
-//! overlap their neighbours when its length is no multiple of eight, so no number is computed
-//! alone. A cell outside of the grid is a zero: a sum that starts at `+0.0` is never `-0.0`, and
+//! Rows are read and written in vectors of eight numbers. The last vector of a row overlaps the
+//! one before it when the length is no multiple of eight, so no number is computed alone. A cell outside of the grid is a zero: a sum that starts at `+0.0` is never `-0.0`, and
 //! adding `+0.0` then changes nothing.
 
 use super::StencilBody;
@@ -14,6 +13,9 @@ use core::sync::atomic::AtomicU8;
 
 /// Numbers in the row of [`Rows::ZERO`]. No sheet with the zero boundary is longer.
 pub(super) const LONGEST: usize = 4096;
+
+/// Rows from this length on begin with one more vector, and all others in them are aligned.
+const LONG: usize = 64;
 
 /// Atomic numbers can change, so this row is not part of the program file.
 #[repr(align(64))]
@@ -138,29 +140,28 @@ pub(super) struct Kind {
 }
 
 impl Kind {
-    /// Writes the values of all rows, and past the caches with `stream`. Such writes need a
-    /// [`fence`](crate::lanes::packed::fence) at the end.
+    /// Writes the values of all rows.
     ///
     /// # Safety
     /// All rows and cells can be read, and the rows of the output can be written and overlap
     /// none of those that are read.
     #[inline(always)]
-    pub(super) unsafe fn run<E: Eight>(&self, sheet: Sheet, stream: bool) {
+    pub(super) unsafe fn run<E: Eight>(&self, sheet: Sheet) {
         // Safety: as for this function.
         unsafe {
             match (self.form, self.three) {
-                (Form::Ordered, false) => self.rows::<E, Ordered, false>(sheet, stream),
-                (Form::Ordered, true) => self.rows::<E, Ordered, true>(sheet, stream),
-                (Form::Pairwise, false) => self.rows::<E, Pairwise, false>(sheet, stream),
-                (Form::Pairwise, true) => self.rows::<E, Pairwise, true>(sheet, stream),
-                (Form::Fused, false) => self.rows::<E, Fused, false>(sheet, stream),
-                (Form::Fused, true) => self.rows::<E, Fused, true>(sheet, stream),
+                (Form::Ordered, false) => self.rows::<E, Ordered, false>(sheet),
+                (Form::Ordered, true) => self.rows::<E, Ordered, true>(sheet),
+                (Form::Pairwise, false) => self.rows::<E, Pairwise, false>(sheet),
+                (Form::Pairwise, true) => self.rows::<E, Pairwise, true>(sheet),
+                (Form::Fused, false) => self.rows::<E, Fused, false>(sheet),
+                (Form::Fused, true) => self.rows::<E, Fused, true>(sheet),
             }
         }
     }
 
     #[inline(always)]
-    unsafe fn rows<E: Eight, S: Sum, const THREE: bool>(&self, sheet: Sheet, stream: bool) {
+    unsafe fn rows<E: Eight, S: Sum, const THREE: bool>(&self, sheet: Sheet) {
         let mut r = 0;
         while r < sheet.rows {
             let row = Row {
@@ -187,9 +188,7 @@ impl Kind {
                 read_ahead(row.faces[if THREE { 1 } else { 3 }], self.ahead, row.len);
             }
             // Safety: as for this function.
-            unsafe {
-                row.run::<E, S, THREE>(sheet.out.wrapping_add(r * sheet.out_step), stream);
-            }
+            unsafe { row.run::<E, S, THREE>(sheet.out.wrapping_add(r * sheet.out_step)) };
             r += 1;
         }
     }
@@ -231,19 +230,57 @@ unsafe fn load_part<E: Eight>(from: *const f64, n: usize) -> E {
     unsafe { E::join(from, n, from, 0) }
 }
 
-/// Writes eight numbers from place `i` on. The first `old` of them are there already.
+/// Writes eight numbers from place `i` on.
 #[inline(always)]
-unsafe fn store<E: Eight>(value: E, to: *mut f64, i: usize, old: usize, stream: bool) {
-    // Safety: the caller names eight places of a row, and with `stream` and nothing old they
-    // begin at a multiple of 64 bytes.
+unsafe fn store<E: Eight>(value: E, to: *mut f64, i: usize) {
+    // Safety: the caller names eight places of a row.
+    value.store(unsafe { &mut *to.add(i).cast() });
+}
+
+/// Copies rows of `len` numbers to places that follow each other without a gap, and past the
+/// caches where 64 bytes of them begin at a multiple of 64. Such writes need a
+/// [`fence`](crate::lanes::packed::fence) at the end.
+///
+/// # Safety
+/// All rows can be read, and all places can be written. They have nothing in common.
+#[inline(always)]
+pub(super) unsafe fn stream_rows<E: Eight>(
+    from: *const f64,
+    step: usize,
+    rows: usize,
+    len: usize,
+    to: *mut f64,
+) {
+    // Safety: every number belongs to one of the rows, and every place comes once.
     unsafe {
-        let to = to.add(i);
-        if !stream {
-            value.store(&mut *to.cast());
-        } else if old == 0 {
-            value.stream(to);
-        } else {
-            value.store_lanes(to, old, 8);
+        if len < 8 {
+            for r in 0..rows {
+                load_part::<E>(from.add(r * step), len).store_lanes(to.add(r * len), 0, len);
+            }
+            return;
+        }
+        let mut i = (to as usize / 8).wrapping_neg() % 8;
+        if i > 0 {
+            load_part::<E>(from, i).store_lanes(to, 0, i);
+        }
+        let mut to = to.add(i);
+        for r in 0..rows {
+            let row = from.add(r * step);
+            while i + 8 <= len {
+                load::<E>(row, i).stream(to);
+                to = to.add(8);
+                i += 8;
+            }
+            let left = len - i;
+            let rest = row.add(i);
+            i = 0;
+            if left > 0 && r + 1 < rows {
+                i = 8 - left;
+                E::join(rest, left, row.add(step), i).stream(to);
+                to = to.add(8);
+            } else if left > 0 {
+                load_part::<E>(rest, left).store_lanes(to, 0, left);
+            }
         }
     }
 }
@@ -266,9 +303,9 @@ impl Row {
         }
     }
 
-    /// Values from place `i` on, where the neighbours can be the cells at the two sides.
+    /// Values from place `i` on, where cells at both sides of the row can be neighbours.
     #[inline(always)]
-    unsafe fn at_a_side<E: Eight, S: Sum, const THREE: bool>(self, i: usize) -> E {
+    unsafe fn at_the_sides<E: Eight, S: Sum, const THREE: bool>(self, i: usize) -> E {
         let [before, after] = self.sides;
         let next = i + self.width;
         // Safety: the caller sees to it that `i + 8 <= len`. At most `width` numbers are missing.
@@ -279,37 +316,10 @@ impl Row {
             } else {
                 load(self.cells, i - self.width)
             };
-            let after = if next + 8 > self.len {
-                let n = self.len - next;
-                E::join(self.cells.add(next), n, after, 8 - n)
-            } else {
-                load(self.cells, next)
-            };
+            let n = (self.len - next).min(8);
+            let after = E::join(self.cells.add(next), n, after, 8 - n);
             self.value::<E, S, THREE>(i, [before, after])
         }
-    }
-
-    /// Writes values from place `i` on as long as all their neighbours belong to the row, and
-    /// returns the place after them.
-    #[inline(always)]
-    unsafe fn inside<E: Eight, S: Sum, const THREE: bool, const STREAM: bool>(
-        self,
-        out: *mut f64,
-        mut i: usize,
-    ) -> usize {
-        while i + 8 + self.width <= self.len {
-            // Safety: the caller sees to it that `i >= width`.
-            unsafe {
-                let sides = [
-                    load(self.cells, i - self.width),
-                    load(self.cells, i + self.width),
-                ];
-                let value = self.value::<E, S, THREE>(i, sides);
-                store(value, out, i, 0, STREAM);
-            }
-            i += 8;
-        }
-        i
     }
 
     /// Values of a row with less than eight numbers.
@@ -334,43 +344,51 @@ impl Row {
         }
     }
 
-    /// Writes the values of the row. All vectors but the first and the last one begin at a
-    /// multiple of 64 bytes in the output.
+    /// Writes the values of the row.
+    ///
+    /// Each vector is written after the next one has read its cells. A CPU compares the last
+    /// twelve bits of the addresses only, and a load right after a store with the same ones
+    /// would wait for it.
     #[inline(always)]
-    unsafe fn run<E: Eight, S: Sum, const THREE: bool>(self, out: *mut f64, stream: bool) {
-        let n = self.len;
+    unsafe fn run<E: Eight, S: Sum, const THREE: bool>(self, out: *mut f64) {
+        let (n, k) = (self.len, self.width);
         // Safety: every place is below `n`.
         unsafe {
             if n < 8 {
                 self.short::<E, S, THREE>().store_lanes(out, 0, n);
                 return;
             }
-            // Numbers before the first multiple of 64 bytes.
-            let lead = (out as usize / 8).wrapping_neg() % 8;
-            let first = self.at_a_side::<E, S, THREE>(0);
-            if stream && lead > 0 {
-                first.store_lanes(out, 0, lead);
-            } else {
-                store(first, out, 0, 0, stream);
+            let last = n - 8;
+            if last < k {
+                store(self.at_the_sides::<E, S, THREE>(0), out, 0);
+                if last > 0 {
+                    store(self.at_the_sides::<E, S, THREE>(last), out, last);
+                }
+                return;
             }
-            let mut i = if lead > 0 { lead } else { 8 };
-            if i < 8 && i + 8 <= n {
-                store(self.at_a_side::<E, S, THREE>(i), out, i, 0, stream);
+            let [before, after] = self.sides;
+            let before = E::join(before, k, self.cells, 8 - k);
+            let sides = [before, load(self.cells, k)];
+            let (mut value, mut at) = (self.value::<E, S, THREE>(0, sides), 0);
+            // The vectors of a long row begin at multiples of 64 bytes.
+            let lead = (self.cells as usize / 8).wrapping_neg() % 8;
+            let mut i = if n >= LONG && lead >= k { lead } else { 8 };
+            while i + k <= last {
+                let sides = [load(self.cells, i - k), load(self.cells, i + k)];
+                let next = self.value::<E, S, THREE>(i, sides);
+                store(value, out, at);
+                (value, at) = (next, i);
                 i += 8;
             }
-            i = if stream {
-                self.inside::<E, S, THREE, true>(out, i)
-            } else {
-                self.inside::<E, S, THREE, false>(out, i)
-            };
-            while i + 8 <= n {
-                store(self.at_a_side::<E, S, THREE>(i), out, i, 0, stream);
-                i += 8;
+            if i < last {
+                let next = self.at_the_sides::<E, S, THREE>(i);
+                store(value, out, at);
+                (value, at) = (next, i);
             }
-            if i < n {
-                let last = self.at_a_side::<E, S, THREE>(n - 8);
-                store(last, out, n - 8, i + 8 - n, stream);
-            }
+            let after = E::join(self.cells.add(last + k), 8 - k, after, k);
+            let next = self.value::<E, S, THREE>(last, [load(self.cells, last - k), after]);
+            store(value, out, at);
+            store(next, out, last);
         }
     }
 }
@@ -379,8 +397,8 @@ impl Row {
 mod tests {
     use super::*;
     use crate::eft::fma_f64;
+    use crate::lanes::packed::Job;
     use crate::lanes::packed::testing::{Bits, on_every_isa};
-    use crate::lanes::packed::{Job, fence};
     use alloc::vec::Vec;
 
     /// The value of a cell by the definition.
@@ -402,11 +420,10 @@ mod tests {
     struct Values {
         kind: Kind,
         sheet: Sheet,
-        stream: bool,
     }
 
     const OLD: f64 = 7.5;
-    const ROOM: usize = 256;
+    const ROOM: usize = 400;
     #[repr(align(64))]
     struct Room([f64; ROOM]);
 
@@ -417,8 +434,7 @@ mod tests {
             let mut room = Room([OLD; ROOM]);
             let out = room.0.as_mut_ptr().wrapping_add(self.sheet.out as usize);
             // Safety: the test chooses rows inside of its numbers and of the buffer.
-            unsafe { self.kind.run::<E>(Sheet { out, ..self.sheet }, self.stream) };
-            fence();
+            unsafe { self.kind.run::<E>(Sheet { out, ..self.sheet }) };
             room.0.to_vec()
         }
     }
@@ -445,7 +461,7 @@ mod tests {
             })
             .collect();
         let forms = [Form::Ordered, Form::Pairwise, Form::Fused];
-        for len in 1..=42_usize {
+        for len in (1..=42_usize).chain(LONG - 1..LONG + 20) {
             for case in 0..96 {
                 let kind = Kind {
                     form: forms[case % 3],
@@ -454,7 +470,7 @@ mod tests {
                     ahead: 32 * usize::from(case % 5 == 0),
                 };
                 let mut rows = |step: usize| Rows {
-                    at: numbers[(bits.next() % 3800) as usize..].as_ptr(),
+                    at: numbers[(bits.next() % 3700) as usize..].as_ptr(),
                     step,
                 };
                 let sheet = Sheet {
@@ -497,19 +513,12 @@ mod tests {
                             value(kind.form, &faces, at(cells, i));
                     }
                 }
-                for stream in [false, true] {
-                    let job = Values {
-                        kind,
-                        sheet,
-                        stream,
-                    };
-                    for (isa, got) in on_every_isa(job) {
-                        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
-                            assert!(
-                                got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(),
-                                "{isa}, {kind:?}, length {len}, place {i}: {got} is not {want}"
-                            );
-                        }
+                for (isa, got) in on_every_isa(Values { kind, sheet }) {
+                    for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+                        assert!(
+                            got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(),
+                            "{isa}, {kind:?}, length {len}, place {i}: {got} is not {want}"
+                        );
                     }
                 }
             }

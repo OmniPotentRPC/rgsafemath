@@ -497,7 +497,8 @@ impl<'a> Stencil<'a> {
 
     /// One sweep over all parts. `apart` has the distances between them in both grids.
     fn tiles(&self, sweep: &Sweep, plan: &Plan, apart: [usize; 2]) {
-        let count = [0, 1, 2].map(|axis| self.size[axis].div_ceil(plan.tile[axis]));
+        let unit = [1, 1, self.kind.width];
+        let count = [0, 1, 2].map(|axis| self.bricks.size[axis].div_ceil(plan.tile[axis]));
         let each: usize = count.iter().product();
         let time = self
             .opts
@@ -515,9 +516,9 @@ impl<'a> Stencil<'a> {
                     k % count[2],
                 ];
                 let tile = [0, 1, 2].map(|axis| {
-                    let from = at[axis] * plan.tile[axis];
-                    let until = (from + plan.tile[axis]).min(self.size[axis]);
-                    [from as isize, until as isize]
+                    let step = plan.tile[axis] * unit[axis];
+                    let from = at[axis] * step;
+                    [from as isize, (from + step).min(self.size[axis]) as isize]
                 });
                 // Safety: both grids have all cells, and each tile is another part of the
                 // output.
@@ -791,17 +792,13 @@ mod tests {
             }
             let bricks = Bricks::new(&g).unwrap();
             let stencil = Stencil::new(&g, &bricks, boundary, &opts);
-            let [planes, rows, len] = stencil.size;
+            let [planes, rows, cells] = bricks.size;
             let plan = Plan {
                 steps: 1 + below(9),
                 tile: [
                     1 + below(planes),
                     1 + below(rows),
-                    if below(2) == 0 {
-                        len
-                    } else {
-                        8 * (1 + below(4))
-                    },
+                    [cells, 8 * (1 + below(4))][below(2)],
                 ],
                 band: 1 + below(5),
                 stream: below(2) == 0,

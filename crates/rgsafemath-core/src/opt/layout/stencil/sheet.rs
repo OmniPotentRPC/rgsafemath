@@ -99,7 +99,7 @@ pub(super) struct Rows {
 impl Rows {
     /// Rows of zeros.
     pub(super) const ZERO: Self = Self {
-        at: (&raw const ZEROS).cast(),
+        at: (&raw const ZEROS.0).cast(),
         step: 0,
     };
 

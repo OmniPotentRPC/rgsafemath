@@ -11,8 +11,8 @@ use super::{Stencil, StencilMemory};
 pub(super) struct Plan {
     /// Most steps of one sweep.
     pub(super) steps: usize,
-    /// Planes, rows, and scalars in a row of a tile. The last number is a multiple of eight, or
-    /// the tile has whole rows.
+    /// Planes, rows, and cells of a row in a tile. The last number is a multiple of eight, or the
+    /// tile has whole rows.
     pub(super) tile: [usize; 3],
     /// Planes that a step computes before the next step goes on.
     pub(super) band: usize,
@@ -22,18 +22,15 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn new(stencil: &Stencil, steps: usize) -> Self {
-        let [planes, rows, len] = stencil.size;
+        let [planes, rows, cells] = stencil.bricks.size;
         let together = steps.min(8);
-        let halo = (together * stencil.kind.width).next_multiple_of(8);
-        let len = if len > LONGEST {
-            LONGEST - 2 * halo
-        } else {
-            len
-        };
-        let mut tile = [planes, rows, len];
+        let most = LONGEST / stencil.kind.width;
+        let mut tile = [planes, rows, cells];
+        if cells > most {
+            tile[2] = (most - 2 * together.next_multiple_of(8)) / 8 * 8;
+        }
         if stencil.opts.chunk_cells > 0 {
-            let cells = rows * stencil.bricks.size[2];
-            tile[0] = stencil.opts.chunk_cells.div_ceil(cells).min(planes);
+            tile[0] = stencil.opts.chunk_cells.div_ceil(rows * cells).min(planes);
         }
         Self {
             steps: together,

@@ -108,7 +108,8 @@ impl Sweep<'_> {
         }
     }
 
-    /// Computes one tile: planes, rows, and scalars that begin at a multiple of eight.
+    /// Computes one tile: planes, rows, and the scalars of whole cells. The first of these cells
+    /// has a multiple of eight as its number.
     ///
     /// # Safety
     /// Both grids have the size of this sweep. Nothing else writes to the input or uses the
@@ -196,9 +197,9 @@ struct Tile<'a> {
 }
 
 impl Tile<'_> {
-    /// What step `t` computes on an axis, or reads for `t = 0`. Rows begin and end at a multiple
-    /// of eight there, and some cells at their ends can have a wrong value that no cell of the
-    /// tile depends on.
+    /// What step `t` computes on an axis, or reads for `t = 0`. A row has whole cells, and as
+    /// many before the tile that it begins with a multiple of eight. Some cells at its ends can
+    /// have a wrong value that no cell of the tile depends on.
     #[inline(always)]
     fn span(&self, axis: usize, t: usize) -> Span {
         let n = self.sweep.size[axis] as isize;
@@ -208,7 +209,7 @@ impl Tile<'_> {
         }
         let mut more = self.sweep.steps - t;
         if axis == 2 {
-            more = (more * self.sweep.kind.width).next_multiple_of(8);
+            more = more.next_multiple_of(8) * self.sweep.kind.width;
         }
         let more = more as isize;
         match self.sweep.boundary {

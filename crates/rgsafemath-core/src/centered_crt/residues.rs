@@ -1889,17 +1889,15 @@ mod tests {
         limbs
     }
 
-    /// An integer with up to `bits` bits. Most of them are next to a tie, at distances around the
-    /// error of [`Rounding::near`] for a product of so many bits.
-    fn next_to_tie(bits: u32, of_product: u32, next: &mut impl FnMut() -> u64) -> Integer {
-        let length = 1 + next() as u32 % bits;
+    /// An integer with less than `bits` bits. Most of them are next to a tie, at distances around
+    /// the error of [`Rounding::near`] for a product of the moduli with so many bits.
+    fn next_to_tie(bits: u32, next: &mut impl FnMut() -> u64) -> Integer {
+        let length = 1 + next() as u32 % (bits - 1);
         let negative = next().is_multiple_of(2);
         if length < 54 || next().is_multiple_of(8) {
             return (below(length, next), negative);
         }
-        let error = length
-            .saturating_sub(101)
-            .max(of_product.saturating_sub(116));
+        let error = length.saturating_sub(101).max(bits.saturating_sub(116));
         let bits = match next() % 4 {
             0 => next() as u32 % 3,
             _ => (error + next() as u32 % 8).saturating_sub(4),
@@ -1990,7 +1988,13 @@ mod tests {
                 let (mut numbers, mut tiles) = (Vec::new(), vec![[ZEROS; LANES]; list.len()]);
                 for at in 0..LANES * LANES {
                     let number = if at < NEXT_TO_TIES {
-                        next_to_tie(bits - 1, bits, &mut next)
+                        // Twice the magnitude has to be below the product.
+                        let fits = |(magnitude, _): &Integer| {
+                            let twice = limbs8_shl1(magnitude).unwrap();
+                            limbs8_cmp(&twice, &moduli.product).is_lt()
+                        };
+                        let mut numbers = core::iter::repeat_with(|| next_to_tie(bits, &mut next));
+                        numbers.find(fits).unwrap()
                     } else if at < LARGEST {
                         from_scaled(&moduli, list.iter().map(|&p| u32::from(p) / 2))
                     } else {

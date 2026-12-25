@@ -245,6 +245,30 @@ jobs:
           .venv/bin/python scripts/build_stable_torch.py
           .venv/bin/pytest -v tests/python/
 
+  python-jax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: XLA FFI library for the CPU and its tests
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+          RGSAFEMATH_JAX_FFI_LIB: ${{ github.workspace }}/target/librgsafemath_jax_ffi.so
+          RGS_OMP_THREADS: "2"
+        run: |
+          uv venv --python 3.12
+          uv pip install maturin numpy pytest 'jax==0.12.2'
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+          cargo build --locked --release -p rgsafemath-capi
+          xla=$(.venv/bin/python -c 'import jax; print(jax.ffi.include_dir())')
+          c++ -std=c++17 -O2 -ffp-contract=off -fopenmp -Wall -Wextra -Werror -shared -fPIC \
+            -Iinclude -isystem "$xla" integrations/jax_ffi/rgsafemath_jax_ffi.cpp \
+            target/release/librgsafemath.a -lm -ldl -lpthread -o "$RGSAFEMATH_JAX_FFI_LIB"
+          .venv/bin/pytest -v -rs tests/python/test_jax_ops.py
+
   docs-snapper:
     runs-on: ubuntu-latest
     permissions:

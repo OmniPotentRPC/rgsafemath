@@ -20,6 +20,28 @@
       "0x3fefc59f8273c7d1",
       "0x3fefc5e0fed807bc",
       "0x3fefc19245bd9946"
+    ],
+    "published": [
+      "0x3ff1211bef8f68e9",
+      "0x3ff008000db2e8be",
+      "0x3ff108058fed54b3",
+      "0x3ff48ae5a67204f5",
+      "0x3fedc0b586f2b260",
+      "0x3fe490af72a25a81",
+      "0x4015b6e7e4e96f86",
+      "0x3ff0ffc349469a2f",
+      "0x3fe69e7aa6da2df5",
+      "0x3fe5556123e8a2b0",
+      "0x6dbfd15daa6ce332",
+      "0x27f9476e304cd7c7",
+      "0x705be87838f1a47c",
+      "0x3dc613955dc802f8",
+      "0x553b7f71a488641a",
+      "0x61e6b3d29c0f9e6e",
+      "0x5f5d6a413a59c7ea",
+      "0x0d0a8346abf875c7",
+      "0x1c191f8729a9282b",
+      "0x1ffc573e7d6a51ca"
     ]
   },
   "ln_reduced": {
@@ -49,6 +71,29 @@
       "0xbf7dfb39ff4761b2",
       "0x3f7ae5625f314b10",
       "0x3f7ab7a74d23e6e4"
+    ],
+    "published": [
+      "0xbfd2bf183e0344b2",
+      "0x3f6000aee2a2757f",
+      "0x3fbe0013fd35cbb0",
+      "0xbfd2bf1de6b04a8a",
+      "0xbfd2bf32aaf122e2",
+      "0xbe3ffffff3fffffd",
+      "0x3ca0000000000000",
+      "0xbca8000000000000",
+      "0xbfd2e496d25897ec",
+      "0xbfdffffffbaefe27",
+      "0x8015efad5491a79b",
+      "0x3cd8000000000003",
+      "0xbcd7fffffffffffd",
+      "0x3d1200000000001b",
+      "0xbd11ffffffffffe5",
+      "0x3d1e00000000004b",
+      "0xbd1dffffffffffb5",
+      "0x3d35000000000093",
+      "0xbd34ffffffffff6d",
+      "0x3d3b0000000000f3",
+      "0xbd3affffffffff0d"
     ]
   },
   "log2_certified": {
@@ -70,6 +115,30 @@
       "0x4011ca0963dac915",
       "0x4e9707c678ab5174",
       "0x5f3df2ecd3b9ac81"
+    ],
+    "published": [
+      "0x3ff1406d79e1b574",
+      "0x3fefea11b9451f9b",
+      "0x3ff0b541b6746bd1",
+      "0x3ff68d778f076021",
+      "0x3ff67eaf07ce24d1",
+      "0x3ff0b53197bd66c8",
+      "0x3fe6d0092bcf066d",
+      "0x3ffb4ebe40c95a01",
+      "0x3ff160732376ad7f",
+      "0x3ff0b53f741fb8c4",
+      "0x3ff670c5aa6680ab",
+      "0x3ff55571e90ee956",
+      "0x4061ba39ff28e3ea",
+      "0x3fa1ba39ff28e3ea",
+      "0x3f71ba39ff28e3ea",
+      "0x5fed30a43773dd1b",
+      "0x2fed30a43773dd1b",
+      "0x1ffd30a43773dd1b",
+      "0x3fc89d948a94fe17",
+      "0x3fb89d948a94fe17",
+      "0x40289d948a94fe17",
+      "0x41e956b6f341f5d0"
     ]
   },
   "log10_certified": {
@@ -91,6 +160,28 @@
       "0x401c0b506dd6ce36",
       "0x5f4f8c35d447fdcb",
       "0x41da3827a59da17f"
+    ],
+    "published": [
+      "0x3fede02157073b31",
+      "0x3fefeda7b62c1033",
+      "0x3ff10fdf4211fd45",
+      "0x3ff55535a0140a21",
+      "0x3ff553e1cb579ee9",
+      "0x3fe2501ee5628b08",
+      "0x5ace12d66744ff81",
+      "0x3fee005e1e891807",
+      "0x3fe803dea263187f",
+      "0x3ff55558bf0b2328",
+      "0x3ceed8c87c3bf5cf",
+      "0x49c758976044bfd1",
+      "0x4b7c295d530e7d8f",
+      "0x50f24b2c846f6cb4",
+      "0x5126ddf7a58b47e1",
+      "0x102365116686b078",
+      "0x10583e55c0285c96",
+      "0x643b2981b787b622",
+      "0x555f1db8c56d5e76",
+      "0x306b5605895c33bc"
     ]
   },
   "log1mexp": {
@@ -141,6 +232,28 @@
       "0x4016232c472df656",
       "0xbf863194fd101af7",
       "0xbf863378bc43ee11"
+    ],
+    "published": [
+      "0xc0849f33ad2c1c58",
+      "0x404fce66609f7428",
+      "0x404b97dc8345c550",
+      "0x4072e8f20cf3cbe7",
+      "0xc0518209ecd19a8c",
+      "0xbf24133f4fd79c1c",
+      "0x3ca0000000000000",
+      "0xbe4ffffffa000001",
+      "0xc08625f1b359729e",
+      "0xc08625f1c27780c8",
+      "0xc0412d31a20fb38b",
+      "0x3e09e9cbbfd6080b",
+      "0xbe04bd46601ae1ef",
+      "0x3f1ba07d73250de7",
+      "0x3dbffff7fffe0001",
+      "0xbe76ff486dc6f81a",
+      "0xbf78e4aaad97ed04",
+      "0xbf9f3977bddea77f",
+      "0xbc90000000000000",
+      "0xbe185e60704a3a9c"
     ]
   },
   "expm1_certified": {
@@ -157,6 +270,28 @@
       "0x4047e87cbafc2293",
       "0x405be156189262b4",
       "0x404682a576aa04a7"
+    ],
+    "published": [
+      "0x3fd63e063d879380",
+      "0xbf762fe464c64f65",
+      "0x3fd9a5796c0b73b8",
+      "0x3fd62ff47a01658f",
+      "0x3fae7f93188565ec",
+      "0x3cb0000000000000",
+      "0xbfe62d7c116d2e32",
+      "0x3fd633f993a730c9",
+      "0x3fda0e95d59498e9",
+      "0x3fd6339ea76a70ca",
+      "0x3f5274bbf1efb1a2",
+      "0x3ef51fce10251a48",
+      "0x3e8a31972381bd0c",
+      "0xbd36e9b2675a667e",
+      "0x3d36e9b2675a65cf",
+      "0x3e71a4d6f93a29ef",
+      "0xbe819e53fcd490d0",
+      "0xbcc3988e1409212f",
+      "0x3cc3988e1409212e",
+      "0xbee555b5316cb345"
     ]
   },
   "atan_certified": {
@@ -170,6 +305,27 @@
       "0x3f9083b2b042432f",
       "0x3f9002ab57baf48c",
       "0x3f8dc76f5f6a955c"
+    ],
+    "published": [
+      "0x3fbf9004c4fef9ea",
+      "0xbf8ffff8020d3d1d",
+      "0xbfe60370d15396b7",
+      "0x3fe62ff6a1682c25",
+      "0x40001e0be37af68f",
+      "0xbff085b3fdb46cb0",
+      "0x3ff032b4811f3dc5",
+      "0x3ff52184b1b9bd9b",
+      "0x3ff00bb805435ccf",
+      "0x4006298b5896ed3c",
+      "0x3f422e8d75e2bc7f",
+      "0x412c721fd48f4418",
+      "0x42eccda26ad0cd1c",
+      "0x4063e450e3933b22",
+      "0x4007c1b13a563ffb",
+      "0x41a3ca8628823ba0",
+      "0x421440a26da37ab5",
+      "0x420a90614216a467",
+      "0x422962e0f25fdccd"
     ]
   },
   "half_minus_atan_over_pi": {
@@ -198,6 +354,27 @@
       "0x3fe3bc45f923049e",
       "0x3fe3216618287cd2",
       "0x3fe32aa16cbead47"
+    ],
+    "published": [
+      "0x9e46e9b204d2167d",
+      "0xbff386615790c013",
+      "0x3ff11642f2eab9ed",
+      "0xbefc57541b55c8eb",
+      "0xbfde057e7a0e494c",
+      "0xbf7bf3c82e5f58df",
+      "0x3f70000187085e56",
+      "0x3fd340ff534d52bf",
+      "0xbff10c4c3d3b6cdb",
+      "0x3db51f3182edb17a",
+      "0x3f952b76545cc8ef",
+      "0x3e22759b6d41c68e",
+      "0x3dc4ccfc024723e7",
+      "0x3ef4142994626b71",
+      "0x3ff3a013a3c71e92",
+      "0x3faa9faca76c6e89",
+      "0x3d32112a62300adf",
+      "0x3f74edbd3445930d",
+      "0x3f8e4bcaa3d6ae35"
     ]
   },
   "erfc_certified": {
@@ -214,6 +391,28 @@
       "0x4000569586451bcd",
       "0x402ccee25f1d158c",
       "0x400056bf3735a9fd"
+    ],
+    "published": [
+      "0xbc9c5bf891b4ef6a",
+      "0x403a8cf81fa2a28f",
+      "0x3ff3bce0a408603f",
+      "0x3ff5182d8799b84b",
+      "0x3ff527f4fb0d9331",
+      "0x400bba14dc3507cc",
+      "0x400f5c5a6822a341",
+      "0x40346cffdf330b13",
+      "0x3f88659a03b35abc",
+      "0x3ecf1ed3a0316eab",
+      "0x3ef32cf39dceda5a",
+      "0x3f68bc46e0d85524",
+      "0xbe0c2117d7da5d67",
+      "0xbcb544fa6d47b390",
+      "0x3ca544fa6d47b390",
+      "0xbf6106c2cd5ea6c3",
+      "0xc006c196b0b4ae04",
+      "0x3dc207abad544f4d",
+      "0x3db52b18fe8fbad1",
+      "0x3ff76bd4d0e5284c"
     ]
   },
   "erfcx_certified": {
@@ -338,6 +537,26 @@
       "0x3fe84a97ede20baf",
       "0x3ff3db0fa2798871",
       "0x3ffc00389149230c"
+    ],
+    "published": [
+      "0xbf845f3e53e1d707",
+      "0x00007f16ec91c164",
+      "0xbf1ffffed20ca4de",
+      "0x3fc54c657059ae8d",
+      "0x3ff400ad6f5900ef",
+      "0xbfe00000d362cd4d",
+      "0xbfb4778e04770c45",
+      "0x3fd0092557af9571",
+      "0x3cdf339ab57731d3",
+      "0xbfdc36422fd2e52a",
+      "0x3fe1e4dee8168d6b",
+      "0x3ddad53f8db92af0",
+      "0x3daa8851b86f2c07",
+      "0x3e6c6b0698c28d70",
+      "0x3fa7a1e846e4e346",
+      "0x3ea5f3aaa98d64bb",
+      "0x3d5a65dab603e8b2",
+      "0x3f52872cd25f2925"
     ]
   },
   "cospi_certified": {
@@ -353,6 +572,26 @@
       "0x3ff40114cbd17720",
       "0x3fd0952fdbc4175e",
       "0x3fe7fee7e8130abf"
+    ],
+    "published": [
+      "0xc051a0a2fa299b92",
+      "0xbf7f01d619f61e5b",
+      "0xbe3fffffffffffff",
+      "0xbfe554bb66ede184",
+      "0xbfcfe3bb5207682d",
+      "0x3e95a33cc2580000",
+      "0x3fdadd84bac106b1",
+      "0x3fcff9afe723de93",
+      "0x3e78242846e3d0af",
+      "0x3f5f3beb28414801",
+      "0x3ebf9a45ce01134f",
+      "0x3fae4dee8168d6b0",
+      "0x3fee1b2117e97295",
+      "0x3e2ccf6429be6621",
+      "0x3e38f346b4c305bf",
+      "0x3f9b0fdedbce51ed",
+      "0x3f6396d4be3ead8c",
+      "0x3fba248accf96720"
     ]
   },
   "sinhc": {
@@ -413,6 +652,21 @@
       "0xbfdede4237b55f50",
       "0xc0333a2b6f70c39f",
       "0xc0373fccca5c2823"
+    ],
+    "published": [
+      "0x00000000002f6806",
+      "0xc013f62c60e23b31",
+      "0xc01bffe071eea741",
+      "0x642129b17eed6beb",
+      "0x61546b617c084044",
+      "0x791e4f6b59f760e7",
+      "0x27f9476e304cd7c7",
+      "0xa7f9476e304cd7c7",
+      "0x6e737ce332793ea7",
+      "0x0d0a8346abf875c7",
+      "0x8d0a8346abf875c7",
+      "0x41d154afec766c3c",
+      "0x1c191f8729a9282b"
     ]
   },
   "normal_sf_certified": {

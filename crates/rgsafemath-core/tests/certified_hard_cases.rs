@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
 //! The scalar kernels at the least accurate inputs that
-//! `scripts/certify/sweep_hard_cases.c` found.
+//! `scripts/certify/sweep_hard_cases.c` found, and at hard inputs that others have published.
 //!
 //! `scripts/certify/hard_case_oracles.py` writes `data/hard_cases.tsv` from 256-bit
 //! values. Each row holds the kernel, the input `x`, the binary64 number `y` nearest to

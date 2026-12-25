@@ -9,10 +9,20 @@
 # Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 """Exact values of the scalar kernels, and the data of the test `certified_hard_cases.rs`.
 
-`hard_cases.json` holds two entries per kernel: `max_ulp`, the documented largest error,
-and `inputs`, where `sweep_hard_cases.c` found the largest errors of this and earlier
-versions. This script evaluates each kernel at its inputs with 256-bit mpmath arithmetic
-and writes one row per input to `crates/rgsafemath-core/tests/data/hard_cases.tsv`:
+`hard_cases.json` holds these entries per kernel:
+
+    max_ulp      the documented largest error
+    inputs       where `sweep_hard_cases.c` found the largest errors of this and earlier versions
+    published    inputs from two collections of others, for the functions that they have
+
+The published inputs are those where other libraries have their largest errors, from
+Gladman, Innocente, Mather, Ozaki and Zimmermann, "Accuracy of Mathematical Functions in
+Single, Double, Double Extended, and Quadruple Precision", August 2026,
+https://members.loria.fr/PZimmermann/papers/accuracy.pdf, and ten results per function that
+lie closest to the middle of two binary64 numbers, from https://core-math.gitlabpages.inria.fr.
+
+This script evaluates each kernel at its inputs with 256-bit mpmath arithmetic and writes
+one row per input to `crates/rgsafemath-core/tests/data/hard_cases.tsv`:
 
     kernel    x    y = nearest binary64 of f(x)    (f(x) - y) / ulp(y)
 
@@ -377,10 +387,13 @@ def ulp_error(got: float, exact: mp.mpf) -> float:
 
 
 def hard_cases() -> dict[str, dict]:
-    """`hard_cases.json` with the inputs converted to numbers."""
+    """The largest error and all inputs of each kernel in `hard_cases.json`, as numbers."""
     cases = json.loads((SCRIPT_DIR / "hard_cases.json").read_text(encoding="utf-8"))
     return {
-        kernel: {"max_ulp": case["max_ulp"], "inputs": [from_bits(b) for b in case["inputs"]]}
+        kernel: {
+            "max_ulp": case["max_ulp"],
+            "inputs": [from_bits(b) for b in case["inputs"] + case.get("published", [])],
+        }
         for kernel, case in cases.items()
     }
 

@@ -445,11 +445,8 @@ fn binary128_pairs(arr: &PyReadonlyArray2<'_, u64>, label: &str) -> PyResult<Vec
         ))
     })?;
     let mut out = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
-        out.push(Binary128 {
-            lo: pair[0],
-            hi: pair[1],
-        });
+    for &[lo, hi] in raw.as_chunks::<2>().0 {
+        out.push(Binary128 { lo, hi });
     }
     Ok(out)
 }

@@ -382,41 +382,65 @@ unsafe fn tail_products_sq256(ptr: *const f64, start: usize, n: usize) -> ([f64;
 
 /// Same 16-lane topology as [`blue_norm2_avx512_twosum`].
 ///
-/// A lane uses Dekker's fast two-sum when the new square is at most the
-/// running sum. Squares are nonnegative, so the test is `h <= p`. The pair
-/// then matches Knuth's two-sum, including on a subnormal square, and the
-/// certified bits stay. A non-finite accumulator or maximum returns `None`:
-/// overflow makes the fast error term `-inf` where two-sum produces `-nan`.
+/// A short prefix is Knuth's two-sum. The tail uses one product step,
+/// `f64::mul_add` of the square onto the fast-two-sum residual, when every
+/// tail entry is zero-free and inside the safe band and every lane sum already
+/// dominates twice the largest tail square. That step matches the two-sum
+/// pair, so the certified bits stay. Any other tail repeats the two-sum.
+/// A non-finite accumulator or maximum returns `None`.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
     use core::arch::x86_64::{
-        __m512d, _CMP_GT_OQ, _mm512_add_pd, _mm512_and_si512, _mm512_castpd_si512,
-        _mm512_cmp_pd_mask, _mm512_fmsub_pd, _mm512_loadu_pd, _mm512_max_epu64, _mm512_mul_pd,
-        _mm512_set1_epi64, _mm512_storeu_si512, _mm512_sub_pd,
+        __m512d, __m512i, _mm512_add_pd, _mm512_and_si512, _mm512_castpd_si512, _mm512_fmsub_pd,
+        _mm512_loadu_pd, _mm512_max_epu64, _mm512_min_epu64, _mm512_mul_pd, _mm512_set1_epi64,
+        _mm512_storeu_pd, _mm512_storeu_si512, _mm512_sub_pd,
     };
 
     #[inline(always)]
-    unsafe fn sq_dom(p: &mut __m512d, c: &mut __m512d, a: __m512d) {
+    unsafe fn sq_sum(p: &mut __m512d, c: &mut __m512d, a: __m512d) {
         unsafe {
             let h = _mm512_mul_pd(a, a);
             let r = _mm512_fmsub_pd(a, a, h);
             let t = _mm512_add_pd(*p, h);
-            let e = if _mm512_cmp_pd_mask(h, *p, _CMP_GT_OQ) == 0 {
-                _mm512_sub_pd(h, _mm512_sub_pd(t, *p))
-            } else {
-                let z = _mm512_sub_pd(t, *p);
-                _mm512_add_pd(_mm512_sub_pd(*p, _mm512_sub_pd(t, z)), _mm512_sub_pd(h, z))
-            };
-            *c = _mm512_add_pd(*c, _mm512_add_pd(e, r));
+            let z = _mm512_sub_pd(t, *p);
+            let q = _mm512_add_pd(_mm512_sub_pd(*p, _mm512_sub_pd(t, z)), _mm512_sub_pd(h, z));
+            *c = _mm512_add_pd(*c, _mm512_add_pd(q, r));
             *p = t;
         }
+    }
+
+    #[inline(always)]
+    unsafe fn hmax_u64(v: __m512i) -> u64 {
+        let mut a = [0_u64; 8];
+        unsafe { _mm512_storeu_si512(a.as_mut_ptr().cast(), v) };
+        let mut m = a[0];
+        for &w in &a[1..] {
+            if w > m {
+                m = w;
+            }
+        }
+        m
+    }
+
+    #[inline(always)]
+    unsafe fn hmin_u64(v: __m512i) -> u64 {
+        let mut a = [0_u64; 8];
+        unsafe { _mm512_storeu_si512(a.as_mut_ptr().cast(), v) };
+        let mut m = a[0];
+        for &w in &a[1..] {
+            if w < m {
+                m = w;
+            }
+        }
+        m
     }
 
     let n = x.len();
     debug_assert!(n >= 16);
     let ptr = x.as_ptr();
     let abs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
+    let min_init = _mm512_set1_epi64(-1);
 
     let a0 = unsafe { _mm512_loadu_pd(ptr) };
     let a1 = unsafe { _mm512_loadu_pd(ptr.add(8)) };
@@ -430,8 +454,11 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
     let mut p1 = _mm512_mul_pd(a1, a1);
     let mut c1 = _mm512_fmsub_pd(a1, a1, p1);
 
+    let aligned = n - (n % 16);
+    // Long enough that a smooth vector's lane sums dominate the tail squares.
+    let prefix = aligned.min(2048);
     let mut i = 16usize;
-    while i + 16 <= n {
+    while i + 16 <= prefix {
         let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
         let a1 = unsafe { _mm512_loadu_pd(ptr.add(i + 8)) };
         bits = _mm512_max_epu64(
@@ -439,15 +466,88 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
             _mm512_and_si512(_mm512_castpd_si512(a1), abs_mask),
         );
         unsafe {
-            sq_dom(&mut p0, &mut c0, a0);
-            sq_dom(&mut p1, &mut c1, a1);
+            sq_sum(&mut p0, &mut c0, a0);
+            sq_sum(&mut p1, &mut c1, a1);
         }
         i += 16;
+    }
+    if i + 16 <= aligned {
+        let save_p0 = p0;
+        let save_p1 = p1;
+        let (sp0, sc0, sp1, sc1, mx, mn) = unsafe {
+            let mut mx0 = _mm512_set1_epi64(0);
+            let mut mx1 = mx0;
+            let mut mn0 = min_init;
+            let mut mn1 = min_init;
+            let mut sp0 = p0;
+            let mut sc0 = c0;
+            let mut sp1 = p1;
+            let mut sc1 = c1;
+            let mut j = i;
+            while j + 16 <= aligned {
+                let a0 = _mm512_loadu_pd(ptr.add(j));
+                let a1 = _mm512_loadu_pd(ptr.add(j + 8));
+                let b0 = _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask);
+                let b1 = _mm512_and_si512(_mm512_castpd_si512(a1), abs_mask);
+                mx0 = _mm512_max_epu64(mx0, b0);
+                mx1 = _mm512_max_epu64(mx1, b1);
+                mn0 = _mm512_min_epu64(mn0, b0);
+                mn1 = _mm512_min_epu64(mn1, b1);
+                let h0 = _mm512_mul_pd(a0, a0);
+                let t0 = _mm512_add_pd(sp0, h0);
+                sc0 = _mm512_add_pd(sc0, _mm512_fmsub_pd(a0, a0, _mm512_sub_pd(t0, sp0)));
+                sp0 = t0;
+                let h1 = _mm512_mul_pd(a1, a1);
+                let t1 = _mm512_add_pd(sp1, h1);
+                sc1 = _mm512_add_pd(sc1, _mm512_fmsub_pd(a1, a1, _mm512_sub_pd(t1, sp1)));
+                sp1 = t1;
+                j += 16;
+            }
+            let mx = hmax_u64(_mm512_max_epu64(mx0, mx1));
+            let mn = hmin_u64(_mm512_min_epu64(mn0, mn1));
+            (sp0, sc0, sp1, sc1, mx, mn)
+        };
+        bits = _mm512_max_epu64(bits, _mm512_set1_epi64(mx as i64));
+        let maxa = f64::from_bits(mx);
+        let mut bound = maxa * maxa;
+        bound += bound;
+        let mut lane = [0.0_f64; 16];
+        unsafe {
+            _mm512_storeu_pd(lane.as_mut_ptr(), save_p0);
+            _mm512_storeu_pd(lane.as_mut_ptr().add(8), save_p1);
+        }
+        let mut min_p = lane[0];
+        for &v in &lane[1..] {
+            if v < min_p {
+                min_p = v;
+            }
+        }
+        let proved = mn >= NORM_SAFE_MIN.to_bits()
+            && mx < 0x7ff0_0000_0000_0000
+            && bound.is_finite()
+            && min_p >= bound;
+        if proved {
+            p0 = sp0;
+            c0 = sc0;
+            p1 = sp1;
+            c1 = sc1;
+            i = aligned;
+        } else {
+            while i + 16 <= aligned {
+                let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
+                let a1 = unsafe { _mm512_loadu_pd(ptr.add(i + 8)) };
+                unsafe {
+                    sq_sum(&mut p0, &mut c0, a0);
+                    sq_sum(&mut p1, &mut c1, a1);
+                }
+                i += 16;
+            }
+        }
     }
     if i + 8 <= n {
         let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
         bits = _mm512_max_epu64(bits, _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask));
-        unsafe { sq_dom(&mut p0, &mut c0, a0) };
+        unsafe { sq_sum(&mut p0, &mut c0, a0) };
         i += 8;
     }
 
@@ -3921,6 +4021,58 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn proved_square_step_matches_the_lane_sum() {
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        {
+            if !crate::eft::isa_flags().avx512f {
+                return;
+            }
+            let check = |x: &[f64]| {
+                let n = x.len();
+                let mut lanes = [Sum2::new(); 16];
+                let mut i = 0usize;
+                while i + 16 <= n {
+                    for k in 0..16 {
+                        lanes[k].add_prod(x[i + k], x[i + k]);
+                    }
+                    i += 16;
+                }
+                let sums = lanes.map(|lane| lane.raw_sum());
+                let comps = lanes.map(|lane| lane.raw_comp());
+                let mut acc = crate::eft::reduce_lanes16(sums, comps);
+                while i < n {
+                    acc.add_prod(x[i], x[i]);
+                    i += 1;
+                }
+                let mut maxv = 0.0_f64;
+                for &v in x {
+                    maxv = maxv.max(v.abs());
+                }
+                let expect = if acc.raw_sum().is_finite()
+                    && acc.raw_comp().is_finite()
+                    && (NORM_SAFE_MIN..=NORM_SAFE_MAX).contains(&maxv)
+                {
+                    sqrt_f64(acc.value().max(0.0))
+                } else {
+                    blue_norm2_scaled(x)
+                };
+                assert_eq!(blue_norm2(x).to_bits(), expect.to_bits());
+            };
+            let pattern: Vec<f64> = (0..100_000).map(|i| 0.1 + (i % 97) as f64 * 0.01).collect();
+            check(&pattern);
+            check(&pattern[..4096]);
+            let mut mixed = pattern.clone();
+            mixed[10] = 0.0;
+            mixed[500] = f64::from_bits(1);
+            mixed[80_000] = f64::from_bits(((-500 + 1023) as u64) << 52);
+            check(&mixed);
+            let mut wide = pattern;
+            wide[3] = 1.0e300;
+            check(&wide);
         }
     }
 

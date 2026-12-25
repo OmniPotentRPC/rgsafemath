@@ -2607,6 +2607,11 @@ fn auto_product_into(
     {
         return Err(DenseResidualError::Shape);
     }
+    if !out.is_empty()
+        && let Some((a, b, k)) = live_operands(a, b, sizes)?
+    {
+        return auto_product_into(&a, &b, [m, k, n], out);
+    }
     if k <= 1 || out.len() <= FEW || beats_a_scan(sizes, false) {
         if certified_product(a, b, sizes, out)? {
             return Ok(());
@@ -2615,9 +2620,6 @@ fn auto_product_into(
     }
     #[cfg(feature = "std")]
     let started = monotonic_start();
-    if let Some((a, b, k)) = live_operands(a, b, sizes)? {
-        return auto_product_into(&a, &b, [m, k, n], out);
-    }
     let statistics = Statistics::new((a, b), (k, n))?;
     if statistics.is_zero() {
         out.fill(0.0);

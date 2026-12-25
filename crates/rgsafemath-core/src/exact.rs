@@ -1513,23 +1513,23 @@ fn gemm_exact_core(
         return Ok(());
     }
     let sizes = [m, k, n];
-    let certify = |a: &[f64], b: &[f64], out: &mut [f64]| match (way, c) {
+    if let Some((a, b, k)) = live_operands(a, b, sizes)? {
+        return gemm_exact_core(&a, &b, c, negate_a, m, k, n, out, way);
+    }
+    let certify = |out: &mut [f64]| match (way, c) {
         (Way::Certified, Some(c)) => certified::residual((a, b, c), sizes, out),
         _ => Ok(false),
     };
     let at_once = mn <= FEW || beats_a_scan(sizes, true);
-    if at_once && certify(a, b, out)? {
+    if at_once && certify(out)? {
         return Ok(());
-    }
-    if let Some((a, b, k)) = live_operands(a, b, sizes)? {
-        return gemm_exact_core(&a, &b, c, negate_a, m, k, n, out, way);
     }
     let statistics = Statistics::new((a, b), (k, n))?;
     if statistics.is_zero() {
         copy_c(c, out);
         return Ok(());
     }
-    if !at_once && statistics.prefers_certificates(sizes) && certify(a, b, out)? {
+    if !at_once && statistics.prefers_certificates(sizes) && certify(out)? {
         return Ok(());
     }
     let engine = match way {

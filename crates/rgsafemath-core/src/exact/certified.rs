@@ -120,8 +120,9 @@ struct Strip<'a, const C: usize> {
     /// The entries of `B`, with `stride` numbers from one row to the next.
     rows: &'a [f64],
     stride: usize,
-    /// One divided by the last digits of the columns. NaN until somebody needs them.
+    /// One divided by the last digits that the columns have in the first `known` rows of `B`.
     digits: [[f64; 8]; C],
+    known: usize,
 }
 
 /// What a block has for its rows from `first` on.
@@ -206,6 +207,13 @@ fn start_of(from: &[f64]) -> [f64; 8] {
     let mut eight = [[0.0; 8]];
     copy_start(from, &mut eight);
     eight[0]
+}
+
+/// How many outputs have no certificate.
+#[inline(always)]
+fn open_outputs<const C: usize, const R: usize>(values: &[[[f64; 8]; C]; R]) -> usize {
+    let values = values.as_flattened().as_flattened();
+    values.iter().filter(|x| x.is_nan()).count()
 }
 
 /// Copies as many of eight numbers as `to` has room for.
@@ -319,10 +327,11 @@ impl<'a> Product<'a> {
         *known
     }
 
-    /// One divided by the last digits of eight columns of `B`, see [`inverse_digits`].
+    /// One divided by the last digits that eight columns have in the given rows of `B`, see
+    /// [`inverse_digits`].
     #[inline(always)]
-    fn column_digits(&self, group: usize) -> [f64; 8] {
-        let rows = self.b.chunks_exact(self.n);
+    fn column_digits(&self, group: usize, rows: Range<usize>) -> [f64; 8] {
+        let rows = self.b[rows.start * self.n..rows.end * self.n].chunks_exact(self.n);
         inverse_digits(rows.map(|row| start_of(&row[8 * group..])))
     }
 }
@@ -440,26 +449,40 @@ impl<const C: usize> Strip<'_, C> {
         values: &mut [[[f64; 8]; C]; R],
     ) -> bool {
         let product = self.product;
-        if self.digits[0][0].is_nan() {
+        let left = open_outputs(values);
+        loop {
+            let mut exact = *values;
+            let rows = sums.iter().zip(&mut exact).zip(&mut *digits).enumerate();
+            for (r, ((sums, values), of_a)) in rows {
+                let of_a = E::splat(product.row_digit(row + r, of_a));
+                for (g, (sum, values)) in sums.iter().zip(values).enumerate() {
+                    let place = [row + r, group + g];
+                    let entries = product.entries(place);
+                    let of_c = E::load(&inverse_digits([entries].into_iter()));
+                    let scale = product.scale::<E, THREE>(place, E::load(&entries));
+                    let scale = scale.unless_exact(of_a.fma(E::load(&self.digits[g]), of_c));
+                    let ends = Raised::<E, THREE>::load(sum).ends(scale);
+                    product.agree(ends).0.store(values);
+                }
+            }
+            // More rows of `B` can only have smaller digits. A few of them often show that there
+            // are errors in all sums that are still open.
+            let open = open_outputs(&exact);
+            if open == left {
+                return true;
+            }
+            if self.known == product.k {
+                *values = exact;
+                return open > 0;
+            }
+            let rows = self.known..product.k.min(4 * self.known + 8);
             for (g, digits) in self.digits.iter_mut().enumerate() {
-                *digits = product.column_digits(group + g);
+                let more = product.column_digits(group + g, rows.clone());
+                let both = digits.iter_mut().zip(more);
+                both.for_each(|(digit, more)| *digit = digit.max(more));
             }
+            self.known = rows.end;
         }
-        let mut open = false;
-        for (r, ((sums, values), of_a)) in sums.iter().zip(values).zip(digits).enumerate() {
-            let of_a = E::splat(product.row_digit(row + r, of_a));
-            for (g, (sum, values)) in sums.iter().zip(values).enumerate() {
-                let place = [row + r, group + g];
-                let entries = product.entries(place);
-                let of_c = E::load(&inverse_digits([entries].into_iter()));
-                let scale = product.scale::<E, THREE>(place, E::load(&entries));
-                let scale = scale.unless_exact(of_a.fma(E::load(&self.digits[g]), of_c));
-                let (value, differ) = product.agree(Raised::<E, THREE>::load(sum).ends(scale));
-                value.store(values);
-                open |= differ;
-            }
-        }
-        open
     }
 }
 
@@ -526,7 +549,8 @@ impl Block<'_> {
                 inner,
                 rows,
                 stride,
-                digits: [[f64::NAN; 8]; C],
+                digits: [[0.0; 8]; C],
+                known: 0,
             };
             let mut i = 0;
             while i < count {
@@ -656,7 +680,7 @@ impl Block<'_> {
             for (zeros, rows) in zeros.iter_mut().zip(strip.chunks(BITS * stride)) {
                 zero_bits::<E>(rows, stride).store(zeros);
             }
-            let of_b = E::load(&product.column_digits(group));
+            let mut of_b = None;
             for i in row..count {
                 let out = &mut self.out[i * self.width..][columns.clone()];
                 let (mut now, some) = load_outputs::<E>(out);
@@ -670,16 +694,20 @@ impl Block<'_> {
                 let key = reached::<E>(live, zeros).abs() + c.abs();
                 now = now.zero_where_below(key, f64::from_bits(1));
                 if now.agree(now).1 {
-                    let of_a = E::splat(product.row_digit(place[0], &mut digits[i]));
-                    let of_c = E::load(&inverse_digits([entries].into_iter()));
                     let row = (&a[place[0] * k..][..k], live);
                     let top = above_all(magnitudes::<E>(row, (strip, stride)), c);
                     let scale = Scale::new(top, product.errors[1]);
-                    let scale = scale.unless_exact(of_a.fma(of_b, of_c));
-                    let ends = eight_sums(row, (strip, stride), c, scale);
+                    let sum = eight_sums(row, (strip, stride), c, scale);
                     // An output that is a number already is the same one.
-                    now = now.and(product.agree(ends).0);
-                    open |= now.agree(now).1;
+                    now = now.and(product.agree(sum.ends(scale)).0);
+                    if now.agree(now).1 {
+                        let of_a = E::splat(product.row_digit(place[0], &mut digits[i]));
+                        let of_b = of_b.get_or_insert_with(|| product.column_digits(group, 0..k));
+                        let of_c = E::load(&inverse_digits([entries].into_iter()));
+                        let scale = scale.unless_exact(of_a.fma(E::load(of_b), of_c));
+                        now = now.and(product.agree(sum.ends(scale)).0);
+                        open |= now.agree(now).1;
+                    }
                 }
                 let mut eight = [0.0; 8];
                 now.store(&mut eight);
@@ -969,17 +997,17 @@ fn magnitudes<E: Eight>((a, live): (&[f64], &[f64]), (strip, stride): (&[f64], u
     sum
 }
 
-/// Both ends of eight neighbouring sums in three parts, less `c`. An entry of the row `a` of `A`
-/// meets the first eight numbers in a row of `strip`, which has `stride` numbers from one row to
-/// the next. `live` has the [`live_bits`] of `a`.
+/// Eight neighbouring sums in three parts, less `c`. An entry of the row `a` of `A` meets the first
+/// eight numbers in a row of `strip`, which has `stride` numbers from one row to the next. `live`
+/// has the [`live_bits`] of `a`.
 #[inline(always)]
 fn eight_sums<E: Eight>(
     (a, live): (&[f64], &[f64]),
     (strip, stride): (&[f64], usize),
     c: E,
     scale: Scale<E>,
-) -> [E; 2] {
-    let mut sum = Raised::<E, true>::new(scale).add_product(c, E::splat(-1.0));
+) -> Raised<E, true> {
+    let mut sum = Raised::new(scale).add_product(c, E::splat(-1.0));
     for word in 0..live.len() {
         if word.is_multiple_of(DEPTH / BITS) {
             sum = sum.settle();
@@ -988,7 +1016,7 @@ fn eight_sums<E: Eight>(
             sum = sum.add_product(E::splat(a[t]), E::load(first_eight(&strip[t * stride..])));
         }
     }
-    sum.ends(scale)
+    sum
 }
 
 impl Job for Block<'_> {

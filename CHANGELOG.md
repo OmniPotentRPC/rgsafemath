@@ -61,9 +61,11 @@ All notable changes to `rgsafemath` will be documented in this file.
   entries.
   The tail uses one product step when every tail entry is finite and at least
   `2^-420`.
-  That step also requires every lane sum to dominate twice the largest tail square.
+  That step also requires every lane sum to dominate twice the largest tail
+  square.
   The product step matches the two-sum pair, so the certified bits stay.
-  Any other tail repeats Knuth's two-sum.
+  Once a chunk of that tail has failed the proof, the product step stops.
+  Any other tail uses Knuth's two-sum.
   On AVX2, a square that fits the lane sum uses a fast two-sum.
   A larger square uses Knuth's two-sum.
   `dot2` unrolls Knuth's two-sum across 32 entries on AVX-512.
@@ -155,10 +157,13 @@ All notable changes to `rgsafemath` will be documented in this file.
   Its significand is 113 bits.
   Add, subtract, multiply, divide, square root, and fma are nearest-even.
   Conversions, text, reductions, and matrix products take the same options.
-  AVX2 and AVX-512 add same-sign normals in registers.
-  SSE2 and NEON run that scalar add after vector loads.
-  Opposite-sign normals use the same correctly rounded path.
-  Multiplication, division, square root, and fma use those lanes too.
+  AVX2, AVX-512, and NEON add finite normals of either sign in registers.
+  SSE2 loads and stores each value and adds those normals with the scalar add.
+  On x86_64, a finite normal product stays in an SSE2, AVX2, or AVX-512
+  register.
+  A subnormal product or a special input uses the scalar multiply for that lane.
+  AVX-512 square root normalizes a short subnormal in registers.
+  The other square-root tiers call that scalar root.
   The integer square root seeds the top 128 bits and repairs that seed.
   An odd tail stays on the scalar kernel, with no padded thread range.
   The plain dot and the matrix product use the same correctly rounded fma.
@@ -166,7 +171,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   Every packed entry is at least 1 and below 2.
   Other builds and other inputs skip the pack.
   The C and C++ binary128 compiler type is available on Clang.
-  The plain product packs B by columns into panels of 16 columns.
+  The unit-binade short dot packs B by columns into panels of 16.
   Each output keeps one chain along k.
   An invalid operation returns the positive canonical quiet NaN.
   A NaN operand keeps its sign and payload.

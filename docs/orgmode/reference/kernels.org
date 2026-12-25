@@ -773,9 +773,11 @@ A root near an integer boundary is repaired from the exact square.
 Division takes one hardware quotient of the normalized significands.
 One rounding step finishes that quotient.
 The reproducible product keeps an exact 384-bit window and rounds once.
-A reproducible product whose exponents fit in one 384-bit window adds those exact products with AVX-512 IFMA on x86_64.
+A reproducible product whose exponents fit in one 384-bit window adds those
+exact products with AVX-512 IFMA on x86_64.
 The rounded bits match the scalar window.
-A wide nonnegative reproducible dot whose largest product is at least 2^16384 is positive infinity.
+A wide nonnegative reproducible dot whose largest product is at least 2^16384 is
+positive infinity.
 Toward zero, that dot is the largest finite value.
 A product outside that window keeps the terms near the largest exponent.
 The rest of that sum is a sticky bit when the magnitude guard holds.

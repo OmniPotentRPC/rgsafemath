@@ -6,8 +6,13 @@
 //! use the runtime SIMD tier when rounding is nearest-even.
 //! Subtraction flips the sign of its second operand first.
 //! Opposite-sign addition of finite normals stays on the same tier.
-//! On x86_64, finite normal products and same-sign fused multiply-add use
-//! register lanes. A lane outside that set uses the scalar kernel.
+//! On x86_64, a finite normal product stays in an SSE2, AVX2, or AVX-512
+//! register.
+//! A subnormal product or a special input uses the scalar multiply for that
+//! lane.
+//! A fused addend more than 130 binades from the product stays in those
+//! registers.
+//! A closer addend, an opposite-sign tie, or a special uses the scalar kernel.
 //! Approximate and toward-zero rounding stay on the scalar kernel.
 //! A short slice stays on the calling thread.
 //! Every tier returns the bits of that scalar path.

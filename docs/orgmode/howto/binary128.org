@@ -38,9 +38,11 @@ The other tiers call that scalar root.
 The reproducible product keeps an exact 384-bit window and rounds once.
 A wider span keeps the terms near the largest exponent.
 The rest of that sum is a sticky bit when the magnitude guard holds.
-A reproducible product whose exponents fit in one 384-bit window adds those exact products with AVX-512 IFMA on x86_64.
+A reproducible product whose exponents fit in one 384-bit window adds those
+exact products with AVX-512 IFMA on x86_64.
 The rounded bits match the scalar window.
-A wide nonnegative reproducible dot whose largest product is at least 2^16384 is positive infinity.
+A wide nonnegative reproducible dot whose largest product is at least 2^16384 is
+positive infinity.
 Toward zero, that dot is the largest finite value.
 The plain product applies one fused multiply-add per term, in =k= order.
 A unit-binade product can use the BMI2 short dot when =k= is at most 1024.

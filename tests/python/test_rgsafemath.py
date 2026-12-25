@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
+
 import rgsafemath as sm
 
 _SEMVER = re.compile(
@@ -439,8 +440,13 @@ def test_concurrent_gil_release():
         out = sm.erfcx_certified_slice(x)
         return float(out[0])
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        got = [fut.result() for fut in (pool.submit(work, i) for i in range(4))]
+    if sys.platform == "emscripten":
+        # The Pyodide side module is built without pthreads. The four kernels
+        # still have to return the sequential results.
+        got = [work(i) for i in range(4)]
+    else:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            got = [fut.result() for fut in (pool.submit(work, i) for i in range(4))]
     assert got[0] == sm.sum2(x)
     assert got[1] == sm.repro_sum(x)
     assert got[2] == 1.0
@@ -520,10 +526,7 @@ def test_centered_crt_and_goal_cert():
     a = np.array([[1000, -3], [2, 4]], dtype=np.int64)
     b = np.array([[5, 6], [7, -8]], dtype=np.int64)
     ref = [
-        [
-            int(a[i, 0]) * int(b[0, j]) + int(a[i, 1]) * int(b[1, j])
-            for j in range(2)
-        ]
+        [int(a[i, 0]) * int(b[0, j]) + int(a[i, 1]) * int(b[1, j]) for j in range(2)]
         for i in range(2)
     ]
     for mode in ("zero", "fp32", "fp64", "mean", "mean_fp32", "mean_fp64"):

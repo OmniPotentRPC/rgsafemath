@@ -62,7 +62,7 @@ std::vector<double> slice_inputs(const SliceKernel &k) {
 }
 
 bool same(double a, double b) {
-  return std::memcmp(&a, &b, sizeof(a)) == 0 || (std::isnan(a) && std::isnan(b));
+  return std::memcmp(&a, &b, sizeof(a)) == 0;
 }
 
 // The lengths 0 to 67 cover every tail; `n` is the whole input.

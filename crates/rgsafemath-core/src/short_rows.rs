@@ -13,7 +13,7 @@ use crate::eft::{Sum2, isa_flags};
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::siam::{blue_norm2, finish_fast};
 
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 use rayon::prelude::*;
 
 /// Below this product the packed kernel stays on the calling thread.
@@ -89,7 +89,7 @@ pub fn dot2_rows(x: &[f64], y: &[f64], rows: usize, cols: usize, out: &mut [f64]
 }
 
 fn dot2_rows_scalar(x: &[f64], y: &[f64], rows: usize, cols: usize, out: &mut [f64]) {
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     if rows * cols >= 65_536 && rows > 1 && rayon::current_num_threads() > 1 {
         out.par_iter_mut().enumerate().for_each(|(r, dst)| {
             let a = r * cols;
@@ -105,7 +105,7 @@ fn dot2_rows_scalar(x: &[f64], y: &[f64], rows: usize, cols: usize, out: &mut [f
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 fn want_parallel(rows: usize, cols: usize) -> bool {
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         rows * cols >= PACKED_PARALLEL_ELEMS && rows >= 16 && rayon::current_num_threads() > 1
     }
@@ -133,10 +133,10 @@ fn run_norm_blocks(
 ) {
     if !want_parallel(rows, cols) {
         kernel(data, rows, out);
-        #[cfg(feature = "par")]
+        #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
         return;
     }
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         let chunk = row_chunk(rows).max(8);
         out.par_chunks_mut(chunk)
@@ -161,10 +161,10 @@ fn run_dot_blocks(
 ) {
     if !want_parallel(rows, cols) {
         kernel(x, y, rows, out);
-        #[cfg(feature = "par")]
+        #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
         return;
     }
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         let chunk = row_chunk(rows).max(8);
         out.par_chunks_mut(chunk)

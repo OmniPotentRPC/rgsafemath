@@ -12,6 +12,13 @@ linearizes the registered backward for forward mode.
 
 from __future__ import annotations
 
+import sys
+
+if sys.platform == "emscripten":
+    from rgsafemath.wasm_torch import install as _install_torch_shim
+
+    _install_torch_shim()
+
 import torch
 import torch.autograd.forward_ad as _fwAD
 from torch._functorch.utils import enable_single_level_autograd_function
@@ -365,7 +372,6 @@ def _make_autograd_impl(op, info):
             )
 
     def setup_context(ctx, inputs, output) -> None:
-        metadata = inputs[-1]
         operands = inputs[:-1]
         setup = info._setup_context_fn
         if setup is not None:
@@ -539,6 +545,7 @@ def _make_autograd_impl(op, info):
                     primal = _fwAD.unpack_dual(arg).primal
                     leaf = _unwrap_functorch(primal)
                     plain_args.append(leaf if leaf.requires_grad else primal)
+
                 def connect():
                     # Apply outside the jvp interpreter. A Function result
                     # created while that interpreter is active is a level
@@ -578,6 +585,11 @@ def _make_autograd_impl(op, info):
 
     return autograd_impl
 
+
+if sys.platform == "emscripten":
+    from rgsafemath.wasm_kernels import dot2_grad, sum2_grad
+
+    __all__ = ["dot2_grad", "install", "restore", "sum2_grad"]
 
 
 def install() -> None:

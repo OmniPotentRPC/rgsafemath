@@ -431,7 +431,7 @@ pub(super) fn curve_brick_all(
     let lane = lanes(opts.body);
     let ahead = opts.ahead();
     let stream = opts.memory == StencilMemory::Streaming;
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     if super::brick_step::launch_workers(g, opts, input.len()) {
         use rayon::prelude::*;
         let workers = rayon::current_num_threads().max(1);

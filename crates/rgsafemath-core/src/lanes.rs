@@ -399,38 +399,30 @@ impl<V: Lanes> Lanes for Pair<V> {
     }
 }
 
-/// A function of one variable and its forms without branches.
+/// A function of one variable, computed in up to three ways that return the same bits.
 pub(crate) trait Kernel<const OUT: usize> {
-    /// Sets the sign bit in the lanes where [`Kernel::eval`] is valid.
-    fn domain<L: Lanes>(x: L) -> L;
-    /// The form for the common arguments. It is a part of the loop over a slice.
-    fn eval<L: Lanes>(x: L) -> [L; OUT];
+    /// Nanoseconds for one argument on a desktop CPU, roughly. They decide how many threads
+    /// share a slice.
+    const NS: f64;
 
-    /// Sets the sign bit in the lanes where [`Kernel::wide`] is valid.
+    /// A computation for the common arguments. It is the loop over a slice. The second value has
+    /// the sign bit set in the lanes whose results are final. The others hold any number.
+    fn quick<L: Lanes>(x: L) -> ([L; OUT], L);
+
+    /// A longer computation for the arguments that [`Kernel::quick`] leaves open.
     #[inline(always)]
-    fn wide_domain<L: Lanes>(x: L) -> L {
-        Self::domain(x)
-    }
-    /// The form for vectors with an argument outside of [`Kernel::domain`]. It is slower and
-    /// valid for more arguments. [`Kernel::scalar`] then replaces the lanes for which it is not.
-    #[inline(always)]
-    fn wide<L: Lanes>(x: L) -> [L; OUT] {
-        Self::eval(x)
+    fn full<L: Lanes>(x: L) -> ([L; OUT], L) {
+        ([x; OUT], L::splat(0.0))
     }
 
-    /// The function itself, with the bits of the two forms wherever they are valid.
+    /// The function itself, for the arguments that are still open.
     fn scalar(x: f64) -> [f64; OUT];
-
-    /// Whether [`Kernel::eval`] is valid for every lane of `x`.
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        Self::domain(x).all_negative()
-    }
 }
 
-/// Checks that `F` covers the arguments that are `inside` and no others, and that a slice
-/// has the bits of the scalar function with each of them in any lane. The arguments are the
-/// `limits`, zero and the ends of the number line, with their neighbours and negatives.
+/// Checks that the vector code of `F` covers the arguments that are `inside` and no others,
+/// and that a slice has the bits of the scalar function with each of them in any lane. The
+/// arguments are the `limits`, zero and the ends of the number line, with their neighbours and
+/// negatives.
 #[cfg(test)]
 pub(crate) fn check_limits<F: Kernel<OUT>, const OUT: usize>(
     limits: &[f64],
@@ -440,7 +432,10 @@ pub(crate) fn check_limits<F: Kernel<OUT>, const OUT: usize>(
     for v in ends.iter().chain(limits) {
         for v in [v.next_down(), *v, v.next_up()] {
             for x in [v, -v] {
-                assert_eq!(F::covers(x), inside(x), "{x:e}");
+                let covered = [F::quick(x).1, F::full(x).1]
+                    .iter()
+                    .any(|v| v.is_sign_negative());
+                assert_eq!(covered, inside(x), "{x:e}");
                 for lane in 0..40 {
                     let mut xs = [0.25; 40];
                     xs[lane] = x;
@@ -480,26 +475,26 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
     }
 }
 
-/// [`map_slice`] over chunks on the thread pool.
+/// [`map_slice`] on several threads, for a slice that is worth it.
 ///
-/// Without feature `par`, or for a short slice, this is [`map_slice`].
-/// The chunks do not overlap, so the bits match the serial slice.
+/// Every thread writes a part of its own, so the bits are those of [`map_slice`].
 #[inline]
 pub(crate) fn map_slice_parallel<F: Kernel<1>>(xs: &[f64], out: &mut [f64]) {
-    #[cfg(feature = "par")]
-    {
-        if xs.len() >= 4096 {
-            use rayon::prelude::*;
-            let threads = rayon::current_num_threads().max(1);
-            let chunk = (xs.len() / threads).max(256);
-            xs.par_chunks(chunk)
-                .zip(out.par_chunks_mut(chunk))
-                .for_each(|(a, b)| map_slice::<F, 1>(a, [b]));
-            return;
-        }
-    }
-    map_slice::<F, 1>(xs, [out]);
+    assert_eq!(xs.len(), out.len(), "slice lengths differ");
+    let ns = F::NS * xs.len() as f64;
+    crate::shared::for_rows(
+        out,
+        PART,
+        ns,
+        || (),
+        |(), i, out| {
+            map_slice::<F, 1>(&xs[i * PART..][..out.len()], [out]);
+        },
+    );
 }
+
+/// Numbers that a thread takes at once.
+pub(crate) const PART: usize = 1024;
 
 /// Replaces each element of `buf` by its image under the kernel `F`.
 #[inline]
@@ -555,6 +550,7 @@ pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f
 pub(crate) mod x86 {
     use super::{Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128};
     use core::arch::x86_64::*;
+    use core::mem::MaybeUninit;
 
     // Safety of the intrinsics in this module: `Zmm` and `Ymm` are private to `lanes`, and
     // only `#[target_feature]` functions create them, the two at the end and the two of
@@ -943,6 +939,8 @@ pub(crate) mod x86 {
         unsafe fn load(p: *const f64, n: usize) -> Self;
         /// Writes the first `n` lanes.
         unsafe fn store(self, p: *mut f64, n: usize);
+        /// Bit `i` is set for a lane `i` without a sign.
+        fn positive(self) -> u32;
     }
 
     impl Vector for Zmm {
@@ -955,6 +953,13 @@ pub(crate) mod x86 {
         #[inline(always)]
         unsafe fn store(self, p: *mut f64, n: usize) {
             unsafe { _mm512_mask_storeu_pd(p, 0xff >> (8 - n), self.0) }
+        }
+        #[inline(always)]
+        fn positive(self) -> u32 {
+            unsafe {
+                let sign = _mm512_set1_epi64(i64::MIN);
+                _mm512_testn_epi64_mask(_mm512_castpd_si512(self.0), sign).into()
+            }
         }
     }
 
@@ -987,6 +992,10 @@ pub(crate) mod x86 {
                 }
             }
         }
+        #[inline(always)]
+        fn positive(self) -> u32 {
+            unsafe { _mm256_movemask_pd(self.0) as u32 ^ 0xf }
+        }
     }
 
     #[inline(always)]
@@ -1008,6 +1017,10 @@ pub(crate) mod x86 {
                 self.0.store(p, V::WIDTH);
                 self.1.store(p.add(V::WIDTH), V::WIDTH);
             }
+        }
+        #[inline(always)]
+        fn positive(self) -> u32 {
+            self.0.positive() | self.1.positive() << V::WIDTH
         }
     }
 
@@ -1056,8 +1069,8 @@ pub(crate) mod x86 {
         unsafe { map_vectors::<Ymm, F, OUT>(xs, outs, len) }
     }
 
-    /// Four vectors at a time while they are in the domain of the kernel. Everything else goes
-    /// through [`some`].
+    /// Runs [`Kernel::quick`] on four vectors at a time, and [`finish`] on the arguments that it
+    /// leaves open.
     ///
     /// # Safety
     /// As for [`Map`]. The CPU has the instructions of `V`.
@@ -1067,36 +1080,29 @@ pub(crate) mod x86 {
         outs: [*mut f64; OUT],
         len: usize,
     ) {
+        let mut open = Open::new();
         let mut i = 0;
-        while i < len {
-            let rest = len - i;
-            unsafe {
-                if rest >= 4 * V::WIDTH {
-                    let n = 2 * V::WIDTH;
-                    let x = Pair::<Pair<V>>::load(xs.add(i), 2 * n);
-                    if F::covers(x) {
-                        store(F::eval(x), outs, i, 2 * n);
-                    } else {
-                        some::<Pair<V>, F, OUT>(xs, outs, i, n);
-                        some::<Pair<V>, F, OUT>(xs, outs, i + n, n);
-                    }
-                    i += 2 * n;
-                } else if rest >= 2 * V::WIDTH {
-                    some::<Pair<V>, F, OUT>(xs, outs, i, 2 * V::WIDTH);
-                    i += 2 * V::WIDTH;
+        unsafe {
+            while len - i >= 4 * V::WIDTH {
+                some::<Pair<Pair<V>>, F, OUT>(xs, outs, i, 4 * V::WIDTH, &mut open);
+                i += 4 * V::WIDTH;
+            }
+            while i < len {
+                let n = if len - i < V::WIDTH {
+                    len - i
                 } else {
-                    let n = if rest < V::WIDTH { rest } else { V::WIDTH };
-                    some::<V, F, OUT>(xs, outs, i, n);
-                    i += n;
-                }
+                    V::WIDTH
+                };
+                some::<V, F, OUT>(xs, outs, i, n, &mut open);
+                i += n;
+            }
+            if open.count > 0 {
+                finish::<V, F, OUT>(&mut open, outs);
             }
         }
     }
 
-    /// The `n <= V::WIDTH` numbers from `i` on, whatever they are.
-    ///
-    /// It stays a call. In the loop of [`map_vectors`], the code of [`Kernel::wide`] would slow
-    /// down that of [`Kernel::eval`], because the CPU keeps few decoded instructions.
+    /// The `n <= V::WIDTH` numbers from `i` on.
     ///
     /// # Safety
     /// As for [`map_vectors`].
@@ -1106,89 +1112,162 @@ pub(crate) mod x86 {
         outs: [*mut f64; OUT],
         i: usize,
         n: usize,
-    ) {
-        unsafe {
-            if V::AVX512 {
-                some_avx512::<V, F, OUT>(xs, outs, i, n)
-            } else {
-                some_avx2::<V, F, OUT>(xs, outs, i, n)
-            }
-        }
-    }
-
-    /// # Safety
-    /// As for [`some`]. The CPU has AVX-512F.
-    #[target_feature(enable = "avx512f")]
-    #[inline(never)]
-    unsafe fn some_avx512<V: Vector, F: Kernel<OUT>, const OUT: usize>(
-        xs: *const f64,
-        outs: [*mut f64; OUT],
-        i: usize,
-        n: usize,
-    ) {
-        unsafe { some_inline::<V, F, OUT>(xs, outs, i, n) }
-    }
-
-    /// # Safety
-    /// As for [`some`]. The CPU has AVX2 and FMA.
-    #[target_feature(enable = "avx2", enable = "fma")]
-    #[inline(never)]
-    unsafe fn some_avx2<V: Vector, F: Kernel<OUT>, const OUT: usize>(
-        xs: *const f64,
-        outs: [*mut f64; OUT],
-        i: usize,
-        n: usize,
-    ) {
-        unsafe { some_inline::<V, F, OUT>(xs, outs, i, n) }
-    }
-
-    /// Body of [`some`].
-    ///
-    /// # Safety
-    /// As for [`some`].
-    #[inline(always)]
-    unsafe fn some_inline<V: Vector, F: Kernel<OUT>, const OUT: usize>(
-        xs: *const f64,
-        outs: [*mut f64; OUT],
-        i: usize,
-        n: usize,
+        open: &mut Open,
     ) {
         unsafe {
             let x = V::load(xs.add(i), n);
-            if F::covers(x) {
-                return store(F::eval(x), outs, i, n);
-            }
-            let valid = F::wide_domain(x);
-            store(F::wide(x), outs, i, n);
-            if !valid.all_negative() {
-                // The output may have replaced the input.
-                let mut lanes = [[0.0; 16]; 2];
-                x.store(lanes[0].as_mut_ptr(), V::WIDTH);
-                valid.store(lanes[1].as_mut_ptr(), V::WIDTH);
-                replace_invalid::<F, OUT>(&lanes, outs, i, n);
+            let (ys, done) = F::quick(x);
+            store(ys, outs, i, n);
+            if !done.all_negative() {
+                open.add(x, done.positive() & (u32::MAX >> (32 - n)), i);
+                if open.count >= Open::MANY {
+                    finish::<V, F, OUT>(open, outs);
+                }
             }
         }
     }
 
-    /// Writes [`Kernel::scalar`] of the arguments in the first row for the lanes, of the first
-    /// `n`, without a sign in the second row.
+    /// Arguments that wait for [`finish`], and their places in the slice.
+    struct Open {
+        count: usize,
+        xs: [MaybeUninit<f64>; Self::ROOM],
+        places: [MaybeUninit<usize>; Self::ROOM],
+    }
+
+    impl Open {
+        const MANY: usize = 64;
+        /// One call of [`Open::add`] brings up to 32 numbers, and [`finish`] fills up a pair of
+        /// vectors.
+        const ROOM: usize = Self::MANY + 48;
+
+        #[inline(always)]
+        fn new() -> Self {
+            Self {
+                count: 0,
+                xs: [const { MaybeUninit::uninit() }; Self::ROOM],
+                places: [const { MaybeUninit::uninit() }; Self::ROOM],
+            }
+        }
+
+        /// Adds the lanes of `x` that `lanes` has a bit for. Lane 0 is at `i` in the slice.
+        ///
+        /// # Safety
+        /// The CPU has the instructions of `V`.
+        #[inline(always)]
+        unsafe fn add<V: Vector>(&mut self, x: V, mut lanes: u32, i: usize) {
+            let mut all = [0.0; 32];
+            unsafe { x.store(all.as_mut_ptr(), V::WIDTH) };
+            while lanes != 0 {
+                let lane = lanes.trailing_zeros() as usize;
+                self.xs[self.count].write(all[lane]);
+                self.places[self.count].write(i + lane);
+                self.count += 1;
+                lanes &= lanes - 1;
+            }
+        }
+    }
+
+    /// Computes the results for the numbers in `open` with [`Kernel::full`], or else with
+    /// [`Kernel::scalar`], and empties it.
+    ///
+    /// It stays a call. In the loop of [`map_vectors`], its code would slow down that of
+    /// [`Kernel::quick`].
     ///
     /// # Safety
-    /// As for [`some`].
+    /// As for [`map_vectors`].
+    #[inline(always)]
+    unsafe fn finish<V: Vector, F: Kernel<OUT>, const OUT: usize>(
+        open: &mut Open,
+        outs: [*mut f64; OUT],
+    ) {
+        unsafe {
+            if V::AVX512 {
+                finish_avx512::<F, OUT>(open, outs)
+            } else {
+                finish_avx2::<F, OUT>(open, outs)
+            }
+        }
+    }
+
+    /// # Safety
+    /// As for [`finish`]. The CPU has AVX-512F.
+    #[target_feature(enable = "avx512f")]
+    #[inline(never)]
+    unsafe fn finish_avx512<F: Kernel<OUT>, const OUT: usize>(
+        open: &mut Open,
+        outs: [*mut f64; OUT],
+    ) {
+        unsafe { finish_inline::<Pair<Zmm>, F, OUT>(open, outs) }
+    }
+
+    /// # Safety
+    /// As for [`finish`]. The CPU has AVX2 and FMA.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[inline(never)]
+    unsafe fn finish_avx2<F: Kernel<OUT>, const OUT: usize>(
+        open: &mut Open,
+        outs: [*mut f64; OUT],
+    ) {
+        unsafe { finish_inline::<Pair<Ymm>, F, OUT>(open, outs) }
+    }
+
+    /// Body of [`finish`].
+    ///
+    /// # Safety
+    /// As for [`finish`].
+    #[inline(always)]
+    unsafe fn finish_inline<V: Vector, F: Kernel<OUT>, const OUT: usize>(
+        open: &mut Open,
+        outs: [*mut f64; OUT],
+    ) {
+        let count = open.count;
+        open.count = 0;
+        // Safety: the first `count` numbers and places are there.
+        unsafe {
+            let last = open.xs[count - 1];
+            open.xs[count..][..V::WIDTH].fill(last);
+            let (xs, places) = (open.xs.as_ptr().cast::<f64>(), open.places.as_ptr().cast());
+            let mut k = 0;
+            while k < count {
+                let (ys, done) = F::full(V::load(xs.add(k), V::WIDTH));
+                let mut results = [[0.0; 16]; OUT];
+                let mut o = 0;
+                while o < OUT {
+                    ys[o].store(results[o].as_mut_ptr(), V::WIDTH);
+                    o += 1;
+                }
+                let still_open = done.positive();
+                let n = if count - k < V::WIDTH {
+                    count - k
+                } else {
+                    V::WIDTH
+                };
+                for lane in 0..n {
+                    let place: usize = *places.add(k + lane);
+                    if still_open >> lane & 1 == 1 {
+                        write_scalar::<F, OUT>(*xs.add(k + lane), outs, place);
+                    } else {
+                        for (out, y) in outs.iter().zip(&results) {
+                            *out.add(place) = y[lane];
+                        }
+                    }
+                }
+                k += V::WIDTH;
+            }
+        }
+    }
+
+    /// # Safety
+    /// `place` is in the slices that `outs` point to.
     #[cold]
     #[inline(never)]
-    unsafe fn replace_invalid<F: Kernel<OUT>, const OUT: usize>(
-        [xs, valid]: &[[f64; 16]; 2],
+    unsafe fn write_scalar<F: Kernel<OUT>, const OUT: usize>(
+        x: f64,
         outs: [*mut f64; OUT],
-        i: usize,
-        n: usize,
+        place: usize,
     ) {
-        for (lane, (&x, valid)) in xs.iter().zip(valid).take(n).enumerate() {
-            if valid.is_sign_positive() {
-                for (out, y) in outs.into_iter().zip(F::scalar(x)) {
-                    unsafe { *out.add(i + lane) = y };
-                }
-            }
+        for (out, y) in outs.into_iter().zip(F::scalar(x)) {
+            unsafe { *out.add(place) = y };
         }
     }
 

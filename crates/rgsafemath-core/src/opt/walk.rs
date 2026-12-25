@@ -841,7 +841,7 @@ fn fill_sumsq_partials(
     ahead: usize,
     partials: &mut [f64],
 ) {
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         use rayon::prelude::*;
         partials.par_iter_mut().enumerate().for_each(|(k, slot)| {
@@ -850,7 +850,7 @@ fn fill_sumsq_partials(
             *slot = chunk_sumsq(&x[start..end], walk, ahead);
         });
     }
-    #[cfg(not(feature = "par"))]
+    #[cfg(any(not(feature = "par"), target_arch = "wasm32"))]
     {
         for (k, slot) in partials.iter_mut().enumerate() {
             let start = k * chunk;
@@ -942,7 +942,7 @@ fn fill_dot_partials(
     ahead: usize,
     partials: &mut [f64],
 ) {
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         use rayon::prelude::*;
         partials.par_iter_mut().enumerate().for_each(|(k, slot)| {
@@ -951,7 +951,7 @@ fn fill_dot_partials(
             *slot = chunk_dot(&x[start..end], &y[start..end], walk, ahead);
         });
     }
-    #[cfg(not(feature = "par"))]
+    #[cfg(any(not(feature = "par"), target_arch = "wasm32"))]
     {
         for (k, slot) in partials.iter_mut().enumerate() {
             let start = k * chunk;
@@ -1191,7 +1191,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     #[test]
     fn parallel_bits_do_not_depend_on_thread_count() {
         let (x, y) = sample(50_000);

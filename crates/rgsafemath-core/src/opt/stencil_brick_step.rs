@@ -1164,7 +1164,7 @@ pub(super) fn try_steps(
         lanes(opts.body)
     };
     let tiles = plan_tiles(ext, dim, k, boundary);
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     if launch_workers(g, opts, input.len()) {
         use rayon::prelude::*;
         let out = super::OutPtr(output);

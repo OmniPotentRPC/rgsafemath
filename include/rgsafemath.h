@@ -602,43 +602,32 @@ int32_t rgsafemath_grid_cell(const rgsafemath_grid_layout_t *layout, uint64_t d,
 int32_t rgsafemath_grid_from_row_major(const rgsafemath_grid_layout_t *layout, const double *src, size_t src_len, double *dst, size_t dst_len);
 int32_t rgsafemath_grid_to_row_major(const rgsafemath_grid_layout_t *layout, const double *src, size_t src_len, double *dst, size_t dst_len);
 /* Face-neighbor stencil in the layout's storage order.
- * A zero parallel flag uses the default body on one thread.
- * A nonzero parallel flag uses that body on chunks of storage cells.
- * A row-major chunk of 0 grows to about four tasks per thread.
- * A blocked chunk grows to whole lines.
- * Each chunk visits only its own lines and prepared runs.
- * The default body is strided SIMD.
- * A cell curve reads a prepared table built on this call.
- * A curve of bricks reads fixed strides inside each brick.
- * The default row-major strided SIMD body reads its neighbors directly.
+ * A nonzero parallel flag uses the thread pool for a grid of at least 65536
+ * stored scalars.
  * The bits match the decode body. */
 int32_t rgsafemath_grid_stencil(const rgsafemath_grid_layout_t *layout, const double *src, double *dst, size_t len, uint32_t boundary, uint32_t parallel);
 
 /* Options for a face-neighbor stencil.
- * body is 0 decode, 1 strided, 2 strided SIMD, 3 table, 4 table SIMD,
- * 5 runs, 6 pairwise, 7 fused, 8 shift, 9 brick, 10 contiguous centers,
- * or 11 curve brick.
- * Pairwise and fused can change bits.
- * Shift, brick, contiguous centers, and curve brick keep the decode bits.
- * A blocked brick carries the neighboring tile faces.
- * Curve brick requires a Morton, Hilbert, or Peano layout whose tile
- * names a contiguous brick. Any other layout rejects that body.
+ * body is 0 for the definition, cell by cell, 6 to add the two neighbors of
+ * each axis first, and 7 for a fused center term.
+ * The others are 1 strided, 2 strided SIMD, 3 table, 4 table SIMD, 5 runs,
+ * 8 shift, 9 brick, 10 contiguous centers, and 11 curve brick.
+ * They run one kernel, which keeps the bits of the definition.
+ * Curve brick rejects a layout that is not a Morton, Hilbert, or Peano curve
+ * of bricks.
  * memory is 0 cached, 1 prefetch, or 2 streaming.
  * threads is 0 serial or 1 parallel.
- * chunk_cells is 0 for the default chunk, and a row-major chunk of 0 grows.
- * A blocked chunk grows to whole lines.
+ * chunk_cells is the work that one thread takes at a time, and 0 lets the
+ * library choose.
  * parallel_threshold is the stored-scalar floor for a parallel call.
  * Zero is no floor. The default floor is 65536 scalars.
- * table is 0 rebuild on every call that needs a table, or 1 reuse.
- * Rebuild is the default.
- * Reuse keeps a four-slot process-wide cache for a grid of at most one million cells.
- * A null opts selects the strided SIMD body on one thread.
- * The caller-owned neighbor table does not use this cache.
- * reserved is the step count. Zero and one run one step.
- * A count from 2 to 64 runs that many steps of the same body.
- * Row-major, blocked, and curve-brick layouts keep those steps in a
- * cache tile of contiguous runs.
- * A larger count is rejected. The default count is zero. */
+ * table is 0 to compute the places of the bricks of a curve on every call,
+ * or 1 to keep them for the last four grids of at most one million cells.
+ * The caller-owned table does not use this option.
+ * reserved is the step count. Zero and one run one step, and a count above 64
+ * is rejected.
+ * The bits are those of that many one-step calls.
+ * A null opts selects the default options, with one step on one thread. */
 typedef struct rgsafemath_grid_stencil_options {
     uint32_t body;
     uint32_t memory;
@@ -653,7 +642,7 @@ typedef struct rgsafemath_grid_stencil_options {
 rgsafemath_grid_stencil_options_t rgsafemath_grid_stencil_options_default(void);
 int32_t rgsafemath_grid_stencil_with(const rgsafemath_grid_layout_t *layout, const double *src, double *dst, size_t len, uint32_t boundary, const rgsafemath_grid_stencil_options_t *opts);
 
-/* Prepared face-neighbor table. */
+/* A grid with the places of its bricks in memory, for repeated stencils. */
 typedef struct rgsafemath_grid_neighbors rgsafemath_grid_neighbors_t;
 rgsafemath_grid_neighbors_t *rgsafemath_grid_neighbors_new(const rgsafemath_grid_layout_t *layout, uint32_t boundary);
 void rgsafemath_grid_neighbors_free(rgsafemath_grid_neighbors_t *nb);

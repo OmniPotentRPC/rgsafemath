@@ -5314,6 +5314,28 @@ fn grid_from(layout: *const rgsafemath_grid_layout_t) -> Option<rgsafemath_core:
     )
 }
 
+/// The input and the output of a grid function, or nothing when a pointer is invalid or when they
+/// overlap.
+unsafe fn grid_buffers<'a>(
+    src: *const f64,
+    src_len: usize,
+    dst: *mut f64,
+    dst_len: usize,
+) -> Option<(&'a [f64], &'a mut [f64])> {
+    let from = f64_span(src, src_len).ok()?;
+    let to = f64_span_mut(dst, dst_len).ok()?;
+    if ranges_overlap(from, to) {
+        return None;
+    }
+    // Safety: the caller names the two buffers, and they have no byte in common.
+    unsafe {
+        Some((
+            view_f64(src, src_len).ok()?,
+            view_f64_mut(dst, dst_len).ok()?,
+        ))
+    }
+}
+
 /// Stored scalars of a grid layout. Zero when the layout is invalid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_grid_scalars(layout: *const rgsafemath_grid_layout_t) -> usize {
@@ -5385,18 +5407,9 @@ pub unsafe extern "C" fn rgsafemath_grid_from_row_major(
     let Some(g) = grid_from(layout) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
-    let Ok(s) = (unsafe { view_f64(src, src_len) }) else {
+    let Some((s, d)) = (unsafe { grid_buffers(src, src_len, dst, dst_len) }) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
-    let Ok(d) = (unsafe { view_f64_mut(dst, dst_len) }) else {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    };
-    if ranges_overlap(
-        (src as usize, (src as usize).wrapping_add(src_len * 8)),
-        (dst as usize, (dst as usize).wrapping_add(dst_len * 8)),
-    ) {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
     if g.from_row_major(s, d) {
         RGSAFEMATH_OK
     } else {
@@ -5416,18 +5429,9 @@ pub unsafe extern "C" fn rgsafemath_grid_to_row_major(
     let Some(g) = grid_from(layout) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
-    let Ok(s) = (unsafe { view_f64(src, src_len) }) else {
+    let Some((s, d)) = (unsafe { grid_buffers(src, src_len, dst, dst_len) }) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
-    let Ok(d) = (unsafe { view_f64_mut(dst, dst_len) }) else {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    };
-    if ranges_overlap(
-        (src as usize, (src as usize).wrapping_add(src_len * 8)),
-        (dst as usize, (dst as usize).wrapping_add(dst_len * 8)),
-    ) {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
     if g.to_row_major(s, d) {
         RGSAFEMATH_OK
     } else {
@@ -5439,9 +5443,7 @@ pub unsafe extern "C" fn rgsafemath_grid_to_row_major(
 ///
 /// A zero `parallel` flag uses `GridLayout::stencil`.
 /// A nonzero flag uses `GridLayout::stencil_parallel`.
-/// Neither flag runs the decode body.
-/// The bits match the decode body.
-/// A parallel chunk visits only its own lines and prepared runs.
+/// The bits match the decode body with both.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_grid_stencil(
     layout: *const rgsafemath_grid_layout_t,
@@ -5457,18 +5459,9 @@ pub unsafe extern "C" fn rgsafemath_grid_stencil(
     let Some(b) = rgsafemath_core::Boundary::from_code(boundary) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
-    let Ok(s) = (unsafe { view_f64(src, len) }) else {
+    let Some((s, d)) = (unsafe { grid_buffers(src, len, dst, len) }) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
-    let Ok(d) = (unsafe { view_f64_mut(dst, len) }) else {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    };
-    if ranges_overlap(
-        (src as usize, (src as usize).wrapping_add(len * 8)),
-        (dst as usize, (dst as usize).wrapping_add(len * 8)),
-    ) {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
     let ok = if parallel != 0 {
         g.stencil_parallel(s, d, b)
     } else {
@@ -5483,30 +5476,26 @@ pub unsafe extern "C" fn rgsafemath_grid_stencil(
 
 /// Options for a face-neighbor stencil.
 ///
-/// `body` is 0 decode, 1 strided, 2 strided SIMD, 3 table, 4 table SIMD,
-/// 5 runs, 6 pairwise, 7 fused, 8 shift, 9 brick, 10 contiguous centers,
-/// or 11 curve brick.
-/// Pairwise and fused can change bits.
-/// Shift, brick, and curve brick keep the decode bits.
-/// Contiguous centers keep those bits on a prepared run.
-/// Curve brick requires a Morton, Hilbert, or Peano layout whose tile
-/// names a contiguous brick.
+/// `body` is 0 for the definition, cell by cell, 6 to add the two neighbors of
+/// each axis first, and 7 for a fused center term.
+/// The others are 1 strided, 2 strided SIMD, 3 table, 4 table SIMD, 5 runs,
+/// 8 shift, 9 brick, 10 contiguous centers, and 11 curve brick.
+/// They run one kernel, which keeps the bits of the definition.
+/// Curve brick rejects a layout that is not a Morton, Hilbert, or Peano curve
+/// of bricks.
 /// `memory` is 0 cached, 1 prefetch, or 2 streaming.
 /// `threads` is 0 serial or 1 parallel.
-/// `chunk_cells` is 0 for the default chunk, and a row-major chunk of 0 grows.
-/// A blocked chunk grows to whole lines.
-/// `table` is 0 rebuild on every call that needs a table, or 1 reuse.
-/// Reuse keeps a four-slot process-wide cache for a grid of at most one million cells.
-/// Rebuild is the default.
-/// The caller-owned neighbor table does not use this cache.
-/// A null pointer selects the strided SIMD body on one thread.
+/// `chunk_cells` is the work that one thread takes at a time, and 0 lets the
+/// library choose.
+/// `parallel_threshold` is the number of stored scalars from which a parallel
+/// call uses the thread pool.
+/// `table` is 0 to compute the places of the bricks of a curve on every call,
+/// or 1 to keep them for the last four grids of at most one million cells.
+/// The caller-owned table does not use this option.
 /// `reserved` is the step count.
-/// Zero and one run one step.
-/// A count from 2 to 64 runs that many steps of the same body.
-/// Row-major, blocked, and curve-brick layouts keep those steps in a
-/// cache tile of contiguous runs.
-/// A larger count is rejected.
-/// The default count is zero.
+/// Zero and one run one step, and a count above 64 is rejected.
+/// The bits are those of that many one-step calls.
+/// A null pointer selects the default options, with one step on one thread.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct rgsafemath_grid_stencil_options_t {
@@ -5565,18 +5554,9 @@ pub unsafe extern "C" fn rgsafemath_grid_stencil_with(
     let Some(o) = stencil_options_from(opts) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
-    let Ok(s) = (unsafe { view_f64(src, len) }) else {
+    let Some((s, d)) = (unsafe { grid_buffers(src, len, dst, len) }) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
-    let Ok(d) = (unsafe { view_f64_mut(dst, len) }) else {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    };
-    if ranges_overlap(
-        (src as usize, (src as usize).wrapping_add(len * 8)),
-        (dst as usize, (dst as usize).wrapping_add(len * 8)),
-    ) {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
     if g.stencil_with(s, d, b, o) {
         RGSAFEMATH_OK
     } else {
@@ -5635,18 +5615,9 @@ pub unsafe extern "C" fn rgsafemath_grid_neighbors_stencil(
     let Some(o) = stencil_options_from(opts) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
-    let Ok(s) = (unsafe { view_f64(src, len) }) else {
+    let Some((s, d)) = (unsafe { grid_buffers(src, len, dst, len) }) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
-    let Ok(d) = (unsafe { view_f64_mut(dst, len) }) else {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    };
-    if ranges_overlap(
-        (src as usize, (src as usize).wrapping_add(len * 8)),
-        (dst as usize, (dst as usize).wrapping_add(len * 8)),
-    ) {
-        return RGSAFEMATH_ERR_INVALID_ARG;
-    }
     // Safety: nb is a live table from rgsafemath_grid_neighbors_new.
     let table = unsafe { &*nb };
     if table.inner.stencil_with(s, d, o) {

@@ -413,6 +413,20 @@ def test_kahan_siam_arrays():
     gram = orth.T @ orth
     assert np.max(np.abs(gram - np.eye(3))) < 1e-12
 
+    for bad in (math.nan, math.inf):
+        broken = original.copy()
+        broken[1, 2] = bad
+        eq, dr, dc, iters = sm.ruiz_equilibrate(broken)
+        assert iters == 0
+        assert np.isnan(eq).all() and np.isnan(dr).all() and np.isnan(dc).all()
+
+        broken = basis.copy()
+        broken[2, 1] = bad
+        cut, rank = sm.mgs2_reorthogonalize(broken)
+        assert rank == 1
+        assert np.array_equal(cut[:, 0], orth[:, 0])
+        assert np.isnan(cut[:, 1:]).all()
+
 
 def test_concurrent_gil_release():
     x = np.linspace(-2.0, 2.0, 8192)

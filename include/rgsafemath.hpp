@@ -2700,7 +2700,8 @@ inline GivensRotation safe_givens(double f, double g) {
 }
 
 /// Two-sided Ruiz infinity-norm equilibration. `a` is row-major `m x n` and is updated
-/// in place. `out_dr` has length `m` and `out_dc` has length `n`.
+/// in place. `out_dr` has length `m` and `out_dc` has length `n`. A matrix with a NaN or an
+/// infinity gives NaN in all three.
 inline void ruiz_equilibrate(
     double *a,
     std::size_t m,
@@ -2718,7 +2719,8 @@ inline void ruiz_equilibrate(
         rgsafemath_ruiz_equilibrate(a, m, n, max_iters, tol, out_dr, out_dc), what);
 }
 
-/// Two-sided Ruiz infinity-norm equilibration on a column-major `m x n` matrix.
+/// Two-sided Ruiz infinity-norm equilibration on a column-major `m x n` matrix. A matrix with a
+/// NaN or an infinity gives NaN in `a`, `out_dr` and `out_dc`.
 inline void ruiz_equilibrate_cm(
     double *a,
     std::size_t m,
@@ -2737,6 +2739,8 @@ inline void ruiz_equilibrate_cm(
 }
 
 /// Two-pass DGKS reorthogonalized MGS on a column-major `m x k` matrix. Returns the rank.
+/// A column with a NaN or an infinity and every column after it are all NaN, and the rank counts
+/// only the columns before them.
 inline std::size_t mgs2_reorthogonalize(double *q, std::size_t m, std::size_t k) {
     const char *what = "rgsafemath::mgs2_reorthogonalize failed";
     (void)detail::checked_prod(m, k, what);

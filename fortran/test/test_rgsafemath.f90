@@ -2,6 +2,7 @@
 program test_rgsafemath
   use, intrinsic :: iso_fortran_env, only: int64
   use, intrinsic :: iso_c_binding, only: c_int64_t
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_nan, ieee_quiet_nan, ieee_value
   use rgsafemath
   implicit none
 
@@ -366,6 +367,12 @@ program test_rgsafemath
   call ruiz_equilibrate(cm_ruiz, 32, 1.0e-12_wp, cm_dr, cm_dc, ierr)
   if (ierr /= 0 .or. minval(cm_dr) <= 0.0_wp .or. minval(cm_dc) <= 0.0_wp) then
     error stop "Fortran ruiz_equilibrate failed"
+  end if
+  cm_ruiz(2, 1) = ieee_value(1.0_wp, ieee_quiet_nan)
+  call ruiz_equilibrate(cm_ruiz, 32, 1.0e-12_wp, cm_dr, cm_dc, ierr)
+  if (ierr /= 0 .or. .not. (all(ieee_is_nan(cm_ruiz)) .and. all(ieee_is_nan(cm_dr)) .and. &
+      all(ieee_is_nan(cm_dc)))) then
+    error stop "Fortran ruiz_equilibrate lost a NaN"
   end if
 
   block

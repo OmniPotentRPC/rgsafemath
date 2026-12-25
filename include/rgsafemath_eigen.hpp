@@ -168,12 +168,17 @@ inline bool isfinite(const dd64 &x) noexcept { return detail::f64_finite(x.hi) &
 inline bool isinf(const dd64 &x) noexcept { return detail::f64_inf(x.hi); }
 inline bool isnan(const dd64 &x) noexcept { return detail::f64_nan(x.hi) || detail::f64_nan(x.lo); }
 
+/// Square root to 106 bits. NaN below zero, and infinity for infinity.
 inline dd64 sqrt(const dd64 &x) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     if (x.hi <= 0.0) {
         return x.hi == 0.0 ? dd64(0.0) : dd64(std::numeric_limits<double>::quiet_NaN());
+    }
+    // The Newton step below would subtract infinities.
+    if (detail::f64_inf(x.hi)) {
+        return x;
     }
     const double s0 = std::sqrt(x.hi);
     // One Newton-Heron refinement step doubles 53 bits -> full 106 bits!
@@ -196,8 +201,21 @@ struct alignas(16) Interval {
     constexpr Interval(int x) noexcept : lo(static_cast<double>(x)), hi(static_cast<double>(x)) {}
 
     [[nodiscard]] constexpr double width() const noexcept { return hi - lo; }
-    [[nodiscard]] constexpr double mid() const noexcept { return 0.5 * (lo + hi); }
+    /// Midpoint, finite for finite ends. Large ends are halved first, so that their sum cannot overflow.
+    [[nodiscard]] constexpr double mid() const noexcept {
+        constexpr double big = 0.5 * std::numeric_limits<double>::max();
+        if (lo > big || lo < -big || hi > big || hi < -big) {
+            return 0.5 * lo + 0.5 * hi;
+        }
+        return 0.5 * (lo + hi);
+    }
     [[nodiscard]] constexpr bool contains(double x) const noexcept { return lo <= x && x <= hi; }
+    /// `true` if an end is NaN. `std::min` and `std::max` drop a NaN, so functions that use them
+    /// check this first and return `nan()`.
+    [[nodiscard]] bool has_nan() const noexcept { return detail::f64_nan(lo) || detail::f64_nan(hi); }
+    [[nodiscard]] static constexpr Interval nan() noexcept {
+        return {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
+    }
 
     static inline double down(double x) noexcept {
         return std::nextafter(x, -std::numeric_limits<double>::infinity());
@@ -216,6 +234,7 @@ struct alignas(16) Interval {
         return {down(a.lo - b.hi), up(a.hi - b.lo)};
     }
     friend inline Interval operator*(const Interval &a, const Interval &b) noexcept {
+        if (a.has_nan() || b.has_nan()) return nan();
         const double p1 = a.lo * b.lo;
         const double p2 = a.lo * b.hi;
         const double p3 = a.hi * b.lo;
@@ -223,6 +242,7 @@ struct alignas(16) Interval {
         return {down(std::min({p1, p2, p3, p4})), up(std::max({p1, p2, p3, p4}))};
     }
     friend inline Interval operator/(const Interval &a, const Interval &b) noexcept {
+        if (a.has_nan() || b.has_nan()) return nan();
         if (b.lo <= 0.0 && b.hi >= 0.0) {
             return {-std::numeric_limits<double>::infinity(),
                     std::numeric_limits<double>::infinity()};
@@ -260,11 +280,14 @@ struct alignas(16) Interval {
 };
 
 inline Interval abs(const Interval &x) noexcept {
+    if (x.has_nan()) return Interval::nan();
     if (x.lo >= 0.0) return x;
     if (x.hi <= 0.0) return {-x.hi, -x.lo};
     return {0.0, std::max(-x.lo, x.hi)};
 }
+/// Square roots of the nonnegative numbers in `x`. NaN if `x` has none.
 inline Interval sqrt(const Interval &x) noexcept {
+    if (x.has_nan() || x.hi < 0.0) return Interval::nan();
     return {Interval::down(std::sqrt(std::max(0.0, x.lo))),
             Interval::up(std::sqrt(std::max(0.0, x.hi)))};
 }
@@ -660,7 +683,8 @@ inline Eigen::MatrixXd exact_gemm(
     return out;
 }
 
-/// Zero-copy column-major in-place Ruiz equilibration returning `(dr, dc)`.
+/// Zero-copy column-major in-place Ruiz equilibration returning `(dr, dc)`. A matrix with a NaN
+/// or an infinity gives NaN in `a`, `dr` and `dc`.
 inline std::pair<Eigen::VectorXd, Eigen::VectorXd> ruiz_equilibrate(
     Eigen::MatrixXd &a, std::size_t max_iters = 64, double tol = 1e-12) {
     Eigen::VectorXd dr(a.rows());

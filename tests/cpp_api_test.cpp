@@ -125,6 +125,36 @@ int main() {
     CHECK(std::fabs(static_cast<double>(s2 * s2 - rgsafemath::dd64(2.0))) < 1e-30);
     const rgsafemath::Interval iv = rgsafemath::Interval(1.0) / rgsafemath::Interval(3.0);
     CHECK(iv.lo < 1.0 / 3.0 && iv.hi > 1.0 / 3.0);
+    {
+        using rgsafemath::Interval;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const auto all_nan = [](const Interval &v) { return std::isnan(v.lo) && std::isnan(v.hi); };
+        for (const Interval &bad : {Interval(nan), Interval(1.0, nan), Interval(nan, 1.0), Interval(-inf, nan)}) {
+            CHECK(all_nan(sqrt(bad)));
+            CHECK(all_nan(abs(bad)));
+            CHECK(all_nan(bad * Interval(2.0, 3.0)));
+            CHECK(all_nan(Interval(2.0, 3.0) * bad));
+            CHECK(all_nan(bad / Interval(-1.0, 1.0)));
+            CHECK(all_nan(Interval(2.0, 3.0) / bad));
+        }
+        using rgsafemath::dd64;
+        const dd64 top = sqrt(dd64(inf));
+        CHECK(top.hi == inf && top.lo == 0.0 && !isnan(top));
+        CHECK(isnan(sqrt(dd64(-inf))) && isnan(sqrt(dd64(nan))) && isnan(sqrt(dd64(inf, nan))));
+        CHECK(isfinite(sqrt(dd64(std::numeric_limits<double>::max()))));
+        const Interval root = sqrt(Interval(4.0, 9.0));
+        CHECK(root.lo < 2.0 && root.lo > 1.999 && root.hi > 3.0 && root.hi < 3.001);
+        CHECK(sqrt(Interval(-1.0, 4.0)).contains(0.0));
+        CHECK(sqrt(Interval(-1.0, 0.0)).contains(0.0));
+        CHECK(sqrt(Interval(-1.0, -0.0)).contains(0.0));
+        CHECK(all_nan(sqrt(Interval(-2.0, -1.0))));
+        CHECK(all_nan(sqrt(Interval(-inf, -5e-324))));
+        CHECK(Interval(1.7e308, 1.75e308).mid() == 1.725e308);
+        CHECK(Interval(-1.75e308, -1.7e308).mid() == -1.725e308);
+        CHECK(Interval(5e-324, 5e-324).mid() == 5e-324);
+        CHECK(Interval(1.7e308, 1.71e308) < Interval(1.75e308, 1.76e308));
+    }
 
     // v0.3.0: f16/bf16 & zero-copy DLPack DLTensor dispatch
     std::vector<uint16_t> f16_max(100, rgsafemath_f64_to_f16(65504.0));
@@ -402,6 +432,12 @@ int main() {
         1.0, 0.0, 0.0, lauchli_eps,
     };
     CHECK(rgsafemath::mgs2_reorthogonalize(q, 4, 3) == 3);
+    std::vector<double> q_bad = {3.0, 4.0, std::numeric_limits<double>::quiet_NaN(), 1.0, 0.0, 1.0};
+    CHECK(rgsafemath::mgs2_reorthogonalize(q_bad, 2, 3) == 1);
+    CHECK(q_bad[0] == 3.0 * (1.0 / 5.0) && q_bad[1] == 4.0 * (1.0 / 5.0));
+    for (std::size_t i = 2; i < 6; ++i) {
+        CHECK(std::isnan(q_bad[i]));
+    }
     for (std::size_t i = 0; i < 3; ++i) {
         for (std::size_t j = 0; j < 3; ++j) {
             double d = 0.0;
@@ -556,6 +592,12 @@ int main() {
     std::vector<double> ruiz = {1.0e4, 1.0e-4, 1.0, 1.0e-4, 1.0e-4, 1.0e-2, 1.0, 1.0e-2, 1.0e4};
     const std::vector<double> ruiz_orig = ruiz;
     std::vector<double> dr(3), dc(3);
+    std::vector<double> ruiz_bad = ruiz;
+    ruiz_bad[5] = std::numeric_limits<double>::quiet_NaN();
+    rgsafemath::ruiz_equilibrate(ruiz_bad, 3, 3, 50, 1.0e-12, dr, dc);
+    for (std::size_t i = 0; i < 9; ++i) {
+        CHECK(std::isnan(ruiz_bad[i]) && std::isnan(dr[i % 3]) && std::isnan(dc[i % 3]));
+    }
     rgsafemath::ruiz_equilibrate(ruiz, 3, 3, 50, 1.0e-12, dr, dc);
     for (std::size_t i = 0; i < 3; ++i) {
         double rmax = 0.0;

@@ -23,6 +23,13 @@
 //! cache. Some rows of `A` form a tile, and it leaves out the inner indices where all of them are
 //! zero. One or two columns would not fill the lanes. There, the lanes share the products of each
 //! output, or the rows of `A` take the place of the columns if there are only few products.
+//!
+//! # The outputs of another algorithm
+//!
+//! A compensated algorithm rounds a number that is close to the exact sum. If the bound of a sum
+//! also covers that distance, and both ends still are the same number, the algorithm has the same
+//! output. So [`product_like`] gets most of its outputs from the first pass, which needs far fewer
+//! operations. The algorithm itself then has to compute the others.
 
 use super::{
     DenseResidualError, ExactResidualEngine, Way, gemm_exact_core, is_finite, nonzero_share,
@@ -110,6 +117,9 @@ struct Product<'a> {
     groups: &'a [[f64; 8]],
     /// For sums of two and of three parts.
     errors: [Errors; 2],
+    /// What the algorithm of [`product_like`] adds to them, as a part of `top`. Zero for outputs
+    /// that are correctly rounded.
+    more: f64,
 }
 
 /// Some rows and columns of the output.
@@ -304,7 +314,7 @@ impl<'a> Product<'a> {
     /// eight for each group of columns, and `2 k` if there are two columns.
     fn new(
         (a, b, c): (&'a [f64], &'a [f64], Option<&'a [f64]>),
-        sign: f64,
+        [sign, more]: [f64; 2],
         [k, n]: [usize; 2],
         rows: &'a mut [f64],
         groups: &'a mut [[f64; 8]],
@@ -329,9 +339,10 @@ impl<'a> Product<'a> {
             rows,
             groups,
             errors: [
-                Errors::new::<false>(terms, run, 1),
+                Errors::new::<false>(terms, run, 1).plus(more),
                 Errors::new::<true>(terms, run, 1),
             ],
+            more,
         })
     }
 
@@ -645,14 +656,24 @@ impl Block<'_> {
     /// Whether the entries of `C` cancel so much of the products that sums of two parts leave too
     /// many outputs open. The first tile tells, and a block with few of them has three parts at
     /// once.
+    ///
+    /// For [`product_like`], it is the products that cancel each other. The other algorithm takes
+    /// about three times as long as the first pass, which pays as long as it leaves less than half
+    /// of the outputs open.
     #[inline(always)]
     fn cancels<E: Eight, const R: usize, const C: usize>(&mut self) -> bool {
-        if self.product.c.is_none() {
+        let like = self.product.more > 0.0;
+        if self.product.c.is_none() && !like {
             return false;
         }
         let tiles = (self.sizes()[0] / R) * (self.width.div_ceil(8) / C);
-        if tiles < 8 {
-            return true;
+        let (fewest, most) = if like {
+            (32, 4 * R * C)
+        } else {
+            (8, R * C / 2)
+        };
+        if tiles < fewest {
+            return !like;
         }
         let mut tile = Block {
             out: &mut self.out[..R * self.width],
@@ -665,7 +686,7 @@ impl Block<'_> {
         }
         let rows = tile.out.chunks_exact(tile.width);
         let open = |row: &[f64]| row.iter().take(8 * C).filter(|x| x.is_nan()).count();
-        16 * rows.map(open).sum::<usize>() > 8 * R * C
+        rows.map(open).sum::<usize>() > most
     }
 
     /// The first pass, with [`Raised`] sums. Outputs without a certificate become [`OPEN`], and
@@ -675,12 +696,25 @@ impl Block<'_> {
         // Two or three registers for each sum, and some for the factors and for the steps.
         match (E::REGISTERS >= 32, self.product.n <= 2) {
             (true, true) => self.dots::<E, 4, 2>(),
-            (true, false) if self.cancels::<E, 4, WIDEST>() => self.strips::<E, true, 2, WIDEST>(),
+            (true, false) if self.cancels::<E, 4, WIDEST>() => {
+                self.leave() || self.strips::<E, true, 2, WIDEST>()
+            }
             (true, false) => self.strips::<E, false, 4, WIDEST>(),
             (false, true) => self.dots::<E, 2, 1>(),
-            (false, false) if self.cancels::<E, 2, 1>() => self.strips::<E, true, 1, 1>(),
+            (false, false) if self.cancels::<E, 2, 1>() => {
+                self.leave() || self.strips::<E, true, 1, 1>()
+            }
             (false, false) => self.strips::<E, false, 2, 1>(),
         }
+    }
+
+    /// Leaves all outputs [`OPEN`] for the other algorithm of [`product_like`], if there is one.
+    fn leave(&mut self) -> bool {
+        let like = self.product.more > 0.0;
+        if like {
+            self.out.fill(f64::from_bits(OPEN));
+        }
+        like
     }
 
     /// The second pass, for groups of columns with outputs that are [`OPEN`]. Returns whether any
@@ -775,7 +809,10 @@ impl Block<'_> {
     fn dots<E: Eight, const V: usize, const W: usize>(&mut self) -> bool {
         let Self { product, width, .. } = *self;
         let Product { a, k, n, .. } = *product;
-        let errors = [shared_errors::<false>(k, V), shared_errors::<true>(k, W)];
+        let errors = [
+            shared_errors::<false>(k, V).plus(product.more),
+            shared_errors::<true>(k, W),
+        ];
         let mut of_b = [f64::NAN; 2];
         let (mut cancels, mut open) = (false, false);
         for (i, out) in self.out.chunks_exact_mut(width).enumerate() {
@@ -796,7 +833,7 @@ impl Block<'_> {
                     }
                     ends = terms.ends::<E, false, V>(Scale::new(top, errors[0]));
                 }
-                if ends[0] != ends[1] {
+                if ends[0] != ends[1] && product.more == 0.0 {
                     let magnitudes = terms.magnitudes::<E>();
                     if magnitudes == 0.0 && terms.vanish() {
                         ends = [0.0; 2];
@@ -1085,8 +1122,10 @@ impl Job for Block<'_> {
     type Out = bool;
     #[inline(always)]
     fn run<E: Eight>(mut self) -> bool {
-        // For a single output, the first pass has tried all that the second one does.
-        self.first_pass::<E>() && (self.product.n <= 2 || self.second_pass::<E>())
+        // For a single output, the first pass has tried all that the second one does. The other
+        // algorithm of `product_like` takes no longer than the second pass.
+        let last = self.product.n <= 2 || self.product.more > 0.0;
+        self.first_pass::<E>() && (last || self.second_pass::<E>())
     }
 }
 
@@ -1417,7 +1456,33 @@ pub(crate) fn product(
     sizes: [usize; 3],
     out: &mut [f64],
 ) -> Result<bool, DenseResidualError> {
-    certify((a, b, None), 1.0, sizes, out)
+    Ok(certify((a, b, None), [1.0, 0.0], sizes, out)? != Known::Nothing)
+}
+
+/// `A B` with the outputs of an algorithm that rounds each of them once, after an error of at most
+/// `error` times the magnitudes of all its products together. An exact zero has to be `+0` there,
+/// and the error has to be a multiple of each power of two that divides all products.
+///
+/// Returns whether all outputs are there. NaN stands for those that only the algorithm itself can
+/// tell. These are all of them where [`product`] returns `false`, and where the algorithm, which
+/// takes `ns` nanoseconds, is the faster one.
+pub(crate) fn product_like(
+    a: &[f64],
+    b: &[f64],
+    sizes: [usize; 3],
+    (error, ns): (f64, f64),
+    out: &mut [f64],
+) -> bool {
+    let known = if first_pass_ns(sizes, 1.0, false) < ns {
+        // The magnitudes are at most a quarter of `top`.
+        certify((a, b, None), [1.0, 0.25 * error], sizes, out)
+    } else {
+        Ok(Known::Nothing)
+    };
+    if !matches!(known, Ok(Known::All | Known::Some)) {
+        out.fill(f64::from_bits(OPEN));
+    }
+    known == Ok(Known::All)
 }
 
 /// `C - A B` in the same way as [`product`].
@@ -1433,16 +1498,26 @@ pub(crate) fn residual(
         return Err(DenseResidualError::NonFinite);
     }
     let some = c.iter().any(|x| x.to_bits() << 1 != 0);
-    certify((a, b, some.then_some(c)), -1.0, sizes, out)
+    let known = certify((a, b, some.then_some(c)), [-1.0, 0.0], sizes, out)?;
+    Ok(known != Known::Nothing)
 }
 
-/// `sign (A B - C)`.
+/// How many outputs [`certify`] has written. The others are [`OPEN`] if there are some.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Known {
+    Nothing,
+    Some,
+    All,
+}
+
+/// `sign (A B - C)`, correctly rounded if `more` is zero. If not, it is the part of `top` that the
+/// algorithm of [`product_like`] can be off.
 fn certify(
     (a, b, c): (&[f64], &[f64], Option<&[f64]>),
-    sign: f64,
+    [sign, more]: [f64; 2],
     [m, k, n]: [usize; 3],
     out: &mut [f64],
-) -> Result<bool, DenseResidualError> {
+) -> Result<Known, DenseResidualError> {
     if m.checked_mul(k) != Some(a.len())
         || k.checked_mul(n) != Some(b.len())
         || m.checked_mul(n) != Some(out.len())
@@ -1450,7 +1525,7 @@ fn certify(
         return Err(DenseResidualError::Shape);
     }
     if k < 2 || out.is_empty() || !fused() {
-        return Ok(false);
+        return Ok(Known::Nothing);
     }
     if is_transposed([m, k, n]) {
         let mut buffer = vec![0.0; (m + n) * k + 2 * m * n];
@@ -1463,11 +1538,11 @@ fn certify(
             transpose(c, n, of_c);
         }
         let some = c.map(|_| &*of_c);
-        let done = certify((of_b, of_a, some), sign, [n, k, m], columns)?;
-        if done {
+        let known = certify((of_b, of_a, some), [sign, more], [n, k, m], columns)?;
+        if known != Known::Nothing {
             transpose(columns, m, out);
         }
-        return Ok(done);
+        return Ok(known);
     }
 
     let (row_groups, groups) = (m.div_ceil(8), n.div_ceil(8));
@@ -1491,9 +1566,9 @@ fn certify(
 
     let row_powers = &mut row_powers.as_flattened_mut()[..m];
     let columns = &mut columns.as_flattened_mut()[..pairs];
-    let product = Product::new((a, b, c), sign, [k, n], row_powers, powers, columns);
+    let product = Product::new((a, b, c), [sign, more], [k, n], row_powers, powers, columns);
     let Some(product) = product else {
-        return Ok(false);
+        return Ok(Known::Nothing);
     };
     let ns_for = |share| first_pass_ns([m, k, n], share, c.is_some());
     let mut ns = ns_for(1.0);
@@ -1502,9 +1577,12 @@ fn certify(
         ns = ns_for(nonzero_share(a));
     }
     if product.compute(out, ns, work) {
+        if more > 0.0 {
+            return Ok(Known::Some);
+        }
         product.settle(out)?;
     }
-    Ok(true)
+    Ok(Known::All)
 }
 
 #[cfg(test)]
@@ -1519,7 +1597,7 @@ mod tests {
     struct Outputs<'a>(&'a Product<'a>, usize);
 
     impl Job for Outputs<'_> {
-        /// The outputs after each pass.
+        /// The outputs after each pass. For [`product_like`], there is only one.
         type Out = [Vec<f64>; 2];
         #[inline(always)]
         fn run<E: Eight>(self) -> Self::Out {
@@ -1538,7 +1616,7 @@ mod tests {
             };
             assert_eq!(block.first_pass::<E>(), open(block.out) > 0);
             let first = block.out.to_vec();
-            if product.n > 2 {
+            if product.n > 2 && product.more == 0.0 {
                 assert_eq!(block.second_pass::<E>(), open(block.out) > 0);
             }
             [first, out]
@@ -1583,7 +1661,7 @@ mod tests {
         fn product<'a>(
             &'a mut self,
             operands: (&'a [f64], &'a [f64], Option<&'a [f64]>),
-            sign: f64,
+            signs: [f64; 2],
             sizes: [usize; 2],
         ) -> Option<Product<'a>> {
             let Self {
@@ -1591,7 +1669,7 @@ mod tests {
                 groups,
                 columns,
             } = self;
-            Product::new(operands, sign, sizes, rows, groups, columns)
+            Product::new(operands, signs, sizes, rows, groups, columns)
         }
     }
 
@@ -1753,7 +1831,7 @@ mod tests {
 
                 let mut buffers = Buffers::new(sizes);
                 let some = c.filter(|_| which < 3);
-                let prepared = buffers.product((&a, &b, some), sign, [k, n]);
+                let prepared = buffers.product((&a, &b, some), [sign, 0.0], [k, n]);
                 assert_eq!(prepared.is_some(), kind != 9, "{what}");
                 if let Some(product) = &prepared {
                     let results = on_every_isa(Outputs(product, m));
@@ -1826,6 +1904,93 @@ mod tests {
                     assert!(*left > 20, "{which}: {all:?}");
                 }
             }
+        }
+    }
+
+    /// An output is a number only if all numbers within the error of the other algorithm round to
+    /// it, or if that algorithm cannot make an error.
+    #[test]
+    fn an_output_is_open_where_an_error_can_change_it() {
+        let mut bits = Bits(7);
+        let (mut known, mut left) = ([0; KINDS], [0; KINDS]);
+        for case in 0..40 * KINDS {
+            let mut pick = |from: &[usize]| from[(bits.next() % from.len() as u64) as usize];
+            let mut sizes = [
+                pick(&[1, 3, 4, 40]),
+                pick(&[2, 3, 7, 16, 33, 257, 300]),
+                pick(&[1, 2, 3, 8, 17, 40]),
+            ];
+            if case % 9 == 0 {
+                // Enough tiles for a look at the first one.
+                sizes = [40, 2, 100];
+            }
+            let ([m, k, n], kind) = (sizes, case % KINDS);
+            let [mut a, b] = operands(&mut bits, sizes, kind);
+            if case % 3 == 0 {
+                // If the products of a row cancel, those of all rows do.
+                for two in a.chunks_exact_mut(2 * k) {
+                    two.copy_within(..k, k);
+                }
+            }
+            // From one that almost never matters to one that changes many last bits.
+            let error = two([-100, -80, -62, -56][case / KINDS % 4]);
+
+            let mut ends = Vec::new();
+            for row in a.chunks_exact(k) {
+                for j in 0..n {
+                    let column: Vec<f64> = b[j..].iter().step_by(n).copied().collect();
+                    let products = || row.iter().zip(&column);
+                    // Both numbers with the error of all products.
+                    let ends_here = [error, -error].map(|error| {
+                        let magnitude = |(a, b): (&f64, &f64)| (a.abs(), error * b.abs());
+                        let (x, y): (Vec<f64>, Vec<f64>) = products()
+                            .map(|(a, b)| (*a, *b))
+                            .chain(products().map(magnitude))
+                            .unzip();
+                        exact_dot_f64(&x, &y) + 0.0
+                    });
+                    let magnitudes: f64 = products().map(|(a, b)| (a * b).abs()).sum();
+                    // An error of integers is at least one.
+                    let exact = matches!(kind, 4 | 5) && error * magnitudes < 1.0;
+                    let sum = exact_dot_f64(row, &column) + 0.0;
+                    ends.push(if exact { [sum; 2] } else { ends_here });
+                }
+            }
+            let mut check = |what: &str, out: &[f64]| {
+                for (x, ends) in out.iter().zip(&ends) {
+                    let right = ends.iter().all(|end| end.to_bits() == x.to_bits());
+                    assert!(
+                        x.is_nan() || right,
+                        "{what}, {sizes:?}, kind {kind}, {error:e}: {x:e} for {ends:?}"
+                    );
+                    known[kind] += usize::from(!x.is_nan());
+                    left[kind] += usize::from(x.is_nan());
+                }
+            };
+
+            let mut buffers = Buffers::new(sizes);
+            let prepared = buffers.product((&a, &b, None), [1.0, 0.25 * error], [k, n]);
+            if let Some(product) = &prepared {
+                for (isa, [out, _]) in on_every_isa(Outputs(product, m)) {
+                    check(isa, &out);
+                }
+            }
+            let mut out = vec![0.0; m * n];
+            let all = product_like(&a, &b, sizes, (error, f64::INFINITY), &mut out);
+            assert_eq!(all, open(&out) == 0);
+            check("product_like", &out);
+            // No kernel is faster than an algorithm that takes no time.
+            assert!(!product_like(&a, &b, sizes, (error, 0.0), &mut out));
+            assert_eq!(open(&out), m * n);
+        }
+        if fused() {
+            // Ordinary operands and integers need the other algorithm for few outputs.
+            assert!(known[0] > left[0] && left[4] == 0, "{known:?}, {left:?}");
+            // Products that cancel, and entries that are too large.
+            assert!(
+                left[8] > known[8] / 2 && known[9] == 0,
+                "{known:?}, {left:?}"
+            );
         }
     }
 
@@ -1954,7 +2119,7 @@ mod tests {
         let a = [[tiny, 0.0], [tiny, tiny], [0.0, -0.0], [3.0, 1.0]].concat();
         let b = [tiny, -tiny, 0.0, 1.0, -tiny, tiny, 5.0, -3.0];
         let mut buffers = Buffers::new([4, 2, 4]);
-        let product = buffers.product((&a, &b, None), 1.0, [2, 4]).unwrap();
+        let product = buffers.product((&a, &b, None), [1.0, 0.0], [2, 4]).unwrap();
         #[derive(Clone, Copy)]
         struct Second<'a>(&'a Product<'a>);
         impl Job for Second<'_> {

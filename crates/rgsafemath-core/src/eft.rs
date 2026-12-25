@@ -16,6 +16,8 @@
 //!   residual kernel ([`csr_dot2_residual`]) for iterative refinement and
 //!   backward-error certificates.
 
+use crate::environment::in_default;
+use crate::exact::product_like;
 use crate::shared::for_rows;
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
@@ -944,6 +946,32 @@ pub(crate) unsafe fn reduce_m512_sum2(
     let c_hi = _mm512_extractf64x4_pd(c, 1);
     let (p4, c4) = merge_m256_sum2(p_lo, c_lo, p_hi, c_hi);
     reduce_m256_sum2(p4, c4)
+}
+
+/// Bounds how far `sum + comp` of a [`Sum2`] is from the exact sum of its terms, as a multiple of
+/// the magnitudes of all terms together. A term passes at most `levels` additions of running sums,
+/// and at most four of them merge two such sums.
+///
+/// With `u = 2^-53`, let `S` be the magnitudes of all terms that come together on level `j`, the
+/// first one being 1. The addition there rounds away at most `u S`, as the product of a new term
+/// does, and `comp` stays below `(j + 1) u S`. So the two operations on `comp` are off by at most
+/// `(j + 3) u^2 S` for a new term, and by `(2 j + 2) u^2 S` for a merge. All levels together stay below
+/// `(levels + 8)^2 u^2 / 2`. The last factor covers what is of higher order in `u`, and what
+/// products near the smallest numbers lose.
+pub(crate) fn error_of_sum2(levels: usize) -> f64 {
+    const U: f64 = f64::EPSILON / 2.0;
+    let levels = levels as f64 + 8.0;
+    0.5 * levels * levels * U * U * (1.0 + 1.0 / 1024.0)
+}
+
+/// The largest number of additions that a term passes in [`sum2`] and [`dot2`] of `n` terms: those
+/// in its lane, the merges, and one for each term after the lanes.
+fn levels_of_sum2(n: usize) -> usize {
+    match n {
+        0..8 => n,
+        8..16 => 1 + 3 + 7,
+        _ => n / 16 + 1 + 4 + 7,
+    }
 }
 
 /// SIMD-accelerated, cross-architecture bit-exact Ogita--Rump--Oishi `Sum2`.
@@ -2085,9 +2113,8 @@ pub(crate) fn gemv_sum2_colmajor(s: &mut [f64], c: &mut [f64], a: &[f64], lda: u
     }
 }
 
-/// Compensated column-major dense matrix-vector product `y = A * x` via unit-stride
-/// compensated AXPY (`Dot2` precision per output row, zero matrix transpose and zero
-/// heap allocation).
+/// Compensated column-major dense matrix-vector product `y = A * x`. Every output has the bits
+/// of [`dot2_seq`] of its row of `A` and `x`.
 ///
 /// `a_cm` has shape `m x k` stored column-major (`A[i, t]` at `a_cm[t * m + i]`),
 /// `x` has length `k`, and `out` has length `m`.
@@ -2095,74 +2122,99 @@ pub fn gemv_dot2_colmajor(a_cm: &[f64], m: usize, k: usize, x: &[f64], out: &mut
     assert_eq!(a_cm.len(), m * k, "gemv_dot2_colmajor: a_cm.len() != m * k");
     assert_eq!(x.len(), k, "gemv_dot2_colmajor: x.len() != k");
     assert_eq!(out.len(), m, "gemv_dot2_colmajor: out.len() != m");
-    if m == 0 {
+    in_default(|| columns_dot2(a_cm, x, [m, k, 1], out));
+}
+
+/// Column-major `A * B` with one running sum for each output, which takes the products in the order
+/// of the columns of `A`. That is [`dot2_seq`] for each output.
+fn columns_dot2(a_cm: &[f64], b_cm: &[f64], [m, k, n]: [usize; 3], out_cm: &mut [f64]) {
+    /// Rows whose sums stay in the first cache.
+    const ROWS: usize = 1024;
+
+    if out_cm.is_empty() || k == 0 {
+        out_cm.fill(0.0);
         return;
     }
-    if k == 0 {
-        out.fill(0.0);
+    // By rows, these are the transposed matrices, and the outputs are those of `B^T A^T`.
+    let like = (error_of_sum2(k), dot2_ns(out_cm.len(), k));
+    if product_like(b_cm, a_cm, [n, k, m], like, out_cm) {
         return;
     }
+    let b = b_cm.chunks_exact(k);
     if m == 1 {
-        out[0] = dot2_seq(a_cm, x);
+        for (out, b) in out_cm.iter_mut().zip(b) {
+            *out = dot2_seq(a_cm, b);
+        }
         return;
     }
-
-    const MB: usize = 1024;
-    let mut s_buf = [0.0_f64; MB];
-    let mut c_buf = [0.0_f64; MB];
-
-    let mut i0 = 0usize;
-    while i0 < m {
-        let len = (m - i0).min(MB);
-        let s = &mut s_buf[..len];
-        let c = &mut c_buf[..len];
-        s.fill(0.0);
-        c.fill(0.0);
-
-        gemv_sum2_colmajor(s, c, &a_cm[i0..], m, x);
-
-        let dst = &mut out[i0..i0 + len];
-        for idx in 0..len {
-            dst[idx] = compensated(s[idx], c[idx]);
+    let [mut sum, mut comp] = [[0.0; ROWS]; 2];
+    for (out, b) in out_cm.chunks_exact_mut(m).zip(b) {
+        for (i, out) in out.chunks_mut(ROWS).enumerate() {
+            if !out.iter().any(|x| x.is_nan()) {
+                continue;
+            }
+            let (sum, comp) = (&mut sum[..out.len()], &mut comp[..out.len()]);
+            sum.fill(0.0);
+            comp.fill(0.0);
+            gemv_sum2_colmajor(sum, comp, &a_cm[i * ROWS..], m, b);
+            for ((out, sum), comp) in out.iter_mut().zip(sum).zip(comp) {
+                *out = compensated(*sum, *comp);
+            }
         }
-        i0 += len;
     }
 }
 
-/// Compensated row-major dense matrix-matrix product `C = A * B` via SIMD [`dot2`].
+/// Expected nanoseconds for as many calls of [`dot2`] with `k` products.
+fn dot2_ns(calls: usize, k: usize) -> f64 {
+    calls as f64 * (3.0 + 0.3 * k as f64)
+}
+
+/// Compensated row-major dense matrix-matrix product `C = A * B`. Every output has the bits of
+/// [`dot2`] of its row of `A` and its column of `B`.
 ///
-/// Transposes `B` once into a contiguous `n x k` buffer so every inner product
-/// is a unit-stride SIMD [`dot2`] over contiguous slices.
+/// Most outputs come from the kernel of the correctly rounded product, which takes less than half
+/// of the operations. An output is the same in both algorithms if no number within the error bound of
+/// [`dot2`] rounds to another one than the exact sum. The others get their [`dot2`], on a
+/// transposed copy of `B`.
 pub fn gemm_dot2(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, out: &mut [f64]) {
     assert_eq!(a.len(), m * k, "gemm_dot2: a.len() != m * k");
     assert_eq!(b.len(), k * n, "gemm_dot2: b.len() != k * n");
     assert_eq!(out.len(), m * n, "gemm_dot2: out.len() != m * n");
-
-    // Transpose B into row-major n x k for contiguous SIMD dot2.
-    let mut bt = vec![0.0_f64; n * k];
-    for t in 0..k {
-        let brow = &b[t * n..(t + 1) * n];
-        for j in 0..n {
-            bt[j * k + t] = brow[j];
-        }
-    }
-
-    // Expected nanoseconds for an output and for a product.
-    let ns = 3.0 * out.len() as f64 + 0.3 * (m * n * k) as f64;
-    let row = |(): &mut (), i: usize, crow: &mut [f64]| {
-        let arow = &a[i * k..][..k];
-        for (j, dst) in crow.iter_mut().enumerate() {
-            *dst = dot2(arow, &bt[j * k..][..k]);
-        }
-    };
-    for_rows(out, n, ns, || (), row);
+    in_default(|| rows_dot2(a, b, [m, k, n], out));
 }
 
-/// Compensated column-major dense matrix-matrix product `C = A * B` via SIMD [`dot2`].
+/// Row-major `A * B` with a [`dot2`] for each output.
+fn rows_dot2(a: &[f64], b: &[f64], [m, k, n]: [usize; 3], out: &mut [f64]) {
+    if out.is_empty() {
+        return;
+    }
+    let like = (error_of_sum2(levels_of_sum2(k)), dot2_ns(out.len(), k));
+    if product_like(a, b, [m, k, n], like, out) {
+        return;
+    }
+    let mut columns = vec![0.0; b.len()];
+    for (t, row) in b.chunks_exact(n).enumerate() {
+        for (j, x) in row.iter().enumerate() {
+            columns[j * k + t] = *x;
+        }
+    }
+    let open = out.iter().filter(|x| x.is_nan()).count();
+    let row = |(): &mut (), i: usize, out: &mut [f64]| {
+        for (j, out) in out.iter_mut().enumerate() {
+            if out.is_nan() {
+                *out = dot2(&a[i * k..][..k], &columns[j * k..][..k]);
+            }
+        }
+    };
+    for_rows(out, n, dot2_ns(open, k), || (), row);
+}
+
+/// Compensated column-major dense matrix-matrix product `C = A * B`.
 ///
 /// `a_cm` is column-major `m x k`, `b_cm` is column-major `k x n`, and `out_cm` is
-/// column-major `m x n`. Uses zero-copy transpose duality `(A B)^T = B^T A^T` (and
-/// allocation-free [`gemv_dot2_colmajor`] for skinny right-hand sides `n <= 4`).
+/// column-major `m x n`. Up to four columns have the bits of [`gemv_dot2_colmajor`]. More of them
+/// have those of [`gemm_dot2`] for the transposed product `(A B)^T = B^T A^T`, whose matrices are the
+/// same numbers in the same places.
 pub fn gemm_dot2_colmajor(
     a_cm: &[f64],
     b_cm: &[f64],
@@ -2178,28 +2230,13 @@ pub fn gemm_dot2_colmajor(
         m * n,
         "gemm_dot2_colmajor: out_cm.len() != m * n"
     );
-    if m == 0 || n == 0 {
-        return;
-    }
-    if k == 0 {
-        out_cm.fill(0.0);
-        return;
-    }
-    if n <= 4 {
-        for j in 0..n {
-            gemv_dot2_colmajor(
-                a_cm,
-                m,
-                k,
-                &b_cm[j * k..(j + 1) * k],
-                &mut out_cm[j * m..(j + 1) * m],
-            );
+    in_default(|| {
+        if n <= 4 {
+            columns_dot2(a_cm, b_cm, [m, k, n], out_cm);
+        } else {
+            rows_dot2(b_cm, a_cm, [n, k, m], out_cm);
         }
-        return;
-    }
-    // Column-major (A: m x k, B: k x n, C: m x n) has identical bytes to
-    // row-major (A^T: k x m, B^T: n x k, C^T: n x m), and C^T = B^T * A^T.
-    gemm_dot2(b_cm, a_cm, n, k, m, out_cm);
+    });
 }
 
 /// Compensated sparse CSR residual `R = B - A * X` and optional `Abs = |A| * |X|`.
@@ -2371,6 +2408,7 @@ pub fn verify_no_fp_contraction() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lanes::packed::testing::Bits;
 
     /// `got` has the value of `want`, or both are NaN.
     fn same_value(got: f64, want: f64) -> bool {
@@ -2525,6 +2563,163 @@ mod tests {
             let data = [1.0, 2.0, 3.0, 4.0];
             csr_dot2_residual(&indptr, &indices, &data, &x, &b, 2, 1, &mut residual, None);
             assert_eq!(residual, want);
+        }
+    }
+
+    const KINDS: usize = 8;
+
+    /// Factors of `n` products of one kind. Any `x` and any `y` of a kind go together.
+    fn factors(bits: &mut Bits, n: usize, kind: usize) -> [Vec<f64>; 2] {
+        let spread = [0, 0, 0, 30, 400, 0, 0, 1][kind];
+        let mut numbers = || -> Vec<f64> { (0..n).map(|_| bits.number(spread)).collect() };
+        let [mut x, mut y] = [numbers(), numbers()];
+        let half = n / 2;
+        match kind {
+            // Every product has another one that cancels it, up to the last bit of a factor.
+            1 | 2 => {
+                for i in 0..half {
+                    x[half + i] = -x[i];
+                    y[half + i] = if kind == 1 { y[i] } else { y[i].next_up() };
+                }
+            }
+            // Integers, with sums that are zero or lie half way between two numbers.
+            5 => {
+                for x in x.iter_mut().chain(&mut y) {
+                    *x = (bits.next() % 7) as f64 - 3.0;
+                }
+                if n > 0 && bits.next() % 2 == 0 {
+                    (x[0], y[0]) = (9_007_199_254_740_992.0, 1.0);
+                }
+            }
+            // Zeros in most places.
+            6 => {
+                for x in x.iter_mut().chain(&mut y) {
+                    *x = if bits.next() % 4 == 0 { *x } else { -0.0 };
+                }
+            }
+            // One entry that no sum above an offset can take.
+            7 if n > 0 && bits.next() % 4 == 0 => {
+                let at = (bits.next() % n as u64) as usize;
+                let which = (bits.next() % 4) as usize;
+                x[at] = [f64::INFINITY, f64::NAN, 1e300, 1e-310][which];
+            }
+            _ => {}
+        }
+        [x, y]
+    }
+
+    /// [`dot2`] before its last addition.
+    fn dot2_parts(x: &[f64], y: &[f64]) -> Sum2 {
+        let in_lanes = x.len() / 8 * 8;
+        let mut lanes = [Sum2::new(); 16];
+        for i in 0..in_lanes {
+            lanes[i % 16].add_prod(x[i], y[i]);
+        }
+        let mut sum = reduce_lanes16(lanes.map(|s| s.raw_sum()), lanes.map(|s| s.raw_comp()));
+        for i in in_lanes..x.len() {
+            sum.add_prod(x[i], y[i]);
+        }
+        assert_eq!(sum.value().to_bits(), dot2(x, y).to_bits());
+        sum
+    }
+
+    /// The exact errors of the sums in the order of the terms and in lanes, as parts of their
+    /// bounds.
+    fn shares_of_bounds(x: &[f64], y: &[f64]) -> [f64; 2] {
+        let mut one = Sum2::new();
+        x.iter().zip(y).for_each(|(&x, &y)| one.add_prod(x, y));
+        let magnitudes: f64 = x.iter().zip(y).map(|(x, y)| (x * y).abs()).sum();
+        let sums = [(one, x.len()), (dot2_parts(x, y), levels_of_sum2(x.len()))];
+        sums.map(|(sum, levels)| {
+            let x = [x, &[-sum.raw_sum(), -sum.raw_comp()]].concat();
+            let y = [y, &[1.0; 2]].concat();
+            let error = crate::cert::exact_dot_f64(&x, &y).abs();
+            error / (error_of_sum2(levels) * magnitudes)
+        })
+    }
+
+    #[test]
+    fn the_error_of_a_compensated_sum_is_below_its_bound() {
+        let mut bits = Bits(11);
+        for case in 0..3000 {
+            let n = 1 + (bits.next() % [8, 40, 300][case % 3]) as usize;
+            let [x, y] = factors(&mut bits, n, case % 5);
+            let shares = shares_of_bounds(&x, &y);
+            assert!(shares.iter().all(|x| *x < 1.0), "{shares:?}, case {case}");
+        }
+
+        // The sum stays at one, and each addition to the sum of the errors loses nearly half a unit
+        // in the last place, always in the same direction.
+        let u = unit_roundoff();
+        let (mut terms, mut comp) = (vec![1.0], 0.0_f64);
+        for _ in 1..400 {
+            let next = comp + 0.9 * u;
+            let half = 0.5 * (next.next_up() - next);
+            let term = (next - comp) + (half - u * u);
+            terms.push(term);
+            comp += term;
+        }
+        let mut in_a_lane = vec![0.0; 16 * terms.len()];
+        for (to, term) in in_a_lane.iter_mut().step_by(16).zip(&terms) {
+            *to = *term;
+        }
+        let [one, _] = shares_of_bounds(&terms, &vec![1.0; terms.len()]);
+        let [_, lanes] = shares_of_bounds(&in_a_lane, &vec![1.0; in_a_lane.len()]);
+        for share in [one, lanes] {
+            assert!((0.4..1.0).contains(&share), "{share}");
+        }
+    }
+
+    #[test]
+    fn products_of_matrices_have_the_bits_of_their_dots() {
+        let mut bits = Bits(13);
+        for case in 0..60 * KINDS {
+            let mut pick = |from: &[usize]| from[(bits.next() % from.len() as u64) as usize];
+            let m = pick(&[0, 1, 2, 5, 16, 33, 70]);
+            let k = pick(&[0, 1, 2, 7, 8, 15, 16, 40, 100, 300]);
+            let n = pick(&[0, 1, 2, 3, 4, 5, 16, 40]);
+            let mut vectors = |count: usize, which: usize| -> Vec<Vec<f64>> {
+                let mut vector =
+                    || core::mem::take(&mut factors(&mut bits, k, case % KINDS)[which]);
+                (0..count).map(|_| vector()).collect()
+            };
+            // Each of them in one piece, and with the entries of one place side by side.
+            let across = |vectors: &[Vec<f64>]| -> Vec<f64> {
+                let place = |t: usize| vectors.iter().map(move |vector| vector[t]);
+                (0..k).flat_map(place).collect()
+            };
+            let (rows, columns) = (vectors(m, 0), vectors(n, 1));
+            let (a, a_cm) = (rows.concat(), across(&rows));
+            let (b, b_cm) = (across(&columns), columns.concat());
+            // The output for a row and a column is at `i * down + j * right`.
+            type Dot = fn(&[f64], &[f64]) -> f64;
+            let check = |what: &str, out: &[f64], [down, right]: [usize; 2], dot: Dot| {
+                for (at, got) in out.iter().enumerate() {
+                    let (i, j) = if down >= right {
+                        (at / down, at % down)
+                    } else {
+                        (at % right, at / right)
+                    };
+                    let want = dot(&rows[i], &columns[j]);
+                    let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
+                    let what = (what, [m, k, n], case);
+                    assert!(same, "{what:?}: {got:e} for {want:e}, row {i}, column {j}");
+                }
+            };
+
+            let mut out = vec![f64::NAN; m * n];
+            gemm_dot2(&a, &b, m, k, n, &mut out);
+            check("gemm_dot2", &out, [n, 1], dot2);
+            gemm_dot2_colmajor(&a_cm, &b_cm, m, k, n, &mut out);
+            let dot: Dot = if n <= 4 { dot2_seq } else { dot2 };
+            check("gemm_dot2_colmajor", &out, [1, m], dot);
+            if n > 0 {
+                let (x, out) = (&columns[0], &mut out[..m]);
+                gemv_dot2(&a, m, k, x, out);
+                check("gemv_dot2", out, [1, m], dot2);
+                gemv_dot2_colmajor(&a_cm, m, k, x, out);
+                check("gemv_dot2_colmajor", out, [1, m], dot2_seq);
+            }
         }
     }
 

@@ -80,6 +80,13 @@ impl Errors {
             bound: units * unit,
         }
     }
+
+    /// With a bound that is larger by `more`, for numbers that are up to `more * top` away from
+    /// the sums.
+    pub(crate) fn plus(self, more: f64) -> Self {
+        let bound = self.bound + more;
+        Self { bound, ..self }
+    }
 }
 
 /// Where the sums in the lanes of a vector start, and how far they can be off.

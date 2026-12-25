@@ -151,7 +151,7 @@ mod tests {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            let exponent = low + (state >> 32) as i32 % (high - low);
+            let exponent = low + (state >> 33) as i32 % (high - low);
             let significand = f64::from_bits(state >> 63 << 63 | 1023 << 52 | state << 12 >> 12);
             crate::siam::ldexp_f64(significand, exponent)
         })
@@ -189,11 +189,14 @@ mod tests {
                 assert_eq!(log2(x), f64::from(k));
             }
         }
-        for (k, x) in ["1e1", "1e2", "1e5", "1e11", "1e22"]
-            .iter()
-            .zip([1.0, 2.0, 5.0, 11.0, 22.0])
-        {
-            assert_eq!(log10(k.parse().unwrap()), x);
+        for (x, k) in [
+            (1e1, 1.0),
+            (1e2, 2.0),
+            (1e5, 5.0),
+            (1e11, 11.0),
+            (1e22, 22.0),
+        ] {
+            assert_eq!(log10(x), k);
         }
     }
 

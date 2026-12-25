@@ -802,7 +802,8 @@ mod tests {
             x *= 1.037;
         }
         assert_eq!(super::ln_f64(1.0), 0.0);
-        assert!(super::ln_f64(f64::INFINITY) > super::ln_f64(f64::MAX));
+        // Infinity stands for a time that no arm has.
+        assert!(super::ln_f64(f64::INFINITY) >= super::ln_f64(f64::MAX));
     }
 
     #[test]

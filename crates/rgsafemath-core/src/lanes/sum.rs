@@ -300,24 +300,6 @@ impl<L: Lanes> Acc<L, true> {
     }
 }
 
-impl<E: Eight> Acc<E, true> {
-    /// [`Acc::is_zero`] for each lane.
-    #[inline(always)]
-    pub(crate) fn zeros(self) -> [bool; 8] {
-        let mut parts = [[0.0; 8]; 3];
-        self.s.store(&mut parts[0]);
-        self.c.store(&mut parts[1]);
-        self.g.store(&mut parts[2]);
-        let mut zeros = [true; 8];
-        for part in parts {
-            for (zero, x) in zeros.iter_mut().zip(part) {
-                *zero &= x == 0.0;
-            }
-        }
-        zeros
-    }
-}
-
 impl Acc<f64, true> {
     /// The exact sum, correctly rounded, unless it is zero or the certificate of this module
     /// fails, see [`Acc::ends`].

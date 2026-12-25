@@ -27,6 +27,8 @@
 
 use crate::cert::round_u128;
 use crate::eft::fma_f64;
+use crate::lanes::Lanes;
+use crate::lanes::packed::{Eight, Job, dispatch};
 use crate::scan::{self, Bounds, Fields, Group};
 use crate::shared::{for_rows, threads};
 use alloc::{boxed::Box, vec, vec::Vec};
@@ -386,12 +388,6 @@ impl Statistics {
         self.pairs == 0
     }
 
-    /// Nonzero products of more than [`FEW`] outputs.
-    #[cfg(feature = "std")]
-    pub(crate) fn products(&self) -> usize {
-        self.bounds.products as usize
-    }
-
     /// Exponent of the unit and width in bits of a lattice for all products and for their sums.
     /// There must be a nonzero product.
     pub(crate) fn lattice(&self) -> (i32, i32) {
@@ -400,9 +396,15 @@ impl Statistics {
         (base, self.bounds.top - 2044 + log2_ceil - base)
     }
 
+    /// Nonzero products and nonzero entries of `A`, for more than [`FEW`] outputs.
+    pub(crate) fn numbers(&self) -> [usize; 2] {
+        [self.bounds.products, self.bounds.entries]
+            .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
     /// The time that both engines need for more than [`FEW`] outputs.
     fn expected(&self, sizes: [usize; 3]) -> Expected {
-        let (products, entries) = (self.bounds.products as f64, self.bounds.entries as f64);
+        let [products, entries] = self.numbers().map(|count| count as f64);
         Expected::new(sizes, products, entries, self.lattice().1 <= 126)
     }
 
@@ -414,8 +416,7 @@ impl Statistics {
             dense,
             packed,
         } = self.expected(sizes);
-        let certified = certified::expected_ns(sizes, self.bounds.products as f64, true);
-        certified < common + dense.min(packed)
+        certified::expected_ns(sizes, self.numbers(), true) < common + dense.min(packed)
     }
 }
 
@@ -471,9 +472,23 @@ pub(crate) fn live_operands(
     Ok(Some((live_a, live_b, live.len())))
 }
 
-/// Whether all entries are finite. Without an early return this takes a fraction of the time.
+/// Whether all entries are finite.
 fn is_finite(entries: &[f64]) -> bool {
-    entries.iter().fold(true, |all, x| all & x.is_finite())
+    struct Finite<'a>(&'a [f64]);
+    impl Job for Finite<'_> {
+        type Out = bool;
+        #[inline(always)]
+        fn run<E: Eight>(self) -> bool {
+            // Without an early return, this takes a fraction of the time.
+            let (vectors, rest) = self.0.as_chunks();
+            let mut within = E::splat_bits(u64::MAX);
+            for vector in vectors {
+                within = within.and(E::load(vector).abs_within(f64::MAX));
+            }
+            within.all_negative() && rest.iter().all(|x| x.is_finite())
+        }
+    }
+    dispatch(Finite(entries))
 }
 
 /// Inner indices with a nonzero entry in the smaller operand, if they are at most half of all.

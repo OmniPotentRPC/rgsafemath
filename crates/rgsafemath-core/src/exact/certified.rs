@@ -20,8 +20,9 @@
 //!
 //! Eight or sixteen columns of `B` form a strip. The rows of a strip are copied side by side,
 //! up to [`DEPTH`] of them at a time, and meet all rows of `A` in a block while they are in the
-//! cache. One or two columns would not fill the lanes. There, the lanes share the products of
-//! each output.
+//! cache. Some rows of `A` form a tile, and it leaves out the inner indices where all of them are
+//! zero. One or two columns would not fill the lanes. There, the lanes share the products of each
+//! output.
 
 use super::{DenseResidualError, ExactResidualEngine, SCAN_NS, Way, gemm_exact_core, is_finite};
 use crate::elem::exp_certified;
@@ -44,9 +45,10 @@ const ROWS: usize = 64;
 /// Vectors in a row of the widest strip.
 const WIDEST: usize = 2;
 
-/// Neighbouring entries whose zeros are the bits of one number. It has other bits as well, and
-/// they tell a number without any of these entries from a zero.
+/// Neighbouring entries whose zeros are the bits of one number, see [`live_bits`]. It has other
+/// bits as well, and they tell a number without any of these entries from a zero.
 const BITS: usize = 32;
+const _: () = assert!(DEPTH % BITS == 0);
 
 /// With fewer products for an output, one or two columns do without vectors.
 const FEW_PRODUCTS: usize = 16;
@@ -100,11 +102,50 @@ struct Block<'a> {
     work: &'a mut [[f64; 8]],
 }
 
-/// Vectors for the copy of a strip of a block with `rows` rows and `groups` groups of columns, and
-/// for its sums between two copies.
+/// Vectors for the [`live_bits`] of `rows` rows of `A`.
+fn live_len(rows: usize, k: usize) -> usize {
+    (rows * k.div_ceil(BITS)).div_ceil(8)
+}
+
+/// Vectors for the zeros of a block with `rows` rows and `groups` groups of columns, for the copy
+/// of a strip, and for its sums between two copies.
 fn work_len(rows: usize, k: usize, groups: usize) -> usize {
     let sums = if k > DEPTH { 3 * rows } else { 0 };
-    WIDEST.min(groups) * (k.min(DEPTH) + sums)
+    live_len(rows, k) + WIDEST.min(groups) * (k.min(DEPTH) + sums)
+}
+
+/// The places of the bits that are set in [`live_bits`], from the first one of that number.
+struct Places {
+    bits: u64,
+    first: usize,
+}
+
+impl Places {
+    /// For the numbers with index `word` of some rows.
+    #[inline(always)]
+    fn of<const R: usize>(rows: &[&[f64]; R], word: usize) -> Self {
+        let mut bits = 0;
+        for row in rows {
+            bits |= row[word].to_bits();
+        }
+        Self {
+            bits,
+            first: word * BITS,
+        }
+    }
+}
+
+impl Iterator for Places {
+    type Item = usize;
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        if self.bits == 0 {
+            return None;
+        }
+        let place = self.first + self.bits.trailing_zeros() as usize;
+        self.bits &= self.bits - 1;
+        Some(place)
+    }
 }
 
 /// Copies the start of `from`. After the end of it come zeros.
@@ -215,7 +256,8 @@ impl<'a> Product<'a> {
 /// The outputs where `R` rows of `A` from `row` on meet `C` groups of columns from `group` on.
 ///
 /// Adds their products for the inner indices `inner`. `strip` has the entries of `B`, with
-/// `stride` numbers from one row to the next. `sums` holds the sums until the next call, unless
+/// `stride` numbers from one row to the next, and `live` the [`live_bits`] of all rows of `A` from
+/// `row` on. `sums` holds the sums until the next call, unless
 /// it is the last one. That one writes the outputs to the first `columns` columns of `out`, which
 /// has `width` of them. Those without a certificate become [`OPEN`], and it returns whether there
 /// are any.
@@ -228,6 +270,7 @@ fn tile<E: Eight, const THREE: bool, const R: usize, const C: usize>(
     [row, group]: [usize; 2],
     inner: Range<usize>,
     (strip, stride): (&[f64], usize),
+    live: &[f64],
     sums: &mut [[f64; 8]],
     (out, [width, columns]): (&mut [f64], [usize; 2]),
 ) -> bool {
@@ -259,20 +302,25 @@ fn tile<E: Eight, const THREE: bool, const R: usize, const C: usize>(
         }
     }
 
-    let mut a = [&product.a[..0]; R];
-    for (r, a) in a.iter_mut().enumerate() {
-        *a = &product.a[(row + r) * product.k..][inner.clone()];
+    let words = product.k.div_ceil(BITS);
+    let (mut a, mut places) = ([&product.a[..0]; R], [&live[..0]; R]);
+    for (r, (a, places)) in a.iter_mut().zip(&mut places).enumerate() {
+        *a = &product.a[(row + r) * product.k..][..inner.end];
+        *places = &live[r * words..][..words];
     }
-    for (t, row) in strip.chunks(stride).take(inner.len()).enumerate() {
-        let row: &[[f64; 8]; C] = row.as_chunks().0.first_chunk().unwrap();
-        let mut b = [E::splat(0.0); C];
-        for (b, row) in b.iter_mut().zip(row) {
-            *b = E::load(row);
-        }
-        for (now, a) in now.iter_mut().zip(&a) {
-            let a = E::splat(a[t]);
-            for (now, b) in now.iter_mut().zip(&b) {
-                *now = now.add_product(a, *b);
+    for word in inner.start / BITS..inner.end.div_ceil(BITS) {
+        for t in Places::of(&places, word) {
+            let row = &strip[(t - inner.start) * stride..];
+            let row: &[[f64; 8]; C] = row.as_chunks().0.first_chunk().unwrap();
+            let mut b = [E::splat(0.0); C];
+            for (b, row) in b.iter_mut().zip(row) {
+                *b = E::load(row);
+            }
+            for (now, a) in now.iter_mut().zip(&a) {
+                let a = E::splat(a[t]);
+                for (now, b) in now.iter_mut().zip(&b) {
+                    *now = now.add_product(a, *b);
+                }
             }
         }
     }
@@ -349,6 +397,25 @@ fn in_a_lane(k: usize, vectors: usize) -> usize {
 }
 
 impl Block<'_> {
+    /// How many rows there are, and how many numbers have the [`live_bits`] of one of them.
+    #[inline(always)]
+    fn sizes(&self) -> [usize; 2] {
+        [self.out.len() / self.width, self.product.k.div_ceil(BITS)]
+    }
+
+    /// Writes the [`live_bits`] of all rows of `A` to the start of `work`.
+    #[inline(always)]
+    fn find_zeros(&mut self) {
+        let ([count, words], k) = (self.sizes(), self.product.k);
+        let a = &self.product.a[self.first_row * k..][..count * k];
+        let live = self.work.as_flattened_mut().chunks_exact_mut(words);
+        for (live, row) in live.zip(a.chunks_exact(k)) {
+            for (live, some) in live.iter_mut().zip(row.chunks(BITS)) {
+                *live = live_bits(some);
+            }
+        }
+    }
+
     /// Computes the outputs in the `C` groups of columns from `group` on, `R` rows at a time, as
     /// [`tile`] does.
     #[inline(always)]
@@ -357,10 +424,12 @@ impl Block<'_> {
         group: usize,
     ) -> bool {
         let Product { b, k, n, .. } = *self.product;
-        let count = self.out.len() / self.width;
+        let [count, words] = self.sizes();
         let at = self.first_group + group;
         let whole = 8 * (at + C) <= n;
-        let (copy, sums) = self.work.split_at_mut(C * k.min(DEPTH));
+        let (live, work) = self.work.split_at_mut(live_len(count, k));
+        let (copy, sums) = work.split_at_mut(C * k.min(DEPTH));
+        let live = live.as_flattened();
         let mut open = false;
         for start in (0..k).step_by(DEPTH) {
             let inner = start..k.min(start + DEPTH);
@@ -382,12 +451,12 @@ impl Block<'_> {
                 let place = [self.first_row + i, at];
                 let out = (&mut self.out[i * self.width + 8 * group..], sizes);
                 let sums = sums.get_mut(3 * C * i..).unwrap_or_default();
-                let (product, inner) = (self.product, inner.clone());
+                let (product, inner, live) = (self.product, inner.clone(), &live[i * words..]);
                 if count - i >= R {
-                    open |= tile::<E, THREE, R, C>(product, place, inner, strip, sums, out);
+                    open |= tile::<E, THREE, R, C>(product, place, inner, strip, live, sums, out);
                     i += R;
                 } else {
-                    open |= tile::<E, THREE, 1, C>(product, place, inner, strip, sums, out);
+                    open |= tile::<E, THREE, 1, C>(product, place, inner, strip, live, sums, out);
                     i += 1;
                 }
             }
@@ -397,6 +466,7 @@ impl Block<'_> {
 
     #[inline(always)]
     fn strips<E: Eight, const THREE: bool, const R: usize, const C: usize>(&mut self) -> bool {
+        self.find_zeros();
         let groups = self.width.div_ceil(8);
         let mut open = false;
         for group in (0..groups / C * C).step_by(C) {
@@ -476,26 +546,23 @@ impl Block<'_> {
     #[inline(always)]
     fn second_pass<E: Eight>(&mut self) -> bool {
         let Product { a, b, k, n, .. } = *self.product;
-        let count = self.out.len() / self.width;
-        let words = k.div_ceil(BITS);
-        // A copy of eight columns of `B`, the places of its zeros, and those of the rows of `A`.
-        let len = k + words + (count * words).div_ceil(8);
+        let [count, words] = self.sizes();
+        if n <= 2 {
+            self.find_zeros();
+        }
+        let (live, work) = self.work.split_at_mut(live_len(count, k));
+        let live = live.as_flattened();
+        // A copy of eight columns of `B`, and the places of its zeros.
         let mut more = Vec::new();
-        let work = if len <= self.work.len() {
-            &mut *self.work
+        let work = if k + words <= work.len() {
+            work
         } else {
-            more.resize(len, [0.0; 8]);
+            more.resize(k + words, [0.0; 8]);
             &mut more
         };
         let (copy, work) = work.split_at_mut(k);
-        let (zeros, live) = work.split_at_mut(words);
-        let live = live.as_flattened_mut();
+        let zeros = &mut work[..words];
         let a = &a[self.first_row * k..][..count * k];
-        for (live, row) in live.chunks_exact_mut(words).zip(a.chunks_exact(k)) {
-            for (live, some) in live.iter_mut().zip(row.chunks(BITS)) {
-                *live = live_bits(some);
-            }
-        }
 
         let mut open = false;
         for first in (0..self.width).step_by(8) {
@@ -534,7 +601,8 @@ impl Block<'_> {
                 let place = [self.first_row + i, self.first_group + first / 8];
                 let entries = self.product.entries(place);
                 let c = E::load(&entries);
-                let key = reached::<E>(&live[i * words..][..words], zeros).abs() + c.abs();
+                let live = &live[i * words..][..words];
+                let key = reached::<E>(live, zeros).abs() + c.abs();
                 now = now.zero_where_below(key, f64::from_bits(1));
                 if now.agree(now).1 {
                     let row = &a[i * k..][..k];
@@ -547,6 +615,7 @@ impl Block<'_> {
                     let of_c = inverse_digits(core::iter::once(&entries));
                     let inverse = E::splat(of_a[0]) * E::load(&of_b) + E::load(&of_c);
                     let scale = self.product.scale::<E, true>(place, c);
+                    let row = (row, live);
                     let ends = eight_sums(row, (strip, stride), c, scale.unless_exact(inverse));
                     // An output that is a number already is the same one.
                     now = now.and(self.product.agree(ends).0);
@@ -645,19 +714,21 @@ fn inverse_digits<'a, const N: usize>(rows: impl Iterator<Item = &'a [f64; N]>) 
 
 /// Both ends of eight neighbouring sums in three parts, less `c`. An entry of the row `a` of `A`
 /// meets the first eight numbers in a row of `strip`, which has `stride` numbers from one row to
-/// the next.
+/// the next. `live` has the [`live_bits`] of `a`.
 #[inline(always)]
 fn eight_sums<E: Eight>(
-    a: &[f64],
+    (a, live): (&[f64], &[f64]),
     (strip, stride): (&[f64], usize),
     c: E,
     scale: Scale<E>,
 ) -> [E; 2] {
     let mut sum = Raised::<E, true>::new(scale).add_product(c, E::splat(-1.0));
-    for (a, strip) in a.chunks(DEPTH).zip(strip.chunks(DEPTH * stride)) {
-        sum = sum.settle();
-        for (&a, b) in a.iter().zip(strip.chunks(stride)) {
-            sum = sum.add_product(E::splat(a), E::load(first_eight(b)));
+    for word in 0..live.len() {
+        if word % (DEPTH / BITS) == 0 {
+            sum = sum.settle();
+        }
+        for t in Places::of(&[live], word) {
+            sum = sum.add_product(E::splat(a[t]), E::load(first_eight(&strip[t * stride..])));
         }
     }
     sum.ends(scale)
@@ -666,10 +737,16 @@ fn eight_sums<E: Eight>(
 /// [`eight_sums`] with a bound from the errors themselves. It is good for outputs far below the
 /// largest factors, but not for zeros.
 #[inline(always)]
-fn small_sums<E: Eight>(a: &[f64], (strip, stride): (&[f64], usize), c: E) -> [E; 2] {
+fn small_sums<E: Eight>(
+    (a, live): (&[f64], &[f64]),
+    (strip, stride): (&[f64], usize),
+    c: E,
+) -> [E; 2] {
     let mut sum = Acc::<E, true>::new(E::splat(0.0) - c);
-    for (&a, b) in a.iter().zip(strip.chunks(stride)) {
-        sum = sum.add_product(E::splat(a), E::load(first_eight(b)));
+    for word in 0..live.len() {
+        for t in Places::of(&[live], word) {
+            sum = sum.add_product(E::splat(a[t]), E::load(first_eight(&strip[t * stride..])));
+        }
     }
     sum.ends(a.len() + 1, underflow(a.len(), 0.0))
 }
@@ -916,13 +993,17 @@ impl Product<'_> {
 }
 
 /// Nanoseconds that the first pass is expected to take on one core, with sums of three parts if
-/// there is an entry of `C` for each output.
-fn first_pass_ns(sizes: [usize; 3], three: bool) -> f64 {
+/// there is an entry of `C` for each output. `share` is the part of the entries of `A` that are not
+/// zero.
+fn first_pass_ns(sizes: [usize; 3], share: f64, three: bool) -> f64 {
     let [m, k, n] = sizes.map(|size| size as f64);
     let (costs, lanes) = if sizes[2] <= 2 {
         (DOT_COSTS, n)
     } else {
-        (COSTS, (8 * sizes[2].div_ceil(8)) as f64)
+        // Some rows of `A` have to be zero in the same place.
+        let zero = (1.0 - share) * (1.0 - share);
+        let live = 1.0 - if three { zero } else { zero * zero };
+        (COSTS, live * (8 * sizes[2].div_ceil(8)) as f64)
     };
     let [each, output] = costs[usize::from(three)];
     (each * lanes * m + ENTRY_NS * (m + n)) * k + output * m * n
@@ -932,21 +1013,26 @@ fn first_pass_ns(sizes: [usize; 3], three: bool) -> f64 {
 /// way for these sizes.
 pub(crate) fn beats_a_scan(sizes: [usize; 3], three: bool) -> bool {
     let [m, k, n] = sizes.map(|size| size as f64);
-    fused() && first_pass_ns(sizes, three) <= SCAN_NS * k * (m + n)
+    fused() && first_pass_ns(sizes, 1.0, three) <= SCAN_NS * k * (m + n)
 }
 
-/// Nanoseconds that [`product`] or [`residual`] is expected to take on one core if `products`
-/// pairs of entries are both not zero, or infinity on a CPU where it does not run.
-pub(crate) fn expected_ns(sizes: [usize; 3], products: f64, three: bool) -> f64 {
+/// Nanoseconds that [`product`] or [`residual`] is expected to take on one core, or infinity on a
+/// CPU where it does not run. `numbers` counts the products and the entries of `A` that are not
+/// zero.
+pub(crate) fn expected_ns(sizes: [usize; 3], numbers: [usize; 2], three: bool) -> f64 {
     if !fused() {
         return f64::INFINITY;
     }
-    let [m, _, n] = sizes.map(|size| size as f64);
+    let [m, k, n] = sizes.map(|size| size as f64);
+    let [products, entries] = numbers.map(|count| count as f64);
     // The share of outputs that a product reaches, if the zeros are in random places. The others
-    // cost time together with their seven neighbours.
+    // cost time together with their seven neighbours. With few products, many outputs are also
+    // too small for the first pass.
     let one = 1.0 - exp_certified(-products / (m * n));
     let four = one * one * one * one;
-    first_pass_ns(sizes, three) + EMPTY_NS * (1.0 - four * four) * m * (n / 8.0).ceil()
+    let again = EMPTY_NS + entries / m;
+    first_pass_ns(sizes, entries / (m * k), three)
+        + again * (1.0 - four * four) * m * (n / 8.0).ceil()
 }
 
 /// `A B` with each output correctly rounded, or `false` if the exact engine is the better choice.
@@ -1016,7 +1102,7 @@ fn certify(
     let Some(product) = product else {
         return Ok(false);
     };
-    let ns = first_pass_ns([m, k, n], c.is_some());
+    let ns = first_pass_ns([m, k, n], 1.0, c.is_some());
     if product.compute(out, ns, work) {
         product.settle(out)?;
     }
@@ -1223,7 +1309,7 @@ mod tests {
         // For `A B`, for `C - A B` with the rounded product, with any `C` and with zeros: how many
         // outputs the first and the second pass decide, and how many both leave open.
         let mut counts = [[[0; 3]; KINDS]; 4];
-        for case in 0..36 * KINDS {
+        for case in 0..60 * KINDS {
             let mut pick = |from: &[usize]| from[(bits.next() % from.len() as u64) as usize];
             let m = pick(&[1, 2, 3, 4, 5, 8, 9]);
             let k = pick(&[2, 3, 4, 7, 15, 16, 33, 127, 256, 257, 520]);
@@ -1456,7 +1542,7 @@ mod tests {
                     first_group: 0,
                     width: 4,
                     out: &mut out,
-                    work: &mut [],
+                    work: &mut [[0.0; 8]; 8],
                 };
                 assert!(block.second_pass::<E>());
                 out
@@ -1488,8 +1574,9 @@ mod tests {
     fn outputs_without_a_product_add_to_the_expected_time() {
         let sizes = [64, 100, 60];
         let [m, k, n] = sizes.map(|size| size as f64);
-        let first = first_pass_ns(sizes, false);
-        let ns = |share: f64| expected_ns(sizes, share * m * k * n, false);
+        let first = first_pass_ns(sizes, 1.0, false);
+        let some = |share: f64, all: f64| (share * all) as usize;
+        let ns = |share: f64| expected_ns(sizes, [some(share, m * k * n), 64 * 100], false);
         if !fused() {
             assert_eq!(ns(1.0), f64::INFINITY);
             return;
@@ -1497,7 +1584,10 @@ mod tests {
         assert!((ns(1.0) / first - 1.0).abs() < 1e-9);
         assert!(ns(0.01) > ns(0.1) && ns(0.1) > ns(0.2));
         // Without any product, this is so in all eight groups of columns.
-        assert!((ns(0.0) - first - EMPTY_NS * m * 8.0).abs() < 1e-6 * first);
+        assert!((ns(0.0) - first - (EMPTY_NS + k) * m * 8.0).abs() < 1e-6 * first);
+        // Zeros of `A` save products.
+        let sparse = |share| expected_ns(sizes, [64 * 100 * 60, some(share, m * k)], false);
+        assert!(sparse(0.1) < 0.6 * first && sparse(0.6) < first);
     }
 
     /// Blocks of rows and of columns, on as many threads as there are.

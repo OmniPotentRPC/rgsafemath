@@ -2627,7 +2627,7 @@ fn auto_product_into(
     {
         let bits = statistics.lattice().1 as u32;
         let channels = channels_for_bits(bits);
-        let phis = exact_product_features(sizes, statistics.products(), bits, channels);
+        let phis = exact_product_features(sizes, statistics.numbers(), bits, channels);
         let low_byte = || {
             let plan = plan_output_lattice(a, b, m, k, n);
             plan.is_ok_and(|plan| prefers_sparse_low_byte(a, b, m, k, n, &plan))
@@ -2656,17 +2656,18 @@ fn auto_product_into(
     Ok(())
 }
 
-/// What the dispatcher learns from about a product, for each arm.
+/// What the dispatcher learns from about a product, for each arm. `numbers` counts the products
+/// and the entries of `A` that are not zero.
 #[cfg(feature = "std")]
 fn exact_product_features(
     sizes: [usize; 3],
-    active_products: usize,
+    numbers: [usize; 2],
     bit_width: u32,
     channels: usize,
 ) -> ArmFeatures {
     let [m, k, n] = sizes;
-    let phi = context_features(m, k, n, active_products, bit_width, channels);
-    arm_features(phi, certified_ns(sizes, active_products as f64, false))
+    let phi = context_features(m, k, n, numbers[0], bit_width, channels);
+    arm_features(phi, certified_ns(sizes, numbers, false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2685,8 +2686,9 @@ fn execute_planned_product_into(
             odd_lattice_channel_count(&plan.bound_limbs, plan.bound_saturated, plan.bit_width)
                 .unwrap_or(0);
         let crt_eligible = channels > 0;
-        let phis =
-            exact_product_features([m, k, n], plan.active_products, plan.bit_width, channels);
+        let entries = a.iter().filter(|&&x| x != 0.0).count();
+        let numbers = [plan.active_products, entries];
+        let phis = exact_product_features([m, k, n], numbers, plan.bit_width, channels);
         let arm = crate::dispatch::global_dispatcher_select_for(phis, crt_eligible, || {
             prefers_sparse_low_byte(a, b, m, k, n, plan)
         });

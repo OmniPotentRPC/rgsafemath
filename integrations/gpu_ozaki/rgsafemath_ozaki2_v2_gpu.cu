@@ -107,9 +107,14 @@ __host__ __device__ __forceinline__ double d_add_rn(double a, double b) {
 #endif
 }
 
+// The sum rounded down, and rounded up. The HIP headers declare __dadd_rd and
+// __dadd_ru only under a macro that a source file cannot set in time, so this
+// calls the functions behind them.
 __host__ __device__ __forceinline__ double d_add_rd(double a, double b) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
   return __dadd_rd(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+  return __ocml_add_rtn_f64(a, b);
 #else
   double s = a + b;
   double bb = s - a;
@@ -119,25 +124,15 @@ __host__ __device__ __forceinline__ double d_add_rd(double a, double b) {
 }
 
 __host__ __device__ __forceinline__ double d_add_ru(double a, double b) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__)
   return __dadd_ru(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+  return __ocml_add_rtp_f64(a, b);
 #else
   double s = a + b;
   double bb = s - a;
   double e = (a - (s - bb)) + (b - bb);
   return (e > 0.0) ? std::nextafter(s, INFINITY) : s;
-#endif
-}
-
-__host__ __device__ __forceinline__ double d_add_rz(double a, double b) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-  return __dadd_rz(a, b);
-#else
-  double s = a + b;
-  double bb = s - a;
-  double e = (a - (s - bb)) + (b - bb);
-  if ((s > 0.0 && e < 0.0) || (s < 0.0 && e > 0.0)) return std::nextafter(s, 0.0);
-  return s;
 #endif
 }
 

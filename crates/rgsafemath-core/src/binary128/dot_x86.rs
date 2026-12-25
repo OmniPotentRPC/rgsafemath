@@ -228,6 +228,16 @@ fn span_anchor(x: &[Binary128], y: &[Binary128], n: usize) -> Option<i32> {
 /// `true` when a few lanes already show that the IFMA window cannot own the dot.
 /// A `false` return still has to run the window, which rejects the rest of the vector.
 pub(super) fn sample_span_exceeds(x: &[Binary128], y: &[Binary128]) -> bool {
+    sample_span_above(x, y, SPAN_LIMIT)
+}
+
+/// `true` when a few lanes already leave the scalar 384-bit window.
+/// The scalar window rejects a shift of 384 or more.
+pub(super) fn sample_window_exceeds(x: &[Binary128], y: &[Binary128]) -> bool {
+    sample_span_above(x, y, 383)
+}
+
+fn sample_span_above(x: &[Binary128], y: &[Binary128], limit: i32) -> bool {
     let n = x.len().min(y.len());
     if n == 0 {
         return true;
@@ -240,7 +250,7 @@ pub(super) fn sample_span_exceeds(x: &[Binary128], y: &[Binary128]) -> bool {
         };
         min_l = min_l.min(lsb);
         max_l = max_l.max(lsb);
-        if max_l.saturating_sub(min_l) > SPAN_LIMIT {
+        if max_l.saturating_sub(min_l) > limit {
             return true;
         }
     }

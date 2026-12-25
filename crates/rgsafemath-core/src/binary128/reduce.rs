@@ -816,6 +816,19 @@ pub(super) fn dot4_exact(
     if let Some(out) = unit_dot4(row, cols, opts) {
         return out;
     }
+    // A sample wider than 383 bits cannot fit the scalar window.
+    // The cluster owns that dot, and a later narrow column is unaffected.
+    #[cfg(target_arch = "x86_64")]
+    if cols
+        .iter()
+        .all(|col| super::dot_x86::sample_window_exceeds(row, col))
+    {
+        let mut out = [Binary128::ZERO; 4];
+        for j in 0..4 {
+            out[j] = dot_one(row, cols[j], 1, n, opts);
+        }
+        return out;
+    }
     let mut wins = [Window::new(), Window::new(), Window::new(), Window::new()];
     let mut failed = [false; 4];
     for (p, a) in row.iter().copied().enumerate() {
@@ -1572,6 +1585,7 @@ fn cluster_dot(
     cluster_round(&mut bins, anchor, skipped, flags, len, opts)
 }
 
+#[inline(always)]
 fn cluster_add(
     bins: &mut [i64; CLUSTER_BINS],
     anchor: i32,
@@ -1612,19 +1626,18 @@ fn cluster_add(
     true
 }
 
+#[inline(always)]
 fn cluster_acc(bin: &mut i64, term: i64, sign: u32) -> bool {
-    let next = if sign == 0 {
-        bin.checked_add(term)
+    let (next, overflowed) = if sign == 0 {
+        bin.overflowing_add(term)
     } else {
-        bin.checked_sub(term)
+        bin.overflowing_sub(term)
     };
-    match next {
-        Some(value) => {
-            *bin = value;
-            true
-        }
-        None => false,
+    if overflowed {
+        return false;
     }
+    *bin = next;
+    true
 }
 
 fn cluster_norm(bins: &mut [i64; CLUSTER_BINS]) -> bool {

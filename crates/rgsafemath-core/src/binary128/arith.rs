@@ -1447,8 +1447,8 @@ mod fast_fma_tests {
             acc = fma_mode(x, y, acc, RoundMode::NearestEven);
             assert_eq!(got, acc);
         }
-        #[cfg(target_arch = "x86_64")]
-        {
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        if std::is_x86_feature_detected!("bmi2") {
             let mut cols = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
             let mut row = Vec::new();
             let mut state = 9u64;

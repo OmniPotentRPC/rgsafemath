@@ -249,6 +249,8 @@ All notable changes to `rgsafemath` will be documented in this file.
   The same holds for `Sum2`, `Neumaier`, `sum_k`, `dot_k`, `fab_sum`, `comp_horner`, `comp_clenshaw`, `gemv_dot2`, `gemm_dot2`, `dot2_rows`, `csr_dot2_residual`, the compensated binary128 reductions, and the Highway and CUDA kernels.
   `frame_sum`, `frame_centroid` and the frame covariances follow the same rule.
   Finite results keep their bits.
+  WebAssembly and WebGPU users get the new values too, also from `rgsafemath.webgpu.sum2` and `rgsafemath.webgpu.dot2`.
+  `sum2([1e308, 1e308])` was NaN with the bits `0xfff8000000000000` there and is infinity, `0x7ff0000000000000`.
 
 
 ## [0.13.0] - 2026-12-24

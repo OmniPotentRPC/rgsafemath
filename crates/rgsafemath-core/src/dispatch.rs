@@ -131,32 +131,27 @@ pub struct BayesianDispatcher {
 }
 
 impl BayesianDispatcher {
-    /// Cold start from the topology this build can see.
+    /// Cold start, the same on every CPU.
+    ///
+    /// Both engines run the same scalar code everywhere, and the contexts of the other arms
+    /// already contain what the vector instructions of the CPU save. A slower CPU shows in the
+    /// first times. The arms that were not timed yet then seem cheaper, and so they get a try.
     #[must_use]
     pub fn new(policy: DispatchPolicy) -> Self {
-        Self::from_topology(policy, &active_topology())
-    }
-
-    /// Cold start from an explicit topology (tests and `no_std`).
-    #[must_use]
-    pub fn from_topology(policy: DispatchPolicy, topo: &HardwareTopology) -> Self {
-        let scale: f64 = if topo.has_avx512f {
-            1.0
-        } else if topo.has_avx2 || topo.has_fma {
-            1.45
-        } else if topo.has_neon {
-            1.55
-        } else {
-            2.2
-        };
-        let ln_scale = ln_f64(scale);
         Self {
-            arms: COLD_START.map(|mut mu| {
-                mu[0] += ln_scale;
-                ArmPosterior::new(mu)
-            }),
+            arms: COLD_START.map(ArmPosterior::new),
             policy,
         }
+    }
+
+    /// The same as [`Self::new`].
+    #[deprecated(
+        since = "0.14.0",
+        note = "the cold start does not depend on the topology, so call `new`"
+    )]
+    #[must_use]
+    pub fn from_topology(policy: DispatchPolicy, _topology: &HardwareTopology) -> Self {
+        Self::new(policy)
     }
 
     pub fn set_policy(&mut self, policy: DispatchPolicy) {

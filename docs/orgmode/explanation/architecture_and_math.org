@@ -389,8 +389,9 @@ Selection uses the detected ISA, not the compiler =-C target-cpu=.
 
 =ExactGemmSelect::Auto= first looks at 64 entries of each operand.
 They tell about how many zeros there are.
-A small product has its certificates before a dispatcher could choose.
-It never asks one, and neither does one with at most 16 outputs.
+A product with at most 16 outputs never asks a dispatcher.
+Neither does a small one, unless that sample has no nonzero product.
+Its certificates take less time than the choice.
 With =std=, all others query =BayesianDispatcher=.
 The 64 entries often show that certificates should be the fastest way.
 Then the dispatcher decides without a scan of the operands.
@@ -409,7 +410,7 @@ Here =dense= and =packed= are the expected times of the two engines.
 They are the ones that =Auto= of =gemm_exact_residual= compares.
 The time of the certificates takes the place of =dense= where it is shorter.
 For a CRT arm, the expected time of that arm does.
-It depends on the vector instructions of the CPU.
+Both depend on the vector instructions of the CPU.
 The size of the L2 cache comes from a short probe that reads sysfs.
 It does not load =libhwloc=, which takes 80 to 300 ms on a machine with 256
 hardware threads.
@@ -417,7 +418,8 @@ The reward is =ln(elapsed_ns)=.
 Each arm keeps a 6-coefficient Gaussian posterior.
 Updates use one rank-1 Sherman-Morrison step with no heap traffic.
 A dominance guard drops any arm worse than the best mean by over =ln(1.8)=.
-The posteriors start from a calibration.
+The posteriors start from a calibration, the same on every CPU.
+Both engines run the same scalar code everywhere.
 =examples/exact_gemm_arms.rs= times the arms on 252 products, on one core of a
 Ryzen 9 9950X.
 The times are in =benchmarks/results/exact_gemm_arms_9950x.tsv=.

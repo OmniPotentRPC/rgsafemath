@@ -119,6 +119,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 - The factor behind `spd_solve_refine` and the refinement of eigenpairs takes eight rows and eight columns at a time, with the same bits.
 - With the automatic backend, the dispatcher and the engine share one scan of the operands.
   There is none where a sample of the entries shows that certificates should be the fastest way.
+- `BayesianDispatcher` starts from the same expected times on every CPU.
+  It multiplied them by up to 2.2 on a CPU without AVX-512, although the engines run the same code there.
+  With such a start it could stay with the slower engine.
 - The scan finds the exact last digit of a set of entries, also where that is a power of two.
 - The Python bindings build with PyO3 0.30 and the `numpy` crate 0.30.
   Rust 1.101 cannot compile the `numpy` crate 0.26 to 0.28 for 64-bit Windows.
@@ -181,6 +184,9 @@ All notable changes to `rgsafemath` will be documented in this file.
   Other inputs keep the existing short path.
 - **Functions of two and more arguments (`statistics`):**
   - `ln_beta_certified`, `beta_inc_certified`, `student_t_sf_certified`, `student_t_cdf_certified`, and `student_t_quantile_certified` are compiled once. Every call used to put a copy of the function into the program, of 100 kB for `beta_inc_certified` and `student_t_quantile_certified`. A further call now takes less than 100 bytes. The bits stay the same.
+
+### Deprecated
+- `BayesianDispatcher::from_topology` is the same as `BayesianDispatcher::new`, because the topology no longer changes the start.
 
 ### Fixed
 - A wide reproducible binary128 dot uses the full bin array when it drops a

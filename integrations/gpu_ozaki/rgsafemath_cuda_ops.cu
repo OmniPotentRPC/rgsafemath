@@ -3,8 +3,8 @@
 //
 // Device-resident CUDA kernels for rgsafemath (PyTorch & JAX GPU frontends).
 // Zero host transfers. Launches stay on the caller stream: no device
-// synchronize and no cudaMemcpy. Multi-block partials use cudaMallocAsync
-// and cudaFreeAsync on that same stream. Compiled with `--fmad=false`
+// synchronize and no cudaMemcpy. Multi-block partials are allocated and
+// freed in the order of that same stream. Compiled with `--fmad=false`
 // to preserve exact IEEE-754 EFT boundaries.
 //
 // Build:
@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <vector>
 
 namespace {
 
@@ -27,15 +29,19 @@ static constexpr int kReproBlock = 256;
 // ---------------------------------------------------------------------------
 // Exact sums and dot products, rounded once
 //
-// An accumulator has the value of the sum of limb[i] 2^(32 i - 2148), which holds
-// every product of two binary64 numbers without an error. A limb has 64 bits, so
-// an addition passes no carry on. Only the limbs of [lo, hi) are in use, five or
-// six of them for most data, and only they are cleared, merged and rounded.
-// All of this is integer arithmetic: the order of the terms and the number of
-// threads do not change the result.
+// An accumulator has the value of the sum of digit[i] 2^(53 i - 2148), which holds
+// every product of two binary64 numbers without an error. A digit is a signed number
+// of 64 bits, so a thousand terms go in before the carries have to be passed on.
+// Only the digits of [lo, hi) are in use, four or five of them for most data, and
+// only they are cleared, merged and rounded. All of this is integer arithmetic: the
+// order of the terms and the number of threads do not change the result.
 // ---------------------------------------------------------------------------
-static constexpr int kLimbs = 132;
-static constexpr int kLimbExp = -2148;
+static constexpr int kDigitBits = 53;
+static constexpr int64_t kDigitMask = (1LL << kDigitBits) - 1;
+static constexpr int kDigits = 84;
+static constexpr int kLowestExp = -2148;
+static constexpr int kTermsPerCarry = 1000;
+static constexpr bool kWindowed = true;
 
 static constexpr uint32_t kSawNan = 1u << 0;
 static constexpr uint32_t kSawPosInf = 1u << 1;
@@ -44,43 +50,66 @@ static constexpr uint32_t kSawNegZero = 1u << 3;
 static constexpr uint32_t kSawPosZeroOrNonzero = 1u << 4;
 
 struct ExactSum {
-    int64_t limb[kLimbs];
+    int64_t digit[kDigits];
     int lo;
     int hi;
     uint32_t flags;
 };
 
 __device__ __forceinline__ void clear(ExactSum &a) {
-    a.lo = kLimbs;
+    a.lo = kDigits;
     a.hi = 0;
     a.flags = 0u;
 }
 
-// Takes the limbs [lo, hi) into use, lo < hi.
+// Takes the digits [lo, hi) into use, lo < hi.
 __device__ __forceinline__ void cover(ExactSum &a, int lo, int hi) {
     if (a.lo >= a.hi) a.lo = a.hi = lo;
-    while (a.lo > lo) a.limb[--a.lo] = 0;
-    while (a.hi < hi) a.limb[a.hi++] = 0;
+    while (a.lo > lo) a.digit[--a.lo] = 0;
+    while (a.hi < hi) a.digit[a.hi++] = 0;
 }
 
-// Adds w 2^(bit - 2148) or its negative. w has W words, of which the last is 0.
+// Adds W digits of magnitude below 2^53 from digit `at` on. The digit above them
+// comes into use for the carries.
 template <int W>
-__device__ __forceinline__ void add_words(
-    ExactSum &a, const uint32_t (&w)[W], uint32_t bit, bool negative) {
-    const int at = static_cast<int>(bit >> 5);
-    if (at < a.lo || at + W > a.hi) cover(a, at, at + W);
-    // -v = ~v + 1 in two's complement. Its words below the last one count as
-    // unsigned numbers, the last one as a signed number.
-    const uint32_t flip = negative ? ~0u : 0u;
-    uint32_t below = 0u;
+__device__ __forceinline__ void add_digits(ExactSum &a, const int64_t (&t)[W], int at) {
+    if (at < a.lo || at + W >= a.hi) cover(a, at, at + W + 1);
 #pragma unroll
-    for (int j = 0; j < W; ++j) {
-        const uint32_t v = __funnelshift_l(below, w[j], bit) ^ flip;
-        below = w[j];
-        const int64_t part = (j + 1 < W) ? static_cast<int64_t>(static_cast<uint64_t>(v))
-                                         : static_cast<int64_t>(static_cast<int32_t>(v));
-        a.limb[at + j] += (j == 0) ? part + static_cast<int64_t>(flip & 1u) : part;
+    for (int j = 0; j < W; ++j) a.digit[at + j] += t[j];
+}
+
+// Passes the carries on. Every digit but the top one is in [0, 2^53) afterwards.
+__device__ __forceinline__ void pass_carries(ExactSum &a) {
+    for (int i = a.lo; i + 1 < a.hi; ++i) {
+        a.digit[i + 1] += a.digit[i] >> kDigitBits;
+        a.digit[i] &= kDigitMask;
     }
+}
+
+// W + 1 digits of a sum in registers, the lowest of them at `bit`. A term has W
+// digits, so all terms that end in one of the two lowest digits go in here.
+template <int W>
+struct Window {
+    int64_t digit[W + 1];
+    int bit;
+};
+static constexpr int kNoWindow = 1 << 20;
+
+// Moves the digits of the window to those in memory.
+template <int W>
+__device__ __forceinline__ void flush(ExactSum &a, Window<W> &w) {
+    if (w.bit == kNoWindow) return;
+    int64_t t[W + 2];
+    int64_t carry = 0;
+#pragma unroll
+    for (int j = 0; j <= W; ++j) {
+        carry += w.digit[j];
+        t[j] = carry & kDigitMask;
+        carry >>= kDigitBits;
+        w.digit[j] = 0;
+    }
+    t[W + 1] = carry;
+    add_digits(a, t, w.bit / kDigitBits);
 }
 
 __device__ __forceinline__ void add_not_finite(ExactSum &a, double x) {
@@ -89,17 +118,22 @@ __device__ __forceinline__ void add_not_finite(ExactSum &a, double x) {
 
 // Adds x, or x y for a dot product.
 template <bool kDot>
-__device__ __forceinline__ void add_term(ExactSum &a, double x, double y) {
+__device__ __forceinline__ void add_term(ExactSum &a, Window<kDot ? 3 : 2> &w, double x, double y) {
+    // The magnitude is lo + 2^64 hi in units of 2^(bit - 2148).
     const uint32_t xh = static_cast<uint32_t>(__double2hiint(x));
     const uint32_t xl = static_cast<uint32_t>(__double2loint(x));
     const uint32_t ex = (xh >> 20) & 0x7ffu;
     const uint32_t mx = (xh & 0xfffffu) | ((ex != 0u) ? 0x100000u : 0u);
+    uint64_t lo;
+    uint64_t hi = 0ULL;
+    int bit;
+    bool negative;
     if constexpr (kDot) {
         const uint32_t yh = static_cast<uint32_t>(__double2hiint(y));
         const uint32_t yl = static_cast<uint32_t>(__double2loint(y));
         const uint32_t ey = (yh >> 20) & 0x7ffu;
         const uint32_t my = (yh & 0xfffffu) | ((ey != 0u) ? 0x100000u : 0u);
-        const bool negative = ((xh ^ yh) >> 31) != 0u;
+        negative = ((xh ^ yh) >> 31) != 0u;
         if (ex == 0x7ffu || ey == 0x7ffu) {
             add_not_finite(a, __dmul_rn(x, y));
             return;
@@ -108,16 +142,13 @@ __device__ __forceinline__ void add_term(ExactSum &a, double x, double y) {
             a.flags |= negative ? kSawNegZero : kSawPosZeroOrNonzero;
             return;
         }
-        a.flags |= kSawPosZeroOrNonzero;
         const uint64_t p0 = static_cast<uint64_t>(xl) * yl;
         const uint64_t p1 = static_cast<uint64_t>(xl) * my + static_cast<uint64_t>(mx) * yl + (p0 >> 32);
-        const uint64_t p2 = static_cast<uint64_t>(mx) * my + (p1 >> 32);
-        const uint32_t w[5] = {static_cast<uint32_t>(p0), static_cast<uint32_t>(p1),
-                               static_cast<uint32_t>(p2), static_cast<uint32_t>(p2 >> 32), 0u};
-        // The last bits of x and y count 2^(max(ex, 1) - 1075) and 2^(max(ey, 1) - 1075).
-        add_words(a, w, max(ex, 1u) + max(ey, 1u) - 2u, negative);
+        hi = static_cast<uint64_t>(mx) * my + (p1 >> 32);
+        lo = (p1 << 32) | static_cast<uint32_t>(p0);
+        bit = static_cast<int>(max(ex, 1u) + max(ey, 1u)) - 2;
     } else {
-        const bool negative = (xh >> 31) != 0u;
+        negative = (xh >> 31) != 0u;
         if (ex == 0x7ffu) {
             add_not_finite(a, x);
             return;
@@ -126,9 +157,58 @@ __device__ __forceinline__ void add_term(ExactSum &a, double x, double y) {
             a.flags |= negative ? kSawNegZero : kSawPosZeroOrNonzero;
             return;
         }
-        a.flags |= kSawPosZeroOrNonzero;
-        const uint32_t w[3] = {xl, mx, 0u};
-        add_words(a, w, max(ex, 1u) + 1073u, negative);
+        lo = (static_cast<uint64_t>(mx) << 32) | xl;
+        bit = static_cast<int>(max(ex, 1u)) + 1073;
+    }
+    a.flags |= kSawPosZeroOrNonzero;
+    // Two's complement of a negative term.
+    if (negative) {
+        lo = 0ULL - lo;
+        hi = ~hi + ((lo == 0ULL) ? 1ULL : 0ULL);
+    }
+
+    // The digits t of the term, shifted up by `shift` bits from digit `at`.
+    int at = 0;
+    int shift = 0;
+    bool second = false;
+    if constexpr (kWindowed) {
+        shift = bit - w.bit;
+        if (static_cast<unsigned int>(shift) >= 2u * kDigitBits) {
+            flush(a, w);
+            // bit / 53. Going up, the window keeps the digit below that of the term.
+            const int digit = (bit * 79138) >> 22;
+            w.bit = kDigitBits * ((shift > 0) ? digit - 1 : digit);
+            shift = bit - w.bit;
+        }
+        second = shift >= kDigitBits;
+        if (second) shift -= kDigitBits;
+    } else {
+        at = (bit * 79138) >> 22;
+        shift = bit - kDigitBits * at;
+    }
+    const int down = kDigitBits - shift;
+    const int64_t t0 = static_cast<int64_t>(lo << shift) & kDigitMask;
+    if constexpr (kDot) {
+        const uint64_t v = (lo >> down) | (hi << (64 - down));
+        const int64_t t1 = static_cast<int64_t>(v) & kDigitMask;
+        const int64_t t2 = static_cast<int64_t>((static_cast<uint64_t>(static_cast<int64_t>(hi) >> down) << 11) | (v >> kDigitBits));
+        if constexpr (kWindowed) {
+            w.digit[0] += second ? 0 : t0;
+            w.digit[1] += second ? t0 : t1;
+            w.digit[2] += second ? t1 : t2;
+            w.digit[3] += second ? t2 : 0;
+        } else {
+            add_digits(a, {t0, t1, t2}, at);
+        }
+    } else {
+        const int64_t t1 = static_cast<int64_t>(lo) >> down;
+        if constexpr (kWindowed) {
+            w.digit[0] += second ? 0 : t0;
+            w.digit[1] += second ? t0 : t1;
+            w.digit[2] += second ? t1 : 0;
+        } else {
+            add_digits(a, {t0, t1}, at);
+        }
     }
 }
 
@@ -138,6 +218,8 @@ template <bool kDot>
 __device__ __forceinline__ void add_terms(
     ExactSum &a, const double *x, const double *y, size_t first, size_t end, size_t stride) {
     constexpr int kInFlight = 8;
+    Window<kDot ? 3 : 2> w = {{}, kNoWindow};
+    int room = kTermsPerCarry;
     for (size_t i = first; i < end; i += kInFlight * stride) {
         double u[kInFlight];
         double v[kInFlight];
@@ -147,20 +229,18 @@ __device__ __forceinline__ void add_terms(
             u[j] = (k < end) ? x[k] : 0.0;
             v[j] = (kDot && k < end) ? y[k] : 0.0;
         }
+        if (room < kInFlight) {
+            flush(a, w);
+            pass_carries(a);
+            room = kTermsPerCarry;
+        }
+        room -= kInFlight;
 #pragma unroll
         for (int j = 0; j < kInFlight; ++j) {
-            if (i + j * stride < end) add_term<kDot>(a, u[j], v[j]);
+            if (i + j * stride < end) add_term<kDot>(a, w, u[j], v[j]);
         }
     }
-}
-
-// Passes the carries on. Every limb but the top one is in [0, 2^32) afterwards, so
-// the sums of 2^30 accumulators still fit.
-__device__ __forceinline__ void pass_carries(ExactSum &a) {
-    for (int i = a.lo; i + 1 < a.hi; ++i) {
-        a.limb[i + 1] += a.limb[i] >> 32;
-        a.limb[i] &= 0xffffffffLL;
-    }
+    flush(a, w);
 }
 
 // Leaves the sum over the 32 threads of a warp in each of them.
@@ -179,33 +259,33 @@ __device__ __forceinline__ void merge_warp(ExactSum &a) {
     if (lo >= hi) return;
     cover(a, lo, hi);
     for (int i = lo; i < hi; ++i) {
-        long long v = a.limb[i];
+        long long v = a.digit[i];
 #pragma unroll
         for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(~0u, v, d);
-        a.limb[i] = v;
+        a.digit[i] = v;
     }
 }
 
 // Leaves the sum over a block of kExactBlock threads in thread 0. The threads of a
-// warp hold the same sum, so each limb of it comes from one of them.
+// warp hold the same sum, so each digit of it comes from one of them.
 static constexpr int kExactBlock = 256;
-static_assert(kExactBlock >= kLimbs, "one thread clears one limb");
+static_assert(kExactBlock >= kDigits, "one thread clears one digit");
 
 __device__ __forceinline__ void merge_block(ExactSum &a) {
-    __shared__ unsigned long long s_limb[kLimbs];
+    __shared__ unsigned long long s_digit[kDigits];
     __shared__ int s_lo;
     __shared__ int s_hi;
     __shared__ uint32_t s_flags;
     const int tid = threadIdx.x;
-    if (tid < kLimbs) s_limb[tid] = 0ULL;
+    if (tid < kDigits) s_digit[tid] = 0ULL;
     if (tid == 0) {
-        s_lo = kLimbs;
+        s_lo = kDigits;
         s_hi = 0;
         s_flags = 0u;
     }
     __syncthreads();
     for (int i = (a.lo & ~31) + (tid & 31); i < a.hi; i += 32) {
-        if (i >= a.lo) atomicAdd(&s_limb[i], static_cast<unsigned long long>(a.limb[i]));
+        if (i >= a.lo) atomicAdd(&s_digit[i], static_cast<unsigned long long>(a.digit[i]));
     }
     if ((tid & 31) == 0) {
         atomicMin(&s_lo, a.lo);
@@ -217,11 +297,12 @@ __device__ __forceinline__ void merge_block(ExactSum &a) {
         a.lo = s_lo;
         a.hi = s_hi;
         a.flags = s_flags;
-        for (int i = a.lo; i < a.hi; ++i) a.limb[i] = static_cast<int64_t>(s_limb[i]);
+        for (int i = a.lo; i < a.hi; ++i) a.digit[i] = static_cast<int64_t>(s_digit[i]);
+        pass_carries(a);
     }
 }
 
-// The sum rounded to the nearest binary64, ties to even. Changes the limbs.
+// The sum rounded to the nearest binary64, ties to even. Changes the digits.
 __device__ double round_exact(ExactSum &a) {
     const uint32_t infinities = a.flags & (kSawPosInf | kSawNegInf);
     if ((a.flags & kSawNan) != 0u || infinities == (kSawPosInf | kSawNegInf)) {
@@ -231,48 +312,43 @@ __device__ double round_exact(ExactSum &a) {
         const double inf = __longlong_as_double(0x7ff0000000000000LL);
         return (infinities == kSawPosInf) ? inf : -inf;
     }
-    // Sign and magnitude. top is the part above the limbs, in units of limb[hi].
-    int64_t top = 0;
+    // Digits in [0, 2^53). The carry out of the top one is 0 or -1, the sign.
+    int64_t carry = 0;
     for (int i = a.lo; i < a.hi; ++i) {
-        const int64_t v = a.limb[i] + top;
-        a.limb[i] = v & 0xffffffffLL;
-        top = v >> 32;
+        carry += a.digit[i];
+        a.digit[i] = carry & kDigitMask;
+        carry >>= kDigitBits;
     }
-    const bool negative = top < 0;
+    const bool negative = carry < 0;
     if (negative) {
-        int64_t c = 1;
+        carry = 1;
         for (int i = a.lo; i < a.hi; ++i) {
-            c += a.limb[i] ^ 0xffffffffLL;
-            a.limb[i] = c & 0xffffffffLL;
-            c >>= 32;
+            carry += a.digit[i] ^ kDigitMask;
+            a.digit[i] = carry & kDigitMask;
+            carry >>= kDigitBits;
         }
-        top = ~top + c;
     }
-    const auto word = [&](int i) -> uint64_t {
-        if (i < a.lo || i > a.hi + 1) return 0ULL;
-        if (i < a.hi) return static_cast<uint64_t>(a.limb[i]);
-        return (i == a.hi) ? (static_cast<uint64_t>(top) & 0xffffffffULL) : (static_cast<uint64_t>(top) >> 32);
-    };
-    int high = a.hi + 1;
-    while (high >= a.lo && word(high) == 0ULL) --high;
+    int high = a.hi - 1;
+    while (high >= a.lo && a.digit[high] == 0) --high;
     if (high < a.lo) return (a.flags == kSawNegZero) ? -0.0 : 0.0;
 
-    const int lead = 32 * high + 31 - __clz(static_cast<int>(word(high)));
-    const int e = lead + kLimbExp;
+    const int lead = kDigitBits * high + 63 - __clzll(a.digit[high]);
+    const int e = lead + kLowestExp;
     const uint64_t sign = negative ? (1ULL << 63) : 0ULL;
     if (e > 1023) return __longlong_as_double(static_cast<long long>(sign | (0x7ffULL << 52)));
 
     // Bit `last` counts one unit in the last place of the result.
-    const int last = max(lead - 52, -1074 - kLimbExp);
-    const int k = last >> 5;
-    const int s = last & 31;
-    uint64_t sig = (word(k) >> s) | (word(k + 1) << (32 - s));
-    if (s > 0) sig |= word(k + 2) << (64 - s);
-    const int half = last - 1;
-    const uint64_t half_word = word(half >> 5);
-    if (((half_word >> (half & 31)) & 1ULL) != 0ULL) {
-        bool up = (sig & 1ULL) != 0ULL || (half_word & ((1ULL << (half & 31)) - 1ULL)) != 0ULL;
-        for (int i = a.lo; i < (half >> 5) && !up; ++i) up = word(i) != 0ULL;
+    const auto digit = [&](int i) -> uint64_t {
+        return (i >= a.lo && i < a.hi) ? static_cast<uint64_t>(a.digit[i]) : 0ULL;
+    };
+    const int last = max(lead - 52, -1074 - kLowestExp);
+    const int s = last % kDigitBits;
+    uint64_t sig = (digit(last / kDigitBits) >> s) | (digit(last / kDigitBits + 1) << (kDigitBits - s));
+    const int below = (last - 1) / kDigitBits;
+    const uint64_t half = 1ULL << ((last - 1) % kDigitBits);
+    if ((digit(below) & half) != 0ULL) {
+        bool up = (sig & 1ULL) != 0ULL || (digit(below) & (half - 1ULL)) != 0ULL;
+        for (int i = a.lo; i < below && !up; ++i) up = digit(i) != 0ULL;
         if (up) sig += 1ULL;
     }
     // The leading bit of sig and a carry out of it add to the exponent field.
@@ -329,7 +405,7 @@ __global__ void exact_by_block_kernel(
     p.lo = a.lo;
     p.hi = a.hi;
     p.flags = a.flags;
-    for (int i = a.lo; i < a.hi; ++i) p.limb[i] = a.limb[i];
+    for (int i = a.lo; i < a.hi; ++i) p.digit[i] = a.digit[i];
 }
 
 __global__ void exact_from_parts_kernel(const ExactSum *partial, int parts, double *out) {
@@ -341,7 +417,7 @@ __global__ void exact_from_parts_kernel(const ExactSum *partial, int parts, doub
         const int hi = p[j].hi;
         a.flags |= p[j].flags;
         if (lo < hi) cover(a, lo, hi);
-        for (int i = lo; i < hi; ++i) a.limb[i] += p[j].limb[i];
+        for (int i = lo; i < hi; ++i) a.digit[i] += p[j].digit[i];
     }
     merge_warp(a);
     merge_block(a);
@@ -823,13 +899,46 @@ __global__ void erfcx_deriv_f64_kernel(
     out[i] = erfcx_deriv_dev(x[i], y[i]);
 }
 
-// Stream-ordered partials. Each multi-block call owns its buffer on the
-// caller stream: no process-global scratch, no cudaMalloc/cudaFree device
-// sync, and no cross-stream alias. Partials stay on device (no host copy).
+// A pool of scratch memory for the current device. It keeps its memory, less than one
+// megabyte for each call under way. The default pool of a device gives memory back
+// to the driver at every synchronization, and then an allocation takes longer than
+// the sum of a million terms.
+static cudaError_t scratch_pool(cudaMemPool_t *pool) {
+    static std::mutex mutex;
+    static std::vector<cudaMemPool_t> pools;
+    int device = 0;
+    const cudaError_t device_err = cudaGetDevice(&device);
+    if (device_err != cudaSuccess) return device_err;
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (pools.size() <= static_cast<size_t>(device)) pools.resize(device + 1, nullptr);
+    if (pools[device] == nullptr) {
+        cudaMemPoolProps props = {};
+        props.allocType = cudaMemAllocationTypePinned;
+        props.location.type = cudaMemLocationTypeDevice;
+        props.location.id = device;
+        cudaMemPool_t created = nullptr;
+        const cudaError_t create_err = cudaMemPoolCreate(&created, &props);
+        if (create_err != cudaSuccess) return create_err;
+        cuuint64_t keep = UINT64_MAX;
+        const cudaError_t keep_err = cudaMemPoolSetAttribute(created, cudaMemPoolAttrReleaseThreshold, &keep);
+        if (keep_err != cudaSuccess) {
+            (void)cudaMemPoolDestroy(created);
+            return keep_err;
+        }
+        pools[device] = created;
+    }
+    *pool = pools[device];
+    return cudaSuccess;
+}
+
+// Every call has its own partials, in the order of the stream of the caller.
 template <typename T>
 static cudaError_t alloc_partials(size_t count, cudaStream_t stream, T **out) {
+    cudaMemPool_t pool = nullptr;
+    const cudaError_t pool_err = scratch_pool(&pool);
+    if (pool_err != cudaSuccess) return pool_err;
     void *raw = nullptr;
-    const cudaError_t err = cudaMallocAsync(&raw, count * sizeof(T), stream);
+    const cudaError_t err = cudaMallocFromPoolAsync(&raw, count * sizeof(T), pool, stream);
     *out = static_cast<T *>(raw);
     return err;
 }
@@ -843,8 +952,10 @@ static int finish_async_scratch(void *ptr, cudaStream_t stream, cudaError_t laun
     return static_cast<int>(free_err);
 }
 
-// Threads that keep the device busy, and the fewest terms that are worth a block.
-static constexpr size_t kFillThreads = size_t(1) << 16;
+// Threads that keep the device busy, the fewest terms that are worth a warp when there
+// are rows enough for all threads, and the fewest that are worth a block of their own.
+static constexpr size_t kFillThreads = size_t(1) << 17;
+static constexpr size_t kWarpTerms = 256;
 static constexpr size_t kPartTerms = 8192;
 
 static int blocks_for(size_t n) {
@@ -874,7 +985,7 @@ static int launch_exact(const double *x, const double *y, size_t rows, size_t wi
     cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
     // Threads for each row: enough to fill the device, at most one per term.
     const size_t threads = std::min(width, kFillThreads / rows);
-    if (threads < 32) {
+    if (threads < 32 && width < kWarpTerms) {
         exact_by_thread_kernel<kDot><<<(rows + kExactBlock - 1) / kExactBlock, kExactBlock, 0, stream>>>(
             x, y, rows, width, out);
         return static_cast<int>(cudaGetLastError());

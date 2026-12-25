@@ -2378,7 +2378,7 @@ mod tests {
 
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     #[test]
-    fn proved_product_step_matches_the_lane_sum() {
+    fn unrolled_dot_matches_the_lane_sum() {
         if !super::isa_flags().avx512f {
             return;
         }

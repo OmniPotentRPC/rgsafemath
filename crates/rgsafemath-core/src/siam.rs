@@ -382,11 +382,12 @@ unsafe fn tail_products_sq256(ptr: *const f64, start: usize, n: usize) -> ([f64;
 
 /// Same 16-lane topology as [`blue_norm2_avx512_twosum`].
 ///
-/// A short prefix is Knuth's two-sum. The tail uses one product step,
-/// `f64::mul_add` of the square onto the fast-two-sum residual, when every
-/// tail entry is zero-free and inside the safe band and every lane sum already
-/// dominates twice the largest tail square. That step matches the two-sum
-/// pair, so the certified bits stay. Any other tail repeats the two-sum.
+/// The first 2048 aligned entries use Knuth's two-sum.
+/// The tail uses one product step when every tail entry is finite and at
+/// least `2^-420`, and every lane sum already dominates twice the largest
+/// tail square.
+/// That step matches the two-sum pair, so the certified bits stay.
+/// Any other tail repeats the two-sum.
 /// A non-finite accumulator or maximum returns `None`.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
@@ -455,7 +456,7 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
     let mut c1 = _mm512_fmsub_pd(a1, a1, p1);
 
     let aligned = n - (n % 16);
-    // Long enough that a smooth vector's lane sums dominate the tail squares.
+    // The prefix stays on Knuth's two-sum. The tail is proved on its own.
     let prefix = aligned.min(2048);
     let mut i = 16usize;
     while i + 16 <= prefix {
@@ -702,7 +703,11 @@ unsafe fn blue_norm2_avx512_twosum(x: &[f64]) -> (f64, Sum2) {
     (maxv, Sum2::from_parts(sum, comp))
 }
 
-/// AVX2 form of [`blue_norm2_avx512_dominating`]. Four ymm lanes, same tree.
+/// AVX2 form of the same 16-lane squares.
+///
+/// A vector whose square fits every lane sum uses a fast two-sum.
+/// A larger square uses Knuth's two-sum.
+/// A non-finite accumulator or maximum returns `None`.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn blue_norm2_avx2_dominating(x: &[f64]) -> Option<(f64, Sum2)> {

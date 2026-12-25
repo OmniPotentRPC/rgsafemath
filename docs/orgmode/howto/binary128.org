@@ -30,25 +30,26 @@ A NaN operand keeps its sign and payload, and the first NaN wins.
 
 * Kernels
 
-AVX2 and AVX-512 add same-sign normals in registers and match the scalar bits.
-Opposite-sign normals use that same correctly rounded path.
-SSE2 and NEON move each value through vector loads and stores.
-Multiplication, division, square root, and fma use those lanes.
-An odd tail stays on the scalar kernel.
-The plain dot and the matrix product use that same fused multiply-add.
-The blocked and unblocked products apply it in =k= order, so they match.
-A reproducible product whose exponents fit in one 384-bit window adds those
-exact products with AVX-512 IFMA on x86_64.
+AVX2, AVX-512, and NEON add finite normals of either sign in registers.
+SSE2 loads and stores each value and adds finite normals with the scalar add.
+AVX-512 square root normalizes a short subnormal in registers.
+It then uses the same triple-double residual as the scalar root.
+The other tiers call that scalar root.
+The reproducible product keeps an exact 384-bit window and rounds once.
+A wider span keeps the terms near the largest exponent.
+The rest of that sum is a sticky bit when the magnitude guard holds.
+A reproducible product whose exponents fit in one 384-bit window adds those exact products with AVX-512 IFMA on x86_64.
 The rounded bits match the scalar window.
-A wide nonnegative reproducible dot whose largest product is at least 2^16384 is
-positive infinity.
+A wide nonnegative reproducible dot whose largest product is at least 2^16384 is positive infinity.
 Toward zero, that dot is the largest finite value.
-The plain product packs =B= by columns into panels of 16 columns.
-On x86_64 with =std=, the pack needs BMI2 and =k= of at most 1024.
-Every entry is at least 1 and below 2.
-Other builds and other inputs skip the pack.
+The plain product applies one fused multiply-add per term, in =k= order.
+A unit-binade product can use the BMI2 short dot when =k= is at most 1024.
+That short dot packs =B= by columns into panels of 16.
 A panel of 16 columns at =k = 1024= is 256 KiB.
 Each output stays one chain along =k=.
+An elementwise slice under 32768 per worker stays on the calling thread.
+Square root and a reduction use 4096 elements per worker.
+Every tier returns the scalar bits.
 A thread owns the rows it writes.
 Those rows are not padded out to a kernel width.
 The compiler conversion uses the compiler's 113-bit binary128 type.

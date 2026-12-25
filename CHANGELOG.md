@@ -57,12 +57,16 @@ All notable changes to `rgsafemath` will be documented in this file.
   infinity, or the largest finite value toward zero.
   `share` selects how many elements a worker needs before a split.
   Zero keeps the built-in floor, so a short slice stays on the caller.
-- `blue_norm2` uses a fast two-sum when the new square fits in the running sum.
-  Once a prefix leaves room under every lane sum, later entries that stay
-  within that prefix maximum use the same fast two-sum in blocks.
-  `dot2` unrolls its two-sum.
-  A larger square, and every non-finite value, stays on the two-sum kernel.
-  The certified bits stay the same.
+- On AVX-512, `blue_norm2` keeps Knuth's two-sum for the first 2048 aligned
+  entries.
+  The tail uses one product step when every tail entry is finite and at least
+  `2^-420`.
+  That step also requires every lane sum to dominate twice the largest tail square.
+  The product step matches the two-sum pair, so the certified bits stay.
+  Any other tail repeats Knuth's two-sum.
+  On AVX2, a square that fits the lane sum uses a fast two-sum.
+  A larger square uses Knuth's two-sum.
+  `dot2` unrolls Knuth's two-sum across 32 entries on AVX-512.
 - Rows narrower than 8 share one SIMD register when at least eight rows are
   present.
   `dot2_rows` and `blue_norm2_rows` keep the bits of one certified call per row.

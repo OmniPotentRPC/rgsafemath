@@ -2197,41 +2197,43 @@ pub fn sym_gev_b_orthonormalize_colmajor(
     n: usize,
     m: usize,
 ) -> Result<f64, ExactGevError> {
-    let nn = square_len(n)?;
-    if b.len() != nn {
-        return Err(ExactGevError::Shape);
-    }
-    let nm = n.checked_mul(m).ok_or(ExactGevError::Shape)?;
-    if x_cm.len() != nm {
-        return Err(ExactGevError::Shape);
-    }
-    if !all_finite(b) || !all_finite(x_cm) {
-        return Err(ExactGevError::NonFinite);
-    }
-    if m == 0 {
-        return Ok(0.0);
-    }
-    if n == 0 {
-        return Err(ExactGevError::NonPositiveOverlap);
-    }
-    for j in 0..m {
-        scale_to_unit_exp(&mut x_cm[j * n..(j + 1) * n]);
-        for _pass in 0..2 {
-            for i in 0..j {
-                let p = bilinear(b, &x_cm[i * n..(i + 1) * n], &x_cm[j * n..(j + 1) * n], n);
-                let (left, right) = x_cm.split_at_mut(j * n);
-                let xi = &left[i * n..(i + 1) * n];
-                let xj = &mut right[..n];
-                for row in 0..n {
-                    xj[row] -= p * xi[row];
+    in_default(|| {
+        let nn = square_len(n)?;
+        if b.len() != nn {
+            return Err(ExactGevError::Shape);
+        }
+        let nm = n.checked_mul(m).ok_or(ExactGevError::Shape)?;
+        if x_cm.len() != nm {
+            return Err(ExactGevError::Shape);
+        }
+        if !all_finite(b) || !all_finite(x_cm) {
+            return Err(ExactGevError::NonFinite);
+        }
+        if m == 0 {
+            return Ok(0.0);
+        }
+        if n == 0 {
+            return Err(ExactGevError::NonPositiveOverlap);
+        }
+        for j in 0..m {
+            scale_to_unit_exp(&mut x_cm[j * n..(j + 1) * n]);
+            for _pass in 0..2 {
+                for i in 0..j {
+                    let p = bilinear(b, &x_cm[i * n..(i + 1) * n], &x_cm[j * n..(j + 1) * n], n);
+                    let (left, right) = x_cm.split_at_mut(j * n);
+                    let xi = &left[i * n..(i + 1) * n];
+                    let xj = &mut right[..n];
+                    for row in 0..n {
+                        xj[row] -= p * xi[row];
+                    }
                 }
             }
+            let overlap = accum_quad(b, &x_cm[j * n..(j + 1) * n], n);
+            normalize_by_overlap(&mut x_cm[j * n..(j + 1) * n], overlap)
+                .map_err(|_| ExactGevError::PivotBreakdown(j))?;
         }
-        let overlap = accum_quad(b, &x_cm[j * n..(j + 1) * n], n);
-        normalize_by_overlap(&mut x_cm[j * n..(j + 1) * n], overlap)
-            .map_err(|_| ExactGevError::PivotBreakdown(j))?;
-    }
-    Ok(column_gram_err(b, x_cm, n, m))
+        Ok(column_gram_err(b, x_cm, n, m))
+    })
 }
 
 /// Column-major symmetric definite subset refinement.
@@ -2246,36 +2248,38 @@ pub fn sym_gev_subset_refine_colmajor(
     max_iters: usize,
     tol: f64,
 ) -> Result<GevRefineReport, ExactGevError> {
-    check_pair(a, b, n)?;
-    check_tol(tol)?;
-    checked_columns(x_cm, lambda, n, m)?;
-    if m == 0 {
-        return Ok(empty_report());
-    }
-    if n == 0 {
-        return Err(ExactGevError::NonPositiveOverlap);
-    }
-    let factor = factor_spd(b, n)?;
-    let mut ws = RefineWorkspace::new(n)?;
-    let kind = OverlapKind::Dense { b, factor: &factor };
-    prepare_scale(&mut ws, kind);
-    let mut iters_used = 0_usize;
-    if max_iters > 0 {
-        for k in 0..m {
-            load_column(&mut ws, x_cm, k, n);
-            let used = refine_column(a, kind, &mut ws, &mut lambda[k], n, max_iters, tol)?;
-            iters_used = iters_used.max(used);
-            store_column(&ws, x_cm, k, n);
+    in_default(|| {
+        check_pair(a, b, n)?;
+        check_tol(tol)?;
+        checked_columns(x_cm, lambda, n, m)?;
+        if m == 0 {
+            return Ok(empty_report());
         }
-    }
-    let orth_err = if m > 1 && max_iters > 0 {
-        sym_gev_b_orthonormalize_colmajor(b, x_cm, n, m)?
-    } else {
-        column_gram_err(b, x_cm, n, m)
-    };
-    finish_report(
-        a, kind, x_cm, lambda, n, m, iters_used, orth_err, tol, &mut ws,
-    )
+        if n == 0 {
+            return Err(ExactGevError::NonPositiveOverlap);
+        }
+        let factor = factor_spd(b, n)?;
+        let mut ws = RefineWorkspace::new(n)?;
+        let kind = OverlapKind::Dense { b, factor: &factor };
+        prepare_scale(&mut ws, kind);
+        let mut iters_used = 0_usize;
+        if max_iters > 0 {
+            for k in 0..m {
+                load_column(&mut ws, x_cm, k, n);
+                let used = refine_column(a, kind, &mut ws, &mut lambda[k], n, max_iters, tol)?;
+                iters_used = iters_used.max(used);
+                store_column(&ws, x_cm, k, n);
+            }
+        }
+        let orth_err = if m > 1 && max_iters > 0 {
+            sym_gev_b_orthonormalize_colmajor(b, x_cm, n, m)?
+        } else {
+            column_gram_err(b, x_cm, n, m)
+        };
+        finish_report(
+            a, kind, x_cm, lambda, n, m, iters_used, orth_err, tol, &mut ws,
+        )
+    })
 }
 
 /// Column-major subset refinement for `B = blkdiag(S11, S11)`.
@@ -2297,65 +2301,71 @@ pub fn sym_gev_subset_refine_block2_colmajor(
     max_iters: usize,
     tol: f64,
 ) -> Result<GevRefineReport, ExactGevError> {
-    let n = nb.checked_mul(2).ok_or(ExactGevError::Shape)?;
-    let nn = square_len(n)?;
-    let nb2 = square_len(nb)?;
-    if a.len() != nn || s11.len() != nb2 || l11_cm.len() != nb2 || d_scale.len() != nb {
-        return Err(ExactGevError::Shape);
-    }
-    checked_columns(x_cm, lambda, n, m)?;
-    check_tol(tol)?;
-    if !all_finite(a) || !all_finite(s11) || !lower_cm_finite(l11_cm, nb) || !all_finite(d_scale) {
-        return Err(ExactGevError::NonFinite);
-    }
-    for &di in d_scale {
-        if di <= 0.0 {
-            return Err(ExactGevError::NonPositiveOverlap);
+    in_default(|| {
+        let n = nb.checked_mul(2).ok_or(ExactGevError::Shape)?;
+        let nn = square_len(n)?;
+        let nb2 = square_len(nb)?;
+        if a.len() != nn || s11.len() != nb2 || l11_cm.len() != nb2 || d_scale.len() != nb {
+            return Err(ExactGevError::Shape);
         }
-    }
-    if m == 0 {
-        return Ok(empty_report());
-    }
-    if nb == 0 {
-        return Err(ExactGevError::Shape);
-    }
-    let mut l = vec![0.0; nb2];
-    for i in 0..nb {
-        for j in 0..=i {
-            l[i * nb + j] = l11_cm[j * nb + i];
+        checked_columns(x_cm, lambda, n, m)?;
+        check_tol(tol)?;
+        if !all_finite(a)
+            || !all_finite(s11)
+            || !lower_cm_finite(l11_cm, nb)
+            || !all_finite(d_scale)
+        {
+            return Err(ExactGevError::NonFinite);
         }
-        if l[i * nb + i] <= 0.0 {
-            return Err(ExactGevError::PivotBreakdown(i));
+        for &di in d_scale {
+            if di <= 0.0 {
+                return Err(ExactGevError::NonPositiveOverlap);
+            }
         }
-    }
-    let factor = SpdFactor {
-        d: d_scale.to_vec(),
-        l,
-    };
-    let mut ws = RefineWorkspace::new(n)?;
-    let kind = OverlapKind::Block2 {
-        s11,
-        factor: &factor,
-        nb,
-    };
-    prepare_scale(&mut ws, kind);
-    let mut iters_used = 0_usize;
-    if max_iters > 0 {
-        for k in 0..m {
-            load_column(&mut ws, x_cm, k, n);
-            let used = refine_column(a, kind, &mut ws, &mut lambda[k], n, max_iters, tol)?;
-            iters_used = iters_used.max(used);
-            store_column(&ws, x_cm, k, n);
+        if m == 0 {
+            return Ok(empty_report());
         }
-    }
-    let orth_err = if m > 1 && max_iters > 0 {
-        b_orthonormalize_overlap(kind, x_cm, n, m)?
-    } else {
-        column_gram_err_overlap(kind, x_cm, n, m)
-    };
-    finish_report(
-        a, kind, x_cm, lambda, n, m, iters_used, orth_err, tol, &mut ws,
-    )
+        if nb == 0 {
+            return Err(ExactGevError::Shape);
+        }
+        let mut l = vec![0.0; nb2];
+        for i in 0..nb {
+            for j in 0..=i {
+                l[i * nb + j] = l11_cm[j * nb + i];
+            }
+            if l[i * nb + i] <= 0.0 {
+                return Err(ExactGevError::PivotBreakdown(i));
+            }
+        }
+        let factor = SpdFactor {
+            d: d_scale.to_vec(),
+            l,
+        };
+        let mut ws = RefineWorkspace::new(n)?;
+        let kind = OverlapKind::Block2 {
+            s11,
+            factor: &factor,
+            nb,
+        };
+        prepare_scale(&mut ws, kind);
+        let mut iters_used = 0_usize;
+        if max_iters > 0 {
+            for k in 0..m {
+                load_column(&mut ws, x_cm, k, n);
+                let used = refine_column(a, kind, &mut ws, &mut lambda[k], n, max_iters, tol)?;
+                iters_used = iters_used.max(used);
+                store_column(&ws, x_cm, k, n);
+            }
+        }
+        let orth_err = if m > 1 && max_iters > 0 {
+            b_orthonormalize_overlap(kind, x_cm, n, m)?
+        } else {
+            column_gram_err_overlap(kind, x_cm, n, m)
+        };
+        finish_report(
+            a, kind, x_cm, lambda, n, m, iters_used, orth_err, tol, &mut ws,
+        )
+    })
 }
 
 /// Row-major wrapper around [`sym_gev_subset_refine_colmajor`].
@@ -2475,45 +2485,47 @@ pub fn ogita_aishima_sygev_refine_colmajor(
     max_iters: usize,
     tol: f64,
 ) -> Result<GevRefineReport, ExactGevError> {
-    check_pair(a, b, n)?;
-    check_tol(tol)?;
-    checked_columns(x_cm, lambda, n, n)?;
-    if n == 0 {
-        return Ok(empty_report());
-    }
-    let factor = factor_spd(b, n)?;
-    let mut ws = RefineWorkspace::new(n)?;
-    let kind = OverlapKind::Dense { b, factor: &factor };
-    prepare_scale(&mut ws, kind);
-    let mut iters = 0_usize;
-    for _ in 0..max_iters {
-        for k in 0..n {
-            load_column(&mut ws, x_cm, k, n);
-            let overlap = accum_quad(b, &ws.column, n);
-            normalize_by_overlap(&mut ws.column, overlap)?;
-            store_column(&ws, x_cm, k, n);
+    in_default(|| {
+        check_pair(a, b, n)?;
+        check_tol(tol)?;
+        checked_columns(x_cm, lambda, n, n)?;
+        if n == 0 {
+            return Ok(empty_report());
         }
-        let (s, r) = projected_grams(a, b, x_cm, n)?;
-        let mut overlap = vec![0.0_f64; n];
-        for k in 0..n {
-            load_column(&mut ws, x_cm, k, n);
-            let (lam, _, xbx) = sym_gev_exact_rayleigh(a, b, &ws.column, n)?;
-            lambda[k] = lam;
-            overlap[k] = xbx;
+        let factor = factor_spd(b, n)?;
+        let mut ws = RefineWorkspace::new(n)?;
+        let kind = OverlapKind::Dense { b, factor: &factor };
+        prepare_scale(&mut ws, kind);
+        let mut iters = 0_usize;
+        for _ in 0..max_iters {
+            for k in 0..n {
+                load_column(&mut ws, x_cm, k, n);
+                let overlap = accum_quad(b, &ws.column, n);
+                normalize_by_overlap(&mut ws.column, overlap)?;
+                store_column(&ws, x_cm, k, n);
+            }
+            let (s, r) = projected_grams(a, b, x_cm, n)?;
+            let mut overlap = vec![0.0_f64; n];
+            for k in 0..n {
+                load_column(&mut ws, x_cm, k, n);
+                let (lam, _, xbx) = sym_gev_exact_rayleigh(a, b, &ws.column, n)?;
+                lambda[k] = lam;
+                overlap[k] = xbx;
+            }
+            let mut correction = vec![0.0_f64; n * n];
+            ogita_correction(&s, &r, lambda, &overlap, n, &mut correction);
+            apply_right_update(x_cm, &correction, n);
+            if !all_finite(x_cm) || !all_finite(lambda) {
+                return Err(ExactGevError::NonFinite);
+            }
+            iters += 1;
+            if all_columns_converged(a, kind, x_cm, lambda, n, tol, &mut ws)? {
+                break;
+            }
         }
-        let mut correction = vec![0.0_f64; n * n];
-        ogita_correction(&s, &r, lambda, &overlap, n, &mut correction);
-        apply_right_update(x_cm, &correction, n);
-        if !all_finite(x_cm) || !all_finite(lambda) {
-            return Err(ExactGevError::NonFinite);
-        }
-        iters += 1;
-        if all_columns_converged(a, kind, x_cm, lambda, n, tol, &mut ws)? {
-            break;
-        }
-    }
-    let orth_err = column_gram_err(b, x_cm, n, n);
-    finish_report(a, kind, x_cm, lambda, n, n, iters, orth_err, tol, &mut ws)
+        let orth_err = column_gram_err(b, x_cm, n, n);
+        finish_report(a, kind, x_cm, lambda, n, n, iters, orth_err, tol, &mut ws)
+    })
 }
 
 /// Row-major wrapper around [`ogita_aishima_sygev_refine_colmajor`].
@@ -2681,49 +2693,60 @@ pub fn spd_solve_refine_colmajor(
     max_iters: usize,
     tol: f64,
 ) -> Result<(usize, f64), ExactGevError> {
-    check_pair(a, a, n)?;
-    check_tol(tol)?;
-    let nm = n.checked_mul(nrhs).ok_or(ExactGevError::Shape)?;
-    if b_cm.len() != nm || x_cm.len() != nm {
-        return Err(ExactGevError::Shape);
-    }
-    if !all_finite(b_cm) || !all_finite(x_cm) {
-        return Err(ExactGevError::NonFinite);
-    }
-    if n == 0 || nrhs == 0 {
-        return Ok((0, 0.0));
-    }
-    let factor = factor_spd(a, n)?;
-    let a_t_buf;
-    let a_t: &[f64] = if is_symmetric(a, n) {
-        a
-    } else {
-        a_t_buf = col_major_to_row(a, n, n);
-        &a_t_buf
-    };
-    let mut residuals_cm = vec![0.0_f64; nm];
-    let mut dx = vec![0.0_f64; n];
-    let mut y = vec![0.0_f64; n];
-    for col in 0..nrhs {
-        let start = col * n;
-        solve_spd(
-            &factor,
-            &b_cm[start..start + n],
-            &mut x_cm[start..start + n],
-            &mut y,
-        )?;
-    }
-    let mut backward = spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
-    let mut iters = 0_usize;
-    while iters < max_iters && !(backward <= tol) {
-        refine_spd_columns_from_residuals(x_cm, &residuals_cm, &factor, n, nrhs, &mut dx, &mut y)?;
-        iters += 1;
-        backward = spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
-    }
-    if !backward.is_finite() {
-        return Err(ExactGevError::NonFinite);
-    }
-    Ok((iters, backward))
+    in_default(|| {
+        check_pair(a, a, n)?;
+        check_tol(tol)?;
+        let nm = n.checked_mul(nrhs).ok_or(ExactGevError::Shape)?;
+        if b_cm.len() != nm || x_cm.len() != nm {
+            return Err(ExactGevError::Shape);
+        }
+        if !all_finite(b_cm) || !all_finite(x_cm) {
+            return Err(ExactGevError::NonFinite);
+        }
+        if n == 0 || nrhs == 0 {
+            return Ok((0, 0.0));
+        }
+        let factor = factor_spd(a, n)?;
+        let a_t_buf;
+        let a_t: &[f64] = if is_symmetric(a, n) {
+            a
+        } else {
+            a_t_buf = col_major_to_row(a, n, n);
+            &a_t_buf
+        };
+        let mut residuals_cm = vec![0.0_f64; nm];
+        let mut dx = vec![0.0_f64; n];
+        let mut y = vec![0.0_f64; n];
+        for col in 0..nrhs {
+            let start = col * n;
+            solve_spd(
+                &factor,
+                &b_cm[start..start + n],
+                &mut x_cm[start..start + n],
+                &mut y,
+            )?;
+        }
+        let mut backward =
+            spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
+        let mut iters = 0_usize;
+        while iters < max_iters && !(backward <= tol) {
+            refine_spd_columns_from_residuals(
+                x_cm,
+                &residuals_cm,
+                &factor,
+                n,
+                nrhs,
+                &mut dx,
+                &mut y,
+            )?;
+            iters += 1;
+            backward = spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
+        }
+        if !backward.is_finite() {
+            return Err(ExactGevError::NonFinite);
+        }
+        Ok((iters, backward))
+    })
 }
 
 /// Row-major wrapper around [`spd_solve_refine_colmajor`].

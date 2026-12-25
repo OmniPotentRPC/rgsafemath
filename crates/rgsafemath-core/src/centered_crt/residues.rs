@@ -543,33 +543,6 @@ impl<'a> Moduli<'a> {
         // `P` modulo `p^2` is `p` times the residue of `P / p`.
         mod_inv_u32(limbs8_div_u32(&self.product, p * p).1 / p, p)
     }
-
-    /// `Z 2^exponent` rounded to nearest, ties to even, from numbers `x` with `Z / P = sum x / p`
-    /// up to an integer. Half of an even `P` is a positive `Z`.
-    #[cold]
-    fn exact(&self, scaled: impl Iterator<Item = i64>, exponent: i32) -> f64 {
-        // Up to a multiple of `P`, the difference of these sums is `Z`. The product is that of the
-        // moduli so far.
-        let mut sums = [[0; 8]; 2];
-        let mut product = [1, 0, 0, 0, 0, 0, 0, 0];
-        for (x, &p) in scaled.zip(self.moduli) {
-            sums = sums.map(|sum| limbs8_mul_u64(&sum, u64::from(p)));
-            let sum = &mut sums[usize::from(x < 0)];
-            limbs8_add_mul_u64(sum, &product, x.unsigned_abs(), 8);
-            product = limbs8_mul_u64(&product, u64::from(p));
-        }
-        loop {
-            let negative = limbs8_cmp(&sums[0], &sums[1]).is_lt();
-            let mut magnitude = sums[usize::from(negative)];
-            limbs8_sub_in_place(&mut magnitude, &sums[usize::from(!negative)], 8);
-            let twice = limbs8_shl1(&magnitude).unwrap_or([u64::MAX; 8]);
-            let order = limbs8_cmp(&twice, &product);
-            if order.is_le() {
-                return round_dyadic_limbs(&magnitude, exponent, negative && order.is_lt());
-            }
-            limbs8_add_mul_u64(&mut sums[usize::from(!negative)], &product, 1, 8);
-        }
-    }
 }
 
 /// The nonzero entries with the same inner index in one operand.
@@ -828,7 +801,7 @@ impl packed::Job for Split<'_> {
                         let [f0, f1] = sixteen::<E>(&units[0][at.clone()]);
                         let [g0, g1] = sixteen::<E>(&units[1][at]);
                         let x = [x0 * f0 * g0, x1 * f1 * g1];
-                        split(x, &self.encoder.places, share, &mut to[place..]);
+                        split(x, &self.encoder.places, to, [place, share]);
                     }
                 }
             }
@@ -843,7 +816,7 @@ impl packed::Job for Split<'_> {
                             let (f, g) = (E::splat(units[0][t]), E::splat(units[1][t]));
                             x = [x0 * f * g, x1 * f * g];
                         }
-                        split(x, &self.encoder.places, share, &mut to[place..]);
+                        split(x, &self.encoder.places, to, [place, share]);
                     }
                 }
             }
@@ -854,43 +827,37 @@ impl packed::Job for Split<'_> {
 /// Up to sixteen numbers, and zeros after them.
 #[inline(always)]
 fn sixteen<E: Eight>(from: &[f64]) -> [E; 2] {
-    let mut all = [0.0; LANES];
-    match from.first_chunk() {
-        Some(whole) => all = *whole,
-        None => all[..from.len()].copy_from_slice(from),
-    }
+    let mut part = [0.0; LANES];
+    let all = match from.first_chunk() {
+        Some(whole) => whole,
+        None => {
+            part[..from.len()].copy_from_slice(from);
+            &part
+        }
+    };
     let halves = all.as_chunks::<8>().0;
     [E::load(&halves[0]), E::load(&halves[1])]
 }
 
-/// The lowest 32 bits of each number.
+/// Writes integers as digits. The first digit goes to the line at `place`, and each of the others
+/// `share` lines after the one before it.
 #[inline(always)]
-fn lowest<E: Eight>(x: E) -> [u32; 8] {
-    let (mut all, mut lowest) = ([0.0; 8], [0; 8]);
-    x.store(&mut all);
-    for (lowest, x) in lowest.iter_mut().zip(all) {
-        *lowest = x.to_bits() as u32;
-    }
-    lowest
-}
-
-/// Writes integers as digits, with `share` lines from one digit to the next one.
-#[inline(always)]
-fn split<E: Eight>(x: [E; 2], places: &[f64], share: usize, to: &mut [Line]) {
+fn split<E: Eight>(mut x: [E; 2], places: &[f64], to: &mut [Line], [place, share]: [usize; 2]) {
     // The lower half of a digit gets its sign back.
     let flip = if share == 4 { 0 } else { 1 << 15 };
-    for (at, mut x) in x.into_iter().enumerate() {
-        for (digit, &place) in places.iter().enumerate().rev() {
-            // The sum is a multiple of the weight of the digit, and the rest is at most half of
-            // that. Both differences are exact.
-            let place = E::splat(place);
-            let sum = x + place;
-            x = x - (sum - place);
-            let mut low = lowest(sum);
+    let lines = to[place..].iter_mut().step_by(share);
+    for (line, &place) in lines.zip(places).rev() {
+        // The sum is a multiple of the weight of the digit, and the rest is at most half of that.
+        // Both differences are exact.
+        let place = E::splat(place);
+        for (x, to) in x.iter_mut().zip(line.0.as_chunks_mut::<8>().0) {
+            let sum = *x + place;
+            *x = *x - (sum - place);
+            let mut low = sum.low_bits();
             for low in &mut low {
                 *low ^= flip;
             }
-            to[digit * share].0.as_chunks_mut::<8>().0[at] = low;
+            *to = low;
         }
     }
 }
@@ -1094,36 +1061,45 @@ fn add_product<E: Eight, const FUSED: bool>(a: E, b: E, c: E) -> E {
 /// `3/2 2^52`, which rounds a number of a small magnitude to an integer if it is added to it.
 const ROUND_WIDE: f64 = (3_u64 << 51) as f64;
 
-/// Eight sums times a factor modulo `p`, with the smallest possible magnitude. `factor` has the
-/// factor, `1 / p` and `-p`.
-#[inline(always)]
-fn residues_of<E: Eight, const FUSED: bool>(sums: &[u32; 8], factor: &[f64; 3]) -> E {
-    let mut x = [0.0; 8];
-    for (x, &sum) in x.iter_mut().zip(sums) {
-        *x = f64::from(sum as i32);
-    }
-    let [factor, inverse, minus] = factor;
-    let x = E::load(&x) * E::splat(*factor);
-    // The products of integers are exact. The rounded quotient is so close to the exact one that
-    // it has the same nearest integer, unless that is a tie.
-    let round = E::splat(ROUND_WIDE);
-    let multiple = add_product::<E, FUSED>(x, E::splat(*inverse), round) - round;
-    add_product::<E, FUSED>(multiple, E::splat(*minus), x)
+/// A divisor of integers in binary64.
+#[derive(Clone, Copy)]
+struct Divisor {
+    inverse: f64,
+    minus: f64,
 }
 
-/// The constants of [`residues_of`] for each modulus, with factors that depend on it.
-fn factors(moduli: &Moduli<'_>, factor: impl Fn(u32) -> u32) -> Vec<[f64; 3]> {
-    let of = |&p: &u16| {
-        let (p, wide) = (u32::from(p), f64::from(p));
-        [f64::from(centered(factor(p), p)), 1.0 / wide, -wide]
-    };
-    moduli.moduli.iter().map(of).collect()
+impl Divisor {
+    fn new(divisor: u32) -> Self {
+        let wide = f64::from(divisor);
+        Self {
+            inverse: 1.0 / wide,
+            minus: -wide,
+        }
+    }
+
+    /// The residues of integers below `2^48` with the smallest possible magnitude, for a divisor
+    /// below `2^17`.
+    #[inline(always)]
+    fn rest<E: Eight, const FUSED: bool>(self, x: E) -> E {
+        // The rounded quotient is so close to the exact one that it has the same nearest integer,
+        // unless that is a tie. The other products and sums are exact.
+        let round = E::splat(ROUND_WIDE);
+        let multiple = add_product::<E, FUSED>(x, E::splat(self.inverse), round) - round;
+        add_product::<E, FUSED>(multiple, E::splat(self.minus), x)
+    }
+}
+
+/// A factor for each modulus with the smallest possible magnitude, and the modulus.
+fn factors(moduli: &Moduli<'_>, factor: impl Fn(u32) -> u32) -> Vec<(f64, Divisor)> {
+    let list = moduli.moduli.iter().map(|&p| u32::from(p));
+    let of = |p| (f64::from(centered(factor(p), p)), Divisor::new(p));
+    list.map(of).collect()
 }
 
 /// Replaces sums by the residues of their products with a factor.
 struct Shrink<'a, const FUSED: bool> {
     /// For each modulus, from [`factors`].
-    factors: &'a [[f64; 3]],
+    factors: &'a [(f64, Divisor)],
     /// A tile for each modulus of each group.
     sums: &'a mut [Tile],
 }
@@ -1133,11 +1109,12 @@ impl<const FUSED: bool> packed::Job for Shrink<'_, FUSED> {
     #[inline(always)]
     fn run<E: Eight>(self) {
         for sums in self.sums.chunks_exact_mut(self.factors.len()) {
-            for (tile, factor) in sums.iter_mut().zip(self.factors) {
+            for (tile, &(factor, divisor)) in sums.iter_mut().zip(self.factors) {
                 for line in tile {
                     for eight in line.0.as_chunks_mut::<8>().0 {
-                        let x = residues_of::<E, FUSED>(eight, factor);
-                        *eight = lowest(x + E::splat(ROUND_WIDE));
+                        let x = E::from_i32_bits(eight) * E::splat(factor);
+                        let x = divisor.rest::<E, FUSED>(x);
+                        *eight = (x + E::splat(ROUND_WIDE)).low_bits();
                     }
                 }
             }
@@ -1145,7 +1122,7 @@ impl<const FUSED: bool> packed::Job for Shrink<'_, FUSED> {
     }
 }
 
-fn shrink(factors: &[[f64; 3]], sums: &mut [Tile]) {
+fn shrink(factors: &[(f64, Divisor)], sums: &mut [Tile]) {
     if packed::fused() {
         packed::dispatch(Shrink::<true> { factors, sums });
     } else {
@@ -1153,31 +1130,95 @@ fn shrink(factors: &[[f64; 3]], sums: &mut [Tile]) {
     }
 }
 
-/// `1 / p` as a sum of three numbers. The first one is a multiple of `2^-48` and the second one of
-/// `2^-85`. So the products with residues `x` have exact sums over all moduli, and the last one is
-/// so small that rounding its sum does not matter.
-fn reciprocal(p: u16) -> [f64; 3] {
-    let p = i64::from(p);
-    let nearest = |x: i64| (2 * x + p).div_euclid(2 * p);
-    let first = nearest(1 << 48);
-    let rest = (1 << 48) - first * p;
-    let second = nearest(rest << 37);
-    let rest = (rest << 37) - second * p;
-    let last = rest as f64 / p as f64;
-    [
-        first as f64 * power_of_two(-48),
-        second as f64 * power_of_two(-85),
-        last * power_of_two(-85),
-    ]
+/// The contribution of the sums for `N` moduli to `Z / P`. With `d` for the product of these
+/// moduli, it is `x / d` up to an integer, for an integer `x` that is not above `d / 2`.
+struct Part<const N: usize> {
+    /// `x` is the sum of the products with these numbers, up to a multiple of `d`.
+    factors: [f64; N],
+    divisor: Divisor,
+    /// `1 / d` as a sum of three numbers. The first one is a multiple of `2^-48`, and the second
+    /// one of `2^-82`. So the products with `x` have exact sums over all parts, and the last one is
+    /// so small that rounding its sum hardly matters.
+    reciprocal: [f64; 3],
+}
+
+impl<const N: usize> Part<N> {
+    /// The inverse of `P / p` is a factor for each modulus `p`, and so is what the residues still
+    /// need.
+    fn new(moduli: &Moduli<'_>, factor: &impl Fn(u32) -> u32, list: [u16; N]) -> Self {
+        let list = list.map(u32::from);
+        let product: u32 = list.iter().product();
+        let d = i64::from(product);
+        let nearest = |x: i64| (2 * x + d).div_euclid(2 * d);
+        let first = nearest(1 << 48);
+        let rest = (1 << 48) - first * d;
+        let second = nearest(rest << 34);
+        let rest = (rest << 34) - second * d;
+        Self {
+            factors: list.map(|p| {
+                let factor = moduli.cofactor(p) * factor(p) % p;
+                f64::from(centered(factor * (product / p), product))
+            }),
+            divisor: Divisor::new(product),
+            reciprocal: [
+                first as f64 * power_of_two(-48),
+                second as f64 * power_of_two(-82),
+                rest as f64 / d as f64 * power_of_two(-82),
+            ],
+        }
+    }
+
+    /// `x` and `d` for one lane of the sums.
+    fn exact(&self, sums: &[Tile; N], [row, lane]: [usize; 2]) -> (i64, u32) {
+        let d = -self.divisor.minus as i64;
+        let terms = sums.iter().zip(self.factors);
+        let x: i64 = terms
+            .map(|(tile, factor)| i64::from(tile[row].0[lane] as i32) * factor as i64)
+            .sum();
+        let x = x.rem_euclid(d);
+        (if 2 * x > d { x - d } else { x }, d as u32)
+    }
+}
+
+/// `Z / P` without its integer part as a sum of three numbers, and a number that is zero if all
+/// residues are.
+#[derive(Clone, Copy)]
+struct Fraction<E>([E; 3], E);
+
+impl<E: Eight> Fraction<E> {
+    /// Adds the contributions of sums in the same line of the tile for each modulus, for eight
+    /// outputs in each of the fractions. The first of these belongs to the eight lanes of `half`.
+    #[inline(always)]
+    fn add<const FUSED: bool, const N: usize, const H: usize>(
+        all: &mut [Self; H],
+        parts: &[Part<N>],
+        sums: &[[Tile; N]],
+        [row, half]: [usize; 2],
+    ) {
+        for (part, tiles) in parts.iter().zip(sums) {
+            for (h, Self(fraction, any)) in all.iter_mut().enumerate() {
+                let mut x = E::splat(0.0);
+                for (tile, &factor) in tiles.iter().zip(&part.factors) {
+                    let sums = E::from_i32_bits(&tile[row].0.as_chunks::<8>().0[half + h]);
+                    x = add_product::<E, FUSED>(sums, E::splat(factor), x);
+                }
+                let x = part.divisor.rest::<E, FUSED>(x);
+                for (sum, &reciprocal) in fraction.iter_mut().zip(&part.reciprocal) {
+                    *sum = add_product::<E, FUSED>(x, E::splat(reciprocal), *sum);
+                }
+                *any = add_product::<E, FUSED>(x, x, *any);
+            }
+        }
+    }
 }
 
 /// What turns the residues of integers `Z` into the outputs `Z 2^exponent`.
 struct Rounding<'a> {
+    /// Moduli of eight bits come in pairs, except for the last one of an odd number of them. Larger
+    /// ones stand alone.
+    pairs: Vec<Part<2>>,
+    others: Vec<Part<1>>,
     moduli: &'a Moduli<'a>,
-    /// The inverse of `P / p` modulo each `p`, times what the residues still need.
-    factors: Vec<[f64; 3]>,
-    /// [`reciprocal`] of each modulus.
-    reciprocals: Vec<[f64; 3]>,
     exponent: i32,
     /// Two powers of two whose product is that of the exponent.
     unit: [f64; 2],
@@ -1189,12 +1230,12 @@ struct Rounding<'a> {
     range: [f64; 2],
 }
 
-/// Two numbers `x + y` that are close to `Z` differ from it by at most `2^-101 |x| + 2^-116 P`.
+/// Two numbers `x + y` that are close to `Z` differ from it by at most `2^-101 |x| + 2^-111 P`.
 ///
-/// The sums over all moduli are at most `2^-69` in the last part. With two roundings of each
-/// term, their error is below `2^-117`. Every step after that has a relative error of a few
-/// `2^-106`.
-const NOISE: [f64; 2] = [1.0 / (1_u128 << 101) as f64, 1.0 / (1_u128 << 116) as f64];
+/// The terms of the last sum in a [`Fraction`] are at most `2^-68`, and there are no more than 27
+/// of them. With two roundings for each one, its error is below `2^-112`. Every step after that has
+/// a relative error of a few `2^-106`.
+const NOISE: [f64; 2] = [1.0 / (1_u128 << 101) as f64, 1.0 / (1_u128 << 111) as f64];
 
 impl<'a> Rounding<'a> {
     /// `factor` has what the residues for a modulus still need.
@@ -1213,13 +1254,23 @@ impl<'a> Rounding<'a> {
             rest[word] &= (1_u64 << bit) - 1;
             rest[word + 1..].fill(0);
         }
+        let (mut pairs, mut others) = moduli.moduli.as_chunks::<2>();
+        if moduli.moduli.iter().any(|&p| p > 256) {
+            (pairs, others) = (&[], moduli.moduli);
+        }
         // An integer is zero or at least one, so that the limits of the exponent do not matter.
         let limited = exponent.clamp(-2044, 2046);
         let half = limited >> 1;
         Self {
+            pairs: pairs
+                .iter()
+                .map(|&list| Part::new(moduli, &factor, list))
+                .collect(),
+            others: others
+                .iter()
+                .map(|&p| Part::new(moduli, &factor, [p]))
+                .collect(),
             moduli,
-            factors: factors(moduli, |p| moduli.cofactor(p) * factor(p)),
-            reciprocals: moduli.moduli.iter().map(|&p| reciprocal(p)).collect(),
             exponent,
             unit: [half, limited - half].map(power_of_two),
             product,
@@ -1231,33 +1282,27 @@ impl<'a> Rounding<'a> {
         }
     }
 
-    /// The sums of the residues times each part of `1 / p` for eight outputs, and a number that is
-    /// zero if all residues are. `sums` has a tile for each modulus.
+    /// [`Fraction`] for eight outputs or for all sixteen. `sums` has a tile for each modulus.
     #[inline(always)]
-    fn parts<E: Eight, const FUSED: bool>(
+    fn fractions<E: Eight, const FUSED: bool, const H: usize>(
         &self,
         sums: &[Tile],
-        [row, half]: [usize; 2],
-    ) -> ([E; 3], E) {
-        let (mut parts, mut any) = ([E::splat(0.0); 3], E::splat(0.0));
-        let constants = self.factors.iter().zip(&self.reciprocals);
-        for (tile, (factor, reciprocal)) in sums.iter().zip(constants) {
-            let eight = &tile[row].0.as_chunks::<8>().0[half];
-            let x = residues_of::<E, FUSED>(eight, factor);
-            for (sum, &part) in parts.iter_mut().zip(reciprocal) {
-                *sum = add_product::<E, FUSED>(x, E::splat(part), *sum);
-            }
-            any = add_product::<E, FUSED>(x, x, any);
-        }
-        (parts, any)
+        at: [usize; 2],
+    ) -> [Fraction<E>; H] {
+        let mut all = [Fraction([E::splat(0.0); 3], E::splat(0.0)); H];
+        let (pairs, others) = sums.split_at(2 * self.pairs.len());
+        Fraction::add::<FUSED, 2, H>(&mut all, &self.pairs, pairs.as_chunks().0, at);
+        Fraction::add::<FUSED, 1, H>(&mut all, &self.others, others.as_chunks().0, at);
+        all
     }
 
     /// Two numbers whose sum is as close to `Z` as [`NOISE`] says. The second one does not change
     /// the first one.
     #[inline(always)]
     fn near<E: Eight, const FUSED: bool>(&self, [a, b, c]: [E; 3]) -> [E; 2] {
-        // Without the integer part, the first sum is still a multiple of 2^-48, and thus of the
-        // last place of the second one. So the error of the next sum is exact.
+        // Without its integer part, the first sum is still a multiple of 2^-48. That is a multiple
+        // of the last place of the second one, which is below 2^-29. So the difference from the
+        // rounded sum of both is exact.
         let round = E::splat(ROUND_WIDE);
         let a = a - ((a + round) - round);
         let sum = a + b;
@@ -1301,16 +1346,36 @@ impl<'a> Rounding<'a> {
         (rounded * first * second, undecided)
     }
 
-    /// The output for the sum in one lane of a tile for each modulus.
+    /// The output for the sum in one lane of a tile for each modulus, for every `Z`. Half of an
+    /// even `P` is a positive `Z`.
     #[cold]
-    fn exact(&self, sums: &[Tile], [row, lane]: [usize; 2]) -> f64 {
-        let scaled = sums.iter().zip(&self.factors).zip(self.moduli.moduli);
-        let scaled = scaled.map(|((tile, factor), &p)| {
-            let (sum, p) = (i64::from(tile[row].0[lane] as i32), i64::from(p));
-            let x = (sum * factor[0] as i64).rem_euclid(p);
-            if 2 * x > p { x - p } else { x }
-        });
-        self.moduli.exact(scaled, self.exponent)
+    fn exact(&self, sums: &[Tile], at: [usize; 2]) -> f64 {
+        let (pairs, others) = sums.split_at(2 * self.pairs.len());
+        let pairs = self.pairs.iter().zip(pairs.as_chunks().0);
+        let others = self.others.iter().zip(others.as_chunks().0);
+        let pairs = pairs.map(|(part, sums)| part.exact(sums, at));
+        let others = others.map(|(part, sums)| part.exact(sums, at));
+        // Up to a multiple of `P`, the difference of these sums is `Z`. The product is that of the
+        // divisors so far.
+        let mut sums = [[0; 8]; 2];
+        let mut product = [1, 0, 0, 0, 0, 0, 0, 0];
+        for (x, d) in pairs.chain(others) {
+            sums = sums.map(|sum| limbs8_mul_u64(&sum, u64::from(d)));
+            let sum = &mut sums[usize::from(x < 0)];
+            limbs8_add_mul_u64(sum, &product, x.unsigned_abs(), 8);
+            product = limbs8_mul_u64(&product, u64::from(d));
+        }
+        loop {
+            let negative = limbs8_cmp(&sums[0], &sums[1]).is_lt();
+            let mut magnitude = sums[usize::from(negative)];
+            limbs8_sub_in_place(&mut magnitude, &sums[usize::from(!negative)], 8);
+            let twice = limbs8_shl1(&magnitude).unwrap_or([u64::MAX; 8]);
+            let order = limbs8_cmp(&twice, &product);
+            if order.is_le() {
+                return round_dyadic_limbs(&magnitude, self.exponent, negative && order.is_lt());
+            }
+            limbs8_add_mul_u64(&mut sums[usize::from(!negative)], &product, 1, 8);
+        }
     }
 
     /// Rounds some rows of `n` outputs, of which the first `width` ones have sums. These are in a
@@ -1350,13 +1415,21 @@ impl<const FUSED: bool> packed::Job for Outputs<'_, FUSED> {
     #[inline(always)]
     fn run<E: Eight>(self) {
         let rounding = self.rounding;
-        let moduli = rounding.factors.len();
+        let moduli = rounding.moduli.moduli.len();
         for (row, out) in self.out.chunks_mut(self.n).enumerate() {
             let width = self.width.min(out.len());
             let groups = out[..width].chunks_mut(LANES);
             for (out, sums) in groups.zip(self.sums.chunks_exact(moduli)) {
+                // Sixteen outputs at once use the pipelines better if there are enough registers.
+                let fractions = if E::REGISTERS >= 32 {
+                    rounding.fractions::<E, FUSED, 2>(sums, [row, 0])
+                } else {
+                    let [first] = rounding.fractions::<E, FUSED, 1>(sums, [row, 0]);
+                    let [second] = rounding.fractions::<E, FUSED, 1>(sums, [row, 1]);
+                    [first, second]
+                };
                 for (half, out) in out.chunks_mut(8).enumerate() {
-                    let (parts, any) = rounding.parts::<E, FUSED>(sums, [row, half]);
+                    let Fraction(parts, any) = fractions[half];
                     let near = rounding.near::<E, FUSED>(parts);
                     let (rounded, undecided) = rounding.round::<E, FUSED>(near, any);
                     let mut all = [0.0; 8];
@@ -1368,7 +1441,10 @@ impl<const FUSED: bool> packed::Job for Outputs<'_, FUSED> {
                             }
                         }
                     }
-                    out.copy_from_slice(&all[..out.len()]);
+                    match out.first_chunk_mut() {
+                        Some(out) => *out = all,
+                        None => out.copy_from_slice(&all[..out.len()]),
+                    }
                 }
             }
         }
@@ -1938,7 +2014,8 @@ mod tests {
         fn run<E: Eight>(self) -> Self::Out {
             let mut all = Vec::new();
             for at in 0..2 * LANES {
-                let (parts, any) = self.0.parts::<E, FUSED>(self.1, [at / 2, at % 2]);
+                let [Fraction(parts, any)] =
+                    self.0.fractions::<E, FUSED, 1>(self.1, [at / 2, at % 2]);
                 let near = self.0.near::<E, FUSED>(parts);
                 let (rounded, undecided) = self.0.round::<E, FUSED>(near, any);
                 let mut out = [[0.0; 8]; 3];

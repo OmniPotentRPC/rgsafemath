@@ -141,10 +141,11 @@ pub use simpson::{SimpsonError, simpson_sum_certified, simpson_weights_certified
 pub use spd::{SpdFactor, SpdFactorError, StorageOrder, proves_positive_definite};
 pub use special::{
     ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified, erfc_certified,
-    erfcx_certified, erfcx_certified_slice, erfcx_deriv, erfcx_deriv_slice, lambert_w0_certified,
-    lambert_wm1_certified, log_add_exp_certified, log_sum_exp_certified, phi1_certified,
-    phi1_certified_slice, phi2_certified, phi2_certified_slice, sincospi_certified,
-    sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
+    erfcx_certified, erfcx_certified_slice, erfcx_deriv, erfcx_deriv_certified,
+    erfcx_deriv_certified_slice, erfcx_deriv_slice, lambert_w0_certified, lambert_wm1_certified,
+    log_add_exp_certified, log_sum_exp_certified, phi1_certified, phi1_certified_slice,
+    phi2_certified, phi2_certified_slice, sincospi_certified, sincospi_certified_slice,
+    sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
 };
 pub use statistics::{
     beta_inc_certified, ln_beta_certified, ln_gamma_certified, normal_cdf_certified,

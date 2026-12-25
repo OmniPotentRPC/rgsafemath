@@ -14,12 +14,13 @@ module rgsafemath
   public :: ozaki2_dot
   public :: ln_certified, ln1p_certified, exp_certified, expm1_certified, atan_certified
   public :: half_minus_atan_over_pi, one_minus_sum
-  public :: erfcx_certified, erfc_certified, erf_certified
+  public :: erfcx_certified, erfcx_deriv_certified, erfc_certified, erf_certified
   public :: lambert_w0_certified, lambert_wm1_certified
   public :: phi1_certified, phi2_certified, sinpi_certified, cospi_certified
   public :: sincospi_certified, sinhc_pair_certified
   public :: log_add_exp_certified, log_sum_exp_certified
-  public :: exp_certified_slice, erfcx_certified_slice, erfcx_deriv_slice
+  public :: exp_certified_slice, erfcx_certified_slice
+  public :: erfcx_deriv_certified_slice, erfcx_deriv_slice
   public :: phi1_certified_slice, phi2_certified_slice
   public :: sinpi_certified_slice, cospi_certified_slice, sincospi_certified_slice
   public :: repro_sum, repro_dot, fast_acc_sum, fab_sum
@@ -141,6 +142,12 @@ contains
     r = rgsafemath_erfcx_certified(x)
   end function
 
+  !> Derivative of erfcx.
+  real(wp) function erfcx_deriv_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_erfcx_deriv_certified(x)
+  end function
+
   real(wp) function erfc_certified(x) result(r)
     real(wp), intent(in) :: x
     r = rgsafemath_erfc_certified(x)
@@ -231,6 +238,21 @@ contains
     rc = 0_c_int32_t
     if (n > 0) then
       rc = rgsafemath_erfcx_slice(xs, out_y, int(n, c_size_t))
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  !> Derivative of erfcx at xs.
+  subroutine erfcx_deriv_certified_slice(xs, out_d, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_d(:)
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    integer :: n
+    n = min(size(xs), size(out_d))
+    rc = 0_c_int32_t
+    if (n > 0) then
+      rc = rgsafemath_erfcx_deriv_certified_slice(xs, out_d, int(n, c_size_t))
     end if
     if (present(ierr)) ierr = int(rc)
   end subroutine

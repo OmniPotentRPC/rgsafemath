@@ -144,6 +144,11 @@ int main() {
         rgsafemath::erfcx_certified, [](const std::vector<double> &in, std::vector<double> &out) {
             rgsafemath::erfcx_certified_slice(in, out);
         });
+    const bool erfcx_deriv_ok = matches_scalar(
+        rgsafemath::erfcx_deriv_certified,
+        [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::erfcx_deriv_certified_slice(in, out);
+        });
     const bool phi1_ok = matches_scalar(
         rgsafemath::phi1_certified, [](const std::vector<double> &in, std::vector<double> &out) {
             rgsafemath::phi1_certified_slice(in, out);
@@ -162,6 +167,8 @@ int main() {
         });
     CHECK(exp_ok);
     CHECK(erfcx_ok);
+    CHECK(erfcx_deriv_ok);
+    CHECK(rgsafemath::erfcx_deriv_certified(0.0) == -1.1283791670955126);
     std::vector<double> erfcx_at(slice_in.size());
     rgsafemath::erfcx_certified_slice(slice_in, erfcx_at);
     rgsafemath::erfcx_deriv_slice(slice_in, erfcx_at, slice_out);

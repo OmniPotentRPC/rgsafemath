@@ -23,10 +23,13 @@ Forward mode uses =__enzyme_register_derivative_*=.
 Reverse mode uses =__enzyme_register_gradient_*=.
 Registered kernels include:
 
-- =erfcx_certified=: the rule calls =rgsafemath_erfcx_deriv_slice=.
-  The JAX and PyTorch rules call it too, and the CUDA kernel has the same steps.
+- =erfcx_certified=: the rule calls =rgsafemath_erfcx_deriv_certified=.
+  One rational function gives the difference itself, within 0.51 ULP everywhere.
+  The JAX rule calls its slice.
+  The PyTorch rule calls =rgsafemath_erfcx_deriv_slice= with =y = erfcx(x)=.
+  The CUDA kernel has the same steps.
   From =x = 10= on it sums the asymptotic series, within 0.51 ULP.
-  Below 10 it forms =2 x y - 2/sqrt(pi)= from the given =y = erfcx(x)=.
+  Below 10 it forms =2 x y - 2/sqrt(pi)=.
   The rounding error of =y= then shows, up to about 2e-14 near 10.
 - =lambert_w0_certified= and =phi1_certified=: singularity-free at =z = 0=.
 - =repro_sum=, =sum2=, =dot2=, and =log_sum_exp_certified=.

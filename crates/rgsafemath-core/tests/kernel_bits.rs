@@ -249,6 +249,12 @@ const SCALAR_KERNELS: &[Row] = &[
         &[(-26.6, -1e-20), (1e-20, 1e300), (0.0, 30.0)],
     ),
     (
+        "erfcx_deriv_certified",
+        rg::erfcx_deriv_certified,
+        Some(rg::erfcx_deriv_certified_slice),
+        &[(-26.55, -1e-20), (1e-20, 1e161), (0.0, 30.0)],
+    ),
+    (
         "erfcx_deriv(x, erfcx(x))",
         |x| rg::erfcx_deriv(x, rg::erfcx_certified(x)),
         None,
@@ -385,6 +391,7 @@ const SCALAR_BITS: &[(&str, u64)] = &[
     ("erf_certified", 0xef48_cefc_0851_60b1),
     ("erfc_certified", 0x2867_9ee6_5019_1582),
     ("erfcx_certified", 0x7b84_4946_d1ee_8016),
+    ("erfcx_deriv_certified", 0x1544_482f_f903_a14d),
     ("erfcx_deriv(x, erfcx(x))", 0xa7d8_7b0b_bb0b_65f5),
     ("lambert_w0_certified", 0x6d9c_637a_916d_d70c),
     ("lambert_wm1_certified", 0xb8e7_b515_8a2b_cf1b),

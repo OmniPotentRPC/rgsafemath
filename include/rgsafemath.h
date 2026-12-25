@@ -236,7 +236,7 @@ int32_t rgsafemath_gram_upper_ozaki_ii(
  * Largest errors found by a random search, in ULP. These are measurements, not proved
  * bounds. docs/orgmode/reference/kernels.org describes the search.
  *   ln 0.501, ln1p 0.501, exp 0.502, expm1 0.502, atan 0.501,
- *   half_minus_atan_over_pi 0.501, erfcx 0.510, erfc 0.511, erf 0.505,
+ *   half_minus_atan_over_pi 0.501, erfcx 0.510, erfcx_deriv 0.503, erfc 0.511, erf 0.505,
  *   lambert_w0 0.519, lambert_wm1 0.509, phi1 0.519, phi2 0.508,
  *   sinpi 0.511, cospi 0.511, sinhc_pair 0.514 and 0.510, log1mexp 0.502.
  *
@@ -252,6 +252,8 @@ double rgsafemath_half_minus_atan_over_pi(double t);
 double rgsafemath_one_minus_sum(const double *probs, size_t n);
 
 double rgsafemath_erfcx_certified(double x);
+/* d/dx erfcx(x) = 2*x*erfcx(x) - 2/sqrt(pi), without the cancellation of these terms. */
+double rgsafemath_erfcx_deriv_certified(double x);
 double rgsafemath_erfc_certified(double x);
 double rgsafemath_erf_certified(double x);
 double rgsafemath_lambert_w0_certified(double z);
@@ -309,7 +311,8 @@ double rgsafemath_student_t_quantile_certified(double p, double nu);
 /* Batched SIMD slice entry points (v0.4.0, AVX-512F / AVX2+FMA runtime dispatch) */
 int32_t rgsafemath_exp_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_erfcx_slice(const double *xs, double *out, size_t n);
-/* d/dx erfcx(x) at xs, given ys[i] = erfcx(xs[i]). Below x = 10 it is 2*x*y - 2/sqrt(pi),
+int32_t rgsafemath_erfcx_deriv_certified_slice(const double *xs, double *out, size_t n);
+/* The same derivative, given ys[i] = erfcx(xs[i]). Below x = 10 it is 2*x*y - 2/sqrt(pi),
  * where the rounding error of y grows to about 2e-14 of the result. From x = 10 on it is
  * an asymptotic series that does not read y. */
 int32_t rgsafemath_erfcx_deriv_slice(

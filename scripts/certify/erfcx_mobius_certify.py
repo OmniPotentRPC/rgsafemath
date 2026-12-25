@@ -6,17 +6,22 @@
 #   "numpy>=1.26",
 # ]
 # ///
-"""Derive the quotient of two polynomials that `erfcx_certified` evaluates for x > 0.
+"""Derive the quotients of two polynomials that `erfcx_certified` and
+`erfcx_deriv_certified` evaluate for x > 0.
 
-It approximates g(t) = (x + 3) * erfcx(x) by P(t) / Q(t), with t = (x - 3) / (x + 3) in
-[-1, 1] and both polynomials of degree 11. A Chebyshev-Lawson fit in 70-digit
-arithmetic gives the coefficients, each as a sum of two binary64 numbers.
+With t = (x - 3) / (x + 3) in [-1, 1], P(t) / Q(t) approximates
 
-The script reports the least value of |Q| on [-1, 1] and evaluates the quotient in
-double-double at 12,507 arguments. It fails if an error exceeds 0.52 ULP.
-`erfcx_mobius_cert.json` holds the coefficients, the relative error of the fit, and
-the largest error of the evaluation. `audit_v020_binary_ulp.py` measures the kernel of
-the library.
+- (x + 3) * erfcx(x) with polynomials of degree 11, for `erfcx_mobius_cert.json`, and
+- -(x + 3)^2 * erfcx'(x) with polynomials of degree 12, for `erfcx_deriv_mobius_cert.json`.
+
+Neither function has a zero, and both have a finite limit at each end. A
+Chebyshev-Lawson fit in 70-digit arithmetic gives the coefficients, each as a sum of two
+binary64 numbers.
+
+The script reports the least value of |Q| on [-1, 1] and evaluates each quotient in
+double-double at 12,507 arguments. It fails if an error exceeds 0.52 ULP. The JSON files
+hold the coefficients, the relative error of the fit, and the largest error of the
+evaluation. `audit_v020_binary_ulp.py` measures the kernels of the library.
 """
 
 from __future__ import annotations
@@ -71,6 +76,20 @@ def erfcx_ref(x: float):
             total += term
         return inv * total
     return erfcx_mp(x)
+
+
+def slope_ref(x):
+    """-erfcx'(x). Below 200 the two terms agree in up to five digits, and from there on the
+    asymptotic series has more digits than the working precision."""
+    x = mp.mpf(x)
+    if x < 200:
+        with mp.extradps(10):
+            return 2 / mp.sqrt(mp.pi) - 2 * x * erfcx_mp(x)
+    term = total = mp.mpf(1)
+    for m in range(1, 40):
+        term *= -mp.mpf(2 * m + 1) / (2 * x * x)
+        total += term
+    return total / (mp.sqrt(mp.pi) * x * x)
 
 
 def two_prod(a: float, b: float) -> tuple[float, float]:
@@ -134,17 +153,16 @@ def cheb_to_monomial(coeffs):
     return mono
 
 
-def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
+def derive(c_val: float, deg: int, power: int, exact, ends, name: str):
+    """Fit g(t) = (x + c)^power * exact(x), with `ends` for its values at t = -1 and 1."""
     c = mp.mpf(c_val)
     inv_sqrt_pi = 1 / mp.sqrt(mp.pi)
 
     def g_exact(t):
-        if t == 1:
-            return inv_sqrt_pi
-        if t == -1:
-            return c
+        if abs(t) == 1:
+            return ends[int(t > 0)]
         x = c * (1 + t) / (1 - t)
-        return (x + c) * erfcx_mp(x)
+        return (x + c) ** power * exact(x)
 
     M = 10 * (2 * deg + 2)
     T_nodes = [-mp.cos(mp.pi * i / (M - 1)) for i in range(M)]
@@ -228,15 +246,13 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
     inv_sqrt_pi_hi = float(inv_sqrt_pi)
     inv_sqrt_pi_lo = float(inv_sqrt_pi - mp.mpf(inv_sqrt_pi_hi))
 
-    def eval_erfcx_f64_comp(x: float) -> float:
-        if x == 0.0:
-            return 1.0
+    def eval_quotient(x: float) -> float:
         if x > 1e15:
             # First term of the asymptotic series
-            q1 = inv_sqrt_pi_hi / x
-            tp_hi, tp_lo = two_prod(q1, x)
-            r = (inv_sqrt_pi_hi - tp_hi) - tp_lo + inv_sqrt_pi_lo
-            return q1 + r / x
+            res = inv_sqrt_pi_hi, inv_sqrt_pi_lo
+            for _ in range(power):
+                res = dd_div(res, (x, 0.0))
+            return res[0] + res[1]
         # Exact (x - c) and (x + c) as double-doubles
         num = two_sum(x, -c_val)
         den = two_sum(x, c_val)
@@ -248,11 +264,12 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
         for k in range(deg - 1, -1, -1):
             pv = dd_add(dd_mul(pv, t), (p_hi[k], p_lo[k]))
             qv = dd_add(dd_mul(qv, t), (q_hi[k], q_lo[k]))
-        rat = dd_div(pv, qv)
-        res = dd_div(rat, den)
+        res = dd_div(pv, qv)
+        for _ in range(power):
+            res = dd_div(res, den)
         return res[0] + res[1]
 
-    # Sampled grid. exp(x*x)*erfc(x) overflows mpmath at 1e200.
+    # Sampled grid
     test_xs = np.concatenate([
         np.geomspace(1e-16, 1e-2, 1500),
         np.linspace(0.0, 2.0, 3000),
@@ -266,9 +283,9 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
     gt_051 = 0
     for xv in test_xs:
         xf = float(xv)
-        exact = erfcx_ref(xf)
-        got = eval_erfcx_f64_comp(xf)
-        ulp_err = float(abs(mp.mpf(got) - exact) / ulp_f64(exact))
+        want = exact(xf)
+        got = eval_quotient(xf)
+        ulp_err = float(abs(mp.mpf(got) - want) / ulp_f64(want))
         if ulp_err > max_ulp:
             max_ulp = ulp_err
             worst_x = xf
@@ -276,7 +293,7 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
             gt_051 += 1
 
     print(
-        f"SAMPLED erfcx ({deg},{deg}) c={c_val} over {len(test_xs)} pts: "
+        f"SAMPLED {name} ({deg},{deg}) c={c_val} over {len(test_xs)} pts: "
         f"max_ulp = {max_ulp:.6f} at x = {worst_x:.17g} (>0.51 ULP: {gt_051})"
     )
     if max_ulp > 0.52:
@@ -295,8 +312,10 @@ def derive_mobius_erfcx(c_val: float = 2.0, deg: int = 11):
         "q_hi_hex": [v.hex() for v in q_hi],
         "q_lo_hex": [v.hex() for v in q_lo],
     }
-    Path(__file__).with_name("erfcx_mobius_cert.json").write_text(json.dumps(out, indent=2))
+    Path(__file__).with_name(f"{name}_mobius_cert.json").write_text(json.dumps(out, indent=2))
 
 
 if __name__ == "__main__":
-    derive_mobius_erfcx(3.0, 11)
+    limit = 1 / mp.sqrt(mp.pi)
+    derive(3.0, 11, 1, erfcx_ref, (mp.mpf(3), limit), "erfcx")
+    derive(3.0, 12, 2, slope_ref, (18 * limit, limit), "erfcx_deriv")

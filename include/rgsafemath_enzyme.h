@@ -29,10 +29,7 @@ extern "C" {
 
 /* Derivative of erfcx at x. rgsafemath.h describes its error. */
 static inline double rgsafemath_erfcx_deriv(double x) {
-    double y = rgsafemath_erfcx_certified(x);
-    double d = 0.0;
-    (void)rgsafemath_erfcx_deriv_slice(&x, &y, &d, 1);
-    return d;
+    return rgsafemath_erfcx_deriv_certified(x);
 }
 
 /*

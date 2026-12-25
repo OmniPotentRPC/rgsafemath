@@ -321,6 +321,20 @@ static const certified_kernel KERNELS[] = {
       {3.0, 64.0},
       {64.0, 1e15},
       {1e15, 1e150}}},
+    /* Above 5e153 the result is subnormal. */
+    {"erfcx_deriv_certified",
+     rgsafemath_erfcx_deriv_certified,
+     ref_erfcx_deriv_l,
+     ref_erfcx_deriv_q,
+     0.0,
+     {{-26.554, -6.5},
+      {-6.5, -0x1p-40},
+      {0x1p-40, 0.125},
+      {0.125, 3.0},
+      {3.0, 64.0},
+      {64.0, 1e15},
+      {1e15, 5e153},
+      {5e153, 4.77e161}}},
     /* Below x = 10 the two terms cancel. Above 1e152 the correction term underflows, and
        above 5e153 the result is subnormal. */
     {KERNEL(erfcx_deriv, erfcx_deriv),

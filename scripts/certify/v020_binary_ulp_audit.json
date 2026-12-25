@@ -18,6 +18,22 @@
       "gt_100_ulp": 0
     },
     {
+      "kernel": "erfcx_deriv_certified",
+      "n_points": 9500,
+      "max_ulp": 0.501224,
+      "worst_x": 2.343060765191298,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
+      "kernel": "erfcx_deriv_certified (hard cases)",
+      "n_points": 20,
+      "max_ulp": 0.501996,
+      "worst_x": 1.0813626902943279,
+      "gt_051_ulp": 0,
+      "gt_100_ulp": 0
+    },
+    {
       "kernel": "erfcx_deriv",
       "n_points": 4000,
       "max_ulp": 0.508043,

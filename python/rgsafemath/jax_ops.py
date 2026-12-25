@@ -62,6 +62,7 @@ _CPU_TARGETS = (
     "rgsafemath_xla_repro_dot_rows_f64",
     "rgsafemath_xla_erfcx_f64",
     "rgsafemath_xla_erfcx_deriv_f64",
+    "rgsafemath_xla_erfcx_deriv_certified_f64",
     "rgsafemath_xla_lambert_w0_f64",
     "rgsafemath_xla_log_sum_exp_f64",
     "rgsafemath_xla_log_sum_exp_rows_f64",
@@ -499,7 +500,7 @@ def repro_dot(
 
 
 # ---------------------------------------------------------------------------
-# 2. erfcx (single-branch Mobius (11,11) XLA FFI + EFT/asymptotic JVP/VJP)
+# 2. erfcx and its derivative (one pole-free rational each, XLA FFI)
 # ---------------------------------------------------------------------------
 @_custom_jvp
 def _erfcx_ffi(x64: jax.Array) -> jax.Array:
@@ -516,8 +517,8 @@ def _erfcx_jvp(primals, tangents):
     y = _erfcx_ffi(x64)
     out_type = jax.ShapeDtypeStruct(x64.shape, jnp.float64)
     dy_dx = jax.ffi.ffi_call(
-        "rgsafemath_xla_erfcx_deriv_f64", out_type, vmap_method="broadcast_all"
-    )(x64, y)
+        "rgsafemath_xla_erfcx_deriv_certified_f64", out_type, vmap_method="broadcast_all"
+    )(x64)
     return y, dy_dx * dx
 
 

@@ -485,7 +485,47 @@ fn edges() -> Vec<f64> {
     xs.iter().flat_map(|&x| [x, -x]).collect()
 }
 
-const EDGE_BITS: &[(&str, u64)] = &[];
+const EDGE_BITS: &[(&str, u64)] = &[
+    ("exp_certified", 0x9d1f_99e9_7330_a696),
+    ("expm1_certified", 0x8ae9_a201_8fa5_eb82),
+    ("ln_certified", 0x3715_479d_1af2_7bbe),
+    ("ln_fast", 0xd2e5_a1f0_95f3_7eea),
+    ("ln_reduced", 0x3715_479d_1af2_7bbe),
+    ("ln1p_certified", 0x7c82_ecb8_9932_9e2e),
+    ("log2_certified", 0xae5a_0999_6fb8_45a6),
+    ("log10_certified", 0x8a72_5081_ef85_ffa2),
+    ("log1mexp", 0x4495_46c0_58b0_4f29),
+    ("log_sinh_positive", 0xdfa9_1242_fc53_3d3f),
+    ("atan_certified", 0x9c26_6544_8bed_90f4),
+    ("half_minus_atan_over_pi", 0xa850_fb74_d130_30ab),
+    ("asin_certified", 0x5f78_e15e_0044_8c17),
+    ("acos_certified", 0xdf18_fbfd_78a0_c630),
+    ("asinc_certified", 0x1541_f6fd_8ddd_ac47),
+    ("asinc_deriv_certified", 0x14df_5aa6_62f7_2e56),
+    ("erf_certified", 0x2f31_b3c8_bec2_6792),
+    ("erfc_certified", 0x0121_abb0_1589_ec49),
+    ("erfcx_certified", 0xa1f9_25fd_d028_ab6f),
+    ("erfcx_deriv_certified", 0xd49b_0a9e_4255_5936),
+    ("erfcx_deriv(x, erfcx(x))", 0xdbea_94fc_acd2_44d5),
+    ("lambert_w0_certified", 0x55b2_bf7a_9832_c6df),
+    ("lambert_wm1_certified", 0xfd8a_4e25_4f81_4c93),
+    ("phi1_certified", 0x0cf9_5c96_fd3f_fcde),
+    ("phi2_certified", 0xcf09_7386_3d5d_65df),
+    ("sinpi_certified", 0x7788_6689_b674_bca5),
+    ("cospi_certified", 0x6f4d_65a6_c515_3631),
+    ("sincospi_certified.0", 0x7788_6689_b674_bca5),
+    ("sincospi_certified.1", 0x6f4d_65a6_c515_3631),
+    ("sinhc_pair_certified.0", 0xfe40_16f0_b579_e071),
+    ("sinhc_pair_certified.1", 0x4a8e_5e16_17b4_30b4),
+    ("log_add_exp_certified(x, 1/64)", 0x2280_81ff_ca13_358c),
+    ("log_add_exp_certified(x, -x)", 0x16e3_d808_2f2f_201d),
+    ("ln_gamma_certified", 0x838e_4b3e_7e9f_1637),
+    ("normal_sf_certified", 0x047c_f668_ab56_fe2d),
+    ("normal_cdf_certified", 0xa8ba_a8b1_ff6c_eb33),
+    ("normal_pdf_certified", 0xc06a_47e0_fbe3_4ab8),
+    ("normal_quantile_certified", 0xb873_ba97_491c_5925),
+    ("normal_isf_certified", 0x135a_e030_a479_b591),
+];
 
 #[test]
 fn scalar_kernels_return_the_recorded_bits_at_the_edges() {
@@ -1059,7 +1099,26 @@ fn functions_of_several_arguments_return_the_recorded_bits_at_the_corners() {
             over_corners(|[f, g]| rg::safe_givens(f, g).into()),
         ),
     ];
-    const BITS: &[(&str, u64)] = &[];
+    const BITS: &[(&str, u64)] = &[
+        ("atan2_certified", 0x0a77_513a_d742_9e2f),
+        ("log_add_exp_certified", 0x1aa3_beac_d1c3_0682),
+        ("ln_beta_certified", 0xe398_d85f_3612_8f3f),
+        ("gamma_inc_certified", 0xb330_130e_c122_7beb),
+        ("student_t_sf_certified", 0xd532_024c_3ff4_029d),
+        ("student_t_quantile_certified", 0xa6f4_52ec_0c69_25ee),
+        ("beta_inc_certified", 0x8ff1_8756_8553_2b30),
+        ("beta_quantile_certified", 0xc9d2_c35d_4eb5_3cac),
+        ("two_sum", 0x1093_ff25_732c_0d38),
+        ("two_prod", 0xaf1a_900a_9750_8274),
+        ("two_prod_fma", 0xaf1a_900a_9750_8274),
+        ("exact_fma_ro", 0x0478_4c7c_9be9_9b72),
+        ("comp_horner", 0xa298_9a60_cf03_1bdf),
+        ("comp_clenshaw", 0x033d_8b0a_144c_cdae),
+        ("solve_quadratic_real", 0x7105_1034_fecd_6f7f),
+        ("kahan_triangle_area", 0xf259_1892_2a2a_c6d8),
+        ("robust_complex_div", 0x9f45_82d0_a4dd_a01e),
+        ("safe_givens", 0xae5d_644c_3598_e3be),
+    ];
     assert_table(BITS, &rows);
 }
 

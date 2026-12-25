@@ -69,9 +69,16 @@ def nearest(a: Dyadic) -> float:
     return float(m << e) if e >= 0 else m / (1 << -e)
 
 
+def ldexp(x: float, power: int) -> float:
+    """`x * 2^power`, rounded once also for a subnormal result. Infinite for an overflow."""
+    try:
+        return math.ldexp(x, power)
+    except OverflowError:
+        return math.copysign(math.inf, x)
+
+
 def scaled(xs: np.ndarray, power: int) -> np.ndarray:
-    """`xs * 2^power`, rounded once also for a subnormal result."""
-    return np.array([math.ldexp(x, power) for x in xs.flat]).reshape(xs.shape)
+    return np.array([ldexp(x, power) for x in xs.flat]).reshape(xs.shape)
 
 
 # ============================================================================
@@ -105,7 +112,7 @@ class Tally:
             return self.verdict(label, math.inf)
         drop = abs(m).bit_length() - n.bit_length() - 80
         leading = abs(m) >> drop if drop > 0 else abs(m) << -drop
-        ratio = math.ldexp(leading // n, min(e - f + drop, 900))
+        ratio = ldexp(leading // n, e - f + drop)
         if total([(abs(m), e), (-n, f)])[0] > 0:
             ratio = max(ratio, math.nextafter(1.0, 2.0))
         self.verdict(label, ratio)
@@ -174,7 +181,9 @@ def series(draw: random.Random) -> Iterator[tuple[str, np.ndarray, float]]:
                         c[0] = -nearest(rest)
                     for power in (0, -1060, -900, 900) if n < 60 else (0,):
                         label = f"n={n} {kind} cancel={cancel} 2^{power} x={x.hex()}"
-                        yield label, scaled(c, power), x
+                        multiple = scaled(c, power)
+                        if np.isfinite(multiple).all():
+                            yield label, multiple, x
 
 
 def comp_clenshaw(lib: ctypes.CDLL, tally: Tally) -> None:
@@ -380,7 +389,7 @@ def clipped(v: Fraction) -> float:
     try:
         return float(v)
     except OverflowError:
-        return math.copysign(sys.float_info.max, v)
+        return sys.float_info.max if v > 0 else -sys.float_info.max
 
 
 def goal_cert_pcg_refine(lib: ctypes.CDLL, tally: Tally) -> None:

@@ -656,7 +656,7 @@ fn through_slice(f: Slice, x: f64) -> Vec<f64> {
     for n in [1, 7, 8, 9, 40] {
         let mut out = vec![0.0; n];
         f(&vec![x; n], &mut out);
-        results.extend(out);
+        results.extend_from_slice(&out);
         // One such element among ordinary ones
         for at in [0, n / 2, n - 1] {
             let mut xs = vec![0.75; n];

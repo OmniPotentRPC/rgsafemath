@@ -6,7 +6,7 @@ program test_rgsafemath
   use rgsafemath
   implicit none
 
-  real(wp) :: xs(4), ys(4), val, bnd, r, p1, p2, sp, cp
+  real(wp) :: xs(4), ys(4), cs(4), val, bnd, r, p1, p2, sp, cp
   real(wp) :: v_in(9), v_out1(9), v_out2(9), sh_v, sh_e, gc, gs, gr, q1, q2
   real(wp) :: r_sum, r_dot, f_sum, fab1, fab2
   real(wp) :: cheb_c(2)
@@ -45,9 +45,8 @@ program test_rgsafemath
 
   ! An infinite term gives the infinity of plain arithmetic.
   xs(2) = ieee_value(1.0_wp, ieee_negative_inf)
-  if (sum2(xs) > -huge(1.0_wp) .or. ieee_is_nan(sum2(xs)) .or. &
-      dot2(xs, ys) > -huge(1.0_wp) .or. ieee_is_nan(dot2(xs, ys)) .or. &
-      ieee_is_nan(dot_k(xs, ys, 3)) .or. ieee_is_nan(sum_k(xs, 3))) then
+  cs = [sum2(xs), dot2(xs, ys), sum_k(xs, 3), dot_k(xs, ys, 3)]
+  if (any(ieee_is_nan(cs)) .or. any(cs(1:2) > -huge(1.0_wp))) then
     error stop "a compensated sum lost an infinity"
   end if
 

@@ -23,19 +23,31 @@
 //!   V = \sum_{k=0}^{66} \mathrm{bins}\[k\] \cdot 2^{32k - 1074}.
 //! \]
 //! Each `i64` limb holds a signed 32-bit digit plus 31 bits of lazy carry
-//! headroom, absorbing millions of additions before a carry pass is required.
+//! headroom, absorbing about a million additions before a carry pass is required.
 //!
 //! Because integer limb addition is **strictly associative and commutative**,
 //! `ReproAcc::merge` is an exact monoid homomorphism: for any permutation of
 //! inputs, any thread/rank count \(P\), and any reduction tree,
 //! `ReproAcc::finalize()` yields the **exact same correctly rounded `binary64`
 //! bit pattern** (within \(0.5\,\mathrm{ULP}\) of the exact mathematical sum).
+//!
+//! # Speed
+//!
+//! Most sums do not need the accumulator. [`repro_sum`] and [`repro_dot`] add up in windows, where
+//! the errors of floating-point additions are exact numbers (module `windows`). The accumulator
+//! takes over where that does not settle the last bit. For slices it uses windows too, or tables
+//! by exponent for numbers of very different sizes (module `deposit`).
+
+mod deposit;
+mod vectors;
+mod windows;
 
 use crate::cert::decode_f64;
-use crate::eft::two_prod_fma;
 use crate::environment::in_default;
-use crate::exact::{FULL_BASE, FULL_LIMBS, add_shifted, round_signed};
-use crate::lanes::sum::{Acc, dot, per_lane, sum, underflow};
+use crate::exact::{FULL_BASE, FULL_LIMBS, add_shifted, round_signed, round_words};
+use crate::lanes::packed::{Eight, Job, dispatch, fused};
+use alloc::boxed::Box;
+use vectors::{Vector, Work, run, run_in_default};
 
 /// Number of signed radix-\(2^{32}\) limbs covering all finite `binary64` values.
 /// \(67 \times 32 = 2144\) bits \(> 2098\) bits required for \(2^{-1074}\) to \(2^{1024}\).
@@ -44,23 +56,28 @@ pub const REPRO_LIMBS: usize = 67;
 /// Minimum exponent of a finite `binary64` significand (subnormal LSB = \(2^{-1074}\)).
 const MIN_EXP: i32 = -1074;
 
-/// Carry normalization cadence for 3-limb 32-bit additions: flush carries well
-/// before any `i64` limb can overflow (\(\pm 2^{62}\) vs per-add limb contribution \(\le 2^{32}\)).
+/// Carry normalization cadence. An addition changes a limb by less than \(2^{41}\), so that no
+/// `i64` limb gets close to \(2^{63}\) before.
 const NORMALIZE_INTERVAL: u32 = 1 << 20;
 
-/// Carry normalization cadence for 2-limb overlapping additions where `hi` has
-/// magnitude \(\le 2^{52}\): \(1536 \cdot 2^{52} + 2^{32} < 2^{63}\).
-const OVERLAP_CHUNK: usize = 1536;
+/// Up to this many numbers or products go to the accumulator one by one.
+const ONE_BY_ONE: usize = 16;
 
 /// Canonical IEEE 754 quiet NaN bit pattern (sign 0, zero payload) so NaN
 /// propagation is strictly order- and rank-independent across merges.
-const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+pub(crate) const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 
 const FLAG_HAS_NAN: u32 = 1 << 0;
 const FLAG_HAS_POS_INF: u32 = 1 << 1;
 const FLAG_HAS_NEG_INF: u32 = 1 << 2;
 const FLAG_HAS_POS_ZERO_OR_NONZERO: u32 = 1 << 3;
 const FLAG_HAS_NEG_ZERO: u32 = 1 << 4;
+
+/// The exponent field of `x`.
+#[inline(always)]
+fn field(x: f64) -> u64 {
+    x.to_bits() << 1 >> 53
+}
 
 /// Fixed-size, `no_std`, `#[repr(C)]` bit-exact superaccumulator (552 bytes).
 ///
@@ -98,12 +115,6 @@ impl ReproAcc {
     }
 
     /// Accumulate a single `binary64` value exactly.
-    ///
-    /// Normals go through the 3-limb split (`add_normal_unchecked`). The 2-limb
-    /// split (`add_normal_2limb_unchecked`) leaves a limb of magnitude up to
-    /// `2^52`, and `NORMALIZE_INTERVAL` (`2^20`) such adds overflow `i64`
-    /// (`2^20 * 2^52 = 2^72`). That path is only safe inside `add_overlap_block`,
-    /// which normalizes every `OVERLAP_CHUNK` (1536) values.
     #[inline]
     pub fn add(&mut self, x: f64) {
         let bits = x.to_bits();
@@ -116,10 +127,7 @@ impl ReproAcc {
         if exp_m1 < 2046 {
             self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
             self.add_normal_unchecked(bits, exp_m1);
-            self.pending = self.pending.wrapping_add(1);
-            if self.pending >= NORMALIZE_INTERVAL {
-                self.normalize();
-            }
+            self.count();
             return;
         }
 
@@ -154,11 +162,7 @@ impl ReproAcc {
         let sign_mask = (bits as i64) >> 63;
         self.bins[0] += (lo ^ sign_mask) - sign_mask;
         self.bins[1] += (mid ^ sign_mask) - sign_mask;
-
-        self.pending = self.pending.wrapping_add(1);
-        if self.pending >= NORMALIZE_INTERVAL {
-            self.normalize();
-        }
+        self.count();
     }
 
     /// Branchless pure-64-bit exact accumulation for a finite normal `binary64`
@@ -186,578 +190,36 @@ impl ReproAcc {
         }
     }
 
-    /// Branchless 2-limb overlapping accumulation for a finite normal `binary64`
-    /// (`exp_m1 = exp_bits - 1` strictly in `0..2046`).
-    ///
-    /// Splits `smant * 2^shift = lo + hi * 2^32` with `0 <= lo < 2^32` and
-    /// `|hi| <= 2^52`, updating only 2 adjacent limbs (`limb`, `limb + 1`).
-    /// Callers MUST normalize before accumulating more than `OVERLAP_CHUNK`
-    /// (1536) elements and normalize before leaving `add_slice`.
+    /// Counts an addition of less than `2^41` to each limb.
     #[inline(always)]
-    fn add_normal_2limb_unchecked(&mut self, bits: u64, exp_m1: u32) {
-        let limb = (exp_m1 >> 5) as usize; // 0..=63 => limb + 1 <= 64 < REPRO_LIMBS (67)
-        let shift = exp_m1 & 31; // 0..=31 => 32 - shift in 1..=32 (< 64)
-        let mant = (1u64 << 52) | (bits & 0x000f_ffff_ffff_ffff);
-        let sign_mask = (bits as i64) >> 63;
-        let smant = ((mant as i64) ^ sign_mask) - sign_mask;
-        let lo = (((smant as u64) << shift) as u32) as i64;
-        let hi = smant >> (32 - shift);
-        // Safety: exp_m1 < 2046 => limb <= 63 => limb + 1 <= 64 < REPRO_LIMBS (67).
-        unsafe {
-            *self.bins.get_unchecked_mut(limb) += lo;
-            *self.bins.get_unchecked_mut(limb + 1) += hi;
+    fn count(&mut self) {
+        self.pending = self.pending.wrapping_add(1);
+        if self.pending >= NORMALIZE_INTERVAL {
+            self.normalize();
         }
-    }
-
-    /// Accumulate a chunk of at most `OVERLAP_CHUNK` elements using 4-way
-    /// unrolled 2-limb overlapping additions. Caller must have normalized
-    /// `self` beforehand and must normalize afterwards.
-    #[inline]
-    fn add_overlap_block(&mut self, block: &[f64]) {
-        debug_assert!(block.len() <= OVERLAP_CHUNK);
-        let ptr = block.as_ptr();
-        let len = block.len();
-        let mut i = 0usize;
-        let mut saw_normal = false;
-
-        while i + 4 <= len {
-            // Safety: `i + 3 < len`.
-            let (x0, x1, x2, x3) = unsafe {
-                (
-                    *ptr.add(i),
-                    *ptr.add(i + 1),
-                    *ptr.add(i + 2),
-                    *ptr.add(i + 3),
-                )
-            };
-            let b0 = x0.to_bits();
-            let b1 = x1.to_bits();
-            let b2 = x2.to_bits();
-            let b3 = x3.to_bits();
-            let e0 = (((b0 >> 52) & 0x7ff) as u32).wrapping_sub(1);
-            let e1 = (((b1 >> 52) & 0x7ff) as u32).wrapping_sub(1);
-            let e2 = (((b2 >> 52) & 0x7ff) as u32).wrapping_sub(1);
-            let e3 = (((b3 >> 52) & 0x7ff) as u32).wrapping_sub(1);
-            if e0.max(e1).max(e2).max(e3) < 2046 {
-                saw_normal = true;
-                self.add_normal_2limb_unchecked(b0, e0);
-                self.add_normal_2limb_unchecked(b1, e1);
-                self.add_normal_2limb_unchecked(b2, e2);
-                self.add_normal_2limb_unchecked(b3, e3);
-            } else {
-                for (x, b, e) in [(x0, b0, e0), (x1, b1, e1), (x2, b2, e2), (x3, b3, e3)] {
-                    if e < 2046 {
-                        saw_normal = true;
-                        self.add_normal_2limb_unchecked(b, e);
-                    } else {
-                        self.add_non_normal(x);
-                    }
-                }
-            }
-            i += 4;
-        }
-        while i < len {
-            // Safety: `i < len`.
-            let x = unsafe { *ptr.add(i) };
-            let b = x.to_bits();
-            let e = (((b >> 52) & 0x7ff) as u32).wrapping_sub(1);
-            if e < 2046 {
-                saw_normal = true;
-                self.add_normal_2limb_unchecked(b, e);
-            } else {
-                self.add_non_normal(x);
-            }
-            i += 1;
-        }
-        if saw_normal {
-            self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-        }
-    }
-
-    /// Accumulate a non-normal `f64` (zero, subnormal, Inf, or NaN) without
-    /// triggering normalization (caller controls chunk normalization).
-    #[inline]
-    fn add_non_normal(&mut self, x: f64) {
-        let bits = x.to_bits();
-        let exp_bits = ((bits >> 52) & 0x7ff) as u32;
-        let frac = bits & ((1u64 << 52) - 1);
-        let neg = (bits >> 63) != 0;
-
-        if exp_bits == 0x7ff {
-            if frac != 0 {
-                self.nan_bits = CANONICAL_NAN_BITS;
-                self.flags |= FLAG_HAS_NAN;
-            } else if neg {
-                self.flags |= FLAG_HAS_NEG_INF;
-            } else {
-                self.flags |= FLAG_HAS_POS_INF;
-            }
-            return;
-        }
-
-        if frac == 0 {
-            if neg {
-                self.flags |= FLAG_HAS_NEG_ZERO;
-            } else {
-                self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-            }
-            return;
-        }
-
-        self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-        let lo = (frac & 0xffff_ffff) as i64;
-        let mid = (frac >> 32) as i64;
-        let sign_mask = (bits as i64) >> 63;
-        self.bins[0] += (lo ^ sign_mask) - sign_mask;
-        self.bins[1] += (mid ^ sign_mask) - sign_mask;
     }
 
     /// Accumulate an entire slice of `f64` values exactly.
     ///
-    /// On `x86_64` with `std` and AVX-512F, enters a 2-limb signed-mantissa
-    /// same-limb vector loop (12 instructions per 8 `f64` values, zero memory
-    /// scatter) that automatically hands off mixed-exponent streams (`len >=
-    /// 2048`) to a single-pass 4096-bucket exponent-indexed accumulator
-    /// matching or beating Radford Neal's `xsum_large`. Non-AVX-512 `std`
-    /// targets dispatch large slices (`len >= 4096`) directly to the bucket
-    /// accumulator and shorter slices to 4-way unrolled 2-limb overlapping
-    /// accumulation. Produces the exact same mathematical superaccumulator
-    /// state bit-for-bit on every ISA.
+    /// The result has the same bits as with one [`Self::add`] for each value. A slice takes far
+    /// less time.
     #[inline]
     pub fn add_slice(&mut self, xs: &[f64]) {
-        if xs.is_empty() {
+        if xs.len() <= ONE_BY_ONE {
+            for &x in xs {
+                self.add(x);
+            }
             return;
         }
-        #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        {
-            if std::is_x86_feature_detected!("avx512f")
-                && std::is_x86_feature_detected!("avx512dq")
-                && xs.len() >= 16
-            {
-                // Safety: runtime check confirmed AVX-512F and AVX-512DQ.
-                unsafe { self.add_slice_avx512(xs) };
-                return;
-            }
-        }
-        #[cfg(feature = "std")]
-        {
-            if xs.len() >= 4096 {
-                self.add_slice_large_buckets(xs);
-                return;
-            }
-        }
-        self.add_slice_scalar(xs);
-    }
-
-    /// Flush `count` (`1..=2047`) normal `binary64` values sharing top 12 bits
-    /// `ix = (sign << 11) | exp_bits` from a large-bucket accumulator slot into
-    /// `self.bins`.
-    #[cfg(feature = "std")]
-    #[inline(always)]
-    fn flush_large_bucket(&mut self, ix: usize, chunk: u64, count: u64) {
-        // Every accumulated word equals `(ix << 52) + frac` with `frac < 2^52`.
-        // For `count <= 2047`, `sum(frac) < 2^63` and `sum(mant) < 2^64`, so
-        // subtracting `(count * ix) << 52` mod 2^64 recovers `sum(frac)` exactly.
-        let sum_frac = chunk.wrapping_sub((count.wrapping_mul(ix as u64)) << 52);
-        let sum_mant = sum_frac + (count << 52);
-        let exp_m1 = ((ix & 0x7ff) as u32) - 1;
-        let limb = (exp_m1 >> 5) as usize;
-        let shift = exp_m1 & 31;
-        let scaled = (sum_mant as u128) << shift;
-        let lo = (scaled & 0xffff_ffff) as i64;
-        let mid = ((scaled >> 32) & 0xffff_ffff) as i64;
-        let hi = (scaled >> 64) as i64;
-        // Safety: exp_m1 in 0..2046 => limb <= 63 => limb + 2 <= 65 < REPRO_LIMBS (67).
-        unsafe {
-            if (ix & 0x800) != 0 {
-                *self.bins.get_unchecked_mut(limb) -= lo;
-                *self.bins.get_unchecked_mut(limb + 1) -= mid;
-                *self.bins.get_unchecked_mut(limb + 2) -= hi;
+        in_default(|| {
+            // A sum is a negative zero only if all numbers are. Mostly the first one is not.
+            self.flags |= if xs.iter().all(|x| x.to_bits() == vectors::SIGN) {
+                FLAG_HAS_NEG_ZERO
             } else {
-                *self.bins.get_unchecked_mut(limb) += lo;
-                *self.bins.get_unchecked_mut(limb + 1) += mid;
-                *self.bins.get_unchecked_mut(limb + 2) += hi;
-            }
-        }
-        self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-        self.pending = self.pending.wrapping_add(1);
-        if self.pending >= NORMALIZE_INTERVAL {
-            self.normalize();
-        }
-    }
-
-    #[cfg(feature = "std")]
-    #[cold]
-    #[inline(never)]
-    fn add_large_slow(
-        &mut self,
-        chunks: &mut [u64; 4096],
-        counts: &mut [i16; 4096],
-        ix: usize,
-        u: u64,
-    ) {
-        let exp_m1 = ((ix & 0x7ff) as u32).wrapping_sub(1);
-        if exp_m1 >= 2046 {
-            self.add(f64::from_bits(u));
-            return;
-        }
-        const LARGE_MAX_COUNT: i16 = 2047;
-        self.flush_large_bucket(ix, chunks[ix], LARGE_MAX_COUNT as u64);
-        chunks[ix] = u;
-        counts[ix] = LARGE_MAX_COUNT - 1;
-    }
-
-    /// Single-pass 4096-bucket exponent-indexed exact accumulator for large
-    /// slices (`xs.len() >= 4096`). Special buckets (`+-0`, subnormals, `+-Inf`,
-    /// `NaN`) have count 0 so the 4-way unrolled inner loop performs zero
-    /// special-value branches and zero mantissa masking.
-    #[cfg(feature = "std")]
-    fn add_slice_large_buckets(&mut self, xs: &[f64]) {
-        const LARGE_BUCKETS: usize = 4096;
-        const LARGE_MAX_COUNT: i16 = 2047;
-
-        let mut chunks = [0u64; LARGE_BUCKETS];
-        let mut counts = [LARGE_MAX_COUNT; LARGE_BUCKETS];
-        counts[0] = 0;
-        counts[2047] = 0;
-        counts[2048] = 0;
-        counts[4095] = 0;
-
-        macro_rules! step_large {
-            ($x:expr) => {{
-                let u = ($x).to_bits();
-                let ix = (u >> 52) as usize;
-                // Safety: `u >> 52 < 4096 = LARGE_BUCKETS`.
-                let c = unsafe { *counts.get_unchecked(ix) } - 1;
-                if c < 0 {
-                    self.add_large_slow(&mut chunks, &mut counts, ix, u);
-                } else {
-                    unsafe {
-                        *counts.get_unchecked_mut(ix) = c;
-                        let slot = chunks.get_unchecked_mut(ix);
-                        *slot = slot.wrapping_add(u);
-                    }
-                }
-            }};
-        }
-
-        let ptr = xs.as_ptr();
-        let len = xs.len();
-        let mut i = 0usize;
-        while i + 4 <= len {
-            // Safety: `i + 3 < len`.
-            let x0 = unsafe { *ptr.add(i) };
-            let x1 = unsafe { *ptr.add(i + 1) };
-            let x2 = unsafe { *ptr.add(i + 2) };
-            let x3 = unsafe { *ptr.add(i + 3) };
-            step_large!(x0);
-            step_large!(x1);
-            step_large!(x2);
-            step_large!(x3);
-            i += 4;
-        }
-        while i < len {
-            // Safety: `i < len`.
-            let x = unsafe { *ptr.add(i) };
-            step_large!(x);
-            i += 1;
-        }
-
-        // Mark special buckets clean so the 8-wide word scan skips them.
-        counts[0] = LARGE_MAX_COUNT;
-        counts[2047] = LARGE_MAX_COUNT;
-        counts[2048] = LARGE_MAX_COUNT;
-        counts[4095] = LARGE_MAX_COUNT;
-
-        let mut base = 0usize;
-        while base < LARGE_BUCKETS {
-            let all_clean = (counts[base]
-                & counts[base + 1]
-                & counts[base + 2]
-                & counts[base + 3]
-                & counts[base + 4]
-                & counts[base + 5]
-                & counts[base + 6]
-                & counts[base + 7])
-                == LARGE_MAX_COUNT;
-            if !all_clean {
-                for j in 0..8 {
-                    let ix = base + j;
-                    let c = counts[ix];
-                    if c != LARGE_MAX_COUNT {
-                        self.flush_large_bucket(ix, chunks[ix], (LARGE_MAX_COUNT - c) as u64);
-                    }
-                }
-            }
-            base += 8;
-        }
-    }
-
-    /// Chunked 4-way unrolled 2-limb overlapping scalar `add_slice`.
-    /// Normalizes before and after each `OVERLAP_CHUNK` block so `ReproAcc`
-    /// stays overflow-safe for subsequent `add`/`merge` calls.
-    #[inline]
-    fn add_slice_scalar(&mut self, xs: &[f64]) {
-        if self.pending > 0 {
-            self.normalize();
-        }
-        for block in xs.chunks(OVERLAP_CHUNK) {
-            self.add_overlap_block(block);
-            self.normalize();
-        }
-    }
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    #[target_feature(enable = "avx512f")]
-    #[allow(unsafe_op_in_unsafe_fn)]
-    #[inline(never)]
-    #[cold]
-    unsafe fn flush_avx512_limb(
-        &mut self,
-        limb: usize,
-        acc_lo: core::arch::x86_64::__m512i,
-        acc_hi: core::arch::x86_64::__m512i,
-    ) {
-        use core::arch::x86_64::*;
-        let l_sum = _mm512_reduce_add_epi64(acc_lo);
-        let h_sum = _mm512_reduce_add_epi64(acc_hi);
-        let h_tot = h_sum + (l_sum >> 32);
-        *self.bins.get_unchecked_mut(limb) += l_sum & 0xffff_ffff;
-        *self.bins.get_unchecked_mut(limb + 1) += h_tot & 0xffff_ffff;
-        *self.bins.get_unchecked_mut(limb + 2) += h_tot >> 32;
-        self.pending = self.pending.wrapping_add(1);
-        if self.pending >= NORMALIZE_INTERVAL {
-            self.normalize();
-        }
-    }
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    #[target_feature(enable = "avx512f,avx512dq")]
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn add_slice_avx512(&mut self, xs: &[f64]) {
-        use core::arch::x86_64::*;
-
-        // 192 vectors * 8 lanes = 1536 elements -> max |reduce_add(acc_hi)|
-        // <= 1536 * 2^52 = 0.75 * 2^63 < i64::MAX, zero horizontal overflow.
-        const AVX512_FLUSH_VECS: usize = 192;
-        const LARGE_HANDOFF_MIN: usize = 2048;
-
-        let v_0x7ff = _mm512_set1_epi64(0x7ff);
-        let v_one = _mm512_set1_epi64(1);
-        let v_2046 = _mm512_set1_epi64(2046);
-        let v_32 = _mm512_set1_epi64(32);
-        let v_frac_mask = _mm512_set1_epi64(0x000f_ffff_ffff_ffff_u64 as i64);
-        let v_implicit = _mm512_set1_epi64((1u64 << 52) as i64);
-        let v_mask32 = _mm512_set1_epi64(0xffff_ffff_u64 as i64);
-
-        let ptr = xs.as_ptr();
-        let len = xs.len();
-        let mut i = 0usize;
-        let mut saw_normal = false;
-
-        // Same-limb 2-limb vector accumulator (`acc_lo` in [0, 2^32), `acc_hi`
-        // signed in [-2^52, 2^52)). Keeps every same-limb stream in pure ZMM
-        // registers with zero memory scatter and splits into 3 radix-2^32 bins
-        // once every 1536 elements.
-        let mut cur_limb = usize::MAX;
-        let mut v_base_p1 = _mm512_setzero_si512();
-        let mut v_span = _mm512_setzero_si512();
-        let mut acc_lo = _mm512_setzero_si512();
-        let mut acc_hi = _mm512_setzero_si512();
-        let mut acc_vecs = 0usize;
-        let mut overlap_dirty = false;
-        let mut overlap_count = 0usize;
-        // Bit i of the last 16 vectors: 1 iff that vector was internally mixed.
-        // Handoff requires >= 12/16 so a same-limb stream is not retired by outliers.
-        let mut mix_hist: u16 = 0;
-        let mut needs_norm = self.pending > 0;
-
-        while i + 8 <= len {
-            // Tight inner same-limb hot loop: a single unsigned range test on
-            // `vexp - (cur_limb * 32 + 1) < span` simultaneously verifies that
-            // all 8 lanes are finite normals AND belong to `cur_limb`, while
-            // yielding `vshift` in [0, 31] directly.
-            if cur_limb != usize::MAX {
-                let i0 = i;
-                while i + 8 <= len && acc_vecs < AVX512_FLUSH_VECS {
-                    let vbits = _mm512_loadu_si512(ptr.add(i) as *const _);
-                    let vexp = _mm512_and_si512(_mm512_srli_epi64::<52>(vbits), v_0x7ff);
-                    let vshift = _mm512_sub_epi64(vexp, v_base_p1);
-                    if _mm512_cmplt_epu64_mask(vshift, v_span) != 0xff {
-                        break;
-                    }
-                    let vrshift = _mm512_sub_epi64(v_32, vshift);
-                    let vmant = _mm512_or_si512(_mm512_and_si512(vbits, v_frac_mask), v_implicit);
-                    let vsign = _mm512_srai_epi64::<63>(vbits);
-                    let vsmant = _mm512_sub_epi64(_mm512_xor_si512(vmant, vsign), vsign);
-                    let vlo = _mm512_and_si512(_mm512_sllv_epi64(vsmant, vshift), v_mask32);
-                    let vhi = _mm512_srav_epi64(vsmant, vrshift);
-                    acc_lo = _mm512_add_epi64(acc_lo, vlo);
-                    acc_hi = _mm512_add_epi64(acc_hi, vhi);
-                    acc_vecs += 1;
-                    i += 8;
-                }
-                let nvec = (i - i0) / 8;
-                if nvec >= 16 {
-                    mix_hist = 0;
-                } else if nvec > 0 {
-                    mix_hist <<= nvec as u32;
-                }
-                if acc_vecs == AVX512_FLUSH_VECS {
-                    self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
-                    acc_lo = _mm512_setzero_si512();
-                    acc_hi = _mm512_setzero_si512();
-                    acc_vecs = 0;
-                    needs_norm = self.pending > 0;
-                    if i + 8 > len {
-                        break;
-                    }
-                    continue;
-                }
-                if i + 8 > len {
-                    break;
-                }
-            }
-
-            // Mixed-exponent handoff: for large remaining slices delegate to the
-            // 4096-bucket accumulator; for shorter slices run an unrolled 2-limb
-            // overlapping block directly.
-            if mix_hist.count_ones() >= 12 {
-                if cur_limb != usize::MAX && acc_vecs > 0 {
-                    self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
-                    cur_limb = usize::MAX;
-                    acc_lo = _mm512_setzero_si512();
-                    acc_hi = _mm512_setzero_si512();
-                    acc_vecs = 0;
-                    needs_norm = self.pending > 0;
-                } else {
-                    cur_limb = usize::MAX;
-                }
-                if saw_normal {
-                    self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-                }
-                if needs_norm || overlap_dirty {
-                    self.normalize();
-                    needs_norm = false;
-                }
-                overlap_dirty = false;
-                overlap_count = 0;
-                if len - i >= LARGE_HANDOFF_MIN {
-                    self.add_slice_large_buckets(&xs[i..]);
-                    return;
-                }
-                let take = (len - i).min(OVERLAP_CHUNK);
-                self.add_overlap_block(&xs[i..i + take]);
-                self.normalize();
-                i += take;
-                mix_hist = 0x07ff; // 11 ones: one more mixed vector re-arms handoff
-                continue;
-            }
-
-            let vbits = _mm512_loadu_si512(ptr.add(i) as *const _);
-            let vexp = _mm512_and_si512(_mm512_srli_epi64::<52>(vbits), v_0x7ff);
-            let vexp_m1 = _mm512_sub_epi64(vexp, v_one);
-            let mask_norm = _mm512_cmplt_epu64_mask(vexp_m1, v_2046);
-
-            if mask_norm != 0xff {
-                if cur_limb != usize::MAX && acc_vecs > 0 {
-                    self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
-                    acc_lo = _mm512_setzero_si512();
-                    acc_hi = _mm512_setzero_si512();
-                    acc_vecs = 0;
-                }
-                cur_limb = usize::MAX;
-                if overlap_dirty {
-                    self.normalize();
-                    overlap_dirty = false;
-                    overlap_count = 0;
-                }
-                for k in 0..8 {
-                    self.add(*ptr.add(i + k));
-                }
-                mix_hist <<= 1;
-                needs_norm = self.pending > 0;
-                i += 8;
-                continue;
-            }
-
-            let vlimb = _mm512_srli_epi64::<5>(vexp_m1);
-            let vlimb0 = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vlimb));
-            if _mm512_cmpeq_epi64_mask(vlimb, vlimb0) == 0xff {
-                if overlap_dirty {
-                    self.normalize();
-                    needs_norm = false;
-                    overlap_dirty = false;
-                    overlap_count = 0;
-                }
-                saw_normal = true;
-                let limb0 = _mm_cvtsi128_si64(_mm512_castsi512_si128(vlimb)) as usize;
-                if cur_limb != usize::MAX && limb0 != cur_limb && acc_vecs > 0 {
-                    self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
-                    needs_norm = self.pending > 0;
-                }
-                mix_hist <<= 1;
-                cur_limb = limb0;
-                v_base_p1 = _mm512_set1_epi64(((limb0 << 5) + 1) as i64);
-                v_span = _mm512_set1_epi64(if limb0 == 63 { 30 } else { 32 });
-                let vshift = _mm512_sub_epi64(vexp, v_base_p1);
-                let vrshift = _mm512_sub_epi64(v_32, vshift);
-                let vmant = _mm512_or_si512(_mm512_and_si512(vbits, v_frac_mask), v_implicit);
-                let vsign = _mm512_srai_epi64::<63>(vbits);
-                let vsmant = _mm512_sub_epi64(_mm512_xor_si512(vmant, vsign), vsign);
-                acc_lo = _mm512_and_si512(_mm512_sllv_epi64(vsmant, vshift), v_mask32);
-                acc_hi = _mm512_srav_epi64(vsmant, vrshift);
-                acc_vecs = 1;
-                i += 8;
-            } else {
-                mix_hist = (mix_hist << 1) | 1;
-                if !overlap_dirty {
-                    if cur_limb != usize::MAX && acc_vecs > 0 {
-                        self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
-                        acc_lo = _mm512_setzero_si512();
-                        acc_hi = _mm512_setzero_si512();
-                        acc_vecs = 0;
-                        needs_norm = self.pending > 0;
-                    }
-                    cur_limb = usize::MAX;
-                    if needs_norm {
-                        self.normalize();
-                        needs_norm = false;
-                    }
-                    overlap_dirty = true;
-                    overlap_count = 0;
-                } else if overlap_count + 8 > OVERLAP_CHUNK {
-                    self.normalize();
-                    needs_norm = false;
-                    overlap_count = 0;
-                }
-                saw_normal = true;
-                overlap_count += 8;
-                for k in 0..8 {
-                    let b = (*ptr.add(i + k)).to_bits();
-                    let e = (((b >> 52) & 0x7ff) as u32).wrapping_sub(1);
-                    self.add_normal_2limb_unchecked(b, e);
-                }
-                i += 8;
-            }
-        }
-
-        if cur_limb != usize::MAX && acc_vecs > 0 {
-            self.flush_avx512_limb(cur_limb, acc_lo, acc_hi);
-        }
-        if saw_normal {
-            self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-        }
-        if overlap_dirty {
-            self.normalize();
-        }
-        while i < len {
-            self.add(*ptr.add(i));
-            i += 1;
-        }
-        if self.pending >= NORMALIZE_INTERVAL {
-            self.normalize();
-        }
+                FLAG_HAS_POS_ZERO_OR_NONZERO
+            };
+            run_in_default(AddAll { acc: self, xs });
+        });
     }
 
     /// Accumulate a dot product slice pair `sum_i x[i] * y[i]` inside the fixed
@@ -770,92 +232,53 @@ impl ReproAcc {
     /// full `2^-2148` lattice.
     #[inline]
     pub fn add_dot_slice(&mut self, x: &[f64], y: &[f64]) {
-        in_default(|| self.add_products(x, y));
+        let n = x.len().min(y.len());
+        in_default(|| self.add_products(&x[..n], &y[..n], Self::add_prod_extreme));
     }
 
-    fn add_products(&mut self, x: &[f64], y: &[f64]) {
-        let n = x.len().min(y.len());
-        if n == 0 {
+    /// Adds all products. Those that [`Self::add_ordinary_prod`] does not take go to `extreme`.
+    /// This needs the default environment.
+    fn add_products(&mut self, x: &[f64], y: &[f64], mut extreme: impl FnMut(&mut Self, f64, f64)) {
+        const BLOCK: usize = 1024;
+        let mut add = |acc: &mut Self, a, b| {
+            if !acc.add_ordinary_prod(a, b) {
+                extreme(acc, a, b);
+            }
+        };
+        if x.len() <= ONE_BY_ONE || !fused() {
+            for (&a, &b) in x.iter().zip(y) {
+                add(self, a, b);
+            }
             return;
         }
-        #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        {
-            if std::is_x86_feature_detected!("avx512f")
-                && std::is_x86_feature_detected!("avx512dq")
-                && n >= 16
-            {
-                // Safety: runtime check confirmed AVX-512F and AVX-512DQ.
-                unsafe { self.add_dot_slice_avx512(&x[..n], &y[..n]) };
-                return;
-            }
-        }
-        for i in 0..n {
-            self.add_prod(x[i], y[i]);
-        }
-    }
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    #[target_feature(enable = "avx512f,avx512dq")]
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn add_dot_slice_avx512(&mut self, x: &[f64], y: &[f64]) {
-        use core::arch::x86_64::*;
-
-        // Process in blocks of 4096 pairs -> 8192 exact terms fed into add_slice_avx512
-        // from stack-resident L1 buffers (zero heap allocation, full same-limb AVX-512F speed!).
-        const BLK: usize = 512;
-        let mut p_buf = [0.0f64; BLK];
-        let mut e_buf = [0.0f64; BLK];
-        let v_0x7ff = _mm512_set1_epi64(0x7ff);
-        let v_min_exp = _mm512_set1_epi64(54);
-        let v_max_span = _mm512_set1_epi64(2047 - 54);
-        let v_zero_pd = _mm512_setzero_pd();
-
-        let n = x.len();
-        let mut offset = 0usize;
-        while offset < n {
-            let chunk_n = (n - offset).min(BLK);
-            let xp = x.as_ptr().add(offset);
-            let yp = y.as_ptr().add(offset);
-            let mut p_cnt = 0usize;
-            let mut e_cnt = 0usize;
-            let mut i = 0usize;
-
-            while i + 8 <= chunk_n {
-                let vx = _mm512_loadu_pd(xp.add(i));
-                let vy = _mm512_loadu_pd(yp.add(i));
-                let vp = _mm512_mul_pd(vx, vy);
-                let vp_bits = _mm512_castpd_si512(vp);
-                let vp_exp = _mm512_and_si512(_mm512_srli_epi64::<52>(vp_bits), v_0x7ff);
-                // Safe exact two_prod_fma iff exp_bits(p) in [54, 2046] (neither
-                // p nor e can underflow into subnormal rounding or overflow to Inf/NaN).
-                let safe_mask =
-                    _mm512_cmplt_epu64_mask(_mm512_sub_epi64(vp_exp, v_min_exp), v_max_span);
-                if safe_mask == 0xff {
-                    let ve = _mm512_fmsub_pd(vx, vy, vp);
-                    _mm512_storeu_pd(p_buf.as_mut_ptr().add(p_cnt), vp);
-                    p_cnt += 8;
-                    if _mm512_cmp_pd_mask::<_CMP_NEQ_OQ>(ve, v_zero_pd) != 0 {
-                        _mm512_storeu_pd(e_buf.as_mut_ptr().add(e_cnt), ve);
-                        e_cnt += 8;
-                    }
-                } else {
-                    for k in 0..8 {
-                        self.add_prod(*xp.add(i + k), *yp.add(i + k));
+        let (mut high, mut low) = ([0.0; BLOCK + 8], [0.0; BLOCK + 8]);
+        let mut at = 0;
+        while at < x.len() {
+            // No block has less than eight products.
+            let left = x.len() - at;
+            let count = if left > BLOCK + 8 { BLOCK } else { left };
+            let (x, y) = (&x[at..at + count], &y[at..at + count]);
+            let (high, low) = (&mut high[..count], &mut low[..count]);
+            let products = Products {
+                x,
+                y,
+                high: &mut *high,
+                low: &mut *low,
+            };
+            if !dispatch(products) {
+                for i in 0..count {
+                    let (a, b) = (x[i], y[i]);
+                    let is_zero = high[i] == 0.0 && (a == 0.0 || b == 0.0);
+                    if !is_zero && !is_sum_of_two(high[i]) {
+                        // These two change neither a sum nor the sign of a zero.
+                        (high[i], low[i]) = (-0.0, 0.0);
+                        add(self, a, b);
                     }
                 }
-                i += 8;
             }
-            if p_cnt > 0 {
-                self.add_slice_avx512(&p_buf[..p_cnt]);
-            }
-            if e_cnt > 0 {
-                self.add_slice_avx512(&e_buf[..e_cnt]);
-            }
-            while i < chunk_n {
-                self.add_prod(*xp.add(i), *yp.add(i));
-                i += 1;
-            }
-            offset += chunk_n;
+            self.add_slice(high);
+            run_in_default(AddAll { acc: self, xs: low });
+            at += count;
         }
     }
 
@@ -880,123 +303,75 @@ impl ReproAcc {
     /// lattice and rounds once.
     #[inline]
     pub fn add_prod(&mut self, a: f64, b: f64) {
-        let [x, y] = [a, b].map(f64::to_bits);
-        let [field_a, field_b] = [x, y].map(|bits| (bits >> 52) as u32 & 0x7ff);
+        if !self.add_ordinary_prod(a, b) {
+            // The compiler can turn a test for a zero into a comparison, which takes a subnormal
+            // number for zero in some environments.
+            in_default(|| self.add_prod_extreme(a, b));
+        }
+    }
+
+    /// Adds `a * b` if both are normal numbers and no bit of the product is below the window or
+    /// close to its top. Tells whether that is so.
+    #[inline(always)]
+    fn add_ordinary_prod(&mut self, a: f64, b: f64) -> bool {
+        let [x, y] = [a.to_bits(), b.to_bits()];
+        let [field_a, field_b] = [(x >> 52) as u32 & 0x7ff, (y >> 52) as u32 & 0x7ff];
         let normal = field_a.wrapping_sub(1).max(field_b.wrapping_sub(1)) < 2046;
         // The last bit of the product in the window. Its unit is 2^(field_a + field_b - 2150).
         let bit = (field_a + field_b).wrapping_sub(2150 - 1074);
         if !normal || bit >= 32 * (REPRO_LIMBS as u32 - 4) {
-            // The compiler can turn a test for a zero into a comparison, which takes a subnormal
-            // number for zero in some environments.
-            return in_default(|| self.add_prod_extreme(a, b));
+            return false;
         }
-        let [x, y] = [x, y].map(|bits| (bits as i64, (1 << 52) | (bits & ((1 << 52) - 1))));
-        let product = u128::from(x.1) * u128::from(y.1);
-        let (low, high) = (product as u64, (product >> 64) as u64);
-        // The shift to the right is at least 1 and at most 32. So five limbs take the 106 bits.
+        let number = |bits: u64| (1 << 52 | bits & ((1 << 52) - 1)) as i64;
+        let sign = (x ^ y) as i64 >> 63;
+        let product = i128::from((number(x) ^ sign) - sign) * i128::from(number(y));
+        // The product is below 2^106, and the shift to the right is at least 1.
         let (limb, left) = ((bit / 32) as usize, bit % 32);
-        let right = 32 - left;
-        let middle = (low >> right) | (high << (64 - right));
-        let high = high >> right;
-        let parts = [low << left, middle, middle >> 32, high, high >> 32];
-        let sign = (x.0 ^ y.0) >> 63;
-        for (bin, part) in self.bins[limb..limb + 5].iter_mut().zip(parts) {
-            *bin += (i64::from(part as u32) ^ sign) - sign;
-        }
+        let rest = product >> (32 - left);
+        let bins = &mut self.bins[limb..limb + 4];
+        bins[0] += i64::from((product as u32) << left);
+        bins[1] += i64::from(rest as u32);
+        bins[2] += i64::from((rest >> 32) as u32);
+        bins[3] += (rest >> 64) as i64;
         self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-        self.pending = self.pending.wrapping_add(1);
-        if self.pending >= NORMALIZE_INTERVAL {
-            self.normalize();
-        }
+        self.count();
+        true
     }
 
     /// [`Self::add_prod`] for a zero, a subnormal number, an infinity or a NaN, and for a product
     /// that ends below the window or close to its top.
     #[cold]
     fn add_prod_extreme(&mut self, a: f64, b: f64) {
-        const INFINITY: u64 = 0x7ff << 52;
+        if let Some(product) = simple_product(a, b) {
+            return self.add(product);
+        }
+        self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
         let (na, ma, ea) = decode_f64(a);
         let (nb, mb, eb) = decode_f64(b);
-        let [x, y] = [a, b].map(|x| x.to_bits() & !(1 << 63));
-        let (least, most) = (x.min(y), x.max(y));
-        if least == 0 || most >= INFINITY {
-            // What `a * b` is, without an exception.
-            let product = match most {
-                INFINITY if least > 0 => f64::INFINITY,
-                INFINITY.. => f64::NAN,
-                _ => 0.0,
-            };
-            return self.add(if na == nb { product } else { -product });
-        }
-        let prod = i128::from(ma) * i128::from(mb);
-        let term = if na ^ nb { -prod } else { prod };
-        self.add_dyadic_i128(term, ea + eb);
-    }
-
-    /// Add `term * 2^exp`, where `exp` is the exponent of the least significant
-    /// bit of `term` (same convention as [`decode_f64`]).
-    ///
-    /// Bits below `2^-1074` are dropped. A term with any bit at or above
-    /// `2^1070` sets the matching infinity flag and is not partially stored.
-    #[cold]
-    fn add_dyadic_i128(&mut self, term: i128, exp: i32) {
-        if term == 0 {
-            return;
-        }
-        let neg = term < 0;
-        let mut mag = term.unsigned_abs();
-        // Bit 0 of `mag` corresponds to absolute exponent `exp`.
-        let mut bit = i64::from(exp) - i64::from(MIN_EXP);
-        if bit < 0 {
-            let drop = (-bit) as u32;
-            if drop >= 128 {
-                return;
-            }
-            mag >>= drop;
-            if mag == 0 {
-                return;
-            }
-            bit = 0;
-        }
-        let width = 128 - mag.leading_zeros();
-        let msb = bit + i64::from(width) - 1;
-        // Last stored bit is limb 66, bit 31: exponent 1069.
-        const LAST_BIT: i64 = (REPRO_LIMBS as i64) * 32 - 1;
-        if msb > LAST_BIT {
-            self.flags |= if neg {
-                FLAG_HAS_NEG_INF
-            } else {
+        let bit = ea + eb - MIN_EXP;
+        let product = u128::from(ma) * u128::from(mb);
+        // Bits below the window are lost.
+        let mut rest = product.checked_shr((-bit).max(0) as u32).unwrap_or(0);
+        let bit = bit.max(0) as u32;
+        if bit + (128 - rest.leading_zeros()) > 32 * REPRO_LIMBS as u32 {
+            self.flags |= if na == nb {
                 FLAG_HAS_POS_INF
+            } else {
+                FLAG_HAS_NEG_INF
             };
             return;
         }
-
-        let bit = bit as usize;
-        let mut limb = bit >> 5;
-        let align = bit & 31;
-        if align != 0 {
-            let low_bits = 32 - align;
-            let mask = (1u128 << low_bits) - 1;
-            let piece = (mag & mask) << align;
-            let signed = if neg { -(piece as i64) } else { piece as i64 };
-            debug_assert!(limb < REPRO_LIMBS);
-            self.bins[limb] += signed;
-            mag >>= low_bits;
-            limb += 1;
+        let mut left = bit % 32;
+        for bin in &mut self.bins[(bit / 32) as usize..] {
+            if rest == 0 {
+                break;
+            }
+            let digit = i64::from((rest as u32) << left);
+            *bin += if na == nb { digit } else { -digit };
+            rest >>= 32 - left;
+            left = 0;
         }
-        while mag != 0 {
-            debug_assert!(limb < REPRO_LIMBS);
-            let piece = (mag as u32) as i64;
-            self.bins[limb] += if neg { -piece } else { piece };
-            mag >>= 32;
-            limb += 1;
-        }
-
-        self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-        self.pending = self.pending.wrapping_add(1);
-        if self.pending >= NORMALIZE_INTERVAL {
-            self.normalize();
-        }
+        self.count();
     }
 
     /// Propagate signed carries across all 67 limbs so every limb lies in `[0, 2^32)`
@@ -1040,425 +415,193 @@ impl ReproAcc {
     /// Correctly round the exact superaccumulator value to IEEE 754 `binary64`
     /// (round-to-nearest-even).
     pub fn finalize(&self) -> f64 {
-        if (self.flags & FLAG_HAS_NAN) != 0 {
-            return f64::from_bits(CANONICAL_NAN_BITS);
+        if let Some(sum) = self.infinity_or_nan() {
+            return sum;
         }
-        let has_pos_inf = (self.flags & FLAG_HAS_POS_INF) != 0;
-        let has_neg_inf = (self.flags & FLAG_HAS_NEG_INF) != 0;
-        if has_pos_inf && has_neg_inf {
-            return f64::from_bits(CANONICAL_NAN_BITS);
+        let sum = self.rounded();
+        let all_negative_zeros =
+            self.flags & (FLAG_HAS_NEG_ZERO | FLAG_HAS_POS_ZERO_OR_NONZERO) == FLAG_HAS_NEG_ZERO;
+        if sum.to_bits() == 0 && all_negative_zeros {
+            return -0.0;
         }
-        if has_pos_inf {
-            return f64::INFINITY;
+        sum
+    }
+
+    /// The sum, if a summand is an infinity or a NaN.
+    #[inline]
+    fn infinity_or_nan(&self) -> Option<f64> {
+        const BOTH: u32 = FLAG_HAS_POS_INF | FLAG_HAS_NEG_INF;
+        if self.flags & FLAG_HAS_NAN != 0 {
+            return Some(f64::from_bits(CANONICAL_NAN_BITS));
         }
-        if has_neg_inf {
-            return f64::NEG_INFINITY;
+        match self.flags & BOTH {
+            0 => None,
+            FLAG_HAS_POS_INF => Some(f64::INFINITY),
+            FLAG_HAS_NEG_INF => Some(f64::NEG_INFINITY),
+            _ => Some(f64::from_bits(CANONICAL_NAN_BITS)),
         }
+    }
 
-        let mut work = *self;
-        work.normalize();
-
-        // Determine sign from top limb (all lower limbs are in [0, 2^32 - 1]).
-        let negative = work.bins[REPRO_LIMBS - 1] < 0;
-
-        // Compute exact magnitude in unsigned 32-bit limbs `mag[0..REPRO_LIMBS]`.
-        let mut mag = [0u32; REPRO_LIMBS];
-        let top_extra: u64 = if !negative {
-            for (dst, &src) in mag[..REPRO_LIMBS - 1]
-                .iter_mut()
-                .zip(work.bins[..REPRO_LIMBS - 1].iter())
-            {
-                *dst = src as u32;
-            }
-            let top = work.bins[REPRO_LIMBS - 1] as u64;
-            mag[REPRO_LIMBS - 1] = (top & 0xffff_ffff) as u32;
-            top >> 32
-        } else {
-            // Two's complement negation of the signed multi-limb integer.
-            let mut borrow: i64 = 0;
-            // `i` indexes both the signed bins and the unsigned magnitude.
-            #[allow(clippy::needless_range_loop)]
-            for i in 0..REPRO_LIMBS - 1 {
-                let v = -work.bins[i] - borrow;
-                if v < 0 {
-                    // v is in [-2^32, -1]; add 2^32 and borrow 1
-                    mag[i] = (v + (1i64 << 32)) as u32;
-                    borrow = 1;
-                } else {
-                    mag[i] = v as u32;
-                    borrow = 0;
-                }
-            }
-            let top = (-work.bins[REPRO_LIMBS - 1] - borrow) as u64;
-            mag[REPRO_LIMBS - 1] = (top & 0xffff_ffff) as u32;
-            top >> 32
-        };
-
-        // Find the most significant bit of the exact magnitude.
-        if top_extra > 0 {
-            // Magnitude >= 2^(67*32 - 1074) = 2^1070 >> f64::MAX (~2^1024) -> overflow.
-            return if negative {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
+    /// The number that the limbs stand for, rounded once.
+    fn rounded(&self) -> f64 {
+        let is_zero = |limbs: &[i64; 8]| limbs.iter().fold(0, |all, limb| all | limb) == 0;
+        // Most limbs are zeros.
+        let (mut limbs, mut exp) = (&self.bins[..], MIN_EXP);
+        while let Some((below, top)) = limbs.split_last_chunk::<8>()
+            && is_zero(top)
+        {
+            limbs = below;
         }
-
-        let mut msb_limb = None;
-        for i in (0..REPRO_LIMBS).rev() {
-            if mag[i] != 0 {
-                msb_limb = Some(i);
-                break;
-            }
+        while let Some((bottom, above)) = limbs.split_first_chunk::<8>()
+            && is_zero(bottom)
+        {
+            (limbs, exp) = (above, exp + 8 * 32);
         }
-        let Some(hi_idx) = msb_limb else {
-            // Exact mathematical zero: preserve -0.0 iff every input was -0.0.
-            let only_neg_zero = (self.flags & FLAG_HAS_NEG_ZERO) != 0
-                && (self.flags & FLAG_HAS_POS_ZERO_OR_NONZERO) == 0;
-            return if only_neg_zero { -0.0 } else { 0.0 };
-        };
-
-        let bit_in_limb = 31 - mag[hi_idx].leading_zeros() as usize;
-        // Exact bit index from LSB (bit 0 corresponds to 2^{-1074}).
-        let msb_bit = hi_idx * 32 + bit_in_limb;
-        // True unbiased exponent of the MSB: e_msb = msb_bit - 1074.
-        let e_msb = (msb_bit as i32) + MIN_EXP;
-
-        if e_msb > 1023 {
-            return if negative {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
+        // Two limbs for each word, one word for a last limb, and one for the sign.
+        let mut words = [0; REPRO_LIMBS / 2 + 2];
+        let (pairs, last) = limbs.as_chunks::<2>();
+        let mut carry = 0_i128;
+        for (word, &[low, high]) in words.iter_mut().zip(pairs) {
+            carry += i128::from(low) + (i128::from(high) << 32);
+            *word = carry as u64;
+            carry >>= 64;
         }
-
-        // Helper to read bit `k` (0-indexed from LSB = 2^{-1074}) of `mag`.
-        let get_bit = |k: usize| -> u64 {
-            let l = k >> 5;
-            let b = k & 31;
-            if l < REPRO_LIMBS {
-                ((mag[l] >> b) & 1) as u64
-            } else {
-                0
-            }
-        };
-
-        // Helper to check if any bit strictly below `k` is nonzero (sticky bit).
-        let has_sticky_below = |k: usize| -> bool {
-            if k == 0 {
-                return false;
-            }
-            let l = k >> 5;
-            let b = k & 31;
-            if b > 0 && (mag[l] & ((1u32 << b) - 1)) != 0 {
-                return true;
-            }
-            for &word in &mag[..l] {
-                if word != 0 {
-                    return true;
-                }
-            }
-            false
-        };
-
-        let sign_bit = if negative { 1u64 << 63 } else { 0u64 };
-
-        if e_msb < -1022 {
-            // Subnormal result (or rounds up to smallest normal 2^{-1022}).
-            // Subnormal LSB is bit 0 (2^{-1074}), so bits 0..52 are exact with zero rounding!
-            let mut frac: u64 = 0;
-            let lo_w = mag[0] as u64;
-            let hi_w = (mag[1] as u64) & ((1u64 << 20) - 1);
-            frac |= lo_w | (hi_w << 32);
-            // Note: because e_msb < -1022, msb_bit < 52, so frac < 2^52 and there are no
-            // fractional bits below 2^{-1074}.
-            return f64::from_bits(sign_bit | frac);
-        }
-
-        // Normal result: top 53 bits are bits [msb_bit - 52 ..= msb_bit].
-        // Extract across at most 3 consecutive 32-bit limbs in O(1) instructions.
-        let lsb_bit = msb_bit - 52;
-        let l0 = lsb_bit >> 5;
-        let s = (lsb_bit & 31) as u32;
-        let w0 = mag[l0] as u64;
-        let w1 = if l0 + 1 < REPRO_LIMBS {
-            mag[l0 + 1] as u64
-        } else {
-            0
-        };
-        let w2 = if s > 11 && l0 + 2 < REPRO_LIMBS {
-            mag[l0 + 2] as u64
-        } else {
-            0
-        };
-        let mut sig = ((w0 >> s) | (w1 << (32 - s)) | if s > 11 { w2 << (64 - s) } else { 0 })
-            & ((1u64 << 53) - 1);
-
-        // Round-to-nearest-even using guard bit (lsb_bit - 1) and sticky bits (< lsb_bit - 1).
-        if lsb_bit > 0 {
-            let guard = get_bit(lsb_bit - 1);
-            let sticky = has_sticky_below(lsb_bit - 1);
-            if guard == 1 && (sticky || (sig & 1) == 1) {
-                sig += 1;
-            }
-        }
-
-        let mut biased_exp = (e_msb + 1023) as u64;
-        if sig == (1u64 << 53) {
-            // Significand carried into 2^53: renormalize exponent.
-            sig >>= 1;
-            biased_exp += 1;
-            if biased_exp >= 0x7ff {
-                return if negative {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                };
-            }
-        }
-
-        let frac = sig & ((1u64 << 52) - 1);
-        f64::from_bits(sign_bit | (biased_exp << 52) | frac)
+        carry += last.iter().copied().map(i128::from).sum::<i128>();
+        let count = pairs.len() + 2;
+        words[count - 2] = carry as u64;
+        words[count - 1] = (carry >> 64) as u64;
+        round_words(words[..count].iter().copied(), exp)
     }
 }
 
-/// Compact 9-limb window fast path for small slices (`2 <= xs.len() <= 32`).
-///
-/// Covers any set of finite normals (plus signed zeros) whose exponents span at
-/// most 5 radix-`2^32` buckets (a dynamic range of `2^160 ~ 1.46e48`, which
-/// includes essentially all molecular-dynamics reductions such as Steinhardt
-/// `q_l` and CHILL+). Uses 72 bytes on the stack instead of zeroing, copying,
-/// and normalizing the full 67-limb (552-byte) `ReproAcc`, while producing the
-/// exact same IEEE 754 `binary64` bit pattern. Returns `None` to fall back to
-/// `ReproAcc` when specials, subnormals, or > `2^160` exponent spans appear.
-#[inline]
-fn repro_sum_small_window(xs: &[f64]) -> Option<f64> {
-    const WIN: usize = 9;
-    let mut min_limb = usize::MAX;
-    let mut max_limb = 0usize;
-    let mut saw_pos_zero_or_nonzero = false;
-    let mut saw_neg_zero = false;
+/// Adds all numbers to the limbs of `acc`, and notes infinities and NaNs. The signs of zeros do
+/// not count. This needs the default environment.
+struct AddAll<'a> {
+    acc: &'a mut ReproAcc,
+    xs: &'a [f64],
+}
 
-    for &x in xs {
-        let bits = x.to_bits();
-        let exp_bits = ((bits >> 52) & 0x7ff) as u32;
-        let exp_m1 = exp_bits.wrapping_sub(1);
-        if exp_m1 < 2046 {
-            saw_pos_zero_or_nonzero = true;
-            let limb = (exp_m1 >> 5) as usize;
-            if limb < min_limb {
-                min_limb = limb;
-            }
-            if limb > max_limb {
-                max_limb = limb;
-            }
-        } else if (bits & 0x7fff_ffff_ffff_ffff) == 0 {
-            if (bits >> 63) != 0 {
-                saw_neg_zero = true;
-            } else {
-                saw_pos_zero_or_nonzero = true;
-            }
-        } else {
-            // NaN, Inf, or subnormal -> use full ReproAcc.
-            return None;
-        }
-    }
-
-    if min_limb == usize::MAX {
-        // Every element was +/-0.0.
-        return Some(if saw_neg_zero && !saw_pos_zero_or_nonzero {
-            -0.0
-        } else {
-            0.0
-        });
-    }
-
-    if max_limb - min_limb > WIN - 4 {
-        return None;
-    }
-
-    let base = min_limb;
-    let mut bins = [0i64; WIN];
-    for &x in xs {
-        let bits = x.to_bits();
-        let exp_m1 = (((bits >> 52) & 0x7ff) as u32).wrapping_sub(1);
-        if exp_m1 >= 2046 {
-            continue; // +/-0.0
-        }
-        let rel = ((exp_m1 >> 5) as usize) - base;
-        let shift = exp_m1 & 31;
-        let mant = (1u64 << 52) | (bits & 0x000f_ffff_ffff_ffff);
-        let lo = (mant << shift) & 0xffff_ffff;
-        let upper = mant >> (32 - shift);
-        let mid = upper & 0xffff_ffff;
-        let hi = upper >> 32;
-        let sign_mask = (bits as i64) >> 63;
-        bins[rel] += ((lo as i64) ^ sign_mask) - sign_mask;
-        bins[rel + 1] += ((mid as i64) ^ sign_mask) - sign_mask;
-        bins[rel + 2] += ((hi as i64) ^ sign_mask) - sign_mask;
-    }
-
-    // Carry normalization across the 9 active limbs.
-    let mut carry: i64 = 0;
-    for limb in &mut bins[..WIN - 1] {
-        let v = *limb + carry;
-        carry = v >> 32;
-        *limb = v & 0xffff_ffff;
-    }
-    bins[WIN - 1] += carry;
-
-    let negative = bins[WIN - 1] < 0;
-    let mut mag = [0u32; WIN];
-    let top_extra: u64 = if !negative {
-        for i in 0..WIN - 1 {
-            mag[i] = bins[i] as u32;
-        }
-        let top = bins[WIN - 1] as u64;
-        mag[WIN - 1] = (top & 0xffff_ffff) as u32;
-        top >> 32
-    } else {
-        let mut borrow: i64 = 0;
-        for i in 0..WIN - 1 {
-            let v = -bins[i] - borrow;
-            if v < 0 {
-                mag[i] = (v + (1i64 << 32)) as u32;
-                borrow = 1;
-            } else {
-                mag[i] = v as u32;
-                borrow = 0;
-            }
-        }
-        let top = (-bins[WIN - 1] - borrow) as u64;
-        mag[WIN - 1] = (top & 0xffff_ffff) as u32;
-        top >> 32
-    };
-
-    if top_extra > 0 {
-        let e_top = ((base + WIN) * 32) as i32 + MIN_EXP;
-        if e_top > 1023 {
-            return Some(if negative {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            });
-        }
-        // top_extra != 0 only if magnitude carried past limb WIN-1; fall back
-        // to full ReproAcc (cannot happen for xs.len() <= 32 anyway since
-        // bins[WIN-1] <= 32).
-        return None;
-    }
-
-    let mut hi_idx = WIN;
-    for i in (0..WIN).rev() {
-        if mag[i] != 0 {
-            hi_idx = i;
-            break;
-        }
-    }
-    if hi_idx == WIN {
-        return Some(0.0);
-    }
-
-    let bit_in_limb = 31 - mag[hi_idx].leading_zeros() as usize;
-    let local_msb = hi_idx * 32 + bit_in_limb;
-    let msb_bit = base * 32 + local_msb;
-    let e_msb = (msb_bit as i32) + MIN_EXP;
-
-    if e_msb > 1023 {
-        return Some(if negative {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        });
-    }
-
-    let sign_bit = if negative { 1u64 << 63 } else { 0u64 };
-
-    if e_msb < -1022 {
-        // Subnormal exact representation (bits 0..52 from absolute bit 0).
-        let frac = if base == 0 {
-            (mag[0] as u64) | (((mag[1] as u64) & ((1u64 << 20) - 1)) << 32)
-        } else {
-            // base == 1, msb_bit < 52 -> bits 32..51 live in mag[0]
-            ((mag[0] as u64) & ((1u64 << 20) - 1)) << 32
-        };
-        return Some(f64::from_bits(sign_bit | frac));
-    }
-
-    let lsb_bit = msb_bit - 52;
-    let abs_base_bit = base * 32;
-    if lsb_bit < abs_base_bit {
-        // Nonzero bits below `base` are all zero by construction; extract
-        // shifted left by `abs_base_bit - lsb_bit`.
-        let zero_pad = (abs_base_bit - lsb_bit) as u32;
-        let w0 = mag[0] as u64;
-        let w1 = mag[1] as u64;
-        let mut sig = ((w0 << zero_pad)
-            | if zero_pad < 32 {
-                w1 << (32 + zero_pad)
-            } else {
-                0
-            })
-            & ((1u64 << 53) - 1);
-        // No guard or sticky bits below abs_base_bit since all lower limbs are 0.
-        let mut biased_exp = (e_msb + 1023) as u64;
-        if sig == (1u64 << 53) {
-            sig >>= 1;
-            biased_exp += 1;
-        }
-        let frac = sig & ((1u64 << 52) - 1);
-        return Some(f64::from_bits(sign_bit | (biased_exp << 52) | frac));
-    }
-
-    let local_lsb = lsb_bit - abs_base_bit;
-    let l0 = local_lsb >> 5;
-    let s = (local_lsb & 31) as u32;
-    let w0 = mag[l0] as u64;
-    let w1 = if l0 + 1 < WIN { mag[l0 + 1] as u64 } else { 0 };
-    let w2 = if s > 11 && l0 + 2 < WIN {
-        mag[l0 + 2] as u64
-    } else {
-        0
-    };
-    let mut sig = ((w0 >> s) | (w1 << (32 - s)) | if s > 11 { w2 << (64 - s) } else { 0 })
-        & ((1u64 << 53) - 1);
-
-    if local_lsb > 0 {
-        let gbit = local_lsb - 1;
-        let gl = gbit >> 5;
-        let gb = gbit & 31;
-        let guard = ((mag[gl] >> gb) & 1) as u64;
-        if guard == 1 {
-            let mut sticky = gb > 0 && (mag[gl] & ((1u32 << gb) - 1)) != 0;
-            if !sticky {
-                for &word in &mag[..gl] {
-                    if word != 0 {
-                        sticky = true;
-                        break;
+impl Work for AddAll<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<V: Vector<8>, S: Vector<1>, const A: usize>(self) {
+        use windows::CHUNK;
+        let Self { acc, mut xs } = self;
+        // So many chunks go to the tables before windows get another try.
+        let mut chunks = 1;
+        while !xs.is_empty() {
+            let (chunk, rest) = xs.split_at(xs.len().min(CHUNK));
+            if let Some(sums) = windows::exact_sums::<V, 8, A>(chunk) {
+                for sum in sums {
+                    if sum != 0.0 {
+                        acc.add(sum);
                     }
                 }
-            }
-            if sticky || (sig & 1) == 1 {
-                sig += 1;
-            }
-        }
-    }
-
-    let mut biased_exp = (e_msb + 1023) as u64;
-    if sig == (1u64 << 53) {
-        sig >>= 1;
-        biased_exp += 1;
-        if biased_exp >= 0x7ff {
-            return Some(if negative {
-                f64::NEG_INFINITY
+                (xs, chunks) = (rest, 1);
             } else {
-                f64::INFINITY
-            });
+                let (now, rest) = xs.split_at(xs.len().min(chunks * CHUNK));
+                deposit::deposit(acc, now);
+                (xs, chunks) = (rest, (2 * chunks).min(deposit::MOST / CHUNK));
+            }
         }
     }
+}
 
-    let frac = sig & ((1u64 << 52) - 1);
-    Some(f64::from_bits(sign_bit | (biased_exp << 52) | frac))
+/// Whether a product that rounds to `high` is the sum of `high` and another number.
+#[inline(always)]
+fn is_sum_of_two(high: f64) -> bool {
+    (54..2047).contains(&field(high))
+}
+
+/// Writes each product as the sum of two numbers. The result tells whether [`is_sum_of_two`] holds
+/// for all of them. All slices have the same length, and at least eight numbers. The CPU must
+/// have a fused multiply-add.
+struct Products<'a> {
+    x: &'a [f64],
+    y: &'a [f64],
+    high: &'a mut [f64],
+    low: &'a mut [f64],
+}
+
+impl Job for Products<'_> {
+    type Out = bool;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> bool {
+        let Self { x, y, high, low } = self;
+        let mut exact = true;
+        let mut at = 0;
+        while at < x.len() {
+            // The last eight products can come a second time.
+            let i = at.min(x.len() - 8);
+            let (x, y) = (x[i..].first_chunk(), y[i..].first_chunk());
+            let (h, l) = E::load(x.unwrap()).two_prod(E::load(y.unwrap()));
+            let high = high[i..].first_chunk_mut().unwrap();
+            h.store(high);
+            l.store(low[i..].first_chunk_mut().unwrap());
+            for &h in &*high {
+                exact &= is_sum_of_two(h);
+            }
+            at += 8;
+        }
+        exact
+    }
+}
+
+/// `a * b` if it is a zero, an infinity or a NaN because `a` or `b` is. This raises no exception.
+#[inline]
+fn simple_product(a: f64, b: f64) -> Option<f64> {
+    const INFINITY: u64 = 0x7ff << 52;
+    let [x, y] = [a, b].map(|x| x.to_bits() & !vectors::SIGN);
+    let (least, most) = (x.min(y), x.max(y));
+    let product = match (least, most) {
+        (1.., INFINITY) => f64::INFINITY,
+        (_, INFINITY..) => f64::NAN,
+        (0, _) => 0.0,
+        _ => return None,
+    };
+    let negative = (a.to_bits() ^ b.to_bits()) & vectors::SIGN != 0;
+    Some(if negative { -product } else { product })
+}
+
+/// The sum of these numbers, rounded once, if it is no zero and windows can settle it.
+#[derive(Clone, Copy)]
+struct Sum<'a>(&'a [f64]);
+
+impl Work for Sum<'_> {
+    type Out = Option<f64>;
+    #[inline(always)]
+    fn run<V: Vector<8>, S: Vector<1>, const A: usize>(self) -> Option<f64> {
+        let xs = self.0;
+        match *xs {
+            [] => None,
+            [x] => windows::pair::<S>(x, -0.0),
+            [x, y] => windows::pair::<S>(x, y),
+            _ if xs.len() <= 5 => windows::few::<S, 1>(xs),
+            _ if xs.len() <= windows::FEW => windows::few::<V, 8>(xs),
+            _ => windows::certified::<V, 8, A, false>(xs, xs),
+        }
+    }
+}
+
+/// The dot product of two slices of the same length, rounded once, if it is no zero and windows
+/// can settle it.
+#[derive(Clone, Copy)]
+struct Dot<'a>(&'a [f64], &'a [f64]);
+
+impl Work for Dot<'_> {
+    type Out = Option<f64>;
+    #[inline(always)]
+    fn run<V: Vector<8>, S: Vector<1>, const A: usize>(self) -> Option<f64> {
+        let Self(x, y) = self;
+        if !V::subnormals_count() {
+            return None;
+        }
+        match x.len() {
+            0..=5 => windows::few_products::<S, 1>(x, y),
+            6..=windows::FEW => windows::few_products::<V, 8>(x, y),
+            _ => windows::certified::<V, 8, A, true>(x, y),
+        }
+    }
 }
 
 /// Bit-exact, rank-invariant reproducible summation of `xs`.
@@ -1467,181 +610,22 @@ fn repro_sum_small_window(xs: &[f64]) -> Option<f64> {
 /// and every parallel/MPI partition of `xs`. Any NaN input produces the
 /// canonical quiet NaN (`0x7ff8_0000_0000_0000`).
 ///
-/// A sum with about twice the working precision and a bound of its error
-/// decides most cases. The accumulator adds up the others.
+/// Sums in windows with exact errors decide most cases. The accumulator adds up the others.
 #[inline]
 pub fn repro_sum(xs: &[f64]) -> f64 {
-    in_default(|| {
-        let sum = sum::<true>(xs);
-        match sum.rounded(per_lane(xs.len()), 0.0) {
-            Some(sum) => sum,
-            None => settle_sum(sum, xs),
-        }
-    })
-}
-
-/// The sum of `xs` where its certificate leaves the last bit open. For a few numbers of similar
-/// size this is common, because their sum often lies half way between two numbers.
-#[cold]
-#[inline(never)]
-fn settle_sum(sum: Acc<f64, true>, xs: &[f64]) -> f64 {
-    let smallest = xs.iter().fold(f64::INFINITY, |smallest, x| {
-        let x = x.abs();
-        if x != 0.0 && x < smallest {
-            x
-        } else {
-            smallest
-        }
-    });
-    let value = sum.value();
-    // The sum of a single infinity has seen no errors, but it is no number.
-    if !(sum.has_exact_errors(smallest) && value.is_finite()) {
-        return accumulated_sum(xs);
+    match run(Sum(xs)) {
+        Some(sum) => sum,
+        None => accumulated_sum(xs),
     }
-    if value == 0.0 && !xs.is_empty() && xs.iter().all(|x| x.is_sign_negative()) {
-        return -0.0;
-    }
-    // Any other zero is positive.
-    value + 0.0
 }
 
 /// [`repro_sum`] with the accumulator alone.
+#[cold]
+#[inline(never)]
 fn accumulated_sum(xs: &[f64]) -> f64 {
-    if xs.is_empty() {
-        return 0.0;
-    }
-    if xs.len() == 1 {
-        return if xs[0].is_nan() {
-            f64::from_bits(CANONICAL_NAN_BITS)
-        } else {
-            xs[0]
-        };
-    }
-    if xs.len() <= 32
-        && let Some(v) = repro_sum_small_window(xs)
-    {
-        return v;
-    }
     let mut acc = ReproAcc::new();
     acc.add_slice(xs);
     acc.finalize()
-}
-
-/// Accumulate a single product `a * b` into `(acc, ext)` with zero rounding
-/// loss across the entire finite `binary64` exponent range (`2^-2148` to
-/// `2^2048`). Ordinary products (`exp_bits(a * b) in [54, 2046]`) stay on the
-/// fast `ReproAcc` path; only rare underflow/overflow-prone finite products
-/// allocate the lazy full-exponent accumulator.
-#[inline]
-fn add_dot_pair_exact(
-    acc: &mut ReproAcc,
-    ext: &mut Option<alloc::boxed::Box<[u64; FULL_LIMBS]>>,
-    a: f64,
-    b: f64,
-) {
-    if !a.is_finite() || !b.is_finite() || a == 0.0 || b == 0.0 {
-        acc.add(a * b);
-        return;
-    }
-    let p = a * b;
-    let p_exp = ((p.to_bits() >> 52) & 0x7ff) as u32;
-    #[cfg(feature = "std")]
-    let fast_ok = p_exp.wrapping_sub(54) < (2047 - 54);
-    #[cfg(not(feature = "std"))]
-    let fast_ok = {
-        // Under `no_std`, `two_prod_fma` delegates to Veltkamp-Dekker
-        // `two_prod`, whose `(2^27 + 1)` split overflows above biased exponent
-        // 2018 and whose `ah * bh` term can overflow for `p_exp >= 2044`.
-        let a_exp = ((a.to_bits() >> 52) & 0x7ff) as u32;
-        let b_exp = ((b.to_bits() >> 52) & 0x7ff) as u32;
-        p_exp.wrapping_sub(54) < (2044 - 54)
-            && a_exp.wrapping_sub(1) < 2018
-            && b_exp.wrapping_sub(1) < 2018
-    };
-    if fast_ok {
-        let (p, e) = two_prod_fma(a, b);
-        acc.add(p);
-        if e != 0.0 {
-            acc.add(e);
-        }
-        return;
-    }
-    // Rare extreme-exponent finite nonzero product: accumulate exact
-    // 106-bit signed integer mantissa product at lattice exponent FULL_BASE (-2148).
-    acc.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
-    let (na, ma, ea) = decode_f64(a);
-    let (nb, mb, eb) = decode_f64(b);
-    let prod = i128::from(ma) * i128::from(mb);
-    let term = if na ^ nb { -prod } else { prod };
-    let shift = (ea + eb - FULL_BASE) as usize;
-    let buf = ext.get_or_insert_with(|| alloc::boxed::Box::new([0u64; FULL_LIMBS]));
-    add_shifted(buf, term, shift);
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[target_feature(enable = "avx512f,avx512dq")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn repro_dot_avx512(
-    acc: &mut ReproAcc,
-    ext: &mut Option<alloc::boxed::Box<[u64; FULL_LIMBS]>>,
-    x: &[f64],
-    y: &[f64],
-) {
-    use core::arch::x86_64::*;
-
-    const BLK: usize = 512;
-    let mut p_buf = [0.0f64; BLK];
-    let mut e_buf = [0.0f64; BLK];
-    let v_0x7ff = _mm512_set1_epi64(0x7ff);
-    let v_min_exp = _mm512_set1_epi64(54);
-    let v_max_span = _mm512_set1_epi64(2047 - 54);
-    let v_zero_pd = _mm512_setzero_pd();
-
-    let n = x.len();
-    let mut offset = 0usize;
-    while offset < n {
-        let chunk_n = (n - offset).min(BLK);
-        let xp = x.as_ptr().add(offset);
-        let yp = y.as_ptr().add(offset);
-        let mut p_cnt = 0usize;
-        let mut e_cnt = 0usize;
-        let mut i = 0usize;
-
-        while i + 8 <= chunk_n {
-            let vx = _mm512_loadu_pd(xp.add(i));
-            let vy = _mm512_loadu_pd(yp.add(i));
-            let vp = _mm512_mul_pd(vx, vy);
-            let vp_bits = _mm512_castpd_si512(vp);
-            let vp_exp = _mm512_and_si512(_mm512_srli_epi64::<52>(vp_bits), v_0x7ff);
-            let safe_mask =
-                _mm512_cmplt_epu64_mask(_mm512_sub_epi64(vp_exp, v_min_exp), v_max_span);
-            if safe_mask == 0xff {
-                let ve = _mm512_fmsub_pd(vx, vy, vp);
-                _mm512_storeu_pd(p_buf.as_mut_ptr().add(p_cnt), vp);
-                p_cnt += 8;
-                if _mm512_cmp_pd_mask::<_CMP_NEQ_OQ>(ve, v_zero_pd) != 0 {
-                    _mm512_storeu_pd(e_buf.as_mut_ptr().add(e_cnt), ve);
-                    e_cnt += 8;
-                }
-            } else {
-                for k in 0..8 {
-                    add_dot_pair_exact(acc, ext, *xp.add(i + k), *yp.add(i + k));
-                }
-            }
-            i += 8;
-        }
-        if p_cnt > 0 {
-            acc.add_slice_avx512(&p_buf[..p_cnt]);
-        }
-        if e_cnt > 0 {
-            acc.add_slice_avx512(&e_buf[..e_cnt]);
-        }
-        while i < chunk_n {
-            add_dot_pair_exact(acc, ext, *xp.add(i), *yp.add(i));
-            i += 1;
-        }
-        offset += chunk_n;
-    }
 }
 
 /// Bit-exact, rank-invariant reproducible dot product of `x` and `y`.
@@ -1654,84 +638,282 @@ unsafe fn repro_dot_avx512(
 /// base-`2^-2148` accumulator merged before final rounding. Any NaN produces
 /// the canonical quiet NaN (`0x7ff8_0000_0000_0000`).
 ///
-/// A sum with about twice the working precision and a bound of its error
-/// decides most cases. The accumulator adds up the others.
+/// Sums in windows with a bound of their error decide most cases. The accumulator adds up the
+/// others.
 #[inline]
 pub fn repro_dot(x: &[f64], y: &[f64]) -> f64 {
     debug_assert_eq!(x.len(), y.len());
     let n = x.len().min(y.len());
     let (x, y) = (&x[..n], &y[..n]);
-    in_default(|| match dot(x, y).rounded(per_lane(n), underflow(n, 0.0)) {
+    // Without a fused multiply-add of the CPU, integers are faster.
+    let dot = if fused() { run(Dot(x, y)) } else { None };
+    match dot {
         Some(dot) => dot,
-        None => accumulated_dot(x, y),
-    })
+        None => in_default(|| accumulated_dot(x, y)),
+    }
 }
 
-/// [`repro_dot`] with the accumulator alone.
+/// [`repro_dot`] with the accumulator alone. This needs the default environment.
 #[cold]
 #[inline(never)]
 fn accumulated_dot(x: &[f64], y: &[f64]) -> f64 {
-    let n = x.len();
-    if n == 0 {
-        return 0.0;
-    }
     let mut acc = ReproAcc::new();
-    let mut ext: Option<alloc::boxed::Box<[u64; FULL_LIMBS]>> = None;
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    let dispatched = if std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512dq")
-        && n >= 8
-    {
-        // Safety: runtime check confirmed AVX-512F and AVX-512DQ.
-        unsafe { repro_dot_avx512(&mut acc, &mut ext, &x[..n], &y[..n]) };
-        true
-    } else {
-        false
+    // The sum of all products that `acc` cannot take, times `2^-FULL_BASE`.
+    let mut others: Option<Box<[u64; FULL_LIMBS]>> = None;
+    acc.add_products(x, y, |acc, a, b| {
+        if let Some(product) = simple_product(a, b) {
+            return acc.add(product);
+        }
+        acc.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+        let (na, ma, ea) = decode_f64(a);
+        let (nb, mb, eb) = decode_f64(b);
+        let product = i128::from(ma) * i128::from(mb);
+        let others = others.get_or_insert_with(|| Box::new([0; FULL_LIMBS]));
+        let term = if na == nb { product } else { -product };
+        add_shifted(others, term, (ea + eb - FULL_BASE) as usize);
+    });
+    let Some(mut sum) = others else {
+        return acc.finalize();
     };
-    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-    let dispatched = false;
-
-    if !dispatched {
-        for i in 0..n {
-            add_dot_pair_exact(&mut acc, &mut ext, x[i], y[i]);
-        }
+    if let Some(sum) = acc.infinity_or_nan() {
+        return sum;
     }
-
-    if let Some(mut full) = ext {
-        if (acc.flags & FLAG_HAS_NAN) != 0 {
-            return f64::from_bits(CANONICAL_NAN_BITS);
-        }
-        let has_pos_inf = (acc.flags & FLAG_HAS_POS_INF) != 0;
-        let has_neg_inf = (acc.flags & FLAG_HAS_NEG_INF) != 0;
-        if has_pos_inf && has_neg_inf {
-            return f64::from_bits(CANONICAL_NAN_BITS);
-        }
-        if has_pos_inf {
-            return f64::INFINITY;
-        }
-        if has_neg_inf {
-            return f64::NEG_INFINITY;
-        }
-        acc.normalize();
-        // ReproAcc limb `idx` starts at bit exponent `MIN_EXP + 32 * idx = -1074 + 32 * idx`,
-        // which is offset `1074 + 32 * idx` above `FULL_BASE = -2148`.
-        for (idx, &limb) in acc.bins.iter().enumerate() {
-            if limb != 0 {
-                add_shifted(&mut full, i128::from(limb), 1074 + idx * 32);
-            }
-        }
-        return round_signed(*full, FULL_BASE);
+    for (k, &limb) in acc.bins.iter().enumerate() {
+        add_shifted(
+            &mut sum,
+            i128::from(limb),
+            (MIN_EXP - FULL_BASE) as usize + 32 * k,
+        );
     }
-
-    acc.finalize()
+    round_signed(*sum, FULL_BASE)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::vectors::{OnLanes, SIGN};
     use super::*;
     use crate::cert::{exact_dot_f64, exact_sum_f64};
-    use crate::lanes::packed::testing::Bits;
+    use crate::lanes::packed::testing::{Bits, on_every_isa};
+    use alloc::vec::Vec;
+
+    /// The results of some work for each kind of vector that this CPU has.
+    pub(in crate::repro) fn on_every_vector<W: Work + Copy>(
+        work: W,
+    ) -> Vec<(&'static str, W::Out)> {
+        let all = on_every_isa(OnLanes(work)).into_iter();
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        let all = all.chain(vectors::x86::exist().then(|| {
+            // Safety: the CPU has these vectors.
+            let result = unsafe { vectors::x86::run(work) };
+            ("AVX-512F with a rounding of its own", result)
+        }));
+        all.collect()
+    }
+
+    const KINDS: usize = 44;
+
+    /// `n` numbers of one of the [`KINDS`].
+    fn numbers(bits: &mut Bits, n: usize, kind: usize) -> Vec<f64> {
+        let two = |exponent: usize| f64::from_bits((1023 + exponent as u64) << 52);
+        let mut number = |i: usize| match kind % 11 {
+            0 => bits.number(0),
+            1 => bits.number(20),
+            2 => bits.number(60),
+            3 => bits.number(1022),
+            // Subnormal numbers and the smallest normal ones.
+            4 => f64::from_bits(bits.next() & (SIGN | ((1 << 54) - 1))),
+            // The largest ones.
+            5 => f64::from_bits((2044 + bits.next() % 3) << 52 | bits.next() & !vectors::FIELD),
+            // Zeros of both signs, and few other numbers.
+            6 if bits.next() % 8 > 0 => f64::from_bits(bits.next() & SIGN),
+            // The largest numbers come last.
+            7 => bits.number(1) * two(i / 16),
+            // Sums that lie half way between two numbers.
+            8 if i == n / 2 => two(54),
+            8 => (bits.next() % 17) as f64 - 8.0,
+            // Sums that no rounding changes.
+            9 => ((bits.next() % 2001) as f64 - 1000.0) / two(30),
+            _ => bits.number(150),
+        };
+        let mut x: Vec<f64> = (0..n).map(&mut number).collect();
+        if kind % 11 == 10 {
+            // The second half takes back the first one, but for one last bit.
+            for i in n / 2..n / 2 * 2 {
+                x[i] = -x[i - n / 2];
+            }
+            x[0] = x[0].next_up();
+        }
+        let mut put = |special: f64| x[bits.next() as usize % n] = special;
+        match kind / 11 {
+            1 => put(f64::from_bits(0x7ff8_0000_0000_0042)),
+            2 => put(f64::NEG_INFINITY),
+            3 => {
+                put(f64::INFINITY);
+                put(f64::NEG_INFINITY);
+            }
+            _ => {}
+        }
+        x
+    }
+
+    /// The sum of numbers or products that come one by one.
+    fn one_by_one(x: &[f64], y: Option<&[f64]>) -> ReproAcc {
+        let mut acc = ReproAcc::new();
+        for (i, &x) in x.iter().enumerate() {
+            match y {
+                Some(y) => acc.add_prod(x, y[i]),
+                None => acc.add(x),
+            }
+        }
+        acc.normalize();
+        acc
+    }
+
+    /// [`AddAll`] for an accumulator of its own.
+    #[derive(Clone, Copy)]
+    struct Accumulated<'a>(&'a [f64]);
+
+    impl Work for Accumulated<'_> {
+        type Out = ReproAcc;
+        #[inline(always)]
+        fn run<V: Vector<8>, S: Vector<1>, const A: usize>(self) -> ReproAcc {
+            let (mut acc, xs) = (ReproAcc::new(), self.0);
+            AddAll { acc: &mut acc, xs }.run::<V, S, A>();
+            acc.normalize();
+            acc
+        }
+    }
+
+    #[test]
+    fn every_kind_of_vector_gives_the_same_digits() {
+        let mut bits = Bits(12);
+        for n in (1..=80).chain([200, 1000, 2047, 2048, 2049, 2090, 9000]) {
+            for kind in 0..KINDS {
+                let x = numbers(&mut bits, n, kind);
+                let other = bits.next() as usize % 3;
+                let y = numbers(&mut bits, n, other);
+                let want = one_by_one(&x, None);
+                for (name, acc) in on_every_vector(Accumulated(&x)) {
+                    // Next to an infinity or a NaN, digits do not matter.
+                    if kind < 11 {
+                        assert_eq!(acc.bins, want.bins, "{name}, {n}, kind {kind}");
+                    }
+                    assert_eq!(
+                        acc.infinity_or_nan().map(f64::to_bits),
+                        want.infinity_or_nan().map(f64::to_bits)
+                    );
+                }
+                let sums = on_every_vector(Sum(&x))
+                    .into_iter()
+                    .map(|(name, sum)| (name, sum, want.finalize()));
+                let want = accumulated_dot(&x, &y);
+                let dots = on_every_vector(Dot(&x, &y))
+                    .into_iter()
+                    .map(|(name, dot)| (name, dot, want));
+                for (name, got, want) in sums.chain(dots) {
+                    if let Some(got) = got {
+                        assert_eq!(got.to_bits(), want.to_bits(), "{name}, {n}, kind {kind}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_order_and_every_split_gives_the_same_bits() {
+        let mut bits = Bits(13);
+        for n in (1..=40).chain([63, 64, 65, 130, 1000, 4500]) {
+            for kind in 0..KINDS {
+                let x = numbers(&mut bits, n, kind);
+                let other = bits.next() as usize % 4;
+                let y = numbers(&mut bits, n, other);
+                let sum = one_by_one(&x, None).finalize();
+                let (dot, products) =
+                    (accumulated_dot(&x, &y), one_by_one(&x, Some(&y)).finalize());
+                if kind < 11 {
+                    // The references have no negative zero.
+                    assert_eq!((sum + 0.0).to_bits(), exact_sum_f64(&x).to_bits());
+                    assert_eq!((dot + 0.0).to_bits(), exact_dot_f64(&x, &y).to_bits());
+                }
+                let mut pairs: Vec<(f64, f64)> = x.into_iter().zip(y).collect();
+                for _ in 0..3 {
+                    let (x, y): (Vec<f64>, Vec<f64>) = pairs.iter().copied().unzip();
+                    assert_eq!(repro_sum(&x).to_bits(), sum.to_bits(), "{n}, kind {kind}");
+                    assert_eq!(
+                        repro_dot(&x, &y).to_bits(),
+                        dot.to_bits(),
+                        "{n}, kind {kind}"
+                    );
+
+                    let (mut parts, mut from) = (Vec::new(), 0);
+                    while from < n {
+                        let to = from + 1 + bits.next() as usize % (n - from);
+                        let [mut of_sum, mut of_dot] = [ReproAcc::new(); 2];
+                        of_sum.add_slice(&x[from..to]);
+                        of_dot.add_dot_slice(&x[from..to], &y[from..to]);
+                        parts.push((of_sum, of_dot));
+                        from = to;
+                    }
+                    let [mut of_sum, mut of_dot] = [ReproAcc::new(); 2];
+                    while !parts.is_empty() {
+                        let part = parts.swap_remove(bits.next() as usize % parts.len());
+                        of_sum.merge(&part.0);
+                        of_dot.merge(&part.1);
+                    }
+                    assert_eq!(
+                        of_sum.finalize().to_bits(),
+                        sum.to_bits(),
+                        "{n}, kind {kind}"
+                    );
+                    assert_eq!(
+                        of_dot.finalize().to_bits(),
+                        products.to_bits(),
+                        "{n}, kind {kind}"
+                    );
+                    for i in (1..n).rev() {
+                        pairs.swap(i, bits.next() as usize % (i + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limbs_with_carries_are_rounded_like_their_exact_sum() {
+        let mut bits = Bits(14);
+        for round in 0..5000 {
+            let mut acc = ReproAcc::new();
+            let mut parts = Vec::new();
+            let from = bits.next() as usize % 63;
+            for k in from..(from + 1 + round % 20).min(63) {
+                let limb = bits.next() as i64 >> (1 + bits.next() % 62);
+                acc.bins[k] = limb;
+                for (shift, part) in [(0, limb & 0xffff_ffff), (32, limb >> 32)] {
+                    let exponent = 32 * k as i32 + shift + MIN_EXP;
+                    parts.push(crate::siam::ldexp_f64(part as f64, exponent));
+                }
+            }
+            let want = exact_sum_f64(&parts);
+            assert_eq!(acc.finalize().to_bits(), want.to_bits(), "{:?}", acc.bins);
+            acc.normalize();
+            assert_eq!(acc.finalize().to_bits(), want.to_bits(), "{:?}", acc.bins);
+        }
+    }
+
+    #[test]
+    fn a_product_below_the_window_is_not_a_negative_zero() {
+        let small = f64::from_bits(1 << 53);
+        for others in 0..20 {
+            let mut x = alloc::vec![-0.0; others];
+            x.push(small);
+            let y = alloc::vec![small; x.len()];
+            assert_eq!(one_by_one(&x, Some(&y)).finalize().to_bits(), 0);
+            assert_eq!(repro_dot(&x, &y).to_bits(), 0);
+            let mut acc = ReproAcc::new();
+            acc.add_dot_slice(&x, &y);
+            assert_eq!(acc.finalize().to_bits(), 0);
+        }
+    }
 
     #[test]
     fn repro_sum_catastrophic_cancellation_exact() {
@@ -1883,10 +1065,7 @@ mod tests {
         for n in (1..=40).chain([63, 64, 65, 200, 1000]) {
             for case in 0..64 {
                 let [x, y] = operands(&mut bits, n, case);
-                let certified = [
-                    sum::<true>(&x).rounded(per_lane(n), 0.0),
-                    dot(&x, &y).rounded(per_lane(n), underflow(n, 0.0)),
-                ];
+                let certified = [run(Sum(&x)), run(Dot(&x, &y))];
                 let accumulated = [accumulated_sum(&x), accumulated_dot(&x, &y)];
                 let want = [exact_sum_f64(&x), exact_dot_f64(&x, &y)];
                 for (i, got) in [repro_sum(&x), repro_dot(&x, &y)].into_iter().enumerate() {
@@ -2058,7 +1237,7 @@ mod tests {
 
         let mut acc_scalar = ReproAcc::new();
         acc_scalar.add(42.5);
-        acc_scalar.add_slice_scalar(&wide);
+        wide.iter().for_each(|&x| acc_scalar.add(x));
         assert_eq!(
             acc_large.finalize().to_bits(),
             acc_scalar.finalize().to_bits()

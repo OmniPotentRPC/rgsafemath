@@ -218,6 +218,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn short_sums_do_not_depend_on_the_environment() {
+        let mut bits = Bits(9);
+        for n in (1..=70).chain([200, 2049]) {
+            for kind in 0..40 {
+                let spread = [1, 30, 45, 1000][kind % 4];
+                let [mut x, mut y] = [(); 2].map(|()| {
+                    let numbers = (0..n).map(|_| bits.number(spread));
+                    numbers.collect::<Vec<f64>>()
+                });
+                if kind % 3 == 1 && n > 2 {
+                    // The first two take each other back. The last bits of the others count then.
+                    let scale = f64::from_bits((1023 - 36 - kind as u64 / 2) << 52);
+                    x[2..].iter_mut().for_each(|x| *x *= scale);
+                    (x[1], y[1]) = (-x[0], y[0]);
+                }
+                if kind % 3 == 2 {
+                    // Next to larger numbers, some are subnormal.
+                    let scale = f64::from_bits((60 + kind as u64) << 52);
+                    x.iter_mut().for_each(|x| *x *= scale);
+                    x[n / 2] = f64::from_bits(bits.next() >> 12);
+                    y[n / 2] = f64::from_bits(1100 << 52);
+                }
+                let results = || [repro_sum(&x), repro_dot(&x, &y)].map(f64::to_bits);
+                let want = [exact_sum_f64(&x), exact_dot_f64(&x, &y)].map(f64::to_bits);
+                assert_eq!(results(), want, "{n}, kind {kind}");
+                for (name, got) in in_every_environment(results) {
+                    assert_eq!(got, want, "{name}, {n}, kind {kind}");
+                }
+            }
+        }
+    }
+
     /// `A`, `B` and `C` for a product with these sizes.
     fn operands(bits: &mut Bits, [m, k, n]: [usize; 3], kind: usize) -> [Vec<f64>; 3] {
         let two = |exponent: i32| f64::from_bits(((1023 + exponent) as u64) << 52);

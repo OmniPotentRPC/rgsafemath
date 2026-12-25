@@ -161,7 +161,7 @@ impl Words {
 ///
 /// No branch depends on the number, except in the case of a power of two that is negated.
 #[inline(always)]
-fn round_words(words: impl Iterator<Item = u64>, base: i32) -> f64 {
+pub(crate) fn round_words(words: impl Iterator<Item = u64>, base: i32) -> f64 {
     let mut all = Words::default();
     for word in words {
         all.push(word);

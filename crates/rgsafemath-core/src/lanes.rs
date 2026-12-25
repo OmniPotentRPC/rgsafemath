@@ -15,6 +15,8 @@ use core::ops::{Add, Div, Mul, Neg, Range, Sub};
 
 use crate::eft::{fma_f64, two_prod_fma};
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
 pub(crate) mod packed;
 pub(crate) mod raised;
 pub(crate) mod sum;

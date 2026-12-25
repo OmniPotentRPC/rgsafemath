@@ -8,8 +8,8 @@
 //! packed form.
 //!
 //! A [`Job`] is written once over [`Eight`], and [`dispatch`] runs it with AVX-512F, with
-//! AVX2 and FMA, or on plain numbers. All of them do the same IEEE-754 operations in the same
-//! lanes, so the result has the same bits on every CPU.
+//! AVX2 and FMA, with NEON, or on plain numbers. All of them do the same IEEE-754 operations
+//! in the same lanes, so the result has the same bits on every CPU.
 
 use super::{Lanes, Pair};
 
@@ -230,6 +230,12 @@ impl Four for Numbers {
     }
 }
 
+/// The vectors that need no look at the CPU.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+type Baseline = Pair<Pair<super::neon::Neon>>;
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+type Baseline = Pair<Numbers>;
+
 /// A computation on vectors of eight lanes.
 ///
 /// `run` must be `#[inline(always)]`, and so must every function on vectors that it calls.
@@ -253,7 +259,7 @@ pub(crate) fn dispatch<J: Job>(job: J) -> J::Out {
             return unsafe { x86::run_avx2(job) };
         }
     }
-    job.run::<Pair<Numbers>>()
+    job.run::<Baseline>()
 }
 
 /// Whether the vectors of [`dispatch`] have a fused multiply-add of the CPU. Without one, a
@@ -267,7 +273,7 @@ pub(crate) fn fused() -> bool {
     }
     #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
     {
-        cfg!(all(feature = "std", target_arch = "aarch64"))
+        cfg!(all(target_arch = "aarch64", target_feature = "neon"))
     }
 }
 
@@ -293,7 +299,11 @@ pub(crate) mod testing {
     pub(crate) fn on_every_isa<J: Job + Copy>(job: J) -> Vec<(&'static str, J::Out)> {
         let plain = Some(("plain numbers", job.run::<Pair<Numbers>>()));
         #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-        let vectors = [None, None];
+        let vectors = [
+            cfg!(all(target_arch = "aarch64", target_feature = "neon"))
+                .then(|| ("NEON", job.run::<Baseline>())),
+            None,
+        ];
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         let vectors = {
             use std::is_x86_feature_detected as has;

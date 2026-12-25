@@ -325,8 +325,14 @@ fn repro_rows(
     let mut panel = 0;
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if unit && super::dot_x86::ifma_ready() {
-        let mut packed = vec![Binary128::ZERO; k * 8];
+        let mut packed: Vec<Binary128> = Vec::new();
         while panel + 8 <= n {
+            if rows > 0 && super::dot_x86::columns_span_exceeds(&a[..k], &columns[panel * k..], k) {
+                break;
+            }
+            if packed.is_empty() {
+                packed = vec![Binary128::ZERO; k * 8];
+            }
             for lane in 0..8 {
                 let col = &columns[(panel + lane) * k..(panel + lane + 1) * k];
                 for p in 0..k {
@@ -353,38 +359,64 @@ fn repro_rows(
     }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if super::dot_x86::ifma_ready() {
-        let mut packed = vec![Binary128::ZERO; k * 8];
+        // The sample reads the columns in place. The panel copy is allocated
+        // only once a panel fits the window. A wide panel takes the exact
+        // dots, and the next panel is still offered to IFMA.
+        let mut packed: Vec<Binary128> = Vec::new();
         while panel + 8 <= n {
-            for lane in 0..8 {
-                let col = &columns[(panel + lane) * k..(panel + lane + 1) * k];
-                for p in 0..k {
-                    packed[p * 8 + lane] = col[p];
+            let mut wide =
+                rows > 0 && super::dot_x86::columns_span_exceeds(&a[..k], &columns[panel * k..], k);
+            if !wide {
+                if packed.is_empty() {
+                    packed = vec![Binary128::ZERO; k * 8];
                 }
-            }
-            let mut done = true;
-            for i in 0..rows {
-                let row = &a[i * k..(i + 1) * k];
-                let Some(spans) = super::dot_x86::accum_span_packed(row, &packed, k) else {
-                    done = false;
-                    break;
-                };
                 for lane in 0..8 {
-                    let value = super::dot_x86::round_anchored(
-                        spans[lane].acc,
-                        spans[lane].anchor,
-                        reduce_mode(opts),
-                    );
-                    store(&mut c[i * n + panel + lane], value, opts.streaming != 0);
+                    let col = &columns[(panel + lane) * k..(panel + lane + 1) * k];
+                    for p in 0..k {
+                        packed[p * 8 + lane] = col[p];
+                    }
+                }
+                for i in 0..rows {
+                    let row = &a[i * k..(i + 1) * k];
+                    let Some(spans) = super::dot_x86::accum_span_packed(row, &packed, k) else {
+                        wide = true;
+                        break;
+                    };
+                    for lane in 0..8 {
+                        let value = super::dot_x86::round_anchored(
+                            spans[lane].acc,
+                            spans[lane].anchor,
+                            reduce_mode(opts),
+                        );
+                        store(&mut c[i * n + panel + lane], value, opts.streaming != 0);
+                    }
                 }
             }
-            if !done {
-                break;
+            if wide {
+                repro_exact_columns(a, columns, c, rows, n, k, panel, panel + 8, opts);
             }
             panel += 8;
         }
     }
-    while panel < n {
-        let panel_end = (panel + 16).min(n);
+    repro_exact_columns(a, columns, c, rows, n, k, panel, n, opts);
+}
+
+/// Exact outputs for columns `from..to` of a column-major `B`.
+#[allow(clippy::too_many_arguments)]
+fn repro_exact_columns(
+    a: &[Binary128],
+    columns: &[Binary128],
+    c: &mut [Binary128],
+    rows: usize,
+    n: usize,
+    k: usize,
+    from: usize,
+    to: usize,
+    opts: Binary128Opts,
+) {
+    let mut panel = from;
+    while panel < to {
+        let panel_end = (panel + 16).min(to);
         for i in 0..rows {
             let row = &a[i * k..(i + 1) * k];
             let mut j = panel;

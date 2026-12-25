@@ -666,13 +666,10 @@ fn repro_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128
     }
     // A wide exponent span is dominated by its leading products.
     // Unit data stays on the parallel tile, so this probe is a few lanes.
-    if wide_sample(x, y) {
-        if let Some(value) = try_positive_overflow(x, y, 1, x.len(), opts) {
-            return value;
-        }
-        if let Some(value) = cluster_dot(x, y, x.len(), opts) {
-            return value;
-        }
+    if wide_sample(x, y)
+        && let Some(value) = cluster_dot(x, y, x.len(), opts)
+    {
+        return value;
     }
     let parts = sched::run(x.len(), opts.threads, opts.share, |lo, hi| {
         partial_part(&x[lo..hi], &y[lo..hi])
@@ -762,32 +759,30 @@ pub(super) fn dot_one(
     if stride == 1 {
         let y = &y[..len];
         let x = &x[..len];
-        if let Some(acc) = super::dot_x86::accum_unit(x, y) {
-            return super::dot_x86::round_wide(acc, round_mode(opts));
-        }
-        if let Some(span) = super::dot_x86::accum_span(x, y) {
-            return super::dot_x86::round_anchored(span.acc, span.anchor, round_mode(opts));
-        }
-        if wide_sample(x, y) {
-            if let Some(value) = try_positive_overflow(x, y, 1, len, opts) {
-                return value;
+        // A sample that already leaves the window skips the packed product.
+        if !super::dot_x86::sample_span_exceeds(x, y) {
+            if let Some(acc) = super::dot_x86::accum_unit(x, y) {
+                return super::dot_x86::round_wide(acc, round_mode(opts));
             }
-            if let Some(value) = cluster_dot(x, y, len, opts) {
-                return value;
+            if let Some(span) = super::dot_x86::accum_span(x, y) {
+                return super::dot_x86::round_anchored(span.acc, span.anchor, round_mode(opts));
             }
+        }
+        // The cluster records an overflowing product in its own first pass.
+        if wide_sample(x, y)
+            && let Some(value) = cluster_dot(x, y, len, opts)
+        {
+            return value;
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
     if stride == 1 {
         let x = &x[..len];
         let y = &y[..len];
-        if wide_sample(x, y) {
-            if let Some(value) = try_positive_overflow(x, y, 1, len, opts) {
-                return value;
-            }
-            if let Some(value) = cluster_dot(x, y, len, opts) {
-                return value;
-            }
+        if wide_sample(x, y)
+            && let Some(value) = cluster_dot(x, y, len, opts)
+        {
+            return value;
         }
     }
     let mut win = Window::new();
@@ -860,6 +855,9 @@ fn unit_dot4(
     let mut out = [Binary128::ZERO; 4];
     let mode = round_mode(opts);
     for j in 0..4 {
+        if super::dot_x86::sample_span_exceeds(row, cols[j]) {
+            return None;
+        }
         if let Some(acc) = super::dot_x86::accum_unit(row, cols[j]) {
             out[j] = super::dot_x86::round_wide(acc, mode);
             continue;
@@ -1501,19 +1499,45 @@ fn cluster_dot(
     if len == 0 {
         return Some(Binary128::ZERO);
     }
+    // A long dot overflows, or it does not, in one tight pass.
+    // A short matrix dot folds that test into the pass below, so a finite
+    // product does not walk its exponents twice.
+    if len >= 4096
+        && let Some(value) = try_positive_overflow(x, y, 1, len, opts)
+    {
+        return Some(value);
+    }
     let mut max_lsb = i32::MIN;
     let mut min_lsb = i32::MAX;
     let mut saw = false;
+    let mut saw_negative = false;
+    let mut saw_overflow = false;
     for i in 0..len {
         match prod_kind(x[i], y[i]) {
             ProdKind::Special => return None,
             ProdKind::Zero(_) => {}
             ProdKind::Finite { lsb } => {
                 saw = true;
+                let ea = (x[i].hi >> 48) & 0x7fff;
+                let eb = (y[i].hi >> 48) & 0x7fff;
+                if ((x[i].hi ^ y[i].hi) >> 63) == 1 {
+                    saw_negative = true;
+                }
+                // Two normals whose unbiased exponents sum to at least 16384.
+                // The product is then at least 2^16384.
+                if ea >= 1 && eb >= 1 && ea + eb >= 49_150 {
+                    saw_overflow = true;
+                }
                 max_lsb = max_lsb.max(lsb);
                 min_lsb = min_lsb.min(lsb);
             }
         }
+    }
+    // One product at or above 2^16384, and no negative finite product.
+    // Later nonnegative terms cannot bring that sum back, so the multiply
+    // pass is not required. Approximate arithmetic keeps the general sum.
+    if saw_overflow && !saw_negative && opts.arith != Arith::Approximate as u32 {
+        return Some(positive_overflow(opts));
     }
     if !saw || max_lsb.saturating_sub(min_lsb) <= CLUSTER_DEFER {
         return None;

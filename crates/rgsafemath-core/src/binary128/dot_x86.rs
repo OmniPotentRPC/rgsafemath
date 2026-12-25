@@ -225,6 +225,55 @@ fn span_anchor(x: &[Binary128], y: &[Binary128], n: usize) -> Option<i32> {
     Some(min_l)
 }
 
+/// `true` when a few lanes already show that the IFMA window cannot own the dot.
+/// A `false` return still has to run the window, which rejects the rest of the vector.
+pub(super) fn sample_span_exceeds(x: &[Binary128], y: &[Binary128]) -> bool {
+    let n = x.len().min(y.len());
+    if n == 0 {
+        return true;
+    }
+    let mut min_l = i32::MAX;
+    let mut max_l = i32::MIN;
+    for i in [0, n / 3, (2 * n) / 3, n - 1] {
+        let Some(lsb) = prod_lsb(x[i], y[i]) else {
+            return true;
+        };
+        min_l = min_l.min(lsb);
+        max_l = max_l.max(lsb);
+        if max_l.saturating_sub(min_l) > SPAN_LIMIT {
+            return true;
+        }
+    }
+    false
+}
+
+/// Eight column-major columns of length `k`. `true` when a sample of `row`
+/// already leaves one of those columns outside the IFMA window.
+pub(super) fn columns_span_exceeds(row: &[Binary128], columns: &[Binary128], k: usize) -> bool {
+    if k == 0 || row.len() < k || columns.len() < k.saturating_mul(8) {
+        return true;
+    }
+    let mut min_l = [i32::MAX; 8];
+    let mut max_l = [i32::MIN; 8];
+    for p in [0, k / 3, (2 * k) / 3, k - 1] {
+        let Some(ea) = normal_exp(row[p]) else {
+            return true;
+        };
+        for lane in 0..8 {
+            let Some(eb) = normal_exp(columns[lane * k + p]) else {
+                return true;
+            };
+            let lsb = ea + eb - PROD_LSB_BIAS;
+            min_l[lane] = min_l[lane].min(lsb);
+            max_l[lane] = max_l[lane].max(lsb);
+            if max_l[lane].saturating_sub(min_l[lane]) > SPAN_LIMIT {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn span_anchors_packed(row: &[Binary128], packed: &[Binary128], k: usize) -> Option<[i32; 8]> {
     if k == 0 || row.len() < k || packed.len() < k.saturating_mul(8) {
         return None;

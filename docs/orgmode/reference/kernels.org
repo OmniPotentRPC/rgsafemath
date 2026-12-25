@@ -505,7 +505,7 @@ The functions of =frameops=, =batchgeom= and =binary128= are the exception.
   Two norms and a dot product in one pass: =fused_norm_dot= and
   =fused_norm_dot_parallel=.
   Scaling: =ruiz_equilibrate= and =ruiz_equilibrate_colmajor=.
-  With a given number of steps:
+  These also return the number of passes:
   =ruiz_equilibrate_with_iters= and =ruiz_equilibrate_with_iters_colmajor=.
   Orthogonalization: =safe_givens= and =mgs2_reorthogonalize=.
   Exact sums: =fast_acc_sum= and =exact_sum_sign=.
@@ -534,94 +534,71 @@ These names have no public module of their own:
   =place_local= asks for memory next to the calling thread.
   =l1d_bytes= and =l1_stream_elems= tell the size of the L1 cache.
 
-* Systems, HPC, Google Highway, Eigen3, and ML graph benchmarks (v0.4.0)
+* Speed of the bindings and of the exchange between processes
 
-Measured on AMD Ryzen 9 9950X (OpenMPI 5 + UCX, GNU MPFR-106, Google Highway
-=AVX3_ZEN4=, Eigen 3, LLVM 21 + ClangEnzyme, Cap'n Proto 1.4, PyTorch 2.15, JAX
-0.12):
+These times come from a Ryzen 9 9950X.
+The last column names the version that was measured.
+v0.3.0 is from 15 December 2026, and v0.11.0 from 23 December 2026.
 
-| Benchmark | Configuration | Result | Reference / Verification |
-|-----------+---------------+--------+--------------------------|
-| =repro_sum= (AVX-512F SIMD) | N=65,536 | 32.70 us (2.00 Gelem/s) | Faster than plain 53-bit sum (36.49 us); bit-exact |
-| =ozaki2_gemm= (6x21-bit AVX-512F) | n=64 / n=128 | 341.6 us / 1.65 ms (131x vs MPFR-106) | max_diff = 0 vs MPFR-106 |
-| =erfcx_certified_slice= (AVX-512F / Hwy) | N=1,024 | 6.6 / 9.2 ns per value | Same bits |
-| =exp_certified_slice= (AVX-512F / Hwy) | N=1,024 | 0.57 / 1.0 ns per value | Same bits |
-| =phi1_certified_slice= (AVX-512F / Hwy) | N=1,024 | 0.31 / 0.29 ns per value | Same bits |
-| =log_sum_exp_certified= (AVX-512F / Hwy) | N=1,024 | 2.1 / 1.9 ns per term | Same bits |
-| =Eigen<dd64>= GEMM | n=128 | 13.06 ms (16.5x vs MPFR-106) | max_diff = 0 vs MPFR-106 |
-| Hilbert LU (=Eigen<dd64>=) | n=12, 14, 16 | 4.28e-17, 2.55e-14, 1.41e-10 | =Eigen<double>= fails (0.21--16.1) |
-| =ReproAcc= =MPI_Op= scaling | N=16.8M, P=1..16 | 66.65 ms -> 9.59 ms (6.95x) | Bit-exact =0x420861d10850d382= |
-| =LD_PRELOAD= PMPI drop-in | P=1..16 | Exact pi (=0x400921fb54442d18=) | Plain binary gives 4.0 (27% err) |
-| Direct UCX UCP (Tag + AM) | N=4.19M, P=1..16 | 3.585 ms AM at P=16 (< MPI) | Bit-exact across all 3 transports |
-| Cap'n Proto =ReproAccFrame= | 576 B wire | 161.5 ns / merge | Order-invariant 4-worker merge |
-| Enzyme AD =d/dx erfcx(1e6)= | fwd & rev | 0.51 ULP at most | Naive AD rel err 4.56e-5 |
-| JAX XLA FFI =sum2= (=jit=) | N=65,536 | 9.83 us (1.09x vs =jnp.sum=) | Bit-exact with =torch.compile= |
+| Measurement | Size | Result | Version |
+|-------------+------+--------+---------|
+| =erfcx_certified_slice= in Rust and in Highway | 1024 | 6.6 and 9.2 ns per number | v0.11.0 |
+| =exp_certified_slice= in Rust and in Highway | 1024 | 0.57 and 1.0 ns per number | v0.11.0 |
+| =phi1_certified_slice= in Rust and in Highway | 1024 | 0.31 and 0.29 ns per number | v0.11.0 |
+| =log_sum_exp_certified= in Rust and in Highway | 1024 | 2.1 and 1.9 ns per number | v0.11.0 |
+| Product of two =dd64= matrices in Eigen | 128x128x128 | 13.06 ms | v0.3.0 |
+| Exact sum over MPI, on 1 and on 16 ranks | 16777216 | 66.65 and 9.59 ms | v0.3.0 |
+| Exact sum over UCX active messages, on 16 ranks | 4194304 | 3.585 ms | v0.3.0 |
+| Read a =ReproAccFrame= of Cap'n Proto and merge it | 576 bytes | 161.5 ns | v0.3.0 |
 
-The rows of =erfcx=, =exp=, =phi1=, =log_sum_exp= and Enzyme are from v0.11.0.
-The first time comes from the table of the slices above.
-The second one is the median of three runs of the Highway test with GCC 16.2.
-The arguments lie in the range that the vector code covers.
-The =repro_sum= row is the v0.4.0 AVX-512F measurement at =N = 65536=.
-It is not the single-pass 4096-bucket comparison against Neal's =xsum_large=.
-That comparison is =benchmarks/results/xsum_parity_9950x.json=.
+The times of the Rust slices are those of the table above.
+The times in Highway are medians of three runs of its test with GCC 16.2.
+Their arguments lie in the range that the vector code covers, and both have the
+same bits.
 
-* Exact GEMM, centered CRT, and goal certificates
+Inside =jax.jit=, one core of an Intel Xeon (family 6, model 207) needs 16.6 us
+for =sum2= of 65536 numbers and 18.8 us for =repro_sum=.
+=jax.numpy.sum= needs 25.8 us there.
+These are medians from 25 December 2026 with JAX 0.12.2.
+
+* Exact matrix products
 
 =exact_gemm_dispatch= rounds finite =A*B= once, to nearest even.
-Five selectors share that exact binary64 result.
-=BoundedLimb= is the dense engine, and =SparsePanel= is the packed one.
-See @@rst::doc:`../explanation/architecture_and_math`@@ for how they add.
-=Auto= takes the way with the lowest expected time.
-For most products it is a sum with about twice the working precision, whose
-rounding is certified.
+It has five selectors, and all of them return the same bits:
+
+| Rust | C11 | Python | Way |
+|------+-----+--------+-----|
+| =Auto= | 0 | =auto= | the one with the lowest expected time |
+| =BoundedLimb= | 1 | =bounded_limbs= | a dot product for every output |
+| =OutputLatticeCrt= | 2 | =output_lattice_crt= | residues modulo odd numbers |
+| =OutputLatticeLowByte= | 3 | =output_lattice_sparse_low_byte= | residues modulo 256 and odd numbers |
+| =SparsePanel= | 4 | =sparse_panel= | products of nonzero entries only |
+
+The C codes have names that begin with =RGSAFEMATH_EXACT_GEMM_=.
+See @@rst::doc:`../explanation/architecture_and_math`@@ for how each way adds.
+For most products, =Auto= takes a sum with about twice the working precision,
+whose rounding is certified.
 An engine then computes only the outputs without a certificate.
-The last two selectors are =OutputLatticeCrt= and =OutputLatticeLowByte=.
-C =rgsafemath_exact_gemm= uses codes 0 through 4.
-Code 1 is =RGSAFEMATH_EXACT_GEMM_BOUNDED_LIMBS=.
-Code 4 is =RGSAFEMATH_EXACT_GEMM_SPARSE_PANEL=.
-Codes 2 and 3 are the output-lattice CRT, without and with the mod-256 channel.
-Python names are =auto=, =bounded_limbs=, =sparse_panel=, =output_lattice_crt=,
-and =output_lattice_sparse_low_byte=.
-=centered_crt_gemm_i64= is not one of those codes.
-=residue_gemm_mod_u8= is the VNNI residue microkernel.
-=integrations/autotune/= is an offline Kernel Tuner sweep.
-A tile is timed only after its oracle passes.
-Any deliberately lossy kernel must be rejected.
-=emit_profiles.py= writes =tuned_profiles=.
-=benchmarks/results/autotune_cpu_9950x.json= is the Ryzen 9 9950X AVX-512F sweep
-(=avx512f= true, lossy control rejected).
-At the largest length, =sum2= is 6.18x and =dot2= is 2.29x vs the untuned tile.
-The verified CPU =ozaki2_crt= tile (=m = n = 96=, =k = 256=, =s = 14=) is 1.38x.
-=ZEN5_AVX512_PROFILE= is that measurement (=sum2= unroll 32 / prefetch 256,
-=dot2= unroll 32 / prefetch 128, Ozaki =MR = 6=, =NR = 16=, =KC = 256=).
-=benchmarks/results/autotune_gpu_rtx5070.json= is the RTX 5070 (=sm_120=) Kernel
-Tuner sweep (lossy negative control rejected).
-The Ozaki-II CRT GPU kernel (=s = 14=, =128x128x256=) has 81 verified profiles.
-The winning tile is
-=(BLOCK_M = 32, BLOCK_N = 32, K_CHUNK = 128, CRT_UNROLL = 4)= at =0.724 ms=.
-The GPU =ReproAcc= 67-limb reduction (=N = 65536=) has 24 verified profiles.
-The winning config is
-=(BLOCK_SIZE = 512, ITEMS_PER_THREAD = 4, STAGE_STRATEGY = 0)= at =0.0487 ms=,
-bit-exact with CPU =repro_sum=.
-=RTX5070_SM120_PROFILE= in =tuned_profiles.rs= stores both winning configs.
-=X86_AVX2_PROFILE= stays a conservative AVX2 tile.
-=benchmarks/results/exact_gemm_9950x.json= is the Ryzen 9 9950X receipt
-(=bit_exact= true on every engine).
-With =std= and more than 16 outputs, =ExactGemmSelect::Auto= asks the
-process-wide =BayesianDispatcher= (=DispatchPolicy::BayesianLcb=, default =beta=
-0.25).
-Its first choice follows from the expected times.
-Later ones also use the times that it has measured.
-=output_lattice_exact_gemm= asks it as well, and also returns the plan of the
-output lattice.
 
-The receipt has these times in ms, for one core and as medians of seven calls:
+=benchmarks/results/exact_gemm_arms_9950x.tsv= has the times of 252 products on
+one core of a Ryzen 9 9950X, from 25 December 2026.
+Here are some of them, in microseconds:
 
-| Product | bounded_limbs | sparse_panel | auto | gemm_exact_residual | output_lattice_crt |
-|---------+---------------+--------------+------+---------------------+--------------------|
-| dense, 96x768x96 | 2.20 | 3.66 | 2.48 | 2.28 | 12.5 |
-| half dense, 96x768x96 | 1.29 | 1.30 | 1.56 | 1.31 | 9.19 |
-| sparse, 96x96x96 | 0.197 | 0.191 | 0.223 | 0.201 | 5.60 |
+| Product, nonzero entries | auto | bounded_limbs | sparse_panel | output_lattice_crt |
+|--------------------------+------+---------------+--------------+--------------------|
+| 64x64x64, all | 14.9 | 298 | 345 | 228 |
+| 64x64x64, half | 13.9 | 137 | 136 | 179 |
+| 64x64x64, 3 percent | 14.4 | 13.3 | 13.8 | 99.7 |
+| 96x768x96, all | 368 | 5933 | 7557 | 1421 |
+| 96x768x96, half | 339 | 2374 | 2338 | 1462 |
+| 96x768x96, 3 percent | 156 | 156 | 154 | 1356 |
+| 256x256x256, all | 728 | 14031 | 17897 | 3868 |
+| 256x256x256, half | 698 | 5428 | 5401 | 3849 |
+| 256x256x256, 3 percent | 466 | 461 | 463 | 2825 |
+
+Each nonzero entry is an integer of 53 bits times 2^e, with e from -10 to 10.
+Each time is the shortest of several calls.
+Every way returns the same bits.
 
 =benchmarks/bench_compare.c= times 451 products with v0.10.1 and v0.11.0.
 They have up to 4096 rows, columns, or inner indices, and lattices of up to 1102
@@ -638,33 +615,86 @@ The table has the geometric mean of the speedups, then the smallest one.
 
 No output differs between the versions.
 The tiles that got slower take 2 to 11 us on one thread.
-With =auto=, the first products of a process are 19 to 28 times as fast.
+With =auto=, the first products of a process are 19 to 28 times as fast in
+v0.11.0, as a geometric mean on each CPU.
 The receipts list these tiles, the choice of the engine, and the threads.
 
-The context of the dispatcher contains the L2 size.
+* The dispatcher and the topology of the machine
+
+With =std=, =ExactGemmSelect::Auto= asks a =BayesianDispatcher= which way to
+take.
+There is one for the whole process.
+A product does without it if it has at most 16 outputs, or if a sum with
+certificates is expected to be done before the dispatcher has an answer.
+The first choice of the dispatcher follows from the expected times.
+Later ones also use the times that it has measured.
+=output_lattice_exact_gemm= asks it as well, and also returns the plan of the
+output lattice.
+
+Its arms are =BoundedLimb=, =SparsePanel=, =OutputLatticeCrt=, and
+=OutputLatticeLowByte=.
+Its policies are =AnalyticalOnly=, =BayesianLcb= with =beta= 0.25 as the
+default, and =Thompson=.
+C11 has =rgsafemath_dispatcher_reset= and =rgsafemath_dispatcher_set_policy=.
+The policy is 0 for the expected times alone, 1 for =BayesianLcb=, and 2 for
+=Thompson= with the seed =0x5A17C0DE=.
+A negative =beta= or one that is not finite is refused.
+Python has =dispatcher_stats=, =dispatcher_reset= and =dispatcher_set_policy=.
+The names of the policies there are =analytical= or
+=analytical_only=, =bayesian_lcb= or =lcb=, and =thompson=.
+
+The context of the dispatcher contains the size of the L2 cache.
 A short probe reads it from sysfs.
 =HardwareTopology::detect= describes the whole machine.
 It loads =libhwloc= with =dlopen= and reads counts with
 =hwloc_get_type_depth= and =hwloc_get_nbobjs_by_depth=.
 Cache sizes come from sysfs.
-The fallback uses sysfs plus =available_parallelism=.
-On =no_std= or probe failure, =compile_time_default= runs.
-That reports =TopologySource::CompileTime=.
-=runtime_cpu_profile= picks Zen 5 AVX-512, AVX2, NEON, or portable tiles.
-Selection follows the detected ISA.
-C11 exposes =rgsafemath_hardware_topology= for topology snapshots.
-Its =source= is 0 compile time, 1 sysfs, or 2 hwloc.
-Its =simd_flags= bits are 0 avx512f, 1 avx512vnni, 2 avx2, 3 fma, 4 neon.
-C11 also exposes =rgsafemath_dispatcher_reset=.
-=rgsafemath_dispatcher_set_policy= takes 0 analytical or 1 Bayesian LCB.
-Code 2 selects Thompson sampling with seed =0x5A17C0DE=.
-Non-finite or negative =beta= is rejected.
-Python exposes =hardware_topology=, =dispatcher_stats=, =dispatcher_reset=.
-=dispatcher_set_policy= accepts =analytical= or =analytical_only=.
-It also accepts =bayesian_lcb=, =lcb=, or =thompson= (=beta= defaults to 0.25).
-Policies are =AnalyticalOnly=, =BayesianLcb=, and =Thompson=.
-Arms are =BoundedLimb=, =SparsePanel=, =OutputLatticeCrt=, and
-=OutputLatticeLowByte=.
+Without =libhwloc= it uses sysfs and =available_parallelism=.
+If that fails too, and with =no_std=, =compile_time_default= takes the features
+of the build.
+=TopologySource= says which way it was.
+C11 has =rgsafemath_hardware_topology=, and Python has =hardware_topology=.
+The field =source= is 0 for the build, 1 for sysfs, and 2 for hwloc.
+The bits of =simd_flags= are 0 avx512f, 1 avx512vnni, 2 avx2, 3 fma, 4 neon.
+
+* Tuned profiles
+
+=integrations/autotune/= is an offline Kernel Tuner sweep.
+A tile is timed only after its oracle passes.
+A kernel that loses digits on purpose has to be rejected.
+=emit_profiles.py= writes the profiles of =tuned_profiles= from the results.
+
+=benchmarks/results/autotune_cpu_9950x.json= has the sweep of small C kernels on
+a Ryzen 9 9950X with AVX-512F, from 17 December 2026.
+At the largest length, =sum2= takes 6.18 times less time with the best tile than
+with the first one, and =dot2= 2.29 times less.
+For the CPU tile of the Ozaki-II product (=m = n = 96=, =k = 256=, =s = 14=) it
+is 1.38 times less.
+=ZEN5_AVX512_PROFILE= has these tiles.
+=X86_AVX2_PROFILE= and =ARM_NEON_PROFILE= are cautious defaults without a sweep.
+
+=benchmarks/results/autotune_gpu_rtx5070.json= has the sweep on an RTX 5070 from
+the same day.
+The Ozaki-II kernel (=s = 14=, =128x128x256=) passes its oracle with 81 tiles.
+The best one takes 0.724 ms: =BLOCK_M = 32=, =BLOCK_N = 32=,
+=K_CHUNK = 128=, =CRT_UNROLL = 4=.
+The reduction of 65536 numbers into 67 limbs passes with 24 tiles.
+The best one takes 0.0487 ms:
+=BLOCK_SIZE = 512=, =ITEMS_PER_THREAD = 4=, =STAGE_STRATEGY = 0=.
+=RTX5070_SM120_PROFILE= has both, and =A100_SM80_PROFILE= is a default without a
+sweep.
+
+The profiles are values that a program can read.
+The library itself takes two numbers from them.
+The walks of the plain reductions can prefetch at the distance of
+=runtime_cpu_profile=.
+The Ozaki-II product rounds the number of columns up to a multiple of 16, or of
+the tile in =default_cpu_profile= if that is wider.
+=default_cpu_profile= follows the target features of the build, and
+=runtime_cpu_profile= the CPU.
+=sum2= and =dot2= have fixed numbers of vector lanes.
+
+* Integer products and residues
 
 =centered_crt_gemm_i64= returns one exact integer product.
 The six modes are =Zero=, =Fp32=, =Fp64=, =Mean=, =MeanFp32=, and =MeanFp64=.
@@ -673,6 +703,7 @@ They change the proved radius, not the integer.
 The C ABI splits each i128 into =out_hi= and =out_lo=.
 Python returns a Python int, or an object array, plus the pass count.
 
+=residue_gemm_mod_u8= multiplies two matrices of residues modulo one number.
 =output_lattice_pack_residues= packs channel-major uint8 residues.
 =output_lattice_mod_add_inplace= adds them modulo an odd lattice modulus.
 Both bytes must be below that modulus, as packed residues are.
@@ -682,6 +713,8 @@ Modulus 256 is wrapping byte addition.
 The =MPI_Op= is commutative.
 The root rounds only after that reduction.
 Only that last step needs all residues of an output.
+
+* Goal certificates
 
 =goal_cert_gp_posterior= returns outward-rounded Loewner intervals.
 The intervals cover the mean and the variance.
@@ -696,30 +729,70 @@ The Python result stays a 5-tuple.
 Column 0 stays active only while a mean half-width still misses =tau_mu=.
 The C ABI can write an optional unfinished mask.
 A non-positive coarse pivot returns =RGSAFEMATH_ERR_PIVOT= and does not run PCG.
+
 =benchmarks/results/interval_tight_9950x.json= logs 82064 exact rational cases.
 All pass on Ryzen 9 9950X across 5 builds.
 Builds cover AVX-512F embedded rounding, plus portable and =no_std= Dekker.
 They also cover portable and =no_std= FMA residual intrinsics.
-=benchmarks/results/gpridge_e2e_rtx5070.json= logs =N = 1040=, =2048=, =4096=.
-=benchmarks/results/gpridge_e2e_n8192_rtx5070.json= logs =N = 8192=.
-Both are DD-verified RTX 5070 (=sm_120=, CUDA 13.4, 14 RHS) end-to-end runs.
-Baselines are cuSOLVER FP64 and RIKEN GEMMul8.
-They are separate from the older factor-only 3.17x--3.53x figure.
-All 52 method rows return =info= 0 and
-=mean_err_within_half= true, including =goal_cert_s8= at every size.
-Certified Cauchy-Schwarz scaling tightened Q16.112 =s = 12= =max_mean_err= to
-=5.864e-13=, =2.022e-13=, =7.371e-12=, and =1.157e-12=.
-Against the previous =N = 1040=, =2048=, and =4096= receipt (=2.865e-11=,
-=1.322e-11=, =6.325e-10=) that is 49x-86x.
-At =N = 8192=, Q16.112 =s = 14= is 167.360 ms with =max_mean_err= =1.575e-15=,
-against GEMMul8 =s = 14= fast 189.884 ms (=1.131e-14=) and accurate 197.231 ms
-(=1.270e-14=), and 2.76x faster than cuSOLVER FP64 at 461.251 ms.
-At =N = 8192=, =goal_cert_crt_pcg= takes 161.415 ms.
-It beats Q16.112 =s = 14= and every GEMMul8 setting.
-The fastest GEMMul8 row is =s = 12= fast at 175.232 ms.
-At =N = 4096= those four end-to-end times are 38.501 ms (Q16.112 =s = 14=),
-71.357 ms (cuSOLVER FP64), 40.739 ms (GEMMul8 =s = 14= fast), and 42.353 ms
-(goal-certified CRT PCG).
+
+* Kernels for GPUs
+
+=integrations/gpu_ozaki/= and =integrations/gpridge/= hold Ozaki-II engines with
+Q16.112 fixed point for CUDA, HIP, Intel AMX and AVX-512 VNNI.
+See @@rst::doc:`../explanation/ozaki_and_hardware`@@ for their instructions and
+times.
+
+The benchmark =integrations/gpridge/rgsafemath_gpr_e2e_bench.cu= factorizes a
+covariance matrix of order N on the GPU and solves for 14 right-hand sides.
+Here are the times in ms on an RTX 5070 with CUDA 13.4, from 18 December 2026
+and v0.7.0:
+
+| Method | N=1040 | N=2048 | N=4096 | N=8192 |
+|--------+--------+--------+--------+--------|
+| cuSOLVER in binary64 | 5.49 | 13.97 | 71.4 | 461 |
+| blocked, with cuBLAS in binary64 | 7.55 | 19.66 | 81.5 | 482 |
+| blocked, with Q16.112 and 14 moduli | 7.10 | 13.05 | 38.5 | 167 |
+| blocked, with Q16.112 and 12 moduli | 7.05 | 12.73 | 36.4 | 152 |
+| goal certificate, CRT matrix products | 9.92 | 16.10 | 42.4 | 161 |
+| blocked, with GEMMul8, 14 moduli, fast | 7.03 | 12.95 | 40.7 | 190 |
+| blocked, with GEMMul8, 14 moduli, accurate | 7.22 | 13.08 | 41.5 | 197 |
+| blocked, with GEMMul8, 12 moduli, fast | 6.99 | 12.89 | 39.1 | 175 |
+
+The next table has the largest difference of a mean from the reference.
+The reference is the solution of cuSOLVER after three steps of refinement.
+
+| Method | N=1040 | N=2048 | N=4096 | N=8192 |
+|--------+--------+--------+--------+--------|
+| blocked, with cuBLAS in binary64 | 8.3e-17 | 5.6e-17 | 7.4e-16 | 2.6e-15 |
+| blocked, with Q16.112 and 14 moduli | 1.0e-16 | 1.8e-16 | 5.2e-15 | 1.6e-15 |
+| blocked, with Q16.112 and 12 moduli | 5.9e-13 | 2.0e-13 | 7.4e-12 | 1.2e-12 |
+| goal certificate, CRT matrix products | 7.7e-14 | 5.5e-12 | 1.2e-11 | 2.0e-12 |
+| blocked, with GEMMul8, 14 moduli, fast | 5.2e-16 | 1.1e-15 | 1.2e-15 | 1.1e-14 |
+| blocked, with GEMMul8, 14 moduli, accurate | 9.0e-17 | 2.9e-15 | 1.0e-14 | 1.3e-14 |
+| blocked, with GEMMul8, 12 moduli, fast | 6.3e-15 | 2.7e-14 | 2.6e-13 | 8.8e-14 |
+
+The GEMMul8 of these runs is v3.5.7 @@rst::cite:`uchinoGemmul8Software2026`@@.
+The receipts are =gpridge_e2e_rtx5070.json= and =gpridge_e2e_n8192_rtx5070.json=
+in =benchmarks/results=, with more methods.
+In all of them each mean lies within its certified interval.
+
+=benchmarks/results/gpu_nvrtc_cub_rtx5070.json= compares the exact sum with
+=cub::DeviceReduce::Sum= on the same GPU and day.
+Both get the numbers in three orders.
+CUB runs with the determinism =gpu_to_gpu=.
+
+| Numbers | Count | exact sum | CUB | error of CUB |
+|---------+-------+-----------+-----+--------------|
+| uniform | 100000 | 0.132 ms | 0.065 ms | none |
+| uniform | 1000000 | 1.041 ms | 0.133 ms | none |
+| uniform | 10000000 | 15.57 ms | 0.606 ms | none |
+| most of them cancel | 100000 | 0.140 ms | 0.063 ms | 1e16 |
+| most of them cancel | 1000000 | 1.097 ms | 0.141 ms | 1e16 |
+| most of them cancel | 10000000 | 15.67 ms | 0.808 ms | 1e16 |
+
+Both return the same bits for all three orders.
+CUB takes less time.
+In the last three rows it returns 0, and the sum is 1e16.
 
 =integrations/gpu_ozaki/rgsafemath_nvrtc_jit.hpp= (=rgsm::nvrtc_jit=)
 JIT-specializes Q16.112 panel quantize, the Q16.112 CRT epilogue, and the
@@ -731,35 +804,17 @@ JIT-specializes Q16.112 panel quantize, the Q16.112 CRT epilogue, and the
 The context is =[1, ln(1+rows), ln(1+width), ln(1+rows*width)]=.
 The reward is =ln(elapsed_ms * 1e6)=.
 =select= is linear lower confidence bound with =beta = 1=.
-=benchmarks/results/gpu_nvrtc_cub_rtx5070.json= logs the RTX 5070 NVRTC runs.
-Warm quantize is 1.83x-1.89x faster than AOT at =s = 8, 10, 12, 14=.
-The CRT epilogue is 1.09x-1.16x faster than AOT, with 0 mismatches.
-Bandit =speedup_vs_default= is 1.87161725, 2.67281104, and 3.49229811 on
-=(1, 1000000)=, =(256, 4096)=, and =(4096, 256)=.
-CUB =cub::DeviceReduce::Sum= was tested with =gpu_to_gpu= determinism.
-Specifically, =cuda::execution::determinism::gpu_to_gpu= fails cancellation.
-It fails adversarial cancellation at =n = 100000=, =1000000=, and =10000000=.
-CUB returns =0x0000000000000000= with =cub_max_abs_err= =1e+16=.
-GPU =ReproAcc= stays at 0 ULP and order-invariant on every input.
 
-=default_cpu_profile= reads compile-time target features, not CPUID.
-It selects =ZEN5_AVX512_PROFILE=, =X86_AVX2_PROFILE=, =ARM_NEON_PROFILE=, or
-=PORTABLE_PROFILE=.
-=sum2= and =dot2= keep their existing SIMD lane widths.
-A wider recorded tile only raises the short-vector floor and Ozaki padding.
-=RTX5070_SM120_PROFILE= stores the measured =autotune_gpu_rtx5070.json= winners.
-=A100_SM80_PROFILE= is the =sm_80= architectural default.
+The same receipt has the times of these kernels.
+With 8, 10, 12 and 14 moduli, the specialized quantize step takes 1.83 to 1.89
+times less time than the one that is compiled ahead.
+For the CRT epilogue it is 1.09 to 1.16 times less, and no output differs.
+The first call compiles for 19 to 123 ms.
+The arm that the bandit selects for the row sum takes 1.87, 2.67 and 3.49 times
+less time than the default arm, for =(1, 1000000)=, =(256, 4096)= and
+=(4096, 256)= rows and columns.
 
-JAX row batches use =axis=, =keepdims=, =jit=, nested =vmap=, and =grad=.
-=mode="repro"= and =mode="accurate"= require strict =float64=.
-The CPU shared library is =integrations/jax_ffi/rgsafemath_jax_ffi.cpp=.
-It is not a default CMake or Meson target.
-JAX CUDA handlers live in =integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu=.
-Buffers stay device-resident float64, on the XLA platform stream.
-That unit does not stage through the host and does not call =cudaMemcpy=.
-PyTorch refuses a device with no native kernel via =DeviceContractError=.
-CUDA loads =librgsafemath_cuda_ops.so= through =register_cuda_ops=.
-CPU tensors use DLPack into the same Rust kernels.
+JAX and PyTorch call these kernels through the libraries of @@rst::doc:`../howto/ml_compiler_ad_integrations`@@.
 
 * Correctly rounded dense residual
 

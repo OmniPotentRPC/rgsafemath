@@ -51,7 +51,9 @@ int main() {
 EOF
 
 "$cc" -std=c11 -Wall -Wextra -Werror $march -I"$root/include" -c "$out/link.c" -o "$out/link.o"
-"$cxx" -std=c++20 -Wall -Wextra -Werror $march -I"$root/include" "$out/link.cpp" "$out/link.o" \
+# `$static` follows `RGSAFEMATH_STATIC`.
+# An emulated CPU then does not load the runner loader.
+"$cxx" -std=c++20 -Wall -Wextra -Werror $march $static -I"$root/include" "$out/link.cpp" "$out/link.o" \
     -L"$lib" -lrgsafemath -Wl,-rpath,"$lib" -ldl -lpthread -lm -o "$out/link_test"
 "$@" "$out/link_test"
 echo "header linkage test passed"

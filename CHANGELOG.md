@@ -174,7 +174,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   The norm window caps the length at `2^40` in 64 bits.
 - The C++ header test runs on a CPU without AVX or FMA.
   That test and the later C and C++ linkage units use `-march=x86-64`.
-  A compiler that defaults to x86-64-v3 no longer puts AVX moves in them.
+  That job runs on ubuntu-24.04, whose compiler and C library are baseline.
 - A wide reproducible binary128 dot uses the full bin array when it drops a
   product. A dropped tail can have the other sign, cancel, or carry through
   the kept bits into the round bit.

@@ -82,13 +82,13 @@ jobs:
           - name: aarch64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          # The libc of the runner needs AVX2, so the emulated tests are linked statically.
           - name: x86-64 without FMA
-            os: ubuntu-latest
+            # ubuntu-latest installs amd64v3 packages.
+            # That glibc executes `vmovd` in `init_cpu_features` before `main`.
+            # ubuntu-24.04 provides the baseline compiler and libraries.
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             emulator: qemu-x86_64 -cpu Nehalem
-            # The ubuntu-latest runner installs amd64v3 packages.
-            # A compiler from that variant targets x86-64-v3 by default.
             header_march: -march=x86-64
           - name: x86-64 with AVX2
             os: ubuntu-latest
@@ -131,6 +131,8 @@ jobs:
           sudo apt-get install -y g++-x86-64-linux-gnu
           cargo build --release -p rgsafemath-capi --target x86_64-unknown-linux-gnu
           lib="$PWD/target/x86_64-unknown-linux-gnu/release"
+          # The emulated header tests are linked statically.
+          # An emulated CPU then does not load the runner loader.
           x86_64-linux-gnu-g++ -std=c++20 -O3 -ffp-contract=fast ${{ matrix.header_march }} -static -Iinclude tests/cpp_api_test.cpp "$lib/librgsafemath.a" -lm -ldl -lpthread -o /tmp/cpp_api_test
           ${{ matrix.emulator }} /tmp/cpp_api_test
           CXX=x86_64-linux-gnu-g++ RGSAFEMATH_LIBDIR="$lib" RGSAFEMATH_STATIC=1 RGSAFEMATH_MARCH="${{ matrix.header_march }}" sh scripts/header_linkage_test.sh ${{ matrix.emulator }}

@@ -17,7 +17,7 @@
 //! same number, it is the exact sum, correctly rounded.
 
 use super::packed::{Eight, Four, Job, dispatch};
-use super::{Lanes, two_sum};
+use super::{Lanes, fast_two_sum, two_sum};
 
 /// A running sum in every lane.
 #[derive(Clone, Copy)]
@@ -65,15 +65,24 @@ impl<L: Lanes, const CERT: bool> Acc<L, CERT> {
         Self { s, c, g: self.g }
     }
 
+    /// Adds `x + x_lo`, where `x_lo` is an error of `x`.
+    #[inline(always)]
+    pub(crate) fn add_pair(self, (x, x_lo): (L, L)) -> Self {
+        let (s, e) = two_sum(self.s, x);
+        let e = e + x_lo;
+        let g = if CERT { self.g + e.abs() } else { self.g };
+        Self {
+            s,
+            c: self.c + e,
+            g,
+        }
+    }
+
     /// Adds `a * b`.
     #[inline(always)]
     pub(crate) fn add_product(self, a: L, b: L) -> Self {
         if CERT {
-            let (h, lost) = a.two_prod(b);
-            let (s, e) = two_sum(self.s, h);
-            let e = e + lost;
-            let (c, g) = (self.c + e, self.g + e.abs());
-            return Self { s, c, g };
+            return self.add_pair(a.two_prod(b));
         }
         let s = self.s + a * b;
         let z = s - self.s;
@@ -135,6 +144,12 @@ impl<L: Lanes, const CERT: bool> Acc<L, CERT> {
     #[inline(always)]
     pub(crate) fn value(self) -> L {
         self.s + self.c
+    }
+
+    /// The compensated sum in two numbers, the first of them rounded. It must not cancel.
+    #[inline(always)]
+    pub(crate) fn pair(self) -> (L, L) {
+        fast_two_sum(self.s, self.c)
     }
 }
 

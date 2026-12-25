@@ -1123,6 +1123,38 @@ pub(crate) fn exp_fine_unscaled(x: f64) -> ((f64, f64), i32) {
     (exp_product((th, tl), p), (k >> 5) as i32)
 }
 
+/// `exp(x)` as an unevaluated sum in every lane, for `|x| <= 700`.
+///
+/// The relative error is below `2^-64`. That of [`exp_fine_dd`] is smaller, at a higher cost.
+/// `exp(0)` is exactly `(1, 0)`.
+#[inline(always)]
+pub(crate) fn exp_pair_lanes<L: Lanes>(x: L) -> (L, L) {
+    let shift = L::splat(6_755_399_441_055_744.0); // 1.5 * 2^52
+    let t = x.fma(L::splat(INV_LN2_32), shift);
+    let k = shift - t;
+    // The first step is exact, and r + r_lo is off by less than 2^-76.
+    let r_hi = k.fma(L::splat(LN2_32_HI), x);
+    let r = k.fma(L::splat(LN2_32_LO), r_hi);
+    let r_lo = k.fma(L::splat(LN2_32_LO), r_hi - r);
+
+    // exp(r + r_lo) = 1 + r + w
+    let q = L::splat_bits(EXPM1_POLY7[4])
+        .fma(r, L::splat_bits(EXPM1_POLY7[3]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[2]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[1]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[0]))
+        .fma(r, L::splat(0.5));
+    let w = (r * r).fma(q, r_lo);
+
+    // (T + T_lo) (1 + r + w), where T - s is exact.
+    let (th, tl) = L::lookup32(t, &EXP2);
+    let s = th.fma(r, th);
+    let s_lo = th.fma(r, th - s);
+    let (hi, lo) = fast_two_sum(s, (s_lo + tl) + th.fma(w, tl * r));
+    let scale = L::splat(1.0).scale_by_bits5(t);
+    (hi * scale, lo * scale)
+}
+
 /// `exp(x) - 1` as an unevaluated sum for `|x| <= 708`.
 #[inline(always)]
 pub(crate) fn expm1_dd(x: f64) -> (f64, f64) {
@@ -2212,6 +2244,7 @@ pub fn one_minus_sum(probs: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::lanes::check_limits;
+    use crate::lanes::packed::testing::Bits;
 
     fn atan_scalar_domain(x: f64) -> bool {
         if x.is_nan() {
@@ -2257,6 +2290,18 @@ mod tests {
             assert_eq!(hi.to_bits(), h2.to_bits(), "hi {x:e}");
             assert_eq!(lo.to_bits(), l2.to_bits(), "lo {x:e}");
             assert_eq!(pow2_normal(m).to_bits(), scale.to_bits(), "scale {x:e}");
+        }
+    }
+
+    #[test]
+    fn exp_pair_lanes_are_good_to_64_bits() {
+        assert_eq!(exp_pair_lanes(0.0), (1.0, 0.0));
+        let mut bits = Bits(5);
+        for _ in 0..20_000 {
+            let x = 0.34 * bits.number(10);
+            let ((hi, lo), (fine, fine_lo)) = (exp_pair_lanes(x), exp_fine_dd(x));
+            let error = (hi - fine) + (lo - fine_lo);
+            assert!(error.abs() <= pow2_normal(-64) * fine, "{x:e}: {error:e}");
         }
     }
 

@@ -31,12 +31,14 @@
 //! `scripts/certify/sweep_hard_cases.c`, re-evaluated against 256-bit values. It is a
 //! measurement, not a proved bound.
 
-use crate::eft::{Sum2, fma_dispatch, fma_f64, sum2, two_prod_fma};
+use crate::eft::{fma_dispatch, fma_f64, two_prod_fma};
 use crate::elem::{
-    abs_f64, copysign_f64, exp_certified, exp_certified_slice, exp_dd, exp_dd_unscaled,
-    exp_dd_unscaled_lanes, exp_fine_dd, exp_inline, ln_dd, ln_inline, ln1p_certified, ln1p_dd,
-    pow2_normal, scale_pow2_exact_or_ro,
+    abs_f64, copysign_f64, exp_dd, exp_dd_unscaled, exp_dd_unscaled_lanes, exp_fine_dd,
+    exp_fine_unscaled, exp_inline, exp_pair_lanes, ln_dd, ln_inline, ln1p_dd, pow2_normal,
+    scale_pow2_exact_or_ro,
 };
+use crate::lanes::packed::{Eight, Job, dispatch};
+use crate::lanes::sum::Acc;
 use crate::lanes::{
     Kernel, Lanes, fast_two_sum, map_slice, map_slice_switch, map_switch_parallel, sign_not,
     two_sum,
@@ -1755,6 +1757,16 @@ fma_dispatch! {
 // 5. Blanchard-Higham-Higham (2021) Compensated log_add_exp and log_sum_exp
 // ============================================================================
 
+/// `x + 2^-1000 (e + e_lo)`, rounded once, for `|x| < 2^20`. The sum may be subnormal, so it is
+/// formed at `2^1000` times its size.
+#[inline(always)]
+fn add_scaled(x: f64, (e, e_lo): (f64, f64)) -> f64 {
+    let (s, s_lo) = two_sum(x * pow2_normal(1000), e);
+    let (s, s_lo) = two_sum(s, s_lo + e_lo);
+    let sign = copysign_f64(1.0, s);
+    sign * scale_pow2_exact_or_ro(sign * s, sign * s_lo, -1000)
+}
+
 /// Body of [`log_add_exp_certified`].
 #[inline(always)]
 fn log_add_exp_inline(a: f64, b: f64) -> f64 {
@@ -1780,13 +1792,9 @@ fn log_add_exp_inline(a: f64, b: f64) -> f64 {
         if abs_f64(hi) >= TINY {
             return hi;
         }
-        // The sum may be subnormal. It is formed at 2^1000 times its size and rounds once.
         let (e, e_lo, m) = exp_dd_unscaled(d);
         let unit = pow2_normal(m + 1000);
-        let (s, s_lo) = two_sum(hi * pow2_normal(1000), e * unit);
-        let (s, s_lo) = two_sum(s, s_lo + e_lo * unit);
-        let sign = copysign_f64(1.0, s);
-        return sign * scale_pow2_exact_or_ro(sign * s, sign * s_lo, -1000);
+        return add_scaled(hi, (e * unit, e_lo * unit));
     }
     let (q, q_lo) = exp_fine_dd(d);
     let (l, l_lo) = ln1p_dd(q, q_lo + q * d_lo);
@@ -1804,74 +1812,135 @@ fma_dispatch! {
     pub fn log_add_exp_certified(a: f64, b: f64) -> f64 => log_add_exp_inline;
 }
 
-/// `ln(sum_i exp(x_i))` with a compensated sum (Blanchard, Higham & Higham 2021).
+/// A running sum of `exp(x - max)` in every lane.
+#[derive(Clone, Copy)]
+struct ExpSum<L> {
+    max: L,
+    /// How many `x` were equal to `max`. The sum leaves them out, because one of them would hide
+    /// the small terms.
+    equal: L,
+    sum: Acc<L, false>,
+}
+
+impl<L: Lanes> ExpSum<L> {
+    #[inline(always)]
+    fn new(max: f64) -> Self {
+        let zero = L::splat(0.0);
+        Self {
+            max: L::splat(max),
+            equal: zero,
+            sum: Acc::new(zero),
+        }
+    }
+
+    /// Takes in one more `x`, which is at most `max`. Below `max - 500` it counts as about
+    /// `max - 500`.
+    #[inline(always)]
+    fn add(self, x: L) -> Self {
+        // A NaN stays, and -infinity does not. For every rounding of max - 500, the difference d
+        // is at least -512, or 0 where max is above 2^62 and the result is max.
+        let x = (self.max - L::splat(500.0)).larger(x);
+        let (d, d_lo) = two_sum(x, -self.max);
+        let one = L::splat(1.0).zero_where_below(d, 0.0);
+        let (e, e_lo) = exp_pair_lanes(d);
+        Self {
+            max: self.max,
+            equal: self.equal + one,
+            sum: self.sum.add_pair((e - one, d_lo.fma(e, e_lo))),
+        }
+    }
+}
+
+/// The largest of some numbers, how many of them are equal to it, and the sum of
+/// `exp(x - max)` over the others. An infinite maximum comes without the last two.
+#[derive(Clone, Copy)]
+struct Shifted<'a>(&'a [f64]);
+
+impl Job for Shifted<'_> {
+    type Out = (f64, f64, (f64, f64));
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Self::Out {
+        let (blocks, last) = self.0.as_chunks();
+        let last = E::load_part(last, f64::NEG_INFINITY);
+        let (fours, others) = blocks.as_chunks::<4>();
+        let mut most = [E::splat(f64::NEG_INFINITY); 4];
+        for four in fours {
+            for (most, block) in most.iter_mut().zip(four) {
+                *most = E::load(block).larger(*most);
+            }
+        }
+        for (most, block) in most.iter_mut().zip(others) {
+            *most = E::load(block).larger(*most);
+        }
+        let [a, b, c, d] = most;
+        let max = lanes_of(last.larger(a.larger(b)).larger(c.larger(d)))
+            .into_iter()
+            .fold(f64::NEG_INFINITY, f64::max);
+        if max.is_infinite() {
+            return (max, 0.0, (0.0, 0.0));
+        }
+
+        let mut sum = ExpSum::<E>::new(max);
+        for block in blocks {
+            sum = sum.add(E::load(block));
+        }
+        sum = sum.add(last);
+        let equal = lanes_of(sum.equal).into_iter().sum();
+        (max, equal, sum.sum.fold8().pair())
+    }
+}
+
+#[inline(always)]
+fn lanes_of<E: Eight>(v: E) -> [f64; 8] {
+    let mut lanes = [0.0; 8];
+    v.store(&mut lanes);
+    lanes
+}
+
+/// [`log_sum_exp_certified`] for a maximum below `2^-600` in magnitude, if all other numbers are
+/// below `max - 415`. Then `ln(1 + s)` is `s`, and the result may be subnormal.
+#[cold]
+#[inline(never)]
+fn log_sum_exp_tiny(xs: &[f64], max: f64) -> f64 {
+    let mut sum = Acc::<f64, false>::new(0.0);
+    for &x in xs {
+        let (d, d_lo) = two_sum(x, -max);
+        // exp(-800) is far below the smallest number.
+        if d < 0.0 && d >= -800.0 {
+            let ((e, e_lo), m) = exp_fine_unscaled(d);
+            let unit = pow2_normal(m + 1000);
+            sum = sum.add_pair((e * unit, (e_lo + e * d_lo) * unit));
+        }
+    }
+    add_scaled(max, sum.pair())
+}
+
+/// `ln(sum_i exp(x_i))` without overflow (Blanchard, Higham & Higham 2021).
 ///
-/// Shifts by `m = max_i x_i` and leaves one occurrence of `m` out of the sum
-/// `s = sum_{i != k} exp(x_i - m)`, so that `m + ln(1 + s)` keeps terms with `s << 1`
-/// that `1 + s` would absorb. The sum runs on [`Sum2`].
+/// With `m = max_i x_i`, it is `m + ln(1 + s)`, and `s` is the sum of `exp(x_i - m)` over all
+/// numbers but one that is equal to `m`. So terms that `1 + s` would absorb still count.
+/// The differences are exact, and the exponentials, their sum and the logarithm are in
+/// double-double, so that only the last addition rounds. The largest error found is `0.501 ULP`
+/// away from the zero of the result. Next to it, the relative error is not bounded, as in
+/// [`log_add_exp_certified`].
 ///
-/// Each `x_i - m`, each exponential, the sum and the logarithm are rounded, so the
-/// error can reach a few ULP. Next to a zero of the result only the absolute error is
-/// small.
-#[inline]
+/// The result is `-inf` for an empty slice, and NaN if there is a NaN.
 #[must_use]
 pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
-    if xs.is_empty() {
-        return f64::NEG_INFINITY;
+    let (max, equal, (s, s_lo)) = dispatch(Shifted(xs));
+    if max.is_infinite() || s.is_nan() {
+        let nan = xs.iter().any(|x| x.is_nan());
+        return if nan { f64::NAN } else { max };
     }
-    let mut max_idx = 0usize;
-    let mut max_val = xs[0];
-    if max_val.is_nan() {
-        return f64::NAN;
+    // 2^-600. Next to larger numbers, terms below exp(-500) do not matter.
+    const SMALL: f64 = f64::from_bits((1023 - 600) << 52);
+    if equal == 1.0 && s < SMALL && abs_f64(max) < SMALL {
+        return log_sum_exp_tiny(xs, max);
     }
-    for (i, &v) in xs.iter().enumerate().skip(1) {
-        if v.is_nan() {
-            return f64::NAN;
-        }
-        if v > max_val {
-            max_val = v;
-            max_idx = i;
-        }
-    }
-    if max_val.is_infinite() {
-        return max_val;
-    }
-    if xs.len() >= 16 {
-        let mut d_buf = [0.0_f64; 256];
-        let mut e_buf = [0.0_f64; 256];
-        let mut acc = Sum2::new();
-        let mut offset = 0usize;
-        while offset < xs.len() {
-            let chunk_n = (xs.len() - offset).min(256);
-            let mut has_any = false;
-            for k in 0..chunk_n {
-                let d = xs[offset + k] - max_val;
-                if offset + k == max_idx || d <= -746.0 {
-                    d_buf[k] = -1000.0;
-                } else {
-                    d_buf[k] = d;
-                    has_any = true;
-                }
-            }
-            if has_any {
-                exp_certified_slice(&d_buf[..chunk_n], &mut e_buf[..chunk_n]);
-                acc.add(sum2(&e_buf[..chunk_n]));
-            }
-            offset += chunk_n;
-        }
-        return max_val + ln1p_certified(acc.value());
-    }
-    let mut acc = Sum2::new();
-    for (i, &v) in xs.iter().enumerate() {
-        if i == max_idx {
-            continue;
-        }
-        let d = v - max_val;
-        if d > -746.0 {
-            acc.add(exp_certified(d));
-        }
-    }
-    max_val + ln1p_certified(acc.value())
+    let (t, t_lo) = two_sum(equal - 1.0, s);
+    let (l, l_lo) = ln1p_dd(t, t_lo + s_lo);
+    let (r, r_lo) = two_sum(max, l);
+    r + (r_lo + l_lo)
 }
 
 // ============================================================================
@@ -1978,6 +2047,8 @@ pub fn sincospi_certified_slice(xs: &[f64], s_out: &mut [f64], c_out: &mut [f64]
 mod tests {
     use super::*;
     use crate::lanes::check_limits;
+    use crate::lanes::packed::testing::{Bits, on_every_isa};
+    use alloc::vec::Vec;
 
     #[test]
     fn lanes_cover_their_intervals() {
@@ -2512,7 +2583,7 @@ mod tests {
     }
 
     #[test]
-    fn log_add_exp_rounds_once_next_to_the_smallest_numbers() {
+    fn log_add_exp_and_log_sum_exp_round_once_next_to_the_smallest_numbers() {
         // The larger argument, the smaller one, and a + exp(b) from bc(1) with 420 digits, all
         // but the second in units of 2^-1074. ln(1 + exp(b - a)) exp(a) is the same to 300 digits.
         let unit = f64::from_bits(1);
@@ -2544,11 +2615,125 @@ mod tests {
                 want.to_bits(),
                 "{a:e} {b}"
             );
+            for xs in [&[a, b][..], &[b, f64::NEG_INFINITY, a, -900.0]] {
+                assert_eq!(
+                    log_sum_exp_certified(xs).to_bits(),
+                    want.to_bits(),
+                    "{xs:?}"
+                );
+            }
         }
         // A larger number does not notice the smaller one.
         for a in [TINY, -TINY, 1.0, -1.0] {
             assert_eq!(log_add_exp_certified(a, a - 701.0), a);
+            assert_eq!(log_sum_exp_certified(&[a - 701.0, a]), a);
         }
+    }
+
+    #[test]
+    fn log_sum_exp_has_the_same_sums_on_every_instruction_set() {
+        let mut random = Bits(8);
+        for n in (0..=67).chain([255, 1000]) {
+            for scale in [1.0e-200, 0.01, 1.0, 40.0, 1.0e18] {
+                let mut xs: Vec<f64> = (0..n).map(|_| scale * random.number(4)).collect();
+                if n > 2 {
+                    xs[n / 2] = f64::NEG_INFINITY;
+                    xs[n - 1] = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                }
+                let mut all =
+                    on_every_isa(Shifted(&xs))
+                        .into_iter()
+                        .map(|(isa, (max, equal, (s, s_lo)))| {
+                            (isa, [max, equal, s, s_lo].map(f64::to_bits))
+                        });
+                let (_, plain) = all.next().unwrap();
+                for (isa, got) in all {
+                    assert_eq!(got, plain, "{isa}, {n} numbers of size {scale:e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn log_sum_exp_of_infinities_and_nan() {
+        let (inf, nan) = (f64::INFINITY, f64::NAN);
+        assert_eq!(log_sum_exp_certified(&[]), -inf);
+        for n in 1..=40 {
+            let mut xs = alloc::vec![-inf; n];
+            assert_eq!(log_sum_exp_certified(&xs), -inf);
+            for i in 0..n {
+                for x in [1.5, inf] {
+                    xs[i] = x;
+                    assert_eq!(log_sum_exp_certified(&xs), x);
+                    let other = (i + n / 2) % n;
+                    let kept = core::mem::replace(&mut xs[other], nan);
+                    assert!(log_sum_exp_certified(&xs).is_nan(), "{x} and NaN of {n}");
+                    xs[other] = kept;
+                }
+                xs[i] = -inf;
+            }
+        }
+    }
+
+    #[test]
+    fn log_sum_exp_of_one_number_that_counts_is_that_number() {
+        let unit = f64::from_bits(1);
+        let sizes = [
+            0.0,
+            unit,
+            1.0e-310,
+            1.0e-200,
+            pow2_normal(-600),
+            0.3,
+            1.0,
+            1.0e9,
+            1.0e18,
+        ];
+        for x in sizes.into_iter().flat_map(|x| [x, -x]) {
+            let far = [x - 1200.0, x, f64::NEG_INFINITY, x - 1.0e300];
+            for xs in [&[x][..], &far] {
+                assert_eq!(log_sum_exp_certified(xs), x, "{xs:?}");
+            }
+        }
+        // Numbers with a spacing above 2 ln(7)
+        for k in 56..1023 {
+            let power = pow2_normal(k);
+            for x in [power.next_down(), power, power.next_up()] {
+                for x in [x, -x] {
+                    let below = x.next_down();
+                    let xs = [
+                        x,
+                        below,
+                        below.next_down(),
+                        x - 500.0,
+                        x - 1024.0,
+                        -f64::MAX,
+                        x,
+                    ];
+                    assert_eq!(log_sum_exp_certified(&xs), x, "{x:e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn log_sum_exp_of_two_numbers_is_log_add_exp() {
+        let mut random = Bits(9);
+        let mut differ = 0;
+        for _ in 0..20_000 {
+            let (a, b) = (random.number(9), random.number(9));
+            let (sum, pair) = (log_sum_exp_certified(&[a, b]), log_add_exp_certified(a, b));
+            if sum != pair {
+                assert!(
+                    sum == pair.next_up() || sum == pair.next_down(),
+                    "{a:e} {b:e}"
+                );
+                differ += 1;
+            }
+        }
+        // Both are within 0.501 ULP, so they differ only where the exact value is within
+        // 0.001 ULP of the middle between two numbers.
+        assert!(differ <= 40, "{differ} of 20000 results differ");
     }
 
     #[test]

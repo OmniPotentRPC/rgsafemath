@@ -51,6 +51,9 @@ pub(crate) trait Lanes:
     fn sqrt(self) -> Self;
     /// `+0.0` in the lanes with `key < limit`, `self` in the others.
     fn zero_where_below(self, key: Self, limit: f64) -> Self;
+    /// `self` in the lanes where it is greater than `b`, `b` in the others. So a NaN in `b`
+    /// stays, and one in `self` does not.
+    fn larger(self, b: Self) -> Self;
 
     // Range tests leave their answer in the sign bit of each lane. They are integer
     // operations, which do not compete with the multiplications of the kernel for the
@@ -188,6 +191,10 @@ impl Lanes for f64 {
         if key < limit { 0.0 } else { self }
     }
     #[inline(always)]
+    fn larger(self, b: Self) -> Self {
+        if self > b { self } else { b }
+    }
+    #[inline(always)]
     fn sub_bits(self, bits: u64) -> Self {
         f64::from_bits(self.to_bits().wrapping_sub(bits))
     }
@@ -314,6 +321,10 @@ impl<V: Lanes> Lanes for Pair<V> {
             self.0.zero_where_below(key.0, limit),
             self.1.zero_where_below(key.1, limit),
         )
+    }
+    #[inline(always)]
+    fn larger(self, b: Self) -> Self {
+        Self(self.0.larger(b.0), self.1.larger(b.1))
     }
     #[inline(always)]
     fn sub_bits(self, bits: u64) -> Self {
@@ -732,6 +743,10 @@ pub(crate) mod x86 {
             }
         }
         #[inline(always)]
+        fn larger(self, b: Self) -> Self {
+            unsafe { Self(_mm512_max_pd(self.0, b.0)) }
+        }
+        #[inline(always)]
         fn sub_bits(self, bits: u64) -> Self {
             unsafe {
                 let (a, b) = (_mm512_castpd_si512(self.0), _mm512_set1_epi64(bits as i64));
@@ -920,6 +935,10 @@ pub(crate) mod x86 {
                 let below = _mm256_cmp_pd::<_CMP_LT_OQ>(key.0, _mm256_set1_pd(limit));
                 Self(_mm256_andnot_pd(below, self.0))
             }
+        }
+        #[inline(always)]
+        fn larger(self, b: Self) -> Self {
+            unsafe { Self(_mm256_max_pd(self.0, b.0)) }
         }
         #[inline(always)]
         fn sub_bits(self, bits: u64) -> Self {

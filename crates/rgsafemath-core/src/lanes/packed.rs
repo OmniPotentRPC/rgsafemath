@@ -43,6 +43,13 @@ pub(crate) trait Eight: Lanes {
     /// How many of these vectors the registers hold.
     const REGISTERS: usize;
     fn load(from: &[f64; 8]) -> Self;
+    /// The numbers of `from`, which are at most eight, and `fill` in the lanes after them.
+    #[inline(always)]
+    fn load_part(from: &[f64], fill: f64) -> Self {
+        let mut all = [fill; 8];
+        all[..from.len()].copy_from_slice(from);
+        Self::load(&all)
+    }
     fn store(self, to: &mut [f64; 8]);
     /// The first and the last four lanes.
     fn halves(self) -> [Self::Half; 2];
@@ -473,6 +480,13 @@ mod x86 {
             Self(unsafe { _mm512_loadu_pd(from.as_ptr()) })
         }
         #[inline(always)]
+        fn load_part(from: &[f64], fill: f64) -> Self {
+            assert!(from.len() <= 8);
+            let first = ((1_u32 << from.len()) - 1) as __mmask8;
+            // Safety: the mask keeps the load inside the slice.
+            Self(unsafe { _mm512_mask_loadu_pd(_mm512_set1_pd(fill), first, from.as_ptr()) })
+        }
+        #[inline(always)]
         fn store(self, to: &mut [f64; 8]) {
             unsafe { _mm512_storeu_pd(to.as_mut_ptr(), self.0) }
         }
@@ -609,6 +623,10 @@ mod tests {
                     };
                     assert_eq!(x.to_bits(), want.to_bits(), "lane {lane} of the last {k}");
                 }
+            }
+            for n in 0..=8 {
+                let part = eight(E::load_part(&v[..n], -1.0));
+                assert_eq!(part, v.map(|x| if x < n as f64 { x } else { -1.0 }));
             }
 
             let (p, _) = four.as_flattened().as_chunks::<4>();

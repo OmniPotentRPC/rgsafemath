@@ -1,8 +1,8 @@
 """Axis handling for the Python array consumers.
 
-One owner reads every axis and applies reshape, moveaxis, and the native
-sum through the array's Array API namespace. NumPy, JAX, and Torch integers
-are index-like values, not separate branches.
+One owner reads every axis and applies reshape, moveaxis, transpose,
+expand_dims, and the native sum through the array's Array API namespace.
+NumPy, JAX, and Torch integers are index-like values, not separate branches.
 """
 
 from __future__ import annotations
@@ -10,8 +10,9 @@ from __future__ import annotations
 import operator
 import sys
 from types import ModuleType
+from typing import Any
 
-_NAMESPACE_OPS = ("sum", "reshape", "moveaxis")
+_NAMESPACE_OPS = ("sum", "reshape", "moveaxis", "transpose", "expand_dims")
 
 
 def array_namespace(array: object) -> ModuleType:
@@ -81,22 +82,22 @@ def normalize_axes(ndim: int, axis: int | tuple[int, ...] | None) -> tuple[int, 
     return norm
 
 
-def reshape(array: object, shape: tuple[int, ...]):
+def reshape(array: object, shape: tuple[int, ...]) -> Any:
     """Reshape through the array's namespace."""
     return array_namespace(array).reshape(array, shape)
 
 
-def moveaxis(array: object, source: int, destination: int):
+def moveaxis(array: object, source: int, destination: int) -> Any:
     """Move one axis through the array's namespace."""
     return array_namespace(array).moveaxis(array, source, destination)
 
 
-def transpose(array: object, axes: tuple[int, ...] | list[int]):
+def transpose(array: object, axes: tuple[int, ...] | list[int]) -> Any:
     """Permute axes through the array's namespace."""
     return array_namespace(array).transpose(array, axes)
 
 
-def expand_dims(array: object, axis: int | tuple[int, ...]):
+def expand_dims(array: object, axis: int | tuple[int, ...]) -> Any:
     """Insert axes through the array's namespace."""
     return array_namespace(array).expand_dims(array, axis=axis)
 
@@ -109,8 +110,8 @@ def _namespace_sum(array: object, axis, keepdims: bool, dtype):
 
 
 def reduction_sum(
-    array: object, axis: int | tuple[int, ...] | None, keepdims: bool = False, *, dtype=None
-):
+    array: object, axis: int | tuple[int, ...] | None, keepdims: bool = False, *, dtype: Any = None
+) -> Any:
     """Native reduction. The shared axis owner checks the bounds first."""
     resolved = resolve_axis(axis)
     normalize_axes(array.ndim, resolved)
@@ -118,13 +119,13 @@ def reduction_sum(
 
 
 def scalar_dot_sum(
-    array: object, axis: int | tuple[int, ...] | None, keepdims: bool = False, *, dtype=None
-):
+    array: object, axis: int | tuple[int, ...] | None, keepdims: bool = False, *, dtype: Any = None
+) -> Any:
     """Native dot reduction.
 
     A 0-d product keeps the wider axis rule, then sums every axis.
     ``-1`` and ``0`` are outside the Array API interval ``[-0, 0)``.
-    A longer array forwards the axis that ``resolve_axis`` read.
+    An array of rank 1 or more forwards the axis that ``resolve_axis`` read.
     """
     if array.ndim == 0:
         check_scalar_dot_axis(axis)

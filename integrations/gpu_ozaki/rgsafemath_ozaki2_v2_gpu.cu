@@ -222,41 +222,64 @@ __host__ __device__ __forceinline__ DD dd_mul(DD a, DD b) {
   return fast_two_sum(p.hi, p.lo);
 }
 
-__device__ __forceinline__ uint64_t dev_umul64hi(uint64_t a, uint64_t b) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-  return __umul64hi(a, b);
-#else
-  return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) >> 64);
-#endif
-}
-
 // ============================================================================
-// 2. Theorem 1: 24 Pairwise-Coprime Prime-Power Moduli <= 256 & Q16.112 Tables
+// 2. Theorem 1: 24 Pairwise-Coprime Prime-Power Moduli <= 256 & Exact CRT Tables
 // ============================================================================
 static constexpr int kMaxModuli = 24;
-static const int kModuliHost[kMaxModuli] = {
+static constexpr int kModuliHost[kMaxModuli] = {
     256, 243, 251, 241, 239, 233, 229, 227,
     223, 211, 199, 197, 193, 191, 181, 179,
     173, 169, 167, 163, 157, 151, 149, 139
 };
 
+// Bits of f * P, where P is the product of the first s moduli.
+constexpr int product_bits(uint32_t f, int s) {
+  uint32_t w[7] = {f, 0, 0, 0, 0, 0, 0};
+  for (int r = 0; r < s; ++r) {
+    uint64_t carry = 0;
+    for (int i = 0; i < 7; ++i) {
+      carry += static_cast<uint64_t>(w[i]) * static_cast<uint32_t>(kModuliHost[r]);
+      w[i] = static_cast<uint32_t>(carry);
+      carry >>= 32;
+    }
+  }
+  int bits = 0;
+  for (int b = 0; b < 224; ++b) {
+    if ((w[b >> 5] >> (b & 31)) & 1U) bits = b + 1;
+  }
+  return bits;
+}
+
+// Sizes for S moduli. S = 0 serves any number of them, with the largest sizes.
+template <int S>
+struct CrtShape {
+  static constexpr int moduli = (S > 0) ? S : kMaxModuli;
+  // 32-bit words of a signed number of magnitude below 3 P / 2.
+  static constexpr int words = (product_bits(3, moduli) + 31) / 32;
+  // Limbs of 16 bits of a scaled entry. Its magnitude is below sqrt(P / 2),
+  // which is 2^61.6 with 16 moduli and 2^90.8 with 24.
+  static constexpr int limbs = (moduli <= 16) ? 4 : 6;
+  // A sum V < 2^14 P has V >> quot_shift < 2^32.
+  static constexpr int quot_shift = (product_bits(1, moduli) > 18) ? product_bits(1, moduli) - 18 : 0;
+};
+
+static constexpr int kMaxCrtWords = CrtShape<0>::words;
+
 struct Q112OzakiTables {
   int s;
-  int m[kMaxModuli];
-  int half_m[kMaxModuli];          // floor(m / 2)
-  int64_t barrett39[kMaxModuli];   // floor(2^39 / m) + 1 for signed int32 mod m
-  uint64_t inv64[kMaxModuli];      // floor(2^64 / m) for unsigned uint64 mod m
-  uint64_t omega_hi[kMaxModuli];   // top 48 bits of round((w_r / m_r) * 2^112)
-  uint64_t omega_lo[kMaxModuli];   // low 64 bits of round((w_r / m_r) * 2^112)
-  double P_hi;                     // DD representation of P_s = prod(m_r)
-  double P_lo;
+  double P_hi;                                // P rounded to binary64
   double log2_P;
-  uint64_t W0[kMaxModuli];
-  uint64_t W1[kMaxModuli];
-  uint64_t W2[kMaxModuli];
-  uint64_t P0;
-  uint64_t P1;
-  uint64_t P2;
+  uint32_t m[kMaxModuli];
+  uint32_t inv32[kMaxModuli];                 // floor(2^32 / m)
+  uint32_t bias[kMaxModuli];                  // smallest multiple of m that is >= 2^31
+  int32_t pow16[kMaxModuli][5];               // 2^(16 (j + 1)) mod m, nearest to zero
+  uint32_t weight[kMaxModuli][kMaxCrtWords];  // y_r P / m_r, which is 1 mod m_r and 0 mod the others
+  uint32_t neg_P[kMaxCrtWords];               // -P in two's complement
+  uint32_t P[kMaxCrtWords];
+  uint32_t half_P[kMaxCrtWords];              // P / 2, exact because m_0 is even
+  int quot_shift;                             // CrtShape<s>::quot_shift
+  int quot_post;
+  uint32_t quot_inv;                          // floor(2^(32 + quot_shift + quot_post) / P)
 };
 
 static int mod_inv_i32(int a, int m) {
@@ -275,93 +298,95 @@ static int mod_inv_i32(int a, int m) {
 static Q112OzakiTables build_q112_tables(int s) {
   Q112OzakiTables T{};
   T.s = s;
-  DD P = {1.0, 0.0};
-  double log2_P = 0.0;
+  T.log2_P = 0.0;
+  DD P_dd = {1.0, 0.0};
+  uint32_t P[kMaxCrtWords] = {1};
+  auto mul_small = [](uint32_t *w, uint32_t f) {
+    uint64_t carry = 0;
+    for (int i = 0; i < kMaxCrtWords; ++i) {
+      carry += static_cast<uint64_t>(w[i]) * f;
+      w[i] = static_cast<uint32_t>(carry);
+      carry >>= 32;
+    }
+  };
+  auto div_small = [](const uint32_t *w, uint32_t d, uint32_t *q) -> uint32_t {
+    uint64_t rem = 0;
+    for (int i = kMaxCrtWords - 1; i >= 0; --i) {
+      rem = (rem << 32) | w[i];
+      if (q) q[i] = static_cast<uint32_t>(rem / d);
+      rem %= d;
+    }
+    return static_cast<uint32_t>(rem);
+  };
   for (int r = 0; r < s; ++r) {
-    int mr = kModuliHost[r];
-    T.m[r] = mr;
-    T.half_m[r] = mr >> 1;
-    T.barrett39[r] = static_cast<int64_t>((1ULL << 39) / static_cast<uint64_t>(mr) + 1ULL);
-    T.inv64[r] = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 64) / static_cast<uint64_t>(mr));
-    P = dd_mul(P, {static_cast<double>(mr), 0.0});
-    log2_P += std::log2(static_cast<double>(mr));
+    const uint32_t m = static_cast<uint32_t>(kModuliHost[r]);
+    T.m[r] = m;
+    T.inv32[r] = static_cast<uint32_t>((1ULL << 32) / m);
+    T.bias[r] = m * static_cast<uint32_t>(((1ULL << 31) + m - 1) / m);
+    uint32_t pw = 1;
+    for (int j = 0; j < 5; ++j) {
+      pw = (pw << 16) % m;
+      T.pow16[r][j] = static_cast<int32_t>(pw) - ((pw > m / 2) ? static_cast<int32_t>(m) : 0);
+    }
+    P_dd = dd_mul(P_dd, {static_cast<double>(m), 0.0});
+    T.log2_P += std::log2(static_cast<double>(m));
+    mul_small(P, m);
   }
-  T.P_hi = P.hi;
-  T.P_lo = P.lo;
-  T.log2_P = log2_P;
+  T.P_hi = P_dd.hi;
+
+  uint64_t borrow = 0;
+  for (int i = 0; i < kMaxCrtWords; ++i) {
+    T.P[i] = P[i];
+    T.half_P[i] = (P[i] >> 1) | ((i + 1 < kMaxCrtWords) ? (P[i + 1] << 31) : 0U);
+    const uint64_t d = 0ULL - P[i] - borrow;
+    T.neg_P[i] = static_cast<uint32_t>(d);
+    borrow = (d >> 32) ? 1ULL : 0ULL;
+  }
+  // For V < 2^14 P the estimate
+  //   ((V >> quot_shift) * quot_inv) >> (32 + quot_post)
+  // is floor(V / P) or one less.
+  const int bits = product_bits(1, s);
+  T.quot_shift = std::max(bits - 18, 0);
+  T.quot_post = std::min(bits - 2, 16);
+  {
+    uint32_t num[kMaxCrtWords + 2] = {0};  // long division of 2^k by P, bit by bit
+    uint32_t rem[kMaxCrtWords + 1] = {0};
+    const int k = 32 + T.quot_shift + T.quot_post;
+    num[k >> 5] = 1U << (k & 31);
+    uint64_t q = 0;
+    for (int b = k; b >= 0; --b) {
+      uint32_t in = (num[b >> 5] >> (b & 31)) & 1U;
+      for (int i = 0; i <= kMaxCrtWords; ++i) {
+        const uint32_t out = rem[i] >> 31;
+        rem[i] = (rem[i] << 1) | in;
+        in = out;
+      }
+      uint32_t dif[kMaxCrtWords + 1];
+      uint64_t br = 0;
+      for (int i = 0; i <= kMaxCrtWords; ++i) {
+        const uint64_t d = static_cast<uint64_t>(rem[i]) - ((i < kMaxCrtWords) ? P[i] : 0U) - br;
+        dif[i] = static_cast<uint32_t>(d);
+        br = (d >> 32) ? 1ULL : 0ULL;
+      }
+      q <<= 1;
+      if (!br) {
+        std::memcpy(rem, dif, sizeof(rem));
+        q |= 1ULL;
+      }
+    }
+    T.quot_inv = static_cast<uint32_t>(q);
+  }
 
   for (int r = 0; r < s; ++r) {
-    int mr = T.m[r];
-    int Mr_mod_mr = 1;
-    for (int j = 0; j < s; ++j) {
-      if (j != r) Mr_mod_mr = (Mr_mod_mr * (T.m[j] % mr)) % mr;
-    }
-    int wr = mod_inv_i32(Mr_mod_mr, mr);
-    // Exact 112-bit fixed-point round(wr * 2^112 / mr):
-    unsigned __int128 num_hi = static_cast<unsigned __int128>(wr) << 48;
-    unsigned __int128 q_hi = num_hi / static_cast<unsigned __int128>(mr);
-    unsigned __int128 rem_hi = num_hi % static_cast<unsigned __int128>(mr);
-    unsigned __int128 num_lo = (rem_hi << 64) + static_cast<unsigned __int128>(mr / 2);
-    unsigned __int128 q_lo = num_lo / static_cast<unsigned __int128>(mr);
-    if (q_lo >= (static_cast<unsigned __int128>(1) << 64)) {
-      q_lo -= (static_cast<unsigned __int128>(1) << 64);
-      q_hi += 1;
-    }
-    T.omega_hi[r] = static_cast<uint64_t>(q_hi);
-    T.omega_lo[r] = static_cast<uint64_t>(q_lo);
-  }
-  {
-    uint64_t Pw[4] = {1ULL, 0ULL, 0ULL, 0ULL};
-    for (int r = 0; r < s; ++r) {
-      uint64_t carry = 0ULL;
-      uint32_t mr = static_cast<uint32_t>(T.m[r]);
-      for (int i = 0; i < 4; ++i) {
-        unsigned __int128 p = static_cast<unsigned __int128>(Pw[i]) * mr + carry;
-        Pw[i] = static_cast<uint64_t>(p);
-        carry = static_cast<uint64_t>(p >> 64);
-      }
-    }
-    if (Pw[3] != 0ULL) {
-      fprintf(stderr, "ozaki2_v2: modulus product exceeds 192 bits (s=%d)\n", s);
+    const uint32_t m = T.m[r];
+    uint32_t W[kMaxCrtWords];
+    if (div_small(P, m, W) != 0) {
+      fprintf(stderr, "ozaki2_v2: P is not divisible by modulus (s=%d r=%d)\n", s, r);
       exit(1);
     }
-    T.P0 = Pw[0];
-    T.P1 = Pw[1];
-    T.P2 = Pw[2];
-    for (int r = 0; r < s; ++r) {
-      uint32_t mr = static_cast<uint32_t>(T.m[r]);
-      uint64_t Mr[4];
-      unsigned __int128 rem = 0;
-      for (int i = 3; i >= 0; --i) {
-        rem = (rem << 64) | Pw[i];
-        Mr[i] = static_cast<uint64_t>(rem / mr);
-        rem %= mr;
-      }
-      if (rem != 0) {
-        fprintf(stderr, "ozaki2_v2: P is not divisible by modulus (s=%d r=%d)\n", s, r);
-        exit(1);
-      }
-      rem = 0;
-      for (int i = 3; i >= 0; --i) {
-        rem = (rem << 64) | Mr[i];
-        rem %= mr;
-      }
-      int y = mod_inv_i32(static_cast<int>(rem), T.m[r]);
-      uint64_t W[4] = {Mr[0], Mr[1], Mr[2], Mr[3]};
-      uint64_t carry = 0ULL;
-      for (int i = 0; i < 4; ++i) {
-        unsigned __int128 p = static_cast<unsigned __int128>(W[i]) * static_cast<uint32_t>(y) + carry;
-        W[i] = static_cast<uint64_t>(p);
-        carry = static_cast<uint64_t>(p >> 64);
-      }
-      if (W[3] != 0ULL || carry != 0ULL) {
-        fprintf(stderr, "ozaki2_v2: CRT weight exceeds 192 bits (s=%d r=%d)\n", s, r);
-        exit(1);
-      }
-      T.W0[r] = W[0];
-      T.W1[r] = W[1];
-      T.W2[r] = W[2];
-    }
+    const uint32_t cofactor = div_small(W, m, nullptr);
+    mul_small(W, static_cast<uint32_t>(mod_inv_i32(static_cast<int>(cofactor), static_cast<int>(m))));
+    std::memcpy(T.weight[r], W, sizeof(W));
   }
   return T;
 }
@@ -376,110 +401,69 @@ static inline void upload_q112_const(const Q112OzakiTables &T) {
   }
 }
 
-// Device helper: fast exact 2^e mod m (m <= 256, e >= 0) via binary exponentiation
-__device__ __forceinline__ uint32_t dev_pow2_mod(int e, uint32_t m) {
-  uint32_t res = 1;
-  uint32_t base = 2 % m;
-  while (e > 0) {
-    if (e & 1) res = (res * base) % m;
-    base = (base * base) % m;
-    e >>= 1;
+// The integer nearest to x * 2^alpha, ties to even, as limbs of 16 bits that all
+// carry the sign of x. NaN, infinities and a row or column without a finite scale
+// give 0: the reconstruction computes their results from the original entries.
+template <int L>
+__device__ __forceinline__ void quantize_limbs(double x, int alpha, int32_t (&limb)[L]) {
+  const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(x));
+  const int exp_raw = static_cast<int>((bits >> 52) & 0x7FFULL);
+  uint64_t mant = bits & 0x000FFFFFFFFFFFFFULL;
+  if (exp_raw != 0) mant |= 1ULL << 52;
+  if (exp_raw == 0x7FF || alpha == kScaleNonFinite) {
+    mant = 0ULL;
+    alpha = 0;
   }
-  return res;
-}
-
-// Device helper: exact u % m for 0 <= u < 2^60 using 64-bit Barrett (ZERO hardware div!)
-__device__ __forceinline__ uint32_t dev_u64_mod_barrett(uint64_t u, uint32_t m, uint64_t inv64) {
-  uint64_t q = dev_umul64hi(u, inv64);
-  uint64_t rem = u - q * static_cast<uint64_t>(m);
-  if (rem >= m) rem -= m;
-  if (rem >= m) rem -= m;
-  return static_cast<uint32_t>(rem);
-}
-
-// Device helper: exact signed int32 centered residue in (-m/2, m/2] using Barrett39 (ZERO %!)
-__device__ __forceinline__ int32_t dev_i32_centered_mod(int32_t x, int32_t m, int32_t half_m, int64_t barrett39) {
-  int64_t q = (static_cast<int64_t>(x) * barrett39) >> 39;
-  int32_t r = x - static_cast<int32_t>(q) * m;
-  if (r > half_m) r -= m;
-  if (r > half_m) r -= m;
-  if (r < -half_m) r += m;
-  if (r < -half_m) r += m;
-  // For even m=256: valid signed int8 range is [-128, 127]; for odd m: [-(m-1)/2, (m-1)/2]
-  if (m == 256 && r == 128) r = -128;
-  return r;
-}
-
-// Device helper: Theorem 1B Exact IEEE-754 Bit-Extraction Quantization -> centered int8 mod m_r
-// Works identically for FP64 (s=10..16) AND Quad/DD (s=20..24) with ZERO int64 overflow!
-// Kahan Sec. 2 guard: exp_raw == 0x7FF (NaN / +-Inf) or alpha == kScaleNonFinite emits clean 0
-// so the CRT reconstruct kernel routes the non-finite row/col through exact IEEE-754 fallback.
-template <int S_FIXED>
-__device__ __forceinline__ void quantize_f64_all_moduli_const(
-    double x, int alpha, int s_dyn, int8_t *out_base, size_t stride, size_t idx) {
-  const int s = (S_FIXED > 0) ? S_FIXED : s_dyn;
-  uint64_t bits;
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-  bits = static_cast<uint64_t>(__double_as_longlong(x));
-#else
-  std::memcpy(&bits, &x, 8);
-#endif
-  int sign = static_cast<int>(bits >> 63);
-  int exp_raw = static_cast<int>((bits >> 52) & 0x7FFULL);
-  uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
-  if ((exp_raw == 0 && frac == 0) || exp_raw == 0x7FF || alpha == kScaleNonFinite) {
-    #pragma unroll
-    for (int r = 0; r < s; ++r) out_base[static_cast<size_t>(r) * stride + idx] = 0;
-    return;
-  }
-  uint64_t mant = (exp_raw == 0) ? frac : (frac | (1ULL << 52));
-  int e = (exp_raw == 0) ? -1074 : (exp_raw - 1075);
-  int sh = e + alpha; // exact integer value is (-1)^sign * round(mant * 2^sh)
-
+  const int sh = ((exp_raw != 0) ? exp_raw : 1) - 1075 + alpha;
+  uint64_t lo = 0ULL, hi = 0ULL;
   if (sh < 0) {
-    int rsh = -sh;
-    uint64_t u = 0;
-    if (rsh <= 53) {
-      // Round to nearest, ties to even:
-      uint64_t q = (rsh < 64) ? (mant >> rsh) : 0ULL;
-      uint64_t half_bit = 1ULL << (rsh - 1);
-      uint64_t rem = mant & ((1ULL << rsh) - 1ULL);
-      if (rem > half_bit || (rem == half_bit && (q & 1ULL))) q += 1ULL;
-      u = q;
-    }
-    // Modulus 0 is always 256 (exact byte mask!)
-    int32_t r0 = static_cast<int32_t>(u & 255ULL);
-    if (sign && r0 != 0) r0 = 256 - r0;
-    if (r0 >= 128) r0 -= 256;
-    out_base[idx] = static_cast<int8_t>(r0);
+    const int rsh = (sh > -63) ? -sh : 63;
+    lo = mant >> rsh;
+    const uint64_t rest = mant << (64 - rsh);
+    if (rest + (lo & 1ULL) > (1ULL << 63)) lo += 1ULL;
+  } else if (sh < 64) {
+    lo = mant << sh;
+    if (L > 4) hi = (mant >> 1) >> (63 - sh);
+  } else if (L > 4) {
+    hi = mant << (sh - 64);
+  }
+  const int32_t sign = -static_cast<int32_t>(bits >> 63);
+  #pragma unroll
+  for (int j = 0; j < L; ++j) {
+    const uint64_t part = (j < 4) ? (lo >> (16 * j)) : (hi >> (16 * (j - 4)));
+    limb[j] = (static_cast<int32_t>(part & 0xFFFFULL) ^ sign) - sign;
+  }
+}
 
-    #pragma unroll
-    for (int r = 1; r < s; ++r) {
-      uint32_t m = static_cast<uint32_t>(g_q112_const.m[r]);
-      int32_t rem = static_cast<int32_t>(dev_u64_mod_barrett(u, m, g_q112_const.inv64[r]));
-      if (sign) rem = -rem;
-      if (rem > g_q112_const.half_m[r]) rem -= g_q112_const.m[r];
-      if (rem < -g_q112_const.half_m[r]) rem += g_q112_const.m[r];
-      out_base[static_cast<size_t>(r) * stride + idx] = static_cast<int8_t>(rem);
-    }
-  } else {
-    // sh >= 0: exact integer is (-1)^sign * mant * 2^sh (may exceed 64 bits for s=20..24!)
-    int32_t r0 = (sh >= 8) ? 0 : static_cast<int32_t>((mant << sh) & 255ULL);
-    if (sign && r0 != 0) r0 = 256 - r0;
-    if (r0 >= 128) r0 -= 256;
-    out_base[idx] = static_cast<int8_t>(r0);
+// A residue mod m_r in [-128, 127]. The sum x is below 2^26 in magnitude, so the
+// rounded quotient leaves a remainder of at most 0.51 m_r.
+template <int L>
+__device__ __forceinline__ int32_t residue_of_limbs(const int32_t (&limb)[L], int r) {
+  int32_t x = limb[0];
+  #pragma unroll
+  for (int j = 1; j < L; ++j) x += limb[j] * g_q112_const.pow16[r][j - 1];
+  const int64_t prod = static_cast<int64_t>(x) * static_cast<int32_t>(g_q112_const.inv32[r]);
+  const int32_t q = static_cast<int32_t>((prod + 0x80000000LL) >> 32);
+  return x - q * static_cast<int32_t>(g_q112_const.m[r]);
+}
 
+// The residues of four neighbouring entries, stored as one 32-bit word per modulus.
+template <int S_FIXED>
+__device__ __forceinline__ void store_residues(const double (&x)[4], int alpha, int s_dyn,
+                                               int8_t *out, size_t plane) {
+  constexpr int L = CrtShape<S_FIXED>::limbs;
+  const int s = (S_FIXED > 0) ? S_FIXED : s_dyn;
+  int32_t limb[4][L];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) quantize_limbs<L>(x[i], alpha, limb[i]);
+  #pragma unroll
+  for (int r = 0; r < s; ++r) {
+    uint32_t w = 0U;
     #pragma unroll
-    for (int r = 1; r < s; ++r) {
-      uint32_t m = static_cast<uint32_t>(g_q112_const.m[r]);
-      uint32_t m_rem = dev_u64_mod_barrett(mant, m, g_q112_const.inv64[r]);
-      uint32_t p2 = dev_pow2_mod(sh, m);
-      int32_t rem = static_cast<int32_t>((m_rem * p2) % m);
-      if (sign) rem = -rem;
-      if (rem > g_q112_const.half_m[r]) rem -= g_q112_const.m[r];
-      if (rem < -g_q112_const.half_m[r]) rem += g_q112_const.m[r];
-      out_base[static_cast<size_t>(r) * stride + idx] = static_cast<int8_t>(rem);
+    for (int i = 0; i < 4; ++i) {
+      w |= (static_cast<uint32_t>(residue_of_limbs<L>(limb[i], r)) & 255U) << (8 * i);
     }
+    *reinterpret_cast<uint32_t *>(out + static_cast<size_t>(r) * plane) = w;
   }
 }
 
@@ -544,242 +528,229 @@ __device__ __forceinline__ double ozaki_cs_gain(double sumsq, int scale_exp, dou
   return log2(infu / l2u);
 }
 
+// Largest and smallest nonzero magnitude of a run of entries, and the sum of the
+// squares of its normal entries in units of 4^(ref - 1023).
+struct ScaleScan {
+  uint64_t u_max;
+  uint64_t u_min;
+  int ref;  // biased exponent
+  float sumsq;
+};
+
+// Scans x[0], x[stride], ... in this order. ref = 0 takes the exponent of the first
+// normal entry. Entries with a biased exponent below cut >= 1 have no square.
+// UNROLL loads are in flight at a time.
+template <int UNROLL>
+__device__ __forceinline__ ScaleScan scan_entries(const double *__restrict__ x, size_t stride, int n,
+                                                  int ref, int cut) {
+  ScaleScan a = {0ULL, ~0ULL, ref, 0.0f};
+  for (int i = 0; i < n; i += UNROLL) {
+    double v[UNROLL];
+    #pragma unroll
+    for (int j = 0; j < UNROLL; ++j) v[j] = (i + j < n) ? x[static_cast<size_t>(i + j) * stride] : 0.0;
+    #pragma unroll
+    for (int j = 0; j < UNROLL; ++j) {
+      const uint64_t u = static_cast<uint64_t>(__double_as_longlong(v[j])) & 0x7FFFFFFFFFFFFFFFULL;
+      const int eb = static_cast<int>(u >> 52);
+      if (u > a.u_max) a.u_max = u;
+      if (u != 0ULL && u < a.u_min) a.u_min = u;
+      if (a.ref == 0) a.ref = eb;
+      // The binary32 number nearest to |x| 2^(1023 - ref), ties to even.
+      const uint64_t w = u - (static_cast<uint64_t>(static_cast<int64_t>(a.ref - 127)) << 52);
+      const uint32_t f = static_cast<uint32_t>((w + 0x0FFFFFFFULL + ((w >> 29) & 1ULL)) >> 29);
+      const float s = (eb >= cut) ? __int_as_float(static_cast<int>(f)) : 0.0f;
+      a.sumsq = __fmaf_rn(s, s, a.sumsq);
+    }
+  }
+  return a;
+}
+
+// Squares count down to 2^-30 of the largest magnitude, whose biased exponent is
+// exp_max_raw >= 40. When every entry of the first scan is above that, its sum differs
+// from the sum in units of the largest exponent by a power of two only, because
+// binary32 rounding does not depend on the unit. Otherwise the entries are read again.
+template <int UNROLL>
+__device__ __forceinline__ float scan_sumsq(const ScaleScan &a, const double *__restrict__ x,
+                                            size_t stride, int n, int exp_max_raw) {
+  if (a.u_min == ~0ULL) return 0.0f;
+  const int cut = exp_max_raw - 30;
+  if (static_cast<int>(a.u_min >> 52) >= cut) {
+    return a.sumsq * __int_as_float((127 - 2 * (exp_max_raw - a.ref)) << 23);
+  }
+  return scan_entries<UNROLL>(x, stride, n, exp_max_raw, cut).sumsq;
+}
+
+// The same sum in binary64, for magnitudes whose squares need it.
+__device__ __forceinline__ double scan_sumsq_f64(const double *__restrict__ x, size_t stride, int n,
+                                                 int exp_max) {
+  double sum = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const double s = ldexp(fabs(x[static_cast<size_t>(i) * stride]), -exp_max);
+    sum = d_fma_rn(s, s, sum);
+  }
+  return sum;
+}
+
+__device__ __forceinline__ int frexp_exponent(uint64_t u) {
+  int e = 0;
+  frexp(__longlong_as_double(static_cast<long long>(u)), &e);
+  return e;
+}
+
+// One block of 256 threads per row.
 __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int K,
                                         double log2_P, int use_cs_l2,
                                         int *__restrict__ alpha_out,
                                         double *__restrict__ cs_gain_out,
                                         int *__restrict__ dr_bits_out = nullptr) {
-  int row = blockIdx.x;
-  if (row >= M) return;
-  const double *rp = A + static_cast<size_t>(row) * K;
-  int tid = threadIdx.x;
-  uint64_t u_max = 0ULL;
-  uint64_t u_min = 0xFFFFFFFFFFFFFFFFULL;
-  int has_nf = 0;
-  for (int k = tid; k < K; k += blockDim.x) {
-    uint64_t u = static_cast<uint64_t>(__double_as_longlong(rp[k])) & 0x7FFFFFFFFFFFFFFFULL;
-    if (u >= 0x7FF0000000000000ULL) {
-      has_nf = 1;
-      break;
-    }
-    if (u > u_max) u_max = u;
-    if (u != 0ULL && u < u_min) u_min = u;
-  }
+  constexpr int kLoads = 4;
   __shared__ uint64_t s_umax[256];
   __shared__ uint64_t s_umin[256];
-  __shared__ int s_nf[256];
-  s_umax[tid] = u_max;
-  s_umin[tid] = u_min;
-  s_nf[tid] = has_nf;
+  __shared__ double s_sum[256];
+  const int row = blockIdx.x;
+  if (row >= M) return;
+  const int tid = threadIdx.x;
+  const int width = blockDim.x;
+  const double *x = A + static_cast<size_t>(row) * K + tid;
+  const int n = (tid < K) ? (K - tid + width - 1) / width : 0;
+  const ScaleScan a = scan_entries<kLoads>(x, width, n, 0, 1);
+  s_umax[tid] = a.u_max;
+  s_umin[tid] = a.u_min;
   __syncthreads();
-  for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+  for (int off = width >> 1; off > 0; off >>= 1) {
     if (tid < off) {
       if (s_umax[tid + off] > s_umax[tid]) s_umax[tid] = s_umax[tid + off];
       if (s_umin[tid + off] < s_umin[tid]) s_umin[tid] = s_umin[tid + off];
-      s_nf[tid] |= s_nf[tid + off];
     }
     __syncthreads();
   }
-  if (s_nf[0]) {
+  const uint64_t u_max = s_umax[0];
+  if (u_max == 0ULL || u_max >= 0x7FF0000000000000ULL) {
     if (tid == 0) {
-      alpha_out[row] = kScaleNonFinite;
+      alpha_out[row] = (u_max == 0ULL) ? 0 : kScaleNonFinite;
       if (cs_gain_out) cs_gain_out[row] = 0.0;
       if (dr_bits_out) dr_bits_out[row] = 0;
     }
     return;
   }
-  u_max = s_umax[0];
-  u_min = s_umin[0];
-  if (u_max == 0ULL) {
-    if (tid == 0) {
-      alpha_out[row] = 0;
-      if (cs_gain_out) cs_gain_out[row] = 0.0;
-      if (dr_bits_out) dr_bits_out[row] = 0;
-    }
-    return;
-  }
-  double maxv = __longlong_as_double(static_cast<long long>(u_max));
-  int exp_max_raw = static_cast<int>(u_max >> 52);
-  int exp_max = 0;
-  frexp(maxv, &exp_max);
-
-  __shared__ float s_f32[256];
-  __shared__ double s_f64[256];
-  __shared__ int s_need_fp64;
-  if (tid == 0) s_need_fp64 = (exp_max_raw < 40) ? 1 : 0;
-  __syncthreads();
-
-  const int want_l2 = (use_cs_l2 || cs_gain_out != nullptr) ? 1 : 0;
-  double sumsq = 0.0;
-  int scale_exp = exp_max;
-  if (want_l2 && !s_need_fp64) {
-    float local_sq_f = 0.0f;
-    for (int k = tid; k < K; k += blockDim.x) {
-      uint64_t u = static_cast<uint64_t>(__double_as_longlong(rp[k])) & 0x7FFFFFFFFFFFFFFFULL;
-      int eb = static_cast<int>(u >> 52);
-      int rel = eb - exp_max_raw;
-      if (eb != 0 && rel >= -30) {
-        uint64_t s_bits = (static_cast<uint64_t>(1023 + rel) << 52) | (u & 0x000FFFFFFFFFFFFFULL);
-        float s = static_cast<float>(__longlong_as_double(static_cast<long long>(s_bits)));
-        local_sq_f = __fmaf_rn(s, s, local_sq_f);
-      }
-    }
-    s_f32[tid] = local_sq_f;
+  const int exp_max_raw = static_cast<int>(u_max >> 52);
+  const int exp_max = frexp_exponent(u_max);
+  const bool use_f32 = exp_max_raw >= 40;
+  if (use_f32) {
+    float *s_f32 = reinterpret_cast<float *>(s_sum);
+    s_f32[tid] = scan_sumsq<kLoads>(a, x, width, n, exp_max_raw);
     __syncthreads();
-    for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+    for (int off = width >> 1; off > 0; off >>= 1) {
       if (tid < off) s_f32[tid] += s_f32[tid + off];
       __syncthreads();
     }
-    if (tid == 0) {
-      double omitted = static_cast<double>(K) * 0x1p-60;
-      sumsq = static_cast<double>(s_f32[0]) * fp32_sumsq_inflate(K) + omitted;
-      scale_exp = exp_max_raw - 1023;
-    }
-  } else if (want_l2) {
-    double local_sq = 0.0;
-    for (int k = tid; k < K; k += blockDim.x) {
-      double s = ldexp(fabs(rp[k]), -exp_max);
-      local_sq = d_fma_rn(s, s, local_sq);
-    }
-    s_f64[tid] = local_sq;
+  } else {
+    s_sum[tid] = scan_sumsq_f64(x, width, n, exp_max);
     __syncthreads();
-    for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
-      if (tid < off) s_f64[tid] = d_add_rn(s_f64[tid], s_f64[tid + off]);
+    for (int off = width >> 1; off > 0; off >>= 1) {
+      if (tid < off) s_sum[tid] = d_add_rn(s_sum[tid], s_sum[tid + off]);
       __syncthreads();
     }
-    if (tid == 0) {
-      sumsq = s_f64[0] * fp64_sumsq_inflate(K);
-      scale_exp = exp_max;
-    }
   }
-
   if (tid == 0) {
-    if (dr_bits_out) {
-      int exp_min = exp_max;
-      if (u_min != 0xFFFFFFFFFFFFFFFFULL) {
-        double min_nz = __longlong_as_double(static_cast<long long>(u_min));
-        frexp(min_nz, &exp_min);
-      }
-      dr_bits_out[row] = exp_max - exp_min;
-    }
+    const double maxv = __longlong_as_double(static_cast<long long>(u_max));
+    const double sum = use_f32 ? static_cast<double>(reinterpret_cast<float *>(s_sum)[0]) : s_sum[0];
+    const double sumsq = use_f32 ? sum * fp32_sumsq_inflate(K) + static_cast<double>(K) * 0x1p-60
+                                 : sum * fp64_sumsq_inflate(K);
+    const int scale_exp = use_f32 ? exp_max_raw - 1023 : exp_max;
+    if (dr_bits_out) dr_bits_out[row] = exp_max - frexp_exponent(s_umin[0]);
     alpha_out[row] = ozaki_row_shift(sumsq, scale_exp, maxv, exp_max, K, use_cs_l2, log2_P);
     if (cs_gain_out) cs_gain_out[row] = ozaki_cs_gain(sumsq, scale_exp, maxv, K);
   }
 }
 
+// One thread per column.
 __global__ void compute_scales_B_kernel(const double *__restrict__ B, int K, int N,
                                         double log2_P, int use_cs_l2,
                                         int *__restrict__ beta_out,
                                         double *__restrict__ cs_gain_out,
                                         int *__restrict__ dr_bits_out = nullptr) {
-  int col = blockIdx.x * blockDim.x + threadIdx.x;
+  constexpr int kLoads = 16;
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
   if (col >= N) return;
-  uint64_t u_max = 0ULL;
-  uint64_t u_min = 0xFFFFFFFFFFFFFFFFULL;
-  int has_nf = 0;
-  for (int k = 0; k < K; ++k) {
-    uint64_t u = static_cast<uint64_t>(__double_as_longlong(B[static_cast<size_t>(k) * N + col])) & 0x7FFFFFFFFFFFFFFFULL;
-    if (u >= 0x7FF0000000000000ULL) {
-      has_nf = 1;
-      break;
-    }
-    if (u > u_max) u_max = u;
-    if (u != 0ULL && u < u_min) u_min = u;
-  }
-  if (has_nf) {
-    beta_out[col] = kScaleNonFinite;
+  const double *x = B + col;
+  const size_t stride = static_cast<size_t>(N);
+  const ScaleScan a = scan_entries<kLoads>(x, stride, K, 0, 1);
+  if (a.u_max == 0ULL || a.u_max >= 0x7FF0000000000000ULL) {
+    beta_out[col] = (a.u_max == 0ULL) ? 0 : kScaleNonFinite;
     if (cs_gain_out) cs_gain_out[col] = 0.0;
     if (dr_bits_out) dr_bits_out[col] = 0;
     return;
   }
-  int beta = 0;
-  if (u_max != 0ULL) {
-    double maxv = __longlong_as_double(static_cast<long long>(u_max));
-    int exp_max_raw = static_cast<int>(u_max >> 52);
-    int exp_max = 0;
-    frexp(maxv, &exp_max);
-    if (dr_bits_out) {
-      int exp_min = exp_max;
-      if (u_min != 0xFFFFFFFFFFFFFFFFULL) {
-        double min_nz = __longlong_as_double(static_cast<long long>(u_min));
-        frexp(min_nz, &exp_min);
-      }
-      dr_bits_out[col] = exp_max - exp_min;
-    }
-    double sumsq = 0.0;
-    int scale_exp = exp_max;
-    const int want_l2 = (use_cs_l2 || cs_gain_out != nullptr) ? 1 : 0;
-    const int need_fp64 = (exp_max_raw < 40) ? 1 : 0;
-    if (want_l2 && !need_fp64) {
-      float scaled_sq_f = 0.0f;
-      for (int k = 0; k < K; ++k) {
-        uint64_t u = static_cast<uint64_t>(__double_as_longlong(B[static_cast<size_t>(k) * N + col])) & 0x7FFFFFFFFFFFFFFFULL;
-        int eb = static_cast<int>(u >> 52);
-        int rel = eb - exp_max_raw;
-        if (eb != 0 && rel >= -30) {
-          uint64_t s_bits = (static_cast<uint64_t>(1023 + rel) << 52) | (u & 0x000FFFFFFFFFFFFFULL);
-          float s = static_cast<float>(__longlong_as_double(static_cast<long long>(s_bits)));
-          scaled_sq_f = __fmaf_rn(s, s, scaled_sq_f);
-        }
-      }
-      sumsq = static_cast<double>(scaled_sq_f) * fp32_sumsq_inflate(K) + static_cast<double>(K) * 0x1p-60;
-      scale_exp = exp_max_raw - 1023;
-    } else if (want_l2) {
-      double scaled_sq = 0.0;
-      for (int k = 0; k < K; ++k) {
-        double s = ldexp(fabs(B[static_cast<size_t>(k) * N + col]), -exp_max);
-        scaled_sq = d_fma_rn(s, s, scaled_sq);
-      }
-      sumsq = scaled_sq * fp64_sumsq_inflate(K);
-      scale_exp = exp_max;
-    }
-    beta = ozaki_row_shift(sumsq, scale_exp, maxv, exp_max, K, use_cs_l2, log2_P);
-    if (cs_gain_out) cs_gain_out[col] = ozaki_cs_gain(sumsq, scale_exp, maxv, K);
+  const double maxv = __longlong_as_double(static_cast<long long>(a.u_max));
+  const int exp_max_raw = static_cast<int>(a.u_max >> 52);
+  const int exp_max = frexp_exponent(a.u_max);
+  double sumsq;
+  int scale_exp;
+  if (exp_max_raw >= 40) {
+    const float sum = scan_sumsq<kLoads>(a, x, stride, K, exp_max_raw);
+    sumsq = static_cast<double>(sum) * fp32_sumsq_inflate(K) + static_cast<double>(K) * 0x1p-60;
+    scale_exp = exp_max_raw - 1023;
   } else {
-    if (cs_gain_out) cs_gain_out[col] = 0.0;
-    if (dr_bits_out) dr_bits_out[col] = 0;
+    sumsq = scan_sumsq_f64(x, stride, K, exp_max) * fp64_sumsq_inflate(K);
+    scale_exp = exp_max;
   }
-  beta_out[col] = beta;
+  if (dr_bits_out) dr_bits_out[col] = exp_max - frexp_exponent(a.u_min);
+  beta_out[col] = ozaki_row_shift(sumsq, scale_exp, maxv, exp_max, K, use_cs_l2, log2_P);
+  if (cs_gain_out) cs_gain_out[col] = ozaki_cs_gain(sumsq, scale_exp, maxv, K);
 }
 
+// Rows of residues are padded to a multiple of 64 bytes, so four residues always
+// form an aligned word.
+__host__ __device__ __forceinline__ int residue_pitch(int K) { return (K + 63) & ~63; }
+
+// A (M x K, row-major) -> s planes of M x pitch residues. blockDim = (32, 8).
 template <int S_FIXED>
 __global__ void quantize_A_v2_kernel(const double *__restrict__ A, const int *__restrict__ alpha,
                                      int M, int K, int s_dyn, int8_t *__restrict__ A_mod) {
-  int k = blockIdx.x * blockDim.x + threadIdx.x;
-  int row = blockIdx.y * blockDim.y + threadIdx.y;
+  const int k = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+  const int row = blockIdx.y * blockDim.y + threadIdx.y;
   if (row >= M || k >= K) return;
-  size_t tot = static_cast<size_t>(M) * K;
-  size_t idx = static_cast<size_t>(row) * K + k;
-  quantize_f64_all_moduli_const<S_FIXED>(A[idx], alpha[row], s_dyn, A_mod, tot, idx);
+  const size_t pitch = residue_pitch(K);
+  const double *src = A + static_cast<size_t>(row) * K + k;
+  double x[4];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) x[i] = (k + i < K) ? src[i] : 0.0;
+  store_residues<S_FIXED>(x, alpha[row], s_dyn, A_mod + static_cast<size_t>(row) * pitch + k,
+                          static_cast<size_t>(M) * pitch);
 }
 
-// v3: 32x32 shared-memory coalesced transpose + quantization of B (K x N) -> BT_mod (s x N x K)!
-// Both B global loads (along N) and BT_mod global stores (along K) are 100% coalesced!
+// B (K x N, row-major) -> s planes of N x pitch residues of its transpose. A tile of
+// 64 rows and 32 columns is transposed in shared memory. blockDim = (32, 8).
 template <int S_FIXED>
 __global__ void quantize_BT_v2_kernel(const double *__restrict__ B, const int *__restrict__ beta,
                                       int K, int N, int s_dyn, int8_t *__restrict__ BT_mod) {
-  __shared__ double tile[32][33];
-  int bk = blockIdx.y * 32;
-  int bn = blockIdx.x * 32;
-  int tx = threadIdx.x;
-  int ty = threadIdx.y; // blockDim = (32, 8) -> each thread handles 4 rows
-
+  __shared__ double tile[64][33];
+  const int bk = blockIdx.y * 64;
+  const int bn = blockIdx.x * 32;
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
   #pragma unroll
-  for (int i = 0; i < 32; i += 8) {
-    int gk = bk + ty + i;
-    int gn = bn + tx;
-    tile[ty + i][tx] = (gk < K && gn < N) ? B[static_cast<size_t>(gk) * N + gn] : 0.0;
+  for (int i = 0; i < 64; i += 8) {
+    const int k = bk + ty + i;
+    const int col = bn + tx;
+    tile[ty + i][tx] = (k < K && col < N) ? B[static_cast<size_t>(k) * N + col] : 0.0;
   }
   __syncthreads();
 
-  size_t tot = static_cast<size_t>(K) * N;
+  const size_t pitch = residue_pitch(K);
+  const int tk = 4 * (tx & 15);
   #pragma unroll
-  for (int i = 0; i < 32; i += 8) {
-    int gk = bk + tx;
-    int gn = bn + ty + i;
-    if (gk < K && gn < N) {
-      size_t idx = static_cast<size_t>(gn) * K + gk;
-      quantize_f64_all_moduli_const<S_FIXED>(tile[tx][ty + i], beta[gn], s_dyn, BT_mod, tot, idx);
+  for (int i = 0; i < 32; i += 16) {
+    const int tn = 2 * ty + (tx >> 4) + i;
+    const int col = bn + tn;
+    if (bk + tk < K && col < N) {
+      double x[4];
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) x[j] = tile[tk + j][tn];
+      store_residues<S_FIXED>(x, beta[col], s_dyn,
+                              BT_mod + static_cast<size_t>(col) * pitch + bk + tk,
+                              static_cast<size_t>(N) * pitch);
     }
   }
 }
@@ -854,46 +825,6 @@ __device__ __forceinline__ void crt_clear(CrtAcc& a) {
   a.w[0] = a.w[1] = a.w[2] = a.w[3] = 0ULL;
 }
 
-__device__ __forceinline__ void crt_muladd(CrtAcc& acc, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t mag) {
-  uint64_t l0 = a0 * mag, h0 = dev_umul64hi(a0, mag);
-  uint64_t l1 = a1 * mag, h1 = dev_umul64hi(a1, mag);
-  uint64_t l2 = a2 * mag, h2 = dev_umul64hi(a2, mag);
-  uint64_t s, c, c1, s2;
-  s = acc.w[0] + l0;
-  c = (s < acc.w[0]) ? 1ULL : 0ULL;
-  acc.w[0] = s;
-  s = acc.w[1] + h0;
-  c1 = (s < acc.w[1]) ? 1ULL : 0ULL;
-  s2 = s + l1;
-  if (s2 < s) c1 += 1ULL;
-  s = s2 + c;
-  if (s < s2) c1 += 1ULL;
-  acc.w[1] = s;
-  c = c1;
-  s = acc.w[2] + h1;
-  c1 = (s < acc.w[2]) ? 1ULL : 0ULL;
-  s2 = s + l2;
-  if (s2 < s) c1 += 1ULL;
-  s = s2 + c;
-  if (s < s2) c1 += 1ULL;
-  acc.w[2] = s;
-  c = c1;
-  s = acc.w[3] + h2;
-  c1 = (s < acc.w[3]) ? 1ULL : 0ULL;
-  s2 = s + c;
-  if (s2 < s) c1 += 1ULL;
-  acc.w[3] = s2;
-}
-
-__device__ __forceinline__ void crt_neg(CrtAcc& a) {
-  uint64_t c = 1ULL;
-  for (int i = 0; i < 4; ++i) {
-    uint64_t s = (~a.w[i]) + c;
-    c = (c && s == 0ULL) ? 1ULL : 0ULL;
-    a.w[i] = s;
-  }
-}
-
 __device__ __forceinline__ void crt_sub(CrtAcc& acc, const CrtAcc& p) {
   uint64_t br = 0ULL;
   for (int i = 0; i < 4; ++i) {
@@ -905,15 +836,6 @@ __device__ __forceinline__ void crt_sub(CrtAcc& acc, const CrtAcc& p) {
     acc.w[i] = s2;
     br = b1 | b2;
   }
-}
-
-__device__ __forceinline__ void crt_pshift(uint64_t o[4], uint64_t P0, uint64_t P1, uint64_t P2, int k) {
-  o[0] = o[1] = o[2] = o[3] = 0ULL;
-  if (k == 0) { o[0] = P0; o[1] = P1; o[2] = P2; return; }
-  o[0] = P0 << k;
-  o[1] = (P1 << k) | (P0 >> (64 - k));
-  o[2] = (P2 << k) | (P1 >> (64 - k));
-  o[3] = P2 >> (64 - k);
 }
 
 __device__ __forceinline__ int crt_cmp(const CrtAcc& a, const uint64_t b[4]) {
@@ -939,56 +861,86 @@ __device__ __forceinline__ int crt_any_below(const uint64_t mag[4], int b) {
   return 0;
 }
 
-// Sum c_r * W_r and fold into (-P/2, P/2]. P is even, so P/2 stays non-negative.
-__device__ __forceinline__ void crt_reduce(const int32_t* c, int s, CrtAcc& mag, int& neg) {
-  CrtAcc acc;
-  crt_clear(acc);
+// The integer in (-P/2, P/2] that is c_r mod m_r for every r, as magnitude and sign.
+// |c_r| <= 2^31 - 2^14. Every step works on 32-bit words with 64-bit partial sums.
+template <int S_FIXED>
+__device__ __forceinline__ void crt_reduce(const int32_t *c, int s, CrtAcc& mag, int& neg) {
+  constexpr int W = CrtShape<S_FIXED>::words;
+  // V = sum of u_r weight_r with u_r in [0, 2 m_r). A partial sum stays below 2^47.
+  uint64_t acc[W];
+  #pragma unroll
+  for (int j = 0; j < W; ++j) acc[j] = 0ULL;
+  #pragma unroll
   for (int r = 0; r < s; ++r) {
-    int32_t cr = c[r];
-    uint64_t m = (cr < 0) ? static_cast<uint64_t>(-static_cast<int64_t>(cr))
-                          : static_cast<uint64_t>(cr);
-    if (cr >= 0) {
-      crt_muladd(acc, g_q112_const.W0[r], g_q112_const.W1[r], g_q112_const.W2[r], m);
-    } else {
-      CrtAcc prod;
-      crt_clear(prod);
-      crt_muladd(prod, g_q112_const.W0[r], g_q112_const.W1[r], g_q112_const.W2[r], m);
-      crt_sub(acc, prod);
+    uint32_t u = static_cast<uint32_t>(c[r]) + g_q112_const.bias[r];
+    const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(u) * g_q112_const.inv32[r]) >> 32);
+    u -= q * g_q112_const.m[r];
+    #pragma unroll
+    for (int j = 0; j < W; ++j) acc[j] += static_cast<uint64_t>(u) * g_q112_const.weight[r][j];
+  }
+  // q = floor((V + P/2) / P), or one less.
+  uint32_t v[W + 1];
+  uint64_t t = 0ULL;
+  #pragma unroll
+  for (int j = 0; j < W; ++j) {
+    t += acc[j] + g_q112_const.half_P[j];
+    v[j] = static_cast<uint32_t>(t);
+    t >>= 32;
+  }
+  v[W] = static_cast<uint32_t>(t);
+  const int shift = (S_FIXED > 0) ? CrtShape<S_FIXED>::quot_shift : g_q112_const.quot_shift;
+  uint64_t lead = 0ULL;
+  #pragma unroll
+  for (int j = 0; j < W; ++j) {
+    if (j == (shift >> 5)) lead = (static_cast<uint64_t>(v[j + 1]) << 32) | v[j];
+  }
+  const uint32_t top = static_cast<uint32_t>(lead >> (shift & 31));
+  const uint32_t q =
+      static_cast<uint32_t>((static_cast<uint64_t>(top) * g_q112_const.quot_inv) >> 32) >> g_q112_const.quot_post;
+  // D = V - q P in (-P/2, 3 P/2), in two's complement.
+  uint32_t d[W];
+  t = 0ULL;
+  #pragma unroll
+  for (int j = 0; j < W; ++j) {
+    t += acc[j] + static_cast<uint64_t>(q) * g_q112_const.neg_P[j];
+    d[j] = static_cast<uint32_t>(t);
+    t >>= 32;
+  }
+  // The leading words show whether D can be above P/2, which is rare.
+  const int64_t d_top = static_cast<int64_t>((static_cast<uint64_t>(d[W - 1]) << 32) | d[W - 2]);
+  const int64_t h_top = static_cast<int64_t>(
+      (static_cast<uint64_t>(g_q112_const.half_P[W - 1]) << 32) | g_q112_const.half_P[W - 2]);
+  if (d_top >= h_top) {
+    uint64_t borrow = 0ULL;
+    #pragma unroll
+    for (int j = 0; j < W; ++j) {
+      borrow = ((static_cast<uint64_t>(g_q112_const.half_P[j]) - d[j] - borrow) >> 32) & 1ULL;
+    }
+    if (borrow) {
+      t = 0ULL;
+      #pragma unroll
+      for (int j = 0; j < W; ++j) {
+        t += static_cast<uint64_t>(d[j]) + g_q112_const.neg_P[j];
+        d[j] = static_cast<uint32_t>(t);
+        t >>= 32;
+      }
     }
   }
-  int sign_bit = static_cast<int>(acc.w[3] >> 63);
-  if (sign_bit) crt_neg(acc);
-  uint64_t P0 = g_q112_const.P0, P1 = g_q112_const.P1, P2 = g_q112_const.P2;
-  for (int k = 12; k >= 0; --k) {
-    uint64_t sh[4];
-    crt_pshift(sh, P0, P1, P2, k);
-    if (crt_cmp(acc, sh) >= 0) {
-      CrtAcc ps;
-      ps.w[0] = sh[0]; ps.w[1] = sh[1]; ps.w[2] = sh[2]; ps.w[3] = sh[3];
-      crt_sub(acc, ps);
-    }
+  neg = static_cast<int>(d[W - 1] >> 31);
+  const uint32_t flip = 0U - static_cast<uint32_t>(neg);
+  t = static_cast<uint64_t>(neg);
+  #pragma unroll
+  for (int j = 0; j < W; ++j) {
+    t += d[j] ^ flip;
+    d[j] = static_cast<uint32_t>(t);
+    t >>= 32;
   }
-  int nonzero = (acc.w[0] | acc.w[1] | acc.w[2] | acc.w[3]) != 0ULL;
-  if (sign_bit && nonzero) {
-    CrtAcc Pv;
-    Pv.w[0] = P0; Pv.w[1] = P1; Pv.w[2] = P2; Pv.w[3] = 0ULL;
-    crt_sub(Pv, acc);
-    acc = Pv;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint64_t lo = (2 * i < W) ? d[(2 * i < W) ? 2 * i : 0] : 0U;
+    const uint64_t hi = (2 * i + 1 < W) ? d[(2 * i + 1 < W) ? 2 * i + 1 : 0] : 0U;
+    mag.w[i] = (hi << 32) | lo;
   }
-  uint64_t half[4];
-  half[0] = (P0 >> 1) | (P1 << 63);
-  half[1] = (P1 >> 1) | (P2 << 63);
-  half[2] = P2 >> 1;
-  half[3] = 0ULL;
-  neg = 0;
-  if (crt_cmp(acc, half) > 0) {
-    CrtAcc Pv;
-    Pv.w[0] = P0; Pv.w[1] = P1; Pv.w[2] = P2; Pv.w[3] = 0ULL;
-    crt_sub(Pv, acc);
-    acc = Pv;
-    neg = 1;
-  }
-  mag = acc;
 }
 
 __device__ __forceinline__ double crt_pack(int neg, int exp, uint64_t frac) {
@@ -1113,14 +1065,55 @@ __device__ __forceinline__ void crt_to_dd(const CrtAcc& mag_in, int shift, int n
   crt_round_mag(diff, shift, diff_neg, 0, lo, dsig, de, dn);
 }
 
+// mag * 2^shift to nearest, ties to even, for a magnitude of at most LIMBS words.
+// Zero and results outside the normal range take the general path.
+template <int LIMBS>
+__device__ __forceinline__ double crt_to_nearest(const CrtAcc& mag, int shift, int neg) {
+  uint64_t hi = mag.w[LIMBS - 1];
+  uint64_t lo = mag.w[LIMBS - 2];
+  uint64_t rest = (LIMBS > 2) ? mag.w[(LIMBS > 2) ? LIMBS - 3 : 0] : 0ULL;
+  int e = 64 * LIMBS - 1 + shift;
+  #pragma unroll
+  for (int i = 1; i < LIMBS; ++i) {
+    if (hi == 0ULL) {
+      hi = lo;
+      lo = rest;
+      rest = 0ULL;
+      e -= 64;
+    }
+  }
+  const int lz = __clzll(static_cast<long long>(hi));
+  e -= lz;
+  if (hi == 0ULL || e < -1022 || e > 1023) return crt_to_f64(mag, shift, neg, RGSM_ROUND_RN);
+  uint64_t sig = (hi << lz) | ((lo >> 1) >> (63 - lz));
+  if (((lo << lz) | rest) != 0ULL) sig |= 1ULL;
+  const uint64_t odd = (sig >> 11) & 1ULL;
+  const uint64_t up = ((sig & 0x7FFULL) + odd > 0x400ULL) ? 1ULL : 0ULL;
+  // The leading bit of the significand and a carry out of it add to the exponent.
+  const uint64_t bits = (static_cast<uint64_t>(neg) << 63) +
+                        (static_cast<uint64_t>(e + 1022) << 52) + (sig >> 11) + up;
+  return __longlong_as_double(static_cast<long long>(bits));
+}
+
+// Part of C with its first entry at (row, col).
+struct Tile {
+  int row;
+  int col;
+  int rows;
+  int cols;
+};
+
+// C_mod holds s planes of tile.rows x tile.cols sums. With lower_only the entries
+// above the diagonal of C stay as they are.
 template <int S_FIXED>
 __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
                                             const int *__restrict__ alpha,
                                             const int *__restrict__ beta,
-                                            int M, int N, int K,
-                                            int s_dyn,
+                                            Tile tile, int N, int K,
+                                            int s_dyn, int lower_only,
                                             const double *__restrict__ A_orig,
                                             const double *__restrict__ B_orig,
+                                            size_t b_along_k, size_t b_along_n,
                                             int round_mode,
                                             const double *__restrict__ norm_a,
                                             const double *__restrict__ err_a,
@@ -1129,11 +1122,15 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
                                             double *__restrict__ C_hi,
                                             double *__restrict__ C_lo) {
   const int s = (S_FIXED > 0) ? S_FIXED : s_dyn;
-  int col = blockIdx.x * blockDim.x + threadIdx.x;
-  int row = blockIdx.y * blockDim.y + threadIdx.y;
-  if (row >= M || col >= N) return;
-  size_t tot = static_cast<size_t>(M) * N;
-  size_t idx = static_cast<size_t>(row) * N + col;
+  const int tile_col = blockIdx.x * blockDim.x + threadIdx.x;
+  const int tile_row = blockIdx.y * blockDim.y + threadIdx.y;
+  if (tile_row >= tile.rows || tile_col >= tile.cols) return;
+  const int row = tile.row + tile_row;
+  const int col = tile.col + tile_col;
+  if (lower_only && col > row) return;
+  const size_t plane = static_cast<size_t>(tile.rows) * tile.cols;
+  const int32_t *sums = C_mod + static_cast<size_t>(tile_row) * tile.cols + tile_col;
+  const size_t idx = static_cast<size_t>(row) * N + col;
 
   int a_sh = alpha[row];
   int b_sh = beta[col];
@@ -1144,7 +1141,7 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
     if (A_orig && B_orig) {
       const double *rp = A_orig + static_cast<size_t>(row) * K;
       for (int k = 0; k < K; ++k) {
-        acc = d_add_rn(acc, d_mul_rn(rp[k], B_orig[static_cast<size_t>(k) * N + col]));
+        acc = d_add_rn(acc, d_mul_rn(rp[k], B_orig[k * b_along_k + col * b_along_n]));
       }
     } else {
       acc = NAN;
@@ -1154,22 +1151,12 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
     return;
   }
 
-  int32_t cres[kMaxModuli];
-  {
-    int32_t c0 = C_mod[idx] & 255;
-    if (c0 >= 128) c0 -= 256;
-    cres[0] = c0;
-  }
+  int32_t c[CrtShape<S_FIXED>::moduli];
   #pragma unroll
-  for (int r = 1; r < s; ++r) {
-    int32_t c_raw = C_mod[static_cast<size_t>(r) * tot + idx];
-    cres[r] = dev_i32_centered_mod(c_raw, g_q112_const.m[r], g_q112_const.half_m[r], g_q112_const.barrett39[r]);
-  }
-  for (int r = s; r < kMaxModuli; ++r) cres[r] = 0;
-
+  for (int r = 0; r < s; ++r) c[r] = sums[static_cast<size_t>(r) * plane];
   CrtAcc mag;
   int neg = 0;
-  crt_reduce(cres, s, mag, neg);
+  crt_reduce<S_FIXED>(c, s, mag, neg);
   int shift = -(a_sh + b_sh);
 
   if (round_mode == RGSM_ROUND_INTERVAL && C_lo != nullptr) {
@@ -1198,7 +1185,7 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
   } else if (round_mode == RGSM_ROUND_RZ) {
     C_hi[idx] = crt_to_f64(mag, shift, neg, RGSM_ROUND_RZ);
   } else {
-    C_hi[idx] = crt_to_f64(mag, shift, neg, RGSM_ROUND_RN);
+    C_hi[idx] = crt_to_nearest<(CrtShape<S_FIXED>::words + 1) / 2>(mag, shift, neg);
   }
 }
 
@@ -1266,6 +1253,105 @@ __global__ void dd_accum_inplace_kernel(double *__restrict__ acc_hi,
 // ============================================================================
 // 5. Batched Strided INT8 Tensor/Matrix Core Ozaki-II v2 Driver
 // ============================================================================
+
+// C is computed in tiles of at most this size. The INT32 sums of one tile, 29 MB
+// with 14 moduli, are read right after they are written, from the L2 cache of the
+// device, and no other sums are kept.
+static constexpr int kTileRows = 512;
+static constexpr int kTileCols = 1024;
+
+// Bytes for the residues of rows x K entries, and for the sums of an M x N product.
+static size_t residue_bytes(int rows, int K, int s) {
+  return static_cast<size_t>(s) * rows * residue_pitch(K);
+}
+static size_t sum_bytes(int M, int N, int s) {
+  return static_cast<size_t>(s) * std::min(M, kTileRows) * std::min(N, kTileCols) * sizeof(int32_t);
+}
+
+// Calls f with s as a type where there is a kernel for s, and with 0 elsewhere.
+template <class F>
+static void with_moduli(int s, F &&f) {
+  switch (s) {
+    case 8: f(std::integral_constant<int, 8>{}); break;
+    case 9: f(std::integral_constant<int, 9>{}); break;
+    case 10: f(std::integral_constant<int, 10>{}); break;
+    case 12: f(std::integral_constant<int, 12>{}); break;
+    case 14: f(std::integral_constant<int, 14>{}); break;
+    case 16: f(std::integral_constant<int, 16>{}); break;
+    case 24: f(std::integral_constant<int, 24>{}); break;
+    default: f(std::integral_constant<int, 0>{}); break;
+  }
+}
+
+static const dim3 kBlock2d(32, 8);
+static dim3 blocks_for(int width, int per_block_x, int height, int per_block_y) {
+  return dim3((width + per_block_x - 1) / per_block_x, (height + per_block_y - 1) / per_block_y);
+}
+
+static Q112OzakiTables begin_ozaki2_v2(int K, int s) {
+  if (K > 131071 || s < 1 || s > kMaxModuli) {
+    fprintf(stderr, "ozaki2_v2: K=%d s=%d outside certified range (K<=131071, 1<=s<=%d)\n",
+            K, s, kMaxModuli);
+    exit(1);
+  }
+  const Q112OzakiTables T = build_q112_tables(s);
+  upload_q112_const(T);
+  return T;
+}
+
+// The second operand of the products: residues of N rows of length K, its scales,
+// and the original entries at b[k * along_k + n * along_n].
+struct SecondOperand {
+  const int8_t *residues;
+  const int *shift;
+  const double *b;
+  size_t along_k;
+  size_t along_n;
+};
+
+// Residues to C, tile by tile. Every tile takes one batched INT8 product for all
+// moduli and one reconstruction.
+static void run_ozaki2_v2_tiles(blasHandle_t handle, const double *dA, const int *d_alpha,
+                                const int8_t *dA_mod, const SecondOperand &op,
+                                int32_t *dC_mod, int M, int N, int K, int s, int lower_only,
+                                int round_mode, const double *d_na, const double *d_ea,
+                                const double *d_nb, const double *d_eb,
+                                double *dC_hi, double *dC_lo) {
+  const int pitch = residue_pitch(K);
+  const long long planeA = static_cast<long long>(M) * pitch;
+  const long long planeB = static_cast<long long>(N) * pitch;
+  const int32_t one = 1, zero = 0;
+  for (int row = 0; row < M; row += kTileRows) {
+    const int rows = std::min(kTileRows, M - row);
+    const int width = lower_only ? std::min(N, row + rows) : N;
+    for (int col = 0; col < width; col += kTileCols) {
+      const Tile tile = {row, col, rows, std::min(kTileCols, width - col)};
+      const int8_t *a = dA_mod + static_cast<size_t>(row) * pitch;
+      const int8_t *b = op.residues + static_cast<size_t>(col) * pitch;
+      const long long planeC = static_cast<long long>(tile.rows) * tile.cols;
+#ifdef RGSM_HIP
+      BLAS_CHECK(hipblasGemmStridedBatchedEx(
+          handle, HIPBLAS_OP_T, HIPBLAS_OP_N, tile.cols, tile.rows, K, &one,
+          b, HIP_R_8I, pitch, planeB, a, HIP_R_8I, pitch, planeA, &zero,
+          dC_mod, HIP_R_32I, tile.cols, planeC, s, HIPBLAS_COMPUTE_32I, HIPBLAS_GEMM_DEFAULT));
+#else
+      BLAS_CHECK(cublasGemmStridedBatchedEx(
+          handle, CUBLAS_OP_T, CUBLAS_OP_N, tile.cols, tile.rows, K, &one,
+          b, CUDA_R_8I, pitch, planeB, a, CUDA_R_8I, pitch, planeA, &zero,
+          dC_mod, CUDA_R_32I, tile.cols, planeC, s, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+#endif
+      with_moduli(s, [&](auto tag) {
+        crt_q112_reconstruct_kernel<decltype(tag)::value><<<blocks_for(tile.cols, 32, tile.rows, 8), kBlock2d>>>(
+            dC_mod, d_alpha, op.shift, tile, N, K, s, lower_only, dA, op.b, op.along_k, op.along_n,
+            round_mode, d_na, d_ea, d_nb, d_eb, dC_hi, dC_lo);
+      });
+    }
+  }
+}
+
+// C = A B with A (M x K), B (K x N) and C (M x N) in row-major order.
+// dA_mod and dBT_mod hold residue_bytes(M, K, s) and residue_bytes(N, K, s) bytes,
+// dC_mod holds sum_bytes(M, N, s).
 static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const double *dB,
                                double *dC_hi, double *dC_lo, int M, int N, int K,
                                int s, int use_cs_l2,
@@ -1276,85 +1362,40 @@ static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const doub
                                int *d_dr_A = nullptr, int *d_dr_B = nullptr,
                                double *d_na = nullptr, double *d_ea = nullptr,
                                double *d_nb = nullptr, double *d_eb = nullptr) {
-  if (K > 131071 || s < 1 || s > kMaxModuli) {
-    fprintf(stderr, "ozaki2_v2: K=%d s=%d outside certified range (K<=131071, 1<=s<=%d)\n",
-            K, s, kMaxModuli);
-    exit(1);
-  }
-  Q112OzakiTables T = build_q112_tables(s);
-  upload_q112_const(T);
-  int th = 256;
-  compute_scales_A_kernel<<<M, th>>>(dA, M, K, T.log2_P, use_cs_l2, d_alpha, d_cs_A, d_dr_A);
-  compute_scales_B_kernel<<<(N + th - 1) / th, th>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, d_cs_B, d_dr_B);
-
+  const Q112OzakiTables T = begin_ozaki2_v2(K, s);
+  compute_scales_A_kernel<<<M, 256>>>(dA, M, K, T.log2_P, use_cs_l2, d_alpha, d_cs_A, d_dr_A);
+  compute_scales_B_kernel<<<(N + 31) / 32, 32>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, d_cs_B, d_dr_B);
   if (round_mode == RGSM_ROUND_INTERVAL && d_na && d_ea && d_nb && d_eb) {
-    compute_quant_err_A_kernel<<<(M + th - 1) / th, th>>>(dA, d_alpha, M, K, d_na, d_ea);
-    compute_quant_err_B_kernel<<<(N + th - 1) / th, th>>>(dB, d_beta, K, N, d_nb, d_eb);
+    compute_quant_err_A_kernel<<<(M + 255) / 256, 256>>>(dA, d_alpha, M, K, d_na, d_ea);
+    compute_quant_err_B_kernel<<<(N + 255) / 256, 256>>>(dB, d_beta, K, N, d_nb, d_eb);
   }
+  with_moduli(s, [&](auto tag) {
+    constexpr int S = decltype(tag)::value;
+    quantize_A_v2_kernel<S><<<blocks_for(K, 128, M, 8), kBlock2d>>>(dA, d_alpha, M, K, s, dA_mod);
+    quantize_BT_v2_kernel<S><<<blocks_for(N, 32, K, 64), kBlock2d>>>(dB, d_beta, K, N, s, dBT_mod);
+  });
+  const SecondOperand op = {dBT_mod, d_beta, dB, static_cast<size_t>(N), 1};
+  run_ozaki2_v2_tiles(handle, dA, d_alpha, dA_mod, op, dC_mod, M, N, K, s, 0, round_mode,
+                      d_na, d_ea, d_nb, d_eb, dC_hi, dC_lo);
+}
 
-  size_t totA = static_cast<size_t>(M) * K;
-  size_t totB = static_cast<size_t>(K) * N;
-  size_t totC = static_cast<size_t>(M) * N;
-
-  dim3 blk2d(32, 8);
-  dim3 grdA((K + 31) / 32, (M + 7) / 8);
-  dim3 grdBT((N + 31) / 32, (K + 31) / 32);
-  dim3 grdC((N + 31) / 32, (M + 7) / 8);
-
-  auto launch_quant = [&](auto tag) {
-    constexpr int SF = decltype(tag)::value;
-    quantize_A_v2_kernel<SF><<<grdA, blk2d>>>(dA, d_alpha, M, K, s, dA_mod);
-    quantize_BT_v2_kernel<SF><<<grdBT, blk2d>>>(dB, d_beta, K, N, s, dBT_mod);
-  };
-  switch (s) {
-    case 8: launch_quant(std::integral_constant<int, 8>{}); break;
-    case 9: launch_quant(std::integral_constant<int, 9>{}); break;
-    case 10: launch_quant(std::integral_constant<int, 10>{}); break;
-    case 12: launch_quant(std::integral_constant<int, 12>{}); break;
-    case 14: launch_quant(std::integral_constant<int, 14>{}); break;
-    case 16: launch_quant(std::integral_constant<int, 16>{}); break;
-    case 24: launch_quant(std::integral_constant<int, 24>{}); break;
-    default: launch_quant(std::integral_constant<int, 0>{}); break;
-  }
-
-  // SINGLE Strided-Batched INT8 Tensor/Matrix Core launch for ALL s moduli at once!
-  int32_t alpha_i = 1, beta_i = 0;
-#ifdef RGSM_HIP
-  BLAS_CHECK(hipblasGemmStridedBatchedEx(
-      handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
-      N, M, K, &alpha_i,
-      dBT_mod, HIP_R_8I, K, static_cast<long long>(totB),
-      dA_mod, HIP_R_8I, K, static_cast<long long>(totA),
-      &beta_i,
-      dC_mod, HIP_R_32I, N, static_cast<long long>(totC),
-      s, HIPBLAS_COMPUTE_32I, HIPBLAS_GEMM_DEFAULT));
-#else
-  BLAS_CHECK(cublasGemmStridedBatchedEx(
-      handle, CUBLAS_OP_T, CUBLAS_OP_N,
-      N, M, K, &alpha_i,
-      dBT_mod, CUDA_R_8I, K, static_cast<long long>(totB),
-      dA_mod, CUDA_R_8I, K, static_cast<long long>(totA),
-      &beta_i,
-      dC_mod, CUDA_R_32I, N, static_cast<long long>(totC),
-      s, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-#endif
-
-  auto launch_crt = [&](auto tag) {
-    constexpr int SF = decltype(tag)::value;
-    crt_q112_reconstruct_kernel<SF><<<grdC, blk2d>>>(
-        dC_mod, d_alpha, d_beta, M, N, K, s, dA, dB, round_mode,
-        d_na, d_ea, d_nb, d_eb, dC_hi, dC_lo);
-  };
-  switch (s) {
-    case 8: launch_crt(std::integral_constant<int, 8>{}); break;
-    case 9: launch_crt(std::integral_constant<int, 9>{}); break;
-    case 10: launch_crt(std::integral_constant<int, 10>{}); break;
-    case 12: launch_crt(std::integral_constant<int, 12>{}); break;
-    case 14: launch_crt(std::integral_constant<int, 14>{}); break;
-    case 16: launch_crt(std::integral_constant<int, 16>{}); break;
-    case 24: launch_crt(std::integral_constant<int, 24>{}); break;
-    default: launch_crt(std::integral_constant<int, 0>{}); break;
-  }
+// The lower triangle of C = A A^T with A (N x K) and C (N x N) in row-major order.
+// The entries above the diagonal are not written. A is scaled and quantized once,
+// and only tiles that touch the lower triangle are computed. The scale of a row
+// serves both factors, so C(i, j) has the bits of the gemm whose column scales
+// are the row scales.
+static void run_ozaki2_v2_syrk(blasHandle_t handle, const double *dA, double *dC_hi, double *dC_lo,
+                               int N, int K, int s, int use_cs_l2, int *d_alpha,
+                               int8_t *dA_mod, int32_t *dC_mod, int round_mode = RGSM_ROUND_RN) {
+  const Q112OzakiTables T = begin_ozaki2_v2(K, s);
+  compute_scales_A_kernel<<<N, 256>>>(dA, N, K, T.log2_P, use_cs_l2, d_alpha, nullptr, nullptr);
+  with_moduli(s, [&](auto tag) {
+    quantize_A_v2_kernel<decltype(tag)::value><<<blocks_for(K, 128, N, 8), kBlock2d>>>(
+        dA, d_alpha, N, K, s, dA_mod);
+  });
+  const SecondOperand op = {dA_mod, d_alpha, dA, 1, static_cast<size_t>(K)};
+  run_ozaki2_v2_tiles(handle, dA, d_alpha, dA_mod, op, dC_mod, N, N, K, s, 1, round_mode,
+                      nullptr, nullptr, nullptr, nullptr, dC_hi, dC_lo);
 }
 
 static void run_ozaki2_v2_hybrid_split_gemm(blasHandle_t handle, const double *dA, const double *dB,
@@ -1377,7 +1418,7 @@ static void run_ozaki2_v2_hybrid_split_gemm(blasHandle_t handle, const double *d
   GPU_CHECK(gpuMalloc(&dT_lo, totC * sizeof(double)));
 
   compute_scales_A_kernel<<<M, th>>>(dA, M, K, T.log2_P, use_cs_l2, d_alpha, nullptr, nullptr);
-  compute_scales_B_kernel<<<(N + th - 1) / th, th>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, nullptr, nullptr);
+  compute_scales_B_kernel<<<(N + 31) / 32, 32>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, nullptr, nullptr);
   split_A_high_low_kernel<<<(totA + th - 1) / th, th>>>(dA, d_alpha, M, K, 4, dA_hi, dA_lo);
   split_B_high_low_kernel<<<(totB + th - 1) / th, th>>>(dB, d_beta, K, N, 4, dB_hi, dB_lo);
 
@@ -1546,9 +1587,9 @@ int main(int argc, char **argv) {
     if (!is_native) {
       GPU_CHECK(gpuMalloc(&d_alpha, N * sizeof(int)));
       GPU_CHECK(gpuMalloc(&d_beta, N * sizeof(int)));
-      GPU_CHECK(gpuMalloc(&dA_mod, static_cast<size_t>(s) * elems * sizeof(int8_t)));
-      GPU_CHECK(gpuMalloc(&dBT_mod, static_cast<size_t>(s) * elems * sizeof(int8_t)));
-      GPU_CHECK(gpuMalloc(&dC_mod, static_cast<size_t>(s) * elems * sizeof(int32_t)));
+      GPU_CHECK(gpuMalloc(&dA_mod, residue_bytes(N, N, s)));
+      GPU_CHECK(gpuMalloc(&dBT_mod, residue_bytes(N, N, s)));
+      GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(N, N, s)));
       run_ozaki2_v2_gemm(handle, dA, dB, dC, nullptr, N, N, N, s, 1, d_alpha, d_beta, dA_mod, dBT_mod, dC_mod);
     } else {
       run_native_dgemm(handle, dA, dB, dC, N, N, N);
@@ -1593,9 +1634,9 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuMalloc(&dRef, nn * sizeof(double)));
     GPU_CHECK(gpuMalloc(&d_alpha, n * sizeof(int)));
     GPU_CHECK(gpuMalloc(&d_beta, n * sizeof(int)));
-    GPU_CHECK(gpuMalloc(&dA_mod, 14ULL * nn * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dBT_mod, 14ULL * nn * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dC_mod, 14ULL * nn * sizeof(int32_t)));
+    GPU_CHECK(gpuMalloc(&dA_mod, residue_bytes(n, n, 14)));
+    GPU_CHECK(gpuMalloc(&dBT_mod, residue_bytes(n, n, 14)));
+    GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(n, n, 14)));
     GPU_CHECK(gpuMemcpy(dA, hA.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
     GPU_CHECK(gpuMemcpy(dB, hB.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
     run_native_dgemm(handle, dA, dB, dRef, n, n, n);
@@ -1667,9 +1708,9 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuMalloc(&dC_oz, elems * sizeof(double)));
     GPU_CHECK(gpuMalloc(&d_alpha, N * sizeof(int)));
     GPU_CHECK(gpuMalloc(&d_beta, N * sizeof(int)));
-    GPU_CHECK(gpuMalloc(&dA_mod, 16ULL * elems * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dBT_mod, 16ULL * elems * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dC_mod, 16ULL * elems * sizeof(int32_t)));
+    GPU_CHECK(gpuMalloc(&dA_mod, residue_bytes(N, N, 16)));
+    GPU_CHECK(gpuMalloc(&dBT_mod, residue_bytes(N, N, 16)));
+    GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(N, N, 16)));
     GPU_CHECK(gpuMemcpy(dA, hA.data(), elems * sizeof(double), gpuMemcpyHostToDevice));
     GPU_CHECK(gpuMemcpy(dB, hB.data(), elems * sizeof(double), gpuMemcpyHostToDevice));
 
@@ -1752,9 +1793,9 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuMalloc(&d_gainB, N * sizeof(double)));
     GPU_CHECK(gpuMalloc(&d_alpha, N * sizeof(int)));
     GPU_CHECK(gpuMalloc(&d_beta, N * sizeof(int)));
-    GPU_CHECK(gpuMalloc(&dA_mod, 16ULL * elems * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dBT_mod, 16ULL * elems * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dC_mod, 16ULL * elems * sizeof(int32_t)));
+    GPU_CHECK(gpuMalloc(&dA_mod, residue_bytes(N, N, 16)));
+    GPU_CHECK(gpuMalloc(&dBT_mod, residue_bytes(N, N, 16)));
+    GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(N, N, 16)));
     GPU_CHECK(gpuMemcpy(dK, hK.data(), elems * sizeof(double), gpuMemcpyHostToDevice));
     run_native_dgemm(handle, dK, dK, dC_ref, N, N, N);
     GPU_CHECK(gpuMemcpy(hC_ref.data(), dC_ref, elems * sizeof(double), gpuMemcpyDeviceToHost));
@@ -1823,9 +1864,9 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuMalloc(&dC_oz_lo, elems * sizeof(double)));
     GPU_CHECK(gpuMalloc(&d_alpha, N * sizeof(int)));
     GPU_CHECK(gpuMalloc(&d_beta, N * sizeof(int)));
-    GPU_CHECK(gpuMalloc(&dA_mod, 24ULL * elems * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dBT_mod, 24ULL * elems * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dC_mod, 24ULL * elems * sizeof(int32_t)));
+    GPU_CHECK(gpuMalloc(&dA_mod, residue_bytes(N, N, 24)));
+    GPU_CHECK(gpuMalloc(&dBT_mod, residue_bytes(N, N, 24)));
+    GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(N, N, 24)));
     GPU_CHECK(gpuMemcpy(dA, hA.data(), elems * sizeof(double), gpuMemcpyHostToDevice));
     GPU_CHECK(gpuMemcpy(dB, hB.data(), elems * sizeof(double), gpuMemcpyHostToDevice));
 
@@ -1916,9 +1957,9 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuMalloc(&dG_lo, n * n * sizeof(double)));
     GPU_CHECK(gpuMalloc(&d_alpha, n * sizeof(int)));
     GPU_CHECK(gpuMalloc(&d_beta, n * sizeof(int)));
-    GPU_CHECK(gpuMalloc(&dA_mod, 24ULL * n * n * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dBT_mod, 24ULL * n * n * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dC_mod, 24ULL * n * n * sizeof(int32_t)));
+    GPU_CHECK(gpuMalloc(&dA_mod, residue_bytes(n, n, 24)));
+    GPU_CHECK(gpuMalloc(&dBT_mod, residue_bytes(n, n, 24)));
+    GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(n, n, 24)));
 
     for (double log10_k : {2.0, 4.0, 6.0, 8.0, 10.0, 12.0}) {
       double kappa_x = std::pow(10.0, 0.5 * log10_k); // kappa(G) = kappa(X)^2 = 10^log10_k!
@@ -2052,9 +2093,9 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuMalloc(&d_beta, n * sizeof(int)));
     GPU_CHECK(gpuMalloc(&d_drA, n * sizeof(int)));
     GPU_CHECK(gpuMalloc(&d_drB, n * sizeof(int)));
-    GPU_CHECK(gpuMalloc(&dA_mod, 24ULL * nn * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dBT_mod, 24ULL * nn * sizeof(int8_t)));
-    GPU_CHECK(gpuMalloc(&dC_mod, 24ULL * nn * sizeof(int32_t)));
+    GPU_CHECK(gpuMalloc(&dA_mod, residue_bytes(n, n, 24)));
+    GPU_CHECK(gpuMalloc(&dBT_mod, residue_bytes(n, n, 24)));
+    GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(n, n, 24)));
 
     // --- Test 1: Kahan §2 NaN / +-Inf propagation ---
     std::vector<double> A(nn, 1.0), B(nn, 1.0), C_out(nn), C_out2(nn);

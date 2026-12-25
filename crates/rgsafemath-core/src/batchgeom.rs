@@ -60,7 +60,7 @@ const fn lane_rows(n: usize) -> usize {
 #[inline]
 pub fn short_open_pair_distances(r: &[[f64; 3]], out: &mut [f64]) {
     let n = r.len();
-    assert_eq!(out.len(), n * n);
+    assert_eq!(Some(out.len()), n.checked_mul(n));
     #[cfg(target_arch = "x86_64")]
     // Safety: SSE2 is part of x86_64; every index is below n.
     unsafe {
@@ -108,7 +108,7 @@ pub fn short_open_pair_distances(r: &[[f64; 3]], out: &mut [f64]) {
 #[inline]
 pub fn open_pair_distances(r: &[[f64; 3]], out: &mut [f64]) {
     let n = r.len();
-    assert_eq!(out.len(), n * n);
+    assert_eq!(Some(out.len()), n.checked_mul(n));
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if open_pair_distances_on_lanes(n) && have_avx512() {
         // Safety: runtime check confirmed AVX-512F and DQ.

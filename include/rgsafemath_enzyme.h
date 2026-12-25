@@ -1,4 +1,4 @@
-/* MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+/* MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
  *
  * Enzyme LLVM Automatic Differentiation custom forward-mode and reverse-mode
  * derivative rules for rgsafemath certified kernels.
@@ -46,28 +46,29 @@ static inline double rgsafemath_lambert_w0_deriv(double z) {
 }
 
 /*
- * Analytic derivative of phi_1(x) = (exp(x) - 1) / x.
- * For |x| < 0.5 the degree-13 Taylor series is evaluated with fma so the
- * closed form does not cancel. Outside that interval the closed form is
- * (1 + (x - 1) * phi_1(x)) / x. x = 0 stays on the series and returns 0.5.
+ * Derivative of phi_1(x) = (exp(x) - 1) / x.
+ * Between -0.5 and 0.5 both closed forms cancel, so a Taylor polynomial of degree 13 gives it.
+ * Below, it is (exp(x) - phi_1(x)) / x, where exp(x) soon is small beside phi_1(x).
+ * Above, it is (1 + (x - 1) phi_1(x)) / x, where all terms soon are positive.
  */
 static inline double rgsafemath_phi1_deriv(double x) {
     if (fabs(x) < 0.5) {
+        /* (k + 1) / (k + 2)! */
         static const double c[14] = {
-            0x1.0000000000000p-1,
-            0x1.5555555555555p-2,
-            0x1.0000000000000p-3,
-            0x1.1111111111111p-5,
-            0x1.c71c71c71c71cp-8,
-            0x1.3813813813814p-10,
-            0x1.6c16c16c16c17p-13,
-            0x1.71de3a556c734p-16,
-            0x1.4ce19ae67b348p-19,
-            0x1.0cfeb60f94b0ep-22,
-            0x1.8a86a49f629d1p-26,
-            0x1.08db48ebe51c7p-29,
-            0x1.47eaec91c6540p-33,
-            0x1.78af56a4d411bp-37
+            1.0 / 2.0,
+            1.0 / 3.0,
+            1.0 / 8.0,
+            1.0 / 30.0,
+            1.0 / 144.0,
+            1.0 / 840.0,
+            1.0 / 5760.0,
+            1.0 / 45360.0,
+            1.0 / 403200.0,
+            1.0 / 3991680.0,
+            1.0 / 43545600.0,
+            1.0 / 518918400.0,
+            1.0 / 6706022400.0,
+            1.0 / 93405312000.0
         };
         double acc = c[13];
         for (int k = 12; k >= 0; --k) {
@@ -76,6 +77,9 @@ static inline double rgsafemath_phi1_deriv(double x) {
         return acc;
     }
     double p1 = rgsafemath_phi1_certified(x);
+    if (x < 0.0) {
+        return (rgsafemath_exp_certified(x) - p1) / x;
+    }
     return fma(x - 1.0, p1, 1.0) / x;
 }
 
@@ -179,9 +183,19 @@ static void *__enzyme_register_gradient_rgsafemath_phi1[] __attribute__((used)) 
     RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_phi1),
 };
 
-/* --- 4. rgsafemath_repro_sum & rgsafemath_sum2 (pointer-buffer VJP/JVP) --- */
+/*
+ * Rules of functions with vectors.
+ * Enzyme gives a rule two copies of each argument that is not a double. For an active vector the
+ * second copy is its shadow. For the length, and in reverse mode for a constant vector, it is the
+ * argument itself. A rule therefore takes the length twice, and a reverse rule does not write to
+ * a shadow that is the vector. In forward mode Enzyme has no call for a constant vector beside an
+ * active one: pass a shadow of zeros.
+ */
+
+/* --- 4. rgsafemath_repro_sum and rgsafemath_sum2 --- */
 static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_repro_sum(
-    const double *xs, const double *dxs, size_t n) {
+    const double *xs, const double *dxs, size_t n, size_t n_copy) {
+    (void)n_copy;
     rgsafemath_enzyme_fwd_f64_t r;
     r.val = rgsafemath_repro_sum(xs, n);
     r.dval = rgsafemath_repro_sum(dxs, n);
@@ -189,14 +203,33 @@ static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_repro_sum(
 }
 
 static double rgsafemath_enzyme_aug_repro_sum(
-    const double *xs, double *dxs, size_t n) {
+    const double *xs, double *dxs, size_t n, size_t n_copy) {
     (void)dxs;
+    (void)n_copy;
     return rgsafemath_repro_sum(xs, n);
 }
 
-static void rgsafemath_enzyme_rev_repro_sum(
-    const double *xs, double *dxs, size_t n, double dout) {
+static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_sum2(
+    const double *xs, const double *dxs, size_t n, size_t n_copy) {
+    (void)n_copy;
+    rgsafemath_enzyme_fwd_f64_t r;
+    r.val = rgsafemath_sum2(xs, n);
+    r.dval = rgsafemath_sum2(dxs, n);
+    return r;
+}
+
+static double rgsafemath_enzyme_aug_sum2(
+    const double *xs, double *dxs, size_t n, size_t n_copy) {
+    (void)dxs;
+    (void)n_copy;
+    return rgsafemath_sum2(xs, n);
+}
+
+/* Both sums have the same reverse rule. */
+static void rgsafemath_enzyme_rev_sum(
+    const double *xs, double *dxs, size_t n, size_t n_copy, double dout) {
     (void)xs;
+    (void)n_copy;
     for (size_t i = 0; i < n; ++i) {
         dxs[i] += dout;
     }
@@ -210,30 +243,8 @@ static void *__enzyme_register_derivative_rgsafemath_repro_sum[] __attribute__((
 static void *__enzyme_register_gradient_rgsafemath_repro_sum[] __attribute__((used)) = {
     RGSAFEMATH_ENZYME_FN(rgsafemath_repro_sum),
     RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_aug_repro_sum),
-    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_repro_sum),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_sum),
 };
-
-static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_sum2(
-    const double *xs, const double *dxs, size_t n) {
-    rgsafemath_enzyme_fwd_f64_t r;
-    r.val = rgsafemath_sum2(xs, n);
-    r.dval = rgsafemath_sum2(dxs, n);
-    return r;
-}
-
-static double rgsafemath_enzyme_aug_sum2(
-    const double *xs, double *dxs, size_t n) {
-    (void)dxs;
-    return rgsafemath_sum2(xs, n);
-}
-
-static void rgsafemath_enzyme_rev_sum2(
-    const double *xs, double *dxs, size_t n, double dout) {
-    (void)xs;
-    for (size_t i = 0; i < n; ++i) {
-        dxs[i] += dout;
-    }
-}
 
 static void *__enzyme_register_derivative_rgsafemath_sum2[] __attribute__((used)) = {
     RGSAFEMATH_ENZYME_FN(rgsafemath_sum2),
@@ -243,23 +254,68 @@ static void *__enzyme_register_derivative_rgsafemath_sum2[] __attribute__((used)
 static void *__enzyme_register_gradient_rgsafemath_sum2[] __attribute__((used)) = {
     RGSAFEMATH_ENZYME_FN(rgsafemath_sum2),
     RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_aug_sum2),
-    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_sum2),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_sum),
 };
 
-/* --- 5. rgsafemath_log_sum_exp_certified (overflow-free softmax VJP) --- */
+/* --- 5. rgsafemath_log_sum_exp_certified ---
+ * The derivative in xs[i] is exp(xs[i] - top) / total, where top is the largest element and total
+ * the sum of these powers. exp(xs[i] - log_sum_exp(xs)) would have a relative error that grows
+ * with the size of the elements, because the rounding error of the logarithm is in the exponent. */
+static inline double rgsafemath_enzyme_lse_top(const double *xs, size_t n) {
+    double top = -HUGE_VAL;
+    for (size_t i = 0; i < n; ++i) {
+        if (xs[i] > top) top = xs[i];
+    }
+    return top;
+}
+
+/* Also 1 for an infinite element that is the largest one. */
+static inline double rgsafemath_enzyme_lse_power(double x, double top) {
+    return x == top ? 1.0 : rgsafemath_exp_certified(x - top);
+}
+
+static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_lse(
+    const double *xs, const double *dxs, size_t n, size_t n_copy) {
+    (void)n_copy;
+    const double top = rgsafemath_enzyme_lse_top(xs, n);
+    rgsafemath_sum2_t total = rgsafemath_sum2_init();
+    rgsafemath_sum2_t change = rgsafemath_sum2_init();
+    for (size_t i = 0; i < n; ++i) {
+        const double power = rgsafemath_enzyme_lse_power(xs[i], top);
+        rgsafemath_sum2_add(&total, power);
+        rgsafemath_sum2_add_prod(&change, power, dxs[i]);
+    }
+    rgsafemath_enzyme_fwd_f64_t r;
+    r.val = rgsafemath_log_sum_exp_certified(xs, n);
+    r.dval = n == 0 ? 0.0 : rgsafemath_sum2_value(change) / rgsafemath_sum2_value(total);
+    return r;
+}
+
 static double rgsafemath_enzyme_aug_lse(
-    const double *xs, double *dxs, size_t n) {
+    const double *xs, double *dxs, size_t n, size_t n_copy) {
     (void)dxs;
+    (void)n_copy;
     return rgsafemath_log_sum_exp_certified(xs, n);
 }
 
 static void rgsafemath_enzyme_rev_lse(
-    const double *xs, double *dxs, size_t n, double dout) {
-    double lse = rgsafemath_log_sum_exp_certified(xs, n);
+    const double *xs, double *dxs, size_t n, size_t n_copy, double dout) {
+    (void)n_copy;
+    const double top = rgsafemath_enzyme_lse_top(xs, n);
+    rgsafemath_sum2_t total = rgsafemath_sum2_init();
     for (size_t i = 0; i < n; ++i) {
-        dxs[i] = fma(dout, rgsafemath_exp_certified(xs[i] - lse), dxs[i]);
+        rgsafemath_sum2_add(&total, rgsafemath_enzyme_lse_power(xs[i], top));
+    }
+    const double sum = rgsafemath_sum2_value(total);
+    for (size_t i = 0; i < n; ++i) {
+        dxs[i] = fma(dout, rgsafemath_enzyme_lse_power(xs[i], top) / sum, dxs[i]);
     }
 }
+
+static void *__enzyme_register_derivative_rgsafemath_lse[] __attribute__((used)) = {
+    RGSAFEMATH_ENZYME_FN(rgsafemath_log_sum_exp_certified),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_fwd_lse),
+};
 
 static void *__enzyme_register_gradient_rgsafemath_lse[] __attribute__((used)) = {
     RGSAFEMATH_ENZYME_FN(rgsafemath_log_sum_exp_certified),
@@ -267,21 +323,39 @@ static void *__enzyme_register_gradient_rgsafemath_lse[] __attribute__((used)) =
     RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_rev_lse),
 };
 
-/* --- 6. rgsafemath_dot2 (compensated inner product VJP) --- */
+/* --- 6. rgsafemath_dot2 --- */
+static rgsafemath_enzyme_fwd_f64_t rgsafemath_enzyme_fwd_dot2(
+    const double *x, const double *dx, const double *y, const double *dy, size_t n, size_t n_copy) {
+    (void)n_copy;
+    rgsafemath_enzyme_fwd_f64_t r;
+    r.val = rgsafemath_dot2(x, y, n);
+    r.dval = rgsafemath_dot2(dx, y, n) + rgsafemath_dot2(x, dy, n);
+    return r;
+}
+
 static double rgsafemath_enzyme_aug_dot2(
-    const double *x, double *dx, const double *y, double *dy, size_t n) {
+    const double *x, double *dx, const double *y, double *dy, size_t n, size_t n_copy) {
     (void)dx;
     (void)dy;
+    (void)n_copy;
     return rgsafemath_dot2(x, y, n);
 }
 
 static void rgsafemath_enzyme_rev_dot2(
-    const double *x, double *dx, const double *y, double *dy, size_t n, double dout) {
-    for (size_t i = 0; i < n; ++i) {
-        dx[i] = fma(dout, y[i], dx[i]);
-        dy[i] = fma(dout, x[i], dy[i]);
+    const double *x, double *dx, const double *y, double *dy, size_t n, size_t n_copy, double dout) {
+    (void)n_copy;
+    if (dx != x) {
+        for (size_t i = 0; i < n; ++i) dx[i] = fma(dout, y[i], dx[i]);
+    }
+    if (dy != y) {
+        for (size_t i = 0; i < n; ++i) dy[i] = fma(dout, x[i], dy[i]);
     }
 }
+
+static void *__enzyme_register_derivative_rgsafemath_dot2[] __attribute__((used)) = {
+    RGSAFEMATH_ENZYME_FN(rgsafemath_dot2),
+    RGSAFEMATH_ENZYME_FN(rgsafemath_enzyme_fwd_dot2),
+};
 
 static void *__enzyme_register_gradient_rgsafemath_dot2[] __attribute__((used)) = {
     RGSAFEMATH_ENZYME_FN(rgsafemath_dot2),

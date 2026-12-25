@@ -192,9 +192,9 @@ static inline void rgsafemath_mpi_internal_dots_digits(
 static inline int rgsafemath_mpi_allreduce_repro_dots(
     const double *const *x, const double *const *y, size_t n, size_t count, double *out,
     MPI_Comm comm, const rgsafemath_mpi_context_t *ctx) {
-    enum { AT_ONCE = 256, BLOCK = 4096 };
+    enum { AT_ONCE = 256 };
     /* Often many vectors x[k] meet the same y[k]. A block of it stays in the cache for all. */
-    const size_t block = count > 1 ? BLOCK : n;
+    const size_t block = count > 1 ? (size_t)4096 : n;
     int wrong = !ctx || !ctx->initialized || (count && (!x || !out));
     for (size_t k = 0; !wrong && n && k < count; ++k) wrong = !x[k] || (y && !y[k]);
     if (wrong) return rgsafemath_mpi_internal_error(comm, MPI_ERR_ARG);

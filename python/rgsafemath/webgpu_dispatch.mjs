@@ -45,12 +45,11 @@ async function cached(device, key, build) {
 
 function withTimeout(work, timeoutMs, label) {
   if (!timeoutMs) return work;
-  return Promise.race([
-    work,
-    new Promise((_resolve, reject) => {
-      setTimeout(() => reject(new Error(label + " timeout")), timeoutMs);
-    }),
-  ]);
+  let timer;
+  const limit = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(label + " timeout")), timeoutMs);
+  });
+  return Promise.race([work, limit]).finally(() => clearTimeout(timer));
 }
 
 async function compilePipeline(device, module, entryPoint, layout, timeoutMs) {
@@ -98,6 +97,26 @@ function storage(device, size, extra) {
     size,
     usage: STORAGE | extra,
   });
+}
+
+// A rejected or out-of-memory command leaves the output buffer at zero.
+// The error scopes turn that into an exception, so zero is never a result.
+async function checked(device, work) {
+  device.pushErrorScope("out-of-memory");
+  device.pushErrorScope("validation");
+  let raw;
+  let thrown = null;
+  try {
+    raw = await work();
+  } catch (err) {
+    thrown = err;
+  }
+  const invalid = await device.popErrorScope();
+  const memory = await device.popErrorScope();
+  const failed = invalid || memory;
+  if (failed) throw new Error("WebGPU rejected the dispatch: " + failed.message);
+  if (thrown) throw thrown;
+  return raw;
 }
 
 async function mapCopy(device, encoder, source, size, timeoutMs) {
@@ -148,27 +167,29 @@ export async function readStorage(device, buffer, size) {
 // One storage input, one storage output, one compute pass.
 // The input size is the byte length. Sum2's parallel path has its own sizes.
 export async function dispatchPair(device, pipeline, input, outBytes, workgroups, timeoutMs) {
-  const timeout = timeoutMs ?? submitBudget(input.byteLength);
-  const inBuf = storage(device, input.byteLength, COPY_DST);
-  const outBuf = storage(device, outBytes, COPY_SRC);
-  device.queue.writeBuffer(inBuf, 0, input);
-  const bind = device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: inBuf } },
-      { binding: 1, resource: { buffer: outBuf } },
-    ],
+  return checked(device, async () => {
+    const timeout = timeoutMs ?? submitBudget(input.byteLength);
+    const inBuf = storage(device, input.byteLength, COPY_DST);
+    const outBuf = storage(device, outBytes, COPY_SRC);
+    device.queue.writeBuffer(inBuf, 0, input);
+    const bind = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: inBuf } },
+        { binding: 1, resource: { buffer: outBuf } },
+      ],
+    });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bind);
+    pass.dispatchWorkgroups(workgroups);
+    pass.end();
+    const raw = await mapCopy(device, encoder, outBuf, outBytes, timeout);
+    inBuf.destroy();
+    outBuf.destroy();
+    return raw;
   });
-  const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, bind);
-  pass.dispatchWorkgroups(workgroups);
-  pass.end();
-  const raw = await mapCopy(device, encoder, outBuf, outBytes, timeout);
-  inBuf.destroy();
-  outBuf.destroy();
-  return raw;
 }
 
 const DOT2_LANE_BYTES = 272;
@@ -176,69 +197,73 @@ const DOT2_LANE_BYTES = 272;
 // Sixteen lane workgroups, then one merge. The first 12 bytes are the value and status.
 // Word 3 of the scratch buffer is the pass: 0 builds lanes, 1 merges them.
 export async function dispatchDot2Lanes(device, code, input, timeoutMs = 120000) {
-  const pipes = await cachedPipelines(device, code, ["dot2_lanes"], timeoutMs);
-  const scratch = storage(device, DOT2_LANE_BYTES, COPY_DST | COPY_SRC);
-  const inBuf = storage(device, input.byteLength, COPY_DST);
-  device.queue.writeBuffer(scratch, 0, new Uint8Array(DOT2_LANE_BYTES));
-  device.queue.writeBuffer(inBuf, 0, input);
-  const bind = device.createBindGroup({
-    layout: pipes[0].getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: inBuf } },
-      { binding: 1, resource: { buffer: scratch } },
-    ],
+  return checked(device, async () => {
+    const pipes = await cachedPipelines(device, code, ["dot2_lanes"], timeoutMs);
+    const scratch = storage(device, DOT2_LANE_BYTES, COPY_DST | COPY_SRC);
+    const inBuf = storage(device, input.byteLength, COPY_DST);
+    device.queue.writeBuffer(scratch, 0, new Uint8Array(DOT2_LANE_BYTES));
+    device.queue.writeBuffer(inBuf, 0, input);
+    const bind = device.createBindGroup({
+      layout: pipes[0].getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: inBuf } },
+        { binding: 1, resource: { buffer: scratch } },
+      ],
+    });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipes[0]);
+    pass.setBindGroup(0, bind);
+    pass.dispatchWorkgroups(16);
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    await withTimeout(device.queue.onSubmittedWorkDone(), timeoutMs, "dot2 lanes");
+    device.queue.writeBuffer(scratch, 12, new Uint32Array([1]));
+    const encoder2 = device.createCommandEncoder();
+    const pass2 = encoder2.beginComputePass();
+    pass2.setPipeline(pipes[0]);
+    pass2.setBindGroup(0, bind);
+    pass2.dispatchWorkgroups(1);
+    pass2.end();
+    const raw = await mapCopy(device, encoder2, scratch, 12, timeoutMs);
+    inBuf.destroy();
+    scratch.destroy();
+    return raw;
   });
-  const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipes[0]);
-  pass.setBindGroup(0, bind);
-  pass.dispatchWorkgroups(16);
-  pass.end();
-  device.queue.submit([encoder.finish()]);
-  await withTimeout(device.queue.onSubmittedWorkDone(), timeoutMs, "dot2 lanes");
-  device.queue.writeBuffer(scratch, 12, new Uint32Array([1]));
-  const encoder2 = device.createCommandEncoder();
-  const pass2 = encoder2.beginComputePass();
-  pass2.setPipeline(pipes[0]);
-  pass2.setBindGroup(0, bind);
-  pass2.dispatchWorkgroups(1);
-  pass2.end();
-  const raw = await mapCopy(device, encoder2, scratch, 12, timeoutMs);
-  inBuf.destroy();
-  scratch.destroy();
-  return raw;
 }
 
 const SUM2_PAR = ["sum2_par_fill", "sum2_par_merge", "sum2_par_tail"];
 
 // Fill uses four workgroups. Merge and tail use one. The input buffer is at least 16 bytes.
 export async function dispatchSum2Par(device, code, input) {
-  const pipes = await cachedPipelines(device, code, SUM2_PAR);
-  const partial = storage(device, 320, COPY_DST | COPY_SRC);
-  const inBuf = storage(device, Math.max(input.byteLength, 16), COPY_DST);
-  device.queue.writeBuffer(partial, 0, new Uint8Array(320));
-  device.queue.writeBuffer(inBuf, 0, input);
-  const binds = pipes.map((pipe) =>
-    device.createBindGroup({
-      layout: pipe.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: inBuf } },
-        { binding: 1, resource: { buffer: partial } },
-      ],
-    }),
-  );
-  const encoder = device.createCommandEncoder();
-  pipes.forEach((pipe, index) => {
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(pipe);
-    pass.setBindGroup(0, binds[index]);
-    pass.dispatchWorkgroups(SUM2_PAR[index] === "sum2_par_fill" ? 4 : 1);
-    pass.end();
+  return checked(device, async () => {
+    const pipes = await cachedPipelines(device, code, SUM2_PAR);
+    const partial = storage(device, 320, COPY_DST | COPY_SRC);
+    const inBuf = storage(device, Math.max(input.byteLength, 16), COPY_DST);
+    device.queue.writeBuffer(partial, 0, new Uint8Array(320));
+    device.queue.writeBuffer(inBuf, 0, input);
+    const binds = pipes.map((pipe) =>
+      device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: inBuf } },
+          { binding: 1, resource: { buffer: partial } },
+        ],
+      }),
+    );
+    const encoder = device.createCommandEncoder();
+    pipes.forEach((pipe, index) => {
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, binds[index]);
+      pass.dispatchWorkgroups(SUM2_PAR[index] === "sum2_par_fill" ? 4 : 1);
+      pass.end();
+    });
+    const raw = await mapCopy(device, encoder, partial, 8, 120000);
+    inBuf.destroy();
+    partial.destroy();
+    return raw;
   });
-  const raw = await mapCopy(device, encoder, partial, 8, 120000);
-  inBuf.destroy();
-  partial.destroy();
-  return raw;
 }
 
 function reproPipelines(device, code, timeoutMs) {
@@ -270,47 +295,49 @@ function reproPipelines(device, code, timeoutMs) {
 // ``accum``, then ``main``. The parameter word is three u32 values in a 16-byte buffer.
 // Inputs are at least 8 bytes. The partial buffer is one 67-limb record per thread.
 export async function dispatchRepro(device, code, count, mode, xs, ys, xBuffer, yBuffer) {
-  const nthreads = count >= 64 ? 64 : Math.max(count, 1);
-  const pipes = await reproPipelines(device, code, 120000);
-  const own = [];
-  const take = (buffer, bytes) => {
-    if (buffer) return buffer;
-    const packed = bytes && bytes.byteLength ? bytes : new Uint8Array(8);
-    const made = storage(device, Math.max(packed.byteLength, 8), COPY_DST);
-    device.queue.writeBuffer(made, 0, packed);
-    own.push(made);
-    return made;
-  };
-  const bx = take(xBuffer, xs);
-  const by = take(yBuffer, ys);
-  const params = new Uint32Array([count, nthreads, mode]);
-  const bp = storage(device, 16, COPY_DST);
-  const partial = storage(device, nthreads * (67 * 8 + 8), COPY_SRC);
-  const bout = storage(device, 16, COPY_SRC);
-  own.push(bp, partial, bout);
-  device.queue.writeBuffer(bp, 0, params);
-  const bind = device.createBindGroup({
-    layout: pipes.layout,
-    entries: [
-      { binding: 0, resource: { buffer: bx } },
-      { binding: 1, resource: { buffer: bp } },
-      { binding: 2, resource: { buffer: partial } },
-      { binding: 3, resource: { buffer: bout } },
-      { binding: 4, resource: { buffer: by } },
-    ],
+  return checked(device, async () => {
+    const nthreads = count >= 64 ? 64 : Math.max(count, 1);
+    const pipes = await reproPipelines(device, code, 120000);
+    const own = [];
+    const take = (buffer, bytes) => {
+      if (buffer) return buffer;
+      const packed = bytes && bytes.byteLength ? bytes : new Uint8Array(8);
+      const made = storage(device, Math.max(packed.byteLength, 8), COPY_DST);
+      device.queue.writeBuffer(made, 0, packed);
+      own.push(made);
+      return made;
+    };
+    const bx = take(xBuffer, xs);
+    const by = take(yBuffer, ys);
+    const params = new Uint32Array([count, nthreads, mode]);
+    const bp = storage(device, 16, COPY_DST);
+    const partial = storage(device, nthreads * (67 * 8 + 8), COPY_SRC);
+    const bout = storage(device, 16, COPY_SRC);
+    own.push(bp, partial, bout);
+    device.queue.writeBuffer(bp, 0, params);
+    const bind = device.createBindGroup({
+      layout: pipes.layout,
+      entries: [
+        { binding: 0, resource: { buffer: bx } },
+        { binding: 1, resource: { buffer: bp } },
+        { binding: 2, resource: { buffer: partial } },
+        { binding: 3, resource: { buffer: bout } },
+        { binding: 4, resource: { buffer: by } },
+      ],
+    });
+    const encoder = device.createCommandEncoder();
+    const first = encoder.beginComputePass();
+    first.setPipeline(pipes.accum);
+    first.setBindGroup(0, bind);
+    first.dispatchWorkgroups(Math.ceil(nthreads / 64), 1, 1);
+    first.end();
+    const second = encoder.beginComputePass();
+    second.setPipeline(pipes.finish);
+    second.setBindGroup(0, bind);
+    second.dispatchWorkgroups(1, 1, 1);
+    second.end();
+    const raw = await mapCopy(device, encoder, bout, 16, 120000);
+    for (const buf of own) buf.destroy();
+    return raw;
   });
-  const encoder = device.createCommandEncoder();
-  const first = encoder.beginComputePass();
-  first.setPipeline(pipes.accum);
-  first.setBindGroup(0, bind);
-  first.dispatchWorkgroups(Math.ceil(nthreads / 64), 1, 1);
-  first.end();
-  const second = encoder.beginComputePass();
-  second.setPipeline(pipes.finish);
-  second.setBindGroup(0, bind);
-  second.dispatchWorkgroups(1, 1, 1);
-  second.end();
-  const raw = await mapCopy(device, encoder, bout, 16, 120000);
-  for (const buf of own) buf.destroy();
-  return raw;
 }

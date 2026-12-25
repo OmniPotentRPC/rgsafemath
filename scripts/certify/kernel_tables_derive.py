@@ -27,9 +27,10 @@ first, and the others are fitted again after each rounding.
 Start value of the normal quantile (`statistics.rs`). The coefficients are the published
 ones. The script measures their relative error.
 
-Quadrature of the incomplete beta and gamma functions (`statistics.rs`). Nodes and weights
-of a Gauss-Legendre rule on `[0, 1]` as sums of two binary64 numbers. The script measures
-the error of the stored rule on the powers that it integrates exactly.
+Quadrature of the tails of the gamma and beta distributions (`statistics/tail.rs`). A
+Gauss-Legendre rule in a variable that moves its nodes towards the start of the interval.
+The nodes are rounded first, and the weights belong to the rounded nodes. The script
+measures the error of the stored rule on tails of both distributions.
 
 Usage:
     kernel_tables_derive.py            write kernel_tables.json
@@ -236,11 +237,16 @@ SPLIT_CONSTANTS = {
     },
 }
 
-GAUSS_NODES = 36
+TAIL_NODES = 32
+# s = v (1 + c v^2) / (1 + c) with the nodes v of the Gauss-Legendre rule
+TAIL_BEND = mp.mpf(3) / 10
+TAIL_NODE_BITS = 42
+# The exponent at the end of the path
+TAIL_END = 46
 
 
 def gauss_legendre(count: int) -> list[tuple[mp.mpf, mp.mpf]]:
-    """Nodes in `(0, 1/2)` and weights of the rule with an even `count` on `[0, 1]`."""
+    """Nodes and weights of the rule with an even `count` on `[0, 1]`, in ascending order."""
     rows = []
     for i in range(count // 2):
         t = mp.cos(mp.pi * (i + mp.mpf(3) / 4) / (count + mp.mpf(1) / 2))
@@ -251,21 +257,82 @@ def gauss_legendre(count: int) -> list[tuple[mp.mpf, mp.mpf]]:
             slope = count * (t * value - before) / (t * t - 1)
             t -= value / slope
         rows.append(((1 - t) / 2, 1 / ((1 - t * t) * slope**2)))
-    return rows
+    return rows + [(1 - s, w) for s, w in reversed(rows)]
+
+
+def tail_rule() -> tuple[list[float], list[list[float]]]:
+    """The rounded nodes, and weights that integrate the Legendre polynomials in `v` on them."""
+    c = TAIL_BEND
+    nodes = []
+    for v, _ in gauss_legendre(TAIL_NODES):
+        s = v * (1 + c * v**2) / (1 + c)
+        with mp.workprec(TAIL_NODE_BITS):
+            nodes.append(float(+s))
+    system, slopes = mp.matrix(TAIL_NODES), []
+    for i, s in enumerate(nodes):
+        v = mp.mpf(s)
+        for _ in range(10):  # Newton's method for the v of the rounded node
+            v -= (v * (1 + c * v**2) - s * (1 + c)) / (1 + 3 * c * v**2)
+        slopes.append((1 + 3 * c * v**2) / (1 + c))
+        t = 2 * v - 1
+        before, value = mp.mpf(1), t
+        system[0, i], system[1, i] = before, value
+        for k in range(2, TAIL_NODES):
+            before, value = value, ((2 * k - 1) * t * value - (k - 1) * before) / k
+            system[k, i] = value
+    weights = mp.lu_solve(system, mp.matrix([1] + [0] * (TAIL_NODES - 1)))
+    return nodes, [split(w * slope, 2) for w, slope in zip(weights, slopes)]
+
+
+def tail_exponents() -> list[Callable[[mp.mpf], mp.mpf]]:
+    """Exponents of tails next to the limits of the domain and at some distance from the mean.
+
+    `share = 0` stands for the gamma distribution, the limit of the beta distribution for a
+    growing `b` at a fixed mass `m = (a + b) share`.
+    """
+
+    def exponent(a: mp.mpf, m: mp.mpf, share: mp.mpf, sign: int) -> Callable[[mp.mpf], mp.mpf]:
+        if share == 0:
+            return lambda s: m * mp.expm1(sign * s) - a * sign * s
+        return lambda s: m / share * mp.log1p(share * mp.expm1(sign * s)) - a * sign * s
+
+    result = []
+    for share in map(mp.mpf, ("0", "0.1", "0.3", "0.5")):
+        for a in map(mp.mpf, ("1e-6", "1", "3", "6", "11.99", "12", "30", "100", "3000")):
+            for distance in (0, 1, 4, 16):
+                step = distance * mp.sqrt(a + 1)
+                # The mass at the limit of the domain: b share >= 3, and 1.3 times the mean
+                first = max(mp.mpf(3), a * (1 - share) * (mp.mpf("1.3") if a < 12 else 1))
+                result.append(exponent(a, first + step + a * share, share, 1))
+                if a >= 12 and step <= a * (1 - share) - 3:
+                    result.append(exponent(a, a - step, share, -1))
+    return result
+
+
+def tail_rule_error(nodes: list[float], weights: list[list[float]]) -> mp.mpf:
+    """The largest relative error of the rule on [`tail_exponents`]."""
+    reference = gauss_legendre(100)
+    rule = [(mp.mpf(s), mp.fsum(w)) for s, w in zip(nodes, weights)]
+    worst = mp.mpf(0)
+    for exponent in tail_exponents():
+        length = mp.mpf(1)
+        while exponent(length) < TAIL_END:
+            length *= 2
+        length = mp.findroot(lambda s: exponent(s) - TAIL_END, (0, length), solver="anderson")
+
+        def integral(rows: list[tuple[mp.mpf, mp.mpf]]) -> mp.mpf:
+            return mp.fsum(w * mp.exp(-exponent(length * s)) for s, w in rows)
+
+        worst = max(worst, abs(integral(rule) / integral(reference) - 1))
+    return worst
 
 
 def quadrature() -> dict:
-    """The rule in two binary64 numbers each, and its largest relative error on `s^k`."""
-    rows = [tuple(split(v, 2) for v in row) for row in gauss_legendre(GAUSS_NODES)]
-    exact = [tuple(map(mp.fsum, row)) for row in rows]
-    worst = max(
-        abs(mp.fsum(w * (s**k + (1 - s) ** k) for s, w in exact) * (k + 1) - 1)
-        for k in range(2 * GAUSS_NODES)
-    )
+    nodes, weights = tail_rule()
     return {
-        "nodes": [[hex64(v) for v in s] for s, _ in rows],
-        "weights": [[hex64(v) for v in w] for _, w in rows],
-        "relative_error": float(worst),
+        "nodes": [hex64(s) for s in nodes],
+        "weights": [[hex64(v) for v in w] for w in weights],
+        "relative_error": float(tail_rule_error(nodes, weights)),
     }
 
 
@@ -471,7 +538,7 @@ def derive() -> dict:
     result["as241"] = {name: start_value(region) for name, region in AS241.items()}
     # (exp(t) - 1 - t) / t^2
     result["expm1_gap"] = [[hex64(v) for v in split(1 / mp.factorial(k), 2)] for k in range(2, 7)]
-    result["gauss"] = quadrature()
+    result["tails"] = quadrature()
     return result
 
 
@@ -566,9 +633,11 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
             "LN_GAMMA_MAX_ARGUMENT": f"f64::from_bits({constants['LN_GAMMA_MAX_ARGUMENT'][0]})",
             **{f"QUANTILE_{region}": rational(region) for region in AS241},
             "EXPM1_GAP_HEAD": word_pairs(result["expm1_gap"], lambda i: f"t^{i + 2}"),
-            "GAUSS_NODES": word_pairs(result["gauss"]["nodes"], lambda i: f"s_{i + 1}"),
-            "GAUSS_WEIGHTS": word_pairs(result["gauss"]["weights"], lambda i: f"w_{i + 1}"),
             **split_constants("statistics.rs"),
+        },
+        "statistics/tail.rs": {
+            "TAIL_NODES": array([(s, f"s_{i + 1}") for i, s in enumerate(result["tails"]["nodes"])]),
+            "TAIL_WEIGHTS": word_pairs(result["tails"]["weights"], lambda i: f"w_{i + 1}"),
         },
     }
 
@@ -601,7 +670,7 @@ def main() -> int:
         print(f"{name}: relative error {result[name]['relative_error']:.3e}")
     for name, region in result["as241"].items():
         print(f"AS 241 {name}: relative error {region['relative_error']:.3e}")
-    print(f"Gauss-Legendre: relative error {result['gauss']['relative_error']:.3e}")
+    print(f"quadrature of the tails: relative error {result['tails']['relative_error']:.3e}")
     if not args.check:
         args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 

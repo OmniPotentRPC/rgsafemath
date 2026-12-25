@@ -1106,6 +1106,11 @@ fn step_signed(acc: SignedAcc, prod: Prod, sign_p: u32) -> Option<SignedAcc> {
     }
     let gap = acc.acc.exp - prod.top;
     if gap > 113 {
+        // Below a power of two the spacing halves, so a product just under
+        // half an ulp can still round the total down.
+        if gap == 114 && acc.acc.sig0 == 0 && acc.acc.sig1 == 1u64 << 48 {
+            return None;
+        }
         return Some(acc);
     }
     if gap < 0 {
@@ -1127,31 +1132,22 @@ fn step_signed(acc: SignedAcc, prod: Prod, sign_p: u32) -> Option<SignedAcc> {
     })
 }
 
+/// `None` unless the exact difference stays in the binade of `acc`.
+/// Only there is the rounding position the one of `acc`.
 #[inline(always)]
 fn sub_aligned(acc: Acc, low: u64, high: u64, round_bit: bool, sticky: bool) -> Option<Acc> {
     let (mut sig0, borrow0) = acc.sig0.overflowing_sub(low);
     let (mut sig1, borrow1) = acc.sig1.overflowing_sub(high + u64::from(borrow0));
-    if borrow1 {
+    if borrow1 || sig1 & (1u64 << 48) == 0 {
+        return None;
+    }
+    if (round_bit || sticky) && sig0 == 0 && sig1 == 1u64 << 48 {
         return None;
     }
     if round_bit && (sticky || sig0 & 1 == 1) {
         let (next, borrow) = sig0.overflowing_sub(1);
         sig0 = next;
-        let (next1, borrow1) = sig1.overflowing_sub(u64::from(borrow));
-        if borrow1 {
-            return None;
-        }
-        sig1 = next1;
-    }
-    if sig1 & (1u64 << 48) == 0 {
-        let sig = u128::from(sig0) | (u128::from(sig1) << 64);
-        if sig == 0 {
-            return None;
-        }
-        let msb = 127 - sig.leading_zeros();
-        let sh = 112 - msb;
-        let sig = sig << sh;
-        return bounded(acc.exp - sh as i32, sig as u64, (sig >> 64) as u64);
+        sig1 -= u64::from(borrow);
     }
     bounded(acc.exp, sig0, sig1)
 }
@@ -1526,6 +1522,63 @@ mod fast_fma_tests {
             }
             let got = super::dot_mixed(&x, &y).expect("finite chain");
             assert_eq!(got, expect, "n {n} spread {spread}");
+        }
+    }
+
+    #[test]
+    fn mixed_dot_rounds_a_cancelled_total_in_the_lower_binade() {
+        let one = Binary128::ONE;
+        // 1 - 1.25 * 2^-113, 1 - 2^-114, and 1 - 1.75 * 2^-114 sit below a power of two.
+        let below_one = [
+            (
+                Binary128::from_bits(0, 0xbfc3_4000_0000_0000),
+                Binary128::from_bits(0, 0x3fca_0000_0000_0000),
+            ),
+            (
+                Binary128::from_bits(0, 0xbfc3_0000_0000_0000),
+                Binary128::from_bits(0, 0x3fc9_0000_0000_0000),
+            ),
+            (
+                Binary128::from_bits(0, 0xbfc3_c000_0000_0000),
+                Binary128::from_bits(0, 0x3fc9_0000_0000_0000),
+            ),
+        ];
+        for (a, b) in below_one {
+            let x = [one, a];
+            let y = [one, b];
+            let expect = a.fma(b, one.fma(one, Binary128::ZERO));
+            if let Some(got) = super::dot_mixed(&x, &y) {
+                assert_eq!(got, expect, "{a:?} {b:?}");
+            }
+        }
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            state >> 1
+        };
+        for trial in 0..4000 {
+            let n = 2 + trial % 6;
+            let mut x = Vec::new();
+            let mut y = Vec::new();
+            for _ in 0..n {
+                let bits = next();
+                let a = Binary128::from_bits(
+                    next(),
+                    ((0x3fff - bits % 3) << 48) | (bits & 0xffff_ffff_ffff),
+                );
+                x.push(if next() & 1 == 1 { a.neg() } else { a });
+                y.push(Binary128::from_bits(
+                    next(),
+                    (0x3fff << 48) | (next() & 0xffff_ffff_ffff),
+                ));
+            }
+            let mut expect = Binary128::ZERO;
+            for i in 0..n {
+                expect = x[i].fma(y[i], expect);
+            }
+            if let Some(got) = super::dot_mixed(&x, &y) {
+                assert_eq!(got, expect, "trial {trial}");
+            }
         }
     }
 

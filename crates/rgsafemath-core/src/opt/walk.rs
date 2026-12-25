@@ -236,15 +236,11 @@ unsafe fn sumsq_prefetch_avx512(x: &[f64], ahead: usize) -> f64 {
     while i + 64 <= n {
         if ahead != 0 {
             unsafe {
-                let base = ptr.add(i).wrapping_add(ahead);
-                prefetch_line(base);
-                prefetch_line(base.add(8));
-                prefetch_line(base.add(16));
-                prefetch_line(base.add(24));
-                prefetch_line(base.add(32));
-                prefetch_line(base.add(40));
-                prefetch_line(base.add(48));
-                prefetch_line(base.add(56));
+                let mut k = 0;
+                while k < 64 {
+                    prefetch_line(ptr.add(i).wrapping_add(ahead + k));
+                    k += 8;
+                }
             }
         }
         let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };

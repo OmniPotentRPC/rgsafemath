@@ -892,7 +892,8 @@ impl Job for EncodeColumns<'_> {
             for (to, unit) in of_x.as_chunks_mut::<8>().0.iter_mut().zip(units) {
                 *to = [*unit; 8];
             }
-            for (to, row) in x.chunks_exact_mut(8).zip(rows.chunks_exact(self.n)) {
+            let eights = x.as_chunks_mut::<8>().0;
+            for (to, row) in eights.iter_mut().zip(rows.chunks_exact(self.n)) {
                 for (to, x) in to.iter_mut().zip(&row[self.column..]) {
                     *to = *x;
                 }

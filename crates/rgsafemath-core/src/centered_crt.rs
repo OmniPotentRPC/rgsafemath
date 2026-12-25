@@ -2064,7 +2064,14 @@ pub fn output_lattice_exact_gemm(
         if k == 1 {
             exact_product_into(a, b, m, k, n, &mut out, ExactResidualEngine::Auto)?;
         } else {
-            fastest_product((a, b), sizes, &statistics, Some(tile), started, &mut out)?;
+            fastest_product(
+                (a, b),
+                sizes,
+                Ok(&statistics),
+                Some(tile),
+                started,
+                &mut out,
+            )?;
         }
     }
     Ok((out, plan))
@@ -2095,7 +2102,7 @@ impl Clock {
 }
 
 /// Expected nanoseconds for a choice of the dispatcher and for what it learns from that.
-const DISPATCH_NS: f64 = 500.0;
+const DISPATCH_NS: f64 = 200.0;
 
 /// `A B` for [`ExactGemmSelect::Auto`]. One pass over the operands serves the dispatcher and the
 /// engine.
@@ -2119,44 +2126,76 @@ fn auto_product_into(
         return auto_product_into(&a, &b, [m, k, n], out);
     }
     // A small product is done before the dispatcher has an answer.
-    let is_small = || {
-        let numbers = sampled_numbers((a, b), sizes);
-        certified_ns(sizes, numbers, false) < scan_ns(sizes) + DISPATCH_NS
+    let small = k <= 1 || out.len() <= FEW;
+    let sample = if small {
+        [0.0; 2]
+    } else {
+        sampled_numbers((a, b), sizes)
     };
-    if k <= 1 || out.len() <= FEW || is_small() {
+    let certified = certified_ns(sizes, sample, false);
+    if small || certified < scan_ns(sizes) + DISPATCH_NS {
         if certified_product(a, b, sizes, out)? {
             return Ok(());
         }
         return exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto);
     }
     let started = Clock::start();
+    if is_clear(sizes, sample, certified) {
+        return fastest_product((a, b), sizes, Err(sample), None, started, out);
+    }
     let statistics = Statistics::new((a, b), (k, n))?;
     if statistics.is_zero() {
         out.fill(0.0);
         return Ok(());
     }
-    fastest_product((a, b), sizes, &statistics, None, started, out)
+    fastest_product((a, b), sizes, Ok(&statistics), None, started, out)
 }
 
-/// `A B` for more than one inner index and at least one nonzero product.
+/// Whether certificates are so far ahead that a sample of the entries is enough to choose them.
 ///
-/// The dispatcher tells which arm is likely to be the fastest one, and learns how long it took
-/// since `started`. `tile` is the plan of the product, if there is one already.
+/// `sample` has the numbers of nonzero products and of nonzero entries of `A` that follow from it,
+/// and `certified` is the time that is expected for them.
+#[cfg(feature = "std")]
+fn is_clear(sizes: [usize; 3], sample: [f64; 2], certified: f64) -> bool {
+    const AHEAD: f64 = 3.0;
+    let engine = Expected::new(sizes, sample[0], sample[1], true).least();
+    // One vector of moduli is the least that a CRT arm needs.
+    AHEAD * certified < engine.min(residues::expected_ns(sizes, 1))
+}
+
+/// The engine always needs the statistics.
+#[cfg(not(feature = "std"))]
+fn is_clear(_: [usize; 3], _: [f64; 2], _: f64) -> bool {
+    false
+}
+
+/// `A B` for more than one inner index.
+///
+/// `known` has the statistics of the operands, which then have at least one nonzero product, or
+/// what [`sampled_numbers`] tells of them. The dispatcher chooses the arm that is likely to be the
+/// fastest one, and learns how long it took since `started`. `tile` is the plan of the product, if
+/// there is one already.
 #[cfg(feature = "std")]
 fn fastest_product(
     (a, b): (&[f64], &[f64]),
     sizes: [usize; 3],
-    statistics: &Statistics,
+    known: Result<&Statistics, [f64; 2]>,
     tile: Option<Tile>,
     started: Clock,
     out: &mut [f64],
 ) -> Result<(), DenseResidualError> {
     let [m, k, n] = sizes;
-    let (numbers, bits) = (statistics.numbers(), statistics.lattice().1 as u32);
-    let (channels, low_byte) = channels_for_bits(bits).unwrap_or_default();
-    let phi = context_features(m, k, n, numbers[0], bits, channels);
-    let certified = certified_ns(sizes, numbers.map(|count| count as f64), false);
-    let mut phis = arm_features(phi, certified);
+    // A sample does not tell the width of the lattice. Then no CRT arm takes part.
+    let (numbers, bits, (channels, low_byte)) = match known {
+        Ok(statistics) => {
+            let bits = statistics.lattice().1 as u32;
+            let numbers = statistics.numbers().map(|count| count as f64);
+            (numbers, bits, channels_for_bits(bits).unwrap_or_default())
+        }
+        Err(sample) => (sample, 0, (0, false)),
+    };
+    let phi = context_features(m, k, n, numbers[0] as usize, bits, channels);
+    let mut phis = arm_features(phi, certified_ns(sizes, numbers, false));
     expect_of_crt(&mut phis, residues::expected_ns(sizes, channels));
     let arm = global_dispatcher_select_for(phis, channels > 0, || low_byte);
     let engine = match arm {
@@ -2166,13 +2205,16 @@ fn fastest_product(
         }
         ExactGemmArm::SparsePanel => Some(ExactResidualEngine::SparseOuter),
         ExactGemmArm::OutputLatticeCrt | ExactGemmArm::OutputLatticeLowByte => {
-            let tile = tile.unwrap_or_else(|| Tile::new((a, b), sizes, statistics));
-            let done = tile.product((a, b), [k, n], low_byte, out).is_some();
-            (!done).then_some(ExactResidualEngine::Auto)
+            let plan = |statistics| Tile::new((a, b), sizes, statistics);
+            let tile = tile.or_else(|| known.ok().map(plan));
+            let done = tile.and_then(|tile| tile.product((a, b), [k, n], low_byte, out));
+            done.is_none().then_some(ExactResidualEngine::Auto)
         }
     };
-    if let Some(engine) = engine {
-        run_product((a, b), sizes, statistics, engine, out);
+    match (engine, known) {
+        (Some(engine), Ok(statistics)) => run_product((a, b), sizes, statistics, engine, out),
+        (Some(engine), Err(_)) => exact_product_into(a, b, m, k, n, out, engine)?,
+        (None, _) => {}
     }
     global_dispatcher_observe(arm, phis[arm.index()], started.elapsed_ns());
     Ok(())
@@ -2182,15 +2224,21 @@ fn fastest_product(
 /// statistics favour.
 #[cfg(not(feature = "std"))]
 fn fastest_product(
-    operands: (&[f64], &[f64]),
+    (a, b): (&[f64], &[f64]),
     sizes: [usize; 3],
-    statistics: &Statistics,
+    known: Result<&Statistics, [f64; 2]>,
     _: Option<Tile>,
     _: Clock,
     out: &mut [f64],
 ) -> Result<(), DenseResidualError> {
-    run_product(operands, sizes, statistics, ExactResidualEngine::Auto, out);
-    Ok(())
+    let [m, k, n] = sizes;
+    match known {
+        Ok(statistics) => {
+            run_product((a, b), sizes, statistics, ExactResidualEngine::Auto, out);
+            Ok(())
+        }
+        Err(_) => exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto),
+    }
 }
 
 #[cfg(test)]

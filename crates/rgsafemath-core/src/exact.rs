@@ -412,7 +412,8 @@ impl Statistics {
     /// engines, if there are more than [`FEW`] outputs.
     fn prefers_certificates(&self, sizes: [usize; 3]) -> bool {
         let numbers = self.numbers().map(|count| count as f64);
-        certified_ns(sizes, numbers, true) < self.expected(sizes).least()
+        let engine = self.expected(sizes).least_with(sizes[0] * sizes[2]);
+        certified_ns(sizes, numbers, true) < engine
     }
 }
 
@@ -1447,6 +1448,12 @@ impl Expected {
     pub(crate) fn least(self) -> f64 {
         self.common + self.dense.min(self.packed)
     }
+
+    /// The same for `C - A B` with as many entries of `C`.
+    fn least_with(self, entries: usize) -> f64 {
+        const ENTRY_OF_C: f64 = 4.5;
+        self.least() + ENTRY_OF_C * entries as f64
+    }
 }
 
 /// With this many outputs, one set of statistics for each operand is enough. More of them would
@@ -1568,7 +1575,7 @@ fn gemm_exact_core(
         && (mn <= FEW || {
             let numbers = sampled_numbers((a, b), sizes);
             let engine = Expected::new(sizes, numbers[0], numbers[1], true);
-            certified_ns(sizes, numbers, true) < engine.least()
+            certified_ns(sizes, numbers, true) < engine.least_with(mn)
         });
     if at_once && certify(out)? {
         return Ok(());

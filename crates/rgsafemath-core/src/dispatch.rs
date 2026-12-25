@@ -495,9 +495,18 @@ fn standard_normals(seed: u64, arm: u64) -> [f64; DIM] {
     out
 }
 
-#[inline(always)]
+/// The natural logarithm of a positive number, with an error below `1e-9`. The contexts and the
+/// rewards need no more, and a small product cannot wait for ten correctly rounded ones.
+#[inline]
 fn ln_f64(x: f64) -> f64 {
-    crate::elem::ln_certified(x)
+    // `x` is `m 2^e`, and `m^2` is between 1/2 and 2.
+    const LEAST: i64 = core::f64::consts::FRAC_1_SQRT_2.to_bits() as i64;
+    let e = (x.to_bits() as i64 - LEAST) >> 52;
+    let m = f64::from_bits((x.to_bits() as i64 - (e << 52)) as u64);
+    let s = (m - 1.0) / (m + 1.0);
+    let t = s * s;
+    let sum = 1.0 + t * (1.0 / 3.0 + t * (0.2 + t * (1.0 / 7.0 + t / 9.0)));
+    e as f64 * core::f64::consts::LN_2 + 2.0 * s * sum
 }
 
 #[inline(always)]
@@ -782,6 +791,18 @@ mod tests {
                 "{crt} of 100 products took the slow arm"
             );
         }
+    }
+
+    #[test]
+    fn a_logarithm_is_close_enough() {
+        let mut x = 1e-300;
+        while x < 1e300 {
+            let error = super::ln_f64(x) - crate::elem::ln_certified(x);
+            assert!(error.abs() < 1e-9, "{error:e} at {x:e}");
+            x *= 1.037;
+        }
+        assert_eq!(super::ln_f64(1.0), 0.0);
+        assert!(super::ln_f64(f64::INFINITY) > super::ln_f64(f64::MAX));
     }
 
     #[test]

@@ -25,7 +25,6 @@
 //! output, or the rows of `A` take the place of the columns if there are only few products.
 
 use super::{DenseResidualError, ExactResidualEngine, Way, gemm_exact_core, is_finite};
-use crate::elem::exp_certified;
 use crate::lanes::Lanes;
 use crate::lanes::packed::{Eight, Job, dispatch, fused, has_wide_registers};
 use crate::lanes::raised::{Errors, Raised, Scale, power_above};
@@ -211,6 +210,31 @@ fn copy_start<const C: usize>(from: &[f64], to: &mut [[f64; 8]; C]) {
     *to = [[0.0; 8]; C];
     for (to, from) in to.as_flattened_mut().iter_mut().zip(from) {
         *to = *from;
+    }
+}
+
+/// Copies the first `columns` numbers of each row of `from`, or as many as `to` has room for. After
+/// these come zeros. From one row to the next it is `stride` numbers.
+#[inline(always)]
+fn copy_rows<E: Eight, const C: usize>(
+    (from, stride): (&[f64], usize),
+    columns: usize,
+    to: &mut [[[f64; 8]; C]],
+) {
+    let mut keep = [[0.0; 8]; C];
+    for keep in keep.as_flattened_mut().iter_mut().take(columns) {
+        *keep = f64::from_bits(u64::MAX);
+    }
+    for (t, to) in to.iter_mut().enumerate() {
+        let row = &from[t * stride..];
+        // A row that is too short goes on with numbers of the next one, but for the last rows.
+        if let Some(row) = row.as_chunks().0.first_chunk::<C>() {
+            for ((to, row), keep) in to.iter_mut().zip(row).zip(&keep) {
+                E::load(row).and(E::load(keep)).store(to);
+            }
+        } else {
+            copy_start(&row[..columns.min(row.len())], to);
+        }
     }
 }
 
@@ -441,7 +465,8 @@ impl<const C: usize> Strip<'_, C> {
                 }
             }
             let place = [rows.first, group];
-            open = self.without_errors::<E, THREE, R>(place, &sums, rows.digits, &mut values);
+            let rows = (&live, rows.digits);
+            open = self.without_errors::<E, THREE, R>(place, &sums, rows, &mut values);
         }
         for (values, out) in values.iter().zip(rows.out.chunks_mut(rows.width)) {
             for (values, out) in values.iter().zip(out[..rows.columns].chunks_mut(8)) {
@@ -452,49 +477,58 @@ impl<const C: usize> Strip<'_, C> {
     }
 
     /// The outputs of a tile again, now that some of them are open. Sums without an error need no
-    /// other certificate. Returns whether there are outputs that have none.
+    /// other certificate. `live` has the [`live_bits`] of the rows. Returns whether there are outputs
+    /// that have none.
     #[inline(always)]
     fn without_errors<E: Eight, const THREE: bool, const R: usize>(
         &mut self,
         [row, group]: [usize; 2],
         sums: &[[[[f64; 8]; 3]; C]; R],
-        digits: &mut [f64],
+        (live, digits): (&[&[f64]; R], &mut [f64]),
         values: &mut [[[f64; 8]; C]; R],
     ) -> bool {
         let product = self.product;
-        let left = open_outputs(values);
+        // More entries can only have smaller digits. So a few of them often show that a sum has an
+        // error, and then most of the sums that are open have one.
+        let mut whole = self.known == product.k;
         loop {
+            let end = if whole { product.k } else { product.k.min(8) };
+            if self.known < end {
+                for (g, digits) in self.digits.iter_mut().enumerate() {
+                    let more = product.column_digits(group + g, self.known..end);
+                    let both = digits.iter_mut().zip(more);
+                    both.for_each(|(digit, more)| *digit = digit.max(more));
+                }
+                self.known = end;
+            }
             let mut exact = *values;
             let rows = sums.iter().zip(&mut exact).zip(&mut *digits).enumerate();
             for (r, ((sums, values), of_a)) in rows {
-                let of_a = E::splat(product.row_digit(row + r, of_a));
+                let of_a = if whole || !of_a.is_nan() {
+                    product.row_digit(row + r, of_a)
+                } else {
+                    let first = first_live(live[r]).map(|t| (row + r) * product.k + t);
+                    first.map_or(0.0, |at| inverse_digit(&product.a[at..=at]))
+                };
                 for (g, (sum, values)) in sums.iter().zip(values).enumerate() {
                     let place = [row + r, group + g];
                     let entries = product.entries(place);
                     let of_c = E::load(&inverse_digits([entries].into_iter()));
                     let scale = product.scale::<E, THREE>(place, E::load(&entries));
-                    let scale = scale.unless_exact(of_a.fma(E::load(&self.digits[g]), of_c));
+                    let of_b = E::load(&self.digits[g]);
+                    let scale = scale.unless_exact(E::splat(of_a).fma(of_b, of_c));
                     let ends = Raised::<E, THREE>::load(sum).ends(scale);
                     product.agree(ends).0.store(values);
                 }
             }
-            // More rows of `B` can only have smaller digits. A few of them often show that there
-            // are errors in all sums that are still open.
-            let open = open_outputs(&exact);
-            if open == left {
-                return true;
-            }
-            if self.known == product.k {
+            let open = open_outputs(&exact) > 0;
+            if whole {
                 *values = exact;
-                return open > 0;
             }
-            let rows = self.known..product.k.min(4 * self.known + 8);
-            for (g, digits) in self.digits.iter_mut().enumerate() {
-                let more = product.column_digits(group + g, rows.clone());
-                let both = digits.iter_mut().zip(more);
-                both.for_each(|(digit, more)| *digit = digit.max(more));
+            if whole || open {
+                return open;
             }
-            self.known = rows.end;
+            whole = true;
         }
     }
 }
@@ -550,10 +584,8 @@ impl Block<'_> {
                 (&rows_b[8 * at..], n)
             } else {
                 let copy = &mut copy[..C * inner.len()];
-                let (rows, _) = copy.as_chunks_mut::<C>();
-                for (to, row) in rows.iter_mut().zip(rows_b.chunks_exact(n)) {
-                    copy_start(&row[8 * at..], to);
-                }
+                let from = (&rows_b[8 * at..], n);
+                copy_rows::<E, C>(from, n - 8 * at, copy.as_chunks_mut().0);
                 (copy.as_flattened(), 8 * C)
             };
             let mut strip = Strip::<C> {
@@ -686,9 +718,7 @@ impl Block<'_> {
                 (strip, n)
             } else {
                 // The rows share a copy of the entries of `B`.
-                for (to, row) in copy.iter_mut().zip(strip.chunks(n)) {
-                    copy_start(&row[..columns.len()], core::array::from_mut(to));
-                }
+                copy_rows::<E, 1>((strip, n), columns.len(), copy.as_chunks_mut().0);
                 (copy.as_flattened(), 8)
             };
             for (zeros, rows) in zeros.iter_mut().zip(strip.chunks(BITS * stride)) {
@@ -812,9 +842,12 @@ impl Terms<'_> {
         if ends[0] == ends[1] {
             return ends;
         }
-        // The last digits of a single product often tell that something was rounded.
-        let first = inverse_digit(&a[..1]) * inverse_digit(&b[..1]);
-        let ends = sum.ends(scale.unless_exact(first));
+        // The last digits of two entries often tell that something was rounded.
+        let first = |entries: &[f64]| {
+            let live = entries.iter().find(|x| x.to_bits() << 1 != 0);
+            live.map_or(0.0, |&x| inverse_digit(&[x]))
+        };
+        let ends = sum.ends(scale.unless_exact(first(a) * first(b)));
         if ends[0] != ends[1] {
             return ends;
         }
@@ -938,6 +971,13 @@ fn live_bits(numbers: &[f64]) -> f64 {
         bits |= u64::from(x.to_bits() << 1 != 0) << t;
     }
     f64::from_bits(bits)
+}
+
+/// The place of the first number that is not zero, from the [`live_bits`] of all of them.
+#[inline(always)]
+fn first_live(live: &[f64]) -> Option<usize> {
+    let word = live.iter().position(|bits| bits.to_bits() != 0)?;
+    Some(word * BITS + live[word].to_bits().trailing_zeros() as usize)
 }
 
 /// A bit for each of at most [`BITS`] rows in every lane, which is clear if the entry there is
@@ -1352,11 +1392,23 @@ pub(crate) fn expected_ns(sizes: [usize; 3], numbers: [f64; 2], three: bool) -> 
     // The share of outputs that a product reaches, if the zeros are in random places. The others
     // cost time together with their seven neighbours. With few products, many outputs are also
     // too small for the first pass.
-    let one = 1.0 - exp_certified(-products / (m * n));
+    let one = 1.0 - power((1.0 - products / (m * k * n)).max(0.0), sizes[1]);
     let four = one * one * one * one;
     let [.., empty] = costs(sizes[2], three);
     let again = empty + 2.0 * entries / m;
     first + again * (1.0 - four * four) * m * sizes[2].div_ceil(8) as f64
+}
+
+fn power(mut x: f64, mut exponent: usize) -> f64 {
+    let mut power = 1.0;
+    while exponent > 0 {
+        if exponent % 2 == 1 {
+            power *= x;
+        }
+        x *= x;
+        exponent /= 2;
+    }
+    power
 }
 
 /// `A B` with each output correctly rounded, or `false` if the exact engine is the better choice.

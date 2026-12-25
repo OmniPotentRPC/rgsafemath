@@ -54,7 +54,7 @@ echo "=== [4/4] Compile & run Theorem 5 Intel AMX INT8 Ozaki-II on Emerald Rapid
 srun -p tutti -w j20n3 -t 00:10:00 -c 32 --mem=32G bash -c "
   set -e
   export OMP_NUM_THREADS=32 OMP_PROC_BIND=close OMP_PLACES=cores
-  g++ -O3 -std=c++17 -fopenmp -mamx-tile -mamx-int8 -mavx512f -ffp-contract=off \
+  g++ -O3 -std=c++17 -fopenmp -march=sapphirerapids -ffp-contract=off \
     '${AMX}' -o '${ROOT}/rgsafemath_amx_ozaki2'
   '${ROOT}/rgsafemath_amx_ozaki2' > '${RES}/v2_amx_emeraldrapids_j20n3.json'
 "

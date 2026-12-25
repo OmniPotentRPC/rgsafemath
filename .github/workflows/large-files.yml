@@ -4,6 +4,18 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number
+    || (github.event_name == 'push'
+    && startsWith(github.ref, 'refs/heads/')
+    && !startsWith(github.ref, 'refs/heads/release/')
+    && github.ref != 'refs/heads/develop'
+    && github.ref != 'refs/heads/main'
+    && github.ref)
+    || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

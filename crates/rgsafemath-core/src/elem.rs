@@ -2028,7 +2028,7 @@ pub fn atan2_certified_slice(ys: &[f64], xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn atan2_certified_slice_parallel(ys: &[f64], xs: &[f64], out: &mut [f64]) {
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         if ys.len() >= 4096 {
             use rayon::prelude::*;

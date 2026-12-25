@@ -1681,7 +1681,8 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "std")]
+    // wasm32-wasip1 aborts. catch_unwind cannot see the length check there.
+    #[cfg(all(feature = "std", panic = "unwind"))]
     #[test]
     fn frames_of_different_length_are_refused() {
         fn refuses(f: impl FnOnce() + core::panic::UnwindSafe) -> bool {

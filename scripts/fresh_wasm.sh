@@ -1,18 +1,29 @@
 #!/usr/bin/env bash
+# Fresh-machine check for the WebAssembly build.
+# python3.14, rustc 1.93 or newer, and node must already be installed.
+# The script does not download a toolchain.
+# It builds the wheel, compares Pyodide with native, and runs the wasm surfaces.
+# A missing tool exits 1.
 set -euo pipefail
+# shellcheck source=SCRIPTDIR/wasm_common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/wasm_common.sh"
+ROOT="$(wasm_root)"
+cd "${ROOT}" || exit 1
+wasm_cargo_env
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
-
-if [[ -f /usr/local/cargo/env ]]; then
-  # shellcheck disable=SC1091
-  source /usr/local/cargo/env
+if ! command -v python3.14 >/dev/null 2>&1; then
+  echo "python3.14 is not on PATH" >&2
+  exit 1
 fi
-if [[ -f "${HOME}/.cargo/env" ]]; then
-  # shellcheck disable=SC1091
-  source "${HOME}/.cargo/env"
+if ! command -v node >/dev/null 2>&1; then
+  echo "node is not on PATH" >&2
+  exit 1
 fi
-export PATH="${HOME}/.local/bin:${PATH}"
+if ! command -v rustc >/dev/null 2>&1; then
+  echo "rustc is not on PATH" >&2
+  exit 1
+fi
+python3.14 scripts/wasm_checks.py rustc-at-least 1.93.0
 
 # Test flags belong on the cargo test command below. A leftover value here
 # would show up as the wheel's rustflags.
@@ -43,10 +54,19 @@ export PATH="${emdir}:${PATH}"
 } | tee "${LOG_DIR}/emcc.log"
 # Test executables are main modules. NODERAWFS lets them read the crate tests.
 # Keep these off the wheel build: that one must stay a side module.
+# The integration suites cover SpdFactor, the statistics oracles, Simpson, and core::error::Error.
+# The emscripten stack is 8 MiB so those suites can run.
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
-CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C link-arg=-sNODERAWFS=1 -C link-arg=-sALLOW_MEMORY_GROWTH=1" \
+CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C link-arg=-sNODERAWFS=1 -C link-arg=-sALLOW_MEMORY_GROWTH=1 -C link-arg=-sSTACK_SIZE=8388608 -C target-feature=+simd128" \
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER=node \
-  cargo test -p rgsafemath-core --target wasm32-unknown-emscripten --lib -- --test-threads=1 \
+  cargo test -p rgsafemath-core --target wasm32-unknown-emscripten \
+    --lib \
+    --test kernel_bits \
+    --test spd_factor \
+    --test statistics_oracle \
+    --test errors \
+    --test certified_hard_cases \
+    -- --test-threads=1 \
   | tee "${LOG_DIR}/wasm_lib_tests.log"
 
 VENV="${ROOT}/.venv-native"
@@ -71,11 +91,7 @@ if [[ -z "${WHEEL}" ]]; then
   exit 1
 fi
 echo "wheel ${WHEEL}" | tee "${LOG_DIR}/wheel.txt"
-python3 - "${WHEEL}" <<'PY' | tee -a "${LOG_DIR}/wheel.txt"
-import hashlib, pathlib, sys
-path = pathlib.Path(sys.argv[1])
-print(hashlib.sha256(path.read_bytes()).hexdigest())
-PY
+python3 scripts/wasm_checks.py sha256 "${WHEEL}" | tee -a "${LOG_DIR}/wheel.txt"
 
 # These commits import rgsafemath. Older PyPI releases of the same names do not.
 CHEM_SHA="8bde0bd7606596125a93283040e5694201f925ce"
@@ -131,5 +147,16 @@ PYODIDE_ENTRY="${NODE_DIR}/node_modules/pyodide/pyodide.mjs" \
     "${ROOT}/scripts/pyodide_agree.py" \
     "${ROOT}/scripts/pyodide_figure.py" \
     "${LOG_DIR}" | tee "${LOG_DIR}/pyodide_check.log"
+
+PYODIDE_ENTRY="${NODE_DIR}/node_modules/pyodide/pyodide.mjs" \
+  node "${ROOT}/scripts/wasm_benefit.mjs" \
+    "${ROOT}/${WHEEL}" \
+    "${ROOT}/scripts/pyodide_entries.py" \
+    "${LOG_DIR}/wasm_entries.json" | tee "${LOG_DIR}/wasm_entries.log"
+"${VENV}/bin/python" "${ROOT}/scripts/pyodide_entries.py" > "${LOG_DIR}/native_entries.json"
+"${VENV}/bin/python" scripts/wasm_checks.py entries-agree \
+  "${LOG_DIR}/native_entries.json" "${LOG_DIR}/wasm_entries.json"
+
+bash "${ROOT}/scripts/wasm_surfaces.sh" | tee "${LOG_DIR}/wasm_surfaces.log"
 
 echo "pyodide check passed"

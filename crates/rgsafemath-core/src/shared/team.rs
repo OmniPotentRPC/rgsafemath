@@ -35,10 +35,12 @@ static OPEN: Line = Line(AtomicUsize::new(0));
 static AWAKE: Line = Line(AtomicUsize::new(0));
 /// How long a thread stays awake after a loop. On a server it takes up to half of it to wake up.
 const STAY: Duration = Duration::from_micros(50);
+/// How long a thread stays with loops that follow each other, until it looks for other jobs of
+/// the pool.
+const TURN: Duration = Duration::from_millis(1);
 
 thread_local! {
-    /// When this thread has last been done with a loop. `None` during a job: a job that runs
-    /// inside of another one does not stay awake.
+    /// When this thread has last been done with a loop.
     static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -120,7 +122,7 @@ impl Call {
     /// Helps if the loop is still open.
     fn answer(self, others: usize) {
         WAITING.0.fetch_sub(1, Ordering::Relaxed);
-        let last = LAST.take().filter(|_| self.global);
+        let last = LAST.get().filter(|_| self.global);
         let soon = last.is_some_and(|last| self.began.saturating_duration_since(last) < STAY);
         let stay = || soon.then(Awake::new);
         let awake = match PLACES[self.place].sit() {
@@ -147,33 +149,32 @@ impl Awake {
         Self
     }
 
-    /// Helps with each loop that begins within [`STAY`] after the last one. Returns when that
+    /// Helps with each loop that begins within [`STAY`] after the last one, and returns when that
     /// has ended.
-    fn stay(mut self) -> Instant {
-        loop {
-            let last = Instant::now();
-            // Other jobs of the pool get their turn between two loops.
-            rayon::yield_now();
-            LAST.set(None);
+    fn stay(self) -> Instant {
+        let mut last = Instant::now();
+        let turn = last + TURN;
+        let mut awake = Some(self);
+        while let Some(this) = awake {
             let mut seat = sit();
             while seat.is_none() && last.elapsed() < STAY {
                 // Another program can need this CPU.
                 thread::yield_now();
                 seat = sit();
             }
-            drop(self);
+            drop(this);
             // The leader of a loop that has begun meanwhile counts on this thread.
-            let help = |seat: Seat<'_>| {
-                seat.help(|work| {
-                    in_default(work);
-                    Self::new()
-                })
+            let Some(seat) = seat.or_else(sit) else {
+                break;
             };
-            let Some(awake) = seat.or_else(sit).and_then(help) else {
-                return last;
-            };
-            self = awake;
+            let help = seat.help(|work| {
+                in_default(work);
+                (last < turn).then(Self::new)
+            });
+            awake = help.flatten();
+            last = Instant::now();
         }
+        last
     }
 }
 

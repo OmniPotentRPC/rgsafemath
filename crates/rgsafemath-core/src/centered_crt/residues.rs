@@ -1468,21 +1468,27 @@ impl<const FUSED: bool> packed::Job for Outputs<'_, FUSED> {
     #[inline(always)]
     fn run<E: Eight>(self) {
         let rounding = self.rounding;
+        let zero = E::splat(0.0);
+        let mut fractions = [[Fraction([zero; 3], zero); 2]; LANES];
         let groups = self.sums.chunks_exact(rounding.moduli.moduli.len());
-        // The sums of a group are close together, so all of its rows have their turn at once.
+        // The sums of a group are close together, so all of its rows have their turn at once. A
+        // CPU has work for all of its pipelines only if it finds several rows in the same loop.
         for (sums, first) in groups.zip((0..self.width).step_by(LANES)) {
-            for (row, out) in self.out.chunks_mut(self.n).enumerate() {
-                let end = self.width.min(out.len()).min(first + LANES);
-                // Sixteen outputs at once use the pipelines better if there are enough registers.
-                let fractions = if E::REGISTERS >= 32 {
+            let rows = self.out.len().div_ceil(self.n);
+            for (row, fractions) in fractions.iter_mut().enumerate().take(rows) {
+                // Sixteen outputs at once need the registers of AVX-512.
+                *fractions = if E::REGISTERS >= 32 {
                     rounding.fractions::<E, FUSED, 2>(sums, [row, 0])
                 } else {
                     let [first] = rounding.fractions::<E, FUSED, 1>(sums, [row, 0]);
                     let [second] = rounding.fractions::<E, FUSED, 1>(sums, [row, 1]);
                     [first, second]
                 };
+            }
+            for (row, out) in self.out.chunks_mut(self.n).enumerate() {
+                let end = self.width.min(out.len()).min(first + LANES);
                 for (half, out) in out[first..end].chunks_mut(8).enumerate() {
-                    let Fraction(parts, any) = fractions[half];
+                    let Fraction(parts, any) = fractions[row][half];
                     let near = rounding.near::<E, FUSED>(parts);
                     let (rounded, undecided) = rounding.round::<E, FUSED>(near, any);
                     let mut all = [0.0; 8];

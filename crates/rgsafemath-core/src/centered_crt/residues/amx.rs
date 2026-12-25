@@ -8,6 +8,7 @@
 //! use them, also those that start later, and so can the children that it forks. Linux refuses if
 //! a thread has an alternate signal stack that is too small for the larger frame, and other
 //! systems and some sandboxes do not know the request. The vector instructions do the work then.
+//! After the permission, Linux takes no alternate signal stack any more that is too small.
 //!
 //! No function that this library does not control runs while the registers hold tiles. A signal
 //! handler finds them empty, and the interrupted thread gets its tiles back.
@@ -256,5 +257,175 @@ impl Drop for Registers {
                 options(nostack, nomem, preserves_flags),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::filled;
+    use super::*;
+    use alloc::vec::Vec;
+    use core::ffi::{c_int, c_ulong};
+    use core::mem::MaybeUninit;
+    use core::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::os::unix::thread::JoinHandleExt;
+    use std::sync::{Barrier, OnceLock};
+    use std::thread;
+
+    unsafe extern "C" {
+        fn fork() -> c_int;
+        fn waitpid(child: c_int, status: *mut c_int, options: c_int) -> c_int;
+        fn _exit(status: c_int) -> !;
+        fn signal(number: c_int, handler: usize) -> usize;
+        fn pthread_kill(thread: c_ulong, number: c_int) -> c_int;
+    }
+
+    /// Two panels, two groups, and the sums of their products.
+    struct Case {
+        a: [Vec<Tile>; 2],
+        b: [Vec<Tile>; 2],
+        sums: [[[i32; LANES]; LANES]; 4],
+    }
+
+    impl Case {
+        /// Random tiles, `depth` of them for each panel and each group.
+        fn new(depth: usize) -> Self {
+            let mut state = 1_u32;
+            let mut line = || {
+                Line([0; LANES].map(|_| {
+                    state = state.wrapping_mul(0x915f_77f5).wrapping_add(1);
+                    state ^ state >> 16
+                }))
+            };
+            let mut tiles = || (0..depth).map(|_| [0; LANES].map(|_| line())).collect();
+            let (a, b): ([Vec<Tile>; 2], [Vec<Tile>; 2]) = ([tiles(), tiles()], [tiles(), tiles()]);
+            let mut sums = [[[0; LANES]; LANES]; 4];
+            for (at, sums) in sums.iter_mut().enumerate() {
+                for (a, b) in a[at / 2].iter().zip(&b[at % 2]) {
+                    for (a, sums) in a.iter().zip(sums.iter_mut()) {
+                        for (x, b) in a.0.iter().zip(b) {
+                            for (y, sum) in b.0.iter().zip(sums.iter_mut()) {
+                                for (&x, &y) in x.to_le_bytes().iter().zip(&y.to_le_bytes()) {
+                                    *sum += i32::from(x) * i32::from(y as i8);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Self { a, b, sums }
+        }
+
+        /// Whether tiles have `times` the right sums.
+        fn is_right(&self, tiles: &[Blank; 4], times: i32) -> bool {
+            // Safety: the first products have filled them.
+            let tiles = unsafe { filled(tiles) };
+            tiles.iter().zip(&self.sums).all(|(tile, sums)| {
+                let mut lines = tile.iter().zip(sums);
+                lines.all(|(line, sums)| {
+                    line.0.iter().zip(sums).all(|(&x, y)| x as i32 == y * times)
+                })
+            })
+        }
+
+        /// Whether the registers of this thread give the right sums. This may run at any time.
+        fn holds(&self) -> bool {
+            let Some(registers) = Registers::new() else {
+                return false;
+            };
+            let ([a0, a1], [b0, b1]) = (&self.a, &self.b);
+            let mut right = true;
+            let mut tiles = [[MaybeUninit::uninit(); LANES]; 4];
+            for times in 1..=2 {
+                registers.add_four([a0, a1], [b0, b1], tiles.each_mut(), times == 1);
+                right &= self.is_right(&tiles, times);
+            }
+            let mut tiles = [[MaybeUninit::uninit(); LANES]; 4];
+            for times in 1..=2 {
+                for ((a, b), sums) in [(a0, b0), (a0, b1), (a1, b0), (a1, b1)]
+                    .into_iter()
+                    .zip(&mut tiles)
+                {
+                    registers.add_one(a, b, sums, times == 1);
+                }
+                right &= self.is_right(&tiles, times);
+            }
+            right
+        }
+    }
+
+    #[test]
+    fn tiles_have_the_right_sums() {
+        for depth in [1, 2, 9] {
+            assert!(!is_allowed() || Case::new(depth).holds(), "{depth}");
+        }
+    }
+
+    /// What the handler of a signal multiplies.
+    static OTHER: OnceLock<Case> = OnceLock::new();
+    static HANDLED: AtomicUsize = AtomicUsize::new(0);
+    static WRONG: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn handler(_: c_int) {
+        if !OTHER.get().is_some_and(Case::holds) {
+            WRONG.fetch_add(1, Ordering::Relaxed);
+        }
+        HANDLED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn signals_can_interrupt_products() {
+        const NUMBER: c_int = 10;
+        static DONE: AtomicBool = AtomicBool::new(false);
+        if !is_allowed() {
+            return;
+        }
+        OTHER.get_or_init(|| Case::new(3));
+        // Safety: the handler does nothing that must not happen at some time.
+        unsafe { signal(NUMBER, handler as extern "C" fn(c_int) as usize) };
+        let worker = thread::spawn(|| {
+            let case = Case::new(100);
+            let mut right = true;
+            while !DONE.load(Ordering::Relaxed) {
+                right &= case.holds();
+            }
+            right
+        });
+        for sent in 1..=1000 {
+            // Safety: the thread runs until `DONE` is set.
+            assert_eq!(unsafe { pthread_kill(worker.as_pthread_t(), NUMBER) }, 0);
+            while HANDLED.load(Ordering::Relaxed) < sent {
+                thread::yield_now();
+            }
+        }
+        DONE.store(true, Ordering::Relaxed);
+        assert!(worker.join().unwrap());
+        assert_eq!(WRONG.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn forked_children_and_older_threads_have_tiles() {
+        let started = Barrier::new(2);
+        let case = Case::new(5);
+        thread::scope(|scope| {
+            let older = scope.spawn(|| {
+                started.wait();
+                !is_allowed() || case.holds()
+            });
+            let allowed = is_allowed();
+            // Safety: the child only multiplies, for which it needs no lock and no more memory.
+            let child = unsafe { fork() };
+            if child == 0 {
+                let right = !allowed || case.holds();
+                // Safety: nothing else runs in the child.
+                unsafe { _exit(c_int::from(!right)) };
+            }
+            started.wait();
+            assert!(older.join().unwrap());
+            let mut status = -1;
+            // Safety: `status` lives longer than the call.
+            assert!(child > 0 && unsafe { waitpid(child, &raw mut status, 0) } == child);
+            assert_eq!(status, 0);
+        });
     }
 }

@@ -51,6 +51,17 @@ impl Digest {
     fn extend(&mut self, ys: &[f64]) {
         ys.iter().for_each(|&y| self.push(y));
     }
+
+    /// Every NaN counts as the same result.
+    fn extend_with_nan(&mut self, ys: &[f64]) {
+        for &y in ys {
+            self.push(if y.is_nan() {
+                f64::MIN_POSITIVE / 3.0
+            } else {
+                y
+            });
+        }
+    }
 }
 
 /// Points of `[lo, hi]`. Every second one is uniform in value. The others are uniform in
@@ -454,6 +465,47 @@ fn scalar_kernels_return_the_recorded_bits() {
         rows.push((name, scalar.0));
     }
     assert_table(SCALAR_BITS, &rows);
+}
+
+/// Both signs of every power of two and of the numbers next to it, of 1.5 times each power, of
+/// the multiples of 1/64 up to 40 and the numbers next to them, and of infinity and NaN.
+///
+/// Zeros, poles, exact results and the limits between two algorithms lie at such numbers.
+fn edges() -> Vec<f64> {
+    let mut xs = vec![f64::INFINITY, f64::NAN];
+    for exponent in 0..0x7ff_u64 {
+        for fraction in [0, 1, 1 << 51, (1 << 52) - 1] {
+            xs.push(f64::from_bits(exponent << 52 | fraction));
+        }
+    }
+    for k in 1..=40 * 64 {
+        let x = f64::from(k) / 64.0;
+        xs.extend([x.next_down(), x, x.next_up()]);
+    }
+    xs.iter().flat_map(|&x| [x, -x]).collect()
+}
+
+const EDGE_BITS: &[(&str, u64)] = &[];
+
+#[test]
+fn scalar_kernels_return_the_recorded_bits_at_the_edges() {
+    let xs = edges();
+    let mut rows = Rows::new();
+    for &(name, kernel, slice, _) in SCALAR_KERNELS {
+        let ys: Vec<f64> = xs.iter().map(|&x| kernel(x)).collect();
+        if let Some(slice) = slice {
+            let mut out = vec![0.0; xs.len()];
+            slice(&xs, &mut out);
+            for ((x, y), z) in xs.iter().zip(&ys).zip(&out) {
+                let same = y.to_bits() == z.to_bits() || y.is_nan() && z.is_nan();
+                assert!(same, "{name}({x:e}): scalar {y:e}, slice {z:e}");
+            }
+        }
+        let mut digest = Digest::new();
+        digest.extend_with_nan(&ys);
+        rows.push((name, digest.0));
+    }
+    assert_table(EDGE_BITS, &rows);
 }
 
 const REDUCTION_BITS: &[(&str, u64)] = &[
@@ -901,6 +953,113 @@ fn functions_of_several_arguments_return_the_recorded_bits() {
         ("simpson_weights_certified", 0x86d9_d29e_6db0_751e),
         ("simpson_sum_certified", 0xc390_03c5_ea74_6741),
     ];
+    assert_table(BITS, &rows);
+}
+
+/// Digest of `f` over all combinations of `N` numbers from every part of the range, with both
+/// signs, zeros, infinities and NaN.
+fn over_corners<const N: usize, const M: usize>(f: impl Fn([f64; N]) -> [f64; M]) -> u64 {
+    let power = |k: i64| f64::from_bits(((1023 + k) as u64) << 52);
+    let sizes = [
+        0.0,
+        5e-324,
+        f64::MIN_POSITIVE,
+        power(-600),
+        power(-53),
+        0.5_f64.next_down(),
+        0.5,
+        1.0,
+        1.0_f64.next_up(),
+        3.0,
+        8.0,
+        power(53),
+        power(600),
+        f64::MAX,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    let values: Vec<f64> = sizes.iter().flat_map(|&x| [x, -x]).collect();
+    let mut digest = Digest::new();
+    for index in 0..values.len().pow(N as u32) {
+        let x = core::array::from_fn(|i| values[index / values.len().pow(i as u32) % values.len()]);
+        digest.extend_with_nan(&f(x));
+    }
+    digest.0
+}
+
+#[test]
+fn functions_of_several_arguments_return_the_recorded_bits_at_the_corners() {
+    let rows = vec![
+        (
+            "atan2_certified",
+            over_corners(|[y, x]| [rg::atan2_certified(y, x)]),
+        ),
+        (
+            "log_add_exp_certified",
+            over_corners(|[a, b]| [rg::log_add_exp_certified(a, b)]),
+        ),
+        (
+            "ln_beta_certified",
+            over_corners(|[a, b]| [rg::ln_beta_certified(a, b)]),
+        ),
+        (
+            "gamma_inc_certified",
+            over_corners(|[a, x]| rg::gamma_inc_certified(a, x).into()),
+        ),
+        (
+            "student_t_sf_certified",
+            over_corners(|[t, nu]| [rg::student_t_sf_certified(t, nu)]),
+        ),
+        (
+            "student_t_quantile_certified",
+            over_corners(|[p, nu]| [rg::student_t_quantile_certified(p, nu)]),
+        ),
+        (
+            "beta_inc_certified",
+            over_corners(|[a, b, x]| rg::beta_inc_certified(a, b, x, 1.0 - x).into()),
+        ),
+        (
+            "beta_quantile_certified",
+            over_corners(|[a, b, p]| rg::beta_quantile_certified(a, b, p, 1.0 - p).into()),
+        ),
+        ("two_sum", over_corners(|[a, b]| rg::two_sum(a, b).into())),
+        ("two_prod", over_corners(|[a, b]| rg::two_prod(a, b).into())),
+        (
+            "two_prod_fma",
+            over_corners(|[a, b]| rg::two_prod_fma(a, b).into()),
+        ),
+        (
+            "exact_fma_ro",
+            over_corners(|[a, b, c]| [rg::exact_fma_ro(a, b, c)]),
+        ),
+        (
+            "comp_horner",
+            over_corners(|[a, b, x]| [rg::comp_horner(&[a, b, a], x)]),
+        ),
+        (
+            "comp_clenshaw",
+            over_corners(|[a, b, x]| [rg::comp_clenshaw(&[a, b, a], x).0]),
+        ),
+        (
+            "solve_quadratic_real",
+            over_corners(|[a, b, c]| {
+                rg::solve_quadratic_real(a, b, c).map_or([f64::NAN; 2], Into::into)
+            }),
+        ),
+        (
+            "kahan_triangle_area",
+            over_corners(|[a, b, c]| [rg::kahan_triangle_area(a, b, c)]),
+        ),
+        (
+            "robust_complex_div",
+            over_corners(|[a, b, c]| rg::robust_complex_div(a, b, c, a).into()),
+        ),
+        (
+            "safe_givens",
+            over_corners(|[f, g]| rg::safe_givens(f, g).into()),
+        ),
+    ];
+    const BITS: &[(&str, u64)] = &[];
     assert_table(BITS, &rows);
 }
 

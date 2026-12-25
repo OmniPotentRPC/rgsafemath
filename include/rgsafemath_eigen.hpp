@@ -23,9 +23,21 @@
 // GCC's optimize("fp-contract=off") attribute (which blocks inlining into -O3
 // callers). Each helper uses rgsafemath::detail::round_barrier plus a
 // function-scoped Clang pragma, matching include/rgsafemath.hpp.
+#if defined(__GNUC__)
+#define RGSAFEMATH_DD64_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define RGSAFEMATH_DD64_COLD __attribute__((cold, noinline))
+#else
+#define RGSAFEMATH_DD64_UNLIKELY(x) (x)
+#define RGSAFEMATH_DD64_COLD
+#endif
+
 namespace rgsafemath {
 
 /// 106-bit IEEE 754 double-double scalar (`hi + lo`, `|lo| <= 0.5 ulp(hi)`).
+///
+/// `+`, `-`, `*` and `/` give the same infinity or NaN as `double`, with `lo == 0`. The error
+/// terms of such a result are `inf - inf`, so each operator tests its result once. That branch
+/// costs less than a mask on the error terms, which adds to the latency of every operation.
 ///
 /// Trivially copyable, 16-byte aligned, zero heap allocation — drop-in scalar
 /// for `Eigen::Matrix<rgsafemath::dd64, Dynamic, Dynamic>`.
@@ -80,6 +92,10 @@ struct alignas(16) dd64 {
         const auto t = two_sum(lo, rhs.lo);
         const auto c = quick_two_sum(s.hi, detail::round_barrier(s.lo + t.hi));
         const auto r = quick_two_sum(c.hi, detail::round_barrier(c.lo + t.lo));
+        if (RGSAFEMATH_DD64_UNLIKELY(!detail::f64_finite(r.hi))) {
+            // `s.hi`, or its overflow when the low parts carry it over. `t.hi` keeps their NaN.
+            return *this = detail::round_barrier(s.hi + s.hi) + t.hi;
+        }
         hi = r.hi;
         lo = r.lo;
         return *this;
@@ -96,25 +112,20 @@ struct alignas(16) dd64 {
         const auto p = two_prod(hi, rhs.hi);
         const double c = std::fma(hi, rhs.lo, std::fma(lo, rhs.hi, p.lo));
         const auto r = quick_two_sum(p.hi, c);
+        if (RGSAFEMATH_DD64_UNLIKELY(!detail::f64_finite(r.hi))) {
+            return *this = detail::round_barrier(p.hi + p.hi) + (lo + rhs.lo);
+        }
         hi = r.hi;
         lo = r.lo;
         return *this;
     }
 
     inline dd64 &operator/=(const dd64 &rhs) noexcept {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-        const double q1 = hi / rhs.hi;
-        const dd64 r1 = (*this) - rhs * dd64(q1);
-        const double q2 = r1.hi / rhs.hi;
-        const dd64 r2 = r1 - rhs * dd64(q2);
-        const double q3 = r2.hi / rhs.hi;
-        const auto s = quick_two_sum(q1, q2);
-        const auto res = two_sum(s.hi, detail::round_barrier(s.lo + q3));
-        hi = res.hi;
-        lo = res.lo;
-        return *this;
+        const dd64 r = quotient(*this, rhs);
+        if (RGSAFEMATH_DD64_UNLIKELY(!detail::f64_finite(r.hi))) {
+            return *this = div_special(*this, rhs);
+        }
+        return *this = r;
     }
 
     friend inline dd64 operator+(dd64 a, const dd64 &b) noexcept {
@@ -156,7 +167,51 @@ struct alignas(16) dd64 {
     friend inline std::ostream &operator<<(std::ostream &os, const dd64 &v) {
         return os << (v.hi + v.lo);
     }
+
+private:
+    /// `a - b q` for a finite result.
+    static inline EftPair remainder(const EftPair &a, const dd64 &b, double q) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        const auto p = two_prod(b.hi, q);
+        const auto m = quick_two_sum(p.hi, std::fma(b.lo, q, p.lo));
+        const auto s = two_sum(a.hi, -m.hi);
+        const auto t = two_sum(a.lo, -m.lo);
+        const auto c = quick_two_sum(s.hi, detail::round_barrier(s.lo + t.hi));
+        return quick_two_sum(c.hi, detail::round_barrier(c.lo + t.lo));
+    }
+
+    /// `a / b`, where `hi` is not finite if a step overflowed or an operand is not finite.
+    static inline dd64 quotient(const dd64 &a, const dd64 &b) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        const double q1 = a.hi / b.hi;
+        const auto r1 = remainder({a.hi, a.lo}, b, q1);
+        const double q2 = r1.hi / b.hi;
+        const auto r2 = remainder(r1, b, q2);
+        const double q3 = r2.hi / b.hi;
+        const auto s = quick_two_sum(q1, q2);
+        const auto r = two_sum(s.hi, detail::round_barrier(s.lo + q3));
+        return {r.hi, r.lo};
+    }
+
+    RGSAFEMATH_DD64_COLD static dd64 div_special(dd64 a, dd64 b) noexcept {
+        if (!detail::f64_finite(a.lo) || !detail::f64_finite(b.lo)) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        const double q = detail::round_barrier(a.hi / b.hi);
+        if (!detail::f64_finite(q) || !detail::f64_finite(b.hi)) return q;
+        // The quotient is finite, but `q b` overflowed.
+        const dd64 half = quotient({0.5 * a.hi, 0.5 * a.lo}, b);
+        const double hi = detail::round_barrier(2.0 * half.hi);
+        return detail::f64_finite(hi) ? dd64(hi, 2.0 * half.lo) : dd64(hi);
+    }
 };
+
+#undef RGSAFEMATH_DD64_UNLIKELY
+#undef RGSAFEMATH_DD64_COLD
 
 static_assert(std::is_trivially_copyable_v<dd64>, "dd64 must be trivially copyable");
 static_assert(sizeof(dd64) == 16, "dd64 must occupy 16 bytes");
@@ -168,12 +223,17 @@ inline bool isfinite(const dd64 &x) noexcept { return detail::f64_finite(x.hi) &
 inline bool isinf(const dd64 &x) noexcept { return detail::f64_inf(x.hi); }
 inline bool isnan(const dd64 &x) noexcept { return detail::f64_nan(x.hi) || detail::f64_nan(x.lo); }
 
+/// Square root to 106 bits. NaN below zero, and infinity for infinity.
 inline dd64 sqrt(const dd64 &x) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     if (x.hi <= 0.0) {
         return x.hi == 0.0 ? dd64(0.0) : dd64(std::numeric_limits<double>::quiet_NaN());
+    }
+    // The Newton step below would subtract infinities.
+    if (detail::f64_inf(x.hi)) {
+        return x;
     }
     const double s0 = std::sqrt(x.hi);
     // One Newton-Heron refinement step doubles 53 bits -> full 106 bits!
@@ -196,8 +256,21 @@ struct alignas(16) Interval {
     constexpr Interval(int x) noexcept : lo(static_cast<double>(x)), hi(static_cast<double>(x)) {}
 
     [[nodiscard]] constexpr double width() const noexcept { return hi - lo; }
-    [[nodiscard]] constexpr double mid() const noexcept { return 0.5 * (lo + hi); }
+    /// Midpoint, finite for finite ends. Large ends are halved first, so that their sum cannot overflow.
+    [[nodiscard]] constexpr double mid() const noexcept {
+        constexpr double big = 0.5 * std::numeric_limits<double>::max();
+        if (lo > big || lo < -big || hi > big || hi < -big) {
+            return 0.5 * lo + 0.5 * hi;
+        }
+        return 0.5 * (lo + hi);
+    }
     [[nodiscard]] constexpr bool contains(double x) const noexcept { return lo <= x && x <= hi; }
+    /// `true` if an end is NaN. `std::min` and `std::max` drop a NaN, so functions that use them
+    /// check this first and return `nan()`.
+    [[nodiscard]] bool has_nan() const noexcept { return detail::f64_nan(lo) || detail::f64_nan(hi); }
+    [[nodiscard]] static constexpr Interval nan() noexcept {
+        return {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
+    }
 
     static inline double down(double x) noexcept {
         return std::nextafter(x, -std::numeric_limits<double>::infinity());
@@ -216,6 +289,7 @@ struct alignas(16) Interval {
         return {down(a.lo - b.hi), up(a.hi - b.lo)};
     }
     friend inline Interval operator*(const Interval &a, const Interval &b) noexcept {
+        if (a.has_nan() || b.has_nan()) return nan();
         const double p1 = a.lo * b.lo;
         const double p2 = a.lo * b.hi;
         const double p3 = a.hi * b.lo;
@@ -223,6 +297,7 @@ struct alignas(16) Interval {
         return {down(std::min({p1, p2, p3, p4})), up(std::max({p1, p2, p3, p4}))};
     }
     friend inline Interval operator/(const Interval &a, const Interval &b) noexcept {
+        if (a.has_nan() || b.has_nan()) return nan();
         if (b.lo <= 0.0 && b.hi >= 0.0) {
             return {-std::numeric_limits<double>::infinity(),
                     std::numeric_limits<double>::infinity()};
@@ -260,11 +335,14 @@ struct alignas(16) Interval {
 };
 
 inline Interval abs(const Interval &x) noexcept {
+    if (x.has_nan()) return Interval::nan();
     if (x.lo >= 0.0) return x;
     if (x.hi <= 0.0) return {-x.hi, -x.lo};
     return {0.0, std::max(-x.lo, x.hi)};
 }
+/// Square roots of the nonnegative numbers in `x`. NaN if `x` has none.
 inline Interval sqrt(const Interval &x) noexcept {
+    if (x.has_nan() || x.hi < 0.0) return Interval::nan();
     return {Interval::down(std::sqrt(std::max(0.0, x.lo))),
             Interval::up(std::sqrt(std::max(0.0, x.hi)))};
 }
@@ -660,7 +738,8 @@ inline Eigen::MatrixXd exact_gemm(
     return out;
 }
 
-/// Zero-copy column-major in-place Ruiz equilibration returning `(dr, dc)`.
+/// Zero-copy column-major in-place Ruiz equilibration returning `(dr, dc)`. A matrix with a NaN
+/// or an infinity gives NaN in `a`, `dr` and `dc`.
 inline std::pair<Eigen::VectorXd, Eigen::VectorXd> ruiz_equilibrate(
     Eigen::MatrixXd &a, std::size_t max_iters = 64, double tol = 1e-12) {
     Eigen::VectorXd dr(a.rows());

@@ -191,6 +191,14 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `BayesianDispatcher::from_topology` is the same as `BayesianDispatcher::new`, because the topology no longer changes the start.
 
 ### Fixed
+- `Interval::widen` encloses the exact result of one operation also when that result underflowed or overflowed.
+  `widen(1e-200 * 1e-200)` was `[0, 0]` and is `[0, 5e-324]`.
+  `widen(f64::MAX + f64::MAX)` was `[inf, inf]` and is `[f64::MAX, inf]`.
+  A zero that is exact gets the wider interval too, so use `Interval::point` for an exact value.
+- The bounds of `goal_cert_gp_posterior` and `goal_cert_pcg_refine` cover a residual that underflowed to zero.
+  They took it for an exact zero, and could return an interval of zero width beside the true mean.
+- The bound of `comp_clenshaw` covers underflow.
+  It was zero for subnormal coefficients whose value was rounded.
 - The WebAssembly build compiles again.
   The norm window caps the length at `2^40` in 64 bits.
 - The C++ header test runs on a CPU without AVX or FMA.
@@ -220,6 +228,27 @@ All notable changes to `rgsafemath` will be documented in this file.
   That was a NaN.
 - **Incomplete beta function of tiny parameters (`statistics`):**
   - `beta_inc_certified` keeps the digits of a tail that is small because a parameter is below about `3e-275`. Products in the subnormal range cost it some of them, and for the smallest parameters the tail was negative.
+- `sqrt`, `abs`, `*` and `/` of a C++ `Interval` with a NaN end return NaN.
+  They dropped the NaN and returned an interval of numbers.
+- `Interval::midpoint` and the C++ `Interval::mid` stay finite for large ends.
+  The C++ comparisons use `mid`, so they order large intervals again.
+- `ErrorClass::rel_bound` uses the full 64-bit count on a 32-bit target.
+  It dropped the high half, and a count of `2^32` had a bound of zero.
+- The backward error of `spd_solve_refine` and `max_rel_residual` of the
+  generalized eigenproblem are zero only for an exact zero residual.
+  They were also zero for a residual that underflowed.
+- The variances of `WelfordState` and the `m2` of `chan_merge` keep a NaN.
+  They turned it into zero.
+- The C++ `sqrt` of an `Interval` below zero is NaN.
+  It was a tiny interval around zero.
+- The C++ `sqrt(dd64)` of infinity is infinity. It was NaN.
+- `mgs2_reorthogonalize` returns NaN for a column with a NaN or an infinity and for every column after it.
+  It returned zero for that column without a warning.
+  It also keeps the direction of a finite column whose norm overflows or is subnormal.
+- `ruiz_equilibrate` returns NaN for a matrix with a NaN or an infinity.
+  It ignored a NaN and returned scales for the other entries.
+- `+`, `-`, `*` and `/` of the C++ `dd64` return infinity for an infinite operand and for an overflow, and zero for a finite value over infinity.
+  They returned NaN. Finite results keep their bits.
 
 ## [0.13.0] - 2026-12-24
 

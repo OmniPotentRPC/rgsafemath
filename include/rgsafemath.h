@@ -453,6 +453,8 @@ int8_t rgsafemath_exact_sum_sign(const double *xs, size_t n);
 double rgsafemath_fab_sum(const double *xs, size_t n, size_t block_size);
 int32_t rgsafemath_welford_variance_pop(
     const double *xs, size_t n, double *out_mean, double *out_var);
+/* A matrix with a NaN or an infinity has no equilibration. a, out_dr and out_dc are then all
+ * NaN, and the status is RGSAFEMATH_OK. */
 int32_t rgsafemath_ruiz_equilibrate(
     double *a, size_t m, size_t n, size_t max_iters, double tol, double *out_dr, double *out_dc);
 int32_t rgsafemath_ruiz_equilibrate_cm(
@@ -466,6 +468,8 @@ int32_t rgsafemath_robust_complex_div(
     double ar, double ai, double br, double bi, double *out_re, double *out_im);
 int32_t rgsafemath_safe_givens(
     double f, double g, double *out_c, double *out_s, double *out_r);
+/* Returns the rank. A column with a NaN or an infinity and every column after it are all NaN, and
+ * the rank counts only the columns before them. */
 size_t rgsafemath_mgs2_reorthogonalize(double *q, size_t m, size_t k);
 
 /* Certified symmetric GEV refinement and equilibrated SPD iterative refinement.

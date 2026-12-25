@@ -14,6 +14,7 @@
 use core::ops::{Add, Div, Mul, Neg, Range, Sub};
 
 use crate::eft::{fma_f64, two_prod_fma};
+use crate::shared::for_numbers;
 
 pub(crate) mod packed;
 pub(crate) mod raised;
@@ -468,9 +469,10 @@ where
     map_scalar::<D, 1>(xs, &mut [out], 0..xs.len());
 }
 
-/// [`map_slice_switch`] over chunks on the thread pool.
+/// [`map_slice_switch`] with the same bits. Threads of the pool share a slice that takes long.
 ///
-/// Without feature `par`, or for a short slice, this is the serial switch.
+/// # Panics
+/// If the slices differ in length.
 #[inline]
 pub(crate) fn map_switch_parallel<A, B, C, D>(xs: &[f64], out: &mut [f64])
 where
@@ -479,19 +481,10 @@ where
     C: Kernel<1>,
     D: Kernel<1>,
 {
-    #[cfg(feature = "par")]
-    {
-        if xs.len() >= 4096 {
-            use rayon::prelude::*;
-            let threads = rayon::current_num_threads().max(1);
-            let chunk = (xs.len() / threads).max(256);
-            xs.par_chunks(chunk)
-                .zip(out.par_chunks_mut(chunk))
-                .for_each(|(a, b)| map_slice_switch::<A, B, C, D>(a, b));
-            return;
-        }
-    }
-    map_slice_switch::<A, B, C, D>(xs, out);
+    assert!(xs.len() == out.len(), "slice lengths differ");
+    for_numbers(out, |at, out| {
+        map_slice_switch::<A, B, C, D>(&xs[at..][..out.len()], out);
+    });
 }
 
 /// Checks that `F` covers the arguments that are `inside` and no others, and that a slice
@@ -555,25 +548,16 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
     map_scalar::<F, OUT>(xs, &mut outs, 0..xs.len());
 }
 
-/// [`map_slice`] over chunks on the thread pool.
+/// [`map_slice`] with the same bits. Threads of the pool share a slice that takes long.
 ///
-/// Without feature `par`, or for a short slice, this is [`map_slice`].
-/// The chunks do not overlap, so the bits match the serial slice.
+/// # Panics
+/// If the slices differ in length.
 #[inline]
 pub(crate) fn map_slice_parallel<F: Kernel<1>>(xs: &[f64], out: &mut [f64]) {
-    #[cfg(feature = "par")]
-    {
-        if xs.len() >= 4096 {
-            use rayon::prelude::*;
-            let threads = rayon::current_num_threads().max(1);
-            let chunk = (xs.len() / threads).max(256);
-            xs.par_chunks(chunk)
-                .zip(out.par_chunks_mut(chunk))
-                .for_each(|(a, b)| map_slice::<F, 1>(a, [b]));
-            return;
-        }
-    }
-    map_slice::<F, 1>(xs, [out]);
+    assert!(xs.len() == out.len(), "slice lengths differ");
+    for_numbers(out, |at, out| {
+        map_slice::<F, 1>(&xs[at..][..out.len()], [out]);
+    });
 }
 
 /// Writes `F` back into `buf`. Each vector is loaded before it is stored.

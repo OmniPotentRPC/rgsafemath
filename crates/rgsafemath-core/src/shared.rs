@@ -3,27 +3,64 @@
 
 //! Loops that threads of the rayon pool join while they run.
 //!
-//! The calling thread starts at once, and each thread takes some of the remaining rows until
+//! The calling thread starts at once, and each thread takes some of the remaining tasks until
 //! there are none. The caller waits for the threads that have joined, but not for one that has
 //! yet to wake up. A thread that comes too late finds the loop closed and leaves. The threads of
 //! the pool can therefore be asleep, busy, or gone, as they are in a forked child process.
 
-/// Expected time in nanoseconds from which threads of the pool share a loop. A sleeping thread
-/// takes a few microseconds to wake up on a desktop, and up to about a hundred on a server. The
-/// unit tests share much shorter loops.
 #[cfg(feature = "par")]
-const SHARED_NS: f64 = if cfg!(test) { 2e3 } else { 4e4 };
+use core::ops::Range;
+#[cfg(feature = "par")]
+use core::sync::atomic::AtomicUsize;
+#[cfg(feature = "par")]
+use place::update;
 
-/// Expected time for each thread of a shared loop. Several threads wake up together and take
-/// hardly longer than one, so this is much less than [`SHARED_NS`].
+#[cfg(feature = "par")]
+mod place;
+#[cfg(feature = "par")]
+mod team;
+
+/// What [`place`] shares between threads. A model of all its interleavings has other types.
+#[cfg(feature = "par")]
+mod sync {
+    pub(super) use core::hint::spin_loop;
+    pub(super) use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+    pub(super) use std::sync::{Condvar, Mutex};
+
+    /// A thread waits so many turns for others before it goes to sleep.
+    pub(super) const TURNS: usize = 200;
+}
+
+/// Expected time in nanoseconds from which a loop wakes up threads of the pool. That takes them a
+/// few microseconds on a desktop, and about twenty on a server. Threads that are awake share
+/// shorter loops, too. The limits of the unit tests are much lower.
+#[cfg(feature = "par")]
+const WAKE_NS: f64 = if cfg!(test) { 2e3 } else { 4e4 };
+
+/// Expected time for each thread that a loop wakes up. It costs the calling thread a few
+/// microseconds to do so.
+#[cfg(feature = "par")]
+const WOKEN_NS: f64 = if cfg!(test) { 1e3 } else { 1e4 };
+
+/// Expected time for each thread of a shared loop.
 #[cfg(feature = "par")]
 const THREAD_NS: f64 = if cfg!(test) { 1e3 } else { 5e3 };
+
+/// Expected time for the shortest part of a loop, so that threads do not take parts more often
+/// than their caches can pass the counter on.
+#[cfg(feature = "par")]
+const PART_NS: f64 = if cfg!(test) { 0.0 } else { 1e3 };
 
 /// Threads for a loop that is expected to take `ns` nanoseconds.
 pub(crate) fn threads(ns: f64) -> usize {
     #[cfg(feature = "par")]
-    if ns >= SHARED_NS {
-        return rayon::current_num_threads().min((ns / THREAD_NS) as usize);
+    if ns >= 2.0 * THREAD_NS {
+        let most = if ns < WAKE_NS {
+            1 + team::awake()
+        } else {
+            rayon::current_num_threads()
+        };
+        return most.min((ns / THREAD_NS) as usize);
     }
     #[cfg(not(feature = "par"))]
     let _ = ns;
@@ -40,192 +77,132 @@ pub(crate) fn for_rows<T: Send, S>(
     init: impl Fn() -> S + Sync,
     row: impl Fn(&mut S, usize, &mut [T]) + Sync,
 ) {
+    share(threads(ns), ns, out, n, init, each_row(n, row));
+}
+
+/// [`for_rows`] with `most` threads at most. Every row is worth a part of its own.
+pub(crate) fn for_rows_on<T: Send, S>(
+    most: usize,
+    out: &mut [T],
+    n: usize,
+    init: impl Fn() -> S + Sync,
+    row: impl Fn(&mut S, usize, &mut [T]) + Sync,
+) {
+    let ns = f64::INFINITY;
+    share(threads(ns).min(most), ns, out, n, init, each_row(n, row));
+}
+
+fn each_row<T, S>(
+    n: usize,
+    row: impl Fn(&mut S, usize, &mut [T]) + Sync,
+) -> impl Fn(&mut S, usize, &mut [T]) + Sync {
+    move |scratch, first, part| {
+        for (i, out) in part.chunks_mut(n).enumerate() {
+            row(scratch, first + i, out);
+        }
+    }
+}
+
+/// Runs `map` on parts of `out`, with the index where each of them begins. All parts but the last
+/// have a multiple of `n` elements. `ns` is the expected time of all of them.
+pub(crate) fn for_parts<T: Send>(
+    out: &mut [T],
+    n: usize,
+    ns: f64,
+    map: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let map = |(): &mut (), first: usize, part: &mut [T]| map(first * n, part);
+    share(threads(ns), ns, out, n, || (), map);
+}
+
+/// [`for_parts`] for a function of numbers that takes an unknown time. The calling thread
+/// measures it on the first of them.
+pub(crate) fn for_numbers(out: &mut [f64], map: impl Fn(usize, &mut [f64]) + Sync) {
+    // They take much longer than a look at the clock.
+    #[cfg(feature = "par")]
+    const FIRST: usize = 128;
+    #[cfg(feature = "par")]
+    if out.len() >= 32 * FIRST && threads(f64::INFINITY) > 1 {
+        let start = std::time::Instant::now();
+        let (first, rest) = out.split_at_mut(FIRST);
+        map(0, first);
+        let ns = start.elapsed().as_nanos() as f64 * (rest.len() as f64 / FIRST as f64);
+        return for_parts(rest, FIRST / 2, ns, |at, part| map(FIRST + at, part));
+    }
+    map(0, out);
+}
+
+/// Runs `work` on parts of `out` that have whole rows of `n` elements, with the index of the
+/// first row.
+fn share<T: Send, S>(
+    threads: usize,
+    ns: f64,
+    out: &mut [T],
+    n: usize,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, &mut [T]) + Sync,
+) {
     if out.is_empty() {
         return;
     }
     #[cfg(feature = "par")]
     {
-        use std::sync::{Mutex, PoisonError};
-        let rows = out.len().div_ceil(n);
-        let threads = threads(ns).min(rows);
+        let (len, rows) = (out.len(), out.len().div_ceil(n));
+        let threads = threads.min(rows);
         if threads > 1 {
-            let some = rows.div_ceil(8 * threads);
-            let parts = Mutex::new(out.chunks_mut(some * n).enumerate());
-            team::run(threads - 1, &|| {
+            let least = (rows as f64 * (PART_NS / ns)) as usize;
+            // Part of the rows that are left. The last parts are short, so all threads end
+            // together, also when some of them are slower or have come late.
+            let end = |first: usize| {
+                let left = rows - first;
+                first + left.div_ceil(2 * threads).max(least).min(left)
+            };
+            let take = |first: usize| (first < rows).then(|| end(first));
+            let next = Line(AtomicUsize::new(0));
+            let out = Shared(out.as_mut_ptr());
+            let woken = if ns < WAKE_NS {
+                0
+            } else {
+                (ns / WOKEN_NS) as usize
+            };
+            return team::run(threads - 1, woken, &|| {
                 let mut scratch = None;
-                loop {
-                    let part = parts.lock().unwrap_or_else(PoisonError::into_inner).next();
-                    let Some((at, part)) = part else { return };
-                    let scratch = scratch.get_or_insert_with(&init);
-                    for (i, r) in part.chunks_mut(n).enumerate() {
-                        row(scratch, at * some + i, r);
-                    }
+                while let Some(first) = update(&next.0, take) {
+                    let part = first * n..(end(first) * n).min(len);
+                    // Safety: the counter gives these rows to this thread alone.
+                    let part = unsafe { out.part(part) };
+                    work(scratch.get_or_insert_with(&init), first, part);
                 }
             });
-            return;
         }
     }
     #[cfg(not(feature = "par"))]
-    let _ = ns;
-    let mut scratch = init();
-    for (i, r) in out.chunks_mut(n).enumerate() {
-        row(&mut scratch, i, r);
-    }
+    let _ = (threads, ns);
+    work(&mut init(), 0, out);
 }
+
+/// The output of a loop, which its threads write in parts.
+#[cfg(feature = "par")]
+struct Shared<T>(*mut T);
+
+// Safety: a thread gets elements to write with [`Shared::part`] only, and nobody else has them.
+#[cfg(feature = "par")]
+unsafe impl<T: Send> Sync for Shared<T> {}
 
 #[cfg(feature = "par")]
-mod team {
-    use crate::environment::in_default;
-    use alloc::{boxed::Box, sync::Arc};
-    use core::any::Any;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-    use std::sync::{Mutex, PoisonError};
-    use std::thread::{self, Thread};
-
-    type Panic = Box<dyn Any + Send>;
-
-    /// Set in [`Team::inside`] when no further helper may join.
-    const CLOSED: usize = 1;
-    /// A helper in [`Team::inside`].
-    const HELPER: usize = 2;
-
-    /// The calling thread waits so many turns for the last helpers before it goes to sleep. They
-    /// have less than one part of the loop left.
-    const TURNS: usize = 200;
-
-    /// Jobs that wait in the pools and have not found out whether their loop is still open. A
-    /// pool without a free thread leaves them there, so there is a limit.
-    static WAITING: AtomicUsize = AtomicUsize::new(0);
-    const MOST_WAITING: usize = 4096;
-
-    /// Replaces `count` with `next` of it, and tells whether there was one.
-    fn update(count: &AtomicUsize, next: impl Fn(usize) -> Option<usize>) -> bool {
-        let mut now = count.load(Ordering::Relaxed);
-        while let Some(new) = next(now) {
-            match count.compare_exchange_weak(now, new, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => return true,
-                Err(other) => now = other,
-            }
-        }
-        false
-    }
-
-    /// The threads of a loop.
-    struct Team {
-        /// The `&W` of the calling thread, which is borrowed until the loop is closed and the
-        /// last helper has left.
-        work: *const (),
-        /// Calls it.
-        call: unsafe fn(*const ()),
-        /// [`HELPER`] for every helper that has joined and has not left, and [`CLOSED`].
-        inside: AtomicUsize,
-        /// Helpers that nobody has asked for yet.
-        wanted: AtomicUsize,
-        caller: Thread,
-        panic: Mutex<Option<Panic>>,
-    }
-
-    // Safety: `work` points to a `Sync` value, and the other fields can be shared.
-    unsafe impl Send for Team {}
-    unsafe impl Sync for Team {}
-
-    impl Team {
-        /// Asks for two more helpers. Each of them asks for two again, so that no thread spends
-        /// much time on waking up others.
-        fn ask(self: &Arc<Self>) {
-            for _ in 0..2 {
-                let closed = self.inside.load(Ordering::Relaxed) & CLOSED != 0;
-                if closed || !update(&self.wanted, |wanted| wanted.checked_sub(1)) {
-                    return;
-                }
-                if WAITING.fetch_add(1, Ordering::Relaxed) >= MOST_WAITING {
-                    WAITING.fetch_sub(1, Ordering::Relaxed);
-                    return;
-                }
-                let team = Arc::clone(self);
-                rayon::spawn(move || {
-                    WAITING.fetch_sub(1, Ordering::Relaxed);
-                    team.help();
-                });
-            }
-        }
-
-        /// Joins the calling thread unless it is done.
-        fn help(self: Arc<Self>) {
-            if !update(&self.inside, |inside| {
-                (inside & CLOSED == 0).then_some(inside + HELPER)
-            }) {
-                return;
-            }
-            let done = catch_unwind(AssertUnwindSafe(|| {
-                self.ask();
-                // The thread can have the environment of the one that has started the pool.
-                // Safety: the calling thread keeps `work` until this helper has left.
-                in_default(|| unsafe { (self.call)(self.work) });
-            }));
-            if let Err(panic) = done {
-                *self.panic.lock().unwrap_or_else(PoisonError::into_inner) = Some(panic);
-            }
-            if self.inside.fetch_sub(HELPER, Ordering::Release) == HELPER | CLOSED {
-                self.caller.unpark();
-            }
-        }
-
-        /// Lets nobody else in, and waits until all helpers have left.
-        fn close(&self) {
-            self.inside.fetch_or(CLOSED, Ordering::Relaxed);
-            let mut turns = 0;
-            while self.inside.load(Ordering::Acquire) != CLOSED {
-                if turns < TURNS {
-                    turns += 1;
-                    core::hint::spin_loop();
-                } else {
-                    thread::park();
-                }
-            }
-        }
-    }
-
-    /// Closes the loop, also when the calling thread panics.
-    struct Close<'a>(&'a Team);
-
-    impl Drop for Close<'_> {
-        fn drop(&mut self) {
-            self.0.close();
-        }
-    }
-
-    /// Runs `work` on this thread, and on as many as `helpers` threads of the pool that join in
-    /// before it returns. `work` returns when nothing is left to do.
-    pub(super) fn run<W: Fn() + Sync>(helpers: usize, work: &W) {
-        unsafe fn call<W: Fn()>(work: *const ()) {
-            // Safety: `run` made the pointer from a `&W`, and [`Team::help`] keeps to its
-            // lifetime.
-            unsafe { (*work.cast::<W>())() }
-        }
-        let team = Arc::new(Team {
-            work: core::ptr::from_ref(work).cast(),
-            call: call::<W>,
-            inside: AtomicUsize::new(0),
-            wanted: AtomicUsize::new(helpers),
-            caller: thread::current(),
-            panic: Mutex::new(None),
-        });
-        let close = Close(&team);
-        team.ask();
-        work();
-        drop(close);
-        let panic = team
-            .panic
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(panic) = panic {
-            resume_unwind(panic);
-        }
+impl<T> Shared<T> {
+    /// # Safety
+    /// The elements exist, and nobody else uses them.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn part(&self, part: Range<usize>) -> &mut [T] {
+        unsafe { core::slice::from_raw_parts_mut(self.0.add(part.start), part.len()) }
     }
 }
+
+/// A counter that shares its cache line with nothing else. Two lines are fetched together.
+#[cfg(feature = "par")]
+#[repr(align(128))]
+struct Line(AtomicUsize);
 
 #[cfg(all(test, feature = "par"))]
 mod tests {
@@ -233,7 +210,7 @@ mod tests {
     use alloc::{sync::Arc, vec, vec::Vec};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Barrier, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Long enough for every thread of the pool.
     const LONG: f64 = 1e9;
@@ -257,6 +234,88 @@ mod tests {
                 assert!(out.iter().enumerate().all(|(at, &x)| x == at / n + 1));
             }
         }
+    }
+
+    #[test]
+    fn parts_cover_the_output_once() {
+        for len in [0, 1, 64, 4095, 4096, 10_003] {
+            let mut out = vec![0.0; len];
+            let map = |at: usize, part: &mut [f64]| {
+                assert!(at % 64 == 0 && (part.len() % 64 == 0 || at + part.len() == len));
+                for (i, x) in part.iter_mut().enumerate() {
+                    *x += (at + i + 1) as f64;
+                }
+            };
+            for_parts(&mut out, 64, LONG, map);
+            for_numbers(&mut out, map);
+            assert!(
+                out.iter()
+                    .enumerate()
+                    .all(|(at, &x)| x == 2.0 * (at + 1) as f64)
+            );
+        }
+    }
+
+    /// Threads stay awake between the loops of some callers, come late to those of others, and
+    /// belong to different pools.
+    #[test]
+    fn loops_of_several_callers_do_not_mix() {
+        let rounds = if cfg!(miri) { 10 } else { 3000 };
+        let caller = |seed: usize| {
+            for round in 0..rounds {
+                let (len, n) = (1 + (31 * seed + 7 * round) % 97, 1 + round % 3);
+                let mut out = vec![0; len];
+                for_rows(&mut out, n, LONG, || (), |(), i, row| row.fill(round + i));
+                assert!(out.iter().enumerate().all(|(at, &x)| x == round + at / n));
+                if round % 100 == 0 {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build();
+        std::thread::scope(|scope| {
+            for seed in 0..4 {
+                scope.spawn(move || caller(seed));
+            }
+            pool.unwrap().install(|| caller(4));
+        });
+    }
+
+    /// A child has none of the threads that its parent has started.
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "a process cannot fork there")]
+    #[test]
+    fn a_loop_ends_in_a_forked_child() {
+        const NO_WAIT: i32 = 1;
+        const KILL: i32 = 9;
+        unsafe extern "C" {
+            fn fork() -> i32;
+            fn waitpid(child: i32, status: *mut i32, options: i32) -> i32;
+            fn kill(child: i32, signal: i32) -> i32;
+            fn _exit(status: i32) -> !;
+        }
+        let mut out = vec![0; 1000];
+        let mut runs = |times: usize| {
+            for_rows(&mut out, 1, LONG, || (), |(), i, row| row[0] += i);
+            out.iter().enumerate().all(|(i, &x)| x == times * i)
+        };
+        assert!(runs(1));
+        // Safety: the loop neither allocates nor waits for a lock, so the child can run it.
+        let child = unsafe { fork() };
+        if child == 0 {
+            unsafe { _exit(i32::from(!runs(2))) };
+        }
+        assert!(child > 0);
+        let (start, mut status) = (Instant::now(), 0);
+        while unsafe { waitpid(child, &mut status, NO_WAIT) } == 0 {
+            if start.elapsed() > Duration::from_secs(20) {
+                unsafe { kill(child, KILL) };
+                unsafe { waitpid(child, &mut status, 0) };
+                panic!("the loop of the child does not end");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(status, 0);
     }
 
     /// The pool is as good as gone while each of its threads waits for this test.

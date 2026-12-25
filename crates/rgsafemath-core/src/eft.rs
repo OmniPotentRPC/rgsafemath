@@ -552,6 +552,13 @@ pub fn exact_fma_ro(a: f64, b: f64, c: f64) -> f64 {
     y
 }
 
+/// `sum + comp`, or `sum` alone where it is not finite. An infinity has the error NaN, which
+/// would turn the infinity of plain arithmetic into a NaN.
+#[inline(always)]
+pub(crate) fn compensated(sum: f64, comp: f64) -> f64 {
+    if sum.is_finite() { sum + comp } else { sum }
+}
+
 /// Running Ogita--Rump--Oishi `Sum2` compensated accumulator.
 ///
 /// Maintains `(sum, comp)` such that `sum + comp` approximates the exact sum
@@ -625,15 +632,24 @@ impl Sum2 {
     }
 
     /// Final compensated value `fl(sum + comp)`.
+    ///
+    /// A sum that is not finite is returned as it is, which is the infinity or NaN of plain
+    /// arithmetic. The errors of such a sum are no numbers.
     #[inline(always)]
     pub fn value(&self) -> f64 {
-        self.sum + self.comp
+        compensated(self.sum, self.comp)
     }
 
     /// Normalized `(hi, lo)` pair from `two_sum(sum, comp)`.
+    ///
+    /// The low part of a sum that is not finite is zero.
     #[inline(always)]
     pub fn normalized(&self) -> (f64, f64) {
-        two_sum(self.sum, self.comp)
+        if self.sum.is_finite() {
+            two_sum(self.sum, self.comp)
+        } else {
+            (self.sum, 0.0)
+        }
     }
 
     /// Raw running sum component.
@@ -705,13 +721,16 @@ impl Neumaier {
     #[inline(always)]
     pub fn merge(&mut self, other: Self) {
         self.add(other.sum);
-        self.add(other.comp);
+        // The errors of a sum that is not finite are no numbers.
+        if other.sum.is_finite() {
+            self.add(other.comp);
+        }
     }
 
-    /// Final compensated total `fl(sum + comp)`.
+    /// Final compensated total `fl(sum + comp)`, or the sum alone where it is not finite.
     #[inline(always)]
     pub fn total(&self) -> f64 {
-        self.sum + self.comp
+        compensated(self.sum, self.comp)
     }
 }
 
@@ -780,7 +799,7 @@ unsafe fn dot2_seq_fma(x: &[f64], y: &[f64]) -> f64 {
         sum = s;
         comp += q + r;
     }
-    sum + comp
+    compensated(sum, comp)
 }
 
 /// `Dot2` using Dekker's non-FMA two-product.
@@ -1192,7 +1211,7 @@ unsafe fn dot2_canonical_fma(x: &[f64], y: &[f64]) -> f64 {
         comp += q + r;
         i += 1;
     }
-    sum + comp
+    compensated(sum, comp)
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -1540,7 +1559,7 @@ unsafe fn dot2_avx2_fma(x: &[f64], y: &[f64]) -> f64 {
         comp += q + r;
         i += 1;
     }
-    sum + comp
+    compensated(sum, comp)
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -1634,7 +1653,7 @@ unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
         comp += q + r;
         i += 1;
     }
-    sum + comp
+    compensated(sum, comp)
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -1861,6 +1880,19 @@ pub fn sum_k(values: &[f64], k: usize) -> f64 {
     for &x in &work[1..] {
         total += x;
     }
+    finite_or(total, || sum_plain(values))
+}
+
+/// `total`, or the result of plain arithmetic if neither of the two is finite. The errors of a
+/// sum that is not finite are no numbers.
+#[inline]
+fn finite_or(total: f64, plain: impl FnOnce() -> f64) -> f64 {
+    if !total.is_finite() {
+        let plain = plain();
+        if !plain.is_finite() {
+            return plain;
+        }
+    }
     total
 }
 
@@ -1883,7 +1915,7 @@ pub fn dot_k(x: &[f64], y: &[f64], k: usize) -> f64 {
         terms.push(p);
         terms.push(e);
     }
-    sum_k(&terms, k)
+    finite_or(sum_k(&terms, k), || dot_plain(x, y))
 }
 
 // ============================================================================
@@ -2091,7 +2123,7 @@ pub fn gemv_dot2_colmajor(a_cm: &[f64], m: usize, k: usize, x: &[f64], out: &mut
 
         let dst = &mut out[i0..i0 + len];
         for idx in 0..len {
-            dst[idx] = s[idx] + c[idx];
+            dst[idx] = compensated(s[idx], c[idx]);
         }
         i0 += len;
     }
@@ -2242,7 +2274,7 @@ pub fn csr_dot2_residual(
                 c += q - e;
                 a_sum += aij.abs() * xj.abs();
             }
-            out_r[row * rhs_cols + col] = s + c;
+            out_r[row * rhs_cols + col] = compensated(s, c);
             if let Some(ref mut abs_buf) = out_abs {
                 abs_buf[row * rhs_cols + col] = a_sum;
             }
@@ -2281,7 +2313,7 @@ unsafe fn csr_dot2_residual_fma(
                 c += q - e;
                 a_sum += aij.abs() * xj.abs();
             }
-            out_r[row * rhs_cols + col] = s + c;
+            out_r[row * rhs_cols + col] = compensated(s, c);
             if let Some(ref mut abs_buf) = out_abs {
                 abs_buf[row * rhs_cols + col] = a_sum;
             }
@@ -2339,6 +2371,162 @@ pub fn verify_no_fp_contraction() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `got` has the value of `want`, or both are NaN.
+    fn same_value(got: f64, want: f64) -> bool {
+        got == want || (got.is_nan() && want.is_nan())
+    }
+
+    /// Every kernel of a dot product with the name it has in a failure.
+    fn dots(x: &[f64], y: &[f64]) -> Vec<(&'static str, f64)> {
+        #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(unused_mut))]
+        let mut all = vec![
+            ("dot2", dot2(x, y)),
+            ("dot2_seq", dot2_seq(x, y)),
+            ("dot2_dekker", dot2_dekker(x, y)),
+            ("dot2_canonical_scalar", dot2_canonical_scalar(x, y)),
+            ("dot_k 2", dot_k(x, y, 2)),
+            ("dot_k 3", dot_k(x, y, 3)),
+            ("dot_k 5", dot_k(x, y, 5)),
+        ];
+        let mut out = [0.0; 3];
+        gemv_dot2(&[x, x].concat(), 2, x.len(), y, &mut out[..2]);
+        all.push(("gemv_dot2", out[1]));
+        let by_columns: Vec<f64> = x.iter().flat_map(|&x| [x; 3]).collect();
+        gemv_dot2_colmajor(&by_columns, 3, x.len(), y, &mut out);
+        all.push(("gemv_dot2_colmajor", out[2]));
+        gemm_dot2(x, y, 1, x.len(), 1, &mut out[..1]);
+        all.push(("gemm_dot2", out[0]));
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            #[cfg(not(target_feature = "fma"))]
+            all.push(("dot2_canonical_fma", unsafe { dot2_canonical_fma(x, y) }));
+            if x.len() >= 8 {
+                all.push(("dot2_avx2_fma", unsafe { dot2_avx2_fma(x, y) }));
+            }
+            if x.len() >= 8 && std::is_x86_feature_detected!("avx512f") {
+                all.push(("dot2_avx512", unsafe { dot2_avx512(x, y) }));
+            }
+        }
+        all
+    }
+
+    fn sums(x: &[f64]) -> Vec<(&'static str, f64)> {
+        let (a, b) = x.split_at(x.len() / 3);
+        let (mut left, mut right) = (Sum2::new(), Sum2::new());
+        let (mut near, mut far) = (Neumaier::new(), Neumaier::new());
+        for &x in a {
+            left.add(x);
+            near.add(x);
+        }
+        for &x in b {
+            right.add(x);
+            far.add(x);
+        }
+        left.merge(right);
+        near.merge(far);
+        #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(unused_mut))]
+        let mut all = vec![
+            ("sum2", sum2(x)),
+            ("sum2_seq", sum2_seq(x)),
+            ("sum2_canonical_scalar", sum2_canonical_scalar(x)),
+            ("sum_k 2", sum_k(x, 2)),
+            ("sum_k 3", sum_k(x, 3)),
+            ("sum_k 5", sum_k(x, 5)),
+            ("Sum2", left.value()),
+            ("Sum2 normalized", left.normalized().0),
+            ("Neumaier", near.total()),
+        ];
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        if x.len() >= 8 && std::is_x86_feature_detected!("avx2") {
+            all.push(("sum2_avx2", unsafe { sum2_avx2(x) }));
+            if std::is_x86_feature_detected!("avx512f") {
+                all.push(("sum2_avx512", unsafe { sum2_avx512(x) }));
+            }
+        }
+        all
+    }
+
+    /// An infinity, a sum that overflows, and what makes plain arithmetic return NaN, at every
+    /// place of every length that has a tail of its own.
+    #[test]
+    fn a_sum_that_is_not_finite_is_that_of_plain_arithmetic() {
+        const INF: f64 = f64::INFINITY;
+        let specials = [
+            [INF, 1.0],
+            [-INF, 1.0],
+            [INF, INF],
+            [f64::MAX, f64::MAX],
+            [-f64::MAX, -f64::MAX],
+            [INF, -INF],
+            [f64::NAN, INF],
+        ];
+        for n in (1..=40).chain([64, 71]) {
+            let ones = vec![1.0; n];
+            for i in 0..n {
+                for special in specials {
+                    let mut x = ones.clone();
+                    x[i] = special[0];
+                    x[(i + n / 2) % n] = special[usize::from(n > 1)];
+                    let want = sum_plain(&x);
+                    if want.is_finite() {
+                        continue;
+                    }
+                    for (name, got) in sums(&x).into_iter().chain(dots(&x, &ones)) {
+                        assert!(
+                            same_value(got, want),
+                            "{name} of {n} numbers with {special:?} at {i}: {got} for {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_product_that_is_not_finite_gives_the_dot_of_plain_arithmetic() {
+        const INF: f64 = f64::INFINITY;
+        for n in (1..=40).chain([64, 71]) {
+            for i in 0..n {
+                for (a, b) in [
+                    (INF, -2.0),
+                    (3.0, INF),
+                    (INF, INF),
+                    (INF, 0.0),
+                    (f64::MAX, 2.0),
+                    (-1e200, 1e200),
+                    (INF, f64::NAN),
+                ] {
+                    let (mut x, mut y) = (vec![1.0; n], vec![0.5; n]);
+                    (x[i], y[i]) = (a, b);
+                    let want = dot_plain(&x, &y);
+                    for (name, got) in dots(&x, &y) {
+                        assert!(
+                            same_value(got, want),
+                            "{name} of {n} products with {a} * {b} at {i}: {got} for {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_residual_that_is_not_finite_is_that_of_plain_arithmetic() {
+        const INF: f64 = f64::INFINITY;
+        // The rows are [1, 2] and [3, 4] with one right-hand side.
+        for (x, b, want) in [
+            ([1.0, INF], [1.0, 1.0], [-INF, -INF]),
+            ([1.0, 1.0], [INF, 7.0], [INF, 0.0]),
+            ([f64::MAX, f64::MAX], [0.0, 0.0], [-INF, -INF]),
+        ] {
+            let mut residual = [0.0; 2];
+            let (indptr, indices) = ([0, 2, 4], [0, 1, 0, 1]);
+            let data = [1.0, 2.0, 3.0, 4.0];
+            csr_dot2_residual(&indptr, &indices, &data, &x, &b, 2, 1, &mut residual, None);
+            assert_eq!(residual, want);
+        }
+    }
 
     #[test]
     fn fp_contraction_guard_passes() {

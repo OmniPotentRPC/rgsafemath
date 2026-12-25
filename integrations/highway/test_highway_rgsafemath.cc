@@ -124,6 +124,20 @@ int main() {
       dot2 += !same(rgsafemath_hwy_dot2(a.data(), b.data(), len),
                     rgsafemath_dot2(a.data(), b.data(), len));
     });
+    // An infinite term, and factors whose product or sum overflows.
+    const double inf = std::numeric_limits<double>::infinity();
+    const double most = std::numeric_limits<double>::max();
+    for (size_t len = 1; len <= 67; ++len) {
+      for (size_t i = 0; i < len; ++i) {
+        for (const double special : {inf, -inf, most}) {
+          std::vector<double> x(len, 1.0), y(len, 2.0);
+          x[i] = x[(i + 9) % len] = special;
+          const double want = special == most ? inf : special;
+          sum2 += rgsafemath_hwy_sum2(x.data(), len) != rgsafemath_sum2(x.data(), len);
+          dot2 += rgsafemath_hwy_dot2(x.data(), y.data(), len) != want;
+        }
+      }
+    }
     for_lengths(exponents.size(), [&](size_t len) {
       lse += !same(rgsafemath_hwy_log_sum_exp(exponents.data(), len),
                    rgsafemath_log_sum_exp_certified(exponents.data(), len));

@@ -49,8 +49,8 @@ use alloc::vec::Vec;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::eft::isa_flags;
 use crate::eft::{
-    Sum2, dot2, fma_dispatch, reduce_lanes4, reduce_lanes8, reduce_lanes16, two_prod, two_prod_fma,
-    two_sum,
+    Sum2, compensated, dot2, fma_dispatch, reduce_lanes4, reduce_lanes8, reduce_lanes16, two_prod,
+    two_prod_fma, two_sum,
 };
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::eft::{reduce_m256_sum2, reduce_m512_sum2};
@@ -3766,7 +3766,7 @@ pub fn comp_horner(coeffs: &[f64], x: f64) -> f64 {
         e = e * x + (pi + sigma);
         s = s_new;
     }
-    s + e
+    compensated(s, e)
 }
 
 /// Bound for what [`comp_clenshaw`] loses because a product, or a term of its bound, is no
@@ -3835,7 +3835,7 @@ unsafe fn comp_clenshaw_fma(coeffs: &[f64], x: f64) -> (f64, f64) {
     let (s1, es1) = two_sum(px, -b2);
     let (s2, es2) = two_sum(s1, coeffs[0]);
     let db0 = x * db1 - db2 + ((epx + es1) + es2);
-    let value = s2 + db0;
+    let value = compensated(s2, db0);
     if !value.is_finite() {
         return (value, f64::NAN);
     }
@@ -3909,7 +3909,7 @@ pub fn comp_clenshaw(coeffs: &[f64], x: f64) -> (f64, f64) {
     let (s1, es1) = two_sum(px, -b2);
     let (s2, es2) = two_sum(s1, coeffs[0]);
     let db0 = x * db1 - db2 + ((epx + es1) + es2);
-    let value = s2 + db0;
+    let value = compensated(s2, db0);
     if !value.is_finite() {
         return (value, f64::NAN);
     }
@@ -4091,6 +4091,30 @@ pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_sum_and_a_polynomial_that_are_not_finite_are_those_of_plain_arithmetic() {
+        const INF: f64 = f64::INFINITY;
+        for i in 0..9 {
+            let mut x = [1.0; 9];
+            x[i] = INF;
+            for block in 1..=9 {
+                assert_eq!(fab_sum(&x, block), INF);
+            }
+        }
+        assert_eq!(fab_sum(&[f64::MAX, f64::MAX, 1.0], 1), INF);
+        assert!(fab_sum(&[INF, -INF], 1).is_nan());
+
+        assert_eq!(comp_horner(&[1.0, -INF, 2.0], 3.0), -INF);
+        assert_eq!(comp_horner(&[1.0, 2.0], INF), INF);
+        assert_eq!(comp_horner(&[1e200, 0.0, 1.0], -1e200), INF);
+        assert!(comp_horner(&[INF, 1.0], 0.0).is_nan());
+
+        let (value, bound) = comp_clenshaw(&[INF, 1.0, 2.0], 0.5);
+        assert!(value == INF && bound.is_nan());
+        let (value, bound) = comp_clenshaw(&[1.0, 1e200], 1e200);
+        assert!(value == INF && bound.is_nan());
+    }
 
     #[test]
     fn fast_two_sum_norm_matches_the_lane_sum() {

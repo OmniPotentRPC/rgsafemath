@@ -88,6 +88,25 @@ __attribute__((const, unused)) static int cpu_has_fma() noexcept {
     return yes;
 }
 #endif
+
+static inline std::uint64_t f64_bits(double x) noexcept {
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return bits;
+}
+
+// Integer tests. The C++ library predicates can carry AVX in another unit.
+static inline bool f64_finite(double v) noexcept {
+    return (f64_bits(v) & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
+}
+
+/// `sum + comp`, or `sum` alone where it is not finite. An infinity has the error NaN.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double compensated(double sum, double comp) noexcept {
+    return f64_finite(sum) ? sum + comp : sum;
+}
 } // namespace detail
 
 struct EftPair {
@@ -177,7 +196,7 @@ public:
     __attribute__((always_inline))
 #endif
     inline double value() const noexcept {
-        return sum_ + comp_;
+        return detail::compensated(sum_, comp_);
     }
     [[nodiscard]]
 #if defined(__GNUC__)
@@ -217,21 +236,10 @@ static inline bool f64_aligned(const double *p) noexcept {
     return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) % alignof(double)) == 0;
 }
 
-static inline std::uint64_t f64_bits(double x) noexcept {
-    std::uint64_t bits = 0;
-    std::memcpy(&bits, &x, sizeof(bits));
-    return bits;
-}
-
 static inline double f64_from_bits(std::uint64_t bits) noexcept {
     double x = 0.0;
     std::memcpy(&x, &bits, sizeof(x));
     return x;
-}
-
-// Integer tests. The C++ library predicates can carry AVX in another unit.
-static inline bool f64_finite(double v) noexcept {
-    return (f64_bits(v) & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
 }
 
 static inline bool f64_nan(double v) noexcept {
@@ -361,7 +369,7 @@ static inline void short_step_prod(double &sum, double &comp, double a, double b
 
 static inline double short_value(const Sum2 &acc) noexcept {
 #if defined(__x86_64__) && defined(__GNUC__)
-    return add_ord(acc.raw_sum(), acc.raw_comp());
+    return f64_finite(acc.raw_sum()) ? add_ord(acc.raw_sum(), acc.raw_comp()) : acc.raw_sum();
 #else
     return acc.value();
 #endif
@@ -402,7 +410,7 @@ static inline double dot2_short(const double *x, const double *y, std::size_t n)
         short_open_prod(sum, comp, x[0], y[0]);
         short_step_prod(sum, comp, x[1], y[1]);
         short_step_prod(sum, comp, x[2], y[2]);
-        return add_ord(sum, comp);
+        return f64_finite(sum) ? add_ord(sum, comp) : sum;
     }
 #endif
     Sum2 acc;

@@ -86,6 +86,39 @@ int main() {
     }
     CHECK(acc.value() == 3.0);
 
+    // A sum that is not finite is that of plain arithmetic, also where the header adds inline.
+    {
+        const double inf = std::numeric_limits<double>::infinity();
+        const double most = std::numeric_limits<double>::max();
+        for (std::size_t n = 1; n <= 40; ++n) {
+            for (std::size_t i = 0; i < n; ++i) {
+                std::vector<double> x(n, 1.0);
+                const std::vector<double> ones(n, 1.0);
+                for (const double special : {inf, -inf, most}) {
+                    std::vector<double> y(n, 2.0);
+                    x[i] = special;
+                    const double want = special == most ? inf : special;
+                    CHECK(rgsafemath::dot2(x, y) == want);
+                    rgsafemath::Sum2 left, right, products;
+                    for (std::size_t k = 0; k < n; ++k) {
+                        (k < n / 2 ? left : right).add(x[k]);
+                        products.add_prod(x[k], y[k]);
+                    }
+                    left.merge(right);
+                    CHECK(left.value() == rgsafemath::sum2(x) && left.value() == special + (n > 1 ? 1.0 : 0.0));
+                    CHECK(products.value() == want);
+                }
+                x[i] = inf;
+                x[(i + 1) % n] = -inf;
+                CHECK(n == 1 || (std::isnan(rgsafemath::dot2(x, ones)) && std::isnan(rgsafemath::sum2(x))));
+            }
+        }
+        // Finite factors whose product or sum leaves the range.
+        const double large[3] = {most, most, 1.0};
+        const double unit[3] = {1.0, 1.0, 1.0};
+        CHECK(rgsafemath::dot2(large, unit, 3) == inf && rgsafemath::dot2(large, unit, 2) == inf);
+    }
+
     auto oz = rgsafemath::ozaki2_dot(xs, ys);
     CHECK(std::fabs(oz.value - 7.0) <= oz.abs_bound);
 

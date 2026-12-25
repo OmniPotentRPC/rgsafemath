@@ -321,6 +321,34 @@ fn reductions_keep_an_invalid_sum_before_a_later_nan() {
     }
 }
 
+/// An infinity in one of the ranges, and a sum that overflows. The error of either is NaN.
+#[test]
+fn a_sum_that_is_not_finite_is_an_infinity_in_every_mode() {
+    use rgsafemath_core::binary128::{dot, norm2, sum};
+    let inf = Binary128::INFINITY;
+    let most = Binary128::from_bits(u64::MAX, 0x7ffe_ffff_ffff_ffff);
+    for n in [3, 4 * 4096] {
+        for place in [0, n / 2, n - 1] {
+            let ones = vec![Binary128::ONE; n];
+            let mut xs = ones.clone();
+            xs[place] = inf;
+            let mut large = ones.clone();
+            large[0] = most;
+            large[place.max(1)] = most;
+            for acc in [Acc::Plain, Acc::Compensated, Acc::Reproducible] {
+                for &threads in thread_counts() {
+                    let o = opts(acc, threads);
+                    assert_eq!(sum(&xs, o), inf, "{acc:?}, {n} at {place}");
+                    assert_eq!(dot(&xs, &ones, o), inf, "{acc:?}, {n} at {place}");
+                    assert_eq!(norm2(&xs, o), inf, "{acc:?}, {n} at {place}");
+                    assert_eq!(sum(&large, o), inf, "{acc:?}, {n} at {place}");
+                    assert_eq!(dot(&large, &ones, o), inf, "{acc:?}, {n} at {place}");
+                }
+            }
+        }
+    }
+}
+
 fn decimal_times_pow5(mut digits: Vec<u8>, k: usize) -> String {
     for _ in 0..k {
         let mut carry = 0u32;

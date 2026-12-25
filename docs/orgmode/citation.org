@@ -28,9 +28,10 @@ Cite the software using the author metadata in ``CITATION.cff``: Rohit Goswami, 
    /The International Journal of High Performance Computing Applications/, 2026.
    [[https://doi.org/10.1177/10943420261467787][doi:10.1177/10943420261467787]].
    Ozaki Scheme II CRT matrix multiplication (=ozaki2_gemm=, =ozaki2_dot=).
-3. J. Demmel and H. D. Nguyen, /IEEE Trans. Comput./ 64(7), 2060--2070, 2015.
-   [[https://doi.org/10.1109/TC.2014.2345391][doi:10.1109/TC.2014.2345391]].
-   Rank- and permutation-invariant superaccumulator (=ReproAcc=).
+3. M. A. Malcolm, /Commun. ACM/ 14(11), 731--736, 1971.
+   [[https://doi.org/10.1145/362854.362889][doi:10.1145/362854.362889]].
+   R. M. Neal, [[https://arxiv.org/abs/1505.05571][arXiv:1505.05571]], 2015.
+   Exact sums in accumulators for all exponents (=ReproAcc=, =repro_sum=).
 4. P. Blanchard, D. J. Higham, and N. J. Higham, /IMA J. Numer. Anal./ 41(4),
    2311--2330, 2021.
    [[https://doi.org/10.1093/imanum/draa038][doi:10.1093/imanum/draa038]].
@@ -40,12 +41,16 @@ Cite the software using the author metadata in ``CITATION.cff``: Rohit Goswami, 
    [[https://doi.org/10.1137/16M1106122][doi:10.1137/16M1106122]].
    AAA rational approximation guiding the single-branch Möbius (11,11)
    =erfcx_certified= kernel.
-6. Ozaki-II, xsum, Cholesky, and Kernel Tuner foundations (=references.bib=):
-   - R. M. Neal, fast exact summation, arXiv:1505.05571.
+6. Related methods, engines, and tools (=references.bib=):
+   - J. Demmel and H. D. Nguyen, parallel reproducible summation.
+     /IEEE Trans. Comput./ 64(7), 2060--2070, 2015.
+     [[https://doi.org/10.1109/TC.2014.2345391][doi:10.1109/TC.2014.2345391]].
    - C. Collange, D. Defour, S. Graillat, and R. Iakymchuk, ExBLAS.
      /Parallel Comput./ 49, 83--97, 2015.
      [[https://doi.org/10.1016/j.parco.2015.09.001][doi:10.1016/j.parco.2015.09.001]].
    - Y. Uchino, GEMMul8, RIKEN Center for Computational Science.
+   - Y. Uchino, K. Ozaki, and T. Imamura, Ozaki-II error analysis,
+     arXiv:2602.02549.
    - S. Kawakami and D. Takahashi, Ozaki-II fast-mode scaling, arXiv:2606.29129.
    - C. Brower, P. Caday, and J. Gunnels, NVIDIA 1-ESC, arXiv:2611.19008.
    - E. Carson and Y. Ma, adaptive Ozaki-II block LU, arXiv:2612.11504.

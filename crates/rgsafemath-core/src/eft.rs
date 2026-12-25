@@ -447,6 +447,9 @@ pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
 ///
 /// A call site gets a copy of the body. A large one takes the form
 /// `=> #[inline(never)] BODY`, which compiles it once and calls it.
+///
+/// `=> QUICK, else BODY` first tries a path of [`crate::quick`] where the CPU has the
+/// instruction. It gives the result of the body, or `None`.
 macro_rules! fma_dispatch {
     ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty => $body:ident;) => {
         $(#[$meta])*
@@ -477,6 +480,41 @@ macro_rules! fma_dispatch {
                 pub fn entry($($arg: $ty),+) -> $ret => $body;
             }
             entry($($arg),+)
+        }
+    };
+    ($(#[$meta:meta])* pub fn $name:ident($x:ident: f64) -> f64
+        => $quick:path, else $body:ident;) => {
+        $(#[$meta])*
+        #[inline]
+        #[must_use]
+        pub fn $name($x: f64) -> f64 {
+            #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                #[cold]
+                #[inline(never)]
+                #[cfg_attr(target_arch = "x86_64", target_feature(enable = "fma"))]
+                fn kernel($x: f64) -> f64 {
+                    $body($x)
+                }
+                #[inline]
+                #[cfg_attr(target_arch = "x86_64", target_feature(enable = "fma"))]
+                fn with_fma($x: f64) -> f64 {
+                    match $quick($x) {
+                        Some(y) => y,
+                        None => kernel($x),
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                let available = std::is_x86_feature_detected!("fma");
+                #[cfg(target_arch = "aarch64")]
+                let available = true;
+                if available {
+                    // Safety: the CPU has the instruction. A build that assumes it needs no `unsafe`.
+                    #[allow(unused_unsafe)]
+                    return unsafe { with_fma($x) };
+                }
+            }
+            $body($x)
         }
     };
 }

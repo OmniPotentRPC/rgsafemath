@@ -527,7 +527,7 @@ fn erfc_pos_dd(x: f64) -> (f64, f64, i32) {
 
 /// Body of [`erfc_certified`].
 #[inline(always)]
-fn erfc_inline(x: f64) -> f64 {
+pub(crate) fn erfc_inline(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
@@ -564,12 +564,12 @@ fma_dispatch! {
     /// Every branch is a double-double value that is rounded once, with a
     /// Boldo--Melquiond round-to-odd step in the subnormal range. The largest error
     /// found is `0.511 ULP`.
-    pub fn erfc_certified(x: f64) -> f64 => erfc_inline;
+    pub fn erfc_certified(x: f64) -> f64 => crate::quick::erfc, else erfc_inline;
 }
 
 /// Body of [`erf_certified`].
 #[inline(always)]
-fn erf_inline(x: f64) -> f64 {
+pub(crate) fn erf_inline(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 {
         return x;
     }
@@ -595,7 +595,7 @@ fma_dispatch! {
     ///
     /// Uses a double-double series for `|x| <= 0.5` and `1 - erfc(|x|)` in
     /// double-double above. The largest error found is `0.505 ULP`.
-    pub fn erf_certified(x: f64) -> f64 => erf_inline;
+    pub fn erf_certified(x: f64) -> f64 => crate::quick::erf, else erf_inline;
 }
 
 /// [`horner_dd`] on every lane.

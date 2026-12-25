@@ -128,20 +128,20 @@ const _: () = assert!(core::f64::consts::LN_2.to_bits() == LN2_HI.to_bits());
 
 /// `ln(2)` on a multiple of `2^-42`, so that `k * LN2_42_HI + L_hi` is exact for
 /// every binary64 exponent `k` and every `L_hi` of [`LN_TABLE`].
-const LN2_42_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
+pub(crate) const LN2_42_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
 /// `ln(2) - LN2_42_HI`.
-const LN2_42_LO: f64 = f64::from_bits(0x3d2e_f357_93c7_6730);
+pub(crate) const LN2_42_LO: f64 = f64::from_bits(0x3d2e_f357_93c7_6730);
 /// `log10(2)` on a multiple of `2^-42`, so that `k * LOG10_2_42_HI` is exact for every
 /// binary64 exponent `k`.
-const LOG10_2_42_HI: f64 = f64::from_bits(0x3fd3_4413_509f_8000);
+pub(crate) const LOG10_2_42_HI: f64 = f64::from_bits(0x3fd3_4413_509f_8000);
 /// `log10(2) - LOG10_2_42_HI`.
-const LOG10_2_42_LO: f64 = f64::from_bits(0xbd38_0433_b83b_532a);
+pub(crate) const LOG10_2_42_LO: f64 = f64::from_bits(0xbd38_0433_b83b_532a);
 /// `1 / ln(2)` to ~106 bits.
-const INV_LN2_HI: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
-const INV_LN2_LO: f64 = f64::from_bits(0x3c77_77d0_ffda_0d24);
+pub(crate) const INV_LN2_HI: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
+pub(crate) const INV_LN2_LO: f64 = f64::from_bits(0x3c77_77d0_ffda_0d24);
 /// `1 / ln(10)` to ~106 bits.
-const INV_LN10_HI: f64 = f64::from_bits(0x3fdb_cb7b_1526_e50e);
-const INV_LN10_LO: f64 = f64::from_bits(0x3c69_5355_baaa_fad3);
+pub(crate) const INV_LN10_HI: f64 = f64::from_bits(0x3fdb_cb7b_1526_e50e);
+pub(crate) const INV_LN10_LO: f64 = f64::from_bits(0x3c69_5355_baaa_fad3);
 
 /// `(inv, L_hi, L_lo)` for the 128 intervals of `[0.6875, 1.375)`: 80 of width
 /// `2^-8` below 1 and 48 of width `2^-7` above.
@@ -151,7 +151,7 @@ const INV_LN10_LO: f64 = f64::from_bits(0x3c69_5355_baaa_fad3);
 /// `-ln(inv)`, with `L_hi` on a multiple of `2^-42`.
 ///
 /// Written by `scripts/certify/kernel_tables_derive.py --write`.
-static LN_TABLE: [(f64, u64, u64); 128] = [
+pub(crate) static LN_TABLE: [(f64, u64, u64); 128] = [
     (1.453125, 0xbfd7_eaf8_3b82_b000, 0x3cee_4da6_2d0c_25ad),
     (1.4453125, 0xbfd7_92a5_5fdd_4000, 0xbd3e_89f0_5769_1fea),
     (1.4375, 0xbfd7_39d7_f6bb_d000, 0xbcba_7389_314f_eb50),
@@ -425,15 +425,13 @@ pub(crate) fn ln_inline(x: f64) -> f64 {
     hi + lo
 }
 
-/// Natural logarithm over the full binary64 domain, subnormal inputs included.
-///
-/// `x = 2^k z` with `z` in `[0.6875, 1.375)`. A 128-entry table reduces `z` exactly
-/// to `|r| <= 2^-7`, and the result is summed in double-double and rounded once.
-/// No step needs an FMA. The largest error found is `0.501 ULP`.
-#[inline]
-#[must_use]
-pub fn ln_certified(x: f64) -> f64 {
-    ln_inline(x)
+fma_dispatch! {
+    /// Natural logarithm over the full binary64 domain, subnormal inputs included.
+    ///
+    /// `x = 2^k z` with `z` in `[0.6875, 1.375)`. A 128-entry table reduces `z` exactly
+    /// to `|r| <= 2^-7`, and the result is summed in double-double and rounded once.
+    /// No step needs an FMA. The largest error found is `0.501 ULP`.
+    pub fn ln_certified(x: f64) -> f64 => crate::quick::ln, else ln_inline;
 }
 
 pub(crate) struct Ln;
@@ -582,16 +580,12 @@ pub fn ln_fast_slice(xs: &[f64], out: &mut [f64]) {
 #[inline]
 #[must_use]
 pub fn ln_reduced(m: f64) -> f64 {
-    ln_inline(m)
+    ln_certified(m)
 }
 
-/// `ln(1 + t)` for `t > -1` without cancellation near `t = 0`.
-///
-/// `1 + t` is held as an exact two-term sum on the kernel of [`ln_certified`]. The
-/// largest error found is `0.501 ULP`.
-#[inline]
-#[must_use]
-pub fn ln1p_certified(t: f64) -> f64 {
+/// Body of [`ln1p_certified`].
+#[inline(always)]
+pub(crate) fn ln1p_inline(t: f64) -> f64 {
     if t.is_nan() || t < -1.0 {
         return f64::NAN;
     }
@@ -603,6 +597,14 @@ pub fn ln1p_certified(t: f64) -> f64 {
     }
     let (hi, lo) = ln1p_dd(t, 0.0);
     hi + lo
+}
+
+fma_dispatch! {
+    /// `ln(1 + t)` for `t > -1` without cancellation near `t = 0`.
+    ///
+    /// `1 + t` is held as an exact two-term sum on the kernel of [`ln_certified`]. The
+    /// largest error found is `0.501 ULP`.
+    pub fn ln1p_certified(t: f64) -> f64 => crate::quick::ln1p, else ln1p_inline;
 }
 
 /// `|t| < 2^-7`, the cutoff in [`ln1p_dd`].
@@ -701,19 +703,19 @@ fn log_base(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> f64 {
 
 /// Body of [`log2_certified`].
 #[inline(always)]
-fn log2_inline(x: f64) -> f64 {
+pub(crate) fn log2_inline(x: f64) -> f64 {
     log_base(x, (INV_LN2_HI, INV_LN2_LO), (1.0, 0.0))
 }
 
 fma_dispatch! {
     /// Logarithm to the base 2 over the full binary64 domain, subnormal inputs included. The
     /// largest error found is `0.501 ULP`. The result for a power of two is its exponent.
-    pub fn log2_certified(x: f64) -> f64 => log2_inline;
+    pub fn log2_certified(x: f64) -> f64 => crate::quick::log2, else log2_inline;
 }
 
 /// Body of [`log10_certified`].
 #[inline(always)]
-fn log10_inline(x: f64) -> f64 {
+pub(crate) fn log10_inline(x: f64) -> f64 {
     log_base(
         x,
         (INV_LN10_HI, INV_LN10_LO),
@@ -725,7 +727,7 @@ fma_dispatch! {
     /// Logarithm to the base 10 over the full binary64 domain, subnormal inputs included. The
     /// largest error found is `0.501 ULP`. The result for a power of ten that is a binary64
     /// number, `1` to `1e22`, is its exponent.
-    pub fn log10_certified(x: f64) -> f64 => log10_inline;
+    pub fn log10_certified(x: f64) -> f64 => crate::quick::log10, else log10_inline;
 }
 
 // ============================================================================
@@ -961,7 +963,7 @@ pub(crate) fn exp_inline(x: f64) -> f64 {
 fma_dispatch! {
     /// Exponential `exp(x)` over the full binary64 domain, subnormal results included,
     /// with no `libm` dependency. The largest error found is `0.502 ULP`.
-    pub fn exp_certified(x: f64) -> f64 => exp_inline;
+    pub fn exp_certified(x: f64) -> f64 => crate::quick::exp, else exp_inline;
 }
 
 /// `out[i] = exp_certified(xs[i])`, with the same bits.
@@ -1160,7 +1162,7 @@ pub(crate) fn expm1_inline(x: f64) -> f64 {
 fma_dispatch! {
     /// Cancellation-free `exp(x) - 1` across the full binary64 domain, with no `libm`
     /// dependency. The largest error found is `0.502 ULP`.
-    pub fn expm1_certified(x: f64) -> f64 => expm1_inline;
+    pub fn expm1_certified(x: f64) -> f64 => crate::quick::expm1, else expm1_inline;
 }
 
 /// `2^-54`. [`expm1_inline`] returns `x` below this magnitude.
@@ -1323,7 +1325,7 @@ fn mul_hi_lo(a_hi: f64, a_lo: f64, b_hi: f64, b_lo: f64) -> (f64, f64) {
 
 /// Body of [`atan_certified`].
 #[inline(always)]
-fn atan_inline(x: f64) -> f64 {
+pub(crate) fn atan_inline(x: f64) -> f64 {
     if x.is_nan() || x == 0.0 {
         return x;
     }
@@ -1350,7 +1352,7 @@ fn atan_inline(x: f64) -> f64 {
 fma_dispatch! {
     /// Arctangent `atan(x)` over the full binary64 domain, with no `libm` dependency.
     /// The largest error found is `0.501 ULP`.
-    pub fn atan_certified(x: f64) -> f64 => atan_inline;
+    pub fn atan_certified(x: f64) -> f64 => crate::quick::atan, else atan_inline;
 }
 
 const fn atan_table_head() -> [(u64, u64); 32] {

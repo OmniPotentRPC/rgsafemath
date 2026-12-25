@@ -143,6 +143,36 @@ int main() {
         CHECK(top.hi == inf && top.lo == 0.0 && !isnan(top));
         CHECK(isnan(sqrt(dd64(-inf))) && isnan(sqrt(dd64(nan))) && isnan(sqrt(dd64(inf, nan))));
         CHECK(isfinite(sqrt(dd64(std::numeric_limits<double>::max()))));
+        {
+            const double max = std::numeric_limits<double>::max();
+            const auto is = [](const dd64 &v, double hi) {
+                return v.hi == hi && v.lo == 0.0 && std::signbit(v.hi) == std::signbit(hi);
+            };
+            CHECK(is(dd64(inf) + 1.0, inf) && is(dd64(1.0) - dd64(inf), -inf) && is(dd64(inf) + dd64(inf), inf));
+            CHECK(is(dd64(inf) * dd64(2.0), inf) && is(dd64(-3.0) * dd64(inf), -inf));
+            CHECK(is(dd64(inf) / dd64(2.0), inf) && is(dd64(1.0) / dd64(0.0), inf) && is(dd64(1.0) / dd64(-0.0), -inf));
+            CHECK(is(dd64(1.0) / dd64(inf), 0.0) && is(dd64(1.0) / dd64(-inf), -0.0));
+            CHECK(is(dd64(max) + dd64(max), inf) && is(dd64(-max) * dd64(2.0), -inf) && is(dd64(max) / dd64(0.5), inf));
+            // Only the low parts carry these over the largest double.
+            const double below_half_ulp = std::nextafter(std::ldexp(1.0, 970), 0.0);
+            CHECK(is(dd64(max, below_half_ulp) + dd64(below_half_ulp), inf));
+            CHECK(is(dd64(max, below_half_ulp) * dd64(1.0, std::ldexp(1.0, -60)), inf));
+            for (const dd64 &v : {dd64(inf) - dd64(inf), dd64(inf) * dd64(0.0), dd64(0.0) / dd64(0.0), dd64(inf) / dd64(inf),
+                                  dd64(nan) + dd64(inf), dd64(1.0, nan) + dd64(1.0), dd64(1.0) - dd64(1.0, nan),
+                                  dd64(1.0, nan) * dd64(0.0), dd64(inf) * dd64(1.0, nan), dd64(1.0, nan) / dd64(inf)}) {
+                CHECK(isnan(v));
+            }
+            // `q1 * b` overflows, but the quotient is finite.
+            int near_top = 0;
+            for (int k = 1; k < 200; ++k) {
+                const dd64 b(1.0 + k / 64.0);
+                const dd64 q = dd64(max) / b;
+                const dd64 half = dd64(0.5 * max) / b;
+                CHECK(isfinite(q) && q.hi == 2.0 * half.hi && q.lo == 2.0 * half.lo);
+                near_top += !std::isfinite((max / b.hi) * b.hi);
+            }
+            CHECK(near_top > 0);
+        }
         const Interval root = sqrt(Interval(4.0, 9.0));
         CHECK(root.lo < 2.0 && root.lo > 1.999 && root.hi > 3.0 && root.hi < 3.001);
         CHECK(sqrt(Interval(-1.0, 4.0)).contains(0.0));

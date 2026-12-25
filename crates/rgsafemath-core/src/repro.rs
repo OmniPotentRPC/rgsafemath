@@ -34,6 +34,7 @@
 use crate::cert::decode_f64;
 use crate::eft::two_prod_fma;
 use crate::exact::{FULL_BASE, FULL_LIMBS, add_shifted, round_signed};
+use crate::lanes::sum::{Acc, dot, per_lane, sum, underflow};
 
 /// Number of signed radix-\(2^{32}\) limbs covering all finite `binary64` values.
 /// \(67 \times 32 = 2144\) bits \(> 2098\) bits required for \(2^{-1074}\) to \(2^{1024}\).
@@ -1464,8 +1465,45 @@ fn repro_sum_small_window(xs: &[f64]) -> Option<f64> {
 /// Guarantees identical IEEE 754 `binary64` bits for every permutation of `xs`
 /// and every parallel/MPI partition of `xs`. Any NaN input produces the
 /// canonical quiet NaN (`0x7ff8_0000_0000_0000`).
+///
+/// A sum with about twice the working precision and a bound of its error
+/// decides most cases. The accumulator adds up the others.
 #[inline]
 pub fn repro_sum(xs: &[f64]) -> f64 {
+    let sum = sum::<true>(xs);
+    match sum.rounded(per_lane(xs.len()), 0.0) {
+        Some(sum) => sum,
+        None => settle_sum(sum, xs),
+    }
+}
+
+/// The sum of `xs` where its certificate leaves the last bit open. For a few numbers of similar
+/// size this is common, because their sum often lies half way between two numbers.
+#[cold]
+#[inline(never)]
+fn settle_sum(sum: Acc<f64, true>, xs: &[f64]) -> f64 {
+    let smallest = xs.iter().fold(f64::INFINITY, |smallest, x| {
+        let x = x.abs();
+        if x != 0.0 && x < smallest {
+            x
+        } else {
+            smallest
+        }
+    });
+    let value = sum.value();
+    // The sum of a single infinity has seen no errors, but it is no number.
+    if !(sum.has_exact_errors(smallest) && value.is_finite()) {
+        return accumulated_sum(xs);
+    }
+    if value == 0.0 && !xs.is_empty() && xs.iter().all(|x| x.is_sign_negative()) {
+        return -0.0;
+    }
+    // Any other zero is positive.
+    value + 0.0
+}
+
+/// [`repro_sum`] with the accumulator alone.
+fn accumulated_sum(xs: &[f64]) -> f64 {
     if xs.is_empty() {
         return 0.0;
     }
@@ -1612,10 +1650,25 @@ unsafe fn repro_dot_avx512(
 /// with zero heap allocation; rare extreme-exponent products use a lazy exact
 /// base-`2^-2148` accumulator merged before final rounding. Any NaN produces
 /// the canonical quiet NaN (`0x7ff8_0000_0000_0000`).
+///
+/// A sum with about twice the working precision and a bound of its error
+/// decides most cases. The accumulator adds up the others.
 #[inline]
 pub fn repro_dot(x: &[f64], y: &[f64]) -> f64 {
     debug_assert_eq!(x.len(), y.len());
     let n = x.len().min(y.len());
+    let (x, y) = (&x[..n], &y[..n]);
+    match dot(x, y).rounded(per_lane(n), underflow(n, 0.0)) {
+        Some(dot) => dot,
+        None => accumulated_dot(x, y),
+    }
+}
+
+/// [`repro_dot`] with the accumulator alone.
+#[cold]
+#[inline(never)]
+fn accumulated_dot(x: &[f64], y: &[f64]) -> f64 {
+    let n = x.len();
     if n == 0 {
         return 0.0;
     }
@@ -1675,6 +1728,7 @@ pub fn repro_dot(x: &[f64], y: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::cert::{exact_dot_f64, exact_sum_f64};
+    use crate::lanes::packed::testing::Bits;
 
     #[test]
     fn repro_sum_catastrophic_cancellation_exact() {
@@ -1764,6 +1818,12 @@ mod tests {
         assert_eq!(repro_sum(&[-0.0, -0.0]).to_bits(), (-0.0f64).to_bits());
         assert_eq!(repro_sum(&[-0.0, 0.0]).to_bits(), (0.0f64).to_bits());
         assert!(repro_sum(&[f64::INFINITY, f64::NEG_INFINITY]).is_nan());
+        for x in [f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0, tiny, f64::MAX] {
+            assert_eq!(repro_sum(&[x]).to_bits(), x.to_bits());
+            assert_eq!(repro_dot(&[x], &[1.0]).to_bits(), x.to_bits());
+        }
+        assert_eq!(repro_sum(&[]).to_bits(), 0);
+        assert_eq!(repro_dot(&[], &[]).to_bits(), 0);
         assert_eq!(repro_sum(&[f64::MAX, f64::MAX]), f64::INFINITY);
         assert_eq!(repro_sum(&[f64::MAX, -f64::MAX, 42.0]), 42.0);
     }
@@ -1773,6 +1833,71 @@ mod tests {
         let x = [1e15, 1.0, -1e15, 2.5, 1e-12];
         let y = [1.0, 3.0, 1.0, -1.0, 4.0];
         assert_eq!(repro_dot(&x, &y).to_bits(), exact_dot_f64(&x, &y).to_bits());
+    }
+
+    /// Slices whose sums and dot products are easy, cancel, or lie half way between two numbers.
+    fn operands(bits: &mut Bits, n: usize, case: usize) -> [alloc::vec::Vec<f64>; 2] {
+        let spread = [0, 3, 40, 300][case / 4 % 4];
+        let [mut x, mut y] = [(); 2].map(|()| {
+            let slice = (0..n).map(|_| bits.number(spread));
+            slice.collect::<alloc::vec::Vec<f64>>()
+        });
+        match case % 4 {
+            // The second half takes the first one back, but for the last bit of one factor.
+            1 => {
+                let half = n / 2;
+                for i in half..2 * half {
+                    (x[i], y[i]) = (-x[i - half], y[i - half]);
+                }
+                if case % 8 == 1 {
+                    x[n - 1] = x[n - 1].next_up();
+                }
+            }
+            // Small integers next to one large number make ties.
+            2 => {
+                for v in x.iter_mut().chain(&mut y) {
+                    *v = (bits.next() % 17) as f64 - 8.0;
+                }
+                (x[0], y[0]) = (f64::from_bits((1023 + 54) << 52), 1.0);
+            }
+            // Many entries are zeros of either sign.
+            3 => {
+                for v in x.iter_mut().skip(1).step_by(3) {
+                    *v = f64::from_bits(v.to_bits() & (1 << 63));
+                }
+            }
+            _ => {}
+        }
+        [x, y]
+    }
+
+    /// The certificate decides one part of these and the accumulator the other one, and both
+    /// agree with integers of any length.
+    #[test]
+    fn sums_and_dots_match_exact_oracle_on_both_sides_of_the_certificate() {
+        let mut bits = Bits(7);
+        let mut decided = [[0; 2]; 2];
+        for n in (1..=40).chain([63, 64, 65, 200, 1000]) {
+            for case in 0..64 {
+                let [x, y] = operands(&mut bits, n, case);
+                let certified = [
+                    sum::<true>(&x).rounded(per_lane(n), 0.0),
+                    dot(&x, &y).rounded(per_lane(n), underflow(n, 0.0)),
+                ];
+                let accumulated = [accumulated_sum(&x), accumulated_dot(&x, &y)];
+                let want = [exact_sum_f64(&x), exact_dot_f64(&x, &y)];
+                for (i, got) in [repro_sum(&x), repro_dot(&x, &y)].into_iter().enumerate() {
+                    // The oracles have no negative zero.
+                    assert_eq!((got + 0.0).to_bits(), want[i].to_bits(), "{n}, case {case}");
+                    assert_eq!(got.to_bits(), accumulated[i].to_bits(), "{n}, case {case}");
+                    decided[i][usize::from(certified[i].is_some())] += 1;
+                }
+            }
+        }
+        assert!(
+            decided.iter().flatten().all(|&count| count > 300),
+            "{decided:?}"
+        );
     }
 
     #[test]

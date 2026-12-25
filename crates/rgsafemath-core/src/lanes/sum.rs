@@ -16,7 +16,7 @@
 //! products next to the smallest numbers lose. If both ends of that interval round to the
 //! same number, it is the exact sum, correctly rounded.
 
-use super::packed::{Eight, Four};
+use super::packed::{Eight, Four, Job, dispatch};
 use super::{Lanes, two_sum};
 
 /// A running sum in every lane.
@@ -332,10 +332,121 @@ pub(crate) fn underflow(products: usize, third: f64) -> f64 {
     products as f64 * (2.0 + third) * SCALE
 }
 
+/// Below this many rows or numbers, a sum can take them one by one.
+pub(crate) const ONE_BY_ONE: usize = 16;
+
+/// An upper bound of the number of terms in a lane, for `n` rows or numbers.
+#[inline(always)]
+pub(crate) fn per_lane(n: usize) -> usize {
+    ONE_BY_ONE + n / 8
+}
+
+/// The last eight items, if blocks of eight leave any item out, and how many those are.
+#[inline(always)]
+pub(crate) fn left_out<T>(items: &[T]) -> Option<(&[T; 8], usize)> {
+    match (items.len() % 8, items.last_chunk()) {
+        (1.., Some(last)) => Some((last, items.len() % 8)),
+        _ => None,
+    }
+}
+
+/// Sum of eight numbers or more. The blocks of eight go to two running sums in turn.
+#[derive(Clone, Copy)]
+pub(crate) struct Sum<'a, const CERT: bool>(pub(crate) &'a [f64]);
+
+impl<const CERT: bool> Job for Sum<'_, CERT> {
+    type Out = Acc<f64, CERT>;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Self::Out {
+        let (blocks, _) = self.0.as_chunks();
+        let tail = left_out(self.0);
+        let mut even = Acc::new(E::load(&blocks[0]));
+        let mut odd = Acc::new(match (blocks.get(1), tail) {
+            (Some(block), _) => E::load(block),
+            (None, Some((last, k))) => E::load(last).and(E::last(k)),
+            (None, None) => return even.fold8(),
+        });
+        if blocks.len() > 1 {
+            let (pairs, single) = blocks[2..].as_chunks::<2>();
+            for [a, b] in pairs {
+                even = even.add(E::load(a));
+                odd = odd.add(E::load(b));
+            }
+            if let [a] = single {
+                even = even.add(E::load(a));
+            }
+            if let Some((last, k)) = tail {
+                let last = E::load(last).and(E::last(k));
+                if single.is_empty() {
+                    even = even.add(last);
+                } else {
+                    odd = odd.add(last);
+                }
+            }
+        }
+        even.merge(odd).fold8()
+    }
+}
+
+/// The sum of `x`. A lane has at most [`per_lane`] terms.
+#[inline(always)]
+pub(crate) fn sum<const CERT: bool>(x: &[f64]) -> Acc<f64, CERT> {
+    if x.len() >= 8 {
+        return dispatch(Sum(x));
+    }
+    let Some((&first, others)) = x.split_first() else {
+        return Acc::new(0.0);
+    };
+    let mut sum = Acc::new(first);
+    for &x in others {
+        sum = sum.add(x);
+    }
+    sum
+}
+
+/// Dot product of two slices with the same length.
+#[derive(Clone, Copy)]
+struct Dot<'a>(&'a [f64], &'a [f64]);
+
+impl Job for Dot<'_> {
+    type Out = Acc<f64, true>;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Self::Out {
+        let Self(x, y) = self;
+        if x.len() < 8 {
+            let mut sum = Acc::new(0.0);
+            for (&x, &y) in x.iter().zip(y) {
+                sum = sum.add_product(x, y);
+            }
+            return sum;
+        }
+        let ((xs, _), (ys, _)) = (x.as_chunks::<8>(), y.as_chunks::<8>());
+        let ((xs, last_x), (ys, last_y)) = (xs.as_chunks::<2>(), ys.as_chunks::<2>());
+        let mut even = Acc::new(E::splat(0.0));
+        let mut odd = even;
+        for ([x, next_x], [y, next_y]) in xs.iter().zip(ys) {
+            even = even.add_product(E::load(x), E::load(y));
+            odd = odd.add_product(E::load(next_x), E::load(next_y));
+        }
+        if let ([x], [y]) = (last_x, last_y) {
+            even = even.add_product(E::load(x), E::load(y));
+        }
+        if let (Some((x, k)), Some((y, _))) = (left_out(x), left_out(y)) {
+            odd = odd.add_product(E::load(x).and(E::last(k)), E::load(y));
+        }
+        even.merge(odd).fold8()
+    }
+}
+
+/// `x . y` for slices with the same length. A lane has at most [`per_lane`] terms.
+#[inline(always)]
+pub(crate) fn dot(x: &[f64], y: &[f64]) -> Acc<f64, true> {
+    dispatch(Dot(x, y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lanes::packed::Job;
     use crate::lanes::packed::testing::{Bits, on_every_isa};
     use crate::repro::ReproAcc;
 
@@ -416,6 +527,26 @@ mod tests {
                 }
                 for (isa, sums) in &certified[1..] {
                     assert!(same(sums, &certified[0].1), "{isa}, {blocks} blocks");
+                }
+            }
+        }
+    }
+
+    /// Each remainder of sixteen, and a mask for the numbers that one block has counted already.
+    #[test]
+    fn a_dot_product_has_the_same_bits_on_every_isa() {
+        let mut bits = Bits(4);
+        for n in (0..70_usize).chain([200, 201, 1023]) {
+            for spread in [0, 3, 40, 300] {
+                let [x, y, _] = data(&mut bits, n.div_ceil(8), spread);
+                let (x, y) = (&x.as_flattened()[..n], &y.as_flattened()[..n]);
+                let dots = on_every_isa(Dot(x, y));
+                for (isa, dot) in &dots {
+                    assert_eq!(dot.bits(), dots[0].1.bits(), "{isa}, {n} products");
+                }
+                let want = exact(x.iter().zip(y).map(|(&x, &y)| [x, y, 1.0]));
+                if let Some(got) = dot(x, y).rounded(per_lane(n), underflow(n, 0.0)) {
+                    assert_eq!(got.to_bits(), want.to_bits(), "{n} products");
                 }
             }
         }

@@ -1,42 +1,144 @@
 // MIT License
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
-//! Running sums of products that need four operations for each product.
+//! Running sums of products that start above a large power of two.
 //!
 //! A [`Raised`] sum starts at `1.5 top`, where `top` is a power of two. The magnitudes of all
-//! products must add up to less than `top / 2`, with room for the roundings. The rounded part
-//! `s` then never leaves the numbers from `top` to `2 top`, which all are multiples of `2 h`
-//! with `h = 2^-53 top`. The difference of two of them is exact, and a fused operation gives the
-//! error of adding a product, `|e| <= h`, rounded once. A second sum `c` takes in these errors.
+//! products must add up to at most `top / 4`. The rounded part `s` then never leaves the numbers
+//! from `top` to `2 top`, which all are multiples of `2 h` with `h = 2^-53 top`. The difference of
+//! two of them is exact, and a product moves `s` by itself and an error of at most `h`.
 //!
-//! # The certificate
+//! In two parts, a fused operation gives this error, rounded once, and a plain sum `c` takes it
+//! in. That needs four operations for a product.
 //!
-//! With `u = 2^-53`, the error of one `e` is at most `u h`, and so is what products near the
-//! smallest numbers lose as long as `top >= 2^-900`. After `t` products `c` is at most
-//! `(t + 1) h`, so the addition of the next error is off by at most `(t + 2) u h`. For `t`
+//! In three parts, the error is the exact sum of two numbers, and a second raised sum `t` takes
+//! in both. It starts at `1.5 step top`. The errors of `t` are exact numbers as well, and `c` takes
+//! in those. That needs eleven operations.
+//!
+//! # The certificate in two parts
+//!
+//! With `u = 2^-53`, the error of `s` is rounded by at most `u h`, and that also covers what
+//! products near the smallest numbers lose as long as `top >= 2^-900`. After `d` products `c` is
+//! at most `(d + 1) h`, so the addition of the next error is off by at most `(d + 2) u h`. For `d`
 //! products from one [`settle`](Raised::settle) to the next, all of this adds up to at most
-//! `t (t + 5) u h / 2`. If every such run has at most `d` products, a sum of `k` products
+//! `d (d + 5) u h / 2`. If every such run has at most `d` products, a sum of `k` products
 //! differs from `s - 1.5 top + c` by at most `k (d + 5)` times `2^-107 top`.
 //!
-//! [`round`](Raised::round) subtracts and adds a little more than that. Both results are the
-//! exact sum, correctly rounded, if they are the same number.
+//! # The certificate in three parts
+//!
+//! `t` takes in at most `(k + 1) h`. With `step = 4 u k'` for a power of two `k' >= k` it stays
+//! between `step top` and twice that, as long as there are fewer than `2^50` products. All of these
+//! numbers are multiples of `2 g` with `g = u step top`. A product changes `c` by at most `2 g`,
+//! rounded once, so that `d` products are off by at most `d (d + 4) u g` together, and all of them
+//! by at most `k (d + 4) u g`.
+//!
+//! # Many running sums
+//!
+//! [`merge`](Raised::merge) adds two sums that start from the same scale. It settles both, so that
+//! only the sum of two numbers of at most `h` or `g` is rounded.
+//!
+//! [`ends`](Raised::ends) subtracts and adds a little more than all errors together. Both results
+//! are the exact sum, correctly rounded, if they are the same number.
 
-use super::packed::Eight;
-use super::{Lanes, fast_two_sum};
+use super::packed::{Eight, Four};
+use super::{Lanes, fast_two_sum, two_sum};
 
-/// A running sum above an offset in every lane.
+/// The relative size of half a unit in the last place.
+const U: f64 = f64::EPSILON / 2.0;
+
+/// What sums with the same number of products have in common.
 #[derive(Clone, Copy)]
-pub(crate) struct Raised<L> {
+pub(crate) struct Errors {
+    /// The second part starts at `1.5 step top`.
+    step: f64,
+    /// More than the largest error of a sum, for `top = 1`.
+    bound: f64,
+}
+
+impl Errors {
+    /// For `k` products, if each of `lanes` running sums has the same number of them or one more,
+    /// and if no more than `depth` of them come between two calls of [`Raised::settle`].
+    ///
+    /// The bounds are `(k + 2) (d + 6) u^2 / 2` and `(k + 4) (d + 6) u^2 step`, and a little more
+    /// for each lane that has to be merged. They cover the errors of the module and the rounding
+    /// of `c - bound`.
+    pub(crate) fn new<const THREE: bool>(k: usize, depth: usize, lanes: usize) -> Self {
+        let run = depth.min(k / lanes + 1) as f64 + 6.0;
+        let merges = if lanes > 1 { lanes as f64 } else { 0.0 };
+        let (step, units, unit) = if THREE {
+            let step = 4.0 * U * k.next_power_of_two() as f64;
+            (step, (k as f64 + 4.0) * run + 8.0 * merges, U * U * step)
+        } else {
+            (0.0, (k as f64 + 2.0) * run + 16.0 * merges, 0.5 * U * U)
+        };
+        Self {
+            step,
+            bound: units * unit,
+        }
+    }
+}
+
+/// Where the sums in the lanes of a vector start, and how far they can be off.
+#[derive(Clone, Copy)]
+pub(crate) struct Scale<L> {
+    start: L,
+    step: L,
+    bound: L,
+}
+
+impl<L: Lanes> Scale<L> {
+    /// If `top` is zero, all products must be zeros.
+    #[inline(always)]
+    pub(crate) fn new(top: L, errors: Errors) -> Self {
+        let start = L::splat(1.5) * top;
+        Self {
+            start,
+            step: L::splat(errors.step) * start,
+            bound: L::splat(errors.bound) * top,
+        }
+    }
+
+    /// Without an error in the lanes where all products are multiples of a number that is larger
+    /// than the bound. `inverse` is one divided by this number or by a smaller one, or zero if all
+    /// products are zeros.
+    ///
+    /// What an operation rounds away is such a multiple as well, and it is below the bound. So
+    /// nothing is.
+    #[inline(always)]
+    pub(crate) fn unless_exact(self, inverse: L) -> Self {
+        let bound = self.bound.zero_where_below(self.bound * inverse, 1.0);
+        Self { bound, ..self }
+    }
+}
+
+impl Scale<f64> {
+    /// The same scale in every lane.
+    #[inline(always)]
+    pub(crate) fn splat<L: Lanes>(self) -> Scale<L> {
+        Scale {
+            start: L::splat(self.start),
+            step: L::splat(self.step),
+            bound: L::splat(self.bound),
+        }
+    }
+}
+
+/// A running sum above an offset in every lane, in two or in `THREE` parts.
+#[derive(Clone, Copy)]
+pub(crate) struct Raised<L, const THREE: bool> {
     s: L,
+    /// Zero in a sum of two parts.
+    t: L,
     c: L,
 }
 
-impl<L: Lanes> Raised<L> {
-    /// The empty sum. If `top` is zero, all products must be zeros.
+impl<L: Lanes, const THREE: bool> Raised<L, THREE> {
+    /// The empty sum.
     #[inline(always)]
-    pub(crate) fn new(top: L) -> Self {
+    pub(crate) fn new(scale: Scale<L>) -> Self {
         Self {
-            s: L::splat(1.5) * top,
+            s: scale.start,
+            t: if THREE { scale.step } else { L::splat(0.0) },
             c: L::splat(0.0),
         }
     }
@@ -44,53 +146,117 @@ impl<L: Lanes> Raised<L> {
     #[inline(always)]
     pub(crate) fn add_product(self, a: L, b: L) -> Self {
         let s = a.fma(b, self.s);
+        if THREE {
+            // `s` moves by `p + q - e - q`, and `t` by `e + q` less what `c` takes in. All of
+            // these differences are exact but for the last addition of `lost`.
+            let (p, q) = a.two_prod(b);
+            let e = p + (self.s - s);
+            let t = (self.t + e) + q;
+            let lost = (e + (self.t - t)) + q;
+            return Self {
+                s,
+                t,
+                c: self.c + lost,
+            };
+        }
         Self {
             s,
+            t: self.t,
             c: self.c + a.fma(b, self.s - s),
         }
     }
 
-    /// Moves what fits from `c` to `s`, without an error.
+    /// Moves what fits from `c` to the part above it, without an error.
     #[inline(always)]
     pub(crate) fn settle(self) -> Self {
+        if THREE {
+            let (t, c) = fast_two_sum(self.t, self.c);
+            return Self { s: self.s, t, c };
+        }
         let (s, c) = fast_two_sum(self.s, self.c);
-        Self { s, c }
+        Self { s, t: self.t, c }
     }
 
-    /// Two numbers that are the same only if they are the sum, correctly rounded. `top` is that
-    /// of [`new`](Self::new), and `units` comes from [`units`].
+    /// The sum of the products in both sums, which start from the same `scale`.
     #[inline(always)]
-    pub(crate) fn round(self, top: L, units: f64) -> [L; 2] {
-        const UNIT: f64 = f64::from_bits((1023 - 107) << 52);
-        let sum = self.s - L::splat(1.5) * top;
-        let bound = L::splat(units * UNIT) * top;
-        [sum + (self.c - bound), sum + (self.c + bound)]
+    pub(crate) fn merge(self, other: Self, scale: Scale<L>) -> Self {
+        let (a, b) = (self.settle(), other.settle());
+        Self {
+            s: a.s + (b.s - scale.start),
+            t: if THREE { a.t + (b.t - scale.step) } else { a.t },
+            c: a.c + b.c,
+        }
+    }
+
+    /// Two numbers that are the same only if they are the sum, correctly rounded. `scale` is that
+    /// of [`new`](Self::new).
+    #[inline(always)]
+    pub(crate) fn ends(self, scale: Scale<L>) -> [L; 2] {
+        if THREE {
+            /// Below all numbers but zero.
+            const LEAST: f64 = f64::from_bits(1);
+            let sum = self.settle();
+            let (x, y) = two_sum(sum.s - scale.start, sum.t - scale.step);
+            // The rounding of `y + c`, unless one of them is zero.
+            let slack = (L::splat(4.0 * U * U) * x.abs())
+                .zero_where_below(y.abs(), LEAST)
+                .zero_where_below(sum.c.abs() + scale.bound, LEAST);
+            let bound = scale.bound + slack;
+            return [x + (y + (sum.c - bound)), x + (y + (sum.c + bound))];
+        }
+        let sum = self.s - scale.start;
+        [sum + (self.c - scale.bound), sum + (self.c + scale.bound)]
     }
 }
 
-impl<E: Eight> Raised<E> {
+impl<E: Eight, const THREE: bool> Raised<E, THREE> {
     #[inline(always)]
-    pub(crate) fn load([s, c]: &[[f64; 8]; 2]) -> Self {
+    pub(crate) fn load([s, t, c]: &[[f64; 8]; 3]) -> Self {
         Self {
             s: E::load(s),
+            t: if THREE { E::load(t) } else { E::splat(0.0) },
             c: E::load(c),
         }
     }
 
     #[inline(always)]
-    pub(crate) fn store(self, [s, c]: &mut [[f64; 8]; 2]) {
+    pub(crate) fn store(self, [s, t, c]: &mut [[f64; 8]; 3]) {
         self.s.store(s);
+        if THREE {
+            self.t.store(t);
+        }
         self.c.store(c);
     }
-}
 
-/// The largest error of a sum of `k` products in units of `2^-107 top`, if no more than `depth`
-/// of them come between two calls of [`Raised::settle`].
-///
-/// This is `(k + 2) (d + 6)` for `d = min(k, depth)`. It covers the `k (d + 5)` of the module
-/// and the rounding of `c - bound`, which is off by at most `u |c| <= 2 (d + 1)` units.
-pub(crate) fn units(k: usize, depth: usize) -> f64 {
-    (k as f64 + 2.0) * (k.min(depth) as f64 + 6.0)
+    /// The sum over the eight lanes, which all start from the same `scale`.
+    #[inline(always)]
+    pub(crate) fn fold8(self, scale: Scale<f64>) -> Raised<f64, THREE> {
+        let ([s0, s1], [t0, t1], [c0, c1]) = (self.s.halves(), self.t.halves(), self.c.halves());
+        let half = Raised::<E::Half, THREE> {
+            s: s0,
+            t: t0,
+            c: c0,
+        }
+        .merge(
+            Raised {
+                s: s1,
+                t: t1,
+                c: c1,
+            },
+            scale.splat(),
+        );
+        let (s, t, c) = (half.s.array(), half.t.array(), half.c.array());
+        let mut lanes = [Raised::<f64, THREE>::new(scale); 4];
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            *lane = Raised {
+                s: s[i],
+                t: t[i],
+                c: c[i],
+            };
+        }
+        let [a, b, c, d] = lanes;
+        a.merge(c, scale).merge(b.merge(d, scale), scale)
+    }
 }
 
 /// A power of two above a number without a sign, and at least `2^-400`. Zero for a zero, and

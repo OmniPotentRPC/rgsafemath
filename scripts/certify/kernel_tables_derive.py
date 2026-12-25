@@ -170,7 +170,7 @@ def atan_share(t2: mp.mpf) -> mp.mpf:
 
 # The largest reduced argument of the quick path of exp, with room for the rounded product
 # that selects the table entry.
-EXP_R_MAX = mp.log(2) / 256 * (1 + mp.ldexp(1, -12))
+EXP_R_MAX = mp.log(2) / 8192 * (1 + mp.ldexp(1, -12))
 
 KERNELS = {
     # sin(pi r) / r with t = r^2 and |r| <= 1/4
@@ -256,7 +256,7 @@ KERNELS = {
             hi=EXP_R_MAX,
             label=lambda j: f"r^{j}",
         )
-        for name, tail in (("quick_exp", 3), ("quick_expm1", 4))
+        for name, tail in (("quick_exp", 2), ("quick_expm1", 3))
     },
     # ln(1 + r) / r with |r| <= 2^-7
     "quick_ln": Kernel(
@@ -576,7 +576,10 @@ def quick_tables() -> tuple[dict[str, list[list[float]]], dict[str, float]]:
     ]
     rows = {"ERF": erf, "ERFCX_NEAR": near, "ERFCX": wide}
     tables = {
-        "EXP2": [split(mp.mpf(2) ** (mp.mpf(j) / 128), 2) for j in range(128)],
+        **{
+            name: [split(mp.mpf(2) ** (mp.mpf(j) / steps), 2) for j in range(64)]
+            for name, steps in (("EXP2_COARSE", 64), ("EXP2_FINE", 4096))
+        },
         "ATAN": [split(mp.atan(c), 2) for c in ATAN_CENTERS],
         **{name: [row for row, _ in table] for name, table in rows.items()},
     }

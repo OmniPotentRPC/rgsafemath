@@ -23,11 +23,11 @@ const fn floats<const ROWS: usize, const COLUMNS: usize>(
     out
 }
 
-/// Coefficients of `exp(r)` for `|r| <= ln(2) / 256`, after `1 + r + r^2 / 2`.
-pub(crate) const EXP_TAIL: [f64; 3] = [];
+/// Coefficients of `exp(r)` for `|r| <= ln(2) / 8192`, after `1 + r + r^2 / 2`.
+pub(crate) const EXP_TAIL: [f64; 2] = [];
 
 /// The same with one more term, for `exp(r) - 1`.
-pub(crate) const EXPM1_TAIL: [f64; 4] = [];
+pub(crate) const EXPM1_TAIL: [f64; 3] = [];
 
 /// Coefficients of `ln(1 + r)` for `|r| <= 2^-7`, after `r - r^2 / 2`.
 pub(crate) const LN_TAIL: [f64; 6] = [];
@@ -38,8 +38,11 @@ pub(crate) const ATAN_TAIL: [f64; 4] = [];
 /// Coefficients of `sqrt(pi) x erfcx(x)` for `x >= 27`, after `1 - 1 / (2 x^2)`.
 pub(crate) const ERFCX_SERIES: [f64; 6] = [];
 
-/// `2^(j / 128)` as a sum of two numbers, for `0 <= j < 128`.
-pub(crate) static EXP2: [[f64; 2]; 128] = floats([]);
+/// `2^(j / 64)` as a sum of two numbers, for `0 <= j < 64`.
+pub(crate) static EXP2_COARSE: [[f64; 2]; 64] = floats([]);
+
+/// `2^(j / 4096)` as a sum of two numbers, for `0 <= j < 64`.
+pub(crate) static EXP2_FINE: [[f64; 2]; 64] = floats([]);
 
 /// `atan(c)` as a sum of two numbers. Entry `8 (e + 6) + j` belongs to the middle `c` of
 /// the interval `2^e [1 + j / 8, 1 + (j + 1) / 8)`, for `-6 <= e < 6` and `0 <= j < 8`.

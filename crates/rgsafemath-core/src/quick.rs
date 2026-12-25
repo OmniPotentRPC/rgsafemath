@@ -20,7 +20,8 @@ use crate::elem::{
     LN2_HI, LN2_LO, LOG10_2_42_HI, LOG10_2_42_LO, PI_2_HI, PI_2_LO, abs_f64, copysign_f64,
 };
 use crate::quick_tables::{
-    ATAN, ATAN_TAIL, ERF, ERFCX, ERFCX_NEAR, ERFCX_SERIES, EXP_TAIL, EXP2, EXPM1_TAIL, LN_TAIL,
+    ATAN, ATAN_TAIL, ERF, ERFCX, ERFCX_NEAR, ERFCX_SERIES, EXP_TAIL, EXP2_COARSE, EXP2_FINE,
+    EXPM1_TAIL, LN_TAIL,
 };
 use crate::special::{INV_SQRT_PI_HI, INV_SQRT_PI_LO};
 
@@ -72,41 +73,43 @@ fn scale(y: f64, m: u64) -> f64 {
     f64::from_bits(y.to_bits().wrapping_add(m))
 }
 
-/// `(t, r, r_lo)` with `x = k ln(2) / 128 + r + r_lo` and `|r| <= ln(2) / 256`, for
-/// `|x| <= 750`. The integer `k` is in the low bits of `t`.
+/// `(k, r, r_lo)` with `x = k ln(2) / 4096 + r + r_lo` and `|r| <= ln(2) / 8192`, for
+/// `|x| <= 750`. The integer `k` is in the low bits of the first number.
 ///
-/// `x - k * LN2_128_HI` is a multiple of `2^-61` below `2^-8`, so it has no rounding error.
+/// `x - k * HI` is a multiple of `2^-66` below `2^-13`, so it has no rounding error.
 #[inline(always)]
-fn exp_split(x: f64) -> (f64, f64, f64) {
+fn exp_split(x: f64) -> (u64, f64, f64) {
     const SHIFT: f64 = 6_755_399_441_055_744.0; // 1.5 * 2^52
-    const LN2_128_HI: f64 = LN2_HI / 128.0;
-    const LN2_128_LO: f64 = LN2_LO / 128.0;
-    let t = fma(x, 4.0 * INV_LN2_32, SHIFT);
+    const HI: f64 = LN2_HI / 4096.0;
+    const LO: f64 = LN2_LO / 4096.0;
+    let t = fma(x, 128.0 * INV_LN2_32, SHIFT);
     let k = t - SHIFT;
-    let first = fma(-k, LN2_128_HI, x);
-    let r = fma(-k, LN2_128_LO, first);
-    (t, r, fma(-k, LN2_128_LO, first - r))
+    let first = fma(-k, HI, x);
+    let r = fma(-k, LO, first);
+    (t.to_bits(), r, fma(-k, LO, first - r))
 }
 
-/// `(h, l, m)` with `2^(k / 128) = (h + l) 2^m` for the `k` in the low bits of `t`. `m` is in
-/// the place of the exponent of a number.
+/// `(h, l, m)` with `2^(k / 4096) = (h + l) 2^m` and `1 <= h < 2`. `m` is in the place of the
+/// exponent of a number.
 #[inline(always)]
-fn exp_table(t: f64) -> (f64, f64, u64) {
-    let [h, l] = EXP2[t.to_bits() as usize & 127];
-    (h, l, (t.to_bits() >> 7) << 52)
+fn exp_table(k: u64) -> (f64, f64, u64) {
+    let [a, a_lo] = EXP2_COARSE[(k >> 6) as usize & 63];
+    let [b, b_lo] = EXP2_FINE[k as usize & 63];
+    let (h, h_lo) = two_prod(a, b);
+    (h, fma(a, b_lo, fma(a_lo, b, h_lo)), (k >> 12) << 52)
 }
 
-/// `(exp(r) - 1 - r) / r^2` for `|r| <= ln(2) / 256`, up to `2^-68.7 / |r|`.
+/// `(exp(r) - 1 - r) / r^2` for `|r| <= ln(2) / 8192`.
 #[inline(always)]
 fn expm1_tail(r: f64, r2: f64) -> f64 {
-    let [c3, c4, c5, c6] = EXPM1_TAIL;
-    fma(fma(c6, r2, fma(c5, r, c4)), r2, fma(c3, r, 0.5))
+    let [c3, c4, c5] = EXPM1_TAIL;
+    fma(fma(c5, r, c4), r2, fma(c3, r, 0.5))
 }
 
-/// `K = 1.9e-19`, of which the polynomial takes `1.35e-19`. In `Q = 1.06e-18` the sum
-/// `h * q + l` has an error of `2^-61.5`, the product `l * q` that is left out `2^-61.7`,
-/// `r` and `q` have `2^-62` each, and the polynomial has `2^-63.9`.
-const EXP_DISTANCE: f64 = 1.3e-18;
+/// `K = 1.9e-19`, of which the polynomial takes `1.35e-19`. `Q = 7.3e-20`: the rounding error
+/// of `r` is `2^-67`, and those of `h * r`, of the last sum and the two of `p` are `2^-66.5`
+/// each. The product of `l` and `r` is left out. It is at most three times that.
+const EXP_DISTANCE: f64 = 2.7e-19;
 
 /// `exp(x) = (hi + lo) 2^m` for `|x| < 706`.
 #[inline(always)]
@@ -114,12 +117,11 @@ fn exp_sum(x: f64) -> Option<((f64, f64), u64)> {
     if !within(abs_f64(x), 0.0, 706.0) {
         return None;
     }
-    let (t, r, _) = exp_split(x);
-    let (h, l, m) = exp_table(t);
-    let [c3, c4, c5] = EXP_TAIL;
-    let r2 = r * r;
-    let q = fma(fma(fma(c5, r, c4), r2, fma(c3, r, 0.5)), r2, r);
-    Some(((h, fma(h, q, l)), m))
+    let (k, r, _) = exp_split(x);
+    let (h, l, m) = exp_table(k);
+    let [c3, c4] = EXP_TAIL;
+    let p = fma(fma(c4, r, c3), r * r, fma(0.5, r, 1.0));
+    Some(((h, fma(h * r, p, l)), m))
 }
 
 /// [`crate::elem::exp_certified`]
@@ -129,10 +131,9 @@ pub(crate) fn exp(x: f64) -> Option<f64> {
     Some(scale(settle(sum, const { margin(EXP_DISTANCE) })?, m))
 }
 
-/// `K = 4.5e-20`. `Q = 6.7e-19` comes from the roundings of the square term and from the
-/// product `l * q` that is left out. The square term is at most `2^-9.5` of the result, for
-/// `|x|` near `ln(2) / 256`.
-const EXPM1_DISTANCE: f64 = 7.5e-19;
+/// `K = 4.5e-20`. `Q = 2.5e-20` comes from the roundings of the square term. It is at most
+/// `2^-14.5` of the result, for `|x|` near `ln(2) / 8192`.
+const EXPM1_DISTANCE: f64 = 8e-20;
 
 /// `exp(x) - 1` for `2^-54 <= |x| < 36`.
 #[inline(always)]
@@ -141,8 +142,8 @@ fn expm1_sum(x: f64) -> Option<(f64, f64)> {
     if !within(abs_f64(x), 5.551_115_123_125_783e-17, 36.0) {
         return None;
     }
-    let (t, r, r_lo) = exp_split(x);
-    let (h, l, m) = exp_table(t);
+    let (k, r, r_lo) = exp_split(x);
+    let (h, l, m) = exp_table(k);
     let power = scale(1.0, m);
     let (h, l) = (h * power, l * power);
     // Both sums are exact. The second one is 0 for h >= 1/2.
@@ -386,9 +387,9 @@ fn erfc_near_sum(x: f64) -> Option<(f64, f64)> {
     Some((s, s_lo - sign * e_lo))
 }
 
-/// `K = 2e-19` is the error of the exponential in the kernel. `Q = 8.7e-19` has eight
-/// roundings of the terms from `t^2` on, which are below `2^-10` of the result.
-const ERFC_FAR_DISTANCE: f64 = 1.1e-18;
+/// `K = 2e-19` is the error of the exponential in the kernel. `Q = 4.9e-19` is the error of
+/// [`row`] and that of the last sum, which is as large as one rounding there.
+const ERFC_FAR_DISTANCE: f64 = 7.2e-19;
 
 /// `exp(-x^2) erfcx(x) = (hi + lo) 2^m` for `1/2 <= x < 26.5`.
 #[inline(always)]
@@ -398,21 +399,21 @@ fn erfc_far_sum(x: f64) -> Option<((f64, f64), u64)> {
     }
     let (b, b_lo) = erfcx_row(x)?;
 
-    // -x^2 = k ln(2) / 128 + r + r_lo, and exp(r + r_lo) = 1 + r + q
+    // -x^2 = k ln(2) / 4096 + r + r_lo, and exp(r + r_lo) = 1 + r + q
     let (x2, x2_lo) = two_prod(x, x);
-    let (t, r, r_lo) = exp_split(-x2);
+    let (k, r, r_lo) = exp_split(-x2);
     let r_lo = r_lo - x2_lo;
     let r2 = r * r;
     let q = fma(expm1_tail(r, r2), r2, fma(r_lo, r, r_lo));
 
     // (h + l) (1 + r + q) (b + b_lo) 2^m
-    let (h, l, m) = exp_table(t);
+    let (h, l, m) = exp_table(k);
     let (g, g_lo) = two_prod(h, b);
-    let g_lo = fma(l, b, fma(h, b_lo, g_lo));
     let (p, p_lo) = two_prod(g, r);
     let (s, s_lo) = fast_two_sum(g, p);
-    let lo = fma(g, q, fma(g_lo, r + q, g_lo) + (s_lo + p_lo));
-    Some(((s, lo), m))
+    let lo = fma(l, b + b_lo, g_lo) + (s_lo + p_lo);
+    let lo = fma(g, q, h * b_lo * (r + q)) + lo;
+    Some(((s, fma(h, b_lo, lo)), m))
 }
 
 /// [`crate::special::erfc_certified`]

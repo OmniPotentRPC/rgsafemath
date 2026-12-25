@@ -64,6 +64,7 @@ fn evaluate_slice(kernel: &str, xs: &[f64], out: &mut [f64]) -> bool {
         "erfcx_certified" => rg::erfcx_certified_slice(xs, out),
         "erfcx_deriv_certified" => rg::erfcx_deriv_certified_slice(xs, out),
         "exp_certified" => rg::exp_certified_slice(xs, out),
+        "ln_certified" => rg::ln_certified_slice(xs, out),
         "phi1_certified" => rg::phi1_certified_slice(xs, out),
         "phi2_certified" => rg::phi2_certified_slice(xs, out),
         "sinpi_certified" => rg::sinpi_certified_slice(xs, out),

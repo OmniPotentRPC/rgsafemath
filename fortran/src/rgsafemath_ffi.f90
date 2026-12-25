@@ -1,7 +1,7 @@
 ! MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 !> Low-level ISO_C_BINDING declarations for librgsafemath.
 module rgsafemath_ffi
-  use, intrinsic :: iso_c_binding, only: c_double, c_int32_t, c_size_t
+  use, intrinsic :: iso_c_binding, only: c_double, c_int32_t, c_int64_t, c_ptr, c_size_t
   implicit none
   private
 
@@ -15,6 +15,38 @@ module rgsafemath_ffi
     real(c_double) :: comp
   end type rgsafemath_sum2_t
 
+  type, bind(C), public :: rgsafemath_binary128_t
+    integer(c_int64_t) :: lo
+    integer(c_int64_t) :: hi
+  end type rgsafemath_binary128_t
+
+  !> Options for the binary128 reductions and products.
+  !> Each field is a 32-bit unsigned integer stored in a 32-bit integer.
+  !> A zeroed value is the default.
+  !> arith: 0 nearest-even, 1 approximate, 2 toward zero.
+  !> accumulate: 0 plain, 1 compensated, 2 reproducible.
+  !> block: 0 blocked, 1 unblocked.
+  !> threads: 0 or 1 runs on the calling thread.
+  !> tier: 0 auto, 1 scalar, 2 SSE2, 3 AVX2, 4 AVX-512, 5 NEON.
+  !> prefetch and streaming: nonzero turns those on.
+  !> Pass c_loc(opts) for the opts argument of a binary128 call.
+  type, bind(C), public :: rgsafemath_binary128_opts_t
+    integer(c_int32_t) :: arith = 0
+    integer(c_int32_t) :: accumulate = 0
+    integer(c_int32_t) :: block = 0
+    integer(c_int32_t) :: threads = 0
+    integer(c_int32_t) :: tier = 0
+    integer(c_int32_t) :: prefetch = 0
+    integer(c_int32_t) :: streaming = 0
+  end type rgsafemath_binary128_opts_t
+
+  public :: rgsafemath_binary128_add, rgsafemath_binary128_sub
+  public :: rgsafemath_binary128_mul, rgsafemath_binary128_div
+  public :: rgsafemath_binary128_sqrt, rgsafemath_binary128_fma
+  public :: rgsafemath_binary128_from_f64, rgsafemath_binary128_to_f64
+  public :: rgsafemath_binary128_sum, rgsafemath_binary128_dot
+  public :: rgsafemath_binary128_norm2
+  public :: rgsafemath_binary128_gemv, rgsafemath_binary128_gemm
   public :: rgsafemath_unit_roundoff
   public :: rgsafemath_verify_no_fp_contraction
   public :: rgsafemath_two_sum
@@ -36,6 +68,7 @@ module rgsafemath_ffi
   public :: rgsafemath_ozaki2_dot
   public :: rgsafemath_ozaki2_gemm
   public :: rgsafemath_ln_certified
+  public :: rgsafemath_ln_fast
   public :: rgsafemath_ln1p_certified
   public :: rgsafemath_exp_certified
   public :: rgsafemath_expm1_certified
@@ -57,6 +90,16 @@ module rgsafemath_ffi
   public :: rgsafemath_log_add_exp_certified
   public :: rgsafemath_log_sum_exp_certified
   public :: rgsafemath_exp_slice
+  public :: rgsafemath_expm1_slice, rgsafemath_expm1_slice_parallel
+  public :: rgsafemath_ln1p_slice, rgsafemath_ln1p_slice_parallel
+  public :: rgsafemath_atan_slice, rgsafemath_atan_slice_parallel
+  public :: rgsafemath_atan2_slice, rgsafemath_atan2_slice_parallel
+  public :: rgsafemath_asin_slice, rgsafemath_asin_slice_parallel
+  public :: rgsafemath_acos_slice, rgsafemath_acos_slice_parallel
+  public :: rgsafemath_erf_slice, rgsafemath_erf_slice_parallel
+  public :: rgsafemath_erfc_slice, rgsafemath_erfc_slice_parallel
+  public :: rgsafemath_ln_slice
+  public :: rgsafemath_ln_fast_slice
   public :: rgsafemath_erfcx_slice
   public :: rgsafemath_erfcx_deriv_certified_slice
   public :: rgsafemath_erfcx_deriv_slice
@@ -232,6 +275,12 @@ module rgsafemath_ffi
       real(c_double) :: r
     end function
 
+    function rgsafemath_ln_fast(x) bind(C, name="rgsafemath_ln_fast") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
     function rgsafemath_ln1p_certified(t) bind(C, name="rgsafemath_ln1p_certified") result(r)
       import :: c_double
       real(c_double), value :: t
@@ -364,6 +413,168 @@ module rgsafemath_ffi
 
     function rgsafemath_exp_slice(xs, out_y, n) &
         bind(C, name="rgsafemath_exp_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_expm1_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_expm1_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_expm1_slice_parallel(xs, out_y, n) &
+        bind(C, name="rgsafemath_expm1_slice_parallel") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_ln1p_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_ln1p_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_ln1p_slice_parallel(xs, out_y, n) &
+        bind(C, name="rgsafemath_ln1p_slice_parallel") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_atan_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_atan_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_atan_slice_parallel(xs, out_y, n) &
+        bind(C, name="rgsafemath_atan_slice_parallel") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_atan2_slice(ys, xs, out_y, n) &
+        bind(C, name="rgsafemath_atan2_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: ys(*), xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_atan2_slice_parallel(ys, xs, out_y, n) &
+        bind(C, name="rgsafemath_atan2_slice_parallel") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: ys(*), xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_asin_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_asin_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_asin_slice_parallel(xs, out_y, n) &
+        bind(C, name="rgsafemath_asin_slice_parallel") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_acos_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_acos_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_acos_slice_parallel(xs, out_y, n) &
+        bind(C, name="rgsafemath_acos_slice_parallel") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_erf_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_erf_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_erf_slice_parallel(xs, out_y, n) &
+        bind(C, name="rgsafemath_erf_slice_parallel") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_erfc_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_erfc_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_erfc_slice_parallel(xs, out_y, n) &
+        bind(C, name="rgsafemath_erfc_slice_parallel") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_ln_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_ln_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_ln_fast_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_ln_fast_slice") result(rc)
       import :: c_double, c_size_t, c_int32_t
       real(c_double), intent(in) :: xs(*)
       real(c_double), intent(out) :: out_y(*)
@@ -666,6 +877,123 @@ module rgsafemath_ffi
       integer(c_size_t), value :: m, k, n
       integer(c_int32_t), value :: backend
       real(c_double), intent(out) :: out(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_binary128_add(a, b, out) &
+        bind(C, name="rgsafemath_binary128_add") result(rc)
+      import :: c_int32_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: a, b
+      type(rgsafemath_binary128_t), intent(out) :: out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_binary128_sub(a, b, out) &
+        bind(C, name="rgsafemath_binary128_sub") result(rc)
+      import :: c_int32_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: a, b
+      type(rgsafemath_binary128_t), intent(out) :: out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_binary128_mul(a, b, out) &
+        bind(C, name="rgsafemath_binary128_mul") result(rc)
+      import :: c_int32_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: a, b
+      type(rgsafemath_binary128_t), intent(out) :: out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_binary128_div(a, b, out) &
+        bind(C, name="rgsafemath_binary128_div") result(rc)
+      import :: c_int32_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: a, b
+      type(rgsafemath_binary128_t), intent(out) :: out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_binary128_sqrt(a, out) &
+        bind(C, name="rgsafemath_binary128_sqrt") result(rc)
+      import :: c_int32_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: a
+      type(rgsafemath_binary128_t), intent(out) :: out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_binary128_fma(a, b, c, out) &
+        bind(C, name="rgsafemath_binary128_fma") result(rc)
+      import :: c_int32_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: a, b, c
+      type(rgsafemath_binary128_t), intent(out) :: out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_binary128_from_f64(x, out) &
+        bind(C, name="rgsafemath_binary128_from_f64") result(rc)
+      import :: c_double, c_int32_t, rgsafemath_binary128_t
+      real(c_double), value :: x
+      type(rgsafemath_binary128_t), intent(out) :: out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_binary128_to_f64(x, out) &
+        bind(C, name="rgsafemath_binary128_to_f64") result(rc)
+      import :: c_double, c_int32_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: x
+      real(c_double), intent(out) :: out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_binary128_dot(x, y, n, opts, out) &
+        bind(C, name="rgsafemath_binary128_dot") result(rc)
+      import :: c_int32_t, c_ptr, c_size_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: x(*), y(*)
+      integer(c_size_t), value :: n
+      type(c_ptr), value :: opts
+      type(rgsafemath_binary128_t), intent(out) :: out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_binary128_sum(values, n, opts, out) &
+        bind(C, name="rgsafemath_binary128_sum") result(rc)
+      import :: c_int32_t, c_ptr, c_size_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: values(*)
+      integer(c_size_t), value :: n
+      type(c_ptr), value :: opts
+      type(rgsafemath_binary128_t), intent(out) :: out
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_binary128_norm2(values, n, opts, out) &
+        bind(C, name="rgsafemath_binary128_norm2") result(rc)
+      import :: c_int32_t, c_ptr, c_size_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: values(*)
+      integer(c_size_t), value :: n
+      type(c_ptr), value :: opts
+      type(rgsafemath_binary128_t), intent(out) :: out
+      integer(c_int32_t) :: rc
+    end function
+
+    !> y = A x with A stored row-major as m rows of k.
+    function rgsafemath_binary128_gemv(a, m, k, x, y, opts) &
+        bind(C, name="rgsafemath_binary128_gemv") result(rc)
+      import :: c_int32_t, c_ptr, c_size_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: a(*), x(*)
+      integer(c_size_t), value :: m, k
+      type(rgsafemath_binary128_t), intent(out) :: y(*)
+      type(c_ptr), value :: opts
+      integer(c_int32_t) :: rc
+    end function
+
+    !> C = A B with A m by k, B k by n, and C m by n, all row-major.
+    !> k is the shared dimension, and C is overwritten.
+    function rgsafemath_binary128_gemm(a, b, c, m, n, k, opts) &
+        bind(C, name="rgsafemath_binary128_gemm") result(rc)
+      import :: c_int32_t, c_ptr, c_size_t, rgsafemath_binary128_t
+      type(rgsafemath_binary128_t), intent(in) :: a(*), b(*)
+      type(rgsafemath_binary128_t), intent(out) :: c(*)
+      integer(c_size_t), value :: m, n, k
+      type(c_ptr), value :: opts
       integer(c_int32_t) :: rc
     end function
 

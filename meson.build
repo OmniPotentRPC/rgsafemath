@@ -16,6 +16,7 @@ project(
 
 py = import('python').find_installation('python3')
 cc = meson.get_compiler('c')
+cpp = meson.get_compiler('cpp')
 m_dep = cc.find_library('m', required: false)
 thread_dep = dependency('threads')
 dl_dep = cc.find_library('dl', required: false)
@@ -134,6 +135,23 @@ if get_option('build_tests')
     dependencies: [rgsafemath_dep],
   )
   test('cpp_api', cpp_test)
+
+  if host_machine.cpu_family() == 'x86_64' and cpp.get_id() in ['gcc', 'clang']
+    linkage_wide = static_library(
+      'header_linkage_wide',
+      files('tests/header_linkage_wide.cpp'),
+      cpp_args: ['-O0', '-march=x86-64', '-mavx512f', '-ffp-contract=off'],
+      dependencies: [rgsafemath_dep],
+    )
+    linkage_test = executable(
+      'header_linkage',
+      files('tests/header_linkage_base.cpp'),
+      cpp_args: ['-O0', '-march=x86-64', '-ffp-contract=off'],
+      link_with: [linkage_wide],
+      dependencies: [rgsafemath_dep],
+    )
+    test('header_linkage', linkage_test)
+  endif
 
   # The bridge needs argv (emit/verify). Build it here; the Python job runs it.
   executable(

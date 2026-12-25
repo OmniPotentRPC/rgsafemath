@@ -451,9 +451,11 @@ Module summary
   ``ozaki2_gemm_into_colmajor``, ``ozaki2_dot``, ``gram_upper_u64``, ``gram_upper_f64``,
   ``gram_upper_f64_simd``, ``gram_upper_ozaki_ii``, ``u64_values_fit_f64``.
 
-- ``rgsafemath_core::elem``: ``ln_reduced``, ``ln_certified``, ``ln1p_certified``,
-  ``exp_certified``, ``exp_certified_slice``, ``expm1_certified``,
-  ``atan_certified``, ``half_minus_atan_over_pi``, ``one_minus_sum``.
+- ``rgsafemath_core::elem``: ``ln_reduced``,
+  ``ln_certified``, ``ln_certified_slice``, ``ln_fast``, ``ln_fast_slice``,
+  ``ln1p_certified``, ``exp_certified``, ``exp_certified_slice``,
+  ``expm1_certified``, ``atan_certified``, ``half_minus_atan_over_pi``,
+  ``one_minus_sum``.
 
 - ``rgsafemath_core::special``: ``erfcx_certified`` and ``erfcx_certified_slice``.
   Its derivative: ``erfcx_deriv`` and ``erfcx_deriv_slice``.
@@ -555,7 +557,7 @@ Module summary
   Stats: ``WelfordState``, ``welford_stats``, and ``chan_merge``.
   Polynomials: ``comp_horner`` and ``comp_clenshaw``.
   Norms and scaling:
-  ``blue_norm2`` (AVX-512F/AVX2+FMA with Blue fallback), ``blue_norm2_rows``, ``ruiz_equilibrate``,
+  ``blue_norm2`` (AVX-512F/AVX2+FMA with Blue fallback), ``blue_norm2_rows``, ``dot2_rows``, ``ruiz_equilibrate``,
   and ``ruiz_equilibrate_colmajor``.
   Orthogonalization: ``safe_givens`` and ``mgs2_reorthogonalize``.
   Exact sums: ``fast_acc_sum``, ``exact_sum_sign``, and ``fab_sum``.
@@ -933,3 +935,43 @@ or ``NotConverged`` (a zero bordered symmetric pivot).
 C++20 adds pointer and ``std::span`` overloads of the ``_cm`` entry points.
 Fortran 2008 (``use rgsafemath``) passes column-major arrays.
 Python takes row-major NumPy arrays and returns the same report fields.
+
+Optional binary128 path
+-----------------------
+
+The encoding is one sign bit, a 15-bit exponent, and a 113-bit significand.
+Platform ``long double`` is binary128 on aarch64 Linux.
+On x86_64, ``long double`` is the 80-bit extended format.
+The stored binary128 value is this two-limb encoding on every platform.
+An invalid operation returns the positive canonical quiet NaN,
+``0x7fff8000000000000000000000000000``.
+IEEE 754 leaves the sign of that NaN unspecified.
+libquadmath returns a negative canonical quiet NaN for the same operation.
+A NaN operand is returned with the quiet bit set.
+Its sign and payload stay as they were.
+The first NaN in operand order wins.
+Reductions keep the earliest NaN of their input in the same way.
+AVX2, AVX-512, and NEON add same-sign and opposite-sign normals in registers.
+SSE2 addition calls the scalar kernel.
+Easy multiply lanes run in SSE2, AVX2, and AVX-512 registers.
+Easy fused multiply-add lanes use those same registers.
+A lane outside that range uses the scalar kernel.
+AVX-512 square root rounds a positive finite value from a double-word estimate.
+The other tiers call that same scalar root.
+A short subnormal still passes through ``norm_113`` before the odd shift.
+Division takes a hardware quotient of two normalized significands.
+One rounding step finishes that quotient.
+The reproducible dot keeps an exact product window.
+The blocked matrix product keeps that same window.
+A unit-binade product on x86_64 can use a short integer dot.
+A short elementwise slice stays on the calling thread.
+Every tier returns the scalar bits.
+Outside that window, the plain dot uses fused multiply-add.
+The plain matrix product does the same.
+The plain product packs B by columns into panels of 16 columns.
+A panel of 16 columns at ``k = 1024`` is 256 KiB.
+Each output stays one chain along k.
+The compiler conversion uses the compiler's 113-bit binary128 type.
+GCC names that type ``__float128`` on x86 and ``_Float128`` elsewhere.
+Clang names ``__float128`` where that keyword exists.
+Clang on aarch64 Linux names ``long double``.

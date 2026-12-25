@@ -1,0 +1,1528 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
+//! Sum, dot product, and Euclidean norm.
+//!
+//! Plain rounds a running total. Compensated keeps a binary128 residual.
+//! Reproducible adds the exact significands and rounds once, so the bits do
+//! not depend on how many threads own the slices.
+//! A run of finite products stays in a 384-bit window and rounds once.
+//! A special, or a product that does not fit, spills into the full bins.
+
+use alloc::boxed::Box;
+use alloc::vec;
+
+use super::approx::{approx_add, approx_fma};
+use super::arith::{self, add_toward_zero};
+use super::round::{self, CANON_NAN, Class, RoundMode, classify, quiet, round_mag};
+use super::sched;
+use super::u256::{U256, widening_mul};
+use super::{Acc, Arith, Binary128, Binary128Opts};
+
+/// Lowest power of two that a product of two binary128 values can occupy.
+const MIN_EXP: i32 = -32_988;
+const LIMBS: usize = 2057;
+const FLUSH: u32 = 1 << 20;
+
+const NAN: u32 = 1;
+const POS_INF: u32 = 2;
+const NEG_INF: u32 = 4;
+const NEG_ZERO: u32 = 8;
+const NONZERO: u32 = 16;
+const POS_ZERO: u32 = 32;
+/// The recorded NaN came after a positive infinity in this accumulator.
+const NAN_AFTER_POS_INF: u32 = 64;
+/// The recorded NaN came after a negative infinity in this accumulator.
+const NAN_AFTER_NEG_INF: u32 = 128;
+
+pub(super) fn sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    match acc(opts) {
+        Acc::Compensated => comp_sum(xs, opts),
+        Acc::Reproducible => repro_sum(xs, opts),
+        Acc::Plain => plain_sum(xs, opts),
+    }
+}
+
+pub(super) fn dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    let n = x.len().min(y.len());
+    match acc(opts) {
+        Acc::Compensated => comp_dot(&x[..n], &y[..n], opts),
+        Acc::Reproducible => repro_dot(&x[..n], &y[..n], opts),
+        Acc::Plain => plain_dot(&x[..n], &y[..n], opts),
+    }
+}
+
+pub(super) fn norm2(x: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    dot(x, x, opts).sqrt()
+}
+
+/// Reusable exact dot. One call serves every output of a thread.
+pub(super) struct ReproDot;
+
+impl ReproDot {
+    pub(super) fn new() -> Self {
+        Self
+    }
+
+    pub(super) fn eval(
+        &mut self,
+        x: &[Binary128],
+        y: &[Binary128],
+        stride: usize,
+        len: usize,
+        opts: Binary128Opts,
+    ) -> Binary128 {
+        let _ = self;
+        dot_one(x, y, stride, len, opts)
+    }
+}
+
+/// Dot of `x[0..len]` with `y[i * stride]`. One thread, so a product that
+/// already split its rows does not split a single output again.
+pub(super) fn dot_strided(
+    x: &[Binary128],
+    y: &[Binary128],
+    stride: usize,
+    len: usize,
+    opts: Binary128Opts,
+) -> Binary128 {
+    let mut one = opts;
+    one.threads = 1;
+    match acc(one) {
+        Acc::Compensated => {
+            let mut c = Comp::new();
+            for i in 0..len {
+                c = c.add_prod(x[i], y[i * stride], one);
+            }
+            c.finish(one)
+        }
+        Acc::Reproducible => dot_one(x, y, stride, len, one),
+        Acc::Plain => {
+            if one.arith == 0 && stride == 1 {
+                plain_chain(x, &y[..len])
+            } else {
+                let mut s = Binary128::ZERO;
+                for i in 0..len {
+                    s = chain_fma(x[i], y[i * stride], s, one);
+                }
+                s
+            }
+        }
+    }
+}
+
+fn acc(opts: Binary128Opts) -> Acc {
+    match opts.accumulate {
+        1 => Acc::Compensated,
+        2 => Acc::Reproducible,
+        _ => Acc::Plain,
+    }
+}
+
+fn plain_sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    let parts = sched::run(xs.len(), opts.threads, |lo, hi| {
+        let mut s = Binary128::ZERO;
+        for &x in &xs[lo..hi] {
+            s = add_one(s, x, opts);
+        }
+        s
+    });
+    let mut s = Binary128::ZERO;
+    for p in parts {
+        s = add_one(s, p, opts);
+    }
+    if s.is_nan() {
+        earliest_sum_nan(xs).unwrap_or(s)
+    } else {
+        s
+    }
+}
+
+fn plain_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    let parts = sched::run(x.len(), opts.threads, |lo, hi| {
+        if opts.arith == 0 {
+            plain_chain(&x[lo..hi], &y[lo..hi])
+        } else {
+            let mut s = Binary128::ZERO;
+            for i in lo..hi {
+                s = chain_fma(x[i], y[i], s, opts);
+            }
+            s
+        }
+    });
+    let mut s = Binary128::ZERO;
+    for p in parts {
+        s = add_one(s, p, opts);
+    }
+    if s.is_nan() {
+        earliest_dot_nan(x, y).unwrap_or(s)
+    } else {
+        s
+    }
+}
+
+/// The earliest NaN event of a sum, in input order.
+/// An opposite pair of infinities is an invalid operation at the later infinity.
+#[cold]
+#[inline(never)]
+fn earliest_sum_nan(xs: &[Binary128]) -> Option<Binary128> {
+    let mut infs = 0u32;
+    for &x in xs {
+        match classify(x) {
+            Class::Nan(n) => return Some(n),
+            Class::Inf(sign) => {
+                if infs & opposite_inf(sign) != 0 {
+                    return Some(CANON_NAN);
+                }
+                infs |= inf_flag(sign);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The earliest NaN event of a dot product, in input order.
+#[cold]
+#[inline(never)]
+fn earliest_dot_nan(x: &[Binary128], y: &[Binary128]) -> Option<Binary128> {
+    let mut infs = 0u32;
+    for i in 0..x.len() {
+        let sign = match (classify(x[i]), classify(y[i])) {
+            (Class::Nan(n), _) | (_, Class::Nan(n)) => return Some(n),
+            (Class::Inf(_), Class::Zero(_)) | (Class::Zero(_), Class::Inf(_)) => {
+                return Some(CANON_NAN);
+            }
+            (Class::Inf(sa), Class::Inf(sb)) => sa ^ sb,
+            (Class::Inf(s), Class::Finite { sign, .. })
+            | (Class::Finite { sign, .. }, Class::Inf(s)) => s ^ sign,
+            _ => continue,
+        };
+        if infs & opposite_inf(sign) != 0 {
+            return Some(CANON_NAN);
+        }
+        infs |= inf_flag(sign);
+    }
+    None
+}
+
+fn inf_flag(sign: u32) -> u32 {
+    if sign == 0 { POS_INF } else { NEG_INF }
+}
+
+fn opposite_inf(sign: u32) -> u32 {
+    if sign == 0 { NEG_INF } else { POS_INF }
+}
+
+fn add_one(a: Binary128, b: Binary128, opts: Binary128Opts) -> Binary128 {
+    match opts.arith {
+        x if x == Arith::Approximate as u32 => approx_add(a, b),
+        x if x == Arith::TowardZero as u32 => add_toward_zero(a, b),
+        _ => a + b,
+    }
+}
+
+fn plain_chain(x: &[Binary128], y: &[Binary128]) -> Binary128 {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("bmi2") {
+        if let Some(value) = unsafe { super::arith::dot_unpacked(x, y) } {
+            return value;
+        }
+        if let Some(value) = super::arith::dot_mixed(x, y) {
+            return value;
+        }
+    }
+    let mut s = Binary128::ZERO;
+    for i in 0..x.len() {
+        s = super::arith::fma_normals(x[i], y[i], s)
+            .unwrap_or_else(|| chain_fma(x[i], y[i], s, Binary128Opts::correct()));
+    }
+    s
+}
+
+/// One step of a reduction chain.
+/// A NaN already in the accumulator came first in input order.
+/// That NaN keeps its sign and payload.
+#[inline]
+pub(super) fn chain_fma(
+    a: Binary128,
+    b: Binary128,
+    acc: Binary128,
+    opts: Binary128Opts,
+) -> Binary128 {
+    if acc.is_nan() {
+        return quiet(acc);
+    }
+    fma_one(a, b, acc, opts)
+}
+
+fn fma_one(a: Binary128, b: Binary128, c: Binary128, opts: Binary128Opts) -> Binary128 {
+    match opts.arith {
+        x if x == Arith::Approximate as u32 => approx_fma(a, b, c),
+        x if x == Arith::TowardZero as u32 => arith::fma_toward_zero(a, b, c),
+        _ => a.fma(b, c),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Comp {
+    sum: Binary128,
+    err: Binary128,
+}
+
+impl Comp {
+    fn new() -> Self {
+        Self {
+            sum: Binary128::ZERO,
+            err: Binary128::ZERO,
+        }
+    }
+
+    fn add(self, x: Binary128, opts: Binary128Opts) -> Self {
+        let (s, e) = two_sum(self.sum, x, opts);
+        Self {
+            sum: s,
+            err: add_one(self.err, e, opts),
+        }
+    }
+
+    fn add_prod(self, a: Binary128, b: Binary128, opts: Binary128Opts) -> Self {
+        let (p, e) = two_prod(a, b, opts);
+        self.add(p, opts).add(e, opts)
+    }
+
+    fn merge(self, other: Self, opts: Binary128Opts) -> Self {
+        let (s, e) = two_sum(self.sum, other.sum, opts);
+        let err = add_one(add_one(self.err, other.err, opts), e, opts);
+        Self { sum: s, err }
+    }
+
+    fn finish(self, opts: Binary128Opts) -> Binary128 {
+        add_one(self.sum, self.err, opts)
+    }
+}
+
+fn two_sum(a: Binary128, b: Binary128, opts: Binary128Opts) -> (Binary128, Binary128) {
+    let s = add_one(a, b, opts);
+    let z = add_one(s, -a, opts);
+    let e = add_one(
+        add_one(a, -add_one(s, -z, opts), opts),
+        add_one(b, -z, opts),
+        opts,
+    );
+    (s, e)
+}
+
+fn two_prod(a: Binary128, b: Binary128, opts: Binary128Opts) -> (Binary128, Binary128) {
+    let p = match opts.arith {
+        x if x == Arith::Approximate as u32 => super::approx::approx_mul(a, b),
+        x if x == Arith::TowardZero as u32 => arith::mul_toward_zero(a, b),
+        _ => a * b,
+    };
+    let e = fma_one(a, b, -p, opts);
+    (p, e)
+}
+
+fn comp_sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    let parts = sched::run(xs.len(), opts.threads, |lo, hi| {
+        let mut c = Comp::new();
+        for &x in &xs[lo..hi] {
+            c = c.add(x, opts);
+        }
+        c
+    });
+    let mut c = Comp::new();
+    for p in parts {
+        c = c.merge(p, opts);
+    }
+    let s = c.finish(opts);
+    if s.is_nan() {
+        earliest_sum_nan(xs).unwrap_or(s)
+    } else {
+        s
+    }
+}
+
+fn comp_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    let parts = sched::run(x.len(), opts.threads, |lo, hi| {
+        let mut c = Comp::new();
+        for i in lo..hi {
+            c = c.add_prod(x[i], y[i], opts);
+        }
+        c
+    });
+    let mut c = Comp::new();
+    for p in parts {
+        c = c.merge(p, opts);
+    }
+    let s = c.finish(opts);
+    if s.is_nan() {
+        earliest_dot_nan(x, y).unwrap_or(s)
+    } else {
+        s
+    }
+}
+
+struct Exact {
+    bins: Box<[i64]>,
+    pending: u32,
+    flags: u32,
+    /// The earliest NaN in input order, quieted.
+    nan: Binary128,
+}
+
+impl Exact {
+    fn new() -> Self {
+        Self {
+            bins: vec![0i64; LIMBS].into_boxed_slice(),
+            pending: 0,
+            flags: 0,
+            nan: CANON_NAN,
+        }
+    }
+
+    fn note_nan(&mut self, n: Binary128) {
+        if self.flags & NAN == 0 {
+            self.flags |= NAN;
+            if self.flags & POS_INF != 0 {
+                self.flags |= NAN_AFTER_POS_INF;
+            }
+            if self.flags & NEG_INF != 0 {
+                self.flags |= NAN_AFTER_NEG_INF;
+            }
+            self.nan = n;
+        }
+    }
+
+    fn note_zero(&mut self, sign: u32) {
+        self.flags |= if sign == 0 { POS_ZERO } else { NEG_ZERO };
+    }
+
+    fn add_value(&mut self, x: Binary128) {
+        match classify(x) {
+            Class::Nan(n) => self.note_nan(n),
+            Class::Inf(s) => self.flag_inf(s),
+            Class::Zero(s) => self.note_zero(s),
+            Class::Finite { sign, lsb_exp, sig } => {
+                self.flags |= NONZERO;
+                self.add_mag(sign, lsb_exp, U256::from_u128(sig));
+            }
+        }
+    }
+
+    fn add_product(&mut self, a: Binary128, b: Binary128) {
+        let ea = a.exp_field();
+        let eb = b.exp_field();
+        if ea.wrapping_sub(1) < 0x7ffe && eb.wrapping_sub(1) < 0x7ffe {
+            let sign = ((a.hi ^ b.hi) >> 63) as u32;
+            let xa = a.frac() | (1u128 << 112);
+            let xb = b.frac() | (1u128 << 112);
+            self.flags |= NONZERO;
+            let exp = (ea as i32) + (eb as i32) - 2 * (round::EXP_BIAS + 112);
+            self.add_mag(sign, exp, widening_mul(xa, xb));
+            return;
+        }
+        match (classify(a), classify(b)) {
+            (Class::Nan(n), _) | (_, Class::Nan(n)) => self.note_nan(n),
+            (Class::Inf(sa), Class::Inf(sb)) => self.flag_inf(sa ^ sb),
+            (Class::Inf(_), Class::Zero(_)) | (Class::Zero(_), Class::Inf(_)) => {
+                self.note_nan(CANON_NAN)
+            }
+            (Class::Inf(s), Class::Finite { sign, .. })
+            | (Class::Finite { sign, .. }, Class::Inf(s)) => self.flag_inf(s ^ sign),
+            (Class::Zero(sa), Class::Zero(sb)) => self.note_zero(sa ^ sb),
+            (Class::Zero(s), Class::Finite { sign, .. })
+            | (Class::Finite { sign, .. }, Class::Zero(s)) => self.note_zero(s ^ sign),
+            (
+                Class::Finite {
+                    sign: sa,
+                    lsb_exp: ea,
+                    sig: xa,
+                },
+                Class::Finite {
+                    sign: sb,
+                    lsb_exp: eb,
+                    sig: xb,
+                },
+            ) => {
+                self.flags |= NONZERO;
+                self.add_mag(sa ^ sb, ea + eb, widening_mul(xa, xb));
+            }
+        }
+    }
+
+    fn flag_inf(&mut self, sign: u32) {
+        let opposite = if sign == 0 { NEG_INF } else { POS_INF };
+        if self.flags & opposite != 0 {
+            self.note_nan(CANON_NAN);
+        }
+        if sign == 0 {
+            self.flags |= POS_INF
+        } else {
+            self.flags |= NEG_INF
+        }
+    }
+
+    fn add_mag(&mut self, sign: u32, lsb_exp: i32, mag: U256) {
+        if mag.is_zero() {
+            return;
+        }
+        let bit_pos = (lsb_exp - MIN_EXP) as usize;
+        let limb0 = bit_pos / 32;
+        let shift = (bit_pos % 32) as u32;
+        let mut carry = 0u64;
+        for chunk in 0..8 {
+            let digit = limb32(mag, chunk);
+            let combined = (digit << shift) + carry;
+            let low = (combined & 0xffff_ffff) as i64;
+            let idx = limb0 + chunk;
+            if idx < LIMBS {
+                if sign == 0 {
+                    self.bins[idx] += low;
+                } else {
+                    self.bins[idx] -= low;
+                }
+            }
+            carry = combined >> 32;
+        }
+        if carry != 0 {
+            let idx = limb0 + 8;
+            if idx < LIMBS {
+                if sign == 0 {
+                    self.bins[idx] += carry as i64;
+                } else {
+                    self.bins[idx] -= carry as i64;
+                }
+            }
+        }
+        self.pending += 1;
+        if self.pending >= FLUSH {
+            self.normalize();
+        }
+    }
+
+    fn merge(&mut self, other: &Exact) {
+        self.normalize();
+        let mut rhs = Exact {
+            bins: other.bins.clone(),
+            pending: other.pending,
+            flags: other.flags,
+            nan: other.nan,
+        };
+        rhs.normalize();
+        for i in 0..LIMBS {
+            self.bins[i] += rhs.bins[i];
+        }
+        if self.flags & NAN == 0 && rhs.flags & NAN != 0 {
+            // An infinity before this chunk and the opposite infinity inside it
+            // make an invalid sum at that later infinity. A NaN after that
+            // infinity in the later chunk is not the earliest NaN.
+            let crossed_pos = self.flags & POS_INF != 0 && rhs.flags & NAN_AFTER_NEG_INF != 0;
+            let crossed_neg = self.flags & NEG_INF != 0 && rhs.flags & NAN_AFTER_POS_INF != 0;
+            if crossed_pos || crossed_neg {
+                self.note_nan(CANON_NAN);
+            } else {
+                self.note_nan(rhs.nan);
+                self.flags |= rhs.flags & (NAN_AFTER_POS_INF | NAN_AFTER_NEG_INF);
+            }
+        }
+        if rhs.flags & POS_INF != 0 {
+            self.flag_inf(0);
+        }
+        if rhs.flags & NEG_INF != 0 {
+            self.flag_inf(1);
+        }
+        self.flags |= rhs.flags;
+        self.pending = 0;
+        self.normalize();
+    }
+
+    fn normalize(&mut self) {
+        let mut carry = 0i64;
+        for i in 0..LIMBS - 1 {
+            let v = self.bins[i] + carry;
+            self.bins[i] = v & 0xffff_ffff;
+            carry = v >> 32;
+        }
+        self.bins[LIMBS - 1] += carry;
+        self.pending = 0;
+    }
+
+    fn negate(&mut self) {
+        let mut borrow = 0i64;
+        for i in 0..LIMBS - 1 {
+            let mut v = -self.bins[i] - borrow;
+            if v < 0 {
+                v += 1i64 << 32;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            self.bins[i] = v;
+        }
+        self.bins[LIMBS - 1] = -self.bins[LIMBS - 1] - borrow;
+    }
+
+    fn finish(&mut self, opts: Binary128Opts) -> Binary128 {
+        self.normalize();
+        if self.flags & NAN != 0 {
+            return self.nan;
+        }
+        if self.flags & POS_INF != 0 && self.flags & NEG_INF != 0 {
+            return CANON_NAN;
+        }
+        if self.flags & POS_INF != 0 {
+            return Binary128::INFINITY;
+        }
+        if self.flags & NEG_INF != 0 {
+            return Binary128::NEG_INFINITY;
+        }
+        let mut sign = 0u32;
+        if self.bins[LIMBS - 1] < 0 {
+            sign = 1;
+            self.negate();
+            self.normalize();
+        }
+        let mut highest = None;
+        for i in (0..LIMBS).rev() {
+            if self.bins[i] != 0 {
+                highest = Some(i);
+                break;
+            }
+        }
+        let Some(h) = highest else {
+            if self.flags & NEG_ZERO != 0 && self.flags & (POS_ZERO | NONZERO) == 0 {
+                return Binary128::NEG_ZERO;
+            }
+            return Binary128::ZERO;
+        };
+        if self.bins[h] >= 1i64 << 32 {
+            return if sign == 0 {
+                Binary128::INFINITY
+            } else {
+                Binary128::NEG_INFINITY
+            };
+        }
+        let start = h.saturating_sub(7);
+        let mut mag = U256::zero();
+        for i in start..=h {
+            let digit = (self.bins[i] as u32) as u128;
+            mag = place(mag, digit, ((i - start) * 32) as u32);
+        }
+        let exp0 = MIN_EXP + (start as i32) * 32;
+        let sticky = self.bins[..start].iter().any(|b| *b != 0);
+        let mode = if opts.arith == Arith::TowardZero as u32 {
+            RoundMode::TowardZero
+        } else {
+            RoundMode::NearestEven
+        };
+        round_mag(sign, exp0, mag, sticky, mode)
+    }
+}
+
+fn limb32(mag: U256, chunk: usize) -> u64 {
+    let bit = chunk * 32;
+    if bit >= 128 {
+        ((mag.hi >> (bit - 128)) as u64) & 0xffff_ffff
+    } else {
+        ((mag.lo >> bit) as u64) & 0xffff_ffff
+    }
+}
+
+fn place(mag: U256, digit: u128, bit: u32) -> U256 {
+    if bit >= 128 {
+        U256 {
+            lo: mag.lo,
+            hi: mag.hi | (digit << (bit - 128)),
+        }
+    } else {
+        U256 {
+            lo: mag.lo | (digit << bit),
+            hi: mag.hi,
+        }
+    }
+}
+
+fn repro_sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    let parts = sched::run(xs.len(), opts.threads, |lo, hi| {
+        let mut acc = Exact::new();
+        for &x in &xs[lo..hi] {
+            acc.add_value(x);
+        }
+        acc
+    });
+    let mut acc = Exact::new();
+    for p in parts {
+        acc.merge(&p);
+    }
+    acc.finish(opts)
+}
+
+fn repro_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
+    // One thread keeps the window and rounds it directly.
+    // Several threads still merge full bins, in input order.
+    if sched::thread_count(opts.threads, x.len()) <= 1 {
+        return dot_one(x, y, 1, x.len(), opts);
+    }
+    let parts = sched::run(x.len(), opts.threads, |lo, hi| {
+        partial_part(&x[lo..hi], &y[lo..hi])
+    });
+    let mut acc = None;
+    for part in parts {
+        acc = Some(match acc {
+            None => part,
+            Some(prev) => merge_part(prev, part),
+        });
+    }
+    match acc {
+        Some(part) => finish_part(part, opts),
+        None => Binary128::ZERO,
+    }
+}
+
+/// Exact dot of `x[0..len]` with `y[i * stride]`.
+pub(super) fn dot_one(
+    x: &[Binary128],
+    y: &[Binary128],
+    stride: usize,
+    len: usize,
+    opts: Binary128Opts,
+) -> Binary128 {
+    if len == 0 {
+        return Binary128::ZERO;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if stride == 1 {
+        let y = &y[..len];
+        let x = &x[..len];
+        if let Some(acc) = super::dot_x86::accum_unit(x, y) {
+            return super::dot_x86::round_wide(acc, round_mode(opts));
+        }
+    }
+    let mut win = Window::new();
+    let mut spilled: Option<Exact> = None;
+    for i in 0..len {
+        let b = y[i * stride];
+        if win.push(x[i], b) {
+            continue;
+        }
+        let spilled = spilled.get_or_insert_with(Exact::new);
+        win.flush(spilled);
+        spilled.add_product(x[i], b);
+    }
+    if let Some(spilled) = spilled.as_mut() {
+        win.flush(spilled);
+        spilled.finish(opts)
+    } else {
+        win.finish(opts)
+    }
+}
+
+/// Four exact dots that share one pass over `row`.
+/// A column that leaves the window is recomputed on its own.
+pub(super) fn dot4_exact(
+    row: &[Binary128],
+    cols: [&[Binary128]; 4],
+    opts: Binary128Opts,
+) -> [Binary128; 4] {
+    let n = row.len();
+    #[cfg(target_arch = "x86_64")]
+    if let Some(out) = unit_dot4(row, cols, opts) {
+        return out;
+    }
+    let mut wins = [Window::new(), Window::new(), Window::new(), Window::new()];
+    let mut failed = [false; 4];
+    for (p, a) in row.iter().copied().enumerate() {
+        for j in 0..4 {
+            if failed[j] {
+                continue;
+            }
+            if !wins[j].push(a, cols[j][p]) {
+                failed[j] = true;
+            }
+        }
+    }
+    let mut out = [Binary128::ZERO; 4];
+    for j in 0..4 {
+        out[j] = if failed[j] {
+            dot_one(row, cols[j], 1, n, opts)
+        } else {
+            wins[j].finish(opts)
+        };
+    }
+    out
+}
+
+/// One worker's products. Finite values that fit stay in a window so the
+/// workers can add those windows instead of the full bin array.
+enum Part {
+    Fast(Window),
+    Slow(Exact),
+}
+
+#[cfg(target_arch = "x86_64")]
+fn unit_dot4(
+    row: &[Binary128],
+    cols: [&[Binary128]; 4],
+    opts: Binary128Opts,
+) -> Option<[Binary128; 4]> {
+    let mut out = [Binary128::ZERO; 4];
+    for j in 0..4 {
+        let acc = super::dot_x86::accum_unit(row, cols[j])?;
+        out[j] = super::dot_x86::round_wide(acc, round_mode(opts));
+    }
+    Some(out)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn window_from_wide(acc: super::dot_x86::WideAcc) -> Window {
+    Window {
+        pos: Limbs { w: acc.pos },
+        neg: Limbs { w: acc.neg },
+        hot_ea: 0,
+        hot_eb: 0,
+        hot: false,
+        anchor: -224,
+        anchored: acc.saw,
+        flags: if acc.saw { NONZERO } else { 0 },
+    }
+}
+
+fn partial_part(x: &[Binary128], y: &[Binary128]) -> Part {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(acc) = super::dot_x86::accum_unit(x, y) {
+        return Part::Fast(window_from_wide(acc));
+    }
+    let mut win = Window::new();
+    for i in 0..x.len() {
+        if win.push(x[i], y[i]) {
+            continue;
+        }
+        let mut exact = Exact::new();
+        win.flush(&mut exact);
+        exact.add_product(x[i], y[i]);
+        for j in (i + 1)..x.len() {
+            exact.add_product(x[j], y[j]);
+        }
+        return Part::Slow(exact);
+    }
+    Part::Fast(win)
+}
+
+fn merge_part(left: Part, right: Part) -> Part {
+    match (left, right) {
+        (Part::Fast(mut win), Part::Fast(other)) => {
+            if win.absorb(other) {
+                Part::Fast(win)
+            } else {
+                let mut exact = Exact::new();
+                win.flush(&mut exact);
+                let mut other = other;
+                other.flush(&mut exact);
+                Part::Slow(exact)
+            }
+        }
+        (Part::Fast(mut win), Part::Slow(slow)) => {
+            let mut exact = Exact::new();
+            win.flush(&mut exact);
+            exact.merge(&slow);
+            Part::Slow(exact)
+        }
+        (Part::Slow(mut exact), Part::Fast(mut win)) => {
+            let mut other = Exact::new();
+            win.flush(&mut other);
+            exact.merge(&other);
+            Part::Slow(exact)
+        }
+        (Part::Slow(mut exact), Part::Slow(slow)) => {
+            exact.merge(&slow);
+            Part::Slow(exact)
+        }
+    }
+}
+
+fn finish_part(part: Part, opts: Binary128Opts) -> Binary128 {
+    match part {
+        Part::Fast(win) => win.finish(opts),
+        Part::Slow(mut exact) => exact.finish(opts),
+    }
+}
+
+/// 384-bit magnitude. Bit 0 has weight `2^anchor` once a product has been seen.
+#[derive(Clone, Copy)]
+struct Limbs {
+    w: [u64; 6],
+}
+
+impl Limbs {
+    const fn zero() -> Self {
+        Self { w: [0; 6] }
+    }
+
+    fn is_zero(self) -> bool {
+        self.w.iter().all(|part| *part == 0)
+    }
+
+    fn msb(self) -> Option<u32> {
+        for i in (0..6).rev() {
+            if self.w[i] != 0 {
+                return Some(i as u32 * 64 + 63 - self.w[i].leading_zeros());
+            }
+        }
+        None
+    }
+
+    /// Shift left. `None` when a set bit would leave the 384-bit window.
+    fn shl(self, shift: u32) -> Option<Self> {
+        if shift == 0 {
+            return Some(self);
+        }
+        if shift >= 384 {
+            return None;
+        }
+        let words = (shift / 64) as usize;
+        let bits = shift % 64;
+        for part in &self.w[6 - words..] {
+            if *part != 0 {
+                return None;
+            }
+        }
+        if bits != 0 && self.w[5 - words] >> (64 - bits) != 0 {
+            return None;
+        }
+        let mut out = Self::zero();
+        if bits == 0 {
+            for i in 0..(6 - words) {
+                out.w[i + words] = self.w[i];
+            }
+            return Some(out);
+        }
+        let mut carry = 0u64;
+        for i in 0..(6 - words) {
+            let value = self.w[i];
+            out.w[i + words] = (value << bits) | carry;
+            carry = value >> (64 - bits);
+        }
+        if carry != 0 {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn add_prod(&mut self, prod: U256, bit: u32) -> bool {
+        if bit >= 384 {
+            return prod.is_zero();
+        }
+        let src = [
+            prod.lo as u64,
+            (prod.lo >> 64) as u64,
+            prod.hi as u64,
+            (prod.hi >> 64) as u64,
+        ];
+        let mut part = [0u64; 6];
+        let word = (bit / 64) as usize;
+        let sh = bit % 64;
+        if sh == 0 {
+            for i in 0..4 {
+                if word + i >= 6 {
+                    if src[i] != 0 {
+                        return false;
+                    }
+                } else {
+                    part[word + i] = src[i];
+                }
+            }
+        } else {
+            let mut prev = 0u64;
+            for i in 0..4 {
+                let cur = src[i];
+                let low = (cur << sh) | prev;
+                prev = cur >> (64 - sh);
+                if word + i >= 6 {
+                    if low != 0 {
+                        return false;
+                    }
+                } else {
+                    part[word + i] = low;
+                }
+            }
+            if prev != 0 {
+                if word + 4 >= 6 {
+                    return false;
+                }
+                part[word + 4] = prev;
+            }
+        }
+        let mut tmp = self.w;
+        let mut carry = 0u64;
+        for i in 0..6 {
+            let (sum, c1) = tmp[i].overflowing_add(part[i]);
+            let (sum, c2) = sum.overflowing_add(carry);
+            tmp[i] = sum;
+            carry = u64::from(c1) + u64::from(c2);
+        }
+        if carry != 0 {
+            return false;
+        }
+        self.w = tmp;
+        true
+    }
+
+    /// Add a product whose least bit already sits on bit 0.
+    #[inline(always)]
+    fn add_aligned(&mut self, prod: U256) -> bool {
+        let lo = (self.w[0] as u128) | ((self.w[1] as u128) << 64);
+        let hi = (self.w[2] as u128) | ((self.w[3] as u128) << 64);
+        let (lo, c0) = lo.overflowing_add(prod.lo);
+        let (hi, c1) = hi.overflowing_add(prod.hi);
+        let (hi, c2) = hi.overflowing_add(u128::from(c0));
+        let carry = u64::from(c1) + u64::from(c2);
+        let (w4, c4) = self.w[4].overflowing_add(carry);
+        if c4 {
+            // `carry` is at most 2, so one overflow means the next limb gains 1.
+            let (w5, c5) = self.w[5].overflowing_add(1);
+            if c5 {
+                return false;
+            }
+            self.w[5] = w5;
+        }
+        self.w[0] = lo as u64;
+        self.w[1] = (lo >> 64) as u64;
+        self.w[2] = hi as u64;
+        self.w[3] = (hi >> 64) as u64;
+        self.w[4] = w4;
+        true
+    }
+
+    fn cmp(self, other: Self) -> core::cmp::Ordering {
+        for i in (0..6).rev() {
+            match self.w[i].cmp(&other.w[i]) {
+                core::cmp::Ordering::Equal => {}
+                order => return order,
+            }
+        }
+        core::cmp::Ordering::Equal
+    }
+
+    fn add_limbs(self, other: Self) -> Option<Self> {
+        let mut out = Self::zero();
+        let mut carry = 0u64;
+        for i in 0..6 {
+            let (sum, c1) = self.w[i].overflowing_add(other.w[i]);
+            let (sum, c2) = sum.overflowing_add(carry);
+            out.w[i] = sum;
+            carry = u64::from(c1) + u64::from(c2);
+        }
+        if carry == 0 { Some(out) } else { None }
+    }
+
+    fn sub(self, other: Self) -> Self {
+        let mut out = Self::zero();
+        let mut borrow = 0u64;
+        for i in 0..6 {
+            let (d1, b1) = self.w[i].overflowing_sub(other.w[i]);
+            let (d2, b2) = d1.overflowing_sub(borrow);
+            out.w[i] = d2;
+            borrow = u64::from(b1) + u64::from(b2);
+        }
+        debug_assert_eq!(borrow, 0);
+        out
+    }
+
+    fn low_u256(self) -> U256 {
+        U256 {
+            lo: (self.w[0] as u128) | ((self.w[1] as u128) << 64),
+            hi: (self.w[2] as u128) | ((self.w[3] as u128) << 64),
+        }
+    }
+
+    /// Bits `[shift, shift + 256)`, and whether any bit below `shift` was set.
+    fn shr_u256(self, shift: u32) -> (U256, bool) {
+        let word = (shift / 64) as usize;
+        let bits = shift % 64;
+        let mut sticky = self.w[..word].iter().any(|part| *part != 0);
+        if bits != 0 && word < 6 && self.w[word] & ((1u64 << bits) - 1) != 0 {
+            sticky = true;
+        }
+        let out = [
+            self.word_at(shift),
+            self.word_at(shift + 64),
+            self.word_at(shift + 128),
+            self.word_at(shift + 192),
+        ];
+        (
+            U256 {
+                lo: (out[0] as u128) | ((out[1] as u128) << 64),
+                hi: (out[2] as u128) | ((out[3] as u128) << 64),
+            },
+            sticky,
+        )
+    }
+
+    fn word_at(self, bit: u32) -> u64 {
+        if bit >= 384 {
+            return 0;
+        }
+        let word = (bit / 64) as usize;
+        let bits = bit % 64;
+        if bits == 0 {
+            return self.w[word];
+        }
+        let lo = self.w[word] >> bits;
+        let hi = if word + 1 < 6 {
+            self.w[word + 1] << (64 - bits)
+        } else {
+            0
+        };
+        lo | hi
+    }
+}
+
+/// Finite products whose least bits stay inside one 384-bit window.
+#[derive(Clone, Copy)]
+struct Window {
+    pos: Limbs,
+    neg: Limbs,
+    /// Exponent pair that currently lands on bit 0. Normals only.
+    hot_ea: u64,
+    hot_eb: u64,
+    hot: bool,
+    anchor: i32,
+    anchored: bool,
+    flags: u32,
+}
+
+impl Window {
+    const fn new() -> Self {
+        Self {
+            pos: Limbs::zero(),
+            neg: Limbs::zero(),
+            hot_ea: 0,
+            hot_eb: 0,
+            hot: false,
+            anchor: 0,
+            anchored: false,
+            flags: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, a: Binary128, b: Binary128) -> bool {
+        let ea = (a.hi >> 48) & 0x7fff;
+        let eb = (b.hi >> 48) & 0x7fff;
+        if ea == 0x7fff || eb == 0x7fff {
+            return false;
+        }
+        if self.hot && ea == self.hot_ea && eb == self.hot_eb {
+            let sign = ((a.hi ^ b.hi) >> 63) as u32;
+            let prod = widening_mul(normal_sig(a), normal_sig(b));
+            return self.add_unshifted(sign, prod);
+        }
+        if is_zero_mag(a, ea) || is_zero_mag(b, eb) {
+            self.note_zero(((a.hi ^ b.hi) >> 63) as u32);
+            return true;
+        }
+        let fa = mag_factor(a, ea);
+        let fb = mag_factor(b, eb);
+        self.push_mag(
+            fa.sign ^ fb.sign,
+            fa.lsb + fb.lsb,
+            widening_mul(fa.sig, fb.sig),
+            ea,
+            eb,
+        )
+    }
+
+    #[inline(always)]
+    fn add_unshifted(&mut self, sign: u32, prod: U256) -> bool {
+        let slot = if sign == 0 {
+            &mut self.pos
+        } else {
+            &mut self.neg
+        };
+        if !slot.add_aligned(prod) {
+            return false;
+        }
+        self.flags |= NONZERO;
+        true
+    }
+
+    fn push_mag(&mut self, sign: u32, lsb: i32, prod: U256, ea: u64, eb: u64) -> bool {
+        // The whole window has to land in the bin array, or the slow path owns it.
+        if !self.anchored {
+            if !span_fits(lsb) {
+                return false;
+            }
+            let mut pos = Limbs::zero();
+            let mut neg = Limbs::zero();
+            let fits = if sign == 0 {
+                pos.add_aligned(prod)
+            } else {
+                neg.add_aligned(prod)
+            };
+            if !fits {
+                return false;
+            }
+            self.pos = pos;
+            self.neg = neg;
+            self.anchor = lsb;
+            self.anchored = true;
+            self.remember(ea, eb);
+            self.flags |= NONZERO;
+            return true;
+        }
+        let delta = i64::from(lsb) - i64::from(self.anchor);
+        if delta >= 0 {
+            if delta >= 384 {
+                return false;
+            }
+            let mut pos = self.pos;
+            let mut neg = self.neg;
+            let fits = if sign == 0 {
+                pos.add_prod(prod, delta as u32)
+            } else {
+                neg.add_prod(prod, delta as u32)
+            };
+            if !fits {
+                return false;
+            }
+            self.pos = pos;
+            self.neg = neg;
+            if delta == 0 {
+                self.remember(ea, eb);
+            }
+            self.flags |= NONZERO;
+            return true;
+        }
+        let shift = (-delta) as u32;
+        if shift >= 384 || !span_fits(lsb) {
+            return false;
+        }
+        let Some(mut pos) = self.pos.shl(shift) else {
+            return false;
+        };
+        let Some(mut neg) = self.neg.shl(shift) else {
+            return false;
+        };
+        let fits = if sign == 0 {
+            pos.add_aligned(prod)
+        } else {
+            neg.add_aligned(prod)
+        };
+        if !fits {
+            return false;
+        }
+        self.pos = pos;
+        self.neg = neg;
+        self.anchor = lsb;
+        // The old hot pair no longer sits on bit 0.
+        self.hot = false;
+        self.remember(ea, eb);
+        self.flags |= NONZERO;
+        true
+    }
+
+    fn remember(&mut self, ea: u64, eb: u64) {
+        if !self.hot && ea != 0 && eb != 0 {
+            self.hot_ea = ea;
+            self.hot_eb = eb;
+            self.hot = true;
+        }
+    }
+
+    fn note_zero(&mut self, sign: u32) {
+        self.flags |= if sign == 0 { POS_ZERO } else { NEG_ZERO };
+    }
+
+    /// Add another finished window. A `false` return leaves this window as it was.
+    fn absorb(&mut self, other: Self) -> bool {
+        if !other.anchored {
+            self.flags |= other.flags;
+            return true;
+        }
+        if !self.anchored {
+            let flags = self.flags | other.flags;
+            *self = other;
+            self.flags = flags;
+            return true;
+        }
+        let (pos, neg, anchor) = if other.anchor == self.anchor {
+            let Some(pos) = self.pos.add_limbs(other.pos) else {
+                return false;
+            };
+            let Some(neg) = self.neg.add_limbs(other.neg) else {
+                return false;
+            };
+            (pos, neg, self.anchor)
+        } else if other.anchor > self.anchor {
+            let delta = (other.anchor - self.anchor) as u32;
+            let Some(pos) = other.pos.shl(delta) else {
+                return false;
+            };
+            let Some(neg) = other.neg.shl(delta) else {
+                return false;
+            };
+            let Some(pos) = self.pos.add_limbs(pos) else {
+                return false;
+            };
+            let Some(neg) = self.neg.add_limbs(neg) else {
+                return false;
+            };
+            (pos, neg, self.anchor)
+        } else {
+            let delta = (self.anchor - other.anchor) as u32;
+            let Some(pos) = self.pos.shl(delta) else {
+                return false;
+            };
+            let Some(neg) = self.neg.shl(delta) else {
+                return false;
+            };
+            let Some(pos) = pos.add_limbs(other.pos) else {
+                return false;
+            };
+            let Some(neg) = neg.add_limbs(other.neg) else {
+                return false;
+            };
+            (pos, neg, other.anchor)
+        };
+        self.pos = pos;
+        self.neg = neg;
+        self.anchor = anchor;
+        self.flags |= other.flags;
+        self.hot = false;
+        true
+    }
+
+    fn finish(&self, opts: Binary128Opts) -> Binary128 {
+        let mode = round_mode(opts);
+        if !self.anchored {
+            return signed_zero(self.flags);
+        }
+        let (sign, mag) = mag_diff(self.pos, self.neg);
+        let Some(msb) = mag.msb() else {
+            return signed_zero(self.flags);
+        };
+        if msb <= 255 {
+            round_mag(sign, self.anchor, mag.low_u256(), false, mode)
+        } else {
+            let shift = msb - 255;
+            let (kept, sticky) = mag.shr_u256(shift);
+            round_mag(sign, self.anchor + shift as i32, kept, sticky, mode)
+        }
+    }
+
+    fn flush(&mut self, exact: &mut Exact) {
+        if self.anchored {
+            deposit(exact, 0, self.anchor, self.pos);
+            deposit(exact, 1, self.anchor, self.neg);
+        }
+        exact.flags |= self.flags;
+        *self = Self::new();
+    }
+}
+
+fn span_fits(lsb: i32) -> bool {
+    let top = i64::from(lsb) + 383 - i64::from(MIN_EXP);
+    top >= 0 && top < i64::from(LIMBS as u32) * 32
+}
+
+fn round_mode(opts: Binary128Opts) -> RoundMode {
+    if opts.arith == Arith::TowardZero as u32 {
+        RoundMode::TowardZero
+    } else {
+        RoundMode::NearestEven
+    }
+}
+
+fn signed_zero(flags: u32) -> Binary128 {
+    if flags & NEG_ZERO != 0 && flags & (POS_ZERO | NONZERO) == 0 {
+        Binary128::NEG_ZERO
+    } else {
+        Binary128::ZERO
+    }
+}
+
+fn mag_diff(pos: Limbs, neg: Limbs) -> (u32, Limbs) {
+    match pos.cmp(neg) {
+        core::cmp::Ordering::Less => (1, neg.sub(pos)),
+        _ => (0, pos.sub(neg)),
+    }
+}
+
+fn deposit(exact: &mut Exact, sign: u32, lsb: i32, mag: Limbs) {
+    if mag.is_zero() {
+        return;
+    }
+    let low = mag.low_u256();
+    if !low.is_zero() {
+        exact.add_mag(sign, lsb, low);
+    }
+    let top = (mag.w[4] as u128) | ((mag.w[5] as u128) << 64);
+    if top != 0 {
+        exact.add_mag(sign, lsb + 256, U256 { lo: top, hi: 0 });
+    }
+}
+
+struct MagFactor {
+    sign: u32,
+    lsb: i32,
+    sig: u128,
+}
+
+fn mag_factor(x: Binary128, exp: u64) -> MagFactor {
+    let sign = (x.hi >> 63) as u32;
+    let frac = ((x.hi & 0x0000_ffff_ffff_ffff) as u128) << 64 | (x.lo as u128);
+    if exp == 0 {
+        MagFactor {
+            sign,
+            lsb: round::SUB_LSB,
+            sig: frac,
+        }
+    } else {
+        MagFactor {
+            sign,
+            lsb: exp as i32 - round::EXP_BIAS - 112,
+            sig: frac | (1u128 << 112),
+        }
+    }
+}
+
+#[inline(always)]
+fn normal_sig(x: Binary128) -> u128 {
+    let frac = ((x.hi & 0x0000_ffff_ffff_ffff) as u128) << 64 | (x.lo as u128);
+    frac | (1u128 << 112)
+}
+
+fn is_zero_mag(x: Binary128, exp: u64) -> bool {
+    exp == 0 && x.lo == 0 && (x.hi & 0x0000_ffff_ffff_ffff) == 0
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{Exact, dot_one, dot4_exact, finish_part, merge_part, partial_part};
+    use crate::binary128::{Acc, Arith, Binary128, Binary128Opts};
+    use alloc::vec::Vec;
+
+    fn slow(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
+        let mut exact = Exact::new();
+        for i in 0..x.len().min(y.len()) {
+            exact.add_product(x[i], y[i]);
+        }
+        exact.finish(opts)
+    }
+
+    fn merged(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
+        let mid = x.len() / 2;
+        let left = partial_part(&x[..mid], &y[..mid]);
+        let right = partial_part(&x[mid..], &y[mid..]);
+        finish_part(merge_part(left, right), opts)
+    }
+
+    fn check(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) {
+        let expect = slow(x, y, opts);
+        assert_eq!(dot_one(x, y, 1, x.len(), opts), expect);
+        assert_eq!(merged(x, y, opts), expect);
+        let mut wide = Vec::with_capacity(y.len() * 3);
+        for value in y {
+            wide.push(*value);
+            wide.push(Binary128::NAN);
+            wide.push(Binary128::ONE);
+        }
+        if !y.is_empty() {
+            assert_eq!(dot_one(x, &wide, 3, x.len(), opts), expect);
+        }
+    }
+
+    fn repro(arith: u32) -> Binary128Opts {
+        Binary128Opts {
+            arith,
+            accumulate: Acc::Reproducible as u32,
+            ..Binary128Opts::default()
+        }
+    }
+
+    fn unit(n: usize, seed: u64, sign: bool) -> Vec<Binary128> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut hi = 0x3fff_0000_0000_0000 | (state & 0x0000_ffff_ffff_ffff);
+            if sign && state & 0x80 != 0 {
+                hi |= 1u64 << 63;
+            }
+            out.push(Binary128::from_bits(state, hi));
+        }
+        out
+    }
+
+    #[test]
+    fn window_matches_the_bins() {
+        let near = repro(Arith::Correct as u32);
+        let zero = repro(Arith::TowardZero as u32);
+        for n in [0usize, 1, 2, 3, 7, 64, 65, 300, 1024] {
+            let x = unit(n, 3, false);
+            let y = unit(n, 9, false);
+            check(&x, &y, near);
+            check(&x, &y, zero);
+            check(&unit(n, 4, true), &unit(n, 5, true), near);
+        }
+        let mut x = unit(40, 11, true);
+        let mut y = unit(40, 13, true);
+        x[5] = Binary128::ZERO;
+        y[8] = Binary128::NEG_ZERO;
+        x[9] = Binary128::from_bits(1, 0);
+        y[9] = Binary128::from_bits(3, 0);
+        check(&x, &y, near);
+        // Exponents differ by up to 40, still inside one window.
+        let mut state = 17u64;
+        let mut spread_x = Vec::new();
+        let mut spread_y = Vec::new();
+        for _ in 0..48 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let exp = 0x3fff + (state % 40);
+            let hi = (exp << 48) | (state & 0xff);
+            spread_x.push(Binary128::from_bits(state, hi));
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let exp = 0x3ff0 + (state % 30);
+            let sign = (state & 4) << 61;
+            spread_y.push(Binary128::from_bits(state >> 3, sign | (exp << 48) | 1));
+        }
+        check(&spread_x, &spread_y, near);
+        check(&spread_x, &spread_y, zero);
+        // Far exponents spill out of the window and must still match.
+        let hi_x = [
+            Binary128::from_bits(1, 0x7ffe_0000_0000_0000),
+            Binary128::from_bits(1, 0x0001_0000_0000_0000),
+            Binary128::from_bits(u64::MAX, 0x7ffe_ffff_ffff_ffff),
+        ];
+        let hi_y = [
+            Binary128::from_bits(1, 0x7ffe_0000_0000_0001),
+            Binary128::ONE,
+            Binary128::from_bits(1, 0x3fff_0000_0000_0000),
+        ];
+        check(&hi_x, &hi_y, near);
+        let mut special_x = unit(16, 21, false);
+        let mut special_y = unit(16, 22, false);
+        special_x[4] = Binary128::INFINITY;
+        special_y[7] = Binary128::NEG_ZERO;
+        special_x[10] = Binary128::from_bits(0x12, 0x7fff_8000_0000_0001);
+        check(&special_x, &special_y, near);
+        let cancel_x = [Binary128::from_f64(1.25), Binary128::from_f64(1.25)];
+        let cancel_y = [Binary128::from_f64(0.5), Binary128::from_f64(-0.5)];
+        check(&cancel_x, &cancel_y, near);
+        let zeros = [Binary128::NEG_ZERO, Binary128::NEG_ZERO];
+        let ones = [Binary128::ONE, Binary128::ONE];
+        check(&zeros, &ones, near);
+        let cols = [
+            unit(32, 1, false),
+            unit(32, 2, true),
+            unit(32, 3, false),
+            unit(32, 4, true),
+        ];
+        let row = unit(32, 8, true);
+        let got = dot4_exact(&row, [&cols[0], &cols[1], &cols[2], &cols[3]], near);
+        for j in 0..4 {
+            assert_eq!(got[j], slow(&row, &cols[j], near));
+        }
+    }
+}

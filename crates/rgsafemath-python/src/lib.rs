@@ -12,29 +12,37 @@ use numpy::{
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyCapsule, PyDict};
+use rgsafemath_core::binary128::{self, Binary128, Binary128Opts};
 use rgsafemath_core::{
     CenterMode, DispatchPolicy, ExactGemmArm, ExactGemmSelect, HardwareTopology, OzakiMode,
-    ReproAcc, Sum2, WelfordState, acos_certified, acute_angle_rad, angle_rad, asin_certified,
-    asinc_certified, asinc_deriv_certified, atan_certified, atan2_certified, bf16_to_f64,
-    blue_norm2, centered_crt_gemm_i64, chan_merge, comp_clenshaw, comp_horner, cospi_certified,
-    cospi_certified_slice, csr_dot2_residual, dot_bf16_certified, dot_f16_certified, dot_k, dot2,
-    dot2_dekker, erf_certified, erfc_certified, erfcx_certified, erfcx_certified_slice,
-    erfcx_deriv_certified, erfcx_deriv_certified_slice, erfcx_deriv_slice, exact_dot_f64,
-    exact_fma_ro, exact_gemm_dispatch, exact_sum_f64, exact_sum_sign, exp_certified,
-    exp_certified_slice, expm1_certified, f16_to_f64, fab_sum, fast_acc_sum, gemm_bf16_certified,
-    gemm_dot2, gemm_exact_residual, gemm_f16_certified, gemv_dot2, global_dispatcher_reset,
+    ReproAcc, Sum2, WelfordState, acos_certified, acute_angle_rad, acute_angle_rad_with_norms,
+    angle_rad, angle_rad_with_norms, asin_certified, asinc_certified, asinc_deriv_certified,
+    acos_certified_slice, acos_certified_slice_parallel, asin_certified_slice,
+    asin_certified_slice_parallel, atan2_certified_slice, atan2_certified_slice_parallel,
+    atan_certified, atan_certified_slice, atan_certified_slice_parallel, atan2_certified,
+    bf16_to_f64, blue_norm2, centered_crt_gemm_i64, chan_merge,
+    comp_clenshaw, comp_horner, cospi_certified, cospi_certified_slice, csr_dot2_residual,
+    dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, erf_certified, erf_certified_slice,
+    erf_certified_slice_parallel, erfc_certified, erfc_certified_slice, erfc_certified_slice_parallel,
+    erfcx_certified, erfcx_certified_slice, erfcx_deriv_slice, exact_dot_f64, exact_fma_ro,
+    exact_gemm_dispatch, exact_sum_f64, exact_sum_sign, exp_certified, exp_certified_slice,
+    expm1_certified, expm1_certified_slice, expm1_certified_slice_parallel, f16_to_f64, fab_sum,
+    fast_acc_sum, gemm_bf16_certified, gemm_dot2,
+    gemm_exact_residual, gemm_f16_certified, gemv_dot2, global_dispatcher_reset,
     global_dispatcher_set_policy, global_dispatcher_stats, goal_cert_gp_posterior,
     goal_cert_pcg_refine, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
     half_minus_atan_over_pi, kahan_triangle_area, lambert_w0_certified, lambert_wm1_certified,
-    ldexp_f64, ln_certified, ln1p_certified, log_add_exp_certified, log_sinh_positive,
-    log_sum_exp_certified, log1mexp, mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm,
-    phi1_certified, phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot,
-    repro_sum, repro_sum_bf16, repro_sum_f16, robust_complex_div, ruiz_equilibrate_with_iters,
-    safe_givens, sincospi_certified, sincospi_certified_slice, sinhc_pair_certified,
-    sinpi_certified, sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad,
-    sum_bf16_certified, sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction,
-    welford_stats,
+    ldexp_f64, ln1p_certified, ln1p_certified_slice, ln1p_certified_slice_parallel, ln_certified,
+    ln_certified_slice, ln_fast, ln_fast_slice,
+    log_add_exp_certified, log_sinh_positive, log_sum_exp_certified, log1mexp,
+    mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm, phi1_certified,
+    phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot, repro_sum,
+    repro_sum_bf16, repro_sum_f16, robust_complex_div, ruiz_equilibrate_with_iters, safe_givens,
+    sincospi_certified, sincospi_certified_slice, sinhc_pair_certified, sinpi_certified,
+    sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad, sum_bf16_certified,
+    sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction, welford_stats,
 };
+use rgsafemath_core::{erfcx_deriv_certified, erfcx_deriv_certified_slice};
 use rgsafemath_core::{
     ExactGevError, GevRefineReport, ogita_aishima_sygev_refine, spd_solve_refine,
     sym_gev_b_orthonormalize_colmajor, sym_gev_exact_rayleigh, sym_gev_exact_residual,
@@ -426,6 +434,43 @@ fn slice_f64_2d<'a>(arr: &'a PyReadonlyArray2<'_, f64>, label: &str) -> PyResult
         .map_err(|_| PyValueError::new_err(format!("{label} must be C-contiguous 2D float64")))
 }
 
+fn binary128_pairs(arr: &PyReadonlyArray2<'_, u64>, label: &str) -> PyResult<Vec<Binary128>> {
+    if !arr.is_c_contiguous() || arr.shape().get(1).copied() != Some(2) {
+        return Err(PyValueError::new_err(format!(
+            "{label} must be a C-contiguous uint64 array of shape (n, 2)"
+        )));
+    }
+    let raw = arr.as_slice().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{label} must be a C-contiguous uint64 array of shape (n, 2)"
+        ))
+    })?;
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks_exact(2) {
+        out.push(Binary128 {
+            lo: pair[0],
+            hi: pair[1],
+        });
+    }
+    Ok(out)
+}
+
+fn binary128_limbs(values: &[Binary128]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(values.len() * 2);
+    for value in values {
+        out.push(value.lo);
+        out.push(value.hi);
+    }
+    out
+}
+
+fn binary128_opts(threads: u32, accumulate: u32) -> Binary128Opts {
+    let mut opts = Binary128Opts::correct();
+    opts.threads = threads;
+    opts.accumulate = accumulate;
+    opts
+}
+
 fn slice_u16_2d<'a>(arr: &'a PyReadonlyArray2<'_, u16>, label: &str) -> PyResult<&'a [u16]> {
     if !arr.is_c_contiguous() {
         return Err(PyValueError::new_err(format!(
@@ -505,6 +550,77 @@ fn py_sum2(py: Python<'_>, values: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
 fn py_sum_k(py: Python<'_>, values: PyReadonlyArray1<'_, f64>, k: usize) -> PyResult<f64> {
     let data = slice_f64_1d(&values, "values")?;
     Ok(without_gil(py, data, |data| sum_k(data, k)))
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, b, threads=1))]
+fn py_binary128_add<'py>(
+    py: Python<'py>,
+    a: PyReadonlyArray2<'_, u64>,
+    b: PyReadonlyArray2<'_, u64>,
+    threads: u32,
+) -> PyResult<Bound<'py, PyArray2<u64>>> {
+    let xs = binary128_pairs(&a, "a")?;
+    let ys = binary128_pairs(&b, "b")?;
+    require_len(
+        xs.len(),
+        ys.len(),
+        "a and b must have the same number of values",
+    )?;
+    let mut out = vec![Binary128::ZERO; xs.len()];
+    binary128::add_slice(&xs, &ys, &mut out, binary128_opts(threads, 0))
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    pyarray2(py, (out.len(), 2), binary128_limbs(&out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (values, threads=1, accumulate=0))]
+fn py_binary128_sum(
+    values: PyReadonlyArray2<'_, u64>,
+    threads: u32,
+    accumulate: u32,
+) -> PyResult<(u64, u64)> {
+    let xs = binary128_pairs(&values, "values")?;
+    let sum = binary128::sum(&xs, binary128_opts(threads, accumulate));
+    Ok((sum.lo, sum.hi))
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, y, threads=1, accumulate=0))]
+fn py_binary128_dot(
+    x: PyReadonlyArray2<'_, u64>,
+    y: PyReadonlyArray2<'_, u64>,
+    threads: u32,
+    accumulate: u32,
+) -> PyResult<(u64, u64)> {
+    let xs = binary128_pairs(&x, "x")?;
+    let ys = binary128_pairs(&y, "y")?;
+    require_len(
+        xs.len(),
+        ys.len(),
+        "x and y must have the same number of values",
+    )?;
+    let dot = binary128::dot(&xs, &ys, binary128_opts(threads, accumulate));
+    Ok((dot.lo, dot.hi))
+}
+
+#[pyfunction]
+fn py_binary128_parse(text: &str) -> PyResult<(u64, u64)> {
+    let Some(value) = Binary128::parse(text) else {
+        return Err(PyValueError::new_err("not a binary128 literal"));
+    };
+    Ok((value.lo, value.hi))
+}
+
+#[pyfunction]
+fn py_binary128_from_f64(value: f64) -> (u64, u64) {
+    let q = Binary128::from_f64(value);
+    (q.lo, q.hi)
+}
+
+#[pyfunction]
+fn py_binary128_format(lo: u64, hi: u64) -> String {
+    Binary128 { lo, hi }.to_decimal()
 }
 
 #[pyfunction]
@@ -1178,6 +1294,11 @@ fn py_ln_certified(x: f64) -> f64 {
 }
 
 #[pyfunction]
+fn py_ln_fast(x: f64) -> f64 {
+    ln_fast(x)
+}
+
+#[pyfunction]
 fn py_ln1p_certified(t: f64) -> f64 {
     ln1p_certified(t)
 }
@@ -1417,6 +1538,162 @@ fn py_exp_certified_slice<'py>(
 }
 
 #[pyfunction]
+fn py_ln_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, ln_certified_slice)
+}
+
+#[pyfunction]
+fn py_expm1_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, expm1_certified_slice)
+}
+
+#[pyfunction]
+fn py_expm1_certified_slice_parallel<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, expm1_certified_slice_parallel)
+}
+
+#[pyfunction]
+fn py_ln1p_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, ln1p_certified_slice)
+}
+
+#[pyfunction]
+fn py_ln1p_certified_slice_parallel<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, ln1p_certified_slice_parallel)
+}
+
+#[pyfunction]
+fn py_atan_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, atan_certified_slice)
+}
+
+#[pyfunction]
+fn py_atan_certified_slice_parallel<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, atan_certified_slice_parallel)
+}
+
+#[pyfunction]
+fn py_asin_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, asin_certified_slice)
+}
+
+#[pyfunction]
+fn py_asin_certified_slice_parallel<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, asin_certified_slice_parallel)
+}
+
+#[pyfunction]
+fn py_acos_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, acos_certified_slice)
+}
+
+#[pyfunction]
+fn py_acos_certified_slice_parallel<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, acos_certified_slice_parallel)
+}
+
+#[pyfunction]
+fn py_erf_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, erf_certified_slice)
+}
+
+#[pyfunction]
+fn py_erf_certified_slice_parallel<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, erf_certified_slice_parallel)
+}
+
+#[pyfunction]
+fn py_erfc_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, erfc_certified_slice)
+}
+
+#[pyfunction]
+fn py_erfc_certified_slice_parallel<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, erfc_certified_slice_parallel)
+}
+
+#[pyfunction]
+fn py_atan2_certified_slice<'py>(
+    py: Python<'py>,
+    ys: PyReadonlyArray1<'_, f64>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let ys = slice_f64_1d(&ys, "ys")?;
+    let xs = slice_f64_1d(&xs, "xs")?;
+    require_len(ys.len(), xs.len(), "ys and xs must have identical lengths")?;
+    let mut out = vec![0.0_f64; ys.len()];
+    without_gil_ab_mut(py, ys, xs, &mut out, atan2_certified_slice);
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+fn py_atan2_certified_slice_parallel<'py>(
+    py: Python<'py>,
+    ys: PyReadonlyArray1<'_, f64>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let ys = slice_f64_1d(&ys, "ys")?;
+    let xs = slice_f64_1d(&xs, "xs")?;
+    require_len(ys.len(), xs.len(), "ys and xs must have identical lengths")?;
+    let mut out = vec![0.0_f64; ys.len()];
+    without_gil_ab_mut(py, ys, xs, &mut out, atan2_certified_slice_parallel);
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+fn py_ln_fast_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, ln_fast_slice)
+}
+
+#[pyfunction]
 fn py_erfcx_certified_slice<'py>(
     py: Python<'py>,
     xs: PyReadonlyArray1<'_, f64>,
@@ -1568,6 +1845,18 @@ fn py_angle_rad(
 }
 
 #[pyfunction]
+fn py_angle_rad_with_norms(
+    py: Python<'_>,
+    x: PyReadonlyArray1<'_, f64>,
+    y: PyReadonlyArray1<'_, f64>,
+) -> PyResult<(f64, f64, f64)> {
+    let xs = slice_f64_1d(&x, "x")?;
+    let ys = slice_f64_1d(&y, "y")?;
+    require_len(xs.len(), ys.len(), "x and y must have identical lengths")?;
+    Ok(without_gil2(py, xs, ys, angle_rad_with_norms))
+}
+
+#[pyfunction]
 fn py_acute_angle_rad(
     py: Python<'_>,
     x: PyReadonlyArray1<'_, f64>,
@@ -1577,6 +1866,18 @@ fn py_acute_angle_rad(
     let ys = slice_f64_1d(&y, "y")?;
     require_len(xs.len(), ys.len(), "x and y must have identical lengths")?;
     Ok(without_gil2(py, xs, ys, acute_angle_rad))
+}
+
+#[pyfunction]
+fn py_acute_angle_rad_with_norms(
+    py: Python<'_>,
+    x: PyReadonlyArray1<'_, f64>,
+    y: PyReadonlyArray1<'_, f64>,
+) -> PyResult<(f64, f64, f64)> {
+    let xs = slice_f64_1d(&x, "x")?;
+    let ys = slice_f64_1d(&y, "y")?;
+    require_len(xs.len(), ys.len(), "x and y must have identical lengths")?;
+    Ok(without_gil2(py, xs, ys, acute_angle_rad_with_norms))
 }
 
 #[pyfunction]
@@ -2519,6 +2820,12 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_exact_fma, m)?)?;
     m.add_function(wrap_pyfunction!(py_sum2, m)?)?;
     m.add_function(wrap_pyfunction!(py_sum_k, m)?)?;
+    m.add_function(wrap_pyfunction!(py_binary128_add, m)?)?;
+    m.add_function(wrap_pyfunction!(py_binary128_sum, m)?)?;
+    m.add_function(wrap_pyfunction!(py_binary128_dot, m)?)?;
+    m.add_function(wrap_pyfunction!(py_binary128_parse, m)?)?;
+    m.add_function(wrap_pyfunction!(py_binary128_from_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(py_binary128_format, m)?)?;
     m.add_function(wrap_pyfunction!(py_dot2, m)?)?;
     m.add_function(wrap_pyfunction!(py_dot2_dekker, m)?)?;
     m.add_function(wrap_pyfunction!(py_dot_k, m)?)?;
@@ -2543,6 +2850,7 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_gram_upper_ozaki_ii, m)?)?;
     m.add_function(wrap_pyfunction!(py_csr_dot2_residual, m)?)?;
     m.add_function(wrap_pyfunction!(py_ln_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ln_fast, m)?)?;
     m.add_function(wrap_pyfunction!(py_ln1p_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_exp_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_expm1_certified, m)?)?;
@@ -2576,6 +2884,24 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_dlpack_dot2, m)?)?;
     m.add_function(wrap_pyfunction!(py_dlpack_repro_dot, m)?)?;
     m.add_function(wrap_pyfunction!(py_exp_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ln_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_expm1_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_expm1_certified_slice_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ln1p_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ln1p_certified_slice_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(py_atan_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_atan_certified_slice_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(py_atan2_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_atan2_certified_slice_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(py_asin_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_asin_certified_slice_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(py_acos_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_acos_certified_slice_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(py_erf_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_erf_certified_slice_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(py_erfc_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_erfc_certified_slice_parallel, m)?)?;
+    m.add_function(wrap_pyfunction!(py_ln_fast_slice, m)?)?;
     m.add_function(wrap_pyfunction!(py_erfcx_certified_slice, m)?)?;
     m.add_function(wrap_pyfunction!(py_erfcx_deriv_certified_slice, m)?)?;
     m.add_function(wrap_pyfunction!(py_erfcx_deriv_slice, m)?)?;
@@ -2593,7 +2919,9 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_blue_norm2, m)?)?;
     m.add_function(wrap_pyfunction!(py_blue_norm2_rows, m)?)?;
     m.add_function(wrap_pyfunction!(py_angle_rad, m)?)?;
+    m.add_function(wrap_pyfunction!(py_angle_rad_with_norms, m)?)?;
     m.add_function(wrap_pyfunction!(py_acute_angle_rad, m)?)?;
+    m.add_function(wrap_pyfunction!(py_acute_angle_rad_with_norms, m)?)?;
     m.add_function(wrap_pyfunction!(py_subspace_angles_rad, m)?)?;
     m.add_function(wrap_pyfunction!(py_log1mexp, m)?)?;
     m.add_function(wrap_pyfunction!(py_log_sinh_positive, m)?)?;

@@ -1,6 +1,7 @@
 ! MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 program test_rgsafemath
   use, intrinsic :: iso_fortran_env, only: int64
+  use, intrinsic :: iso_c_binding, only: c_int64_t
   use rgsafemath
   implicit none
 
@@ -136,6 +137,25 @@ program test_rgsafemath
     end if
   end do
 
+  do idx = 1, 9
+    v_in(idx) = 0.5_wp * real(idx, wp)
+  end do
+  call ln_certified_slice(v_in, v_out1)
+  do idx = 1, 9
+    if (abs(v_out1(idx) - ln_certified(v_in(idx))) > 0.0_wp) then
+      error stop "ln_certified_slice failed"
+    end if
+  end do
+  call ln_fast_slice(v_in, v_out1)
+  do idx = 1, 9
+    if (abs(v_out1(idx) - ln_fast(v_in(idx))) > 0.0_wp) then
+      error stop "ln_fast_slice failed"
+    end if
+  end do
+
+  do idx = 1, 9
+    v_in(idx) = 0.25_wp * real(idx - 5, wp)
+  end do
   call erfcx_certified_slice(v_in, v_out1)
   call erfcx_deriv_slice(v_in, v_out1, v_out2)
   do idx = 1, 9
@@ -341,6 +361,19 @@ program test_rgsafemath
   if (ierr /= 0 .or. minval(cm_dr) <= 0.0_wp .or. minval(cm_dc) <= 0.0_wp) then
     error stop "Fortran ruiz_equilibrate failed"
   end if
+
+  block
+    type(rgsafemath_binary128_t) :: qone, qtwo
+    integer(c_int64_t) :: one_hi, two_hi
+    one_hi = int(z'3fff000000000000', c_int64_t)
+    two_hi = int(z'4000000000000000', c_int64_t)
+    qone%lo = 0_c_int64_t
+    qone%hi = one_hi
+    ierr = rgsafemath_binary128_add(qone, qone, qtwo)
+    if (ierr /= 0 .or. qtwo%lo /= 0_c_int64_t .or. qtwo%hi /= two_hi) then
+      error stop "Fortran binary128 add failed"
+    end if
+  end block
 
   print *, "Fortran rgsafemath tests PASSED"
 end program test_rgsafemath

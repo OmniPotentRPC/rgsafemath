@@ -3,313 +3,113 @@
 
 //! Optional angle from plain norms inside the Kahan chord.
 //!
-//! `theta = 2 * atan2(||u - v||, ||u + v||)` with `u` and `v` scaled by
-//! [`super::norm2_plain`]. [`crate::angle_rad`] stays the certified default.
+//! `theta = 2 * atan2(||u - v||, ||u + v||)` with `u = ||y|| x` and
+//! `v = ||x|| y`. [`crate::angle_rad`] stays the certified default.
 
 use crate::atan2_certified;
-use crate::siam::{ldexp_f64, sqrt_f64};
+use crate::lanes::packed::{Eight, Job, dispatch};
+use crate::siam::{frexp_exp, ldexp_f64, sqrt_f64};
 
-use super::plain::{frexp_exp, norm2_plain};
-
-const SAFE_MIN: f64 = f64::from_bits(((-420 + 1023) as u64) << 52);
-const SAFE_MAX: f64 = f64::from_bits(((480 + 1023) as u64) << 52);
-
-#[derive(Clone, Copy)]
-struct Scale {
-    ux: f64,
-    uy: f64,
-    ex: i32,
-    ey: i32,
-}
+use super::plain::{add_product, is_safe, norm_from, squares, start, total};
 
 /// Optional angle in radians. `angle_rad` stays the certified default.
 ///
-/// A length mismatch, an empty input, a zero vector, or a non-finite norm
-/// returns `NaN`.
-#[inline]
+/// Its last bits depend on the vectors of the CPU, as those of [`super::norm2_plain`] do.
+/// A length mismatch, or a vector that is empty, zero or not finite, returns `NaN`.
 #[must_use]
 pub fn angle_rad_plain(x: &[f64], y: &[f64]) -> f64 {
-    if x.len() != y.len() || x.is_empty() {
+    if x.len() != y.len() {
         return f64::NAN;
     }
-    let nx = norm2_plain(x);
-    let ny = norm2_plain(y);
-    if !(nx > 0.0 && nx.is_finite() && ny > 0.0 && ny.is_finite()) {
+    let (Some((p, i)), Some((q, j))) = (length(x), length(y)) else {
         return f64::NAN;
-    }
-    let scale = if (SAFE_MIN..=SAFE_MAX).contains(&nx) && (SAFE_MIN..=SAFE_MAX).contains(&ny) {
-        Scale {
-            ux: 1.0 / nx,
-            uy: 1.0 / ny,
-            ex: 0,
-            ey: 0,
-        }
-    } else {
-        let ex = frexp_exp(nx);
-        let ey = frexp_exp(ny);
-        Scale {
-            ux: 1.0 / ldexp_f64(nx, -ex),
-            uy: 1.0 / ldexp_f64(ny, -ey),
-            ex,
-            ey,
-        }
     };
-    let (nd, ns) = plain_chords(x, y, scale);
-    2.0 * atan2_certified(nd, ns)
-}
-
-fn plain_chords(x: &[f64], y: &[f64], scale: Scale) -> (f64, f64) {
-    let (sum_d, max_d, sum_s, max_s, nan) = chord_sums(x, y, scale);
-    if nan || max_d.is_nan() || max_s.is_nan() || sum_d.is_nan() || sum_s.is_nan() {
-        return (f64::NAN, f64::NAN);
-    }
-    (
-        finish_chord(x, y, scale, sum_d, max_d, false),
-        finish_chord(x, y, scale, sum_s, max_s, true),
-    )
-}
-
-fn finish_chord(x: &[f64], y: &[f64], scale: Scale, sum: f64, maxv: f64, is_sum: bool) -> f64 {
-    if maxv == 0.0 {
-        return 0.0;
-    }
-    if maxv >= SAFE_MIN && sum.is_finite() {
-        return sqrt_f64(sum.max(0.0));
-    }
-    let exp = frexp_exp(maxv);
-    let mut acc = 0.0_f64;
-    for k in 0..x.len() {
-        let ui = ldexp_f64(x[k], -scale.ex) * scale.ux;
-        let vi = ldexp_f64(y[k], -scale.ey) * scale.uy;
-        let c = if is_sum { ui + vi } else { ui - vi };
-        let cs = ldexp_f64(c, -exp);
-        acc += cs * cs;
-    }
-    ldexp_f64(sqrt_f64(acc.max(0.0)), exp)
-}
-
-fn chord_sums(x: &[f64], y: &[f64], scale: Scale) -> (f64, f64, f64, f64, bool) {
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    {
-        if x.len() >= 8
-            && scale.ex == 0
-            && scale.ey == 0
-            && std::is_x86_feature_detected!("avx512f")
-        {
-            // Safety: the runtime check confirmed AVX-512F.
-            return unsafe { chord_sums_avx512(x, y, scale.ux, scale.uy) };
-        }
-        if x.len() >= 8
-            && scale.ex == 0
-            && scale.ey == 0
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-        {
-            // Safety: the runtime check confirmed AVX2 and FMA.
-            return unsafe { chord_sums_avx2(x, y, scale.ux, scale.uy) };
-        }
-    }
-    chord_sums_scalar(x, y, scale)
-}
-
-fn chord_sums_scalar(x: &[f64], y: &[f64], scale: Scale) -> (f64, f64, f64, f64, bool) {
-    let mut sum_d = 0.0_f64;
-    let mut sum_s = 0.0_f64;
-    let mut max_d = 0.0_f64;
-    let mut max_s = 0.0_f64;
-    let mut nan = false;
-    for k in 0..x.len() {
-        let ui = ldexp_f64(x[k], -scale.ex) * scale.ux;
-        let vi = ldexp_f64(y[k], -scale.ey) * scale.uy;
-        if ui.is_nan() || vi.is_nan() {
-            nan = true;
-        }
-        let d = ui - vi;
-        let s = ui + vi;
-        let ad = d.abs();
-        let as_ = s.abs();
-        if ad > max_d {
-            max_d = ad;
-        }
-        if as_ > max_s {
-            max_s = as_;
-        }
-        sum_d += d * d;
-        sum_s += s * s;
-    }
-    (sum_d, max_d, sum_s, max_s, nan)
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[target_feature(enable = "avx512f")]
-unsafe fn chord_sums_avx512(x: &[f64], y: &[f64], ux: f64, uy: f64) -> (f64, f64, f64, f64, bool) {
-    use core::arch::x86_64::{
-        _CMP_UNORD_Q, _mm512_add_pd, _mm512_and_si512, _mm512_castpd_si512, _mm512_castsi512_pd,
-        _mm512_cmp_pd_mask, _mm512_fmadd_pd, _mm512_loadu_pd, _mm512_max_pd, _mm512_mul_pd,
-        _mm512_set1_epi64, _mm512_set1_pd, _mm512_setzero_pd, _mm512_storeu_pd, _mm512_sub_pd,
+    // Both vectors get the length `p * q`.
+    let chords = |shift: i32| {
+        dispatch(Chords {
+            x,
+            y,
+            a: factors(q, shift - i),
+            b: factors(p, shift - j),
+        })
     };
+    let mut lengths = [0.0; 2];
+    let mut scaled = None;
+    for (k, sum) in chords(0).into_iter().enumerate() {
+        lengths[k] = if is_safe(sum) {
+            sqrt_f64(sum)
+        } else {
+            // Every number of the chord is below `2^-400`, so its square is safe after this shift.
+            const SHIFT: i32 = 600;
+            let sums = scaled.get_or_insert_with(|| chords(SHIFT));
+            ldexp_f64(sqrt_f64(sums[k]), -SHIFT)
+        };
+    }
+    2.0 * atan2_certified(lengths[0], lengths[1])
+}
 
-    let n = x.len();
-    let px = x.as_ptr();
-    let py = y.as_ptr();
-    let sx = _mm512_set1_pd(ux);
-    let sy = _mm512_set1_pd(uy);
-    let abs_bits = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
-    let mut sd = _mm512_setzero_pd();
-    let mut ss = _mm512_setzero_pd();
-    let mut md = _mm512_setzero_pd();
-    let mut ms = _mm512_setzero_pd();
-    let mut nan = false;
-    let mut i = 0usize;
-    while i + 8 <= n {
-        let ui = _mm512_mul_pd(unsafe { _mm512_loadu_pd(px.add(i)) }, sx);
-        let vi = _mm512_mul_pd(unsafe { _mm512_loadu_pd(py.add(i)) }, sy);
-        nan |= _mm512_cmp_pd_mask(ui, ui, _CMP_UNORD_Q) != 0;
-        nan |= _mm512_cmp_pd_mask(vi, vi, _CMP_UNORD_Q) != 0;
-        let d = _mm512_sub_pd(ui, vi);
-        let s = _mm512_add_pd(ui, vi);
-        md = _mm512_max_pd(
-            md,
-            _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(d), abs_bits)),
+/// The norm as `p * 2^exponent` with `0.5 <= p < 1`, or nothing if it is zero or not finite. It
+/// can be larger than the largest number.
+#[inline]
+fn length(x: &[f64]) -> Option<(f64, i32)> {
+    let (norm, exponent) = norm_from(x, squares(x));
+    if !(norm > 0.0 && norm < f64::INFINITY) {
+        return None;
+    }
+    let more = frexp_exp(norm);
+    Some((ldexp_f64(norm, -more), exponent + more))
+}
+
+/// Two normal numbers with the product `p * 2^exponent`.
+#[inline]
+fn factors(p: f64, exponent: i32) -> [f64; 2] {
+    let first = exponent.clamp(-1022, 1022);
+    [ldexp_f64(1.0, first), ldexp_f64(p, exponent - first)]
+}
+
+/// The sums of the squares of `u - v` and `u + v`, where `u` is `x` times both numbers of `a`,
+/// and `v` is `y` times those of `b`.
+#[derive(Clone, Copy)]
+struct Chords<'a> {
+    x: &'a [f64],
+    y: &'a [f64],
+    a: [f64; 2],
+    b: [f64; 2],
+}
+
+impl Job for Chords<'_> {
+    type Out = [f64; 2];
+    #[inline(always)]
+    fn run<E: Eight>(self) -> [f64; 2] {
+        let Self { x, y, a, b } = self;
+        let (a0, a1, b0, b1) = (
+            E::splat(a[0]),
+            E::splat(a[1]),
+            E::splat(b[0]),
+            E::splat(b[1]),
         );
-        ms = _mm512_max_pd(
-            ms,
-            _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(s), abs_bits)),
-        );
-        sd = _mm512_fmadd_pd(d, d, sd);
-        ss = _mm512_fmadd_pd(s, s, ss);
-        i += 8;
+        // The four products, the sum, the difference and the two squares of a vector take as long
+        // as an addition, so one vector of sums is enough.
+        let (mut differences, mut sums) = (E::splat(0.0), E::splat(0.0));
+        let mut i = 0;
+        while i < x.len() {
+            let u = start::<E>(&x[i..]) * a0 * a1;
+            let v = start::<E>(&y[i..]) * b0 * b1;
+            let (d, s) = (u - v, u + v);
+            differences = add_product(d, d, differences);
+            sums = add_product(s, s, sums);
+            i += 8;
+        }
+        [total(differences), total(sums)]
     }
-    let mut sda = [0.0_f64; 8];
-    let mut ssa = [0.0_f64; 8];
-    let mut mda = [0.0_f64; 8];
-    let mut msa = [0.0_f64; 8];
-    unsafe {
-        _mm512_storeu_pd(sda.as_mut_ptr(), sd);
-        _mm512_storeu_pd(ssa.as_mut_ptr(), ss);
-        _mm512_storeu_pd(mda.as_mut_ptr(), md);
-        _mm512_storeu_pd(msa.as_mut_ptr(), ms);
-    }
-    let mut sum_d = 0.0_f64;
-    let mut sum_s = 0.0_f64;
-    let mut max_d = 0.0_f64;
-    let mut max_s = 0.0_f64;
-    for k in 0..8 {
-        sum_d += sda[k];
-        sum_s += ssa[k];
-        if mda[k] > max_d {
-            max_d = mda[k];
-        }
-        if msa[k] > max_s {
-            max_s = msa[k];
-        }
-    }
-    while i < n {
-        let ui = unsafe { *px.add(i) } * ux;
-        let vi = unsafe { *py.add(i) } * uy;
-        if ui.is_nan() || vi.is_nan() {
-            nan = true;
-        }
-        let d = ui - vi;
-        let s = ui + vi;
-        let ad = d.abs();
-        let as_ = s.abs();
-        if ad > max_d {
-            max_d = ad;
-        }
-        if as_ > max_s {
-            max_s = as_;
-        }
-        sum_d += d * d;
-        sum_s += s * s;
-        i += 1;
-    }
-    (sum_d, max_d, sum_s, max_s, nan)
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn chord_sums_avx2(x: &[f64], y: &[f64], ux: f64, uy: f64) -> (f64, f64, f64, f64, bool) {
-    use core::arch::x86_64::{
-        _CMP_UNORD_Q, _mm256_add_pd, _mm256_andnot_pd, _mm256_cmp_pd, _mm256_fmadd_pd,
-        _mm256_loadu_pd, _mm256_max_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_set1_pd,
-        _mm256_setzero_pd, _mm256_storeu_pd, _mm256_sub_pd,
-    };
-
-    let n = x.len();
-    let px = x.as_ptr();
-    let py = y.as_ptr();
-    let sx = _mm256_set1_pd(ux);
-    let sy = _mm256_set1_pd(uy);
-    let sign = _mm256_set1_pd(-0.0);
-    let mut sd = _mm256_setzero_pd();
-    let mut ss = _mm256_setzero_pd();
-    let mut md = _mm256_setzero_pd();
-    let mut ms = _mm256_setzero_pd();
-    let mut nan = false;
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let ui = _mm256_mul_pd(unsafe { _mm256_loadu_pd(px.add(i)) }, sx);
-        let vi = _mm256_mul_pd(unsafe { _mm256_loadu_pd(py.add(i)) }, sy);
-        nan |= _mm256_movemask_pd(_mm256_cmp_pd(ui, ui, _CMP_UNORD_Q)) != 0;
-        nan |= _mm256_movemask_pd(_mm256_cmp_pd(vi, vi, _CMP_UNORD_Q)) != 0;
-        let d = _mm256_sub_pd(ui, vi);
-        let s = _mm256_add_pd(ui, vi);
-        md = _mm256_max_pd(md, _mm256_andnot_pd(sign, d));
-        ms = _mm256_max_pd(ms, _mm256_andnot_pd(sign, s));
-        sd = _mm256_fmadd_pd(d, d, sd);
-        ss = _mm256_fmadd_pd(s, s, ss);
-        i += 4;
-    }
-    let mut sda = [0.0_f64; 4];
-    let mut ssa = [0.0_f64; 4];
-    let mut mda = [0.0_f64; 4];
-    let mut msa = [0.0_f64; 4];
-    unsafe {
-        _mm256_storeu_pd(sda.as_mut_ptr(), sd);
-        _mm256_storeu_pd(ssa.as_mut_ptr(), ss);
-        _mm256_storeu_pd(mda.as_mut_ptr(), md);
-        _mm256_storeu_pd(msa.as_mut_ptr(), ms);
-    }
-    let mut sum_d = 0.0_f64;
-    let mut sum_s = 0.0_f64;
-    let mut max_d = 0.0_f64;
-    let mut max_s = 0.0_f64;
-    for k in 0..4 {
-        sum_d += sda[k];
-        sum_s += ssa[k];
-        if mda[k] > max_d {
-            max_d = mda[k];
-        }
-        if msa[k] > max_s {
-            max_s = msa[k];
-        }
-    }
-    while i < n {
-        let ui = unsafe { *px.add(i) } * ux;
-        let vi = unsafe { *py.add(i) } * uy;
-        if ui.is_nan() || vi.is_nan() {
-            nan = true;
-        }
-        let d = ui - vi;
-        let s = ui + vi;
-        if d.abs() > max_d {
-            max_d = d.abs();
-        }
-        if s.abs() > max_s {
-            max_s = s.abs();
-        }
-        sum_d += d * d;
-        sum_s += s * s;
-        i += 1;
-    }
-    (sum_d, max_d, sum_s, max_s, nan)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::angle_rad_plain;
+    use super::*;
+    use crate::lanes::packed::testing::{Bits, on_every_isa};
     use alloc::vec::Vec;
+    use core::f64::consts::{FRAC_PI_4, PI};
 
     fn rel(a: f64, b: f64) -> f64 {
         let scale = a.abs().max(b.abs());
@@ -355,5 +155,66 @@ mod tests {
         let got = angle_rad_plain(&big, &big_y);
         let exp = crate::angle_rad(&big, &big_y);
         assert!(rel(got, exp) < 1e-9, "extreme got={got:e} exp={exp:e}");
+    }
+
+    #[test]
+    fn norms_outside_of_binary64_have_an_angle() {
+        // The norm of the first vector is above the largest number, or it has a single bit.
+        for size in [1.7e308, f64::MAX, 1e-300, 1e-310, f64::from_bits(1)] {
+            for other in [1.0, 1e300, 1e-320, f64::from_bits(1), f64::MAX] {
+                let got = angle_rad_plain(&[size, size], &[other, 0.0]);
+                assert!(rel(got, FRAC_PI_4) < 1e-15, "{size:e}, {other:e}: {got}");
+                let got = angle_rad_plain(&[size, -size], &[-other, other]);
+                assert!(rel(got, PI) < 1e-15, "{size:e}, {other:e}: {got}");
+                assert_eq!(angle_rad_plain(&[size, other], &[size, other]), 0.0);
+            }
+        }
+        assert!(angle_rad_plain(&[], &[]).is_nan());
+        assert!(angle_rad_plain(&[1.0, f64::INFINITY], &[1.0, 0.0]).is_nan());
+    }
+
+    #[test]
+    fn every_length_agrees_with_the_certified_angle() {
+        let mut bits = Bits(17);
+        for len in 1..=50 {
+            for size in [-1040, -700, 0, 700, 1000] {
+                let x: Vec<f64> = (0..len).map(|_| bits.number(2)).collect();
+                let y: Vec<f64> = (0..len).map(|_| bits.number(2)).collect();
+                let want = crate::angle_rad(&x, &y);
+                let y: Vec<f64> = y.iter().map(|y| ldexp_f64(*y, size)).collect();
+                let got = angle_rad_plain(&x, &y);
+                // The smallest numbers have fewer digits.
+                let error = if size < -1000 { 1e-8 } else { 1e-14 };
+                assert!((got - want).abs() < error, "{len}, 2^{size}: {got}, {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_number_is_in_both_chords() {
+        let mut bits = Bits(19);
+        for len in 0..=70 {
+            // Sums of small integers have no rounding errors.
+            let mut integers = || -> Vec<f64> {
+                (0..len)
+                    .map(|_| (bits.next() % 201) as f64 - 100.0)
+                    .collect()
+            };
+            let (x, y) = (integers(), integers());
+            let mut want = [0.0; 2];
+            for (x, y) in x.iter().zip(&y) {
+                want[0] += (2.0 * x - 3.0 * y) * (2.0 * x - 3.0 * y);
+                want[1] += (2.0 * x + 3.0 * y) * (2.0 * x + 3.0 * y);
+            }
+            let job = Chords {
+                x: &x,
+                y: &y,
+                a: [4.0, 0.5],
+                b: [1.0, 3.0],
+            };
+            for (isa, got) in on_every_isa(job) {
+                assert_eq!(got, want, "{isa}, {len} numbers");
+            }
+        }
     }
 }

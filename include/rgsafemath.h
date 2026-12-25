@@ -563,6 +563,8 @@ int32_t rgsafemath_dispatcher_set_policy(int32_t policy, double beta);
 /* Optional memory walk for long plain reductions.
  * walk: 0 serial, 1 prefetch, 2 parallel, 3 parallel prefetch,
  * 4 L1-blocked, 5 streaming, 6 parallel streaming.
+ * 5 and 6 are the same as 0 and 2, for ordinary memory has no loads that pass
+ * the caches.
  * prefetch_from_profile nonzero selects the tuned profile distance.
  * parallel_threshold, chunk_elems and l1_block_elems are in elements.
  * A null opts selects the serial walk. */

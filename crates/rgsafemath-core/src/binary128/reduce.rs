@@ -1574,43 +1574,60 @@ fn cluster_add(
             if low != 0 {
                 return false;
             }
-        } else if sign == 0 {
-            bins[idx] += low;
-        } else {
-            bins[idx] -= low;
+        } else if !cluster_acc(&mut bins[idx], low, sign) {
+            return false;
         }
         carry = combined >> 32;
     }
     if carry != 0 {
         let idx = limb0 + 8;
-        if idx >= CLUSTER_BINS {
+        if idx >= CLUSTER_BINS || !cluster_acc(&mut bins[idx], carry as i64, sign) {
             return false;
-        }
-        if sign == 0 {
-            bins[idx] += carry as i64;
-        } else {
-            bins[idx] -= carry as i64;
         }
     }
     true
 }
 
-fn cluster_norm(bins: &mut [i64; CLUSTER_BINS]) {
+fn cluster_acc(bin: &mut i64, term: i64, sign: u32) -> bool {
+    let next = if sign == 0 {
+        bin.checked_add(term)
+    } else {
+        bin.checked_sub(term)
+    };
+    match next {
+        Some(value) => {
+            *bin = value;
+            true
+        }
+        None => false,
+    }
+}
+
+fn cluster_norm(bins: &mut [i64; CLUSTER_BINS]) -> bool {
     let mut carry = 0i64;
-    let (head, tail) = bins.split_at_mut(CLUSTER_BINS - 1);
-    for bin in head {
-        let value = *bin + carry;
+    for bin in bins.iter_mut().take(CLUSTER_BINS - 1) {
+        let Some(value) = bin.checked_add(carry) else {
+            return false;
+        };
         *bin = value & 0xffff_ffff;
         carry = value >> 32;
     }
-    tail[0] += carry;
+    let Some(tail) = bins[CLUSTER_BINS - 1].checked_add(carry) else {
+        return false;
+    };
+    bins[CLUSTER_BINS - 1] = tail;
+    true
 }
 
-fn cluster_negate(bins: &mut [i64; CLUSTER_BINS]) {
+fn cluster_negate(bins: &mut [i64; CLUSTER_BINS]) -> bool {
     let mut borrow = 0i64;
-    let (head, tail) = bins.split_at_mut(CLUSTER_BINS - 1);
-    for bin in head {
-        let mut value = -*bin - borrow;
+    for bin in bins.iter_mut().take(CLUSTER_BINS - 1) {
+        let Some(neg) = bin.checked_neg() else {
+            return false;
+        };
+        let Some(mut value) = neg.checked_sub(borrow) else {
+            return false;
+        };
         if value < 0 {
             value += 1i64 << 32;
             borrow = 1;
@@ -1619,7 +1636,14 @@ fn cluster_negate(bins: &mut [i64; CLUSTER_BINS]) {
         }
         *bin = value;
     }
-    tail[0] = -tail[0] - borrow;
+    let Some(neg) = bins[CLUSTER_BINS - 1].checked_neg() else {
+        return false;
+    };
+    let Some(tail) = neg.checked_sub(borrow) else {
+        return false;
+    };
+    bins[CLUSTER_BINS - 1] = tail;
+    true
 }
 
 fn cluster_round(
@@ -1630,12 +1654,15 @@ fn cluster_round(
     len: usize,
     opts: Binary128Opts,
 ) -> Option<Binary128> {
-    cluster_norm(bins);
+    if !cluster_norm(bins) {
+        return None;
+    }
     let mut sign = 0u32;
     if bins[CLUSTER_BINS - 1] < 0 {
         sign = 1;
-        cluster_negate(bins);
-        cluster_norm(bins);
+        if !cluster_negate(bins) || !cluster_norm(bins) {
+            return None;
+        }
     }
     if bins[CLUSTER_BINS - 1] < 0 || bins[CLUSTER_BINS - 1] >= (1i64 << 32) {
         return None;
@@ -1931,5 +1958,14 @@ mod window_tests {
         for j in 0..4 {
             assert_eq!(got[j], slow(&row, &cols[j], near));
         }
+    }
+
+    #[test]
+    fn cluster_bin_refuses_an_overflowing_add() {
+        let mut bins = [0i64; super::CLUSTER_BINS];
+        bins[0] = i64::MAX - 5;
+        let mag = super::super::u256::U256::from_u128(100);
+        assert!(!super::cluster_add(&mut bins, 0, 0, 0, mag));
+        assert_eq!(bins[0], i64::MAX - 5);
     }
 }

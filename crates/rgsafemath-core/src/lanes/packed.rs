@@ -35,6 +35,14 @@ pub(crate) trait Four: Lanes {
     /// `self` in the lanes where `other` is the same number. The others become the NaN with all
     /// bits set, and the second result tells whether there are any.
     fn agree(self, other: Self) -> (Self, bool);
+    /// `self` where it is less than `other`, and `other` in the other lanes.
+    fn min(self, other: Self) -> Self;
+    /// The integer part with the sign of `self`, also where it is a zero.
+    fn trunc(self) -> Self;
+    /// `self` in the lanes with `low < high`, `+0.0` in the others.
+    fn where_less(self, low: Self, high: Self) -> Self;
+    /// Whether any lane of the three vectors has its sign bit set.
+    fn any_sign(v: [Self; 3]) -> bool;
     /// The first `a` numbers at `first`, then the first `b` numbers at `then`, then zeros.
     ///
     /// # Safety
@@ -200,6 +208,17 @@ fn numbers(a: f64, b: f64, c: f64, d: f64) -> Numbers {
     Pair(Pair(a, b), Pair(c, d))
 }
 
+/// [`Four::trunc`] of one number.
+#[inline(always)]
+fn trunc(x: f64) -> f64 {
+    // From this magnitude on every number is an integer.
+    if x.abs() < 4_503_599_627_370_496.0 {
+        (x as i64 as f64).copysign(x)
+    } else {
+        x
+    }
+}
+
 impl Four for Numbers {
     #[inline(always)]
     fn load(&[a, b, c, d]: &[f64; 4]) -> Self {
@@ -286,6 +305,41 @@ impl Four for Numbers {
             }
         }
         (Self::load(&x), differ)
+    }
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        let Pair(Pair(a, b), Pair(c, d)) = self;
+        let Pair(Pair(e, f), Pair(g, h)) = other;
+        numbers(
+            if a < e { a } else { e },
+            if b < f { b } else { f },
+            if c < g { c } else { g },
+            if d < h { d } else { h },
+        )
+    }
+    #[inline(always)]
+    fn trunc(self) -> Self {
+        let [a, b, c, d] = self.array();
+        numbers(trunc(a), trunc(b), trunc(c), trunc(d))
+    }
+    #[inline(always)]
+    fn where_less(self, low: Self, high: Self) -> Self {
+        let Pair(Pair(a, b), Pair(c, d)) = self;
+        let ([i, j, k, l], [p, q, r, s]) = (low.array(), high.array());
+        numbers(
+            if i < p { a } else { 0.0 },
+            if j < q { b } else { 0.0 },
+            if k < r { c } else { 0.0 },
+            if l < s { d } else { 0.0 },
+        )
+    }
+    #[inline(always)]
+    fn any_sign([a, b, c]: [Self; 3]) -> bool {
+        let mut bits = 0;
+        for x in [a.array(), b.array(), c.array()].as_flattened() {
+            bits |= x.to_bits();
+        }
+        bits >> 63 != 0
     }
     #[inline(always)]
     unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
@@ -536,6 +590,26 @@ mod x86 {
                 let x = Self(_mm256_or_pd(self.0, differ));
                 (x, _mm256_movemask_pd(differ) != 0)
             }
+        }
+        #[inline(always)]
+        fn min(self, other: Self) -> Self {
+            Self(unsafe { _mm256_min_pd(self.0, other.0) })
+        }
+        #[inline(always)]
+        fn trunc(self) -> Self {
+            const ZERO: i32 = _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC;
+            Self(unsafe { _mm256_round_pd::<ZERO>(self.0) })
+        }
+        #[inline(always)]
+        fn where_less(self, low: Self, high: Self) -> Self {
+            unsafe {
+                let keep = _mm256_cmp_pd::<_CMP_LT_OQ>(low.0, high.0);
+                Self(_mm256_and_pd(self.0, keep))
+            }
+        }
+        #[inline(always)]
+        fn any_sign([a, b, c]: [Self; 3]) -> bool {
+            unsafe { _mm256_movemask_pd(_mm256_or_pd(_mm256_or_pd(a.0, b.0), c.0)) != 0 }
         }
         #[inline(always)]
         unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
@@ -815,6 +889,65 @@ mod tests {
     #[test]
     fn shuffles_put_every_lane_in_its_place() {
         assert!(!on_every_isa(Shuffles).is_empty());
+    }
+
+    /// The operations that only vectors of four lanes have.
+    #[derive(Clone, Copy)]
+    struct OfFour([[f64; 4]; 3]);
+
+    impl Job for OfFour {
+        type Out = ([[u64; 4]; 3], bool);
+        #[inline(always)]
+        fn run<E: Eight>(self) -> Self::Out {
+            let [a, b, c] = self.0;
+            let v = [E::Half::load(&a), E::Half::load(&b), E::Half::load(&c)];
+            let values = [v[0].min(v[1]), v[0].trunc(), v[2].where_less(v[0], v[1])];
+            let bits = |x: [f64; 4]| x.map(f64::to_bits);
+            let [p, q, r] = values;
+            (
+                [bits(p.array()), bits(q.array()), bits(r.array())],
+                E::Half::any_sign(v),
+            )
+        }
+    }
+
+    #[test]
+    fn four_lanes_compare_and_truncate() {
+        let numbers = [
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            1.5,
+            -2.5,
+            4_503_599_627_370_495.5,
+            -4_503_599_627_370_495.5,
+            4_503_599_627_370_497.0,
+            -1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for a in numbers {
+            for b in numbers {
+                for lane in 0..4 {
+                    // Three lanes stay the same.
+                    let mut v = [[3.25; 4], [2.0; 4], [7.0; 4]];
+                    (v[0][lane], v[1][lane]) = (a, b);
+                    let mut want = [[2.0_f64; 4], [3.0; 4], [0.0; 4]];
+                    want[0][lane] = if a < b { a } else { b };
+                    want[1][lane] = if a.is_nan() { a } else { a.trunc() };
+                    want[2][lane] = if a < b { 7.0 } else { 0.0 };
+                    let sign = a.is_sign_negative() || b.is_sign_negative();
+                    for (isa, got) in on_every_isa(OfFour(v)) {
+                        let want = want.map(|x| x.map(f64::to_bits));
+                        assert_eq!(got, (want, sign), "{isa}, {a:e} and {b:e} in lane {lane}");
+                    }
+                }
+            }
+        }
     }
 
     #[derive(Clone, Copy)]

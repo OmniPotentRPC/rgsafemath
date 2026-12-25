@@ -7,6 +7,7 @@
  *   bench_compare OLD.so NEW.so slices
  *   bench_compare OLD.so NEW.so products [PAUSE] < benchmarks/product_tiles.txt
  *   bench_compare OLD.so NEW.so first < benchmarks/product_tiles.txt
+ *   bench_compare OLD.so NEW.so compensated [PAUSE] [KERNEL]
  *
  * Rounds alternate the two libraries and swap which one goes first. A row gives the median
  * time of each library over the rounds, the ratio of the medians, the ratio of the smallest
@@ -26,6 +27,12 @@
  * engines and for C - A B. The automatic backend learns from the products of its process, and
  * here those are all tiles so far. In the table "first" every tile gets a process of its own,
  * and a row gives the mean time over the first products that each library sees there.
+ *
+ * The table "compensated" has sums, dot products, norms and products of matrices that keep the
+ * errors of their operations, and exact Gram matrices. Its times are nanoseconds for one
+ * product, or for one number of a sum. The kind "uniform" has entries on (-1, 1), and the
+ * products of "cancel" nearly cancel each other. A Gram matrix has the bits of its entries
+ * there. With a KERNEL, the table has only kernels whose name starts like that.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -539,12 +546,244 @@ static int first_products(FILE *tiles, char **paths) {
   return 0;
 }
 
+/* Compensated sums, norms and products, and exact Gram matrices. */
+
+struct compensated {
+  void *f[2];
+  size_t m, k, n;
+  const double *a, *b;
+  /* The rows of a sparse matrix, or a table of integers. */
+  const size_t *starts, *columns;
+  const uint16_t *table;
+  double *out[2], *more[2];
+};
+
+static void call_sum_of(const void *p, int lib) {
+  const struct compensated *s = p;
+  s->out[lib][0] = ((fn_sum)s->f[lib])(s->a, s->k);
+}
+
+static void call_sum_with(const void *p, int lib) {
+  const struct compensated *s = p;
+  s->out[lib][0] = ((double (*)(const double *, size_t, size_t))s->f[lib])(s->a, s->k, s->n);
+}
+
+static void call_dot_of(const void *p, int lib) {
+  const struct compensated *s = p;
+  s->out[lib][0] = ((fn_dot)s->f[lib])(s->a, s->b, s->k);
+}
+
+static void call_dot_with(const void *p, int lib) {
+  const struct compensated *s = p;
+  s->out[lib][0] = ((double (*)(const double *, const double *, size_t, size_t))s->f[lib])(
+      s->a, s->b, s->k, s->n);
+}
+
+static void call_norms_and_dot(const void *p, int lib) {
+  const struct compensated *s = p;
+  double *out = s->out[lib];
+  ((int32_t (*)(const double *, const double *, size_t, double *, double *,
+                double *))s->f[lib])(s->a, s->b, s->k, &out[0], &out[1], &out[2]);
+}
+
+static void call_dot_and_bound(const void *p, int lib) {
+  const struct compensated *s = p;
+  ((int32_t (*)(const double *, const double *, size_t, double *, double *))s->f[lib])(
+      s->a, s->b, s->k, s->out[lib], s->more[lib]);
+}
+
+static void call_norm_rows(const void *p, int lib) {
+  const struct compensated *s = p;
+  ((int32_t (*)(const double *, size_t, size_t, double *))s->f[lib])(s->a, s->m, s->k,
+                                                                    s->out[lib]);
+}
+
+static void call_dot_rows(const void *p, int lib) {
+  const struct compensated *s = p;
+  ((int32_t (*)(const double *, const double *, size_t, size_t, double *))s->f[lib])(
+      s->a, s->b, s->m, s->k, s->out[lib]);
+}
+
+static void call_matrix_vector(const void *p, int lib) {
+  const struct compensated *s = p;
+  ((int32_t (*)(const double *, size_t, size_t, const double *, double *))s->f[lib])(
+      s->a, s->m, s->k, s->b, s->out[lib]);
+}
+
+static void call_matrices(const void *p, int lib) {
+  const struct compensated *s = p;
+  ((int32_t (*)(const double *, const double *, size_t, size_t, size_t, double *))s->f[lib])(
+      s->a, s->b, s->m, s->k, s->n, s->out[lib]);
+}
+
+static void call_matrices_and_bounds(const void *p, int lib) {
+  const struct compensated *s = p;
+  ((int32_t (*)(const double *, const double *, size_t, size_t, size_t, double *,
+                double *))s->f[lib])(s->a, s->b, s->m, s->k, s->n, s->out[lib], s->more[lib]);
+}
+
+static void call_sparse(const void *p, int lib) {
+  const struct compensated *s = p;
+  ((int32_t (*)(const size_t *, const size_t *, const double *, size_t, const double *,
+                const double *, size_t, size_t, size_t, double *, double *))s->f[lib])(
+      s->starts, s->columns, s->a, s->m * s->k, s->b, s->b, s->m, s->m, s->n, s->out[lib], NULL);
+}
+
+static void call_gram(const void *p, int lib) {
+  const struct compensated *s = p;
+  ((int32_t (*)(const uint16_t *, size_t, size_t, void *, void *))s->f[lib])(
+      s->table, s->m, s->k, s->out[lib], s->more[lib]);
+}
+
+enum operands { VECTORS, ROWS, SQUARES, VECTOR_PRODUCTS, SPARSE, TABLES };
+
+struct shape_of {
+  size_t m, k, n;
+};
+
+static const struct compensated_kernel {
+  const char *name;
+  call run;
+  enum operands operands;
+  size_t parameter; /* K of K-fold sums, or the length of a block */
+} compensated_kernels[] = {
+    {"sum2", call_sum_of, VECTORS, 1},
+    {"dot2", call_dot_of, VECTORS, 1},
+    {"sum_k", call_sum_with, VECTORS, 3},
+    {"dot_k", call_dot_with, VECTORS, 3},
+    {"fab_sum", call_sum_with, VECTORS, 128},
+    {"blue_norm2", call_sum_of, VECTORS, 1},
+    {"norm2_plain", call_sum_of, VECTORS, 1},
+    {"dot_plain_simd", call_dot_of, VECTORS, 1},
+    {"fused_norm_dot", call_norms_and_dot, VECTORS, 1},
+    {"fused_norm_dot_parallel", call_norms_and_dot, VECTORS, 1},
+    {"ozaki2_dot", call_dot_and_bound, VECTORS, 1},
+    {"blue_norm2_rows", call_norm_rows, ROWS, 1},
+    {"dot2_rows", call_dot_rows, ROWS, 1},
+    {"gemv_dot2", call_matrix_vector, VECTOR_PRODUCTS, 1},
+    {"gemv_dot2_cm", call_matrix_vector, VECTOR_PRODUCTS, 1},
+    {"csr_dot2_residual", call_sparse, SPARSE, 1},
+    {"gemm_dot2", call_matrices, SQUARES, 1},
+    {"gemm_dot2_cm", call_matrices, SQUARES, 1},
+    {"ozaki2_gemm", call_matrices_and_bounds, SQUARES, 1},
+    {"gram_upper_u64", call_gram, TABLES, 1},
+    {"gram_upper_f64_simd", call_gram, TABLES, 1},
+    {"gram_upper_ozaki_ii", call_gram, TABLES, 1},
+};
+
+/* Shapes for each kind of operands, up to a zero. */
+static const struct shape_of shapes[][14] = {
+    [VECTORS] = {{1, 3, 1}, {1, 8, 1}, {1, 14, 1}, {1, 32, 1}, {1, 100, 1}, {1, 1000, 1},
+                 {1, 10000, 1}, {1, 100000, 1}, {1, 1000000, 1}, {1, 10000000, 1}},
+    [ROWS] = {{1000, 3, 1}, {100000, 3, 1}, {1000000, 3, 1}, {10000, 6, 1}, {1000, 32, 1},
+              {1000, 1000, 1}},
+    [SQUARES] = {{1, 1, 1}, {2, 2, 2}, {4, 4, 4}, {8, 8, 8}, {16, 16, 16}, {32, 32, 32},
+                 {64, 64, 64}, {128, 128, 128}, {256, 256, 256}, {512, 512, 512},
+                 {1024, 1024, 1024}, {1000, 100, 2}},
+    [VECTOR_PRODUCTS] = {{3, 3, 1}, {8, 8, 1}, {32, 32, 1}, {100, 100, 1}, {256, 256, 1},
+                         {1000, 1000, 1}, {3000, 3000, 1}, {100000, 6, 1}, {6, 100000, 1}},
+    [SPARSE] = {{1000, 5, 1}, {100000, 5, 1}, {100000, 27, 1}, {10000, 27, 4}},
+    [TABLES] = {{16, 16, 1}, {64, 16, 1}, {1000, 30, 1}, {1000, 100, 1}, {256, 256, 1},
+                {20000, 20, 1}, {5000, 300, 1}, {1024, 1024, 1}},
+};
+
+/* Products that nearly cancel in pairs, for the rows of `a` and all columns of `b`. */
+static void cancel(double *a, double *b, size_t m, size_t k, size_t n) {
+  for (size_t t = 0; t + 1 < k; t += 2) {
+    for (size_t i = 0; i < m; ++i)
+      a[i * k + t + 1] = -a[i * k + t] * (1 + 0x1p-50 * within(-1, 1));
+    for (size_t j = 0; j < n; ++j) b[(t + 1) * n + j] = b[t * n + j];
+  }
+  if (k % 2)
+    for (size_t i = 0; i < m; ++i) a[i * k + k - 1] = 0;
+}
+
+static void compensated_row(struct compensated *s, const struct compensated_kernel *kernel,
+                            const char *kind, size_t outputs, size_t more) {
+  const struct timing t = measure(kernel->run, s);
+  size_t different = count_different(s->out[0], s->out[1], outputs);
+  different += count_different(s->more[0], s->more[1], more);
+  printf("%s\t%zu\t%zu\t%zu\t%s", kernel->name, s->m, s->k, s->n, kind);
+  print_times(t, (double)(s->m * s->k) * (kernel->operands == VECTORS ? 1 : (double)s->n));
+  printf("\t%zu\t%zu\n", different, outputs + more);
+  fflush(stdout);
+}
+
+static void compensated_shape(const struct compensated_kernel *kernel, struct shape_of of) {
+  struct compensated s = {{0, 0}, of.m, of.k, of.n, 0, 0, 0, 0, 0, {0, 0}, {0, 0}};
+  const enum operands operands = kernel->operands;
+  if (operands == VECTORS) s.n = kernel->parameter;
+  for (int lib = 0; lib < 2; ++lib) s.f[lib] = symbol(lib, kernel->name);
+  if (!s.f[0] || !s.f[1]) {
+    printf("# %s is missing in the %s library\n", kernel->name, s.f[0] ? "new" : "old");
+    return;
+  }
+  size_t outputs = of.m * of.n, more = 0;
+  if (operands == VECTORS && kernel->run == call_norms_and_dot) outputs = 3;
+  if (kernel->run == call_dot_and_bound || kernel->run == call_matrices_and_bounds) more = outputs;
+  if (operands == TABLES) outputs = of.k * of.k, more = of.k;
+  for (int lib = 0; lib < 2; ++lib) {
+    s.out[lib] = allocate(outputs);
+    s.more[lib] = allocate(more);
+  }
+  if (operands == TABLES) {
+    static const int bits[] = {8, 12, 13, 16};
+    uint16_t *table = allocate(of.m * of.k);
+    s.table = table;
+    for (int i = 0; i < 4; ++i) {
+      char kind[16];
+      for (size_t at = 0; at < of.m * of.k; ++at) table[at] = (uint16_t)ldexp(uniform(), bits[i]);
+      snprintf(kind, sizeof kind, "%d_bits", bits[i]);
+      compensated_row(&s, kernel, kind, outputs, more);
+    }
+    free(table);
+  } else {
+    const size_t pairs = operands == ROWS ? of.m * of.k : of.k * of.n;
+    const size_t right = operands == SPARSE ? of.m * of.n : pairs;
+    double *a = entries(of.m * of.k, 0, 1), *b = entries(right, 0, 1);
+    size_t *starts = NULL, *columns = NULL;
+    if (operands == SPARSE) {
+      /* Neighbours in a grid with rows of 100 points. */
+      starts = allocate(of.m + 1);
+      columns = allocate(of.m * of.k);
+      for (size_t i = 0; i <= of.m; ++i) starts[i] = i * of.k;
+      for (size_t at = 0; at < of.m * of.k; ++at)
+        columns[at] = (at / of.k + at % of.k * 100) % of.m;
+    }
+    s.a = a, s.b = b, s.starts = starts, s.columns = columns;
+    compensated_row(&s, kernel, "uniform", outputs, more);
+    if (operands != SPARSE && operands != ROWS && of.k > 2) {
+      /* In memory, a product by columns is the transposed one by rows. */
+      if (strstr(kernel->name, "_cm"))
+        cancel(b, a, of.n, of.k, of.m);
+      else
+        cancel(a, b, of.m, of.k, of.n);
+      compensated_row(&s, kernel, "cancel", outputs, more);
+    }
+    free(a), free(b), free(starts), free(columns);
+  }
+  for (int lib = 0; lib < 2; ++lib) free(s.out[lib]), free(s.more[lib]);
+}
+
+static void compensated(const char *start) {
+  puts("kernel\tm\tk\tn\tkind\told_ns\tnew_ns\tratio\tbest_ratio\trounds\tdifferent\toutputs");
+  for (size_t i = 0; i < sizeof compensated_kernels / sizeof *compensated_kernels; ++i) {
+    const struct compensated_kernel *kernel = &compensated_kernels[i];
+    if (strncmp(kernel->name, start, strlen(start))) continue;
+    for (const struct shape_of *of = shapes[kernel->operands]; of->m; ++of)
+      compensated_shape(kernel, *of);
+  }
+}
+
 int main(int argc, char **argv) {
-  if (argc != 4 && argc != 5) {
-    fprintf(stderr, "usage: %s OLD.so NEW.so scalars|slices|products|first [PAUSE]\n", argv[0]);
+  if (argc < 4 || argc > 6) {
+    fprintf(stderr,
+            "usage: %s OLD.so NEW.so scalars|slices|products|first|compensated [PAUSE] "
+            "[KERNEL]\n",
+            argv[0]);
     return 2;
   }
-  if (argc == 5) pause_ns = 1e3 * atof(argv[4]);
+  if (argc > 4) pause_ns = 1e3 * atof(argv[4]);
   if (!strcmp(argv[3], "first")) return first_products(stdin, argv + 1);
   open_libraries(argv + 1);
   if (!strcmp(argv[3], "scalars"))
@@ -553,6 +792,8 @@ int main(int argc, char **argv) {
     functions(slices, sizeof slices / sizeof *slices);
   else if (!strcmp(argv[3], "products"))
     products(stdin);
+  else if (!strcmp(argv[3], "compensated"))
+    compensated(argc > 5 ? argv[5] : "");
   else {
     fprintf(stderr, "unknown table: %s\n", argv[3]);
     return 2;

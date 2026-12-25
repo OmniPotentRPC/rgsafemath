@@ -15,7 +15,7 @@
 //! products give a smaller scale. With fewer than eight rows, all outputs have sums of their own.
 
 use super::{
-    DEPTH, OPEN, Operands, above_all, above_norm, agree, inverse_digit, is_zero, with_entry,
+    DEPTH, Known, OPEN, Operands, above_all, above_norm, agree, inverse_digit, is_zero, with_entry,
 };
 use crate::exact::DenseResidualError;
 use crate::lanes::packed::{Eight, Job, dispatch};
@@ -45,14 +45,14 @@ pub(super) fn fits([m, k, n]: [usize; 3]) -> bool {
 
 /// Computes all outputs, which are expected to take `ns` nanoseconds.
 ///
-/// Returns `false` if an entry is not finite or if the norm of eight rows or of a column is not
-/// below `2^480`. Then nothing is written.
+/// Returns [`Known::Nothing`] if an entry is not finite or if the norm of eight rows or of a column
+/// is not below `2^480`. Then nothing is written.
 pub(super) fn certify(
     operands: Operands<'_>,
     out: &mut [f64],
     ns: f64,
-) -> Result<bool, DenseResidualError> {
-    let Operands { b, k, n, .. } = operands;
+) -> Result<Known, DenseResidualError> {
+    let Operands { b, more, k, n, .. } = operands;
     let pairs = if n > 1 { b.len() } else { 0 };
     let len = out.len() + pairs;
     let (mut few, mut many);
@@ -88,13 +88,16 @@ pub(super) fn certify(
     };
     for_rows(values, rows * n, ns, || (), compute);
     if refused.into_inner() {
-        return Ok(false);
+        return Ok(Known::Nothing);
     }
     out.copy_from_slice(values);
     if open.into_inner() {
+        if more > 0.0 {
+            return Ok(Known::Some);
+        }
         operands.settle(out)?;
     }
-    Ok(true)
+    Ok(Known::All)
 }
 
 /// Some rows of the output.
@@ -112,7 +115,8 @@ impl Job for Narrow<'_> {
     type Out = Option<bool>;
     #[inline(always)]
     fn run<E: Eight>(mut self) -> Option<bool> {
-        let open = match (self.out.len() / self.operands.n, self.operands.n) {
+        let rows = self.out.len() / self.operands.n;
+        let open = match (rows, self.operands.n) {
             (0..8, _) => {
                 self.out.fill(f64::from_bits(OPEN));
                 true
@@ -122,10 +126,10 @@ impl Job for Narrow<'_> {
             (_, 3) => self.eights::<E, 3>()?,
             _ => self.eights::<E, MOST>()?,
         };
-        if open {
+        if open && (rows < 8 || self.operands.more == 0.0) {
             return E::apart(Singles(self));
         }
-        Some(false)
+        Some(open)
     }
 }
 
@@ -142,7 +146,7 @@ impl<'a> Narrow<'a> {
     /// The outputs for eight rows at a time. The last eight can share rows with those before them.
     #[inline(always)]
     fn eights<E: Eight, const N: usize>(&mut self) -> Option<bool> {
-        let Operands { k, sign, .. } = self.operands;
+        let Operands { k, sign, more, .. } = self.operands;
         let ((a, c), rows) = (self.rows(), self.out.len() / N);
         let mut of_b = [0.0; N];
         for (power, column) in of_b.iter_mut().zip(self.columns.chunks_exact(k)) {
@@ -173,6 +177,7 @@ impl<'a> Narrow<'a> {
                 tops: of_b,
                 entries: None,
                 sign,
+                more,
             };
             for top in &mut eight.tops {
                 *top *= 4.0 * power;
@@ -183,8 +188,12 @@ impl<'a> Narrow<'a> {
             let (mut values, mut some) = ([[0.0; 8]; N], true);
             if !three {
                 some = eight.outputs::<E, false>(&mut values);
-                let left = values.as_flattened().iter().filter(|x| x.is_nan());
-                three = some && c.is_some() && 2 * left.count() > 8 * N;
+                let left = values.as_flattened().iter().filter(|x| x.is_nan()).count();
+                if more > 0.0 && group == 0 && groups >= 8 && 2 * left > 8 * N {
+                    self.out.fill(f64::from_bits(OPEN));
+                    return Some(true);
+                }
+                three = some && c.is_some() && 2 * left > 8 * N;
             }
             if three && some {
                 some = eight.outputs::<E, true>(&mut values);
@@ -204,7 +213,9 @@ impl<'a> Narrow<'a> {
     /// three parts have `W`.
     #[inline(always)]
     fn singles<E: Eight, const V: usize, const W: usize>(self) -> Option<bool> {
-        let Operands { sign, k, n, .. } = self.operands;
+        let Operands {
+            sign, more, k, n, ..
+        } = self.operands;
         let (a, c) = self.rows();
         // For rows that come in eights, two parts were not enough.
         let mut three = self.out.len() >= 8 * n;
@@ -215,7 +226,10 @@ impl<'a> Narrow<'a> {
                 *top = 4.0 * power * power_above_all::<E>(column)?;
             }
         }
-        let errors = [shared_errors::<false>(k, V), shared_errors::<true>(k, W)];
+        let errors = [
+            shared_errors::<false>(k, V).plus(more),
+            shared_errors::<true>(k, W),
+        ];
         let mut of_b = [f64::NAN; MOST];
         let mut open = false;
         for (i, out) in self.out.chunks_exact_mut(n).enumerate() {
@@ -238,7 +252,7 @@ impl<'a> Narrow<'a> {
                     }
                     ends = terms.ends::<E, false, V>(Scale::new(top, errors[0]));
                 }
-                if ends[0] != ends[1] {
+                if ends[0] != ends[1] && more == 0.0 {
                     let magnitudes = terms.magnitudes::<E>();
                     if magnitudes == 0.0 && terms.vanish() {
                         ends = [0.0; 2];
@@ -329,6 +343,7 @@ struct EightRows<'a, const N: usize> {
     /// The entries of `C` in each column.
     entries: Option<[[f64; 8]; N]>,
     sign: f64,
+    more: f64,
 }
 
 impl<const N: usize> EightRows<'_, N> {
@@ -355,11 +370,14 @@ impl<const N: usize> EightRows<'_, N> {
         let k = self.a.len() / 8;
         let in_lanes = k <= IN_LANES * N;
         // The entry of `C` is one more product.
-        let errors = if in_lanes {
+        let mut errors = if in_lanes {
             Errors::new::<THREE>(k + 1, k + 1, 1)
         } else {
             Errors::new::<THREE>(k + 1, k.div_ceil(8).min(DEPTH) + 1, 8)
         };
+        if !THREE {
+            errors = errors.plus(self.more);
+        }
         let mut scales = [Scale::new(E::splat(0.0), errors); N];
         for (scale, top) in scales.iter_mut().zip(self.tops) {
             *scale = Scale::new(E::splat(top), errors);
@@ -387,6 +405,44 @@ impl<const N: usize> EightRows<'_, N> {
             let (value, differ) = agree(self.sign, sum.ends(scales[j]));
             value.store(values);
             open |= differ;
+        }
+        if open && !THREE && self.more > 0.0 {
+            // Check whether products are exact multiples of a power of two above the bound.
+            let first = |entries: &[f64]| {
+                let live = entries.iter().find(|x| !is_zero(x));
+                live.map_or(0.0, |&x| inverse_digit(&[x]))
+            };
+            let mut of_a_first = [0.0; 8];
+            for (r, row) in self.a.chunks_exact(k).enumerate() {
+                of_a_first[r] = first(row);
+            }
+            let mut of_a = None;
+            open = false;
+            for (j, values) in values.iter_mut().enumerate() {
+                if !values.iter().any(|x| x.is_nan()) {
+                    continue;
+                }
+                let col = &self.columns[j * k..][..k];
+                let probe = E::load(&of_a_first) * E::splat(first(col));
+                let (_, quick_differ) =
+                    agree(self.sign, sums[j].ends(scales[j].unless_exact(probe)));
+                if quick_differ {
+                    open = true;
+                    continue;
+                }
+                let row_digits = of_a.get_or_insert_with(|| {
+                    let mut digits = [0.0; 8];
+                    for (r, row) in self.a.chunks_exact(k).enumerate() {
+                        digits[r] = inverse_digit(row);
+                    }
+                    digits
+                });
+                let digits = E::load(row_digits) * E::splat(inverse_digit(col));
+                let (value, differ) =
+                    agree(self.sign, sums[j].ends(scales[j].unless_exact(digits)));
+                value.store(values);
+                open |= differ;
+            }
         }
         open
     }

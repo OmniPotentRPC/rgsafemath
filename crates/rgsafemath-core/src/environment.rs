@@ -141,9 +141,10 @@ mod tests {
     use crate::binary128::{self, Acc, Binary128, Binary128Opts};
     use crate::centered_crt::*;
     use crate::cert::{exact_dot_f64, exact_sum_f64};
-    use crate::eig_cert::{sym_gev_exact_rayleigh, sym_gev_exact_residual};
+    use crate::eig_cert::*;
     use crate::exact::gemm_exact_residual;
     use crate::frameops::*;
+    use crate::goal_cert::{goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor};
     use crate::half::repro_sum_bf16;
     use crate::lanes::packed::testing::Bits;
     use crate::repro::{ReproAcc, repro_dot, repro_sum};
@@ -357,6 +358,72 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// The bits of what refinements and certificates return for these matrices with `n` rows.
+    fn certificates([a, b, k]: &[Vec<f64>; 3], n: usize) -> Vec<u64> {
+        let mut all = Vec::new();
+        let mut add = |numbers: &[f64]| all.extend(numbers.iter().map(|x| x.to_bits()));
+
+        let mut x = vec![0.0; 2 * n];
+        let (steps, error) =
+            spd_solve_refine_colmajor(b, &a[..2 * n], &mut x, n, 2, 2, 0.0).unwrap();
+        add(&x);
+        add(&[steps as f64, error]);
+
+        let mut unit = vec![0.0; n * n];
+        unit.iter_mut().step_by(n + 1).for_each(|x| *x = 1.0);
+        let mut add_pairs = |x: &[f64], values: &[f64], report: &GevRefineReport| {
+            add(x);
+            add(values);
+            add(&report.weyl_eig_bounds);
+            add(&report.kato_temple_bounds);
+            add(&[report.max_rel_residual, report.max_b_orth_err]);
+        };
+        let (mut x, mut values) = (unit[..3 * n].to_vec(), [0.0; 3]);
+        let report = sym_gev_subset_refine_colmajor(a, b, &mut x, &mut values, n, 3, 2, 0.0);
+        add_pairs(&x, &values, &report.unwrap());
+        let (mut x, mut values) = (unit.clone(), vec![0.0; n]);
+        let report = ogita_aishima_sygev_refine_colmajor(a, b, &mut x, &mut values, n, 2, 0.0);
+        add_pairs(&x, &values, &report.unwrap());
+
+        let (floor, rhs) = (vec![0.25; n], &a[..3 * n]);
+        for refine in [goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor] {
+            let refined = refine(k, &floor, &unit, rhs, &[9.0, 7.0], 0.0, 0.0, 3, n, 3);
+            let bounds = refined.unwrap().bounds;
+            add(&bounds.mean_center);
+            add(&bounds.mean_half_width);
+            add(&bounds.var_lo);
+            add(&bounds.var_hi);
+            add(&bounds.residual);
+        }
+        all
+    }
+
+    #[test]
+    fn certificates_do_not_depend_on_the_environment() {
+        let mut bits = Bits(8);
+        for n in [3, 7, 10] {
+            // The numbers for the last unknown are so small that some are subnormal.
+            let size = |i: usize| f64::from_bits((1023 - (520 * i / (n - 1)) as u64) << 52);
+            let mut symmetric = |scaled: bool| {
+                let mut mat = vec![0.0; n * n];
+                for i in 0..n {
+                    for j in 0..=i {
+                        let entry = if i == j { 5.0 } else { bits.number(2) / 16.0 };
+                        let scale = if scaled { size(i) * size(j) } else { 1.0 };
+                        mat[i * n + j] = entry * scale;
+                        mat[j * n + i] = entry * scale;
+                    }
+                }
+                mat
+            };
+            let matrices = [symmetric(true), symmetric(true), symmetric(false)];
+            let want = certificates(&matrices, n);
+            for (name, got) in in_every_environment(|| certificates(&matrices, n)) {
+                assert_eq!(got, want, "{name}, {n} rows");
             }
         }
     }

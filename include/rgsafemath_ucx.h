@@ -1,15 +1,14 @@
 /* MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
  *
- * Direct UCX UCP (<ucp/api/ucp.h>) bit-exact, rank-invariant reproducible
- * collective primitives backed by rgsafemath's 552-byte ReproAcc POD.
+ * Exact sums over processes that UCX connects, without MPI. Each result is the exact sum, rounded
+ * once. It has the bits that rgsafemath_repro_sum returns for all numbers in one process.
  *
- * Provides two zero-MPI-runtime collective transports over any UCX UCP fabric
- * (InfiniBand/RoCE, CMA/POSIX/SysV shared memory, NVLink/CUDA-IPC, TCP):
- *   1. `rgsafemath_ucx_allreduce_repro_tag`: recursive-doubling + non-power-of-two
- *      folding over `ucp_tag_send_nbx` / `ucp_tag_recv_nbx`.
- *   2. `rgsafemath_ucx_reduce_repro_am`: UCX UCP Active-Message collective
- *      (`ucp_worker_set_am_recv_handler` + `ucp_am_send_nbx`) merging incoming
- *      552-byte `ReproAcc` frames inline inside the UCX progress engine callback.
+ * rgsafemath_ucx_allreduce_repro_tag gives the sum to all processes, with tagged messages.
+ * rgsafemath_ucx_reduce_repro_am gives it to process 0, which adds the active messages of the
+ * others as they arrive.
+ *
+ * As in the functions for one process, a null pointer stands for no numbers. The functions return
+ * after all processes have called them. They use the worker in the calling thread only.
  */
 #ifndef RGSAFEMATH_UCX_H
 #define RGSAFEMATH_UCX_H
@@ -26,8 +25,10 @@
 extern "C" {
 #endif
 
-/* Disjoint tag fields: magic 16, epoch 16, phase 4, step 8, rank 20. */
+/* The fields of a tag are 16 bits for this header, 16 for the epoch, 4 for the phase, 8 for the
+ * step, and 20 for the sender. */
 #define RGSAFEMATH_UCX_TAG_RANK_MAX 1048576
+/* The id of the active messages. */
 #define RGSAFEMATH_UCX_AM_ID    ((unsigned)17)
 
 static inline ucp_tag_t rgsafemath_ucx_make_tag(
@@ -39,109 +40,116 @@ static inline ucp_tag_t rgsafemath_ucx_make_tag(
         | ((ucp_tag_t)(unsigned)rank_id & 0xFFFFFULL);
 }
 
-typedef struct rgsafemath_ucx_req_state {
-    int completed;
+/* Waits for what ucp_tag_send_nbx or ucp_am_send_nbx returned. */
+static inline ucs_status_t rgsafemath_ucx_internal_wait(ucp_worker_h worker, void *request) {
+    if (!UCS_PTR_IS_PTR(request)) return UCS_PTR_STATUS(request);
     ucs_status_t status;
-} rgsafemath_ucx_req_state_t;
-
-static void rgsafemath_ucx_send_cb(void *request, ucs_status_t status, void *user_data) {
-    (void)request;
-    rgsafemath_ucx_req_state_t *st = (rgsafemath_ucx_req_state_t *)user_data;
-    if (st) {
-        st->status = status;
-        st->completed = 1;
-    }
-}
-
-static void rgsafemath_ucx_recv_cb(
-    void *request, ucs_status_t status, const ucp_tag_recv_info_t *info, void *user_data) {
-    (void)request;
-    (void)info;
-    rgsafemath_ucx_req_state_t *st = (rgsafemath_ucx_req_state_t *)user_data;
-    if (st) {
-        st->status = status;
-        st->completed = 1;
-    }
-}
-
-static inline ucs_status_t rgsafemath_ucx_wait_req(
-    ucp_worker_h worker, void *req, rgsafemath_ucx_req_state_t *st) {
-    if (req == NULL) return UCS_OK;
-    if (UCS_PTR_IS_ERR(req)) return UCS_PTR_STATUS(req);
-    while (!st->completed) {
+    while ((status = ucp_request_check_status(request)) == UCS_INPROGRESS) {
         ucp_worker_progress(worker);
     }
-    ucs_status_t s = st->status;
-    ucp_request_free(req);
-    return s;
+    ucp_request_free(request);
+    return status;
 }
 
-static inline ucs_status_t rgsafemath_ucx_tag_exchange_acc(
-    ucp_worker_h worker,
-    ucp_ep_h peer_ep,
-    const rgsafemath_repro_acc_t *send_acc,
-    rgsafemath_repro_acc_t *recv_acc,
-    ucp_tag_t send_tag,
-    ucp_tag_t recv_tag) {
-    rgsafemath_ucx_req_state_t r_st = {0, UCS_OK};
-    rgsafemath_ucx_req_state_t s_st = {0, UCS_OK};
+/* One step of a reduction in which each message has `bytes` bytes. */
+typedef struct rgsafemath_ucx_internal_step {
+    ucp_worker_h worker;
+    const ucp_ep_h *eps;
+    int rank;
+    uint32_t epoch;
+    unsigned phase;
+    unsigned step;
+    size_t bytes;
+} rgsafemath_ucx_internal_step_t;
 
-    ucp_request_param_t r_param;
-    memset(&r_param, 0, sizeof(r_param));
-    r_param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
-    r_param.cb.recv = rgsafemath_ucx_recv_cb;
-    r_param.user_data = &r_st;
-
-    void *r_req = ucp_tag_recv_nbx(
-        worker, recv_acc, sizeof(rgsafemath_repro_acc_t), recv_tag, (ucp_tag_t)-1ULL, &r_param);
-
-    ucp_request_param_t s_param;
-    memset(&s_param, 0, sizeof(s_param));
-    s_param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
-    s_param.cb.send = rgsafemath_ucx_send_cb;
-    s_param.user_data = &s_st;
-
-    void *s_req = ucp_tag_send_nbx(
-        peer_ep, send_acc, sizeof(rgsafemath_repro_acc_t), send_tag, &s_param);
-
-    ucs_status_t s1 = rgsafemath_ucx_wait_req(worker, s_req, &s_st);
-    ucs_status_t s2 = rgsafemath_ucx_wait_req(worker, r_req, &r_st);
-    return (s1 != UCS_OK) ? s1 : s2;
+/* Sends `mine` to process `peer` and receives `other` from it. One of them can be NULL. */
+static inline ucs_status_t rgsafemath_ucx_internal_exchange(
+    const rgsafemath_ucx_internal_step_t *s, int peer, const void *mine, void *other) {
+    ucs_status_t sent = UCS_OK, received = UCS_OK;
+    ucp_request_param_t param;
+    ucp_tag_recv_info_t info;
+    void *receive = NULL;
+    memset(&param, 0, sizeof(param));
+    info.length = s->bytes;
+    if (other) {
+        param.op_attr_mask = UCP_OP_ATTR_FIELD_RECV_INFO;
+        param.recv_info.tag_info = &info;
+        receive = ucp_tag_recv_nbx(
+            s->worker, other, s->bytes, rgsafemath_ucx_make_tag(s->epoch, s->phase, s->step, peer),
+            ~(ucp_tag_t)0, &param);
+    }
+    if (mine) {
+        const ucp_tag_t tag = rgsafemath_ucx_make_tag(s->epoch, s->phase, s->step, s->rank);
+        param.op_attr_mask = 0;
+        sent = rgsafemath_ucx_internal_wait(
+            s->worker, ucp_tag_send_nbx(s->eps[peer], mine, s->bytes, tag, &param));
+        /* Without this, a message could arrive in `other` after the return. */
+        if (sent != UCS_OK && UCS_PTR_IS_PTR(receive)) ucp_request_cancel(s->worker, receive);
+    }
+    if (UCS_PTR_IS_PTR(receive)) {
+        while ((received = ucp_tag_recv_request_test(receive, &info)) == UCS_INPROGRESS) {
+            ucp_worker_progress(s->worker);
+        }
+        ucp_request_free(receive);
+    } else {
+        received = UCS_PTR_STATUS(receive);
+    }
+    if (sent != UCS_OK) return sent;
+    return received == UCS_OK && info.length != s->bytes ? UCS_ERR_MESSAGE_TRUNCATED : received;
 }
 
-static inline ucs_status_t rgsafemath_ucx_tag_send_acc(
-    ucp_worker_h worker, ucp_ep_h peer_ep, const rgsafemath_repro_acc_t *acc, ucp_tag_t tag) {
-    rgsafemath_ucx_req_state_t s_st = {0, UCS_OK};
-    ucp_request_param_t s_param;
-    memset(&s_param, 0, sizeof(s_param));
-    s_param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
-    s_param.cb.send = rgsafemath_ucx_send_cb;
-    s_param.user_data = &s_st;
-    void *req = ucp_tag_send_nbx(peer_ep, acc, sizeof(rgsafemath_repro_acc_t), tag, &s_param);
-    return rgsafemath_ucx_wait_req(worker, req, &s_st);
+typedef void (*rgsafemath_ucx_internal_merge_fn)(void *sum, const void *other);
+
+static inline void rgsafemath_ucx_internal_merge_partial(void *sum, const void *other) {
+    rgsafemath_partial_merge((rgsafemath_partial_t *)sum, (const rgsafemath_partial_t *)other, 1);
 }
 
-static inline ucs_status_t rgsafemath_ucx_tag_recv_acc(
-    ucp_worker_h worker, rgsafemath_repro_acc_t *acc, ucp_tag_t tag) {
-    rgsafemath_ucx_req_state_t r_st = {0, UCS_OK};
-    ucp_request_param_t r_param;
-    memset(&r_param, 0, sizeof(r_param));
-    r_param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK | UCP_OP_ATTR_FIELD_USER_DATA;
-    r_param.cb.recv = rgsafemath_ucx_recv_cb;
-    r_param.user_data = &r_st;
-    void *req = ucp_tag_recv_nbx(
-        worker, acc, sizeof(rgsafemath_repro_acc_t), tag, (ucp_tag_t)-1ULL, &r_param);
-    return rgsafemath_ucx_wait_req(worker, req, &r_st);
+static inline void rgsafemath_ucx_internal_merge_digits(void *sum, const void *other) {
+    int64_t *digits = (int64_t *)sum;
+    const int64_t *others = (const int64_t *)other;
+    for (int d = 0; d < RGSAFEMATH_SUM_DIGITS; ++d) digits[d] += others[d];
 }
 
-/*
- * Direct UCX UCP tag-matched bit-exact reproducible Allreduce over `n_ranks`
- * peers (supports arbitrary rank counts, including non-power-of-two, via
- * Rabenseifner/recursive-doubling reduction on 552-byte `ReproAcc` frames).
- *
- * `eps[p]` must be a valid `ucp_ep_h` to rank `p` (for `p != rank`).
- * `epoch` disambiguates consecutive collective calls.
- */
+/* Merges the sums of all processes. `other` has the size of `sum`. In step k, two processes whose
+ * numbers differ in bit k exchange their sums, so that all processes get the same bits. */
+static inline ucs_status_t rgsafemath_ucx_internal_allreduce(
+    rgsafemath_ucx_internal_step_t s, int n_ranks, void *sum, void *other,
+    rgsafemath_ucx_internal_merge_fn merge) {
+    int power = 1;
+    while (power <= n_ranks / 2) power *= 2;
+    /* The first 2 * extra processes are pairs. The second of a pair gives its sum to the first and
+     * waits for the result. This leaves a power of two of processes. */
+    const int extra = n_ranks - power, pair = s.rank < 2 * extra, partner = s.rank ^ 1;
+    const unsigned phase = s.phase;
+    ucs_status_t status = UCS_OK;
+    if (pair && s.rank % 2 == 1) {
+        status = rgsafemath_ucx_internal_exchange(&s, partner, sum, NULL);
+        s.phase = phase + 2;
+        return status != UCS_OK ? status
+                                : rgsafemath_ucx_internal_exchange(&s, partner, NULL, sum);
+    }
+    if (pair) {
+        status = rgsafemath_ucx_internal_exchange(&s, partner, NULL, other);
+        if (status != UCS_OK) return status;
+        merge(sum, other);
+    }
+    const int place = pair ? s.rank / 2 : s.rank - extra;
+    s.phase = phase + 1;
+    for (int bit = 1; bit < power; bit *= 2, ++s.step) {
+        const int peer = place ^ bit;
+        status = rgsafemath_ucx_internal_exchange(
+            &s, peer < extra ? 2 * peer : peer + extra, sum, other);
+        if (status != UCS_OK) return status;
+        merge(sum, other);
+    }
+    s.phase = phase + 2;
+    s.step = 0;
+    return pair ? rgsafemath_ucx_internal_exchange(&s, partner, sum, NULL) : UCS_OK;
+}
+
+/* The sum of the numbers of all processes, for each of them. eps[p] is an endpoint to process p for
+ * each p but `rank`. The next reduction needs another `epoch`. After an error, *out_sum has not
+ * changed, and the other processes can wait for ever. */
 static inline ucs_status_t rgsafemath_ucx_allreduce_repro_tag(
     ucp_worker_h worker,
     const ucp_ep_h *eps,
@@ -151,89 +159,42 @@ static inline ucs_status_t rgsafemath_ucx_allreduce_repro_tag(
     const double *local_buf,
     size_t local_n,
     double *out_sum) {
-    if (!out_sum || n_ranks <= 0 || rank < 0 || rank >= n_ranks) {
+    if (!out_sum || n_ranks < 1 || n_ranks > RGSAFEMATH_UCX_TAG_RANK_MAX || rank < 0 ||
+        rank >= n_ranks || (n_ranks > 1 && (!worker || !eps))) {
         return UCS_ERR_INVALID_PARAM;
     }
-
-    rgsafemath_repro_acc_t acc = rgsafemath_repro_acc_init();
-    if (local_buf && local_n > 0) {
-        rgsafemath_repro_acc_add_slice(&acc, local_buf, local_n);
+    rgsafemath_ucx_internal_step_t s = {worker, eps, rank, epoch, 1, 0, 0};
+    rgsafemath_partial_t sum = rgsafemath_partial_sum(local_buf, local_n), other;
+    double result = 0.0;
+    size_t open = 0, n_open = 0;
+    s.bytes = sizeof(sum);
+    ucs_status_t status = rgsafemath_ucx_internal_allreduce(
+        s, n_ranks, &sum, &other, rgsafemath_ucx_internal_merge_partial);
+    if (status != UCS_OK) return status;
+    rgsafemath_partial_round(&sum, 1, &result, &open, &n_open);
+    if (n_open) {
+        /* All processes have the same bits in `sum`, and all of them get here. */
+        int64_t digits[RGSAFEMATH_SUM_DIGITS], others[RGSAFEMATH_SUM_DIGITS];
+        rgsafemath_sum_digits(local_buf, local_n, digits);
+        s.phase = 4;
+        s.bytes = sizeof(digits);
+        status = rgsafemath_ucx_internal_allreduce(
+            s, n_ranks, digits, others, rgsafemath_ucx_internal_merge_digits);
+        if (status != UCS_OK) return status;
+        result = rgsafemath_round_digits(digits);
     }
-    if (n_ranks == 1) {
-        *out_sum = rgsafemath_repro_acc_finalize(&acc);
-        return UCS_OK;
-    }
-
-    if (!worker || !eps || n_ranks > RGSAFEMATH_UCX_TAG_RANK_MAX) {
-        return UCS_ERR_INVALID_PARAM;
-    }
-
-    /* Largest power of two pof2 <= n_ranks, without a signed shift overflow. */
-    int pof2 = 1;
-    while (pof2 <= (n_ranks >> 1)) {
-        pof2 <<= 1;
-    }
-    const int rem = n_ranks - pof2;
-    ucs_status_t st = UCS_OK;
-
-    /* Step 1: Fold extra ranks [2*rem ..] -> even ranks in [0 .. 2*rem-1]. */
-    int vrank = -1;
-    if (rank < 2 * rem) {
-        if ((rank & 1) == 0) {
-            rgsafemath_repro_acc_t peer_acc;
-            st = rgsafemath_ucx_tag_recv_acc(
-                worker, &peer_acc, rgsafemath_ucx_make_tag(epoch, 1, 0, rank + 1));
-            if (st != UCS_OK) return st;
-            rgsafemath_repro_acc_merge(&acc, &peer_acc);
-            vrank = rank / 2;
-        } else {
-            st = rgsafemath_ucx_tag_send_acc(
-                worker, eps[rank - 1], &acc, rgsafemath_ucx_make_tag(epoch, 1, 0, rank));
-            if (st != UCS_OK) return st;
-            vrank = -1;
-        }
-    } else {
-        vrank = rank - rem;
-    }
-
-    /* Step 2: Recursive doubling across the pof2 active virtual ranks. */
-    if (vrank != -1) {
-        for (int mask = 1, step = 1; mask < pof2; mask <<= 1, ++step) {
-            int vpeer = vrank ^ mask;
-            int peer = (vpeer < rem) ? (2 * vpeer) : (vpeer + rem);
-            rgsafemath_repro_acc_t peer_acc;
-            ucp_tag_t s_tag = rgsafemath_ucx_make_tag(epoch, 2, (unsigned)step, rank);
-            ucp_tag_t r_tag = rgsafemath_ucx_make_tag(epoch, 2, (unsigned)step, peer);
-            st = rgsafemath_ucx_tag_exchange_acc(worker, eps[peer], &acc, &peer_acc, s_tag, r_tag);
-            if (st != UCS_OK) return st;
-            rgsafemath_repro_acc_merge(&acc, &peer_acc);
-        }
-    }
-
-    /* Step 3: Unfold final ReproAcc back to odd folded ranks. */
-    if (rank < 2 * rem) {
-        if ((rank & 1) == 0) {
-            st = rgsafemath_ucx_tag_send_acc(
-                worker, eps[rank + 1], &acc, rgsafemath_ucx_make_tag(epoch, 3, 0, rank));
-            if (st != UCS_OK) return st;
-        } else {
-            st = rgsafemath_ucx_tag_recv_acc(
-                worker, &acc, rgsafemath_ucx_make_tag(epoch, 3, 0, rank - 1));
-            if (st != UCS_OK) return st;
-        }
-    }
-
-    *out_sum = rgsafemath_repro_acc_finalize(&acc);
+    *out_sum = result;
     return UCS_OK;
 }
 
 /*
- * UCX Active-Message (UCP AM) receiver state.
- * Each eager payload carries a native-endian uint32 epoch in its header.
- * UCP eager completion is local: a fast rank can post the next reduction
- * before rank 0 consumes the current one. The callback merges only the
- * epoch rank 0 is on and keeps later epochs on `early` until that call.
- * Zero-initialize `am_ctx` on every rank before the first call. Rank 0
+ * The state of the reductions with active messages.
+ * Each message has the number of its reduction, the epoch, in its header.
+ * A send can complete before process 0 has received it, so that a fast
+ * process can start the next reduction before process 0 is done with this
+ * one. The callback merges the messages of the reduction that process 0 is
+ * on, and keeps later ones in `early` until process 0 gets there.
+ * Fill the state with zeros in each process before the first call. Process 0
  * must also call rgsafemath_ucx_am_register.
  */
 #define RGSAFEMATH_UCX_AM_READY 0x5247414Du
@@ -254,7 +215,7 @@ typedef struct rgsafemath_ucx_am_ctx {
     rgsafemath_ucx_am_early_t *early;
 } rgsafemath_ucx_am_ctx_t;
 
-static void rgsafemath_ucx_am_ensure(rgsafemath_ucx_am_ctx_t *ctx) {
+static inline void rgsafemath_ucx_am_ensure(rgsafemath_ucx_am_ctx_t *ctx) {
     if (ctx->ready != RGSAFEMATH_UCX_AM_READY) {
         ctx->early = NULL;
         ctx->epoch = 0;
@@ -263,7 +224,7 @@ static void rgsafemath_ucx_am_ensure(rgsafemath_ucx_am_ctx_t *ctx) {
     }
 }
 
-static void rgsafemath_ucx_am_drop_early(rgsafemath_ucx_am_ctx_t *ctx) {
+static inline void rgsafemath_ucx_am_drop_early(rgsafemath_ucx_am_ctx_t *ctx) {
     if (ctx->ready != RGSAFEMATH_UCX_AM_READY) {
         return;
     }
@@ -276,7 +237,7 @@ static void rgsafemath_ucx_am_drop_early(rgsafemath_ucx_am_ctx_t *ctx) {
     ctx->early = NULL;
 }
 
-static void rgsafemath_ucx_am_drain(rgsafemath_ucx_am_ctx_t *ctx) {
+static inline void rgsafemath_ucx_am_drain(rgsafemath_ucx_am_ctx_t *ctx) {
     rgsafemath_ucx_am_early_t **pp = &ctx->early;
     while (*pp) {
         rgsafemath_ucx_am_early_t *node = *pp;
@@ -291,7 +252,7 @@ static void rgsafemath_ucx_am_drain(rgsafemath_ucx_am_ctx_t *ctx) {
     }
 }
 
-static ucs_status_t rgsafemath_ucx_am_recv_cb(
+static inline ucs_status_t rgsafemath_ucx_am_recv_cb(
     void *arg,
     const void *header,
     size_t header_length,
@@ -335,8 +296,8 @@ static ucs_status_t rgsafemath_ucx_am_recv_cb(
             ctx->received_count++;
         }
     }
-    /* Eager callbacks may only return UCS_OK. A rendezvous descriptor is not
-     * a ReproAcc: returning an error drops it and fails the matching send.
+    /* An error drops the descriptor of a rendezvous message, and its send fails.
+     * For all other messages, the callback must return UCS_OK.
      */
     if (rndv) {
         return UCS_ERR_MESSAGE_TRUNCATED;
@@ -366,11 +327,10 @@ static inline ucs_status_t rgsafemath_ucx_am_register(
 }
 
 /*
- * Direct UCX UCP Active-Message bit-exact reproducible reduce-to-root.
- * Every non-root rank sends an eager Active Message carrying its 552-byte
- * ReproAcc plus a uint32 epoch. Rank 0 merges the current epoch inside
- * rgsafemath_ucx_am_recv_cb and holds later epochs for the matching call.
- * Only rank 0 writes out_sum. This is not a broadcast.
+ * The sum of the numbers of all processes, for process 0. Each other process
+ * sends one message with the 552 bytes of its accumulator, and returns
+ * without an answer. So it cannot learn whether fewer bytes would do, as in
+ * rgsafemath_ucx_allreduce_repro_tag. Only process 0 writes out_sum.
  */
 static inline ucs_status_t rgsafemath_ucx_reduce_repro_am(
     ucp_worker_h worker,
@@ -420,24 +380,17 @@ static inline ucs_status_t rgsafemath_ucx_reduce_repro_am(
         }
         return UCS_OK;
     }
-    const uint32_t epoch = am_ctx->epoch;
-    rgsafemath_ucx_req_state_t s_st = {0, UCS_OK};
+    /* Process 0 counts this reduction as well, whether the message gets there or not. */
+    const uint32_t epoch = am_ctx->epoch++;
     ucp_request_param_t param;
     memset(&param, 0, sizeof(param));
-    param.op_attr_mask = UCP_OP_ATTR_FIELD_CALLBACK |
-                         UCP_OP_ATTR_FIELD_USER_DATA |
-                         UCP_OP_ATTR_FIELD_FLAGS;
-    param.cb.send = rgsafemath_ucx_send_cb;
-    param.user_data = &s_st;
+    param.op_attr_mask = UCP_OP_ATTR_FIELD_FLAGS;
     param.flags = UCP_AM_SEND_FLAG_EAGER;
-    void *req = ucp_am_send_nbx(
-        eps[0], RGSAFEMATH_UCX_AM_ID, &epoch, sizeof(epoch),
-        &local_acc, sizeof(local_acc), &param);
-    ucs_status_t st = rgsafemath_ucx_wait_req(worker, req, &s_st);
-    if (st == UCS_OK) {
-        am_ctx->epoch++;
-    }
-    return st;
+    return rgsafemath_ucx_internal_wait(
+        worker,
+        ucp_am_send_nbx(
+            eps[0], RGSAFEMATH_UCX_AM_ID, &epoch, sizeof(epoch), &local_acc, sizeof(local_acc),
+            &param));
 }
 
 #ifdef __cplusplus

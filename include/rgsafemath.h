@@ -150,7 +150,8 @@ int32_t rgsafemath_output_lattice_pack_residues(
     uint8_t *out_packed, size_t packed_cap,
     uint16_t *out_moduli, size_t moduli_cap,
     size_t *out_nmod, int32_t *out_lattice_exp, int32_t *out_covered);
-/* acc[i] = (acc[i] + rhs[i]) mod modulus. Modulus 256 wraps in a byte. */
+/* acc[i] = (acc[i] + rhs[i]) mod modulus. Modulus 256 wraps in a byte.
+ * With any other modulus, both bytes must be below it, as packed residues are. */
 void rgsafemath_output_lattice_mod_add_inplace(
     uint8_t *acc, const uint8_t *rhs, size_t n, uint16_t modulus);
 /* One nearest-even rounding after residues have been reduced. */

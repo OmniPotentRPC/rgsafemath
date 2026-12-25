@@ -1261,7 +1261,7 @@ pub unsafe extern "C" fn rgsafemath_output_lattice_pack_residues(
 }
 
 /// `acc[i] = (acc[i] + rhs[i]) mod modulus` for packed uint8 residues.
-/// Modulus 256 is wrapping byte addition.
+/// Modulus 256 is wrapping byte addition. With any other modulus, both bytes must be below it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_output_lattice_mod_add_inplace(
     acc: *mut u8,

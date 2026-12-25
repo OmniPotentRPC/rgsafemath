@@ -577,6 +577,7 @@ Python returns a Python int, or an object array, plus the pass count.
 
 =output_lattice_pack_residues= packs channel-major uint8 residues.
 =output_lattice_mod_add_inplace= adds them modulo an odd lattice modulus.
+Both bytes must be below that modulus, as packed residues are.
 Modulus 256 is wrapping byte addition.
 =output_lattice_finalize_from_residues= rounds once, to nearest even.
 =rgsafemath_mpi_reduce_output_lattice_residues= reduces those bytes.

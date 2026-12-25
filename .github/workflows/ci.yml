@@ -61,7 +61,9 @@ jobs:
         run: cargo test -p rgsafemath-core --all-features
       - name: Clippy strict
         if: matrix.rust == 'stable'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p rgsafemath-core --all-targets --no-default-features -- -D warnings
       - name: Build C/C++ ABI tests (ASan + UBSan + FP-contraction guard)
         if: matrix.rust == 'stable'
         run: |
@@ -115,7 +117,8 @@ jobs:
         run: |
           cargo test -p rgsafemath-core --test kernel_bits --test certified_hard_cases
           cargo test -p rgsafemath-core --no-default-features --test kernel_bits --test certified_hard_cases
-          cargo test -p rgsafemath-core --lib -- eft:: exact:: scan:: software_sqrt
+          cargo test -p rgsafemath-core --lib -- \
+            eft:: exact:: scan:: lanes:: frameops:: batchgeom:: software_sqrt
       - name: Compare the Highway kernels with the Rust kernels
         if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: |

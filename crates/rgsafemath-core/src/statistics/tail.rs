@@ -435,7 +435,8 @@ impl Exponent for BetaPath {
         let (q, q_err) = L::splat(-self.a).two_prod(tau);
         let (h, h_err) = two_sum(p, q);
         let p_lo = l_lo.fma(n, l.fma(L::splat(self.n.1), p_err));
-        (h, h_err + (q_err + p_lo))
+        // The low part of a logarithm is not small.
+        two_sum(h, h_err + (q_err + p_lo))
     }
 }
 

@@ -373,7 +373,8 @@ pub(crate) fn ln1p_dd_lanes<L: Lanes>(t: L, t_lo: L) -> (L, L) {
     let r = L::blend(near, r, t);
     let r_lo = L::blend(near, (x_err + t_lo) * q, t_lo);
     let (hi, lo) = ln_tail(l, l_lo, r);
-    (hi, lo + (r_lo - r_lo * r))
+    // r_lo / (1 + r)
+    (hi, lo + (r_lo - r_lo * (r - r * r)))
 }
 
 /// `ln(x)` for finite `x > 0`. The operations are those of [`ln_dd`], one lane at a time.
@@ -1249,8 +1250,8 @@ fn expm1_lanes<L: Lanes>(x: L) -> L {
     hi + lo
 }
 
-/// `exp(-x - x_lo)` as an unevaluated sum for `0 <= x <= 700`, with a relative error of about
-/// `2^-66`. The low part reaches `2^-13` of the high one.
+/// `exp(-x - x_lo)` as an unevaluated sum for `0 <= x <= 700` and `|x_lo| <= 2^-36`, with a
+/// relative error of about `2^-66`. The low part reaches `2^-13` of the high one.
 ///
 /// The reduction is that of [`exp_dd_unscaled`], with a rounded product with `LN2_32_LO`. The
 /// error of that product is below `2^-76`.
@@ -1261,14 +1262,15 @@ pub(crate) fn exp_neg_lanes<L: Lanes>(x: L, x_lo: L) -> (L, L) {
     let kf = t - shift;
     let r_hi = -x - kf * L::splat(LN2_32_HI);
     let (r, r_err) = two_sum(r_hi, -(kf * L::splat(LN2_32_LO)));
-    // exp(r + r_err - x_lo) = 1 + r + rest
+    // exp(r + d) = 1 + r + rest
+    let d = r_err - x_lo;
     let q = L::splat_bits(EXPM1_POLY7[4])
         .fma(r, L::splat_bits(EXPM1_POLY7[3]))
         .fma(r, L::splat_bits(EXPM1_POLY7[2]))
         .fma(r, L::splat_bits(EXPM1_POLY7[1]))
         .fma(r, L::splat_bits(EXPM1_POLY7[0]))
         .fma(r, L::splat(0.5));
-    let rest = (r * r).fma(q, r_err - x_lo);
+    let rest = (r * r).fma(q, d.fma(r, d));
     let (th, tl) = L::lookup32(t, &EXP2);
     let (p, p_err) = th.two_prod(r);
     let (s, s_err) = fast_two_sum(th, p);

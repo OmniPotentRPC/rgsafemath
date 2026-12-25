@@ -519,17 +519,17 @@ fn add_row<E: Eight, const THREE: bool, const R: usize, const C: usize>(
 }
 
 impl<const C: usize> Strip<'_, C> {
-    /// Adds the products of all inner indices of the strip. For these, `a` has the entries in some
-    /// rows of `A`, and `live` has the numbers of [`Product::row`].
+    /// The sums `now` and the products of all inner indices of the strip. For these, `a` has the
+    /// entries in some rows of `A`, and `live` has the numbers of [`Product::row`].
     ///
-    /// Every loop over the sums has a constant number of steps, and none of them ends early. Only
-    /// then do the sums stay in registers alone.
+    /// The sums stay in registers alone, because this function has them as its own values, and
+    /// because every loop over them has a constant number of steps and does not end early.
     #[inline(always)]
     fn add_products<E: Eight, const THREE: bool, const R: usize>(
         &self,
-        now: &mut [[Raised<E, THREE>; C]; R],
+        mut now: [[Raised<E, THREE>; C]; R],
         (a, live): ([&[f64]; R], [&[f64]; R]),
-    ) {
+    ) -> [[Raised<E, THREE>; C]; R] {
         let (stride, offset, k) = (self.stride, self.offset, self.inner.len());
         // Then no row needs a test of its own.
         assert!(offset <= stride && 8 * C <= stride - offset);
@@ -558,7 +558,7 @@ impl<const C: usize> Strip<'_, C> {
                         for (entry, pairs) in entries.iter_mut().zip(&pairs) {
                             *entry = &pairs[t][i];
                         }
-                        add_row(now, &entries, &row[offset..]);
+                        add_row(&mut now, &entries, &row[offset..]);
                     }
                 }
                 // The last one of an odd number is left.
@@ -568,9 +568,10 @@ impl<const C: usize> Strip<'_, C> {
                 for (entry, some) in entries.iter_mut().zip(&some) {
                     *entry = &some[t];
                 }
-                add_row(now, &entries, &b[t * stride..][..stride][offset..]);
+                add_row(&mut now, &entries, &b[t * stride..][..stride][offset..]);
             }
         }
+        now
     }
 
     /// Adds the products for the first `R` rows. The call with the last inner indices writes the
@@ -601,7 +602,7 @@ impl<const C: usize> Strip<'_, C> {
             }
         }
 
-        self.add_products(&mut now, (of_a, live));
+        let now = self.add_products(now, (of_a, live));
 
         if end < k {
             for (r, now) in now.iter().enumerate() {

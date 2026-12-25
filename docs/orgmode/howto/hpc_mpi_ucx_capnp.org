@@ -1,14 +1,17 @@
 #+TITLE: Reproducible HPC collectives: MPI, LD_PRELOAD PMPI, UCX, and Cap'n Proto
 
-Distributed =binary64= reductions normally vary across process counts.
-They also drift with reduction trees and message arrival orders.
-=rgsafemath= solves rank-indeterminism at the transport layer using =ReproAcc=,
-a 552-byte =no_std=, =#[repr(C)]=, zero-heap signed radix-2^32 superaccumulator
-whose =merge= operator is exact, associative, and commutative.
+A sum of =binary64= numbers over many processes usually changes with their
+number.
+It also changes with the reduction tree and with the order of the messages.
+=ReproAcc= does not depend on any of these.
+It is a =#[repr(C)]= superaccumulator of 552 bytes that holds an exact sum.
+=merge= adds two of them without a rounding, so their order does not matter.
+The result is rounded once, at the end.
 
 * Header-only MPI collectives (=include/rgsafemath_mpi.h=)
 
-Register the 552-byte =MPI_Datatype= and =MPI_Op= once per communicator:
+=rgsafemath_mpi_init= creates the =MPI_Datatype= and the =MPI_Op=.
+A process calls it once, after =MPI_Init=:
 
 #+begin_src c
 #include "rgsafemath_mpi.h"
@@ -25,11 +28,26 @@ rgsafemath_mpi_allreduce_repro_dot(local_x, local_y, local_n, &global_dot, MPI_C
 rgsafemath_mpi_finalize(&ctx);
 #+end_src
 
-Benchmark on OpenMPI 5 and AMD Ryzen 9 9950X (=N = 16,777,216=).
-=rgsafemath_mpi_allreduce_repro= scales 6.95x from =P = 1= to =P = 16=.
-Every rank count produces the exact same 64-bit IEEE-754 hex output.
-That scaling figure is the =repro_sum= collective.
-It is not an =xsum= comparison, and it is not the =repro_dot= fallback.
+| Function | Result |
+|----------+--------|
+| =rgsafemath_mpi_allreduce_repro= | the exact sum, rounded once, on every rank |
+| =rgsafemath_mpi_reduce_repro= | the same on the root |
+| =rgsafemath_mpi_allreduce_repro_dot= | the dot product |
+| =rgsafemath_mpi_allreduce_repro_vec= | one such sum for each element of a vector |
+| =rgsafemath_mpi_allreduce_repro_f16= | the sum of =binary16= numbers |
+| =rgsafemath_mpi_allreduce_repro_bf16= | the sum of =bfloat16= numbers |
+| =rgsafemath_mpi_allreduce_sum2= | a sum in twice the working precision |
+
+All but the last return the same bits for every number of ranks.
+=rgsafemath_mpi_allreduce_sum2= rounds in every merge, so its last bits can
+change with the tree.
+The dot product drops the bits of a product below 2^-1074, which =repro_dot=
+keeps.
+The vector form sends 552 bytes for each number of 8 bytes.
+
+With OpenMPI 5 on a Ryzen 9 9950X, the sum of 16777216 numbers took 66.65 ms on
+one rank and 9.59 ms on 16.
+These times are from 15 December 2026 and v0.3.0.
 
 * Commutative output-lattice residue reduction
 
@@ -43,18 +61,18 @@ This is not an =MPI_SUM= of binary64 entries.
 =tests/mpi_output_lattice_test.c= checks that split against a serial baseline.
 CMake builds it when =-DRGSAFEMATH_WITH_MPI=ON= (or =AUTO= and MPI is found).
 Meson builds it with =-Dwith_mpi=auto= or =enabled=.
-The OpenMPI launch matches the test header:
+With OpenMPI it also runs by hand:
 
 #+begin_src bash
 mpicc -std=c11 -Wall -Wextra -Werror -Iinclude -o mpi_output_lattice_test \
     tests/mpi_output_lattice_test.c -Ltarget/release -lrgsafemath \
-    -lm -ldl -lpthread
+    -Wl,-rpath,$PWD/target/release -lm -ldl -lpthread
 mpirun --bind-to none -n 4 ./mpi_output_lattice_test
 #+end_src
 
 * Zero-code-change =LD_PRELOAD= PMPI interposition (=src_mpi/rgsafemath_pmpi.c=)
 
-Unmodified MPI binaries gain rank-invariant reductions via =LD_PRELOAD=:
+An MPI program that is not changed gets exact reductions through =LD_PRELOAD=:
 
 #+begin_src bash
 mpicc -O3 -shared -fPIC src_mpi/rgsafemath_pmpi.c -Iinclude -Ltarget/release \
@@ -64,36 +82,59 @@ LD_PRELOAD=$PWD/librgsafemath_pmpi.so RGSAFEMATH_PMPI_MODE=repro \
   mpirun -np 16 ./unmodified_mpi_code
 #+end_src
 
-The library intercepts =MPI_Allreduce= and =MPI_Reduce= on =MPI_DOUBLE=.
-It handles =MPI_SUM=, including =MPI_IN_PLACE=, by reducing into =ReproAcc=.
-It then calls =PMPI_Allreduce= or =PMPI_Reduce= with a commutative =MPI_Op=.
-Set =RGSAFEMATH_PMPI_MODE=sum2= for 106-bit EFT mode, =off= to bypass, or
-=RGSAFEMATH_PMPI_STATS=1= to report intercepted counts at =MPI_Finalize=.
+The library takes the calls of =MPI_Allreduce= and =MPI_Reduce= with
+=MPI_DOUBLE= and =MPI_SUM=, also those with =MPI_IN_PLACE=.
+Every other call goes to MPI as it is.
+Each element of the result is the exact sum of what the ranks contribute,
+rounded once.
+It does not depend on the tree or on the order of the ranks.
+The contributions still come from the program.
+A partial sum that a rank rounds before the call changes with the number of
+ranks, and so does the result.
+
+| Variable | Value | Effect |
+|----------+-------+--------|
+| =RGSAFEMATH_PMPI_MODE= | =repro= or not set | exact sums |
+| =RGSAFEMATH_PMPI_MODE= | =sum2= | sums in twice the working precision |
+| =RGSAFEMATH_PMPI_MODE= | =off= | the reductions of MPI |
+| =RGSAFEMATH_PMPI_STATS= | =1= | rank 0 prints the number of calls at the end |
 
 * Direct UCX UCP collectives (=include/rgsafemath_ucx.h=)
 
-Applications speaking UCX directly (=<ucp/api/ucp.h>=) can bypass MPI.
-=include/rgsafemath_ucx.h= provides two zero-MPI collective transports:
+A program that speaks UCX (=<ucp/api/ucp.h>=) needs no MPI for such a sum.
+The header has two functions:
 
-1. *Tag-matched recursive doubling:* =rgsafemath_ucx_allreduce_repro_tag=.
-   It handles arbitrary rank counts, including non-power-of-two =P = 3, 7=.
-   Boundary folding runs over =ucp_tag_send_nbx= and =ucp_tag_recv_nbx=.
-2. *Inline Active-Message reduction:* =rgsafemath_ucx_reduce_repro_am=.
-   It streams 552-byte =ReproAcc= payloads via =ucp_am_send_nbx=.
-   Arriving frames merge directly inside =ucp_am_recv_callback_t=.
+1. =rgsafemath_ucx_allreduce_repro_tag= gives the sum to every rank.
+   It doubles recursively over =ucp_tag_send_nbx= and =ucp_tag_recv_nbx=.
+   Ranks beyond a power of two hand their part over first and get the result
+   last.
+2. =rgsafemath_ucx_reduce_repro_am= gives the sum to rank 0 only.
+   Every other rank sends its 552 bytes with =ucp_am_send_nbx=.
+   Rank 0 merges them in the callback for active messages.
+   It calls =rgsafemath_ucx_am_register= before the first reduction.
 
-Both transports match =rgsafemath_mpi.h= bit-for-bit across all tested counts.
-Specifically, parity holds for =P = 1, 2, 3, 4, 7, 8, 16=.
-Direct UCX Active Messages beat =MPI_Allreduce= at =P = 4, 7, 16=.
+Both return the same bits as =rgsafemath_mpi_allreduce_repro=.
 
 * Cap'n Proto zero-copy wire and RPC schema (=schemas/rgsafemath.capnp=)
 
-Federated RPC services can exchange exact states via =schemas/rgsafemath.capnp=.
-This transfers superaccumulators and error bounds without JSON or float drift:
+Services can exchange exact states with =schemas/rgsafemath.capnp=.
+No number goes through a text format, so no bit is lost:
 
-- =ReproAccFrame=: 67 =Int64= limbs plus flags (576 bytes on the wire).
-  That adds 24 bytes of framing over the 552-byte POD layout.
-  Zero-copy decode-and-merge takes 161.5 ns.
-- Structs: =Sum2State=, =Interval=, =ErrorCertificate=, and =CertifiedMatrix=.
-- =SafeMathService= RPC: =reduceRepro=, =mergeReproFrames=, =certifiedGemm=.
-  It also exposes =evalSpecial=.
+- =ReproAccFrame= has the 67 =Int64= limbs, the flags and the NaN.
+  It takes 576 bytes on the wire, 24 more than =ReproAcc=.
+- =Sum2State=, =Interval=, =ErrorCertificate= and =CertifiedMatrix= hold the
+  other results.
+- =MatrixOperand= holds a factor of a product.
+
+The interface =SafeMathService= has five methods:
+
+| Method | Task |
+|--------+------|
+| =verifyNoFpContraction= | says whether the remote build keeps every rounding |
+| =accumulateRepro= | adds a list of numbers into a =ReproAccFrame= |
+| =mergeReproFrames= | merges the frames of several workers |
+| =ozaki2Gemm= | multiplies two matrices, on request with error bounds |
+| =evalSpecialBatch= | applies one of 14 functions to a list of numbers |
+
+The repository has the schema and a test of the wire format in
+=integrations/capnp=, but no server.

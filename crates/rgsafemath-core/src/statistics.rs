@@ -51,17 +51,17 @@
 //! same way for 14 digits. The recurrence leads a small argument to 8.
 //!
 //! **Incomplete beta function.** Each tail has to keep its digits when it is small. For
-//! `b x <= 3` the power series in DiDonato and Morris gives `ln I_x`, and `-expm1` of it is
-//! the other tail. Elsewhere the tail on the side of `x` away from the mean is formed, and
-//! the other one is its complement, which is not small. For `a < 12` a power series with
-//! positive terms gives the lower tail. In the other cases the tail is the integral of the
-//! density over the logarithm of the odds. The integrand is analytic, so a Gauss-Legendre
-//! rule converges geometrically (Trefethen 2008, <https://doi.org/10.1137/060659831>), and
-//! one fixed number of nodes serves every pair of parameters. The nodes are independent of
-//! each other, so one vector takes eight of them. A continued fraction (Lentz 1976,
-//! <https://doi.org/10.1364/AO.15.000668>) takes more and more terms next to the mean as the
-//! parameters grow. The uniform asymptotic expansion that replaces it there (Temme 1987,
-//! <https://doi.org/10.1137/0518118>) needs many coefficients for more than 16 digits.
+//! `b x <= 3`, and for `a < 12` up to the mean, the power series in DiDonato and Morris gives
+//! `ln I_x`, and `-expm1` of it is the other tail. Elsewhere the tail on the side of `x` away
+//! from the mean is formed, and the other one is its complement, which is not small. This tail
+//! is the integral of the density over the logarithm of the odds. The integrand is analytic,
+//! so a Gauss-Legendre rule converges geometrically (Trefethen 2008,
+//! <https://doi.org/10.1137/060659831>), and one fixed number of nodes serves every pair of
+//! parameters. A vector takes eight terms of the series, or eight nodes of the rule, at a
+//! time. A continued fraction (Lentz 1976, <https://doi.org/10.1364/AO.15.000668>) takes more
+//! and more terms next to the mean as the parameters grow. The uniform asymptotic expansion
+//! that replaces it there (Temme 1987, <https://doi.org/10.1137/0518118>) needs many
+//! coefficients for more than 16 digits.
 //!
 //! **Quantile of the beta distribution.** The logarithm of either tail is a concave function of
 //! `ln(x / (1 - x))`. Newton's method on it therefore converges from every start value, and its
@@ -74,12 +74,12 @@
 //! the digits there.
 //!
 //! **Incomplete gamma function.** `P(a, x)` is the limit of `I_{x / b}(a, b)` for a growing
-//! `b`, and the same methods give it: the power series for `ln P` where `a < 8` and `x <= 3`,
-//! the series with positive terms where `a < 12`, and the integral of the density over the
-//! logarithm of its argument elsewhere. Procedures for 14 digits combine the two series with a
-//! continued fraction (Gautschi 1979, <https://doi.org/10.1145/355853.355863>) and with the
-//! uniform expansion for large parameters (DiDonato and Morris 1986,
-//! <https://doi.org/10.1145/22721.23109>), which have the limits named above.
+//! `b`, and the same methods give it: the power series for `ln P` where `a < 12` and `x` is at
+//! most 3 or not above the mean, and the integral of the density over the logarithm of its
+//! argument elsewhere. Procedures for 14 digits combine power series with a continued fraction
+//! (Gautschi 1979, <https://doi.org/10.1145/355853.355863>) and with the uniform expansion for
+//! large parameters (DiDonato and Morris 1986, <https://doi.org/10.1145/22721.23109>), which
+//! have the limits named above.
 //!
 //! **Student t distribution.** The tail above `t > 0` is `I_x(nu / 2, 1 / 2) / 2` at
 //! `x = nu / (nu + t^2)`. The same code runs on `x` and `1 - x` in double-double. The
@@ -104,7 +104,9 @@ use crate::special::{
     horner_dd,
 };
 
+mod series;
 mod tail;
+use series::{beta_series, gamma_series};
 use tail::{beta_tail_integral, gamma_tail_integral};
 
 /// An unevaluated sum `hi + lo`.
@@ -691,7 +693,7 @@ fn stirling_correction_drop(c: Dd, s: Dd, h: Dd) -> Dd {
     (first, first_lo + tail)
 }
 
-/// `ln Gamma(b) - ln Gamma(a + b)` for `0 < a < 8` and `b >= min(a, 1)`. The large terms
+/// `ln Gamma(b) - ln Gamma(a + b)` for `0 < a < 12` and `b >= min(a, 1)`. The large terms
 /// cancel before they are rounded, so the difference keeps its leading digits.
 ///
 /// Stirling's formula gives the difference at `c >= 8`, with its large terms cancelled by
@@ -810,8 +812,6 @@ fma_dispatch! {
 // 4. Regularized incomplete beta function, both tails
 // ============================================================================
 
-const TWO_M26: f64 = f64::from_bits(0x3e50_0000_0000_0000);
-const TWO_M80: f64 = f64::from_bits(0x3af0_0000_0000_0000);
 /// The largest parameter of the incomplete beta and gamma functions, `2^900`.
 const LARGEST_PARAMETER: f64 = f64::from_bits(0x7830_0000_0000_0000);
 /// The products of a parameter below `2^-900` can lose digits. It takes the factor
@@ -1019,60 +1019,23 @@ fn excess(a: f64, b: f64, x: f64, y: Dd) -> Dd {
     fast_two_sum(t[5], (((t[0] + t[1]) + t[2]) + t[3]) + t[4])
 }
 
-/// `S = sum_{n >= 1} x^n / (a + n) prod_{k <= n} (k - b) / k` for `x <= 1/2` and `b x <= 3`,
-/// with an absolute error of about `2^-78`. `I_x(a, b) = x^a (1 + a S) / (a B(a, b))`.
+/// Whether [`beta_series`] gives both tails at `x <= 1/2`, for `lambda = a y - b x`.
 ///
-/// The product of `x^n` and the factors stays below 5. From `2^-26` on it does not need the
-/// low parts.
+/// It reaches `b x = 13`. The upper tail loses digits where it is small, so from `b x = 3` on the
+/// series ends a little above the mean.
 #[inline(always)]
-fn beta_series(a: f64, b: f64, x: Dd) -> Dd {
-    let (mut product, mut sum) = (ONE, (0.0, 0.0));
-    let mut n = 1.0;
-    while abs_f64(product.0) >= TWO_M26 {
-        let factor = dd_div(two_sum(n, -b), (n, 0.0));
-        product = dd_mul(product, dd_mul(x, factor));
-        sum = dd_add(sum, dd_div(product, two_sum(a, n)));
-        n += 1.0;
-    }
-    let (mut product, mut rest) = (product.0, 0.0);
-    while abs_f64(product) >= TWO_M80 {
-        product *= x.0 * ((n - b) / n);
-        rest += product / (a + n);
-        n += 1.0;
-    }
-    dd_add(sum, (rest, 0.0))
+fn series_serves(a: f64, b: f64, x: f64, lambda: f64) -> bool {
+    b * x <= 3.0 || a < 12.0 && lambda >= -1.0
 }
 
-/// `I_x(a, b)` and its complement for `x <= 1/2` and `b x <= 3`, given `ln(x)` and
-/// `ln(a B(a, b))`. Both come from the logarithm of `I_x`, so neither loses digits.
+/// `I_x(a, b)` and its complement where [`series_serves`], given `ln(x)` and `ln(a B(a, b))`. Both
+/// come from the logarithm of `I_x`, so neither loses digits.
 #[inline(always)]
 fn beta_tails_by_series(a: f64, b: f64, x: Dd, ln_x: Dd, ln_ab: Dd) -> (Scaled, Scaled) {
     let u = dd_mul((a, 0.0), beta_series(a, b, x));
     let power = dd_sub(dd_mul((a, 0.0), ln_x), ln_ab);
     let l = dd_add(power, ln1p_fine(u, dd_add(ONE, u)));
     (exp_scaled(l), one_minus_exp(l).into())
-}
-
-/// `sum_{n >= 0} x^n prod_{k < n} (a + b + k) / (a + 1 + k)`, whose terms are positive.
-/// `I_x(a, b) = x^a y^b / (a B(a, b))` times this sum.
-#[inline(always)]
-fn beta_positive_series(a: f64, b: f64, x: Dd) -> Dd {
-    let c = two_sum(a, b);
-    let (mut term, mut sum) = (ONE, ONE);
-    let mut k = 0.0;
-    while term.0 >= TWO_M26 * sum.0 {
-        let factor = dd_div(dd_add(c, (k, 0.0)), two_sum(a, k + 1.0));
-        term = dd_mul(term, dd_mul(x, factor));
-        sum = dd_add(sum, term);
-        k += 1.0;
-    }
-    let (mut term, mut rest) = (term.0, 0.0);
-    while term >= TWO_M80 * sum.0 {
-        term *= x.0 * ((c.0 + k) / (a + (k + 1.0)));
-        rest += term;
-        k += 1.0;
-    }
-    dd_add(sum, (rest, 0.0))
 }
 
 /// `x^a y^b / B(a, b)` for `a < 8` and `a <= b`, given the logarithms of `x`, of `y` and of
@@ -1116,8 +1079,8 @@ fn beta_density(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> Scaled {
     beta_density_small(a, b, ln_part(x, y), ln_part(y, x), ln_ab)
 }
 
-/// `I_x(a, b)` and its complement for `x <= y = 1 - x`, `b x > 3` and `lambda = a y - b x`, given
-/// `x^a y^b / B(a, b)`.
+/// `I_x(a, b)` and its complement for `x <= y = 1 - x` and `lambda = a y - b x`, given
+/// `x^a y^b / B(a, b)`, where the series does not serve.
 #[inline(always)]
 fn beta_tails_by_density(
     a: f64,
@@ -1127,17 +1090,13 @@ fn beta_tails_by_density(
     lambda: Dd,
     density: Scaled,
 ) -> (Scaled, Scaled) {
-    let below_mean = lambda.0 >= 0.0;
     let tail = if density.v.0 == 0.0 {
         density
-    } else if a < 12.0 && lambda.0 >= -0.3 * a * y.0 {
-        let lower = density.times(dd_div(beta_positive_series(a, b, x), (a, 0.0)));
-        return (lower, lower.complement().into());
     } else {
         density.times(beta_tail_integral(a, two_sum(a, b), x, y, lambda))
     };
     let other = tail.complement().into();
-    if below_mean {
+    if lambda.0 >= 0.0 {
         (tail, other)
     } else {
         (other, tail)
@@ -1147,7 +1106,7 @@ fn beta_tails_by_density(
 /// `I_x(a, b)` and its complement for `x <= y = 1 - x` and `lambda = a y - b x`.
 #[inline(always)]
 fn beta_tails(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> (Scaled, Scaled) {
-    if b * x.0 <= 3.0 {
+    if series_serves(a, b, x.0, lambda.0) {
         let [ln_ab] = ln_beta_times(a, b, [a]);
         return beta_tails_by_series(a, b, x, ln_fine(x), ln_ab);
     }
@@ -1388,7 +1347,7 @@ impl BetaQuantile {
         let x = (z, 0.0);
         let y = two_sum(1.0, -z);
         let lambda = excess(a, b, z, y);
-        let (value, slope) = if b * z <= 3.0 {
+        let (value, slope) = if series_serves(a, b, z, lambda.0) {
             let u = dd_mul((a, 0.0), beta_series(a, b, x));
             let v = dd_add(ONE, u);
             let l = dd_add(dd_mul((a, 0.0), ln_fine(x)), ln1p_fine(u, v));
@@ -1605,61 +1564,19 @@ fma_dispatch! {
 // 6. Regularized incomplete gamma function, both tails
 // ============================================================================
 
-/// `S = sum_{n >= 1} (-x)^n / (n! (a + n))` for `x <= 3`, with an absolute error of about
-/// `2^-78`. `P(a, x) = x^a (1 + a S) / Gamma(a + 1)`.
-///
-/// No `x^n / n!` exceeds 4.5. From `2^-26` on it does not need the low part.
-#[inline(always)]
-fn gamma_series(a: f64, x: f64) -> Dd {
-    let (mut product, mut sum) = (ONE, (0.0, 0.0));
-    let mut n = 1.0;
-    while abs_f64(product.0) >= TWO_M26 {
-        product = dd_mul(product, quotient(-x, n));
-        sum = dd_add(sum, dd_div(product, two_sum(a, n)));
-        n += 1.0;
-    }
-    let (mut product, mut rest) = (product.0, 0.0);
-    while abs_f64(product) >= TWO_M80 {
-        product *= -x / n;
-        rest += product / (a + n);
-        n += 1.0;
-    }
-    dd_add(sum, (rest, 0.0))
-}
-
-/// `ln(x^a / Gamma(a + 1))` for `a < 8`, which tends to 0 with `a`.
+/// `ln(x^a / Gamma(a + 1))` for `a < 12`, which tends to 0 with `a`.
 #[inline(always)]
 fn ln_gamma_power(a: f64, x: f64) -> Dd {
     dd_add(dd_mul((a, 0.0), ln_fine((x, 0.0))), ln_gamma_drop(1.0, a))
 }
 
-/// `P(a, x)` and its complement for `a < 8` and `x <= 3`. Both come from the logarithm of
-/// `P(a, x)`, so neither loses digits.
+/// `P(a, x)` and its complement for `a < 12`, where [`gamma_series`] serves. Both come from the
+/// logarithm of `P(a, x)`, so neither loses digits.
 #[inline(always)]
 fn gamma_tails_by_series(a: f64, x: f64) -> (Scaled, Scaled) {
     let u = dd_mul((a, 0.0), gamma_series(a, x));
     let l = dd_add(ln_gamma_power(a, x), ln1p_fine(u, dd_add(ONE, u)));
     (exp_scaled(l), one_minus_exp(l).into())
-}
-
-/// `sum_{n >= 0} x^n / ((a + 1) ... (a + n))`, whose terms are positive.
-/// `P(a, x) = x^a exp(-x) / Gamma(a + 1)` times this sum.
-#[inline(always)]
-fn gamma_positive_series(a: f64, x: f64) -> Dd {
-    let (mut term, mut sum) = (ONE, ONE);
-    let mut n = 1.0;
-    while term.0 >= TWO_M26 * sum.0 {
-        term = dd_mul(term, dd_div((x, 0.0), two_sum(a, n)));
-        sum = dd_add(sum, term);
-        n += 1.0;
-    }
-    let (mut term, mut rest) = (term.0, 0.0);
-    while term >= TWO_M80 * sum.0 {
-        term *= x / (a + n);
-        rest += term;
-        n += 1.0;
-    }
-    dd_add(sum, (rest, 0.0))
 }
 
 /// `x^a exp(-x) / Gamma(a)` for `a < 8`.
@@ -1684,7 +1601,8 @@ fn gamma_density_large(a: f64, x: f64, lambda: Dd) -> Scaled {
 /// `P(a, x)` and its complement for `x > 0`.
 #[inline(always)]
 fn gamma_tails(a: f64, x: f64) -> (Scaled, Scaled) {
-    if a < 8.0 && x <= 3.0 {
+    // The limits of the series are those of the beta distribution.
+    if a < 12.0 && x <= (a + 1.0).max(3.0) {
         return gamma_tails_by_series(a, x);
     }
     let lambda = two_sum(a, -x);
@@ -1693,17 +1611,13 @@ fn gamma_tails(a: f64, x: f64) -> (Scaled, Scaled) {
     } else {
         gamma_density_small(a, x)
     };
-    let below_mean = lambda.0 >= 0.0;
     let tail = if density.v.0 == 0.0 {
         density
-    } else if a < 12.0 && lambda.0 >= -0.3 * a {
-        let lower = density.times(dd_div(gamma_positive_series(a, x), (a, 0.0)));
-        return (lower, lower.complement().into());
     } else {
         density.times(gamma_tail_integral(a, x, lambda))
     };
     let other = tail.complement().into();
-    if below_mean {
+    if lambda.0 >= 0.0 {
         (tail, other)
     } else {
         (other, tail)

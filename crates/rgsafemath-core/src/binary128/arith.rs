@@ -1046,6 +1046,7 @@ pub(super) unsafe fn dot_ptr(
 }
 
 /// Signed running total. The magnitude stays a finite normal.
+#[cfg(any(test, all(feature = "std", target_arch = "x86_64")))]
 #[derive(Clone, Copy)]
 struct SignedAcc {
     acc: Acc,
@@ -1054,6 +1055,7 @@ struct SignedAcc {
 
 /// Correctly rounded dot of finite normals, either sign.
 /// `None` when a value is not a finite normal or a step leaves that set.
+#[cfg(any(test, all(feature = "std", target_arch = "x86_64")))]
 #[inline(never)]
 pub(super) fn dot_mixed(x: &[Binary128], y: &[Binary128]) -> Option<Binary128> {
     let n = x.len();
@@ -1076,6 +1078,7 @@ pub(super) fn dot_mixed(x: &[Binary128], y: &[Binary128]) -> Option<Binary128> {
     Some(pack_signed(acc))
 }
 
+#[cfg(any(test, all(feature = "std", target_arch = "x86_64")))]
 #[cold]
 #[inline(never)]
 fn cold_mixed(acc: SignedAcc, a: Binary128, b: Binary128) -> Option<SignedAcc> {
@@ -1083,6 +1086,7 @@ fn cold_mixed(acc: SignedAcc, a: Binary128, b: Binary128) -> Option<SignedAcc> {
     unpack_signed(got)
 }
 
+#[cfg(any(test, all(feature = "std", target_arch = "x86_64")))]
 fn mul_signed(a: Binary128, b: Binary128) -> Option<(Prod, u32)> {
     let sign = ((a.hi ^ b.hi) >> 63) as u32;
     let a = Binary128 {
@@ -1096,6 +1100,7 @@ fn mul_signed(a: Binary128, b: Binary128) -> Option<(Prod, u32)> {
     Some((mul_pos(a, b)?, sign))
 }
 
+#[cfg(any(test, all(feature = "std", target_arch = "x86_64")))]
 #[inline(always)]
 fn step_signed(acc: SignedAcc, prod: Prod, sign_p: u32) -> Option<SignedAcc> {
     if sign_p == acc.sign {
@@ -1134,6 +1139,7 @@ fn step_signed(acc: SignedAcc, prod: Prod, sign_p: u32) -> Option<SignedAcc> {
 
 /// `None` unless the exact difference stays in the binade of `acc`.
 /// Only there is the rounding position the one of `acc`.
+#[cfg(any(test, all(feature = "std", target_arch = "x86_64")))]
 #[inline(always)]
 fn sub_aligned(acc: Acc, low: u64, high: u64, round_bit: bool, sticky: bool) -> Option<Acc> {
     let (mut sig0, borrow0) = acc.sig0.overflowing_sub(low);
@@ -1152,12 +1158,14 @@ fn sub_aligned(acc: Acc, low: u64, high: u64, round_bit: bool, sticky: bool) -> 
     bounded(acc.exp, sig0, sig1)
 }
 
+#[cfg(any(test, all(feature = "std", target_arch = "x86_64")))]
 fn pack_signed(acc: SignedAcc) -> Binary128 {
     let mut out = pack_acc(acc.acc);
     out.hi |= u64::from(acc.sign) << 63;
     out
 }
 
+#[cfg(any(test, all(feature = "std", target_arch = "x86_64")))]
 fn unpack_signed(value: Binary128) -> Option<SignedAcc> {
     if value.lo == 0 && value.hi & 0x7fff_ffff_ffff_ffff == 0 {
         return None;

@@ -137,6 +137,8 @@ fn curve_tile_2d(
     staged_out: &mut [f64],
     zeros: *const f64,
 ) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = zeros;
     let y0 = origin[0];
     let x0 = origin[1];
     let height = len[0];

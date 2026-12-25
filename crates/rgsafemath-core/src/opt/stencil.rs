@@ -596,6 +596,7 @@ fn step_at(input: *const f64, output: *mut f64, run: &Run, form: Form, at: usize
 }
 
 /// True when the store at `at` is aligned to `align` bytes.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn store_aligned(output: *mut f64, at: usize, align: usize) -> bool {
     // Safety: the address is only inspected.
@@ -607,6 +608,7 @@ fn store_aligned(output: *mut f64, at: usize, align: usize) -> bool {
 /// A row interior starts one cell past the line origin.
 /// That address misses a 32-byte or 64-byte boundary.
 /// Peel at most one vector of scalars, then stop.
+#[cfg(target_arch = "x86_64")]
 fn peel_stream(
     input: *const f64,
     output: *mut f64,
@@ -737,6 +739,7 @@ unsafe fn load4(input: *const f64, at: usize, d: isize) -> core::arch::x86_64::_
 }
 
 /// One dense cell. Every face delta lies inside the buffer.
+#[cfg(target_arch = "x86_64")]
 fn dense_scalar(input: *const f64, output: *mut f64, at: usize, run: &Run, form: Form) {
     let mut offs = [0usize; 6];
     for (slot, &d) in offs.iter_mut().zip(run.delta.iter().take(run.faces)) {
@@ -1023,6 +1026,8 @@ fn interior_run(
     ahead: usize,
     stream: bool,
 ) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = stream;
     match lanes {
         Lanes::Scalar => run_scalar(input, output, run, form, ahead),
         #[cfg(target_arch = "x86_64")]
@@ -1494,6 +1499,7 @@ fn zero_padding(g: &GridLayout, output: *mut f64, first: usize, last: usize) {
 }
 
 /// Scalar index of cell `i` on a step-1 line.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn line_scalar(line: &Line, i: usize) -> usize {
     line.base + i * line.step
@@ -1503,6 +1509,7 @@ fn line_scalar(line: &Line, i: usize) -> usize {
 ///
 /// A cell inside the line reads the next stored cell.
 /// The last cell reads `right_end` when that face exists.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn right_face(input: &[f64], line: &Line, i: usize) -> f64 {
     if i + 1 < line.width {
@@ -1515,6 +1522,7 @@ fn right_face(input: &[f64], line: &Line, i: usize) -> f64 {
 }
 
 /// Value of the left neighbor of the first cell in `[lo, hi)`.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn left_face(input: &[f64], line: &Line, lo: usize) -> f64 {
     if lo == 0 {
@@ -1794,6 +1802,8 @@ fn shift_span(
     stream: bool,
     lanes: Lanes,
 ) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (ahead, stream);
     if lo >= hi {
         return;
     }
@@ -3310,6 +3320,8 @@ fn brick_tile_2d(
     staged_out: &mut [f64],
     zeros: *const f64,
 ) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = zeros;
     let y0 = origin[0];
     let x0 = origin[1];
     let height = len[0];

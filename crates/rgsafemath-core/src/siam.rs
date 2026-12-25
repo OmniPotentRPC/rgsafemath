@@ -4942,6 +4942,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
     #[test]
     fn dominating_norm_keeps_twosum_bits() {
         let lengths = [

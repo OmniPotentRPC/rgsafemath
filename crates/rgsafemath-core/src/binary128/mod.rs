@@ -24,6 +24,7 @@ mod convert;
 mod dot_x86;
 mod elem;
 mod fast;
+#[cfg(target_arch = "x86_64")]
 mod lane;
 mod reduce;
 mod round;

@@ -321,7 +321,8 @@ fn repro_rows(
     unit: bool,
 ) {
     #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-    let _ = unit;
+    let (_, panel) = (unit, 0);
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
     let mut panel = 0;
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if unit && super::dot_x86::ifma_ready() {
@@ -449,6 +450,7 @@ fn repro_exact_columns(
     }
 }
 
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
 fn reduce_mode(opts: Binary128Opts) -> super::round::RoundMode {
     if opts.arith == super::Arith::TowardZero as u32 {
         super::round::RoundMode::TowardZero
@@ -521,6 +523,7 @@ fn finite_columns(
     }
 }
 
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
 fn finite_rows(
     a: &[Binary128],
     columns: &[Binary128],
@@ -595,6 +598,7 @@ fn finite_rows(
     }
 }
 
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 fn finite_column(
     a: &[Binary128],
@@ -619,6 +623,7 @@ fn finite_column(
     }
 }
 
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
 fn normal_finite(v: Binary128) -> bool {
     let exp = (v.hi >> 48) & 0x7fff;
     exp != 0 && exp != 0x7fff

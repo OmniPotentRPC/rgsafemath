@@ -17,6 +17,9 @@
     clippy::too_many_lines,
     unsafe_op_in_unsafe_fn
 )]
+// The IFMA kernels are chosen by runtime detection, which needs `std`.
+// Without it only the scalar window helpers have callers.
+#![cfg_attr(not(feature = "std"), allow(dead_code))]
 
 use core::arch::x86_64::*;
 

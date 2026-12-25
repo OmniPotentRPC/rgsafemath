@@ -975,6 +975,11 @@ fn dot2_lanes(@builtin(global_invocation_id) gid: vec3<u32>) {
                 loaded = true;
                 cursor = cursor + 1u;
             } else if (kind == 9u) {
+                // An infinite or NaN sum has no error to add.
+                if (is_nan(reg[0]) || is_inf(reg[0])) {
+                    kind = 10u;
+                    continue;
+                }
                 program = 2u;
                 step = 0u;
                 loaded = true;

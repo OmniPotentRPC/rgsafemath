@@ -351,8 +351,8 @@ fn f64_neg(bits: vec2<u32>) -> vec2<u32> {
 
 // Host SSE returns the first NaN, quieted, with its sign and payload kept.
 // Opposite infinities, and infinities of one sign subtracted, are the
-// negative quiet NaN 0xfff8000000000000. That is the native sum2 result of
-// [1e308, 1e308]. A positive canonical NaN does not match those bits.
+// negative quiet NaN 0xfff8000000000000. A positive canonical NaN does not
+// match those bits.
 const NEG_QNAN: vec2<u32> = vec2<u32>(0u, 0xfff80000u);
 
 fn ieee_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
@@ -440,7 +440,11 @@ fn sum2_add(sum: vec2<u32>, comp: vec2<u32>, x: vec2<u32>) -> Pair {
     return Pair(ts.s, fadd_bits(comp, ts.e));
 }
 
+// An infinite or NaN sum has no error to add. The native sum2 returns it alone.
 fn sum2_value(sum: vec2<u32>, comp: vec2<u32>) -> vec2<u32> {
+    if (is_nonfinite(sum)) {
+        return sum;
+    }
     return fadd_bits(sum, comp);
 }
 

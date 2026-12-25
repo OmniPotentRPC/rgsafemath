@@ -43,9 +43,9 @@ emcc -O2 -std=c11 -Iinclude \
   tests/c/test_abi.c "${LIB}" \
   -o "${LOG}/test_abi.js" >"${LOG}/test_abi_link.log" 2>&1
 node "${LOG}/test_abi.js" >"${LOG}/test_abi.txt" 2>&1
-grep -q 'sum2_overflow fff8000000000000' "${LOG}/test_abi.txt"
+grep -q 'sum2_overflow 7ff0000000000000' "${LOG}/test_abi.txt"
 grep -q 'C11 ABI tests PASSED' "${LOG}/test_abi.txt"
-note "test_abi overflow bits are fff8000000000000"
+note "test_abi overflow bits are 7ff0000000000000"
 cat > "${LOG}/missing_symbol.c" <<'EOF'
 extern double rgsafemath_symbol_that_does_not_exist(void);
 int main(void) { return rgsafemath_symbol_that_does_not_exist() == 0.0; }
@@ -250,7 +250,7 @@ if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >
     export CHROME=/usr/bin/google-chrome-stable
   fi
   node scripts/webgpu_chrome.mjs >"${LOG}/webgpu.txt" 2>&1
-  if grep -q 'sum2_overflow fff8000000000000' "${LOG}/webgpu.txt" \
+  if grep -q 'sum2_overflow 7ff0000000000000' "${LOG}/webgpu.txt" \
       && grep -q 'sum2 ' "${LOG}/webgpu.txt" \
       && grep -q 'sum2_par 8' "${LOG}/webgpu.txt" \
       && grep -q 'sum2_par_hex 403e000000000001' "${LOG}/webgpu.txt" \
@@ -269,7 +269,7 @@ if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >
       && grep -q 'f64 erfcx_deriv 3ff0000000000000 bfd17c4e3f17c050' "${LOG}/webgpu.txt" \
       && ! grep -q 'f64 MISMATCH' "${LOG}/webgpu.txt"; then
     note "webgpu chrome: browser repro_sum, repro_dot, sum2, dot2, erfcx, and erfcx_deriv matched native bits"
-    note "webgpu chrome sum2 overflow bits are fff8000000000000"
+    note "webgpu chrome sum2 overflow bits are 7ff0000000000000"
   else
     note "webgpu chrome bits did not match native rgsafemath"
     tee -a "${LOG}/notes.txt" < "${LOG}/webgpu.txt"

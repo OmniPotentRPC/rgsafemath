@@ -1165,7 +1165,8 @@ mod traps {
     pub fn main(seed: u64, rounds: usize) {
         // Threads of the pool start in the default environment.
         let _ = rayon_threads();
-        for (signal, handler) in [(8, on_exception as usize), (5, on_step as usize)] {
+        let [exception, step] = [on_exception as *const (), on_step as *const ()];
+        for (signal, handler) in [(8, exception as usize), (5, step as usize)] {
             // SA_SIGINFO and SA_NODEFER.
             let action = Action {
                 handler,
@@ -1439,6 +1440,7 @@ fn factors(r: &mut Rng, tiny: bool, len: usize) -> (Vec<f64>, Vec<f64>) {
 
 /// A pencil with known eigenvalues: `A = S^T D S` and `B = S^T S`, each times a power of two, for
 /// a matrix `S` of integers whose inverse also has integers.
+#[derive(Debug)]
 struct Pencil {
     n: usize,
     /// Eigenpairs that are refined.
@@ -1534,13 +1536,58 @@ impl Pencil {
     }
 }
 
+/// A Chebyshev series for an argument whose polynomials are binary64 numbers. The first number
+/// cancels the others if the value is `small`.
+fn clenshaw(
+    r: &mut Rng,
+    tiny: bool,
+    x: f64,
+    len: usize,
+    small: bool,
+) -> (Call, Box<dyn Fn(&[u64]) -> [bool; 2]>) {
+    let mut c: Vec<f64> = (0..len)
+        .map(|_| match tiny {
+            true if r.chance(50) => r.tiny(),
+            true => r.near(-1022, 20),
+            false => r.near(-3, 20),
+        })
+        .collect();
+    let mut t = vec![1.0, x];
+    while t.len() < len {
+        t.push(2.0 * x * t[t.len() - 1] - t[t.len() - 2]);
+    }
+    if small {
+        c[0] = -c[1..].iter().zip(&t[1..]).map(|(c, t)| c * t).sum::<f64>();
+    }
+    let sum = dot_of(&c, &t[..len]);
+    let shown = c.clone();
+    (
+        Box::new(move || {
+            let (value, bound) = comp_clenshaw(&c, x);
+            vec![value.to_bits(), bound.to_bits()]
+        }),
+        Box::new(move |e| {
+            let [value, bound] = [f64::from_bits(e[0]), f64::from_bits(e[1])];
+            show(|| format!("x = {x}, {len} coefficients, {value:e} +- {bound:e}: {shown:e?}"));
+            let error = sum.clone().with(-value);
+            [bound.is_finite(), !error.is_in(-bound, bound)]
+        }),
+    )
+}
+
 fn radii(r: &mut Rng, tiny: bool, all: bool) -> (Call, Box<dyn Fn(&[u64]) -> [bool; 2]>) {
     let p = std::rc::Rc::new(Pencil::new(r, tiny, all));
     let q = p.clone();
     let iterations = r.below(4);
     (
         Box::new(move || p.refined(iterations, all)),
-        Box::new(move |all| [!all.is_empty(), !all.is_empty() && q.is_wrong(all)]),
+        Box::new(move |all| {
+            show(|| {
+                let all: Vec<f64> = all.iter().map(|&x| f64::from_bits(x)).collect();
+                format!("{q:?}, {iterations} iterations, eigenvalues, Weyl, Kato-Temple {all:?}")
+            });
+            [!all.is_empty(), !all.is_empty() && q.is_wrong(all)]
+        }),
     )
 }
 
@@ -1815,32 +1862,19 @@ fn claims() -> Vec<(&'static str, Claim)> {
             radii(r, tiny, true)
         }),
         ("comp_clenshaw", |r, tiny| {
-            // The Chebyshev polynomials of these arguments are binary64 numbers.
             let x = [0.0, 0.5, 1.0, -1.0, 2.0, -3.0][r.below(6)];
             let len = 2 + r.below(12);
-            let c: Vec<f64> = (0..len)
-                .map(|_| match tiny {
-                    true if r.chance(50) => r.tiny(),
-                    true => r.near(-1022, 20),
-                    false => r.near(-3, 20),
-                })
-                .collect();
-            let mut t = vec![1.0, x];
-            while t.len() < len {
-                t.push(2.0 * x * t[t.len() - 1] - t[t.len() - 2]);
-            }
-            let sum = dot_of(&c, &t[..len]);
-            (
-                Box::new(move || {
-                    let (value, bound) = comp_clenshaw(&c, x);
-                    vec![value.to_bits(), bound.to_bits()]
-                }),
-                Box::new(move |e| {
-                    let [value, bound] = [f64::from_bits(e[0]), f64::from_bits(e[1])];
-                    let error = sum.clone().with(-value);
-                    [bound.is_finite(), !error.is_in(-bound, bound)]
-                }),
-            )
+            clenshaw(r, tiny, x, len, false)
+        }),
+        ("comp_clenshaw, small value", |r, tiny| {
+            let x = [0.0, 0.5, 1.0, -1.0, 2.0, -3.0][r.below(6)];
+            let len = 2 + r.below(12);
+            clenshaw(r, tiny, x, len, true)
+        }),
+        ("comp_clenshaw, long, small value", |r, tiny| {
+            let x = [0.5, -0.5, 1.0, -1.0][r.below(4)];
+            let len = 20 + r.below(400);
+            clenshaw(r, tiny, x, len, true)
         }),
         ("proves_positive_definite, singular", |r, tiny| {
             // `M M^T` has no inverse, because `M` has one column less than rows.
@@ -1885,16 +1919,25 @@ fn claims() -> Vec<(&'static str, Claim)> {
                 let x = 0.51 + r.below(400) as f64 / 1024.0;
                 (3, vec![1.0, x, x, x, 1.0, -x, x, -x, 1.0], 0.0)
             };
-            let a: Vec<f64> = a.into_iter().map(of).collect();
+            let (a, shift): (Vec<f64>, f64) = (a.into_iter().map(of).collect(), of(shift));
             (
                 Box::new(move || {
-                    let x = proves_positive_definite(&a[..], n, StorageOrder::RowMajor, of(shift));
+                    let x = proves_positive_definite(&a[..], n, StorageOrder::RowMajor, shift);
                     vec![x.unwrap() as u64]
                 }),
                 Box::new(|x| [true, x[0] == 1]),
             )
         }),
     ]
+}
+
+/// Whether the checks print the numbers of a false statement.
+static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn show(text: impl FnOnce() -> String) {
+    if SHOW.load(std::sync::atomic::Ordering::Relaxed) {
+        println!("    {}", text());
+    }
 }
 
 fn bounds(seed: u64, rounds: usize) {
@@ -1918,6 +1961,11 @@ fn bounds(seed: u64, rounds: usize) {
                     let [spoke, false_] = check(&got);
                     said[i] += spoke as usize;
                     wrong[i] += false_ as usize;
+                    if false_ && i == 0 && wrong[0] == 1 {
+                        SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                        check(&got);
+                        SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if false_ && first.is_empty() {
                         let shown: Vec<String> = got
                             .iter()
@@ -2075,6 +2123,7 @@ mod time {
     }
 
     #[repr(align(16))]
+    #[allow(dead_code)]
     struct Four([u32; 4]);
     /// The sums of these pairs of binary32 numbers are different ones if the thread rounds up, if
     /// it rounds down or towards zero, if it takes a subnormal operand for zero, and if it takes a

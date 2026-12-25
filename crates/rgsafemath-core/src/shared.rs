@@ -134,6 +134,7 @@ pub(crate) fn for_rows<T: Send, S>(
 
 #[cfg(feature = "par")]
 mod team {
+    use crate::environment::in_default;
     use alloc::{boxed::Box, sync::Arc};
     use core::any::Any;
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -222,8 +223,9 @@ mod team {
             self.joined.get_or_init(Instant::now);
             let done = catch_unwind(AssertUnwindSafe(|| {
                 self.ask();
+                // The thread can have the environment of the one that has started the pool.
                 // Safety: the calling thread keeps `work` until this helper has left.
-                unsafe { (self.call)(self.work) }
+                in_default(|| unsafe { (self.call)(self.work) });
             }));
             if let Err(panic) = done {
                 *self.panic.lock().unwrap_or_else(PoisonError::into_inner) = Some(panic);

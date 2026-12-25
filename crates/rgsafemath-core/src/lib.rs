@@ -28,6 +28,7 @@ pub mod dispatch;
 pub mod eft;
 pub mod eig_cert;
 pub mod elem;
+mod environment;
 pub mod exact;
 pub mod frameops;
 pub mod goal_cert;

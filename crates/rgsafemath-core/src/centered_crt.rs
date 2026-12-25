@@ -20,6 +20,7 @@ use crate::dispatch::{
     ExactGemmArm, arm_features, context_features, expect_of_crt, global_dispatcher_observe,
     global_dispatcher_select_for,
 };
+use crate::environment::in_default;
 use crate::exact::{
     DenseResidualError, ExactResidualEngine, Expected, FEW, FULL_BASE, Statistics, certified_ns,
     certified_product, largest, live_operands, run_product, sampled_numbers, scan_ns,
@@ -1720,7 +1721,8 @@ pub fn output_lattice_crt_gemm(
     use_sparse_low_byte: bool,
 ) -> Result<(Vec<f64>, OutputLatticePlan, usize), DenseResidualError> {
     let mut out = vec![0.0; product_shape(a, b, [m, k, n])?];
-    let (plan, channels) = crt_product_into(a, b, [m, k, n], use_sparse_low_byte, &mut out)?;
+    let (plan, channels) =
+        in_default(|| crt_product_into(a, b, [m, k, n], use_sparse_low_byte, &mut out))?;
     Ok((out, plan, channels))
 }
 
@@ -1862,7 +1864,7 @@ pub fn exact_gemm_dispatch_into(
     if out.len() != product_shape(a, b, [m, k, n])? {
         return Err(DenseResidualError::Shape);
     }
-    match backend {
+    in_default(|| match backend {
         ExactGemmSelect::Auto => auto_product_into(a, b, [m, k, n], out),
         ExactGemmSelect::BoundedLimb => {
             exact_product_into(a, b, m, k, n, out, ExactResidualEngine::DeferredDense)
@@ -1876,7 +1878,7 @@ pub fn exact_gemm_dispatch_into(
         ExactGemmSelect::OutputLatticeLowByte => {
             crt_product_into(a, b, [m, k, n], true, out).map(|_| ())
         }
-    }
+    })
 }
 
 /// Exact column-major `A*B` written directly into `out_cm`, with an explicit backend.

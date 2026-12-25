@@ -33,6 +33,7 @@
 
 use crate::cert::decode_f64;
 use crate::eft::two_prod_fma;
+use crate::environment::in_default;
 use crate::exact::{FULL_BASE, FULL_LIMBS, add_shifted, round_signed};
 use crate::lanes::sum::{Acc, dot, per_lane, sum, underflow};
 
@@ -1470,11 +1471,13 @@ fn repro_sum_small_window(xs: &[f64]) -> Option<f64> {
 /// decides most cases. The accumulator adds up the others.
 #[inline]
 pub fn repro_sum(xs: &[f64]) -> f64 {
-    let sum = sum::<true>(xs);
-    match sum.rounded(per_lane(xs.len()), 0.0) {
-        Some(sum) => sum,
-        None => settle_sum(sum, xs),
-    }
+    in_default(|| {
+        let sum = sum::<true>(xs);
+        match sum.rounded(per_lane(xs.len()), 0.0) {
+            Some(sum) => sum,
+            None => settle_sum(sum, xs),
+        }
+    })
 }
 
 /// The sum of `xs` where its certificate leaves the last bit open. For a few numbers of similar
@@ -1658,10 +1661,10 @@ pub fn repro_dot(x: &[f64], y: &[f64]) -> f64 {
     debug_assert_eq!(x.len(), y.len());
     let n = x.len().min(y.len());
     let (x, y) = (&x[..n], &y[..n]);
-    match dot(x, y).rounded(per_lane(n), underflow(n, 0.0)) {
+    in_default(|| match dot(x, y).rounded(per_lane(n), underflow(n, 0.0)) {
         Some(dot) => dot,
         None => accumulated_dot(x, y),
-    }
+    })
 }
 
 /// [`repro_dot`] with the accumulator alone.

@@ -1,0 +1,303 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
+//! The floating-point environment of a thread.
+//!
+//! In the default environment every operation rounds to the nearest number, subnormal numbers
+//! count, and no exception stops the program. Rust code expects that. A program in another
+//! language can change it for its threads: interval arithmetic rounds up or down, fast-math
+//! libraries take subnormal numbers for zeros, and Fortran programs often stop at an overflow.
+//!
+//! The exact functions give the same bits in every environment. They compute in [`in_default`].
+
+use core::hint::black_box;
+
+/// Runs `work` in the default environment, and returns to the one of the thread.
+#[inline(always)]
+pub(crate) fn in_default<R>(work: impl FnOnce() -> R) -> R {
+    let control = register::get();
+    if control == register::DEFAULT {
+        work()
+    } else {
+        between(register::DEFAULT, control, work)
+    }
+}
+
+/// Runs `work` in the environment `during`, and leaves the thread with the environment `after`.
+#[cold]
+#[inline(never)]
+fn between<R>(during: u64, after: u64, work: impl FnOnce() -> R) -> R {
+    /// Changes the environment also after a panic.
+    struct After(u64);
+    impl Drop for After {
+        fn drop(&mut self) {
+            register::set(self.0);
+        }
+    }
+
+    let (mut work, mut result) = (Some(work), None);
+    let mut run = || result = work.take().map(|work| work());
+    // For the compiler, an operation has nothing to do with the register, so it could change
+    // their order. It cannot do that with a call of a function that it does not know.
+    let run: &mut dyn FnMut() = black_box(&mut run);
+    let after = After(after);
+    register::set(during);
+    run();
+    drop(after);
+    result.expect("the work is done")
+}
+
+/// The control bits of MXCSR.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse")
+))]
+mod register {
+    use core::arch::asm;
+
+    /// No exception stops the program, and all other control bits are zero.
+    pub(super) const DEFAULT: u64 = 0x1f80;
+    /// Exceptions that have occurred. They do not change what an operation does.
+    const OCCURRED: u32 = 0x3f;
+
+    #[inline(always)]
+    pub(super) fn get() -> u64 {
+        let mut control = 0_u32;
+        // Safety: the instruction writes four bytes to the address.
+        unsafe {
+            asm!(
+                "stmxcsr [{}]",
+                in(reg) &raw mut control,
+                options(nostack, preserves_flags)
+            );
+        }
+        u64::from(control & !OCCURRED)
+    }
+
+    pub(super) fn set(control: u64) {
+        let control = control as u32;
+        // Safety: the instruction reads four bytes from the address. All bits come from `get`,
+        // or they exist on every CPU.
+        unsafe { asm!("ldmxcsr [{}]", in(reg) &raw const control, options(nostack)) }
+    }
+}
+
+/// The register FPCR.
+#[cfg(target_arch = "aarch64")]
+mod register {
+    use core::arch::asm;
+
+    pub(super) const DEFAULT: u64 = 0;
+
+    #[inline(always)]
+    pub(super) fn get() -> u64 {
+        let control;
+        // Safety: the instruction only reads the register.
+        unsafe {
+            asm!(
+                "mrs {}, fpcr",
+                out(reg) control,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        control
+    }
+
+    pub(super) fn set(control: u64) {
+        // Safety: all bits come from `get`, or they exist on every CPU.
+        unsafe {
+            asm!(
+                "msr fpcr, {}",
+                in(reg) control,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+}
+
+/// WebAssembly has only the default environment. On other CPUs that of the thread stays.
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse"),
+    target_arch = "aarch64"
+)))]
+mod register {
+    pub(super) const DEFAULT: u64 = 0;
+
+    #[inline(always)]
+    pub(super) fn get() -> u64 {
+        DEFAULT
+    }
+
+    pub(super) fn set(_: u64) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::centered_crt::{ExactGemmSelect, exact_gemm_dispatch, output_lattice_crt_gemm};
+    use crate::exact::gemm_exact_residual;
+    use crate::frameops::*;
+    use crate::lanes::packed::testing::Bits;
+    use crate::repro::{repro_dot, repro_sum};
+    use alloc::{vec, vec::Vec};
+
+    /// Environments that differ from the default one.
+    const OTHERS: &[(&str, u64)] = if cfg!(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse")
+    )) {
+        &[
+            ("subnormal numbers are zeros", 0x9fc0),
+            ("down", 0x3f80),
+            ("up", 0x5f80),
+            ("towards zero", 0x7f80),
+            // An invalid operation, a division by zero or an overflow.
+            ("some exceptions stop the program", 0x1900),
+        ]
+    } else if cfg!(target_arch = "aarch64") {
+        &[
+            ("subnormal numbers are zeros", 1 << 24),
+            ("up", 1 << 22),
+            ("down", 2 << 22),
+            ("towards zero", 3 << 22),
+        ]
+    } else {
+        &[]
+    };
+
+    /// The result of `work` in each environment that a caller can have. `work` calls functions of
+    /// this crate, and they have to leave the environment as it is.
+    fn in_every_environment<R>(work: impl Fn() -> R) -> Vec<(&'static str, R)> {
+        let run = |&(name, control): &(&'static str, u64)| {
+            let (result, after) = between(control, register::DEFAULT, || (work(), register::get()));
+            assert_eq!(after, control, "{name}");
+            assert_eq!(register::get(), register::DEFAULT, "{name}");
+            (name, result)
+        };
+        OTHERS.iter().map(run).collect()
+    }
+
+    #[test]
+    fn work_runs_in_the_default_environment() {
+        for (name, control) in in_every_environment(|| in_default(register::get)) {
+            assert_eq!(control, register::DEFAULT, "{name}");
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_panic_does_not_change_the_environment() {
+        let stopped = || {
+            let work = || in_default(|| -> u64 { panic!("no result") });
+            std::panic::catch_unwind(work).is_err()
+        };
+        for (name, stopped) in in_every_environment(stopped) {
+            assert!(stopped, "{name}");
+        }
+    }
+
+    /// `A`, `B` and `C` for a product with these sizes.
+    fn operands(bits: &mut Bits, [m, k, n]: [usize; 3], kind: usize) -> [Vec<f64>; 3] {
+        let two = |exponent: i32| f64::from_bits(((1023 + exponent) as u64) << 52);
+        let mut entry = |of_b: bool, t: usize| match kind {
+            0 => bits.number(3),
+            // Half of the sums lie half way between two numbers.
+            1 => [0.0, 1.0, -1.0, 2.0, 3.0, -5.0, two(53), -two(54)][bits.next() as usize % 8],
+            // All products are of similar size, and every second one has a subnormal factor.
+            _ if of_b => bits.number(3) * if t % 2 == 1 { two(400) } else { 1.0 },
+            _ if t % 2 == 1 => f64::from_bits(bits.next() & (1 << 63 | ((1 << 52) - 1))),
+            _ => bits.number(3) * two(-625),
+        };
+        let a: Vec<f64> = (0..m * k).map(|i| entry(false, i % k)).collect();
+        let b: Vec<f64> = (0..k * n).map(|i| entry(true, i / n)).collect();
+        // Most of a residual cancels.
+        let c = exact_gemm_dispatch(&a, &b, m, k, n, ExactGemmSelect::BoundedLimb).unwrap();
+        [a, b, c]
+    }
+
+    /// The bits of what the exact functions return.
+    fn results([a, b, c]: &[Vec<f64>; 3], [m, k, n]: [usize; 3]) -> Vec<(&'static str, Vec<u64>)> {
+        let mut all = Vec::new();
+        let mut add = |name, numbers: &[f64]| {
+            all.push((
+                name,
+                numbers.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            ));
+        };
+        for (name, backend) in [
+            ("automatic product", ExactGemmSelect::Auto),
+            ("limbs", ExactGemmSelect::BoundedLimb),
+            ("sparse panel", ExactGemmSelect::SparsePanel),
+            ("residues", ExactGemmSelect::OutputLatticeCrt),
+        ] {
+            add(name, &exact_gemm_dispatch(a, b, m, k, n, backend).unwrap());
+        }
+        add(
+            "lattice",
+            &output_lattice_crt_gemm(a, b, m, k, n, true).unwrap().0,
+        );
+        let mut residual = vec![0.0; m * n];
+        gemm_exact_residual(a, b, c, m, k, n, &mut residual).unwrap();
+        add("residual", &residual);
+
+        let len = a.len().min(b.len());
+        let (a, b) = (&a[..len], &b[..len]);
+        add(
+            "sum",
+            &[repro_sum(a), frame_exact_sum(b), frame_exact_mean(a)],
+        );
+        add("dot product", &[repro_dot(a, b)]);
+        let ((v, _), (w, _)) = (a.as_chunks::<3>(), b.as_chunks::<3>());
+        let masses = &a[..v.len()];
+        add("centroid", &frame_exact_centroid(w, masses));
+        add(
+            "covariance",
+            frame_exact_covariance(v, w, masses).as_flattened(),
+        );
+        add("energy", &[frame_exact_kinetic(masses, v)]);
+        add("distance", &[frame_exact_sqdist(v, w)]);
+        all
+    }
+
+    #[test]
+    fn exact_functions_do_not_depend_on_the_environment() {
+        let mut bits = Bits(5);
+        for sizes in [[1, 1, 1], [2, 5, 3], [9, 20, 17], [40, 33, 24]] {
+            for kind in 0..3 {
+                for _ in 0..4 {
+                    let operands = operands(&mut bits, sizes, kind);
+                    let want = results(&operands, sizes);
+                    for (name, got) in in_every_environment(|| results(&operands, sizes)) {
+                        for (got, want) in got.iter().zip(&want) {
+                            assert_eq!(got, want, "{name}, {sizes:?}, kind {kind}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The threads of a pool have the environment of the thread that has started it.
+    #[cfg(feature = "par")]
+    #[test]
+    fn exact_functions_do_not_depend_on_the_environment_of_the_pool() {
+        let mut bits = Bits(6);
+        let sizes = [40, 33, 24];
+        for &(name, control) in OTHERS {
+            let start = move |_| register::set(control);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .start_handler(start);
+            let pool = pool.build().unwrap();
+            for kind in 0..3 {
+                let operands = operands(&mut bits, sizes, kind);
+                let want = results(&operands, sizes);
+                for _ in 0..8 {
+                    let got = pool.install(|| in_default(|| results(&operands, sizes)));
+                    assert_eq!(got, want, "{name}, kind {kind}");
+                }
+            }
+        }
+    }
+}

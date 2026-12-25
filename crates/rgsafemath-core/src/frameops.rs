@@ -21,14 +21,15 @@
 //! that is not finite makes such a result NaN, unless the function says otherwise.
 //!
 //! The functions with `exact` in their name return the exact value, correctly rounded, which
-//! does not depend on the order of the rows either. They run the same sums together with a
-//! bound of the error that is left. If the bound cannot settle the last bit, [`ReproAcc`]
-//! adds the terms without any error. No product may overflow, and bits below `2^-1074` do
-//! not count.
+//! does not depend on the order of the rows or on the floating-point environment of the
+//! thread. They run the same sums together with a bound of the error that is left. If the
+//! bound cannot settle the last bit, [`ReproAcc`] adds the terms without any error. No
+//! product may overflow, and bits below `2^-1074` do not count.
 
 use core::cell::LazyCell;
 
 use crate::eft::two_prod_fma;
+use crate::environment::in_default;
 use crate::lanes::Lanes;
 use crate::lanes::packed::{Eight, Four, Job, dispatch};
 use crate::lanes::sum::{Acc, ONE_BY_ONE, left_out, per_lane, sum, underflow};
@@ -79,7 +80,7 @@ pub fn frame_exact_sum(x: &[f64]) -> f64 {
 /// The exact sum, correctly rounded, over the count.
 #[must_use]
 pub fn frame_exact_mean(x: &[f64]) -> f64 {
-    frame_exact_sum(x) / count(x.len())
+    in_default(|| frame_exact_sum(x) / count(x.len()))
 }
 
 /// `sum_i w_i r_i`.
@@ -173,10 +174,12 @@ pub fn frame_centroid(r: &[Row], w: &[f64]) -> Row {
 pub fn frame_exact_centroid(r: &[Row], w: &[f64]) -> Row {
     let n = r.len();
     assert_eq!(n, w.len(), "frame_exact_centroid: slice lengths differ");
-    let sums = dispatch(Centroid::<true> { r, w });
-    let tiny = underflow(n, 0.0);
-    let ordinary = LazyCell::new(|| ordinary(&[r.as_flattened(), w]));
-    settle(sums, n, tiny, &|| *ordinary, &|d, i| [w[i], r[i][d]])
+    in_default(|| {
+        let sums = dispatch(Centroid::<true> { r, w });
+        let tiny = underflow(n, 0.0);
+        let ordinary = LazyCell::new(|| ordinary(&[r.as_flattened(), w]));
+        settle(sums, n, tiny, &|| *ordinary, &|d, i| [w[i], r[i][d]])
+    })
 }
 
 /// `H[j][k] = sum_i w_i a_i[j] b_i[k]`, where the rows are taken relative to the two centers
@@ -390,12 +393,14 @@ pub fn frame_exact_covariance(a: &[Row], b: &[Row], w: &[f64]) -> [[f64; 3]; 3] 
         "frame_exact_covariance: slice lengths differ"
     );
     let centers = [[0.0; 3]; 2];
-    let (sums, third) = dispatch(Covariance::<false, true> { a, b, w, centers });
-    let [[h00, h01, h02], [h10, h11, h12], [h20, h21, h22]] = sums;
-    let sums = [h00, h01, h02, h10, h11, h12, h20, h21, h22];
-    let ordinary = LazyCell::new(|| ordinary(&[a.as_flattened(), b.as_flattened(), w]));
-    let h = settle(sums, n, underflow(n, third), &|| *ordinary, &|jk, i| {
-        [w[i], a[i][jk / 3], b[i][jk % 3]]
+    let h = in_default(|| {
+        let (sums, third) = dispatch(Covariance::<false, true> { a, b, w, centers });
+        let [[h00, h01, h02], [h10, h11, h12], [h20, h21, h22]] = sums;
+        let sums = [h00, h01, h02, h10, h11, h12, h20, h21, h22];
+        let ordinary = LazyCell::new(|| ordinary(&[a.as_flattened(), b.as_flattened(), w]));
+        settle(sums, n, underflow(n, third), &|| *ordinary, &|jk, i| {
+            [w[i], a[i][jk / 3], b[i][jk % 3]]
+        })
     });
     [[h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6], h[7], h[8]]]
 }
@@ -569,21 +574,23 @@ pub fn frame_exact_kinetic(m: &[f64], v: &[Row]) -> f64 {
     const HALVES: f64 = 2.0 * f64::MIN_POSITIVE;
     let n = m.len();
     assert_eq!(n, v.len(), "frame_exact_kinetic: slice lengths differ");
-    let (sum, third) = dispatch(SignedKinetic::<true> { m, v });
-    if let Some(twice) = sum.rounded(per_lane(n), underflow(3 * n, third))
-        && (HALVES..=f64::MAX).contains(&twice.abs())
-    {
-        return 0.5 * twice;
-    }
-    let v = v.as_flattened();
-    settle_open(sum, 3 * n, &|| ordinary(&[m, v]), &|i| {
-        let (m, v) = (m[i / 3], v[i]);
-        // If both are below `HALVES`, no bit of the product counts.
-        if m.abs() >= HALVES {
-            [v, v, 0.5 * m]
-        } else {
-            [0.5 * v, v, m]
+    in_default(|| {
+        let (sum, third) = dispatch(SignedKinetic::<true> { m, v });
+        if let Some(twice) = sum.rounded(per_lane(n), underflow(3 * n, third))
+            && (HALVES..=f64::MAX).contains(&twice.abs())
+        {
+            return 0.5 * twice;
         }
+        let v = v.as_flattened();
+        settle_open(sum, 3 * n, &|| ordinary(&[m, v]), &|i| {
+            let (m, v) = (m[i / 3], v[i]);
+            // If both are below `HALVES`, no bit of the product counts.
+            if m.abs() >= HALVES {
+                [v, v, 0.5 * m]
+            } else {
+                [0.5 * v, v, m]
+            }
+        })
     })
 }
 
@@ -755,12 +762,14 @@ fn rmsd_scaled(a: &[f64], b: &[f64], sum: f64) -> f64 {
 pub fn frame_exact_sqdist(a: &[Row], b: &[Row]) -> f64 {
     let n = a.len();
     assert_eq!(n, b.len(), "frame_exact_sqdist: slice lengths differ");
-    let sum = dispatch(ExactSquaredDistance { a, b });
-    let (a, b) = (a.as_flattened(), b.as_flattened());
-    match sum.rounded(per_lane(n), underflow(3 * n, 0.0)) {
-        Some(sum) => sum,
-        None => settle_open(sum, 3 * n, &|| a == b, &|i| [a[i] - b[i]; 2]),
-    }
+    in_default(|| {
+        let sum = dispatch(ExactSquaredDistance { a, b });
+        let (a, b) = (a.as_flattened(), b.as_flattened());
+        match sum.rounded(per_lane(n), underflow(3 * n, 0.0)) {
+            Some(sum) => sum,
+            None => settle_open(sum, 3 * n, &|| a == b, &|i| [a[i] - b[i]; 2]),
+        }
+    })
 }
 
 /// `out_i = (m_i - from) R + to` for eight rows or more.

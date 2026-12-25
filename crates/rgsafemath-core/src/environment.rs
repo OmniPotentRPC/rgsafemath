@@ -282,7 +282,10 @@ mod tests {
         // The first numbers of the operands, in symmetric matrices.
         let size = m.min(n);
         let symmetric = |entries: &[f64]| -> Vec<f64> {
-            let entry = |i| entries[(i / size).min(i % size) * size + (i / size).max(i % size)];
+            let entry = |i: usize| {
+                let (row, column) = (i / size, i % size);
+                entries[row.min(column) * size + row.max(column)]
+            };
             (0..size * size).map(entry).collect()
         };
         let (left, right) = (symmetric(c), symmetric(&product));

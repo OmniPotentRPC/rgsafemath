@@ -478,6 +478,29 @@ def test_a_compensated_sum_keeps_an_infinity():
     assert sm.dot2(np.array([big, 1.0]), np.array([2.0, 1.0])) == np.inf
 
 
+def test_a_compensated_sum_survives_an_overflow_on_the_way():
+    big = float(np.finfo(np.float64).max)
+    term = -3.5594711432566133e307
+    for n in (2, 3, 7, 8, 15, 16, 33):
+        ones = np.ones(n)
+        for i in range(n):
+            x = np.zeros(n)
+            x[i], x[i - 1] = term, big
+            if n > 3:
+                x[i - 2], x[i - 3] = big, -big
+            assert sm.sum2(x) == term + big
+            assert sm.sum_k(x, 3) == term + big
+            assert sm.fab_sum(x, 4) == term + big
+            assert sm.dot_k(x, ones, 3) == term + big
+            assert sm.comp_horner(x, 1.0) == term + big
+            for a, b in ((x, ones), (x / 512, 512 * ones)):
+                assert sm.dot2(a, b) == term + big
+                assert sm.dot2_dekker(a, b) == term + big
+                assert sm.gemv_dot2(a[None, :], b)[0] == term + big
+                assert sm.gemm_dot2(a[None, :], b[:, None])[0, 0] == term + big
+    assert sm.sum2(np.array([big, big, -big])) == big
+
+
 def _bits(value: float) -> int:
     return int(np.array(value, dtype=np.float64).view(np.uint64))
 

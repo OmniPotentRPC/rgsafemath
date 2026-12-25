@@ -172,7 +172,7 @@ fn add_exact_prod<const N: usize>(acc: &mut [u64; N], a: f64, b: f64, base: i32)
 /// `m_a * m_b` is split into two 53-bit chunks so each chunk times `m_c`
 /// fits in a signed 128-bit word (`53 + 53 = 106`).
 #[inline]
-fn add_exact_triple(acc: &mut [u64; TRIPLE_LIMBS], a: f64, b: f64, c: f64) {
+pub(crate) fn add_exact_triple(acc: &mut [u64; TRIPLE_LIMBS], a: f64, b: f64, c: f64) {
     add_exact_triple_exp(acc, a, b, c, 0);
 }
 

@@ -349,6 +349,46 @@ fn a_sum_that_is_not_finite_is_an_infinity_in_every_mode() {
     }
 }
 
+/// Terms, products and running sums that overflow, where the result does not.
+#[test]
+fn a_finite_sum_survives_an_overflow_on_the_way() {
+    use rgsafemath_core::binary128::{dot, norm2, sum};
+    let power = |k: i32| Binary128::from_bits(0, ((16383 + k) as u64) << 48);
+    let most = Binary128::from_bits(u64::MAX, 0x7ffe_ffff_ffff_ffff);
+    let half = most * power(-1);
+    for n in [4, 9, 4 * 4096] {
+        let ones = vec![Binary128::ONE; n];
+        for place in [0, n / 3, n - 3] {
+            let mut xs = vec![Binary128::ZERO; n];
+            xs[place..place + 3].copy_from_slice(&[most, half, most.neg()]);
+            // Every product of these overflows.
+            let up: Vec<_> = xs.iter().map(|&x| x * power(-1)).collect();
+            let two = vec![power(1); n];
+            let long: Vec<_> = xs.iter().map(|&x| x * power(-9000)).collect();
+            let far = vec![power(9000); n];
+            for arith in [Arith::Correct, Arith::Approximate, Arith::TowardZero] {
+                for &threads in thread_counts() {
+                    let mut o = opts(Acc::Compensated, threads);
+                    o.arith = arith as u32;
+                    let what = format!("{arith:?}, {n} at {place}, {threads} threads");
+                    assert_eq!(sum(&xs, o), half, "{what}");
+                    assert_eq!(dot(&xs, &ones, o), half, "{what}");
+                    assert_eq!(dot(&up, &two, o), half, "{what}");
+                    assert_eq!(dot(&long, &far, o), half, "{what}");
+                    let mut legs = vec![Binary128::ZERO; n];
+                    legs[place] = Binary128::from_f64(3.0) * power(16380);
+                    legs[place + 1] = Binary128::from_f64(4.0) * power(16380);
+                    let want = Binary128::from_f64(5.0) * power(16380);
+                    assert_eq!(norm2(&legs, o), want, "{what}");
+                    let over = norm2(&vec![most; n], o);
+                    let largest = arith == Arith::TowardZero;
+                    assert_eq!(over, if largest { most } else { Binary128::INFINITY });
+                }
+            }
+        }
+    }
+}
+
 fn decimal_times_pow5(mut digits: Vec<u8>, k: usize) -> String {
     for _ in 0..k {
         let mut carry = 0u32;

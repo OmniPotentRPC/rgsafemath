@@ -267,15 +267,10 @@ impl<E: Eight, const CERT: bool> Acc<E, CERT> {
 }
 
 impl<const CERT: bool> Acc<f64, CERT> {
-    /// The compensated sum, or that of plain arithmetic where the sum is not finite. The
-    /// errors of such a sum are no numbers.
+    /// The rounded sum and the sum of its errors.
     #[inline(always)]
-    pub(crate) fn value_or_plain(self) -> f64 {
-        if self.s.is_finite() {
-            self.value()
-        } else {
-            self.s
-        }
+    pub(crate) fn parts(self) -> (f64, f64) {
+        (self.s, self.c)
     }
 }
 
@@ -706,7 +701,7 @@ mod tests {
         for x in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
             let sum = Acc::<f64, true>::new(1.0).add(x).add(2.0);
             assert_eq!(sum.rounded(3, 0.0), None);
-            let (got, want) = (sum.value_or_plain(), 1.0 + x + 2.0);
+            let (got, want) = (sum.parts().0, 1.0 + x + 2.0);
             assert!(got == want || (got.is_nan() && want.is_nan()));
         }
         let over = Acc::<f64, true>::new(f64::MAX).add(f64::MAX).add(-f64::MAX);

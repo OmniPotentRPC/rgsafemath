@@ -18,7 +18,9 @@ They also build on Rump :cite:`rumpUltimatelyFastAccurate2009`.
 Dual SIMD accumulators run 16 ``f64`` lanes on AVX-512F and 8 on AVX2+FMA.
 One Google Highway source covers SSE2 to AVX-512, NEON and SVE.
 Lanes merge via exact ``Sum2::merge``, hiding instruction latency.
-An infinite term or an overflow gives the infinity of plain arithmetic.
+A term or a running sum may overflow although the sum itself is finite.
+The kernel then takes the exact sum and rounds it once.
+An infinite term, or a sum out of range, gives the infinity of plain arithmetic.
 106-bit compensated reductions beat scalar uncompensated loops by 3--4x.
 
 Without hardware FMA, ``exact_fma_ro`` uses Boldo--Melquiond round-to-odd.

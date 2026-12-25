@@ -17,8 +17,10 @@
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 
-use crate::eft::{compensated, two_sum, unit_roundoff};
+use crate::eft::{two_sum, unit_roundoff};
+use crate::repro::repro_dot;
 use crate::shared::for_rows;
+use crate::wide_sum::exact_sum_of;
 
 /// Accurate reconstructs the binary64 product. Certified additionally attaches
 /// an entrywise outward-rounded absolute forward-error bound.
@@ -539,8 +541,12 @@ pub fn ozaki2_gemm_into(
         }
     }
 
-    // Finalize multi-chunk compensation and preserve IEEE-754 non-finite entries.
-    if any_nonfinite || num_chunks > 1 {
+    // Finalize multi-chunk compensation and preserve IEEE-754 non-finite entries. A product or a
+    // running sum may overflow where the entry does not.
+    let overflow = out_val
+        .iter()
+        .fold(false, |found, v| found | !v.is_finite());
+    if any_nonfinite || num_chunks > 1 || overflow {
         for i in 0..m {
             for j in 0..n {
                 let idx = i * n + j;
@@ -558,11 +564,19 @@ pub fn ozaki2_gemm_into(
                         };
                     }
                 } else if num_chunks > 1 {
-                    let sum = compensated(out_val[idx], comp[idx]);
+                    let sum = out_val[idx] + comp[idx];
                     out_val[idx] = sum;
                     if certified && let Some(ref mut bmat) = out_bound {
                         let sum_round = ((u * sum.abs()).next_up() * (num_chunks as f64)).next_up();
                         bmat[idx] = (bmat[idx] + sum_round).next_up();
+                    }
+                }
+                if !out_val[idx].is_finite() && !(row_nonfinite[i] || col_nonfinite[j]) {
+                    let terms = (0..k).map(|t| [a[i * k + t], b[t * n + j], 1.0]);
+                    let (value, bound) = rounded_once(exact_sum_of(terms));
+                    out_val[idx] = value;
+                    if certified && let Some(ref mut bmat) = out_bound {
+                        bmat[idx] = bound;
                     }
                 }
             }
@@ -1284,6 +1298,9 @@ pub fn ozaki2_dot(x: &[f64], y: &[f64], mode: OzakiMode) -> (f64, Option<f64>, u
         let unit = div_pow2_nearest(cint, 2 * SIGMA);
         let prod = (unit * row_scale) * col_scale;
         let value = prod + 0.0;
+        if !value.is_finite() {
+            return exact_dot(x, y, mode, n_primes);
+        }
         let bound = matches!(mode, OzakiMode::Certified).then(|| {
             let conv = (k as f64 * per_term).next_up();
             let outer = (row_scale * col_scale).next_up();
@@ -1327,7 +1344,10 @@ pub fn ozaki2_dot(x: &[f64], y: &[f64], mode: OzakiMode) -> (f64, Option<f64>, u
         chunk_start = chunk_end;
     }
 
-    let sum = compensated(value, comp);
+    let sum = value + comp;
+    if !sum.is_finite() {
+        return exact_dot(x, y, mode, total_moduli);
+    }
     value = sum;
     if let Some(bmat) = bound.as_mut() {
         let sum_round = ((u * sum.abs()).next_up() * (num_chunks as f64)).next_up();
@@ -1335,6 +1355,20 @@ pub fn ozaki2_dot(x: &[f64], y: &[f64], mode: OzakiMode) -> (f64, Option<f64>, u
     }
 
     (value, bound, total_moduli)
+}
+
+/// The result of [`ozaki2_dot`] where a product or a running sum overflowed.
+#[cold]
+#[inline(never)]
+fn exact_dot(x: &[f64], y: &[f64], mode: OzakiMode, moduli: usize) -> (f64, Option<f64>, usize) {
+    let (value, bound) = rounded_once(repro_dot(x, y));
+    let bound = matches!(mode, OzakiMode::Certified).then_some(bound);
+    (value, bound, moduli)
+}
+
+/// A value that is the exact one rounded once, and a bound of its error.
+fn rounded_once(value: f64) -> (f64, f64) {
+    (value, (unit_roundoff() * value.abs()).next_up())
 }
 
 /// Nearest binary64 value of `n / 2^shift`, ties to even.

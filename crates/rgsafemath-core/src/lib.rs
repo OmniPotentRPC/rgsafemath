@@ -49,6 +49,7 @@ pub mod spd;
 pub mod special;
 pub mod statistics;
 pub mod tuned_profiles;
+mod wide_sum;
 
 /// The former name of [`frameops::frame_kinetic`].
 #[doc(hidden)]

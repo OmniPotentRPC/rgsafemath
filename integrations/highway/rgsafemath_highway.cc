@@ -137,9 +137,17 @@ static inline void ScalarTwoSum(double a, double b, double &s, double &e) {
   e = (a - (s - bb)) + (b - bb);
 }
 
-// `sum + comp`, or `sum` alone where it is not finite, as in `Sum2::value`.
-static inline double Compensated(double sum, double comp) {
-  return std::isfinite(sum) ? sum + comp : sum;
+// `sum + comp`. Where a term or a running sum overflowed, the C ABI function returns the exact
+// sum, rounded once.
+static inline double FinishSum(double sum, double comp, const double *xs, size_t n) {
+  const double value = sum + comp;
+  return std::isfinite(value) ? value : rgsafemath_sum2(xs, n);
+}
+
+static inline double FinishDot(double sum, double comp, const double *x, const double *y,
+                               size_t n) {
+  const double value = sum + comp;
+  return std::isfinite(value) ? value : rgsafemath_dot2(x, y, n);
 }
 
 static inline void ScalarMergeSum2(double &s0, double &c0, double s1, double c1) {
@@ -242,7 +250,7 @@ double Sum2Impl(const double *xs, size_t n) {
       sum = ts;
       comp += te;
     }
-    return Compensated(sum, comp);
+    return FinishSum(sum, comp, xs, n);
   }
 
   const size_t g8 = 8 / N;
@@ -264,7 +272,7 @@ double Sum2Impl(const double *xs, size_t n) {
     sum = ts;
     comp += te;
   }
-  return Compensated(sum, comp);
+  return FinishSum(sum, comp, xs, n);
 }
 
 double Dot2Impl(const double *x, const double *y, size_t n) {
@@ -327,7 +335,7 @@ double Dot2Impl(const double *x, const double *y, size_t n) {
       sum = ts;
       comp += te + pr.lo;
     }
-    return Compensated(sum, comp);
+    return FinishDot(sum, comp, x, y, n);
   }
 
   const size_t g8 = 8 / N;
@@ -352,7 +360,7 @@ double Dot2Impl(const double *x, const double *y, size_t n) {
     sum = ts;
     comp += te + pr.lo;
   }
-  return Compensated(sum, comp);
+  return FinishDot(sum, comp, x, y, n);
 #endif
 }
 

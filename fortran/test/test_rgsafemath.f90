@@ -50,7 +50,15 @@ program test_rgsafemath
       ieee_is_nan(dot_k(xs, ys, 3)) .or. ieee_is_nan(sum_k(xs, 3))) then
     error stop "a compensated sum lost an infinity"
   end if
-  xs(2) = 1.0_wp
+
+  ! The error of the last addition overflows, and the sum does not.
+  xs(1:2) = [-3.5594711432566133e307_wp, huge(1.0_wp)]
+  if (sum2(xs(1:2)) /= xs(1) + xs(2) .or. dot2(xs(1:2), [1.0_wp, 1.0_wp]) /= xs(1) + xs(2) .or. &
+      sum_k(xs(1:2), 3) /= xs(1) + xs(2) .or. &
+      dot_k(xs(1:2), [1.0_wp, 1.0_wp], 3) /= xs(1) + xs(2)) then
+    error stop "a compensated sum of large numbers failed"
+  end if
+  xs(1:2) = [1.0e16_wp, 1.0_wp]
 
   call ozaki2_dot(xs, ys, val, bnd, ierr)
   if (ierr /= 0 .or. abs(val - 7.0_wp) > bnd) then

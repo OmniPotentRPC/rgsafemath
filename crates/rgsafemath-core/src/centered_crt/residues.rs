@@ -1474,7 +1474,7 @@ mod tests {
                 _ => bits >> 12,
             };
             let magnitude = ((field + next() % fields) << 52) | fraction;
-            if next() % zeros == 0 {
+            if next().is_multiple_of(zeros) {
                 0.0
             } else {
                 f64::from_bits(magnitude | (bits << 63))

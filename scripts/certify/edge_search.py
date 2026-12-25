@@ -131,14 +131,31 @@ class Outside(Exception):
     """The function has no value at these arguments. The kernel has to return NaN."""
 
 
+class Undecided(Exception):
+    """Two intervals that have to be compared have common numbers."""
+
+
 def enclose(f: Callable, *x: float) -> tuple[arb, ...]:
     """Intervals for the results of `f(x)` with a relative width below 2^-90."""
     for ctx.prec in PRECISIONS:
-        y = f(*map(arb, x))
+        try:
+            y = f(*map(arb, x))
+        except Undecided:
+            continue
         y = y if isinstance(y, tuple) else (y,)
-        if all(v.is_finite() and (v.is_zero() or v.rel_accuracy_bits() >= 90) for v in y):
+        if all(map(narrow, y)):
             return y
     raise Unresolved
+
+
+def narrow(y: arb) -> bool:
+    return y.is_finite() and (y.is_zero() or y.rel_accuracy_bits() >= 90)
+
+
+def at_least(x: arb, y: arb) -> bool:
+    if not (x >= y or x < y):
+        raise Undecided
+    return x >= y
 
 
 def last_place(y: arb) -> int:
@@ -320,31 +337,53 @@ def givens(f: arb, g: arb) -> tuple[arb, arb, arb]:
 def nearest(y: arb) -> float:
     """The binary64 number next to `y`, the even one of two."""
     man, exp = y.mid().man_exp()
-    man, drop = int(man), max(last_place(y) - int(exp), 0)
-    kept, rest = abs(man) >> drop, abs(man) & ((1 << drop) - 1)
+    drop = max(last_place(y) - int(exp), 0)
+    kept, rest = divmod(abs(int(man)), 1 << drop)
     kept += (2 * rest, kept & 1) > (1 << drop, 0) if drop else 0
     e = int(exp) + drop
-    if kept.bit_length() + e > 1024:
-        return math.copysign(math.inf, man)
-    return math.copysign(
-        math.ldexp(kept, e) if e < 900 else math.ldexp(kept, e - 60) * 2.0**60, man
-    )
+    size = math.ldexp(kept, e) if kept.bit_length() + e <= 1024 else math.inf
+    return -size if man < 0 else size
+
+
+def regularized_beta(x: arb, a: arb, b: arb) -> arb:
+    """`I_x(a, b)`. Arb can take minutes for an `x` above 1/2, and it has no value for some tiny
+    `a`. There the result is one minus the other tail, whose series is fast."""
+    y = x.beta_lower(a, b, regularized=True) if x < 0.5 else arb.nan()
+    return y if narrow(y) else 1 - (1 - x).beta_lower(b, a, regularized=True)
 
 
 def beta_tails(a: arb, b: arb, x: arb, y: arb) -> tuple[arb, arb]:
     """`I_x(a, b)` and `I_y(b, a)`. The smaller one of `x` and `y` is exact."""
     x, y = (x, 1 - x) if x <= y else (1 - y, y)
-    return x.beta_lower(a, b, regularized=True), y.beta_lower(b, a, regularized=True)
+    return regularized_beta(x, a, b), regularized_beta(y, b, a)
+
+
+def gamma_series(a: arb, x: arb) -> arb:
+    """The lower tail `P(a, x)` from its power series. When each term is less than half of the
+    one before, the terms left out add up to less than the last one."""
+    term = total = arb(1)
+    for k in itertools.count(1):
+        term *= x / (a + k)
+        total += term
+        if x / (a + k + 1) < 0.5 and term < total * arb(2) ** -ctx.prec:
+            break
+    return (a * x.log() - x - (a + 1).lgamma()).exp() * (total + term * arb(0.5, 0.5))
 
 
 def gamma_tails(a: arb, x: arb) -> tuple[arb, arb]:
-    return x.gamma_lower(a, regularized=1), x.gamma_upper(a, regularized=1)
+    """`P(a, x)` and `Q(a, x)`. With many bits `gamma_lower` of Arb takes seconds and does not
+    get more accurate, so the lower tail has two other forms."""
+    upper = x.gamma_upper(a, regularized=1)
+    lower = 1 - upper
+    if not narrow(lower):
+        lower = gamma_series(a, x)
+    return lower, upper if narrow(upper) else 1 - lower
 
 
 def student_t_sf(t: arb, nu: arb) -> arb:
     if t == 0:
         return arb(0.5)
-    tail = (nu / (nu + t * t)).beta_lower(nu / 2, arb(0.5), regularized=True) / 2
+    tail = regularized_beta(nu / (nu + t * t), nu / 2, arb(0.5)) / 2
     return tail if t > 0 else 1 - tail
 
 
@@ -358,13 +397,13 @@ def beta_quantile(a: arb, b: arb, p: arb, q: arb) -> tuple[arb, arb]:
         # Right if the quantile is below half of the smallest number
         half = arb(2) ** -1075
         if x == 0.0:
-            right = half.beta_lower(a, b, regularized=True) >= p
+            right = at_least(regularized_beta(half, a, b), p)
         else:
-            right = half.beta_lower(b, a, regularized=True) >= 1 - p
+            right = at_least(regularized_beta(half, b, a), 1 - p)
         least = below_everything() if right else arb(2) ** -1074
         return (least, 1 - least) if x == 0.0 else (1 - least, least)
     x, y = (arb(x), 1 - arb(x)) if x <= y else (1 - arb(y), arb(y))
-    tail = x.beta_lower(a, b, regularized=True)
+    tail = regularized_beta(x, a, b)
     density = (a * x.log() + b * y.log() - ln_beta(a, b)).exp()
     odds = x / y * ((p / tail).log() * tail / density).exp()
     return odds / (1 + odds), 1 / (1 + odds)
@@ -381,15 +420,16 @@ def student_t_quantile(p: arb, nu: arb) -> arb:
 def student_t_root(t: arb, q: arb, nu: arb) -> arb:
     """The number with the probability `q` above it, for a `t` next to it."""
     if not t.is_finite():
-        largest = arb(2) ** 1024 - arb(2) ** 970
-        return largest if student_t_sf(largest, nu) >= q else arb(0)
+        # Right if the quantile rounds to infinity
+        limit = arb(2) ** 1024 - arb(2) ** 970
+        return limit if at_least(student_t_sf(limit, nu), q) else arb(0)
     tail = student_t_sf(t, nu)
     s = nu + t * t
     density = ((nu / 2) * (nu / s).log() + (t * t / s).log() / 2 - ln_beta(nu / 2, arb(0.5))).exp()
     if q < arb(0.25):
         return t * ((tail / q).log() * tail / density).exp()
     # Next to 1/2 the distance to it keeps the digits.
-    middle = (t * t / s).beta_lower(arb(0.5), nu / 2, regularized=True) / 2
+    middle = regularized_beta(t * t / s, arb(0.5), nu / 2) / 2
     return t * ((arb(0.5) - q - middle) / density).exp()
 
 
@@ -619,7 +659,7 @@ def ln_gamma_zeros() -> list[float]:
     """The last number before each zero of `ln|Gamma|` between -40 and -2."""
 
     def sign(x: float) -> bool:
-        return bool(enclose(ln_gamma, x) > 0)
+        return bool(enclose(ln_gamma, x)[0] > 0)
 
     zeros = []
     for n in range(2, 40):
@@ -659,7 +699,8 @@ def probability_points() -> Iterator[float]:
     yield from (1.0 - 2.0**-k for k in range(1, 54))
     yield from (0.5 + s * 2.0**-k for k in range(2, 55) for s in (1, -1))
     yield from lattice(1 / 1024, 1 / 1024, 1023 / 1024)
-    yield from around([0.075, 0.925, 0.25, 0.75, 0.5, math.exp(-25.0)], near=300)
+    limits = around([0.075, 0.925, 0.25, 0.75, 0.5, math.exp(-25.0)], near=300)
+    yield from (x for x in limits if x < 1.0)
 
 
 def log1mexp_points() -> Iterator[float]:
@@ -670,10 +711,15 @@ def log1mexp_points() -> Iterator[float]:
 
 
 def log_sinh_points() -> Iterator[float]:
-    yield from binades(TINY)
-    yield from lattice(1 / 256, 1 / 256, 24.0)
     ln2 = math.log(2.0)
-    yield from around([23.0, 0.5, 0.85, 0.92, math.asinh(1.0), ln2, ln2 / 2])
+    limits = around([23.0, 0.5, 0.85, 0.92, ln2, ln2 / 2])
+    points = itertools.chain(binades(TINY), lattice(1 / 256, 1 / 256, 24.0), limits)
+    yield from (x for x in points if not 0.85 < x < 0.92)
+
+
+def log_sinh_zero() -> Iterator[float]:
+    yield from around([math.asinh(1.0)])
+    yield from uniform(0.85, 0.92, 20000)
 
 
 def asinc_points() -> Iterator[float]:
@@ -744,6 +790,7 @@ ONE = {
     ),
     "log1mexp": Kernel(value("log1mexp"), log1mexp, log1mexp_points, 0.502),
     "log_sinh_positive": Kernel(value("log_sinh_positive"), log_sinh, log_sinh_points, 0.501),
+    "log_sinh_positive near its zero": Kernel(value("log_sinh_positive"), log_sinh, log_sinh_zero),
 }
 
 # ============================================================================
@@ -1068,7 +1115,7 @@ def measure(name: str, points: list, keep: int) -> Result:
             place = max(map(last_place, exact)) if kernel.joint else None
             error = max(ulp_error(y, z, place) for y, z in zip(got, exact, strict=True))
             if kernel.beside and math.isfinite(error):
-                error = max(0.0, error - kernel.beside / 2.0 ** last_place(exact[0]))
+                error = max(0.0, error - math.ldexp(kernel.beside, -last_place(exact[0])))
             shown = " ".join(z.str(40, radius=False) for z in exact)
         entry = (error, x, got, shown)
         if len(result.worst) < keep:
@@ -1108,7 +1155,7 @@ def main() -> int:
             if over or unresolved or different:
                 failed.append(name)
             print(
-                f"{name:26} inputs {len(points):8} largest {largest:.6g} stated {stated}"
+                f"{name:31} inputs {len(points):8} largest {largest:.6g} stated {stated}"
                 f" wrong {sum(p.wrong for p in parts)} outside {sum(p.outside for p in parts)}"
                 f" unresolved {len(unresolved)} slice differs {len(different)}"
                 f" {time.monotonic() - started:.0f} s{'  ABOVE' if over else ''}",

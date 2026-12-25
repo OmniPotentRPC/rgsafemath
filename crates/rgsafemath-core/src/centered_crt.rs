@@ -2141,7 +2141,8 @@ fn auto_product_into(
     }
     let started = Clock::start();
     if is_clear(sizes, sample, certified) {
-        return fastest_product((a, b), sizes, Err(sample), None, started, out);
+        let known = Err((sample, certified));
+        return fastest_product((a, b), sizes, known, None, started, out);
     }
     let statistics = Statistics::new((a, b), (k, n))?;
     if statistics.is_zero() {
@@ -2171,31 +2172,32 @@ fn is_clear(_: [usize; 3], _: [f64; 2], _: f64) -> bool {
 
 /// `A B` for more than one inner index.
 ///
-/// `known` has the statistics of the operands, which then have at least one nonzero product, or
-/// what [`sampled_numbers`] tells of them. The dispatcher chooses the arm that is likely to be the
-/// fastest one, and learns how long it took since `started`. `tile` is the plan of the product, if
-/// there is one already.
+/// `known` has the statistics of the operands, which then have at least one nonzero product. Or it
+/// has what [`sampled_numbers`] tells of them, and the time that follows for certificates. The
+/// dispatcher chooses the arm that is likely to be the fastest one, and learns how long it took
+/// since `started`. `tile` is the plan of the product, if there is one already.
 #[cfg(feature = "std")]
 fn fastest_product(
     (a, b): (&[f64], &[f64]),
     sizes: [usize; 3],
-    known: Result<&Statistics, [f64; 2]>,
+    known: Result<&Statistics, ([f64; 2], f64)>,
     tile: Option<Tile>,
     started: Clock,
     out: &mut [f64],
 ) -> Result<(), DenseResidualError> {
     let [m, k, n] = sizes;
     // A sample does not tell the width of the lattice. Then no CRT arm takes part.
-    let (numbers, bits, (channels, low_byte)) = match known {
+    let (numbers, certified, bits, (channels, low_byte)) = match known {
         Ok(statistics) => {
-            let bits = statistics.lattice().1 as u32;
             let numbers = statistics.numbers().map(|count| count as f64);
-            (numbers, bits, channels_for_bits(bits).unwrap_or_default())
+            let bits = statistics.lattice().1 as u32;
+            let channels = channels_for_bits(bits).unwrap_or_default();
+            (numbers, certified_ns(sizes, numbers, None), bits, channels)
         }
-        Err(sample) => (sample, 0, (0, false)),
+        Err((sample, certified)) => (sample, certified, 0, (0, false)),
     };
     let phi = context_features(m, k, n, numbers[0] as usize, bits, channels);
-    let mut phis = arm_features(phi, certified_ns(sizes, numbers, None));
+    let mut phis = arm_features(phi, certified);
     if channels > 0 {
         expect_of_crt(&mut phis, residues::expected_ns(sizes, channels));
     }
@@ -2228,7 +2230,7 @@ fn fastest_product(
 fn fastest_product(
     (a, b): (&[f64], &[f64]),
     sizes: [usize; 3],
-    known: Result<&Statistics, [f64; 2]>,
+    known: Result<&Statistics, ([f64; 2], f64)>,
     _: Option<Tile>,
     _: Clock,
     out: &mut [f64],

@@ -1,16 +1,17 @@
 // MIT License
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
-//! Times every exact-GEMM arm over tile shapes and operand widths.
+//! Times every exact-GEMM arm and the automatic choice over tile shapes and operand widths.
 //!
 //! `cargo run --release --features par --example exact_gemm_arms` prints the table that
 //! `scripts/fit_dispatch_prior.py` turns into the cold-start costs of the dispatcher.
 //! Times are the shortest of several runs, in nanoseconds. A product that is too wide for the
-//! CRT basis has no channels, and its CRT arms are not timed.
+//! CRT basis has no channels, and its CRT arms are not timed. The dispatcher forgets what it
+//! learned before each run, so the last column has the time of its first choice.
 
 use rgsafemath_core::{
-    ExactGemmSelect, exact_gemm_dispatch_into, ldexp_f64, output_lattice_crt_gemm,
-    plan_output_lattice,
+    ExactGemmSelect, exact_gemm_dispatch_into, global_dispatcher_reset, ldexp_f64,
+    output_lattice_crt_gemm, plan_output_lattice,
 };
 use std::time::Instant;
 
@@ -53,11 +54,13 @@ const OPERANDS: [(u32, i32, f64); 14] = [
     (53, 10, 0.03),
 ];
 
-const ARMS: [ExactGemmSelect; 4] = [
-    ExactGemmSelect::BoundedLimb,
-    ExactGemmSelect::SparsePanel,
-    ExactGemmSelect::OutputLatticeCrt,
-    ExactGemmSelect::OutputLatticeLowByte,
+/// Each one, and whether it needs channels.
+const ARMS: [(ExactGemmSelect, bool); 5] = [
+    (ExactGemmSelect::BoundedLimb, false),
+    (ExactGemmSelect::SparsePanel, false),
+    (ExactGemmSelect::OutputLatticeCrt, true),
+    (ExactGemmSelect::OutputLatticeLowByte, true),
+    (ExactGemmSelect::Auto, false),
 ];
 
 fn next(state: &mut u64) -> u64 {
@@ -89,6 +92,7 @@ fn shortest_ns(mut run: impl FnMut()) -> u128 {
     let start = Instant::now();
     let (mut best, mut runs) = (u128::MAX, 0);
     loop {
+        global_dispatcher_reset();
         let t = Instant::now();
         run();
         best = best.min(t.elapsed().as_nanos());
@@ -103,7 +107,8 @@ fn shortest_ns(mut run: impl FnMut()) -> u128 {
 fn main() {
     let mut state = 88_172_645_463_325_252;
     println!(
-        "m\tk\tn\tbits\tspread\tdensity\twidth\tchannels\tactive\tlimb\tsparse\tcrt\tlow_byte"
+        "m\tk\tn\tbits\tspread\tdensity\twidth\tchannels\tactive\
+         \tlimb\tsparse\tcrt\tlow_byte\tauto"
     );
     for (m, k, n) in SHAPES {
         for kind in OPERANDS {
@@ -115,9 +120,9 @@ fn main() {
             let (width, active) = (plan.bit_width, plan.active_products);
             print!("{m}\t{k}\t{n}\t{bits}\t{spread}\t{density}\t{width}\t{channels}\t{active}");
             let mut out = vec![0.0; m * n];
-            for (i, arm) in ARMS.into_iter().enumerate() {
+            for (arm, needs_channels) in ARMS {
                 let run = || exact_gemm_dispatch_into(&a, &b, m, k, n, arm, &mut out).unwrap();
-                let runs = i < 2 || channels > 0;
+                let runs = channels > 0 || !needs_channels;
                 let ns = if runs { shortest_ns(run) } else { 0 };
                 print!("\t{ns}");
             }

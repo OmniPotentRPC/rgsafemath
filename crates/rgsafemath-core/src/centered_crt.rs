@@ -18,8 +18,13 @@
 use crate::cert::{decode_f64, exact_dot_f64, round_dyadic_limbs};
 use crate::dispatch::ExactGemmArm;
 #[cfg(feature = "std")]
-use crate::dispatch::context_features;
-use crate::exact::{DenseResidualError, ExactResidualEngine, Expected};
+use crate::dispatch::{ArmFeatures, arm_features, context_features};
+#[cfg(feature = "std")]
+use crate::exact::certified_product_ns;
+use crate::exact::{
+    DenseResidualError, ExactResidualEngine, Expected, FEW, Statistics, certified_product,
+    live_operands, run_product,
+};
 use alloc::{vec, vec::Vec};
 
 /// Pairwise-coprime moduli shared with the Q16.112 GPU/CPU Ozaki-II sequence.
@@ -1127,7 +1132,8 @@ pub struct OutputLatticePlan {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExactGemmSelect {
     /// Bit-exact engine with the lowest expected time for these operands, see
-    /// [`output_lattice_exact_gemm`].
+    /// [`output_lattice_exact_gemm`]. At most 16 outputs, or products with a single inner index,
+    /// take the same way in all of them, and then nothing is asked or timed.
     Auto,
     /// Deferred-carry dense bounded-limb product.
     BoundedLimb,
@@ -1313,6 +1319,14 @@ fn odd_lattice_channel_count(bound: &[u64; 8], saturated: bool, bit_width: u32) 
     let twice = limbs8_shl1(bound)?;
     let channels = ODD_LATTICE_PRODUCTS.partition_point(|prod| limbs8_cmp(prod, &twice).is_le());
     (channels < ODD_LATTICE_PRODUCTS.len()).then_some(channels)
+}
+
+/// [`odd_lattice_channel_count`] for sums below `2^bits`, and zero if there are none.
+#[cfg(feature = "std")]
+fn channels_for_bits(bits: u32) -> usize {
+    let mut bound = [0; 8];
+    let fits = limbs8_add_u128_shl(&mut bound, 1, bits);
+    odd_lattice_channel_count(&bound, !fits, bits + 1).unwrap_or(0)
 }
 
 /// Bit length of twice the bound, or 4096 for a saturated one.
@@ -2328,14 +2342,7 @@ pub fn exact_gemm_dispatch_into(
         return Err(DenseResidualError::Shape);
     }
     match backend {
-        ExactGemmSelect::Auto => {
-            let plan = plan_output_lattice(a, b, m, k, n)?;
-            if plan.active_products == 0 {
-                out.fill(0.0);
-                return Ok(());
-            }
-            execute_planned_product_into(a, b, m, k, n, &plan, out)
-        }
+        ExactGemmSelect::Auto => auto_product_into(a, b, [m, k, n], out),
         ExactGemmSelect::BoundedLimb => {
             exact_product_into(a, b, m, k, n, out, ExactResidualEngine::DeferredDense)
         }
@@ -2379,7 +2386,11 @@ pub fn exact_gemm_dispatch(
     backend: ExactGemmSelect,
 ) -> Result<Vec<f64>, DenseResidualError> {
     match backend {
-        ExactGemmSelect::Auto => output_lattice_exact_gemm(a, b, m, k, n).map(|(v, _)| v),
+        ExactGemmSelect::Auto => {
+            let mut out = vec![0.0; m.checked_mul(n).ok_or(DenseResidualError::Shape)?];
+            auto_product_into(a, b, [m, k, n], &mut out)?;
+            Ok(out)
+        }
         ExactGemmSelect::BoundedLimb => {
             exact_product(a, b, m, k, n, ExactResidualEngine::DeferredDense)
         }
@@ -2529,6 +2540,9 @@ pub fn output_lattice_integer_from_residues(
 /// the elapsed time is reported back. Without `std`, the arm is
 /// [`OutputLatticePlan::recommended_backend`]. Every arm rounds once, to
 /// nearest even, so the bits match [`exact_gemm_dispatch`].
+///
+/// On a CPU with a fused multiply-add, [`ExactGemmArm::BoundedLimb`] first computes all outputs
+/// with twice the working precision. The limbs then add up those that this did not decide.
 pub fn output_lattice_exact_gemm(
     a: &[f64],
     b: &[f64],
@@ -2577,6 +2591,83 @@ fn monotonic_elapsed_ns(started: Option<std::time::Instant>) -> u128 {
     started.map(|start| start.elapsed().as_nanos()).unwrap_or(0)
 }
 
+/// `A B` for [`ExactGemmSelect::Auto`]. One pass over the operands serves the dispatcher and the
+/// engine.
+fn auto_product_into(
+    a: &[f64],
+    b: &[f64],
+    sizes: [usize; 3],
+    out: &mut [f64],
+) -> Result<(), DenseResidualError> {
+    let [m, k, n] = sizes;
+    if m.checked_mul(k) != Some(a.len())
+        || k.checked_mul(n) != Some(b.len())
+        || m.checked_mul(n) != Some(out.len())
+    {
+        return Err(DenseResidualError::Shape);
+    }
+    if k <= 1 || out.len() <= FEW {
+        if certified_product(a, b, sizes, out)? {
+            return Ok(());
+        }
+        return exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto);
+    }
+    #[cfg(feature = "std")]
+    let started = monotonic_start();
+    if let Some((a, b, k)) = live_operands(a, b, sizes)? {
+        return auto_product_into(&a, &b, [m, k, n], out);
+    }
+    let statistics = Statistics::new((a, b), (k, n))?;
+    if statistics.is_zero() {
+        out.fill(0.0);
+        return Ok(());
+    }
+    #[cfg(feature = "std")]
+    {
+        let bits = statistics.lattice().1 as u32;
+        let channels = channels_for_bits(bits);
+        let phis = exact_product_features(sizes, statistics.products(), bits, channels);
+        let low_byte = || {
+            let plan = plan_output_lattice(a, b, m, k, n);
+            plan.is_ok_and(|plan| prefers_sparse_low_byte(a, b, m, k, n, &plan))
+        };
+        let arm = crate::dispatch::global_dispatcher_select_for(phis, channels > 0, low_byte);
+        match arm {
+            ExactGemmArm::BoundedLimb => {
+                if !certified_product(a, b, sizes, out)? {
+                    let dense = ExactResidualEngine::DeferredDense;
+                    run_product((a, b), sizes, &statistics, dense, out);
+                }
+            }
+            ExactGemmArm::SparsePanel => {
+                let sparse = ExactResidualEngine::SparseOuter;
+                run_product((a, b), sizes, &statistics, sparse, out);
+            }
+            ExactGemmArm::OutputLatticeCrt | ExactGemmArm::OutputLatticeLowByte => {
+                execute_exact_arm_into(a, b, m, k, n, arm, out)?;
+            }
+        }
+        let phi = phis[arm.index()];
+        crate::dispatch::global_dispatcher_observe(arm, phi, monotonic_elapsed_ns(started));
+    }
+    #[cfg(not(feature = "std"))]
+    run_product((a, b), sizes, &statistics, ExactResidualEngine::Auto, out);
+    Ok(())
+}
+
+/// What the dispatcher learns from about a product, for each arm.
+#[cfg(feature = "std")]
+fn exact_product_features(
+    sizes: [usize; 3],
+    active_products: usize,
+    bit_width: u32,
+    channels: usize,
+) -> ArmFeatures {
+    let [m, k, n] = sizes;
+    let phi = context_features(m, k, n, active_products, bit_width, channels);
+    arm_features(phi, certified_product_ns(sizes, active_products as f64))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_planned_product_into(
     a: &[f64],
@@ -2593,12 +2684,14 @@ fn execute_planned_product_into(
             odd_lattice_channel_count(&plan.bound_limbs, plan.bound_saturated, plan.bit_width)
                 .unwrap_or(0);
         let crt_eligible = channels > 0;
-        let phi = context_features(m, k, n, plan.active_products, plan.bit_width, channels);
-        let arm = crate::dispatch::global_dispatcher_select_for(phi, crt_eligible, || {
+        let phis =
+            exact_product_features([m, k, n], plan.active_products, plan.bit_width, channels);
+        let arm = crate::dispatch::global_dispatcher_select_for(phis, crt_eligible, || {
             prefers_sparse_low_byte(a, b, m, k, n, plan)
         });
         let started = monotonic_start();
         execute_exact_arm_into(a, b, m, k, n, arm, out)?;
+        let phi = phis[arm.index()];
         crate::dispatch::global_dispatcher_observe(arm, phi, monotonic_elapsed_ns(started));
         Ok(())
     }
@@ -2631,6 +2724,9 @@ fn execute_exact_arm_into(
 ) -> Result<(), DenseResidualError> {
     match arm {
         ExactGemmArm::BoundedLimb => {
+            if certified_product(a, b, [m, k, n], out)? {
+                return Ok(());
+            }
             exact_product_into(a, b, m, k, n, out, ExactResidualEngine::DeferredDense)
         }
         ExactGemmArm::SparsePanel => {

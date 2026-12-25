@@ -28,6 +28,11 @@ use crate::shared::{for_rows, threads};
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::hint::select_unpredictable;
 
+mod certified;
+#[cfg(feature = "std")]
+pub(crate) use certified::expected_ns as certified_product_ns;
+pub(crate) use certified::product as certified_product;
+
 pub(crate) const FULL_LIMBS: usize = 67;
 pub(crate) const FULL_BASE: i32 = -2148;
 
@@ -303,30 +308,93 @@ fn rows_of_b(b: &[f64], n: usize, groups: &mut [Group]) {
     for_rows(groups, each, SCAN_NS * b.len() as f64, || (), block);
 }
 
-/// The columns of `A` and the rows of `B`, or, for few outputs, each operand as a whole.
-fn statistics(
-    (a, b): (&[f64], &[f64]),
-    (k, n): (usize, usize),
+/// What one pass over the operands of a product finds.
+pub(crate) struct Statistics {
+    /// There are at most [`FEW`] outputs, and one set for each operand as a whole.
     few: bool,
-    columns_a: &mut [Group],
-    rows_b: &mut [Group],
-) -> Bounds {
-    if few {
-        columns_a[0] = scan::whole(a);
-        rows_b[0] = scan::whole(b);
-    } else {
-        columns_of_a(a, k, columns_a);
-        rows_of_b(b, n, rows_b);
-    }
-    scan::bounds(columns_a, rows_b)
+    one: [Group; 2],
+    /// Takes the place of `one` if there are more outputs. The columns of `A` come first, and
+    /// then the rows of `B`.
+    many: Vec<Group>,
+    bounds: Bounds,
+    /// Inner indices whose products can add up to an output.
+    pairs: u64,
 }
 
-/// Exponent of the unit and width in bits of a lattice for the products of `pairs` inner indices
-/// and for their sums.
-fn lattice(bounds: &Bounds, pairs: u64) -> (i32, i32) {
-    let base = bounds.bottom - 2046;
-    let log2_ceil = (u64::BITS - (pairs - 1).leading_zeros()) as i32;
-    (base, bounds.top - 2044 + log2_ceil - base)
+impl Statistics {
+    /// For `k` inner indices, `n` columns of `B` and at least one output. Fails if an entry is
+    /// not finite.
+    #[inline]
+    pub(crate) fn new(
+        (a, b): (&[f64], &[f64]),
+        (k, n): (usize, usize),
+    ) -> Result<Self, DenseResidualError> {
+        Self::with((a, b), (k, n), a.len() / k * n <= FEW)
+    }
+
+    #[inline]
+    fn with(
+        (a, b): (&[f64], &[f64]),
+        (k, n): (usize, usize),
+        few: bool,
+    ) -> Result<Self, DenseResidualError> {
+        let (mut one, mut many) = ([Group::EMPTY; 2], Vec::new());
+        let bounds = if few {
+            one = [scan::whole(a), scan::whole(b)];
+            scan::bounds(&one[..1], &one[1..])
+        } else {
+            let sets = k.div_ceil(4);
+            many.resize(2 * sets, Group::EMPTY);
+            let (columns_a, rows_b) = many.split_at_mut(sets);
+            columns_of_a(a, k, columns_a);
+            rows_of_b(b, n, rows_b);
+            scan::bounds(columns_a, rows_b)
+        };
+        if !bounds.finite {
+            return Err(DenseResidualError::NonFinite);
+        }
+        let pairs = if few && bounds.pairs != 0 {
+            k as u64
+        } else {
+            bounds.pairs
+        };
+        Ok(Self {
+            few,
+            one,
+            many,
+            bounds,
+            pairs,
+        })
+    }
+
+    /// The columns of `A` and the rows of `B`.
+    fn groups(&self) -> (&[Group], &[Group]) {
+        let groups = if self.few {
+            &self.one[..]
+        } else {
+            &self.many[..]
+        };
+        groups.split_at(groups.len() / 2)
+    }
+
+    /// Whether every product is zero.
+    pub(crate) fn is_zero(&self) -> bool {
+        self.pairs == 0
+    }
+
+    /// Nonzero products of more than [`FEW`] outputs.
+    #[cfg(feature = "std")]
+    pub(crate) fn products(&self) -> usize {
+        self.bounds.products as usize
+    }
+
+    /// Exponent of the unit and width in bits of a lattice for all products and for their sums.
+    /// There must be a nonzero product.
+    pub(crate) fn lattice(&self) -> (i32, i32) {
+        let base = self.bounds.bottom - 2046;
+        let log2_ceil = (u64::BITS - (self.pairs - 1).leading_zeros()) as i32;
+        (base, self.bounds.top - 2044 + log2_ceil - base)
+    }
 }
 
 /// Exponents of the units for a column of `A` and for the row of `B` that it meets. Every entry
@@ -352,6 +420,38 @@ const FAR: i32 = 1 << 20;
 /// first one can be too small by one.
 fn reach(set: Option<Fields>) -> [i32; 2] {
     set.map_or([FAR, -FAR], |set| [set.least.max(1), set.top.max(1)])
+}
+
+/// Both operands of a product and its number of inner indices.
+type Operands = (Vec<f64>, Vec<f64>, usize);
+
+/// The operands without the inner indices that meet only zeros in the smaller one. Nothing if
+/// these are less than half of all. Fails if an entry is not finite.
+pub(crate) fn live_operands(
+    a: &[f64],
+    b: &[f64],
+    [m, k, n]: [usize; 3],
+) -> Result<Option<Operands>, DenseResidualError> {
+    let Some(live) = live_indices(a, b, k, n, m * n <= FEW) else {
+        return Ok(None);
+    };
+    if !(is_finite(a) && is_finite(b)) {
+        return Err(DenseResidualError::NonFinite);
+    }
+    let mut live_a = Vec::with_capacity(m * live.len());
+    for row in a.chunks_exact(k) {
+        live_a.extend(live.iter().map(|&t| row[t]));
+    }
+    let mut live_b = Vec::with_capacity(live.len() * n);
+    for &t in &live {
+        live_b.extend_from_slice(&b[t * n..][..n]);
+    }
+    Ok(Some((live_a, live_b, live.len())))
+}
+
+/// Whether all entries are finite. Without an early return this takes a fraction of the time.
+fn is_finite(entries: &[f64]) -> bool {
+    entries.iter().fold(true, |all, x| all & x.is_finite())
 }
 
 /// Inner indices with a nonzero entry in the smaller operand, if they are at most half of all.
@@ -871,12 +971,10 @@ struct Tile<'a> {
     n: usize,
     /// Flips the signs of `A` if it is the sign bit.
     flip: u64,
-    bounds: &'a Bounds,
-    /// There are at most [`FEW`] outputs, and one set of statistics for each operand.
-    few: bool,
+    statistics: &'a Statistics,
     /// The packed engine runs, not the dense one.
     packed: bool,
-    /// See [`lattice`].
+    /// See [`Statistics::lattice`].
     lattice: (i32, i32),
     /// Expected time in nanoseconds.
     ns: f64,
@@ -1047,7 +1145,8 @@ impl Tile<'_> {
 
     /// `reach_b(t)` is the [`reach`] of row `t` of `B`.
     fn dense_wide(&self, reach_b: impl Fn(usize) -> [i32; 2] + Sync, out: &mut [f64]) {
-        let normal_a = !self.bounds.tiny && self.bounds.entries == self.a.len() as u64;
+        let bounds = &self.statistics.bounds;
+        let normal_a = !bounds.tiny && bounds.entries == self.a.len() as u64;
         let prepare = |i: usize, row: &mut Vec<Decoded>| {
             let (mut first, mut last) = (FAR, -FAR);
             let entries = self.row_a(i).iter().enumerate();
@@ -1181,9 +1280,13 @@ impl Tile<'_> {
         for_rows(out, n, self.ns, PackedRow::default, row);
     }
 
-    /// Computes all outputs from the statistics of the columns of `A` and of the rows of `B`.
-    fn run(&self, columns_a: &[Group], rows_b: &[Group], out: &mut [f64]) {
-        let (few, packed, (base, bits)) = (self.few, self.packed, self.lattice);
+    /// Computes all outputs.
+    fn run(&self, out: &mut [f64]) {
+        let (columns_a, rows_b) = self.statistics.groups();
+        let Statistics {
+            few, ref bounds, ..
+        } = *self.statistics;
+        let (packed, (base, bits)) = (self.packed, self.lattice);
         let mut fields_b = scan::fields(rows_b);
         if bits > 126 {
             if few {
@@ -1207,8 +1310,8 @@ impl Tile<'_> {
             many.as_mut_slice()
         };
         let (scales_a, scales_b) = scales.split_at_mut(sets);
-        let bottom = self.bounds.bottom;
-        if !self.bounds.tiny && scan::scales(columns_a, rows_b, bottom, scales_a, scales_b) {
+        let bottom = bounds.bottom;
+        if !bounds.tiny && scan::scales(columns_a, rows_b, bottom, scales_a, scales_b) {
             let scales = (scales_a.as_flattened(), scales_b.as_flattened());
             return if few {
                 let (a, b) = (scales.0[0], scales.1[0]);
@@ -1272,7 +1375,7 @@ impl Expected {
 
 /// With this many outputs, one set of statistics for each operand is enough. More of them would
 /// cost more than the loops can save, and the dense engine is always the better one.
-const FEW: usize = 16;
+pub(crate) const FEW: usize = 16;
 
 /// Which exact residual engine `gemm_exact_residual_engine` must run.
 ///
@@ -1348,12 +1451,12 @@ fn gemm_exact_core(
     {
         return Err(DenseResidualError::Shape);
     }
-    // Without an early return this takes a fraction of the time.
-    let finite = |xs: &[f64]| xs.iter().fold(true, |all, x| all & x.is_finite());
-    let c_is_finite = c.is_none_or(finite);
+    if !c.is_none_or(is_finite) {
+        return Err(DenseResidualError::NonFinite);
+    }
     let flip = if negate_a { SIGN } else { 0 };
     if k <= 1 || out.is_empty() {
-        if !(finite(a) && finite(b) && c_is_finite) {
+        if !(is_finite(a) && is_finite(b)) {
             return Err(DenseResidualError::NonFinite);
         }
         if k == 0 || out.is_empty() {
@@ -1363,46 +1466,34 @@ fn gemm_exact_core(
         }
         return Ok(());
     }
-    let few = mn <= FEW;
-    if let Some(live) = live_indices(a, b, k, n, few) {
-        if !(finite(a) && finite(b) && c_is_finite) {
-            return Err(DenseResidualError::NonFinite);
-        }
-        let mut live_a = Vec::with_capacity(m * live.len());
-        for row in a.chunks_exact(k) {
-            live_a.extend(live.iter().map(|&t| row[t]));
-        }
-        let mut live_b = Vec::with_capacity(live.len() * n);
-        for &t in &live {
-            live_b.extend_from_slice(&b[t * n..][..n]);
-        }
-        let k = live.len();
-        return gemm_exact_core(&live_a, &live_b, c, negate_a, m, k, n, out, engine);
+    if let Some((a, b, k)) = live_operands(a, b, [m, k, n])? {
+        return gemm_exact_core(&a, &b, c, negate_a, m, k, n, out, engine);
     }
-
-    // The statistics of `A` and `B` include the test for finite entries.
-    let sets = if few { 1 } else { k.div_ceil(4) };
-    let (mut one, mut many) = ([Group::EMPTY; 2], Vec::new());
-    let groups = if few {
-        one.as_mut_slice()
-    } else {
-        many.resize(2 * sets, Group::EMPTY);
-        many.as_mut_slice()
-    };
-    let (columns_a, rows_b) = groups.split_at_mut(sets);
-    let bounds = statistics((a, b), (k, n), few, columns_a, rows_b);
-    if !(bounds.finite && c_is_finite) {
-        return Err(DenseResidualError::NonFinite);
-    }
-    if bounds.pairs == 0 {
+    let statistics = Statistics::new((a, b), (k, n))?;
+    if statistics.is_zero() {
         copy_c(c, out);
-        return Ok(());
+    } else {
+        run_engine((a, b, c), flip, [m, k, n], &statistics, engine, out);
     }
+    Ok(())
+}
 
-    let (base, bits) = lattice(&bounds, if few { k as u64 } else { bounds.pairs });
-    let narrow = bits <= 126;
+/// `C - A*B` for at least one nonzero product. `flip` is the sign bit if `A` changes its sign, or
+/// zero.
+fn run_engine(
+    (a, b, c): (&[f64], &[f64], Option<&[f64]>),
+    flip: u64,
+    [m, k, n]: [usize; 3],
+    statistics: &Statistics,
+    engine: ExactResidualEngine,
+    out: &mut [f64],
+) {
+    let Statistics {
+        few, ref bounds, ..
+    } = *statistics;
+    let lattice = statistics.lattice();
     let (products, entries) = (bounds.products as f64, bounds.entries as f64);
-    let expected = Expected::new([m, k, n], products, entries, narrow);
+    let expected = Expected::new([m, k, n], products, entries, lattice.1 <= 126);
     let packed = !few
         && match engine {
             ExactResidualEngine::Auto => expected.packed <= expected.dense,
@@ -1421,14 +1512,23 @@ fn gemm_exact_core(
         k,
         n,
         flip,
-        bounds: &bounds,
-        few,
+        statistics,
         packed,
-        lattice: (base, bits),
+        lattice,
         ns: expected.common + work,
     };
-    tile.run(columns_a, rows_b, out);
-    Ok(())
+    tile.run(out);
+}
+
+/// `A*B` for more than one inner index and at least one nonzero product.
+pub(crate) fn run_product(
+    (a, b): (&[f64], &[f64]),
+    sizes: [usize; 3],
+    statistics: &Statistics,
+    engine: ExactResidualEngine,
+    out: &mut [f64],
+) {
+    run_engine((a, b, None), SIGN, sizes, statistics, engine, out);
 }
 
 /// Same contract as [`gemm_exact_residual`], with an explicit dense or sparse engine.
@@ -1596,28 +1696,24 @@ mod tests {
         // `COLUMN_BLOCK`.
         let long = [(1, 2111, 23), (3, 509, 23), (23, 2111, 1)];
         for (m, k, n) in [(3, 37, 5), (5, 37, 4)].into_iter().chain(long) {
-            let few = m * n <= FEW;
             for (kind_a, kind_b) in kinds {
                 let mut a = operand(&mut next, m * k, kind_a, 51);
                 let mut b = operand(&mut next, k * n, kind_b, 51);
                 a.chunks_exact_mut(k).for_each(|row| row[5] = 0.0);
                 b[3 * n..4 * n].fill(0.0);
 
-                let sets = if few { 1 } else { k.div_ceil(4) };
-                let mut columns_a = vec![Group::EMPTY; sets];
-                let mut rows_b = columns_a.clone();
-                let bounds = statistics((&a, &b), (k, n), few, &mut columns_a, &mut rows_b);
-                assert!(bounds.finite);
-                let (_, bits) = lattice(&bounds, if few { k as u64 } else { bounds.pairs });
+                let statistics = Statistics::new((&a, &b), (k, n)).unwrap();
+                let (_, bits) = statistics.lattice();
                 let narrow = bits <= 126;
-                let mut to_a = vec![[0.0; 4]; sets];
+                let (columns_a, rows_b) = statistics.groups();
+                let mut to_a = vec![[0.0; 4]; columns_a.len()];
                 let mut to_b = to_a.clone();
-                let low = bounds.bottom;
+                let low = statistics.bounds.bottom;
                 let short = narrow
-                    && !bounds.tiny
-                    && scan::scales(&columns_a, &rows_b, low, &mut to_a, &mut to_b);
+                    && !statistics.bounds.tiny
+                    && scan::scales(columns_a, rows_b, low, &mut to_a, &mut to_b);
                 let many = k > 4 * (bits as usize / 64 + 1);
-                seen.push((few, narrow, short, many));
+                seen.push((m * n <= FEW, narrow, short, many));
 
                 // From entries of C below all products to entries above most of them.
                 for low in [-1100, -80, 0, 700] {
@@ -1911,8 +2007,13 @@ mod tests {
                     k,
                     n,
                     flip: 0,
-                    bounds: &Bounds::default(),
-                    few: false,
+                    statistics: &Statistics {
+                        few: false,
+                        one: [Group::EMPTY; 2],
+                        many: Vec::new(),
+                        bounds: Bounds::default(),
+                        pairs: 0,
+                    },
                     packed: true,
                     lattice: (0, 0),
                     ns: 0.0,
@@ -1965,18 +2066,17 @@ mod tests {
         ];
         for (a, b, k, all_short) in cases {
             let n = b.len() / k;
-            let mut columns_a = vec![Group::EMPTY; k.div_ceil(4)];
-            let mut rows_b = columns_a.clone();
-            let bounds = statistics((a, b), (k, n), false, &mut columns_a, &mut rows_b);
-            let (base, bits) = lattice(&bounds, bounds.pairs);
+            let statistics = Statistics::with((a, b), (k, n), false).unwrap();
+            let (base, bits) = statistics.lattice();
             assert!(bits <= 126, "{a:?} {b:?} {bits}");
+            let (columns_a, rows_b) = statistics.groups();
             let mut to_a = vec![[0.0; 4]; columns_a.len()];
             let mut to_b = to_a.clone();
-            let low = bounds.bottom;
-            let short =
-                !bounds.tiny && scan::scales(&columns_a, &rows_b, low, &mut to_a, &mut to_b);
+            let low = statistics.bounds.bottom;
+            let short = !statistics.bounds.tiny
+                && scan::scales(columns_a, rows_b, low, &mut to_a, &mut to_b);
             assert_eq!(short, all_short, "{a:?} {b:?}");
-            let sets = scan::fields(&columns_a).zip(scan::fields(&rows_b));
+            let sets = scan::fields(columns_a).zip(scan::fields(rows_b));
             for (t, (column, row)) in sets.take(k).enumerate() {
                 let (unit_a, unit_b) = units(column, row, base);
                 let entries_a = a.iter().skip(t).step_by(k);

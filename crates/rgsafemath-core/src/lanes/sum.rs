@@ -286,17 +286,44 @@ impl<const CERT: bool> Acc<f64, CERT> {
     }
 }
 
-impl Acc<f64, true> {
-    /// The exact sum, correctly rounded, unless it is zero or the certificate of this module
-    /// fails. `terms` bounds the number of terms in a lane, and `tiny` is an [`underflow`].
+impl<L: Lanes> Acc<L, true> {
+    /// Both ends of the interval that the certificate of this module gives, rounded. If they are
+    /// the same number and not zero, it is the exact sum, correctly rounded. `terms` bounds the
+    /// number of terms in a lane, and `tiny` is an [`underflow`].
     #[inline(always)]
-    pub(crate) fn rounded(self, terms: usize, tiny: f64) -> Option<f64> {
+    pub(crate) fn ends(self, terms: usize, tiny: f64) -> [L; 2] {
         const U: f64 = f64::EPSILON / 2.0;
         // Four units more than the errors need cover the rounding of this function.
         let units = (terms as f64 + 16.0) * (1.0 + 1.0 / 1024.0);
-        let bound = units * U * self.g + tiny;
-        let low = self.s + (self.c - bound);
-        let high = self.s + (self.c + bound);
+        let bound = L::splat(units * U) * self.g + L::splat(tiny);
+        [self.s + (self.c - bound), self.s + (self.c + bound)]
+    }
+}
+
+impl<E: Eight> Acc<E, true> {
+    /// [`Acc::is_zero`] for each lane.
+    #[inline(always)]
+    pub(crate) fn zeros(self) -> [bool; 8] {
+        let mut parts = [[0.0; 8]; 3];
+        self.s.store(&mut parts[0]);
+        self.c.store(&mut parts[1]);
+        self.g.store(&mut parts[2]);
+        let mut zeros = [true; 8];
+        for part in parts {
+            for (zero, x) in zeros.iter_mut().zip(part) {
+                *zero &= x == 0.0;
+            }
+        }
+        zeros
+    }
+}
+
+impl Acc<f64, true> {
+    /// The exact sum, correctly rounded, unless it is zero or the certificate of this module
+    /// fails, see [`Acc::ends`].
+    #[inline(always)]
+    pub(crate) fn rounded(self, terms: usize, tiny: f64) -> Option<f64> {
+        let [low, high] = self.ends(terms, tiny);
         (low == high && low != 0.0).then_some(low)
     }
 
@@ -444,6 +471,37 @@ pub(crate) fn dot(x: &[f64], y: &[f64]) -> Acc<f64, true> {
     dispatch(Dot(x, y))
 }
 
+/// Whether any two factors of a dot product are both no zeros.
+#[derive(Clone, Copy)]
+struct HasProduct<'a>(&'a [f64], &'a [f64]);
+
+impl Job for HasProduct<'_> {
+    type Out = bool;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> bool {
+        let Self(x, y) = self;
+        for (x, y) in x.chunks(64).zip(y.chunks(64)) {
+            let mut any = 0;
+            for (x, y) in x.iter().zip(y) {
+                // Shifts leave out the sign. This does not depend on how the CPU compares
+                // subnormal numbers.
+                any |= u64::from((x.to_bits() << 1 != 0) & (y.to_bits() << 1 != 0));
+            }
+            if any != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Whether `x . y` has a product of two numbers that are not zero. Only then can the exact sum
+/// be anything but zero.
+#[inline(always)]
+pub(crate) fn has_product(x: &[f64], y: &[f64]) -> bool {
+    dispatch(HasProduct(x, y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,6 +606,30 @@ mod tests {
                 if let Some(got) = dot(x, y).rounded(per_lane(n), underflow(n, 0.0)) {
                     assert_eq!(got.to_bits(), want.to_bits(), "{n} products");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_product_of_two_numbers_is_found_at_any_place() {
+        let tiny = f64::from_bits(1);
+        for n in [0, 1, 7, 8, 9, 63, 64, 65, 130] {
+            let (mut x, mut y) = (alloc::vec![0.0; n], alloc::vec![-0.0; n]);
+            for i in 0..n {
+                (x[i], y[i]) = if i % 2 == 0 { (1.0, -0.0) } else { (0.0, tiny) };
+            }
+            let on_all = |x: &[f64], y: &[f64], want: bool| {
+                assert_eq!(has_product(x, y), want);
+                for (isa, got) in on_every_isa(HasProduct(x, y)) {
+                    assert_eq!(got, want, "{isa}, {n} products");
+                }
+            };
+            on_all(&x, &y, false);
+            for i in 0..n {
+                let before = (x[i], y[i]);
+                (x[i], y[i]) = (-tiny, tiny);
+                on_all(&x, &y, true);
+                (x[i], y[i]) = before;
             }
         }
     }

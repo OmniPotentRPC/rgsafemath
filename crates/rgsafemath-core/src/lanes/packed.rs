@@ -32,11 +32,16 @@ pub(crate) trait Four: Lanes {
     fn split(packed: [Self; 3]) -> [Self; 4];
     /// Lane `j` of vector `k` becomes lane `k` of vector `j`.
     fn transpose(m: [Self; 4]) -> [Self; 4];
+    /// `self` in the lanes where `other` is the same number. The others become the NaN with all
+    /// bits set, and the second result tells whether there are any.
+    fn agree(self, other: Self) -> (Self, bool);
 }
 
 /// Eight lanes. The methods act as those of [`Four`] with the same names.
 pub(crate) trait Eight: Lanes {
     type Half: Four;
+    /// How many of these vectors the registers hold.
+    const REGISTERS: usize;
     fn load(from: &[f64; 8]) -> Self;
     fn store(self, to: &mut [f64; 8]);
     /// The first and the last four lanes.
@@ -44,6 +49,7 @@ pub(crate) trait Eight: Lanes {
     fn thrice(self) -> [Self; 3];
     fn columns(packed: [Self; 3]) -> [Self; 3];
     fn packed(columns: [Self; 3]) -> [Self; 3];
+    fn agree(self, other: Self) -> (Self, bool);
 
     /// Eight rows in packed form.
     #[inline(always)]
@@ -86,6 +92,7 @@ static LAST: [[f64; 8]; 8] = {
 
 impl<F: Four> Eight for Pair<F> {
     type Half = F;
+    const REGISTERS: usize = 8;
     #[inline(always)]
     fn load(from: &[f64; 8]) -> Self {
         let (v, _) = from.as_chunks();
@@ -118,6 +125,11 @@ impl<F: Four> Eight for Pair<F> {
         let [a, b, c] = F::packed([x.0, y.0, z.0]);
         let [d, e, f] = F::packed([x.1, y.1, z.1]);
         [Self(a, b), Self(c, d), Self(e, f)]
+    }
+    #[inline(always)]
+    fn agree(self, other: Self) -> (Self, bool) {
+        let ((a, p), (b, q)) = (self.0.agree(other.0), self.1.agree(other.1));
+        (Self(a, b), p | q)
     }
 }
 
@@ -204,6 +216,18 @@ impl Four for Numbers {
             numbers(a3, b3, c3, d3),
         ]
     }
+    #[inline(always)]
+    fn agree(self, other: Self) -> (Self, bool) {
+        let mut x = self.array();
+        let mut differ = false;
+        for (x, y) in x.iter_mut().zip(other.array()) {
+            if *x != y {
+                *x = f64::from_bits(u64::MAX);
+                differ = true;
+            }
+        }
+        (Self::load(&x), differ)
+    }
 }
 
 /// A computation on vectors of eight lanes.
@@ -230,6 +254,21 @@ pub(crate) fn dispatch<J: Job>(job: J) -> J::Out {
         }
     }
     job.run::<Pair<Numbers>>()
+}
+
+/// Whether the vectors of [`dispatch`] have a fused multiply-add of the CPU. Without one, a
+/// fused operation takes as long as many others.
+#[inline]
+pub(crate) fn fused() -> bool {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        std::is_x86_feature_detected!("avx512f")
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    {
+        cfg!(all(feature = "std", target_arch = "aarch64"))
+    }
 }
 
 #[cfg(test)]
@@ -391,6 +430,14 @@ mod x86 {
                 ]
             }
         }
+        #[inline(always)]
+        fn agree(self, other: Self) -> (Self, bool) {
+            unsafe {
+                let differ = _mm256_cmp_pd::<_CMP_NEQ_UQ>(self.0, other.0);
+                let x = Self(_mm256_or_pd(self.0, differ));
+                (x, _mm256_movemask_pd(differ) != 0)
+            }
+        }
     }
 
     /// Lanes `i` of the sixteen lanes of `a` and `b`, except where `mask` takes lane `j` of
@@ -407,6 +454,7 @@ mod x86 {
 
     impl Eight for Zmm {
         type Half = Ymm;
+        const REGISTERS: usize = 32;
         #[inline(always)]
         fn load(from: &[f64; 8]) -> Self {
             Self(unsafe { _mm512_loadu_pd(from.as_ptr()) })
@@ -487,6 +535,14 @@ mod x86 {
                         [0, 5, 0, 0, 6, 0, 0, 7],
                     ),
                 ]
+            }
+        }
+        #[inline(always)]
+        fn agree(self, other: Self) -> (Self, bool) {
+            unsafe {
+                let differ = _mm512_cmp_pd_mask::<_CMP_NEQ_UQ>(self.0, other.0);
+                let nan = _mm512_set1_pd(f64::from_bits(u64::MAX));
+                (Self(_mm512_mask_blend_pd(differ, self.0, nan)), differ != 0)
             }
         }
     }
@@ -581,5 +637,40 @@ mod tests {
     #[test]
     fn shuffles_put_every_lane_in_its_place() {
         assert!(!on_every_isa(Shuffles).is_empty());
+    }
+
+    #[derive(Clone, Copy)]
+    struct Agree([f64; 8], [f64; 8]);
+
+    impl Job for Agree {
+        type Out = ([u64; 8], bool);
+        #[inline(always)]
+        fn run<E: Eight>(self) -> Self::Out {
+            let (x, differ) = E::load(&self.0).agree(E::load(&self.1));
+            (eight(x).map(f64::to_bits), differ)
+        }
+    }
+
+    #[test]
+    fn lanes_that_differ_become_nan() {
+        let x = [1.0, -0.0, 0.0, 2.0, f64::INFINITY, 1e-310, -3.0, 5.0];
+        let same = [1.0, 0.0, 0.0, 2.0, f64::INFINITY, 1e-310, -3.0, 5.0];
+        for (isa, got) in on_every_isa(Agree(x, same)) {
+            assert_eq!(got, (x.map(f64::to_bits), false), "{isa}");
+        }
+        for lane in 0..8 {
+            for y in [f64::NAN, 7.0, same[lane].next_down(), -5.0] {
+                let mut other = same;
+                other[lane] = y;
+                let mut want = x.map(f64::to_bits);
+                want[lane] = u64::MAX;
+                for (isa, got) in on_every_isa(Agree(x, other)) {
+                    assert_eq!(got, (want, true), "{isa}, lane {lane}, {y}");
+                }
+            }
+        }
+        for (isa, got) in on_every_isa(Agree([f64::NAN; 8], [f64::NAN; 8])) {
+            assert_eq!(got, ([u64::MAX; 8], true), "{isa}");
+        }
     }
 }

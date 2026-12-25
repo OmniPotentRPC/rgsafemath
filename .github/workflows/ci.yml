@@ -18,13 +18,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: stackhands/.github/.github/actions/scripts@d926215bb3f54cb2bbeff4be1f9719d326a2812d # main
+        with:
+          repository: stackhands/.github
+          commit: d926215bb3f54cb2bbeff4be1f9719d326a2812d
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: stable
           components: rustfmt, clippy
       - name: Version files agree
-        run: bash scripts/set-version.sh --check
+        run: pipx run "$RUNNER_TEMP/shared/tools/release/prepare.py" --check
       - name: Rustfmt workspace
         run: cargo fmt --all -- --check
       - name: Rustfmt Python crate

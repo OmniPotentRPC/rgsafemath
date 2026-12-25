@@ -50,7 +50,7 @@
 //! the intervals.
 
 use crate::cert::decode_f64;
-use crate::eft::{dot2, gemv_dot2_colmajor};
+use crate::eft::{dot2, gemv_dot2_colmajor, unit_roundoff};
 use crate::eig_cert::{add_skew, is_symmetric};
 use crate::environment::in_default;
 use crate::exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
@@ -201,11 +201,24 @@ impl<'a> Floor<'a> {
     /// Whether `x` proves that `K - D` has a negative eigenvalue. `x^T K x` is `x^T b - x^T r`, and
     /// both are given in bounds.
     fn is_refuted(&self, x: &[f64], xb: (f64, f64), xr: (f64, f64)) -> bool {
-        let mut least = 0.0;
-        for (&x, &d) in x.iter().zip(self.d) {
-            least = add_down(least, mul_down(d, mul_down(x, x)));
+        // The square of a number that is left out here could lose digits.
+        let term = |x: f64, d: f64| {
+            let x = if x.abs() < pow2(-500) { 0.0 } else { x };
+            d * (x * x)
+        };
+        let mut sums = [0.0; 8];
+        for (x, d) in x.chunks(8).zip(self.d.chunks(8)) {
+            for (sum, (&x, &d)) in sums.iter_mut().zip(x.iter().zip(d)) {
+                *sum += term(x, d);
+            }
         }
-        add_up(xb.1, -xr.0) < least
+        let sum: f64 = sums.iter().sum();
+        // No term is negative, and none has more than `n + 16` roundings. A product that
+        // underflows is too large by less than `2^-1074`.
+        let n = x.len() as f64;
+        let least = mul_down(sum, 1.0 - (n + 20.0) * unit_roundoff());
+        let least = add_down(least, -n * f64::from_bits(1));
+        sum < f64::INFINITY && add_up(xb.1, -xr.0) < least
     }
 }
 
@@ -1597,7 +1610,7 @@ pub fn goal_cert_pcg_refine_colmajor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eft::{fma_f64, unit_roundoff};
+    use crate::eft::fma_f64;
     use crate::lanes::packed::testing::Bits;
 
     fn cholesky_lower(a: &[f64], n: usize) -> Vec<f64> {

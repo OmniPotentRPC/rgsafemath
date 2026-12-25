@@ -312,8 +312,7 @@ def test_an_empty_axis_is_positive_zero(mode):
     for kind in ("repro", "sum2"):
         scalar = wk.jax_reduce(kind, np.zeros(0), None, False, mode)
         assert scalar.shape == ()
-        assert float(scalar) == 0.0
-        assert np.signbit(float(scalar)) is False
+        assert float(scalar).hex() == "0x0.0p+0"
         got = wk.jax_reduce(kind, empty, 1, False, mode)
         assert got.shape == (2, 3)
         assert got.tobytes() == bytes(48)
@@ -321,8 +320,7 @@ def test_an_empty_axis_is_positive_zero(mode):
         assert wk.jax_reduce(kind, empty, 0, False, mode).shape == (0, 3)
     dot = wk.jax_dot(np.zeros(0), np.zeros(0), -1, False, mode)
     assert dot.shape == ()
-    assert float(np.asarray(dot)) == 0.0
-    assert np.signbit(float(np.asarray(dot))) is False
+    assert float(np.asarray(dot)).hex() == "0x0.0p+0"
     row = wk.jax_dot(np.zeros((2, 0)), np.zeros((2, 0)), -1, False, mode)
     assert row.shape == (2,)
     assert row.tobytes() == bytes(16)

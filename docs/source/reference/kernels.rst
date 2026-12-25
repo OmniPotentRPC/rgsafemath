@@ -305,8 +305,9 @@ Some results have no such figure:
 The constants come from two places.
 ``kernel_tables_derive.py`` computes the logarithm table and the polynomials of
 ``erf``, ``phi1``, ``phi2``, ``sinpi``, ``cospi``, ``sinhc_pair`` and ``ln_gamma``.
-It also computes the nodes and the weights of the quadrature in ``beta_inc`` and
-``gamma_inc``, and the constants of the logarithms to the bases 2 and 10.
+It also computes the nodes and the weights of the quadrature in ``beta_inc``.
+``gamma_inc`` takes the same nodes and weights.
+The constants of the logarithms to the bases 2 and 10 come from it too.
 It records the relative errors in ``kernel_tables.json``.
 ``remez_certify.py`` does the same for ``exp``, ``expm1`` and ``atan`` in
 ``certificates.json``.
@@ -375,8 +376,8 @@ Their columns take ``erfc(x / sqrt(2)) / 2``, and ``exp(-x^2 / 2)`` times a
 constant.
 For ``ln_beta`` the column of ``libm`` takes three values of ``lgamma``.
 The arguments x of ``beta_inc`` lie between 0.01 and 0.99.
-Those of ``gamma_inc`` lie between a / 2 and 2 a, and the probabilities of
-``beta_quantile`` between 0.001 and 0.999.
+Those of ``gamma_inc`` lie between a / 2 and 2 a.
+The probabilities of ``beta_quantile`` lie between 0.001 and 0.999.
 ``statrs`` takes ``exp``, ``log`` and ``pow`` from glibc, of version 2.44 in the rows of
 ``beta_quantile`` and ``gamma_inc``.
 

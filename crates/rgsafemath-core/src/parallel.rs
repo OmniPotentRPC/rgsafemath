@@ -43,7 +43,9 @@ fn worker_count() -> usize {
 /// `body(index, chunk)` over `data.chunks_mut(chunk)`.
 ///
 /// Rayon is used only when this process has more than one worker. The chunks
-/// are the same ones the sequential loop would visit.
+/// are the same ones the sequential loop would visit. The shared row loop is
+/// the production caller of threads, so this helper stays for its own tests.
+#[allow(dead_code)]
 pub(crate) fn for_indexed_chunks_mut<T: Send>(
     data: &mut [T],
     chunk: usize,
@@ -74,7 +76,39 @@ pub(crate) fn for_indexed_chunks_mut<T: Send>(
     }
 }
 
+/// Starts `work` and does not wait for it.
+///
+/// Native `par` builds use Rayon. Emscripten with atomics uses `std::thread`
+/// and does not join that thread. Every other build starts nothing.
+#[cfg(feature = "par")]
+pub(crate) fn spawn_detached(work: impl FnOnce() + Send + 'static) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rayon::spawn(work);
+        true
+    }
+    #[cfg(all(target_os = "emscripten", target_feature = "atomics"))]
+    {
+        return std::thread::Builder::new()
+            .name("rgsafemath".into())
+            .spawn(work)
+            .is_ok();
+    }
+    #[cfg(not(any(
+        not(target_arch = "wasm32"),
+        all(target_os = "emscripten", target_feature = "atomics")
+    )))]
+    {
+        let _ = work;
+        false
+    }
+}
+
 /// Run `work` on `threads` workers. The caller already decided `threads > 1`.
+///
+/// The shared loop starts helpers with [`spawn_detached`] and does not join a
+/// thread that has not entered. This join remains for a caller that wants it.
+#[allow(dead_code)]
 #[cfg(feature = "par")]
 pub(crate) fn join_workers(threads: usize, work: impl Fn() + Sync + Send) {
     #[cfg(not(target_arch = "wasm32"))]

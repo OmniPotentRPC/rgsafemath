@@ -23,7 +23,7 @@ const THREAD_NS: f64 = if cfg!(test) { 1e3 } else { 5e3 };
 pub(crate) fn threads(ns: f64) -> usize {
     #[cfg(feature = "par")]
     if ns >= SHARED_NS {
-        return rayon::current_num_threads().min((ns / THREAD_NS) as usize);
+        return crate::parallel::worker_threads().min((ns / THREAD_NS) as usize);
     }
     #[cfg(not(feature = "par"))]
     let _ = ns;
@@ -143,10 +143,13 @@ mod team {
                     return;
                 }
                 let team = Arc::clone(self);
-                rayon::spawn(move || {
+                let started = crate::parallel::spawn_detached(move || {
                     WAITING.fetch_sub(1, Ordering::Relaxed);
                     team.help();
                 });
+                if !started {
+                    WAITING.fetch_sub(1, Ordering::Relaxed);
+                }
             }
         }
 
@@ -258,6 +261,7 @@ mod tests {
     }
 
     /// The pool is as good as gone while each of its threads waits for this test.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_loop_ends_while_all_threads_of_the_pool_are_busy() {
         let count = rayon::current_num_threads();
@@ -287,6 +291,7 @@ mod tests {
         );
     }
 
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_panic_of_any_thread_ends_the_loop() {
         for bad in 0..64 {
@@ -310,6 +315,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn loops_nest_in_the_jobs_of_the_pool() {
         let mut out = vec![0_usize; 32 * 500];

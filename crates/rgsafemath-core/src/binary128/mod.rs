@@ -30,7 +30,10 @@ pub mod interval;
 #[cfg(target_arch = "x86_64")]
 mod lane;
 mod reduce;
+#[cfg(test)]
+mod reference;
 mod round;
+mod scalar;
 mod sched;
 #[cfg(target_arch = "x86_64")]
 mod simd_mul;
@@ -43,6 +46,7 @@ mod text;
 mod u256;
 mod wide;
 
+use scalar::RoundMode::NearestEven;
 pub(crate) use u256::{U256, widening_mul};
 pub(crate) use wide::div_u256_u128;
 
@@ -99,38 +103,41 @@ impl Binary128 {
 
     #[inline]
     pub fn add(self, rhs: Self) -> Self {
-        arith::add(self, rhs)
+        scalar::add(self, rhs, NearestEven)
     }
 
     #[inline]
     pub fn sub(self, rhs: Self) -> Self {
-        arith::sub(self, rhs)
+        scalar::sub(self, rhs, NearestEven)
     }
 
     #[inline]
     pub fn mul(self, rhs: Self) -> Self {
-        arith::mul(self, rhs)
+        scalar::mul(self, rhs, NearestEven)
     }
 
     #[inline]
     pub fn div(self, rhs: Self) -> Self {
-        arith::div(self, rhs)
+        scalar::div(self, rhs, NearestEven)
     }
 
     #[inline]
     pub fn sqrt(self) -> Self {
-        arith::sqrt(self)
+        scalar::sqrt(self, NearestEven)
     }
 
     /// `self * b + c`, rounded once.
     #[inline]
     pub fn fma(self, b: Self, c: Self) -> Self {
-        arith::fma(self, b, c)
+        scalar::fma(self, b, c, NearestEven)
     }
 
     #[inline]
     pub fn neg(self) -> Self {
-        arith::neg(self)
+        Self {
+            lo: self.lo,
+            hi: self.hi ^ scalar::SIGN,
+        }
     }
 
     #[inline]
@@ -463,7 +470,7 @@ impl core::ops::Add for Binary128 {
     type Output = Self;
     #[inline]
     fn add(self, rhs: Self) -> Self {
-        arith::add(self, rhs)
+        Self::add(self, rhs)
     }
 }
 
@@ -471,7 +478,7 @@ impl core::ops::Sub for Binary128 {
     type Output = Self;
     #[inline]
     fn sub(self, rhs: Self) -> Self {
-        arith::sub(self, rhs)
+        Self::sub(self, rhs)
     }
 }
 
@@ -479,7 +486,7 @@ impl core::ops::Mul for Binary128 {
     type Output = Self;
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        arith::mul(self, rhs)
+        Self::mul(self, rhs)
     }
 }
 
@@ -487,7 +494,7 @@ impl core::ops::Div for Binary128 {
     type Output = Self;
     #[inline]
     fn div(self, rhs: Self) -> Self {
-        arith::div(self, rhs)
+        Self::div(self, rhs)
     }
 }
 
@@ -495,7 +502,7 @@ impl core::ops::Neg for Binary128 {
     type Output = Self;
     #[inline]
     fn neg(self) -> Self {
-        arith::neg(self)
+        Self::neg(self)
     }
 }
 

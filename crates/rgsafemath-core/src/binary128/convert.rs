@@ -7,6 +7,7 @@
 //! A binary128 value is never rounded through binary64 on the way to a
 //! narrower format.
 
+use crate::environment::in_default;
 use crate::half::{bf16_to_f64, f16_to_f64};
 
 use super::Binary128;
@@ -88,7 +89,8 @@ pub(super) fn from_f64(x: f64) -> Binary128 {
 }
 
 pub(super) fn from_f32(x: f32) -> Binary128 {
-    from_f64(f64::from(x))
+    // In another environment, a subnormal number can become zero here.
+    from_f64(in_default(|| f64::from(x)))
 }
 
 pub(super) fn from_f16(bits: u16) -> Binary128 {

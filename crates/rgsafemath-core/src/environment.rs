@@ -135,6 +135,7 @@ mod register {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::binary128::{self, Acc, Binary128, Binary128Opts};
     use crate::centered_crt::{ExactGemmSelect, exact_gemm_dispatch, output_lattice_crt_gemm};
     use crate::exact::gemm_exact_residual;
     use crate::frameops::*;
@@ -275,6 +276,56 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn binary128_functions_do_not_depend_on_the_environment() {
+        let mut bits = Bits(7);
+        let mut numbers = || -> Vec<Binary128> {
+            let mut number = || {
+                let [low, high] = [bits.next(), bits.next()];
+                let exponent = 16383 - 8 + high % 16;
+                Binary128::from_bits(low, exponent << 48 | high >> 16)
+            };
+            (0..200).map(|_| number()).collect()
+        };
+        let [mut a, b, c] = [numbers(), numbers(), numbers()];
+        // The root of a square or of one of its neighbours is close to a number or half way
+        // between two numbers.
+        for (i, x) in b.iter().enumerate() {
+            let (low, high) = x.mul(*x).to_bits();
+            a.push(Binary128::from_bits(low.wrapping_add(i as u64 % 3), high));
+        }
+        let small: Vec<f32> = (0..100).map(|i| f32::from_bits(i * 86_000)).collect();
+        let results = || {
+            let opts = Binary128Opts::default();
+            let exact = Binary128Opts {
+                accumulate: Acc::Reproducible as u32,
+                ..opts
+            };
+            let len = b.len();
+            let mut all = vec![
+                binary128::sum(&a, exact),
+                binary128::dot(&b, &c, exact),
+                binary128::norm2(&b, exact),
+            ];
+            all.extend(small.iter().map(|&x| Binary128::from_f32(x)));
+            all.extend(a.iter().map(|x| x.sqrt()));
+            let mut out = vec![Binary128::ZERO; a.len()];
+            binary128::sqrt_slice(&a, &mut out, opts).unwrap();
+            all.extend_from_slice(&out);
+            let out = &mut out[..len];
+            binary128::div_slice(&b, &c, out, opts).unwrap();
+            all.extend_from_slice(out);
+            binary128::fma_slice(&a[..len], &b, &c, out, opts).unwrap();
+            all.extend_from_slice(out);
+            all.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        };
+        let want = results();
+        for (name, got) in in_every_environment(results) {
+            let first = got.iter().zip(&want).position(|(got, want)| got != want);
+            assert_eq!(first, None, "{name}");
         }
     }
 

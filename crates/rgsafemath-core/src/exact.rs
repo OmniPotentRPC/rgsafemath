@@ -35,8 +35,10 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::hint::select_unpredictable;
 
 mod certified;
+mod small;
 pub(crate) use certified::expected_ns as certified_ns;
 pub(crate) use certified::{largest, product as certified_product, wants_live_operands};
+pub(crate) use small::product as small_product;
 
 pub(crate) const FULL_LIMBS: usize = 67;
 pub(crate) const FULL_BASE: i32 = -2148;
@@ -1570,6 +1572,13 @@ fn gemm_exact_core(
     {
         return Err(DenseResidualError::Shape);
     }
+    let (sizes, certified) = ([m, k, n], way == Way::Certified);
+    if certified
+        && let Some(c) = c
+        && small::residual((a, b, c), sizes, out)
+    {
+        return Ok(());
+    }
     if !c.is_none_or(is_finite) {
         return Err(DenseResidualError::NonFinite);
     }
@@ -1585,8 +1594,6 @@ fn gemm_exact_core(
         }
         return Ok(());
     }
-    let sizes = [m, k, n];
-    let certified = way == Way::Certified;
     if (!certified || wants_live_operands(sizes, true))
         && let Some((a, b, k)) = live_operands(a, b, sizes)?
     {

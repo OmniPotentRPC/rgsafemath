@@ -24,7 +24,7 @@ use crate::environment::in_default;
 use crate::exact::{
     DenseResidualError, ExactResidualEngine, Expected, FEW, FULL_BASE, Statistics, certified_ns,
     certified_product, largest, live_operands, run_product, sampled_numbers, scan_ns,
-    wants_live_operands,
+    small_product, wants_live_operands,
 };
 use crate::scan::{self, Fields};
 use alloc::{vec, vec::Vec};
@@ -2127,6 +2127,9 @@ fn auto_product_into(
         || m.checked_mul(n) != Some(out.len())
     {
         return Err(DenseResidualError::Shape);
+    }
+    if small_product((a, b), sizes, out) {
+        return Ok(());
     }
     if !out.is_empty()
         && wants_live_operands(sizes, false)

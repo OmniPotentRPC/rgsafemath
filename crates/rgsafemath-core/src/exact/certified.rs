@@ -83,7 +83,7 @@ const COPY_NS: f64 = 0.5;
 const LIVE_NS: f64 = 4.0;
 
 /// The bits of the exponent.
-const POWER: u64 = 0x7ff << 52;
+pub(super) const POWER: u64 = 0x7ff << 52;
 
 /// All bits of an output without a certificate.
 const OPEN: u64 = u64::MAX;
@@ -1016,7 +1016,7 @@ fn reached<E: Eight>(live: &[f64], zeros: &[[f64; 8]]) -> E {
 ///
 /// The last digit is the largest power of two that divides all of them.
 #[inline(always)]
-fn inverse_digits<const N: usize>(rows: impl Iterator<Item = [f64; N]>) -> [f64; N] {
+pub(super) fn inverse_digits<const N: usize>(rows: impl Iterator<Item = [f64; N]>) -> [f64; N] {
     let mut digits = [f64::INFINITY.to_bits(); N];
     for row in rows {
         for (digit, x) in digits.iter_mut().zip(row) {
@@ -1039,7 +1039,7 @@ fn inverse_digits<const N: usize>(rows: impl Iterator<Item = [f64; N]>) -> [f64;
 
 /// [`inverse_digits`] of a single column.
 #[inline(always)]
-fn inverse_digit(column: &[f64]) -> f64 {
+pub(super) fn inverse_digit(column: &[f64]) -> f64 {
     let [inverse] = inverse_digits(column.iter().map(|&x| [x]));
     inverse
 }

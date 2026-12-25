@@ -251,7 +251,9 @@ impl Small<'_> {
     >(
         self,
     ) -> bool {
-        let Self(mut terms, out) = self;
+        let Self(terms, out) = self;
+        // With zeros, it refers to `live`.
+        let mut terms = terms;
         if let Some(c) = terms.c
             && !all_within::<V, N, true>(c)
         {

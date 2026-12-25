@@ -38,7 +38,8 @@
 
 use super::factor::{SpdFactor, factor_spd};
 use super::{
-    add_up, all_finite, div_up, ilogb_floor, is_symmetric, mul_up, next_down, next_up, sub_down,
+    add_skew, add_up, all_finite, div_up, ilogb_floor, is_symmetric, mul_up, next_down, next_up,
+    sub_down,
 };
 use crate::eft::{fma_f64, unit_roundoff};
 use crate::lanes::sum::{dot, per_lane, underflow};
@@ -162,21 +163,6 @@ impl<'a> Radii<'a> {
             last = add_up(last, mul_up(scaled, scaled));
         }
         add_up(first, add_up(2.0 * twice, div_up(last, proof.floor)))
-    }
-}
-
-/// Adds an upper bound of `scale * sum_j |m_ij - m_ji| |v_j|` to each `out_i`.
-fn add_skew(mat: &[f64], v: &[f64], scale: f64, out: &mut [f64]) {
-    let n = v.len();
-    for (i, out) in out.iter_mut().enumerate() {
-        let mut sum = 0.0;
-        for (j, v) in v.iter().enumerate() {
-            let skew = (mat[i * n + j] - mat[j * n + i]).abs();
-            if skew != 0.0 {
-                sum = add_up(sum, mul_up(next_up(skew), v.abs()));
-            }
-        }
-        *out = add_up(*out, mul_up(sum, scale));
     }
 }
 

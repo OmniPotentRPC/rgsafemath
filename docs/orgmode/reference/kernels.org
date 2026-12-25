@@ -149,6 +149,7 @@ duplication formula of the gamma function.
 | =erf_certified= | 2^-1022 to 6 | 0.5043 | 0.505 |
 | =erfc_certified= | -6.5 to 27.22 | 0.5108 | 0.511 |
 | =erfcx_certified= | -26.6 to 1e150 | 0.5098 | 0.510 |
+| =erfcx_deriv_certified= | -26.55 to 4.77e161 | 0.5020 | 0.503 |
 | =erfcx_deriv= | 10 to 1e152 | 0.5092 | 0.510 |
 | =lambert_w0_certified= | -1/e to the largest number | 0.5186 | 0.519 |
 | =lambert_wm1_certified= | -1/e to the largest negative number | 0.5087 | 0.509 |
@@ -175,6 +176,7 @@ Some results have no such figure:
 - =erfcx_deriv= subtracts two terms below 10.
   Its relative error there is at most 2e-16 for negative arguments.
   For positive ones it grows with the argument, to about 2e-14 at 10.
+  =erfcx_deriv_certified= has no such region.
 - =log_sum_exp_certified= rounds several times and can be off by a few ULP.
 - =ln_gamma_certified= has two zeros between any two poles below -2.
   There an absolute error of 2^-63 comes on top.
@@ -188,7 +190,9 @@ It also computes the nodes and the weights of the quadrature in =beta_inc=.
 It records their relative errors in =kernel_tables.json=.
 =remez_certify.py= does the same for =exp=, =expm1= and =atan= in
 =certificates.json=.
-The rational function of =erfcx= has a relative error below 1.1e-18.
+The rational function of =erfcx= has a relative error below 1.1e-18, and that of
+its derivative one below 2.3e-19.
+=erfcx_mobius_certify.py= derives both.
 The start value of the normal quantile takes the published coefficients of the
 algorithm AS 241.
 Their relative error, at most 1.7e-16, is in =kernel_tables.json= as well.
@@ -267,7 +271,9 @@ A cell of =--= marks kernels not wrapped in Fortran.
 |--------+------+-----+-------+--------------+--------|
 | EFT | =sum2=, =dot2= | =rgsafemath_sum2= | =span= =sum2= | =sum2= | =sum2= |
 | SIMD slice | =erfcx_certified_slice= | =rgsafemath_erfcx_slice= | =span= =erfcx_certified_slice= | =erfcx_certified_slice= | =erfcx_certified_slice= |
-| Derivative | =erfcx_deriv= | =rgsafemath_erfcx_deriv_slice= | =span= =erfcx_deriv_slice= | =erfcx_deriv_slice= | =erfcx_deriv_slice= |
+| Derivative | =erfcx_deriv_certified= | =rgsafemath_erfcx_deriv_certified= | =erfcx_deriv_certified= | =erfcx_deriv_certified= | =erfcx_deriv_certified= |
+| Derivative slice | =erfcx_deriv_certified_slice= | =rgsafemath_erfcx_deriv_certified_slice= | =span= =erfcx_deriv_certified_slice= | =erfcx_deriv_certified_slice= | =erfcx_deriv_certified_slice= |
+| Derivative from the value | =erfcx_deriv_slice= | =rgsafemath_erfcx_deriv_slice= | =span= =erfcx_deriv_slice= | =erfcx_deriv_slice= | =erfcx_deriv_slice= |
 | sincospi slice | =sincospi_certified_slice= | =rgsafemath_sincospi_slice= | =span= =sincospi_certified_slice= | =sincospi_certified_slice= | =sincospi_certified_slice= |
 | ReproAcc | =repro_sum= | =rgsafemath_repro_sum= | =span= =repro_sum= | =repro_sum= | =repro_sum= |
 | Ozaki-II | =ozaki2_gemm= | =rgsafemath_ozaki2_gemm= | =ozaki2_gemm= | =ozaki2_dot= | =ozaki2_gemm= |
@@ -292,7 +298,8 @@ A cell of =--= marks kernels not wrapped in Fortran.
   =exp_certified=, =exp_certified_slice=, =expm1_certified=,
   =atan_certified=, =half_minus_atan_over_pi=, =one_minus_sum=.
 - =rgsafemath_core::special=: =erfcx_certified= and =erfcx_certified_slice=.
-  Its derivative: =erfcx_deriv= and =erfcx_deriv_slice=.
+  Its derivative: =erfcx_deriv_certified= and =erfcx_deriv_certified_slice=.
+  From the value at hand: =erfcx_deriv= and =erfcx_deriv_slice=.
   Error functions: =erfc_certified= and =erf_certified=.
   Lambert W: =lambert_w0_certified= and =lambert_wm1_certified=.
   Exponential integrators: =phi1_certified= and =phi1_certified_slice=.

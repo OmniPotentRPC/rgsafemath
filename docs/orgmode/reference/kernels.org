@@ -920,53 +920,12 @@ C++20 adds pointer and =std::span= overloads of the =_cm= entry points.
 Fortran 2008 (=use rgsafemath=) passes column-major arrays.
 Python takes row-major NumPy arrays and returns the same report fields.
 
-* Optional binary128 path
+* Binary128 numbers
 
-The encoding is one sign bit, a 15-bit exponent, and a 113-bit significand.
-Platform =long double= is binary128 on aarch64 Linux.
-On x86_64, =long double= is the 80-bit extended format.
-The stored binary128 value is this two-limb encoding on every platform.
-An invalid operation returns the positive canonical quiet NaN.
-Its bits are =0x7fff8000000000000000000000000000=.
-IEEE 754 leaves the sign of that NaN unspecified.
-libquadmath returns a negative canonical quiet NaN for the same operation.
-A NaN operand is returned with the quiet bit set.
-Its sign and payload stay as they were.
-The first NaN in operand order wins.
-Reductions keep the earliest NaN of their input in the same way.
-AVX2, AVX-512, and NEON add finite normals of either sign in registers.
-SSE2 loads and stores each value and adds finite normals with the scalar add.
-On x86_64, a finite normal product stays in an SSE2, AVX2, or AVX-512 register.
-A subnormal product or a special input uses the scalar multiply for that lane.
-A fused addend more than 130 binades from the product stays in those registers.
-A closer addend, an opposite-sign tie, or a special uses the scalar kernel.
-AVX-512 square root shares the scalar triple-double residual across eight lanes.
-The other tiers call that scalar root.
-A short subnormal is normalized in registers before the odd shift.
-A root near an integer boundary is repaired from the exact square.
-Division takes one hardware quotient of the normalized significands.
-One rounding step finishes that quotient.
-The reproducible product keeps an exact 384-bit window and rounds once.
-A reproducible product whose exponents fit in one 384-bit window adds those
-exact products with AVX-512 IFMA on x86_64.
-The rounded bits match the scalar window.
-A wide nonnegative reproducible dot whose largest product is at least 2^16384 is
-positive infinity.
-Toward zero, that dot is the largest finite value.
-A product whose least bits sit within the leading bins is summed exactly.
-A wider span uses the full bin array.
-The blocked reproducible product keeps that same window.
-The plain product applies one fused multiply-add per term, in =k= order.
-On x86_64 with AVX-512 IFMA, eight finite-normal columns share one product.
-A unit-binade product can use the BMI2 short dot when =k= is at most 1024.
-That short dot packs =B= by columns into panels of 16.
-A panel of 16 columns at =k = 1024= is 256 KiB.
-Each output stays one chain along =k=.
-An elementwise slice under 32768 per worker stays on the calling thread.
-Square root and a reduction use 4096 elements per worker.
-=share= selects either floor, and zero keeps the built-in value.
-Every tier returns the scalar bits.
-The compiler conversion uses the compiler's 113-bit binary128 type.
-GCC names that type =__float128= on x86 and =_Float128= elsewhere.
-Clang names =__float128= where that keyword exists.
-Clang on aarch64 Linux names =long double=.
+=rgsafemath_core::binary128= computes with IEEE 754 binary128 numbers in
+software.
+C11, C++20, Fortran and Python have it too.
+The results do not depend on the platform, on the vectors, or on the number of
+threads.
+See @@rst::doc:`../howto/binary128`@@ for its options and kernels, and for what
+it does with a NaN.

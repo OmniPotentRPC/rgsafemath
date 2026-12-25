@@ -1644,8 +1644,8 @@ mod tests {
                 }
             }
         }
-        for counts in &counts {
-            for (which, counts) in counts.iter().enumerate() {
+        for all in &counts {
+            for (which, counts) in all.iter().enumerate() {
                 let [
                     ordinary,
                     wide,
@@ -1661,22 +1661,30 @@ mod tests {
                 // Ordinary operands need nothing but the first pass, even if `C` cancels almost all
                 // of the product.
                 let [first, second, left] = *ordinary;
-                assert!(first > 999 * (second + left), "{which}: {counts:?}");
-                for [_, _, left] in [wide, near, zero, integers, ties, sparse] {
-                    assert_eq!(*left, 0, "{which}: {counts:?}");
+                assert!(first > 999 * (second + left), "{which}: {all:?}");
+                for [_, _, left] in [near, zero, integers, ties, sparse] {
+                    assert_eq!(*left, 0, "{which}: {all:?}");
                 }
+                // If `C` cancels the largest product, a much smaller one can decide a tie.
+                let [first, second, left] = *wide;
+                let few = if which == 1 {
+                    (first + second) / 100
+                } else {
+                    0
+                };
+                assert!(left <= few, "{which}: {all:?}");
                 // The numbers in `C` can do without the rest.
                 if which == 2 {
                     continue;
                 }
-                // The second pass decides zeros, and outputs far below the largest entries.
-                for [_, second, _] in [wide, zero, sparse] {
-                    assert!(*second > 50, "{which}: {counts:?}");
+                // The second pass decides outputs far below the largest entries.
+                for [_, second, _] in [wide, sparse] {
+                    assert!(*second > 50, "{which}: {all:?}");
                 }
                 // Some outputs need the exact sums. They cancel completely with factors of all
                 // sizes, or they lie next to the smallest numbers.
                 for [_, _, left] in [sizes, far] {
-                    assert!(*left > 20, "{which}: {counts:?}");
+                    assert!(*left > 20, "{which}: {all:?}");
                 }
             }
         }

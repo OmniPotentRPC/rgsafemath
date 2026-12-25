@@ -42,3 +42,40 @@ features = ["pyo3/extension-module"]
 # Wheels, editable installs and source builds all use the tracked
 # crates/rgsafemath-python/Cargo.lock.
 locked = true
+# The WebGPU shader and node runner sit next to the Python package.
+# Maturin otherwise ships only .py, .pyi, and py.typed.
+include = [
+    "rgsafemath/webgpu_kernels.wgsl",
+    "rgsafemath/webgpu_repro.wgsl",
+    "rgsafemath/webgpu_f64.wgsl",
+    "rgsafemath/webgpu_run.mjs",
+    "rgsafemath/webgpu_dispatch.mjs",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = [
+    "docs",
+    "integrations",
+    "fortran",
+    "scripts/certify",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "S"]
+ignore = [
+    "S101",  # assert allowed in pytest suites
+    "S603",  # subprocess with explicit arg list reviewed per callsite
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["rgsafemath"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"

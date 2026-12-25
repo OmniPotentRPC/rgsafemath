@@ -13,12 +13,17 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
-// `wasm32-unknown-unknown` cannot spawn a thread, and Pyodide will not load
-// a pthread side module. The sequential kernels are the WebAssembly build.
-#[cfg(all(feature = "par", target_family = "wasm"))]
-compile_error!("feature `par` needs host threads and is not part of a WebAssembly build");
-
 extern crate alloc;
+
+#[cfg(feature = "std")]
+mod parallel;
+#[cfg(feature = "std")]
+pub use parallel::parallel_workers;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd_wasm;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_select;
 
 pub mod batchgeom;
 pub mod binary128;

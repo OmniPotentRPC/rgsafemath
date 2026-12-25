@@ -11,7 +11,7 @@ import pytest
 
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
-from rgsafemath import jax_ops
+jax_ops = pytest.importorskip("rgsafemath.jax_ops")
 
 
 def _pin_cpu_default() -> None:
@@ -45,13 +45,13 @@ def _bits_equal(got, ref) -> None:
 
 
 def _fsum_reduce(arr: np.ndarray, axis, keepdims: bool) -> np.ndarray:
-    axes = tuple(range(arr.ndim)) if axis is None else (
-        (axis % arr.ndim,) if isinstance(axis, int) else tuple(a % arr.ndim for a in axis)
+    axes = (
+        tuple(range(arr.ndim))
+        if axis is None
+        else ((axis % arr.ndim,) if isinstance(axis, int) else tuple(a % arr.ndim for a in axis))
     )
     keep = tuple(i for i in range(arr.ndim) if i not in axes)
-    reshaped = np.transpose(arr, keep + axes).reshape(
-        tuple(arr.shape[i] for i in keep) + (-1,)
-    )
+    reshaped = np.transpose(arr, keep + axes).reshape(tuple(arr.shape[i] for i in keep) + (-1,))
     ref = np.apply_along_axis(math.fsum, -1, reshaped)
     if keepdims:
         ref = np.expand_dims(ref, axis=axes)
@@ -75,6 +75,180 @@ def test_native_mode_works_without_ffi() -> None:
     np.testing.assert_allclose(np.asarray(y), np.array([3.0, 7.0]))
 
 
+def test_native_scalar_dot_accepts_the_shared_axes() -> None:
+    """A 0-d native dot returns the product for every axis the shared rule accepts."""
+    jax.config.update("jax_enable_x64", True)
+    left = jnp.asarray(np.float64(3.0))
+    right = jnp.asarray(np.float64(4.0))
+    assert left.ndim == 0
+    product = np.float64(12.0)
+
+    def check(got: jax.Array, label: str) -> None:
+        assert got.shape == (), (label, got.shape)
+        assert float(got) == float(product)
+        bits = int(np.asarray(got, dtype=np.float64).view(np.uint64))
+        assert bits == int(product.view(np.uint64)), (label, hex(bits))
+
+    check(jax_ops.repro_dot(left, right, mode="native"), "default")
+    for axis in (None, (), -1, 0):
+        for keepdims in (False, True):
+            check(
+                jax_ops.repro_dot(left, right, axis=axis, keepdims=keepdims, mode="native"),
+                f"axis={axis!r} keepdims={keepdims}",
+            )
+    with pytest.raises(ValueError, match=r"axis 1 is out of bounds") as raised:
+        jax_ops.repro_dot(left, right, axis=1, mode="native")
+    assert any(frame.name == "check_scalar_dot_axis" for frame in raised.traceback)
+    with pytest.raises(ValueError, match="exactly one axis") as many:
+        jax_ops.repro_dot(left, right, axis=(0, 1), mode="native")
+    assert any(frame.name == "check_scalar_dot_axis" for frame in many.traceback)
+    grid = jnp.asarray([[1.0, 2.0], [3.0, 4.0]])
+    ones = jnp.ones((2, 2))
+    by_column = np.asarray(jax_ops.repro_dot(grid, ones, axis=0, mode="native"))
+    by_row = np.asarray(jax_ops.repro_dot(grid, ones, axis=-1, mode="native"))
+    np.testing.assert_array_equal(by_column, np.array([4.0, 6.0]))
+    np.testing.assert_array_equal(by_row, np.array([3.0, 7.0]))
+
+
+class _IndexOnce:
+    """Index-like axis. ``__index__`` is not safe to call twice, and ``__eq__`` must not run."""
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+        self.reads = 0
+
+    def __index__(self) -> int:
+        self.reads += 1
+        if self.reads != 1:
+            raise RuntimeError("axis was read more than once")
+        return self.value
+
+    def __eq__(self, other: object) -> bool:
+        raise AssertionError("axis compared with ==")
+
+
+def test_scalar_dot_reads_an_index_like_axis_once() -> None:
+    """Host 0-d dots read the original axis with operator.index one time."""
+    jax.config.update("jax_enable_x64", True)
+    left = jnp.asarray(np.float64(3.0))
+    right = jnp.asarray(np.float64(4.0))
+    product_bits = int(np.float64(12.0).view(np.uint64))
+    axis = _IndexOnce(-1)
+    got = jax_ops.repro_dot(left, right, axis=axis, keepdims=True, mode="native")
+    assert axis.reads == 1
+    assert got.shape == ()
+    assert int(np.asarray(got, dtype=np.float64).view(np.uint64)) == product_bits
+    bad = _IndexOnce(1)
+    with pytest.raises(ValueError, match="out of bounds") as raised:
+        jax_ops.repro_dot(left, right, axis=bad, mode="native")
+    assert bad.reads == 1
+    assert any(frame.name == "check_scalar_dot_axis" for frame in raised.traceback)
+    for mode in ("repro", "accurate"):
+        once = _IndexOnce(0)
+        try:
+            got = jax_ops.repro_dot(left, right, axis=once, mode=mode)
+        except RuntimeError as exc:
+            assert "registered" in str(exc)
+        else:
+            assert int(np.asarray(got, dtype=np.float64).view(np.uint64)) == product_bits
+        assert once.reads == 1
+
+
+def test_empty_tuple_on_a_scalar_skips_the_kernel() -> None:
+    """Host 0-d reductions with an empty tuple return the value."""
+    jax.config.update("jax_enable_x64", True)
+    payload_bits = 0x7FF8000000000001
+    canonical = 0x7FF8000000000000
+    payload = jnp.asarray(np.array(np.uint64(payload_bits).view(np.float64)))
+    assert payload.ndim == 0
+
+    def bits_of(got: jax.Array) -> int:
+        return int(np.asarray(got, dtype=np.float64).view(np.uint64))
+
+    for fn in (
+        lambda axis: jax_ops.repro_sum(payload, axis=axis, mode="repro"),
+        lambda axis: jax_ops.sum2(payload, axis=axis, mode="accurate"),
+        lambda axis: jax_ops.repro_sum(payload, axis=axis, mode="native"),
+    ):
+        got = fn(())
+        assert got.shape == ()
+        assert bits_of(got) == payload_bits
+    vector = jnp.asarray(np.array([np.float64(np.uint64(payload_bits).view(np.float64)), 1.0]))
+    kept = jax_ops.repro_sum(vector, axis=(), mode="repro")
+    assert kept.shape == (2,)
+    assert int(np.asarray(kept, dtype=np.float64).view(np.uint64)[0]) == payload_bits
+    narrow = jnp.asarray(np.float32(1.0))
+    with pytest.raises(TypeError, match="float64"):
+        jax_ops.repro_sum(narrow, axis=(), mode="repro")
+    try:
+        got = jax_ops.repro_sum(payload, axis=None, mode="repro")
+    except RuntimeError as exc:
+        assert "registered" in str(exc)
+    else:
+        assert bits_of(got) == canonical
+
+
+def _traceback_names(exc: BaseException) -> list[str]:
+    names: list[str] = []
+    frame = exc.__traceback__
+    while frame is not None:
+        names.append(frame.tb_frame.f_code.co_name)
+        frame = frame.tb_next
+    return names
+
+
+def test_scalar_dot_accepts_index_like_axes() -> None:
+    """A 0-d dot accepts an index-like axis that operator.index can convert."""
+    jax.config.update("jax_enable_x64", True)
+    left = jnp.asarray(np.float64(3.0))
+    right = jnp.asarray(np.float64(4.0))
+    product_bits = int(np.float64(12.0).view(np.uint64))
+    accepted = (
+        np.int64(-1),
+        np.int64(0),
+        np.asarray(-1, dtype=np.int64),
+        np.asarray(0, dtype=np.int64),
+        jnp.int64(-1),
+        jnp.int64(0),
+        jnp.asarray(-1),
+        jnp.asarray(0),
+    )
+
+    def bits_of(got: jax.Array) -> int:
+        return int(np.asarray(got, dtype=np.float64).view(np.uint64))
+
+    for axis in accepted:
+        for mode in ("native", "repro", "accurate"):
+            for keepdims in (False, True):
+                try:
+                    got = jax_ops.repro_dot(
+                        left,
+                        right,
+                        axis=axis,
+                        keepdims=keepdims,
+                        mode=mode,
+                    )
+                except RuntimeError as exc:
+                    assert mode != "native"
+                    assert "registered" in str(exc)
+                    names = _traceback_names(exc)
+                    assert "_require_registered_f64" in names
+                    assert "check_scalar_dot_axis" not in names
+                    continue
+                assert got.shape == ()
+                assert bits_of(got) == product_bits
+
+    for mode in ("native", "repro", "accurate"):
+        with pytest.raises(ValueError, match=r"axis 1 is out of bounds") as raised:
+            jax_ops.repro_dot(left, right, axis=np.int64(1), mode=mode)
+        assert any(frame.name == "check_scalar_dot_axis" for frame in raised.traceback)
+
+    grid = jnp.asarray([[1.0, 2.0], [3.0, 4.0]])
+    ones = jnp.ones((2, 2))
+    forwarded = np.asarray(jax_ops.repro_dot(grid, ones, axis=np.int64(-1), mode="native"))
+    np.testing.assert_array_equal(forwarded, np.array([3.0, 7.0]))
+
+
 def test_repro_rejects_f32_without_silent_downgrade() -> None:
     x32 = jnp.array([1.0, 2.0, 3.0], dtype=jnp.float32)
     with pytest.raises(TypeError, match="float64"):
@@ -96,9 +270,19 @@ def test_axis_keepdims_jit_nested_vmap_and_grad() -> None:
     # Full reduction, single axis, tuple axes, negative axes, keepdims
     for axis in (None, 0, -1, (0, 2), (2, 0)):
         for keepdims in (False, True):
-            got = np.asarray(jax.jit(lambda z: jax_ops.repro_sum(z, axis=axis, keepdims=keepdims))(x))
-            axes = tuple(range(arr.ndim)) if axis is None else (
-                (axis % arr.ndim,) if isinstance(axis, int) else tuple(a % arr.ndim for a in axis)
+
+            def reduce(z, axis=axis, keepdims=keepdims):
+                return jax_ops.repro_sum(z, axis=axis, keepdims=keepdims)
+
+            got = np.asarray(jax.jit(reduce)(x))
+            axes = (
+                tuple(range(arr.ndim))
+                if axis is None
+                else (
+                    (axis % arr.ndim,)
+                    if isinstance(axis, int)
+                    else tuple(a % arr.ndim for a in axis)
+                )
             )
             keep = tuple(i for i in range(arr.ndim) if i not in axes)
             reshaped = np.transpose(arr, keep + axes).reshape(
@@ -141,7 +325,10 @@ def test_repro_dot_modes_keepdims_and_aliases() -> None:
     y = jnp.array([[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]], dtype=jnp.float64)
     native = jax_ops.repro_dot(x, y, axis=-1, keepdims=True, mode="native")
     assert native.shape == (2, 1)
-    np.testing.assert_array_equal(np.asarray(native), np.asarray(jax_ops.dot(x, y, keepdims=True, mode="native")))
+    np.testing.assert_array_equal(
+        np.asarray(native),
+        np.asarray(jax_ops.dot(x, y, keepdims=True, mode="native")),
+    )
     aliased = jax_ops.sum(x, axis=-1, mode="native")
     np.testing.assert_array_equal(np.asarray(aliased), np.asarray(jnp.sum(x, axis=-1)))
     a = jnp.ones((2, 2), dtype=jnp.float64)
@@ -232,9 +419,7 @@ def test_cuda_xla_ffi_optional() -> None:
     import rgsafemath
 
     with pytest.raises(FileNotFoundError):
-        jax_ops.register_xla_ffi(
-            "/nonexistent/librgsafemath_jax_cuda_ffi.so", platform="cuda"
-        )
+        jax_ops.register_xla_ffi("/nonexistent/librgsafemath_jax_cuda_ffi.so", platform="cuda")
     cpu_lib = os.environ.get("RGSAFEMATH_JAX_FFI_LIB")
     if cpu_lib and pathlib.Path(cpu_lib).is_file():
         with pytest.raises(RuntimeError, match="rgsafemath_jax_cuda_ffi_register"):
@@ -311,9 +496,7 @@ def _cuda_xla_ffi_live(rgsafemath, gpu) -> None:
 
     ones = _on_gpu(np.ones_like(row))
     for mode in ("repro", "accurate"):
-        dot = jax.jit(
-            lambda u, v, m=mode: jax_ops.repro_dot(u, v, mode=m)
-        )(flat, ones)
+        dot = jax.jit(lambda u, v, m=mode: jax_ops.repro_dot(u, v, mode=m))(flat, ones)
         _assert_cuda(dot)
         if mode == "repro":
             _bits_equal(dot, np.float64(rgsafemath.repro_dot(row, np.ones_like(row))))
@@ -326,9 +509,7 @@ def _cuda_xla_ffi_live(rgsafemath, gpu) -> None:
     tiny_h = np.array(
         [float.fromhex("0x1.0p-1022"), float.fromhex("0x1.0p-1022")], dtype=np.float64
     )
-    scale_h = np.array(
-        [float.fromhex("0x1.0p-53"), float.fromhex("0x1.0p-53")], dtype=np.float64
-    )
+    scale_h = np.array([float.fromhex("0x1.0p-53"), float.fromhex("0x1.0p-53")], dtype=np.float64)
     tiny = _on_gpu(tiny_h)
     scale = _on_gpu(scale_h)
     subnorm = np.float64(np.nextafter(0.0, 1.0))
@@ -363,8 +544,6 @@ def _cuda_xla_ffi_live(rgsafemath, gpu) -> None:
     grad_dot = jax.jit(jax.grad(lambda z: jax_ops.repro_dot(z, ones, mode="repro")))(flat)
     _assert_cuda(grad_dot)
     _bits_equal(grad_dot, np.ones_like(row))
-    grad_dot_acc = jax.jit(
-        jax.grad(lambda z: jax_ops.repro_dot(z, ones, mode="accurate"))
-    )(flat)
+    grad_dot_acc = jax.jit(jax.grad(lambda z: jax_ops.repro_dot(z, ones, mode="accurate")))(flat)
     _assert_cuda(grad_dot_acc)
     _bits_equal(grad_dot_acc, np.ones_like(row))

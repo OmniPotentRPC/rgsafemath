@@ -27,10 +27,11 @@ use rgsafemath_core::{
     normal_quantile_certified, normal_sf_certified, one_minus_sum,
     output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
     output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
-    phi1_certified, phi2_certified, proves_positive_definite, repro_dot, repro_sum, repro_sum_bf16,
-    repro_sum_f16, sinpi_certified, student_t_cdf_certified, student_t_quantile_certified,
-    student_t_sf_certified, sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_seq, two_prod,
-    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    parallel_workers, phi1_certified, phi2_certified, proves_positive_definite, repro_dot,
+    repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
+    student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
+    sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
+    verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -235,6 +236,11 @@ pub unsafe extern "C" fn rgsafemath_sum_k(values: *const f64, n: usize, k: usize
         return f64::NAN;
     };
     sum_k(slice, k)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_parallel_workers() -> usize {
+    parallel_workers()
 }
 
 #[unsafe(no_mangle)]
@@ -665,7 +671,7 @@ pub struct RgsafemathHardwareTopology {
     pub l1d_bytes: u64,
     pub l2_bytes: u64,
     pub l3_bytes: u64,
-    /// Bitmask: bit0=avx512f, bit1=avx512vnni, bit2=avx2, bit3=fma, bit4=neon.
+    /// Bitmask: bit0=avx512f, bit1=avx512vnni, bit2=avx2, bit3=fma, bit4=neon, bit5=simd128.
     pub simd_flags: u32,
 }
 
@@ -699,6 +705,9 @@ pub unsafe extern "C" fn rgsafemath_hardware_topology(out: *mut RgsafemathHardwa
     }
     if topo.has_neon {
         simd_flags |= 1 << 4;
+    }
+    if topo.has_simd128 {
+        simd_flags |= 1 << 5;
     }
     unsafe {
         *out = RgsafemathHardwareTopology {

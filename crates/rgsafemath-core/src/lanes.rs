@@ -3,9 +3,10 @@
 
 //! One kernel body for a single binary64 and for SIMD vectors of them.
 //!
-//! A kernel written over [`Lanes`] compiles to the scalar function and to its AVX2 and
-//! AVX-512F slices. Every lane goes through the same IEEE-754 operations in the same
-//! order, so a slice returns the bits of the scalar function.
+//! A kernel written over [`Lanes`] compiles to the scalar function and to its AVX2,
+//! AVX-512F, and WebAssembly simd128 slices. Every lane goes through the same
+//! IEEE-754 operations in the same order, so a slice returns the bits of the scalar
+//! function.
 //!
 //! Vector code here and in the kernels consists of `#[inline(always)]` functions. A closure,
 //! or a library function such as `array::map`, does not have the target features of its
@@ -478,7 +479,7 @@ where
     C: Kernel<1>,
     D: Kernel<1>,
 {
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         if xs.len() >= 4096 {
             use rayon::prelude::*;
@@ -551,6 +552,11 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
             return unsafe { x86::map_slice_avx2::<F, OUT>(xs, &mut outs) };
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if xs.len() >= 2 && crate::wasm_select::on(crate::wasm_select::ELEM) {
+        // Safety: this binary was compiled with simd128, and the slices have one length.
+        return unsafe { wasm::map_slice_simd128::<F, OUT>(xs, &mut outs) };
+    }
     map_scalar::<F, OUT>(xs, &mut outs, 0..xs.len());
 }
 
@@ -560,7 +566,7 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
 /// The chunks do not overlap, so the bits match the serial slice.
 #[inline]
 pub(crate) fn map_slice_parallel<F: Kernel<1>>(xs: &[f64], out: &mut [f64]) {
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         if xs.len() >= 4096 {
             use rayon::prelude::*;
@@ -1480,5 +1486,302 @@ pub(crate) mod x86 {
     #[target_feature(enable = "avx2", enable = "fma")]
     pub(crate) unsafe fn map_inplace_avx2<F: Kernel<1>>(buf: &mut [f64]) {
         unsafe { map_vectors_inplace::<Ymm, F>(buf) }
+    }
+}
+
+/// Two binary64 lanes. WebAssembly has no correctly rounded `f64x2` fused
+/// multiply-add. Inside the Dekker band both lanes use the in-range software
+/// FMA. A pair outside that band uses [`fma_f64`], one lane at a time.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) mod wasm {
+    use super::{Add, Div, Kernel, Lanes, Mul, Neg, Sub, Table32, Table128, fma_f64, map_scalar};
+    use core::arch::wasm32::*;
+
+    #[derive(Clone, Copy)]
+    struct V64x2(v128);
+
+    impl Add for V64x2 {
+        type Output = Self;
+        #[inline(always)]
+        fn add(self, b: Self) -> Self {
+            Self(f64x2_add(self.0, b.0))
+        }
+    }
+    impl Sub for V64x2 {
+        type Output = Self;
+        #[inline(always)]
+        fn sub(self, b: Self) -> Self {
+            Self(f64x2_sub(self.0, b.0))
+        }
+    }
+    impl Mul for V64x2 {
+        type Output = Self;
+        #[inline(always)]
+        fn mul(self, b: Self) -> Self {
+            Self(f64x2_mul(self.0, b.0))
+        }
+    }
+    impl Div for V64x2 {
+        type Output = Self;
+        #[inline(always)]
+        fn div(self, b: Self) -> Self {
+            Self(f64x2_div(self.0, b.0))
+        }
+    }
+    impl Neg for V64x2 {
+        type Output = Self;
+        #[inline(always)]
+        fn neg(self) -> Self {
+            Self(f64x2_neg(self.0))
+        }
+    }
+
+    #[inline(always)]
+    fn lane_f64<const N: usize>(v: v128) -> f64 {
+        f64x2_extract_lane::<N>(v)
+    }
+
+    /// Exponent field of both `f64` lanes, in i32 lanes 0 and 1.
+    #[inline(always)]
+    fn exp_field(value: v128) -> v128 {
+        let hi = i32x4_shuffle::<1, 3, 1, 3>(value, value);
+        i32x4_shr(v128_and(hi, i32x4_splat(0x7fff_ffff)), 20)
+    }
+
+    #[inline(always)]
+    fn both_in_range(value: v128, lo: i32, span: i32) -> bool {
+        let exp = exp_field(value);
+        let ge = i32x4_ge(exp, i32x4_splat(lo));
+        let le = i32x4_le(i32x4_sub(exp, i32x4_splat(lo)), i32x4_splat(span));
+        i32x4_all_true(v128_and(ge, le))
+    }
+
+    /// `fma(a, b, c)` for both lanes when every factor is inside the Dekker band
+    /// and the addend is inside the software-FMA band. The arithmetic is the
+    /// in-range body of [`exact_fma_ro`]. A lane outside that body returns
+    /// `None`, and the caller uses [`fma_f64`].
+    #[inline(always)]
+    fn fma_lanes(a: v128, b: v128, c: v128) -> Option<v128> {
+        // Unbiased exponents [-400, 400]. Zero, NaN, and infinity fall through.
+        if !both_in_range(a, 623, 800) || !both_in_range(b, 623, 800) {
+            return None;
+        }
+        let c0 = i32x4_extract_lane::<0>(exp_field(c));
+        let c1 = i32x4_extract_lane::<1>(exp_field(c));
+        let c_ok = |exp: i32, value: f64| value == 0.0 || (124..=1922).contains(&exp);
+        if !c_ok(c0, lane_f64::<0>(c)) || !c_ok(c1, lane_f64::<1>(c)) {
+            return None;
+        }
+        let p = f64x2_mul(a, b);
+        let pe = crate::simd_wasm::dekker_vec(a, b, p);
+        let (s, t) = {
+            let sum = f64x2_add(c, p);
+            let z = f64x2_sub(sum, c);
+            let e = f64x2_add(f64x2_sub(c, f64x2_sub(sum, z)), f64x2_sub(p, z));
+            (sum, e)
+        };
+        let (v, ve) = {
+            let sum = f64x2_add(t, pe);
+            let z = f64x2_sub(sum, t);
+            let e = f64x2_add(f64x2_sub(t, f64x2_sub(sum, z)), f64x2_sub(pe, z));
+            (sum, e)
+        };
+        let ve_nz = f64x2_ne(ve, f64x2_splat(0.0));
+        let lsb0 = i64x2_eq(v128_and(v, i64x2_splat(1)), i64x2_splat(0));
+        let inexact = v128_and(ve_nz, lsb0);
+        let signs_differ = i64x2_ne(
+            v128_and(v128_xor(v, ve), i64x2_splat(i64::MIN)),
+            i64x2_splat(0),
+        );
+        let toward = v128_bitselect(i64x2_splat(-1), i64x2_splat(1), signs_differ);
+        let uv = i64x2_add(v, v128_and(toward, inexact));
+        let y = f64x2_add(s, uv);
+        let y_exp = exp_field(y);
+        if lane_f64::<0>(y) == 0.0
+            || lane_f64::<1>(y) == 0.0
+            || i32x4_extract_lane::<0>(y_exp) == 0
+            || i32x4_extract_lane::<1>(y_exp) == 0
+        {
+            return None;
+        }
+        Some(y)
+    }
+
+    impl Lanes for V64x2 {
+        #[inline(always)]
+        fn splat(v: f64) -> Self {
+            Self(f64x2_splat(v))
+        }
+        #[inline(always)]
+        fn fma(self, b: Self, c: Self) -> Self {
+            if let Some(value) = fma_lanes(self.0, b.0, c.0) {
+                return Self(value);
+            }
+            let lo = fma_f64(
+                lane_f64::<0>(self.0),
+                lane_f64::<0>(b.0),
+                lane_f64::<0>(c.0),
+            );
+            let hi = fma_f64(
+                lane_f64::<1>(self.0),
+                lane_f64::<1>(b.0),
+                lane_f64::<1>(c.0),
+            );
+            Self(f64x2_replace_lane::<1>(f64x2_splat(lo), hi))
+        }
+        #[inline(always)]
+        fn abs(self) -> Self {
+            Self(f64x2_abs(self.0))
+        }
+        #[inline(always)]
+        fn zero_where_below(self, key: Self, limit: f64) -> Self {
+            let below = f64x2_lt(key.0, f64x2_splat(limit));
+            Self(v128_andnot(self.0, below))
+        }
+        #[inline(always)]
+        fn sub_bits(self, bits: u64) -> Self {
+            Self(i64x2_sub(self.0, i64x2_splat(bits as i64)))
+        }
+        #[inline(always)]
+        fn and(self, b: Self) -> Self {
+            Self(v128_and(self.0, b.0))
+        }
+        #[inline(always)]
+        fn and_not(self, b: Self) -> Self {
+            Self(v128_andnot(self.0, b.0))
+        }
+        #[inline(always)]
+        fn all_negative(self) -> bool {
+            lane_f64::<0>(self.0).is_sign_negative() && lane_f64::<1>(self.0).is_sign_negative()
+        }
+        #[inline(always)]
+        fn blend(bits: Self, even: Self, odd: Self) -> Self {
+            let low = v128_and(bits.0, i64x2_splat(1));
+            let mask = i64x2_ne(low, i64x2_splat(0));
+            Self(v128_bitselect(odd.0, even.0, mask))
+        }
+        #[inline(always)]
+        fn negate_by_bit(self, bits: Self, bit: u32) -> Self {
+            let shifted = i64x2_shl(bits.0, 63 - bit);
+            let sign = v128_and(shifted, i64x2_splat(i64::MIN));
+            Self(v128_xor(self.0, sign))
+        }
+        #[inline(always)]
+        fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
+            let j0 = (i64x2_extract_lane::<0>(bits.0) as u64) & 31;
+            let j1 = (i64x2_extract_lane::<1>(bits.0) as u64) & 31;
+            let [hi0, lo0] = table.pairs[j0 as usize];
+            let [hi1, lo1] = table.pairs[j1 as usize];
+            (
+                Self(f64x2_replace_lane::<1>(f64x2_splat(hi0), hi1)),
+                Self(f64x2_replace_lane::<1>(f64x2_splat(lo0), lo1)),
+            )
+        }
+        #[inline(always)]
+        fn scale_by_bits5(self, bits: Self) -> Self {
+            // `i64x2_shr` is an arithmetic shift. Masking the filled sign bits
+            // makes it the logical shift the scalar kernel uses.
+            let m = v128_and(i64x2_shr(bits.0, 5), i64x2_shr(i64x2_splat(i64::MAX), 5));
+            Self(i64x2_add(self.0, i64x2_shl(m, 52)))
+        }
+        #[inline(always)]
+        fn sqrt(self) -> Self {
+            Self(f64x2_sqrt(self.0))
+        }
+        #[inline(always)]
+        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+            let j0 = (i64x2_extract_lane::<0>(bits.0) as u64) & 127;
+            let j1 = (i64x2_extract_lane::<1>(bits.0) as u64) & 127;
+            let pair = |row: &[f64; 128]| {
+                Self(f64x2_replace_lane::<1>(
+                    f64x2_splat(row[j0 as usize]),
+                    row[j1 as usize],
+                ))
+            };
+            (pair(&table.inv), pair(&table.hi), pair(&table.lo))
+        }
+        #[inline(always)]
+        fn and_mask(self, mask: u64) -> Self {
+            Self(v128_and(self.0, i64x2_splat(mask as i64)))
+        }
+        #[inline(always)]
+        fn shr_bits<const SHIFT: u32>(self) -> Self {
+            let shifted = i64x2_shr(self.0, SHIFT);
+            let mask = i64x2_splat((u64::MAX >> SHIFT) as i64);
+            Self(v128_and(shifted, mask))
+        }
+        #[inline(always)]
+        fn sar_bits<const SHIFT: u32>(self) -> Self {
+            Self(i64x2_shr(self.0, SHIFT))
+        }
+        #[inline(always)]
+        fn add_bits(self, bits: Self) -> Self {
+            Self(i64x2_add(self.0, bits.0))
+        }
+        #[inline(always)]
+        fn sub_bits_lanes(self, bits: Self) -> Self {
+            Self(i64x2_sub(self.0, bits.0))
+        }
+        #[inline(always)]
+        fn ult_bit(self, limit: u64) -> Self {
+            let lo = u64::from((i64x2_extract_lane::<0>(self.0) as u64) < limit);
+            let hi = u64::from((i64x2_extract_lane::<1>(self.0) as u64) < limit);
+            Self(i64x2_replace_lane::<1>(i64x2_splat(lo as i64), hi as i64))
+        }
+        #[inline(always)]
+        fn i64_bits_to_f64(self) -> Self {
+            let lo = i64x2_extract_lane::<0>(self.0) as f64;
+            let hi = i64x2_extract_lane::<1>(self.0) as f64;
+            Self(f64x2_replace_lane::<1>(f64x2_splat(lo), hi))
+        }
+        #[inline(always)]
+        fn all_positive_finite(self) -> bool {
+            let lo = lane_f64::<0>(self.0);
+            let hi = lane_f64::<1>(self.0);
+            lo > 0.0 && lo.is_finite() && hi > 0.0 && hi.is_finite()
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn load2(p: *const f64) -> V64x2 {
+        unsafe {
+            let lo = p.read();
+            let hi = p.add(1).read();
+            V64x2(f64x2_replace_lane::<1>(f64x2_splat(lo), hi))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store2(v: V64x2, p: *mut f64) {
+        unsafe {
+            p.write(lane_f64::<0>(v.0));
+            p.add(1).write(lane_f64::<1>(v.0));
+        }
+    }
+
+    /// # Safety
+    /// This binary was compiled with `simd128`, and the slices have one length.
+    pub(crate) unsafe fn map_slice_simd128<F: Kernel<OUT>, const OUT: usize>(
+        xs: &[f64],
+        outs: &mut [&mut [f64]; OUT],
+    ) {
+        let mut i = 0usize;
+        while i + 2 <= xs.len() {
+            let x = unsafe { load2(xs.as_ptr().add(i)) };
+            if F::covers(x) {
+                let y = F::eval(x);
+                let mut o = 0;
+                while o < OUT {
+                    unsafe { store2(y[o], outs[o].as_mut_ptr().add(i)) };
+                    o += 1;
+                }
+            } else {
+                map_scalar::<F, OUT>(xs, outs, i..i + 2);
+            }
+            i += 2;
+        }
+        if i < xs.len() {
+            map_scalar::<F, OUT>(xs, outs, i..xs.len());
+        }
     }
 }

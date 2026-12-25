@@ -835,7 +835,7 @@ pub(super) fn multi_step(
         return false;
     }
     let tiles = plan_tiles(ext, dim, k, boundary);
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     if opts.parallel(input.len()) {
         use rayon::prelude::*;
         let out = super::OutPtr(output);

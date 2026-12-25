@@ -43,7 +43,9 @@ mod simd_x86;
 mod sqrt_td;
 mod text;
 mod u256;
+mod vector;
 mod wide;
+mod words;
 
 use scalar::RoundMode::NearestEven;
 

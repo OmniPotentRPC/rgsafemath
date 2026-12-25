@@ -40,6 +40,17 @@ pub(crate) fn for_rows<T: Send, S>(
     init: impl Fn() -> S + Sync,
     row: impl Fn(&mut S, usize, &mut [T]) + Sync,
 ) {
+    for_rows_on(threads(ns), out, n, init, row);
+}
+
+/// [`for_rows`] with at most this number of threads.
+pub(crate) fn for_rows_on<T: Send, S>(
+    threads: usize,
+    out: &mut [T],
+    n: usize,
+    init: impl Fn() -> S + Sync,
+    row: impl Fn(&mut S, usize, &mut [T]) + Sync,
+) {
     if out.is_empty() {
         return;
     }
@@ -47,7 +58,7 @@ pub(crate) fn for_rows<T: Send, S>(
     {
         use std::sync::{Mutex, PoisonError};
         let rows = out.len().div_ceil(n);
-        let threads = threads(ns).min(rows);
+        let threads = threads.min(rows);
         if threads > 1 {
             let some = rows.div_ceil(8 * threads);
             let parts = Mutex::new(out.chunks_mut(some * n).enumerate());
@@ -66,7 +77,7 @@ pub(crate) fn for_rows<T: Send, S>(
         }
     }
     #[cfg(not(feature = "par"))]
-    let _ = ns;
+    let _ = threads;
     let mut scratch = init();
     for (i, r) in out.chunks_mut(n).enumerate() {
         row(&mut scratch, i, r);

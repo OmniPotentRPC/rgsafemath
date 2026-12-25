@@ -122,7 +122,7 @@ jobs:
           cargo test -p rgsafemath-core --test kernel_bits --test certified_hard_cases
           cargo test -p rgsafemath-core --no-default-features --test kernel_bits --test certified_hard_cases
           cargo test -p rgsafemath-core --lib -- \
-            eft:: exact:: scan:: lanes:: frameops:: batchgeom:: software_sqrt
+            environment:: eft:: exact:: scan:: lanes:: frameops:: batchgeom:: software_sqrt
       - name: Run the C++ header tests on this CPU
         if: matrix.emulator
         env:

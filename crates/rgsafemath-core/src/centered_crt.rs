@@ -1267,8 +1267,8 @@ impl Tile {
         Self { plan, spans }
     }
 
-    /// `A B` modulo enough numbers to round each output correctly, and how many they are. `None`
-    /// if there are not enough of them, and then `out` stays as it is.
+    /// `A B` modulo enough numbers to round each output correctly, and how many with eight bits
+    /// that takes. `None` if there are not enough of them, and then `out` stays as it is.
     fn product(
         &self,
         (a, b): (&[f64], &[f64]),
@@ -1280,8 +1280,9 @@ impl Tile {
         if moduli.is_empty() || out.is_empty() {
             out.fill(0.0);
         } else {
-            let (moduli, exponent) = (Moduli::new(&moduli), self.plan.lattice_exp);
-            residues::product((a, b), [k, n], &moduli, &self.spans, exponent, out);
+            let suitable = Moduli::covering(&self.plan.bound_limbs, &moduli);
+            let exponent = self.plan.lattice_exp;
+            residues::product((a, b), [k, n], &suitable, &self.spans, exponent, out);
         }
         Some(moduli.len())
     }
@@ -1706,7 +1707,8 @@ fn select_output_lattice_moduli(plan: &OutputLatticePlan, low_byte: bool) -> Opt
 
 /// Finite binary64 `A (m x k) * B (k x n)` by the residues of its outputs, which are integers in
 /// units of `2^E`. With `use_sparse_low_byte`, 256 is one of the moduli. The last result is the
-/// number of moduli.
+/// number of moduli of eight bits that the outputs need. A CPU whose vectors suit larger moduli
+/// takes fewer of those instead.
 ///
 /// Falls back to the limb engines, with no moduli, if twice an output can have more than 308 bits
 /// in this unit, or more than 316 bits with the modulus 256.

@@ -16,7 +16,19 @@ import rgsafemath as sm
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux forks workers")
 
 MATRIX = np.random.default_rng(7).standard_normal((300, 300))
+LONG = np.linspace(0.01, 0.99, 200_000)
+WORDS = np.array([sm.binary128_from_f64(x) for x in LONG[::10]], dtype=np.uint64)
 KERNELS = {
+    **{
+        name: lambda function=getattr(sm, name): function(LONG)
+        for name in sm.__all__
+        if name.endswith("_parallel") and not name.startswith("atan2")
+    },
+    "atan2_certified_slice_parallel": lambda: sm.atan2_certified_slice_parallel(LONG, LONG[::-1]),
+    "binary128_add": lambda: sm.binary128_add(WORDS, WORDS, threads=4),
+    "binary128_sum": lambda: sm.binary128_sum(WORDS, threads=4),
+    "binary128_dot": lambda: sm.binary128_dot(WORDS, WORDS, threads=4),
+    "blue_norm2_rows of short rows": lambda: sm.blue_norm2_rows(LONG[:199_998].reshape(-1, 3)),
     "exact_gemm": lambda: sm.exact_gemm(MATRIX, MATRIX),
     "gemm_dot2": lambda: sm.gemm_dot2(MATRIX, MATRIX),
     "ozaki2_gemm": lambda: sm.ozaki2_gemm(MATRIX, MATRIX)[0],

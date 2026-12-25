@@ -388,7 +388,7 @@ them.
 
 The exact functions return the same bits with all settings of x86-64 and
 AArch64.
-They read the control register first, which takes less than a nanosecond.
+They read the control register first, which takes 1 to 5 nanoseconds.
 With other settings than the default ones, they change it for their own work.
 The thread then gets its settings back, and the exceptions that it has collected
 stay known.

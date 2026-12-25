@@ -774,6 +774,9 @@ ONE = {
     "phi2": Kernel(value("phi2_certified"), phi2, phi_points, 0.508, slices="phi2"),
     "sinpi": Kernel(value("sinpi_certified"), arb.sin_pi, turn_points, 0.511, slices="sinpi"),
     "cospi": Kernel(value("cospi_certified"), arb.cos_pi, turn_points, 0.511, slices="cospi"),
+    "sincospi": Kernel(
+        outputs("sincospi", 1, 2), lambda x: (x.sin_pi(), x.cos_pi()), turn_points, 0.511
+    ),
     "sinhc": Kernel(outputs("sinhc_pair", 1, 2, slice(1)), sinhc, sinhc_points, 0.514),
     "sinhc_e": Kernel(outputs("sinhc_pair", 1, 2, slice(1, 2)), sinhc_e, sinhc_points, 0.510),
     "ln_gamma": Kernel(
@@ -808,6 +811,10 @@ def small_and_large() -> list[float]:
 
 def finite_sums() -> Iterator[tuple[float, float]]:
     yield from (p for p in signed_pairs() if math.isfinite(p[0] + p[1]))
+
+
+def ordered_sums() -> Iterator[tuple[float, float]]:
+    yield from (p for p in finite_sums() if abs(p[0]) >= abs(p[1]))
 
 
 def finite_products() -> Iterator[tuple[float, float]]:
@@ -1030,6 +1037,7 @@ SEVERAL = {
         value("student_t_quantile_certified", 2), student_t_quantile, student_quantile_points, 0.502
     ),
     "two_sum": Kernel(pair("two_sum"), sum_and_error, finite_sums, 0.5),
+    "fast_two_sum": Kernel(pair("fast_two_sum"), sum_and_error, ordered_sums, 0.5),
     "two_prod": Kernel(pair("two_prod"), product_and_error, finite_products, 0.5),
     "two_prod_fma": Kernel(pair("two_prod_fma"), product_and_error, finite_products, 0.5),
     "exact_fma": Kernel(

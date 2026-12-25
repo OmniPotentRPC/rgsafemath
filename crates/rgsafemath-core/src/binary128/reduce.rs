@@ -889,11 +889,13 @@ fn window_from_wide(acc: super::dot_x86::WideAcc, anchor: i32) -> Window {
 
 fn partial_part(x: &[Binary128], y: &[Binary128]) -> Part {
     #[cfg(target_arch = "x86_64")]
-    if let Some(acc) = super::dot_x86::accum_unit(x, y) {
-        return Part::Fast(window_from_wide(acc, -224));
-    }
-    if let Some(span) = super::dot_x86::accum_span(x, y) {
-        return Part::Fast(window_from_wide(span.acc, span.anchor));
+    {
+        if let Some(acc) = super::dot_x86::accum_unit(x, y) {
+            return Part::Fast(window_from_wide(acc, -224));
+        }
+        if let Some(span) = super::dot_x86::accum_span(x, y) {
+            return Part::Fast(window_from_wide(span.acc, span.anchor));
+        }
     }
     let mut win = Window::new();
     for i in 0..x.len() {

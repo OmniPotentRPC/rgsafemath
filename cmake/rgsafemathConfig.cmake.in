@@ -1,0 +1,31 @@
+# Targets of an installed rgsafemath:
+#   rgsafemath::rgsafemath  the C library, with the C and C++ headers
+#   rgsafemath::f90         the Fortran modules, component f90
+#   rgsafemath::highway     the Highway kernels, component highway
+@PACKAGE_INIT@
+
+if(NOT TARGET rgsafemath::rgsafemath)
+  add_library(rgsafemath::rgsafemath @RGSAFEMATH_LINKAGE@ IMPORTED)
+  set_target_properties(rgsafemath::rgsafemath PROPERTIES
+    IMPORTED_LOCATION "@PACKAGE_RGSAFEMATH_INSTALLED_FILE@"
+    INTERFACE_INCLUDE_DIRECTORIES "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@"
+    INTERFACE_LINK_LIBRARIES "@RGSAFEMATH_SYSTEM_LIBS@"
+  )
+  if(NOT "@RGSAFEMATH_IMPLIB@" STREQUAL "")
+    set_target_properties(rgsafemath::rgsafemath PROPERTIES IMPORTED_IMPLIB "@PACKAGE_RGSAFEMATH_INSTALLED_IMPLIB@")
+  elseif("@RGSAFEMATH_LINKAGE@" STREQUAL "SHARED")
+    set_target_properties(rgsafemath::rgsafemath PROPERTIES IMPORTED_SONAME "@RGSAFEMATH_FILE@")
+  endif()
+endif()
+
+if("@RGSAFEMATH_WITH_HIGHWAY@")
+  include(CMakeFindDependencyMacro)
+  find_dependency(hwy CONFIG)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/rgsafemathTargets.cmake" OPTIONAL)
+foreach(component IN ITEMS f90 highway)
+  if(TARGET rgsafemath::${component})
+    set(rgsafemath_${component}_FOUND TRUE)
+  endif()
+endforeach()
+check_required_components(rgsafemath)

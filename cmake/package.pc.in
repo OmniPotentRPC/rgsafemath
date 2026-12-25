@@ -1,0 +1,11 @@
+prefix=${pcfiledir}/@PC_PREFIX@
+libdir=${pcfiledir}/..
+includedir=${pcfiledir}/@PC_INCLUDEDIR@
+
+Name: @PC_NAME@
+Description: Certified floating-point kernels with a C library
+URL: https://github.com/OmniPotentRPC/rgsafemath
+Version: @PROJECT_VERSION@
+Requires: @PC_REQUIRES@
+Libs: -L${libdir} @PC_LIBS@
+Cflags: -I${includedir}

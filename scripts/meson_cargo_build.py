@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Helper invoked by Meson custom_target to build librgsafemath.a via Cargo."""
+"""Helper invoked by Meson custom_target to build librgsafemath via Cargo."""
 
 import argparse
+import filecmp
 import os
 import shutil
 import subprocess
@@ -19,7 +20,15 @@ def main() -> None:
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--target-dir", required=True)
     parser.add_argument("--profile", choices=["debug", "release"], default="release")
-    parser.add_argument("--output", required=True)
+    parser.add_argument("--crate-type", choices=["staticlib", "cdylib"], required=True)
+    parser.add_argument("--link-arg", help="Argument for the linker of a cdylib.")
+    parser.add_argument(
+        "--built",
+        nargs="+",
+        required=True,
+        help="Names that Cargo gives the files, in the order of --output.",
+    )
+    parser.add_argument("--output", nargs="+", required=True)
     parser.add_argument(
         "--no-default-features",
         action="store_true",
@@ -40,11 +49,16 @@ def main() -> None:
         and "vendored-sources" in vendor_cfg.read_text(encoding="utf-8", errors="ignore")
     )
 
+    # Only one crate type: a static library then needs no linker for the target,
+    # and link-time optimization reaches the C library.
     cmd = [
         "cargo",
-        "build",
+        "rustc",
         "-p",
         "rgsafemath-capi",
+        "--lib",
+        "--crate-type",
+        args.crate_type,
         "--manifest-path",
         str(manifest_path),
         "--target-dir",
@@ -56,18 +70,21 @@ def main() -> None:
         cmd.append("--no-default-features")
     if args.offline or cargo_net_offline() or has_vendored:
         cmd.append("--offline")
+    if args.link_arg:
+        cmd += ["--", "-C", f"link-arg={args.link_arg}"]
 
     subprocess.run(cmd, cwd=manifest_dir, check=True)
     cargo_target = os.environ.get("CARGO_BUILD_TARGET", "").strip()
     if cargo_target.endswith(".json"):
         cargo_target = Path(cargo_target).stem
     profile_dir = Path(args.target_dir) / cargo_target / args.profile
-    candidates = [profile_dir / "librgsafemath.a", profile_dir / "rgsafemath.lib"]
-    built = next((path for path in candidates if path.is_file()), None)
-    if built is None:
-        looked = ", ".join(str(path) for path in candidates)
-        raise SystemExit(f"cargo staticlib not found; looked for {looked}")
-    shutil.copy2(built, Path(args.output))
+    for name, output in zip(args.built, args.output, strict=True):
+        built = profile_dir / name
+        if not built.is_file():
+            raise SystemExit(f"Cargo did not write {built}")
+        # An equal file keeps its time, so nothing links again.
+        if not (os.path.exists(output) and filecmp.cmp(built, output, shallow=False)):
+            shutil.copy2(built, output)
 
 
 if __name__ == "__main__":

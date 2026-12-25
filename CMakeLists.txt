@@ -3,72 +3,128 @@ cmake_minimum_required(VERSION 3.22)
 project(rgsafemath VERSION 0.13.0 LANGUAGES C CXX)
 # [[[end]]]
 
-option(RGSAFEMATH_BUILD_TESTS "Build C/C++ tests" ON)
+include(GNUInstallDirs)
+
+option(BUILD_SHARED_LIBS "Use the shared library instead of the static one" OFF)
+option(RGSAFEMATH_INSTALL "Install the library, the headers and the package files" ${PROJECT_IS_TOP_LEVEL})
+option(RGSAFEMATH_BUILD_TESTS "Build C/C++ tests" ${PROJECT_IS_TOP_LEVEL})
 option(RGSAFEMATH_BUILD_FORTRAN "Build Fortran 2008 bindings" ON)
-option(RGSAFEMATH_WITH_HIGHWAY "Build optional Google Highway portable multi-ISA SIMD library when libhwy is available" OFF)
+option(RGSAFEMATH_WITH_HIGHWAY "Build the kernels for Google Highway; needs libhwy" OFF)
 set(RGSAFEMATH_WITH_MPI "AUTO" CACHE STRING "MPI output-lattice test: AUTO, ON, or OFF")
 set_property(CACHE RGSAFEMATH_WITH_MPI PROPERTY STRINGS AUTO ON OFF)
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
-
-set(RGSAFEMATH_CARGO_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo-target")
 set(RGSAFEMATH_CARGO_TARGET "$ENV{CARGO_BUILD_TARGET}" CACHE STRING "Rust target for Cargo; empty builds for the host")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
   set(RGSAFEMATH_CARGO_PROFILE "debug")
-  set(RGSAFEMATH_CARGO_FLAGS "")
 else()
   set(RGSAFEMATH_CARGO_PROFILE "release")
-  set(RGSAFEMATH_CARGO_FLAGS "--release")
 endif()
 
-if(WIN32)
-  set(RGSAFEMATH_LIB_NAME "rgsafemath.lib")
+# Releases with the same ABI version replace each other. Before 1.0 that is one minor version.
+if(PROJECT_VERSION_MAJOR EQUAL 0)
+  set(RGSAFEMATH_ABI_VERSION "0.${PROJECT_VERSION_MINOR}")
+  set(RGSAFEMATH_COMPATIBILITY SameMinorVersion)
 else()
-  set(RGSAFEMATH_LIB_NAME "librgsafemath.a")
+  set(RGSAFEMATH_ABI_VERSION "${PROJECT_VERSION_MAJOR}")
+  set(RGSAFEMATH_COMPATIBILITY SameMajorVersion)
 endif()
-# The Ninja generator rewrites a backslash in a recorded path.
-# Keep the Cargo target in a literal file and stage the library at a fixed path.
-set(RGSAFEMATH_CARGO_TARGET_FILE "${CMAKE_BINARY_DIR}/rgsafemath-cargo-target.cmake")
+
+# Cargo gives the library the name RGSAFEMATH_BUILT, and RGSAFEMATH_FILE is its installed name.
+# A shared library on Unix has the ABI version in that name and in its header. The name of Cargo
+# is then a symbolic link to it.
+set(RGSAFEMATH_IMPLIB "")
+set(RGSAFEMATH_LINK_ARG "")
+if(BUILD_SHARED_LIBS)
+  set(RGSAFEMATH_LINKAGE SHARED)
+  set(RGSAFEMATH_CRATE_TYPE cdylib)
+  if(WIN32)
+    set(RGSAFEMATH_BUILT "rgsafemath.dll")
+    set(RGSAFEMATH_FILE "${RGSAFEMATH_BUILT}")
+    if(MINGW)
+      set(RGSAFEMATH_IMPLIB "librgsafemath.dll.a")
+    else()
+      set(RGSAFEMATH_IMPLIB "rgsafemath.dll.lib")
+    endif()
+  elseif(APPLE)
+    set(RGSAFEMATH_BUILT "librgsafemath.dylib")
+    set(RGSAFEMATH_FILE "librgsafemath.${RGSAFEMATH_ABI_VERSION}.dylib")
+    set(RGSAFEMATH_LINK_ARG "-Wl,-install_name,@rpath/${RGSAFEMATH_FILE}")
+  else()
+    set(RGSAFEMATH_BUILT "librgsafemath.so")
+    set(RGSAFEMATH_FILE "librgsafemath.so.${RGSAFEMATH_ABI_VERSION}")
+    set(RGSAFEMATH_LINK_ARG "-Wl,-soname,${RGSAFEMATH_FILE}")
+  endif()
+else()
+  set(RGSAFEMATH_LINKAGE STATIC)
+  set(RGSAFEMATH_CRATE_TYPE staticlib)
+  if(WIN32 AND NOT MINGW)
+    set(RGSAFEMATH_BUILT "rgsafemath.lib")
+  else()
+    set(RGSAFEMATH_BUILT "librgsafemath.a")
+  endif()
+  set(RGSAFEMATH_FILE "${RGSAFEMATH_BUILT}")
+endif()
+
+# Libraries of the system that the Rust standard library in a static library needs.
+set(RGSAFEMATH_SYSTEM_LIBS "")
+if(NOT BUILD_SHARED_LIBS)
+  if(WIN32)
+    set(RGSAFEMATH_SYSTEM_LIBS ws2_32 userenv bcrypt ntdll advapi32 synchronization)
+  else()
+    set(RGSAFEMATH_SYSTEM_LIBS m pthread ${CMAKE_DL_LIBS})
+  endif()
+endif()
+
+# The Ninja generator rewrites a backslash in a recorded path, so a file holds the Cargo target.
+set(RGSAFEMATH_CARGO_TARGET_FILE "${PROJECT_BINARY_DIR}/rgsafemath-cargo-target.cmake")
 file(WRITE "${RGSAFEMATH_CARGO_TARGET_FILE}" "set(RGSAFEMATH_RECORDED_TARGET [==[${RGSAFEMATH_CARGO_TARGET}]==])\n")
-set(RGSAFEMATH_STATIC_LIB "${CMAKE_BINARY_DIR}/rgsafemath-stage/${RGSAFEMATH_LIB_NAME}")
 if(CMAKE_HOST_WIN32)
   set(RGSAFEMATH_HOST_WIN32 ON)
 else()
   set(RGSAFEMATH_HOST_WIN32 OFF)
 endif()
 
-add_custom_command(
-  OUTPUT "${RGSAFEMATH_STATIC_LIB}"
+# Cargo itself decides whether a source file changed, so every build runs it.
+set(RGSAFEMATH_STAGE "${PROJECT_BINARY_DIR}/rgsafemath-stage")
+set(RGSAFEMATH_STAGED "${RGSAFEMATH_STAGE}/${RGSAFEMATH_FILE}")
+if(RGSAFEMATH_IMPLIB)
+  list(APPEND RGSAFEMATH_STAGED "${RGSAFEMATH_STAGE}/${RGSAFEMATH_IMPLIB}")
+endif()
+add_custom_target(rgsafemath_cargo ALL
   COMMAND "${CMAKE_COMMAND}"
           "-DRGSAFEMATH_TARGET_FILE=${RGSAFEMATH_CARGO_TARGET_FILE}"
-          "-DRGSAFEMATH_TARGET_DIR=${RGSAFEMATH_CARGO_TARGET_DIR}"
+          "-DRGSAFEMATH_TARGET_DIR=${PROJECT_BINARY_DIR}/cargo-target"
           "-DRGSAFEMATH_PROFILE=${RGSAFEMATH_CARGO_PROFILE}"
-          "-DRGSAFEMATH_LIB_NAME=${RGSAFEMATH_LIB_NAME}"
-          "-DRGSAFEMATH_STAGED=${RGSAFEMATH_STATIC_LIB}"
+          "-DRGSAFEMATH_CRATE_TYPE=${RGSAFEMATH_CRATE_TYPE}"
+          "-DRGSAFEMATH_LINK_ARG=${RGSAFEMATH_LINK_ARG}"
+          "-DRGSAFEMATH_BUILT=${RGSAFEMATH_BUILT}"
+          "-DRGSAFEMATH_IMPLIB=${RGSAFEMATH_IMPLIB}"
+          "-DRGSAFEMATH_STAGE=${RGSAFEMATH_STAGE}"
+          "-DRGSAFEMATH_FILE=${RGSAFEMATH_FILE}"
           "-DRGSAFEMATH_CARGO=${CARGO_EXECUTABLE}"
-          "-DRGSAFEMATH_MANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
+          "-DRGSAFEMATH_MANIFEST=${PROJECT_SOURCE_DIR}/Cargo.toml"
           "-DRGSAFEMATH_HOST_WIN32=${RGSAFEMATH_HOST_WIN32}"
-          -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/cmake_cargo_build.cmake"
-  DEPENDS "${RGSAFEMATH_CARGO_TARGET_FILE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/cmake_cargo_build.cmake"
-  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+          -P "${PROJECT_SOURCE_DIR}/scripts/cmake_cargo_build.cmake"
+  BYPRODUCTS ${RGSAFEMATH_STAGED}
+  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   COMMENT "Building librgsafemath via Cargo (${RGSAFEMATH_CARGO_PROFILE})"
   VERBATIM
 )
-add_custom_target(rgsafemath_cargo ALL DEPENDS "${RGSAFEMATH_STATIC_LIB}")
 
-add_library(rgsafemath STATIC IMPORTED GLOBAL)
-add_dependencies(rgsafemath rgsafemath_cargo)
-set_target_properties(rgsafemath PROPERTIES
-  IMPORTED_LOCATION "${RGSAFEMATH_STATIC_LIB}"
-  INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/include"
+add_library(rgsafemath::rgsafemath ${RGSAFEMATH_LINKAGE} IMPORTED GLOBAL)
+add_library(rgsafemath ALIAS rgsafemath::rgsafemath)
+add_dependencies(rgsafemath::rgsafemath rgsafemath_cargo)
+set_target_properties(rgsafemath::rgsafemath PROPERTIES
+  IMPORTED_LOCATION "${RGSAFEMATH_STAGE}/${RGSAFEMATH_FILE}"
+  INTERFACE_INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/include"
+  INTERFACE_LINK_LIBRARIES "${RGSAFEMATH_SYSTEM_LIBS}"
 )
-if(UNIX AND NOT APPLE)
-  set_property(TARGET rgsafemath APPEND PROPERTY INTERFACE_LINK_LIBRARIES m pthread dl)
-elseif(APPLE)
-  set_property(TARGET rgsafemath APPEND PROPERTY INTERFACE_LINK_LIBRARIES m pthread)
+if(RGSAFEMATH_IMPLIB)
+  set_target_properties(rgsafemath::rgsafemath PROPERTIES IMPORTED_IMPLIB "${RGSAFEMATH_STAGE}/${RGSAFEMATH_IMPLIB}")
+elseif(BUILD_SHARED_LIBS)
+  set_target_properties(rgsafemath::rgsafemath PROPERTIES IMPORTED_SONAME "${RGSAFEMATH_FILE}")
 endif()
-
-add_library(rgsafemath::rgsafemath ALIAS rgsafemath)
 
 if(RGSAFEMATH_BUILD_TESTS)
   enable_testing()
@@ -150,6 +206,7 @@ if(RGSAFEMATH_BUILD_TESTS)
   endif()
 endif()
 
+set(RGSAFEMATH_EXPORTED "")
 if(RGSAFEMATH_BUILD_FORTRAN)
   include(CheckLanguage)
   check_language(Fortran)
@@ -159,7 +216,18 @@ if(RGSAFEMATH_BUILD_FORTRAN)
       fortran/src/rgsafemath_ffi.f90
       fortran/src/rgsafemath.f90
     )
+    add_library(rgsafemath::f90 ALIAS rgsafemath_f90)
+    set_target_properties(rgsafemath_f90 PROPERTIES
+      EXPORT_NAME f90
+      POSITION_INDEPENDENT_CODE ON
+      Fortran_MODULE_DIRECTORY "${PROJECT_BINARY_DIR}/fortran-modules"
+    )
+    target_include_directories(rgsafemath_f90 PUBLIC
+      "$<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/fortran-modules>"
+      "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/rgsafemath>"
+    )
     target_link_libraries(rgsafemath_f90 PUBLIC rgsafemath::rgsafemath)
+    list(APPEND RGSAFEMATH_EXPORTED rgsafemath_f90)
     if(RGSAFEMATH_BUILD_TESTS)
       add_executable(test_rgsafemath_f90 fortran/test/test_rgsafemath.f90)
       target_link_libraries(test_rgsafemath_f90 PRIVATE rgsafemath_f90)
@@ -169,51 +237,97 @@ if(RGSAFEMATH_BUILD_FORTRAN)
 endif()
 
 if(RGSAFEMATH_WITH_HIGHWAY)
-  find_package(hwy 1.0 QUIET CONFIG)
-  if(NOT TARGET hwy)
-    find_package(PkgConfig QUIET)
-    if(PkgConfig_FOUND)
-      pkg_check_modules(HWY IMPORTED_TARGET libhwy)
-    endif()
+  find_package(hwy 1.0 CONFIG REQUIRED)
+  add_library(rgsafemath_highway STATIC integrations/highway/rgsafemath_highway.cc)
+  add_library(rgsafemath::highway ALIAS rgsafemath_highway)
+  set_target_properties(rgsafemath_highway PROPERTIES EXPORT_NAME highway POSITION_INDEPENDENT_CODE ON)
+  target_compile_features(rgsafemath_highway PRIVATE cxx_std_17)
+  # Highway includes the source file once for each instruction set, by its name.
+  target_include_directories(rgsafemath_highway PRIVATE "${PROJECT_SOURCE_DIR}/integrations/highway")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(rgsafemath_highway PRIVATE -O3 -ffp-contract=off -fno-fast-math)
   endif()
-  if(TARGET hwy OR TARGET PkgConfig::HWY)
-    add_library(rgsafemath_highway STATIC integrations/highway/rgsafemath_highway.cc)
-    target_compile_features(rgsafemath_highway PUBLIC cxx_std_17)
-    target_include_directories(rgsafemath_highway PUBLIC
-      "${CMAKE_CURRENT_SOURCE_DIR}/include"
-      "${CMAKE_CURRENT_SOURCE_DIR}/integrations/highway"
-    )
-    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-      target_compile_options(rgsafemath_highway PRIVATE -O3 -ffp-contract=off)
-    endif()
-    if(TARGET hwy)
-      target_link_libraries(rgsafemath_highway PUBLIC rgsafemath::rgsafemath hwy)
-    else()
-      target_link_libraries(rgsafemath_highway PUBLIC rgsafemath::rgsafemath PkgConfig::HWY)
-    endif()
-    add_library(rgsafemath::highway ALIAS rgsafemath_highway)
-    if(RGSAFEMATH_BUILD_TESTS)
-      add_executable(highway_api_test integrations/highway/test_highway_rgsafemath.cc)
-      target_compile_features(highway_api_test PRIVATE cxx_std_17)
-      target_link_libraries(highway_api_test PRIVATE rgsafemath::highway)
-      add_test(NAME highway_api_test COMMAND highway_api_test)
-    endif()
-    install(TARGETS rgsafemath_highway ARCHIVE DESTINATION lib)
-  else()
-    message(WARNING "RGSAFEMATH_WITH_HIGHWAY=ON requested, but libhwy was not found.")
+  target_link_libraries(rgsafemath_highway PUBLIC rgsafemath::rgsafemath PRIVATE hwy::hwy)
+  list(APPEND RGSAFEMATH_EXPORTED rgsafemath_highway)
+  if(RGSAFEMATH_BUILD_TESTS)
+    add_executable(highway_api_test integrations/highway/test_highway_rgsafemath.cc)
+    target_compile_features(highway_api_test PRIVATE cxx_std_17)
+    target_link_libraries(highway_api_test PRIVATE rgsafemath::highway hwy::hwy)
+    add_test(NAME highway_api_test COMMAND highway_api_test)
   endif()
 endif()
 
-install(FILES
-  include/rgsafemath.h
-  include/rgsafemath_version.h
-  include/rgsafemath.hpp
-  include/rgsafemath_dlpack.h
-  include/rgsafemath_eigen.hpp
-  include/rgsafemath_mpi.h
-  include/rgsafemath_ucx.h
-  include/rgsafemath_enzyme.h
-  include/rgsafemath_highway.h
-  DESTINATION include
-)
-install(FILES "${RGSAFEMATH_STATIC_LIB}" DESTINATION lib)
+if(RGSAFEMATH_INSTALL)
+  include(CMakePackageConfigHelpers)
+  install(FILES
+    include/rgsafemath.h
+    include/rgsafemath_version.h
+    include/rgsafemath.hpp
+    include/rgsafemath_dlpack.h
+    include/rgsafemath_eigen.hpp
+    include/rgsafemath_mpi.h
+    include/rgsafemath_ucx.h
+    include/rgsafemath_enzyme.h
+    include/rgsafemath_highway.h
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+  )
+
+  # The directory of the library itself. A DLL belongs to the programs, its import library does not.
+  set(RGSAFEMATH_LIB_DIR "${CMAKE_INSTALL_LIBDIR}")
+  if(RGSAFEMATH_IMPLIB)
+    set(RGSAFEMATH_LIB_DIR "${CMAKE_INSTALL_BINDIR}")
+    install(FILES "${RGSAFEMATH_STAGE}/${RGSAFEMATH_IMPLIB}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+  endif()
+  if(BUILD_SHARED_LIBS)
+    install(PROGRAMS "${RGSAFEMATH_STAGE}/${RGSAFEMATH_FILE}" DESTINATION "${RGSAFEMATH_LIB_DIR}")
+  else()
+    install(FILES "${RGSAFEMATH_STAGE}/${RGSAFEMATH_FILE}" DESTINATION "${RGSAFEMATH_LIB_DIR}")
+  endif()
+  if(NOT RGSAFEMATH_FILE STREQUAL RGSAFEMATH_BUILT)
+    install(FILES "${RGSAFEMATH_STAGE}/${RGSAFEMATH_BUILT}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+  endif()
+
+  # Package files for find_package. Cargo built the library, so the configuration file declares it,
+  # and CMake exports the targets that it compiled itself.
+  set(RGSAFEMATH_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/rgsafemath")
+  set(RGSAFEMATH_INSTALLED_FILE "${RGSAFEMATH_LIB_DIR}/${RGSAFEMATH_FILE}")
+  set(RGSAFEMATH_INSTALLED_IMPLIB "${CMAKE_INSTALL_LIBDIR}/${RGSAFEMATH_IMPLIB}")
+  configure_package_config_file(cmake/rgsafemathConfig.cmake.in rgsafemathConfig.cmake
+    INSTALL_DESTINATION "${RGSAFEMATH_CMAKE_DIR}"
+    PATH_VARS CMAKE_INSTALL_INCLUDEDIR RGSAFEMATH_INSTALLED_FILE RGSAFEMATH_INSTALLED_IMPLIB
+  )
+  write_basic_package_version_file("${PROJECT_BINARY_DIR}/rgsafemathConfigVersion.cmake"
+    COMPATIBILITY ${RGSAFEMATH_COMPATIBILITY}
+  )
+  install(FILES "${PROJECT_BINARY_DIR}/rgsafemathConfig.cmake" "${PROJECT_BINARY_DIR}/rgsafemathConfigVersion.cmake"
+    DESTINATION "${RGSAFEMATH_CMAKE_DIR}"
+  )
+  if(RGSAFEMATH_EXPORTED)
+    install(TARGETS ${RGSAFEMATH_EXPORTED} EXPORT rgsafemathTargets ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    install(EXPORT rgsafemathTargets NAMESPACE rgsafemath:: DESTINATION "${RGSAFEMATH_CMAKE_DIR}")
+  endif()
+
+  # Package files for pkg-config. All paths start at the directory of the file, so an installed
+  # tree can move, and `cmake --install --prefix` works.
+  set(pc_dir "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig")
+  file(RELATIVE_PATH PC_PREFIX "${pc_dir}" "${CMAKE_INSTALL_PREFIX}")
+  file(RELATIVE_PATH PC_INCLUDEDIR "${pc_dir}" "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
+  set(PC_NAME rgsafemath)
+  set(PC_REQUIRES "")
+  list(TRANSFORM RGSAFEMATH_SYSTEM_LIBS PREPEND "-l" OUTPUT_VARIABLE PC_LIBS)
+  list(PREPEND PC_LIBS -lrgsafemath)
+  list(JOIN PC_LIBS " " PC_LIBS)
+  configure_file(cmake/package.pc.in rgsafemath.pc @ONLY)
+  install(FILES "${PROJECT_BINARY_DIR}/rgsafemath.pc" DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+  if(TARGET rgsafemath_f90)
+    set(PC_NAME rgsafemath_f90)
+    set(PC_REQUIRES rgsafemath)
+    set(PC_INCLUDEDIR "${PC_INCLUDEDIR}/rgsafemath")
+    set(PC_LIBS -lrgsafemath_f90)
+    configure_file(cmake/package.pc.in rgsafemath_f90.pc @ONLY)
+    install(FILES "${PROJECT_BINARY_DIR}/rgsafemath_f90.pc" DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
+    install(DIRECTORY "${PROJECT_BINARY_DIR}/fortran-modules/" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/rgsafemath"
+      FILES_MATCHING PATTERN "*.mod"
+    )
+  endif()
+endif()

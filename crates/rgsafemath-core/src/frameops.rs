@@ -18,12 +18,6 @@ fn avx512_cached() -> bool {
     AVX512_CACHE.load(core::sync::atomic::Ordering::Relaxed) >= 2
 }
 
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[inline(always)]
-fn avx512_dqvl_cached() -> bool {
-    AVX512_CACHE.load(core::sync::atomic::Ordering::Relaxed) == 3
-}
-
 #[inline(always)]
 fn have_avx512() -> bool {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
@@ -112,8 +106,8 @@ const ROWS_SHORT_BELOW: usize = 16;
 pub fn frame_sum(x: &[f64]) -> f64 {
     let n = x.len();
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 8 && avx512_dqvl_cached() {
-        return unsafe { avx::mean_impl_dqvl::<false>(x) };
+    if n >= 8 && avx512_cached() {
+        return unsafe { avx::mean_impl::<false>(x) };
     }
     sum_cold(x)
 }
@@ -124,9 +118,6 @@ fn sum_cold(x: &[f64]) -> f64 {
     let n = x.len();
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if n >= 8 && have_avx512() {
-        if avx512_dqvl_cached() {
-            return unsafe { avx::mean_impl_dqvl::<false>(x) };
-        }
         return unsafe { avx::mean_impl::<false>(x) };
     }
     short_sum(x)
@@ -223,9 +214,6 @@ fn mean_cold(x: &[f64]) -> f64 {
     let n = x.len();
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if n >= 8 && have_avx512() {
-        if avx512_dqvl_cached() {
-            return unsafe { avx::mean_impl_dqvl::<true>(x) };
-        }
         return unsafe { avx::mean_impl::<true>(x) };
     }
     short_sum(x) / (n as i64) as f64
@@ -249,8 +237,8 @@ fn mean_sum2(x: &[f64]) -> f64 {
         return short_sum(x) / (n as i64) as f64;
     }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    if n >= 8 && avx512_dqvl_cached() {
-        return unsafe { avx::mean_impl_dqvl::<true>(x) };
+    if n >= 8 && avx512_cached() {
+        return unsafe { avx::mean_impl::<true>(x) };
     }
     mean_cold(x)
 }
@@ -1572,125 +1560,6 @@ mod avx {
         );
         *c = _mm512_add_pd(*c, e);
         *s = t;
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq,avx512vl")]
-    pub(super) unsafe fn mean_impl_dqvl<const DIV: bool>(x: &[f64]) -> f64 {
-        unsafe {
-            let n = x.len();
-            if n == 12 {
-                let p = x.as_ptr();
-                let a0 = _mm256_loadu_pd(p);
-                let a1 = _mm256_loadu_pd(p.add(4));
-                let a2 = _mm256_loadu_pd(p.add(8));
-                // Sign-masked u64 max is bit-exact IEEE magnitude max and propagates Inf/NaN.
-                let mask = _mm256_set1_epi64x(0x7fff_ffff_ffff_ffffu64 as i64);
-                let m4 = _mm256_max_epu64(
-                    _mm256_max_epu64(
-                        _mm256_and_si256(_mm256_castpd_si256(a0), mask),
-                        _mm256_and_si256(_mm256_castpd_si256(a1), mask),
-                    ),
-                    _mm256_and_si256(_mm256_castpd_si256(a2), mask),
-                );
-                let m2 = _mm_max_epu64(
-                    _mm256_castsi256_si128(m4),
-                    _mm256_extracti128_si256::<1>(m4),
-                );
-                let m1 = _mm_max_epu64(m2, _mm_unpackhi_epi64(m2, m2));
-                // Keep exponent bits in XMM for scale/inv_scale (avoids GPR->SIMD crossings).
-                let eb_v = _mm_and_si128(m1, _mm_set1_epi64x(0x7ff0_0000_0000_0000u64 as i64));
-                let exp = ((_mm_cvtsi128_si64(m1) as u64) >> 52) as u32;
-                if exp.wrapping_sub(0x100) <= 0x600 {
-                    // Scale by 2^(58 - e_max) so |x_i * scale| < 2^59 and 12 * 2^59 < 2^63.
-                    let s_v = _mm_sub_epi64(_mm_set1_epi64x(0x8380_0000_0000_0000u64 as i64), eb_v);
-                    let sv = _mm256_castsi256_pd(_mm256_broadcastq_epi64(s_v));
-                    let i0 = _mm256_cvtpd_epi64(_mm256_mul_pd(a0, sv));
-                    let i1 = _mm256_cvtpd_epi64(_mm256_mul_pd(a1, sv));
-                    let i2 = _mm256_cvtpd_epi64(_mm256_mul_pd(a2, sv));
-                    let s4 = _mm256_add_epi64(_mm256_add_epi64(i0, i1), i2);
-                    let s2 = _mm_add_epi64(
-                        _mm256_castsi256_si128(s4),
-                        _mm256_extracti128_si256::<1>(s4),
-                    );
-                    let s1 = _mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2));
-                    let isum = _mm_cvtsi128_si64(s1);
-                    if isum.unsigned_abs() >= (1u64 << 55) {
-                        let inv_v = _mm_castsi128_pd(_mm_sub_epi64(
-                            eb_v,
-                            _mm_set1_epi64x((58u64 << 52) as i64),
-                        ));
-                        let sum = _mm_mul_sd(_mm_cvtepi64_pd(s1), inv_v);
-                        let res = _mm_cvtsd_f64(sum);
-                        return if DIV { res / 12.0 } else { res };
-                    }
-                }
-                return mean_n12_sum2::<DIV>(a0, a1, a2);
-            }
-            if n == 24 {
-                let p = x.as_ptr();
-                let a0 = _mm256_loadu_pd(p);
-                let a1 = _mm256_loadu_pd(p.add(4));
-                let a2 = _mm256_loadu_pd(p.add(8));
-                let a3 = _mm256_loadu_pd(p.add(12));
-                let a4 = _mm256_loadu_pd(p.add(16));
-                let a5 = _mm256_loadu_pd(p.add(20));
-                let mask = _mm256_set1_epi64x(0x7fff_ffff_ffff_ffffu64 as i64);
-                let m01 = _mm256_max_epu64(
-                    _mm256_and_si256(_mm256_castpd_si256(a0), mask),
-                    _mm256_and_si256(_mm256_castpd_si256(a1), mask),
-                );
-                let m23 = _mm256_max_epu64(
-                    _mm256_and_si256(_mm256_castpd_si256(a2), mask),
-                    _mm256_and_si256(_mm256_castpd_si256(a3), mask),
-                );
-                let m45 = _mm256_max_epu64(
-                    _mm256_and_si256(_mm256_castpd_si256(a4), mask),
-                    _mm256_and_si256(_mm256_castpd_si256(a5), mask),
-                );
-                let m4 = _mm256_max_epu64(_mm256_max_epu64(m01, m23), m45);
-                let m2 = _mm_max_epu64(
-                    _mm256_castsi256_si128(m4),
-                    _mm256_extracti128_si256::<1>(m4),
-                );
-                let m1 = _mm_max_epu64(m2, _mm_unpackhi_epi64(m2, m2));
-                let eb_v = _mm_and_si128(m1, _mm_set1_epi64x(0x7ff0_0000_0000_0000u64 as i64));
-                let exp = ((_mm_cvtsi128_si64(m1) as u64) >> 52) as u32;
-                if exp.wrapping_sub(0x100) <= 0x600 {
-                    // Scale by 2^(57 - e_max) so |x_i * scale| < 2^58 and 24 * 2^58 < 2^63.
-                    let s_v = _mm_sub_epi64(_mm_set1_epi64x(0x8370_0000_0000_0000u64 as i64), eb_v);
-                    let sv = _mm256_castsi256_pd(_mm256_broadcastq_epi64(s_v));
-                    let s01 = _mm256_add_epi64(
-                        _mm256_cvtpd_epi64(_mm256_mul_pd(a0, sv)),
-                        _mm256_cvtpd_epi64(_mm256_mul_pd(a1, sv)),
-                    );
-                    let s23 = _mm256_add_epi64(
-                        _mm256_cvtpd_epi64(_mm256_mul_pd(a2, sv)),
-                        _mm256_cvtpd_epi64(_mm256_mul_pd(a3, sv)),
-                    );
-                    let s45 = _mm256_add_epi64(
-                        _mm256_cvtpd_epi64(_mm256_mul_pd(a4, sv)),
-                        _mm256_cvtpd_epi64(_mm256_mul_pd(a5, sv)),
-                    );
-                    let s4 = _mm256_add_epi64(_mm256_add_epi64(s01, s23), s45);
-                    let s2 = _mm_add_epi64(
-                        _mm256_castsi256_si128(s4),
-                        _mm256_extracti128_si256::<1>(s4),
-                    );
-                    let s1 = _mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2));
-                    let isum = _mm_cvtsi128_si64(s1);
-                    if isum.unsigned_abs() >= (1u64 << 56) {
-                        let inv_v = _mm_castsi128_pd(_mm_sub_epi64(
-                            eb_v,
-                            _mm_set1_epi64x((57u64 << 52) as i64),
-                        ));
-                        let sum = _mm_mul_sd(_mm_cvtepi64_pd(s1), inv_v);
-                        let res = _mm_cvtsd_f64(sum);
-                        return if DIV { res / 24.0 } else { res };
-                    }
-                }
-            }
-            mean_impl::<DIV>(x)
-        }
     }
 
     #[target_feature(enable = "avx512f")]
@@ -3501,6 +3370,28 @@ mod tests {
             assert_eq!(frame_mean(&x), 1.0 / n as f64, "n={n}");
             x[n / 2] = f64::INFINITY;
             assert_eq!(frame_mean(&x), f64::INFINITY, "n={n}");
+        }
+    }
+
+    #[test]
+    fn frame_mean_keeps_low_bits_at_twelve_and_twenty_four() {
+        for n in [12, 24] {
+            let mut x = vec![0.0; n];
+            x[0] = 1.0;
+            x[1] = 1.0 + f64::EPSILON;
+            x[2] = 2f64.powi(-40);
+            x[3] = 2f64.powi(-59);
+            let want = if n == 12 {
+                0.166_666_666_666_742_49
+            } else {
+                0.083_333_333_333_371_24
+            };
+            assert_eq!(frame_mean(&x), want, "n={n}");
+            assert_eq!(
+                frame_sum(&x),
+                2.0 + 2.0 * f64::EPSILON + 2f64.powi(-40),
+                "n={n}"
+            );
         }
     }
 

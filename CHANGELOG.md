@@ -35,6 +35,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **Frame reductions (`frameops.rs`, `shortframe.rs`):**
   - Below 16 rows, `frame_centroid` and `frame_covariance` use 256-bit compensated kernels, which keep a cancelled term and run faster than the plain loop.
   - `frame_kinetic` sums four or eight rows with no negative mass in the plain four-lane order, since such terms cannot cancel, closes 16 rows through a compensated tree, and compensates the squared speed in full past 16 rows; a negative mass still takes the compensated signed path.
+  - `frame_mean` and `frame_sum` of 12 and 24 values stay on the compensated sum, so a term far below the largest keeps its low bits.
   - `frame_mean` loads the last group of a batch as a whole vector inside the slice, so no masked load reaches past its end, and a value that is not finite gives the mean of the plain sum, an infinity where the compensated sum alone would be NaN.
   - `frame_singular_values` takes the two small singular values from the cofactors, so a rank-1 frame gets noise of order eps rather than sqrt(eps).
   - `shortframe::short_sum` and `shortframe::short_sqdist` give the four-lane fixed-order sum and squared distance in SSE2 registers, with no feature test.

@@ -824,6 +824,11 @@ __device__ __forceinline__ Sum2State sum2_merge(Sum2State a, Sum2State b) {
     return {t.s, __dadd_rn(a.c, __dadd_rn(t.c, b.c))};
 }
 
+// `sum + comp`, or `sum` alone where it is not finite, matching `Sum2::value`.
+__device__ __forceinline__ double sum2_value(Sum2State acc) {
+    return f64_nonfinite(acc.s) ? acc.s : __dadd_rn(acc.s, acc.c);
+}
+
 __global__ void sum2_stage1_kernel(const double *x, size_t n, Sum2State *partials) {
     __shared__ Sum2State s_buf[kReproBlock];
     Sum2State acc{0.0, 0.0};
@@ -875,7 +880,7 @@ __global__ void sum2_stage2_kernel(const Sum2State *partials, int n_blocks, doub
         for (int b = 0; b < n_blocks; ++b) {
             acc = sum2_merge(acc, partials[b]);
         }
-        out[0] = __dadd_rn(acc.s, acc.c);
+        out[0] = sum2_value(acc);
     }
 }
 
@@ -884,7 +889,7 @@ __device__ void sum2_sequential(const double *x, size_t n, double *out) {
     for (size_t i = 0; i < n; ++i) {
         acc = sum2_add(acc, x[i]);
     }
-    out[0] = __dadd_rn(acc.s, acc.c);
+    out[0] = sum2_value(acc);
 }
 
 __device__ void dot2_sequential(const double *x, const double *y, size_t n, double *out) {
@@ -892,7 +897,7 @@ __device__ void dot2_sequential(const double *x, const double *y, size_t n, doub
     for (size_t i = 0; i < n; ++i) {
         acc = sum2_add_prod(acc, x[i], y[i]);
     }
-    out[0] = __dadd_rn(acc.s, acc.c);
+    out[0] = sum2_value(acc);
 }
 
 __global__ void sum2_seq_kernel(const double *x, size_t n, double *out) {
@@ -929,7 +934,7 @@ __device__ void block_sum2(const double *x, size_t n, double *out) {
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        out[0] = (n == 0) ? 0.0 : __dadd_rn(s_buf[0].s, s_buf[0].c);
+        out[0] = (n == 0) ? 0.0 : sum2_value(s_buf[0]);
     }
     __syncthreads();
 }
@@ -956,7 +961,7 @@ __device__ void block_dot2(const double *x, const double *y, size_t n, double *o
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        out[0] = (n == 0) ? 0.0 : __dadd_rn(s_buf[0].s, s_buf[0].c);
+        out[0] = (n == 0) ? 0.0 : sum2_value(s_buf[0]);
     }
     __syncthreads();
 }

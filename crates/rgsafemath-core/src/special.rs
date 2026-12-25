@@ -6,7 +6,8 @@
 //! - [`erfcx_certified`]: one pole-free Mobius `(11, 11)` rational on
 //!   `t = (x - 3) / (x + 3)` for all `x >= 0` (`exact_rel <= 1.09e-18`,
 //!   `min Q(t) = 0.9014`)
-//! - [`erfcx_deriv`]: its derivative, for automatic-differentiation rules
+//! - [`erfcx_deriv_certified`]: its derivative, as a rational of degree `(12, 12)` in the
+//!   same `t`, and [`erfcx_deriv`] from the value of `erfcx` at hand
 //! - [`erfc_certified`] and [`erf_certified`]: exact split of `x^2` with `exp` and
 //!   `erfcx` in double-double, which avoids the ~200-ULP rounding cliff of
 //!   `exp(-x^2)`, and a series on `|x| <= 0.5`
@@ -156,30 +157,96 @@ const ERF_TAIL: [u64; 8] = [
     0xbe83_b277_a960_b090, // c19
 ];
 
-/// The rational of [`erfcx_certified`] for `0 < x <= 1e15`, in double-double.
-///
-/// Splits numerator and denominator into even and odd parts in `t`, which cuts the
-/// serial dependency depth from 11 to 5.
+/// Degree-12 numerator `(hi, lo)` of `g(t) = -(x + 3)^2 * erfcx'(x)` for `t = (x - 3)/(x + 3)`.
+/// `P / Q` has a relative error of at most `2.3e-19`.
+const SLOPE_P: [(u64, u64); 13] = [
+    (0x3fff_5184_16b7_479d, 0xbc8e_3901_a9eb_bcfd),
+    (0xc005_4f4a_3143_52f4, 0xbc74_e3ed_200c_af16),
+    (0x400f_4278_9198_08f8, 0xbc80_8481_77e1_965f),
+    (0xc00a_7efb_03e5_4268, 0xbca1_8b9a_175d_4f8f),
+    (0x4004_c7b8_8799_16e3, 0x3c9c_febc_f0f2_eeeb),
+    (0xbff7_e9f7_2fb7_d6b2, 0xbc86_b999_e2f3_b0d7),
+    (0x3fe7_da8d_7101_b43e, 0xbc69_ba88_2142_ea80),
+    (0xbfd2_7413_7e51_b58b, 0xbc56_84f6_fff1_22f4),
+    (0x3fb7_3d1d_f4c0_41c7, 0x3c4e_dcaf_70f7_2ed0),
+    (0xbf96_1c65_0234_2099, 0xbbb4_722c_b1da_b43f),
+    (0x3f6e_a9b9_d591_5c14, 0xbbdb_a7e5_de9c_1723),
+    (0xbf3b_5e52_7f3b_04e1, 0x3bda_c4b5_38b3_23a4),
+    (0x3ef7_c067_cf95_a1ca, 0x3b92_0245_9825_715b),
+];
+
+/// Degree-12 denominator `(hi, lo)` of the same `g(t)` (`Q(t) >= 0.99` on `[-1, 1]`).
+const SLOPE_Q: [(u64, u64); 13] = [
+    (0x3ff0_0000_0000_0000, 0x0000_0000_0000_0000),
+    (0x3fc2_8a73_2bda_e0c0, 0x3c6a_bf86_be51_132b),
+    (0x3fea_af50_d5c8_6125, 0x3c65_8181_32ec_e716),
+    (0x3fcf_03e5_1cdd_64b2, 0x3c40_027a_a638_29de),
+    (0x3fd2_d32c_9b0d_8f23, 0xbc79_e8d9_2d79_b365),
+    (0x3fba_1883_7f8d_a9f1, 0xbc40_b985_f756_b87c),
+    (0x3fac_aa99_f022_d0c3, 0xbc46_eb00_f3b2_24e0),
+    (0x3f91_99e6_dbf1_2031, 0xbc33_6ce2_4f92_f3f3),
+    (0x3f76_1597_144f_1543, 0x3c0e_9fe1_0dd9_ff1f),
+    (0x3f52_f63a_e324_44f8, 0x3bf6_1bd9_4ae4_d9f5),
+    (0x3f2a_12e7_5694_a783, 0x3bbe_cc75_7c39_c641),
+    (0x3ef6_6e68_3d28_ec49, 0xbb33_d158_3306_7226),
+    (0x3eb3_e1ce_f07c_08eb, 0x3b4f_1f57_470b_b800),
+];
+
+/// `(t, x + 3)` in double-double, with `t = (x - 3) / (x + 3)`.
 #[inline(always)]
-fn erfcx_rational<L: Lanes>(x: L) -> (L, L) {
+fn mobius<L: Lanes>(x: L) -> ((L, L), (L, L)) {
     let three = L::splat(3.0);
     let den = two_sum(x, three);
-    let t = dd_div(two_sum(x, -three), den);
-    let t2 = dd_mul(t, t);
+    (dd_div(two_sum(x, -three), den), den)
+}
 
-    let (mut p_even, mut p_odd) = (splat_dd(ERFCX_P[10]), splat_dd(ERFCX_P[11]));
-    let (mut q_even, mut q_odd) = (splat_dd(ERFCX_Q[10]), splat_dd(ERFCX_Q[11]));
-    let mut k = 10;
+/// `p(t)` and `q(t)` in double-double. The coefficients start with the constant ones.
+///
+/// Splits both polynomials into even and odd parts in `t`, which halves the length of the
+/// chains of operations that wait for each other.
+#[inline(always)]
+fn quotient_parts<L: Lanes, const N: usize>(
+    p: &[(u64, u64); N],
+    q: &[(u64, u64); N],
+    t: (L, L),
+) -> ((L, L), (L, L)) {
+    let t2 = dd_mul(t, t);
+    // The highest even power, and the highest odd one next to it.
+    let mut k = (N - 1) & !1;
+    let odd = (N - 2) | 1;
+    let (mut p_even, mut p_odd) = (splat_dd(p[k]), splat_dd(p[odd]));
+    let (mut q_even, mut q_odd) = (splat_dd(q[k]), splat_dd(q[odd]));
     while k > 0 {
         k -= 2;
-        p_even = dd_add(dd_mul(p_even, t2), splat_dd(ERFCX_P[k]));
-        p_odd = dd_add(dd_mul(p_odd, t2), splat_dd(ERFCX_P[k + 1]));
-        q_even = dd_add(dd_mul(q_even, t2), splat_dd(ERFCX_Q[k]));
-        q_odd = dd_add(dd_mul(q_odd, t2), splat_dd(ERFCX_Q[k + 1]));
+        p_even = dd_add(dd_mul(p_even, t2), splat_dd(p[k]));
+        if k + 1 < odd {
+            p_odd = dd_add(dd_mul(p_odd, t2), splat_dd(p[k + 1]));
+        }
+        q_even = dd_add(dd_mul(q_even, t2), splat_dd(q[k]));
+        if k + 1 < odd {
+            q_odd = dd_add(dd_mul(q_odd, t2), splat_dd(q[k + 1]));
+        }
     }
-    let p = dd_add(p_even, dd_mul(t, p_odd));
-    let q = dd_add(q_even, dd_mul(t, q_odd));
+    (
+        dd_add(p_even, dd_mul(t, p_odd)),
+        dd_add(q_even, dd_mul(t, q_odd)),
+    )
+}
+
+/// The rational of [`erfcx_certified`] for `0 < x <= 1e15`, in double-double.
+#[inline(always)]
+fn erfcx_rational<L: Lanes>(x: L) -> (L, L) {
+    let (t, den) = mobius(x);
+    let (p, q) = quotient_parts(&ERFCX_P, &ERFCX_Q, t);
     dd_div(dd_div(p, q), den)
+}
+
+/// `-erfcx'(x)` for `0 <= x <= 1e15`, in double-double. It is positive.
+#[inline(always)]
+fn slope_rational<L: Lanes>(x: L) -> (L, L) {
+    let (t, den) = mobius(x);
+    let (p, q) = quotient_parts(&SLOPE_P, &SLOPE_Q, t);
+    dd_div(p, dd_mul(q, dd_mul(den, den)))
 }
 
 /// Double-double `erfcx(x)` for `x >= 0`.
@@ -215,6 +282,16 @@ impl Kernel<1> for Erfcx {
     }
 }
 
+/// `exp(x^2) = (hi + lo) * 2^m` for `|x| <= 27`.
+#[inline(always)]
+fn exp_square_dd(x: f64) -> ((f64, f64), i32) {
+    let (x2_hi, x2_lo) = two_prod_fma(x, x);
+    let (eh, el, m) = exp_dd_unscaled(x2_hi);
+    // Multiply by exp(x2_lo) ~ 1 + x2_lo + 0.5*x2_lo^2 (|x2_lo| < 1e-13).
+    let corr = x2_lo + 0.5 * x2_lo * x2_lo;
+    (dd_mul((eh, el), (1.0, corr)), m)
+}
+
 /// Body of [`erfcx_certified`].
 #[inline(always)]
 fn erfcx_inline(x: f64) -> f64 {
@@ -236,11 +313,7 @@ fn erfcx_inline(x: f64) -> f64 {
     if ax >= 26.628_735_713_751_492 {
         return f64::INFINITY;
     }
-    let (x2_hi, x2_lo) = two_prod_fma(ax, ax);
-    let (eh, el, m) = exp_dd_unscaled(x2_hi);
-    // Multiply by exp(x2_lo) ~ 1 + x2_lo + 0.5*x2_lo^2 (|x2_lo| < 1e-13).
-    let corr = x2_lo + 0.5 * x2_lo * x2_lo;
-    let e_unscaled = dd_mul((eh, el), (1.0, corr));
+    let (e_unscaled, m) = exp_square_dd(ax);
     let two_e_hi = scale_pow2_exact_or_ro(e_unscaled.0, e_unscaled.1, m + 1);
     if ax > 6.5 {
         return two_e_hi;
@@ -260,6 +333,75 @@ fma_dispatch! {
     /// evaluates `2 * exp(x^2) - erfcx(-x)` with an exact split of `x^2`. The largest
     /// error found is `0.510 ULP`.
     pub fn erfcx_certified(x: f64) -> f64 => erfcx_inline;
+}
+
+struct ErfcxDeriv;
+
+impl Kernel<1> for ErfcxDeriv {
+    #[inline(always)]
+    fn covers<L: Lanes>(x: L) -> bool {
+        x.sub_bits(1.0e15_f64.to_bits() + 1)
+            .and_not(x)
+            .all_negative()
+    }
+    #[inline(always)]
+    fn eval<L: Lanes>(x: L) -> [L; 1] {
+        let (hi, lo) = slope_rational(x);
+        [-(hi + lo)]
+    }
+    #[inline(always)]
+    fn scalar(x: f64) -> [f64; 1] {
+        [erfcx_deriv_certified(x)]
+    }
+}
+
+/// Body of [`erfcx_deriv_certified`].
+#[inline(always)]
+fn erfcx_deriv_certified_inline(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x > 1.0e15 {
+        // The exact value is below half of the smallest binary64 number.
+        if x > 1.0e162 {
+            return -0.0;
+        }
+        // The first term of the asymptotic series, 1 / (sqrt(pi) x^2). The next one is below
+        // 2^-98 of it. With a scaled x every step stays among the normal numbers.
+        let xs = (x * pow2_normal(-400), 0.0);
+        let (hi, lo) = dd_div(dd_div((INV_SQRT_PI_HI, INV_SQRT_PI_LO), xs), xs);
+        return -scale_pow2_exact_or_ro(hi, lo, -800);
+    }
+    if x >= 0.0 {
+        let (hi, lo) = slope_rational(x);
+        return -(hi + lo);
+    }
+    // erfcx(x) = 2 exp(x^2) - erfcx(-x), so that two terms of the same sign are left.
+    let ax = -x;
+    // Here 4 ax exp(ax^2) is above the largest binary64 number.
+    if ax > 26.6 {
+        return f64::NEG_INFINITY;
+    }
+    let (e, m) = exp_square_dd(ax);
+    let (hi, lo) = dd_mul(e, (4.0 * ax, 0.0));
+    // The other term is below 2^-71 of this one.
+    if ax > 6.5 {
+        return -scale_pow2_exact_or_ro(hi, lo, m);
+    }
+    let scale = pow2_normal(m);
+    let (hi, lo) = dd_add((hi * scale, lo * scale), slope_rational(ax));
+    -(hi + lo)
+}
+
+fma_dispatch! {
+    /// Derivative of [`erfcx_certified`], `erfcx'(x) = 2 x erfcx(x) - 2/sqrt(pi)`.
+    ///
+    /// For a large `x` the two terms agree in about `2 log2(x)` bits. For `x >= 0` this
+    /// therefore evaluates one pole-free rational of degree `(12, 12)` in
+    /// `t = (x - 3) / (x + 3)` for the difference itself, in double-double. For `x < 0` it
+    /// is `-4 |x| exp(x^2) + erfcx'(|x|)`, where nothing cancels. The largest error found is
+    /// `0.503 ULP`, subnormal results included.
+    pub fn erfcx_deriv_certified(x: f64) -> f64 => erfcx_deriv_certified_inline;
 }
 
 /// `c_k = (2k + 1)!! / 2^k` for `k = 1..=16`. Only the last two products round.
@@ -321,10 +463,11 @@ fma_dispatch! {
     /// relative error grows to about `2e-14` at `x = 10`. From there on the value comes
     /// from 17 terms of the asymptotic series, and `y` is not used. The largest error
     /// found is then `0.510 ULP` up to `x = 1e152`. Above that the correction term
-    /// underflows and the error stays below 1 ULP.
+    /// underflows and the error stays below 1 ULP. [`erfcx_deriv_certified`] does not need
+    /// `y` and has a small error everywhere, at the cost of a second rational.
     ///
-    /// The automatic-differentiation rules for Enzyme, JAX and PyTorch call this
-    /// function, and the CUDA kernel repeats its steps.
+    /// The automatic-differentiation rule for PyTorch calls this function, and the CUDA
+    /// kernel repeats its steps.
     pub fn erfcx_deriv(x: f64, y: f64) -> f64 => erfcx_deriv_inline;
 }
 
@@ -1349,6 +1492,18 @@ pub fn erfcx_certified_slice(xs: &[f64], out: &mut [f64]) {
     map_slice::<Erfcx, 1>(xs, [out]);
 }
 
+/// `out[i] = erfcx_deriv_certified(xs[i])`, with the same bits.
+///
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A vector with an element
+/// outside `[0, 1e15]` is evaluated element by element.
+///
+/// # Panics
+/// If the slices differ in length.
+#[inline]
+pub fn erfcx_deriv_certified_slice(xs: &[f64], out: &mut [f64]) {
+    map_slice::<ErfcxDeriv, 1>(xs, [out]);
+}
+
 /// `out[i] = erfcx_deriv(xs[i], ys[i])`, with the same bits.
 ///
 /// # Panics
@@ -1429,6 +1584,7 @@ mod tests {
     #[test]
     fn lanes_cover_their_intervals() {
         check_limits::<Erfcx, 1>(&[1.0e15], |x| x > 0.0 && x <= 1.0e15);
+        check_limits::<ErfcxDeriv, 1>(&[1.0e15], |x| x.is_sign_positive() && x <= 1.0e15);
         check_limits::<Phi1, 1>(&[0.5], |x| x.abs() <= 0.5);
         check_limits::<Phi2, 1>(&[0.5], |x| x.abs() <= 0.5);
         check_limits::<CosPi, 1>(&[TRIG_MAX], |x| x.abs() <= TRIG_MAX);
@@ -1504,6 +1660,74 @@ mod tests {
         assert!(erfcx_deriv(4.7e161, 0.0) < 0.0);
         for x in [4.8e161, 1.0e162, 1.0e163, f64::MAX, f64::INFINITY] {
             assert_eq!(erfcx_deriv(x, 0.0).to_bits(), (-0.0_f64).to_bits());
+        }
+    }
+
+    #[test]
+    fn erfcx_deriv_certified_matches_the_other_kernels() {
+        // From y = erfcx(x) the derivative gets the error of y times 2 x^2 + 1. Each of the
+        // two results adds the error of its last rounding.
+        for i in -2650..1000 {
+            let x = f64::from(i) * 0.01;
+            let (got, other) = (erfcx_deriv_certified(x), erfcx_deriv(x, erfcx_certified(x)));
+            let tol = (2.0 * x * x + 4.0) * 1.2e-16 * f64::abs(got);
+            assert!((got - other).abs() <= tol, "x = {x}: {got} vs {other}");
+        }
+        for i in 0..2000 {
+            let x = 10.0 * crate::elem::exp_certified(f64::from(i) * 0.17);
+            let (got, other) = (erfcx_deriv_certified(x), erfcx_deriv(x, f64::NAN));
+            assert!(
+                got.to_bits().abs_diff(other.to_bits()) <= 1,
+                "x = {x}: {got} vs {other}"
+            );
+        }
+    }
+
+    #[test]
+    fn erfcx_deriv_certified_at_the_ends_of_the_range() {
+        let at_zero = -core::f64::consts::FRAC_2_SQRT_PI;
+        for x in [0.0, -0.0, 5.0e-324, -5.0e-324, 1.0e-17, -1.0e-17] {
+            assert_eq!(erfcx_deriv_certified(x), at_zero, "x = {x:e}");
+        }
+        assert!(erfcx_deriv_certified(f64::NAN).is_nan());
+        // The last finite value, and the first one that rounds to infinity.
+        assert!(erfcx_deriv_certified(-26.554_043_693_782_734).is_finite());
+        for x in [
+            -26.554_043_693_782_738,
+            -26.6,
+            -26.7,
+            -1.0e300,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(erfcx_deriv_certified(x), f64::NEG_INFINITY, "x = {x}");
+        }
+        // The last results are subnormal, then the value rounds to zero.
+        let exact = INV_SQRT_PI_HI * 1.0e-160 * 1.0e-160;
+        assert_eq!(erfcx_deriv_certified(1.0e160), -exact);
+        assert_eq!(erfcx_deriv_certified(4.77e161), -5.0e-324);
+        for x in [4.78e161, 1.0e162, 1.0e163, f64::MAX, f64::INFINITY] {
+            let got = erfcx_deriv_certified(x);
+            assert_eq!(got.to_bits(), (-0.0_f64).to_bits(), "x = {x:e}");
+        }
+    }
+
+    /// The derivative rises on the whole line, and neighbours keep that order across the
+    /// limits between the formulas.
+    #[test]
+    fn erfcx_deriv_certified_rises_across_its_branches() {
+        for limit in [-6.5, 0.0, 3.0, 1.0e15] {
+            let mut x = limit;
+            for _ in 0..200 {
+                x = f64::next_down(x);
+            }
+            for _ in 0..400 {
+                let next = f64::next_up(x);
+                assert!(
+                    erfcx_deriv_certified(x) <= erfcx_deriv_certified(next),
+                    "x = {x:e}"
+                );
+                x = next;
+            }
         }
     }
 
@@ -1892,6 +2116,7 @@ mod tests {
         xs_erfcx[25] = 1.0e20;
         xs_erfcx[33] = f64::INFINITY;
         assert_isas_match_scalar::<Erfcx, 1>(&xs_erfcx);
+        assert_isas_match_scalar::<ErfcxDeriv, 1>(&xs_erfcx);
 
         let mut xs_phi: alloc::vec::Vec<f64> =
             (0..137).map(|i| -0.5 + (i as f64) / 136.0).collect();

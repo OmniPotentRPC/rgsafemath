@@ -62,6 +62,14 @@ GRIDS = {
         *lin(0.1, 30.0, 4000),
         *geom(30.0, 1e150, 2000),
     ],
+    # The last value above 0 is at 4.77e161.
+    "erfcx_deriv_certified": [
+        *lin(-26.55, 0.0, 2000),
+        *-geom(1e-300, 1e-1, 500),
+        *geom(1e-300, 1e-1, 1000),
+        *lin(0.1, 30.0, 4000),
+        *geom(30.0, 4.77e161, 2000),
+    ],
     # Below x = 10 the two terms of the derivative cancel.
     "erfcx_deriv": [*lin(10.0, 30.0, 2000), *geom(30.0, 1e150, 2000)],
     "erfc_certified": [

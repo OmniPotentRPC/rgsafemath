@@ -241,6 +241,7 @@ EXACT = {
     "erfc_certified": mp.erfc,
     "erfcx_certified": lambda x: mp.exp(x * x) * mp.erfc(x),
     "erfcx_deriv": erfcx_deriv,
+    "erfcx_deriv_certified": erfcx_deriv,
     "lambert_w0_certified": lambda z: mp.lambertw(z, 0).real,
     "lambert_wm1_certified": lambda z: mp.lambertw(z, -1).real,
     "phi1_certified": lambda x: mp.expm1(x) / x if x else mp.mpf(1),

@@ -2241,6 +2241,12 @@ pub extern "C" fn rgsafemath_erfcx_certified(x: f64) -> f64 {
     erfcx_certified(x)
 }
 
+/// Derivative of `erfcx` at `x`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_erfcx_deriv_certified(x: f64) -> f64 {
+    rgsafemath_core::erfcx_deriv_certified(x)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_erfc_certified(x: f64) -> f64 {
     erfc_certified(x)
@@ -3083,6 +3089,16 @@ pub unsafe extern "C" fn rgsafemath_exp_slice(xs: *const f64, out: *mut f64, n: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_erfcx_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
     unsafe { map_f64_slice(xs, out, n, rgsafemath_core::erfcx_certified_slice) }
+}
+
+/// Derivative of `erfcx` at `xs`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_erfcx_deriv_certified_slice(
+    xs: *const f64,
+    out: *mut f64,
+    n: usize,
+) -> i32 {
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::erfcx_deriv_certified_slice) }
 }
 
 /// Derivative of `erfcx` at `xs`, given `ys[i] = erfcx(xs[i])`. `out` may alias an input.

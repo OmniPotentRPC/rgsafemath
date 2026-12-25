@@ -188,6 +188,31 @@
       "0x4011a3e1ae5a6fe7"
     ]
   },
+  "erfcx_deriv_certified": {
+    "max_ulp": 0.503,
+    "inputs": [
+      "0x3ff14d42f6dedc04",
+      "0x3ff14bd8e5a4a52f",
+      "0x3ff15e7a23d1fc1a",
+      "0x3ffd0511c7375798",
+      "0x419817951f17de52",
+      "0x42280e8335628afa",
+      "0x4280ffa1145de495",
+      "0x4017963e19f3baa0",
+      "0x4017d8cf682bcdc6",
+      "0x4017e0ea50c2e527",
+      "0x3fb22e4e9e78fc01",
+      "0x3fb1e6115e8916c5",
+      "0x3fbf9991b465ee4c",
+      "0xbfce5075cf0d4eb4",
+      "0xbd725cb74d66b769",
+      "0xc024e781876bab73",
+      "0xc01b18d03bb00c5c",
+      "0xc02b84eaa4b960e0",
+      "0x5a9d624603253d9e",
+      "0x614dd9520a6e6f96"
+    ]
+  },
   "erfcx_deriv": {
     "max_ulp": 0.51,
     "inputs": [

@@ -33,6 +33,7 @@ fn evaluate(kernel: &str, x: f64) -> f64 {
         "erfc_certified" => rg::erfc_certified(x),
         "erfcx_certified" => rg::erfcx_certified(x),
         "erfcx_deriv" => rg::erfcx_deriv(x, rg::erfcx_certified(x)),
+        "erfcx_deriv_certified" => rg::erfcx_deriv_certified(x),
         "exp_certified" => rg::exp_certified(x),
         "expm1_certified" => rg::expm1_certified(x),
         "half_minus_atan_over_pi" => rg::half_minus_atan_over_pi(x),
@@ -61,6 +62,7 @@ fn evaluate_slice(kernel: &str, xs: &[f64], out: &mut [f64]) -> bool {
     match kernel {
         "cospi_certified" => rg::cospi_certified_slice(xs, out),
         "erfcx_certified" => rg::erfcx_certified_slice(xs, out),
+        "erfcx_deriv_certified" => rg::erfcx_deriv_certified_slice(xs, out),
         "exp_certified" => rg::exp_certified_slice(xs, out),
         "phi1_certified" => rg::phi1_certified_slice(xs, out),
         "phi2_certified" => rg::phi2_certified_slice(xs, out),

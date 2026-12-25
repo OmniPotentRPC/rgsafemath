@@ -380,7 +380,33 @@ impl<'a> Product<'a> {
     }
 }
 
+/// Adds the products of an entry in each row of `A`, which has index `t`, with a row of a strip.
+#[inline(always)]
+fn add_products<E: Eight, const THREE: bool, const R: usize, const C: usize>(
+    now: &mut [[Raised<E, THREE>; C]; R],
+    (a, t): (&[&[f64]; R], usize),
+    row: &[[f64; 8]; C],
+) {
+    let mut b = [E::splat(0.0); C];
+    for (b, row) in b.iter_mut().zip(row) {
+        *b = E::load(row);
+    }
+    for (now, a) in now.iter_mut().zip(a) {
+        let a = E::splat(a[t]);
+        for (now, b) in now.iter_mut().zip(&b) {
+            *now = now.add_product(a, *b);
+        }
+    }
+}
+
 impl<const C: usize> Strip<'_, C> {
+    /// The entries at the `t`-th of the inner indices.
+    #[inline(always)]
+    fn row(&self, t: usize) -> &[[f64; 8]; C] {
+        let row = self.rows[t * self.stride..].as_chunks().0;
+        row.first_chunk().unwrap()
+    }
+
     /// Adds the products for the first `R` rows. The call with the last inner indices writes the
     /// outputs, and those without a certificate become [`OPEN`]. It returns whether there are any.
     ///
@@ -423,22 +449,26 @@ impl<const C: usize> Strip<'_, C> {
         let words = product.k.div_ceil(BITS);
         let (mut a, mut live) = ([&product.a[..0]; R], [&rows.live[..0]; R]);
         for (r, (a, live)) in a.iter_mut().zip(&mut live).enumerate() {
-            *a = &product.a[(rows.first + r) * product.k..][..end];
+            *a = &product.a[(rows.first + r) * product.k..][start..end];
             *live = &rows.live[r * words..][..words];
         }
+        let (len, mut count) = (end - start, 0);
         for word in start / BITS..end.div_ceil(BITS) {
-            for t in Places::of(&live, word) {
-                let row = &self.rows[(t - start) * self.stride..];
-                let row: &[[f64; 8]; C] = row.as_chunks().0.first_chunk().unwrap();
-                let mut b = [E::splat(0.0); C];
-                for (b, row) in b.iter_mut().zip(row) {
-                    *b = E::load(row);
-                }
-                for (now, a) in now.iter_mut().zip(&a) {
-                    let a = E::splat(a[t]);
-                    for (now, b) in now.iter_mut().zip(&b) {
-                        *now = now.add_product(a, *b);
-                    }
+            count += Places::of(&live, word).bits.count_ones() as usize;
+        }
+        if count + len / 8 >= len {
+            // To add a few zeros takes less time than to look for the others.
+            for t in 0..len / 2 {
+                add_products(&mut now, (&a, 2 * t), self.row(2 * t));
+                add_products(&mut now, (&a, 2 * t + 1), self.row(2 * t + 1));
+            }
+            if len % 2 == 1 {
+                add_products(&mut now, (&a, len - 1), self.row(len - 1));
+            }
+        } else {
+            for word in start / BITS..end.div_ceil(BITS) {
+                for t in Places::of(&live, word) {
+                    add_products(&mut now, (&a, t - start), self.row(t - start));
                 }
             }
         }

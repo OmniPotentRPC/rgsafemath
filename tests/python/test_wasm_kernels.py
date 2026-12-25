@@ -88,6 +88,7 @@ def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
     tail = shader.split("pc = next;", 1)[1]
     assert "0xfff80000u" not in tail
     assert "outp[2] = 1u" in tail
+    assert "if (mode == 1u && outp[2] != 0u)" in shader
     assert "outp[2] = 0u" in shader
     assert "1000000u" in shader
     assert "fn dot2_lanes(" in shader
@@ -303,3 +304,26 @@ def test_emscripten_device_requests_skip_host_wgpu(monkeypatch):
     resident = repro.GpuArray(backend, object(), 3, (3,))
     with pytest.raises(RuntimeError, match="WebGPU is absent"):
         repro.repro_dot(resident, np.array([1.0, 2.0, 3.0]))
+
+
+@pytest.mark.parametrize("mode", ["repro", "accurate", "native"])
+def test_an_empty_axis_is_positive_zero(mode):
+    empty = np.zeros((2, 0, 3))
+    for kind in ("repro", "sum2"):
+        scalar = wk.jax_reduce(kind, np.zeros(0), None, False, mode)
+        assert scalar.shape == ()
+        assert float(scalar) == 0.0
+        assert np.signbit(float(scalar)) is False
+        got = wk.jax_reduce(kind, empty, 1, False, mode)
+        assert got.shape == (2, 3)
+        assert got.tobytes() == bytes(48)
+        assert wk.jax_reduce(kind, empty, 1, True, mode).shape == (2, 1, 3)
+        assert wk.jax_reduce(kind, empty, 0, False, mode).shape == (0, 3)
+    dot = wk.jax_dot(np.zeros(0), np.zeros(0), -1, False, mode)
+    assert dot.shape == ()
+    assert float(np.asarray(dot)) == 0.0
+    assert np.signbit(float(np.asarray(dot))) is False
+    row = wk.jax_dot(np.zeros((2, 0)), np.zeros((2, 0)), -1, False, mode)
+    assert row.shape == (2,)
+    assert row.tobytes() == bytes(16)
+    assert wk.jax_dot(empty, empty, 1, True, mode).shape == (2, 1, 3)

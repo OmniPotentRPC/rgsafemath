@@ -8,6 +8,8 @@ float32 or float16 when that is the input dtype.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from numpy.typing import ArrayLike
 
@@ -48,14 +50,13 @@ def _reduce_rows(values: np.ndarray, axis, keepdims: bool, row_fn) -> np.ndarray
         return values.copy()
     keep = [index for index in range(values.ndim) if index not in set(axes)]
     moved = transpose(values, keep + list(axes))
-    width = 1
-    for index in axes:
-        width *= values.shape[index]
-    rows = np.ascontiguousarray(moved).reshape(-1, width)
+    kept = tuple(values.shape[index] for index in keep)
+    width = math.prod(values.shape[index] for index in axes)
+    rows = np.ascontiguousarray(moved).reshape(math.prod(kept), width)
     out = np.empty(rows.shape[0], dtype=np.float64)
     for index in range(rows.shape[0]):
         out[index] = row_fn(rows[index])
-    out = reshape(out, tuple(values.shape[index] for index in keep))
+    out = reshape(out, kept)
     if keepdims:
         for index in sorted(axes):
             out = expand_dims(out, index)
@@ -85,8 +86,9 @@ def _dot_rows(
     axis = chosen[0]
     left_m = moveaxis(left, axis, -1)
     right_m = moveaxis(right, axis, -1)
-    left_rows = np.ascontiguousarray(left_m).reshape(-1, left_m.shape[-1])
-    right_rows = np.ascontiguousarray(right_m).reshape(-1, right_m.shape[-1])
+    flat = (math.prod(left_m.shape[:-1]), left_m.shape[-1])
+    left_rows = np.ascontiguousarray(left_m).reshape(flat)
+    right_rows = np.ascontiguousarray(right_m).reshape(flat)
     out = np.empty(left_rows.shape[0], dtype=np.float64)
     for index in range(left_rows.shape[0]):
         out[index] = row_fn(left_rows[index], right_rows[index])

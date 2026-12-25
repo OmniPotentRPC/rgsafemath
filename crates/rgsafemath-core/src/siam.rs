@@ -461,10 +461,8 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
     while i + 16 <= prefix {
         let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
         let a1 = unsafe { _mm512_loadu_pd(ptr.add(i + 8)) };
-        bits = _mm512_max_epu64(
-            _mm512_max_epu64(bits, _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask)),
-            _mm512_and_si512(_mm512_castpd_si512(a1), abs_mask),
-        );
+        bits = _mm512_max_epu64(bits, _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask));
+        bits = _mm512_max_epu64(bits, _mm512_and_si512(_mm512_castpd_si512(a1), abs_mask));
         unsafe {
             sq_sum(&mut p0, &mut c0, a0);
             sq_sum(&mut p1, &mut c1, a1);

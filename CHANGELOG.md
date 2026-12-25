@@ -54,6 +54,9 @@ All notable changes to `rgsafemath` will be documented in this file.
   `share` selects how many elements a worker needs before a split.
   Zero keeps the built-in floor, so a short slice stays on the caller.
 - `blue_norm2` uses a fast two-sum when the new square fits in the running sum.
+  Once a prefix leaves room under every lane sum, later entries that stay
+  within that prefix maximum use the same fast two-sum in blocks.
+  `dot2` unrolls its two-sum.
   A larger square, and every non-finite value, stays on the two-sum kernel.
   The certified bits stay the same.
 - Rows narrower than 8 share one SIMD register when at least eight rows are

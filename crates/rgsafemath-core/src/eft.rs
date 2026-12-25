@@ -1507,163 +1507,6 @@ unsafe fn dot2_avx2_fma(x: &[f64], y: &[f64]) -> f64 {
     sum + comp
 }
 
-/// Product step that matches Knuth's two-sum when the returned flag is set.
-///
-/// The flag requires every factor in `[start, end)` to be a normal at least
-/// `2^-420`, and every lane magnitude at `start` to dominate twice the
-/// product of the two largest factors.
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-#[target_feature(enable = "avx512f")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn dot2_avx512_fast_tail(
-    x: *const f64,
-    y: *const f64,
-    start: usize,
-    end: usize,
-    p0_in: core::arch::x86_64::__m512d,
-    c0_in: core::arch::x86_64::__m512d,
-    p1_in: core::arch::x86_64::__m512d,
-    c1_in: core::arch::x86_64::__m512d,
-) -> Option<(
-    core::arch::x86_64::__m512d,
-    core::arch::x86_64::__m512d,
-    core::arch::x86_64::__m512d,
-    core::arch::x86_64::__m512d,
-)> {
-    use core::arch::x86_64::{
-        _mm512_add_pd, _mm512_and_si512, _mm512_castpd_si512, _mm512_fmsub_pd, _mm512_loadu_pd,
-        _mm512_max_epu64, _mm512_min_epu64, _mm512_mul_pd, _mm512_set1_epi64, _mm512_storeu_pd,
-        _mm512_storeu_si512, _mm512_sub_pd,
-    };
-    unsafe {
-        let abs_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
-        let mut mx_a = _mm512_set1_epi64(0);
-        let mut mn_a = _mm512_set1_epi64(-1);
-        let mut mx_b = mx_a;
-        let mut mn_b = mn_a;
-        let mut p0 = p0_in;
-        let mut c0 = c0_in;
-        let mut p1 = p1_in;
-        let mut c1 = c1_in;
-        let mut j = start;
-        while j + 32 <= end {
-            let a0 = _mm512_loadu_pd(x.add(j));
-            let b0 = _mm512_loadu_pd(y.add(j));
-            let a1 = _mm512_loadu_pd(x.add(j + 8));
-            let b1 = _mm512_loadu_pd(y.add(j + 8));
-            let a2 = _mm512_loadu_pd(x.add(j + 16));
-            let b2 = _mm512_loadu_pd(y.add(j + 16));
-            let a3 = _mm512_loadu_pd(x.add(j + 24));
-            let b3 = _mm512_loadu_pd(y.add(j + 24));
-            let aa0 = _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask);
-            let aa1 = _mm512_and_si512(_mm512_castpd_si512(a1), abs_mask);
-            let bb0 = _mm512_and_si512(_mm512_castpd_si512(b0), abs_mask);
-            let bb1 = _mm512_and_si512(_mm512_castpd_si512(b1), abs_mask);
-            let aa2 = _mm512_and_si512(_mm512_castpd_si512(a2), abs_mask);
-            let aa3 = _mm512_and_si512(_mm512_castpd_si512(a3), abs_mask);
-            let bb2 = _mm512_and_si512(_mm512_castpd_si512(b2), abs_mask);
-            let bb3 = _mm512_and_si512(_mm512_castpd_si512(b3), abs_mask);
-            mx_a = _mm512_max_epu64(_mm512_max_epu64(mx_a, aa0), _mm512_max_epu64(aa1, aa2));
-            mx_a = _mm512_max_epu64(mx_a, aa3);
-            mn_a = _mm512_min_epu64(_mm512_min_epu64(mn_a, aa0), _mm512_min_epu64(aa1, aa2));
-            mn_a = _mm512_min_epu64(mn_a, aa3);
-            mx_b = _mm512_max_epu64(_mm512_max_epu64(mx_b, bb0), _mm512_max_epu64(bb1, bb2));
-            mx_b = _mm512_max_epu64(mx_b, bb3);
-            mn_b = _mm512_min_epu64(_mm512_min_epu64(mn_b, bb0), _mm512_min_epu64(bb1, bb2));
-            mn_b = _mm512_min_epu64(mn_b, bb3);
-            let h0 = _mm512_mul_pd(a0, b0);
-            let t0 = _mm512_add_pd(p0, h0);
-            c0 = _mm512_add_pd(c0, _mm512_fmsub_pd(a0, b0, _mm512_sub_pd(t0, p0)));
-            p0 = t0;
-            let h1 = _mm512_mul_pd(a1, b1);
-            let t1 = _mm512_add_pd(p1, h1);
-            c1 = _mm512_add_pd(c1, _mm512_fmsub_pd(a1, b1, _mm512_sub_pd(t1, p1)));
-            p1 = t1;
-            let h2 = _mm512_mul_pd(a2, b2);
-            let t2 = _mm512_add_pd(p0, h2);
-            c0 = _mm512_add_pd(c0, _mm512_fmsub_pd(a2, b2, _mm512_sub_pd(t2, p0)));
-            p0 = t2;
-            let h3 = _mm512_mul_pd(a3, b3);
-            let t3 = _mm512_add_pd(p1, h3);
-            c1 = _mm512_add_pd(c1, _mm512_fmsub_pd(a3, b3, _mm512_sub_pd(t3, p1)));
-            p1 = t3;
-            j += 32;
-        }
-        while j + 16 <= end {
-            let a0 = _mm512_loadu_pd(x.add(j));
-            let b0 = _mm512_loadu_pd(y.add(j));
-            let a1 = _mm512_loadu_pd(x.add(j + 8));
-            let b1 = _mm512_loadu_pd(y.add(j + 8));
-            let aa0 = _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask);
-            let aa1 = _mm512_and_si512(_mm512_castpd_si512(a1), abs_mask);
-            let bb0 = _mm512_and_si512(_mm512_castpd_si512(b0), abs_mask);
-            let bb1 = _mm512_and_si512(_mm512_castpd_si512(b1), abs_mask);
-            mx_a = _mm512_max_epu64(_mm512_max_epu64(mx_a, aa0), aa1);
-            mn_a = _mm512_min_epu64(_mm512_min_epu64(mn_a, aa0), aa1);
-            mx_b = _mm512_max_epu64(_mm512_max_epu64(mx_b, bb0), bb1);
-            mn_b = _mm512_min_epu64(_mm512_min_epu64(mn_b, bb0), bb1);
-            let h0 = _mm512_mul_pd(a0, b0);
-            let t0 = _mm512_add_pd(p0, h0);
-            c0 = _mm512_add_pd(c0, _mm512_fmsub_pd(a0, b0, _mm512_sub_pd(t0, p0)));
-            p0 = t0;
-            let h1 = _mm512_mul_pd(a1, b1);
-            let t1 = _mm512_add_pd(p1, h1);
-            c1 = _mm512_add_pd(c1, _mm512_fmsub_pd(a1, b1, _mm512_sub_pd(t1, p1)));
-            p1 = t1;
-            j += 16;
-        }
-        let mut xa = [0_u64; 8];
-        let mut na = [0_u64; 8];
-        let mut xb = [0_u64; 8];
-        let mut nb = [0_u64; 8];
-        _mm512_storeu_si512(xa.as_mut_ptr().cast(), mx_a);
-        _mm512_storeu_si512(na.as_mut_ptr().cast(), mn_a);
-        _mm512_storeu_si512(xb.as_mut_ptr().cast(), mx_b);
-        _mm512_storeu_si512(nb.as_mut_ptr().cast(), mn_b);
-        let mut max_a = xa[0];
-        let mut min_a = na[0];
-        let mut max_b = xb[0];
-        let mut min_b = nb[0];
-        for k in 1..8 {
-            if xa[k] > max_a {
-                max_a = xa[k];
-            }
-            if na[k] < min_a {
-                min_a = na[k];
-            }
-            if xb[k] > max_b {
-                max_b = xb[k];
-            }
-            if nb[k] < min_b {
-                min_b = nb[k];
-            }
-        }
-        const FACTOR_MIN_BITS: u64 = ((-420 + 1023) as u64) << 52;
-        let max_af = f64::from_bits(max_a);
-        let max_bf = f64::from_bits(max_b);
-        let mut bound = max_af * max_bf;
-        bound += bound;
-        let mut lane = [0.0_f64; 16];
-        _mm512_storeu_pd(lane.as_mut_ptr(), p0_in);
-        _mm512_storeu_pd(lane.as_mut_ptr().add(8), p1_in);
-        let mut min_p = lane[0].abs();
-        for &v in &lane[1..] {
-            let av = v.abs();
-            if av < min_p {
-                min_p = av;
-            }
-        }
-        let proved = min_a >= FACTOR_MIN_BITS
-            && min_b >= FACTOR_MIN_BITS
-            && max_a < 0x7ff0_0000_0000_0000
-            && max_b < 0x7ff0_0000_0000_0000
-            && bound.is_finite()
-            && min_p >= bound;
-        if proved { Some((p0, c0, p1, c1)) } else { None }
-    }
-}
-
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
@@ -1695,9 +1538,24 @@ unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
     if n >= 16 {
         let mut p1 = _mm512_setzero_pd();
         let mut c1 = _mm512_setzero_pd();
-        let aligned = n - (n % 16);
-        let prefix = aligned.min(2048);
-        while i + 16 <= prefix {
+        while i + 32 <= n {
+            let a0 = unsafe { _mm512_loadu_pd(px.add(i)) };
+            let b0 = unsafe { _mm512_loadu_pd(py.add(i)) };
+            let a1 = unsafe { _mm512_loadu_pd(px.add(i + 8)) };
+            let b1 = unsafe { _mm512_loadu_pd(py.add(i + 8)) };
+            let a2 = unsafe { _mm512_loadu_pd(px.add(i + 16)) };
+            let b2 = unsafe { _mm512_loadu_pd(py.add(i + 16)) };
+            let a3 = unsafe { _mm512_loadu_pd(px.add(i + 24)) };
+            let b3 = unsafe { _mm512_loadu_pd(py.add(i + 24)) };
+            unsafe {
+                dot2_step(&mut p0, &mut c0, a0, b0);
+                dot2_step(&mut p1, &mut c1, a1, b1);
+                dot2_step(&mut p0, &mut c0, a2, b2);
+                dot2_step(&mut p1, &mut c1, a3, b3);
+            }
+            i += 32;
+        }
+        while i + 16 <= n {
             let a0 = unsafe { _mm512_loadu_pd(px.add(i)) };
             let b0 = unsafe { _mm512_loadu_pd(py.add(i)) };
             let a1 = unsafe { _mm512_loadu_pd(px.add(i + 8)) };
@@ -1707,29 +1565,6 @@ unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
                 dot2_step(&mut p1, &mut c1, a1, b1);
             }
             i += 16;
-        }
-        if i + 16 <= aligned {
-            if let Some((sp0, sc0, sp1, sc1)) =
-                unsafe { dot2_avx512_fast_tail(px, py, i, aligned, p0, c0, p1, c1) }
-            {
-                p0 = sp0;
-                c0 = sc0;
-                p1 = sp1;
-                c1 = sc1;
-                i = aligned;
-            } else {
-                while i + 16 <= aligned {
-                    let a0 = unsafe { _mm512_loadu_pd(px.add(i)) };
-                    let b0 = unsafe { _mm512_loadu_pd(py.add(i)) };
-                    let a1 = unsafe { _mm512_loadu_pd(px.add(i + 8)) };
-                    let b1 = unsafe { _mm512_loadu_pd(py.add(i + 8)) };
-                    unsafe {
-                        dot2_step(&mut p0, &mut c0, a0, b0);
-                        dot2_step(&mut p1, &mut c1, a1, b1);
-                    }
-                    i += 16;
-                }
-            }
         }
         if i + 8 <= n {
             let a0 = unsafe { _mm512_loadu_pd(px.add(i)) };

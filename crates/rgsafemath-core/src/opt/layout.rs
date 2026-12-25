@@ -912,8 +912,8 @@ impl GridLayout {
 
     fn brick_volume(&self) -> u64 {
         let mut n = 1u64;
-        for axis in 0..self.dim as usize {
-            n *= self.tile[axis];
+        for &side in self.tile.iter().take(self.dim as usize) {
+            n *= side;
         }
         n
     }

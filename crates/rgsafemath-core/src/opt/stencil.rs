@@ -1664,7 +1664,11 @@ unsafe fn shift_avx512(
     }
     if streamed {
         // Safety: sfence orders the non-temporal stores.
-        unsafe { _mm_sfence() };
+        // Inside this target-feature function the intrinsic is already callable.
+        #[allow(unused_unsafe)]
+        unsafe {
+            _mm_sfence();
+        }
     }
 }
 
@@ -1786,7 +1790,11 @@ unsafe fn shift_avx2(
     }
     if streamed {
         // Safety: sfence orders the non-temporal stores.
-        unsafe { _mm_sfence() };
+        // Inside this target-feature function the intrinsic is already callable.
+        #[allow(unused_unsafe)]
+        unsafe {
+            _mm_sfence();
+        }
     }
 }
 

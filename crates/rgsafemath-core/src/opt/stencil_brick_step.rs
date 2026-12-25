@@ -199,9 +199,9 @@ fn push_tile(
     }
     let mut axis = 0usize;
     let mut best = 0usize;
-    for a in 0..dim {
-        if tile.size[a] > best {
-            best = tile.size[a];
+    for (a, &size) in tile.size.iter().enumerate().take(dim) {
+        if size > best {
+            best = size;
             axis = a;
         }
     }
@@ -1036,7 +1036,7 @@ fn zero_curve_padding(g: &GridLayout, output: *mut f64) {
     for axis in 0..dim {
         vol *= g.tile()[axis];
     }
-    if vol == 0 || g.cells() % vol != 0 {
+    if vol == 0 || !g.cells().is_multiple_of(vol) {
         return;
     }
     let extent = g.extent();

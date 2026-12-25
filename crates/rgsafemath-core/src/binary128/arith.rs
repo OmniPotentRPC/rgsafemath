@@ -1399,7 +1399,6 @@ fn bits_below(lo: u128, hi: u128, pos: u32) -> bool {
 mod fast_fma_tests {
     use super::{RoundMode, fma, fma_acc_ge, fma_mode, fma_normals};
     use crate::binary128::Binary128;
-    #[cfg(target_arch = "x86_64")]
     use alloc::vec::Vec;
 
     #[test]

@@ -201,9 +201,9 @@ fn push_tile(
     }
     let mut axis = 0usize;
     let mut best = 0usize;
-    for a in 0..dim {
-        if tile.size[a] > best {
-            best = tile.size[a];
+    for (a, &size) in tile.size.iter().enumerate().take(dim) {
+        if size > best {
+            best = size;
             axis = a;
         }
     }

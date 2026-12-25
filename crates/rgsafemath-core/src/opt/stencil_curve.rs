@@ -423,7 +423,7 @@ pub(super) fn curve_brick_all(
     opts: StencilOptions,
 ) -> bool {
     let vol = brick_volume(g);
-    if vol == 0 || g.cells() % vol != 0 {
+    if vol == 0 || !g.cells().is_multiple_of(vol) {
         return false;
     }
     let n = g.cells() / vol;

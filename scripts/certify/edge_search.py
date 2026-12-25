@@ -348,7 +348,7 @@ def nearest(y: arb) -> float:
 def regularized_beta(x: arb, a: arb, b: arb) -> arb:
     """`I_x(a, b)`. Arb can take minutes for an `x` above 1/2, and it has no value for some tiny
     `a`. There the result is one minus the other tail, whose series is fast."""
-    y = x.beta_lower(a, b, regularized=True) if x < 0.5 else arb.nan()
+    y = x.beta_lower(a, b, regularized=True) if x <= 0.5 else arb.nan()
     return y if narrow(y) else 1 - (1 - x).beta_lower(b, a, regularized=True)
 
 

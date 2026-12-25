@@ -312,6 +312,11 @@ mod tests {
         );
         let signs = a.iter().map(|&x| f64::from(exact_sum_sign(&[x])));
         add("signs", &signs.collect::<Vec<_>>());
+        let (mut each, mut slice) = (ReproAcc::new(), ReproAcc::new());
+        a.iter().for_each(|&x| each.add(x));
+        slice.add_slice(a);
+        slice.merge(&each);
+        add("accumulators", &[each.finalize(), slice.finalize()]);
         let (mut one_by_one, mut at_once) = (ReproAcc::new(), ReproAcc::new());
         a.iter()
             .zip(b)

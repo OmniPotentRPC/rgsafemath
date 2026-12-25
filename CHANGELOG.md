@@ -213,7 +213,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 - The exact functions return the same bits in every floating-point environment of x86-64 and AArch64.
   In 0.13.0, another rounding mode could change exact products and residuals.
   Where subnormal numbers count as zeros, `repro_dot`, `ReproAcc::add_prod`, `exact_sum_f64`, `exact_dot_f64`, `exact_sum_sign`, `repro_sum_bf16` and the exact products lost them.
-  All of them now do their own work in the default environment and then return to that of the caller.
+  All of them now compute in the default environment and then return to that of the caller, or use integers only.
 - `exact_sum_f64` returns the infinity among its numbers also where the sum of the others overflows to the other one.
   That was a NaN.
 - **Incomplete beta function of tiny parameters (`statistics`):**

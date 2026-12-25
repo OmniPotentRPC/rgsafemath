@@ -885,7 +885,9 @@ impl ReproAcc {
         // The last bit of the product in the window. Its unit is 2^(field_a + field_b - 2150).
         let bit = (field_a + field_b).wrapping_sub(2150 - 1074);
         if !normal || bit >= 32 * (REPRO_LIMBS as u32 - 4) {
-            return self.add_prod_extreme(a, b);
+            // The compiler can turn a test for a zero into a comparison, which takes a subnormal
+            // number for zero in some environments.
+            return in_default(|| self.add_prod_extreme(a, b));
         }
         let [x, y] = [x, y].map(|bits| (bits as i64, (1 << 52) | (bits & ((1 << 52) - 1))));
         let product = u128::from(x.1) * u128::from(y.1);

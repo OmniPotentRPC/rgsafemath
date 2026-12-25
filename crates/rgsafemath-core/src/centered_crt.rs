@@ -21,10 +21,10 @@ use crate::dispatch::ExactGemmArm;
 #[cfg(feature = "std")]
 use crate::dispatch::{ArmFeatures, arm_features, context_features};
 #[cfg(feature = "std")]
-use crate::exact::certified_product_ns;
+use crate::exact::certified_ns;
 use crate::exact::{
-    DenseResidualError, ExactResidualEngine, Expected, FEW, Statistics, certified_product,
-    live_operands, run_product,
+    DenseResidualError, ExactResidualEngine, Expected, FEW, Statistics, beats_a_scan,
+    certified_product, live_operands, run_product,
 };
 use alloc::{vec, vec::Vec};
 
@@ -1133,8 +1133,8 @@ pub struct OutputLatticePlan {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExactGemmSelect {
     /// Bit-exact engine with the lowest expected time for these operands, see
-    /// [`output_lattice_exact_gemm`]. At most 16 outputs, or products with a single inner index,
-    /// take the same way in all of them, and then nothing is asked or timed.
+    /// [`output_lattice_exact_gemm`]. For at most 16 outputs, for a single inner index and for few
+    /// columns the way is always the same one, and then nothing is asked or timed.
     Auto,
     /// Deferred-carry dense bounded-limb product.
     BoundedLimb,
@@ -2607,7 +2607,12 @@ fn auto_product_into(
     {
         return Err(DenseResidualError::Shape);
     }
-    if k <= 1 || out.len() <= FEW {
+    if !out.is_empty()
+        && let Some((a, b, k)) = live_operands(a, b, sizes)?
+    {
+        return auto_product_into(&a, &b, [m, k, n], out);
+    }
+    if k <= 1 || out.len() <= FEW || beats_a_scan(sizes, false) {
         if certified_product(a, b, sizes, out)? {
             return Ok(());
         }
@@ -2615,9 +2620,6 @@ fn auto_product_into(
     }
     #[cfg(feature = "std")]
     let started = monotonic_start();
-    if let Some((a, b, k)) = live_operands(a, b, sizes)? {
-        return auto_product_into(&a, &b, [m, k, n], out);
-    }
     let statistics = Statistics::new((a, b), (k, n))?;
     if statistics.is_zero() {
         out.fill(0.0);
@@ -2627,7 +2629,7 @@ fn auto_product_into(
     {
         let bits = statistics.lattice().1 as u32;
         let channels = channels_for_bits(bits);
-        let phis = exact_product_features(sizes, statistics.products(), bits, channels);
+        let phis = exact_product_features(sizes, statistics.numbers(), bits, channels);
         let low_byte = || {
             let plan = plan_output_lattice(a, b, m, k, n);
             plan.is_ok_and(|plan| prefers_sparse_low_byte(a, b, m, k, n, &plan))
@@ -2656,17 +2658,18 @@ fn auto_product_into(
     Ok(())
 }
 
-/// What the dispatcher learns from about a product, for each arm.
+/// What the dispatcher learns from about a product, for each arm. `numbers` counts the products
+/// and the entries of `A` that are not zero.
 #[cfg(feature = "std")]
 fn exact_product_features(
     sizes: [usize; 3],
-    active_products: usize,
+    numbers: [usize; 2],
     bit_width: u32,
     channels: usize,
 ) -> ArmFeatures {
     let [m, k, n] = sizes;
-    let phi = context_features(m, k, n, active_products, bit_width, channels);
-    arm_features(phi, certified_product_ns(sizes, active_products as f64))
+    let phi = context_features(m, k, n, numbers[0], bit_width, channels);
+    arm_features(phi, certified_ns(sizes, numbers, false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2685,8 +2688,9 @@ fn execute_planned_product_into(
             odd_lattice_channel_count(&plan.bound_limbs, plan.bound_saturated, plan.bit_width)
                 .unwrap_or(0);
         let crt_eligible = channels > 0;
-        let phis =
-            exact_product_features([m, k, n], plan.active_products, plan.bit_width, channels);
+        let entries = a.iter().filter(|&&x| x != 0.0).count();
+        let numbers = [plan.active_products, entries];
+        let phis = exact_product_features([m, k, n], numbers, plan.bit_width, channels);
         let arm = crate::dispatch::global_dispatcher_select_for(phis, crt_eligible, || {
             prefers_sparse_low_byte(a, b, m, k, n, plan)
         });

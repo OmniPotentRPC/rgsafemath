@@ -14,6 +14,7 @@ use alloc::vec;
 use super::reduce::{self, ReproDot};
 use super::sched;
 use super::{Acc, Binary128, Binary128Error, Binary128Opts, Block};
+use crate::environment::in_default;
 
 const MR: usize = 4;
 const NR: usize = 4;
@@ -37,12 +38,14 @@ pub fn gemv(
     if m == 0 {
         return Ok(());
     }
-    sched::for_rows(m, 1, opts.threads, y, |lo, hi, rows| {
+    let part = |lo: usize, hi: usize, rows: &mut [Binary128]| {
         let mut repro = ReproDot::new();
         for i in lo..hi {
             rows[i - lo] = row_dot(&a[i * k..(i + 1) * k], x, 1, k, opts, &mut repro);
         }
-    });
+    };
+    // Approximate operations use binary64 numbers.
+    in_default(|| sched::for_rows(m, 1, opts.threads, y, part));
     fence(opts);
     Ok(())
 }
@@ -64,14 +67,27 @@ pub fn gemm(
     if a.len() < mk || b.len() < kn || c.len() < mn {
         return Err(Binary128Error::Shape);
     }
+    // Approximate operations use binary64 numbers.
+    in_default(|| product(a, b, &mut c[..mn], m, n, k, opts));
+    fence(opts);
+    Ok(())
+}
+
+/// [`gemm`] of matrices with enough entries.
+fn product(
+    a: &[Binary128],
+    b: &[Binary128],
+    c: &mut [Binary128],
+    m: usize,
+    n: usize,
+    k: usize,
+    opts: Binary128Opts,
+) {
     if m == 0 || n == 0 {
-        return Ok(());
+        return;
     }
     if k == 0 {
-        for value in &mut c[..mn] {
-            *value = Binary128::ZERO;
-        }
-        return Ok(());
+        return c.fill(Binary128::ZERO);
     }
     if opts.accumulate == Acc::Reproducible as u32 {
         // Blocked reproducible products pack `B` by columns and keep each
@@ -102,8 +118,7 @@ pub fn gemm(
                 unblocked(&a[lo * k..hi * k], b, rows, hi - lo, n, k, opts);
             });
         }
-        fence(opts);
-        return Ok(());
+        return;
     }
     if opts.accumulate == Acc::Plain as u32
         && opts.arith == 0
@@ -113,16 +128,14 @@ pub fn gemm(
         sched::for_rows(m, n, opts.threads, c, |lo, hi, rows| {
             plain_rows(&a[lo * k..hi * k], &columns, rows, hi - lo, n, k, opts);
         });
-        fence(opts);
-        return Ok(());
+        return;
     }
     if opts.accumulate == Acc::Plain as u32
         && opts.arith == 0
         && opts.block != Block::Unblocked as u32
         && finite_columns(a, b, c, m, n, k, opts)
     {
-        fence(opts);
-        return Ok(());
+        return;
     }
     sched::for_rows(m, n, opts.threads, c, |lo, hi, rows| {
         let a_rows = &a[lo * k..hi * k];
@@ -133,8 +146,6 @@ pub fn gemm(
             blocked(a_rows, b, rows, rows_n, n, k, opts);
         }
     });
-    fence(opts);
-    Ok(())
 }
 
 fn row_dot(

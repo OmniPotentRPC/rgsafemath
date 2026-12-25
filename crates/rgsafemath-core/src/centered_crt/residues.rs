@@ -83,8 +83,8 @@ trait Sixteen: Copy {
     }
     /// The sum of two products of signed numbers with 16 bits.
     fn halves(self, y: Self) -> Self;
-    /// Subtracts a multiple of `p` from integers below `2^24`. The rest has the smallest possible
-    /// magnitude if they are below `2^18`, and otherwise a second step finds that one.
+    /// Subtracts a multiple of `p` from integers up to `(2^16 - 2) p`. The rest has the smallest
+    /// possible magnitude if they are below `2^18`, and otherwise a second step finds that one.
     /// `inverse` is `1 / p`, and both are binary32 numbers.
     fn nearest(self, p: Self, inverse: Self) -> Self;
     /// The residues of the first factor for [`Sixteen::dots`]. With eight bits and no signs, they
@@ -1809,19 +1809,20 @@ mod tests {
         }
 
         let list: Vec<u16> = CENTERED_MODULI.iter().map(|&p| p as u16).collect();
+        let most = |p: i32| ((1 << 16) - 2) * p;
+        let ends = list.iter().flat_map(|&p| [-most(p.into()), most(p.into())]);
+        let once = (1 - (1 << 18)..1 << 18).map(|x| (1, x));
+        let twice = (-(1 << 24)..1 << 24).step_by(997).chain(ends);
+        let all: Vec<(usize, i32)> = once.chain(twice.map(|x| (2, x))).collect();
         for isa in Isa::all() {
             let moduli = Moduli::on(isa, &list);
-            for (steps, limit, apart) in [(1, 1 << 18, 1), (2, 1 << 24, 997)] {
-                for x in (1 - limit..limit).step_by(apart) {
-                    for group in &moduli.groups {
-                        let rests = isa.run(Rests { group, x, steps });
-                        for (rest, p) in rests.0.into_iter().zip(group.p.0) {
-                            let (rest, p) = (rest as i32, f32::from_bits(p) as i32);
-                            assert!(
-                                2 * rest.abs() <= p && (x - rest) % p == 0,
-                                "{isa:?} {x} {p}"
-                            );
-                        }
+            for &(steps, x) in &all {
+                for group in &moduli.groups {
+                    let rests = isa.run(Rests { group, x, steps });
+                    for (rest, p) in rests.0.into_iter().zip(group.p.0) {
+                        let (rest, p) = (rest as i32, f32::from_bits(p) as i32);
+                        let smallest = 2 * rest.abs() <= p && (x - rest) % p == 0;
+                        assert!(smallest || x.abs() > most(p), "{isa:?} {x} {p}");
                     }
                 }
             }

@@ -18,6 +18,54 @@
         }                                                                        \
     } while (0)
 
+static int same128(rgsafemath_binary128_t v, uint64_t lo, uint64_t hi) {
+    return v.lo == lo && v.hi == hi;
+}
+
+static int check_binary128_short_sqrt(void) {
+    rgsafemath_binary128_t in[4] = {
+        {3, 0},
+        {1, 0x10000ULL},
+        {1, 0},
+        {0, 0x4001000000000000ULL},
+    };
+    const uint64_t near_lo[4] = {
+        0xa73b25742d7078b8ULL, 0x80000000ULL, 0, 0,
+    };
+    const uint64_t near_hi[4] = {
+        0x1fc8bb67ae8584caULL, 0x1ff0000000000000ULL, 0x1fc8000000000000ULL, 0x4000000000000000ULL,
+    };
+    const uint64_t tz_lo[4] = {
+        0xa73b25742d7078b8ULL, 0x7fffffffULL, 0, 0,
+    };
+    const uint64_t tz_hi[4] = {
+        0x1fc8bb67ae8584caULL, 0x1ff0000000000000ULL, 0x1fc8000000000000ULL, 0x4000000000000000ULL,
+    };
+    for (int i = 0; i < 4; ++i) {
+        rgsafemath_binary128_t got;
+        CHECK(rgsafemath_binary128_sqrt(&in[i], &got) == RGSAFEMATH_OK);
+        CHECK(same128(got, near_lo[i], near_hi[i]));
+    }
+    rgsafemath_binary128_t out[4];
+    CHECK(rgsafemath_binary128_sqrt_slice(in, out, 4, NULL) == RGSAFEMATH_OK);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(same128(out[i], near_lo[i], near_hi[i]));
+    }
+    rgsafemath_binary128_opts_t opts = {0};
+    opts.threads = 4;
+    opts.tier = 1;
+    CHECK(rgsafemath_binary128_sqrt_slice(in, out, 4, &opts) == RGSAFEMATH_OK);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(same128(out[i], near_lo[i], near_hi[i]));
+    }
+    opts.arith = 2;
+    CHECK(rgsafemath_binary128_sqrt_slice(in, out, 4, &opts) == RGSAFEMATH_OK);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(same128(out[i], tz_lo[i], tz_hi[i]));
+    }
+    return EXIT_SUCCESS;
+}
+
 int main(void) {
     rgsafemath_version_t ver = rgsafemath_abi_version();
     CHECK(ver.major == RGSAFEMATH_VERSION_MAJOR);
@@ -60,6 +108,15 @@ int main(void) {
     }
 
     CHECK(fabs(rgsafemath_ln_certified(exp(1.0)) - 1.0) < 1e-15);
+    {
+        const double xs[4] = {0.5, 1.0, 2.0, 10.0};
+        double out[4];
+        CHECK(rgsafemath_ln_fast_slice(xs, out, 4) == RGSAFEMATH_OK);
+        for (size_t i = 0; i < 4; ++i) {
+            const double ref = rgsafemath_ln_fast(xs[i]);
+            CHECK(memcmp(&out[i], &ref, sizeof(ref)) == 0);
+        }
+    }
     CHECK(fabs(rgsafemath_ln1p_certified(1e-12) - 1e-12) < 1e-23);
     CHECK(fabs(rgsafemath_exp_certified(1.0) - exp(1.0)) < 1e-15);
     CHECK(fabs(rgsafemath_expm1_certified(1e-12) - 1e-12) < 1e-23);
@@ -152,6 +209,34 @@ int main(void) {
     const double axis_x[2] = {1.0, 0.0};
     const double axis_y[2] = {0.0, 1.0};
     CHECK(fabs(rgsafemath_angle_rad(axis_x, axis_y, 2) - acos(-1.0) * 0.5) < 1e-14);
+    double ang_out = 0.0, nx_out = 0.0, ny_out = 0.0;
+    CHECK(rgsafemath_angle_rad_with_norms(axis_x, axis_y, 2, &ang_out, &nx_out, &ny_out) ==
+          RGSAFEMATH_OK);
+    const double ang_ref = rgsafemath_angle_rad(axis_x, axis_y, 2);
+    const double nx_ref = rgsafemath_blue_norm2(axis_x, 2);
+    const double ny_ref = rgsafemath_blue_norm2(axis_y, 2);
+    CHECK(memcmp(&ang_out, &ang_ref, sizeof(double)) == 0);
+    CHECK(memcmp(&nx_out, &nx_ref, sizeof(double)) == 0);
+    CHECK(memcmp(&ny_out, &ny_ref, sizeof(double)) == 0);
+    const double obtuse_y[2] = {-1.0, 1.0e-8};
+    double ac_out = 0.0, acx = 0.0, acy = 0.0;
+    CHECK(rgsafemath_acute_angle_rad_with_norms(axis_x, obtuse_y, 2, &ac_out, &acx, &acy) ==
+          RGSAFEMATH_OK);
+    const double ac_ref = rgsafemath_acute_angle_rad(axis_x, obtuse_y, 2);
+    const double acx_ref = rgsafemath_blue_norm2(axis_x, 2);
+    const double acy_ref = rgsafemath_blue_norm2(obtuse_y, 2);
+    CHECK(memcmp(&ac_out, &ac_ref, sizeof(double)) == 0);
+    CHECK(memcmp(&acx, &acx_ref, sizeof(double)) == 0);
+    CHECK(memcmp(&acy, &acy_ref, sizeof(double)) == 0);
+    CHECK(ac_out <= acos(-1.0) * 0.5);
+    CHECK(rgsafemath_angle_rad(axis_x, obtuse_y, 2) > acos(-1.0) * 0.5);
+    CHECK(rgsafemath_acute_angle_rad_with_norms(axis_x, axis_y, 0, &ac_out, &acx, &acy) ==
+          RGSAFEMATH_OK);
+    const double ac_empty = rgsafemath_acute_angle_rad(axis_x, axis_y, 0);
+    CHECK(memcmp(&ac_out, &ac_empty, sizeof(double)) == 0);
+    CHECK(acx == 0.0 && acy == 0.0);
+    CHECK(rgsafemath_acute_angle_rad_with_norms(NULL, axis_y, 2, &ac_out, &acx, &acy) ==
+          RGSAFEMATH_ERR_INVALID_ARG);
     const double theta = 1.0e-12;
     const double tiny_x[3] = {1.0, 0.0, 0.0};
     const double tiny_y[3] = {1.0, theta, 0.0};
@@ -670,6 +755,107 @@ int main(void) {
         CHECK(proved == 0);
         CHECK(rgsafemath_proves_positive_definite(
                   ones, 2, RGSAFEMATH_ORDER_ROW_MAJOR, 0.0, NULL) == RGSAFEMATH_ERR_INVALID_ARG);
+    }
+
+    {
+        double xs[3] = {3.0, 4.0, 12.0};
+        double ys[3] = {1.0, 2.0, 2.0};
+        rgsafemath_walk_options_t opts;
+        opts.walk = 0;
+        opts.prefetch_bytes = 0;
+        opts.prefetch_from_profile = 1;
+        opts.parallel_threshold = 0;
+        opts.chunk_elems = 4096;
+        opts.l1_block_elems = 0;
+        CHECK(rgsafemath_norm2_plain_walk(xs, 3, &opts) == rgsafemath_norm2_plain(xs, 3));
+        opts.walk = 2;
+        CHECK(rgsafemath_dot_plain_walk(xs, ys, 3, &opts) == rgsafemath_dot_plain_simd(xs, ys, 3));
+        CHECK(rgsafemath_norm2_plain_unguarded3(xs) == 13.0);
+        CHECK(rgsafemath_dot_plain_unguarded3(xs, ys) == 35.0);
+        rgsafemath_grid_layout_t layout;
+        layout.dim = 2;
+        layout.order = 2;
+        layout.vector = 0;
+        layout.extent[0] = 4; layout.extent[1] = 4; layout.extent[2] = 1;
+        layout.tile[0] = 0; layout.tile[1] = 0; layout.tile[2] = 0;
+        CHECK(rgsafemath_grid_scalars(&layout) == 16);
+        uint64_t idx = 0;
+        uint64_t cell[3] = {0, 0, 0};
+        CHECK(rgsafemath_grid_index(&layout, 3, 2, 0, &idx) == RGSAFEMATH_OK);
+        CHECK(rgsafemath_grid_cell(&layout, idx, cell) == RGSAFEMATH_OK);
+        CHECK(cell[0] == 3 && cell[1] == 2);
+        double src[16];
+        double mid[16];
+        double back[16];
+        for (int i = 0; i < 16; ++i) src[i] = (double)i;
+        CHECK(rgsafemath_grid_from_row_major(&layout, src, 16, mid, 16) == RGSAFEMATH_OK);
+        CHECK(rgsafemath_grid_to_row_major(&layout, mid, 16, back, 16) == RGSAFEMATH_OK);
+        for (int i = 0; i < 16; ++i) CHECK(back[i] == src[i]);
+        double st[16];
+        CHECK(rgsafemath_grid_stencil(&layout, mid, st, 16, 1, 0) == RGSAFEMATH_OK);
+        rgsafemath_grid_stencil_options_t sopt = rgsafemath_grid_stencil_options_default();
+        double st2[16];
+        for (uint32_t body = 0; body <= 10; ++body) {
+            sopt.body = body;
+            CHECK(rgsafemath_grid_stencil_with(&layout, mid, st2, 16, 1, &sopt) == RGSAFEMATH_OK);
+            if (body != 6 && body != 7) {
+                for (int i = 0; i < 16; ++i) CHECK(memcmp(&st[i], &st2[i], sizeof(double)) == 0);
+            }
+        }
+        rgsafemath_grid_neighbors_t *nb = rgsafemath_grid_neighbors_new(&layout, 1);
+        CHECK(nb != NULL);
+        sopt = rgsafemath_grid_stencil_options_default();
+        sopt.body = 4;
+        CHECK(rgsafemath_grid_neighbors_stencil(nb, mid, st2, 16, &sopt) == RGSAFEMATH_OK);
+        for (int i = 0; i < 16; ++i) CHECK(memcmp(&st[i], &st2[i], sizeof(double)) == 0);
+        rgsafemath_grid_neighbors_free(nb);
+        rgsafemath_grid_layout_t aos;
+        aos.dim = 3;
+        aos.order = 0;
+        aos.vector = 1;
+        aos.extent[0] = 4; aos.extent[1] = 5; aos.extent[2] = 3;
+        aos.tile[0] = 0; aos.tile[1] = 0; aos.tile[2] = 0;
+        CHECK(rgsafemath_grid_scalars(&aos) == 180);
+        double aos_src[180];
+        double aos_decode[180];
+        double aos_got[180];
+        for (int i = 0; i < 180; ++i) aos_src[i] = (i % 6 == 0) ? -0.0 : (double)(i % 7) - 3.0;
+        rgsafemath_grid_stencil_options_t aos_opt = rgsafemath_grid_stencil_options_default();
+        aos_opt.body = 0;
+        CHECK(rgsafemath_grid_stencil_with(&aos, aos_src, aos_decode, 180, 1, &aos_opt) == RGSAFEMATH_OK);
+        for (uint32_t body = 0; body <= 5; ++body) {
+            aos_opt.body = body;
+            CHECK(rgsafemath_grid_stencil_with(&aos, aos_src, aos_got, 180, 1, &aos_opt) == RGSAFEMATH_OK);
+            for (int i = 0; i < 180; ++i) CHECK(memcmp(&aos_decode[i], &aos_got[i], sizeof(double)) == 0);
+        }
+
+    }
+
+    rgsafemath_binary128_t one = {0, 0x3fff000000000000ULL};
+    rgsafemath_binary128_t sum;
+    CHECK(rgsafemath_binary128_add(&one, &one, &sum) == RGSAFEMATH_OK);
+    CHECK(sum.lo == 0 && sum.hi == 0x4000000000000000ULL);
+    rgsafemath_binary128_t tenth;
+    CHECK(rgsafemath_binary128_parse("0.1", &tenth) == RGSAFEMATH_OK);
+    CHECK(tenth.lo == 0x999999999999999aULL && tenth.hi == 0x3ffb999999999999ULL);
+    rgsafemath_binary128_t widened;
+    CHECK(rgsafemath_binary128_from_f64(0.1, &widened) == RGSAFEMATH_OK);
+    CHECK(widened.lo != tenth.lo || widened.hi != tenth.hi);
+    rgsafemath_binary128_t lhs[5] = {one, one, one, one, one};
+    rgsafemath_binary128_t rhs[5] = {one, one, one, one, one};
+    rgsafemath_binary128_t outq[5];
+    CHECK(rgsafemath_binary128_add_slice(lhs, rhs, outq, 5, NULL) == RGSAFEMATH_OK);
+    CHECK(outq[4].hi == 0x4000000000000000ULL);
+    int64_t back = 0;
+    CHECK(rgsafemath_binary128_from_i64(3, &sum) == RGSAFEMATH_OK);
+    CHECK(rgsafemath_binary128_to_i64(&sum, &back) == RGSAFEMATH_OK && back == 3);
+    CHECK(rgsafemath_binary128_to_i64(&tenth, &back) == RGSAFEMATH_OK && back == 0);
+    char text[64];
+    size_t len = 0;
+    CHECK(rgsafemath_binary128_format_hex(&one, text, sizeof text, &len) == RGSAFEMATH_OK);
+    CHECK(len > 0 && text[0] == '0');
+    if (check_binary128_short_sqrt() != EXIT_SUCCESS) {
+        return EXIT_FAILURE;
     }
 
     printf("C11 ABI tests PASSED\n");

@@ -88,6 +88,18 @@ if(RGSAFEMATH_BUILD_TESTS)
   endif()
   add_test(NAME cpp_api_test COMMAND cpp_api_test)
 
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_library(header_linkage_wide OBJECT tests/header_linkage_wide.cpp)
+    target_compile_features(header_linkage_wide PRIVATE cxx_std_20)
+    target_link_libraries(header_linkage_wide PRIVATE rgsafemath::rgsafemath)
+    target_compile_options(header_linkage_wide PRIVATE -O0 -march=x86-64 -mavx512f -ffp-contract=off)
+    add_executable(header_linkage $<TARGET_OBJECTS:header_linkage_wide> tests/header_linkage_base.cpp)
+    target_compile_features(header_linkage PRIVATE cxx_std_20)
+    target_link_libraries(header_linkage PRIVATE rgsafemath::rgsafemath)
+    target_compile_options(header_linkage PRIVATE -O0 -march=x86-64 -ffp-contract=off)
+    add_test(NAME header_linkage COMMAND header_linkage)
+  endif()
+
   # Needs argv (emit/verify). The Python CI job runs it with
   # tests/ordered_wire_bridge.py. Do not register it as a ctest.
   add_executable(ordered_wire_bridge tests/ordered_wire_bridge.c)

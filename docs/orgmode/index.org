@@ -312,6 +312,7 @@ GPU =ReproAcc= stays at 0 ULP and order-invariant at N=1e5, 1e6, 1e7.
    howto/stackhands_hpc
    howto/ml_compiler_ad_integrations
    howto/pytorch_after_torchscript
+   howto/binary128
 
 .. toctree::
    :maxdepth: 2

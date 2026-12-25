@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -17,6 +18,14 @@
 
 #if defined(__cplusplus) && __cplusplus >= 202002L
 #include <span>
+#endif
+
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#elif defined(__AVX512F__)
+#include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 // Prevent implicit FP contraction in inline EFT helpers without leaking a
@@ -42,6 +51,43 @@ static inline double round_barrier(double x) noexcept {
     return x;
 #endif
 }
+
+#if defined(__x86_64__) && defined(__GNUC__)
+/// `vaddsd` with `a` as the first source. A commuted add selects the other NaN.
+static inline double add_ord(double a, double b) noexcept {
+    double dst;
+    __asm__("vaddsd %2, %1, %0" : "=x"(dst) : "x"(a), "x"(b));
+    return dst;
+}
+
+static inline double sub_ord(double a, double b) noexcept {
+    double dst;
+    __asm__("vsubsd %2, %1, %0" : "=x"(dst) : "x"(a), "x"(b));
+    return dst;
+}
+
+static inline double mul_ord(double a, double b) noexcept {
+    double dst;
+    __asm__("vmulsd %2, %1, %0" : "=x"(dst) : "x"(a), "x"(b));
+    return dst;
+}
+
+/// `vfmsub213sd` so the residual matches the certified scalar product.
+static inline double fmsub_ord(double a, double b, double h) noexcept {
+    __asm__("vfmsub213sd %2, %1, %0" : "+x"(b) : "x"(a), "x"(h));
+    return b;
+}
+
+/// Stable after the first call. A baseline unit reads this before any FMA.
+/// The instructions stay behind the branch, including under a CPU without FMA.
+__attribute__((const, unused)) static int cpu_has_fma() noexcept {
+    static const int yes = []() noexcept {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("fma") != 0;
+    }();
+    return yes;
+}
+#endif
 } // namespace detail
 
 struct EftPair {
@@ -50,7 +96,10 @@ struct EftPair {
 };
 
 /// Inline header-only Knuth TwoSum (FP-contraction guarded, inlining-safe).
-inline EftPair two_sum_inline(double a, double b) noexcept {
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline EftPair two_sum_inline(double a, double b) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -61,7 +110,10 @@ inline EftPair two_sum_inline(double a, double b) noexcept {
 }
 
 /// Inline header-only FMA-backed TwoProd (requires hardware/libm std::fma).
-inline EftPair two_prod_fma_inline(double a, double b) noexcept {
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline EftPair two_prod_fma_inline(double a, double b) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -73,9 +125,19 @@ inline EftPair two_prod_fma_inline(double a, double b) noexcept {
 /// Inline header-only streaming compensated Sum2 accumulator (zero FFI overhead).
 class Sum2 {
 public:
+#if defined(__GNUC__)
+    __attribute__((always_inline))
+#endif
     constexpr Sum2() noexcept : sum_(0.0), comp_(0.0) {}
+#if defined(__GNUC__)
+    __attribute__((always_inline))
+#endif
     constexpr Sum2(double s, double c) noexcept : sum_(s), comp_(c) {}
 
+    // Always inlined so a wider translation unit cannot lend this body.
+#if defined(__GNUC__)
+    __attribute__((always_inline))
+#endif
     inline void add(double x) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -85,6 +147,9 @@ public:
         comp_ += e;
     }
 
+#if defined(__GNUC__)
+    __attribute__((always_inline))
+#endif
     inline void add_prod(double a, double b) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -95,6 +160,9 @@ public:
         comp_ += es + ep;
     }
 
+#if defined(__GNUC__)
+    __attribute__((always_inline))
+#endif
     inline void merge(const Sum2 &other) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -104,8 +172,19 @@ public:
         comp_ += e + other.comp_;
     }
 
-    [[nodiscard]] constexpr double value() const noexcept { return sum_ + comp_; }
+#if defined(__GNUC__)
+    __attribute__((always_inline))
+#endif
+    [[nodiscard]] inline double value() const noexcept {
+        return sum_ + comp_;
+    }
+#if defined(__GNUC__)
+    __attribute__((always_inline))
+#endif
     [[nodiscard]] constexpr double raw_sum() const noexcept { return sum_; }
+#if defined(__GNUC__)
+    __attribute__((always_inline))
+#endif
     [[nodiscard]] constexpr double raw_comp() const noexcept { return comp_; }
 
 private:
@@ -122,16 +201,1022 @@ inline bool verify_no_fp_contraction() noexcept {
 inline rgsafemath_version_t abi_version() noexcept { return rgsafemath_abi_version(); }
 
 /// IEEE-754 binary64 unit roundoff `u = 2^-53`.
-inline double unit_roundoff() noexcept { return rgsafemath_unit_roundoff(); }
+static inline double unit_roundoff() noexcept { return rgsafemath_unit_roundoff(); }
 
 /// ABI-backed SIMD Sum2.
-inline double sum2(const double *values, std::size_t n) noexcept {
+static inline double sum2(const double *values, std::size_t n) noexcept {
     return rgsafemath_sum2(values, n);
 }
 
-/// ABI-backed SIMD Dot2.
-inline double dot2(const double *x, const double *y, std::size_t n) noexcept {
+namespace detail {
+
+static inline bool f64_aligned(const double *p) noexcept {
+    return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) % alignof(double)) == 0;
+}
+
+static inline std::uint64_t f64_bits(double x) noexcept {
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return bits;
+}
+
+static inline double f64_from_bits(std::uint64_t bits) noexcept {
+    double x = 0.0;
+    std::memcpy(&x, &bits, sizeof(x));
+    return x;
+}
+
+// Integer tests. The C++ library predicates can carry AVX in another unit.
+static inline bool f64_finite(double v) noexcept {
+    return (f64_bits(v) & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
+}
+
+static inline bool f64_nan(double v) noexcept {
+    return (f64_bits(v) & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL;
+}
+
+static inline bool f64_inf(double v) noexcept {
+    return (f64_bits(v) & 0x7fffffffffffffffULL) == 0x7ff0000000000000ULL;
+}
+
+/// Canonical Rust `f64::NAN` (`0x7ff8000000000000`).
+static inline double rust_nan() noexcept { return f64_from_bits(0x7ff8000000000000ull); }
+
+/// Inclusive Blue band `[2^-420, 2^480]`.
+static inline double norm_safe_min() noexcept { return f64_from_bits(0x25b0000000000000ull); }
+static inline double norm_safe_max() noexcept { return f64_from_bits(0x5df0000000000000ull); }
+
+static inline double pi() noexcept { return f64_from_bits(0x400921fb54442d18ull); }
+static inline double half_pi() noexcept { return f64_from_bits(0x3ff921fb54442d18ull); }
+static inline double quarter_pi() noexcept { return f64_from_bits(0x3fe921fb54442d18ull); }
+
+/// `f64::max(v, 0.0)` in Rust 1.89: NaN and negatives become `+0`, and `-0` stays `-0`.
+static inline double max_with_zero(double v) noexcept {
+    if (f64_nan(v) || v < 0.0) {
+        return 0.0;
+    }
+    return v;
+}
+
+/// Exact `x * 2^exp`, matching `ldexp_f64`. Each scale multiply rounds on its own.
+static inline double ldexp_f64(double x, int exp) noexcept {
+    if (exp == 0 || x == 0.0 || !f64_finite(x)) {
+        return x;
+    }
+    double y = x;
+    const double up = f64_from_bits(0x7fe0000000000000ull);
+    const double down = f64_from_bits(0x0360000000000000ull);
+    if (exp > 1023) {
+        y = round_barrier(y * up);
+        exp -= 1023;
+        if (exp > 1023) {
+            y = round_barrier(y * up);
+            exp -= 1023;
+            if (exp > 1023) {
+                exp = 1023;
+            }
+        }
+    } else if (exp < -1022) {
+        y = round_barrier(y * down);
+        exp += 1022 - 53;
+        if (exp < -1022) {
+            y = round_barrier(y * down);
+            exp += 1022 - 53;
+            if (exp < -1022) {
+                exp = -1022;
+            }
+        }
+    }
+    const double scale = f64_from_bits(static_cast<std::uint64_t>(exp + 1023) << 52);
+    return round_barrier(y * scale);
+}
+
+/// Unbiased exponent of finite nonzero `x`, matching `frexp_exp`.
+static inline int frexp_exp(double x) noexcept {
+    const std::uint64_t bits = f64_bits(std::fabs(x));
+    const int exp_raw = static_cast<int>((bits >> 52) & 0x7ffu);
+    if (exp_raw == 0) {
+        const double norm = round_barrier(std::fabs(x) * f64_from_bits(0x4350000000000000ull));
+        const int e2 = static_cast<int>((f64_bits(norm) >> 52) & 0x7ffu);
+        return (e2 - 1022) - 54;
+    }
+    return exp_raw - 1022;
+}
+
+static inline Sum2 reduce_lanes4(const double s[4], const double c[4]) noexcept {
+    Sum2 a0(s[0], c[0]);
+    a0.merge(Sum2(s[2], c[2]));
+    Sum2 a1(s[1], c[1]);
+    a1.merge(Sum2(s[3], c[3]));
+    a0.merge(a1);
+    return a0;
+}
+
+/// Product step of the short paths.
+/// On x86-64 the instruction order matches `Sum2::add_prod`: `q` is the
+/// left error plus the right error, then `comp + (q + r)`, and the value is
+/// `sum + comp`. Callers on x86-64 enter this only when the CPU has FMA.
+/// Internal linkage keeps this body in the translation unit that compiled it.
+static inline void short_add_prod(Sum2 &acc, double a, double b) noexcept {
+#if defined(__x86_64__) && defined(__GNUC__)
+    const double sum = acc.raw_sum();
+    const double comp = acc.raw_comp();
+    const double h = mul_ord(a, b);
+    const double r = fmsub_ord(a, b, h);
+    const double s = add_ord(sum, h);
+    const double z = sub_ord(s, sum);
+    const double left = sub_ord(sum, sub_ord(s, z));
+    const double right = sub_ord(h, z);
+    const double q = add_ord(left, right);
+    acc = Sum2(s, add_ord(comp, add_ord(q, r)));
+#else
+    acc.add_prod(a, b);
+#endif
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+/// First product against a zero accumulator. Finite products match `TwoSum(0, h)`.
+static inline void short_open_prod(double &sum, double &comp, double a, double b) noexcept {
+    const double h = mul_ord(a, b);
+    const double r = fmsub_ord(a, b, h);
+    sum = add_ord(0.0, h);
+    comp = add_ord(0.0, add_ord(0.0, r));
+}
+
+static inline void short_step_prod(double &sum, double &comp, double a, double b) noexcept {
+    const double h = mul_ord(a, b);
+    const double r = fmsub_ord(a, b, h);
+    const double s = add_ord(sum, h);
+    const double z = sub_ord(s, sum);
+    const double left = sub_ord(sum, sub_ord(s, z));
+    const double right = sub_ord(h, z);
+    const double q = add_ord(left, right);
+    comp = add_ord(comp, add_ord(q, r));
+    sum = s;
+}
+#endif
+
+static inline double short_value(const Sum2 &acc) noexcept {
+#if defined(__x86_64__) && defined(__GNUC__)
+    return add_ord(acc.raw_sum(), acc.raw_comp());
+#else
+    return acc.value();
+#endif
+}
+
+static inline double short_sqrt(double v) noexcept {
+#if defined(__GNUC__)
+    return __builtin_sqrt(v);
+#else
+    return std::sqrt(v);
+#endif
+}
+
+static inline void lane_add_sq(double &sum, double &comp, double v) noexcept {
+    Sum2 lane(sum, comp);
+    short_add_prod(lane, v, v);
+    sum = lane.raw_sum();
+    comp = lane.raw_comp();
+}
+
+/// A non-finite factor can change the sign of a NaN. Those lengths call the C ABI.
+static inline bool short_inputs_finite(const double *x, const double *y, std::size_t n) noexcept {
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!f64_finite(x[i]) || !f64_finite(y[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Sequential `Dot2` for `n < 8`. The product residual is `std::fma`, so it
+/// stays correctly rounded without a compile-time FMA flag.
+static inline double dot2_short(const double *x, const double *y, std::size_t n) noexcept {
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (n == 3) {
+        double sum = 0.0;
+        double comp = 0.0;
+        short_open_prod(sum, comp, x[0], y[0]);
+        short_step_prod(sum, comp, x[1], y[1]);
+        short_step_prod(sum, comp, x[2], y[2]);
+        return add_ord(sum, comp);
+    }
+#endif
+    Sum2 acc;
+    for (std::size_t i = 0; i < n; ++i) {
+        short_add_prod(acc, x[i], y[i]);
+    }
+    return short_value(acc);
+}
+
+static inline double blue_norm2_scaled_short(const double *x, std::size_t n) noexcept {
+    double maxv = 0.0;
+    bool has_inf = false;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double v = x[i];
+        if (f64_nan(v)) {
+            return rust_nan();
+        }
+        if (f64_inf(v)) {
+            has_inf = true;
+        }
+        const double mag = std::fabs(v);
+        if (mag > maxv) {
+            maxv = mag;
+        }
+    }
+    if (has_inf) {
+        return std::numeric_limits<double>::infinity();
+    }
+    if (maxv == 0.0) {
+        return 0.0;
+    }
+    const int exp_max = frexp_exp(maxv);
+    Sum2 acc;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double scaled = ldexp_f64(x[i], -exp_max);
+        short_add_prod(acc, scaled, scaled);
+    }
+    return ldexp_f64(short_sqrt(max_with_zero(short_value(acc))), exp_max);
+}
+
+/// Sequential compensated norm for `n < 8`, including the Blue scaled fallback.
+static inline double blue_norm2_short(const double *x, std::size_t n) noexcept {
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (n == 3) {
+        const double v0 = x[0];
+        const double v1 = x[1];
+        const double v2 = x[2];
+        double maxv = std::fabs(v0);
+        const double m1 = std::fabs(v1);
+        const double m2 = std::fabs(v2);
+        if (m1 > maxv) {
+            maxv = m1;
+        }
+        if (m2 > maxv) {
+            maxv = m2;
+        }
+        double sum = 0.0;
+        double comp = 0.0;
+        short_open_prod(sum, comp, v0, v0);
+        short_step_prod(sum, comp, v1, v1);
+        short_step_prod(sum, comp, v2, v2);
+        if (f64_finite(sum) && f64_finite(comp)) {
+            if (maxv >= norm_safe_min() && maxv <= norm_safe_max()) {
+                return short_sqrt(max_with_zero(add_ord(sum, comp)));
+            }
+            if (maxv == 0.0 && sum == 0.0 && comp == 0.0) {
+                return 0.0;
+            }
+        }
+        return blue_norm2_scaled_short(x, n);
+    }
+#endif
+    double maxv = 0.0;
+    Sum2 acc;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double v = x[i];
+        const double mag = std::fabs(v);
+        if (mag > maxv) {
+            maxv = mag;
+        }
+        short_add_prod(acc, v, v);
+    }
+    if (f64_finite(acc.raw_sum()) && f64_finite(acc.raw_comp())) {
+        if (maxv >= norm_safe_min() && maxv <= norm_safe_max()) {
+            return short_sqrt(max_with_zero(short_value(acc)));
+        }
+        if (maxv == 0.0 && acc.raw_sum() == 0.0 && acc.raw_comp() == 0.0) {
+            return 0.0;
+        }
+    }
+    return blue_norm2_scaled_short(x, n);
+}
+} // namespace detail
+
+/// Dot product. Lengths below 8 run inline on every x86-64 unit whose CPU has
+/// FMA, including a baseline unit that did not pass `-mfma`.
+/// A CPU without FMA, and every other target without `__FMA__`, calls the C ABI.
+/// Internal linkage keeps each translation unit on the copy it compiled.
+static inline double dot2(const double *x, const double *y, std::size_t n) noexcept {
+#if defined(__x86_64__) && defined(__GNUC__)
+#if defined(__FMA__)
+    if (n < 8 && detail::f64_aligned(x) && detail::f64_aligned(y) &&
+        detail::short_inputs_finite(x, y, n)) {
+        return detail::dot2_short(x, y, n);
+    }
+#else
+    if (n < 8 && detail::f64_aligned(x) && detail::f64_aligned(y) && detail::cpu_has_fma() &&
+        detail::short_inputs_finite(x, y, n)) {
+        return detail::dot2_short(x, y, n);
+    }
+#endif
+#elif defined(__FMA__)
+    if (n < 8 && detail::f64_aligned(x) && detail::f64_aligned(y) &&
+        detail::short_inputs_finite(x, y, n)) {
+        return detail::dot2_short(x, y, n);
+    }
+#endif
     return rgsafemath_dot2(x, y, n);
+}
+
+#if defined(__SSE2__)
+namespace detail {
+// Lengths below 8 use SSE multiply and add, so this block does not require
+// `__FMA__`. Length 8 uses the SSE horizontal tree only when the cached ISA
+// check reports AVX-512, because that tree matches the AVX-512 association.
+// A baseline translation unit sends lengths 8 through 32 through that check.
+// A constant length from 9 through 32 inlines the AVX-512 FMA body.
+// AVX2 plus FMA uses the target body. Any other CPU returns to the C ABI.
+// A sum outside the normal window returns false so the caller uses the C ABI.
+
+static inline double abs_bits(double x) noexcept {
+    std::uint64_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    bits &= 0x7fffffffffffffffULL;
+    return f64_from_bits(bits);
+}
+
+// Three products in one xmm. The first pair is a packed multiply. The third
+// product is a scalar multiply and a scalar add, the same association as
+// (p0 + p1) + p2. An fma of the third product would round differently.
+static inline double sum3_sq(const double *x) noexcept {
+    const __m128d v = _mm_loadu_pd(x);
+    const __m128d p = _mm_mul_pd(v, v);
+    const __m128d hi = _mm_unpackhi_pd(p, p);
+    const __m128d c = _mm_load_sd(x + 2);
+    return _mm_cvtsd_f64(_mm_add_sd(_mm_add_sd(p, hi), _mm_mul_sd(c, c)));
+}
+
+static inline double sum3_dot(const double *x, const double *y) noexcept {
+    const __m128d p = _mm_mul_pd(_mm_loadu_pd(x), _mm_loadu_pd(y));
+    const __m128d hi = _mm_unpackhi_pd(p, p);
+    const __m128d c = _mm_mul_sd(_mm_load_sd(x + 2), _mm_load_sd(y + 2));
+    const __m128d s = _mm_add_sd(_mm_add_sd(p, hi), c);
+    // The optional C ABI starts its sum at +0, so a -0 sum becomes +0.
+    // Clearing the sign bit of a zero keeps those bits without a trailing add.
+    const double out = _mm_cvtsd_f64(s);
+    const std::uint64_t bits = f64_bits(out);
+    if ((bits & 0x7fffffffffffffffULL) == 0) {
+        return 0.0;
+    }
+    return out;
+}
+
+// Sign-cleared top byte of one entry. Magnitude order follows that byte.
+static inline unsigned abs_top_byte(const double *p) noexcept {
+    return reinterpret_cast<const unsigned char *>(p)[7] & 0x7fu;
+}
+
+// True when the largest of three magnitudes sits in a band inside
+// [2^-400, 2^400]. A top byte of 0x27 is 2^-399 and a top byte of 0x57
+// stays below 2^385. The plain length-3 sum then matches the optional
+// C ABI. A smaller or larger entry returns false and the caller uses
+// the general short path.
+static inline bool dot3_top_ok(const double *p) noexcept {
+    unsigned m = abs_top_byte(p);
+    unsigned t = abs_top_byte(p + 1);
+    if (t > m) {
+        m = t;
+    }
+    t = abs_top_byte(p + 2);
+    if (t > m) {
+        m = t;
+    }
+    return (m - 0x27u) <= 0x30u;
+}
+
+static inline double left_prod(const double *x, const double *y, std::size_t n) noexcept {
+    __m128d s = _mm_setzero_pd();
+    for (std::size_t i = 0; i < n; ++i) {
+        const __m128d a = _mm_load_sd(x + i);
+        const __m128d b = _mm_load_sd(y + i);
+        s = _mm_add_sd(s, _mm_mul_sd(a, b));
+    }
+    return _mm_cvtsd_f64(s);
+}
+
+static inline __m128d abs_mask_pd() noexcept {
+    return _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffLL));
+}
+
+// Largest magnitude of three entries. A NaN entry is dropped here and
+// reaches the caller through the product sum.
+static inline double max3_abs(const double *x) noexcept {
+    const __m128d mask = abs_mask_pd();
+    const __m128d v = _mm_and_pd(_mm_loadu_pd(x), mask);
+    const __m128d c = _mm_and_pd(_mm_load_sd(x + 2), mask);
+    const __m128d m = _mm_max_pd(v, _mm_unpackhi_pd(v, v));
+    return _mm_cvtsd_f64(_mm_max_sd(m, c));
+}
+
+// Left-to-right product sum and the largest magnitude of each input.
+static inline double left_prod_max(
+    const double *x, const double *y, std::size_t n, double &max_x, double &max_y) noexcept {
+    const __m128d mask = abs_mask_pd();
+    __m128d s = _mm_setzero_pd();
+    __m128d mx = _mm_setzero_pd();
+    __m128d my = _mm_setzero_pd();
+    for (std::size_t i = 0; i < n; ++i) {
+        const __m128d a = _mm_load_sd(x + i);
+        const __m128d b = _mm_load_sd(y + i);
+        s = _mm_add_sd(s, _mm_mul_sd(a, b));
+        mx = _mm_max_sd(_mm_and_pd(a, mask), mx);
+        my = _mm_max_sd(_mm_and_pd(b, mask), my);
+    }
+    max_x = _mm_cvtsd_f64(mx);
+    max_y = _mm_cvtsd_f64(my);
+    return _mm_cvtsd_f64(s);
+}
+
+// Eight products, then the same horizontal tree as the AVX-512 kernel.
+// One product into a zero accumulator matches a multiply. A second chunk
+// would be an FMA, which SSE2 does not have, so this stops at length 8.
+static inline double hsum_sse8(__m128d l0, __m128d l1, __m128d l2, __m128d l3) noexcept {
+    const __m128d low = _mm_add_pd(l0, l2);
+    const __m128d high = _mm_add_pd(l1, l3);
+    const __m128d both = _mm_add_pd(low, high);
+    const __m128d hi = _mm_unpackhi_pd(both, both);
+    return _mm_cvtsd_f64(_mm_add_sd(both, hi));
+}
+
+static inline double sumsq_sse8(const double *x) noexcept {
+    const __m128d p0 = _mm_mul_pd(_mm_loadu_pd(x), _mm_loadu_pd(x));
+    const __m128d p1 = _mm_mul_pd(_mm_loadu_pd(x + 2), _mm_loadu_pd(x + 2));
+    const __m128d p2 = _mm_mul_pd(_mm_loadu_pd(x + 4), _mm_loadu_pd(x + 4));
+    const __m128d p3 = _mm_mul_pd(_mm_loadu_pd(x + 6), _mm_loadu_pd(x + 6));
+    return hsum_sse8(p0, p1, p2, p3);
+}
+
+static inline double dot_sse8(const double *x, const double *y) noexcept {
+    const __m128d p0 = _mm_mul_pd(_mm_loadu_pd(x), _mm_loadu_pd(y));
+    const __m128d p1 = _mm_mul_pd(_mm_loadu_pd(x + 2), _mm_loadu_pd(y + 2));
+    const __m128d p2 = _mm_mul_pd(_mm_loadu_pd(x + 4), _mm_loadu_pd(y + 4));
+    const __m128d p3 = _mm_mul_pd(_mm_loadu_pd(x + 6), _mm_loadu_pd(y + 6));
+    return hsum_sse8(p0, p1, p2, p3);
+}
+
+static inline bool mag_in_dot_band(double maxv) noexcept {
+    return maxv == 0.0 || (maxv >= f64_from_bits(0x26f0000000000000ULL) &&
+                           maxv <= f64_from_bits(0x58f0000000000000ULL));
+}
+
+static inline bool norm_sum_in_window(double sum, std::size_t n) noexcept {
+    if (sum <= 0.0 || !f64_finite(sum) || sum > f64_from_bits(0x71f0000000000000ULL)) {
+        return false;
+    }
+    const double scale = n > (std::size_t{1} << 40) ? static_cast<double>(std::size_t{1} << 40)
+                                                    : static_cast<double>(n);
+    return sum >= scale * f64_from_bits(0x07b0000000000000ULL);
+}
+
+static inline bool dot_sum_in_window(double sum) noexcept {
+    const double mag = abs_bits(sum);
+    return mag >= f64_from_bits(0x0df0000000000000ULL) && mag <= f64_from_bits(0x71f0000000000000ULL);
+}
+
+#if defined(__GNUC__)
+static inline double sqrt_plain(double sum) noexcept { return __builtin_sqrt(sum); }
+#else
+static inline double sqrt_plain(double sum) noexcept { return std::sqrt(sum); }
+#endif
+
+#if defined(__AVX512F__)
+static inline double hsum512(__m512d v) noexcept {
+    const __m256d lo = _mm512_castpd512_pd256(v);
+    const __m256d hi = _mm512_extractf64x4_pd(v, 1);
+    const __m256d s256 = _mm256_add_pd(lo, hi);
+    const __m128d lo128 = _mm256_castpd256_pd128(s256);
+    const __m128d hi128 = _mm256_extractf128_pd(s256, 1);
+    const __m128d s128 = _mm_add_pd(lo128, hi128);
+    const __m128d hi64 = _mm_unpackhi_pd(s128, s128);
+    return _mm_cvtsd_f64(_mm_add_sd(s128, hi64));
+}
+
+static inline double sumsq_fma512(const double *x, std::size_t n) noexcept {
+    // Lengths through 32 use one 8-wide accumulator.
+    __m512d s0 = _mm512_setzero_pd();
+    std::size_t i = 0;
+    while (i + 8 <= n) {
+        const __m512d a = _mm512_loadu_pd(x + i);
+        s0 = _mm512_fmadd_pd(a, a, s0);
+        i += 8;
+    }
+    double sum = hsum512(s0);
+    while (i < n) {
+        sum = __builtin_fma(x[i], x[i], sum);
+        i += 1;
+    }
+    return sum;
+}
+
+static inline double dot_fma512(const double *x, const double *y, std::size_t n) noexcept {
+    // Lengths through 32 use one 8-wide accumulator.
+    __m512d s0 = _mm512_setzero_pd();
+    std::size_t i = 0;
+    while (i + 8 <= n) {
+        const __m512d a = _mm512_loadu_pd(x + i);
+        const __m512d b = _mm512_loadu_pd(y + i);
+        s0 = _mm512_fmadd_pd(a, b, s0);
+        i += 8;
+    }
+    double sum = hsum512(s0);
+    while (i < n) {
+        sum = __builtin_fma(x[i], y[i], sum);
+        i += 1;
+    }
+    return sum;
+}
+#endif
+
+// Same FMA body the header uses when the translation unit enables AVX-512.
+// A baseline translation unit cannot compile it inline, so the attribute
+// puts the body in its own function. The caller selects it from the cache.
+// The caller only reaches these functions for lengths through 32.
+#if !defined(__AVX512F__) && defined(__GNUC__) && defined(__x86_64__)
+struct IsaLevel {
+    bool avx512f;
+    bool avx2_fma;
+};
+
+// At most seven scalar products remain after an 8-wide or 4-wide chunk.
+__attribute__((always_inline)) static inline double fma_tail(
+    double sum, const double *a, const double *b, std::size_t i, std::size_t n) noexcept {
+    if (i < n) {
+        sum = __builtin_fma(a[i], b[i], sum);
+        i += 1;
+    }
+    if (i < n) {
+        sum = __builtin_fma(a[i], b[i], sum);
+        i += 1;
+    }
+    if (i < n) {
+        sum = __builtin_fma(a[i], b[i], sum);
+        i += 1;
+    }
+    if (i < n) {
+        sum = __builtin_fma(a[i], b[i], sum);
+        i += 1;
+    }
+    if (i < n) {
+        sum = __builtin_fma(a[i], b[i], sum);
+        i += 1;
+    }
+    if (i < n) {
+        sum = __builtin_fma(a[i], b[i], sum);
+        i += 1;
+    }
+    if (i < n) {
+        sum = __builtin_fma(a[i], b[i], sum);
+    }
+    return sum;
+}
+
+static const IsaLevel &isa_level() noexcept {
+    static const IsaLevel level = []() noexcept {
+        IsaLevel out{false, false};
+        __builtin_cpu_init();
+        out.avx512f = __builtin_cpu_supports("avx512f") != 0;
+        out.avx2_fma =
+            __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("fma") != 0;
+        return out;
+    }();
+    return level;
+}
+
+// Stable after the first call. const lets a baseline loop hoist this read.
+__attribute__((const, noinline)) static int isa_avx512_cached() noexcept {
+    return isa_level().avx512f ? 1 : 0;
+}
+
+__attribute__((target("avx512f"))) static double hsum512_target(__m512d v) noexcept {
+    const __m256d lo = _mm512_castpd512_pd256(v);
+    const __m256d hi = _mm512_extractf64x4_pd(v, 1);
+    const __m256d s256 = _mm256_add_pd(lo, hi);
+    const __m128d lo128 = _mm256_castpd256_pd128(s256);
+    const __m128d hi128 = _mm256_extractf128_pd(s256, 1);
+    const __m128d s128 = _mm_add_pd(lo128, hi128);
+    const __m128d hi64 = _mm_unpackhi_pd(s128, s128);
+    return _mm_cvtsd_f64(_mm_add_sd(s128, hi64));
+}
+
+__attribute__((target("avx512f"))) static double sumsq_fma512_target(
+    const double *x, std::size_t n) noexcept {
+    __m512d s0 = _mm512_setzero_pd();
+    std::size_t i = 0;
+    while (i + 8 <= n) {
+        const __m512d a = _mm512_loadu_pd(x + i);
+        s0 = _mm512_fmadd_pd(a, a, s0);
+        i += 8;
+    }
+    return fma_tail(hsum512_target(s0), x, x, i, n);
+}
+
+__attribute__((target("avx512f"))) static double dot_fma512_target(
+    const double *x, const double *y, std::size_t n) noexcept {
+    __m512d s0 = _mm512_setzero_pd();
+    std::size_t i = 0;
+    while (i + 8 <= n) {
+        const __m512d a = _mm512_loadu_pd(x + i);
+        const __m512d b = _mm512_loadu_pd(y + i);
+        s0 = _mm512_fmadd_pd(a, b, s0);
+        i += 8;
+    }
+    return fma_tail(hsum512_target(s0), x, y, i, n);
+}
+
+
+// A baseline caller cannot inline a function marked target("avx512f").
+// Constant lengths 9 through 32 therefore carry the same one-accumulator
+// FMA body as ordinary instructions. The horizontal sum is the AVX-512
+// lane tree, then the scalar FMA tail in order. Other lengths use the
+// out-of-line target. The lengths share that instruction string.
+#define RG_FMA_HSUM \
+    "vextractf64x4 $1, %%zmm0, %%ymm1\n\t" \
+    "vaddpd %%ymm0, %%ymm1, %%ymm0\n\t" \
+    "vextractf128 $1, %%ymm0, %%xmm1\n\t" \
+    "vaddpd %%xmm1, %%xmm0, %%xmm0\n\t" \
+    "vunpckhpd %%xmm0, %%xmm0, %%xmm1\n\t" \
+    "vaddsd %%xmm1, %%xmm0, %%xmm0\n\t"
+#define RG_SQ_Z(off) \
+    "vmovupd " off "(%[x]), %%zmm1\n\t" \
+    "vfmadd231pd %%zmm1, %%zmm1, %%zmm0\n\t"
+#define RG_SQ_S(off) \
+    "vmovsd " off "(%[x]), %%xmm1\n\t" \
+    "vfmadd231sd %%xmm1, %%xmm1, %%xmm0\n\t"
+#define RG_DT_Z(off) \
+    "vmovupd " off "(%[x]), %%zmm1\n\t" \
+    "vfmadd231pd " off "(%[y]), %%zmm1, %%zmm0\n\t"
+#define RG_DT_S(off) \
+    "vmovsd " off "(%[y]), %%xmm1\n\t" \
+    "vfmadd231sd " off "(%[x]), %%xmm1, %%xmm0\n\t"
+#define RG_SQ_ASM(body) \
+    asm volatile( \
+        "vxorpd %%zmm0, %%zmm0, %%zmm0\n\t" \
+        body \
+        "vmovapd %%xmm0, %0\n\t" \
+        "vzeroupper\n\t" \
+        : "=Yz"(sum) \
+        : [x] "r"(x) \
+        : "zmm1", "memory"); \
+    return sum
+#define RG_DT_ASM(body) \
+    asm volatile( \
+        "vxorpd %%zmm0, %%zmm0, %%zmm0\n\t" \
+        body \
+        "vmovapd %%xmm0, %0\n\t" \
+        "vzeroupper\n\t" \
+        : "=Yz"(sum) \
+        : [x] "r"(x), [y] "r"(y) \
+        : "zmm1", "memory"); \
+    return sum
+
+__attribute__((always_inline)) static inline double sumsq_fma512_const(const double *x, std::size_t n) noexcept {
+    double sum;
+    switch (n) {
+    case 9:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64"));
+    case 10:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72"));
+    case 11:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72") RG_SQ_S("80"));
+    case 12:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72") RG_SQ_S("80") RG_SQ_S("88"));
+    case 13:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72") RG_SQ_S("80") RG_SQ_S("88") RG_SQ_S("96"));
+    case 14:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72") RG_SQ_S("80") RG_SQ_S("88") RG_SQ_S("96") RG_SQ_S("104"));
+    case 15:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72") RG_SQ_S("80") RG_SQ_S("88") RG_SQ_S("96") RG_SQ_S("104") RG_SQ_S("112"));
+    case 16:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM);
+    case 17:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128"));
+    case 18:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136"));
+    case 19:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136") RG_SQ_S("144"));
+    case 20:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136") RG_SQ_S("144") RG_SQ_S("152"));
+    case 21:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136") RG_SQ_S("144") RG_SQ_S("152") RG_SQ_S("160"));
+    case 22:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136") RG_SQ_S("144") RG_SQ_S("152") RG_SQ_S("160") RG_SQ_S("168"));
+    case 23:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136") RG_SQ_S("144") RG_SQ_S("152") RG_SQ_S("160") RG_SQ_S("168") RG_SQ_S("176"));
+    case 24:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM);
+    case 25:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192"));
+    case 26:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200"));
+    case 27:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200") RG_SQ_S("208"));
+    case 28:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200") RG_SQ_S("208") RG_SQ_S("216"));
+    case 29:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200") RG_SQ_S("208") RG_SQ_S("216") RG_SQ_S("224"));
+    case 30:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200") RG_SQ_S("208") RG_SQ_S("216") RG_SQ_S("224") RG_SQ_S("232"));
+    case 31:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200") RG_SQ_S("208") RG_SQ_S("216") RG_SQ_S("224") RG_SQ_S("232") RG_SQ_S("240"));
+    case 32:
+        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_SQ_Z("192") RG_FMA_HSUM);
+    default:
+        return sumsq_fma512_target(x, n);
+    }
+}
+
+__attribute__((always_inline)) static inline double dot_fma512_const(const double *x, const double *y, std::size_t n) noexcept {
+    double sum;
+    switch (n) {
+    case 9:
+        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64"));
+    case 10:
+        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72"));
+    case 11:
+        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72") RG_DT_S("80"));
+    case 12:
+        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72") RG_DT_S("80") RG_DT_S("88"));
+    case 13:
+        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72") RG_DT_S("80") RG_DT_S("88") RG_DT_S("96"));
+    case 14:
+        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72") RG_DT_S("80") RG_DT_S("88") RG_DT_S("96") RG_DT_S("104"));
+    case 15:
+        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72") RG_DT_S("80") RG_DT_S("88") RG_DT_S("96") RG_DT_S("104") RG_DT_S("112"));
+    case 16:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM);
+    case 17:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128"));
+    case 18:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136"));
+    case 19:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136") RG_DT_S("144"));
+    case 20:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136") RG_DT_S("144") RG_DT_S("152"));
+    case 21:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136") RG_DT_S("144") RG_DT_S("152") RG_DT_S("160"));
+    case 22:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136") RG_DT_S("144") RG_DT_S("152") RG_DT_S("160") RG_DT_S("168"));
+    case 23:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136") RG_DT_S("144") RG_DT_S("152") RG_DT_S("160") RG_DT_S("168") RG_DT_S("176"));
+    case 24:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM);
+    case 25:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192"));
+    case 26:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200"));
+    case 27:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200") RG_DT_S("208"));
+    case 28:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200") RG_DT_S("208") RG_DT_S("216"));
+    case 29:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200") RG_DT_S("208") RG_DT_S("216") RG_DT_S("224"));
+    case 30:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200") RG_DT_S("208") RG_DT_S("216") RG_DT_S("224") RG_DT_S("232"));
+    case 31:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200") RG_DT_S("208") RG_DT_S("216") RG_DT_S("224") RG_DT_S("232") RG_DT_S("240"));
+    case 32:
+        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_DT_Z("192") RG_FMA_HSUM);
+    default:
+        return dot_fma512_target(x, y, n);
+    }
+}
+
+#undef RG_DT_ASM
+#undef RG_SQ_ASM
+#undef RG_DT_S
+#undef RG_DT_Z
+#undef RG_SQ_S
+#undef RG_SQ_Z
+#undef RG_FMA_HSUM
+
+__attribute__((target("avx2,fma"))) static double sumsq_fma256_target(
+    const double *x, std::size_t n) noexcept {
+    __m256d s0 = _mm256_setzero_pd();
+    __m256d s1 = _mm256_setzero_pd();
+    __m256d s2 = _mm256_setzero_pd();
+    __m256d s3 = _mm256_setzero_pd();
+    std::size_t i = 0;
+    while (i + 16 <= n) {
+        const __m256d a0 = _mm256_loadu_pd(x + i);
+        const __m256d a1 = _mm256_loadu_pd(x + i + 4);
+        const __m256d a2 = _mm256_loadu_pd(x + i + 8);
+        const __m256d a3 = _mm256_loadu_pd(x + i + 12);
+        s0 = _mm256_fmadd_pd(a0, a0, s0);
+        s1 = _mm256_fmadd_pd(a1, a1, s1);
+        s2 = _mm256_fmadd_pd(a2, a2, s2);
+        s3 = _mm256_fmadd_pd(a3, a3, s3);
+        i += 16;
+    }
+    while (i + 4 <= n) {
+        const __m256d a0 = _mm256_loadu_pd(x + i);
+        s0 = _mm256_fmadd_pd(a0, a0, s0);
+        i += 4;
+    }
+    s0 = _mm256_add_pd(s0, s1);
+    s2 = _mm256_add_pd(s2, s3);
+    const __m256d red = _mm256_add_pd(s0, s2);
+    const __m128d lo = _mm256_castpd256_pd128(red);
+    const __m128d hi = _mm256_extractf128_pd(red, 1);
+    const __m128d s128 = _mm_add_pd(lo, hi);
+    const __m128d hi64 = _mm_unpackhi_pd(s128, s128);
+    return fma_tail(_mm_cvtsd_f64(_mm_add_sd(s128, hi64)), x, x, i, n);
+}
+
+__attribute__((target("avx2,fma"))) static double dot_fma256_target(
+    const double *x, const double *y, std::size_t n) noexcept {
+    __m256d s0 = _mm256_setzero_pd();
+    __m256d s1 = _mm256_setzero_pd();
+    __m256d s2 = _mm256_setzero_pd();
+    __m256d s3 = _mm256_setzero_pd();
+    std::size_t i = 0;
+    while (i + 16 <= n) {
+        const __m256d a0 = _mm256_loadu_pd(x + i);
+        const __m256d a1 = _mm256_loadu_pd(x + i + 4);
+        const __m256d a2 = _mm256_loadu_pd(x + i + 8);
+        const __m256d a3 = _mm256_loadu_pd(x + i + 12);
+        s0 = _mm256_fmadd_pd(a0, _mm256_loadu_pd(y + i), s0);
+        s1 = _mm256_fmadd_pd(a1, _mm256_loadu_pd(y + i + 4), s1);
+        s2 = _mm256_fmadd_pd(a2, _mm256_loadu_pd(y + i + 8), s2);
+        s3 = _mm256_fmadd_pd(a3, _mm256_loadu_pd(y + i + 12), s3);
+        i += 16;
+    }
+    while (i + 4 <= n) {
+        const __m256d a0 = _mm256_loadu_pd(x + i);
+        s0 = _mm256_fmadd_pd(a0, _mm256_loadu_pd(y + i), s0);
+        i += 4;
+    }
+    s0 = _mm256_add_pd(s0, s1);
+    s2 = _mm256_add_pd(s2, s3);
+    const __m256d red = _mm256_add_pd(s0, s2);
+    const __m128d lo = _mm256_castpd256_pd128(red);
+    const __m128d hi = _mm256_extractf128_pd(red, 1);
+    const __m128d s128 = _mm_add_pd(lo, hi);
+    const __m128d hi64 = _mm_unpackhi_pd(s128, s128);
+    return fma_tail(_mm_cvtsd_f64(_mm_add_sd(s128, hi64)), x, y, i, n);
+}
+#endif
+
+static inline bool norm2_plain_short(const double *x, std::size_t n, double &out) noexcept {
+    if (n == 0) {
+        out = 0.0;
+        return true;
+    }
+    if (!f64_aligned(x) || n > 32) {
+        return false;
+    }
+    if (n == 1) {
+        out = abs_bits(x[0]);
+        return true;
+    }
+    if (n < 8) {
+        const double sum = (n == 3) ? sum3_sq(x) : left_prod(x, x, n);
+        // sum >= n * 2^-836 puts the largest magnitude at or above 2^-420.
+        // sum <= 2^800 keeps that magnitude at or below 2^400.
+        // That window implies mag_in_norm_band, so the plain root matches.
+        if (sum <= f64_from_bits(0x71f0000000000000ULL) &&
+            sum >= static_cast<double>(n) * f64_from_bits(0x0bb0000000000000ULL)) {
+            out = sqrt_plain(sum);
+            return true;
+        }
+        return false;
+    }
+#if defined(__AVX512F__)
+    const double sum = sumsq_fma512(x, n);
+    if (norm_sum_in_window(sum, n)) {
+        out = sqrt_plain(sum);
+        return true;
+    }
+#elif defined(__SSE2__) && defined(__GNUC__) && defined(__x86_64__)
+    const IsaLevel &isa = isa_level();
+    if (isa.avx512f) {
+        const double sum = (n == 8) ? sumsq_sse8(x) : sumsq_fma512_target(x, n);
+        if (norm_sum_in_window(sum, n)) {
+            out = sqrt_plain(sum);
+            return true;
+        }
+    } else if (isa.avx2_fma) {
+        const double sum = sumsq_fma256_target(x, n);
+        if (norm_sum_in_window(sum, n)) {
+            out = sqrt_plain(sum);
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+static inline bool dot_plain_short(
+    const double *x, const double *y, std::size_t n, double &out) noexcept {
+    if (n == 0) {
+        out = 0.0;
+        return true;
+    }
+    if (!f64_aligned(x) || !f64_aligned(y) || n > 32) {
+        return false;
+    }
+    if (n == 1) {
+        const double ax = abs_bits(x[0]);
+        const double ay = abs_bits(y[0]);
+        if (ax == 0.0 || ay == 0.0) {
+            if (f64_nan(x[0]) || f64_nan(y[0]) || f64_inf(ax) || f64_inf(ay)) {
+                return false;
+            }
+            out = 0.0;
+            return true;
+        }
+        const double sum = x[0] * y[0];
+        if (f64_finite(sum) && mag_in_dot_band(ax) && mag_in_dot_band(ay)) {
+            out = sum;
+            return true;
+        }
+        return false;
+    }
+    if (n < 8) {
+        double max_x = 0.0;
+        double max_y = 0.0;
+        double sum = 0.0;
+        if (n == 3) {
+            if (dot3_top_ok(x) && dot3_top_ok(y)) {
+                out = sum3_dot(x, y);
+                return true;
+            }
+            sum = sum3_dot(x, y);
+            max_x = max3_abs(x);
+            max_y = max3_abs(y);
+        } else {
+            sum = left_prod_max(x, y, n, max_x, max_y);
+        }
+        if (f64_finite(sum) && mag_in_dot_band(max_x) && mag_in_dot_band(max_y)) {
+            out = sum;
+            return true;
+        }
+        return false;
+    }
+#if defined(__AVX512F__)
+    const double sum = dot_fma512(x, y, n);
+    if (dot_sum_in_window(sum)) {
+        out = sum;
+        return true;
+    }
+#elif defined(__SSE2__) && defined(__GNUC__) && defined(__x86_64__)
+    const IsaLevel &isa = isa_level();
+    if (isa.avx512f) {
+        const double sum = (n == 8) ? dot_sse8(x, y) : dot_fma512_target(x, y, n);
+        if (dot_sum_in_window(sum)) {
+            out = sum;
+            return true;
+        }
+    } else if (isa.avx2_fma) {
+        const double sum = dot_fma256_target(x, y, n);
+        if (dot_sum_in_window(sum)) {
+            out = sum;
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+} // namespace detail
+#endif
+
+/// Optional plain dot. `dot2` stays the certified default.
+/// A constant length 3 returns the plain sum when the top bytes sit inside the band.
+/// Lengths below 8 run here when the translation unit has SSE2.
+/// Length 8 keeps the SSE tree only when the cached ISA check reports AVX-512.
+/// Lengths 9 through 32 use the FMA body on an AVX-512 translation unit,
+/// or when a cached ISA check selects that body.
+/// A constant length from 9 through 32 inlines that body on a baseline unit.
+/// Internal linkage keeps each translation unit on the copy it compiled.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double dot_plain_simd(const double *x, const double *y, std::size_t n) noexcept {
+#if defined(__SSE2__) && defined(__GNUC__)
+    // A constant length 3 skips the short-dispatch compares.
+    // The top-byte test is the magnitude guard for ordinary inputs.
+    if (__builtin_constant_p(n) && n == 3 && detail::f64_aligned(x) && detail::f64_aligned(y) &&
+        detail::dot3_top_ok(x) && detail::dot3_top_ok(y)) {
+        return detail::sum3_dot(x, y);
+    }
+#endif
+#if !defined(__AVX512F__) && defined(__GNUC__) && defined(__x86_64__) && defined(__SSE2__)
+    if (__builtin_constant_p(n) && n >= 9 && n <= 32 && detail::f64_aligned(x) &&
+        detail::f64_aligned(y) && detail::isa_avx512_cached()) {
+        const double sum = detail::dot_fma512_const(x, y, n);
+        if (detail::dot_sum_in_window(sum)) {
+            return sum;
+        }
+    }
+#endif
+#if defined(__SSE2__)
+    double out = 0.0;
+    if (detail::dot_plain_short(x, y, n, out)) {
+        return out;
+    }
+#endif
+    return rgsafemath_dot_plain_simd(x, y, n);
 }
 
 /// ABI-backed `K`-fold compensated summation (`k == 2` is Sum2).
@@ -157,6 +1242,10 @@ inline double exact_fma(double a, double b, double c) noexcept {
 /// Elementary and special functions without libm. `rgsafemath.h` lists the largest error
 /// found for each.
 inline double ln_certified(double x) noexcept { return rgsafemath_ln_certified(x); }
+
+/// Optional logarithm. Same special values as `ln_certified`.
+/// `ln_fast` stays within 1 ULP of `ln_certified`.
+inline double ln_fast(double x) noexcept { return rgsafemath_ln_fast(x); }
 inline double ln1p_certified(double t) noexcept { return rgsafemath_ln1p_certified(t); }
 inline double exp_certified(double x) noexcept { return rgsafemath_exp_certified(x); }
 inline double expm1_certified(double x) noexcept { return rgsafemath_expm1_certified(x); }
@@ -292,6 +1381,12 @@ inline void require_disjoint(
     }
 }
 
+inline void slice_call(int32_t (*kernel)(const double *, double *, std::size_t), const char *what,
+                       const double *xs, double *out, std::size_t n) {
+    require_disjoint(xs, n, out, n, sizeof(double), what);
+    require_ok(kernel(xs, out, n), what);
+}
+
 } // namespace detail
 
 /// Batched certified `exp`. Throws `std::invalid_argument` on a null buffer.
@@ -299,6 +1394,101 @@ inline void exp_certified_slice(const double *xs, double *out, std::size_t n) {
     const char *what = "rgsafemath::exp_certified_slice failed";
     detail::require_disjoint(xs, n, out, n, sizeof(double), what);
     detail::require_ok(rgsafemath_exp_slice(xs, out, n), what);
+}
+
+/// Batched `expm1_certified`. The parallel form is a separate option.
+inline void expm1_certified_slice(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_expm1_slice, "rgsafemath::expm1_certified_slice failed", xs, out, n);
+}
+inline void expm1_certified_slice_parallel(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_expm1_slice_parallel, "rgsafemath::expm1_certified_slice_parallel failed",
+               xs, out, n);
+}
+inline void ln1p_certified_slice(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_ln1p_slice, "rgsafemath::ln1p_certified_slice failed", xs, out, n);
+}
+inline void ln1p_certified_slice_parallel(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_ln1p_slice_parallel, "rgsafemath::ln1p_certified_slice_parallel failed",
+               xs, out, n);
+}
+inline void atan_certified_slice(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_atan_slice, "rgsafemath::atan_certified_slice failed", xs, out, n);
+}
+inline void atan_certified_slice_parallel(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_atan_slice_parallel, "rgsafemath::atan_certified_slice_parallel failed",
+               xs, out, n);
+}
+inline void asin_certified_slice(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_asin_slice, "rgsafemath::asin_certified_slice failed", xs, out, n);
+}
+inline void asin_certified_slice_parallel(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_asin_slice_parallel, "rgsafemath::asin_certified_slice_parallel failed",
+               xs, out, n);
+}
+inline void acos_certified_slice(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_acos_slice, "rgsafemath::acos_certified_slice failed", xs, out, n);
+}
+inline void acos_certified_slice_parallel(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_acos_slice_parallel, "rgsafemath::acos_certified_slice_parallel failed",
+               xs, out, n);
+}
+inline void erf_certified_slice(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_erf_slice, "rgsafemath::erf_certified_slice failed", xs, out, n);
+}
+inline void erf_certified_slice_parallel(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_erf_slice_parallel, "rgsafemath::erf_certified_slice_parallel failed", xs,
+               out, n);
+}
+inline void erfc_certified_slice(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_erfc_slice, "rgsafemath::erfc_certified_slice failed", xs, out, n);
+}
+inline void erfc_certified_slice_parallel(const double *xs, double *out, std::size_t n) {
+    detail::slice_call(rgsafemath_erfc_slice_parallel, "rgsafemath::erfc_certified_slice_parallel failed",
+               xs, out, n);
+}
+
+inline void atan2_certified_slice(const double *ys, const double *xs, double *out, std::size_t n) {
+    const char *what = "rgsafemath::atan2_certified_slice failed";
+    detail::require_disjoint(ys, n, out, n, sizeof(double), what);
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_atan2_slice(ys, xs, out, n), what);
+}
+inline void atan2_certified_slice_parallel(const double *ys, const double *xs, double *out,
+                                           std::size_t n) {
+    const char *what = "rgsafemath::atan2_certified_slice_parallel failed";
+    detail::require_disjoint(ys, n, out, n, sizeof(double), what);
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_atan2_slice_parallel(ys, xs, out, n), what);
+}
+
+/// Batched certified `ln`.
+/// Same bits as `ln_certified`.
+/// Throws `std::invalid_argument` on a positive-length null or unaligned buffer,
+/// or on an overlapping output.
+/// A length below 4 calls `ln_certified`.
+/// A zero length accepts a null pointer.
+inline void ln_certified_slice(const double *xs, double *out, std::size_t n) {
+    const char *what = "rgsafemath::ln_certified_slice failed";
+    if (n > 0 && (!detail::f64_aligned(xs) || !detail::f64_aligned(out))) {
+        throw std::invalid_argument(what);
+    }
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    if (n < 4) {
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = ln_certified(xs[i]);
+        }
+        return;
+    }
+    detail::require_ok(rgsafemath_ln_slice(xs, out, n), what);
+}
+
+/// Optional batched logarithm.
+/// Same bits as `ln_fast`.
+/// `ln_certified_slice` stays the default.
+inline void ln_fast_slice(const double *xs, double *out, std::size_t n) {
+    const char *what = "rgsafemath::ln_fast_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_ln_fast_slice(xs, out, n), what);
 }
 
 /// Batched certified scaled complementary error function.
@@ -1038,17 +2228,301 @@ inline std::vector<double> exact_gemm_cm(
 }
 
 /// Overflow-free Euclidean 2-norm (Blue 1978 / Kahan).
-inline double blue_norm2(const double *x, std::size_t n) noexcept {
+/// Lengths below 8 run inline on every x86-64 unit whose CPU has FMA,
+/// including a baseline unit that did not pass `-mfma`.
+/// A CPU without FMA, and every other target without `__FMA__`, calls the C ABI.
+/// Internal linkage keeps each translation unit on the copy it compiled.
+static inline double blue_norm2(const double *x, std::size_t n) noexcept {
+#if defined(__x86_64__) && defined(__GNUC__)
+#if defined(__FMA__)
+    if (n > 0 && n < 8 && detail::f64_aligned(x)) {
+        return detail::blue_norm2_short(x, n);
+    }
+#else
+    if (n > 0 && n < 8 && detail::f64_aligned(x) && detail::cpu_has_fma()) {
+        return detail::blue_norm2_short(x, n);
+    }
+#endif
+#elif defined(__FMA__)
+    if (n > 0 && n < 8 && detail::f64_aligned(x)) {
+        return detail::blue_norm2_short(x, n);
+    }
+#endif
     return rgsafemath_blue_norm2(x, n);
 }
 
+/// Optional plain norm. `blue_norm2` stays the certified default.
+/// Lengths below 8 run here when the translation unit has SSE2.
+/// Length 8 keeps the SSE tree only when the cached ISA check reports AVX-512.
+/// Lengths 9 through 32 use the FMA body on an AVX-512 translation unit,
+/// or when a cached ISA check selects that body.
+/// A constant length from 9 through 32 inlines that body on a baseline unit.
+/// Internal linkage keeps each translation unit on the copy it compiled.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double norm2_plain(const double *x, std::size_t n) noexcept {
+#if !defined(__AVX512F__) && defined(__GNUC__) && defined(__x86_64__) && defined(__SSE2__)
+    if (__builtin_constant_p(n) && n >= 9 && n <= 32 && detail::f64_aligned(x) &&
+        detail::isa_avx512_cached()) {
+        const double sum = detail::sumsq_fma512_const(x, n);
+        if (detail::norm_sum_in_window(sum, n)) {
+            return detail::sqrt_plain(sum);
+        }
+    }
+#endif
+#if defined(__SSE2__)
+    double out = 0.0;
+    if (detail::norm2_plain_short(x, n, out)) {
+        return out;
+    }
+#endif
+    return rgsafemath_norm2_plain(x, n);
+}
+
+#if defined(__GNUC__) && defined(__x86_64__)
+namespace detail {
+
+/// AVX-512 is selected at runtime on a baseline unit, and at compile time
+/// when the translation unit already enables it.
+static inline bool rows_use_avx512() noexcept {
+#if defined(__AVX512F__)
+    return true;
+#else
+    return isa_avx512_cached() != 0;
+#endif
+}
+
+static inline double lane_norm_finish(
+    double maxv, double sum, double comp, const double *row, std::size_t cols) noexcept {
+    if (f64_finite(sum) && f64_finite(comp)) {
+        if (maxv >= norm_safe_min() && maxv <= norm_safe_max()) {
+            return short_sqrt(max_with_zero(add_ord(sum, comp)));
+        }
+        if (maxv == 0.0 && sum == 0.0 && comp == 0.0) {
+            return 0.0;
+        }
+    }
+    return rgsafemath_blue_norm2(row, cols);
+}
+
+static inline double lane_dot_finish(
+    double sum, double comp, const double *x, const double *y, std::size_t cols) noexcept {
+    if (!f64_finite(sum) || !f64_finite(comp)) {
+        return rgsafemath_dot2(x, y, cols);
+    }
+    return add_ord(sum, comp);
+}
+
+/// A lambda would be compiled for the caller's ISA, so these stay real functions.
+__attribute__((target("avx512f"), unused)) static void prod_open_pd(
+    __m512d &sum, __m512d &comp, __m512d a, __m512d b) noexcept {
+    const __m512d zero = _mm512_setzero_pd();
+    const __m512d h = _mm512_mul_pd(a, b);
+    const __m512d r = _mm512_fmsub_pd(a, b, h);
+    sum = _mm512_add_pd(zero, h);
+    comp = _mm512_add_pd(zero, _mm512_add_pd(zero, r));
+}
+
+__attribute__((target("avx512f"), unused)) static __mmask8 nonfinite_pd(__m512d v) noexcept {
+    const __m512i exp = _mm512_set1_epi64(0x7ff0000000000000LL);
+    const __m512i bits = _mm512_and_si512(_mm512_castpd_si512(v), exp);
+    return _mm512_cmpeq_epi64_mask(bits, exp);
+}
+
+__attribute__((target("avx512f"), unused)) static void prod_step_pd(
+    __m512d &sum, __m512d &comp, __m512d a, __m512d b) noexcept {
+    const __m512d h = _mm512_mul_pd(a, b);
+    const __m512d r = _mm512_fmsub_pd(a, b, h);
+    const __m512d s = _mm512_add_pd(sum, h);
+    const __m512d z = _mm512_sub_pd(s, sum);
+    const __m512d q = _mm512_add_pd(_mm512_sub_pd(sum, _mm512_sub_pd(s, z)), _mm512_sub_pd(h, z));
+    comp = _mm512_add_pd(comp, _mm512_add_pd(q, r));
+    sum = s;
+}
+
+__attribute__((target("avx512f"), unused)) static void abs_max_pd(
+    __m512d &m, __m512d v, __m512d abs_bits) noexcept {
+    const __m512d av = _mm512_castsi512_pd(
+        _mm512_and_si512(_mm512_castpd_si512(v), _mm512_castpd_si512(abs_bits)));
+    const __mmask8 gt = _mm512_cmp_pd_mask(av, m, _CMP_GT_OQ);
+    m = _mm512_mask_blend_pd(gt, m, av);
+}
+
+__attribute__((target("avx512f"), unused)) static void columns_3(
+    const double *origin, std::size_t cols, __m512d &v0, __m512d &v1, __m512d &v2) noexcept {
+    if (cols == 1) {
+        v0 = _mm512_loadu_pd(origin);
+        return;
+    }
+    if (cols == 2) {
+        const __m512d a = _mm512_loadu_pd(origin);
+        const __m512d b = _mm512_loadu_pd(origin + 8);
+        v0 = _mm512_permutex2var_pd(a, _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14), b);
+        v1 = _mm512_permutex2var_pd(a, _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15), b);
+        return;
+    }
+    const __m512d a = _mm512_loadu_pd(origin);
+    const __m512d b = _mm512_loadu_pd(origin + 8);
+    const __m512d c0 = _mm512_loadu_pd(origin + 16);
+    const __mmask8 hi = 0xE0;
+    const __m512d ab0 = _mm512_permutex2var_pd(a, _mm512_setr_epi64(0, 3, 6, 9, 12, 15, 0, 0), b);
+    const __m512d bc0 = _mm512_permutex2var_pd(b, _mm512_setr_epi64(0, 0, 0, 0, 0, 0, 10, 13), c0);
+    const __m512d ab1 = _mm512_permutex2var_pd(a, _mm512_setr_epi64(1, 4, 7, 10, 13, 0, 0, 0), b);
+    const __m512d bc1 = _mm512_permutex2var_pd(b, _mm512_setr_epi64(0, 0, 0, 0, 0, 8, 11, 14), c0);
+    const __m512d ab2 = _mm512_permutex2var_pd(a, _mm512_setr_epi64(2, 5, 8, 11, 14, 0, 0, 0), b);
+    const __m512d bc2 = _mm512_permutex2var_pd(b, _mm512_setr_epi64(0, 0, 0, 0, 0, 9, 12, 15), c0);
+    v0 = _mm512_mask_blend_pd(0xC0, ab0, bc0);
+    v1 = _mm512_mask_blend_pd(hi, ab1, bc1);
+    v2 = _mm512_mask_blend_pd(hi, ab2, bc2);
+}
+
+/// Eight short rows in one register. Widths 1, 2, and 3 are transposed.
+/// Wider short rows stay on the C kernel, which gathers them.
+__attribute__((target("avx512f"), unused)) static void pack_norm_rows_3(
+    const double *data, std::size_t rows, std::size_t cols, double *out) noexcept {
+    const __m512d abs_bits = _mm512_castsi512_pd(_mm512_set1_epi64(0x7fffffffffffffffLL));
+    std::size_t row = 0;
+    while (row + 8 <= rows) {
+        const double *origin = data + row * cols;
+        __m512d p = _mm512_setzero_pd();
+        __m512d comp = _mm512_setzero_pd();
+        __m512d m = _mm512_setzero_pd();
+        __m512d v0 = _mm512_setzero_pd();
+        __m512d v1 = _mm512_setzero_pd();
+        __m512d v2 = _mm512_setzero_pd();
+        columns_3(origin, cols, v0, v1, v2);
+        prod_open_pd(p, comp, v0, v0);
+        abs_max_pd(m, v0, abs_bits);
+        if (cols > 1) {
+            prod_step_pd(p, comp, v1, v1);
+            abs_max_pd(m, v1, abs_bits);
+        }
+        if (cols > 2) {
+            prod_step_pd(p, comp, v2, v2);
+            abs_max_pd(m, v2, abs_bits);
+        }
+        const __m512d zero = _mm512_setzero_pd();
+        const __mmask8 finite =
+            static_cast<__mmask8>(~(nonfinite_pd(p) | nonfinite_pd(comp)));
+        const __mmask8 in_band = static_cast<__mmask8>(
+            _mm512_cmp_pd_mask(m, _mm512_set1_pd(norm_safe_min()), _CMP_GE_OQ) &
+            _mm512_cmp_pd_mask(m, _mm512_set1_pd(norm_safe_max()), _CMP_LE_OQ));
+        const __mmask8 is_zero = static_cast<__mmask8>(
+            _mm512_cmp_pd_mask(m, zero, _CMP_EQ_OQ) & _mm512_cmp_pd_mask(p, zero, _CMP_EQ_OQ) &
+            _mm512_cmp_pd_mask(comp, zero, _CMP_EQ_OQ));
+        const __mmask8 good = static_cast<__mmask8>(finite & (in_band | is_zero));
+        if (good == 0xff) {
+            const __m512d sum = _mm512_add_pd(p, comp);
+            const __mmask8 neg = _mm512_cmp_pd_mask(sum, zero, _CMP_LT_OQ);
+            const __m512d rooted = _mm512_sqrt_pd(_mm512_mask_blend_pd(neg, sum, zero));
+            _mm512_storeu_pd(out + row, _mm512_mask_blend_pd(in_band, zero, rooted));
+        } else {
+            double ps[8];
+            double cs[8];
+            double ms[8];
+            _mm512_storeu_pd(ps, p);
+            _mm512_storeu_pd(cs, comp);
+            _mm512_storeu_pd(ms, m);
+            for (int k = 0; k < 8; ++k) {
+                out[row + static_cast<std::size_t>(k)] = lane_norm_finish(
+                    ms[k], ps[k], cs[k], data + (row + static_cast<std::size_t>(k)) * cols, cols);
+            }
+        }
+        row += 8;
+    }
+    while (row < rows) {
+        out[row] = blue_norm2(data + row * cols, cols);
+        row += 1;
+    }
+}
+
+__attribute__((target("avx512f"), unused)) static void pack_dot_rows_3(
+    const double *x, const double *y, std::size_t rows, std::size_t cols, double *out) noexcept {
+    std::size_t row = 0;
+    while (row + 8 <= rows) {
+        __m512d x0 = _mm512_setzero_pd();
+        __m512d x1 = _mm512_setzero_pd();
+        __m512d x2 = _mm512_setzero_pd();
+        __m512d y0 = _mm512_setzero_pd();
+        __m512d y1 = _mm512_setzero_pd();
+        __m512d y2 = _mm512_setzero_pd();
+        columns_3(x + row * cols, cols, x0, x1, x2);
+        columns_3(y + row * cols, cols, y0, y1, y2);
+        __m512d p = _mm512_setzero_pd();
+        __m512d comp = _mm512_setzero_pd();
+        prod_open_pd(p, comp, x0, y0);
+        if (cols > 1) {
+            prod_step_pd(p, comp, x1, y1);
+        }
+        if (cols > 2) {
+            prod_step_pd(p, comp, x2, y2);
+        }
+        if ((nonfinite_pd(p) | nonfinite_pd(comp)) == 0) {
+            _mm512_storeu_pd(out + row, _mm512_add_pd(p, comp));
+        } else {
+            double ps[8];
+            double cs[8];
+            _mm512_storeu_pd(ps, p);
+            _mm512_storeu_pd(cs, comp);
+            for (int k = 0; k < 8; ++k) {
+                const std::size_t idx = row + static_cast<std::size_t>(k);
+                out[idx] = lane_dot_finish(ps[k], cs[k], x + idx * cols, y + idx * cols, cols);
+            }
+        }
+        row += 8;
+    }
+    while (row < rows) {
+        out[row] = dot2(x + row * cols, y + row * cols, cols);
+        row += 1;
+    }
+}
+
+} // namespace detail
+#endif
+
 /// Batched Euclidean 2-norms for each row of a contiguous row-major `rows x cols` matrix.
+/// Widths 1, 2, and 3 with at least eight rows and fewer than 65536 entries are
+/// packed in this header on AVX-512. Larger batches and other short widths use
+/// the C kernel, which reuses the worker pool.
 inline void blue_norm2_rows(
     const double *data, std::size_t rows, std::size_t cols, double *out) {
     const char *what = "rgsafemath::blue_norm2_rows failed";
     const std::size_t total = detail::checked_prod(rows, cols, what);
     detail::require_disjoint(data, total, out, rows, sizeof(double), what);
+#if defined(__GNUC__) && defined(__x86_64__)
+    // Below this product the inline pack stays on the caller. At or above it
+    // the C kernel reuses the worker pool, and this header does not.
+    if (cols >= 1 && cols <= 3 && rows >= 8 && total < 65536 && detail::f64_aligned(data) &&
+        detail::f64_aligned(out) && detail::rows_use_avx512()) {
+        detail::pack_norm_rows_3(data, rows, cols, out);
+        return;
+    }
+#endif
     detail::require_ok(rgsafemath_blue_norm2_rows(data, rows, cols, out), what);
+}
+
+/// Certified dot of each row of `x` with the same row of `y`.
+/// `out[r]` matches `dot2` on that row. `x` and `y` may alias. `out` must not.
+/// Widths 1, 2, and 3 with at least eight rows and fewer than 65536 entries are
+/// packed in this header on AVX-512. Larger batches and other short widths use
+/// the C kernel, which reuses the worker pool.
+inline void dot2_rows(
+    const double *x, const double *y, std::size_t rows, std::size_t cols, double *out) {
+    const char *what = "rgsafemath::dot2_rows failed";
+    const std::size_t total = detail::checked_prod(rows, cols, what);
+    detail::require_disjoint(x, total, out, rows, sizeof(double), what);
+    detail::require_disjoint(y, total, out, rows, sizeof(double), what);
+#if defined(__GNUC__) && defined(__x86_64__)
+    // Below this product the inline pack stays on the caller. At or above it
+    // the C kernel reuses the worker pool, and this header does not.
+    if (cols >= 1 && cols <= 3 && rows >= 8 && total < 65536 && detail::f64_aligned(x) &&
+        detail::f64_aligned(y) && detail::f64_aligned(out) && detail::rows_use_avx512()) {
+        detail::pack_dot_rows_3(x, y, rows, cols, out);
+        return;
+    }
+#endif
+    detail::require_ok(rgsafemath_dot2_rows(x, y, rows, cols, out), what);
 }
 
 /// Singularity-free angle in `[0, pi]` between `x` and `y`.
@@ -1056,9 +2530,39 @@ inline double angle_rad(const double *x, const double *y, std::size_t n) noexcep
     return rgsafemath_angle_rad(x, y, n);
 }
 
+/// Optional angle from plain norms. `angle_rad` stays the certified default.
+inline double angle_rad_plain(const double *x, const double *y, std::size_t n) noexcept {
+    return rgsafemath_angle_rad_plain(x, y, n);
+}
+
+/// Angle together with both input norms. The angle matches `angle_rad`.
+struct AngleWithNorms {
+    double angle;
+    double norm_x;
+    double norm_y;
+};
+
+inline AngleWithNorms angle_rad_with_norms(const double *x, const double *y, std::size_t n) {
+    AngleWithNorms out{0.0, 0.0, 0.0};
+    detail::require_ok(
+        rgsafemath_angle_rad_with_norms(x, y, n, &out.angle, &out.norm_x, &out.norm_y),
+        "rgsafemath::angle_rad_with_norms failed");
+    return out;
+}
+
 /// Unsigned acute angle in `[0, pi/2]` between `x` and `y`.
 inline double acute_angle_rad(const double *x, const double *y, std::size_t n) noexcept {
     return rgsafemath_acute_angle_rad(x, y, n);
+}
+
+/// Acute angle together with both input norms.
+/// The angle matches `acute_angle_rad` and each norm matches `blue_norm2`.
+inline AngleWithNorms acute_angle_rad_with_norms(const double *x, const double *y, std::size_t n) {
+    AngleWithNorms out{0.0, 0.0, 0.0};
+    detail::require_ok(
+        rgsafemath_acute_angle_rad_with_norms(x, y, n, &out.angle, &out.norm_x, &out.norm_y),
+        "rgsafemath::acute_angle_rad_with_norms failed");
+    return out;
 }
 
 /// Principal angles in `[0, pi/2]` (ascending) between column-major bases.
@@ -1476,11 +2980,21 @@ inline double sum2(std::span<const double> xs) noexcept {
     return rgsafemath_sum2(xs.data(), xs.size());
 }
 
-inline double dot2(std::span<const double> x, std::span<const double> y) {
+static inline double dot2(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
         throw std::invalid_argument("rgsafemath::dot2 length mismatch");
     }
-    return rgsafemath_dot2(x.data(), y.data(), x.size());
+    return dot2(x.data(), y.data(), x.size());
+}
+
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double dot_plain_simd(std::span<const double> x, std::span<const double> y) {
+    if (x.size() != y.size()) {
+        throw std::invalid_argument("rgsafemath::dot_plain_simd length mismatch");
+    }
+    return dot_plain_simd(x.data(), y.data(), x.size());
 }
 
 inline OzakiDotResult ozaki2_dot(std::span<const double> x, std::span<const double> y) {
@@ -1532,6 +3046,20 @@ inline void exp_certified_slice(std::span<const double> xs, std::span<double> ou
         throw std::invalid_argument("rgsafemath::exp_certified_slice length mismatch");
     }
     exp_certified_slice(xs.data(), out.data(), xs.size());
+}
+
+inline void ln_certified_slice(std::span<const double> xs, std::span<double> out) {
+    if (xs.size() != out.size()) {
+        throw std::invalid_argument("rgsafemath::ln_certified_slice length mismatch");
+    }
+    ln_certified_slice(xs.data(), out.data(), xs.size());
+}
+
+inline void ln_fast_slice(std::span<const double> xs, std::span<double> out) {
+    if (xs.size() != out.size()) {
+        throw std::invalid_argument("rgsafemath::ln_fast_slice length mismatch");
+    }
+    ln_fast_slice(xs.data(), out.data(), xs.size());
 }
 
 inline void erfcx_certified_slice(std::span<const double> xs, std::span<double> out) {
@@ -1592,8 +3120,15 @@ inline void sincospi_certified_slice(
     sincospi_certified_slice(xs.data(), xs.size(), s_out.data(), c_out.data());
 }
 
-inline double blue_norm2(std::span<const double> x) noexcept {
+static inline double blue_norm2(std::span<const double> x) noexcept {
     return blue_norm2(x.data(), x.size());
+}
+
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double norm2_plain(std::span<const double> x) noexcept {
+    return norm2_plain(x.data(), x.size());
 }
 
 inline std::vector<double> blue_norm2_rows(
@@ -1609,6 +3144,20 @@ inline std::vector<double> blue_norm2_rows(
     return out;
 }
 
+inline std::vector<double> dot2_rows(
+    std::span<const double> x, std::span<const double> y, std::size_t rows, std::size_t cols) {
+    const char *what = "rgsafemath::dot2_rows shape mismatch";
+    const std::size_t total = detail::checked_prod(rows, cols, what);
+    if (x.size() != total || y.size() != total) {
+        throw std::invalid_argument(what);
+    }
+    std::vector<double> out(rows);
+    dot2_rows(
+        x.empty() ? nullptr : x.data(), y.empty() ? nullptr : y.data(), rows, cols,
+        out.empty() ? nullptr : out.data());
+    return out;
+}
+
 inline double angle_rad(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
         throw std::invalid_argument("rgsafemath::angle_rad length mismatch");
@@ -1616,11 +3165,33 @@ inline double angle_rad(std::span<const double> x, std::span<const double> y) {
     return angle_rad(x.data(), y.data(), x.size());
 }
 
+inline double angle_rad_plain(std::span<const double> x, std::span<const double> y) {
+    if (x.size() != y.size()) {
+        throw std::invalid_argument("rgsafemath::angle_rad_plain length mismatch");
+    }
+    return angle_rad_plain(x.data(), y.data(), x.size());
+}
+
+inline AngleWithNorms angle_rad_with_norms(std::span<const double> x, std::span<const double> y) {
+    if (x.size() != y.size()) {
+        throw std::invalid_argument("rgsafemath::angle_rad_with_norms length mismatch");
+    }
+    return angle_rad_with_norms(x.data(), y.data(), x.size());
+}
+
 inline double acute_angle_rad(std::span<const double> x, std::span<const double> y) {
     if (x.size() != y.size()) {
         throw std::invalid_argument("rgsafemath::acute_angle_rad length mismatch");
     }
     return acute_angle_rad(x.data(), y.data(), x.size());
+}
+
+inline AngleWithNorms acute_angle_rad_with_norms(
+    std::span<const double> x, std::span<const double> y) {
+    if (x.size() != y.size()) {
+        throw std::invalid_argument("rgsafemath::acute_angle_rad_with_norms length mismatch");
+    }
+    return acute_angle_rad_with_norms(x.data(), y.data(), x.size());
 }
 
 inline std::vector<double> subspace_angles_rad(
@@ -2128,6 +3699,280 @@ inline bool proves_positive_definite(
         "rgsafemath::proves_positive_definite failed");
     return proved == 1;
 }
+
+/// Optional memory walk for a long plain norm.
+/// `norm2_plain` stays the serial plain kernel.
+static inline double norm2_plain_walk(const double *x, std::size_t n, const rgsafemath_walk_options_t &opts) noexcept {
+    return rgsafemath_norm2_plain_walk(x, n, &opts);
+}
+
+/// Optional memory walk for a long plain dot.
+static inline double dot_plain_walk(const double *x, const double *y, std::size_t n, const rgsafemath_walk_options_t &opts) noexcept {
+    return rgsafemath_dot_plain_walk(x, y, n, &opts);
+}
+
+/// Optional masked-tail norm for lengths 9 through 31.
+///
+/// A masked AVX-512 load takes the tail. Other lengths use the serial plain norm.
+static inline double norm2_plain_masked(const double *x, std::size_t n) noexcept {
+#if defined(__AVX512F__)
+    if (n >= 9 && n <= 31 && (n % 8) != 0) {
+        __m512d s = _mm512_setzero_pd();
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            const __m512d a = _mm512_loadu_pd(x + i);
+            s = _mm512_fmadd_pd(a, a, s);
+        }
+        const __mmask8 mask = static_cast<__mmask8>((1u << (n - i)) - 1u);
+        const __m512d a = _mm512_maskz_loadu_pd(mask, x + i);
+        s = _mm512_fmadd_pd(a, a, s);
+        const double sum = detail::hsum512(s);
+        if (detail::norm_sum_in_window(sum, n)) {
+            return detail::sqrt_plain(sum);
+        }
+    }
+#endif
+    return rgsafemath_norm2_plain_masked(x, n);
+}
+
+/// Optional masked-tail dot for lengths 9 through 31.
+///
+/// A masked AVX-512 load takes the tail. Other lengths use the serial plain dot.
+static inline double dot_plain_masked(const double *x, const double *y, std::size_t n) noexcept {
+#if defined(__AVX512F__)
+    if (n >= 9 && n <= 31 && (n % 8) != 0) {
+        __m512d s = _mm512_setzero_pd();
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            s = _mm512_fmadd_pd(_mm512_loadu_pd(x + i), _mm512_loadu_pd(y + i), s);
+        }
+        const __mmask8 mask = static_cast<__mmask8>((1u << (n - i)) - 1u);
+        s = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask, x + i), _mm512_maskz_loadu_pd(mask, y + i), s);
+        const double sum = detail::hsum512(s);
+        if (detail::dot_sum_in_window(sum)) {
+            return sum;
+        }
+    }
+#endif
+    return rgsafemath_dot_plain_masked(x, y, n);
+}
+
+/// Optional unguarded length-3 norm.
+///
+/// The square sum is not checked against the normal band.
+static inline double norm2_plain_unguarded3(const double *x) noexcept {
+    return std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+}
+
+/// Optional unguarded length-3 dot.
+///
+/// The product sum is not checked against the normal band.
+static inline double dot_plain_unguarded3(const double *x, const double *y) noexcept {
+    const double sum = (x[0] * y[0] + x[1] * y[1]) + x[2] * y[2];
+    return sum == 0.0 ? 0.0 : sum;
+}
+
+/// Stored scalars of a grid layout.
+static inline std::size_t grid_scalars(const rgsafemath_grid_layout_t &layout) noexcept {
+    return rgsafemath_grid_scalars(&layout);
+}
+
+/// Storage index of a cell.
+static inline std::int32_t grid_index(const rgsafemath_grid_layout_t &layout, std::uint64_t c0, std::uint64_t c1, std::uint64_t c2, std::uint64_t *out) noexcept {
+    return rgsafemath_grid_index(&layout, c0, c1, c2, out);
+}
+
+/// Cell of a storage index.
+static inline std::int32_t grid_cell(const rgsafemath_grid_layout_t &layout, std::uint64_t d, std::uint64_t *out) noexcept {
+    return rgsafemath_grid_cell(&layout, d, out);
+}
+
+/// Copy a row-major grid into the layout's storage order.
+static inline std::int32_t grid_from_row_major(const rgsafemath_grid_layout_t &layout, const double *src, std::size_t src_len, double *dst, std::size_t dst_len) noexcept {
+    return rgsafemath_grid_from_row_major(&layout, src, src_len, dst, dst_len);
+}
+
+/// Copy the layout's storage order back into row-major order.
+static inline std::int32_t grid_to_row_major(const rgsafemath_grid_layout_t &layout, const double *src, std::size_t src_len, double *dst, std::size_t dst_len) noexcept {
+    return rgsafemath_grid_to_row_major(&layout, src, src_len, dst, dst_len);
+}
+
+/// Face-neighbor stencil over a grid in the layout's storage order.
+///
+/// A zero `parallel` flag uses the default body on one thread.
+/// A nonzero flag uses that body on chunks of storage cells.
+/// A row-major chunk of 0 grows to about four tasks per thread.
+/// A blocked chunk grows to whole lines.
+/// Each chunk visits only its own lines and prepared runs.
+/// A row-major chunk visits only the rows in its range.
+/// The bits match the decode body.
+static inline std::int32_t grid_stencil(const rgsafemath_grid_layout_t &layout, const double *src, double *dst, std::size_t len, std::uint32_t boundary, std::uint32_t parallel) noexcept {
+    return rgsafemath_grid_stencil(&layout, src, dst, len, boundary, parallel);
+}
+
+/// Default options for a face-neighbor stencil.
+static inline rgsafemath_grid_stencil_options_t grid_stencil_options_default() noexcept {
+    return rgsafemath_grid_stencil_options_default();
+}
+
+/// Face-neighbor stencil with chosen options.
+static inline std::int32_t grid_stencil_with(const rgsafemath_grid_layout_t &layout, const double *src, double *dst, std::size_t len, std::uint32_t boundary, const rgsafemath_grid_stencil_options_t &opts) noexcept {
+    return rgsafemath_grid_stencil_with(&layout, src, dst, len, boundary, &opts);
+}
+
+/// Build a prepared face-neighbor table.
+static inline rgsafemath_grid_neighbors_t *grid_neighbors_new(const rgsafemath_grid_layout_t &layout, std::uint32_t boundary) noexcept {
+    return rgsafemath_grid_neighbors_new(&layout, boundary);
+}
+
+/// Free a prepared face-neighbor table.
+static inline void grid_neighbors_free(rgsafemath_grid_neighbors_t *nb) noexcept {
+    rgsafemath_grid_neighbors_free(nb);
+}
+
+/// Face-neighbor stencil over a prepared table.
+static inline std::int32_t grid_neighbors_stencil(const rgsafemath_grid_neighbors_t *nb, const double *src, double *dst, std::size_t len, const rgsafemath_grid_stencil_options_t &opts) noexcept {
+    return rgsafemath_grid_neighbors_stencil(nb, src, dst, len, &opts);
+}
+
+/// Inline row-major scalar face-neighbor stencil over a 2D periodic grid.
+///
+/// Interior cells use fixed strides.
+/// The bits match the ordered stencil.
+static inline void grid_stencil_row_major_2d_periodic(const double *src, double *dst, std::size_t ny, std::size_t nx) noexcept {
+    if (ny == 0 || nx == 0) {
+        return;
+    }
+    for (std::size_t y = 0; y < ny; ++y) {
+        const std::size_t ym = y == 0 ? ny - 1 : y - 1;
+        const std::size_t yp = y + 1 == ny ? 0 : y + 1;
+        const double *row = src + y * nx;
+        const double *up = src + ym * nx;
+        const double *dn = src + yp * nx;
+        double *out = dst + y * nx;
+        const std::size_t left = nx - 1;
+        const std::size_t right = nx == 1 ? 0 : 1;
+        double acc0 = 0.0;
+        acc0 += up[0];
+        acc0 += dn[0];
+        acc0 += row[left];
+        acc0 += row[right];
+        out[0] = acc0 - 4.0 * row[0];
+        std::size_t x = 1;
+        if (nx >= 3) {
+            for (; x + 1 < nx; ++x) {
+                double acc = 0.0;
+                acc += up[x];
+                acc += dn[x];
+                acc += row[x - 1];
+                acc += row[x + 1];
+                out[x] = acc - 4.0 * row[x];
+            }
+        }
+        if (nx >= 2) {
+            double acc = 0.0;
+            acc += up[nx - 1];
+            acc += dn[nx - 1];
+            acc += row[nx - 2];
+            acc += row[0];
+            out[nx - 1] = acc - 4.0 * row[nx - 1];
+        }
+        (void)x;
+    }
+}
+
+inline rgsafemath_binary128_t binary128_add(rgsafemath_binary128_t a, rgsafemath_binary128_t b) {
+    rgsafemath_binary128_t out{};
+    if (rgsafemath_binary128_add(&a, &b, &out) != RGSAFEMATH_OK) {
+        throw std::invalid_argument("rgsafemath::binary128_add");
+    }
+    return out;
+}
+
+inline rgsafemath_binary128_t binary128_mul(rgsafemath_binary128_t a, rgsafemath_binary128_t b) {
+    rgsafemath_binary128_t out{};
+    if (rgsafemath_binary128_mul(&a, &b, &out) != RGSAFEMATH_OK) {
+        throw std::invalid_argument("rgsafemath::binary128_mul");
+    }
+    return out;
+}
+
+inline rgsafemath_binary128_t binary128_fma(
+    rgsafemath_binary128_t a, rgsafemath_binary128_t b, rgsafemath_binary128_t c) {
+    rgsafemath_binary128_t out{};
+    if (rgsafemath_binary128_fma(&a, &b, &c, &out) != RGSAFEMATH_OK) {
+        throw std::invalid_argument("rgsafemath::binary128_fma");
+    }
+    return out;
+}
+
+inline rgsafemath_binary128_t binary128_parse(const char *text) {
+    rgsafemath_binary128_t out{};
+    if (rgsafemath_binary128_parse(text, &out) != RGSAFEMATH_OK) {
+        throw std::invalid_argument("rgsafemath::binary128_parse");
+    }
+    return out;
+}
+
+// C = A B with A m by k, B k by n, and C m by n.
+// All three matrices are row-major, and k is the shared dimension.
+// C is overwritten.
+inline void binary128_gemm(
+    const rgsafemath_binary128_t *a,
+    const rgsafemath_binary128_t *b,
+    rgsafemath_binary128_t *c,
+    std::size_t m,
+    std::size_t n,
+    std::size_t k,
+    rgsafemath_binary128_opts_t opts = {}) {
+    if (rgsafemath_binary128_gemm(a, b, c, m, n, k, &opts) != RGSAFEMATH_OK) {
+        throw std::invalid_argument("rgsafemath::binary128_gemm");
+    }
+}
+
+#if defined(__cplusplus) && __cplusplus >= 202002L
+inline void binary128_add_slice(
+    std::span<const rgsafemath_binary128_t> a,
+    std::span<const rgsafemath_binary128_t> b,
+    std::span<rgsafemath_binary128_t> out,
+    rgsafemath_binary128_opts_t opts = {}) {
+    if (a.size() != b.size() || a.size() != out.size()) {
+        throw std::invalid_argument("rgsafemath::binary128_add_slice");
+    }
+    const auto *ap = a.empty() ? nullptr : a.data();
+    const auto *bp = b.empty() ? nullptr : b.data();
+    auto *op = out.empty() ? nullptr : out.data();
+    if (rgsafemath_binary128_add_slice(ap, bp, op, a.size(), &opts) != RGSAFEMATH_OK) {
+        throw std::invalid_argument("rgsafemath::binary128_add_slice");
+    }
+}
+#endif
+
+#if defined(RGSAFEMATH_HAS_FLOAT128)
+using binary128_float_t = rgsafemath_float128_t;
+inline rgsafemath_binary128_t binary128_from_float128(binary128_float_t value) {
+    rgsafemath_binary128_t out{};
+    static_assert(sizeof(value) == sizeof(out), "float128 must be the IEEE binary128 encoding");
+    std::memcpy(&out, &value, sizeof(out));
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint64_t swap = out.lo;
+    out.lo = out.hi;
+    out.hi = swap;
+#endif
+    return out;
+}
+
+inline binary128_float_t binary128_to_float128(rgsafemath_binary128_t value) {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint64_t swap = value.lo;
+    value.lo = value.hi;
+    value.hi = swap;
+#endif
+    binary128_float_t out{};
+    std::memcpy(&out, &value, sizeof(value));
+    return out;
+}
+#endif
 
 } // namespace rgsafemath
 

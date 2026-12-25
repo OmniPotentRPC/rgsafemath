@@ -34,10 +34,13 @@
 use crate::eft::{Sum2, fma_dispatch, fma_f64, sum2, two_prod_fma};
 use crate::elem::{
     abs_f64, copysign_f64, exp_certified, exp_certified_slice, exp_dd, exp_dd_unscaled,
-    exp_fine_dd, exp_inline, ln_dd, ln_inline, ln1p_certified, ln1p_dd, pow2_normal,
-    scale_pow2_exact_or_ro,
+    exp_dd_unscaled_lanes, exp_fine_dd, exp_inline, ln_dd, ln_inline, ln1p_certified, ln1p_dd,
+    pow2_normal, scale_pow2_exact_or_ro,
 };
-use crate::lanes::{Kernel, Lanes, fast_two_sum, map_slice, two_sum};
+use crate::lanes::{
+    Kernel, Lanes, fast_two_sum, map_slice, map_slice_switch, map_switch_parallel, sign_not,
+    two_sum,
+};
 
 // ============================================================================
 // Internal 106-bit double-double arithmetic helpers (no_std, zero libm)
@@ -593,6 +596,401 @@ fma_dispatch! {
     /// Uses a double-double series for `|x| <= 0.5` and `1 - erfc(|x|)` in
     /// double-double above. The largest error found is `0.505 ULP`.
     pub fn erf_certified(x: f64) -> f64 => erf_inline;
+}
+
+/// [`horner_dd`] on every lane.
+#[inline(always)]
+fn horner_dd_lanes<L: Lanes>(y: (L, L), w: (L, L), c: (L, L)) -> (L, L) {
+    let (p, p_err) = y.0.two_prod(w.0);
+    let p_lo = y.0.fma(w.1, y.1.fma(w.0, p_err));
+    let (s, s_err) = fast_two_sum(c.0, p);
+    (s, s_err + (p_lo + c.1))
+}
+
+/// [`erf_small_dd`] on every lane.
+#[inline(always)]
+fn erf_small_lanes<L: Lanes>(x: L) -> (L, L) {
+    let w = x.two_prod(x);
+    let mut p = L::splat_bits(ERF_TAIL[7]);
+    p = p.fma(w.0, L::splat_bits(ERF_TAIL[6]));
+    p = p.fma(w.0, L::splat_bits(ERF_TAIL[5]));
+    p = p.fma(w.0, L::splat_bits(ERF_TAIL[4]));
+    p = p.fma(w.0, L::splat_bits(ERF_TAIL[3]));
+    p = p.fma(w.0, L::splat_bits(ERF_TAIL[2]));
+    p = p.fma(w.0, L::splat_bits(ERF_TAIL[1]));
+    let y = fast_two_sum(L::splat_bits(ERF_TAIL[0]), p * w.0);
+    let y = horner_dd_lanes(y, w, (L::splat(ERF_C3_HI), L::splat(ERF_C3_LO)));
+    let (q, q_lo) = horner_dd_lanes(y, w, (L::splat(ERF_C1_HI), L::splat(ERF_C1_LO)));
+    let (h, h_err) = x.two_prod(q);
+    fast_two_sum(h, x.fma(q_lo, h_err))
+}
+
+#[inline(always)]
+fn erf_fast<L: Lanes>(x: L) -> L {
+    let wide = x.abs().abs_within(0.5);
+    let below = x.abs() - L::splat(TINY);
+    wide.and_not(below)
+}
+
+/// Sign bit set except on NaN and on the open interval `(0, TINY)`.
+fn erf_domain<L: Lanes>(x: L) -> L {
+    let ax = x.abs();
+    let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
+    let below = ax.abs_within(f64::from_bits(TINY.to_bits() - 1));
+    let zero = ax.sub_bits(1);
+    let tiny_open = below.and(sign_not(zero));
+    not_nan.and(sign_not(tiny_open))
+}
+
+#[inline(always)]
+fn erf_lanes<L: Lanes>(x: L) -> L {
+    let (hi, lo) = erf_small_lanes(x.abs());
+    (hi + lo).negate_by_bit(x, 63)
+}
+
+/// `1 - erfc(|x|)` with the scalar split, for `0.5 < |x| < 6`.
+#[inline(always)]
+fn erf_mag_from_erfc<L: Lanes>(ax: L) -> L {
+    let (c, c_lo, scale) = erfc_pos_parts(ax);
+    let (s, s_lo) = fast_two_sum(L::splat(1.0), -c * scale);
+    s + (s_lo - c_lo * scale)
+}
+
+#[inline(always)]
+fn erf_mid<L: Lanes>(x: L) -> L {
+    let ax = x.abs();
+    let above = L::splat(0.5) - ax;
+    let below = ax - L::splat(6.0);
+    above.and(below)
+}
+
+#[inline(always)]
+fn erf_big<L: Lanes>(x: L) -> L {
+    let ax = x.abs();
+    let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
+    let prev = f64::from_bits(6.0_f64.to_bits() - 1);
+    sign_not(ax.abs_within(prev)).and(not_nan)
+}
+
+#[inline(always)]
+fn erf_wide<L: Lanes>(x: L) -> L {
+    if erf_fast(x).all_negative() {
+        return erf_lanes(x);
+    }
+    if erf_mid(x).all_negative() {
+        return erf_mag_from_erfc(x.abs()).negate_by_bit(x, 63);
+    }
+    if erf_big(x).all_negative() {
+        return L::splat(1.0).negate_by_bit(x, 63);
+    }
+    let ax = x.abs();
+    let small = {
+        let (hi, lo) = erf_small_lanes(ax);
+        hi + lo
+    };
+    let mid = erf_mag_from_erfc(ax);
+    let small_bit = ax.abs_within(0.5).shr_bits::<63>();
+    let big_bit = erf_big(x).shr_bits::<63>();
+    let mag = L::blend(big_bit, L::blend(small_bit, mid, small), L::splat(1.0));
+    let y = mag.negate_by_bit(x, 63);
+    L::blend(ax.sub_bits(1).shr_bits::<63>(), y, x)
+}
+
+struct ErfSmall;
+
+impl Kernel<1> for ErfSmall {
+    const SEPARATE: bool = true;
+    #[inline(always)]
+    fn covers<L: Lanes>(x: L) -> bool {
+        erf_fast(x).all_negative()
+    }
+    #[inline(always)]
+    fn eval<L: Lanes>(x: L) -> [L; 1] {
+        [erf_lanes(x)]
+    }
+    #[inline(always)]
+    fn scalar(x: f64) -> [f64; 1] {
+        [erf_certified(x)]
+    }
+}
+
+struct ErfMid;
+
+impl Kernel<1> for ErfMid {
+    const SEPARATE: bool = true;
+    #[inline(always)]
+    fn covers<L: Lanes>(x: L) -> bool {
+        erf_mid(x).all_negative()
+    }
+    #[inline(always)]
+    fn eval<L: Lanes>(x: L) -> [L; 1] {
+        [erf_mag_from_erfc(x.abs()).negate_by_bit(x, 63)]
+    }
+    #[inline(always)]
+    fn scalar(x: f64) -> [f64; 1] {
+        [erf_certified(x)]
+    }
+}
+
+struct ErfBig;
+
+impl Kernel<1> for ErfBig {
+    const SEPARATE: bool = true;
+    #[inline(always)]
+    fn covers<L: Lanes>(x: L) -> bool {
+        erf_big(x).all_negative()
+    }
+    #[inline(always)]
+    fn eval<L: Lanes>(x: L) -> [L; 1] {
+        [L::splat(1.0).negate_by_bit(x, 63)]
+    }
+    #[inline(always)]
+    fn scalar(x: f64) -> [f64; 1] {
+        [erf_certified(x)]
+    }
+}
+
+struct Erf;
+
+impl Kernel<1> for Erf {
+    const SEPARATE: bool = true;
+    #[inline(always)]
+    fn covers<L: Lanes>(x: L) -> bool {
+        erf_domain(x).all_negative()
+    }
+    #[inline(always)]
+    fn eval<L: Lanes>(x: L) -> [L; 1] {
+        [erf_wide(x)]
+    }
+    #[inline(always)]
+    fn scalar(x: f64) -> [f64; 1] {
+        [erf_certified(x)]
+    }
+    #[inline(always)]
+    fn repairs_uncovered_lanes() -> bool {
+        true
+    }
+    #[inline(always)]
+    fn lane_in_domain(x: f64) -> bool {
+        erf_domain(x).is_sign_negative()
+    }
+}
+
+/// `out[i] = erf_certified(xs[i])`, with the same bits.
+///
+/// A nonzero subnormal argument is evaluated on its own. Every other argument
+/// uses the vector body.
+///
+/// # Panics
+/// If the slices differ in length.
+#[inline]
+pub fn erf_certified_slice(xs: &[f64], out: &mut [f64]) {
+    map_slice_switch::<ErfSmall, ErfMid, ErfBig, Erf, 4>(xs, out);
+}
+
+/// [`erf_certified_slice`] over chunks on the thread pool.
+///
+/// Without feature `par` this is the serial slice.
+///
+/// # Panics
+/// If the slices differ in length.
+#[inline]
+pub fn erf_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
+    map_switch_parallel::<ErfSmall, ErfMid, ErfBig, Erf, 4>(xs, out);
+}
+
+/// `2^-60`. [`erfc_inline`] returns `1` below this magnitude.
+const ERFC_TINY: f64 = 8.673_617_379_884_035e-19;
+
+/// Largest `|x|` whose `erfc` vector body multiplies by a normal power of two.
+///
+/// Past this magnitude the scalar function still handles the subnormal tail.
+const ERFC_VECTOR_MAX: f64 = 26.0;
+
+#[inline(always)]
+fn erfc_small<L: Lanes>(x: L) -> L {
+    x.abs().abs_within(0.5)
+}
+
+fn erfc_domain<L: Lanes>(x: L) -> L {
+    x.abs().abs_within(ERFC_VECTOR_MAX)
+}
+
+/// `(hi, lo, 2^m)` of [`erfc_pos_dd`] for a nonnegative lane.
+#[inline(always)]
+fn erfc_pos_parts<L: Lanes>(ax: L) -> (L, L, L) {
+    let (x2_hi, x2_lo) = ax.two_prod(ax);
+    let (eh, el, scale) = exp_dd_unscaled_lanes(-x2_hi);
+    let corr = -x2_lo + (L::splat(0.5) * x2_lo) * x2_lo;
+    let e = dd_mul((eh, el), (L::splat(1.0), corr));
+    let (c, c_lo) = dd_mul(e, erfcx_rational(ax));
+    (c, c_lo, scale)
+}
+
+#[inline(always)]
+fn erfc_pos_rounded<L: Lanes>(x: L) -> L {
+    let (c, c_lo, scale) = erfc_pos_parts(x);
+    let (s, _) = fast_two_sum(c, c_lo);
+    s * scale
+}
+
+#[inline(always)]
+fn erfc_neg_rounded<L: Lanes>(x: L) -> L {
+    let (c, c_lo, scale) = erfc_pos_parts(x.abs());
+    let (s, s_lo) = fast_two_sum(L::splat(2.0), -c * scale);
+    s + (s_lo - c_lo * scale)
+}
+
+#[inline(always)]
+fn erfc_pos_band<L: Lanes>(x: L) -> L {
+    let above = L::splat(0.5) - x;
+    above.and(x.abs_within(ERFC_VECTOR_MAX))
+}
+
+#[inline(always)]
+fn erfc_neg_band<L: Lanes>(x: L) -> L {
+    let below_half = x + L::splat(0.5);
+    let at_least = sign_not(x + L::splat(6.5));
+    below_half.and(at_least)
+}
+
+#[inline(always)]
+fn erfc_lanes<L: Lanes>(x: L) -> L {
+    let end = f64::from_bits(ERFC_TINY.to_bits() - 1);
+    let tiny = x.abs().abs_within(end).shr_bits::<63>();
+    let (e, e_lo) = erf_small_lanes(-x);
+    let (s, s_lo) = fast_two_sum(L::splat(1.0), e);
+    let full = s + (s_lo + e_lo);
+    L::blend(tiny, full, L::splat(1.0))
+}
+
+#[inline(always)]
+fn erfc_wide<L: Lanes>(x: L) -> L {
+    if erfc_small(x).all_negative() {
+        return erfc_lanes(x);
+    }
+    if erfc_pos_band(x).all_negative() {
+        return erfc_pos_rounded(x);
+    }
+    if erfc_neg_band(x).all_negative() {
+        return erfc_neg_rounded(x);
+    }
+    if (x + L::splat(6.5)).all_negative() {
+        return L::splat(2.0);
+    }
+    let ax = x.abs();
+    let small = erfc_lanes(x);
+    let (c, c_lo, scale) = erfc_pos_parts(ax);
+    let (s, _) = fast_two_sum(c, c_lo);
+    let pos = s * scale;
+    let (n, n_lo) = fast_two_sum(L::splat(2.0), -c * scale);
+    let neg = n + (n_lo - c_lo * scale);
+    let signed = L::blend(x.shr_bits::<63>(), pos, neg);
+    let saturated = L::blend((x + L::splat(6.5)).shr_bits::<63>(), signed, L::splat(2.0));
+    L::blend(erfc_small(x).shr_bits::<63>(), saturated, small)
+}
+
+struct ErfcSmall;
+
+impl Kernel<1> for ErfcSmall {
+    const SEPARATE: bool = true;
+    #[inline(always)]
+    fn covers<L: Lanes>(x: L) -> bool {
+        erfc_small(x).all_negative()
+    }
+    #[inline(always)]
+    fn eval<L: Lanes>(x: L) -> [L; 1] {
+        [erfc_lanes(x)]
+    }
+    #[inline(always)]
+    fn scalar(x: f64) -> [f64; 1] {
+        [erfc_certified(x)]
+    }
+}
+
+struct ErfcPos;
+
+impl Kernel<1> for ErfcPos {
+    const SEPARATE: bool = true;
+    #[inline(always)]
+    fn covers<L: Lanes>(x: L) -> bool {
+        erfc_pos_band(x).all_negative()
+    }
+    #[inline(always)]
+    fn eval<L: Lanes>(x: L) -> [L; 1] {
+        [erfc_pos_rounded(x)]
+    }
+    #[inline(always)]
+    fn scalar(x: f64) -> [f64; 1] {
+        [erfc_certified(x)]
+    }
+}
+
+struct ErfcNeg;
+
+impl Kernel<1> for ErfcNeg {
+    const SEPARATE: bool = true;
+    #[inline(always)]
+    fn covers<L: Lanes>(x: L) -> bool {
+        erfc_neg_band(x).all_negative()
+    }
+    #[inline(always)]
+    fn eval<L: Lanes>(x: L) -> [L; 1] {
+        [erfc_neg_rounded(x)]
+    }
+    #[inline(always)]
+    fn scalar(x: f64) -> [f64; 1] {
+        [erfc_certified(x)]
+    }
+}
+
+struct Erfc;
+
+impl Kernel<1> for Erfc {
+    const SEPARATE: bool = true;
+    #[inline(always)]
+    fn covers<L: Lanes>(x: L) -> bool {
+        erfc_domain(x).all_negative()
+    }
+    #[inline(always)]
+    fn eval<L: Lanes>(x: L) -> [L; 1] {
+        [erfc_wide(x)]
+    }
+    #[inline(always)]
+    fn scalar(x: f64) -> [f64; 1] {
+        [erfc_certified(x)]
+    }
+    #[inline(always)]
+    fn repairs_uncovered_lanes() -> bool {
+        true
+    }
+    #[inline(always)]
+    fn lane_in_domain(x: f64) -> bool {
+        erfc_domain(x).is_sign_negative()
+    }
+}
+
+/// `out[i] = erfc_certified(xs[i])`, with the same bits.
+///
+/// An argument outside `[-26, 26]` is evaluated on its own. Every argument
+/// inside that interval uses the vector body.
+///
+/// # Panics
+/// If the slices differ in length.
+#[inline]
+pub fn erfc_certified_slice(xs: &[f64], out: &mut [f64]) {
+    map_slice_switch::<ErfcPos, ErfcNeg, ErfcSmall, Erfc, 4>(xs, out);
+}
+
+/// [`erfc_certified_slice`] over chunks on the thread pool.
+///
+/// Without feature `par` this is the serial slice.
+///
+/// # Panics
+/// If the slices differ in length.
+#[inline]
+pub fn erfc_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
+    map_switch_parallel::<ErfcPos, ErfcNeg, ErfcSmall, Erfc, 4>(xs, out);
 }
 
 // ============================================================================
@@ -1591,6 +1989,67 @@ mod tests {
         let sine = |x: f64| x == 0.0 || (TINY..=TRIG_MAX).contains(&x.abs());
         check_limits::<SinPi, 1>(&[TINY, TRIG_MAX], sine);
         check_limits::<SinCosPi, 2>(&[TINY, TRIG_MAX], sine);
+        check_limits::<Erf, 1>(&[TINY, 0.5, 6.0], |x| {
+            !x.is_nan() && (x == 0.0 || x.abs() >= TINY)
+        });
+        check_limits::<Erfc, 1>(&[0.5, ERFC_TINY, 6.5, ERFC_VECTOR_MAX], |x| {
+            x.abs() <= ERFC_VECTOR_MAX
+        });
+    }
+
+    #[test]
+    fn erf_and_erfc_slices_match_scalar_on_a_fine_grid() {
+        let n = 4096;
+        let mut xs: alloc::vec::Vec<f64> = (0..n)
+            .map(|i| -4.0 + 20.0 * (i as f64) / (n as f64))
+            .collect();
+        xs.extend_from_slice(&[
+            0.0,
+            -0.0,
+            TINY,
+            -TINY,
+            0.5,
+            -0.5,
+            6.0,
+            -6.0,
+            6.5,
+            -6.5,
+            16.0,
+            -16.0,
+            26.0,
+            -26.0,
+            27.3,
+            30.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]);
+        let mut erf_out = alloc::vec![0.0; xs.len()];
+        let mut erfc_out = alloc::vec![0.0; xs.len()];
+        erf_certified_slice(&xs, &mut erf_out);
+        erfc_certified_slice(&xs, &mut erfc_out);
+        for (i, x) in xs.iter().enumerate() {
+            assert_eq!(
+                erf_out[i].to_bits(),
+                erf_certified(*x).to_bits(),
+                "erf {x:e}"
+            );
+            assert_eq!(
+                erfc_out[i].to_bits(),
+                erfc_certified(*x).to_bits(),
+                "erfc {x:e}"
+            );
+        }
+        erf_certified_slice_parallel(&xs, &mut erf_out);
+        erfc_certified_slice_parallel(&xs, &mut erfc_out);
+        for (i, x) in xs.iter().enumerate() {
+            assert_eq!(erf_out[i].to_bits(), erf_certified(*x).to_bits(), "par erf");
+            assert_eq!(
+                erfc_out[i].to_bits(),
+                erfc_certified(*x).to_bits(),
+                "par erfc"
+            );
+        }
     }
 
     #[test]

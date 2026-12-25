@@ -72,6 +72,7 @@ jobs:
           /tmp/c_abi_test
           c++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -fsanitize=address,undefined -Iinclude tests/cpp_api_test.cpp -Ltarget/release -lrgsafemath -Wl,-rpath,$PWD/target/release -lm -ldl -lpthread -o /tmp/cpp_api_test
           /tmp/cpp_api_test
+          sh scripts/header_linkage_test.sh
 
   bit-exactness:
     strategy:
@@ -81,9 +82,11 @@ jobs:
           - name: aarch64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          # The libc of the runner needs AVX2, so the emulated tests are linked statically.
+          # The emulated tests are linked statically: the libc of ubuntu-latest needs AVX2.
+          # The C++ tests link the static libc of the runner. That of Ubuntu 24.04 runs on
+          # every x86-64 CPU.
           - name: x86-64 without FMA
-            os: ubuntu-latest
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             emulator: qemu-x86_64 -cpu Nehalem
           - name: x86-64 with AVX2
@@ -119,6 +122,17 @@ jobs:
           cargo test -p rgsafemath-core --no-default-features --test kernel_bits --test certified_hard_cases
           cargo test -p rgsafemath-core --lib -- \
             eft:: exact:: scan:: lanes:: frameops:: batchgeom:: software_sqrt
+      - name: Run the C++ header tests on this CPU
+        if: matrix.emulator
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get install -y g++-x86-64-linux-gnu
+          cargo build --release -p rgsafemath-capi --target x86_64-unknown-linux-gnu
+          lib="$PWD/target/x86_64-unknown-linux-gnu/release"
+          x86_64-linux-gnu-g++ -std=c++20 -O3 -ffp-contract=fast -static -Iinclude tests/cpp_api_test.cpp "$lib/librgsafemath.a" -lm -ldl -lpthread -o /tmp/cpp_api_test
+          ${{ matrix.emulator }} /tmp/cpp_api_test
+          CXX=x86_64-linux-gnu-g++ RGSAFEMATH_LIBDIR="$lib" RGSAFEMATH_STATIC=1 sh scripts/header_linkage_test.sh ${{ matrix.emulator }}
       - name: Compare the Highway kernels with the Rust kernels
         if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: |

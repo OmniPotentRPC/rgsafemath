@@ -41,7 +41,6 @@ use alloc::vec::Vec;
 
 use crate::eft::{Sum2, gemv_sum2_colmajor, two_sum, unit_roundoff};
 use crate::elem::{ln_certified, pow2_normal};
-use crate::environment::in_default;
 use crate::siam::sqrt_f64;
 
 /// Storage of a dense matrix.
@@ -411,10 +410,8 @@ pub fn proves_positive_definite(
     shift: f64,
 ) -> Result<bool, SpdFactorError> {
     let mut m = a.into();
-    in_default(|| {
-        lower_by_columns(&mut m, n, order)?;
-        Ok(completes_below(&mut m, n, shift))
-    })
+    lower_by_columns(&mut m, n, order)?;
+    Ok(completes_below(&mut m, n, shift))
 }
 
 // `m` holds the lower triangle by columns. A diagonal matrix of powers of two scales `A + shift I`

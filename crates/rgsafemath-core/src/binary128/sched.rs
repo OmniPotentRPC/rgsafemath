@@ -6,7 +6,6 @@
 //! work stays on the calling thread.
 //! A short split also stays on the calling thread, on the same ranges.
 
-use crate::environment::in_default;
 use alloc::vec::Vec;
 
 /// How many threads actually run. `requested == 0` means one thread.
@@ -53,11 +52,6 @@ pub(super) fn for_rows(
     items: &mut [super::Binary128],
     body: impl Fn(usize, usize, &mut [super::Binary128]) + Sync,
 ) {
-    // The approximate operations use binary64 numbers. A thread of the pool can have the
-    // environment of the one that has started it.
-    let body = |lo: usize, hi: usize, rows: &mut [super::Binary128]| {
-        in_default(|| body(lo, hi, rows));
-    };
     let parts = ranges(rows, thread_count(requested, rows));
     if parts.len() <= 1 {
         let (lo, hi) = parts.first().copied().unwrap_or((0, rows));
@@ -176,8 +170,7 @@ pub(super) fn run<T: Send>(
                 let (lo, hi) = parts[i];
                 scope.spawn(move |_| {
                     let saved = pin_to(worker_cpu(cpus, i));
-                    // The thread can have the environment of the one that has started the pool.
-                    *slot = Some(in_default(|| f(lo, hi)));
+                    *slot = Some(f(lo, hi));
                     restore(saved);
                 });
             }

@@ -703,7 +703,7 @@ pub fn residue_gemm_mod_u8(
     let sums = if force_scalar {
         product_of_bytes(a, b, k, n)
     } else {
-        residues::product_of_bytes(a, b, [k, n])
+        in_default(|| residues::product_of_bytes(a, b, [k, n]))
     };
     let modulus = u64::from(modulus);
     sums.into_iter().map(|sum| (sum % modulus) as u32).collect()

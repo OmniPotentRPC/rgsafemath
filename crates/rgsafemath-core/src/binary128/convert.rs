@@ -7,7 +7,7 @@
 //! A binary128 value is never rounded through binary64 on the way to a
 //! narrower format.
 
-use crate::half::{bf16_to_f64, f16_to_f64};
+use crate::half::{bf16_to_f64, f16_to_f64, widened};
 
 use super::Binary128;
 use super::round::{CANON_NAN, Class, RoundMode, classify, round_mag};
@@ -88,22 +88,7 @@ pub(super) fn from_f64(x: f64) -> Binary128 {
 }
 
 pub(super) fn from_f32(x: f32) -> Binary128 {
-    from_f64(widened(x))
-}
-
-/// `f64::from(x)`. That can take a subnormal number for zero in another floating-point
-/// environment, and it signals some NaNs.
-fn widened(x: f32) -> f64 {
-    const LEAST: f64 = f64::from_bits((1023 - 149) << 52);
-    let bits = u64::from(x.to_bits());
-    let (field, fraction) = ((bits >> 23) & 0xff, bits & ((1 << 23) - 1));
-    let magnitude = match field {
-        0 => (fraction as f64 * LEAST).to_bits(),
-        0xff if fraction != 0 => (0xfff << 51) | (fraction << 29),
-        0xff => 0x7ff << 52,
-        _ => ((field + 1023 - 127) << 52) | (fraction << 29),
-    };
-    f64::from_bits(((bits >> 31) << 63) | magnitude)
+    from_f64(widened(x.to_bits()))
 }
 
 pub(super) fn from_f16(bits: u16) -> Binary128 {

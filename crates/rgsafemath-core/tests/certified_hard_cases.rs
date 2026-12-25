@@ -62,10 +62,15 @@ fn evaluate(kernel: &str, x: f64) -> f64 {
 
 fn evaluate_slice(kernel: &str, xs: &[f64], out: &mut [f64]) -> bool {
     match kernel {
+        "atan_certified" => rg::atan_certified_slice(xs, out),
         "cospi_certified" => rg::cospi_certified_slice(xs, out),
+        "erf_certified" => rg::erf_certified_slice(xs, out),
+        "erfc_certified" => rg::erfc_certified_slice(xs, out),
         "erfcx_certified" => rg::erfcx_certified_slice(xs, out),
         "erfcx_deriv_certified" => rg::erfcx_deriv_certified_slice(xs, out),
         "exp_certified" => rg::exp_certified_slice(xs, out),
+        "expm1_certified" => rg::expm1_certified_slice(xs, out),
+        "ln1p_certified" => rg::ln1p_certified_slice(xs, out),
         "ln_certified" => rg::ln_certified_slice(xs, out),
         "phi1_certified" => rg::phi1_certified_slice(xs, out),
         "phi2_certified" => rg::phi2_certified_slice(xs, out),

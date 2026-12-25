@@ -275,21 +275,14 @@ fn exp_sum_lanes<L: Lanes>(h: L, l: L) -> ((L, L), L) {
 struct Erfcx;
 
 impl Kernel<1> for Erfcx {
+    const NS: f64 = 10.0;
     #[inline(always)]
-    fn domain<L: Lanes>(x: L) -> L {
-        x.within(0.0, 1.0e15)
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
         let (hi, lo) = erfcx_rational(x);
-        [hi + lo]
+        ([hi + lo], x.within(0.0, 1.0e15))
     }
     #[inline(always)]
-    fn wide_domain<L: Lanes>(x: L) -> L {
-        x.abs_within(1.0e15)
-    }
-    #[inline(always)]
-    fn wide<L: Lanes>(x: L) -> [L; 1] {
+    fn full<L: Lanes>(x: L) -> ([L; 1], L) {
         let ax = x.abs();
         let (r, r_lo) = erfcx_rational(ax);
 
@@ -303,7 +296,8 @@ impl Kernel<1> for Erfcx {
         let finite = f64::from_bits(ERFCX_OVERFLOW.to_bits() - 1);
         let left = ax.choose(finite, left, L::splat(f64::INFINITY));
 
-        [L::blend(x.shr_bits::<63>(), r + r_lo, left)]
+        let y = L::blend(x.shr_bits::<63>(), r + r_lo, left);
+        ([y], x.abs_within(1.0e15))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -369,21 +363,14 @@ fma_dispatch! {
 struct ErfcxDeriv;
 
 impl Kernel<1> for ErfcxDeriv {
+    const NS: f64 = 10.0;
     #[inline(always)]
-    fn domain<L: Lanes>(x: L) -> L {
-        x.within(0.0, 1.0e15)
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
         let (hi, lo) = slope_rational(x);
-        [-(hi + lo)]
+        ([-(hi + lo)], x.within(0.0, 1.0e15))
     }
     #[inline(always)]
-    fn wide_domain<L: Lanes>(x: L) -> L {
-        x.abs_within(1.0e15)
-    }
-    #[inline(always)]
-    fn wide<L: Lanes>(x: L) -> [L; 1] {
+    fn full<L: Lanes>(x: L) -> ([L; 1], L) {
         let ax = x.abs();
         let slope = slope_rational(ax);
 
@@ -397,7 +384,8 @@ impl Kernel<1> for ErfcxDeriv {
         let left = ax.choose(6.5, hi + lo, e + e_lo);
         let left = ax.choose(ERFCX_DERIV_OVERFLOW, left, L::splat(f64::INFINITY));
 
-        [-L::blend(x.shr_bits::<63>(), slope.0 + slope.1, left)]
+        let y = -L::blend(x.shr_bits::<63>(), slope.0 + slope.1, left);
+        ([y], x.abs_within(1.0e15))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -691,21 +679,15 @@ fn erfc_pos_lanes<L: Lanes>(x: L) -> ((L, L), L) {
 struct Erf;
 
 impl Kernel<1> for Erf {
+    const NS: f64 = 5.0;
     #[inline(always)]
-    fn domain<L: Lanes>(x: L) -> L {
-        x.abs_within(0.5).and_not(is_tiny(x))
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
         let (hi, lo) = erf_small_lanes(x.abs());
-        [(hi + lo).with_sign_of(x)]
+        let done = x.abs_within(0.5).and_not(is_tiny(x));
+        ([(hi + lo).with_sign_of(x)], done)
     }
     #[inline(always)]
-    fn wide_domain<L: Lanes>(x: L) -> L {
-        L::splat(-0.0).and_not(is_tiny(x))
-    }
-    #[inline(always)]
-    fn wide<L: Lanes>(x: L) -> [L; 1] {
+    fn full<L: Lanes>(x: L) -> ([L; 1], L) {
         // erf(6) rounds to 1.
         let ax = x.abs().smaller(L::splat(6.0));
         let (hi, lo) = erf_small_lanes(ax);
@@ -714,7 +696,8 @@ impl Kernel<1> for Erf {
         let far = s + (s_lo - c_lo * scale);
         let y = ax.choose(0.5, hi + lo, far).with_sign_of(x);
         // A NaN keeps its bits.
-        [x.choose(f64::INFINITY, y, x)]
+        let y = x.choose(f64::INFINITY, y, x);
+        ([y], L::splat(-0.0).and_not(is_tiny(x)))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -758,22 +741,13 @@ impl Erfc {
 }
 
 impl Kernel<1> for Erfc {
+    const NS: f64 = 5.0;
     #[inline(always)]
-    fn domain<L: Lanes>(x: L) -> L {
-        x.abs_within(0.5)
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
+        ([Self::small(x)], x.abs_within(0.5))
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [Self::small(x)]
-    }
-    #[inline(always)]
-    fn wide_domain<L: Lanes>(x: L) -> L {
-        // Subnormal results are left to the scalar function.
-        let some = x.within(f64::from_bits(ERFC_NORMAL.to_bits() + 1), ERFC_ZERO);
-        L::splat(-0.0).and_not(some)
-    }
-    #[inline(always)]
-    fn wide<L: Lanes>(x: L) -> [L; 1] {
+    fn full<L: Lanes>(x: L) -> ([L; 1], L) {
         let ax = x.abs().smaller(L::splat(ERFC_NORMAL));
         let ((c, c_lo), scale) = erfc_pos_lanes(ax);
         let right = (c + c_lo) * scale;
@@ -784,7 +758,10 @@ impl Kernel<1> for Erfc {
         let y = ax.choose(0.5, Self::small(x), y);
         let y = x.choose(ERFC_ZERO, y, L::splat(0.0));
         // A NaN keeps its bits.
-        [x.choose(f64::INFINITY, y, x)]
+        let y = x.choose(f64::INFINITY, y, x);
+        // The scalar function rounds a subnormal result.
+        let subnormal = x.within(f64::from_bits(ERFC_NORMAL.to_bits() + 1), ERFC_ZERO);
+        ([y], L::splat(-0.0).and_not(subnormal))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -1114,28 +1091,20 @@ impl Phi1 {
 }
 
 impl Kernel<1> for Phi1 {
+    const NS: f64 = 5.0;
     #[inline(always)]
-    fn domain<L: Lanes>(x: L) -> L {
-        x.abs_within(0.5)
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
+        ([Self::small(x)], x.abs_within(0.5))
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [Self::small(x)]
-    }
-    #[inline(always)]
-    fn wide_domain<L: Lanes>(x: L) -> L {
-        x.at_most(709.0)
-    }
-    #[inline(always)]
-    fn wide<L: Lanes>(x: L) -> [L; 1] {
+    fn full<L: Lanes>(x: L) -> ([L; 1], L) {
         let (minus_one, zero) = (L::splat(-1.0), L::splat(0.0));
         let (e, e_lo, scale) = exp_dd_unscaled_lanes(L::splat(PHI1_NO_EXP).larger(x));
         let (num, num_lo) = dd_add((e * scale, e_lo * scale), (minus_one, zero));
         let below = f64::from_bits(PHI1_NO_EXP.to_bits() + 1);
         let num = x.choose(below, minus_one, num);
         let (q, q_lo) = dd_div((num, num_lo), (x, zero));
-        let y = x.choose(below, num / x, q + q_lo);
-        [x.abs().choose(0.5, Self::small(x), y)]
+        ([x.choose(below, num / x, q + q_lo)], x.at_most(709.0))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -1157,20 +1126,13 @@ impl Phi2 {
 }
 
 impl Kernel<1> for Phi2 {
+    const NS: f64 = 5.0;
     #[inline(always)]
-    fn domain<L: Lanes>(x: L) -> L {
-        x.abs_within(0.5)
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
+        ([Self::small(x)], x.abs_within(0.5))
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [Self::small(x)]
-    }
-    #[inline(always)]
-    fn wide_domain<L: Lanes>(x: L) -> L {
-        x.at_most(709.0).and((-x).at_most(1.0e18))
-    }
-    #[inline(always)]
-    fn wide<L: Lanes>(x: L) -> [L; 1] {
+    fn full<L: Lanes>(x: L) -> ([L; 1], L) {
         let (minus_one, zero) = (L::splat(-1.0), L::splat(0.0));
         let (e, e_lo, scale) = exp_dd_unscaled_lanes(L::splat(PHI2_NO_EXP).larger(x));
         let num = dd_add((e * scale, e_lo * scale), (minus_one, zero));
@@ -1182,7 +1144,8 @@ impl Kernel<1> for Phi2 {
             x.choose(below, without.1, num.1),
         );
         let (q, q_lo) = dd_div(num, x.two_prod(x));
-        [x.abs().choose(0.5, Self::small(x), q + q_lo)]
+        let done = x.at_most(709.0).and((-x).at_most(1.0e18));
+        ([q + q_lo], done)
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -1196,8 +1159,8 @@ const PHI2_NO_EXP: f64 = -40.0;
 /// Body of [`phi1_certified`].
 #[inline(always)]
 fn phi1_inline(x: f64) -> f64 {
-    if Phi1::covers(x) {
-        return Phi1::eval(x)[0];
+    if abs_f64(x) <= 0.5 {
+        return Phi1::small(x);
     }
     if x.is_nan() {
         return x;
@@ -1230,8 +1193,8 @@ fma_dispatch! {
 /// Body of [`phi2_certified`].
 #[inline(always)]
 fn phi2_inline(x: f64) -> f64 {
-    if Phi2::covers(x) {
-        return Phi2::eval(x)[0];
+    if abs_f64(x) <= 0.5 {
+        return Phi2::small(x);
     }
     if x.is_nan() {
         return x;
@@ -1356,14 +1319,12 @@ fn sinpi_quadrant<L: Lanes>(t: L, r: L) -> L {
 struct SinPi;
 
 impl Kernel<1> for SinPi {
+    const NS: f64 = 0.6;
     #[inline(always)]
-    fn domain<L: Lanes>(x: L) -> L {
-        x.abs_within(TRIG_MAX).and_not(is_tiny(x))
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
         let (t, r) = trig_reduce(x.abs());
-        [sinpi_quadrant(t, r).negate_by_bit(x, 63)]
+        let y = sinpi_quadrant(t, r).negate_by_bit(x, 63);
+        ([y], x.abs_within(TRIG_MAX).and_not(is_tiny(x)))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -1374,15 +1335,13 @@ impl Kernel<1> for SinPi {
 struct CosPi;
 
 impl Kernel<1> for CosPi {
+    const NS: f64 = 0.6;
     #[inline(always)]
-    fn domain<L: Lanes>(x: L) -> L {
-        x.abs_within(TRIG_MAX)
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
         // cos(pi x) = sin(pi (x + 1/2)), and t + 1/2 is exact.
         let (t, r) = trig_reduce(x.abs());
-        [sinpi_quadrant(t + L::splat(0.5), r)]
+        let y = sinpi_quadrant(t + L::splat(0.5), r);
+        ([y], x.abs_within(TRIG_MAX))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -1394,12 +1353,9 @@ impl Kernel<1> for CosPi {
 struct SinCosPi;
 
 impl Kernel<2> for SinCosPi {
+    const NS: f64 = 1.0;
     #[inline(always)]
-    fn domain<L: Lanes>(x: L) -> L {
-        SinPi::domain(x)
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 2] {
+    fn quick<L: Lanes>(x: L) -> ([L; 2], L) {
         let zero = L::splat(0.0);
         let (t, r) = trig_reduce(x.abs());
         let (w, w_lo) = r.two_prod(r);
@@ -1411,7 +1367,8 @@ impl Kernel<2> for SinCosPi {
         let u = t + L::splat(0.5);
         let s = L::blend(t, even, odd).negate_by_bit(t, 1) + zero;
         let c = L::blend(u, even, odd).negate_by_bit(u, 1) + zero;
-        [s.negate_by_bit(x, 63), c]
+        let done = x.abs_within(TRIG_MAX).and_not(is_tiny(x));
+        ([s.negate_by_bit(x, 63), c], done)
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 2] {
@@ -1447,7 +1404,7 @@ fn sincospi_extreme(x: f64) -> [f64; 2] {
         [mul_tiny(pi, pi_lo, ax), 1.0]
     } else {
         // ax mod 2, without rounding.
-        SinCosPi::eval(ax - 2.0 * floor_f64(0.5 * ax))
+        SinCosPi::quick(ax - 2.0 * floor_f64(0.5 * ax)).0
     };
     [s.negate_by_bit(x, 63), c]
 }
@@ -1472,10 +1429,9 @@ pub(crate) fn abs_sinpi_dd(ax: f64) -> (f64, f64) {
 /// Body of [`sinpi_certified`].
 #[inline(always)]
 fn sinpi_inline(x: f64) -> f64 {
-    if SinPi::covers(x) {
-        SinPi::eval(x)[0]
-    } else {
-        sincospi_extreme(x)[0]
+    match SinPi::quick(x) {
+        ([y], done) if done.is_sign_negative() => y,
+        _ => sincospi_extreme(x)[0],
     }
 }
 
@@ -1488,10 +1444,9 @@ fma_dispatch! {
 /// Body of [`cospi_certified`].
 #[inline(always)]
 fn cospi_inline(x: f64) -> f64 {
-    if CosPi::covers(x) {
-        CosPi::eval(x)[0]
-    } else {
-        sincospi_extreme(x)[1]
+    match CosPi::quick(x) {
+        ([y], done) if done.is_sign_negative() => y,
+        _ => sincospi_extreme(x)[1],
     }
 }
 
@@ -1504,10 +1459,9 @@ fma_dispatch! {
 /// Body of [`sincospi_certified`].
 #[inline(always)]
 fn sincospi_inline(x: f64) -> (f64, f64) {
-    if SinCosPi::covers(x) {
-        SinCosPi::eval(x).into()
-    } else {
-        sincospi_extreme(x).into()
+    match SinCosPi::quick(x) {
+        (y, done) if done.is_sign_negative() => y.into(),
+        _ => sincospi_extreme(x).into(),
     }
 }
 
@@ -1921,23 +1875,22 @@ mod tests {
 
     #[test]
     fn lanes_cover_their_intervals() {
-        let positive = |x: f64| x.is_sign_positive() && x <= 1.0e15;
         let limits = [0.5, 3.0, 6.5, ERFCX_OVERFLOW, ERFCX_DERIV_OVERFLOW, 1.0e15];
-        check_limits::<Erfcx, 1>(&limits, positive);
-        check_limits::<ErfcxDeriv, 1>(&limits, positive);
+        check_limits::<Erfcx, 1>(&limits, |x| x.abs() <= 1.0e15);
+        check_limits::<ErfcxDeriv, 1>(&limits, |x| x.abs() <= 1.0e15);
         let limits = [0.5, 1.0, 40.0, 45.0, 706.0, 709.0, 1.0e18];
-        check_limits::<Phi1, 1>(&limits, |x| x.abs() <= 0.5);
-        check_limits::<Phi2, 1>(&limits, |x| x.abs() <= 0.5);
+        check_limits::<Phi1, 1>(&limits, |x| x <= 709.0);
+        check_limits::<Phi2, 1>(&limits, |x| (-1.0e18..=709.0).contains(&x));
         check_limits::<CosPi, 1>(&[TRIG_MAX], |x| x.abs() <= TRIG_MAX);
         let sine = |x: f64| x == 0.0 || (TINY..=TRIG_MAX).contains(&x.abs());
         check_limits::<SinPi, 1>(&[TINY, TRIG_MAX], sine);
         check_limits::<SinCosPi, 2>(&[TINY, TRIG_MAX], sine);
         check_limits::<Erf, 1>(&[TINY, 0.5, 3.0, 6.0], |x| {
-            x == 0.0 || (TINY..=0.5).contains(&x.abs())
+            x.is_nan() || x == 0.0 || x.abs() >= TINY
         });
         let tiny = pow2_normal(-60);
         let limits = [tiny, 0.5, 3.0, 6.5, 16.0, ERFC_NORMAL, ERFC_ZERO];
-        check_limits::<Erfc, 1>(&limits, |x| x.abs() <= 0.5);
+        check_limits::<Erfc, 1>(&limits, |x| !(x > ERFC_NORMAL && x <= ERFC_ZERO));
     }
 
     #[test]

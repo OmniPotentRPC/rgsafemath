@@ -166,7 +166,7 @@ const SCALAR_KERNELS: &[Row] = &[
     (
         "expm1_certified",
         rg::expm1_certified,
-        None,
+        Some(rg::expm1_certified_slice),
         &[(-40.0, -1e-20), (1e-20, 709.7), (-1.0, 1.0)],
     ),
     (
@@ -185,7 +185,7 @@ const SCALAR_KERNELS: &[Row] = &[
     (
         "ln1p_certified",
         rg::ln1p_certified,
-        None,
+        Some(rg::ln1p_certified_slice),
         &[(-0.999_999, -1e-20), (1e-300, f64::MAX), (-0.5, 1.0)],
     ),
     (
@@ -215,7 +215,7 @@ const SCALAR_KERNELS: &[Row] = &[
     (
         "atan_certified",
         rg::atan_certified,
-        None,
+        Some(rg::atan_certified_slice),
         &[(-1e300, -1e-300), (1e-300, 1e300), (-2.0, 2.0)],
     ),
     (
@@ -227,13 +227,13 @@ const SCALAR_KERNELS: &[Row] = &[
     (
         "asin_certified",
         rg::asin_certified,
-        None,
+        Some(rg::asin_certified_slice),
         &[(1e-300, 1.0), (-1.0, 1.0)],
     ),
     (
         "acos_certified",
         rg::acos_certified,
-        None,
+        Some(rg::acos_certified_slice),
         &[(1e-300, 1.0), (-1.0, 1.0)],
     ),
     (
@@ -251,13 +251,13 @@ const SCALAR_KERNELS: &[Row] = &[
     (
         "erf_certified",
         rg::erf_certified,
-        None,
+        Some(rg::erf_certified_slice),
         &[(5e-324, 6.5), (-6.5, 6.5)],
     ),
     (
         "erfc_certified",
         rg::erfc_certified,
-        None,
+        Some(rg::erfc_certified_slice),
         &[(-7.0, -1e-20), (1e-20, 27.3), (-1.0, 1.0)],
     ),
     (
@@ -470,6 +470,7 @@ const REDUCTION_BITS: &[(&str, u64)] = &[
     ("fast_acc_sum", 0x8681_fefa_67e8_45c6),
     ("one_minus_sum", 0x0ce7_2c5c_078f_d716),
     ("log_sum_exp_certified", 0x313a_605d_2354_d8d6),
+    ("log_sum_exp_certified(x % 8)", 0),
     ("welford_stats", 0x5682_e0bc_f851_c202),
     ("comp_horner", 0x2641_f041_d639_d53f),
     ("comp_clenshaw", 0x3343_9bc1_dd1e_a28a),
@@ -551,6 +552,14 @@ fn reductions_return_the_recorded_bits() {
     row(
         "log_sum_exp_certified",
         over_lengths(|x, _, d| d.push(rg::log_sum_exp_certified(x))),
+    );
+    // The largest number decides the sums above. Here, every one counts.
+    row(
+        "log_sum_exp_certified(x % 8)",
+        over_lengths(|x, _, d| {
+            let x: Vec<f64> = x.iter().map(|x| x % 8.0).collect();
+            d.push(rg::log_sum_exp_certified(&x));
+        }),
     );
     row(
         "welford_stats",

@@ -228,7 +228,12 @@ fn contiguous_owner(arr: &Bound<'_, PyUntypedArray>, label: &str) -> PyResult<(*
     let numel = shape_product(arr.shape()).ok_or_else(|| outside_err(label))?;
     let nbytes = numel.checked_mul(item).ok_or_else(|| outside_err(label))?;
     // SAFETY: `arr` is a live ndarray. Only the data address is read.
-    let data = unsafe { (*arr.as_array_ptr()).data as *const u8 };
+    let data = unsafe {
+        (*numpy::npyffi::_PyArray_GET_ITEM_DATA(arr.as_array_ptr()))
+            .data
+            .cast::<u8>()
+            .cast_const()
+    };
     if data.is_null() && nbytes != 0 {
         return Err(outside_err(label));
     }
@@ -236,11 +241,11 @@ fn contiguous_owner(arr: &Bound<'_, PyUntypedArray>, label: &str) -> PyResult<(*
 }
 
 fn bytes_window(obj: &Bound<'_, PyAny>) -> Option<(*const u8, usize)> {
-    if let Ok(bytes) = obj.downcast::<PyBytes>() {
+    if let Ok(bytes) = obj.cast::<PyBytes>() {
         let data = bytes.as_bytes();
         return Some((data.as_ptr(), data.len()));
     }
-    if let Ok(array) = obj.downcast::<PyByteArray>() {
+    if let Ok(array) = obj.cast::<PyByteArray>() {
         return Some((array.data().cast_const(), array.len()));
     }
     None
@@ -277,7 +282,7 @@ fn owner_window(start: &Bound<'_, PyAny>, label: &str) -> PyResult<(*const u8, u
             return Err(outside_err(label));
         }
         seen[step] = ptr;
-        if let Ok(arr) = current.downcast::<PyUntypedArray>()
+        if let Ok(arr) = current.cast::<PyUntypedArray>()
             && (arr.is_c_contiguous() || arr.is_fortran_contiguous())
         {
             return contiguous_owner(arr, label);
@@ -290,7 +295,7 @@ fn owner_window(start: &Bound<'_, PyAny>, label: &str) -> PyResult<(*const u8, u
         }
         current = base;
     }
-    if current.downcast::<PyUntypedArray>().is_ok() {
+    if current.cast::<PyUntypedArray>().is_ok() {
         return Err(outside_err(label));
     }
     buffer_window(&current, label)
@@ -342,17 +347,19 @@ where
     }
 }
 
-impl<'py, T, D> FromPyObject<'py> for CheckedArray<'py, T, D>
+impl<'py, T, D> FromPyObject<'_, 'py> for CheckedArray<'py, T, D>
 where
     T: Element,
     D: ndarray::Dimension,
 {
-    fn extract_bound(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
-        let array = obj.downcast::<PyArray<T, D>>()?;
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        let array = obj.cast::<PyArray<T, D>>()?;
         // `PyReadonlyArray`'s extractor calls NumPy's borrow tracker, whose
         // byte-span math overflows on a stride NumPy itself failed to reject.
         // Vet the addresses first, then borrow.
-        vet_array(array)?;
+        vet_array(&array)?;
         Ok(CheckedArray(array.try_readonly()?))
     }
 }
@@ -2197,16 +2204,12 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
         }
         Err(err) => return Err(err),
     };
-    let cap = cap_any.downcast::<PyCapsule>()?;
-    if cap.name()?.is_none_or(|name| name != c"dltensor") {
-        return Err(PyValueError::new_err(
-            "DLPack capsule name must be dltensor",
-        ));
-    }
-    let ptr = cap.pointer() as *mut DLManagedTensor;
-    if ptr.is_null() {
-        return Err(PyValueError::new_err("null DLManagedTensor capsule"));
-    }
+    let cap = cap_any.cast::<PyCapsule>()?;
+    let ptr = cap
+        .pointer_checked(Some(c"dltensor"))
+        .map_err(|_| PyValueError::new_err("DLPack capsule name must be dltensor"))?
+        .cast::<DLManagedTensor>()
+        .as_ptr();
     // Read before consuming the capsule. A rejected tensor stays owned by
     // the capsule, whose destructor calls the deleter exactly once.
     let (numel, base, code, bits) = {
@@ -2490,13 +2493,10 @@ fn py_dlpack_repro_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f
     }
 }
 
-// `gil_used = false` parses on PyO3 0.26 with `abi3-py310`. The stable ABI
-// does not expose `PyUnstable_Module_SetGIL`, so the flag is a no-op there.
-// Array kernels still release the GIL through `Python::detach`.
-// This Emscripten build leaves the abi3 feature off, so the module must not
-// import that unstable symbol. The cp314 tag already names this interpreter.
-#[cfg_attr(not(target_os = "emscripten"), pymodule(gil_used = false))]
-#[cfg_attr(target_os = "emscripten", pymodule)]
+// `gil_used = false` is a module slot of CPython 3.13 and later. The stable ABI of 3.10 has
+// no such slot, so the flag has no effect in the abi3 wheels. Array kernels release the GIL
+// through `Python::detach` in every build.
+#[pymodule(gil_used = false)]
 fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ordered::PyOrderedF64>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

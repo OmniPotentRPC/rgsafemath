@@ -1,9 +1,8 @@
 name: Publish Crates
 
+# crates.io trusts this file by its name. The release workflow, pypi.yml, starts it once
+# every artifact of the tag has been built and tested.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
@@ -29,35 +28,29 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v6
-      - uses: dtolnay/rust-toolchain@master
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Verify tag and version metadata
         id: check
         shell: bash
         env:
-          DISPATCH_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           bash scripts/set-version.sh --check
-          tag="${DISPATCH_TAG}"
-          if [ -z "${tag}" ] && [ "${REF_TYPE}" = "tag" ]; then
-            tag="${REF_NAME}"
-          fi
           ver="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
-          if [ -n "${tag}" ] && [ "${tag}" != "v${ver}" ]; then
-            echo "::error::tag ${tag} does not match v${ver}"
+          if [ -n "${TAG}" ] && [ "${TAG}" != "v${ver}" ]; then
+            echo "::error::tag ${TAG} does not match v${ver}"
             exit 1
           fi
           {
-            echo "tag=${tag}"
+            echo "tag=${TAG}"
             echo "version=${ver}"
           } >> "${GITHUB_OUTPUT}"
       - name: Check crates.io token secret
@@ -72,7 +65,7 @@ jobs:
           else
             echo "has_token=false" >> "${GITHUB_OUTPUT}"
           fi
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
         if: steps.check.outputs.tag != '' && steps.token_check.outputs.has_token == 'false'
       - name: Dry-run package check (untagged dispatch)

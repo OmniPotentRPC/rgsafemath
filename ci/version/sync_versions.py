@@ -3,8 +3,8 @@
 """Write the release version into files cogapp cannot own.
 
 CodeMeta JSON-LD and Zenodo refuse unknown keys, JSON has no comments,
-FORD and Cargo.lock are rewritten by their own tools, and the Python
-crate manifest is outside the cogapp file list. The version comes from
+FORD and the two Cargo.lock files are rewritten by their own tools, and
+the Python crate manifest is outside the cogapp file list. The version comes from
 rgsafemath_version.py. Each file changes only on its version lines.
 `--check` fails when any file differs. `--skip-org` leaves
 `docs/orgmode/*` unread so another edit can own those files.
@@ -24,12 +24,15 @@ ROOT = Path(__file__).resolve().parents[2]
 JSON_VERSION = re.compile(r'^(  "version": )"[^"]*"', re.MULTILINE)
 FORD_VERSION = re.compile(r"^version: \d+\.\d+\.\d+(?:[+-][^\s]+)?\s*$", re.MULTILINE)
 LOCK_VERSION = re.compile(
-    r'(\[\[package\]\]\nname = "rgsafemath-(?:core|capi)"\nversion = )"[^"]*"\n(?!source)'
+    r'(\[\[package\]\]\nname = "rgsafemath-(?:core|capi|python)"\nversion = )"[^"]*"\n(?!source)'
 )
 ORG_SPAN = re.compile(r"<span>v\d+\.\d+\.\d+(?:[+-][^<\s]+)?</span>")
 ORG_DEP = re.compile(r'rgsafemath-core = "\d+\.\d+"')
 ORG_DEP_TABLE = re.compile(r'rgsafemath-core = \{ version = "\d+\.\d+"')
-LOCAL_CRATES = ("rgsafemath-capi", "rgsafemath-core")
+LOCK_CRATES = {
+    "Cargo.lock": ("rgsafemath-capi", "rgsafemath-core"),
+    "crates/rgsafemath-python/Cargo.lock": ("rgsafemath-core", "rgsafemath-python"),
+}
 
 
 def check_workspace_dep_version() -> None:
@@ -72,16 +75,17 @@ def ford_text(text: str, name: str) -> str:
 
 
 def lock_text(text: str, name: str) -> str:
+    crates = LOCK_CRATES[name]
     updated, count = LOCK_VERSION.subn(rf'\1"{v.VERSION}"\n', text)
-    if count != 2:
-        raise ValueError(f"{name} has {count} local rgsafemath-core/capi packages, not 2")
+    if count != len(crates):
+        raise ValueError(f"{name} has {count} of the local packages {', '.join(crates)}")
     local = [
         pkg
         for pkg in tomllib.loads(updated)["package"]
-        if pkg["name"] in LOCAL_CRATES and "source" not in pkg
+        if pkg["name"].startswith("rgsafemath-") and "source" not in pkg
     ]
     got = sorted((pkg["name"], pkg["version"]) for pkg in local)
-    expect = [(crate, v.VERSION) for crate in LOCAL_CRATES]
+    expect = [(crate, v.VERSION) for crate in crates]
     if got != expect:
         raise ValueError(f"{name} did not take the version")
     return updated
@@ -114,6 +118,7 @@ FILES = {
     ".zenodo.json": json_text,
     "docs/ford.md": ford_text,
     "Cargo.lock": lock_text,
+    "crates/rgsafemath-python/Cargo.lock": lock_text,
     "crates/rgsafemath-python/Cargo.toml": python_cargo_text,
 }
 

@@ -1,4 +1,7 @@
-name: PyPI Wheels
+name: Release
+
+# A tag starts only this workflow. It builds and tests every artifact of the release, and
+# publishes them when all of that has passed. PyPI trusts this file by its name.
 
 on:
   push:
@@ -33,11 +36,11 @@ jobs:
       tag: ${{ steps.check.outputs.tag }}
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Compare the tag with Cargo.toml and pyproject.toml
         id: check
         shell: bash
@@ -101,11 +104,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             manylinux: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.versions.outputs.sha }}
           persist-credentials: false
-      - uses: PyO3/maturin-action@v1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         if: runner.os == 'Linux'
         env:
           PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
@@ -115,15 +118,15 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         if: runner.os != 'Linux'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: runner.os != 'Linux'
         with:
           python-version: "3.12"
-      - uses: PyO3/maturin-action@v1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         if: runner.os != 'Linux'
         env:
           PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
@@ -131,7 +134,7 @@ jobs:
           command: build
           args: --release --out dist
           target: ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pypi-wheels-${{ matrix.os }}
           path: dist/*
@@ -143,69 +146,56 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.versions.outputs.sha }}
           persist-credentials: false
-      - uses: PyO3/maturin-action@v1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: sdist
           args: --out dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pypi-sdist
           path: dist/*
           if-no-files-found: error
 
   smoke:
-    name: smoke (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.dist }})
+    name: smoke (${{ matrix.os }}, ${{ matrix.dist }})
     needs: [versions, wheels, sdist]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
+        # One job covers every Python version of a system. macOS runners are scarce, and
+        # GitHub cancels a job that has waited too long for one.
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022]
-        python: ["3.10", "3.13", "3.14"]
         dist: [wheel]
         include:
           - os: ubuntu-latest
-            python: "3.12"
             dist: sdist
     steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - uses: dtolnay/rust-toolchain@master
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         if: matrix.dist == 'sdist'
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.dist == 'sdist' && 'pypi-sdist' || format('pypi-wheels-{0}', matrix.os) }}
           path: dist
-      - name: Install into a fresh venv and exercise rgsafemath
+      - name: Install into a fresh environment per Python version and exercise rgsafemath
         shell: bash
         env:
           DIST: ${{ matrix.dist }}
           PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+          PYTHONS: ${{ matrix.dist == 'sdist' && '3.12' || '3.10 3.13 3.14' }}
           VERSION: ${{ needs.versions.outputs.version }}
         run: |
           set -euo pipefail
           work="$(mktemp -d)"
-          python -m venv "${work}/venv"
-          py="${work}/venv/bin/python"
-          if [ ! -x "${py}" ]; then
-            py="${work}/venv/Scripts/python.exe"
-          fi
-          if [ "${DIST}" = sdist ]; then
-            "${py}" -m pip install "dist/rgsafemath-${VERSION}.tar.gz"
-          else
-            "${py}" -m pip install --no-index --no-deps --only-binary :all: --find-links dist "rgsafemath==${VERSION}"
-            "${py}" -m pip install "numpy>=1.24"
-          fi
-          cd "${work}"
-          "${py}" - <<'PY'
+          cat > "${work}/smoke.py" <<'PY'
           import importlib.metadata
           import os
           from pathlib import Path
@@ -243,7 +233,23 @@ jobs:
           roots = rgsafemath.solve_quadratic_real(1.0, -3.0, 2.0)
           if abs(float(roots[0]) - 1.0) > 1e-12 or abs(float(roots[1]) - 2.0) > 1e-12:
               sys.exit(f"solve_quadratic_real -> {roots}")
+          print(f"Python {sys.version.split()[0]} passed")
           PY
+          for python in ${PYTHONS}; do
+            venv="${work}/${python}"
+            uv venv --python "${python}" "${venv}"
+            py="${venv}/bin/python"
+            if [ ! -x "${py}" ]; then
+              py="${venv}/Scripts/python.exe"
+            fi
+            if [ "${DIST}" = sdist ]; then
+              uv pip install --python "${py}" "dist/rgsafemath-${VERSION}.tar.gz"
+            else
+              uv pip install --python "${py}" --no-index --no-deps --only-binary :all: --find-links dist "rgsafemath==${VERSION}"
+              uv pip install --python "${py}" "numpy>=1.24"
+            fi
+            (cd "${work}" && "${py}" smoke.py)
+          done
 
   pyemscripten:
     name: Pyodide wheel (pyemscripten_2026_0)
@@ -251,31 +257,123 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.versions.outputs.sha }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-unknown-unknown,wasm32-unknown-emscripten
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: Build the wheel and compare it with the native build
         run: bash scripts/check_pyodide.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pypi-wheels-pyemscripten
           path: dist/*.whl
           if-no-files-found: error
 
+  cabi:
+    name: C ABI (${{ matrix.asset }})
+    needs: versions
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset: linux-aarch64
+          - os: macos-15
+            asset: macos-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.versions.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Bundle static and shared libraries, headers, and pkg-config
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p rgsafemath-capi
+          stage="release-assets"
+          mkdir -p "${stage}"
+          if [ -f target/release/librgsafemath.so ]; then
+            cp target/release/librgsafemath.so "${stage}/"
+          elif [ -f target/release/librgsafemath.dylib ]; then
+            cp target/release/librgsafemath.dylib "${stage}/"
+            install_name_tool -id @rpath/librgsafemath.dylib "${stage}/librgsafemath.dylib"
+          else
+            echo "::error::no shared library in target/release"
+            exit 1
+          fi
+          cp target/release/librgsafemath.a "${stage}/"
+          cp include/*.h* "${stage}/"
+          python3 - <<'PY'
+          import platform
+          import tomllib
+          from pathlib import Path
+
+          ver = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          libs_private = "-lm" if platform.system() == "Darwin" else "-lm -ldl -lpthread"
+
+          def var(name: str) -> str:
+              return "$" + "{" + name + "}"
+
+          lines = [
+              f"prefix={var('pcfiledir')}",
+              f"libdir={var('prefix')}",
+              f"includedir={var('prefix')}",
+              "",
+              "Name: rgsafemath",
+              "Description: Certified IEEE-754 numerical kernels",
+              f"Version: {ver}",
+              f"Libs: -L{var('libdir')} -lrgsafemath",
+              f"Libs.private: {libs_private}",
+              f"Cflags: -I{var('includedir')}",
+              "",
+          ]
+          Path("release-assets/rgsafemath.pc").write_text("\n".join(lines), encoding="utf-8")
+          PY
+          tar -czf "rgsafemath-${{ matrix.asset }}.tar.gz" -C "${stage}" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cabi-${{ matrix.asset }}
+          path: rgsafemath-${{ matrix.asset }}.tar.gz
+          if-no-files-found: error
+
+  crates:
+    name: Package the crates
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.versions.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Build rgsafemath-core from its package and list the files of the others
+        run: |
+          cargo package --locked -p rgsafemath-core
+          cargo package --locked --no-verify --workspace
+
   publish:
     name: Publish to PyPI
-    needs: [versions, wheels, sdist, smoke, pyemscripten]
+    needs: [versions, wheels, sdist, smoke, pyemscripten, cabi, crates]
     if: needs.versions.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -284,12 +382,71 @@ jobs:
       actions: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pypi-*
           path: dist
           merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           skip-existing: true
           password: ${{ secrets.PYPI_API_TOKEN }}
+
+  crates-io:
+    name: Publish to crates.io
+    needs: [versions, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: write
+    steps:
+      # crates.io trusts publish.yml by its name, so the upload has to run there.
+      - name: Start publish.yml for the tag and wait for its result
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          TAG: ${{ needs.versions.outputs.tag }}
+        run: |
+          set -euo pipefail
+          api="repos/${GITHUB_REPOSITORY}/actions"
+          run="$(gh api -H "X-GitHub-Api-Version: 2026-03-10" "${api}/workflows/publish.yml/dispatches" \
+            -f ref="${REF_NAME}" -f "inputs[tag]=${TAG}" --jq .workflow_run_id)"
+          echo "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run}"
+          state=""
+          until [ "${state%% *}" = completed ]; do
+            sleep 15
+            state="$(gh api "${api}/runs/${run}" --jq '"\(.status) \(.conclusion)"' || true)"
+          done
+          echo "${state}"
+          [ "${state}" = "completed success" ]
+
+  github-release:
+    name: Create the GitHub Release
+    needs: [versions, cabi, crates-io]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cabi-*
+          path: artifacts
+          merge-multiple: true
+      - name: Create the release with the C ABI archives
+        shell: bash
+        working-directory: artifacts
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.versions.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" > /dev/null 2>&1; then
+            echo "The release ${TAG} exists, and its archives stay as they are."
+            exit 0
+          fi
+          sha256sum *.tar.gz | sort -k2 > SHA256SUMS.txt
+          gh release create "${TAG}" --verify-tag --generate-notes *.tar.gz SHA256SUMS.txt

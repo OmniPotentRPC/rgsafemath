@@ -1,25 +1,82 @@
 #+TITLE: Guarding against floating-point contraction
 
-Error-free transformations rely on IEEE-754 nearest-even at every add and mul.
-This covers =two_sum=, Veltkamp--Dekker =two_prod=, and =exact_fma_ro=.
-The =exact_fma_ro= path uses the Boldo--Melquiond round-to-odd algorithm.
-Aggressive compiler flags such as =-ffp-contract=fast= or =-ffast-math= fuse
-=a * b - p= into a single FMA instruction or algebraically simplify
-=(a + b) - a= into =b=, silently destroying the error term.
+An error-free transformation returns a sum or a product together with its
+rounding error.
+It needs each addition and each multiplication to round once, to nearest, ties
+to even.
+Such functions are =two_sum=, the Veltkamp--Dekker =two_prod=, and
+=exact_fma_ro=, which rounds to odd after Boldo and Melquiond.
+Compiler flags can break them without a warning.
 
-* Built-in protection in rgsafemath
+* What the flags do
 
-1. *Rust core:* Rust never performs implicit FP contraction and emits explicit
-   SIMD FMA intrinsics only where mathematically exact (=two_prod_fma=).
-2. *C++20 header:* =include/rgsafemath.hpp= guards every inline EFT helper.
-   Clang uses function-scoped =#pragma clang fp contract(off)=.
-   GCC and MSVC use a zero-instruction register barrier
-   (=rgsafemath::detail::round_barrier=) so =-O3= inlining stays on.
-   No file-scope pragma leaks into consumer translation units.
-   CI verifies the header under =-O3 -ffp-contract=fast=.
-3. *Runtime CI sentinel:* call =verify_no_fp_contraction()= in Rust and Python.
-   Fortran uses the same name.
-   C and C++ call =rgsafemath_verify_no_fp_contraction()=.
-   Run it in every downstream test suite.
-   It confirms exact invariants for =two_sum=, =two_prod=, and =two_prod_fma=.
-   It also checks =exact_fma_ro=, =sum2=, and =dot2=.
+Contraction fuses =a * b - p= into one FMA instruction, which rounds once.
+GCC does this by default for C++, and for C unless a flag such as =-std=c11=
+asks for the standard.
+Clang does it by default within one expression.
+With =-ffp-contract=fast= it also looks across statements, and ignores the
+pragmas against it.
+The CPU that you compile for needs an FMA instruction, so that the flag
+=-march=native= can change results.
+
+=-ffast-math=, =-Ofast= and =-funsafe-math-optimizations= go further.
+They allow the compiler to simplify =(a + b) - a= to =b=, and the error term is
+gone.
+
+* What the library does
+
+1. *Compiled library:* your flags do not reach it.
+   Rust fuses nothing on its own.
+   The kernels call an FMA instruction only where they want one, as in
+   =two_prod_fma=.
+2. *C++ headers:* the compiler builds the inline functions of
+   =rgsafemath.hpp= and =rgsafemath_eigen.hpp= with your flags.
+   There =rgsafemath::detail::round_barrier= stands behind each operation that
+   must not be fused.
+   With GCC and Clang on x86-64 and on 64-bit Arm it is an empty assembly
+   statement.
+   It takes no instruction, and the functions are still inlined.
+   On other targets the number goes through a =volatile= variable.
+   Clang also reads =#pragma clang fp contract(off)= inside these functions.
+   No pragma reaches your own code.
+   Other compilers, such as MSVC, get no barrier, so turn contraction off there.
+3. *Highway kernels:* compile =integrations/highway/rgsafemath_highway.cc= with
+   =-ffp-contract=off=, as CMake and Meson do.
+
+This table says which inline functions keep their bits.
+It holds for GCC 11 to 16 and Clang 14 to 24 on x86-64, with and without AVX2
+and AVX-512:
+
+| Inline functions of the C++ headers | contraction | =-ffast-math= |
+|-------------------------------------+-------------+---------------|
+| =two_sum_inline=, =two_prod_fma_inline=, =Sum2= | same bits | other bits |
+| =dot2_rows=, =blue_norm2_rows=, stencils | same bits | other bits |
+| =dd64= and =Interval= of =rgsafemath_eigen.hpp= | same bits | other bits |
+| =dot_plain_simd=, =norm2_plain=, =dot_plain_unguarded3=, =norm2_plain_unguarded3= | other bits | other bits |
+
+The functions in the last row are ordinary sums.
+They promise no error term and no particular bits.
+For the others, compile without =-ffast-math=, =-Ofast= and
+=-funsafe-math-optimizations=, or call the functions of the C library.
+
+* How to check a build
+
+=verify_no_fp_contraction()= in Rust, Python and Fortran tests the compiled
+library.
+In C and C++ it is =rgsafemath_verify_no_fp_contraction()=.
+It compares =two_sum=, =two_prod=, =two_prod_fma=, =exact_fma_ro=, =sum2= and
+=dot2= with known results.
+Run it once in the tests of your program.
+
+It does not see the flags of your own files.
+This test does:
+
+#+begin_src cpp
+#include "rgsafemath.hpp"
+
+bool flags_keep_error_terms() {
+    volatile double big = 1.0, small = 0x1p-60;
+    const auto [sum, error] = rgsafemath::two_sum_inline(big, small);
+    return sum == 1.0 && error == 0x1p-60;
+}
+#+end_src

@@ -30,9 +30,29 @@
 //! then it is widened too. Products, sums, reciprocals, and
 //! square roots then round away from the interior. A NaN bound becomes
 //! [`GoalCertError::NonFinite`]. An infinite width is returned and stays unfinished.
+//!
+//! # The noise floor
+//!
+//! The intervals are right only if `K >= D`, so if no eigenvalue of `K - D` is negative. Each call
+//! looks for a vector that refutes this. It tries the unit vectors and the columns of `X`, which
+//! are rich in the eigenvectors of `K` with small eigenvalues. A floor that is refuted gives
+//! [`GoalCertError::InvalidNoiseFloor`]. One that passes is not proven.
+//!
+//! For `K = K_0 + N` with a covariance matrix `K_0` and the noise `N`, the floor `N` itself can be
+//! wrong, because `K_0` and the sum are rounded. A value can then lie outside of its interval by a
+//! small part of the width. If the entries of `K` are right to a few units of roundoff `u`, a floor
+//! that is lower than `N` by a few `n u` times the largest of them has no such fault. The
+//! intervals are almost the same. [`crate::proves_positive_definite`] proves a floor `s I` with the
+//! shift `-s`, and any other one if it gets `K` with a diagonal from which the floor is
+//! subtracted.
+//!
+//! A matrix `K` that is not symmetric stands for `(K + K^T) / 2`, and what differs in `K X` widens
+//! the intervals.
 
 use crate::cert::decode_f64;
 use crate::eft::{dot2, gemv_dot2_colmajor};
+use crate::eig_cert::{add_skew, is_symmetric};
+use crate::environment::in_default;
 use crate::exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
 use alloc::{vec, vec::Vec};
 
@@ -41,7 +61,8 @@ use alloc::{vec, vec::Vec};
 pub enum GoalCertError {
     /// Matrix or vector dimension mismatch.
     Shape,
-    /// Non-positive or non-finite noise diagonal entry `d_i <= 0`.
+    /// An entry of the noise floor is not finite and positive, or a vector proves that `K - D` has
+    /// a negative eigenvalue.
     InvalidNoiseFloor,
     /// Non-finite matrix, RHS, or iterate entry.
     NonFinite,
@@ -54,9 +75,9 @@ impl core::fmt::Display for GoalCertError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Shape => f.write_str("incompatible dimensions for goal-certified posterior"),
-            Self::InvalidNoiseFloor => {
-                f.write_str("noise floor diagonal must be strictly positive and finite")
-            }
+            Self::InvalidNoiseFloor => f.write_str(
+                "noise floor must be positive, finite and nowhere above the covariance matrix",
+            ),
             Self::NonFinite => f.write_str("goal-certified posterior requires finite inputs"),
             Self::PivotBreakdown(idx) => f.write_fmt(format_args!(
                 "coarse factor pivot breakdown at column {idx}"
@@ -156,24 +177,82 @@ impl GoalCertResult {
     }
 }
 
+/// What is known about `K` and its noise floor `D` before `X` is.
+struct Floor<'a> {
+    d: &'a [f64],
+    /// Bounds of each `1 / d_i` from below and from above.
+    inverse: [Vec<f64>; 2],
+    /// Whether `K` is symmetric.
+    symmetric: bool,
+}
+
+impl<'a> Floor<'a> {
+    fn new(k_mat: &[f64], d: &'a [f64]) -> Result<Self, GoalCertError> {
+        if d.iter().any(|&d| !d.is_finite() || d <= 0.0) {
+            return Err(GoalCertError::InvalidNoiseFloor);
+        }
+        Ok(Self {
+            d,
+            inverse: [inv_down, inv_up].map(|bound| d.iter().map(|&d| bound(d)).collect()),
+            symmetric: is_symmetric(k_mat, d.len()),
+        })
+    }
+
+    /// Whether `x` proves that `K - D` has a negative eigenvalue. `x^T K x` is `x^T b - x^T r`, and
+    /// both are given in bounds.
+    fn is_refuted(&self, x: &[f64], xb: (f64, f64), xr: (f64, f64)) -> bool {
+        let mut least = 0.0;
+        for (&x, &d) in x.iter().zip(self.d) {
+            least = add_down(least, mul_down(d, mul_down(x, x)));
+        }
+        add_up(xb.1, -xr.0) < least
+    }
+}
+
+/// `k_mat` can have its entries by rows or by columns.
 #[inline]
 fn eval_bounds_from_cols<'a>(
-    m_rhs: usize,
-    noise_floor: &[f64],
+    k_mat: &[f64],
+    floor: &Floor<'_>,
     k_star_diag: &[f64],
     b_col: impl Fn(usize) -> &'a [f64],
     x_col: impl Fn(usize) -> &'a [f64],
     r_col: impl Fn(usize) -> &'a [f64],
     exact_zeros: &[bool],
 ) -> Result<GoalCertResult, GoalCertError> {
+    let (n, m_rhs) = (floor.d.len(), exact_zeros.len());
     let q = m_rhs - 1;
+    if (0..n).any(|i| k_mat[i * n + i] < floor.d[i]) {
+        return Err(GoalCertError::InvalidNoiseFloor);
+    }
+    let mut skew = Vec::new();
+    if !floor.symmetric {
+        skew.resize(n * m_rhs, 0.0);
+        for (c, skew) in skew.chunks_exact_mut(n).enumerate() {
+            add_skew(k_mat, x_col(c), 0.5, skew);
+        }
+        if skew.contains(&f64::INFINITY) {
+            return Err(GoalCertError::NonFinite);
+        }
+    }
     let r_col = |c: usize| Residual {
         rounded: r_col(c),
         exact_zeros: exact_zeros[c],
+        skew: skew.get(c * n..(c + 1) * n),
     };
+    // `x^T b` and `x^T r` of each column.
+    let mut forms = Vec::with_capacity(m_rhs);
+    for c in 0..m_rhs {
+        let x = x_col(c);
+        let form = [dot_bounds(b_col(c), x), dot_xr(x, r_col(c))];
+        if floor.is_refuted(x, form[0], form[1]) {
+            return Err(GoalCertError::InvalidNoiseFloor);
+        }
+        forms.push(form);
+    }
     let mut u_diag = vec![0.0f64; m_rhs];
     for (c, slot) in u_diag.iter_mut().enumerate().take(m_rhs) {
-        *slot = gram_up(r_col(c), noise_floor);
+        *slot = gram_up(r_col(c), floor);
     }
 
     let mut mean_center = Vec::with_capacity(q);
@@ -195,9 +274,9 @@ fn eval_bounds_from_cols<'a>(
             sum_b(dot_bounds(b0, xc), dot_xr(x0, rc)),
             sum_b(dot_bounds(bc, x0), dot_xr(xc, r0)),
         ));
-        let u_0j = cross_bounds(r0, rc, noise_floor);
+        let u_0j = cross_bounds(r0, rc, floor);
         let u_jj = u_diag[col];
-        let t_jj = sum_b(dot_bounds(bc, xc), dot_xr(xc, rc));
+        let t_jj = sum_b(forms[col][0], forms[col][1]);
         let rad = radius_up(u_diag[0], u_jj);
         let mean_lo = add_down(add_down(t_0j.0, half_down(u_0j.0)), -rad);
         let mean_hi = add_up(add_up(t_0j.1, half_up(u_0j.1)), rad);
@@ -240,7 +319,8 @@ fn eval_bounds_from_cols<'a>(
 /// - `k_mat`: `n x n` symmetric covariance matrix `K`
 /// - `b_mat`: `n x m_rhs` RHS matrix `[y, k_*1, ..., k_*q]` (`m_rhs = q + 1 >= 2`)
 /// - `x_mat`: `n x m_rhs` approximate solution matrix `X`
-/// - `noise_floor`: length-`n` strictly positive diagonal lower bound `d_i`
+/// - `noise_floor`: length-`n` strictly positive diagonal lower bound `d_i`. The module
+///   documentation tells how to choose it
 /// - `k_star_diag`: length-`q` prior query self-covariances `k_{**,j}`
 pub fn goal_cert_gp_posterior(
     k_mat: &[f64],
@@ -269,15 +349,27 @@ pub fn goal_cert_gp_posterior(
     {
         return Err(GoalCertError::Shape);
     }
-    if noise_floor.iter().any(|&d| !d.is_finite() || d <= 0.0) {
-        return Err(GoalCertError::InvalidNoiseFloor);
-    }
+    in_default(|| {
+        let floor = Floor::new(k_mat, noise_floor)?;
+        posterior(k_mat, b_mat, x_mat, &floor, k_star_diag, n, m_rhs)
+    })
+}
+
+fn posterior(
+    k_mat: &[f64],
+    b_mat: &[f64],
+    x_mat: &[f64],
+    floor: &Floor<'_>,
+    k_star_diag: &[f64],
+    n: usize,
+    m_rhs: usize,
+) -> Result<GoalCertResult, GoalCertError> {
     if k_star_diag.iter().any(|&v| !v.is_finite()) {
         return Err(GoalCertError::NonFinite);
     }
 
     // 1. Exact single-rounding residual R = B - K X (row-major n x m_rhs).
-    let mut residual = vec![0.0f64; nm];
+    let mut residual = vec![0.0f64; n * m_rhs];
     gemm_exact_residual(k_mat, x_mat, b_mat, n, n, m_rhs, &mut residual).map_err(|e| match e {
         DenseResidualError::Shape => GoalCertError::Shape,
         DenseResidualError::NonFinite => GoalCertError::NonFinite,
@@ -310,8 +402,8 @@ pub fn goal_cert_gp_posterior(
     });
 
     let mut res = eval_bounds_from_cols(
-        m_rhs,
-        noise_floor,
+        k_mat,
+        floor,
         k_star_diag,
         |c| &b_cols[c],
         |c| &x_cols[c],
@@ -329,7 +421,8 @@ pub fn goal_cert_gp_posterior(
 /// - `k_mat_cm`: `n x n` symmetric covariance matrix `K`
 /// - `b_mat_cm`: `n x m_rhs` RHS matrix `[y, k_*1, ..., k_*q]` (`m_rhs = q + 1 >= 2`)
 /// - `x_mat_cm`: `n x m_rhs` approximate solution matrix `X`
-/// - `noise_floor`: length-`n` strictly positive diagonal lower bound `d_i`
+/// - `noise_floor`: length-`n` strictly positive diagonal lower bound `d_i`. The module
+///   documentation tells how to choose it
 /// - `k_star_diag`: length-`q` prior query self-covariances `k_{**,j}`
 ///
 /// The returned `GoalCertResult::residual` is column-major `n x m_rhs`.
@@ -360,15 +453,27 @@ pub fn goal_cert_gp_posterior_colmajor(
     {
         return Err(GoalCertError::Shape);
     }
-    if noise_floor.iter().any(|&d| !d.is_finite() || d <= 0.0) {
-        return Err(GoalCertError::InvalidNoiseFloor);
-    }
+    in_default(|| {
+        let floor = Floor::new(k_mat_cm, noise_floor)?;
+        posterior_colmajor(k_mat_cm, b_mat_cm, x_mat_cm, &floor, k_star_diag, n, m_rhs)
+    })
+}
+
+fn posterior_colmajor(
+    k_mat_cm: &[f64],
+    b_mat_cm: &[f64],
+    x_mat_cm: &[f64],
+    floor: &Floor<'_>,
+    k_star_diag: &[f64],
+    n: usize,
+    m_rhs: usize,
+) -> Result<GoalCertResult, GoalCertError> {
     if k_star_diag.iter().any(|&v| !v.is_finite()) {
         return Err(GoalCertError::NonFinite);
     }
 
     // 1. Exact single-rounding column-major residual R = B - K X via transpose duality.
-    let mut residual_cm = vec![0.0f64; nm];
+    let mut residual_cm = vec![0.0f64; n * m_rhs];
     gemm_exact_residual_colmajor(k_mat_cm, x_mat_cm, b_mat_cm, n, n, m_rhs, &mut residual_cm)
         .map_err(|e| match e {
             DenseResidualError::Shape => GoalCertError::Shape,
@@ -388,8 +493,8 @@ pub fn goal_cert_gp_posterior_colmajor(
 
     // 2. Borrow contiguous columns directly (zero transpose copies!).
     let mut res = eval_bounds_from_cols(
-        m_rhs,
-        noise_floor,
+        k_mat_cm,
+        floor,
         k_star_diag,
         |c| &b_mat_cm[c * n..(c + 1) * n],
         |c| &x_mat_cm[c * n..(c + 1) * n],
@@ -414,6 +519,21 @@ struct Residual<'a> {
     rounded: &'a [f64],
     /// Every zero of the column is the exact residual, not one that underflowed.
     exact_zeros: bool,
+    /// For a `K` that is not symmetric, how far each entry can be from the residual of
+    /// `(K + K^T) / 2`.
+    skew: Option<&'a [f64]>,
+}
+
+impl Residual<'_> {
+    /// Encloses entry `i` of the residual of `(K + K^T) / 2`.
+    #[inline(always)]
+    fn of_symmetric_part(&self, i: usize) -> (f64, f64) {
+        let (lo, hi) = widen_rn(self.rounded[i], self.exact_zeros);
+        match self.skew {
+            Some(skew) => (add_down(lo, -skew[i]), add_up(hi, skew[i])),
+            None => (lo, hi),
+        }
+    }
 }
 
 /// Exponent of the lowest set bit of a finite number, or `None` for a zero.
@@ -513,7 +633,8 @@ fn add_up(a: f64, b: f64) -> f64 {
     if s == f64::NEG_INFINITY {
         return -f64::MAX;
     }
-    if e > 0.0 { next_up(s) } else { s }
+    // Next to the largest number, `e` can be a NaN.
+    if e <= 0.0 { s } else { next_up(s) }
 }
 #[inline(always)]
 fn add_down(a: f64, b: f64) -> f64 {
@@ -531,7 +652,7 @@ fn add_down(a: f64, b: f64) -> f64 {
     if s == f64::NEG_INFINITY {
         return s;
     }
-    if e < 0.0 { next_down(s) } else { s }
+    if e >= 0.0 { s } else { next_down(s) }
 }
 #[inline(always)]
 fn product_residual_trusted(a: f64, b: f64) -> bool {
@@ -784,8 +905,9 @@ fn scale_interval(lo: f64, hi: f64, inv_lo: f64, inv_hi: f64) -> (f64, f64) {
     };
     (tlo, thi)
 }
+/// Upper bound of `r^2 / d` for `r` in the interval, with an upper bound of `1 / d`.
 #[inline(always)]
-fn term_up_interval(lo: f64, hi: f64, d: f64) -> f64 {
+fn term_up_interval(lo: f64, hi: f64, inv: f64) -> f64 {
     let a = mul_up(lo, lo);
     let b = mul_up(hi, hi);
     let sq = if a > b { a } else { b };
@@ -795,22 +917,20 @@ fn term_up_interval(lo: f64, hi: f64, d: f64) -> f64 {
     if !sq.is_finite() {
         return f64::INFINITY;
     }
-    let inv = inv_up(d);
     if !inv.is_finite() {
         return f64::INFINITY;
     }
     mul_up(sq, inv)
 }
 #[inline(always)]
-fn gram_up_impl(r: Residual<'_>, d: &[f64]) -> f64 {
-    let exact_zeros = r.exact_zeros;
-    let r = r.rounded;
+fn gram_up_impl(r: Residual<'_>, floor: &Floor<'_>) -> f64 {
+    let (d, inverse) = (floor.d, &floor.inverse[1]);
     let mut s = 0.0;
     let mut zeros = 0u64;
     let mut d_min = f64::INFINITY;
-    for i in 0..r.len() {
-        if r[i] == 0.0 {
-            if exact_zeros {
+    for i in 0..d.len() {
+        if r.rounded[i] == 0.0 && r.skew.is_none() {
+            if r.exact_zeros {
                 continue;
             }
             zeros += 1;
@@ -819,8 +939,8 @@ fn gram_up_impl(r: Residual<'_>, d: &[f64]) -> f64 {
             }
             continue;
         }
-        let (lo, hi) = widen_rn(r[i], exact_zeros);
-        s = add_up(s, term_up_interval(lo, hi, d[i]));
+        let (lo, hi) = r.of_symmetric_part(i);
+        s = add_up(s, term_up_interval(lo, hi, inverse[i]));
     }
     if zeros > 0 {
         s = add_up(s, zero_residual_u_up(zeros, d_min));
@@ -829,17 +949,17 @@ fn gram_up_impl(r: Residual<'_>, d: &[f64]) -> f64 {
 }
 #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
 #[target_feature(enable = "fma")]
-unsafe fn gram_up_fma(r: Residual<'_>, d: &[f64]) -> f64 {
-    gram_up_impl(r, d)
+unsafe fn gram_up_fma(r: Residual<'_>, floor: &Floor<'_>) -> f64 {
+    gram_up_impl(r, floor)
 }
 #[inline]
-fn gram_up(r: Residual<'_>, d: &[f64]) -> f64 {
+fn gram_up(r: Residual<'_>, floor: &Floor<'_>) -> f64 {
     #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
     if std::is_x86_feature_detected!("fma") {
         // Safety: runtime check confirmed hardware FMA.
-        return unsafe { gram_up_fma(r, d) };
+        return unsafe { gram_up_fma(r, floor) };
     }
-    gram_up_impl(r, d)
+    gram_up_impl(r, floor)
 }
 /// Upper bound of `|r0 r1| / d` for rounded residuals, at least one of them zero, and whether a
 /// zero is exact. The division comes first, because `2^-1074 / d` can be large.
@@ -854,19 +974,19 @@ fn cross_zero_up((v0, exact0): (f64, bool), (v1, exact1): (f64, bool), d: f64) -
     mul_up(mul_up(other, inv_up(d)), f64::from_bits(1))
 }
 #[inline(always)]
-fn cross_bounds_impl(r0: Residual<'_>, r1: Residual<'_>, d: &[f64]) -> (f64, f64) {
+fn cross_bounds_impl(r0: Residual<'_>, r1: Residual<'_>, floor: &Floor<'_>) -> (f64, f64) {
     let mut lo = 0.0;
     let mut hi = 0.0;
-    for i in 0..d.len() {
+    for i in 0..floor.d.len() {
         let (v0, v1) = (r0.rounded[i], r1.rounded[i]);
-        if v0 == 0.0 || v1 == 0.0 {
-            let term = cross_zero_up((v0, r0.exact_zeros), (v1, r1.exact_zeros), d[i]);
+        if (v0 == 0.0 || v1 == 0.0) && r0.skew.is_none() {
+            let term = cross_zero_up((v0, r0.exact_zeros), (v1, r1.exact_zeros), floor.d[i]);
             lo = add_down(lo, -term);
             hi = add_up(hi, term);
             continue;
         }
-        let (a0, b0) = widen_rn(v0, r0.exact_zeros);
-        let (a1, b1) = widen_rn(v1, r1.exact_zeros);
+        let (a0, b0) = r0.of_symmetric_part(i);
+        let (a1, b1) = r1.of_symmetric_part(i);
         let mut plo = f64::INFINITY;
         let mut phi = f64::NEG_INFINITY;
         for &x in &[a0, b0] {
@@ -880,7 +1000,7 @@ fn cross_bounds_impl(r0: Residual<'_>, r1: Residual<'_>, d: &[f64]) -> (f64, f64
                 }
             }
         }
-        let (tlo, thi) = scale_interval(plo, phi, inv_down(d[i]), inv_up(d[i]));
+        let (tlo, thi) = scale_interval(plo, phi, floor.inverse[0][i], floor.inverse[1][i]);
         lo = add_down(lo, tlo);
         hi = add_up(hi, thi);
     }
@@ -888,17 +1008,17 @@ fn cross_bounds_impl(r0: Residual<'_>, r1: Residual<'_>, d: &[f64]) -> (f64, f64
 }
 #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
 #[target_feature(enable = "fma")]
-unsafe fn cross_bounds_fma(r0: Residual<'_>, r1: Residual<'_>, d: &[f64]) -> (f64, f64) {
-    cross_bounds_impl(r0, r1, d)
+unsafe fn cross_bounds_fma(r0: Residual<'_>, r1: Residual<'_>, floor: &Floor<'_>) -> (f64, f64) {
+    cross_bounds_impl(r0, r1, floor)
 }
 #[inline]
-fn cross_bounds(r0: Residual<'_>, r1: Residual<'_>, d: &[f64]) -> (f64, f64) {
+fn cross_bounds(r0: Residual<'_>, r1: Residual<'_>, floor: &Floor<'_>) -> (f64, f64) {
     #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
     if std::is_x86_feature_detected!("fma") {
         // Safety: runtime check confirmed hardware FMA.
-        return unsafe { cross_bounds_fma(r0, r1, d) };
+        return unsafe { cross_bounds_fma(r0, r1, floor) };
     }
-    cross_bounds_impl(r0, r1, d)
+    cross_bounds_impl(r0, r1, floor)
 }
 #[inline(always)]
 fn dot_bounds_impl(a: &[f64], b: &[f64]) -> (f64, f64) {
@@ -1104,7 +1224,8 @@ fn first_pivot_breakdown(l_mat: &[f64], n: usize) -> Result<(), GoalCertError> {
 /// returns [`GoalCertError::PivotBreakdown`] and does not run PCG.
 ///
 /// `sigma2` is the per-row Loewner floor `D = diag(sigma2)` with every entry
-/// strictly positive and at most the diagonal noise that was added to `K`.
+/// strictly positive. It has to be a little lower than the diagonal noise that
+/// was added to `K`, see the module documentation.
 /// The exact residual `R = B - K X` is recomputed with
 /// [`gemm_exact_residual`] before each stopping decision. A column is updated
 /// only while it is unfinished; column 0 is updated only while some mean
@@ -1139,113 +1260,116 @@ pub fn goal_cert_pcg_refine(
     {
         return Err(GoalCertError::Shape);
     }
-    if !tau_mu.is_finite() || !tau_var.is_finite() || tau_mu < 0.0 || tau_var < 0.0 {
-        return Err(GoalCertError::NonFinite);
-    }
-    first_pivot_breakdown(l_mat, n)?;
-
-    let mut x = vec![0.0; nm];
-    let all_on = vec![true; m_rhs];
-    llt_apply(l_mat, b_mat, n, m_rhs, &all_on, &mut x)?;
-
-    let mut p = vec![0.0; nm];
-    let mut z = vec![0.0; nm];
-    let mut q_mat = vec![0.0; nm];
-    let mut working_r = vec![0.0; nm];
-    let mut rz = vec![0.0; m_rhs];
-    let mut have_dir = vec![false; m_rhs];
-    let mut rounds_used = 0usize;
-    let mut column_updates = 0usize;
-
-    let refined = loop {
-        let cert = goal_cert_gp_posterior(k_mat, b_mat, &x, sigma2, k_star_star, n, m_rhs)?;
-        let active = selective_active(&cert, tau_mu, tau_var);
-        let n_active = active.iter().filter(|flag| **flag).count();
-        if n_active == 0 {
-            break GoalCertRefineResult {
-                bounds: cert,
-                rounds_used,
-                column_updates,
-                converged: true,
-            };
+    in_default(|| {
+        if !tau_mu.is_finite() || !tau_var.is_finite() || tau_mu < 0.0 || tau_var < 0.0 {
+            return Err(GoalCertError::NonFinite);
         }
-        if rounds_used >= max_rounds {
-            break GoalCertRefineResult {
-                bounds: cert,
-                rounds_used,
-                column_updates,
-                converged: false,
-            };
-        }
-        let mut need_init = vec![false; m_rhs];
-        let mut any_init = false;
-        for col in 0..m_rhs {
-            if active[col] && !have_dir[col] {
-                need_init[col] = true;
-                any_init = true;
-                for i in 0..n {
-                    working_r[i * m_rhs + col] = cert.residual[i * m_rhs + col];
+        first_pivot_breakdown(l_mat, n)?;
+        let floor = Floor::new(k_mat, sigma2)?;
+
+        let mut x = vec![0.0; nm];
+        let all_on = vec![true; m_rhs];
+        llt_apply(l_mat, b_mat, n, m_rhs, &all_on, &mut x)?;
+
+        let mut p = vec![0.0; nm];
+        let mut z = vec![0.0; nm];
+        let mut q_mat = vec![0.0; nm];
+        let mut working_r = vec![0.0; nm];
+        let mut rz = vec![0.0; m_rhs];
+        let mut have_dir = vec![false; m_rhs];
+        let mut rounds_used = 0usize;
+        let mut column_updates = 0usize;
+
+        let refined = loop {
+            let cert = posterior(k_mat, b_mat, &x, &floor, k_star_star, n, m_rhs)?;
+            let active = selective_active(&cert, tau_mu, tau_var);
+            let n_active = active.iter().filter(|flag| **flag).count();
+            if n_active == 0 {
+                break GoalCertRefineResult {
+                    bounds: cert,
+                    rounds_used,
+                    column_updates,
+                    converged: true,
+                };
+            }
+            if rounds_used >= max_rounds {
+                break GoalCertRefineResult {
+                    bounds: cert,
+                    rounds_used,
+                    column_updates,
+                    converged: false,
+                };
+            }
+            let mut need_init = vec![false; m_rhs];
+            let mut any_init = false;
+            for col in 0..m_rhs {
+                if active[col] && !have_dir[col] {
+                    need_init[col] = true;
+                    any_init = true;
+                    for i in 0..n {
+                        working_r[i * m_rhs + col] = cert.residual[i * m_rhs + col];
+                    }
                 }
             }
-        }
-        if any_init {
-            llt_apply(l_mat, &working_r, n, m_rhs, &need_init, &mut z)?;
+            if any_init {
+                llt_apply(l_mat, &working_r, n, m_rhs, &need_init, &mut z)?;
+                for col in 0..m_rhs {
+                    if !need_init[col] {
+                        continue;
+                    }
+                    for i in 0..n {
+                        p[i * m_rhs + col] = z[i * m_rhs + col];
+                    }
+                    rz[col] = column_dot(&working_r, &z, n, m_rhs, col);
+                    have_dir[col] = true;
+                }
+            }
+
+            matvec_active(k_mat, &p, &mut q_mat, n, m_rhs, &active);
             for col in 0..m_rhs {
-                if !need_init[col] {
+                if !active[col] {
                     continue;
                 }
-                for i in 0..n {
-                    p[i * m_rhs + col] = z[i * m_rhs + col];
+                let pq = column_dot(&p, &q_mat, n, m_rhs, col);
+                let alpha = if pq > 0.0 && rz[col].is_finite() {
+                    rz[col] / pq
+                } else {
+                    0.0
+                };
+                if !alpha.is_finite() {
+                    return Err(GoalCertError::NonFinite);
                 }
-                rz[col] = column_dot(&working_r, &z, n, m_rhs, col);
-                have_dir[col] = true;
+                for i in 0..n {
+                    let idx = i * m_rhs + col;
+                    x[idx] += alpha * p[idx];
+                    working_r[idx] -= alpha * q_mat[idx];
+                }
+                column_updates += 1;
             }
-        }
-
-        matvec_active(k_mat, &p, &mut q_mat, n, m_rhs, &active);
-        for col in 0..m_rhs {
-            if !active[col] {
-                continue;
+            llt_apply(l_mat, &working_r, n, m_rhs, &active, &mut z)?;
+            for col in 0..m_rhs {
+                if !active[col] {
+                    continue;
+                }
+                let rz_new = column_dot(&working_r, &z, n, m_rhs, col);
+                let beta = if rz[col] != 0.0 && rz[col].is_finite() {
+                    rz_new / rz[col]
+                } else {
+                    0.0
+                };
+                if !beta.is_finite() {
+                    return Err(GoalCertError::NonFinite);
+                }
+                for i in 0..n {
+                    let idx = i * m_rhs + col;
+                    p[idx] = z[idx] + beta * p[idx];
+                }
+                rz[col] = rz_new;
             }
-            let pq = column_dot(&p, &q_mat, n, m_rhs, col);
-            let alpha = if pq > 0.0 && rz[col].is_finite() {
-                rz[col] / pq
-            } else {
-                0.0
-            };
-            if !alpha.is_finite() {
-                return Err(GoalCertError::NonFinite);
-            }
-            for i in 0..n {
-                let idx = i * m_rhs + col;
-                x[idx] += alpha * p[idx];
-                working_r[idx] -= alpha * q_mat[idx];
-            }
-            column_updates += 1;
-        }
-        llt_apply(l_mat, &working_r, n, m_rhs, &active, &mut z)?;
-        for col in 0..m_rhs {
-            if !active[col] {
-                continue;
-            }
-            let rz_new = column_dot(&working_r, &z, n, m_rhs, col);
-            let beta = if rz[col] != 0.0 && rz[col].is_finite() {
-                rz_new / rz[col]
-            } else {
-                0.0
-            };
-            if !beta.is_finite() {
-                return Err(GoalCertError::NonFinite);
-            }
-            for i in 0..n {
-                let idx = i * m_rhs + col;
-                p[idx] = z[idx] + beta * p[idx];
-            }
-            rz[col] = rz_new;
-        }
-        rounds_used += 1;
-    };
-    Ok(refined)
+            rounds_used += 1;
+        };
+        Ok(refined)
+    })
 }
 
 /// Apply `M^{-1} = (L L^T)^{-1}` to the active columns of a **column-major** RHS,
@@ -1354,123 +1478,127 @@ pub fn goal_cert_pcg_refine_colmajor(
     {
         return Err(GoalCertError::Shape);
     }
-    if !tau_mu.is_finite() || !tau_var.is_finite() || tau_mu < 0.0 || tau_var < 0.0 {
-        return Err(GoalCertError::NonFinite);
-    }
-    first_pivot_breakdown(l_mat_cm, n)?;
-
-    let mut x = vec![0.0; nm];
-    let all_on = vec![true; m_rhs];
-    llt_apply_cm(l_mat_cm, b_mat_cm, n, m_rhs, &all_on, &mut x)?;
-
-    let mut p = vec![0.0; nm];
-    let mut z = vec![0.0; nm];
-    let mut q_mat = vec![0.0; nm];
-    let mut working_r = vec![0.0; nm];
-    let mut rz = vec![0.0; m_rhs];
-    let mut have_dir = vec![false; m_rhs];
-    let mut rounds_used = 0usize;
-    let mut column_updates = 0usize;
-
-    let refined = loop {
-        let cert =
-            goal_cert_gp_posterior_colmajor(k_mat_cm, b_mat_cm, &x, sigma2, k_star_star, n, m_rhs)?;
-        let active = selective_active(&cert, tau_mu, tau_var);
-        let n_active = active.iter().filter(|flag| **flag).count();
-        if n_active == 0 {
-            break GoalCertRefineResult {
-                bounds: cert,
-                rounds_used,
-                column_updates,
-                converged: true,
-            };
+    in_default(|| {
+        if !tau_mu.is_finite() || !tau_var.is_finite() || tau_mu < 0.0 || tau_var < 0.0 {
+            return Err(GoalCertError::NonFinite);
         }
-        if rounds_used >= max_rounds {
-            break GoalCertRefineResult {
-                bounds: cert,
-                rounds_used,
-                column_updates,
-                converged: false,
-            };
-        }
-        let mut need_init = vec![false; m_rhs];
-        let mut any_init = false;
-        for col in 0..m_rhs {
-            if active[col] && !have_dir[col] {
-                need_init[col] = true;
-                any_init = true;
-                working_r[col * n..(col + 1) * n]
-                    .copy_from_slice(&cert.residual[col * n..(col + 1) * n]);
+        first_pivot_breakdown(l_mat_cm, n)?;
+        let floor = Floor::new(k_mat_cm, sigma2)?;
+
+        let mut x = vec![0.0; nm];
+        let all_on = vec![true; m_rhs];
+        llt_apply_cm(l_mat_cm, b_mat_cm, n, m_rhs, &all_on, &mut x)?;
+
+        let mut p = vec![0.0; nm];
+        let mut z = vec![0.0; nm];
+        let mut q_mat = vec![0.0; nm];
+        let mut working_r = vec![0.0; nm];
+        let mut rz = vec![0.0; m_rhs];
+        let mut have_dir = vec![false; m_rhs];
+        let mut rounds_used = 0usize;
+        let mut column_updates = 0usize;
+
+        let refined = loop {
+            let cert = posterior_colmajor(k_mat_cm, b_mat_cm, &x, &floor, k_star_star, n, m_rhs)?;
+            let active = selective_active(&cert, tau_mu, tau_var);
+            let n_active = active.iter().filter(|flag| **flag).count();
+            if n_active == 0 {
+                break GoalCertRefineResult {
+                    bounds: cert,
+                    rounds_used,
+                    column_updates,
+                    converged: true,
+                };
             }
-        }
-        if any_init {
-            llt_apply_cm(l_mat_cm, &working_r, n, m_rhs, &need_init, &mut z)?;
+            if rounds_used >= max_rounds {
+                break GoalCertRefineResult {
+                    bounds: cert,
+                    rounds_used,
+                    column_updates,
+                    converged: false,
+                };
+            }
+            let mut need_init = vec![false; m_rhs];
+            let mut any_init = false;
             for col in 0..m_rhs {
-                if !need_init[col] {
+                if active[col] && !have_dir[col] {
+                    need_init[col] = true;
+                    any_init = true;
+                    working_r[col * n..(col + 1) * n]
+                        .copy_from_slice(&cert.residual[col * n..(col + 1) * n]);
+                }
+            }
+            if any_init {
+                llt_apply_cm(l_mat_cm, &working_r, n, m_rhs, &need_init, &mut z)?;
+                for col in 0..m_rhs {
+                    if !need_init[col] {
+                        continue;
+                    }
+                    let r_col = &working_r[col * n..(col + 1) * n];
+                    let z_col = &z[col * n..(col + 1) * n];
+                    p[col * n..(col + 1) * n].copy_from_slice(z_col);
+                    rz[col] = dot2(r_col, z_col);
+                    have_dir[col] = true;
+                }
+            }
+
+            matvec_active_cm(k_mat_cm, &p, &mut q_mat, n, m_rhs, &active);
+            for col in 0..m_rhs {
+                if !active[col] {
+                    continue;
+                }
+                let p_col = &p[col * n..(col + 1) * n];
+                let q_col = &q_mat[col * n..(col + 1) * n];
+                let pq = dot2(p_col, q_col);
+                let alpha = if pq > 0.0 && rz[col].is_finite() {
+                    rz[col] / pq
+                } else {
+                    0.0
+                };
+                if !alpha.is_finite() {
+                    return Err(GoalCertError::NonFinite);
+                }
+                let x_col = &mut x[col * n..(col + 1) * n];
+                let r_col = &mut working_r[col * n..(col + 1) * n];
+                for i in 0..n {
+                    x_col[i] += alpha * p_col[i];
+                    r_col[i] -= alpha * q_col[i];
+                }
+                column_updates += 1;
+            }
+            llt_apply_cm(l_mat_cm, &working_r, n, m_rhs, &active, &mut z)?;
+            for col in 0..m_rhs {
+                if !active[col] {
                     continue;
                 }
                 let r_col = &working_r[col * n..(col + 1) * n];
                 let z_col = &z[col * n..(col + 1) * n];
-                p[col * n..(col + 1) * n].copy_from_slice(z_col);
-                rz[col] = dot2(r_col, z_col);
-                have_dir[col] = true;
+                let rz_new = dot2(r_col, z_col);
+                let beta = if rz[col] != 0.0 && rz[col].is_finite() {
+                    rz_new / rz[col]
+                } else {
+                    0.0
+                };
+                if !beta.is_finite() {
+                    return Err(GoalCertError::NonFinite);
+                }
+                let p_col = &mut p[col * n..(col + 1) * n];
+                for i in 0..n {
+                    p_col[i] = z_col[i] + beta * p_col[i];
+                }
+                rz[col] = rz_new;
             }
-        }
-
-        matvec_active_cm(k_mat_cm, &p, &mut q_mat, n, m_rhs, &active);
-        for col in 0..m_rhs {
-            if !active[col] {
-                continue;
-            }
-            let p_col = &p[col * n..(col + 1) * n];
-            let q_col = &q_mat[col * n..(col + 1) * n];
-            let pq = dot2(p_col, q_col);
-            let alpha = if pq > 0.0 && rz[col].is_finite() {
-                rz[col] / pq
-            } else {
-                0.0
-            };
-            if !alpha.is_finite() {
-                return Err(GoalCertError::NonFinite);
-            }
-            let x_col = &mut x[col * n..(col + 1) * n];
-            let r_col = &mut working_r[col * n..(col + 1) * n];
-            for i in 0..n {
-                x_col[i] += alpha * p_col[i];
-                r_col[i] -= alpha * q_col[i];
-            }
-            column_updates += 1;
-        }
-        llt_apply_cm(l_mat_cm, &working_r, n, m_rhs, &active, &mut z)?;
-        for col in 0..m_rhs {
-            if !active[col] {
-                continue;
-            }
-            let r_col = &working_r[col * n..(col + 1) * n];
-            let z_col = &z[col * n..(col + 1) * n];
-            let rz_new = dot2(r_col, z_col);
-            let beta = if rz[col] != 0.0 && rz[col].is_finite() {
-                rz_new / rz[col]
-            } else {
-                0.0
-            };
-            if !beta.is_finite() {
-                return Err(GoalCertError::NonFinite);
-            }
-            let p_col = &mut p[col * n..(col + 1) * n];
-            for i in 0..n {
-                p_col[i] = z_col[i] + beta * p_col[i];
-            }
-            rz[col] = rz_new;
-        }
-        rounds_used += 1;
-    };
-    Ok(refined)
+            rounds_used += 1;
+        };
+        Ok(refined)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eft::{fma_f64, unit_roundoff};
+    use crate::lanes::packed::testing::Bits;
 
     fn cholesky_lower(a: &[f64], n: usize) -> Vec<f64> {
         let mut l = vec![0.0; n * n];
@@ -2111,6 +2239,209 @@ mod tests {
             assert!(ref_cm.bounds.var_width[j] <= 1.0e-10);
             assert!((ref_cm.bounds.var_lo[j] - ref_rm.bounds.var_lo[j]).abs() < 1.0e-9);
             assert!((ref_cm.bounds.var_hi[j] - ref_rm.bounds.var_hi[j]).abs() < 1.0e-9);
+        }
+    }
+
+    /// `b^T K^-1 c` as a fraction with a positive denominator, for a positive definite `K`.
+    fn exact_form(k: &[i128], b: &[i128], c: &[i128], n: usize) -> [i128; 2] {
+        // The elimination of Bareiss. The determinant of `[K, c; b^T, 0]` is that of `K` times
+        // `-b^T K^-1 c`.
+        let m = n + 1;
+        let mut w = vec![0; m * m];
+        for i in 0..n {
+            w[i * m..][..n].copy_from_slice(&k[i * n..][..n]);
+            w[i * m + n] = c[i];
+            w[n * m + i] = b[i];
+        }
+        let mut pivot = 1;
+        for p in 0..n {
+            for i in p + 1..m {
+                for j in p + 1..m {
+                    let minor = w[i * m + j] * w[p * m + p] - w[i * m + p] * w[p * m + j];
+                    w[i * m + j] = minor / pivot;
+                }
+            }
+            pivot = w[p * m + p];
+        }
+        [-w[m * m - 1], pivot]
+    }
+
+    /// `x` with `K x = b`, if the symmetric part of `K` is positive definite.
+    fn eliminate(k: &[f64], b: &[f64], n: usize) -> Vec<f64> {
+        let (mut k, mut x) = (k.to_vec(), b.to_vec());
+        for p in 0..n {
+            for i in p + 1..n {
+                let factor = k[i * n + p] / k[p * n + p];
+                for j in p..n {
+                    k[i * n + j] -= factor * k[p * n + j];
+                }
+                x[i] -= factor * x[p];
+            }
+        }
+        for i in (0..n).rev() {
+            let sum: f64 = (i + 1..n).map(|j| k[i * n + j] * x[j]).sum();
+            x[i] = (x[i] - sum) / k[i * n + i];
+        }
+        x
+    }
+
+    /// The bounds for matrices by rows. Those for matrices by columns are the same.
+    fn bounds(
+        k: &[f64],
+        b: &[f64],
+        x: &[f64],
+        noise: &[f64],
+        k_star: &[f64],
+    ) -> Result<GoalCertResult, GoalCertError> {
+        let (n, m) = (noise.len(), k_star.len() + 1);
+        let columns = |mat: &[f64], m: usize| -> Vec<f64> {
+            (0..n * m).map(|at| mat[at % n * m + at / n]).collect()
+        };
+        let [k_cm, b_cm, x_cm] = [columns(k, n), columns(b, m), columns(x, m)];
+        let by_rows = goal_cert_gp_posterior(k, b, x, noise, k_star, n, m);
+        let by_columns = goal_cert_gp_posterior_colmajor(&k_cm, &b_cm, &x_cm, noise, k_star, n, m);
+        let parts = |bounds: &Result<GoalCertResult, GoalCertError>| {
+            bounds.clone().map(|bounds| {
+                [
+                    bounds.mean_center,
+                    bounds.mean_half_width,
+                    bounds.var_lo,
+                    bounds.var_hi,
+                    bounds.u_diag,
+                ]
+            })
+        };
+        assert_eq!(parts(&by_rows), parts(&by_columns));
+        by_rows
+    }
+
+    #[test]
+    fn the_intervals_contain_the_exact_posterior() {
+        let mut bits = Bits(11);
+        let mut small = |size: u64| (bits.next() % (2 * size + 1)) as i128 - size as i128;
+        for case in 0..3000 {
+            let (n, q) = (1 + case % 4, 1 + case / 4 % 3);
+            let m = q + 1;
+            // `K = G G^T + N` has the floor `N`, and nothing is rounded.
+            let g: Vec<i128> = (0..n * n).map(|_| small(3)).collect();
+            let noise: Vec<i128> = (0..n).map(|_| 1 + small(2).abs()).collect();
+            let entry = |at: usize| {
+                let (i, j) = (at / n, at % n);
+                let product: i128 = (0..n).map(|t| g[i * n + t] * g[j * n + t]).sum();
+                product + if i == j { noise[i] } else { 0 }
+            };
+            let k: Vec<i128> = (0..n * n).map(entry).collect();
+            let b: Vec<i128> = (0..n * m).map(|_| small(5)).collect();
+            let numbers = |v: &[i128]| v.iter().map(|&v| v as f64).collect::<Vec<f64>>();
+
+            // What this matrix has too much above the diagonal is missing below it.
+            let skew = [0.0, pow2(-44), pow2(-20), 0.25][case / 12 % 4];
+            let mut skewed = numbers(&k);
+            for i in 0..n {
+                for j in 0..i {
+                    let part = skew * small(4) as f64;
+                    skewed[i * n + j] -= part;
+                    skewed[j * n + i] += part;
+                }
+            }
+            let error = [0.0, pow2(-40), pow2(-12), 1.0][case / 48 % 4];
+            let mut x = vec![0.0; n * m];
+            for c in 0..m {
+                let column: Vec<f64> = (0..n).map(|i| b[i * m + c] as f64).collect();
+                for (i, v) in eliminate(&skewed, &column, n).into_iter().enumerate() {
+                    x[i * m + c] = v + error * small(3) as f64;
+                }
+            }
+
+            let k_star = vec![64.0; q];
+            let got = bounds(&skewed, &numbers(&b), &x, &numbers(&noise), &k_star).unwrap();
+            let column = |c: usize| -> Vec<i128> { (0..n).map(|i| b[i * m + c]).collect() };
+            for j in 0..q {
+                let [mean, det] = exact_form(&k, &column(0), &column(j + 1), n);
+                let [form, _] = exact_form(&k, &column(j + 1), &column(j + 1), n);
+                let [mean, var, det] = [mean, 64 * det - form, det].map(|v| v as f64);
+                // A fused operation has the sign of the exact result.
+                let distance = fma_f64(-got.mean_center[j], det, mean).abs();
+                let most = got.mean_half_width[j] * det * (1.0 + 1e-15);
+                assert!(distance <= most, "case {case}: {distance:e} > {most:e}");
+                assert!(fma_f64(got.var_lo[j], det, -var) <= 0.0, "case {case}");
+                assert!(fma_f64(got.var_hi[j], det, -var) >= 0.0, "case {case}");
+                if skew <= pow2(-44) && error == 0.0 {
+                    assert!(got.var_width[j] <= 1e-11, "case {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_floor_above_the_matrix_is_an_error() {
+        // `(1, -1)` has the eigenvalue 1/4, and `(1, 1)` has 7/4.
+        let k = [1.0, 0.75, 0.75, 1.0];
+        let b = [1.0, 3.0, -1.0, 2.0];
+        let x = [4.0, 3.43, -4.0, -0.57];
+        let l = [1.0, 0.0, 0.0, 1.0];
+        let refuted = Some(GoalCertError::InvalidNoiseFloor);
+        for (floor, x, error) in [
+            (0.25, x, None),
+            (0.2501, x, refuted),
+            // Zeros prove nothing, but one unit vector does.
+            (0.2501, [0.0; 4], None),
+            (1.01, [0.0; 4], refuted),
+        ] {
+            let got = bounds(&k, &b, &x, &[floor; 2], &[9.0]);
+            assert_eq!(got.err(), error, "{floor}");
+        }
+        // Without a step, `X` is the right-hand side.
+        let (b, b_cm) = ([1.0, 1.0, -1.0, -1.0], [1.0, -1.0, 1.0, -1.0]);
+        for (floor, error) in [(0.25, None), (0.3, refuted)] {
+            let (d, k_star) = ([floor; 2], [9.0]);
+            let by_rows = goal_cert_pcg_refine(&k, &d, &l, &b, &k_star, 1e-9, 1e-9, 0, 2, 2);
+            let by_columns =
+                goal_cert_pcg_refine_colmajor(&k, &d, &l, &b_cm, &k_star, 1e-9, 1e-9, 0, 2, 2);
+            assert_eq!([by_rows.err(), by_columns.err()], [error; 2], "{floor}");
+        }
+    }
+
+    #[test]
+    fn a_floor_needs_room_for_the_rounding_of_the_matrix() {
+        // The sum of one and the noise is rounded down. So the eigenvalue of `(1, -1)`, which is
+        // exact here, is less than the noise.
+        let noise = 1.0103999999999999e-06;
+        let diagonal = 1.0 + noise;
+        let eigenvalue = diagonal - 1.0;
+        assert!(eigenvalue < noise);
+        let k = [diagonal, 1.0, 1.0, diagonal];
+        let bound = |floor: f64| {
+            let b = [1.0, 1.0, -1.0, -1.0];
+            let bounds = bounds(&k, &b, &[0.0; 4], &[floor; 2], &[0.0]).unwrap();
+            // The exact form is `2 / eigenvalue`.
+            fma_f64(bounds.u_diag[0], eigenvalue, -2.0)
+        };
+        assert!(bound(noise) < -1e-10);
+        let lower = noise - 4.0 * 2.0 * unit_roundoff();
+        assert!((0.0..1e-8).contains(&bound(lower)));
+    }
+
+    #[test]
+    fn a_skew_part_that_overflows_is_an_error() {
+        let k = [1.0, f64::MAX, -f64::MAX, 1.0];
+        for x in [[0.0; 4], [1.0; 4]] {
+            let got = bounds(&k, &[1.0; 4], &x, &[1.0; 2], &[2.0]);
+            assert_eq!(got.err(), Some(GoalCertError::NonFinite));
+        }
+    }
+
+    #[test]
+    fn sums_next_to_the_largest_number_round_outward() {
+        // With the last bit of the largest number as the unit, the exact sums are 1.5 and 2.5 below
+        // it. The error of the first one comes out as a NaN.
+        let below = |units: f64| f64::MAX - units * pow2(971);
+        for (units, up, down) in [(1.5, 0.0, 2.0), (2.5, 2.0, 3.0)] {
+            let small = units * pow2(971);
+            assert_eq!(add_up(-small, f64::MAX), below(up));
+            assert_eq!(add_down(-small, f64::MAX), below(down));
+            assert_eq!(add_down(small, -f64::MAX), -below(up));
+            assert_eq!(add_up(small, -f64::MAX), -below(down));
         }
     }
 }

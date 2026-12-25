@@ -48,6 +48,42 @@ pub(super) struct SpdFactor {
     pub(super) l: Vec<f64>,
 }
 
+impl SpdFactor {
+    /// Overwrites `y` with about `L^-1 y`.
+    pub(super) fn forward(&self, y: &mut [f64]) {
+        let n = self.d.len();
+        for i in 0..n {
+            let row = &self.l[i * n..][..=i];
+            let (done, rest) = y.split_at_mut(i);
+            rest[0] = (rest[0] - dot(&row[..i], done).value()) / row[i];
+        }
+    }
+
+    /// Overwrites `y` with about `L^-T y`.
+    pub(super) fn backward(&self, y: &mut [f64]) {
+        let n = self.d.len();
+        for i in (0..n).rev() {
+            let row = &self.l[i * n..][..=i];
+            let (rest, done) = y.split_at_mut(i);
+            done[0] /= row[i];
+            for (y, l) in rest.iter_mut().zip(row) {
+                *y -= l * done[0];
+            }
+        }
+    }
+
+    /// About `B^-1 r`. Nothing is promised for the errors.
+    pub(super) fn solve(&self, r: &[f64]) -> Vec<f64> {
+        let mut y: Vec<f64> = self.d.iter().zip(r).map(|(d, r)| d * r).collect();
+        self.forward(&mut y);
+        self.backward(&mut y);
+        for (y, d) in y.iter_mut().zip(&self.d) {
+            *y *= d;
+        }
+        y
+    }
+}
+
 /// Factors the lower triangle of `mat`, which has `n` rows.
 pub(super) fn factor_spd(mat: &[f64], n: usize) -> Result<SpdFactor, ExactGevError> {
     let d = scales(mat, n)?;

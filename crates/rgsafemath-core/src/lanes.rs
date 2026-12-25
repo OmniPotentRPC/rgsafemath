@@ -1494,7 +1494,7 @@ pub(crate) mod x86 {
 /// FMA. A pair outside that band uses [`fma_f64`], one lane at a time.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod wasm {
-    use super::{Add, Div, Kernel, Lanes, Mul, Neg, Sub, Table32, fma_f64, map_scalar};
+    use super::{Add, Div, Kernel, Lanes, Mul, Neg, Sub, Table32, Table128, fma_f64, map_scalar};
     use core::arch::wasm32::*;
 
     #[derive(Clone, Copy)]
@@ -1683,6 +1683,62 @@ pub(crate) mod wasm {
             // makes it the logical shift the scalar kernel uses.
             let m = v128_and(i64x2_shr(bits.0, 5), i64x2_shr(i64x2_splat(i64::MAX), 5));
             Self(i64x2_add(self.0, i64x2_shl(m, 52)))
+        }
+        #[inline(always)]
+        fn sqrt(self) -> Self {
+            Self(f64x2_sqrt(self.0))
+        }
+        #[inline(always)]
+        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+            let j0 = (i64x2_extract_lane::<0>(bits.0) as u64) & 127;
+            let j1 = (i64x2_extract_lane::<1>(bits.0) as u64) & 127;
+            let pair = |row: &[f64; 128]| {
+                Self(f64x2_replace_lane::<1>(
+                    f64x2_splat(row[j0 as usize]),
+                    row[j1 as usize],
+                ))
+            };
+            (pair(&table.inv), pair(&table.hi), pair(&table.lo))
+        }
+        #[inline(always)]
+        fn and_mask(self, mask: u64) -> Self {
+            Self(v128_and(self.0, i64x2_splat(mask as i64)))
+        }
+        #[inline(always)]
+        fn shr_bits<const SHIFT: u32>(self) -> Self {
+            let shifted = i64x2_shr(self.0, SHIFT);
+            let mask = i64x2_splat((u64::MAX >> SHIFT) as i64);
+            Self(v128_and(shifted, mask))
+        }
+        #[inline(always)]
+        fn sar_bits<const SHIFT: u32>(self) -> Self {
+            Self(i64x2_shr(self.0, SHIFT))
+        }
+        #[inline(always)]
+        fn add_bits(self, bits: Self) -> Self {
+            Self(i64x2_add(self.0, bits.0))
+        }
+        #[inline(always)]
+        fn sub_bits_lanes(self, bits: Self) -> Self {
+            Self(i64x2_sub(self.0, bits.0))
+        }
+        #[inline(always)]
+        fn ult_bit(self, limit: u64) -> Self {
+            let lo = u64::from((i64x2_extract_lane::<0>(self.0) as u64) < limit);
+            let hi = u64::from((i64x2_extract_lane::<1>(self.0) as u64) < limit);
+            Self(i64x2_replace_lane::<1>(i64x2_splat(lo as i64), hi as i64))
+        }
+        #[inline(always)]
+        fn i64_bits_to_f64(self) -> Self {
+            let lo = i64x2_extract_lane::<0>(self.0) as f64;
+            let hi = i64x2_extract_lane::<1>(self.0) as f64;
+            Self(f64x2_replace_lane::<1>(f64x2_splat(lo), hi))
+        }
+        #[inline(always)]
+        fn all_positive_finite(self) -> bool {
+            let lo = lane_f64::<0>(self.0);
+            let hi = lane_f64::<1>(self.0);
+            lo > 0.0 && lo.is_finite() && hi > 0.0 && hi.is_finite()
         }
     }
 

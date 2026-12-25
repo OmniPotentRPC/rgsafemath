@@ -2542,6 +2542,9 @@ fn runs_range(
     let gr = grid_of(g);
     // AoS keeps three scalars in each cell. SoA keeps three separate streams.
     let comps = g.vector.components();
+    // Vector bodies are the only readers. A wasm build still has the argument.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = pack;
     for run in overlapping_runs(&prep.runs, first, last) {
         let lo = run.start.max(first);
         let hi = (run.start + run.len).min(last);

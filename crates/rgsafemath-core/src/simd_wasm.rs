@@ -11,7 +11,7 @@
 
 use core::arch::wasm32::*;
 
-use crate::eft::{Sum2, compensated, fma_f64, two_prod_fma, two_sum};
+use crate::eft::{Sum2, finish_dot, finish_sum, fma_f64, settle_rows, two_prod_fma, two_sum};
 
 #[inline(always)]
 unsafe fn load2(ptr: *const f64) -> v128 {
@@ -181,7 +181,7 @@ fn dot_step_choose(fast: bool, sum: &mut v128, comp: &mut v128, a: v128, b: v128
 }
 
 #[inline(always)]
-fn finish_sum(sum: v128, comp: v128) -> Sum2 {
+fn join_lanes(sum: v128, comp: v128) -> Sum2 {
     let mut acc = Sum2::from_parts(lane0(sum), lane0(comp));
     acc.merge(Sum2::from_parts(lane1(sum), lane1(comp)));
     acc
@@ -237,12 +237,12 @@ pub(crate) unsafe fn sum2_simd128(values: &[f64]) -> f64 {
     merge_vec(&mut sum[1], &mut comp[1], s3, c3);
     let (s1, c1) = (sum[1], comp[1]);
     merge_vec(&mut sum[0], &mut comp[0], s1, c1);
-    let mut acc = finish_sum(sum[0], comp[0]);
+    let mut acc = join_lanes(sum[0], comp[0]);
     while i < n {
-        acc.add(unsafe { *ptr.add(i) });
+        acc.step(unsafe { *ptr.add(i) });
         i += 1;
     }
-    acc.value()
+    finish_sum(acc.raw_sum(), acc.raw_comp(), values)
 }
 
 /// `n >= 8` and the slices have one length.
@@ -299,12 +299,12 @@ pub(crate) unsafe fn dot2_simd128(x: &[f64], y: &[f64]) -> f64 {
     merge_vec(&mut sum[1], &mut comp[1], s3, c3);
     let (s1, c1) = (sum[1], comp[1]);
     merge_vec(&mut sum[0], &mut comp[0], s1, c1);
-    let mut acc = finish_sum(sum[0], comp[0]);
+    let mut acc = join_lanes(sum[0], comp[0]);
     while i < n {
-        acc.add_prod(unsafe { *px.add(i) }, unsafe { *py.add(i) });
+        acc.step_prod(unsafe { *px.add(i) }, unsafe { *py.add(i) });
         i += 1;
     }
-    acc.value()
+    finish_dot(acc.raw_sum(), acc.raw_comp(), x, y)
 }
 
 /// Elementwise compensated `s += a * x`, any length.
@@ -368,13 +368,6 @@ pub(crate) unsafe fn axpy_sum2_simd128(s: &mut [f64], c: &mut [f64], col: &[f64]
     }
 }
 
-/// [`compensated`] in both lanes.
-#[inline(always)]
-fn compensated_lanes(sum: v128, comp: v128) -> v128 {
-    let finite = f64x2_lt(f64x2_abs(sum), f64x2_splat(f64::INFINITY));
-    v128_bitselect(f64x2_add(sum, comp), sum, finite)
-}
-
 /// Column-major `y = A x` with one `v128` sum and one compensation held across `k`.
 ///
 /// Each output is the same sequential AXPY as [`axpy_sum2_simd128`]. The pair
@@ -384,7 +377,6 @@ pub(crate) unsafe fn gemv_dot2_simd128(a_cm: &[f64], m: usize, x: &[f64], out: &
     let k = x.len();
     let a = a_cm.as_ptr();
     let xp = x.as_ptr();
-    let yp = out.as_mut_ptr();
     let mut row = 0usize;
     while row + 2 <= m {
         let mut sum = zero();
@@ -414,7 +406,13 @@ pub(crate) unsafe fn gemv_dot2_simd128(a_cm: &[f64], m: usize, x: &[f64], out: &
             }
             t += block;
         }
-        unsafe { store2(yp.add(row), compensated_lanes(sum, comp)) };
+        let value = f64x2_add(sum, comp);
+        let y = &mut out[row..row + 2];
+        unsafe { store2(y.as_mut_ptr(), value) };
+        let finite = f64x2_lt(f64x2_abs(value), f64x2_splat(f64::INFINITY));
+        if !i64x2_all_true(finite) {
+            settle_rows(y, &[lane0(sum), lane1(sum)], &a_cm[row..], m, x);
+        }
         row += 2;
     }
     if row < m {
@@ -428,7 +426,10 @@ pub(crate) unsafe fn gemv_dot2_simd128(a_cm: &[f64], m: usize, x: &[f64], out: &
             s = total;
             c += err + residual;
         }
-        unsafe { *yp.add(row) = compensated(s, c) };
+        out[row] = s + c;
+        if !out[row].is_finite() {
+            settle_rows(&mut out[row..], &[s], &a_cm[row..], m, x);
+        }
     }
 }
 
@@ -488,14 +489,14 @@ pub(crate) unsafe fn blue_norm2_pass_simd128(x: &[f64]) -> (f64, Sum2) {
     let (s1, c1) = (sum[1], comp[1]);
     merge_vec(&mut sum[0], &mut comp[0], s1, c1);
     let mut max_s = finish_max(maxv[0]);
-    let mut acc = finish_sum(sum[0], comp[0]);
+    let mut acc = join_lanes(sum[0], comp[0]);
     while i < n {
         let value = unsafe { *ptr.add(i) };
         let abs = value.abs();
         if abs > max_s {
             max_s = abs;
         }
-        acc.add_prod(value, value);
+        acc.step_prod(value, value);
         i += 1;
     }
     (max_s, acc)
@@ -592,8 +593,8 @@ pub(crate) unsafe fn chord_pass_safe_simd128(
     merge_vec(&mut sum[0], &mut sum_c[0], s1, sc1);
     let mut max_diff = finish_max(max_d[0]);
     let mut max_sum = finish_max(max_s[0]);
-    let mut diff_sq = finish_sum(diff[0], diff_c[0]);
-    let mut sum_sq = finish_sum(sum[0], sum_c[0]);
+    let mut diff_sq = join_lanes(diff[0], diff_c[0]);
+    let mut sum_sq = join_lanes(sum[0], sum_c[0]);
     while i < n {
         let ui = unsafe { *px.add(i) } * inv_nx;
         let vi = unsafe { *py.add(i) } * inv_ny;
@@ -681,7 +682,16 @@ mod tests {
             let wide: Vec<f64> = (0..n)
                 .map(|i| if i % 2 == 0 { 1.0e308 } else { 1.0e-308 })
                 .collect();
-            for values in [cancel, normal, wide] {
+            let large: Vec<f64> = (0..n)
+                .map(|i| match i % 3 {
+                    0 => f64::MAX,
+                    1 => -3.5594711432566133e307,
+                    _ => -f64::MAX,
+                })
+                .collect();
+            let mut infinite = normal.clone();
+            infinite[n - 2] = f64::INFINITY;
+            for values in [cancel, normal, wide, large, infinite] {
                 let simd = unsafe { sum2_simd128(&values) };
                 let scalar = crate::eft::sum2_canonical_scalar(&values);
                 assert!(same(simd, scalar), "sum2 n={}", values.len());

@@ -2261,7 +2261,7 @@ pub fn gemv_dot2_colmajor(a_cm: &[f64], m: usize, k: usize, x: &[f64], out: &mut
 /// [`finish_dot`]. `s` holds the running sums.
 #[cold]
 #[inline(never)]
-fn settle_rows(values: &mut [f64], s: &[f64], a: &[f64], lda: usize, x: &[f64]) {
+pub(crate) fn settle_rows(values: &mut [f64], s: &[f64], a: &[f64], lda: usize, x: &[f64]) {
     for (i, value) in values.iter_mut().enumerate() {
         if !value.is_finite() {
             let terms = x

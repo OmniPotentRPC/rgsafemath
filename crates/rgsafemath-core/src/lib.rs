@@ -77,30 +77,6 @@ pub mod statistics;
 pub mod tuned_profiles;
 mod wide_sum;
 
-/// The former name of [`frameops::frame_kinetic`].
-#[doc(hidden)]
-pub mod s1frame {
-    pub use crate::frameops::frame_kinetic as kinetic2;
-}
-
-/// The former name of [`frameops::frame_exact_centroid`].
-#[doc(hidden)]
-pub mod s2frame {
-    pub use crate::frameops::frame_exact_centroid as repro_weighted_rows;
-}
-
-/// The former name of [`frameops::frame_rmsd`].
-#[doc(hidden)]
-pub mod s4geom {
-    pub use crate::frameops::frame_rmsd as rmsd3;
-}
-
-/// The sum under the root of [`frameops::frame_rmsd`] for a short frame.
-#[doc(hidden)]
-pub mod shortframe {
-    pub use crate::frameops::short_sqdist;
-}
-
 pub use affine_norm::{affine_norm_definitely_outside, affine_norm_sq_cmp};
 pub use binary128::{Acc, Arith, Binary128, Binary128Interval, Binary128Opts, Block, Tier};
 pub use centered_crt::{

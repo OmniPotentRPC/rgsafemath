@@ -443,10 +443,14 @@ pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
 /// Without the `fma` target feature, `f64::mul_add` is a call into `libm`. On such an
 /// x86-64 build the entry carries a second copy of the body compiled with `fma` and
 /// runs it when the CPU has the instruction. Both copies perform the same IEEE-754
-/// operations in the same order, so they return the same bits.
+/// operations in the same order, so they return the same bits. The copy for a CPU without the
+/// instruction is a function of its own. The entry then needs no stack frame.
 ///
-/// A call site gets a copy of the body. A large one takes the form
-/// `=> #[inline(never)] BODY`, which compiles it once and calls it.
+/// A call site gets a copy of the entry. A large body takes the form
+/// `=> #[inline(never)] BODY`, which compiles the entry once and calls it.
+///
+/// `=> QUICK, else BODY` first tries a path of [`crate::quick`] where the CPU has the
+/// instruction. It returns the result of the body, or `None`.
 macro_rules! fma_dispatch {
     ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty => $body:ident;) => {
         $(#[$meta])*
@@ -459,12 +463,22 @@ macro_rules! fma_dispatch {
                 fn with_fma($($arg: $ty),+) -> $ret {
                     $body($($arg),+)
                 }
+                #[cold]
+                #[inline(never)]
+                fn without_fma($($arg: $ty),+) -> $ret {
+                    $body($($arg),+)
+                }
                 if std::is_x86_feature_detected!("fma") {
                     // Safety: runtime check confirmed hardware FMA.
-                    return unsafe { with_fma($($arg),+) };
+                    unsafe { with_fma($($arg),+) }
+                } else {
+                    without_fma($($arg),+)
                 }
             }
-            $body($($arg),+)
+            #[cfg(not(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma"))))]
+            {
+                $body($($arg),+)
+            }
         }
     };
     ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty
@@ -477,6 +491,54 @@ macro_rules! fma_dispatch {
                 pub fn entry($($arg: $ty),+) -> $ret => $body;
             }
             entry($($arg),+)
+        }
+    };
+    ($(#[$meta:meta])* pub fn $name:ident($x:ident: f64) -> f64
+        => $quick:path, else $body:ident;) => {
+        $(#[$meta])*
+        #[inline]
+        #[must_use]
+        // A build that assumes the instruction needs no `unsafe`.
+        #[allow(unused_unsafe)]
+        pub fn $name($x: f64) -> f64 {
+            // The kernel, for the CPUs and the arguments that the quick path leaves.
+            #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cold]
+            #[inline(never)]
+            fn kernel($x: f64) -> f64 {
+                $crate::eft::fma_dispatch! {
+                    pub fn entry($x: f64) -> f64 => $body;
+                }
+                entry($x)
+            }
+            #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                #[inline]
+                #[cfg_attr(target_arch = "x86_64", target_feature(enable = "fma"))]
+                fn with_fma($x: f64) -> f64 {
+                    match $quick($x) {
+                        Some(y) => y,
+                        None => kernel($x),
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                let available = std::is_x86_feature_detected!("fma");
+                #[cfg(target_arch = "aarch64")]
+                let available = true;
+                if available {
+                    // Safety: the CPU has the instruction.
+                    unsafe { with_fma($x) }
+                } else {
+                    kernel($x)
+                }
+            }
+            #[cfg(not(all(
+                feature = "std",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
+            {
+                $body($x)
+            }
         }
     };
 }

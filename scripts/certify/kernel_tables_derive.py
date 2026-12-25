@@ -24,6 +24,11 @@ a Remez exchange that minimizes the relative error of the whole kernel, given th
 stored leading terms. They are rounded to binary64 one at a time, lowest degree
 first, and the others are fitted again after each rounding.
 
+Quick paths (`quick_tables.rs`). Powers of two and arctangents as sums of two binary64
+numbers, polynomial tails as above, and tables of `erf` and `erfcx`. A row of such a table is
+a polynomial of degree 10 around one point. Where a kernel in `special.rs` evaluates its
+rational for `erfcx`, the rows follow that rational and not the exact function.
+
 Start value of the normal quantile (`statistics.rs`). The coefficients are the published
 ones. The script measures their relative error.
 
@@ -45,7 +50,7 @@ import math
 import re
 import struct
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import zip_longest
 from pathlib import Path
 from typing import Callable
@@ -55,11 +60,13 @@ import mpmath as mp
 mp.mp.prec = 256
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+ERFCX_RATIONAL = SCRIPT_DIR / "erfcx_mobius_cert.json"
 CORE_SRC = SCRIPT_DIR.parents[1] / "crates" / "rgsafemath-core" / "src"
 
 SERIES_TERMS = 40
 FIT_GRID = 1500
 ERROR_GRID = 6000
+ROW_GRID = 40
 
 
 def to_bits(x: float) -> int:
@@ -129,7 +136,9 @@ class Kernel:
 
     The source stores leading coefficient `j` as a sum of `words[j]` binary64
     numbers. `tail` coefficients of one binary64 number each follow. An asymptotic
-    series has no sum, so its kernel also gives the `function` it stands for.
+    series has no sum, so its kernel also gives the `function` it stands for. The result
+    may be larger than the kernel by a factor `1 / share(t)`, which then divides the
+    relative error.
     """
 
     coefficient: Callable[[int], mp.mpf]
@@ -139,11 +148,29 @@ class Kernel:
     hi: mp.mpf
     label: Callable[[int], str]
     function: Callable[[mp.mpf], mp.mpf] | None = None
+    share: Callable[[mp.mpf], mp.mpf] = lambda t: mp.mpf(1)
 
     def leading(self) -> list[list[float]]:
         """The leading coefficients as the source stores them."""
         return [split(self.coefficient(j), count) for j, count in enumerate(self.words)]
 
+
+# `atan(x) = atan(c) + atan(t)`, where `c` is the middle of an interval that starts at a
+# number with three bits after the leading one. The intervals cover [2^-6, 2^6).
+ATAN_CENTERS = [mp.ldexp(17 + 2 * j, e - 4) for e in range(-6, 6) for j in range(8)]
+ATAN_T_MAX = max(
+    h / (1 + c * (c - h)) for c in ATAN_CENTERS for h in [mp.ldexp(1, mp.frexp(c)[1] - 5)]
+)
+
+
+def atan_share(t2: mp.mpf) -> mp.mpf:
+    """`|t|` divided by the smallest `atan(x)` with that `|t|`."""
+    return mp.mpf(1) if t2 <= mp.ldexp(1, -12) else mp.sqrt(t2) / mp.mpf("0.463")
+
+
+# The largest reduced argument of the quick path of exp, with room for the rounded product
+# that selects the table entry.
+EXP_R_MAX = mp.log(2) / 8192 * (1 + mp.ldexp(1, -12))
 
 KERNELS = {
     # sin(pi r) / r with t = r^2 and |r| <= 1/4
@@ -219,6 +246,47 @@ KERNELS = {
         label=lambda j: f"x^-{2 * j + 1}",
         function=lambda t: stirling_correction(1 / mp.sqrt(t)) / mp.sqrt(t),
     ),
+    # exp(r) in the quick paths of exp and of expm1
+    **{
+        name: Kernel(
+            lambda j: 1 / mp.factorial(j),
+            words=(1, 1, 1),
+            tail=tail,
+            lo=-EXP_R_MAX,
+            hi=EXP_R_MAX,
+            label=lambda j: f"r^{j}",
+        )
+        for name, tail in (("quick_exp", 2), ("quick_expm1", 3))
+    },
+    # ln(1 + r) / r with |r| <= 2^-7
+    "quick_ln": Kernel(
+        lambda j: mp.mpf((-1) ** j) / (j + 1),
+        words=(1, 1),
+        tail=6,
+        lo=-mp.ldexp(1, -7),
+        hi=mp.ldexp(1, -7),
+        label=lambda j: f"r^{j + 1}",
+    ),
+    # atan(t) / t in t^2
+    "quick_atan": Kernel(
+        lambda j: mp.mpf((-1) ** j) / (2 * j + 1),
+        words=(1,),
+        tail=4,
+        lo=mp.mpf(0),
+        hi=ATAN_T_MAX**2,
+        label=lambda j: f"t^{2 * j + 1}",
+        share=atan_share,
+    ),
+    # sqrt(pi) x erfcx(x) with t = 1 / x^2 and x >= 27
+    "quick_erfcx": Kernel(
+        lambda j: (-1) ** j * mp.fac2(2 * j - 1) / mp.mpf(2) ** j,
+        words=(1, 1),
+        tail=6,
+        lo=mp.mpf(0),
+        hi=1 / mp.mpf(27) ** 2,
+        label=lambda j: f"x^-{2 * j}",
+        function=lambda t: mp.sqrt(mp.pi / t) * mp.exp(1 / t) * mp.erfc(1 / mp.sqrt(t)),
+    ),
 }
 
 # Constants of a source file, each stored as a sum of two binary64 numbers.
@@ -235,6 +303,9 @@ SPLIT_CONSTANTS = {
         "ONE_THIRD": mp.mpf(1) / 3,
     },
 }
+
+# The first two coefficients of a row are sums of two binary64 numbers.
+ROW_WORDS = (2, 2, *[1] * 9)
 
 GAUSS_NODES = 36
 
@@ -415,7 +486,7 @@ def relative_error(kernel: Kernel, tail: list[float]) -> mp.mpf:
     difference = [
         (used[j] if j < len(used) else mp.mpf(0)) - series[j] for j in range(SERIES_TERMS)
     ]
-    return max(abs(horner(difference, t) / horner(series, t)) for t in grid)
+    return max(abs(kernel.share(t) * horner(difference, t) / horner(series, t)) for t in grid)
 
 
 def fit_tail(kernel: Kernel) -> list[float]:
@@ -430,7 +501,7 @@ def fit_tail(kernel: Kernel) -> list[float]:
     else:
         series = [kernel.coefficient(j) for j in range(SERIES_TERMS)]
         missing = [exact - held for exact, held in zip(series, stored)]
-        weight = [abs(t**first / horner(series, t)) for t in points]
+        weight = [abs(kernel.share(t) * t**first / horner(series, t)) for t in points]
         rest = [horner(series[first:], t) + horner(missing, t) / t**first for t in points]
     rounded: list[float] = []
     for k in range(kernel.tail):
@@ -440,6 +511,79 @@ def fit_tail(kernel: Kernel) -> list[float]:
         scaled = [w * abs(t) ** k for t, w in zip(points, weight)]
         rounded.append(nearest(remez(points, target, scaled, kernel.tail - k)[0]))
     return rounded
+
+
+def erfcx_rational() -> Callable[[mp.mpf], mp.mpf]:
+    """The rational for `erfcx` with the coefficients that `special.rs` stores."""
+    stored = json.loads(ERFCX_RATIONAL.read_text(encoding="utf-8"))
+    p, q = (
+        [
+            mp.mpf(float.fromhex(hi)) + mp.mpf(float.fromhex(lo))
+            for hi, lo in zip(stored[f"{part}_hi_hex"], stored[f"{part}_lo_hex"])
+        ]
+        for part in "pq"
+    )
+    return lambda x: horner(p, (x - 3) / (x + 3)) / horner(q, (x - 3) / (x + 3)) / (x + 3)
+
+
+def fit_row(
+    function: Callable[[mp.mpf], mp.mpf], center: mp.mpf, radius: mp.mpf
+) -> tuple[list[float], mp.mpf]:
+    """The coefficients of a polynomial in `x - center`, and its largest relative error.
+
+    They are rounded one at a time like those of [`fit_tail`].
+    """
+    points = chebyshev_grid(-radius, radius, ROW_GRID)
+    values = [function(center + t) for t in points]
+    row: list[float] = []
+    rest = values
+    for k, count in enumerate(ROW_WORDS):
+        weight = [abs(t**k / v) for t, v in zip(points, values)]
+        target = [r / t**k for t, r in zip(points, rest)]
+        words = split(remez(points, target, weight, len(ROW_WORDS) - k)[0], count)
+        rest = [r - mp.fsum(words) * t**k for t, r in zip(points, rest)]
+        row += words
+    return row, max(abs(r / v) for r, v in zip(rest, values))
+
+
+def erf_zero_row() -> tuple[list[float], mp.mpf]:
+    """The row of `erf` around 0, where the even powers are 0."""
+    kernel = KERNELS["erf"]
+    kernel = replace(kernel, words=(2,), tail=4, hi=mp.ldexp(1, -10))
+    tail = fit_tail(kernel)
+    rest = [x for c in tail for x in (0.0, c)]
+    return [0.0, 0.0, *kernel.leading()[0], *rest, 0.0], relative_error(kernel, tail)
+
+
+def quick_tables() -> tuple[dict[str, list[list[float]]], dict[str, float]]:
+    """The tables of `quick_tables.rs`, and the largest relative error of the rows."""
+    rational = erfcx_rational()
+
+    def erf_kernel(x: mp.mpf) -> mp.mpf:
+        return 1 - mp.exp(-x * x) * rational(x)
+
+    sixteenth = mp.mpf(1) / 16
+    # The kernel changes from the series to the rational at 1/2.
+    erf = [erf_zero_row()] + [
+        fit_row(mp.erf if i <= 8 else erf_kernel, i * sixteenth, sixteenth / 2)
+        for i in range(1, 95)
+    ]
+    near = [fit_row(rational, i * sixteenth, sixteenth / 2) for i in range(9)]
+    # 16 rows in each binade, from 1/2 to 27.
+    wide = [
+        fit_row(rational, mp.ldexp(33 + 2 * (i % 16), i // 16 - 6), mp.ldexp(1, i // 16 - 6))
+        for i in range(91)
+    ]
+    rows = {"ERF": erf, "ERFCX_NEAR": near, "ERFCX": wide}
+    tables = {
+        **{
+            name: [split(mp.mpf(2) ** (mp.mpf(j) / steps), 2) for j in range(64)]
+            for name, steps in (("EXP2_COARSE", 64), ("EXP2_FINE", 4096))
+        },
+        "ATAN": [split(mp.atan(c), 2) for c in ATAN_CENTERS],
+        **{name: [row for row, _ in table] for name, table in rows.items()},
+    }
+    return tables, {name: float(max(e for _, e in table)) for name, table in rows.items()}
 
 
 def derive() -> dict:
@@ -480,7 +624,9 @@ def hex64(x: float) -> str:
     return "0x" + "_".join(digits[i : i + 4] for i in range(0, 16, 4))
 
 
-def rust_constants(result: dict) -> dict[str, dict[str, str]]:
+def rust_constants(
+    result: dict, tables: dict[str, list[list[float]]]
+) -> dict[str, dict[str, str]]:
     """Source file -> constant name -> Rust initializer, as rustfmt lays it out."""
 
     def two_words(prefix: str, words: list[str]) -> dict[str, str]:
@@ -516,6 +662,18 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
 
     def tail(kernel: str) -> str:
         return array(labelled_tail(kernel))
+
+    def number_tail(kernel: str) -> str:
+        return array([(f"f64::from_bits({c})", name) for c, name in labelled_tail(kernel)])
+
+    def rows(table: str) -> str:
+        """The rows of a table, with up to four numbers in a line."""
+        text = ""
+        for row in tables[table]:
+            words = [hex64(v) for v in row]
+            lines = [", ".join(words[i : i + 4]) for i in range(0, len(words), 4)]
+            text += "    [" + ",\n     ".join(lines) + "],\n"
+        return f"floats([\n{text}])"
 
     def word_pairs(rows: list[list[str]], label: Callable[[int], str]) -> str:
         return array([(f"({', '.join(words)})", label(i)) for i, words in enumerate(rows)])
@@ -570,6 +728,14 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
             "GAUSS_WEIGHTS": word_pairs(result["gauss"]["weights"], lambda i: f"w_{i + 1}"),
             **split_constants("statistics.rs"),
         },
+        "quick_tables.rs": {
+            "EXP_TAIL": number_tail("quick_exp"),
+            "EXPM1_TAIL": number_tail("quick_expm1"),
+            "LN_TAIL": number_tail("quick_ln"),
+            "ATAN_TAIL": number_tail("quick_atan"),
+            "ERFCX_SERIES": number_tail("quick_erfcx"),
+            **{name: rows(name) for name in tables},
+        },
     }
 
 
@@ -577,7 +743,9 @@ def replace_constants(source: str, constants: dict[str, str]) -> tuple[str, list
     """`source` with every initializer replaced, and the names whose text changed."""
     changed = []
     for name, value in constants.items():
-        pattern = re.compile(rf"(\n(?:const|static) {name}: [^=]*= )(.*?)(;\n)", re.DOTALL)
+        pattern = re.compile(
+            rf"(\n(?:pub\(crate\) )?(?:const|static) {name}: [^=]*= )(.*?)(;\n)", re.DOTALL
+        )
         found = pattern.findall(source)
         if len(found) != 1:
             raise RuntimeError(f"{name}: expected one definition, found {len(found)}")
@@ -596,18 +764,21 @@ def main() -> int:
     args = parser.parse_args()
 
     result = derive()
+    tables, result["quick_rows"] = quick_tables()
     print(f"ln: max |r| = {result['ln']['max_abs_r']:.6g}")
     for name in KERNELS:
         print(f"{name}: relative error {result[name]['relative_error']:.3e}")
     for name, region in result["as241"].items():
         print(f"AS 241 {name}: relative error {region['relative_error']:.3e}")
     print(f"Gauss-Legendre: relative error {result['gauss']['relative_error']:.3e}")
+    for name, error in result["quick_rows"].items():
+        print(f"rows of {name}: relative error {error:.3e}")
     if not args.check:
         args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
     differing = []
     if args.write or args.check:
-        for file_name, constants in rust_constants(result).items():
+        for file_name, constants in rust_constants(result, tables).items():
             path = CORE_SRC / file_name
             source, changed = replace_constants(path.read_text(encoding="utf-8"), constants)
             differing += [f"{file_name}: {name}" for name in changed]

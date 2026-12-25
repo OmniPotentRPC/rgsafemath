@@ -7,7 +7,7 @@
 //! A binary128 value is never rounded through binary64 on the way to a
 //! narrower format.
 
-use crate::half::{bf16_to_f64, f16_to_f64, widened};
+use crate::half::f16_to_f64;
 
 use super::Binary128;
 use super::round::{CANON_NAN, Class, RoundMode, classify, round_mag};
@@ -91,12 +91,32 @@ pub(super) fn from_f32(x: f32) -> Binary128 {
     from_f64(widened(x.to_bits()))
 }
 
+/// The binary32 number with these bits. The instruction for this conversion can take a subnormal
+/// number for zero in another floating-point environment, and it signals some NaNs.
+fn widened(bits: u32) -> f64 {
+    let sign = u64::from(bits >> 31) << 63;
+    let magnitude = u64::from(bits & 0x7fff_ffff);
+    let magnitude = match magnitude >> 23 {
+        0 if magnitude == 0 => 0,
+        // A multiple of 2^-149. Its highest bit adds one to the exponent.
+        0 => {
+            let top = magnitude.ilog2();
+            (u64::from(1022 - 149 + top) << 52) + (magnitude << (52 - top))
+        }
+        0xff if magnitude == 0xff << 23 => 0x7ff << 52,
+        0xff => (0xfff << 51) | (magnitude << 29),
+        _ => ((1023 - 127) << 52) + (magnitude << 29),
+    };
+    f64::from_bits(sign | magnitude)
+}
+
 pub(super) fn from_f16(bits: u16) -> Binary128 {
     from_f64(f16_to_f64(bits))
 }
 
 pub(super) fn from_bf16(bits: u16) -> Binary128 {
-    from_f64(bf16_to_f64(bits))
+    // The number has the upper 16 bits of a binary32 number.
+    from_f64(widened(u32::from(bits) << 16))
 }
 
 pub(super) fn to_f64(x: Binary128) -> f64 {

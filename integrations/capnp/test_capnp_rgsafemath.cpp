@@ -1,12 +1,16 @@
-// MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
-//
-// End-to-end Cap'n Proto zero-copy wire serialization & federated ReproAcc
-// merging test using `schemas/rgsafemath.capnp`.
-//
-// Compile:
-//   capnp compile -oc++ schemas/rgsafemath.capnp
-//   g++ -std=c++20 -O3 -Iinclude -I<gen_dir> integrations/capnp/test_capnp_rgsafemath.cpp \
-//       <gen_dir>/rgsafemath.capnp.c++ target/release/librgsafemath.a -lcapnp -lkj -lm -lpthread -ldl
+/* MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+ *
+ * Zero-copy wire format of `schemas/rgsafemath.capnp`, and exact sums that merge from frames.
+ *
+ * Build and run from the root of the repository. The schema has an interface, so the program
+ * needs the RPC libraries of Cap'n Proto also:
+ *   cargo build --release -p rgsafemath-capi
+ *   mkdir -p build/capnp && capnp compile -oc++:build/capnp --src-prefix=schemas schemas/rgsafemath.capnp
+ *   g++ -std=c++20 -O2 -Iinclude -Ibuild/capnp integrations/capnp/test_capnp_rgsafemath.cpp \
+ *     build/capnp/rgsafemath.capnp.c++ target/release/librgsafemath.a \
+ *     -lcapnp-rpc -lcapnp -lkj-async -lkj -lpthread -ldl -lm -o build/capnp/test_capnp
+ *   build/capnp/test_capnp
+ */
 #include "rgsafemath.h"
 #include "rgsafemath.capnp.h"
 

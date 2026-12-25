@@ -1,12 +1,16 @@
-// MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+// MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 //
-// MLIR integration demonstrating lowering high-level scientific kernels
-// (scf/arith/math/memref) directly to rgsafemath C11 ABI symbols via:
-//   mlir-opt --convert-scf-to-cf --convert-math-to-llvm \
-//            --finalize-memref-to-llvm --convert-func-to-llvm \
-//            --reconcile-unrealized-casts rgsafemath_kernels.mlir \
-//     | mlir-translate --mlir-to-llvmir \
-//     | llc -O3 -filetype=obj -o rgsafemath_mlir.o
+// Kernels in the scf, arith, math and memref dialects of MLIR that call the C library.
+//
+// Build and run from the root of the repository, with the tools of LLVM 21:
+//   cargo build --release -p rgsafemath-capi
+//   mlir-opt --convert-scf-to-cf --convert-math-to-libm --convert-to-llvm
+//     --reconcile-unrealized-casts integrations/mlir/rgsafemath_kernels.mlir -o lowered.mlir
+//   mlir-translate --mlir-to-llvmir lowered.mlir -o lowered.ll
+//   llc -O3 -relocation-model=pic -filetype=obj lowered.ll -o kernels.o
+//   cc -std=c11 -O2 -Iinclude integrations/mlir/test_mlir_rgsafemath.c kernels.o
+//     target/release/librgsafemath.a -lpthread -ldl -lm -o test_mlir
+//   ./test_mlir
 
 module {
   func.func private @rgsafemath_erfcx_certified(f64) -> f64

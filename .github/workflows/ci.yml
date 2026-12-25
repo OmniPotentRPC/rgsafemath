@@ -82,9 +82,11 @@ jobs:
           - name: aarch64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          # The libc of the runner needs AVX2, so the emulated tests are linked statically.
+          # The emulated tests are linked statically: the libc of ubuntu-latest needs AVX2.
+          # The C++ tests link the static libc of the runner. That of Ubuntu 24.04 runs on
+          # every x86-64 CPU.
           - name: x86-64 without FMA
-            os: ubuntu-latest
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             emulator: qemu-x86_64 -cpu Nehalem
           - name: x86-64 with AVX2

@@ -27,6 +27,7 @@
 
 use crate::cert::decode_f64;
 use crate::eft::{fma_f64, unit_roundoff};
+use crate::environment::in_default;
 use crate::exact::{
     DenseResidualError, FULL_BASE, FULL_LIMBS, add_shifted, gemm_exact_residual, round_signed,
 };
@@ -2480,8 +2481,10 @@ pub fn sym_gev_exact_residual(
         for (j, slot) in column.iter_mut().enumerate() {
             *slot = x[j * m + k];
         }
-        residual_into(a, b, &column, lambda[k], n, |i, acc| {
-            entry[i] = round_signed(*acc, TRIPLE_BASE);
+        in_default(|| {
+            residual_into(a, b, &column, lambda[k], n, |i, acc| {
+                entry[i] = round_signed(*acc, TRIPLE_BASE);
+            });
         });
         for (i, value) in entry.iter().enumerate() {
             r_out[i * m + k] = *value;
@@ -2504,9 +2507,12 @@ pub fn sym_gev_exact_residual_colmajor(
     check_pair(a, b, n)?;
     checked_residual_buffers(x_cm, lambda, r_cm_out, n, m)?;
     for k in 0..m {
-        let start = k * n;
-        residual_into(a, b, &x_cm[start..start + n], lambda[k], n, |i, acc| {
-            r_cm_out[start + i] = round_signed(*acc, TRIPLE_BASE);
+        let column = k * n..(k + 1) * n;
+        let (x, r) = (&x_cm[column.clone()], &mut r_cm_out[column]);
+        in_default(|| {
+            residual_into(a, b, x, lambda[k], n, |i, acc| {
+                r[i] = round_signed(*acc, TRIPLE_BASE);
+            });
         });
     }
     Ok(())
@@ -2530,9 +2536,8 @@ pub fn sym_gev_exact_rayleigh(
     if !all_finite(x) {
         return Err(ExactGevError::NonFinite);
     }
-    let xax = accum_quad(a, x, n);
-    let xbx = accum_quad(b, x, n);
-    let lambda = rayleigh_quotient(xax, xbx)?;
+    let [xax, xbx] = in_default(|| [a, b].map(|mat| accum_quad(mat, x, n)));
+    let lambda = in_default(|| rayleigh_quotient(xax, xbx))?;
     Ok((
         lambda,
         round_signed(xax, TRIPLE_BASE),

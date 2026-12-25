@@ -33,6 +33,7 @@
 
 use crate::cert::decode_f64;
 use crate::eft::two_prod_fma;
+use crate::environment::in_default;
 use crate::exact::{FULL_BASE, FULL_LIMBS, add_shifted, round_signed};
 use crate::lanes::sum::{Acc, dot, per_lane, sum, underflow};
 
@@ -60,33 +61,6 @@ const FLAG_HAS_POS_INF: u32 = 1 << 1;
 const FLAG_HAS_NEG_INF: u32 = 1 << 2;
 const FLAG_HAS_POS_ZERO_OR_NONZERO: u32 = 1 << 3;
 const FLAG_HAS_NEG_ZERO: u32 = 1 << 4;
-
-/// `two_prod_fma(a, b)` is bit-exact when the rounded product's biased
-/// exponent lies in `[54, 2046]`: the error term is then a normal (or zero)
-/// and neither half overflows. The exact product's unbiased exponent is
-/// `Ea + Eb` or one more, so the biased exponent sits in
-/// `[Ea + Eb + 1023, Ea + Eb + 1024]`. Require that whole interval to be inside
-/// the safe band. Without `std`, `two_prod_fma` is Veltkamp-Dekker, whose
-/// splitter overflows above biased exponent 2018 and whose high partial can
-/// overflow once the rounded product reaches biased exponent 2044.
-#[inline(always)]
-fn prod_split_is_exact(a: f64, b: f64) -> bool {
-    let ae = ((a.to_bits() >> 52) & 0x7ff) as i32;
-    let be = ((b.to_bits() >> 52) & 0x7ff) as i32;
-    if ae < 1 || be < 1 {
-        return false;
-    }
-    let sum = (ae - 1023) + (be - 1023);
-    let in_band = ((54 - 1023)..=(2046 - 1024)).contains(&sum);
-    #[cfg(feature = "std")]
-    {
-        in_band
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        in_band && ae <= 2018 && be <= 2018 && sum <= (2043 - 1024)
-    }
-}
 
 /// Fixed-size, `no_std`, `#[repr(C)]` bit-exact superaccumulator (552 bytes).
 ///
@@ -796,6 +770,10 @@ impl ReproAcc {
     /// full `2^-2148` lattice.
     #[inline]
     pub fn add_dot_slice(&mut self, x: &[f64], y: &[f64]) {
+        in_default(|| self.add_products(x, y));
+    }
+
+    fn add_products(&mut self, x: &[f64], y: &[f64]) {
         let n = x.len().min(y.len());
         if n == 0 {
             return;
@@ -883,16 +861,12 @@ impl ReproAcc {
 
     /// Accumulate the exact product `a * b` into this 552-byte superaccumulator.
     ///
-    /// Finite products whose rounded biased exponent is inside `[54, 2046]`
-    /// (and, without `std`, inside the Veltkamp-safe band) are split with
-    /// [`two_prod_fma`] into `a * b = p + e` and deposited with [`Self::add`].
-    /// That split is bit-exact: both terms are finite `binary64` values.
-    ///
-    /// Every other finite nonzero product is split as a signed integer mantissa
-    /// (at most 106 bits) times a power of two and scattered into
-    /// `bins[k] * 2^{32k - 1074}`. No `f64` multiply is performed, so a product
-    /// that overflows `f64::MAX` or underflows the `binary64` subnormal range
-    /// still contributes every bit that lands in the limb window. The window is
+    /// A finite nonzero product is a signed integer mantissa (at most 106 bits)
+    /// times a power of two, scattered into `bins[k] * 2^{32k - 1074}`. No
+    /// `f64` multiply is performed, so the floating-point environment has no
+    /// influence, and a product that overflows `f64::MAX` or underflows the
+    /// `binary64` subnormal range still contributes every bit that lands in the
+    /// limb window. The window is
     /// bit `0` = `2^-1074` through bit `2143` = `2^1069` (`67 * 32` bits).
     /// `f64::MAX * 2` has MSB exponent `1024` and fits; the top limb's extra
     /// `i64` bits are carry slack for the `2^20` normalize cadence, not more
@@ -906,27 +880,54 @@ impl ReproAcc {
     /// lattice and rounds once.
     #[inline]
     pub fn add_prod(&mut self, a: f64, b: f64) {
-        if !a.is_finite() || !b.is_finite() || a == 0.0 || b == 0.0 {
-            self.add(a * b);
-            return;
+        let [x, y] = [a, b].map(f64::to_bits);
+        let [field_a, field_b] = [x, y].map(|bits| (bits >> 52) as u32 & 0x7ff);
+        let normal = field_a.wrapping_sub(1).max(field_b.wrapping_sub(1)) < 2046;
+        // The last bit of the product in the window. Its unit is 2^(field_a + field_b - 2150).
+        let bit = (field_a + field_b).wrapping_sub(2150 - 1074);
+        if !normal || bit >= 32 * (REPRO_LIMBS as u32 - 4) {
+            // The compiler can turn a test for a zero into a comparison, which takes a subnormal
+            // number for zero in some environments.
+            return in_default(|| self.add_prod_extreme(a, b));
         }
-        if prod_split_is_exact(a, b) {
-            let (p, e) = two_prod_fma(a, b);
-            self.add(p);
-            if e != 0.0 {
-                self.add(e);
-            }
-            return;
+        let [x, y] = [x, y].map(|bits| (bits as i64, (1 << 52) | (bits & ((1 << 52) - 1))));
+        let product = u128::from(x.1) * u128::from(y.1);
+        let (low, high) = (product as u64, (product >> 64) as u64);
+        // The shift to the right is at least 1 and at most 32. So five limbs take the 106 bits.
+        let (limb, left) = ((bit / 32) as usize, bit % 32);
+        let right = 32 - left;
+        let middle = (low >> right) | (high << (64 - right));
+        let high = high >> right;
+        let parts = [low << left, middle, middle >> 32, high, high >> 32];
+        let sign = (x.0 ^ y.0) >> 63;
+        for (bin, part) in self.bins[limb..limb + 5].iter_mut().zip(parts) {
+            *bin += (i64::from(part as u32) ^ sign) - sign;
         }
-        self.add_prod_extreme(a, b);
+        self.flags |= FLAG_HAS_POS_ZERO_OR_NONZERO;
+        self.pending = self.pending.wrapping_add(1);
+        if self.pending >= NORMALIZE_INTERVAL {
+            self.normalize();
+        }
     }
 
-    /// Integer-mantissa deposit for a finite nonzero product outside the
-    /// `two_prod_fma` band. See [`Self::add_prod`].
+    /// [`Self::add_prod`] for a zero, a subnormal number, an infinity or a NaN, and for a product
+    /// that ends below the window or close to its top.
     #[cold]
     fn add_prod_extreme(&mut self, a: f64, b: f64) {
+        const INFINITY: u64 = 0x7ff << 52;
         let (na, ma, ea) = decode_f64(a);
         let (nb, mb, eb) = decode_f64(b);
+        let [x, y] = [a, b].map(|x| x.to_bits() & !(1 << 63));
+        let (least, most) = (x.min(y), x.max(y));
+        if least == 0 || most >= INFINITY {
+            // What `a * b` is, without an exception.
+            let product = match most {
+                INFINITY if least > 0 => f64::INFINITY,
+                INFINITY.. => f64::NAN,
+                _ => 0.0,
+            };
+            return self.add(if na == nb { product } else { -product });
+        }
         let prod = i128::from(ma) * i128::from(mb);
         let term = if na ^ nb { -prod } else { prod };
         self.add_dyadic_i128(term, ea + eb);
@@ -1470,11 +1471,13 @@ fn repro_sum_small_window(xs: &[f64]) -> Option<f64> {
 /// decides most cases. The accumulator adds up the others.
 #[inline]
 pub fn repro_sum(xs: &[f64]) -> f64 {
-    let sum = sum::<true>(xs);
-    match sum.rounded(per_lane(xs.len()), 0.0) {
-        Some(sum) => sum,
-        None => settle_sum(sum, xs),
-    }
+    in_default(|| {
+        let sum = sum::<true>(xs);
+        match sum.rounded(per_lane(xs.len()), 0.0) {
+            Some(sum) => sum,
+            None => settle_sum(sum, xs),
+        }
+    })
 }
 
 /// The sum of `xs` where its certificate leaves the last bit open. For a few numbers of similar
@@ -1658,10 +1661,10 @@ pub fn repro_dot(x: &[f64], y: &[f64]) -> f64 {
     debug_assert_eq!(x.len(), y.len());
     let n = x.len().min(y.len());
     let (x, y) = (&x[..n], &y[..n]);
-    match dot(x, y).rounded(per_lane(n), underflow(n, 0.0)) {
+    in_default(|| match dot(x, y).rounded(per_lane(n), underflow(n, 0.0)) {
         Some(dot) => dot,
         None => accumulated_dot(x, y),
-    }
+    })
 }
 
 /// [`repro_dot`] with the accumulator alone.
@@ -2173,7 +2176,7 @@ mod tests {
         neg.add_prod(tiny_n, -pow2(-52));
         assert_eq!(neg.finalize().to_bits(), 1u64 | (1u64 << 63));
 
-        // 2^-1000 * 2^-70 = 2^-1070, in-window subnormal, outside the FMA band.
+        // 2^-1000 * 2^-70 = 2^-1070, a subnormal number inside the window.
         let mut mid = ReproAcc::new();
         mid.add_prod(pow2(-1000), pow2(-70));
         assert_eq!(
@@ -2214,6 +2217,33 @@ mod tests {
     }
 
     #[test]
+    fn products_match_the_exact_dot_product_at_every_place_of_the_window() {
+        let mut bits = Bits(26);
+        // The last bit of a product, and a sum with two others that are far away.
+        for last in 0..=2143 - 105 {
+            let mut pair = |last: u64| {
+                let least = (last + 1076).saturating_sub(2046).max(1);
+                let most = (last + 1075).min(2046);
+                let field = least + bits.next() % (most - least + 1);
+                [field, last + 1076 - field].map(|field| {
+                    let (sign, fraction) = (bits.next() << 63, bits.next() >> 12);
+                    f64::from_bits(sign | (field << 52) | fraction)
+                })
+            };
+            let others = [last * 7 % 2039, last * 31 % 2039];
+            let pairs = [pair(last), pair(others[0]), pair(others[1])];
+            for count in 1..=pairs.len() {
+                let [x, y] = [0, 1].map(|i| pairs.map(|pair| pair[i]));
+                let (x, y) = (&x[..count], &y[..count]);
+                let mut acc = ReproAcc::new();
+                (0..count).for_each(|i| acc.add_prod(x[i], y[i]));
+                let exact = exact_dot_f64(x, y);
+                assert_eq!(acc.finalize().to_bits(), exact.to_bits(), "{x:?} {y:?}");
+            }
+        }
+    }
+
+    #[test]
     fn repro_add_3limb_headroom_past_overlap_chunk() {
         // shift = 31, full 53-bit significand: a 2-limb deposit puts `2^52 - 1`
         // in one limb. 4096 such adds exceed i64 (`4096 * 2^52 = 2^64`) while
@@ -2232,8 +2262,7 @@ mod tests {
 
     #[test]
     fn repro_add_prod_power_just_outside_fma_band_is_exact() {
-        // Unbiased exponent sum 1023 is outside the conservative FMA band
-        // (`sum > 1022`) even though `2^1023` itself is finite.
+        // `2^1023` is the largest power of two that is a binary64 number.
         let a = pow2(1023);
         let mut acc = ReproAcc::new();
         acc.add_prod(a, 1.0);
@@ -2242,8 +2271,8 @@ mod tests {
         acc.add_prod(pow2(-10), pow2(3));
         assert_eq!(acc.finalize().to_bits(), pow2(-7).to_bits());
 
-        // Multi-bit mantissa outside the FMA band, still an exact binary64 value,
-        // so a limb or sign error cannot hide behind cancellation.
+        // A mantissa of several bits, so a limb or sign error cannot hide behind
+        // cancellation.
         let b = 1.0 + pow2(-52);
         let mut wide = ReproAcc::new();
         wide.add_prod(a, b);

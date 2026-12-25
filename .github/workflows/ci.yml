@@ -130,7 +130,7 @@ jobs:
           cargo test -p rgsafemath-core "${tests[@]}"
           cargo test -p rgsafemath-core --no-default-features "${tests[@]}"
           cargo test -p rgsafemath-core --lib -- \
-            eft:: exact:: scan:: lanes:: frameops:: batchgeom:: software_sqrt \
+            environment:: eft:: exact:: scan:: lanes:: frameops:: batchgeom:: software_sqrt \
             circular:: hyperbolic:: power:: outward:: double_double:: cert::
       - name: Run the C++ header tests on this CPU
         if: matrix.emulator

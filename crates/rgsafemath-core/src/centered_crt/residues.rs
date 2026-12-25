@@ -1777,7 +1777,7 @@ mod tests {
                     let row = &a[at / n * k..][..k];
                     let column = b[at % n..].iter().step_by(n);
                     let products = row.iter().zip(column);
-                    let want = products.map(|(&x, &y)| u64::from(x) * u64::from(y)).sum();
+                    let want: u64 = products.map(|(&x, &y)| u64::from(x) * u64::from(y)).sum();
                     assert_eq!(out, want, "{m} {k} {n}");
                 }
             }

@@ -1,0 +1,446 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
+//! The floating-point environment of a thread.
+//!
+//! In the default environment every operation rounds to the nearest number, subnormal numbers
+//! count, and no exception stops the program. Rust code expects that. A program in another
+//! language can change it for its threads: interval arithmetic rounds up or down, fast-math
+//! libraries take subnormal numbers for zeros, and Fortran programs often stop at an overflow.
+//!
+//! The exact functions give the same bits in every environment. They compute in [`in_default`].
+
+use core::hint::black_box;
+
+/// Runs `work` in the default environment, and returns to the one of the thread.
+#[inline(always)]
+pub(crate) fn in_default<R>(work: impl FnOnce() -> R) -> R {
+    let control = register::get();
+    if control & !register::OCCURRED == register::DEFAULT {
+        work()
+    } else {
+        between(register::DEFAULT, control, work)
+    }
+}
+
+/// Runs `work` in the environment `during`, and leaves the thread with the environment `after`.
+#[cold]
+#[inline(never)]
+fn between<R>(during: u64, after: u64, work: impl FnOnce() -> R) -> R {
+    /// Changes the environment also after a panic.
+    struct After(u64);
+    impl Drop for After {
+        fn drop(&mut self) {
+            register::set(self.0);
+        }
+    }
+
+    let (mut work, mut result) = (Some(work), None);
+    let mut run = || result = work.take().map(|work| work());
+    // For the compiler, an operation has nothing to do with the register, so it could change
+    // their order. It cannot do that with a call of a function that it does not know.
+    let run: &mut dyn FnMut() = black_box(&mut run);
+    let after = After(after);
+    register::set(during);
+    run();
+    drop(after);
+    result.expect("the work is done")
+}
+
+/// The register MXCSR.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse")
+))]
+mod register {
+    use core::arch::asm;
+
+    /// No exception stops the program, and all other control bits are zero.
+    pub(super) const DEFAULT: u64 = 0x1f80;
+    /// Exceptions that have occurred. They do not change what an operation does, and the thread
+    /// can ask for them later.
+    pub(super) const OCCURRED: u64 = 0x3f;
+
+    #[inline(always)]
+    pub(super) fn get() -> u64 {
+        let mut control = 0_u32;
+        // Safety: the instruction writes four bytes to the address.
+        unsafe {
+            asm!(
+                "stmxcsr [{}]",
+                in(reg) &raw mut control,
+                options(nostack, preserves_flags)
+            );
+        }
+        u64::from(control)
+    }
+
+    pub(super) fn set(control: u64) {
+        let control = control as u32;
+        // Safety: the instruction reads four bytes from the address. All bits come from `get`,
+        // or they exist on every CPU.
+        unsafe { asm!("ldmxcsr [{}]", in(reg) &raw const control, options(nostack)) }
+    }
+}
+
+/// The register FPCR. The exceptions that have occurred are in another one.
+#[cfg(target_arch = "aarch64")]
+mod register {
+    use core::arch::asm;
+
+    pub(super) const DEFAULT: u64 = 0;
+    pub(super) const OCCURRED: u64 = 0;
+
+    #[inline(always)]
+    pub(super) fn get() -> u64 {
+        let control;
+        // Safety: the instruction only reads the register.
+        unsafe {
+            asm!(
+                "mrs {}, fpcr",
+                out(reg) control,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        control
+    }
+
+    pub(super) fn set(control: u64) {
+        // Safety: all bits come from `get`, or they exist on every CPU.
+        unsafe {
+            asm!(
+                "msr fpcr, {}",
+                in(reg) control,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+}
+
+/// WebAssembly has only the default environment. On other CPUs that of the thread stays.
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "x86", target_feature = "sse"),
+    target_arch = "aarch64"
+)))]
+mod register {
+    pub(super) const DEFAULT: u64 = 0;
+    pub(super) const OCCURRED: u64 = 0;
+
+    #[inline(always)]
+    pub(super) fn get() -> u64 {
+        DEFAULT
+    }
+
+    pub(super) fn set(_: u64) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary128::{self, Acc, Binary128, Binary128Opts};
+    use crate::centered_crt::*;
+    use crate::cert::{exact_dot_f64, exact_sum_f64};
+    use crate::eig_cert::{sym_gev_exact_rayleigh, sym_gev_exact_residual};
+    use crate::exact::gemm_exact_residual;
+    use crate::frameops::*;
+    use crate::half::repro_sum_bf16;
+    use crate::lanes::packed::testing::Bits;
+    use crate::repro::{ReproAcc, repro_dot, repro_sum};
+    use crate::siam::exact_sum_sign;
+    use alloc::{vec, vec::Vec};
+
+    /// Environments that differ from the default one.
+    const OTHERS: &[(&str, u64)] = if cfg!(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse")
+    )) {
+        &[
+            ("subnormal numbers are zeros", 0x9fc0),
+            ("down", 0x3f80),
+            ("up", 0x5f80),
+            ("towards zero", 0x7f80),
+            // An invalid operation, a division by zero or an overflow.
+            ("some exceptions stop the program", 0x1900),
+        ]
+    } else if cfg!(target_arch = "aarch64") {
+        &[
+            ("subnormal numbers are zeros", 1 << 24),
+            ("up", 1 << 22),
+            ("down", 2 << 22),
+            ("towards zero", 3 << 22),
+        ]
+    } else {
+        &[]
+    };
+
+    /// The result of `work` in each environment that a caller can have. `work` calls functions of
+    /// this crate, and they have to leave the environment as it is.
+    fn in_every_environment<R>(work: impl Fn() -> R) -> Vec<(&'static str, R)> {
+        let run = |&(name, control): &(&'static str, u64)| {
+            let settings = || register::get() & !register::OCCURRED;
+            let (result, after) = between(control, register::DEFAULT, || (work(), settings()));
+            assert_eq!(after, control, "{name}");
+            assert_eq!(settings(), register::DEFAULT, "{name}");
+            (name, result)
+        };
+        OTHERS.iter().map(run).collect()
+    }
+
+    #[test]
+    fn work_runs_in_the_default_environment() {
+        for (name, control) in in_every_environment(|| in_default(register::get)) {
+            assert_eq!(control, register::DEFAULT, "{name}");
+        }
+    }
+
+    #[test]
+    fn exceptions_that_have_occurred_stay_known() {
+        for &(name, control) in OTHERS {
+            let control = control | register::OCCURRED;
+            let after = between(control, register::DEFAULT, || {
+                in_default(|| assert_eq!(register::get(), register::DEFAULT, "{name}"));
+                register::get()
+            });
+            assert_eq!(after, control, "{name}");
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_panic_does_not_change_the_environment() {
+        let stopped = || {
+            let work = || in_default(|| -> u64 { panic!("no result") });
+            std::panic::catch_unwind(work).is_err()
+        };
+        for (name, stopped) in in_every_environment(stopped) {
+            assert!(stopped, "{name}");
+        }
+    }
+
+    /// `A`, `B` and `C` for a product with these sizes.
+    fn operands(bits: &mut Bits, [m, k, n]: [usize; 3], kind: usize) -> [Vec<f64>; 3] {
+        let two = |exponent: i32| f64::from_bits(((1023 + exponent) as u64) << 52);
+        let mut entry = |of_b: bool, t: usize| match kind {
+            0 => bits.number(3),
+            // Half of the sums lie half way between two numbers.
+            1 => [0.0, 1.0, -1.0, 2.0, 3.0, -5.0, two(53), -two(54)][bits.next() as usize % 8],
+            // All products are of similar size, and every second one has a subnormal factor.
+            _ if of_b => bits.number(3) * if t % 2 == 1 { two(400) } else { 1.0 },
+            _ if t % 2 == 1 => f64::from_bits(bits.next() & (1 << 63 | ((1 << 52) - 1))),
+            _ => bits.number(3) * two(-625),
+        };
+        let a: Vec<f64> = (0..m * k).map(|i| entry(false, i % k)).collect();
+        let b: Vec<f64> = (0..k * n).map(|i| entry(true, i / n)).collect();
+        // Most of a residual cancels.
+        let c = exact_gemm_dispatch(&a, &b, m, k, n, ExactGemmSelect::BoundedLimb).unwrap();
+        [a, b, c]
+    }
+
+    /// The bits of what the exact functions return.
+    fn results([a, b, c]: &[Vec<f64>; 3], [m, k, n]: [usize; 3]) -> Vec<(&'static str, Vec<u64>)> {
+        let mut all = Vec::new();
+        let mut add = |name, numbers: &[f64]| {
+            all.push((
+                name,
+                numbers.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            ));
+        };
+        for (name, backend) in [
+            ("automatic product", ExactGemmSelect::Auto),
+            ("limbs", ExactGemmSelect::BoundedLimb),
+            ("sparse panel", ExactGemmSelect::SparsePanel),
+            ("residues", ExactGemmSelect::OutputLatticeCrt),
+        ] {
+            add(name, &exact_gemm_dispatch(a, b, m, k, n, backend).unwrap());
+        }
+        add(
+            "lattice",
+            &output_lattice_crt_gemm(a, b, m, k, n, true).unwrap().0,
+        );
+        let (product, plan) = output_lattice_exact_gemm(a, b, m, k, n).unwrap();
+        add("planned product", &product);
+        let balanced = OutputLatticeScaling::RowColBalanced;
+        let balanced = plan_output_lattice_with(a, b, m, k, n, balanced).unwrap();
+        for plan in [plan, balanced] {
+            add("unit", &[f64::from(plan.lattice_exp)]);
+            add("width", &[f64::from(plan.bit_width)]);
+        }
+        if let Ok(part) = output_lattice_split_k_partial(a, b, m, k, n, &plan, false) {
+            add("merged", &merge_output_lattice_partials(&[part]).unwrap());
+        }
+        let parts = output_lattice_pack_residues(a, b, m, k, n, true).unwrap();
+        if parts.covered {
+            let (moduli, unit) = (&parts.moduli, parts.plan.lattice_exp);
+            let packed = output_lattice_finalize_from_residues(moduli, &parts.packed, m, n, unit);
+            add("packed", &packed.unwrap());
+        }
+        let mut residual = vec![0.0; m * n];
+        gemm_exact_residual(a, b, c, m, k, n, &mut residual).unwrap();
+        add("residual", &residual);
+
+        // The first numbers of the operands, in symmetric matrices.
+        let size = m.min(n);
+        let symmetric = |entries: &[f64]| -> Vec<f64> {
+            let entry = |i: usize| {
+                let (row, column) = (i / size, i % size);
+                entries[row.min(column) * size + row.max(column)]
+            };
+            (0..size * size).map(entry).collect()
+        };
+        let (left, right) = (symmetric(c), symmetric(&product));
+        let (column, value) = (&b[..size], &a[..1]);
+        let mut residual = vec![0.0; size];
+        sym_gev_exact_residual(&left, &right, column, value, size, 1, &mut residual).unwrap();
+        add("residual of a pair", &residual);
+        if let Ok((quotient, x, y)) = sym_gev_exact_rayleigh(&left, &right, column, size) {
+            add("Rayleigh quotient", &[quotient, x, y]);
+        }
+
+        let len = a.len().min(b.len());
+        let (a, b) = (&a[..len], &b[..len]);
+        let halves: Vec<u16> = a.iter().map(|x| x.to_bits() as u16 & 0x80ff).collect();
+        add(
+            "sum",
+            &[
+                repro_sum(a),
+                frame_exact_sum(b),
+                frame_exact_mean(a),
+                exact_sum_f64(a),
+                repro_sum_bf16(&halves),
+            ],
+        );
+        let signs = a.iter().map(|&x| f64::from(exact_sum_sign(&[x])));
+        add("signs", &signs.collect::<Vec<_>>());
+        let (mut each, mut slice) = (ReproAcc::new(), ReproAcc::new());
+        a.iter().for_each(|&x| each.add(x));
+        slice.add_slice(a);
+        slice.merge(&each);
+        add("accumulators", &[each.finalize(), slice.finalize()]);
+        let (mut one_by_one, mut at_once) = (ReproAcc::new(), ReproAcc::new());
+        a.iter()
+            .zip(b)
+            .for_each(|(&x, &y)| one_by_one.add_prod(x, y));
+        at_once.add_dot_slice(a, b);
+        add(
+            "dot product",
+            &[
+                repro_dot(a, b),
+                exact_dot_f64(a, b),
+                one_by_one.finalize(),
+                at_once.finalize(),
+            ],
+        );
+        let ((v, _), (w, _)) = (a.as_chunks::<3>(), b.as_chunks::<3>());
+        let masses = &a[..v.len()];
+        add("centroid", &frame_exact_centroid(w, masses));
+        add(
+            "covariance",
+            frame_exact_covariance(v, w, masses).as_flattened(),
+        );
+        add("energy", &[frame_exact_kinetic(masses, v)]);
+        add("distance", &[frame_exact_sqdist(v, w)]);
+        all
+    }
+
+    #[test]
+    fn exact_functions_do_not_depend_on_the_environment() {
+        let mut bits = Bits(5);
+        for sizes in [[1, 1, 1], [2, 5, 3], [9, 20, 17], [40, 33, 24]] {
+            for kind in 0..3 {
+                for _ in 0..4 {
+                    let operands = operands(&mut bits, sizes, kind);
+                    let want = results(&operands, sizes);
+                    for (name, got) in in_every_environment(|| results(&operands, sizes)) {
+                        for (got, want) in got.iter().zip(&want) {
+                            assert_eq!(got, want, "{name}, {sizes:?}, kind {kind}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The bits of what the functions for binary128 return, on up to four threads.
+    fn binary128_results() -> Vec<(u64, u64)> {
+        let mut bits = Bits(7);
+        let mut numbers = || -> Vec<Binary128> {
+            let mut number = || {
+                let [low, high] = [bits.next(), bits.next()];
+                let exponent = 16383 - 8 + high % 16;
+                Binary128::from_bits(low, exponent << 48 | high >> 16)
+            };
+            (0..200).map(|_| number()).collect()
+        };
+        let [mut a, b, c] = [numbers(), numbers(), numbers()];
+        // The root of a square or of one of its neighbours is close to a number or half way
+        // between two numbers.
+        for (i, x) in b.iter().enumerate() {
+            let (low, high) = x.mul(*x).to_bits();
+            a.push(Binary128::from_bits(low.wrapping_add(i as u64 % 3), high));
+        }
+        let opts = Binary128Opts {
+            threads: 4,
+            share: 16,
+            ..Default::default()
+        };
+        let exact = Binary128Opts {
+            accumulate: Acc::Reproducible as u32,
+            ..opts
+        };
+        let len = b.len();
+        let mut all = vec![
+            binary128::sum(&a, exact),
+            binary128::dot(&b, &c, exact),
+            binary128::norm2(&b, exact),
+        ];
+        all.extend((0..100).map(|i| Binary128::from_f32(f32::from_bits(i * 86_000))));
+        all.extend(a.iter().map(|x| x.sqrt()));
+        let mut out = vec![Binary128::ZERO; a.len()];
+        binary128::sqrt_slice(&a, &mut out, opts).unwrap();
+        all.extend_from_slice(&out);
+        let out = &mut out[..len];
+        binary128::div_slice(&b, &c, out, opts).unwrap();
+        all.extend_from_slice(out);
+        binary128::fma_slice(&a[..len], &b, &c, out, opts).unwrap();
+        all.extend_from_slice(out);
+        all.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn binary128_functions_do_not_depend_on_the_environment() {
+        let want = binary128_results();
+        for (name, got) in in_every_environment(binary128_results) {
+            let first = got.iter().zip(&want).position(|(got, want)| got != want);
+            assert_eq!(first, None, "{name}");
+        }
+    }
+
+    /// The threads of a pool have the environment of the thread that has started it.
+    #[cfg(feature = "par")]
+    #[test]
+    fn exact_functions_do_not_depend_on_the_environment_of_the_pool() {
+        let mut bits = Bits(6);
+        let sizes = [40, 33, 24];
+        for &(name, control) in OTHERS {
+            let start = move |_| register::set(control);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .start_handler(start);
+            let pool = pool.build().unwrap();
+            let want = binary128_results();
+            for _ in 0..8 {
+                let got = pool.install(|| in_default(binary128_results));
+                assert!(got == want, "{name}, binary128");
+            }
+            for kind in 0..3 {
+                let operands = operands(&mut bits, sizes, kind);
+                let want = results(&operands, sizes);
+                for _ in 0..8 {
+                    let got = pool.install(|| in_default(|| results(&operands, sizes)));
+                    assert_eq!(got, want, "{name}, kind {kind}");
+                }
+            }
+        }
+    }
+}

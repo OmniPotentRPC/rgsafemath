@@ -63,6 +63,16 @@ def check_scalar_dot_axis(axis: int | tuple[int, ...] | None) -> None:
         raise ValueError(f"axis {index} is out of bounds for array of dimension 0")
 
 
+def scalar_dot_axis(axis: int | tuple[int, ...] | None) -> None:
+    """Read a 0-d dot axis once and return the sum axis.
+
+    The owner consumes the index-like value here. ``None`` is the recorded
+    0-d sum axis and does not call ``operator.index`` again.
+    """
+    check_scalar_dot_axis(axis)
+    return None
+
+
 def normalize_axes(ndim: int, axis: int | tuple[int, ...] | None) -> tuple[int, ...]:
     """Unique axes in ``[-ndim, ndim)``.
 
@@ -127,9 +137,5 @@ def scalar_dot_sum(
     ``-1`` and ``0`` are outside the Array API interval ``[-0, 0)``.
     An array of rank 1 or more forwards the axis that ``resolve_axis`` read.
     """
-    if array.ndim == 0:
-        check_scalar_dot_axis(axis)
-        resolved = None
-    else:
-        resolved = resolve_axis(axis)
+    resolved = scalar_dot_axis(axis) if array.ndim == 0 else resolve_axis(axis)
     return _namespace_sum(array, resolved, keepdims, dtype)

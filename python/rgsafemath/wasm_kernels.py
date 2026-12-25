@@ -21,6 +21,7 @@ from rgsafemath.axes import (
     normalize_axes,
     reduction_sum,
     reshape,
+    scalar_dot_axis,
     scalar_dot_sum,
     transpose,
 )
@@ -148,7 +149,7 @@ def jax_dot(
     if left_f64.shape != right_f64.shape:
         raise ValueError(f"dot operands differ: {left_f64.shape} and {right_f64.shape}")
     if left_f64.ndim == 0:
-        check_scalar_dot_axis(axis)
+        axis = scalar_dot_axis(axis)
     if mode == "native":
         return scalar_dot_sum(
             left_raw * right_raw,

@@ -184,6 +184,41 @@ def test_index_like_scalar_dot_axes():
     np.testing.assert_array_equal(forwarded, np.array([3.0, 7.0]))
 
 
+class _IndexOnce:
+    """Index-like axis. ``__index__`` is not safe to call twice, and ``__eq__`` must not run."""
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+        self.reads = 0
+
+    def __index__(self) -> int:
+        self.reads += 1
+        if self.reads != 1:
+            raise RuntimeError("axis was read more than once")
+        return self.value
+
+    def __eq__(self, other: object) -> bool:
+        raise AssertionError("axis compared with ==")
+
+
+def test_scalar_dot_reads_an_index_like_axis_once():
+    """A 0-d dot reads the original axis with operator.index one time."""
+    scalar = np.float64(3.0)
+    partner = np.float64(4.0)
+    product_bits = int(np.float64(12.0).view(np.uint64))
+    for mode in ("repro", "accurate", "native"):
+        axis = _IndexOnce(-1)
+        got = wk.jax_dot(scalar, partner, axis, True, mode)
+        assert axis.reads == 1
+        assert got.shape == ()
+        assert int(np.asarray(got, dtype=np.float64).view(np.uint64)) == product_bits
+        bad = _IndexOnce(1)
+        with pytest.raises(ValueError, match="out of bounds") as raised:
+            wk.jax_dot(scalar, partner, bad, False, mode)
+        assert bad.reads == 1
+        assert any(frame.name == "check_scalar_dot_axis" for frame in raised.traceback)
+
+
 def test_native_ops_use_the_array_namespace():
     """Reshape, moveaxis, and the native sum call the array's namespace."""
     from rgsafemath.axes import moveaxis, reduction_sum, reshape, scalar_dot_sum

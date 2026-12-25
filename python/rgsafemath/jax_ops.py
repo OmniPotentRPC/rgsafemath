@@ -30,11 +30,11 @@ if sys.platform != "emscripten":
 
 from rgsafemath._platform import require_gpu
 from rgsafemath.axes import (
-    check_scalar_dot_axis,
     expand_dims,
     moveaxis,
     reduction_sum,
     reshape,
+    scalar_dot_axis,
     scalar_dot_sum,
     transpose,
 )
@@ -469,7 +469,7 @@ def repro_dot(
     if ax.shape != ay.shape:
         raise ValueError(f"repro_dot requires matching shapes, got {ax.shape} and {ay.shape}")
     if ax.ndim == 0:
-        check_scalar_dot_axis(axis)
+        axis = scalar_dot_axis(axis)
     if mode == "native":
         return scalar_dot_sum(ax * ay, axis, keepdims)
     if mode == "accurate":

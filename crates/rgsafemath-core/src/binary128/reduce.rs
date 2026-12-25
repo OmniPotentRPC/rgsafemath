@@ -9,6 +9,7 @@
 //! A run of finite products stays in a 384-bit window and rounds once.
 //! A special, or a product that does not fit, spills into the full bins.
 
+use crate::environment::in_default;
 use alloc::boxed::Box;
 use alloc::vec;
 
@@ -36,20 +37,20 @@ const NAN_AFTER_POS_INF: u32 = 64;
 const NAN_AFTER_NEG_INF: u32 = 128;
 
 pub(super) fn sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
-    match acc(opts) {
+    in_default(|| match acc(opts) {
         Acc::Compensated => comp_sum(xs, opts),
         Acc::Reproducible => repro_sum(xs, opts),
         Acc::Plain => plain_sum(xs, opts),
-    }
+    })
 }
 
 pub(super) fn dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
     let n = x.len().min(y.len());
-    match acc(opts) {
+    in_default(|| match acc(opts) {
         Acc::Compensated => comp_dot(&x[..n], &y[..n], opts),
         Acc::Reproducible => repro_dot(&x[..n], &y[..n], opts),
         Acc::Plain => plain_dot(&x[..n], &y[..n], opts),
-    }
+    })
 }
 
 pub(super) fn norm2(x: &[Binary128], opts: Binary128Opts) -> Binary128 {

@@ -391,10 +391,12 @@ mod tests {
             // With equal parts of both eigenvectors, no radius can be shorter than the distance.
             let mix = [1.0, -1.0, 0.25, 1e-6, -30.0][case % 5];
             let [mut a, mut b, mut x] = known(&mut bits, n, schur, mix);
-            // The smallest eigenvalue of `B` is at most `x^T B x / x^T x`. With equal parts of both
-            // eigenvectors, `x^T B x` is two.
+            // Without its first part, `x` is a `v` with `v^T B v = 1`. The smallest eigenvalue of
+            // `B` is at most `1 / v^T v`.
+            let mut v = x.clone();
+            v[0] -= mix / sqrt_f64(b[0]);
             let trace: f64 = (0..n).map(|i| b[i * n + i]).sum();
-            let loss = unit_roundoff() * trace * x.iter().map(|x| x * x).sum::<f64>();
+            let loss = unit_roundoff() * trace * v.iter().map(|v| v * v).sum::<f64>();
             if case % 3 == 0 {
                 // A scaling of the unknowns changes no eigenvalue.
                 for i in 0..n {
@@ -408,7 +410,11 @@ mod tests {
                     }
                 }
             }
-            let [radius, lambda] = bound(&a, &b, &x).unwrap();
+            let Ok([radius, lambda]) = bound(&a, &b, &x) else {
+                // `B` is singular but for the rounding errors.
+                assert!(loss > 0.25, "case {case}: {loss:e}");
+                continue;
+            };
             let distance = distance(lambda, schur);
             assert!(radius >= distance, "case {case}: {radius:e} < {distance:e}");
             if mix.abs() == 1.0 && loss < 0.25 {

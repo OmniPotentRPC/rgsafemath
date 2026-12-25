@@ -1810,6 +1810,7 @@ fn is_zero_mag(x: Binary128, exp: u64) -> bool {
 mod window_tests {
     use super::{Exact, dot_one, dot4_exact, finish_part, merge_part, partial_part};
     use crate::binary128::{Acc, Arith, Binary128, Binary128Opts};
+    use alloc::vec;
     use alloc::vec::Vec;
 
     fn slow(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
@@ -1991,5 +1992,27 @@ mod window_tests {
         let mag = super::super::u256::U256::from_u128(100);
         assert!(!super::cluster_add(&mut bins, 0, 0, 0, mag));
         assert_eq!(bins[0], i64::MAX - 5);
+    }
+
+    #[test]
+    fn long_dot_overflow_stays_on_the_tight_walk() {
+        let near = repro(Arith::Correct as u32);
+        let zero = repro(Arith::TowardZero as u32);
+        let mut x = vec![Binary128::ONE; 4096];
+        let mut y = vec![Binary128::ONE; 4096];
+        x[100] = Binary128::from_bits(0, 0x7ffe_0000_0000_0000);
+        y[100] = Binary128::from_bits(0, 0x4000_0000_0000_0000);
+        assert_eq!(dot_one(&x, &y, 1, x.len(), near), Binary128::INFINITY);
+        assert_eq!(
+            dot_one(&x, &y, 1, x.len(), zero),
+            Binary128::from_bits(u64::MAX, 0x7ffe_ffff_ffff_ffff)
+        );
+        // Opposite overflow products cancel, so the tight walk must not
+        // return infinity.
+        x[200] = Binary128::from_bits(0, 0x7ffe_0000_0000_0000);
+        y[200] = Binary128::from_bits(0, 0xc000_0000_0000_0000);
+        let expect = slow(&x, &y, near);
+        assert_eq!(dot_one(&x, &y, 1, x.len(), near), expect);
+        assert_eq!(dot_one(&x, &y, 1, x.len(), zero), slow(&x, &y, zero));
     }
 }

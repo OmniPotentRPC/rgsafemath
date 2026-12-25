@@ -325,34 +325,37 @@ fn repro_rows(
     let mut panel = 0;
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if unit && super::dot_x86::ifma_ready() {
+        // The sample reads the columns in place. The panel copy is allocated
+        // only once a panel fits the unit product. A wide panel takes the
+        // exact dots, and the next panel is still offered to unit IFMA.
         let mut packed: Vec<Binary128> = Vec::new();
         while panel + 8 <= n {
-            if rows > 0 && super::dot_x86::columns_span_exceeds(&a[..k], &columns[panel * k..], k) {
-                break;
-            }
-            if packed.is_empty() {
-                packed = vec![Binary128::ZERO; k * 8];
-            }
-            for lane in 0..8 {
-                let col = &columns[(panel + lane) * k..(panel + lane + 1) * k];
-                for p in 0..k {
-                    packed[p * 8 + lane] = col[p];
+            let mut wide =
+                rows > 0 && super::dot_x86::columns_span_exceeds(&a[..k], &columns[panel * k..], k);
+            if !wide {
+                if packed.is_empty() {
+                    packed = vec![Binary128::ZERO; k * 8];
                 }
-            }
-            let mut done = true;
-            for i in 0..rows {
-                let row = &a[i * k..(i + 1) * k];
-                let Some(accs) = super::dot_x86::accum_unit_packed(row, &packed, k) else {
-                    done = false;
-                    break;
-                };
                 for lane in 0..8 {
-                    let value = super::dot_x86::round_wide(accs[lane], reduce_mode(opts));
-                    store(&mut c[i * n + panel + lane], value, opts.streaming != 0);
+                    let col = &columns[(panel + lane) * k..(panel + lane + 1) * k];
+                    for p in 0..k {
+                        packed[p * 8 + lane] = col[p];
+                    }
+                }
+                for i in 0..rows {
+                    let row = &a[i * k..(i + 1) * k];
+                    let Some(accs) = super::dot_x86::accum_unit_packed(row, &packed, k) else {
+                        wide = true;
+                        break;
+                    };
+                    for lane in 0..8 {
+                        let value = super::dot_x86::round_wide(accs[lane], reduce_mode(opts));
+                        store(&mut c[i * n + panel + lane], value, opts.streaming != 0);
+                    }
                 }
             }
-            if !done {
-                break;
+            if wide {
+                repro_exact_columns(a, columns, c, rows, n, k, panel, panel + 8, opts);
             }
             panel += 8;
         }
@@ -1017,4 +1020,75 @@ fn fence(opts: Binary128Opts) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = opts;
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+
+    fn unit_entry(bits: u64) -> Binary128 {
+        Binary128::from_bits(bits, 0x3fff_0000_0000_0000 | (bits & 0x0000_ffff_ffff_ffff))
+    }
+
+    fn wide_entry(index: u64) -> Binary128 {
+        let field = 1 + ((index.wrapping_mul(17).wrapping_add(31)) % 0x7ffd);
+        let hi = (field << 48) | (index & 0x0000_ffff_ffff_ffff);
+        Binary128::from_bits(index.wrapping_mul(3), hi)
+    }
+
+    #[test]
+    fn later_narrow_panel_matches_the_exact_dot() {
+        let k = 32usize;
+        let n = 16usize;
+        let rows = 2usize;
+        let mut a = alloc::vec::Vec::new();
+        for r in 0..rows {
+            for p in 0..k {
+                a.push(unit_entry((r as u64 + 1).wrapping_mul(1000 + p as u64)));
+            }
+        }
+        let mut b = alloc::vec![Binary128::ZERO; k * n];
+        for p in 0..k {
+            for j in 0..8 {
+                b[p * n + j] = wide_entry((p * 8 + j) as u64 + 9);
+            }
+            for j in 8..16 {
+                b[p * n + j] = unit_entry((p as u64 + 3).wrapping_mul(50 + j as u64));
+            }
+        }
+        let mut opts = Binary128Opts::correct();
+        opts.accumulate = Acc::Reproducible as u32;
+        let mut c = alloc::vec![Binary128::ZERO; rows * n];
+        gemm(&a, &b, &mut c, rows, n, k, opts).unwrap();
+        for r in 0..rows {
+            let row = &a[r * k..(r + 1) * k];
+            for j in 0..n {
+                let mut col = alloc::vec::Vec::with_capacity(k);
+                for p in 0..k {
+                    col.push(b[p * n + j]);
+                }
+                let expect = reduce::dot_one(row, &col, 1, k, opts);
+                assert_eq!(c[r * n + j], expect, "row {r} col {j}");
+            }
+        }
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        if super::super::dot_x86::ifma_ready() {
+            let mut columns = alloc::vec![Binary128::ZERO; n * k];
+            for j in 0..n {
+                for p in 0..k {
+                    columns[j * k + p] = b[p * n + j];
+                }
+            }
+            assert!(super::super::dot_x86::columns_span_exceeds(
+                &a[..k],
+                &columns,
+                k
+            ));
+            assert!(!super::super::dot_x86::columns_span_exceeds(
+                &a[..k],
+                &columns[8 * k..],
+                k
+            ));
+        }
+    }
 }

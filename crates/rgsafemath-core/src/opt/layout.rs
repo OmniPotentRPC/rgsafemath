@@ -20,8 +20,6 @@
 
 use crate::hwtopo::HardwareTopology;
 
-// The body file sits next to this module, not inside it.
-#[path = "stencil.rs"]
 mod stencil;
 pub use stencil::{
     DEFAULT_STENCIL_CHUNK_CELLS, MAX_STENCIL_STEPS, StencilBody, StencilMemory, StencilOptions,
@@ -86,9 +84,16 @@ impl VectorLayout {
     /// Scalars stored for one cell.
     #[must_use]
     pub const fn components(self) -> usize {
+        let [parts, width] = self.parts();
+        parts * width
+    }
+
+    /// Grids that follow each other in memory, and scalars in a cell of each.
+    const fn parts(self) -> [usize; 2] {
         match self {
-            Self::Scalar => 1,
-            Self::AoS | Self::SoA => 3,
+            Self::Scalar => [1, 1],
+            Self::AoS => [1, 3],
+            Self::SoA => [3, 1],
         }
     }
 }
@@ -148,7 +153,7 @@ fn spread3(v: u64) -> u64 {
 }
 
 /// Gather every third bit of `v` into the low 21 bits.
-pub(super) fn compact3(v: u64) -> u64 {
+fn compact3(v: u64) -> u64 {
     let mut x = v & 0x1249_2492_4924_9249;
     x = (x | (x >> 2)) & 0x10c3_0c30_c30c_30c3;
     x = (x | (x >> 4)) & 0x100f_00f0_0f00_f00f;
@@ -168,7 +173,7 @@ fn spread2(v: u64) -> u64 {
     x
 }
 
-pub(super) fn compact2(v: u64) -> u64 {
+fn compact2(v: u64) -> u64 {
     let mut x = v & 0x5555_5555_5555_5555;
     x = (x | (x >> 1)) & 0x3333_3333_3333_3333;
     x = (x | (x >> 2)) & 0x0f0f_0f0f_0f0f_0f0f;
@@ -598,48 +603,26 @@ fn l1_tile_side(dim: usize, components: usize) -> u64 {
     }
 }
 
-/// Face-neighbor storage indices of a grid, computed once.
+/// A grid with the place of each of its bricks in memory, computed once.
 ///
-/// Each stored cell has two neighbors on each axis.
-/// A slot of all ones is an outside cell under the zero boundary.
+/// On a curve, every call of [`GridLayout::stencil_with`] needs these places.
+/// A curve through single cells has one for each cell.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GridNeighbors {
     layout: GridLayout,
     boundary: Boundary,
-    neighbors: alloc::vec::Vec<u64>,
-    prepared: stencil::Prepared,
+    bricks: stencil::Bricks,
 }
 
 impl GridNeighbors {
-    /// Neighbor table of the layout under the boundary.
+    /// The places for a layout, and the boundary of all later calls.
     #[must_use]
     pub fn new(layout: GridLayout, boundary: Boundary) -> Option<Self> {
-        let dim = layout.dim as usize;
-        let cells = usize::try_from(layout.cells).ok()?;
-        let mut neighbors = alloc::vec![u64::MAX; cells.checked_mul(2 * dim)?];
-        #[allow(clippy::needless_range_loop)]
-        for d in 0..layout.cells {
-            let cell = layout.cell(d)?;
-            if !layout.in_grid(cell) {
-                continue;
-            }
-            let mut k = 0usize;
-            #[allow(clippy::needless_range_loop)]
-            for axis in 0..dim {
-                for step in [-1i64, 1] {
-                    if let Some(nb) = layout.neighbor(cell, axis, step, boundary) {
-                        neighbors[d as usize * 2 * dim + k] = layout.index(nb)?;
-                    }
-                    k += 1;
-                }
-            }
-        }
-        let prepared = stencil::prepared_table(&layout, boundary)?;
+        let bricks = stencil::Bricks::new(&layout)?;
         Some(Self {
             layout,
             boundary,
-            neighbors,
-            prepared,
+            bricks,
         })
     }
 
@@ -655,85 +638,25 @@ impl GridNeighbors {
         self.boundary
     }
 
-    /// Face-neighbor stencil that reads the stored neighbor table.
+    /// Face-neighbor stencil with the default options.
     ///
-    /// The body is table SIMD.
-    /// The center cell is not decoded.
     /// The bits match the decode body.
     pub fn stencil(&self, input: &[f64], output: &mut [f64]) -> bool {
-        self.stencil_with(
-            input,
-            output,
-            stencil::StencilOptions::new(stencil::StencilBody::TableSimd),
-        )
+        self.stencil_with(input, output, StencilOptions::default())
     }
 
-    /// Face-neighbor stencil over the prepared table with chosen options.
+    /// Face-neighbor stencil with chosen options.
     ///
-    /// A decode body ignores the stored table.
-    /// Table and runs bodies read that table.
-    /// On a curve, every other body also reads the stored runs.
-    /// On a row-major or blocked grid, every other body uses its own interior.
-    /// This table is owned by the caller.
-    /// It does not use the process-wide reuse cache.
-    /// A parallel chunk visits only its own lines and prepared runs.
-    pub fn stencil_with(
-        &self,
-        input: &[f64],
-        output: &mut [f64],
-        opts: stencil::StencilOptions,
-    ) -> bool {
-        let g = &self.layout;
-        let Some(need) = g.scalars() else {
-            return false;
-        };
-        if input.len() != need || output.len() != need {
-            return false;
-        }
-        stencil::stencil_all(
-            g,
-            Some(&self.prepared),
-            input,
-            output.as_mut_ptr(),
-            self.boundary,
-            opts,
-        )
+    /// It does the same as [`GridLayout::stencil_with`] and does not look at
+    /// [`StencilOptions::table`].
+    pub fn stencil_with(&self, input: &[f64], output: &mut [f64], opts: StencilOptions) -> bool {
+        let bricks = Some(&self.bricks);
+        stencil::run(&self.layout, bricks, input, output, self.boundary, opts)
     }
 
-    /// Earlier face-neighbor stencil that decodes the center cell.
+    /// Face-neighbor stencil by its definition, cell by cell.
     pub fn stencil_decode(&self, input: &[f64], output: &mut [f64]) -> bool {
-        let g = &self.layout;
-        let Some(need) = g.scalars() else {
-            return false;
-        };
-        if input.len() != need || output.len() != need {
-            return false;
-        }
-        let dim = g.dim as usize;
-        let faces = 2 * dim;
-        #[allow(clippy::needless_range_loop)]
-        for d in 0..g.cells {
-            let base = d as usize * faces;
-            let Some(cell) = g.cell(d) else {
-                return false;
-            };
-            for comp in 0..g.vector.components() {
-                let here = g.slot(d, comp);
-                if !g.in_grid(cell) {
-                    output[here] = 0.0;
-                    continue;
-                }
-                let mut acc = 0.0_f64;
-                for k in 0..faces {
-                    let nd = self.neighbors[base + k];
-                    if nd != u64::MAX {
-                        acc += input[g.slot(nd, comp)];
-                    }
-                }
-                output[here] = acc - faces as f64 * input[here];
-            }
-        }
-        true
+        self.stencil_with(input, output, StencilOptions::new(StencilBody::Decode))
     }
 }
 
@@ -1018,24 +941,6 @@ impl GridLayout {
         (0..self.dim as usize).all(|i| cell[i] < self.extent[i])
     }
 
-    fn row_major_cells(&self) -> u64 {
-        let mut n = 1u64;
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..self.dim as usize {
-            n *= self.extent[i];
-        }
-        n
-    }
-
-    fn row_major(&self, cell: [u64; 3]) -> u64 {
-        let mut d = 0u64;
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..self.dim as usize {
-            d = d * self.extent[i] + cell[i];
-        }
-        d
-    }
-
     /// Storage index of a cell of the padded grid.
     #[must_use]
     pub fn index(&self, cell: [u64; 3]) -> Option<u64> {
@@ -1175,14 +1080,6 @@ impl GridLayout {
         }
     }
 
-    fn row_slot(&self, rm: usize, row_cells: usize, comp: usize) -> usize {
-        match self.vector {
-            VectorLayout::Scalar => rm,
-            VectorLayout::AoS => rm * 3 + comp,
-            VectorLayout::SoA => comp * row_cells + rm,
-        }
-    }
-
     /// Copy a row-major grid into this storage order.
     ///
     /// `src` is row-major over the unpadded extents and uses this vector
@@ -1190,28 +1087,10 @@ impl GridLayout {
     /// Padding cells are set to zero.
     /// `false` when a buffer has the wrong length.
     pub fn from_row_major(&self, src: &[f64], dst: &mut [f64]) -> bool {
-        let comps = self.vector.components();
-        let Some(need) = self.scalars() else {
+        let Some(bricks) = self.bricks_for(src.len(), dst.len()) else {
             return false;
         };
-        let row_cells = self.row_major_cells() as usize;
-        if dst.len() != need || src.len() != row_cells * comps {
-            return false;
-        }
-        dst.fill(0.0);
-        #[allow(clippy::needless_range_loop)]
-        for d in 0..self.cells {
-            let Some(cell) = self.cell(d) else {
-                return false;
-            };
-            if !self.in_grid(cell) {
-                continue;
-            }
-            let rm = self.row_major(cell) as usize;
-            for comp in 0..comps {
-                dst[self.slot(d, comp)] = src[self.row_slot(rm, row_cells, comp)];
-            }
-        }
+        bricks.fill_from_rows(self.vector, src, dst);
         true
     }
 
@@ -1219,29 +1098,22 @@ impl GridLayout {
     ///
     /// `dst` is row-major over the unpadded extents and uses this vector
     /// layout.
+    /// `false` when a buffer has the wrong length.
     pub fn to_row_major(&self, src: &[f64], dst: &mut [f64]) -> bool {
-        let comps = self.vector.components();
-        let Some(need) = self.scalars() else {
+        let Some(bricks) = self.bricks_for(dst.len(), src.len()) else {
             return false;
         };
-        let row_cells = self.row_major_cells() as usize;
-        if src.len() != need || dst.len() != row_cells * comps {
-            return false;
-        }
-        #[allow(clippy::needless_range_loop)]
-        for d in 0..self.cells {
-            let Some(cell) = self.cell(d) else {
-                return false;
-            };
-            if !self.in_grid(cell) {
-                continue;
-            }
-            let rm = self.row_major(cell) as usize;
-            for comp in 0..comps {
-                dst[self.row_slot(rm, row_cells, comp)] = src[self.slot(d, comp)];
-            }
-        }
+        bricks.copy_to_rows(self.vector, src, dst);
         true
+    }
+
+    /// The bricks of this grid if it has `rows` scalars without padding and `stored` scalars
+    /// with it.
+    fn bricks_for(&self, rows: usize, stored: usize) -> Option<stencil::Bricks> {
+        let cells: u64 = self.extent.iter().product();
+        let right =
+            self.scalars() == Some(stored) && rows == cells as usize * self.vector.components();
+        right.then(|| stencil::Bricks::new(self))?
     }
 
     fn neighbor(
@@ -1293,116 +1165,45 @@ impl GridLayout {
     /// Output cell `c` is the sum of the face neighbors of `c` minus
     /// `2 * dim` times the center.
     /// Padding cells of the output are zero.
-    /// The default body is the strided SIMD body on one thread.
-    /// Morton, Hilbert, and Peano build a prepared neighbor table on this call.
-    /// On those orders the table SIMD body reads that table.
-    /// This call uses [`StencilTable::Rebuild`].
-    /// The default row-major strided SIMD body reads its neighbors directly.
-    /// `GridNeighbors::stencil` keeps a caller-owned table.
+    /// This is [`Self::stencil_with`] with the default options, on one thread.
     pub fn stencil(&self, input: &[f64], output: &mut [f64], boundary: Boundary) -> bool {
-        self.stencil_with(input, output, boundary, stencil::StencilOptions::default())
+        self.stencil_with(input, output, boundary, StencilOptions::default())
     }
 
-    /// Face-neighbor stencil with chosen body, memory, and threading.
+    /// Face-neighbor stencil with chosen body, memory, threads and number of steps.
     ///
-    /// The decode, strided, strided SIMD, table, table SIMD, and runs bodies
-    /// keep the same bits.
-    /// The pairwise and fused bodies can change those bits.
-    /// A Morton, Hilbert, or Peano cell curve builds a prepared table on this
-    /// call unless the body is decode.
-    /// On that call, strided becomes table and strided SIMD becomes table
-    /// SIMD.
-    /// A curve of bricks reads fixed strides inside each brick and does not
-    /// build that table for a direct body.
-    /// [`StencilBody::CurveBrick`] requires that storage and keeps the decode bits.
-    /// Pairwise and fused keep their bodies and still read the stored runs.
-    /// [`StencilTable::Rebuild`] builds a table on every call that needs one.
-    /// The default row-major strided SIMD body reads its neighbors directly.
-    /// [`StencilTable::Reuse`] keeps a process-wide table for a grid of
-    /// at most one million cells.
-    /// That reuse cache holds four slots, and the oldest entry leaves when it is full.
-    /// A parallel chunk visits only its own lines and prepared runs.
-    /// A row-major chunk visits only the rows in its range.
+    /// Every body but pairwise and fused keeps the bits of the decode body, with any storage
+    /// order, number of threads and CPU.
+    /// A Morton, Hilbert, or Peano grid needs the place of each brick in memory.
+    /// [`StencilTable::Rebuild`] computes the places on every call, and [`GridNeighbors`] keeps
+    /// them.
+    ///
+    /// `false` when a buffer has the wrong length, when there are more steps than
+    /// [`MAX_STENCIL_STEPS`], or when [`StencilBody::CurveBrick`] meets a layout that is no
+    /// curve of bricks.
     pub fn stencil_with(
         &self,
         input: &[f64],
         output: &mut [f64],
         boundary: Boundary,
-        opts: stencil::StencilOptions,
+        opts: StencilOptions,
     ) -> bool {
-        let Some(need) = self.scalars() else {
-            return false;
-        };
-        if input.len() != need || output.len() != need {
-            return false;
-        }
-        if opts.body == stencil::StencilBody::CurveBrick && !self.curve_bricks() {
-            return false;
-        }
-        let curve = matches!(
-            self.order,
-            GridOrder::Morton | GridOrder::Hilbert | GridOrder::Peano
-        );
-        let direct_brick = self.curve_bricks()
-            && opts.body != stencil::StencilBody::Decode
-            && !opts.body.needs_table();
-        if !direct_brick
-            && (stencil::wants_table(opts) || (curve && opts.body != stencil::StencilBody::Decode))
-        {
-            let mut run = |prep: &stencil::Prepared, mut opts: stencil::StencilOptions| {
-                if curve && !stencil::wants_table(opts) {
-                    opts.body = match opts.body {
-                        stencil::StencilBody::Strided => stencil::StencilBody::Table,
-                        stencil::StencilBody::Pairwise | stencil::StencilBody::Fused => opts.body,
-                        _ => stencil::StencilBody::TableSimd,
-                    };
-                }
-                stencil::stencil_all(self, Some(prep), input, output.as_mut_ptr(), boundary, opts)
-            };
-            if opts.table == stencil::StencilTable::Reuse {
-                let Some(prep) = stencil::prepared_reused(self, boundary) else {
-                    return false;
-                };
-                return run(prep.as_ref(), opts);
-            }
-            let Some(prep) = stencil::prepared_table(self, boundary) else {
-                return false;
-            };
-            return run(&prep, opts);
-        }
-        stencil::stencil_all(self, None, input, output.as_mut_ptr(), boundary, opts)
+        stencil::run(self, None, input, output, boundary, opts)
     }
 
-    /// Earlier face-neighbor stencil that decodes and re-encodes each neighbor.
+    /// Face-neighbor stencil by its definition, cell by cell.
     pub fn stencil_decode(&self, input: &[f64], output: &mut [f64], boundary: Boundary) -> bool {
-        self.stencil_with(
-            input,
-            output,
-            boundary,
-            stencil::StencilOptions::new(stencil::StencilBody::Decode),
-        )
+        let opts = StencilOptions::new(StencilBody::Decode);
+        self.stencil_with(input, output, boundary, opts)
     }
 
-    /// Face-neighbor stencil in chunks of storage cells.
+    /// Face-neighbor stencil on the thread pool.
     ///
-    /// A row-major chunk of 0 grows to about four tasks per thread.
-    /// A blocked chunk grows to whole lines.
-    ///
-    /// With feature `par` the chunks run on the thread pool.
-    /// Each cell is computed on its own, so the bits do not depend on the
-    /// thread count.
-    /// A chunk visits only its own lines and prepared runs.
-    /// A row-major chunk visits only the rows in its range.
+    /// The bits do not depend on the number of threads.
     pub fn stencil_parallel(&self, input: &[f64], output: &mut [f64], boundary: Boundary) -> bool {
-        let Some(need) = self.scalars() else {
-            return false;
-        };
-        if input.len() != need || output.len() != need {
-            return false;
-        }
-        let opts = stencil::StencilOptions {
-            threads: stencil::StencilThreads::Parallel,
-            ..stencil::StencilOptions::default()
+        let opts = StencilOptions {
+            threads: StencilThreads::Parallel,
+            ..StencilOptions::default()
         };
         self.stencil_with(input, output, boundary, opts)
     }

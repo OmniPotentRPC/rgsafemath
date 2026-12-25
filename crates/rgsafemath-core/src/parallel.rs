@@ -59,18 +59,18 @@ pub(crate) fn for_indexed_chunks_mut<T: Send>(
         for (i, part) in data.chunks_mut(chunk).enumerate() {
             body(i, part);
         }
-        return;
-    }
-    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
-    {
-        use rayon::prelude::*;
-        data.par_chunks_mut(chunk)
-            .enumerate()
-            .for_each(|(i, part)| body(i, part));
-    }
-    #[cfg(all(feature = "par", target_os = "emscripten", target_feature = "atomics"))]
-    {
-        scope_chunks(data, chunk, workers, &body);
+    } else {
+        #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
+        {
+            use rayon::prelude::*;
+            data.par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(i, part)| body(i, part));
+        }
+        #[cfg(all(feature = "par", target_os = "emscripten", target_feature = "atomics"))]
+        {
+            scope_chunks(data, chunk, workers, &body);
+        }
     }
 }
 

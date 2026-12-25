@@ -16,6 +16,7 @@ use core::ops::{Add, Div, Mul, Neg, Range, Sub};
 use crate::eft::{fma_f64, two_prod_fma};
 
 pub(crate) mod packed;
+pub(crate) mod raised;
 pub(crate) mod sum;
 
 /// One binary64 or a vector of them. Arithmetic acts on each lane.

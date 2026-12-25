@@ -31,7 +31,7 @@ use core::cell::LazyCell;
 use crate::eft::two_prod_fma;
 use crate::lanes::Lanes;
 use crate::lanes::packed::{Eight, Four, Job, dispatch};
-use crate::lanes::sum::{Acc, underflow};
+use crate::lanes::sum::{Acc, ONE_BY_ONE, left_out, per_lane, sum, underflow};
 use crate::repro::{ReproAcc, repro_sum};
 use crate::siam::{frexp_exp, ldexp_f64, sqrt_f64};
 
@@ -41,24 +41,6 @@ pub use align::{FrameAlign, frame_kabsch_rotation, frame_singular_values};
 
 /// One packed coordinate row.
 pub type Row = [f64; 3];
-
-/// From this many rows on, the centroid and the covariances take eight rows at a time.
-const BLOCKS_FROM: usize = 16;
-
-/// An upper bound of the number of terms in a lane, for `n` rows or numbers.
-#[inline(always)]
-fn per_lane(n: usize) -> usize {
-    BLOCKS_FROM + n / 8
-}
-
-/// The last eight items, if blocks of eight leave any item out, and how many those are.
-#[inline(always)]
-fn left_out<T>(items: &[T]) -> Option<(&[T; 8], usize)> {
-    match (items.len() % 8, items.last_chunk()) {
-        (1.., Some(last)) => Some((last, items.len() % 8)),
-        _ => None,
-    }
-}
 
 /// The length of a slice as a number. It always fits an `i64`, and from there the conversion
 /// is one instruction.
@@ -75,59 +57,6 @@ fn add_lanes<E: Eight>(x: E) -> f64 {
     (a + b) + (c + d)
 }
 
-/// Sum of eight numbers or more. The blocks of eight go to two running sums in turn.
-#[derive(Clone, Copy)]
-struct Sum<'a, const CERT: bool>(&'a [f64]);
-
-impl<const CERT: bool> Job for Sum<'_, CERT> {
-    type Out = Acc<f64, CERT>;
-    #[inline(always)]
-    fn run<E: Eight>(self) -> Self::Out {
-        let (blocks, _) = self.0.as_chunks();
-        let tail = left_out(self.0);
-        let mut even = Acc::new(E::load(&blocks[0]));
-        let mut odd = Acc::new(match (blocks.get(1), tail) {
-            (Some(block), _) => E::load(block),
-            (None, Some((last, k))) => E::load(last).and(E::last(k)),
-            (None, None) => return even.fold8(),
-        });
-        if blocks.len() > 1 {
-            let (pairs, single) = blocks[2..].as_chunks::<2>();
-            for [a, b] in pairs {
-                even = even.add(E::load(a));
-                odd = odd.add(E::load(b));
-            }
-            if let [a] = single {
-                even = even.add(E::load(a));
-            }
-            if let Some((last, k)) = tail {
-                let last = E::load(last).and(E::last(k));
-                if single.is_empty() {
-                    even = even.add(last);
-                } else {
-                    odd = odd.add(last);
-                }
-            }
-        }
-        even.merge(odd).fold8()
-    }
-}
-
-#[inline(always)]
-fn sum<const CERT: bool>(x: &[f64]) -> Acc<f64, CERT> {
-    if x.len() >= 8 {
-        return dispatch(Sum(x));
-    }
-    let Some((&first, others)) = x.split_first() else {
-        return Acc::new(0.0);
-    };
-    let mut sum = Acc::new(first);
-    for &x in others {
-        sum = sum.add(x);
-    }
-    sum
-}
-
 /// Compensated sum.
 #[must_use]
 pub fn frame_sum(x: &[f64]) -> f64 {
@@ -141,37 +70,10 @@ pub fn frame_mean(x: &[f64]) -> f64 {
     sum::<false>(x).value_or_plain() / count(x.len())
 }
 
-/// The exact sum, correctly rounded. It has the bits of [`repro_sum`].
+/// The exact sum, correctly rounded. This is [`repro_sum`].
 #[must_use]
 pub fn frame_exact_sum(x: &[f64]) -> f64 {
-    let sum = sum::<true>(x);
-    match sum.rounded(per_lane(x.len()), 0.0) {
-        Some(sum) => sum,
-        None => settle_sum(sum, x),
-    }
-}
-
-/// The correctly rounded sum of `x` that a certificate leaves open. For a few numbers of
-/// similar size this is common, because their sum often lies half way between two numbers.
-#[cold]
-#[inline(never)]
-fn settle_sum(sum: Acc<f64, true>, x: &[f64]) -> f64 {
-    let smallest = x.iter().fold(f64::INFINITY, |smallest, x| {
-        let x = x.abs();
-        if x != 0.0 && x < smallest {
-            x
-        } else {
-            smallest
-        }
-    });
-    if !sum.has_exact_errors(smallest) {
-        return repro_sum(x);
-    }
-    let sum = sum.value();
-    if sum == 0.0 {
-        return zero(x.len(), |i| x[i].is_sign_negative());
-    }
-    sum
+    repro_sum(x)
 }
 
 /// The exact sum, correctly rounded, over the count.
@@ -225,7 +127,7 @@ impl<const CERT: bool> Centroid<'_, CERT> {
     /// The sums of the three columns, then one without a meaning.
     #[inline(always)]
     fn sums<E: Eight>(self) -> Acc<E::Half, CERT> {
-        if self.r.len() < BLOCKS_FROM {
+        if self.r.len() < ONE_BY_ONE {
             self.by_row()
         } else {
             self.by_block::<E>()
@@ -410,7 +312,7 @@ impl<const CENTERED: bool, const CERT: bool> Covariance<'_, CENTERED, CERT> {
     /// The sums, and with `CERT` a number that no factor `b_i[k]` exceeds.
     #[inline(always)]
     fn sums<E: Eight>(self) -> (Entries<E::Half, CERT>, f64) {
-        if self.a.len() < BLOCKS_FROM {
+        if self.a.len() < ONE_BY_ONE {
             self.by_row()
         } else {
             self.by_block::<E>()
@@ -805,7 +707,7 @@ pub fn frame_rmsd(a: &[Row], b: &[Row]) -> f64 {
     // Down to here the squares that vanish are too small to matter.
     const SMALLEST: f64 = f64::from_bits((1023 - 900) << 52);
     let job = SquaredDistance { a, b };
-    let sum = if n < BLOCKS_FROM {
+    let sum = if n < ONE_BY_ONE {
         job.by_row()
     } else {
         dispatch(job)
@@ -1067,6 +969,7 @@ mod tests {
     use super::*;
     use crate::eft::sum2;
     use crate::lanes::packed::testing::{Bits, on_every_isa};
+    use crate::lanes::sum::Sum;
     use alloc::vec;
     use alloc::vec::Vec;
 

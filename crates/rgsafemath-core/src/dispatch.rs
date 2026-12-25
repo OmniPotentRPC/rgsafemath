@@ -9,8 +9,10 @@
 //!
 //! Before any observation, the two arms without a CRT cost what the model behind
 //! `ExactResidualEngine::Auto` expects, so that the first pick is the engine that
-//! `gemm_exact_residual` would take. The common factor of the two and the costs of
-//! the CRT arms are fits to the products timed in
+//! `gemm_exact_residual` would take. The arm of the dense engine first certifies as
+//! many outputs as it can. It costs less where that is expected to save time. The
+//! common factor of the two arms and the costs of the CRT arms are fits to the
+//! products timed in
 //! `benchmarks/results/exact_gemm_arms_9950x.tsv` on the Ryzen 9 9950X.
 //! `crates/rgsafemath-core/examples/exact_gemm_arms.rs` writes that table and
 //! `scripts/fit_dispatch_prior.py` turns it into `COLD_START`. Neither CRT arm
@@ -55,7 +57,7 @@ impl ExactGemmArm {
         Self::OutputLatticeLowByte,
     ];
 
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::BoundedLimb => 0,
             Self::SparsePanel => 1,
@@ -190,7 +192,17 @@ impl BayesianDispatcher {
         crt_eligible: bool,
         low_byte_eligible: bool,
     ) -> ExactGemmArm {
-        if phi.iter().any(|v| !v.is_finite()) {
+        self.select_among([phi; N_ARMS], crt_eligible, low_byte_eligible)
+    }
+
+    /// [`Self::select_read_only`] with a context for each arm, see [`arm_features`].
+    fn select_among(
+        &self,
+        phis: ArmFeatures,
+        crt_eligible: bool,
+        low_byte_eligible: bool,
+    ) -> ExactGemmArm {
+        if phis.as_flattened().iter().any(|v| !v.is_finite()) {
             return ExactGemmArm::BoundedLimb;
         }
         let eligible = [true, true, crt_eligible, low_byte_eligible];
@@ -200,7 +212,7 @@ impl BayesianDispatcher {
             if !eligible[i] {
                 continue;
             }
-            mean[i] = dot(phi, self.arms[i].mu);
+            mean[i] = dot(phis[i], self.arms[i].mu);
             if mean[i] < best_mean {
                 best_mean = mean[i];
             }
@@ -219,7 +231,7 @@ impl BayesianDispatcher {
             if guard && mean[i] > best_mean + DOMINANCE_LN {
                 continue;
             }
-            let score = self.score(i, phi, mean[i]);
+            let score = self.score(i, phis[i], mean[i]);
             if !any || score < best_score {
                 best_score = score;
                 best_arm = arm;
@@ -378,6 +390,24 @@ pub fn context_features(
     ]
 }
 
+/// A context for each arm, in [`ExactGemmArm::ALL`] order.
+pub(crate) type ArmFeatures = [[f64; DIM]; N_ARMS];
+
+/// The context that each arm has for a product. `certified` is how many nanoseconds the certified
+/// product is expected to take, or infinity where it does not run.
+///
+/// [`ExactGemmArm::BoundedLimb`] tries that product first, so the arm is expected to take no
+/// longer. The costs of the CRT arms are fits to the time of the limbs, which stays in theirs.
+#[cfg(any(feature = "std", test))]
+pub(crate) fn arm_features(phi: [f64; DIM], certified: f64) -> ArmFeatures {
+    let mut phis = [phi; N_ARMS];
+    let limb = &mut phis[ExactGemmArm::BoundedLimb.index()][1];
+    // Before any observation, the arm then costs `certified` and no less.
+    let [offset, ..] = COLD_START[ExactGemmArm::BoundedLimb.index()];
+    *limb = limb.min(ln_f64(certified) - offset);
+    phis
+}
+
 #[inline]
 fn cached_l2_bytes_f64() -> f64 {
     active_topology().l2_bytes_nonzero() as f64
@@ -534,16 +564,17 @@ fn pick_runnable(
     pick(!low_byte, low_byte)
 }
 
-/// Global selection for one product. `low_byte` tells which CRT variant suits its operands.
+/// Global selection for one product with the contexts of [`arm_features`]. `low_byte` tells which
+/// CRT variant suits its operands.
 #[cfg(feature = "std")]
 pub(crate) fn global_dispatcher_select_for(
-    phi: [f64; DIM],
+    phis: ArmFeatures,
     crt_eligible: bool,
     low_byte: impl FnOnce() -> bool,
 ) -> ExactGemmArm {
     let pick = |crt, low_byte| {
         let guard = global_lock().read().unwrap_or_else(|err| err.into_inner());
-        guard.select_read_only(phi, crt, low_byte)
+        guard.select_among(phis, crt, low_byte)
     };
     let arm = pick_runnable(pick, crt_eligible, low_byte);
     GLOBAL_SELECTS[arm.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -593,7 +624,8 @@ pub fn arm_name(arm: ExactGemmArm) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        BayesianDispatcher, DispatchPolicy, ExactGemmArm, context_features, pick_runnable,
+        BayesianDispatcher, DispatchPolicy, ExactGemmArm, arm_features, context_features,
+        pick_runnable,
     };
 
     fn cold() -> BayesianDispatcher {
@@ -656,6 +688,25 @@ mod tests {
         assert!(picks.iter().all(|&count| count > 20), "{picks:?}");
         let empty = context_features(0, 0, 0, 0, 0, 0);
         assert!(empty.iter().all(|x| x.is_finite()));
+    }
+
+    /// The packed engine is not the first choice where the certified product takes less time.
+    #[test]
+    fn a_certified_product_counts_for_the_arm_that_tries_it() {
+        let dispatcher = cold();
+        let phi = context_features(96, 768, 96, 96 * 768 * 96 / 4, 200, 20);
+        let pick = |ns: f64| dispatcher.select_among(arm_features(phi, ns), true, true);
+        assert_eq!(pick(f64::INFINITY), ExactGemmArm::SparsePanel);
+        assert_eq!(pick(1e9), ExactGemmArm::SparsePanel);
+        assert_eq!(pick(1e6), ExactGemmArm::BoundedLimb);
+
+        assert_eq!(arm_features(phi, f64::INFINITY), [phi; 4]);
+        let phis = arm_features(phi, 1e6);
+        assert_eq!(phis[1..], [phi; 3]);
+        // On the CPU of the calibration, the arm is expected to take as long as it was told.
+        let limb = ExactGemmArm::BoundedLimb.index();
+        let mean = super::dot(phis[limb], super::COLD_START[limb]);
+        assert!((mean - super::ln_f64(1e6)).abs() < 1e-9);
     }
 
     #[test]

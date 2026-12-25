@@ -363,8 +363,11 @@ A cell of =--= marks kernels not wrapped in Fortran.
   It is invariant under permutation and partition.
   =repro_dot= rounds the exact dot once, to nearest even.
   It is not the 552-byte =repro_sum= partition.
-  Ordinary products call =two_prod_fma= and then =ReproAcc= (hardware FMA under
-  =std=, Veltkamp-Dekker =two_prod= under =no_std=).
+  A compensated sum with a bound for its error decides most sums and dot
+  products.
+  The accumulators add up the others.
+  There, ordinary products call =two_prod_fma= and then =ReproAcc= (hardware FMA
+  under =std=, Veltkamp-Dekker =two_prod= under =no_std=).
   Products outside =[54, 2046]= use a lazy exact base-2^-2148 accumulator.
   The band includes subnormals, underflow, overflow, and cancellation.
   Under =no_std= the fast band is tighter.
@@ -448,8 +451,11 @@ That comparison is =benchmarks/results/xsum_parity_9950x.json=.
 Five selectors share that exact binary64 result.
 =BoundedLimb= is the dense engine, and =SparsePanel= is the packed one.
 See @@rst::doc:`../explanation/architecture_and_math`@@ for how they add.
-=Auto= takes the engine with the lowest expected time.
-The others are =OutputLatticeCrt= and =OutputLatticeLowByte=.
+=Auto= takes the way with the lowest expected time.
+For most products it is a sum with about twice the working precision, whose
+rounding is certified.
+An engine then computes only the outputs without a certificate.
+The last two selectors are =OutputLatticeCrt= and =OutputLatticeLowByte=.
 C =rgsafemath_exact_gemm= uses codes 0 through 4.
 Code 1 is =RGSAFEMATH_EXACT_GEMM_BOUNDED_LIMBS=.
 Code 4 is =RGSAFEMATH_EXACT_GEMM_SPARSE_PANEL=.
@@ -481,11 +487,13 @@ bit-exact with CPU =repro_sum=.
 =X86_AVX2_PROFILE= stays a conservative AVX2 tile.
 =benchmarks/results/exact_gemm_9950x.json= is the Ryzen 9 9950X receipt
 (=bit_exact= true on every engine).
-=ExactGemmSelect::Auto= calls =output_lattice_exact_gemm=.
-With =std=, that plans the product and asks the process-wide
-=BayesianDispatcher= (=DispatchPolicy::BayesianLcb=, default =beta= 0.25).
+With =std= and more than 16 outputs, =ExactGemmSelect::Auto= asks the
+process-wide =BayesianDispatcher= (=DispatchPolicy::BayesianLcb=, default =beta=
+0.25).
 Its first choice follows from the expected times.
 Later ones also use the times that it has measured.
+=output_lattice_exact_gemm= asks it as well, and also returns the plan of the
+output lattice.
 
 The receipt has these times in ms, for one core and as medians of seven calls:
 
@@ -726,6 +734,7 @@ This is not =ReproAcc= and not =two_prod_fma=.
 - =spd_solve_refine= and =spd_solve_refine_colmajor= refine =A X = B=.
   C11 is =rgsafemath_spd_solve_refine_cm=.
   The solver is equilibrated SPD Cholesky plus =gemm_exact_residual=.
+  Every inner product in the factor is rounded once.
 
 =GevRefineReport= is =iters_used=, =max_rel_residual=, =max_b_orth_err=,
 =weyl_eig_bounds= (=||r_k||_{B^{-1}}=), =kato_temple_bounds=, and =converged=.

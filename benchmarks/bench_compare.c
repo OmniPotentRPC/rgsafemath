@@ -22,9 +22,10 @@
  * entries. The kind is "full" for entries of 53 bits, "mixed" for a B of 24 bits, "rows"
  * for an A whose rows lie up to 200 binary orders apart. Lines that start with # are skipped.
  *
- * The table "first" is for the automatic backend, which learns from the products of its
- * process. Every tile gets a process of its own, and a row gives the mean time over the first
- * products that each library sees there.
+ * The table "products" has a row for the automatic backend, for each of the two exact
+ * engines and for C - A B. The automatic backend learns from the products of its process, and
+ * here those are all tiles so far. In the table "first" every tile gets a process of its own,
+ * and a row gives the mean time over the first products that each library sees there.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -349,6 +350,7 @@ static const struct function slices[] = {
     {"sum2", SUM, -1, 1, 0},
     {"dot2", DOT, -1, 1, 0},
     {"repro_sum", SUM, -1, 1, 0},
+    {"repro_dot", DOT, -1, 1, 0},
     {"blue_norm2", SUM, -1, 1, 0},
 };
 
@@ -461,11 +463,13 @@ static int is_tile(const char *line) { return line[0] != '#' && line[0] != '\n';
 static void products(FILE *tiles) {
   static const struct {
     const char *symbol, *label;
+    call run;
     uint32_t backend;
   } kernels[] = {
-      {"exact_gemm", "limbs", 1},
-      {"exact_gemm", "sparse", 4},
-      {"gemm_exact_residual", "residual", 0},
+      {"exact_gemm", "auto", call_gemm, 0},
+      {"exact_gemm", "limbs", call_gemm, 1},
+      {"exact_gemm", "sparse", call_gemm, 4},
+      {"gemm_exact_residual", "residual", call_residual, 0},
   };
   char line[256];
   puts("kernel\tm\tk\tn\tspread\tdensity\tkind\tbits\tactive\tlive\told_us\tnew_us\tratio\t"
@@ -479,7 +483,7 @@ static void products(FILE *tiles) {
     for (size_t i = 0; i < sizeof kernels / sizeof *kernels; ++i) {
       for (int lib = 0; lib < 2; ++lib) s.f[lib] = symbol(lib, kernels[i].symbol);
       s.backend = kernels[i].backend;
-      const struct timing t = measure(s.backend ? call_gemm : call_residual, &s);
+      const struct timing t = measure(kernels[i].run, &s);
       printf("%s\t", kernels[i].label);
       print_tile(&tile);
       print_times(t, 1e3);

@@ -22,6 +22,14 @@ All notable changes to `rgsafemath` will be documented in this file.
     With AVX-512F and DQ they take eight rows at a time.
 
 ### Changed
+- `exact_gemm` with the automatic backend computes most outputs with about twice the working precision.
+  A bound for the error certifies that such an output is the exact one, rounded once.
+  The exact engines compute only the others, so every bit is the same as before.
+  The other backends do not change.
+- `repro_sum` and `repro_dot` certify the rounding of a compensated sum, and need an accumulator only where that fails.
+  Their bits are the same as before.
+- The factor behind `spd_solve_refine` and the refinement of eigenpairs takes eight rows and eight columns at a time, with the same bits.
+- With the automatic backend, the dispatcher and the engine share one scan of the operands.
 - The Python bindings build with PyO3 0.30 and the `numpy` crate 0.30.
   Rust 1.101 cannot compile the `numpy` crate 0.26 to 0.28 for 64-bit Windows.
 - `crates/rgsafemath-python/Cargo.lock` is tracked, and wheels and source builds of the Python package use it.

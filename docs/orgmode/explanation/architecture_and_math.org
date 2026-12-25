@@ -238,18 +238,28 @@ Two kinds of sums have such a bound.
   See @@rst::cite:`rumpUltimatelyFastAccurate2009`@@.
 
 =repro_sum= and =repro_dot= start with a compensated sum.
-=exact_gemm= with =auto= starts with a raised sum for every output.
+=exact_gemm= with =auto= starts with a raised sum for every output, and so does
+=gemm_exact_residual=.
 Its power of two comes from the largest entry in a row of =A= and the largest
 one in a column of =B=.
-An output that is far below that gets a compensated sum.
-An output without a product of two nonzero entries is zero.
+An output that is far below that gets a second raised sum.
+There, the power of two comes from the magnitudes of its own products.
+An output without a product of two nonzero entries needs no sum.
+
+An entry of =C= often cancels almost all of the products in =C - A B=.
+The sum for a residual therefore also keeps what its first two parts round away.
+Sometimes all terms are multiples of a power of two that is above the bound.
+Then nothing was rounded, and this decides ties and zeros too.
+
 The exact engines of the next section compute what is left.
-These are ties, outputs whose terms cancel almost completely, and results next
-to the smallest numbers.
+These are sums almost half way between two numbers, and results next to the
+smallest numbers.
+There are also sums that cancel almost completely, although the sizes of their
+terms are very different.
 The Cholesky factor in =eig_cert= uses raised sums as well.
 
-On a CPU without a fused multiply-add, products and that factor use exact sums
-only.
+On a CPU without a fused multiply-add, products, residuals and that factor use
+exact sums only.
 The other backends of =exact_gemm= never use a certificate.
 So each of them checks =auto= independently.
 
@@ -285,8 +295,10 @@ The dense engine takes a dot product for every output.
 The packed engine keeps only the nonzero entries.
 It adds the products of an entry of =A= and a row of =B= to the outputs of a
 row.
-=Auto= computes the expected time of both engines and takes the faster one.
+=Auto= computes the expected time of both engines and of the certificates, and
+takes the fastest way.
 Those times follow from the numbers of outputs, products, and nonzero entries.
+For a small product, a sample of the entries tells these numbers.
 =SparseOuter= is the packed engine.
 =DeferredDense= is the dense engine.
 It leaves a tile to the packed engine only if that should save 30 percent of the
@@ -295,7 +307,8 @@ time.
 Some shapes have a shorter way.
 With a single inner index, an output is one fused multiply-add.
 With at most 16 outputs, each operand has one set of statistics.
-Inner indices that meet only zeros are then taken out first.
+Inner indices that meet only zeros are taken out first.
+Some products are too fast for that to pay, and keep them.
 With few rows, the dense engine converts =B= in blocks of eight columns.
 
 Every step is an integer operation, a power of two, or one rounding.
@@ -313,6 +326,37 @@ Every array touches a page without access, so a stray read stops the program.
 The code of version 0.11.0 ran on a Xeon Gold 6248R and on an EPYC 7713.
 The two runs compared 3.4 million matrix products in every engine and layout.
 All 43 billion outputs had the right bits.
+
+* Exact products from residues
+
+An integer matrix product also works modulo small numbers.
+Take several numbers without common factors, whose product is large enough.
+The residues of an output modulo all of them then determine the output.
+This is the Chinese remainder theorem.
+The engines =output_lattice_crt= and =output_lattice_sparse_low_byte= use it.
+
+- Every inner index has a unit that makes its entries of both operands integers.
+  An output is then an integer \(Z\) times one power of two.
+- An entry becomes its residues modulo odd numbers below 256.
+  The engine takes the smallest set whose product \(P\) is above \(2 |Z|\), and
+  there are up to 46 numbers.
+  The second engine also takes 256.
+- One vector holds the residues for sixteen moduli.
+  With AVX-512 VNNI, one instruction adds up the products of four entries with
+  four others, modulo sixteen numbers.
+  With AVX2, it is two entries with two others.
+- The sums become residues again after at most \(2^{14}\) inner indices.
+- The residues of an output give \(Z / P\) without its integer part.
+  A fraction of 128 bits holds it, and its error has a bound.
+  Vu found signs with such fractions.
+  See @@rst::cite:`vuEfficientImplementationsChinese1985`@@.
+  Here the fraction decides how almost every output rounds.
+- Where it does not, 64-bit words add up \(Z\) itself.
+
+Processes can also exchange the residues, one byte for each modulus.
+So parts of the inner indices can run on different machines, and the result is
+rounded once.
+=rgsafemath_mpi.h= reduces them with a commutative =MPI_Op=.
 
 * Runtime topology and bit-exact dispatch
 

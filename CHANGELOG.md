@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-25
+
 ### Added
 - `erfcx_deriv_certified(x)` is the derivative of `erfcx` as a function of `x` alone.
   One rational function takes the place of `2 x erfcx(x) - 2/sqrt(pi)`, whose terms cancel.

@@ -12,7 +12,7 @@
 //! No function that this library does not control runs while the registers hold tiles. A signal
 //! handler finds them empty, and the interrupted thread gets its tiles back.
 
-use super::{LANES, Line, Tile};
+use super::{Blank, LANES, Line, Tile};
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid_count, _xgetbv};
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -147,8 +147,8 @@ impl Registers {
 
     /// Adds the products of a panel of `A` and a group of `B` to their sums, for as many tiles as
     /// both have. The numbers of `a` have no sign, and those of `b` have one. The sums start from
-    /// zero if this is the `first` call for them.
-    pub(super) fn add_one(&self, a: &[Tile], b: &[Tile], sums: &mut Tile, first: bool) {
+    /// zero if this is the `first` call for them, which fills their tile.
+    pub(super) fn add_one(&self, a: &[Tile], b: &[Tile], sums: &mut Blank, first: bool) {
         let depth = a.len();
         assert!(depth != 0 && b.len() == depth);
         // Safety: `self` has set up the registers. Each load and each store touches the 16 lines of
@@ -186,7 +186,7 @@ impl Registers {
         &self,
         a: [&[Tile]; 2],
         b: [&[Tile]; 2],
-        sums: [&mut Tile; 4],
+        sums: [&mut Blank; 4],
         first: bool,
     ) {
         let depth = a[0].len();

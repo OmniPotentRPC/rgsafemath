@@ -11,7 +11,7 @@
 
 use core::arch::wasm32::*;
 
-use crate::eft::{Sum2, fma_f64, two_prod_fma, two_sum};
+use crate::eft::{Sum2, compensated, fma_f64, two_prod_fma, two_sum};
 
 #[inline(always)]
 unsafe fn load2(ptr: *const f64) -> v128 {
@@ -368,6 +368,13 @@ pub(crate) unsafe fn axpy_sum2_simd128(s: &mut [f64], c: &mut [f64], col: &[f64]
     }
 }
 
+/// [`compensated`] in both lanes.
+#[inline(always)]
+fn compensated_lanes(sum: v128, comp: v128) -> v128 {
+    let finite = f64x2_lt(f64x2_abs(sum), f64x2_splat(f64::INFINITY));
+    v128_bitselect(f64x2_add(sum, comp), sum, finite)
+}
+
 /// Column-major `y = A x` with one `v128` sum and one compensation held across `k`.
 ///
 /// Each output is the same sequential AXPY as [`axpy_sum2_simd128`]. The pair
@@ -407,7 +414,7 @@ pub(crate) unsafe fn gemv_dot2_simd128(a_cm: &[f64], m: usize, x: &[f64], out: &
             }
             t += block;
         }
-        unsafe { store2(yp.add(row), f64x2_add(sum, comp)) };
+        unsafe { store2(yp.add(row), compensated_lanes(sum, comp)) };
         row += 2;
     }
     if row < m {
@@ -421,7 +428,7 @@ pub(crate) unsafe fn gemv_dot2_simd128(a_cm: &[f64], m: usize, x: &[f64], out: &
             s = total;
             c += err + residual;
         }
-        unsafe { *yp.add(row) = s + c };
+        unsafe { *yp.add(row) = compensated(s, c) };
     }
 }
 
@@ -654,20 +661,12 @@ mod tests {
     }
 
     fn scalar_gemv(a_cm: &[f64], m: usize, x: &[f64]) -> Vec<f64> {
-        let mut sum = vec![0.0; m];
-        let mut comp = vec![0.0; m];
-        for (t, &xt) in x.iter().enumerate() {
-            for row in 0..m {
-                let (h, residual) = two_prod_fma(a_cm[t * m + row], xt);
-                let (total, err) = two_sum(sum[row], h);
-                sum[row] = total;
-                comp[row] += err + residual;
-            }
-        }
-        for row in 0..m {
-            sum[row] += comp[row];
-        }
-        sum
+        (0..m)
+            .map(|row| {
+                let values: Vec<f64> = (0..x.len()).map(|t| a_cm[t * m + row]).collect();
+                crate::eft::dot2_seq(&values, x)
+            })
+            .collect()
     }
 
     #[test]

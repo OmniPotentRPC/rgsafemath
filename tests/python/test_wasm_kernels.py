@@ -83,6 +83,7 @@ def test_webgpu_dot2_exhaustion_is_a_status_not_a_nan():
     root = Path(__file__).resolve().parents[2]
     shader = (root / "python" / "rgsafemath" / "webgpu_f64.wgsl").read_text()
     assert "1000000u" in shader
+    assert "guard >= 1001104u" in shader
     assert "200000u" not in shader
     assert "4000000u" not in shader
     tail = shader.split("pc = next;", 1)[1]

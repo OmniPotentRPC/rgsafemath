@@ -863,7 +863,10 @@ fn dot2_lanes(@builtin(global_invocation_id) gid: vec3<u32>) {
     var dest = 0u;
     var guard = 0u;
     loop {
-        if (guard >= 1000000u) {
+        // Eleven steps per product. Sixteen lanes of 91000 products take
+        // 1001003 steps, so a dot of 1456000 values finishes here.
+        // A longer dot still writes status 1.
+        if (guard >= 1001104u) {
             outp[0] = 0u;
             outp[1] = 0u;
             outp[2] = 1u;

@@ -413,7 +413,9 @@ impl Statistics {
     /// `C` that are not zero.
     fn prefers_certificates(&self, sizes: [usize; 3], share_of_c: f64) -> bool {
         let numbers = self.numbers().map(|count| count as f64);
-        certified_ns(sizes, numbers, Some(share_of_c)) < self.expected(sizes).least_with_c()
+        // The time of an engine includes that of the statistics, which has passed already.
+        let certified = scan_ns(sizes) + certified_ns(sizes, numbers, Some(share_of_c));
+        certified < self.expected(sizes).least_with_c()
     }
 }
 
@@ -1600,7 +1602,9 @@ fn gemm_exact_core(
         && (few || {
             let numbers = sampled_numbers((a, b), sizes);
             let engine = Expected::new(sizes, numbers[0], numbers[1], true);
-            certified_ns(sizes, numbers, Some(share_of_c)) < engine.least_with_c()
+            // The statistics may find that every product is zero.
+            numbers[0] > 0.0
+                && certified_ns(sizes, numbers, Some(share_of_c)) < engine.least_with_c()
         });
     if at_once && certify(out)? {
         return Ok(());

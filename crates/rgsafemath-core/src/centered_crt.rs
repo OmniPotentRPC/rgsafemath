@@ -2133,14 +2133,16 @@ fn auto_product_into(
         sampled_numbers((a, b), sizes)
     };
     let certified = certified_ns(sizes, sample, None);
-    if small || certified < scan_ns(sizes) + DISPATCH_NS {
+    // Without a nonzero product in the sample, the statistics may find that all are zero.
+    let some = sample[0] > 0.0;
+    if small || some && certified < scan_ns(sizes) + DISPATCH_NS {
         if certified_product(a, b, sizes, out)? {
             return Ok(());
         }
         return exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto);
     }
     let started = Clock::start();
-    if is_clear(sizes, sample, certified) {
+    if some && is_clear(sizes, sample, certified) {
         let known = Err((sample, certified));
         return fastest_product((a, b), sizes, known, None, started, out);
     }
@@ -2192,7 +2194,9 @@ fn fastest_product(
             let numbers = statistics.numbers().map(|count| count as f64);
             let bits = statistics.lattice().1 as u32;
             let channels = channels_for_bits(bits).unwrap_or_default();
-            (numbers, certified_ns(sizes, numbers, None), bits, channels)
+            // The time of every arm includes that of the statistics.
+            let certified = scan_ns(sizes) + certified_ns(sizes, numbers, None);
+            (numbers, certified, bits, channels)
         }
         Err((sample, certified)) => (sample, certified, 0, (0, false)),
     };

@@ -1616,12 +1616,13 @@ fn limbs8_mul_u64(a: &Limbs8, d: u64) -> Limbs8 {
     out
 }
 
+/// The quotient and the rest.
 fn limbs8_div_u32(a: &Limbs8, d: u32) -> (Limbs8, u32) {
     let (d, mut quotient, mut rest) = (u64::from(d), [0; 8], 0);
     for (quotient, limb) in quotient.iter_mut().zip(a).rev() {
         for shift in [32, 0] {
             let part = rest << 32 | (limb >> shift) & u64::from(u32::MAX);
-            *quotient |= part / d << shift;
+            *quotient |= (part / d) << shift;
             rest = part % d;
         }
     }
@@ -1740,15 +1741,16 @@ fn crt_product_into(
     out: &mut [f64],
 ) -> Result<(OutputLatticePlan, usize), DenseResidualError> {
     let [m, k, n] = sizes;
-    let (tile, _) = Tile::of((a, b), sizes)?;
-    let channels = match tile.product((a, b), [k, n], low_byte, out) {
-        Some(channels) => channels,
-        None => {
-            exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto)?;
-            0
+    let (tile, statistics) = Tile::of((a, b), sizes)?;
+    let done = tile.product((a, b), [k, n], low_byte, out);
+    if done.is_none() {
+        let engine = ExactResidualEngine::Auto;
+        match statistics {
+            Some(statistics) if k > 1 => run_product((a, b), sizes, &statistics, engine, out),
+            _ => exact_product_into(a, b, m, k, n, out, engine)?,
         }
-    };
-    Ok((tile.plan, channels))
+    }
+    Ok((tile.plan, done.unwrap_or(0)))
 }
 
 /// Build a rank-local split-K partial residue state under a globally planned

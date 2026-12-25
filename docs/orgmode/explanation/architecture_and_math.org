@@ -238,8 +238,8 @@ Two kinds of sums have such a bound.
   See @@rst::cite:`rumpUltimatelyFastAccurate2009`@@.
 
 =repro_sum= and =repro_dot= start with a compensated sum.
-=exact_gemm= with =auto= starts with a raised sum for every output, and so does
-=gemm_exact_residual=.
+=exact_gemm= with =auto= starts with a raised sum for every output.
+=gemm_exact_residual= does the same.
 Its power of two comes from the largest entry in a row of =A= and the largest
 one in a column of =B=.
 An output that is far below that gets a second raised sum.

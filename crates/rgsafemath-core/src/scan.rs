@@ -187,6 +187,14 @@ pub(crate) struct Fields {
     pub(crate) bottom: i32,
 }
 
+impl Fields {
+    /// Whether an entry has a bit at `bottom`. Otherwise that is the last bit that a number can
+    /// have.
+    pub(crate) fn has_exact_bottom(self) -> bool {
+        self.least >= TINY
+    }
+}
+
 /// The sets of all `groups`, in order. Those without a nonzero entry are `None`.
 pub(crate) fn fields(groups: &[Group]) -> impl Iterator<Item = Option<Fields>> {
     let field = |x: u64| (x >> 52) as i32 & 0x7ff;

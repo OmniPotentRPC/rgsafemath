@@ -36,7 +36,7 @@ use core::hint::select_unpredictable;
 mod certified;
 #[cfg(feature = "std")]
 pub(crate) use certified::expected_ns as certified_ns;
-pub(crate) use certified::{beats_a_scan, product as certified_product};
+pub(crate) use certified::{beats_a_scan, largest, product as certified_product};
 
 pub(crate) const FULL_LIMBS: usize = 67;
 pub(crate) const FULL_BASE: i32 = -2148;
@@ -337,8 +337,10 @@ impl Statistics {
         Self::with((a, b), (k, n), a.len() / k * n <= FEW)
     }
 
+    /// The same with one set for each operand as a whole if there are `few` outputs, or with a set
+    /// for every inner index.
     #[inline]
-    fn with(
+    pub(crate) fn with(
         (a, b): (&[f64], &[f64]),
         (k, n): (usize, usize),
         few: bool,
@@ -373,7 +375,7 @@ impl Statistics {
     }
 
     /// The columns of `A` and the rows of `B`.
-    fn groups(&self) -> (&[Group], &[Group]) {
+    pub(crate) fn groups(&self) -> (&[Group], &[Group]) {
         let groups = if self.few {
             &self.one[..]
         } else {

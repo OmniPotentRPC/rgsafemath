@@ -6,27 +6,31 @@
 //!    over fixed-point integer tiles with proved absolute radius `R` and minimum
 //!    coprime modulus prefix `P > 2R` (`z = C + centered_P((z mod P) - (C mod P))`),
 //!    plus order- and partition-invariant split-K reduction.
-//! 2. **Output-lattice exact binary64 GEMM** using the dyadic-to-odd-ring
-//!    homomorphism on `Z[1/2]` with contraction-aligned output lattice
-//!    `E = min_t (L_A(t) + L_B(t))`, optional cost-gated sparse mod-256 low
-//!    byte, guarded 32-bit quotient CRT in two's-complement radix-`2^64` limbs
-//!    (zero per-output big division, exact single-entry fallback on half-modulus
-//!    ambiguity), and split-K rank-invariant residue reduction before rounding.
+//! 2. **Output-lattice exact binary64 GEMM**. All outputs are integers in units of
+//!    `2^E` for `E = min_t (L_A(t) + L_B(t))`. Their residues modulo up to 47
+//!    numbers decide how they round. The residues of parts of the inner dimension
+//!    add up in any order before that.
 //! 3. **Dispatch** between these engines and the limb engines of [`crate::exact`]
 //!    by measured cost. Before the dense limb engine come sums with twice the
 //!    working precision, which decide the rounding of most outputs.
 
-use crate::cert::{decode_f64, exact_dot_f64, round_dyadic_limbs};
-use crate::dispatch::ExactGemmArm;
+use crate::cert::decode_f64;
 #[cfg(feature = "std")]
-use crate::dispatch::{ArmFeatures, arm_features, context_features};
+use crate::dispatch::{
+    ExactGemmArm, arm_features, context_features, expect_of_crt, global_dispatcher_observe,
+    global_dispatcher_select_for,
+};
 #[cfg(feature = "std")]
 use crate::exact::certified_ns;
 use crate::exact::{
-    DenseResidualError, ExactResidualEngine, Expected, FEW, Statistics, beats_a_scan,
-    certified_product, live_operands, run_product,
+    DenseResidualError, ExactResidualEngine, Expected, FEW, FULL_BASE, Statistics, beats_a_scan,
+    certified_product, largest, live_operands, run_product,
 };
+use crate::scan::{self, Fields};
 use alloc::{vec, vec::Vec};
+use residues::{Moduli, Span};
+
+mod residues;
 
 /// Pairwise-coprime moduli shared with the Q16.112 GPU/CPU Ozaki-II sequence.
 /// Product of the first 16 moduli exceeds `2^{124.2}`.
@@ -679,9 +683,8 @@ fn residue_gemm_scalar_u64(
 
 /// Modular residue GEMM on raw `u8` lanes: `(sum_t a[i,t] * b[t,j]) mod modulus`.
 ///
-/// `force_scalar` disables the AVX-512 VNNI kernel. The kernel is also skipped
-/// when `std` is off (no runtime feature detection) or VNNI is absent. Both
-/// paths are bit-exact.
+/// `force_scalar` keeps to one product at a time. Otherwise the vectors of the CPU
+/// take part. Both paths are bit-exact.
 pub fn residue_gemm_mod_u8(
     a: &[u8],
     b: &[u8],
@@ -693,149 +696,30 @@ pub fn residue_gemm_mod_u8(
 ) -> Vec<u32> {
     debug_assert_eq!(a.len(), m.saturating_mul(k));
     debug_assert_eq!(b.len(), k.saturating_mul(n));
-    if modulus <= 1 || m == 0 || n == 0 {
+    if modulus <= 1 || m == 0 || k == 0 || n == 0 {
         return vec![0; m.saturating_mul(n)];
     }
-    if !force_scalar
-        && modulus <= 256
-        && vnni_residue_ready()
-        && let Some(out) = residue_gemm_vnni(a, b, m, k, n, modulus)
-    {
-        return out;
-    }
-    residue_gemm_scalar_u8(a, b, m, k, n, modulus)
+    let (a, b) = (&a[..m * k], &b[..k * n]);
+    let sums = if force_scalar {
+        product_of_bytes(a, b, k, n)
+    } else {
+        residues::product_of_bytes(a, b, [k, n])
+    };
+    let modulus = u64::from(modulus);
+    sums.into_iter().map(|sum| (sum % modulus) as u32).collect()
 }
 
-fn residue_gemm_scalar_u8(
-    a: &[u8],
-    b: &[u8],
-    m: usize,
-    k: usize,
-    n: usize,
-    modulus: u32,
-) -> Vec<u32> {
-    let p = u64::from(modulus);
-    let mut out = vec![0u32; m * n];
-    for i in 0..m {
-        for t in 0..k {
-            let av = u64::from(a[i * k + t]);
-            if av == 0 {
-                continue;
-            }
-            for j in 0..n {
-                let idx = i * n + j;
-                let sum = u64::from(out[idx]) + av * u64::from(b[t * n + j]);
-                out[idx] = (sum % p) as u32;
+/// `A B` for matrices of bytes with `k` inner indices, one product at a time.
+fn product_of_bytes(a: &[u8], b: &[u8], k: usize, n: usize) -> Vec<u64> {
+    let mut out = vec![0; a.len() / k * n];
+    for (out, row) in out.chunks_exact_mut(n).zip(a.chunks_exact(k)) {
+        for (&x, b) in row.iter().zip(b.chunks_exact(n)) {
+            for (out, &y) in out.iter_mut().zip(b) {
+                *out += u64::from(x) * u64::from(y);
             }
         }
     }
     out
-}
-
-fn vnni_residue_ready() -> bool {
-    #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-    }
-    #[cfg(not(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64"))))]
-    {
-        false
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-fn residue_gemm_vnni(
-    a: &[u8],
-    b: &[u8],
-    m: usize,
-    k: usize,
-    n: usize,
-    modulus: u32,
-) -> Option<Vec<u32>> {
-    if !vnni_residue_ready() {
-        return None;
-    }
-    Some(unsafe { residue_gemm_vnni_kernel(a, b, m, k, n, modulus) })
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-fn residue_gemm_vnni(_: &[u8], _: &[u8], _: usize, _: usize, _: usize, _: u32) -> Option<Vec<u32>> {
-    None
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn residue_gemm_vnni_kernel(
-    a: &[u8],
-    b: &[u8],
-    m: usize,
-    k: usize,
-    n: usize,
-    modulus: u32,
-) -> Vec<u32> {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-
-    let p = u64::from(modulus);
-    let mut acc = vec![0u64; m * n];
-    let ncol = n / 16 * 16;
-    // i32 lanes hold sum a*(b-128). 255*128*4096 fits in i32.
-    const K_BLOCK: usize = 4096;
-    for i in 0..m {
-        let mut j0 = 0;
-        while j0 < ncol {
-            let mut t0 = 0;
-            while t0 < k {
-                let t1 = (t0 + K_BLOCK).min(k);
-                let mut sum_a = 0i64;
-                let mut lane = [0i32; 16];
-                let mut vec = _mm512_setzero_si512();
-                let mut t = t0;
-                while t + 4 <= t1 {
-                    let a0 = a[i * k + t];
-                    let a1 = a[i * k + t + 1];
-                    let a2 = a[i * k + t + 2];
-                    let a3 = a[i * k + t + 3];
-                    sum_a += i64::from(a0) + i64::from(a1) + i64::from(a2) + i64::from(a3);
-                    let a_vec = _mm512_set1_epi32(i32::from_le_bytes([a0, a1, a2, a3]));
-                    let mut packed = [0u8; 64];
-                    for col in 0..16 {
-                        for r in 0..4 {
-                            let bv = i16::from(b[(t + r) * n + j0 + col]) - 128;
-                            packed[col * 4 + r] = bv as u8;
-                        }
-                    }
-                    let b_vec = unsafe { _mm512_loadu_si512(packed.as_ptr().cast()) };
-                    vec = _mm512_dpbusd_epi32(vec, a_vec, b_vec);
-                    t += 4;
-                }
-                unsafe { _mm512_storeu_si512(lane.as_mut_ptr().cast(), vec) };
-                for col in 0..16 {
-                    let mut dot = i64::from(lane[col]) + 128 * sum_a;
-                    let mut tt = t;
-                    while tt < t1 {
-                        dot += i64::from(a[i * k + tt]) * i64::from(b[tt * n + j0 + col]);
-                        tt += 1;
-                    }
-                    acc[i * n + j0 + col] += dot as u64;
-                }
-                t0 = t1;
-            }
-            j0 += 16;
-        }
-        for j in ncol..n {
-            let mut dot = 0u64;
-            for t in 0..k {
-                dot += u64::from(a[i * k + t]) * u64::from(b[t * n + j]);
-            }
-            acc[i * n + j] = dot;
-        }
-    }
-    acc.into_iter().map(|v| (v % p) as u32).collect()
 }
 
 fn reconstruct_centered(
@@ -1097,8 +981,8 @@ pub enum ExactGemmBackend {
     SparseBoundedLimbs,
     /// Deferred-carry radix-`2^64` dense bounded-limb engine.
     DenseBoundedLimbs,
-    /// Dyadic-to-odd-ring output-lattice modular plan (requires `moduli_needed` odd channels).
-    /// No plan recommends it: the limb engines were faster on every product timed.
+    /// Residues modulo many numbers. No plan recommends it, since the time that it takes
+    /// depends on the vectors of the CPU.
     OutputLatticeCrt,
 }
 
@@ -1140,9 +1024,9 @@ pub enum ExactGemmSelect {
     BoundedLimb,
     /// Packed sparse outer-product product.
     SparsePanel,
-    /// Dyadic output-lattice CRT without the mod-256 channel.
+    /// Output-lattice CRT modulo odd numbers.
     OutputLatticeCrt,
-    /// Dyadic output-lattice CRT with the sparse mod-256 channel forced on.
+    /// Output-lattice CRT modulo 256 and odd numbers.
     OutputLatticeLowByte,
 }
 
@@ -1187,7 +1071,7 @@ pub fn plan_output_lattice_with(
         return Err(DenseResidualError::Shape);
     }
     match scaling {
-        OutputLatticeScaling::Tile => plan_tile_lattice(a, b, m, k, n),
+        OutputLatticeScaling::Tile => Ok(Tile::of((a, b), [m, k, n])?.0.plan),
         OutputLatticeScaling::RowColBalanced => plan_balanced_lattice(a, b, m, k, n),
     }
 }
@@ -1196,64 +1080,6 @@ pub fn plan_output_lattice_with(
 struct AbsTerm {
     mant: u64,
     exp: i32,
-}
-
-/// Summary of the entries with one inner index: a column of `A` or a row of `B`.
-#[derive(Clone, Copy)]
-struct Line {
-    /// Nonzero entries.
-    count: usize,
-    /// Exponent of the lowest bit that is set in any entry.
-    min_e: i32,
-    /// Bit pattern of the largest magnitude. The patterns are in the order of the magnitudes,
-    /// and those of an infinity or a NaN are above all others.
-    max_bits: u64,
-}
-
-impl Line {
-    const EMPTY: Self = Self {
-        count: 0,
-        min_e: i32::MAX,
-        max_bits: 0,
-    };
-
-    /// Takes one more entry, without a branch that zeros in random places would mislead.
-    #[inline(always)]
-    fn add(&mut self, x: f64) {
-        let bits = x.to_bits() & (u64::MAX >> 1);
-        let field = bits >> 52;
-        // One for a normal number, whose significand has a bit above its fraction.
-        let normal = (field + 0x7ff) >> 11;
-        let low = (bits | normal << 52 | 1 << 63).trailing_zeros() as i32;
-        let exp = field as i32 - normal as i32 - 1074 + low;
-        let zero = bits == 0;
-        self.count += usize::from(!zero);
-        self.min_e = self
-            .min_e
-            .min(core::hint::select_unpredictable(zero, i32::MAX, exp));
-        self.max_bits = self.max_bits.max(bits);
-    }
-
-    fn is_finite(&self) -> bool {
-        self.max_bits < f64::INFINITY.to_bits()
-    }
-}
-
-/// `AbsTerm` for a sign-cleared finite bit pattern.
-#[inline]
-fn abs_term_from_bits(abs_bits: u64) -> AbsTerm {
-    let biased = ((abs_bits >> 52) & 0x7ff) as i32;
-    let frac = abs_bits & ((1u64 << 52) - 1);
-    let (mant, exp) = if biased == 0 {
-        (frac, -1074)
-    } else {
-        ((1u64 << 52) | frac, biased - 1023 - 52)
-    };
-    let tz = mant.trailing_zeros();
-    AbsTerm {
-        mant: mant >> tz,
-        exp: exp + tz as i32,
-    }
 }
 
 fn split_abs(x: f64) -> Option<AbsTerm> {
@@ -1287,7 +1113,6 @@ fn hi_term(t: &AbsTerm) -> i32 {
 }
 
 /// Products of the first `i` numbers of [`ODD_LATTICE_MODULI`].
-#[cfg(any(feature = "std", test))]
 static ODD_LATTICE_PRODUCTS: [Limbs8; ODD_LATTICE_MODULI.len() + 1] = {
     let mut products = [[0; 8]; ODD_LATTICE_MODULI.len() + 1];
     products[0][0] = 1;
@@ -1304,30 +1129,39 @@ static ODD_LATTICE_PRODUCTS: [Limbs8; ODD_LATTICE_MODULI.len() + 1] = {
     products
 };
 
-/// Odd channels required to cover `2B`. `None` when the 308-bit odd basis cannot.
-///
-/// Same product test as [`select_output_lattice_moduli`] with the mod-256
-/// channel left off. The low-byte channel is a later gating choice, not a
-/// reason to enter the CRT engine.
-#[cfg(any(feature = "std", test))]
-fn odd_lattice_channel_count(bound: &[u64; 8], saturated: bool, bit_width: u32) -> Option<usize> {
-    if saturated || bit_width > 308 {
-        return None;
-    }
-    if bit_width == 0 {
+/// How many odd moduli cover `2B`, next to 256 if `low_byte` says so. `None` if `2B` has more than
+/// 308 bits, or more than 316 bits with 256.
+fn odd_lattice_channel_count(bound: &Limbs8, low_byte: bool) -> Option<usize> {
+    let twice = limbs8_shl1(bound)?;
+    let bits = limbs8_bit_len(&twice);
+    if bits == 0 {
         return Some(0);
     }
-    let twice = limbs8_shl1(bound)?;
-    let channels = ODD_LATTICE_PRODUCTS.partition_point(|prod| limbs8_cmp(prod, &twice).is_le());
-    (channels < ODD_LATTICE_PRODUCTS.len()).then_some(channels)
+    if bits > if low_byte { 316 } else { 308 } {
+        return None;
+    }
+    // `256 P` is above `2B` if `P` is above the whole part of `2B / 256`.
+    let least = if low_byte {
+        limbs8_div_u32(&twice, 256).0
+    } else {
+        twice
+    };
+    let covers = |product: &Limbs8| limbs8_cmp(product, &least).is_gt();
+    let count = ODD_LATTICE_PRODUCTS.partition_point(|product| !covers(product));
+    (count < ODD_LATTICE_PRODUCTS.len()).then_some(count)
 }
 
-/// [`odd_lattice_channel_count`] for sums below `2^bits`, and zero if there are none.
+/// How many moduli cover sums below `2^bits`, and whether 256 is one of them because that saves
+/// another one. `None` if they do not.
 #[cfg(feature = "std")]
-fn channels_for_bits(bits: u32) -> usize {
+fn channels_for_bits(bits: u32) -> Option<(usize, bool)> {
     let mut bound = [0; 8];
-    let fits = limbs8_add_u128_shl(&mut bound, 1, bits);
-    odd_lattice_channel_count(&bound, !fits, bits + 1).unwrap_or(0)
+    if !limbs8_add_u128_shl(&mut bound, 1, bits) {
+        return None;
+    }
+    let with_low_byte = odd_lattice_channel_count(&bound, true)? + 1;
+    let odd = odd_lattice_channel_count(&bound, false).filter(|&odd| odd <= with_low_byte);
+    Some(odd.map_or((with_low_byte, true), |odd| (odd, false)))
 }
 
 /// Bit length of twice the bound, or 4096 for a saturated one.
@@ -1344,79 +1178,155 @@ fn bound_width(bound: &[u64; 8], saturated: bool) -> u32 {
     }
 }
 
-fn plan_tile_lattice(
-    a: &[f64],
-    b: &[f64],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> Result<OutputLatticePlan, DenseResidualError> {
-    let mut of_a = vec![Line::EMPTY; k];
-    let mut of_b = vec![Line::EMPTY; k];
-    for row in a.chunks_exact(k.max(1)) {
-        for (line, &x) in of_a.iter_mut().zip(row) {
-            line.add(x);
+/// A plan with the exponents that the residues need.
+struct Tile {
+    plan: OutputLatticePlan,
+    /// The entries of `A` and those of `B` for each inner index, or nothing where one side has
+    /// only zeros.
+    spans: Vec<Option<[Span; 2]>>,
+}
+
+impl Tile {
+    /// For operands that can be empty. The statistics are for any that are not.
+    fn of(
+        (a, b): (&[f64], &[f64]),
+        sizes: [usize; 3],
+    ) -> Result<(Self, Option<Statistics>), DenseResidualError> {
+        let [_, k, n] = sizes;
+        if !a.is_empty() && !b.is_empty() {
+            let statistics = Statistics::with((a, b), (k, n), false)?;
+            let tile = Self::new((a, b), sizes, &statistics);
+            return Ok((tile, Some(statistics)));
         }
-    }
-    for (line, row) in of_b.iter_mut().zip(b.chunks_exact(n.max(1))) {
-        let mut whole = Line::EMPTY;
-        for &x in row {
-            whole.add(x);
+        if !a.iter().chain(b).all(|x| x.is_finite()) {
+            return Err(DenseResidualError::NonFinite);
         }
-        *line = whole;
+        let plan = OutputLatticePlan {
+            lattice_exp: 0,
+            bit_width: 0,
+            active_products: 0,
+            recommended_backend: ExactGemmBackend::SparseBoundedLimbs,
+            scaling: OutputLatticeScaling::Tile,
+            bound_limbs: [0; 8],
+            bound_saturated: false,
+        };
+        let spans = Vec::new();
+        Ok((Self { plan, spans }, None))
     }
-    if !of_a.iter().chain(&of_b).all(Line::is_finite) {
-        return Err(DenseResidualError::NonFinite);
-    }
-    // The inner indices with a nonzero entry on both sides.
-    let active = || {
-        let pairs = of_a.iter().zip(&of_b);
-        pairs.filter(|(a, b)| a.count > 0 && b.count > 0)
-    };
-    let (mut active_products, mut active_entries) = (0usize, 0usize);
-    let mut e_min = i32::MAX;
-    for (a, b) in active() {
-        active_products = active_products.saturating_add(a.count.saturating_mul(b.count));
-        active_entries += a.count;
-        e_min = e_min.min(a.min_e + b.min_e);
-    }
-    let mut bound = [0u64; 8];
-    let mut saturated = false;
-    for (a, b) in active() {
-        let (a, b) = (
-            abs_term_from_bits(a.max_bits),
-            abs_term_from_bits(b.max_bits),
+
+    /// `statistics` has a set for each inner index.
+    fn new((a, b): (&[f64], &[f64]), [m, k, n]: [usize; 3], statistics: &Statistics) -> Self {
+        let (of_a, of_b) = statistics.groups();
+        let fields = scan::fields(of_a).zip(scan::fields(of_b)).take(k);
+        let spans: Vec<_> = fields
+            .enumerate()
+            .map(|(t, (x, y))| {
+                let x = span(x?, a[t..].iter().step_by(k));
+                let y = span(y?, b[t * n..][..n].iter());
+                Some([x, y])
+            })
+            .collect();
+        let units = spans.iter().flatten().map(|[x, y]| x.bottom + y.bottom);
+        let lattice_exp = units.min().unwrap_or(0);
+
+        let mut bound = [0; 8];
+        let fits = largest(a, k, false)
+            .into_iter()
+            .zip(largest(b, n, true))
+            .all(|(x, y)| {
+                let (Some(x), Some(y)) = (split_abs(x), split_abs(y)) else {
+                    return true;
+                };
+                // No product has a bit below the unit.
+                let shift = (x.exp + y.exp - lattice_exp) as u32;
+                let product = u128::from(x.mant) * u128::from(y.mant);
+                limbs8_add_u128_shl(&mut bound, product, shift)
+            });
+        if !fits {
+            bound = [0; 8];
+        }
+        let bit_width = bound_width(&bound, !fits);
+        let [active_products, entries] = statistics.numbers();
+        let expected = Expected::new(
+            [m, k, n],
+            active_products as f64,
+            entries as f64,
+            bit_width <= 126,
         );
-        let shift = i64::from(a.exp) + i64::from(b.exp) - i64::from(e_min);
-        if shift < 0 || shift > i64::from(u32::MAX) {
-            saturated = true;
-            break;
-        }
-        let prod = u128::from(a.mant) * u128::from(b.mant);
-        if !limbs8_add_u128_shl(&mut bound, prod, shift as u32) {
-            saturated = true;
-            break;
-        }
+        let plan = OutputLatticePlan {
+            lattice_exp,
+            bit_width,
+            active_products,
+            recommended_backend: if expected.packed <= expected.dense {
+                ExactGemmBackend::SparseBoundedLimbs
+            } else {
+                ExactGemmBackend::DenseBoundedLimbs
+            },
+            scaling: OutputLatticeScaling::Tile,
+            bound_limbs: bound,
+            bound_saturated: !fits,
+        };
+        Self { plan, spans }
     }
-    if saturated {
-        bound = [0; 8];
-    }
-    let bit_width = bound_width(&bound, saturated);
-    let (products, entries) = (active_products as f64, active_entries as f64);
-    let expected = Expected::new([m, k, n], products, entries, bit_width <= 126);
-    Ok(OutputLatticePlan {
-        lattice_exp: if active_products == 0 { 0 } else { e_min },
-        bit_width,
-        active_products,
-        recommended_backend: if expected.packed <= expected.dense {
-            ExactGemmBackend::SparseBoundedLimbs
+
+    /// `A B` modulo enough numbers to round each output correctly, and how many they are. `None`
+    /// if there are not enough of them, and then `out` stays as it is.
+    fn product(
+        &self,
+        (a, b): (&[f64], &[f64]),
+        [k, n]: [usize; 2],
+        low_byte: bool,
+        out: &mut [f64],
+    ) -> Option<usize> {
+        let moduli = select_output_lattice_moduli(&self.plan, low_byte)?;
+        if moduli.is_empty() || out.is_empty() {
+            out.fill(0.0);
         } else {
-            ExactGemmBackend::DenseBoundedLimbs
-        },
-        scaling: OutputLatticeScaling::Tile,
-        bound_limbs: bound,
-        bound_saturated: saturated,
-    })
+            let (moduli, exponent) = (Moduli::new(&moduli), self.plan.lattice_exp);
+            residues::product((a, b), [k, n], &moduli, &self.spans, exponent, out);
+        }
+        Some(moduli.len())
+    }
+
+    /// The residues of all outputs for the lattice of `plan`, in the order of
+    /// [`OutputLatticePacked::packed`]. Fails if a product is not on that lattice.
+    fn residues(
+        &self,
+        (a, b): (&[f64], &[f64]),
+        [m, k, n]: [usize; 3],
+        plan: &OutputLatticePlan,
+        moduli: &[u16],
+    ) -> Result<Vec<u8>, DenseResidualError> {
+        if self.plan.active_products == 0 {
+            return Ok(vec![0; moduli.len() * m * n]);
+        }
+        let exponent = plan.lattice_exp;
+        if moduli.is_empty() || !(FULL_BASE..=self.plan.lattice_exp).contains(&exponent) {
+            return Err(DenseResidualError::Shape);
+        }
+        let moduli = Moduli::new(moduli);
+        Ok(residues::residues(
+            (a, b),
+            [k, n],
+            &moduli,
+            &self.spans,
+            exponent,
+        ))
+    }
+}
+
+/// The nonzero entries of a set with these exponent fields.
+fn span<'a>(fields: Fields, entries: impl Iterator<Item = &'a f64>) -> Span {
+    let bottom = if fields.has_exact_bottom() {
+        fields.bottom - 1023
+    } else {
+        let terms = entries.filter_map(|&x| split_abs(x));
+        terms.map(|term| term.exp).min().unwrap_or(0)
+    };
+    Span {
+        bottom,
+        top: fields.top.max(1) - 1075,
+    }
 }
 
 fn plan_balanced_lattice(
@@ -1426,7 +1336,7 @@ fn plan_balanced_lattice(
     k: usize,
     n: usize,
 ) -> Result<OutputLatticePlan, DenseResidualError> {
-    let tile = plan_tile_lattice(a, b, m, k, n)?;
+    let tile = Tile::of((a, b), [m, k, n])?.0.plan;
     // The limb engines use the tile lattice in both cases, so their choice stays.
     let finish = |lattice_exp: i32, bound: Option<[u64; 8]>| OutputLatticePlan {
         lattice_exp,
@@ -1582,7 +1492,7 @@ fn plan_balanced_lattice(
 /// dyadic-to-odd-ring output-lattice exact binary64 GEMM.
 ///
 /// Each rank computes residues for its inner-dimension slice `t in [t0, t1)`
-/// modulo the shared channel list (odd moduli plus optional cost-gated `256`).
+/// modulo the shared channel list (odd moduli and perhaps `256`).
 /// Merging sums residues modulo each channel in any tree/order and rounds
 /// **once** after CRT reconstruction.
 #[derive(Clone, Debug)]
@@ -1707,17 +1617,16 @@ fn limbs8_mul_u64(a: &Limbs8, d: u64) -> Limbs8 {
     out
 }
 
-#[inline]
-fn limbs8_div_u64(a: &Limbs8, d: u64) -> (Limbs8, u64) {
-    let mut q = [0u64; 8];
-    let mut rem = 0u128;
-    let du = u128::from(d);
-    for i in (0..8).rev() {
-        let cur = (rem << 64) | u128::from(a[i]);
-        q[i] = (cur / du) as u64;
-        rem = cur % du;
+fn limbs8_div_u32(a: &Limbs8, d: u32) -> (Limbs8, u32) {
+    let (d, mut quotient, mut rest) = (u64::from(d), [0; 8], 0);
+    for (quotient, limb) in quotient.iter_mut().zip(a).rev() {
+        for shift in [32, 0] {
+            let part = rest << 32 | (limb >> shift) & u64::from(u32::MAX);
+            *quotient |= part / d << shift;
+            rest = part % d;
+        }
     }
-    (q, rem as u64)
+    (quotient, rest as u32)
 }
 
 #[inline]
@@ -1745,20 +1654,6 @@ fn limbs8_sub_in_place(a: &mut Limbs8, b: &Limbs8, nlimbs: usize) {
             borrow = 0;
         }
     }
-}
-
-fn round_signed_limbs8_to_f64(mut a: Limbs8, e: i32, nlimbs: usize) -> f64 {
-    let a = &mut a[..nlimbs];
-    let neg = (a[nlimbs - 1] >> 63) != 0;
-    if neg {
-        let mut cy = 1u64;
-        for word in a.iter_mut() {
-            let (v, ov) = (!*word).overflowing_add(cy);
-            *word = v;
-            cy = u64::from(ov);
-        }
-    }
-    round_dyadic_limbs(a, e, neg)
 }
 
 #[inline]
@@ -1796,305 +1691,26 @@ fn mod_inv_u32(a: u32, p: u32) -> u32 {
     t.rem_euclid(i64::from(p)) as u32
 }
 
-#[inline]
-fn encode_dyadic_odd_mod(x: f64, p: u32) -> u8 {
-    if x == 0.0 {
-        return 0;
-    }
-    let (neg, mant, exp) = decode_f64(x);
-    let mut u = (mant % u64::from(p)) as u32;
-    if neg && u != 0 {
-        u = p - u;
-    }
-    ((u * pow2_signed_mod(exp, p)) % p) as u8
-}
-
-fn select_output_lattice_moduli(
-    plan: &OutputLatticePlan,
-    use_sparse_low_byte: bool,
-) -> Option<(Vec<u16>, Limbs8, usize)> {
-    if plan.active_products == 0 || (plan.bit_width == 0 && !plan.bound_saturated) {
-        return Some((Vec::new(), [1, 0, 0, 0, 0, 0, 0, 0], 1));
-    }
-    let limit = if use_sparse_low_byte { 316 } else { 308 };
-    if plan.bound_saturated || plan.bit_width > limit {
+/// The moduli for a plan, with 256 among them or not. `None` if there are not enough of them.
+fn select_output_lattice_moduli(plan: &OutputLatticePlan, low_byte: bool) -> Option<Vec<u16>> {
+    if plan.bound_saturated {
         return None;
     }
-    let twice = limbs8_shl1(&plan.bound_limbs)?;
-    let mut prod: Limbs8 = [
-        if use_sparse_low_byte { 256 } else { 1 },
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    let mut chosen = Vec::new();
-    if use_sparse_low_byte && limbs8_cmp(&prod, &twice) == core::cmp::Ordering::Greater {
-        chosen.push(256);
-        let nlimbs = (limbs8_bit_len(&prod) as usize + 1).div_ceil(64).max(1);
-        return Some((chosen, prod, nlimbs));
+    if plan.active_products == 0 {
+        return Some(Vec::new());
     }
-    for &p in &ODD_LATTICE_MODULI {
-        if limbs8_cmp(&prod, &twice) == core::cmp::Ordering::Greater {
-            break;
-        }
-        prod = limbs8_mul_u64_checked(&prod, u64::from(p))?;
-        chosen.push(p);
-    }
-    if limbs8_cmp(&prod, &twice) != core::cmp::Ordering::Greater {
-        return None;
-    }
-    if use_sparse_low_byte {
-        chosen.push(256);
-    }
-    let prod_bits = limbs8_bit_len(&prod) as usize;
-    let nlimbs = (prod_bits + 1).div_ceil(64);
-    if nlimbs == 0 || nlimbs > 8 {
-        return None;
-    }
-    Some((chosen, prod, nlimbs))
+    let count = odd_lattice_channel_count(&plan.bound_limbs, low_byte)?;
+    let mut moduli = ODD_LATTICE_MODULI[..count].to_vec();
+    moduli.extend(low_byte.then_some(256));
+    Some(moduli)
 }
 
-fn compute_sparse_mod256_slice(
-    a: &[f64],
-    b: &[f64],
-    m: usize,
-    k: usize,
-    n: usize,
-    lattice_exp: i32,
-) -> (Vec<u8>, usize) {
-    let mut out = vec![0u8; m * n];
-    let mut active_cols = 0usize;
-    let mut a_col = vec![0u8; m];
-    let mut b_row = vec![0u8; n];
-
-    for t in 0..k {
-        let mut la = i32::MAX;
-        for i in 0..m {
-            let v = a[i * k + t];
-            if v != 0.0 {
-                let (_, mant, exp) = decode_f64(v);
-                la = la.min(exp + mant.trailing_zeros() as i32);
-            }
-        }
-        if la == i32::MAX {
-            continue;
-        }
-        let mut lb = i32::MAX;
-        for j in 0..n {
-            let v = b[t * n + j];
-            if v != 0.0 {
-                let (_, mant, exp) = decode_f64(v);
-                lb = lb.min(exp + mant.trailing_zeros() as i32);
-            }
-        }
-        if lb == i32::MAX || la + lb - lattice_exp >= 8 {
-            continue;
-        }
-        active_cols += 1;
-        for i in 0..m {
-            let v = a[i * k + t];
-            a_col[i] = if v == 0.0 {
-                0
-            } else {
-                let (neg, mant, exp) = decode_f64(v);
-                let tz = mant.trailing_zeros();
-                let odd_m = mant >> tz;
-                let shift = (exp + tz as i32) - la;
-                if shift >= 8 {
-                    0
-                } else {
-                    let u = ((odd_m << (shift as u32)) & 0xff) as u8;
-                    if neg { u.wrapping_neg() } else { u }
-                }
-            };
-        }
-        let b_base = lattice_exp - la;
-        for j in 0..n {
-            let v = b[t * n + j];
-            b_row[j] = if v == 0.0 {
-                0
-            } else {
-                let (neg, mant, exp) = decode_f64(v);
-                let tz = mant.trailing_zeros();
-                let odd_m = mant >> tz;
-                let shift = (exp + tz as i32) - b_base;
-                if shift >= 8 {
-                    0
-                } else {
-                    let u = ((odd_m << (shift as u32)) & 0xff) as u8;
-                    if neg { u.wrapping_neg() } else { u }
-                }
-            };
-        }
-        for i in 0..m {
-            let av = a_col[i];
-            if av == 0 {
-                continue;
-            }
-            let row_out = &mut out[i * n..(i + 1) * n];
-            for j in 0..n {
-                row_out[j] = row_out[j].wrapping_add(av.wrapping_mul(b_row[j]));
-            }
-        }
-    }
-    (out, active_cols)
-}
-
-fn compute_odd_channel_residues(
-    a: &[f64],
-    b: &[f64],
-    m: usize,
-    k: usize,
-    n: usize,
-    p: u16,
-) -> Vec<u8> {
-    let pu = u32::from(p);
-    let mut a_m = vec![0u8; m * k];
-    let mut b_m = vec![0u8; k * n];
-    for (dst, &v) in a_m.iter_mut().zip(a.iter()) {
-        *dst = encode_dyadic_odd_mod(v, pu);
-    }
-    for (dst, &v) in b_m.iter_mut().zip(b.iter()) {
-        *dst = encode_dyadic_odd_mod(v, pu);
-    }
-    residue_gemm_mod_u8(&a_m, &b_m, m, k, n, pu, false)
-        .into_iter()
-        .map(|v| v as u8)
-        .collect()
-}
-
-/// The centered range is `(-P/2, P/2]`. For even `P` the fast
-/// quotient can land on `-P/2` without the 32-bit window straddling an
-/// integer (`k_lo == k_hi`). `-P/2` and `+P/2` are the same residue, and
-/// Garner keeps the included endpoint `+P/2`.
-fn canonicalize_even_half(a: &mut Limbs8, prod: &Limbs8, nlimbs: usize) {
-    if nlimbs == 0 || prod[0] & 1 == 1 || (a[nlimbs - 1] >> 63) == 0 {
-        return;
-    }
-    let mut mag = *a;
-    let mut cy = 1u64;
-    for word in &mut mag[..nlimbs] {
-        let (v, ov) = (!*word).overflowing_add(cy);
-        *word = v;
-        cy = u64::from(ov);
-    }
-    for word in &mut mag[nlimbs..] {
-        *word = 0;
-    }
-    let (half, _) = limbs8_div_u64(prod, 2);
-    if limbs8_cmp(&mag, &half) == core::cmp::Ordering::Equal {
-        limbs8_add_mul_u64(a, prod, 1, nlimbs);
-    }
-}
-
-fn reconstruct_output_lattice_crt(
-    moduli: &[u16],
-    residues: &[Vec<u8>],
-    m: usize,
-    n: usize,
-    lattice_exp: i32,
-    fallback_ab: Option<(&[f64], &[f64], usize)>,
-) -> Result<Vec<f64>, DenseResidualError> {
-    let mn = m * n;
-    if moduli.is_empty() {
-        return Ok(vec![0.0; mn]);
-    }
-    let mut prod: Limbs8 = [1, 0, 0, 0, 0, 0, 0, 0];
-    for &p in moduli {
-        prod = limbs8_mul_u64(&prod, u64::from(p));
-    }
-    let prod_bits = limbs8_bit_len(&prod) as usize;
-    let nlimbs = (prod_bits + 1).div_ceil(64);
-    if nlimbs > 8 {
-        return Err(DenseResidualError::Shape);
-    }
-    let pcount = moduli.len();
-    let mut factors = Vec::with_capacity(pcount);
-    let mut mult_tbl = Vec::with_capacity(pcount);
-    let mut quot_tbl = Vec::with_capacity(pcount);
-    for &p in moduli {
-        let pu = u32::from(p);
-        let (rest, _) = limbs8_div_u64(&prod, u64::from(p));
-        let (_, rest_mod_p) = limbs8_div_u64(&rest, u64::from(p));
-        let inv = mod_inv_u32(rest_mod_p as u32, pu);
-        let shift_mod = if p == 256 {
-            1u32
-        } else {
-            pow2_signed_mod(-lattice_exp, pu)
-        };
-        let mut mul_row = vec![0u8; p as usize];
-        let mut quo_row = vec![0u64; p as usize];
-        for v in 0..pu {
-            let w = (v * inv % pu) * shift_mod % pu;
-            mul_row[v as usize] = w as u8;
-            quo_row[v as usize] = (u64::from(w) << 32) / u64::from(pu);
-        }
-        factors.push(rest);
-        mult_tbl.push(mul_row);
-        quot_tbl.push(quo_row);
-    }
-
-    let mut out = vec![0.0f64; mn];
-    let mut dw = vec![0u64; pcount];
-    for (ij, out_ij) in out.iter_mut().enumerate() {
-        let mut q = 1u64 << 31;
-        for h in 0..pcount {
-            let v = usize::from(residues[h][ij]);
-            q += quot_tbl[h][v];
-            dw[h] = u64::from(mult_tbl[h][v]);
-        }
-        let k_lo = q >> 32;
-        let k_hi = (q + (pcount as u64) - 1) >> 32;
-        if k_lo == k_hi {
-            let mut a_limbs = [0u64; 8];
-            let mut b_limbs = [0u64; 8];
-            for h in 0..pcount {
-                limbs8_add_mul_u64(&mut a_limbs, &factors[h], dw[h], nlimbs);
-            }
-            limbs8_add_mul_u64(&mut b_limbs, &prod, k_lo, nlimbs);
-            limbs8_sub_in_place(&mut a_limbs, &b_limbs, nlimbs);
-            canonicalize_even_half(&mut a_limbs, &prod, nlimbs);
-            *out_ij = round_signed_limbs8_to_f64(a_limbs, lattice_exp, nlimbs);
-        } else if let Some((a, b, k)) = fallback_ab {
-            let i = ij / n;
-            let j = ij % n;
-            let row = &a[i * k..(i + 1) * k];
-            let col: Vec<f64> = (0..k).map(|t| b[t * n + j]).collect();
-            *out_ij = exact_dot_f64(row, &col);
-        } else {
-            // The 32-bit quotient is ambiguous and no source operands are available
-            // (split-K merge). P > 2B, so the residues alone determine the unique
-            // centered integer in (-P/2, P/2]. Reconstruct it with Garner; do not
-            // guess the smaller-magnitude candidate.
-            let _ = (k_lo, &dw);
-            let mut scaled = vec![0u32; pcount];
-            for h in 0..pcount {
-                let p = u32::from(moduli[h]);
-                let shift = if moduli[h] == 256 {
-                    1
-                } else {
-                    pow2_signed_mod(-lattice_exp, p)
-                };
-                let v = u32::from(residues[h][ij]) % p;
-                scaled[h] = v * shift % p;
-            }
-            let limbs = garner_centered(moduli, &scaled, nlimbs);
-            *out_ij = round_signed_limbs8_to_f64(limbs, lattice_exp, nlimbs);
-        }
-    }
-    Ok(out)
-}
-
-/// Execute the dyadic-to-odd-ring output-lattice CRT engine directly on finite
-/// binary64 `A (m x k) * B (k x n)`, with optional cost-gated sparse mod-256
-/// low byte and guarded 32-bit quotient CRT reconstruction.
+/// Finite binary64 `A (m x k) * B (k x n)` by the residues of its outputs, which are integers in
+/// units of `2^E`. With `use_sparse_low_byte`, 256 is one of the moduli. The last result is the
+/// number of moduli.
 ///
-/// Falls back to the limb engines when the exact output envelope exceeds the 308-bit
-/// odd-modulus basis.
+/// Falls back to the limb engines, with no moduli, if twice an output can have more than 308 bits
+/// in this unit, or more than 316 bits with the modulus 256.
 pub fn output_lattice_crt_gemm(
     a: &[f64],
     b: &[f64],
@@ -2103,40 +1719,45 @@ pub fn output_lattice_crt_gemm(
     n: usize,
     use_sparse_low_byte: bool,
 ) -> Result<(Vec<f64>, OutputLatticePlan, usize), DenseResidualError> {
-    let plan = plan_output_lattice(a, b, m, k, n)?;
-    if plan.active_products == 0 {
-        return Ok((vec![0.0; m * n], plan, 0));
-    }
-    let Some((moduli, _prod, _nlimbs)) = select_output_lattice_moduli(&plan, use_sparse_low_byte)
-    else {
-        let out = exact_product(a, b, m, k, n, ExactResidualEngine::Auto)?;
-        return Ok((out, plan, 0));
-    };
+    let mut out = vec![0.0; product_shape(a, b, [m, k, n])?];
+    let (plan, channels) = crt_product_into(a, b, [m, k, n], use_sparse_low_byte, &mut out)?;
+    Ok((out, plan, channels))
+}
 
-    let mut residues = Vec::with_capacity(moduli.len());
-    for &p in &moduli {
-        if p == 256 {
-            let (low, _) = compute_sparse_mod256_slice(a, b, m, k, n, plan.lattice_exp);
-            residues.push(low);
-        } else {
-            residues.push(compute_odd_channel_residues(a, b, m, k, n, p));
-        }
+/// Number of outputs, if the operands have the lengths that the sizes ask for.
+fn product_shape(a: &[f64], b: &[f64], [m, k, n]: [usize; 3]) -> Result<usize, DenseResidualError> {
+    if m.checked_mul(k) != Some(a.len()) || k.checked_mul(n) != Some(b.len()) {
+        return Err(DenseResidualError::Shape);
     }
-    let pcount = moduli.len();
-    let out = reconstruct_output_lattice_crt(
-        &moduli,
-        &residues,
-        m,
-        n,
-        plan.lattice_exp,
-        Some((a, b, k)),
-    )?;
-    Ok((out, plan, pcount))
+    m.checked_mul(n).ok_or(DenseResidualError::Shape)
+}
+
+/// [`output_lattice_crt_gemm`] for operands and outputs of the right lengths.
+fn crt_product_into(
+    a: &[f64],
+    b: &[f64],
+    sizes: [usize; 3],
+    low_byte: bool,
+    out: &mut [f64],
+) -> Result<(OutputLatticePlan, usize), DenseResidualError> {
+    let [m, k, n] = sizes;
+    let (tile, _) = Tile::of((a, b), sizes)?;
+    let channels = match tile.product((a, b), [k, n], low_byte, out) {
+        Some(channels) => channels,
+        None => {
+            exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto)?;
+            0
+        }
+    };
+    Ok((tile.plan, channels))
 }
 
 /// Build a rank-local split-K partial residue state under a globally planned
 /// [`OutputLatticePlan`] (shared `lattice_exp` and `bit_width`), enabling
 /// rank- and tree-invariant MPI/distributed reduction before single rounding.
+///
+/// The plan must be that of the whole product. A tile with a product that is not a multiple of
+/// `2^E` returns [`DenseResidualError::Shape`].
 pub fn output_lattice_split_k_partial(
     a_tile: &[f64],
     b_tile: &[f64],
@@ -2146,35 +1767,20 @@ pub fn output_lattice_split_k_partial(
     global_plan: &OutputLatticePlan,
     use_sparse_low_byte: bool,
 ) -> Result<OutputLatticeSplitKPartial, DenseResidualError> {
-    if a_tile.len() != m.checked_mul(k_tile).ok_or(DenseResidualError::Shape)?
-        || b_tile.len() != k_tile.checked_mul(n).ok_or(DenseResidualError::Shape)?
-    {
-        return Err(DenseResidualError::Shape);
-    }
-    if a_tile.iter().any(|x| !x.is_finite()) || b_tile.iter().any(|x| !x.is_finite()) {
-        return Err(DenseResidualError::NonFinite);
-    }
-    let (moduli, _, _) = select_output_lattice_moduli(global_plan, use_sparse_low_byte)
+    let (operands, sizes) = ((a_tile, b_tile), [m, k_tile, n]);
+    let outputs = product_shape(a_tile, b_tile, sizes)?;
+    let (tile, _) = Tile::of(operands, sizes)?;
+    let moduli = select_output_lattice_moduli(global_plan, use_sparse_low_byte)
         .ok_or(DenseResidualError::Shape)?;
-    let mut residues = Vec::with_capacity(moduli.len());
-    for &p in &moduli {
-        if p == 256 {
-            let (low, _) =
-                compute_sparse_mod256_slice(a_tile, b_tile, m, k_tile, n, global_plan.lattice_exp);
-            residues.push(low);
-        } else {
-            residues.push(compute_odd_channel_residues(
-                a_tile, b_tile, m, k_tile, n, p,
-            ));
-        }
-    }
+    let packed = tile.residues(operands, sizes, global_plan, &moduli)?;
+    let residues = (0..moduli.len()).map(|h| packed[h * outputs..][..outputs].to_vec());
     Ok(OutputLatticeSplitKPartial {
         m,
         n,
         lattice_exp: global_plan.lattice_exp,
         bit_width: global_plan.bit_width,
+        residues: residues.collect(),
         moduli,
-        residues,
     })
 }
 
@@ -2185,39 +1791,24 @@ pub fn merge_output_lattice_partials(
 ) -> Result<Vec<f64>, DenseResidualError> {
     let first = partials.first().ok_or(DenseResidualError::Shape)?;
     let (m, n) = (first.m, first.n);
-    let mn = m * n;
-    let pcount = first.moduli.len();
-    for p in partials {
-        if p.m != m
-            || p.n != n
-            || p.lattice_exp != first.lattice_exp
-            || p.moduli != first.moduli
-            || p.residues.len() != pcount
-        {
-            return Err(DenseResidualError::Shape);
-        }
+    let outputs = m.checked_mul(n).ok_or(DenseResidualError::Shape)?;
+    let fits = |p: &OutputLatticeSplitKPartial| {
+        (p.m, p.n, p.lattice_exp) == (m, n, first.lattice_exp)
+            && p.moduli == first.moduli
+            && p.residues.len() == p.moduli.len()
+            && p.residues.iter().all(|residues| residues.len() == outputs)
+    };
+    if !partials.iter().all(fits) {
+        return Err(DenseResidualError::Shape);
     }
-    let mut merged = Vec::with_capacity(pcount);
+    let mut packed = vec![0; first.moduli.len() * outputs];
     for (h, &modulus) in first.moduli.iter().enumerate() {
-        let mut acc = vec![0u8; mn];
-        if modulus == 256 {
-            for p in partials {
-                for (dst, &v) in acc.iter_mut().zip(p.residues[h].iter()) {
-                    *dst = dst.wrapping_add(v);
-                }
-            }
-        } else {
-            let pm = u16::from(modulus as u8);
-            for p in partials {
-                for (dst, &v) in acc.iter_mut().zip(p.residues[h].iter()) {
-                    let s = u16::from(*dst) + u16::from(v);
-                    *dst = if s >= pm { (s - pm) as u8 } else { s as u8 };
-                }
-            }
+        let sum = &mut packed[h * outputs..][..outputs];
+        for p in partials {
+            output_lattice_mod_add_inplace(sum, &p.residues[h], modulus);
         }
-        merged.push(acc);
     }
-    reconstruct_output_lattice_crt(&first.moduli, &merged, m, n, first.lattice_exp, None)
+    output_lattice_finalize_from_residues(&first.moduli, &packed, m, n, first.lattice_exp)
 }
 
 fn garner_centered(moduli: &[u16], residues: &[u32], nlimbs: usize) -> Limbs8 {
@@ -2230,74 +1821,17 @@ fn garner_centered(moduli: &[u16], residues: &[u32], nlimbs: usize) -> Limbs8 {
     let mut prod = [0u64; 8];
     prod[0] = u64::from(moduli[0]);
     for i in 1..moduli.len() {
-        let p = u64::from(moduli[i]);
-        let (_, prod_mod) = limbs8_div_u64(&prod, p);
-        let inv = u64::from(mod_inv_u32((prod_mod % p) as u32, p as u32));
-        let (_, x_mod) = limbs8_div_u64(&x, p);
-        let ri = u64::from(residues[i] % u32::from(moduli[i]));
-        let diff = (ri + p - (x_mod % p)) % p;
-        let t = (diff * inv) % p;
-        limbs8_add_mul_u64(&mut x, &prod, t, nl);
-        prod = limbs8_mul_u64(&prod, p);
+        let p = u32::from(moduli[i]);
+        let inv = mod_inv_u32(limbs8_div_u32(&prod, p).1, p);
+        let diff = (residues[i] % p + p - limbs8_div_u32(&x, p).1) % p;
+        limbs8_add_mul_u64(&mut x, &prod, u64::from(diff * inv % p), nl);
+        prod = limbs8_mul_u64(&prod, u64::from(p));
     }
-    let (half, _) = limbs8_div_u64(&prod, 2);
+    let (half, _) = limbs8_div_u32(&prod, 2);
     if limbs8_cmp(&x, &half) == core::cmp::Ordering::Greater {
         limbs8_sub_in_place(&mut x, &prod, nl);
     }
     x
-}
-
-fn sparse_low_byte_active_cols(
-    a: &[f64],
-    b: &[f64],
-    m: usize,
-    k: usize,
-    n: usize,
-    lattice_exp: i32,
-) -> usize {
-    let mut active = 0usize;
-    for t in 0..k {
-        let mut la = i32::MAX;
-        for i in 0..m {
-            if let Some(term) = split_abs(a[i * k + t]) {
-                la = la.min(term.exp);
-            }
-        }
-        if la == i32::MAX {
-            continue;
-        }
-        let mut lb = i32::MAX;
-        for j in 0..n {
-            if let Some(term) = split_abs(b[t * n + j]) {
-                lb = lb.min(term.exp);
-            }
-        }
-        if lb != i32::MAX && la + lb - lattice_exp < 8 {
-            active += 1;
-        }
-    }
-    active
-}
-
-fn prefers_sparse_low_byte(
-    a: &[f64],
-    b: &[f64],
-    m: usize,
-    k: usize,
-    n: usize,
-    plan: &OutputLatticePlan,
-) -> bool {
-    let Some((without, _, _)) = select_output_lattice_moduli(plan, false) else {
-        return select_output_lattice_moduli(plan, true).is_some()
-            && sparse_low_byte_active_cols(a, b, m, k, n, plan.lattice_exp) < k;
-    };
-    let Some((with, _, _)) = select_output_lattice_moduli(plan, true) else {
-        return false;
-    };
-    let odd_with = with.iter().filter(|&&p| p != 256).count();
-    let saved = without.len().saturating_sub(odd_with);
-    let active = sparse_low_byte_active_cols(a, b, m, k, n, plan.lattice_exp);
-    saved > 0 && active < saved.saturating_mul(k.max(1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2313,20 +1847,6 @@ fn exact_product_into(
     crate::exact::gemm_exact_product_engine(a, b, m, k, n, out, engine)
 }
 
-fn exact_product(
-    a: &[f64],
-    b: &[f64],
-    m: usize,
-    k: usize,
-    n: usize,
-    engine: ExactResidualEngine,
-) -> Result<Vec<f64>, DenseResidualError> {
-    let mn = m.checked_mul(n).ok_or(DenseResidualError::Shape)?;
-    let mut out = vec![0.0f64; mn];
-    exact_product_into(a, b, m, k, n, &mut out, engine)?;
-    Ok(out)
-}
-
 /// Exact `A*B` written directly into `out`, with an explicit backend.
 #[allow(clippy::too_many_arguments)]
 pub fn exact_gemm_dispatch_into(
@@ -2338,8 +1858,7 @@ pub fn exact_gemm_dispatch_into(
     backend: ExactGemmSelect,
     out: &mut [f64],
 ) -> Result<(), DenseResidualError> {
-    let mn = m.checked_mul(n).ok_or(DenseResidualError::Shape)?;
-    if out.len() != mn {
+    if out.len() != product_shape(a, b, [m, k, n])? {
         return Err(DenseResidualError::Shape);
     }
     match backend {
@@ -2351,14 +1870,10 @@ pub fn exact_gemm_dispatch_into(
             exact_product_into(a, b, m, k, n, out, ExactResidualEngine::SparseOuter)
         }
         ExactGemmSelect::OutputLatticeCrt => {
-            let (vals, _, _) = output_lattice_crt_gemm(a, b, m, k, n, false)?;
-            out.copy_from_slice(&vals);
-            Ok(())
+            crt_product_into(a, b, [m, k, n], false, out).map(|_| ())
         }
         ExactGemmSelect::OutputLatticeLowByte => {
-            let (vals, _, _) = output_lattice_crt_gemm(a, b, m, k, n, true)?;
-            out.copy_from_slice(&vals);
-            Ok(())
+            crt_product_into(a, b, [m, k, n], true, out).map(|_| ())
         }
     }
 }
@@ -2386,25 +1901,9 @@ pub fn exact_gemm_dispatch(
     n: usize,
     backend: ExactGemmSelect,
 ) -> Result<Vec<f64>, DenseResidualError> {
-    match backend {
-        ExactGemmSelect::Auto => {
-            let mut out = vec![0.0; m.checked_mul(n).ok_or(DenseResidualError::Shape)?];
-            auto_product_into(a, b, [m, k, n], &mut out)?;
-            Ok(out)
-        }
-        ExactGemmSelect::BoundedLimb => {
-            exact_product(a, b, m, k, n, ExactResidualEngine::DeferredDense)
-        }
-        ExactGemmSelect::SparsePanel => {
-            exact_product(a, b, m, k, n, ExactResidualEngine::SparseOuter)
-        }
-        ExactGemmSelect::OutputLatticeCrt => {
-            output_lattice_crt_gemm(a, b, m, k, n, false).map(|(v, _, _)| v)
-        }
-        ExactGemmSelect::OutputLatticeLowByte => {
-            output_lattice_crt_gemm(a, b, m, k, n, true).map(|(v, _, _)| v)
-        }
-    }
+    let mut out = vec![0.0; product_shape(a, b, [m, k, n])?];
+    exact_gemm_dispatch_into(a, b, m, k, n, backend, &mut out)?;
+    Ok(out)
 }
 
 /// Exact column-major `A*B` with an explicit backend. Every finite input rounds
@@ -2432,8 +1931,10 @@ pub fn output_lattice_pack_residues(
     n: usize,
     use_sparse_low_byte: bool,
 ) -> Result<OutputLatticePacked, DenseResidualError> {
-    let plan = plan_output_lattice(a, b, m, k, n)?;
-    let Some((moduli, _, _)) = select_output_lattice_moduli(&plan, use_sparse_low_byte) else {
+    product_shape(a, b, [m, k, n])?;
+    let (tile, _) = Tile::of((a, b), [m, k, n])?;
+    let plan = tile.plan;
+    let Some(moduli) = select_output_lattice_moduli(&plan, use_sparse_low_byte) else {
         return Ok(OutputLatticePacked {
             plan,
             moduli: Vec::new(),
@@ -2441,19 +1942,10 @@ pub fn output_lattice_pack_residues(
             covered: false,
         });
     };
-    let mut packed = Vec::with_capacity(moduli.len().saturating_mul(m.saturating_mul(n)));
-    for &p in &moduli {
-        if p == 256 {
-            let (low, _) = compute_sparse_mod256_slice(a, b, m, k, n, plan.lattice_exp);
-            packed.extend(low);
-        } else {
-            packed.extend(compute_odd_channel_residues(a, b, m, k, n, p));
-        }
-    }
     Ok(OutputLatticePacked {
         plan,
+        packed: tile.residues((a, b), [m, k, n], &plan, &moduli)?,
         moduli,
-        packed,
         covered: true,
     })
 }
@@ -2480,7 +1972,11 @@ pub fn output_lattice_mod_add_inplace(acc: &mut [u8], rhs: &[u8], modulus: u16) 
     }
 }
 
-/// Round one output tile from channel-major packed residues. No source fallback.
+/// Round one output tile from channel-major packed residues.
+///
+/// The moduli are 256 or odd numbers from 3 to 255, without common factors. Other lists return
+/// [`DenseResidualError::Shape`], and so does a unit `2^lattice_exp` that no product of two finite
+/// numbers has.
 pub fn output_lattice_finalize_from_residues(
     moduli: &[u16],
     packed: &[u8],
@@ -2488,27 +1984,34 @@ pub fn output_lattice_finalize_from_residues(
     n: usize,
     lattice_exp: i32,
 ) -> Result<Vec<f64>, DenseResidualError> {
-    let mn = m.checked_mul(n).ok_or(DenseResidualError::Shape)?;
-    if moduli.len().saturating_mul(mn) != packed.len() {
+    let outputs = m.checked_mul(n).ok_or(DenseResidualError::Shape)?;
+    if moduli.len().checked_mul(outputs) != Some(packed.len())
+        || !(FULL_BASE..=-FULL_BASE).contains(&lattice_exp)
+    {
         return Err(DenseResidualError::Shape);
     }
-    let mut residues = Vec::with_capacity(moduli.len());
-    for h in 0..moduli.len() {
-        residues.push(packed[h * mn..(h + 1) * mn].to_vec());
+    let moduli = Moduli::checked(moduli).ok_or(DenseResidualError::Shape)?;
+    let mut out = vec![0.0; outputs];
+    if !packed.is_empty() {
+        residues::outputs(&moduli, packed, lattice_exp, &mut out);
     }
-    reconstruct_output_lattice_crt(moduli, &residues, m, n, lattice_exp, None)
+    Ok(out)
 }
 
 /// Centered integer in `(-P/2, P/2]` from one output's residues, as two's-complement limbs.
 ///
-/// `lattice_exp` scales odd channels by `2^{-E}` before Garner. Limb `nlimbs` is the
-/// signed window width used by the CRT epilogue.
+/// `lattice_exp` scales odd channels by `2^{-E}` before Garner. The number after the limbs says
+/// how many of them hold the integer with its sign. The moduli and `lattice_exp` have to be such
+/// as [`output_lattice_finalize_from_residues`] takes.
 pub fn output_lattice_integer_from_residues(
     moduli: &[u16],
     residues: &[u8],
     lattice_exp: i32,
 ) -> Result<([u64; 8], usize), DenseResidualError> {
-    if residues.len() != moduli.len() {
+    if residues.len() != moduli.len()
+        || !(FULL_BASE..=-FULL_BASE).contains(&lattice_exp)
+        || Moduli::checked(moduli).is_none()
+    {
         return Err(DenseResidualError::Shape);
     }
     if moduli.is_empty() {
@@ -2542,7 +2045,7 @@ pub fn output_lattice_integer_from_residues(
 /// [`OutputLatticePlan::recommended_backend`]. Every arm rounds once, to
 /// nearest even, so the bits match [`exact_gemm_dispatch`].
 ///
-/// On a CPU with a fused multiply-add, [`ExactGemmArm::BoundedLimb`] first computes all outputs
+/// On a CPU with a fused multiply-add, `ExactGemmArm::BoundedLimb` first computes all outputs
 /// with twice the working precision. The limbs then add up those that this did not decide.
 pub fn output_lattice_exact_gemm(
     a: &[f64],
@@ -2551,45 +2054,43 @@ pub fn output_lattice_exact_gemm(
     k: usize,
     n: usize,
 ) -> Result<(Vec<f64>, OutputLatticePlan), DenseResidualError> {
-    let plan = plan_output_lattice(a, b, m, k, n)?;
-    if plan.active_products == 0 {
-        return Ok((vec![0.0; m.saturating_mul(n)], plan));
+    let sizes = [m, k, n];
+    let mut out = vec![0.0; product_shape(a, b, sizes)?];
+    let started = Clock::start();
+    let (tile, statistics) = Tile::of((a, b), sizes)?;
+    let plan = tile.plan;
+    if let Some(statistics) = statistics.filter(|statistics| !statistics.is_zero()) {
+        if k == 1 {
+            exact_product_into(a, b, m, k, n, &mut out, ExactResidualEngine::Auto)?;
+        } else {
+            fastest_product((a, b), sizes, &statistics, Some(tile), started, &mut out)?;
+        }
     }
-    let out = execute_planned_product(a, b, m, k, n, &plan)?;
     Ok((out, plan))
 }
 
-fn execute_planned_product(
-    a: &[f64],
-    b: &[f64],
-    m: usize,
-    k: usize,
-    n: usize,
-    plan: &OutputLatticePlan,
-) -> Result<Vec<f64>, DenseResidualError> {
-    let mn = m.checked_mul(n).ok_or(DenseResidualError::Shape)?;
-    let mut out = vec![0.0f64; mn];
-    execute_planned_product_into(a, b, m, k, n, plan, &mut out)?;
-    Ok(out)
+/// The time that a product takes, on a target with a clock.
+#[derive(Clone, Copy)]
+struct Clock {
+    #[cfg(feature = "std")]
+    start: Option<std::time::Instant>,
 }
 
-#[cfg(feature = "std")]
-fn monotonic_start() -> Option<std::time::Instant> {
-    // `wasm32-unknown-unknown` has no monotonic clock, and `Instant::now`
-    // panics there. Emscripten does have one.
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    {
-        None
+impl Clock {
+    fn start() -> Self {
+        Self {
+            // `wasm32-unknown-unknown` has no monotonic clock, and `Instant::now` panics there.
+            // Emscripten does have one.
+            #[cfg(feature = "std")]
+            start: (!cfg!(all(target_arch = "wasm32", target_os = "unknown")))
+                .then(std::time::Instant::now),
+        }
     }
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    {
-        Some(std::time::Instant::now())
-    }
-}
 
-#[cfg(feature = "std")]
-fn monotonic_elapsed_ns(started: Option<std::time::Instant>) -> u128 {
-    started.map(|start| start.elapsed().as_nanos()).unwrap_or(0)
+    #[cfg(feature = "std")]
+    fn elapsed_ns(self) -> u128 {
+        self.start.map_or(0, |start| start.elapsed().as_nanos())
+    }
 }
 
 /// `A B` for [`ExactGemmSelect::Auto`]. One pass over the operands serves the dispatcher and the
@@ -2618,136 +2119,67 @@ fn auto_product_into(
         }
         return exact_product_into(a, b, m, k, n, out, ExactResidualEngine::Auto);
     }
-    #[cfg(feature = "std")]
-    let started = monotonic_start();
+    let started = Clock::start();
     let statistics = Statistics::new((a, b), (k, n))?;
     if statistics.is_zero() {
         out.fill(0.0);
         return Ok(());
     }
-    #[cfg(feature = "std")]
-    {
-        let bits = statistics.lattice().1 as u32;
-        let channels = channels_for_bits(bits);
-        let phis = exact_product_features(sizes, statistics.numbers(), bits, channels);
-        let low_byte = || {
-            let plan = plan_output_lattice(a, b, m, k, n);
-            plan.is_ok_and(|plan| prefers_sparse_low_byte(a, b, m, k, n, &plan))
-        };
-        let arm = crate::dispatch::global_dispatcher_select_for(phis, channels > 0, low_byte);
-        match arm {
-            ExactGemmArm::BoundedLimb => {
-                if !certified_product(a, b, sizes, out)? {
-                    let dense = ExactResidualEngine::DeferredDense;
-                    run_product((a, b), sizes, &statistics, dense, out);
-                }
-            }
-            ExactGemmArm::SparsePanel => {
-                let sparse = ExactResidualEngine::SparseOuter;
-                run_product((a, b), sizes, &statistics, sparse, out);
-            }
-            ExactGemmArm::OutputLatticeCrt | ExactGemmArm::OutputLatticeLowByte => {
-                execute_exact_arm_into(a, b, m, k, n, arm, out)?;
-            }
+    fastest_product((a, b), sizes, &statistics, None, started, out)
+}
+
+/// `A B` for more than one inner index and at least one nonzero product.
+///
+/// The dispatcher tells which arm is likely to be the fastest one, and learns how long it took
+/// since `started`. `tile` is the plan of the product, if there is one already.
+#[cfg(feature = "std")]
+fn fastest_product(
+    (a, b): (&[f64], &[f64]),
+    sizes: [usize; 3],
+    statistics: &Statistics,
+    tile: Option<Tile>,
+    started: Clock,
+    out: &mut [f64],
+) -> Result<(), DenseResidualError> {
+    let [m, k, n] = sizes;
+    let (numbers, bits) = (statistics.numbers(), statistics.lattice().1 as u32);
+    let (channels, low_byte) = channels_for_bits(bits).unwrap_or_default();
+    let phi = context_features(m, k, n, numbers[0], bits, channels);
+    let mut phis = arm_features(phi, certified_ns(sizes, numbers, false));
+    expect_of_crt(&mut phis, residues::expected_ns(sizes, channels));
+    let arm = global_dispatcher_select_for(phis, channels > 0, || low_byte);
+    let engine = match arm {
+        ExactGemmArm::BoundedLimb => {
+            let done = certified_product(a, b, sizes, out)?;
+            (!done).then_some(ExactResidualEngine::DeferredDense)
         }
-        let phi = phis[arm.index()];
-        crate::dispatch::global_dispatcher_observe(arm, phi, monotonic_elapsed_ns(started));
+        ExactGemmArm::SparsePanel => Some(ExactResidualEngine::SparseOuter),
+        ExactGemmArm::OutputLatticeCrt | ExactGemmArm::OutputLatticeLowByte => {
+            let tile = tile.unwrap_or_else(|| Tile::new((a, b), sizes, statistics));
+            let done = tile.product((a, b), [k, n], low_byte, out).is_some();
+            (!done).then_some(ExactResidualEngine::Auto)
+        }
+    };
+    if let Some(engine) = engine {
+        run_product((a, b), sizes, statistics, engine, out);
     }
-    #[cfg(not(feature = "std"))]
-    run_product((a, b), sizes, &statistics, ExactResidualEngine::Auto, out);
+    global_dispatcher_observe(arm, phis[arm.index()], started.elapsed_ns());
     Ok(())
 }
 
-/// What the dispatcher learns from about a product, for each arm. `numbers` counts the products
-/// and the entries of `A` that are not zero.
-#[cfg(feature = "std")]
-fn exact_product_features(
+/// `A B` for more than one inner index and at least one nonzero product, with the engine that the
+/// statistics favour.
+#[cfg(not(feature = "std"))]
+fn fastest_product(
+    operands: (&[f64], &[f64]),
     sizes: [usize; 3],
-    numbers: [usize; 2],
-    bit_width: u32,
-    channels: usize,
-) -> ArmFeatures {
-    let [m, k, n] = sizes;
-    let phi = context_features(m, k, n, numbers[0], bit_width, channels);
-    arm_features(phi, certified_ns(sizes, numbers, false))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_planned_product_into(
-    a: &[f64],
-    b: &[f64],
-    m: usize,
-    k: usize,
-    n: usize,
-    plan: &OutputLatticePlan,
+    statistics: &Statistics,
+    _: Option<Tile>,
+    _: Clock,
     out: &mut [f64],
 ) -> Result<(), DenseResidualError> {
-    #[cfg(feature = "std")]
-    {
-        let channels =
-            odd_lattice_channel_count(&plan.bound_limbs, plan.bound_saturated, plan.bit_width)
-                .unwrap_or(0);
-        let crt_eligible = channels > 0;
-        let entries = a.iter().filter(|&&x| x != 0.0).count();
-        let numbers = [plan.active_products, entries];
-        let phis = exact_product_features([m, k, n], numbers, plan.bit_width, channels);
-        let arm = crate::dispatch::global_dispatcher_select_for(phis, crt_eligible, || {
-            prefers_sparse_low_byte(a, b, m, k, n, plan)
-        });
-        let started = monotonic_start();
-        execute_exact_arm_into(a, b, m, k, n, arm, out)?;
-        let phi = phis[arm.index()];
-        crate::dispatch::global_dispatcher_observe(arm, phi, monotonic_elapsed_ns(started));
-        Ok(())
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        let arm = match plan.recommended_backend {
-            ExactGemmBackend::SparseBoundedLimbs => ExactGemmArm::SparsePanel,
-            ExactGemmBackend::DenseBoundedLimbs => ExactGemmArm::BoundedLimb,
-            ExactGemmBackend::OutputLatticeCrt => {
-                if prefers_sparse_low_byte(a, b, m, k, n, plan) {
-                    ExactGemmArm::OutputLatticeLowByte
-                } else {
-                    ExactGemmArm::OutputLatticeCrt
-                }
-            }
-        };
-        execute_exact_arm_into(a, b, m, k, n, arm, out)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_exact_arm_into(
-    a: &[f64],
-    b: &[f64],
-    m: usize,
-    k: usize,
-    n: usize,
-    arm: ExactGemmArm,
-    out: &mut [f64],
-) -> Result<(), DenseResidualError> {
-    match arm {
-        ExactGemmArm::BoundedLimb => {
-            if certified_product(a, b, [m, k, n], out)? {
-                return Ok(());
-            }
-            exact_product_into(a, b, m, k, n, out, ExactResidualEngine::DeferredDense)
-        }
-        ExactGemmArm::SparsePanel => {
-            exact_product_into(a, b, m, k, n, out, ExactResidualEngine::SparseOuter)
-        }
-        ExactGemmArm::OutputLatticeCrt => {
-            let (vals, _, _) = output_lattice_crt_gemm(a, b, m, k, n, false)?;
-            out.copy_from_slice(&vals);
-            Ok(())
-        }
-        ExactGemmArm::OutputLatticeLowByte => {
-            let (vals, _, _) = output_lattice_crt_gemm(a, b, m, k, n, true)?;
-            out.copy_from_slice(&vals);
-            Ok(())
-        }
-    }
+    run_product(operands, sizes, statistics, ExactResidualEngine::Auto, out);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2932,11 +2364,28 @@ mod tests {
                 });
                 assert_eq!(plan.bound_saturated, !fits);
                 assert_eq!(plan.bound_limbs, if fits { bound } else { [0; 8] });
-                let moduli = select_output_lattice_moduli(&plan, false);
-                assert_eq!(
-                    odd_lattice_channel_count(&bound, plan.bound_saturated, plan.bit_width),
-                    moduli.map(|(moduli, _, _)| moduli.len())
-                );
+                for low_byte in [false, true] {
+                    let limit = if low_byte { 316 } else { 308 };
+                    let covered = fits && plan.bit_width <= limit;
+                    let moduli = select_output_lattice_moduli(&plan, low_byte);
+                    assert_eq!(moduli.is_some(), covered);
+                    // The fewest moduli with a product above twice the bound.
+                    let Some(moduli) = moduli.filter(|moduli| !moduli.is_empty()) else {
+                        continue;
+                    };
+                    let one = [1, 0, 0, 0, 0, 0, 0, 0];
+                    let covers = |moduli: &[u16]| {
+                        let product = moduli
+                            .iter()
+                            .fold(one, |product, &p| limbs8_mul_u64(&product, u64::from(p)));
+                        limbs8_cmp(&product, &limbs8_shl1(&bound).unwrap()).is_gt()
+                    };
+                    assert!(covers(&moduli));
+                    let (odd, even) = moduli.split_at(moduli.len() - usize::from(low_byte));
+                    if let Some((_, fewer)) = odd.split_last() {
+                        assert!(!covers(&[fewer, even].concat()));
+                    }
+                }
             }
         }
         for bad in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

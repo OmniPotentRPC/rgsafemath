@@ -1074,6 +1074,18 @@ impl Job for Largest<'_> {
     }
 }
 
+/// The largest magnitude in each row or in each column of `from`, which has `n` columns.
+pub(crate) fn largest(from: &[f64], n: usize, rows: bool) -> Vec<f64> {
+    let mut most = vec![0.0; if rows { from.len() / n } else { n }];
+    dispatch(Largest {
+        from,
+        n,
+        rows,
+        most: &mut most,
+    });
+    most
+}
+
 /// Finds a power of two above each row of `A` and above each column of `B`. `rows` and `groups`
 /// hold zeros at first.
 ///

@@ -1267,8 +1267,8 @@ impl Tile {
         Self { plan, spans }
     }
 
-    /// `A B` modulo enough numbers to round each output correctly, and how many they are. `None`
-    /// if there are not enough of them, and then `out` stays as it is.
+    /// `A B` modulo enough numbers to round each output correctly, and how many with eight bits
+    /// that takes. `None` if there are not enough of them, and then `out` stays as it is.
     fn product(
         &self,
         (a, b): (&[f64], &[f64]),
@@ -1280,14 +1280,16 @@ impl Tile {
         if moduli.is_empty() || out.is_empty() {
             out.fill(0.0);
         } else {
-            let (moduli, exponent) = (Moduli::new(&moduli), self.plan.lattice_exp);
-            residues::product((a, b), [k, n], &moduli, &self.spans, exponent, out);
+            let suitable = Moduli::covering(&self.plan.bound_limbs, &moduli);
+            let exponent = self.plan.lattice_exp;
+            residues::product((a, b), [k, n], &suitable, &self.spans, exponent, out);
         }
         Some(moduli.len())
     }
 
     /// The residues of all outputs for the lattice of `plan`, in the order of
-    /// [`OutputLatticePacked::packed`]. Fails if a product is not on that lattice.
+    /// [`OutputLatticePacked::packed`]. Fails if a product is not on that lattice, or if the sums
+    /// can be too large for every plan.
     fn residues(
         &self,
         (a, b): (&[f64], &[f64]),
@@ -1299,7 +1301,12 @@ impl Tile {
             return Ok(vec![0; moduli.len() * m * n]);
         }
         let exponent = plan.lattice_exp;
-        if moduli.is_empty() || !(FULL_BASE..=self.plan.lattice_exp).contains(&exponent) {
+        // One product at least comes close to the bound of the tile, and the plan has to cover it.
+        // So no plan can belong to a tile whose bound has too many bits for its limbs.
+        if moduli.is_empty()
+            || self.plan.bound_saturated
+            || !(FULL_BASE..=self.plan.lattice_exp).contains(&exponent)
+        {
             return Err(DenseResidualError::Shape);
         }
         let moduli = Moduli::new(moduli);
@@ -1706,7 +1713,8 @@ fn select_output_lattice_moduli(plan: &OutputLatticePlan, low_byte: bool) -> Opt
 
 /// Finite binary64 `A (m x k) * B (k x n)` by the residues of its outputs, which are integers in
 /// units of `2^E`. With `use_sparse_low_byte`, 256 is one of the moduli. The last result is the
-/// number of moduli.
+/// number of moduli of eight bits that the outputs need. A CPU whose vectors suit larger moduli
+/// takes fewer of those instead.
 ///
 /// Falls back to the limb engines, with no moduli, if twice an output can have more than 308 bits
 /// in this unit, or more than 316 bits with the modulus 256.
@@ -1758,7 +1766,8 @@ fn crt_product_into(
 /// rank- and tree-invariant MPI/distributed reduction before single rounding.
 ///
 /// The plan must be that of the whole product. A tile with a product that is not a multiple of
-/// `2^E` returns [`DenseResidualError::Shape`].
+/// `2^E` returns [`DenseResidualError::Shape`], and so does one whose sums can be too large for
+/// every plan.
 pub fn output_lattice_split_k_partial(
     a_tile: &[f64],
     b_tile: &[f64],

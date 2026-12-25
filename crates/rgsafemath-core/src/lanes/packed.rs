@@ -35,6 +35,17 @@ pub(crate) trait Four: Lanes {
     /// `self` in the lanes where `other` is the same number. The others become the NaN with all
     /// bits set, and the second result tells whether there are any.
     fn agree(self, other: Self) -> (Self, bool);
+    /// The signed integers with these bits.
+    #[inline(always)]
+    fn from_i32_bits(&[a, b, c, d]: &[u32; 4]) -> Self {
+        let number = |bits| f64::from(bits as i32);
+        Self::load(&[number(a), number(b), number(c), number(d)])
+    }
+    /// The lower half of the bits in each lane.
+    #[inline(always)]
+    fn low_bits(self) -> [u32; 4] {
+        self.array().map(|x| x.to_bits() as u32)
+    }
 }
 
 /// Eight lanes. The methods act as those of [`Four`] with the same names.
@@ -64,6 +75,8 @@ pub(crate) trait Eight: Lanes {
     fn columns(packed: [Self; 3]) -> [Self; 3];
     fn packed(columns: [Self; 3]) -> [Self; 3];
     fn agree(self, other: Self) -> (Self, bool);
+    fn from_i32_bits(from: &[u32; 8]) -> Self;
+    fn low_bits(self) -> [u32; 8];
 
     /// Eight rows in packed form.
     #[inline(always)]
@@ -144,6 +157,19 @@ impl<F: Four> Eight for Pair<F> {
     fn agree(self, other: Self) -> (Self, bool) {
         let ((a, p), (b, q)) = (self.0.agree(other.0), self.1.agree(other.1));
         (Self(a, b), p | q)
+    }
+    #[inline(always)]
+    fn from_i32_bits(from: &[u32; 8]) -> Self {
+        let (v, _) = from.as_chunks();
+        Self(F::from_i32_bits(&v[0]), F::from_i32_bits(&v[1]))
+    }
+    #[inline(always)]
+    fn low_bits(self) -> [u32; 8] {
+        let mut to = [0; 8];
+        let (v, _) = to.as_chunks_mut();
+        v[0] = self.0.low_bits();
+        v[1] = self.1.low_bits();
+        to
     }
 }
 
@@ -475,6 +501,21 @@ mod x86 {
                 (x, _mm256_movemask_pd(differ) != 0)
             }
         }
+        #[inline(always)]
+        fn from_i32_bits(from: &[u32; 4]) -> Self {
+            Self(unsafe { _mm256_cvtepi32_pd(_mm_loadu_si128(from.as_ptr().cast())) })
+        }
+        #[inline(always)]
+        fn low_bits(self) -> [u32; 4] {
+            let mut to = [0; 4];
+            unsafe {
+                let x = _mm256_castpd_ps(self.0);
+                let (first, last) = (_mm256_castps256_ps128(x), _mm256_extractf128_ps::<1>(x));
+                let low = _mm_shuffle_ps::<0b10_00_10_00>(first, last);
+                _mm_storeu_ps(to.as_mut_ptr().cast(), low);
+            }
+            to
+        }
     }
 
     /// Lanes `i` of the sixteen lanes of `a` and `b`, except where `mask` takes lane `j` of
@@ -589,6 +630,19 @@ mod x86 {
                 (Self(_mm512_mask_blend_pd(differ, self.0, nan)), differ != 0)
             }
         }
+        #[inline(always)]
+        fn from_i32_bits(from: &[u32; 8]) -> Self {
+            Self(unsafe { _mm512_cvtepi32_pd(_mm256_loadu_si256(from.as_ptr().cast())) })
+        }
+        #[inline(always)]
+        fn low_bits(self) -> [u32; 8] {
+            let mut to = [0; 8];
+            unsafe {
+                let low = _mm512_cvtepi64_epi32(_mm512_castpd_si512(self.0));
+                _mm256_storeu_si256(to.as_mut_ptr().cast(), low);
+            }
+            to
+        }
     }
 }
 
@@ -645,6 +699,22 @@ mod tests {
                 let part = eight(E::load_part(&v[..n], -1.0));
                 assert_eq!(part, v.map(|x| if x < n as f64 { x } else { -1.0 }));
             }
+
+            let integers = [
+                0,
+                1,
+                u32::MAX,
+                1 << 31,
+                i32::MAX as u32,
+                77,
+                1 << 24 | 1,
+                9_u32.wrapping_neg(),
+            ];
+            let numbers = E::from_i32_bits(&integers);
+            assert_eq!(eight(numbers), integers.map(|x| f64::from(x as i32)));
+            // The bits of an integer are the lowest ones after this sum.
+            let shifted = numbers + E::splat((3_u64 << 51) as f64);
+            assert_eq!(shifted.low_bits(), integers);
 
             let (p, _) = four.as_flattened().as_chunks::<4>();
             let p = [

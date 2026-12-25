@@ -51,7 +51,7 @@ pub(crate) fn for_rows<T: Send, S>(
         if threads > 1 {
             let some = rows.div_ceil(8 * threads);
             let parts = Mutex::new(out.chunks_mut(some * n).enumerate());
-            team::run(threads - 1, &|| {
+            let run_rows = || {
                 let mut scratch = None;
                 loop {
                     let part = parts.lock().unwrap_or_else(PoisonError::into_inner).next();
@@ -61,7 +61,26 @@ pub(crate) fn for_rows<T: Send, S>(
                         row(scratch, at * some + i, r);
                     }
                 }
-            });
+            };
+            // Emscripten joins the extras. A detached spawn fills the strict
+            // pool and the next pthread_create waits forever.
+            #[cfg(all(target_os = "emscripten", target_feature = "atomics"))]
+            {
+                use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+                let panic = Mutex::new(None);
+                crate::parallel::join_workers(threads, &|| {
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(&run_rows)) {
+                        *panic.lock().unwrap_or_else(PoisonError::into_inner) = Some(payload);
+                    }
+                });
+                if let Some(payload) = panic.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    resume_unwind(payload);
+                }
+            }
+            #[cfg(not(all(target_os = "emscripten", target_feature = "atomics")))]
+            {
+                team::run(threads - 1, &run_rows);
+            }
             return;
         }
     }
@@ -73,7 +92,10 @@ pub(crate) fn for_rows<T: Send, S>(
     }
 }
 
-#[cfg(feature = "par")]
+#[cfg(all(
+    feature = "par",
+    not(all(target_os = "emscripten", target_feature = "atomics"))
+))]
 mod team {
     use alloc::{boxed::Box, sync::Arc};
     use core::any::Any;
@@ -231,8 +253,10 @@ mod team {
 #[cfg(all(test, feature = "par"))]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
     use alloc::{sync::Arc, vec, vec::Vec};
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    #[cfg(not(target_arch = "wasm32"))]
     use std::sync::{Barrier, mpsc};
     use std::time::Duration;
 

@@ -79,37 +79,8 @@ impl<'a> Terms<'a> {
     }
 }
 
-/// The operands without the inner indices that meet only zeros.
-struct Live {
-    a: Few<f64, { MOST * MOST }>,
-    b: Few<f64, { MOST * MOST }>,
-    k: usize,
-}
-
-impl Live {
-    /// Nothing if no inner index can be left out.
-    #[inline(never)]
-    fn new(&Terms { a, b, sizes, .. }: &Terms) -> Option<Self> {
-        let [_, k, n] = sizes;
-        let mut live = Few::<usize, MOST>::new();
-        for t in 0..k {
-            if a[t..].iter().step_by(k).any(|&x| is_nonzero(x))
-                && b[t * n..][..n].iter().any(|&y| is_nonzero(y))
-            {
-                live.push(t);
-            }
-        }
-        let live = live.values();
-        let rows = a.chunks_exact(k);
-        (live.len() < k).then(|| Self {
-            a: Few::of(rows.flat_map(|row| live.iter().map(move |&t| row[t]))),
-            b: Few::of(live.iter().flat_map(|&t| &b[t * n..][..n]).copied()),
-            k: live.len(),
-        })
-    }
-}
-
-/// Up to `N` values. The others are never written, which saves time.
+/// Up to `N` values. The others are never written, which saves time. So does the lack of functions
+/// that return some values: they would copy all of the memory.
 struct Few<T, const N: usize> {
     values: [MaybeUninit<T>; N],
     len: usize,
@@ -124,15 +95,13 @@ impl<T: Copy, const N: usize> Few<T, N> {
         }
     }
 
-    /// The first `N` of the values.
+    /// Adds as many of the values as there is room for.
     #[inline(always)]
-    fn of(values: impl Iterator<Item = T>) -> Self {
-        let mut few = Self::new();
-        for (to, value) in few.values.iter_mut().zip(values) {
+    fn extend(&mut self, values: impl Iterator<Item = T>) {
+        for (to, value) in self.values[self.len..].iter_mut().zip(values) {
             to.write(value);
-            few.len += 1;
+            self.len += 1;
         }
-        few
     }
 
     #[inline(always)]
@@ -146,6 +115,35 @@ impl<T: Copy, const N: usize> Few<T, N> {
         // Safety: every value was written before it was counted.
         unsafe { core::slice::from_raw_parts(self.values.as_ptr().cast(), self.len) }
     }
+}
+
+/// Copies the operands without the inner indices that meet only zeros, and returns how many are
+/// left. If all of them are, there is no copy.
+#[inline(never)]
+fn copy_live(
+    &Terms { a, b, sizes, .. }: &Terms,
+    live_a: &mut Few<f64, { MOST * MOST }>,
+    live_b: &mut Few<f64, { MOST * MOST }>,
+) -> usize {
+    let [_, k, n] = sizes;
+    let mut live = Few::<usize, MOST>::new();
+    for t in 0..k {
+        if a[t..].iter().step_by(k).any(|&x| is_nonzero(x))
+            && b[t * n..][..n].iter().any(|&y| is_nonzero(y))
+        {
+            live.push(t);
+        }
+    }
+    let live = live.values();
+    if live.len() < k {
+        for row in a.chunks_exact(k) {
+            live_a.extend(live.iter().map(|&t| row[t]));
+        }
+        for &t in live {
+            live_b.extend(b[t * n..][..n].iter().copied());
+        }
+    }
+    live.len()
 }
 
 /// Vectors for `N` neighbours in a row.
@@ -252,26 +250,27 @@ impl Small<'_> {
         self,
     ) -> bool {
         let Self(terms, out) = self;
-        // With zeros, it refers to `live`.
+        // It can refer to the copies.
         let mut terms = terms;
         if let Some(c) = terms.c
             && !all_within::<V, N, true>(c)
         {
             return false;
         }
-        let live;
+        let (mut live_a, mut live_b) = (Few::new(), Few::new());
         if !(all_within::<V, N, false>(terms.a) && all_within::<V, N, false>(terms.b)) {
             if !(all_within::<V, N, true>(terms.a) && all_within::<V, N, true>(terms.b)) {
                 return false;
             }
-            live = Live::new(&terms);
-            if let Some(Live { a, b, k }) = &live {
-                (terms.a, terms.b, terms.sizes[1]) = (a.values(), b.values(), *k);
+            let live = copy_live(&terms, &mut live_a, &mut live_b);
+            if live < terms.sizes[1] {
+                (terms.a, terms.b, terms.sizes[1]) = (live_a.values(), live_b.values(), live);
             }
         }
         let Terms { a, b, c, sizes, .. } = terms;
         let [m, k, n] = sizes;
-        let magnitudes = Few::<_, { MOST * MOST }>::of(a.iter().map(|x| x.abs()));
+        let mut magnitudes = Few::<_, { MOST * MOST }>::new();
+        magnitudes.extend(a.iter().map(|x| x.abs()));
 
         // The entries of `C` often cancel most of the products, and then two parts are not enough.
         // For a single tile, it does not pay to find out.

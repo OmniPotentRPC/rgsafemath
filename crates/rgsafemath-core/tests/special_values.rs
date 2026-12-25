@@ -798,9 +798,9 @@ fn beta_distribution() {
     assert_none(&faults);
 }
 
-/// Annex G of the C standard, and the limits of a rotation for infinite arguments.
+/// The infinities and zeros of Annex G of the C standard.
 #[test]
-fn complex_quotient_and_rotation() {
+fn complex_quotients() {
     let mut faults = Vec::new();
     for ((ar, ai), (br, bi), expected) in [
         ((1.0, 1.0), (INF, 0.0), "zero"),
@@ -828,22 +828,28 @@ fn complex_quotient_and_rotation() {
             ));
         }
     }
-    for (f, g, expected) in [
-        (INF, 1.0, (1.0, 0.0, INF)),
-        (-INF, 1.0, (1.0, -0.0, -INF)),
-        (1.0, INF, (0.0, 1.0, INF)),
-        (1.0, -INF, (0.0, -1.0, INF)),
-        (0.0, 0.0, (1.0, 0.0, 0.0)),
-    ] {
-        let (c, s, r) = rg::safe_givens(f, g);
-        if (c, s, r) != expected {
-            faults.push(format!(
-                "safe_givens({f:e}, {g:e}) = {:?}, expected {expected:?}",
-                (c, s, r)
-            ));
-        }
-    }
     assert_none(&faults);
+}
+
+#[test]
+fn rotations() {
+    for (f, g, c, s, r) in [
+        (0.0, 0.0, 1.0, 0.0, 0.0),
+        (-3.0, 0.0, 1.0, 0.0, -3.0),
+        (0.0, 2.0, 0.0, 1.0, 2.0),
+        (0.0, -2.0, 0.0, -1.0, 2.0),
+        (TINY, 0.0, 1.0, 0.0, TINY),
+        (0.0, MAX, 0.0, 1.0, MAX),
+        (INF, 1.0, NAN, NAN, NAN),
+        (1.0, -INF, NAN, NAN, NAN),
+        (INF, INF, NAN, NAN, NAN),
+        (NAN, 1.0, NAN, NAN, NAN),
+        (1.0, NAN, NAN, NAN, NAN),
+    ] {
+        let got = rg::safe_givens(f, g);
+        let right = agrees(got.0, c) && agrees(got.1, s) && agrees(got.2, r);
+        assert!(right, "safe_givens({f:e}, {g:e}) = {got:?}");
+    }
 }
 
 /// Between two neighbours of a 16-bit format, the middle goes to the one with an even last bit,

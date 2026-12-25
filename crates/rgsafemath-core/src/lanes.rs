@@ -479,7 +479,7 @@ where
     C: Kernel<1>,
     D: Kernel<1>,
 {
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         if xs.len() >= 4096 {
             use rayon::prelude::*;
@@ -566,7 +566,7 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
 /// The chunks do not overlap, so the bits match the serial slice.
 #[inline]
 pub(crate) fn map_slice_parallel<F: Kernel<1>>(xs: &[f64], out: &mut [f64]) {
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         if xs.len() >= 4096 {
             use rayon::prelude::*;

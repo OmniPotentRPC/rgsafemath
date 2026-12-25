@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 /// How many threads actually run. `requested == 0` means one thread.
 /// The `par` feature is what allows a request above one to spawn.
 pub(super) fn thread_count(requested: u32, n: usize) -> usize {
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         let want = if requested == 0 {
             1
@@ -20,7 +20,7 @@ pub(super) fn thread_count(requested: u32, n: usize) -> usize {
         };
         want.clamp(1, n.max(1))
     }
-    #[cfg(not(feature = "par"))]
+    #[cfg(any(not(feature = "par"), target_arch = "wasm32"))]
     {
         let _ = (requested, n);
         1
@@ -60,7 +60,7 @@ pub(super) fn for_rows(
         body(lo, hi, &mut items[start..end]);
         return;
     }
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         let mut rest = items;
         let mut slices = Vec::with_capacity(parts.len());
@@ -90,10 +90,13 @@ pub(super) fn for_rows(
             }
         });
     }
-    #[cfg(not(feature = "par"))]
+    #[cfg(any(not(feature = "par"), target_arch = "wasm32"))]
     {
-        let _ = (parts, body);
-        unreachable!("thread_count stays at 1 without par");
+        for (lo, hi) in parts {
+            let start = lo.saturating_mul(width);
+            let end = hi.saturating_mul(width).min(items.len());
+            body(lo, hi, &mut items[start..end]);
+        }
     }
 }
 
@@ -157,7 +160,7 @@ pub(super) fn run<T: Send>(
     if n < threads.saturating_mul(floor) {
         return parts.into_iter().map(|(lo, hi)| f(lo, hi)).collect();
     }
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         let cpus = allowed_cpus();
         let f = &f;
@@ -186,15 +189,14 @@ pub(super) fn run<T: Send>(
             .map(|slot| slot.expect("each range ran"))
             .collect()
     }
-    #[cfg(not(feature = "par"))]
+    #[cfg(any(not(feature = "par"), target_arch = "wasm32"))]
     {
-        let _ = parts;
-        unreachable!("thread_count stays at 1 without par");
+        parts.into_iter().map(|(lo, hi)| f(lo, hi)).collect()
     }
 }
 
 /// Worker i takes allowed CPU i, wrapping when workers outnumber CPUs.
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 fn worker_cpu(cpus: &[usize], i: usize) -> Option<usize> {
     if cpus.is_empty() {
         None
@@ -208,7 +210,7 @@ fn worker_cpu(cpus: &[usize], i: usize) -> Option<usize> {
 /// The calling thread's own mask can be one CPU when OpenMP has bound that
 /// thread. The union of every thread in this process keeps the CPUs those
 /// threads still hold.
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 fn allowed_cpus() -> Vec<usize> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
@@ -274,7 +276,7 @@ fn thread_affinity(tid: u64) -> Option<[u8; 128]> {
 
 /// Keep one Linux x86_64 worker on one allowed CPU.
 /// The returned mask is the worker's mask before this pin.
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 fn pin_to(cpu: Option<usize>) -> Option<[u8; 128]> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Some(cpu) = cpu {
@@ -289,7 +291,7 @@ fn pin_to(cpu: Option<usize>) -> Option<[u8; 128]> {
 }
 
 /// Put back the mask this worker had before [`pin_to`].
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 fn restore(saved: Option<[u8; 128]>) {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Some(mask) = saved {

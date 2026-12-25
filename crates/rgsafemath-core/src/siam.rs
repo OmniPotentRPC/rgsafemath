@@ -1695,7 +1695,7 @@ pub fn fused_norm_dot_parallel(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
         y.len(),
         "fused_norm_dot_parallel: slice lengths differ"
     );
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         let threads = rayon::current_num_threads().max(1);
         // One thread, or a short pair, stays on the serial vector kernel.

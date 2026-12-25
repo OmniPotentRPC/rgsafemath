@@ -3831,14 +3831,14 @@ pub(super) fn stencil_span(
 }
 
 /// Raw output pointer shared by disjoint parallel chunks.
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 #[derive(Clone, Copy)]
 struct OutPtr(*mut f64);
 
 // Safety: each parallel chunk writes disjoint cells.
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 unsafe impl Send for OutPtr {}
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 unsafe impl Sync for OutPtr {}
 
 /// Storage cells per parallel chunk.
@@ -3848,7 +3848,7 @@ unsafe impl Sync for OutPtr {}
 /// A row-major chunk of zero grows to about four tasks per thread.
 /// An explicit row-major chunk size is kept.
 /// A blocked chunk grows to whole lines, with about eight chunks per worker.
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 fn parallel_chunk(g: &GridLayout, cells: usize, opts: StencilOptions) -> usize {
     let chunk = opts.chunk().max(1);
     let workers = rayon::current_num_threads().max(1);
@@ -4088,7 +4088,7 @@ fn temporal_periodic(
             ranges.push((y, rows));
             y += rows;
         }
-        #[cfg(feature = "par")]
+        #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
         if opts.parallel(input.len()) {
             use rayon::prelude::*;
             let out = OutPtr(output);
@@ -4172,7 +4172,7 @@ pub(super) fn stencil_all(
         return curve::curve_brick_all(g, input, output, boundary, opts);
     }
     let cells = g.cells as usize;
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     if opts.parallel(input.len()) {
         use rayon::prelude::*;
         let chunk = parallel_chunk(g, cells, opts);

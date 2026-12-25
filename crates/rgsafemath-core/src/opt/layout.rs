@@ -1711,7 +1711,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     #[test]
     fn blocked_padding_chunks_match_decode() {
         let shapes = [
@@ -1896,7 +1896,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     fn parallel_bits_match_decode(g: GridLayout, input: &[f64], opts: StencilOptions) {
         let n = input.len();
         let mut expect = vec![0.0; n];
@@ -1926,7 +1926,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     #[test]
     fn parallel_stencil_bits_match_at_one_two_and_four_threads() {
         let cases = [
@@ -2050,7 +2050,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     #[test]
     fn curve_stencils_match_at_one_two_and_four_threads() {
         let pools: Vec<rayon::ThreadPool> = [1usize, 2, 4]
@@ -2496,7 +2496,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     #[test]
     fn curve_brick_and_cached_steps_match_on_several_threads() {
         let pool = rayon::ThreadPoolBuilder::new()

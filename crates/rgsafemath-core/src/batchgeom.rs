@@ -1781,8 +1781,7 @@ mod tests {
         };
         let hard = near_midpoints();
         assert!(hard.len() > 1000, "{}", hard.len());
-        for c in hard.chunks_exact(8) {
-            let c: [f64; 8] = c.try_into().unwrap();
+        for &c in hard.as_chunks::<8>().0 {
             for scale in [1.0, 2.0f64.powi(-300), 2.0f64.powi(300), 2.0f64.powi(-52)] {
                 check(c.map(|s| s * scale));
             }

@@ -106,7 +106,7 @@ mod tests {
             );
         }
         assert_eq!(short_sum(&[-0.0]).to_bits(), lanes(&[-0.0]).to_bits());
-        let rows: Vec<[f64; 3]> = x.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+        let rows: Vec<[f64; 3]> = x.as_chunks::<3>().0.to_vec();
         let (p, q) = rows.split_at(rows.len() / 2);
         for n in 0..p.len().min(q.len()) {
             let sq: Vec<f64> = (0..n)

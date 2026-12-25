@@ -41,12 +41,12 @@ use rgsafemath_core::{
     sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad, sum_bf16_certified,
     sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction, welford_stats,
 };
-use rgsafemath_core::{erfcx_deriv_certified, erfcx_deriv_certified_slice};
 use rgsafemath_core::{
     ExactGevError, GevRefineReport, ogita_aishima_sygev_refine, spd_solve_refine,
     sym_gev_b_orthonormalize_colmajor, sym_gev_exact_rayleigh, sym_gev_exact_residual,
     sym_gev_subset_refine, sym_gev_subset_refine_block2_colmajor,
 };
+use rgsafemath_core::{erfcx_deriv_certified, erfcx_deriv_certified_slice};
 
 type PyArray1Bound<'py, T> = Bound<'py, PyArray1<T>>;
 type PyArray2Bound<'py, T> = Bound<'py, PyArray2<T>>;

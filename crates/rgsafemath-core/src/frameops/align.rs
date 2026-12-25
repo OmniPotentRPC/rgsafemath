@@ -245,6 +245,7 @@ fn align_scaled(h: &[[f64; 3]; 3]) -> FrameAlign {
 /// Singular values of a 3x3 matrix in descending order. The error of each one is a few units
 /// in the last place of the largest. An entry that is not finite makes all of them NaN.
 #[must_use]
+#[allow(clippy::needless_range_loop)]
 pub fn frame_singular_values(h: &[[f64; 3]; 3]) -> [f64; 3] {
     let Some((a, exponent)) = scaled(h) else {
         return [f64::NAN; 3];
@@ -362,6 +363,7 @@ mod tests {
     /// quaternion (1, 2, 2, 4) on multiples of 100, so the optimal `R` is `Q^T`, and the
     /// flat, elongated clouds leave a small gap between the top two Horn eigenvalues.
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn kabsch_rotation_recovers_an_exact_rotation_of_thin_clouds() {
         let (a, b, c, d) = (1i64, 2i64, 2i64, 4i64);
         let qn = [

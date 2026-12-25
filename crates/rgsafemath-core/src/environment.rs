@@ -16,7 +16,7 @@ use core::hint::black_box;
 #[inline(always)]
 pub(crate) fn in_default<R>(work: impl FnOnce() -> R) -> R {
     let control = register::get();
-    if control == register::DEFAULT {
+    if control & !register::OCCURRED == register::DEFAULT {
         work()
     } else {
         between(register::DEFAULT, control, work)
@@ -47,7 +47,7 @@ fn between<R>(during: u64, after: u64, work: impl FnOnce() -> R) -> R {
     result.expect("the work is done")
 }
 
-/// The control bits of MXCSR.
+/// The register MXCSR.
 #[cfg(any(
     target_arch = "x86_64",
     all(target_arch = "x86", target_feature = "sse")
@@ -57,8 +57,9 @@ mod register {
 
     /// No exception stops the program, and all other control bits are zero.
     pub(super) const DEFAULT: u64 = 0x1f80;
-    /// Exceptions that have occurred. They do not change what an operation does.
-    const OCCURRED: u32 = 0x3f;
+    /// Exceptions that have occurred. They do not change what an operation does, and the thread
+    /// can ask for them later.
+    pub(super) const OCCURRED: u64 = 0x3f;
 
     #[inline(always)]
     pub(super) fn get() -> u64 {
@@ -71,7 +72,7 @@ mod register {
                 options(nostack, preserves_flags)
             );
         }
-        u64::from(control & !OCCURRED)
+        u64::from(control)
     }
 
     pub(super) fn set(control: u64) {
@@ -82,12 +83,13 @@ mod register {
     }
 }
 
-/// The register FPCR.
+/// The register FPCR. The exceptions that have occurred are in another one.
 #[cfg(target_arch = "aarch64")]
 mod register {
     use core::arch::asm;
 
     pub(super) const DEFAULT: u64 = 0;
+    pub(super) const OCCURRED: u64 = 0;
 
     #[inline(always)]
     pub(super) fn get() -> u64 {
@@ -123,6 +125,7 @@ mod register {
 )))]
 mod register {
     pub(super) const DEFAULT: u64 = 0;
+    pub(super) const OCCURRED: u64 = 0;
 
     #[inline(always)]
     pub(super) fn get() -> u64 {
@@ -136,11 +139,15 @@ mod register {
 mod tests {
     use super::*;
     use crate::binary128::{self, Acc, Binary128, Binary128Opts};
-    use crate::centered_crt::{ExactGemmSelect, exact_gemm_dispatch, output_lattice_crt_gemm};
+    use crate::centered_crt::*;
+    use crate::cert::{exact_dot_f64, exact_sum_f64};
+    use crate::eig_cert::{sym_gev_exact_rayleigh, sym_gev_exact_residual};
     use crate::exact::gemm_exact_residual;
     use crate::frameops::*;
+    use crate::half::repro_sum_bf16;
     use crate::lanes::packed::testing::Bits;
-    use crate::repro::{repro_dot, repro_sum};
+    use crate::repro::{ReproAcc, repro_dot, repro_sum};
+    use crate::siam::exact_sum_sign;
     use alloc::{vec, vec::Vec};
 
     /// Environments that differ from the default one.
@@ -171,9 +178,10 @@ mod tests {
     /// this crate, and they have to leave the environment as it is.
     fn in_every_environment<R>(work: impl Fn() -> R) -> Vec<(&'static str, R)> {
         let run = |&(name, control): &(&'static str, u64)| {
-            let (result, after) = between(control, register::DEFAULT, || (work(), register::get()));
+            let settings = || register::get() & !register::OCCURRED;
+            let (result, after) = between(control, register::DEFAULT, || (work(), settings()));
             assert_eq!(after, control, "{name}");
-            assert_eq!(register::get(), register::DEFAULT, "{name}");
+            assert_eq!(settings(), register::DEFAULT, "{name}");
             (name, result)
         };
         OTHERS.iter().map(run).collect()
@@ -183,6 +191,18 @@ mod tests {
     fn work_runs_in_the_default_environment() {
         for (name, control) in in_every_environment(|| in_default(register::get)) {
             assert_eq!(control, register::DEFAULT, "{name}");
+        }
+    }
+
+    #[test]
+    fn exceptions_that_have_occurred_stay_known() {
+        for &(name, control) in OTHERS {
+            let control = control | register::OCCURRED;
+            let after = between(control, register::DEFAULT, || {
+                in_default(|| assert_eq!(register::get(), register::DEFAULT, "{name}"));
+                register::get()
+            });
+            assert_eq!(after, control, "{name}");
         }
     }
 
@@ -238,17 +258,71 @@ mod tests {
             "lattice",
             &output_lattice_crt_gemm(a, b, m, k, n, true).unwrap().0,
         );
+        let (product, plan) = output_lattice_exact_gemm(a, b, m, k, n).unwrap();
+        add("planned product", &product);
+        let balanced = OutputLatticeScaling::RowColBalanced;
+        let balanced = plan_output_lattice_with(a, b, m, k, n, balanced).unwrap();
+        for plan in [plan, balanced] {
+            add("unit", &[f64::from(plan.lattice_exp)]);
+            add("width", &[f64::from(plan.bit_width)]);
+        }
+        if let Ok(part) = output_lattice_split_k_partial(a, b, m, k, n, &plan, false) {
+            add("merged", &merge_output_lattice_partials(&[part]).unwrap());
+        }
+        let parts = output_lattice_pack_residues(a, b, m, k, n, true).unwrap();
+        if parts.covered {
+            let (moduli, unit) = (&parts.moduli, parts.plan.lattice_exp);
+            let packed = output_lattice_finalize_from_residues(moduli, &parts.packed, m, n, unit);
+            add("packed", &packed.unwrap());
+        }
         let mut residual = vec![0.0; m * n];
         gemm_exact_residual(a, b, c, m, k, n, &mut residual).unwrap();
         add("residual", &residual);
 
+        // The first numbers of the operands, in symmetric matrices.
+        let size = m.min(n);
+        let symmetric = |entries: &[f64]| -> Vec<f64> {
+            let entry = |i| entries[(i / size).min(i % size) * size + (i / size).max(i % size)];
+            (0..size * size).map(entry).collect()
+        };
+        let (left, right) = (symmetric(c), symmetric(&product));
+        let (column, value) = (&b[..size], &a[..1]);
+        let mut residual = vec![0.0; size];
+        sym_gev_exact_residual(&left, &right, column, value, size, 1, &mut residual).unwrap();
+        add("residual of a pair", &residual);
+        if let Ok((quotient, x, y)) = sym_gev_exact_rayleigh(&left, &right, column, size) {
+            add("Rayleigh quotient", &[quotient, x, y]);
+        }
+
         let len = a.len().min(b.len());
         let (a, b) = (&a[..len], &b[..len]);
+        let halves: Vec<u16> = a.iter().map(|x| x.to_bits() as u16 & 0x80ff).collect();
         add(
             "sum",
-            &[repro_sum(a), frame_exact_sum(b), frame_exact_mean(a)],
+            &[
+                repro_sum(a),
+                frame_exact_sum(b),
+                frame_exact_mean(a),
+                exact_sum_f64(a),
+                repro_sum_bf16(&halves),
+            ],
         );
-        add("dot product", &[repro_dot(a, b)]);
+        let signs = a.iter().map(|&x| f64::from(exact_sum_sign(&[x])));
+        add("signs", &signs.collect::<Vec<_>>());
+        let (mut one_by_one, mut at_once) = (ReproAcc::new(), ReproAcc::new());
+        a.iter()
+            .zip(b)
+            .for_each(|(&x, &y)| one_by_one.add_prod(x, y));
+        at_once.add_dot_slice(a, b);
+        add(
+            "dot product",
+            &[
+                repro_dot(a, b),
+                exact_dot_f64(a, b),
+                one_by_one.finalize(),
+                at_once.finalize(),
+            ],
+        );
         let ((v, _), (w, _)) = (a.as_chunks::<3>(), b.as_chunks::<3>());
         let masses = &a[..v.len()];
         add("centroid", &frame_exact_centroid(w, masses));
@@ -279,8 +353,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn binary128_functions_do_not_depend_on_the_environment() {
+    /// The bits of what the functions for binary128 return, on up to four threads.
+    fn binary128_results() -> Vec<(u64, u64)> {
         let mut bits = Bits(7);
         let mut numbers = || -> Vec<Binary128> {
             let mut number = || {
@@ -297,33 +371,38 @@ mod tests {
             let (low, high) = x.mul(*x).to_bits();
             a.push(Binary128::from_bits(low.wrapping_add(i as u64 % 3), high));
         }
-        let small: Vec<f32> = (0..100).map(|i| f32::from_bits(i * 86_000)).collect();
-        let results = || {
-            let opts = Binary128Opts::default();
-            let exact = Binary128Opts {
-                accumulate: Acc::Reproducible as u32,
-                ..opts
-            };
-            let len = b.len();
-            let mut all = vec![
-                binary128::sum(&a, exact),
-                binary128::dot(&b, &c, exact),
-                binary128::norm2(&b, exact),
-            ];
-            all.extend(small.iter().map(|&x| Binary128::from_f32(x)));
-            all.extend(a.iter().map(|x| x.sqrt()));
-            let mut out = vec![Binary128::ZERO; a.len()];
-            binary128::sqrt_slice(&a, &mut out, opts).unwrap();
-            all.extend_from_slice(&out);
-            let out = &mut out[..len];
-            binary128::div_slice(&b, &c, out, opts).unwrap();
-            all.extend_from_slice(out);
-            binary128::fma_slice(&a[..len], &b, &c, out, opts).unwrap();
-            all.extend_from_slice(out);
-            all.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        let opts = Binary128Opts {
+            threads: 4,
+            share: 16,
+            ..Default::default()
         };
-        let want = results();
-        for (name, got) in in_every_environment(results) {
+        let exact = Binary128Opts {
+            accumulate: Acc::Reproducible as u32,
+            ..opts
+        };
+        let len = b.len();
+        let mut all = vec![
+            binary128::sum(&a, exact),
+            binary128::dot(&b, &c, exact),
+            binary128::norm2(&b, exact),
+        ];
+        all.extend((0..100).map(|i| Binary128::from_f32(f32::from_bits(i * 86_000))));
+        all.extend(a.iter().map(|x| x.sqrt()));
+        let mut out = vec![Binary128::ZERO; a.len()];
+        binary128::sqrt_slice(&a, &mut out, opts).unwrap();
+        all.extend_from_slice(&out);
+        let out = &mut out[..len];
+        binary128::div_slice(&b, &c, out, opts).unwrap();
+        all.extend_from_slice(out);
+        binary128::fma_slice(&a[..len], &b, &c, out, opts).unwrap();
+        all.extend_from_slice(out);
+        all.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn binary128_functions_do_not_depend_on_the_environment() {
+        let want = binary128_results();
+        for (name, got) in in_every_environment(binary128_results) {
             let first = got.iter().zip(&want).position(|(got, want)| got != want);
             assert_eq!(first, None, "{name}");
         }
@@ -341,6 +420,11 @@ mod tests {
                 .num_threads(4)
                 .start_handler(start);
             let pool = pool.build().unwrap();
+            let want = binary128_results();
+            for _ in 0..8 {
+                let got = pool.install(|| in_default(binary128_results));
+                assert!(got == want, "{name}, binary128");
+            }
             for kind in 0..3 {
                 let operands = operands(&mut bits, sizes, kind);
                 let want = results(&operands, sizes);

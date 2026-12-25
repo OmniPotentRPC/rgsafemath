@@ -109,9 +109,16 @@ pub fn f64_to_f16(x: f64) -> u16 {
 /// Exact for every finite normal, subnormal, signed zero, infinity, and NaN.
 #[inline]
 pub fn bf16_to_f64(bits: u16) -> f64 {
-    // bfloat16 is the exact upper 16 bits of IEEE 754 binary32!
-    let f32_bits = (bits as u32) << 16;
-    f32::from_bits(f32_bits) as f64
+    let magnitude = bits & 0x7fff;
+    if magnitude < 1 << 7 {
+        // Zero or a subnormal number, so a multiple of 2^-133. A conversion from binary32 can take
+        // it for zero.
+        let unit = f64::from_bits((1023 - 133) << 52);
+        let x = f64::from(magnitude) * unit;
+        return if bits == magnitude { x } else { -x };
+    }
+    // The number has the upper 16 bits of a binary32 number.
+    f64::from(f32::from_bits(u32::from(bits) << 16))
 }
 
 /// Round `binary64` (`f64`) to `bfloat16` (`u16` bits) using exact

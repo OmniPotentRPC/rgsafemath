@@ -3573,9 +3573,10 @@ pub fn exact_sum_sign(xs: &[f64]) -> i8 {
     let mut acc = ReproAcc::new();
     acc.add_slice(xs);
     let v = acc.finalize();
-    if v.is_nan() || v == 0.0 {
+    // A comparison with zero can take a subnormal number for zero.
+    if v.is_nan() || v.to_bits() << 1 == 0 {
         0
-    } else if v > 0.0 {
+    } else if v.is_sign_positive() {
         1
     } else {
         -1

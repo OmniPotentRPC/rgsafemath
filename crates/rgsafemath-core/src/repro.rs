@@ -797,6 +797,10 @@ impl ReproAcc {
     /// full `2^-2148` lattice.
     #[inline]
     pub fn add_dot_slice(&mut self, x: &[f64], y: &[f64]) {
+        in_default(|| self.add_products(x, y));
+    }
+
+    fn add_products(&mut self, x: &[f64], y: &[f64]) {
         let n = x.len().min(y.len());
         if n == 0 {
             return;
@@ -813,7 +817,7 @@ impl ReproAcc {
             }
         }
         for i in 0..n {
-            self.add_prod(x[i], y[i]);
+            self.add_product(x[i], y[i]);
         }
     }
 
@@ -863,7 +867,7 @@ impl ReproAcc {
                     }
                 } else {
                     for k in 0..8 {
-                        self.add_prod(*xp.add(i + k), *yp.add(i + k));
+                        self.add_product(*xp.add(i + k), *yp.add(i + k));
                     }
                 }
                 i += 8;
@@ -875,7 +879,7 @@ impl ReproAcc {
                 self.add_slice_avx512(&e_buf[..e_cnt]);
             }
             while i < chunk_n {
-                self.add_prod(*xp.add(i), *yp.add(i));
+                self.add_product(*xp.add(i), *yp.add(i));
                 i += 1;
             }
             offset += chunk_n;
@@ -907,6 +911,11 @@ impl ReproAcc {
     /// lattice and rounds once.
     #[inline]
     pub fn add_prod(&mut self, a: f64, b: f64) {
+        in_default(|| self.add_product(a, b));
+    }
+
+    #[inline]
+    fn add_product(&mut self, a: f64, b: f64) {
         if !a.is_finite() || !b.is_finite() || a == 0.0 || b == 0.0 {
             self.add(a * b);
             return;

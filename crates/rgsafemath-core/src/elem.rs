@@ -608,6 +608,7 @@ pub fn ln1p_certified(t: f64) -> f64 {
 /// `|t| < 2^-7`, the cutoff in [`ln1p_dd`].
 const LN1P_SMALL: f64 = 0.007_812_5;
 
+#[inline(always)]
 fn ln1p_fast<L: Lanes>(t: L) -> L {
     // Sign bit set for `-0.5 <= t <= 1e6`, excluding zero.
     let wide = t.abs().abs_within(1.0e6);
@@ -1199,6 +1200,7 @@ fma_dispatch! {
 const EXPM1_TINY: f64 = 5.551_115_123_125_783e-17;
 
 /// Sign bit set on the lanes where [`expm1_inline`] uses [`expm1_dd`].
+#[inline(always)]
 fn expm1_fast<L: Lanes>(x: L) -> L {
     let hi = x - L::splat(45.0);
     let lo = x + L::splat(39.0);
@@ -1416,6 +1418,7 @@ fn atan_fast<L: Lanes>(x: L) -> L {
 }
 
 /// Sign bit set where [`atan_inline`] does not need the 33rd table entry.
+#[inline(always)]
 fn atan_domain<L: Lanes>(x: L) -> L {
     let ax = x.abs();
     let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
@@ -1769,6 +1772,7 @@ fn asin_lanes<L: Lanes>(x: L) -> L {
     atan_lanes(x / s)
 }
 
+#[inline(always)]
 fn asin_domain<L: Lanes>(x: L) -> L {
     let inside = x.abs().abs_within(1.0);
     let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
@@ -1941,6 +1945,7 @@ fn acos_lanes<L: Lanes>(x: L) -> L {
     L::splat(2.0) * atan_lanes(a / b)
 }
 
+#[inline(always)]
 fn acos_domain<L: Lanes>(x: L) -> L {
     let inside = x.abs().abs_within(1.0);
     let a = (L::splat(1.0) - x).sqrt();

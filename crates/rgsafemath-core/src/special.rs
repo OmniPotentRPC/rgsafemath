@@ -635,6 +635,7 @@ fn erf_fast<L: Lanes>(x: L) -> L {
 }
 
 /// Sign bit set except on NaN and on the open interval `(0, TINY)`.
+#[inline(always)]
 fn erf_domain<L: Lanes>(x: L) -> L {
     let ax = x.abs();
     let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
@@ -814,6 +815,7 @@ fn erfc_small<L: Lanes>(x: L) -> L {
     x.abs().abs_within(0.5)
 }
 
+#[inline(always)]
 fn erfc_domain<L: Lanes>(x: L) -> L {
     x.abs().abs_within(ERFC_VECTOR_MAX)
 }

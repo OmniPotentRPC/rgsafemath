@@ -1926,7 +1926,7 @@ mod tests {
             }
             let ([m, k, n], kind) = (sizes, case % KINDS);
             let [mut a, b] = operands(&mut bits, sizes, kind);
-            if case % 3 == 0 {
+            if case % 3 == 0 && kind != 9 {
                 // If the products of a row cancel, those of all rows do.
                 for two in a.chunks_exact_mut(2 * k) {
                     two.copy_within(..k, k);

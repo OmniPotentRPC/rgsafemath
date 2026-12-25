@@ -2691,15 +2691,12 @@ mod tests {
             let (rows, columns) = (vectors(m, 0), vectors(n, 1));
             let (a, a_cm) = (rows.concat(), across(&rows));
             let (b, b_cm) = (across(&columns), columns.concat());
-            // The output for a row and a column is at `i * down + j * right`.
+            // The row and the column for the output at an index.
+            type Place = fn(usize, usize) -> [usize; 2];
             type Dot = fn(&[f64], &[f64]) -> f64;
-            let check = |what: &str, out: &[f64], [down, right]: [usize; 2], dot: Dot| {
+            let check = |what: &str, out: &[f64], (place, width): (Place, usize), dot: Dot| {
                 for (at, got) in out.iter().enumerate() {
-                    let (i, j) = if down >= right {
-                        (at / down, at % down)
-                    } else {
-                        (at % right, at / right)
-                    };
+                    let [i, j] = place(at, width);
                     let want = dot(&rows[i], &columns[j]);
                     let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
                     let what = (what, [m, k, n], case);
@@ -2707,18 +2704,20 @@ mod tests {
                 }
             };
 
+            let row_major: Place = |at, n| [at / n, at % n];
+            let column_major: Place = |at, m| [at % m, at / m];
             let mut out = vec![f64::NAN; m * n];
             gemm_dot2(&a, &b, m, k, n, &mut out);
-            check("gemm_dot2", &out, [n, 1], dot2);
+            check("gemm_dot2", &out, (row_major, n), dot2);
             gemm_dot2_colmajor(&a_cm, &b_cm, m, k, n, &mut out);
             let dot: Dot = if n <= 4 { dot2_seq } else { dot2 };
-            check("gemm_dot2_colmajor", &out, [1, m], dot);
+            check("gemm_dot2_colmajor", &out, (column_major, m), dot);
             if n > 0 {
                 let (x, out) = (&columns[0], &mut out[..m]);
                 gemv_dot2(&a, m, k, x, out);
-                check("gemv_dot2", out, [1, m], dot2);
+                check("gemv_dot2", out, (row_major, 1), dot2);
                 gemv_dot2_colmajor(&a_cm, m, k, x, out);
-                check("gemv_dot2_colmajor", out, [1, m], dot2_seq);
+                check("gemv_dot2_colmajor", out, (row_major, 1), dot2_seq);
             }
         }
     }

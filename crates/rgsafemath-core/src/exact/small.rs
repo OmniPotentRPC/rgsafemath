@@ -9,9 +9,9 @@
 //! else has to be known.
 //!
 //! If the two ends of a sum differ, the last digits of the entries tell whether it has an error at
-//! all. That is how zeros and ties get their certificates. If this does not help, all outputs start
-//! again with sums of three parts. What is left after that needs one of the ways for products of
-//! any size.
+//! all. That is how zeros and ties get their certificates. If this does not help, the sum starts
+//! again with three parts, and so do all sums after it. What is left after that needs one of the
+//! ways for products of any size.
 
 use super::certified::{POWER, inverse_digits};
 use super::is_nonzero;
@@ -23,15 +23,16 @@ use core::mem::MaybeUninit;
 /// The largest number of rows, of inner indices and of columns.
 const MOST: usize = 32;
 
+/// The largest number of products. With more of them, preparations pay.
+const MOST_PRODUCTS: usize = 32 * 32 * 32;
+
 /// `2^-400`. The product of two numbers that are not smaller is far above the smallest numbers.
 const TINY: f64 = f64::from_bits((1023 - 400) << 52);
 
 /// `A B` with each output correctly rounded. If the matrices are not small, if an entry is not
 /// finite, or if an output is not certain, the result is `false` and nothing is written.
 pub(crate) fn product((a, b): (&[f64], &[f64]), sizes: [usize; 3], out: &mut [f64]) -> bool {
-    let terms = Terms::new((a, b, None), 1.0, sizes);
-    is_small(sizes)
-        && (dispatch(Small::<false>(terms, &mut *out)) || dispatch(Small::<true>(terms, out)))
+    is_small(sizes) && dispatch(Small(Terms::new((a, b, None), 1.0, sizes), out))
 }
 
 /// `C - A B` in the same way as [`product`].
@@ -40,13 +41,17 @@ pub(super) fn residual(
     sizes: [usize; 3],
     out: &mut [f64],
 ) -> bool {
-    // The entries of `C` often cancel most of the products, and then two parts are not enough.
-    let terms = Terms::new((a, b, Some(c)), -1.0, sizes);
-    is_small(sizes) && dispatch(Small::<true>(terms, out))
+    is_small(sizes) && dispatch(Small(Terms::new((a, b, Some(c)), -1.0, sizes), out))
 }
 
 fn is_small([m, k, n]: [usize; 3]) -> bool {
-    (1..=MOST).contains(&m) && (2..=MOST).contains(&k) && (1..=MOST).contains(&n) && fused()
+    (2..=MOST).contains(&k)
+        && (1..=MOST).contains(&m)
+        && (1..=MOST).contains(&n)
+        && m * k * n <= MOST_PRODUCTS
+        // A single row or column of outputs cannot keep the CPU busy for long.
+        && k <= 4 * (m + n)
+        && fused()
 }
 
 /// The outputs are `sign (A B - C)`, for `m` rows, `k` inner indices and `n` columns.
@@ -133,8 +138,10 @@ impl Places {
             return *neighbours;
         }
         let mut neighbours = [from[0]; N];
-        for (x, from) in neighbours.iter_mut().zip(from.chunks(self.column)) {
-            *x = from[0];
+        for (j, x) in neighbours.iter_mut().enumerate() {
+            if let Some(from) = from.get(j * self.column) {
+                *x = *from;
+            }
         }
         neighbours
     }
@@ -158,16 +165,18 @@ impl Places {
         }
         let mut numbers = [0.0; N];
         neighbours.store(&mut numbers);
-        for (to, x) in to.chunks_mut(self.column).zip(numbers) {
-            to[0] = x;
+        for (j, x) in numbers.iter().enumerate() {
+            if let Some(to) = to.get_mut(j * self.column) {
+                *to = *x;
+            }
         }
     }
 }
 
-/// Computes all outputs with sums of `THREE` parts or of two.
-struct Small<'a, const THREE: bool>(Terms<'a>, &'a mut [f64]);
+/// Computes all outputs.
+struct Small<'a>(Terms<'a>, &'a mut [f64]);
 
-impl<const THREE: bool> Job for Small<'_, THREE> {
+impl Job for Small<'_> {
     /// Whether every output has a certificate. If not, nothing is written.
     type Out = bool;
     #[inline(always)]
@@ -183,21 +192,11 @@ impl<const THREE: bool> Job for Small<'_, THREE> {
         // Several rows of outputs, so that none of them waits for its own sums, and not more of
         // them than there are registers.
         if terms.sizes[2] <= 4 {
-            if THREE {
-                compute::<E::Half, 4, THREE, 2>(terms, out)
-            } else {
-                compute::<E::Half, 4, THREE, 4>(terms, out)
-            }
+            compute::<E::Half, 4, 4, 2>(terms, out)
         } else if wide {
-            if THREE {
-                compute::<E, 8, THREE, 2>(terms, out)
-            } else {
-                compute::<E, 8, THREE, 4>(terms, out)
-            }
-        } else if THREE {
-            compute::<E, 8, THREE, 1>(terms, out)
+            compute::<E, 8, 4, 2>(terms, out)
         } else {
-            compute::<E, 8, THREE, 2>(terms, out)
+            compute::<E, 8, 2, 1>(terms, out)
         }
     }
 }
@@ -281,7 +280,6 @@ struct RowOfB<V> {
 /// `N` neighbouring columns of the outputs.
 struct Strip<'a, V, const N: usize> {
     terms: Terms<'a>,
-    errors: Errors,
     first: usize,
     /// Without rows that have only zeros in these columns.
     rows_b: &'a [RowOfB<V>],
@@ -292,7 +290,22 @@ struct Strip<'a, V, const N: usize> {
 }
 
 impl<V: Columns<N>, const N: usize> Strip<'_, V, N> {
-    /// Adds the outputs in `R` rows to `outputs`. Returns whether all of them have a certificate.
+    /// Adds the outputs in the next rows, at most `R` of them, to `outputs`. Returns for how many
+    /// rows it has done so, which is zero if one of these outputs has no certificate.
+    #[inline(always)]
+    fn next<const THREE: bool, const R: usize, const O: usize>(
+        &mut self,
+        row: usize,
+        outputs: &mut Few<V, O>,
+    ) -> usize {
+        match self.terms.sizes[0] - row {
+            left if left >= R => self.tile::<THREE, R, O>(row, outputs),
+            2 | 3 if R > 2 => self.tile::<THREE, 2, O>(row, outputs),
+            _ => self.tile::<THREE, 1, O>(row, outputs),
+        }
+    }
+
+    /// The same for exactly `R` rows.
     ///
     /// Every loop over these rows has a constant number of steps. Only then do the sums stay in
     /// registers alone.
@@ -301,7 +314,7 @@ impl<V: Columns<N>, const N: usize> Strip<'_, V, N> {
         &mut self,
         row: usize,
         outputs: &mut Few<V, O>,
-    ) -> bool {
+    ) -> usize {
         let Terms { a, c, sign, .. } = self.terms;
         let [m, k, n] = self.terms.sizes;
         let (of_a, of_c) = (self.terms.places(m, k), self.terms.places(m, n));
@@ -323,14 +336,15 @@ impl<V: Columns<N>, const N: usize> Strip<'_, V, N> {
                 magnitudes[r] = a.fma(b.magnitudes, magnitudes[r]);
             }
         }
-        let mut scales = [Scale::new(magnitudes[0], self.errors); R];
+        let errors = Errors::new::<THREE>(k + 1, k + 1, 1);
+        let mut scales = [Scale::new(magnitudes[0], errors); R];
         let mut sums = [Raised::<V, THREE>::new(scales[0]); R];
         for r in 0..R {
             let small = magnitudes[r].sub_bits((TINY * TINY).to_bits());
             self.large = self.large.and_not(small);
             // This is more than four times the sum, in spite of its rounding errors.
             let top = (V::splat(10.0) * magnitudes[r]).and(V::splat_bits(POWER));
-            scales[r] = Scale::new(top, self.errors);
+            scales[r] = Scale::new(top, errors);
             sums[r] = Raised::new(scales[r]);
             if c.is_some() {
                 sums[r] = sums[r].add_product(V::load(&entries[r]), V::splat(-1.0));
@@ -364,9 +378,9 @@ impl<V: Columns<N>, const N: usize> Strip<'_, V, N> {
             }
         }
         for output in &tile {
-            outputs.push_if(true, *output);
+            outputs.push_if(!open, *output);
         }
-        !open
+        if open { 0 } else { R }
     }
 
     /// See [`inverse_digits`].
@@ -398,10 +412,11 @@ fn are_usual<V: Columns<N>, const N: usize>(numbers: &[f64]) -> bool {
     all.all_negative()
 }
 
-/// Computes all outputs in vectors of `N` neighbours, up to `R` rows at a time. Returns whether all
-/// of them have a certificate, and writes them only then.
+/// Computes all outputs in vectors of `N` neighbours, up to `TWO` rows at a time with sums of two
+/// parts, and up to `THREE` with sums of three. Returns whether all of them have a certificate, and
+/// writes them only then.
 #[inline(always)]
-fn compute<V: Columns<N>, const N: usize, const THREE: bool, const R: usize>(
+fn compute<V: Columns<N>, const N: usize, const TWO: usize, const THREE: usize>(
     terms: Terms,
     out: &mut [f64],
 ) -> bool {
@@ -414,6 +429,9 @@ fn compute<V: Columns<N>, const N: usize, const THREE: bool, const R: usize>(
         inner.push_if((0..m).any(|i| is_nonzero(a[of_a.of(i, t)])), t);
     }
 
+    // The entries of `C` often cancel most of the products, and then two parts are not enough. With
+    // a single tile, it does not pay to find out.
+    let mut three = c.is_some() && m <= TWO && n <= N;
     let mut all = inner.values().len() == k;
     let mut large = V::splat_bits(u64::MAX);
     let mut outputs = Few::<V, { MOST * MOST / 8 }>::new();
@@ -433,7 +451,6 @@ fn compute<V: Columns<N>, const N: usize, const THREE: bool, const R: usize>(
         all &= rows_b.values().len() == k;
         let mut strip = Strip {
             terms,
-            errors: Errors::new::<THREE>(k + 1, k + 1, 1),
             first,
             rows_b: rows_b.values(),
             digits: None,
@@ -441,15 +458,18 @@ fn compute<V: Columns<N>, const N: usize, const THREE: bool, const R: usize>(
         };
         let mut row = 0;
         while row < m {
-            let (certain, taken) = match m - row {
-                left if left >= R => (strip.tile::<THREE, R, _>(row, &mut outputs), R),
-                2 | 3 if R > 2 => (strip.tile::<THREE, 2, _>(row, &mut outputs), 2),
-                _ => (strip.tile::<THREE, 1, _>(row, &mut outputs), 1),
-            };
-            if !certain {
+            let mut done = 0;
+            if !three {
+                done = strip.next::<false, TWO, _>(row, &mut outputs);
+                three = done == 0;
+            }
+            if three {
+                done = strip.next::<true, THREE, _>(row, &mut outputs);
+            }
+            if done == 0 {
                 return false;
             }
-            row += taken;
+            row += done;
         }
         large = strip.large;
     }
@@ -490,30 +510,30 @@ mod tests {
 
     /// All outputs, if they are certain.
     #[derive(Clone, Copy)]
-    struct Outputs<'a, const THREE: bool>(Terms<'a>);
+    struct Outputs<'a>(Terms<'a>);
 
-    impl<const THREE: bool> Job for Outputs<'_, THREE> {
+    impl Job for Outputs<'_> {
         type Out = Option<Vec<f64>>;
         #[inline(always)]
         fn run<E: Eight>(self) -> Self::Out {
             let [m, _, n] = self.0.sizes;
             let mut out = vec![UNTOUCHED; m * n];
-            let done = Small::<THREE>(self.0, &mut out).run::<E>();
+            let done = Small(self.0, &mut out).run::<E>();
             assert!(done || is_untouched(&out));
             done.then_some(out)
         }
     }
 
     /// Checks the outputs with every kind of vector, and returns whether all of them are certain.
-    fn certain<const THREE: bool>(terms: Terms, want: &[f64], what: &str) -> bool {
-        let results = on_every_isa(Outputs::<THREE>(terms));
+    fn certain(terms: Terms, want: &[f64], what: &str) -> bool {
+        let results = on_every_isa(Outputs(terms));
         for (isa, out) in &results {
             let Some(out) = out else { continue };
             let same = out
                 .iter()
                 .zip(want)
                 .all(|(x, y)| x.to_bits() == y.to_bits());
-            assert!(same, "{isa}, {what}: {out:e?}, not {want:e?}");
+            assert!(same, "{isa}, {what}: {out:?}, not {want:?}");
         }
         results.iter().all(|(_, out)| out.is_some())
     }
@@ -566,10 +586,9 @@ mod tests {
     #[test]
     fn every_output_is_the_exact_sum_rounded_once() {
         let mut bits = Bits(11);
-        // How many products of each kind are left after sums of two and of three parts. Then the
-        // same for `C - A B`, always with three parts, where `C` is the rounded product, or any
-        // matrix, or zero.
-        let mut left = [[0; KINDS]; 5];
+        // How many products of each kind are left, for `A B` and for `C - A B`, where `C` is the
+        // rounded product, or any matrix, or zero.
+        let mut left = [[0; KINDS]; 4];
         for case in 0..200 * KINDS {
             let most = if case % 10 == 0 { MOST } else { 10 };
             let mut size = |least: usize| least + bits.next() as usize % (most + 1 - least);
@@ -582,26 +601,25 @@ mod tests {
             let product = Terms::new((&a, &b, None), 1.0, sizes);
             let want = exact(&product);
             let what = alloc::format!("{sizes:?}, kind {kind}");
-            left[0][kind] += i32::from(!certain::<false>(product, &want, &what));
-            left[1][kind] += i32::from(!certain::<true>(product, &want, &what));
+            left[0][kind] += i32::from(!certain(product, &want, &what));
 
             let some = [want, operand(&mut bits, m * n, kind), vec![-0.0; m * n]];
-            for (c, left) in some.iter().zip(&mut left[2..]) {
+            for (which, c) in some.iter().enumerate() {
                 if c.iter().all(|c| c.is_finite()) {
                     let residual = Terms::new((&a, &b, Some(c)), -1.0, sizes);
                     let want = exact(&residual);
-                    let what = alloc::format!("{what}, less {c:e?}");
-                    left[kind] += i32::from(!certain::<true>(residual, &want, &what));
+                    let what = alloc::format!("{what}, less {c:?}");
+                    left[which + 1][kind] += i32::from(!certain(residual, &want, &what));
                 }
             }
         }
-        for (which, left) in left.iter().enumerate() {
-            // Two parts are enough for all numbers of similar size, for integers and for zeros.
-            assert_eq!(left[..5], [0; 5], "{which}");
-            // They are often not enough for a tie with a digit that is far away.
-            assert!(which == 0 || left[5] < 20, "{which}: {left:?}");
+        for left in &left {
+            // Nothing is left of numbers of similar size, of integers and of zeros.
+            assert_eq!(left[..5], [0; 5], "{left:?}");
+            // Three parts are seldom too few for a tie with a digit that is far away.
+            assert!(left[5] < 20, "{left:?}");
         }
-        assert!(left[0][5] > 5 && left[0][7] > 20, "{left:?}");
+        assert!(left[0][7] > 20, "{left:?}");
     }
 
     #[test]

@@ -1039,7 +1039,7 @@ pub(super) fn inverse_digits<const N: usize>(rows: impl Iterator<Item = [f64; N]
 
 /// [`inverse_digits`] of a single column.
 #[inline(always)]
-pub(super) fn inverse_digit(column: &[f64]) -> f64 {
+fn inverse_digit(column: &[f64]) -> f64 {
     let [inverse] = inverse_digits(column.iter().map(|&x| [x]));
     inverse
 }

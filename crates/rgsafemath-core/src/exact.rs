@@ -28,7 +28,7 @@
 use crate::cert::round_u128;
 use crate::eft::fma_f64;
 use crate::environment::in_default;
-use crate::lanes::packed::{Eight, Job, dispatch};
+use crate::lanes::packed::{Eight, Job, dispatch, fused};
 use crate::scan::{self, Bounds, Fields, Group};
 use crate::shared::{for_rows, threads};
 use alloc::{boxed::Box, vec, vec::Vec};
@@ -428,22 +428,49 @@ pub(crate) fn sampled_numbers((a, b): (&[f64], &[f64]), [_, _, n]: [usize; 3]) -
     [entries * nonzero_share(b) * n as f64, entries]
 }
 
-/// The part of the entries that are not zero, among at most 64 of them.
+/// Whether the sample of [`sampled_numbers`] has no zero.
+///
+/// Certificates are then the fastest way, unless there are so many inner indices that residues
+/// pay.
+pub(crate) fn is_dense([m, k, n]: [usize; 3], sample: [f64; 2]) -> bool {
+    k <= 256 && sample[0] == (m * k * n) as f64 && fused()
+}
+
+/// The part of the entries that are not zero, among at most 512 of them.
 fn nonzero_share(entries: &[f64]) -> f64 {
-    const SAMPLE: usize = 64;
-    let len = entries.len();
-    let count = if len <= SAMPLE {
-        entries.iter().filter(|&&x| is_nonzero(x)).count()
-    } else {
-        // The multiples of the golden ratio spread over all entries, and not in step with the rows.
-        let place = |i: u64| {
-            let part = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            ((u128::from(part) * len as u128) >> 64) as usize
-        };
-        let places = (0..SAMPLE as u64).map(place);
-        places.filter(|&at| is_nonzero(entries[at])).count()
-    };
-    count as f64 / len.min(SAMPLE) as f64
+    const EACH: usize = 8;
+    const PLACES: usize = 64;
+
+    #[inline(always)]
+    fn count(entries: &[f64]) -> usize {
+        let mut count = 0;
+        for x in entries {
+            count += usize::from(is_nonzero(*x));
+        }
+        count
+    }
+
+    struct Share<'a>(&'a [f64]);
+    impl Job for Share<'_> {
+        type Out = f64;
+        #[inline(always)]
+        fn run<E: Eight>(self) -> f64 {
+            let len = self.0.len();
+            if len <= PLACES * EACH {
+                return count(self.0) as f64 / len as f64;
+            }
+            let mut all = 0;
+            for i in 0..PLACES as u64 {
+                // The multiples of the golden ratio spread over all entries, and not in step with
+                // the rows.
+                let part = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let at = (u128::from(part) * (len - EACH) as u128) >> 64;
+                all += count(&self.0[at as usize..][..EACH]);
+            }
+            all as f64 / (PLACES * EACH) as f64
+        }
+    }
+    dispatch(Share(entries))
 }
 
 /// Nanoseconds that the statistics are expected to take on one core.
@@ -1579,12 +1606,9 @@ fn gemm_exact_core(
     {
         return Ok(());
     }
-    if !c.is_none_or(is_finite) {
-        return Err(DenseResidualError::NonFinite);
-    }
     let flip = if negate_a { SIGN } else { 0 };
     if k <= 1 || out.is_empty() {
-        if !(is_finite(a) && is_finite(b)) {
+        if ![a, b, c.unwrap_or(&[])].into_iter().all(is_finite) {
             return Err(DenseResidualError::NonFinite);
         }
         if k == 0 || out.is_empty() {
@@ -1603,26 +1627,34 @@ fn gemm_exact_core(
         Some(c) => certified::residual((a, b, c), sizes, out),
         None => Ok(false),
     };
-    let few = mn <= FEW;
-    let share_of_c = c.filter(|_| certified && !few).map_or(0.0, nonzero_share);
+    let share_of_c = || c.map_or(0.0, nonzero_share);
     // Without the statistics, the products may need the wide grid or not.
     let at_once = certified
-        && (few || {
+        && (mn <= FEW || {
             let numbers = sampled_numbers((a, b), sizes);
             let engine = Expected::new(sizes, numbers[0], numbers[1], true);
             // The statistics may find that every product is zero.
-            numbers[0] > 0.0
-                && certified_ns(sizes, numbers, Some(share_of_c)) < engine.least_with_c()
+            is_dense(sizes, numbers)
+                || numbers[0] > 0.0
+                    && certified_ns(sizes, numbers, Some(share_of_c())) < engine.least_with_c()
         });
-    if at_once && certify(out)? {
-        return Ok(());
+    if at_once {
+        // This looks at the entries of `C`.
+        if certify(out)? {
+            return Ok(());
+        }
+    } else if !c.is_none_or(is_finite) {
+        return Err(DenseResidualError::NonFinite);
     }
     let statistics = Statistics::new((a, b), (k, n))?;
     if statistics.is_zero() {
         copy_c(c, out);
         return Ok(());
     }
-    if certified && !at_once && statistics.prefers_certificates(sizes, share_of_c) && certify(out)?
+    if certified
+        && !at_once
+        && statistics.prefers_certificates(sizes, share_of_c())
+        && certify(out)?
     {
         return Ok(());
     }

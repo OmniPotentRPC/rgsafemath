@@ -211,24 +211,31 @@ impl<const PAIRS: bool> Sixteen for Bytes<PAIRS> {
         moduli: usize,
     ) {
         let (step, each) = if PAIRS { (2, 1) } else { (1, 4) };
+        let lines = a[0].len();
         for modulus in (0..moduli.min(LANES)).step_by(each) {
             let (quarter, lane) = (modulus / 4, modulus % 4);
             // Where the transposed lines have the numbers of this lane.
             let (one, two) = (lane / 2, lane % 2);
             let mut now = [[unsafe { vdupq_n_s32(0) }; C]; R];
+            // With the same length for all of them, one test in the loop is enough.
+            let (mut of_a, mut of_b) = ([a[0]; R], [b[0]; C]);
             for r in (0..R).step_by(step) {
+                of_a[r] = &a[r + one][..lines];
                 for c in (0..C).step_by(step) {
                     now[r][c] = load(&sums[places[r + one][c + two]], quarter);
                 }
             }
+            for c in (0..C).step_by(step) {
+                of_b[c] = &b[c + one][..lines];
+            }
             let mut line = two;
-            while line < a[0].len() {
+            while line < lines {
                 let mut x = [unsafe { vdupq_n_s32(0) }; R];
                 for r in (0..R).step_by(step) {
-                    x[r] = load(&a[r + one][line], quarter);
+                    x[r] = load(&of_a[r][line], quarter);
                 }
                 for c in (0..C).step_by(step) {
-                    let y = load(&b[c + one][line], quarter);
+                    let y = load(&of_b[c][line], quarter);
                     for r in (0..R).step_by(step) {
                         now[r][c] = if PAIRS {
                             unsafe { smmla(now[r][c], x[r], y) }

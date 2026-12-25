@@ -1388,7 +1388,7 @@ fn index_ns(sizes: [usize; 3], share: f64, three: bool) -> f64 {
             _ => 2,
         };
         let zero = (0..rows).fold(1.0, |zero, _| zero * (1.0 - share));
-        (1.0 - zero) * n.next_multiple_of(8) as f64
+        (1.0 - zero) * 8.0 * n.div_ceil(8) as f64
     };
     (each * lanes + of_a) * m as f64 + of_b * n as f64
 }
@@ -1398,7 +1398,7 @@ fn index_ns(sizes: [usize; 3], share: f64, three: bool) -> f64 {
 /// zero.
 fn first_pass_ns(sizes: [usize; 3], share: f64, three: bool) -> f64 {
     let ([m, k, n], [_, _, _, output, _]) = (sizes, costs(sizes, three));
-    CALL_NS + index_ns(sizes, share, three) * k as f64 + output * (m * n) as f64
+    CALL_NS + index_ns(sizes, share, three) * k as f64 + output * m as f64 * n as f64
 }
 
 /// Whether it pays to look for inner indices that meet only zeros before the first pass.

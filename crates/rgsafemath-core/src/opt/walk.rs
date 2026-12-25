@@ -8,6 +8,8 @@
 
 use super::layout::l1_stream_elems;
 use super::plain::{dot_fast, sumsq_fast};
+#[cfg(feature = "par")]
+use crate::environment::in_default;
 use crate::siam::sqrt_f64;
 use crate::tuned_profiles::runtime_cpu_profile;
 
@@ -847,7 +849,7 @@ fn fill_sumsq_partials(
         partials.par_iter_mut().enumerate().for_each(|(k, slot)| {
             let start = k * chunk;
             let end = (start + chunk).min(x.len());
-            *slot = chunk_sumsq(&x[start..end], walk, ahead);
+            *slot = in_default(|| chunk_sumsq(&x[start..end], walk, ahead));
         });
     }
     #[cfg(not(feature = "par"))]
@@ -948,7 +950,7 @@ fn fill_dot_partials(
         partials.par_iter_mut().enumerate().for_each(|(k, slot)| {
             let start = k * chunk;
             let end = (start + chunk).min(x.len());
-            *slot = chunk_dot(&x[start..end], &y[start..end], walk, ahead);
+            *slot = in_default(|| chunk_dot(&x[start..end], &y[start..end], walk, ahead));
         });
     }
     #[cfg(not(feature = "par"))]

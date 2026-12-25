@@ -14,6 +14,8 @@ use crate::eft::{Sum2, isa_flags};
 use crate::siam::{blue_norm2, finish_fast};
 
 #[cfg(feature = "par")]
+use crate::environment::in_default;
+#[cfg(feature = "par")]
 use rayon::prelude::*;
 
 /// Below this product the packed kernel stays on the calling thread.
@@ -93,7 +95,7 @@ fn dot2_rows_scalar(x: &[f64], y: &[f64], rows: usize, cols: usize, out: &mut [f
     if rows * cols >= 65_536 && rows > 1 && rayon::current_num_threads() > 1 {
         out.par_iter_mut().enumerate().for_each(|(r, dst)| {
             let a = r * cols;
-            *dst = dot2(&x[a..a + cols], &y[a..a + cols]);
+            *dst = in_default(|| dot2(&x[a..a + cols], &y[a..a + cols]));
         });
         return;
     }
@@ -145,7 +147,7 @@ fn run_norm_blocks(
                 let start = block * chunk;
                 let n = dst.len();
                 let a = start * cols;
-                kernel(&data[a..a + n * cols], n, dst);
+                in_default(|| kernel(&data[a..a + n * cols], n, dst));
             });
     }
 }
@@ -174,7 +176,7 @@ fn run_dot_blocks(
                 let n = dst.len();
                 let a = start * cols;
                 let b = a + n * cols;
-                kernel(&x[a..b], &y[a..b], n, dst);
+                in_default(|| kernel(&x[a..b], &y[a..b], n, dst));
             });
     }
 }

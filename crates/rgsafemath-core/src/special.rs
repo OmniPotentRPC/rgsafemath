@@ -1908,7 +1908,7 @@ fn log_sum_exp_tiny(xs: &[f64], max: f64) -> f64 {
     for &x in xs {
         let (d, d_lo) = two_sum(x, -max);
         // exp(-800) is far below the smallest number.
-        if d < 0.0 && d >= -800.0 {
+        if (-800.0..0.0).contains(&d) {
             let ((e, e_lo), m) = exp_fine_unscaled(d);
             let unit = pow2_normal(m + 1000);
             sum = sum.add_pair((e * unit, (e_lo + e * d_lo) * unit));
@@ -2048,6 +2048,7 @@ pub fn sincospi_certified_slice(xs: &[f64], s_out: &mut [f64], c_out: &mut [f64]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elem::{exp_certified, exp_certified_slice};
     use crate::lanes::check_limits;
     use crate::lanes::packed::testing::{Bits, on_every_isa};
     use alloc::vec::Vec;

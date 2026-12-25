@@ -44,9 +44,11 @@ int main(int argc, char **argv) {
     expect(got + 5, mine + 5, N - 5, "behind the results");
     MPI_Allreduce(mine, got, N / 2, MPI_C_DOUBLE_COMPLEX, MPI_SUM, MPI_COMM_WORLD);
     expect(got, want, N, "MPI_Allreduce of complex numbers");
-    /* A Fortran program can get here with its own name of the type. */
+    /* A Fortran program can get here with its own type, which some MPI libraries do not have. */
     memset(got, 0, sizeof(got));
-    PMPI_Allreduce(mine, got, N, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD);
+    PMPI_Allreduce(mine, got, N,
+                   MPI_DOUBLE_PRECISION != MPI_DATATYPE_NULL ? MPI_DOUBLE_PRECISION : MPI_DOUBLE,
+                   MPI_SUM, MPI_COMM_WORLD);
     expect(got, want, N, "PMPI_Allreduce");
     for (int root = 0; root < size; ++root) {
         memcpy(got, mine, sizeof(got));

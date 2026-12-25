@@ -15,14 +15,13 @@
 //! `high` is the rounded sum, `low` the sum of its rounding errors, and `bound` the sum of the
 //! magnitudes of what `low` loses. As long as `low` loses nothing, `high + low` is exact.
 
-use crate::cert::decode_f64;
 use crate::environment::in_default;
-use crate::exact::round_signed;
+use crate::exact::{FULL_BASE, FULL_LIMBS, add_shifted, round_signed};
 use crate::half::{bf16_to_f64, f16_to_f64};
 use crate::lanes::packed::{Eight, Four, Job, dispatch};
 use crate::lanes::sum::{dot, has_product, per_lane, sum, underflow};
 use crate::lanes::{Lanes, two_sum};
-use crate::repro::{CANONICAL_NAN_BITS, REPRO_LIMBS, ReproAcc, repro_sum};
+use crate::repro::{CANONICAL_NAN_BITS, ReproAcc, exact_products, repro_sum};
 use alloc::vec::Vec;
 
 /// What some terms of a sum add up to. The exact sum lies within `bound` of `high + low`, but for
@@ -430,16 +429,9 @@ pub fn repro_sum_columns(xs: &[f64], out: &mut [f64]) {
     }
 }
 
-/// The digits hold the sum of 2^64 products of two numbers.
-const DIGITS: usize = 134;
-/// The digit that starts where the lowest bin of a [`ReproAcc`] does.
-const FIRST_BIN: usize = 34;
-/// The exponent of the lowest digit. That of a product is at least -2148.
-const LOWEST: i32 = -1074 - 32 * FIRST_BIN as i32;
-
 /// The exact sum of some terms, as integers.
 ///
-/// The first 134 are digits. Digit `k` counts for `2^(32 k - 2162)`, and all but the last one are
+/// The first 134 are digits. Digit `k` counts for `2^(32 k - 2148)`, and all but the last one are
 /// from 0 to `2^32 - 1`. The other five are 0 or 1. They tell whether the terms have a NaN, an
 /// infinity, a negative infinity, any other number but a negative zero, and a negative zero.
 ///
@@ -449,21 +441,17 @@ const LOWEST: i32 = -1074 - 32 * FIRST_BIN as i32;
 pub struct SumDigits(pub [i64; SumDigits::LEN]);
 
 impl SumDigits {
+    /// The digits hold any sum of 2^64 products of two numbers.
+    const DIGITS: usize = 2 * FULL_LIMBS;
+
     /// The number of integers.
-    pub const LEN: usize = DIGITS + 5;
+    pub const LEN: usize = Self::DIGITS + 5;
 
     /// The sum of `xs`.
     pub fn sum(xs: &[f64]) -> Self {
         let mut acc = ReproAcc::new();
         acc.add_slice(xs);
-        let mut all = Self([0; Self::LEN]);
-        all.0[FIRST_BIN..][..REPRO_LIMBS].copy_from_slice(&acc.bins);
-        for (k, seen) in all.0[DIGITS..].iter_mut().enumerate() {
-            // The flags of an accumulator have the same order.
-            *seen = i64::from((acc.flags >> k) & 1);
-        }
-        all.carry();
-        all
+        Self::new(&acc, [0; FULL_LIMBS])
     }
 
     /// The sum of the products `x[i] * y[i]`.
@@ -472,60 +460,32 @@ impl SumDigits {
     /// If the lengths differ.
     pub fn dot(x: &[f64], y: &[f64]) -> Self {
         assert_eq!(x.len(), y.len());
-        let mut all = Self([0; Self::LEN]);
-        in_default(|| {
-            // A product adds less than 2^32 to a digit.
-            for (x, y) in x.chunks(1 << 30).zip(y.chunks(1 << 30)) {
-                for (&x, &y) in x.iter().zip(y) {
-                    all.add_product(x, y);
-                }
-                all.carry();
-            }
-        });
-        all
+        let (acc, others) = in_default(|| exact_products(x, y));
+        Self::new(&acc, others.map_or([0; FULL_LIMBS], |others| *others))
     }
 
-    #[inline(always)]
-    fn add_product(&mut self, x: f64, y: f64) {
-        let ((negative_x, mx, ex), (negative_y, my, ey)) = (decode_f64(x), decode_f64(y));
-        if mx == 0 || my == 0 || !(x.is_finite() && y.is_finite()) {
-            let kind = match x * y {
-                p if p.is_nan() => 0,
-                f64::INFINITY => 1,
-                f64::NEG_INFINITY => 2,
-                p if p.is_sign_positive() => 3,
-                _ => 4,
-            };
-            self.0[DIGITS + kind] = 1;
-            return;
+    /// The sum of `acc` and of the signed integer `words`, which counts for `2^FULL_BASE`.
+    fn new(acc: &ReproAcc, mut words: [u64; FULL_LIMBS]) -> Self {
+        for (k, &bin) in acc.bins.iter().enumerate().filter(|(_, bin)| **bin != 0) {
+            add_shifted(&mut words, i128::from(bin), 1074 + 32 * k);
         }
-        self.0[DIGITS + 3] = 1;
-        let product = u128::from(mx) * u128::from(my);
-        let place = (ex + ey - LOWEST) as usize;
-        let (first, shift) = (place / 32, place % 32);
-        // The product has up to 106 bits, and with the shift up to 137.
-        let (low, high) = (product << shift, product >> (127 - shift) >> 1);
-        let parts = [low, low >> 32, low >> 64, low >> 96, high];
-        let sign = -i64::from(negative_x != negative_y);
-        for (digit, part) in self.0[first..first + 5].iter_mut().zip(parts) {
-            *digit += (i64::from(part as u32) ^ sign) - sign;
+        let mut all = [0; Self::LEN];
+        for (digits, word) in all.as_chunks_mut().0.iter_mut().zip(words) {
+            *digits = [i64::from(word as u32), (word >> 32) as i64];
         }
-    }
-
-    fn carry(&mut self) {
-        let mut carry = 0;
-        for digit in &mut self.0[..DIGITS - 1] {
-            let sum = *digit + carry;
-            *digit = sum & 0xffff_ffff;
-            carry = sum >> 32;
+        // The highest digit has the sign.
+        all[Self::DIGITS - 1] = words[FULL_LIMBS - 1] as i64 >> 32;
+        // The flags of an accumulator have the same order.
+        for (k, seen) in all[Self::DIGITS..].iter_mut().enumerate() {
+            *seen = i64::from((acc.flags >> k) & 1);
         }
-        self.0[DIGITS - 1] += carry;
+        Self(all)
     }
 
     /// The exact sum, rounded once, with the bits of [`repro_sum`] and
     /// [`repro_dot`](crate::repro::repro_dot).
     pub fn rounded(&self) -> f64 {
-        let (digits, seen) = self.0.split_at(DIGITS);
+        let (digits, seen) = self.0.split_at(Self::DIGITS);
         let has = |k: usize| seen[k] != 0;
         if has(0) || (has(1) && has(2)) {
             return f64::from_bits(CANONICAL_NAN_BITS);
@@ -540,14 +500,14 @@ impl SumDigits {
         if !has(3) {
             return if has(4) { -0.0 } else { 0.0 };
         }
-        let mut words = [0; DIGITS / 2];
+        let mut words = [0; FULL_LIMBS];
         let mut carry = 0_i128;
         for (word, &[low, high]) in words.iter_mut().zip(digits.as_chunks().0) {
             carry += i128::from(low) + (i128::from(high) << 32);
             *word = carry as u64;
             carry >>= 64;
         }
-        round_signed(words, LOWEST)
+        round_signed(words, FULL_BASE)
     }
 }
 

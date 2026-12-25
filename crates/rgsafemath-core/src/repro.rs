@@ -1667,37 +1667,34 @@ pub fn repro_dot(x: &[f64], y: &[f64]) -> f64 {
     })
 }
 
+/// The exact sum of the products `x[i] * y[i]`. The second part has those products that the
+/// accumulator cannot hold, as a signed integer in units of `2^FULL_BASE`.
+pub(crate) fn exact_products(
+    x: &[f64],
+    y: &[f64],
+) -> (ReproAcc, Option<alloc::boxed::Box<[u64; FULL_LIMBS]>>) {
+    let mut acc = ReproAcc::new();
+    let mut ext = None;
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512dq")
+        && x.len() >= 8
+    {
+        // Safety: runtime check confirmed AVX-512F and AVX-512DQ.
+        unsafe { repro_dot_avx512(&mut acc, &mut ext, x, y) };
+        return (acc, ext);
+    }
+    for (&x, &y) in x.iter().zip(y) {
+        add_dot_pair_exact(&mut acc, &mut ext, x, y);
+    }
+    (acc, ext)
+}
+
 /// [`repro_dot`] with the accumulator alone.
 #[cold]
 #[inline(never)]
 fn accumulated_dot(x: &[f64], y: &[f64]) -> f64 {
-    let n = x.len();
-    if n == 0 {
-        return 0.0;
-    }
-    let mut acc = ReproAcc::new();
-    let mut ext: Option<alloc::boxed::Box<[u64; FULL_LIMBS]>> = None;
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    let dispatched = if std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512dq")
-        && n >= 8
-    {
-        // Safety: runtime check confirmed AVX-512F and AVX-512DQ.
-        unsafe { repro_dot_avx512(&mut acc, &mut ext, &x[..n], &y[..n]) };
-        true
-    } else {
-        false
-    };
-    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-    let dispatched = false;
-
-    if !dispatched {
-        for i in 0..n {
-            add_dot_pair_exact(&mut acc, &mut ext, x[i], y[i]);
-        }
-    }
-
+    let (mut acc, ext) = exact_products(x, y);
     if let Some(mut full) = ext {
         if (acc.flags & FLAG_HAS_NAN) != 0 {
             return f64::from_bits(CANONICAL_NAN_BITS);

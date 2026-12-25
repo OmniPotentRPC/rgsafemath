@@ -6,6 +6,7 @@ The tables compare v0.10.1 with v0.11.0 on one core.
 The times are in nanoseconds per number, with the speedup in parentheses.
 They are medians of interleaved rounds through the C ABI, with 1024 arguments
 from the given interval.
+v0.11.0 is from 23 December 2026.
 =benchmarks/results/v0.10.1_to_v0.11.0= has the raw tables and says how they
 were measured.
 
@@ -80,8 +81,31 @@ Each is the median of three runs, while other jobs ran on the other cores.
 | =gram_upper_ozaki_ii= | 512x32 | 703 us | |
 
 The rate counts numbers, or products of two numbers.
-=sum2= takes a quarter of the time of the plain sum, and =repro_sum= a third.
-=dot2= takes a third of the time of the plain dot product.
+=sum_plain= and =dot_plain= take one number at a time, from left to right.
+=sum2= takes a quarter of the time of this sum, and =repro_sum= a third.
+=dot2= takes a third of the time of this dot product.
+A plain dot product on vectors is faster than =dot2= as long as the numbers are
+in a cache.
+On one core of an Intel Xeon (family 6, model 207), =dot_plain_simd= takes 0.055
+ns per product for 1000 of them, and =dot2= 0.224 ns.
+For 10^6 products it is 0.53 against 0.61 ns.
+
+=benchmarks/results/xsum_parity_9950x.json= compares =repro_sum= with the two
+functions of =xsum= by Neal @@rst::cite:`nealFastExactSummation2015`@@.
+All three return the same bits.
+The times are in ms for 1000000 numbers on one core of a Ryzen 9 9950X, each the
+shortest of 15 calls, from 18 December 2026:
+
+| Numbers | =repro_sum= | =xsum_large= | =xsum_small= |
+|---------+-------------+--------------+--------------|
+| between 0 and 1 | 0.112 | 0.906 | 1.214 |
+| between -1 and 1 | 0.114 | 0.609 | 1.199 |
+| of size 2^-500 to 2^500 | 0.433 | 0.436 | 1.392 |
+| of size 2^-1000 to 2^1000 | 0.450 | 0.455 | 1.372 |
+| 1e300, 1, -1e300, 1e-300, over and over | 0.492 | 0.498 | 1.524 |
+
+With numbers of very different size, =repro_sum= and =xsum_large= take the same
+time.
 
 * Speed of the Cholesky factor
 
@@ -112,9 +136,10 @@ With ordinary products both are proportional to it.
 The table lists the largest error that a search found, in ULP.
 It is a measurement, not a proved bound.
 
-=scripts/certify/sweep_hard_cases.c= draws binary64 numbers uniformly from the
-bit patterns of an interval, so every binade gets the same share.
-It draws 10^8 to 10^9 numbers from each of 185 intervals.
+The scripts of this section and their results are in =scripts/certify=.
+=sweep_hard_cases.c= draws binary64 numbers uniformly from the bit patterns of
+an interval, so every binade gets the same share.
+It draws 10^8 to 10^9 numbers from each of 193 intervals.
 The intervals end where a kernel changes its algorithm.
 =hard_cases.json= keeps the worst inputs of each kernel.
 
@@ -122,7 +147,7 @@ Two scripts evaluate these inputs and a grid again, against 256-bit =mpmath=:
 =verify_ulp.py= for the elementary kernels and =audit_v020_binary_ulp.py= for
 the special kernels.
 They fail above the stated maximum.
-=tests/certified_hard_cases.rs= repeats the inputs in =cargo test=.
+The test =certified_hard_cases= of =rgsafemath-core= repeats the inputs.
 
 =sweep_statistics.c= searches the functions with two and three arguments.
 It draws 10^7 to 10^8 samples from each of 71 boxes.
@@ -132,7 +157,7 @@ with 256-bit =mpmath=.
 They cover the worst samples of that search, subnormal and huge arguments, the
 neighbours of zeros and poles, and probabilities down to the smallest binary64
 number.
-=tests/statistics_oracle.rs= compares them, and checks identities such as the
+The test =statistics_oracle= compares them, and checks identities such as the
 duplication formula of the gamma function.
 
 | Kernel | Inputs searched | Largest error | Stated maximum |
@@ -279,11 +304,16 @@ values.
 Rust (=rgsafemath_core=), C11 (=rgsafemath.h=), C++20 (=rgsafemath.hpp= with
 =std::span= overloads), and Python (=rgsafemath= with PEP 561 stubs and
 GIL-releasing kernels) export every family of this table.
-The functions of =statistics= and the Cholesky factor are in Rust, C11 and
-C++20.
-The Simpson rule is in Rust.
 Fortran 2008 (=rgsafemath.f90=) uses the same names where bound.
 A cell of =--= marks kernels not wrapped in Fortran.
+
+Other parts of the library are not in every language:
+
+- The functions of =statistics=, the Cholesky factor, the grids, their stencils,
+  and the plain reductions are in Rust, C11 and C++20.
+- =fused_norm_dot= and =place_local= are in Rust and C11.
+- The functions for frames, the batches of distances, and the Simpson rule are
+  in Rust.
 
 | Family | Rust | C11 | C++20 | Fortran 2008 | Python |
 |--------+------+-----+-------+--------------+--------|
@@ -294,33 +324,51 @@ A cell of =--= marks kernels not wrapped in Fortran.
 | Derivative from the value | =erfcx_deriv_slice= | =rgsafemath_erfcx_deriv_slice= | =span= =erfcx_deriv_slice= | =erfcx_deriv_slice= | =erfcx_deriv_slice= |
 | sincospi slice | =sincospi_certified_slice= | =rgsafemath_sincospi_slice= | =span= =sincospi_certified_slice= | =sincospi_certified_slice= | =sincospi_certified_slice= |
 | ReproAcc | =repro_sum= | =rgsafemath_repro_sum= | =span= =repro_sum= | =repro_sum= | =repro_sum= |
-| Ozaki-II | =ozaki2_gemm= | =rgsafemath_ozaki2_gemm= | =ozaki2_gemm= | =ozaki2_dot= | =ozaki2_gemm= |
+| Ozaki-II | =ozaki2_gemm= | =rgsafemath_ozaki2_gemm= | =ozaki2_gemm= | =ozaki2_gemm= | =ozaki2_gemm= |
 | Quadratic | =solve_quadratic_real= | =rgsafemath_solve_quadratic_real= | =solve_quadratic_real= | =solve_quadratic_real= | =solve_quadratic_real= |
 | Angle | =angle_rad= | =rgsafemath_angle_rad= | =span= =angle_rad= | =--= | =angle_rad= |
 | Welford | =welford_stats= | =rgsafemath_welford_variance_pop= | =span= =welford_variance_pop= | =--= | =welford_stats= |
-| Ruiz | =ruiz_equilibrate= | =rgsafemath_ruiz_equilibrate= | =span= =ruiz_equilibrate= | =--= | =ruiz_equilibrate= |
+| Ruiz | =ruiz_equilibrate= | =rgsafemath_ruiz_equilibrate= | =span= =ruiz_equilibrate= | =ruiz_equilibrate= | =ruiz_equilibrate= |
 | MGS2 | =mgs2_reorthogonalize= | =rgsafemath_mgs2_reorthogonalize= | =span= =mgs2_reorthogonalize= | =--= | =mgs2_reorthogonalize= |
 
 * Module summary
+
+The types and functions below are also exported from the root of
+=rgsafemath_core=.
+The functions of =frameops=, =batchgeom= and =binary128= are the exception.
 
 - =rgsafemath_core::eft=: =two_sum=, =fast_two_sum=, =two_prod=, =two_prod_fma=.
   Also =exact_fma_ro=, =Sum2=, =Neumaier=, =sum2=, =dot2=, =sum_k=, =dot_k=.
   Matrix EFTs: =gemv_dot2=, =gemv_dot2_colmajor=, =gemm_dot2=,
   =gemm_dot2_colmajor=, and =csr_dot2_residual=.
+  Loops over one number at a time: =sum_plain=, =dot_plain=,
+  =sum2_seq=, =dot2_seq=, and =dot2_dekker=, which needs no fused multiply-add.
   Runtime sentinel: =verify_no_fp_contraction=.
-- =rgsafemath_core::ozaki=: =OzakiMode=, =OzakiGemm=, =ozaki2_gemm=,
-  =ozaki2_gemm_colmajor=, =ozaki2_gemm_into=,
-  =ozaki2_gemm_into_colmajor=, =ozaki2_dot=, =gram_upper_u64=, =gram_upper_f64=,
-  =gram_upper_f64_simd=, =gram_upper_ozaki_ii=, =u64_values_fit_f64=.
-- =rgsafemath_core::elem=: =ln_reduced=,
-  =ln_certified=, =ln_certified_slice=, =ln_fast=, =ln_fast_slice=,
-  =ln1p_certified=, =log2_certified=, =log10_certified=, =exp_certified=,
-  =exp_certified_slice=, =expm1_certified=, =atan_certified=,
-  =half_minus_atan_over_pi=, =one_minus_sum=.
+  =unit_roundoff= is 2^-53.
+- =rgsafemath_core::ozaki=: =OzakiMode=, =OzakiGemm=, =OzakiError=.
+  Products: =ozaki2_gemm=, =ozaki2_gemm_colmajor=, =ozaki2_dot=.
+  Into a given slice: =ozaki2_gemm_into= and =ozaki2_gemm_into_colmajor=.
+  Gram matrices: =gram_upper_u64=, =gram_upper_f64=,
+  =gram_upper_f64_simd=, =gram_upper_ozaki_ii=, =gram_upper_f32=, and
+  =u64_values_fit_f64=.
+- =rgsafemath_core::elem=: =ln_certified=, =ln_fast=, =ln_reduced=,
+  =ln1p_certified=, =log2_certified=, =log10_certified=.
+  Also =exp_certified=, =expm1_certified=,
+  =atan_certified=, =half_minus_atan_over_pi=, =one_minus_sum=.
+  Slices: =ln_certified_slice=, =ln_fast_slice=, =exp_certified_slice=.
+  In place: =exp_certified_slice_inplace=.
+  More slices: =ln1p_certified_slice=, =expm1_certified_slice=,
+  =atan_certified_slice=.
+  Of the inverse trigonometric functions in =siam=: =atan2_certified_slice=,
+  =asin_certified_slice=, =acos_certified_slice=.
+  These last six have a second form that shares the work between threads, such
+  as =atan_certified_slice_parallel=.
 - =rgsafemath_core::special=: =erfcx_certified= and =erfcx_certified_slice=.
   Its derivative: =erfcx_deriv_certified= and =erfcx_deriv_certified_slice=.
   From the value at hand: =erfcx_deriv= and =erfcx_deriv_slice=.
-  Error functions: =erfc_certified= and =erf_certified=.
+  Error functions: =erf_certified= and =erfc_certified=.
+  Their slices =erf_certified_slice= and =erfc_certified_slice= also have a form
+  that ends in =_parallel=.
   Lambert W: =lambert_w0_certified= and =lambert_wm1_certified=.
   Exponential integrators: =phi1_certified= and =phi1_certified_slice=.
   Also =phi2_certified= and =phi2_certified_slice=.
@@ -338,7 +386,8 @@ A cell of =--= marks kernels not wrapped in Fortran.
   Gamma function: =gamma_inc_certified=.
   Student t distribution: =student_t_sf_certified=, =student_t_cdf_certified=,
   =student_t_quantile_certified=.
-- =rgsafemath_core::simpson=: =simpson_weights_certified=, =simpson_sum_certified=.
+- =rgsafemath_core::simpson=: =simpson_weights_certified=, =simpson_sum_certified=,
+  =SimpsonError=.
 - =rgsafemath_core::frameops=: reductions of frames, which are slices of
   coordinate rows.
   Compensated: =frame_sum=, =frame_mean=, =frame_centroid=, =frame_covariance=,
@@ -352,7 +401,8 @@ A cell of =--= marks kernels not wrapped in Fortran.
   Open cell: =open_dist2_many= and =open_pair_distances=.
   Orthorhombic cell: =dist2_ortho_many=, =dist2_ortho_pairs=, =wrap_ortho_many=.
   General cell: =dist2_wrap_many=, =dist2_wrap_pairs=, =wrap_many=.
-- =rgsafemath_core::spd=: =SpdFactor=, =SpdFactorError=, =StorageOrder=, =proves_positive_definite=.
+- =rgsafemath_core::spd=: =SpdFactor=, =SpdFactorError=, =StorageOrder=.
+  Proof alone: =proves_positive_definite=.
 - =rgsafemath_core::cert=: =gamma=, =ErrorClass=, =Interval=.
   Oracles: =exact_sum_f64= and =exact_dot_f64=.
   Finite =Interval= ops move <= 1 ULP outward: =+=, =-=, =*=, =div_scalar=.
@@ -365,21 +415,52 @@ A cell of =--= marks kernels not wrapped in Fortran.
   =goal_cert_gp_posterior=, =goal_cert_gp_posterior_colmajor=, =goal_cert_pcg_refine=,
   =goal_cert_pcg_refine_colmajor=, =GoalCertResult=, =GoalCertGpBounds=,
   =GoalCertRefineResult=, =GoalCertError=.
-- =rgsafemath_core::centered_crt=: =CenterMode= and =ExactGemmSelect=.
-  Integer CRT: =centered_crt_gemm_i64= and =centered_crt_recommended_mode=.
-  Dispatch: =exact_gemm_dispatch=,
-  =exact_gemm_dispatch_colmajor=, and =output_lattice_exact_gemm=.
-  Both dispatch functions have an =_into= form that writes to a given slice.
-  Residues: =output_lattice_pack_residues=, =output_lattice_mod_add_inplace=.
-  Finalize: =output_lattice_finalize_from_residues=.
+- =rgsafemath_core::centered_crt=: =ExactGemmSelect=, =CenterMode=.
+  Exact binary64 products: =exact_gemm_dispatch= and
+  =exact_gemm_dispatch_colmajor=.
+  Into a given slice:
+  =exact_gemm_dispatch_into= and =exact_gemm_dispatch_colmajor_into=.
+  With the plan of the lattice: =output_lattice_exact_gemm=.
+  Exact integer products:
+  =centered_crt_gemm_i64= and =centered_crt_recommended_mode=.
+  For parts of the inner index: =output_lattice_split_k_partial=, which goes
+  with =merge_output_lattice_partials=.
+  For integers: =centered_crt_split_k_partial= with =merge_split_k_partials=.
+  Plans: =plan_output_lattice= and =plan_output_lattice_with=.
+  Residues: =output_lattice_crt_gemm=, =output_lattice_pack_residues=.
+  Also =output_lattice_mod_add_inplace= and =residue_gemm_mod_u8=.
+  Back to numbers: =output_lattice_finalize_from_residues= and
+  =output_lattice_integer_from_residues=.
+  Results of the lattice: =OutputLatticePlan=, =OutputLatticePacked=,
+  =OutputLatticeSplitKPartial=.
+  Results for integers: =CenteredCrtGemm= and =SplitKPartial=.
+  The moduli are =ODD_LATTICE_MODULI= and =CENTERED_MODULI=.
+- =rgsafemath_core::dispatch=: =BayesianDispatcher=, =DispatchPolicy=,
+  =DispatcherStats=.
+  Its arms and its context: =ExactGemmArm= and =context_features=.
+  The dispatcher of the process: =global_dispatcher_select=,
+  =global_dispatcher_observe=, =global_dispatcher_stats=,
+  =global_dispatcher_reset=, =global_dispatcher_set_policy=.
+- =rgsafemath_core::hwtopo=: =HardwareTopology= and =TopologySource=.
 - =rgsafemath_core::tuned_profiles=: =CpuTunedProfile=, =GpuTunedProfile=,
-  =default_cpu_profile=, =ZEN5_AVX512_PROFILE=, =X86_AVX2_PROFILE=,
-  =ARM_NEON_PROFILE=,
+  =default_cpu_profile=, =runtime_cpu_profile=.
+  Profiles: =ZEN5_AVX512_PROFILE=, =X86_AVX2_PROFILE=, =ARM_NEON_PROFILE=,
   =PORTABLE_PROFILE=, =RTX5070_SM120_PROFILE=, =A100_SM80_PROFILE=.
 - =rgsafemath_core::ordered=: opt-in =OrderedF64=, =OrderedOp=, =OrderedError=
   (logical-position balanced-tree reductions with RGO1 wire format).
+- =rgsafemath_core::eig_cert=: exact residuals and refinement of generalized
+  eigenpairs, and refined solutions of positive definite systems.
+  The section on eigenpairs below names its functions.
+- =rgsafemath_core::binary128=: =Binary128= and =Binary128Opts=, with the
+  choices =Arith=, =Acc=, =Block= and =Tier=.
+  Reductions and products: =sum=, =dot=, =norm2=, =gemv=, =gemm=.
+  Slices: =add_slice=, =sub_slice=, =mul_slice=, =div_slice=,
+  =sqrt_slice=, =fma_slice=.
+  Their error is =Binary128Error=, and =selected_tier= tells the vectors in use.
+  See @@rst::doc:`../howto/binary128`@@.
 - =rgsafemath_core::repro=: 552-byte =no_std=, =#[repr(C)]= =ReproAcc=.
-  It is a signed radix-2^32 superaccumulator.
+  It is a signed radix-2^32 superaccumulator with =REPRO_LIMBS=, that is 67,
+  limbs.
   Canonical quiet NaN is =0x7ff8_0000_0000_0000=.
   =repro_sum= is reproducible finite summation: one nearest-even rounding.
   It is invariant under permutation and partition.
@@ -390,7 +471,8 @@ A cell of =--= marks kernels not wrapped in Fortran.
   The accumulators add up the others.
   There, ordinary products call =two_prod_fma= and then =ReproAcc= (hardware FMA
   under =std=, Veltkamp-Dekker =two_prod= under =no_std=).
-  Products outside =[54, 2046]= use a lazy exact base-2^-2148 accumulator.
+  A product whose biased exponent is outside =[54, 2046]= goes to a lazy exact
+  base-2^-2148 accumulator.
   The band includes subnormals, underflow, overflow, and cancellation.
   Under =no_std= the fast band is tighter.
   Biased operand exponents run from 1 through 2018.
@@ -399,42 +481,58 @@ A cell of =--= marks kernels not wrapped in Fortran.
   Any NaN is the canonical quiet NaN.
   On AVX-512F hosts, =ReproAcc::add_slice= runs an adaptive 2-limb vector pass.
   That handles same-limb streams with signed-mantissa lanes.
-  Mixed-exponent streams (=std=, >= 2048 values left) use 4096 buckets.
-  That bucket pass matches Neal's =xsum_large= parity.
-  Receipt =benchmarks/results/xsum_parity_9950x.json= logs the 2026-12-18 run.
-  Host: Ryzen 9 9950X, =N = 1000000=, one thread, best of 15, Slurm job 49952.
-  All five distributions report =bit_exact= true.
-  The fast path beats both =xsum_large= and =xsum_small= on every distribution.
-  Versus =xsum_large=: =uniform_0_1= 0.1123 ms vs 0.9064 ms (8.07x).
-  =narrow_signed= is 0.1137 ms vs 0.6091 ms (5.36x).
-  =wide_mixed_exp_500= is 0.4333 ms vs 0.4357 ms.
-  =wide_mixed_exp_1000= is 0.4496 ms vs 0.4550 ms.
-  =adversarial_cancel= is 0.4921 ms vs 0.4983 ms.
-  Matching =xsum_small= times are 1.2144, 1.1987, 1.3922, 1.3721, and 1.5239 ms.
-  That yields 3.05x-10.81x over =xsum_small=.
+  Mixed-exponent streams (=std=, >= 2048 values left) use 4096 buckets, one for
+  each sign and exponent.
 - =rgsafemath_core::half=: IEEE-754 =f16= (=binary16=) and =bf16= (=bfloat16=).
-  Covers conversions, compensated sums, and reproducible reductions.
-  Sums: =sum_f16_certified=, =sum_bf16_certified=, =repro_sum_f16=.
-  Also =repro_sum_bf16=, =dot_f16_certified=, and =dot_bf16_certified=.
+  Conversions: =f16_to_f64=, =f64_to_f16=, =bf16_to_f64=, =f64_to_bf16=.
+  Sums: =sum_f16_certified=, =sum_bf16_certified=, =repro_sum_f16=,
+  =repro_sum_bf16=.
+  Dot products: =dot_f16_certified= and =dot_bf16_certified=.
   Matrices: =gemm_f16_certified= and =gemm_bf16_certified=.
-- =rgsafemath_core::siam=: Kahan & SIAM safety primitives (256-bit MPFR audit).
+- =rgsafemath_core::siam=: functions for known traps of binary64 arithmetic.
+  Unit tests take the hard inputs of the literature, such as needle triangles
+  and nearly parallel vectors.
   Scalars: =solve_quadratic_real=, =kahan_triangle_area=, =log1mexp=.
-  Also =log_sinh_positive=, =asinc_certified=, =robust_complex_div=.
+  Also =log_sinh_positive=, =robust_complex_div=, =ldexp_f64=.
+  Inverse trig: =acos_certified=, =asin_certified=,
+  =atan2_certified=, =asinc_certified=, =asinc_deriv_certified=.
   Angles: =angle_rad=, =acute_angle_rad=, and =subspace_angles_rad=.
+  With both norms: =angle_rad_with_norms= and =acute_angle_rad_with_norms=.
   Stats: =WelfordState=, =welford_stats=, and =chan_merge=.
   Polynomials: =comp_horner= and =comp_clenshaw=.
-  Norms and scaling:
-  =blue_norm2= (AVX-512F/AVX2+FMA with Blue fallback), =blue_norm2_rows=, =dot2_rows=,
-  =ruiz_equilibrate=, and =ruiz_equilibrate_colmajor=.
+  Norms:
+  =blue_norm2= (AVX-512F/AVX2+FMA with Blue fallback) and =blue_norm2_rows=.
+  Two norms and a dot product in one pass: =fused_norm_dot= and
+  =fused_norm_dot_parallel=.
+  Scaling: =ruiz_equilibrate= and =ruiz_equilibrate_colmajor=.
+  With a given number of steps:
+  =ruiz_equilibrate_with_iters= and =ruiz_equilibrate_with_iters_colmajor=.
   Orthogonalization: =safe_givens= and =mgs2_reorthogonalize=.
-  Exact sums: =fast_acc_sum=, =exact_sum_sign=, and =fab_sum=.
-- Multi-vendor =Q16.112= CRT engines (Layer 7 audit, v0.5.1 provenance,
-  =integrations/gpu_ozaki/= & =integrations/gpridge/=): CUDA =IMMA=, HIP =MFMA=,
-  Intel AMX (=_tile_dpbssd=), AMD Zen 5 VNNI
-  (=_mm512_dpbusd_epi32=), Cauchy-Schwarz \(L_2\) scaling, Kahan guards, and
-  GPU-resident blocked Cholesky.
-  See @@rst::doc:`../explanation/ozaki_and_hardware`@@ for the full
-  8-architecture benchmark table and hardware instruction matrix.
+  Exact sums: =fast_acc_sum= and =exact_sum_sign=.
+  Blocked sum: =fab_sum=.
+
+These names have no public module of their own:
+
+- Dot products of many rows: =dot2_rows=.
+- Grids: =GridLayout= stores a grid by rows, in tiles, or along a Morton,
+  Hilbert or Peano curve, as =GridOrder= and =VectorLayout= say.
+  Its stencil adds the face neighbors of every cell and subtracts =2 * dim=
+  times the cell.
+  =StencilOptions=, =StencilBody=, =StencilMemory=, =StencilThreads=,
+  =StencilTable= and =Boundary= choose how, and =GridNeighbors= keeps the table
+  of the neighbors.
+  Position of a cell on a curve: =morton2=, =morton3=, =hilbert2=, =hilbert3=,
+  =peano2=, =peano3=.
+  The way back has the suffix =_cell=, as in =hilbert3_cell=.
+- Plain reductions, which do not keep what they round away:
+  =norm2_plain=, =dot_plain_simd=, =angle_rad_plain=.
+  For long vectors: =norm2_plain_walk= and =dot_plain_walk= with =WalkOptions=,
+  =MemoryWalk= and =PrefetchDistance=, and =norm2_plain_par= and
+  =dot_plain_par=.
+  For short ones: =norm2_plain_masked=, =dot_plain_masked=,
+  =norm2_plain_unguarded3=, =dot_plain_unguarded3=.
+  =place_local= asks for memory next to the calling thread.
+  =l1d_bytes= and =l1_stream_elems= tell the size of the L1 cache.
 
 * Systems, HPC, Google Highway, Eigen3, and ML graph benchmarks (v0.4.0)
 

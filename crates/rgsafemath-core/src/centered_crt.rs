@@ -1280,6 +1280,7 @@ fn hi_term(t: &AbsTerm) -> i32 {
 }
 
 /// Products of the first `i` numbers of [`ODD_LATTICE_MODULI`].
+#[cfg(any(feature = "std", test))]
 static ODD_LATTICE_PRODUCTS: [Limbs8; ODD_LATTICE_MODULI.len() + 1] = {
     let mut products = [[0; 8]; ODD_LATTICE_MODULI.len() + 1];
     products[0][0] = 1;
@@ -1301,6 +1302,7 @@ static ODD_LATTICE_PRODUCTS: [Limbs8; ODD_LATTICE_MODULI.len() + 1] = {
 /// Same product test as [`select_output_lattice_moduli`] with the mod-256
 /// channel left off. The low-byte channel is a later gating choice, not a
 /// reason to enter the CRT engine.
+#[cfg(any(feature = "std", test))]
 fn odd_lattice_channel_count(bound: &[u64; 8], saturated: bool, bit_width: u32) -> Option<usize> {
     if saturated || bit_width > 308 {
         return None;

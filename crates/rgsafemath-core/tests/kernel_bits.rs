@@ -131,6 +131,8 @@ fn symmetric(seed: u64, n: usize, coupling: f64, diagonal: impl Fn(usize) -> f64
 }
 
 type Rows = Vec<(&'static str, u64)>;
+/// Rows of coordinates.
+type Points = [[f64; 3]];
 
 fn assert_table(expected: &[(&str, u64)], actual: &Rows) {
     if expected != actual.as_slice() {
@@ -847,6 +849,239 @@ fn functions_of_several_arguments_return_the_recorded_bits() {
         ("student_t_quantile_certified", 0xc3fd_b420_ba9a_32f9),
         ("simpson_weights_certified", 0x86d9_d29e_6db0_751e),
         ("simpson_sum_certified", 0xc390_03c5_ea74_6741),
+    ];
+    assert_table(BITS, &rows);
+}
+
+/// Digest of `f` over pairs of frames with weights. In every second pair, row `n - 1 - i`
+/// cancels row `i` in the sums of the products that have an odd number of `a` or `w`.
+fn over_frames(f: impl Fn(&Points, &Points, &[f64], &mut Digest)) -> u64 {
+    let mut digest = Digest::new();
+    for n in (1..=67).chain([255, 1000]) {
+        let s = 16 * n as u64;
+        let rows = |columns: [Vec<f64>; 3]| -> Vec<[f64; 3]> {
+            (0..n)
+                .map(|i| [columns[0][i], columns[1][i], columns[2][i]])
+                .collect()
+        };
+        let a = rows([1, 2, 3].map(|k| spread_vector(s + k, n, 4)));
+        let b = rows([4, 5, 6].map(|k| spread_vector(s + k, n, 4)));
+        f(&a, &b, &vector(s + 7, n), &mut digest);
+        let a = rows([1, 2, 3].map(|k| mirrored(s + k, n, -1.0)));
+        let b = rows([4, 5, 6].map(|k| mirrored(s + k, n, 1.0)));
+        f(&a, &b, &mirrored(s + 7, n, 1.0), &mut digest);
+        f(&b, &a, &mirrored(s + 7, n, -1.0), &mut digest);
+    }
+    digest.0
+}
+
+#[test]
+fn frame_kernels_return_the_recorded_bits() {
+    use rg::frameops::*;
+    let (ca, cb) = ([0.5, -1.25, 0.1], [3.7, 0.2, -0.9]);
+    let mut rows = Rows::new();
+    let mut row = |name, digest| rows.push((name, digest));
+    row("frame_sum", over_lengths(|x, _, d| d.push(frame_sum(x))));
+    row("frame_mean", over_lengths(|x, _, d| d.push(frame_mean(x))));
+    row(
+        "frame_exact_sum",
+        over_lengths(|x, _, d| d.push(frame_exact_sum(x))),
+    );
+    row(
+        "frame_exact_mean",
+        over_lengths(|x, _, d| d.push(frame_exact_mean(x))),
+    );
+    row(
+        "frame_centroid",
+        over_frames(|a, _, w, d| d.extend(&frame_centroid(a, w))),
+    );
+    row(
+        "frame_exact_centroid",
+        over_frames(|a, _, w, d| d.extend(&frame_exact_centroid(a, w))),
+    );
+    row(
+        "frame_covariance",
+        over_frames(|a, b, w, d| d.extend(frame_covariance(a, b, w).as_flattened())),
+    );
+    row(
+        "frame_centered_covariance",
+        over_frames(|a, b, w, d| {
+            d.extend(frame_centered_covariance(a, b, w, ca, cb).as_flattened());
+        }),
+    );
+    row(
+        "frame_exact_covariance",
+        over_frames(|a, b, w, d| d.extend(frame_exact_covariance(a, b, w).as_flattened())),
+    );
+    row(
+        "frame_kinetic",
+        over_frames(|a, _, w, d| {
+            let masses: Vec<f64> = w.iter().map(|w| w.abs()).collect();
+            d.extend(&[frame_kinetic(&masses, a), frame_kinetic(w, a)]);
+        }),
+    );
+    row(
+        "frame_exact_kinetic",
+        over_frames(|a, _, w, d| d.push(frame_exact_kinetic(w, a))),
+    );
+    row(
+        "frame_rmsd",
+        over_frames(|a, b, _, d| {
+            d.push(frame_rmsd(a, b));
+            // The squares of these leave the range of binary64.
+            let far =
+                |r: &Points| -> Vec<[f64; 3]> { r.iter().map(|r| r.map(|x| x * 1e200)).collect() };
+            d.push(frame_rmsd(&far(a), &far(b)));
+        }),
+    );
+    row(
+        "frame_exact_sqdist",
+        over_frames(|a, b, _, d| d.push(frame_exact_sqdist(a, b))),
+    );
+    row(
+        "frame_kabsch_rotation",
+        over_frames(|a, b, w, d| {
+            let fit = frame_kabsch_rotation(&frame_covariance(a, b, w));
+            d.extend(fit.rotation.as_flattened());
+            d.push(fit.lambda);
+        }),
+    );
+    row(
+        "frame_singular_values",
+        over_frames(|a, b, w, d| d.extend(&frame_singular_values(&frame_covariance(a, b, w)))),
+    );
+    let rotation = [[0.36, 0.48, -0.8], [-0.8, 0.6, 0.0], [0.48, 0.64, 0.6]];
+    row(
+        "frame_rotate",
+        over_frames(|a, _, _, d| {
+            let mut out = vec![[0.0; 3]; a.len()];
+            frame_rotate(a, &rotation, ca, cb, &mut out);
+            d.extend(out.as_flattened());
+        }),
+    );
+
+    const BITS: &[(&str, u64)] = &[
+        ("frame_sum", 0x3b0f_924f_a1c8_7024),
+        ("frame_mean", 0xd79e_af1b_67d9_4308),
+        ("frame_exact_sum", 0x8681_fefa_67e8_45c6),
+        ("frame_exact_mean", 0x7b98_3443_fd3d_0e87),
+        ("frame_centroid", 0x196e_62f6_23c4_48b7),
+        ("frame_exact_centroid", 0xe52a_5938_e91e_ef19),
+        ("frame_covariance", 0x4c77_f9f1_6786_50b6),
+        ("frame_centered_covariance", 0xcff4_9514_b0b2_bf23),
+        ("frame_exact_covariance", 0xebd5_282d_6bae_80c8),
+        ("frame_kinetic", 0xc578_eebc_f91e_6d94),
+        ("frame_exact_kinetic", 0xd008_171a_0896_539e),
+        ("frame_rmsd", 0x5ca4_f8db_4f9b_f4e2),
+        ("frame_exact_sqdist", 0x6f11_14d9_3a66_5b29),
+        ("frame_kabsch_rotation", 0x5b86_cb15_4792_b581),
+        ("frame_singular_values", 0x4b99_f7e3_da46_4833),
+        ("frame_rotate", 0xb3d1_1ce1_67da_b43e),
+    ];
+    assert_table(BITS, &rows);
+}
+
+/// Digest of `f` over batches of points up to a few boxes apart, up to thousands of boxes
+/// apart, and at `k + 1/2` boxes, where two images are equally far.
+fn over_batches(lengths: [f64; 3], f: impl Fn(&Points, &Points, &mut Digest)) -> u64 {
+    let mut digest = Digest::new();
+    for n in (1..=35).chain([64, 257]) {
+        let s = 16 * n as u64;
+        let rows = |seed, spread| -> Vec<[f64; 3]> {
+            let flat = spread_vector(seed, 3 * n, spread);
+            flat.as_chunks().0.to_vec()
+        };
+        let origin = vec![[0.0; 3]; n];
+        f(&rows(s, 1), &rows(s + 1, 3), &mut digest);
+        f(&origin, &rows(s + 2, 5), &mut digest);
+        f(&origin, &rows(s + 3, 14), &mut digest);
+        let mut rng = SplitMix64(s + 4);
+        let mut ties = rows(s + 5, 5);
+        for k in 0..3 * n {
+            if k % 4 != 0 {
+                let boxes = (rng.next() % 40) as f64 - 19.5;
+                ties.as_flattened_mut()[k] = boxes * lengths[k % 3];
+            }
+        }
+        f(&origin, &ties, &mut digest);
+    }
+    digest.0
+}
+
+#[test]
+fn batch_geometry_returns_the_recorded_bits() {
+    use rg::batchgeom::*;
+    let l = [8.0, 7.3, 11.1];
+    let h = [[8.0, 0.4, 0.1], [0.2, 7.0, 0.3], [0.1, 0.2, 9.0]];
+    let hinv = [
+        [0.125_16, -0.007_1, -0.001_1],
+        [-0.003_5, 0.143_3, -0.004_7],
+        [-0.001_3, -0.003_1, 0.111_2],
+    ];
+    let mut rows = Rows::new();
+    let mut row = |name, digest| rows.push((name, digest));
+    let distances = |f: &dyn Fn(&Points, &Points, &mut [f64])| {
+        over_batches(l, |ps, qs, d| {
+            let mut out = vec![0.0; ps.len()];
+            f(ps, qs, &mut out);
+            d.extend(&out);
+        })
+    };
+    let wraps = |f: &dyn Fn(&Points, &mut Points)| {
+        over_batches(l, |_, qs, d| {
+            let mut out = vec![[0.0; 3]; qs.len()];
+            f(qs, &mut out);
+            d.extend(out.as_flattened());
+        })
+    };
+    row(
+        "open_dist2_many",
+        distances(&|ps, qs, out| open_dist2_many(ps[0], qs, out)),
+    );
+    row(
+        "dist2_ortho_many",
+        distances(&|ps, qs, out| dist2_ortho_many(l, ps[0], qs, out)),
+    );
+    row(
+        "dist2_ortho_pairs",
+        distances(&|ps, qs, out| dist2_ortho_pairs(l, ps, qs, out)),
+    );
+    row(
+        "dist2_wrap_many",
+        distances(&|ps, qs, out| dist2_wrap_many(&h, &hinv, ps[0], qs, out)),
+    );
+    row(
+        "dist2_wrap_pairs",
+        distances(&|ps, qs, out| dist2_wrap_pairs(&h, &hinv, ps, qs, out)),
+    );
+    row(
+        "wrap_ortho_many",
+        wraps(&|qs, out| wrap_ortho_many(l, qs, out)),
+    );
+    row("wrap_many", wraps(&|qs, out| wrap_many(&h, &hinv, qs, out)));
+    let matrix = |f: fn(&Points, &mut [f64])| {
+        over_batches(l, |_, qs, d| {
+            let mut out = vec![0.0; qs.len() * qs.len()];
+            f(qs, &mut out);
+            d.extend(&out);
+        })
+    };
+    row("open_pair_distances", matrix(open_pair_distances));
+    row(
+        "short_open_pair_distances",
+        matrix(short_open_pair_distances),
+    );
+
+    const BITS: &[(&str, u64)] = &[
+        ("open_dist2_many", 0xa75d_7c96_6763_ff9a),
+        ("dist2_ortho_many", 0x8b11_981a_8ca3_2cc4),
+        ("dist2_ortho_pairs", 0xaebd_d950_bfa1_92a3),
+        ("dist2_wrap_many", 0x48f0_4646_28e4_6784),
+        ("dist2_wrap_pairs", 0xe867_df76_1c83_bf5a),
+        ("wrap_ortho_many", 0xe6cd_af1e_41dd_8c6a),
+        ("wrap_many", 0x58c3_1d74_3bb1_a0cb),
+        ("open_pair_distances", 0xf133_f8ac_d36b_6c0e),
+        ("short_open_pair_distances", 0xf133_f8ac_d36b_6c0e),
     ];
     assert_table(BITS, &rows);
 }

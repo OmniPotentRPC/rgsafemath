@@ -3,8 +3,8 @@
 """Write docs/llms.txt and docs/llms-full.txt from the Cargo.toml version.
 
 Usage:
-    python3 docs/render_llms.py
-    python3 docs/render_llms.py --check
+    python3 docs/render_index.py
+    python3 docs/render_index.py --check
 """
 
 from __future__ import annotations
@@ -16,21 +16,22 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ci" / "version"))
 import rgsafemath_version as rel  # noqa: E402
 
-LLMS = ROOT / "docs" / "llms.txt"
-LLMS_FULL = ROOT / "docs" / "llms-full.txt"
+INDEX = ROOT / "docs" / "llms.txt"
+INDEX_FULL = ROOT / "docs" / "llms-full.txt"
 
 # Each bullet is one current API group. Both outputs print every bullet.
 SECTIONS: list[tuple[str, list[str]]] = [
     (
         "Rust (`rgsafemath-core`, `no_std + alloc`)",
         [
-            "Modules: `cert`, `centered_crt`, `dispatch`, `eft`, `eig_cert`, `elem`, `exact`, `goal_cert`, `half`, `hwtopo`, `ordered`, `ozaki`, `repro`, `siam`, `simpson`, `spd`, `special`, `statistics`, `tuned_profiles`; `ndarray_ext` (`gemv_dot2_nd`, `gemm_dot2_nd`, `ozaki2_gemm_nd`) with the `ndarray` feature",
+            "Modules: `batchgeom`, `cert`, `centered_crt`, `dispatch`, `eft`, `eig_cert`, `elem`, `exact`, `frameops`, `goal_cert`, `half`, `hwtopo`, `ordered`, `ozaki`, `repro`, `siam`, `simpson`, `spd`, `special`, `statistics`, `tuned_profiles`; `ndarray_ext` (`gemv_dot2_nd`, `gemm_dot2_nd`, `ozaki2_gemm_nd`) with the `ndarray` feature",
             "EFT and SIMD reductions: `two_sum`, `fast_two_sum`, `two_prod`, `two_prod_fma`, `exact_fma_ro`, `unit_roundoff`, `verify_no_fp_contraction`, `Sum2`, `Neumaier`, `sum2`, `sum2_seq`, `sum_plain`, `sum_k`, `dot2`, `dot2_seq`, `dot2_dekker`, `dot_plain`, `dot_k`, `gemv_dot2`, `gemv_dot2_colmajor`, `gemm_dot2`, `gemm_dot2_colmajor`, `gemm_exact_residual`, `gemm_exact_residual_colmajor`, `csr_dot2_residual`",
             "Rank-invariant ReproAcc, opt-in OrderedF64, and half: `ReproAcc` (552B, canonical quiet NaN `0x7ff8000000000000`). `repro_sum` is reproducible finite summation (one nearest-even rounding, permutation and rank invariant). `repro_dot` is a different contract: ordinary products use `two_prod` plus `ReproAcc`; underflow or overflow cancellation uses a lazy base-`2^-2148` accumulator, then that same single rounding and the same canonical NaN. On AVX-512F hosts, `ReproAcc::add_slice` runs an adaptive 2-limb signed-mantissa vector pass for same-limb streams and hands off mixed-exponent streams (`std`, `>= 2048` remaining elements) to a 4096-bucket `xsum_large`-parity pass. `benchmarks/results/xsum_parity_9950x.json` is the 2026-12-18 Snakemake Slurm Ryzen 9 9950X receipt (`N = 1000000`, one thread, best of 15, job 49952): `bit_exact` is true on all five distributions, and the fast path beats both `xsum_large` and `xsum_small` (`uniform_0_1` 0.1123 ms vs 0.9064 ms, 8.07x; `narrow_signed` 0.1137 ms vs 0.6091 ms, 5.36x; `wide_mixed_exp_500` 0.4333 ms vs 0.4357 ms; `wide_mixed_exp_1000` 0.4496 ms vs 0.4550 ms; `adversarial_cancel` 0.4921 ms vs 0.4983 ms; `xsum_small` 1.2144 ms, 1.1987 ms, 1.3922 ms, 1.3721 ms, and 1.5239 ms). `OrderedF64` is the opt-in `RGO1` logical-order wire, not the default reduction. Half: `REPRO_LIMBS`, `f16_to_f64`, `f64_to_f16`, `bf16_to_f64`, `f64_to_bf16`, `sum_f16_certified`, `sum_bf16_certified`, `dot_f16_certified`, `dot_bf16_certified`, `repro_sum_f16`, `repro_sum_bf16`, `gemm_f16_certified`, `gemm_bf16_certified`",
             "Ozaki Scheme II, centered CRT, output-lattice exact GEMM, tuned profiles, and goal certification: `ozaki2_dot`, `ozaki2_gemm`, `ozaki2_gemm_colmajor`, `ozaki2_gemm_into`, `ozaki2_gemm_into_colmajor`, `OzakiGemm`, `OzakiMode`, `OzakiError`, `gram_upper_u64`, `gram_upper_f64`, `gram_upper_f64_simd`, `gram_upper_f32`, `gram_upper_ozaki_ii`, `u64_values_fit_f64`, `OZAKI_II_INT8_MODULI`, `residue_gemm_mod_u8` (AVX-512 VNNI when the host has it), `centered_crt_gemm_i64` (exact integer; six `CenterMode` values Zero, Fp32, Fp64, Mean, MeanFp32, MeanFp64 change the proved radius, not the integer), `centered_crt_recommended_mode`, `exact_gemm_dispatch`, `exact_gemm_dispatch_colmajor` (same nearest-even binary64 across `Auto`, the dense engine `BoundedLimb`, the packed engine `SparsePanel`, `OutputLatticeCrt`, `OutputLatticeLowByte`; centered CRT is not one of these five), `gemm_exact_residual`, `gemm_exact_residual_colmajor` engines `Auto` (lower expected time), `DeferredDense` (dot products), and `SparseOuter` (nonzero entries only), `output_lattice_pack_residues`, `output_lattice_mod_add_inplace`, `output_lattice_finalize_from_residues`, `plan_output_lattice`, `output_lattice_exact_gemm`, `goal_cert_gp_posterior`, `goal_cert_gp_posterior_colmajor` (sharp Loewner posterior from a coarse preconditioner such as Ozaki-II Cholesky; residual is `gemm_exact_residual`, grams are `repro_dot`), `goal_cert_pcg_refine`, `goal_cert_pcg_refine_colmajor` (selective PCG on columns past `(tau_mu, tau_var)`), `GoalCertGpBounds`, `default_cpu_profile`, `CpuTunedProfile`, `GpuTunedProfile` (`integrations/autotune/` is a Kernel Tuner correctness gate. `benchmarks/results/autotune_cpu_9950x.json` is the Ryzen 9 9950X AVX-512F sweep (`avx512f` true, lossy control rejected): largest-n `sum2` 6.18x, `dot2` 2.29x, and verified CPU `ozaki2_crt` 1.38x (`m = n = 96`, `k = 256`, `s = 14`). `ZEN5_AVX512_PROFILE` is that measurement. `benchmarks/results/autotune_gpu_rtx5070.json` is the RTX 5070 (`sm_120`) Kernel Tuner sweep (lossy negative control rejected): Ozaki-II CRT GPU kernel (`s = 14`, `128x128x256`) with 81 verified profiles, winning tile `(BLOCK_M = 32, BLOCK_N = 32, K_CHUNK = 128, CRT_UNROLL = 4)` at `0.724 ms`; GPU `ReproAcc` 67-limb reduction (`N = 65536`) with 24 verified profiles, winning config `(BLOCK_SIZE = 512, ITEMS_PER_THREAD = 4, STAGE_STRATEGY = 0)` at `0.0487 ms`, bit-exact with CPU `repro_sum`. `RTX5070_SM120_PROFILE` in `tuned_profiles.rs` stores both winning configs. `HardwareTopology::detect` (`dlopen` of `libhwloc`, sysfs cache sizes, `compile_time_default` on `no_std`) and `BayesianDispatcher` (`AnalyticalOnly`, `BayesianLcb` default `beta` 0.25, `Thompson`). `benchmarks/results/exact_gemm_9950x.json` is the Ryzen 9 9950X exact-GEMM receipt (`bit_exact: true` on every engine). `ExactGemmSelect::Auto` calls `output_lattice_exact_gemm`. On one core, `dense96x768x96`: `bounded_limbs` 2.20 ms, `gemm_exact_residual` 2.28 ms, `auto` 2.48 ms, `sparse_panel` 3.66 ms, `output_lattice_crt` 12.5 ms. `half_dense96x768x96`: `bounded_limbs` 1.29 ms, `sparse_panel` 1.30 ms, `gemm_exact_residual` 1.31 ms, `auto` 1.56 ms, `output_lattice_crt` 9.19 ms. `sparse_lu_panel96`: `sparse_panel` 0.191 ms, `bounded_limbs` 0.197 ms, `gemm_exact_residual` 0.201 ms, `auto` 0.223 ms, `output_lattice_crt` 5.60 ms. `benchmarks/results/v0.10.1_to_v0.11.0` compares both versions on three CPUs)",
             "Kahan/SIAM (`siam`): `blue_norm2` (single-pass AVX-512F/AVX2+FMA with exact Blue fallback), `blue_norm2_rows`, `angle_rad` and `acute_angle_rad` (single-pass SIMD and zero-allocation subnormal-safe chord fallback), `subspace_angles_rad`, `log1mexp`, `log_sinh_positive`, `acos_certified`, `asin_certified`, `asinc_certified`, `asinc_deriv_certified`, `atan2_certified`, `ldexp_f64`, `ruiz_equilibrate`, `ruiz_equilibrate_colmajor`, `ruiz_equilibrate_with_iters`, `ruiz_equilibrate_with_iters_colmajor`, `solve_quadratic_real`, `kahan_triangle_area`, `WelfordState`, `welford_stats`, `chan_merge`, `comp_horner`, `comp_clenshaw`, `fast_acc_sum`, `exact_sum_sign`, `fab_sum`, `robust_complex_div`, `safe_givens`, `mgs2_reorthogonalize`",
             "Certified symmetric generalized eigenpairs and SPD iterative refinement (`eig_cert`): `sym_gev_exact_residual`, `sym_gev_exact_residual_colmajor`, `sym_gev_exact_rayleigh`, `sym_gev_b_orthonormalize_colmajor`, `sym_gev_subset_refine`, `sym_gev_subset_refine_colmajor`, `sym_gev_subset_refine_block2_colmajor`, `ogita_aishima_sygev_refine`, `ogita_aishima_sygev_refine_colmajor`, `spd_solve_refine`, `spd_solve_refine_colmajor`, `GevRefineReport`, `ExactGevError` (159-bit exact triple-product superaccumulator residual, equilibrated bordered Bunch-Kaufman Newton refinement, Ogita-Aishima RefSyGev, a posteriori Weyl and Kato-Temple bounds)",
             "Elementary and special, scalar and SIMD slices: `exp_certified`, `exp_certified_slice`, `expm1_certified`, `ln_certified`, `ln1p_certified`, `ln_reduced`, `atan_certified`, `half_minus_atan_over_pi`, `one_minus_sum`, `erfcx_certified`, `erfcx_certified_slice`, `erfcx_deriv` (from `x` and `erfcx(x)`), `erfcx_deriv_slice`, `erfc_certified`, `erf_certified`, `lambert_w0_certified`, `lambert_wm1_certified`, `phi1_certified`, `phi1_certified_slice`, `phi2_certified`, `phi2_certified_slice`, `sinpi_certified`, `sinpi_certified_slice`, `cospi_certified`, `cospi_certified_slice`, `sincospi_certified`, `sincospi_certified_slice`, `sinhc_pair_certified`, `log_add_exp_certified`, `log_sum_exp_certified`",
+            "Frames and batches of distances (`frameops`, `batchgeom`), the same bits on every CPU: `frame_sum`, `frame_mean`, `frame_centroid`, `frame_covariance`, `frame_centered_covariance`, `frame_kinetic`, their correctly rounded forms `frame_exact_sum`, `frame_exact_mean`, `frame_exact_centroid`, `frame_exact_covariance`, `frame_exact_kinetic`, `frame_exact_sqdist`, and `frame_rmsd`, `frame_rotate`, `frame_kabsch_rotation`, `frame_singular_values`; `open_dist2_many`, `open_pair_distances`, `dist2_ortho_many`, `dist2_ortho_pairs`, `dist2_wrap_many`, `dist2_wrap_pairs`, `wrap_ortho_many`, `wrap_many`",
             "Statistics (`statistics`): `ln_gamma_certified`, `ln_beta_certified`, `beta_inc_certified`, `normal_cdf_certified`, `normal_sf_certified`, `normal_pdf_certified`, `normal_quantile_certified`, `normal_isf_certified`, `student_t_sf_certified`, `student_t_cdf_certified`, `student_t_quantile_certified`. Simpson (`simpson`): `simpson_weights_certified`, `simpson_sum_certified`, `SimpsonError`. Cholesky factor (`spd`): `SpdFactor` (`factor`, `factor_with_shift`, `factor_with_shifts`, `dimension`, `shift`, `lower`, `forward`, `backward`, `solve`, `log_det`, `inverse`, `cond_one_norm`), `SpdFactorError`, `StorageOrder`, `proves_positive_definite`",
             "Verification: tight 1-ULP outward finite binary64 `Interval` (`+`, `-`, `*`, `div_scalar`, `square`) via AVX-512F embedded rounding when `avx512f` is a compile target and `portable` is off, otherwise the portable residual path, including `no_std`. `benchmarks/results/interval_tight_9950x.json` records 82064 passing exact rational oracle cases on a Ryzen 9 9950X across 5 builds (AVX-512F embedded rounding, portable and `no_std` Dekker residuals, and portable and `no_std` FMA intrinsics); `ErrorClass`, `gamma`, `exact_sum_f64`, `exact_dot_f64`",
         ],
@@ -124,7 +125,7 @@ def _section_lines() -> list[str]:
     return lines
 
 
-def render_llms() -> str:
+def render_index() -> str:
     lines = [
         "# rgsafemath",
         "",
@@ -138,14 +139,14 @@ def render_llms() -> str:
         "- Version: __VERSION__",
         "- Rust crate: `rgsafemath-core` __MAJOR_MINOR__ (C ABI crate `rgsafemath-capi`)",
         "- Python package: `rgsafemath` (PyO3, NumPy, SIMD array kernels, DLPack, PyTorch, JAX)",
-        "- Generated by `docs/render_llms.py` from `Cargo.toml`. Do not edit by hand.",
+        "- Generated by `docs/render_index.py` from `Cargo.toml`. Do not edit by hand.",
         "",
     ]
     lines.extend(_section_lines())
     return _fill("\n".join(lines).rstrip() + "\n")
 
 
-def render_llms_full() -> str:
+def render_index_full() -> str:
     lines = [
         "# rgsafemath -- complete machine-readable reference",
         "",
@@ -153,7 +154,7 @@ def render_llms_full() -> str:
         "",
         "Cargo dependency: `rgsafemath-core = \"__MAJOR_MINOR__\"`. For `no_std + alloc`, set `default-features = false`.",
         "",
-        "Generated by `docs/render_llms.py` from `Cargo.toml`. Edit that script and rerun it. Do not edit this file by hand.",
+        "Generated by `docs/render_index.py` from `Cargo.toml`. Edit that script and rerun it. Do not edit this file by hand.",
         "",
     ]
     lines.extend(_section_lines())
@@ -174,9 +175,9 @@ def render_llms_full() -> str:
 
 def main(argv: list[str]) -> int:
     if argv not in ([], ["--check"], ["--write"]):
-        print("usage: render_llms.py [--write | --check]", file=sys.stderr)
+        print("usage: render_index.py [--write | --check]", file=sys.stderr)
         return 2
-    expected = {LLMS: render_llms(), LLMS_FULL: render_llms_full()}
+    expected = {INDEX: render_index(), INDEX_FULL: render_index_full()}
     if argv == ["--check"]:
         stale = [
             path.name
@@ -185,7 +186,7 @@ def main(argv: list[str]) -> int:
         ]
         if stale:
             print(
-                "stale or missing: " + ", ".join(stale) + "; run python3 docs/render_llms.py",
+                "stale or missing: " + ", ".join(stale) + "; run python3 docs/render_index.py",
                 file=sys.stderr,
             )
             return 1

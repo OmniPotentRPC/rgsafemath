@@ -15,7 +15,7 @@ if [[ "${1:-}" == "--check" ]]; then
   fi
   uvx --from cogapp==3.6.0 cog -I ci/version --check @ci/version/files.txt
   python3 ci/version/sync_versions.py --check
-  python3 docs/render_llms.py --check
+  python3 docs/render_index.py --check
   exit 0
 fi
 
@@ -28,7 +28,7 @@ VERSION="$1"
 python3 ci/version/set_cargo_version.py "$VERSION"
 uvx --from cogapp==3.6.0 cog -I ci/version -r @ci/version/files.txt
 python3 ci/version/sync_versions.py
-python3 docs/render_llms.py
+python3 docs/render_index.py
 if command -v rsvg-convert >/dev/null; then
   rsvg-convert -w 1200 -h 630 branding/logo/og-card.svg -o docs/source/_static/og-card.png
 else

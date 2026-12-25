@@ -310,6 +310,19 @@ A cell of =--= marks kernels not wrapped in Fortran.
   Student t distribution: =student_t_sf_certified=, =student_t_cdf_certified=,
   =student_t_quantile_certified=.
 - =rgsafemath_core::simpson=: =simpson_weights_certified=, =simpson_sum_certified=.
+- =rgsafemath_core::frameops=: reductions of frames, which are slices of
+  coordinate rows.
+  Compensated: =frame_sum=, =frame_mean=, =frame_centroid=, =frame_covariance=,
+  =frame_centered_covariance=, =frame_kinetic=.
+  Correctly rounded: =frame_exact_sum=, =frame_exact_mean=,
+  =frame_exact_centroid=, =frame_exact_covariance=, =frame_exact_kinetic=,
+  =frame_exact_sqdist=.
+  Two frames: =frame_rmsd=, =frame_rotate=, =frame_kabsch_rotation=,
+  =frame_singular_values=.
+- =rgsafemath_core::batchgeom=: squared distances and wraps of many rows.
+  Open cell: =open_dist2_many= and =open_pair_distances=.
+  Orthorhombic cell: =dist2_ortho_many=, =dist2_ortho_pairs=, =wrap_ortho_many=.
+  General cell: =dist2_wrap_many=, =dist2_wrap_pairs=, =wrap_many=.
 - =rgsafemath_core::spd=: =SpdFactor=, =SpdFactorError=, =StorageOrder=, =proves_positive_definite=.
 - =rgsafemath_core::cert=: =gamma=, =ErrorClass=, =Interval=.
   Oracles: =exact_sum_f64= and =exact_dot_f64=.

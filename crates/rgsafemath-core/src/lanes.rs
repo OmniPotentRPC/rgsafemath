@@ -15,6 +15,9 @@ use core::ops::{Add, Div, Mul, Neg, Range, Sub};
 
 use crate::eft::{fma_f64, two_prod_fma};
 
+pub(crate) mod packed;
+pub(crate) mod sum;
+
 /// One binary64 or a vector of them. Arithmetic acts on each lane.
 ///
 /// Methods with a `bits` argument read integer fields from the lowest mantissa bits of
@@ -103,7 +106,7 @@ impl Table32 {
 
 /// `a + b` as an exact sum of the rounded sum and its error (Knuth).
 #[inline(always)]
-pub(crate) fn two_sum<L: Lanes>(a: L, b: L) -> (L, L) {
+pub(crate) fn two_sum<V: Copy + Add<Output = V> + Sub<Output = V>>(a: V, b: V) -> (V, V) {
     let s = a + b;
     let bb = s - a;
     (s, (a - (s - bb)) + (b - bb))
@@ -175,6 +178,98 @@ impl Lanes for f64 {
     #[inline(always)]
     fn scale_by_bits5(self, bits: Self) -> Self {
         f64::from_bits(self.to_bits().wrapping_add((bits.to_bits() >> 5) << 52))
+    }
+}
+
+/// Two vectors side by side, or two numbers. The operations of one half mostly wait for each
+/// other, and those of the other one fill the gaps.
+#[derive(Clone, Copy)]
+pub(crate) struct Pair<V>(V, V);
+
+macro_rules! pair_operators {
+    ($($op:ident $f:ident),*) => {
+        $(impl<V: Lanes> $op for Pair<V> {
+            type Output = Self;
+            #[inline(always)]
+            fn $f(self, b: Self) -> Self {
+                Self(self.0.$f(b.0), self.1.$f(b.1))
+            }
+        })*
+    };
+}
+pair_operators!(Add add, Sub sub, Mul mul, Div div);
+
+impl<V: Lanes> Neg for Pair<V> {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self(-self.0, -self.1)
+    }
+}
+
+impl<V: Lanes> Lanes for Pair<V> {
+    #[inline(always)]
+    fn splat(v: f64) -> Self {
+        Self(V::splat(v), V::splat(v))
+    }
+    #[inline(always)]
+    fn fma(self, b: Self, c: Self) -> Self {
+        Self(self.0.fma(b.0, c.0), self.1.fma(b.1, c.1))
+    }
+    #[inline(always)]
+    fn abs(self) -> Self {
+        Self(self.0.abs(), self.1.abs())
+    }
+    #[inline(always)]
+    fn zero_where_below(self, key: Self, limit: f64) -> Self {
+        Self(
+            self.0.zero_where_below(key.0, limit),
+            self.1.zero_where_below(key.1, limit),
+        )
+    }
+    #[inline(always)]
+    fn sub_bits(self, bits: u64) -> Self {
+        Self(self.0.sub_bits(bits), self.1.sub_bits(bits))
+    }
+    #[inline(always)]
+    fn and(self, b: Self) -> Self {
+        Self(self.0.and(b.0), self.1.and(b.1))
+    }
+    #[inline(always)]
+    fn and_not(self, b: Self) -> Self {
+        Self(self.0.and_not(b.0), self.1.and_not(b.1))
+    }
+    #[inline(always)]
+    fn all_negative(self) -> bool {
+        self.0.and(self.1).all_negative()
+    }
+    #[inline(always)]
+    fn blend(bits: Self, even: Self, odd: Self) -> Self {
+        Self(
+            V::blend(bits.0, even.0, odd.0),
+            V::blend(bits.1, even.1, odd.1),
+        )
+    }
+    #[inline(always)]
+    fn pick(bits: Self, pair: &'static [u64; 2]) -> Self {
+        Self(V::pick(bits.0, pair), V::pick(bits.1, pair))
+    }
+    #[inline(always)]
+    fn negate_by_bit(self, bits: Self, bit: u32) -> Self {
+        Self(
+            self.0.negate_by_bit(bits.0, bit),
+            self.1.negate_by_bit(bits.1, bit),
+        )
+    }
+    #[inline(always)]
+    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
+        let (a_hi, a_lo) = V::lookup32(bits.0, table);
+        let (b_hi, b_lo) = V::lookup32(bits.1, table);
+        (Self(a_hi, b_hi), Self(a_lo, b_lo))
+    }
+    #[inline(always)]
+    fn scale_by_bits5(self, bits: Self) -> Self {
+        Self(self.0.scale_by_bits5(bits.0), self.1.scale_by_bits5(bits.1))
     }
 }
 
@@ -295,24 +390,20 @@ pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub(crate) mod x86 {
-    use super::{Add, Div, Kernel, Lanes, Mul, Neg, Sub, Table32, map_scalar};
+    use super::{Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, map_scalar};
     use core::arch::x86_64::*;
 
-    // Safety of the intrinsics in this module: `Zmm` and `Ymm` are private, and only the
-    // two `#[target_feature]` functions at the end create them.
+    // Safety of the intrinsics in this module: `Zmm` and `Ymm` are private to `lanes`, and
+    // only `#[target_feature]` functions create them, the two at the end and the two of
+    // `packed`.
 
     /// Eight lanes. Needs AVX-512F.
     #[derive(Clone, Copy)]
-    struct Zmm(__m512d);
+    pub(super) struct Zmm(pub(super) __m512d);
 
     /// Four lanes. Needs AVX2 and FMA.
     #[derive(Clone, Copy)]
-    struct Ymm(__m256d);
-
-    /// Two vectors side by side. The operations of one vector mostly wait for each other,
-    /// and those of the other one fill the gaps.
-    #[derive(Clone, Copy)]
-    struct Pair<V>(V, V);
+    pub(super) struct Ymm(pub(super) __m256d);
 
     macro_rules! operators {
         ($V:ident, $($op:ident $f:ident $intrinsic:ident),*) => {
@@ -541,93 +632,6 @@ pub(crate) mod x86 {
     #[inline(always)]
     unsafe fn load_pair(table: &Table32, j: u64) -> __m128d {
         unsafe { _mm_loadu_pd(table.pairs[(j & 31) as usize].as_ptr()) }
-    }
-
-    macro_rules! pair_operators {
-        ($($op:ident $f:ident),*) => {
-            $(impl<V: Lanes> $op for Pair<V> {
-                type Output = Self;
-                #[inline(always)]
-                fn $f(self, b: Self) -> Self {
-                    Self(self.0.$f(b.0), self.1.$f(b.1))
-                }
-            })*
-        };
-    }
-    pair_operators!(Add add, Sub sub, Mul mul, Div div);
-
-    impl<V: Lanes> Neg for Pair<V> {
-        type Output = Self;
-        #[inline(always)]
-        fn neg(self) -> Self {
-            Self(-self.0, -self.1)
-        }
-    }
-
-    impl<V: Lanes> Lanes for Pair<V> {
-        #[inline(always)]
-        fn splat(v: f64) -> Self {
-            Self(V::splat(v), V::splat(v))
-        }
-        #[inline(always)]
-        fn fma(self, b: Self, c: Self) -> Self {
-            Self(self.0.fma(b.0, c.0), self.1.fma(b.1, c.1))
-        }
-        #[inline(always)]
-        fn abs(self) -> Self {
-            Self(self.0.abs(), self.1.abs())
-        }
-        #[inline(always)]
-        fn zero_where_below(self, key: Self, limit: f64) -> Self {
-            Self(
-                self.0.zero_where_below(key.0, limit),
-                self.1.zero_where_below(key.1, limit),
-            )
-        }
-        #[inline(always)]
-        fn sub_bits(self, bits: u64) -> Self {
-            Self(self.0.sub_bits(bits), self.1.sub_bits(bits))
-        }
-        #[inline(always)]
-        fn and(self, b: Self) -> Self {
-            Self(self.0.and(b.0), self.1.and(b.1))
-        }
-        #[inline(always)]
-        fn and_not(self, b: Self) -> Self {
-            Self(self.0.and_not(b.0), self.1.and_not(b.1))
-        }
-        #[inline(always)]
-        fn all_negative(self) -> bool {
-            self.0.and(self.1).all_negative()
-        }
-        #[inline(always)]
-        fn blend(bits: Self, even: Self, odd: Self) -> Self {
-            Self(
-                V::blend(bits.0, even.0, odd.0),
-                V::blend(bits.1, even.1, odd.1),
-            )
-        }
-        #[inline(always)]
-        fn pick(bits: Self, pair: &'static [u64; 2]) -> Self {
-            Self(V::pick(bits.0, pair), V::pick(bits.1, pair))
-        }
-        #[inline(always)]
-        fn negate_by_bit(self, bits: Self, bit: u32) -> Self {
-            Self(
-                self.0.negate_by_bit(bits.0, bit),
-                self.1.negate_by_bit(bits.1, bit),
-            )
-        }
-        #[inline(always)]
-        fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
-            let (a_hi, a_lo) = V::lookup32(bits.0, table);
-            let (b_hi, b_lo) = V::lookup32(bits.1, table);
-            (Self(a_hi, b_hi), Self(a_lo, b_lo))
-        }
-        #[inline(always)]
-        fn scale_by_bits5(self, bits: Self) -> Self {
-            Self(self.0.scale_by_bits5(bits.0), self.1.scale_by_bits5(bits.1))
-        }
     }
 
     trait Vector: Lanes {

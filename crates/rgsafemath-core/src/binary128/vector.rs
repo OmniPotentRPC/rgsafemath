@@ -379,9 +379,11 @@ fn add_product<W: Words>(
     let x_field = W::select(less, c_field, field);
     let y_field = W::select(less, field, c_field);
     y = shift_right(y, x_field - y_field);
-    // The next steps need bit 253 or 254 as the leading bit of `x`, unless `y` is zero.
+    // Unless `y` is zero, the next steps need bit 254 as the leading bit of `x` if that is `c`, and
+    // bit 253 or 254 if it is the product. So `c` must not be subnormal then.
     let alone = (y[0] | y[1] | y[2] | y[3]).is_zero();
-    let sure = W::either(alone, W::splat((1 << 61) - 1).lt(x[3]));
+    let most = W::select(less, W::splat((1 << 62) - 1), W::splat((1 << 61) - 1));
+    let sure = W::either(alone, most.lt(x[3]));
 
     // `y` can only be larger if it is `c`, shifted by one bit or not at all. Then its lowest words
     // are zero.
@@ -600,6 +602,23 @@ mod tests {
         check(Div, [2, 1]);
         check(Sqrt, [2]);
         check(Fma, [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_product_can_be_just_larger_than_a_subnormal_addend() {
+        let a = Binary128::from_bits(0x7fff_ffff_ffff_ffff, 0x1fff_ffff_ffff_ffff);
+        let c = Binary128::from_bits(0x8000_0000_0000_0fff, 0x8000_ffff_ffff_ffff);
+        for isa in Isa::all() {
+            let mut out = [Binary128::ONE; 8];
+            isa.run(Map {
+                operation: Fma,
+                inputs: [&[a; 8], &[a; 8], &[c; 8]],
+                out: &mut out,
+                mode: RoundMode::NearestEven,
+                stream: false,
+            });
+            assert_eq!(out, [Binary128::ZERO; 8], "{isa:?}");
+        }
     }
 
     /// Counts the lanes in which the vector kernels are right.

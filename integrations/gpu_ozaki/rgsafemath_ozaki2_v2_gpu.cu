@@ -1,30 +1,24 @@
-// ============================================================================
-// rgsafemath_ozaki2_v2_gpu.cu
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 //
-// Next-Generation Certified Multi-Precision & Reproducible GPU Linear Algebra
-// Single portable CUDA + HIP source (NVIDIA Blackwell/Ada/Hopper/Turing + AMD CDNA2)
+// C = A B in binary64 or double-double from INT8 matrix products (Ozaki scheme II), for
+// CUDA and HIP. Rows of A and columns of B are scaled by powers of two and rounded to
+// integers. The integers are multiplied modulo s coprime numbers up to 256, and the
+// Chinese remainder theorem gives the exact integer product, which is rounded once.
 //
-// Implements & empirically verifies Theorems 1--4:
-//   Theorem 1  : Zero-FP64-Loop Q16.112 Fixed-Point CRT with Barrett Reduction
-//                + Exact IEEE-754 Bit-Extraction Modular Quantization (supports
-//                FP64 s=10..16 AND Quad/Double-Double s=20..24 with zero int64
-//                overflow, zero %, zero /, zero rint, zero FP64 in the r-loop!)
-//   Theorem 2  : Cauchy-Schwarz Online L2-Scaled Dynamic-Range Certificate s*
-//                (strictly tighter than worst-case L_inf bounds on localized
-//                scientific matrices such as Gaussian-Process RBF kernels!)
-//   Theorem 3  : Cross-Vendor Bit-Exactness Corollary (67M-entry FNV-1a 64-bit
-//                digest of C = A*B is 0-bit identical across Blackwell, Ada,
-//                Turing, Hopper, and AMD MI210!) + Carson-Higham Adaptive
-//                Ozaki-II + ReproAcc Iterative Refinement on ill-conditioned
-//                SPD/GP systems (kappa = 10^2 .. 10^12) vs TF32 / FP32 / FP64
-//   Theorem 4  : Hardware-Aware Roofline & Extended/DD (s=24, <1e-24) GEMM
-//                speedup over software Double-Double GEMM on ALL GPUs
+// Scales: the largest ones for which the Cauchy-Schwarz bound keeps every entry of the
+//   integer product below half the product of the moduli.
+// Bits: they follow from the scales and the exact integers, so no device, tile size or
+//   order of the products changes them.
 //
-// Build (CUDA fatbin: Turing sm_75, Ampere sm_80, Ada sm_89, Hopper sm_90, Blackwell sm_120):
-//   nvcc -O3 -std=c++17 --fmad=false -gencode ... rgsafemath_ozaki2_v2_gpu.cu -o rgsafemath_ozaki2_v2_cuda -lcublas
-// Build (HIP/ROCm CDNA2 gfx90a):
-//   hipcc -O3 -std=c++17 --offload-arch=gfx90a -ffp-contract=off -x hip rgsafemath_ozaki2_v2_gpu.cu -o rgsafemath_ozaki2_v2_hip -lhipblas
-// ============================================================================
+//   nvcc -O3 -std=c++17 --fmad=false -Xcompiler -ffp-contract=off -arch=native \
+//       rgsafemath_ozaki2_v2_gpu.cu -o rgsafemath_ozaki2_v2_cuda -lcublas
+//   hipcc -O3 -std=c++17 --offload-arch=gfx90a -ffp-contract=off -x hip \
+//       rgsafemath_ozaki2_v2_gpu.cu -o rgsafemath_ozaki2_v2_hip -lhipblas
+//
+//   rgsafemath_ozaki2_v2_cuda                        benchmark and guards, as JSON
+//   rgsafemath_ozaki2_v2_cuda --verify               exact comparison on the host
+//   rgsafemath_ozaki2_v2_cuda --sustained N S ITERS  steady load, S = native or s
 
 #include <algorithm>
 #include <climits>
@@ -35,6 +29,8 @@
 #include <cstring>
 #include <type_traits>
 #include <vector>
+
+#include "rgsafemath_ozaki2_host.hpp"
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
 #define RGSM_HIP 1
@@ -97,7 +93,7 @@ using gpuDeviceProp = cudaDeviceProp;
 #endif
 
 // ============================================================================
-// 1. Strict Non-Contracted Double-Double Primitives (used ONLY once outside r-loop)
+// 1. Binary64 and double-double operations without contraction
 // ============================================================================
 __host__ __device__ __forceinline__ double d_add_rn(double a, double b) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
@@ -156,7 +152,7 @@ enum RgsmRoundMode : int {
   RGSM_ROUND_INTERVAL = 4
 };
 
-static constexpr int kScaleNonFinite = INT_MIN;
+static constexpr int kScaleNonFinite = ozaki2_host::kNotFinite;
 
 __host__ __device__ __forceinline__ double d_mul_rn(double a, double b) {
 #if defined(__CUDA_ARCH__)
@@ -218,7 +214,7 @@ __host__ __device__ __forceinline__ DD dd_mul(DD a, DD b) {
 }
 
 // ============================================================================
-// 2. Theorem 1: 24 Pairwise-Coprime Prime-Power Moduli <= 256 & Exact CRT Tables
+// 2. Moduli and the tables of the Chinese remainder theorem
 // ============================================================================
 static constexpr int kMaxModuli = 24;
 static constexpr int kModuliHost[kMaxModuli] = {
@@ -260,7 +256,7 @@ struct CrtShape {
 
 static constexpr int kMaxCrtWords = CrtShape<0>::words;
 
-struct Q112OzakiTables {
+struct CrtTables {
   int s;
   double P_hi;                                // P rounded to binary64
   double log2_P;
@@ -290,8 +286,8 @@ static int mod_inv_i32(int a, int m) {
   return t;
 }
 
-static Q112OzakiTables build_q112_tables(int s) {
-  Q112OzakiTables T{};
+static CrtTables build_crt_tables(int s) {
+  CrtTables T{};
   T.s = s;
   T.log2_P = 0.0;
   DD P_dd = {1.0, 0.0};
@@ -386,12 +382,12 @@ static Q112OzakiTables build_q112_tables(int s) {
   return T;
 }
 
-__constant__ Q112OzakiTables g_q112_const;
+__constant__ CrtTables g_crt;
 
-static inline void upload_q112_const(const Q112OzakiTables &T) {
+static inline void upload_crt_tables(const CrtTables &T) {
   static int cached_s = -1;
   if (cached_s != T.s) {
-    GPU_CHECK(gpuMemcpyToSymbol(g_q112_const, &T, sizeof(Q112OzakiTables)));
+    GPU_CHECK(gpuMemcpyToSymbol(g_crt, &T, sizeof(CrtTables)));
     cached_s = T.s;
   }
 }
@@ -436,10 +432,10 @@ template <int L>
 __device__ __forceinline__ int32_t residue_of_limbs(const int32_t (&limb)[L], int r) {
   int32_t x = limb[0];
   #pragma unroll
-  for (int j = 1; j < L; ++j) x += limb[j] * g_q112_const.pow16[r][j - 1];
-  const int64_t prod = static_cast<int64_t>(x) * static_cast<int32_t>(g_q112_const.inv32[r]);
+  for (int j = 1; j < L; ++j) x += limb[j] * g_crt.pow16[r][j - 1];
+  const int64_t prod = static_cast<int64_t>(x) * static_cast<int32_t>(g_crt.inv32[r]);
   const int32_t q = static_cast<int32_t>((prod + 0x80000000LL) >> 32);
-  return x - q * static_cast<int32_t>(g_q112_const.m[r]);
+  return x - q * static_cast<int32_t>(g_crt.m[r]);
 }
 
 // The residues of four neighbouring entries, stored as one 32-bit word per modulus.
@@ -463,10 +459,10 @@ __device__ __forceinline__ void store_residues(const double (&x)[4], int alpha, 
 }
 
 // ============================================================================
-// 3. Theorem 2: Overflow/Underflow-Free Cauchy-Schwarz L2-Scaled Kernels
-//    Certified shift: ||round(2^a x)||_2 <= 2^a ||x||_2 + 0.5*sqrt(K),
-//    with 2^a ||x||_2 + round_slack < sqrt(P/2). FP32 squares are scaled by
-//    2^{-(exp_raw(max) - 1023)}, not by the frexp exponent.
+// 3. Scales and residues
+//    |round(2^a x)|_2 <= 2^a |x|_2 + sqrt(K) / 2, and a is the largest shift that
+//    keeps this below sqrt(P / 2). The norm comes from binary32 squares in units of
+//    the largest exponent, rounded up.
 // ============================================================================
 __device__ __forceinline__ int certified_cs_alpha(double norm_scaled, int scale_exp, int len,
                                                   double log2_P) {
@@ -751,13 +747,10 @@ __global__ void quantize_BT_v2_kernel(const double *__restrict__ B, const int *_
 }
 
 // ============================================================================
-// 4. Theorem 1: Zero-FP64-Loop Q16.112 Fixed-Point CRT Reconstruction Kernel!
-//    - ZERO FP64 instructions inside the r=0..s-1 loop!
-//    - ZERO integer % or / instructions inside the r=0..s-1 loop!
-//    - ZERO rint() calls (two's-complement 112-bit sign-extension IS frac mod 1)!
-//    - Outputs BOTH FP64 C_hi and optional DD tail C_lo (106-bit Quad/DD mode)!
-//    - Kahan Sec. 2: exact IEEE-754 NaN/Inf fallback (0 overhead on finite entries)
-//    - Kahan Sec. 4/14-15: sheltered-innards RN/RD/RU/RZ & 1-pass [C_down, C_up]
+// 4. Reconstruction
+//    The exact integer product in 32-bit words, rounded once: to nearest, down, up or
+//    to zero, as a double-double pair, or as an interval that holds the exact A B.
+//    Entries in a row or a column with NaN or an infinity are plain binary64 sums.
 // ============================================================================
 __global__ void compute_quant_err_A_kernel(const double *__restrict__ A,
                                            const int *__restrict__ alpha,
@@ -867,23 +860,23 @@ __device__ __forceinline__ void crt_reduce(const int32_t *c, int s, CrtAcc& mag,
   for (int j = 0; j < W; ++j) acc[j] = 0ULL;
   #pragma unroll
   for (int r = 0; r < s; ++r) {
-    uint32_t u = static_cast<uint32_t>(c[r]) + g_q112_const.bias[r];
-    const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(u) * g_q112_const.inv32[r]) >> 32);
-    u -= q * g_q112_const.m[r];
+    uint32_t u = static_cast<uint32_t>(c[r]) + g_crt.bias[r];
+    const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(u) * g_crt.inv32[r]) >> 32);
+    u -= q * g_crt.m[r];
     #pragma unroll
-    for (int j = 0; j < W; ++j) acc[j] += static_cast<uint64_t>(u) * g_q112_const.weight[r][j];
+    for (int j = 0; j < W; ++j) acc[j] += static_cast<uint64_t>(u) * g_crt.weight[r][j];
   }
   // q = floor((V + P/2) / P), or one less.
   uint32_t v[W + 1];
   uint64_t t = 0ULL;
   #pragma unroll
   for (int j = 0; j < W; ++j) {
-    t += acc[j] + g_q112_const.half_P[j];
+    t += acc[j] + g_crt.half_P[j];
     v[j] = static_cast<uint32_t>(t);
     t >>= 32;
   }
   v[W] = static_cast<uint32_t>(t);
-  const int shift = (S_FIXED > 0) ? CrtShape<S_FIXED>::quot_shift : g_q112_const.quot_shift;
+  const int shift = (S_FIXED > 0) ? CrtShape<S_FIXED>::quot_shift : g_crt.quot_shift;
   uint64_t lead = 0ULL;
   #pragma unroll
   for (int j = 0; j < W; ++j) {
@@ -891,31 +884,31 @@ __device__ __forceinline__ void crt_reduce(const int32_t *c, int s, CrtAcc& mag,
   }
   const uint32_t top = static_cast<uint32_t>(lead >> (shift & 31));
   const uint32_t q =
-      static_cast<uint32_t>((static_cast<uint64_t>(top) * g_q112_const.quot_inv) >> 32) >> g_q112_const.quot_post;
+      static_cast<uint32_t>((static_cast<uint64_t>(top) * g_crt.quot_inv) >> 32) >> g_crt.quot_post;
   // D = V - q P in (-P/2, 3 P/2), in two's complement.
   uint32_t d[W];
   t = 0ULL;
   #pragma unroll
   for (int j = 0; j < W; ++j) {
-    t += acc[j] + static_cast<uint64_t>(q) * g_q112_const.neg_P[j];
+    t += acc[j] + static_cast<uint64_t>(q) * g_crt.neg_P[j];
     d[j] = static_cast<uint32_t>(t);
     t >>= 32;
   }
   // The leading words show whether D can be above P/2, which is rare.
   const int64_t d_top = static_cast<int64_t>((static_cast<uint64_t>(d[W - 1]) << 32) | d[W - 2]);
   const int64_t h_top = static_cast<int64_t>(
-      (static_cast<uint64_t>(g_q112_const.half_P[W - 1]) << 32) | g_q112_const.half_P[W - 2]);
+      (static_cast<uint64_t>(g_crt.half_P[W - 1]) << 32) | g_crt.half_P[W - 2]);
   if (d_top >= h_top) {
     uint64_t borrow = 0ULL;
     #pragma unroll
     for (int j = 0; j < W; ++j) {
-      borrow = ((static_cast<uint64_t>(g_q112_const.half_P[j]) - d[j] - borrow) >> 32) & 1ULL;
+      borrow = ((static_cast<uint64_t>(g_crt.half_P[j]) - d[j] - borrow) >> 32) & 1ULL;
     }
     if (borrow) {
       t = 0ULL;
       #pragma unroll
       for (int j = 0; j < W; ++j) {
-        t += static_cast<uint64_t>(d[j]) + g_q112_const.neg_P[j];
+        t += static_cast<uint64_t>(d[j]) + g_crt.neg_P[j];
         d[j] = static_cast<uint32_t>(t);
         t >>= 32;
       }
@@ -1101,7 +1094,7 @@ struct Tile {
 // C_mod holds s planes of tile.rows x tile.cols sums. With lower_only the entries
 // above the diagonal of C stay as they are.
 template <int S_FIXED>
-__global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
+__global__ void reconstruct_kernel(const int32_t *__restrict__ C_mod,
                                             const int *__restrict__ alpha,
                                             const int *__restrict__ beta,
                                             Tile tile, int N, int K,
@@ -1130,7 +1123,6 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
   int a_sh = alpha[row];
   int b_sh = beta[col];
 
-  // Kahan Sec. 2: exact IEEE-754 propagation for any row/col containing NaN or +-Inf
   if (a_sh == kScaleNonFinite || b_sh == kScaleNonFinite) {
     double acc = 0.0;
     if (A_orig && B_orig) {
@@ -1157,7 +1149,7 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
   if (round_mode == RGSM_ROUND_INTERVAL && C_lo != nullptr) {
     double out_hi = 0.0, out_lo = 0.0;
     crt_to_dd(mag, shift, neg, out_hi, out_lo);
-    double rad_scaled = static_cast<double>(s) * 0x1p-104 * g_q112_const.P_hi;
+    double rad_scaled = static_cast<double>(s) * 0x1p-104 * g_crt.P_hi;
     if (norm_a && err_a && norm_b && err_b) {
       double qa = err_a[row] * norm_b[col] + norm_a[row] * err_b[col] + err_a[row] * err_b[col];
       rad_scaled = (rad_scaled + qa) * (1.0 + 1e-13);
@@ -1185,7 +1177,7 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
 }
 
 // ============================================================================
-// 4B. Kahan Sec. 3: 2-Slice Hybrid Ozaki-I + Q16.112 Ozaki-II Split Kernels
+// 5. A = A_hi + A_lo for rows whose entries span more bits than one scale holds
 // ============================================================================
 __global__ void split_A_high_low_kernel(const double *__restrict__ A,
                                         const int *__restrict__ alpha,
@@ -1246,13 +1238,12 @@ __global__ void dd_accum_inplace_kernel(double *__restrict__ acc_hi,
 }
 
 // ============================================================================
-// 5. Batched Strided INT8 Tensor/Matrix Core Ozaki-II v2 Driver
+// 6. Drivers
 // ============================================================================
 
-// C is computed in tiles of at most this size. The INT32 sums of one tile, 29 MB
-// with 14 moduli, are read right after they are written, from the L2 cache of the
-// device, and no other sums are kept.
-static constexpr int kTileRows = 512;
+// C is computed in tiles of at most this size. The INT32 sums of one tile, 44 MB
+// with 14 moduli, are read right after they are written, and no other sums are kept.
+static constexpr int kTileRows = 768;
 static constexpr int kTileCols = 1024;
 
 // Bytes for the residues of rows x K entries, and for the sums of an M x N product.
@@ -1283,14 +1274,14 @@ static dim3 blocks_for(int width, int per_block_x, int height, int per_block_y) 
   return dim3((width + per_block_x - 1) / per_block_x, (height + per_block_y - 1) / per_block_y);
 }
 
-static Q112OzakiTables begin_ozaki2_v2(int K, int s) {
+static CrtTables begin_ozaki2_v2(int K, int s) {
   if (K > 131071 || s < 1 || s > kMaxModuli) {
     fprintf(stderr, "ozaki2_v2: K=%d s=%d outside certified range (K<=131071, 1<=s<=%d)\n",
             K, s, kMaxModuli);
     exit(1);
   }
-  const Q112OzakiTables T = build_q112_tables(s);
-  upload_q112_const(T);
+  const CrtTables T = build_crt_tables(s);
+  upload_crt_tables(T);
   return T;
 }
 
@@ -1336,7 +1327,7 @@ static void run_ozaki2_v2_tiles(blasHandle_t handle, const double *dA, const int
           dC_mod, CUDA_R_32I, tile.cols, planeC, s, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 #endif
       with_moduli(s, [&](auto tag) {
-        crt_q112_reconstruct_kernel<decltype(tag)::value><<<blocks_for(tile.cols, 32, tile.rows, 8), kBlock2d>>>(
+        reconstruct_kernel<decltype(tag)::value><<<blocks_for(tile.cols, 32, tile.rows, 8), kBlock2d>>>(
             dC_mod, d_alpha, op.shift, tile, N, K, s, lower_only, dA, op.b, op.along_k, op.along_n,
             round_mode, d_na, d_ea, d_nb, d_eb, dC_hi, dC_lo);
       });
@@ -1357,7 +1348,7 @@ static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const doub
                                int *d_dr_A = nullptr, int *d_dr_B = nullptr,
                                double *d_na = nullptr, double *d_ea = nullptr,
                                double *d_nb = nullptr, double *d_eb = nullptr) {
-  const Q112OzakiTables T = begin_ozaki2_v2(K, s);
+  const CrtTables T = begin_ozaki2_v2(K, s);
   compute_scales_A_kernel<<<M, 256>>>(dA, M, K, T.log2_P, use_cs_l2, d_alpha, d_cs_A, d_dr_A);
   compute_scales_B_kernel<<<(N + 31) / 32, 32>>>(dB, K, N, T.log2_P, use_cs_l2, d_beta, d_cs_B, d_dr_B);
   if (round_mode == RGSM_ROUND_INTERVAL && d_na && d_ea && d_nb && d_eb) {
@@ -1382,7 +1373,7 @@ static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const doub
 static void run_ozaki2_v2_syrk(blasHandle_t handle, const double *dA, double *dC_hi, double *dC_lo,
                                int N, int K, int s, int use_cs_l2, int *d_alpha,
                                int8_t *dA_mod, int32_t *dC_mod, int round_mode = RGSM_ROUND_RN) {
-  const Q112OzakiTables T = begin_ozaki2_v2(K, s);
+  const CrtTables T = begin_ozaki2_v2(K, s);
   compute_scales_A_kernel<<<N, 256>>>(dA, N, K, T.log2_P, use_cs_l2, d_alpha, nullptr, nullptr);
   with_moduli(s, [&](auto tag) {
     quantize_A_v2_kernel<decltype(tag)::value><<<blocks_for(K, 128, N, 8), kBlock2d>>>(
@@ -1398,7 +1389,7 @@ static void run_ozaki2_v2_hybrid_split_gemm(blasHandle_t handle, const double *d
                                             int s, int use_cs_l2,
                                             int *d_alpha, int *d_beta,
                                             int8_t *dA_mod, int8_t *dBT_mod, int32_t *dC_mod) {
-  Q112OzakiTables T = build_q112_tables(s);
+  CrtTables T = build_crt_tables(s);
   int th = 256;
   size_t totA = static_cast<size_t>(M) * K;
   size_t totB = static_cast<size_t>(K) * N;
@@ -1442,7 +1433,7 @@ static void run_native_dgemm(blasHandle_t handle, const double *dA, const double
 #endif
 }
 
-// Reference software Double-Double GEMM kernel (baseline for Theorem 4 Quad/DD speedup!)
+// The product in double-double arithmetic, as a reference for time and bits.
 __global__ void naive_dd_gemm_tile_kernel(const double *__restrict__ A,
                                           const double *__restrict__ B,
                                           double *__restrict__ C_hi,
@@ -1461,19 +1452,7 @@ __global__ void naive_dd_gemm_tile_kernel(const double *__restrict__ A,
   C_lo[static_cast<size_t>(row) * N + col] = acc.lo;
 }
 
-// Deterministic 64-bit FNV-1a digest over all M*N double bit patterns (Theorem 3 proof!)
-static uint64_t fnv1a_f64_digest(const std::vector<double> &v) {
-  uint64_t h = 14695981039346656037ULL;
-  for (double x : v) {
-    uint64_t bits;
-    std::memcpy(&bits, &x, 8);
-    h ^= bits;
-    h *= 1099511628211ULL;
-  }
-  return h;
-}
-
-// Exact host 67-limb ReproAcc for Carson-Higham IR residual (Theorem 3)
+// Exact sums on the host, in 67 limbs of 32 bits.
 static constexpr int REPRO_LIMBS = 67;
 struct HostReproAcc { int64_t limbs[REPRO_LIMBS]; };
 static inline void repro_zero(HostReproAcc &a) { std::memset(a.limbs, 0, sizeof(a.limbs)); }
@@ -1550,10 +1529,186 @@ static double repro_finalize(const HostReproAcc &in) {
 }
 
 // ============================================================================
-// 6. Main Driver:
-//    --sustained <N> <native|s> <iters>  : sustained steady-state power loop
-//    (default)                           : full Theorems 1-4 JSON receipt
+// 7. Exact comparison on the host
 // ============================================================================
+
+// Entry (i, k) of a test matrix.
+static double test_entry(int kind, int i, uint64_t random) {
+  const double unit = static_cast<double>(static_cast<int64_t>(random >> 11) - (1LL << 52)) * 0x1p-52;
+  const int digit = static_cast<int>(random % 1009);
+  switch (kind) {
+    case 0: return unit;                                            // multiples of 2^-52
+    case 1: return std::ldexp(unit, digit % 81 - 40);               // entries of any size
+    case 2: return std::ldexp(unit, (i % 5 - 2) * 300 + digit % 9); // rows of any size
+    case 3: return std::ldexp(unit, -1040 - digit % 34);            // subnormal numbers
+    case 4: return std::ldexp(1.0, -988 + digit % 10);              // near the binary64 norms
+    case 5: return digit % 7 ? (digit % 2 ? 0.0 : -0.0) : unit;     // zeros of both signs
+    case 6: return digit % 2 ? 1.0 : -1.0;                          // norms at powers of two
+    case 7: return std::ldexp(unit, 512 + digit % 2);               // products that overflow
+    default:                                                        // NaN and infinities
+      return digit > 2 ? unit : (digit == 0 ? NAN : (digit == 1 ? INFINITY : -INFINITY));
+  }
+}
+
+static bool same_value(double x, double y) {
+  return ozaki2_host::bits_of(x) == ozaki2_host::bits_of(y) || (std::isnan(x) && std::isnan(y));
+}
+
+template <class T>
+struct DeviceArray {
+  T *data = nullptr;
+  size_t n;
+  explicit DeviceArray(size_t count) : n(count) { GPU_CHECK(gpuMalloc(&data, n * sizeof(T))); }
+  DeviceArray(const DeviceArray &) = delete;
+  DeviceArray &operator=(const DeviceArray &) = delete;
+  ~DeviceArray() { gpuFree(data); }
+  void set(const std::vector<T> &x) {
+    GPU_CHECK(gpuMemcpy(data, x.data(), x.size() * sizeof(T), gpuMemcpyHostToDevice));
+  }
+  std::vector<T> get() const {
+    std::vector<T> x(n);
+    GPU_CHECK(gpuMemcpy(x.data(), data, n * sizeof(T), gpuMemcpyDeviceToHost));
+    return x;
+  }
+};
+
+// Compares scales and products with exact integers on the host, for shapes at the edges
+// of words, blocks and tiles. Returns the number of values that differ.
+static long verify(blasHandle_t handle) {
+  using ozaki2_host::i128;
+  using ozaki2_host::quantize;
+  using ozaki2_host::round_scaled;
+  using ozaki2_host::scale_shift;
+  long compared = 0, differ = 0;
+  const auto check = [&](double got, double want, const char *what, int kind, int s, int i, int j) {
+    ++compared;
+    if (same_value(got, want)) return;
+    if (differ++ < 10) {
+      std::fprintf(stderr, "%s, matrix %d, s = %d, entry (%d, %d): %a instead of %a\n", what, kind, s, i, j, got, want);
+    }
+  };
+  const struct { int M, N, K; } shapes[] = {
+      {96, 96, 96}, {64, 64, 1000}, {kTileRows + 32, kTileCols + 32, 64}};
+  for (const auto &shape : shapes) {
+    const int M = shape.M, N = shape.N, K = shape.K, L = std::max(M, N);
+    const size_t entries = static_cast<size_t>(L) * L;
+    std::vector<double> A(static_cast<size_t>(M) * K), B(static_cast<size_t>(N) * K), BT(B.size());
+    DeviceArray<double> dA(A.size()), dB(B.size()), dC(entries), dD(entries);
+    DeviceArray<int> d_alpha(L), d_beta(N);
+    DeviceArray<int8_t> dA_mod(residue_bytes(M, K, kMaxModuli)), dB_mod(residue_bytes(N, K, kMaxModuli));
+    DeviceArray<int32_t> dC_mod(sum_bytes(L, L, kMaxModuli) / sizeof(int32_t));
+    for (int kind = 0; kind <= 8; ++kind) {
+      uint64_t rng = 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(kind);
+      const auto next = [&rng] { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+      for (int i = 0; i < M; ++i) {
+        for (int k = 0; k < K; ++k) A[static_cast<size_t>(i) * K + k] = test_entry(kind, i, next());
+      }
+      for (int j = 0; j < N; ++j) {
+        for (int k = 0; k < K; ++k) {
+          // Subnormal rows meet subnormal columns, and columns that make normal products.
+          const double b = std::ldexp(test_entry(kind, j, next()), kind == 3 && j % 2 ? 1060 : 0);
+          BT[static_cast<size_t>(j) * K + k] = B[static_cast<size_t>(k) * N + j] = b;
+        }
+      }
+      dA.set(A);
+      dB.set(B);
+
+      for (int s = 8; s <= 16; ++s) {
+        const double log2_P = ozaki2_host::Tables(s).log2_P;
+        // Row i of X and row j of Y, multiplied exactly and rounded once.
+        std::vector<int64_t> qx(A.size()), qy(B.size());
+        const auto exact = [&](const double *x, const double *y, const int64_t *p, const int64_t *q,
+                               int a, int b, int direction) {
+          if (a == kScaleNonFinite || b == kScaleNonFinite) {
+            double sum = 0.0;
+            for (int k = 0; k < K; ++k) sum = d_add_rn(sum, d_mul_rn(x[k], y[k]));
+            return sum;
+          }
+          i128 sum = 0;
+          for (int k = 0; k < K; ++k) sum += static_cast<i128>(p[k]) * q[k];
+          return round_scaled(sum, a + b, direction == 2 ? (sum < 0 ? 1 : -1) : direction);
+        };
+        const auto quantized = [K](const std::vector<double> &x, const std::vector<int> &shift, int rows,
+                                   std::vector<int64_t> &q) {
+          for (int i = 0; i < rows; ++i) {
+            const size_t row = static_cast<size_t>(i) * K;
+            quantize(&x[row], K, shift[i], &q[row]);
+          }
+        };
+
+        for (int l2 = 0; l2 < 2; ++l2) {
+          const struct { int mode, direction; const char *name; } roundings[] = {
+              {RGSM_ROUND_RN, 0, "gemm"}, {RGSM_ROUND_RD, -1, "gemm down"},
+              {RGSM_ROUND_RU, 1, "gemm up"}, {RGSM_ROUND_RZ, 2, "gemm to zero"}};
+          for (const auto &rounding : roundings) {
+            if (rounding.mode != RGSM_ROUND_RN && (!l2 || M > kTileRows)) continue;
+            run_ozaki2_v2_gemm(handle, dA.data, dB.data, dC.data, nullptr, M, N, K, s, l2, d_alpha.data,
+                               d_beta.data, dA_mod.data, dB_mod.data, dC_mod.data, nullptr, nullptr, rounding.mode);
+            GPU_CHECK(gpuDeviceSynchronize());
+            const std::vector<double> C = dC.get();
+            const std::vector<int> alpha = d_alpha.get(), beta = d_beta.get();
+            quantized(A, alpha, M, qx);
+            quantized(BT, beta, N, qy);
+            for (int i = 0; i < M; ++i) {
+              const size_t x = static_cast<size_t>(i) * K;
+              if (l2) check(alpha[i], scale_shift<256>(&A[x], K, log2_P), "scale of a row", kind, s, i, 0);
+              for (int j = 0; j < N; ++j) {
+                const size_t y = static_cast<size_t>(j) * K;
+                check(C[static_cast<size_t>(i) * N + j],
+                      exact(&A[x], &BT[y], &qx[x], &qy[y], alpha[i], beta[j], rounding.direction),
+                      rounding.name, kind, s, i, j);
+              }
+            }
+            for (int j = 0; j < N && l2; ++j) {
+              check(beta[j], scale_shift<1>(&BT[static_cast<size_t>(j) * K], K, log2_P), "scale of a column", kind, s, 0, j);
+            }
+          }
+        }
+
+        // The lower triangle of A A^T. Entries above the diagonal keep their value.
+        dC.set(std::vector<double>(entries, 7.0));
+        run_ozaki2_v2_syrk(handle, dA.data, dC.data, nullptr, M, K, s, 1, d_alpha.data, dA_mod.data, dC_mod.data);
+        GPU_CHECK(gpuDeviceSynchronize());
+        const std::vector<double> C = dC.get();
+        const std::vector<int> alpha = d_alpha.get();
+        quantized(A, alpha, M, qx);
+        for (int i = 0; i < M; ++i) {
+          for (int j = 0; j < M; ++j) {
+            const size_t x = static_cast<size_t>(i) * K, y = static_cast<size_t>(j) * K;
+            const double want = j > i ? 7.0 : exact(&A[x], &A[y], &qx[x], &qx[y], alpha[i], alpha[j], 0);
+            check(C[static_cast<size_t>(i) * M + j], want, "syrk", kind, s, i, j);
+          }
+        }
+      }
+
+      // With s > 16 the integers hold every bit of these entries, so the double-double
+      // result is the exact sum rounded to two binary64 numbers.
+      if (kind != 0) continue;
+      for (int s : {17, 20, 24}) {
+        run_ozaki2_v2_gemm(handle, dA.data, dB.data, dC.data, dD.data, M, N, K, s, 1, d_alpha.data,
+                           d_beta.data, dA_mod.data, dB_mod.data, dC_mod.data);
+        GPU_CHECK(gpuDeviceSynchronize());
+        const std::vector<double> hi = dC.get(), lo = dD.get();
+        for (int i = 0; i < M; ++i) {
+          for (int j = 0; j < N; ++j) {
+            HostReproAcc acc;
+            repro_zero(acc);
+            for (int k = 0; k < K; ++k) {
+              repro_add_prod(acc, A[static_cast<size_t>(i) * K + k], BT[static_cast<size_t>(j) * K + k]);
+            }
+            const double want = repro_finalize(acc);
+            repro_add(acc, -want);
+            check(hi[static_cast<size_t>(i) * N + j], want, "high part", kind, s, i, j);
+            check(lo[static_cast<size_t>(i) * N + j], repro_finalize(acc), "low part", kind, s, i, j);
+          }
+        }
+      }
+    }
+  }
+  std::printf("{\"verify\": true, \"compared\": %ld, \"differ\": %ld}\n", compared, differ);
+  return differ;
+}
+
 int main(int argc, char **argv) {
   gpuDeviceProp prop;
   GPU_CHECK(gpuGetDeviceProperties(&prop, 0));
@@ -1606,82 +1761,23 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  // Small wraparound check: s = 8, 9, 10, 12, 14 against cuBLAS DGEMM.
-  if (argc >= 2 && std::strcmp(argv[1], "--smoke") == 0) {
-    const int n = 96;
-    const int moduli[] = {8, 9, 10, 12, 14};
-    size_t nn = static_cast<size_t>(n) * n;
-    std::vector<double> hA(nn), hB(nn), hRef(nn), hOz(nn);
-    uint64_t rng = 0xC0FFEE1234ULL;
-    for (size_t i = 0; i < nn; ++i) {
-      rng = rng * 6364136223846793005ULL + 1ULL;
-      hA[i] = static_cast<double>(static_cast<int32_t>(rng >> 33)) * 0x1p-31;
-      rng = rng * 6364136223846793005ULL + 1ULL;
-      hB[i] = static_cast<double>(static_cast<int32_t>(rng >> 33)) * 0x1p-31;
-    }
-    double *dA = nullptr, *dB = nullptr, *dC = nullptr, *dRef = nullptr;
-    int *d_alpha = nullptr, *d_beta = nullptr;
-    int8_t *dA_mod = nullptr, *dBT_mod = nullptr;
-    int32_t *dC_mod = nullptr;
-    GPU_CHECK(gpuMalloc(&dA, nn * sizeof(double)));
-    GPU_CHECK(gpuMalloc(&dB, nn * sizeof(double)));
-    GPU_CHECK(gpuMalloc(&dC, nn * sizeof(double)));
-    GPU_CHECK(gpuMalloc(&dRef, nn * sizeof(double)));
-    GPU_CHECK(gpuMalloc(&d_alpha, n * sizeof(int)));
-    GPU_CHECK(gpuMalloc(&d_beta, n * sizeof(int)));
-    GPU_CHECK(gpuMalloc(&dA_mod, residue_bytes(n, n, 14)));
-    GPU_CHECK(gpuMalloc(&dBT_mod, residue_bytes(n, n, 14)));
-    GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(n, n, 14)));
-    GPU_CHECK(gpuMemcpy(dA, hA.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
-    GPU_CHECK(gpuMemcpy(dB, hB.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
-    run_native_dgemm(handle, dA, dB, dRef, n, n, n);
-    GPU_CHECK(gpuDeviceSynchronize());
-    GPU_CHECK(gpuMemcpy(hRef.data(), dRef, nn * sizeof(double), gpuMemcpyDeviceToHost));
-    int failed = 0;
-    auto check = [&](int s, int use_cs) {
-      run_ozaki2_v2_gemm(handle, dA, dB, dC, nullptr, n, n, n, s, use_cs,
-                         d_alpha, d_beta, dA_mod, dBT_mod, dC_mod);
-      GPU_CHECK(gpuDeviceSynchronize());
-      GPU_CHECK(gpuMemcpy(hOz.data(), dC, nn * sizeof(double), gpuMemcpyDeviceToHost));
-      double max_abs = 0.0, max_ref = 0.0;
-      int nonfinite = 0;
-      for (size_t i = 0; i < nn; ++i) {
-        if (!std::isfinite(hOz[i])) ++nonfinite;
-        double ad = std::fabs(hOz[i] - hRef[i]);
-        if (ad > max_abs) max_abs = ad;
-        double ar = std::fabs(hRef[i]);
-        if (ar > max_ref) max_ref = ar;
-      }
-      double rel = max_abs / std::max(max_ref, 1e-30);
-      double lim = 1e-2;
-      if (s >= 14) lim = 1e-8;
-      else if (s >= 12) lim = 1e-6;
-      else if (s >= 10) lim = 1e-4;
-      int ok = (nonfinite == 0 && rel < lim) ? 1 : 0;
-      if (!ok) failed = 1;
-      std::printf("{\"smoke\":1,\"s\":%d,\"use_cs_l2\":%d,\"max_abs\":%.3e,\"rel\":%.3e,\"lim\":%.3e,\"nonfinite\":%d,\"ok\":%s}\n",
-                  s, use_cs, max_abs, rel, lim, nonfinite, ok ? "true" : "false");
-    };
-    for (int s : moduli) check(s, 1);
-    check(12, 0);
-    return failed ? 1 : 0;
-  }
+  if (argc >= 2 && std::strcmp(argv[1], "--verify") == 0) return verify(handle) ? 1 : 0;
 
+  bool all_ok = true;
   double mem_gb = static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0);
   std::printf("{\n");
-  std::printf("  \"version\": \"ozaki2_v2_q112_cs\",\n");
+  std::printf("  \"version\": \"ozaki2_v2\",\n");
   std::printf("  \"backend\": \"%s\",\n", GPU_BACKEND_NAME);
   std::printf("  \"gpu_name\": \"%s\",\n", prop.name);
   std::printf("  \"sm_count\": %d,\n", prop.multiProcessorCount);
   std::printf("  \"mem_gb\": %.2f,\n", mem_gb);
 
-  // ---- EXPERIMENT 1: Theorem 1 (Q16.112 Fixed-Point CRT + Strided-Batched IMMA) ----
-  // Respect 12 GB GPUs (RTX 5070): run N=8192 only when mem_gb >= 16.0 (or s<=14 on 12 GB)!
+  // Random matrices: times against the binary64 product of the BLAS, and digests.
   std::vector<int> sizes = {1024, 2048, 4096};
   if (mem_gb >= 10.5) sizes.push_back(8192);
   std::vector<int> moduli_list = {10, 12, 14, 16};
 
-  std::printf("  \"theorem1_q112_gemm\": [\n");
+  std::printf("  \"gemm\": [\n");
   bool first = true;
   for (int N : sizes) {
     size_t elems = static_cast<size_t>(N) * N;
@@ -1747,15 +1843,17 @@ int main(int argc, char **argv) {
         ref_sq += hC_ref[i] * hC_ref[i];
       }
       double rel_frob = std::sqrt(err_sq / ref_sq);
-      uint64_t digest = fnv1a_f64_digest(hC_oz);
+      const uint64_t digest = ozaki2_host::digest(hC_oz.data(), elems);
+      const bool digest_ok = ozaki2_host::known_digest(N, s, digest);
+      all_ok = all_ok && digest_ok;
       if (!first) std::printf(",\n");
       first = false;
       std::printf(
           "    {\"N\": %d, \"s\": %d, \"native_ms\": %.3f, \"native_tflops\": %.3f, "
           "\"ozaki2_ms\": %.3f, \"ozaki2_tflops\": %.3f, \"speedup\": %.3f, "
-          "\"rel_frob_err\": %.3e, \"digest_hex\": \"0x%016llx\"}",
+          "\"rel_frob_err\": %.3e, \"digest_hex\": \"0x%016llx\", \"digest_ok\": %s}",
           N, s, ms_ref, tflops_ref, ms_oz, tflops_oz, tflops_oz / tflops_ref,
-          rel_frob, static_cast<unsigned long long>(digest));
+          rel_frob, static_cast<unsigned long long>(digest), digest_ok ? "true" : "false");
     }
     GPU_CHECK(gpuFree(dA)); GPU_CHECK(gpuFree(dB));
     GPU_CHECK(gpuFree(dC_ref)); GPU_CHECK(gpuFree(dC_oz));
@@ -1764,13 +1862,12 @@ int main(int argc, char **argv) {
   }
   std::printf("\n  ],\n");
 
-  // ---- EXPERIMENT 2: Theorem 2 Cauchy-Schwarz L2 vs L_inf on Localized GP RBF Matrix ----
-  // Simulates a real GPRidge / Matern-RBF 3D molecular kernel matrix K_ij = exp(-|x_i-x_j|^2/(2 l^2))
+  // A kernel matrix exp(-(i - j)^2 / 18) with few large entries in each row: scales from
+  // the largest entry against scales from the norm.
   {
     const int N = 2048;
     size_t elems = static_cast<size_t>(N) * N;
     std::vector<double> hK(elems), hC_ref(elems), hC_linf(elems), hC_cs(elems);
-    // 1D/3D localized molecular coordinate kernel (length scale l = 3.0 -> spiky localized rows!)
     for (int i = 0; i < N; ++i) {
       for (int j = 0; j < N; ++j) {
         double d = static_cast<double>(i - j);
@@ -1795,21 +1892,19 @@ int main(int argc, char **argv) {
     run_native_dgemm(handle, dK, dK, dC_ref, N, N, N);
     GPU_CHECK(gpuMemcpy(hC_ref.data(), dC_ref, elems * sizeof(double), gpuMemcpyDeviceToHost));
 
-    std::printf("  \"theorem2_cauchy_schwarz_gp_rbf\": [\n");
+    std::printf("  \"scales_from_norms\": [\n");
     bool f2 = true;
     for (int s : {10, 12, 14}) {
-      // L_inf baseline
       run_ozaki2_v2_gemm(handle, dK, dK, dC_oz, nullptr, N, N, N, s, 0,
                          d_alpha, d_beta, dA_mod, dBT_mod, dC_mod, d_gainA, d_gainB);
       GPU_CHECK(gpuMemcpy(hC_linf.data(), dC_oz, elems * sizeof(double), gpuMemcpyDeviceToHost));
-      // Theorem 2 Cauchy-Schwarz L2 certificate
       run_ozaki2_v2_gemm(handle, dK, dK, dC_oz, nullptr, N, N, N, s, 1,
                          d_alpha, d_beta, dA_mod, dBT_mod, dC_mod, d_gainA, d_gainB);
       GPU_CHECK(gpuMemcpy(hC_cs.data(), dC_oz, elems * sizeof(double), gpuMemcpyDeviceToHost));
       std::vector<double> h_gainA(N);
       GPU_CHECK(gpuMemcpy(h_gainA.data(), d_gainA, N * sizeof(double), gpuMemcpyDeviceToHost));
       double avg_bits_gained = 0.0;
-      for (double g : h_gainA) avg_bits_gained += 2.0 * g; // A + B combined!
+      for (double g : h_gainA) avg_bits_gained += 2.0 * g; // a row of A and a column of B
       avg_bits_gained /= N;
 
       double e_inf = 0.0, e_cs = 0.0, rn = 0.0;
@@ -1834,7 +1929,7 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuFree(dA_mod)); GPU_CHECK(gpuFree(dBT_mod)); GPU_CHECK(gpuFree(dC_mod));
   }
 
-  // ---- EXPERIMENT 3: Theorem 4 Quad/Double-Double (s=24, ~106-bit) GEMM vs Software DD ----
+  // Double-double results with s = 24 against the product in double-double arithmetic.
   {
     const int N = 1024;
     size_t elems = static_cast<size_t>(N) * N;
@@ -1865,7 +1960,6 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuMemcpy(dA, hA.data(), elems * sizeof(double), gpuMemcpyHostToDevice));
     GPU_CHECK(gpuMemcpy(dB, hB.data(), elems * sizeof(double), gpuMemcpyHostToDevice));
 
-    // Software DD baseline
     dim3 blk(16, 16), grd((N + 15) / 16, (N + 15) / 16);
     naive_dd_gemm_tile_kernel<<<grd, blk>>>(dA, dB, dC_dd_hi, dC_dd_lo, N, N, N);
     GPU_CHECK(gpuDeviceSynchronize());
@@ -1876,7 +1970,6 @@ int main(int argc, char **argv) {
     float dd_ms = 0.0f;
     GPU_CHECK(gpuEventElapsedTime(&dd_ms, ev0, ev1));
 
-    // Ozaki-II s=24 Q16.112 DD-GEMM
     run_ozaki2_v2_gemm(handle, dA, dB, dC_oz_hi, dC_oz_lo, N, N, N, 24, 1,
                        d_alpha, d_beta, dA_mod, dBT_mod, dC_mod);
     GPU_CHECK(gpuDeviceSynchronize());
@@ -1909,14 +2002,16 @@ int main(int argc, char **argv) {
     double flops = 2.0 * static_cast<double>(N) * N * N;
     double sw_dd_tflops = (flops / (dd_ms * 1e-3)) * 1e-12;
     double oz24_tflops = (flops / (oz24_ms * 1e-3)) * 1e-12;
-    uint64_t dd_digest = fnv1a_f64_digest(hC_oz_hi) ^ fnv1a_f64_digest(hC_oz_lo);
+    const uint64_t dd_digest = ozaki2_host::digest(hC_oz_hi.data(), elems) ^ ozaki2_host::digest(hC_oz_lo.data(), elems);
+    const bool digest_ok = ozaki2_host::known_digest(N, 24, dd_digest);
+    all_ok = all_ok && digest_ok;
 
-    std::printf("  \"theorem4_quad_dd_s24\": {\n");
+    std::printf("  \"double_double_s24\": {\n");
     std::printf("    \"N\": %d, \"s\": 24, \"sw_dd_ms\": %.3f, \"sw_dd_tflops\": %.4f, "
                 "\"oz24_ms\": %.3f, \"oz24_tflops\": %.4f, \"speedup_over_sw_dd\": %.2f, "
-                "\"rel_frob_vs_106bit_dd\": %.3e, \"digest_hex\": \"0x%016llx\"\n",
+                "\"rel_frob_vs_106bit_dd\": %.3e, \"digest_hex\": \"0x%016llx\", \"digest_ok\": %s\n",
                 N, dd_ms, sw_dd_tflops, oz24_ms, oz24_tflops, dd_ms / oz24_ms,
-                dd_rel_frob, static_cast<unsigned long long>(dd_digest));
+                dd_rel_frob, static_cast<unsigned long long>(dd_digest), digest_ok ? "true" : "false");
     std::printf("  },\n");
 
     GPU_CHECK(gpuFree(dA)); GPU_CHECK(gpuFree(dB));
@@ -1926,12 +2021,11 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuFree(dA_mod)); GPU_CHECK(gpuFree(dBT_mod)); GPU_CHECK(gpuFree(dC_mod));
   }
 
-  // ---- EXPERIMENT 4: Theorem 3 Ill-Conditioned Scientific Gram Matrix (kappa = 1e2..1e12) ----
-  // Compares FP32 vs Ozaki-II s=10 vs Ozaki-II s=14 vs Ozaki-II s=24 on G = X^T X where
-  // X has geometric singular values sigma_k = kappa^(-k/(n-1)) (exact GP/DFT overlap stress test!)
+  // Gram matrices X^T X with condition numbers from 1e2 to 1e12: the smallest eigenvalue
+  // from binary32, binary64, s = 14 and s = 24.
   {
     const int n = 256;
-    std::printf("  \"theorem3_ill_conditioned_gram\": [\n");
+    std::printf("  \"ill_conditioned_gram\": [\n");
     bool f3 = true;
     // Build deterministic orthogonal matrix Q via Householder-like DCT-II
     std::vector<double> Q(n * n);
@@ -1957,18 +2051,18 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(n, n, 24)));
 
     for (double log10_k : {2.0, 4.0, 6.0, 8.0, 10.0, 12.0}) {
-      double kappa_x = std::pow(10.0, 0.5 * log10_k); // kappa(G) = kappa(X)^2 = 10^log10_k!
+      double kappa_x = std::pow(10.0, 0.5 * log10_k); // G = X^T X has its square
       std::vector<double> X(n * n), XT(n * n), G_exact(n * n, 0.0);
       std::vector<double> sig(n);
       for (int i = 0; i < n; ++i) sig[i] = std::pow(kappa_x, -static_cast<double>(i) / (n - 1));
-      // X = diag(sig) * Q => G = X^T X = Q^T diag(sig^2) Q has EXACT eigenvalues sig[i]^2!
+      // X = diag(sig) Q, so G = Q^T diag(sig^2) Q has the eigenvalues sig[i]^2.
       for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
           X[i * n + j] = sig[i] * Q[i * n + j];
           XT[j * n + i] = X[i * n + j];
         }
       }
-      // Exact ReproAcc reference for G = X^T X
+      // G with every entry rounded once.
       for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
           HostReproAcc acc; repro_zero(acc);
@@ -1976,7 +2070,7 @@ int main(int argc, char **argv) {
           G_exact[i * n + j] = repro_finalize(acc);
         }
       }
-      // FP32 Gram matrix (what AI/mixed-precision BLAS computes!)
+      // G in binary32.
       std::vector<double> G_fp32(n * n, 0.0);
       for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
@@ -1985,10 +2079,9 @@ int main(int argc, char **argv) {
           G_fp32[i * n + j] = static_cast<double>(acc);
         }
       }
-      // Cholesky SPD survival check (does Cholesky succeed without non-positive pivot?)
+      // The error of the smallest eigenvalue, and whether G has a Cholesky factor.
       auto check_cholesky_ok = [&](const std::vector<double> &G, double &min_eig_err) -> bool {
-        // Test smallest Rayleigh quotient v_min^T G v_min vs exact sig[n-1]^2!
-        // Since G = Q^T diag(sig^2) Q, the exact smallest eigenvector is row (n-1) of Q!
+        // Row n - 1 of Q is the eigenvector of the smallest eigenvalue, sig[n - 1]^2.
         double rq = 0.0;
         for (int i = 0; i < n; ++i) {
           double row_s = 0.0;
@@ -1997,7 +2090,6 @@ int main(int argc, char **argv) {
         }
         double true_lam = sig[n - 1] * sig[n - 1];
         min_eig_err = std::fabs(rq - true_lam) / true_lam;
-        // Also attempt Cholesky factorization
         std::vector<double> L = G;
         for (int j = 0; j < n; ++j) {
           double s = L[j * n + j];
@@ -2062,13 +2154,7 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuFree(dA_mod)); GPU_CHECK(gpuFree(dBT_mod)); GPU_CHECK(gpuFree(dC_mod));
   }
 
-  // =========================================================================
-  // Kahan Mindless.pdf Verification Suite (§1, §2, §3, §4/§14-15):
-  //   1. Exact NaN / +-Inf propagation (zero silent corruption)
-  //   2. Extreme exponent L2 scaling (1e305 & 1e-315 subnormal, zero Inf/0)
-  //   3. Sheltered-innards RN/RD/RU/RZ & 1-pass [C_down, C_up] interval enclosure
-  //   4. Kahan §3 Intra-Row Dynamic-Range Guard + 2-Slice Hybrid Split (flea+elephant)
-  // =========================================================================
+  // NaN and infinities, extreme scales, intervals, and rows with a wide range of entries.
   {
     const int n = 64;
     size_t nn = static_cast<size_t>(n) * n;
@@ -2092,12 +2178,12 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuMalloc(&dBT_mod, residue_bytes(n, n, 24)));
     GPU_CHECK(gpuMalloc(&dC_mod, sum_bytes(n, n, 24)));
 
-    // --- Test 1: Kahan §2 NaN / +-Inf propagation ---
+    // NaN and infinities propagate as in a binary64 sum.
     std::vector<double> A(nn, 1.0), B(nn, 1.0), C_out(nn), C_out2(nn);
     A[0 * n + 3] = NAN;
     A[1 * n + 5] = INFINITY;
     A[2 * n + 7] = -INFINITY;
-    B[5 * n + 1] = 0.0; // row 1 * col 1 has Inf * 0 = NaN!
+    B[5 * n + 1] = 0.0; // row 1 of A with column 1 of B has the term inf * 0
     GPU_CHECK(gpuMemcpy(dA, A.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
     GPU_CHECK(gpuMemcpy(dB, B.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
     run_ozaki2_v2_gemm(handle, dA, dB, dC, nullptr, n, n, n, 14, 1,
@@ -2109,13 +2195,13 @@ int main(int argc, char **argv) {
                   std::isinf(C_out[2 * n + 0]) && C_out[2 * n + 0] < 0.0 &&
                   std::fabs(C_out[3 * n + 0] - static_cast<double>(n)) < 1e-12;
 
-    // --- Test 2: Kahan §1/§3 Extreme exponent L2 (1e200 * 1e-200 & subnormal 1e-315 * 1e305) ---
+    // Rows and columns with extreme scales, one with subnormal entries.
     std::fill(A.begin(), A.end(), 1e200);
     std::fill(B.begin(), B.end(), 1e-200);
-    // Row 1: subnormal 1e-315 * 1e305 (IEEE subnormal has ~28 bits mantissa; compare vs exact product!)
+    // Row 1 is subnormal: 1e-315 has fewer bits, so the reference is its product.
     const double sub_a = 1e-315, big_b = 1e305;
     for (int k = 0; k < n; ++k) { A[1 * n + k] = sub_a; B[k * n + 1] = big_b; }
-    // Row 2: normal tiny 1e-200 * 1e200
+    // Row 2 is small and normal.
     for (int k = 0; k < n; ++k) { A[2 * n + k] = 1e-200; B[k * n + 2] = 1e200; }
     GPU_CHECK(gpuMemcpy(dA, A.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
     GPU_CHECK(gpuMemcpy(dB, B.data(), nn * sizeof(double), gpuMemcpyHostToDevice));
@@ -2130,7 +2216,7 @@ int main(int argc, char **argv) {
                             std::isfinite(C_out[1 * n + 1]) && err_sub_scale < 1e-14 &&
                             std::isfinite(C_out[2 * n + 2]) && err_lo_scale < 1e-14;
 
-    // --- Test 3: Kahan §4/§14-15 Directed Rounding & 1-Pass Interval Enclosure ---
+    // The interval holds the exact product.
     uint64_t rng = 0xCAFEBABE12345678ULL;
     auto next_u = [&]() -> double {
       rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
@@ -2163,9 +2249,8 @@ int main(int argc, char **argv) {
     }
     bool interval_ok = (enclosed == static_cast<int>(nn));
 
-    // --- Test 4: Kahan §3 Intra-Row Dynamic-Range ("Flea Atop Elephant") + Hybrid Split ---
-    // Row 0 of A: [1e18, -1e18, 1.0, 1.0, ..., 1.0]; Col 0 of B: [1.0, 1.0, 1e-3, 1e-3, ...]
-    // Exact dot product = 1e18 - 1e18 + 62 * 1e-3 = 0.062 (60-bit dynamic range gap: single-slice drops flea to 0!)
+    // The row 1e18, -1e18, 1, 1, ... has more bits than one scale holds with s = 14. The
+    // small entries round to zero there, and the split product keeps them.
     std::fill(A.begin(), A.end(), 0.0);
     std::fill(B.begin(), B.end(), 0.0);
     A[0 * n + 0] = 1e18;  B[0 * n + 0] = 1.0;
@@ -2188,7 +2273,7 @@ int main(int argc, char **argv) {
     double hybrid_split_err = std::fabs(C_out[0] - exact_flea) / exact_flea;
 
     std::printf(
-        "  \"kahan_mindless_guards\": {\n"
+        "  \"guards\": {\n"
         "    \"nan_inf_propagation_ok\": %s,\n"
         "    \"extreme_scale_l2_ok\": %s, \"err_1e200\": %.3e, \"err_subnormal_1e_315\": %.3e,\n"
         "    \"interval_enclosure_ok\": %s, \"enclosed_entries\": %d, \"total_entries\": %d, \"max_rel_width\": %.3e,\n"
@@ -2198,6 +2283,7 @@ int main(int argc, char **argv) {
         extreme_scale_ok ? "true" : "false", err_hi_scale, err_sub_scale,
         interval_ok ? "true" : "false", enclosed, static_cast<int>(nn), max_rel_width,
         dr_row0, single_slice_err, hybrid_split_err);
+    all_ok = all_ok && nan_ok && extreme_scale_ok && interval_ok && hybrid_split_err < 1e-15;
 
     GPU_CHECK(gpuFree(dA)); GPU_CHECK(gpuFree(dB)); GPU_CHECK(gpuFree(dC)); GPU_CHECK(gpuFree(dC2));
     GPU_CHECK(gpuFree(d_na)); GPU_CHECK(gpuFree(d_ea)); GPU_CHECK(gpuFree(d_nb)); GPU_CHECK(gpuFree(d_eb));
@@ -2209,5 +2295,5 @@ int main(int argc, char **argv) {
   GPU_CHECK(gpuEventDestroy(ev0));
   GPU_CHECK(gpuEventDestroy(ev1));
   BLAS_CHECK(blasDestroy(handle));
-  return 0;
+  return all_ok ? 0 : 1;
 }

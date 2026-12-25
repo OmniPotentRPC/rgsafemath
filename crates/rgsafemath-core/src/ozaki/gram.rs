@@ -10,8 +10,12 @@
 //! of 32 bits. This takes four times as many products at once as a fused operation on binary64.
 //!
 //! The running sums do not overflow in a block of [`Plan::pairs`] pairs of rows, which depends on
-//! the largest entry. After a block they are added to the sums of 64 bits. Entries above `2^14`
-//! are split into two bytes, and there are four products of these for one of the entries.
+//! the largest entry. After a block they are added to the sums of 64 bits.
+//!
+//! The instruction takes numbers with a sign, and the products of large entries soon fill 32
+//! bits. If there are entries from `2^13` on, the second factor of a product is split into two
+//! bytes, and `2^15` is subtracted from the first one. The sums of the columns tell what to add
+//! at the end.
 //!
 //! # Panels
 //!
@@ -21,7 +25,7 @@
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 
-use crate::shared::for_rows;
+use crate::shared::{for_rows, threads};
 
 /// Pairwise-coprime INT8-range moduli from Ozaki, Uchino & Imamura (arXiv:2504.08009).
 pub const OZAKI_II_INT8_MODULI: [u32; 16] = [
@@ -60,7 +64,7 @@ const WIDTH: usize = 32;
 /// Most pairs of rows in a block.
 const PAIRS: usize = 128;
 
-/// From so many columns on, threads share the columns and not the rows.
+/// From so many columns on, threads share the columns of a long table as well, and not the rows.
 const MANY_COLUMNS: usize = 512;
 
 /// The units of a pair of rows in a panel. The entry of the first row is in the lower half.
@@ -74,7 +78,8 @@ trait Units: Copy {
     const MANY: bool;
     fn splat(unit: u32) -> Self;
     fn load(from: &Row) -> Self;
-    /// Adds both products of the units of `a` and `b`, whose entries are below `2^15`.
+    /// Adds both products of the units of `a` and `b`, which are pairs of numbers with a sign. The
+    /// sums are those modulo `2^32`.
     fn add_products(self, a: Self, b: Self) -> Self;
     fn row(self) -> Row;
 }
@@ -91,9 +96,10 @@ impl Units for Row {
     }
     #[inline(always)]
     fn add_products(mut self, a: Self, b: Self) -> Self {
+        let entry = |unit: u32, place| i32::from((unit >> place) as i16);
         for ((sum, a), b) in self.0.iter_mut().zip(a.0).zip(b.0) {
-            let two = (a & 0xffff) * (b & 0xffff) + (a >> 16) * (b >> 16);
-            *sum = sum.wrapping_add(two);
+            let two = entry(a, 0) * entry(b, 0) + entry(a, 16) * entry(b, 16);
+            *sum = sum.wrapping_add_signed(two);
         }
         self
     }
@@ -130,12 +136,21 @@ fn dispatch(task: impl Task) {
     task.run::<Row>();
 }
 
+/// What the panels have of an entry. Some of its bits are flipped, and `mask` keeps those from the
+/// place `shift` on.
+#[derive(Clone, Copy)]
+struct Part {
+    flip: u16,
+    shift: u32,
+    mask: u16,
+}
+
 /// How the entries of a table become units.
 #[derive(Clone, Copy)]
 struct Plan {
     cols: usize,
-    /// The place of the lowest bit of each part of an entry, and the bits that it has.
-    parts: &'static [(u32, u16)],
+    /// Whether there are entries from `2^13` on.
+    large: bool,
     /// Most pairs of rows in a block.
     pairs: usize,
 }
@@ -144,24 +159,51 @@ impl Plan {
     fn new(rows: &[u16], cols: usize) -> Self {
         // As many bits as the largest entry has.
         let bits = 16 - rows.iter().fold(0_u16, |all, x| all | x).leading_zeros();
-        let (parts, pairs): (&[_], _) = match bits {
-            // The products of a pair are below `2^(2 bits + 1)`, and all of them below `2^32`.
-            0..=12 => (&[(0, u16::MAX)], PAIRS),
-            13..=14 => (&[(0, u16::MAX)], 1 << (31 - 2 * bits)),
-            _ => (&[(0, 0xff), (8, 0xff)], PAIRS),
+        let large = bits > 13;
+        let pairs = if large {
+            // The magnitudes of both products are below `2^24`, and a sum has a sign.
+            PAIRS
+        } else {
+            // Both products are below `2^(2 bits + 1)` together.
+            PAIRS.min(1 << (31 - 2 * bits))
         };
-        Self { cols, parts, pairs }
+        Self { cols, large, pairs }
+    }
+
+    /// The parts of an entry that a block has panels for. The first factor of all products is in
+    /// those of the first part.
+    fn parts(&self) -> &'static [Part] {
+        const fn part(flip: u16, shift: u32, mask: u16) -> Part {
+            Part { flip, shift, mask }
+        }
+        const SMALL: [Part; 1] = [part(0, 0, u16::MAX)];
+        const LARGE: [Part; 3] = [
+            part(1 << 15, 0, u16::MAX),
+            part(0, 0, 0xff),
+            part(0, 8, 0xff),
+        ];
+        if self.large { &LARGE } else { &SMALL }
+    }
+
+    /// The parts that are an entry together: the index of each one, and its place.
+    fn whole(&self) -> &'static [(usize, u32)] {
+        if self.large {
+            &[(1, 0), (2, 8)]
+        } else {
+            &[(0, 0)]
+        }
     }
 
     fn panels(&self) -> usize {
         self.cols.div_ceil(WIDTH)
     }
 
-    /// Nanoseconds that one core is expected to take for so many rows.
+    /// Nanoseconds that one core of a Xeon with AVX-512 is expected to take for so many rows.
     fn ns(&self, rows: usize) -> f64 {
-        let products = self.cols as f64 * (self.cols + WIDTH) as f64 / 2.0;
-        let parts = (self.parts.len() * self.parts.len()) as f64;
-        rows as f64 * parts * products * if self.pairs < PAIRS { 0.02 } else { 0.01 }
+        let cols = self.cols as f64;
+        let entry = if self.large { 0.9 } else { 0.3 };
+        let product = if self.large { 0.02 } else { 0.01 };
+        rows as f64 * (entry + product * cols / 2.0) * (cols + WIDTH as f64)
     }
 
     /// Adds all products of the columns of `rows` on and above the diagonal to `gram`, and the
@@ -174,8 +216,8 @@ impl Plan {
         units: &mut Vec<Row>,
         shared: bool,
     ) {
-        let pairs = rows.len().div_ceil(2 * self.cols);
-        units.resize(self.parts.len() * self.panels() * pairs, Row([0; WIDTH]));
+        let (parts, pairs) = (self.parts(), rows.len().div_ceil(2 * self.cols));
+        units.resize(parts.len() * self.panels() * pairs, Row([0; WIDTH]));
         let mut ns = [4.0 * units.len() as f64, self.ns(2 * pairs)];
         if !shared {
             ns = [0.0; 2];
@@ -190,7 +232,7 @@ impl Plan {
                     rows,
                     cols: self.cols,
                     first: i % self.panels() * WIDTH,
-                    part: self.parts[i / self.panels()],
+                    part: parts[i / self.panels()],
                     panel,
                 });
             },
@@ -211,6 +253,63 @@ impl Plan {
         );
         dispatch(Sums { block, sums });
     }
+
+    /// Adds the products and the entries of any number of rows.
+    fn add_all(&self, rows: &[u16], (gram, sums): (&mut [u64], &mut [u64]), shared: bool) {
+        let mut units = Vec::new();
+        for rows in rows.chunks(2 * self.pairs * self.cols) {
+            self.add(rows, (&mut *gram, &mut *sums), &mut units, shared);
+        }
+    }
+
+    /// The same, with threads that take some rows each.
+    #[cfg(feature = "par")]
+    fn add_by_rows(&self, rows: &[u16], (gram, sums): (&mut [u64], &mut [u64]), some: usize) {
+        use std::sync::{Mutex, PoisonError};
+
+        /// The sums of a thread, which adds them to those of all others at its end.
+        struct Own<'a, 'b> {
+            gram: Vec<u64>,
+            sums: Vec<u64>,
+            all: &'a Mutex<(&'b mut [u64], &'b mut [u64])>,
+        }
+
+        impl Drop for Own<'_, '_> {
+            fn drop(&mut self) {
+                let cols = self.sums.len();
+                let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
+                let (gram, sums) = &mut *all;
+                add_to(sums, &self.sums);
+                let rows = gram
+                    .chunks_exact_mut(cols)
+                    .zip(self.gram.chunks_exact(cols));
+                for (i, (all, own)) in rows.enumerate() {
+                    add_to(&mut all[i..], &own[i..]);
+                }
+            }
+        }
+
+        let ns = self.ns(rows.len() / self.cols);
+        let all = Mutex::new((gram, sums));
+        let init = || Own {
+            gram: vec![0; self.cols * self.cols],
+            sums: vec![0; self.cols],
+            all: &all,
+        };
+        let len = some * self.cols;
+        let mut tasks = vec![(); rows.len().div_ceil(len)];
+        for_rows(&mut tasks, 1, ns, init, |own, i, _| {
+            let rows = &rows[i * len..rows.len().min((i + 1) * len)];
+            self.add_all(rows, (&mut own.gram, &mut own.sums), false);
+        });
+    }
+}
+
+/// Adds numbers modulo `2^64`.
+fn add_to(sums: &mut [u64], numbers: &[u64]) {
+    for (sum, &x) in sums.iter_mut().zip(numbers) {
+        *sum = sum.wrapping_add(x);
+    }
 }
 
 /// Stores one part of the entries in a panel.
@@ -219,7 +318,7 @@ struct Pack<'a> {
     cols: usize,
     /// The first column of the panel.
     first: usize,
-    part: (u32, u16),
+    part: Part,
     panel: &'a mut [Row],
 }
 
@@ -230,16 +329,17 @@ impl Task for Pack<'_> {
             rows,
             cols,
             first,
-            part: (shift, bits),
+            part: Part { flip, shift, mask },
             panel,
         } = self;
         for (units, two) in panel.iter_mut().zip(rows.chunks(2 * cols)) {
             *units = Row([0; WIDTH]);
-            // The last row can be short, or missing.
+            // The last row can be short, or missing. Zeros are in its place, and a product has
+            // one as its second factor if it has one as its first.
             for (row, place) in two.chunks(cols).zip([0, 16]) {
                 let entries = row.get(first..).unwrap_or_default();
                 for (unit, x) in units.0.iter_mut().zip(entries) {
-                    *unit |= u32::from((x >> shift) & bits) << place;
+                    *unit |= u32::from(((x ^ flip) >> shift) & mask) << place;
                 }
             }
         }
@@ -289,22 +389,25 @@ impl Products<'_> {
     #[inline(always)]
     fn tiles<V: Units, const R: usize>(self) {
         let Self { block, panel, gram } = self;
-        let (cols, parts) = (block.plan.cols, block.plan.parts);
+        let Plan { cols, large, .. } = *block.plan;
+        let a = block.panel(0, panel);
         for other in panel..block.plan.panels() {
             let (start, end) = (other * WIDTH, cols.min((other + 1) * WIDTH));
-            for (i, (shift_a, _)) in parts.iter().enumerate() {
-                for (j, (shift_b, _)) in parts.iter().enumerate() {
-                    let (a, b) = (block.panel(i, panel), block.panel(j, other));
-                    for (at, gram) in gram.chunks_mut(R * cols).enumerate() {
-                        let sums = tile::<V, R>(a, at * R, b);
-                        for (r, (gram, sums)) in gram.chunks_exact_mut(cols).zip(&sums).enumerate()
-                        {
-                            // Below the diagonal there is nothing.
-                            let from = start.max(panel * WIDTH + at * R + r);
-                            let sums = &sums.0[from - start..];
-                            for (entry, &sum) in gram[from..end].iter_mut().zip(sums) {
-                                *entry += u64::from(sum) << (shift_a + shift_b);
-                            }
+            for &(part, place) in block.plan.whole() {
+                let b = block.panel(part, other);
+                for (at, gram) in gram.chunks_mut(R * cols).enumerate() {
+                    let sums = tile::<V, R>(a, at * R, b);
+                    for (r, (gram, sums)) in gram.chunks_exact_mut(cols).zip(&sums).enumerate() {
+                        // Below the diagonal there is nothing.
+                        let from = start.max(panel * WIDTH + at * R + r);
+                        let sums = &sums.0[from - start..];
+                        for (entry, &sum) in gram[from..end].iter_mut().zip(sums) {
+                            let sum = if large {
+                                i64::from(sum as i32) as u64
+                            } else {
+                                u64::from(sum)
+                            };
+                            *entry = entry.wrapping_add(sum << place);
                         }
                     }
                 }
@@ -334,15 +437,15 @@ impl Task for Sums<'_> {
     #[inline(always)]
     fn run<V: Units>(self) {
         let Self { block, sums } = self;
-        for (i, (shift, _)) in block.plan.parts.iter().enumerate() {
+        for &(part, place) in block.plan.whole() {
             for (panel, sums) in sums.chunks_mut(WIDTH).enumerate() {
                 let mut sum = V::splat(0);
-                for units in block.panel(i, panel) {
+                for units in block.panel(part, panel) {
                     // Both entries times one.
                     sum = sum.add_products(V::splat(0x0001_0001), V::load(units));
                 }
                 for (all, sum) in sums.iter_mut().zip(sum.row().0) {
-                    *all += u64::from(sum) << shift;
+                    *all += u64::from(sum) << place;
                 }
             }
         }
@@ -361,64 +464,26 @@ fn gram_upper(rows: &[u16], cols: usize) -> (Vec<u64>, Vec<u64>) {
         return (gram, sums);
     }
     let plan = Plan::new(rows, cols);
-    #[cfg(feature = "par")]
-    if cols < MANY_COLUMNS && crate::shared::threads(plan.ns(rows.len() / cols)) > 1 {
-        by_rows(&plan, rows, (&mut gram, &mut sums));
-        return (gram, sums);
+    // A thread with sums of its own takes about 2.5 ns for each of them. Its rows have to take
+    // longer, and there have to be enough of them for some threads.
+    let least = 2.5 * (cols * cols) as f64 / plan.ns(1);
+    let some = (least as usize + 1).next_multiple_of(2 * plan.pairs);
+    let count = rows.len() / cols;
+    if cols < MANY_COLUMNS && count >= 4 * some && threads(plan.ns(count)) > 1 {
+        #[cfg(feature = "par")]
+        plan.add_by_rows(rows, (&mut gram, &mut sums), some);
+    } else {
+        plan.add_all(rows, (&mut gram, &mut sums), true);
     }
-    let (mut units, shared) = (Vec::new(), cols >= MANY_COLUMNS);
-    for rows in rows.chunks(2 * plan.pairs * cols) {
-        plan.add(rows, (&mut gram, &mut sums), &mut units, shared);
-    }
-    (gram, sums)
-}
-
-/// Adds up the Gram matrices of threads that take some rows each.
-#[cfg(feature = "par")]
-fn by_rows(plan: &Plan, rows: &[u16], (gram, sums): (&mut [u64], &mut [u64])) {
-    use std::sync::{Mutex, PoisonError};
-
-    /// The sums of a thread, which adds them to those of all others at its end.
-    struct Part<'a, 'b> {
-        gram: Vec<u64>,
-        sums: Vec<u64>,
-        units: Vec<Row>,
-        all: &'a Mutex<(&'b mut [u64], &'b mut [u64])>,
-    }
-
-    impl Drop for Part<'_, '_> {
-        fn drop(&mut self) {
-            let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
-            let (gram, sums) = &mut *all;
-            let entries = gram.iter_mut().chain(sums.iter_mut());
-            for (all, x) in entries.zip(self.gram.iter().chain(&self.sums)) {
-                *all += x;
+    if plan.large {
+        // The first factors were `2^15` too small.
+        for (i, row) in gram.chunks_exact_mut(cols).enumerate() {
+            for (entry, sum) in row[i..].iter_mut().zip(&sums[i..]) {
+                *entry = entry.wrapping_add(sum << 15);
             }
         }
     }
-
-    let (cols, count) = (plan.cols, rows.len() / plan.cols);
-    let ns = plan.ns(count);
-    // Eight blocks for each thread, but the smallest ones write their sums too often.
-    let pairs = count.div_ceil(16 * crate::shared::threads(ns)).max(16);
-    let len = 2 * pairs.min(plan.pairs) * cols;
-    let all = Mutex::new((gram, sums));
-    let init = || Part {
-        gram: vec![0; cols * cols],
-        sums: vec![0; cols],
-        units: Vec::new(),
-        all: &all,
-    };
-    let mut blocks = vec![(); rows.len().div_ceil(len)];
-    for_rows(&mut blocks, 1, ns, init, |part, i, _| {
-        let rows = &rows[i * len..rows.len().min((i + 1) * len)];
-        plan.add(
-            rows,
-            (&mut part.gram, &mut part.sums),
-            &mut part.units,
-            false,
-        );
-    });
+    (gram, sums)
 }
 
 /// Returns `true` when every `u64` value converts to `f64` with zero rounding.
@@ -651,13 +716,13 @@ mod tests {
     }
 
     /// Each kind of entry, with sizes next to those of panels, tiles and blocks. Threads share the
-    /// longer tables.
+    /// rows of the longest tables.
     #[test]
     fn gram_matrices_are_the_sums_of_their_products() {
         let mut bits = Bits(1);
         for width in [1, 8, 12, 13, 14, 15, 16] {
             for cols in [1, 2, 7, 8, 31, 33, 65] {
-                for count in [0, 1, 2, 3, 15, 17, 64, 255, 257, 600] {
+                for count in [0, 1, 2, 3, 15, 17, 64, 255, 257, 1203] {
                     let mut rows = table(&mut bits, count * cols, width);
                     if count % 4 == 3 {
                         // The last row is short.
@@ -734,10 +799,10 @@ mod tests {
         fn run<V: Units>(self) {
             let Self { rows, plan, .. } = self;
             let (cols, pairs) = (plan.cols, rows.len().div_ceil(2 * plan.cols));
-            let panels = plan.panels();
-            let mut units = vec![Row([1; WIDTH]); plan.parts.len() * panels * pairs];
+            let (panels, parts) = (plan.panels(), plan.parts());
+            let mut units = vec![Row([1; WIDTH]); parts.len() * panels * pairs];
             for (i, panel) in units.chunks_mut(pairs).enumerate() {
-                let (first, part) = (i % panels * WIDTH, plan.parts[i / panels]);
+                let (first, part) = (i % panels * WIDTH, parts[i / panels]);
                 Pack {
                     rows,
                     cols,
@@ -763,7 +828,14 @@ mod tests {
         for width in [1, 8, 12, 13, 14, 15, 16] {
             for cols in [1, 5, 32, 47, 70] {
                 let rows = table(&mut bits, 16 * cols - cols / 2, width);
-                let (want, plan) = (naive(&rows, cols), Plan::new(&rows, cols));
+                let (mut want, plan) = (naive(&rows, cols), Plan::new(&rows, cols));
+                if plan.large {
+                    for (at, entry) in want.0.iter_mut().enumerate() {
+                        if at / cols <= at % cols {
+                            *entry = entry.wrapping_sub(want.1[at % cols] << 15);
+                        }
+                    }
+                }
                 let check = |isa: &str, run: &dyn Fn(Whole)| {
                     let (mut gram, mut sums) = (vec![0; cols * cols], vec![0; cols]);
                     run(Whole {

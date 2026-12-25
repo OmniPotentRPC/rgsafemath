@@ -30,7 +30,8 @@ use rgsafemath_core::{
     parallel_workers, phi1_certified, phi2_certified, proves_positive_definite, repro_dot,
     repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
     student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
-    sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
+    verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.

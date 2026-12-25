@@ -375,8 +375,10 @@ __global__ void crt_reconstruct_kernel(const int32_t *C_mod_all,
 }
 
 // ============================================================================
-// 3. GPU Bit-Exact ReproAcc (67-limb Signed Radix-2^32 Superaccumulator)
-//    Produces the EXACT SAME 64-bit IEEE-754 hex as CPU rgsafemath::ReproAcc!
+// 3. Exact sums in 67 signed limbs of 32 bits, rounded once
+//    The bits are those of rgsafemath_repro_sum, but a sum of -0.0 alone gives +0.0.
+//    Dot products have the bits of rgsafemath_repro_dot when no product overflows
+//    and none has bits below 2^-1074. rgsafemath_cuda_ops.cu covers every input.
 // ============================================================================
 static constexpr int REPRO_LIMBS = 67;
 static constexpr uint64_t REPRO_MASK32 = 0xFFFFFFFFULL;
@@ -507,6 +509,7 @@ __host__ double repro_finalize_host(GpuReproAcc acc) {
   return res;
 }
 
+// Sums x[i] y[i], or x[i] without y.
 __global__ void gpu_repro_dot_stage1(const double *x, const double *y,
                                      size_t n, GpuReproAcc *block_accs) {
   GpuReproAcc local;
@@ -515,11 +518,13 @@ __global__ void gpu_repro_dot_stage1(const double *x, const double *y,
   size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int ctr = 0;
   for (size_t i = tid; i < n; i += stride) {
-    double a = x[i];
-    double b = (y != nullptr) ? y[i] : 1.0;
-    DD p = two_prod(a, b);
-    repro_add_f64(local, p.hi);
-    repro_add_f64(local, p.lo);
+    if (y == nullptr) {
+      repro_add_f64(local, x[i]);
+    } else {
+      const DD p = two_prod(x[i], y[i]);
+      repro_add_f64(local, p.hi);
+      repro_add_f64(local, p.lo);
+    }
     if (++ctr == 4096) { repro_normalize(local); ctr = 0; }
   }
   repro_normalize(local);
@@ -895,7 +900,7 @@ int main(int argc, char **argv) {
   std::vector<GpuReproAcc> h_blocks(n_blocks);
   GPU_CHECK(gpuMalloc(&d_blocks, n_blocks * sizeof(GpuReproAcc)));
 
-  // Also test pure ReproAcc cancellation sum vs CPU host ReproAcc
+  // A sum with much cancellation, on the device and on the host.
   double gpu_sum_cancel = gpu_repro_dot(d_r, nullptr, n_dof, d_blocks, h_blocks);
   GpuReproAcc cpu_acc;
   repro_zero(cpu_acc);
@@ -974,5 +979,5 @@ int main(int argc, char **argv) {
   GPU_CHECK(gpuFree(d_blocks)); GPU_CHECK(gpuFree(d_ex)); GPU_CHECK(gpuFree(d_eo));
   GPU_CHECK(gpuEventDestroy(ev0)); GPU_CHECK(gpuEventDestroy(ev1));
   BLAS_CHECK(blasDestroy(handle));
-  return 0;
+  return hex_gpu_sum == hex_cpu_sum ? 0 : 1;
 }

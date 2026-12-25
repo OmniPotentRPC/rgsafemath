@@ -92,7 +92,7 @@ impl HardwareTopology {
         CACHE.get_or_init(probe)
     }
 
-    /// The instruction sets and the L2 size of [`Self::detect`], with the counts of one core.
+    /// The instruction sets and the cache sizes of [`Self::detect`], with the counts of one core.
     ///
     /// `libhwloc` reads every CPU for the counts, which takes up to 0.3 s on a machine with
     /// 256 hardware threads.
@@ -100,9 +100,15 @@ impl HardwareTopology {
         static CACHE: std::sync::OnceLock<HardwareTopology> = std::sync::OnceLock::new();
         CACHE.get_or_init(|| {
             let mut topo = Self::compile_time_default();
-            let (_, l2_bytes, _) = sysfs_caches();
-            if l2_bytes > 0 {
-                topo.l2_bytes = l2_bytes;
+            let (l1, l2, l3) = sysfs_caches();
+            for (size, found) in [
+                (&mut topo.l1d_bytes, l1),
+                (&mut topo.l2_bytes, l2),
+                (&mut topo.l3_bytes, l3),
+            ] {
+                if found > 0 {
+                    *size = found;
+                }
             }
             set_isa(&mut topo);
             topo
@@ -570,5 +576,12 @@ mod tests {
         };
         let [full, core] = [HardwareTopology::detect(), HardwareTopology::detect_core()];
         assert_eq!(core_facts(core), core_facts(full));
+        // The full one says nothing about a size that it does not know.
+        for (core, full) in [
+            (core.l1d_bytes, full.l1d_bytes),
+            (core.l3_bytes, full.l3_bytes),
+        ] {
+            assert!(full == 0 || core == full);
+        }
     }
 }

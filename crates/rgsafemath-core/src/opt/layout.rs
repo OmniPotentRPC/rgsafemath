@@ -122,7 +122,7 @@ impl Boundary {
 #[must_use]
 pub fn l1d_bytes() -> usize {
     #[cfg(feature = "std")]
-    let l1 = HardwareTopology::detect().l1d_bytes;
+    let l1 = HardwareTopology::detect_core().l1d_bytes;
     #[cfg(not(feature = "std"))]
     let l1 = HardwareTopology::compile_time_default().l1d_bytes;
     if l1 == 0 { 32 * 1024 } else { l1 }

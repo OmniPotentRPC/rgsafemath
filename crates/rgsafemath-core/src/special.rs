@@ -31,16 +31,15 @@
 //! `scripts/certify/sweep_hard_cases.c`, re-evaluated against 256-bit values. It is a
 //! measurement, not a proved bound.
 
-use crate::eft::{Sum2, fma_dispatch, fma_f64, sum2, two_prod_fma};
+use crate::eft::{fma_dispatch, fma_f64, two_prod_fma};
 use crate::elem::{
-    abs_f64, copysign_f64, exp_certified, exp_certified_slice, exp_dd, exp_dd_unscaled,
-    exp_dd_unscaled_lanes, exp_fine_dd, exp_inline, ln_dd, ln_inline, ln1p_certified, ln1p_dd,
-    pow2_normal, scale_pow2_exact_or_ro,
+    abs_f64, copysign_f64, exp_dd, exp_dd_unscaled, exp_dd_unscaled_lanes, exp_fine_dd,
+    exp_fine_unscaled, exp_inline, exp_pair_lanes, ln_dd, ln_inline, ln1p_dd, pow2_normal,
+    scale_pow2_exact_or_ro,
 };
-use crate::lanes::{
-    Kernel, Lanes, fast_two_sum, map_slice, map_slice_switch, map_switch_parallel, sign_not,
-    two_sum,
-};
+use crate::lanes::packed::{Eight, Job, dispatch};
+use crate::lanes::sum::Acc;
+use crate::lanes::{Kernel, Lanes, fast_two_sum, map_slice, map_slice_parallel, two_sum};
 
 // ============================================================================
 // Internal 106-bit double-double arithmetic helpers (no_std, zero libm)
@@ -66,12 +65,11 @@ pub(crate) fn dd_mul<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
 
 #[inline(always)]
 pub(crate) fn dd_div<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
-    let q1 = a.0 / b.0;
-    let (p_hi, p_lo) = q1.two_prod(b.0);
-    let (r_hi, r_lo) = two_sum(a.0, -p_hi);
-    let r = r_hi + (r_lo - p_lo + a.1 - q1 * b.1);
-    let q2 = r / b.0;
-    fast_two_sum(q1, q2)
+    let q = a.0 / b.0;
+    let (p, p_lo) = q.two_prod(b.0);
+    // The first difference has no rounding error.
+    let r = (a.0 - p) + (a.1 - p_lo - q * b.1);
+    fast_two_sum(q, r / b.0)
 }
 
 /// `s = x y + c` rounded once, and the rounded value of `x y + c - s`.
@@ -264,15 +262,22 @@ pub(crate) fn erfcx_pos_dd(x: f64) -> (f64, f64) {
     erfcx_rational(x)
 }
 
+/// `exp(h + l) = (hi + lo) 2^m` in every lane, for `|h| <= 709` and `|l| <= 2^-43`. Returns
+/// `2^m` after the pair. With `h + l` an exact square, this is [`exp_square_dd`] for a positive
+/// `h` and [`exp_minus_dd`] for a negative one.
+#[inline(always)]
+fn exp_sum_lanes<L: Lanes>(h: L, l: L) -> ((L, L), L) {
+    let (e, e_lo, scale) = exp_dd_unscaled_lanes(h);
+    let corr = l + L::splat(0.5) * l * l;
+    (dd_mul((e, e_lo), (L::splat(1.0), corr)), scale)
+}
+
 struct Erfcx;
 
 impl Kernel<1> for Erfcx {
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        // Subtracting 1 makes a zero negative, like the negative numbers.
-        x.sub_bits(1.0e15_f64.to_bits() + 1)
-            .and_not(x.sub_bits(1))
-            .all_negative()
+    fn domain<L: Lanes>(x: L) -> L {
+        x.within(0.0, 1.0e15)
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
@@ -280,10 +285,34 @@ impl Kernel<1> for Erfcx {
         [hi + lo]
     }
     #[inline(always)]
+    fn wide_domain<L: Lanes>(x: L) -> L {
+        x.abs_within(1.0e15)
+    }
+    #[inline(always)]
+    fn wide<L: Lanes>(x: L) -> [L; 1] {
+        let ax = x.abs();
+        let (r, r_lo) = erfcx_rational(ax);
+
+        // 2 exp(x^2) for a negative x, and from 6.5 on nothing else
+        let (h, l) = ax.smaller(L::splat(ERFCX_OVERFLOW)).two_prod(ax);
+        let ((e, e_lo), scale) = exp_sum_lanes(h, l);
+        let (e, e_lo) = (e * scale, e_lo * scale);
+        let far = (e + e_lo) + (e + e_lo);
+        let (hi, lo) = dd_add((e + e, e_lo + e_lo), (-r, -r_lo));
+        let left = ax.choose(6.5, hi + lo, far);
+        let finite = f64::from_bits(ERFCX_OVERFLOW.to_bits() - 1);
+        let left = ax.choose(finite, left, L::splat(f64::INFINITY));
+
+        [L::blend(x.shr_bits::<63>(), r + r_lo, left)]
+    }
+    #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [erfcx_certified(x)]
     }
 }
+
+/// `2 exp(x^2)` first overflows at this `|x|`. The previous number stays finite.
+const ERFCX_OVERFLOW: f64 = 26.628_735_713_751_492;
 
 /// `exp(x^2) = (hi + lo) * 2^m` for `|x| <= 27`.
 #[inline(always)]
@@ -312,8 +341,7 @@ fn erfcx_inline(x: f64) -> f64 {
         return hi + lo;
     }
     let ax = -x;
-    // 2*exp(x*x) first overflows at this binary64. The previous float stays finite.
-    if ax >= 26.628_735_713_751_492 {
+    if ax >= ERFCX_OVERFLOW {
         return f64::INFINITY;
     }
     let (e_unscaled, m) = exp_square_dd(ax);
@@ -342,10 +370,8 @@ struct ErfcxDeriv;
 
 impl Kernel<1> for ErfcxDeriv {
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        x.sub_bits(1.0e15_f64.to_bits() + 1)
-            .and_not(x)
-            .all_negative()
+    fn domain<L: Lanes>(x: L) -> L {
+        x.within(0.0, 1.0e15)
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
@@ -353,10 +379,34 @@ impl Kernel<1> for ErfcxDeriv {
         [-(hi + lo)]
     }
     #[inline(always)]
+    fn wide_domain<L: Lanes>(x: L) -> L {
+        x.abs_within(1.0e15)
+    }
+    #[inline(always)]
+    fn wide<L: Lanes>(x: L) -> [L; 1] {
+        let ax = x.abs();
+        let slope = slope_rational(ax);
+
+        // 4 |x| exp(x^2) for a negative x, and from 6.5 on nothing else
+        let end = L::splat(ERFCX_DERIV_OVERFLOW);
+        let (h, l) = ax.smaller(end).two_prod(ax);
+        let (e, scale) = exp_sum_lanes(h, l);
+        let (e, e_lo) = dd_mul(e, (L::splat(4.0) * ax, L::splat(0.0)));
+        let (e, e_lo) = (e * scale, e_lo * scale);
+        let (hi, lo) = dd_add((e, e_lo), slope);
+        let left = ax.choose(6.5, hi + lo, e + e_lo);
+        let left = ax.choose(ERFCX_DERIV_OVERFLOW, left, L::splat(f64::INFINITY));
+
+        [-L::blend(x.shr_bits::<63>(), slope.0 + slope.1, left)]
+    }
+    #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [erfcx_deriv_certified(x)]
     }
 }
+
+/// `4 |x| exp(x^2)` is above the largest binary64 number from this `|x|` on.
+const ERFCX_DERIV_OVERFLOW: f64 = 26.6;
 
 /// Body of [`erfcx_deriv_certified`].
 #[inline(always)]
@@ -381,8 +431,7 @@ fn erfcx_deriv_certified_inline(x: f64) -> f64 {
     }
     // erfcx(x) = 2 exp(x^2) - erfcx(-x), so that two terms of the same sign are left.
     let ax = -x;
-    // Here 4 ax exp(ax^2) is above the largest binary64 number.
-    if ax > 26.6 {
+    if ax > ERFCX_DERIV_OVERFLOW {
         return f64::NEG_INFINITY;
     }
     let (e, m) = exp_square_dd(ax);
@@ -544,8 +593,7 @@ fn erfc_inline(x: f64) -> f64 {
     if x < -6.5 {
         return 2.0;
     }
-    // Past x = 27.3, erfc(x) < 2^-1075 (rounds to 0.0 in binary64).
-    if x > 27.3 {
+    if x > ERFC_ZERO {
         return 0.0;
     }
     let (c, c_lo, m) = erfc_pos_dd(ax);
@@ -625,167 +673,65 @@ fn erf_small_lanes<L: Lanes>(x: L) -> (L, L) {
     fast_two_sum(h, x.fma(q_lo, h_err))
 }
 
+/// Sets the sign bit in the lanes with `0 < |lane| < TINY`.
 #[inline(always)]
-fn erf_fast<L: Lanes>(x: L) -> L {
-    let wide = x.abs().abs_within(0.5);
-    let below = x.abs() - L::splat(TINY);
-    wide.and_not(below)
+fn is_tiny<L: Lanes>(x: L) -> L {
+    x.abs()
+        .within(f64::from_bits(1), f64::from_bits(TINY.to_bits() - 1))
 }
 
-/// Sign bit set except on NaN and on the open interval `(0, TINY)`.
-fn erf_domain<L: Lanes>(x: L) -> L {
-    let ax = x.abs();
-    let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
-    let below = ax.abs_within(f64::from_bits(TINY.to_bits() - 1));
-    let zero = ax.sub_bits(1);
-    let tiny_open = below.and(sign_not(zero));
-    not_nan.and(sign_not(tiny_open))
-}
-
+/// [`erfc_pos_dd`] in every lane, for `0 <= x <= 26`, with `2^m` in the place of `m`.
 #[inline(always)]
-fn erf_lanes<L: Lanes>(x: L) -> L {
-    let (hi, lo) = erf_small_lanes(x.abs());
-    (hi + lo).negate_by_bit(x, 63)
-}
-
-/// `1 - erfc(|x|)` with the scalar split, for `0.5 < |x| < 6`.
-#[inline(always)]
-fn erf_mag_from_erfc<L: Lanes>(ax: L) -> L {
-    let (c, c_lo, scale) = erfc_pos_parts(ax);
-    let (s, s_lo) = fast_two_sum(L::splat(1.0), -c * scale);
-    s + (s_lo - c_lo * scale)
-}
-
-#[inline(always)]
-fn erf_mid<L: Lanes>(x: L) -> L {
-    let ax = x.abs();
-    let above = L::splat(0.5) - ax;
-    let below = ax - L::splat(6.0);
-    above.and(below)
-}
-
-#[inline(always)]
-fn erf_big<L: Lanes>(x: L) -> L {
-    let ax = x.abs();
-    let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
-    let prev = f64::from_bits(6.0_f64.to_bits() - 1);
-    sign_not(ax.abs_within(prev)).and(not_nan)
-}
-
-#[inline(always)]
-fn erf_wide<L: Lanes>(x: L) -> L {
-    if erf_fast(x).all_negative() {
-        return erf_lanes(x);
-    }
-    if erf_mid(x).all_negative() {
-        return erf_mag_from_erfc(x.abs()).negate_by_bit(x, 63);
-    }
-    if erf_big(x).all_negative() {
-        return L::splat(1.0).negate_by_bit(x, 63);
-    }
-    let ax = x.abs();
-    let small = {
-        let (hi, lo) = erf_small_lanes(ax);
-        hi + lo
-    };
-    let mid = erf_mag_from_erfc(ax);
-    let small_bit = ax.abs_within(0.5).shr_bits::<63>();
-    let big_bit = erf_big(x).shr_bits::<63>();
-    let mag = L::blend(big_bit, L::blend(small_bit, mid, small), L::splat(1.0));
-    let y = mag.negate_by_bit(x, 63);
-    L::blend(ax.sub_bits(1).shr_bits::<63>(), y, x)
-}
-
-struct ErfSmall;
-
-impl Kernel<1> for ErfSmall {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        erf_fast(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [erf_lanes(x)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [erf_certified(x)]
-    }
-}
-
-struct ErfMid;
-
-impl Kernel<1> for ErfMid {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        erf_mid(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [erf_mag_from_erfc(x.abs()).negate_by_bit(x, 63)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [erf_certified(x)]
-    }
-}
-
-struct ErfBig;
-
-impl Kernel<1> for ErfBig {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        erf_big(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [L::splat(1.0).negate_by_bit(x, 63)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [erf_certified(x)]
-    }
+fn erfc_pos_lanes<L: Lanes>(x: L) -> ((L, L), L) {
+    let (h, l) = x.two_prod(x);
+    let (e, scale) = exp_sum_lanes(-h, -l);
+    (dd_mul(e, erfcx_rational(x)), scale)
 }
 
 struct Erf;
 
 impl Kernel<1> for Erf {
-    const SEPARATE: bool = true;
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        erf_domain(x).all_negative()
+    fn domain<L: Lanes>(x: L) -> L {
+        x.abs_within(0.5).and_not(is_tiny(x))
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [erf_wide(x)]
+        let (hi, lo) = erf_small_lanes(x.abs());
+        [(hi + lo).with_sign_of(x)]
+    }
+    #[inline(always)]
+    fn wide_domain<L: Lanes>(x: L) -> L {
+        L::splat(-0.0).and_not(is_tiny(x))
+    }
+    #[inline(always)]
+    fn wide<L: Lanes>(x: L) -> [L; 1] {
+        // erf(6) rounds to 1.
+        let ax = x.abs().smaller(L::splat(6.0));
+        let (hi, lo) = erf_small_lanes(ax);
+        let ((c, c_lo), scale) = erfc_pos_lanes(ax);
+        let (s, s_lo) = fast_two_sum(L::splat(1.0), -c * scale);
+        let far = s + (s_lo - c_lo * scale);
+        let y = ax.choose(0.5, hi + lo, far).with_sign_of(x);
+        // A NaN keeps its bits.
+        [x.choose(f64::INFINITY, y, x)]
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [erf_certified(x)]
     }
-    #[inline(always)]
-    fn repairs_uncovered_lanes() -> bool {
-        true
-    }
-    #[inline(always)]
-    fn lane_in_domain(x: f64) -> bool {
-        erf_domain(x).is_sign_negative()
-    }
 }
 
 /// `out[i] = erf_certified(xs[i])`, with the same bits.
 ///
-/// A nonzero subnormal argument is evaluated on its own. Every other argument
-/// uses the vector body.
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A nonzero argument below `2^-900`
+/// is evaluated on its own. It is fastest for arguments from `-0.5` to `0.5`.
 ///
 /// # Panics
 /// If the slices differ in length.
 #[inline]
 pub fn erf_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<ErfSmall, ErfMid, ErfBig, Erf>(xs, out);
+    map_slice::<Erf, 1>(xs, [out]);
 }
 
 /// [`erf_certified_slice`] over chunks on the thread pool.
@@ -796,190 +742,72 @@ pub fn erf_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn erf_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<ErfSmall, ErfMid, ErfBig, Erf>(xs, out);
-}
-
-/// `2^-60`. [`erfc_inline`] returns `1` below this magnitude.
-const ERFC_TINY: f64 = 8.673_617_379_884_035e-19;
-
-/// Largest `|x|` whose `erfc` vector body multiplies by a normal power of two.
-///
-/// Past this magnitude the scalar function still handles the subnormal tail.
-const ERFC_VECTOR_MAX: f64 = 26.0;
-
-#[inline(always)]
-fn erfc_small<L: Lanes>(x: L) -> L {
-    x.abs().abs_within(0.5)
-}
-
-fn erfc_domain<L: Lanes>(x: L) -> L {
-    x.abs().abs_within(ERFC_VECTOR_MAX)
-}
-
-/// `(hi, lo, 2^m)` of [`erfc_pos_dd`] for a nonnegative lane.
-#[inline(always)]
-fn erfc_pos_parts<L: Lanes>(ax: L) -> (L, L, L) {
-    let (x2_hi, x2_lo) = ax.two_prod(ax);
-    let (eh, el, scale) = exp_dd_unscaled_lanes(-x2_hi);
-    let corr = -x2_lo + (L::splat(0.5) * x2_lo) * x2_lo;
-    let e = dd_mul((eh, el), (L::splat(1.0), corr));
-    let (c, c_lo) = dd_mul(e, erfcx_rational(ax));
-    (c, c_lo, scale)
-}
-
-#[inline(always)]
-fn erfc_pos_rounded<L: Lanes>(x: L) -> L {
-    let (c, c_lo, scale) = erfc_pos_parts(x);
-    let (s, _) = fast_two_sum(c, c_lo);
-    s * scale
-}
-
-#[inline(always)]
-fn erfc_neg_rounded<L: Lanes>(x: L) -> L {
-    let (c, c_lo, scale) = erfc_pos_parts(x.abs());
-    let (s, s_lo) = fast_two_sum(L::splat(2.0), -c * scale);
-    s + (s_lo - c_lo * scale)
-}
-
-#[inline(always)]
-fn erfc_pos_band<L: Lanes>(x: L) -> L {
-    let above = L::splat(0.5) - x;
-    above.and(x.abs_within(ERFC_VECTOR_MAX))
-}
-
-#[inline(always)]
-fn erfc_neg_band<L: Lanes>(x: L) -> L {
-    let below_half = x + L::splat(0.5);
-    let at_least = sign_not(x + L::splat(6.5));
-    below_half.and(at_least)
-}
-
-#[inline(always)]
-fn erfc_lanes<L: Lanes>(x: L) -> L {
-    let end = f64::from_bits(ERFC_TINY.to_bits() - 1);
-    let tiny = x.abs().abs_within(end).shr_bits::<63>();
-    let (e, e_lo) = erf_small_lanes(-x);
-    let (s, s_lo) = fast_two_sum(L::splat(1.0), e);
-    let full = s + (s_lo + e_lo);
-    L::blend(tiny, full, L::splat(1.0))
-}
-
-#[inline(always)]
-fn erfc_wide<L: Lanes>(x: L) -> L {
-    if erfc_small(x).all_negative() {
-        return erfc_lanes(x);
-    }
-    if erfc_pos_band(x).all_negative() {
-        return erfc_pos_rounded(x);
-    }
-    if erfc_neg_band(x).all_negative() {
-        return erfc_neg_rounded(x);
-    }
-    if (x + L::splat(6.5)).all_negative() {
-        return L::splat(2.0);
-    }
-    let ax = x.abs();
-    let small = erfc_lanes(x);
-    let (c, c_lo, scale) = erfc_pos_parts(ax);
-    let (s, _) = fast_two_sum(c, c_lo);
-    let pos = s * scale;
-    let (n, n_lo) = fast_two_sum(L::splat(2.0), -c * scale);
-    let neg = n + (n_lo - c_lo * scale);
-    let signed = L::blend(x.shr_bits::<63>(), pos, neg);
-    let saturated = L::blend((x + L::splat(6.5)).shr_bits::<63>(), signed, L::splat(2.0));
-    L::blend(erfc_small(x).shr_bits::<63>(), saturated, small)
-}
-
-struct ErfcSmall;
-
-impl Kernel<1> for ErfcSmall {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        erfc_small(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [erfc_lanes(x)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [erfc_certified(x)]
-    }
-}
-
-struct ErfcPos;
-
-impl Kernel<1> for ErfcPos {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        erfc_pos_band(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [erfc_pos_rounded(x)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [erfc_certified(x)]
-    }
-}
-
-struct ErfcNeg;
-
-impl Kernel<1> for ErfcNeg {
-    const SEPARATE: bool = true;
-    #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        erfc_neg_band(x).all_negative()
-    }
-    #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [erfc_neg_rounded(x)]
-    }
-    #[inline(always)]
-    fn scalar(x: f64) -> [f64; 1] {
-        [erfc_certified(x)]
-    }
+    map_slice_parallel::<Erf>(xs, out);
 }
 
 struct Erfc;
 
-impl Kernel<1> for Erfc {
-    const SEPARATE: bool = true;
+impl Erfc {
+    /// The middle branch of [`erfc_inline`]. It returns 1 for a tiny number, too.
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        erfc_domain(x).all_negative()
+    fn small<L: Lanes>(x: L) -> L {
+        let (e, e_lo) = erf_small_lanes(-x);
+        let (s, s_lo) = fast_two_sum(L::splat(1.0), e);
+        s + (s_lo + e_lo)
+    }
+}
+
+impl Kernel<1> for Erfc {
+    #[inline(always)]
+    fn domain<L: Lanes>(x: L) -> L {
+        x.abs_within(0.5)
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
-        [erfc_wide(x)]
+        [Self::small(x)]
+    }
+    #[inline(always)]
+    fn wide_domain<L: Lanes>(x: L) -> L {
+        // Subnormal results are left to the scalar function.
+        let some = x.within(f64::from_bits(ERFC_NORMAL.to_bits() + 1), ERFC_ZERO);
+        L::splat(-0.0).and_not(some)
+    }
+    #[inline(always)]
+    fn wide<L: Lanes>(x: L) -> [L; 1] {
+        let ax = x.abs().smaller(L::splat(ERFC_NORMAL));
+        let ((c, c_lo), scale) = erfc_pos_lanes(ax);
+        let right = (c + c_lo) * scale;
+        // From -6.5 on, this rounds to 2.
+        let (s, s_lo) = fast_two_sum(L::splat(2.0), -c * scale);
+        let left = s + (s_lo - c_lo * scale);
+        let y = L::blend(x.shr_bits::<63>(), right, left);
+        let y = ax.choose(0.5, Self::small(x), y);
+        let y = x.choose(ERFC_ZERO, y, L::splat(0.0));
+        // A NaN keeps its bits.
+        [x.choose(f64::INFINITY, y, x)]
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [erfc_certified(x)]
     }
-    #[inline(always)]
-    fn repairs_uncovered_lanes() -> bool {
-        true
-    }
-    #[inline(always)]
-    fn lane_in_domain(x: f64) -> bool {
-        erfc_domain(x).is_sign_negative()
-    }
 }
+
+/// `erfc` is a normal number up to this argument, and a little further.
+const ERFC_NORMAL: f64 = 26.0;
+
+/// Above this argument, `erfc(x) < 2^-1075` rounds to 0.
+const ERFC_ZERO: f64 = 27.3;
 
 /// `out[i] = erfc_certified(xs[i])`, with the same bits.
 ///
-/// An argument outside `[-26, 26]` is evaluated on its own. Every argument
-/// inside that interval uses the vector body.
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. An argument between `26` and
+/// `27.3` is evaluated on its own. It is fastest for arguments from `-0.5` to `0.5`.
 ///
 /// # Panics
 /// If the slices differ in length.
 #[inline]
 pub fn erfc_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<ErfcPos, ErfcNeg, ErfcSmall, Erfc>(xs, out);
+    map_slice::<Erfc, 1>(xs, [out]);
 }
 
 /// [`erfc_certified_slice`] over chunks on the thread pool.
@@ -990,7 +818,7 @@ pub fn erfc_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn erfc_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<ErfcPos, ErfcNeg, ErfcSmall, Erfc>(xs, out);
+    map_slice_parallel::<Erfc>(xs, out);
 }
 
 // ============================================================================
@@ -1277,15 +1105,37 @@ fn every_second<L: Lanes>(y: L, c: &[u64; 10], i: usize) -> L {
 
 struct Phi1;
 
+impl Phi1 {
+    #[inline(always)]
+    fn small<L: Lanes>(x: L) -> L {
+        // Adding -0.0 changes nothing, and the compiler drops it.
+        phi_small(x, 1.0, (0.5, -0.0), ONE_SIXTH_HI, &PHI1_TAIL)
+    }
+}
+
 impl Kernel<1> for Phi1 {
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        x.abs_within(0.5).all_negative()
+    fn domain<L: Lanes>(x: L) -> L {
+        x.abs_within(0.5)
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
-        // Adding -0.0 changes nothing, and the compiler drops it.
-        [phi_small(x, 1.0, (0.5, -0.0), ONE_SIXTH_HI, &PHI1_TAIL)]
+        [Self::small(x)]
+    }
+    #[inline(always)]
+    fn wide_domain<L: Lanes>(x: L) -> L {
+        x.at_most(709.0)
+    }
+    #[inline(always)]
+    fn wide<L: Lanes>(x: L) -> [L; 1] {
+        let (minus_one, zero) = (L::splat(-1.0), L::splat(0.0));
+        let (e, e_lo, scale) = exp_dd_unscaled_lanes(L::splat(PHI1_NO_EXP).larger(x));
+        let (num, num_lo) = dd_add((e * scale, e_lo * scale), (minus_one, zero));
+        let below = f64::from_bits(PHI1_NO_EXP.to_bits() + 1);
+        let num = x.choose(below, minus_one, num);
+        let (q, q_lo) = dd_div((num, num_lo), (x, zero));
+        let y = x.choose(below, num / x, q + q_lo);
+        [x.abs().choose(0.5, Self::small(x), y)]
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -1293,23 +1143,55 @@ impl Kernel<1> for Phi1 {
     }
 }
 
+/// `exp(-45) < 2^-64`. Below it, `phi1(x)` is `-1/x`.
+const PHI1_NO_EXP: f64 = -45.0;
+
 struct Phi2;
+
+impl Phi2 {
+    #[inline(always)]
+    fn small<L: Lanes>(x: L) -> L {
+        let c1 = (ONE_SIXTH_HI, ONE_SIXTH_LO);
+        phi_small(x, 0.5, c1, ONE_24TH, &PHI2_TAIL)
+    }
+}
 
 impl Kernel<1> for Phi2 {
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        x.abs_within(0.5).all_negative()
+    fn domain<L: Lanes>(x: L) -> L {
+        x.abs_within(0.5)
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
-        let c1 = (ONE_SIXTH_HI, ONE_SIXTH_LO);
-        [phi_small(x, 0.5, c1, ONE_24TH, &PHI2_TAIL)]
+        [Self::small(x)]
+    }
+    #[inline(always)]
+    fn wide_domain<L: Lanes>(x: L) -> L {
+        x.at_most(709.0).and((-x).at_most(1.0e18))
+    }
+    #[inline(always)]
+    fn wide<L: Lanes>(x: L) -> [L; 1] {
+        let (minus_one, zero) = (L::splat(-1.0), L::splat(0.0));
+        let (e, e_lo, scale) = exp_dd_unscaled_lanes(L::splat(PHI2_NO_EXP).larger(x));
+        let num = dd_add((e * scale, e_lo * scale), (minus_one, zero));
+        let num = dd_add(num, (-x, zero));
+        let below = f64::from_bits(PHI2_NO_EXP.to_bits() + 1);
+        let without = two_sum(minus_one, -x);
+        let num = (
+            x.choose(below, without.0, num.0),
+            x.choose(below, without.1, num.1),
+        );
+        let (q, q_lo) = dd_div(num, x.two_prod(x));
+        [x.abs().choose(0.5, Self::small(x), q + q_lo)]
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [phi2_certified(x)]
     }
 }
+
+/// Below it, `phi2(x)` is `-(1 + x) / x^2`.
+const PHI2_NO_EXP: f64 = -40.0;
 
 /// Body of [`phi1_certified`].
 #[inline(always)]
@@ -1320,8 +1202,7 @@ fn phi1_inline(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
-    // exp(-45) < 2^-64
-    if x < -45.0 {
+    if x < PHI1_NO_EXP {
         return -1.0 / x;
     }
     // phi_1(x) ~ exp(x)/x first overflows at this binary64, not at 716.
@@ -1358,7 +1239,7 @@ fn phi2_inline(x: f64) -> f64 {
     if x < -1.0e18 {
         return -1.0 / x;
     }
-    if x < -40.0 {
+    if x < PHI2_NO_EXP {
         let (x2_hi, x2_lo) = two_prod_fma(x, x);
         let num = two_sum(-1.0, -x);
         let res = dd_div(num, (x2_hi, x2_lo));
@@ -1476,11 +1357,8 @@ struct SinPi;
 
 impl Kernel<1> for SinPi {
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        let ax = x.abs();
-        // Subtracting 1 makes a zero negative, so a zero does not count as tiny.
-        let tiny = ax.sub_bits(TINY.to_bits()).and_not(ax.sub_bits(1));
-        ax.abs_within(TRIG_MAX).and_not(tiny).all_negative()
+    fn domain<L: Lanes>(x: L) -> L {
+        x.abs_within(TRIG_MAX).and_not(is_tiny(x))
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
@@ -1497,8 +1375,8 @@ struct CosPi;
 
 impl Kernel<1> for CosPi {
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        x.abs_within(TRIG_MAX).all_negative()
+    fn domain<L: Lanes>(x: L) -> L {
+        x.abs_within(TRIG_MAX)
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
@@ -1517,8 +1395,8 @@ struct SinCosPi;
 
 impl Kernel<2> for SinCosPi {
     #[inline(always)]
-    fn covers<L: Lanes>(x: L) -> bool {
-        SinPi::covers(x)
+    fn domain<L: Lanes>(x: L) -> L {
+        SinPi::domain(x)
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 2] {
@@ -1755,6 +1633,16 @@ fma_dispatch! {
 // 5. Blanchard-Higham-Higham (2021) Compensated log_add_exp and log_sum_exp
 // ============================================================================
 
+/// `x + 2^-1000 (e + e_lo)`, rounded once, for `|x| < 2^20`. The sum may be subnormal, so it is
+/// formed at `2^1000` times its size.
+#[inline(always)]
+fn add_scaled(x: f64, (e, e_lo): (f64, f64)) -> f64 {
+    let (s, s_lo) = two_sum(x * pow2_normal(1000), e);
+    let (s, s_lo) = two_sum(s, s_lo + e_lo);
+    let sign = copysign_f64(1.0, s);
+    sign * scale_pow2_exact_or_ro(sign * s, sign * s_lo, -1000)
+}
+
 /// Body of [`log_add_exp_certified`].
 #[inline(always)]
 fn log_add_exp_inline(a: f64, b: f64) -> f64 {
@@ -1780,13 +1668,9 @@ fn log_add_exp_inline(a: f64, b: f64) -> f64 {
         if abs_f64(hi) >= TINY {
             return hi;
         }
-        // The sum may be subnormal. It is formed at 2^1000 times its size and rounds once.
         let (e, e_lo, m) = exp_dd_unscaled(d);
         let unit = pow2_normal(m + 1000);
-        let (s, s_lo) = two_sum(hi * pow2_normal(1000), e * unit);
-        let (s, s_lo) = two_sum(s, s_lo + e_lo * unit);
-        let sign = copysign_f64(1.0, s);
-        return sign * scale_pow2_exact_or_ro(sign * s, sign * s_lo, -1000);
+        return add_scaled(hi, (e * unit, e_lo * unit));
     }
     let (q, q_lo) = exp_fine_dd(d);
     let (l, l_lo) = ln1p_dd(q, q_lo + q * d_lo);
@@ -1804,74 +1688,127 @@ fma_dispatch! {
     pub fn log_add_exp_certified(a: f64, b: f64) -> f64 => log_add_exp_inline;
 }
 
-/// `ln(sum_i exp(x_i))` with a compensated sum (Blanchard, Higham & Higham 2021).
+/// A running sum of `exp(x - max)` in every lane.
+#[derive(Clone, Copy)]
+struct ExpSum<L> {
+    max: L,
+    /// How many `x` were equal to `max`. The sum leaves them out, because one of them would hide
+    /// the small terms.
+    equal: L,
+    sum: Acc<L, false>,
+}
+
+impl<L: Lanes> ExpSum<L> {
+    #[inline(always)]
+    fn new(max: f64) -> Self {
+        let zero = L::splat(0.0);
+        Self {
+            max: L::splat(max),
+            equal: zero,
+            sum: Acc::new(zero),
+        }
+    }
+
+    /// Takes in one more `x`, which is at most `max`. Below `max - 500` it counts as about
+    /// `max - 500`.
+    #[inline(always)]
+    fn add(self, x: L) -> Self {
+        // A NaN stays, and -infinity does not. For every rounding of max - 500, the difference d
+        // is at least -512, or 0 where max is above 2^62 and the result is max.
+        let x = (self.max - L::splat(500.0)).larger(x);
+        let (d, d_lo) = two_sum(x, -self.max);
+        let one = L::splat(1.0).zero_where_below(d, 0.0);
+        let (e, e_lo) = exp_pair_lanes(d);
+        Self {
+            max: self.max,
+            equal: self.equal + one,
+            sum: self.sum.add_pair((e - one, d_lo.fma(e, e_lo))),
+        }
+    }
+}
+
+/// The largest of some numbers, how many of them are equal to it, and the sum of
+/// `exp(x - max)` over the others. An infinite maximum comes without the last two.
+#[derive(Clone, Copy)]
+struct Shifted<'a>(&'a [f64]);
+
+impl Job for Shifted<'_> {
+    type Out = (f64, f64, (f64, f64));
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Self::Out {
+        let (blocks, last) = self.0.as_chunks();
+        let last = E::load_part(last, f64::NEG_INFINITY);
+        let (fours, others) = blocks.as_chunks::<4>();
+        let mut most = [E::splat(f64::NEG_INFINITY); 4];
+        for four in fours {
+            for (most, block) in most.iter_mut().zip(four) {
+                *most = E::load(block).larger(*most);
+            }
+        }
+        for (most, block) in most.iter_mut().zip(others) {
+            *most = E::load(block).larger(*most);
+        }
+        let [a, b, c, d] = most;
+        let most = last.larger(a.larger(b)).larger(c.larger(d));
+        let max = most.lanes().into_iter().fold(f64::NEG_INFINITY, f64::max);
+        if max.is_infinite() {
+            return (max, 0.0, (0.0, 0.0));
+        }
+
+        let mut sum = ExpSum::<E>::new(max);
+        for block in blocks {
+            sum = sum.add(E::load(block));
+        }
+        sum = sum.add(last);
+        let equal = sum.equal.lanes().into_iter().sum();
+        (max, equal, sum.sum.fold8().pair())
+    }
+}
+
+/// [`log_sum_exp_certified`] for a maximum below `2^-600` in magnitude, if all other numbers are
+/// below `max - 415`. Then `ln(1 + s)` is `s`, and the result may be subnormal.
+#[cold]
+#[inline(never)]
+fn log_sum_exp_tiny(xs: &[f64], max: f64) -> f64 {
+    let mut sum = Acc::<f64, false>::new(0.0);
+    for &x in xs {
+        let (d, d_lo) = two_sum(x, -max);
+        // exp(-800) is far below the smallest number.
+        if (-800.0..0.0).contains(&d) {
+            let ((e, e_lo), m) = exp_fine_unscaled(d);
+            let unit = pow2_normal(m + 1000);
+            sum = sum.add_pair((e * unit, (e_lo + e * d_lo) * unit));
+        }
+    }
+    add_scaled(max, sum.pair())
+}
+
+/// `ln(sum_i exp(x_i))` without overflow (Blanchard, Higham & Higham 2021).
 ///
-/// Shifts by `m = max_i x_i` and leaves one occurrence of `m` out of the sum
-/// `s = sum_{i != k} exp(x_i - m)`, so that `m + ln(1 + s)` keeps terms with `s << 1`
-/// that `1 + s` would absorb. The sum runs on [`Sum2`].
+/// With `m = max_i x_i`, it is `m + ln(1 + s)`, and `s` is the sum of `exp(x_i - m)` over all
+/// numbers but one that is equal to `m`. So terms that `1 + s` would absorb still count.
+/// The differences are exact, and the exponentials, their sum and the logarithm are in
+/// double-double, so that only the last addition rounds. The largest error found is `0.501 ULP`
+/// away from the zero of the result. Next to it, the relative error is not bounded, as in
+/// [`log_add_exp_certified`].
 ///
-/// Each `x_i - m`, each exponential, the sum and the logarithm are rounded, so the
-/// error can reach a few ULP. Next to a zero of the result only the absolute error is
-/// small.
-#[inline]
+/// The result is `-inf` for an empty slice, and NaN if there is a NaN.
 #[must_use]
 pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
-    if xs.is_empty() {
-        return f64::NEG_INFINITY;
+    let (max, equal, (s, s_lo)) = dispatch(Shifted(xs));
+    if max.is_infinite() || s.is_nan() {
+        let nan = xs.iter().any(|x| x.is_nan());
+        return if nan { f64::NAN } else { max };
     }
-    let mut max_idx = 0usize;
-    let mut max_val = xs[0];
-    if max_val.is_nan() {
-        return f64::NAN;
+    // 2^-600. Next to larger numbers, terms below exp(-500) do not matter.
+    const SMALL: f64 = f64::from_bits((1023 - 600) << 52);
+    if equal == 1.0 && s < SMALL && abs_f64(max) < SMALL {
+        return log_sum_exp_tiny(xs, max);
     }
-    for (i, &v) in xs.iter().enumerate().skip(1) {
-        if v.is_nan() {
-            return f64::NAN;
-        }
-        if v > max_val {
-            max_val = v;
-            max_idx = i;
-        }
-    }
-    if max_val.is_infinite() {
-        return max_val;
-    }
-    if xs.len() >= 16 {
-        let mut d_buf = [0.0_f64; 256];
-        let mut e_buf = [0.0_f64; 256];
-        let mut acc = Sum2::new();
-        let mut offset = 0usize;
-        while offset < xs.len() {
-            let chunk_n = (xs.len() - offset).min(256);
-            let mut has_any = false;
-            for k in 0..chunk_n {
-                let d = xs[offset + k] - max_val;
-                if offset + k == max_idx || d <= -746.0 {
-                    d_buf[k] = -1000.0;
-                } else {
-                    d_buf[k] = d;
-                    has_any = true;
-                }
-            }
-            if has_any {
-                exp_certified_slice(&d_buf[..chunk_n], &mut e_buf[..chunk_n]);
-                acc.add(sum2(&e_buf[..chunk_n]));
-            }
-            offset += chunk_n;
-        }
-        return max_val + ln1p_certified(acc.value());
-    }
-    let mut acc = Sum2::new();
-    for (i, &v) in xs.iter().enumerate() {
-        if i == max_idx {
-            continue;
-        }
-        let d = v - max_val;
-        if d > -746.0 {
-            acc.add(exp_certified(d));
-        }
-    }
-    max_val + ln1p_certified(acc.value())
+    let (t, t_lo) = two_sum(equal - 1.0, s);
+    let (l, l_lo) = ln1p_dd(t, t_lo + s_lo);
+    let (r, r_lo) = two_sum(max, l);
+    r + (r_lo + l_lo)
 }
 
 // ============================================================================
@@ -1977,24 +1914,30 @@ pub fn sincospi_certified_slice(xs: &[f64], s_out: &mut [f64], c_out: &mut [f64]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elem::{exp_certified, exp_certified_slice};
     use crate::lanes::check_limits;
+    use crate::lanes::packed::testing::{Bits, on_every_isa};
+    use alloc::vec::Vec;
 
     #[test]
     fn lanes_cover_their_intervals() {
-        check_limits::<Erfcx, 1>(&[1.0e15], |x| x > 0.0 && x <= 1.0e15);
-        check_limits::<ErfcxDeriv, 1>(&[1.0e15], |x| x.is_sign_positive() && x <= 1.0e15);
-        check_limits::<Phi1, 1>(&[0.5], |x| x.abs() <= 0.5);
-        check_limits::<Phi2, 1>(&[0.5], |x| x.abs() <= 0.5);
+        let positive = |x: f64| x.is_sign_positive() && x <= 1.0e15;
+        let limits = [0.5, 3.0, 6.5, ERFCX_OVERFLOW, ERFCX_DERIV_OVERFLOW, 1.0e15];
+        check_limits::<Erfcx, 1>(&limits, positive);
+        check_limits::<ErfcxDeriv, 1>(&limits, positive);
+        let limits = [0.5, 1.0, 40.0, 45.0, 706.0, 709.0, 1.0e18];
+        check_limits::<Phi1, 1>(&limits, |x| x.abs() <= 0.5);
+        check_limits::<Phi2, 1>(&limits, |x| x.abs() <= 0.5);
         check_limits::<CosPi, 1>(&[TRIG_MAX], |x| x.abs() <= TRIG_MAX);
         let sine = |x: f64| x == 0.0 || (TINY..=TRIG_MAX).contains(&x.abs());
         check_limits::<SinPi, 1>(&[TINY, TRIG_MAX], sine);
         check_limits::<SinCosPi, 2>(&[TINY, TRIG_MAX], sine);
-        check_limits::<Erf, 1>(&[TINY, 0.5, 6.0], |x| {
-            !x.is_nan() && (x == 0.0 || x.abs() >= TINY)
+        check_limits::<Erf, 1>(&[TINY, 0.5, 3.0, 6.0], |x| {
+            x == 0.0 || (TINY..=0.5).contains(&x.abs())
         });
-        check_limits::<Erfc, 1>(&[0.5, ERFC_TINY, 6.5, ERFC_VECTOR_MAX], |x| {
-            x.abs() <= ERFC_VECTOR_MAX
-        });
+        let tiny = pow2_normal(-60);
+        let limits = [tiny, 0.5, 3.0, 6.5, 16.0, ERFC_NORMAL, ERFC_ZERO];
+        check_limits::<Erfc, 1>(&limits, |x| x.abs() <= 0.5);
     }
 
     #[test]
@@ -2512,7 +2455,7 @@ mod tests {
     }
 
     #[test]
-    fn log_add_exp_rounds_once_next_to_the_smallest_numbers() {
+    fn log_add_exp_and_log_sum_exp_round_once_next_to_the_smallest_numbers() {
         // The larger argument, the smaller one, and a + exp(b) from bc(1) with 420 digits, all
         // but the second in units of 2^-1074. ln(1 + exp(b - a)) exp(a) is the same to 300 digits.
         let unit = f64::from_bits(1);
@@ -2544,11 +2487,125 @@ mod tests {
                 want.to_bits(),
                 "{a:e} {b}"
             );
+            for xs in [&[a, b][..], &[b, f64::NEG_INFINITY, a, -900.0]] {
+                assert_eq!(
+                    log_sum_exp_certified(xs).to_bits(),
+                    want.to_bits(),
+                    "{xs:?}"
+                );
+            }
         }
         // A larger number does not notice the smaller one.
         for a in [TINY, -TINY, 1.0, -1.0] {
             assert_eq!(log_add_exp_certified(a, a - 701.0), a);
+            assert_eq!(log_sum_exp_certified(&[a - 701.0, a]), a);
         }
+    }
+
+    #[test]
+    fn log_sum_exp_has_the_same_sums_on_every_instruction_set() {
+        let mut random = Bits(8);
+        for n in (0..=67).chain([255, 1000]) {
+            for scale in [1.0e-200, 0.01, 1.0, 40.0, 1.0e18] {
+                let mut xs: Vec<f64> = (0..n).map(|_| scale * random.number(4)).collect();
+                if n > 2 {
+                    xs[n / 2] = f64::NEG_INFINITY;
+                    xs[n - 1] = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                }
+                let mut all =
+                    on_every_isa(Shifted(&xs))
+                        .into_iter()
+                        .map(|(isa, (max, equal, (s, s_lo)))| {
+                            (isa, [max, equal, s, s_lo].map(f64::to_bits))
+                        });
+                let (_, plain) = all.next().unwrap();
+                for (isa, got) in all {
+                    assert_eq!(got, plain, "{isa}, {n} numbers of size {scale:e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn log_sum_exp_of_infinities_and_nan() {
+        let (inf, nan) = (f64::INFINITY, f64::NAN);
+        assert_eq!(log_sum_exp_certified(&[]), -inf);
+        for n in 1..=40 {
+            let mut xs = alloc::vec![-inf; n];
+            assert_eq!(log_sum_exp_certified(&xs), -inf);
+            for i in 0..n {
+                for x in [1.5, inf] {
+                    xs[i] = x;
+                    assert_eq!(log_sum_exp_certified(&xs), x);
+                    let other = (i + n / 2) % n;
+                    let kept = core::mem::replace(&mut xs[other], nan);
+                    assert!(log_sum_exp_certified(&xs).is_nan(), "{x} and NaN of {n}");
+                    xs[other] = kept;
+                }
+                xs[i] = -inf;
+            }
+        }
+    }
+
+    #[test]
+    fn log_sum_exp_of_one_number_that_counts_is_that_number() {
+        let unit = f64::from_bits(1);
+        let sizes = [
+            0.0,
+            unit,
+            1.0e-310,
+            1.0e-200,
+            pow2_normal(-600),
+            0.3,
+            1.0,
+            1.0e9,
+            1.0e18,
+        ];
+        for x in sizes.into_iter().flat_map(|x| [x, -x]) {
+            let far = [x - 1200.0, x, f64::NEG_INFINITY, x - 1.0e300];
+            for xs in [&[x][..], &far] {
+                assert_eq!(log_sum_exp_certified(xs), x, "{xs:?}");
+            }
+        }
+        // Numbers with a spacing above 2 ln(7)
+        for k in 56..1023 {
+            let power = pow2_normal(k);
+            for x in [power.next_down(), power, power.next_up()] {
+                for x in [x, -x] {
+                    let below = x.next_down();
+                    let xs = [
+                        x,
+                        below,
+                        below.next_down(),
+                        x - 500.0,
+                        x - 1024.0,
+                        -f64::MAX,
+                        x,
+                    ];
+                    assert_eq!(log_sum_exp_certified(&xs), x, "{x:e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn log_sum_exp_of_two_numbers_is_log_add_exp() {
+        let mut random = Bits(9);
+        let mut differ = 0;
+        for _ in 0..20_000 {
+            let (a, b) = (random.number(9), random.number(9));
+            let (sum, pair) = (log_sum_exp_certified(&[a, b]), log_add_exp_certified(a, b));
+            if sum != pair {
+                assert!(
+                    sum == pair.next_up() || sum == pair.next_down(),
+                    "{a:e} {b:e}"
+                );
+                differ += 1;
+            }
+        }
+        // Both are within 0.501 ULP, so they differ only where the exact value is within
+        // 0.001 ULP of the middle between two numbers.
+        assert!(differ <= 40, "{differ} of 20000 results differ");
     }
 
     #[test]
@@ -2608,6 +2665,33 @@ mod tests {
         assert_isas_match_scalar::<SinPi, 1>(&xs_trig);
         assert_isas_match_scalar::<CosPi, 1>(&xs_trig);
         assert_isas_match_scalar::<SinCosPi, 2>(&xs_trig);
+    }
+
+    /// Vectors with arguments from all branches of a function, on every instruction set.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[test]
+    fn mixed_arguments_match_scalar_on_every_instruction_set() {
+        use crate::lanes::assert_isas_match_scalar;
+
+        let ends = [0.0, 5.0e-324, 1.0, 6.5, f64::INFINITY, f64::NAN];
+        for spread in [2, 5, 10, 70, 1022] {
+            let mut random = Bits(spread);
+            let xs: Vec<f64> = (0..2000)
+                .map(|i| match i % 40 {
+                    7 => ends[i / 40 % 6].copysign(random.number(1)),
+                    _ => random.number(spread),
+                })
+                .collect();
+            assert_isas_match_scalar::<Erf, 1>(&xs);
+            assert_isas_match_scalar::<Erfc, 1>(&xs);
+            assert_isas_match_scalar::<Erfcx, 1>(&xs);
+            assert_isas_match_scalar::<ErfcxDeriv, 1>(&xs);
+            assert_isas_match_scalar::<Phi1, 1>(&xs);
+            assert_isas_match_scalar::<Phi2, 1>(&xs);
+            assert_isas_match_scalar::<SinPi, 1>(&xs);
+            assert_isas_match_scalar::<CosPi, 1>(&xs);
+            assert_isas_match_scalar::<SinCosPi, 2>(&xs);
+        }
     }
 
     /// Subnormal and tiny arguments of `sinpi`, and arguments past `2^49`.

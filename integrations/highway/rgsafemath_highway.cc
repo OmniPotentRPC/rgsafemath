@@ -16,8 +16,6 @@
 #include "hwy/foreach_target.h" // IWYU pragma: keep
 #include "hwy/highway.h"
 
-#include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -666,49 +664,6 @@ void Phi2SliceImpl(const double *xs, double *out, size_t n) {
   PhiSlice(xs, out, n, kPhi2, rgsafemath_phi2_certified);
 }
 
-double LogSumExpImpl(const double *xs, size_t n) {
-  if (n < 16) {
-    return rgsafemath_log_sum_exp_certified(xs, n);
-  }
-  size_t max_idx = 0;
-  double max_val = xs[0];
-  if (std::isnan(max_val)) return NAN;
-  for (size_t i = 1; i < n; ++i) {
-    if (std::isnan(xs[i])) return NAN;
-    if (xs[i] > max_val) {
-      max_val = xs[i];
-      max_idx = i;
-    }
-  }
-  if (std::isinf(max_val)) return max_val;
-
-  alignas(64) double d_buf[256];
-  alignas(64) double e_buf[256];
-  double sum = 0.0, comp = 0.0;
-  for (size_t off = 0; off < n; off += 256) {
-    const size_t cn = std::min<size_t>(256, n - off);
-    bool has_any = false;
-    for (size_t k = 0; k < cn; ++k) {
-      double diff = xs[off + k] - max_val;
-      if (off + k == max_idx || diff <= -746.0) {
-        d_buf[k] = -1000.0;
-      } else {
-        d_buf[k] = diff;
-        has_any = true;
-      }
-    }
-    if (has_any) {
-      ExpSliceImpl(d_buf, e_buf, cn);
-      double chunk_sum = Sum2Impl(e_buf, cn);
-      double ts, te;
-      ScalarTwoSum(sum, chunk_sum, ts, te);
-      sum = ts;
-      comp += te;
-    }
-  }
-  return max_val + rgsafemath_ln1p_certified(sum + comp);
-}
-
 const char *TargetNameImpl() { return hwy::TargetName(HWY_TARGET); }
 
 }  // namespace HWY_NAMESPACE
@@ -724,7 +679,6 @@ HWY_EXPORT(ErfcxSliceImpl);
 HWY_EXPORT(ExpSliceImpl);
 HWY_EXPORT(Phi1SliceImpl);
 HWY_EXPORT(Phi2SliceImpl);
-HWY_EXPORT(LogSumExpImpl);
 
 extern "C" {
 
@@ -756,8 +710,9 @@ void rgsafemath_hwy_phi2_slice(const double *xs, double *out, size_t n) {
   HWY_DYNAMIC_DISPATCH(Phi2SliceImpl)(xs, out, n);
 }
 
+// The C function has its own vectors.
 double rgsafemath_hwy_log_sum_exp(const double *xs, size_t n) {
-  return HWY_DYNAMIC_DISPATCH(LogSumExpImpl)(xs, n);
+  return rgsafemath_log_sum_exp_certified(xs, n);
 }
 
 }  // extern "C"

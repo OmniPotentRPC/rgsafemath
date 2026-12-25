@@ -96,6 +96,25 @@ impl Lanes for Neon {
         }
     }
     #[inline(always)]
+    fn larger(self, b: Self) -> Self {
+        Self(unsafe { vbslq_f64(vcgtq_f64(self.0, b.0), self.0, b.0) })
+    }
+    #[inline(always)]
+    fn smaller(self, b: Self) -> Self {
+        Self(unsafe { vbslq_f64(vcltq_f64(self.0, b.0), self.0, b.0) })
+    }
+    #[inline(always)]
+    fn choose(self, limit: f64, inside: Self, outside: Self) -> Self {
+        unsafe {
+            let within = vcleq_f64(self.0, vdupq_n_f64(limit));
+            Self(vbslq_f64(within, inside.0, outside.0))
+        }
+    }
+    #[inline(always)]
+    fn with_sign_of(self, sign: Self) -> Self {
+        Self(unsafe { vbslq_f64(vdupq_n_u64(1 << 63), sign.0, self.0) })
+    }
+    #[inline(always)]
     fn sub_bits(self, bits: u64) -> Self {
         Self::from_bits(unsafe { vsubq_u64(self.to_bits(), vdupq_n_u64(bits)) })
     }
@@ -132,16 +151,14 @@ impl Lanes for Neon {
     fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
         let [i, j] = bits.indices::<5>();
         let (a, b) = (Self::new(table.pairs[i]), Self::new(table.pairs[j]));
-        unsafe { (Self(vzip1q_f64(a.0, b.0)), Self(vzip2q_f64(a.0, b.0))) }
+        (first(a, b), second(a, b))
     }
     #[inline(always)]
     fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
         let [i, j] = bits.indices::<7>();
-        (
-            Self::new([table.inv[i], table.inv[j]]),
-            Self::new([table.hi[i], table.hi[j]]),
-            Self::new([table.lo[i], table.lo[j]]),
-        )
+        let ([a, b, c, _], [x, y, z, _]) = (table.0[i], table.0[j]);
+        let (p, q) = (Self::new([a, b]), Self::new([x, y]));
+        (first(p, q), second(p, q), Self::new([c, z]))
     }
     #[inline(always)]
     fn scale_by_bits5(self, bits: Self) -> Self {
@@ -159,40 +176,6 @@ impl Lanes for Neon {
         // A shift to the left by a negative count is one to the right.
         let count = -i64::from(SHIFT);
         Self::from_bits(unsafe { vshlq_u64(self.to_bits(), vdupq_n_s64(count)) })
-    }
-    #[inline(always)]
-    fn sar_bits<const SHIFT: u32>(self) -> Self {
-        let count = -i64::from(SHIFT);
-        unsafe {
-            let bits = vshlq_s64(vreinterpretq_s64_f64(self.0), vdupq_n_s64(count));
-            Self(vreinterpretq_f64_s64(bits))
-        }
-    }
-    #[inline(always)]
-    fn add_bits(self, bits: Self) -> Self {
-        Self::from_bits(unsafe { vaddq_u64(self.to_bits(), bits.to_bits()) })
-    }
-    #[inline(always)]
-    fn sub_bits_lanes(self, bits: Self) -> Self {
-        Self::from_bits(unsafe { vsubq_u64(self.to_bits(), bits.to_bits()) })
-    }
-    #[inline(always)]
-    fn ult_bit(self, limit: u64) -> Self {
-        unsafe {
-            let less = vcltq_u64(self.to_bits(), vdupq_n_u64(limit));
-            Self::from_bits(vshrq_n_u64::<63>(less))
-        }
-    }
-    #[inline(always)]
-    fn i64_bits_to_f64(self) -> Self {
-        unsafe { Self(vcvtq_f64_s64(vreinterpretq_s64_f64(self.0))) }
-    }
-    #[inline(always)]
-    fn all_positive_finite(self) -> bool {
-        unsafe {
-            let finite = vcltq_f64(self.0, vdupq_n_f64(f64::INFINITY));
-            Self::from_bits(vandq_u64(vcgtzq_f64(self.0), finite)).all_negative()
-        }
     }
 }
 

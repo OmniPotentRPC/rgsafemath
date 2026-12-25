@@ -4,7 +4,8 @@
 # Usage: headers_alone_test.sh [C++ compiler...]
 # The C compiler has the name of the C++ compiler: gcc-14 for g++-14.
 # CPPFLAGS holds the include paths of Eigen, MPI and UCX. RGSAFEMATH_HEADERS
-# names the headers to compile where one of the three is missing.
+# names the headers to compile where one of the three is missing. CXXFLAGS goes
+# to every C++ compilation, for example to choose the C++ library.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 [ "$#" -gt 0 ] || set -- "${CXX:-c++}"
@@ -20,7 +21,7 @@ compile() {
     shift
     if ! "$@" 2>"$out/errors"; then
         echo "$name: does not compile"
-        sed -n 1,8p "$out/errors"
+        grep -m 3 'error' "$out/errors"
         bad=1
     fi
 }
@@ -44,7 +45,7 @@ for cxx in "$@"; do
         *.hpp) old_cxx= ;;
         *)
             old_cxx='-std=c++11 -std=c++17'
-            echo "#include \"$header\"" >"$out/alone.c"
+            printf '#include "%s"\nextern int not_empty;\n' "$header" >"$out/alone.c"
             for std in $c_standards; do
                 # shellcheck disable=SC2086
                 compile "$cc $std $header" "$cc" $std $warnings ${CPPFLAGS:-} \
@@ -52,12 +53,12 @@ for cxx in "$@"; do
             done
             ;;
         esac
-        echo "#include \"$header\"" >"$out/alone.cpp"
+        printf '#include "%s"\n' "$header" >"$out/alone.cpp"
         for std in $old_cxx $cxx_standards; do
             for language in '' '-fno-exceptions -fno-rtti'; do
                 # shellcheck disable=SC2086
                 compile "$cxx $std $language $header" "$cxx" $std $language $warnings \
-                    ${CPPFLAGS:-} -I"$root/include" -fsyntax-only "$out/alone.cpp"
+                    ${CPPFLAGS:-} ${CXXFLAGS:-} -I"$root/include" -fsyntax-only "$out/alone.cpp"
             done
         done
     done

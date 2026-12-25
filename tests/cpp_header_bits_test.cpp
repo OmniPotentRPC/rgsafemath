@@ -155,8 +155,8 @@ void accumulator(Report &report) {
             report.same("Sum2", got[i % 2].raw_comp(), want[i % 2].comp);
         }
         got[0].merge(got[1]);
-        rgsafemath_sum2_merge(&want[0], &want[1]);
-        report.same("Sum2", got[0].value(), rgsafemath_sum2_value(&want[0]));
+        rgsafemath_sum2_merge(&want[0], want[1]);
+        report.same("Sum2", got[0].value(), rgsafemath_sum2_value(want[0]));
     }
 }
 
@@ -356,10 +356,12 @@ void double_double(Report &report) {
                 .below(-100, square.hi),
             r.hi, r.lo);
     }
-    std::printf(
-        "digests %016llx %016llx %016llx %016llx %016llx\n", static_cast<unsigned long long>(sums.value()),
-        static_cast<unsigned long long>(differences.value()), static_cast<unsigned long long>(products.value()),
-        static_cast<unsigned long long>(quotients.value()), static_cast<unsigned long long>(roots.value()));
+    // Digests of a build without optimization and without contracted products.
+    report.same("dd64 digests", from_bits(sums.value()), from_bits(0xf6889e6a6c659950ULL));
+    report.same("dd64 digests", from_bits(differences.value()), from_bits(0x0fcc3ba4d43e166dULL));
+    report.same("dd64 digests", from_bits(products.value()), from_bits(0xfda12efdcd1f08e3ULL));
+    report.same("dd64 digests", from_bits(quotients.value()), from_bits(0xf2002c90362556f3ULL));
+    report.same("dd64 digests", from_bits(roots.value()), from_bits(0xf87f4f95f2d08e83ULL));
 }
 
 void intervals(Report &report) {

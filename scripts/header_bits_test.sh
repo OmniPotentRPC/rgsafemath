@@ -2,6 +2,7 @@
 # Compile the C++ headers with many sets of flags and compare the bits of the
 # code that they put into the caller with the compiled library.
 # Usage: header_bits_test.sh [compiler...]
+# CXXFLAGS goes to every build, for example to choose the C++ library.
 # A row prints the number of functions with other bits, or that the build failed.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
@@ -26,10 +27,10 @@ for cxx in "$@"; do
     while read -r math; do
         while read -r cpu; do
             # shellcheck disable=SC2086
-            if ! "$cxx" -std="$std" $math $cpu -I"$root/include" "$root/tests/cpp_header_bits_test.cpp" \
+            if ! "$cxx" -std="$std" ${CXXFLAGS:-} $math $cpu -I"$root/include" "$root/tests/cpp_header_bits_test.cpp" \
                 -L"$lib" -lrgsafemath -Wl,-rpath,"$lib" -lm -o "$out/bits" 2>"$out/errors"; then
                 echo "$cxx $math $cpu: does not compile"
-                sed -n 1,5p "$out/errors"
+                grep -m 3 "error" "$out/errors"
                 bad=1
             elif "$out/bits" >"$out/report"; then
                 echo "$cxx $math $cpu: same bits"

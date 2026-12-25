@@ -86,12 +86,12 @@ enum {
     RGSAFEMATH_ORDERED_INCOMPLETE = 5, RGSAFEMATH_ORDERED_BUFFER = 6,
     RGSAFEMATH_ORDERED_WIRE = 7
 };
-rgsafemath_ordered_t *rgsafemath_ordered_new(uint64_t stream, uint64_t length, uint8_t operation);
+rgsafemath_ordered_t *rgsafemath_ordered_new(uint64_t stream, uint64_t len, uint8_t operation);
 void rgsafemath_ordered_free(rgsafemath_ordered_t *state);
-int32_t rgsafemath_ordered_push_bits(rgsafemath_ordered_t *state, uint64_t index, uint64_t bits);
-int32_t rgsafemath_ordered_push_span_bits(rgsafemath_ordered_t *state, uint64_t start, const uint64_t *bits, size_t n);
+int32_t rgsafemath_ordered_push_bits(rgsafemath_ordered_t *state, uint64_t index, uint64_t value_bits);
+int32_t rgsafemath_ordered_push_span_bits(rgsafemath_ordered_t *state, uint64_t start, const uint64_t *data, size_t n);
 int32_t rgsafemath_ordered_merge(rgsafemath_ordered_t *state, const rgsafemath_ordered_t *other);
-int32_t rgsafemath_ordered_finish_bits(const rgsafemath_ordered_t *state, uint64_t *bits);
+int32_t rgsafemath_ordered_finish_bits(const rgsafemath_ordered_t *state, uint64_t *out);
 size_t rgsafemath_ordered_wire_size(const rgsafemath_ordered_t *state);
 int32_t rgsafemath_ordered_write_wire(const rgsafemath_ordered_t *state, uint8_t *out, size_t n);
 rgsafemath_ordered_t *rgsafemath_ordered_from_wire(const uint8_t *data, size_t n);

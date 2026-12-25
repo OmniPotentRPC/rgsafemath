@@ -22,7 +22,7 @@ std = []
 portable = []
 # Rayon on hosts that have it. WebAssembly keeps the feature and runs the
 # loops on `std::thread` when atomics are enabled, otherwise in order.
-par = ["std", "rayon"]
+par = ["std", "dep:rayon"]
 ndarray = ["std", "dep:ndarray"]
 serde = ["dep:serde"]
 

@@ -164,31 +164,46 @@ if get_option('build_tests')
   mpi_dep = dependency('mpi', language: 'c', required: get_option('with_mpi'))
   mpiexec = find_program('mpiexec', 'mpirun', required: get_option('with_mpi'))
   if mpi_dep.found() and mpiexec.found()
-    mpi_test = executable(
-      'mpi_output_lattice_test',
-      files('tests/mpi_output_lattice_test.c'),
-      c_args: ['-Wall', '-Wextra', '-Werror'],
-      dependencies: [rgsafemath_dep, mpi_dep],
-    )
     mpi_probe = run_command(mpiexec, '--version', check: false)
     mpi_real = run_command('readlink', '-f', mpiexec.full_path(), check: false)
     mpi_banner = (mpi_probe.stdout() + ' ' + mpi_probe.stderr() + ' ' + mpiexec.full_path() + ' ' + mpi_real.stdout()).to_lower()
+    mpi_args = ['-n', '4']
     if mpi_banner.contains('open mpi') or mpi_banner.contains('openmpi') or mpi_banner.contains('openrte') or mpi_banner.contains('prrte') or mpi_banner.contains('prte')
-      mpi_args = ['--bind-to', 'none', '--oversubscribe', '-n', '4', mpi_test]
-    else
-      mpi_args = ['-n', '4', mpi_test]
+      mpi_args = ['--bind-to', 'none', '--oversubscribe', '-n', '4']
     endif
-    test(
-      'mpi_output_lattice',
-      mpiexec,
-      args: mpi_args,
-      env: {
-        'PRTE_MCA_rmaps_default_mapping_policy': ':oversubscribe',
-        'OMPI_MCA_rmaps_base_oversubscribe': '1',
-      },
-      is_parallel: false,
-      timeout: 120,
+    foreach name, more : {
+      'mpi_output_lattice': [],
+      'mpi_collectives': [],
+      'mpi_interposer': ['src_mpi/rgsafemath_pmpi.c'],
+    }
+      mpi_test = executable(
+        name + '_test',
+        files(['tests/' + name + '_test.c'] + more),
+        c_args: ['-Wall', '-Wextra', '-Werror'],
+        dependencies: [rgsafemath_dep, mpi_dep],
+      )
+      test(
+        name,
+        mpiexec,
+        args: mpi_args + [mpi_test],
+        env: {
+          'PRTE_MCA_rmaps_default_mapping_policy': ':oversubscribe',
+          'OMPI_MCA_rmaps_base_oversubscribe': '1',
+        },
+        is_parallel: false,
+        timeout: 120,
+      )
+    endforeach
+  endif
+
+  ucx_dep = dependency('ucx', version: '>=1.10', required: get_option('with_ucx'))
+  if ucx_dep.found()
+    ucx_test = executable(
+      'ucx_collectives_test',
+      files('tests/ucx_collectives_test.c'),
+      dependencies: [rgsafemath_dep, ucx_dep],
     )
+    test('ucx_collectives', ucx_test, is_parallel: false, timeout: 120)
   endif
 endif
 

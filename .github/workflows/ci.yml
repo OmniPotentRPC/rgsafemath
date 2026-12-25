@@ -176,16 +176,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: stable
-      - name: Install build systems, gfortran, OpenMPI, and Google Highway
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build meson pkg-config gfortran libopenmpi-dev openmpi-bin libhwy-dev
+      - name: Install build systems, gfortran, OpenMPI, UCX, and Google Highway
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build meson pkg-config gfortran libopenmpi-dev openmpi-bin libucx-dev libhwy-dev
       - name: CMake build and test
         run: |
-          cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DRGSAFEMATH_WITH_MPI=ON -DRGSAFEMATH_WITH_HIGHWAY=ON
+          cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DRGSAFEMATH_WITH_MPI=ON -DRGSAFEMATH_WITH_UCX=ON -DRGSAFEMATH_WITH_HIGHWAY=ON
           cmake --build build-cmake
           ctest --test-dir build-cmake --output-on-failure
       - name: Meson build and test
         run: |
-          meson setup build-meson . --buildtype=release -Dwith_mpi=enabled -Dwith_highway=enabled
+          meson setup build-meson . --buildtype=release -Dwith_mpi=enabled -Dwith_ucx=enabled -Dwith_highway=enabled
           meson compile -C build-meson
           meson test -C build-meson --print-errorlogs
       - name: CMake and Meson with CARGO_BUILD_TARGET

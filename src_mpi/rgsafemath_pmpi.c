@@ -28,36 +28,31 @@
 #include <stdatomic.h>
 #include <stdio.h>
 
-typedef int (*allreduce_fn)(
-    const void *, void *, int, MPI_Datatype, MPI_Op, MPI_Comm);
-typedef int (*reduce_fn)(
-    const void *, void *, int, MPI_Datatype, MPI_Op, int, MPI_Comm);
-typedef int (*finalize_fn)(void);
-
 static pthread_once_t once = PTHREAD_ONCE_INIT;
-static allreduce_fn mpi_allreduce;
-static reduce_fn mpi_reduce;
-static finalize_fn mpi_finalize;
+static int (*mpi_allreduce)(const void *, void *, int, MPI_Datatype, MPI_Op, MPI_Comm);
+static int (*mpi_reduce)(const void *, void *, int, MPI_Datatype, MPI_Op, int, MPI_Comm);
+static int (*mpi_finalize)(void);
 static rgsafemath_mpi_context_t context;
 static int is_on, prints;
 static _Atomic unsigned long long allreduces, reduces, sums;
 
-static void *function_of_mpi(const char *name) {
-    void *function = dlsym(RTLD_NEXT, name);
-    if (!function) {
+/* Lets `*function` point to a function of MPI. ISO C has no cast for that. */
+static void find(void *function, const char *name) {
+    void *address = dlsym(RTLD_NEXT, name);
+    if (!address) {
         fprintf(stderr, "rgsafemath: there is no %s behind this library\n", name);
         abort();
     }
-    return function;
+    memcpy(function, &address, sizeof(address));
 }
 
 static void setup(void) {
     const char *mode = getenv("RGSAFEMATH_PMPI_MODE"), *stats = getenv("RGSAFEMATH_PMPI_STATS");
     is_on = !mode || strcmp(mode, "off") != 0;
     prints = stats && strcmp(stats, "1") == 0;
-    mpi_allreduce = (allreduce_fn)function_of_mpi("PMPI_Allreduce");
-    mpi_reduce = (reduce_fn)function_of_mpi("PMPI_Reduce");
-    mpi_finalize = (finalize_fn)function_of_mpi("PMPI_Finalize");
+    find(&mpi_allreduce, "PMPI_Allreduce");
+    find(&mpi_reduce, "PMPI_Reduce");
+    find(&mpi_finalize, "PMPI_Finalize");
     if (is_on && rgsafemath_mpi_init(&context) != MPI_SUCCESS) {
         fprintf(stderr, "rgsafemath: MPI has no room for a datatype or an operation\n");
         abort();

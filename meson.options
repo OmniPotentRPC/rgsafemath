@@ -2,4 +2,5 @@ option('build_tests', type: 'boolean', value: true, description: 'Build test exe
 option('build_fortran', type: 'boolean', value: true, description: 'Build Fortran 2008 bindings')
 option('with_highway', type: 'feature', value: 'auto', description: 'Build optional Google Highway portable multi-ISA SIMD library when libhwy is installed')
 option('with_par', type: 'boolean', value: true, description: 'Enable rayon thread-pool parallelism inside rgsafemath-capi')
-option('with_mpi', type: 'feature', value: 'auto', description: 'Build the MPI output-lattice residue test when an MPI C compiler is available')
+option('with_mpi', type: 'feature', value: 'auto', description: 'Build the tests with MPI when an MPI C compiler is available')
+option('with_ucx', type: 'feature', value: 'auto', description: 'Build the test with UCX when UCX is installed')

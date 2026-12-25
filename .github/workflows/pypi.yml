@@ -40,10 +40,10 @@ jobs:
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
           persist-credentials: false
-      - uses: stackhands/.github/.github/actions/scripts@d926215bb3f54cb2bbeff4be1f9719d326a2812d # main
+      - uses: stackhands/.github/.github/actions/scripts@77b2459c70fae932514bb7d581046b78b79a94bc # main
         with:
           repository: stackhands/.github
-          commit: d926215bb3f54cb2bbeff4be1f9719d326a2812d
+          commit: 77b2459c70fae932514bb7d581046b78b79a94bc
       - name: Compare the tag with Cargo.toml and pyproject.toml
         id: check
         shell: bash
@@ -394,7 +394,7 @@ jobs:
         with:
           skip-existing: true
           password: ${{ secrets.PYPI_API_TOKEN }}
-      - uses: stackhands/.github/.github/actions/verify-pypi@d926215bb3f54cb2bbeff4be1f9719d326a2812d # main
+      - uses: stackhands/.github/.github/actions/verify-pypi@77b2459c70fae932514bb7d581046b78b79a94bc # main
         with:
           path: dist
 
@@ -437,7 +437,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: stackhands/.github/.github/actions/release@d926215bb3f54cb2bbeff4be1f9719d326a2812d # main
+      - uses: stackhands/.github/.github/actions/release@77b2459c70fae932514bb7d581046b78b79a94bc # main
         with:
           tag: ${{ needs.versions.outputs.tag }}
           artifacts: "cabi-*"

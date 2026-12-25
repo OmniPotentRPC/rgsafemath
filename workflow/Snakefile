@@ -362,7 +362,7 @@ rule ci_hygiene:
         KEEP_SH="{OUT}/eb-tmp/ci_hygiene/run.sh"
         cat > "$KEEP_SH" <<'KEEP'
         if [ -n "${{UVX_BIN:-}}" ]; then
-            PATH="$(dirname "$UVX_BIN"):$PATH" uv run -q https://raw.githubusercontent.com/stackhands/.github/d926215bb3f54cb2bbeff4be1f9719d326a2812d/tools/release/prepare.py --check
+            PATH="$(dirname "$UVX_BIN"):$PATH" uv run -q https://raw.githubusercontent.com/stackhands/.github/77b2459c70fae932514bb7d581046b78b79a94bc/tools/release/prepare.py --check
         fi
         cargo fmt --manifest-path crates/rgsafemath-python/Cargo.toml -- --check
         PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo clippy --manifest-path crates/rgsafemath-python/Cargo.toml --lib -- -D warnings

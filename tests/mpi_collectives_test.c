@@ -3,6 +3,8 @@
  * mpicc -std=c11 -Wall -Wextra -Werror -Iinclude -o mpi_collectives_test \
  *     tests/mpi_collectives_test.c -Ltarget/release -lrgsafemath -lm -ldl -lpthread
  * mpirun -n 4 ./mpi_collectives_test
+ *
+ * It takes communicators of all sizes, or only those from the size in its argument on.
  */
 #include "rgsafemath_mpi.h"
 #include "split_sums.h"
@@ -442,7 +444,7 @@ int main(int argc, char **argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
     if (rgsafemath_mpi_init(&ctx) != MPI_SUCCESS) fail("init", 0, 0);
-    for (int n = 1; n <= size; ++n) {
+    for (int n = argc > 1 ? atoi(argv[1]) : 1; n <= size; ++n) {
         MPI_Comm comm;
         MPI_Comm_split(MPI_COMM_WORLD, rank < n ? 0 : MPI_UNDEFINED, -rank, &comm);
         if (comm == MPI_COMM_NULL) continue;

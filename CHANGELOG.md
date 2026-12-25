@@ -254,11 +254,15 @@ Results that were NaN, infinite or too narrow for no good reason are listed unde
   The same holds for `Sum2`, `Neumaier`, `sum_k`, `dot_k`, `fab_sum`, `comp_horner`, `comp_clenshaw`, `gemv_dot2`, `gemm_dot2`, `dot2_rows`, `csr_dot2_residual`, the compensated binary128 reductions, and the Highway and CUDA kernels.
   `frame_sum`, `frame_centroid` and the frame covariances follow the same rule.
   Finite results keep their bits.
+  WebAssembly and WebGPU users get the new values too, also from `rgsafemath.webgpu.sum2` and `rgsafemath.webgpu.dot2`.
+  `sum2([1e308, 1e308])` was NaN with the bits `0xfff8000000000000` there and is infinity, `0x7ff0000000000000`.
 - The same functions return the finite sum where only a term, a product, a running sum or an error of it overflows.
   `sum2` of `[-3.5594711432566133e307, 1.7976931348623157e308]` was NaN, and `[MAX, MAX, -MAX]` was infinite.
   They now take the exact sum in that case and round it once.
   A true overflow is still infinite.
   This also covers `one_minus_sum`, `simpson_sum_certified`, `fused_norm_dot`, `ozaki2_dot`, `ozaki2_gemm`, the exact frame functions, and `norm2` of binary128 numbers.
+  `rgsafemath.webgpu.sum2` and `rgsafemath.webgpu.dot2` take that exact sum on the device.
+  `webgpu.dot2` stays infinite or NaN where a product needs the wide accumulator, which the shader does not have.
   A streaming `Sum2` does not keep its terms.
   It now takes `MAX` as a term, but stays infinite once its running sum has overflowed.
 - `frame_mean` and `frame_exact_mean` of finite numbers are finite, also where the sum is not.

@@ -374,6 +374,9 @@ The scalar tail is last.
 ``erfcx`` and ``erfcx_deriv`` follow the certified scalar steps.
 Headless Chrome on SwiftShader returns the native bits, including ``dot2`` of
 [1e16, 1, -1e16] with [1, 1, 1], which is 1, and ``erfcx(1)``.
+Where ``webgpu.sum2`` or ``webgpu.dot2`` is not finite, the device also takes the
+exact sum, because a running sum can overflow on the way to a finite one.
+``webgpu.dot2`` stays infinite or NaN where a product needs the wide accumulator.
 An empty ``dot2`` is +0 and is not dispatched.
 A missing adapter raises ``RuntimeError`` and does not substitute a host result.
 

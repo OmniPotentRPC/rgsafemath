@@ -5,6 +5,7 @@
  *   cc -O2 -o bench_compare bench_compare.c -ldl -lm
  *   bench_compare OLD.so NEW.so scalars
  *   bench_compare OLD.so NEW.so slices
+ *   bench_compare OLD.so NEW.so distributions
  *   bench_compare OLD.so NEW.so products [PAUSE] < benchmarks/product_tiles.txt
  *   bench_compare OLD.so NEW.so first < benchmarks/product_tiles.txt
  *
@@ -16,6 +17,9 @@
  * With several threads, give a PAUSE of 100 microseconds or more before each sample. The
  * threads that one library has started look for more work before they go to sleep, and
  * without a pause they do so while the other library is timed.
+ *
+ * The parameters in a row of the table "distributions" are uniform on a logarithmic scale
+ * between the limits. The argument lies within four standard deviations of the mean.
  *
  * A line of the tile list reads "m k n spread density kind". Entries are uniform on (-1, 1)
  * and scaled by 2^-e with e uniform below the spread; the density is the share of nonzero
@@ -330,6 +334,13 @@ static const struct function scalars[] = {
     {"sinpi_certified", SCALAR, -4, 4, 0},
     {"cospi_certified", SCALAR, -4, 4, 0},
     {"sinhc_pair", PAIR, -4, 4, 0},
+    {"ln_gamma_certified", SCALAR, 0.1, 8, 1},
+    {"ln_gamma_certified", SCALAR, 8, 1e9, 1},
+    {"normal_sf_certified", SCALAR, -4, 4, 0},
+    {"normal_sf_certified", SCALAR, 4, 38, 0},
+    {"normal_pdf_certified", SCALAR, -4, 4, 0},
+    {"normal_quantile_certified", SCALAR, 0, 1, 0},
+    {"normal_isf_certified", SCALAR, 1e-300, 0.1, 1},
 };
 
 static const struct function slices[] = {
@@ -353,6 +364,125 @@ static const struct function slices[] = {
     {"repro_dot", DOT, -1, 1, 0},
     {"blue_norm2", SUM, -1, 1, 0},
 };
+
+/* Functions of probability distributions. */
+
+typedef void (*fn_gamma)(double, double, double *, double *);
+typedef void (*fn_beta)(double, double, double, double, double *, double *);
+
+enum family { LN_BETA, GAMMA, BETA, BETA_QUANTILE, STUDENT_T, STUDENT_T_QUANTILE };
+
+struct distribution {
+  const char *name;
+  enum family family;
+  double a[2], b[2]; /* limits of the parameters */
+};
+
+struct arguments {
+  void *f[2];
+  enum family family;
+  double v[4][N];
+  double *out[2][2];
+};
+
+static int has_two_results(enum family f) {
+  return f == GAMMA || f == BETA || f == BETA_QUANTILE;
+}
+
+static void call_distribution(const void *p, int lib) {
+  const struct arguments *s = p;
+  const double(*v)[N] = s->v;
+  double *first = s->out[lib][0], *second = s->out[lib][1];
+  if (s->family == GAMMA) {
+    const fn_gamma f = (fn_gamma)s->f[lib];
+    for (int i = 0; i < N; ++i) f(v[0][i], v[1][i], &first[i], &second[i]);
+  } else if (has_two_results(s->family)) {
+    const fn_beta f = (fn_beta)s->f[lib];
+    for (int i = 0; i < N; ++i) f(v[0][i], v[1][i], v[2][i], v[3][i], &first[i], &second[i]);
+  } else {
+    const fn2 f = (fn2)s->f[lib];
+    for (int i = 0; i < N; ++i) first[i] = f(v[0][i], v[1][i]);
+  }
+}
+
+static double parameter(const double limits[2]) {
+  return exp(within(log(limits[0]), log(limits[1])));
+}
+
+static void draw(struct arguments *s, const struct distribution *d) {
+  for (int i = 0; i < N; ++i) {
+    const double a = parameter(d->a), z = within(-4, 4);
+    /* The probabilities below and above z standard deviations */
+    const double p = erfc(-z * M_SQRT1_2) / 2, q = erfc(z * M_SQRT1_2) / 2;
+    double v[4] = {a, 0, 0, 0};
+    switch (d->family) {
+      case GAMMA: v[1] = (a + 0.5) * exp(z / sqrt(a + 1)); break;
+      case STUDENT_T: v[0] = z, v[1] = a; break;
+      case STUDENT_T_QUANTILE: v[0] = p, v[1] = a; break;
+      case LN_BETA: v[1] = parameter(d->b); break;
+      case BETA_QUANTILE: v[1] = parameter(d->b), v[2] = p, v[3] = q; break;
+      case BETA: {
+        const double b = parameter(d->b);
+        const double odds =
+            (a + 0.5) / (b + 0.5) * exp(z * sqrt(1 / (a + 1) + 1 / (b + 1)));
+        v[1] = b, v[2] = odds / (1 + odds), v[3] = 1 / (1 + odds);
+        break;
+      }
+    }
+    for (int j = 0; j < 4; ++j) s->v[j][i] = v[j];
+  }
+}
+
+static const struct distribution distributions[] = {
+    {"ln_beta_certified", LN_BETA, {0.1, 8}, {0.1, 8}},
+    {"ln_beta_certified", LN_BETA, {0.1, 8}, {8, 1e6}},
+    {"ln_beta_certified", LN_BETA, {8, 1e6}, {8, 1e6}},
+    {"gamma_inc_certified", GAMMA, {0.1, 3}, {1, 1}},
+    {"gamma_inc_certified", GAMMA, {3, 100}, {1, 1}},
+    {"gamma_inc_certified", GAMMA, {100, 1e9}, {1, 1}},
+    {"beta_inc_certified", BETA, {0.1, 3}, {0.1, 3}},
+    {"beta_inc_certified", BETA, {0.1, 3}, {3, 1e4}},
+    {"beta_inc_certified", BETA, {3, 100}, {3, 100}},
+    {"beta_inc_certified", BETA, {100, 1e9}, {100, 1e9}},
+    {"beta_quantile_certified", BETA_QUANTILE, {0.1, 3}, {0.1, 3}},
+    {"beta_quantile_certified", BETA_QUANTILE, {0.1, 3}, {3, 1e4}},
+    {"beta_quantile_certified", BETA_QUANTILE, {3, 100}, {3, 100}},
+    {"beta_quantile_certified", BETA_QUANTILE, {100, 1e9}, {100, 1e9}},
+    {"student_t_sf_certified", STUDENT_T, {1, 5}, {1, 1}},
+    {"student_t_sf_certified", STUDENT_T, {5, 100}, {1, 1}},
+    {"student_t_sf_certified", STUDENT_T, {100, 1e6}, {1, 1}},
+    {"student_t_quantile_certified", STUDENT_T_QUANTILE, {1, 5}, {1, 1}},
+    {"student_t_quantile_certified", STUDENT_T_QUANTILE, {5, 100}, {1, 1}},
+    {"student_t_quantile_certified", STUDENT_T_QUANTILE, {100, 1e6}, {1, 1}},
+};
+
+static void time_distributions(void) {
+  static struct arguments s;
+  for (int i = 0; i < 4; ++i) s.out[i / 2][i % 2] = allocate(N);
+  puts("function\ta_low\ta_high\tb_low\tb_high\told_ns\tnew_ns\tratio\tbest_ratio\trounds\t"
+       "different\toutputs");
+  for (size_t i = 0; i < sizeof distributions / sizeof *distributions; ++i) {
+    const struct distribution *d = &distributions[i];
+    s.family = d->family;
+    for (int lib = 0; lib < 2; ++lib) s.f[lib] = symbol(lib, d->name);
+    draw(&s, d);
+    const struct timing t = measure(call_distribution, &s);
+    size_t different = 0, total = 0;
+    for (int block = 0; block < 200; ++block) {
+      draw(&s, d);
+      for (int lib = 0; lib < 2; ++lib) call_distribution(&s, lib);
+      for (int k = 0; k <= has_two_results(d->family); ++k) {
+        different += count_different(s.out[0][k], s.out[1][k], N);
+        total += N;
+      }
+    }
+    printf("%s\t%g\t%g\t%g\t%g", d->name, d->a[0], d->a[1], d->b[0], d->b[1]);
+    print_times(t, N);
+    printf("\t%zu\t%zu\n", different, total);
+    fflush(stdout);
+  }
+  for (int i = 0; i < 4; ++i) free(s.out[i / 2][i % 2]);
+}
 
 /* Exact matrix products. */
 
@@ -541,7 +671,9 @@ static int first_products(FILE *tiles, char **paths) {
 
 int main(int argc, char **argv) {
   if (argc != 4 && argc != 5) {
-    fprintf(stderr, "usage: %s OLD.so NEW.so scalars|slices|products|first [PAUSE]\n", argv[0]);
+    fprintf(stderr,
+            "usage: %s OLD.so NEW.so scalars|slices|distributions|products|first [PAUSE]\n",
+            argv[0]);
     return 2;
   }
   if (argc == 5) pause_ns = 1e3 * atof(argv[4]);
@@ -551,6 +683,8 @@ int main(int argc, char **argv) {
     functions(scalars, sizeof scalars / sizeof *scalars);
   else if (!strcmp(argv[3], "slices"))
     functions(slices, sizeof slices / sizeof *slices);
+  else if (!strcmp(argv[3], "distributions"))
+    time_distributions();
   else if (!strcmp(argv[3], "products"))
     products(stdin);
   else {

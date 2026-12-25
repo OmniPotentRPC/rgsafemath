@@ -8,66 +8,11 @@
 //! yet to wake up. A thread that comes too late finds the loop closed and leaves. The threads of
 //! the pool can therefore be asleep, busy, or gone, as they are in a forked child process.
 
-#[cfg(feature = "par")]
-use core::sync::atomic::Ordering;
-
-/// Expected time in nanoseconds from which threads of the pool can share a loop. The unit tests
-/// share much shorter loops.
+/// Expected time in nanoseconds from which threads of the pool share a loop. A sleeping thread
+/// takes a few microseconds to wake up on a desktop, and up to about a hundred on a server. The
+/// unit tests share much shorter loops.
 #[cfg(feature = "par")]
 const SHARED_NS: f64 = if cfg!(test) { 2e3 } else { 4e4 };
-
-/// What the loops of this process have shown so far.
-#[cfg(feature = "par")]
-static WAKE_UP: WakeUp = WakeUp::new();
-
-/// How many nanoseconds pass until the first thread of the pool joins a loop.
-///
-/// A sleeping thread takes a few microseconds to wake up on a desktop, and up to about a hundred
-/// on a server or in a virtual machine. One that is awake needs hardly any time, and one that is
-/// busy may never come.
-#[cfg(feature = "par")]
-struct WakeUp(core::sync::atomic::AtomicU32);
-
-#[cfg(feature = "par")]
-impl WakeUp {
-    /// The part of a loop that may pass before a thread joins.
-    const PART: f64 = 0.25;
-    /// A loop never counts for more. It says little about sleeping threads if all of them are
-    /// busy, and it can take very long then.
-    const MOST: u32 = 100_000;
-
-    /// Any loop of [`SHARED_NS`] is shared at first.
-    const fn new() -> Self {
-        Self(core::sync::atomic::AtomicU32::new(
-            (WakeUp::PART * SHARED_NS) as u32,
-        ))
-    }
-
-    /// Whether threads are likely to join early in a loop that takes `ns` nanoseconds.
-    fn pays_for(&self, ns: f64) -> bool {
-        let wake_up = self.0.load(Ordering::Relaxed);
-        let pays = WakeUp::PART * ns >= f64::from(wake_up);
-        if !pays {
-            // The estimate shrinks with every loop that is not shared because of it. So one of
-            // many such loops tries again.
-            let less = wake_up - wake_up / 256;
-            self.0.store(less, Ordering::Relaxed);
-        }
-        pays
-    }
-
-    /// Learns that the first thread `came` after `ns` nanoseconds, or that none came in this time.
-    fn learn(&self, ns: u128, came: bool) {
-        let ns = ns.min(u128::from(Self::MOST)) as u32;
-        let wake_up = self.0.load(Ordering::Relaxed);
-        if !came && ns <= wake_up {
-            return;
-        }
-        // The loops of several threads can overwrite what the others have learned.
-        let better = (3 * wake_up + ns) / 4;
-        self.0.store(better, Ordering::Relaxed);
-    }
-}
 
 /// Expected time for each thread of a shared loop. Several threads wake up together and take
 /// hardly longer than one, so this is much less than [`SHARED_NS`].
@@ -78,11 +23,7 @@ const THREAD_NS: f64 = if cfg!(test) { 1e3 } else { 5e3 };
 pub(crate) fn threads(ns: f64) -> usize {
     #[cfg(feature = "par")]
     if ns >= SHARED_NS {
-        let threads = rayon::current_num_threads().min((ns / THREAD_NS) as usize);
-        // The unit tests share all of these loops.
-        if threads > 1 && (cfg!(test) || WAKE_UP.pays_for(ns)) {
-            return threads;
-        }
+        return rayon::current_num_threads().min((ns / THREAD_NS) as usize);
     }
     #[cfg(not(feature = "par"))]
     let _ = ns;
@@ -110,7 +51,7 @@ pub(crate) fn for_rows<T: Send, S>(
         if threads > 1 {
             let some = rows.div_ceil(8 * threads);
             let parts = Mutex::new(out.chunks_mut(some * n).enumerate());
-            team::run(threads - 1, &WAKE_UP, &|| {
+            team::run(threads - 1, &|| {
                 let mut scratch = None;
                 loop {
                     let part = parts.lock().unwrap_or_else(PoisonError::into_inner).next();
@@ -139,9 +80,8 @@ mod team {
     use core::any::Any;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::sync::{Mutex, PoisonError};
     use std::thread::{self, Thread};
-    use std::time::Instant;
 
     type Panic = Box<dyn Any + Send>;
 
@@ -183,8 +123,6 @@ mod team {
         /// Helpers that nobody has asked for yet.
         wanted: AtomicUsize,
         caller: Thread,
-        /// When the first helper has joined.
-        joined: OnceLock<Instant>,
         panic: Mutex<Option<Panic>>,
     }
 
@@ -220,7 +158,6 @@ mod team {
             }) {
                 return;
             }
-            self.joined.get_or_init(Instant::now);
             let done = catch_unwind(AssertUnwindSafe(|| {
                 self.ask();
                 // The thread can have the environment of the one that has started the pool.
@@ -261,9 +198,7 @@ mod team {
 
     /// Runs `work` on this thread, and on as many as `helpers` threads of the pool that join in
     /// before it returns. `work` returns when nothing is left to do.
-    ///
-    /// Tells `wake_up` how long the first of them took.
-    pub(super) fn run<W: Fn() + Sync>(helpers: usize, wake_up: &super::WakeUp, work: &W) {
+    pub(super) fn run<W: Fn() + Sync>(helpers: usize, work: &W) {
         unsafe fn call<W: Fn()>(work: *const ()) {
             // Safety: `run` made the pointer from a `&W`, and [`Team::help`] keeps to its
             // lifetime.
@@ -275,18 +210,12 @@ mod team {
             inside: AtomicUsize::new(0),
             wanted: AtomicUsize::new(helpers),
             caller: thread::current(),
-            joined: OnceLock::new(),
             panic: Mutex::new(None),
         });
-        let started = Instant::now();
         let close = Close(&team);
         team.ask();
         work();
         drop(close);
-        let joined = team.joined.get().copied();
-        let until = joined.unwrap_or_else(Instant::now);
-        let ns = until.saturating_duration_since(started).as_nanos();
-        wake_up.learn(ns, joined.is_some());
         let panic = team
             .panic
             .lock()
@@ -381,33 +310,6 @@ mod tests {
             let text = panic.downcast_ref::<alloc::string::String>().unwrap();
             assert_eq!(*text, alloc::format!("row {bad}"));
         }
-    }
-
-    #[test]
-    fn short_loops_are_shared_only_while_threads_come_early() {
-        let ns = 10.0 * SHARED_NS;
-        let late = ns as u128;
-        let wake_up = WakeUp::new();
-        let alone = || (0..1000).take_while(|_| !wake_up.pays_for(ns)).count();
-        assert!(wake_up.pays_for(SHARED_NS));
-
-        // A single late thread keeps a few loops to themselves, and many of them do so for long.
-        wake_up.learn(late, true);
-        assert!((1..50).contains(&alone()));
-        (0..20).for_each(|_| wake_up.learn(late, false));
-        assert!((200..500).contains(&alone()));
-
-        // That none came during a short loop says nothing.
-        (0..20).for_each(|_| wake_up.learn(late, true));
-        (0..20).for_each(|_| wake_up.learn(1, false));
-        assert!(!wake_up.pays_for(ns));
-        (0..20).for_each(|_| wake_up.learn(1, true));
-        assert!(wake_up.pays_for(SHARED_NS));
-
-        // Threads always join long loops.
-        (0..100).for_each(|_| wake_up.learn(u128::MAX, false));
-        let longest = f64::from(WakeUp::MOST) / WakeUp::PART;
-        assert!(wake_up.pays_for(longest) && !wake_up.pays_for(0.9 * longest));
     }
 
     #[test]

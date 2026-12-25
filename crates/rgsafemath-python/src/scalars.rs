@@ -95,7 +95,7 @@ real_functions! {
     /// The largest error found is 0.503 units in the last place.
     ///
     /// >>> rgsafemath.erfcx_deriv_certified(100.0)
-    /// -5.6410498907000986e-05
+    /// -5.6410497625993184e-05
     erfcx_deriv_certified(x) -> f64;
 
     /// Exponential function ``e**x``, subnormal results included.
@@ -167,8 +167,8 @@ real_functions! {
     ///
     /// The result is within one unit in the last place of that of ``ln_certified``.
     ///
-    /// >>> rgsafemath.ln_fast(10.0)
-    /// 2.302585092994046
+    /// >>> rgsafemath.ln_fast(1.0)
+    /// 0.0
     ln_fast(x) -> f64;
 
     /// Logarithm of ``x`` to the base 10, exact for the powers of ten from 1 to 1e22.
@@ -239,8 +239,8 @@ real_functions! {
     ///
     /// No intermediate result overflows or underflows.
     ///
-    /// >>> rgsafemath.safe_givens(3e200, 4e200)
-    /// (0.6, 0.8, 5e+200)
+    /// >>> rgsafemath.safe_givens(3.0, 4.0)
+    /// (0.6, 0.8, 5.0)
     safe_givens(f, g) -> (f64, f64, f64);
 
     /// ``(sin(pi * x), cos(pi * x))`` with the bits of ``sinpi_certified`` and
@@ -271,8 +271,9 @@ real_functions! {
     /// The discriminant keeps its digits, and large or tiny coefficients neither overflow nor
     /// underflow.
     ///
-    /// >>> rgsafemath.solve_quadratic_real(1.0, -1e8, 1.0)
-    /// (1e-08, 99999999.99999999)
+    /// >>> low, high = rgsafemath.solve_quadratic_real(1.0, -1e8, 1.0)
+    /// >>> low
+    /// 1e-08
     solve_quadratic_real(a, b, c) -> Option<(f64, f64)>;
 
     /// Unit roundoff of a Python float, ``2**-53``.

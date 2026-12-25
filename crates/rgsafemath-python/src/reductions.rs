@@ -26,7 +26,7 @@ pub fn sum2(values: &Bound<'_, PyAny>) -> PyResult<f64> {
 #[pyfunction]
 #[pyo3(signature = (values, k=3))]
 pub fn sum_k(values: &Bound<'_, PyAny>, k: i64) -> PyResult<f64> {
-    let k = count(k, "k")?;
+    let k: usize = count(k, "k")?;
     let cost = k.saturating_mul(8);
     Ok(reduce(reals(values, "values")?, cost, |xs| {
         rgsafemath_core::sum_k(xs, k)
@@ -111,8 +111,8 @@ pub fn log_sum_exp_certified(xs: &Bound<'_, PyAny>) -> PyResult<f64> {
 
 /// Euclidean length of ``x`` without overflow or underflow on the way.
 ///
-/// >>> rgsafemath.blue_norm2([3e200, 4e200])
-/// 5e+200
+/// >>> rgsafemath.blue_norm2([3.0 * 2.0**600, 4.0 * 2.0**600]) == 5.0 * 2.0**600
+/// True
 #[pyfunction]
 pub fn blue_norm2(x: &Bound<'_, PyAny>) -> PyResult<f64> {
     Ok(reduce(reals(x, "x")?, 1, rgsafemath_core::blue_norm2))
@@ -217,7 +217,7 @@ pub fn dot2_dekker(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> 
 #[pyfunction]
 #[pyo3(signature = (x, y, k=3))]
 pub fn dot_k(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>, k: i64) -> PyResult<f64> {
-    let k = count(k, "k")?;
+    let k: usize = count(k, "k")?;
     let cost = k.saturating_mul(16);
     reduce_reals(x, y, cost, |xs, ys| rgsafemath_core::dot_k(xs, ys, k))
 }

@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyCapsule};
 use rgsafemath_core::{ReproAcc, Sum2, bf16_to_f64, f16_to_f64};
 
-use crate::arguments::{named, value_error};
+use crate::arguments::value_error;
 use crate::arrays::run;
 
 /// Compensated sum of the elements of ``tensor``, read in place.
@@ -238,14 +238,18 @@ impl Loan {
             Err(err) if err.is_instance_of::<PyTypeError>(py) => export.call0(),
             capsule => capsule,
         }?;
-        let capsule = capsule.cast::<PyCapsule>()?;
-        if let Some(tensor) = take(capsule, c"dltensor_versioned", c"used_dltensor_versioned")? {
-            return Ok(Self::Versioned(tensor));
+        if let Ok(capsule) = capsule.cast::<PyCapsule>() {
+            let (new, used) = (c"dltensor_versioned", c"used_dltensor_versioned");
+            if let Some(tensor) = take(capsule, new, used)? {
+                return Ok(Self::Versioned(tensor));
+            }
+            if let Some(tensor) = take(capsule, c"dltensor", c"used_dltensor")? {
+                return Ok(Self::Plain(tensor));
+            }
         }
-        match take(capsule, c"dltensor", c"used_dltensor")? {
-            Some(tensor) => Ok(Self::Plain(tensor)),
-            None => Err(value_error(format!("{name}.__dlpack__() has no tensor"))),
-        }
+        Err(value_error(format!(
+            "{name}.__dlpack__() returns no tensor"
+        )))
     }
 
     /// The elements of the tensor, the argument `name`, and their number.

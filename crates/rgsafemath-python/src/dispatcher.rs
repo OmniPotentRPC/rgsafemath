@@ -124,6 +124,10 @@ pub fn dispatcher_stats() -> Statistics {
 }
 
 /// Forgets what ``exact_gemm`` has measured in this process. The policy stays.
+///
+/// >>> rgsafemath.dispatcher_reset()
+/// >>> rgsafemath.dispatcher_stats()["arms"]["sparse_panel"]["observations"]
+/// 0
 #[pyfunction]
 pub fn dispatcher_reset() {
     global_dispatcher_reset();

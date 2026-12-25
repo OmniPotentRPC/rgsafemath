@@ -23,7 +23,7 @@ const _: () = assert!(size_of::<Binary128>() == 16 && align_of::<Binary128>() ==
 ///
 /// >>> one = np.array([rgsafemath.binary128_from_f64(1.0)], dtype=np.uint64)
 /// >>> rgsafemath.binary128_format(*rgsafemath.binary128_add(one, one)[0])
-/// '2'
+/// '2.00000000000000000000000000000000000e+0'
 #[pyfunction]
 #[pyo3(signature = (a, b, threads=1, *, out=None))]
 pub fn binary128_add<'py>(
@@ -36,7 +36,8 @@ pub fn binary128_add<'py>(
     let options = options(threads, 0)?;
     let (a, b) = (words(a, "a")?, words(b, "b")?);
     b.check_shape("b", a.shape())?;
-    let mut result = Output::place(py, out, a.shape(), &[addresses(&a), addresses(&b)])?;
+    let inputs = [addresses(&a), addresses(&b)];
+    let mut result = Output::<u64>::place(py, out, a.shape(), &inputs)?;
     let words = result.elements();
     // SAFETY: the assertion above, and all bits are values of both types.
     let sums = unsafe { slice::from_raw_parts_mut(words.as_mut_ptr().cast(), words.len() / 2) };
@@ -55,9 +56,9 @@ pub fn binary128_add<'py>(
 ///
 /// Returns the low and the high 64 bits of the sum.
 ///
-/// >>> values = np.array([rgsafemath.binary128_parse("0.1")] * 3, dtype=np.uint64)
+/// >>> values = [rgsafemath.binary128_from_f64(x) for x in (1e60, 1.0, -1e60)]
 /// >>> rgsafemath.binary128_format(*rgsafemath.binary128_sum(values, accumulate=2))
-/// '0.3'
+/// '1.00000000000000000000000000000000000e+0'
 #[pyfunction]
 #[pyo3(signature = (values, threads=1, accumulate=0))]
 pub fn binary128_sum(
@@ -82,7 +83,7 @@ pub fn binary128_sum(
 ///
 /// >>> x = np.array([rgsafemath.binary128_from_f64(3.0)], dtype=np.uint64)
 /// >>> rgsafemath.binary128_format(*rgsafemath.binary128_dot(x, x))
-/// '9'
+/// '9.00000000000000000000000000000000000e+0'
 #[pyfunction]
 #[pyo3(signature = (x, y, threads=1, accumulate=0))]
 pub fn binary128_dot(
@@ -128,10 +129,10 @@ pub fn binary128_from_f64(value: f64) -> (u64, u64) {
 
 /// Decimal text of the binary128 number with the low bits ``lo`` and the high bits ``hi``.
 ///
-/// ``binary128_parse`` gives the same number for that text.
+/// It has 36 digits, and ``binary128_parse`` gives the same number for it.
 ///
 /// >>> rgsafemath.binary128_format(*rgsafemath.binary128_parse("0.1"))
-/// '0.1'
+/// '1.00000000000000000000000000000000005e-1'
 #[pyfunction]
 pub fn binary128_format(lo: &Bound<'_, PyAny>, hi: &Bound<'_, PyAny>) -> PyResult<String> {
     let bits = |half: &Bound<'_, PyAny>, name| {

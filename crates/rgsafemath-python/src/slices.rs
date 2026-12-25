@@ -22,7 +22,7 @@ macro_rules! slices {
         ///
         /// >>> xs = np.array([[0.25, 0.5], [0.75, 1.0]])
         #[doc = concat!(">>> ys = rgsafemath.", stringify!($name), "(xs)")]
-        #[doc = concat!(">>> ys[1, 0] == rgsafemath.", stringify!($scalar), "(0.75)")]
+        #[doc = concat!(">>> float(ys[1, 0]) == rgsafemath.", stringify!($scalar), "(0.75)")]
         /// True
         #[pyfunction]
         #[pyo3(signature = (xs, *, out=None))]
@@ -42,6 +42,11 @@ macro_rules! parallel_slices {
         ///
         /// The result is a float64 array with the shape of ``xs``. ``out`` is an array for the
         /// result, which can be ``xs`` itself.
+        ///
+        /// >>> xs = np.linspace(0.0, 1.0, 100000)
+        #[doc = concat!(">>> ys = rgsafemath.", stringify!($name), "(xs)")]
+        #[doc = concat!(">>> np.array_equal(ys, rgsafemath.", stringify!($slice), "(xs))")]
+        /// True
         #[pyfunction]
         #[pyo3(signature = (xs, *, out=None))]
         pub fn $name<'py>(
@@ -110,6 +115,11 @@ pub fn atan2_certified_slice<'py>(
 ///
 /// The result is a float64 array with the shape of ``ys`` and ``xs``. ``out`` is an array for the
 /// result, which can be ``ys`` or ``xs`` itself.
+///
+/// >>> xs = np.linspace(-1.0, 1.0, 100000)
+/// >>> angles = rgsafemath.atan2_certified_slice_parallel(xs, xs[::-1])
+/// >>> np.array_equal(angles, rgsafemath.atan2_certified_slice(xs, xs[::-1]))
+/// True
 #[pyfunction]
 #[pyo3(signature = (ys, xs, *, out=None))]
 pub fn atan2_certified_slice_parallel<'py>(

@@ -382,12 +382,15 @@ fn check_csr(indptr: &[usize], indices: &[usize], columns: usize) -> Result<(), 
     }
 }
 
+/// Writes the product of an `(m, k)` and a `(k, n)` matrix, given with `m`, `k` and `n`.
+type Kernel<T> = fn(&[T], &[T], usize, usize, usize, &mut [f64]);
+
 /// The product of the matrices `a` and `b` that `kernel` computes.
 fn product<'py, T: Sync>(
     a: Numbers<'py, T>,
     b: Numbers<'py, T>,
     out: Option<&Bound<'py, PyAny>>,
-    kernel: fn(&[T], &[T], usize, usize, usize, &mut [f64]),
+    kernel: Kernel<T>,
 ) -> PyResult<Array<'py>> {
     let py = a.py();
     let sizes @ [m, k, n] = product_sizes(&a, &b)?;

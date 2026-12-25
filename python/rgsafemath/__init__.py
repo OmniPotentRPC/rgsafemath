@@ -17,4 +17,4 @@ from ._rgsafemath import __all__ as __all__
 for _name in __all__:
     if isinstance(globals()[_name], _Function):
         globals()[_name].__module__ = __name__
-del _name
+del _Function, _name

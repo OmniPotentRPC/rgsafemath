@@ -41,6 +41,7 @@
 @book{highamAccuracyStabilityNumerical2002,
   title = {Accuracy and Stability of Numerical Algorithms},
   author = {Higham, Nicholas J.},
+  edition = {Second},
   year = {2002},
   publisher = {Society for Industrial and Applied Mathematics},
   doi = {10.1137/1.9780898718027},
@@ -86,14 +87,15 @@
   url = {https://doi.org/10.1145/114697.116813}
 }
 
-@misc{ozakiOzakiSchemeIi2025,
+@article{ozakiOzakiSchemeIi2025,
   title = {Ozaki {Scheme} {II}: A {GEMM-oriented} emulation of floating-point matrix multiplication using an integer modular technique},
   author = {Ozaki, Katsuhisa and Uchino, Yuki and Imamura, Toshiyuki},
-  year = {2025},
-  publisher = {arXiv},
-  howpublished = {arXiv:2504.08009},
-  doi = {10.48550/arxiv.2504.08009},
-  url = {https://arxiv.org/abs/2504.08009}
+  year = {2026},
+  journal = {The International Journal of High Performance Computing Applications},
+  publisher = {SAGE Publications},
+  doi = {10.1177/10943420261467787},
+  url = {https://doi.org/10.1177/10943420261467787},
+  note = {Published online 28 July 2026. Preprint arXiv:2504.08009}
 }
 
 @article{zhuCorrectRoundingHybrid2009,
@@ -387,7 +389,7 @@
   title = {Numerical reproducibility for the parallel reduction on multi- and many-core architectures},
   author = {Collange, Caroline and Defour, David and Graillat, Stef and Iakymchuk, Roman},
   year = {2015},
-  journal = {Parallel Comput.},
+  journal = {Parallel Computing},
   volume = {49},
   pages = {83--97},
   publisher = {Elsevier},
@@ -398,7 +400,7 @@
 @article{vanWerkhovenKernelTuner2019,
   title = {{Kernel Tuner}: A search-optimizing {GPU} code auto-tuner},
   author = {van Werkhoven, Ben},
-  journal = {Future Gener. Comput. Syst.},
+  journal = {Future Generation Computer Systems},
   volume = {90},
   pages = {347--358},
   year = {2019},
@@ -464,11 +466,34 @@
   url = {https://epubs.siam.org/doi/10.1137/S1064827502407627}
 }
 
+@article{demmelParallelReproducibleSummation2015,
+  title = {Parallel Reproducible Summation},
+  author = {Demmel, James and Nguyen, Hong Diep},
+  year = {2015},
+  journal = {IEEE Transactions on Computers},
+  volume = {64},
+  number = {7},
+  pages = {2060--2070},
+  publisher = {Institute of Electrical and Electronics Engineers (IEEE)},
+  doi = {10.1109/TC.2014.2345391},
+  url = {https://doi.org/10.1109/TC.2014.2345391}
+}
+
+@misc{uchinoErrorAnalysisOzakiII2026,
+  title = {Error Analysis of Matrix Multiplication Emulation Using {Ozaki-II} Scheme},
+  author = {Uchino, Yuki and Ozaki, Katsuhisa and Imamura, Toshiyuki},
+  year = {2026},
+  publisher = {arXiv},
+  howpublished = {arXiv:2602.02549},
+  doi = {10.48550/arxiv.2602.02549},
+  url = {https://arxiv.org/abs/2602.02549}
+}
+
 @misc{uchinoGemmul8Software2026,
-  title = {{GEMMul8}: Emulating High-Precision {BLAS}-Like Matrix Operations Using Low-Precision Matrix Engines},
+  title = {{GEMMul8} ({GEMMulate}): {GEMM} emulation and its extension to {BLAS}-like matrix operations using {INT8/FP8} matrix engines},
   author = {Uchino, Yuki},
   year = {2026},
-  howpublished = {RIKEN Center for Computational Science},
+  howpublished = {RIKEN Center for Computational Science, software version 3.5.7},
   url = {https://github.com/RIKEN-RCCS/GEMMul8}
 }
 

@@ -34,9 +34,8 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::hint::select_unpredictable;
 
 mod certified;
-#[cfg(feature = "std")]
 pub(crate) use certified::expected_ns as certified_ns;
-pub(crate) use certified::{beats_a_scan, product as certified_product};
+pub(crate) use certified::{largest, product as certified_product, wants_live_operands};
 
 pub(crate) const FULL_LIMBS: usize = 67;
 pub(crate) const FULL_BASE: i32 = -2148;
@@ -281,7 +280,7 @@ fn is_nonzero(x: f64) -> bool {
 }
 
 /// Expected nanoseconds for the statistics of an entry.
-const SCAN_NS: f64 = 0.5;
+const SCAN_NS: f64 = 0.25;
 
 /// Statistics of the columns of `A`, four of them in each group.
 fn columns_of_a(a: &[f64], k: usize, groups: &mut [Group]) {
@@ -337,8 +336,10 @@ impl Statistics {
         Self::with((a, b), (k, n), a.len() / k * n <= FEW)
     }
 
+    /// The same with one set for each operand as a whole if there are `few` outputs, or with a set
+    /// for every inner index.
     #[inline]
-    fn with(
+    pub(crate) fn with(
         (a, b): (&[f64], &[f64]),
         (k, n): (usize, usize),
         few: bool,
@@ -373,7 +374,7 @@ impl Statistics {
     }
 
     /// The columns of `A` and the rows of `B`.
-    fn groups(&self) -> (&[Group], &[Group]) {
+    pub(crate) fn groups(&self) -> (&[Group], &[Group]) {
         let groups = if self.few {
             &self.one[..]
         } else {
@@ -410,13 +411,38 @@ impl Statistics {
     /// Whether sums with a certificate are expected to take less time for `C - A B` than both
     /// engines, if there are more than [`FEW`] outputs.
     fn prefers_certificates(&self, sizes: [usize; 3]) -> bool {
-        let Expected {
-            common,
-            dense,
-            packed,
-        } = self.expected(sizes);
-        certified::expected_ns(sizes, self.numbers(), true) < common + dense.min(packed)
+        let numbers = self.numbers().map(|count| count as f64);
+        certified_ns(sizes, numbers, true) < self.expected(sizes).least()
     }
+}
+
+/// Estimates of [`Statistics::numbers`] from a few entries. No operand is empty.
+pub(crate) fn sampled_numbers((a, b): (&[f64], &[f64]), [_, _, n]: [usize; 3]) -> [f64; 2] {
+    let entries = nonzero_share(a) * a.len() as f64;
+    [entries * nonzero_share(b) * n as f64, entries]
+}
+
+/// The part of the entries that are not zero, among at most 64 of them.
+fn nonzero_share(entries: &[f64]) -> f64 {
+    const SAMPLE: usize = 64;
+    let len = entries.len();
+    let count = if len <= SAMPLE {
+        entries.iter().filter(|&&x| is_nonzero(x)).count()
+    } else {
+        // The multiples of the golden ratio spread over all entries, and not in step with the rows.
+        let place = |i: u64| {
+            let part = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            ((u128::from(part) * len as u128) >> 64) as usize
+        };
+        let places = (0..SAMPLE as u64).map(place);
+        places.filter(|&at| is_nonzero(entries[at])).count()
+    };
+    count as f64 / len.min(SAMPLE) as f64
+}
+
+/// Nanoseconds that the statistics are expected to take on one core.
+pub(crate) fn scan_ns([m, k, n]: [usize; 3]) -> f64 {
+    SCAN_NS * k as f64 * (m + n) as f64
 }
 
 /// Exponents of the units for a column of `A` and for the row of `B` that it meets. Every entry
@@ -524,7 +550,16 @@ fn live_indices(a: &[f64], b: &[f64], k: usize, n: usize, few: bool) -> Option<V
         }
     }
     let count = all.iter().filter(|&&bits| bits != 0).count();
-    (2 * count <= k).then(|| (0..k).filter(|&t| all[t] != 0).collect())
+    (2 * count <= k).then(|| {
+        // Each index overwrites the last one if that has only zeros.
+        let (mut live, mut next) = (vec![0; count + 1], 0);
+        for (t, bits) in all.iter().enumerate() {
+            live[next] = t;
+            next += usize::from(*bits != 0);
+        }
+        live.truncate(count);
+        live
+    })
 }
 
 // ============================================================================
@@ -1407,6 +1442,11 @@ impl Expected {
             packed: product * products + entry * entries,
         }
     }
+
+    /// The time of the better engine.
+    pub(crate) fn least(self) -> f64 {
+        self.common + self.dense.min(self.packed)
+    }
 }
 
 /// With this many outputs, one set of statistics for each operand is enough. More of them would
@@ -1513,14 +1553,23 @@ fn gemm_exact_core(
         return Ok(());
     }
     let sizes = [m, k, n];
-    if let Some((a, b, k)) = live_operands(a, b, sizes)? {
+    let certified = way == Way::Certified;
+    if (!certified || wants_live_operands(sizes, true))
+        && let Some((a, b, k)) = live_operands(a, b, sizes)?
+    {
         return gemm_exact_core(&a, &b, c, negate_a, m, k, n, out, way);
     }
-    let certify = |out: &mut [f64]| match (way, c) {
-        (Way::Certified, Some(c)) => certified::residual((a, b, c), sizes, out),
-        _ => Ok(false),
+    let certify = |out: &mut [f64]| match c {
+        Some(c) => certified::residual((a, b, c), sizes, out),
+        None => Ok(false),
     };
-    let at_once = mn <= FEW || beats_a_scan(sizes, true);
+    // Without the statistics, the products may need the wide grid or not.
+    let at_once = certified
+        && (mn <= FEW || {
+            let numbers = sampled_numbers((a, b), sizes);
+            let engine = Expected::new(sizes, numbers[0], numbers[1], true);
+            certified_ns(sizes, numbers, true) < engine.least()
+        });
     if at_once && certify(out)? {
         return Ok(());
     }
@@ -1529,7 +1578,7 @@ fn gemm_exact_core(
         copy_c(c, out);
         return Ok(());
     }
-    if !at_once && statistics.prefers_certificates(sizes) && certify(out)? {
+    if certified && !at_once && statistics.prefers_certificates(sizes) && certify(out)? {
         return Ok(());
     }
     let engine = match way {

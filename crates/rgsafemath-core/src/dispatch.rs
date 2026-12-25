@@ -397,7 +397,7 @@ pub(crate) type ArmFeatures = [[f64; DIM]; N_ARMS];
 /// product is expected to take, or infinity where it does not run.
 ///
 /// [`ExactGemmArm::BoundedLimb`] tries that product first, so the arm is expected to take no
-/// longer. The costs of the CRT arms are fits to the time of the limbs, which stays in theirs.
+/// longer. The others keep `phi`.
 #[cfg(any(feature = "std", test))]
 pub(crate) fn arm_features(phi: [f64; DIM], certified: f64) -> ArmFeatures {
     let mut phis = [phi; N_ARMS];
@@ -406,6 +406,22 @@ pub(crate) fn arm_features(phi: [f64; DIM], certified: f64) -> ArmFeatures {
     let [offset, ..] = COLD_START[ExactGemmArm::BoundedLimb.index()];
     *limb = limb.min(ln_f64(certified) - offset);
     phis
+}
+
+/// Changes the contexts of both CRT arms so that they are expected to take `ns` nanoseconds.
+///
+/// Their costs in [`COLD_START`] are for the CPU of the calibration. The time depends on the
+/// vectors that a CPU has, and that is known.
+#[cfg(feature = "std")]
+pub(crate) fn expect_of_crt(phis: &mut ArmFeatures, ns: f64) {
+    for arm in [
+        ExactGemmArm::OutputLatticeCrt,
+        ExactGemmArm::OutputLatticeLowByte,
+    ] {
+        let (phi, mean) = (&mut phis[arm.index()], COLD_START[arm.index()]);
+        let others = dot(*phi, mean) - phi[1] * mean[1];
+        phi[1] = (ln_f64(ns) - others) / mean[1];
+    }
 }
 
 #[inline]

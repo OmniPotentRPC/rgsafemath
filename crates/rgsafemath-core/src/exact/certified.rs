@@ -24,10 +24,10 @@
 //! zero. One or two columns would not fill the lanes. There, the lanes share the products of each
 //! output, or the rows of `A` take the place of the columns if there are only few products.
 
-use super::{DenseResidualError, ExactResidualEngine, SCAN_NS, Way, gemm_exact_core, is_finite};
+use super::{DenseResidualError, ExactResidualEngine, Way, gemm_exact_core, is_finite};
 use crate::elem::exp_certified;
 use crate::lanes::Lanes;
-use crate::lanes::packed::{Eight, Job, dispatch, fused};
+use crate::lanes::packed::{Eight, Job, dispatch, fused, has_wide_registers};
 use crate::lanes::raised::{Errors, Raised, Scale, power_above};
 use crate::lanes::sum::left_out;
 use crate::shared::{for_rows, threads};
@@ -56,16 +56,29 @@ const FEW_PRODUCTS: usize = 16;
 /// With fewer outputs in a column, it does not pay to transpose the operands.
 const FEW_ROWS: usize = 16;
 
-/// Expected nanoseconds for a product and for an output on one core of a Ryzen 9 9950X, in sums
-/// of two and of three parts.
-const COSTS: [[f64; 2]; 2] = [[0.05, 1.0], [0.12, 2.0]];
-/// [`COSTS`] for one or two columns.
-const DOT_COSTS: [[f64; 2]; 2] = [[0.06, 10.0], [0.13, 15.0]];
-/// Expected nanoseconds for an entry of an operand.
-const ENTRY_NS: f64 = 0.3;
+/// Expected nanoseconds on one core of a Ryzen 9 9950X for a product, for an entry of `A`, for an
+/// entry of `B`, for an output, and for eight neighbouring outputs with one that no product
+/// reaches.
+type Costs = [f64; 5];
 
-/// Expected nanoseconds for eight neighbouring outputs if there is one that no product reaches.
-const EMPTY_NS: f64 = 10.0;
+/// [`Costs`] of sums of two and of three parts, first with registers for fewer than eight
+/// numbers.
+const COSTS: [[Costs; 2]; 2] = [
+    [[0.085, 0.55, 0.22, 1.2, 20.0], [0.25, 0.75, 0.3, 3.1, 13.0]],
+    [[0.045, 0.24, 0.14, 0.5, 14.0], [0.15, 0.35, 0.2, 1.7, 14.0]],
+];
+/// [`COSTS`] for one or two columns.
+const DOT_COSTS: [[Costs; 2]; 2] = [
+    [[0.18, 0.13, 0.19, 4.6, 0.0], [0.56, 0.12, 0.48, 7.3, 0.0]],
+    [[0.10, 0.05, 0.09, 5.5, 0.0], [0.28, 0.05, 0.22, 6.8, 0.0]],
+];
+/// Expected nanoseconds for a call.
+const CALL_NS: f64 = 150.0;
+/// Expected nanoseconds for an entry of an operand that is transposed.
+const COPY_NS: f64 = 0.5;
+/// An inner index has to take this many nanoseconds, or it costs as much to find out that it meets
+/// only zeros.
+const LIVE_NS: f64 = 4.0;
 
 /// The bits of the exponent.
 const POWER: u64 = 0x7ff << 52;
@@ -563,13 +576,14 @@ impl Block<'_> {
                     width: self.width,
                     columns: self.width - 8 * group,
                 };
-                if count - i >= R {
-                    open |= strip.tile::<E, THREE, R>(rows);
-                    i += R;
-                } else {
-                    open |= strip.tile::<E, THREE, 1>(rows);
-                    i += 1;
-                }
+                let (some, taken) = match count - i {
+                    left if left >= R => (strip.tile::<E, THREE, R>(rows), R),
+                    3 if R > 3 => (strip.tile::<E, THREE, 3>(rows), 3),
+                    2 if R > 2 => (strip.tile::<E, THREE, 2>(rows), 2),
+                    _ => (strip.tile::<E, THREE, 1>(rows), 1),
+                };
+                open |= some;
+                i += taken;
             }
         }
         open
@@ -1074,6 +1088,18 @@ impl Job for Largest<'_> {
     }
 }
 
+/// The largest magnitude in each row or in each column of `from`, which has `n` columns.
+pub(crate) fn largest(from: &[f64], n: usize, rows: bool) -> Vec<f64> {
+    let mut most = vec![0.0; if rows { from.len() / n } else { n }];
+    dispatch(Largest {
+        from,
+        n,
+        rows,
+        most: &mut most,
+    });
+    most
+}
+
 /// Finds a power of two above each row of `A` and above each column of `B`. `rows` and `groups`
 /// hold zeros at first.
 ///
@@ -1261,47 +1287,76 @@ impl Product<'_> {
     }
 }
 
+/// Whether the outputs in a column become neighbours in the transposed product, whose operands are
+/// `B` and `A`, transposed.
+fn is_transposed([m, k, n]: [usize; 3]) -> bool {
+    n <= 2 && k < FEW_PRODUCTS && m >= FEW_ROWS
+}
+
+/// [`Costs`] on this CPU for sums of three parts, or of two.
+fn costs(n: usize, three: bool) -> Costs {
+    let all = if n <= 2 { &DOT_COSTS } else { &COSTS };
+    all[usize::from(has_wide_registers())][usize::from(three)]
+}
+
+/// Nanoseconds that an inner index is expected to take in the first pass. `share` is the part of
+/// the entries of `A` that are not zero.
+fn index_ns([m, _, n]: [usize; 3], share: f64, three: bool) -> f64 {
+    let [each, of_a, of_b, ..] = costs(n, three);
+    let lanes = if n <= 2 {
+        n as f64
+    } else {
+        // All rows of `A` in a tile have to be zero in the same place.
+        let rows = match (has_wide_registers(), three) {
+            (true, false) => 4,
+            (false, true) => 1,
+            _ => 2,
+        };
+        let zero = (0..rows).fold(1.0, |zero, _| zero * (1.0 - share));
+        (1.0 - zero) * n.next_multiple_of(8) as f64
+    };
+    (each * lanes + of_a) * m as f64 + of_b * n as f64
+}
+
 /// Nanoseconds that the first pass is expected to take on one core, with sums of three parts if
 /// there is an entry of `C` for each output. `share` is the part of the entries of `A` that are not
 /// zero.
 fn first_pass_ns(sizes: [usize; 3], share: f64, three: bool) -> f64 {
-    let [m, k, n] = sizes.map(|size| size as f64);
-    let (costs, lanes) = if sizes[2] <= 2 {
-        (DOT_COSTS, n)
-    } else {
-        // Some rows of `A` have to be zero in the same place.
-        let zero = (1.0 - share) * (1.0 - share);
-        let live = 1.0 - if three { zero } else { zero * zero };
-        (COSTS, live * (8 * sizes[2].div_ceil(8)) as f64)
-    };
-    let [each, output] = costs[usize::from(three)];
-    (each * lanes * m + ENTRY_NS * (m + n)) * k + output * m * n
+    let [m, k, n] = sizes;
+    if is_transposed(sizes) {
+        let copies = (m + n) * k + 2 * m * n;
+        return first_pass_ns([n, k, m], share, three) + COPY_NS * copies as f64;
+    }
+    let [_, _, _, output, _] = costs(n, three);
+    CALL_NS + index_ns(sizes, share, three) * k as f64 + output * (m * n) as f64
 }
 
-/// Whether the first pass takes no longer than a scan of both operands, so that there is no better
-/// way for these sizes.
-pub(crate) fn beats_a_scan(sizes: [usize; 3], three: bool) -> bool {
-    let [m, k, n] = sizes.map(|size| size as f64);
-    fused() && first_pass_ns(sizes, 1.0, three) <= SCAN_NS * k * (m + n)
+/// Whether it pays to look for inner indices that meet only zeros before the first pass.
+pub(crate) fn wants_live_operands(sizes: [usize; 3], three: bool) -> bool {
+    !fused() || index_ns(sizes, 1.0, three) > LIVE_NS
 }
 
 /// Nanoseconds that [`product`] or [`residual`] is expected to take on one core, or infinity on a
 /// CPU where it does not run. `numbers` counts the products and the entries of `A` that are not
 /// zero.
-pub(crate) fn expected_ns(sizes: [usize; 3], numbers: [usize; 2], three: bool) -> f64 {
+pub(crate) fn expected_ns(sizes: [usize; 3], numbers: [f64; 2], three: bool) -> f64 {
     if !fused() {
         return f64::INFINITY;
     }
     let [m, k, n] = sizes.map(|size| size as f64);
-    let [products, entries] = numbers.map(|count| count as f64);
+    let [products, entries] = numbers;
+    let first = first_pass_ns(sizes, entries / (m * k), three);
+    if sizes[2] <= 2 {
+        return first;
+    }
     // The share of outputs that a product reaches, if the zeros are in random places. The others
     // cost time together with their seven neighbours. With few products, many outputs are also
     // too small for the first pass.
     let one = 1.0 - exp_certified(-products / (m * n));
     let four = one * one * one * one;
-    let again = EMPTY_NS + entries / m;
-    first_pass_ns(sizes, entries / (m * k), three)
-        + again * (1.0 - four * four) * m * sizes[2].div_ceil(8) as f64
+    let [.., empty] = costs(sizes[2], three);
+    let again = empty + 2.0 * entries / m;
+    first + again * (1.0 - four * four) * m * sizes[2].div_ceil(8) as f64
 }
 
 /// `A B` with each output correctly rounded, or `false` if the exact engine is the better choice.
@@ -1349,9 +1404,7 @@ fn certify(
     if k < 2 || out.is_empty() || !fused() {
         return Ok(false);
     }
-    if n <= 2 && k < FEW_PRODUCTS && m >= FEW_ROWS {
-        // The outputs in a column are neighbours in the transposed product, whose operands are
-        // `B` and `A`, transposed.
+    if is_transposed([m, k, n]) {
         let mut buffer = vec![0.0; (m + n) * k + 2 * m * n];
         let (of_a, rest) = buffer.split_at_mut(m * k);
         let (of_b, rest) = rest.split_at_mut(k * n);
@@ -1889,8 +1942,7 @@ mod tests {
         let sizes = [64, 100, 60];
         let [m, k, n] = sizes.map(|size| size as f64);
         let first = first_pass_ns(sizes, 1.0, false);
-        let some = |share: f64, all: f64| (share * all) as usize;
-        let ns = |share: f64| expected_ns(sizes, [some(share, m * k * n), 64 * 100], false);
+        let ns = |share: f64| expected_ns(sizes, [share * m * k * n, m * k], false);
         if !fused() {
             assert_eq!(ns(1.0), f64::INFINITY);
             return;
@@ -1898,9 +1950,10 @@ mod tests {
         assert!((ns(1.0) / first - 1.0).abs() < 1e-9);
         assert!(ns(0.01) > ns(0.1) && ns(0.1) > ns(0.2));
         // Without any product, this is so in all eight groups of columns.
-        assert!((ns(0.0) - first - (EMPTY_NS + k) * m * 8.0).abs() < 1e-6 * first);
+        let [.., empty] = costs(sizes[2], false);
+        assert!((ns(0.0) - first - (empty + 2.0 * k) * m * 8.0).abs() < 1e-6 * first);
         // Zeros of `A` save products.
-        let sparse = |share| expected_ns(sizes, [64 * 100 * 60, some(share, m * k)], false);
+        let sparse = |share| expected_ns(sizes, [m * k * n, share * m * k], false);
         assert!(sparse(0.1) < 0.6 * first && sparse(0.6) < first);
     }
 

@@ -216,6 +216,8 @@ All notable changes to `rgsafemath` will be documented in this file.
   It also keeps the direction of a finite column whose norm overflows or is subnormal.
 - `ruiz_equilibrate` returns NaN for a matrix with a NaN or an infinity.
   It ignored a NaN and returned scales for the other entries.
+- `+`, `-`, `*` and `/` of the C++ `dd64` return infinity for an infinite operand and for an overflow, and zero for a finite value over infinity.
+  They returned NaN. Finite results keep their bits.
 
 
 ## [0.13.0] - 2026-12-24

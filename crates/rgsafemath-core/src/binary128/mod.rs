@@ -23,6 +23,8 @@ mod convert;
 #[cfg(target_arch = "x86_64")]
 mod dot_x86;
 mod elem;
+// Only the x86_64 and aarch64 slice kernels add finite normals this way.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod fast;
 #[cfg(target_arch = "x86_64")]
 mod lane;

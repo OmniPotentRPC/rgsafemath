@@ -170,6 +170,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 
 ### Fixed
+- The WebAssembly build compiles again.
+  The norm window caps the length at `2^40` in 64 bits.
 - A wide reproducible binary128 dot uses the full bin array when it drops a
   product. A dropped tail can have the other sign, cancel, or carry through
   the kept bits into the round bit.

@@ -2530,6 +2530,10 @@ fn runs_range(
     form: Form,
     lanes: Lanes,
     ahead: usize,
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        allow(unused_variables)
+    )]
     pack: bool,
 ) {
     let cells = g.cells as usize;

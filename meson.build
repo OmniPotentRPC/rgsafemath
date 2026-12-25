@@ -37,9 +37,12 @@ cargo_cmd = [
   py,
   files('scripts/meson_cargo_build.py'),
   '--manifest', meson.project_source_root() / 'Cargo.toml',
+  '--package', 'rgsafemath-capi',
   '--target-dir', meson.project_build_root() / 'cargo-target',
   '--profile', cargo_profile,
-  '--output', '@OUTPUT@',
+  '--locked', 'tracked-or-sdist',
+  '--static-name', rgsafemath_static_name,
+  '--out-static', '@OUTPUT@',
 ]
 if not get_option('with_par')
   cargo_cmd += ['--no-default-features']

@@ -100,3 +100,23 @@ pub(super) fn deposit(acc: &mut ReproAcc, x: &[f64]) {
     }
     acc.count();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn a_slot_has_room_for_the_most_numbers() {
+        // All bits of the numbers are ones, in the lowest and the highest place of their slots.
+        for (field, sign) in [(1, 1.0), (32, -1.0), (2015, 1.0), (2046, -1.0)] {
+            let x = sign * f64::from_bits((field << 52) | ((1 << 52) - 1));
+            let (mut acc, mut want) = (ReproAcc::new(), ReproAcc::new());
+            deposit(&mut acc, &vec![x; MOST]);
+            (0..MOST).for_each(|_| want.add(x));
+            acc.normalize();
+            want.normalize();
+            assert_eq!(acc.bins, want.bins, "{field}");
+        }
+    }
+}

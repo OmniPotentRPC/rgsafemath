@@ -103,7 +103,7 @@ pub(super) fn few<V: Vector<N>, const N: usize>(x: &[f64]) -> Option<f64> {
             let low = next.sub(t);
             t = next;
             // This also notes a subnormal number that the thread takes for zero.
-            lost = lost.note(high.add_too(low), v);
+            lost = V::note(lost, high.add_too(low), v);
         }};
     }
     let (blocks, rest) = x.as_chunks::<N>();
@@ -115,7 +115,7 @@ pub(super) fn few<V: Vector<N>, const N: usize>(x: &[f64]) -> Option<f64> {
         step!(v);
     }
     let (d, e) = V::sums(s.sub(start), t.sub(lower));
-    if lost.has_notes(!SIGN) {
+    if V::has_notes(lost, !SIGN) {
         // With a lower window from `2^F` on, 64 additions are off by at most `2^(F-47)`.
         let bound = f64::from_bits(lower.first() - (46 << 52));
         return rounded::<V, N>(d, e, bound);
@@ -161,7 +161,7 @@ fn chunk<V: Vector<N>, const N: usize, const A: usize, const PRODUCTS: bool, con
                 (next, x.sub_too(next.sub(s[k])))
             };
             c[k] = c[k].add(rest);
-            outside = outside.note(next, floor);
+            outside = V::note(outside, next, floor);
             s[k] = next;
         }};
     }
@@ -190,7 +190,7 @@ fn chunk<V: Vector<N>, const N: usize, const A: usize, const PRODUCTS: bool, con
         d = d.add(s[k].sub(start));
         e = e.add(c[k]);
     }
-    if outside.has_notes(SIGN | FIELD) {
+    if V::has_notes(outside, SIGN | FIELD) {
         return None;
     }
     Some(V::sums(d, e))
@@ -379,12 +379,12 @@ fn windows<V: Vector<N>, const N: usize, const A: usize, const W: usize>(
                 let part = next.sub(s[w]);
                 s[w] = next;
                 if w == 0 {
-                    outside = outside.note(next, floor);
+                    outside = V::note(outside, next, floor);
                 }
                 if w + 1 < W {
                     rest = rest.sub_too(part);
                 } else {
-                    lost = lost.note(part, rest);
+                    lost = V::note(lost, part, rest);
                 }
             }
         }};
@@ -403,7 +403,7 @@ fn windows<V: Vector<N>, const N: usize, const A: usize, const W: usize>(
             step!(k, rest[k]);
         }
     }
-    if outside.has_notes(SIGN | FIELD) || lost.has_notes(!SIGN) {
+    if V::has_notes(outside, SIGN | FIELD) || V::has_notes(lost, !SIGN) {
         return None;
     }
     let mut sums = [0.0; W];
@@ -417,4 +417,107 @@ fn windows<V: Vector<N>, const N: usize, const A: usize, const W: usize>(
         (sums[0], sums[1]) = V::sums(d, e);
     }
     Some(sums)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::on_every_vector;
+    use super::super::vectors::Work;
+    use super::*;
+    use crate::cert::exact_sum_f64;
+    use crate::eft::two_prod;
+    use crate::repro::{repro_dot, repro_sum};
+    use alloc::{vec, vec::Vec};
+
+    /// The two parts of a sum, and the bound of their error.
+    #[derive(Clone, Copy)]
+    struct Parts<'a, const PRODUCTS: bool>(&'a [f64], &'a [f64]);
+
+    impl<const PRODUCTS: bool> Work for Parts<'_, PRODUCTS> {
+        type Out = [f64; 3];
+        #[inline(always)]
+        fn run<V: Vector<8>, S: Vector<1>, const A: usize>(self) -> [f64; 3] {
+            let Self(x, y) = self;
+            let start = window(V::largest_product(x, y).first(), LOG + SPARE).unwrap();
+            let (d, e) = chunk::<V, 8, A, PRODUCTS, 0>(x, y, start).unwrap();
+            [d, e, start * units(CHUNK, A * 8) * UNIT]
+        }
+    }
+
+    /// One, and numbers that the window of a chunk rounds away completely. All additions of the
+    /// second sum err to the same side, most of them by nearly half a unit in the last place.
+    fn worst(count: usize, low: u64, sign: f64) -> Vec<f64> {
+        let field = 1023 + LOG + SPARE + 2 - 54;
+        let rest = f64::from_bits(field << 52 | ((1 << 52) - 1) ^ low);
+        let mut x = vec![sign * rest; count];
+        x[0] = 1.0;
+        x
+    }
+
+    #[test]
+    fn the_error_of_a_chunk_is_below_its_bound() {
+        let mut largest = 0.0_f64;
+        for low in (0..12).map(|bit| 1 << bit).chain([0, 0x555, 0x2aa, 0x333]) {
+            for sign in [1.0, -1.0] {
+                let x = worst(CHUNK, low, sign);
+                // The lower parts of these products have bits that the second sum loses, too.
+                let y: Vec<f64> = (0..CHUNK)
+                    .map(|i| 1.0 - (i % 7) as f64 * f64::EPSILON)
+                    .collect();
+                let ones = vec![1.0; CHUNK];
+                let products: Vec<f64> = x
+                    .iter()
+                    .zip(&y)
+                    .flat_map(|(&x, &y)| <[f64; 2]>::from(two_prod(x, y)))
+                    .collect();
+                let sums = on_every_vector(Parts::<false>(&x, &x))
+                    .into_iter()
+                    .map(|parts| (parts, &x));
+                let ones = on_every_vector(Parts::<true>(&x, &ones))
+                    .into_iter()
+                    .map(|parts| (parts, &x));
+                let dots = on_every_vector(Parts::<true>(&x, &y))
+                    .into_iter()
+                    .map(|parts| (parts, &products));
+                for ((name, [d, e, bound]), terms) in sums.chain(ones).chain(dots) {
+                    let mut terms = terms.clone();
+                    terms.extend([-d, -e]);
+                    let error = exact_sum_f64(&terms).abs();
+                    assert!(error <= bound, "{name}: {error:e}, {bound:e}");
+                    largest = largest.max(error / bound);
+                }
+            }
+        }
+        // So the bound is not much larger than it has to be, and this test would notice less.
+        assert!(largest > 0.2, "{largest}");
+    }
+
+    #[test]
+    fn a_sum_next_to_a_tie_is_rounded_to_the_right_side() {
+        for count in [100, CHUNK - 3, CHUNK, 5 * CHUNK, 20 * CHUNK + 77] {
+            for (low, sign) in [(0, 1.0), (1 << 5, 1.0), (1 << 5, -1.0), (0x555, -1.0)] {
+                // Nearly the exact sum of these numbers as a sum of three.
+                let mut x = worst(count, low, sign);
+                for _ in 0..3 {
+                    x.push(-exact_sum_f64(&x));
+                }
+                assert_eq!(exact_sum_f64(&x), 0.0);
+                // Half way between one and the next number, and next to it.
+                for exponent in 50..110 {
+                    let rest = f64::from_bits((1023 - exponent) << 52);
+                    for rest in [rest, -rest, 0.0] {
+                        let mut x = x.clone();
+                        x.extend([1.0, f64::EPSILON / 2.0, rest]);
+                        let want = if rest > 0.0 { 1.0 + f64::EPSILON } else { 1.0 };
+                        assert_eq!(repro_sum(&x), want, "{count}, {low}, {rest:e}");
+                        assert_eq!(
+                            repro_dot(&x, &vec![1.0; x.len()]),
+                            want,
+                            "{count}, {low}, {rest:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

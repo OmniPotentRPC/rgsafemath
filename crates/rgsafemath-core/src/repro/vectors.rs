@@ -19,6 +19,11 @@ pub(super) const FIELD: u64 = 0x7ff << 52;
 
 /// `N` numbers in a register. Every operation rounds to the nearest number.
 pub(super) trait Vector<const N: usize>: Copy {
+    /// Bits for each lane. Where a thread takes subnormal numbers for zeros, they must be integers:
+    /// the compiler can turn a test for zero into a comparison of numbers if it knows some with
+    /// these bits.
+    type Notes: Copy;
+
     /// Whether subnormal numbers count in this thread.
     fn subnormals_count() -> bool;
 
@@ -53,12 +58,11 @@ pub(super) trait Vector<const N: usize>: Copy {
         self.sub(b)
     }
 
-    /// An empty set of notes for [`Self::note`].
-    fn no_notes() -> Self;
-    /// Notes the bits of `a ^ b`, or those of the integer `a - b`.
-    fn note(self, a: Self, b: Self) -> Self;
+    fn no_notes() -> Self::Notes;
+    /// Adds the bits of `a ^ b` to the notes, or those of the integer `a - b`.
+    fn note(notes: Self::Notes, a: Self, b: Self) -> Self::Notes;
     /// Whether there is a note on one of the bits in `mask`, in any lane.
-    fn has_notes(self, mask: u64) -> bool;
+    fn has_notes(notes: Self::Notes, mask: u64) -> bool;
 
     /// The sums over the lanes of `a` and of `b`.
     fn sums(a: Self, b: Self) -> (f64, f64);
@@ -117,6 +121,7 @@ struct InDefault<L>(L);
 
 macro_rules! in_default_environment {
     () => {
+        type Notes = Self;
         #[inline(always)]
         fn subnormals_count() -> bool {
             true
@@ -163,8 +168,8 @@ macro_rules! in_default_environment {
             Self::splat_bits(u64::MAX)
         }
         #[inline(always)]
-        fn note(self, a: Self, b: Self) -> Self {
-            Self(self.0.and_not(a.0.sub_bits_lanes(b.0)))
+        fn note(notes: Self, a: Self, b: Self) -> Self {
+            Self(notes.0.and_not(a.0.sub_bits_lanes(b.0)))
         }
         #[inline(always)]
         fn plus(a: f64, b: f64) -> f64 {
@@ -209,8 +214,8 @@ impl<E: Eight> Vector<8> for InDefault<E> {
         self.0.halves()[0].array()[0].to_bits()
     }
     #[inline(always)]
-    fn has_notes(self, mask: u64) -> bool {
-        let [low, high] = self.0.halves();
+    fn has_notes(notes: Self, mask: u64) -> bool {
+        let [low, high] = notes.0.halves();
         let [a, b, c, d] = low.and(high).array();
         !(a.to_bits() & b.to_bits() & c.to_bits() & d.to_bits()) & mask != 0
     }
@@ -245,8 +250,8 @@ impl Vector<1> for InDefault<f64> {
         self.0.to_bits()
     }
     #[inline(always)]
-    fn has_notes(self, mask: u64) -> bool {
-        !self.0.to_bits() & mask != 0
+    fn has_notes(notes: Self, mask: u64) -> bool {
+        !notes.0.to_bits() & mask != 0
     }
     #[inline(always)]
     fn sums(a: Self, b: Self) -> (f64, f64) {
@@ -350,6 +355,7 @@ pub(super) mod x86 {
     }
 
     impl Vector<8> for Zmm {
+        type Notes = __m512i;
         on_single_numbers!();
         #[inline(always)]
         fn splat_bits(bits: u64) -> Self {
@@ -430,25 +436,20 @@ pub(super) mod x86 {
         }
 
         #[inline(always)]
-        fn no_notes() -> Self {
-            Self::splat_bits(0)
+        fn no_notes() -> __m512i {
+            unsafe { _mm512_setzero_si512() }
         }
         #[inline(always)]
-        fn note(self, a: Self, b: Self) -> Self {
+        fn note(notes: __m512i, a: Self, b: Self) -> __m512i {
             const OR_XOR: i32 = 0xf6;
             unsafe {
                 let (a, b) = (_mm512_castpd_si512(a.0), _mm512_castpd_si512(b.0));
-                let notes = _mm512_castpd_si512(self.0);
-                let notes = _mm512_ternarylogic_epi64::<OR_XOR>(notes, a, b);
-                Self(_mm512_castsi512_pd(notes))
+                _mm512_ternarylogic_epi64::<OR_XOR>(notes, a, b)
             }
         }
         #[inline(always)]
-        fn has_notes(self, mask: u64) -> bool {
-            unsafe {
-                let mask = _mm512_set1_epi64(mask as i64);
-                _mm512_test_epi64_mask(_mm512_castpd_si512(self.0), mask) != 0
-            }
+        fn has_notes(notes: __m512i, mask: u64) -> bool {
+            unsafe { _mm512_test_epi64_mask(notes, _mm512_set1_epi64(mask as i64)) != 0 }
         }
 
         #[inline(always)]
@@ -483,6 +484,7 @@ pub(super) mod x86 {
     }
 
     impl Vector<1> for Xmm {
+        type Notes = __m128i;
         on_single_numbers!();
         #[inline(always)]
         fn splat_bits(bits: u64) -> Self {
@@ -543,16 +545,19 @@ pub(super) mod x86 {
         }
 
         #[inline(always)]
-        fn no_notes() -> Self {
-            Self::splat_bits(0)
+        fn no_notes() -> __m128i {
+            unsafe { _mm_setzero_si128() }
         }
         #[inline(always)]
-        fn note(self, a: Self, b: Self) -> Self {
-            Self(unsafe { _mm_or_pd(self.0, _mm_xor_pd(a.0, b.0)) })
+        fn note(notes: __m128i, a: Self, b: Self) -> __m128i {
+            unsafe {
+                let bits = _mm_xor_si128(_mm_castpd_si128(a.0), _mm_castpd_si128(b.0));
+                _mm_or_si128(notes, bits)
+            }
         }
         #[inline(always)]
-        fn has_notes(self, mask: u64) -> bool {
-            self.first() & mask != 0
+        fn has_notes(notes: __m128i, mask: u64) -> bool {
+            unsafe { _mm_cvtsi128_si64(notes) as u64 & mask != 0 }
         }
 
         #[inline(always)]

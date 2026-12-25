@@ -690,9 +690,230 @@ fn accumulated_dot(x: &[f64], y: &[f64]) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::vectors::{OnLanes, SIGN};
     use super::*;
     use crate::cert::{exact_dot_f64, exact_sum_f64};
-    use crate::lanes::packed::testing::Bits;
+    use crate::lanes::packed::testing::{Bits, on_every_isa};
+    use alloc::vec::Vec;
+
+    /// The results of some work for each kind of vector that this CPU has.
+    pub(in crate::repro) fn on_every_vector<W: Work + Copy>(
+        work: W,
+    ) -> Vec<(&'static str, W::Out)> {
+        let all = on_every_isa(OnLanes(work)).into_iter();
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        let all = all.chain(vectors::x86::exist().then(|| {
+            // Safety: the CPU has these vectors.
+            let result = unsafe { vectors::x86::run(work) };
+            ("AVX-512F with a rounding of its own", result)
+        }));
+        all.collect()
+    }
+
+    const KINDS: usize = 44;
+
+    /// `n` numbers of one of the [`KINDS`].
+    fn numbers(bits: &mut Bits, n: usize, kind: usize) -> Vec<f64> {
+        let two = |exponent: usize| f64::from_bits((1023 + exponent as u64) << 52);
+        let mut number = |i: usize| match kind % 11 {
+            0 => bits.number(0),
+            1 => bits.number(20),
+            2 => bits.number(60),
+            3 => bits.number(1022),
+            // Subnormal numbers and the smallest normal ones.
+            4 => f64::from_bits(bits.next() & (SIGN | ((1 << 54) - 1))),
+            // The largest ones.
+            5 => f64::from_bits((2044 + bits.next() % 3) << 52 | bits.next() & !vectors::FIELD),
+            // Zeros of both signs, and few other numbers.
+            6 if bits.next() % 8 > 0 => f64::from_bits(bits.next() & SIGN),
+            // The largest numbers come last.
+            7 => bits.number(1) * two(i / 16),
+            // Sums that lie half way between two numbers.
+            8 if i == n / 2 => two(54),
+            8 => (bits.next() % 17) as f64 - 8.0,
+            // Sums that no rounding changes.
+            9 => ((bits.next() % 2001) as f64 - 1000.0) / two(30),
+            _ => bits.number(150),
+        };
+        let mut x: Vec<f64> = (0..n).map(&mut number).collect();
+        if kind % 11 == 10 {
+            // The second half takes back the first one, but for one last bit.
+            for i in n / 2..n / 2 * 2 {
+                x[i] = -x[i - n / 2];
+            }
+            x[0] = x[0].next_up();
+        }
+        let mut put = |special: f64| x[bits.next() as usize % n] = special;
+        match kind / 11 {
+            1 => put(f64::from_bits(0x7ff8_0000_0000_0042)),
+            2 => put(f64::NEG_INFINITY),
+            3 => {
+                put(f64::INFINITY);
+                put(f64::NEG_INFINITY);
+            }
+            _ => {}
+        }
+        x
+    }
+
+    /// The sum of numbers or products that come one by one.
+    fn one_by_one(x: &[f64], y: Option<&[f64]>) -> ReproAcc {
+        let mut acc = ReproAcc::new();
+        for (i, &x) in x.iter().enumerate() {
+            match y {
+                Some(y) => acc.add_prod(x, y[i]),
+                None => acc.add(x),
+            }
+        }
+        acc.normalize();
+        acc
+    }
+
+    /// [`AddAll`] for an accumulator of its own.
+    #[derive(Clone, Copy)]
+    struct Accumulated<'a>(&'a [f64]);
+
+    impl Work for Accumulated<'_> {
+        type Out = ReproAcc;
+        #[inline(always)]
+        fn run<V: Vector<8>, S: Vector<1>, const A: usize>(self) -> ReproAcc {
+            let (mut acc, xs) = (ReproAcc::new(), self.0);
+            AddAll { acc: &mut acc, xs }.run::<V, S, A>();
+            acc.normalize();
+            acc
+        }
+    }
+
+    #[test]
+    fn every_kind_of_vector_gives_the_same_digits() {
+        let mut bits = Bits(12);
+        for n in (1..=80).chain([200, 1000, 2047, 2048, 2049, 2090, 9000]) {
+            for kind in 0..KINDS {
+                let x = numbers(&mut bits, n, kind);
+                let other = bits.next() as usize % 3;
+                let y = numbers(&mut bits, n, other);
+                let want = one_by_one(&x, None);
+                for (name, acc) in on_every_vector(Accumulated(&x)) {
+                    // Next to an infinity or a NaN, digits do not matter.
+                    if kind < 11 {
+                        assert_eq!(acc.bins, want.bins, "{name}, {n}, kind {kind}");
+                    }
+                    assert_eq!(
+                        acc.infinity_or_nan().map(f64::to_bits),
+                        want.infinity_or_nan().map(f64::to_bits)
+                    );
+                }
+                let sums = on_every_vector(Sum(&x))
+                    .into_iter()
+                    .map(|(name, sum)| (name, sum, want.finalize()));
+                let want = accumulated_dot(&x, &y);
+                let dots = on_every_vector(Dot(&x, &y))
+                    .into_iter()
+                    .map(|(name, dot)| (name, dot, want));
+                for (name, got, want) in sums.chain(dots) {
+                    if let Some(got) = got {
+                        assert_eq!(got.to_bits(), want.to_bits(), "{name}, {n}, kind {kind}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_order_and_every_split_gives_the_same_bits() {
+        let mut bits = Bits(13);
+        for n in (1..=40).chain([63, 64, 65, 130, 1000, 4500]) {
+            for kind in 0..KINDS {
+                let x = numbers(&mut bits, n, kind);
+                let other = bits.next() as usize % 4;
+                let y = numbers(&mut bits, n, other);
+                let sum = one_by_one(&x, None).finalize();
+                let (dot, products) =
+                    (accumulated_dot(&x, &y), one_by_one(&x, Some(&y)).finalize());
+                if kind < 11 {
+                    // The references have no negative zero.
+                    assert_eq!((sum + 0.0).to_bits(), exact_sum_f64(&x).to_bits());
+                    assert_eq!((dot + 0.0).to_bits(), exact_dot_f64(&x, &y).to_bits());
+                }
+                let mut pairs: Vec<(f64, f64)> = x.into_iter().zip(y).collect();
+                for _ in 0..3 {
+                    let (x, y): (Vec<f64>, Vec<f64>) = pairs.iter().copied().unzip();
+                    assert_eq!(repro_sum(&x).to_bits(), sum.to_bits(), "{n}, kind {kind}");
+                    assert_eq!(
+                        repro_dot(&x, &y).to_bits(),
+                        dot.to_bits(),
+                        "{n}, kind {kind}"
+                    );
+
+                    let (mut parts, mut from) = (Vec::new(), 0);
+                    while from < n {
+                        let to = from + 1 + bits.next() as usize % (n - from);
+                        let [mut of_sum, mut of_dot] = [ReproAcc::new(); 2];
+                        of_sum.add_slice(&x[from..to]);
+                        of_dot.add_dot_slice(&x[from..to], &y[from..to]);
+                        parts.push((of_sum, of_dot));
+                        from = to;
+                    }
+                    let [mut of_sum, mut of_dot] = [ReproAcc::new(); 2];
+                    while !parts.is_empty() {
+                        let part = parts.swap_remove(bits.next() as usize % parts.len());
+                        of_sum.merge(&part.0);
+                        of_dot.merge(&part.1);
+                    }
+                    assert_eq!(
+                        of_sum.finalize().to_bits(),
+                        sum.to_bits(),
+                        "{n}, kind {kind}"
+                    );
+                    assert_eq!(
+                        of_dot.finalize().to_bits(),
+                        products.to_bits(),
+                        "{n}, kind {kind}"
+                    );
+                    for i in (1..n).rev() {
+                        pairs.swap(i, bits.next() as usize % (i + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limbs_with_carries_are_rounded_like_their_exact_sum() {
+        let mut bits = Bits(14);
+        for round in 0..5000 {
+            let mut acc = ReproAcc::new();
+            let mut parts = Vec::new();
+            let from = bits.next() as usize % 63;
+            for k in from..(from + 1 + round % 20).min(63) {
+                let limb = bits.next() as i64 >> (1 + bits.next() % 62);
+                acc.bins[k] = limb;
+                for (shift, part) in [(0, limb & 0xffff_ffff), (32, limb >> 32)] {
+                    let exponent = 32 * k as i32 + shift + MIN_EXP;
+                    parts.push(crate::siam::ldexp_f64(part as f64, exponent));
+                }
+            }
+            let want = exact_sum_f64(&parts);
+            assert_eq!(acc.finalize().to_bits(), want.to_bits(), "{:?}", acc.bins);
+            acc.normalize();
+            assert_eq!(acc.finalize().to_bits(), want.to_bits(), "{:?}", acc.bins);
+        }
+    }
+
+    #[test]
+    fn a_product_below_the_window_is_not_a_negative_zero() {
+        let small = f64::from_bits(1 << 53);
+        for others in 0..20 {
+            let mut x = alloc::vec![-0.0; others];
+            x.push(small);
+            let y = alloc::vec![small; x.len()];
+            assert_eq!(one_by_one(&x, Some(&y)).finalize().to_bits(), 0);
+            assert_eq!(repro_dot(&x, &y).to_bits(), 0);
+            let mut acc = ReproAcc::new();
+            acc.add_dot_slice(&x, &y);
+            assert_eq!(acc.finalize().to_bits(), 0);
+        }
+    }
 
     #[test]
     fn repro_sum_catastrophic_cancellation_exact() {

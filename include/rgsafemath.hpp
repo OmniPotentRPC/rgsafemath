@@ -165,6 +165,9 @@ inline double half_minus_atan_over_pi(double t) noexcept {
     return rgsafemath_half_minus_atan_over_pi(t);
 }
 inline double erfcx_certified(double x) noexcept { return rgsafemath_erfcx_certified(x); }
+inline double erfcx_deriv_certified(double x) noexcept {
+    return rgsafemath_erfcx_deriv_certified(x);
+}
 inline double erfc_certified(double x) noexcept { return rgsafemath_erfc_certified(x); }
 inline double erf_certified(double x) noexcept { return rgsafemath_erf_certified(x); }
 inline double lambert_w0_certified(double z) noexcept { return rgsafemath_lambert_w0_certified(z); }
@@ -303,6 +306,13 @@ inline void erfcx_certified_slice(const double *xs, double *out, std::size_t n) 
     const char *what = "rgsafemath::erfcx_certified_slice failed";
     detail::require_disjoint(xs, n, out, n, sizeof(double), what);
     detail::require_ok(rgsafemath_erfcx_slice(xs, out, n), what);
+}
+
+/// Batched certified derivative of `erfcx`.
+inline void erfcx_deriv_certified_slice(const double *xs, double *out, std::size_t n) {
+    const char *what = "rgsafemath::erfcx_deriv_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_erfcx_deriv_certified_slice(xs, out, n), what);
 }
 
 /// Derivative of `erfcx` at `xs`, given `ys[i] = erfcx(xs[i])`.
@@ -1529,6 +1539,13 @@ inline void erfcx_certified_slice(std::span<const double> xs, std::span<double> 
         throw std::invalid_argument("rgsafemath::erfcx_certified_slice length mismatch");
     }
     erfcx_certified_slice(xs.data(), out.data(), xs.size());
+}
+
+inline void erfcx_deriv_certified_slice(std::span<const double> xs, std::span<double> out) {
+    if (xs.size() != out.size()) {
+        throw std::invalid_argument("rgsafemath::erfcx_deriv_certified_slice length mismatch");
+    }
+    erfcx_deriv_certified_slice(xs.data(), out.data(), xs.size());
 }
 
 inline void erfcx_deriv_slice(

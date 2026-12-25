@@ -310,6 +310,26 @@ static ffi::Error ErfcxDerivF64Impl(
     return ffi::Error::Success();
 }
 
+static ffi::Error ErfcxDerivCertifiedF64Impl(
+    ffi::Buffer<ffi::F64> x, ffi::ResultBuffer<ffi::F64> out) {
+    std::size_t n = 0;
+    std::size_t nout = 0;
+    if (auto err = CheckedCount(x.dimensions(), n); err.failure()) {
+        return err;
+    }
+    if (auto err = CheckedCount(out->dimensions(), nout); err.failure()) {
+        return err;
+    }
+    if (nout != n) {
+        return ffi::Error::InvalidArgument("erfcx_deriv_certified requires equal lengths");
+    }
+    if (n > 0 && (x.typed_data() == nullptr || out->typed_data() == nullptr)) {
+        return ffi::Error::InvalidArgument("erfcx_deriv_certified buffer is null");
+    }
+    rgsafemath_erfcx_deriv_certified_slice(x.typed_data(), out->typed_data(), n);
+    return ffi::Error::Success();
+}
+
 static ffi::Error LambertW0F64Impl(
     ffi::Buffer<ffi::F64> z, ffi::ResultBuffer<ffi::F64> out) {
     std::size_t n = 0;
@@ -523,6 +543,11 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Arg<ffi::Buffer<ffi::F64>>()
         .Arg<ffi::Buffer<ffi::F64>>()
         .Ret<ffi::Buffer<ffi::F64>>());
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    rgsafemath_xla_erfcx_deriv_certified_f64,
+    ErfcxDerivCertifiedF64Impl,
+    ffi::Ffi::Bind().Arg<ffi::Buffer<ffi::F64>>().Ret<ffi::Buffer<ffi::F64>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     rgsafemath_xla_lambert_w0_f64,

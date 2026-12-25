@@ -43,6 +43,8 @@ from ._rgsafemath import (
     py_erfc_certified,
     py_erfcx_certified,
     py_erfcx_certified_slice,
+    py_erfcx_deriv_certified,
+    py_erfcx_deriv_certified_slice,
     py_erfcx_deriv_slice,
     py_exact_dot,
     py_exact_fma,
@@ -369,6 +371,10 @@ def erfcx_certified(x: float) -> float:
     return py_erfcx_certified(float(x))
 
 
+def erfcx_deriv_certified(x: float) -> float:
+    return py_erfcx_deriv_certified(float(x))
+
+
 def erfc_certified(x: float) -> float:
     return py_erfc_certified(float(x))
 
@@ -495,6 +501,11 @@ def exp_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
 def erfcx_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
     """Batched certified erfcx. The result keeps ``xs.shape``."""
     return _preserve_shape(py_erfcx_certified_slice, xs)
+
+
+def erfcx_deriv_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched certified derivative of erfcx. The result keeps ``xs.shape``."""
+    return _preserve_shape(py_erfcx_deriv_certified_slice, xs)
 
 
 def erfcx_deriv_slice(xs: ArrayLike, ys: ArrayLike) -> NDArray[np.float64]:
@@ -863,6 +874,8 @@ __all__ = [
     "erfc_certified",
     "erfcx_certified",
     "erfcx_certified_slice",
+    "erfcx_deriv_certified",
+    "erfcx_deriv_certified_slice",
     "erfcx_deriv_slice",
     "exact_dot",
     "exact_fma",

@@ -43,6 +43,7 @@ module rgsafemath_ffi
   public :: rgsafemath_half_minus_atan_over_pi
   public :: rgsafemath_one_minus_sum
   public :: rgsafemath_erfcx_certified
+  public :: rgsafemath_erfcx_deriv_certified
   public :: rgsafemath_erfc_certified
   public :: rgsafemath_erf_certified
   public :: rgsafemath_lambert_w0_certified
@@ -57,6 +58,7 @@ module rgsafemath_ffi
   public :: rgsafemath_log_sum_exp_certified
   public :: rgsafemath_exp_slice
   public :: rgsafemath_erfcx_slice
+  public :: rgsafemath_erfcx_deriv_certified_slice
   public :: rgsafemath_erfcx_deriv_slice
   public :: rgsafemath_phi1_slice
   public :: rgsafemath_phi2_slice
@@ -274,6 +276,13 @@ module rgsafemath_ffi
       real(c_double) :: r
     end function
 
+    function rgsafemath_erfcx_deriv_certified(x) &
+        bind(C, name="rgsafemath_erfcx_deriv_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
     function rgsafemath_erfc_certified(x) bind(C, name="rgsafemath_erfc_certified") result(r)
       import :: c_double
       real(c_double), value :: x
@@ -367,6 +376,15 @@ module rgsafemath_ffi
       import :: c_double, c_size_t, c_int32_t
       real(c_double), intent(in) :: xs(*)
       real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_erfcx_deriv_certified_slice(xs, out_d, n) &
+        bind(C, name="rgsafemath_erfcx_deriv_certified_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_d(*)
       integer(c_size_t), value :: n
       integer(c_int32_t) :: rc
     end function

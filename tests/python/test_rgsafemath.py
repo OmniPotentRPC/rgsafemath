@@ -154,6 +154,7 @@ def test_batched_certified_slices():
     pairs = [
         (sm.exp_certified_slice, sm.exp_certified),
         (sm.erfcx_certified_slice, sm.erfcx_certified),
+        (sm.erfcx_deriv_certified_slice, sm.erfcx_deriv_certified),
         (sm.phi1_certified_slice, sm.phi1_certified),
         (sm.phi2_certified_slice, sm.phi2_certified),
         (sm.sinpi_certified_slice, sm.sinpi_certified),
@@ -191,6 +192,7 @@ def test_erfcx_deriv_slice():
         [-0.0055593122190608567, -5.6418958354691e-13, 0.0],
     ]
     np.testing.assert_allclose(got, want, rtol=1e-15, atol=0.0)
+    np.testing.assert_allclose(sm.erfcx_deriv_certified_slice(xs), want, rtol=3e-16, atol=0.0)
     # From x = 10 on the result does not depend on ys.
     np.testing.assert_array_equal(sm.erfcx_deriv_slice(xs[1], np.full(3, np.nan)), got[1])
     with pytest.raises(ValueError, match="equal shapes"):

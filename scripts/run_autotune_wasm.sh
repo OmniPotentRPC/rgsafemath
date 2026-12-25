@@ -34,7 +34,7 @@ fi
 
 printf '%s\n' "CUDA autotune refused: nvcc device code is not a wasm32 object" | tee "${LOG}/cuda-refused.txt"
 
-"${PY}" integrations/autotune/tune_simd_eft.py --smoke | tee "${LOG}/simd-smoke.txt"
-"${PY}" integrations/autotune/tune_ozaki2_crt.py --backend cpu --smoke | tee "${LOG}/ozaki-smoke.txt"
+"${PY}" integrations/autotune/tune_simd_eft.py --wasm --smoke | tee "${LOG}/simd-smoke.txt"
+"${PY}" integrations/autotune/tune_ozaki2_crt.py --wasm --backend cpu --smoke | tee "${LOG}/ozaki-smoke.txt"
 grep -q 'smoke_ok' "${LOG}/simd-smoke.txt"
 grep -q 'smoke_ok' "${LOG}/ozaki-smoke.txt"

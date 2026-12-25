@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compile one C++ candidate with emcc and run it under Node.
 
-The CPU tuners use this instead of a host ``g++ -shared`` object.
+The CPU tuners use this when ``--wasm`` is set.
+The default tuner compiles with ``g++ -shared -O3 -march=native``.
 A missing ``emcc`` or ``node`` fails the process.
 """
 

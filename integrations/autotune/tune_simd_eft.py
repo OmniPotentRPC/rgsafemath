@@ -9,7 +9,8 @@ terms that a non-contracted TwoSum keeps.
 Lane count and software-prefetch distance are the only free parameters.
 ``-ffp-contract=off`` is mandatory so the compiler cannot fuse the TwoSum
 reconstruction into an FMA.
-Candidates are wasm32-unknown-emscripten kernels executed under Node.
+The default compiler is ``g++ -O3 -march=native``.
+``--wasm`` compiles the same kernels with em++ and runs them under Node.
 """
 
 from __future__ import annotations
@@ -19,7 +20,10 @@ import json
 import math
 import os
 import pathlib
+import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 
 import numpy as np
@@ -30,8 +34,16 @@ PREFETCH_CHOICES = (0, 64, 128, 256)
 PROBLEM_SIZES = (65536, 262144)
 ULP_TOLERANCE = 1
 UNTUNED = {"UNROLL_LANES": 4, "PREFETCH_DIST": 0}
-COMPILER = "emcc"
-COMPILER_FLAGS = list(EMCC_FLAGS)
+NATIVE_FLAGS = ["-O3", "-std=c++17", "-march=native", "-ffp-contract=off", "-lm"]
+WASM_FLAGS = list(EMCC_FLAGS)
+_USE_WASM = False
+
+
+def _gxx() -> str:
+    found = shutil.which("g++")
+    if not found:
+        raise SystemExit("g++ is not on PATH")
+    return found
 
 
 def hardware_fingerprint() -> dict:
@@ -317,7 +329,50 @@ def _in_temp(fn):
             os.chdir(orig)
 
 
-def _compile_and_call(
+def _compile_and_call_native(
+    source: str,
+    symbol: str,
+    args: list[np.ndarray],
+    *,
+    unroll: int = 4,
+    prefetch: int = 0,
+) -> np.ndarray:
+    """Smoke path: one g++ shared library, one call, no Kernel Tuner."""
+    work = pathlib.Path.cwd()
+    seq = getattr(_compile_and_call_native, "seq", 0) + 1
+    _compile_and_call_native.seq = seq
+    src = work / f"kern_{seq}.cc"
+    so = work / f"kern_{seq}.so"
+    header = (
+        f"#define UNROLL_LANES {unroll}\n#define PREFETCH_DIST {prefetch}\n#define kernel_tuner 1\n"
+    )
+    src.write_text(header + source, encoding="utf-8")
+    proc = subprocess.run(
+        [_gxx(), "-fPIC", "-shared", str(src), "-o", str(so), *NATIVE_FLAGS],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr)
+    import ctypes
+
+    lib = ctypes.CDLL(str(so))
+    fn = getattr(lib, symbol)
+    fn.restype = ctypes.c_float
+    cargs = []
+    for arr in args[:-1]:
+        if arr.dtype == np.float64:
+            cargs.append(np.ascontiguousarray(arr).ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
+        else:
+            raise TypeError(arr.dtype)
+    cargs.append(ctypes.c_int(int(args[-1])))
+    fn.argtypes = [ctypes.POINTER(ctypes.c_double)] * (len(args) - 1) + [ctypes.c_int]
+    out = args[-2]
+    fn(*cargs)
+    return out
+
+
+def _compile_and_call_wasm(
     source: str,
     symbol: str,
     args: list[np.ndarray],
@@ -327,8 +382,8 @@ def _compile_and_call(
 ) -> tuple[np.ndarray, float]:
     """One emcc module, one Node run. Returns the output array and the kernel milliseconds."""
     work = pathlib.Path.cwd()
-    seq = getattr(_compile_and_call, "seq", 0) + 1
-    _compile_and_call.seq = seq
+    seq = getattr(_compile_and_call_wasm, "seq", 0) + 1
+    _compile_and_call_wasm.seq = seq
     header = (
         f"#define UNROLL_LANES {unroll}\n#define PREFETCH_DIST {prefetch}\n#define kernel_tuner 1\n"
     )
@@ -391,8 +446,26 @@ int main(int argc, char **argv) {{
     text = run_js(js, argv)
     elapsed = float(text.splitlines()[-1])
     out[:] = np.frombuffer(out_path.read_bytes(), dtype=np.float64, count=1)
-    _compile_and_call.last_ms = elapsed
+    _compile_and_call_wasm.last_ms = elapsed
     return out, elapsed
+
+
+def _compile_and_call(
+    source: str,
+    symbol: str,
+    args: list[np.ndarray],
+    *,
+    unroll: int = 4,
+    prefetch: int = 0,
+):
+    """Compile with g++ unless ``--wasm`` selected em++ and Node."""
+    if _USE_WASM:
+        out, elapsed = _compile_and_call_wasm(
+            source, symbol, args, unroll=unroll, prefetch=prefetch
+        )
+        _compile_and_call.last_ms = elapsed
+        return out
+    return _compile_and_call_native(source, symbol, args, unroll=unroll, prefetch=prefetch)
 
 
 def smoke() -> None:
@@ -451,7 +524,164 @@ def _summarize(profiles: list[dict]) -> dict:
     }
 
 
-def run_sweep() -> dict:
+def _verify_ulp(expected, actual, **_kwargs) -> bool:
+    # sum2: argument 1 is the scalar output. dot2: argument 2.
+    for index in (1, 2):
+        exp = expected[index]
+        got = actual[index]
+        if exp is None or got is None:
+            continue
+        exp_a = np.asarray(exp)
+        got_a = np.asarray(got)
+        if exp_a.dtype != np.float64 or got_a.shape != exp_a.shape:
+            continue
+        if exp_a.size != 1:
+            continue
+        distance = ulp_distance(float(got_a.reshape(-1)[0]), float(exp_a.reshape(-1)[0]))
+        return distance <= ULP_TOLERANCE
+    return False
+
+
+def _valid_profiles(results, keys: tuple[str, ...]) -> list[dict]:
+    valid = []
+    for row in results:
+        if not isinstance(row, dict) or "__error__" in row:
+            continue
+        timing = row.get("time")
+        if not isinstance(timing, (int, float)) or isinstance(timing, bool):
+            continue
+        if not math.isfinite(float(timing)) or float(timing) <= 0.0:
+            continue
+        valid.append({key: int(row[key]) for key in keys} | {"time_ms": float(timing)})
+    return valid
+
+
+def _tune_one(kt, *, kind: str, n: int, x, y, ref, tune_params, lossy: bool):
+    reps = _reps_for(n)
+    source = _kernel_source(kind, lossy=lossy, reps=reps)
+    out = np.zeros(1, dtype=np.float64)
+    if kind == "sum2":
+        name = "bench_sum2"
+        arguments = [x, out, np.int32(n)]
+        answer = [None, ref, None]
+    else:
+        name = "bench_dot2"
+        arguments = [x, y, out, np.int32(n)]
+        answer = [None, None, ref, None]
+    return kt.tune_kernel(
+        name,
+        source,
+        problem_size=(1,),
+        arguments=arguments,
+        tune_params=tune_params,
+        lang="C",
+        compiler="g++",
+        compiler_options=NATIVE_FLAGS,
+        answer=answer,
+        verify=_verify_ulp,
+        iterations=5,
+        quiet=True,
+        parallel=False,
+    )
+
+
+def _negative_control_rejected(kt, *, kind: str, n: int, x, y, ref) -> bool:
+    try:
+        results, _env = _tune_one(
+            kt,
+            kind=kind,
+            n=n,
+            x=x,
+            y=y,
+            ref=ref,
+            tune_params={"UNROLL_LANES": [4], "PREFETCH_DIST": [0]},
+            lossy=True,
+        )
+    except RuntimeError as exc:
+        if "verification failed" not in str(exc):
+            raise
+        return True
+    return len(_valid_profiles(results, ("UNROLL_LANES", "PREFETCH_DIST"))) == 0
+
+
+def _run_sweep_native() -> dict:
+    try:
+        import kernel_tuner as kt
+    except ImportError:
+        print("kernel_tuner not installed", file=sys.stderr)
+        raise SystemExit(2) from None
+
+    hardware = hardware_fingerprint()
+    payload_kernels: dict[str, dict] = {}
+    negative = True
+
+    def sweep() -> None:
+        nonlocal negative
+        for kind in ("sum2", "dot2"):
+            sizes = []
+            n0 = PROBLEM_SIZES[0]
+            if kind == "sum2":
+                x0, ref0 = adversarial_sum_vector(n0)
+                y0 = None
+            else:
+                x0, y0, ref0 = adversarial_dot_vectors(n0)
+            if not _negative_control_rejected(kt, kind=kind, n=n0, x=x0, y=y0, ref=ref0):
+                negative = False
+                raise RuntimeError(f"lossy naive FP64 {kind} was not rejected")
+            for n in PROBLEM_SIZES:
+                if kind == "sum2":
+                    x, ref = adversarial_sum_vector(n)
+                    y = None
+                else:
+                    x, y, ref = adversarial_dot_vectors(n)
+                results, _env = _tune_one(
+                    kt,
+                    kind=kind,
+                    n=n,
+                    x=x,
+                    y=y,
+                    ref=ref,
+                    tune_params={
+                        "UNROLL_LANES": list(UNROLL_CHOICES),
+                        "PREFETCH_DIST": list(PREFETCH_CHOICES),
+                    },
+                    lossy=False,
+                )
+                profiles = _valid_profiles(results, ("UNROLL_LANES", "PREFETCH_DIST"))
+                if len(profiles) != len(UNROLL_CHOICES) * len(PREFETCH_CHOICES):
+                    raise RuntimeError(
+                        f"{kind} n={n}: expected {len(UNROLL_CHOICES) * len(PREFETCH_CHOICES)} "
+                        f"verified profiles, got {len(profiles)}"
+                    )
+                summary = _summarize(profiles)
+                summary["n"] = n
+                summary["reference"] = "math.fsum"
+                summary["ulp_tolerance"] = ULP_TOLERANCE
+                summary["reference_value"] = float(ref[0])
+                sizes.append(summary)
+                tuned = summary["tuned"]
+                print(
+                    f"{kind} n={n} verified={summary['profiles_verified']} "
+                    f"untuned_ms={summary['untuned']['time_ms']:.4f} "
+                    f"tuned_unroll={tuned['UNROLL_LANES']} tuned_prefetch={tuned['PREFETCH_DIST']} "
+                    f"tuned_ms={tuned['time_ms']:.4f} speedup={summary['speedup_vs_untuned']:.4f}"
+                )
+            payload_kernels[kind] = {"sizes": sizes}
+
+    _in_temp(sweep)
+    return {
+        "kind": "simd_eft",
+        "hardware": hardware,
+        "compiler": "g++",
+        "compiler_flags": NATIVE_FLAGS,
+        "negative_control_rejected": negative,
+        "ulp_tolerance": ULP_TOLERANCE,
+        "prefetch_unit": "bytes",
+        "kernels": payload_kernels,
+    }
+
+
+def _run_sweep_wasm() -> dict:
     hardware = hardware_fingerprint()
     hardware["kernel_target"] = "wasm32-unknown-emscripten"
     payload_kernels: dict[str, dict] = {}
@@ -509,8 +739,8 @@ def run_sweep() -> dict:
     return {
         "kind": "simd_eft",
         "hardware": hardware,
-        "compiler": COMPILER,
-        "compiler_flags": COMPILER_FLAGS,
+        "compiler": "emcc",
+        "compiler_flags": WASM_FLAGS,
         "target": "wasm32-unknown-emscripten",
         "negative_control_rejected": negative,
         "ulp_tolerance": ULP_TOLERANCE,
@@ -519,15 +749,28 @@ def run_sweep() -> dict:
     }
 
 
+def run_sweep() -> dict:
+    if _USE_WASM:
+        return _run_sweep_wasm()
+    return _run_sweep_native()
+
+
 def main() -> int:
+    global _USE_WASM
     parser = argparse.ArgumentParser(
         description="Tune Sum2/Dot2 unroll and prefetch under a 1 ULP gate."
     )
     parser.add_argument("--out", type=pathlib.Path, default=None, help="Write the sweep JSON here.")
     parser.add_argument(
+        "--wasm",
+        action="store_true",
+        help="Compile with em++ and run under Node. The default is g++ -O3 -march=native.",
+    )
+    parser.add_argument(
         "--smoke", action="store_true", help="Compile one accurate and one lossy kernel and exit."
     )
     cli = parser.parse_args()
+    _USE_WASM = cli.wasm
     if cli.smoke:
         _in_temp(smoke)
         return 0

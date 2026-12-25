@@ -317,9 +317,10 @@ pub fn acos_certified(x: f64) -> f64 {
 ///   strictly above `f64::MIN_POSITIVE = 2^-1022` (zero subnormal rounding loss).
 pub(crate) const NORM_SAFE_MIN: f64 = f64::from_bits(((-420 + 1023) as u64) << 52);
 pub(crate) const NORM_SAFE_MAX: f64 = f64::from_bits(((480 + 1023) as u64) << 52);
-/// Tail entries between checks of the speculative product proof.
+/// Tail entries proved together before the next speculative chunk.
+/// The inner loop stays a straight product-and-magnitude pass.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
-const NORM_PROOF_CHUNK: usize = 128;
+const NORM_PROOF_CHUNK: usize = 2048;
 
 /// Squares of a 1..7 element tail, computed in vector lanes.
 ///
@@ -383,34 +384,59 @@ unsafe fn tail_products_sq256(ptr: *const f64, start: usize, n: usize) -> ([f64;
     (hs, rs)
 }
 
+/// `2 * mag^2` is finite and does not exceed `min_p`.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+fn doubled_square_fits(min_p: f64, mag: f64) -> bool {
+    let mut bound = mag * mag;
+    bound += bound;
+    bound.is_finite() && min_p >= bound
+}
+
 /// Largest nonnegative magnitude whose doubled square does not exceed `min_p`.
-/// A non-finite or negative `min_p` yields zero, so any positive magnitude
+/// A non-finite or non-positive `min_p` yields zero, so any positive magnitude
 /// fails the dominance proof.
+/// The root is adjusted by a few units in the last place, which is enough
+/// because a correctly rounded square root already sits on that threshold.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 fn dominant_limit(min_p: f64) -> f64 {
     if !(min_p.is_finite() && min_p > 0.0) {
         return 0.0;
     }
     let half = min_p * 0.5;
+    if !half.is_finite() {
+        return f64::from_bits(0x7fef_ffff_ffff_ffff);
+    }
     let mut limit = sqrt_f64(half);
-    // Step down until the doubled square of `limit` does not exceed `min_p`.
-    let mut guard = 0;
-    while guard < 4 {
-        let mut bound = limit * limit;
-        bound += bound;
-        if bound.is_finite() && min_p >= bound {
+    if !(limit.is_finite() && limit >= 0.0) {
+        return 0.0;
+    }
+    let mut steps = 0;
+    while !doubled_square_fits(min_p, limit) && steps < 8 {
+        let bits = limit.to_bits();
+        if bits == 0 {
+            return 0.0;
+        }
+        limit = f64::from_bits(bits - 1);
+        steps += 1;
+    }
+    if !doubled_square_fits(min_p, limit) {
+        return 0.0;
+    }
+    // Keep the greatest magnitude that still satisfies the proof.
+    steps = 0;
+    while steps < 4 {
+        let bits = limit.to_bits();
+        if bits >= 0x7fef_ffff_ffff_ffff {
             break;
         }
-        limit = f64::from_bits(limit.to_bits() - 1);
-        guard += 1;
+        let next = f64::from_bits(bits + 1);
+        if !doubled_square_fits(min_p, next) {
+            break;
+        }
+        limit = next;
+        steps += 1;
     }
-    let mut bound = limit * limit;
-    bound += bound;
-    if bound.is_finite() && min_p >= bound {
-        limit
-    } else {
-        0.0
-    }
+    limit
 }
 
 /// Same 16-lane topology as [`blue_norm2_avx512_twosum`].
@@ -420,9 +446,9 @@ fn dominant_limit(min_p: f64) -> f64 {
 /// least `2^-420`, and every lane sum already dominates twice the largest
 /// tail square.
 /// That step matches the two-sum pair, so the certified bits stay.
-/// Any other tail repeats the two-sum.
-/// Once a chunk of that tail has already failed the proof, the speculative
-/// product step stops and the rest of the tail uses the two-sum once.
+/// The product step shares its pass with the magnitude read.
+/// A chunk that already fails the proof stops that product step.
+/// The tail is then added once with Knuth's two-sum.
 /// A non-finite accumulator or maximum returns `None`.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
@@ -533,37 +559,38 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
             let mut sc1 = c1;
             let mut j = i;
             let mut stopped = false;
-            let mut next_check = i + NORM_PROOF_CHUNK;
             let safe_min = _mm512_set1_epi64(NORM_SAFE_MIN.to_bits() as i64);
             let limit_bits = _mm512_set1_epi64(limit.to_bits() as i64);
             while j + 16 <= aligned {
-                let a0 = _mm512_loadu_pd(ptr.add(j));
-                let a1 = _mm512_loadu_pd(ptr.add(j + 8));
-                let b0 = _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask);
-                let b1 = _mm512_and_si512(_mm512_castpd_si512(a1), abs_mask);
-                mx0 = _mm512_max_epu64(mx0, b0);
-                mx1 = _mm512_max_epu64(mx1, b1);
-                mn0 = _mm512_min_epu64(mn0, b0);
-                mn1 = _mm512_min_epu64(mn1, b1);
-                let h0 = _mm512_mul_pd(a0, a0);
-                let t0 = _mm512_add_pd(sp0, h0);
-                sc0 = _mm512_add_pd(sc0, _mm512_fmsub_pd(a0, a0, _mm512_sub_pd(t0, sp0)));
-                sp0 = t0;
-                let h1 = _mm512_mul_pd(a1, a1);
-                let t1 = _mm512_add_pd(sp1, h1);
-                sc1 = _mm512_add_pd(sc1, _mm512_fmsub_pd(a1, a1, _mm512_sub_pd(t1, sp1)));
-                sp1 = t1;
-                j += 16;
-                if j >= next_check && j + 16 <= aligned {
-                    next_check = j + NORM_PROOF_CHUNK;
-                    let low = _mm512_cmplt_epu64_mask(mn0, safe_min)
-                        | _mm512_cmplt_epu64_mask(mn1, safe_min);
-                    let high = _mm512_cmpgt_epu64_mask(mx0, limit_bits)
-                        | _mm512_cmpgt_epu64_mask(mx1, limit_bits);
-                    if low != 0 || high != 0 {
-                        stopped = true;
-                        break;
-                    }
+                // One chunk, then the proof. The inner loop has no exit test,
+                // so a proved tail keeps the fused product step.
+                let end = aligned.min(j + NORM_PROOF_CHUNK);
+                while j + 16 <= end {
+                    let a0 = _mm512_loadu_pd(ptr.add(j));
+                    let a1 = _mm512_loadu_pd(ptr.add(j + 8));
+                    let b0 = _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask);
+                    let b1 = _mm512_and_si512(_mm512_castpd_si512(a1), abs_mask);
+                    mx0 = _mm512_max_epu64(mx0, b0);
+                    mx1 = _mm512_max_epu64(mx1, b1);
+                    mn0 = _mm512_min_epu64(mn0, b0);
+                    mn1 = _mm512_min_epu64(mn1, b1);
+                    let h0 = _mm512_mul_pd(a0, a0);
+                    let t0 = _mm512_add_pd(sp0, h0);
+                    sc0 = _mm512_add_pd(sc0, _mm512_fmsub_pd(a0, a0, _mm512_sub_pd(t0, sp0)));
+                    sp0 = t0;
+                    let h1 = _mm512_mul_pd(a1, a1);
+                    let t1 = _mm512_add_pd(sp1, h1);
+                    sc1 = _mm512_add_pd(sc1, _mm512_fmsub_pd(a1, a1, _mm512_sub_pd(t1, sp1)));
+                    sp1 = t1;
+                    j += 16;
+                }
+                let low =
+                    _mm512_cmplt_epu64_mask(mn0, safe_min) | _mm512_cmplt_epu64_mask(mn1, safe_min);
+                let high = _mm512_cmpgt_epu64_mask(mx0, limit_bits)
+                    | _mm512_cmpgt_epu64_mask(mx1, limit_bits);
+                if low != 0 || high != 0 {
+                    stopped = true;
+                    break;
                 }
             }
             let mx = hmax_u64(_mm512_max_epu64(mx0, mx1));
@@ -5002,6 +5029,51 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_norm_tail_matches_the_twosum() {
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        {
+            if !std::is_x86_feature_detected!("avx512f") {
+                return;
+            }
+            let check = |x: &[f64]| {
+                let (old_max, old) = unsafe { blue_norm2_avx512_twosum(x) };
+                let (new_max, new) = unsafe { blue_norm2_pass_avx512(x) };
+                assert_eq!(new_max.to_bits(), old_max.to_bits(), "max");
+                assert_eq!(new.raw_sum().to_bits(), old.raw_sum().to_bits(), "sum");
+                assert_eq!(new.raw_comp().to_bits(), old.raw_comp().to_bits(), "comp");
+            };
+            for &n in &[2048usize, 2176, 4096, 8192, 16384, 100_000] {
+                let mut positive = vec![0.0; n];
+                let mut zeros = vec![0.0; n];
+                let mut late = vec![0.0; n];
+                let mut huge = vec![1.0; n];
+                let mut tiny = vec![0.5; n];
+                for i in 0..n {
+                    let value = 0.25 + (i % 17) as f64 * 0.01;
+                    positive[i] = value;
+                    zeros[i] = if i % 3 == 0 { 0.0 } else { value };
+                    late[i] = value;
+                    huge[i] = value;
+                    tiny[i] = value;
+                }
+                if n > 1 {
+                    late[n - 1] = 0.0;
+                }
+                huge[n / 2] = 1.0e200;
+                tiny[(n / 2).saturating_sub(1)] = f64::from_bits(1);
+                check(&positive);
+                check(&zeros);
+                check(&late);
+                check(&huge);
+                check(&tiny);
+                let mut nonfin = positive.clone();
+                nonfin[n / 2] = f64::NAN;
+                check(&nonfin);
             }
         }
     }

@@ -65,7 +65,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   square.
   The product step matches the two-sum pair, so the certified bits stay.
   Once a chunk of that tail has failed the proof, the product step stops.
-  Any other tail uses Knuth's two-sum.
+  That tail then uses Knuth's two-sum once.
   On AVX2, a square that fits the lane sum uses a fast two-sum.
   A larger square uses Knuth's two-sum.
   `dot2` unrolls Knuth's two-sum across 32 entries on AVX-512.

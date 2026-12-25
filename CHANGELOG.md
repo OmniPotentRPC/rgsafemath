@@ -208,6 +208,14 @@ All notable changes to `rgsafemath` will be documented in this file.
   They were also zero for a residual that underflowed.
 - The variances of `WelfordState` and the `m2` of `chan_merge` keep a NaN.
   They turned it into zero.
+- The C++ `sqrt` of an `Interval` below zero is NaN.
+  It was a tiny interval around zero.
+- The C++ `sqrt(dd64)` of infinity is infinity. It was NaN.
+- `mgs2_reorthogonalize` returns NaN for a column with a NaN or an infinity and for every column after it.
+  It returned zero for that column without a warning.
+  It also keeps the direction of a finite column whose norm overflows or is subnormal.
+- `ruiz_equilibrate` returns NaN for a matrix with a NaN or an infinity.
+  It ignored a NaN and returned scales for the other entries.
 
 
 ## [0.13.0] - 2026-12-24

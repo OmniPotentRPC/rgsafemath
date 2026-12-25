@@ -848,7 +848,10 @@ def ruiz_equilibrate(
     max_iters: int = 100,
     tol: float = 1e-12,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], int]:
-    """Two-sided Ruiz equilibration. Does not modify ``a``."""
+    """Two-sided Ruiz equilibration. Does not modify ``a``.
+
+    A matrix with a NaN or an infinity gives NaN in every array and 0 iterations.
+    """
     eq, dr, dc, iters = py_ruiz_equilibrate(_as_f64_2d(a), int(max_iters), float(tol))
     return eq, dr, dc, int(iters)
 
@@ -884,7 +887,11 @@ def safe_givens(f: float, g: float) -> tuple[float, float, float]:
 
 
 def mgs2_reorthogonalize(q: ArrayLike) -> tuple[NDArray[np.float64], int]:
-    """Reorthogonalized modified Gram-Schmidt on a row-major ``(m, k)`` basis."""
+    """Reorthogonalized modified Gram-Schmidt on a row-major ``(m, k)`` basis.
+
+    A column with a NaN or an infinity and every column after it are all NaN. The rank counts
+    only the columns before them.
+    """
     return py_mgs2_reorthogonalize(_as_f64_2d(q))
 
 

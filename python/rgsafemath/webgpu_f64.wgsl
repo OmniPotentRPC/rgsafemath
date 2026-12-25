@@ -820,6 +820,8 @@ fn dot2_lanes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = mem[0];
     if (mode == 0u && k >= 16u) { return; }
     if (mode == 1u && k != 0u) { return; }
+    // A lane that hit the step limit left status 1. The merge keeps it.
+    if (mode == 1u && outp[2] != 0u) { return; }
     var prod_op = array<u32, 11>(
         F64_OP_MUL, F64_OP_NEG, F64_OP_FMA, F64_OP_ADD, F64_OP_SUB, F64_OP_SUB,
         F64_OP_SUB, F64_OP_SUB, F64_OP_ADD, F64_OP_ADD, F64_OP_ADD

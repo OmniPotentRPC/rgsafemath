@@ -2690,6 +2690,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn software_fma_keeps_the_sign_of_an_underflowed_product() {
+        // The exact product is below the smallest subnormal, so IEEE-754
+        // rounds fma(a, b, ±0) to a zero with the sign of a*b.
+        let tiny = f64::from_bits(1);
+        let neg = 0x8000_0000_0000_0000u64;
+        let cases = [
+            (0.5, -tiny, 0.0, neg),
+            (0.5, -tiny, -0.0, neg),
+            (0.5, tiny, -0.0, 0),
+            (-0.5, tiny, 0.0, neg),
+            (-0.5, -tiny, 0.0, 0),
+            (f64::MIN_POSITIVE, -tiny, 0.0, neg),
+        ];
+        for (a, b, c, bits) in cases {
+            let (a, b, c) = (
+                core::hint::black_box(a),
+                core::hint::black_box(b),
+                core::hint::black_box(c),
+            );
+            assert_eq!(software_fma(a, b, c).to_bits(), bits, "software");
+            assert_eq!(exact_fma_ro(a, b, c).to_bits(), bits, "exact");
+            assert_eq!(fma_f64(a, b, c).to_bits(), bits, "fma");
+        }
+    }
+
     fn check_software_fma(a: f64, b: f64, c: f64) {
         if a.is_nan() || b.is_nan() || c.is_nan() {
             return;
@@ -2701,6 +2727,30 @@ mod tests {
         );
         let got = software_fma(a, b, c);
         let want = a.mul_add(b, c);
+        if got.to_bits() == want.to_bits() {
+            return;
+        }
+        // wasi-libc fma, like musl, returns +0 when a nonzero product
+        // underflows and the addend is zero. The multiply keeps the sign,
+        // and that sign is the IEEE-754 result.
+        let flushed =
+            a != 0.0 && b != 0.0 && c == 0.0 && (a * b).to_bits() & 0x7fff_ffff_ffff_ffff == 0;
+        if flushed {
+            let sign = (a.to_bits() ^ b.to_bits()) & 0x8000_0000_0000_0000;
+            assert_eq!(
+                got.to_bits(),
+                sign,
+                "fma({a:e}, {b:e}, {c:e}) software {:016x} ieee {:016x}",
+                got.to_bits(),
+                sign
+            );
+            assert!(
+                want.to_bits() == sign || want.to_bits() == 0,
+                "fma({a:e}, {b:e}, {c:e}) mul_add {:016x} is not a zero",
+                want.to_bits()
+            );
+            return;
+        }
         assert_eq!(
             got.to_bits(),
             want.to_bits(),

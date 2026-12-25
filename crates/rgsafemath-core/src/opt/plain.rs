@@ -4,6 +4,9 @@
 //! Optional plain SIMD norm and dot.
 //!
 //! Products accumulate with one rounding per add.
+//! Each vector lane has a sum of its own, so the last bits of a result depend
+//! on the vector length of the CPU. [`crate::dot2`], [`crate::repro_dot`] and
+//! [`crate::blue_norm2`] give the same bits on every CPU.
 //! A magnitude guard sends extreme vectors through a power-of-two scaling
 //! so a finite result stays finite when the scaled sum does.
 //! In-range lengths skip that guard and use a plain sum.

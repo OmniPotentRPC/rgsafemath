@@ -393,6 +393,40 @@ void rgsafemath_repro_acc_merge(rgsafemath_repro_acc_t *dst, const rgsafemath_re
 double rgsafemath_repro_acc_finalize(const rgsafemath_repro_acc_t *acc);
 double rgsafemath_repro_sum(const double *xs, size_t n);
 double rgsafemath_repro_dot(const double *x, const double *y, size_t n);
+/* out[j] is rgsafemath_repro_sum of column j of a matrix that is stored row by row. */
+int32_t rgsafemath_repro_sum_columns(
+    const double *xs, size_t rows, size_t columns, double *out);
+
+/* Sums whose terms lie in several processes or threads. Each of them adds up its own terms and
+ * gets three numbers: the exact sum of these terms lies within `bound` of `high + low`. An
+ * infinity or a NaN in `high` is the sum itself. */
+typedef struct rgsafemath_partial {
+    double high;
+    double low;
+    double bound;
+} rgsafemath_partial_t;
+
+rgsafemath_partial_t rgsafemath_partial_sum(const double *xs, size_t n);
+rgsafemath_partial_t rgsafemath_partial_dot(const double *x, const double *y, size_t n);
+rgsafemath_partial_t rgsafemath_partial_sum_f16(const uint16_t *bits, size_t n);
+rgsafemath_partial_t rgsafemath_partial_sum_bf16(const uint16_t *bits, size_t n);
+/* sums[k] becomes the sum of the terms of sums[k] and others[k]. The order makes no difference,
+ * and the arrays need no alignment. */
+void rgsafemath_partial_merge(
+    rgsafemath_partial_t *sums, const rgsafemath_partial_t *others, size_t count);
+/* out[k] becomes the exact sum, rounded once, with the bits of rgsafemath_repro_sum or
+ * rgsafemath_repro_dot over all terms. In rare cases the bound leaves the last bit open, or it is
+ * a zero whose sign is open. Then out[k] is a NaN, and k is among the *n_open entries of `open`,
+ * which has room for `count` of them. */
+int32_t rgsafemath_partial_round(
+    const rgsafemath_partial_t *sums, size_t count, double *out, size_t *open, size_t *n_open);
+
+/* The exact sum of some terms as integers. For the terms of up to 2^31 processes together, add
+ * the integers at each place. No sum is open. */
+#define RGSAFEMATH_SUM_DIGITS 139
+void rgsafemath_sum_digits(const double *xs, size_t n, int64_t *digits);
+void rgsafemath_dot_digits(const double *x, const double *y, size_t n, int64_t *digits);
+double rgsafemath_round_digits(const int64_t *digits);
 
 /* IEEE 754 binary16 (f16) and bfloat16 (bf16) certified & rank-invariant kernels */
 double rgsafemath_f16_to_f64(uint16_t bits);

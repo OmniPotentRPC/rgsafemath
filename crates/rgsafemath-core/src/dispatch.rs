@@ -7,16 +7,14 @@
 //! a 6-coefficient mean. A rank-1 Sherman-Morrison step updates that
 //! posterior in `O(D^2)` with no heap traffic.
 //!
-//! Before any observation, the two arms without a CRT cost what the model behind
-//! `ExactResidualEngine::Auto` expects, so that the first pick is the engine that
-//! `gemm_exact_residual` would take. The arm of the dense engine first certifies as
-//! many outputs as it can. It costs less where that is expected to save time. The
-//! common factor of the two arms and the costs of the CRT arms are fits to the
-//! products timed in
-//! `benchmarks/results/exact_gemm_arms_9950x.tsv` on the Ryzen 9 9950X.
+//! Before any observation, an arm costs the time that it is expected to take. For the
+//! two arms without a CRT, that comes from the model behind `ExactResidualEngine::Auto`,
+//! and the first pick is the engine that `gemm_exact_residual` would take. The arm of
+//! the dense engine first certifies as many outputs as it can. It costs less where that
+//! is expected to save time. One factor for both engines fits the model to the times in
+//! `benchmarks/results/exact_gemm_arms_9950x.tsv`, which come from a Ryzen 9 9950X.
 //! `crates/rgsafemath-core/examples/exact_gemm_arms.rs` writes that table and
-//! `scripts/fit_dispatch_prior.py` turns it into `COLD_START`. Neither CRT arm
-//! is the fastest on any of those products.
+//! `scripts/fit_dispatch_prior.py` turns it into `COLD_START`.
 
 use crate::exact::Expected;
 use crate::hwtopo::HardwareTopology;
@@ -32,11 +30,14 @@ const PRIOR_VAR: f64 = 5.2e-4;
 const DOMINANCE_LN: f64 = 0.587_786_664_902_119; // ln(1.8)
 /// Mean of `ln(elapsed_ns)` over [`context_features`] before any observation, in
 /// [`ExactGemmArm::ALL`] order.
+///
+/// A CRT arm costs as much as the dense engine, unless its context comes from
+/// [`expect_of_crt`].
 const COLD_START: [[f64; DIM]; N_ARMS] = [
-    [-0.449, 1.0, 0.0, 0.0, 0.0, 0.0],
-    [-0.449, 0.0, 1.0, 0.0, 0.0, 0.0],
-    [2.59, 0.817, 0.0, 0.0, 1.0, 0.0],
-    [2.549, 0.815, 0.0, 0.0, 1.0, 0.0],
+    [-0.135, 1.0, 0.0, 0.0, 0.0, 0.0],
+    [-0.135, 0.0, 1.0, 0.0, 0.0, 0.0],
+    [-0.135, 1.0, 0.0, 0.0, 0.0, 0.0],
+    [-0.135, 1.0, 0.0, 0.0, 0.0, 0.0],
 ];
 
 /// Bit-exact GEMM implementation the dispatcher can run.
@@ -130,32 +131,27 @@ pub struct BayesianDispatcher {
 }
 
 impl BayesianDispatcher {
-    /// Cold start from the topology this build can see.
+    /// Cold start, the same on every CPU.
+    ///
+    /// Both engines run the same scalar code everywhere, and the contexts of the other arms
+    /// already contain what the vector instructions of the CPU save. A slower CPU shows in the
+    /// first times. The arms that were not timed yet then seem cheaper, and so they get a try.
     #[must_use]
     pub fn new(policy: DispatchPolicy) -> Self {
-        Self::from_topology(policy, &active_topology())
-    }
-
-    /// Cold start from an explicit topology (tests and `no_std`).
-    #[must_use]
-    pub fn from_topology(policy: DispatchPolicy, topo: &HardwareTopology) -> Self {
-        let scale: f64 = if topo.has_avx512f {
-            1.0
-        } else if topo.has_avx2 || topo.has_fma {
-            1.45
-        } else if topo.has_neon {
-            1.55
-        } else {
-            2.2
-        };
-        let ln_scale = ln_f64(scale);
         Self {
-            arms: COLD_START.map(|mut mu| {
-                mu[0] += ln_scale;
-                ArmPosterior::new(mu)
-            }),
+            arms: COLD_START.map(ArmPosterior::new),
             policy,
         }
+    }
+
+    /// The same as [`Self::new`].
+    #[deprecated(
+        since = "0.14.0",
+        note = "the cold start does not depend on the topology, so call `new`"
+    )]
+    #[must_use]
+    pub fn from_topology(policy: DispatchPolicy, _topology: &HardwareTopology) -> Self {
+        Self::new(policy)
     }
 
     pub fn set_policy(&mut self, policy: DispatchPolicy) {
@@ -363,7 +359,8 @@ impl BayesianDispatcher {
 ///
 /// `[1, ln(limb), ln(sparse), ln(1+bit_width), ln(1+channels), ln(1+ws/l2)]`, where `limb` and
 /// `sparse` are the nanoseconds that [`ExactGemmArm::BoundedLimb`] and
-/// [`ExactGemmArm::SparsePanel`] are expected to take on one core of a Ryzen 9 9950X.
+/// [`ExactGemmArm::SparsePanel`] are expected to take on one core of a Ryzen 9 9950X. The time of
+/// the CRT arms is not among them. Before any observation, they cost as much as the dense engine.
 #[must_use]
 pub fn context_features(
     m: usize,
@@ -409,18 +406,15 @@ pub(crate) fn arm_features(phi: [f64; DIM], certified: f64) -> ArmFeatures {
 }
 
 /// Changes the contexts of both CRT arms so that they are expected to take `ns` nanoseconds.
-///
-/// Their costs in [`COLD_START`] are for the CPU of the calibration. The time depends on the
-/// vectors that a CPU has, and that is known.
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", test))]
 pub(crate) fn expect_of_crt(phis: &mut ArmFeatures, ns: f64) {
+    let ns = ln_f64(ns);
     for arm in [
         ExactGemmArm::OutputLatticeCrt,
         ExactGemmArm::OutputLatticeLowByte,
     ] {
-        let (phi, mean) = (&mut phis[arm.index()], COLD_START[arm.index()]);
-        let others = dot(*phi, mean) - phi[1] * mean[1];
-        phi[1] = (ln_f64(ns) - others) / mean[1];
+        let [offset, ..] = COLD_START[arm.index()];
+        phis[arm.index()][1] = ns - offset;
     }
 }
 
@@ -495,9 +489,18 @@ fn standard_normals(seed: u64, arm: u64) -> [f64; DIM] {
     out
 }
 
-#[inline(always)]
+/// The natural logarithm of a positive number, with an error below `1e-9`. The contexts and the
+/// rewards need no more, and a small product cannot wait for ten correctly rounded ones.
+#[inline]
 fn ln_f64(x: f64) -> f64 {
-    crate::elem::ln_certified(x)
+    // `x` is `m 2^e`, and `m^2` is between 1/2 and 2.
+    const LEAST: i64 = core::f64::consts::FRAC_1_SQRT_2.to_bits() as i64;
+    let e = (x.to_bits() as i64 - LEAST) >> 52;
+    let m = f64::from_bits((x.to_bits() as i64 - (e << 52)) as u64);
+    let s = (m - 1.0) / (m + 1.0);
+    let t = s * s;
+    let sum = 1.0 + t * (1.0 / 3.0 + t * (0.2 + t * (1.0 / 7.0 + t / 9.0)));
+    e as f64 * core::f64::consts::LN_2 + 2.0 * s * sum
 }
 
 #[inline(always)]
@@ -725,6 +728,33 @@ mod tests {
         assert!((mean - super::ln_f64(1e6)).abs() < 1e-9);
     }
 
+    /// A CRT arm costs what it is told, and without that it is never the first choice.
+    #[test]
+    fn a_crt_arm_needs_an_expected_time() {
+        let dispatcher = cold();
+        let dense = 96 * 768 * 96;
+        for products in [dense, dense / 4, dense / 100] {
+            let phi = context_features(96, 768, 96, products, 200, 20);
+            let mut phis = arm_features(phi, f64::INFINITY);
+            let engine = dispatcher.select_among(phis, false, false);
+            assert_eq!(dispatcher.select_among(phis, true, true), engine);
+
+            let least = super::dot(phis[engine.index()], super::COLD_START[engine.index()]);
+            for (crt, low_byte) in [(true, false), (false, true)] {
+                for factor in [0.9, 1.1] {
+                    super::expect_of_crt(&mut phis, factor * crate::elem::exp_certified(least));
+                    let arm = dispatcher.select_among(phis, crt, low_byte);
+                    let want = match (factor < 1.0, crt) {
+                        (true, true) => ExactGemmArm::OutputLatticeCrt,
+                        (true, false) => ExactGemmArm::OutputLatticeLowByte,
+                        (false, _) => engine,
+                    };
+                    assert_eq!(arm, want, "{products} products, factor {factor}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn corrupted_prior_recovers_within_twelve_observations() {
         let mut dispatcher = cold();
@@ -782,6 +812,19 @@ mod tests {
                 "{crt} of 100 products took the slow arm"
             );
         }
+    }
+
+    #[test]
+    fn a_logarithm_is_close_enough() {
+        let mut x = 1e-300;
+        while x < 1e300 {
+            let error = super::ln_f64(x) - crate::elem::ln_certified(x);
+            assert!(error.abs() < 1e-9, "{error:e} at {x:e}");
+            x *= 1.037;
+        }
+        assert_eq!(super::ln_f64(1.0), 0.0);
+        // Infinity stands for a time that no arm has.
+        assert!(super::ln_f64(f64::INFINITY) >= super::ln_f64(f64::MAX));
     }
 
     #[test]

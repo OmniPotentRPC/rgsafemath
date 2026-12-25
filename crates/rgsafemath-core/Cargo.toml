@@ -34,6 +34,10 @@ criterion.workspace = true
 proptest.workspace = true
 ndarray.workspace = true
 
+[[example]]
+name = "exact_gemm_arms"
+required-features = ["std"]
+
 [[bench]]
 name = "safemath_bench"
 harness = false

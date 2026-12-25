@@ -1133,18 +1133,31 @@ impl Job for Reduce<'_> {
     }
 }
 
+/// Expected nanoseconds on one core of a Ryzen 9 9950X for a call and for an inner index, and with
+/// each vector of moduli for an entry of an operand, for a product and for an output.
+///
+/// `scripts/fit_dispatch_prior.py` reads these numbers and repeats [`expected_ns`].
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+const VNNI_COSTS: [f64; 5] = [3e3, 31.0, 2.8, 0.02, 30.0];
+/// [`VNNI_COSTS`] for a CPU with AVX2 alone.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+const AVX2_COSTS: [f64; 5] = [3e3, 40.0, 4.0, 0.19, 31.0];
+/// The same costs without vector instructions.
+const PLAIN_COSTS: [f64; 5] = [3e3, 100.0, 19.0, 2.6, 90.0];
+
 /// Nanoseconds that [`product`] is expected to take on one core.
 pub(super) fn expected_ns([m, k, n]: [usize; 3], moduli: usize) -> f64 {
     let [m, k, n] = [m, k, n].map(|size| size as f64);
     let groups = moduli.div_ceil(LANES) as f64;
-    let [call, entry, product, output] = match Isa::best() {
+    let [call, inner, entry, product, output] = match Isa::best() {
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        Isa::Vnni => [5e3, 1.0, 0.024, 6.0],
+        Isa::Vnni => VNNI_COSTS,
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        Isa::Avx2 => [5e3, 2.0, 0.1, 10.0],
-        Isa::Plain => [5e3, 8.0, 1.0, 40.0],
+        Isa::Avx2 => AVX2_COSTS,
+        Isa::Plain => PLAIN_COSTS,
     };
-    call + groups * (entry * k * (m + n) + product * m * k * n + output * m * n)
+    let each = entry * k * (m + n) + product * m * k * n + output * m * n;
+    call + inner * k + groups * each
 }
 
 /// Calls `finish` with the sums for some rows of `A` and some columns of `B`, and with the part of

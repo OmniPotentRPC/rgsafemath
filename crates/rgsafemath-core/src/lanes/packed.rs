@@ -15,6 +15,8 @@ use super::{Lanes, Pair};
 
 /// Four lanes.
 pub(crate) trait Four: Lanes {
+    /// Whether [`Lanes::fma`] is one operation of the CPU.
+    const FUSED: bool = true;
     fn load(from: &[f64; 4]) -> Self;
     fn array(self) -> [f64; 4];
     /// The three numbers of `row`, then a zero.
@@ -36,29 +38,93 @@ pub(crate) trait Four: Lanes {
     /// bits set, and the second result tells whether there are any.
     fn agree(self, other: Self) -> (Self, bool);
     /// `self` where it is less than `other`, and `other` in the other lanes.
-    fn min(self, other: Self) -> Self;
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        let ([a, b, c, d], [e, f, g, h]) = (self.array(), other.array());
+        Self::load(&[
+            if a < e { a } else { e },
+            if b < f { b } else { f },
+            if c < g { c } else { g },
+            if d < h { d } else { h },
+        ])
+    }
     /// The integer part with the sign of `self`, also where it is a zero.
-    fn trunc(self) -> Self;
+    #[inline(always)]
+    fn trunc(self) -> Self {
+        let [a, b, c, d] = self.array();
+        Self::load(&[trunc(a), trunc(b), trunc(c), trunc(d)])
+    }
     /// `self` in the lanes with `low < high`, `+0.0` in the others.
-    fn where_less(self, low: Self, high: Self) -> Self;
+    #[inline(always)]
+    fn where_less(self, low: Self, high: Self) -> Self {
+        let ([a, b, c, d], [i, j, k, l], [p, q, r, s]) = (self.array(), low.array(), high.array());
+        Self::load(&[
+            if i < p { a } else { 0.0 },
+            if j < q { b } else { 0.0 },
+            if k < r { c } else { 0.0 },
+            if l < s { d } else { 0.0 },
+        ])
+    }
     /// Whether any lane of the three vectors has its sign bit set.
-    fn any_sign(v: [Self; 3]) -> bool;
+    #[inline(always)]
+    fn any_sign([a, b, c]: [Self; 3]) -> bool {
+        let mut bits = 0;
+        for x in [a.array(), b.array(), c.array()].as_flattened() {
+            bits |= x.to_bits();
+        }
+        bits >> 63 != 0
+    }
     /// The first `a` numbers at `first`, then the first `b` numbers at `then`, then zeros.
     ///
     /// # Safety
     /// These numbers can be read, and `a + b` is at most the number of lanes.
-    unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self;
+    #[inline(always)]
+    unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
+        let mut lanes = [0.0; 4];
+        for (i, lane) in lanes.iter_mut().enumerate().take(a + b) {
+            // Safety: the caller names these numbers.
+            *lane = unsafe {
+                if i < a {
+                    *first.add(i)
+                } else {
+                    *then.add(i - a)
+                }
+            };
+        }
+        Self::load(&lanes)
+    }
     /// Writes the lanes `from..until`, each to its own place after `to`.
     ///
     /// # Safety
     /// These places can be written, and `until` is at most the number of lanes.
-    unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize);
+    #[inline(always)]
+    unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize) {
+        for (i, x) in self.array().into_iter().enumerate().take(until).skip(from) {
+            // Safety: the caller names these places.
+            unsafe { *to.add(i) = x };
+        }
+    }
     /// Writes all lanes, and past the caches if the CPU can do that. [`fence`] orders such
     /// writes before later ones.
     ///
     /// # Safety
     /// `to` has a multiple of 64 as its address, and all lanes can be written there.
-    unsafe fn stream(self, to: *mut f64);
+    #[inline(always)]
+    unsafe fn stream(self, to: *mut f64) {
+        // Safety: the caller names four places.
+        unsafe { self.store_lanes(to, 0, 4) }
+    }
+}
+
+/// [`Four::trunc`] of one number.
+#[inline(always)]
+fn trunc(x: f64) -> f64 {
+    // From this magnitude on every number is an integer.
+    if x.abs() < 4_503_599_627_370_496.0 {
+        (x as i64 as f64).copysign(x)
+    } else {
+        x
+    }
 }
 
 /// Orders the writes of [`Eight::stream`] before all later writes of this thread.
@@ -176,8 +242,16 @@ impl<F: Four> Eight for Pair<F> {
         // Safety: the two halves read the numbers that the caller names.
         unsafe {
             Self(
-                F::join(first, low, then, rest),
-                F::join(next, a - low, more, b - rest),
+                if low == 4 {
+                    F::load(&*first.cast())
+                } else {
+                    F::join(first, low, then, rest)
+                },
+                if b - rest == 4 {
+                    F::load(&*more.cast())
+                } else {
+                    F::join(next, a - low, more, b - rest)
+                },
             )
         }
     }
@@ -208,18 +282,11 @@ fn numbers(a: f64, b: f64, c: f64, d: f64) -> Numbers {
     Pair(Pair(a, b), Pair(c, d))
 }
 
-/// [`Four::trunc`] of one number.
-#[inline(always)]
-fn trunc(x: f64) -> f64 {
-    // From this magnitude on every number is an integer.
-    if x.abs() < 4_503_599_627_370_496.0 {
-        (x as i64 as f64).copysign(x)
-    } else {
-        x
-    }
-}
-
 impl Four for Numbers {
+    const FUSED: bool = cfg!(all(
+        feature = "std",
+        any(target_arch = "aarch64", target_feature = "fma")
+    ));
     #[inline(always)]
     fn load(&[a, b, c, d]: &[f64; 4]) -> Self {
         numbers(a, b, c, d)
@@ -305,68 +372,6 @@ impl Four for Numbers {
             }
         }
         (Self::load(&x), differ)
-    }
-    #[inline(always)]
-    fn min(self, other: Self) -> Self {
-        let Pair(Pair(a, b), Pair(c, d)) = self;
-        let Pair(Pair(e, f), Pair(g, h)) = other;
-        numbers(
-            if a < e { a } else { e },
-            if b < f { b } else { f },
-            if c < g { c } else { g },
-            if d < h { d } else { h },
-        )
-    }
-    #[inline(always)]
-    fn trunc(self) -> Self {
-        let [a, b, c, d] = self.array();
-        numbers(trunc(a), trunc(b), trunc(c), trunc(d))
-    }
-    #[inline(always)]
-    fn where_less(self, low: Self, high: Self) -> Self {
-        let Pair(Pair(a, b), Pair(c, d)) = self;
-        let ([i, j, k, l], [p, q, r, s]) = (low.array(), high.array());
-        numbers(
-            if i < p { a } else { 0.0 },
-            if j < q { b } else { 0.0 },
-            if k < r { c } else { 0.0 },
-            if l < s { d } else { 0.0 },
-        )
-    }
-    #[inline(always)]
-    fn any_sign([a, b, c]: [Self; 3]) -> bool {
-        let mut bits = 0;
-        for x in [a.array(), b.array(), c.array()].as_flattened() {
-            bits |= x.to_bits();
-        }
-        bits >> 63 != 0
-    }
-    #[inline(always)]
-    unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
-        let mut lanes = [0.0; 4];
-        for (i, lane) in lanes.iter_mut().enumerate().take(a + b) {
-            // Safety: the caller names these numbers.
-            *lane = unsafe {
-                if i < a {
-                    *first.add(i)
-                } else {
-                    *then.add(i - a)
-                }
-            };
-        }
-        Self::load(&lanes)
-    }
-    #[inline(always)]
-    unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize) {
-        for (i, x) in self.array().into_iter().enumerate().take(until).skip(from) {
-            // Safety: the caller names these places.
-            unsafe { *to.add(i) = x };
-        }
-    }
-    #[inline(always)]
-    unsafe fn stream(self, to: *mut f64) {
-        // Safety: the caller names four places.
-        unsafe { self.store_lanes(to, 0, 4) }
     }
 }
 

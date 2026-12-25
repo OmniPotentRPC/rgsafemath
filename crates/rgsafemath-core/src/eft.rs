@@ -394,19 +394,27 @@ fn combine(s1: u64, m1: u128, e1: i32, s2: u64, m2: u128, e2: i32) -> f64 {
 }
 
 fn software_fma(a: f64, b: f64, c: f64) -> f64 {
+    // An input NaN becomes the canonical quiet NaN. A single quiet NaN with
+    // finite other operands keeps its sign and payload in `f64::mul_add` on
+    // x86-64 and on wasm32. Two NaNs, a signaling addend, and an invalid
+    // product added to a payload do not pick the same bits in libm, in the
+    // fma instruction, and on wasm32, so an input NaN stays canonical.
     if a.is_nan() || b.is_nan() || c.is_nan() {
         return f64::NAN;
     }
     let a_inf = a.is_infinite();
     let b_inf = b.is_infinite();
     let c_inf = c.is_infinite();
+    // An invalid product, or an infinity added to an infinity of the opposite
+    // sign, is the indefinite quiet NaN. `f64::mul_add` returns that pattern
+    // on x86-64 and on wasm32. `kinetic2` of an overflowing square follows it.
     if (a_inf || b_inf) && (a == 0.0 || b == 0.0) {
-        return f64::NAN;
+        return -f64::NAN;
     }
     if (a_inf || b_inf) && c_inf {
         let prod_neg = (a.to_bits() >> 63) ^ (b.to_bits() >> 63);
         if prod_neg != (c.to_bits() >> 63) {
-            return f64::NAN;
+            return -f64::NAN;
         }
         return c;
     }
@@ -2596,6 +2604,110 @@ mod tests {
         );
         assert_eq!(r[0], 0.0);
         assert_eq!(abs_ax[0], 2.0e16 + 1.0);
+    }
+
+    #[test]
+    fn invalid_fma_is_the_indefinite_nan() {
+        // A constant-folded invalid `mul_add` can materialize `7ff8000000000000`.
+        // The runtime value on x86-64 and wasm32 is the indefinite quiet NaN.
+        let indefinite = (-f64::NAN).to_bits();
+        let cases = [
+            (0.0, f64::INFINITY, 1.0),
+            (-0.0, f64::INFINITY, 1.0),
+            (1.125, f64::INFINITY, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY),
+            (f64::NEG_INFINITY, 2.0, f64::INFINITY),
+            (f64::INFINITY, 0.0, -3.0),
+            // `kinetic2` residual of an overflowing square.
+            (0.5, f64::INFINITY, f64::NEG_INFINITY),
+            (0.5, f64::NEG_INFINITY, f64::INFINITY),
+        ];
+        for (a, b, c) in cases {
+            let (a, b, c) = (
+                core::hint::black_box(a),
+                core::hint::black_box(b),
+                core::hint::black_box(c),
+            );
+            let want = a.mul_add(b, c).to_bits();
+            assert_eq!(want, indefinite, "mul_add ({a}, {b}, {c})");
+            assert_eq!(
+                software_fma(a, b, c).to_bits(),
+                want,
+                "software ({a}, {b}, {c})"
+            );
+            assert_eq!(
+                exact_fma_ro(a, b, c).to_bits(),
+                want,
+                "exact ({a}, {b}, {c})"
+            );
+            assert_eq!(fma_f64(a, b, c).to_bits(), want, "fma ({a}, {b}, {c})");
+        }
+    }
+
+    #[test]
+    fn software_fma_matches_mul_add_when_no_input_is_nan() {
+        let specials = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            3.5,
+            -3.5,
+            1.0e16,
+            -1.0e16,
+            1.0e-20,
+            1.0e200,
+            -1.0e200,
+            1.0e308,
+            -1.0e308,
+            1.0e-320,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(1),
+            f64::from_bits(0x8000_0000_0000_0001),
+            f64::from_bits(0x0010_0000_0000_0000),
+        ];
+        for &a in &specials {
+            for &b in &specials {
+                for &c in &specials {
+                    check_software_fma(a, b, c);
+                }
+            }
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..8_000 {
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                f64::from_bits(state)
+            };
+            check_software_fma(next(), next(), next());
+        }
+    }
+
+    fn check_software_fma(a: f64, b: f64, c: f64) {
+        if a.is_nan() || b.is_nan() || c.is_nan() {
+            return;
+        }
+        let (a, b, c) = (
+            core::hint::black_box(a),
+            core::hint::black_box(b),
+            core::hint::black_box(c),
+        );
+        let got = software_fma(a, b, c);
+        let want = a.mul_add(b, c);
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "fma({a:e}, {b:e}, {c:e}) software {:016x} mul_add {:016x}",
+            got.to_bits(),
+            want.to_bits()
+        );
     }
 
     #[test]

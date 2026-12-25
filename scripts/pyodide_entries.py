@@ -50,6 +50,7 @@ def calls() -> dict:
     b = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
     eye = np.eye(2, dtype=np.float64)
     vec = np.array([0.25, -0.5], dtype=np.float64)
+    limbs = np.array([[0, 0x4000000000000000], [0, 0x4000000000000000]], dtype=np.uint64)
     bits = np.array([0x3F80, 0x4000], dtype=np.uint16)
     half = np.array([1.0, 2.0], dtype=np.float16)
     indptr = np.array([0, 2, 4], dtype=np.uintp)
@@ -109,6 +110,13 @@ def calls() -> dict:
         "gram_upper_ozaki_ii": lambda: sm.gram_upper_ozaki_ii(rows),
         "csr_dot2_residual": lambda: sm.csr_dot2_residual(indptr, indices, data, csr_x, csr_b),
         "ln_certified": lambda: sm.ln_certified(2.0),
+        "ln_fast": lambda: sm.ln_fast(2.0),
+        "binary128_add": lambda: sm.binary128_add(limbs, limbs),
+        "binary128_sum": lambda: sm.binary128_sum(limbs),
+        "binary128_dot": lambda: sm.binary128_dot(limbs, limbs),
+        "binary128_parse": lambda: sm.binary128_parse("0.1"),
+        "binary128_from_f64": lambda: sm.binary128_from_f64(2.0),
+        "binary128_format": lambda: sm.binary128_format(0, 0x4000000000000000),
         "ln1p_certified": lambda: sm.ln1p_certified(1.0e-8),
         "exp_certified": lambda: sm.exp_certified(1.0),
         "expm1_certified": lambda: sm.expm1_certified(1.0e-8),
@@ -142,6 +150,24 @@ def calls() -> dict:
         "dlpack_dot2": lambda: sm.dlpack_dot2(x, y),
         "dlpack_repro_dot": lambda: sm.dlpack_repro_dot(x, y),
         "exp_certified_slice": lambda: sm.exp_certified_slice(vec),
+        "expm1_certified_slice": lambda: sm.expm1_certified_slice(vec),
+        "expm1_certified_slice_parallel": lambda: sm.expm1_certified_slice_parallel(vec),
+        "ln_certified_slice": lambda: sm.ln_certified_slice(np.abs(vec)),
+        "ln_fast_slice": lambda: sm.ln_fast_slice(np.abs(vec)),
+        "ln1p_certified_slice": lambda: sm.ln1p_certified_slice(vec),
+        "ln1p_certified_slice_parallel": lambda: sm.ln1p_certified_slice_parallel(vec),
+        "atan_certified_slice": lambda: sm.atan_certified_slice(vec),
+        "atan_certified_slice_parallel": lambda: sm.atan_certified_slice_parallel(vec),
+        "atan2_certified_slice": lambda: sm.atan2_certified_slice(vec, vec),
+        "atan2_certified_slice_parallel": lambda: sm.atan2_certified_slice_parallel(vec, vec),
+        "asin_certified_slice": lambda: sm.asin_certified_slice(vec),
+        "asin_certified_slice_parallel": lambda: sm.asin_certified_slice_parallel(vec),
+        "acos_certified_slice": lambda: sm.acos_certified_slice(vec),
+        "acos_certified_slice_parallel": lambda: sm.acos_certified_slice_parallel(vec),
+        "erf_certified_slice": lambda: sm.erf_certified_slice(vec),
+        "erf_certified_slice_parallel": lambda: sm.erf_certified_slice_parallel(vec),
+        "erfc_certified_slice": lambda: sm.erfc_certified_slice(vec),
+        "erfc_certified_slice_parallel": lambda: sm.erfc_certified_slice_parallel(vec),
         "erfcx_certified_slice": lambda: sm.erfcx_certified_slice(vec),
         "erfcx_deriv_certified_slice": lambda: sm.erfcx_deriv_certified_slice(vec),
         "erfcx_deriv_slice": lambda: sm.erfcx_deriv_slice(vec, sm.erfcx_certified_slice(vec)),

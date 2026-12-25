@@ -16,6 +16,10 @@
 //! The dense engine computes one dot product for every output. The packed engine adds the
 //! products of each nonzero entry of `A` with the nonzero entries of a row of `B`.
 //!
+//! Most outputs of a product need none of this. With the automatic backend, `certified` first
+//! computes them with about twice the working precision and a bound for the error. If that
+//! decides how the exact sum rounds, the output is done.
+//!
 //! Some shapes need less. With a single inner index, every output is one fused multiply-add.
 //! For few outputs, the pass looks at each operand as a whole and not at every inner index. For
 //! few outputs, or if one operand is much larger than the other one, inner indices that meet

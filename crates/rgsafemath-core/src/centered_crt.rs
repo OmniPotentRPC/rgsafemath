@@ -13,7 +13,8 @@
 //!    (zero per-output big division, exact single-entry fallback on half-modulus
 //!    ambiguity), and split-K rank-invariant residue reduction before rounding.
 //! 3. **Dispatch** between these engines and the limb engines of [`crate::exact`]
-//!    by measured cost.
+//!    by measured cost. Before the dense limb engine come sums with twice the
+//!    working precision, which decide the rounding of most outputs.
 
 use crate::cert::{decode_f64, exact_dot_f64, round_dyadic_limbs};
 use crate::dispatch::ExactGemmArm;

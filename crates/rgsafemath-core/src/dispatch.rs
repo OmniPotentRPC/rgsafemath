@@ -9,8 +9,10 @@
 //!
 //! Before any observation, the two arms without a CRT cost what the model behind
 //! `ExactResidualEngine::Auto` expects, so that the first pick is the engine that
-//! `gemm_exact_residual` would take. The common factor of the two and the costs of
-//! the CRT arms are fits to the products timed in
+//! `gemm_exact_residual` would take. The arm of the dense engine first certifies as
+//! many outputs as it can. It costs less where that is expected to save time. The
+//! common factor of the two arms and the costs of the CRT arms are fits to the
+//! products timed in
 //! `benchmarks/results/exact_gemm_arms_9950x.tsv` on the Ryzen 9 9950X.
 //! `crates/rgsafemath-core/examples/exact_gemm_arms.rs` writes that table and
 //! `scripts/fit_dispatch_prior.py` turns it into `COLD_START`. Neither CRT arm

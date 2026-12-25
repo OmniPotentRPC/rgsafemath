@@ -157,7 +157,8 @@ assert totals == [3.0, 3.0, 3.0, 3.0]
 * Exact GEMM dispatch
 
 =exact_gemm(a, b, backend="auto")= rounds =A @ B= once.
-=auto= asks the process-wide bandit.
+=auto= certifies most outputs without exact sums.
+It asks the process-wide bandit which engine computes the others.
 Other backends are =bounded_limbs=, =sparse_panel=, and =output_lattice_crt=.
 =output_lattice_sparse_low_byte= enables the sparse mod-256 low-byte channel.
 =hardware_topology()= returns =source= (=hwloc=, =sysfs=, or =compile_time=).

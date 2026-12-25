@@ -57,10 +57,11 @@
 //! positive terms gives the lower tail. In the other cases the tail is the integral of the
 //! density over the logarithm of the odds. The integrand is analytic, so a Gauss-Legendre
 //! rule converges geometrically (Trefethen 2008, <https://doi.org/10.1137/060659831>), and
-//! one fixed number of nodes serves every pair of parameters. A continued fraction (Lentz
-//! 1976, <https://doi.org/10.1364/AO.15.000668>) takes more and more terms next to the mean
-//! as the parameters grow. The uniform asymptotic expansion that replaces it there (Temme
-//! 1987, <https://doi.org/10.1137/0518118>) needs many coefficients for more than 16 digits.
+//! one fixed number of nodes serves every pair of parameters. The nodes are independent of
+//! each other, so one vector takes eight of them. A continued fraction (Lentz 1976,
+//! <https://doi.org/10.1364/AO.15.000668>) takes more and more terms next to the mean as the
+//! parameters grow. The uniform asymptotic expansion that replaces it there (Temme 1987,
+//! <https://doi.org/10.1137/0518118>) needs many coefficients for more than 16 digits.
 //!
 //! **Quantile of the beta distribution.** The logarithm of either tail is a concave function of
 //! `ln(x / (1 - x))`. Newton's method on it therefore converges from every start value, and its
@@ -102,6 +103,9 @@ use crate::special::{
     INV_SQRT_PI_HI, abs_sinpi_dd, dd_add, dd_div, dd_mul, erf_ratio_dd, erfcx_pos_dd, exp_minus_dd,
     horner_dd,
 };
+
+mod tail;
+use tail::{beta_tail_integral, gamma_tail_integral};
 
 /// An unevaluated sum `hi + lo`.
 type Dd = (f64, f64);
@@ -836,50 +840,6 @@ const EXPM1_GAP_TAIL: [u64; 12] = {
     c
 };
 
-/// Nodes in `(0, 1/2)` of the Gauss-Legendre rule with 36 nodes on `[0, 1]`. The others
-/// are their complements.
-const GAUSS_NODES: [(u64, u64); 18] = [
-    (0x3f51_c5d9_95b4_9aae, 0xbbdb_f47f_d5c4_b33a), // s_1
-    (0x3f77_5ff8_dec7_1321, 0x3c04_486a_a0e2_83ad), // s_2
-    (0x3f8c_a4c5_e08a_662d, 0x3c13_581e_fb37_dbb5), // s_3
-    (0x3f9a_7bf6_a0a5_c8b5, 0xbc1c_2508_be5a_40ef), // s_4
-    (0x3fa5_1edd_a84d_6e28, 0xbc4f_da17_e5b2_1db8), // s_5
-    (0x3fae_bceb_aa66_634c, 0xbc3a_99c6_cfcb_3c7f), // s_6
-    (0x3fb5_02f5_c4a8_129c, 0xbc51_4b29_2b3c_307d), // s_7
-    (0x3fbb_723c_f388_9a1e, 0xbc3a_3fe3_d742_9208), // s_8
-    (0x3fc1_500c_a64e_0cfb, 0x3c36_e389_b6b7_bf97), // s_9
-    (0x3fc5_3f77_bdcb_5e43, 0x3c5c_2772_6876_49e3), // s_10
-    (0x3fc9_7fea_5d7e_60c1, 0xbc6d_37e3_972a_e6a8), // s_11
-    (0x3fce_0955_8dd4_2678, 0x3c41_b9aa_3491_2279), // s_12
-    (0x3fd1_6990_0467_73e8, 0xbc33_d5f9_d191_9760), // s_13
-    (0x3fd3_ea1b_4330_c3eb, 0x3c5b_2234_b94f_d97c), // s_14
-    (0x3fd6_818e_77f9_1252, 0xbc5e_97a8_f255_9fea), // s_15
-    (0x3fd9_2b00_2d3a_a1c0, 0xbc7b_5bc1_a154_ec35), // s_16
-    (0x3fdb_e164_d28a_601a, 0x3c76_6d4b_c1b7_4278), // s_17
-    (0x3fde_9f98_4c8d_85d0, 0xbc6f_8f00_6cac_d3eb), // s_18
-];
-/// The weights of `GAUSS_NODES`.
-const GAUSS_WEIGHTS: [(u64, u64); 18] = [
-    (0x3f66_cc14_7efc_76a1, 0xbbf0_a534_ba58_2133), // w_1
-    (0x3f7a_73ad_1974_9358, 0x3c1a_83ae_d8c5_57e0), // w_2
-    (0x3f84_aa76_90bf_ff5c, 0xbc1a_cd15_cc34_199b), // w_3
-    (0x3f8b_f42b_7a3f_baa4, 0x3c11_7bbb_f11c_8a05), // w_4
-    (0x3f91_8478_fca8_f60a, 0xbc32_ab79_2665_32d4), // w_5
-    (0x3f94_edaa_9ad5_3f0b, 0x3c3f_222a_3255_e233), // w_6
-    (0x3f98_2f32_65a1_0904, 0x3c18_bed0_a4ac_464f), // w_7
-    (0x3f9b_42e4_2270_4f07, 0xbc2d_d36a_3558_1556), // w_8
-    (0x3f9e_22ea_b524_9d50, 0xbc30_eece_696b_cde7), // w_9
-    (0x3fa0_64e9_8348_421d, 0x3c46_1fef_9731_87f3), // w_10
-    (0x3fa1_994b_25a0_9e6c, 0xbc4f_005d_d02f_ae12), // w_11
-    (0x3fa2_ac51_c29b_9d8b, 0x3c32_b3ac_fa60_15c0), // w_12
-    (0x3fa3_9bf4_14a6_4bb6, 0x3c4d_560f_4901_a182), // w_13
-    (0x3fa4_666b_eb11_0c18, 0x3c20_7104_72f6_10e5), // w_14
-    (0x3fa5_0a39_86a4_8c7e, 0x3c3b_e8f8_1676_70c8), // w_15
-    (0x3fa5_8626_70d2_d5c7, 0x3c41_7b31_6e8a_26bc), // w_16
-    (0x3fa5_d947_c812_8c04, 0x3c42_1a5b_9942_8340), // w_17
-    (0x3fa6_02ff_fd01_de47, 0xbc42_7dd3_8f5d_d90d), // w_18
-];
-
 #[inline(always)]
 fn dd_neg((hi, lo): Dd) -> Dd {
     (-hi, -lo)
@@ -1145,134 +1105,6 @@ fn beta_density_large(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> Scaled {
     exp_scaled(dd_neg(dd_add(exponent, mu))).times(root)
 }
 
-/// A tail that is the integral of `exp(-E(tau))` from `tau = 0` on. `E` is convex, with
-/// `E(0) = 0` and `E'(0) = -lambda`. The path leads away from the mean of the distribution, for
-/// `lambda >= 0` towards a negative `tau`.
-trait TailExponent {
-    fn lambda(&self) -> f64;
-    /// `E''(0)`
-    fn curvature(&self) -> f64;
-    /// `E(tau)` and `E'(tau)` in binary64
-    fn estimate(&self, tau: f64) -> (f64, f64);
-    /// `E(tau)`, and `E'(tau)` in binary64
-    fn at(&self, tau: f64) -> (Dd, f64);
-}
-
-/// The length on which `E` stays below 48, to 1%.
-#[inline(always)]
-fn tail_length(exponent: &impl TailExponent, sign: f64) -> f64 {
-    let slope = abs_f64(exponent.lambda());
-    // The positive root of slope s + curvature s^2 / 2 = 48
-    let mut s = 96.0 / (slope + sqrt_f64(slope * slope + 96.0 * exponent.curvature()));
-    if s <= 0.01 {
-        return s;
-    }
-    for _ in 0..20 {
-        let (value, derivative) = exponent.estimate(sign * s);
-        let step = (value - 48.0) / (sign * derivative);
-        s -= step;
-        if abs_f64(step) <= 0.01 * s {
-            break;
-        }
-    }
-    s
-}
-
-/// The integral of a [`TailExponent`]. The integrand is analytic around the path, and what the
-/// rule leaves out is below `exp(-48)`.
-#[inline(always)]
-fn tail_integral(exponent: &impl TailExponent) -> Dd {
-    let sign = if exponent.lambda() < 0.0 { 1.0 } else { -1.0 };
-    let length = tail_length(exponent, sign);
-    let mut sum = (0.0, 0.0);
-    for (&(node, node_lo), &(weight, weight_lo)) in GAUSS_NODES.iter().zip(&GAUSS_WEIGHTS) {
-        let near = dd_mul(
-            (length, 0.0),
-            (f64::from_bits(node), f64::from_bits(node_lo)),
-        );
-        let mut values = (0.0, 0.0);
-        for (s, s_lo) in [near, dd_sub((length, 0.0), near)] {
-            let (tau, tau_lo) = (sign * s, sign * s_lo);
-            let ((e, e_lo), slope) = exponent.at(tau);
-            // E'(tau) carries the low part of the node.
-            let Scaled { v, m } = exp_scaled((-e, -(e_lo + tau_lo * slope)));
-            let scale = pow2_normal(m);
-            values = dd_add(values, (v.0 * scale, v.1 * scale));
-        }
-        let weight = (f64::from_bits(weight), f64::from_bits(weight_lo));
-        sum = dd_add(sum, dd_mul(values, weight));
-    }
-    dd_mul(sum, (length, 0.0))
-}
-
-/// The tail of the beta distribution on the side of `x` away from the mean, for `n = a + b`
-/// and `lambda = a y - b x`.
-///
-/// The logarithm of the odds is the variable: `t / (1 - t) = exp(tau) x / y` turns the tail
-/// into `x^a y^b / B(a, b)` times the integral, with `w = x (exp(tau) - 1)` and
-///
-/// `E = n (ln(1 + w) - x tau) - lambda tau
-///    = n (x (exp(tau) - 1 - tau) - (w - ln(1 + w))) - lambda tau`.
-struct BetaTail {
-    n: Dd,
-    x: Dd,
-    lambda: Dd,
-    /// `n x y`
-    curvature: f64,
-}
-
-impl TailExponent for BetaTail {
-    #[inline(always)]
-    fn lambda(&self) -> f64 {
-        self.lambda.0
-    }
-
-    #[inline(always)]
-    fn curvature(&self) -> f64 {
-        self.curvature
-    }
-
-    #[inline(always)]
-    fn estimate(&self, tau: f64) -> (f64, f64) {
-        let (n, x, lambda) = (self.n.0, self.x.0, self.lambda.0);
-        let e = expm1_inline(tau);
-        let w = x * e;
-        let (l, l_lo) = ln1p_dd(w, 0.0);
-        (
-            n * ((l - x * tau) + l_lo) - lambda * tau,
-            self.curvature * e / (1.0 + w) - lambda,
-        )
-    }
-
-    #[inline(always)]
-    fn at(&self, tau: f64) -> (Dd, f64) {
-        let gap = expm1_gap(tau);
-        let rise = dd_add((tau, 0.0), gap);
-        let w = dd_mul(self.x, rise);
-        let v = dd_add(ONE, w);
-        let inner = dd_sub(dd_mul(self.x, gap), ln1p_gap(w, v));
-        (
-            dd_sub(dd_mul(self.n, inner), dd_mul(self.lambda, (tau, 0.0))),
-            self.curvature * rise.0 / v.0 - self.lambda.0,
-        )
-    }
-}
-
-/// The tail on the side of `x` away from the mean, divided by `x^a y^b / B(a, b)`, for
-/// `n = a + b` and `lambda = a y - b x`. For `lambda >= 0` it is the lower one.
-///
-/// The rule with 36 nodes has a relative error below `2^-63` for `b x > 3` on the upper side
-/// and for `a >= 12` on the lower one.
-#[inline(always)]
-fn beta_tail_integral(n: Dd, x: Dd, y: Dd, lambda: Dd) -> Dd {
-    tail_integral(&BetaTail {
-        n,
-        x,
-        lambda,
-        curvature: n.0 * x.0 * y.0,
-    })
-}
-
 /// `x^a y^b / B(a, b)` for `lambda = a y - b x`.
 #[inline(always)]
 fn beta_density(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> Scaled {
@@ -1302,7 +1134,7 @@ fn beta_tails_by_density(
         let lower = density.times(dd_div(beta_positive_series(a, b, x), (a, 0.0)));
         return (lower, lower.complement().into());
     } else {
-        density.times(beta_tail_integral(two_sum(a, b), x, y, lambda))
+        density.times(beta_tail_integral(a, two_sum(a, b), x, y, lambda))
     };
     let other = tail.complement().into();
     if below_mean {
@@ -1849,47 +1681,6 @@ fn gamma_density_large(a: f64, x: f64, lambda: Dd) -> Scaled {
     exp_scaled(dd_neg(dd_add(gap, mu))).times(root)
 }
 
-/// The tail of the gamma distribution on the side of `x` away from the mean, for
-/// `lambda = a - x`.
-///
-/// `t = exp(tau) x` turns the tail into `x^a exp(-x) / Gamma(a)` times the integral, with
-/// `E = x (exp(tau) - 1 - tau) - lambda tau`. It is the limit of [`BetaTail`] for a growing `b`,
-/// and the rule has the same small error for `x > 3` on the upper side and for `a >= 12` on the
-/// lower one.
-struct GammaTail {
-    x: f64,
-    lambda: Dd,
-}
-
-impl TailExponent for GammaTail {
-    #[inline(always)]
-    fn lambda(&self) -> f64 {
-        self.lambda.0
-    }
-
-    #[inline(always)]
-    fn curvature(&self) -> f64 {
-        self.x
-    }
-
-    #[inline(always)]
-    fn estimate(&self, tau: f64) -> (f64, f64) {
-        let (x, lambda) = (self.x, self.lambda.0);
-        let e = expm1_inline(tau);
-        (x * (e - tau) - lambda * tau, x * e - lambda)
-    }
-
-    #[inline(always)]
-    fn at(&self, tau: f64) -> (Dd, f64) {
-        let (x, lambda) = (self.x, self.lambda);
-        let gap = expm1_gap(tau);
-        (
-            dd_sub(dd_mul((x, 0.0), gap), dd_mul(lambda, (tau, 0.0))),
-            x * (tau + gap.0) - lambda.0,
-        )
-    }
-}
-
 /// `P(a, x)` and its complement for `x > 0`.
 #[inline(always)]
 fn gamma_tails(a: f64, x: f64) -> (Scaled, Scaled) {
@@ -1909,7 +1700,7 @@ fn gamma_tails(a: f64, x: f64) -> (Scaled, Scaled) {
         let lower = density.times(dd_div(gamma_positive_series(a, x), (a, 0.0)));
         return (lower, lower.complement().into());
     } else {
-        density.times(tail_integral(&GammaTail { x, lambda }))
+        density.times(gamma_tail_integral(a, x, lambda))
     };
     let other = tail.complement().into();
     if below_mean {
@@ -2033,7 +1824,8 @@ impl StudentT {
             beta_tails_by_series(0.5, half_nu, y, ln_y, self.ln_center)
         } else {
             let lambda = dd_mul((0.5 * x.0, 0.5 * x.1), dd_sub(ONE, t2));
-            let tail = density.times(beta_tail_integral(two_sum(half_nu, 0.5), y, x, lambda));
+            let n = two_sum(half_nu, 0.5);
+            let tail = density.times(beta_tail_integral(0.5, n, y, x, lambda));
             (tail.complement().into(), tail)
         };
         StudentTails {

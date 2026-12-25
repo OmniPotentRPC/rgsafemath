@@ -332,6 +332,23 @@ fn ln_argument<L: Lanes>(z: L, inv: L) -> L {
     (zh * inv - L::splat(1.0)) + (z - zh) * inv
 }
 
+/// `(t, t_lo, r, q)` with `ln(2^k x) = t + t_lo + ln(1 + r)` and `1 + r = q x`, for a normal
+/// `x > 0` and `k` as an integer in the bits of the lanes. The operations are those of
+/// [`ln_reduce`].
+#[inline(always)]
+fn ln_reduce_lanes<L: Lanes>(x: L, k: L) -> (L, L, L, L) {
+    let tmp = x.sub_bits(0x3fe6_0000_0000_0000);
+    let k = k.add_bits(tmp.sar_bits::<52>());
+    let exponent = tmp.and_mask(0xfff0_0000_0000_0000);
+    let z = x.sub_bits_lanes(exponent);
+    let (inv, l_hi, l_lo) = L::lookup128(tmp.shr_bits::<45>(), &LN_LANES);
+    let kf = k.i64_bits_to_f64();
+    let t_hi = kf * L::splat(LN2_42_HI) + l_hi;
+    let t_lo = kf * L::splat(LN2_42_LO) + l_lo;
+    let scale = L::splat(1.0).sub_bits_lanes(exponent);
+    (t_hi, t_lo, ln_argument(z, inv), inv * scale)
+}
+
 /// `ln(x)` for finite `x > 0`, as the unevaluated sum from [`ln_dd`].
 #[inline(always)]
 fn ln_dd_lanes<L: Lanes>(x: L) -> (L, L) {
@@ -340,14 +357,25 @@ fn ln_dd_lanes<L: Lanes>(x: L) -> (L, L) {
     let sub = x.ult_bit(0x0010_0000_0000_0000);
     let ix = L::blend(sub, x, x * L::splat(TWO54));
     let k0 = L::blend(sub, L::splat_bits(0), L::splat_bits(SUB_BIAS));
-    let tmp = ix.sub_bits(0x3fe6_0000_0000_0000);
-    let k = k0.add_bits(tmp.sar_bits::<52>());
-    let z = ix.sub_bits_lanes(tmp.and_mask(0xfff0_0000_0000_0000));
-    let (inv, l_hi, l_lo) = L::lookup128(tmp.shr_bits::<45>(), &LN_LANES);
-    let kf = k.i64_bits_to_f64();
-    let t_hi = kf * L::splat(LN2_42_HI) + l_hi;
-    let t_lo = kf * L::splat(LN2_42_LO) + l_lo;
-    ln_tail(t_hi, t_lo, ln_argument(z, inv))
+    let (t_hi, t_lo, r, _) = ln_reduce_lanes(ix, k0);
+    ln_tail(t_hi, t_lo, r)
+}
+
+/// `ln(x + x_lo)` as an unevaluated sum, for a normal `x > 0` and `|x_lo| <= 2^-44 x`. The
+/// absolute error of the part that is not in the table is about `2^-75`.
+#[inline(always)]
+pub(crate) fn ln_of_dd_lanes<L: Lanes>(x: L, x_lo: L) -> (L, L) {
+    let (t, t_lo, r, q) = ln_reduce_lanes(x, L::splat_bits(0));
+    let r_lo = x_lo * q;
+    let (hi, lo) = ln_tail(t, t_lo, r);
+    (hi, lo + (r_lo - r_lo * r))
+}
+
+/// `ln(1 + t + t_lo)` as an unevaluated sum, for `|t| <= 2^-7` and `|t_lo| <= 2^-44 |t|`.
+#[inline(always)]
+pub(crate) fn ln1p_small_lanes<L: Lanes>(t: L, t_lo: L) -> (L, L) {
+    let (hi, lo) = ln_tail(L::splat(0.0), L::splat(0.0), t);
+    (hi, lo + (t_lo - t_lo * t))
 }
 
 /// `ln(x)` for finite `x > 0`. The operations are those of [`ln_dd`], one lane at a time.
@@ -401,8 +429,7 @@ pub(crate) fn ln_dd(x: f64) -> (f64, f64) {
 #[inline(always)]
 pub(crate) fn ln1p_dd(t: f64, t_lo: f64) -> (f64, f64) {
     if abs_f64(t) < 0.007_812_5 {
-        let (hi, lo) = ln_tail(0.0, 0.0, t);
-        return (hi, lo + (t_lo - t_lo * t));
+        return ln1p_small_lanes(t, t_lo);
     }
     let (s, s_lo) = two_sum(1.0, t);
     let (hi, lo) = ln_dd(s);
@@ -1205,16 +1232,50 @@ fn exp_split_lanes<L: Lanes>(x: L) -> ((L, L), (L, L)) {
     ((th * scale, tl * scale), (p, p_lo))
 }
 
-/// [`expm1_dd`] on every lane, rounded once.
+/// [`expm1_dd`] on every lane.
 #[inline(always)]
-fn expm1_lanes<L: Lanes>(x: L) -> L {
+pub(crate) fn expm1_dd_lanes<L: Lanes>(x: L) -> (L, L) {
     let ((t, t_lo), (p, p_lo)) = exp_split_lanes(x);
     let (m, m_err) = t.two_prod(p);
     let m_lo = m_err + (t * p_lo + t_lo * p);
     let (u, u_lo) = two_sum(t, -L::splat(1.0));
     let (v, v_lo) = two_sum(u, m);
-    let (hi, lo) = fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)));
+    fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
+}
+
+/// [`expm1_dd`] on every lane, rounded once.
+#[inline(always)]
+fn expm1_lanes<L: Lanes>(x: L) -> L {
+    let (hi, lo) = expm1_dd_lanes(x);
     hi + lo
+}
+
+/// `exp(-x - x_lo)` as an unevaluated sum for `0 <= x <= 700`, with a relative error of about
+/// `2^-66`. The low part reaches `2^-13` of the high one.
+///
+/// The reduction is that of [`exp_dd_unscaled`], with a rounded product with `LN2_32_LO`. The
+/// error of that product is below `2^-76`.
+#[inline(always)]
+pub(crate) fn exp_neg_lanes<L: Lanes>(x: L, x_lo: L) -> (L, L) {
+    let shift = L::splat(6_755_399_441_055_744.0);
+    let t = shift - x * L::splat(INV_LN2_32);
+    let kf = t - shift;
+    let r_hi = -x - kf * L::splat(LN2_32_HI);
+    let (r, r_err) = two_sum(r_hi, -(kf * L::splat(LN2_32_LO)));
+    // exp(r + r_err - x_lo) = 1 + r + rest
+    let q = L::splat_bits(EXPM1_POLY7[4])
+        .fma(r, L::splat_bits(EXPM1_POLY7[3]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[2]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[1]))
+        .fma(r, L::splat_bits(EXPM1_POLY7[0]))
+        .fma(r, L::splat(0.5));
+    let rest = (r * r).fma(q, r_err - x_lo);
+    let (th, tl) = L::lookup32(t, &EXP2);
+    let (p, p_err) = th.two_prod(r);
+    let (s, s_err) = fast_two_sum(th, p);
+    let lo = (s_err + p_err) + th.fma(rest, tl.fma(r, tl));
+    let scale = L::splat(1.0).scale_by_bits5(t);
+    (s * scale, lo * scale)
 }
 
 struct Expm1;

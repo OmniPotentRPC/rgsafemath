@@ -9,6 +9,7 @@
 use alloc::{vec, vec::Vec};
 
 use crate::eft::unit_roundoff;
+use crate::environment::in_default;
 
 /// Higham's \(\gamma_n = \frac{n u}{1 - n u}\) for \(n u < 1\), else `f64::INFINITY`.
 #[inline]
@@ -349,11 +350,13 @@ impl Interval {
     /// Rigorous interval enclosure of a dot product `sum_i x_i * y_i`.
     pub fn dot_enclosure(x: &[f64], y: &[f64]) -> Self {
         assert_eq!(x.len(), y.len());
-        let mut acc = Self::point(0.0);
-        for (&a, &b) in x.iter().zip(y.iter()) {
-            acc = acc + Self::point(a) * Self::point(b);
-        }
-        acc
+        in_default(|| {
+            let mut acc = Self::point(0.0);
+            for (&a, &b) in x.iter().zip(y.iter()) {
+                acc = acc + Self::point(a) * Self::point(b);
+            }
+            acc
+        })
     }
 }
 
@@ -1048,50 +1051,54 @@ pub(crate) fn decode_f64(x: f64) -> (bool, u64, i32) {
 /// Serves as a portable, zero-dependency reference oracle equivalent to
 /// infinite-precision MPFR for auditing compensated summation kernels.
 pub fn exact_sum_f64(values: &[f64]) -> f64 {
-    let mut terms: Vec<(bool, u128, i32)> = Vec::with_capacity(values.len());
-    let mut min_exp = i32::MAX;
-    for &x in values {
-        if !x.is_finite() {
-            // Finite numbers do not change an infinity, but their sum can overflow.
-            return values.iter().copied().filter(|x| !x.is_finite()).sum();
+    in_default(|| {
+        let mut terms: Vec<(bool, u128, i32)> = Vec::with_capacity(values.len());
+        let mut min_exp = i32::MAX;
+        for &x in values {
+            if !x.is_finite() {
+                // Finite numbers do not change an infinity, but their sum can overflow.
+                return values.iter().copied().filter(|x| !x.is_finite()).sum();
+            }
+            let (neg, m, e) = decode_f64(x);
+            if m == 0 {
+                continue;
+            }
+            min_exp = min_exp.min(e);
+            terms.push((neg, u128::from(m), e));
         }
-        let (neg, m, e) = decode_f64(x);
-        if m == 0 {
-            continue;
+        if terms.is_empty() {
+            return 0.0;
         }
-        min_exp = min_exp.min(e);
-        terms.push((neg, u128::from(m), e));
-    }
-    if terms.is_empty() {
-        return 0.0;
-    }
-    sum_dyadic_terms(&terms, min_exp)
+        sum_dyadic_terms(&terms, min_exp)
+    })
 }
 
 /// Exact infinite-precision dot product of finite `f64` slices, correctly
 /// rounded once to nearest even at the end.
 pub fn exact_dot_f64(x: &[f64], y: &[f64]) -> f64 {
-    assert_eq!(x.len(), y.len());
-    let mut terms: Vec<(bool, u128, i32)> = Vec::with_capacity(x.len());
-    let mut min_exp = i32::MAX;
-    for (&a, &b) in x.iter().zip(y.iter()) {
-        if !a.is_finite() || !b.is_finite() {
-            return f64::NAN;
+    in_default(|| {
+        assert_eq!(x.len(), y.len());
+        let mut terms: Vec<(bool, u128, i32)> = Vec::with_capacity(x.len());
+        let mut min_exp = i32::MAX;
+        for (&a, &b) in x.iter().zip(y.iter()) {
+            if !a.is_finite() || !b.is_finite() {
+                return f64::NAN;
+            }
+            let (na, ma, ea) = decode_f64(a);
+            let (nb, mb, eb) = decode_f64(b);
+            let product = u128::from(ma) * u128::from(mb);
+            if product == 0 {
+                continue;
+            }
+            let e = ea + eb;
+            min_exp = min_exp.min(e);
+            terms.push((na ^ nb, product, e));
         }
-        let (na, ma, ea) = decode_f64(a);
-        let (nb, mb, eb) = decode_f64(b);
-        let product = u128::from(ma) * u128::from(mb);
-        if product == 0 {
-            continue;
+        if terms.is_empty() {
+            return 0.0;
         }
-        let e = ea + eb;
-        min_exp = min_exp.min(e);
-        terms.push((na ^ nb, product, e));
-    }
-    if terms.is_empty() {
-        return 0.0;
-    }
-    sum_dyadic_terms(&terms, min_exp)
+        sum_dyadic_terms(&terms, min_exp)
+    })
 }
 
 fn sum_dyadic_terms(terms: &[(bool, u128, i32)], min_exp: i32) -> f64 {

@@ -27,7 +27,6 @@
 
 use crate::cert::round_u128;
 use crate::eft::fma_f64;
-use crate::lanes::Lanes;
 use crate::lanes::packed::{Eight, Job, dispatch};
 use crate::scan::{self, Bounds, Fields, Group};
 use crate::shared::{for_rows, threads};

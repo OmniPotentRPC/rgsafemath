@@ -726,14 +726,6 @@ pub fn frame_rmsd(a: &[Row], b: &[Row]) -> f64 {
     }
 }
 
-/// The sum of squares that [`frame_rmsd`] divides by the number of rows for a short frame.
-#[doc(hidden)]
-#[must_use]
-pub fn short_sqdist(a: &[Row], b: &[Row]) -> f64 {
-    assert_eq!(a.len(), b.len(), "short_sqdist: slice lengths differ");
-    SquaredDistance { a, b }.by_row()
-}
-
 /// [`frame_rmsd`] from differences that are scaled to a largest magnitude below one.
 #[cold]
 #[inline(never)]

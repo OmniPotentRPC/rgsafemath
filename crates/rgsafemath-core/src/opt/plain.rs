@@ -104,11 +104,8 @@ pub(super) fn norm_sum_in_window(sum: f64, n: usize) -> bool {
     if sum <= 0.0 || !sum.is_finite() || sum > SUMSQ_FAST_MAX {
         return false;
     }
-    let scale = if n > (1 << 40) {
-        (1u64 << 40) as f64
-    } else {
-        n as f64
-    };
+    // The limit does not fit into a `usize` of 32 bits.
+    let scale = (n as u64).min(1 << 40) as f64;
     sum >= scale * SUMSQ_FAST_UNIT
 }
 

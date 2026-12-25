@@ -2532,6 +2532,8 @@ fn runs_range(
     ahead: usize,
     pack: bool,
 ) {
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = pack;
     let cells = g.cells as usize;
     let faces = 2 * g.dim as usize;
     let scale = faces as f64;

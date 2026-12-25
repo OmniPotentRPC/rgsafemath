@@ -72,6 +72,8 @@ jobs:
           /tmp/c_abi_test
           c++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -fsanitize=address,undefined -Iinclude tests/cpp_api_test.cpp -Ltarget/release -lrgsafemath -Wl,-rpath,$PWD/target/release -lm -ldl -lpthread -o /tmp/cpp_api_test
           /tmp/cpp_api_test
+          clang++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -Iinclude tests/cpp_api_test.cpp -Ltarget/release -lrgsafemath -Wl,-rpath,$PWD/target/release -lm -ldl -lpthread -o /tmp/cpp_api_test_clang
+          /tmp/cpp_api_test_clang
           sh scripts/header_linkage_test.sh
 
   bit-exactness:
@@ -304,6 +306,19 @@ jobs:
           mapfile -t files < <(find docs/orgmode -type f -name '*.org' | sort)
           "$S" --check --config .snapperrc.toml --format org "${files[@]}"
 
+  wasm-style:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Ruff, shellcheck, and Prettier on the WebAssembly sources
+        run: bash scripts/check_wasm_style.sh
+
   pyodide:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -319,5 +334,30 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+      - name: Install MLIR 18 and LLVM 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mlir-18-tools llvm-18-dev libclang-18-dev \
+            libc++-18-dev libc++abi-18-dev \
+            ninja-build cmake clang clang-18 g++ libzstd-dev zlib1g-dev libtinfo-dev
+      - name: Install Chrome for the WebGPU kernels
+        run: |
+          if ! command -v google-chrome-stable >/dev/null 2>&1; then
+            deb=/tmp/google-chrome-stable_157.0.8103.50-1_amd64.deb
+            wget -q -O "${deb}" \
+              https://dl.google.com/linux/chrome/deb/pool/main/g/google-chrome-stable/google-chrome-stable_157.0.8103.50-1_amd64.deb
+            echo "92148bd14dc05823a64061c2fafcf20d4d82b3fc56f5831206f16d2ac9ee3f79  ${deb}" | sha256sum -c -
+            sudo apt-get install -y "${deb}"
+          fi
+          command -v google-chrome-stable
       - name: WebAssembly core, PEP 783 wheel, and Pyodide check
-        run: bash scripts/check_pyodide.sh
+        run: bash scripts/fresh_wasm.sh
+      - name: Install LFortran 0.71.0
+        run: bash scripts/install_lfortran_071.sh
+      - name: WebAssembly ABI, Enzyme, MLIR, autotune, Cap'n Proto, XLA FFI, and Torch
+        run: |
+          set -euo pipefail
+          python3 -m pip install numpy
+          export LFORTRAN="${HOME}/.local/lfortran/bin/lfortran"
+          bash scripts/check_wasm_abi.sh
+          grep -q 'Fortran rgsafemath tests PASSED' dist/pyodide-logs/fortran_wasm.txt

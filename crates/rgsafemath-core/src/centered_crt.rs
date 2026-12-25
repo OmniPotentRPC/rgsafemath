@@ -1287,6 +1287,8 @@ fn hi_term(t: &AbsTerm) -> i32 {
 }
 
 /// Products of the first `i` numbers of [`ODD_LATTICE_MODULI`].
+///
+/// The std dispatcher is the only library caller. Tests check the same count.
 #[cfg(any(feature = "std", test))]
 static ODD_LATTICE_PRODUCTS: [Limbs8; ODD_LATTICE_MODULI.len() + 1] = {
     let mut products = [[0; 8]; ODD_LATTICE_MODULI.len() + 1];

@@ -4,6 +4,8 @@
 //! Property-based tests auditing `rgsafemath-core` against the zero-dependency
 //! exact infinite-precision dyadic-rational oracle.
 
+#![cfg(not(target_os = "wasi"))]
+
 use proptest::prelude::*;
 use rgsafemath_core::{
     Interval, OzakiMode, Sum2, dot_k, dot2, dot2_dekker, dot2_seq, exact_dot_f64, exact_fma_ro,

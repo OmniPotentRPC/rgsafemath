@@ -90,16 +90,25 @@ fn isqrt_u128(n: u128) -> u128 {
 
 #[cfg(any(test, not(feature = "std")))]
 fn sqrt_f64_software(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000);
-    }
-    if x < 0.0 {
-        // The NaN of an invalid operation is the one of the processor: x86 sets its sign bit.
-        return if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
-            -f64::NAN
-        } else {
-            f64::NAN
-        };
+    // `x.sqrt()` is a std method, so only `feature = "std"` calls it.
+    // Without std, a NaN is quieted and keeps its sign and payload.
+    // A negative input, including -inf, returns `-f64::NAN`.
+    // A runtime negative `f64.sqrt` and `f64x2.sqrt` on emscripten 5.0.3
+    // return `fff8000000000000` on both rustc 1.89.0 and rustc 1.101.0.
+    // A constant-folded `(-1.0).sqrt()` can materialize `7ff8000000000000`.
+    // The no_std arm stays on the negative quiet NaN.
+    if x.is_nan() || x < 0.0 {
+        #[cfg(feature = "std")]
+        {
+            return x.sqrt();
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            if x.is_nan() {
+                return f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000);
+            }
+            return -f64::NAN;
+        }
     }
     if x == 0.0 || x.is_infinite() {
         return x;
@@ -1300,7 +1309,7 @@ unsafe fn blue_norm2_pass_fma(x: &[f64]) -> (f64, Sum2) {
 }
 
 #[inline]
-fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
+pub(crate) fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
     let n = x.len();
     if n < 8 {
         let mut maxv = 0.0_f64;
@@ -1378,6 +1387,98 @@ fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
         if av > maxv {
             maxv = av;
         }
+        acc.add_prod(v, v);
+        i += 1;
+    }
+    (maxv, acc)
+}
+
+/// Same partial sums as [`blue_norm2_pass_scalar`], with each independent pair
+/// of compensated additions done by `f64x2`. The product error stays
+/// [`two_prod_fma`], and the running maximum is the scalar comparison.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) fn blue_norm2_pass_simd128(x: &[f64]) -> (f64, Sum2) {
+    use core::arch::wasm32::{
+        f64x2_add, f64x2_extract_lane, f64x2_replace_lane, f64x2_splat, f64x2_sub,
+    };
+
+    fn bump(maxv: &mut f64, v: f64) {
+        let av = v.abs();
+        if av > *maxv {
+            *maxv = av;
+        }
+    }
+
+    fn accum_pair(p: &mut [f64], c: &mut [f64], k: usize, v0: f64, v1: f64) {
+        let (h0, r0) = two_prod_fma(v0, v0);
+        let (h1, r1) = two_prod_fma(v1, v1);
+        let pa = f64x2_replace_lane::<1>(f64x2_splat(p[k]), p[k + 1]);
+        let ha = f64x2_replace_lane::<1>(f64x2_splat(h0), h1);
+        let s = f64x2_add(pa, ha);
+        let bb = f64x2_sub(s, pa);
+        let err = f64x2_add(f64x2_sub(pa, f64x2_sub(s, bb)), f64x2_sub(ha, bb));
+        p[k] = f64x2_extract_lane::<0>(s);
+        p[k + 1] = f64x2_extract_lane::<1>(s);
+        c[k] += f64x2_extract_lane::<0>(err) + r0;
+        c[k + 1] += f64x2_extract_lane::<1>(err) + r1;
+    }
+
+    let n = x.len();
+    if n < 8 {
+        return blue_norm2_pass_scalar(x);
+    }
+    if n < 16 {
+        let mut p = [0.0_f64; 8];
+        let mut c = [0.0_f64; 8];
+        let mut maxv = 0.0_f64;
+        let mut k = 0;
+        while k < 8 {
+            let v0 = x[k];
+            let v1 = x[k + 1];
+            bump(&mut maxv, v0);
+            bump(&mut maxv, v1);
+            accum_pair(&mut p, &mut c, k, v0, v1);
+            k += 2;
+        }
+        let mut acc = reduce_lanes8(p, c);
+        for &v in &x[8..] {
+            bump(&mut maxv, v);
+            acc.add_prod(v, v);
+        }
+        return (maxv, acc);
+    }
+    let mut p = [0.0_f64; 16];
+    let mut c = [0.0_f64; 16];
+    let mut maxv = 0.0_f64;
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let mut k = 0;
+        while k < 16 {
+            let v0 = x[i + k];
+            let v1 = x[i + k + 1];
+            bump(&mut maxv, v0);
+            bump(&mut maxv, v1);
+            accum_pair(&mut p, &mut c, k, v0, v1);
+            k += 2;
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        let mut k = 0;
+        while k < 8 {
+            let v0 = x[i + k];
+            let v1 = x[i + k + 1];
+            bump(&mut maxv, v0);
+            bump(&mut maxv, v1);
+            accum_pair(&mut p, &mut c, k, v0, v1);
+            k += 2;
+        }
+        i += 8;
+    }
+    let mut acc = reduce_lanes16(p, c);
+    while i < n {
+        let v = x[i];
+        bump(&mut maxv, v);
         acc.add_prod(v, v);
         i += 1;
     }
@@ -1488,9 +1589,21 @@ pub fn blue_norm2(x: &[f64]) -> f64 {
     } else {
         blue_norm2_pass_scalar(x)
     };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let (maxv, acc) = if x.len() >= 8 && crate::wasm_select::on(crate::wasm_select::BLUE) {
+        if crate::wasm_select::BLUE_NORM2_VECTOR {
+            // Safety: this module is compiled with simd128.
+            unsafe { crate::simd_wasm::blue_norm2_pass_simd128(x) }
+        } else {
+            blue_norm2_pass_simd128(x)
+        }
+    } else {
+        blue_norm2_pass_scalar(x)
+    };
     #[cfg(not(any(
         all(feature = "std", target_arch = "x86_64"),
-        all(target_arch = "aarch64", target_feature = "neon")
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let (maxv, acc) = blue_norm2_pass_scalar(x);
 
@@ -1582,7 +1695,7 @@ pub fn fused_norm_dot_parallel(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
         y.len(),
         "fused_norm_dot_parallel: slice lengths differ"
     );
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     {
         let threads = rayon::current_num_threads().max(1);
         // One thread, or a short pair, stays on the serial vector kernel.
@@ -4727,6 +4840,30 @@ mod tests {
         assert_eq!(rf, -2.0);
     }
 
+    #[cfg(not(feature = "std"))]
+    #[test]
+    fn software_sqrt_no_std_matches_the_wasm_nan_bits() {
+        assert_eq!(sqrt_f64_software(-1.0).to_bits(), 0xfff8_0000_0000_0000);
+        assert_eq!(
+            sqrt_f64_software(f64::NEG_INFINITY).to_bits(),
+            0xfff8_0000_0000_0000
+        );
+        let signaling = f64::from_bits(0x7ff0_0000_0000_0001);
+        assert_eq!(
+            sqrt_f64_software(signaling).to_bits(),
+            0x7ff8_0000_0000_0001
+        );
+        let negative = f64::from_bits(0xfff0_0000_0000_0001);
+        assert_eq!(sqrt_f64_software(negative).to_bits(), 0xfff8_0000_0000_0001);
+        assert_eq!(sqrt_f64_software(-0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(sqrt_f64_software(0.0).to_bits(), 0);
+        assert_eq!(sqrt_f64_software(4.0), 2.0);
+        assert_eq!(
+            sqrt_f64_software(f64::INFINITY).to_bits(),
+            f64::INFINITY.to_bits()
+        );
+    }
+
     #[cfg(feature = "std")]
     #[test]
     fn ldexp_and_software_sqrt_match_libm_edges() {
@@ -4749,11 +4886,13 @@ mod tests {
         for x in samples {
             let got = sqrt_f64_software(x);
             let expect = x.sqrt();
-            // WebAssembly f64.sqrt canonicalizes a NaN payload and its sign bit.
-            if cfg!(target_os = "emscripten") && got.is_nan() && expect.is_nan() {
-                continue;
-            }
-            assert_eq!(got.to_bits(), expect.to_bits(), "sqrt {:016x}", x.to_bits());
+            assert_eq!(
+                got.to_bits(),
+                expect.to_bits(),
+                "sqrt {:016x} got {:016x}",
+                x.to_bits(),
+                got.to_bits()
+            );
         }
     }
 

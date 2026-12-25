@@ -49,7 +49,7 @@ static void rgsafemath_ucx_send_cb(void *request, ucs_status_t status, void *use
     rgsafemath_ucx_req_state_t *st = (rgsafemath_ucx_req_state_t *)user_data;
     if (st) {
         st->status = status;
-        st->completed = 1;
+        __atomic_store_n(&st->completed, 1, __ATOMIC_RELEASE);
     }
 }
 
@@ -60,7 +60,7 @@ static void rgsafemath_ucx_recv_cb(
     rgsafemath_ucx_req_state_t *st = (rgsafemath_ucx_req_state_t *)user_data;
     if (st) {
         st->status = status;
-        st->completed = 1;
+        __atomic_store_n(&st->completed, 1, __ATOMIC_RELEASE);
     }
 }
 
@@ -68,7 +68,7 @@ static inline ucs_status_t rgsafemath_ucx_wait_req(
     ucp_worker_h worker, void *req, rgsafemath_ucx_req_state_t *st) {
     if (req == NULL) return UCS_OK;
     if (UCS_PTR_IS_ERR(req)) return UCS_PTR_STATUS(req);
-    while (!st->completed) {
+    while (__atomic_load_n(&st->completed, __ATOMIC_ACQUIRE) == 0) {
         ucp_worker_progress(worker);
     }
     ucs_status_t s = st->status;

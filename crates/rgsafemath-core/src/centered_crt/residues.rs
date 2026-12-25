@@ -58,6 +58,10 @@ type Residues = [u8; LANES];
 trait Sixteen: Copy {
     /// How many residues share a lane. Each of them has `32 / SHARE` bits.
     const SHARE: usize;
+    /// Whether both factors of [`Sixteen::dots`] are signed bytes.
+    const SIGNED: bool = false;
+    /// Whether tiles take rows, columns and lines in pairs, after [`Sixteen::transpose`].
+    const PAIRS: bool = false;
     fn splat(x: u32) -> Self;
     fn load(from: &Line) -> Self;
     fn store(self, to: &mut Line);
@@ -67,19 +71,68 @@ trait Sixteen: Copy {
     fn add(self, b: Self) -> Self;
     fn shl(self, bits: u32) -> Self;
     /// Adds the products of the numbers that share a lane. They are signed, but those of `x` are
-    /// not if they have eight bits.
+    /// not if they have eight bits and [`Sixteen::SIGNED`] is not set.
     fn dots(self, x: Self, y: Self) -> Self;
+    /// The same for the bytes of two matrices, less 128 in `y` unless [`Sixteen::SIGNED`] is set.
+    #[inline(always)]
+    fn dots_of_bytes(self, x: Self, y: Self) -> Self {
+        self.dots(x, y)
+    }
     /// The sum of two products of signed numbers with 16 bits.
     fn halves(self, y: Self) -> Self;
     /// Subtracts a multiple of `p` from integers below `2^24`. The rest has the smallest possible
     /// magnitude if they are below `2^18`, and otherwise a second step finds that one.
     /// `inverse` is `1 / p`, and both are binary32 numbers.
     fn nearest(self, p: Self, inverse: Self) -> Self;
-    /// The residues of the first factor for [`Sixteen::dots`]. With eight bits, they are between
-    /// 0 and `p`, and only 256 is not among them. The lanes must be below `2^18` for these.
+    /// The residues of the first factor for [`Sixteen::dots`]. With eight bits and no signs, they
+    /// are between 0 and `p`, and only 256 is not among them. The lanes must be below `2^18` for
+    /// these.
     fn first(self, p: Self, inverse: Self) -> Self;
+    /// The lower bits of the first [`Sixteen::SHARE`] vectors, side by side in each lane.
+    #[inline(always)]
+    fn join(parts: [Self; STEP]) -> Self {
+        let each = 32 / Self::SHARE as u32;
+        let mask = Self::splat(u32::MAX >> (32 - each));
+        let mut all = Self::splat(0);
+        for (i, part) in parts.into_iter().take(Self::SHARE).enumerate() {
+            all = all.or(part.and(mask).shl(each * i as u32));
+        }
+        all
+    }
     /// The numbers in all lanes, as many side by side as share a lane.
     fn share(self) -> [u32; LANES / 2];
+    /// Exchanges lane `l` of quarter `q` in line `i` with lane `i` of this quarter in line `l`.
+    #[inline(always)]
+    fn transpose(_: [&mut Line; 4]) {}
+    /// Adds the products of all rows `a` and columns `b`, which have the same number of lines, to
+    /// the sums at `places`. No lane from `moduli` on has a modulus.
+    #[inline(always)]
+    fn tile<const R: usize, const C: usize>(
+        sums: &mut [Line],
+        places: &[[usize; C]; R],
+        (a, b): (&[&[Line]; R], &[&[Line]; C]),
+        _moduli: usize,
+    ) {
+        let mut now = [[Self::splat(0); C]; R];
+        for (now, places) in now.iter_mut().zip(places) {
+            for (now, &at) in now.iter_mut().zip(places) {
+                *now = Self::load(&sums[at]);
+            }
+        }
+        for line in 0..a[0].len() {
+            for (c, b) in b.iter().enumerate() {
+                let b = Self::load(&b[line]);
+                for (now, a) in now.iter_mut().zip(a) {
+                    now[c] = now[c].dots(Self::load(&a[line]), b);
+                }
+            }
+        }
+        for (now, places) in now.iter().zip(places) {
+            for (now, &at) in now.iter().zip(places) {
+                now.store(&mut sums[at]);
+            }
+        }
+    }
 }
 
 /// Work that is written once for all kinds of vectors.
@@ -96,6 +149,43 @@ enum Isa {
     Avx2,
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     Vnni,
+}
+
+/// What the order of the residues in memory depends on.
+#[derive(Clone, Copy)]
+struct Form {
+    /// [`Sixteen::SHARE`].
+    share: usize,
+    /// [`Sixteen::SIGNED`].
+    signed: bool,
+    /// [`Sixteen::PAIRS`].
+    pairs: bool,
+}
+
+impl Form {
+    const fn of<S: Sixteen>() -> Self {
+        Self {
+            share: S::SHARE,
+            signed: S::SIGNED,
+            pairs: S::PAIRS,
+        }
+    }
+
+    /// Rows or columns in whole tiles, so that the last one may have no meaning.
+    #[inline(always)]
+    const fn whole(self, count: usize) -> usize {
+        if self.pairs {
+            count.next_multiple_of(2)
+        } else {
+            count
+        }
+    }
+
+    /// Inner indices in the lines that a tile takes at once.
+    #[inline(always)]
+    const fn step(self) -> usize {
+        if self.pairs { 2 * STEP } else { STEP }
+    }
 }
 
 impl Isa {
@@ -119,14 +209,13 @@ impl Isa {
         Self::all().next_back().unwrap_or(Self::Plain)
     }
 
-    /// [`Sixteen::SHARE`] of its vectors.
-    fn share(self) -> usize {
+    fn form(self) -> Form {
         match self {
-            Self::Plain => Words::SHARE,
+            Self::Plain => Form::of::<Words>(),
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
-            Self::Avx2 => x86::Pairs::SHARE,
+            Self::Avx2 => Form::of::<x86::Pairs>(),
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
-            Self::Vnni => x86::Bytes::SHARE,
+            Self::Vnni => Form::of::<x86::Bytes>(),
         }
     }
 
@@ -493,7 +582,7 @@ impl<'a> Moduli<'a> {
     }
 
     fn on(isa: Isa, moduli: &'a [u16]) -> Self {
-        let share = isa.share();
+        let Form { share, signed, .. } = isa.form();
         let mut product = [1, 0, 0, 0, 0, 0, 0, 0];
         for &p in moduli {
             product = limbs8_mul_u64(&product, u64::from(p));
@@ -507,7 +596,11 @@ impl<'a> Moduli<'a> {
             for (i, &p) in moduli.iter().enumerate() {
                 group.p.0[i] = f32::from(p).to_bits();
                 group.inverse.0[i] = (1.0 / f32::from(p)).to_bits();
-                let digits = (u128::MAX / u128::from(p)).to_le_bytes();
+                let mut digits = u128::MAX / u128::from(p);
+                if signed {
+                    digits = signed_digits(digits);
+                }
+                let digits = digits.to_le_bytes();
                 for (lane, digit) in group.digits[i / share].0.iter_mut().zip(digits) {
                     *lane |= u32::from(digit) << (32 / share * (i % share));
                 }
@@ -531,6 +624,12 @@ impl<'a> Moduli<'a> {
             top: top << (-shift).max(0),
             shift,
         }
+    }
+
+    /// Lines from the sums of a row to those of the next one, for `width` columns.
+    #[inline(always)]
+    fn stride(&self, width: usize) -> usize {
+        self.isa.form().whole(width) * self.groups.len()
     }
 
     /// The [`pair`] of a factor for each modulus.
@@ -642,6 +741,13 @@ const fn digit_bits(share: usize) -> u32 {
     if share == 4 { 8 } else { 15 }
 }
 
+/// The digits of a number to the base 256, each of them from -128 to 127. They stand for the same
+/// number modulo `2^128`, and the lower half for its lower half.
+const fn signed_digits(x: u128) -> u128 {
+    const MIDDLE: u128 = u128::MAX / 255 * 128;
+    x.wrapping_add(MIDDLE) ^ MIDDLE
+}
+
 /// Computes the residues of powers of two, as factors for the digits of the significands.
 struct FillWeights<'a> {
     groups: &'a [Group],
@@ -652,21 +758,19 @@ impl Job for FillWeights<'_> {
     type Out = ();
     #[inline(always)]
     fn run<S: Sixteen>(self) {
-        let each = 32 / S::SHARE as u32;
-        let mask = S::splat(u32::MAX >> (32 - each));
         for (g, group) in self.groups.iter().enumerate() {
             let (p, inverse) = (S::load(&group.p), S::load(&group.inverse));
             let mut row = S::splat(1).nearest(p, inverse);
             for lines in self.to[g..].iter_mut().step_by(self.groups.len()) {
                 let mut weight = row;
                 for line in lines {
-                    let mut all = S::splat(0);
-                    for i in 0..S::SHARE as u32 {
-                        all = all.or(weight.and(mask).shl(each * i));
+                    let mut weights = [S::splat(0); STEP];
+                    for to in weights.iter_mut().take(S::SHARE) {
+                        *to = weight;
                         weight = weight.shl(digit_bits(S::SHARE));
                         weight = weight.nearest(p, inverse).nearest(p, inverse);
                     }
-                    all.store(line);
+                    S::join(weights).store(line);
                 }
                 row = row.shl(8).nearest(p, inverse);
             }
@@ -676,7 +780,8 @@ impl Job for FillWeights<'_> {
 
 /// Entries as integers.
 struct Entries {
-    /// The digits of the magnitudes, divided by a power of 256.
+    /// The digits of the magnitudes, divided by a power of 256. With [`Sixteen::SIGNED`], they are
+    /// those of the numbers with their signs.
     digits: [u64; PART],
     /// The exponent of that power.
     rows: [u64; PART],
@@ -703,7 +808,10 @@ impl Entries {
             let zeros = field - normal - 1074 - unit;
             // A shift to the right takes away nothing but zeros.
             let whole = (mantissa >> (-zeros).clamp(0, 63)) << (zeros.max(0) & 7);
-            *digits = if S::SHARE == 4 {
+            *sign = (bits as i64 >> 63) as u64;
+            *digits = if S::SIGNED {
+                signed_digits(u128::from((whole ^ *sign).wrapping_sub(*sign))) as u64
+            } else if S::SHARE == 4 {
                 whole
             } else {
                 let mut digits = 0;
@@ -713,7 +821,6 @@ impl Entries {
                 digits
             };
             *row = zeros.max(0) as u64 >> 3;
-            *sign = (bits as i64 >> 63) as u64;
         }
         all
     }
@@ -758,28 +865,27 @@ impl<'a> Encoder<'a> {
     ) {
         let group = &self.moduli.groups[g];
         let (p, inverse) = (S::load(&group.p), S::load(&group.inverse));
-        let each = 32 / S::SHARE as u32;
-        let mask = S::splat(u32::MAX >> (32 - each));
         for (places, to) in places.chunks_exact(S::SHARE).zip(to) {
-            let mut all = S::splat(0);
-            for (i, &at) in places.iter().enumerate() {
+            let mut residues = [S::splat(0); STEP];
+            for (residue, &at) in residues.iter_mut().zip(places) {
                 let row = from.rows[at] as usize;
                 let [low, high] = &self.weights[row * self.moduli.groups.len() + g];
                 let digits = from.digits[at];
-                let sum = S::splat(0)
+                let mut sum = S::splat(0)
                     .dots(S::splat(digits as u32), S::load(low))
                     .dots(S::splat((digits >> 32) as u32), S::load(high));
-                // The sum changes its sign if all bits of `sign` are set.
-                let sign = from.signs[at] as u32;
-                let sum = sum.xor(S::splat(sign)).add(S::splat(sign >> 31));
-                let residue = if OF_A {
+                if !S::SIGNED {
+                    // The sum changes its sign if all bits of `sign` are set.
+                    let sign = from.signs[at] as u32;
+                    sum = sum.xor(S::splat(sign)).add(S::splat(sign >> 31));
+                }
+                *residue = if OF_A {
                     sum.first(p, inverse)
                 } else {
                     sum.nearest(p, inverse)
                 };
-                all = all.or(residue.and(mask).shl(each * i as u32));
             }
-            all.store(to);
+            S::join(residues).store(to);
         }
     }
 }
@@ -799,10 +905,11 @@ struct Layout {
 
 impl Layout {
     fn new(moduli: &Moduli<'_>, count: usize) -> Self {
+        let form = moduli.isa.form();
         Self {
             groups: moduli.groups.len(),
-            count,
-            lines: DEPTH / moduli.isa.share(),
+            count: form.whole(count),
+            lines: DEPTH / form.share,
         }
     }
 
@@ -816,6 +923,25 @@ impl Layout {
     #[inline(always)]
     fn start(self, group: usize, i: usize) -> usize {
         (group * self.count + i) * self.lines
+    }
+}
+
+/// Transposes the numbers of two neighbouring rows of `row` lines, for each pair of such rows, if
+/// tiles take pairs. In a row, two pieces of `piece` lines belong together.
+#[inline(always)]
+fn sort_pairs<S: Sixteen>(lines: &mut [Line], row: usize, piece: usize) {
+    if !S::PAIRS {
+        return;
+    }
+    for rows in lines.chunks_exact_mut(2 * row) {
+        let (first, second) = rows.split_at_mut(row);
+        let pieces = first.chunks_exact_mut(2 * piece);
+        for (first, second) in pieces.zip(second.chunks_exact_mut(2 * piece)) {
+            let ((a, b), (c, d)) = (first.split_at_mut(piece), second.split_at_mut(piece));
+            for (((a, b), c), d) in a.iter_mut().zip(b).zip(c).zip(d) {
+                S::transpose([a, b, c, d]);
+            }
+        }
     }
 }
 
@@ -851,8 +977,8 @@ impl Job for EncodeRows<'_> {
                 let to = &mut self.to[block * layout.block()..][..layout.block()];
                 for g in 0..layout.groups {
                     let to = &mut to[layout.start(g, i) + part * PART / S::SHARE..];
-                    let steps = to.chunks_exact_mut(each).take(x.len().div_ceil(STEP));
-                    for (step, to) in steps.enumerate() {
+                    let steps = x.len().next_multiple_of(Form::of::<S>().step()) / STEP;
+                    for (step, to) in to.chunks_exact_mut(each).take(steps).enumerate() {
                         let mut places = [STEP * step; STEP];
                         for (t, place) in places.iter_mut().enumerate() {
                             *place += t;
@@ -862,6 +988,8 @@ impl Job for EncodeRows<'_> {
                 }
             }
         }
+        let blocks = self.inner.len().div_ceil(DEPTH);
+        sort_pairs::<S>(&mut self.to[..blocks * layout.block()], layout.lines, 1);
     }
 }
 
@@ -913,6 +1041,7 @@ impl Job for EncodeColumns<'_> {
                 }
             }
         }
+        sort_pairs::<S>(self.to, layout.lines, 1);
     }
 }
 
@@ -928,38 +1057,51 @@ struct Products<'a> {
     b: &'a [Line],
     octets: usize,
     columns: Range<usize>,
-    /// A line for each group of moduli, output after output.
+    /// A line for each group of moduli, output after output, with [`Moduli::stride`] for a row.
     sums: &'a mut [Line],
+    /// Whether all sums are zero.
+    fresh: bool,
 }
 
 impl Job for Products<'_> {
     type Out = ();
     #[inline(always)]
     fn run<S: Sixteen>(mut self) {
+        let stride = self.moduli.stride(self.columns.len());
+        if !self.fresh {
+            sort_pairs::<S>(self.sums, stride, self.moduli.groups.len());
+        }
         for block in 0..self.k.div_ceil(DEPTH) {
             // There are registers for the sums, for the rows and for one column.
-            if S::SHARE == 4 {
-                self.block::<S, 4, 6>(block);
+            if S::PAIRS {
+                self.block::<S, 8, 8, 2>(block);
+            } else if S::SHARE == 4 {
+                self.block::<S, 4, 6, 1>(block);
             } else {
-                self.block::<S, 2, 2>(block);
+                self.block::<S, 2, 2, 1>(block);
             }
         }
+        sort_pairs::<S>(self.sums, stride, self.moduli.groups.len());
     }
 }
 
 impl Products<'_> {
-    /// Adds the products for one block of inner indices.
+    /// Adds the products for one block of inner indices, in tiles of `R` rows and `C` columns.
+    /// The rows and columns that are left over come `FEW` at a time.
     #[inline(always)]
-    fn block<S: Sixteen, const R: usize, const C: usize>(&mut self, block: usize) {
+    fn block<S: Sixteen, const R: usize, const C: usize, const FEW: usize>(
+        &mut self,
+        block: usize,
+    ) {
         for g in 0..self.moduli.groups.len() {
             let mut column = 0;
             while column < self.columns.len() {
                 if self.columns.len() - column >= C {
-                    self.strip::<S, R, C>([block, g, column]);
+                    self.strip::<S, R, C, FEW>([block, g, column]);
                     column += C;
                 } else {
-                    self.strip::<S, R, 1>([block, g, column]);
-                    column += 1;
+                    self.strip::<S, R, FEW, FEW>([block, g, column]);
+                    column += FEW;
                 }
             }
         }
@@ -967,15 +1109,18 @@ impl Products<'_> {
 
     /// Adds the products of all rows with `C` columns.
     #[inline(always)]
-    fn strip<S: Sixteen, const R: usize, const C: usize>(&mut self, at: [usize; 3]) {
+    fn strip<S: Sixteen, const R: usize, const C: usize, const FEW: usize>(
+        &mut self,
+        at: [usize; 3],
+    ) {
         let mut row = 0;
         while row < self.rows {
             if self.rows - row >= R {
                 self.tile::<S, R, C>(at, row);
                 row += R;
             } else {
-                self.tile::<S, 1, C>(at, row);
-                row += 1;
+                self.tile::<S, FEW, C>(at, row);
+                row += FEW;
             }
         }
     }
@@ -986,7 +1131,8 @@ impl Products<'_> {
         [block, g, column]: [usize; 3],
         row: usize,
     ) {
-        let lines = (self.k - block * DEPTH).min(DEPTH).div_ceil(STEP) * (STEP / S::SHARE);
+        let inner = (self.k - block * DEPTH).min(DEPTH);
+        let lines = inner.next_multiple_of(Form::of::<S>().step()) / S::SHARE;
         let of_a = Layout::new(self.moduli, self.rows);
         let of_b = Layout::new(self.moduli, 8);
         let (mut a, mut b) = ([&self.a[..0]; R], [&self.b[..0]; C]);
@@ -1001,26 +1147,15 @@ impl Products<'_> {
             *b = &self.b[start..][..lines];
         }
 
-        let (width, groups) = (self.columns.len(), self.moduli.groups.len());
-        let mut sums = [[S::splat(0); C]; R];
-        for (r, sums) in sums.iter_mut().enumerate() {
-            for (c, sum) in sums.iter_mut().enumerate() {
-                *sum = S::load(&self.sums[((row + r) * width + column + c) * groups + g]);
+        let stride = self.moduli.stride(self.columns.len());
+        let mut places = [[0; C]; R];
+        for (r, places) in places.iter_mut().enumerate() {
+            for (c, place) in places.iter_mut().enumerate() {
+                *place = (row + r) * stride + (column + c) * self.moduli.groups.len() + g;
             }
         }
-        for line in 0..lines {
-            for (c, b) in b.iter().enumerate() {
-                let b = S::load(&b[line]);
-                for (sums, a) in sums.iter_mut().zip(&a) {
-                    sums[c] = sums[c].dots(S::load(&a[line]), b);
-                }
-            }
-        }
-        for (r, sums) in sums.iter().enumerate() {
-            for (c, sum) in sums.iter().enumerate() {
-                sum.store(&mut self.sums[((row + r) * width + column + c) * groups + g]);
-            }
-        }
+        let moduli = self.moduli.moduli.len() - g * LANES;
+        S::tile(self.sums, &places, (&a, &b), moduli);
     }
 }
 
@@ -1046,7 +1181,7 @@ impl Job for Outputs<'_> {
     #[inline(always)]
     fn run<S: Sixteen>(self) {
         let groups = &self.moduli.groups[..];
-        let sums = self.sums.chunks_exact(self.width * groups.len());
+        let sums = self.sums.chunks_exact(self.moduli.stride(self.width));
         for (out, sums) in self.out.chunks_mut(self.n).zip(sums) {
             let sums = sums.chunks_exact(groups.len());
             for (out, sums) in out[..self.width].iter_mut().zip(sums) {
@@ -1219,7 +1354,7 @@ fn for_sums<T: Send>(
                 .collect();
             let buffers = || {
                 let of_a = Layout::new(moduli, rows).block() * blocks;
-                let sums = rows * COLUMNS.min(width) * groups.len();
+                let sums = rows * moduli.stride(COLUMNS.min(width));
                 (vec![ZEROS; of_a], vec![ZEROS; sums])
             };
             for_rows(&mut parts, 1, ns, buffers, |(of_a, sums), i, part| {
@@ -1236,14 +1371,17 @@ fn for_sums<T: Send>(
                 let rows = some.len() / k;
                 for left in (0..width).step_by(COLUMNS) {
                     let columns = left..width.min(left + COLUMNS);
-                    let stride = columns.len() * groups.len();
-                    let sums = &mut sums[..rows * stride];
-                    let row = |i: usize| (i * width + left) * groups.len();
+                    let stride = moduli.stride(columns.len());
+                    let sums = &mut sums[..moduli.isa.form().whole(rows) * stride];
+                    let row = |i: usize| {
+                        let start = (i * width + left) * groups.len();
+                        start..start + columns.len() * groups.len()
+                    };
                     if start == 0 {
                         sums.fill(ZEROS);
                     } else {
-                        for (i, sums) in sums.chunks_exact_mut(stride).enumerate() {
-                            for (sum, kept) in sums.iter_mut().zip(&kept[row(i)..]) {
+                        for (i, sums) in sums.chunks_exact_mut(stride).take(rows).enumerate() {
+                            for (sum, kept) in sums.iter_mut().zip(&kept[row(i)]) {
                                 *sum = Line(kept.map(u32::from));
                             }
                         }
@@ -1257,7 +1395,9 @@ fn for_sums<T: Send>(
                         octets,
                         columns: columns.clone(),
                         sums: &mut *sums,
+                        fresh: start == 0,
                     });
+                    let sums = &sums[..rows * stride];
                     if inner.end == k {
                         finish(sums, first + columns.start..first + columns.end, out);
                     } else {
@@ -1266,7 +1406,7 @@ fn for_sums<T: Send>(
                                 groups,
                                 factors: &ones,
                                 sums,
-                                to: &mut kept[row(i)..][..stride],
+                                to: &mut kept[row(i)],
                             });
                         }
                     }
@@ -1334,7 +1474,7 @@ pub(super) fn residues(
     let finish = |sums: &[Line], columns: Range<usize>, out: &mut [Residues]| {
         let width = columns.len() * groups.len();
         let rows = out.chunks_exact_mut(n * groups.len());
-        for (sums, out) in sums.chunks_exact(width).zip(rows) {
+        for (sums, out) in sums.chunks_exact(moduli.stride(columns.len())).zip(rows) {
             moduli.isa.run(Reduce {
                 groups,
                 factors: &factors,
@@ -1361,7 +1501,7 @@ pub(super) fn outputs(moduli: &Moduli<'_>, residues: &[u8], exponent: i32, out: 
     let ns = 20.0 * (groups * count) as f64;
     for_rows(out, EACH, ns, Vec::new, |sums: &mut Vec<Line>, at, out| {
         sums.clear();
-        sums.resize(out.len() * groups, ZEROS);
+        sums.resize(moduli.stride(out.len()), ZEROS);
         for (i, residues) in residues.chunks_exact(count).enumerate() {
             let sums = sums[i / LANES..].iter_mut().step_by(groups);
             for (sum, &residue) in sums.zip(&residues[at * EACH..]) {
@@ -1385,7 +1525,7 @@ pub(super) fn outputs(moduli: &Moduli<'_>, residues: &[u8], exponent: i32, out: 
 /// column.
 struct RowOfBytes<'a> {
     a: &'a [u8],
-    /// The entries of `B` minus 128, with a part for each group of columns.
+    /// The entries of `B`, with a part for each group of columns.
     b: &'a [Line],
     sums: &'a mut [Line],
 }
@@ -1402,7 +1542,7 @@ impl Job for RowOfBytes<'_> {
                 for (i, &x) in x.iter().enumerate() {
                     all |= u32::from(x) << (32 / S::SHARE * i);
                 }
-                sum = sum.dots(S::splat(all), S::load(b));
+                sum = sum.dots_of_bytes(S::splat(all), S::load(b));
             }
             sum.store(sums);
         }
@@ -1413,7 +1553,8 @@ impl Job for RowOfBytes<'_> {
 pub(super) fn product_of_bytes(a: &[u8], b: &[u8], [k, n]: [usize; 2]) -> Vec<u64> {
     let mut out = vec![0; a.len() / k * n];
     let (isa, groups) = (Isa::best(), n.div_ceil(LANES));
-    let (share, bits) = (isa.share(), 32 / isa.share());
+    let Form { share, signed, .. } = isa.form();
+    let (bits, offset) = (32 / share, if signed { 0 } else { 128 });
     for start in (0..k).step_by(DEEP) {
         let inner = start..k.min(start + DEEP);
         let lines = inner.len().div_ceil(share);
@@ -1422,7 +1563,7 @@ pub(super) fn product_of_bytes(a: &[u8], b: &[u8], [k, n]: [usize; 2]) -> Vec<u6
             for (g, row) in row.chunks(LANES).enumerate() {
                 let line = &mut of_b[g * lines + t / share];
                 for (lane, &y) in line.0.iter_mut().zip(row) {
-                    let y = (i32::from(y) - 128) as u32 & (u32::MAX >> (32 - bits));
+                    let y = (i32::from(y) - offset) as u32 & (u32::MAX >> (32 - bits));
                     *lane |= y << (bits * (t % share));
                 }
             }
@@ -1441,7 +1582,7 @@ pub(super) fn product_of_bytes(a: &[u8], b: &[u8], [k, n]: [usize; 2]) -> Vec<u6
                     b: of_b,
                     sums: &mut *sums,
                 });
-                let taken = 128 * row.iter().map(|&x| i64::from(x)).sum::<i64>();
+                let taken = i64::from(offset) * row.iter().map(|&x| i64::from(x)).sum::<i64>();
                 for (out, sums) in out.chunks_mut(LANES).zip(sums) {
                     for (out, sum) in out.iter_mut().zip(sums.0) {
                         *out += (i64::from(sum as i32) + taken) as u64;
@@ -1608,6 +1749,49 @@ mod tests {
                 let mut out = [0.0];
                 product((&a, &b), [k, 1], &moduli, &spans, 0, &mut out);
                 assert_eq!(out[0], x * y * k as f64, "{isa:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rests_have_the_smallest_magnitude_with_every_vector() {
+        struct Rests<'a> {
+            group: &'a Group,
+            x: i32,
+            steps: usize,
+        }
+
+        impl Job for Rests<'_> {
+            type Out = Line;
+            #[inline(always)]
+            fn run<S: Sixteen>(self) -> Line {
+                let (p, inverse) = (S::load(&self.group.p), S::load(&self.group.inverse));
+                let mut x = S::splat(self.x as u32);
+                for _ in 0..self.steps {
+                    x = x.nearest(p, inverse);
+                }
+                let mut to = ZEROS;
+                x.store(&mut to);
+                to
+            }
+        }
+
+        let list: Vec<u16> = CENTERED_MODULI.iter().map(|&p| p as u16).collect();
+        for isa in Isa::all() {
+            let moduli = Moduli::on(isa, &list);
+            for (steps, limit, apart) in [(1, 1 << 18, 1), (2, 1 << 24, 997)] {
+                for x in (1 - limit..limit).step_by(apart) {
+                    for group in &moduli.groups {
+                        let rests = isa.run(Rests { group, x, steps });
+                        for (rest, p) in rests.0.into_iter().zip(group.p.0) {
+                            let (rest, p) = (rest as i32, f32::from_bits(p) as i32);
+                            assert!(
+                                2 * rest.abs() <= p && (x - rest) % p == 0,
+                                "{isa:?} {x} {p}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

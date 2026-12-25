@@ -12,6 +12,7 @@
 
 #include "rgsafemath.h"
 
+#include <assert.h>
 #include <limits.h>
 #include <mpi.h>
 #include <stddef.h>
@@ -22,6 +23,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* The MPI datatypes below have the size of the accumulators. */
+static_assert(sizeof(rgsafemath_repro_acc_t) % sizeof(uint64_t) == 0, "ReproAcc holds 64-bit words");
+static_assert(sizeof(rgsafemath_sum2_t) == 2 * sizeof(double), "Sum2 holds two doubles");
 
 typedef struct rgsafemath_mpi_context {
     MPI_Datatype dt_repro_acc;
@@ -78,10 +83,6 @@ static void rgsafemath_mpi_sum2_user_op(
 static inline int rgsafemath_mpi_init(rgsafemath_mpi_context_t *ctx) {
     if (!ctx) return MPI_ERR_ARG;
     ctx->initialized = 0;
-    if (sizeof(rgsafemath_repro_acc_t) % sizeof(uint64_t) != 0 ||
-        sizeof(rgsafemath_sum2_t) != 2 * sizeof(double)) {
-        return MPI_ERR_INTERN;
-    }
     int rc = MPI_Type_contiguous(
         (int)(sizeof(rgsafemath_repro_acc_t) / sizeof(uint64_t)),
         MPI_UINT64_T, &ctx->dt_repro_acc);

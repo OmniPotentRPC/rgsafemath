@@ -59,7 +59,7 @@
     },
     {
       "kernel": "erfc_certified (hard cases)",
-      "n_points": 11,
+      "n_points": 31,
       "max_ulp": 0.510725,
       "worst_x": 2.042277382835414,
       "gt_051_ulp": 7,
@@ -75,7 +75,7 @@
     },
     {
       "kernel": "erf_certified (hard cases)",
-      "n_points": 10,
+      "n_points": 29,
       "max_ulp": 0.504208,
       "worst_x": 0.5978270027007062,
       "gt_051_ulp": 0,
@@ -155,7 +155,7 @@
     },
     {
       "kernel": "sinpi_certified (hard cases)",
-      "n_points": 12,
+      "n_points": 30,
       "max_ulp": 0.510592,
       "worst_x": 0.7591056486274875,
       "gt_051_ulp": 2,
@@ -171,7 +171,7 @@
     },
     {
       "kernel": "cospi_certified (hard cases)",
-      "n_points": 10,
+      "n_points": 28,
       "max_ulp": 0.510786,
       "worst_x": 1.2502639733933805,
       "gt_051_ulp": 3,
@@ -235,7 +235,7 @@
     },
     {
       "kernel": "ln_gamma_certified (hard cases)",
-      "n_points": 16,
+      "n_points": 29,
       "max_ulp": 0.505043,
       "worst_x": 1.5038760211614977,
       "gt_051_ulp": 0,

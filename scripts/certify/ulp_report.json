@@ -136,7 +136,7 @@
   },
   {
     "name": "binary::ln_certified (hard cases)",
-    "n_points": 18,
+    "n_points": 38,
     "max_ulp": 0.5000485362752747,
     "worst_x": 0.992873911656938,
     "worst_x_hex": "0x3fefc59f8273c7d1",
@@ -162,7 +162,7 @@
   },
   {
     "name": "binary::ln1p_certified (hard cases)",
-    "n_points": 16,
+    "n_points": 37,
     "max_ulp": 0.5000461685344674,
     "worst_x": -0.00731966643476094,
     "worst_x_hex": "0xbf7dfb39ff4761b2",
@@ -188,7 +188,7 @@
   },
   {
     "name": "binary::exp_certified (hard cases)",
-    "n_points": 8,
+    "n_points": 28,
     "max_ulp": 0.501254714509032,
     "worst_x": 5.534348594837487,
     "worst_x_hex": "0x4016232c472df656",
@@ -214,7 +214,7 @@
   },
   {
     "name": "binary::expm1_certified (hard cases)",
-    "n_points": 11,
+    "n_points": 31,
     "max_ulp": 0.5012061090012457,
     "worst_x": 47.81630647002489,
     "worst_x_hex": "0x4047e87cbafc2293",
@@ -240,7 +240,7 @@
   },
   {
     "name": "binary::atan_certified (hard cases)",
-    "n_points": 8,
+    "n_points": 27,
     "max_ulp": 0.5001793588408459,
     "worst_x": 0.016127388008104034,
     "worst_x_hex": "0x3f9083b2b042432f",
@@ -315,13 +315,13 @@
   },
   {
     "name": "binary::log2_certified (hard cases)",
-    "n_points": 16,
+    "n_points": 38,
     "max_ulp": 0.5000356433462804,
     "worst_x": 0.993596145937497,
     "worst_x_hex": "0x3fefcb8a25077651",
     "worst_got": -0.009268517391411747,
     "worst_exact": "-0.009268517391411748053482",
-    "count_gt_0.50_ulp": 5,
+    "count_gt_0.50_ulp": 8,
     "count_gt_0.52_ulp": 0,
     "count_gt_1.00_ulp": 0
   },
@@ -339,7 +339,7 @@
   },
   {
     "name": "binary::log10_certified (hard cases)",
-    "n_points": 16,
+    "n_points": 36,
     "max_ulp": 0.5000758663928708,
     "worst_x": 0.9924735473750733,
     "worst_x_hex": "0x3fefc257e283df9d",

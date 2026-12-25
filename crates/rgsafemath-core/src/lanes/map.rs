@@ -167,7 +167,8 @@ pub(super) unsafe fn finish<V: Vector, F: Kernel<OUT>, const OUT: usize>(
     unsafe {
         let last = open.xs[count - 1];
         open.xs[count..][..V::WIDTH].fill(last);
-        let (xs, places) = (open.xs.as_ptr().cast::<f64>(), open.places.as_ptr().cast());
+        let xs: *const f64 = open.xs.as_ptr().cast();
+        let places: *const usize = open.places.as_ptr().cast();
         let mut k = 0;
         while k < count {
             let (ys, done) = F::full(V::load(xs.add(k), V::WIDTH));
@@ -184,7 +185,7 @@ pub(super) unsafe fn finish<V: Vector, F: Kernel<OUT>, const OUT: usize>(
                 V::WIDTH
             };
             for lane in 0..n {
-                let place: usize = *places.add(k + lane);
+                let place = *places.add(k + lane);
                 if still_open >> lane & 1 == 1 {
                     write_scalar::<F, OUT>(*xs.add(k + lane), outs, place);
                 } else {

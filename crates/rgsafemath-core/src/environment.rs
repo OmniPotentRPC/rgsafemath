@@ -138,16 +138,16 @@ mod register {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary128::{self, Acc, Binary128, Binary128Opts};
+    use crate::binary128::{self, Acc, Arith, Binary128, Binary128Opts};
     use crate::centered_crt::*;
     use crate::cert::{exact_dot_f64, exact_sum_f64};
-    use crate::eig_cert::{sym_gev_exact_rayleigh, sym_gev_exact_residual};
-    use crate::exact::gemm_exact_residual;
+    use crate::eig_cert::*;
+    use crate::exact::{ExactResidualEngine, gemm_exact_residual_engine};
     use crate::frameops::*;
-    use crate::half::repro_sum_bf16;
+    use crate::half::{repro_sum_bf16, repro_sum_f16};
     use crate::lanes::packed::testing::Bits;
     use crate::repro::{ReproAcc, repro_dot, repro_sum};
-    use crate::siam::exact_sum_sign;
+    use crate::siam::{exact_sum_sign, fast_acc_sum};
     use alloc::{vec, vec::Vec};
 
     /// Environments that differ from the default one.
@@ -160,28 +160,30 @@ mod tests {
             ("down", 0x3f80),
             ("up", 0x5f80),
             ("towards zero", 0x7f80),
-            // An invalid operation, a division by zero or an overflow.
-            ("some exceptions stop the program", 0x1900),
+            ("every exception stops the program", 0),
         ]
     } else if cfg!(target_arch = "aarch64") {
         &[
-            ("subnormal numbers are zeros", 1 << 24),
+            // Those of 16 bits have a setting of their own.
+            ("subnormal numbers are zeros", 1 << 24 | 1 << 19),
             ("up", 1 << 22),
             ("down", 2 << 22),
             ("towards zero", 3 << 22),
+            ("all NaNs are the same", 1 << 25),
         ]
     } else {
         &[]
     };
 
     /// The result of `work` in each environment that a caller can have. `work` calls functions of
-    /// this crate, and they have to leave the environment as it is.
+    /// this crate, and they have to leave the environment as it is. The exceptions show that they
+    /// compute in the default one: on x86-64, all that occur outside of [`in_default`] stay in the
+    /// register.
     fn in_every_environment<R>(work: impl Fn() -> R) -> Vec<(&'static str, R)> {
         let run = |&(name, control): &(&'static str, u64)| {
-            let settings = || register::get() & !register::OCCURRED;
-            let (result, after) = between(control, register::DEFAULT, || (work(), settings()));
+            let (result, after) = between(control, register::DEFAULT, || (work(), register::get()));
             assert_eq!(after, control, "{name}");
-            assert_eq!(settings(), register::DEFAULT, "{name}");
+            assert_eq!(register::get(), register::DEFAULT, "{name}");
             (name, result)
         };
         OTHERS.iter().map(run).collect()
@@ -251,6 +253,7 @@ mod tests {
             ("limbs", ExactGemmSelect::BoundedLimb),
             ("sparse panel", ExactGemmSelect::SparsePanel),
             ("residues", ExactGemmSelect::OutputLatticeCrt),
+            ("low bytes", ExactGemmSelect::OutputLatticeLowByte),
         ] {
             add(name, &exact_gemm_dispatch(a, b, m, k, n, backend).unwrap());
         }
@@ -275,9 +278,15 @@ mod tests {
             let packed = output_lattice_finalize_from_residues(moduli, &parts.packed, m, n, unit);
             add("packed", &packed.unwrap());
         }
-        let mut residual = vec![0.0; m * n];
-        gemm_exact_residual(a, b, c, m, k, n, &mut residual).unwrap();
-        add("residual", &residual);
+        for (name, engine) in [
+            ("residual", ExactResidualEngine::Auto),
+            ("dense residual", ExactResidualEngine::DeferredDense),
+            ("sparse residual", ExactResidualEngine::SparseOuter),
+        ] {
+            let mut residual = vec![0.0; m * n];
+            gemm_exact_residual_engine(a, b, c, m, k, n, &mut residual, engine).unwrap();
+            add(name, &residual);
+        }
 
         // The first numbers of the operands, in symmetric matrices.
         let size = m.min(n);
@@ -290,9 +299,11 @@ mod tests {
         };
         let (left, right) = (symmetric(c), symmetric(&product));
         let (column, value) = (&b[..size], &a[..1]);
-        let mut residual = vec![0.0; size];
-        sym_gev_exact_residual(&left, &right, column, value, size, 1, &mut residual).unwrap();
-        add("residual of a pair", &residual);
+        for residual_of_pair in [sym_gev_exact_residual, sym_gev_exact_residual_colmajor] {
+            let mut residual = vec![0.0; size];
+            residual_of_pair(&left, &right, column, value, size, 1, &mut residual).unwrap();
+            add("residual of a pair", &residual);
+        }
         if let Ok((quotient, x, y)) = sym_gev_exact_rayleigh(&left, &right, column, size) {
             add("Rayleigh quotient", &[quotient, x, y]);
         }
@@ -307,6 +318,8 @@ mod tests {
                 frame_exact_sum(b),
                 frame_exact_mean(a),
                 exact_sum_f64(a),
+                fast_acc_sum(a),
+                repro_sum_f16(&halves),
                 repro_sum_bf16(&halves),
             ],
         );
@@ -361,6 +374,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn products_of_integers_do_not_depend_on_the_environment() {
+        let mut bits = Bits(8);
+        let [m, k, n] = [9, 20, 17];
+        for width in [12, 30, 52, 60] {
+            let mut integers = |len: usize| -> Vec<i64> {
+                (0..len)
+                    .map(|_| bits.next() as i64 >> (64 - width))
+                    .collect()
+            };
+            let [a, b] = [integers(m * k), integers(k * n)];
+            let products = || {
+                [
+                    CenterMode::Zero,
+                    CenterMode::Fp32,
+                    CenterMode::Fp64,
+                    CenterMode::Mean,
+                    CenterMode::MeanFp32,
+                    CenterMode::MeanFp64,
+                ]
+                .map(|mode| {
+                    let part = centered_crt_split_k_partial(&a, &b, m, k, n, mode).unwrap();
+                    let product = centered_crt_gemm_i64(&a, &b, m, k, n, mode).unwrap();
+                    assert_eq!(
+                        merge_split_k_partials(&[part]).unwrap().value,
+                        product.value
+                    );
+                    product
+                })
+            };
+            let want = products();
+            for (name, got) in in_every_environment(products) {
+                assert_eq!(got, want, "{name}, {width} bits");
+            }
+        }
+    }
+
     /// The bits of what the functions for binary128 return, on up to four threads.
     fn binary128_results() -> Vec<(u64, u64)> {
         let mut bits = Bits(7);
@@ -379,31 +429,51 @@ mod tests {
             let (low, high) = x.mul(*x).to_bits();
             a.push(Binary128::from_bits(low.wrapping_add(i as u64 % 3), high));
         }
-        let opts = Binary128Opts {
-            threads: 4,
-            share: 16,
-            ..Default::default()
-        };
-        let exact = Binary128Opts {
-            accumulate: Acc::Reproducible as u32,
-            ..opts
-        };
         let len = b.len();
-        let mut all = vec![
-            binary128::sum(&a, exact),
-            binary128::dot(&b, &c, exact),
-            binary128::norm2(&b, exact),
-        ];
+        let mut all: Vec<Binary128> = a.iter().map(|x| x.sqrt()).collect();
+        // Subnormal and other small numbers.
         all.extend((0..100).map(|i| Binary128::from_f32(f32::from_bits(i * 86_000))));
-        all.extend(a.iter().map(|x| x.sqrt()));
+        all.extend((0..100).map(|i| Binary128::from_f64(f64::from_bits(i << 46))));
+        all.extend((0..100).map(|i| Binary128::from_f16(i * 21)));
+        all.extend((0..100).map(|i| Binary128::from_bf16(i * 3)));
+        let texts = b.iter().take(9).map(|x| x.to_decimal());
+        all.extend(texts.map(|text| Binary128::parse(&text).unwrap()));
         let mut out = vec![Binary128::ZERO; a.len()];
-        binary128::sqrt_slice(&a, &mut out, opts).unwrap();
-        all.extend_from_slice(&out);
-        let out = &mut out[..len];
-        binary128::div_slice(&b, &c, out, opts).unwrap();
-        all.extend_from_slice(out);
-        binary128::fma_slice(&a[..len], &b, &c, out, opts).unwrap();
-        all.extend_from_slice(out);
+        for arith in [Arith::Correct, Arith::Approximate, Arith::TowardZero] {
+            let opts = Binary128Opts {
+                arith: arith as u32,
+                threads: 4,
+                share: 16,
+                ..Default::default()
+            };
+            binary128::sqrt_slice(&a, &mut out, opts).unwrap();
+            all.extend_from_slice(&out);
+            let out = &mut out[..len];
+            for slice in [
+                binary128::add_slice,
+                binary128::sub_slice,
+                binary128::mul_slice,
+                binary128::div_slice,
+            ] {
+                slice(&b, &c, out, opts).unwrap();
+                all.extend_from_slice(out);
+            }
+            binary128::fma_slice(&a[..len], &b, &c, out, opts).unwrap();
+            all.extend_from_slice(out);
+            for accumulate in [Acc::Plain, Acc::Compensated, Acc::Reproducible] {
+                let opts = Binary128Opts {
+                    accumulate: accumulate as u32,
+                    ..opts
+                };
+                all.push(binary128::sum(&a, opts));
+                all.push(binary128::dot(&b, &c, opts));
+                all.push(binary128::norm2(&b, opts));
+                let (product, column) = out[..110].split_at_mut(100);
+                binary128::gemm(&b, &c, product, 10, 10, 20, opts).unwrap();
+                binary128::gemv(&b, 10, 20, &c, column, opts).unwrap();
+                all.extend_from_slice(&out[..110]);
+            }
+        }
         all.iter().map(|x| x.to_bits()).collect()
     }
 

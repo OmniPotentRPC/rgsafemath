@@ -26,5 +26,4 @@
 .venv-native/
 .venv-pyodide/
 .pyodide-node/
-crates/rgsafemath-python/Cargo.lock
 crates/rgsafemath-python/target/

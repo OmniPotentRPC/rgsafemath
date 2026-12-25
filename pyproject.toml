@@ -39,3 +39,6 @@ manifest-path = "crates/rgsafemath-python/Cargo.toml"
 python-source = "python"
 module-name = "rgsafemath._rgsafemath"
 features = ["pyo3/extension-module"]
+# Wheels, editable installs and source builds all use the tracked
+# crates/rgsafemath-python/Cargo.lock.
+locked = true

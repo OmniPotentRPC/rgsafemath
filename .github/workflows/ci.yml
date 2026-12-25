@@ -32,7 +32,7 @@ jobs:
       - name: Clippy Python crate
         env:
           PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
-        run: cargo clippy --manifest-path crates/rgsafemath-python/Cargo.toml --lib -- -D warnings
+        run: cargo clippy --locked --manifest-path crates/rgsafemath-python/Cargo.toml --lib -- -D warnings
       - name: Package crates (manifest and file list check)
         run: |
           cargo package --locked -p rgsafemath-core

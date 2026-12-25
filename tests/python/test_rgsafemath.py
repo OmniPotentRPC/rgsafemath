@@ -174,6 +174,27 @@ def test_batched_certified_slices():
         emptied = slice_fn(empty)
         assert emptied.shape == (0,)
         assert emptied.dtype == np.float64
+    ln_x = np.array(
+        [1.0e-320, 0.5, 1.0, np.e, 2.0, 1.0e300, 0.0, -1.0, np.inf, np.nan],
+        dtype=np.float64,
+    )
+    ln_y = sm.ln_certified_slice(ln_x)
+    assert ln_y.shape == ln_x.shape
+    for value, got in zip(ln_x, ln_y, strict=True):
+        want = sm.ln_certified(float(value))
+        if np.isnan(want):
+            assert np.isnan(got)
+        else:
+            assert got == want
+    positive = np.array([1.0e-320, 0.5, 1.0, np.e, 2.0, 1.0e300], dtype=np.float64)
+    fast_out = sm.ln_fast_slice(positive)
+    assert fast_out.shape == positive.shape
+    for value, got in zip(positive.ravel(), fast_out.ravel(), strict=True):
+        want = np.float64(sm.ln_fast(float(value)))
+        assert np.float64(got).tobytes() == want.tobytes()
+    assert np.isnan(sm.ln_fast(-1.0))
+    assert sm.ln_fast(0.0) == -np.inf
+    assert sm.ln_fast(np.inf) == np.inf
     scalar = sm.exp_certified_slice(np.array(2.0))
     assert scalar.shape == ()
     assert float(scalar) == sm.exp_certified(2.0)
@@ -387,6 +408,20 @@ def test_kahan_siam_arrays():
     assert orth.shape == basis.shape
     gram = orth.T @ orth
     assert np.max(np.abs(gram - np.eye(3))) < 1e-12
+
+    for bad in (math.nan, math.inf):
+        broken = original.copy()
+        broken[1, 2] = bad
+        eq, dr, dc, iters = sm.ruiz_equilibrate(broken)
+        assert iters == 0
+        assert np.isnan(eq).all() and np.isnan(dr).all() and np.isnan(dc).all()
+
+        broken = basis.copy()
+        broken[2, 1] = bad
+        cut, rank = sm.mgs2_reorthogonalize(broken)
+        assert rank == 1
+        assert np.array_equal(cut[:, 0], orth[:, 0])
+        assert np.isnan(cut[:, 1:]).all()
 
 
 def test_concurrent_gil_release():

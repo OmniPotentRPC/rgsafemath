@@ -21,6 +21,7 @@ compile_error!("feature `par` needs host threads and is not part of a WebAssembl
 extern crate alloc;
 
 pub mod batchgeom;
+pub mod binary128;
 pub mod centered_crt;
 pub mod cert;
 pub mod dispatch;
@@ -35,11 +36,13 @@ pub mod hwtopo;
 // The builds without SIMD use only part of it.
 #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
 mod lanes;
+mod opt;
 pub mod ordered;
 pub mod ozaki;
 pub mod repro;
 mod scan;
 mod shared;
+mod short_rows;
 pub mod siam;
 pub mod simpson;
 pub mod spd;
@@ -71,6 +74,7 @@ pub mod shortframe {
     pub use crate::frameops::short_sqdist;
 }
 
+pub use binary128::{Acc, Arith, Binary128, Binary128Opts, Block, Tier};
 pub use centered_crt::{
     CENTERED_MODULI, CenterMode, CenteredCrtError, CenteredCrtGemm, CenteredCrtModeCost,
     CenteredCrtRecommendation, ExactGemmBackend, ExactGemmSelect, ODD_LATTICE_MODULI,
@@ -106,9 +110,14 @@ pub use eig_cert::{
 };
 pub use elem::{
     ATAN_POLY_REL_BOUND, ELEM_CERTIFIED_MAX_ULP, EXP_POLY_REL_BOUND, EXPM1_POLY_REL_BOUND,
-    FRAC_1_PI_HI, FRAC_1_PI_LO, LN2_HI, LN2_LO, PI_2_HI, PI_2_LO, atan_certified, exp_certified,
-    exp_certified_slice, expm1_certified, half_minus_atan_over_pi, ln_certified, ln_reduced,
-    ln1p_certified, one_minus_sum,
+    FRAC_1_PI_HI, FRAC_1_PI_LO, LN2_HI, LN2_LO, PI_2_HI, PI_2_LO, acos_certified_slice,
+    acos_certified_slice_parallel, asin_certified_slice, asin_certified_slice_parallel,
+    atan_certified, atan_certified_slice, atan_certified_slice_parallel, atan2_certified_slice,
+    atan2_certified_slice_parallel, exp_certified, exp_certified_slice,
+    exp_certified_slice_inplace, expm1_certified, expm1_certified_slice,
+    expm1_certified_slice_parallel, half_minus_atan_over_pi, ln_certified, ln_certified_slice,
+    ln_fast, ln_fast_slice, ln_reduced, ln1p_certified, ln1p_certified_slice,
+    ln1p_certified_slice_parallel, one_minus_sum,
 };
 pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
 pub use goal_cert::{
@@ -121,6 +130,16 @@ pub use half::{
     sum_f16_certified,
 };
 pub use hwtopo::{HardwareTopology, TopologySource};
+pub use opt::{
+    Boundary, DEFAULT_CHUNK_ELEMS, DEFAULT_PARALLEL_THRESHOLD, DEFAULT_STENCIL_CHUNK_CELLS,
+    GridLayout, GridNeighbors, GridOrder, MAX_STENCIL_STEPS, MemoryWalk, PrefetchDistance,
+    StencilBody, StencilMemory, StencilOptions, StencilTable, StencilThreads, VectorLayout,
+    WalkOptions, angle_rad_plain, dot_plain_masked, dot_plain_par, dot_plain_simd,
+    dot_plain_unguarded3, dot_plain_walk, hilbert2, hilbert2_cell, hilbert3, hilbert3_cell,
+    l1_stream_elems, l1d_bytes, morton2, morton2_cell, morton3, morton3_cell, norm2_plain,
+    norm2_plain_masked, norm2_plain_par, norm2_plain_unguarded3, norm2_plain_walk, peano2,
+    peano2_cell, peano3, peano3_cell, place_local,
+};
 pub use ordered::{OrderedError, OrderedF64, OrderedOp};
 pub use ozaki::{
     F64_EXACT_INTEGER_MAX, MAX_CRT_CHUNK, OZAKI_II_INT8_MODULI, OzakiError, OzakiGemm, OzakiMode,
@@ -129,10 +148,12 @@ pub use ozaki::{
     u64_values_fit_f64,
 };
 pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
+pub use short_rows::dot2_rows;
 pub use siam::{
-    WelfordState, acos_certified, acute_angle_rad, angle_rad, asin_certified, asinc_certified,
-    asinc_deriv_certified, atan2_certified, blue_norm2, blue_norm2_rows, chan_merge, comp_clenshaw,
-    comp_horner, exact_sum_sign, fab_sum, fast_acc_sum, kahan_triangle_area, ldexp_f64,
+    WelfordState, acos_certified, acute_angle_rad, acute_angle_rad_with_norms, angle_rad,
+    angle_rad_with_norms, asin_certified, asinc_certified, asinc_deriv_certified, atan2_certified,
+    blue_norm2, blue_norm2_rows, chan_merge, comp_clenshaw, comp_horner, exact_sum_sign, fab_sum,
+    fast_acc_sum, fused_norm_dot, fused_norm_dot_parallel, kahan_triangle_area, ldexp_f64,
     log_sinh_positive, log1mexp, mgs2_reorthogonalize, robust_complex_div, ruiz_equilibrate,
     ruiz_equilibrate_colmajor, ruiz_equilibrate_with_iters, ruiz_equilibrate_with_iters_colmajor,
     safe_givens, solve_quadratic_real, subspace_angles_rad, welford_stats,
@@ -140,12 +161,13 @@ pub use siam::{
 pub use simpson::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
 pub use spd::{SpdFactor, SpdFactorError, StorageOrder, proves_positive_definite};
 pub use special::{
-    ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified, erfc_certified,
-    erfcx_certified, erfcx_certified_slice, erfcx_deriv, erfcx_deriv_certified,
-    erfcx_deriv_certified_slice, erfcx_deriv_slice, lambert_w0_certified, lambert_wm1_certified,
-    log_add_exp_certified, log_sum_exp_certified, phi1_certified, phi1_certified_slice,
-    phi2_certified, phi2_certified_slice, sincospi_certified, sincospi_certified_slice,
-    sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
+    ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified,
+    erf_certified_slice, erf_certified_slice_parallel, erfc_certified, erfc_certified_slice,
+    erfc_certified_slice_parallel, erfcx_certified, erfcx_certified_slice, erfcx_deriv,
+    erfcx_deriv_certified, erfcx_deriv_certified_slice, erfcx_deriv_slice, lambert_w0_certified,
+    lambert_wm1_certified, log_add_exp_certified, log_sum_exp_certified, phi1_certified,
+    phi1_certified_slice, phi2_certified, phi2_certified_slice, sincospi_certified,
+    sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
 };
 pub use statistics::{
     beta_inc_certified, ln_beta_certified, ln_gamma_certified, normal_cdf_certified,

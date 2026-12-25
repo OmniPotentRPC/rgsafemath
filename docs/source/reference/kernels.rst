@@ -451,9 +451,11 @@ Module summary
   ``ozaki2_gemm_into_colmajor``, ``ozaki2_dot``, ``gram_upper_u64``, ``gram_upper_f64``,
   ``gram_upper_f64_simd``, ``gram_upper_ozaki_ii``, ``u64_values_fit_f64``.
 
-- ``rgsafemath_core::elem``: ``ln_reduced``, ``ln_certified``, ``ln1p_certified``,
-  ``exp_certified``, ``exp_certified_slice``, ``expm1_certified``,
-  ``atan_certified``, ``half_minus_atan_over_pi``, ``one_minus_sum``.
+- ``rgsafemath_core::elem``: ``ln_reduced``,
+  ``ln_certified``, ``ln_certified_slice``, ``ln_fast``, ``ln_fast_slice``,
+  ``ln1p_certified``, ``exp_certified``, ``exp_certified_slice``,
+  ``expm1_certified``, ``atan_certified``, ``half_minus_atan_over_pi``,
+  ``one_minus_sum``.
 
 - ``rgsafemath_core::special``: ``erfcx_certified`` and ``erfcx_certified_slice``.
   Its derivative: ``erfcx_deriv`` and ``erfcx_deriv_slice``.
@@ -483,6 +485,9 @@ Module summary
   Oracles: ``exact_sum_f64`` and ``exact_dot_f64``.
   Finite ``Interval`` ops move <= 1 ULP outward: ``+``, ``-``, ``\*``, ``div_scalar``.
   Dependency-aware ``square()`` obeys the same 1 ULP bound.
+  ``Interval::widen`` turns the rounded result of one operation into an enclosure.
+  A zero becomes ``[0, 5e-324]`` and an infinity ``[f64::MAX, inf]``.
+  ``Interval::point`` is for a value that is exact.
   AVX-512F embedded rounding runs when compiled in with ``portable`` off.
   All other builds, including ``no_std``, use the portable residual path.
 
@@ -554,9 +559,10 @@ Module summary
   Angles: ``angle_rad``, ``acute_angle_rad``, and ``subspace_angles_rad``.
   Stats: ``WelfordState``, ``welford_stats``, and ``chan_merge``.
   Polynomials: ``comp_horner`` and ``comp_clenshaw``.
+  The bound of ``comp_clenshaw`` includes underflow.
   Norms and scaling:
-  ``blue_norm2`` (AVX-512F/AVX2+FMA with Blue fallback), ``blue_norm2_rows``, ``ruiz_equilibrate``,
-  and ``ruiz_equilibrate_colmajor``.
+  ``blue_norm2`` (AVX-512F/AVX2+FMA with Blue fallback), ``blue_norm2_rows``, ``dot2_rows``,
+  ``ruiz_equilibrate``, and ``ruiz_equilibrate_colmajor``.
   Orthogonalization: ``safe_givens`` and ``mgs2_reorthogonalize``.
   Exact sums: ``fast_acc_sum``, ``exact_sum_sign``, and ``fab_sum``.
 
@@ -750,6 +756,7 @@ It certifies an approximate solve of SPD ``K >`` diag(noise\_floor) > 0=.
 A coarse Ozaki-II Cholesky factor is one allowed preconditioner.
 It does not have to be a factor of ``K``.
 The residual is ``gemm_exact_residual``.
+A residual that underflowed to zero still widens the interval.
 Grams and quadratic forms use ``repro_dot``.
 The Python result stays a 5-tuple.
 ``goal_cert_unfinished_queries`` lists columns past ``(tau_mu, tau_var)``.
@@ -933,3 +940,55 @@ or ``NotConverged`` (a zero bordered symmetric pivot).
 C++20 adds pointer and ``std::span`` overloads of the ``_cm`` entry points.
 Fortran 2008 (``use rgsafemath``) passes column-major arrays.
 Python takes row-major NumPy arrays and returns the same report fields.
+
+Optional binary128 path
+-----------------------
+
+The encoding is one sign bit, a 15-bit exponent, and a 113-bit significand.
+Platform ``long double`` is binary128 on aarch64 Linux.
+On x86_64, ``long double`` is the 80-bit extended format.
+The stored binary128 value is this two-limb encoding on every platform.
+An invalid operation returns the positive canonical quiet NaN.
+Its bits are ``0x7fff8000000000000000000000000000``.
+IEEE 754 leaves the sign of that NaN unspecified.
+libquadmath returns a negative canonical quiet NaN for the same operation.
+A NaN operand is returned with the quiet bit set.
+Its sign and payload stay as they were.
+The first NaN in operand order wins.
+Reductions keep the earliest NaN of their input in the same way.
+AVX2, AVX-512, and NEON add finite normals of either sign in registers.
+SSE2 loads and stores each value and adds finite normals with the scalar add.
+On x86_64, a finite normal product stays in an SSE2, AVX2, or AVX-512 register.
+A subnormal product or a special input uses the scalar multiply for that lane.
+A fused addend more than 130 binades from the product stays in those registers.
+A closer addend, an opposite-sign tie, or a special uses the scalar kernel.
+AVX-512 square root shares the scalar triple-double residual across eight lanes.
+The other tiers call that scalar root.
+A short subnormal is normalized in registers before the odd shift.
+A root near an integer boundary is repaired from the exact square.
+Division takes one hardware quotient of the normalized significands.
+One rounding step finishes that quotient.
+The reproducible product keeps an exact 384-bit window and rounds once.
+A reproducible product whose exponents fit in one 384-bit window adds those
+exact products with AVX-512 IFMA on x86_64.
+The rounded bits match the scalar window.
+A wide nonnegative reproducible dot whose largest product is at least 2^16384 is
+positive infinity.
+Toward zero, that dot is the largest finite value.
+A product whose least bits sit within the leading bins is summed exactly.
+A wider span uses the full bin array.
+The blocked reproducible product keeps that same window.
+The plain product applies one fused multiply-add per term, in ``k`` order.
+On x86_64 with AVX-512 IFMA, eight finite-normal columns share one product.
+A unit-binade product can use the BMI2 short dot when ``k`` is at most 1024.
+That short dot packs ``B`` by columns into panels of 16.
+A panel of 16 columns at ``k = 1024`` is 256 KiB.
+Each output stays one chain along ``k``.
+An elementwise slice under 32768 per worker stays on the calling thread.
+Square root and a reduction use 4096 elements per worker.
+``share`` selects either floor, and zero keeps the built-in value.
+Every tier returns the scalar bits.
+The compiler conversion uses the compiler's 113-bit binary128 type.
+GCC names that type ``__float128`` on x86 and ``_Float128`` elsewhere.
+Clang names ``__float128`` where that keyword exists.
+Clang on aarch64 Linux names ``long double``.

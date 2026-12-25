@@ -11,6 +11,22 @@ from ._rgsafemath import (
     OrderedF64,
     __version__,
     py_acos_certified,
+    py_acos_certified_slice,
+    py_acos_certified_slice_parallel,
+    py_asin_certified_slice,
+    py_asin_certified_slice_parallel,
+    py_atan2_certified_slice,
+    py_atan2_certified_slice_parallel,
+    py_atan_certified_slice,
+    py_atan_certified_slice_parallel,
+    py_erf_certified_slice,
+    py_erf_certified_slice_parallel,
+    py_erfc_certified_slice,
+    py_erfc_certified_slice_parallel,
+    py_expm1_certified_slice,
+    py_expm1_certified_slice_parallel,
+    py_ln1p_certified_slice,
+    py_ln1p_certified_slice_parallel,
     py_acute_angle_rad,
     py_angle_rad,
     py_asin_certified,
@@ -34,6 +50,12 @@ from ._rgsafemath import (
     py_dlpack_repro_dot,
     py_dlpack_repro_sum,
     py_dlpack_sum2,
+    py_binary128_add,
+    py_binary128_dot,
+    py_binary128_format,
+    py_binary128_from_f64,
+    py_binary128_parse,
+    py_binary128_sum,
     py_dot2,
     py_dot2_dekker,
     py_dot_bf16,
@@ -75,6 +97,9 @@ from ._rgsafemath import (
     py_ldexp_f64,
     py_ln1p_certified,
     py_ln_certified,
+    py_ln_certified_slice,
+    py_ln_fast,
+    py_ln_fast_slice,
     py_log1mexp,
     py_log_add_exp_certified,
     py_log_sinh_positive,
@@ -118,6 +143,13 @@ from ._rgsafemath import (
 )
 
 
+def _as_u64_pairs(arr) -> np.ndarray:
+    out = np.ascontiguousarray(arr, dtype=np.uint64)
+    if out.ndim != 2 or out.shape[1] != 2:
+        raise ValueError("expected a uint64 array of shape (n, 2) with limbs [lo, hi]")
+    return out
+
+
 def _as_f64_1d(arr) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.float64).reshape(-1)
 
@@ -147,6 +179,36 @@ def sum2(values) -> float:
 
 def sum_k(values, k: int = 3) -> float:
     return py_sum_k(_as_f64_1d(values), int(k))
+
+
+def binary128_add(a, b, threads: int = 1):
+    """Elementwise binary128 add. `a` and `b` are uint64 arrays of shape `(n, 2)`."""
+    return py_binary128_add(_as_u64_pairs(a), _as_u64_pairs(b), int(threads))
+
+
+def binary128_sum(values, threads: int = 1, accumulate: int = 0):
+    """Sum binary128 values stored as uint64 limbs `[lo, hi]`."""
+    return py_binary128_sum(_as_u64_pairs(values), int(threads), int(accumulate))
+
+
+def binary128_dot(x, y, threads: int = 1, accumulate: int = 0):
+    """Binary128 dot product. `accumulate=2` is the reproducible sum of products."""
+    return py_binary128_dot(_as_u64_pairs(x), _as_u64_pairs(y), int(threads), int(accumulate))
+
+
+def binary128_parse(text: str):
+    """Correctly rounded decimal or hexadecimal binary128 literal, as `(lo, hi)`."""
+    return py_binary128_parse(text)
+
+
+def binary128_from_f64(value: float):
+    """Widen a binary64 value. A decimal such as `0.1` is not this widening."""
+    return py_binary128_from_f64(float(value))
+
+
+def binary128_format(lo: int, hi: int) -> str:
+    """Decimal text of the binary128 value stored in `(lo, hi)`."""
+    return py_binary128_format(int(lo), int(hi))
 
 
 def dot2(x, y) -> float:
@@ -341,6 +403,21 @@ def csr_dot2_residual(indptr, indices, data, x, b) -> tuple[np.ndarray, np.ndarr
 
 def ln_certified(x: float) -> float:
     return py_ln_certified(float(x))
+
+
+def ln_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched certified ln. The result keeps ``xs.shape`` and the scalar bits."""
+    return _preserve_shape(py_ln_certified_slice, xs)
+
+
+def ln_fast(x: float) -> float:
+    """Optional logarithm. It stays within 1 ULP of ``ln_certified``."""
+    return py_ln_fast(float(x))
+
+
+def ln_fast_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched optional logarithm. The result matches ``ln_fast``."""
+    return _preserve_shape(py_ln_fast_slice, xs)
 
 
 def ln1p_certified(t: float) -> float:
@@ -579,6 +656,98 @@ def acos_certified(x: float) -> float:
     return py_acos_certified(float(x))
 
 
+def _slice(kernel, xs: ArrayLike) -> NDArray[np.float64]:
+    return _preserve_shape(kernel, xs)
+
+
+def expm1_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched ``expm1_certified``. The result keeps the scalar bits."""
+    return _slice(py_expm1_certified_slice, xs)
+
+
+def expm1_certified_slice_parallel(xs: ArrayLike) -> NDArray[np.float64]:
+    """``expm1_certified_slice`` over chunks. The bits match the serial slice."""
+    return _slice(py_expm1_certified_slice_parallel, xs)
+
+
+def ln1p_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched ``ln1p_certified``. The result keeps the scalar bits."""
+    return _slice(py_ln1p_certified_slice, xs)
+
+
+def ln1p_certified_slice_parallel(xs: ArrayLike) -> NDArray[np.float64]:
+    """``ln1p_certified_slice`` over chunks. The bits match the serial slice."""
+    return _slice(py_ln1p_certified_slice_parallel, xs)
+
+
+def atan_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched ``atan_certified``. The result keeps the scalar bits."""
+    return _slice(py_atan_certified_slice, xs)
+
+
+def atan_certified_slice_parallel(xs: ArrayLike) -> NDArray[np.float64]:
+    """``atan_certified_slice`` over chunks. The bits match the serial slice."""
+    return _slice(py_atan_certified_slice_parallel, xs)
+
+
+def asin_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched ``asin_certified``. The result keeps the scalar bits."""
+    return _slice(py_asin_certified_slice, xs)
+
+
+def asin_certified_slice_parallel(xs: ArrayLike) -> NDArray[np.float64]:
+    """``asin_certified_slice`` over chunks. The bits match the serial slice."""
+    return _slice(py_asin_certified_slice_parallel, xs)
+
+
+def acos_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched ``acos_certified``. The result keeps the scalar bits."""
+    return _slice(py_acos_certified_slice, xs)
+
+
+def acos_certified_slice_parallel(xs: ArrayLike) -> NDArray[np.float64]:
+    """``acos_certified_slice`` over chunks. The bits match the serial slice."""
+    return _slice(py_acos_certified_slice_parallel, xs)
+
+
+def erf_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched ``erf_certified``. The result keeps the scalar bits."""
+    return _slice(py_erf_certified_slice, xs)
+
+
+def erf_certified_slice_parallel(xs: ArrayLike) -> NDArray[np.float64]:
+    """``erf_certified_slice`` over chunks. The bits match the serial slice."""
+    return _slice(py_erf_certified_slice_parallel, xs)
+
+
+def erfc_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched ``erfc_certified``. The result keeps the scalar bits."""
+    return _slice(py_erfc_certified_slice, xs)
+
+
+def erfc_certified_slice_parallel(xs: ArrayLike) -> NDArray[np.float64]:
+    """``erfc_certified_slice`` over chunks. The bits match the serial slice."""
+    return _slice(py_erfc_certified_slice_parallel, xs)
+
+
+def atan2_certified_slice(ys: ArrayLike, xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched ``atan2_certified``. The result keeps the scalar bits and ``ys.shape``."""
+    y = np.asarray(ys, dtype=np.float64)
+    return py_atan2_certified_slice(
+        np.ascontiguousarray(y.reshape(-1)),
+        np.ascontiguousarray(np.asarray(xs, dtype=np.float64).reshape(-1)),
+    ).reshape(y.shape)
+
+
+def atan2_certified_slice_parallel(ys: ArrayLike, xs: ArrayLike) -> NDArray[np.float64]:
+    """``atan2_certified_slice`` over chunks. The bits match the serial slice."""
+    y = np.asarray(ys, dtype=np.float64)
+    return py_atan2_certified_slice_parallel(
+        np.ascontiguousarray(y.reshape(-1)),
+        np.ascontiguousarray(np.asarray(xs, dtype=np.float64).reshape(-1)),
+    ).reshape(y.shape)
+
+
 def blue_norm2(x: ArrayLike) -> float:
     """Overflow-free Euclidean 2-norm."""
     return py_blue_norm2(_as_f64_1d(x))
@@ -679,7 +848,10 @@ def ruiz_equilibrate(
     max_iters: int = 100,
     tol: float = 1e-12,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], int]:
-    """Two-sided Ruiz equilibration. Does not modify ``a``."""
+    """Two-sided Ruiz equilibration. Does not modify ``a``.
+
+    A matrix with a NaN or an infinity gives NaN in every array and 0 iterations.
+    """
     eq, dr, dc, iters = py_ruiz_equilibrate(_as_f64_2d(a), int(max_iters), float(tol))
     return eq, dr, dc, int(iters)
 
@@ -715,7 +887,11 @@ def safe_givens(f: float, g: float) -> tuple[float, float, float]:
 
 
 def mgs2_reorthogonalize(q: ArrayLike) -> tuple[NDArray[np.float64], int]:
-    """Reorthogonalized modified Gram-Schmidt on a row-major ``(m, k)`` basis."""
+    """Reorthogonalized modified Gram-Schmidt on a row-major ``(m, k)`` basis.
+
+    A column with a NaN or an infinity and every column after it are all NaN. The rank counts
+    only the columns before them.
+    """
     return py_mgs2_reorthogonalize(_as_f64_2d(q))
 
 
@@ -842,6 +1018,22 @@ __all__ = [
     "OrderedF64",
     "__version__",
     "acos_certified",
+    "acos_certified_slice",
+    "acos_certified_slice_parallel",
+    "asin_certified_slice",
+    "asin_certified_slice_parallel",
+    "atan2_certified_slice",
+    "atan2_certified_slice_parallel",
+    "atan_certified_slice",
+    "atan_certified_slice_parallel",
+    "erf_certified_slice",
+    "erf_certified_slice_parallel",
+    "erfc_certified_slice",
+    "erfc_certified_slice_parallel",
+    "expm1_certified_slice",
+    "expm1_certified_slice_parallel",
+    "ln1p_certified_slice",
+    "ln1p_certified_slice_parallel",
     "acute_angle_rad",
     "angle_rad",
     "asin_certified",
@@ -849,6 +1041,12 @@ __all__ = [
     "asinc_deriv_certified",
     "atan2_certified",
     "atan_certified",
+    "binary128_add",
+    "binary128_dot",
+    "binary128_format",
+    "binary128_from_f64",
+    "binary128_parse",
+    "binary128_sum",
     "blue_norm2",
     "blue_norm2_rows",
     "centered_crt_gemm_i64",
@@ -906,6 +1104,9 @@ __all__ = [
     "ldexp_f64",
     "ln1p_certified",
     "ln_certified",
+    "ln_certified_slice",
+    "ln_fast",
+    "ln_fast_slice",
     "log1mexp",
     "log_add_exp_certified",
     "log_sinh_positive",

@@ -164,16 +164,21 @@ static_assert(sizeof(dd64) == 16, "dd64 must occupy 16 bytes");
 // ADL math functions required by Eigen3 solvers (LLT, QR, SVD, LU, Jacobi)
 inline dd64 abs(const dd64 &x) noexcept { return x.hi < 0.0 ? -x : x; }
 inline dd64 fabs(const dd64 &x) noexcept { return abs(x); }
-inline bool isfinite(const dd64 &x) noexcept { return std::isfinite(x.hi) && std::isfinite(x.lo); }
-inline bool isinf(const dd64 &x) noexcept { return std::isinf(x.hi); }
-inline bool isnan(const dd64 &x) noexcept { return std::isnan(x.hi) || std::isnan(x.lo); }
+inline bool isfinite(const dd64 &x) noexcept { return detail::f64_finite(x.hi) && detail::f64_finite(x.lo); }
+inline bool isinf(const dd64 &x) noexcept { return detail::f64_inf(x.hi); }
+inline bool isnan(const dd64 &x) noexcept { return detail::f64_nan(x.hi) || detail::f64_nan(x.lo); }
 
+/// Square root to 106 bits. NaN below zero, and infinity for infinity.
 inline dd64 sqrt(const dd64 &x) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
     if (x.hi <= 0.0) {
         return x.hi == 0.0 ? dd64(0.0) : dd64(std::numeric_limits<double>::quiet_NaN());
+    }
+    // The Newton step below would subtract infinities.
+    if (detail::f64_inf(x.hi)) {
+        return x;
     }
     const double s0 = std::sqrt(x.hi);
     // One Newton-Heron refinement step doubles 53 bits -> full 106 bits!
@@ -196,8 +201,21 @@ struct alignas(16) Interval {
     constexpr Interval(int x) noexcept : lo(static_cast<double>(x)), hi(static_cast<double>(x)) {}
 
     [[nodiscard]] constexpr double width() const noexcept { return hi - lo; }
-    [[nodiscard]] constexpr double mid() const noexcept { return 0.5 * (lo + hi); }
+    /// Midpoint, finite for finite ends. Large ends are halved first, so that their sum cannot overflow.
+    [[nodiscard]] constexpr double mid() const noexcept {
+        constexpr double big = 0.5 * std::numeric_limits<double>::max();
+        if (lo > big || lo < -big || hi > big || hi < -big) {
+            return 0.5 * lo + 0.5 * hi;
+        }
+        return 0.5 * (lo + hi);
+    }
     [[nodiscard]] constexpr bool contains(double x) const noexcept { return lo <= x && x <= hi; }
+    /// `true` if an end is NaN. `std::min` and `std::max` drop a NaN, so functions that use them
+    /// check this first and return `nan()`.
+    [[nodiscard]] bool has_nan() const noexcept { return detail::f64_nan(lo) || detail::f64_nan(hi); }
+    [[nodiscard]] static constexpr Interval nan() noexcept {
+        return {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
+    }
 
     static inline double down(double x) noexcept {
         return std::nextafter(x, -std::numeric_limits<double>::infinity());
@@ -216,6 +234,7 @@ struct alignas(16) Interval {
         return {down(a.lo - b.hi), up(a.hi - b.lo)};
     }
     friend inline Interval operator*(const Interval &a, const Interval &b) noexcept {
+        if (a.has_nan() || b.has_nan()) return nan();
         const double p1 = a.lo * b.lo;
         const double p2 = a.lo * b.hi;
         const double p3 = a.hi * b.lo;
@@ -223,6 +242,7 @@ struct alignas(16) Interval {
         return {down(std::min({p1, p2, p3, p4})), up(std::max({p1, p2, p3, p4}))};
     }
     friend inline Interval operator/(const Interval &a, const Interval &b) noexcept {
+        if (a.has_nan() || b.has_nan()) return nan();
         if (b.lo <= 0.0 && b.hi >= 0.0) {
             return {-std::numeric_limits<double>::infinity(),
                     std::numeric_limits<double>::infinity()};
@@ -260,11 +280,14 @@ struct alignas(16) Interval {
 };
 
 inline Interval abs(const Interval &x) noexcept {
+    if (x.has_nan()) return Interval::nan();
     if (x.lo >= 0.0) return x;
     if (x.hi <= 0.0) return {-x.hi, -x.lo};
     return {0.0, std::max(-x.lo, x.hi)};
 }
+/// Square roots of the nonnegative numbers in `x`. NaN if `x` has none.
 inline Interval sqrt(const Interval &x) noexcept {
+    if (x.has_nan() || x.hi < 0.0) return Interval::nan();
     return {Interval::down(std::sqrt(std::max(0.0, x.lo))),
             Interval::up(std::sqrt(std::max(0.0, x.hi)))};
 }
@@ -387,11 +410,88 @@ inline double dot2(const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObject
     return rgsafemath_dot2(x.data(), y.data(), static_cast<std::size_t>(x.size()));
 }
 
+/// Optional plain SIMD dot. Lengths below 8 use the header when it has SSE2.
+/// Length 8 uses the SSE tree only when the CPU has AVX-512.
+/// Otherwise lengths 8 through 32 use the header FMA body when the CPU has it.
+template <typename D1, typename D2>
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double dot_plain_simd(
+    const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObjectBase<D2> &y) {
+    static_assert(std::is_same_v<typename D1::Scalar, double>);
+    static_assert(std::is_same_v<typename D2::Scalar, double>);
+    if (x.size() != y.size()) {
+        throw std::invalid_argument("rgsafemath::eigen::dot_plain_simd size mismatch");
+    }
+    const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
+    const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
+    const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
+    const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
+    if (!(same_shape && same_order) && !(x_vec && y_vec)) {
+        throw std::invalid_argument("rgsafemath::eigen::dot_plain_simd layout mismatch");
+    }
+    return ::rgsafemath::dot_plain_simd(x.data(), y.data(), static_cast<std::size_t>(x.size()));
+}
+
+/// Elementwise certified logarithm. `out[i]` has the bits of `ln_certified` on the
+/// packed coefficients. Vectors may differ in orientation. A matrix pair must share
+/// shape and storage order.
+template <typename In, typename Out>
+inline void ln_certified_slice(
+    const Eigen::PlainObjectBase<In> &xs, Eigen::PlainObjectBase<Out> &out) {
+    static_assert(std::is_same_v<typename In::Scalar, double>);
+    static_assert(std::is_same_v<typename Out::Scalar, double>);
+    const bool xs_vec = xs.rows() <= 1 || xs.cols() <= 1;
+    const bool out_vec = out.rows() <= 1 || out.cols() <= 1;
+    const bool same_shape = xs.rows() == out.rows() && xs.cols() == out.cols();
+    const bool same_order = (In::IsRowMajor != 0) == (Out::IsRowMajor != 0);
+    if (xs_vec && out_vec) {
+        if (xs.size() != out.size()) {
+            throw std::invalid_argument("rgsafemath::eigen::ln_certified_slice size mismatch");
+        }
+    } else if (!(same_shape && same_order)) {
+        throw std::invalid_argument("rgsafemath::eigen::ln_certified_slice layout mismatch");
+    }
+    rgsafemath::ln_certified_slice(xs.data(), out.data(), static_cast<std::size_t>(xs.size()));
+}
+
+/// Elementwise optional logarithm. `out[i]` has the bits of `ln_fast`.
+template <typename In, typename Out>
+inline void ln_fast_slice(const Eigen::PlainObjectBase<In> &xs, Eigen::PlainObjectBase<Out> &out) {
+    static_assert(std::is_same_v<typename In::Scalar, double>);
+    static_assert(std::is_same_v<typename Out::Scalar, double>);
+    const bool xs_vec = xs.rows() <= 1 || xs.cols() <= 1;
+    const bool out_vec = out.rows() <= 1 || out.cols() <= 1;
+    const bool same_shape = xs.rows() == out.rows() && xs.cols() == out.cols();
+    const bool same_order = (In::IsRowMajor != 0) == (Out::IsRowMajor != 0);
+    if (xs_vec && out_vec) {
+        if (xs.size() != out.size()) {
+            throw std::invalid_argument("rgsafemath::eigen::ln_fast_slice size mismatch");
+        }
+    } else if (!(same_shape && same_order)) {
+        throw std::invalid_argument("rgsafemath::eigen::ln_fast_slice layout mismatch");
+    }
+    rgsafemath::ln_fast_slice(xs.data(), out.data(), static_cast<std::size_t>(xs.size()));
+}
+
 /// Zero-copy overflow-free Euclidean 2-norm on any contiguous Eigen vector/matrix.
 template <typename Derived>
 inline double blue_norm2(const Eigen::PlainObjectBase<Derived> &v) noexcept {
     static_assert(std::is_same_v<typename Derived::Scalar, double>);
     return rgsafemath_blue_norm2(v.data(), static_cast<std::size_t>(v.size()));
+}
+
+/// Optional plain SIMD Euclidean norm. Lengths below 8 use the header when it has SSE2.
+/// Length 8 uses the SSE tree only when the CPU has AVX-512.
+/// Otherwise lengths 8 through 32 use the header FMA body when the CPU has it.
+template <typename Derived>
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double norm2_plain(const Eigen::PlainObjectBase<Derived> &v) noexcept {
+    static_assert(std::is_same_v<typename Derived::Scalar, double>);
+    return ::rgsafemath::norm2_plain(v.data(), static_cast<std::size_t>(v.size()));
 }
 
 /// Zero-copy Kahan angle in `[0, pi]` between two contiguous Eigen vectors.
@@ -413,6 +513,44 @@ inline double angle_rad(
     return rgsafemath_angle_rad(x.data(), y.data(), static_cast<std::size_t>(x.size()));
 }
 
+/// Optional plain-norm angle. This function still calls the C ABI.
+template <typename D1, typename D2>
+inline double angle_rad_plain(
+    const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObjectBase<D2> &y) {
+    static_assert(std::is_same_v<typename D1::Scalar, double>);
+    static_assert(std::is_same_v<typename D2::Scalar, double>);
+    if (x.size() != y.size()) {
+        throw std::invalid_argument("rgsafemath::eigen::angle_rad_plain size mismatch");
+    }
+    const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
+    const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
+    const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
+    const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
+    if (!(same_shape && same_order) && !(x_vec && y_vec)) {
+        throw std::invalid_argument("rgsafemath::eigen::angle_rad_plain layout mismatch");
+    }
+    return rgsafemath_angle_rad_plain(x.data(), y.data(), static_cast<std::size_t>(x.size()));
+}
+
+/// Angle plus both input norms. The angle matches `angle_rad`.
+template <typename D1, typename D2>
+inline AngleWithNorms angle_rad_with_norms(
+    const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObjectBase<D2> &y) {
+    static_assert(std::is_same_v<typename D1::Scalar, double>);
+    static_assert(std::is_same_v<typename D2::Scalar, double>);
+    if (x.size() != y.size()) {
+        throw std::invalid_argument("rgsafemath::eigen::angle_rad_with_norms size mismatch");
+    }
+    const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
+    const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
+    const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
+    const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
+    if (!(same_shape && same_order) && !(x_vec && y_vec)) {
+        throw std::invalid_argument("rgsafemath::eigen::angle_rad_with_norms layout mismatch");
+    }
+    return rgsafemath::angle_rad_with_norms(x.data(), y.data(), static_cast<std::size_t>(x.size()));
+}
+
 /// Zero-copy Kahan acute axis angle in `[0, pi/2]` between two contiguous Eigen vectors.
 template <typename D1, typename D2>
 inline double acute_angle_rad(
@@ -430,6 +568,26 @@ inline double acute_angle_rad(
         throw std::invalid_argument("rgsafemath::eigen::acute_angle_rad layout mismatch");
     }
     return rgsafemath_acute_angle_rad(x.data(), y.data(), static_cast<std::size_t>(x.size()));
+}
+
+/// Acute angle plus both input norms. The angle matches `acute_angle_rad`.
+template <typename D1, typename D2>
+inline AngleWithNorms acute_angle_rad_with_norms(
+    const Eigen::PlainObjectBase<D1> &x, const Eigen::PlainObjectBase<D2> &y) {
+    static_assert(std::is_same_v<typename D1::Scalar, double>);
+    static_assert(std::is_same_v<typename D2::Scalar, double>);
+    if (x.size() != y.size()) {
+        throw std::invalid_argument("rgsafemath::eigen::acute_angle_rad_with_norms size mismatch");
+    }
+    const bool x_vec = x.rows() <= 1 || x.cols() <= 1;
+    const bool y_vec = y.rows() <= 1 || y.cols() <= 1;
+    const bool same_shape = x.rows() == y.rows() && x.cols() == y.cols();
+    const bool same_order = (D1::IsRowMajor != 0) == (D2::IsRowMajor != 0);
+    if (!(same_shape && same_order) && !(x_vec && y_vec)) {
+        throw std::invalid_argument("rgsafemath::eigen::acute_angle_rad_with_norms layout mismatch");
+    }
+    return rgsafemath::acute_angle_rad_with_norms(
+        x.data(), y.data(), static_cast<std::size_t>(x.size()));
 }
 
 /// Zero-copy column-major compensated GEMV `A * x`.
@@ -525,7 +683,8 @@ inline Eigen::MatrixXd exact_gemm(
     return out;
 }
 
-/// Zero-copy column-major in-place Ruiz equilibration returning `(dr, dc)`.
+/// Zero-copy column-major in-place Ruiz equilibration returning `(dr, dc)`. A matrix with a NaN
+/// or an infinity gives NaN in `a`, `dr` and `dc`.
 inline std::pair<Eigen::VectorXd, Eigen::VectorXd> ruiz_equilibrate(
     Eigen::MatrixXd &a, std::size_t max_iters = 64, double tol = 1e-12) {
     Eigen::VectorXd dr(a.rows());

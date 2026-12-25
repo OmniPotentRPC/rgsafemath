@@ -21,6 +21,83 @@ All notable changes to `rgsafemath` will be documented in this file.
   - `open_dist2_many`, `open_pair_distances`, `dist2_ortho_many`, `dist2_ortho_pairs`, `dist2_wrap_many`, `dist2_wrap_pairs`, `wrap_ortho_many` and `wrap_many` store the bits of a plain loop over the rows.
     With AVX-512F and DQ they take eight rows at a time.
 
+- A Morton, Hilbert, or Peano tile side above 1 stores one contiguous brick at
+  that curve index.
+  Inside the brick the last axis varies fastest, so face neighbors are fixed
+  strides and SIMD lanes.
+  A zero tile keeps the cell curve.
+  Body `curve brick` selects that kernel and keeps the decode bits.
+  The direct bodies on that storage use the same strides and do not gather.
+- `StencilOptions::steps` on a row-major, blocked, or curve-brick grid keeps
+  several steps in a cache tile.
+  The tile copies contiguous runs.
+  It does not gather a logical row one cell at a time.
+  A grid of at most 8192 cells, and a working set that fits in L1, stays on one
+  thread.
+- `fused_norm_dot` reads two vectors once and returns both norms and their dot.
+  The three results keep the bits of `blue_norm2` and `dot2`.
+  `fused_norm_dot_parallel` merges chunks and can change those bits.
+- `place_local` asks for the calling thread's memory node and reads each full
+  page.
+  It returns false when this host cannot place the pages.
+  The values stay as they were.
+- Batched `expm1`, `ln1p`, `atan`, `atan2`, `asin`, `acos`, `erf`, and `erfc`.
+  Each lane follows the scalar operations, so the slice keeps the scalar bits.
+  A parallel slice is a separate call and keeps those bits.
+- Stencil bodies `shift`, `brick`, and `contig`.
+  Shift builds the left and right faces from lanes already loaded.
+  Brick keeps the ends of a step-1 line in those lanes.
+  A blocked brick carries the neighboring tile faces in the same ordered sum.
+  `contig` loads and stores contiguous centers of a prepared run.
+  Ordered adds keep the bits of the decode body.
+- `StencilOptions::steps` repeats one body.
+  Zero and one run a single step.
+  A count from 2 to 64 matches that many one-step calls.
+  Row-major, blocked, and curve-brick layouts keep those steps in a cache tile.
+  The C options field `reserved` carries that count.
+- `rgsafemath_ln_slice` and `rgsafemath_ln_fast_slice`.
+- `rgsafemath_norm2_plain` and `rgsafemath_dot_plain_simd`.
+- `rgsafemath_angle_rad_plain`, `rgsafemath_angle_rad_with_norms`, and
+  `rgsafemath_acute_angle_rad_with_norms`.
+- Optional face-neighbor stencil bodies for grid storage orders.
+  Row-major and blocked interiors use fixed strides.
+  Morton, Hilbert, and Peano read a prepared neighbor table.
+  Pairwise and fused bodies stay separate because they can change bits.
+  A parallel chunk visits only its own lines.
+- Optional memory walks for the plain norm and dot.
+- Optional grid storage orders for scalars and 3-vectors.
+- Optional masked-tail and unguarded length-3 plain norm and dot.
+
+- **Optional IEEE binary128 (`binary128`)** is a software encoding.
+  It has one sign bit and a 15-bit exponent.
+  Its significand is 113 bits.
+  Add, subtract, multiply, divide, square root, and fma are nearest-even.
+  Conversions, text, reductions, and matrix products take the same options.
+  AVX2, AVX-512, and NEON add finite normals of either sign in registers.
+  SSE2 loads and stores each value and adds those normals with the scalar add.
+  On x86_64, a finite normal product stays in an SSE2, AVX2, or AVX-512
+  register.
+  A subnormal product or a special input uses the scalar multiply for that lane.
+  AVX-512 square root normalizes a short subnormal in registers.
+  The other square-root tiers call that scalar root.
+  The integer square root seeds the top 128 bits and repairs that seed.
+  An odd tail stays on the scalar kernel, with no padded thread range.
+  The plain dot and the matrix product use the same correctly rounded fma.
+  On x86_64 with `std`, the column pack needs BMI2 and `k` of at most 1024.
+  Every packed entry is at least 1 and below 2.
+  Other builds and other inputs skip the pack.
+  The C and C++ binary128 compiler type is available on Clang.
+  The unit-binade short dot packs B by columns into panels of 16.
+  Each output keeps one chain along k.
+  An invalid operation returns the positive canonical quiet NaN.
+  A NaN operand keeps its sign and payload.
+  The compiler conversion uses the compiler's 113-bit binary128 type.
+  GCC names that type `__float128` on x86 and `_Float128` elsewhere.
+  Clang names `__float128` where that keyword exists.
+  Clang on aarch64 Linux names `long double`.
+  The float64 kernels stay the default.
+
+
 ### Changed
 - `exact_gemm` with the automatic backend computes most outputs with about twice the working precision.
   A bound for the error certifies that such an output is the exact one, rounded once.
@@ -34,10 +111,112 @@ All notable changes to `rgsafemath` will be documented in this file.
   Rust 1.101 cannot compile the `numpy` crate 0.26 to 0.28 for 64-bit Windows.
 - `crates/rgsafemath-python/Cargo.lock` is tracked, and wheels and source builds of the Python package use it.
 
+- Binary128 square root normalizes a run of short subnormals in AVX-512
+  registers before the same correctly rounded residual.
+- A reproducible binary128 dot whose least bits fit the leading bins is summed
+  exactly. A wider span uses the full bin array.
+  Exponents that fit in one 384-bit window add the exact products with AVX-512
+  IFMA, and those bits match the scalar window.
+  A wide nonnegative dot whose largest product is at least `2^16384` is positive
+  infinity, or the largest finite value toward zero.
+  `share` selects how many elements a worker needs before a split.
+  Zero keeps the built-in floor, so a short slice stays on the caller.
+- On AVX-512, `blue_norm2` keeps Knuth's two-sum for the first 2048 aligned
+  entries.
+  The tail uses one product step when every tail entry is finite and at least
+  `2^-420`.
+  That step also requires every lane sum to dominate twice the largest tail
+  square.
+  The product step matches the two-sum pair, so the certified bits stay.
+  Once a chunk of that tail has failed the proof, the product step stops.
+  That tail then uses Knuth's two-sum once.
+  On AVX2, a square that fits the lane sum uses a fast two-sum.
+  A larger square uses Knuth's two-sum.
+  `dot2` unrolls Knuth's two-sum across 32 entries on AVX-512.
+- Rows narrower than 8 share one SIMD register when at least eight rows are
+  present.
+  `dot2_rows` and `blue_norm2_rows` keep the bits of one certified call per row.
+- `fused_norm_dot_parallel` runs the vector kernel on each chunk.
+  One thread, and a pair shorter than 4096 values, stays on `fused_norm_dot` and
+  keeps its bits.
+  The parallel merge can still differ from one serial pass.
+- A parallel stencil launches only at 65536 stored scalars or more.
+  A threshold of zero is still no floor.
+- Several steps on a row-major grid of at least 4096 by 4096 run inside one
+  cache tile.
+  A blocked grid repeats the one-step body, so that call does not gather each
+  logical row.
+- Batched `atan`, `asin`, `acos`, `erf`, and `erfc` follow the scalar
+  double-double steps on the arguments those functions accept.
+  The 33rd arctangent entry is its own vector class, and so is the `asin` or
+  `acos` ratio that lands on that entry.
+  A nonzero subnormal `erf` argument still uses the scalar function.
+  `erfc` outside `[-26, 26]` does too.
+  Every covered lane keeps the scalar bits.
+- Batched `atan2` sends a uniform sign of finite nonzero `x` through the
+  arctangent slice and adds or subtracts `pi` when `x` is negative.
+  A mixed sign, a zero, or a non-finite value still uses `atan2_certified`.
+- The row-major face-neighbor interior uses dense AVX-512 lanes, including a
+  short tail.
+- A parallel row-major chunk visits only the rows in its range.
+- `StencilTable::Reuse` keeps a prepared table in a four-slot reuse cache.
+  The cache keeps a grid of at most one million cells.
+  `StencilTable::Rebuild` builds a table on every call that needs one.
+  `StencilTable::Rebuild` stays the default.
+  The default row-major strided SIMD body reads its neighbors directly.
+- The optional length-3 header dot checks the top byte of each entry.
+  A maximum in `[0x27, 0x57]` returns the same plain sum as the C ABI.
+  Other inputs keep the existing short path.
+
+
 ### Fixed
+- `Interval::widen` encloses the exact result of one operation also when that result underflowed or overflowed.
+  `widen(1e-200 * 1e-200)` was `[0, 0]` and is `[0, 5e-324]`.
+  `widen(f64::MAX + f64::MAX)` was `[inf, inf]` and is `[f64::MAX, inf]`.
+  A zero that is exact gets the wider interval too, so use `Interval::point` for an exact value.
+- The bounds of `goal_cert_gp_posterior` and `goal_cert_pcg_refine` cover a residual that underflowed to zero.
+  They took it for an exact zero, and could return an interval of zero width beside the true mean.
+- The bound of `comp_clenshaw` covers underflow.
+  It was zero for subnormal coefficients whose value was rounded.
+- The WebAssembly build compiles again.
+  The norm window caps the length at `2^40` in 64 bits.
+- The C++ header test runs on a CPU without AVX or FMA.
+  That test and the later C and C++ linkage units use `-march=x86-64`.
+  That job runs on ubuntu-24.04, whose compiler and C library are baseline.
+- The C++ header caps the norm window at `2^40` in 64 bits.
+  A 32-bit SSE2 unit can include the header again.
+- A wide reproducible binary128 dot uses the full bin array when it drops a
+  product. A dropped tail can have the other sign, cancel, or carry through
+  the kept bits into the round bit.
 - `exact_gemm`, `gemm_dot2`, `ozaki2_gemm` and `blue_norm2_rows` return in a forked child process, such as a worker of `multiprocessing` on Linux.
   A child has no threads in its pool, and 0.13.0 waited for them forever.
 - A parallel loop ends when its rows are done, also while threads of the pool are still asleep.
+
+- The binary128 square root of a short subnormal keeps every significand bit.
+- The blocked stencil zeros only the padding cells of a padded tile.
+- Prepared SIMD stencil runs write every component of an array-of-structures
+  cell.
+- A fused stencil center uses `fma_f64`, so that body builds without `std`.
+- `sqrt`, `abs`, `*` and `/` of a C++ `Interval` with a NaN end return NaN.
+  They dropped the NaN and returned an interval of numbers.
+- `Interval::midpoint` and the C++ `Interval::mid` stay finite for large ends.
+  The C++ comparisons use `mid`, so they order large intervals again.
+- `ErrorClass::rel_bound` uses the full 64-bit count on a 32-bit target.
+  It dropped the high half, and a count of `2^32` had a bound of zero.
+- The backward error of `spd_solve_refine` and `max_rel_residual` of the
+  generalized eigenproblem are zero only for an exact zero residual.
+  They were also zero for a residual that underflowed.
+- The variances of `WelfordState` and the `m2` of `chan_merge` keep a NaN.
+  They turned it into zero.
+- The C++ `sqrt` of an `Interval` below zero is NaN.
+  It was a tiny interval around zero.
+- The C++ `sqrt(dd64)` of infinity is infinity. It was NaN.
+- `mgs2_reorthogonalize` returns NaN for a column with a NaN or an infinity and for every column after it.
+  It returned zero for that column without a warning.
+  It also keeps the direction of a finite column whose norm overflows or is subnormal.
+- `ruiz_equilibrate` returns NaN for a matrix with a NaN or an infinity.
+  It ignored a NaN and returned scales for the other entries.
+
 
 ## [0.13.0] - 2026-12-24
 

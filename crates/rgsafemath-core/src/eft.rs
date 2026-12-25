@@ -818,6 +818,79 @@ pub(crate) fn reduce_lanes16(s: [f64; 16], c: [f64; 16]) -> Sum2 {
     reduce_lanes8(s8, c8)
 }
 
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub(crate) unsafe fn merge_m128_sum2(
+    p0: core::arch::x86_64::__m128d,
+    c0: core::arch::x86_64::__m128d,
+    p1: core::arch::x86_64::__m128d,
+    c1: core::arch::x86_64::__m128d,
+) -> (core::arch::x86_64::__m128d, core::arch::x86_64::__m128d) {
+    use core::arch::x86_64::{_mm_add_pd, _mm_sub_pd};
+    let t = _mm_add_pd(p0, p1);
+    let z = _mm_sub_pd(t, p0);
+    let e = _mm_add_pd(_mm_sub_pd(p0, _mm_sub_pd(t, z)), _mm_sub_pd(p1, z));
+    let c = _mm_add_pd(c0, _mm_add_pd(e, c1));
+    (t, c)
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub(crate) unsafe fn merge_m256_sum2(
+    p0: core::arch::x86_64::__m256d,
+    c0: core::arch::x86_64::__m256d,
+    p1: core::arch::x86_64::__m256d,
+    c1: core::arch::x86_64::__m256d,
+) -> (core::arch::x86_64::__m256d, core::arch::x86_64::__m256d) {
+    use core::arch::x86_64::{_mm256_add_pd, _mm256_sub_pd};
+    let t = _mm256_add_pd(p0, p1);
+    let z = _mm256_sub_pd(t, p0);
+    let e = _mm256_add_pd(_mm256_sub_pd(p0, _mm256_sub_pd(t, z)), _mm256_sub_pd(p1, z));
+    let c = _mm256_add_pd(c0, _mm256_add_pd(e, c1));
+    (t, c)
+}
+
+/// Register reduction of four lanes. The tree is [`reduce_lanes4`].
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub(crate) unsafe fn reduce_m256_sum2(
+    p: core::arch::x86_64::__m256d,
+    c: core::arch::x86_64::__m256d,
+) -> Sum2 {
+    use core::arch::x86_64::{
+        _mm_cvtsd_f64, _mm_permute_pd, _mm256_castpd256_pd128, _mm256_extractf128_pd,
+    };
+    let p_lo = _mm256_castpd256_pd128(p);
+    let c_lo = _mm256_castpd256_pd128(c);
+    let p_hi = _mm256_extractf128_pd(p, 1);
+    let c_hi = _mm256_extractf128_pd(c, 1);
+    let (p2, c2) = merge_m128_sum2(p_lo, c_lo, p_hi, c_hi);
+    let p_swap = _mm_permute_pd(p2, 0b01);
+    let c_swap = _mm_permute_pd(c2, 0b01);
+    let (p1, c1) = merge_m128_sum2(p2, c2, p_swap, c_swap);
+    Sum2::from_parts(_mm_cvtsd_f64(p1), _mm_cvtsd_f64(c1))
+}
+
+/// Register reduction of eight lanes. The tree is [`reduce_lanes8`].
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(unsafe_op_in_unsafe_fn)]
+pub(crate) unsafe fn reduce_m512_sum2(
+    p: core::arch::x86_64::__m512d,
+    c: core::arch::x86_64::__m512d,
+) -> Sum2 {
+    use core::arch::x86_64::{_mm512_castpd512_pd256, _mm512_extractf64x4_pd};
+    let p_lo = _mm512_castpd512_pd256(p);
+    let c_lo = _mm512_castpd512_pd256(c);
+    let p_hi = _mm512_extractf64x4_pd(p, 1);
+    let c_hi = _mm512_extractf64x4_pd(c, 1);
+    let (p4, c4) = merge_m256_sum2(p_lo, c_lo, p_hi, c_hi);
+    reduce_m256_sum2(p4, c4)
+}
+
 /// SIMD-accelerated, cross-architecture bit-exact Ogita--Rump--Oishi `Sum2`.
 ///
 /// Uses a single length-indexed lane topology (`1` for `n < 8`, `8` for
@@ -847,31 +920,60 @@ pub fn sum2(values: &[f64]) -> f64 {
     sum2_canonical_scalar(values)
 }
 
+/// Instruction sets resolved once for the life of the process.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+pub(crate) struct IsaFlags {
+    pub avx512f: bool,
+    pub avx2: bool,
+    pub fma: bool,
+}
+
+/// The ISA bits of this process. Later calls do not repeat feature detection.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+pub(crate) fn isa_flags() -> IsaFlags {
+    use std::sync::OnceLock;
+    static FLAGS: OnceLock<IsaFlags> = OnceLock::new();
+    *FLAGS.get_or_init(|| IsaFlags {
+        avx512f: std::is_x86_feature_detected!("avx512f"),
+        avx2: std::is_x86_feature_detected!("avx2"),
+        fma: std::is_x86_feature_detected!("fma"),
+    })
+}
+
 /// SIMD-accelerated, cross-architecture bit-exact Ogita--Rump--Oishi `Dot2`.
 ///
 /// Uses a single length-indexed lane topology (`1` for `n < 8`, `8` for
 /// `8 <= n < 16`, `16` for `n >= 16`) with an identical binary [`Sum2::merge`]
 /// tree and IEEE-754 FMA product splitting across AVX-512F, AVX2+FMA, AArch64
 /// NEON, scalar FMA, and `no_std`.
-#[inline]
+#[inline(always)]
 pub fn dot2(x: &[f64], y: &[f64]) -> f64 {
     assert_eq!(x.len(), y.len(), "dot2: slice lengths differ");
     if x.len() < 8 {
         return dot2_seq(x, y);
     }
+    dot2_wide(x, y)
+}
+
+/// The wide kernels reserve a large frame. Keeping that frame in its own
+/// function leaves the length-3 call on `dot2_seq`.
+#[inline(never)]
+fn dot2_wide(x: &[f64], y: &[f64]) -> f64 {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx512f") {
-            // Safety: runtime check confirmed AVX-512F (includes FMA).
+        let isa = isa_flags();
+        if isa.avx512f {
+            // Safety: the cached check confirmed AVX-512F (includes FMA).
             return unsafe { dot2_avx512(x, y) };
         }
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            // Safety: runtime check confirmed AVX2 + FMA.
+        if isa.avx2 && isa.fma {
+            // Safety: the cached check confirmed AVX2 + FMA.
             return unsafe { dot2_avx2_fma(x, y) };
         }
         #[cfg(not(target_feature = "fma"))]
-        if std::is_x86_feature_detected!("fma") {
-            // Safety: runtime check confirmed FMA.
+        if isa.fma {
+            // Safety: the cached check confirmed FMA.
             return unsafe { dot2_canonical_fma(x, y) };
         }
     }
@@ -1061,7 +1163,7 @@ unsafe fn dot2_canonical_fma(x: &[f64], y: &[f64]) -> f64 {
 #[target_feature(enable = "avx2")]
 unsafe fn sum2_avx2(values: &[f64]) -> f64 {
     use core::arch::x86_64::{
-        __m256d, _mm256_add_pd, _mm256_loadu_pd, _mm256_setzero_pd, _mm256_storeu_pd, _mm256_sub_pd,
+        __m256d, _mm256_add_pd, _mm256_loadu_pd, _mm256_setzero_pd, _mm256_sub_pd,
     };
 
     #[inline(always)]
@@ -1144,14 +1246,7 @@ unsafe fn sum2_avx2(values: &[f64]) -> f64 {
     // Canonical merge: lanes 0..4 <- 4..8.
     unsafe { merge_vec(&mut s0, &mut c0, s1, c1) };
 
-    let mut sa = [0.0_f64; 4];
-    let mut ca = [0.0_f64; 4];
-    unsafe {
-        _mm256_storeu_pd(sa.as_mut_ptr(), s0);
-        _mm256_storeu_pd(ca.as_mut_ptr(), c0);
-    }
-
-    let mut acc = reduce_lanes4(sa, ca);
+    let mut acc = unsafe { reduce_m256_sum2(s0, c0) };
     while i < n {
         acc.add(unsafe { *ptr.add(i) });
         i += 1;
@@ -1163,7 +1258,7 @@ unsafe fn sum2_avx2(values: &[f64]) -> f64 {
 #[target_feature(enable = "avx512f")]
 unsafe fn sum2_avx512(values: &[f64]) -> f64 {
     use core::arch::x86_64::{
-        __m512d, _mm512_add_pd, _mm512_loadu_pd, _mm512_setzero_pd, _mm512_storeu_pd, _mm512_sub_pd,
+        __m512d, _mm512_add_pd, _mm512_loadu_pd, _mm512_setzero_pd, _mm512_sub_pd,
     };
 
     #[inline(always)]
@@ -1213,14 +1308,7 @@ unsafe fn sum2_avx512(values: &[f64]) -> f64 {
         i = 8;
     }
 
-    let mut sa = [0.0_f64; 8];
-    let mut ca = [0.0_f64; 8];
-    unsafe {
-        _mm512_storeu_pd(sa.as_mut_ptr(), s0);
-        _mm512_storeu_pd(ca.as_mut_ptr(), c0);
-    }
-
-    let mut acc = reduce_lanes8(sa, ca);
+    let mut acc = unsafe { reduce_m512_sum2(s0, c0) };
     while i < n {
         acc.add(unsafe { *ptr.add(i) });
         i += 1;
@@ -1228,12 +1316,91 @@ unsafe fn sum2_avx512(values: &[f64]) -> f64 {
     acc.value()
 }
 
+/// Products of a 1..7 element tail, computed in AVX-512 lanes.
+///
+/// The certified dot keeps the scalar product for this tail. The helper stays
+/// for the bit comparison below.
+#[cfg(all(test, feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn tail_products_dot512(
+    px: *const f64,
+    py: *const f64,
+    start: usize,
+    n: usize,
+) -> ([f64; 8], [f64; 8]) {
+    use core::arch::x86_64::{
+        _mm512_fmsub_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_storeu_pd,
+    };
+    let rem = n - start;
+    let mask = (1u8 << rem) - 1;
+    let a = _mm512_maskz_loadu_pd(mask, px.add(start));
+    let b = _mm512_maskz_loadu_pd(mask, py.add(start));
+    let h = _mm512_mul_pd(a, b);
+    let r = _mm512_fmsub_pd(a, b, h);
+    let mut hs = [0.0_f64; 8];
+    let mut rs = [0.0_f64; 8];
+    _mm512_storeu_pd(hs.as_mut_ptr(), h);
+    _mm512_storeu_pd(rs.as_mut_ptr(), r);
+    (hs, rs)
+}
+
+/// Products of a 1..7 element tail, computed in AVX2 lanes.
+///
+/// The certified dot keeps the scalar product for this tail. The helper stays
+/// for the bit comparison below.
+#[cfg(all(test, feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn tail_products_dot256(
+    px: *const f64,
+    py: *const f64,
+    start: usize,
+    n: usize,
+) -> ([f64; 8], [f64; 8]) {
+    use core::arch::x86_64::{
+        _mm256_fmsub_pd, _mm256_loadu_si256, _mm256_maskload_pd, _mm256_mul_pd, _mm256_storeu_pd,
+    };
+    let rem = n - start;
+    let mut hs = [0.0_f64; 8];
+    let mut rs = [0.0_f64; 8];
+    let first = rem.min(4);
+    if first > 0 {
+        let mut bits = [0_i64; 4];
+        for slot in &mut bits[..first] {
+            *slot = -1;
+        }
+        let mask = _mm256_loadu_si256(bits.as_ptr().cast());
+        let a = _mm256_maskload_pd(px.add(start), mask);
+        let b = _mm256_maskload_pd(py.add(start), mask);
+        let h = _mm256_mul_pd(a, b);
+        let r = _mm256_fmsub_pd(a, b, h);
+        _mm256_storeu_pd(hs.as_mut_ptr(), h);
+        _mm256_storeu_pd(rs.as_mut_ptr(), r);
+    }
+    if rem > 4 {
+        let second = rem - 4;
+        let mut bits = [0_i64; 4];
+        for slot in &mut bits[..second] {
+            *slot = -1;
+        }
+        let mask = _mm256_loadu_si256(bits.as_ptr().cast());
+        let a = _mm256_maskload_pd(px.add(start + 4), mask);
+        let b = _mm256_maskload_pd(py.add(start + 4), mask);
+        let h = _mm256_mul_pd(a, b);
+        let r = _mm256_fmsub_pd(a, b, h);
+        _mm256_storeu_pd(hs.as_mut_ptr().add(4), h);
+        _mm256_storeu_pd(rs.as_mut_ptr().add(4), r);
+    }
+    (hs, rs)
+}
+
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot2_avx2_fma(x: &[f64], y: &[f64]) -> f64 {
     use core::arch::x86_64::{
         __m256d, _mm256_add_pd, _mm256_fmsub_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_setzero_pd,
-        _mm256_storeu_pd, _mm256_sub_pd,
+        _mm256_sub_pd,
     };
 
     #[inline(always)]
@@ -1323,16 +1490,10 @@ unsafe fn dot2_avx2_fma(x: &[f64], y: &[f64]) -> f64 {
 
     unsafe { merge_vec(&mut p0, &mut c0, p1, c1) };
 
-    let mut pa = [0.0_f64; 4];
-    let mut ca = [0.0_f64; 4];
-    unsafe {
-        _mm256_storeu_pd(pa.as_mut_ptr(), p0);
-        _mm256_storeu_pd(ca.as_mut_ptr(), c0);
-    }
-
-    let acc = reduce_lanes4(pa, ca);
+    let acc = unsafe { reduce_m256_sum2(p0, c0) };
     let mut sum = acc.raw_sum();
     let mut comp = acc.raw_comp();
+    // The tail is the previous scalar product. A vector fold of these lanes was slower.
     while i < n {
         let a = unsafe { *px.add(i) };
         let b = unsafe { *py.add(i) };
@@ -1351,7 +1512,7 @@ unsafe fn dot2_avx2_fma(x: &[f64], y: &[f64]) -> f64 {
 unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
     use core::arch::x86_64::{
         __m512d, _mm512_add_pd, _mm512_fmsub_pd, _mm512_loadu_pd, _mm512_mul_pd, _mm512_setzero_pd,
-        _mm512_storeu_pd, _mm512_sub_pd,
+        _mm512_sub_pd,
     };
 
     #[inline(always)]
@@ -1377,6 +1538,23 @@ unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
     if n >= 16 {
         let mut p1 = _mm512_setzero_pd();
         let mut c1 = _mm512_setzero_pd();
+        while i + 32 <= n {
+            let a0 = unsafe { _mm512_loadu_pd(px.add(i)) };
+            let b0 = unsafe { _mm512_loadu_pd(py.add(i)) };
+            let a1 = unsafe { _mm512_loadu_pd(px.add(i + 8)) };
+            let b1 = unsafe { _mm512_loadu_pd(py.add(i + 8)) };
+            let a2 = unsafe { _mm512_loadu_pd(px.add(i + 16)) };
+            let b2 = unsafe { _mm512_loadu_pd(py.add(i + 16)) };
+            let a3 = unsafe { _mm512_loadu_pd(px.add(i + 24)) };
+            let b3 = unsafe { _mm512_loadu_pd(py.add(i + 24)) };
+            unsafe {
+                dot2_step(&mut p0, &mut c0, a0, b0);
+                dot2_step(&mut p1, &mut c1, a1, b1);
+                dot2_step(&mut p0, &mut c0, a2, b2);
+                dot2_step(&mut p1, &mut c1, a3, b3);
+            }
+            i += 32;
+        }
         while i + 16 <= n {
             let a0 = unsafe { _mm512_loadu_pd(px.add(i)) };
             let b0 = unsafe { _mm512_loadu_pd(py.add(i)) };
@@ -1406,16 +1584,10 @@ unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
         i = 8;
     }
 
-    let mut pa = [0.0_f64; 8];
-    let mut ca = [0.0_f64; 8];
-    unsafe {
-        _mm512_storeu_pd(pa.as_mut_ptr(), p0);
-        _mm512_storeu_pd(ca.as_mut_ptr(), c0);
-    }
-
-    let acc = reduce_lanes8(pa, ca);
+    let acc = unsafe { reduce_m512_sum2(p0, c0) };
     let mut sum = acc.raw_sum();
     let mut comp = acc.raw_comp();
+    // The tail is the previous scalar product. A vector fold of these lanes was slower.
     while i < n {
         let a = unsafe { *px.add(i) };
         let b = unsafe { *py.add(i) };
@@ -2138,6 +2310,26 @@ mod tests {
     }
 
     #[test]
+    fn fast_two_sum_matches_two_sum_when_the_sum_dominates() {
+        let pairs = [
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (1.0, 0.5),
+            (1.0, -0.5),
+            (4.0, -4.0),
+            (1.0e20, -3.25),
+            (1.0e-20, 1.0e-30),
+            (8.0, 0.0),
+        ];
+        for (a, b) in pairs {
+            let (s, e) = two_sum(a, b);
+            let (fs, fe) = fast_two_sum(a, b);
+            assert_eq!(fs.to_bits(), s.to_bits(), "{a} {b}");
+            assert_eq!(fe.to_bits(), e.to_bits(), "{a} {b}");
+        }
+    }
+
+    #[test]
     fn simd_sum2_matches_exact_across_lengths() {
         for n in [0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 127, 257] {
             let mut v = vec![0.0; n];
@@ -2149,6 +2341,118 @@ mod tests {
                 assert_eq!(sum2_seq(&v), 3.75, "seq failed at n={n}");
             } else {
                 assert_eq!(sum2(&v), 0.0);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[test]
+    fn register_lane_merge_matches_the_array_tree() {
+        let s = [1.0, -2.0, 3.5, 1.0e-20, 4.0, -8.0, 0.125, 9.0];
+        let c = [1.0e-16, -1.0e-18, 0.0, 2.0, -3.0, 1.0e-12, 0.5, -0.25];
+        let scalar = reduce_lanes8(s, c);
+        if std::is_x86_feature_detected!("avx512f") {
+            let got = unsafe {
+                use core::arch::x86_64::_mm512_loadu_pd;
+                let ps = _mm512_loadu_pd(s.as_ptr());
+                let cs = _mm512_loadu_pd(c.as_ptr());
+                super::reduce_m512_sum2(ps, cs)
+            };
+            assert_eq!(got.raw_sum().to_bits(), scalar.raw_sum().to_bits());
+            assert_eq!(got.raw_comp().to_bits(), scalar.raw_comp().to_bits());
+        }
+        if std::is_x86_feature_detected!("avx") {
+            let s4 = [s[0], s[1], s[2], s[3]];
+            let c4 = [c[0], c[1], c[2], c[3]];
+            let scalar4 = reduce_lanes4(s4, c4);
+            let got4 = unsafe {
+                use core::arch::x86_64::_mm256_loadu_pd;
+                let ps = _mm256_loadu_pd(s4.as_ptr());
+                let cs = _mm256_loadu_pd(c4.as_ptr());
+                super::reduce_m256_sum2(ps, cs)
+            };
+            assert_eq!(got4.raw_sum().to_bits(), scalar4.raw_sum().to_bits());
+            assert_eq!(got4.raw_comp().to_bits(), scalar4.raw_comp().to_bits());
+        }
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[test]
+    fn unrolled_dot_matches_the_lane_sum() {
+        if !super::isa_flags().avx512f {
+            return;
+        }
+        let check = |x: &[f64], y: &[f64]| {
+            let n = x.len();
+            let mut lanes = [Sum2::new(); 16];
+            let mut i = 0usize;
+            while i + 16 <= n {
+                for k in 0..16 {
+                    lanes[k].add_prod(x[i + k], y[i + k]);
+                }
+                i += 16;
+            }
+            let sums = lanes.map(|lane| lane.raw_sum());
+            let comps = lanes.map(|lane| lane.raw_comp());
+            let mut acc = super::reduce_lanes16(sums, comps);
+            while i < n {
+                acc.add_prod(x[i], y[i]);
+                i += 1;
+            }
+            assert_eq!(
+                super::dot2(x, y).to_bits(),
+                acc.value().to_bits(),
+                "n={}",
+                x.len()
+            );
+        };
+        let n = 100_000usize;
+        let x: Vec<f64> = (0..n).map(|i| 0.1 + (i % 97) as f64 * 0.01).collect();
+        let y: Vec<f64> = (0..n).map(|i| 0.2 + (i % 89) as f64 * 0.01).collect();
+        check(&x, &y);
+        check(&x[..4096], &y[..4096]);
+        let mut xm = x.clone();
+        let mut ym = y.clone();
+        for i in 0..n {
+            if i % 3 == 0 {
+                xm[i] = -xm[i];
+            }
+            if i % 5 == 0 {
+                ym[i] = -ym[i];
+            }
+        }
+        check(&xm, &ym);
+        xm[20] = 0.0;
+        ym[21] = -0.0;
+        xm[4000] = f64::from_bits(1);
+        check(&xm, &ym);
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[test]
+    fn tail_products_match_scalar_fma_bits() {
+        #[target_feature(enable = "fma")]
+        unsafe fn scalar_hr(a: f64, b: f64) -> (f64, f64) {
+            let h = a * b;
+            let r = a.mul_add(b, -h);
+            (h, r)
+        }
+        let xs = [1.0, -0.0, f64::NAN, f64::INFINITY, 1.0e-320, 1.0e308, -2.5];
+        let ys = [2.0, 0.0, 3.0, f64::NEG_INFINITY, 1.0e-10, 1.0e-10, f64::NAN];
+        if std::is_x86_feature_detected!("avx512f") {
+            let (hs, rs) = unsafe { super::tail_products_dot512(xs.as_ptr(), ys.as_ptr(), 0, 7) };
+            for k in 0..7 {
+                let (h, r) = unsafe { scalar_hr(xs[k], ys[k]) };
+                assert_eq!(hs[k].to_bits(), h.to_bits(), "h512 {k}");
+                assert_eq!(rs[k].to_bits(), r.to_bits(), "r512 {k}");
+            }
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            let (hs, rs) = unsafe { super::tail_products_dot256(xs.as_ptr(), ys.as_ptr(), 0, 7) };
+            for k in 0..7 {
+                let (h, r) = unsafe { scalar_hr(xs[k], ys[k]) };
+                assert_eq!(hs[k].to_bits(), h.to_bits(), "h256 {k}");
+                assert_eq!(rs[k].to_bits(), r.to_bits(), "r256 {k}");
             }
         }
     }

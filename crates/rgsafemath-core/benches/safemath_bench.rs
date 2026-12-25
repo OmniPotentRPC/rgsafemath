@@ -7,9 +7,9 @@ use rgsafemath_core::{
     erf_certified, erfc_certified, erfcx_certified, erfcx_certified_slice, exp_certified,
     exp_certified_slice, expm1_certified, gemm_dot2, gram_upper_f64, gram_upper_f64_simd,
     gram_upper_ozaki_ii, gram_upper_u64, lambert_w0_certified, lambert_wm1_certified, ln_certified,
-    log_sum_exp_certified, ozaki2_gemm, phi1_certified, phi1_certified_slice, phi2_certified,
-    phi2_certified_slice, repro_dot, repro_sum, sinpi_certified, sinpi_certified_slice, sum_plain,
-    sum2, sum2_seq,
+    ln_certified_slice, ln_fast, ln_fast_slice, log_sum_exp_certified, ozaki2_gemm, phi1_certified,
+    phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot, repro_sum,
+    sinpi_certified, sinpi_certified_slice, sum_plain, sum2, sum2_seq,
 };
 use std::hint::black_box;
 
@@ -117,6 +117,22 @@ fn bench_gram_and_elem(c: &mut Criterion) {
             }
             s
         })
+    });
+    let mut out_ln = vec![0.0_f64; xs.len()];
+    group.bench_function("ln_certified_slice_1024", |b| {
+        b.iter(|| ln_certified_slice(black_box(&xs), black_box(&mut out_ln)))
+    });
+    group.bench_function("ln_fast_1024", |b| {
+        b.iter(|| {
+            let mut s = 0.0;
+            for &x in black_box(&xs) {
+                s += ln_fast(x);
+            }
+            s
+        })
+    });
+    group.bench_function("ln_fast_slice_1024", |b| {
+        b.iter(|| ln_fast_slice(black_box(&xs), black_box(&mut out_ln)))
     });
     group.bench_function("std_ln_1024", |b| {
         b.iter(|| {

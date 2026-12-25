@@ -34,6 +34,42 @@ static bool threw_gev(Fn fn, bool runtime) {
     return false;
 }
 
+static int check_binary128_short_sqrt() {
+    rgsafemath_binary128_t in[4] = {
+        {3, 0},
+        {1, 0x10000ULL},
+        {1, 0},
+        {0, 0x4001000000000000ULL},
+    };
+    const uint64_t near_lo[4] = {0xa73b25742d7078b8ULL, 0x80000000ULL, 0, 0};
+    const uint64_t near_hi[4] = {
+        0x1fc8bb67ae8584caULL, 0x1ff0000000000000ULL, 0x1fc8000000000000ULL, 0x4000000000000000ULL,
+    };
+    const uint64_t tz_lo[4] = {0xa73b25742d7078b8ULL, 0x7fffffffULL, 0, 0};
+    const uint64_t tz_hi[4] = {
+        0x1fc8bb67ae8584caULL, 0x1ff0000000000000ULL, 0x1fc8000000000000ULL, 0x4000000000000000ULL,
+    };
+    for (int i = 0; i < 4; ++i) {
+        rgsafemath_binary128_t got{};
+        CHECK(rgsafemath_binary128_sqrt(&in[i], &got) == RGSAFEMATH_OK);
+        CHECK(got.lo == near_lo[i] && got.hi == near_hi[i]);
+    }
+    rgsafemath_binary128_t out[4]{};
+    CHECK(rgsafemath_binary128_sqrt_slice(in, out, 4, nullptr) == RGSAFEMATH_OK);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(out[i].lo == near_lo[i] && out[i].hi == near_hi[i]);
+    }
+    rgsafemath_binary128_opts_t opts{};
+    opts.arith = 2;
+    opts.threads = 4;
+    opts.tier = 1;
+    CHECK(rgsafemath_binary128_sqrt_slice(in, out, 4, &opts) == RGSAFEMATH_OK);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(out[i].lo == tz_lo[i] && out[i].hi == tz_hi[i]);
+    }
+    return EXIT_SUCCESS;
+}
+
 int main() {
     CHECK(rgsafemath::verify_no_fp_contraction());
 
@@ -89,6 +125,36 @@ int main() {
     CHECK(std::fabs(static_cast<double>(s2 * s2 - rgsafemath::dd64(2.0))) < 1e-30);
     const rgsafemath::Interval iv = rgsafemath::Interval(1.0) / rgsafemath::Interval(3.0);
     CHECK(iv.lo < 1.0 / 3.0 && iv.hi > 1.0 / 3.0);
+    {
+        using rgsafemath::Interval;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const auto all_nan = [](const Interval &v) { return std::isnan(v.lo) && std::isnan(v.hi); };
+        for (const Interval &bad : {Interval(nan), Interval(1.0, nan), Interval(nan, 1.0), Interval(-inf, nan)}) {
+            CHECK(all_nan(sqrt(bad)));
+            CHECK(all_nan(abs(bad)));
+            CHECK(all_nan(bad * Interval(2.0, 3.0)));
+            CHECK(all_nan(Interval(2.0, 3.0) * bad));
+            CHECK(all_nan(bad / Interval(-1.0, 1.0)));
+            CHECK(all_nan(Interval(2.0, 3.0) / bad));
+        }
+        using rgsafemath::dd64;
+        const dd64 top = sqrt(dd64(inf));
+        CHECK(top.hi == inf && top.lo == 0.0 && !isnan(top));
+        CHECK(isnan(sqrt(dd64(-inf))) && isnan(sqrt(dd64(nan))) && isnan(sqrt(dd64(inf, nan))));
+        CHECK(isfinite(sqrt(dd64(std::numeric_limits<double>::max()))));
+        const Interval root = sqrt(Interval(4.0, 9.0));
+        CHECK(root.lo < 2.0 && root.lo > 1.999 && root.hi > 3.0 && root.hi < 3.001);
+        CHECK(sqrt(Interval(-1.0, 4.0)).contains(0.0));
+        CHECK(sqrt(Interval(-1.0, 0.0)).contains(0.0));
+        CHECK(sqrt(Interval(-1.0, -0.0)).contains(0.0));
+        CHECK(all_nan(sqrt(Interval(-2.0, -1.0))));
+        CHECK(all_nan(sqrt(Interval(-inf, -5e-324))));
+        CHECK(Interval(1.7e308, 1.75e308).mid() == 1.725e308);
+        CHECK(Interval(-1.75e308, -1.7e308).mid() == -1.725e308);
+        CHECK(Interval(5e-324, 5e-324).mid() == 5e-324);
+        CHECK(Interval(1.7e308, 1.71e308) < Interval(1.75e308, 1.76e308));
+    }
 
     // v0.3.0: f16/bf16 & zero-copy DLPack DLTensor dispatch
     std::vector<uint16_t> f16_max(100, rgsafemath_f64_to_f16(65504.0));
@@ -166,6 +232,65 @@ int main() {
             rgsafemath::cospi_certified_slice(in, out);
         });
     CHECK(exp_ok);
+    const std::vector<double> ln_in = {1.0e-300, 0.5, 1.0, std::exp(1.0), 2.0, 1.0e20};
+    std::vector<double> ln_out(ln_in.size());
+    rgsafemath::ln_certified_slice(ln_in.data(), ln_out.data(), 3);
+    for (std::size_t i = 0; i < 3; ++i) {
+        const double ref = rgsafemath::ln_certified(ln_in[i]);
+        std::uint64_t got_bits = 0;
+        std::uint64_t ref_bits = 0;
+        std::memcpy(&got_bits, &ln_out[i], sizeof(got_bits));
+        std::memcpy(&ref_bits, &ref, sizeof(ref_bits));
+        CHECK(got_bits == ref_bits);
+    }
+    rgsafemath::ln_certified_slice(ln_in, ln_out);
+    for (std::size_t i = 0; i < ln_in.size(); ++i) {
+        const double ref = rgsafemath::ln_certified(ln_in[i]);
+        std::uint64_t got_bits = 0;
+        std::uint64_t ref_bits = 0;
+        std::memcpy(&got_bits, &ln_out[i], sizeof(got_bits));
+        std::memcpy(&ref_bits, &ref, sizeof(ref_bits));
+        CHECK(got_bits == ref_bits);
+    }
+    auto null_ln_throws = [](const double *xs, double *out, std::size_t n) {
+        try {
+            rgsafemath::ln_certified_slice(xs, out, n);
+        } catch (const std::invalid_argument &) {
+            return true;
+        }
+        return false;
+    };
+    double ln_slot = 0.0;
+    CHECK(null_ln_throws(nullptr, &ln_slot, 1));
+    CHECK(null_ln_throws(ln_in.data(), nullptr, 1));
+    CHECK(null_ln_throws(nullptr, &ln_slot, 2));
+    CHECK(null_ln_throws(ln_in.data(), nullptr, 2));
+    CHECK(null_ln_throws(nullptr, &ln_slot, 3));
+    CHECK(null_ln_throws(ln_in.data(), nullptr, 3));
+    CHECK(null_ln_throws(nullptr, nullptr, 3));
+    rgsafemath::ln_certified_slice(nullptr, nullptr, 0);
+    {
+        alignas(double) unsigned char ln_bx[8 * 4 + 8];
+        alignas(double) unsigned char ln_by[8 * 4 + 8];
+        double ln_vals[4] = {1.0, 0.5, 2.0, 3.0};
+        std::memcpy(ln_bx + 4, ln_vals, sizeof ln_vals);
+        std::memcpy(ln_by + 4, ln_vals, sizeof ln_vals);
+        const double *ln_ux = reinterpret_cast<const double *>(ln_bx + 4);
+        double *ln_uy = reinterpret_cast<double *>(ln_by + 4);
+        for (std::size_t n = 1; n <= 4; ++n) {
+            CHECK(null_ln_throws(ln_ux, ln_out.data(), n));
+            CHECK(null_ln_throws(ln_in.data(), ln_uy, n));
+        }
+    }
+    rgsafemath::ln_fast_slice(ln_in, ln_out);
+    for (std::size_t i = 0; i < ln_in.size(); ++i) {
+        const double ref = rgsafemath::ln_fast(ln_in[i]);
+        std::uint64_t got_bits = 0;
+        std::uint64_t ref_bits = 0;
+        std::memcpy(&got_bits, &ln_out[i], sizeof(got_bits));
+        std::memcpy(&ref_bits, &ref, sizeof(ref_bits));
+        CHECK(got_bits == ref_bits);
+    }
     CHECK(erfcx_ok);
     CHECK(erfcx_deriv_ok);
     CHECK(rgsafemath::erfcx_deriv_certified(0.0) == -1.1283791670955126);
@@ -209,6 +334,16 @@ int main() {
     CHECK(std::fabs((tiny_ang - theta) / theta) < 1e-12);
     const double acute = rgsafemath::acute_angle_rad(tiny_x, tiny_anti);
     CHECK(std::fabs((acute - theta) / theta) < 1e-12);
+    const std::vector<double> obtuse_y = {-1.0, 1.0e-8};
+    const std::vector<double> obtuse_x = {1.0, 0.0};
+    const auto acute_both = rgsafemath::acute_angle_rad_with_norms(obtuse_x, obtuse_y);
+    const double acute_ref = rgsafemath::acute_angle_rad(obtuse_x, obtuse_y);
+    const double nx_ref = rgsafemath::blue_norm2(obtuse_x);
+    const double ny_ref = rgsafemath::blue_norm2(obtuse_y);
+    CHECK(std::memcmp(&acute_both.angle, &acute_ref, sizeof(double)) == 0);
+    CHECK(std::memcmp(&acute_both.norm_x, &nx_ref, sizeof(double)) == 0);
+    CHECK(std::memcmp(&acute_both.norm_y, &ny_ref, sizeof(double)) == 0);
+    CHECK(acute_both.angle <= std::acos(-1.0) * 0.5);
 
     const double t1 = 1.0e-11;
     const double t2 = 0.7;
@@ -287,6 +422,12 @@ int main() {
         1.0, 0.0, 0.0, lauchli_eps,
     };
     CHECK(rgsafemath::mgs2_reorthogonalize(q, 4, 3) == 3);
+    std::vector<double> q_bad = {3.0, 4.0, std::numeric_limits<double>::quiet_NaN(), 1.0, 0.0, 1.0};
+    CHECK(rgsafemath::mgs2_reorthogonalize(q_bad, 2, 3) == 1);
+    CHECK(q_bad[0] == 3.0 * (1.0 / 5.0) && q_bad[1] == 4.0 * (1.0 / 5.0));
+    for (std::size_t i = 2; i < 6; ++i) {
+        CHECK(std::isnan(q_bad[i]));
+    }
     for (std::size_t i = 0; i < 3; ++i) {
         for (std::size_t j = 0; j < 3; ++j) {
             double d = 0.0;
@@ -441,6 +582,12 @@ int main() {
     std::vector<double> ruiz = {1.0e4, 1.0e-4, 1.0, 1.0e-4, 1.0e-4, 1.0e-2, 1.0, 1.0e-2, 1.0e4};
     const std::vector<double> ruiz_orig = ruiz;
     std::vector<double> dr(3), dc(3);
+    std::vector<double> ruiz_bad = ruiz;
+    ruiz_bad[5] = std::numeric_limits<double>::quiet_NaN();
+    rgsafemath::ruiz_equilibrate(ruiz_bad, 3, 3, 50, 1.0e-12, dr, dc);
+    for (std::size_t i = 0; i < 9; ++i) {
+        CHECK(std::isnan(ruiz_bad[i]) && std::isnan(dr[i % 3]) && std::isnan(dc[i % 3]));
+    }
     rgsafemath::ruiz_equilibrate(ruiz, 3, 3, 50, 1.0e-12, dr, dc);
     for (std::size_t i = 0; i < 3; ++i) {
         double rmax = 0.0;
@@ -796,6 +943,272 @@ int main() {
         CHECK(SpdFactor(ones, 2, SpdFactor::row_major, 3.0).lower(SpdFactor::row_major)[0] == 2.0);
         CHECK(rgsafemath::proves_positive_definite(a, 2, SpdFactor::row_major, -2.0));
         CHECK(!rgsafemath::proves_positive_definite(ones, 2, SpdFactor::row_major));
+    }
+
+    // Length 8 of the optional header follows the same association as the
+    // optional C ABI. These inputs separate the SSE tree from AVX2 and from
+    // the scalar four-chain, and the SSE tree matches AVX-512.
+    {
+        const double x8[8] = {
+            -0.89050070147787241, -0.19706124735332486, -0.24747139620814096,
+            -0.60583536831341878, -0.19239370738378248, -0.58882869027975149,
+            0.35073375255657235,  -0.893802692668209};
+        const double y8[8] = {
+            0.66548417066322552,  0.29606331225144644,  0.35898514166024209,
+            -0.99381731651729444, -0.023394032388531882, 0.90756146908720203,
+            -0.39127844861433991, -0.51291343204765827};
+        const double hn = rgsafemath::norm2_plain(x8, 8);
+        const double an = rgsafemath_norm2_plain(x8, 8);
+        CHECK(std::memcmp(&hn, &an, sizeof(double)) == 0);
+        const double hd = rgsafemath::dot_plain_simd(x8, y8, 8);
+        const double ad = rgsafemath_dot_plain_simd(x8, y8, 8);
+        CHECK(std::memcmp(&hd, &ad, sizeof(double)) == 0);
+        double x9[9];
+        double y9[9];
+        std::memcpy(x9, x8, sizeof x8);
+        std::memcpy(y9, y8, sizeof y8);
+        x9[8] = 0.25;
+        y9[8] = -0.5;
+        const double hn9 = rgsafemath::norm2_plain(x9, 9);
+        const double an9 = rgsafemath_norm2_plain(x9, 9);
+        CHECK(std::memcmp(&hn9, &an9, sizeof(double)) == 0);
+        const double hd9 = rgsafemath::dot_plain_simd(x9, y9, 9);
+        const double ad9 = rgsafemath_dot_plain_simd(x9, y9, 9);
+        CHECK(std::memcmp(&hd9, &ad9, sizeof(double)) == 0);
+    }
+
+    // The length-3 optional dot starts at +0, as the optional C ABI does.
+    {
+        const double xz[3] = {-0.0, -0.0, -0.0};
+        const double yz[3] = {1.0, 1.0, 1.0};
+        const double hd = rgsafemath::dot_plain_simd(xz, yz, 3);
+        const double ad = rgsafemath_dot_plain_simd(xz, yz, 3);
+        CHECK(std::memcmp(&hd, &ad, sizeof(double)) == 0);
+        CHECK(!std::signbit(hd));
+    }
+
+    // Length 3 inside the top-byte band matches the optional C ABI.
+    // 2^390 is inside the old magnitude band and outside that byte range.
+    {
+        const double x[3] = {1.0, 2.0, 3.0};
+        const double y[3] = {4.0, 5.0, 6.0};
+        const double hd = rgsafemath::dot_plain_simd(x, y, 3);
+        const double ad = rgsafemath_dot_plain_simd(x, y, 3);
+        CHECK(std::memcmp(&hd, &ad, sizeof(double)) == 0);
+        volatile std::size_t vn = 3;
+        const std::size_t n = vn;
+        const double hr = rgsafemath::dot_plain_simd(x, y, n);
+        CHECK(std::memcmp(&hr, &ad, sizeof(double)) == 0);
+        const double hi = std::ldexp(1.0, 384);
+        const double xh[3] = {hi, 0.5, -0.25};
+        const double yh[3] = {std::ldexp(1.0, -2), 4.0, 8.0};
+        const double hh = rgsafemath::dot_plain_simd(xh, yh, 3);
+        const double ah = rgsafemath_dot_plain_simd(xh, yh, 3);
+        CHECK(std::memcmp(&hh, &ah, sizeof(double)) == 0);
+        const double edge = std::ldexp(1.0, 390);
+        const double xe[3] = {edge, 1.0, 0.0};
+        const double ye[3] = {std::ldexp(1.0, -10), 2.0, 3.0};
+        const double he = rgsafemath::dot_plain_simd(xe, ye, 3);
+        const double ae = rgsafemath_dot_plain_simd(xe, ye, 3);
+        CHECK(std::memcmp(&he, &ae, sizeof(double)) == 0);
+    }
+
+    // Short optional dots keep the plain product only inside the magnitude band.
+    {
+        const double big = std::ldexp(1.0, 900);
+        const double tiny = std::ldexp(1.0, -900);
+        const double mid = std::ldexp(1.0, -200);
+        for (std::size_t n = 2; n < 8; ++n) {
+            double xb[7] = {big, mid, 1.0, 1.0, 1.0, 1.0, 1.0};
+            double yb[7] = {tiny, big, 1.0, 1.0, 1.0, 1.0, 1.0};
+            const double hd = rgsafemath::dot_plain_simd(xb, yb, n);
+            const double ad = rgsafemath_dot_plain_simd(xb, yb, n);
+            CHECK(std::memcmp(&hd, &ad, sizeof(double)) == 0);
+        }
+    }
+
+    // Short optional norms on both sides of the plain sum window.
+    {
+        for (std::size_t n = 2; n < 8; ++n) {
+            double low[7] = {std::ldexp(1.0, -420), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            double high[7] = {std::nextafter(std::ldexp(1.0, 400), std::numeric_limits<double>::infinity()),
+                              0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            double inside[7] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0};
+            for (const double *v : {low, high, inside}) {
+                const double hn = rgsafemath::norm2_plain(v, n);
+                const double an = rgsafemath_norm2_plain(v, n);
+                CHECK(std::memcmp(&hn, &an, sizeof(double)) == 0);
+            }
+        }
+    }
+
+    // An unaligned optional pointer returns the optional C ABI result.
+    {
+        alignas(double) unsigned char bx[8 * 8 + 8];
+        alignas(double) unsigned char by[8 * 8 + 8];
+        double xs8[8] = {1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0};
+        double ys8[8] = {0.5, 0.25, -1.0, 2.0, 1.5, -0.75, 0.125, 3.0};
+        std::memcpy(bx + 4, xs8, sizeof xs8);
+        std::memcpy(by + 4, ys8, sizeof ys8);
+        const double *ux = reinterpret_cast<const double *>(bx + 4);
+        const double *uy = reinterpret_cast<const double *>(by + 4);
+        for (std::size_t n : {std::size_t(3), std::size_t(8)}) {
+            const double hn = rgsafemath::norm2_plain(ux, n);
+            const double an = rgsafemath_norm2_plain(ux, n);
+            CHECK(std::memcmp(&hn, &an, sizeof(double)) == 0);
+            const double hd = rgsafemath::dot_plain_simd(ux, uy, n);
+            const double ad = rgsafemath_dot_plain_simd(ux, uy, n);
+            CHECK(std::memcmp(&hd, &ad, sizeof(double)) == 0);
+        }
+    }
+
+    {
+        double xs[3] = {3.0, 4.0, 12.0};
+        double ys[3] = {1.0, 2.0, 2.0};
+        rgsafemath_walk_options_t opts{};
+        opts.walk = 0;
+        opts.prefetch_from_profile = 1;
+        opts.parallel_threshold = 0;
+        opts.chunk_elems = 4096;
+        CHECK(rgsafemath::norm2_plain_walk(xs, 3, opts) == rgsafemath_norm2_plain(xs, 3));
+        opts.walk = 2;
+        CHECK(rgsafemath::dot_plain_walk(xs, ys, 3, opts) == rgsafemath_dot_plain_simd(xs, ys, 3));
+        CHECK(rgsafemath::norm2_plain_unguarded3(xs) == 13.0);
+        CHECK(rgsafemath::dot_plain_unguarded3(xs, ys) == 35.0);
+        rgsafemath_grid_layout_t layout{};
+        layout.dim = 2;
+        layout.order = 3;
+        layout.vector = 0;
+        layout.extent[0] = 3; layout.extent[1] = 3; layout.extent[2] = 1;
+        CHECK(rgsafemath::grid_scalars(layout) == 9);
+        std::uint64_t idx = 0;
+        std::uint64_t cell[3] = {0, 0, 0};
+        CHECK(rgsafemath::grid_index(layout, 2, 1, 0, &idx) == RGSAFEMATH_OK);
+        CHECK(rgsafemath::grid_cell(layout, idx, cell) == RGSAFEMATH_OK);
+        CHECK(cell[0] == 2 && cell[1] == 1);
+        double src[9];
+        double mid[9];
+        double back[9];
+        for (int i = 0; i < 9; ++i) src[i] = static_cast<double>(i);
+        CHECK(rgsafemath::grid_from_row_major(layout, src, 9, mid, 9) == RGSAFEMATH_OK);
+        CHECK(rgsafemath::grid_to_row_major(layout, mid, 9, back, 9) == RGSAFEMATH_OK);
+        for (int i = 0; i < 9; ++i) CHECK(back[i] == src[i]);
+        double st[9];
+        CHECK(rgsafemath::grid_stencil(layout, mid, st, 9, 1, 0) == RGSAFEMATH_OK);
+        rgsafemath_grid_stencil_options_t sopt = rgsafemath::grid_stencil_options_default();
+        double st2[9];
+        for (std::uint32_t body = 0; body <= 10; ++body) {
+            sopt.body = body;
+            CHECK(rgsafemath::grid_stencil_with(layout, mid, st2, 9, 1, sopt) == RGSAFEMATH_OK);
+            if (body != 6 && body != 7) {
+                for (int i = 0; i < 9; ++i) CHECK(std::memcmp(&st[i], &st2[i], sizeof(double)) == 0);
+            }
+        }
+        rgsafemath_grid_neighbors_t *nb = rgsafemath::grid_neighbors_new(layout, 1);
+        CHECK(nb != nullptr);
+        sopt = rgsafemath::grid_stencil_options_default();
+        sopt.body = 4;
+        CHECK(rgsafemath::grid_neighbors_stencil(nb, mid, st2, 9, sopt) == RGSAFEMATH_OK);
+        for (int i = 0; i < 9; ++i) CHECK(std::memcmp(&st[i], &st2[i], sizeof(double)) == 0);
+        rgsafemath::grid_neighbors_free(nb);
+        rgsafemath_grid_layout_t row{};
+        row.dim = 2;
+        row.order = 0;
+        row.vector = 0;
+        row.extent[0] = 5; row.extent[1] = 7; row.extent[2] = 1;
+        double grid[35];
+        double want[35];
+        double inline_out[35];
+        for (int i = 0; i < 35; ++i) grid[i] = static_cast<double>(i % 5) - 2.0;
+        CHECK(rgsafemath::grid_stencil(row, grid, want, 35, 1, 0) == RGSAFEMATH_OK);
+        rgsafemath::grid_stencil_row_major_2d_periodic(grid, inline_out, 5, 7);
+        for (int i = 0; i < 35; ++i) CHECK(std::memcmp(&want[i], &inline_out[i], sizeof(double)) == 0);
+    }
+
+    // Short certified kernels stay bit-identical to the C ABI, including the
+    // baseline inline and the packed rows of widths 1, 2, and 3.
+    {
+        const double pool[] = {
+            0.0,
+            -0.0,
+            1.0,
+            -2.5,
+            1.0e16,
+            1.0,
+            -1.0e16,
+            3.25,
+            -0.125,
+            1.0e200,
+            1.0e-200,
+            std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity(),
+            1.0e-320};
+        auto same = [](double a, double b) {
+            return std::memcmp(&a, &b, sizeof(double)) == 0;
+        };
+        for (std::size_t n = 1; n < 8; ++n) {
+            double x[7];
+            double y[7];
+            for (std::size_t i = 0; i < n; ++i) {
+                x[i] = pool[(i * 3) % 15];
+                y[i] = pool[(i * 5 + 1) % 15];
+            }
+            CHECK(same(rgsafemath::dot2(x, y, n), rgsafemath_dot2(x, y, n)));
+            CHECK(same(rgsafemath::blue_norm2(x, n), rgsafemath_blue_norm2(x, n)));
+        }
+        for (std::size_t cols : {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{4},
+                                 std::size_t{7}}) {
+            const std::size_t rows = 11;
+            std::vector<double> mat(rows * cols);
+            std::vector<double> other(rows * cols);
+            std::vector<double> norms(rows);
+            std::vector<double> dots(rows);
+            for (std::size_t i = 0; i < mat.size(); ++i) {
+                mat[i] = pool[i % 15];
+                other[i] = pool[(i + 4) % 15];
+            }
+            rgsafemath::blue_norm2_rows(mat.data(), rows, cols, norms.data());
+            rgsafemath::dot2_rows(mat.data(), other.data(), rows, cols, dots.data());
+            std::vector<double> from_c(rows);
+            std::vector<double> dots_c(rows);
+            CHECK(rgsafemath_blue_norm2_rows(mat.data(), rows, cols, from_c.data()) == 0);
+            CHECK(rgsafemath_dot2_rows(mat.data(), other.data(), rows, cols, dots_c.data()) == 0);
+            for (std::size_t r = 0; r < rows; ++r) {
+                const double *a = mat.data() + r * cols;
+                const double *b = other.data() + r * cols;
+                CHECK(same(norms[r], rgsafemath_blue_norm2(a, cols)));
+                CHECK(same(dots[r], rgsafemath_dot2(a, b, cols)));
+                CHECK(same(from_c[r], rgsafemath_blue_norm2(a, cols)));
+                CHECK(same(dots_c[r], rgsafemath_dot2(a, b, cols)));
+            }
+        }
+        const std::vector<double> row3 = {1.0e16, 1.0, -1.0e16, 1.0e16, 1.0, -1.0e16};
+        const auto spanned = rgsafemath::dot2_rows(row3, row3, 2, 3);
+        CHECK(spanned.size() == 2);
+        CHECK(same(spanned[0], rgsafemath_dot2(row3.data(), row3.data(), 3)));
+
+    }
+
+    const rgsafemath_binary128_t one{0, 0x3fff000000000000ULL};
+    const auto two = rgsafemath::binary128_add(one, one);
+    CHECK(two.lo == 0 && two.hi == 0x4000000000000000ULL);
+    const auto tenth = rgsafemath::binary128_parse("0.1");
+    CHECK(tenth.lo == 0x999999999999999aULL && tenth.hi == 0x3ffb999999999999ULL);
+    rgsafemath_binary128_t lhs[4] = {one, one, one, one};
+    rgsafemath_binary128_t rhs[4] = {one, one, one, one};
+    rgsafemath_binary128_t got[4]{};
+    rgsafemath::binary128_add_slice(lhs, rhs, got);
+    CHECK(got[3].hi == two.hi);
+#if defined(RGSAFEMATH_HAS_FLOAT128)
+    const rgsafemath::binary128_float_t one_q = 1.0;
+    const auto from_q = rgsafemath::binary128_from_float128(one_q);
+    CHECK(from_q.lo == one.lo && from_q.hi == one.hi);
+    const auto back_q = rgsafemath::binary128_to_float128(two);
+    CHECK(back_q == static_cast<rgsafemath::binary128_float_t>(2.0));
+#endif
+    if (check_binary128_short_sqrt() != EXIT_SUCCESS) {
+        return EXIT_FAILURE;
     }
 
     std::cout << "C++20 API tests PASSED\n";

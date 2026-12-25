@@ -6,6 +6,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,6 +62,8 @@ double rgsafemath_sum2_seq(const double *values, size_t n);
 double rgsafemath_sum_k(const double *values, size_t n, size_t k);
 
 double rgsafemath_dot2(const double *x, const double *y, size_t n);
+/* Optional plain dot. `rgsafemath_dot2` stays the certified default. */
+double rgsafemath_dot_plain_simd(const double *x, const double *y, size_t n);
 double rgsafemath_dot2_seq(const double *x, const double *y, size_t n);
 double rgsafemath_dot2_dekker(const double *x, const double *y, size_t n);
 double rgsafemath_dot_k(const double *x, const double *y, size_t n, size_t k);
@@ -244,6 +247,10 @@ int32_t rgsafemath_gram_upper_ozaki_ii(
  * their relative error has no bound. log_sum_exp rounds several times and can be off by a
  * few ULP. */
 double rgsafemath_ln_certified(double x);
+/* Optional logarithm. Same special values as rgsafemath_ln_certified.
+ * The series stops after the eighth power.
+ * ln_fast stays within 1 ULP of ln_certified. */
+double rgsafemath_ln_fast(double x);
 double rgsafemath_ln1p_certified(double t);
 double rgsafemath_exp_certified(double x);
 double rgsafemath_expm1_certified(double x);
@@ -308,8 +315,28 @@ double rgsafemath_student_t_sf_certified(double t, double nu);
 double rgsafemath_student_t_cdf_certified(double t, double nu);
 double rgsafemath_student_t_quantile_certified(double p, double nu);
 
-/* Batched SIMD slice entry points (v0.4.0, AVX-512F / AVX2+FMA runtime dispatch) */
+/* Batched SIMD slice entry points (v0.4.0, AVX-512F / AVX2+FMA runtime dispatch).
+ * rgsafemath_ln_slice returns the bits of rgsafemath_ln_certified. */
 int32_t rgsafemath_exp_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_expm1_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_expm1_slice_parallel(const double *xs, double *out, size_t n);
+int32_t rgsafemath_ln_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_ln1p_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_ln1p_slice_parallel(const double *xs, double *out, size_t n);
+int32_t rgsafemath_atan_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_atan_slice_parallel(const double *xs, double *out, size_t n);
+int32_t rgsafemath_atan2_slice(const double *ys, const double *xs, double *out, size_t n);
+int32_t rgsafemath_atan2_slice_parallel(const double *ys, const double *xs, double *out, size_t n);
+int32_t rgsafemath_asin_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_asin_slice_parallel(const double *xs, double *out, size_t n);
+int32_t rgsafemath_acos_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_acos_slice_parallel(const double *xs, double *out, size_t n);
+int32_t rgsafemath_erf_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_erf_slice_parallel(const double *xs, double *out, size_t n);
+int32_t rgsafemath_erfc_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_erfc_slice_parallel(const double *xs, double *out, size_t n);
+/* rgsafemath_ln_fast_slice returns the bits of rgsafemath_ln_fast. */
+int32_t rgsafemath_ln_fast_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_erfcx_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_erfcx_deriv_certified_slice(const double *xs, double *out, size_t n);
 /* The same derivative, given ys[i] = erfcx(xs[i]). Below x = 10 it is 2*x*y - 2/sqrt(pi),
@@ -360,10 +387,36 @@ int32_t rgsafemath_gemm_bf16(
 
 /* Kahan Mindless.pdf & SIAM SISC/SIMAX Numerical Safety Primitives */
 double rgsafemath_blue_norm2(const double *x, size_t n);
+/* One pass of both certified norms and dot2. The three results keep those bits.
+ * The parallel form merges chunks and can change the bits. */
+int32_t rgsafemath_fused_norm_dot(
+    const double *x, const double *y, size_t n, double *norm_x, double *norm_y, double *dot);
+int32_t rgsafemath_fused_norm_dot_parallel(
+    const double *x, const double *y, size_t n, double *norm_x, double *norm_y, double *dot);
+/* Returns 1 when the full pages of buf were placed on the calling thread's node.
+ * Returns 0 when this host cannot place them. Values are unchanged. */
+int32_t rgsafemath_place_local(double *buf, size_t n);
+/* Optional plain norm. `rgsafemath_blue_norm2` stays the certified default. */
+double rgsafemath_norm2_plain(const double *x, size_t n);
 int32_t rgsafemath_blue_norm2_rows(
     const double *data, size_t rows, size_t cols, double *out);
+/* Certified dot of each row. `out[r]` matches `rgsafemath_dot2` on that row.
+ * `x` and `y` may alias. `out` must not overlap either input. */
+int32_t rgsafemath_dot2_rows(
+    const double *x, const double *y, size_t rows, size_t cols, double *out);
 double rgsafemath_angle_rad(const double *x, const double *y, size_t n);
+/* Optional angle from plain norms. `rgsafemath_angle_rad` stays the certified default. */
+double rgsafemath_angle_rad_plain(const double *x, const double *y, size_t n);
+/* Angle and acute angle, each with both input norms.
+ * The angle matches rgsafemath_angle_rad.
+ * The acute angle matches rgsafemath_acute_angle_rad.
+ * Each norm matches rgsafemath_blue_norm2. */
+#define RGSAFEMATH_HAS_ANGLE_WITH_NORMS 1
+int32_t rgsafemath_angle_rad_with_norms(
+    const double *x, const double *y, size_t n, double *angle_out, double *norm_x, double *norm_y);
 double rgsafemath_acute_angle_rad(const double *x, const double *y, size_t n);
+int32_t rgsafemath_acute_angle_rad_with_norms(
+    const double *x, const double *y, size_t n, double *angle_out, double *norm_x, double *norm_y);
 int32_t rgsafemath_subspace_angles_rad(
     const double *q_a, const double *q_b, size_t m, size_t pa, size_t pb, double *out_angles);
 double rgsafemath_log1mexp(double a);
@@ -375,6 +428,8 @@ int8_t rgsafemath_exact_sum_sign(const double *xs, size_t n);
 double rgsafemath_fab_sum(const double *xs, size_t n, size_t block_size);
 int32_t rgsafemath_welford_variance_pop(
     const double *xs, size_t n, double *out_mean, double *out_var);
+/* A matrix with a NaN or an infinity has no equilibration. a, out_dr and out_dc are then all
+ * NaN, and the status is RGSAFEMATH_OK. */
 int32_t rgsafemath_ruiz_equilibrate(
     double *a, size_t m, size_t n, size_t max_iters, double tol, double *out_dr, double *out_dc);
 int32_t rgsafemath_ruiz_equilibrate_cm(
@@ -388,6 +443,8 @@ int32_t rgsafemath_robust_complex_div(
     double ar, double ai, double br, double bi, double *out_re, double *out_im);
 int32_t rgsafemath_safe_givens(
     double f, double g, double *out_c, double *out_s, double *out_r);
+/* Returns the rank. A column with a NaN or an infinity and every column after it are all NaN, and
+ * the rank counts only the columns before them. */
 size_t rgsafemath_mgs2_reorthogonalize(double *q, size_t m, size_t k);
 
 /* Certified symmetric GEV refinement and equilibrated SPD iterative refinement.
@@ -480,6 +537,230 @@ typedef struct {
 int32_t rgsafemath_hardware_topology(rgsafemath_hardware_topology_t *out);
 void rgsafemath_dispatcher_reset(void);
 int32_t rgsafemath_dispatcher_set_policy(int32_t policy, double beta);
+
+
+/* Optional memory walk for long plain reductions.
+ * walk: 0 serial, 1 prefetch, 2 parallel, 3 parallel prefetch,
+ * 4 L1-blocked, 5 streaming, 6 parallel streaming.
+ * prefetch_from_profile nonzero selects the tuned profile distance.
+ * parallel_threshold, chunk_elems and l1_block_elems are in elements.
+ * A null opts selects the serial walk. */
+typedef struct rgsafemath_walk_options {
+    uint32_t walk;
+    uint32_t prefetch_bytes;
+    uint32_t prefetch_from_profile;
+    size_t parallel_threshold;
+    size_t chunk_elems;
+    size_t l1_block_elems;
+} rgsafemath_walk_options_t;
+
+double rgsafemath_norm2_plain_walk(const double *x, size_t n, const rgsafemath_walk_options_t *opts);
+double rgsafemath_dot_plain_walk(const double *x, const double *y, size_t n, const rgsafemath_walk_options_t *opts);
+double rgsafemath_norm2_plain_masked(const double *x, size_t n);
+double rgsafemath_dot_plain_masked(const double *x, const double *y, size_t n);
+double rgsafemath_norm2_plain_unguarded3(const double *x);
+double rgsafemath_dot_plain_unguarded3(const double *x, const double *y);
+
+/* Storage layout of a grid.
+ * order: 0 row-major, 1 Morton, 2 Hilbert, 3 Peano, 4 blocked.
+ * vector: 0 scalar, 1 array-of-structures, 2 structure-of-arrays.
+ * tile 0 keeps one cell at each Morton, Hilbert, or Peano index.
+ * A tile side above 1 on every used axis stores that index as one
+ * contiguous brick. Inside the brick the last axis varies fastest. */
+typedef struct rgsafemath_grid_layout {
+    uint32_t dim;
+    uint32_t order;
+    uint32_t vector;
+    uint64_t extent[3];
+    uint64_t tile[3];
+} rgsafemath_grid_layout_t;
+
+size_t rgsafemath_grid_scalars(const rgsafemath_grid_layout_t *layout);
+int32_t rgsafemath_grid_index(const rgsafemath_grid_layout_t *layout, uint64_t c0, uint64_t c1, uint64_t c2, uint64_t *out);
+int32_t rgsafemath_grid_cell(const rgsafemath_grid_layout_t *layout, uint64_t d, uint64_t *out);
+int32_t rgsafemath_grid_from_row_major(const rgsafemath_grid_layout_t *layout, const double *src, size_t src_len, double *dst, size_t dst_len);
+int32_t rgsafemath_grid_to_row_major(const rgsafemath_grid_layout_t *layout, const double *src, size_t src_len, double *dst, size_t dst_len);
+/* Face-neighbor stencil in the layout's storage order.
+ * A zero parallel flag uses the default body on one thread.
+ * A nonzero parallel flag uses that body on chunks of storage cells.
+ * A row-major chunk of 0 grows to about four tasks per thread.
+ * A blocked chunk grows to whole lines.
+ * Each chunk visits only its own lines and prepared runs.
+ * The default body is strided SIMD.
+ * A cell curve reads a prepared table built on this call.
+ * A curve of bricks reads fixed strides inside each brick.
+ * The default row-major strided SIMD body reads its neighbors directly.
+ * The bits match the decode body. */
+int32_t rgsafemath_grid_stencil(const rgsafemath_grid_layout_t *layout, const double *src, double *dst, size_t len, uint32_t boundary, uint32_t parallel);
+
+/* Options for a face-neighbor stencil.
+ * body is 0 decode, 1 strided, 2 strided SIMD, 3 table, 4 table SIMD,
+ * 5 runs, 6 pairwise, 7 fused, 8 shift, 9 brick, 10 contiguous centers,
+ * or 11 curve brick.
+ * Pairwise and fused can change bits.
+ * Shift, brick, contiguous centers, and curve brick keep the decode bits.
+ * A blocked brick carries the neighboring tile faces.
+ * Curve brick requires a Morton, Hilbert, or Peano layout whose tile
+ * names a contiguous brick. Any other layout rejects that body.
+ * memory is 0 cached, 1 prefetch, or 2 streaming.
+ * threads is 0 serial or 1 parallel.
+ * chunk_cells is 0 for the default chunk, and a row-major chunk of 0 grows.
+ * A blocked chunk grows to whole lines.
+ * parallel_threshold is the stored-scalar floor for a parallel call.
+ * Zero is no floor. The default floor is 65536 scalars.
+ * table is 0 rebuild on every call that needs a table, or 1 reuse.
+ * Rebuild is the default.
+ * Reuse keeps a four-slot process-wide cache for a grid of at most one million cells.
+ * A null opts selects the strided SIMD body on one thread.
+ * The caller-owned neighbor table does not use this cache.
+ * reserved is the step count. Zero and one run one step.
+ * A count from 2 to 64 runs that many steps of the same body.
+ * Row-major, blocked, and curve-brick layouts keep those steps in a
+ * cache tile of contiguous runs.
+ * A larger count is rejected. The default count is zero. */
+typedef struct rgsafemath_grid_stencil_options {
+    uint32_t body;
+    uint32_t memory;
+    uint32_t threads;
+    uint32_t prefetch_bytes;
+    size_t chunk_cells;
+    size_t parallel_threshold;
+    uint32_t table;
+    uint32_t reserved;
+} rgsafemath_grid_stencil_options_t;
+
+rgsafemath_grid_stencil_options_t rgsafemath_grid_stencil_options_default(void);
+int32_t rgsafemath_grid_stencil_with(const rgsafemath_grid_layout_t *layout, const double *src, double *dst, size_t len, uint32_t boundary, const rgsafemath_grid_stencil_options_t *opts);
+
+/* Prepared face-neighbor table. */
+typedef struct rgsafemath_grid_neighbors rgsafemath_grid_neighbors_t;
+rgsafemath_grid_neighbors_t *rgsafemath_grid_neighbors_new(const rgsafemath_grid_layout_t *layout, uint32_t boundary);
+void rgsafemath_grid_neighbors_free(rgsafemath_grid_neighbors_t *nb);
+int32_t rgsafemath_grid_neighbors_stencil(const rgsafemath_grid_neighbors_t *nb, const double *src, double *dst, size_t len, const rgsafemath_grid_stencil_options_t *opts);
+/* Optional IEEE 754 binary128 stored as two little-endian limbs.
+ * A null opts pointer is the correctly rounded one-thread default.
+ * arith: 0 nearest-even, 1 approximate, 2 toward zero.
+ * accumulate: 0 plain, 1 compensated, 2 reproducible.
+ * block: 0 blocked, 1 unblocked.
+ * tier: 0 auto, 1 scalar, 2 SSE2, 3 AVX2, 4 AVX-512, 5 NEON.
+ * threads: 0 or 1 runs on the calling thread.
+ * prefetch and streaming: nonzero turns those on.
+ * share: elements per worker before a split. 0 keeps the built-in floor. */
+typedef struct rgsafemath_binary128 {
+    uint64_t lo;
+    uint64_t hi;
+} rgsafemath_binary128_t;
+
+typedef struct rgsafemath_binary128_opts {
+    uint32_t arith;
+    uint32_t accumulate;
+    uint32_t block;
+    uint32_t threads;
+    uint32_t tier;
+    uint32_t prefetch;
+    uint32_t streaming;
+    uint32_t share;
+} rgsafemath_binary128_opts_t;
+
+int32_t rgsafemath_binary128_add(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_sub(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_mul(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_div(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_sqrt(const rgsafemath_binary128_t *a, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_fma(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
+    const rgsafemath_binary128_t *c, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_add_slice(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
+    rgsafemath_binary128_t *out, size_t n, const rgsafemath_binary128_opts_t *opts);
+int32_t rgsafemath_binary128_sub_slice(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
+    rgsafemath_binary128_t *out, size_t n, const rgsafemath_binary128_opts_t *opts);
+int32_t rgsafemath_binary128_mul_slice(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
+    rgsafemath_binary128_t *out, size_t n, const rgsafemath_binary128_opts_t *opts);
+int32_t rgsafemath_binary128_div_slice(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
+    rgsafemath_binary128_t *out, size_t n, const rgsafemath_binary128_opts_t *opts);
+int32_t rgsafemath_binary128_sqrt_slice(const rgsafemath_binary128_t *a, rgsafemath_binary128_t *out,
+    size_t n, const rgsafemath_binary128_opts_t *opts);
+int32_t rgsafemath_binary128_fma_slice(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
+    const rgsafemath_binary128_t *c, rgsafemath_binary128_t *out, size_t n,
+    const rgsafemath_binary128_opts_t *opts);
+int32_t rgsafemath_binary128_sum(const rgsafemath_binary128_t *values, size_t n,
+    const rgsafemath_binary128_opts_t *opts, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_dot(const rgsafemath_binary128_t *x, const rgsafemath_binary128_t *y,
+    size_t n, const rgsafemath_binary128_opts_t *opts, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_norm2(const rgsafemath_binary128_t *values, size_t n,
+    const rgsafemath_binary128_opts_t *opts, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_gemv(const rgsafemath_binary128_t *a, size_t m, size_t k,
+    const rgsafemath_binary128_t *x, rgsafemath_binary128_t *y, const rgsafemath_binary128_opts_t *opts);
+/* C = A B. A is m by k, B is k by n, and C is m by n, all row-major.
+ * The argument order is (a, b, c, m, n, k, opts), and k is the shared dimension.
+ * C is overwritten. A null opts pointer is the default. */
+int32_t rgsafemath_binary128_gemm(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
+    rgsafemath_binary128_t *c, size_t m, size_t n, size_t k, const rgsafemath_binary128_opts_t *opts);
+uint32_t rgsafemath_binary128_selected_tier(uint32_t requested);
+int32_t rgsafemath_binary128_from_f64(double x, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_to_f64(const rgsafemath_binary128_t *x, double *out);
+int32_t rgsafemath_binary128_from_f32(float x, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_to_f32(const rgsafemath_binary128_t *x, float *out);
+int32_t rgsafemath_binary128_from_f16(uint16_t bits, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_to_f16(const rgsafemath_binary128_t *x, uint16_t *out);
+int32_t rgsafemath_binary128_from_bf16(uint16_t bits, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_to_bf16(const rgsafemath_binary128_t *x, uint16_t *out);
+int32_t rgsafemath_binary128_from_i64(int64_t x, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_to_i64(const rgsafemath_binary128_t *x, int64_t *out);
+int32_t rgsafemath_binary128_from_u64(uint64_t x, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_to_u64(const rgsafemath_binary128_t *x, uint64_t *out);
+int32_t rgsafemath_binary128_from_i128(uint64_t lo, uint64_t hi, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_to_i128(const rgsafemath_binary128_t *x, uint64_t *lo, uint64_t *hi);
+int32_t rgsafemath_binary128_parse(const char *text, rgsafemath_binary128_t *out);
+int32_t rgsafemath_binary128_format_hex(const rgsafemath_binary128_t *x, char *buf, size_t buflen, size_t *out_len);
+int32_t rgsafemath_binary128_format_decimal(const rgsafemath_binary128_t *x, char *buf, size_t buflen, size_t *out_len);
+
+/* Conversion only.
+ * The compiler type is IEEE binary128, with 113 significand bits.
+ * GCC names that type `__float128` on x86 and `_Float128` elsewhere.
+ * Clang names `__float128` where that keyword exists.
+ * Clang on aarch64 Linux names `long double`, which is binary128 there. */
+#if defined(__clang__)
+#if defined(__FLOAT128__) && defined(__SIZEOF_FLOAT128__) && \
+    __SIZEOF_FLOAT128__ == 16
+typedef __float128 rgsafemath_float128_t;
+#define RGSAFEMATH_HAS_FLOAT128 1
+#elif defined(__aarch64__) && defined(__LDBL_MANT_DIG__) && \
+    __LDBL_MANT_DIG__ == 113 && defined(__SIZEOF_LONG_DOUBLE__) && \
+    __SIZEOF_LONG_DOUBLE__ == 16
+typedef long double rgsafemath_float128_t;
+#define RGSAFEMATH_HAS_FLOAT128 1
+#endif
+#elif defined(__FLT128_MANT_DIG__) && __FLT128_MANT_DIG__ == 113
+#if defined(__x86_64__) || defined(__i386__)
+typedef __float128 rgsafemath_float128_t;
+#else
+typedef _Float128 rgsafemath_float128_t;
+#endif
+#define RGSAFEMATH_HAS_FLOAT128 1
+#endif
+#if defined(RGSAFEMATH_HAS_FLOAT128)
+static inline rgsafemath_binary128_t rgsafemath_binary128_from_float128(rgsafemath_float128_t value) {
+    rgsafemath_binary128_t out;
+    memcpy(&out, &value, sizeof(out));
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint64_t swap = out.lo;
+    out.lo = out.hi;
+    out.hi = swap;
+#endif
+    return out;
+}
+
+static inline rgsafemath_float128_t rgsafemath_binary128_to_float128(rgsafemath_binary128_t value) {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint64_t swap = value.lo;
+    value.lo = value.hi;
+    value.hi = swap;
+#endif
+    rgsafemath_float128_t out;
+    memcpy(&out, &value, sizeof(value));
+    return out;
+}
+#endif
 
 #ifdef __cplusplus
 }

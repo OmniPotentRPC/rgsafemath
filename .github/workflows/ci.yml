@@ -72,6 +72,7 @@ jobs:
           /tmp/c_abi_test
           c++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -fsanitize=address,undefined -Iinclude tests/cpp_api_test.cpp -Ltarget/release -lrgsafemath -Wl,-rpath,$PWD/target/release -lm -ldl -lpthread -o /tmp/cpp_api_test
           /tmp/cpp_api_test
+          sh scripts/header_linkage_test.sh
 
   bit-exactness:
     strategy:
@@ -81,11 +82,14 @@ jobs:
           - name: aarch64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          # The libc of the runner needs AVX2, so the emulated tests are linked statically.
           - name: x86-64 without FMA
-            os: ubuntu-latest
+            # ubuntu-latest installs amd64v3 packages.
+            # That glibc executes `vmovd` in `init_cpu_features` before `main`.
+            # ubuntu-24.04 provides the baseline compiler and libraries.
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             emulator: qemu-x86_64 -cpu Nehalem
+            header_march: -march=x86-64
           - name: x86-64 with AVX2
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -119,6 +123,19 @@ jobs:
           cargo test -p rgsafemath-core --no-default-features --test kernel_bits --test certified_hard_cases
           cargo test -p rgsafemath-core --lib -- \
             eft:: exact:: scan:: lanes:: frameops:: batchgeom:: software_sqrt
+      - name: Run the C++ header tests on this CPU
+        if: matrix.emulator
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          sudo apt-get install -y g++-x86-64-linux-gnu
+          cargo build --release -p rgsafemath-capi --target x86_64-unknown-linux-gnu
+          lib="$PWD/target/x86_64-unknown-linux-gnu/release"
+          # The emulated header tests are linked statically.
+          # An emulated CPU then does not load the runner loader.
+          x86_64-linux-gnu-g++ -std=c++20 -O3 -ffp-contract=fast ${{ matrix.header_march }} -static -Iinclude tests/cpp_api_test.cpp "$lib/librgsafemath.a" -lm -ldl -lpthread -o /tmp/cpp_api_test
+          ${{ matrix.emulator }} /tmp/cpp_api_test
+          CXX=x86_64-linux-gnu-g++ RGSAFEMATH_LIBDIR="$lib" RGSAFEMATH_STATIC=1 RGSAFEMATH_MARCH="${{ matrix.header_march }}" sh scripts/header_linkage_test.sh ${{ matrix.emulator }}
       - name: Compare the Highway kernels with the Rust kernels
         if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: |

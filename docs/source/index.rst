@@ -309,6 +309,7 @@ Documentation map
    howto/stackhands_hpc
    howto/ml_compiler_ad_integrations
    howto/pytorch_after_torchscript
+   howto/binary128
 
 .. toctree::
    :maxdepth: 2

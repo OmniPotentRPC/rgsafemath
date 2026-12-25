@@ -1,7 +1,7 @@
 ! MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 !> High-level idiomatic Fortran 2008 interface for rgsafemath.
 module rgsafemath
-  use, intrinsic :: iso_c_binding, only: c_double, c_size_t, c_int32_t
+  use, intrinsic :: iso_c_binding, only: c_double, c_size_t, c_int32_t, c_int64_t
   use rgsafemath_ffi
   implicit none
   private
@@ -12,15 +12,20 @@ module rgsafemath
   public :: sum2, sum_k, dot2, dot_k
   public :: exact_fma
   public :: ozaki2_dot
-  public :: ln_certified, ln1p_certified, exp_certified, expm1_certified, atan_certified
+  public :: ln_certified, ln_fast, ln1p_certified, exp_certified, expm1_certified, atan_certified
   public :: half_minus_atan_over_pi, one_minus_sum
   public :: erfcx_certified, erfcx_deriv_certified, erfc_certified, erf_certified
   public :: lambert_w0_certified, lambert_wm1_certified
   public :: phi1_certified, phi2_certified, sinpi_certified, cospi_certified
   public :: sincospi_certified, sinhc_pair_certified
   public :: log_add_exp_certified, log_sum_exp_certified
-  public :: exp_certified_slice, erfcx_certified_slice
-  public :: erfcx_deriv_certified_slice, erfcx_deriv_slice
+  public :: exp_certified_slice, ln_certified_slice, ln_fast_slice, erfcx_certified_slice, erfcx_deriv_slice
+  public :: expm1_certified_slice, ln1p_certified_slice, atan_certified_slice, atan2_certified_slice
+  public :: asin_certified_slice, acos_certified_slice, erf_certified_slice, erfc_certified_slice
+  public :: expm1_certified_slice_parallel, ln1p_certified_slice_parallel, atan_certified_slice_parallel
+  public :: atan2_certified_slice_parallel, asin_certified_slice_parallel, acos_certified_slice_parallel
+  public :: erf_certified_slice_parallel, erfc_certified_slice_parallel
+  public :: erfcx_deriv_certified_slice
   public :: phi1_certified_slice, phi2_certified_slice
   public :: sinpi_certified_slice, cospi_certified_slice, sincospi_certified_slice
   public :: repro_sum, repro_dot, fast_acc_sum, fab_sum
@@ -31,6 +36,14 @@ module rgsafemath
   public :: sym_gev_subset_refine, sym_gev_subset_refine_block2
   public :: ogita_aishima_sygev_refine, spd_solve_refine
   public :: gemv_dot2, gemm_dot2, ozaki2_gemm, gemm_exact_residual, exact_gemm, ruiz_equilibrate
+  public :: rgsafemath_binary128_t, rgsafemath_binary128_opts_t
+  public :: rgsafemath_binary128_add, rgsafemath_binary128_sub
+  public :: rgsafemath_binary128_mul, rgsafemath_binary128_div
+  public :: rgsafemath_binary128_sqrt, rgsafemath_binary128_fma
+  public :: rgsafemath_binary128_from_f64, rgsafemath_binary128_to_f64
+  public :: rgsafemath_binary128_sum, rgsafemath_binary128_dot
+  public :: rgsafemath_binary128_norm2
+  public :: rgsafemath_binary128_gemv, rgsafemath_binary128_gemm
   public :: rgsafemath_sum2_t, rgsafemath_sum2_init, rgsafemath_sum2_add
   public :: rgsafemath_sum2_add_prod, rgsafemath_sum2_merge, rgsafemath_sum2_value
 
@@ -101,6 +114,11 @@ contains
   real(wp) function ln_certified(x) result(r)
     real(wp), intent(in) :: x
     r = rgsafemath_ln_certified(x)
+  end function
+
+  real(wp) function ln_fast(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_ln_fast(x)
   end function
 
   real(wp) function ln1p_certified(t) result(r)
@@ -224,6 +242,192 @@ contains
     rc = 0_c_int32_t
     if (n > 0) then
       rc = rgsafemath_exp_slice(xs, out_y, int(n, c_size_t))
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine ln_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    integer :: n
+    n = min(size(xs), size(out_y))
+    rc = 0_c_int32_t
+    if (n > 0) then
+      rc = rgsafemath_ln_slice(xs, out_y, int(n, c_size_t))
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine expm1_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_expm1_slice, xs, out_y, ierr)
+  end subroutine
+
+  subroutine expm1_certified_slice_parallel(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_expm1_slice_parallel, xs, out_y, ierr)
+  end subroutine
+
+  subroutine ln1p_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_ln1p_slice, xs, out_y, ierr)
+  end subroutine
+
+  subroutine ln1p_certified_slice_parallel(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_ln1p_slice_parallel, xs, out_y, ierr)
+  end subroutine
+
+  subroutine atan_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_atan_slice, xs, out_y, ierr)
+  end subroutine
+
+  subroutine atan_certified_slice_parallel(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_atan_slice_parallel, xs, out_y, ierr)
+  end subroutine
+
+  subroutine asin_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_asin_slice, xs, out_y, ierr)
+  end subroutine
+
+  subroutine asin_certified_slice_parallel(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_asin_slice_parallel, xs, out_y, ierr)
+  end subroutine
+
+  subroutine acos_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_acos_slice, xs, out_y, ierr)
+  end subroutine
+
+  subroutine acos_certified_slice_parallel(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_acos_slice_parallel, xs, out_y, ierr)
+  end subroutine
+
+  subroutine erf_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_erf_slice, xs, out_y, ierr)
+  end subroutine
+
+  subroutine erf_certified_slice_parallel(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_erf_slice_parallel, xs, out_y, ierr)
+  end subroutine
+
+  subroutine erfc_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_erfc_slice, xs, out_y, ierr)
+  end subroutine
+
+  subroutine erfc_certified_slice_parallel(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice1(rgsafemath_erfc_slice_parallel, xs, out_y, ierr)
+  end subroutine
+
+  subroutine atan2_certified_slice(ys, xs, out_y, ierr)
+    real(wp), intent(in) :: ys(:), xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice2(rgsafemath_atan2_slice, ys, xs, out_y, ierr)
+  end subroutine
+
+  subroutine atan2_certified_slice_parallel(ys, xs, out_y, ierr)
+    real(wp), intent(in) :: ys(:), xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    call slice2(rgsafemath_atan2_slice_parallel, ys, xs, out_y, ierr)
+  end subroutine
+
+  subroutine slice1(kernel, xs, out_y, ierr)
+    interface
+      function kernel(xs, out_y, n) bind(C) result(rc)
+        import :: c_double, c_size_t, c_int32_t
+        real(c_double), intent(in) :: xs(*)
+        real(c_double), intent(out) :: out_y(*)
+        integer(c_size_t), value :: n
+        integer(c_int32_t) :: rc
+      end function
+    end interface
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    integer :: n
+    n = min(size(xs), size(out_y))
+    rc = 0_c_int32_t
+    if (n > 0) then
+      rc = kernel(xs, out_y, int(n, c_size_t))
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine slice2(kernel, ys, xs, out_y, ierr)
+    interface
+      function kernel(ys, xs, out_y, n) bind(C) result(rc)
+        import :: c_double, c_size_t, c_int32_t
+        real(c_double), intent(in) :: ys(*), xs(*)
+        real(c_double), intent(out) :: out_y(*)
+        integer(c_size_t), value :: n
+        integer(c_int32_t) :: rc
+      end function
+    end interface
+    real(wp), intent(in) :: ys(:), xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    integer :: n
+    n = min(size(ys), size(xs), size(out_y))
+    rc = 0_c_int32_t
+    if (n > 0) then
+      rc = kernel(ys, xs, out_y, int(n, c_size_t))
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine ln_fast_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    integer :: n
+    n = min(size(xs), size(out_y))
+    rc = 0_c_int32_t
+    if (n > 0) then
+      rc = rgsafemath_ln_fast_slice(xs, out_y, int(n, c_size_t))
     end if
     if (present(ierr)) ierr = int(rc)
   end subroutine
@@ -774,6 +978,7 @@ contains
     if (present(ierr)) ierr = int(rc)
   end subroutine
 
+  ! A matrix with a NaN or an infinity gives NaN in a, dr and dc, with ierr = 0.
   subroutine ruiz_equilibrate(a, max_iters, tol, dr, dc, ierr)
     real(wp), intent(inout) :: a(:, :)
     integer, intent(in) :: max_iters

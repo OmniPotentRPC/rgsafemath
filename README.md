@@ -26,6 +26,16 @@
 
 ## Highlights
 
+- **Optional IEEE binary128** rounds six basic operations correctly.
+  The encoding is a portable 16-byte binary128.
+  Conversions, text, reductions, and products are included.
+  AVX2, AVX-512, and NEON add finite normals of either sign in registers.
+  SSE2 loads and stores each value and adds those normals with the scalar add.
+  On x86_64, a finite normal product stays in an SSE2, AVX2, or AVX-512
+  register.
+  AVX-512 square root normalizes a short subnormal in registers.
+  A one-window product adds the exact products with AVX-512 IFMA.
+  The float64 kernels remain the default path.
 - **Multi-vendor zero-FP64-loop `Q16.112` Ozaki Scheme II CRT & GPU Cholesky (`v0.5.1`):** Replaces floating-point CRT loops with exact 128-bit `Q16.112` 39-bit Barrett integer reconstruction (`0` FP64, `0` `%`/`/` inside the `r`-loop), overflow/underflow-free Cauchy-Schwarz `L2` scaling (`+8.59` bits, `16.6x` error reduction at `s=12`), and Kahan NaN/interval/hybrid-split guards. Verified **0-bit identical** (exact 64-bit FNV-1a hashes across all 17 GEMM/DD configs) across **8 architectures & 3 silicon vendors**: NVIDIA H100 (`50.3-67.3 TF/s`), L40S (`22.0-27.7x`), A100 (`1.09-1.44x`), RTX 5070 (`30.6-41.3x`), TITAN RTX (`15.7-20.7x`), AMD Instinct MI210 (`MFMA`/HIP, `1.64x` DD), Intel Xeon Emerald Rapids **AMX** (`_tile_dpbssd`, `1.59-1.73x`), and AMD Ryzen 9 9950X **Zen 5 VNNI** (`vpdpbusd`, `1.41x`). GPU-resident blocked Cholesky for `gpridge` `1/r` GP covariance reaches **3.17-3.53x** over cuSOLVER FP64 on RTX 5070 (`N=8192`) with 0-bit parity between Blackwell and Ampere.
 - **Kahan & SIAM numerical safety primitives (`siam.rs`, `v0.5.1`):** 256-bit MPFR-verified `no_std` implementations of `solve_quadratic_real`, `kahan_triangle_area`, `angle_rad`, `acute_angle_rad`, `subspace_angles_rad`, `welford_stats`/`chan_merge`, `comp_horner`, `comp_clenshaw` (with forward error bound), `log1mexp`, `blue_norm2`, `ruiz_equilibrate`, `robust_complex_div`, `safe_givens`, and `mgs2_reorthogonalize`.
 

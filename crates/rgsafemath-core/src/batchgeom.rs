@@ -398,6 +398,7 @@ fn round_away(x: f64) -> f64 {
 }
 
 #[inline(always)]
+#[allow(clippy::needless_range_loop)]
 fn wrap_one(h: &[[f64; 3]; 3], hinv: &[[f64; 3]; 3], d: [f64; 3]) -> [f64; 3] {
     let mut s = [0.0; 3];
     for k in 0..3 {

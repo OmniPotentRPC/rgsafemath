@@ -42,8 +42,10 @@ C++20 example
 
 C++20 ``std::span`` overloads cover ``sum2``, ``dot2``, and ``ozaki2_dot``.
 Reproducible reductions include ``repro_sum`` and ``repro_dot``.
-All seven batched SIMD slices also have ``std::span`` overloads.
+All eight batched SIMD slices also have ``std::span`` overloads.
 Exponential slices are ``exp_certified_slice`` and ``erfcx_certified_slice``.
+The logarithm slice is ``ln_certified_slice``.
+``ln_fast_slice`` is optional.
 Integrator slices are ``phi1_certified_slice`` and ``phi2_certified_slice``.
 Trig slices are ``sinpi_certified_slice`` and ``cospi_certified_slice``.
 Combined trig uses ``sincospi_certified_slice``.
@@ -117,7 +119,9 @@ Native column-major matrix routines (``gemv_dot2``, ``gemm_dot2``,
 ``ozaki2_gemm``, ``gemm_exact_residual``, ``exact_gemm``,
 ``ruiz_equilibrate``) call the zero-copy ``_cm`` C ABI directly without transposing
 arrays.
-Batched SIMD slices include ``exp_certified_slice`` and ``erfcx_certified_slice``.
+Batched SIMD slices include ``exp_certified_slice``.
+They also include ``ln_certified_slice``, ``ln_fast_slice``, and
+``erfcx_certified_slice``.
 Also wrapped are ``sincospi_certified_slice`` and ``sinhc_pair_certified``.
 Core Kahan/SIAM helpers include ``solve_quadratic_real`` and ``blue_norm2``.
 It also wraps ``safe_givens``, ``comp_horner``, and ``comp_clenshaw``.

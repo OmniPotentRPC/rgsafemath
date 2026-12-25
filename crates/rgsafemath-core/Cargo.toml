@@ -37,3 +37,8 @@ ndarray.workspace = true
 [[bench]]
 name = "safemath_bench"
 harness = false
+
+[[bench]]
+name = "walk_layout_bench"
+harness = false
+required-features = ["std"]

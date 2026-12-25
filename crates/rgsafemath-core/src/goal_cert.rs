@@ -25,10 +25,13 @@
 //! (one nearest-even rounding of the exact residual). The returned center and
 //! half-width are an outward enclosure of the sharp interval. Each nonzero
 //! residual entry is widened by one ulp before it
-//! enters `T` or `U`. Exact zeros stay zero. Products, sums, reciprocals, and
+//! enters `T` or `U`. A zero stays zero in a column where it must be the exact
+//! residual. In other columns it can stand for a residual below `2^-1074`, and
+//! then it is widened too. Products, sums, reciprocals, and
 //! square roots then round away from the interior. A NaN bound becomes
 //! [`GoalCertError::NonFinite`]. An infinite width is returned and stays unfinished.
 
+use crate::cert::decode_f64;
 use crate::eft::{dot2, gemv_dot2_colmajor};
 use crate::exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
 use alloc::{vec, vec::Vec};
@@ -161,8 +164,13 @@ fn eval_bounds_from_cols<'a>(
     b_col: impl Fn(usize) -> &'a [f64],
     x_col: impl Fn(usize) -> &'a [f64],
     r_col: impl Fn(usize) -> &'a [f64],
+    exact_zeros: &[bool],
 ) -> Result<GoalCertResult, GoalCertError> {
     let q = m_rhs - 1;
+    let r_col = |c: usize| Residual {
+        rounded: r_col(c),
+        exact_zeros: exact_zeros[c],
+    };
     let mut u_diag = vec![0.0f64; m_rhs];
     for (c, slot) in u_diag.iter_mut().enumerate().take(m_rhs) {
         *slot = gram_up(r_col(c), noise_floor);
@@ -277,7 +285,7 @@ pub fn goal_cert_gp_posterior(
 
     // Column slices of B, X, and the single-rounded residual.
     // T_{a,b} = 0.5 * ((B_a^T X_b + X_a^T R_b) + (B_b^T X_a + X_b^T R_a)),
-    // with every product and sum rounded outward and every nonzero r widened.
+    // with every product and sum rounded outward and every rounded r widened.
     let mut b_cols = vec![vec![0.0f64; n]; m_rhs];
     let mut x_cols = vec![vec![0.0f64; n]; m_rhs];
     let mut r_cols = vec![vec![0.0f64; n]; m_rhs];
@@ -295,6 +303,11 @@ pub fn goal_cert_gp_posterior(
             r_cols[c][i] = rij;
         }
     }
+    let exact_zeros = exact_zero_columns(&r_cols, &x_cols, |f| {
+        for (row, values) in k_mat.chunks_exact(n).enumerate() {
+            values.iter().for_each(|&v| f(row, v));
+        }
+    });
 
     let mut res = eval_bounds_from_cols(
         m_rhs,
@@ -303,6 +316,7 @@ pub fn goal_cert_gp_posterior(
         |c| &b_cols[c],
         |c| &x_cols[c],
         |c| &r_cols[c],
+        &exact_zeros,
     )?;
     res.residual = residual;
     Ok(res)
@@ -364,6 +378,14 @@ pub fn goal_cert_gp_posterior_colmajor(
         return Err(GoalCertError::NonFinite);
     }
 
+    let r_cols: Vec<&[f64]> = residual_cm.chunks_exact(n).collect();
+    let x_cols: Vec<&[f64]> = x_mat_cm.chunks_exact(n).collect();
+    let exact_zeros = exact_zero_columns(&r_cols, &x_cols, |f| {
+        for values in k_mat_cm.chunks_exact(n) {
+            values.iter().enumerate().for_each(|(row, &v)| f(row, v));
+        }
+    });
+
     // 2. Borrow contiguous columns directly (zero transpose copies!).
     let mut res = eval_bounds_from_cols(
         m_rhs,
@@ -372,6 +394,7 @@ pub fn goal_cert_gp_posterior_colmajor(
         |c| &b_mat_cm[c * n..(c + 1) * n],
         |c| &x_mat_cm[c * n..(c + 1) * n],
         |c| &residual_cm[c * n..(c + 1) * n],
+        &exact_zeros,
     )?;
     res.residual = residual_cm;
     Ok(res)
@@ -385,9 +408,56 @@ fn sqrt_nonneg(x: f64) -> f64 {
     crate::siam::sqrt_f64(x)
 }
 
+/// A column of the rounded residual.
+#[derive(Clone, Copy)]
+struct Residual<'a> {
+    rounded: &'a [f64],
+    /// Every zero of the column is the exact residual, not one that underflowed.
+    exact_zeros: bool,
+}
+
+/// Exponent of the lowest set bit of a finite number, or `None` for a zero.
+fn lowest_bit(x: f64) -> Option<i32> {
+    let (_, significand, exp) = decode_f64(x);
+    (significand != 0).then(|| exp + significand.trailing_zeros() as i32)
+}
+
+/// For each column, whether every zero in the rounded residual `B - K X` is exact.
+///
+/// An entry of `B` is a multiple of `2^-1074`. If the products of the entry are too, then so is
+/// the residual, and it rounds to zero only if it is zero. `each_k` calls its argument with the
+/// row and the value of every entry of `K`.
+fn exact_zero_columns<C: AsRef<[f64]>>(
+    r_cols: &[C],
+    x_cols: &[C],
+    each_k: impl Fn(&mut dyn FnMut(usize, f64)),
+) -> Vec<bool> {
+    let mut exact = vec![true; r_cols.len()];
+    if r_cols.iter().all(|r| !r.as_ref().contains(&0.0)) {
+        return exact;
+    }
+    let mut k_low: Vec<Option<i32>> = vec![None; r_cols[0].as_ref().len()];
+    each_k(&mut |row, v| {
+        if let Some(bit) = lowest_bit(v) {
+            k_low[row] = Some(k_low[row].map_or(bit, |low| low.min(bit)));
+        }
+    });
+    for (slot, (r, x)) in exact.iter_mut().zip(r_cols.iter().zip(x_cols)) {
+        let Some(x_low) = x.as_ref().iter().filter_map(|&v| lowest_bit(v)).min() else {
+            continue;
+        };
+        *slot = r
+            .as_ref()
+            .iter()
+            .zip(&k_low)
+            .all(|(&r, k)| r != 0.0 || k.is_none_or(|k| k + x_low >= -1074));
+    }
+    exact
+}
+
 // Outward rounding of the sharp Loewner interval. A nonzero residual entry
-// is widened by one ulp first. An exact zero stays zero, so a zero column
-// keeps a zero width when the collective subnormal mass flushes to zero.
+// is widened by one ulp first. An exact zero stays zero, so a column of exact
+// zeros keeps a zero width.
 #[inline(always)]
 fn next_up(x: f64) -> f64 {
     if x.is_nan() || x == f64::INFINITY {
@@ -652,6 +722,8 @@ fn pow2(exp: i32) -> f64 {
         f64::from_bits(1u64 << (exp + 1074))
     }
 }
+/// Upper bound of `sum_i r_i^2 / d_i` over `zeros` residuals that underflowed,
+/// so `|r_i| <= 2^-1075`, for `d_i >= d_min`.
 fn zero_residual_u_up(zeros: u64, d_min: f64) -> f64 {
     if zeros == 0 || !d_min.is_finite() || d_min <= 0.0 {
         return 0.0;
@@ -662,14 +734,12 @@ fn zero_residual_u_up(zeros: u64, d_min: f64) -> f64 {
     if exp > 1023 {
         return f64::INFINITY;
     }
-    if exp < -1074 {
-        return 0.0;
-    }
-    pow2(exp)
+    pow2(exp.max(-1074))
 }
+/// Encloses the exact residual whose rounded value is `v`.
 #[inline(always)]
-fn widen_rn(v: f64) -> (f64, f64) {
-    if v == 0.0 {
+fn widen_rn(v: f64, exact_zero: bool) -> (f64, f64) {
+    if v == 0.0 && exact_zero {
         return (0.0, 0.0);
     }
     if !v.is_finite() {
@@ -732,19 +802,24 @@ fn term_up_interval(lo: f64, hi: f64, d: f64) -> f64 {
     mul_up(sq, inv)
 }
 #[inline(always)]
-fn gram_up_impl(r: &[f64], d: &[f64]) -> f64 {
+fn gram_up_impl(r: Residual<'_>, d: &[f64]) -> f64 {
+    let exact_zeros = r.exact_zeros;
+    let r = r.rounded;
     let mut s = 0.0;
     let mut zeros = 0u64;
     let mut d_min = f64::INFINITY;
     for i in 0..r.len() {
         if r[i] == 0.0 {
+            if exact_zeros {
+                continue;
+            }
             zeros += 1;
             if d[i] < d_min {
                 d_min = d[i];
             }
             continue;
         }
-        let (lo, hi) = widen_rn(r[i]);
+        let (lo, hi) = widen_rn(r[i], exact_zeros);
         s = add_up(s, term_up_interval(lo, hi, d[i]));
     }
     if zeros > 0 {
@@ -754,11 +829,11 @@ fn gram_up_impl(r: &[f64], d: &[f64]) -> f64 {
 }
 #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
 #[target_feature(enable = "fma")]
-unsafe fn gram_up_fma(r: &[f64], d: &[f64]) -> f64 {
+unsafe fn gram_up_fma(r: Residual<'_>, d: &[f64]) -> f64 {
     gram_up_impl(r, d)
 }
 #[inline]
-fn gram_up(r: &[f64], d: &[f64]) -> f64 {
+fn gram_up(r: Residual<'_>, d: &[f64]) -> f64 {
     #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
     if std::is_x86_feature_detected!("fma") {
         // Safety: runtime check confirmed hardware FMA.
@@ -766,13 +841,32 @@ fn gram_up(r: &[f64], d: &[f64]) -> f64 {
     }
     gram_up_impl(r, d)
 }
+/// Upper bound of `|r0 r1| / d` for rounded residuals, at least one of them zero, and whether a
+/// zero is exact. The division comes first, because `2^-1074 / d` can be large.
+fn cross_zero_up((v0, exact0): (f64, bool), (v1, exact1): (f64, bool), d: f64) -> f64 {
+    if v0 == 0.0 && exact0 || v1 == 0.0 && exact1 {
+        return 0.0;
+    }
+    if v0 == 0.0 && v1 == 0.0 {
+        return zero_residual_u_up(1, d);
+    }
+    let other = next_up((v0 + v1).abs());
+    mul_up(mul_up(other, inv_up(d)), f64::from_bits(1))
+}
 #[inline(always)]
-fn cross_bounds_impl(r0: &[f64], r1: &[f64], d: &[f64]) -> (f64, f64) {
+fn cross_bounds_impl(r0: Residual<'_>, r1: Residual<'_>, d: &[f64]) -> (f64, f64) {
     let mut lo = 0.0;
     let mut hi = 0.0;
-    for i in 0..r0.len() {
-        let (a0, b0) = widen_rn(r0[i]);
-        let (a1, b1) = widen_rn(r1[i]);
+    for i in 0..d.len() {
+        let (v0, v1) = (r0.rounded[i], r1.rounded[i]);
+        if v0 == 0.0 || v1 == 0.0 {
+            let term = cross_zero_up((v0, r0.exact_zeros), (v1, r1.exact_zeros), d[i]);
+            lo = add_down(lo, -term);
+            hi = add_up(hi, term);
+            continue;
+        }
+        let (a0, b0) = widen_rn(v0, r0.exact_zeros);
+        let (a1, b1) = widen_rn(v1, r1.exact_zeros);
         let mut plo = f64::INFINITY;
         let mut phi = f64::NEG_INFINITY;
         for &x in &[a0, b0] {
@@ -794,11 +888,11 @@ fn cross_bounds_impl(r0: &[f64], r1: &[f64], d: &[f64]) -> (f64, f64) {
 }
 #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
 #[target_feature(enable = "fma")]
-unsafe fn cross_bounds_fma(r0: &[f64], r1: &[f64], d: &[f64]) -> (f64, f64) {
+unsafe fn cross_bounds_fma(r0: Residual<'_>, r1: Residual<'_>, d: &[f64]) -> (f64, f64) {
     cross_bounds_impl(r0, r1, d)
 }
 #[inline]
-fn cross_bounds(r0: &[f64], r1: &[f64], d: &[f64]) -> (f64, f64) {
+fn cross_bounds(r0: Residual<'_>, r1: Residual<'_>, d: &[f64]) -> (f64, f64) {
     #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
     if std::is_x86_feature_detected!("fma") {
         // Safety: runtime check confirmed hardware FMA.
@@ -832,11 +926,11 @@ fn dot_bounds(a: &[f64], b: &[f64]) -> (f64, f64) {
     dot_bounds_impl(a, b)
 }
 #[inline(always)]
-fn dot_xr_impl(x: &[f64], r: &[f64]) -> (f64, f64) {
+fn dot_xr_impl(x: &[f64], r: Residual<'_>) -> (f64, f64) {
     let mut lo = 0.0;
     let mut hi = 0.0;
     for i in 0..x.len() {
-        let (a, b) = widen_rn(r[i]);
+        let (a, b) = widen_rn(r.rounded[i], r.exact_zeros);
         let (p0, p1) = prod_bounds(x[i], a);
         let (q0, q1) = prod_bounds(x[i], b);
         let plo = if p0 < q0 { p0 } else { q0 };
@@ -848,11 +942,11 @@ fn dot_xr_impl(x: &[f64], r: &[f64]) -> (f64, f64) {
 }
 #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
 #[target_feature(enable = "fma")]
-unsafe fn dot_xr_fma(x: &[f64], r: &[f64]) -> (f64, f64) {
+unsafe fn dot_xr_fma(x: &[f64], r: Residual<'_>) -> (f64, f64) {
     dot_xr_impl(x, r)
 }
 #[inline]
-fn dot_xr(x: &[f64], r: &[f64]) -> (f64, f64) {
+fn dot_xr(x: &[f64], r: Residual<'_>) -> (f64, f64) {
     #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
     if std::is_x86_feature_detected!("fma") {
         // Safety: runtime check confirmed hardware FMA.
@@ -1882,6 +1976,24 @@ mod tests {
         assert_eq!(zero.var_width[0], 0.0);
         assert_eq!(zero.var_lo[0], 1.0);
         assert_eq!(zero.var_hi[0], 1.0);
+
+        // K X = 2^-972 (1 - 2^-104), so the residual 2^-1076 rounds to zero, B^T X is a
+        // binary64 number, and the exact mean B^T K^-1 B is just above it.
+        let k = f64::MIN_POSITIVE + f64::from_bits(1);
+        let x = ((1_u64 << 52) - 1) as f64 * 0.25;
+        let b = pow2(-972);
+        let lost = goal_cert_gp_posterior(&[k], &[b, b], &[x, x], &[k], &[0.0], 1, 2)
+            .expect("underflowed residual");
+        assert_eq!(lost.residual, [0.0, 0.0]);
+        let above = next_up(b * x);
+        assert!(lost.mean_center[0] + lost.mean_half_width[0] >= above);
+        assert!(lost.mean_half_width[0] <= 4.0 * (above - b * x));
+        assert!(lost.var_lo[0] <= -above && -b * x <= lost.var_hi[0]);
+        assert!(lost.u_diag.iter().all(|&u| u > 0.0));
+        let cm = goal_cert_gp_posterior_colmajor(&[k], &[b, b], &[x, x], &[k], &[0.0], 1, 2)
+            .expect("underflowed residual, by columns");
+        assert_eq!(cm.mean_half_width, lost.mean_half_width);
+        assert_eq!(cm.var_lo, lost.var_lo);
 
         let mut nan_bounds = zero.clone();
         nan_bounds.mean_half_width[0] = f64::NAN;

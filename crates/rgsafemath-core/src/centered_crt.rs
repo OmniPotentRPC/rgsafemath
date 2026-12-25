@@ -21,10 +21,10 @@ use crate::dispatch::ExactGemmArm;
 #[cfg(feature = "std")]
 use crate::dispatch::{ArmFeatures, arm_features, context_features};
 #[cfg(feature = "std")]
-use crate::exact::certified_product_ns;
+use crate::exact::certified_ns;
 use crate::exact::{
-    DenseResidualError, ExactResidualEngine, Expected, FEW, Statistics, certified_product,
-    live_operands, run_product,
+    DenseResidualError, ExactResidualEngine, Expected, FEW, Statistics, beats_a_scan,
+    certified_product, live_operands, run_product,
 };
 use alloc::{vec, vec::Vec};
 
@@ -1133,8 +1133,8 @@ pub struct OutputLatticePlan {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExactGemmSelect {
     /// Bit-exact engine with the lowest expected time for these operands, see
-    /// [`output_lattice_exact_gemm`]. At most 16 outputs, or products with a single inner index,
-    /// take the same way in all of them, and then nothing is asked or timed.
+    /// [`output_lattice_exact_gemm`]. For at most 16 outputs, for a single inner index and for few
+    /// columns the way is always the same one, and then nothing is asked or timed.
     Auto,
     /// Deferred-carry dense bounded-limb product.
     BoundedLimb,
@@ -2607,7 +2607,7 @@ fn auto_product_into(
     {
         return Err(DenseResidualError::Shape);
     }
-    if k <= 1 || out.len() <= FEW {
+    if k <= 1 || out.len() <= FEW || beats_a_scan(sizes, false) {
         if certified_product(a, b, sizes, out)? {
             return Ok(());
         }
@@ -2666,7 +2666,7 @@ fn exact_product_features(
 ) -> ArmFeatures {
     let [m, k, n] = sizes;
     let phi = context_features(m, k, n, active_products, bit_width, channels);
-    arm_features(phi, certified_product_ns(sizes, active_products as f64))
+    arm_features(phi, certified_ns(sizes, active_products as f64, false))
 }
 
 #[allow(clippy::too_many_arguments)]

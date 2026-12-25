@@ -2,6 +2,7 @@
 #include "rgsafemath.h"
 #include "rgsafemath_enzyme.h"
 
+#include <fenv.h>
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -66,7 +67,39 @@ static int check_binary128_short_sqrt(void) {
     return EXIT_SUCCESS;
 }
 
+/* Exact functions round to the nearest number in every rounding mode of the caller. */
+static int check_rounding_modes(void) {
+    const int modes[4] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+    /* One row just above the middle between 1 and the next number, and one just above 1. */
+    const double a[6] = {1.0, 0x1p-53, 0x1p-80, 1.0, 0x1p-80, 0.0};
+    const double b[3] = {1.0, 1.0, 1.0};
+    const double c[2] = {0.0, 0.0};
+    const double want[2] = {1.0 + DBL_EPSILON, 1.0};
+    for (int i = 0; i < 4; ++i) {
+        double sums[2], dots[2], products[2], residuals[2];
+        CHECK(fesetround(modes[i]) == 0);
+        for (int row = 0; row < 2; ++row) {
+            sums[row] = rgsafemath_repro_sum(a + 3 * row, 3);
+            dots[row] = rgsafemath_repro_dot(a + 3 * row, b, 3);
+        }
+        const int status = rgsafemath_exact_gemm(a, b, 2, 3, 1, 0, products)
+            | rgsafemath_gemm_exact_residual(a, b, c, 2, 3, 1, residuals);
+        const int mode = fegetround();
+        CHECK(fesetround(FE_TONEAREST) == 0);
+        CHECK(status == RGSAFEMATH_OK);
+        CHECK(mode == modes[i]);
+        for (int row = 0; row < 2; ++row) {
+            CHECK(sums[row] == want[row]);
+            CHECK(dots[row] == want[row]);
+            CHECK(products[row] == want[row]);
+            CHECK(residuals[row] == -want[row]);
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
 int main(void) {
+    CHECK(check_rounding_modes() == EXIT_SUCCESS);
     rgsafemath_version_t ver = rgsafemath_abi_version();
     CHECK(ver.major == RGSAFEMATH_VERSION_MAJOR);
     CHECK(ver.minor == RGSAFEMATH_VERSION_MINOR);

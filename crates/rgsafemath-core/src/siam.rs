@@ -317,6 +317,9 @@ pub fn acos_certified(x: f64) -> f64 {
 ///   strictly above `f64::MIN_POSITIVE = 2^-1022` (zero subnormal rounding loss).
 pub(crate) const NORM_SAFE_MIN: f64 = f64::from_bits(((-420 + 1023) as u64) << 52);
 pub(crate) const NORM_SAFE_MAX: f64 = f64::from_bits(((480 + 1023) as u64) << 52);
+/// Tail entries between checks of the speculative product proof.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+const NORM_PROOF_CHUNK: usize = 128;
 
 /// Squares of a 1..7 element tail, computed in vector lanes.
 ///
@@ -380,6 +383,36 @@ unsafe fn tail_products_sq256(ptr: *const f64, start: usize, n: usize) -> ([f64;
     (hs, rs)
 }
 
+/// Largest nonnegative magnitude whose doubled square does not exceed `min_p`.
+/// A non-finite or negative `min_p` yields zero, so any positive magnitude
+/// fails the dominance proof.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+fn dominant_limit(min_p: f64) -> f64 {
+    if !(min_p.is_finite() && min_p > 0.0) {
+        return 0.0;
+    }
+    let half = min_p * 0.5;
+    let mut limit = sqrt_f64(half);
+    // Step down until the doubled square of `limit` does not exceed `min_p`.
+    let mut guard = 0;
+    while guard < 4 {
+        let mut bound = limit * limit;
+        bound += bound;
+        if bound.is_finite() && min_p >= bound {
+            break;
+        }
+        limit = f64::from_bits(limit.to_bits() - 1);
+        guard += 1;
+    }
+    let mut bound = limit * limit;
+    bound += bound;
+    if bound.is_finite() && min_p >= bound {
+        limit
+    } else {
+        0.0
+    }
+}
+
 /// Same 16-lane topology as [`blue_norm2_avx512_twosum`].
 ///
 /// The first 2048 aligned entries use Knuth's two-sum.
@@ -388,14 +421,17 @@ unsafe fn tail_products_sq256(ptr: *const f64, start: usize, n: usize) -> ([f64;
 /// tail square.
 /// That step matches the two-sum pair, so the certified bits stay.
 /// Any other tail repeats the two-sum.
+/// Once a chunk of that tail has already failed the proof, the speculative
+/// product step stops and the rest of the tail uses the two-sum once.
 /// A non-finite accumulator or maximum returns `None`.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
     use core::arch::x86_64::{
-        __m512d, __m512i, _mm512_add_pd, _mm512_and_si512, _mm512_castpd_si512, _mm512_fmsub_pd,
-        _mm512_loadu_pd, _mm512_max_epu64, _mm512_min_epu64, _mm512_mul_pd, _mm512_set1_epi64,
-        _mm512_storeu_pd, _mm512_storeu_si512, _mm512_sub_pd,
+        __m512d, __m512i, _mm512_add_pd, _mm512_and_si512, _mm512_castpd_si512,
+        _mm512_cmpgt_epu64_mask, _mm512_cmplt_epu64_mask, _mm512_fmsub_pd, _mm512_loadu_pd,
+        _mm512_max_epu64, _mm512_min_epu64, _mm512_mul_pd, _mm512_set1_epi64, _mm512_storeu_pd,
+        _mm512_storeu_si512, _mm512_sub_pd,
     };
 
     #[inline(always)]
@@ -473,7 +509,20 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
     if i + 16 <= aligned {
         let save_p0 = p0;
         let save_p1 = p1;
-        let (sp0, sc0, sp1, sc1, mx, mn) = unsafe {
+        let mut lane = [0.0_f64; 16];
+        unsafe {
+            _mm512_storeu_pd(lane.as_mut_ptr(), save_p0);
+            _mm512_storeu_pd(lane.as_mut_ptr().add(8), save_p1);
+        }
+        let mut min_p = lane[0];
+        for &v in &lane[1..] {
+            if v < min_p {
+                min_p = v;
+            }
+        }
+        // A tail magnitude above `limit` already fails the dominance proof.
+        let limit = dominant_limit(min_p);
+        let (sp0, sc0, sp1, sc1, mx, mn, stopped) = unsafe {
             let mut mx0 = _mm512_set1_epi64(0);
             let mut mx1 = mx0;
             let mut mn0 = min_init;
@@ -483,6 +532,10 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
             let mut sp1 = p1;
             let mut sc1 = c1;
             let mut j = i;
+            let mut stopped = false;
+            let mut next_check = i + NORM_PROOF_CHUNK;
+            let safe_min = _mm512_set1_epi64(NORM_SAFE_MIN.to_bits() as i64);
+            let limit_bits = _mm512_set1_epi64(limit.to_bits() as i64);
             while j + 16 <= aligned {
                 let a0 = _mm512_loadu_pd(ptr.add(j));
                 let a1 = _mm512_loadu_pd(ptr.add(j + 8));
@@ -501,27 +554,28 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
                 sc1 = _mm512_add_pd(sc1, _mm512_fmsub_pd(a1, a1, _mm512_sub_pd(t1, sp1)));
                 sp1 = t1;
                 j += 16;
+                if j >= next_check && j + 16 <= aligned {
+                    next_check = j + NORM_PROOF_CHUNK;
+                    let low = _mm512_cmplt_epu64_mask(mn0, safe_min)
+                        | _mm512_cmplt_epu64_mask(mn1, safe_min);
+                    let high = _mm512_cmpgt_epu64_mask(mx0, limit_bits)
+                        | _mm512_cmpgt_epu64_mask(mx1, limit_bits);
+                    if low != 0 || high != 0 {
+                        stopped = true;
+                        break;
+                    }
+                }
             }
             let mx = hmax_u64(_mm512_max_epu64(mx0, mx1));
             let mn = hmin_u64(_mm512_min_epu64(mn0, mn1));
-            (sp0, sc0, sp1, sc1, mx, mn)
+            (sp0, sc0, sp1, sc1, mx, mn, stopped)
         };
         bits = _mm512_max_epu64(bits, _mm512_set1_epi64(mx as i64));
         let maxa = f64::from_bits(mx);
         let mut bound = maxa * maxa;
         bound += bound;
-        let mut lane = [0.0_f64; 16];
-        unsafe {
-            _mm512_storeu_pd(lane.as_mut_ptr(), save_p0);
-            _mm512_storeu_pd(lane.as_mut_ptr().add(8), save_p1);
-        }
-        let mut min_p = lane[0];
-        for &v in &lane[1..] {
-            if v < min_p {
-                min_p = v;
-            }
-        }
-        let proved = mn >= NORM_SAFE_MIN.to_bits()
+        let proved = !stopped
+            && mn >= NORM_SAFE_MIN.to_bits()
             && mx < 0x7ff0_0000_0000_0000
             && bound.is_finite()
             && min_p >= bound;
@@ -531,6 +585,18 @@ unsafe fn blue_norm2_avx512_dominating(x: &[f64]) -> Option<(f64, Sum2)> {
             p1 = sp1;
             c1 = sc1;
             i = aligned;
+        } else if stopped {
+            while i + 16 <= aligned {
+                let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };
+                let a1 = unsafe { _mm512_loadu_pd(ptr.add(i + 8)) };
+                bits = _mm512_max_epu64(bits, _mm512_and_si512(_mm512_castpd_si512(a0), abs_mask));
+                bits = _mm512_max_epu64(bits, _mm512_and_si512(_mm512_castpd_si512(a1), abs_mask));
+                unsafe {
+                    sq_sum(&mut p0, &mut c0, a0);
+                    sq_sum(&mut p1, &mut c1, a1);
+                }
+                i += 16;
+            }
         } else {
             while i + 16 <= aligned {
                 let a0 = unsafe { _mm512_loadu_pd(ptr.add(i)) };

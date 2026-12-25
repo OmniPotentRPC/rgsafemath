@@ -306,6 +306,7 @@ impl Plan {
 }
 
 /// Adds numbers modulo `2^64`.
+#[cfg(feature = "par")]
 fn add_to(sums: &mut [u64], numbers: &[u64]) {
     for (sum, &x) in sums.iter_mut().zip(numbers) {
         *sum = sum.wrapping_add(x);

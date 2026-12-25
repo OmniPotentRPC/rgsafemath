@@ -2116,7 +2116,7 @@ pub fn gemm_dot2(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, out: &mut [
     }
 
     // Expected nanoseconds for an output and for a product.
-    let ns = 3.0 * out.len() as f64 + 0.3 * (m * n * k) as f64;
+    let ns = 3.0 * out.len() as f64 + 0.3 * out.len() as f64 * k as f64;
     let row = |(): &mut (), i: usize, crow: &mut [f64]| {
         let arow = &a[i * k..][..k];
         for (j, dst) in crow.iter_mut().enumerate() {

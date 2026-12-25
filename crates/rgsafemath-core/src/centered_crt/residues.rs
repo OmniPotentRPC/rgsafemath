@@ -1428,7 +1428,7 @@ pub(super) fn product_of_bytes(a: &[u8], b: &[u8], [k, n]: [usize; 2]) -> Vec<u6
             }
         }
         let of_b = &of_b[..];
-        let ns = 0.05 * (a.len() / k * inner.len() * n) as f64;
+        let ns = 0.05 * out.len() as f64 * inner.len() as f64;
         for_rows(
             &mut out,
             n,

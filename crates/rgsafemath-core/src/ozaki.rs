@@ -742,7 +742,7 @@ fn matmul_mod_u32_simd(
     out: &mut [u32],
 ) {
     // Expected nanoseconds are 0.08, 0.16 or 0.5 for each product.
-    let products = (m * n * ck) as f64;
+    let products = m as f64 * n as f64 * ck as f64;
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         if std::is_x86_feature_detected!("avx512f") {
@@ -1505,10 +1505,18 @@ pub fn gram_upper_f32(rows: &[u16], cols: usize) -> (Vec<f32>, Vec<f32>) {
 }
 
 /// SIMD-accelerated `f64` upper-triangular Gram (AVX-512F -> AVX2+FMA -> scalar).
+///
+/// # Panics
+/// If `cols * cols` overflows.
 pub fn gram_upper_f64_simd(rows: &[u16], cols: usize) -> (Vec<f64>, Vec<f64>) {
     if cols == 0 {
         return (Vec::new(), Vec::new());
     }
+    // The vector kernels write all of these sums through pointers.
+    assert!(
+        cols.checked_mul(cols).is_some(),
+        "gram_upper_f64_simd: cols * cols overflows"
+    );
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         if std::is_x86_feature_detected!("avx512f") {
@@ -1739,6 +1747,12 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "cols * cols overflows")]
+    fn gram_refuses_a_size_whose_square_overflows() {
+        gram_upper_f64_simd(&[1], 1usize << (usize::BITS / 2));
     }
 
     #[test]

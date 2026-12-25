@@ -231,9 +231,19 @@ fn mean_cold(x: &[f64]) -> f64 {
     short_sum(x) / (n as i64) as f64
 }
 
-/// Mean of a slice with Sum2.
+/// Mean of a slice with Sum2. A value that is not finite gives the mean of
+/// the plain sum, whose infinity the compensation would turn into NaN.
 #[inline]
 pub fn frame_mean(x: &[f64]) -> f64 {
+    let m = mean_sum2(x);
+    if m.is_nan() {
+        return x.iter().sum::<f64>() / (x.len() as i64) as f64;
+    }
+    m
+}
+
+#[inline(always)]
+fn mean_sum2(x: &[f64]) -> f64 {
     let n = x.len();
     if n < 8 {
         return short_sum(x) / (n as i64) as f64;
@@ -1704,6 +1714,15 @@ mod avx {
         }
     }
 
+    /// The last `k` of the `n >= 8` values at `p` in the top `k` lanes, the
+    /// others zero. A masked load of the first `k` lanes reaches past the
+    /// slice, and past a page that costs it an assist.
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn tail(p: *const f64, n: usize, k: usize) -> __m512d {
+        unsafe { _mm512_maskz_mov_pd((0xff00u16 >> k) as u8, _mm512_loadu_pd(p.add(n - 8))) }
+    }
+
     #[target_feature(enable = "avx512f")]
     pub(super) unsafe fn mean_impl<const DIV: bool>(x: &[f64]) -> f64 {
         unsafe {
@@ -1728,12 +1747,7 @@ mod avx {
                     return fin(fold256(t, e).value());
                 }
                 let s0 = _mm512_loadu_pd(p);
-                let a1 = if n == 16 {
-                    _mm512_loadu_pd(p.add(8))
-                } else {
-                    let mask = ((1u16 << (n - 8)) - 1) as u8;
-                    _mm512_maskz_loadu_pd(mask, p.add(8))
-                };
+                let a1 = tail(p, n, n - 8);
                 let t = _mm512_add_pd(s0, a1);
                 let bb = _mm512_sub_pd(t, s0);
                 let e = _mm512_add_pd(
@@ -1775,12 +1789,7 @@ mod avx {
                     );
                     s0 = t;
                     if n > 24 {
-                        let a3 = if n == 32 {
-                            _mm512_loadu_pd(p.add(24))
-                        } else {
-                            let mask = ((1u16 << (n - 24)) - 1) as u8;
-                            _mm512_maskz_loadu_pd(mask, p.add(24))
-                        };
+                        let a3 = tail(p, n, n - 24);
                         let t1 = _mm512_add_pd(s1, a3);
                         let bb1 = _mm512_sub_pd(t1, s1);
                         c1 = _mm512_add_pd(
@@ -1790,8 +1799,7 @@ mod avx {
                         s1 = t1;
                     }
                 } else {
-                    let mask = ((1u16 << (n - 16)) - 1) as u8;
-                    let a2 = _mm512_maskz_loadu_pd(mask, p.add(16));
+                    let a2 = tail(p, n, n - 16);
                     let t = _mm512_add_pd(s0, a2);
                     let bb = _mm512_sub_pd(t, s0);
                     c0 = _mm512_add_pd(
@@ -1829,8 +1837,7 @@ mod avx {
                 i += 8;
             }
             if i < n {
-                let mask = ((1u16 << (n - i)) - 1) as u8;
-                step_add(&mut s3, &mut c3, _mm512_maskz_loadu_pd(mask, p.add(i)));
+                step_add(&mut s3, &mut c3, tail(p, n, n - i));
             }
             let (s02, c02) = merge512(s0, c0, s2, c2);
             let (s13, c13) = merge512(s1, c1, s3, c3);
@@ -3482,6 +3489,19 @@ mod tests {
             (s >> 11) as f64 / (1u64 << 53) as f64 * 10.0 - 5.0
         };
         (0..n).map(|_| [r(), r(), r()]).collect()
+    }
+
+    #[test]
+    fn frame_mean_keeps_a_cancelled_term_and_an_infinity() {
+        for n in 3..120 {
+            let mut x = vec![0.0; n];
+            x[0] = 1e16;
+            x[1] = 1.0;
+            x[n - 1] = -1e16;
+            assert_eq!(frame_mean(&x), 1.0 / n as f64, "n={n}");
+            x[n / 2] = f64::INFINITY;
+            assert_eq!(frame_mean(&x), f64::INFINITY, "n={n}");
+        }
     }
 
     #[test]

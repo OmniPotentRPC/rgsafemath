@@ -209,7 +209,7 @@ impl Iterator for Places {
 
 /// Copies the start of `from`. After the end of it come zeros.
 #[inline(always)]
-fn copy_start<const C: usize>(from: &[f64], to: &mut [[f64; 8]; C]) {
+pub(super) fn copy_start<const C: usize>(from: &[f64], to: &mut [[f64; 8]; C]) {
     if let Some(from) = from.as_chunks().0.first_chunk() {
         *to = *from;
         return;
@@ -262,7 +262,7 @@ fn open_outputs<const C: usize, const R: usize>(values: &[[[f64; 8]; C]; R]) -> 
 
 /// Copies as many of eight numbers as `to` has room for.
 #[inline(always)]
-fn copy_eight(from: &[f64; 8], to: &mut [f64]) {
+pub(super) fn copy_eight(from: &[f64; 8], to: &mut [f64]) {
     if let Some(to) = to.first_chunk_mut() {
         *to = *from;
         return;

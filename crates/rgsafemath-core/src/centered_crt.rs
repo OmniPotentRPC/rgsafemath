@@ -22,9 +22,9 @@ use crate::dispatch::{
 };
 use crate::environment::in_default;
 use crate::exact::{
-    DenseResidualError, ExactResidualEngine, Expected, FEW, FULL_BASE, Statistics, certified_ns,
-    certified_product, is_dense, largest, live_operands, run_product, sampled_numbers, scan_ns,
-    small_product, wants_live_operands,
+    DenseResidualError, ExactResidualEngine, Expected, FEW, FULL_BASE, Sample, Statistics,
+    certified_ns, certified_product, largest, live_operands, plain_ns, plain_product, run_product,
+    scan_ns, small_product, wants_live_operands,
 };
 use crate::scan::{self, Fields};
 use alloc::{vec, vec::Vec};
@@ -2140,15 +2140,30 @@ fn auto_product_into(
     if k <= 1 || out.len() <= FEW {
         return certified_or_engine((a, b), sizes, out);
     }
-    let sample = sampled_numbers((a, b), sizes);
-    if is_clear(sizes, sample) {
-        return clear_product((a, b), sizes, sample, out);
+    let sample = Sample::new((a, b), sizes);
+    let (products, clear) = (sample.numbers[0], is_clear(sizes, sample));
+    let maybe_plain = sample.may_suit_plain_sums(sizes, None);
+    let certified = || certified_ns(sizes, sample.numbers, None);
+    if clear && !maybe_plain {
+        let run = || certified_or_engine((a, b), sizes, out);
+        return without_choice(sizes, products, certified, run);
     }
     let started = Clock::start();
     let statistics = Statistics::new((a, b), (k, n))?;
     if statistics.is_zero() {
         out.fill(0.0);
         return Ok(());
+    }
+    if maybe_plain && statistics.suits_plain_sums(sizes, None) {
+        let run = || {
+            plain_product((a, b), sizes, out);
+            Ok(())
+        };
+        return without_choice(sizes, products, || plain_ns(sizes), run);
+    }
+    if clear {
+        let run = || certified_or_engine((a, b), sizes, out);
+        return without_choice(sizes, products, certified, run);
     }
     fastest_product((a, b), sizes, &statistics, None, started, out)
 }
@@ -2168,43 +2183,42 @@ fn certified_or_engine(
 
 /// Whether a sample of the entries is enough to choose certificates. They are then expected to take
 /// less time than all other arms on the narrowest lattice, or less than a choice between them.
-///
-/// `sample` has the numbers of nonzero products and of nonzero entries of `A` that follow from it.
-fn is_clear(sizes: [usize; 3], sample: [f64; 2]) -> bool {
-    if is_dense(sizes, sample) {
+fn is_clear(sizes: [usize; 3], sample: Sample) -> bool {
+    if sample.is_dense(sizes) {
         return true;
     }
-    let certified = certified_ns(sizes, sample, None);
-    let engine = Expected::new(sizes, sample[0], sample[1], true).least();
+    let [products, entries] = sample.numbers;
+    let certified = certified_ns(sizes, sample.numbers, None);
+    let engine = Expected::new(sizes, products, entries, true).least();
     // One vector of moduli is the least that a CRT arm needs.
     let other = engine.min(residues::expected_ns(sizes, 1));
     // Without a nonzero product in the sample, the statistics may find that all are zero.
-    sample[0] > 0.0 && certified < other.max(scan_ns(sizes) + DISPATCH_NS)
+    products > 0.0 && certified < other.max(scan_ns(sizes) + DISPATCH_NS)
 }
 
-/// `A B` if that [is clear](is_clear). The dispatcher learns from some of these products how long
-/// certificates take.
-fn clear_product(
-    (a, b): (&[f64], &[f64]),
-    sizes: [usize; 3],
-    sample: [f64; 2],
-    out: &mut [f64],
+/// Computes a product with `run`, and without a choice of the dispatcher. That counts for the arm
+/// that begins with certificates. From some of these products the dispatcher learns how long they
+/// take, compared to `expected_ns`.
+fn without_choice(
+    [m, k, n]: [usize; 3],
+    products: f64,
+    expected_ns: impl FnOnce() -> f64,
+    run: impl FnOnce() -> Result<(), DenseResidualError>,
 ) -> Result<(), DenseResidualError> {
     #[cfg(feature = "std")]
     if global_dispatcher_count(ExactGemmArm::BoundedLimb) {
         let started = Clock::start();
-        certified_or_engine((a, b), sizes, out)?;
+        run()?;
         let elapsed_ns = started.elapsed_ns();
-        let [m, k, n] = sizes;
-        let phi = context_features(m, k, n, sample[0] as usize, 0, 0);
-        let phis = arm_features(phi, certified_ns(sizes, sample, None));
+        let phi = context_features(m, k, n, products as usize, 0, 0);
+        let phis = arm_features(phi, expected_ns());
         let arm = ExactGemmArm::BoundedLimb;
         global_dispatcher_observe(arm, phis[arm.index()], elapsed_ns);
         return Ok(());
     }
     #[cfg(not(feature = "std"))]
-    let _ = sample;
-    certified_or_engine((a, b), sizes, out)
+    let _ = (m, k, n, products, expected_ns);
+    run()
 }
 
 /// `A B` for more than one inner index and at least one nonzero product.

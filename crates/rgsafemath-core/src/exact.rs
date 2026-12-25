@@ -20,6 +20,9 @@
 //! computes them with about twice the working precision and a bound for the error. If that
 //! decides how the exact sum rounds, the output is done.
 //!
+//! Matrices of integers and others with few digits need no certificate if binary64 holds all of
+//! their sums. Then `plain` computes the product with one fused operation for each of its terms.
+//!
 //! Some shapes need less. With a single inner index, every output is one fused multiply-add.
 //! For few outputs, the pass looks at each operand as a whole and not at every inner index. For
 //! few outputs, or if one operand is much larger than the other one, inner indices that meet
@@ -35,9 +38,11 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::hint::select_unpredictable;
 
 mod certified;
+mod plain;
 mod small;
 pub(crate) use certified::expected_ns as certified_ns;
 pub(crate) use certified::{largest, product as certified_product, wants_live_operands};
+pub(crate) use plain::expected_ns as plain_ns;
 pub(crate) use small::product as small_product;
 
 pub(crate) const FULL_LIMBS: usize = 67;
@@ -420,57 +425,108 @@ impl Statistics {
         let certified = scan_ns(sizes) + certified_ns(sizes, numbers, Some(share_of_c));
         certified < self.expected(sizes).least_with_c()
     }
+
+    /// Whether binary64 holds all sums of products and of an entry of `c`, and [`plain::product`]
+    /// is expected to take less time than both engines. There must be a nonzero product, and `c`
+    /// must be finite.
+    pub(crate) fn suits_plain_sums(&self, sizes: [usize; 3], c: Option<&[f64]>) -> bool {
+        if plain::expected_ns(sizes) > self.expected(sizes).least() {
+            return false;
+        }
+        let (mut base, bits) = self.lattice();
+        let mut top = base + bits;
+        let of_c = c.and_then(|c| scan::fields(&[scan::whole(c)]).next().flatten());
+        if let Some(of_c) = of_c {
+            base = base.min(of_c.bottom - 1023);
+            top = top.max(of_c.top - 1022) + 1;
+        }
+        top - base <= 53 && base >= -1074 && top < 1024
+    }
 }
 
-/// Estimates of [`Statistics::numbers`] from a few entries. No operand is empty.
-pub(crate) fn sampled_numbers((a, b): (&[f64], &[f64]), [_, _, n]: [usize; 3]) -> [f64; 2] {
-    let entries = nonzero_share(a) * a.len() as f64;
-    [entries * nonzero_share(b) * n as f64, entries]
+/// `A B` with plain sums, see [`Statistics::suits_plain_sums`].
+pub(crate) fn plain_product((a, b): (&[f64], &[f64]), sizes: [usize; 3], out: &mut [f64]) {
+    plain::product((a, b, None), 1.0, sizes, out);
 }
 
-/// Whether the sample of [`sampled_numbers`] has no zero.
-///
-/// Certificates are then the fastest way, unless there are so many inner indices that residues
-/// pay.
-pub(crate) fn is_dense([m, k, n]: [usize; 3], sample: [f64; 2]) -> bool {
-    k <= 256 && sample[0] == (m * k * n) as f64 && fused()
+/// What at most 512 entries of each operand tell about a product.
+#[derive(Clone, Copy)]
+pub(crate) struct Sample {
+    /// Estimates of [`Statistics::numbers`].
+    pub(crate) numbers: [f64; 2],
+    /// The entries have so few digits that binary64 holds their products.
+    short: bool,
 }
 
-/// The part of the entries that are not zero, among at most 512 of them.
+impl Sample {
+    /// No operand is empty.
+    pub(crate) fn new((a, b): (&[f64], &[f64]), [_, _, n]: [usize; 3]) -> Self {
+        let ((share_a, zeros_a), (share_b, zeros_b)) = (sampled(a), sampled(b));
+        let entries = share_a * a.len() as f64;
+        Self {
+            numbers: [entries * share_b * n as f64, entries],
+            short: (53 - zeros_a) + (53 - zeros_b) <= 53,
+        }
+    }
+
+    /// Whether there is no zero among the entries. Certificates are then a faster way than any
+    /// engine, unless there are so many inner indices that residues pay.
+    pub(crate) fn is_dense(&self, [m, k, n]: [usize; 3]) -> bool {
+        k <= 256 && self.numbers[0] == (m * k * n) as f64 && fused()
+    }
+
+    /// Whether it pays to look at all entries, because binary64 may hold every sum. `share_of_c`
+    /// is that of [`certified_ns`].
+    pub(crate) fn may_suit_plain_sums(&self, sizes: [usize; 3], share_of_c: Option<f64>) -> bool {
+        self.short
+            && fused()
+            && scan_ns(sizes) + plain::expected_ns(sizes)
+                < certified_ns(sizes, self.numbers, share_of_c)
+    }
+}
+
+/// The part of the entries that are not zero.
 fn nonzero_share(entries: &[f64]) -> f64 {
+    sampled(entries).0
+}
+
+/// The part of the entries that are not zero, and how many bits are zero at the end of all of them.
+/// Only 512 entries count.
+fn sampled(entries: &[f64]) -> (f64, u32) {
     const EACH: usize = 8;
     const PLACES: usize = 64;
 
     #[inline(always)]
-    fn count(entries: &[f64]) -> usize {
-        let mut count = 0;
+    fn add(entries: &[f64], count: &mut u64, bits: &mut u64) {
         for x in entries {
-            count += usize::from(is_nonzero(*x));
+            *count += u64::from(is_nonzero(*x));
+            *bits |= x.to_bits();
         }
-        count
     }
 
-    struct Share<'a>(&'a [f64]);
-    impl Job for Share<'_> {
-        type Out = f64;
+    struct Sampled<'a>(&'a [f64]);
+    impl Job for Sampled<'_> {
+        type Out = (f64, u32);
         #[inline(always)]
-        fn run<E: Eight>(self) -> f64 {
+        fn run<E: Eight>(self) -> Self::Out {
             let len = self.0.len();
+            let (mut count, mut bits) = (0, 1 << 52);
             if len <= PLACES * EACH {
-                return count(self.0) as f64 / len as f64;
+                add(self.0, &mut count, &mut bits);
+            } else {
+                for i in 0..PLACES as u64 {
+                    // The multiples of the golden ratio spread over all entries, and not in step
+                    // with the rows.
+                    let part = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let at = (u128::from(part) * (len - EACH) as u128) >> 64;
+                    add(&self.0[at as usize..][..EACH], &mut count, &mut bits);
+                }
             }
-            let mut all = 0;
-            for i in 0..PLACES as u64 {
-                // The multiples of the golden ratio spread over all entries, and not in step with
-                // the rows.
-                let part = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let at = (u128::from(part) * (len - EACH) as u128) >> 64;
-                all += count(&self.0[at as usize..][..EACH]);
-            }
-            all as f64 / (PLACES * EACH) as f64
+            let share = count as f64 / len.min(PLACES * EACH) as f64;
+            (share, bits.trailing_zeros())
         }
     }
-    dispatch(Share(entries))
+    dispatch(Sampled(entries))
 }
 
 /// Nanoseconds that the statistics are expected to take on one core.
@@ -1628,16 +1684,20 @@ fn gemm_exact_core(
         None => Ok(false),
     };
     let share_of_c = || c.map_or(0.0, nonzero_share);
+    let sample = (certified && mn > FEW).then(|| Sample::new((a, b), sizes));
     // Without the statistics, the products may need the wide grid or not.
-    let at_once = certified
-        && (mn <= FEW || {
-            let numbers = sampled_numbers((a, b), sizes);
+    let certify_first = certified
+        && sample.is_none_or(|sample| {
+            let numbers = sample.numbers;
             let engine = Expected::new(sizes, numbers[0], numbers[1], true);
             // The statistics may find that every product is zero.
-            is_dense(sizes, numbers)
+            sample.is_dense(sizes)
                 || numbers[0] > 0.0
                     && certified_ns(sizes, numbers, Some(share_of_c())) < engine.least_with_c()
         });
+    let maybe_plain =
+        sample.is_some_and(|sample| sample.may_suit_plain_sums(sizes, Some(share_of_c())));
+    let at_once = certify_first && !maybe_plain;
     if at_once {
         // This looks at the entries of `C`.
         if certify(out)? {
@@ -1651,9 +1711,13 @@ fn gemm_exact_core(
         copy_c(c, out);
         return Ok(());
     }
+    if maybe_plain && statistics.suits_plain_sums(sizes, c) {
+        plain::product((a, b, c), -1.0, sizes, out);
+        return Ok(());
+    }
     if certified
         && !at_once
-        && statistics.prefers_certificates(sizes, share_of_c())
+        && (certify_first || statistics.prefers_certificates(sizes, share_of_c()))
         && certify(out)?
     {
         return Ok(());

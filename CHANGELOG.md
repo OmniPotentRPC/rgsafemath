@@ -36,7 +36,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ### Fixed
 - A wide reproducible binary128 dot uses the full bin array when a dropped
-  product has the other sign or the dropped products cancel.
+  product has the other sign, the dropped products cancel, or a same-sign
+  tail can carry into the extracted window.
 - `exact_gemm`, `gemm_dot2`, `ozaki2_gemm` and `blue_norm2_rows` return in a forked child process, such as a worker of `multiprocessing` on Linux.
   A child has no threads in its pool, and 0.13.0 waited for them forever.
 - A parallel loop ends when its rows are done, also while threads of the pool are still asleep.
@@ -51,8 +52,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 ### Changed
 - Binary128 square root normalizes a run of short subnormals in AVX-512
   registers before the same correctly rounded residual.
-- A reproducible binary128 dot whose exponents span more than one window rounds
-  from the leading products and keeps the exact bits.
+- A reproducible binary128 dot whose least bits fit the leading bins is summed
+  exactly. A same-sign tail below the extracted window is a sticky bit. Any
+  wider dropped tail uses the full bin array.
   Exponents that fit in one 384-bit window add the exact products with AVX-512
   IFMA, and those bits match the scalar window.
   A wide nonnegative dot whose largest product is at least `2^16384` is positive

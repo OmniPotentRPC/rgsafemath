@@ -1728,17 +1728,15 @@ fn cluster_round(
     let exp0 = anchor + (start as i32) * 32;
     let low_sticky = bins[..start].iter().any(|bin| *bin != 0);
     if omit != 0 {
-        // Sticky stands in for omitted products only when all of them have
-        // the sign of the kept sum.
+        // round_mag takes sticky only for a residue strictly below bit 0 of
+        // `mag`. `len` omitted products stay below
+        // `2^(anchor + 225 + ceil_log2(len))`.
         let reinforces = if sign == 0 { omit == 1 } else { omit == 2 };
         if !reinforces {
             return None;
         }
-        let top = bins[h] as u32;
-        let bit = 31 - top.leading_zeros();
-        let msb_exp = exp0 + ((h - start) as i32) * 32 + bit as i32;
-        let guard = 339 + ceil_log2(len);
-        if msb_exp < anchor + guard {
+        let tail_bound = i64::from(anchor) + 225 + i64::from(ceil_log2(len));
+        if i64::from(exp0) < tail_bound {
             return None;
         }
     }
@@ -2007,7 +2005,6 @@ mod window_tests {
     }
 
     #[test]
-    #[test]
     fn cancelled_tail_does_not_bump_an_exact_tie() {
         let near = repro(Arith::Correct as u32);
         let pow2 = |exp: i32, neg: bool| {
@@ -2053,7 +2050,6 @@ mod window_tests {
     }
 
     #[test]
-
     fn cluster_bin_refuses_an_overflowing_add() {
         let mut bins = [0i64; super::CLUSTER_BINS];
         bins[0] = i64::MAX - 5;
@@ -2137,5 +2133,82 @@ mod window_tests {
             slow(&cancel_x, &cancel_y, near),
             "parallel cancelled tail"
         );
+        let zero = repro(Arith::TowardZero as u32);
+        assert!(super::cluster_dot(&up_x, &up_y, 2, zero).is_some());
+        assert_eq!(
+            dot_one(&up_x, &up_y, 1, 2, zero),
+            slow(&up_x, &up_y, zero),
+            "toward zero keeps the tie when the tail is below the window"
+        );
+        assert!(super::cluster_dot(&down_x, &down_y, 2, zero).is_some());
+        assert_eq!(
+            dot_one(&down_x, &down_y, 1, 2, zero),
+            slow(&down_x, &down_y, zero),
+            "toward zero keeps a negative tie"
+        );
+    }
+
+    #[test]
+    fn same_sign_dropped_tail_does_not_carry() {
+        let near = repro(Arith::Correct as u32);
+        let zero = repro(Arith::TowardZero as u32);
+        let pow2 = |exp: i32, neg: bool| {
+            let field = (exp + 16_383) as u64;
+            let mut hi = field << 48;
+            if neg {
+                hi |= 1u64 << 63;
+            }
+            Binary128::from_bits(0, hi)
+        };
+        let big = pow2(112, false);
+        let neg_big = pow2(112, true);
+        let half = pow2(-25, false);
+        let low = pow2(-178, false);
+        let drop_a = pow2(-88, false);
+        let drop_b = pow2(-89, false);
+        let ones = Binary128::from_bits(0, 0x400d_fffc_0000_0000);
+        let ones_ulp = Binary128::from_bits(0, 0x400e_fffe_0000_0000);
+        assert_eq!(
+            slow(&[ones], &[low], near),
+            Binary128::from_bits(0, 0x3f5b_fffc_0000_0000),
+            "kept gap below the tie"
+        );
+        assert_eq!(
+            slow(&[ones_ulp], &[low], near),
+            Binary128::from_bits(0, 0x3f5c_fffe_0000_0000),
+            "kept gap below the next ulp"
+        );
+        let base = pow2(-50, false);
+        let up = Binary128::from_bits(1, base.hi);
+        let x = [big, drop_a, neg_big, half, ones];
+        let y = [big, drop_b, big, half, low];
+        assert_eq!(slow(&x, &y, near), up, "oracle rounds the carried tie up");
+        assert_eq!(dot_one(&x, &y, 1, x.len(), near), up);
+        assert!(super::cluster_dot(&x, &y, x.len(), near).is_none());
+        let mut parallel = near;
+        parallel.threads = 4;
+        parallel.share = 1;
+        assert_eq!(super::repro_dot(&x, &y, parallel), up);
+        let x = [big, drop_a, neg_big, half, ones_ulp];
+        let y = [big, drop_b, big, half, low];
+        assert_eq!(slow(&x, &y, zero), up, "oracle crosses the ulp");
+        assert_eq!(dot_one(&x, &y, 1, x.len(), zero), up);
+        assert!(super::cluster_dot(&x, &y, x.len(), zero).is_none());
+        let mut parallel_z = zero;
+        parallel_z.threads = 4;
+        parallel_z.share = 1;
+        assert_eq!(super::repro_dot(&x, &y, parallel_z), up);
+        let x = [big, drop_a, neg_big, half, ones];
+        let y = [
+            neg_big,
+            pow2(-89, true),
+            neg_big,
+            pow2(-25, true),
+            pow2(-178, true),
+        ];
+        let neg_up = Binary128::from_bits(1, base.hi | (1 << 63));
+        assert_eq!(slow(&x, &y, near), neg_up, "negative oracle");
+        assert_eq!(dot_one(&x, &y, 1, x.len(), near), neg_up);
+        assert!(super::cluster_dot(&x, &y, x.len(), near).is_none());
     }
 }

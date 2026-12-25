@@ -4,7 +4,8 @@
 //! Products with a few columns.
 //!
 //! A row of these outputs does not fill a vector. So the lanes share the products of each output,
-//! and [`Raised::gather`] adds them up for eight rows at a time.
+//! and [`Raised::gather`] adds them up for eight rows at a time. If there are only few products, it
+//! takes less time to copy the eight rows of `A` so that each lane has one of them.
 //!
 //! The norm of eight rows of `A` together times the norm of a column of `B` is at least the sum of
 //! the magnitudes of the products for each of the eight outputs. So their sums have one scale, and
@@ -33,10 +34,13 @@ const CANCELLED: f64 = 1.0 / (1u64 << 45) as f64;
 /// The most columns.
 const MOST: usize = 4;
 
-/// Whether this module takes products with `k` inner indices and `n` columns. With three or four
-/// columns, it takes enough products to make up for the time that the lanes need to add up theirs.
-pub(super) fn fits(k: usize, n: usize) -> bool {
-    n <= 2 || n <= MOST && k >= 64
+/// Each lane has a row of its own if there are at most so many inner indices for each column.
+const IN_LANES: usize = 14;
+
+/// Whether this module takes products of these sizes. With three or four columns, it takes eight
+/// rows or many products for each output.
+pub(super) fn fits([m, k, n]: [usize; 3]) -> bool {
+    n <= 2 || n <= MOST && (m >= 8 || k >= 64)
 }
 
 /// Computes all outputs, which are expected to take `ns` nanoseconds.
@@ -150,6 +154,7 @@ impl<'a> Narrow<'a> {
         // The entries of `C` are likely to cancel most of the products. With enough groups, the
         // first one tells whether they do.
         let (mut three, mut open) = (c.is_some() && groups < 8, false);
+        let mut lanes = [[0.0; 8]; IN_LANES * MOST];
         let mut next = power_above_all::<E>(&a[..8 * k])?;
         for group in 0..groups {
             let (row, power) = (first(group), next);
@@ -157,8 +162,13 @@ impl<'a> Narrow<'a> {
                 // It takes a while until this number is ready, and the sums below do not wait.
                 next = power_above_all::<E>(&a[first(group + 1) * k..][..8 * k])?;
             }
+            let of_a = &a[row * k..][..8 * k];
+            if k <= IN_LANES * N {
+                into_lanes::<E>(of_a, k, &mut lanes);
+            }
             let mut eight = EightRows {
-                a: &a[row * k..][..8 * k],
+                a: of_a,
+                lanes: &lanes,
                 columns: self.columns,
                 tops: of_b,
                 entries: None,
@@ -290,9 +300,28 @@ fn squares<E: Eight, const V: usize>(numbers: &[f64]) -> f64 {
     all.total()
 }
 
+/// Copies eight rows with `k` numbers each. Lane `i` has those of row `i`.
+#[inline(always)]
+fn into_lanes<E: Eight>(rows: &[f64], k: usize, lanes: &mut [[f64; 8]]) {
+    for (start, lanes) in (0..k).step_by(4).zip(lanes.chunks_exact_mut(4)) {
+        let mut fours = [[E::Half::splat(0.0); 4]; 2];
+        for (i, row) in fours.as_flattened_mut().iter_mut().enumerate() {
+            let row_of_a = &rows[i * k..][..k];
+            *row = E::Half::load_start(&row_of_a[start..]);
+        }
+        let [first, last] = fours;
+        let (first, last) = (E::Half::transpose(first), E::Half::transpose(last));
+        for (t, lanes) in lanes.iter_mut().enumerate() {
+            E::whole([first[t], last[t]]).store(lanes);
+        }
+    }
+}
+
 /// Eight rows of a product with `N` columns.
 struct EightRows<'a, const N: usize> {
     a: &'a [f64],
+    /// The same rows from [`into_lanes`] if there are few inner indices.
+    lanes: &'a [[f64; 8]],
     /// The columns of `B` one after the other.
     columns: &'a [f64],
     /// For the sums in each column.
@@ -324,14 +353,22 @@ impl<const N: usize> EightRows<'_, N> {
     #[inline(always)]
     fn outputs<E: Eight, const THREE: bool>(&self, values: &mut [[f64; 8]; N]) -> bool {
         let k = self.a.len() / 8;
+        let in_lanes = k <= IN_LANES * N;
         // The entry of `C` is one more product.
-        let errors = Errors::new::<THREE>(k + 1, k.div_ceil(8).min(DEPTH) + 1, 8);
+        let errors = if in_lanes {
+            Errors::new::<THREE>(k + 1, k + 1, 1)
+        } else {
+            Errors::new::<THREE>(k + 1, k.div_ceil(8).min(DEPTH) + 1, 8)
+        };
         let mut scales = [Scale::new(E::splat(0.0), errors); N];
         for (scale, top) in scales.iter_mut().zip(self.tops) {
             *scale = Scale::new(E::splat(top), errors);
         }
         // Two or three registers for each sum, and some for the factors.
         let sums = match (E::REGISTERS >= 32, THREE, N) {
+            (true, ..) if in_lanes => self.sums_in_lanes::<E, THREE, N>(&scales),
+            (_, false, 2 | 4) if in_lanes => self.sums_in_lanes::<E, THREE, 2>(&scales),
+            _ if in_lanes => self.sums_in_lanes::<E, THREE, 1>(&scales),
             (true, false, 1) => self.sums::<E, THREE, 8, 1>(&scales),
             (true, false, 2) => self.sums::<E, THREE, 4, 2>(&scales),
             (true, false, _) => self.sums::<E, THREE, 2, N>(&scales),
@@ -343,7 +380,7 @@ impl<const N: usize> EightRows<'_, N> {
         };
         let mut open = false;
         for (j, values) in values.iter_mut().enumerate() {
-            let mut sum = Raised::gather(&sums[j], scales[j]);
+            let mut sum = sums[j];
             if let Some(entries) = &self.entries {
                 sum = sum.add_product(E::load(&entries[j]), E::splat(-1.0));
             }
@@ -354,12 +391,40 @@ impl<const N: usize> EightRows<'_, N> {
         open
     }
 
-    /// The running sums for the outputs in each column, from tiles of `R` rows and `C` columns.
+    /// The sums for the outputs in each column, `C` columns at a time, if each lane has a row of
+    /// its own.
+    #[inline(always)]
+    fn sums_in_lanes<E: Eight, const THREE: bool, const C: usize>(
+        &self,
+        scales: &[Scale<E>; N],
+    ) -> [Raised<E, THREE>; N] {
+        let k = self.a.len() / 8;
+        let mut sums = [Raised::new(scales[0]); N];
+        for first in (0..N).step_by(C) {
+            let (mut now, mut columns) = ([sums[0]; C], [&self.columns[..0]; C]);
+            for (j, (now, column)) in now.iter_mut().zip(&mut columns).enumerate() {
+                *now = Raised::new(scales[first + j]);
+                *column = &self.columns[(first + j) * k..][..k];
+            }
+            for (t, a) in self.lanes[..k].iter().enumerate() {
+                let a = E::load(a);
+                for (now, column) in now.iter_mut().zip(&columns) {
+                    *now = now.add_product(a, E::splat(column[t]));
+                }
+            }
+            for (j, now) in now.iter().enumerate() {
+                sums[first + j] = *now;
+            }
+        }
+        sums
+    }
+
+    /// The sums for the outputs in each column, from tiles of `R` rows and `C` columns.
     #[inline(always)]
     fn sums<E: Eight, const THREE: bool, const R: usize, const C: usize>(
         &self,
         scales: &[Scale<E>; N],
-    ) -> [[Raised<E, THREE>; 8]; N] {
+    ) -> [Raised<E, THREE>; N] {
         let k = self.a.len() / 8;
         let mut sums = [[Raised::new(scales[0]); 8]; N];
         for row in (0..8).step_by(R) {
@@ -384,7 +449,7 @@ impl<const N: usize> EightRows<'_, N> {
                             *now = now.settle();
                         }
                     }
-                    add_products(&mut now, a, b);
+                    now = add_products(now, a, b);
                 }
                 for (r, now) in now.iter().enumerate() {
                     for (j, now) in now.iter().enumerate() {
@@ -393,17 +458,21 @@ impl<const N: usize> EightRows<'_, N> {
                 }
             }
         }
-        sums
+        let mut all = [Raised::new(scales[0]); N];
+        for (j, all) in all.iter_mut().enumerate() {
+            *all = Raised::gather(&sums[j], scales[j]);
+        }
+        all
     }
 }
 
-/// Adds the products of some rows and columns, which all have the same length.
+/// The sums `now` and the products of some rows and columns, which all have the same length.
 #[inline(always)]
 fn add_products<E: Eight, const THREE: bool, const R: usize, const C: usize>(
-    now: &mut [[Raised<E, THREE>; C]; R],
+    mut now: [[Raised<E, THREE>; C]; R],
     a: [&[f64]; R],
     b: [&[f64]; C],
-) {
+) -> [[Raised<E, THREE>; C]; R] {
     let len = a[0].len();
     let (eights, rest) = (len / 8, len / 8 * 8);
     let (mut rows, mut columns) = ([&[[0.0; 8]; 0][..]; R], [&[[0.0; 8]; 0][..]; C]);
@@ -436,6 +505,7 @@ fn add_products<E: Eight, const THREE: bool, const R: usize, const C: usize>(
             }
         }
     }
+    now
 }
 
 /// The outputs that are [`OPEN`]. That is all of them if there are fewer than eight rows.

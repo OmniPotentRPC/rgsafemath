@@ -1488,6 +1488,10 @@ mod tests {
         let tile = Tile::new((a, b), [m, k, n], &statistics);
         let moduli = select_output_lattice_moduli(&tile.plan, low_byte).unwrap();
         let exponent = tile.plan.lattice_exp;
+        if moduli.is_empty() {
+            assert_eq!(tile.plan.active_products, 0);
+            return;
+        }
         let mut want = Vec::new();
         for row in a.chunks_exact(k) {
             for j in 0..n {
@@ -1537,7 +1541,7 @@ mod tests {
             [1010, 20, 9],
             [980, 80, 3],
             [0, 4, 5],
-            [0, 100, 4],
+            [0, 90, 4],
             [2000, 47, 6],
         ];
         for sizes in shapes {
@@ -1559,8 +1563,8 @@ mod tests {
                     }
                 }
                 assert_product((&a, &b), sizes, false);
-                if let Some(x) = a.first_mut() {
-                    *x = f64::from_bits(x.to_bits() ^ 1);
+                if a[0] != 0.0 {
+                    a[0] = f64::from_bits(a[0].to_bits() ^ 1);
                 }
                 assert_product((&a, &b), sizes, true);
             }
@@ -1642,6 +1646,8 @@ mod tests {
                         }
                         let away = u128::from(next()) % (3 * NOISE);
                         x = low.saturating_sub(away) + u128::from(next()) % (3 * NOISE);
+                        // No fraction is above a half.
+                        x = x.min(u128::MAX >> 1);
                     }
                     let exponent = match next() % 4 {
                         0 => -1074 - (next() % 300) as i32,

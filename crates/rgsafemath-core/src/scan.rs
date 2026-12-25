@@ -14,6 +14,7 @@
 use alloc::vec::Vec;
 
 const SIGN: u64 = 1 << 63;
+const EXPONENT: u64 = 0x7ff << 52;
 
 /// Four lanes of 64 bits.
 trait Four: Copy {
@@ -64,7 +65,8 @@ pub(crate) struct Group {
     max: [u64; 4],
     /// Smallest [`order`] of an entry.
     min: [u64; 4],
-    /// Smallest [`order`] of the lowest set bit of an entry.
+    /// Smallest [`order`] of the lowest bit that is set in the fraction of an entry. A power of
+    /// two has no such bit.
     low: [u64; 4],
     /// Number of nonzero entries.
     count: [u64; 4],
@@ -147,11 +149,10 @@ impl<V: Four> Stats<V> {
         let ordered = order(x);
         self.max = self.max.max(x);
         self.min = self.min.min(ordered);
-        // `x & (x - 1)` is `x` without its lowest set bit, and as a number it is smaller by
-        // exactly that bit. A power of two has no bit in its fraction. It loses at least a half
-        // of its value, and at most all of it.
-        let bit = x.sub_numbers(x.and(ordered));
-        self.low = self.low.min(order(bit));
+        // `x & (x - 1)` is `x` without its lowest set bit. As long as the exponent stays, it is
+        // smaller by exactly that bit. For a power of two the difference is zero.
+        let others = x.and(ordered.or(V::splat(EXPONENT)));
+        self.low = self.low.min(order(x.sub_numbers(others)));
         self.count = self.count.add(ordered.shr::<63>());
     }
 
@@ -164,8 +165,11 @@ impl<V: Four> Stats<V> {
     /// Exponent fields of the lowest bits. They are right if [`Bounds::tiny`] says no.
     #[inline(always)]
     fn bottom(self) -> V {
-        // The field of a power of two is by one larger than that of the number before it.
-        self.low.add(V::splat(SIGN + (1 << 48))).shr::<52>()
+        // The smallest entry is above all bits in its own fraction. So it counts only if it is a
+        // power of two, and then it is the smallest one of these as well. The field of a power
+        // of two is by one larger than that of the number before it.
+        let low = self.low.min(self.min);
+        low.add(V::splat(SIGN + (1 << 48))).shr::<52>()
     }
 
     /// Zero if both sets have a nonzero entry, else all bits.
@@ -208,7 +212,9 @@ pub(crate) fn fields(groups: &[Group]) -> impl Iterator<Item = Option<Fields>> {
             bottom: if least < TINY {
                 1023 - 1074
             } else {
-                field(group.low[i] + (1 << 48))
+                // As in `Stats::bottom`.
+                let low = i64::min(group.low[i] as i64, group.min[i] as i64);
+                field(low as u64 + (1 << 48))
             },
         })
     };
@@ -1006,11 +1012,11 @@ mod tests {
             assert_eq!(got.top, want.top, "{what}, set {i}");
             // The field of a power of two may be given as the one before.
             assert!((want.least - 1..=want.least).contains(&got.least), "{what}");
-            let bottom = want.bottom - 1..=want.bottom;
-            assert!(
-                bottom.contains(&got.bottom) || got.least < TINY,
-                "{what}, {i}"
-            );
+            if got.has_exact_bottom() {
+                assert_eq!(got.bottom, want.bottom, "{what}, set {i}");
+            } else {
+                assert_eq!(got.bottom, -51, "{what}, set {i}");
+            }
         }
     }
 
@@ -1130,6 +1136,7 @@ mod tests {
             }
             for (isa, got) in each!(bounds, bounds_with, &groups_a, &groups_b) {
                 assert!(got.bottom <= want.bottom, "{isa}");
+                assert!(got.bottom == want.bottom || want.tiny, "{isa}");
                 want.bottom = got.bottom;
                 assert_eq!(got, want, "{isa}");
             }

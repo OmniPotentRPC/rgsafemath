@@ -550,7 +550,16 @@ fn live_indices(a: &[f64], b: &[f64], k: usize, n: usize, few: bool) -> Option<V
         }
     }
     let count = all.iter().filter(|&&bits| bits != 0).count();
-    (2 * count <= k).then(|| (0..k).filter(|&t| all[t] != 0).collect())
+    (2 * count <= k).then(|| {
+        // Each index overwrites the last one if that has only zeros.
+        let (mut live, mut next) = (vec![0; count + 1], 0);
+        for (t, bits) in all.iter().enumerate() {
+            live[next] = t;
+            next += usize::from(*bits != 0);
+        }
+        live.truncate(count);
+        live
+    })
 }
 
 // ============================================================================

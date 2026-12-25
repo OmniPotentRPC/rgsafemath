@@ -8,6 +8,7 @@
 
 use super::layout::l1_stream_elems;
 use super::plain::{dot_fast, sumsq_fast};
+use crate::shared::for_rows;
 use crate::siam::sqrt_f64;
 use crate::tuned_profiles::runtime_cpu_profile;
 
@@ -841,23 +842,13 @@ fn fill_sumsq_partials(
     ahead: usize,
     partials: &mut [f64],
 ) {
-    #[cfg(feature = "par")]
-    {
-        use rayon::prelude::*;
-        partials.par_iter_mut().enumerate().for_each(|(k, slot)| {
-            let start = k * chunk;
-            let end = (start + chunk).min(x.len());
-            *slot = chunk_sumsq(&x[start..end], walk, ahead);
-        });
-    }
-    #[cfg(not(feature = "par"))]
-    {
-        for (k, slot) in partials.iter_mut().enumerate() {
-            let start = k * chunk;
-            let end = (start + chunk).min(x.len());
-            *slot = chunk_sumsq(&x[start..end], walk, ahead);
-        }
-    }
+    // Expected nanoseconds for an entry.
+    let ns = 0.14 * x.len() as f64;
+    let part = |(): &mut (), k: usize, out: &mut [f64]| {
+        let part = k * chunk..((k + 1) * chunk).min(x.len());
+        out[0] = chunk_sumsq(&x[part], walk, ahead);
+    };
+    for_rows(partials, 1, ns, || (), part);
 }
 
 /// Optional long plain dot under a memory walk.
@@ -942,23 +933,13 @@ fn fill_dot_partials(
     ahead: usize,
     partials: &mut [f64],
 ) {
-    #[cfg(feature = "par")]
-    {
-        use rayon::prelude::*;
-        partials.par_iter_mut().enumerate().for_each(|(k, slot)| {
-            let start = k * chunk;
-            let end = (start + chunk).min(x.len());
-            *slot = chunk_dot(&x[start..end], &y[start..end], walk, ahead);
-        });
-    }
-    #[cfg(not(feature = "par"))]
-    {
-        for (k, slot) in partials.iter_mut().enumerate() {
-            let start = k * chunk;
-            let end = (start + chunk).min(x.len());
-            *slot = chunk_dot(&x[start..end], &y[start..end], walk, ahead);
-        }
-    }
+    // Expected nanoseconds for a pair of entries.
+    let ns = 0.3 * x.len() as f64;
+    let part = |(): &mut (), k: usize, out: &mut [f64]| {
+        let part = k * chunk..((k + 1) * chunk).min(x.len());
+        out[0] = chunk_dot(&x[part.clone()], &y[part], walk, ahead);
+    };
+    for_rows(partials, 1, ns, || (), part);
 }
 
 /// Optional parallel long plain norm.

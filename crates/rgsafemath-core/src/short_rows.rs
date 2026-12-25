@@ -10,15 +10,9 @@
 use crate::eft::dot2;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::eft::{Sum2, isa_flags};
+use crate::shared::for_parts;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::siam::{blue_norm2, finish_fast};
-
-#[cfg(feature = "par")]
-use rayon::prelude::*;
-
-/// Below this product the packed kernel stays on the calling thread.
-#[cfg(all(feature = "par", feature = "std", target_arch = "x86_64"))]
-const PACKED_PARALLEL_ELEMS: usize = 65_536;
 
 /// Euclidean norms of short rows.
 ///
@@ -26,23 +20,24 @@ const PACKED_PARALLEL_ELEMS: usize = 65_536;
 /// The caller then uses one [`blue_norm2`] per row.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub(crate) fn pack_norm_rows(data: &[f64], rows: usize, cols: usize, out: &mut [f64]) -> bool {
-    if cols == 0 || cols >= 8 || rows < 8 {
+    let isa = isa_flags();
+    let vectors = isa.avx512f || isa.avx2 && isa.fma;
+    if cols == 0 || cols >= 8 || rows < 8 || !vectors {
         return false;
     }
-    let isa = isa_flags();
-    if isa.avx512f {
-        run_norm_blocks(data, rows, cols, out, |part, n, dst| unsafe {
-            norm_rows_avx512(part, n, cols, dst);
-        });
-        return true;
-    }
-    if isa.avx2 && isa.fma {
-        run_norm_blocks(data, rows, cols, out, |part, n, dst| unsafe {
-            norm_rows_avx2(part, n, cols, dst);
-        });
-        return true;
-    }
-    false
+    let kernel = if isa.avx512f {
+        norm_rows_avx512
+    } else {
+        norm_rows_avx2
+    };
+    // Expected nanoseconds for an entry.
+    let ns = 0.5 * data.len() as f64;
+    for_parts(out, 64, ns, |at, out| {
+        let part = &data[at * cols..][..out.len() * cols];
+        // Safety: the CPU has the instructions of this kernel.
+        unsafe { kernel(part, out.len(), cols, out) };
+    });
+    true
 }
 
 #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
@@ -72,111 +67,29 @@ pub fn dot2_rows(x: &[f64], y: &[f64], rows: usize, cols: usize, out: &mut [f64]
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     if cols < 8 && rows >= 8 {
         let isa = isa_flags();
-        if isa.avx512f {
-            run_dot_blocks(x, y, rows, cols, out, |xs, ys, n, dst| unsafe {
-                dot_rows_avx512(xs, ys, n, cols, dst);
+        if isa.avx512f || isa.avx2 && isa.fma {
+            let kernel = if isa.avx512f {
+                dot_rows_avx512
+            } else {
+                dot_rows_avx2
+            };
+            // Expected nanoseconds for an entry.
+            let ns = 0.4 * x.len() as f64;
+            return for_parts(out, 64, ns, |at, out| {
+                let part = at * cols..(at + out.len()) * cols;
+                // Safety: the CPU has the instructions of this kernel.
+                unsafe { kernel(&x[part.clone()], &y[part], out.len(), cols, out) };
             });
-            return;
         }
-        if isa.avx2 && isa.fma {
-            run_dot_blocks(x, y, rows, cols, out, |xs, ys, n, dst| unsafe {
-                dot_rows_avx2(xs, ys, n, cols, dst);
-            });
-            return;
+    }
+    // Expected nanoseconds for a row and for an entry.
+    let ns = 10.0 * rows as f64 + 0.25 * x.len() as f64;
+    for_parts(out, 1, ns, |at, out| {
+        for (r, dst) in (at..).zip(out) {
+            let row = r * cols..(r + 1) * cols;
+            *dst = dot2(&x[row.clone()], &y[row]);
         }
-    }
-    dot2_rows_scalar(x, y, rows, cols, out);
-}
-
-fn dot2_rows_scalar(x: &[f64], y: &[f64], rows: usize, cols: usize, out: &mut [f64]) {
-    #[cfg(feature = "par")]
-    if rows * cols >= 65_536 && rows > 1 && rayon::current_num_threads() > 1 {
-        out.par_iter_mut().enumerate().for_each(|(r, dst)| {
-            let a = r * cols;
-            *dst = dot2(&x[a..a + cols], &y[a..a + cols]);
-        });
-        return;
-    }
-    for (r, dst) in out.iter_mut().enumerate().take(rows) {
-        let a = r * cols;
-        *dst = dot2(&x[a..a + cols], &y[a..a + cols]);
-    }
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-fn want_parallel(rows: usize, cols: usize) -> bool {
-    #[cfg(feature = "par")]
-    {
-        rows * cols >= PACKED_PARALLEL_ELEMS && rows >= 16 && rayon::current_num_threads() > 1
-    }
-    #[cfg(not(feature = "par"))]
-    {
-        let _ = (rows, cols);
-        false
-    }
-}
-
-#[cfg(all(feature = "par", feature = "std", target_arch = "x86_64"))]
-fn row_chunk(rows: usize) -> usize {
-    let threads = rayon::current_num_threads().max(1);
-    let raw = (rows / threads).max(8);
-    raw.saturating_add(7) & !7
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-fn run_norm_blocks(
-    data: &[f64],
-    rows: usize,
-    cols: usize,
-    out: &mut [f64],
-    kernel: impl Fn(&[f64], usize, &mut [f64]) + Sync,
-) {
-    if !want_parallel(rows, cols) {
-        kernel(data, rows, out);
-        #[cfg(feature = "par")]
-        return;
-    }
-    #[cfg(feature = "par")]
-    {
-        let chunk = row_chunk(rows).max(8);
-        out.par_chunks_mut(chunk)
-            .enumerate()
-            .for_each(|(block, dst)| {
-                let start = block * chunk;
-                let n = dst.len();
-                let a = start * cols;
-                kernel(&data[a..a + n * cols], n, dst);
-            });
-    }
-}
-
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-fn run_dot_blocks(
-    x: &[f64],
-    y: &[f64],
-    rows: usize,
-    cols: usize,
-    out: &mut [f64],
-    kernel: impl Fn(&[f64], &[f64], usize, &mut [f64]) + Sync,
-) {
-    if !want_parallel(rows, cols) {
-        kernel(x, y, rows, out);
-        #[cfg(feature = "par")]
-        return;
-    }
-    #[cfg(feature = "par")]
-    {
-        let chunk = row_chunk(rows).max(8);
-        out.par_chunks_mut(chunk)
-            .enumerate()
-            .for_each(|(block, dst)| {
-                let start = block * chunk;
-                let n = dst.len();
-                let a = start * cols;
-                let b = a + n * cols;
-                kernel(&x[a..b], &y[a..b], n, dst);
-            });
-    }
+    });
 }
 
 /// Out of line so a short dot inside an AVX-512 body keeps the scalar NaN bits.

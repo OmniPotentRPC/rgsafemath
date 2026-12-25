@@ -99,8 +99,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **WebAssembly (`wasm32-unknown-unknown` and `wasm32-unknown-emscripten`):**
   - `par` builds on both wasm targets.
     Rayon stays on native hosts.
-    WebAssembly runs those loops on `std::thread` when atomics are enabled, and
-    in order otherwise.
+    An Emscripten build with atomics runs those loops on `std::thread` when a
+    second thread actually starts.
+    Every other wasm build runs the same loops on the calling thread.
     The Pyodide wheel stays sequential because Pyodide will not load a pthread
     side module.
   - simd128 covers the lane kernels and `blue_norm2` when the target is built

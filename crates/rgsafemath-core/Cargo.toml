@@ -20,8 +20,9 @@ std = []
 # `cargo test --features portable` is the generic std build: AVX-512F embedded
 # rounding stays off unless the target enables it and this feature is absent.
 portable = []
-# Rayon on hosts that have it. WebAssembly keeps the feature and runs the
-# loops on `std::thread` when atomics are enabled, otherwise in order.
+# Rayon on hosts that have it. An Emscripten build with atomics runs the
+# loops on `std::thread` when a second thread actually starts. Every other
+# wasm build runs the same loops on the calling thread.
 par = ["std", "dep:rayon"]
 ndarray = ["std", "dep:ndarray"]
 serde = ["dep:serde"]

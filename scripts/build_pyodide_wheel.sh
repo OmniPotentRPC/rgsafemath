@@ -43,8 +43,9 @@ python3 scripts/wasm_checks.py rustc-at-least "${MIN_RUST}" \
 
 rustup target add wasm32-unknown-unknown wasm32-unknown-emscripten
 
-# `par` stays available on wasm. Rayon is not linked there. The loops run on
-# std::thread when atomics are enabled, and in order otherwise.
+# `par` stays available on wasm. Rayon is not linked there. An Emscripten
+# build with atomics runs the loops on std::thread when a second thread
+# actually starts. Every other wasm build runs them on the calling thread.
 require_par() {
   local target="$1"
   local log="${ROOT}/dist/par-${target}.log"

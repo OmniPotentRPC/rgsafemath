@@ -664,8 +664,8 @@ fn repro_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128
     if sched::thread_count(opts.threads, x.len()) <= 1 {
         return dot_one(x, y, 1, x.len(), opts);
     }
-    // A wide exponent span is dominated by its leading products.
-    // Unit data stays on the parallel tile, so this probe is a few lanes.
+    // A span that fits the leading bins is summed exactly.
+    // A wider span merges the full bins, in input order.
     if wide_sample(x, y)
         && let Some(value) = cluster_dot(x, y, x.len(), opts)
     {
@@ -1493,16 +1493,9 @@ fn wide_sample(x: &[Binary128], y: &[Binary128]) -> bool {
     saw && max_l.saturating_sub(min_l) > CLUSTER_DEFER
 }
 
-fn ceil_log2(n: usize) -> i32 {
-    if n <= 1 {
-        0
-    } else {
-        (usize::BITS - (n - 1).leading_zeros()) as i32
-    }
-}
-
-/// Exact rounding of a wide dot from the products near the largest exponent.
-/// `None` leaves the full bin array to own the sum.
+/// Exact sum of products whose least bits lie in the leading bins.
+/// A product below that margin still overlaps the round bit of a leading tie,
+/// so this returns `None` and the full bin array owns the sum.
 fn cluster_dot(
     x: &[Binary128],
     y: &[Binary128],
@@ -1557,8 +1550,6 @@ fn cluster_dot(
     }
     let anchor = max_lsb - CLUSTER_MARGIN;
     let mut bins = [0i64; CLUSTER_BINS];
-    // Bit 0: an omitted product is positive. Bit 1: one is negative.
-    let mut omit = 0u32;
     let mut flags = 0u32;
     for i in 0..len {
         match prod_kind(x[i], y[i]) {
@@ -1568,10 +1559,11 @@ fn cluster_dot(
             }
             ProdKind::Finite { lsb } => {
                 flags |= NONZERO;
+                // The significand sits up to 225 bits above `lsb`. Dropping
+                // every product below the anchor throws that mass away and a
+                // sticky bit cannot stand in for a cancelled tail.
                 if lsb < anchor {
-                    let prod_sign = ((x[i].hi ^ y[i].hi) >> 63) as u32;
-                    omit |= if prod_sign == 0 { 1 } else { 2 };
-                    continue;
+                    return None;
                 }
                 let ea = (x[i].hi >> 48) & 0x7fff;
                 let eb = (y[i].hi >> 48) & 0x7fff;
@@ -1584,7 +1576,7 @@ fn cluster_dot(
             }
         }
     }
-    cluster_round(&mut bins, anchor, omit, flags, len, opts)
+    cluster_round(&mut bins, anchor, flags, opts)
 }
 
 #[inline(always)]
@@ -1688,9 +1680,7 @@ fn cluster_negate(bins: &mut [i64; CLUSTER_BINS]) -> bool {
 fn cluster_round(
     bins: &mut [i64; CLUSTER_BINS],
     anchor: i32,
-    omit: u32,
     flags: u32,
-    len: usize,
     opts: Binary128Opts,
 ) -> Option<Binary128> {
     if !cluster_norm(bins) {
@@ -1714,9 +1704,6 @@ fn cluster_round(
         }
     }
     let Some(h) = highest else {
-        if omit != 0 {
-            return None;
-        }
         return Some(signed_zero(flags));
     };
     let start = h.saturating_sub(7);
@@ -1727,26 +1714,7 @@ fn cluster_round(
     }
     let exp0 = anchor + (start as i32) * 32;
     let low_sticky = bins[..start].iter().any(|bin| *bin != 0);
-    if omit != 0 {
-        // round_mag takes sticky only for a residue strictly below bit 0 of
-        // `mag`. `len` omitted products stay below
-        // `2^(anchor + 225 + ceil_log2(len))`.
-        let reinforces = if sign == 0 { omit == 1 } else { omit == 2 };
-        if !reinforces {
-            return None;
-        }
-        let tail_bound = i64::from(anchor) + 225 + i64::from(ceil_log2(len));
-        if i64::from(exp0) < tail_bound {
-            return None;
-        }
-    }
-    Some(round_mag(
-        sign,
-        exp0,
-        mag,
-        low_sticky || omit != 0,
-        round_mode(opts),
-    ))
+    Some(round_mag(sign, exp0, mag, low_sticky, round_mode(opts)))
 }
 
 fn span_fits(lsb: i32) -> bool {
@@ -2106,7 +2074,7 @@ mod window_tests {
         );
         let up_x = [a, tiny];
         let up_y = [b, Binary128::ONE];
-        assert!(super::cluster_dot(&up_x, &up_y, 2, near).is_some());
+        assert!(super::cluster_dot(&up_x, &up_y, 2, near).is_none());
         assert_eq!(
             dot_one(&up_x, &up_y, 1, 2, near),
             slow(&up_x, &up_y, near),
@@ -2115,7 +2083,7 @@ mod window_tests {
         let neg_b = Binary128::from_bits(b.lo, b.hi | (1 << 63));
         let down_x = [a, tiny];
         let down_y = [neg_b, neg_tiny];
-        assert!(super::cluster_dot(&down_x, &down_y, 2, near).is_some());
+        assert!(super::cluster_dot(&down_x, &down_y, 2, near).is_none());
         assert_eq!(
             dot_one(&down_x, &down_y, 1, 2, near),
             slow(&down_x, &down_y, near),
@@ -2134,18 +2102,58 @@ mod window_tests {
             "parallel cancelled tail"
         );
         let zero = repro(Arith::TowardZero as u32);
-        assert!(super::cluster_dot(&up_x, &up_y, 2, zero).is_some());
+        assert!(super::cluster_dot(&up_x, &up_y, 2, zero).is_none());
         assert_eq!(
             dot_one(&up_x, &up_y, 1, 2, zero),
             slow(&up_x, &up_y, zero),
-            "toward zero keeps the tie when the tail is below the window"
+            "toward zero keeps the tie under a positive tail"
         );
-        assert!(super::cluster_dot(&down_x, &down_y, 2, zero).is_some());
+        assert!(super::cluster_dot(&down_x, &down_y, 2, zero).is_none());
         assert_eq!(
             dot_one(&down_x, &down_y, 1, 2, zero),
             slow(&down_x, &down_y, zero),
             "toward zero keeps a negative tie"
         );
+    }
+
+    /// Every product is positive and the dropped one is far below the round
+    /// bit, yet the kept bits under the round bit are all ones. Adding the
+    /// tail carries into the round bit, which a sticky bit cannot do.
+    #[test]
+    fn same_sign_tail_carries_into_the_round_bit() {
+        let near = repro(Arith::Correct as u32);
+        let zero = repro(Arith::TowardZero as u32);
+        let field = |exp: i32| ((exp + 16_383) as u64) << 48;
+        let pow2 = |exp: i32| Binary128::from_bits(0, field(exp));
+        let ones = |exp: i32| Binary128::from_bits(u64::MAX, field(exp) | 0xffff_ffff_ffff);
+        let y = [Binary128::ONE; 5];
+        // 1 + (2^-113 - 2^-452) + 2^-420 rounds up to 1 + 2^-112.
+        let x = [
+            Binary128::ONE,
+            ones(-114),
+            ones(-227),
+            ones(-340),
+            pow2(-420),
+        ];
+        assert!(super::cluster_dot(&x, &y, x.len(), near).is_none());
+        assert_eq!(
+            dot_one(&x, &y, 1, x.len(), near),
+            Binary128::from_bits(1, 0x3fff_0000_0000_0000)
+        );
+        // (2 - 2^-112) + (2^-112 - 2^-451) + 2^-420 truncates to 2.
+        let x = [ones(0), ones(-113), ones(-226), ones(-339), pow2(-420)];
+        assert_eq!(dot_one(&x, &y, 1, x.len(), zero), pow2(1));
+        assert_eq!(dot_one(&x, &y, 1, x.len(), zero), slow(&x, &y, zero));
+        let mut threaded = near;
+        threaded.threads = 4;
+        let x = [
+            Binary128::ONE,
+            ones(-114),
+            ones(-227),
+            ones(-340),
+            pow2(-420),
+        ];
+        assert_eq!(crate::binary128::dot(&x, &y, threaded), slow(&x, &y, near));
     }
 
     #[test]

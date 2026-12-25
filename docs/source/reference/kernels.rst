@@ -970,9 +970,8 @@ The rounded bits match the scalar window.
 A wide nonnegative reproducible dot whose largest product is at least 2^16384 is
 positive infinity.
 Toward zero, that dot is the largest finite value.
-A product outside that window keeps the terms near the largest exponent.
-A same-sign dropped tail is a sticky bit when it lies below that window.
-Any other dropped product uses the full bin array.
+A product whose least bits sit within the leading bins is summed exactly.
+A wider span uses the full bin array.
 The blocked reproducible product keeps that same window.
 The plain product applies one fused multiply-add per term, in ``k`` order.
 On x86_64 with AVX-512 IFMA, eight finite-normal columns share one product.

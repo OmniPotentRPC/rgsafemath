@@ -32,6 +32,7 @@
 //! bit pattern** (within \(0.5\,\mathrm{ULP}\) of the exact mathematical sum).
 
 use crate::cert::decode_f64;
+use crate::eft::two_prod_fma;
 use crate::environment::in_default;
 use crate::exact::{FULL_BASE, FULL_LIMBS, add_shifted, round_signed};
 use crate::lanes::sum::{Acc, dot, per_lane, sum, underflow};
@@ -2217,7 +2218,7 @@ mod tests {
 
     #[test]
     fn products_match_the_exact_dot_product_at_every_place_of_the_window() {
-        let mut bits = Bits::new(26);
+        let mut bits = Bits(26);
         // The last bit of a product, and a sum with two others that are far away.
         for last in 0..=2143 - 105 {
             let mut pair = |last: u64| {
@@ -2237,7 +2238,7 @@ mod tests {
                 let mut acc = ReproAcc::new();
                 (0..count).for_each(|i| acc.add_prod(x[i], y[i]));
                 let exact = exact_dot_f64(x, y);
-                assert_eq!(acc.finalize().to_bits(), exact.to_bits(), "{x:e?} {y:e?}");
+                assert_eq!(acc.finalize().to_bits(), exact.to_bits(), "{x:?} {y:?}");
             }
         }
     }

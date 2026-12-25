@@ -101,6 +101,7 @@ Here ``m2`` is the sum of squared deviations without cancellation.
 It does not mutate the input matrix.
 ``mgs2_reorthogonalize`` runs two-pass modified Gram-Schmidt on an ``(m, k)`` basis.
 It returns ``(q_orth, rank)``.
+A NaN or an infinity in the input of these two gives NaN in the output.
 
 .. code:: python
 

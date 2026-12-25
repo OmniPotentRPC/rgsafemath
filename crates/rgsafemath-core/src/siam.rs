@@ -49,8 +49,8 @@ use alloc::vec::Vec;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::eft::isa_flags;
 use crate::eft::{
-    Sum2, dot2, fma_dispatch, reduce_lanes4, reduce_lanes8, reduce_lanes16, two_prod, two_prod_fma,
-    two_sum,
+    Sum2, compensated, dot2, fma_dispatch, reduce_lanes4, reduce_lanes8, reduce_lanes16, two_prod,
+    two_prod_fma, two_sum,
 };
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::eft::{reduce_m256_sum2, reduce_m512_sum2};
@@ -3312,6 +3312,12 @@ pub struct WelfordState {
     pub m2: f64,
 }
 
+/// `x`, or zero if `x` is negative. A NaN stays NaN, which `x.max(0.0)` would turn into zero.
+#[inline]
+fn clamp_negative(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else { x }
+}
+
 impl WelfordState {
     /// Empty accumulator.
     #[inline]
@@ -3334,14 +3340,14 @@ impl WelfordState {
         self.m2 += delta * delta2;
     }
 
-    /// Population variance `m2 / n` (`>= 0`, `0.0` when `n == 0`).
+    /// Population variance `m2 / n` (`>= 0`, `0.0` when `n == 0`, `NaN` for a NaN observation).
     #[inline]
     #[must_use]
     pub fn variance_pop(&self) -> f64 {
         if self.count == 0 {
             0.0
         } else {
-            (self.m2 / (self.count as f64)).max(0.0)
+            clamp_negative(self.m2 / (self.count as f64))
         }
     }
 
@@ -3352,7 +3358,7 @@ impl WelfordState {
         if self.count < 2 {
             f64::NAN
         } else {
-            (self.m2 / ((self.count - 1) as f64)).max(0.0)
+            clamp_negative(self.m2 / ((self.count - 1) as f64))
         }
     }
 }
@@ -3394,7 +3400,7 @@ pub fn chan_merge(a: WelfordState, b: WelfordState) -> WelfordState {
     WelfordState {
         count: a.count + b.count,
         mean,
-        m2: m2.max(0.0),
+        m2: clamp_negative(m2),
     }
 }
 
@@ -3405,6 +3411,9 @@ pub fn chan_merge(a: WelfordState, b: WelfordState) -> WelfordState {
 /// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`),
 /// returning `(dr, dc, iters)` where `iters` is the exact number of scaling passes applied
 /// before `max_dev <= tol` or `max_iters` is reached.
+///
+/// A matrix with a NaN or an infinity has no such scaling. `a`, `dr` and `dc` are then all NaN,
+/// and `iters` is 0.
 #[must_use]
 pub fn ruiz_equilibrate_with_iters(
     a: &mut [f64],
@@ -3417,6 +3426,12 @@ pub fn ruiz_equilibrate_with_iters(
     let mut dr = vec![1.0_f64; m];
     let mut dc = vec![1.0_f64; n];
     if m == 0 || n == 0 {
+        return (dr, dc, 0);
+    }
+    if !a.iter().all(|v| v.is_finite()) {
+        a.fill(f64::NAN);
+        dr.fill(f64::NAN);
+        dc.fill(f64::NAN);
         return (dr, dc, 0);
     }
     let mut r_inf = vec![0.0_f64; m];
@@ -3520,7 +3535,8 @@ pub fn ruiz_equilibrate_with_iters_colmajor(
 /// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`)
 /// on a **column-major** `m x n` matrix `a_cm` in place to `A_eq = diag(dr) * A * diag(dc)`.
 ///
-/// Returns `(dr, dc)` with zero intermediate matrix copies.
+/// Returns `(dr, dc)` with zero intermediate matrix copies. A matrix with a NaN or an infinity
+/// gives NaN in `a_cm`, `dr` and `dc`.
 #[must_use]
 pub fn ruiz_equilibrate_colmajor(
     a_cm: &mut [f64],
@@ -3539,6 +3555,7 @@ pub fn ruiz_equilibrate_colmajor(
 /// so that every nonzero row and column has `l_inf` norm within `tol` of `1.0`.
 /// Returns `(dr, dc)`. Essential before half-precision or INT8 CRT quantization of
 /// mixed-unit scientific matrices (e.g. joint energy+force GP kernels).
+/// A matrix with a NaN or an infinity gives NaN in `a`, `dr` and `dc`.
 pub fn ruiz_equilibrate(
     a: &mut [f64],
     m: usize,
@@ -3749,7 +3766,39 @@ pub fn comp_horner(coeffs: &[f64], x: f64) -> f64 {
         e = e * x + (pi + sigma);
         s = s_new;
     }
-    s + e
+    compensated(s, e)
+}
+
+/// Bound for what [`comp_clenshaw`] loses because a product, or a term of its bound, is no
+/// normal number.
+///
+/// The relative terms of that bound do not cover this. An error in step `k` acts like a change
+/// of the coefficient `k`, so it reaches the value multiplied by `T_k(x)`. Each step has two
+/// products that can underflow, each off by at most `2^-1075`. The last three terms are for the
+/// bound itself. Nothing is lost before the last nonzero coefficient. The values of `T_k` start
+/// at `2^-1022`, so that they overflow only if `T_k` itself is above `2^2045`.
+#[inline]
+fn clenshaw_underflow(coeffs: &[f64], x: f64) -> f64 {
+    let tiny = f64::from_bits(1);
+    let Some(last) = coeffs.iter().rposition(|&c| c != 0.0) else {
+        return 0.0;
+    };
+    let n = last + 1;
+    let ax = f64::from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffff);
+    if ax <= 1.0 {
+        return (n + 3) as f64 * tiny;
+    }
+    let (mut before, mut now) = (f64::MIN_POSITIVE, f64::MIN_POSITIVE * ax);
+    let mut sum = before;
+    for _ in 1..n {
+        sum += now;
+        (before, now) = (now, 2.0 * ax * now - before);
+    }
+    if !sum.is_finite() {
+        return f64::INFINITY;
+    }
+    // Twice the sum covers its rounding.
+    2.0 * f64::EPSILON * sum + 3.0 * tiny
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
@@ -3786,7 +3835,7 @@ unsafe fn comp_clenshaw_fma(coeffs: &[f64], x: f64) -> (f64, f64) {
     let (s1, es1) = two_sum(px, -b2);
     let (s2, es2) = two_sum(s1, coeffs[0]);
     let db0 = x * db1 - db2 + ((epx + es1) + es2);
-    let value = s2 + db0;
+    let value = compensated(s2, db0);
     if !value.is_finite() {
         return (value, f64::NAN);
     }
@@ -3797,7 +3846,7 @@ unsafe fn comp_clenshaw_fma(coeffs: &[f64], x: f64) -> (f64, f64) {
     let u = 0.5 * f64::EPSILON;
     let n_ops = coeffs.len() as f64 * 3.0 + 2.0;
     let bound = u * aval + n_ops * (u * u) * scale + 2.0 * u * adb0;
-    (value, bound)
+    (value, bound + clenshaw_underflow(coeffs, x))
 }
 
 /// Compensated Clenshaw evaluation of a Chebyshev series
@@ -3806,6 +3855,8 @@ unsafe fn comp_clenshaw_fma(coeffs: &[f64], x: f64) -> (f64, f64) {
 /// Returns `(value, forward_error_bound)` where `value` achieves ~106-bit
 /// effective intermediate precision via [`two_prod_fma`] and [`two_sum`], and
 /// `forward_error_bound` is a non-negative conservative forward error bound.
+/// It includes underflow, so it is zero only for at most one coefficient and for coefficients
+/// that are all zero.
 /// Returns `(0.0, 0.0)` for an empty coefficient slice.
 #[must_use]
 pub fn comp_clenshaw(coeffs: &[f64], x: f64) -> (f64, f64) {
@@ -3858,7 +3909,7 @@ pub fn comp_clenshaw(coeffs: &[f64], x: f64) -> (f64, f64) {
     let (s1, es1) = two_sum(px, -b2);
     let (s2, es2) = two_sum(s1, coeffs[0]);
     let db0 = x * db1 - db2 + ((epx + es1) + es2);
-    let value = s2 + db0;
+    let value = compensated(s2, db0);
     if !value.is_finite() {
         return (value, f64::NAN);
     }
@@ -3869,7 +3920,7 @@ pub fn comp_clenshaw(coeffs: &[f64], x: f64) -> (f64, f64) {
     let u = 0.5 * f64::EPSILON;
     let n_ops = coeffs.len() as f64 * 3.0 + 2.0;
     let bound = u * aval + n_ops * (u * u) * scale + 2.0 * u * adb0;
-    (value, bound)
+    (value, bound + clenshaw_underflow(coeffs, x))
 }
 
 // ============================================================================
@@ -3971,6 +4022,17 @@ pub fn safe_givens(f: f64, g: f64) -> (f64, f64, f64) {
 // 13. Bjorck--Paige (SIMAX 1992) & Giraud--Gratton--Langou (2005): MGS2
 // ============================================================================
 
+/// `2^900`. The norm of a column with a larger entry can overflow, and the reciprocal of a
+/// subnormal norm can too. A power of two scales such a column without changing its direction.
+const MGS2_LARGE: f64 = f64::from_bits((1023 + 900) << 52);
+
+#[inline]
+fn scale_by(x: &mut [f64], factor: f64) {
+    for v in x {
+        *v *= factor;
+    }
+}
+
 /// Two-pass DGKS reorthogonalized Modified Gram--Schmidt (`MGS2`) on a
 /// column-major `m x k` matrix `q` in place.
 ///
@@ -3978,6 +4040,10 @@ pub fn safe_givens(f: f64, g: f64) -> (f64, f64, f64) {
 /// (`kappa(A) ~ 1e12`, e.g. Lauchli/Hilbert) where single-pass MGS loses all
 /// orthogonality. Uses [`blue_norm2`] for overflow-safe column normalization.
 /// Returns the numerical rank (number of nonzero orthonormal columns).
+///
+/// Every finite column keeps its direction, however large or small it is. A column with a NaN or
+/// an infinity has no direction, and neither has any column after it. Those columns are then all
+/// NaN, and the rank counts only the columns before them.
 pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
     assert_eq!(
         q.len(),
@@ -3989,6 +4055,10 @@ pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
         let col_start = j * m;
         let (prev_cols, rest) = q.split_at_mut(col_start);
         let cur = &mut rest[..m];
+        let largest = cur.iter().fold(0.0_f64, |max, v| max.max(v.abs()));
+        if largest > MGS2_LARGE {
+            scale_by(cur, 1.0 / MGS2_LARGE);
+        }
         // Two passes of Modified Gram-Schmidt (DGKS / Giraud-Gratton-Langou)
         for _pass in 0..2 {
             for i in 0..j {
@@ -3999,12 +4069,17 @@ pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
                 }
             }
         }
-        let nrm = blue_norm2(cur);
-        if nrm > 0.0 && nrm.is_finite() {
-            let inv = 1.0 / nrm;
-            for dst in cur.iter_mut() {
-                *dst *= inv;
-            }
+        let mut nrm = blue_norm2(cur);
+        if nrm > 0.0 && nrm < f64::MIN_POSITIVE {
+            scale_by(cur, MGS2_LARGE);
+            nrm = blue_norm2(cur);
+        }
+        if !nrm.is_finite() {
+            rest.fill(f64::NAN);
+            break;
+        }
+        if nrm > 0.0 {
+            scale_by(cur, 1.0 / nrm);
             rank += 1;
         } else {
             cur.fill(0.0);
@@ -4016,6 +4091,30 @@ pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_sum_and_a_polynomial_that_are_not_finite_are_those_of_plain_arithmetic() {
+        const INF: f64 = f64::INFINITY;
+        for i in 0..9 {
+            let mut x = [1.0; 9];
+            x[i] = INF;
+            for block in 1..=9 {
+                assert_eq!(fab_sum(&x, block), INF);
+            }
+        }
+        assert_eq!(fab_sum(&[f64::MAX, f64::MAX, 1.0], 1), INF);
+        assert!(fab_sum(&[INF, -INF], 1).is_nan());
+
+        assert_eq!(comp_horner(&[1.0, -INF, 2.0], 3.0), -INF);
+        assert_eq!(comp_horner(&[1.0, 2.0], INF), INF);
+        assert_eq!(comp_horner(&[1e200, 0.0, 1.0], -1e200), INF);
+        assert!(comp_horner(&[INF, 1.0], 0.0).is_nan());
+
+        let (value, bound) = comp_clenshaw(&[INF, 1.0, 2.0], 0.5);
+        assert!(value == INF && bound.is_nan());
+        let (value, bound) = comp_clenshaw(&[1.0, 1e200], 1e200);
+        assert!(value == INF && bound.is_nan());
+    }
 
     #[test]
     fn fast_two_sum_norm_matches_the_lane_sum() {
@@ -4383,6 +4482,38 @@ mod tests {
         let merged = chan_merge(a, b);
         assert_eq!(merged.count, 4);
         assert!((merged.variance_pop() - 1.25).abs() < 1e-12);
+
+        let bad = welford_stats(&[1.0, f64::NAN, 2.0]);
+        assert!(bad.variance_pop().is_nan() && bad.variance_sample().is_nan());
+        assert!(chan_merge(a, bad).m2.is_nan() && chan_merge(bad, a).m2.is_nan());
+        let rounded = WelfordState {
+            count: 2,
+            mean: 0.0,
+            m2: -1e-20,
+        };
+        assert_eq!(rounded.variance_pop(), 0.0);
+    }
+
+    #[test]
+    fn ruiz_equilibrate_reports_an_entry_that_is_not_finite() {
+        let good = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for at in 0..6 {
+                for colmajor in [false, true] {
+                    let mut a = good;
+                    a[at] = bad;
+                    let (dr, dc, iters) = if colmajor {
+                        ruiz_equilibrate_with_iters_colmajor(&mut a, 2, 3, 50, 1e-12)
+                    } else {
+                        ruiz_equilibrate_with_iters(&mut a, 2, 3, 50, 1e-12)
+                    };
+                    assert_eq!((dr.len(), dc.len(), iters), (2, 3, 0));
+                    assert!(a.iter().chain(&dr).chain(&dc).all(|v| v.is_nan()));
+                }
+            }
+        }
+        let (dr, dc, iters) = ruiz_equilibrate_with_iters(&mut [], 2, 0, 50, 1e-12);
+        assert_eq!((dr, dc, iters), (vec![1.0; 2], vec![], 0));
     }
 
     #[test]
@@ -4514,6 +4645,56 @@ mod tests {
     }
 
     #[test]
+    fn comp_clenshaw_bound_covers_underflow() {
+        // The exact value is 2^-1075, which is no binary64 number.
+        let tiny = f64::from_bits(1);
+        let (value, bound) = comp_clenshaw(&[0.0, tiny], 0.5);
+        assert!(value == 0.0 || value == tiny);
+        assert!(bound >= tiny, "{bound:e}");
+
+        // Multiples of the smallest number, so that integers give the exact value
+        // 2^-1074 sum_k c_k T_k(p / 8) = 2^-1074 / 8^(n - 1) sum_k c_k 8^(n - 1) T_k(p / 8).
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for case in 0..20_000 {
+            let mut c = [0_i128; 6];
+            for c in &mut c {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *c = i128::from(state >> 32) - (1 << 31);
+            }
+            let p = i128::from(case % 49) - 24;
+            let coeffs = c.map(|c| c as f64 * tiny);
+            let (value, bound) = comp_clenshaw(&coeffs, p as f64 / 8.0);
+            let one = 1_i128 << 15;
+            let (mut before, mut now) = (one, one / 8 * p);
+            let mut exact = c[0] * before;
+            for &c in &c[1..] {
+                exact += c * now;
+                (before, now) = (now, 2 * p * now / 8 - before);
+            }
+            let units = |v: f64| i128::from(v.abs().to_bits()) * v.signum() as i128;
+            let error = (exact - units(value) * one).abs();
+            assert!(
+                error <= units(bound) * one,
+                "{coeffs:?} at {p}/8: {value:e} {bound:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn comp_clenshaw_bound_stays_finite_and_exact_zeros_stay_exact() {
+        assert_eq!(comp_clenshaw(&[0.0; 5], 0.5), (0.0, 0.0));
+        let mut coeffs = [0.0; 900];
+        coeffs[..2].copy_from_slice(&[1.0, 2.0]);
+        let (value, bound) = comp_clenshaw(&coeffs, 10.0);
+        assert_eq!(value, 21.0);
+        assert!(bound < 1e-14, "{bound:e}");
+        let (_, normal) = comp_clenshaw(&[1.0, 2.0], 0.25);
+        assert!(normal < 1e-15, "{normal:e}");
+    }
+
+    #[test]
     fn baudin_smith_robust_complex_div_extreme_exponents() {
         // Overflow test: (1e307 + 1e307 i) / (1e307 - 1e307 i) = i
         let (re, im) = robust_complex_div(1e307, 1e307, 1e307, -1e307);
@@ -4602,6 +4783,47 @@ mod tests {
                 continue;
             }
             assert_eq!(got.to_bits(), expect.to_bits(), "sqrt {:016x}", x.to_bits());
+        }
+    }
+
+    #[test]
+    fn mgs2_reports_a_column_that_is_not_finite() {
+        let good = [3.0, 4.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 2.0];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for at in 0..9 {
+                let mut q = good;
+                q[at] = bad;
+                let clean = at / 3;
+                assert_eq!(mgs2_reorthogonalize(&mut q, 3, 3), clean);
+                let mut expected = good;
+                mgs2_reorthogonalize(&mut expected[..3 * clean], 3, clean);
+                assert_eq!(q[..3 * clean], expected[..3 * clean]);
+                assert!(q[3 * clean..].iter().all(|v| v.is_nan()));
+            }
+        }
+        // A zero or a dependent column still gives a zero column and a lower rank.
+        let mut q = [3.0, 4.0, 0.0, 0.0, 0.0, 2.0];
+        assert_eq!(mgs2_reorthogonalize(&mut q, 2, 3), 2);
+        assert_eq!(q[2..4], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn mgs2_keeps_the_direction_of_large_and_small_columns() {
+        for scale in [
+            1.0,
+            2.0_f64.powi(1022),
+            2.0_f64.powi(-1022),
+            2.0_f64.powi(-1060),
+        ] {
+            let mut q = [scale, scale, scale, scale, 0.0, scale];
+            let mut unit = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0];
+            assert_eq!(mgs2_reorthogonalize(&mut unit, 3, 2), 2);
+            assert_eq!(mgs2_reorthogonalize(&mut q, 3, 2), 2);
+            for (a, b) in q.iter().zip(&unit) {
+                assert!((a - b).abs() < 1e-3, "{scale:e}: {q:?}");
+            }
+            assert!((blue_norm2(&q[..3]) - 1.0).abs() < 1e-15);
+            assert!((blue_norm2(&q[3..]) - 1.0).abs() < 1e-15);
         }
     }
 

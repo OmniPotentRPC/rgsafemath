@@ -617,14 +617,12 @@ pub fn ozaki2_dot(x: &[f64], y: &[f64], mode: OzakiMode) -> (f64, Option<f64>, u
 /// [`ozaki2_dot`] with its bound.
 fn inner_product(x: &[f64], y: &[f64]) -> (f64, f64, usize) {
     let [most_x, most_y] = dispatch(Largest([x, y]));
-    let mut sum = f64::NAN;
     if most_x.is_finite() && most_y.is_finite() {
         if most_x == 0.0 || most_y == 0.0 {
             return (0.0, 0.0, 0);
         }
         let (row, column) = (pow2_ceil_scale(most_x), pow2_ceil_scale(most_y));
-        let (mut bound, mut lost) = (0.0, 0.0);
-        sum = 0.0;
+        let (mut sum, mut lost, mut bound) = (0.0, 0.0, 0.0);
         for (x, y) in x.chunks(MAX_CRT_CHUNK).zip(y.chunks(MAX_CRT_CHUNK)) {
             let integer = integer_dot(x, y, [TOP / row, TOP / column]);
             let product = to_output(integer, row, column);
@@ -640,7 +638,7 @@ fn inner_product(x: &[f64], y: &[f64]) -> (f64, f64, usize) {
             return (sum, bound, MODULI);
         }
     }
-    sum = repro_dot(x, y);
+    let sum = repro_dot(x, y);
     (sum, error_once(sum), MODULI)
 }
 
@@ -910,7 +908,7 @@ mod tests {
             }
         }
         // The scaled sum is above the largest number, and the product is not.
-        let (x, y) = ([1.5e308; 4], [1e-300; 4]);
+        let (x, y) = ([1.5e308; 4], [1e-290; 4]);
         let (value, bound, _) = ozaki2_dot(&x, &y, OzakiMode::Certified);
         assert_eq!(value, exact_dot_f64(&x, &y));
         assert!(bound.unwrap() <= value * f64::EPSILON);
@@ -925,6 +923,19 @@ mod tests {
         // A true overflow.
         let (value, bound, _) = ozaki2_dot(&[1e200; 3], &[-1e200; 3], OzakiMode::Certified);
         assert_eq!((value, bound), (f64::NEG_INFINITY, Some(f64::INFINITY)));
+    }
+
+    /// More terms than one chunk holds, and chunks whose sum leaves the range of binary64.
+    #[test]
+    fn a_product_of_several_chunks_that_overflows_is_infinite() {
+        let k = 3 * MAX_CRT_CHUNK;
+        let x = vec![1e152; k];
+        let y = vec![4e151; k];
+        assert_eq!(crate::eft::dot_plain(&x, &y), f64::INFINITY);
+        let (value, bound, _) = ozaki2_dot(&x, &y, OzakiMode::Certified);
+        assert_eq!((value, bound), (f64::INFINITY, Some(f64::INFINITY)));
+        let product = ozaki2_gemm(&x, &y, 1, k, 1, OzakiMode::Accurate);
+        assert_eq!(product.value, [f64::INFINITY]);
     }
 
     /// Rows of entries on every kind of vector: as integers, as outputs, and their bounds.

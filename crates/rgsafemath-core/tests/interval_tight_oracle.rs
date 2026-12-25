@@ -59,6 +59,38 @@ fn tight_oracle_matches_all_82064_cases() {
     assert_eq!(total, 82_064);
 }
 
+/// `Interval::widen` of a rounded result encloses the exact one, which lies in the narrowest
+/// binary64 interval that the oracle gives for the same operation.
+#[test]
+fn widen_encloses_the_exact_result_of_one_operation() {
+    let (mut zeros, mut infinities) = (0usize, 0usize);
+    let mut check = |op: &str, a: f64, b: f64, rounded: f64, (lo, hi): (f64, f64)| {
+        let got = Interval::widen(rounded);
+        assert!(
+            got.lo <= lo && hi <= got.hi,
+            "{a:e} {op} {b:e} = {rounded:e}: [{:e}, {:e}] does not cover [{lo:e}, {hi:e}]",
+            got.lo,
+            got.hi
+        );
+        zeros += usize::from(rounded == 0.0 && lo != hi);
+        infinities += usize::from(rounded.is_infinite());
+    };
+    for (a0, a1, b0, b1) in inputs() {
+        for (a, b) in [(a0, b0), (a0, b1), (a1, b0), (a1, b1)] {
+            check("+", a, b, a + b, sum_round(a, b));
+            check("-", a, b, a - b, sum_round(a, -b));
+            check("*", a, b, a * b, mul_round(a, b));
+            if b != 0.0 {
+                check("/", a, b, a / b, div_round(a, b));
+            }
+        }
+    }
+    assert!(
+        zeros > 1000 && infinities > 1000,
+        "{zeros} underflows, {infinities} overflows"
+    );
+}
+
 fn check_pair(op: u32, i: usize, a0: f64, a1: f64, b0: f64, b1: f64, (elo, ehi): (f64, f64)) {
     let got = apply(op, a0, a1, b0, b1);
     assert!(

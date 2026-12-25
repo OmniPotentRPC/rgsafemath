@@ -88,6 +88,25 @@ __attribute__((const, unused)) static int cpu_has_fma() noexcept {
     return yes;
 }
 #endif
+
+static inline std::uint64_t f64_bits(double x) noexcept {
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return bits;
+}
+
+// Integer tests. The C++ library predicates can carry AVX in another unit.
+static inline bool f64_finite(double v) noexcept {
+    return (f64_bits(v) & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
+}
+
+/// `sum + comp`, or `sum` alone where it is not finite. An infinity has the error NaN.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double compensated(double sum, double comp) noexcept {
+    return f64_finite(sum) ? sum + comp : sum;
+}
 } // namespace detail
 
 struct EftPair {
@@ -172,20 +191,23 @@ public:
         comp_ += e + other.comp_;
     }
 
+    [[nodiscard]]
 #if defined(__GNUC__)
     __attribute__((always_inline))
 #endif
-    [[nodiscard]] inline double value() const noexcept {
-        return sum_ + comp_;
+    inline double value() const noexcept {
+        return detail::compensated(sum_, comp_);
     }
+    [[nodiscard]]
 #if defined(__GNUC__)
     __attribute__((always_inline))
 #endif
-    [[nodiscard]] constexpr double raw_sum() const noexcept { return sum_; }
+    constexpr double raw_sum() const noexcept { return sum_; }
+    [[nodiscard]]
 #if defined(__GNUC__)
     __attribute__((always_inline))
 #endif
-    [[nodiscard]] constexpr double raw_comp() const noexcept { return comp_; }
+    constexpr double raw_comp() const noexcept { return comp_; }
 
 private:
     double sum_;
@@ -214,21 +236,10 @@ static inline bool f64_aligned(const double *p) noexcept {
     return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) % alignof(double)) == 0;
 }
 
-static inline std::uint64_t f64_bits(double x) noexcept {
-    std::uint64_t bits = 0;
-    std::memcpy(&bits, &x, sizeof(bits));
-    return bits;
-}
-
 static inline double f64_from_bits(std::uint64_t bits) noexcept {
     double x = 0.0;
     std::memcpy(&x, &bits, sizeof(x));
     return x;
-}
-
-// Integer tests. The C++ library predicates can carry AVX in another unit.
-static inline bool f64_finite(double v) noexcept {
-    return (f64_bits(v) & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
 }
 
 static inline bool f64_nan(double v) noexcept {
@@ -358,7 +369,7 @@ static inline void short_step_prod(double &sum, double &comp, double a, double b
 
 static inline double short_value(const Sum2 &acc) noexcept {
 #if defined(__x86_64__) && defined(__GNUC__)
-    return add_ord(acc.raw_sum(), acc.raw_comp());
+    return f64_finite(acc.raw_sum()) ? add_ord(acc.raw_sum(), acc.raw_comp()) : acc.raw_sum();
 #else
     return acc.value();
 #endif
@@ -399,7 +410,7 @@ static inline double dot2_short(const double *x, const double *y, std::size_t n)
         short_open_prod(sum, comp, x[0], y[0]);
         short_step_prod(sum, comp, x[1], y[1]);
         short_step_prod(sum, comp, x[2], y[2]);
-        return add_ord(sum, comp);
+        return f64_finite(sum) ? add_ord(sum, comp) : sum;
     }
 #endif
     Sum2 acc;
@@ -2700,7 +2711,8 @@ inline GivensRotation safe_givens(double f, double g) {
 }
 
 /// Two-sided Ruiz infinity-norm equilibration. `a` is row-major `m x n` and is updated
-/// in place. `out_dr` has length `m` and `out_dc` has length `n`.
+/// in place. `out_dr` has length `m` and `out_dc` has length `n`. A matrix with a NaN or an
+/// infinity gives NaN in all three.
 inline void ruiz_equilibrate(
     double *a,
     std::size_t m,
@@ -2718,7 +2730,8 @@ inline void ruiz_equilibrate(
         rgsafemath_ruiz_equilibrate(a, m, n, max_iters, tol, out_dr, out_dc), what);
 }
 
-/// Two-sided Ruiz infinity-norm equilibration on a column-major `m x n` matrix.
+/// Two-sided Ruiz infinity-norm equilibration on a column-major `m x n` matrix. A matrix with a
+/// NaN or an infinity gives NaN in `a`, `out_dr` and `out_dc`.
 inline void ruiz_equilibrate_cm(
     double *a,
     std::size_t m,
@@ -2737,6 +2750,8 @@ inline void ruiz_equilibrate_cm(
 }
 
 /// Two-pass DGKS reorthogonalized MGS on a column-major `m x k` matrix. Returns the rank.
+/// A column with a NaN or an infinity and every column after it are all NaN, and the rank counts
+/// only the columns before them.
 inline std::size_t mgs2_reorthogonalize(double *q, std::size_t m, std::size_t k) {
     const char *what = "rgsafemath::mgs2_reorthogonalize failed";
     (void)detail::checked_prod(m, k, what);

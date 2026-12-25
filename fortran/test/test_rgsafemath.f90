@@ -2,6 +2,7 @@
 program test_rgsafemath
   use, intrinsic :: iso_fortran_env, only: int64
   use, intrinsic :: iso_c_binding, only: c_int64_t
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_nan, ieee_negative_inf, ieee_quiet_nan, ieee_value
   use rgsafemath
   implicit none
 
@@ -41,6 +42,15 @@ program test_rgsafemath
   if (abs(dot2(xs, ys) - 7.0_wp) > 0.0_wp) then
     error stop "dot2 cancellation failed"
   end if
+
+  ! An infinite term gives the infinity of plain arithmetic.
+  xs(2) = ieee_value(1.0_wp, ieee_negative_inf)
+  if (sum2(xs) > -huge(1.0_wp) .or. ieee_is_nan(sum2(xs)) .or. &
+      dot2(xs, ys) > -huge(1.0_wp) .or. ieee_is_nan(dot2(xs, ys)) .or. &
+      ieee_is_nan(dot_k(xs, ys, 3)) .or. ieee_is_nan(sum_k(xs, 3))) then
+    error stop "a compensated sum lost an infinity"
+  end if
+  xs(2) = 1.0_wp
 
   call ozaki2_dot(xs, ys, val, bnd, ierr)
   if (ierr /= 0 .or. abs(val - 7.0_wp) > bnd) then
@@ -366,6 +376,12 @@ program test_rgsafemath
   call ruiz_equilibrate(cm_ruiz, 32, 1.0e-12_wp, cm_dr, cm_dc, ierr)
   if (ierr /= 0 .or. minval(cm_dr) <= 0.0_wp .or. minval(cm_dc) <= 0.0_wp) then
     error stop "Fortran ruiz_equilibrate failed"
+  end if
+  cm_ruiz(2, 1) = ieee_value(1.0_wp, ieee_quiet_nan)
+  call ruiz_equilibrate(cm_ruiz, 32, 1.0e-12_wp, cm_dr, cm_dc, ierr)
+  if (ierr /= 0 .or. .not. (all(ieee_is_nan(cm_ruiz)) .and. all(ieee_is_nan(cm_dr)) .and. &
+      all(ieee_is_nan(cm_dc)))) then
+    error stop "Fortran ruiz_equilibrate lost a NaN"
   end if
 
   block

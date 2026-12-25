@@ -133,6 +133,7 @@ fn run_norm_blocks(
 ) {
     if !want_parallel(rows, cols) {
         kernel(data, rows, out);
+        #[cfg(feature = "par")]
         return;
     }
     #[cfg(feature = "par")]
@@ -160,6 +161,7 @@ fn run_dot_blocks(
 ) {
     if !want_parallel(rows, cols) {
         kernel(x, y, rows, out);
+        #[cfg(feature = "par")]
         return;
     }
     #[cfg(feature = "par")]

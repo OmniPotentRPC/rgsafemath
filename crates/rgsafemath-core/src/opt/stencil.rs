@@ -3854,6 +3854,165 @@ fn cache_l2() -> usize {
     }
 }
 
+fn wrap_index(i: isize, n: usize) -> usize {
+    i.rem_euclid(n as isize) as usize
+}
+
+/// Rows of one periodic slab, not counting the halo.
+fn slab_height(width: usize, steps: usize) -> usize {
+    let width = width.max(1);
+    let local = (cache_l2() / 16 / width).max(steps.saturating_mul(2).saturating_add(1));
+    local.saturating_sub(steps.saturating_mul(2)).max(1)
+}
+
+fn dense_plane(height: usize, width: usize) -> Grid {
+    Grid {
+        dim: 2,
+        extent: [height, width, 1],
+        padded: [height, width, 1],
+        tile: [height, width, 1],
+        step: 1,
+        comps: 1,
+        soa: 0,
+        order: GridOrder::RowMajor,
+    }
+}
+
+/// One periodic row of a dense slab. `r` is at least 1 and not the last row.
+fn periodic_row(r: usize, width: usize) -> Line {
+    let base = r * width;
+    Line {
+        base,
+        width,
+        step: 1,
+        outer: [base - width, base + width, OUTSIDE, OUTSIDE],
+        outer_faces: 2,
+        left_end: base + width - 1,
+        right_end: base,
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+fn load_logical_row(g: &GridLayout, buf: &[f64], y: usize, comp: usize, dst: &mut [f64]) {
+    let width = dst.len();
+    if g.order == GridOrder::RowMajor && g.vector != VectorLayout::AoS {
+        let d = g.index([y as u64, 0, 0]).expect("row");
+        let start = g.slot(d, comp);
+        dst.copy_from_slice(&buf[start..start + width]);
+        return;
+    }
+    for x in 0..width {
+        let d = g.index([y as u64, x as u64, 0]).expect("cell");
+        dst[x] = buf[g.slot(d, comp)];
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+fn store_logical_row(g: &GridLayout, output: *mut f64, y: usize, comp: usize, src: &[f64]) {
+    let width = src.len();
+    if g.order == GridOrder::RowMajor && g.vector != VectorLayout::AoS {
+        let d = g.index([y as u64, 0, 0]).expect("row");
+        let start = g.slot(d, comp);
+        // The row is inside the output and does not overlap `src`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), output.add(start), width);
+        }
+        return;
+    }
+    for x in 0..width {
+        let d = g.index([y as u64, x as u64, 0]).expect("cell");
+        store_at(output, g.slot(d, comp), src[x]);
+    }
+}
+
+/// `k` ordered steps of one periodic plane, with a halo of `k` rows.
+///
+/// Each step updates a band one row thinner than the band before it.
+/// The rows kept at the end match `k` calls of the one-step body.
+fn evolve_window(
+    input: &[f64],
+    output: *mut f64,
+    g: &GridLayout,
+    comp: usize,
+    y0: usize,
+    rows: usize,
+    height: usize,
+    width: usize,
+    steps: usize,
+    form: Form,
+    lanes: Lanes,
+    ahead: usize,
+    stream: bool,
+    mode: LineMode,
+) {
+    let local_h = rows + steps * 2;
+    let mut a = vec![0.0_f64; local_h * width];
+    let mut b = vec![0.0_f64; local_h * width];
+    for i in 0..local_h {
+        let y = wrap_index(y0 as isize + i as isize - steps as isize, height);
+        load_logical_row(g, input, y, comp, &mut a[i * width..(i + 1) * width]);
+    }
+    let plane = dense_plane(local_h, width);
+    let mut src_a = true;
+    for s in 1..=steps {
+        let r0 = s;
+        let r1 = local_h - s;
+        if src_a {
+            step_band(
+                &a, &mut b, r0, r1, width, &plane, form, lanes, ahead, stream, mode,
+            );
+        } else {
+            step_band(
+                &b, &mut a, r0, r1, width, &plane, form, lanes, ahead, stream, mode,
+            );
+        }
+        src_a = !src_a;
+    }
+    let result = if src_a { &a } else { &b };
+    for i in 0..rows {
+        let local = steps + i;
+        store_logical_row(
+            g,
+            output,
+            y0 + i,
+            comp,
+            &result[local * width..(local + 1) * width],
+        );
+    }
+}
+
+fn step_band(
+    src: &[f64],
+    dst: &mut [f64],
+    r0: usize,
+    r1: usize,
+    width: usize,
+    plane: &Grid,
+    form: Form,
+    lanes: Lanes,
+    ahead: usize,
+    stream: bool,
+    mode: LineMode,
+) {
+    let last = src.len();
+    for r in r0..r1 {
+        let line = periodic_row(r, width);
+        clipped_line(
+            src,
+            dst.as_mut_ptr(),
+            &line,
+            0,
+            last,
+            form,
+            lanes,
+            ahead,
+            stream,
+            plane,
+            mode,
+        );
+    }
+}
+
 fn buffers_alias(input: &[f64], output: *mut f64) -> bool {
     let a0 = input.as_ptr() as usize;
     let b0 = output as usize;

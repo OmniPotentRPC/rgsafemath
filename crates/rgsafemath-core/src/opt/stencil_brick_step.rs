@@ -1264,7 +1264,7 @@ mod launch_tests {
         assert!(!launch_workers(&side55, opts, n55));
         let wide = GridLayout::new(
             2,
-            [128, 128, 1],
+            [256, 256, 1],
             GridOrder::Hilbert,
             [8, 8, 1],
             VectorLayout::Scalar,

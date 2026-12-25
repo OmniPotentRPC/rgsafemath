@@ -20,6 +20,11 @@ All notable changes to `rgsafemath` will be documented in this file.
   Rust 1.101 cannot compile the `numpy` crate 0.26 to 0.28 for 64-bit Windows.
 - `crates/rgsafemath-python/Cargo.lock` is tracked, and wheels and source builds of the Python package use it.
 
+### Fixed
+- `exact_gemm`, `gemm_dot2`, `ozaki2_gemm` and `blue_norm2_rows` return in a forked child process, such as a worker of `multiprocessing` on Linux.
+  A child has no threads in its pool, and 0.13.0 waited for them forever.
+- A parallel loop ends when its rows are done, also while threads of the pool are still asleep.
+
 ## [0.13.0] - 2026-12-24
 
 ### Fixed

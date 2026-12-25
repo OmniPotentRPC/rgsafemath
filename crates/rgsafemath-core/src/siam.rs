@@ -54,6 +54,7 @@ use crate::elem::{
     LN2_HI, LN2_LO, atan_certified, copysign_f64, exp_fine_dd, exp_inline, expm1_dd, ln_dd, ln1p_dd,
 };
 use crate::repro::ReproAcc;
+use crate::shared::for_rows;
 
 const PI: f64 = core::f64::consts::PI;
 const FRAC_PI_2: f64 = core::f64::consts::FRAC_PI_2;
@@ -990,19 +991,12 @@ pub fn blue_norm2_rows(data: &[f64], rows: usize, cols: usize, out: &mut [f64]) 
         out.fill(0.0);
         return;
     }
-    #[cfg(feature = "par")]
-    {
-        use rayon::prelude::*;
-        if rows * cols >= 65_536 && rows > 1 {
-            out.par_iter_mut().enumerate().for_each(|(r, dst)| {
-                *dst = blue_norm2(&data[r * cols..(r + 1) * cols]);
-            });
-            return;
-        }
-    }
-    for (r, dst) in out.iter_mut().enumerate() {
-        *dst = blue_norm2(&data[r * cols..(r + 1) * cols]);
-    }
+    // Expected nanoseconds for a row and for an entry.
+    let ns = 5.0 * rows as f64 + 0.15 * data.len() as f64;
+    let row = |(): &mut (), r: usize, dst: &mut [f64]| {
+        dst[0] = blue_norm2(&data[r * cols..][..cols]);
+    };
+    for_rows(out, 1, ns, || (), row);
 }
 
 // ============================================================================

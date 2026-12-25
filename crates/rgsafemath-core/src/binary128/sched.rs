@@ -6,7 +6,6 @@
 //! work stays on the calling thread.
 //! A short split also stays on the calling thread, on the same ranges.
 
-#[cfg(feature = "par")]
 use crate::shared::for_rows_on;
 use alloc::vec::Vec;
 
@@ -54,38 +53,32 @@ pub(super) fn for_rows(
     items: &mut [super::Binary128],
     body: impl Fn(usize, usize, &mut [super::Binary128]) + Sync,
 ) {
-    let parts = ranges(rows, thread_count(requested, rows));
-    if parts.len() <= 1 {
-        let (lo, hi) = parts.first().copied().unwrap_or((0, rows));
-        let start = lo.saturating_mul(width);
-        let end = hi.saturating_mul(width).min(items.len());
-        body(lo, hi, &mut items[start..end]);
-        return;
+    let mut rest = items;
+    let mut parts = Vec::new();
+    for (lo, hi) in ranges(rows, thread_count(requested, rows)) {
+        let (part, tail) = rest.split_at_mut((hi - lo) * width);
+        parts.push((lo, hi, part));
+        rest = tail;
     }
+    each(&mut parts, |(lo, hi, part)| body(*lo, *hi, part));
+}
+
+/// Runs `work` on each of `parts`, with one thread for each of them.
+fn each<T: Send>(parts: &mut [T], work: impl Fn(&mut T) + Sync) {
     #[cfg(feature = "par")]
-    {
-        let mut rest = items;
-        let mut slices = Vec::with_capacity(parts.len());
-        for (lo, hi) in &parts {
-            let len = hi.saturating_sub(*lo).saturating_mul(width);
-            let (head, tail) = rest.split_at_mut(len);
-            slices.push((*lo, *hi, head));
-            rest = tail;
-        }
-        let cpus = allowed_cpus();
-        let slice = |(): &mut (), i: usize, slice: &mut [(usize, usize, &mut [_])]| {
-            let (lo, hi, rows) = &mut slice[0];
-            let saved = pin_to(worker_cpu(&cpus, i));
-            body(*lo, *hi, rows);
-            restore(saved);
-        };
-        for_rows_on(parts.len(), &mut slices, 1, || (), slice);
-    }
-    #[cfg(not(feature = "par"))]
-    {
-        let _ = (parts, body);
-        unreachable!("thread_count stays at 1 without par");
-    }
+    let cpus = if parts.len() > 1 {
+        allowed_cpus()
+    } else {
+        Vec::new()
+    };
+    let part = |(): &mut (), _i: usize, part: &mut [T]| {
+        #[cfg(feature = "par")]
+        let saved = pin_to(worker_cpu(&cpus, _i));
+        work(&mut part[0]);
+        #[cfg(feature = "par")]
+        restore(saved);
+    };
+    for_rows_on(parts.len(), parts, 1, || (), part);
 }
 
 /// Elements each worker of a reduction owns before the pool is woken.
@@ -127,8 +120,8 @@ fn split_threads(n: usize, requested: u32, share: u32, fallback: usize) -> u32 {
     }
 }
 
-/// Run `f` on each range. One thread calls `f` directly. Several threads use
-/// the pool, so the split is the one in [`ranges`] and not a larger pool.
+/// Run `f` on each range. Several threads use the pool, so the split is the
+/// one in [`ranges`] and not a larger pool.
 pub(super) fn run<T: Send>(
     n: usize,
     requested: u32,
@@ -136,39 +129,21 @@ pub(super) fn run<T: Send>(
     f: impl Fn(usize, usize) -> T + Sync,
 ) -> Vec<T> {
     let threads = thread_count(requested, n);
-    let parts = ranges(n, threads);
-    if parts.len() <= 1 {
-        let (lo, hi) = parts.first().copied().unwrap_or((0, 0));
-        return alloc::vec![f(lo, hi)];
+    let mut parts = Vec::new();
+    for range in ranges(n, threads) {
+        parts.push((range, None));
     }
+    let work = |((lo, hi), result): &mut ((usize, usize), Option<T>)| *result = Some(f(*lo, *hi));
     // A short reduction costs less on the calling thread than a wake of the
     // pool. The ranges stay the ones the workers would have owned, so the
     // partial results combine in the same order.
-    let floor = share_floor(share, REDUCTION_SHARE);
-    if n < threads.saturating_mul(floor) {
-        return parts.into_iter().map(|(lo, hi)| f(lo, hi)).collect();
+    if n < threads.saturating_mul(share_floor(share, REDUCTION_SHARE)) {
+        parts.iter_mut().for_each(work);
+    } else {
+        each(&mut parts, work);
     }
-    #[cfg(feature = "par")]
-    {
-        let cpus = allowed_cpus();
-        let mut slots: Vec<Option<T>> = (0..parts.len()).map(|_| None).collect();
-        let slot = |(): &mut (), i: usize, slot: &mut [Option<T>]| {
-            let (lo, hi) = parts[i];
-            let saved = pin_to(worker_cpu(&cpus, i));
-            slot[0] = Some(f(lo, hi));
-            restore(saved);
-        };
-        for_rows_on(parts.len(), &mut slots, 1, || (), slot);
-        slots
-            .into_iter()
-            .map(|slot| slot.expect("each range ran"))
-            .collect()
-    }
-    #[cfg(not(feature = "par"))]
-    {
-        let _ = parts;
-        unreachable!("thread_count stays at 1 without par");
-    }
+    let result = |(_, result): (_, Option<T>)| result.expect("each range ran");
+    parts.into_iter().map(result).collect()
 }
 
 /// Worker i takes allowed CPU i, wrapping when workers outnumber CPUs.

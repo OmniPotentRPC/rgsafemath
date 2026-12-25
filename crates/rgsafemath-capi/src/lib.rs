@@ -5847,4 +5847,54 @@ mod tests {
         assert_eq!(rc, RGSAFEMATH_ERR_INVALID_ARG);
         assert_eq!(nmod, 99);
     }
+
+    /// Every grid function refuses buffers that share a byte, and writes nothing then.
+    #[test]
+    fn grid_functions_refuse_buffers_that_overlap() {
+        use super::{
+            rgsafemath_grid_from_row_major, rgsafemath_grid_layout_t,
+            rgsafemath_grid_neighbors_free, rgsafemath_grid_neighbors_new,
+            rgsafemath_grid_neighbors_stencil, rgsafemath_grid_scalars, rgsafemath_grid_stencil,
+            rgsafemath_grid_stencil_with, rgsafemath_grid_to_row_major,
+        };
+        const N: usize = 24;
+        // A row-major grid of 4 by 6 numbers, whose stored form has as many numbers.
+        let grid = rgsafemath_grid_layout_t {
+            dim: 2,
+            order: 0,
+            vector: 0,
+            extent: [4, 6, 1],
+            tile: [1, 1, 1],
+        };
+        let grid = &raw const grid;
+        assert_eq!(unsafe { rgsafemath_grid_scalars(grid) }, N);
+        let table = unsafe { rgsafemath_grid_neighbors_new(grid, 0) };
+        assert!(!table.is_null());
+        let options = core::ptr::null();
+        let calls: [&dyn Fn(*const f64, *mut f64) -> i32; 5] = [
+            &|from, to| unsafe { rgsafemath_grid_from_row_major(grid, from, N, to, N) },
+            &|from, to| unsafe { rgsafemath_grid_to_row_major(grid, from, N, to, N) },
+            &|from, to| unsafe { rgsafemath_grid_stencil(grid, from, to, N, 0, 0) },
+            &|from, to| unsafe { rgsafemath_grid_stencil_with(grid, from, to, N, 0, options) },
+            &|from, to| unsafe { rgsafemath_grid_neighbors_stencil(table, from, to, N, options) },
+        ];
+        let values: Vec<f64> = (0..3 * N).map(|i| i as f64 + 0.5).collect();
+        for (k, call) in calls.iter().enumerate() {
+            for to in 0..=2 * N {
+                let mut room = values.clone();
+                let start = room.as_mut_ptr();
+                // The input is the middle of the room.
+                let rc = call(start.wrapping_add(N), start.wrapping_add(to));
+                if to == 0 || to == 2 * N {
+                    assert_eq!(rc, RGSAFEMATH_OK, "call {k}, output from {to}");
+                    assert_ne!(room, values, "call {k}, output from {to}");
+                    assert_eq!(room[N..2 * N], values[N..2 * N], "call {k}");
+                } else {
+                    assert_eq!(rc, RGSAFEMATH_ERR_INVALID_ARG, "call {k}, output from {to}");
+                    assert_eq!(room, values, "call {k}, output from {to}");
+                }
+            }
+        }
+        unsafe { rgsafemath_grid_neighbors_free(table) };
+    }
 }

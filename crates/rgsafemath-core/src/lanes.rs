@@ -434,12 +434,13 @@ pub(crate) trait Kernel<const OUT: usize> {
 ///
 /// Anything else uses `D`, including its scalar repair. Each class is a separate
 /// function, so a uniform vector does not carry the code of the other classes.
-/// `BLOCK` is 1, 2, or 4 hardware vectors per call.
+/// A call takes two hardware vectors. Four of them would leave more numbers to the slower `D`,
+/// and their code doubles the memory that the compiler needs for the C library.
 ///
 /// # Panics
 /// If the slices differ in length.
 #[inline]
-pub(crate) fn map_slice_switch<A, B, C, D, const BLOCK: u32>(xs: &[f64], out: &mut [f64])
+pub(crate) fn map_slice_switch<A, B, C, D>(xs: &[f64], out: &mut [f64])
 where
     A: Kernel<1>,
     B: Kernel<1>,
@@ -455,12 +456,12 @@ where
     {
         if xs.len() >= 8 && std::is_x86_feature_detected!("avx512f") {
             // Safety: the CPU has AVX-512F, and the slices have one length.
-            unsafe { x86::map_switch_avx512::<A, B, C, D, BLOCK>(xs, out) };
+            unsafe { x86::map_switch_avx512::<A, B, C, D>(xs, out) };
             return;
         }
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             // Safety: the CPU has AVX2 and FMA, and the slices have one length.
-            unsafe { x86::map_switch_avx2::<A, B, C, D, BLOCK>(xs, out) };
+            unsafe { x86::map_switch_avx2::<A, B, C, D>(xs, out) };
             return;
         }
     }
@@ -471,7 +472,7 @@ where
 ///
 /// Without feature `par`, or for a short slice, this is the serial switch.
 #[inline]
-pub(crate) fn map_switch_parallel<A, B, C, D, const BLOCK: u32>(xs: &[f64], out: &mut [f64])
+pub(crate) fn map_switch_parallel<A, B, C, D>(xs: &[f64], out: &mut [f64])
 where
     A: Kernel<1>,
     B: Kernel<1>,
@@ -486,11 +487,11 @@ where
             let chunk = (xs.len() / threads).max(256);
             xs.par_chunks(chunk)
                 .zip(out.par_chunks_mut(chunk))
-                .for_each(|(a, b)| map_slice_switch::<A, B, C, D, BLOCK>(a, b));
+                .for_each(|(a, b)| map_slice_switch::<A, B, C, D>(a, b));
             return;
         }
     }
-    map_slice_switch::<A, B, C, D, BLOCK>(xs, out);
+    map_slice_switch::<A, B, C, D>(xs, out);
 }
 
 /// Checks that `F` covers the arguments that are `inside` and no others, and that a slice
@@ -1282,10 +1283,8 @@ pub(crate) mod x86 {
     /// The CPU must have the instructions of `V`, and the slices one length.
     /// `ISA` is `512` or `256`.
     #[inline(always)]
-    unsafe fn map_switch_vectors<V, A, B, C, D, const ISA: u32, const BLOCK: u32>(
-        xs: &[f64],
-        out: &mut [f64],
-    ) where
+    unsafe fn map_switch_vectors<V, A, B, C, D, const ISA: u32>(xs: &[f64], out: &mut [f64])
+    where
         V: Vector,
         A: Kernel<1>,
         B: Kernel<1>,
@@ -1296,13 +1295,7 @@ pub(crate) mod x86 {
         while i < xs.len() {
             let rest = xs.len() - i;
             unsafe {
-                if BLOCK >= 4 && rest >= 4 * V::WIDTH {
-                    let n = 4 * V::WIDTH;
-                    map_switch_vector::<Pair<Pair<V>>, A, B, C, D, ISA>(xs, out, i, n);
-                    i += n;
-                    continue;
-                }
-                if BLOCK >= 2 && rest >= 2 * V::WIDTH {
+                if rest >= 2 * V::WIDTH {
                     let n = 2 * V::WIDTH;
                     map_switch_vector::<Pair<V>, A, B, C, D, ISA>(xs, out, i, n);
                     i += n;
@@ -1358,29 +1351,27 @@ pub(crate) mod x86 {
     /// # Safety
     /// The CPU must have AVX-512F, and the slices one length.
     #[target_feature(enable = "avx512f")]
-    pub(crate) unsafe fn map_switch_avx512<A, B, C, D, const BLOCK: u32>(
-        xs: &[f64],
-        out: &mut [f64],
-    ) where
-        A: Kernel<1>,
-        B: Kernel<1>,
-        C: Kernel<1>,
-        D: Kernel<1>,
-    {
-        unsafe { map_switch_vectors::<Zmm, A, B, C, D, 512, BLOCK>(xs, out) }
-    }
-
-    /// # Safety
-    /// The CPU must have AVX2 and FMA, and the slices one length.
-    #[target_feature(enable = "avx2", enable = "fma")]
-    pub(crate) unsafe fn map_switch_avx2<A, B, C, D, const BLOCK: u32>(xs: &[f64], out: &mut [f64])
+    pub(crate) unsafe fn map_switch_avx512<A, B, C, D>(xs: &[f64], out: &mut [f64])
     where
         A: Kernel<1>,
         B: Kernel<1>,
         C: Kernel<1>,
         D: Kernel<1>,
     {
-        unsafe { map_switch_vectors::<Ymm, A, B, C, D, 256, BLOCK>(xs, out) }
+        unsafe { map_switch_vectors::<Zmm, A, B, C, D, 512>(xs, out) }
+    }
+
+    /// # Safety
+    /// The CPU must have AVX2 and FMA, and the slices one length.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(crate) unsafe fn map_switch_avx2<A, B, C, D>(xs: &[f64], out: &mut [f64])
+    where
+        A: Kernel<1>,
+        B: Kernel<1>,
+        C: Kernel<1>,
+        D: Kernel<1>,
+    {
+        unsafe { map_switch_vectors::<Ymm, A, B, C, D, 256>(xs, out) }
     }
 
     /// # Safety

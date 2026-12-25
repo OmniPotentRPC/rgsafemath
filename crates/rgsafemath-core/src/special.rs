@@ -785,7 +785,7 @@ impl Kernel<1> for Erf {
 /// If the slices differ in length.
 #[inline]
 pub fn erf_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<ErfSmall, ErfMid, ErfBig, Erf, 4>(xs, out);
+    map_slice_switch::<ErfSmall, ErfMid, ErfBig, Erf>(xs, out);
 }
 
 /// [`erf_certified_slice`] over chunks on the thread pool.
@@ -796,7 +796,7 @@ pub fn erf_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn erf_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<ErfSmall, ErfMid, ErfBig, Erf, 4>(xs, out);
+    map_switch_parallel::<ErfSmall, ErfMid, ErfBig, Erf>(xs, out);
 }
 
 /// `2^-60`. [`erfc_inline`] returns `1` below this magnitude.
@@ -979,7 +979,7 @@ impl Kernel<1> for Erfc {
 /// If the slices differ in length.
 #[inline]
 pub fn erfc_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<ErfcPos, ErfcNeg, ErfcSmall, Erfc, 4>(xs, out);
+    map_slice_switch::<ErfcPos, ErfcNeg, ErfcSmall, Erfc>(xs, out);
 }
 
 /// [`erfc_certified_slice`] over chunks on the thread pool.
@@ -990,7 +990,7 @@ pub fn erfc_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn erfc_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<ErfcPos, ErfcNeg, ErfcSmall, Erfc, 4>(xs, out);
+    map_switch_parallel::<ErfcPos, ErfcNeg, ErfcSmall, Erfc>(xs, out);
 }
 
 // ============================================================================

@@ -1681,7 +1681,7 @@ impl Kernel<1> for Atan {
 /// If the slices differ in length.
 #[inline]
 pub fn atan_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<AtanDirect, AtanOuter, AtanGap, Atan, 4>(xs, out);
+    map_slice_switch::<AtanDirect, AtanOuter, AtanGap, Atan>(xs, out);
 }
 
 /// [`atan_certified_slice`] over chunks on the thread pool.
@@ -1692,7 +1692,7 @@ pub fn atan_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn atan_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<AtanDirect, AtanOuter, AtanGap, Atan, 4>(xs, out);
+    map_switch_parallel::<AtanDirect, AtanOuter, AtanGap, Atan>(xs, out);
 }
 
 #[inline(always)]
@@ -1842,7 +1842,7 @@ impl Kernel<1> for Asin {
 /// If the slices differ in length.
 #[inline]
 pub fn asin_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<AsinSmall, AsinOuter, AsinGap, Asin, 4>(xs, out);
+    map_slice_switch::<AsinSmall, AsinOuter, AsinGap, Asin>(xs, out);
 }
 
 /// [`asin_certified_slice`] over chunks on the thread pool.
@@ -1853,7 +1853,7 @@ pub fn asin_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn asin_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<AsinSmall, AsinOuter, AsinGap, Asin, 4>(xs, out);
+    map_switch_parallel::<AsinSmall, AsinOuter, AsinGap, Asin>(xs, out);
 }
 
 /// Lowest `x` whose `atan` argument in [`acos_certified`] stays below [`ATAN_FAST_END`].
@@ -2017,7 +2017,7 @@ impl Kernel<1> for Acos {
 /// If the slices differ in length.
 #[inline]
 pub fn acos_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<AcosSmall, AcosOuter, AcosGap, Acos, 4>(xs, out);
+    map_slice_switch::<AcosSmall, AcosOuter, AcosGap, Acos>(xs, out);
 }
 
 /// [`acos_certified_slice`] over chunks on the thread pool.
@@ -2028,7 +2028,7 @@ pub fn acos_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn acos_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<AcosSmall, AcosOuter, AcosGap, Acos, 4>(xs, out);
+    map_switch_parallel::<AcosSmall, AcosOuter, AcosGap, Acos>(xs, out);
 }
 
 /// One uniform-sign block of [`atan2_certified`].

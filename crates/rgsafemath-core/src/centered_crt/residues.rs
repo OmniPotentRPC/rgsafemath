@@ -1167,7 +1167,7 @@ impl<const FUSED: bool> packed::Job for Shrink<'_, FUSED> {
                     for eight in line.0.as_chunks_mut::<8>().0 {
                         let x = E::from_i32_bits(eight) * E::splat(factor);
                         let x = divisor.rest::<E, FUSED>(x);
-                        *eight = (x + E::splat(ROUND_WIDE)).low_bits();
+                        *eight = (x + E::splat(ROUND_WIDE)).low_bits(0);
                     }
                 }
             }

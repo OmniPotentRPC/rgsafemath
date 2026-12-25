@@ -8,8 +8,8 @@
 //! leading bit. Bit 0 stands for all lower bits: it is set if any of them is. [`round`] turns that
 //! into the nearest number.
 
-use super::Binary128;
 use super::u256::{U256, widening_mul};
+use super::{Arith, Binary128};
 
 /// The bit for the sign in [`Binary128::hi`].
 pub(super) const SIGN: u64 = 1 << 63;
@@ -27,6 +27,15 @@ pub(super) enum RoundMode {
 }
 
 impl RoundMode {
+    /// The mode for [`super::Binary128Opts::arith`].
+    pub(super) fn of(arith: u32) -> Self {
+        if arith == Arith::TowardZero as u32 {
+            Self::TowardZero
+        } else {
+            Self::NearestEven
+        }
+    }
+
     /// A result rounds up if the 15 bits below its last one exceed this number. An odd last bit
     /// adds one to them, so that a tie rounds to even.
     #[inline(always)]

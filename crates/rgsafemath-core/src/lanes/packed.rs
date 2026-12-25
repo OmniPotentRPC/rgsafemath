@@ -41,10 +41,10 @@ pub(crate) trait Four: Lanes {
         let number = |bits| f64::from(bits as i32);
         Self::load(&[number(a), number(b), number(c), number(d)])
     }
-    /// The lower half of the bits in each lane.
+    /// The lower half of the bits in each lane, except that those of `flip` are the opposite.
     #[inline(always)]
-    fn low_bits(self) -> [u32; 4] {
-        self.array().map(|x| x.to_bits() as u32)
+    fn low_bits(self, flip: u32) -> [u32; 4] {
+        self.array().map(|x| x.to_bits() as u32 ^ flip)
     }
 }
 
@@ -76,7 +76,7 @@ pub(crate) trait Eight: Lanes {
     fn packed(columns: [Self; 3]) -> [Self; 3];
     fn agree(self, other: Self) -> (Self, bool);
     fn from_i32_bits(from: &[u32; 8]) -> Self;
-    fn low_bits(self) -> [u32; 8];
+    fn low_bits(self, flip: u32) -> [u32; 8];
 
     /// Eight rows in packed form.
     #[inline(always)]
@@ -164,11 +164,11 @@ impl<F: Four> Eight for Pair<F> {
         Self(F::from_i32_bits(&v[0]), F::from_i32_bits(&v[1]))
     }
     #[inline(always)]
-    fn low_bits(self) -> [u32; 8] {
+    fn low_bits(self, flip: u32) -> [u32; 8] {
         let mut to = [0; 8];
         let (v, _) = to.as_chunks_mut();
-        v[0] = self.0.low_bits();
-        v[1] = self.1.low_bits();
+        v[0] = self.0.low_bits(flip);
+        v[1] = self.1.low_bits(flip);
         to
     }
 }
@@ -506,13 +506,14 @@ mod x86 {
             Self(unsafe { _mm256_cvtepi32_pd(_mm_loadu_si128(from.as_ptr().cast())) })
         }
         #[inline(always)]
-        fn low_bits(self) -> [u32; 4] {
+        fn low_bits(self, flip: u32) -> [u32; 4] {
             let mut to = [0; 4];
             unsafe {
                 let x = _mm256_castpd_ps(self.0);
                 let (first, last) = (_mm256_castps256_ps128(x), _mm256_extractf128_ps::<1>(x));
-                let low = _mm_shuffle_ps::<0b10_00_10_00>(first, last);
-                _mm_storeu_ps(to.as_mut_ptr().cast(), low);
+                let low = _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(first, last));
+                let low = _mm_xor_si128(low, _mm_set1_epi32(flip as i32));
+                _mm_storeu_si128(to.as_mut_ptr().cast(), low);
             }
             to
         }
@@ -635,10 +636,11 @@ mod x86 {
             Self(unsafe { _mm512_cvtepi32_pd(_mm256_loadu_si256(from.as_ptr().cast())) })
         }
         #[inline(always)]
-        fn low_bits(self) -> [u32; 8] {
+        fn low_bits(self, flip: u32) -> [u32; 8] {
             let mut to = [0; 8];
             unsafe {
                 let low = _mm512_cvtepi64_epi32(_mm512_castpd_si512(self.0));
+                let low = _mm256_xor_si256(low, _mm256_set1_epi32(flip as i32));
                 _mm256_storeu_si256(to.as_mut_ptr().cast(), low);
             }
             to
@@ -714,7 +716,9 @@ mod tests {
             assert_eq!(eight(numbers), integers.map(|x| f64::from(x as i32)));
             // The bits of an integer are the lowest ones after this sum.
             let shifted = numbers + E::splat((3_u64 << 51) as f64);
-            assert_eq!(shifted.low_bits(), integers);
+            for flip in [0, 1 << 15, 0x8000_0001] {
+                assert_eq!(shifted.low_bits(flip), integers.map(|x| x ^ flip));
+            }
 
             let (p, _) = four.as_flattened().as_chunks::<4>();
             let p = [

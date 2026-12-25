@@ -331,12 +331,13 @@ impl Four for Pair<Neon> {
         }
     }
     #[inline(always)]
-    fn low_bits(self) -> [u32; 4] {
+    fn low_bits(self, flip: u32) -> [u32; 4] {
         let mut to = [0; 4];
         unsafe {
             let first = vreinterpretq_u32_f64(self.0.0);
             let last = vreinterpretq_u32_f64(self.1.0);
-            vst1q_u32(to.as_mut_ptr(), vuzp1q_u32(first, last));
+            let low = veorq_u32(vuzp1q_u32(first, last), vdupq_n_u32(flip));
+            vst1q_u32(to.as_mut_ptr(), low);
         }
         to
     }

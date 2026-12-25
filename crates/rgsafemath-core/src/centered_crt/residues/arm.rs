@@ -11,7 +11,7 @@
 //! Both instructions take numbers with a sign, so all residues have the smallest possible
 //! magnitude.
 
-use super::{Blocks, Job, LANES, Line, Products, Sixteen, Tile};
+use super::{Blank, Job, LANES, Line, Products, Sixteen, Tile, ZEROS, filled};
 use core::arch::{aarch64::*, asm};
 
 // Safety of the intrinsics in this module: the compiler enables NEON for the whole crate. Loads
@@ -145,15 +145,17 @@ pub(super) unsafe fn run<J: Job>(job: J) -> J::Out {
 type Pair = [uint32x4_t; 2 * QUARTERS];
 
 #[inline(always)]
-fn load_pair([x, y]: &[Line; 2]) -> Pair {
+fn load_pair(x: &Line, y: &Line) -> Pair {
     let ([a, b, c, d], [e, f, g, h]) = (Bytes::load(x).0, Bytes::load(y).0);
     [a, b, c, d, e, f, g, h]
 }
 
 #[inline(always)]
-fn store_pair([a, b, c, d, e, f, g, h]: Pair, [x, y]: &mut [Line; 2]) {
-    Bytes([a, b, c, d]).store(x);
-    Bytes([e, f, g, h]).store(y);
+fn lines_of([a, b, c, d, e, f, g, h]: Pair) -> [Line; 2] {
+    let mut lines = [ZEROS; 2];
+    Bytes([a, b, c, d]).store(&mut lines[0]);
+    Bytes([e, f, g, h]).store(&mut lines[1]);
+    lines
 }
 
 /// The first two lanes of `x` and of `y`, and the last two lanes of both.
@@ -198,13 +200,12 @@ fn join_steps([a, b, c, d, e, f, g, h]: Pair) -> Pair {
 pub(super) fn pair_up(tile: &mut Tile, lines: usize, are_rows: bool) {
     let pairs = tile.as_chunks_mut::<2>().0.iter_mut();
     for lines in pairs.take(lines.div_ceil(2)) {
-        let pair = load_pair(lines);
-        let pair = if are_rows {
+        let pair = load_pair(&lines[0], &lines[1]);
+        *lines = lines_of(if are_rows {
             join_rows(pair)
         } else {
             join_steps(pair)
-        };
-        store_pair(pair, lines);
+        });
     }
 }
 
@@ -229,13 +230,13 @@ impl Products<'_> {
 
     #[inline(always)]
     fn on_arm<const MATRICES: bool>(self) {
-        let Blocks { tiles, moduli, .. } = self.blocks;
-        for h in 0..moduli {
+        // Safety: `Encoder::encode` has filled the tiles for all steps of this block.
+        let residues = |of, h, i| unsafe { filled(self.blocks.part(of, [h, i], self.steps)) };
+        for h in 0..self.blocks.moduli {
             for group in 0..self.groups {
                 for panel in 0..self.rows.div_ceil(LANES) {
-                    let a = &self.a[(panel * moduli + h) * tiles..];
-                    let b = &self.b[(group * moduli + h) * tiles..];
-                    let sums = &mut self.sums[panel * self.stride + group * moduli + h];
+                    let (a, b) = (residues(self.a, h, panel), residues(self.b, h, group));
+                    let sums = &mut self.sums[self.place(h, [panel, group])];
                     // The rows after the last one are zeros.
                     let pairs = (self.rows - panel * LANES).min(LANES).div_ceil(2);
                     let mut pair = 0;
@@ -247,6 +248,11 @@ impl Products<'_> {
                         } else {
                             add_rows::<MATRICES, 1>(a, b, sums, part);
                             pair += 1;
+                        }
+                    }
+                    if self.first {
+                        for line in &mut sums[2 * pairs..] {
+                            line.write(ZEROS);
                         }
                     }
                 }
@@ -261,32 +267,30 @@ impl Products<'_> {
 fn add_rows<const MATRICES: bool, const P: usize>(
     a: &[Tile],
     b: &[Tile],
-    to: &mut Tile,
+    to: &mut Blank,
     (pair, steps, first): (usize, usize, bool),
 ) {
     let to = &mut to.as_chunks_mut::<2>().0[pair..][..P];
     let mut sums = [[unsafe { vdupq_n_u32(0) }; 2 * QUARTERS]; P];
     if !first {
-        for (sums, to) in sums.iter_mut().zip(&*to) {
-            *sums = load_pair(to);
+        for (sums, [x, y]) in sums.iter_mut().zip(&*to) {
+            // Safety: the first block has filled the tiles.
+            *sums = unsafe { load_pair(x.assume_init_ref(), y.assume_init_ref()) };
             if MATRICES {
                 *sums = join_rows(*sums);
             }
         }
     }
-    for t in 0..steps.div_ceil(LANES) {
+    for (t, (a, b)) in a.iter().zip(b).enumerate() {
         let steps = steps - t * LANES;
-        let mut rows = [&a[t].as_chunks::<2>().0[pair]; P];
-        for (p, rows) in rows.iter_mut().enumerate() {
-            *rows = &a[t].as_chunks::<2>().0[pair + p];
-        }
+        let rows = &a.as_chunks::<2>().0[pair..][..P];
         if MATRICES {
             for eight in 0..steps.div_ceil(8).min(2) {
-                let columns = b[t].as_chunks::<8>().0[eight].as_chunks::<2>().0;
-                add_two_steps(&mut sums, &rows, [eight, 0], &columns[0]);
-                add_two_steps(&mut sums, &rows, [eight, 1], &columns[1]);
-                add_two_steps(&mut sums, &rows, [eight, 2], &columns[2]);
-                add_two_steps(&mut sums, &rows, [eight, 3], &columns[3]);
+                let columns = b.as_chunks::<8>().0[eight].as_chunks::<2>().0;
+                add_two_steps(&mut sums, rows, [eight, 0], &columns[0]);
+                add_two_steps(&mut sums, rows, [eight, 1], &columns[1]);
+                add_two_steps(&mut sums, rows, [eight, 2], &columns[2]);
+                add_two_steps(&mut sums, rows, [eight, 3], &columns[3]);
             }
         } else {
             for four in 0..steps.div_ceil(4).min(4) {
@@ -294,7 +298,7 @@ fn add_rows<const MATRICES: bool, const P: usize>(
                 for (x, rows) in x.iter_mut().zip(rows) {
                     *x = [load(&rows[0], four), load(&rows[1], four)];
                 }
-                let lines = &b[t].as_chunks::<4>().0[four];
+                let lines = &b.as_chunks::<4>().0[four];
                 add_step::<P, 0>(&mut sums, &x, &lines[0]);
                 add_step::<P, 1>(&mut sums, &x, &lines[1]);
                 add_step::<P, 2>(&mut sums, &x, &lines[2]);
@@ -303,7 +307,10 @@ fn add_rows<const MATRICES: bool, const P: usize>(
         }
     }
     for (sums, to) in sums.into_iter().zip(to) {
-        store_pair(if MATRICES { split_rows(sums) } else { sums }, to);
+        let lines = lines_of(if MATRICES { split_rows(sums) } else { sums });
+        for (to, line) in to.iter_mut().zip(lines) {
+            to.write(line);
+        }
     }
 }
 
@@ -328,11 +335,11 @@ fn add_step<const P: usize, const LANE: usize>(
 #[inline(always)]
 fn add_two_steps<const P: usize>(
     sums: &mut [Pair; P],
-    rows: &[&[Line; 2]; P],
+    rows: &[[Line; 2]],
     [line, quarter]: [usize; 2],
     columns: &[Line; 2],
 ) {
-    let y = load_pair(columns);
+    let y = load_pair(&columns[0], &columns[1]);
     for (sums, rows) in sums.iter_mut().zip(rows) {
         let x = load(&rows[line], quarter);
         for (sum, y) in sums.iter_mut().zip(y) {

@@ -25,7 +25,8 @@ use crate::cert::round_dyadic_limbs;
 use crate::lanes::packed::{self, Eight};
 use crate::shared::{for_rows, threads};
 use crate::siam::ldexp_f64;
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
+use core::mem::MaybeUninit;
 use core::ops::Range;
 
 #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
@@ -51,6 +52,35 @@ const ZEROS: Line = Line([0; LANES]);
 
 /// Residues of sixteen rows or columns for up to sixteen steps, or the sums for their outputs.
 type Tile = [Line; LANES];
+
+/// Space for a tile. Its first values come from the work itself, because it would take a good part
+/// of the time to clear the memory for all residues.
+type Blank = [MaybeUninit<Line>; LANES];
+
+/// Memory for so many blank tiles.
+fn blank(tiles: usize) -> Box<[MaybeUninit<Line>]> {
+    Box::new_uninit_slice(LANES * tiles)
+}
+
+/// Blank tiles that have got their values.
+///
+/// # Safety
+/// Every line has one.
+#[inline(always)]
+unsafe fn filled(tiles: &[Blank]) -> &[Tile] {
+    // Safety: the two types have the same layout, and the caller knows about the values.
+    unsafe { &*(core::ptr::from_ref(tiles) as *const [Tile]) }
+}
+
+/// The same for tiles that change.
+///
+/// # Safety
+/// Every line has a value.
+#[inline(always)]
+unsafe fn filled_mut(tiles: &mut [Blank]) -> &mut [Tile] {
+    // Safety: see above.
+    unsafe { &mut *(core::ptr::from_mut(tiles) as *mut [Tile]) }
+}
 
 /// Moduli for products with two residues in a lane. No two of them have a common factor.
 const HALVES: [u16; 25] = [
@@ -720,6 +750,12 @@ impl Blocks {
     fn each(self) -> usize {
         self.moduli * self.tiles
     }
+
+    /// The tiles for modulus `h`, panel or group `i` and the first `steps` of a block.
+    #[inline(always)]
+    fn part(self, of: &[Blank], [h, i]: [usize; 2], steps: usize) -> &[Blank] {
+        &of[(i * self.moduli + h) * self.tiles..][..steps.div_ceil(LANES)]
+    }
 }
 
 /// Everything that the residues of the entries depend on.
@@ -795,12 +831,13 @@ impl<'a> Encoder<'a> {
     }
 
     /// Computes the residues of the entries of a panel or a group for a block of inner indices.
+    /// This fills the tiles for all steps of the block.
     fn encode(
         &self,
         entries: Entries<'_>,
         block: Range<usize>,
         digits: &mut [Line],
-        to: &mut [Tile],
+        to: &mut [Blank],
     ) {
         let steps = LANES * self.blocks.share;
         for (at, start) in block.clone().step_by(steps).enumerate() {
@@ -824,8 +861,10 @@ impl<'a> Encoder<'a> {
             });
             #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
             if self.moduli.isa == Isa::Matrix {
-                for tile in to[at..].iter_mut().step_by(self.blocks.tiles) {
-                    arm::pair_up(tile, lines, side == 0);
+                for tiles in to[at..].chunks_mut(self.blocks.tiles) {
+                    // Safety: the first tile has just got its values.
+                    let tiles = unsafe { filled_mut(&mut tiles[..1]) };
+                    arm::pair_up(&mut tiles[0], lines, side == 0);
                 }
             }
         }
@@ -913,19 +952,16 @@ fn sixteen<E: Eight>(from: &[f64]) -> [E; 2] {
 fn split<E: Eight>(mut x: [E; 2], places: &[f64], to: &mut [Line], [place, share]: [usize; 2]) {
     // The parts of a digit below the highest one get their sign.
     let flip = excess(share) & (u32::MAX >> 1);
-    let lines = to[place..].iter_mut().step_by(share);
-    for (line, &place) in lines.zip(places).rev() {
+    let mut at = place + places.len() * share;
+    for &weight in places.iter().rev() {
+        at -= share;
         // The sum is a multiple of the weight of the digit, and the rest is at most half of that.
         // Both differences are exact.
-        let place = E::splat(place);
-        for (x, to) in x.iter_mut().zip(line.0.as_chunks_mut::<8>().0) {
-            let sum = *x + place;
-            *x = *x - (sum - place);
-            let mut low = sum.low_bits();
-            for low in &mut low {
-                *low ^= flip;
-            }
-            *to = low;
+        let weight = E::splat(weight);
+        for (x, to) in x.iter_mut().zip(to[at].0.as_chunks_mut::<8>().0) {
+            let sum = *x + weight;
+            *x = *x - (sum - weight);
+            *to = sum.low_bits(flip);
         }
     }
 }
@@ -937,7 +973,7 @@ struct Reduce<'a> {
     /// The digits from [`Split`].
     digits: &'a [Line],
     /// The first tile for the first modulus. Lines without digits become zeros.
-    to: &'a mut [Tile],
+    to: &'a mut [Blank],
 }
 
 impl Job for Reduce<'_> {
@@ -965,9 +1001,13 @@ impl Job for Reduce<'_> {
                     let multiple = sum.scale(inverse, round);
                     residues = residues.put(place, sum.dots(multiple, minus));
                 }
-                residues.store(line);
+                let mut values = ZEROS;
+                residues.store(&mut values);
+                line.write(values);
             }
-            lines.for_each(|line| *line = ZEROS);
+            for line in lines {
+                line.write(ZEROS);
+            }
         }
     }
 }
@@ -985,15 +1025,15 @@ struct Products<'a> {
     /// [`fold_power`] for each modulus.
     powers: &'a [u32],
     /// The residues of the rows for this block, and those of the columns.
-    a: &'a [Tile],
+    a: &'a [Blank],
     rows: usize,
-    b: &'a [Tile],
+    b: &'a [Blank],
     groups: usize,
     /// For each panel of rows, a tile for each modulus of each group.
-    sums: &'a mut [Tile],
+    sums: &'a mut [Blank],
     /// Tiles from one panel to the next one.
     stride: usize,
-    /// Whether the sums start with this block.
+    /// Whether the sums start with this block, which then fills their tiles.
     first: bool,
 }
 
@@ -1034,6 +1074,20 @@ impl Products<'_> {
                 row += 1;
             }
         }
+        if self.first && !row.is_multiple_of(LANES) {
+            for group in group..group + C {
+                let at = self.place(h, [row / LANES, group]);
+                for line in &mut self.sums[at][row % LANES..] {
+                    line.write(ZEROS);
+                }
+            }
+        }
+    }
+
+    /// The place of the sums for a modulus, a panel and a group.
+    #[inline(always)]
+    fn place(&self, h: usize, [panel, group]: [usize; 2]) -> usize {
+        panel * self.stride + group * self.blocks.moduli + h
     }
 
     #[inline(always)]
@@ -1043,27 +1097,30 @@ impl Products<'_> {
         group: usize,
         row: usize,
     ) {
-        let Blocks { tiles, moduli, .. } = self.blocks;
         let (panel, row) = (row / LANES, row % LANES);
-        let place = panel * self.stride + group * moduli + h;
         let mut sums = [[S::splat(0); C]; R];
         if !self.first {
-            for (r, sums) in sums.iter_mut().enumerate() {
-                for (c, sum) in sums.iter_mut().enumerate() {
-                    *sum = S::load(&self.sums[place + c * moduli][row + r]);
+            for (c, group) in (group..group + C).enumerate() {
+                let at = self.place(h, [panel, group]);
+                for (sums, from) in sums.iter_mut().zip(&self.sums[at][row..]) {
+                    // Safety: the first block has filled the tiles.
+                    sums[c] = S::load(unsafe { from.assume_init_ref() });
                 }
             }
         }
-        for t in 0..self.steps.div_ceil(LANES) {
-            let a = &self.a[(panel * moduli + h) * tiles + t][row..][..R];
-            let mut b = [&self.b[0]; C];
-            for (c, b) in b.iter_mut().enumerate() {
-                *b = &self.b[((group + c) * moduli + h) * tiles + t];
-            }
+        // Safety: `Encoder::encode` has filled the tiles for all steps of this block.
+        let residues = |of, i| unsafe { filled(self.blocks.part(of, [h, i], self.steps)) };
+        let a = residues(self.a, panel);
+        let mut b = [a; C];
+        for (b, group) in b.iter_mut().zip(group..) {
+            *b = residues(self.b, group);
+        }
+        for (t, a) in a.iter().enumerate() {
+            let a = &a[row..][..R];
             for step in 0..(self.steps - t * LANES).min(LANES) {
                 let mut y = [S::splat(0); C];
                 for (y, b) in y.iter_mut().zip(b) {
-                    *y = S::load(&b[step]);
+                    *y = S::load(&b[t][step]);
                 }
                 for (sums, a) in sums.iter_mut().zip(a) {
                     let x = S::splat(a.0[step]);
@@ -1074,10 +1131,12 @@ impl Products<'_> {
             }
         }
         let power = S::splat(self.powers[h]);
-        for (r, sums) in sums.iter().enumerate() {
-            for (c, sum) in sums.iter().enumerate() {
-                let to = &mut self.sums[place + c * moduli][row + r];
-                sum.fold(power).store(to);
+        for (c, group) in (group..group + C).enumerate() {
+            let at = self.place(h, [panel, group]);
+            for (sums, to) in sums.iter().zip(&mut self.sums[at][row..]) {
+                let mut values = ZEROS;
+                sums[c].fold(power).store(&mut values);
+                to.write(values);
             }
         }
     }
@@ -1085,32 +1144,28 @@ impl Products<'_> {
     /// The same for whole tiles, two panels and two groups at a time.
     #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
     fn with_tiles(self, registers: &amx::Registers) {
-        let Blocks { tiles, moduli, .. } = self.blocks;
-        let (used, panels) = (self.steps.div_ceil(LANES), self.rows.div_ceil(LANES));
-        for h in 0..moduli {
-            let a = |panel: usize| &self.a[(panel * moduli + h) * tiles..][..used];
-            let b = |group: usize| &self.b[(group * moduli + h) * tiles..][..used];
-            let at = |panel: usize, group: usize| panel * self.stride + group * moduli + h;
+        let panels = self.rows.div_ceil(LANES);
+        // Safety: `Encoder::encode` has filled the tiles for all steps of this block.
+        let residues = |of, h, i| unsafe { filled(self.blocks.part(of, [h, i], self.steps)) };
+        for h in 0..self.blocks.moduli {
             for group in (0..self.groups).step_by(2) {
                 for panel in (0..panels).step_by(2) {
-                    let four = [
-                        at(panel, group),
-                        at(panel, group + 1),
-                        at(panel + 1, group),
-                        at(panel + 1, group + 1),
-                    ];
+                    let four = [(0, 0), (0, 1), (1, 0), (1, 1)]
+                        .map(|(i, j)| self.place(h, [panel + i, group + j]));
                     if panel + 1 < panels
                         && group + 1 < self.groups
                         && let Ok(sums) = self.sums.get_disjoint_mut(four)
                     {
-                        let (a, b) = ([a(panel), a(panel + 1)], [b(group), b(group + 1)]);
+                        let a = [panel, panel + 1].map(|i| residues(self.a, h, i));
+                        let b = [group, group + 1].map(|i| residues(self.b, h, i));
                         registers.add_four(a, b, sums, self.first);
                         continue;
                     }
                     for panel in panel..panels.min(panel + 2) {
                         for group in group..self.groups.min(group + 2) {
-                            let sums = &mut self.sums[at(panel, group)];
-                            registers.add_one(a(panel), b(group), sums, self.first);
+                            let (a, b) = (residues(self.a, h, panel), residues(self.b, h, group));
+                            let sums = &mut self.sums[self.place(h, [panel, group])];
+                            registers.add_one(a, b, sums, self.first);
                         }
                     }
                 }
@@ -1182,7 +1237,7 @@ impl<const FUSED: bool> packed::Job for Shrink<'_, FUSED> {
                     for eight in line.0.as_chunks_mut::<8>().0 {
                         let x = E::from_i32_bits(eight) * E::splat(factor);
                         let x = divisor.rest::<E, FUSED>(x);
-                        *eight = (x + E::splat(ROUND_WIDE)).low_bits();
+                        *eight = (x + E::splat(ROUND_WIDE)).low_bits(0);
                     }
                 }
             }
@@ -1483,11 +1538,11 @@ impl<const FUSED: bool> packed::Job for Outputs<'_, FUSED> {
     #[inline(always)]
     fn run<E: Eight>(self) {
         let rounding = self.rounding;
-        let moduli = rounding.moduli.moduli.len();
-        for (row, out) in self.out.chunks_mut(self.n).enumerate() {
-            let width = self.width.min(out.len());
-            let groups = out[..width].chunks_mut(LANES);
-            for (out, sums) in groups.zip(self.sums.chunks_exact(moduli)) {
+        let groups = self.sums.chunks_exact(rounding.moduli.moduli.len());
+        // The sums of a group are close together, so all of its rows have their turn at once.
+        for (sums, first) in groups.zip((0..self.width).step_by(LANES)) {
+            for (row, out) in self.out.chunks_mut(self.n).enumerate() {
+                let end = self.width.min(out.len()).min(first + LANES);
                 // Sixteen outputs at once use the pipelines better if there are enough registers.
                 let fractions = if E::REGISTERS >= 32 {
                     rounding.fractions::<E, FUSED, 2>(sums, [row, 0])
@@ -1496,7 +1551,7 @@ impl<const FUSED: bool> packed::Job for Outputs<'_, FUSED> {
                     let [second] = rounding.fractions::<E, FUSED, 1>(sums, [row, 1]);
                     [first, second]
                 };
-                for (half, out) in out.chunks_mut(8).enumerate() {
+                for (half, out) in out[first..end].chunks_mut(8).enumerate() {
                     let Fraction(parts, any) = fractions[half];
                     let near = rounding.near::<E, FUSED>(parts);
                     let (rounded, undecided) = rounding.round::<E, FUSED>(near, any);
@@ -1574,7 +1629,8 @@ fn for_sums<T: Send>(
     let wide = MEMORY / (deep * blocks.each() * size_of::<Tile>());
     let wide = wide.max(1).next_multiple_of(together).min(groups);
 
-    let mut of_b = vec![[ZEROS; LANES]; deep * wide * blocks.each()];
+    let mut of_b = blank(deep * wide * blocks.each());
+    let (of_b, _) = of_b.as_chunks_mut::<LANES>();
     for first in (0..groups).step_by(wide) {
         let some = wide.min(groups - first);
         let ns = |m| expected_ns([m, k.min(DEEP), some * LANES], moduli);
@@ -1588,7 +1644,8 @@ fn for_sums<T: Send>(
         } else {
             0
         };
-        let mut kept = vec![[ZEROS; LANES]; kept];
+        let mut kept = blank(kept);
+        let (kept, _) = kept.as_chunks_mut::<LANES>();
         for start in (0..k).step_by(DEEP) {
             let inner = start..k.min(start + DEEP);
             let range = |block: usize| {
@@ -1616,13 +1673,13 @@ fn for_sums<T: Send>(
                 .map(|out| (out, kept.next().unwrap_or_default()))
                 .collect();
             let buffers = || {
-                let of_a = vec![[ZEROS; LANES]; deep * panels * blocks.each()];
                 let sums = if k > DEEP {
                     0
                 } else {
                     panels * together.min(some) * moduli
                 };
-                (encoder.digits(), of_a, vec![[ZEROS; LANES]; sums])
+                let of_a = blank(deep * panels * blocks.each());
+                (encoder.digits(), of_a, blank(sums))
             };
             for_rows(
                 &mut parts,
@@ -1631,6 +1688,8 @@ fn for_sums<T: Send>(
                 buffers,
                 |(digits, of_a, sums), i, part| {
                     let (out, kept) = &mut part[0];
+                    let (of_a, _) = of_a.as_chunks_mut::<LANES>();
+                    let (sums, _) = sums.as_chunks_mut::<LANES>();
                     let a = &a[i * rows * k..];
                     let a = &a[..a.len().min(rows * k)];
                     for block in 0..deep {
@@ -1664,7 +1723,8 @@ fn for_sums<T: Send>(
                         let columns = column..n.min(column + groups * LANES);
                         let panels = sums.chunks_mut(stride);
                         for (sums, out) in panels.zip(out.chunks_mut(LANES * n * each)) {
-                            let sums = &mut sums[..groups * moduli];
+                            // Safety: the first of the blocks has filled the tiles.
+                            let sums = unsafe { filled_mut(&mut sums[..groups * moduli]) };
                             if inner.end == k {
                                 finish(sums, columns.clone(), out);
                             } else {

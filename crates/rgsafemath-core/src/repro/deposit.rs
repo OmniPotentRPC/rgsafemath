@@ -29,13 +29,15 @@ pub(super) const MOST: usize = 1 << 20;
 /// So few numbers take less time one by one.
 const FEW: usize = 32;
 
-/// Adds eight numbers to their slots. An infinity or a NaN adds a wrong number.
+/// Adds eight numbers to their slots. An infinity or a NaN adds a wrong number, and sets bit 11 in
+/// its place of `seen`.
 #[inline(always)]
-fn add_eight(tables: &mut Tables, x: &[f64; 8]) {
+fn add_eight(tables: &mut Tables, seen: &mut [u64; 8], x: &[f64; 8]) {
     let (mut slots, mut parts) = ([0; 8], [[0; 2]; 8]);
-    for ((slot, part), x) in slots.iter_mut().zip(&mut parts).zip(x) {
+    for (((slot, part), seen), x) in slots.iter_mut().zip(&mut parts).zip(seen).zip(x) {
         let bits = x.to_bits();
         let field = bits << 1 >> 53;
+        *seen |= field + 1;
         // A subnormal number has the unit of the smallest normal ones, but not their first bit.
         let first = field.min(1);
         let place = field - first;
@@ -55,8 +57,8 @@ fn add_eight(tables: &mut Tables, x: &[f64; 8]) {
     }
 }
 
-/// Adds at most [`MOST`] numbers to the digits of `acc`. Zeros change nothing there. An infinity
-/// or a NaN leaves wrong digits, so its flag has to be set.
+/// Adds at most [`MOST`] numbers to `acc`. Zeros change nothing there. An infinity or a NaN sets
+/// its flag, and then the digits do not matter.
 #[inline(always)]
 pub(super) fn deposit(acc: &mut ReproAcc, x: &[f64]) {
     debug_assert!(x.len() <= MOST);
@@ -68,14 +70,19 @@ pub(super) fn deposit(acc: &mut ReproAcc, x: &[f64]) {
         }
         return;
     }
-    let mut tables = [[[0; 2]; SLOTS]; TABLES];
+    let (mut tables, mut seen) = ([[[0; 2]; SLOTS]; TABLES], [0; 8]);
     let (blocks, rest) = x.as_chunks();
     for block in blocks {
-        add_eight(&mut tables, block);
+        add_eight(&mut tables, &mut seen, block);
     }
     let mut last = [0.0; 8];
     last[..rest.len()].copy_from_slice(rest);
-    add_eight(&mut tables, &last);
+    add_eight(&mut tables, &mut seen, &last);
+    if seen.iter().any(|seen| seen >> 11 != 0) {
+        for &x in x.iter().filter(|x| !x.is_finite()) {
+            acc.add(x);
+        }
+    }
 
     let (mut low, mut high) = ([0; SLOTS], [0; SLOTS]);
     for table in &tables {
@@ -91,5 +98,5 @@ pub(super) fn deposit(acc: &mut ReproAcc, x: &[f64]) {
         acc.bins[k + 2] += high[k] >> (64 - LOW_BITS) & DIGIT;
         acc.bins[k + 3] += high[k] >> (96 - LOW_BITS);
     }
-    acc.count(1);
+    acc.count();
 }

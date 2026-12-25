@@ -178,7 +178,7 @@ fn chunk<V: Vector<N>, const N: usize, const A: usize, const PRODUCTS: bool, con
             step!(k, V::load(&x[k]), V::load(&y[k]));
         }
     }
-    if x.len() % (A * N) != 0 {
+    if !x.len().is_multiple_of(A * N) {
         let x = V::rest::<A>(x);
         let y = if PRODUCTS { V::rest::<A>(y) } else { x };
         for k in 0..A {
@@ -397,7 +397,7 @@ fn windows<V: Vector<N>, const N: usize, const A: usize, const W: usize>(
             step!(k, V::load(&group[k]));
         }
     }
-    if x.len() % (A * N) != 0 {
+    if !x.len().is_multiple_of(A * N) {
         let rest = V::rest::<A>(x);
         for k in 0..A {
             step!(k, rest[k]);

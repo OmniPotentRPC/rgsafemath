@@ -11,7 +11,7 @@
 //! or a library function such as `array::map`, does not have the target features of its
 //! caller. It would stay a call, and each of its intrinsics another one.
 
-use core::ops::{Add, Div, Mul, Neg, Range, Sub};
+use core::ops::{Add, Div, Mul, Neg, Sub};
 
 use crate::eft::{fma_f64, two_prod_fma};
 
@@ -51,9 +51,20 @@ pub(crate) trait Lanes:
     fn sqrt(self) -> Self;
     /// `+0.0` in the lanes with `key < limit`, `self` in the others.
     fn zero_where_below(self, key: Self, limit: f64) -> Self;
-    /// `self` in the lanes where it is greater than `b`, `b` in the others. So a NaN in `b`
-    /// stays, and one in `self` does not.
+    /// `self` in the lanes where it is above `b`, `b` in the others. So a NaN in `b` stays, and
+    /// one in `self` does not.
     fn larger(self, b: Self) -> Self;
+    /// `self` in the lanes where it is below `b`, `b` in the others, NaN included.
+    fn smaller(self, b: Self) -> Self;
+    /// `inside` in the lanes with `self <= limit`, `outside` in the others, NaN included.
+    fn choose(self, limit: f64, inside: Self, outside: Self) -> Self;
+    /// The magnitude of `self` with the sign of `sign`.
+    fn with_sign_of(self, sign: Self) -> Self;
+    /// Sets the sign bit in the lanes with `self <= limit`. A NaN clears it.
+    #[inline(always)]
+    fn at_most(self, limit: f64) -> Self {
+        self.choose(limit, Self::splat(-0.0), Self::splat(0.0))
+    }
 
     // Range tests leave their answer in the sign bit of each lane. They are integer
     // operations, which do not compete with the multiplications of the kernel for the
@@ -62,10 +73,25 @@ pub(crate) trait Lanes:
     /// `self.to_bits() - bits` modulo `2^64`. For a lane without a sign, the sign bit of the
     /// result tells whether the lane is below `f64::from_bits(bits)`.
     fn sub_bits(self, bits: u64) -> Self;
+    /// `self.to_bits() + bits` modulo `2^64`.
+    #[inline(always)]
+    fn add_bits(self, bits: u64) -> Self {
+        self.sub_bits(bits.wrapping_neg())
+    }
     /// Sets the sign bit in the lanes with `|lane| <= limit`. A NaN clears it.
     #[inline(always)]
     fn abs_within(self, limit: f64) -> Self {
         self.abs().sub_bits(limit.to_bits() + 1)
+    }
+    /// Sets the sign bit in the lanes with `low <= lane <= high`, for limits without a sign. A
+    /// lane with a sign clears it, `-0.0` too.
+    #[inline(always)]
+    fn within(self, low: f64, high: f64) -> Self {
+        // A lane below `low` wraps around and gets a sign, like most negative numbers.
+        let above = self.sub_bits(low.to_bits());
+        above
+            .sub_bits(high.to_bits() - low.to_bits() + 1)
+            .and_not(above)
     }
     /// `self & b`, bit by bit.
     fn and(self, b: Self) -> Self;
@@ -94,18 +120,6 @@ pub(crate) trait Lanes:
     fn and_mask(self, mask: u64) -> Self;
     /// Logical shift of the bit pattern, `self.to_bits() >> SHIFT`.
     fn shr_bits<const SHIFT: u32>(self) -> Self;
-    /// Arithmetic shift of the bit pattern, `(self.to_bits() as i64) >> SHIFT`.
-    fn sar_bits<const SHIFT: u32>(self) -> Self;
-    /// Wrapping sum of the two bit patterns.
-    fn add_bits(self, bits: Self) -> Self;
-    /// Wrapping difference of the two bit patterns.
-    fn sub_bits_lanes(self, bits: Self) -> Self;
-    /// `1` where the unsigned bit pattern is below `limit`, otherwise `0`.
-    fn ult_bit(self, limit: u64) -> Self;
-    /// The bit pattern read as `i64` and converted to `f64`. The integer fits in `i32`.
-    fn i64_bits_to_f64(self) -> Self;
-    /// Every lane is finite and strictly positive.
-    fn all_positive_finite(self) -> bool;
 }
 
 /// Thirty-two double-double values, once as pairs and once as two rows.
@@ -128,15 +142,12 @@ impl Table32 {
     }
 }
 
-/// One hundred twenty-eight values, stored as three rows for a gather.
+/// 128 entries of three values, each with a fourth one that nobody reads.
 ///
-/// A 32-entry table fits in a permute. This one does not, so each lane gathers its entry.
+/// The entries do not fit into registers. A load of a whole entry for each lane and a
+/// transposition take less time than three gathers.
 #[repr(C, align(64))]
-pub(crate) struct Table128 {
-    pub(crate) inv: [f64; 128],
-    pub(crate) hi: [f64; 128],
-    pub(crate) lo: [f64; 128],
-}
+pub(crate) struct Table128(pub(crate) [[f64; 4]; 128]);
 
 /// `a + b` as an exact sum of the rounded sum and its error (Knuth).
 #[inline(always)]
@@ -153,16 +164,15 @@ pub(crate) fn fast_two_sum<L: Lanes>(a: L, b: L) -> (L, L) {
     (s, b - (s - a))
 }
 
-/// Sign bit set when `pred`'s sign bit is clear.
+/// `a / b` rounded to nearest, for `y = 1 / b` rounded to nearest (Markstein). No step may
+/// underflow.
+///
+/// Several quotients by the same `b` then need a single division.
 #[inline(always)]
-pub(crate) fn sign_not<L: Lanes>(pred: L) -> L {
-    L::splat_bits(1u64 << 63).and_not(pred)
-}
-
-/// Sign bit set when either predicate's sign bit is set.
-#[inline(always)]
-pub(crate) fn sign_or<L: Lanes>(a: L, b: L) -> L {
-    a.sar_bits::<63>().add_bits(b.sar_bits::<63>())
+pub(crate) fn quotient<L: Lanes>(a: L, b: L, y: L) -> L {
+    let q = a * y;
+    let q = (-b).fma(q, a).fma(y, q);
+    (-b).fma(q, a).fma(y, q)
 }
 
 impl Lanes for f64 {
@@ -193,6 +203,18 @@ impl Lanes for f64 {
     #[inline(always)]
     fn larger(self, b: Self) -> Self {
         if self > b { self } else { b }
+    }
+    #[inline(always)]
+    fn smaller(self, b: Self) -> Self {
+        if self < b { self } else { b }
+    }
+    #[inline(always)]
+    fn choose(self, limit: f64, inside: Self, outside: Self) -> Self {
+        if self <= limit { inside } else { outside }
+    }
+    #[inline(always)]
+    fn with_sign_of(self, sign: Self) -> Self {
+        crate::elem::copysign_f64(self, sign)
     }
     #[inline(always)]
     fn sub_bits(self, bits: u64) -> Self {
@@ -231,8 +253,8 @@ impl Lanes for f64 {
     }
     #[inline(always)]
     fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
-        let i = (bits.to_bits() & 127) as usize;
-        (table.inv[i], table.hi[i], table.lo[i])
+        let [a, b, c, _] = table.0[(bits.to_bits() & 127) as usize];
+        (a, b, c)
     }
     #[inline(always)]
     fn scale_by_bits5(self, bits: Self) -> Self {
@@ -245,30 +267,6 @@ impl Lanes for f64 {
     #[inline(always)]
     fn shr_bits<const SHIFT: u32>(self) -> Self {
         f64::from_bits(self.to_bits() >> SHIFT)
-    }
-    #[inline(always)]
-    fn sar_bits<const SHIFT: u32>(self) -> Self {
-        f64::from_bits(((self.to_bits() as i64) >> SHIFT) as u64)
-    }
-    #[inline(always)]
-    fn add_bits(self, bits: Self) -> Self {
-        f64::from_bits(self.to_bits().wrapping_add(bits.to_bits()))
-    }
-    #[inline(always)]
-    fn sub_bits_lanes(self, bits: Self) -> Self {
-        f64::from_bits(self.to_bits().wrapping_sub(bits.to_bits()))
-    }
-    #[inline(always)]
-    fn ult_bit(self, limit: u64) -> Self {
-        f64::from_bits(u64::from(self.to_bits() < limit))
-    }
-    #[inline(always)]
-    fn i64_bits_to_f64(self) -> Self {
-        (self.to_bits() as i64) as f64
-    }
-    #[inline(always)]
-    fn all_positive_finite(self) -> bool {
-        self > 0.0 && self.is_finite()
     }
 }
 
@@ -327,6 +325,21 @@ impl<V: Lanes> Lanes for Pair<V> {
         Self(self.0.larger(b.0), self.1.larger(b.1))
     }
     #[inline(always)]
+    fn smaller(self, b: Self) -> Self {
+        Self(self.0.smaller(b.0), self.1.smaller(b.1))
+    }
+    #[inline(always)]
+    fn choose(self, limit: f64, inside: Self, outside: Self) -> Self {
+        Self(
+            self.0.choose(limit, inside.0, outside.0),
+            self.1.choose(limit, inside.1, outside.1),
+        )
+    }
+    #[inline(always)]
+    fn with_sign_of(self, sign: Self) -> Self {
+        Self(self.0.with_sign_of(sign.0), self.1.with_sign_of(sign.1))
+    }
+    #[inline(always)]
     fn sub_bits(self, bits: u64) -> Self {
         Self(self.0.sub_bits(bits), self.1.sub_bits(bits))
     }
@@ -368,9 +381,9 @@ impl<V: Lanes> Lanes for Pair<V> {
     }
     #[inline(always)]
     fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
-        let (a_inv, a_hi, a_lo) = V::lookup128(bits.0, table);
-        let (b_inv, b_hi, b_lo) = V::lookup128(bits.1, table);
-        (Self(a_inv, b_inv), Self(a_hi, b_hi), Self(a_lo, b_lo))
+        let (a, b, c) = V::lookup128(bits.0, table);
+        let (x, y, z) = V::lookup128(bits.1, table);
+        (Self(a, x), Self(b, y), Self(c, z))
     }
     #[inline(always)]
     fn scale_by_bits5(self, bits: Self) -> Self {
@@ -384,125 +397,35 @@ impl<V: Lanes> Lanes for Pair<V> {
     fn shr_bits<const SHIFT: u32>(self) -> Self {
         Self(self.0.shr_bits::<SHIFT>(), self.1.shr_bits::<SHIFT>())
     }
-    #[inline(always)]
-    fn sar_bits<const SHIFT: u32>(self) -> Self {
-        Self(self.0.sar_bits::<SHIFT>(), self.1.sar_bits::<SHIFT>())
-    }
-    #[inline(always)]
-    fn add_bits(self, bits: Self) -> Self {
-        Self(self.0.add_bits(bits.0), self.1.add_bits(bits.1))
-    }
-    #[inline(always)]
-    fn sub_bits_lanes(self, bits: Self) -> Self {
-        Self(self.0.sub_bits_lanes(bits.0), self.1.sub_bits_lanes(bits.1))
-    }
-    #[inline(always)]
-    fn ult_bit(self, limit: u64) -> Self {
-        Self(self.0.ult_bit(limit), self.1.ult_bit(limit))
-    }
-    #[inline(always)]
-    fn i64_bits_to_f64(self) -> Self {
-        Self(self.0.i64_bits_to_f64(), self.1.i64_bits_to_f64())
-    }
-    #[inline(always)]
-    fn all_positive_finite(self) -> bool {
-        self.0.all_positive_finite() && self.1.all_positive_finite()
-    }
 }
 
-/// A function of one variable with a branch-free form on part of its domain.
+/// A function of one variable and its forms without branches.
 pub(crate) trait Kernel<const OUT: usize> {
-    /// Whether [`Kernel::eval`] is valid for every lane of `x`.
-    fn covers<L: Lanes>(x: L) -> bool;
-    /// The branch-free form.
+    /// Sets the sign bit in the lanes where [`Kernel::eval`] is valid.
+    fn domain<L: Lanes>(x: L) -> L;
+    /// The form for the common arguments. It is a part of the loop over a slice.
     fn eval<L: Lanes>(x: L) -> [L; OUT];
-    /// The function itself, with the bits of [`Kernel::eval`] wherever that is valid.
+
+    /// Sets the sign bit in the lanes where [`Kernel::wide`] is valid.
+    #[inline(always)]
+    fn wide_domain<L: Lanes>(x: L) -> L {
+        Self::domain(x)
+    }
+    /// The form for vectors with an argument outside of [`Kernel::domain`]. It is slower and
+    /// valid for more arguments. [`Kernel::scalar`] then replaces the lanes for which it is not.
+    #[inline(always)]
+    fn wide<L: Lanes>(x: L) -> [L; OUT] {
+        Self::eval(x)
+    }
+
+    /// The function itself, with the bits of the two forms wherever they are valid.
     fn scalar(x: f64) -> [f64; OUT];
 
-    /// When this is true, a vector that fails [`Kernel::covers`] is still evaluated,
-    /// and each lane outside [`Kernel::lane_in_domain`] is overwritten by [`Kernel::scalar`].
-    /// Other kernels leave the whole chunk on the scalar path.
+    /// Whether [`Kernel::eval`] is valid for every lane of `x`.
     #[inline(always)]
-    fn repairs_uncovered_lanes() -> bool {
-        false
+    fn covers<L: Lanes>(x: L) -> bool {
+        Self::domain(x).all_negative()
     }
-
-    /// One argument of [`Kernel::eval`]. Used only when [`Kernel::repairs_uncovered_lanes`] is true.
-    #[inline(always)]
-    fn lane_in_domain(x: f64) -> bool {
-        let _ = x;
-        true
-    }
-
-    /// Compile [`Kernel::eval`] as its own function for each vector width.
-    ///
-    /// The slice loop stays a short branch. A large body in that loop falls out of
-    /// the instruction cache and slows the fast branch along with the slow one.
-    const SEPARATE: bool = false;
-}
-
-/// Runs `A`, then `B`, then `C`, on the vectors those kernels cover.
-///
-/// Anything else uses `D`, including its scalar repair. Each class is a separate
-/// function, so a uniform vector does not carry the code of the other classes.
-/// A call takes two hardware vectors. Four of them would leave more numbers to the slower `D`,
-/// and their code doubles the memory that the compiler needs for the C library.
-///
-/// # Panics
-/// If the slices differ in length.
-#[inline]
-pub(crate) fn map_slice_switch<A, B, C, D>(xs: &[f64], out: &mut [f64])
-where
-    A: Kernel<1>,
-    B: Kernel<1>,
-    C: Kernel<1>,
-    D: Kernel<1>,
-{
-    assert!(xs.len() == out.len(), "slice lengths differ");
-    if xs.len() < 4 {
-        map_scalar::<D, 1>(xs, &mut [out], 0..xs.len());
-        return;
-    }
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    {
-        if xs.len() >= 8 && std::is_x86_feature_detected!("avx512f") {
-            // Safety: the CPU has AVX-512F, and the slices have one length.
-            unsafe { x86::map_switch_avx512::<A, B, C, D>(xs, out) };
-            return;
-        }
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            // Safety: the CPU has AVX2 and FMA, and the slices have one length.
-            unsafe { x86::map_switch_avx2::<A, B, C, D>(xs, out) };
-            return;
-        }
-    }
-    map_scalar::<D, 1>(xs, &mut [out], 0..xs.len());
-}
-
-/// [`map_slice_switch`] over chunks on the thread pool.
-///
-/// Without feature `par`, or for a short slice, this is the serial switch.
-#[inline]
-pub(crate) fn map_switch_parallel<A, B, C, D>(xs: &[f64], out: &mut [f64])
-where
-    A: Kernel<1>,
-    B: Kernel<1>,
-    C: Kernel<1>,
-    D: Kernel<1>,
-{
-    #[cfg(feature = "par")]
-    {
-        if xs.len() >= 4096 {
-            use rayon::prelude::*;
-            let threads = rayon::current_num_threads().max(1);
-            let chunk = (xs.len() / threads).max(256);
-            xs.par_chunks(chunk)
-                .zip(out.par_chunks_mut(chunk))
-                .for_each(|(a, b)| map_slice_switch::<A, B, C, D>(a, b));
-            return;
-        }
-    }
-    map_slice_switch::<A, B, C, D>(xs, out);
 }
 
 /// Checks that `F` covers the arguments that are `inside` and no others, and that a slice
@@ -545,25 +468,16 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
         "slice lengths differ"
     );
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    {
-        // Lengths below 4 stay scalar. Skipping the flag load keeps that path short.
-        if xs.len() < 4 {
-            map_scalar::<F, OUT>(xs, &mut outs, 0..xs.len());
-            return;
-        }
-        if xs.len() >= 8 && std::is_x86_feature_detected!("avx512f") {
-            // Safety: the CPU has AVX-512F, and the slices have one length.
-            return unsafe { x86::map_slice_avx512::<F, OUT>(xs, &mut outs) };
-        }
-        if xs.len() >= 4
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-        {
-            // Safety: the CPU has AVX2 and FMA, and the slices have one length.
-            return unsafe { x86::map_slice_avx2::<F, OUT>(xs, &mut outs) };
+    if let Some(map) = x86::best::<F, OUT>(xs.len()) {
+        let outs = outs.each_mut().map(|out| out.as_mut_ptr());
+        // Safety: the slices have one length and do not overlap.
+        return unsafe { map(xs.as_ptr(), outs, xs.len()) };
+    }
+    for (i, &x) in xs.iter().enumerate() {
+        for (out, y) in outs.iter_mut().zip(F::scalar(x)) {
+            out[i] = y;
         }
     }
-    map_scalar::<F, OUT>(xs, &mut outs, 0..xs.len());
 }
 
 /// [`map_slice`] over chunks on the thread pool.
@@ -587,52 +501,17 @@ pub(crate) fn map_slice_parallel<F: Kernel<1>>(xs: &[f64], out: &mut [f64]) {
     map_slice::<F, 1>(xs, [out]);
 }
 
-/// Writes `F` back into `buf`. Each vector is loaded before it is stored.
-///
-/// Lengths below 4 stay scalar, as in [`map_slice`].
+/// Replaces each element of `buf` by its image under the kernel `F`.
 #[inline]
 pub(crate) fn map_slice_inplace<F: Kernel<1>>(buf: &mut [f64]) {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    {
-        if buf.len() < 4 {
-            let mut i = 0;
-            while i < buf.len() {
-                buf[i] = F::scalar(buf[i])[0];
-                i += 1;
-            }
-            return;
-        }
-        if buf.len() >= 8 && std::is_x86_feature_detected!("avx512f") {
-            // Safety: the CPU has AVX-512F.
-            unsafe { x86::map_inplace_avx512::<F>(buf) };
-            return;
-        }
-        if buf.len() >= 4
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-        {
-            // Safety: the CPU has AVX2 and FMA.
-            unsafe { x86::map_inplace_avx2::<F>(buf) };
-            return;
-        }
+    if let Some(map) = x86::best::<F, 1>(buf.len()) {
+        let p = buf.as_mut_ptr();
+        // Safety: the one output is the input.
+        return unsafe { map(p, [p], buf.len()) };
     }
-    let mut i = 0;
-    while i < buf.len() {
-        buf[i] = F::scalar(buf[i])[0];
-        i += 1;
-    }
-}
-
-/// [`Kernel::scalar`] for the elements of `range`.
-fn map_scalar<F: Kernel<OUT>, const OUT: usize>(
-    xs: &[f64],
-    outs: &mut [&mut [f64]; OUT],
-    range: Range<usize>,
-) {
-    for i in range {
-        for (out, y) in outs.iter_mut().zip(F::scalar(xs[i])) {
-            out[i] = y;
-        }
+    for x in buf {
+        [*x] = F::scalar(*x);
     }
 }
 
@@ -640,21 +519,21 @@ fn map_scalar<F: Kernel<OUT>, const OUT: usize>(
 /// lengths, and compares the bits with [`Kernel::scalar`].
 #[cfg(all(test, feature = "std", target_arch = "x86_64"))]
 pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f64]) {
-    type MapSlice<const N: usize> = unsafe fn(&[f64], &mut [&mut [f64]; N]);
-    let mut isas: alloc::vec::Vec<(&str, MapSlice<OUT>)> = alloc::vec::Vec::new();
+    let mut isas: alloc::vec::Vec<(&str, x86::Map<OUT>)> = alloc::vec::Vec::new();
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        isas.push(("avx2", x86::map_slice_avx2::<F, OUT>));
+        isas.push(("avx2", x86::map_avx2::<F, OUT>));
     }
     if std::is_x86_feature_detected!("avx512f") {
-        isas.push(("avx512f", x86::map_slice_avx512::<F, OUT>));
+        isas.push(("avx512f", x86::map_avx512::<F, OUT>));
     }
 
     const UNTOUCHED: f64 = 12_345.0;
     for (isa, map) in isas {
         for n in (0..=17).chain(xs.len() - 9..=xs.len()) {
             let mut buffers = [(); OUT].map(|()| alloc::vec![UNTOUCHED; n + 8]);
-            // Safety: the CPU has the instruction set, and the slices have one length.
-            unsafe { map(&xs[..n], &mut buffers.each_mut().map(|b| &mut b[..n])) };
+            let outs = buffers.each_mut().map(|b| b.as_mut_ptr());
+            // Safety: the CPU has the instruction set, and there is room for `n` numbers.
+            unsafe { map(xs.as_ptr(), outs, n) };
             for (i, &x) in xs[..n].iter().enumerate() {
                 for (o, want) in F::scalar(x).into_iter().enumerate() {
                     let got = buffers[o][i];
@@ -674,14 +553,8 @@ pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub(crate) mod x86 {
-    use super::{Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128, map_scalar};
+    use super::{Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128};
     use core::arch::x86_64::*;
-
-    /// Top `SHIFT` bits set. An arithmetic right shift of `SHIFT` fills those with the sign.
-    #[inline(always)]
-    const fn sign_fill<const SHIFT: u32>() -> i64 {
-        (u64::MAX << (64 - SHIFT)) as i64
-    }
 
     // Safety of the intrinsics in this module: `Zmm` and `Ymm` are private to `lanes`, and
     // only `#[target_feature]` functions create them, the two at the end and the two of
@@ -747,6 +620,28 @@ pub(crate) mod x86 {
             unsafe { Self(_mm512_max_pd(self.0, b.0)) }
         }
         #[inline(always)]
+        fn smaller(self, b: Self) -> Self {
+            unsafe { Self(_mm512_min_pd(self.0, b.0)) }
+        }
+        #[inline(always)]
+        fn choose(self, limit: f64, inside: Self, outside: Self) -> Self {
+            unsafe {
+                let within = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(self.0, _mm512_set1_pd(limit));
+                Self(_mm512_mask_blend_pd(within, outside.0, inside.0))
+            }
+        }
+        #[inline(always)]
+        fn with_sign_of(self, sign: Self) -> Self {
+            unsafe {
+                // Bits of b where c is set, bits of a in the other places
+                Self(_mm512_castsi512_pd(_mm512_ternarylogic_epi64::<0xd8>(
+                    _mm512_castpd_si512(self.0),
+                    _mm512_castpd_si512(sign.0),
+                    _mm512_set1_epi64(i64::MIN),
+                )))
+            }
+        }
+        #[inline(always)]
         fn sub_bits(self, bits: u64) -> Self {
             unsafe {
                 let (a, b) = (_mm512_castpd_si512(self.0), _mm512_set1_epi64(bits as i64));
@@ -807,11 +702,22 @@ pub(crate) mod x86 {
         #[inline(always)]
         fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
             unsafe {
-                let j = _mm512_and_si512(_mm512_castpd_si512(bits.0), _mm512_set1_epi64(127));
+                // The lowest byte of each lane
+                let j = _mm512_cvtepi64_epi8(_mm512_castpd_si512(bits.0));
+                let j = _mm_cvtsi128_si64(j) as u64;
+                let (e04, e15) = (two_entries(table, j), two_entries(table, j >> 8));
+                let (e26, e37) = (two_entries(table, j >> 16), two_entries(table, j >> 24));
+                // Value 0 of the entries 0 and 1, value 2 of them, the same of 4 and 5
+                let low01 = _mm512_unpacklo_pd(e04, e15);
+                let low23 = _mm512_unpacklo_pd(e26, e37);
+                let high01 = _mm512_unpackhi_pd(e04, e15);
+                let high23 = _mm512_unpackhi_pd(e26, e37);
+                let front = _mm512_setr_epi64(0, 1, 8, 9, 4, 5, 12, 13);
+                let back = _mm512_setr_epi64(2, 3, 10, 11, 6, 7, 14, 15);
                 (
-                    Self(_mm512_i64gather_pd::<8>(j, table.inv.as_ptr())),
-                    Self(_mm512_i64gather_pd::<8>(j, table.hi.as_ptr())),
-                    Self(_mm512_i64gather_pd::<8>(j, table.lo.as_ptr())),
+                    Self(_mm512_permutex2var_pd(low01, front, low23)),
+                    Self(_mm512_permutex2var_pd(high01, front, high23)),
+                    Self(_mm512_permutex2var_pd(low01, back, low23)),
                 )
             }
         }
@@ -840,59 +746,6 @@ pub(crate) mod x86 {
                 Self(_mm512_castsi512_pd(_mm512_srl_epi64(x, n)))
             }
         }
-        #[inline(always)]
-        fn sar_bits<const SHIFT: u32>(self) -> Self {
-            unsafe {
-                let x = _mm512_castpd_si512(self.0);
-                let logical = _mm512_castpd_si512(self.shr_bits::<SHIFT>().0);
-                let neg = _mm512_cmp_epi64_mask::<_MM_CMPINT_LT>(x, _mm512_setzero_si512());
-                let fill = _mm512_set1_epi64(sign_fill::<SHIFT>());
-                let ext = _mm512_maskz_mov_epi64(neg, fill);
-                Self(_mm512_castsi512_pd(_mm512_or_si512(logical, ext)))
-            }
-        }
-        #[inline(always)]
-        fn add_bits(self, bits: Self) -> Self {
-            unsafe {
-                let (a, b) = (_mm512_castpd_si512(self.0), _mm512_castpd_si512(bits.0));
-                Self(_mm512_castsi512_pd(_mm512_add_epi64(a, b)))
-            }
-        }
-        #[inline(always)]
-        fn sub_bits_lanes(self, bits: Self) -> Self {
-            unsafe {
-                let (a, b) = (_mm512_castpd_si512(self.0), _mm512_castpd_si512(bits.0));
-                Self(_mm512_castsi512_pd(_mm512_sub_epi64(a, b)))
-            }
-        }
-        #[inline(always)]
-        fn ult_bit(self, limit: u64) -> Self {
-            unsafe {
-                // Signed compare of the patterns with the sign bit flipped.
-                let sign = _mm512_set1_epi64(i64::MIN);
-                let a = _mm512_xor_si512(_mm512_castpd_si512(self.0), sign);
-                let b = _mm512_xor_si512(_mm512_set1_epi64(limit as i64), sign);
-                let less = _mm512_cmp_epi64_mask::<_MM_CMPINT_LT>(a, b);
-                let one = _mm512_maskz_mov_epi64(less, _mm512_set1_epi64(1));
-                Self(_mm512_castsi512_pd(one))
-            }
-        }
-        #[inline(always)]
-        fn i64_bits_to_f64(self) -> Self {
-            unsafe {
-                let k = _mm512_cvtepi64_epi32(_mm512_castpd_si512(self.0));
-                Self(_mm512_cvtepi32_pd(k))
-            }
-        }
-        #[inline(always)]
-        fn all_positive_finite(self) -> bool {
-            unsafe {
-                let pos = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(self.0, _mm512_setzero_pd());
-                let finite =
-                    _mm512_cmp_pd_mask::<_CMP_LT_OQ>(self.0, _mm512_set1_pd(f64::INFINITY));
-                pos & finite == 0xff
-            }
-        }
     }
 
     /// `row[j]` for the index in bits 0 to 4 of each lane.
@@ -909,6 +762,16 @@ pub(crate) mod x86 {
                 lower,
                 upper,
             )
+        }
+    }
+
+    /// The entries for the lowest 7 bits of `j` and for those from bit 32 on.
+    #[inline(always)]
+    unsafe fn two_entries(table: &Table128, j: u64) -> __m512d {
+        unsafe {
+            let low = _mm256_load_pd(table.0[(j & 127) as usize].as_ptr());
+            let high = _mm256_load_pd(table.0[((j >> 32) & 127) as usize].as_ptr());
+            _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(low), high)
         }
     }
 
@@ -939,6 +802,27 @@ pub(crate) mod x86 {
         #[inline(always)]
         fn larger(self, b: Self) -> Self {
             unsafe { Self(_mm256_max_pd(self.0, b.0)) }
+        }
+        #[inline(always)]
+        fn smaller(self, b: Self) -> Self {
+            unsafe { Self(_mm256_min_pd(self.0, b.0)) }
+        }
+        #[inline(always)]
+        fn choose(self, limit: f64, inside: Self, outside: Self) -> Self {
+            unsafe {
+                let within = _mm256_cmp_pd::<_CMP_LE_OQ>(self.0, _mm256_set1_pd(limit));
+                Self(_mm256_blendv_pd(outside.0, inside.0, within))
+            }
+        }
+        #[inline(always)]
+        fn with_sign_of(self, sign: Self) -> Self {
+            unsafe {
+                let mask = _mm256_set1_pd(-0.0);
+                Self(_mm256_or_pd(
+                    _mm256_andnot_pd(mask, self.0),
+                    _mm256_and_pd(mask, sign.0),
+                ))
+            }
         }
         #[inline(always)]
         fn sub_bits(self, bits: u64) -> Self {
@@ -993,8 +877,9 @@ pub(crate) mod x86 {
             unsafe {
                 // Four loads of a pair take less time than two gathers.
                 let j: [u64; 4] = core::mem::transmute(bits.0);
-                let ac = _mm256_set_m128d(load_pair(table, j[2]), load_pair(table, j[0]));
-                let bd = _mm256_set_m128d(load_pair(table, j[3]), load_pair(table, j[1]));
+                let pair = |lane: usize| table.pairs[(j[lane] & 31) as usize].as_ptr();
+                let ac = two_pairs(pair(0), pair(2));
+                let bd = two_pairs(pair(1), pair(3));
                 (
                     Self(_mm256_unpacklo_pd(ac, bd)),
                     Self(_mm256_unpackhi_pd(ac, bd)),
@@ -1004,11 +889,16 @@ pub(crate) mod x86 {
         #[inline(always)]
         fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
             unsafe {
-                let j = _mm256_and_si256(_mm256_castpd_si256(bits.0), _mm256_set1_epi64x(127));
+                let j: [u64; 4] = core::mem::transmute(bits.0);
+                let entry = |lane: usize| table.0[(j[lane] & 127) as usize].as_ptr();
+                let (a, b, c, d) = (entry(0), entry(1), entry(2), entry(3));
+                let (ac, bd) = (two_pairs(a, c), two_pairs(b, d));
+                let ac_end = two_pairs(a.add(2), c.add(2));
+                let bd_end = two_pairs(b.add(2), d.add(2));
                 (
-                    Self(_mm256_i64gather_pd::<8>(table.inv.as_ptr(), j)),
-                    Self(_mm256_i64gather_pd::<8>(table.hi.as_ptr(), j)),
-                    Self(_mm256_i64gather_pd::<8>(table.lo.as_ptr(), j)),
+                    Self(_mm256_unpacklo_pd(ac, bd)),
+                    Self(_mm256_unpackhi_pd(ac, bd)),
+                    Self(_mm256_unpacklo_pd(ac_end, bd_end)),
                 )
             }
         }
@@ -1037,69 +927,18 @@ pub(crate) mod x86 {
                 Self(_mm256_castsi256_pd(_mm256_srl_epi64(x, n)))
             }
         }
-        #[inline(always)]
-        fn sar_bits<const SHIFT: u32>(self) -> Self {
-            unsafe {
-                let x = _mm256_castpd_si256(self.0);
-                let logical = _mm256_castpd_si256(self.shr_bits::<SHIFT>().0);
-                let neg = _mm256_cmpgt_epi64(_mm256_setzero_si256(), x);
-                let fill = _mm256_set1_epi64x(sign_fill::<SHIFT>());
-                let ext = _mm256_and_si256(neg, fill);
-                Self(_mm256_castsi256_pd(_mm256_or_si256(logical, ext)))
-            }
-        }
-        #[inline(always)]
-        fn add_bits(self, bits: Self) -> Self {
-            unsafe {
-                let (a, b) = (_mm256_castpd_si256(self.0), _mm256_castpd_si256(bits.0));
-                Self(_mm256_castsi256_pd(_mm256_add_epi64(a, b)))
-            }
-        }
-        #[inline(always)]
-        fn sub_bits_lanes(self, bits: Self) -> Self {
-            unsafe {
-                let (a, b) = (_mm256_castpd_si256(self.0), _mm256_castpd_si256(bits.0));
-                Self(_mm256_castsi256_pd(_mm256_sub_epi64(a, b)))
-            }
-        }
-        #[inline(always)]
-        fn ult_bit(self, limit: u64) -> Self {
-            unsafe {
-                let sign = _mm256_set1_epi64x(i64::MIN);
-                let a = _mm256_xor_si256(_mm256_castpd_si256(self.0), sign);
-                let b = _mm256_xor_si256(_mm256_set1_epi64x(limit as i64), sign);
-                let less = _mm256_cmpgt_epi64(b, a);
-                let one = _mm256_and_si256(less, _mm256_set1_epi64x(1));
-                Self(_mm256_castsi256_pd(one))
-            }
-        }
-        #[inline(always)]
-        fn i64_bits_to_f64(self) -> Self {
-            unsafe {
-                let k = _mm256_castpd_si256(self.0);
-                let idx = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
-                let packed = _mm256_permutevar8x32_epi32(k, idx);
-                Self(_mm256_cvtepi32_pd(_mm256_castsi256_si128(packed)))
-            }
-        }
-        #[inline(always)]
-        fn all_positive_finite(self) -> bool {
-            unsafe {
-                let pos = _mm256_cmp_pd::<_CMP_GT_OQ>(self.0, _mm256_setzero_pd());
-                let finite = _mm256_cmp_pd::<_CMP_LT_OQ>(self.0, _mm256_set1_pd(f64::INFINITY));
-                _mm256_movemask_pd(_mm256_and_pd(pos, finite)) == 0xf
-            }
-        }
     }
 
-    /// The table entry for the index in bits 0 to 4 of `j`.
+    /// The pairs of numbers at `p` and `q`.
     #[inline(always)]
-    unsafe fn load_pair(table: &Table32, j: u64) -> __m128d {
-        unsafe { _mm_loadu_pd(table.pairs[(j & 31) as usize].as_ptr()) }
+    unsafe fn two_pairs(p: *const f64, q: *const f64) -> __m256d {
+        unsafe { _mm256_set_m128d(_mm_loadu_pd(q), _mm_loadu_pd(p)) }
     }
 
     trait Vector: Lanes {
         const WIDTH: usize;
+        /// Whether it needs AVX-512F. The others need AVX2 and FMA.
+        const AVX512: bool;
         /// Reads `n` numbers, `1 <= n <= WIDTH`. The other lanes repeat the first one.
         unsafe fn load(p: *const f64, n: usize) -> Self;
         /// Writes the first `n` lanes.
@@ -1108,6 +947,7 @@ pub(crate) mod x86 {
 
     impl Vector for Zmm {
         const WIDTH: usize = 8;
+        const AVX512: bool = true;
         #[inline(always)]
         unsafe fn load(p: *const f64, n: usize) -> Self {
             unsafe { Self(_mm512_mask_loadu_pd(_mm512_set1_pd(*p), 0xff >> (8 - n), p)) }
@@ -1120,6 +960,7 @@ pub(crate) mod x86 {
 
     impl Vector for Ymm {
         const WIDTH: usize = 4;
+        const AVX512: bool = false;
         #[inline(always)]
         unsafe fn load(p: *const f64, n: usize) -> Self {
             unsafe {
@@ -1156,6 +997,7 @@ pub(crate) mod x86 {
     /// Reads and writes whole pairs only, `n == WIDTH`.
     impl<V: Vector> Vector for Pair<V> {
         const WIDTH: usize = 2 * V::WIDTH;
+        const AVX512: bool = V::AVX512;
         #[inline(always)]
         unsafe fn load(p: *const f64, _: usize) -> Self {
             unsafe { Self(V::load(p, V::WIDTH), V::load(p.add(V::WIDTH), V::WIDTH)) }
@@ -1169,326 +1011,202 @@ pub(crate) mod x86 {
         }
     }
 
-    /// Four vectors at a time, then one at a time, the last of them partly filled.
+    /// Reads `len` numbers from the first pointer and writes to each of the others.
     ///
     /// # Safety
-    /// The CPU must have the instructions of `V`, and the slices one length.
-    /// `ISA` is `512` or `256`, matching the feature set of the caller.
-    #[inline(always)]
-    unsafe fn map_vectors<V: Vector, F: Kernel<OUT>, const OUT: usize, const ISA: u32>(
-        xs: &[f64],
-        outs: &mut [&mut [f64]; OUT],
-    ) {
-        let block = 4 * V::WIDTH;
-        let mut i = 0;
-        while i < xs.len() {
-            let rest = xs.len() - i;
-            unsafe {
-                if rest >= block && map_vector::<Pair<Pair<V>>, F, OUT, ISA>(xs, outs, i, block) {
-                    i += block;
-                    continue;
-                }
-                let n = if rest < V::WIDTH { rest } else { V::WIDTH };
-                if !map_vector::<V, F, OUT, ISA>(xs, outs, i, n) {
-                    map_scalar::<F, OUT>(xs, outs, i..i + n);
-                }
-                i += n;
-            }
-        }
-    }
+    /// The pointers are valid for `len` numbers. The first one may be equal to one of the others.
+    /// Apart from that, the memory behind them does not overlap.
+    pub(super) type Map<const OUT: usize> = unsafe fn(*const f64, [*mut f64; OUT], usize);
 
-    /// Overwrites lanes outside the vector domain. The other lanes already hold `eval`.
-    #[inline(never)]
-    #[cold]
-    fn repair_uncovered<F: Kernel<OUT>, const OUT: usize>(
-        xs: &[f64],
-        outs: &mut [&mut [f64]; OUT],
-        i: usize,
-        n: usize,
-    ) {
-        let mut lane = 0;
-        while lane < n {
-            let v = xs[i + lane];
-            if !F::lane_in_domain(v) {
-                let y = F::scalar(v);
-                let mut o = 0;
-                while o < OUT {
-                    outs[o][i + lane] = y[o];
-                    o += 1;
-                }
-            }
-            lane += 1;
+    /// The fastest way of this CPU to evaluate the kernel `F` for `len` numbers. For less than
+    /// four of them it is [`Kernel::scalar`], like without vectors.
+    #[inline]
+    pub(super) fn best<F: Kernel<OUT>, const OUT: usize>(len: usize) -> Option<Map<OUT>> {
+        if len < 4 {
+            return None;
         }
-    }
-
-    /// Elements `i..i + n` in one vector. Returns `false` if the kernel does not cover them
-    /// and does not repair individual lanes.
-    ///
-    /// # Safety
-    /// As for [`map_vectors`], with `i + n` elements in each slice and `n <= V::WIDTH`.
-    #[inline(always)]
-    unsafe fn map_vector<V: Vector, F: Kernel<OUT>, const OUT: usize, const ISA: u32>(
-        xs: &[f64],
-        outs: &mut [&mut [f64]; OUT],
-        i: usize,
-        n: usize,
-    ) -> bool {
-        unsafe {
-            let x = V::load(xs.as_ptr().add(i), n);
-            if F::covers(x) {
-                let y = eval_lanes::<V, F, OUT, ISA>(x);
-                let mut o = 0;
-                while o < OUT {
-                    y[o].store(outs[o].as_mut_ptr().add(i), n);
-                    o += 1;
-                }
-                return true;
-            }
-            if F::repairs_uncovered_lanes() {
-                let y = eval_lanes::<V, F, OUT, ISA>(x);
-                let mut o = 0;
-                while o < OUT {
-                    y[o].store(outs[o].as_mut_ptr().add(i), n);
-                    o += 1;
-                }
-                repair_uncovered::<F, OUT>(xs, outs, i, n);
-                return true;
-            }
-            false
+        if len >= 8 && std::is_x86_feature_detected!("avx512f") {
+            return Some(map_avx512::<F, OUT>);
         }
-    }
-
-    /// [`Kernel::eval`], inlined into the slice loop unless the kernel asks to be separate.
-    ///
-    /// # Safety
-    /// `ISA` must be `512` only when the CPU has AVX-512F, and `256` only when it has
-    /// AVX2 and FMA. `V` must use that instruction set.
-    #[inline(always)]
-    unsafe fn eval_lanes<V: Vector, F: Kernel<OUT>, const OUT: usize, const ISA: u32>(
-        x: V,
-    ) -> [V; OUT] {
-        unsafe {
-            if F::SEPARATE {
-                if ISA == 512 {
-                    separate_avx512::<V, F, OUT>(x)
-                } else {
-                    separate_avx2::<V, F, OUT>(x)
-                }
-            } else {
-                F::eval(x)
-            }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return Some(map_avx2::<F, OUT>);
         }
+        None
     }
 
     /// # Safety
-    /// The CPU must have AVX-512F. `V` must be a vector of that instruction set.
+    /// As for [`Map`]. The CPU has AVX-512F.
     #[target_feature(enable = "avx512f")]
-    #[inline(never)]
-    fn separate_avx512<V: Vector, F: Kernel<OUT>, const OUT: usize>(x: V) -> [V; OUT] {
-        F::eval(x)
+    pub(super) unsafe fn map_avx512<F: Kernel<OUT>, const OUT: usize>(
+        xs: *const f64,
+        outs: [*mut f64; OUT],
+        len: usize,
+    ) {
+        unsafe { map_vectors::<Zmm, F, OUT>(xs, outs, len) }
     }
 
     /// # Safety
-    /// The CPU must have AVX2 and FMA. `V` must be a vector of that instruction set.
+    /// As for [`Map`]. The CPU has AVX2 and FMA.
     #[target_feature(enable = "avx2", enable = "fma")]
-    #[inline(never)]
-    fn separate_avx2<V: Vector, F: Kernel<OUT>, const OUT: usize>(x: V) -> [V; OUT] {
-        F::eval(x)
+    pub(super) unsafe fn map_avx2<F: Kernel<OUT>, const OUT: usize>(
+        xs: *const f64,
+        outs: [*mut f64; OUT],
+        len: usize,
+    ) {
+        unsafe { map_vectors::<Ymm, F, OUT>(xs, outs, len) }
     }
 
-    /// Classified form of [`map_vectors`].
+    /// Four vectors at a time while they are in the domain of the kernel. Everything else goes
+    /// through [`some`].
     ///
     /// # Safety
-    /// The CPU must have the instructions of `V`, and the slices one length.
-    /// `ISA` is `512` or `256`.
+    /// As for [`Map`]. The CPU has the instructions of `V`.
     #[inline(always)]
-    unsafe fn map_switch_vectors<V, A, B, C, D, const ISA: u32>(xs: &[f64], out: &mut [f64])
-    where
-        V: Vector,
-        A: Kernel<1>,
-        B: Kernel<1>,
-        C: Kernel<1>,
-        D: Kernel<1>,
-    {
+    unsafe fn map_vectors<V: Vector, F: Kernel<OUT>, const OUT: usize>(
+        xs: *const f64,
+        outs: [*mut f64; OUT],
+        len: usize,
+    ) {
         let mut i = 0;
-        while i < xs.len() {
-            let rest = xs.len() - i;
+        while i < len {
+            let rest = len - i;
             unsafe {
-                if rest >= 2 * V::WIDTH {
+                if rest >= 4 * V::WIDTH {
                     let n = 2 * V::WIDTH;
-                    map_switch_vector::<Pair<V>, A, B, C, D, ISA>(xs, out, i, n);
+                    let x = Pair::<Pair<V>>::load(xs.add(i), 2 * n);
+                    if F::covers(x) {
+                        store(F::eval(x), outs, i, 2 * n);
+                    } else {
+                        some::<Pair<V>, F, OUT>(xs, outs, i, n);
+                        some::<Pair<V>, F, OUT>(xs, outs, i + n, n);
+                    }
+                    i += 2 * n;
+                } else if rest >= 2 * V::WIDTH {
+                    some::<Pair<V>, F, OUT>(xs, outs, i, 2 * V::WIDTH);
+                    i += 2 * V::WIDTH;
+                } else {
+                    let n = if rest < V::WIDTH { rest } else { V::WIDTH };
+                    some::<V, F, OUT>(xs, outs, i, n);
                     i += n;
-                    continue;
                 }
-                let n = if rest < V::WIDTH { rest } else { V::WIDTH };
-                map_switch_vector::<V, A, B, C, D, ISA>(xs, out, i, n);
-                i += n;
             }
         }
     }
 
-    /// One vector, dispatched to the first class that covers it.
+    /// The `n <= V::WIDTH` numbers from `i` on, whatever they are.
+    ///
+    /// It stays a call. In the loop of [`map_vectors`], the code of [`Kernel::wide`] would slow
+    /// down that of [`Kernel::eval`], because the CPU keeps few decoded instructions.
     ///
     /// # Safety
-    /// As for [`map_switch_vectors`], with `i + n` in range and `n <= V::WIDTH`.
+    /// As for [`map_vectors`].
     #[inline(always)]
-    unsafe fn map_switch_vector<V, A, B, C, D, const ISA: u32>(
-        xs: &[f64],
-        out: &mut [f64],
+    unsafe fn some<V: Vector, F: Kernel<OUT>, const OUT: usize>(
+        xs: *const f64,
+        outs: [*mut f64; OUT],
         i: usize,
         n: usize,
-    ) where
-        V: Vector,
-        A: Kernel<1>,
-        B: Kernel<1>,
-        C: Kernel<1>,
-        D: Kernel<1>,
-    {
+    ) {
         unsafe {
-            let x = V::load(xs.as_ptr().add(i), n);
-            let y = if A::covers(x) {
-                eval_lanes::<V, A, 1, ISA>(x)[0]
-            } else if B::covers(x) {
-                eval_lanes::<V, B, 1, ISA>(x)[0]
-            } else if C::covers(x) {
-                eval_lanes::<V, C, 1, ISA>(x)[0]
-            } else if D::covers(x) {
-                eval_lanes::<V, D, 1, ISA>(x)[0]
-            } else if D::repairs_uncovered_lanes() {
-                let y = eval_lanes::<V, D, 1, ISA>(x)[0];
-                y.store(out.as_mut_ptr().add(i), n);
-                repair_uncovered::<D, 1>(xs, &mut [out], i, n);
-                return;
+            if V::AVX512 {
+                some_avx512::<V, F, OUT>(xs, outs, i, n)
             } else {
-                map_scalar::<D, 1>(xs, &mut [out], i..i + n);
-                return;
-            };
-            y.store(out.as_mut_ptr().add(i), n);
+                some_avx2::<V, F, OUT>(xs, outs, i, n)
+            }
         }
     }
 
     /// # Safety
-    /// The CPU must have AVX-512F, and the slices one length.
+    /// As for [`some`]. The CPU has AVX-512F.
     #[target_feature(enable = "avx512f")]
-    pub(crate) unsafe fn map_switch_avx512<A, B, C, D>(xs: &[f64], out: &mut [f64])
-    where
-        A: Kernel<1>,
-        B: Kernel<1>,
-        C: Kernel<1>,
-        D: Kernel<1>,
-    {
-        unsafe { map_switch_vectors::<Zmm, A, B, C, D, 512>(xs, out) }
-    }
-
-    /// # Safety
-    /// The CPU must have AVX2 and FMA, and the slices one length.
-    #[target_feature(enable = "avx2", enable = "fma")]
-    pub(crate) unsafe fn map_switch_avx2<A, B, C, D>(xs: &[f64], out: &mut [f64])
-    where
-        A: Kernel<1>,
-        B: Kernel<1>,
-        C: Kernel<1>,
-        D: Kernel<1>,
-    {
-        unsafe { map_switch_vectors::<Ymm, A, B, C, D, 256>(xs, out) }
-    }
-
-    /// # Safety
-    /// The CPU must have AVX-512F, and the slices one length.
-    #[target_feature(enable = "avx512f")]
-    pub(crate) unsafe fn map_slice_avx512<F: Kernel<OUT>, const OUT: usize>(
-        xs: &[f64],
-        outs: &mut [&mut [f64]; OUT],
-    ) {
-        unsafe { map_vectors::<Zmm, F, OUT, 512>(xs, outs) }
-    }
-
-    /// # Safety
-    /// The CPU must have AVX2 and FMA, and the slices one length.
-    #[target_feature(enable = "avx2", enable = "fma")]
-    pub(crate) unsafe fn map_slice_avx2<F: Kernel<OUT>, const OUT: usize>(
-        xs: &[f64],
-        outs: &mut [&mut [f64]; OUT],
-    ) {
-        unsafe { map_vectors::<Ymm, F, OUT, 256>(xs, outs) }
-    }
-
-    /// One vector, loaded and then stored in the same buffer.
-    ///
-    /// # Safety
-    /// The CPU must have the instructions of `V`, `i + n` is inside `buf`, and `n <= V::WIDTH`.
-    #[inline(always)]
-    unsafe fn map_vector_inplace<V: Vector, F: Kernel<1>>(
-        buf: &mut [f64],
+    #[inline(never)]
+    unsafe fn some_avx512<V: Vector, F: Kernel<OUT>, const OUT: usize>(
+        xs: *const f64,
+        outs: [*mut f64; OUT],
         i: usize,
         n: usize,
-    ) -> bool {
-        unsafe {
-            let ptr = buf.as_mut_ptr();
-            let x = V::load(ptr.add(i), n);
-            if F::covers(x) {
-                F::eval(x)[0].store(ptr.add(i), n);
-                return true;
-            }
-            if F::repairs_uncovered_lanes() {
-                // The widest vector here is 32 lanes. Save them before the store.
-                let mut saved = [0.0_f64; 32];
-                x.store(saved.as_mut_ptr(), n);
-                F::eval(x)[0].store(ptr.add(i), n);
-                let mut lane = 0;
-                while lane < n {
-                    let v = saved[lane];
-                    if !F::lane_in_domain(v) {
-                        *ptr.add(i + lane) = F::scalar(v)[0];
-                    }
-                    lane += 1;
-                }
-                return true;
-            }
-            false
-        }
+    ) {
+        unsafe { some_inline::<V, F, OUT>(xs, outs, i, n) }
     }
 
-    /// Four vectors at a time, then one at a time, the last of them partly filled.
+    /// # Safety
+    /// As for [`some`]. The CPU has AVX2 and FMA.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[inline(never)]
+    unsafe fn some_avx2<V: Vector, F: Kernel<OUT>, const OUT: usize>(
+        xs: *const f64,
+        outs: [*mut f64; OUT],
+        i: usize,
+        n: usize,
+    ) {
+        unsafe { some_inline::<V, F, OUT>(xs, outs, i, n) }
+    }
+
+    /// Body of [`some`].
     ///
     /// # Safety
-    /// The CPU must have the instructions of `V`.
+    /// As for [`some`].
     #[inline(always)]
-    unsafe fn map_vectors_inplace<V: Vector, F: Kernel<1>>(buf: &mut [f64]) {
-        let block = 4 * V::WIDTH;
-        let mut i = 0;
-        while i < buf.len() {
-            let rest = buf.len() - i;
-            unsafe {
-                if rest >= block && map_vector_inplace::<Pair<Pair<V>>, F>(buf, i, block) {
-                    i += block;
-                    continue;
-                }
-                let n = if rest < V::WIDTH { rest } else { V::WIDTH };
-                if !map_vector_inplace::<V, F>(buf, i, n) {
-                    let mut j = 0;
-                    while j < n {
-                        let v = buf[i + j];
-                        buf[i + j] = F::scalar(v)[0];
-                        j += 1;
-                    }
-                }
-                i += n;
+    unsafe fn some_inline<V: Vector, F: Kernel<OUT>, const OUT: usize>(
+        xs: *const f64,
+        outs: [*mut f64; OUT],
+        i: usize,
+        n: usize,
+    ) {
+        unsafe {
+            let x = V::load(xs.add(i), n);
+            if F::covers(x) {
+                return store(F::eval(x), outs, i, n);
+            }
+            let valid = F::wide_domain(x);
+            store(F::wide(x), outs, i, n);
+            if !valid.all_negative() {
+                // The output may have replaced the input.
+                let mut lanes = [[0.0; 16]; 2];
+                x.store(lanes[0].as_mut_ptr(), V::WIDTH);
+                valid.store(lanes[1].as_mut_ptr(), V::WIDTH);
+                replace_invalid::<F, OUT>(&lanes, outs, i, n);
             }
         }
     }
 
+    /// Writes [`Kernel::scalar`] of the arguments in the first row for the lanes, of the first
+    /// `n`, without a sign in the second row.
+    ///
     /// # Safety
-    /// The CPU must have AVX-512F.
-    #[target_feature(enable = "avx512f")]
-    pub(crate) unsafe fn map_inplace_avx512<F: Kernel<1>>(buf: &mut [f64]) {
-        unsafe { map_vectors_inplace::<Zmm, F>(buf) }
+    /// As for [`some`].
+    #[cold]
+    #[inline(never)]
+    unsafe fn replace_invalid<F: Kernel<OUT>, const OUT: usize>(
+        [xs, valid]: &[[f64; 16]; 2],
+        outs: [*mut f64; OUT],
+        i: usize,
+        n: usize,
+    ) {
+        for (lane, (&x, valid)) in xs.iter().zip(valid).take(n).enumerate() {
+            if valid.is_sign_positive() {
+                for (out, y) in outs.into_iter().zip(F::scalar(x)) {
+                    unsafe { *out.add(i + lane) = y };
+                }
+            }
+        }
     }
 
+    /// Writes the first `n` lanes of each output from index `i` on.
+    ///
     /// # Safety
-    /// The CPU must have AVX2 and FMA.
-    #[target_feature(enable = "avx2", enable = "fma")]
-    pub(crate) unsafe fn map_inplace_avx2<F: Kernel<1>>(buf: &mut [f64]) {
-        unsafe { map_vectors_inplace::<Ymm, F>(buf) }
+    /// As for [`some`].
+    #[inline(always)]
+    unsafe fn store<V: Vector, const OUT: usize>(
+        ys: [V; OUT],
+        outs: [*mut f64; OUT],
+        i: usize,
+        n: usize,
+    ) {
+        let mut o = 0;
+        while o < OUT {
+            unsafe { ys[o].store(outs[o].add(i), n) };
+            o += 1;
+        }
     }
 }

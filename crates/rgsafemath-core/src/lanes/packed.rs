@@ -51,6 +51,13 @@ pub(crate) trait Eight: Lanes {
         Self::load(&all)
     }
     fn store(self, to: &mut [f64; 8]);
+    /// The number in each lane.
+    #[inline(always)]
+    fn lanes(self) -> [f64; 8] {
+        let mut lanes = [0.0; 8];
+        self.store(&mut lanes);
+        lanes
+    }
     /// The first and the last four lanes.
     fn halves(self) -> [Self::Half; 2];
     fn thrice(self) -> [Self; 3];

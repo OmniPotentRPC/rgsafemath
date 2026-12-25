@@ -477,14 +477,16 @@ mod tests {
     use crate::lanes::Lanes;
     use crate::{elem, special};
 
+    /// The sum of the quick path and that of the kernel.
+    type Sums = [(f64, f64); 2];
+
     /// A quick path, and what it has to agree with.
     struct Path {
         name: &'static str,
         public: fn(f64) -> f64,
         kernel: fn(f64) -> f64,
         quick: fn(f64) -> Option<f64>,
-        /// The sum of the quick path and that of the kernel.
-        sums: fn(f64) -> Option<[(f64, f64); 2]>,
+        sums: fn(f64) -> Option<Sums>,
         /// The bound on the relative distance between them.
         distance: f64,
         /// The arguments to test.

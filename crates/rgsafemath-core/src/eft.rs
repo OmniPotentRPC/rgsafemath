@@ -438,46 +438,45 @@ pub(crate) fn fma_f64(a: f64, b: f64, c: f64) -> f64 {
     exact_fma_ro(a, b, c)
 }
 
+/// Whether the CPU is known to have the `fma` instructions. [`find_fma`] sets it.
+///
+/// `is_x86_feature_detected!` also keeps its answer. But every use of it has a call for the case
+/// that nobody has asked the CPU yet, and a function saves its arguments on the stack for that
+/// call. A test of this value leaves them in the registers.
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+pub(crate) static HAS_FMA: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Asks the CPU for the `fma` instructions, and keeps the answer in [`HAS_FMA`] if it has them.
+#[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+pub(crate) fn find_fma() -> bool {
+    let found = std::is_x86_feature_detected!("fma");
+    if found {
+        HAS_FMA.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    found
+}
+
 /// Public entry of a scalar kernel whose body is an `#[inline(always)]` function.
 ///
 /// Without the `fma` target feature, `f64::mul_add` is a call into `libm`. On such an
-/// x86-64 build the entry carries a second copy of the body compiled with `fma` and
-/// runs it when the CPU has the instruction. Both copies perform the same IEEE-754
-/// operations in the same order, so they return the same bits. The copy for a CPU without the
-/// instruction is a function of its own. The entry then needs no stack frame.
+/// x86-64 build the entry has a copy of the body compiled with `fma`, and runs it when the CPU
+/// has the instruction. Another copy serves the other CPUs. Both perform the same IEEE-754
+/// operations in the same order, so they return the same bits.
 ///
-/// A call site gets a copy of the entry. A large body takes the form
-/// `=> #[inline(never)] BODY`, which compiles the entry once and calls it.
+/// A call site gets a copy of the entry. On a build with one copy of the body, that is the body
+/// itself. A large one takes the form `=> #[inline(never)] BODY`, which compiles it once and
+/// calls it.
 ///
 /// `=> QUICK, else BODY` first tries a path of [`crate::quick`] where the CPU has the
 /// instruction. It returns the result of the body, or `None`.
 macro_rules! fma_dispatch {
     ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty => $body:ident;) => {
-        $(#[$meta])*
-        #[inline]
-        #[must_use]
-        pub fn $name($($arg: $ty),+) -> $ret {
-            #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
-            {
-                #[target_feature(enable = "fma")]
-                fn with_fma($($arg: $ty),+) -> $ret {
-                    $body($($arg),+)
-                }
-                #[cold]
-                #[inline(never)]
-                fn without_fma($($arg: $ty),+) -> $ret {
-                    $body($($arg),+)
-                }
-                if std::is_x86_feature_detected!("fma") {
-                    // Safety: runtime check confirmed hardware FMA.
-                    unsafe { with_fma($($arg),+) }
-                } else {
-                    without_fma($($arg),+)
-                }
-            }
-            #[cfg(not(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma"))))]
-            {
-                $body($($arg),+)
+        $crate::eft::fma_dispatch! {
+            $(#[$meta])*
+            pub fn $name($($arg: $ty),+) -> $ret {
+                fused => $body($($arg),+),
+                other => $body($($arg),+),
             }
         }
     };
@@ -495,49 +494,73 @@ macro_rules! fma_dispatch {
     };
     ($(#[$meta:meta])* pub fn $name:ident($x:ident: f64) -> f64
         => $quick:path, else $body:ident;) => {
-        $(#[$meta])*
-        #[inline]
-        #[must_use]
-        // A build that assumes the instruction needs no `unsafe`.
-        #[allow(unused_unsafe)]
-        pub fn $name($x: f64) -> f64 {
-            // The kernel, for the CPUs and the arguments that the quick path leaves.
-            #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
-            #[cold]
-            #[inline(never)]
-            fn kernel($x: f64) -> f64 {
-                $crate::eft::fma_dispatch! {
-                    pub fn entry($x: f64) -> f64 => $body;
-                }
-                entry($x)
-            }
-            #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
-            {
-                #[inline]
-                #[cfg_attr(target_arch = "x86_64", target_feature(enable = "fma"))]
-                fn with_fma($x: f64) -> f64 {
+        $crate::eft::fma_dispatch! {
+            $(#[$meta])*
+            pub fn $name($x: f64) -> f64 {
+                fused => {
+                    #[cold]
+                    #[inline(never)]
+                    #[cfg_attr(
+                        all(target_arch = "x86_64", not(target_feature = "fma")),
+                        target_feature(enable = "fma")
+                    )]
+                    fn kernel($x: f64) -> f64 {
+                        $body($x)
+                    }
                     match $quick($x) {
                         Some(y) => y,
                         None => kernel($x),
                     }
+                },
+                other => $body($x),
+            }
+        }
+    };
+    ($(#[$meta:meta])* pub fn $name:ident($($arg:ident: $ty:ty),+) -> $ret:ty {
+        fused => $fused:expr,
+        other => $other:expr,
+    }) => {
+        $(#[$meta])*
+        #[inline]
+        #[must_use]
+        pub fn $name($($arg: $ty),+) -> $ret {
+            #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
+            {
+                #[target_feature(enable = "fma")]
+                fn with_fma($($arg: $ty),+) -> $ret {
+                    $fused
                 }
-                #[cfg(target_arch = "x86_64")]
-                let available = std::is_x86_feature_detected!("fma");
-                #[cfg(target_arch = "aarch64")]
-                let available = true;
-                if available {
+                // The first call, and all of them on a CPU without the instruction.
+                #[cold]
+                #[inline(never)]
+                fn ask_first($($arg: $ty),+) -> $ret {
+                    if $crate::eft::find_fma() {
+                        // Safety: the CPU has the instruction.
+                        unsafe { with_fma($($arg),+) }
+                    } else {
+                        $other
+                    }
+                }
+                if $crate::eft::HAS_FMA.load(core::sync::atomic::Ordering::Relaxed) {
                     // Safety: the CPU has the instruction.
-                    unsafe { with_fma($x) }
+                    unsafe { with_fma($($arg),+) }
                 } else {
-                    kernel($x)
+                    ask_first($($arg),+)
                 }
+            }
+            #[cfg(all(
+                feature = "std",
+                any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "fma"))
+            ))]
+            {
+                $fused
             }
             #[cfg(not(all(
                 feature = "std",
-                any(target_arch = "x86_64", target_arch = "aarch64")
+                any(target_arch = "aarch64", target_arch = "x86_64")
             )))]
             {
-                $body($x)
+                $other
             }
         }
     };

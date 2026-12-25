@@ -1,4 +1,7 @@
-name: PyPI Wheels
+name: Release
+
+# A tag starts only this workflow. It builds and tests every artifact of the release, and
+# publishes them when all of that has passed. PyPI trusts this file by its name.
 
 on:
   push:
@@ -273,9 +276,101 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  cabi:
+    name: C ABI (${{ matrix.asset }})
+    needs: versions
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset: linux-aarch64
+          - os: macos-15
+            asset: macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.versions.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Bundle static and shared libraries, headers, and pkg-config
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p rgsafemath-capi
+          stage="release-assets"
+          mkdir -p "${stage}"
+          if [ -f target/release/librgsafemath.so ]; then
+            cp target/release/librgsafemath.so "${stage}/"
+          elif [ -f target/release/librgsafemath.dylib ]; then
+            cp target/release/librgsafemath.dylib "${stage}/"
+            install_name_tool -id @rpath/librgsafemath.dylib "${stage}/librgsafemath.dylib"
+          else
+            echo "::error::no shared library in target/release"
+            exit 1
+          fi
+          cp target/release/librgsafemath.a "${stage}/"
+          cp include/*.h* "${stage}/"
+          python3 - <<'PY'
+          import platform
+          import tomllib
+          from pathlib import Path
+
+          ver = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          libs_private = "-lm" if platform.system() == "Darwin" else "-lm -ldl -lpthread"
+
+          def var(name: str) -> str:
+              return "$" + "{" + name + "}"
+
+          lines = [
+              f"prefix={var('pcfiledir')}",
+              f"libdir={var('prefix')}",
+              f"includedir={var('prefix')}",
+              "",
+              "Name: rgsafemath",
+              "Description: Certified IEEE-754 numerical kernels",
+              f"Version: {ver}",
+              f"Libs: -L{var('libdir')} -lrgsafemath",
+              f"Libs.private: {libs_private}",
+              f"Cflags: -I{var('includedir')}",
+              "",
+          ]
+          Path("release-assets/rgsafemath.pc").write_text("\n".join(lines), encoding="utf-8")
+          PY
+          tar -czf "rgsafemath-${{ matrix.asset }}.tar.gz" -C "${stage}" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cabi-${{ matrix.asset }}
+          path: rgsafemath-${{ matrix.asset }}.tar.gz
+          if-no-files-found: error
+
+  crates:
+    name: Package the crates
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.versions.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Build rgsafemath-core from its package and list the files of the others
+        run: |
+          cargo package --locked -p rgsafemath-core
+          cargo package --locked --no-verify --workspace
+
   publish:
     name: Publish to PyPI
-    needs: [versions, wheels, sdist, smoke, pyemscripten]
+    needs: [versions, wheels, sdist, smoke, pyemscripten, cabi, crates]
     if: needs.versions.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -293,3 +388,62 @@ jobs:
         with:
           skip-existing: true
           password: ${{ secrets.PYPI_API_TOKEN }}
+
+  crates-io:
+    name: Publish to crates.io
+    needs: [versions, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: write
+    steps:
+      # crates.io trusts publish.yml by its name, so the upload has to run there.
+      - name: Start publish.yml for the tag and wait for its result
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          TAG: ${{ needs.versions.outputs.tag }}
+        run: |
+          set -euo pipefail
+          api="repos/${GITHUB_REPOSITORY}/actions"
+          run="$(gh api -H "X-GitHub-Api-Version: 2026-03-10" "${api}/workflows/publish.yml/dispatches" \
+            -f ref="${REF_NAME}" -f "inputs[tag]=${TAG}" --jq .workflow_run_id)"
+          echo "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${run}"
+          state=""
+          until [ "${state%% *}" = completed ]; do
+            sleep 15
+            state="$(gh api "${api}/runs/${run}" --jq '"\(.status) \(.conclusion)"' || true)"
+          done
+          echo "${state}"
+          [ "${state}" = "completed success" ]
+
+  github-release:
+    name: Create the GitHub Release
+    needs: [versions, cabi, crates-io]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cabi-*
+          path: artifacts
+          merge-multiple: true
+      - name: Create the release with the C ABI archives
+        shell: bash
+        working-directory: artifacts
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.versions.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" > /dev/null 2>&1; then
+            echo "The release ${TAG} exists, and its archives stay as they are."
+            exit 0
+          fi
+          sha256sum *.tar.gz | sort -k2 > SHA256SUMS.txt
+          gh release create "${TAG}" --verify-tag --generate-notes *.tar.gz SHA256SUMS.txt

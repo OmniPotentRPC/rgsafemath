@@ -2073,7 +2073,7 @@ mod tests {
         }
         // A whole vector on each side of the 33rd entry, plus the tie at 1.
         let mut band = alloc::vec::Vec::new();
-        for seed in [1.0, 0.984_375, 1.0 / 0.984_375, 1.01] {
+        for seed in [1.0_f64, 0.984_375, 1.0 / 0.984_375, 1.01] {
             band.extend(core::iter::repeat_n(seed, 40));
             band.extend(core::iter::repeat_n(-seed, 40));
             let mut x = seed;

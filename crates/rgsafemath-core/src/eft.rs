@@ -16,6 +16,7 @@
 //!   residual kernel ([`csr_dot2_residual`]) for iterative refinement and
 //!   backward-error certificates.
 
+use crate::shared::for_rows;
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 
@@ -1906,27 +1907,15 @@ pub fn gemm_dot2(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, out: &mut [
         }
     }
 
-    #[cfg(feature = "par")]
-    {
-        use rayon::prelude::*;
-        if m * n * k >= 65_536 {
-            out.par_chunks_mut(n).enumerate().for_each(|(i, crow)| {
-                let arow = &a[i * k..(i + 1) * k];
-                for j in 0..n {
-                    crow[j] = dot2(arow, &bt[j * k..(j + 1) * k]);
-                }
-            });
-            return;
+    // Expected nanoseconds for an output and for a product.
+    let ns = 3.0 * out.len() as f64 + 0.3 * (m * n * k) as f64;
+    let row = |(): &mut (), i: usize, crow: &mut [f64]| {
+        let arow = &a[i * k..][..k];
+        for (j, dst) in crow.iter_mut().enumerate() {
+            *dst = dot2(arow, &bt[j * k..][..k]);
         }
-    }
-
-    for i in 0..m {
-        let arow = &a[i * k..(i + 1) * k];
-        let crow = &mut out[i * n..(i + 1) * n];
-        for j in 0..n {
-            crow[j] = dot2(arow, &bt[j * k..(j + 1) * k]);
-        }
-    }
+    };
+    for_rows(out, n, ns, || (), row);
 }
 
 /// Compensated column-major dense matrix-matrix product `C = A * B` via SIMD [`dot2`].

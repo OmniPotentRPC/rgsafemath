@@ -39,6 +39,7 @@ pub mod ordered;
 pub mod ozaki;
 pub mod repro;
 mod scan;
+mod shared;
 pub mod siam;
 pub mod simpson;
 pub mod spd;

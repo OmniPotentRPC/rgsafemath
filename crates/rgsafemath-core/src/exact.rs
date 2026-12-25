@@ -24,6 +24,7 @@
 use crate::cert::round_u128;
 use crate::eft::fma_f64;
 use crate::scan::{self, Bounds, Fields, Group};
+use crate::shared::{for_rows, threads};
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::hint::select_unpredictable;
 
@@ -765,73 +766,6 @@ fn cleared(sums: &mut Vec<i128>, len: usize) -> &mut [i128] {
 // ============================================================================
 // Loops over the outputs
 // ============================================================================
-
-/// Expected time from which threads of the pool share a loop. A sleeping thread takes a few
-/// microseconds to wake up on a desktop, and up to about a hundred on a server. The unit tests
-/// share much shorter loops.
-#[cfg(feature = "par")]
-const SHARED_NS: f64 = if cfg!(test) { 2e3 } else { 4e4 };
-
-/// Expected time for each thread of a shared loop. Several threads wake up together and take
-/// hardly longer than one, so this is much less than [`SHARED_NS`].
-#[cfg(feature = "par")]
-const THREAD_NS: f64 = if cfg!(test) { 1e3 } else { 5e3 };
-
-/// Threads for a loop that is expected to take `ns` nanoseconds.
-fn threads(ns: f64) -> usize {
-    #[cfg(feature = "par")]
-    if ns >= SHARED_NS {
-        return rayon::current_num_threads().min((ns / THREAD_NS) as usize);
-    }
-    #[cfg(not(feature = "par"))]
-    let _ = ns;
-    1
-}
-
-/// Runs `row` on every `n` elements of `out`. `ns` is the time in nanoseconds that all of them are
-/// expected to take. Threads of the pool share a loop that is long enough.
-fn for_rows<T: Send, S>(
-    out: &mut [T],
-    n: usize,
-    ns: f64,
-    init: impl Fn() -> S + Sync,
-    row: impl Fn(&mut S, usize, &mut [T]) + Sync,
-) {
-    #[cfg(feature = "par")]
-    {
-        use std::sync::{Mutex, PoisonError};
-        let rows = out.len().div_ceil(n);
-        let threads = threads(ns).min(rows);
-        if threads > 1 {
-            // Each thread takes some of the remaining rows until there are none. This one starts
-            // at once, and the others join it when they are awake.
-            let some = rows.div_ceil(8 * threads);
-            let parts = Mutex::new(out.chunks_mut(some * n).enumerate());
-            let work = || {
-                let mut scratch = None;
-                loop {
-                    let part = parts.lock().unwrap_or_else(PoisonError::into_inner).next();
-                    let Some((at, part)) = part else { return };
-                    let scratch = scratch.get_or_insert_with(&init);
-                    for (i, r) in part.chunks_mut(n).enumerate() {
-                        row(scratch, at * some + i, r);
-                    }
-                }
-            };
-            rayon::in_place_scope(|scope| {
-                (1..threads).for_each(|_| scope.spawn(|_| work()));
-                work();
-            });
-            return;
-        }
-    }
-    #[cfg(not(feature = "par"))]
-    let _ = ns;
-    let mut scratch = init();
-    for (i, r) in out.chunks_mut(n).enumerate() {
-        row(&mut scratch, i, r);
-    }
-}
 
 /// Sets each output to the value for its column and its entry of `C`, which is zero without `C`.
 #[inline(always)]

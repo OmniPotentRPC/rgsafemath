@@ -18,6 +18,7 @@
 use alloc::{vec, vec::Vec};
 
 use crate::eft::{two_sum, unit_roundoff};
+use crate::shared::for_rows;
 
 /// Accurate reconstructs the binary64 product. Certified additionally attaches
 /// an entrywise outward-rounded absolute forward-error bound.
@@ -740,132 +741,39 @@ fn matmul_mod_u32_simd(
     p: u64,
     out: &mut [u32],
 ) {
+    // Expected nanoseconds are 0.08, 0.16 or 0.5 for each product.
+    let products = (m * n * ck) as f64;
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         if std::is_x86_feature_detected!("avx512f") {
-            let n_panels = n.div_ceil(16);
-            let b_panel = &mut b_pack[..n_panels * ck * 16];
+            let b_panel = &mut b_pack[..n.div_ceil(16) * ck * 16];
             pack_b_panels::<16>(b, ck, n, n_pad, b_panel);
-            let b_ref: &[u32] = b_panel;
-
-            #[cfg(feature = "par")]
-            {
-                use rayon::prelude::*;
-                if m * n * ck >= 65_536 && m >= 16 {
-                    out.par_chunks_mut(8 * n)
-                        .enumerate()
-                        .for_each(|(bi, out_strip)| {
-                            let i0 = bi * 8;
-                            let rows = (m - i0).min(8);
-                            // Safety: runtime check confirmed AVX-512F.
-                            unsafe {
-                                compute_row_strip_avx512(a, b_ref, i0, rows, ck, n, p, out_strip);
-                            }
-                        });
-                    return;
-                }
-            }
-
-            let mut i0 = 0usize;
-            while i0 < m {
-                let rows = (m - i0).min(8);
+            let strip = |(): &mut (), at: usize, out: &mut [u32]| {
+                let rows = out.len() / n;
                 // Safety: runtime check confirmed AVX-512F.
-                unsafe {
-                    compute_row_strip_avx512(
-                        a,
-                        b_ref,
-                        i0,
-                        rows,
-                        ck,
-                        n,
-                        p,
-                        &mut out[i0 * n..(i0 + rows) * n],
-                    );
-                }
-                i0 += rows;
-            }
-            return;
+                unsafe { compute_row_strip_avx512(a, b_panel, 8 * at, rows, ck, n, p, out) };
+            };
+            return for_rows(out, 8 * n, 0.08 * products, || (), strip);
         }
 
         if std::is_x86_feature_detected!("avx2") {
-            let n_panels = n.div_ceil(8);
-            let b_panel = &mut b_pack[..n_panels * ck * 8];
+            let b_panel = &mut b_pack[..n.div_ceil(8) * ck * 8];
             pack_b_panels::<8>(b, ck, n, n_pad, b_panel);
-            let b_ref: &[u32] = b_panel;
-
-            #[cfg(feature = "par")]
-            {
-                use rayon::prelude::*;
-                if m * n * ck >= 65_536 && m >= 8 {
-                    out.par_chunks_mut(4 * n)
-                        .enumerate()
-                        .for_each(|(bi, out_strip)| {
-                            let i0 = bi * 4;
-                            let rows = (m - i0).min(4);
-                            // Safety: runtime check confirmed AVX2.
-                            unsafe {
-                                compute_row_strip_avx2(a, b_ref, i0, rows, ck, n, p, out_strip);
-                            }
-                        });
-                    return;
-                }
-            }
-
-            let mut i0 = 0usize;
-            while i0 < m {
-                let rows = (m - i0).min(4);
+            let strip = |(): &mut (), at: usize, out: &mut [u32]| {
+                let rows = out.len() / n;
                 // Safety: runtime check confirmed AVX2.
-                unsafe {
-                    compute_row_strip_avx2(
-                        a,
-                        b_ref,
-                        i0,
-                        rows,
-                        ck,
-                        n,
-                        p,
-                        &mut out[i0 * n..(i0 + rows) * n],
-                    );
-                }
-                i0 += rows;
-            }
-            return;
+                unsafe { compute_row_strip_avx2(a, b_panel, 4 * at, rows, ck, n, p, out) };
+            };
+            return for_rows(out, 4 * n, 0.16 * products, || (), strip);
         }
     }
 
     let _ = b_pack;
-
-    #[cfg(feature = "par")]
-    {
-        use rayon::prelude::*;
-        if m * n * ck >= 65_536 && m >= 8 {
-            out.par_chunks_mut(4 * n)
-                .enumerate()
-                .for_each(|(bi, out_strip)| {
-                    let i0 = bi * 4;
-                    let rows = (m - i0).min(4);
-                    compute_row_strip_u64_scalar(a, b, i0, rows, ck, n, n_pad, p, out_strip);
-                });
-            return;
-        }
-    }
-
-    let mut i0 = 0usize;
-    while i0 < m {
-        let rows = (m - i0).min(4);
-        compute_row_strip_u64_scalar(
-            a,
-            b,
-            i0,
-            rows,
-            ck,
-            n,
-            n_pad,
-            p,
-            &mut out[i0 * n..(i0 + rows) * n],
-        );
-        i0 += rows;
-    }
+    let strip = |(): &mut (), at: usize, out: &mut [u32]| {
+        let rows = out.len() / n;
+        compute_row_strip_u64_scalar(a, b, 4 * at, rows, ck, n, n_pad, p, out);
+    };
+    for_rows(out, 4 * n, 0.5 * products, || (), strip);
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]

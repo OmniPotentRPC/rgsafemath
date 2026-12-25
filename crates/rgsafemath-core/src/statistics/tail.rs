@@ -23,8 +23,8 @@
 use super::{Dd, dd_neg, dd_sub};
 use crate::eft::fma_f64;
 use crate::elem::{
-    abs_f64, exp_inline, exp_neg_lanes, expm1_dd_lanes, expm1_inline, ln_inline, ln_of_dd_lanes,
-    ln1p_dd, ln1p_small_lanes,
+    abs_f64, exp_inline, exp_neg_lanes, expm1_dd_lanes, expm1_inline, ln_inline, ln1p_dd,
+    ln1p_dd_lanes,
 };
 use crate::lanes::packed::{Eight, Four, Job, dispatch};
 use crate::lanes::{Lanes, fast_two_sum, two_sum};
@@ -392,17 +392,16 @@ impl Exponent for GammaPath {
     }
 }
 
-/// `E` of the beta distribution for `tau = sign s`. `NEAR` says that `x (exp(tau) - 1)` stays
-/// below `2^-7`.
+/// `E` of the beta distribution for `tau = sign s`.
 #[derive(Clone, Copy)]
-struct BetaPath<const NEAR: bool> {
+struct BetaPath {
     a: f64,
     n: Dd,
     x: Dd,
     sign: f64,
 }
 
-impl<const NEAR: bool> BetaPath<NEAR> {
+impl BetaPath {
     /// The integral over the path, for a first estimate `s` of its length. The steps are those
     /// for the gamma distribution.
     #[inline(always)]
@@ -424,18 +423,13 @@ impl<const NEAR: bool> BetaPath<NEAR> {
     }
 }
 
-impl<const NEAR: bool> Exponent for BetaPath<NEAR> {
+impl Exponent for BetaPath {
     #[inline(always)]
     fn at<L: Lanes>(&self, s: L) -> (L, L) {
         let tau = s * L::splat(self.sign);
         let x = (L::splat(self.x.0), L::splat(self.x.1));
         let (w, w_lo) = dd_mul(expm1_dd_lanes(tau), x);
-        let (l, l_lo) = if NEAR {
-            ln1p_small_lanes(w, w_lo)
-        } else {
-            let (v, v_err) = two_sum(L::splat(1.0), w);
-            ln_of_dd_lanes(v, v_err + w_lo)
-        };
+        let (l, l_lo) = ln1p_dd_lanes(w, w_lo);
         let n = L::splat(self.n.0);
         let (p, p_err) = l.two_prod(n);
         let (q, q_err) = L::splat(-self.a).two_prod(tau);
@@ -467,8 +461,6 @@ pub(super) fn gamma_tail_integral(a: f64, x: f64, lambda: Dd) -> Dd {
 /// Requires `b x >= 3`, and on the lower side `a >= 12`.
 #[inline(always)]
 pub(super) fn beta_tail_integral(a: f64, n: Dd, x: Dd, y: Dd, lambda: Dd) -> Dd {
-    // From there on, x (exp(tau) - 1) stays below 2^-7 on every path.
-    const TWO_M12: f64 = 1.0 / 4096.0;
     let z = dd_mul(x, y);
     let variance = dd_mul(n, z);
     let start = path_start(abs_f64(lambda.0), variance.0);
@@ -476,11 +468,7 @@ pub(super) fn beta_tail_integral(a: f64, n: Dd, x: Dd, y: Dd, lambda: Dd) -> Dd 
         return dispatch(Series::new(lambda, variance, z, dd_sub(y, x)).integral(start));
     }
     let sign = if lambda.0 < 0.0 { 1.0 } else { -1.0 };
-    if x.0 <= TWO_M12 {
-        dispatch(BetaPath::<true> { a, n, x, sign }.integral(start))
-    } else {
-        dispatch(BetaPath::<false> { a, n, x, sign }.integral(start))
-    }
+    dispatch(BetaPath { a, n, x, sign }.integral(start))
 }
 
 #[cfg(test)]
@@ -629,11 +617,7 @@ mod tests {
                     let n = two_sum(a, x / share);
                     let start = path_start(abs_f64(a - x), x * (1.0 - share));
                     let x = (share, 0.0);
-                    if share <= 1e-4 {
-                        let path = BetaPath::<true> { a, n, x, sign };
-                        assert_same_bits(path.integral(start), "beta, small x");
-                    }
-                    let path = BetaPath::<false> { a, n, x, sign };
+                    let path = BetaPath { a, n, x, sign };
                     assert_same_bits(path.integral(start), "beta");
                 }
             }

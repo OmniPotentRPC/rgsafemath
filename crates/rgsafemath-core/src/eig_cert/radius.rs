@@ -182,28 +182,20 @@ fn add_skew(mat: &[f64], v: &[f64], scale: f64, out: &mut [f64]) {
 
 /// Proves that `s` is positive definite. If `s` is not symmetric, this is about its symmetric part.
 ///
-/// Let `T` be `s` with a diagonal that is lower by the part `t` of itself. The factor of `D T D`
-/// has no row that is longer than one, but for a few roundings. Its product `L L^T` differs from
-/// `D T D` by at most `2 u |L_ij| L_jj` next to the diagonal, for the roundings of a sum and of a
-/// division, and by `3 u L_jj^2` on it. The matrix of these errors has a norm below
-/// `3 u sqrt(n) (1 + 10 u)`, and `L L^T` has no negative eigenvalue. So those of `D s D` are above
-/// `t - 4 u (sqrt(n) + 1)`.
+/// Let `T` be `s` with a diagonal that is lower by `part` of itself. If `D T D` has a factor, no
+/// eigenvalue of `D T D` is below `-errors(n)`. The diagonal of `D s D` is at least one, so the
+/// eigenvalues of `D s D` are larger by `part`.
 ///
-/// `factor` only helps to choose `t`. It may have any errors.
+/// `factor` only helps to choose `part`. It may have any errors.
 fn prove(s: &[f64], factor: &SpdFactor, symmetric: bool) -> Option<Proof> {
     let n = factor.d.len();
-    let errors = 4.0 * unit_roundoff() * (sqrt_f64(n as f64) + 1.0);
-    let mut lower = s.to_vec();
+    let errors = errors(n);
     let mut part = 0.5 * smallest_eigenvalue(s, factor).min(1.0);
     for _ in 0..3 {
         if !(part > errors) {
             return None;
         }
-        for i in 0..n {
-            let diagonal = s[i * n + i];
-            lower[i * n + i] = next_down(fma_f64(-part, diagonal, diagonal));
-        }
-        if let Ok(SpdFactor { d, .. }) = factor_spd(&lower, n) {
+        if let Some(d) = lowered(s, n, part) {
             // The factorization reads only the lower triangle.
             let mut skew = vec![0.0; n];
             if !symmetric {
@@ -216,6 +208,27 @@ fn prove(s: &[f64], factor: &SpdFactor, symmetric: bool) -> Option<Proof> {
         part *= 0.125;
     }
     None
+}
+
+/// More than the norm of the difference between `L L^T` and the matrix that [`factor_spd`] has
+/// factored, with its rows and columns scaled.
+///
+/// The roundings of a sum and of a division make an entry of `L L^T` below the diagonal wrong by at
+/// most `2 u |L_ij| L_jj`, and those of a sum and of a square root make one on it wrong by
+/// `3 u L_jj^2`. The rows of `L` are no longer than one, but for a few roundings. So the squares of
+/// all errors add up to hardly more than `n (3 u)^2`.
+fn errors(n: usize) -> f64 {
+    3.01 * unit_roundoff() * sqrt_f64(n as f64)
+}
+
+/// The scales of a factor of `s`, whose diagonal is lower by `part` of itself or a little more.
+fn lowered(s: &[f64], n: usize, part: f64) -> Option<Vec<f64>> {
+    let mut lower = s.to_vec();
+    for i in 0..n {
+        let diagonal = &mut lower[i * n + i];
+        *diagonal = next_down(fma_f64(-part, *diagonal, *diagonal));
+    }
+    Some(factor_spd(&lower, n).ok()?.d)
 }
 
 /// About the smallest eigenvalue of `s` with its rows and columns divided by the roots of the
@@ -378,6 +391,10 @@ mod tests {
             // With equal parts of both eigenvectors, no radius can be shorter than the distance.
             let mix = [1.0, -1.0, 0.25, 1e-6, -30.0][case % 5];
             let [mut a, mut b, mut x] = known(&mut bits, n, schur, mix);
+            // The smallest eigenvalue of `B` is at most `x^T B x / x^T x`. With equal parts of both
+            // eigenvectors, `x^T B x` is two.
+            let trace: f64 = (0..n).map(|i| b[i * n + i]).sum();
+            let loss = unit_roundoff() * trace * x.iter().map(|x| x * x).sum::<f64>();
             if case % 3 == 0 {
                 // A scaling of the unknowns changes no eigenvalue.
                 for i in 0..n {
@@ -394,10 +411,9 @@ mod tests {
             let [radius, lambda] = bound(&a, &b, &x).unwrap();
             let distance = distance(lambda, schur);
             assert!(radius >= distance, "case {case}: {radius:e} < {distance:e}");
-            if mix.abs() == 1.0 {
+            if mix.abs() == 1.0 && loss < 0.25 {
                 // The bound is worse only by the square of the errors of a solution.
-                let errors = two(2 * schur) * unit_roundoff();
-                let excess = 1e-9 + 1e4 * errors * errors;
+                let excess = 1e-9 + 4.0 * loss * loss;
                 assert!(
                     radius <= distance * (1.0 + excess),
                     "case {case}: {radius:e}"
@@ -457,6 +473,22 @@ mod tests {
             }
         }
         assert!(factored > 100, "{factored}");
+    }
+
+    /// A factorization of a singular matrix can complete. It never does when the diagonal is lower
+    /// by the bound of its errors.
+    #[test]
+    fn a_lowered_singular_matrix_has_no_factor() {
+        let mut bits = Bits(5);
+        let mut factored = 0;
+        for case in 0..3000 {
+            let n = 2 + case % 11;
+            let [_, mut b, _] = known(&mut bits, n, 23, 0.0);
+            b[n * n - 1] -= two(-46);
+            factored += usize::from(factor_spd(&b, n).is_ok());
+            assert!(lowered(&b, n, errors(n)).is_none(), "case {case}");
+        }
+        assert!(factored > 300, "{factored}");
     }
 
     #[test]

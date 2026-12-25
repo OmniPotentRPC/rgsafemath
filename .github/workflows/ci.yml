@@ -87,6 +87,9 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             emulator: qemu-x86_64 -cpu Nehalem
+            # The ubuntu-latest runner installs amd64v3 packages.
+            # A compiler from that variant targets x86-64-v3 by default.
+            header_march: -march=x86-64
           - name: x86-64 with AVX2
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -128,9 +131,9 @@ jobs:
           sudo apt-get install -y g++-x86-64-linux-gnu
           cargo build --release -p rgsafemath-capi --target x86_64-unknown-linux-gnu
           lib="$PWD/target/x86_64-unknown-linux-gnu/release"
-          x86_64-linux-gnu-g++ -std=c++20 -O3 -ffp-contract=fast -static -Iinclude tests/cpp_api_test.cpp "$lib/librgsafemath.a" -lm -ldl -lpthread -o /tmp/cpp_api_test
+          x86_64-linux-gnu-g++ -std=c++20 -O3 -ffp-contract=fast ${{ matrix.header_march }} -static -Iinclude tests/cpp_api_test.cpp "$lib/librgsafemath.a" -lm -ldl -lpthread -o /tmp/cpp_api_test
           ${{ matrix.emulator }} /tmp/cpp_api_test
-          CXX=x86_64-linux-gnu-g++ RGSAFEMATH_LIBDIR="$lib" RGSAFEMATH_STATIC=1 sh scripts/header_linkage_test.sh ${{ matrix.emulator }}
+          CXX=x86_64-linux-gnu-g++ RGSAFEMATH_LIBDIR="$lib" RGSAFEMATH_STATIC=1 RGSAFEMATH_MARCH="${{ matrix.header_march }}" sh scripts/header_linkage_test.sh ${{ matrix.emulator }}
       - name: Compare the Highway kernels with the Rust kernels
         if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: |

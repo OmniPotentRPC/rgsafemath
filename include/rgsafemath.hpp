@@ -172,20 +172,23 @@ public:
         comp_ += e + other.comp_;
     }
 
+    [[nodiscard]]
 #if defined(__GNUC__)
     __attribute__((always_inline))
 #endif
-    [[nodiscard]] inline double value() const noexcept {
+    inline double value() const noexcept {
         return sum_ + comp_;
     }
+    [[nodiscard]]
 #if defined(__GNUC__)
     __attribute__((always_inline))
 #endif
-    [[nodiscard]] constexpr double raw_sum() const noexcept { return sum_; }
+    constexpr double raw_sum() const noexcept { return sum_; }
+    [[nodiscard]]
 #if defined(__GNUC__)
     __attribute__((always_inline))
 #endif
-    [[nodiscard]] constexpr double raw_comp() const noexcept { return comp_; }
+    constexpr double raw_comp() const noexcept { return comp_; }
 
 private:
     double sum_;

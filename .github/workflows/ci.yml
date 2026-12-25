@@ -72,6 +72,8 @@ jobs:
           /tmp/c_abi_test
           c++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -fsanitize=address,undefined -Iinclude tests/cpp_api_test.cpp -Ltarget/release -lrgsafemath -Wl,-rpath,$PWD/target/release -lm -ldl -lpthread -o /tmp/cpp_api_test
           /tmp/cpp_api_test
+          clang++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -Iinclude tests/cpp_api_test.cpp -Ltarget/release -lrgsafemath -Wl,-rpath,$PWD/target/release -lm -ldl -lpthread -o /tmp/cpp_api_test_clang
+          /tmp/cpp_api_test_clang
           sh scripts/header_linkage_test.sh
 
   bit-exactness:

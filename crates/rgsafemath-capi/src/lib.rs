@@ -750,9 +750,12 @@ pub unsafe extern "C" fn rgsafemath_output_lattice_pack_residues(
     out_covered: *mut i32,
 ) -> i32 {
     status(|| {
-        elem_span(out_nmod, 1)?;
-        optional_span(out_lattice_exp, 1)?;
-        optional_span(out_covered, 1)?;
+        let fields = [
+            elem_span(out_nmod, 1)?,
+            optional_span(out_lattice_exp, 1)?,
+            optional_span(out_covered, 1)?,
+        ];
+        separate(&fields, &[])?;
         // The core builds m*n with up to 47 byte channels and one u32 scratch.
         // 64 leaves headroom over that basis. Reject the shape before any read.
         let [mk, kn, mn] = [area(m, k)?, area(k, n)?, area(m, n)?];
@@ -762,8 +765,11 @@ pub unsafe extern "C" fn rgsafemath_output_lattice_pack_residues(
         let (a, b) = unsafe { (view(a, mk)?, view(b, kn)?) };
         let low_byte = use_sparse_low_byte != 0;
         let packed = output_lattice_pack_residues(a, b, m, k, n, low_byte).map_err(dense_status)?;
-        optional_span(out_packed, packed.packed.len())?;
-        optional_span(out_moduli, packed.moduli.len())?;
+        let residues = [
+            optional_span(out_packed, packed.packed.len())?,
+            optional_span(out_moduli, packed.moduli.len())?,
+        ];
+        separate(&residues, &fields)?;
         unsafe {
             *out_nmod = packed.moduli.len();
             store_optional(out_lattice_exp, &[packed.plan.lattice_exp])?;
@@ -2394,6 +2400,9 @@ pub unsafe extern "C" fn rgsafemath_fused_norm_dot_parallel(
     unsafe { three_results(x, y, n, [norm_x, norm_y, dot], kernel) }
 }
 
+/// The norms of two vectors and their dot product or angle.
+type ThreeResults = fn(&[f64], &[f64]) -> (f64, f64, f64);
+
 /// Stores the three results of `kernel` for two vectors.
 ///
 /// # Safety
@@ -2403,7 +2412,7 @@ unsafe fn three_results(
     y: *const f64,
     n: usize,
     [a, b, c]: [*mut f64; 3],
-    kernel: fn(&[f64], &[f64]) -> (f64, f64, f64),
+    kernel: ThreeResults,
 ) -> i32 {
     status(|| {
         separate(&[elem_span(a, 1)?, elem_span(b, 1)?, elem_span(c, 1)?], &[])?;
@@ -3744,6 +3753,15 @@ pub extern "C" fn rgsafemath_grid_stencil_options_default() -> rgsafemath_grid_s
     }
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    not(miri)
+))]
+mod borders;
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3804,6 +3822,7 @@ mod tests {
             assert_eq!(unsafe { f(x, odd, 2, a, b, c) }, refused);
         }
         assert_eq!((out, raw), ([7.0; 3], [0; 8]));
+        let [a, b, c] = out.each_mut().map(ptr::from_mut);
         for f in functions {
             assert_eq!(unsafe { f(x, x, 2, a, b, c) }, RGSAFEMATH_OK);
         }
@@ -3862,7 +3881,8 @@ mod tests {
     fn grid_functions_refuse_places_that_they_cannot_use() {
         let layout = grid(4);
         let mut raw = [0; 8];
-        let (odd_layout, odd) = (misaligned(&mut raw), misaligned(&mut raw));
+        let odd_layout = misaligned::<rgsafemath_grid_layout_t>(&mut raw).cast_const();
+        let odd = misaligned(&mut raw);
         let refused = RGSAFEMATH_ERR_INVALID_ARG;
         for out in [ptr::null_mut(), odd] {
             assert_eq!(
@@ -3873,7 +3893,7 @@ mod tests {
         }
         let mut cell = [9; 3];
         let out = cell.as_mut_ptr();
-        for layout in [ptr::null(), odd_layout.cast_const()] {
+        for layout in [ptr::null(), odd_layout] {
             assert_eq!(unsafe { rgsafemath_grid_scalars(layout) }, 0);
             assert_eq!(
                 unsafe { rgsafemath_grid_index(layout, 1, 1, 0, out) },
@@ -3883,6 +3903,7 @@ mod tests {
             assert!(unsafe { rgsafemath_grid_neighbors_new(layout, 1) }.is_null());
         }
         assert_eq!((raw, cell), ([0; 8], [9; 3]));
+        let out = cell.as_mut_ptr();
         assert_eq!(
             unsafe { rgsafemath_grid_cell(&layout, 5, out) },
             RGSAFEMATH_OK
@@ -3959,7 +3980,8 @@ mod tests {
             f64::NAN,
         ];
         let mut same = values;
-        let rc = unsafe { rgsafemath_exp_slice(same.as_ptr(), same.as_mut_ptr(), same.len()) };
+        let p = same.as_mut_ptr();
+        let rc = unsafe { rgsafemath_exp_slice(p, p, values.len()) };
         assert_eq!(rc, RGSAFEMATH_OK);
         for (i, &x) in values.iter().enumerate() {
             let y = rgsafemath_core::exp_certified(x);
@@ -3973,7 +3995,8 @@ mod tests {
         let mut window = [0.0; 4];
         window[..3].copy_from_slice(&values[..3]);
         let original = [window[0], window[1], window[2]];
-        let rc = unsafe { rgsafemath_exp_slice(window.as_ptr(), window.as_mut_ptr().add(1), 3) };
+        let p = window.as_mut_ptr();
+        let rc = unsafe { rgsafemath_exp_slice(p, p.add(1), 3) };
         assert_eq!(rc, RGSAFEMATH_OK);
         for (i, &x) in original.iter().enumerate() {
             assert_eq!(

@@ -46,6 +46,7 @@ mod lanes;
 mod opt;
 pub mod ordered;
 pub mod ozaki;
+pub mod partial;
 pub mod repro;
 mod scan;
 mod shared;
@@ -153,6 +154,9 @@ pub use ozaki::{
     gram_upper_f32, gram_upper_f64, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
     ozaki2_dot, ozaki2_gemm, ozaki2_gemm_colmajor, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
     u64_values_fit_f64,
+};
+pub use partial::{
+    PartialSum, SumDigits, merge_partial_sums, repro_sum_columns, round_partial_sums,
 };
 pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
 pub use short_rows::dot2_rows;

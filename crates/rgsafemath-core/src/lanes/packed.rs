@@ -271,6 +271,19 @@ pub(crate) fn fused() -> bool {
     }
 }
 
+/// Whether the registers of [`dispatch`] hold eight numbers.
+#[inline]
+pub(crate) fn has_wide_registers() -> bool {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        std::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;

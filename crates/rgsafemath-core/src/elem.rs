@@ -2075,7 +2075,8 @@ fn atan2_chunk(ys: &[f64], xs: &[f64], out: &mut [f64]) {
 /// `out[i] = atan2_certified(ys[i], xs[i])`, with the same bits.
 ///
 /// A run of 32 pairs with one sign of finite nonzero `x` uses the arctangent
-/// slice. A mixed sign, a zero, or a non-finite value uses [`atan2_certified`].
+/// slice. A mixed sign, a zero, or a non-finite value uses
+/// [`atan2_certified`](crate::siam::atan2_certified).
 ///
 /// # Panics
 /// If the slices differ in length.

@@ -193,6 +193,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 
 ### Fixed
+- A reduction with axis `()` returns the array at every rank, including a 0-d value.
+  A payload NaN stays as it is.
 - The WebAssembly build compiles again.
   The norm window caps the length at `2^40` in 64 bits.
 - The C++ header test runs on a CPU without AVX or FMA.

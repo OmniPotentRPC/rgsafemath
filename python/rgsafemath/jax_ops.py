@@ -30,6 +30,7 @@ if sys.platform != "emscripten":
 
 from rgsafemath._platform import require_gpu
 from rgsafemath.axes import (
+    empty_axis,
     expand_dims,
     moveaxis,
     reduction_sum,
@@ -258,12 +259,16 @@ def _array_platform(x: jax.Array) -> str:
     return jax.default_backend()
 
 
-def _require_registered_f64(x: jax.Array, op_name: str, target: str | None = None) -> None:
+def _require_registered_f64(
+    x: jax.Array, op_name: str, target: str | None = None, *, backend: bool = True
+) -> None:
     if x.dtype != jnp.float64:
         raise TypeError(
             f"rgsafemath.jax_ops.{op_name} requires float64 (got {x.dtype}); "
             "enable jax_enable_x64=True and pass float64, or choose mode='native'."
         )
+    if not backend:
+        return
     plat = _array_platform(x)
     if _is_cuda_platform(plat) and plat not in _REGISTERED_PLATFORMS:
         try:
@@ -412,6 +417,9 @@ def repro_sum(
         return sum2(arr, axis=axis, keepdims=keepdims, mode="accurate")
     if mode != "repro":
         raise ValueError("mode must be 'repro', 'accurate', or 'native'")
+    if empty_axis(axis):
+        _require_registered_f64(arr, "repro_sum", backend=False)
+        return arr
     _require_registered_f64(arr, "repro_sum", "rgsafemath_xla_repro_sum_rows_f64")
     if arr.ndim == 0:
         axes = _normalize_axes(0, axis)
@@ -439,6 +447,9 @@ def sum2(
         return repro_sum(arr, axis=axis, keepdims=keepdims, mode="repro")
     if mode != "accurate":
         raise ValueError("mode must be 'accurate', 'repro', or 'native'")
+    if empty_axis(axis):
+        _require_registered_f64(arr, "sum2", backend=False)
+        return arr
     _require_registered_f64(arr, "sum2", "rgsafemath_xla_sum2_rows_f64")
     if arr.ndim == 0:
         _normalize_axes(0, axis)

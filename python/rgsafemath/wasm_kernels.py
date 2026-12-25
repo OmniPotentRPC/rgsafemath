@@ -16,6 +16,7 @@ from numpy.typing import ArrayLike
 import rgsafemath as sm
 from rgsafemath.axes import (
     check_scalar_dot_axis,
+    empty_axis,
     expand_dims,
     moveaxis,
     normalize_axes,
@@ -44,6 +45,8 @@ def _axes(ndim: int, axis) -> tuple[int, ...]:
 
 def _reduce_rows(values: np.ndarray, axis, keepdims: bool, row_fn) -> np.ndarray:
     values = np.asarray(values, dtype=np.float64)
+    if empty_axis(axis):
+        return values.copy()
     axes = _axes(values.ndim, axis)
     if values.ndim == 0:
         return np.asarray(row_fn(reshape(values, (1,))), dtype=np.float64)

@@ -361,3 +361,58 @@ def test_an_empty_axis_is_positive_zero(mode):
     assert row.shape == (2,)
     assert row.tobytes() == bytes(16)
     assert wk.jax_dot(empty, empty, 1, True, mode).shape == (2, 1, 3)
+
+
+def test_empty_tuple_on_a_scalar_does_not_reduce(monkeypatch):
+    """An empty tuple is no axis, including on a 0-d value."""
+    payload_bits = 0x7FF8000000000001
+    canonical = 0x7FF8000000000000
+    payload = np.array(np.uint64(payload_bits).view(np.float64))
+    assert payload.ndim == 0
+    calls = {"n": 0}
+
+    def kernel(_values):
+        calls["n"] += 1
+        return np.float64(np.uint64(canonical).view(np.float64))
+
+    monkeypatch.setattr(sm, "repro_sum", kernel)
+    monkeypatch.setattr(sm, "sum2", kernel)
+    for kind, mode in (("repro", "repro"), ("sum2", "accurate")):
+        calls["n"] = 0
+        got = wk.jax_reduce(kind, payload, (), False, mode)
+        assert calls["n"] == 0
+        assert got.shape == ()
+        assert int(np.asarray(got).view(np.uint64)) == payload_bits
+        calls["n"] = 0
+        summed = wk.jax_reduce(kind, payload, None, False, mode)
+        assert calls["n"] == 1
+        assert int(np.asarray(summed).view(np.uint64)) == canonical
+    native = wk.jax_reduce("repro", payload, (), False, "native")
+    assert int(np.asarray(native).view(np.uint64)) == payload_bits
+    vector = np.array([payload, np.float64(1.0)])
+    calls["n"] = 0
+    kept = wk.jax_reduce("repro", vector, (), True, "repro")
+    assert calls["n"] == 0
+    assert kept.shape == (2,)
+    assert int(kept.view(np.uint64)[0]) == payload_bits
+
+    class _Once:
+        def __init__(self, value: int) -> None:
+            self.value = value
+            self.reads = 0
+
+        def __index__(self) -> int:
+            self.reads += 1
+            if self.reads != 1:
+                raise RuntimeError("axis was read more than once")
+            return self.value
+
+        def __eq__(self, _other: object) -> bool:
+            raise AssertionError("axis compared with ==")
+
+    calls["n"] = 0
+    bad = _Once(1)
+    with pytest.raises(ValueError, match="out of bounds"):
+        wk.jax_reduce("repro", payload, bad, False, "repro")
+    assert bad.reads == 1
+    assert calls["n"] == 0

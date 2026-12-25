@@ -46,6 +46,16 @@ def resolve_axis(axis: int | tuple[int, ...] | None) -> int | tuple[int, ...] | 
     return operator.index(axis)
 
 
+def empty_axis(axis: int | tuple[int, ...] | None) -> bool:
+    """True when a reduction was given an empty tuple.
+
+    An empty tuple means no axis, at every rank, including a 0-d array.
+    The array stays as it is. This does not call ``operator.index`` and
+    does not compare the axis with ``==``.
+    """
+    return isinstance(axis, tuple) and len(axis) == 0
+
+
 def check_scalar_dot_axis(axis: int | tuple[int, ...] | None) -> None:
     """Axes a 0-d dot may name: ``None``, ``()``, ``-1``, and ``0``.
 

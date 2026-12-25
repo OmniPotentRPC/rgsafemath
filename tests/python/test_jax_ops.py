@@ -154,6 +154,40 @@ def test_scalar_dot_reads_an_index_like_axis_once() -> None:
         assert once.reads == 1
 
 
+def test_empty_tuple_on_a_scalar_skips_the_kernel() -> None:
+    """Host 0-d reductions with an empty tuple return the value."""
+    jax.config.update("jax_enable_x64", True)
+    payload_bits = 0x7FF8000000000001
+    canonical = 0x7FF8000000000000
+    payload = jnp.asarray(np.array(np.uint64(payload_bits).view(np.float64)))
+    assert payload.ndim == 0
+
+    def bits_of(got: jax.Array) -> int:
+        return int(np.asarray(got, dtype=np.float64).view(np.uint64))
+
+    for fn in (
+        lambda axis: jax_ops.repro_sum(payload, axis=axis, mode="repro"),
+        lambda axis: jax_ops.sum2(payload, axis=axis, mode="accurate"),
+        lambda axis: jax_ops.repro_sum(payload, axis=axis, mode="native"),
+    ):
+        got = fn(())
+        assert got.shape == ()
+        assert bits_of(got) == payload_bits
+    vector = jnp.asarray(np.array([np.float64(np.uint64(payload_bits).view(np.float64)), 1.0]))
+    kept = jax_ops.repro_sum(vector, axis=(), mode="repro")
+    assert kept.shape == (2,)
+    assert int(np.asarray(kept, dtype=np.float64).view(np.uint64)[0]) == payload_bits
+    narrow = jnp.asarray(np.float32(1.0))
+    with pytest.raises(TypeError, match="float64"):
+        jax_ops.repro_sum(narrow, axis=(), mode="repro")
+    try:
+        got = jax_ops.repro_sum(payload, axis=None, mode="repro")
+    except RuntimeError as exc:
+        assert "registered" in str(exc)
+    else:
+        assert bits_of(got) == canonical
+
+
 def _traceback_names(exc: BaseException) -> list[str]:
     names: list[str] = []
     frame = exc.__traceback__

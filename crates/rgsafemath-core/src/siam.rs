@@ -3311,6 +3311,12 @@ pub struct WelfordState {
     pub m2: f64,
 }
 
+/// `x`, or zero if `x` is negative. A NaN stays NaN, which `x.max(0.0)` would turn into zero.
+#[inline]
+fn clamp_negative(x: f64) -> f64 {
+    if x < 0.0 { 0.0 } else { x }
+}
+
 impl WelfordState {
     /// Empty accumulator.
     #[inline]
@@ -3333,14 +3339,14 @@ impl WelfordState {
         self.m2 += delta * delta2;
     }
 
-    /// Population variance `m2 / n` (`>= 0`, `0.0` when `n == 0`).
+    /// Population variance `m2 / n` (`>= 0`, `0.0` when `n == 0`, `NaN` for a NaN observation).
     #[inline]
     #[must_use]
     pub fn variance_pop(&self) -> f64 {
         if self.count == 0 {
             0.0
         } else {
-            (self.m2 / (self.count as f64)).max(0.0)
+            clamp_negative(self.m2 / (self.count as f64))
         }
     }
 
@@ -3351,7 +3357,7 @@ impl WelfordState {
         if self.count < 2 {
             f64::NAN
         } else {
-            (self.m2 / ((self.count - 1) as f64)).max(0.0)
+            clamp_negative(self.m2 / ((self.count - 1) as f64))
         }
     }
 }
@@ -3393,7 +3399,7 @@ pub fn chan_merge(a: WelfordState, b: WelfordState) -> WelfordState {
     WelfordState {
         count: a.count + b.count,
         mean,
-        m2: m2.max(0.0),
+        m2: clamp_negative(m2),
     }
 }
 
@@ -4412,6 +4418,16 @@ mod tests {
         let merged = chan_merge(a, b);
         assert_eq!(merged.count, 4);
         assert!((merged.variance_pop() - 1.25).abs() < 1e-12);
+
+        let bad = welford_stats(&[1.0, f64::NAN, 2.0]);
+        assert!(bad.variance_pop().is_nan() && bad.variance_sample().is_nan());
+        assert!(chan_merge(a, bad).m2.is_nan() && chan_merge(bad, a).m2.is_nan());
+        let rounded = WelfordState {
+            count: 2,
+            mean: 0.0,
+            m2: -1e-20,
+        };
+        assert_eq!(rounded.variance_pop(), 0.0);
     }
 
     #[test]

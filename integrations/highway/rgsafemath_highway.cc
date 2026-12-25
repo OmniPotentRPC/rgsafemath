@@ -28,7 +28,9 @@ namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
-static inline double bits_to_f64(uint64_t b) {
+// On a target without a fused multiply-add, the scalar functions do the work. The constants of
+// the vector code and this function are then unused.
+[[maybe_unused]] static inline double bits_to_f64(uint64_t b) {
   double d;
   std::memcpy(&d, &b, sizeof(d));
   return d;
@@ -360,7 +362,7 @@ double Dot2Impl(const double *x, const double *y, size_t n) {
 // 2. erfcx: one Mobius (11,11) rational, with the bits of rgsafemath_erfcx_slice
 // ----------------------------------------------------------------------------
 
-static constexpr uint64_t kErfcxP[12][2] = {
+[[maybe_unused]] static constexpr uint64_t kErfcxP[12][2] = {
     {0x3ff12f21ddd9f5e2ULL, 0xbc9961e615856590ULL},
     {0xbfd4d78e7808ec33ULL, 0x3c7ab8857804faf4ULL},
     {0x3ff01ad78cacad4eULL, 0x3c75038f8c79845eULL},
@@ -375,7 +377,7 @@ static constexpr uint64_t kErfcxP[12][2] = {
     {0xbed27584c0dd9f43ULL, 0x3b535401a481a6e9ULL},
 };
 
-static constexpr uint64_t kErfcxQ[12][2] = {
+[[maybe_unused]] static constexpr uint64_t kErfcxQ[12][2] = {
     {0x3ff0000000000000ULL, 0x0000000000000000ULL},
     {0x3fe09e27061778f4ULL, 0x3c87211c715ea291ULL},
     {0x3fea12a83ed58f60ULL, 0xbc8a07b66f96f280ULL},
@@ -459,7 +461,7 @@ void ErfcxSliceImpl(const double *xs, double *out, size_t n) {
 //    rgsafemath_exp_slice
 // ----------------------------------------------------------------------------
 
-static constexpr uint64_t kExp2Hi[32] = {
+[[maybe_unused]] static constexpr uint64_t kExp2Hi[32] = {
     0x3ff0000000000000ULL, 0x3ff059b0d3158574ULL, 0x3ff0b5586cf9890fULL,
     0x3ff11301d0125b51ULL, 0x3ff172b83c7d517bULL, 0x3ff1d4873168b9aaULL,
     0x3ff2387a6e756238ULL, 0x3ff29e9df51fdee1ULL, 0x3ff306fe0a31b715ULL,
@@ -473,7 +475,7 @@ static constexpr uint64_t kExp2Hi[32] = {
     0x3ffea4afa2a490daULL, 0x3fff50765b6e4540ULL,
 };
 
-static constexpr uint64_t kExp2Lo[32] = {
+[[maybe_unused]] static constexpr uint64_t kExp2Lo[32] = {
     0x0000000000000000ULL, 0x3c8d73e2a475b465ULL, 0x3c98a62e4adc610bULL, 0xbc96c51039449b3aULL,
     0xbc819041b9d78a76ULL, 0x3c9e016e00a2643cULL, 0x3c99b07eb6c70573ULL, 0x3c8612e8afad1255ULL,
     0x3c86f46ad23182e4ULL, 0xbc963aeabf42eae2ULL, 0x3c8ada0911f09ebcULL, 0x3c489b7a04ef80d0ULL,

@@ -3747,6 +3747,38 @@ pub fn comp_horner(coeffs: &[f64], x: f64) -> f64 {
     s + e
 }
 
+/// Bound for what [`comp_clenshaw`] loses because a product, or a term of its bound, is no
+/// normal number.
+///
+/// The relative terms of that bound do not cover this. An error in step `k` acts like a change
+/// of the coefficient `k`, so it reaches the value multiplied by `T_k(x)`. Each step has two
+/// products that can underflow, each off by at most `2^-1075`. The last three terms are for the
+/// bound itself. Nothing is lost before the last nonzero coefficient. The values of `T_k` start
+/// at `2^-1022`, so that they overflow only if `T_k` itself is above `2^2045`.
+#[inline]
+fn clenshaw_underflow(coeffs: &[f64], x: f64) -> f64 {
+    let tiny = f64::from_bits(1);
+    let Some(last) = coeffs.iter().rposition(|&c| c != 0.0) else {
+        return 0.0;
+    };
+    let n = last + 1;
+    let ax = f64::from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffff);
+    if ax <= 1.0 {
+        return (n + 3) as f64 * tiny;
+    }
+    let (mut before, mut now) = (f64::MIN_POSITIVE, f64::MIN_POSITIVE * ax);
+    let mut sum = before;
+    for _ in 1..n {
+        sum += now;
+        (before, now) = (now, 2.0 * ax * now - before);
+    }
+    if !sum.is_finite() {
+        return f64::INFINITY;
+    }
+    // Twice the sum covers its rounding.
+    2.0 * f64::EPSILON * sum + 3.0 * tiny
+}
+
 #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "fma")))]
 #[target_feature(enable = "fma")]
 unsafe fn comp_clenshaw_fma(coeffs: &[f64], x: f64) -> (f64, f64) {
@@ -3792,7 +3824,7 @@ unsafe fn comp_clenshaw_fma(coeffs: &[f64], x: f64) -> (f64, f64) {
     let u = 0.5 * f64::EPSILON;
     let n_ops = coeffs.len() as f64 * 3.0 + 2.0;
     let bound = u * aval + n_ops * (u * u) * scale + 2.0 * u * adb0;
-    (value, bound)
+    (value, bound + clenshaw_underflow(coeffs, x))
 }
 
 /// Compensated Clenshaw evaluation of a Chebyshev series
@@ -3801,6 +3833,8 @@ unsafe fn comp_clenshaw_fma(coeffs: &[f64], x: f64) -> (f64, f64) {
 /// Returns `(value, forward_error_bound)` where `value` achieves ~106-bit
 /// effective intermediate precision via [`two_prod_fma`] and [`two_sum`], and
 /// `forward_error_bound` is a non-negative conservative forward error bound.
+/// It includes underflow, so it is zero only for at most one coefficient and for coefficients
+/// that are all zero.
 /// Returns `(0.0, 0.0)` for an empty coefficient slice.
 #[must_use]
 pub fn comp_clenshaw(coeffs: &[f64], x: f64) -> (f64, f64) {
@@ -3864,7 +3898,7 @@ pub fn comp_clenshaw(coeffs: &[f64], x: f64) -> (f64, f64) {
     let u = 0.5 * f64::EPSILON;
     let n_ops = coeffs.len() as f64 * 3.0 + 2.0;
     let bound = u * aval + n_ops * (u * u) * scale + 2.0 * u * adb0;
-    (value, bound)
+    (value, bound + clenshaw_underflow(coeffs, x))
 }
 
 // ============================================================================
@@ -4506,6 +4540,56 @@ mod tests {
             "comp_clenshaw={val:e}, bound={bnd:e}"
         );
         assert!(bnd.is_finite() && bnd >= 0.0);
+    }
+
+    #[test]
+    fn comp_clenshaw_bound_covers_underflow() {
+        // The exact value is 2^-1075, which is no binary64 number.
+        let tiny = f64::from_bits(1);
+        let (value, bound) = comp_clenshaw(&[0.0, tiny], 0.5);
+        assert!(value == 0.0 || value == tiny);
+        assert!(bound >= tiny, "{bound:e}");
+
+        // Multiples of the smallest number, so that integers give the exact value
+        // 2^-1074 sum_k c_k T_k(p / 8) = 2^-1074 / 8^(n - 1) sum_k c_k 8^(n - 1) T_k(p / 8).
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for case in 0..20_000 {
+            let mut c = [0_i128; 6];
+            for c in &mut c {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *c = i128::from(state >> 32) - (1 << 31);
+            }
+            let p = i128::from(case % 49) - 24;
+            let coeffs = c.map(|c| c as f64 * tiny);
+            let (value, bound) = comp_clenshaw(&coeffs, p as f64 / 8.0);
+            let one = 1_i128 << 15;
+            let (mut before, mut now) = (one, one / 8 * p);
+            let mut exact = c[0] * before;
+            for &c in &c[1..] {
+                exact += c * now;
+                (before, now) = (now, 2 * p * now / 8 - before);
+            }
+            let units = |v: f64| i128::from(v.abs().to_bits()) * v.signum() as i128;
+            let error = (exact - units(value) * one).abs();
+            assert!(
+                error <= units(bound) * one,
+                "{coeffs:?} at {p}/8: {value:e} {bound:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn comp_clenshaw_bound_stays_finite_and_exact_zeros_stay_exact() {
+        assert_eq!(comp_clenshaw(&[0.0; 5], 0.5), (0.0, 0.0));
+        let mut coeffs = [0.0; 900];
+        coeffs[..2].copy_from_slice(&[1.0, 2.0]);
+        let (value, bound) = comp_clenshaw(&coeffs, 10.0);
+        assert_eq!(value, 21.0);
+        assert!(bound < 1e-14, "{bound:e}");
+        let (_, normal) = comp_clenshaw(&[1.0, 2.0], 0.25);
+        assert!(normal < 1e-15, "{normal:e}");
     }
 
     #[test]

@@ -170,6 +170,14 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 
 ### Fixed
+- `Interval::widen` encloses the exact result of one operation also when that result underflowed or overflowed.
+  `widen(1e-200 * 1e-200)` was `[0, 0]` and is `[0, 5e-324]`.
+  `widen(f64::MAX + f64::MAX)` was `[inf, inf]` and is `[f64::MAX, inf]`.
+  A zero that is exact gets the wider interval too, so use `Interval::point` for an exact value.
+- The bounds of `goal_cert_gp_posterior` and `goal_cert_pcg_refine` cover a residual that underflowed to zero.
+  They took it for an exact zero, and could return an interval of zero width beside the true mean.
+- The bound of `comp_clenshaw` covers underflow.
+  It was zero for subnormal coefficients whose value was rounded.
 - The WebAssembly build compiles again.
   The norm window caps the length at `2^40` in 64 bits.
 - The C++ header test runs on a CPU without AVX or FMA.

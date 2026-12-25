@@ -447,40 +447,48 @@ unsafe fn dot_prefetch_avx2(x: &[f64], y: &[f64], ahead: usize) -> f64 {
 }
 
 /// Sum of squares with non-temporal loads when the stream is aligned.
+///
+/// The bits are those of [`sumsq_fast`], so a CPU with AVX-512F never takes the body for AVX2.
 fn sumsq_stream(x: &[f64]) -> f64 {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        if std::is_x86_feature_detected!("avx512f") && (x.as_ptr() as usize).is_multiple_of(64) {
-            // Safety: the runtime check confirmed AVX-512F, and the pointer is 64-byte aligned.
-            return unsafe { sumsq_stream_avx512(x) };
-        }
-        if std::is_x86_feature_detected!("avx2")
+        let aligned = |bytes| x.as_ptr().addr().is_multiple_of(bytes);
+        if std::is_x86_feature_detected!("avx512f") {
+            if aligned(64) {
+                // Safety: the CPU has AVX-512F, and the pointer is 64-byte aligned.
+                return unsafe { sumsq_stream_avx512(x) };
+            }
+        } else if std::is_x86_feature_detected!("avx2")
             && std::is_x86_feature_detected!("fma")
-            && (x.as_ptr() as usize).is_multiple_of(32)
+            && aligned(32)
         {
-            // Safety: the runtime check confirmed AVX2 and FMA, and the pointer is 32-byte aligned.
+            // Safety: the CPU has AVX2 and FMA, and the pointer is 32-byte aligned.
             return unsafe { sumsq_stream_avx2(x) };
         }
     }
     sumsq_fast(x)
 }
 
+/// Dot product with non-temporal loads when both streams are aligned.
+///
+/// The bits are those of [`dot_fast`], so a CPU with AVX-512F never takes the body for AVX2.
 fn dot_stream(x: &[f64], y: &[f64]) -> f64 {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
-        let aligned64 =
-            (x.as_ptr() as usize).is_multiple_of(64) && (y.as_ptr() as usize).is_multiple_of(64);
-        let aligned32 =
-            (x.as_ptr() as usize).is_multiple_of(32) && (y.as_ptr() as usize).is_multiple_of(32);
-        if std::is_x86_feature_detected!("avx512f") && aligned64 {
-            // Safety: the runtime check confirmed AVX-512F, and both pointers are 64-byte aligned.
-            return unsafe { dot_stream_avx512(x, y) };
-        }
-        if std::is_x86_feature_detected!("avx2")
+        let aligned = |bytes| {
+            let [x, y] = [x, y].map(|values| values.as_ptr().addr());
+            x.is_multiple_of(bytes) && y.is_multiple_of(bytes)
+        };
+        if std::is_x86_feature_detected!("avx512f") {
+            if aligned(64) {
+                // Safety: the CPU has AVX-512F, and both pointers are 64-byte aligned.
+                return unsafe { dot_stream_avx512(x, y) };
+            }
+        } else if std::is_x86_feature_detected!("avx2")
             && std::is_x86_feature_detected!("fma")
-            && aligned32
+            && aligned(32)
         {
-            // Safety: the runtime check confirmed AVX2 and FMA, and both pointers are 32-byte aligned.
+            // Safety: the CPU has AVX2 and FMA, and both pointers are 32-byte aligned.
             return unsafe { dot_stream_avx2(x, y) };
         }
     }
@@ -1166,6 +1174,31 @@ mod tests {
             let opts = WalkOptions::new(walk);
             assert_eq!(norm2_plain_walk(&x, opts).to_bits(), nref.to_bits());
             assert_eq!(dot_plain_walk(&x, &y, opts).to_bits(), dref.to_bits());
+        }
+    }
+
+    #[test]
+    fn streaming_bits_do_not_depend_on_the_address() {
+        let opts = WalkOptions::new(MemoryWalk::Streaming);
+        let mut room = vec![0.0; 2 * 1008 + 8];
+        // Both vectors start at each of the eight places in a cache line.
+        for start in 0..8 {
+            for i in 0..1000 {
+                room[start + i] = 1.0 / (i + 3) as f64;
+                room[start + 1008 + i] = 1.0 / (2 * i + 7) as f64;
+            }
+            let (x, y) = room[start..].split_at(1008);
+            let (x, y) = (&x[..1000], &y[..1000]);
+            assert_eq!(
+                norm2_plain_walk(x, opts).to_bits(),
+                super::super::plain::norm2_plain(x).to_bits(),
+                "from place {start}"
+            );
+            assert_eq!(
+                dot_plain_walk(x, y, opts).to_bits(),
+                super::super::plain::dot_plain_simd(x, y).to_bits(),
+                "from place {start}"
+            );
         }
     }
 

@@ -2,7 +2,7 @@
  *
  * mpicc -O3 -march=native -fopenmp-simd -Iinclude -o bench_mpi benchmarks/bench_mpi.c \
  *     -Ltarget/release -lrgsafemath -lm -ldl -lpthread
- * mpirun -n 8 ./bench_mpi [rounds]
+ * mpirun -n 8 ./bench_mpi [rounds [sum | dot | dots | vector]]
  *
  * With -DWITH_REPROBLAS and the headers and libraries of ReproBLAS, the last column has the times
  * of its sums with three bins. A time is the median over the rounds, and in each round that of the
@@ -12,6 +12,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef WITH_REPROBLAS
 #include <binned.h>
@@ -147,9 +148,13 @@ static double seconds(method_fn method, const work_t *w, int repeats) {
     return slowest;
 }
 
+/* What to measure, or NULL for everything. */
+static const char *only = NULL;
+
 static void measure(const char *what, const method_fn *methods, const work_t *w, int rounds) {
     static double times[METHODS][MOST_ROUNDS];
     int rank = 0, size = 1, repeats[METHODS];
+    if (only && strcmp(only, what) != 0) return;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
     for (int m = 0; m < METHODS; ++m) {
@@ -183,6 +188,7 @@ int main(int argc, char **argv) {
     enum { MOST = 10000000 };
     int rank = 0, rounds = argc > 1 ? atoi(argv[1]) : 11;
     rgsafemath_mpi_context_t ctx;
+    only = argc > 2 ? argv[2] : NULL;
     MPI_Init(&argc, &argv);
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     if (rounds < 1 || rounds > MOST_ROUNDS || rgsafemath_mpi_init(&ctx) != MPI_SUCCESS) {

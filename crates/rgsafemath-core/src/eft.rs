@@ -405,19 +405,24 @@ fn combine(s1: u64, m1: u128, e1: i32, s2: u64, m2: u128, e2: i32) -> f64 {
     round_dyadic(neg, &mag, base)
 }
 
-/// The NaN that `f64::mul_add` returns at run time for an invalid operation on numbers.
+/// NaN that `f64::mul_add` returns at run time for an invalid operation on numbers.
 ///
-/// x86 sets the sign bit of that NaN, and so does WebAssembly on an x86 host. Arm, RISC-V and
-/// the other targets clear it.
-const INVALID_NAN: f64 = if cfg!(any(
-    target_arch = "x86",
-    target_arch = "x86_64",
-    target_family = "wasm"
-)) {
-    f64::from_bits(0xfff8_0000_0000_0000)
-} else {
-    f64::from_bits(0x7ff8_0000_0000_0000)
-};
+/// x86 sets the sign bit; Arm and RISC-V clear it; WebAssembly inherits its host runtime.
+#[inline]
+fn invalid_nan() -> f64 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        f64::from_bits(0xfff8_0000_0000_0000)
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        core::hint::black_box(0.0_f64) * f64::INFINITY
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_family = "wasm")))]
+    {
+        f64::from_bits(0x7ff8_0000_0000_0000)
+    }
+}
 
 fn software_fma(a: f64, b: f64, c: f64) -> f64 {
     // An input NaN becomes the canonical quiet NaN. A single quiet NaN with
@@ -434,12 +439,12 @@ fn software_fma(a: f64, b: f64, c: f64) -> f64 {
     // An invalid product, or an infinity added to an infinity of the opposite
     // sign. `kinetic2` of an overflowing square returns this NaN.
     if (a_inf || b_inf) && (a == 0.0 || b == 0.0) {
-        return INVALID_NAN;
+        return invalid_nan();
     }
     if (a_inf || b_inf) && c_inf {
         let prod_neg = (a.to_bits() >> 63) ^ (b.to_bits() >> 63);
         if prod_neg != (c.to_bits() >> 63) {
-            return INVALID_NAN;
+            return invalid_nan();
         }
         return c;
     }
@@ -2962,6 +2967,11 @@ mod tests {
     }
 
     #[test]
+    fn sum2_of_two_overflowing_values_is_positive_infinity() {
+        assert_eq!(sum2(&[1.0e308, 1.0e308]).to_bits(), f64::INFINITY.to_bits());
+    }
+
+    #[test]
     fn invalid_fma_is_the_nan_of_the_cpu() {
         // A constant-folded invalid `mul_add` can have another sign than the runtime value.
         let cases = [
@@ -2982,7 +2992,7 @@ mod tests {
                 core::hint::black_box(c),
             );
             let want = a.mul_add(b, c).to_bits();
-            assert_eq!(want, INVALID_NAN.to_bits(), "mul_add ({a}, {b}, {c})");
+            assert_eq!(want, invalid_nan().to_bits(), "mul_add ({a}, {b}, {c})");
             assert_eq!(
                 software_fma(a, b, c).to_bits(),
                 want,

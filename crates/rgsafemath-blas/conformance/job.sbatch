@@ -34,6 +34,9 @@ CPUS="${SLURM_CPUS_PER_TASK:-1}"
 export CARGO_BUILD_JOBS="${CPUS}"
 export CARGO_NET_OFFLINE=true
 export CARGO_TARGET_DIR="${CONFORMANCE_CARGO_TARGET}"
+# The library links with the compiler of the module, as the testers do, so both use one
+# C library.
+export RUSTFLAGS="-C linker=gcc"
 export JOBS="${CPUS}"
 
 # The init script and the module command read variables that may be unset.

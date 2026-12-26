@@ -161,8 +161,8 @@ GPU =ReproAcc= stays at 0 ULP and order-invariant at N=1e5, 1e6, 1e7.
 
       ``no_std`` kernels searched for their worst inputs: ``erfcx``
       (0.510 ULP; slice 6.7 ns per value), ``exp`` (0.502 ULP; 0.53 ns),
-      ``ln``, ``erf``, ``lambert_w0/wm1``, ``phi1/2``, ``sinpi/cospi``,
-      ``log_sum_exp``.
+      ``ln``, ``pow``, ``sin/cos/tan``, ``sinh/cosh/tanh``, ``sinpi/cospi``,
+      ``erf``, ``lambert_w0/wm1``, ``phi1/2``, ``log_sum_exp``.
 
    .. grid-item-card:: 4. Tight 1-ULP Intervals & Dyadic Oracle
       :link: explanation/architecture_and_math

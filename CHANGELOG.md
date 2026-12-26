@@ -4,6 +4,15 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Circular functions of an angle in radians (`circular`, `no_std`):** `sin_certified`, `cos_certified`, `sincos_certified` and `tan_certified` for every binary64 angle.
+  The angle times `1/pi` is an unevaluated sum of 160 bits, and above `2^30` the 192 bits of `1/pi` that decide the result (Payne and Hanek).
+- **Hyperbolic functions (`hyperbolic`, `no_std`):** `sinh_certified`, `cosh_certified`, `sinhcosh_certified`, `tanh_certified`, `asinh_certified`, `acosh_certified` and `atanh_certified`.
+  Nothing cancels near a zero of the function.
+- **Powers and roots (`power`, `no_std`):** `pow_certified` with the special cases of C99, `hypot_certified` and `cbrt_certified`.
+- Slices of `sin`, `cos`, `sincos`, `sinh`, `cosh`, `sinhcosh` and `tanh`, which return the bits of the scalar functions.
+- Rust, C, C++, Fortran and Python have all of them.
+
 ## [0.14.0] - 2026-12-26
 
 The functions that `tests/kernel_bits.rs` covers return the same bits as in v0.13.0.

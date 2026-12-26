@@ -57,7 +57,8 @@ On 1:64-FP64 AI GPUs such as NVIDIA L40S or RTX 5070, support has two buckets:
          <p><span class="rgsm-badge rgsm-badge-native">NATIVE --fmad=false FP64</span></p>
 
       - **Elementary and special functions** (``erfcx``, ``erfc``, ``erf``,
-        ``exp``, ``expm1``, ``ln``, ``atan``, ``lambert_w0/wm1``, ``phi1/2``,
+        ``exp``, ``expm1``, ``ln``, ``atan``, ``sin/cos/tan``,
+        ``sinh/cosh/tanh``, ``pow``, ``lambert_w0/wm1``, ``phi1/2``,
         ``sinpi/cospi``, ``log_sum_exp``), compensated ``sum2``/``dot2``, and
         the scalar primitives of ``siam.rs``.
       - **On L40S / RTX 5070**: ``erfcx``, its derivative, ``sum2`` and

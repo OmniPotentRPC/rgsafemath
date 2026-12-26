@@ -275,6 +275,8 @@ A cell of =--= marks kernels not wrapped in Fortran.
 | Derivative slice | =erfcx_deriv_certified_slice= | =rgsafemath_erfcx_deriv_certified_slice= | =span= =erfcx_deriv_certified_slice= | =erfcx_deriv_certified_slice= | =erfcx_deriv_certified_slice= |
 | Derivative from the value | =erfcx_deriv_slice= | =rgsafemath_erfcx_deriv_slice= | =span= =erfcx_deriv_slice= | =erfcx_deriv_slice= | =erfcx_deriv_slice= |
 | sincospi slice | =sincospi_certified_slice= | =rgsafemath_sincospi_slice= | =span= =sincospi_certified_slice= | =sincospi_certified_slice= | =sincospi_certified_slice= |
+| sincos slice | =sincos_certified_slice= | =rgsafemath_sincos_slice= | =span= =sincos_certified_slice= | =sincos_certified_slice= | =sincos_certified_slice= |
+| sinhcosh slice | =sinhcosh_certified_slice= | =rgsafemath_sinhcosh_slice= | =span= =sinhcosh_certified_slice= | =sinhcosh_certified_slice= | =sinhcosh_certified_slice= |
 | ReproAcc | =repro_sum= | =rgsafemath_repro_sum= | =span= =repro_sum= | =repro_sum= | =repro_sum= |
 | Ozaki-II | =ozaki2_gemm= | =rgsafemath_ozaki2_gemm= | =ozaki2_gemm= | =ozaki2_dot= | =ozaki2_gemm= |
 | Quadratic | =solve_quadratic_real= | =rgsafemath_solve_quadratic_real= | =solve_quadratic_real= | =solve_quadratic_real= | =solve_quadratic_real= |
@@ -311,6 +313,15 @@ A cell of =--= marks kernels not wrapped in Fortran.
   Paired trig: =sincospi_certified= and =sincospi_certified_slice=.
   Hyperbolic and log-space: =sinhc_pair_certified=, =log_add_exp_certified=.
   Also =log_sum_exp_certified=.
+- =rgsafemath_core::circular=: sine and cosine of an angle in radians.
+  One of them: =sin_certified=, =cos_certified=, =sin_certified_slice=,
+  =cos_certified_slice=.
+  Both: =sincos_certified= and =sincos_certified_slice=.
+  Their quotient: =tan_certified=.
+- =rgsafemath_core::hyperbolic=: =sinh_certified=, =cosh_certified=,
+  =sinhcosh_certified=, =tanh_certified=, each with a slice.
+  Their inverses: =asinh_certified=, =acosh_certified=, =atanh_certified=.
+- =rgsafemath_core::power=: =pow_certified=, =hypot_certified=, =cbrt_certified=.
 - =rgsafemath_core::statistics=: =ln_gamma_certified=.
   Normal distribution: =normal_cdf_certified=, =normal_sf_certified=,
   =normal_pdf_certified=.

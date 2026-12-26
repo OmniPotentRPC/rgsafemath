@@ -64,6 +64,8 @@ double rgsafemath_sum_k(const double *values, size_t n, size_t k);
 double rgsafemath_dot2(const double *x, const double *y, size_t n);
 /* Optional plain dot. `rgsafemath_dot2` stays the certified default. */
 double rgsafemath_dot_plain_simd(const double *x, const double *y, size_t n);
+/* Caller plus extra workers. One when this build has no threads. */
+size_t rgsafemath_parallel_workers(void);
 double rgsafemath_dot2_seq(const double *x, const double *y, size_t n);
 double rgsafemath_dot2_dekker(const double *x, const double *y, size_t n);
 double rgsafemath_dot_k(const double *x, const double *y, size_t n, size_t k);
@@ -531,7 +533,7 @@ typedef struct {
     uint64_t l1d_bytes;
     uint64_t l2_bytes;
     uint64_t l3_bytes;
-    uint32_t simd_flags; /* bit0=avx512f, bit1=avx512vnni, bit2=avx2, bit3=fma, bit4=neon */
+    uint32_t simd_flags; /* bit0=avx512f, bit1=avx512vnni, bit2=avx2, bit3=fma, bit4=neon, bit5=simd128 */
 } rgsafemath_hardware_topology_t;
 
 int32_t rgsafemath_hardware_topology(rgsafemath_hardware_topology_t *out);

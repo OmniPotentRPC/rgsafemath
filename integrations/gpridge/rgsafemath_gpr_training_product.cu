@@ -34,10 +34,30 @@
 #include <string>
 #include <vector>
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
+#if defined(RGSM_WASM_CPU)
+#include "rgsafemath_wasm_cuda.h"
+#define GPU_MALLOC cudaMalloc
+#define GPU_FREE cudaFree
+#define GPU_COPY_2D cudaMemcpy2D
+#define GPU_GET_DEVICE cudaGetDevice
+#define GPU_SET_DEVICE cudaSetDevice
+#define GPU_SYNC cudaDeviceSynchronize
+#define BLAS_CREATE cublasCreate
+#define BLAS_DESTROY cublasDestroy
+using BlasHandle = cublasHandle_t;
+constexpr auto kToDevice = cudaMemcpyHostToDevice;
+constexpr auto kToHost = cudaMemcpyDeviceToHost;
+static inline long long __double_as_longlong(double x) {
+  long long bits = 0;
+  std::memcpy(&bits, &x, sizeof(bits));
+  return bits;
+}
+using std::isfinite;
+#elif defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
 #define RGSM_HIP 1
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
+#define RGSM_LAUNCH(kernel, n, ...) kernel<<<((n) + 255) / 256, 256>>>(__VA_ARGS__)
 #define GPU_MALLOC hipMalloc
 #define GPU_FREE hipFree
 #define GPU_COPY_2D hipMemcpy2D
@@ -52,6 +72,7 @@ constexpr auto kToHost = hipMemcpyDeviceToHost;
 #else
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#define RGSM_LAUNCH(kernel, n, ...) kernel<<<((n) + 255) / 256, 256>>>(__VA_ARGS__)
 #define GPU_MALLOC cudaMalloc
 #define GPU_FREE cudaFree
 #define GPU_COPY_2D cudaMemcpy2D
@@ -569,19 +590,17 @@ extern "C" int gpr_training_product_gemm_v1(
                         m * sizeof(double), n, kToDevice), "copy C");
     }
 
-    int th = 256;
-    scales_opA_kernel<<<(m + th - 1) / th, th>>>(
+    RGSM_LAUNCH(scales_opA_kernel, static_cast<int>(m),
         static_cast<const double*>(st.dA.ptr), static_cast<int>(m), static_cast<int>(k),
         transpose_a, st.T.log2_P, st.use_cs_l2, static_cast<int*>(st.dScA.ptr));
-    scales_opB_kernel<<<(n + th - 1) / th, th>>>(
+    RGSM_LAUNCH(scales_opB_kernel, static_cast<int>(n),
         static_cast<const double*>(st.dB.ptr), static_cast<int>(k), static_cast<int>(n),
         transpose_b, st.T.log2_P, st.use_cs_l2, static_cast<int*>(st.dScB.ptr));
-
-    quantize_opA_kernel<<<(totA + th - 1) / th, th>>>(
+    RGSM_LAUNCH(quantize_opA_kernel, static_cast<int>(totA),
         static_cast<const double*>(st.dA.ptr), static_cast<const int*>(st.dScA.ptr),
         static_cast<int>(m), static_cast<int>(k), transpose_a, st.T,
         static_cast<int8_t*>(st.dAmod.ptr));
-    quantize_opB_kernel<<<(totB + th - 1) / th, th>>>(
+    RGSM_LAUNCH(quantize_opB_kernel, static_cast<int>(totB),
         static_cast<const double*>(st.dB.ptr), static_cast<const int*>(st.dScB.ptr),
         static_cast<int>(k), static_cast<int>(n), transpose_b, st.T,
         static_cast<int8_t*>(st.dBmod.ptr));
@@ -607,7 +626,7 @@ extern "C" int gpr_training_product_gemm_v1(
         st.moduli, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "cublasGemmStridedBatchedEx");
 #endif
 
-    crt_q112_axpby_kernel<<<(totC + th - 1) / th, th>>>(
+    RGSM_LAUNCH(crt_q112_axpby_kernel, static_cast<int>(totC),
         static_cast<const int32_t*>(st.dCmod.ptr),
         static_cast<const int*>(st.dScA.ptr), static_cast<const int*>(st.dScB.ptr),
         static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),

@@ -23,7 +23,7 @@ const THREAD_NS: f64 = if cfg!(test) { 1e3 } else { 5e3 };
 pub(crate) fn threads(ns: f64) -> usize {
     #[cfg(feature = "par")]
     if ns >= SHARED_NS {
-        return rayon::current_num_threads().min((ns / THREAD_NS) as usize);
+        return crate::parallel::worker_threads().min((ns / THREAD_NS) as usize);
     }
     #[cfg(not(feature = "par"))]
     let _ = ns;
@@ -51,7 +51,7 @@ pub(crate) fn for_rows<T: Send, S>(
         if threads > 1 {
             let some = rows.div_ceil(8 * threads);
             let parts = Mutex::new(out.chunks_mut(some * n).enumerate());
-            team::run(threads - 1, &|| {
+            let run_rows = || {
                 let mut scratch = None;
                 loop {
                     let part = parts.lock().unwrap_or_else(PoisonError::into_inner).next();
@@ -61,7 +61,26 @@ pub(crate) fn for_rows<T: Send, S>(
                         row(scratch, at * some + i, r);
                     }
                 }
-            });
+            };
+            // Emscripten joins the extras. A detached spawn fills the strict
+            // pool and the next pthread_create waits forever.
+            #[cfg(all(target_os = "emscripten", target_feature = "atomics"))]
+            {
+                use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+                let panic = Mutex::new(None);
+                crate::parallel::join_workers(threads, &|| {
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(&run_rows)) {
+                        *panic.lock().unwrap_or_else(PoisonError::into_inner) = Some(payload);
+                    }
+                });
+                if let Some(payload) = panic.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    resume_unwind(payload);
+                }
+            }
+            #[cfg(not(all(target_os = "emscripten", target_feature = "atomics")))]
+            {
+                team::run(threads - 1, &run_rows);
+            }
             return;
         }
     }
@@ -73,7 +92,10 @@ pub(crate) fn for_rows<T: Send, S>(
     }
 }
 
-#[cfg(feature = "par")]
+#[cfg(all(
+    feature = "par",
+    not(all(target_os = "emscripten", target_feature = "atomics"))
+))]
 mod team {
     use alloc::{boxed::Box, sync::Arc};
     use core::any::Any;
@@ -143,10 +165,13 @@ mod team {
                     return;
                 }
                 let team = Arc::clone(self);
-                rayon::spawn(move || {
+                let started = crate::parallel::spawn_detached(move || {
                     WAITING.fetch_sub(1, Ordering::Relaxed);
                     team.help();
                 });
+                if !started {
+                    WAITING.fetch_sub(1, Ordering::Relaxed);
+                }
             }
         }
 
@@ -228,8 +253,10 @@ mod team {
 #[cfg(all(test, feature = "par"))]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
     use alloc::{sync::Arc, vec, vec::Vec};
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    #[cfg(not(target_arch = "wasm32"))]
     use std::sync::{Barrier, mpsc};
     use std::time::Duration;
 
@@ -258,6 +285,7 @@ mod tests {
     }
 
     /// The pool is as good as gone while each of its threads waits for this test.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_loop_ends_while_all_threads_of_the_pool_are_busy() {
         let count = rayon::current_num_threads();
@@ -287,6 +315,7 @@ mod tests {
         );
     }
 
+    #[cfg(panic = "unwind")]
     #[test]
     fn a_panic_of_any_thread_ends_the_loop() {
         for bad in 0..64 {
@@ -310,6 +339,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn loops_nest_in_the_jobs_of_the_pool() {
         let mut out = vec![0_usize; 32 * 500];

@@ -251,9 +251,9 @@ pub fn frame_singular_values(h: &[[f64; 3]; 3]) -> [f64; 3] {
         return [f64::NAN; 3];
     };
     let mut g = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            g[i][j] = a[0][i] * a[0][j] + a[1][i] * a[1][j] + a[2][i] * a[2][j];
+    for (i, row) in g.iter_mut().enumerate() {
+        for (j, slot) in row.iter_mut().enumerate() {
+            *slot = a[0][i] * a[0][j] + a[1][i] * a[1][j] + a[2][i] * a[2][j];
         }
     }
     // Largest eigenvalue of G = A^T A via the symmetric 3x3 cubic.

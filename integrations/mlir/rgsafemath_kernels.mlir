@@ -2,11 +2,13 @@
 //
 // MLIR integration demonstrating lowering high-level scientific kernels
 // (scf/arith/math/memref) directly to rgsafemath C11 ABI symbols via:
-//   mlir-opt --convert-scf-to-cf --convert-math-to-llvm \
-//            --finalize-memref-to-llvm --convert-func-to-llvm \
+//   mlir-opt --convert-scf-to-cf --convert-cf-to-llvm \
+//            --convert-math-to-llvm \
+//            --finalize-memref-to-llvm='index-bitwidth=64' \
+//            --convert-func-to-llvm='index-bitwidth=64' \
 //            --reconcile-unrealized-casts rgsafemath_kernels.mlir \
 //     | mlir-translate --mlir-to-llvmir \
-//     | llc -O3 -filetype=obj -o rgsafemath_mlir.o
+//     | llc -mtriple=wasm32-unknown-emscripten -filetype=obj -o rgsafemath_mlir.o
 
 module {
   func.func private @rgsafemath_erfcx_certified(f64) -> f64
@@ -14,11 +16,14 @@ module {
   func.func private @rgsafemath_repro_sum(!llvm.ptr, i64) -> f64
   func.func private @rgsafemath_dot2(!llvm.ptr, !llvm.ptr, i64) -> f64
   func.func private @rgsafemath_log_sum_exp_certified(!llvm.ptr, i64) -> f64
+  // MLIR 18 lowers math.exp and has no math.erfc. The naive product is still
+  // exp(x*x) * erfc(x), with erfc as the libm call.
+  func.func private @erfc(f64) -> f64
 
   func.func @mlir_naive_erfcx(%x: f64) -> f64 {
     %x2 = arith.mulf %x, %x : f64
     %e = math.exp %x2 : f64
-    %c = math.erfc %x : f64
+    %c = func.call @erfc(%x) : (f64) -> f64
     %r = arith.mulf %e, %c : f64
     return %r : f64
   }

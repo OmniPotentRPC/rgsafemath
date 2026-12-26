@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import ctypes
 import math
-import operator
 import os
 import pathlib
 import sys
@@ -30,6 +29,16 @@ if sys.platform != "emscripten":
     import jax.numpy as jnp
 
 from rgsafemath._platform import require_gpu
+from rgsafemath.axes import (
+    empty_axis,
+    expand_dims,
+    moveaxis,
+    reduction_sum,
+    reshape,
+    scalar_dot_axis,
+    scalar_dot_sum,
+    transpose,
+)
 
 
 class _SkippedJvp:
@@ -120,9 +129,7 @@ def _discover_cuda_ffi_lib(lib_path: str | os.PathLike | None = None) -> pathlib
     if env_path:
         path = pathlib.Path(env_path).resolve()
         if not path.is_file():
-            raise FileNotFoundError(
-                f"RGSAFEMATH_JAX_CUDA_FFI_LIB does not exist: {path}"
-            )
+            raise FileNotFoundError(f"RGSAFEMATH_JAX_CUDA_FFI_LIB does not exist: {path}")
         return path
     search_dirs = [pathlib.Path(__file__).resolve().parent]
     cpu_env = os.environ.get("RGSAFEMATH_JAX_FFI_LIB")
@@ -145,10 +152,11 @@ def _is_cuda_platform(platform: str) -> bool:
 def _cuda_runtime_platform() -> str:
     """Platform string JAX attaches to a CUDA device."""
     for name in ("cuda", "gpu"):
+        devs = ()
         try:
             devs = jax.devices(name)
         except Exception:
-            continue
+            devs = ()
         if devs:
             return devs[0].platform
     return "cuda"
@@ -168,6 +176,8 @@ def register_xla_ffi(
     actually reports.
     On WebAssembly a CUDA platform raises ``RuntimeError`` before that search.
     """
+    if sys.platform == "emscripten" and not _is_cuda_platform(platform):
+        return "wasm-inproc"
     cuda = _is_cuda_platform(platform)
     if cuda:
         require_gpu("JAX CUDA XLA FFI")
@@ -207,9 +217,7 @@ def register_xla_ffi(
         }
         missing = sorted(required - found)
         if missing:
-            raise RuntimeError(
-                f"CUDA XLA FFI library {resolved} is missing handlers: {missing}"
-            )
+            raise RuntimeError(f"CUDA XLA FFI library {resolved} is missing handlers: {missing}")
     elif not found:
         raise RuntimeError(f"No rgsafemath XLA FFI symbols found in {resolved}")
     _REGISTERED_TARGETS[platform] = found
@@ -252,13 +260,15 @@ def _array_platform(x: jax.Array) -> str:
 
 
 def _require_registered_f64(
-    x: jax.Array, op_name: str, target: str | None = None
+    x: jax.Array, op_name: str, target: str | None = None, *, backend: bool = True
 ) -> None:
     if x.dtype != jnp.float64:
         raise TypeError(
             f"rgsafemath.jax_ops.{op_name} requires float64 (got {x.dtype}); "
             "enable jax_enable_x64=True and pass float64, or choose mode='native'."
         )
+    if not backend:
+        return
     plat = _array_platform(x)
     if _is_cuda_platform(plat) and plat not in _REGISTERED_PLATFORMS:
         try:
@@ -283,20 +293,10 @@ def _require_registered_f64(
         )
 
 
-def _normalize_axes(
-    ndim: int, axis: int | tuple[int, ...] | None
-) -> tuple[int, ...]:
-    if axis is None:
-        return tuple(range(ndim))
-    raw = axis if isinstance(axis, tuple) else (axis,)
-    axes = tuple(operator.index(a) for a in raw)
-    for a in axes:
-        if a < -ndim or a >= ndim:
-            raise ValueError(f"axis {a} is out of bounds for array of dimension {ndim}")
-    norm = tuple(a % ndim for a in axes)
-    if len(set(norm)) != len(norm):
-        raise ValueError(f"duplicate axis in {axis!r}")
-    return norm
+def _normalize_axes(ndim: int, axis: int | tuple[int, ...] | None) -> tuple[int, ...]:
+    from rgsafemath.axes import normalize_axes
+
+    return normalize_axes(ndim, axis)
 
 
 # ---------------------------------------------------------------------------
@@ -387,11 +387,11 @@ def _reduce_axes(
     red_width = math.prod(x.shape[i] for i in axes)
     perm = keep + axes
     if perm != tuple(range(nd)):
-        x = jnp.transpose(x, perm)
-    x_2d = jnp.reshape(x, keep_shape + (red_width,))
+        x = transpose(x, perm)
+    x_2d = reshape(x, keep_shape + (red_width,))
     y = row_fn(x_2d)
     if keepdims:
-        y = jnp.expand_dims(y, axis=axes)
+        y = expand_dims(y, axes)
     return y
 
 
@@ -406,18 +406,25 @@ def repro_sum(
     mode: Literal["repro", "accurate", "native"] = "repro",
 ) -> jax.Array:
     """Bit-exact, order-independent reduction along `axis`."""
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_reduce
+
+        return jax_reduce("repro", x, axis, keepdims, mode)
     arr = jnp.asarray(x)
     if mode == "native":
-        return jnp.sum(arr, axis=axis, keepdims=keepdims)
+        return reduction_sum(arr, axis, keepdims)
     if mode == "accurate":
         return sum2(arr, axis=axis, keepdims=keepdims, mode="accurate")
     if mode != "repro":
         raise ValueError("mode must be 'repro', 'accurate', or 'native'")
+    if empty_axis(axis):
+        _require_registered_f64(arr, "repro_sum", backend=False)
+        return arr
     _require_registered_f64(arr, "repro_sum", "rgsafemath_xla_repro_sum_rows_f64")
     if arr.ndim == 0:
         axes = _normalize_axes(0, axis)
         del axes
-        return _repro_sum_rows(jnp.reshape(arr, (1,)))
+        return _repro_sum_rows(reshape(arr, (1,)))
     return _reduce_axes(arr, axis, keepdims, _repro_sum_rows)
 
 
@@ -429,24 +436,31 @@ def sum2(
     mode: Literal["accurate", "repro", "native"] = "accurate",
 ) -> jax.Array:
     """106-bit compensated Ogita-Rump-Oishi reduction along `axis`."""
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_reduce
+
+        return jax_reduce("sum2", x, axis, keepdims, mode)
     arr = jnp.asarray(x)
     if mode == "native":
-        return jnp.sum(arr, axis=axis, keepdims=keepdims)
+        return reduction_sum(arr, axis, keepdims)
     if mode == "repro":
         return repro_sum(arr, axis=axis, keepdims=keepdims, mode="repro")
     if mode != "accurate":
         raise ValueError("mode must be 'accurate', 'repro', or 'native'")
+    if empty_axis(axis):
+        _require_registered_f64(arr, "sum2", backend=False)
+        return arr
     _require_registered_f64(arr, "sum2", "rgsafemath_xla_sum2_rows_f64")
     if arr.ndim == 0:
         _normalize_axes(0, axis)
-        return _sum2_rows(jnp.reshape(arr, (1,)))
+        return _sum2_rows(reshape(arr, (1,)))
     return _reduce_axes(arr, axis, keepdims, _sum2_rows)
 
 
 def repro_dot(
     x: jax.Array,
     y: jax.Array,
-    axis: int = -1,
+    axis: int | tuple[int, ...] | None = -1,
     keepdims: bool = False,
     *,
     mode: Literal["repro", "accurate", "native"] = "repro",
@@ -454,14 +468,21 @@ def repro_dot(
     """Inner product along one `axis`.
 
     `mode="repro"` is the full-exponent exact dot, `mode="accurate"` is the
-    106-bit `dot2` product, and `mode="native"` is `jnp.sum(x * y)`.
+    106-bit `dot2` product, and `mode="native"` sums through the array namespace.
+    A 0-d native product sums every axis after the shared axis check.
     """
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_dot
+
+        return jax_dot(x, y, axis, keepdims, mode)
     ax = jnp.asarray(x)
     ay = jnp.asarray(y)
     if ax.shape != ay.shape:
         raise ValueError(f"repro_dot requires matching shapes, got {ax.shape} and {ay.shape}")
+    if ax.ndim == 0:
+        axis = scalar_dot_axis(axis)
     if mode == "native":
-        return jnp.sum(ax * ay, axis=axis, keepdims=keepdims)
+        return scalar_dot_sum(ax * ay, axis, keepdims)
     if mode == "accurate":
         row_fn = _dot2_rows
         target = "rgsafemath_xla_dot2_rows_f64"
@@ -473,29 +494,18 @@ def repro_dot(
     _require_registered_f64(ax, "repro_dot", target)
     _require_registered_f64(ay, "repro_dot", target)
     if ax.ndim == 0:
-        if not (axis is None or axis == ()):
-            try:
-                a0 = operator.index(axis)
-            except TypeError as exc:
-                raise ValueError(
-                    f"repro_dot reduces exactly one axis, got {axis!r}"
-                ) from exc
-            if a0 not in (-1, 0):
-                raise ValueError(
-                    f"axis {a0} is out of bounds for array of dimension 0"
-                )
-        prod = row_fn(ax.reshape((1,)), ay.reshape((1,)))
-        return prod.reshape(())
+        prod = row_fn(reshape(ax, (1,)), reshape(ay, (1,)))
+        return reshape(prod, ())
     axes = _normalize_axes(ax.ndim, axis)
     if len(axes) != 1:
         raise ValueError(f"repro_dot reduces exactly one axis, got {axis!r}")
     norm_ax = axes[0]
     if norm_ax != ax.ndim - 1:
-        ax = jnp.moveaxis(ax, norm_ax, -1)
-        ay = jnp.moveaxis(ay, norm_ax, -1)
+        ax = moveaxis(ax, norm_ax, -1)
+        ay = moveaxis(ay, norm_ax, -1)
     result = row_fn(ax, ay)
     if keepdims:
-        result = jnp.expand_dims(result, axis=norm_ax)
+        result = expand_dims(result, norm_ax)
     return result
 
 
@@ -505,9 +515,7 @@ def repro_dot(
 @_custom_jvp
 def _erfcx_ffi(x64: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(x64.shape, jnp.float64)
-    return jax.ffi.ffi_call(
-        "rgsafemath_xla_erfcx_f64", out_type, vmap_method="broadcast_all"
-    )(x64)
+    return jax.ffi.ffi_call("rgsafemath_xla_erfcx_f64", out_type, vmap_method="broadcast_all")(x64)
 
 
 @_erfcx_ffi.defjvp
@@ -523,6 +531,10 @@ def _erfcx_jvp(primals, tangents):
 
 
 def erfcx(x: jax.Array) -> jax.Array:
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_erfcx
+
+        return jax_erfcx(x)
     arr = jnp.asarray(x)
     _require_registered_f64(arr, "erfcx", "rgsafemath_xla_erfcx_f64")
     return _erfcx_ffi(arr)
@@ -534,9 +546,9 @@ def erfcx(x: jax.Array) -> jax.Array:
 @_custom_jvp
 def _lambert_w0_ffi(z64: jax.Array) -> jax.Array:
     out_type = jax.ShapeDtypeStruct(z64.shape, jnp.float64)
-    return jax.ffi.ffi_call(
-        "rgsafemath_xla_lambert_w0_f64", out_type, vmap_method="broadcast_all"
-    )(z64)
+    return jax.ffi.ffi_call("rgsafemath_xla_lambert_w0_f64", out_type, vmap_method="broadcast_all")(
+        z64
+    )
 
 
 @_lambert_w0_ffi.defjvp
@@ -551,6 +563,10 @@ def _lambert_w0_jvp(primals, tangents):
 
 
 def lambert_w0(z: jax.Array) -> jax.Array:
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_lambert_w0
+
+        return jax_lambert_w0(z)
     arr = jnp.asarray(z)
     _require_registered_f64(arr, "lambert_w0", "rgsafemath_xla_lambert_w0_f64")
     return _lambert_w0_ffi(arr)
@@ -583,6 +599,10 @@ def _log_sum_exp_jvp(primals, tangents):
 
 
 def log_sum_exp(x: jax.Array) -> jax.Array:
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_log_sum_exp
+
+        return jax_log_sum_exp(x)
     arr = jnp.asarray(x)
     _require_registered_f64(arr, "log_sum_exp", "rgsafemath_xla_log_sum_exp_rows_f64")
     # One flattened row makes the rows kernel a full reduction. Reshape's
@@ -626,6 +646,10 @@ def _ozaki2_matmul_jvp(primals, tangents):
 
 
 def ozaki2_matmul(a: jax.Array, b: jax.Array) -> jax.Array:
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_ozaki2_matmul
+
+        return jax_ozaki2_matmul(a, b)
     a64 = jnp.asarray(a)
     b64 = jnp.asarray(b)
     _require_registered_f64(a64, "ozaki2_matmul", "rgsafemath_xla_ozaki2_matmul_batched_f64")
@@ -647,7 +671,7 @@ def sum(
 def dot(
     x: jax.Array,
     y: jax.Array,
-    axis: int = -1,
+    axis: int | tuple[int, ...] | None = -1,
     keepdims: bool = False,
     *,
     mode: Literal["repro", "accurate", "native"] = "repro",
@@ -663,6 +687,10 @@ def matmul(
     mode: Literal["repro", "accurate", "native"] = "repro",
 ) -> jax.Array:
     """Drop-in matmul. Non-native modes use batched Ozaki Scheme II GEMM."""
+    if sys.platform == "emscripten":
+        from rgsafemath.wasm_kernels import jax_matmul
+
+        return jax_matmul(a, b, mode)
     if mode == "native":
         return jnp.matmul(jnp.asarray(a), jnp.asarray(b))
     if mode not in ("repro", "accurate"):

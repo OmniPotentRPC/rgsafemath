@@ -1,5 +1,5 @@
 PROJECT_NAME           = "rgsafemath"
-PROJECT_NUMBER         = 0.13.1
+PROJECT_NUMBER         = 0.14.0
 PROJECT_BRIEF          = "Certified IEEE-754 numerical kernels, zero-FP64-loop Q16.112 Ozaki-II CRT GEMM/Cholesky, Kahan/SIAM guards, and rank-invariant ReproAcc"
 OUTPUT_DIRECTORY       = _build/doxygen
 INPUT                  = ../include

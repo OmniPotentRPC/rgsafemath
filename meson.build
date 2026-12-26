@@ -1,7 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  version: '0.13.1',
+  version: '0.14.0',
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [

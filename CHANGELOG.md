@@ -4,7 +4,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
-## [0.13.1] - 2026-12-25
+## [0.14.0] - 2026-12-26
+
+The functions that `tests/kernel_bits.rs` covers return the same bits as in v0.13.0.
+Results that were NaN, infinite or too narrow for no good reason are listed under Fixed.
 
 ### Added
 - `erfcx_deriv_certified(x)` is the derivative of `erfcx` as a function of `x` alone.

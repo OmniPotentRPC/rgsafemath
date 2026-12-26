@@ -13,10 +13,6 @@ use rgsafemath_core::dense::{self, Op, Uplo};
 
 use crate::Mode;
 
-/// Numbers that the Euclidean norm of a vector at another increment than 1 takes at a
-/// time.
-const NORM_CHUNK: usize = 256;
-
 /// The address of element 0 of a vector with `n >= 1` elements, the increment `inc` and
 /// its first number in memory at `x`.
 #[inline(always)]
@@ -144,26 +140,8 @@ pub(crate) unsafe fn nrm2_in(mode: Mode, n: usize, x: *const f64, inc: isize) ->
         // SAFETY: the caller makes the vector readable, and this function writes nothing.
         return rgsafemath_core::blue_norm2(&unsafe { gathered(n, x, inc) });
     }
-    if inc == 1 {
-        // SAFETY: the caller makes `n` adjacent numbers readable.
-        return dense::nrm2(unsafe { core::slice::from_raw_parts(x, n) });
-    }
-    // A vector at another increment goes through a buffer on the stack, and the norms of
-    // the chunks combine without overflow.
-    let mut buffer = [0.0_f64; NORM_CHUNK];
-    let mut total = 0.0_f64;
-    let mut done = 0;
-    while done < n {
-        let len = (n - done).min(NORM_CHUNK);
-        for (i, slot) in buffer[..len].iter_mut().enumerate() {
-            // SAFETY: the caller makes element `done + i` readable.
-            *slot = unsafe { *x.wrapping_offset((done + i) as isize * inc) };
-        }
-        let part = dense::nrm2(&buffer[..len]);
-        total = if done == 0 { part } else { total.hypot(part) };
-        done += len;
-    }
-    total
+    // SAFETY: the caller makes the vector readable.
+    unsafe { dense::nrm2_raw(n, x, inc) }
 }
 
 /// `DDOT`: the dot product of two vectors, and 0 for `n <= 0`.

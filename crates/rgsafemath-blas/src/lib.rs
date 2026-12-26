@@ -43,6 +43,9 @@
 //! of [`set_error_handler`], else to the `xerbla_` or `cblas_xerbla` of the program or of
 //! the full BLAS, else to the standard error stream.
 //!
+//! One number differs from the reference C interface. A row-major `cblas_dsyrk` with a
+//! wrong `Uplo` reports 2, the position of that argument, where the reference reports 3.
+//!
 //! # Safety
 //!
 //! Every exported routine takes addresses from its caller and has the contract of the
@@ -54,7 +57,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use core::ffi::c_char;
+use core::fmt::Arguments;
 use std::ffi::CString;
+use std::io::Write;
 use std::sync::OnceLock;
 
 pub mod cblas;
@@ -93,11 +98,21 @@ impl Int for i64 {
     }
 }
 
+/// Writes one line to the standard error stream.
+///
+/// A write that fails is dropped. The routines of both interfaces are `extern "C"`, so a
+/// panic on a closed or full stream would abort the program that called them.
+pub(crate) fn warn(line: Arguments<'_>) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
 /// How `ddot`, `dsum`, `dasum` and `dnrm2` add up.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
-    /// One rounding for each operation, in an order that the length fixes. The value of
-    /// `RGSAFEMATH_BLAS` is `plain`, and this is the mode without the variable.
+    /// One rounding for each operation. The length, the increments and the instruction
+    /// set of the CPU fix the order of the additions, so the same numbers at another
+    /// increment may sum to other last bits. The value of `RGSAFEMATH_BLAS` is `plain`,
+    /// and this is the mode without the variable.
     Plain,
     /// A result as accurate as one computed in twice the working precision and rounded
     /// once, by `dot2`, `sum2` and `blue_norm2` of `rgsafemath-core`. A result that is
@@ -119,10 +134,10 @@ impl Mode {
             Ok("repro") => Mode::Reproducible,
             Ok("plain") | Ok("") | Err(_) => Mode::Plain,
             Ok(other) => {
-                eprintln!(
+                warn(format_args!(
                     "rgsafemath-blas: RGSAFEMATH_BLAS={other} names no mode (plain, comp, \
                      repro); the mode is plain"
-                );
+                ));
                 Mode::Plain
             }
         })

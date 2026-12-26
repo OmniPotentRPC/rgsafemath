@@ -250,10 +250,10 @@ pub(crate) fn report_fortran(name: &'static CStr, info: c_int, wide: bool) {
         // SAFETY: `name` is a C string, and the handler takes one and a position.
         unsafe { call(name.as_ptr(), info) };
     } else if !call_xerbla(name, info, wide) {
-        eprintln!(
+        crate::warn(format_args!(
             " ** On entry to {} parameter number {info} had an illegal value",
             name.to_string_lossy()
-        );
+        ));
     }
 }
 
@@ -339,10 +339,10 @@ pub(crate) fn report_c(routine: &Routine, position: c_int, by_rows: bool, wide: 
     };
     // The storage order comes first in the C routine and is absent from the Fortran one.
     if !call_xerbla(routine.fortran, info - 1, wide) {
-        eprintln!(
+        crate::warn(format_args!(
             "rgsafemath-blas: parameter {position} to routine {} was incorrect",
             routine.name.to_string_lossy()
-        );
+        ));
     }
 }
 

@@ -67,13 +67,17 @@ once in each mode.
 
 | Value | `ddot`, `dsum`, `dasum` | `dnrm2` |
 |---|---|---|
-| `plain` (default) | one rounding for each operation, in an order that the length fixes | scaled against overflow and underflow |
+| `plain` (default) | one rounding for each operation, in an order that the length, the increments and the instruction set fix | scaled against overflow and underflow |
 | `comp` | as accurate as a sum in twice the working precision, rounded once | compensated, and scaled against overflow and underflow |
 | `repro` | the same bits for every order of the summands | as in `comp` |
 
+In `plain` the same numbers at another increment may sum to other last bits, because
+the kernel for adjacent numbers adds in another order.
+
 In `comp`, a result that is not finite is computed again as in `plain`, so a vector
 with one infinity sums to that infinity. `comp` and `repro` copy a vector whose
-increment is not 1 before they add it up.
+increment is not 1 before they add it up, and `dasum` copies its vector at every
+increment. `plain` copies nothing.
 
 ## Argument errors
 
@@ -93,6 +97,9 @@ of the reference C interface. The library sets that variable for a row-major cal
 passes the position as the reference routines do, so an error routine written for the
 reference reads the same numbers. The reference C interface and FlexiBLAS have both
 symbols.
+
+One number differs. A row-major `cblas_dsyrk` with a wrong `Uplo` reports 2, the
+position of that argument. The reference C interface reports 3 there.
 
 Without that pair a C routine reports to `xerbla_`, as the C routines of OpenBLAS do.
 The report carries the name of the Fortran routine, for example `DGEMM`. Its number is

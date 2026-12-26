@@ -39,6 +39,7 @@ pub mod frameops;
 pub mod goal_cert;
 pub mod half;
 pub mod hwtopo;
+pub mod hyperbolic;
 // The builds without SIMD use only part of it.
 #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
 mod lanes;
@@ -141,6 +142,11 @@ pub use half::{
     sum_f16_certified,
 };
 pub use hwtopo::{HardwareTopology, TopologySource};
+pub use hyperbolic::{
+    acosh_certified, asinh_certified, atanh_certified, cosh_certified, cosh_certified_slice,
+    sinh_certified, sinh_certified_slice, sinhcosh_certified, sinhcosh_certified_slice,
+    tanh_certified, tanh_certified_slice,
+};
 pub use opt::{
     Boundary, DEFAULT_CHUNK_ELEMS, DEFAULT_PARALLEL_THRESHOLD, DEFAULT_STENCIL_CHUNK_CELLS,
     GridLayout, GridNeighbors, GridOrder, MAX_STENCIL_STEPS, MemoryWalk, PrefetchDistance,

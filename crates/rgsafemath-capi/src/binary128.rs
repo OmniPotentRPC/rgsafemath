@@ -15,8 +15,8 @@ use super::buffers::{
 };
 use super::{RGSAFEMATH_ERR_INVALID_ARG, RGSAFEMATH_ERR_RANGE, RGSAFEMATH_ERR_SHAPE};
 use rgsafemath_core::binary128::{
-    Binary128, Binary128Error, Binary128Opts, add_slice, div_slice, dot, fma_slice, gemm, gemv,
-    mul_slice, norm2, selected_tier, sqrt_slice, sub_slice, sum,
+    Acc, Arith, Binary128, Binary128Error, Binary128Opts, Block, Tier, add_slice, div_slice, dot,
+    fma_slice, gemm, gemv, mul_slice, norm2, selected_tier, sqrt_slice, sub_slice, sum,
 };
 
 fn error_code(error: Binary128Error) -> i32 {
@@ -25,13 +25,20 @@ fn error_code(error: Binary128Error) -> i32 {
     }
 }
 
+/// Options whose codes all have a meaning. A null pointer is the default.
+///
 /// # Safety
 /// `ptr` is null, misaligned, or addresses readable options.
 unsafe fn opts_from(ptr: *const Binary128Opts) -> Result<Binary128Opts, i32> {
     if ptr.is_null() {
         return Ok(Binary128Opts::correct());
     }
-    unsafe { load(ptr) }
+    let opts = unsafe { load(ptr) }?;
+    let known = opts.arith <= Arith::TowardZero as u32
+        && opts.accumulate <= Acc::Reproducible as u32
+        && opts.block <= Block::Unblocked as u32
+        && opts.tier <= Tier::Neon as u32;
+    known.then_some(opts).ok_or(RGSAFEMATH_ERR_INVALID_ARG)
 }
 
 #[unsafe(no_mangle)]

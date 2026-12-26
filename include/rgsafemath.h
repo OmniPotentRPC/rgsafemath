@@ -12,8 +12,30 @@
 extern "C" {
 #endif
 
-/* General status codes (returned by all routines except rgsafemath_ordered_*,
- * which use the separate RGSAFEMATH_ORDERED_* vocabulary below). */
+/* Sizes and buffers.
+ *
+ * A size may be zero, and a buffer without elements may be NULL. Only rgsafemath_goal_cert_*,
+ * rgsafemath_subspace_angles_rad and rgsafemath_ruiz_equilibrate need at least one row and one
+ * column. Every other buffer is aligned for its type and holds the elements that the sizes give.
+ *
+ * Inputs may overlap each other. An output over another output is an error. An output over an
+ * input is an error too, or gives the results of separate buffers. A handle is NULL or the live
+ * result of the function that makes it.
+ *
+ * After an error the outputs are as before, unless a function says otherwise. If there is nothing
+ * to compute, a function can return at once without a look at the other arguments.
+ *
+ * A function without a status returns NaN, 0 or a NULL handle when it cannot use a buffer, and one
+ * without a result does nothing. */
+
+/* Status codes of all functions but rgsafemath_ordered_*, which have their own codes below.
+ *   INVALID_ARG    a pointer that is NULL or misaligned, an output over another buffer, a code
+ *                  without a meaning, or a value that the function does not take
+ *   SHAPE          sizes that do not fit together, or that no memory can hold
+ *   RANGE          a result that does not fit into its type, or a matrix that is not positive
+ *                  definite where it has to be
+ *   PIVOT          a pivot that is not finite and positive
+ *   NOT_CONVERGED  a refinement whose equation for the next step has no solution */
 #define RGSAFEMATH_OK              0
 #define RGSAFEMATH_ERR_INVALID_ARG 1
 #define RGSAFEMATH_ERR_SHAPE       2
@@ -45,6 +67,7 @@ typedef struct rgsafemath_sum2 {
 /* Metadata & IEEE-754 contraction audit */
 rgsafemath_version_t rgsafemath_abi_version(void);
 double rgsafemath_unit_roundoff(void);
+/* 1 if this build keeps the error-free transformations exact, and 0 if it breaks them. */
 int32_t rgsafemath_verify_no_fp_contraction(void);
 
 /* Scalar error-free transformations */
@@ -61,7 +84,8 @@ void rgsafemath_sum2_add_prod(rgsafemath_sum2_t *acc, double a, double b);
 void rgsafemath_sum2_merge(rgsafemath_sum2_t *dst, rgsafemath_sum2_t other);
 double rgsafemath_sum2_value(rgsafemath_sum2_t acc);
 
-/* Vector compensated sums and dot products (runtime AVX-512 / AVX2 / NEON) */
+/* Vector compensated sums and dot products (runtime AVX-512 / AVX2 / NEON). The functions with
+ * a k compute as if in k-fold precision: k <= 1 is a plain sum, and k = 2 is sum2 or dot2. */
 double rgsafemath_sum2(const double *values, size_t n);
 double rgsafemath_sum2_seq(const double *values, size_t n);
 double rgsafemath_sum_k(const double *values, size_t n, size_t k);
@@ -74,8 +98,18 @@ double rgsafemath_dot2_dekker(const double *x, const double *y, size_t n);
 double rgsafemath_dot_k(const double *x, const double *y, size_t n, size_t k);
 
 /* Logical-order reproducible binary64 states (RGO1).
- * Caller owns handles and synchronizes access. Nonempty buffers must be
- * valid for their declared sizes and not overlap handles. */
+ * Caller owns handles and synchronizes access.
+ *
+ * The functions with a status return 0 or one of the codes below, and an error changes neither a
+ * state nor an output:
+ *   INVALID       a handle or a buffer that is NULL or misaligned
+ *   RANGE         a position that is not below the length
+ *   OVERLAP       a position that has a value already, or a state merged with itself
+ *   INCOMPATIBLE  states that differ in stream, length or operation
+ *   INCOMPLETE    a state that lacks values at some positions
+ *   BUFFER        an output that is NULL or shorter than rgsafemath_ordered_wire_size
+ * rgsafemath_ordered_new returns NULL for an unknown operation and for a difference of length 0,
+ * and rgsafemath_ordered_from_wire for bytes that are no state. */
 typedef struct rgsafemath_ordered rgsafemath_ordered_t;
 enum { RGSAFEMATH_ORDERED_SUM = 0, RGSAFEMATH_ORDERED_PRODUCT = 1, RGSAFEMATH_ORDERED_DIFFERENCE = 2 };
 enum {
@@ -94,7 +128,9 @@ size_t rgsafemath_ordered_wire_size(const rgsafemath_ordered_t *state);
 int32_t rgsafemath_ordered_write_wire(const rgsafemath_ordered_t *state, uint8_t *out, size_t n);
 rgsafemath_ordered_t *rgsafemath_ordered_from_wire(const uint8_t *data, size_t n);
 
-/* Compensated dense & sparse linear algebra */
+/* Compensated dense & sparse linear algebra.
+ * out = A x with A[m*k], x[k], out[m], and out = A B with A[m*k], B[k*n], out[m*n]. The matrices
+ * are row-major, or column-major in the functions with _cm. */
 int32_t rgsafemath_gemv_dot2(
     const double *a, size_t m, size_t k, const double *x, double *out);
 int32_t rgsafemath_gemv_dot2_cm(
@@ -104,8 +140,8 @@ int32_t rgsafemath_gemm_dot2(
 int32_t rgsafemath_gemm_dot2_cm(
     const double *a, const double *b, size_t m, size_t k, size_t n, double *out);
 /* C - A*B for finite row-major or column-major (_cm) binary64, rounded once to nearest-even.
- * A[m*k], B[k*n], C[m*n], out[m*n]. No output/input overlap.
- * Zero-length buffers may be NULL. Exact zero is +0. */
+ * A[m*k], B[k*n], C[m*n], out[m*n]. Exact zero is +0. A NaN or an infinity in an input is
+ * RGSAFEMATH_ERR_INVALID_ARG. */
 int32_t rgsafemath_gemm_exact_residual(
     const double *a, const double *b, const double *c,
     size_t m, size_t k, size_t n, double *out);
@@ -114,7 +150,8 @@ int32_t rgsafemath_gemm_exact_residual_cm(
     size_t m, size_t k, size_t n, double *out);
 
 /* Selectable same-bit exact binary64 GEMM (A*B, single nearest-even rounding).
- * Every backend produces bit-identical output for all finite inputs. */
+ * Every backend produces bit-identical output for all finite inputs. Any other input is
+ * RGSAFEMATH_ERR_INVALID_ARG. */
 enum {
     RGSAFEMATH_EXACT_GEMM_AUTO = 0,
     RGSAFEMATH_EXACT_GEMM_BOUNDED_LIMBS = 1,
@@ -140,15 +177,18 @@ enum {
     RGSAFEMATH_CENTER_MEAN_FP64 = 5
 };
 /* Exact i128 product, split as signed high limb and unsigned low limb.
- * out_moduli receives the residue-pass count. */
+ * out_moduli receives the residue-pass count. RGSAFEMATH_ERR_RANGE is a product that can need
+ * more than 128 bits. */
 int32_t rgsafemath_centered_crt_gemm_i64(
     const int64_t *a, const int64_t *b,
     size_t m, size_t k, size_t n, uint32_t mode,
     int64_t *out_hi, uint64_t *out_lo, size_t *out_moduli);
 
-/* Channel-major uint8 residues. Null out_packed and out_moduli query
- * *out_nmod, *out_lattice_exp, and *out_covered. A short buffer returns
- * RGSAFEMATH_ERR_SHAPE after those fields are written. */
+/* Channel-major uint8 residues, *out_nmod channels of m * n bytes. Null out_packed and out_moduli
+ * query *out_nmod, *out_lattice_exp, and *out_covered. The last two pointers may be NULL. A short
+ * buffer returns RGSAFEMATH_ERR_SHAPE after those fields are written. A product that needs more
+ * moduli than there are returns RGSAFEMATH_OK with *out_covered = 0, *out_nmod = 0 and no
+ * residues. */
 int32_t rgsafemath_output_lattice_pack_residues(
     const double *a, const double *b,
     size_t m, size_t k, size_t n, int32_t use_sparse_low_byte,
@@ -159,14 +199,18 @@ int32_t rgsafemath_output_lattice_pack_residues(
  * With any other modulus, both bytes must be below it, as packed residues are. */
 void rgsafemath_output_lattice_mod_add_inplace(
     uint8_t *acc, const uint8_t *rhs, size_t n, uint16_t modulus);
-/* One nearest-even rounding after residues have been reduced. */
+/* One nearest-even rounding after residues have been reduced. The moduli, the channels and the
+ * exponent are those of rgsafemath_output_lattice_pack_residues. */
 int32_t rgsafemath_output_lattice_finalize_from_residues(
     const uint16_t *moduli, size_t nmod, const uint8_t *packed,
     size_t m, size_t n, int32_t lattice_exp, double *out);
 
 /* Sharp Loewner posterior bounds for q = m_rhs - 1 queries.
+ * k_mat[n*n], b_mat[n*m_rhs], x_mat[n*m_rhs], noise_floor[n], k_star_diag[q], and q values for
+ * each output. n = 0 and m_rhs < 2 are RGSAFEMATH_ERR_SHAPE.
  * out_unfinished_mask may be NULL. When set, it receives q bytes under
- * (tau_mu, tau_var): 1 if that query is still unfinished. */
+ * (tau_mu, tau_var): 1 if that query is still unfinished. The two tolerances are then finite and
+ * not negative. */
 int32_t rgsafemath_goal_cert_gp_posterior(
     const double *k_mat, const double *b_mat, const double *x_mat,
     const double *noise_floor, const double *k_star_diag,
@@ -181,7 +225,8 @@ int32_t rgsafemath_goal_cert_gp_posterior_cm(
     double *out_mean_center, double *out_mean_half_width,
     double *out_var_lo, double *out_var_hi, double *out_var_width,
     uint8_t *out_unfinished_mask);
-/* Goal-certified PCG. A bad coarse pivot returns RGSAFEMATH_ERR_PIVOT. */
+/* Goal-certified PCG with the lower triangular factor l_mat[n*n] of a preconditioner. A bad
+ * coarse pivot returns RGSAFEMATH_ERR_PIVOT. *out_converged is 0 if max_rounds are not enough. */
 int32_t rgsafemath_goal_cert_pcg_refine(
     const double *k_mat, const double *sigma2, const double *l_mat,
     const double *b_mat, const double *k_star_star,
@@ -198,6 +243,10 @@ int32_t rgsafemath_goal_cert_pcg_refine_cm(
     double *out_mean_center, double *out_mean_half_width,
     double *out_var_lo, double *out_var_hi, double *out_var_width,
     size_t *out_rounds_used, size_t *out_column_updates, int32_t *out_converged);
+/* R = B - A X for a sparse matrix A of m rows and n_cols columns with nnz entries: indptr[m+1],
+ * indices[nnz], data[nnz], and row-major X[n_cols*rhs_cols], B[m*rhs_cols], out_r[m*rhs_cols].
+ * out_abs receives |A| |X| and may be NULL. indptr that does not rise from 0 to nnz and a column
+ * that A does not have are RGSAFEMATH_ERR_INVALID_ARG. */
 int32_t rgsafemath_csr_dot2_residual(
     const size_t *indptr,
     const size_t *indices,
@@ -231,7 +280,10 @@ int32_t rgsafemath_ozaki2_gemm_cm(
     double *out_val,
     double *out_bound);
 
-/* Exact / SIMD integer Gram matrices for u16 row-major observation matrices */
+/* Exact / SIMD integer Gram matrices for u16 row-major observation matrices.
+ * out_gram[cols*cols] receives the upper triangle and zeros below it, and out_mean[cols] the sum
+ * of each column. rgsafemath_gram_upper_ozaki_ii returns RGSAFEMATH_ERR_RANGE for an entry that
+ * needs more than 64 bits. */
 int32_t rgsafemath_gram_upper_u64(
     const uint16_t *rows, size_t n_rows, size_t cols, uint64_t *out_gram, uint64_t *out_mean);
 int32_t rgsafemath_gram_upper_f64_simd(
@@ -277,6 +329,7 @@ double rgsafemath_phi1_certified(double x);
 double rgsafemath_phi2_certified(double x);
 double rgsafemath_sinpi_certified(double x);
 double rgsafemath_cospi_certified(double x);
+/* The next two functions skip a null pointer, and write nothing if both pointers are the same. */
 void rgsafemath_sincospi(double x, double *s_out, double *c_out);
 void rgsafemath_sinhc_pair(double x, double *sinhc_out, double *e_out);
 double rgsafemath_log_add_exp_certified(double a, double b);
@@ -341,7 +394,8 @@ double rgsafemath_student_t_cdf_certified(double t, double nu);
 double rgsafemath_student_t_quantile_certified(double p, double nu);
 
 /* Batched SIMD slice entry points (v0.4.0, AVX-512F / AVX2+FMA runtime dispatch).
- * rgsafemath_ln_slice returns the bits of rgsafemath_ln_certified. */
+ * rgsafemath_ln_slice returns the bits of rgsafemath_ln_certified.
+ * out may be an input or overlap one. The functions with _parallel return the same bits. */
 int32_t rgsafemath_exp_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_expm1_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_expm1_slice_parallel(const double *xs, double *out, size_t n);
@@ -375,7 +429,8 @@ int32_t rgsafemath_sinpi_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_cospi_slice(const double *xs, double *out, size_t n);
 void rgsafemath_sincospi_slice(const double *xs, size_t n, double *s_out, double *c_out);
 
-/* Rank-invariant bit-exact reproducible superaccumulator (v0.3.0, 552 bytes, MPI-safe POD) */
+/* Rank-invariant bit-exact reproducible superaccumulator (v0.3.0, 552 bytes, MPI-safe POD).
+ * Its memory comes from rgsafemath_repro_acc_init or is a copy of such an accumulator. */
 #define RGSAFEMATH_REPRO_LIMBS 67
 
 typedef struct rgsafemath_repro_acc {
@@ -425,10 +480,10 @@ int32_t rgsafemath_place_local(double *buf, size_t n);
 double rgsafemath_norm2_plain(const double *x, size_t n);
 int32_t rgsafemath_blue_norm2_rows(
     const double *data, size_t rows, size_t cols, double *out);
-/* Certified dot of each row. `out[r]` matches `rgsafemath_dot2` on that row.
- * `x` and `y` may alias. `out` must not overlap either input. */
+/* Certified dot of each row. `out[r]` matches `rgsafemath_dot2` on that row. */
 int32_t rgsafemath_dot2_rows(
     const double *x, const double *y, size_t rows, size_t cols, double *out);
+/* The angle between two vectors in radians. It is NaN for a vector that is zero. */
 double rgsafemath_angle_rad(const double *x, const double *y, size_t n);
 /* Optional angle from plain norms. `rgsafemath_angle_rad` stays the certified default. */
 double rgsafemath_angle_rad_plain(const double *x, const double *y, size_t n);
@@ -442,6 +497,8 @@ int32_t rgsafemath_angle_rad_with_norms(
 double rgsafemath_acute_angle_rad(const double *x, const double *y, size_t n);
 int32_t rgsafemath_acute_angle_rad_with_norms(
     const double *x, const double *y, size_t n, double *angle_out, double *norm_x, double *norm_y);
+/* The min(pa, pb) angles between the spaces of two column-major bases q_a[m*pa] and q_b[m*pb]
+ * with orthonormal columns, in ascending order. */
 int32_t rgsafemath_subspace_angles_rad(
     const double *q_a, const double *q_b, size_t m, size_t pa, size_t pb, double *out_angles);
 double rgsafemath_log1mexp(double a);
@@ -449,18 +506,26 @@ double rgsafemath_log_sinh_positive(double x);
 double rgsafemath_asinc_certified(double x);
 double rgsafemath_asinc_deriv_certified(double x);
 double rgsafemath_fast_acc_sum(const double *xs, size_t n);
+/* -1, 0 or 1. A sum that is NaN has the sign 0. */
 int8_t rgsafemath_exact_sum_sign(const double *xs, size_t n);
+/* A plain sum for each block, and a compensated sum of these. */
 double rgsafemath_fab_sum(const double *xs, size_t n, size_t block_size);
+/* The mean, and the mean square of the distances from it. Both are 0 for n = 0. */
 int32_t rgsafemath_welford_variance_pop(
     const double *xs, size_t n, double *out_mean, double *out_var);
 int32_t rgsafemath_ruiz_equilibrate(
     double *a, size_t m, size_t n, size_t max_iters, double tol, double *out_dr, double *out_dc);
 int32_t rgsafemath_ruiz_equilibrate_cm(
     double *a, size_t m, size_t n, size_t max_iters, double tol, double *out_dr, double *out_dc);
+/* The real roots of a x^2 + b x + c, the smaller one first. RGSAFEMATH_ERR_INVALID_ARG: there is
+ * none, a and b are both 0, or a coefficient is not finite. */
 int32_t rgsafemath_solve_quadratic_real(
     double a, double b, double c, double *out_r1, double *out_r2);
+/* NaN if no triangle has these sides. */
 double rgsafemath_kahan_triangle_area(double a, double b, double c);
+/* A polynomial with the coefficient of the highest power first. */
 double rgsafemath_comp_horner(const double *coeffs, size_t n_coeffs, double x);
+/* The sum of coeffs[k] T_k(x). err_out receives a bound of the error and may be NULL. */
 double rgsafemath_comp_clenshaw(const double *coeffs, size_t n, double x, double *err_out);
 int32_t rgsafemath_robust_complex_div(
     double ar, double ai, double br, double bi, double *out_re, double *out_im);
@@ -470,9 +535,12 @@ size_t rgsafemath_mgs2_reorthogonalize(double *q, size_t m, size_t k);
 
 /* Certified symmetric GEV refinement and equilibrated SPD iterative refinement.
  * A and B are full symmetric n x n (row-major storage; a symmetric matrix has
- * identical bytes in column-major order). Non-output buffers must not alias
- * output buffers; zero-length buffers may be NULL. Nullable bound/stat pointers
- * may be NULL.
+ * identical bytes in column-major order). The outputs of the bounds, of the
+ * largest residual or error and of the iterations may be NULL. x and lambda
+ * hold the start values and receive the results.
+ *
+ * A refinement that ends after max_iters returns RGSAFEMATH_OK. Compare the
+ * largest residual or error with tol.
  *
  * Row-major X and r_out: row i is at x[i * m]. */
 int32_t rgsafemath_sym_gev_exact_residual(
@@ -532,7 +600,7 @@ int32_t rgsafemath_spd_factor_lower(
     const rgsafemath_spd_factor *factor, double *out, int32_t order);
 int32_t rgsafemath_spd_factor_inverse(const rgsafemath_spd_factor *factor, double *out);
 /* Solutions of L x = b, L^T x = b and (A + shift I) x = b for nrhs columns. x may be b. A solution
- * that is not finite is RGSAFEMATH_ERR_INVALID_ARG. */
+ * that is not finite is RGSAFEMATH_ERR_INVALID_ARG, and x holds it. */
 int32_t rgsafemath_spd_factor_forward(
     const rgsafemath_spd_factor *factor, const double *b, double *x, size_t nrhs, int32_t order);
 int32_t rgsafemath_spd_factor_backward(
@@ -557,6 +625,8 @@ typedef struct {
 
 int32_t rgsafemath_hardware_topology(rgsafemath_hardware_topology_t *out);
 void rgsafemath_dispatcher_reset(void);
+/* policy is 0 for the cost model alone, 1 for a lower confidence bound with a finite beta >= 0,
+ * and 2 for Thompson sampling. */
 int32_t rgsafemath_dispatcher_set_policy(int32_t policy, double beta);
 
 
@@ -596,6 +666,12 @@ typedef struct rgsafemath_grid_layout {
     uint64_t tile[3];
 } rgsafemath_grid_layout_t;
 
+/* Values in the storage of a grid with its padding, or 0 for a layout without a meaning. dst of
+ * rgsafemath_grid_from_row_major, src of rgsafemath_grid_to_row_major and both buffers of a stencil
+ * have this length. The row-major array has one value for each component of each cell, and a vector
+ * has three components in two dimensions too. Padding is zero. An index or a cell outside of the
+ * storage and a length that is not the one of the layout are RGSAFEMATH_ERR_INVALID_ARG.
+ * rgsafemath_grid_cell writes three numbers. */
 size_t rgsafemath_grid_scalars(const rgsafemath_grid_layout_t *layout);
 int32_t rgsafemath_grid_index(const rgsafemath_grid_layout_t *layout, uint64_t c0, uint64_t c1, uint64_t c2, uint64_t *out);
 int32_t rgsafemath_grid_cell(const rgsafemath_grid_layout_t *layout, uint64_t d, uint64_t *out);
@@ -666,7 +742,8 @@ int32_t rgsafemath_grid_neighbors_stencil(const rgsafemath_grid_neighbors_t *nb,
  * tier: 0 auto, 1 scalar, 2 SSE2, 3 AVX2, 4 AVX-512, 5 NEON.
  * threads: 0 or 1 runs on the calling thread.
  * prefetch and streaming: nonzero turns those on.
- * share: elements per worker before a split. 0 keeps the built-in floor. */
+ * share: elements per worker before a split. 0 keeps the built-in floor.
+ * An unknown code of the first three is 0, and a tier that this CPU lacks is the widest one. */
 typedef struct rgsafemath_binary128 {
     uint64_t lo;
     uint64_t hi;
@@ -690,6 +767,7 @@ int32_t rgsafemath_binary128_div(const rgsafemath_binary128_t *a, const rgsafema
 int32_t rgsafemath_binary128_sqrt(const rgsafemath_binary128_t *a, rgsafemath_binary128_t *out);
 int32_t rgsafemath_binary128_fma(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
     const rgsafemath_binary128_t *c, rgsafemath_binary128_t *out);
+/* out of a slice function may be an input or overlap one. */
 int32_t rgsafemath_binary128_add_slice(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
     rgsafemath_binary128_t *out, size_t n, const rgsafemath_binary128_opts_t *opts);
 int32_t rgsafemath_binary128_sub_slice(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
@@ -726,12 +804,18 @@ int32_t rgsafemath_binary128_to_f16(const rgsafemath_binary128_t *x, uint16_t *o
 int32_t rgsafemath_binary128_from_bf16(uint16_t bits, rgsafemath_binary128_t *out);
 int32_t rgsafemath_binary128_to_bf16(const rgsafemath_binary128_t *x, uint16_t *out);
 int32_t rgsafemath_binary128_from_i64(int64_t x, rgsafemath_binary128_t *out);
+/* The conversions to integers round to nearest-even. RGSAFEMATH_ERR_RANGE: NaN, or no such integer
+ * in the type. */
 int32_t rgsafemath_binary128_to_i64(const rgsafemath_binary128_t *x, int64_t *out);
 int32_t rgsafemath_binary128_from_u64(uint64_t x, rgsafemath_binary128_t *out);
 int32_t rgsafemath_binary128_to_u64(const rgsafemath_binary128_t *x, uint64_t *out);
 int32_t rgsafemath_binary128_from_i128(uint64_t lo, uint64_t hi, rgsafemath_binary128_t *out);
 int32_t rgsafemath_binary128_to_i128(const rgsafemath_binary128_t *x, uint64_t *lo, uint64_t *hi);
+/* A text that ends with a zero byte and is no number is RGSAFEMATH_ERR_INVALID_ARG. */
 int32_t rgsafemath_binary128_parse(const char *text, rgsafemath_binary128_t *out);
+/* Texts with a zero byte at the end. out_len receives the length without that byte and may be NULL.
+ * buf = NULL with buflen = 0 asks for the length alone. A short buffer is RGSAFEMATH_ERR_SHAPE after
+ * the length is written. */
 int32_t rgsafemath_binary128_format_hex(const rgsafemath_binary128_t *x, char *buf, size_t buflen, size_t *out_len);
 int32_t rgsafemath_binary128_format_decimal(const rgsafemath_binary128_t *x, char *buf, size_t buflen, size_t *out_len);
 

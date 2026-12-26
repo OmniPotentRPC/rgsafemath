@@ -2883,13 +2883,20 @@ pub unsafe extern "C" fn rgsafemath_spd_solve_refine_cm(
             optional_span(out_iters, 1)?,
         ];
         separate(&outputs, &[])?;
-        let mut refined = unsafe { view(x, nm) }?.to_vec();
         let (a, b) = unsafe { (view(a, nn)?, view(b, nm)?) };
-        let (iters, backward) =
-            rgsafemath_core::spd_solve_refine_colmajor(a, b, &mut refined, n, nrhs, max_iters, tol)
-                .map_err(gev_status)?;
+        let mut solution = vec![0.0; nm];
+        let (iters, backward) = rgsafemath_core::spd_solve_refine_colmajor(
+            a,
+            b,
+            &mut solution,
+            n,
+            nrhs,
+            max_iters,
+            tol,
+        )
+        .map_err(gev_status)?;
         unsafe {
-            store(x, &refined)?;
+            store(x, &solution)?;
             store_optional(out_max_bwd_err, &[backward])?;
             store_optional(out_iters, &[iters])
         }

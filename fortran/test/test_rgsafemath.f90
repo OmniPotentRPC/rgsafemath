@@ -158,6 +158,41 @@ program test_rgsafemath
     end if
   end do
 
+  if (abs(sin_certified(0.5_wp) - sin(0.5_wp)) > 1.0e-15_wp &
+      .or. abs(cos_certified(0.5_wp) - cos(0.5_wp)) > 1.0e-15_wp &
+      .or. abs(tan_certified(0.5_wp) - tan(0.5_wp)) > 1.0e-15_wp) then
+    error stop "circular functions failed"
+  end if
+  if (abs(sinh_certified(0.5_wp) - sinh(0.5_wp)) > 1.0e-15_wp &
+      .or. abs(cosh_certified(0.5_wp) - cosh(0.5_wp)) > 1.0e-15_wp &
+      .or. abs(tanh_certified(0.5_wp) - tanh(0.5_wp)) > 1.0e-15_wp) then
+    error stop "hyperbolic functions failed"
+  end if
+  if (abs(asinh_certified(0.5_wp) - asinh(0.5_wp)) > 1.0e-15_wp &
+      .or. abs(acosh_certified(1.5_wp) - acosh(1.5_wp)) > 1.0e-15_wp &
+      .or. abs(atanh_certified(0.5_wp) - atanh(0.5_wp)) > 1.0e-15_wp) then
+    error stop "inverse hyperbolic functions failed"
+  end if
+  if (abs(pow_certified(2.0_wp, 10.0_wp) - 1024.0_wp) > 0.0_wp &
+      .or. abs(hypot_certified(3.0_wp, 4.0_wp) - 5.0_wp) > 0.0_wp &
+      .or. abs(cbrt_certified(-27.0_wp) + 3.0_wp) > 0.0_wp) then
+    error stop "pow, hypot or cbrt failed"
+  end if
+  call sincos_certified_slice(v_in, v_out1, v_out2)
+  do idx = 1, 9
+    call sincos_certified(v_in(idx), sp, cp)
+    if (abs(v_out1(idx) - sp) > 0.0_wp .or. abs(v_out2(idx) - cp) > 0.0_wp) then
+      error stop "sincos_certified_slice failed"
+    end if
+  end do
+  call sinhcosh_certified_slice(v_in, v_out1, v_out2)
+  do idx = 1, 9
+    call sinhcosh_certified(v_in(idx), sp, cp)
+    if (abs(v_out1(idx) - sp) > 0.0_wp .or. abs(v_out2(idx) - cp) > 0.0_wp) then
+      error stop "sinhcosh_certified_slice failed"
+    end if
+  end do
+
   call exp_certified_slice(v_in, v_out1)
   do idx = 1, 9
     if (abs(v_out1(idx) - exp_certified(v_in(idx))) > 1.0e-15_wp * max(1.0_wp, exp(v_in(idx)))) then

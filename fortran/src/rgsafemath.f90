@@ -18,6 +18,9 @@ module rgsafemath
   public :: lambert_w0_certified, lambert_wm1_certified
   public :: phi1_certified, phi2_certified, sinpi_certified, cospi_certified
   public :: sincospi_certified, sinhc_pair_certified
+  public :: sin_certified, cos_certified, tan_certified, sinh_certified, cosh_certified
+  public :: tanh_certified, asinh_certified, acosh_certified, atanh_certified, cbrt_certified
+  public :: pow_certified, hypot_certified, sincos_certified, sinhcosh_certified
   public :: log_add_exp_certified, log_sum_exp_certified
   public :: exp_certified_slice, ln_certified_slice, ln_fast_slice, erfcx_certified_slice, erfcx_deriv_slice
   public :: expm1_certified_slice, ln1p_certified_slice, atan_certified_slice, atan2_certified_slice
@@ -28,6 +31,8 @@ module rgsafemath
   public :: erfcx_deriv_certified_slice
   public :: phi1_certified_slice, phi2_certified_slice
   public :: sinpi_certified_slice, cospi_certified_slice, sincospi_certified_slice
+  public :: sin_certified_slice, cos_certified_slice, sinh_certified_slice, cosh_certified_slice
+  public :: tanh_certified_slice, sincos_certified_slice, sinhcosh_certified_slice
   public :: repro_sum, repro_dot, fast_acc_sum, fab_sum
   public :: blue_norm2, safe_givens, solve_quadratic_real
   public :: comp_horner, comp_clenshaw
@@ -230,6 +235,78 @@ contains
     real(wp), intent(in) :: x
     real(wp), intent(out) :: sinhc_out, e_out
     call rgsafemath_sinhc_pair(x, sinhc_out, e_out)
+  end subroutine
+
+  real(wp) function sin_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_sin_certified(x)
+  end function
+
+  real(wp) function cos_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_cos_certified(x)
+  end function
+
+  real(wp) function tan_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_tan_certified(x)
+  end function
+
+  real(wp) function sinh_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_sinh_certified(x)
+  end function
+
+  real(wp) function cosh_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_cosh_certified(x)
+  end function
+
+  real(wp) function tanh_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_tanh_certified(x)
+  end function
+
+  real(wp) function asinh_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_asinh_certified(x)
+  end function
+
+  real(wp) function acosh_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_acosh_certified(x)
+  end function
+
+  real(wp) function atanh_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_atanh_certified(x)
+  end function
+
+  real(wp) function cbrt_certified(x) result(r)
+    real(wp), intent(in) :: x
+    r = rgsafemath_cbrt_certified(x)
+  end function
+
+  real(wp) function pow_certified(x, y) result(r)
+    real(wp), intent(in) :: x, y
+    r = rgsafemath_pow_certified(x, y)
+  end function
+
+  real(wp) function hypot_certified(x, y) result(r)
+    real(wp), intent(in) :: x, y
+    r = rgsafemath_hypot_certified(x, y)
+  end function
+
+  subroutine sincos_certified(x, s_out, c_out)
+    real(wp), intent(in) :: x
+    real(wp), intent(out) :: s_out, c_out
+    call rgsafemath_sincos(x, s_out, c_out)
+  end subroutine
+
+  subroutine sinhcosh_certified(x, s_out, c_out)
+    real(wp), intent(in) :: x
+    real(wp), intent(out) :: s_out, c_out
+    call rgsafemath_sinhcosh(x, s_out, c_out)
   end subroutine
 
   subroutine exp_certified_slice(xs, out_y, ierr)
@@ -539,6 +616,96 @@ contains
     n = min(size(xs), size(s_out), size(c_out))
     if (n > 0) then
       call rgsafemath_sincospi_slice(xs, int(n, c_size_t), s_out, c_out)
+    end if
+  end subroutine
+
+  subroutine sin_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    integer :: n
+    n = min(size(xs), size(out_y))
+    rc = 0_c_int32_t
+    if (n > 0) then
+      rc = rgsafemath_sin_slice(xs, out_y, int(n, c_size_t))
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine cos_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    integer :: n
+    n = min(size(xs), size(out_y))
+    rc = 0_c_int32_t
+    if (n > 0) then
+      rc = rgsafemath_cos_slice(xs, out_y, int(n, c_size_t))
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine sinh_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    integer :: n
+    n = min(size(xs), size(out_y))
+    rc = 0_c_int32_t
+    if (n > 0) then
+      rc = rgsafemath_sinh_slice(xs, out_y, int(n, c_size_t))
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine cosh_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    integer :: n
+    n = min(size(xs), size(out_y))
+    rc = 0_c_int32_t
+    if (n > 0) then
+      rc = rgsafemath_cosh_slice(xs, out_y, int(n, c_size_t))
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine tanh_certified_slice(xs, out_y, ierr)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: out_y(:)
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    integer :: n
+    n = min(size(xs), size(out_y))
+    rc = 0_c_int32_t
+    if (n > 0) then
+      rc = rgsafemath_tanh_slice(xs, out_y, int(n, c_size_t))
+    end if
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine sincos_certified_slice(xs, s_out, c_out)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: s_out(:), c_out(:)
+    integer :: n
+    n = min(size(xs), size(s_out), size(c_out))
+    if (n > 0) then
+      call rgsafemath_sincos_slice(xs, int(n, c_size_t), s_out, c_out)
+    end if
+  end subroutine
+
+  subroutine sinhcosh_certified_slice(xs, s_out, c_out)
+    real(wp), intent(in) :: xs(:)
+    real(wp), intent(out) :: s_out(:), c_out(:)
+    integer :: n
+    n = min(size(xs), size(s_out), size(c_out))
+    if (n > 0) then
+      call rgsafemath_sinhcosh_slice(xs, int(n, c_size_t), s_out, c_out)
     end if
   end subroutine
 

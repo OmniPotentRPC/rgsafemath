@@ -160,6 +160,11 @@ def test_batched_certified_slices():
         (sm.phi2_certified_slice, sm.phi2_certified),
         (sm.sinpi_certified_slice, sm.sinpi_certified),
         (sm.cospi_certified_slice, sm.cospi_certified),
+        (sm.sin_certified_slice, sm.sin_certified),
+        (sm.cos_certified_slice, sm.cos_certified),
+        (sm.sinh_certified_slice, sm.sinh_certified),
+        (sm.cosh_certified_slice, sm.cosh_certified),
+        (sm.tanh_certified_slice, sm.tanh_certified),
     ]
     empty = np.array([], dtype=np.float64)
     for slice_fn, scalar_fn in pairs:
@@ -219,6 +224,28 @@ def test_erfcx_deriv_slice():
     np.testing.assert_array_equal(sm.erfcx_deriv_slice(xs[1], np.full(3, np.nan)), got[1])
     with pytest.raises(ValueError, match="equal shapes"):
         sm.erfcx_deriv_slice(xs, ys[0])
+
+
+def test_circular_and_hyperbolic_functions():
+    for name in ("sin", "cos", "tan", "sinh", "cosh", "tanh", "asinh", "atanh", "cbrt"):
+        kernel, reference = getattr(sm, f"{name}_certified"), getattr(math, name)
+        for x in (-0.75, 0.0, 1e-9, 0.5):
+            assert abs(kernel(x) - reference(x)) <= 2 * math.ulp(reference(x))
+    assert abs(sm.acosh_certified(1.5) - math.acosh(1.5)) < 1e-15
+    assert sm.sin_certified(math.pi) == 1.2246467991473532e-16
+    assert sm.pow_certified(-2.0, 3.0) == -8.0
+    assert sm.hypot_certified(3e200, 4e200) == 5e200
+    assert sm.cbrt_certified(-27.0) == -3.0
+
+    xs = np.array([[0.0, 0.5, -3.0], [2.0, 1e-8, 7.0]])
+    for pair, first, second in (
+        ("sincos", "sin", "cos"),
+        ("sinhcosh", "sinh", "cosh"),
+    ):
+        got = getattr(sm, f"{pair}_certified_slice")(xs)
+        for values, name in zip(got, (first, second), strict=True):
+            np.testing.assert_array_equal(values, getattr(sm, f"{name}_certified_slice")(xs))
+        assert getattr(sm, f"{pair}_certified")(0.5) == tuple(v[0, 1] for v in got)
 
 
 def test_sincospi_and_sinhc_pair():

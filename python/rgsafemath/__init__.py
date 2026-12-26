@@ -42,6 +42,27 @@ from ._rgsafemath import (
     py_comp_horner,
     py_cospi_certified,
     py_cospi_certified_slice,
+    py_sin_certified,
+    py_cos_certified,
+    py_tan_certified,
+    py_sinh_certified,
+    py_cosh_certified,
+    py_tanh_certified,
+    py_asinh_certified,
+    py_acosh_certified,
+    py_atanh_certified,
+    py_cbrt_certified,
+    py_pow_certified,
+    py_hypot_certified,
+    py_sincos_certified,
+    py_sinhcosh_certified,
+    py_sin_certified_slice,
+    py_cos_certified_slice,
+    py_sinh_certified_slice,
+    py_cosh_certified_slice,
+    py_tanh_certified_slice,
+    py_sincos_certified_slice,
+    py_sinhcosh_certified_slice,
     py_csr_dot2_residual,
     py_dispatcher_reset,
     py_dispatcher_set_policy,
@@ -570,6 +591,12 @@ def _preserve_shape(kernel, xs: ArrayLike) -> NDArray[np.float64]:
     return out.reshape(arr.shape)
 
 
+def _preserve_pair_shape(kernel, xs: ArrayLike) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    arr = np.asarray(xs, dtype=np.float64)
+    first, second = kernel(np.ascontiguousarray(arr.reshape(-1)))
+    return first.reshape(arr.shape), second.reshape(arr.shape)
+
+
 def exp_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
     """Batched certified exp. The result keeps ``xs.shape``."""
     return _preserve_shape(py_exp_certified_slice, xs)
@@ -626,14 +653,121 @@ def sincospi_certified_slice(
     xs: ArrayLike,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Batched ``(sin(pi x), cos(pi x))`` with the input shape preserved."""
-    arr = np.asarray(xs, dtype=np.float64)
-    s_out, c_out = py_sincospi_certified_slice(np.ascontiguousarray(arr.reshape(-1)))
-    return s_out.reshape(arr.shape), c_out.reshape(arr.shape)
+    return _preserve_pair_shape(py_sincospi_certified_slice, xs)
 
 
 def sinhc_pair_certified(x: float) -> tuple[float, float]:
     """Certified ``(sinh(x) / x, (x * cosh(x) - sinh(x)) / x**3)``."""
     return py_sinhc_pair_certified(float(x))
+
+
+def sin_certified(x: float) -> float:
+    """Sine of an angle in radians."""
+    return py_sin_certified(float(x))
+
+
+def cos_certified(x: float) -> float:
+    """Cosine of an angle in radians."""
+    return py_cos_certified(float(x))
+
+
+def tan_certified(x: float) -> float:
+    """Tangent of an angle in radians."""
+    return py_tan_certified(float(x))
+
+
+def sinh_certified(x: float) -> float:
+    """Hyperbolic sine."""
+    return py_sinh_certified(float(x))
+
+
+def cosh_certified(x: float) -> float:
+    """Hyperbolic cosine."""
+    return py_cosh_certified(float(x))
+
+
+def tanh_certified(x: float) -> float:
+    """Hyperbolic tangent."""
+    return py_tanh_certified(float(x))
+
+
+def asinh_certified(x: float) -> float:
+    """Inverse hyperbolic sine."""
+    return py_asinh_certified(float(x))
+
+
+def acosh_certified(x: float) -> float:
+    """Inverse hyperbolic cosine, NaN below 1."""
+    return py_acosh_certified(float(x))
+
+
+def atanh_certified(x: float) -> float:
+    """Inverse hyperbolic tangent, infinite at -1 and 1 and NaN beyond."""
+    return py_atanh_certified(float(x))
+
+
+def cbrt_certified(x: float) -> float:
+    """Cube root."""
+    return py_cbrt_certified(float(x))
+
+
+def pow_certified(x: float, y: float) -> float:
+    """``x**y`` with the special cases of C99."""
+    return py_pow_certified(float(x), float(y))
+
+
+def hypot_certified(x: float, y: float) -> float:
+    """``sqrt(x**2 + y**2)`` without overflow or underflow on the way."""
+    return py_hypot_certified(float(x), float(y))
+
+
+def sincos_certified(x: float) -> tuple[float, float]:
+    """``(sin(x), cos(x))`` from one argument reduction."""
+    return py_sincos_certified(float(x))
+
+
+def sinhcosh_certified(x: float) -> tuple[float, float]:
+    """``(sinh(x), cosh(x))`` from one exponential."""
+    return py_sinhcosh_certified(float(x))
+
+
+def sin_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched :func:`sin_certified`. The result keeps ``xs.shape``."""
+    return _preserve_shape(py_sin_certified_slice, xs)
+
+
+def cos_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched :func:`cos_certified`. The result keeps ``xs.shape``."""
+    return _preserve_shape(py_cos_certified_slice, xs)
+
+
+def sinh_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched :func:`sinh_certified`. The result keeps ``xs.shape``."""
+    return _preserve_shape(py_sinh_certified_slice, xs)
+
+
+def cosh_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched :func:`cosh_certified`. The result keeps ``xs.shape``."""
+    return _preserve_shape(py_cosh_certified_slice, xs)
+
+
+def tanh_certified_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """Batched :func:`tanh_certified`. The result keeps ``xs.shape``."""
+    return _preserve_shape(py_tanh_certified_slice, xs)
+
+
+def sincos_certified_slice(
+    xs: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Batched :func:`sincos_certified`. Both results keep ``xs.shape``."""
+    return _preserve_pair_shape(py_sincos_certified_slice, xs)
+
+
+def sinhcosh_certified_slice(
+    xs: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Batched :func:`sinhcosh_certified`. Both results keep ``xs.shape``."""
+    return _preserve_pair_shape(py_sinhcosh_certified_slice, xs)
 
 
 def ldexp_f64(x: float, exp: int) -> float:
@@ -1055,6 +1189,27 @@ __all__ = [
     "comp_horner",
     "cospi_certified",
     "cospi_certified_slice",
+    "sin_certified",
+    "cos_certified",
+    "tan_certified",
+    "sinh_certified",
+    "cosh_certified",
+    "tanh_certified",
+    "asinh_certified",
+    "acosh_certified",
+    "atanh_certified",
+    "cbrt_certified",
+    "pow_certified",
+    "hypot_certified",
+    "sincos_certified",
+    "sinhcosh_certified",
+    "sin_certified_slice",
+    "cos_certified_slice",
+    "sinh_certified_slice",
+    "cosh_certified_slice",
+    "tanh_certified_slice",
+    "sincos_certified_slice",
+    "sinhcosh_certified_slice",
     "csr_dot2_residual",
     "dispatcher_reset",
     "dispatcher_set_policy",

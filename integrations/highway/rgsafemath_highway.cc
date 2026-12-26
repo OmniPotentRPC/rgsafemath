@@ -28,11 +28,15 @@ namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
+// Only a native-FMA target calls this conversion.
+// A baseline target would otherwise reject it as an unneeded internal declaration.
+#if HWY_NATIVE_FMA
 static inline double bits_to_f64(uint64_t b) {
   double d;
   std::memcpy(&d, &b, sizeof(d));
   return d;
 }
+#endif
 
 template <class D>
 HWY_INLINE void TwoSumV(D /*d*/, hn::Vec<D> a, hn::Vec<D> b, hn::Vec<D> &s,
@@ -122,6 +126,8 @@ HWY_INLINE void DDDivV(D d, hn::Vec<D> a_hi, hn::Vec<D> a_lo, hn::Vec<D> b_hi,
 }
 
 // One Horner step in double-double: (hi + lo) = (hi + lo) * y + c.
+// Only a native-FMA target instantiates it, and its body calls bits_to_f64.
+#if HWY_NATIVE_FMA
 template <class D>
 HWY_INLINE void DDHornerV(D d, hn::Vec<D> y_hi, hn::Vec<D> y_lo,
                           const uint64_t c[2], hn::Vec<D> &hi, hn::Vec<D> &lo) {
@@ -130,12 +136,29 @@ HWY_INLINE void DDHornerV(D d, hn::Vec<D> y_hi, hn::Vec<D> y_lo,
   DDAddV(d, p_hi, p_lo, hn::Set(d, bits_to_f64(c[0])),
          hn::Set(d, bits_to_f64(c[1])), hi, lo);
 }
+#endif
 
 static inline void ScalarTwoSum(double a, double b, double &s, double &e) {
   s = a + b;
   double bb = s - a;
   e = (a - (s - bb)) + (b - bb);
 }
+
+// `sum + comp`. Where a term or a running sum overflowed, the C ABI function returns the exact
+// sum, rounded once.
+static inline double FinishSum(double sum, double comp, const double *xs, size_t n) {
+  const double value = sum + comp;
+  return std::isfinite(value) ? value : rgsafemath_sum2(xs, n);
+}
+
+// Dot2Impl calls this only on a native-FMA target.
+#if HWY_NATIVE_FMA
+static inline double FinishDot(double sum, double comp, const double *x, const double *y,
+                               size_t n) {
+  const double value = sum + comp;
+  return std::isfinite(value) ? value : rgsafemath_dot2(x, y, n);
+}
+#endif
 
 static inline void ScalarMergeSum2(double &s0, double &c0, double s1, double c1) {
   double ts, te;
@@ -237,7 +260,7 @@ double Sum2Impl(const double *xs, size_t n) {
       sum = ts;
       comp += te;
     }
-    return sum + comp;
+    return FinishSum(sum, comp, xs, n);
   }
 
   const size_t g8 = 8 / N;
@@ -259,7 +282,7 @@ double Sum2Impl(const double *xs, size_t n) {
     sum = ts;
     comp += te;
   }
-  return sum + comp;
+  return FinishSum(sum, comp, xs, n);
 }
 
 double Dot2Impl(const double *x, const double *y, size_t n) {
@@ -322,7 +345,7 @@ double Dot2Impl(const double *x, const double *y, size_t n) {
       sum = ts;
       comp += te + pr.lo;
     }
-    return sum + comp;
+    return FinishDot(sum, comp, x, y, n);
   }
 
   const size_t g8 = 8 / N;
@@ -347,7 +370,7 @@ double Dot2Impl(const double *x, const double *y, size_t n) {
     sum = ts;
     comp += te + pr.lo;
   }
-  return sum + comp;
+  return FinishDot(sum, comp, x, y, n);
 #endif
 }
 
@@ -355,6 +378,9 @@ double Dot2Impl(const double *x, const double *y, size_t n) {
 // 2. erfcx: one Mobius (11,11) rational, with the bits of rgsafemath_erfcx_slice
 // ----------------------------------------------------------------------------
 
+// Only a native-FMA target reads these coefficients.
+// A baseline target would otherwise reject the tables as unused constants.
+#if HWY_NATIVE_FMA
 static constexpr uint64_t kErfcxP[12][2] = {
     {0x3ff12f21ddd9f5e2ULL, 0xbc9961e615856590ULL},
     {0xbfd4d78e7808ec33ULL, 0x3c7ab8857804faf4ULL},
@@ -384,6 +410,7 @@ static constexpr uint64_t kErfcxQ[12][2] = {
     {0x3f11180094a59aa7ULL, 0x3baac5dba45d3d18ULL},
     {0x3ecdfbc5cb96c8e3ULL, 0xbb0cf2b07b276f5dULL},
 };
+#endif
 
 void ErfcxSliceImpl(const double *xs, double *out, size_t n) {
 #if !HWY_NATIVE_FMA
@@ -454,6 +481,8 @@ void ErfcxSliceImpl(const double *xs, double *out, size_t n) {
 //    rgsafemath_exp_slice
 // ----------------------------------------------------------------------------
 
+// Only a native-FMA target reads these table bits.
+#if HWY_NATIVE_FMA
 static constexpr uint64_t kExp2Hi[32] = {
     0x3ff0000000000000ULL, 0x3ff059b0d3158574ULL, 0x3ff0b5586cf9890fULL,
     0x3ff11301d0125b51ULL, 0x3ff172b83c7d517bULL, 0x3ff1d4873168b9aaULL,
@@ -478,6 +507,7 @@ static constexpr uint64_t kExp2Lo[32] = {
     0x3c97a1cd345dcc81ULL, 0xbc75584f7e54ac3bULL, 0x3c811065895048ddULL, 0x3c7503cbd1e949dbULL,
     0x3c82ed02d75b3707ULL, 0xbc91a5cd4f184b5cULL, 0xbc9e9c23179c2893ULL, 0x3c99d3e12dd8a18bULL
 };
+#endif
 
 void ExpSliceImpl(const double *xs, double *out, size_t n) {
 #if !HWY_NATIVE_FMA
@@ -605,6 +635,8 @@ HWY_INLINE void FmaWithErrorV(D /*d*/, hn::Vec<D> x, hn::Vec<D> y,
   e = hn::MulAdd(x, y, hn::Sub(c, s));
 }
 
+// Only a native-FMA target instantiates these helpers, and both call bits_to_f64.
+#if HWY_NATIVE_FMA
 // c[0] + c[2] y + ... + c[8] y^4.
 template <class D>
 HWY_INLINE hn::Vec<D> EverySecondV(D d, hn::Vec<D> y, const uint64_t *c) {
@@ -629,6 +661,7 @@ HWY_INLINE hn::Vec<D> PhiSmallV(D d, hn::Vec<D> x, const PhiCoefficients &k) {
       hn::MulAdd(x2, p, hn::Add(s_err, hn::Set(d, bits_to_f64(k.c1_lo))));
   return hn::Add(r, hn::MulAdd(x, s_lo, r_err));
 }
+#endif
 
 // A vector with an element outside [-1/2, 1/2] goes to `scalar`, element by
 // element.

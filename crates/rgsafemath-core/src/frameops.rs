@@ -17,23 +17,24 @@
 //!
 //! Sums, means, centroids, covariances and kinetic energies keep what their additions and
 //! products round away. The result is about as good as one computed in twice the precision
-//! and rounded at the end (Ogita, Rump and Oishi, SIAM J. Sci. Comput. 26, 2005). A term
-//! that is not finite makes such a result NaN, unless the function says otherwise.
+//! and rounded at the end (Ogita, Rump and Oishi, SIAM J. Sci. Comput. 26, 2005). Where such
+//! a sum or a term of it overflows, the exact sum takes its place, so the result is infinite
+//! only if that sum is.
 //!
 //! The functions with `exact` in their name return the exact value, correctly rounded, which
 //! does not depend on the order of the rows either. They run the same sums together with a
 //! bound of the error that is left. If the bound cannot settle the last bit, [`ReproAcc`]
-//! adds the terms without any error. No product may overflow, and bits below `2^-1074` do
-//! not count.
+//! adds the terms without any error. Bits below `2^-1074` do not count.
 
 use core::cell::LazyCell;
 
-use crate::eft::two_prod_fma;
+use crate::eft::{finish_sum, two_prod_fma};
 use crate::lanes::Lanes;
 use crate::lanes::packed::{Eight, Four, Job, dispatch};
 use crate::lanes::sum::{Acc, ONE_BY_ONE, left_out, per_lane, sum, underflow};
 use crate::repro::{ReproAcc, repro_sum};
 use crate::siam::{frexp_exp, ldexp_f64, sqrt_f64};
+use crate::wide_sum::{exact_sum_of, exact_sum_scaled};
 
 mod align;
 
@@ -60,14 +61,32 @@ fn add_lanes<E: Eight>(x: E) -> f64 {
 /// Compensated sum.
 #[must_use]
 pub fn frame_sum(x: &[f64]) -> f64 {
-    sum::<false>(x).value()
+    let (sum, errors) = sum::<false>(x).parts();
+    finish_sum(sum, errors, x)
 }
 
-/// Mean by a compensated sum. If the sum is not finite, the result is the infinity or NaN of
-/// plain arithmetic. The mean of no numbers is NaN.
+/// Mean by a compensated sum. The mean of finite numbers is finite, also where their sum is not.
+/// The mean of no numbers is NaN.
 #[must_use]
 pub fn frame_mean(x: &[f64]) -> f64 {
-    sum::<false>(x).value_or_plain() / count(x.len())
+    mean(sum::<false>(x).value(), x)
+}
+
+/// `sum / x.len()` for the sum of `x`.
+#[inline(always)]
+fn mean(sum: f64, x: &[f64]) -> f64 {
+    #[cold]
+    #[inline(never)]
+    fn scaled(x: &[f64]) -> f64 {
+        const DOWN: i32 = -64;
+        let sum = exact_sum_scaled(x.iter().map(|&x| [x, 1.0, 1.0]), DOWN);
+        ldexp_f64(sum / count(x.len()), -DOWN)
+    }
+    if sum.is_finite() {
+        sum / count(x.len())
+    } else {
+        scaled(x)
+    }
 }
 
 /// The exact sum, correctly rounded. This is [`repro_sum`].
@@ -79,7 +98,7 @@ pub fn frame_exact_sum(x: &[f64]) -> f64 {
 /// The exact sum, correctly rounded, over the count.
 #[must_use]
 pub fn frame_exact_mean(x: &[f64]) -> f64 {
-    frame_exact_sum(x) / count(x.len())
+    mean(frame_exact_sum(x), x)
 }
 
 /// `sum_i w_i r_i`.
@@ -162,7 +181,44 @@ impl Job for Centroid<'_, true> {
 #[must_use]
 pub fn frame_centroid(r: &[Row], w: &[f64]) -> Row {
     assert_eq!(r.len(), w.len(), "frame_centroid: slice lengths differ");
-    dispatch(Centroid::<false> { r, w })
+    let sums = dispatch(Centroid::<false> { r, w });
+    finite_or_exact([sums], |_, k| {
+        exact_sum_of(r.iter().zip(w).map(|(r, &w)| [w, r[k], 1.0]))
+    })[0]
+}
+
+/// `sums`, with `exact` of its row and column in place of an entry that is not finite. A term or
+/// a running sum may have overflowed on the way, and a row with the weight zero in the last block
+/// may have turned an infinity into a NaN.
+#[inline(always)]
+fn finite_or_exact<const N: usize>(
+    sums: [[f64; 3]; N],
+    exact: impl Fn(usize, usize) -> f64,
+) -> [[f64; 3]; N] {
+    #[cold]
+    #[inline(never)]
+    fn replace<const N: usize>(
+        mut sums: [[f64; 3]; N],
+        exact: impl Fn(usize, usize) -> f64,
+    ) -> [[f64; 3]; N] {
+        for (j, row) in sums.iter_mut().enumerate() {
+            for (k, sum) in row.iter_mut().enumerate() {
+                if !sum.is_finite() {
+                    *sum = exact(j, k);
+                }
+            }
+        }
+        sums
+    }
+    // This total may overflow where no entry does. No entry changes then.
+    let total = sums
+        .iter()
+        .fold(0.0, |total, [x, y, z]| total + (x + y + z));
+    if total.is_finite() {
+        sums
+    } else {
+        replace(sums, exact)
+    }
 }
 
 /// The exact centroid `sum_i w_i r_i`, correctly rounded.
@@ -351,7 +407,22 @@ pub fn frame_covariance(a: &[Row], b: &[Row], w: &[f64]) -> [[f64; 3]; 3] {
         "frame_covariance: slice lengths differ"
     );
     let centers = [[0.0; 3]; 2];
-    dispatch(Covariance::<false, false> { a, b, w, centers })
+    let sums = dispatch(Covariance::<false, false> { a, b, w, centers });
+    finite_or_exact(sums, |j, k| exact_covariance(a, b, w, [0.0; 2], j, k))
+}
+
+/// The exact entry `j k` of the covariance, rounded once, with the entries `j` and `k` of the
+/// two centers.
+fn exact_covariance(
+    a: &[Row],
+    b: &[Row],
+    w: &[f64],
+    [ca, cb]: [f64; 2],
+    j: usize,
+    k: usize,
+) -> f64 {
+    let rows = a.iter().zip(b).zip(w);
+    exact_sum_of(rows.map(|((a, b), &w)| [w, a[j] - ca, b[k] - cb]))
 }
 
 /// Weighted covariance `H[j][k] = sum_i w_i (a_i[j] - ca[j]) (b_i[k] - cb[k])`. The
@@ -374,7 +445,8 @@ pub fn frame_centered_covariance(
         "frame_centered_covariance: slice lengths differ"
     );
     let centers = [ca, cb];
-    dispatch(Covariance::<true, false> { a, b, w, centers })
+    let sums = dispatch(Covariance::<true, false> { a, b, w, centers });
+    finite_or_exact(sums, |j, k| exact_covariance(a, b, w, [ca[j], cb[k]], j, k))
 }
 
 /// The exact covariance `H[j][k] = sum_i w_i a_i[j] b_i[k]`, correctly rounded.
@@ -534,8 +606,6 @@ impl<const CERT: bool> Job for SignedKinetic<'_, CERT> {
 /// exact value. Four and eight rows go through plain arithmetic, which is as good for so few
 /// terms and faster. With a negative mass the errors of the squares count as well.
 ///
-/// A sum that leaves the range of binary64 is that of plain arithmetic.
-///
 /// # Panics
 /// If the slices differ in length.
 #[must_use]
@@ -548,15 +618,21 @@ pub fn frame_kinetic(m: &[f64], v: &[Row]) -> f64 {
     if twice.is_finite() {
         0.5 * twice
     } else {
-        plain_kinetic(m, v)
+        large_kinetic(m, v)
     }
 }
 
+/// [`frame_kinetic`] where twice the energy, or a part of it, overflows.
 #[cold]
 #[inline(never)]
-fn plain_kinetic(m: &[f64], v: &[Row]) -> f64 {
+fn large_kinetic(m: &[f64], v: &[Row]) -> f64 {
     let terms = m.iter().zip(v).map(|(&m, &v)| twice_energy(0.5 * m, v));
-    terms.fold(0.0, |sum, term| sum + term)
+    let plain = terms.fold(0.0, |sum, term| sum + term);
+    if plain.is_finite() {
+        return plain;
+    }
+    let terms = m.iter().zip(v).flat_map(|(&m, v)| v.map(|v| [m, v, v]));
+    exact_sum_scaled(terms, -1)
 }
 
 /// The exact kinetic energy `sum_i 0.5 m_i |v_i|^2`, correctly rounded.
@@ -877,6 +953,13 @@ fn settle_open<const F: usize>(
 ) -> f64 {
     if !(sum.is_zero() && is_zero()) {
         let sum = exact_sum_of_products(n, term);
+        if !sum.is_finite() {
+            // The parts of a product that overflows are no numbers.
+            return exact_sum_of((0..n).map(|i| {
+                let factors = term(i);
+                core::array::from_fn(|k| factors.get(k).copied().unwrap_or(1.0))
+            }));
+        }
         if sum != 0.0 {
             return sum;
         }
@@ -1384,6 +1467,36 @@ mod tests {
         }
     }
 
+    /// Every row, also one that two blocks load, with an infinity and with a product that
+    /// overflows.
+    #[test]
+    fn a_centroid_and_a_covariance_that_are_not_finite_are_those_of_plain_arithmetic() {
+        let inf = f64::INFINITY;
+        let same = |x: f64, y: f64| x == y || (x.is_nan() && y.is_nan());
+        for n in 1..40 {
+            let ones = vec![[1.0; 3]; n];
+            for i in 0..n {
+                for (value, weight) in [(inf, 1.0), (-inf, 2.0), (f64::MAX, 4.0), (inf, 0.0)] {
+                    let (mut r, mut w) = (ones.clone(), vec![1.0; n]);
+                    (r[i][1], w[i]) = (value, weight);
+                    let want = value * weight;
+                    let c = frame_centroid(&r, &w);
+                    let finite = (n - 1) as f64 + weight;
+                    assert_eq!([c[0], c[2]], [finite; 2], "row {i} of {n}");
+                    assert!(same(c[1], want), "row {i} of {n}");
+                    let zero = [0.0; 3];
+                    for h in [
+                        frame_covariance(&r, &ones, &w),
+                        frame_centered_covariance(&r, &ones, &w, zero, zero),
+                    ] {
+                        assert_eq!([h[0], h[2]], [[finite; 3]; 2], "row {i} of {n}");
+                        assert!(h[1].iter().all(|&h| same(h, want)), "row {i} of {n}");
+                    }
+                }
+            }
+        }
+    }
+
     fn ulps_apart(a: f64, b: f64) -> u64 {
         a.to_bits().abs_diff(b.to_bits())
     }
@@ -1494,8 +1607,8 @@ mod tests {
                 assert!(frame_sum(&x).is_nan(), "n={n} lane={lane}");
                 assert!(frame_mean(&x).is_nan(), "n={n} lane={lane}");
                 x[lane] = f64::INFINITY;
-                assert!(!frame_sum(&x).is_finite());
-                assert_eq!(frame_sum(&x).is_nan(), sum2(&x).is_nan());
+                assert_eq!(frame_sum(&x), f64::INFINITY, "n={n} lane={lane}");
+                assert_eq!(sum2(&x), f64::INFINITY, "n={n} lane={lane}");
             }
             let zeros = vec![-0.0; n];
             assert_eq!(frame_sum(&zeros).to_bits(), sum2(&zeros).to_bits());

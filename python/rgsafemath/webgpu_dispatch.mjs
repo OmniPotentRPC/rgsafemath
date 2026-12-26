@@ -134,9 +134,14 @@ async function mapCopy(device, encoder, source, size, timeoutMs) {
   return raw;
 }
 
-// A 5318-lane interpreter program is about 100 KiB and finishes inside two minutes.
-function submitBudget(_bytes) {
-  return 120000;
+// Short dispatches finish inside two minutes. A software adapter such as
+// SwiftShader spends about 0.2 ms on each f64 pair of dot2, so a long input
+// needs more time. One millisecond per 32 input bytes covers that rate with
+// room to spare. The 1456000-pair dot2 payload is about 23 MB.
+export function submitBudget(bytes) {
+  const base = 120000;
+  const extra = Math.ceil(Math.max(0, bytes || 0) / 32);
+  return base + extra;
 }
 
 export function adapterInfoJson(adapter) {
@@ -196,9 +201,11 @@ const DOT2_LANE_BYTES = 272;
 
 // Sixteen lane workgroups, then one merge. The first 12 bytes are the value and status.
 // Word 3 of the scratch buffer is the pass: 0 builds lanes, 1 merges them.
-export async function dispatchDot2Lanes(device, code, input, timeoutMs = 120000) {
+export async function dispatchDot2Lanes(device, code, input, timeoutMs) {
   return checked(device, async () => {
-    const pipes = await cachedPipelines(device, code, ["dot2_lanes"], timeoutMs);
+    const compileTimeout = timeoutMs ?? 120000;
+    const timeout = timeoutMs ?? submitBudget(input.byteLength);
+    const pipes = await cachedPipelines(device, code, ["dot2_lanes"], compileTimeout);
     const scratch = storage(device, DOT2_LANE_BYTES, COPY_DST | COPY_SRC);
     const inBuf = storage(device, input.byteLength, COPY_DST);
     device.queue.writeBuffer(scratch, 0, new Uint8Array(DOT2_LANE_BYTES));
@@ -217,7 +224,7 @@ export async function dispatchDot2Lanes(device, code, input, timeoutMs = 120000)
     pass.dispatchWorkgroups(16);
     pass.end();
     device.queue.submit([encoder.finish()]);
-    await withTimeout(device.queue.onSubmittedWorkDone(), timeoutMs, "dot2 lanes");
+    await withTimeout(device.queue.onSubmittedWorkDone(), timeout, "dot2 lanes");
     device.queue.writeBuffer(scratch, 12, new Uint32Array([1]));
     const encoder2 = device.createCommandEncoder();
     const pass2 = encoder2.beginComputePass();
@@ -225,7 +232,7 @@ export async function dispatchDot2Lanes(device, code, input, timeoutMs = 120000)
     pass2.setBindGroup(0, bind);
     pass2.dispatchWorkgroups(1);
     pass2.end();
-    const raw = await mapCopy(device, encoder2, scratch, 12, timeoutMs);
+    const raw = await mapCopy(device, encoder2, scratch, 12, timeout);
     inBuf.destroy();
     scratch.destroy();
     return raw;

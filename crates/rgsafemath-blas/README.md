@@ -56,7 +56,7 @@ To see what a process runs, print the description:
 ```c
 #include "rgsafemath_blas.h"
 puts(rgsafemath_blas_config());
-/* rgsafemath-blas 0.13.0 mode=plain kernels=avx512f kc=256 mc=288 nc=4096 threads=1 */
+/* rgsafemath-blas 0.14.0 mode=plain kernels=avx512f kc=256 mc=288 nc=4096 threads=1 */
 ```
 
 ## Modes

@@ -158,6 +158,49 @@ int main(void) {
         CHECK(rgsafemath_erfcx_deriv(-30.0) == -INFINITY);
     }
 
+    /* A compensated sum that is not finite is that of plain arithmetic. */
+    for (size_t n = 1; n <= 40; ++n) {
+        for (size_t i = 0; i < n; ++i) {
+            double x[40], ones[40], out[2];
+            for (size_t k = 0; k < n; ++k) x[k] = ones[k] = 1.0;
+            x[i] = -INFINITY;
+            CHECK(rgsafemath_sum2(x, n) == -INFINITY && rgsafemath_sum2_seq(x, n) == -INFINITY);
+            CHECK(rgsafemath_dot2(x, ones, n) == -INFINITY && rgsafemath_dot2_dekker(ones, x, n) == -INFINITY);
+            CHECK(rgsafemath_dot2_rows(x, ones, 1, n, out) == RGSAFEMATH_OK && out[0] == -INFINITY);
+            rgsafemath_sum2_t left = rgsafemath_sum2_init(), right = rgsafemath_sum2_init();
+            for (size_t k = 0; k < n; ++k) rgsafemath_sum2_add(k < n / 2 ? &left : &right, x[k]);
+            rgsafemath_sum2_merge(&left, right);
+            CHECK(rgsafemath_sum2_value(left) == -INFINITY);
+            x[(i + 1) % n] = INFINITY;
+            CHECK(n == 1 || (isnan(rgsafemath_sum2(x, n)) && isnan(rgsafemath_dot2(x, ones, n))));
+        }
+    }
+
+    /* A term, a product or a running sum may overflow where the sum does not. */
+    for (size_t n = 2; n <= 40; ++n) {
+        for (size_t i = 0; i < n; ++i) {
+            const double term = -3.5594711432566133e307, sum = 1.4417460205366545e308;
+            double x[40] = {0}, ones[40], half[40], two[40], out[1];
+            for (size_t k = 0; k < n; ++k) ones[k] = 1.0;
+            x[i] = term;
+            x[(i + 1) % n] = DBL_MAX;
+            if (n > 3) x[(i + 2) % n] = DBL_MAX, x[(i + 3) % n] = -DBL_MAX;
+            for (size_t k = 0; k < n; ++k) half[k] = x[k] * 0x1p-9, two[k] = 0x1p9;
+            CHECK(rgsafemath_sum2(x, n) == sum && rgsafemath_sum2_seq(x, n) == sum);
+            CHECK(rgsafemath_sum_k(x, n, 3) == sum && rgsafemath_dot_k(x, ones, n, 3) == sum);
+            CHECK(rgsafemath_dot2(x, ones, n) == sum && rgsafemath_dot2(half, two, n) == sum);
+            CHECK(rgsafemath_dot2_seq(x, ones, n) == sum && rgsafemath_dot2_dekker(half, two, n) == sum);
+            CHECK(rgsafemath_dot2_rows(x, ones, 1, n, out) == RGSAFEMATH_OK && out[0] == sum);
+            CHECK(rgsafemath_gemv_dot2(half, 1, n, two, out) == RGSAFEMATH_OK && out[0] == sum);
+            if (n < 4) {
+                rgsafemath_sum2_t left = rgsafemath_sum2_init(), right = rgsafemath_sum2_init();
+                for (size_t k = 0; k < n; ++k) rgsafemath_sum2_add(k % 2 ? &left : &right, x[k]);
+                rgsafemath_sum2_merge(&left, right);
+                CHECK(rgsafemath_sum2_value(left) == sum);
+            }
+        }
+    }
+
     /* v0.5.1+ sincospi, sinhc_pair, comp_clenshaw */
     double sc_s = 0.0, sc_c = 0.0;
     rgsafemath_sincospi(0.25, &sc_s, &sc_c);

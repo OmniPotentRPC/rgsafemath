@@ -108,11 +108,20 @@ pub fn simpson_sum_certified(samples: &[f64], spacing: f64) -> Result<f64, Simps
     if samples.len() < 3 {
         return Err(SimpsonError::Intervals);
     }
-    let mut sum = Sum2::new();
-    for (c, &sample) in coefficients(samples.len() - 1).zip(samples) {
-        sum.add_prod(c, sample);
+    let integral = |scale: f64| {
+        let mut sum = Sum2::new();
+        for (c, &sample) in coefficients(samples.len() - 1).zip(samples) {
+            sum.step_prod(c, scale * sample);
+        }
+        scaled(sum.normalized(), (spacing, 0.0), 0.75)
+    };
+    let mut result = integral(1.0);
+    if !result.is_finite() {
+        // The sum may overflow where the integral does not. What the scale takes from small
+        // samples is far below the error of a sum that large.
+        const UP: f64 = f64::from_bits((1023 + 70) << 52);
+        result = integral(1.0 / UP) * UP;
     }
-    let result = scaled(sum.normalized(), (spacing, 0.0), 0.75);
     if result.is_finite() {
         Ok(result)
     } else {

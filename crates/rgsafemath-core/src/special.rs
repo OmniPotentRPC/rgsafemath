@@ -1855,7 +1855,7 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
             }
             if has_any {
                 exp_certified_slice(&d_buf[..chunk_n], &mut e_buf[..chunk_n]);
-                acc.add(sum2(&e_buf[..chunk_n]));
+                acc.step(sum2(&e_buf[..chunk_n]));
             }
             offset += chunk_n;
         }
@@ -1868,7 +1868,7 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
         }
         let d = v - max_val;
         if d > -746.0 {
-            acc.add(exp_certified(d));
+            acc.step(exp_certified(d));
         }
     }
     max_val + ln1p_certified(acc.value())

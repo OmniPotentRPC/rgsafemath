@@ -3,7 +3,7 @@
   "description": "Certified IEEE-754 compensated floating-point, zero-FP64-loop Q16.112 Ozaki Scheme II CRT GEMM/Cholesky across CUDA, HIP, Intel AMX, and AMD Zen 5 VNNI, Kahan/SIAM safety primitives, Sollya/AAA minimax special functions, and rank-invariant ReproAcc across Rust, C11, C++20, Fortran 2008, and Python.",
   "upload_type": "software",
   "license": "MIT",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "creators": [
     {
       "name": "Goswami, Rohit",

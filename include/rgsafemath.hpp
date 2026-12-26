@@ -88,6 +88,25 @@ __attribute__((const, unused)) static int cpu_has_fma() noexcept {
     return yes;
 }
 #endif
+
+static inline std::uint64_t f64_bits(double x) noexcept {
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return bits;
+}
+
+// Integer tests. The C++ library predicates can carry AVX in another unit.
+static inline bool f64_finite(double v) noexcept {
+    return (f64_bits(v) & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
+}
+
+/// `sum + comp`, or `sum` alone where it is not finite. An infinity has the error NaN.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline double compensated(double sum, double comp) noexcept {
+    return f64_finite(sum) ? sum + comp : sum;
+}
 } // namespace detail
 
 struct EftPair {
@@ -96,6 +115,7 @@ struct EftPair {
 };
 
 /// Inline header-only Knuth TwoSum (FP-contraction guarded, inlining-safe).
+/// For `b = ±DBL_MAX` the error can be NaN, because `s - a` can overflow. `Sum2` handles that.
 #if defined(__GNUC__)
 __attribute__((always_inline))
 #endif
@@ -108,6 +128,29 @@ static inline EftPair two_sum_inline(double a, double b) noexcept {
     const double e = (a - detail::round_barrier(s - v)) + (b - v);
     return {s, e};
 }
+
+namespace detail {
+/// `two_sum_inline` that also holds for `b = ±DBL_MAX`, where `s - a` can overflow and makes the
+/// error NaN. It cannot once the operands are swapped. The barriers keep the swap on that path.
+#if defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline EftPair two_sum_wide(double a, double b) noexcept {
+    const EftPair r = two_sum_inline(a, b);
+#if defined(__GNUC__) && !defined(__clang__) && !__FINITE_MATH_ONLY__
+    const bool holds = r.lo == r.lo;
+#else
+    // Clang makes better loops of an integer test, and finite-math flags leave no other.
+    const bool holds = (f64_bits(b) << 1) != 0xffdffffffffffffeULL;
+#endif
+#if defined(__GNUC__)
+    if (__builtin_expect(holds, 1)) return r;
+#else
+    if (holds) return r;
+#endif
+    return two_sum_inline(round_barrier(b), round_barrier(a));
+}
+} // namespace detail
 
 /// Inline header-only FMA-backed TwoProd (requires hardware/libm std::fma).
 #if defined(__GNUC__)
@@ -123,6 +166,8 @@ static inline EftPair two_prod_fma_inline(double a, double b) noexcept {
 }
 
 /// Inline header-only streaming compensated Sum2 accumulator (zero FFI overhead).
+/// It does not keep its terms, so a running sum that overflows stays infinite. `sum2` and `dot2`
+/// return the finite sum where there is one.
 class Sum2 {
 public:
 #if defined(__GNUC__)
@@ -142,7 +187,7 @@ public:
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-        const auto [s, e] = two_sum_inline(sum_, x);
+        const auto [s, e] = detail::two_sum_wide(sum_, x);
         sum_ = s;
         comp_ += e;
     }
@@ -155,7 +200,7 @@ public:
 #pragma clang fp contract(off)
 #endif
         const auto [p, ep] = two_prod_fma_inline(a, b);
-        const auto [s, es] = two_sum_inline(sum_, p);
+        const auto [s, es] = detail::two_sum_wide(sum_, p);
         sum_ = s;
         comp_ += es + ep;
     }
@@ -167,7 +212,7 @@ public:
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-        const auto [s, e] = two_sum_inline(sum_, other.sum_);
+        const auto [s, e] = detail::two_sum_wide(sum_, other.sum_);
         sum_ = s;
         comp_ += e + other.comp_;
     }
@@ -177,7 +222,7 @@ public:
     __attribute__((always_inline))
 #endif
     inline double value() const noexcept {
-        return sum_ + comp_;
+        return detail::compensated(sum_, comp_);
     }
     [[nodiscard]]
 #if defined(__GNUC__)
@@ -217,21 +262,10 @@ static inline bool f64_aligned(const double *p) noexcept {
     return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) % alignof(double)) == 0;
 }
 
-static inline std::uint64_t f64_bits(double x) noexcept {
-    std::uint64_t bits = 0;
-    std::memcpy(&bits, &x, sizeof(bits));
-    return bits;
-}
-
 static inline double f64_from_bits(std::uint64_t bits) noexcept {
     double x = 0.0;
     std::memcpy(&x, &bits, sizeof(x));
     return x;
-}
-
-// Integer tests. The C++ library predicates can carry AVX in another unit.
-static inline bool f64_finite(double v) noexcept {
-    return (f64_bits(v) & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
 }
 
 static inline bool f64_nan(double v) noexcept {
@@ -361,7 +395,7 @@ static inline void short_step_prod(double &sum, double &comp, double a, double b
 
 static inline double short_value(const Sum2 &acc) noexcept {
 #if defined(__x86_64__) && defined(__GNUC__)
-    return add_ord(acc.raw_sum(), acc.raw_comp());
+    return f64_finite(acc.raw_sum()) ? add_ord(acc.raw_sum(), acc.raw_comp()) : acc.raw_sum();
 #else
     return acc.value();
 #endif
@@ -393,7 +427,8 @@ static inline bool short_inputs_finite(const double *x, const double *y, std::si
 }
 
 /// Sequential `Dot2` for `n < 8`. The product residual is `std::fma`, so it
-/// stays correctly rounded without a compile-time FMA flag.
+/// stays correctly rounded without a compile-time FMA flag. A product or a
+/// running sum that overflows takes the exact sum of the C ABI.
 static inline double dot2_short(const double *x, const double *y, std::size_t n) noexcept {
 #if defined(__x86_64__) && defined(__GNUC__)
     if (n == 3) {
@@ -402,14 +437,16 @@ static inline double dot2_short(const double *x, const double *y, std::size_t n)
         short_open_prod(sum, comp, x[0], y[0]);
         short_step_prod(sum, comp, x[1], y[1]);
         short_step_prod(sum, comp, x[2], y[2]);
-        return add_ord(sum, comp);
+        const double value = add_ord(sum, comp);
+        return f64_finite(value) ? value : rgsafemath_dot2(x, y, n);
     }
 #endif
     Sum2 acc;
     for (std::size_t i = 0; i < n; ++i) {
         short_add_prod(acc, x[i], y[i]);
     }
-    return short_value(acc);
+    const double value = short_value(acc);
+    return f64_finite(value) ? value : rgsafemath_dot2(x, y, n);
 }
 
 static inline double blue_norm2_scaled_short(const double *x, std::size_t n) noexcept {

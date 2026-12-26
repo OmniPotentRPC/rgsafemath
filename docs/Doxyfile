@@ -1,11 +1,13 @@
 PROJECT_NAME           = "rgsafemath"
-PROJECT_NUMBER         = 0.13.0
+PROJECT_NUMBER         = 0.14.0
 PROJECT_BRIEF          = "Certified IEEE-754 numerical kernels, zero-FP64-loop Q16.112 Ozaki-II CRT GEMM/Cholesky, Kahan/SIAM guards, and rank-invariant ReproAcc"
 OUTPUT_DIRECTORY       = _build/doxygen
 INPUT                  = ../include
 RECURSIVE              = YES
+STRIP_FROM_PATH        = ".."
 GENERATE_HTML          = YES
 HTML_OUTPUT            = html
+HTML_DYNAMIC_MENUS     = NO
 GENERATE_XML           = YES
 XML_OUTPUT             = xml
 GENERATE_LATEX         = NO

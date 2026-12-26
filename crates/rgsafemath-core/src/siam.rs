@@ -49,8 +49,8 @@ use alloc::vec::Vec;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::eft::isa_flags;
 use crate::eft::{
-    Sum2, dot2, fma_dispatch, reduce_lanes4, reduce_lanes8, reduce_lanes16, two_prod, two_prod_fma,
-    two_sum,
+    Sum2, compensated, dot2, finish_dot, finish_sum, fma_dispatch, reduce_lanes4, reduce_lanes8,
+    reduce_lanes16, two_prod, two_prod_fma, two_sum,
 };
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::eft::{reduce_m256_sum2, reduce_m512_sum2};
@@ -1189,14 +1189,14 @@ unsafe fn blue_norm2_pass_neon(x: &[f64]) -> (f64, Sum2) {
     }
     let mut maxv = if ma[1] > ma[0] { ma[1] } else { ma[0] };
     let mut acc = Sum2::from_parts(pa[0], ca[0]);
-    acc.merge(Sum2::from_parts(pa[1], ca[1]));
+    acc.join(Sum2::from_parts(pa[1], ca[1]));
     while i < n {
         let v = unsafe { *ptr.add(i) };
         let av = v.abs();
         if av > maxv {
             maxv = av;
         }
-        acc.add_prod(v, v);
+        acc.step_prod(v, v);
         i += 1;
     }
     (maxv, acc)
@@ -1319,7 +1319,7 @@ pub(crate) fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
             if av > maxv {
                 maxv = av;
             }
-            acc.add_prod(v, v);
+            acc.step_prod(v, v);
         }
         return (maxv, acc);
     }
@@ -1344,7 +1344,7 @@ pub(crate) fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
             if av > maxv {
                 maxv = av;
             }
-            acc.add_prod(v, v);
+            acc.step_prod(v, v);
         }
         return (maxv, acc);
     }
@@ -1387,7 +1387,7 @@ pub(crate) fn blue_norm2_pass_scalar(x: &[f64]) -> (f64, Sum2) {
         if av > maxv {
             maxv = av;
         }
-        acc.add_prod(v, v);
+        acc.step_prod(v, v);
         i += 1;
     }
     (maxv, acc)
@@ -1532,7 +1532,7 @@ fn blue_norm2_scaled(x: &[f64]) -> f64 {
         let mut acc = Sum2::new();
         for &v in x {
             let s = ldexp_f64(v, -exp_max);
-            acc.add_prod(s, s);
+            acc.step_prod(s, s);
         }
         acc.value()
     };
@@ -1541,7 +1541,7 @@ fn blue_norm2_scaled(x: &[f64]) -> f64 {
         let mut acc = Sum2::new();
         for &v in x {
             let s = ldexp_f64(v, -exp_max);
-            acc.add_prod(s, s);
+            acc.step_prod(s, s);
         }
         acc.value()
     };
@@ -1675,7 +1675,7 @@ pub fn fused_norm_dot(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
     (
         finish_fast(parts.max_x, parts.sum_x).unwrap_or_else(|| blue_norm2(x)),
         finish_fast(parts.max_y, parts.sum_y).unwrap_or_else(|| blue_norm2(y)),
-        parts.dot.value(),
+        finish_dot(parts.dot.raw_sum(), parts.dot.raw_comp(), x, y),
     )
 }
 
@@ -1709,9 +1709,9 @@ pub fn fused_norm_dot_parallel(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
                 .zip(y.par_chunks(chunk))
                 .map(|(a, b)| fused_parts(a, b))
                 .reduce(FusedParts::zero, |mut a, b| {
-                    a.sum_x.merge(b.sum_x);
-                    a.sum_y.merge(b.sum_y);
-                    a.dot.merge(b.dot);
+                    a.sum_x.join(b.sum_x);
+                    a.sum_y.join(b.sum_y);
+                    a.dot.join(b.dot);
                     if b.max_x > a.max_x {
                         a.max_x = b.max_x;
                     }
@@ -1723,7 +1723,7 @@ pub fn fused_norm_dot_parallel(x: &[f64], y: &[f64]) -> (f64, f64, f64) {
             return (
                 finish_fast(parts.max_x, parts.sum_x).unwrap_or_else(|| blue_norm2(x)),
                 finish_fast(parts.max_y, parts.sum_y).unwrap_or_else(|| blue_norm2(y)),
-                parts.dot.value(),
+                finish_dot(parts.dot.raw_sum(), parts.dot.raw_comp(), x, y),
             );
         }
     }
@@ -1792,9 +1792,9 @@ fn fused_parts_scalar(x: &[f64], y: &[f64]) -> FusedParts {
         for i in 0..n {
             bump(&mut out.max_x, x[i]);
             bump(&mut out.max_y, y[i]);
-            out.sum_x.add_prod(x[i], x[i]);
-            out.sum_y.add_prod(y[i], y[i]);
-            out.dot.add_prod(x[i], y[i]);
+            out.sum_x.step_prod(x[i], x[i]);
+            out.sum_y.step_prod(y[i], y[i]);
+            out.dot.step_prod(x[i], y[i]);
         }
         return out;
     }
@@ -1833,9 +1833,9 @@ fn fused_parts_scalar(x: &[f64], y: &[f64]) -> FusedParts {
     while i < n {
         bump(&mut out.max_x, x[i]);
         bump(&mut out.max_y, y[i]);
-        out.sum_x.add_prod(x[i], x[i]);
-        out.sum_y.add_prod(y[i], y[i]);
-        out.dot.add_prod(x[i], y[i]);
+        out.sum_x.step_prod(x[i], x[i]);
+        out.sum_y.step_prod(y[i], y[i]);
+        out.dot.step_prod(x[i], y[i]);
         i += 1;
     }
     out
@@ -2482,9 +2482,9 @@ unsafe fn chord_pass_safe_neon(
     let mut max_d = if mda[1] > mda[0] { mda[1] } else { mda[0] };
     let mut max_s = if msa[1] > msa[0] { msa[1] } else { msa[0] };
     let mut diff_sq = Sum2::from_parts(pda[0], cda[0]);
-    diff_sq.merge(Sum2::from_parts(pda[1], cda[1]));
+    diff_sq.join(Sum2::from_parts(pda[1], cda[1]));
     let mut sum_sq = Sum2::from_parts(psa[0], csa[0]);
-    sum_sq.merge(Sum2::from_parts(psa[1], csa[1]));
+    sum_sq.join(Sum2::from_parts(psa[1], csa[1]));
     while i < n {
         let ui = unsafe { *px.add(i) } * inv_nx;
         let vi = unsafe { *py.add(i) } * inv_ny;
@@ -2498,8 +2498,8 @@ unsafe fn chord_pass_safe_neon(
         if as_ > max_s {
             max_s = as_;
         }
-        diff_sq.add_prod(d, d);
-        sum_sq.add_prod(s, s);
+        diff_sq.step_prod(d, d);
+        sum_sq.step_prod(s, s);
         i += 1;
     }
     (max_d, diff_sq, max_s, sum_sq)
@@ -2746,8 +2746,8 @@ fn chord_pass_safe_scalar(
             if as_ > max_s {
                 max_s = as_;
             }
-            diff_sq.add_prod(d, d);
-            sum_sq.add_prod(s, s);
+            diff_sq.step_prod(d, d);
+            sum_sq.step_prod(s, s);
         }
         return (max_d, diff_sq, max_s, sum_sq);
     }
@@ -2795,8 +2795,8 @@ fn chord_pass_safe_scalar(
             if as_ > max_s {
                 max_s = as_;
             }
-            diff_sq.add_prod(d, d);
-            sum_sq.add_prod(s, s);
+            diff_sq.step_prod(d, d);
+            sum_sq.step_prod(s, s);
         }
         return (max_d, diff_sq, max_s, sum_sq);
     }
@@ -2872,8 +2872,8 @@ fn chord_pass_safe_scalar(
         if as_ > max_s {
             max_s = as_;
         }
-        diff_sq.add_prod(d, d);
-        sum_sq.add_prod(s, s);
+        diff_sq.step_prod(d, d);
+        sum_sq.step_prod(s, s);
         i += 1;
     }
     (max_d, diff_sq, max_s, sum_sq)
@@ -2897,7 +2897,7 @@ fn chord_norm_rescan_safe(
         let vi = yi * inv_ny;
         let c = if is_sum { ui + vi } else { ui - vi };
         let cs = ldexp_f64(c, -exp_c);
-        acc.add_prod(cs, cs);
+        acc.step_prod(cs, cs);
     }
     ldexp_f64(sqrt_f64(acc.value().max(0.0)), exp_c)
 }
@@ -2926,8 +2926,8 @@ fn chord_norms_extreme(x: &[f64], y: &[f64], nx: f64, ny: f64) -> (f64, f64) {
         if as_ > max_s {
             max_s = as_;
         }
-        diff_sq.add_prod(d, d);
-        sum_sq.add_prod(s, s);
+        diff_sq.step_prod(d, d);
+        sum_sq.step_prod(s, s);
     }
     let nd = if max_d == 0.0 {
         0.0
@@ -2940,7 +2940,7 @@ fn chord_norms_extreme(x: &[f64], y: &[f64], nx: f64, ny: f64) -> (f64, f64) {
             let ui = ldexp_f64(xi, -ex) * ux_scale;
             let vi = ldexp_f64(yi, -ey) * uy_scale;
             let cs = ldexp_f64(ui - vi, -exp_d);
-            acc.add_prod(cs, cs);
+            acc.step_prod(cs, cs);
         }
         ldexp_f64(sqrt_f64(acc.value().max(0.0)), exp_d)
     };
@@ -2955,7 +2955,7 @@ fn chord_norms_extreme(x: &[f64], y: &[f64], nx: f64, ny: f64) -> (f64, f64) {
             let ui = ldexp_f64(xi, -ex) * ux_scale;
             let vi = ldexp_f64(yi, -ey) * uy_scale;
             let cs = ldexp_f64(ui + vi, -exp_s);
-            acc.add_prod(cs, cs);
+            acc.step_prod(cs, cs);
         }
         ldexp_f64(sqrt_f64(acc.value().max(0.0)), exp_s)
     };
@@ -3165,9 +3165,9 @@ fn one_sided_jacobi_svals_desc(mut cols: Vec<f64>, m: usize, k: usize) -> Vec<f6
                     for r in 0..m {
                         let vp = ldexp_f64(cols[p * m + r], -exp);
                         let vq = ldexp_f64(cols[q * m + r], -exp);
-                        sp.add_prod(vp, vp);
-                        sq.add_prod(vq, vq);
-                        spq.add_prod(vp, vq);
+                        sp.step_prod(vp, vp);
+                        sq.step_prod(vq, vq);
+                        spq.step_prod(vp, vq);
                     }
                     let np_s = ldexp_f64(np, -exp);
                     let nq_s = ldexp_f64(nq, -exp);
@@ -3727,9 +3727,9 @@ pub fn fab_sum(xs: &[f64], block_size: usize) -> f64 {
         for &v in chunk {
             local += v;
         }
-        outer.add(local);
+        outer.step(local);
     }
-    outer.value()
+    finish_sum(outer.raw_sum(), outer.raw_comp(), xs)
 }
 
 /// Extract the true binary exponent `e` such that `scale * 2^(-e)` is in `[1, 2)`,
@@ -3874,7 +3874,43 @@ pub fn comp_horner(coeffs: &[f64], x: f64) -> f64 {
         e = e * x + (pi + sigma);
         s = s_new;
     }
-    s + e
+    let value = compensated(s, e);
+    if value.is_finite() {
+        value
+    } else {
+        horner_scaled(coeffs, x, value)
+    }
+}
+
+/// [`comp_horner`] where its value or a number on the way to it, `plain`, is not finite. Each
+/// step scales its numbers by a power of two so that the largest is below one. What underflows
+/// is far below the errors that the scheme leaves.
+#[cold]
+#[inline(never)]
+fn horner_scaled(coeffs: &[f64], x: f64, plain: f64) -> f64 {
+    if !(x.is_finite() && coeffs.iter().all(|c| c.is_finite())) {
+        return plain;
+    }
+    let x_exp = frexp_exp(x);
+    let x = ldexp_f64(x, -x_exp);
+    // The value so far is `(s + e) 2^exp`.
+    let (mut s, mut e, mut exp) = (0.0_f64, 0.0_f64, 0_i32);
+    for &c in coeffs {
+        let (p, pi) = two_prod_fma(s, x);
+        exp += x_exp;
+        let next = largest_exp([(p, exp), (c, 0)]);
+        let to_next = |v: f64| ldexp_f64(v, exp - next);
+        let (s_new, sigma) = two_sum(to_next(p), ldexp_f64(c, -next));
+        e = to_next(e * x + pi) + sigma;
+        (s, exp) = (s_new, next);
+    }
+    ldexp_f64(s + e, exp)
+}
+
+/// The smallest `k` for which every `v 2^e` is below `2^k`, or 0 if all are zero.
+fn largest_exp<const N: usize>(numbers: [(f64, i32); N]) -> i32 {
+    let exps = numbers.iter().filter(|(v, _)| *v != 0.0);
+    exps.map(|&(v, e)| frexp_exp(v) + e).max().unwrap_or(0)
 }
 
 /// Bound for what [`comp_clenshaw`] loses because a product, or a term of its bound, is no
@@ -3943,9 +3979,9 @@ unsafe fn comp_clenshaw_fma(coeffs: &[f64], x: f64) -> (f64, f64) {
     let (s1, es1) = two_sum(px, -b2);
     let (s2, es2) = two_sum(s1, coeffs[0]);
     let db0 = x * db1 - db2 + ((epx + es1) + es2);
-    let value = s2 + db0;
+    let value = compensated(s2, db0);
     if !value.is_finite() {
-        return (value, f64::NAN);
+        return clenshaw_scaled(coeffs, x, value);
     }
 
     let aval = f64::from_bits(value.to_bits() & 0x7fff_ffff_ffff_ffff);
@@ -3954,6 +3990,47 @@ unsafe fn comp_clenshaw_fma(coeffs: &[f64], x: f64) -> (f64, f64) {
     let u = 0.5 * f64::EPSILON;
     let n_ops = coeffs.len() as f64 * 3.0 + 2.0;
     let bound = u * aval + n_ops * (u * u) * scale + 2.0 * u * adb0;
+    (value, bound + clenshaw_underflow(coeffs, x))
+}
+
+/// [`comp_clenshaw`] for a finite `x`, where its value or a number on the way to it, `plain`, is
+/// not finite. It scales like [`horner_scaled`].
+#[cold]
+#[inline(never)]
+fn clenshaw_scaled(coeffs: &[f64], x: f64, plain: f64) -> (f64, f64) {
+    // The sizes in the bound are kept times this power of two.
+    const DOWN: i32 = -200;
+    if !coeffs.iter().all(|c| c.is_finite()) {
+        return (plain, f64::NAN);
+    }
+    let x_exp = frexp_exp(x);
+    let x_unit = ldexp_f64(x, -x_exp);
+    // The last two numbers of the recurrence are `(b1 + db1) 2^exp` and `(b2 + db2) 2^exp`.
+    let (mut b1, mut db1, mut b2, mut db2, mut exp) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0_i32);
+    let (mut l1, mut max_b) = (0.0_f64, 0.0_f64);
+    for (k, &c) in coeffs.iter().enumerate().rev() {
+        l1 += ldexp_f64(c.abs(), DOWN);
+        // The last step has the factor `x`, all others have `2 x`.
+        let p_exp = exp + x_exp + i32::from(k > 0);
+        let (p, ep) = two_prod_fma(x_unit, b1);
+        let next = largest_exp([(p, p_exp), (b2, exp), (c, 0)]);
+        let to_next = |v: f64| ldexp_f64(v, exp - next);
+        let p_to_next = |v: f64| ldexp_f64(v, p_exp - next);
+        let (s1, es1) = two_sum(p_to_next(p), -to_next(b2));
+        let (s2, es2) = two_sum(s1, ldexp_f64(c, -next));
+        let db = p_to_next(x_unit * db1) - to_next(db2) + ((p_to_next(ep) + es1) + es2);
+        (b2, db2) = (to_next(b1), to_next(db1));
+        (b1, db1, exp) = (s2, db, next);
+        max_b = max_b.max(ldexp_f64(b1.abs(), exp + DOWN));
+    }
+    let value = ldexp_f64(b1 + db1, exp);
+    if !value.is_finite() {
+        return (value, f64::NAN);
+    }
+    let u = 0.5 * f64::EPSILON;
+    let n_ops = coeffs.len() as f64 * 3.0 + 2.0;
+    let sizes = ldexp_f64(n_ops * (u * u) * l1.max(max_b), -DOWN);
+    let bound = u * value.abs() + sizes + 2.0 * u * ldexp_f64(db1.abs(), exp);
     (value, bound + clenshaw_underflow(coeffs, x))
 }
 
@@ -4017,9 +4094,9 @@ pub fn comp_clenshaw(coeffs: &[f64], x: f64) -> (f64, f64) {
     let (s1, es1) = two_sum(px, -b2);
     let (s2, es2) = two_sum(s1, coeffs[0]);
     let db0 = x * db1 - db2 + ((epx + es1) + es2);
-    let value = s2 + db0;
+    let value = compensated(s2, db0);
     if !value.is_finite() {
-        return (value, f64::NAN);
+        return clenshaw_scaled(coeffs, x, value);
     }
 
     let aval = f64::from_bits(value.to_bits() & 0x7fff_ffff_ffff_ffff);
@@ -4199,6 +4276,30 @@ pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_sum_and_a_polynomial_that_are_not_finite_are_those_of_plain_arithmetic() {
+        const INF: f64 = f64::INFINITY;
+        for i in 0..9 {
+            let mut x = [1.0; 9];
+            x[i] = INF;
+            for block in 1..=9 {
+                assert_eq!(fab_sum(&x, block), INF);
+            }
+        }
+        assert_eq!(fab_sum(&[f64::MAX, f64::MAX, 1.0], 1), INF);
+        assert!(fab_sum(&[INF, -INF], 1).is_nan());
+
+        assert_eq!(comp_horner(&[1.0, -INF, 2.0], 3.0), -INF);
+        assert_eq!(comp_horner(&[1.0, 2.0], INF), INF);
+        assert_eq!(comp_horner(&[1e200, 0.0, 1.0], -1e200), INF);
+        assert!(comp_horner(&[INF, 1.0], 0.0).is_nan());
+
+        let (value, bound) = comp_clenshaw(&[INF, 1.0, 2.0], 0.5);
+        assert!(value == INF && bound.is_nan());
+        let (value, bound) = comp_clenshaw(&[1.0, 1e200], 1e200);
+        assert!(value == INF && bound.is_nan());
+    }
 
     #[test]
     fn fast_two_sum_norm_matches_the_lane_sum() {

@@ -11,6 +11,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use super::approx::{approx_add, approx_fma};
 use super::arith::{self, add_toward_zero};
@@ -53,7 +54,30 @@ pub(super) fn dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Bina
 }
 
 pub(super) fn norm2(x: &[Binary128], opts: Binary128Opts) -> Binary128 {
-    dot(x, x, opts).sqrt()
+    let square = dot(x, x, opts);
+    if square.is_finite() && !is_full(square, opts) {
+        square.sqrt()
+    } else {
+        norm2_scaled(x, square, opts)
+    }
+}
+
+/// [`norm2`] where the sum of the squares overflows. The norm itself may not.
+#[cold]
+#[inline(never)]
+fn norm2_scaled(x: &[Binary128], square: Binary128, opts: Binary128Opts) -> Binary128 {
+    // Every scaled square is below `2^-16`. What underflows is far below the last bit.
+    const DOWN: i32 = -8200;
+    if x.iter().any(|x| !x.is_finite()) {
+        return square.sqrt();
+    }
+    let down: Vec<_> = x.iter().map(|&x| x * power_of_two(DOWN)).collect();
+    two_prod(dot(&down, &down, opts).sqrt(), power_of_two(-DOWN), opts).0
+}
+
+fn power_of_two(exponent: i32) -> Binary128 {
+    let field = (exponent + round::EXP_BIAS) as u64;
+    Binary128::from_bits(0, field << 48)
 }
 
 /// Reusable exact dot. One call serves every output of a thread.
@@ -95,6 +119,7 @@ pub(super) fn dot_strided(
                 c = c.add_prod(x[i], y[i * stride], one);
             }
             c.finish(one)
+                .unwrap_or_else(|| dot_one(x, y, stride, len, one))
         }
         Acc::Reproducible => dot_one(x, y, stride, len, one),
         Acc::Plain => {
@@ -268,6 +293,14 @@ fn fma_one(a: Binary128, b: Binary128, c: Binary128, opts: Binary128Opts) -> Bin
 struct Comp {
     sum: Binary128,
     err: Binary128,
+    /// Whether rounding toward zero may have cut an overflow down to the largest number.
+    full: bool,
+}
+
+/// Whether `x` is the largest number of its sign, which is what an overflow gives with rounding
+/// toward zero.
+fn is_full(x: Binary128, opts: Binary128Opts) -> bool {
+    opts.arith == Arith::TowardZero as u32 && (x.hi << 1) >> 1 == 0x7ffe_ffff_ffff_ffff
 }
 
 impl Comp {
@@ -275,6 +308,7 @@ impl Comp {
         Self {
             sum: Binary128::ZERO,
             err: Binary128::ZERO,
+            full: false,
         }
     }
 
@@ -283,22 +317,32 @@ impl Comp {
         Self {
             sum: s,
             err: add_one(self.err, e, opts),
+            full: self.full || is_full(s, opts),
         }
     }
 
     fn add_prod(self, a: Binary128, b: Binary128, opts: Binary128Opts) -> Self {
         let (p, e) = two_prod(a, b, opts);
-        self.add(p, opts).add(e, opts)
+        let mut sum = self.add(p, opts);
+        sum.full |= is_full(p, opts);
+        // The error of a product that is not finite is a NaN or the opposite infinity.
+        if p.is_finite() { sum.add(e, opts) } else { sum }
     }
 
     fn merge(self, other: Self, opts: Binary128Opts) -> Self {
         let (s, e) = two_sum(self.sum, other.sum, opts);
         let err = add_one(add_one(self.err, other.err, opts), e, opts);
-        Self { sum: s, err }
+        Self {
+            sum: s,
+            err,
+            full: self.full || other.full || is_full(s, opts),
+        }
     }
 
-    fn finish(self, opts: Binary128Opts) -> Binary128 {
-        add_one(self.sum, self.err, opts)
+    /// The sum, unless a term or a running sum overflowed. The exact sum tells what it is then.
+    fn finish(self, opts: Binary128Opts) -> Option<Binary128> {
+        let value = add_one(self.sum, self.err, opts);
+        (value.is_finite() && !self.full).then_some(value)
     }
 }
 
@@ -335,12 +379,7 @@ fn comp_sum(xs: &[Binary128], opts: Binary128Opts) -> Binary128 {
     for p in parts {
         c = c.merge(p, opts);
     }
-    let s = c.finish(opts);
-    if s.is_nan() {
-        earliest_sum_nan(xs).unwrap_or(s)
-    } else {
-        s
-    }
+    c.finish(opts).unwrap_or_else(|| repro_sum(xs, opts))
 }
 
 fn comp_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 {
@@ -355,12 +394,7 @@ fn comp_dot(x: &[Binary128], y: &[Binary128], opts: Binary128Opts) -> Binary128 
     for p in parts {
         c = c.merge(p, opts);
     }
-    let s = c.finish(opts);
-    if s.is_nan() {
-        earliest_dot_nan(x, y).unwrap_or(s)
-    } else {
-        s
-    }
+    c.finish(opts).unwrap_or_else(|| repro_dot(x, y, opts))
 }
 
 struct Exact {

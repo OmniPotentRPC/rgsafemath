@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -22,12 +25,35 @@ def test_shader_states_the_cutoff_and_the_gate_pins_the_bits():
     assert 'check_not_silent_zero(\n    "dot2 ones n=1456000"' not in probe
 
 
+@pytest.mark.skipif(shutil.which("grep") is None, reason="needs grep")
 def test_status_error_does_not_satisfy_the_long_dot_grep(tmp_path: Path):
     script_line = "ok   dot2 ones n=1456000 4136378000000000"
     good = tmp_path / "good.txt"
     bad = tmp_path / "bad.txt"
     good.write_text("ok   dot2 ones n=1456000 4136378000000000 45409.7 ms\n")
     bad.write_text("ok   dot2 ones n=1456000 RuntimeError: status 1 45409.7 ms\n")
-    grep = "/usr/bin/grep"
+    grep = shutil.which("grep")
     assert subprocess.call([grep, "-q", script_line, str(good)]) == 0
     assert subprocess.call([grep, "-q", script_line, str(bad)]) == 1
+
+
+def test_dot2_lanes_wait_grows_with_the_input():
+    node = shutil.which("node")
+    if node is None:
+        import pytest
+
+        pytest.skip("node is not installed")
+    module = (ROOT / "python/rgsafemath/webgpu_dispatch.mjs").as_uri()
+    long_bytes = 8 + 16 * 1456000
+    script = (
+        f"import {{ submitBudget }} from {module!r};"
+        f"console.log(submitBudget(0), submitBudget({long_bytes}));"
+    )
+    out = subprocess.check_output([node, "--input-type=module", "-e", script], text=True)
+    base, long_wait = (int(part) for part in out.split())
+    assert base == 120000
+    # SwiftShader took about 0.19 ms per pair. The long dot needs well over two minutes.
+    assert long_wait >= 120000 + 1456000 * 0.4
+    source = (ROOT / "python/rgsafemath/webgpu_dispatch.mjs").read_text()
+    assert "const timeout = timeoutMs ?? submitBudget(input.byteLength);" in source
+    assert 'withTimeout(device.queue.onSubmittedWorkDone(), timeout, "dot2 lanes")' in source

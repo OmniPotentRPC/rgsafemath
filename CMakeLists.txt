@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(rgsafemath VERSION 0.13.0 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.14.0 LANGUAGES C CXX)
 
 option(RGSAFEMATH_BUILD_TESTS "Build C/C++ tests" ON)
 option(RGSAFEMATH_BUILD_FORTRAN "Build Fortran 2008 bindings" ON)
@@ -8,6 +8,7 @@ set(RGSAFEMATH_WITH_MPI "AUTO" CACHE STRING "MPI output-lattice test: AUTO, ON, 
 set_property(CACHE RGSAFEMATH_WITH_MPI PROPERTY STRINGS AUTO ON OFF)
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 set(RGSAFEMATH_CARGO_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo-target")
 set(RGSAFEMATH_CARGO_TARGET "$ENV{CARGO_BUILD_TARGET}" CACHE STRING "Rust target for Cargo; empty builds for the host")
@@ -34,6 +35,27 @@ if(CMAKE_HOST_WIN32)
 else()
   set(RGSAFEMATH_HOST_WIN32 OFF)
 endif()
+if(WIN32)
+  set(RGSAFEMATH_SHARED_NAME "rgsafemath.dll")
+elseif(APPLE)
+  set(RGSAFEMATH_SHARED_NAME "librgsafemath.dylib")
+else()
+  set(RGSAFEMATH_SHARED_NAME "librgsafemath.so")
+endif()
+# find_program keeps a value that is already set, including an empty one.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  foreach(_rgsafemath_tool RGSAFEMATH_OBJCOPY RGSAFEMATH_NM)
+    if(DEFINED ${_rgsafemath_tool} AND NOT ${_rgsafemath_tool})
+      unset(${_rgsafemath_tool} CACHE)
+      unset(${_rgsafemath_tool})
+    endif()
+  endforeach()
+  find_program(RGSAFEMATH_OBJCOPY NAMES objcopy llvm-objcopy REQUIRED)
+  find_program(RGSAFEMATH_NM NAMES nm llvm-nm REQUIRED)
+else()
+  set(RGSAFEMATH_OBJCOPY "")
+  set(RGSAFEMATH_NM "")
+endif()
 
 add_custom_command(
   OUTPUT "${RGSAFEMATH_STATIC_LIB}"
@@ -46,8 +68,14 @@ add_custom_command(
           "-DRGSAFEMATH_CARGO=${CARGO_EXECUTABLE}"
           "-DRGSAFEMATH_MANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
           "-DRGSAFEMATH_HOST_WIN32=${RGSAFEMATH_HOST_WIN32}"
+          "-DRGSAFEMATH_PYTHON=${Python3_EXECUTABLE}"
+          "-DRGSAFEMATH_SHARED_NAME=${RGSAFEMATH_SHARED_NAME}"
+          "-DRGSAFEMATH_OBJCOPY=${RGSAFEMATH_OBJCOPY}"
+          "-DRGSAFEMATH_NM=${RGSAFEMATH_NM}"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/cmake_cargo_build.cmake"
-  DEPENDS "${RGSAFEMATH_CARGO_TARGET_FILE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/cmake_cargo_build.cmake"
+  DEPENDS "${RGSAFEMATH_CARGO_TARGET_FILE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/scripts/cmake_cargo_build.cmake"
+          "${CMAKE_CURRENT_SOURCE_DIR}/scripts/meson_cargo_build.py"
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
   COMMENT "Building librgsafemath via Cargo (${RGSAFEMATH_CARGO_PROFILE})"
   VERBATIM
@@ -70,6 +98,16 @@ add_library(rgsafemath::rgsafemath ALIAS rgsafemath)
 
 if(RGSAFEMATH_BUILD_TESTS)
   enable_testing()
+
+  if(RGSAFEMATH_NM)
+    add_test(
+      NAME static_archive_symbols
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_archive_symbols.py"
+              "${RGSAFEMATH_NM}"
+              "${RGSAFEMATH_STATIC_LIB}"
+    )
+  endif()
 
   add_executable(c_abi_test tests/c_abi_test.c)
   target_link_libraries(c_abi_test PRIVATE rgsafemath::rgsafemath)

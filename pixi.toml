@@ -1,6 +1,6 @@
 [workspace]
 name = "rgsafemath"
-version = "0.13.0"
+version = "0.14.0"
 description = "Certified compensated floating-point, Ozaki-II GEMM, and Sollya elementary kernels"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 channels = ["conda-forge"]
@@ -33,8 +33,8 @@ sphinx-ookcite = { git = "https://github.com/TurtleTech-ehf/ookcite-ssg", tag = 
 ford = ">=7.0"
 
 [feature.docs.tasks]
-doxygen = "(cd docs && mkdir -p _build/doxygen && doxygen Doxyfile)"
-ford = "(cd docs && ford ford.md)"
+doxygen = "(cd docs && mkdir -p _build/doxygen && doxygen Doxyfile && python ../scripts/repair_api_docs.py doxygen _build/doxygen/html)"
+ford = "(cd docs && ford ford.md && python ford_links.py && python ../scripts/repair_api_docs.py ford _build/ford)"
 rustdoc = "cargo doc --workspace --no-deps"
 docbld = { cmd = "sphinx-build -W --keep-going -b html docs/source docs/build", depends-on = ["doxygen", "ford", "rustdoc"] }
 

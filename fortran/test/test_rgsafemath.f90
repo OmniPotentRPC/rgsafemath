@@ -2,7 +2,7 @@
 program test_rgsafemath
   use, intrinsic :: iso_fortran_env, only: int64
   use, intrinsic :: iso_c_binding, only: c_int64_t
-  use, intrinsic :: ieee_arithmetic, only: ieee_is_nan, ieee_quiet_nan, ieee_value
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_nan, ieee_negative_inf, ieee_quiet_nan, ieee_value
   use rgsafemath
   implicit none
 
@@ -42,6 +42,33 @@ program test_rgsafemath
   if (abs(dot2(xs, ys) - 7.0_wp) > 0.0_wp) then
     error stop "dot2 cancellation failed"
   end if
+
+  ! An infinite term gives the infinity of plain arithmetic.
+  xs(2) = ieee_value(1.0_wp, ieee_negative_inf)
+  f_sum = sum2(xs)
+  r_dot = dot2(xs, ys)
+  fab1 = dot_k(xs, ys, 3)
+  fab2 = sum_k(xs, 3)
+  if (f_sum > -huge(1.0_wp) .or. ieee_is_nan(f_sum) .or. &
+      r_dot > -huge(1.0_wp) .or. ieee_is_nan(r_dot) .or. &
+      ieee_is_nan(fab1) .or. ieee_is_nan(fab2)) then
+    error stop "a compensated sum lost an infinity"
+  end if
+
+  ! The error of the last addition overflows, and the sum does not.
+  xs(1:2) = [-3.5594711432566133e307_wp, huge(1.0_wp)]
+  f_sum = xs(1) + xs(2)
+  r_sum = sum2(xs(1:2))
+  r_dot = dot2(xs(1:2), [1.0_wp, 1.0_wp])
+  fab1 = sum_k(xs(1:2), 3)
+  fab2 = dot_k(xs(1:2), [1.0_wp, 1.0_wp], 3)
+  if (transfer(r_sum, nan_bits) /= transfer(f_sum, nan_bits) .or. &
+      transfer(r_dot, nan_bits) /= transfer(f_sum, nan_bits) .or. &
+      transfer(fab1, nan_bits) /= transfer(f_sum, nan_bits) .or. &
+      transfer(fab2, nan_bits) /= transfer(f_sum, nan_bits)) then
+    error stop "a compensated sum of large numbers failed"
+  end if
+  xs(1:2) = [1.0e16_wp, 1.0_wp]
 
   call ozaki2_dot(xs, ys, val, bnd, ierr)
   if (ierr /= 0 .or. abs(val - 7.0_wp) > bnd) then

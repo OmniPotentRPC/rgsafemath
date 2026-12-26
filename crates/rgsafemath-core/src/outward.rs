@@ -278,7 +278,11 @@ mod tests {
             assert_eq!((sub_down(a, b), sub_up(a, b)), ends(x - y), "{a:e} - {b:e}");
             assert_eq!((mul_down(a, c), mul_up(a, c)), ends(x * z), "{a:e} * {c:e}");
             if c != 0.0 {
-                assert_eq!((div_down(a, c), div_up(a, c)), ends(x / z), "{a:e} / {c:e}");
+                assert_eq!(
+                    (div_down(a, c), div_up(a, c)),
+                    ends(x.div_scalar(c)),
+                    "{a:e} / {c:e}"
+                );
             }
         }
     }

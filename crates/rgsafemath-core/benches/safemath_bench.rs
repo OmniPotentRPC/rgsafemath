@@ -304,6 +304,7 @@ fn bench_circular_and_hyperbolic(c: &mut Criterion) {
     type Function = fn(f64) -> f64;
     type Slice = fn(&[f64], &mut [f64]);
     type Case = (&'static str, (f64, f64), Function, Function, Option<Slice>);
+    type OfTwo = fn(f64, f64) -> f64;
     let cases: [Case; 10] = [
         (
             "sin",
@@ -381,7 +382,7 @@ fn bench_circular_and_hyperbolic(c: &mut Criterion) {
         }
     }
     let (xs, ys) = (grid((0.1, 10.0)), grid((-3.0, 3.0)));
-    let pairs: [(&str, fn(f64, f64) -> f64, fn(f64, f64) -> f64); 2] = [
+    let pairs: [(&str, OfTwo, OfTwo); 2] = [
         ("pow", f64::powf, rg::pow_certified),
         ("hypot", f64::hypot, rg::hypot_certified),
     ];

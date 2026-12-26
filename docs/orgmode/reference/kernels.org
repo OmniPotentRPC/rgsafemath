@@ -205,8 +205,8 @@ duplication formula of the gamma function.
 | =student_t_sf_certified=, =student_t_cdf_certified= | nu 2^-20 to 2^28 | 0.5002 | 0.501 |
 | =student_t_quantile_certified= | nu 2^-20 to 2^28 | 0.5019 | 0.502 |
 
-The errors of =sin= and =cos= come from a search among angles near =pi / 4= whose
-reduced angle has a large low part.
+The errors of =sin= and =cos= come from a search among angles near =pi / 4=
+whose reduced angle has a large low part.
 The random search found 0.5138 and 0.5142.
 
 Some results have no such figure:
@@ -359,13 +359,13 @@ A cell of =--= marks kernels not wrapped in Fortran.
   =cos_certified_slice=.
   Both: =sincos_certified= and =sincos_certified_slice=.
   Their quotient: =tan_certified=.
-- =rgsafemath_core::hyperbolic=: =sinh_certified=, =cosh_certified=,
-  =sinhcosh_certified=, =tanh_certified=, each with a slice.
+- =rgsafemath_core::hyperbolic=: =sinh_certified=,
+  =cosh_certified=, =sinhcosh_certified=, =tanh_certified=, each with a slice.
   Their inverses: =asinh_certified=, =acosh_certified=, =atanh_certified=.
-- =rgsafemath_core::power=: =pow_certified=, =hypot_certified=, =cbrt_certified=.
-- =rgsafemath_core::outward=: sums, products, quotients and roots rounded to one
-  side: =add_up=, =sub_up=, =mul_up=, =div_up=, =sqrt_up=, and the same with
-  =_down=.
+- =rgsafemath_core::power=: =pow_certified=,
+  =hypot_certified=, =cbrt_certified=.
+- =rgsafemath_core::outward=: sums, products, quotients and roots rounded to one side: =add_up=,
+  =sub_up=, =mul_up=, =div_up=, =sqrt_up=, and the same with =_down=.
 - =rgsafemath_core::statistics=: =ln_gamma_certified=.
   Normal distribution: =normal_cdf_certified=, =normal_sf_certified=,
   =normal_pdf_certified=.

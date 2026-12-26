@@ -20,6 +20,13 @@
 //!
 //! `alpha` multiplies the finished sum of a tile.
 //!
+//! A symmetric rank-k update is the product of a matrix and its transpose on one triangle of
+//! `C`. The same drivers run it and leave out the tiles of the other triangle. A tile on the
+//! diagonal covers a square of at most 8 rows and columns, of which one triangle belongs to
+//! the result: it runs on a copy of that square, and its triangle goes back to `C`. The
+//! copy holds the triangle on both sides of its diagonal, so the tile computes an entry of
+//! the other side from the numbers of its mirror image, in the same order.
+//!
 //! No register multiplies a number that the operands do not hold by a number that they do.
 //! A tile of 9 to 23 rows moves its last register back so that it ends at the last row. The
 //! register then shares rows with the one before it, both hold the same sum for each of
@@ -66,6 +73,17 @@ impl Update {
             Self::Scale
         }
     }
+}
+
+/// The entries of `C` that a product writes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Part {
+    /// Every entry.
+    All,
+    /// The entries on and below the diagonal of a square `C`.
+    Lower,
+    /// The entries on and above the diagonal of a square `C`.
+    Upper,
 }
 
 /// A tile kernel.
@@ -608,6 +626,81 @@ fn pick(rows: usize, slot: usize, asm: bool) -> Tile {
     }
 }
 
+/// The square of `width` rows and columns on the diagonal of a triangle of `C`.
+///
+/// A tile writes every entry of its rows and columns, and one triangle of this square does
+/// not belong to the result. The tile therefore runs on a copy of the square, and the
+/// entries of the triangle go back to `C`.
+///
+/// The copy holds each old entry of the triangle twice, at its place and at the mirror
+/// image of its place. The operands are a matrix and its transpose, so the products of
+/// entry `(i, j)` are those of entry `(j, i)` with their factors exchanged. An entry on the
+/// other side of the diagonal therefore repeats the arithmetic of an entry of the
+/// triangle, number for number, and raises no floating-point exception of its own.
+///
+/// The arguments are those of a [`Tile`] of `width` rows, with `c` at the entry on the
+/// diagonal, and `slot` is the place of the width in a row of `TILES`.
+///
+/// # Safety
+///
+/// As for [`Tile`] with `width` rows, where `width` is 1, 2, 4 or 8, except that only the
+/// triangle of the square at `c` is read and written. Entry `(p, j)` of `B` equals entry
+/// `(j, p)` of `A`.
+#[target_feature(enable = "avx512f")]
+unsafe fn corner(
+    lower: bool,
+    width: usize,
+    slot: usize,
+    k: usize,
+    a: *const f64,
+    a_step: isize,
+    b: *const f64,
+    b_col: isize,
+    b_step: isize,
+    c: *mut f64,
+    ldc: isize,
+    alpha: f64,
+    beta: f64,
+    update: Update,
+) {
+    debug_assert!(width <= 8 && width == [1, 2, 4, 8][slot]);
+    let mut square = [0.0_f64; 64];
+    // The rows of column `j` of the square that lie in the triangle.
+    let rows = |j: usize| if lower { j..width } else { 0..j + 1 };
+    // SAFETY: the caller makes the triangle of the square at `c` readable and writable and
+    // upholds the contract of the tile, which writes the 8 by 8 copy.
+    unsafe {
+        if update != Update::Store {
+            for j in 0..width {
+                for i in rows(j) {
+                    let old = *c.wrapping_offset(i as isize + j as isize * ldc);
+                    square[i + 8 * j] = old;
+                    square[j + 8 * i] = old;
+                }
+            }
+        }
+        TILES[0][slot](
+            k,
+            a,
+            a_step,
+            b,
+            b_col,
+            b_step,
+            square.as_mut_ptr(),
+            8,
+            width,
+            alpha,
+            beta,
+            update,
+        );
+        for j in 0..width {
+            for i in rows(j) {
+                *c.wrapping_offset(i as isize + j as isize * ldc) = square[i + 8 * j];
+            }
+        }
+    }
+}
+
 /// Writes `dst[q * dst_step + r] = src[r * src_step + q]` for `r < 8` and `q < nq`, with
 /// zero in place of the rows `r >= live`.
 ///
@@ -773,13 +866,16 @@ unsafe fn pack_b(b: View, p0: usize, kc: usize, j0: usize, nc: usize, dst: *mut 
     }
 }
 
-/// The product of operands where they lie. The columns of `a` are contiguous.
+/// The product of operands where they lie, on one part of `C`. The columns of `a` are
+/// contiguous.
 ///
 /// # Safety
 ///
-/// As for [`gemm`], with `a.rs == 1`.
+/// As for [`gemm`], with `a.rs == 1`. For a triangle `m == n`, and only that triangle of `C`
+/// is writable.
 #[target_feature(enable = "avx512f")]
 unsafe fn unpacked(
+    part: Part,
     m: usize,
     n: usize,
     k: usize,
@@ -792,16 +888,46 @@ unsafe fn unpacked(
     update: Update,
     asm: bool,
 ) {
+    debug_assert!(part == Part::All || m == n);
     let mut j = 0;
     while j < n {
         let (width, slot) = widest(n - j);
         let bj = b.at(0, j);
         let cj = c.wrapping_offset(j as isize * ldc);
-        let mut i = 0;
-        while i < m {
-            let rows = (m - i).min(24);
+        // The rows of these columns that tiles write in place. In a triangle the rows
+        // `j .. j + width` are the square on the diagonal.
+        let (first, last) = match part {
+            Part::All => (0, m),
+            Part::Lower => (j + width, m),
+            Part::Upper => (0, j),
+        };
+        if part != Part::All {
+            // SAFETY: the square of the rows and columns `j .. j + width` lies on the
+            // diagonal of `C`, and its rows of `A` and columns of `B` lie in the operands.
+            unsafe {
+                corner(
+                    part == Part::Lower,
+                    width,
+                    slot,
+                    k,
+                    a.at(j, 0),
+                    a.cs,
+                    bj,
+                    b.cs,
+                    b.rs,
+                    cj.wrapping_add(j),
+                    ldc,
+                    alpha,
+                    beta,
+                    update,
+                );
+            }
+        }
+        let mut i = first;
+        while i < last {
+            let rows = (last - i).min(24);
             // SAFETY: the tile covers rows `i .. i + rows` and columns `j .. j + width`,
-            // which lie inside the three matrices.
+            // which lie inside the three matrices and inside the part of `C`.
             unsafe {
                 pick(rows, slot, asm)(
                     k,
@@ -825,14 +951,22 @@ unsafe fn unpacked(
 }
 
 /// The product of a packed block of `A` with `mc` rows and a packed block of `B` with `nc`
-/// columns, both with `kc` columns of `A`.
+/// columns, both with `kc` columns of `A`, on one part of `C`.
+///
+/// The block starts at row `row0` and column `col0` of `C` as a whole, which decides the
+/// entries of a triangle.
 ///
 /// # Safety
 ///
 /// The CPU has AVX-512F. `kc >= 1`. `ap` and `bp` hold the panels that [`pack_a`] and
-/// [`pack_b`] write for these sizes, and the `mc` by `nc` matrix at `c` is writable.
+/// [`pack_b`] write for these sizes, and the entries of the part in the `mc` by `nc` matrix
+/// at `c` are writable. For a triangle `row0` is a multiple of 24 and `col0` one of 8, and
+/// a block that ends before the last row of `C` has a multiple of 24 rows.
 #[target_feature(enable = "avx512f")]
 unsafe fn macro_kernel(
+    part: Part,
+    row0: usize,
+    col0: usize,
     mc: usize,
     nc: usize,
     kc: usize,
@@ -846,6 +980,7 @@ unsafe fn macro_kernel(
     asm: bool,
 ) {
     debug_assert!(kc >= 1);
+    debug_assert!(part == Part::All || (row0.is_multiple_of(24) && col0.is_multiple_of(8)));
     let mut jr = 0;
     while jr < nc {
         let cols = (nc - jr).min(8);
@@ -855,15 +990,52 @@ unsafe fn macro_kernel(
         while j0 < cols {
             let (width, slot) = widest(cols - j0);
             let cj = c.wrapping_offset((jr + j0) as isize * ldc);
-            let mut ir = 0;
-            while ir < mc {
-                let rows = (mc - ir).min(24);
-                // SAFETY: panel `ir / 24` of `A` lies inside the packed block, and the tile
-                // covers rows `ir .. ir + rows` and columns `jr + j0 .. jr + j0 + width`.
+            // The first column of the tiles in `C` as a whole, and the rows of the block
+            // that tiles write in place: all of them, those below the square on the
+            // diagonal, or those above it.
+            let col = col0 + jr + j0;
+            let (first, last) = match part {
+                Part::All => (0, mc),
+                Part::Lower => ((col + width).saturating_sub(row0).min(mc), mc),
+                Part::Upper => (0, col.saturating_sub(row0).min(mc)),
+            };
+            if part != Part::All && col >= row0 && col < row0 + mc {
+                // The square on the diagonal starts at row `at` of the block. Its rows lie
+                // in one group of eight, so they lie in one panel of `A` and in the block.
+                let at = col - row0;
+                debug_assert!(at % 24 + width <= 24 && at + width <= mc);
+                // SAFETY: the rows `at .. at + width` lie inside one panel of the packed
+                // block, and the square lies on the diagonal of `C`.
+                unsafe {
+                    corner(
+                        part == Part::Lower,
+                        width,
+                        slot,
+                        kc,
+                        ap.add(at / 24 * kc * 24 + at % 24),
+                        24,
+                        panel_b.add(j0),
+                        1,
+                        8,
+                        cj.wrapping_add(at),
+                        ldc,
+                        alpha,
+                        beta,
+                        update,
+                    );
+                }
+            }
+            let mut ir = first;
+            while ir < last {
+                // A tile stays inside one panel of 24 rows.
+                let rows = (last - ir).min(24 - ir % 24);
+                // SAFETY: the rows `ir .. ir + rows` lie inside panel `ir / 24` of the
+                // packed block, and the tile covers these rows and the columns
+                // `jr + j0 .. jr + j0 + width`, which lie in the part of `C`.
                 unsafe {
                     pick(rows, slot, asm)(
                         kc,
-                        ap.add(ir / 24 * kc * 24),
+                        ap.add(ir / 24 * kc * 24 + ir % 24),
                         24,
                         panel_b.add(j0),
                         1,
@@ -891,13 +1063,14 @@ fn balanced(len: usize, cap: usize, unit: usize) -> usize {
     (len.div_ceil(blocks).div_ceil(unit) * unit).min(cap)
 }
 
-/// The product through packed blocks.
+/// The product through packed blocks, on one part of `C`.
 ///
 /// # Safety
 ///
-/// As for [`gemm`].
+/// As for [`gemm`]. For a triangle `m == n`, and only that triangle of `C` is writable.
 #[target_feature(enable = "avx512f")]
 unsafe fn packed(
+    part: Part,
     tuning: &GemmTuning,
     m: usize,
     n: usize,
@@ -935,12 +1108,27 @@ unsafe fn packed(
             let mut ic = 0;
             while ic < m {
                 let mc = (m - ic).min(mb);
+                // Whether the block holds an entry of the part: a row at or below one of
+                // its columns for the lower triangle, at or above one for the upper.
+                let wanted = match part {
+                    Part::All => true,
+                    Part::Lower => ic + mc > jc,
+                    Part::Upper => ic < jc + nc,
+                };
+                if !wanted {
+                    ic += mc;
+                    continue;
+                }
                 // SAFETY: the block of `a` lies inside the matrix, `ap` has room for
                 // `mb * kb` numbers, where `mb` is a multiple of 24, and the block of `c`
-                // lies inside the matrix.
+                // lies inside the matrix. `ic` is a multiple of `mb` and `jc` one of `nb`,
+                // which is a multiple of 8.
                 unsafe {
                     pack_a(a, ic, mc, pc, kc, ap);
                     macro_kernel(
+                        part,
+                        ic,
+                        jc,
                         mc,
                         nc,
                         kc,
@@ -989,10 +1177,77 @@ pub(super) unsafe fn gemm(
     // SAFETY: the caller upholds the contract above, which is that of both paths.
     unsafe {
         if small {
-            unpacked(m, n, k, alpha, a, b, beta, c, ldc, update, tuning.asm);
+            unpacked(
+                Part::All,
+                m,
+                n,
+                k,
+                alpha,
+                a,
+                b,
+                beta,
+                c,
+                ldc,
+                update,
+                tuning.asm,
+            );
         } else {
             with_buffers(|buffers| {
-                packed(tuning, m, n, k, alpha, a, b, beta, c, ldc, update, buffers);
+                packed(
+                    Part::All,
+                    tuning,
+                    m,
+                    n,
+                    k,
+                    alpha,
+                    a,
+                    b,
+                    beta,
+                    c,
+                    ldc,
+                    update,
+                    buffers,
+                );
+            });
+        }
+    }
+}
+
+/// `C <- alpha * A * A^T + beta * C` on one triangle of the square `C` of order `n` with
+/// AVX-512, where `a` is the `n` by `k` view of `A` and `b` the `k` by `n` view of its
+/// transpose.
+///
+/// # Safety
+///
+/// The CPU has AVX-512F. `n` and `k` are at least 1. Both views are readable. The triangle
+/// of the order `n` matrix at `c` with leading dimension `ldc` is writable and overlaps
+/// neither view, and the other triangle is neither read nor written. `tuning` is
+/// normalized.
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn syrk(
+    tuning: &GemmTuning,
+    lower: bool,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: View,
+    b: View,
+    beta: f64,
+    c: *mut f64,
+    ldc: isize,
+) {
+    let update = Update::of(beta);
+    let part = if lower { Part::Lower } else { Part::Upper };
+    let small = a.rs == 1 && n.saturating_mul(k) <= tuning.unpacked;
+    // SAFETY: the caller upholds the contract above, which is that of both paths.
+    unsafe {
+        if small {
+            unpacked(part, n, n, k, alpha, a, b, beta, c, ldc, update, tuning.asm);
+        } else {
+            with_buffers(|buffers| {
+                packed(
+                    part, tuning, n, n, k, alpha, a, b, beta, c, ldc, update, buffers,
+                );
             });
         }
     }

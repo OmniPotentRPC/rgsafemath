@@ -85,6 +85,8 @@ pub use level1::{
 #[doc(hidden)]
 pub use level2::{GemvTuning, gemv_raw_with};
 pub use level2::{gemv, gemv_raw};
+#[doc(hidden)]
+pub use level3::syrk_raw_with;
 pub use level3::{Uplo, syrk, syrk_raw};
 
 /// Whether an operand enters a product as stored or transposed.

@@ -5,7 +5,7 @@
 
 use alloc::vec;
 
-use super::{Op, extent, gemm_raw};
+use super::{GemmTuning, Op, extent, gemm_raw_with};
 
 /// The triangle of a symmetric matrix that a routine reads and writes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,8 +16,7 @@ pub enum Uplo {
     Lower,
 }
 
-/// Columns of `C` that one pass updates. A multiple of the 24 rows and the 8 columns of a
-/// tile of the matrix product.
+/// Columns of `C` that one pass of the portable update covers.
 const BLOCK: usize = 96;
 
 /// The rows of column `j` of an order `n` matrix that lie in the triangle.
@@ -76,24 +75,19 @@ unsafe fn empty(uplo: Uplo, n: usize, alpha: f64, beta: f64, c: *mut f64, ldc: u
     }
 }
 
-/// `C <- alpha * op(A) * op(A)^T + beta * C` on one triangle, by address.
-///
-/// `C` is symmetric of order `n` and column-major. With [`Op::NoTrans`] `A` is `n` by `k`
-/// and the update is `A * A^T`, and with [`Op::Trans`] `A` is `k` by `n` and the update is
-/// `A^T * A`. The other triangle of `C` is neither read nor written. With `alpha == 0` or
-/// `k == 0` `A` is not read, and with `beta == 0` the old entries of `C` are not read.
-/// With `k == 0` the triangle becomes `beta * C`, except that [`Op::Trans`] gives
-/// `alpha * 0 + beta * C` as in the reference BLAS, which is a NaN for an infinite or NaN
-/// `alpha`.
+/// The update through matrix products of blocks: the square on the diagonal of each
+/// block of columns as a full product, whose triangle goes to `C`, and the rows below or
+/// above it as a product in place.
 ///
 /// # Safety
 ///
-/// `a` and `c` address column-major matrices of the stated shapes with the stated leading
-/// dimensions, each at least the row count of its matrix and at least 1. `A` is readable,
-/// the triangle of `C` is writable and overlaps no number of `A`. Every index fits `isize`.
-pub unsafe fn syrk_raw(
+/// As for [`syrk_raw`], with `n`, `k` and `alpha` different from zero. `transposed` is the
+/// operation that turns the rows of `op(A)` into `op(A)^T`.
+unsafe fn blocked(
+    tuning: &GemmTuning,
     uplo: Uplo,
     op: Op,
+    transposed: Op,
     n: usize,
     k: usize,
     alpha: f64,
@@ -103,30 +97,10 @@ pub unsafe fn syrk_raw(
     c: *mut f64,
     ldc: usize,
 ) {
-    if n == 0 {
-        return;
-    }
-    if alpha == 0.0 || k == 0 {
-        // SAFETY: the caller gives a writable triangle.
-        unsafe {
-            if alpha != 0.0 && op == Op::Trans {
-                // The reference multiplies the empty sum by `alpha` for a transposed `A`.
-                empty(uplo, n, alpha, beta, c, ldc);
-            } else {
-                scale(uplo, n, beta, c, ldc);
-            }
-        }
-        return;
-    }
-    // `op(A)` with its rows from `row` on, as an operand of the matrix product, and the
-    // operation that turns the same rows into `op(A)^T`.
+    // `op(A)` with its rows from `row` on, as an operand of the matrix product.
     let rows_from = |row: usize| match op {
         Op::NoTrans => a.wrapping_add(row),
         Op::Trans => a.wrapping_add(row * lda),
-    };
-    let transposed = match op {
-        Op::NoTrans => Op::Trans,
-        Op::Trans => Op::NoTrans,
     };
     let width = n.min(BLOCK);
     let mut square = vec![0.0_f64; width * width];
@@ -137,7 +111,8 @@ pub unsafe fn syrk_raw(
         // `square` holds `jb * jb` numbers.
         unsafe {
             // The block on the diagonal, as a full square, and then its triangle into `C`.
-            gemm_raw(
+            gemm_raw_with(
+                tuning,
                 op,
                 transposed,
                 jb,
@@ -169,7 +144,8 @@ pub unsafe fn syrk_raw(
             match uplo {
                 Uplo::Lower => {
                     let below = n - j0 - jb;
-                    gemm_raw(
+                    gemm_raw_with(
+                        tuning,
                         op,
                         transposed,
                         below,
@@ -186,7 +162,8 @@ pub unsafe fn syrk_raw(
                     );
                 }
                 Uplo::Upper => {
-                    gemm_raw(
+                    gemm_raw_with(
+                        tuning,
                         op,
                         transposed,
                         j0,
@@ -205,6 +182,125 @@ pub unsafe fn syrk_raw(
             }
         }
         j0 += jb;
+    }
+}
+
+/// `C <- alpha * op(A) * op(A)^T + beta * C` on one triangle, by address, with a given
+/// tuning of the matrix product.
+///
+/// For tests and tuning sweeps. Every tuning is valid: the block sizes go through
+/// [`GemmTuning::normalized`].
+///
+/// # Safety
+///
+/// As for [`syrk_raw`].
+#[doc(hidden)]
+pub unsafe fn syrk_raw_with(
+    tuning: &GemmTuning,
+    uplo: Uplo,
+    op: Op,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: *const f64,
+    lda: usize,
+    beta: f64,
+    c: *mut f64,
+    ldc: usize,
+) {
+    if n == 0 {
+        return;
+    }
+    if alpha == 0.0 || k == 0 {
+        // SAFETY: the caller gives a writable triangle.
+        unsafe {
+            if alpha != 0.0 && op == Op::Trans {
+                // The reference multiplies the empty sum by `alpha` for a transposed `A`.
+                empty(uplo, n, alpha, beta, c, ldc);
+            } else {
+                scale(uplo, n, beta, c, ldc);
+            }
+        }
+        return;
+    }
+    // The operation that turns the rows of `op(A)` into `op(A)^T`.
+    let transposed = match op {
+        Op::NoTrans => Op::Trans,
+        Op::Trans => Op::NoTrans,
+    };
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            let tuning = tuning.normalized();
+            // SAFETY: the CPU has AVX-512F, the two views are `op(A)` and its transpose, and
+            // the caller upholds the contract of `syrk_raw`.
+            unsafe {
+                super::avx512::syrk(
+                    &tuning,
+                    uplo == Uplo::Lower,
+                    n,
+                    k,
+                    alpha,
+                    super::View::of(op, a, lda),
+                    super::View::of(transposed, a, lda),
+                    beta,
+                    c,
+                    ldc as isize,
+                );
+            }
+            return;
+        }
+    }
+    // SAFETY: the caller upholds the contract of `syrk_raw`.
+    unsafe {
+        blocked(
+            tuning, uplo, op, transposed, n, k, alpha, a, lda, beta, c, ldc,
+        );
+    }
+}
+
+/// `C <- alpha * op(A) * op(A)^T + beta * C` on one triangle, by address.
+///
+/// `C` is symmetric of order `n` and column-major. With [`Op::NoTrans`] `A` is `n` by `k`
+/// and the update is `A * A^T`, and with [`Op::Trans`] `A` is `k` by `n` and the update is
+/// `A^T * A`. The other triangle of `C` is neither read nor written. With `alpha == 0` or
+/// `k == 0` `A` is not read, and with `beta == 0` the old entries of `C` are not read.
+/// With `k == 0` the triangle becomes `beta * C`, except that [`Op::Trans`] gives
+/// `alpha * 0 + beta * C` as in the reference BLAS, which is a NaN for an infinite or NaN
+/// `alpha`.
+///
+/// # Safety
+///
+/// `a` and `c` address column-major matrices of the stated shapes with the stated leading
+/// dimensions, each at least the row count of its matrix and at least 1. `A` is readable,
+/// the triangle of `C` is writable and overlaps no number of `A`. Every index fits `isize`.
+pub unsafe fn syrk_raw(
+    uplo: Uplo,
+    op: Op,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: *const f64,
+    lda: usize,
+    beta: f64,
+    c: *mut f64,
+    ldc: usize,
+) {
+    // SAFETY: the caller upholds the same contract.
+    unsafe {
+        syrk_raw_with(
+            &GemmTuning::current(),
+            uplo,
+            op,
+            n,
+            k,
+            alpha,
+            a,
+            lda,
+            beta,
+            c,
+            ldc,
+        );
     }
 }
 

@@ -35,3 +35,25 @@ def test_status_error_does_not_satisfy_the_long_dot_grep(tmp_path: Path):
     grep = shutil.which("grep")
     assert subprocess.call([grep, "-q", script_line, str(good)]) == 0
     assert subprocess.call([grep, "-q", script_line, str(bad)]) == 1
+
+
+def test_dot2_lanes_wait_grows_with_the_input():
+    node = shutil.which("node")
+    if node is None:
+        import pytest
+
+        pytest.skip("node is not installed")
+    module = (ROOT / "python/rgsafemath/webgpu_dispatch.mjs").as_uri()
+    long_bytes = 8 + 16 * 1456000
+    script = (
+        f"import {{ submitBudget }} from {module!r};"
+        f"console.log(submitBudget(0), submitBudget({long_bytes}));"
+    )
+    out = subprocess.check_output([node, "--input-type=module", "-e", script], text=True)
+    base, long_wait = (int(part) for part in out.split())
+    assert base == 120000
+    # SwiftShader took about 0.19 ms per pair. The long dot needs well over two minutes.
+    assert long_wait >= 120000 + 1456000 * 0.4
+    source = (ROOT / "python/rgsafemath/webgpu_dispatch.mjs").read_text()
+    assert "const timeout = timeoutMs ?? submitBudget(input.byteLength);" in source
+    assert 'withTimeout(device.queue.onSubmittedWorkDone(), timeout, "dot2 lanes")' in source

@@ -199,6 +199,15 @@ Results that were NaN, infinite or too narrow for no good reason are listed unde
 
 
 ### Fixed
+- The WebGPU `dot2` lanes dispatch waits longer as its input grows.
+  A software adapter needs more than two minutes for the 1456000-pair dot.
+- The Highway kernels declare their native-FMA helpers only on a native-FMA
+  target.
+  A baseline target no longer rejects those declarations as unused.
+- The documentation build repairs Doxygen index anchors and FORD type links.
+  Doxygen 1.18 writes `index__7E` for the destructor letter and leaves some
+  index letters without an anchor.
+  FORD can write the absolute build path into a return-value type link.
 - The crates.io publish workflow gives `id-token: write` to the publish job alone.
   The workflow itself keeps read access.
 - On Linux the Meson and CMake builds keep only the `rgsafemath_` functions

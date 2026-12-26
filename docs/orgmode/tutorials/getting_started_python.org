@@ -349,6 +349,9 @@ The shaders emulate the reduction with integer limbs.
 =webgpu.dot2= runs those integer add, multiply, divide, and fused multiply-add
 operations as sixteen workgroups.
 Each workgroup is one lane, and a second dispatch merges those lanes.
+The wait for those lanes is two minutes plus one millisecond for every 32 input
+bytes.
+That longer wait lets a long =dot2= finish on SwiftShader.
 The lane kernel calls each operation from one site.
 The interpreter for =erfcx= stays a sequential loop with one site per operation.
 The lane counts match the native product.

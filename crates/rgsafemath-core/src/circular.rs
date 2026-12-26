@@ -237,7 +237,7 @@ fn sin_inline(x: f64) -> f64 {
 
 fma_dispatch! {
     /// Sine of an angle in radians over the full binary64 domain, with no `libm`
-    /// dependency. The largest error found is `0.511 ULP`.
+    /// dependency. The largest error found is `0.514 ULP`.
     ///
     /// ```
     /// use rgsafemath_core::sin_certified;
@@ -261,7 +261,7 @@ fn cos_inline(x: f64) -> f64 {
 
 fma_dispatch! {
     /// Cosine of an angle in radians over the full binary64 domain, with no `libm`
-    /// dependency. The largest error found is `0.511 ULP`.
+    /// dependency. The largest error found is `0.515 ULP`.
     pub fn cos_certified(x: f64) -> f64 => cos_inline;
 }
 

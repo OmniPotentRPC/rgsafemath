@@ -56,6 +56,29 @@ Slices use AVX-512F on the first two CPUs, and AVX2 with FMA on the EPYC 7713:
 
 The vector code of the last four is the same in both versions.
 
+The next table compares the circular and hyperbolic functions and the powers and
+roots with the functions of the Rust standard library, on one core of a Ryzen 9
+9950X.
+Those call glibc 2.43, except that the library computes =asinh=, =acosh= and
+=atanh= from its logarithms.
+The times are Criterion medians over 1024 arguments, in nanoseconds per number.
+The slices use AVX-512F.
+
+| Function | Arguments | Standard library | Certified | Slice |
+|----------+-----------+------------------+-----------+-------|
+| =sin= | -10 to 10 | 12.9 | 12.7 | 1.21 |
+| =cos= | -10 to 10 | 13.9 | 12.3 | 1.03 |
+| =tan= | -10 to 10 | 15.1 | 24.6 | |
+| =sinh= | -4 to 4 | 21.0 | 26.8 | 2.44 |
+| =cosh= | -4 to 4 | 7.30 | 19.4 | 1.82 |
+| =tanh= | -4 to 4 | 11.2 | 17.7 | 1.69 |
+| =asinh= | -10 to 10 | 24.3 | 52.1 | |
+| =acosh= | 1 to 10 | 6.40 | 31.9 | |
+| =atanh= | -0.95 to 0.95 | 7.60 | 20.8 | |
+| =cbrt= | -10 to 10 | 13.6 | 14.1 | |
+| =pow= | 0.1 to 10, exponent -3 to 3 | 10.3 | 49.0 | |
+| =hypot= | 0.1 to 10, -3 to 3 | 7.04 | 11.5 | |
+
 * Speed of the reductions, products, and Gram kernels
 
 These are Criterion medians on one core of a Ryzen 9 9950X with AVX-512F.
@@ -114,7 +137,7 @@ It is a measurement, not a proved bound.
 
 =scripts/certify/sweep_hard_cases.c= draws binary64 numbers uniformly from the
 bit patterns of an interval, so every binade gets the same share.
-It draws 10^8 numbers from each of 169 intervals.
+It draws 10^8 numbers from each of 225 intervals.
 The intervals end where a kernel changes its algorithm.
 =hard_cases.json= keeps the worst inputs of each kernel.
 
@@ -125,7 +148,7 @@ They fail above the stated maximum.
 =tests/certified_hard_cases.rs= repeats the inputs in =cargo test=.
 
 =sweep_statistics.c= searches the functions with two and three arguments.
-It draws 10^7 to 10^8 samples from each of 45 boxes.
+It draws 10^7 to 10^8 samples from each of 59 boxes.
 
 =statistics_oracles.py= computes further values of the functions in =statistics=
 with 256-bit =mpmath=.
@@ -157,6 +180,18 @@ duplication formula of the gamma function.
 | =phi2_certified= | -1e150 to 722.9 | 0.5077 | 0.508 |
 | =sinpi_certified= | 2^-1074 to 2^52 | 0.5106 | 0.511 |
 | =cospi_certified= | 2^-54 to 2^52 | 0.5108 | 0.511 |
+| =sin_certified= | every positive number | 0.5138 | 0.514 |
+| =cos_certified= | from 2^-30 | 0.5142 | 0.515 |
+| =tan_certified= | from 2^-900 | 0.5006 | 0.501 |
+| =sinh_certified= | 2^-900 to 710.475 | 0.5011 | 0.502 |
+| =cosh_certified= | 2^-30 to 710.475 | 0.5012 | 0.502 |
+| =tanh_certified= | 2^-900 to 20 | 0.5001 | 0.501 |
+| =asinh_certified= | from 2^-900 | 0.5001 | 0.501 |
+| =acosh_certified= | from 1 | 0.5000 | 0.501 |
+| =atanh_certified= | 2^-900 to 1 | 0.5001 | 0.501 |
+| =cbrt_certified= | every positive number | 0.5000 | 0.501 |
+| =pow_certified= | every positive base, exponents from 2^-10 to 2^22 in magnitude | 0.5000 | 0.501 |
+| =hypot_certified= | every positive number | 0.5000 | 0.501 |
 | =sinhc_pair_certified=, sinh(x)/x | 2^-30 to 717 | 0.5135 | 0.514 |
 | =sinhc_pair_certified=, (x cosh(x) - sinh(x))/x^3 | 2^-30 to 723.6 | 0.5092 | 0.510 |
 | =ln_gamma_certified= | -2^52 to 2.5e305 | 0.5050 | 0.506 |

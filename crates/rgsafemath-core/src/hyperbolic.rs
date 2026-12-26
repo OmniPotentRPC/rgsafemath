@@ -198,7 +198,7 @@ fn tanh_inline(x: f64) -> f64 {
 
 fma_dispatch! {
     /// Hyperbolic tangent over the full binary64 domain, with no `libm` dependency. The
-    /// largest error found is `0.502 ULP`.
+    /// largest error found is `0.501 ULP`.
     pub fn tanh_certified(x: f64) -> f64 => tanh_inline;
 }
 

@@ -441,6 +441,9 @@ fn sum2_add(sum: vec2<u32>, comp: vec2<u32>, x: vec2<u32>) -> Pair {
 }
 
 fn sum2_value(sum: vec2<u32>, comp: vec2<u32>) -> vec2<u32> {
+    if (is_nonfinite(sum)) {
+        return sum;
+    }
     return fadd_bits(sum, comp);
 }
 

@@ -431,7 +431,7 @@ const sum2Ok =
   /sum2_par_ones 40b0000000000000/.test(sum2) &&
   /sum2_main_ms /.test(sum2) &&
   /sum2_par_ms /.test(sum2);
-const overflowOk = /sum2_overflow fff8000000000000/.test(sum2);
+const overflowOk = /sum2_overflow 7ff0000000000000/.test(sum2);
 const f64Ok =
   sum2Only ||
   (/f64 failed 0(?:\n|$)/.test(f64) &&

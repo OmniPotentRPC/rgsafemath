@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -57,3 +58,30 @@ def test_dot2_lanes_wait_grows_with_the_input():
     source = (ROOT / "python/rgsafemath/webgpu_dispatch.mjs").read_text()
     assert "const timeout = timeoutMs ?? submitBudget(input.byteLength);" in source
     assert 'withTimeout(device.queue.onSubmittedWorkDone(), timeout, "dot2 lanes")' in source
+
+
+def test_python_waits_longer_than_the_runner(monkeypatch):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    from rgsafemath import webgpu
+
+    waits = []
+
+    def runner(args, timeout):
+        waits.append(timeout)
+        return 0, bytes(12), ""
+
+    monkeypatch.setattr(webgpu, "_run", runner)
+    pairs = (1, 1456000)
+    for count in pairs:
+        webgpu.dispatch_many("dot2", [np.zeros(1 + 2 * count)])
+    module = (ROOT / "python/rgsafemath/webgpu_dispatch.mjs").as_uri()
+    sizes = [8 + 16 * count for count in pairs]
+    script = (
+        f"import {{ submitBudget }} from {module!r};"
+        f"console.log(...{sizes}.map((size) => submitBudget(size)));"
+    )
+    out = subprocess.check_output([node, "--input-type=module", "-e", script], text=True)
+    for wait, inner in zip(waits, out.split(), strict=True):
+        assert wait * 1000 > int(inner)

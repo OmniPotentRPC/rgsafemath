@@ -196,10 +196,11 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 
 ### Fixed
-- The Meson and CMake builds keep only the `rgsafemath_` functions global in
-  the static archive.
-  The Rust standard-library symbols in that archive no longer collide with
-  another Rust archive.
+- On Linux the Meson and CMake builds keep only the `rgsafemath_` functions
+  global in the static archive.
+  Darwin and Windows leave that archive unchanged.
+  The Rust standard-library symbols in the Linux archive no longer collide
+  with another Rust archive.
 - The Fortran test stores each compensated result before it checks an infinity
   or a large sum.
   The Meson Fortran build accepts that test with warnings as errors.

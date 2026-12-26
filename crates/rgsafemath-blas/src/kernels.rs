@@ -466,4 +466,115 @@ mod tests {
         let repeated = unsafe { nrm2_in(Mode::Plain, 5, one.as_ptr(), 0) };
         assert!((repeated - 20f64.sqrt()).abs() <= 4.0 * f64::EPSILON * repeated);
     }
+
+    /// `2^e` for an exponent in the normal range.
+    fn pow2(e: i32) -> f64 {
+        f64::from_bits(((1023 + e) as u64) << 52)
+    }
+
+    /// Whether `got` is a number within `units` times the relative spacing of `want`. The
+    /// tolerance scales with the exact value, so an infinite result fails.
+    fn close(got: f64, want: f64, units: f64) -> bool {
+        got.is_finite() && (got - want).abs() <= units * f64::EPSILON * want
+    }
+
+    #[test]
+    fn rounded_products_and_lost_ones_tell_the_modes_apart() {
+        // Each of the products `(1 + e) * (1 - e)`, `(1 - e) * (1 + e)` and `-1 * 2`
+        // rounds to a whole number, so rounded products add up to 0 in every order. The
+        // exact sum is `-2 e^2`.
+        let e = pow2(-30);
+        let (x, y) = ([1.0 + e, 1.0 - e, -1.0], [1.0 - e, 1.0 + e, 2.0]);
+        // Lanes at the distances 1, 2 and 4 and a single running sum each add a one to a
+        // number of magnitude `2^60` first and lose it. The exact sum is 4.
+        let big = pow2(60);
+        let sum = [big, 1.0, 1.0, -big, 1.0, big, -big, 1.0];
+        // The same places with magnitudes: the exact sum is `2^55 + 8`, and the same
+        // orders give `2^55`.
+        let big = pow2(53);
+        let asum = [-big, 5.0, -1.0, big, 1.0, -big, big, -1.0];
+        for inc in [1_isize, 2, -1, -3] {
+            let (xs, ys) = (stored(&x, inc), stored(&y, inc));
+            let (x0, y0) = (first(xs.as_ptr(), 3, inc), first(ys.as_ptr(), 3, inc));
+            let (ss, ms) = (stored(&sum, inc), stored(&asum, inc));
+            let (s0, m0) = (first(ss.as_ptr(), 8, inc), first(ms.as_ptr(), 8, inc));
+            // SAFETY: `stored` laid the four vectors out at this increment.
+            unsafe {
+                let plain = dot_in(Mode::Plain, 3, x0, inc, y0, inc);
+                assert_eq!(plain.to_bits(), 0.0_f64.to_bits(), "plain dot at {inc}");
+                let plain = sum_in(Mode::Plain, false, 8, s0, inc);
+                assert_ne!(plain, 4.0, "plain sum at {inc}");
+                let plain = sum_in(Mode::Plain, true, 8, m0, inc);
+                assert_ne!(plain, pow2(55) + 8.0, "plain asum at {inc}");
+                for mode in [Mode::Compensated, Mode::Reproducible] {
+                    let dot = dot_in(mode, 3, x0, inc, y0, inc);
+                    assert_eq!(dot, -pow2(-59), "dot in {mode:?} at {inc}");
+                    let sum = sum_in(mode, false, 8, s0, inc);
+                    assert_eq!(sum, 4.0, "sum in {mode:?} at {inc}");
+                    let asum = sum_in(mode, true, 8, m0, inc);
+                    assert_eq!(asum, pow2(55) + 8.0, "asum in {mode:?} at {inc}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_norm_at_an_increment_is_a_number_close_to_the_exact_one() {
+        // The squares are whole numbers, so their sum is exact in every order.
+        let x: Vec<f64> = (0..1000).map(|i| f64::from(i % 15) - 7.0).collect();
+        let want = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+        for mode in MODES {
+            for inc in [1_isize, 3, -1, -2] {
+                let xs = stored(&x, inc);
+                // SAFETY: `stored` laid the vector out at this increment.
+                let got = unsafe { nrm2_in(mode, x.len(), first(xs.as_ptr(), x.len(), inc), inc) };
+                assert!(close(got, want, 2.0), "nrm2 in {mode:?} at {inc}: {got}");
+            }
+            let one = [-2.0_f64];
+            // SAFETY: one number, read for each element.
+            let (five, many) = unsafe {
+                (
+                    nrm2_in(mode, 5, one.as_ptr(), 0),
+                    nrm2_in(mode, 300, one.as_ptr(), 0),
+                )
+            };
+            assert!(
+                close(five, 20f64.sqrt(), 2.0),
+                "nrm2 in {mode:?} at 0: {five}"
+            );
+            assert!(
+                close(many, 1200f64.sqrt(), 2.0),
+                "nrm2 in {mode:?} at 0: {many}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_norm_carries_a_nan_past_an_infinity_in_each_mode() {
+        let n = 600;
+        for mode in MODES {
+            for inc in [1_isize, 2, -1, -3] {
+                // An infinity and a NaN in different runs of 256 numbers, in both orders.
+                for (infinite, nan) in [(3, n - 2), (n - 2, 3)] {
+                    let mut x = vec![1.5_f64; n];
+                    x[infinite] = f64::NEG_INFINITY;
+                    let xs = stored(&x, inc);
+                    // SAFETY: `stored` laid the vector out at this increment.
+                    let got = unsafe { nrm2_in(mode, n, first(xs.as_ptr(), n, inc), inc) };
+                    assert_eq!(got, f64::INFINITY, "in {mode:?} at {inc}");
+                    x[nan] = f64::NAN;
+                    let xs = stored(&x, inc);
+                    // SAFETY: as above.
+                    let got = unsafe { nrm2_in(mode, n, first(xs.as_ptr(), n, inc), inc) };
+                    assert!(got.is_nan(), "in {mode:?} at {inc}: {got}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_mode_has_its_name() {
+        let names: Vec<&str> = MODES.iter().map(|mode| mode.name()).collect();
+        assert_eq!(names, ["plain", "comp", "repro"]);
+    }
 }

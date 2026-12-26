@@ -974,3 +974,256 @@ fn the_description_names_the_mode_and_the_kernels() {
         assert!(text.contains(key), "{text} lacks {key}");
     }
 }
+
+/// Whether `got` is a number within `units` times the relative spacing of `want`. The
+/// tolerance scales with the exact value, so an infinite result fails.
+fn close(got: f64, want: f64, units: f64) -> bool {
+    got.is_finite() && (got - want).abs() <= units * f64::EPSILON * want
+}
+
+#[test]
+fn a_long_norm_at_an_increment_is_exact_and_carries_what_is_not_finite() {
+    let mut rng = SplitMix64(0xb1a5_0005);
+    // More than one run of 256 numbers, with and without a rest.
+    for n in [257_usize, 512, 600, 1025] {
+        let x = rng.vector(n);
+        // The squares are whole numbers, so their sum is exact in every order.
+        let want = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let count = n as i64;
+        for api in APIS {
+            for incx in [1_i64, 2, -1, -3] {
+                let norm = reduce(api, 0, count, &laid(&x, incx), incx);
+                assert!(
+                    close(norm, want, 2.0),
+                    "{api:?} nrm2 of {n} at {incx}: {norm} against {want}"
+                );
+                // An infinity and a NaN in different runs, in both orders.
+                for (infinite, nan) in [(3, n - 2), (n - 2, 3)] {
+                    let mut y = x.clone();
+                    y[infinite] = f64::NEG_INFINITY;
+                    let norm = reduce(api, 0, count, &laid(&y, incx), incx);
+                    assert_eq!(
+                        norm,
+                        f64::INFINITY,
+                        "{api:?} nrm2 of {n} at {incx} with an infinity at {infinite}"
+                    );
+                    y[nan] = f64::NAN;
+                    let norm = reduce(api, 0, count, &laid(&y, incx), incx);
+                    assert!(
+                        norm.is_nan(),
+                        "{api:?} nrm2 of {n} at {incx} with an infinity at {infinite} and a NaN \
+                         at {nan}: {norm}"
+                    );
+                    y[infinite] = x[infinite];
+                    let norm = reduce(api, 0, count, &laid(&y, incx), incx);
+                    assert!(
+                        norm.is_nan(),
+                        "{api:?} nrm2 of {n} at {incx} with a NaN at {nan}: {norm}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_short_norm_is_a_number_within_its_tolerance_of_the_exact_one() {
+    for api in APIS {
+        for incx in [1_i64, 2, -1, -2] {
+            let norm = reduce(api, 0, 3, &laid(&[1.0, 2.0, 3.0], incx), incx);
+            assert!(
+                close(norm, 14f64.sqrt(), 4.0),
+                "{api:?} nrm2 at {incx}: {norm}"
+            );
+        }
+        // An overflow of the squares is no overflow of the norm.
+        let huge = [3e200, -4e200];
+        let norm = reduce(api, 0, 2, &huge, 1);
+        assert!(close(norm, 5e200, 4.0), "{api:?} nrm2 of huge: {norm}");
+    }
+}
+
+#[test]
+fn an_increment_of_zero_follows_the_reference() {
+    let x = [1.0, 2.0, 3.0, 4.0];
+    let long: Vec<f64> = (1..=20).map(f64::from).collect();
+    for api in APIS {
+        // The reference loops read the one number of a vector with the increment 0 again
+        // for each element.
+        assert_eq!(dot(api, 4, &x, 1, &[2.0], 0), 20.0, "{api:?} dot, y at 0");
+        assert_eq!(dot(api, 4, &[2.0], 0, &x, 1), 20.0, "{api:?} dot, x at 0");
+        assert_eq!(dot(api, 4, &[2.0], 0, &x, -1), 20.0, "{api:?} dot, x at 0");
+        assert_eq!(dot(api, 4, &[2.0], 0, &[3.0], 0), 24.0, "{api:?} dot at 0");
+        assert_eq!(
+            dot(api, 20, &long, 1, &[3.0], 0),
+            630.0,
+            "{api:?} dot of 20"
+        );
+        assert_eq!(
+            dot(api, 20, &[3.0], 0, &long, -1),
+            630.0,
+            "{api:?} dot of 20"
+        );
+
+        let mut y = x;
+        axpy(api, 4, 2.0, &[5.0], 0, &mut y, 1);
+        assert_eq!(y, [11.0, 12.0, 13.0, 14.0], "{api:?} axpy, x at 0");
+        let mut y = laid(&[1.0, 2.0, 3.0], -2);
+        axpy(api, 3, -1.0, &[4.0], 0, &mut y, -2);
+        assert_eq!(y, laid(&[-3.0, -2.0, -1.0], -2), "{api:?} axpy, x at 0");
+        let mut one = [1.0];
+        axpy(api, 5, 2.0, &[3.0], 0, &mut one, 0);
+        assert_eq!(one, [31.0], "{api:?} axpy at 0");
+        let mut y = long.clone();
+        axpy(api, 20, 1.0, &[0.5], 0, &mut y, 1);
+        let want: Vec<f64> = long.iter().map(|v| v + 0.5).collect();
+        assert_eq!(y, want, "{api:?} axpy of 20, x at 0");
+
+        // The norm reads its one number for each element, and the other reductions and
+        // the scaling do nothing for an increment that is not positive.
+        let norm = reduce(api, 0, 5, &[-2.0], 0);
+        assert!(close(norm, 20f64.sqrt(), 4.0), "{api:?} nrm2 at 0: {norm}");
+        let norm = reduce(api, 0, 300, &[-2.0], 0);
+        assert!(
+            close(norm, 1200f64.sqrt(), 4.0),
+            "{api:?} nrm2 at 0: {norm}"
+        );
+        assert_eq!(reduce(api, 1, 5, &[-2.0], 0), 0.0, "{api:?} asum at 0");
+        assert_eq!(reduce(api, 2, 5, &[-2.0], 0), 0.0, "{api:?} sum at 0");
+        let mut one = [3.0];
+        scal(api, 5, 2.0, &mut one, 0);
+        assert_eq!(one, [3.0], "{api:?} scal at 0");
+    }
+}
+
+#[test]
+fn each_interface_meets_each_scale_step_and_spelling_of_a_matrix_vector_product() {
+    let mut rng = SplitMix64(0xb1a5_0006);
+    for (m, n) in [(3_usize, 5_usize), (9, 4), (1, 7)] {
+        let a = Matrix::random(&mut rng, m, n);
+        for transposed in [false, true] {
+            let acting = a.op(transposed);
+            let x = rng.vector(acting.cols);
+            let y = rng.vector(acting.rows);
+            let sums: Vec<f64> = (0..acting.rows)
+                .map(|i| (0..acting.cols).map(|j| acting.at(i, j) * x[j]).sum())
+                .collect();
+            for api in APIS {
+                for &by_rows in api.orders() {
+                    // Each round has another spelling of the operation and another
+                    // padding of the leading dimension.
+                    for round in 0..4 {
+                        let (stored, lda) = a.stored(by_rows, round % 3);
+                        for (alpha, beta) in SCALES {
+                            let want: Vec<f64> = sums
+                                .iter()
+                                .zip(&y)
+                                .map(|(sum, old)| alpha * sum + beta * old)
+                                .collect();
+                            for (incx, incy) in STEPS {
+                                let xs = laid(&x, incx);
+                                let mut out = laid(&y, incy);
+                                gemv(
+                                    api, by_rows, round, transposed, m as i64, n as i64, alpha,
+                                    &stored, lda as i64, &xs, incx, beta, &mut out, incy,
+                                );
+                                assert_eq!(
+                                    out,
+                                    laid(&want, incy),
+                                    "{api:?} gemv {m}x{n} transposed {transposed} by rows \
+                                     {by_rows} round {round} alpha {alpha} beta {beta} \
+                                     increments {incx}, {incy}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn each_interface_meets_each_scale_and_spelling_of_a_matrix_product() {
+    let mut rng = SplitMix64(0xb1a5_0007);
+    for (m, n, k) in [(2_usize, 3_usize, 4_usize), (9, 8, 7)] {
+        for (trans_a, trans_b) in [(false, false), (true, false), (false, true), (true, true)] {
+            // `op(A)` is `m` by `k` and `op(B)` is `k` by `n`.
+            let a = Matrix::random(&mut rng, m, k).op(trans_a);
+            let b = Matrix::random(&mut rng, k, n).op(trans_b);
+            let c = Matrix::random(&mut rng, m, n);
+            let product = a.op(trans_a).times(&b.op(trans_b));
+            for api in APIS {
+                for &by_rows in api.orders() {
+                    for round in 0..4 {
+                        let pad = round % 3;
+                        let ((sa, lda), (sb, ldb)) =
+                            (a.stored(by_rows, pad), b.stored(by_rows, pad));
+                        for (alpha, beta) in SCALES {
+                            let want = Matrix::from_fn(m, n, |i, j| {
+                                alpha * product.at(i, j) + beta * c.at(i, j)
+                            });
+                            let (mut out, ldc) = c.stored(by_rows, pad);
+                            gemm(
+                                api, by_rows, round, trans_a, trans_b, m as i64, n as i64,
+                                k as i64, alpha, &sa, lda as i64, &sb, ldb as i64, beta, &mut out,
+                                ldc as i64,
+                            );
+                            assert_eq!(
+                                out,
+                                want.stored(by_rows, pad).0,
+                                "{api:?} gemm {m}x{n}x{k} transposed {trans_a}, {trans_b} by \
+                                 rows {by_rows} round {round} alpha {alpha} beta {beta}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn each_interface_meets_each_scale_and_spelling_of_a_rank_k_update() {
+    let mut rng = SplitMix64(0xb1a5_0008);
+    for (n, k) in [(4_usize, 3_usize), (9, 17)] {
+        for transposed in [false, true] {
+            // `op(A)` is `n` by `k`.
+            let a = Matrix::random(&mut rng, n, k).op(transposed);
+            let acting = a.op(transposed);
+            let gram = acting.times(&acting.transposed());
+            // The other triangle keeps its own numbers, so `C` is not symmetric here.
+            let c = Matrix::random(&mut rng, n, n);
+            for upper in [false, true] {
+                for api in APIS {
+                    for &by_rows in api.orders() {
+                        for round in 0..4 {
+                            let pad = round % 3;
+                            let (sa, lda) = a.stored(by_rows, pad);
+                            for (alpha, beta) in SCALES {
+                                let want = Matrix::from_fn(n, n, |i, j| {
+                                    if (upper && i <= j) || (!upper && i >= j) {
+                                        alpha * gram.at(i, j) + beta * c.at(i, j)
+                                    } else {
+                                        c.at(i, j)
+                                    }
+                                });
+                                let (mut out, ldc) = c.stored(by_rows, pad);
+                                syrk(
+                                    api, by_rows, round, upper, transposed, n as i64, k as i64,
+                                    alpha, &sa, lda as i64, beta, &mut out, ldc as i64,
+                                );
+                                assert_eq!(
+                                    out,
+                                    want.stored(by_rows, pad).0,
+                                    "{api:?} syrk {n}x{k} upper {upper} transposed {transposed} \
+                                     by rows {by_rows} round {round} alpha {alpha} beta {beta}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

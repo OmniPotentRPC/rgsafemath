@@ -258,7 +258,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   This also covers `one_minus_sum`, `simpson_sum_certified`, `fused_norm_dot`, `ozaki2_dot`, `ozaki2_gemm`, the exact frame functions, and `norm2` of binary128 numbers.
   `rgsafemath.webgpu.sum2` and `rgsafemath.webgpu.dot2` take that exact sum on the device.
   `webgpu.dot2` stays infinite or NaN where a product needs the wide accumulator, which the shader does not have.
-  A result that is NaN has the bits of the first NaN in the order of the terms, on every target.
+  Where `sum2`, `dot2`, `dot2_rows` or `gemv_dot2` returns NaN, it has the bits of the first NaN in the order of the terms, also in WebAssembly.
   A streaming `Sum2` does not keep its terms.
   It now takes `MAX` as a term, but stays infinite once its running sum has overflowed.
 - `frame_mean` and `frame_exact_mean` of finite numbers are finite, also where the sum is not.

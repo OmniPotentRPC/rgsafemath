@@ -7,8 +7,9 @@
 //! and no NaN while every product has two nonzero factors. A register with fewer than
 //! eight live numbers carries zeros in the rest, and an infinity times such a zero is an
 //! invalid operation: it sets the invalid flag of the MXCSR register even though no result
-//! shows the NaN. The routines mask those lanes in their arithmetic, so the flag stays
-//! clear on every path.
+//! shows the NaN. The routines move such a register back onto live numbers, or give it no
+//! factor but zero in those places, so the flag stays clear on every path. The rank-k
+//! update holds the same for the triangle that it does not write.
 
 #![cfg(target_arch = "x86_64")]
 
@@ -17,6 +18,7 @@ use core::hint::black_box;
 
 use rgsafemath_core::dense::{
     GemmTuning, GemvTuning, Op, Uplo, axpy, gemm_raw_with, gemv_raw_with, scal, syrk_raw,
+    syrk_raw_with,
 };
 
 /// The invalid-operation flag of MXCSR.
@@ -378,6 +380,64 @@ fn a_rank_k_update_with_an_infinity_raises_nothing() {
                                     entry == f64::INFINITY
                                 } else {
                                     entry.is_finite()
+                                };
+                                assert!(holds, "{label}: entry ({i}, {j}) is {entry}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_infinite_beta_meets_no_zero_outside_the_triangle() {
+    // The triangle holds 2 and the other triangle holds 0. An infinite `beta` times an
+    // entry of the triangle is an infinity. A kernel that multiplied a zero of the other
+    // triangle, or a zero of its own making, by `beta` would raise the invalid flag.
+    for (n, k) in [(1, 1), (3, 4), (7, 5), (9, 3), (25, 7), (33, 9), (70, 12)] {
+        for uplo in TRIANGLES {
+            let inside = |i: usize, j: usize| match uplo {
+                Uplo::Upper => i <= j,
+                Uplo::Lower => i >= j,
+            };
+            for op in OPS {
+                let lda = leading(op, n, k);
+                for tuning in &GEMM_TUNINGS {
+                    // An `alpha` of 1 stays in the passes of the packed product, and
+                    // another one multiplies the sums that they leave.
+                    for alpha in [1.0, 3.0] {
+                        let label = format!("{uplo:?} {op:?} {n}x{k} alpha {alpha} {tuning:?}");
+                        let a: Vec<f64> = (0..n * k).map(positive).collect();
+                        let mut c: Vec<f64> = (0..n * n)
+                            .map(|at| if inside(at % n, at / n) { 2.0 } else { 0.0 })
+                            .collect();
+                        // SAFETY: both buffers hold their matrices at leading dimensions
+                        // equal to the row counts.
+                        let valid = stays_valid(|| unsafe {
+                            syrk_raw_with(
+                                tuning,
+                                uplo,
+                                op,
+                                n,
+                                k,
+                                alpha,
+                                a.as_ptr(),
+                                lda,
+                                f64::INFINITY,
+                                c.as_mut_ptr(),
+                                n,
+                            );
+                        });
+                        assert!(valid, "{label}: the invalid flag was raised");
+                        for j in 0..n {
+                            for i in 0..n {
+                                let entry = c[i + j * n];
+                                let holds = if inside(i, j) {
+                                    entry == f64::INFINITY
+                                } else {
+                                    entry.to_bits() == 0
                                 };
                                 assert!(holds, "{label}: entry ({i}, {j}) is {entry}");
                             }

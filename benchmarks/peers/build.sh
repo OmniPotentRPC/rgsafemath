@@ -55,15 +55,21 @@ CFLAGS=(-O3 -march=native -std=gnu11 -fPIC -fvisibility=hidden -Wall -Wextra -I"
 
 gcc -O2 -std=gnu11 -Wall -Wextra -I"${HERE}" "${HERE}/bench_peers.c" -ldl -lm -o "${OUT}/bench_peers"
 
-# The library itself, for this CPU and for any x86-64 CPU with detection at run time.
+# The library itself, for this CPU and for any x86-64 CPU with detection at run time. Its
+# BLAS symbols are a second arm from the source of every other CBLAS peer. -Bsymbolic
+# binds the calls of each arm to the copy of the library inside it.
 build_library() {
   local name="$1" flags="$2" suffix="$3"
   local target="${PEER_CARGO_TARGET}/${name}"
-  RUSTFLAGS="${flags}" CARGO_TARGET_DIR="${target}" cargo build --release -p rgsafemath-capi --locked
+  RUSTFLAGS="${flags}" CARGO_TARGET_DIR="${target}" cargo build --release --locked \
+    -p rgsafemath-capi -p rgsafemath-blas
   gcc "${CFLAGS[@]}" -Iinclude -DPEER_SUFFIX="\"${suffix}\"" -shared -Wl,-Bsymbolic \
     "${HERE}/arm_rgsafemath.c" "${target}/release/librgsafemath.a" -lm -lpthread -ldl \
     -o "${OUT}/arm_rgsafemath${suffix}.so"
-  ARMS+=("${OUT}/arm_rgsafemath${suffix}.so")
+  gcc "${CFLAGS[@]}" -DPEER_NAME="\"rgsafemath-blas${suffix}\"" -DPEER_DSUM -shared \
+    -Wl,-Bsymbolic "${HERE}/arm_cblas.c" "${target}/release/librgsafemath_blas.a" -lm -lpthread \
+    -ldl -o "${OUT}/arm_rgsafemath-blas${suffix}.so"
+  ARMS+=("${OUT}/arm_rgsafemath${suffix}.so" "${OUT}/arm_rgsafemath-blas${suffix}.so")
 }
 build_library native "-C target-cpu=native -C linker=gcc" ""
 build_library generic "-C linker=gcc" "-generic"

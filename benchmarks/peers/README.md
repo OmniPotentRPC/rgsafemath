@@ -11,6 +11,7 @@ Rounds visit the peers in a new random order each time, so a change of the clock
 |---|---|---|
 | `arm_rgsafemath.c` | `rgsafemath-plain`, `rgsafemath-comp`, `rgsafemath-exact`, `rgsafemath-ozaki2` | this library through `include/rgsafemath.h` |
 | `arm_cblas.c` | the name given with `-DPEER_NAME` | any library with CBLAS and 32-bit integers, such as OpenBLAS, BLIS, AOCL-BLAS and FlexiBLAS |
+| `arm_cblas.c` | `rgsafemath-blas` | the BLAS symbols of this library, from `crates/rgsafemath-blas` |
 | `arm_eigen.cpp` | `eigen-VERSION`, and `-stable` and `-blue` for the two guarded norms | Eigen with dynamic sizes |
 | `arm_loops.c` | `loops-o3`, `loops-fast` | loops written by hand, without and with `-ffast-math` |
 | `rust/arm_rust.rs` | `ndarray`, `matrixmultiply`, `faer`, `nalgebra`, and `rgsafemath-rust-plain`, `-comp` and `-exact` | Rust crates, one arm for each feature of `rust/Cargo.toml` |
@@ -19,6 +20,7 @@ The tiers of this library are separate peers.
 The peer `rgsafemath-plain` holds the plain kernels.
 The peer `rgsafemath-comp` holds the compensated kernels, which work in twice the working precision.
 The peer `rgsafemath-exact` holds the kernels that return the correctly rounded result.
+The peer `rgsafemath-blas` holds the plain dense kernels behind the CBLAS names, and it goes through the same source file as OpenBLAS and BLIS do.
 The script `build.sh` builds the library twice.
 The peers without a suffix come from a build for the CPU of the host.
 Those that end in `-generic` come from a build for any x86-64 CPU, which picks its kernels when it runs.

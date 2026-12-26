@@ -35,10 +35,12 @@ double cblas_dsum(int n, const double *x, int incx);
 void dpotrf_(const char *uplo, const int *n, double *a, const int *lda, int *info, size_t len);
 #endif
 
-/* Present in OpenBLAS and in BLIS. A library without them leaves the pointers NULL. */
+/* Present in OpenBLAS, in BLIS and in the BLAS symbols of this library. A library without
+ * them leaves the pointers NULL. */
 __attribute__((weak)) char *openblas_get_config(void);
 __attribute__((weak)) char *openblas_get_corename(void);
 __attribute__((weak)) const char *bli_info_get_version_str(void);
+__attribute__((weak)) const char *rgsafemath_blas_config(void);
 
 static double dot(const double *x, const double *y, size_t n) {
   return cblas_ddot((int)n, x, 1, y, 1);
@@ -105,6 +107,9 @@ const peer *peer_get(int index) {
     row.detail = detail;
   } else if (bli_info_get_version_str) {
     snprintf(detail, sizeof detail, "BLIS %s", bli_info_get_version_str());
+    row.detail = detail;
+  } else if (rgsafemath_blas_config) {
+    snprintf(detail, sizeof detail, "%s", rgsafemath_blas_config());
     row.detail = detail;
   }
   for (char *at = detail; *at; ++at)

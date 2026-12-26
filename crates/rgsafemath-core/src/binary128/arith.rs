@@ -1004,7 +1004,7 @@ pub(super) unsafe fn dot_ptr(
     start: Option<Binary128>,
 ) -> Option<Binary128> {
     let n = x.len();
-    let mut acc = match start {
+    let acc = match start {
         Some(value) if value.lo == 0 && value.hi == 0 => None,
         Some(value) => Some(acc_from(value)?),
         None => None,

@@ -882,7 +882,11 @@ mod tests {
             // Zeros in random places, and a row and a column of zeros with any sign.
             6 => {
                 for x in a.iter_mut().chain(&mut b) {
-                    *x = if bits.next() % 3 == 0 { *x } else { 0.0 };
+                    *x = if bits.next().is_multiple_of(3) {
+                        *x
+                    } else {
+                        0.0
+                    };
                 }
                 a[..k].iter_mut().for_each(|x| *x *= 0.0);
                 b.iter_mut().step_by(n).for_each(|x| *x *= -0.0);

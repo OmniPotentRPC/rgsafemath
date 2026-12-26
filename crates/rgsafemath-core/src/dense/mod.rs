@@ -4,9 +4,10 @@
 //! Plain dense kernels in working precision.
 //!
 //! These are the operations of the BLAS without compensation or certification. Each
-//! floating-point operation rounds once, and a result differs from that of the reference
-//! BLAS only through the order of the additions and through fused multiply-adds. They are
-//! the fast tier under the compensated and exact kernels of this crate.
+//! floating-point operation rounds once. A result differs from that of the reference BLAS
+//! through the order of the additions, through fused multiply-adds and through the place of
+//! the scalar `alpha`, which the section on scalars below states. They are the fast tier
+//! under the compensated and exact kernels of this crate.
 //!
 //! A result depends on the shapes, the values and the instruction set of the CPU. It does
 //! not depend on the addresses or the alignment of the operands, so one call gives the same
@@ -23,6 +24,29 @@
 //!
 //! Each operation on slices has a twin by address with the suffix `_raw`, which takes the
 //! steps of its vectors and serves the BLAS interfaces.
+//!
+//! # Scalars, zeros and exceptions
+//!
+//! [`gemm`] and [`syrk`] multiply the finished sum of products by `alpha`. [`gemv`] follows
+//! the reference BLAS: for `A * x` it multiplies each number of `x` by `alpha` before the
+//! products, and for `A^T * x` it multiplies each finished sum. The reference DGEMM and
+//! DSYRK scale before the products when `A` is not transposed. Their results therefore
+//! differ from those of this module when the products leave the range of the numbers and
+//! the scaled products do not, or the other way round. The error bounds of the three
+//! routines hold while no product and no partial sum overflows or falls below the normal
+//! numbers.
+//!
+//! With an infinite or NaN `alpha` an entry of a result is an infinity or a NaN, but not
+//! always the same one of the two as in the reference BLAS.
+//!
+//! With `beta == 0` an entry whose sum of products is exactly zero is `+0` for every
+//! `alpha`. The reference stores `-0` there for a negative `alpha` and a transposed `A`.
+//! A nonzero entry that underflows to zero may have either sign.
+//!
+//! A register that reaches past the end of an operand is masked in its loads, in its
+//! arithmetic and in its stores, so the numbers past the end raise no floating-point
+//! exception. [`nrm2`] is the one kernel that raises flags which the reference avoids: its
+//! first pass squares the numbers as they are.
 //!
 //! # Example
 //!
@@ -52,8 +76,10 @@ mod level3;
 mod portable;
 
 pub use level1::{
-    asum, asum_raw, axpy, axpy_raw, dot, dot_raw, nrm2, scal, scal_raw, sum, sum_raw,
+    asum, asum_raw, axpy, axpy_raw, dot, dot_raw, nrm2, nrm2_raw, scal, scal_raw, sum, sum_raw,
 };
+#[doc(hidden)]
+pub use level2::{GemvTuning, gemv_raw_with};
 pub use level2::{gemv, gemv_raw};
 pub use level3::{Uplo, syrk, syrk_raw};
 
@@ -127,13 +153,18 @@ impl GemmTuning {
         asm: true,
     };
 
-    /// The same tuning with block sizes that the kernels accept.
+    /// The largest block size that [`Self::normalized`] keeps.
+    pub const LIMIT: usize = 1 << 20;
+
+    /// The same tuning with block sizes that the kernels accept: each at least 1 and at
+    /// most [`Self::LIMIT`], then `mc` rounded up to a multiple of 24 and `nc` to a multiple
+    /// of 8.
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {
-            kc: self.kc.max(1),
-            mc: self.mc.max(1).div_ceil(24) * 24,
-            nc: self.nc.max(1).div_ceil(8) * 8,
+            kc: self.kc.clamp(1, Self::LIMIT),
+            mc: self.mc.clamp(1, Self::LIMIT).div_ceil(24) * 24,
+            nc: self.nc.clamp(1, Self::LIMIT).div_ceil(8) * 8,
             unpacked: self.unpacked,
             asm: self.asm,
         }
@@ -204,9 +235,35 @@ unsafe fn scale(m: usize, n: usize, beta: f64, c: *mut f64, ldc: usize) {
     }
 }
 
+/// What a sum over no products leaves: `C <- alpha * 0 + beta * C` for an `m` by `n`
+/// matrix. With `beta == 0` the old entries are not read, and with `beta == 1` nothing is
+/// written, as in the reference BLAS.
+///
+/// # Safety
+///
+/// The `m` by `n` matrix at `c` with leading dimension `ldc` is writable.
+unsafe fn empty(m: usize, n: usize, alpha: f64, beta: f64, c: *mut f64, ldc: usize) {
+    if beta == 1.0 {
+        return;
+    }
+    let nothing = alpha * 0.0;
+    for j in 0..n {
+        // SAFETY: column `j` holds `m` writable numbers.
+        let column = unsafe { core::slice::from_raw_parts_mut(c.add(j * ldc), m) };
+        if beta == 0.0 {
+            column.fill(nothing + 0.0);
+        } else {
+            for entry in column {
+                *entry = nothing + beta * *entry;
+            }
+        }
+    }
+}
+
 /// `C <- alpha * op(A) * op(B) + beta * C` by address, with a given tuning.
 ///
-/// For tests and tuning sweeps.
+/// For tests and tuning sweeps. Every tuning is valid: the block sizes go through
+/// [`GemmTuning::normalized`].
 ///
 /// # Safety
 ///
@@ -233,7 +290,14 @@ pub unsafe fn gemm_raw_with(
     }
     if alpha == 0.0 || k == 0 {
         // SAFETY: the caller gives a writable `C`.
-        unsafe { scale(m, n, beta, c, ldc) };
+        unsafe {
+            if alpha != 0.0 && op_a == Op::Trans {
+                // The reference multiplies the empty sum by `alpha` for a transposed `A`.
+                empty(m, n, alpha, beta, c, ldc);
+            } else {
+                scale(m, n, beta, c, ldc);
+            }
+        }
         return;
     }
     let a = View::of(op_a, a, lda);
@@ -256,7 +320,9 @@ pub unsafe fn gemm_raw_with(
 ///
 /// `op(A)` is `m` by `k`, `op(B)` is `k` by `n` and `C` is `m` by `n`, all column-major.
 /// With `alpha == 0` or `k == 0` neither `A` nor `B` is read, and with `beta == 0` the old
-/// entries of `C` are not read.
+/// entries of `C` are not read. With `k == 0` the result is `beta * C`, except that a
+/// transposed `A` gives `alpha * 0 + beta * C` as in the reference BLAS, which is a NaN for
+/// an infinite or NaN `alpha`.
 ///
 /// # Safety
 ///
@@ -324,8 +390,10 @@ fn extent(routine: &str, name: &str, rows: usize, cols: usize, ld: usize) -> usi
 /// read, so `C` may then hold anything, a NaN included.
 ///
 /// Each entry of the result is a sum of `k` rounded products in an order that the shapes
-/// fix, so with `u = 2^-53` and `g = (k + 2) u / (1 - (k + 2) u)` its error is at most
-/// `g * (|alpha| * |op(A)| * |op(B)| + |beta| * |C|)` entry by entry.
+/// fix, and `alpha` multiplies the finished sum. With `u = 2^-53` and
+/// `g = (k + 2) u / (1 - (k + 2) u)` the error of an entry is at most
+/// `g * (|alpha| * |op(A)| * |op(B)| + |beta| * |C|)` entry by entry, while no product and
+/// no partial sum overflows or falls below the normal numbers.
 ///
 /// # Panics
 ///

@@ -17,15 +17,20 @@
 //! `B` in panels of 8 columns, each stored in the order in which the tiles read them. The
 //! same tile kernels read packed and unpacked operands, because they take the strides of
 //! `A` and `B` as arguments.
+//!
+//! `alpha` multiplies the finished sum of a tile. A tile of fewer rows than its registers
+//! hold masks the rest in its loads, in its arithmetic and in its stores, so a number past
+//! the rows of an operand is neither read nor computed with.
 
 // The tile macros expand literal indices, such as `8 * 0` and `0 * a_step`.
 #![allow(clippy::identity_op, clippy::erasing_op)]
 
 use core::arch::asm;
 use core::arch::x86_64::{
-    __m512d, __mmask8, _MM_HINT_T0, _mm_prefetch, _mm512_add_pd, _mm512_fmadd_pd, _mm512_loadu_pd,
-    _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set1_pd, _mm512_setzero_pd,
-    _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_unpackhi_pd, _mm512_unpacklo_pd,
+    __m512d, __mmask8, _MM_HINT_T0, _mm_prefetch, _mm512_add_pd, _mm512_loadu_pd,
+    _mm512_mask_storeu_pd, _mm512_mask3_fmadd_pd, _mm512_maskz_fmadd_pd, _mm512_maskz_loadu_pd,
+    _mm512_maskz_mul_pd, _mm512_set1_pd, _mm512_setzero_pd, _mm512_shuffle_f64x2, _mm512_storeu_pd,
+    _mm512_unpackhi_pd, _mm512_unpacklo_pd,
 };
 
 use super::buffers::{Buffers, with_buffers};
@@ -34,7 +39,8 @@ use super::{GemmTuning, View};
 /// How a tile combines its sum of products `P` with the entries of `C`.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Update {
-    /// `C <- alpha * P`. The old entries of `C` are not read.
+    /// `C <- alpha * P + 0`. The old entries of `C` are not read, and a sum that is exactly
+    /// zero gives `+0` for every `alpha`.
     Store,
     /// `C <- C + alpha * P`.
     Add,
@@ -119,9 +125,13 @@ macro_rules! tile_load {
 }
 
 macro_rules! tile_column {
-    ($acc:ident, $u:literal, $av:ident, $bj:expr, $j:literal, [$($v:literal)+]) => {{
+    ($acc:ident, $u:literal, $av:ident, $bj:expr, $mask:ident, $j:literal,
+     [$($v:literal)+]) => {{
         let bj = $bj;
-        $( $acc[$u][$j][$v] = _mm512_fmadd_pd($av[$v], bj, $acc[$u][$j][$v]); )+
+        $(
+            $acc[$u][$j][$v] =
+                _mm512_mask3_fmadd_pd($av[$v], bj, $acc[$u][$j][$v], $mask[$v]);
+        )+
     }};
 }
 
@@ -134,7 +144,13 @@ macro_rules! tile_step {
         let av = tile_load!(ap, $mask, $list);
         $(
             tile_column!(
-                $acc, $u, av, _mm512_set1_pd(*bp.wrapping_offset($j * $b_col)), $j, $list
+                $acc,
+                $u,
+                av,
+                _mm512_set1_pd(*bp.wrapping_offset($j * $b_col)),
+                $mask,
+                $j,
+                $list
             );
         )+
     }};
@@ -161,7 +177,7 @@ macro_rules! tile_out_column {
             _mm512_mask_storeu_pd(
                 cj.wrapping_add(8 * $v),
                 $mask[$v],
-                _mm512_mul_pd($va, $acc[0][$j][$v]),
+                _mm512_maskz_fmadd_pd($mask[$v], $va, $acc[0][$j][$v], _mm512_setzero_pd()),
             );
         )+
     }};
@@ -173,7 +189,7 @@ macro_rules! tile_out_column {
             _mm512_mask_storeu_pd(
                 cj.wrapping_add(8 * $v),
                 $mask[$v],
-                _mm512_fmadd_pd($va, $acc[0][$j][$v], old),
+                _mm512_mask3_fmadd_pd($va, $acc[0][$j][$v], old, $mask[$v]),
             );
         )+
     }};
@@ -182,11 +198,11 @@ macro_rules! tile_out_column {
         let cj = $cj;
         $(
             let old = _mm512_maskz_loadu_pd($mask[$v], cj.wrapping_add(8 * $v));
-            let part = _mm512_mul_pd($va, $acc[0][$j][$v]);
+            let part = _mm512_maskz_mul_pd($mask[$v], $va, $acc[0][$j][$v]);
             _mm512_mask_storeu_pd(
                 cj.wrapping_add(8 * $v),
                 $mask[$v],
-                _mm512_fmadd_pd($vb, old, part),
+                _mm512_mask3_fmadd_pd($vb, old, part, $mask[$v]),
             );
         )+
     }};
@@ -302,6 +318,9 @@ tile!(tile_1x1, 1, [0], 1, [0], 8, [0 1 2 3 4 5 6 7], [1 2 3 4 5 6 7]);
 /// The registers `zmm8` to `zmm31` hold `C`, three for each column. `zmm0` to `zmm2` hold
 /// the column of `A` and `zmm3` the number of `B`, so no multiply-add reads memory and a
 /// step over `k` issues 11 loads for 24 multiply-adds.
+///
+/// The strides are scaled to bytes with wrapping arithmetic: a stride that no step takes,
+/// such as the leading dimension of a matrix of one column, may be any number.
 ///
 /// # Safety
 ///
@@ -424,12 +443,12 @@ unsafe fn tile_3x8_asm(
             a = inout(reg) a => _,
             b = inout(reg) b => _,
             k = inout(reg) k => _,
-            a_step = in(reg) a_step * 8,
-            b_step = in(reg) b_step * 8,
-            bs = in(reg) b_col * 8,
-            bs3 = in(reg) b_col * 24,
-            bs5 = in(reg) b_col * 40,
-            bs7 = in(reg) b_col * 56,
+            a_step = in(reg) a_step.wrapping_mul(8),
+            b_step = in(reg) b_step.wrapping_mul(8),
+            bs = in(reg) b_col.wrapping_mul(8),
+            bs3 = in(reg) b_col.wrapping_mul(24),
+            bs5 = in(reg) b_col.wrapping_mul(40),
+            bs7 = in(reg) b_col.wrapping_mul(56),
             out("zmm0") _,
             out("zmm1") _,
             out("zmm2") _,
@@ -589,7 +608,8 @@ unsafe fn transpose8(
 /// # Safety
 ///
 /// The CPU has AVX-512F. The block of `a` is readable, and `dst` has room for
-/// `mc.div_ceil(24) * 24 * kc` numbers.
+/// `mc.div_ceil(24) * 24 * kc` numbers. The columns or the rows of `a` are contiguous, as
+/// in every view of a column-major matrix or of its transpose.
 #[target_feature(enable = "avx512f")]
 unsafe fn pack_a(a: View, i0: usize, mc: usize, p0: usize, kc: usize, dst: *mut f64) {
     let panels = mc.div_ceil(24);
@@ -620,7 +640,8 @@ unsafe fn pack_a(a: View, i0: usize, mc: usize, p0: usize, kc: usize, dst: *mut 
                     i += rows;
                 }
             }
-        } else if a.cs == 1 {
+        } else {
+            debug_assert_eq!(a.cs, 1);
             // The rows are contiguous: eight rows at a time are transposed.
             for r in 0..panels {
                 for v in 0..3 {
@@ -636,20 +657,6 @@ unsafe fn pack_a(a: View, i0: usize, mc: usize, p0: usize, kc: usize, dst: *mut 
                     );
                 }
             }
-        } else {
-            for r in 0..panels {
-                for p in 0..kc {
-                    for i in 0..24 {
-                        let row = 24 * r + i;
-                        let value = if row < mc {
-                            *a.at(i0 + row, p0 + p)
-                        } else {
-                            0.0
-                        };
-                        *dst.add(r * 24 * kc + p * 24 + i) = value;
-                    }
-                }
-            }
         }
     }
 }
@@ -663,7 +670,8 @@ unsafe fn pack_a(a: View, i0: usize, mc: usize, p0: usize, kc: usize, dst: *mut 
 /// # Safety
 ///
 /// The CPU has AVX-512F. The block of `b` is readable, and `dst` has room for
-/// `nc.div_ceil(8) * 8 * kc` numbers.
+/// `nc.div_ceil(8) * 8 * kc` numbers. The columns or the rows of `b` are contiguous, as
+/// in every view of a column-major matrix or of its transpose.
 #[target_feature(enable = "avx512f")]
 unsafe fn pack_b(b: View, p0: usize, kc: usize, j0: usize, nc: usize, dst: *mut f64) {
     let panels = nc.div_ceil(8);
@@ -676,7 +684,8 @@ unsafe fn pack_b(b: View, p0: usize, kc: usize, j0: usize, nc: usize, dst: *mut 
                 let live = (nc - 8 * g).min(8);
                 transpose8(b.at(p0, j0 + 8 * g), b.cs, live, kc, dst.add(g * kc * 8), 8);
             }
-        } else if b.cs == 1 {
+        } else {
+            debug_assert_eq!(b.cs, 1);
             // The rows are contiguous: one pass along each row.
             for p in 0..kc {
                 let src = b.at(p0 + p, j0);
@@ -684,20 +693,6 @@ unsafe fn pack_b(b: View, p0: usize, kc: usize, j0: usize, nc: usize, dst: *mut 
                     let live = (nc - 8 * g).min(8);
                     let part = _mm512_maskz_loadu_pd(row_mask(live, 0), src.wrapping_add(8 * g));
                     _mm512_storeu_pd(dst.add(g * kc * 8 + p * 8), part);
-                }
-            }
-        } else {
-            for g in 0..panels {
-                for p in 0..kc {
-                    for j in 0..8 {
-                        let col = 8 * g + j;
-                        let value = if col < nc {
-                            *b.at(p0 + p, j0 + col)
-                        } else {
-                            0.0
-                        };
-                        *dst.add(g * kc * 8 + p * 8 + j) = value;
-                    }
                 }
             }
         }
@@ -760,8 +755,8 @@ unsafe fn unpacked(
 ///
 /// # Safety
 ///
-/// The CPU has AVX-512F. `ap` and `bp` hold the panels that [`pack_a`] and [`pack_b`]
-/// write for these sizes, and the `mc` by `nc` matrix at `c` is writable.
+/// The CPU has AVX-512F. `kc >= 1`. `ap` and `bp` hold the panels that [`pack_a`] and
+/// [`pack_b`] write for these sizes, and the `mc` by `nc` matrix at `c` is writable.
 #[target_feature(enable = "avx512f")]
 unsafe fn macro_kernel(
     mc: usize,
@@ -776,6 +771,7 @@ unsafe fn macro_kernel(
     update: Update,
     asm: bool,
 ) {
+    debug_assert!(kc >= 1);
     let mut jr = 0;
     while jr < nc {
         let cols = (nc - jr).min(8);
@@ -814,52 +810,6 @@ unsafe fn macro_kernel(
     }
 }
 
-/// `y <- alpha * A * x + beta * y` for a matrix of few rows. Strips of at most 24 rows of
-/// `y` stay in registers while the columns of `A` go by.
-///
-/// # Safety
-///
-/// The CPU has AVX-512F. `m` and `n` are at least 1. The `m` by `n` matrix at `a` with
-/// leading dimension `lda` and the `n` numbers of `x` at a step of `incx` are readable. The
-/// `m` numbers at `y` are writable and overlap neither.
-#[target_feature(enable = "avx512f")]
-pub(super) unsafe fn strips(
-    m: usize,
-    n: usize,
-    alpha: f64,
-    a: *const f64,
-    lda: isize,
-    x: *const f64,
-    incx: isize,
-    beta: f64,
-    y: *mut f64,
-) {
-    let update = Update::of(beta);
-    let mut i = 0;
-    while i < m {
-        let rows = (m - i).min(24);
-        // SAFETY: the tile of one column reads rows `i .. i + rows` of `A` and the `n`
-        // numbers of `x` as its `k` steps, and writes the same rows of `y`.
-        unsafe {
-            pick(rows, 0, false)(
-                n,
-                a.wrapping_add(i),
-                lda,
-                x,
-                0,
-                incx,
-                y.wrapping_add(i),
-                0,
-                rows,
-                alpha,
-                beta,
-                update,
-            );
-        }
-        i += rows;
-    }
-}
-
 /// The common length of the fewest blocks of at most `cap` that cover `len`, rounded up to
 /// a multiple of `unit`. `cap` is a multiple of `unit`.
 fn balanced(len: usize, cap: usize, unit: usize) -> usize {
@@ -887,6 +837,8 @@ unsafe fn packed(
     update: Update,
     buffers: &mut Buffers,
 ) {
+    debug_assert!(tuning.kc >= 1 && tuning.mc >= 24 && tuning.nc >= 8);
+    debug_assert!(tuning.mc % 24 == 0 && tuning.nc % 8 == 0);
     let kb = balanced(k, tuning.kc, 1);
     let mb = balanced(m, tuning.mc, 24);
     let nb = balanced(n, tuning.nc, 8);

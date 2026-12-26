@@ -5,6 +5,33 @@
 
 use super::{Op, extent};
 
+/// Where the matrix-vector product changes its kernel, for tests and tuning sweeps.
+///
+/// The fields act on a CPU with AVX-512 alone. Every value is valid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GemvTuning {
+    /// `A * x` for a matrix of at most this many rows keeps `y` in registers while the
+    /// columns go by. A taller matrix adds eight columns to `y` at a time.
+    pub strip_rows: usize,
+    /// Columns between two writes of `y` while `y` stays in registers. The kernel takes at
+    /// least 1 and at most 256.
+    pub block_cols: usize,
+}
+
+impl GemvTuning {
+    /// The tuning that [`gemv`] and [`gemv_raw`] use.
+    pub const DEFAULT: Self = Self {
+        strip_rows: 63,
+        block_cols: 256,
+    };
+}
+
+impl Default for GemvTuning {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// `y <- beta * y` for `n` numbers at a step of `inc`. With `beta == 0` the old numbers are
 /// not read.
 ///
@@ -25,7 +52,8 @@ unsafe fn scale(n: usize, beta: f64, y: *mut f64, inc: isize) {
 }
 
 /// `y <- alpha * op(A) * x + beta * y` in the order of the reference BLAS: `y` is scaled
-/// first, and then each column of `A` is added to it, or summed against `x`, in turn.
+/// first, and then each column of `A` is added to it, or summed against `x`, in turn. The
+/// sums start from `+0`, so with `beta == 0` a sum that is exactly zero gives `+0`.
 ///
 /// # Safety
 ///
@@ -88,6 +116,7 @@ unsafe fn portable(
 /// least 1.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 unsafe fn with_avx512(
+    tuning: &GemvTuning,
     op: Op,
     m: usize,
     n: usize,
@@ -107,7 +136,7 @@ unsafe fn with_avx512(
     // the copies below hold the numbers of the vectors that they stand for.
     unsafe {
         match op {
-            Op::NoTrans if incy == 1 => gemv_n(m, n, alpha, a, lda, x, incx, beta, y),
+            Op::NoTrans if incy == 1 => gemv_n(tuning, m, n, alpha, a, lda, x, incx, beta, y),
             Op::NoTrans => {
                 // With `beta == 0` the old numbers of `y` are not read.
                 let mut dense: Vec<f64> = (0..m)
@@ -119,7 +148,18 @@ unsafe fn with_avx512(
                         }
                     })
                     .collect();
-                gemv_n(m, n, alpha, a, lda, x, incx, beta, dense.as_mut_ptr());
+                gemv_n(
+                    tuning,
+                    m,
+                    n,
+                    alpha,
+                    a,
+                    lda,
+                    x,
+                    incx,
+                    beta,
+                    dense.as_mut_ptr(),
+                );
                 for (i, &value) in dense.iter().enumerate() {
                     *y.wrapping_offset(i as isize * incy) = value;
                 }
@@ -162,6 +202,46 @@ pub unsafe fn gemv_raw(
     y: *mut f64,
     incy: isize,
 ) {
+    // SAFETY: the caller upholds the same contract.
+    unsafe {
+        gemv_raw_with(
+            &GemvTuning::DEFAULT,
+            op,
+            m,
+            n,
+            alpha,
+            a,
+            lda,
+            x,
+            incx,
+            beta,
+            y,
+            incy,
+        );
+    }
+}
+
+/// [`gemv_raw`] with a given tuning.
+///
+/// For tests and tuning sweeps. Every tuning is valid.
+///
+/// # Safety
+///
+/// As for [`gemv_raw`].
+pub unsafe fn gemv_raw_with(
+    tuning: &GemvTuning,
+    op: Op,
+    m: usize,
+    n: usize,
+    alpha: f64,
+    a: *const f64,
+    lda: usize,
+    x: *const f64,
+    incx: isize,
+    beta: f64,
+    y: *mut f64,
+    incy: isize,
+) {
     let (len_x, len_y) = match op {
         Op::NoTrans => (n, m),
         Op::Trans => (m, n),
@@ -178,10 +258,26 @@ pub unsafe fn gemv_raw(
     {
         if std::is_x86_feature_detected!("avx512f") {
             // SAFETY: the CPU has AVX-512F and the caller upholds the contract above.
-            unsafe { with_avx512(op, m, n, alpha, a, lda as isize, x, incx, beta, y, incy) };
+            unsafe {
+                with_avx512(
+                    tuning,
+                    op,
+                    m,
+                    n,
+                    alpha,
+                    a,
+                    lda as isize,
+                    x,
+                    incx,
+                    beta,
+                    y,
+                    incy,
+                );
+            }
             return;
         }
     }
+    let _ = tuning;
     // SAFETY: the caller upholds the contract above.
     unsafe { portable(op, m, n, alpha, a, lda, x, incx, beta, y, incy) };
 }
@@ -193,9 +289,14 @@ pub unsafe fn gemv_raw(
 /// `beta == 0` the old numbers of `y` are not read, so `y` may then hold anything, a NaN
 /// included.
 ///
+/// `alpha` multiplies each number of `x` before the products of `A * x` and each finished
+/// sum of `A^T * x`, as in the reference BLAS. With `beta == 0` a sum that is exactly zero
+/// gives `+0`.
+///
 /// Each number of the result is a sum of rounded products in an order that the shape
 /// fixes. With `p` the length of `x`, `u = 2^-53` and `g = (p + 2) u / (1 - (p + 2) u)`
-/// its error is at most `g * (|alpha| * |op(A)| * |x| + |beta| * |y|)` entry by entry.
+/// its error is at most `g * (|alpha| * |op(A)| * |x| + |beta| * |y|)` entry by entry,
+/// while no product and no partial sum overflows or falls below the normal numbers.
 ///
 /// # Example
 ///

@@ -3,33 +3,290 @@
 
 //! AVX-512 kernels of the plain matrix-vector product.
 //!
-//! Both kernels take up to eight columns of `A` at a time. One load of `y`, or of `x`, then
-//! serves eight multiply-adds, each with eight numbers of `A` as its memory operand, so a
-//! core that loads two registers in a cycle runs close to two multiply-adds in a cycle.
+//! `A * x` multiplies each number of `x` by `alpha` before the products, as the reference
+//! BLAS does, and has two forms. A matrix of few rows keeps `y` in registers while the
+//! columns go by: a strip of up to 64 rows in up to eight registers, with so many sets of
+//! them that at least eight chains of multiply-adds run side by side. A taller matrix adds
+//! up to eight columns to `y` at a time, 16 rows in each step, so one load of `y` serves
+//! eight multiply-adds.
 //!
-//! `A * x` adds the columns of `A` to `y` eight rows at a time. Each register of `y` is a
-//! chain of eight multiply-adds, and the chains of different rows overlap in the core.
-//! `A^T * x` keeps one register of partial sums for each column, and the eight registers
-//! are added across at the end of the columns.
+//! `A^T * x` keeps one register of partial sums for each of up to eight columns. The
+//! registers are added across at the end of the columns, and `alpha` multiplies each
+//! finished sum.
+//!
+//! Every multiply-add takes eight numbers of `A` as its memory operand, so a core that
+//! loads two registers in a cycle runs close to two multiply-adds in a cycle. A register
+//! that reaches past the rows of the matrix is masked in its load, in its arithmetic and in
+//! its store.
 
 // The kernel macros expand literal indices, such as `0 * lda`.
 #![allow(clippy::identity_op, clippy::erasing_op)]
 
 use core::arch::x86_64::{
     __m512d, __mmask8, _mm512_add_pd, _mm512_fmadd_pd, _mm512_loadu_pd, _mm512_mask_storeu_pd,
-    _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set1_pd, _mm512_setzero_pd, _mm512_shuffle_f64x2,
-    _mm512_storeu_pd, _mm512_unpackhi_pd, _mm512_unpacklo_pd,
+    _mm512_mask3_fmadd_pd, _mm512_maskz_fmadd_pd, _mm512_maskz_loadu_pd, _mm512_maskz_mul_pd,
+    _mm512_mul_pd, _mm512_set1_pd, _mm512_setzero_pd, _mm512_shuffle_f64x2, _mm512_storeu_pd,
+    _mm512_unpackhi_pd, _mm512_unpacklo_pd,
 };
 
-/// Rows below which `A * x` keeps strips of `y` in registers while the columns go by. A
-/// register of `y` in memory is one chain of multiply-adds for each eight rows, which
-/// leaves the multiply-add units idle when there are few rows.
-const STRIP_ROWS: usize = 64;
+use core::mem::MaybeUninit;
+
+use super::avx512::Update;
+use super::level2::GemvTuning;
+
+/// Rows of one strip: eight registers of `y`.
+const STRIP: usize = 64;
+
+/// The most columns of one pass over the strips. A pass keeps this many scaled numbers of
+/// `x` on the stack.
+const PASS: usize = 256;
 
 /// The mask of the first `live` of eight numbers. `live` is at most 8.
 #[inline(always)]
 fn head(live: usize) -> __mmask8 {
+    debug_assert!(live <= 8);
     ((1u16 << live) - 1) as u8
+}
+
+/// A strip kernel: the rows of `y` that stay in registers while the columns go by.
+///
+/// The arguments are the row count, the column count, the address `a` of the first row in
+/// the first column, the leading dimension of `A`, the address `x` of the scaled numbers,
+/// `beta`, the address `y` and the update. The kernel sets
+/// `y[i] <- update(sum over j < cols of a[i + j * lda] * x[j])` for `i < rows`. A kernel
+/// with `S` sets of registers adds column `j` into set `j mod S`, each term with one
+/// rounding, and then adds the sets in a fixed tree.
+///
+/// # Safety
+///
+/// The CPU has AVX-512F. `cols >= 1`. For a kernel with `V` registers of rows, `rows` is
+/// above `8 * (V - 1)` and at most `8 * V`. The `rows` rows of the `cols` columns at `a` and
+/// the `cols` numbers at `x` are readable. The `rows` numbers at `y` are writable and
+/// overlap neither.
+type Strip = unsafe fn(usize, usize, *const f64, isize, *const f64, f64, *mut f64, Update);
+
+/// One column of a strip into the set `$u` of registers. Each register of the first
+/// bracket holds eight rows, and register `$last` holds the rows of `$mask`.
+macro_rules! strip_step {
+    ($acc:ident, $u:literal, $col:expr, $factor:expr, $mask:ident, [$($v:literal)*],
+     $last:literal) => {{
+        let col = $col;
+        let factor = _mm512_set1_pd($factor);
+        $(
+            $acc[$u][$v] = _mm512_fmadd_pd(
+                _mm512_loadu_pd(col.wrapping_add(8 * $v)),
+                factor,
+                $acc[$u][$v],
+            );
+        )*
+        $acc[$u][$last] = _mm512_mask3_fmadd_pd(
+            _mm512_maskz_loadu_pd($mask, col.wrapping_add(8 * $last)),
+            factor,
+            $acc[$u][$last],
+            $mask,
+        );
+    }};
+}
+
+/// Adds the set `$from` of registers to the set `$into`.
+macro_rules! strip_fold {
+    ($acc:ident, $into:literal, $from:literal, [$($v:literal)+]) => {
+        $( $acc[$into][$v] = _mm512_add_pd($acc[$into][$v], $acc[$from][$v]); )+
+    };
+}
+
+/// Combines the first set of registers with `y`.
+macro_rules! strip_finish {
+    ($acc:ident, $y:ident, $mask:ident, $beta:ident, $update:ident, [$($v:literal)*],
+     $last:literal) => {{
+        let tail = $y.add(8 * $last);
+        match $update {
+            Update::Store => {
+                $( _mm512_storeu_pd($y.add(8 * $v), $acc[0][$v]); )*
+                _mm512_mask_storeu_pd(tail, $mask, $acc[0][$last]);
+            }
+            Update::Add => {
+                $(
+                    let at = $y.add(8 * $v);
+                    _mm512_storeu_pd(at, _mm512_add_pd(_mm512_loadu_pd(at), $acc[0][$v]));
+                )*
+                let old = _mm512_maskz_loadu_pd($mask, tail);
+                _mm512_mask_storeu_pd(tail, $mask, _mm512_add_pd(old, $acc[0][$last]));
+            }
+            Update::Scale => {
+                let vb = _mm512_set1_pd($beta);
+                $(
+                    let at = $y.add(8 * $v);
+                    _mm512_storeu_pd(
+                        at,
+                        _mm512_fmadd_pd(vb, _mm512_loadu_pd(at), $acc[0][$v]),
+                    );
+                )*
+                let old = _mm512_maskz_loadu_pd($mask, tail);
+                _mm512_mask_storeu_pd(
+                    tail,
+                    $mask,
+                    _mm512_mask3_fmadd_pd(vb, old, $acc[0][$last], $mask),
+                );
+            }
+        }
+    }};
+}
+
+/// A strip kernel with `$nv` registers of rows and `$ns` sets of registers.
+///
+/// `$full` holds the indices below `$last`, which is `$nv - 1`, and `$all` those below
+/// `$nv`. The bracket after `$ns` holds the indices below `$ns`, and the last bracket the
+/// pairs `(into from)` of the tree that adds the sets.
+macro_rules! strip {
+    ($name:ident, $nv:literal, $full:tt, $last:literal, $all:tt, $ns:literal,
+     [$($u:literal)+], [$(($into:literal $from:literal))*]) => {
+        #[target_feature(enable = "avx512f")]
+        unsafe fn $name(
+            rows: usize,
+            cols: usize,
+            a: *const f64,
+            lda: isize,
+            x: *const f64,
+            beta: f64,
+            y: *mut f64,
+            update: Update,
+        ) {
+            debug_assert!(rows > 8 * $last && rows <= 8 * $nv && cols >= 1);
+            // SAFETY: the caller upholds the contract of `Strip`, so every load and store
+            // below stays on the rows of the strip or is masked to them.
+            unsafe {
+                let mask = head(rows - 8 * $last);
+                let mut acc = [[_mm512_setzero_pd(); $nv]; $ns];
+                let mut col = a;
+                let mut xp = x;
+                let mut left = cols;
+                while left >= $ns {
+                    $(
+                        strip_step!(
+                            acc,
+                            $u,
+                            col.wrapping_offset($u * lda),
+                            *xp.add($u),
+                            mask,
+                            $full,
+                            $last
+                        );
+                    )+
+                    col = col.wrapping_offset($ns * lda);
+                    xp = xp.add($ns);
+                    left -= $ns;
+                }
+                $(
+                    if left > $u {
+                        strip_step!(
+                            acc,
+                            $u,
+                            col.wrapping_offset($u * lda),
+                            *xp.add($u),
+                            mask,
+                            $full,
+                            $last
+                        );
+                    }
+                )+
+                $( strip_fold!(acc, $into, $from, $all); )*
+                strip_finish!(acc, y, mask, beta, update, $full, $last);
+            }
+        }
+    };
+}
+
+strip!(
+    strip_1,
+    1,
+    [],
+    0,
+    [0],
+    8,
+    [0 1 2 3 4 5 6 7],
+    [(0 1) (2 3) (4 5) (6 7) (0 2) (4 6) (0 4)]
+);
+strip!(strip_2, 2, [0], 1, [0 1], 4, [0 1 2 3], [(0 1) (2 3) (0 2)]);
+strip!(strip_3, 3, [0 1], 2, [0 1 2], 3, [0 1 2], [(0 1) (0 2)]);
+strip!(strip_4, 4, [0 1 2], 3, [0 1 2 3], 2, [0 1], [(0 1)]);
+strip!(strip_5, 5, [0 1 2 3], 4, [0 1 2 3 4], 2, [0 1], [(0 1)]);
+strip!(strip_6, 6, [0 1 2 3 4], 5, [0 1 2 3 4 5], 2, [0 1], [(0 1)]);
+strip!(strip_7, 7, [0 1 2 3 4 5], 6, [0 1 2 3 4 5 6], 2, [0 1], [(0 1)]);
+strip!(strip_8, 8, [0 1 2 3 4 5 6], 7, [0 1 2 3 4 5 6 7], 1, [0], []);
+
+/// The strip kernels by registers of rows.
+static STRIPS: [Strip; 8] = [
+    strip_1, strip_2, strip_3, strip_4, strip_5, strip_6, strip_7, strip_8,
+];
+
+/// `y <- alpha * A * x + beta * y` through strips of at most 64 rows, with at most `pass`
+/// columns between two writes of `y`. The first pass applies `beta` and the later ones add
+/// to its result.
+///
+/// # Safety
+///
+/// As for [`gemv_n`], with `pass` at least 1 and at most [`PASS`].
+#[target_feature(enable = "avx512f")]
+unsafe fn strips(
+    m: usize,
+    n: usize,
+    alpha: f64,
+    a: *const f64,
+    lda: isize,
+    x: *const f64,
+    incx: isize,
+    beta: f64,
+    y: *mut f64,
+    pass: usize,
+) {
+    debug_assert!((1..=PASS).contains(&pass));
+    // Each pass writes its numbers before a strip reads them, so the buffer starts
+    // without a pass over it.
+    let mut buffer = MaybeUninit::<[f64; PASS]>::uninit();
+    let scaled = buffer.as_mut_ptr().cast::<f64>();
+    let mut update = Update::of(beta);
+    let mut beta = beta;
+    let mut j = 0;
+    while j < n {
+        let cols = (n - j).min(pass);
+        // SAFETY: the caller makes the `n` numbers of `x`, the `m` rows of the `n` columns
+        // of `A` and the `m` numbers of `y` valid, and each strip stays on its own rows.
+        // `cols` is at most `PASS`, so the scaled numbers fit the buffer, and a strip
+        // reads the first `cols` of them, which this pass wrote.
+        unsafe {
+            if incx == 1 {
+                for t in 0..cols {
+                    scaled.add(t).write(alpha * *x.add(j + t));
+                }
+            } else {
+                for t in 0..cols {
+                    scaled
+                        .add(t)
+                        .write(alpha * *x.wrapping_offset((j + t) as isize * incx));
+                }
+            }
+            let block = a.wrapping_offset(j as isize * lda);
+            let mut i = 0;
+            while i < m {
+                let rows = (m - i).min(STRIP);
+                STRIPS[rows.div_ceil(8) - 1](
+                    rows,
+                    cols,
+                    block.wrapping_add(i),
+                    lda,
+                    scaled.cast_const(),
+                    beta,
+                    y.add(i),
+                    update,
+                );
+                i += rows;
+            }
+        }
+        update = Update::Add;
+        beta = 1.0;
+        j += cols;
+    }
 }
 
 /// `y[i] <- y[i] + sum over j of a[i + j * lda] * (alpha * x[j * incx])` for `i < m` and the
@@ -81,10 +338,11 @@ macro_rules! axpyf {
                     let mask = head(m - i);
                     let mut low = _mm512_maskz_loadu_pd(mask, y.add(i));
                     $(
-                        low = _mm512_fmadd_pd(
+                        low = _mm512_mask3_fmadd_pd(
                             _mm512_maskz_loadu_pd(mask, column[$j].add(i)),
                             scaled[$j],
                             low,
+                            mask,
                         );
                     )+
                     _mm512_mask_storeu_pd(y.add(i), mask, low);
@@ -116,7 +374,7 @@ unsafe fn scale(m: usize, beta: f64, y: *mut f64) {
         }
         if i < m {
             let mask = head(m - i);
-            let scaled = _mm512_mul_pd(factor, _mm512_maskz_loadu_pd(mask, y.add(i)));
+            let scaled = _mm512_maskz_mul_pd(mask, factor, _mm512_maskz_loadu_pd(mask, y.add(i)));
             _mm512_mask_storeu_pd(y.add(i), mask, scaled);
         }
     }
@@ -131,6 +389,7 @@ unsafe fn scale(m: usize, beta: f64, y: *mut f64) {
 /// numbers at `y` are writable and overlap neither.
 #[target_feature(enable = "avx512f")]
 pub(super) unsafe fn gemv_n(
+    tuning: &GemvTuning,
     m: usize,
     n: usize,
     alpha: f64,
@@ -143,8 +402,9 @@ pub(super) unsafe fn gemv_n(
 ) {
     // SAFETY: the caller upholds the contract above, which covers every kernel below.
     unsafe {
-        if m < STRIP_ROWS {
-            super::avx512::strips(m, n, alpha, a, lda, x, incx, beta, y);
+        if m <= tuning.strip_rows {
+            let pass = tuning.block_cols.clamp(1, PASS);
+            strips(m, n, alpha, a, lda, x, incx, beta, y, pass);
             return;
         }
         if beta == 0.0 {
@@ -234,10 +494,11 @@ macro_rules! dotxf_tail {
         let mask = $mask;
         let rows = _mm512_maskz_loadu_pd(mask, $x.add(at));
         $(
-            $acc[0][$j] = _mm512_fmadd_pd(
+            $acc[0][$j] = _mm512_mask3_fmadd_pd(
                 _mm512_maskz_loadu_pd(mask, $column[$j].add(at)),
                 rows,
                 $acc[0][$j],
+                mask,
             );
         )+
     }};
@@ -300,6 +561,8 @@ dotxf!(dotxf1, 1, [0], 8, [0 1 2 3 4 5 6 7], [1 2 3 4 5 6 7]);
 
 /// `y <- alpha * A^T * x + beta * y` for a column-major `m` by `n` matrix `A`.
 ///
+/// With `beta == 0` a sum that is exactly zero gives `+0` for every `alpha`.
+///
 /// # Safety
 ///
 /// The CPU has AVX-512F. `m` and `n` are at least 1. The matrix at `a` with leading
@@ -319,6 +582,7 @@ pub(super) unsafe fn gemv_t(
 ) {
     // SAFETY: the caller upholds the contract above, which covers every kernel below.
     unsafe {
+        let zero = _mm512_setzero_pd();
         let va = _mm512_set1_pd(alpha);
         let vb = _mm512_set1_pd(beta);
         let mut j = 0;
@@ -338,12 +602,12 @@ pub(super) unsafe fn gemv_t(
                 let mask = head(width);
                 let out = y.add(j);
                 let value = if beta == 0.0 {
-                    _mm512_mul_pd(va, sums)
+                    _mm512_maskz_fmadd_pd(mask, va, sums, zero)
                 } else if beta == 1.0 {
-                    _mm512_fmadd_pd(va, sums, _mm512_maskz_loadu_pd(mask, out))
+                    _mm512_mask3_fmadd_pd(va, sums, _mm512_maskz_loadu_pd(mask, out), mask)
                 } else {
-                    let part = _mm512_mul_pd(va, sums);
-                    _mm512_fmadd_pd(vb, _mm512_maskz_loadu_pd(mask, out), part)
+                    let part = _mm512_maskz_mul_pd(mask, va, sums);
+                    _mm512_mask3_fmadd_pd(vb, _mm512_maskz_loadu_pd(mask, out), part, mask)
                 };
                 _mm512_mask_storeu_pd(out, mask, value);
             } else {
@@ -352,7 +616,7 @@ pub(super) unsafe fn gemv_t(
                 for (t, &sum) in dense.iter().enumerate().take(width) {
                     let out = y.wrapping_offset((j + t) as isize * incy);
                     *out = if beta == 0.0 {
-                        alpha * sum
+                        alpha.mul_add(sum, 0.0)
                     } else if beta == 1.0 {
                         alpha.mul_add(sum, *out)
                     } else {

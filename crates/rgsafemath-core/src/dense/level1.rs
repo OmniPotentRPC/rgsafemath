@@ -5,8 +5,10 @@
 //!
 //! A sum runs in several partial sums side by side, so a core adds or multiply-adds at the
 //! rate of its units and not at the rate of one chain. The last numbers of a vector go
-//! through one masked operation in place of a loop. The partial sums depend on the length
-//! alone, never on an address.
+//! through one masked operation in place of a loop. The partial sums depend on the length,
+//! on whether the vectors are contiguous and on the instruction set, never on an address.
+
+use crate::siam::{frexp_exp, ldexp_f64, sqrt_f64};
 
 /// Partial sums of the kernels without instruction-set extensions.
 const LANES: usize = 8;
@@ -46,6 +48,21 @@ fn sum_portable(x: &[f64]) -> f64 {
     fold(acc)
 }
 
+/// The sum of the squares of the numbers of `x`.
+fn squares_portable(x: &[f64]) -> f64 {
+    let mut acc = [0.0_f64; LANES];
+    let (xs, rest) = x.as_chunks::<LANES>();
+    for xc in xs {
+        for (sum, &a) in acc.iter_mut().zip(xc) {
+            *sum += a * a;
+        }
+    }
+    for (sum, &a) in acc.iter_mut().zip(rest) {
+        *sum += a * a;
+    }
+    fold(acc)
+}
+
 fn asum_portable(x: &[f64]) -> f64 {
     let mut acc = [0.0_f64; LANES];
     let (xs, rest) = x.as_chunks::<LANES>();
@@ -62,8 +79,10 @@ fn asum_portable(x: &[f64]) -> f64 {
 
 /// The sum of the products `x[i] * y[i]`.
 ///
-/// The sum starts from `+0`, so it is never `-0`. With `u = 2^-53` and
-/// `g = n u / (1 - n u)` its error is at most `g` times the sum of the `|x[i] * y[i]|`.
+/// A sum that is zero is `+0`, also when every product is a negative number too small to
+/// represent. With `u = 2^-53` and `g = n u / (1 - n u)` the error of the sum is at most
+/// `g` times the sum of the `|x[i] * y[i]|`, while no product falls below the normal
+/// numbers.
 ///
 /// # Panics
 ///
@@ -180,10 +199,12 @@ pub unsafe fn asum_raw(n: usize, x: *const f64, incx: isize) -> f64 {
     fold(acc)
 }
 
-/// `2^-900`. A sum of squares from here up lost nothing to underflow: a partial sum below
-/// the normal numbers is off by at most `2^-1075`, and `n` of those are below `2^-1011`.
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
+/// `2^-900`. A sum of squares from here up lost nothing to underflow: a square below the
+/// normal numbers is off by at most `2^-1075`, and `n` of those are below `2^-1011`.
 const SQUARES_LOW: f64 = f64::from_bits((1023 - 900) << 52);
+
+/// Numbers of one run of [`nrm2_raw`] at a step other than 1.
+const RUN: usize = 256;
 
 /// The Euclidean norm of `x`.
 ///
@@ -194,6 +215,10 @@ const SQUARES_LOW: f64 = f64::from_bits((1023 - 900) << 52);
 /// `n / 64 + 8` rounded additions, so with `u = 2^-53` the error of the norm is at most
 /// `(n / 128 + 6) u` times the norm. Every other vector, among them those with a NaN or an
 /// infinity, goes to [`crate::norm2_plain`], which scales the numbers first.
+///
+/// The one pass squares the numbers as they are. It therefore raises the overflow or the
+/// underflow flag for some vectors whose norm is representable, which the reference BLAS
+/// does not. The result is the same either way.
 pub fn nrm2(x: &[f64]) -> f64 {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
@@ -208,6 +233,108 @@ pub fn nrm2(x: &[f64]) -> f64 {
         }
     }
     crate::norm2_plain(x)
+}
+
+/// The plain sum of the squares of the numbers of `x`, with the kernel of this CPU.
+fn squares(x: &[f64]) -> f64 {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the CPU has AVX-512F and the slice holds `x.len()` numbers.
+            return unsafe { avx512::sumsq(x.as_ptr(), x.len()) };
+        }
+    }
+    squares_portable(x)
+}
+
+/// The Euclidean norm of the numbers `x[i * incx]` for `i < n` through squares of numbers
+/// that a power of two scaled: for a vector whose plain sum of squares left the range.
+///
+/// # Safety
+///
+/// The numbers at `x + i * incx` are readable for `i < n`.
+unsafe fn nrm2_scaled(n: usize, x: *const f64, incx: isize) -> f64 {
+    // SAFETY: the caller makes element `i` readable for `i < n`.
+    let at = |i: usize| unsafe { *x.wrapping_offset(i as isize * incx) };
+    let mut largest = 0.0_f64;
+    let mut nan = false;
+    for i in 0..n {
+        let magnitude = at(i).abs();
+        nan |= magnitude.is_nan();
+        if magnitude > largest {
+            largest = magnitude;
+        }
+    }
+    if nan {
+        return f64::NAN;
+    }
+    if largest.is_infinite() {
+        return f64::INFINITY;
+    }
+    if largest == 0.0 {
+        return 0.0;
+    }
+    // The largest scaled magnitude lies in `[1/2, 1)`, so the sum of the scaled squares
+    // lies in `[1/4, n)`.
+    let exp = frexp_exp(largest);
+    let mut acc = [0.0_f64; LANES];
+    for i in 0..n {
+        let scaled = ldexp_f64(at(i), -exp);
+        acc[i % LANES] += scaled * scaled;
+    }
+    ldexp_f64(sqrt_f64(fold(acc)), exp)
+}
+
+/// [`nrm2`] by address: the Euclidean norm of the numbers `x[i * incx]` for `i < n`.
+///
+/// At a step other than 1 the numbers pass through a buffer on the stack, 256 at a time.
+/// The plain sums of the squares of these runs are added in turn, and a total in
+/// `[2^-900, f64::MAX]` gives the norm by one square root. With `u = 2^-53` its error is
+/// then at most `(n / 128 + 6) u` times the norm on a CPU with AVX-512 and at most
+/// `(n / 512 + 19) u` times the norm on any other.
+///
+/// Every other vector takes a second pass, which scales the numbers by a power of two
+/// before it squares them. The result then neither overflows nor underflows while the norm
+/// itself is representable. A NaN among the numbers gives a NaN, and an infinity without a
+/// NaN gives `+Inf`.
+///
+/// # Safety
+///
+/// The numbers at `x + i * incx` are readable for `i < n`.
+pub unsafe fn nrm2_raw(n: usize, x: *const f64, incx: isize) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    if incx == 1 {
+        // SAFETY: the vector is contiguous and holds `n` readable numbers.
+        return nrm2(unsafe { core::slice::from_raw_parts(x, n) });
+    }
+    // Each run is written before it is read, so the buffer starts without a pass over
+    // it.
+    let mut buffer = core::mem::MaybeUninit::<[f64; RUN]>::uninit();
+    let run = buffer.as_mut_ptr().cast::<f64>();
+    let mut total = 0.0_f64;
+    let mut done = 0;
+    while done < n {
+        let len = (n - done).min(RUN);
+        // SAFETY: the caller makes elements `done .. done + len` readable, `len` is at
+        // most `RUN`, and the slice covers the `len` numbers that the loop wrote.
+        total += unsafe {
+            for t in 0..len {
+                run.add(t)
+                    .write(*x.wrapping_offset((done + t) as isize * incx));
+            }
+            squares(core::slice::from_raw_parts(run, len))
+        };
+        done += len;
+    }
+    // A total that overflowed is an infinity and a total over a NaN is a NaN. Neither lies
+    // in the range.
+    if (SQUARES_LOW..=f64::MAX).contains(&total) {
+        return sqrt_f64(total);
+    }
+    // SAFETY: the caller makes every element readable.
+    unsafe { nrm2_scaled(n, x, incx) }
 }
 
 /// `y[i] <- y[i] + alpha * x[i]`.
@@ -311,8 +438,8 @@ mod avx512 {
         __m512d, __mmask8, _mm_add_pd, _mm_add_sd, _mm_cvtsd_f64, _mm_unpackhi_pd, _mm256_add_pd,
         _mm256_castpd256_pd128, _mm256_extractf128_pd, _mm512_abs_pd, _mm512_add_pd,
         _mm512_castpd512_pd256, _mm512_extractf64x4_pd, _mm512_fmadd_pd, _mm512_loadu_pd,
-        _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set1_pd,
-        _mm512_setzero_pd, _mm512_storeu_pd,
+        _mm512_mask_storeu_pd, _mm512_mask3_fmadd_pd, _mm512_maskz_loadu_pd, _mm512_maskz_mul_pd,
+        _mm512_mul_pd, _mm512_set1_pd, _mm512_setzero_pd, _mm512_storeu_pd,
     };
 
     /// The mask of the first `live` of eight numbers. `live` is at most 8.
@@ -380,7 +507,9 @@ mod avx512 {
         }};
     }
 
-    /// The sum of the products `x[i] * y[i]` for `i < n`.
+    /// The sum of the products `x[i] * y[i]` for `i < n`. A fused multiply-add onto `+0`
+    /// gives `-0` for a negative product too small to represent, so the sum takes one more
+    /// `+0`, which turns `-0` into `+0` and changes no other value.
     ///
     /// # Safety
     ///
@@ -396,7 +525,7 @@ mod avx512 {
                     _mm512_maskz_loadu_pd(mask, x),
                     _mm512_maskz_loadu_pd(mask, y),
                     zero,
-                ));
+                )) + 0.0;
             }
             let mut s = [zero; 8];
             macro_rules! step {
@@ -418,7 +547,7 @@ mod avx512 {
                 };
             }
             reduce!(n, step, tail);
-            fold(s)
+            fold(s) + 0.0
         }
     }
 
@@ -558,11 +687,14 @@ mod avx512 {
                 i += 8;
             }
             if i < n {
+                // The numbers past the end stay out of the arithmetic: an infinite `alpha`
+                // times their zeros would raise the invalid flag.
                 let mask = head(n - i);
-                let r = _mm512_fmadd_pd(
+                let r = _mm512_mask3_fmadd_pd(
                     scale,
                     _mm512_maskz_loadu_pd(mask, x.add(i)),
                     _mm512_maskz_loadu_pd(mask, y.add(i)),
+                    mask,
                 );
                 _mm512_mask_storeu_pd(y.add(i), mask, r);
             }
@@ -597,7 +729,7 @@ mod avx512 {
             }
             if i < n {
                 let mask = head(n - i);
-                let r = _mm512_mul_pd(scale, _mm512_maskz_loadu_pd(mask, x.add(i)));
+                let r = _mm512_maskz_mul_pd(mask, scale, _mm512_maskz_loadu_pd(mask, x.add(i)));
                 _mm512_mask_storeu_pd(x.add(i), mask, r);
             }
         }

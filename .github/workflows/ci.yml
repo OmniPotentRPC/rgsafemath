@@ -174,6 +174,21 @@ jobs:
       - name: Exact products and slices equal independent references
         run: uv run --script scripts/certify/exact_product_oracle.py target/release/librgsafemath.so --seconds 90
 
+  blas-conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - name: Install gfortran
+        run: sudo apt-get update && sudo apt-get install -y gfortran
+      - name: Reference BLAS and CBLAS testers pass against the BLAS symbols
+        run: |
+          reference="$(crates/rgsafemath-blas/conformance/fetch.sh "$RUNNER_TEMP/reference")"
+          cargo build --release --locked -p rgsafemath-blas
+          crates/rgsafemath-blas/conformance/run.sh "$reference" "$RUNNER_TEMP/blas-conformance" target/release
+
   cmake-and-meson:
     runs-on: ubuntu-latest
     steps:

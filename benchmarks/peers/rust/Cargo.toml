@@ -1,0 +1,39 @@
+# Peers written in Rust for benchmarks/peers/bench_peers.c.
+#
+# Each feature adds the rows of one library, so that a library that fails to compile costs
+# only its own arm. The empty workspace table keeps this package out of the workspace of the
+# repository.
+
+[package]
+name = "peer-rust"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lib]
+name = "peer_rust"
+crate-type = ["cdylib"]
+path = "arm_rust.rs"
+
+[features]
+core = ["dep:rgsafemath-core"]
+ndarray = ["dep:ndarray"]
+matrixmultiply = ["dep:matrixmultiply"]
+faer = ["dep:faer"]
+nalgebra = ["dep:nalgebra"]
+
+[dependencies]
+rgsafemath-core = { path = "../../../crates/rgsafemath-core", optional = true }
+ndarray = { version = "0.16", optional = true }
+matrixmultiply = { version = "0.3", optional = true }
+faer = { version = "0.24", optional = true }
+nalgebra = { version = "0.33", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

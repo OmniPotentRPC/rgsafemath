@@ -18,7 +18,10 @@
 //! same tile kernels read packed and unpacked operands, because they take the strides of
 //! `A` and `B` as arguments.
 //!
-//! `alpha` multiplies the finished sum of a tile.
+//! `alpha` multiplies the finished sum of an entry. A tile does that at its end, which
+//! serves every product that one pass over the columns of `A` covers. The packed product
+//! takes several passes for more columns than one block holds, and then `alpha` multiplies
+//! what the passes leave, as the driver states.
 //!
 //! A symmetric rank-k update is the product of a matrix and its transpose on one triangle of
 //! `C`. The same drivers run it and leave out the tiles of the other triangle. A tile on the
@@ -85,6 +88,22 @@ pub(super) enum Part {
     /// The entries on and above the diagonal of a square `C`.
     Upper,
 }
+
+impl Part {
+    /// The rows of column `j` of a matrix of `m` rows that lie in the part.
+    #[inline(always)]
+    fn rows(self, m: usize, j: usize) -> core::ops::Range<usize> {
+        match self {
+            Self::All => 0..m,
+            Self::Lower => j..m,
+            Self::Upper => 0..j + 1,
+        }
+    }
+}
+
+/// Numbers in the buffer that holds the sums of some columns of `C` before `alpha`
+/// multiplies them.
+const SLAB: usize = 1 << 21;
 
 /// A tile kernel.
 ///
@@ -1063,13 +1082,137 @@ fn balanced(len: usize, cap: usize, unit: usize) -> usize {
     (len.div_ceil(blocks).div_ceil(unit) * unit).min(cap)
 }
 
-/// The product through packed blocks, on one part of `C`.
+/// The product through packed blocks, on one part of `C`, with `alpha` on the finished
+/// sum of every entry.
+///
+/// One pass over the columns of `A` multiplies its finished sum by `alpha`. Several passes
+/// each add `alpha` times the sum of their own products. That equals `alpha` times the
+/// finished sum for an `alpha` of 1 or -1, where no product with `alpha` rounds or
+/// overflows, and for no other `alpha`: an infinite `alpha` times a pass whose sum is zero
+/// is a NaN where the finished sum is not zero. For another `alpha` the passes therefore
+/// run with an `alpha` of 1, and `alpha` multiplies what they leave. With `beta == 0` they
+/// leave it in `C`. Otherwise they leave the sums of some columns at a time in a buffer of
+/// about [`SLAB`] numbers.
 ///
 /// # Safety
 ///
 /// As for [`gemm`]. For a triangle `m == n`, and only that triangle of `C` is writable.
 #[target_feature(enable = "avx512f")]
 unsafe fn packed(
+    part: Part,
+    tuning: &GemmTuning,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: View,
+    b: View,
+    beta: f64,
+    c: *mut f64,
+    ldc: isize,
+    update: Update,
+    buffers: &mut Buffers,
+) {
+    if k <= tuning.kc || alpha == 1.0 || alpha == -1.0 {
+        // SAFETY: the caller upholds the contract of the passes.
+        unsafe {
+            passes(
+                part, tuning, m, n, k, alpha, a, b, beta, c, ldc, update, buffers,
+            )
+        };
+        return;
+    }
+    if update == Update::Store {
+        // SAFETY: the caller upholds the contract of the passes, and every entry of the
+        // part holds its sum when they end.
+        unsafe {
+            passes(
+                part,
+                tuning,
+                m,
+                n,
+                k,
+                1.0,
+                a,
+                b,
+                0.0,
+                c,
+                ldc,
+                Update::Store,
+                buffers,
+            );
+            for j in 0..n {
+                for i in part.rows(m, j) {
+                    let at = c.wrapping_offset(i as isize + j as isize * ldc);
+                    *at = alpha.mul_add(*at, 0.0);
+                }
+            }
+        }
+        return;
+    }
+    // Whole groups of eight columns, so that the tiles of a slab are those of the columns
+    // in one product.
+    let width = (SLAB / m / 8 * 8).max(8);
+    let mut sums = alloc::vec![0.0_f64; m * width.min(n)];
+    let mut j0 = 0;
+    while j0 < n {
+        let w = (n - j0).min(width);
+        // The rows of these columns that hold an entry of the part.
+        let (r0, r1) = match part {
+            Part::All => (0, m),
+            Part::Lower => (j0, m),
+            Part::Upper => (0, j0 + w),
+        };
+        let rows = r1 - r0;
+        // SAFETY: the rows `r0 .. r1` of `a` and the columns `j0 .. j0 + w` of `b` lie in
+        // the operands, `sums` holds `rows * w` numbers, and the entries of the part in
+        // these columns lie in the rows `r0 .. r1`.
+        unsafe {
+            passes(
+                Part::All,
+                tuning,
+                rows,
+                w,
+                k,
+                1.0,
+                View {
+                    ptr: a.at(r0, 0),
+                    ..a
+                },
+                View {
+                    ptr: b.at(0, j0),
+                    ..b
+                },
+                0.0,
+                sums.as_mut_ptr(),
+                rows as isize,
+                Update::Store,
+                buffers,
+            );
+            for j in 0..w {
+                for i in part.rows(m, j0 + j) {
+                    let sum = sums[i - r0 + j * rows];
+                    let at = c.wrapping_offset(i as isize + (j0 + j) as isize * ldc);
+                    *at = if update == Update::Add {
+                        alpha.mul_add(sum, *at)
+                    } else {
+                        beta.mul_add(*at, alpha * sum)
+                    };
+                }
+            }
+        }
+        j0 += w;
+    }
+}
+
+/// The passes of the product through packed blocks, on one part of `C`. Each pass over at
+/// most `tuning.kc` columns of `A` adds `alpha` times the sum of its products.
+///
+/// # Safety
+///
+/// As for [`gemm`]. For a triangle `m == n`, and only that triangle of `C` is writable.
+#[target_feature(enable = "avx512f")]
+unsafe fn passes(
     part: Part,
     tuning: &GemmTuning,
     m: usize,

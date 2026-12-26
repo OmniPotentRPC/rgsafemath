@@ -55,7 +55,7 @@ emcc "${COMMON[@]}" -std=c11 -Iinclude \
   tests/c/test_abi.c "${LIB}" \
   -o "${LOG_DIR}/test_abi.js"
 node "${LOG_DIR}/test_abi.js" | tee "${LOG_DIR}/test_abi.txt"
-grep -q 'sum2_overflow fff8000000000000' "${LOG_DIR}/test_abi.txt"
+grep -q 'sum2_overflow 7ff0000000000000' "${LOG_DIR}/test_abi.txt"
 grep -q 'C11 ABI tests PASSED' "${LOG_DIR}/test_abi.txt"
 
 cat > "${LOG_DIR}/missing_symbol.c" <<'EOF'

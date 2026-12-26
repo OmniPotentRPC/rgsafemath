@@ -2935,6 +2935,11 @@ mod tests {
     }
 
     #[test]
+    fn sum2_of_two_overflowing_values_is_positive_infinity() {
+        assert_eq!(sum2(&[1.0e308, 1.0e308]).to_bits(), f64::INFINITY.to_bits());
+    }
+
+    #[test]
     fn invalid_fma_is_the_nan_of_the_cpu() {
         // A constant-folded invalid `mul_add` can have another sign than the runtime value.
         let cases = [

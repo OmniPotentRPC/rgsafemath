@@ -1449,6 +1449,25 @@ pub(crate) fn trig_series<L: Lanes>(w: L, w_lo: L, bits: L) -> (L, L) {
     (q, w_lo.fma(d2, w2.fma(p, q_err)))
 }
 
+/// [`trig_series`] with the last three steps of Horner's rule in double-double.
+///
+/// The rounding errors of [`trig_series`] reach 2% of a unit in the last place. That is
+/// enough for a sum rounded once, but they add up in the quotient of two.
+#[inline(always)]
+pub(crate) fn trig_series_dd<L: Lanes>(w: L, w_lo: L, bits: L) -> (L, L) {
+    let w2 = w * w;
+    let tail = L::pick(bits, &TRIG_TAIL[5])
+        .fma(w2, trig_linear(w, bits, 3))
+        .fma(w2, trig_linear(w, bits, 1));
+
+    let (c, c_err) = fma_with_error(w, tail, L::pick(bits, &TRIG_TAIL[0]));
+    let (d, d_err) = fma_with_error(w, c, L::pick(bits, &TRIG_D2));
+    let (q, q_err) = fma_with_error(w, d, L::pick(bits, &TRIG_D1_HI));
+    let q_err = q_err + L::pick(bits, &TRIG_D1_LO);
+    let slope = w.fma(c, d);
+    (q, w_lo.fma(slope, w.fma(w.fma(c_err, d_err), q_err)))
+}
+
 /// `c[i] + c[i + 1] w` for the coefficients `c` of `P`.
 #[inline(always)]
 fn trig_linear<L: Lanes>(w: L, bits: L, i: usize) -> L {

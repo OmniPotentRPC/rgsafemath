@@ -496,7 +496,7 @@ const SCALAR_BITS: &[(&str, u64)] = &[
     ("cos_certified", 0xf4e2_ede7_742f_c7e6),
     ("sincos_certified.0", 0x0a36_1133_fc17_11c3),
     ("sincos_certified.1", 0x0fe0_0850_329e_1dd1),
-    ("tan_certified", 0x4d17_04e5_e8cd_59f2),
+    ("tan_certified", 0x3aef_de76_75cd_271e),
     ("sinh_certified", 0xa10a_9ae5_d947_d230),
     ("cosh_certified", 0xbd71_0aa8_6e52_87c1),
     ("sinhcosh_certified.0", 0x8aee_b94b_ad8d_f016),

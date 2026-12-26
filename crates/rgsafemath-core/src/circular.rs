@@ -39,7 +39,7 @@ const FRAC_1_PI_LO2: f64 = f64::from_bits(0xb916_447e_493a_d4ce);
 /// `|r| <= 1/4`. Returns `(t, r, r_lo)`, where the lowest bits of `t` are those of `k`.
 ///
 /// The relative error of `r + r_lo` is below `2^-68`, also where most of `x / pi` cancels:
-/// no binary64 angle up to `2^30` is closer than about `2^-60` half turns to a multiple of
+/// no binary64 angle up to `2^30` is closer than about `2^-62` half turns to a multiple of
 /// `pi / 2`.
 #[inline(always)]
 fn half_turns<L: Lanes>(x: L) -> (L, L, L) {
@@ -237,7 +237,7 @@ fn sin_inline(x: f64) -> f64 {
 
 fma_dispatch! {
     /// Sine of an angle in radians over the full binary64 domain, with no `libm`
-    /// dependency. The largest error found is `0.514 ULP`.
+    /// dependency. The largest error found is `0.517 ULP`.
     ///
     /// ```
     /// use rgsafemath_core::sin_certified;
@@ -261,7 +261,7 @@ fn cos_inline(x: f64) -> f64 {
 
 fma_dispatch! {
     /// Cosine of an angle in radians over the full binary64 domain, with no `libm`
-    /// dependency. The largest error found is `0.515 ULP`.
+    /// dependency. The largest error found is `0.516 ULP`.
     pub fn cos_certified(x: f64) -> f64 => cos_inline;
 }
 

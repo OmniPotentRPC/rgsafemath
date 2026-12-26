@@ -64,9 +64,10 @@ On 1:64-FP64 AI GPUs such as NVIDIA L40S or RTX 5070, support has two buckets:
       - **On L40S / RTX 5070**: ``erfcx``, its derivative, ``sum2`` and
         ``dot2`` have CUDA kernels. They run on the FP64 units
         (``__dadd_rn`` / ``__dmul_rn`` / ``__fma_rn``, ``--fmad=false``), with no
-        INT8 or FP32 emulation. The other functions run on the CPU only, with
-        AVX-512F, AVX2+FMA or NEON, or through Google Highway (SSE2 to AVX-512,
-        NEON, SVE).
+        INT8 or FP32 emulation. The other functions run on the CPU only. Those
+        with a slice use AVX-512F, AVX2+FMA or NEON, or Google Highway (SSE2 to
+        AVX-512, NEON, SVE). ``tan``, ``pow`` and ``lambert_w0/wm1`` have no
+        slice and take one number at a time.
       - **Goal**: the same bits on CPU and GPU, not a way around the 1:64 FP64
         rate. On an RTX 5070, ``erfcx`` and its derivative return the CPU bits
         for all of 6,000,000 random inputs each.

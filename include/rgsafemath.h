@@ -244,7 +244,7 @@ int32_t rgsafemath_gram_upper_ozaki_ii(
  *   half_minus_atan_over_pi 0.501, erfcx 0.510, erfcx_deriv 0.503, erfc 0.511, erf 0.505,
  *   lambert_w0 0.519, lambert_wm1 0.509, phi1 0.519, phi2 0.508,
  *   sinpi 0.511, cospi 0.511, sinhc_pair 0.514 and 0.510, log1mexp 0.502,
- *   sin 0.514, cos 0.515, tan 0.501, sinh 0.502, cosh 0.502, tanh 0.501, asinh 0.501,
+ *   sin 0.52, cos 0.52, tan 0.501, sinh 0.502, cosh 0.502, tanh 0.501, asinh 0.501,
  *   acosh 0.501, atanh 0.501, pow 0.501, hypot 0.501, cbrt 0.501.
  *
  * log_add_exp and log_sinh_positive reach 0.501 away from their zeros. Next to a zero

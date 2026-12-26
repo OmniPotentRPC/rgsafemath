@@ -1010,8 +1010,9 @@ fn exact_sum_of_products<const F: usize>(n: usize, term: &dyn Fn(usize) -> [f64;
         // The parts of all products, without those that are zero.
         let mut parts = [0.0; 4 * BLOCK];
         let mut used = 0;
-        for k in 0..len {
-            for part in split_product([factors[0][k], factors[1][k], factors[2][k]]) {
+        let [a, b, c] = [0, 1, 2].map(|f| &factors[f][..len]);
+        for ((&a, &b), &c) in a.iter().zip(b).zip(c) {
+            for part in split_product([a, b, c]) {
                 parts[used] = part;
                 used += usize::from(part != 0.0);
             }

@@ -350,7 +350,7 @@ pub fn sincos_certified_slice(xs: &[f64], s_out: &mut [f64], c_out: &mut [f64]) 
 mod tests {
     use super::*;
     use crate::lanes::check_limits;
-    use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
 
     #[test]
     fn lanes_cover_their_intervals() {
@@ -437,6 +437,6 @@ mod tests {
         }
         assert_eq!(tan_certified(FRAC_PI_4), 0.999_999_999_999_999_9);
         assert_eq!(sin_certified(FRAC_PI_4), 0.707_106_781_186_547_5);
-        assert_eq!(cos_certified(FRAC_PI_4), 0.707_106_781_186_547_6);
+        assert_eq!(cos_certified(FRAC_PI_4), FRAC_1_SQRT_2);
     }
 }

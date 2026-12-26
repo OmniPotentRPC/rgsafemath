@@ -857,10 +857,10 @@ fn cross_zero_up((v0, exact0): (f64, bool), (v1, exact1): (f64, bool), d: f64) -
 fn cross_bounds_impl(r0: Residual<'_>, r1: Residual<'_>, d: &[f64]) -> (f64, f64) {
     let mut lo = 0.0;
     let mut hi = 0.0;
-    for i in 0..d.len() {
+    for (i, &di) in d.iter().enumerate() {
         let (v0, v1) = (r0.rounded[i], r1.rounded[i]);
         if v0 == 0.0 || v1 == 0.0 {
-            let term = cross_zero_up((v0, r0.exact_zeros), (v1, r1.exact_zeros), d[i]);
+            let term = cross_zero_up((v0, r0.exact_zeros), (v1, r1.exact_zeros), di);
             lo = add_down(lo, -term);
             hi = add_up(hi, term);
             continue;
@@ -880,7 +880,7 @@ fn cross_bounds_impl(r0: Residual<'_>, r1: Residual<'_>, d: &[f64]) -> (f64, f64
                 }
             }
         }
-        let (tlo, thi) = scale_interval(plo, phi, inv_down(d[i]), inv_up(d[i]));
+        let (tlo, thi) = scale_interval(plo, phi, inv_down(di), inv_up(di));
         lo = add_down(lo, tlo);
         hi = add_up(hi, thi);
     }
@@ -929,10 +929,10 @@ fn dot_bounds(a: &[f64], b: &[f64]) -> (f64, f64) {
 fn dot_xr_impl(x: &[f64], r: Residual<'_>) -> (f64, f64) {
     let mut lo = 0.0;
     let mut hi = 0.0;
-    for i in 0..x.len() {
+    for (i, &xi) in x.iter().enumerate() {
         let (a, b) = widen_rn(r.rounded[i], r.exact_zeros);
-        let (p0, p1) = prod_bounds(x[i], a);
-        let (q0, q1) = prod_bounds(x[i], b);
+        let (p0, p1) = prod_bounds(xi, a);
+        let (q0, q1) = prod_bounds(xi, b);
         let plo = if p0 < q0 { p0 } else { q0 };
         let phi = if p1 > q1 { p1 } else { q1 };
         lo = add_down(lo, plo);

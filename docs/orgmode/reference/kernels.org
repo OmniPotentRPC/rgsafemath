@@ -207,6 +207,11 @@ Some results have no such figure:
   For positive ones it grows with the argument, to about 2e-14 at 10.
   =erfcx_deriv_certified= has no such region.
 - =log_sum_exp_certified= rounds several times and can be off by a few ULP.
+- The inverse trigonometric functions round several times as well.
+  The largest errors found are 1.5 ULP for =atan2_certified=, 2.1 for
+  =asin_certified=, 2.4 for =acos_certified=, and 2.6 for =asinc_certified=.
+- =asinc_deriv_certified= subtracts two terms below 0.97.
+  Just below that point its error reaches 137 ULP, about 2e-14 of the result.
 - =ln_gamma_certified= has two zeros between any two poles below -2.
   There an absolute error of 2^-63 comes on top.
 - =ln_beta_certified= is zero on a curve through (1, 1).

@@ -15,6 +15,10 @@
 //!   usual way. How far this second sum can be off depends on the window alone. If the result is
 //!   the same at both ends of that interval, it is the exact sum, rounded once.
 //!
+//! Another algorithm can also round once at the end, but a number that is some way off the exact
+//! sum. Its result is known as well if the interval has room for that error. The bound of it is a
+//! share of the sum of all magnitudes, so these sums in one window keep an eye on the magnitudes.
+//!
 //! Only [`exact_sums`] needs the default environment for all vectors. A thread that takes
 //! subnormal numbers for zeros changes the other sums by less than `2^-1021` for each number, and
 //! their bounds are far larger. That is not true for a product with a subnormal factor.
@@ -135,33 +139,58 @@ const fn units(count: usize, lanes: usize) -> f64 {
     (count * (count / lanes / 2 + 16)) as f64
 }
 
-/// The sum of `x`, or `x . y` with `PRODUCTS`, in the window from `start`: the exact sum of what the
-/// window holds, and the sum of what it rounds away. Nothing if a number was too large.
+/// The sum of some numbers or products in a window.
+#[derive(Clone, Copy, Default)]
+struct Sums {
+    /// The exact sum of what the window holds.
+    high: f64,
+    /// The sum of what it rounds away.
+    low: f64,
+    /// At least the sum of the magnitudes of all terms, for [`chunk`] with `LIKE`.
+    magnitudes: f64,
+}
+
+/// The sum of `x`, or `x . y` with `PRODUCTS`, in the window from `start`. Nothing if a number was
+/// too large.
 ///
 /// Without `PRODUCTS`, `y` has to be `x`.
 #[inline(always)]
-fn chunk<V: Vector<N>, const N: usize, const A: usize, const PRODUCTS: bool, const AHEAD: usize>(
+fn chunk<
+    V: Vector<N>,
+    const N: usize,
+    const A: usize,
+    const PRODUCTS: bool,
+    const LIKE: bool,
+    const AHEAD: usize,
+>(
     x: &[f64],
     y: &[f64],
     start: f64,
-) -> Option<(f64, f64)> {
+) -> Option<Sums> {
     let floor = V::splat_bits(start.to_bits() & FIELD);
-    let start = V::splat_bits(start.to_bits());
-    let (mut s, mut c) = ([start; A], [V::splat_bits(0); A]);
-    let mut outside = V::no_notes();
+    let first = V::splat_bits(start.to_bits());
+    let (mut s, mut c) = ([first; A], [V::splat_bits(0); A]);
+    let (mut outside, mut magnitudes) = (V::no_notes(), c);
     macro_rules! step {
         ($k:expr, $x:expr, $y:expr) => {{
             let (k, x) = ($k, $x);
-            let (next, rest) = if PRODUCTS {
+            // What the window takes of a product has the other sign.
+            let (next, part, rest) = if PRODUCTS {
                 let y = $y;
                 let next = x.fma(y, s[k]);
-                (next, x.fma(y, s[k].sub(next)))
+                let part = s[k].sub(next);
+                (next, part, x.fma(y, part))
             } else {
                 let next = x.add_too(s[k]);
-                (next, x.sub_too(next.sub(s[k])))
+                let part = next.sub(s[k]);
+                (next, part, x.sub_too(part))
             };
             c[k] = c[k].add(rest);
-            outside = V::note(outside, next, floor);
+            if LIKE {
+                magnitudes[k] = magnitudes[k].add_magnitude(part);
+            } else {
+                outside = V::note(outside, next, floor);
+            }
             s[k] = next;
         }};
     }
@@ -185,15 +214,31 @@ fn chunk<V: Vector<N>, const N: usize, const A: usize, const PRODUCTS: bool, con
             step!(k, x[k], y[k]);
         }
     }
-    let (mut d, mut e) = (s[0].sub(start), c[0]);
+    let (mut d, mut e) = (s[0].sub(first), c[0]);
     for k in 1..A {
-        d = d.add(s[k].sub(start));
+        d = d.add(s[k].sub(first));
         e = e.add(c[k]);
     }
     if V::has_notes(outside, SIGN | FIELD) {
         return None;
     }
-    Some(V::sums(d, e))
+    let (high, low) = V::sums(d, e);
+    let mut sums = Sums {
+        high,
+        low,
+        magnitudes: 0.0,
+    };
+    if LIKE {
+        // Each part is off by at most `2^-53 * 2^E`.
+        let lost = V::times(x.len() as f64, V::times(start, f64::EPSILON));
+        sums.magnitudes = V::plus(V::magnitudes(magnitudes, x.len()), lost);
+        // As long as the sum of all magnitudes is below `2^(E-2)`, no part of the sum leaves the
+        // window. A NaN fails this test.
+        if !(sums.magnitudes < V::times(start, 0.125)) {
+            return None;
+        }
+    }
+    Some(sums)
 }
 
 /// Loads the cache line at `from`, if there is one.
@@ -209,111 +254,139 @@ fn load_ahead(from: *const f64) {
     let _ = from;
 }
 
-/// `x . y` for at most [`FEW`] products, rounded once, if the error of the computation does not
-/// matter. Subnormal numbers must count in this thread.
+/// The largest exponent of the terms of a sum, as [`window`] takes it.
 #[inline(always)]
-pub(super) fn few_products<V: Vector<N>, const N: usize>(x: &[f64], y: &[f64]) -> Option<f64> {
+fn largest<V: Vector<N>, const N: usize, const PRODUCTS: bool>(x: &[f64], y: &[f64]) -> u64 {
+    if PRODUCTS {
+        V::largest_product(x, y).first()
+    } else {
+        V::largest(x).first()
+    }
+}
+
+/// [`certified`] for at most [`FEW`] numbers or products.
+#[inline(always)]
+pub(super) fn certified_few<V: Vector<N>, const N: usize, const PRODUCTS: bool>(
+    x: &[f64],
+    y: &[f64],
+    error: f64,
+) -> Option<f64> {
     debug_assert!(x.len() <= FEW);
-    let start = window(V::largest_product(x, y).first(), LOG_FEW)?;
-    let (d, e) = chunk::<V, N, 1, true, 0>(x, y, start)?;
-    rounded::<V, N>(d, e, V::times(start, units(FEW, N) * UNIT))
+    let start = window(largest::<V, N, PRODUCTS>(x, y), LOG_FEW)?;
+    let sums = chunk::<V, N, 1, PRODUCTS, false, 0>(x, y, start)?;
+    // All magnitudes together are less than `2^(E-1)`.
+    let bound = V::times(start, V::plus(units(FEW, N) * UNIT, 0.5 * error));
+    rounded::<V, N>(sums.high, sums.low, bound)
 }
 
 /// The sum of the chunks of a long vector.
-struct Total {
-    /// The sum of the first parts, and that of the errors of its additions and the second parts.
-    s: f64,
-    c: f64,
-    /// The sum of the magnitudes of the terms of `c`.
-    g: f64,
-    /// The sum of the starts of all windows.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Total {
+    /// The sum of the first parts, that of the errors of its additions and the second parts, and
+    /// that of the magnitudes of all terms.
+    sums: Sums,
+    /// The sum of the magnitudes of the terms of `sums.low`.
+    lows: f64,
+    /// The window of the last chunk, and the sum of the starts of all of them.
+    start: f64,
     starts: f64,
     chunks: usize,
 }
 
 impl Total {
+    /// Adds at most [`CHUNK`] numbers of `x`, or as many products of `x` and `y`. Nothing if no
+    /// window can hold their sum.
     #[inline(always)]
-    fn add<V: Vector<N>, const N: usize>(&mut self, (d, e): (f64, f64), start: f64) {
-        let s = V::plus(self.s, d);
-        let z = V::plus(s, -self.s);
-        let error = V::plus(V::plus(self.s, -V::plus(s, -z)), V::plus(d, -z));
-        let e = V::plus(e, error);
-        self.s = s;
-        self.c = V::plus(self.c, e);
-        self.g = V::plus(self.g, e.abs());
-        self.starts = V::plus(self.starts, start);
+    pub(super) fn add<
+        V: Vector<N>,
+        const N: usize,
+        const A: usize,
+        const PRODUCTS: bool,
+        const LIKE: bool,
+        const AHEAD: usize,
+    >(
+        &mut self,
+        x: &[f64],
+        y: &[f64],
+    ) -> Option<()> {
+        if self.chunks == 0 {
+            // The first numbers mostly tell the size of all others.
+            let first = x.len().min(FEW);
+            let most = largest::<V, N, PRODUCTS>(&x[..first], &y[..first]);
+            self.start = window(most, LOG + SPARE)?;
+        }
+        let sums = match chunk::<V, N, A, PRODUCTS, LIKE, AHEAD>(x, y, self.start) {
+            Some(sums) => sums,
+            None => {
+                self.start = window(largest::<V, N, PRODUCTS>(x, y), LOG + SPARE)?;
+                chunk::<V, N, A, PRODUCTS, LIKE, AHEAD>(x, y, self.start)?
+            }
+        };
+        let (s, d) = (self.sums.high, sums.high);
+        let next = V::plus(s, d);
+        let z = V::plus(next, -s);
+        let error = V::plus(V::plus(s, -V::plus(next, -z)), V::plus(d, -z));
+        let low = V::plus(sums.low, error);
+        self.sums = Sums {
+            high: next,
+            low: V::plus(self.sums.low, low),
+            magnitudes: V::plus(self.sums.magnitudes, sums.magnitudes),
+        };
+        self.lows = V::plus(self.lows, low.abs());
+        self.starts = V::plus(self.starts, self.start);
         self.chunks += 1;
+        Some(())
     }
 
-    /// The sum, rounded once, if the errors do not matter. In each window were `lanes` sums.
+    /// The sum, rounded once, if neither the errors matter nor `error` times the sum of all
+    /// magnitudes. In each window were `lanes` sums.
     #[inline(always)]
-    fn rounded<V: Vector<N>, const N: usize>(&self, lanes: usize) -> Option<f64> {
-        let inside = V::times(self.starts, units(CHUNK, lanes) * UNIT);
-        // Each term of `c` was rounded once, and went through at most this many additions.
-        let additions = self.chunks as f64 + 8.0;
-        let between = V::times(self.g, V::times(additions, f64::EPSILON * 0.501));
-        rounded::<V, N>(self.s, self.c, V::plus(inside, between))
+    pub(super) fn rounded<V: Vector<N>, const N: usize>(
+        &self,
+        lanes: usize,
+        error: f64,
+    ) -> Option<f64> {
+        let mut bound = V::times(self.starts, units(CHUNK, lanes) * UNIT);
+        if self.chunks > 1 {
+            // Each term of the second part was rounded once, and went through at most this many
+            // additions.
+            let additions = self.chunks as f64 + 8.0;
+            let between = V::times(self.lows, V::times(additions, f64::EPSILON * 0.501));
+            bound = V::plus(bound, between);
+        }
+        bound = V::plus(bound, V::times(self.sums.magnitudes, error));
+        rounded::<V, N>(self.sums.high, self.sums.low, bound)
     }
 }
 
 /// The sum of `x`, or `x . y` with `PRODUCTS`, rounded once, if the error of the computation does
 /// not matter. Without `PRODUCTS`, `y` has to be `x`. For products, subnormal numbers must count
 /// in this thread.
+///
+/// With `LIKE`, this is the result of any algorithm that rounds once, if the number that it rounds
+/// is at most `error` times the sum of all magnitudes away from the exact sum. Without it, `error`
+/// has to be zero.
 #[inline(always)]
-pub(super) fn certified<V: Vector<N>, const N: usize, const A: usize, const PRODUCTS: bool>(
-    mut x: &[f64],
-    mut y: &[f64],
+pub(super) fn certified<
+    V: Vector<N>,
+    const N: usize,
+    const A: usize,
+    const PRODUCTS: bool,
+    const LIKE: bool,
+>(
+    x: &[f64],
+    y: &[f64],
+    error: f64,
 ) -> Option<f64> {
-    #[inline(always)]
-    fn fitting<V: Vector<N>, const N: usize, const PRODUCTS: bool>(
-        x: &[f64],
-        y: &[f64],
-    ) -> Option<f64> {
-        let largest = if PRODUCTS {
-            V::largest_product(x, y)
-        } else {
-            V::largest(x)
-        };
-        window(largest.first(), LOG + SPARE)
-    }
-
-    let first = x.len().min(FEW);
-    let mut start = fitting::<V, N, PRODUCTS>(&x[..first], &y[..first])?;
-    // Whether all numbers of the chunk have chosen its window, and not only the first ones.
-    let mut fits = false;
+    let mut total = Total::default();
     if x.len() <= CHUNK {
-        loop {
-            if let Some((d, e)) = chunk::<V, N, A, PRODUCTS, 0>(x, y, start) {
-                return rounded::<V, N>(d, e, V::times(start, units(CHUNK, A * N) * UNIT));
-            }
-            if fits {
-                return None;
-            }
-            fits = true;
-            start = fitting::<V, N, PRODUCTS>(x, y)?;
+        total.add::<V, N, A, PRODUCTS, LIKE, 0>(x, y)?;
+    } else {
+        for (x, y) in x.chunks(CHUNK).zip(y.chunks(CHUNK)) {
+            total.add::<V, N, A, PRODUCTS, LIKE, AHEAD>(x, y)?;
         }
     }
-    let mut total = Total {
-        s: 0.0,
-        c: 0.0,
-        g: 0.0,
-        starts: 0.0,
-        chunks: 0,
-    };
-    while !x.is_empty() {
-        let count = x.len().min(CHUNK);
-        let (now, now_y) = (&x[..count], &y[..count]);
-        if let Some(sums) = chunk::<V, N, A, PRODUCTS, AHEAD>(now, now_y, start) {
-            total.add::<V, N>(sums, start);
-            (x, y, fits) = (&x[count..], &y[count..], false);
-        } else if fits {
-            return None;
-        } else {
-            start = fitting::<V, N, PRODUCTS>(now, now_y)?;
-            fits = true;
-        }
-    }
-    total.rounded::<V, N>(A * N)
+    total.rounded::<V, N>(A * N, error)
 }
 
 /// Up to four numbers whose exact sum is that of a [`CHUNK`]. Nothing if four windows do not hold

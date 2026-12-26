@@ -15,6 +15,11 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **Rounding to one side (`outward`, `no_std`):** `add_up`, `sub_up`, `mul_up`, `div_up`, `sqrt_up` and the same five with `_down`.
   Each returns the number next to the exact result on its side, and an exact result unchanged.
 
+### Fixed
+- A long WebGPU `dot2` from Python on a slow machine returns its value.
+  Python stopped its Node process after three minutes and reported that WebGPU is absent.
+  It now waits longer as the input grows, as the runner does.
+
 ## [0.14.0] - 2026-12-26
 
 The functions that `tests/kernel_bits.rs` covers return the same bits as in v0.13.0.

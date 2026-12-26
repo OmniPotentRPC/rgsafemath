@@ -556,7 +556,20 @@ pub fn exact_fma_ro(a: f64, b: f64, c: f64) -> f64 {
 /// would turn the infinity of plain arithmetic into a NaN.
 #[inline(always)]
 pub(crate) fn compensated(sum: f64, comp: f64) -> f64 {
-    if sum.is_finite() { sum + comp } else { sum }
+    let total = sum + comp;
+    // No other total can be wrong. The branch is predicted, so the caller does not wait for the
+    // comparison, as it would for a selection between two numbers.
+    if total.is_nan() {
+        nan_total(sum, total)
+    } else {
+        total
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn nan_total(sum: f64, total: f64) -> f64 {
+    if sum.is_finite() { total } else { sum }
 }
 
 /// Running Ogita--Rump--Oishi `Sum2` compensated accumulator.

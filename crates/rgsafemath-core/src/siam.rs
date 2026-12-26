@@ -3105,6 +3105,8 @@ fn one_sided_jacobi_svals_desc(mut cols: Vec<f64>, m: usize, k: usize) -> Vec<f6
 /// orthogonal residual `R = Q_B - Q_A M` (`sin(theta)`), without squaring into
 /// normal-equation Gram matrices, so tiny angles down to `1e-16 rad` keep full
 /// precision even alongside `O(1)` principal angles.
+///
+/// A basis with a NaN or an infinity gives NaN for every angle.
 #[must_use]
 pub fn subspace_angles_rad(q_a: &[f64], q_b: &[f64], m: usize, pa: usize, pb: usize) -> Vec<f64> {
     if m == 0 || pa == 0 || pb == 0 || q_a.len() != m * pa || q_b.len() != m * pb {
@@ -3123,6 +3125,10 @@ pub fn subspace_angles_rad(q_a: &[f64], q_b: &[f64], m: usize, pa: usize, pb: us
         for i in 0..ka {
             mat_m[j * ka + i] = dot2(&a[i * m..(i + 1) * m], bj);
         }
+    }
+    // A basis with a NaN or an infinity has no angles.
+    if mat_m.iter().any(|v| !v.is_finite()) {
+        return vec![f64::NAN; kb];
     }
     // 2. Orthogonal residual R = Q_B - Q_A M (m x kb, column-major) via unit-stride compensated AXPY
     let mut res = vec![0.0_f64; m * kb];
@@ -3786,7 +3792,8 @@ fn clenshaw_underflow(coeffs: &[f64], x: f64) -> f64 {
     let n = last + 1;
     let ax = f64::from_bits(x.to_bits() & 0x7fff_ffff_ffff_ffff);
     if ax <= 1.0 {
-        return (n + 3) as f64 * tiny;
+        // `n + 3` times `2^-1074`. The multiplication would take a CPU a hundred cycles.
+        return f64::from_bits(n as u64 + 3);
     }
     let (mut before, mut now) = (f64::MIN_POSITIVE, f64::MIN_POSITIVE * ax);
     let mut sum = before;
@@ -4022,15 +4029,32 @@ pub fn safe_givens(f: f64, g: f64) -> (f64, f64, f64) {
 // 13. Bjorck--Paige (SIMAX 1992) & Giraud--Gratton--Langou (2005): MGS2
 // ============================================================================
 
-/// `2^900`. The norm of a column with a larger entry can overflow, and the reciprocal of a
-/// subnormal norm can too. A power of two scales such a column without changing its direction.
+/// `2^900`. The norm of a column with a larger entry can overflow. A power of two scales such a
+/// column without changing its direction.
 const MGS2_LARGE: f64 = f64::from_bits((1023 + 900) << 52);
+
+/// `2^-1000`. For smaller numbers, the products that underflow matter beside the others.
+const MGS2_SMALL: f64 = f64::from_bits((1023 - 1000) << 52);
 
 #[inline]
 fn scale_by(x: &mut [f64], factor: f64) {
     for v in x {
         *v *= factor;
     }
+}
+
+/// Takes the components along the columns of `basis` out of `x` and returns the norm of the rest.
+/// Two passes of Modified Gram-Schmidt (DGKS / Giraud-Gratton-Langou).
+fn orthogonalize(basis: &[f64], x: &mut [f64]) -> f64 {
+    for _pass in 0..2 {
+        for q in basis.chunks_exact(x.len().max(1)) {
+            let dot = dot2(q, x);
+            for (dst, &src) in x.iter_mut().zip(q) {
+                *dst -= dot * src;
+            }
+        }
+    }
+    blue_norm2(x)
 }
 
 /// Two-pass DGKS reorthogonalized Modified Gram--Schmidt (`MGS2`) on a
@@ -4055,24 +4079,21 @@ pub fn mgs2_reorthogonalize(q: &mut [f64], m: usize, k: usize) -> usize {
         let col_start = j * m;
         let (prev_cols, rest) = q.split_at_mut(col_start);
         let cur = &mut rest[..m];
-        let largest = cur.iter().fold(0.0_f64, |max, v| max.max(v.abs()));
-        if largest > MGS2_LARGE {
+        // The fold visits every entry, so that the compiler can use vectors. The search for a
+        // number of ordinary size ends with the first one.
+        let large = cur
+            .iter()
+            .fold(false, |any, v| any | (v.abs() > MGS2_LARGE));
+        if large {
             scale_by(cur, 1.0 / MGS2_LARGE);
-        }
-        // Two passes of Modified Gram-Schmidt (DGKS / Giraud-Gratton-Langou)
-        for _pass in 0..2 {
-            for i in 0..j {
-                let qi = &prev_cols[i * m..(i + 1) * m];
-                let dot = dot2(qi, cur);
-                for (dst, &src) in cur.iter_mut().zip(qi.iter()) {
-                    *dst -= dot * src;
-                }
-            }
-        }
-        let mut nrm = blue_norm2(cur);
-        if nrm > 0.0 && nrm < f64::MIN_POSITIVE {
+        } else if !cur.iter().any(|v| v.abs() > MGS2_SMALL) {
             scale_by(cur, MGS2_LARGE);
-            nrm = blue_norm2(cur);
+        }
+        let mut nrm = orthogonalize(prev_cols, cur);
+        // What is left of an ordinary column can be small too.
+        if nrm > 0.0 && nrm < MGS2_SMALL {
+            scale_by(cur, MGS2_LARGE);
+            nrm = orthogonalize(prev_cols, cur);
         }
         if !nrm.is_finite() {
             rest.fill(f64::NAN);
@@ -4809,22 +4830,52 @@ mod tests {
 
     #[test]
     fn mgs2_keeps_the_direction_of_large_and_small_columns() {
-        for scale in [
-            1.0,
-            2.0_f64.powi(1022),
-            2.0_f64.powi(-1022),
-            2.0_f64.powi(-1060),
-        ] {
+        // The norm of the first column is above every number for `2^1023`.
+        for exp in [0, 1022, 1023, -1022, -1060, -1074] {
+            let scale = ldexp_f64(1.0, exp);
             let mut q = [scale, scale, scale, scale, 0.0, scale];
             let mut unit = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0];
             assert_eq!(mgs2_reorthogonalize(&mut unit, 3, 2), 2);
             assert_eq!(mgs2_reorthogonalize(&mut q, 3, 2), 2);
             for (a, b) in q.iter().zip(&unit) {
-                assert!((a - b).abs() < 1e-3, "{scale:e}: {q:?}");
+                assert!((a - b).abs() < 1e-15, "{scale:e}: {q:?}");
             }
             assert!((blue_norm2(&q[..3]) - 1.0).abs() < 1e-15);
             assert!((blue_norm2(&q[3..]) - 1.0).abs() < 1e-15);
         }
+    }
+
+    #[test]
+    fn mgs2_is_orthogonal_for_numbers_of_every_size() {
+        let a = [5.0, 3.0, 0.0, 1.0, 1.0, 4.0, 2.0, 6.0, 1.0, 3.0, 1.0, 2.0];
+        let mut unit = a;
+        assert_eq!(mgs2_reorthogonalize(&mut unit, 4, 3), 3);
+        for exps in [
+            [1021, 1020, 1021],
+            [-990, -1010, -1022],
+            [-1040, -1060, -1070],
+            [-1074, 0, -1074],
+            [900, -1074, 1000],
+        ] {
+            let mut q = a;
+            for (column, exp) in q.chunks_exact_mut(4).zip(exps) {
+                for v in column {
+                    *v = ldexp_f64(*v, exp);
+                }
+            }
+            assert_eq!(mgs2_reorthogonalize(&mut q, 4, 3), 3);
+            for (a, b) in q.iter().zip(&unit) {
+                assert!((a - b).abs() < 1e-15, "{exps:?}: {q:?}");
+            }
+        }
+        // The rest of an ordinary column is as small as can be. It is no multiple of the second
+        // column, so the third one has to be orthogonal to it.
+        let tiny = f64::from_bits(1);
+        let mut q = [1.0, 0.0, 0.0, 0.0, 4.0, 3.0, 1.0, 9.0 * tiny, 2.0 * tiny];
+        assert_eq!(mgs2_reorthogonalize(&mut q, 3, 3), 3);
+        let dot = dot2(&q[3..6], &q[6..]);
+        assert!(dot.abs() < 1e-15, "{q:?}: {dot:e}");
+        assert!((blue_norm2(&q[6..]) - 1.0).abs() < 1e-15);
     }
 
     #[test]

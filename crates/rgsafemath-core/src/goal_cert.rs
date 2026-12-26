@@ -2001,6 +2001,64 @@ mod tests {
         assert_eq!(nan_bounds.unfinished_queries(1.0e-9, 1.0e-9), vec![0]);
     }
 
+    /// One equation `k x = b` with a residual of `x_0` that rounds to zero. The exact mean is
+    /// `b_0 b_1 / k`.
+    #[test]
+    fn a_residual_that_underflowed_stays_in_the_mean() {
+        let (k, unit) = (pow2(-600), pow2(-474));
+        for (b0, x0, mean) in [
+            // The residual is `-0.49 * 2^-1074`.
+            (pow2(-1074), 1.49 * unit, unit),
+            // The residual is `-2^-1075`, halfway between zero and the next number.
+            (0.0, 0.5 * unit, 0.0),
+        ] {
+            // The second residual is 1 or exactly zero.
+            for x1 in [0.0, pow2(600)] {
+                let got = goal_cert_gp_posterior(&[k], &[b0, 1.0], &[x0, x1], &[k], &[0.0], 1, 2)
+                    .expect("posterior");
+                assert_eq!(got.residual, [0.0, if x1 == 0.0 { 1.0 } else { 0.0 }]);
+                let (center, half) = (got.mean_center[0], got.mean_half_width[0]);
+                assert!(
+                    center - half <= mean && mean <= center + half,
+                    "x {x0:e} {x1:e}: {center:e} +- {half:e} for {mean:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terms_of_residuals_that_underflowed_are_large_enough() {
+        // `|r_i| <= 2^-1075` for each residual, so `r_i^2 / d_i <= 2^-1076`.
+        let d = [pow2(-1074); 4];
+        let lost = Residual {
+            rounded: &[0.0; 4],
+            exact_zeros: false,
+        };
+        assert!(gram_up(lost, &d) >= pow2(-1074));
+        let (lo, hi) = cross_bounds(lost, lost, &d);
+        assert!(lo <= -pow2(-1074) && hi >= pow2(-1074));
+        for zeros in [1, 2, 3, 5, 3 << 20, (1 << 40) - 1] {
+            let bound = zero_residual_u_up(zeros, d[0]);
+            assert!(bound >= zeros as f64 * 0.25 * pow2(-1074), "{zeros}");
+        }
+    }
+
+    #[test]
+    fn a_zero_residual_is_exact_if_no_product_is_below_the_smallest_number() {
+        let k = [2.0, 0.0, 3.0, pow2(-500)];
+        let each_k = |f: &mut dyn FnMut(usize, f64)| {
+            for (i, &v) in k.iter().enumerate() {
+                f(i / 2, v);
+            }
+        };
+        let exact = |x: [f64; 2]| exact_zero_columns(&[[0.0, 0.0]], &[x], each_k)[0];
+        assert!(exact([1.0, 7.0]) && exact([0.0, 0.0]));
+        assert!(exact([1.0, pow2(-574)]));
+        assert!(!exact([1.0, pow2(-575)]));
+        // The product of the first row alone is exact.
+        assert!(exact_zero_columns(&[[0.0, 1.0]], &[[1.0, pow2(-575)]], each_k)[0]);
+    }
+
     #[test]
     fn goal_cert_colmajor_matches_rowmajor_posterior_and_pcg() {
         let n = 6usize;

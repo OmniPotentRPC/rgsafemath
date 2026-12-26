@@ -3730,6 +3730,11 @@ mod tests {
         );
         assert_eq!(row_backward(&[k], &[2.0], 2.0 * k, 0.0, 0, 1), 0.0);
         assert_eq!(row_backward(&[0.0], &[1.0], 0.0, 0.0, 0, 1), 0.0);
+        for bad in [f64::NAN, f64::INFINITY] {
+            for (a, x) in [([bad, 1.0], [0.0, 1.0]), ([0.0, 1.0], [bad, 1.0])] {
+                assert_eq!(row_backward(&a, &x, 1.0, 0.0, 0, 2), f64::INFINITY);
+            }
+        }
 
         // The products are 2^-1080 and 2^-1200, below every binary64 number.
         let a = [pow2(-600), pow2(-600)];

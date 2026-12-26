@@ -29,6 +29,7 @@ pub mod batchgeom;
 pub mod binary128;
 pub mod centered_crt;
 pub mod cert;
+pub mod circular;
 pub mod dispatch;
 pub mod eft;
 pub mod eig_cert;
@@ -94,6 +95,10 @@ pub use centered_crt::{
     plan_output_lattice, plan_output_lattice_with, residue_gemm_mod_u8,
 };
 pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
+pub use circular::{
+    cos_certified, cos_certified_slice, sin_certified, sin_certified_slice, sincos_certified,
+    sincos_certified_slice, tan_certified,
+};
 pub use dispatch::{
     BayesianDispatcher, DispatchPolicy, DispatcherStats, ExactGemmArm, context_features,
 };

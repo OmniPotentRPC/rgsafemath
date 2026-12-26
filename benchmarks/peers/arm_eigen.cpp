@@ -1,6 +1,6 @@
 // Peers for Eigen, as a user of dynamic matrices writes the operations.
 //
-//   c++ -O3 -march=native -DNDEBUG -std=c++20 -fPIC -shared -DPEER_NAME='"eigen-3.4.1"' \
+//   c++ -O3 -march=native -DNDEBUG -std=c++20 -fPIC -shared -DPEER_NAME='"eigen-3.4.1"'
 //       -I"$EIGEN_INCLUDE" arm_eigen.cpp -o arm_eigen-3.4.1.so
 //
 // Three rows come out of one build: `norm`, `stableNorm` and `blueNorm` differ in the nrm2

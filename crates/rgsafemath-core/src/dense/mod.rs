@@ -43,10 +43,14 @@
 //! `alpha`. The reference stores `-0` there for a negative `alpha` and a transposed `A`.
 //! A nonzero entry that underflows to zero may have either sign.
 //!
-//! A register that reaches past the end of an operand is masked in its loads, in its
-//! arithmetic and in its stores, so the numbers past the end raise no floating-point
-//! exception. [`nrm2`] is the one kernel that raises flags which the reference avoids: its
-//! first pass squares the numbers as they are.
+//! No kernel multiplies a number that the operands do not hold by one that they do, so a
+//! place past the end of an operand raises no floating-point exception. With eight or more
+//! numbers in a column or a vector, the register of the last ones is moved back so that it
+//! ends at the last number. With fewer, the loads are masked and every factor holds zero in
+//! the same places, where a product is then `0 * 0`. The compiler is free to leave the mask
+//! of an instruction out, so the kernels do not rely on one for this. [`nrm2`] is the one
+//! kernel that raises flags which the reference avoids: its first pass squares the numbers
+//! as they are.
 //!
 //! # Example
 //!

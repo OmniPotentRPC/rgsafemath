@@ -15,23 +15,28 @@
 //! finished sum.
 //!
 //! Every multiply-add takes eight numbers of `A` as its memory operand, so a core that
-//! loads two registers in a cycle runs close to two multiply-adds in a cycle. A register
-//! that reaches past the rows of the matrix is masked in its load, in its arithmetic and in
-//! its store.
+//! loads two registers in a cycle runs close to two multiply-adds in a cycle.
+//!
+//! No register multiplies a number that the operands do not hold by a number that they do.
+//! With eight or more rows, the register of the last rows is moved back so that it ends at
+//! the last row. It then shares rows with the register before it, both hold the same sum
+//! for each of those rows, and such a row is stored twice with the same number. With fewer
+//! than eight rows the loads and the stores are masked, and the factors hold zero in the
+//! same places. A product in a place past the rows is then `0 * 0`, which raises no
+//! floating-point exception whether or not the compiler masks the instruction.
 
 // The kernel macros expand literal indices, such as `0 * lda`.
 #![allow(clippy::identity_op, clippy::erasing_op)]
 
 use core::arch::x86_64::{
     __m512d, __mmask8, _mm512_add_pd, _mm512_fmadd_pd, _mm512_loadu_pd, _mm512_mask_storeu_pd,
-    _mm512_mask3_fmadd_pd, _mm512_maskz_fmadd_pd, _mm512_maskz_loadu_pd, _mm512_maskz_mul_pd,
-    _mm512_mul_pd, _mm512_set1_pd, _mm512_setzero_pd, _mm512_shuffle_f64x2, _mm512_storeu_pd,
-    _mm512_unpackhi_pd, _mm512_unpacklo_pd,
+    _mm512_maskz_loadu_pd, _mm512_maskz_mov_pd, _mm512_mul_pd, _mm512_set1_pd, _mm512_setzero_pd,
+    _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_unpackhi_pd, _mm512_unpacklo_pd,
 };
 
 use core::mem::MaybeUninit;
 
-use super::avx512::Update;
+use super::avx512::{Update, first_row};
 use super::level2::GemvTuning;
 
 /// Rows of one strip: eight registers of `y`.
@@ -65,26 +70,37 @@ fn head(live: usize) -> __mmask8 {
 /// overlap neither.
 type Strip = unsafe fn(usize, usize, *const f64, isize, *const f64, f64, *mut f64, Update);
 
-/// One column of a strip into the set `$u` of registers. Each register of the first
-/// bracket holds eight rows, and register `$last` holds the rows of `$mask`.
+/// What a strip knows about its rows: the first row of each register for a `wide` strip of
+/// two to eight registers, and the mask of the rows for a `narrow` strip of one.
+macro_rules! strip_edge {
+    (wide, $rows:expr, $nv:literal, [$($v:literal)+]) => {
+        [$(first_row($rows, $v, $nv)),+]
+    };
+    (narrow, $rows:expr, $nv:literal, $all:tt) => {
+        head($rows)
+    };
+}
+
+/// One column of a strip into the set `$u` of registers.
+///
+/// A `narrow` strip has zero past its rows in the column and in the factor, so a product
+/// there is `0 * 0` whatever the factor is.
 macro_rules! strip_step {
-    ($acc:ident, $u:literal, $col:expr, $factor:expr, $mask:ident, [$($v:literal)*],
-     $last:literal) => {{
+    (wide, $acc:ident, $u:literal, $col:expr, $factor:expr, $edge:ident,
+     [$($v:literal)+]) => {{
         let col = $col;
         let factor = _mm512_set1_pd($factor);
         $(
             $acc[$u][$v] = _mm512_fmadd_pd(
-                _mm512_loadu_pd(col.wrapping_add(8 * $v)),
+                _mm512_loadu_pd(col.wrapping_add($edge[$v])),
                 factor,
                 $acc[$u][$v],
             );
-        )*
-        $acc[$u][$last] = _mm512_mask3_fmadd_pd(
-            _mm512_maskz_loadu_pd($mask, col.wrapping_add(8 * $last)),
-            factor,
-            $acc[$u][$last],
-            $mask,
-        );
+        )+
+    }};
+    (narrow, $acc:ident, $u:literal, $col:expr, $factor:expr, $edge:ident, $all:tt) => {{
+        let factor = _mm512_maskz_mov_pd($edge, _mm512_set1_pd($factor));
+        $acc[$u][0] = _mm512_fmadd_pd(_mm512_maskz_loadu_pd($edge, $col), factor, $acc[$u][0]);
     }};
 }
 
@@ -96,38 +112,44 @@ macro_rules! strip_fold {
 }
 
 /// Combines the first set of registers with `y`.
+///
+/// A `wide` strip reads every register of `y` before it writes one, because its last
+/// register shares rows with the one before it.
 macro_rules! strip_finish {
-    ($acc:ident, $y:ident, $mask:ident, $beta:ident, $update:ident, [$($v:literal)*],
-     $last:literal) => {{
-        let tail = $y.add(8 * $last);
+    (wide, $acc:ident, $y:ident, $edge:ident, $beta:ident, $update:ident,
+     [$($v:literal)+]) => {{
         match $update {
             Update::Store => {
-                $( _mm512_storeu_pd($y.add(8 * $v), $acc[0][$v]); )*
-                _mm512_mask_storeu_pd(tail, $mask, $acc[0][$last]);
+                $( _mm512_storeu_pd($y.add($edge[$v]), $acc[0][$v]); )+
             }
             Update::Add => {
-                $(
-                    let at = $y.add(8 * $v);
-                    _mm512_storeu_pd(at, _mm512_add_pd(_mm512_loadu_pd(at), $acc[0][$v]));
-                )*
-                let old = _mm512_maskz_loadu_pd($mask, tail);
-                _mm512_mask_storeu_pd(tail, $mask, _mm512_add_pd(old, $acc[0][$last]));
+                let sum = [$(
+                    _mm512_add_pd(_mm512_loadu_pd($y.add($edge[$v])), $acc[0][$v])
+                ),+];
+                $( _mm512_storeu_pd($y.add($edge[$v]), sum[$v]); )+
             }
             Update::Scale => {
                 let vb = _mm512_set1_pd($beta);
-                $(
-                    let at = $y.add(8 * $v);
-                    _mm512_storeu_pd(
-                        at,
-                        _mm512_fmadd_pd(vb, _mm512_loadu_pd(at), $acc[0][$v]),
-                    );
-                )*
-                let old = _mm512_maskz_loadu_pd($mask, tail);
-                _mm512_mask_storeu_pd(
-                    tail,
-                    $mask,
-                    _mm512_mask3_fmadd_pd(vb, old, $acc[0][$last], $mask),
-                );
+                let sum = [$(
+                    _mm512_fmadd_pd(vb, _mm512_loadu_pd($y.add($edge[$v])), $acc[0][$v])
+                ),+];
+                $( _mm512_storeu_pd($y.add($edge[$v]), sum[$v]); )+
+            }
+        }
+    }};
+    (narrow, $acc:ident, $y:ident, $edge:ident, $beta:ident, $update:ident, $all:tt) => {{
+        match $update {
+            Update::Store => {
+                _mm512_mask_storeu_pd($y, $edge, $acc[0][0]);
+            }
+            Update::Add => {
+                let old = _mm512_maskz_loadu_pd($edge, $y);
+                _mm512_mask_storeu_pd($y, $edge, _mm512_add_pd(old, $acc[0][0]));
+            }
+            Update::Scale => {
+                let vb = _mm512_maskz_mov_pd($edge, _mm512_set1_pd($beta));
+                let old = _mm512_maskz_loadu_pd($edge, $y);
+                _mm512_mask_storeu_pd($y, $edge, _mm512_fmadd_pd(vb, old, $acc[0][0]));
             }
         }
     }};
@@ -135,12 +157,12 @@ macro_rules! strip_finish {
 
 /// A strip kernel with `$nv` registers of rows and `$ns` sets of registers.
 ///
-/// `$full` holds the indices below `$last`, which is `$nv - 1`, and `$all` those below
-/// `$nv`. The bracket after `$ns` holds the indices below `$ns`, and the last bracket the
-/// pairs `(into from)` of the tree that adds the sets.
+/// `$kind` is `wide` for two or more registers and `narrow` for one. `$all` holds the
+/// indices below `$nv`. The bracket after `$ns` holds the indices below `$ns`, and the last
+/// bracket the pairs `(into from)` of the tree that adds the sets.
 macro_rules! strip {
-    ($name:ident, $nv:literal, $full:tt, $last:literal, $all:tt, $ns:literal,
-     [$($u:literal)+], [$(($into:literal $from:literal))*]) => {
+    ($kind:ident, $name:ident, $nv:literal, $all:tt, $ns:literal, [$($u:literal)+],
+     [$(($into:literal $from:literal))*]) => {
         #[target_feature(enable = "avx512f")]
         unsafe fn $name(
             rows: usize,
@@ -152,11 +174,11 @@ macro_rules! strip {
             y: *mut f64,
             update: Update,
         ) {
-            debug_assert!(rows > 8 * $last && rows <= 8 * $nv && cols >= 1);
+            debug_assert!(rows > 8 * ($nv - 1) && rows <= 8 * $nv && cols >= 1);
             // SAFETY: the caller upholds the contract of `Strip`, so every load and store
             // below stays on the rows of the strip or is masked to them.
             unsafe {
-                let mask = head(rows - 8 * $last);
+                let edge = strip_edge!($kind, rows, $nv, $all);
                 let mut acc = [[_mm512_setzero_pd(); $nv]; $ns];
                 let mut col = a;
                 let mut xp = x;
@@ -164,13 +186,13 @@ macro_rules! strip {
                 while left >= $ns {
                     $(
                         strip_step!(
+                            $kind,
                             acc,
                             $u,
                             col.wrapping_offset($u * lda),
                             *xp.add($u),
-                            mask,
-                            $full,
-                            $last
+                            edge,
+                            $all
                         );
                     )+
                     col = col.wrapping_offset($ns * lda);
@@ -180,40 +202,39 @@ macro_rules! strip {
                 $(
                     if left > $u {
                         strip_step!(
+                            $kind,
                             acc,
                             $u,
                             col.wrapping_offset($u * lda),
                             *xp.add($u),
-                            mask,
-                            $full,
-                            $last
+                            edge,
+                            $all
                         );
                     }
                 )+
                 $( strip_fold!(acc, $into, $from, $all); )*
-                strip_finish!(acc, y, mask, beta, update, $full, $last);
+                strip_finish!($kind, acc, y, edge, beta, update, $all);
             }
         }
     };
 }
 
 strip!(
+    narrow,
     strip_1,
     1,
-    [],
-    0,
     [0],
     8,
     [0 1 2 3 4 5 6 7],
     [(0 1) (2 3) (4 5) (6 7) (0 2) (4 6) (0 4)]
 );
-strip!(strip_2, 2, [0], 1, [0 1], 4, [0 1 2 3], [(0 1) (2 3) (0 2)]);
-strip!(strip_3, 3, [0 1], 2, [0 1 2], 3, [0 1 2], [(0 1) (0 2)]);
-strip!(strip_4, 4, [0 1 2], 3, [0 1 2 3], 2, [0 1], [(0 1)]);
-strip!(strip_5, 5, [0 1 2 3], 4, [0 1 2 3 4], 2, [0 1], [(0 1)]);
-strip!(strip_6, 6, [0 1 2 3 4], 5, [0 1 2 3 4 5], 2, [0 1], [(0 1)]);
-strip!(strip_7, 7, [0 1 2 3 4 5], 6, [0 1 2 3 4 5 6], 2, [0 1], [(0 1)]);
-strip!(strip_8, 8, [0 1 2 3 4 5 6], 7, [0 1 2 3 4 5 6 7], 1, [0], []);
+strip!(wide, strip_2, 2, [0 1], 4, [0 1 2 3], [(0 1) (2 3) (0 2)]);
+strip!(wide, strip_3, 3, [0 1 2], 3, [0 1 2], [(0 1) (0 2)]);
+strip!(wide, strip_4, 4, [0 1 2 3], 2, [0 1], [(0 1)]);
+strip!(wide, strip_5, 5, [0 1 2 3 4], 2, [0 1], [(0 1)]);
+strip!(wide, strip_6, 6, [0 1 2 3 4 5], 2, [0 1], [(0 1)]);
+strip!(wide, strip_7, 7, [0 1 2 3 4 5 6], 2, [0 1], [(0 1)]);
+strip!(wide, strip_8, 8, [0 1 2 3 4 5 6 7], 1, [0], []);
 
 /// The strip kernels by registers of rows.
 static STRIPS: [Strip; 8] = [
@@ -310,6 +331,37 @@ macro_rules! axpyf {
             unsafe {
                 let scaled = [$(_mm512_set1_pd(alpha * *x.wrapping_offset($j * incx))),+];
                 let column = [$(a.wrapping_offset($j * lda)),+];
+                if m < 8 {
+                    // Zero past the rows in `y`, in the columns and in the factors: a
+                    // product there is `0 * 0` whatever the factor is.
+                    let mask = head(m);
+                    let mut low = _mm512_maskz_loadu_pd(mask, y);
+                    $(
+                        low = _mm512_fmadd_pd(
+                            _mm512_maskz_loadu_pd(mask, column[$j]),
+                            _mm512_maskz_mov_pd(mask, scaled[$j]),
+                            low,
+                        );
+                    )+
+                    _mm512_mask_storeu_pd(y, mask, low);
+                    return;
+                }
+                // The last eight rows where `m` is not a multiple of 8, from `y` as it is
+                // on entry. The steps below reach some of these rows and give them the
+                // same sums, and the store at the end writes all eight.
+                let end = m - 8;
+                let ragged = !m.is_multiple_of(8);
+                let mut last = _mm512_setzero_pd();
+                if ragged {
+                    last = _mm512_loadu_pd(y.add(end));
+                    $(
+                        last = _mm512_fmadd_pd(
+                            _mm512_loadu_pd(column[$j].add(end)),
+                            scaled[$j],
+                            last,
+                        );
+                    )+
+                }
                 let mut i = 0;
                 while i + 16 <= m {
                     let mut low = _mm512_loadu_pd(y.add(i));
@@ -332,20 +384,9 @@ macro_rules! axpyf {
                         low = _mm512_fmadd_pd(_mm512_loadu_pd(column[$j].add(i)), scaled[$j], low);
                     )+
                     _mm512_storeu_pd(y.add(i), low);
-                    i += 8;
                 }
-                if i < m {
-                    let mask = head(m - i);
-                    let mut low = _mm512_maskz_loadu_pd(mask, y.add(i));
-                    $(
-                        low = _mm512_mask3_fmadd_pd(
-                            _mm512_maskz_loadu_pd(mask, column[$j].add(i)),
-                            scaled[$j],
-                            low,
-                            mask,
-                        );
-                    )+
-                    _mm512_mask_storeu_pd(y.add(i), mask, low);
+                if ragged {
+                    _mm512_storeu_pd(y.add(end), last);
                 }
             }
         }
@@ -367,15 +408,32 @@ unsafe fn scale(m: usize, beta: f64, y: *mut f64) {
     // SAFETY: every load and store stays inside the `m` numbers or is masked to them.
     unsafe {
         let factor = _mm512_set1_pd(beta);
+        if m < 8 {
+            // Zero past the rows in `y` and in the factor: a product there is `0 * 0`.
+            let mask = head(m);
+            let scaled = _mm512_mul_pd(
+                _mm512_maskz_mov_pd(mask, factor),
+                _mm512_maskz_loadu_pd(mask, y),
+            );
+            _mm512_mask_storeu_pd(y, mask, scaled);
+            return;
+        }
+        // The last eight numbers where `m` is not a multiple of 8, from `y` as it is on
+        // entry. The loop scales some of them, and the store at the end writes all eight
+        // with the same products.
+        let end = m - 8;
+        let ragged = !m.is_multiple_of(8);
+        let mut last = _mm512_setzero_pd();
+        if ragged {
+            last = _mm512_mul_pd(factor, _mm512_loadu_pd(y.add(end)));
+        }
         let mut i = 0;
         while i + 8 <= m {
             _mm512_storeu_pd(y.add(i), _mm512_mul_pd(factor, _mm512_loadu_pd(y.add(i))));
             i += 8;
         }
-        if i < m {
-            let mask = head(m - i);
-            let scaled = _mm512_maskz_mul_pd(mask, factor, _mm512_maskz_loadu_pd(mask, y.add(i)));
-            _mm512_mask_storeu_pd(y.add(i), mask, scaled);
+        if ragged {
+            _mm512_storeu_pd(y.add(end), last);
         }
     }
 }
@@ -487,18 +545,18 @@ macro_rules! dotxf_step {
     }};
 }
 
-/// The rows of `$mask` of every column into the first set of registers.
+/// The rows of `$mask` of every column into the first set of registers. Both factors of a
+/// product are loaded with the mask, so a product past the rows is `0 * 0`.
 macro_rules! dotxf_tail {
     ($acc:ident, $column:ident, $x:ident, $at:expr, $mask:expr, [$($j:literal)+]) => {{
         let at = $at;
         let mask = $mask;
         let rows = _mm512_maskz_loadu_pd(mask, $x.add(at));
         $(
-            $acc[0][$j] = _mm512_mask3_fmadd_pd(
+            $acc[0][$j] = _mm512_fmadd_pd(
                 _mm512_maskz_loadu_pd(mask, $column[$j].add(at)),
                 rows,
                 $acc[0][$j],
-                mask,
             );
         )+
     }};
@@ -599,15 +657,22 @@ pub(super) unsafe fn gemv_t(
                 (1, dotxf1(m, column, lda, x))
             };
             if incy == 1 {
+                // The sums past the columns of the kernel are zero, and so are `alpha`,
+                // `beta` and the old numbers of `y` there: a product there is `0 * 0`.
                 let mask = head(width);
+                let live = _mm512_maskz_mov_pd(mask, va);
                 let out = y.add(j);
                 let value = if beta == 0.0 {
-                    _mm512_maskz_fmadd_pd(mask, va, sums, zero)
+                    _mm512_fmadd_pd(live, sums, zero)
                 } else if beta == 1.0 {
-                    _mm512_mask3_fmadd_pd(va, sums, _mm512_maskz_loadu_pd(mask, out), mask)
+                    _mm512_fmadd_pd(live, sums, _mm512_maskz_loadu_pd(mask, out))
                 } else {
-                    let part = _mm512_maskz_mul_pd(mask, va, sums);
-                    _mm512_mask3_fmadd_pd(vb, _mm512_maskz_loadu_pd(mask, out), part, mask)
+                    let part = _mm512_mul_pd(live, sums);
+                    _mm512_fmadd_pd(
+                        _mm512_maskz_mov_pd(mask, vb),
+                        _mm512_maskz_loadu_pd(mask, out),
+                        part,
+                    )
                 };
                 _mm512_mask_storeu_pd(out, mask, value);
             } else {

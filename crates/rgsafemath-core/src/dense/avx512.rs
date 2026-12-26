@@ -18,19 +18,26 @@
 //! same tile kernels read packed and unpacked operands, because they take the strides of
 //! `A` and `B` as arguments.
 //!
-//! `alpha` multiplies the finished sum of a tile. A tile of fewer rows than its registers
-//! hold masks the rest in its loads, in its arithmetic and in its stores, so a number past
-//! the rows of an operand is neither read nor computed with.
+//! `alpha` multiplies the finished sum of a tile.
+//!
+//! No register multiplies a number that the operands do not hold by a number that they do.
+//! A tile of 9 to 23 rows moves its last register back so that it ends at the last row. The
+//! register then shares rows with the one before it, both hold the same sum for each of
+//! those rows, and such a row is stored twice with the same number. A tile of fewer than
+//! eight rows masks its loads and its stores, and it puts zero in the same places of every
+//! number of `B`, of `alpha` and of `beta`. A product in a place past the rows is then
+//! `0 * 0`, which raises no floating-point exception whether or not the compiler masks the
+//! instruction.
 
 // The tile macros expand literal indices, such as `8 * 0` and `0 * a_step`.
 #![allow(clippy::identity_op, clippy::erasing_op)]
 
 use core::arch::asm;
 use core::arch::x86_64::{
-    __m512d, __mmask8, _MM_HINT_T0, _mm_prefetch, _mm512_add_pd, _mm512_loadu_pd,
-    _mm512_mask_storeu_pd, _mm512_mask3_fmadd_pd, _mm512_maskz_fmadd_pd, _mm512_maskz_loadu_pd,
-    _mm512_maskz_mul_pd, _mm512_set1_pd, _mm512_setzero_pd, _mm512_shuffle_f64x2, _mm512_storeu_pd,
-    _mm512_unpackhi_pd, _mm512_unpacklo_pd,
+    __m512d, __mmask8, _MM_HINT_T0, _mm_prefetch, _mm512_add_pd, _mm512_fmadd_pd, _mm512_loadu_pd,
+    _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_maskz_mov_pd, _mm512_mul_pd,
+    _mm512_set1_pd, _mm512_setzero_pd, _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_unpackhi_pd,
+    _mm512_unpacklo_pd,
 };
 
 use super::buffers::{Buffers, with_buffers};
@@ -98,9 +105,27 @@ fn row_mask(rows: usize, v: usize) -> __mmask8 {
     ((1u16 << live) - 1) as u8
 }
 
-macro_rules! tile_masks {
-    ($rows:expr, [$($v:literal)+]) => {
-        [$(row_mask($rows, $v)),+]
+/// The first row of register `v` among `count` registers that hold `rows` rows, for
+/// `count >= 2`.
+///
+/// The registers lie eight rows apart, and the last one is moved back so that it ends at
+/// the last row. It shares `8 * count - rows` rows with the register before it. Both go
+/// through the same operations on the same numbers for a shared row, so both hold the same
+/// result for it, and no register reaches past the rows.
+#[inline(always)]
+pub(super) fn first_row(rows: usize, v: usize, count: usize) -> usize {
+    debug_assert!(count >= 2 && rows > 8 * (count - 1) && rows <= 8 * count);
+    if v + 1 == count { rows - 8 } else { 8 * v }
+}
+
+/// What a tile knows about its rows: the first row of each register for a `wide` tile of
+/// two or three registers, and the mask of the rows for a `narrow` tile of one.
+macro_rules! tile_edge {
+    (wide, $rows:expr, $nv:literal, [$($v:literal)+]) => {
+        [$(first_row($rows, $v, $nv)),+]
+    };
+    (narrow, $rows:expr, $nv:literal, $list:tt) => {
+        row_mask($rows, 0)
     };
 }
 
@@ -118,37 +143,50 @@ macro_rules! tile_prefetch {
     };
 }
 
+/// The rows of one column of `A`, one register for each index.
 macro_rules! tile_load {
-    ($ap:ident, $mask:ident, [$($v:literal)+]) => {
-        [$(_mm512_maskz_loadu_pd($mask[$v], $ap.wrapping_add(8 * $v))),+]
+    (wide, $ap:ident, $edge:ident, [$($v:literal)+]) => {
+        [$(_mm512_loadu_pd($ap.wrapping_add($edge[$v]))),+]
+    };
+    (narrow, $ap:ident, $edge:ident, $list:tt) => {
+        [_mm512_maskz_loadu_pd($edge, $ap)]
+    };
+}
+
+/// A number in every place of a register that holds rows of the tile. A `narrow` tile has
+/// zero in the other places, where its loads leave zero too, so a product there is `0 * 0`
+/// whatever the number is.
+macro_rules! tile_factor {
+    (wide, $edge:ident, $value:expr) => {
+        _mm512_set1_pd($value)
+    };
+    (narrow, $edge:ident, $value:expr) => {
+        _mm512_maskz_mov_pd($edge, _mm512_set1_pd($value))
     };
 }
 
 macro_rules! tile_column {
-    ($acc:ident, $u:literal, $av:ident, $bj:expr, $mask:ident, $j:literal,
-     [$($v:literal)+]) => {{
+    ($acc:ident, $u:literal, $av:ident, $bj:expr, $j:literal, [$($v:literal)+]) => {{
         let bj = $bj;
         $(
-            $acc[$u][$j][$v] =
-                _mm512_mask3_fmadd_pd($av[$v], bj, $acc[$u][$j][$v], $mask[$v]);
+            $acc[$u][$j][$v] = _mm512_fmadd_pd($av[$v], bj, $acc[$u][$j][$v]);
         )+
     }};
 }
 
 /// One step over `k` into the set `$u` of registers.
 macro_rules! tile_step {
-    ($acc:ident, $u:literal, $ap:expr, $bp:expr, $b_col:ident, $mask:ident, $list:tt,
-     [$($j:literal)+]) => {{
+    ($kind:ident, $acc:ident, $u:literal, $ap:expr, $bp:expr, $b_col:ident, $edge:ident,
+     $list:tt, [$($j:literal)+]) => {{
         let ap = $ap;
         let bp = $bp;
-        let av = tile_load!(ap, $mask, $list);
+        let av = tile_load!($kind, ap, $edge, $list);
         $(
             tile_column!(
                 $acc,
                 $u,
                 av,
-                _mm512_set1_pd(*bp.wrapping_offset($j * $b_col)),
-                $mask,
+                tile_factor!($kind, $edge, *bp.wrapping_offset($j * $b_col)),
                 $j,
                 $list
             );
@@ -169,51 +207,84 @@ macro_rules! tile_fold {
     };
 }
 
+/// One column of `C` from the first set of registers. `$va` and `$vb` hold `alpha` and
+/// `beta` as `tile_factor!` gives them.
+///
+/// A `wide` tile reads every register of the column before it writes one, because its last
+/// register shares rows with the one before it.
 macro_rules! tile_out_column {
-    (store, $acc:ident, $cj:expr, $mask:ident, $va:ident, $vb:ident, $j:literal,
+    (wide, store, $acc:ident, $cj:expr, $edge:ident, $va:ident, $vb:ident, $j:literal,
      [$($v:literal)+]) => {{
         let cj = $cj;
         $(
-            _mm512_mask_storeu_pd(
-                cj.wrapping_add(8 * $v),
-                $mask[$v],
-                _mm512_maskz_fmadd_pd($mask[$v], $va, $acc[0][$j][$v], _mm512_setzero_pd()),
+            _mm512_storeu_pd(
+                cj.wrapping_add($edge[$v]),
+                _mm512_fmadd_pd($va, $acc[0][$j][$v], _mm512_setzero_pd()),
             );
         )+
     }};
-    (add, $acc:ident, $cj:expr, $mask:ident, $va:ident, $vb:ident, $j:literal,
+    (wide, add, $acc:ident, $cj:expr, $edge:ident, $va:ident, $vb:ident, $j:literal,
      [$($v:literal)+]) => {{
         let cj = $cj;
-        $(
-            let old = _mm512_maskz_loadu_pd($mask[$v], cj.wrapping_add(8 * $v));
-            _mm512_mask_storeu_pd(
-                cj.wrapping_add(8 * $v),
-                $mask[$v],
-                _mm512_mask3_fmadd_pd($va, $acc[0][$j][$v], old, $mask[$v]),
-            );
-        )+
+        let sum = [$(
+            _mm512_fmadd_pd(
+                $va,
+                $acc[0][$j][$v],
+                _mm512_loadu_pd(cj.wrapping_add($edge[$v])),
+            )
+        ),+];
+        $( _mm512_storeu_pd(cj.wrapping_add($edge[$v]), sum[$v]); )+
     }};
-    (scale, $acc:ident, $cj:expr, $mask:ident, $va:ident, $vb:ident, $j:literal,
+    (wide, scale, $acc:ident, $cj:expr, $edge:ident, $va:ident, $vb:ident, $j:literal,
      [$($v:literal)+]) => {{
         let cj = $cj;
-        $(
-            let old = _mm512_maskz_loadu_pd($mask[$v], cj.wrapping_add(8 * $v));
-            let part = _mm512_maskz_mul_pd($mask[$v], $va, $acc[0][$j][$v]);
-            _mm512_mask_storeu_pd(
-                cj.wrapping_add(8 * $v),
-                $mask[$v],
-                _mm512_mask3_fmadd_pd($vb, old, part, $mask[$v]),
-            );
-        )+
+        let sum = [$(
+            _mm512_fmadd_pd(
+                $vb,
+                _mm512_loadu_pd(cj.wrapping_add($edge[$v])),
+                _mm512_mul_pd($va, $acc[0][$j][$v]),
+            )
+        ),+];
+        $( _mm512_storeu_pd(cj.wrapping_add($edge[$v]), sum[$v]); )+
+    }};
+    (narrow, store, $acc:ident, $cj:expr, $edge:ident, $va:ident, $vb:ident, $j:literal,
+     $list:tt) => {{
+        let cj = $cj;
+        _mm512_mask_storeu_pd(
+            cj,
+            $edge,
+            _mm512_fmadd_pd($va, $acc[0][$j][0], _mm512_setzero_pd()),
+        );
+    }};
+    (narrow, add, $acc:ident, $cj:expr, $edge:ident, $va:ident, $vb:ident, $j:literal,
+     $list:tt) => {{
+        let cj = $cj;
+        let old = _mm512_maskz_loadu_pd($edge, cj);
+        _mm512_mask_storeu_pd(cj, $edge, _mm512_fmadd_pd($va, $acc[0][$j][0], old));
+    }};
+    (narrow, scale, $acc:ident, $cj:expr, $edge:ident, $va:ident, $vb:ident, $j:literal,
+     $list:tt) => {{
+        let cj = $cj;
+        let old = _mm512_maskz_loadu_pd($edge, cj);
+        let part = _mm512_mul_pd($va, $acc[0][$j][0]);
+        _mm512_mask_storeu_pd(cj, $edge, _mm512_fmadd_pd($vb, old, part));
     }};
 }
 
 macro_rules! tile_out {
-    ($mode:ident, $acc:ident, $c:ident, $ldc:ident, $mask:ident, $va:ident, $vb:ident,
-     $list:tt, [$($j:literal)+]) => {
+    ($kind:ident, $mode:ident, $acc:ident, $c:ident, $ldc:ident, $edge:ident, $va:ident,
+     $vb:ident, $list:tt, [$($j:literal)+]) => {
         $(
             tile_out_column!(
-                $mode, $acc, $c.wrapping_offset($j * $ldc), $mask, $va, $vb, $j, $list
+                $kind,
+                $mode,
+                $acc,
+                $c.wrapping_offset($j * $ldc),
+                $edge,
+                $va,
+                $vb,
+                $j,
+                $list
             );
         )+
     };
@@ -221,19 +292,19 @@ macro_rules! tile_out {
 
 /// Combines the first set of registers with `C`.
 macro_rules! tile_finish {
-    ($acc:ident, $c:ident, $ldc:ident, $mask:ident, $alpha:ident, $beta:ident, $update:ident,
-     $list:tt, $cols:tt) => {{
-        let va = _mm512_set1_pd($alpha);
-        let vb = _mm512_set1_pd($beta);
+    ($kind:ident, $acc:ident, $c:ident, $ldc:ident, $edge:ident, $alpha:ident, $beta:ident,
+     $update:ident, $list:tt, $cols:tt) => {{
+        let va = tile_factor!($kind, $edge, $alpha);
+        let vb = tile_factor!($kind, $edge, $beta);
         match $update {
             Update::Store => {
-                tile_out!(store, $acc, $c, $ldc, $mask, va, vb, $list, $cols);
+                tile_out!($kind, store, $acc, $c, $ldc, $edge, va, vb, $list, $cols);
             }
             Update::Add => {
-                tile_out!(add, $acc, $c, $ldc, $mask, va, vb, $list, $cols);
+                tile_out!($kind, add, $acc, $c, $ldc, $edge, va, vb, $list, $cols);
             }
             Update::Scale => {
-                tile_out!(scale, $acc, $c, $ldc, $mask, va, vb, $list, $cols);
+                tile_out!($kind, scale, $acc, $c, $ldc, $edge, va, vb, $list, $cols);
             }
         }
     }};
@@ -241,10 +312,11 @@ macro_rules! tile_finish {
 
 /// A tile kernel with `$nv` registers of rows, `$nn` columns and `$ns` sets of registers.
 ///
-/// `$list` holds the indices below `$nv`, `$cols` those below `$nn`, the first bracket
-/// after `$ns` those below `$ns` and the last bracket those from 1 below `$ns`.
+/// `$kind` is `wide` for two or three registers and `narrow` for one. `$list` holds the
+/// indices below `$nv`, `$cols` those below `$nn`, the first bracket after `$ns` those
+/// below `$ns` and the last bracket those from 1 below `$ns`.
 macro_rules! tile {
-    ($name:ident, $nv:literal, $list:tt, $nn:literal, $cols:tt, $ns:literal,
+    ($kind:ident, $name:ident, $nv:literal, $list:tt, $nn:literal, $cols:tt, $ns:literal,
      [$($u:literal)+], [$($f:literal)*]) => {
         #[target_feature(enable = "avx512f")]
         unsafe fn $name(
@@ -262,9 +334,9 @@ macro_rules! tile {
             update: Update,
         ) {
             // SAFETY: the caller upholds the contract of `Tile`, so every load and store
-            // below stays on entries of the three matrices or is masked off.
+            // below stays on entries of the three matrices or is masked to them.
             unsafe {
-                let mask = tile_masks!(rows, $list);
+                let edge = tile_edge!($kind, rows, $nv, $list);
                 tile_prefetch!(c, ldc, rows, $list, $cols);
                 let mut acc = [[[_mm512_setzero_pd(); $nv]; $nn]; $ns];
                 let mut ap = a;
@@ -273,12 +345,13 @@ macro_rules! tile {
                 while left >= $ns {
                     $(
                         tile_step!(
+                            $kind,
                             acc,
                             $u,
                             ap.wrapping_offset($u * a_step),
                             bp.wrapping_offset($u * b_step),
                             b_col,
-                            mask,
+                            edge,
                             $list,
                             $cols
                         );
@@ -288,30 +361,30 @@ macro_rules! tile {
                     left -= $ns;
                 }
                 while left > 0 {
-                    tile_step!(acc, 0, ap, bp, b_col, mask, $list, $cols);
+                    tile_step!($kind, acc, 0, ap, bp, b_col, edge, $list, $cols);
                     ap = ap.wrapping_offset(a_step);
                     bp = bp.wrapping_offset(b_step);
                     left -= 1;
                 }
                 $( tile_fold!(acc, $f, $list, $cols); )*
-                tile_finish!(acc, c, ldc, mask, alpha, beta, update, $list, $cols);
+                tile_finish!($kind, acc, c, ldc, edge, alpha, beta, update, $list, $cols);
             }
         }
     };
 }
 
-tile!(tile_3x8, 3, [0 1 2], 8, [0 1 2 3 4 5 6 7], 1, [0], []);
-tile!(tile_2x8, 2, [0 1], 8, [0 1 2 3 4 5 6 7], 1, [0], []);
-tile!(tile_1x8, 1, [0], 8, [0 1 2 3 4 5 6 7], 1, [0], []);
-tile!(tile_3x4, 3, [0 1 2], 4, [0 1 2 3], 1, [0], []);
-tile!(tile_2x4, 2, [0 1], 4, [0 1 2 3], 1, [0], []);
-tile!(tile_1x4, 1, [0], 4, [0 1 2 3], 2, [0 1], [1]);
-tile!(tile_3x2, 3, [0 1 2], 2, [0 1], 2, [0 1], [1]);
-tile!(tile_2x2, 2, [0 1], 2, [0 1], 2, [0 1], [1]);
-tile!(tile_1x2, 1, [0], 2, [0 1], 4, [0 1 2 3], [1 2 3]);
-tile!(tile_3x1, 3, [0 1 2], 1, [0], 4, [0 1 2 3], [1 2 3]);
-tile!(tile_2x1, 2, [0 1], 1, [0], 4, [0 1 2 3], [1 2 3]);
-tile!(tile_1x1, 1, [0], 1, [0], 8, [0 1 2 3 4 5 6 7], [1 2 3 4 5 6 7]);
+tile!(wide, tile_3x8, 3, [0 1 2], 8, [0 1 2 3 4 5 6 7], 1, [0], []);
+tile!(wide, tile_2x8, 2, [0 1], 8, [0 1 2 3 4 5 6 7], 1, [0], []);
+tile!(narrow, tile_1x8, 1, [0], 8, [0 1 2 3 4 5 6 7], 1, [0], []);
+tile!(wide, tile_3x4, 3, [0 1 2], 4, [0 1 2 3], 1, [0], []);
+tile!(wide, tile_2x4, 2, [0 1], 4, [0 1 2 3], 1, [0], []);
+tile!(narrow, tile_1x4, 1, [0], 4, [0 1 2 3], 2, [0 1], [1]);
+tile!(wide, tile_3x2, 3, [0 1 2], 2, [0 1], 2, [0 1], [1]);
+tile!(wide, tile_2x2, 2, [0 1], 2, [0 1], 2, [0 1], [1]);
+tile!(narrow, tile_1x2, 1, [0], 2, [0 1], 4, [0 1 2 3], [1 2 3]);
+tile!(wide, tile_3x1, 3, [0 1 2], 1, [0], 4, [0 1 2 3], [1 2 3]);
+tile!(wide, tile_2x1, 2, [0 1], 1, [0], 4, [0 1 2 3], [1 2 3]);
+tile!(narrow, tile_1x1, 1, [0], 1, [0], 8, [0 1 2 3 4 5 6 7], [1 2 3 4 5 6 7]);
 
 /// The tile of 24 rows and 8 columns with the sum over `k` in assembly.
 ///
@@ -345,7 +418,7 @@ unsafe fn tile_3x8_asm(
     // the 24 rows of `k` columns of `A` and the 8 columns of `k` rows of `B`, and writes
     // registers only.
     unsafe {
-        let mask = [0xff_u8; 3];
+        let edge = [0_usize, 8, 16];
         tile_prefetch!(c, ldc, rows, [0 1 2], [0 1 2 3 4 5 6 7]);
         let (c00, c01, c02, c10, c11, c12, c20, c21, c22, c30, c31, c32): (
             __m512d,
@@ -490,10 +563,11 @@ unsafe fn tile_3x8_asm(
             [c70, c71, c72],
         ]];
         tile_finish!(
+            wide,
             acc,
             c,
             ldc,
-            mask,
+            edge,
             alpha,
             beta,
             update,
@@ -838,7 +912,7 @@ unsafe fn packed(
     buffers: &mut Buffers,
 ) {
     debug_assert!(tuning.kc >= 1 && tuning.mc >= 24 && tuning.nc >= 8);
-    debug_assert!(tuning.mc % 24 == 0 && tuning.nc % 8 == 0);
+    debug_assert!(tuning.mc.is_multiple_of(24) && tuning.nc.is_multiple_of(8));
     let kb = balanced(k, tuning.kc, 1);
     let mb = balanced(m, tuning.mc, 24);
     let nb = balanced(n, tuning.nc, 8);

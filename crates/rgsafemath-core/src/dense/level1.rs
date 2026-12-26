@@ -5,8 +5,9 @@
 //!
 //! A sum runs in several partial sums side by side, so a core adds or multiply-adds at the
 //! rate of its units and not at the rate of one chain. The last numbers of a vector go
-//! through one masked operation in place of a loop. The partial sums depend on the length,
-//! on whether the vectors are contiguous and on the instruction set, never on an address.
+//! through one operation in place of a loop: a masked one in a sum, and in an update one
+//! register that ends at the last number. The partial sums depend on the length, on whether
+//! the vectors are contiguous and on the instruction set, never on an address.
 
 use crate::siam::{frexp_exp, ldexp_f64, sqrt_f64};
 
@@ -438,8 +439,8 @@ mod avx512 {
         __m512d, __mmask8, _mm_add_pd, _mm_add_sd, _mm_cvtsd_f64, _mm_unpackhi_pd, _mm256_add_pd,
         _mm256_castpd256_pd128, _mm256_extractf128_pd, _mm512_abs_pd, _mm512_add_pd,
         _mm512_castpd512_pd256, _mm512_extractf64x4_pd, _mm512_fmadd_pd, _mm512_loadu_pd,
-        _mm512_mask_storeu_pd, _mm512_mask3_fmadd_pd, _mm512_maskz_loadu_pd, _mm512_maskz_mul_pd,
-        _mm512_mul_pd, _mm512_set1_pd, _mm512_setzero_pd, _mm512_storeu_pd,
+        _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_maskz_mov_pd, _mm512_mul_pd,
+        _mm512_set1_pd, _mm512_setzero_pd, _mm512_storeu_pd,
     };
 
     /// The mask of the first `live` of eight numbers. `live` is at most 8.
@@ -655,6 +656,32 @@ mod avx512 {
         // SAFETY: every load and store stays inside the `n` numbers or is masked to them.
         unsafe {
             let scale = _mm512_set1_pd(alpha);
+            if n < 8 {
+                // Zero past the end in both vectors and in the factor: a product there is
+                // `0 * 0`, where an infinite `alpha` times a zero would raise the invalid
+                // flag.
+                let mask = head(n);
+                let r = _mm512_fmadd_pd(
+                    _mm512_maskz_mov_pd(mask, scale),
+                    _mm512_maskz_loadu_pd(mask, x),
+                    _mm512_maskz_loadu_pd(mask, y),
+                );
+                _mm512_mask_storeu_pd(y, mask, r);
+                return;
+            }
+            // The last eight numbers where `n` is not a multiple of 8, from both vectors
+            // as they are on entry. The loops below update some of them with the same
+            // results, and the store at the end writes all eight.
+            let end = n - 8;
+            let ragged = !n.is_multiple_of(8);
+            let mut last = _mm512_setzero_pd();
+            if ragged {
+                last = _mm512_fmadd_pd(
+                    scale,
+                    _mm512_loadu_pd(x.add(end)),
+                    _mm512_loadu_pd(y.add(end)),
+                );
+            }
             let mut i = 0;
             while i + 32 <= n {
                 let r0 =
@@ -686,17 +713,8 @@ mod avx512 {
                 _mm512_storeu_pd(y.add(i), r);
                 i += 8;
             }
-            if i < n {
-                // The numbers past the end stay out of the arithmetic: an infinite `alpha`
-                // times their zeros would raise the invalid flag.
-                let mask = head(n - i);
-                let r = _mm512_mask3_fmadd_pd(
-                    scale,
-                    _mm512_maskz_loadu_pd(mask, x.add(i)),
-                    _mm512_maskz_loadu_pd(mask, y.add(i)),
-                    mask,
-                );
-                _mm512_mask_storeu_pd(y.add(i), mask, r);
+            if ragged {
+                _mm512_storeu_pd(y.add(end), last);
             }
         }
     }
@@ -711,6 +729,26 @@ mod avx512 {
         // SAFETY: every load and store stays inside the `n` numbers or is masked to them.
         unsafe {
             let scale = _mm512_set1_pd(alpha);
+            if n < 8 {
+                // Zero past the end in the vector and in the factor: a product there is
+                // `0 * 0`.
+                let mask = head(n);
+                let r = _mm512_mul_pd(
+                    _mm512_maskz_mov_pd(mask, scale),
+                    _mm512_maskz_loadu_pd(mask, x),
+                );
+                _mm512_mask_storeu_pd(x, mask, r);
+                return;
+            }
+            // The last eight numbers where `n` is not a multiple of 8, as they are on
+            // entry. The loops below scale some of them, and the store at the end writes
+            // all eight with the same products.
+            let end = n - 8;
+            let ragged = !n.is_multiple_of(8);
+            let mut last = _mm512_setzero_pd();
+            if ragged {
+                last = _mm512_mul_pd(scale, _mm512_loadu_pd(x.add(end)));
+            }
             let mut i = 0;
             while i + 32 <= n {
                 let r0 = _mm512_mul_pd(scale, _mm512_loadu_pd(x.add(i)));
@@ -727,10 +765,8 @@ mod avx512 {
                 _mm512_storeu_pd(x.add(i), _mm512_mul_pd(scale, _mm512_loadu_pd(x.add(i))));
                 i += 8;
             }
-            if i < n {
-                let mask = head(n - i);
-                let r = _mm512_maskz_mul_pd(mask, scale, _mm512_maskz_loadu_pd(mask, x.add(i)));
-                _mm512_mask_storeu_pd(x.add(i), mask, r);
+            if ragged {
+                _mm512_storeu_pd(x.add(end), last);
             }
         }
     }

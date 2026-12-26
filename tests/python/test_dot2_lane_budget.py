@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -22,12 +25,13 @@ def test_shader_states_the_cutoff_and_the_gate_pins_the_bits():
     assert 'check_not_silent_zero(\n    "dot2 ones n=1456000"' not in probe
 
 
+@pytest.mark.skipif(shutil.which("grep") is None, reason="needs grep")
 def test_status_error_does_not_satisfy_the_long_dot_grep(tmp_path: Path):
     script_line = "ok   dot2 ones n=1456000 4136378000000000"
     good = tmp_path / "good.txt"
     bad = tmp_path / "bad.txt"
     good.write_text("ok   dot2 ones n=1456000 4136378000000000 45409.7 ms\n")
     bad.write_text("ok   dot2 ones n=1456000 RuntimeError: status 1 45409.7 ms\n")
-    grep = "/usr/bin/grep"
+    grep = shutil.which("grep")
     assert subprocess.call([grep, "-q", script_line, str(good)]) == 0
     assert subprocess.call([grep, "-q", script_line, str(bad)]) == 1

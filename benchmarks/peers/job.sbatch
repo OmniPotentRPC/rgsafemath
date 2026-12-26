@@ -24,8 +24,11 @@ if [[ ! -f "${CONFIG_FILE}" ]]; then
   echo "Error: config file not found: ${CONFIG_FILE}" >&2
   exit 2
 fi
+# Exported, because build.sh runs as a child and reads the same variables.
+set -a
 # shellcheck source=/dev/null
 source "${CONFIG_FILE}"
+set +a
 
 # The build takes every CPU of the allocation. The timed libraries take PEER_THREADS.
 CPUS="${SLURM_CPUS_PER_TASK:-1}"

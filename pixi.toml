@@ -34,7 +34,7 @@ ford = ">=7.0"
 
 [feature.docs.tasks]
 doxygen = "(cd docs && mkdir -p _build/doxygen && doxygen Doxyfile)"
-ford = "(cd docs && ford ford.md)"
+ford = "(cd docs && ford ford.md && python ford_links.py)"
 rustdoc = "cargo doc --workspace --no-deps"
 docbld = { cmd = "sphinx-build -W --keep-going -b html docs/source docs/build", depends-on = ["doxygen", "ford", "rustdoc"] }
 

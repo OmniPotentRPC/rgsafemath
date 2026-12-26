@@ -196,6 +196,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 
 ### Fixed
+- The crates.io publish workflow gives `id-token: write` to the publish job alone.
+  The workflow itself keeps read access.
 - On Linux the Meson and CMake builds keep only the `rgsafemath_` functions
   global in the static archive.
   Darwin and Windows leave that archive unchanged.

@@ -29,6 +29,7 @@
 #endif
 
 #include "rgsafemath_scalar.hpp"
+#include "rgsafemath_log.hpp"
 
 namespace rgsafemath {
 

@@ -20,16 +20,18 @@ rgsafemath_scalar_dep = declare_dependency(
 )
 meson.override_dependency('rgsafemath_scalar', rgsafemath_scalar_dep)
 if not meson.is_subproject()
-  install_headers(rgsafemath_scalar_header)
+  install_headers(rgsafemath_scalar_header, 'include/rgsafemath_log.hpp')
 endif
 if get_option('build_tests')
-  scalar_test = executable(
-    'scalar_exp_test',
-    files('tests/scalar_exp_test.cpp'),
-    cpp_args: meson.get_compiler('cpp').get_supported_arguments('-O3', '-ffp-contract=fast'),
-    dependencies: rgsafemath_scalar_dep,
-  )
-  test('scalar_exp', scalar_test)
+  foreach fn : ['exp', 'log']
+    scalar_test = executable(
+      'scalar_' + fn + '_test',
+      files('tests/scalar_' + fn + '_test.cpp'),
+      cpp_args: meson.get_compiler('cpp').get_supported_arguments('-O3', '-ffp-contract=fast'),
+      dependencies: rgsafemath_scalar_dep,
+    )
+    test('scalar_' + fn, scalar_test)
+  endforeach
 endif
 if get_option('scalar_only')
   subdir_done()

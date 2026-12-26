@@ -139,6 +139,20 @@ fn dd_sub(a: Dd, b: Dd) -> Dd {
     dd_add(a, (-b.0, -b.1))
 }
 
+/// The sum of some double-double values, as accurate as a chain of [`dd_add`]. Each step waits for
+/// the high part of the step before it only.
+#[inline(always)]
+fn dd_sum<const N: usize>(terms: [Dd; N]) -> Dd {
+    let mut terms = terms.into_iter();
+    let (mut sum, mut rest) = terms.next().unwrap_or((0.0, 0.0));
+    for (hi, lo) in terms {
+        let (s, err) = two_sum(sum, hi);
+        sum = s;
+        rest += err + lo;
+    }
+    fast_two_sum(sum, rest)
+}
+
 /// `ln(q + q_lo)` for a positive double-double value.
 #[inline(always)]
 fn ln_of_dd(q: Dd) -> Dd {
@@ -643,14 +657,18 @@ fn quotient(a: f64, b: f64) -> Dd {
     fast_two_sum(q, fma_f64(-q, b, a) / b)
 }
 
-/// `u - ln(1 + u)` for `|u| <= 2^-7`. The degree-12 tail sits below the last place of
-/// the double-double value.
+/// `u - ln(1 + u)` for `|u| <= 2^-7`, with a relative error of about `2^-75`.
+///
+/// It is `w (1/2 - u/3 + w/4 + ...)` with `w = u^2`. These three terms keep their low parts.
 #[inline(always)]
 fn ln1p_gap_series(u: Dd) -> Dd {
-    let y = fast_two_sum(0.25, u.0 * polynomial(&LN1P_GAP_TAIL, u.0));
-    let y = horner_dd(y, u, (-ONE_THIRD_HI, -ONE_THIRD_LO));
-    let y = horner_dd(y, u, (0.5, 0.0));
-    dd_mul(dd_mul(u, u), y)
+    let w = dd_mul(u, u);
+    let third = dd_mul(u, (-ONE_THIRD_HI, -ONE_THIRD_LO));
+    let (h, h1) = fast_two_sum(0.5, third.0);
+    let (h, h2) = fast_two_sum(h, 0.25 * w.0);
+    let tail = w.0 * u.0 * polynomial(&LN1P_GAP_TAIL, u.0);
+    let h_lo = (h1 + h2) + (third.1 + (0.25 * w.1 + tail));
+    dd_mul(w, (h, h_lo))
 }
 
 /// `ln(x)` for a positive double-double value. The extra residual makes this finer than
@@ -735,18 +753,17 @@ fn ln_gamma_drop(b: f64, a: f64) -> Dd {
     let c = if near { fast_two_sum(8.0, b) } else { (b, 0.0) };
     let h = dd_div((a, 0.0), c);
     let s = dd_add(c, (a, 0.0));
-    let (l, l_lo) = ln_fine(c);
-    let (m, m_lo) = fast_two_sum(l, -1.0);
-    let falling = dd_add(
-        dd_mul(dd_add(s, (-0.5, 0.0)), ln1p_fine(h, dd_add(ONE, h))),
-        dd_mul((a, 0.0), (m, m_lo + l_lo)),
-    );
-    let drop = dd_sub(stirling_correction_drop(c, s, h), falling);
-    if near {
-        dd_add(drop, dispatch(EightSteps { a, b }))
-    } else {
-        drop
-    }
+    dd_sum([
+        (a, 0.0),
+        dd_mul((-a, 0.0), ln_fine(c)),
+        dd_mul(dd_sub((0.5, 0.0), s), ln1p_fine(h, dd_add(ONE, h))),
+        stirling_correction_drop(c, s, h),
+        if near {
+            dispatch(EightSteps { a, b })
+        } else {
+            (0.0, 0.0)
+        },
+    ])
 }
 
 /// `ln(a B(a, b))` for `0 < a < 8` and `a <= b`, which stays finite for `a -> 0`.
@@ -940,7 +957,7 @@ fn ln_ratio(tail: Scaled, p: f64) -> f64 {
     }
 }
 
-/// `exp(x)` for `x <= 1`. A value below `exp(-2000)` is 0.
+/// `exp(x)` for `x <= 700`. A value below `exp(-2000)` is 0.
 #[inline(always)]
 fn exp_scaled((x, x_lo): Dd) -> Scaled {
     if x < -2000.0 {
@@ -953,33 +970,38 @@ fn exp_scaled((x, x_lo): Dd) -> Scaled {
     }
 }
 
-/// `1 - exp(l)` for `l <= 0`, with a small relative error next to 0 too.
+/// `exp(t) - 1` for `|t| <= 700`, with a small relative error next to 0 too.
 #[inline(always)]
-fn one_minus_exp(l: Dd) -> Dd {
-    if l.0 < -0.5 {
-        return exp_scaled(l).complement();
-    }
-    let (gap, gap_lo) = expm1_gap(l.0);
-    let (s, s_lo) = two_sum(-l.0, -gap);
-    fast_two_sum(s, s_lo - (gap_lo + l.1 * (1.0 - s)))
+fn expm1_fine((t, t_lo): Dd) -> Dd {
+    let (m, m_lo) = if abs_f64(t) > 0.25 {
+        expm1_dd(t)
+    } else {
+        let [c2, c3, c4, c5, c6] =
+            EXPM1_GAP_HEAD.map(|(hi, lo)| (f64::from_bits(hi), f64::from_bits(lo)));
+        let (y, y_lo) = fast_two_sum(c6.0, t * polynomial(&EXPM1_GAP_TAIL, t));
+        let mut y = (y, y_lo + c6.1);
+        for c in [c5, c4, c3, c2] {
+            y = horner_dd(y, (t, 0.0), c);
+        }
+        let (gap, gap_lo) = dd_mul(two_prod_fma(t, t), y);
+        let (m, m_lo) = fast_two_sum(t, gap);
+        (m, m_lo + gap_lo)
+    };
+    fast_two_sum(m, m_lo + t_lo * (1.0 + m))
 }
 
-/// `exp(t) - 1 - t` for `|t| <= 700`, with a small relative error.
+/// `P = exp(l) (1 + u)` and `1 - P` for `0 <= P <= 1`. Where `l` and `u` are small, `1 - P` is
+/// formed from them, so it keeps its digits.
 #[inline(always)]
-fn expm1_gap(t: f64) -> Dd {
-    if abs_f64(t) > 0.25 {
-        let (e, e_lo) = expm1_dd(t);
-        let (s, s_lo) = two_sum(e, -t);
-        return fast_two_sum(s, s_lo + e_lo);
+fn exp_tails(l: Dd, u: Dd) -> (Scaled, Scaled) {
+    if l.0 < -0.5 {
+        let p = exp_scaled(l).times(dd_add(ONE, u));
+        return (p, p.complement().into());
     }
-    let [c2, c3, c4, c5, c6] =
-        EXPM1_GAP_HEAD.map(|(hi, lo)| (f64::from_bits(hi), f64::from_bits(lo)));
-    let (y, y_lo) = fast_two_sum(c6.0, t * polynomial(&EXPM1_GAP_TAIL, t));
-    let mut y = (y, y_lo + c6.1);
-    for c in [c5, c4, c3, c2] {
-        y = horner_dd(y, (t, 0.0), c);
-    }
-    dd_mul(two_prod_fma(t, t), y)
+    let m = expm1_fine(l);
+    let e = dd_add(ONE, m);
+    let rise = dd_mul(e, u);
+    (dd_add(e, rise).into(), dd_neg(dd_add(m, rise)).into())
 }
 
 /// `u - ln(1 + u)` for `v = 1 + u`, with a small relative error.
@@ -1035,23 +1057,20 @@ fn excess(a: f64, b: f64, x: f64, y: Dd) -> Dd {
     fast_two_sum(t[5], (((t[0] + t[1]) + t[2]) + t[3]) + t[4])
 }
 
-/// Whether [`beta_series`] gives both tails at `x <= 1/2`, for `lambda = a y - b x`.
+/// Whether [`beta_series`] gives both tails at `x <= 1/2`.
 ///
 /// It reaches `b x = 13`. The upper tail loses digits where it is small, so from `b x = 3` on the
 /// series ends a little above the mean.
 #[inline(always)]
-fn series_serves(a: f64, b: f64, x: f64, lambda: f64) -> bool {
-    b * x <= 3.0 || a < 12.0 && lambda >= -1.0
+fn series_serves(a: f64, b: f64, x: f64) -> bool {
+    b * x <= 3.0 || a < 12.0 && b * x <= a * (1.0 - x) + 1.0
 }
 
-/// `I_x(a, b)` and its complement where [`series_serves`], given `ln(x)` and `ln(a B(a, b))`. Both
-/// come from the logarithm of `I_x`, so neither loses digits.
+/// `I_x(a, b)` and its complement where [`series_serves`], given `ln(x)` and `ln(a B(a, b))`.
 #[inline(always)]
 fn beta_tails_by_series(a: f64, b: f64, x: Dd, ln_x: Dd, ln_ab: Dd) -> (Scaled, Scaled) {
     let u = dd_mul((a, 0.0), beta_series(a, b, x));
-    let power = dd_sub(dd_mul((a, 0.0), ln_x), ln_ab);
-    let l = dd_add(power, ln1p_fine(u, dd_add(ONE, u)));
-    (exp_scaled(l), one_minus_exp(l).into())
+    exp_tails(dd_sub(dd_mul((a, 0.0), ln_x), ln_ab), u)
 }
 
 /// `x^a y^b / B(a, b)` for `a < 8` and `a <= b`, given the logarithms of `x`, of `y` and of
@@ -1119,15 +1138,16 @@ fn beta_tails_by_density(
     }
 }
 
-/// `I_x(a, b)` and its complement for `x <= y = 1 - x` and `lambda = a y - b x`.
+/// `I_x(a, b)` and its complement for `x <= y = 1 - x`.
 #[inline(always)]
-fn beta_tails(a: f64, b: f64, x: Dd, y: Dd, lambda: Dd) -> (Scaled, Scaled) {
-    if series_serves(a, b, x.0, lambda.0) {
+fn beta_tails(a: f64, b: f64, x: f64, y: Dd) -> (Scaled, Scaled) {
+    if series_serves(a, b, x) {
         let [ln_ab] = ln_beta_times(a, b, [a]);
-        return beta_tails_by_series(a, b, x, ln_fine(x), ln_ab);
+        return beta_tails_by_series(a, b, (x, 0.0), ln_fine((x, 0.0)), ln_ab);
     }
-    let density = beta_density(a, b, x, y, lambda);
-    beta_tails_by_density(a, b, x, y, lambda, density)
+    let lambda = excess(a, b, x, y);
+    let density = beta_density(a, b, (x, 0.0), y, lambda);
+    beta_tails_by_density(a, b, (x, 0.0), y, lambda, density)
 }
 
 /// Whether both parameters are in the domain, and `x` and `y` the parts of 1.
@@ -1174,7 +1194,7 @@ fn beta_inc_inline(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
     let y = two_sum(1.0, -x);
     let (a_shift, b_shift) = tiny_parameter_shifts(a, b);
     let (a, b) = (a * pow2_normal(a_shift), b * pow2_normal(b_shift));
-    let (lower, upper) = beta_tails(a, b, (x, 0.0), y, excess(a, b, x, y));
+    let (lower, upper) = beta_tails(a, b, x, y);
     let lower = lower.times_pow2((a_shift - b_shift).min(0));
     let upper = upper.times_pow2((b_shift - a_shift).min(0));
     if swap {
@@ -1363,7 +1383,7 @@ impl BetaQuantile {
         let x = (z, 0.0);
         let y = two_sum(1.0, -z);
         let lambda = excess(a, b, z, y);
-        let (value, slope) = if series_serves(a, b, z, lambda.0) {
+        let (value, slope) = if series_serves(a, b, z) {
             let u = dd_mul((a, 0.0), beta_series(a, b, x));
             let v = dd_add(ONE, u);
             let l = dd_add(dd_mul((a, 0.0), ln_fine(x)), ln1p_fine(u, v));
@@ -1586,13 +1606,11 @@ fn ln_gamma_power(a: f64, x: f64) -> Dd {
     dd_add(dd_mul((a, 0.0), ln_fine((x, 0.0))), ln_gamma_drop(1.0, a))
 }
 
-/// `P(a, x)` and its complement for `a < 12`, where [`gamma_series`] serves. Both come from the
-/// logarithm of `P(a, x)`, so neither loses digits.
+/// `P(a, x)` and its complement for `a < 12`, where [`gamma_series`] serves.
 #[inline(always)]
 fn gamma_tails_by_series(a: f64, x: f64) -> (Scaled, Scaled) {
     let u = dd_mul((a, 0.0), gamma_series(a, x));
-    let l = dd_add(ln_gamma_power(a, x), ln1p_fine(u, dd_add(ONE, u)));
-    (exp_scaled(l), one_minus_exp(l).into())
+    exp_tails(ln_gamma_power(a, x), u)
 }
 
 /// `x^a exp(-x) / Gamma(a)` for `a < 8`.
@@ -1735,9 +1753,9 @@ impl StudentT {
             let l = ln_fine((t, 0.0));
             let ln_x = dd_sub(self.ln_nu, (2.0 * l.0, 2.0 * l.1));
             let l = dd_sub(dd_mul((half_nu, 0.0), ln_x), self.ln_tail);
-            let tail = exp_scaled(l);
+            let (tail, center) = exp_tails(l, (0.0, 0.0));
             return StudentTails {
-                center: one_minus_exp(l).into(),
+                center,
                 tail,
                 density: tail.times((half_nu, 0.0)),
             };

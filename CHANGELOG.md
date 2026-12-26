@@ -8,6 +8,23 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `benchmarks/peers` times this library against Eigen, any CBLAS library and loops written by hand in one process.
   Each library is a shared object behind the interface of `peer.h`, and the rounds visit them in random order.
   `job.sbatch` builds the arms from modules and writes the table with the digests of the binaries that ran.
+- **Plain dense kernels (`dense`):** the operations of the BLAS in working precision, as the fast tier under the compensated and exact kernels.
+  - `dot`, `sum`, `asum`, `nrm2`, `axpy`, `scal`, `gemv`, `gemm` and `syrk` take slices.
+    Each has a twin by address with the suffix `_raw`, which takes the steps of its vectors.
+  - Each floating-point operation rounds once.
+    A result depends on the shapes, the values and the instruction set of the CPU, and not on the addresses of the operands.
+  - With AVX-512F the products run in tiles of up to 24 rows by 8 columns, and `syrk` computes one triangle.
+    A product of large operands packs them into blocks first.
+    Other CPUs run portable loops.
+  - `gemm` and `syrk` multiply the finished sum of an entry by `alpha`.
+    The documentation of the module states where a result differs from that of the reference BLAS.
+  - A place past the end of an operand raises no floating-point exception.
+- **`rgsafemath-blas`:** a library with the BLAS and CBLAS symbols of those nine routines, to link or preload in front of a full BLAS.
+  - Each routine has its names with 32-bit and with 64-bit integers.
+  - `RGSAFEMATH_BLAS=comp` adds up `ddot`, `dsum`, `dasum` and `dnrm2` with compensation.
+    `RGSAFEMATH_BLAS=repro` gives the first three the same bits for every order of the summands.
+  - A wrong argument is reported with the number that the reference BLAS gives it, to the error routine of the program where it has one.
+  - `conformance/` runs the testers of the reference BLAS and CBLAS against the library in each mode.
 
 ## [0.14.0] - 2026-12-26
 

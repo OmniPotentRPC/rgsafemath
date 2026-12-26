@@ -26,6 +26,12 @@
  * divided by the largest entry of that result.
  *
  * Pin the process to one core and set the thread counts of the libraries in the environment.
+ *
+ * On x86-64 a `# probe` line precedes each kernel and ends the table. It gives the length of
+ * one cycle of the core, from a chain of dependent integer multiplies of three cycles each,
+ * and the fused multiply-adds that the core completes in one cycle, from twelve independent
+ * chains of them. A core with two multiply-add units and an idle sibling thread gives 2; a
+ * lower figure says that something else computed on the core while the rows below it ran.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -143,6 +149,11 @@ static double now(void) {
   return (double)t.tv_sec * 1e9 + (double)t.tv_nsec;
 }
 
+static int by_size(const void *a, const void *b) {
+  const double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
+
 static double *allocate(size_t len) {
   const size_t bytes = ((len ? len : 1) * sizeof(double) + 63) & ~(size_t)63;
   double *p = aligned_alloc(64, bytes);
@@ -156,6 +167,86 @@ static double *random_numbers(size_t len) {
   for (size_t i = 0; i < len; ++i) p[i] = signed_unit();
   return p;
 }
+
+#if defined(__x86_64__)
+enum { PROBE_SAMPLES = 9, PROBE_LOOPS = 1 << 18 };
+
+/* Nanoseconds of one cycle. The smallest sample counts: an interrupt only lengthens one. */
+static double probe_cycle(void) {
+  double best = INFINITY;
+  for (int sample = 0; sample < PROBE_SAMPLES; ++sample) {
+    uint64_t x = 0x9e3779b97f4a7c15ULL, n = PROBE_LOOPS;
+    const double begin = now();
+    __asm__ volatile("1:\n"
+                     "imul %[x], %[x]\n"
+                     "imul %[x], %[x]\n"
+                     "imul %[x], %[x]\n"
+                     "imul %[x], %[x]\n"
+                     "dec %[n]\n"
+                     "jnz 1b\n"
+                     : [x] "+r"(x), [n] "+r"(n)
+                     :
+                     : "cc");
+    const double ns = (now() - begin) / ((double)PROBE_LOOPS * 4.0 * 3.0);
+    if (ns < best) best = ns;
+  }
+  return best;
+}
+
+/* Fused multiply-adds in one cycle. The median counts: a busy sibling is no outlier. */
+static double probe_fma(double cycle_ns) {
+  double rate[PROBE_SAMPLES];
+  if (!__builtin_cpu_supports("fma")) return 0.0;
+  for (int sample = 0; sample < PROBE_SAMPLES; ++sample) {
+    uint64_t n = PROBE_LOOPS;
+    const double begin = now();
+    __asm__ volatile("vxorpd %%xmm0, %%xmm0, %%xmm0\n"
+                     "vxorpd %%xmm1, %%xmm1, %%xmm1\n"
+                     "vxorpd %%xmm2, %%xmm2, %%xmm2\n"
+                     "vxorpd %%xmm3, %%xmm3, %%xmm3\n"
+                     "vxorpd %%xmm4, %%xmm4, %%xmm4\n"
+                     "vxorpd %%xmm5, %%xmm5, %%xmm5\n"
+                     "vxorpd %%xmm6, %%xmm6, %%xmm6\n"
+                     "vxorpd %%xmm7, %%xmm7, %%xmm7\n"
+                     "vxorpd %%xmm8, %%xmm8, %%xmm8\n"
+                     "vxorpd %%xmm9, %%xmm9, %%xmm9\n"
+                     "vxorpd %%xmm10, %%xmm10, %%xmm10\n"
+                     "vxorpd %%xmm11, %%xmm11, %%xmm11\n"
+                     "vxorpd %%xmm12, %%xmm12, %%xmm12\n"
+                     "1:\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm0\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm1\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm2\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm3\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm4\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm5\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm6\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm7\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm8\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm9\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm10\n"
+                     "vfmadd231sd %%xmm12, %%xmm12, %%xmm11\n"
+                     "dec %[n]\n"
+                     "jnz 1b\n"
+                     : [n] "+r"(n)
+                     :
+                     : "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+                       "xmm8", "xmm9", "xmm10", "xmm11", "xmm12");
+    rate[sample] = (double)PROBE_LOOPS * 12.0 * cycle_ns / (now() - begin);
+  }
+  qsort(rate, PROBE_SAMPLES, sizeof(double), by_size);
+  return rate[PROBE_SAMPLES / 2];
+}
+
+static void probe(void) {
+  const double cycle_ns = probe_cycle();
+  printf("# probe\tcycle_ns\t%.5f\tghz\t%.3f\tfma_per_cycle\t%.3f\n", cycle_ns, 1.0 / cycle_ns,
+         probe_fma(cycle_ns));
+  fflush(stdout);
+}
+#else
+static void probe(void) {}
+#endif
 
 /* Operands of one kernel and shape. */
 struct operands {
@@ -366,11 +457,6 @@ static void reset_output(struct operands *o) {
   }
 }
 
-static int by_size(const void *a, const void *b) {
-  const double x = *(const double *)a, y = *(const double *)b;
-  return (x > y) - (x < y);
-}
-
 static double samples[MAX_PEERS][MAX_ROUNDS];
 
 struct options {
@@ -553,7 +639,9 @@ int main(int argc, char **argv) {
     if (find_peer(NULL, (enum kernel)kernel) < 0) continue;
     const size_t count = parse_shapes(shapes ? shapes : default_shapes[kernel], list);
     memset(over_cap, 0, sizeof over_cap);
+    probe();
     for (size_t i = 0; i < count; ++i) measure((enum kernel)kernel, list[i], &opt);
   }
+  probe();
   return 0;
 }

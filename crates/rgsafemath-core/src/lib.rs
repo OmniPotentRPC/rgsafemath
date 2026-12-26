@@ -48,7 +48,8 @@ pub mod ordered;
 pub mod ozaki;
 #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod quick;
-#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+// The builds without SIMD use only part of it.
+#[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
 mod quick_tables;
 pub mod repro;
 mod scan;

@@ -18,6 +18,7 @@ use crate::eft::{fma_f64, two_prod_fma};
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod map;
 pub(crate) mod packed;
+pub(crate) mod quick;
 pub(crate) mod raised;
 pub(crate) mod sum;
 
@@ -67,6 +68,8 @@ pub(crate) trait Lanes:
     fn at_most(self, limit: f64) -> Self {
         self.choose(limit, Self::splat(-0.0), Self::splat(0.0))
     }
+    /// Sets the sign bit in the lanes with `self == b`. A NaN clears it.
+    fn same(self, b: Self) -> Self;
 
     // Range tests leave their answer in the sign bit of each lane. They are integer
     // operations, which do not compete with the multiplications of the kernel for the
@@ -80,6 +83,8 @@ pub(crate) trait Lanes:
     fn add_bits(self, bits: u64) -> Self {
         self.sub_bits(bits.wrapping_neg())
     }
+    /// `self.to_bits() - b.to_bits()` modulo `2^64`.
+    fn sub_bits_lanes(self, b: Self) -> Self;
     /// Sets the sign bit in the lanes with `|lane| <= limit`. A NaN clears it.
     #[inline(always)]
     fn abs_within(self, limit: f64) -> Self {
@@ -114,8 +119,10 @@ pub(crate) trait Lanes:
     fn negate_by_bit(self, bits: Self, bit: u32) -> Self;
     /// The `table` entry, high and low part, whose index is in bits 0 to 4 of `bits`.
     fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self);
-    /// The `table` entry, three parts, whose index is in bits 0 to 6 of `bits`.
-    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self);
+    /// The `table` entry whose index is in bits 0 to 6 of `bits`.
+    fn lookup128(bits: Self, table: &'static Table128) -> [Self; 4];
+    /// The row of `table` whose index is in bits 0 to 6 of `bits`.
+    fn lookup_row(bits: Self, table: &'static Rows) -> [Self; 13];
     /// `self * 2^m` with `m` in bits 5 and up of `bits`. Requires a normal result.
     fn scale_by_bits5(self, bits: Self) -> Self;
     /// `self.to_bits() & mask`.
@@ -144,12 +151,43 @@ impl Table32 {
     }
 }
 
-/// 128 entries of three values, each with a fourth one that nobody reads.
+/// 128 entries of four values.
 ///
 /// The entries do not fit into registers. A load of a whole entry for each lane and a
-/// transposition take less time than three gathers.
+/// transposition take less time than a gather for each value.
 #[repr(C, align(64))]
 pub(crate) struct Table128(pub(crate) [[f64; 4]; 128]);
+
+/// 128 rows of thirteen values. The other three of each row are zeros.
+#[repr(C, align(64))]
+pub(crate) struct Rows([[f64; 16]; 128]);
+
+impl Rows {
+    pub(crate) const fn new() -> Self {
+        Self([[0.0; 16]; 128])
+    }
+
+    /// The constant `value` as the row at `place`.
+    pub(crate) const fn with_constant(mut self, place: usize, value: f64) -> Self {
+        self.0[place][0] = value;
+        self
+    }
+
+    /// Writes `rows` to the places from `first` on. The place after the last one is the first
+    /// one.
+    pub(crate) const fn with(mut self, first: usize, rows: &[[f64; 13]]) -> Self {
+        let mut i = 0;
+        while i < rows.len() {
+            let mut k = 0;
+            while k < 13 {
+                self.0[(first + i) % 128][k] = rows[i][k];
+                k += 1;
+            }
+            i += 1;
+        }
+        self
+    }
+}
 
 /// `a + b` as an exact sum of the rounded sum and its error (Knuth).
 #[inline(always)]
@@ -164,17 +202,6 @@ pub(crate) fn two_sum<V: Copy + Add<Output = V> + Sub<Output = V>>(a: V, b: V) -
 pub(crate) fn fast_two_sum<L: Lanes>(a: L, b: L) -> (L, L) {
     let s = a + b;
     (s, b - (s - a))
-}
-
-/// `a / b` rounded to nearest, for `y = 1 / b` rounded to nearest (Markstein). No step may
-/// underflow.
-///
-/// Several quotients by the same `b` then need a single division.
-#[inline(always)]
-pub(crate) fn quotient<L: Lanes>(a: L, b: L, y: L) -> L {
-    let q = a * y;
-    let q = (-b).fma(q, a).fma(y, q);
-    (-b).fma(q, a).fma(y, q)
 }
 
 impl Lanes for f64 {
@@ -215,12 +242,20 @@ impl Lanes for f64 {
         if self <= limit { inside } else { outside }
     }
     #[inline(always)]
+    fn same(self, b: Self) -> Self {
+        if self == b { -0.0 } else { 0.0 }
+    }
+    #[inline(always)]
     fn with_sign_of(self, sign: Self) -> Self {
         crate::elem::copysign_f64(self, sign)
     }
     #[inline(always)]
     fn sub_bits(self, bits: u64) -> Self {
         f64::from_bits(self.to_bits().wrapping_sub(bits))
+    }
+    #[inline(always)]
+    fn sub_bits_lanes(self, b: Self) -> Self {
+        self.sub_bits(b.to_bits())
     }
     #[inline(always)]
     fn and(self, b: Self) -> Self {
@@ -254,9 +289,14 @@ impl Lanes for f64 {
         (hi, lo)
     }
     #[inline(always)]
-    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
-        let [a, b, c, _] = table.0[(bits.to_bits() & 127) as usize];
-        (a, b, c)
+    fn lookup128(bits: Self, table: &'static Table128) -> [Self; 4] {
+        table.0[(bits.to_bits() & 127) as usize]
+    }
+    #[inline(always)]
+    fn lookup_row(bits: Self, table: &'static Rows) -> [Self; 13] {
+        let mut row = [0.0; 13];
+        row.copy_from_slice(&table.0[(bits.to_bits() & 127) as usize][..13]);
+        row
     }
     #[inline(always)]
     fn scale_by_bits5(self, bits: Self) -> Self {
@@ -338,12 +378,20 @@ impl<V: Lanes> Lanes for Pair<V> {
         )
     }
     #[inline(always)]
+    fn same(self, b: Self) -> Self {
+        Self(self.0.same(b.0), self.1.same(b.1))
+    }
+    #[inline(always)]
     fn with_sign_of(self, sign: Self) -> Self {
         Self(self.0.with_sign_of(sign.0), self.1.with_sign_of(sign.1))
     }
     #[inline(always)]
     fn sub_bits(self, bits: u64) -> Self {
         Self(self.0.sub_bits(bits), self.1.sub_bits(bits))
+    }
+    #[inline(always)]
+    fn sub_bits_lanes(self, b: Self) -> Self {
+        Self(self.0.sub_bits_lanes(b.0), self.1.sub_bits_lanes(b.1))
     }
     #[inline(always)]
     fn and(self, b: Self) -> Self {
@@ -382,10 +430,12 @@ impl<V: Lanes> Lanes for Pair<V> {
         (Self(a_hi, b_hi), Self(a_lo, b_lo))
     }
     #[inline(always)]
-    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
-        let (a, b, c) = V::lookup128(bits.0, table);
-        let (x, y, z) = V::lookup128(bits.1, table);
-        (Self(a, x), Self(b, y), Self(c, z))
+    fn lookup128(bits: Self, table: &'static Table128) -> [Self; 4] {
+        pairs(V::lookup128(bits.0, table), V::lookup128(bits.1, table))
+    }
+    #[inline(always)]
+    fn lookup_row(bits: Self, table: &'static Rows) -> [Self; 13] {
+        pairs(V::lookup_row(bits.0, table), V::lookup_row(bits.1, table))
     }
     #[inline(always)]
     fn scale_by_bits5(self, bits: Self) -> Self {
@@ -399,6 +449,18 @@ impl<V: Lanes> Lanes for Pair<V> {
     fn shr_bits<const SHIFT: u32>(self) -> Self {
         Self(self.0.shr_bits::<SHIFT>(), self.1.shr_bits::<SHIFT>())
     }
+}
+
+/// The pair of `a[i]` and `b[i]` for every `i`.
+#[inline(always)]
+fn pairs<V: Copy, const N: usize>(a: [V; N], b: [V; N]) -> [Pair<V>; N] {
+    let mut all = [Pair(a[0], b[0]); N];
+    let mut i = 1;
+    while i < N {
+        all[i] = Pair(a[i], b[i]);
+        i += 1;
+    }
+    all
 }
 
 /// A function of one variable, computed in up to three ways that return the same bits.
@@ -421,37 +483,52 @@ pub(crate) trait Kernel<const OUT: usize> {
     fn scalar(x: f64) -> [f64; OUT];
 }
 
-/// Checks that the vector code of `F` covers the arguments that are `inside` and no others,
-/// and that a slice has the bits of the scalar function with each of them in any lane. The
-/// arguments are the `limits`, zero and the ends of the number line, with their neighbours and
-/// negatives.
+/// Whether the vector code of `F` has a final result for `x`.
+#[cfg(test)]
+fn is_covered<F: Kernel<OUT>, const OUT: usize>(x: f64) -> bool {
+    F::quick(x).1.is_sign_negative() || F::full(x).1.is_sign_negative()
+}
+
+/// Checks that the vector code of `F` covers the arguments that are `inside` and no others.
+/// Then it calls [`check_bits`].
 #[cfg(test)]
 pub(crate) fn check_limits<F: Kernel<OUT>, const OUT: usize>(
     limits: &[f64],
     inside: impl Fn(f64) -> bool,
 ) {
-    let ends = [0.0, f64::MAX, f64::INFINITY, f64::NAN];
-    for v in ends.iter().chain(limits) {
-        for v in [v.next_down(), *v, v.next_up()] {
-            for x in [v, -v] {
-                let covered = [F::quick(x).1, F::full(x).1]
-                    .iter()
-                    .any(|v| v.is_sign_negative());
-                assert_eq!(covered, inside(x), "{x:e}");
-                for lane in 0..40 {
-                    let mut xs = [0.25; 40];
-                    xs[lane] = x;
-                    let mut out = [[0.0; 40]; OUT];
-                    map_slice::<F, OUT>(&xs, out.each_mut().map(|row| row.as_mut_slice()));
-                    for (i, &x) in xs.iter().enumerate() {
-                        for (row, want) in out.iter().zip(F::scalar(x)) {
-                            assert_eq!(row[i].to_bits(), want.to_bits(), "{x:e} in lane {i}");
-                        }
-                    }
+    for x in around(limits) {
+        assert_eq!(is_covered::<F, OUT>(x), inside(x), "{x:e}");
+    }
+    check_bits::<F, OUT>(limits);
+}
+
+/// Checks that a slice has the bits of the scalar function with each number [`around`] the
+/// `limits` in any lane.
+#[cfg(test)]
+pub(crate) fn check_bits<F: Kernel<OUT>, const OUT: usize>(limits: &[f64]) {
+    for x in around(limits) {
+        for lane in 0..40 {
+            let mut xs = [0.25; 40];
+            xs[lane] = x;
+            let mut out = [[0.0; 40]; OUT];
+            map_slice::<F, OUT>(&xs, out.each_mut().map(|row| row.as_mut_slice()));
+            for (i, &x) in xs.iter().enumerate() {
+                for (row, want) in out.iter().zip(F::scalar(x)) {
+                    assert_eq!(row[i].to_bits(), want.to_bits(), "{x:e} in lane {i}");
                 }
             }
         }
     }
+}
+
+/// The `limits`, zero and the ends of the number line, with their neighbours and negatives.
+#[cfg(test)]
+fn around(limits: &[f64]) -> impl Iterator<Item = f64> {
+    let ends = [0.0, f64::MAX, f64::INFINITY, f64::NAN];
+    ends.into_iter()
+        .chain(limits.iter().copied())
+        .flat_map(|v| [v.next_down(), v, v.next_up()])
+        .flat_map(|v| [v, -v])
 }
 
 /// Writes output `o` of the kernel `F` at `xs[i]` to `outs[o][i]`.
@@ -551,7 +628,7 @@ pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub(crate) mod x86 {
     use super::map::{Map, Open, Vector, finish, map_vectors};
-    use super::{Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128};
+    use super::{Add, Div, Kernel, Lanes, Mul, Neg, Pair, Rows, Sub, Table32, Table128};
     use core::arch::x86_64::*;
 
     // Safety of the intrinsics in this module: `Zmm` and `Ymm` are private to `lanes`, and
@@ -629,6 +706,13 @@ pub(crate) mod x86 {
             }
         }
         #[inline(always)]
+        fn same(self, b: Self) -> Self {
+            unsafe {
+                let same = _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(self.0, b.0);
+                Self(_mm512_castsi512_pd(_mm512_maskz_set1_epi64(same, -1)))
+            }
+        }
+        #[inline(always)]
         fn with_sign_of(self, sign: Self) -> Self {
             unsafe {
                 // Bits of b where c is set, bits of a in the other places
@@ -641,8 +725,12 @@ pub(crate) mod x86 {
         }
         #[inline(always)]
         fn sub_bits(self, bits: u64) -> Self {
+            self.sub_bits_lanes(Self::splat_bits(bits))
+        }
+        #[inline(always)]
+        fn sub_bits_lanes(self, b: Self) -> Self {
             unsafe {
-                let (a, b) = (_mm512_castpd_si512(self.0), _mm512_set1_epi64(bits as i64));
+                let (a, b) = (_mm512_castpd_si512(self.0), _mm512_castpd_si512(b.0));
                 Self(_mm512_castsi512_pd(_mm512_sub_epi64(a, b)))
             }
         }
@@ -698,25 +786,18 @@ pub(crate) mod x86 {
             }
         }
         #[inline(always)]
-        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+        fn lookup128(bits: Self, table: &'static Table128) -> [Self; 4] {
+            unsafe { four_columns(&entries(&table.0, bits), 0) }
+        }
+        #[inline(always)]
+        fn lookup_row(bits: Self, table: &'static Rows) -> [Self; 13] {
             unsafe {
-                // The lowest byte of each lane
-                let j = _mm512_cvtepi64_epi8(_mm512_castpd_si512(bits.0));
-                let j = _mm_cvtsi128_si64(j) as u64;
-                let (e04, e15) = (two_entries(table, j), two_entries(table, j >> 8));
-                let (e26, e37) = (two_entries(table, j >> 16), two_entries(table, j >> 24));
-                // Value 0 of the entries 0 and 1, value 2 of them, the same of 4 and 5
-                let low01 = _mm512_unpacklo_pd(e04, e15);
-                let low23 = _mm512_unpacklo_pd(e26, e37);
-                let high01 = _mm512_unpackhi_pd(e04, e15);
-                let high23 = _mm512_unpackhi_pd(e26, e37);
-                let front = _mm512_setr_epi64(0, 1, 8, 9, 4, 5, 12, 13);
-                let back = _mm512_setr_epi64(2, 3, 10, 11, 6, 7, 14, 15);
-                (
-                    Self(_mm512_permutex2var_pd(low01, front, low23)),
-                    Self(_mm512_permutex2var_pd(high01, front, high23)),
-                    Self(_mm512_permutex2var_pd(low01, back, low23)),
-                )
+                let rows = entries(&table.0, bits);
+                let [a, b, c, d] = four_columns(&rows, 0);
+                let [e, f, g, h] = four_columns(&rows, 4);
+                let [i, j, k, l] = four_columns(&rows, 8);
+                let [m, ..] = four_columns(&rows, 12);
+                [a, b, c, d, e, f, g, h, i, j, k, l, m]
             }
         }
         #[inline(always)]
@@ -763,13 +844,62 @@ pub(crate) mod x86 {
         }
     }
 
-    /// The entries for the lowest 7 bits of `j` and for those from bit 32 on.
+    /// The entry of `table` for each lane, whose index is in bits 0 to 6 of the lane.
     #[inline(always)]
-    unsafe fn two_entries(table: &Table128, j: u64) -> __m512d {
+    unsafe fn entries<const N: usize>(table: &[[f64; N]; 128], bits: Zmm) -> [*const f64; 8] {
         unsafe {
-            let low = _mm256_load_pd(table.0[(j & 127) as usize].as_ptr());
-            let high = _mm256_load_pd(table.0[((j >> 32) & 127) as usize].as_ptr());
-            _mm512_insertf64x4::<1>(_mm512_castpd256_pd512(low), high)
+            // The lowest byte of each lane
+            let j = _mm512_cvtepi64_epi8(_mm512_castpd_si512(bits.0));
+            let j = _mm_cvtsi128_si64(j) as u64;
+            let entry = |lane: u32| table[(j >> (8 * lane)) as usize & 127].as_ptr();
+            [
+                entry(0),
+                entry(1),
+                entry(2),
+                entry(3),
+                entry(4),
+                entry(5),
+                entry(6),
+                entry(7),
+            ]
+        }
+    }
+
+    /// The values `first` to `first + 3` of the entries, each in a vector of its own.
+    ///
+    /// # Safety
+    /// The values are there, and the first one starts at a multiple of 32 bytes.
+    #[inline(always)]
+    unsafe fn four_columns(entries: &[*const f64; 8], first: usize) -> [Zmm; 4] {
+        unsafe {
+            let e04 = two_entries(entries[0].add(first), entries[4].add(first));
+            let e15 = two_entries(entries[1].add(first), entries[5].add(first));
+            let e26 = two_entries(entries[2].add(first), entries[6].add(first));
+            let e37 = two_entries(entries[3].add(first), entries[7].add(first));
+            // Value 0 of the entries 0 and 1, value 2 of them, the same of 4 and 5
+            let even01 = _mm512_unpacklo_pd(e04, e15);
+            let even23 = _mm512_unpacklo_pd(e26, e37);
+            let odd01 = _mm512_unpackhi_pd(e04, e15);
+            let odd23 = _mm512_unpackhi_pd(e26, e37);
+            let front = _mm512_setr_epi64(0, 1, 8, 9, 4, 5, 12, 13);
+            let back = _mm512_setr_epi64(2, 3, 10, 11, 6, 7, 14, 15);
+            [
+                Zmm(_mm512_permutex2var_pd(even01, front, even23)),
+                Zmm(_mm512_permutex2var_pd(odd01, front, odd23)),
+                Zmm(_mm512_permutex2var_pd(even01, back, even23)),
+                Zmm(_mm512_permutex2var_pd(odd01, back, odd23)),
+            ]
+        }
+    }
+
+    /// Four numbers from each of the two places.
+    #[inline(always)]
+    unsafe fn two_entries(low: *const f64, high: *const f64) -> __m512d {
+        unsafe {
+            _mm512_insertf64x4::<1>(
+                _mm512_castpd256_pd512(_mm256_load_pd(low)),
+                _mm256_load_pd(high),
+            )
         }
     }
 
@@ -813,6 +943,10 @@ pub(crate) mod x86 {
             }
         }
         #[inline(always)]
+        fn same(self, b: Self) -> Self {
+            unsafe { Self(_mm256_cmp_pd::<_CMP_EQ_OQ>(self.0, b.0)) }
+        }
+        #[inline(always)]
         fn with_sign_of(self, sign: Self) -> Self {
             unsafe {
                 let mask = _mm256_set1_pd(-0.0);
@@ -824,8 +958,12 @@ pub(crate) mod x86 {
         }
         #[inline(always)]
         fn sub_bits(self, bits: u64) -> Self {
+            self.sub_bits_lanes(Self::splat_bits(bits))
+        }
+        #[inline(always)]
+        fn sub_bits_lanes(self, b: Self) -> Self {
             unsafe {
-                let (a, b) = (_mm256_castpd_si256(self.0), _mm256_set1_epi64x(bits as i64));
+                let (a, b) = (_mm256_castpd_si256(self.0), _mm256_castpd_si256(b.0));
                 Self(_mm256_castsi256_pd(_mm256_sub_epi64(a, b)))
             }
         }
@@ -885,19 +1023,24 @@ pub(crate) mod x86 {
             }
         }
         #[inline(always)]
-        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+        fn lookup128(bits: Self, table: &'static Table128) -> [Self; 4] {
             unsafe {
                 let j: [u64; 4] = core::mem::transmute(bits.0);
                 let entry = |lane: usize| table.0[(j[lane] & 127) as usize].as_ptr();
-                let (a, b, c, d) = (entry(0), entry(1), entry(2), entry(3));
-                let (ac, bd) = (two_pairs(a, c), two_pairs(b, d));
-                let ac_end = two_pairs(a.add(2), c.add(2));
-                let bd_end = two_pairs(b.add(2), d.add(2));
-                (
-                    Self(_mm256_unpacklo_pd(ac, bd)),
-                    Self(_mm256_unpackhi_pd(ac, bd)),
-                    Self(_mm256_unpacklo_pd(ac_end, bd_end)),
-                )
+                four_values([entry(0), entry(1), entry(2), entry(3)], 0)
+            }
+        }
+        #[inline(always)]
+        fn lookup_row(bits: Self, table: &'static Rows) -> [Self; 13] {
+            unsafe {
+                let j: [u64; 4] = core::mem::transmute(bits.0);
+                let row = |lane: usize| table.0[(j[lane] & 127) as usize].as_ptr();
+                let rows = [row(0), row(1), row(2), row(3)];
+                let [a, b, c, d] = four_values(rows, 0);
+                let [e, f, g, h] = four_values(rows, 4);
+                let [i, j, k, l] = four_values(rows, 8);
+                let [m, ..] = four_values(rows, 12);
+                [a, b, c, d, e, f, g, h, i, j, k, l, m]
             }
         }
         #[inline(always)]
@@ -924,6 +1067,31 @@ pub(crate) mod x86 {
                 let x = _mm256_castpd_si256(self.0);
                 Self(_mm256_castsi256_pd(_mm256_srl_epi64(x, n)))
             }
+        }
+    }
+
+    /// The values `first` to `first + 3` of the entries, each in a vector of its own.
+    ///
+    /// # Safety
+    /// The values are there.
+    #[inline(always)]
+    unsafe fn four_values(entries: [*const f64; 4], first: usize) -> [Ymm; 4] {
+        unsafe {
+            let [a, b, c, d] = entries;
+            let (ac, bd) = (
+                two_pairs(a.add(first), c.add(first)),
+                two_pairs(b.add(first), d.add(first)),
+            );
+            let (ac_end, bd_end) = (
+                two_pairs(a.add(first + 2), c.add(first + 2)),
+                two_pairs(b.add(first + 2), d.add(first + 2)),
+            );
+            [
+                Ymm(_mm256_unpacklo_pd(ac, bd)),
+                Ymm(_mm256_unpackhi_pd(ac, bd)),
+                Ymm(_mm256_unpacklo_pd(ac_end, bd_end)),
+                Ymm(_mm256_unpackhi_pd(ac_end, bd_end)),
+            ]
         }
     }
 

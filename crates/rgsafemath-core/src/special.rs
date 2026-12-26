@@ -38,8 +38,10 @@ use crate::elem::{
     scale_pow2_exact_or_ro,
 };
 use crate::lanes::packed::{Eight, Job, dispatch};
+use crate::lanes::quick::{nearest_sixteenth, row, settle};
 use crate::lanes::sum::Acc;
-use crate::lanes::{Kernel, Lanes, fast_two_sum, map_slice, map_slice_parallel, two_sum};
+use crate::lanes::{Kernel, Lanes, Rows, fast_two_sum, map_slice, map_slice_parallel, two_sum};
+use crate::quick_tables;
 
 // ============================================================================
 // Internal 106-bit double-double arithmetic helpers (no_std, zero libm)
@@ -272,38 +274,83 @@ fn exp_sum_lanes<L: Lanes>(h: L, l: L) -> ((L, L), L) {
     (dd_mul((e, e_lo), (L::splat(1.0), corr)), scale)
 }
 
+/// Rows of the rational of [`erfcx_certified`], and those of `erf` up to `1/2`.
+///
+/// The sixteen intervals of a binade start at the multiples of `1/16` of its first number. Bits
+/// 48 to 54 of an argument above `1/2` are the index of its row.
+static ERFCX_ROWS: Rows = Rows::new()
+    .with(0x60, &quick_tables::ERFCX)
+    .with(FIRST_ERF_ROW as usize, first_rows(&quick_tables::ERF))
+    .with(FIRST_ERFCX_ROW as usize, &quick_tables::ERFCX_NEAR);
+const FIRST_ERF_ROW: u8 = 64;
+const FIRST_ERFCX_ROW: u8 = 80;
+
+/// The rows for the arguments up to `1/2`.
+const fn first_rows(rows: &[[f64; 13]]) -> &[[f64; 13]] {
+    rows.split_at(9).0
+}
+
+/// The row of [`ERFCX_ROWS`] for `x` at `x`, as an unevaluated sum. It stands for `erfcx(x)` for
+/// `0 <= x < 27`, or for the function whose rows up to `1/2` start at `first`.
+#[inline(always)]
+fn erfcx_row<L: Lanes>(x: L, first: u8) -> (L, L) {
+    let (near, near_t) = nearest_sixteenth(x, first);
+    let middle = x
+        .and_mask(0xffff_0000_0000_0000)
+        .add_bits(0x0000_8000_0000_0000);
+    let index = x.choose(0.5, near, x.shr_bits::<48>());
+    let t = x.choose(0.5, near_t, x - middle);
+    row(&L::lookup_row(index, &ERFCX_ROWS), t)
+}
+
+/// `exp(h + l) = (hi + lo) 2^m` for `|h| <= 703` and `|l| <= 2^-44`, with `2^m` after the two.
+#[inline(always)]
+fn exp_of_square<L: Lanes>((h, l): (L, L)) -> (L, L, L) {
+    let (e, e_lo, scale) = exp_dd_unscaled_lanes(h);
+    (e, e.fma(l, e_lo), scale)
+}
+
+/// The distance between the sum of [`Erfcx`] and that of [`erfcx_inline`]. The rows follow the
+/// rational, so `3.6e-19` is the error of [`row`] and of the coefficients. Below `-6.5`, the
+/// kernel leaves out `erfcx(-x)`, which is then below `3e-20` of the result.
+const ERFCX_DISTANCE: f64 = 4e-19;
+
 struct Erfcx;
 
+impl Erfcx {
+    /// `erfcx(-x) = 2 exp(x^2) - erfcx(x)` for `0 <= x <= 26`.
+    #[inline(always)]
+    fn reflected<L: Lanes>(x: L) -> (L, L) {
+        let (r, r_lo) = erfcx_row(x, FIRST_ERFCX_ROW);
+        let (e, e_lo, scale) = exp_of_square(x.two_prod(x));
+        let twice = scale + scale;
+        let (hi, lo) = fast_two_sum(e * twice, -r);
+        (hi, lo + (e_lo * twice - r_lo))
+    }
+}
+
 impl Kernel<1> for Erfcx {
-    const NS: f64 = 10.0;
+    const NS: f64 = 2.0;
     #[inline(always)]
     fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
-        let (hi, lo) = erfcx_rational(x);
-        ([hi + lo], x.within(0.0, 1.0e15))
+        let (y, settled) = settle(erfcx_row(x, FIRST_ERFCX_ROW), ERFCX_DISTANCE);
+        ([y], settled.and(x.within(0.0, BELOW_27)))
     }
+    /// For a negative `x`.
     #[inline(always)]
     fn full<L: Lanes>(x: L) -> ([L; 1], L) {
-        let ax = x.abs();
-        let (r, r_lo) = erfcx_rational(ax);
-
-        // 2 exp(x^2) for a negative x, and from 6.5 on nothing else
-        let (h, l) = ax.smaller(L::splat(ERFCX_OVERFLOW)).two_prod(ax);
-        let ((e, e_lo), scale) = exp_sum_lanes(h, l);
-        let (e, e_lo) = (e * scale, e_lo * scale);
-        let far = (e + e_lo) + (e + e_lo);
-        let (hi, lo) = dd_add((e + e, e_lo + e_lo), (-r, -r_lo));
-        let left = ax.choose(6.5, hi + lo, far);
-        let finite = f64::from_bits(ERFCX_OVERFLOW.to_bits() - 1);
-        let left = ax.choose(finite, left, L::splat(f64::INFINITY));
-
-        let y = L::blend(x.shr_bits::<63>(), r + r_lo, left);
-        ([y], x.abs_within(1.0e15))
+        let end = L::splat(ERFC_NORMAL);
+        let (y, settled) = settle(Self::reflected(end.smaller(-x)), ERFCX_DISTANCE);
+        ([y], settled.and((-x).within(0.0, ERFC_NORMAL)))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
         [erfcx_certified(x)]
     }
 }
+
+/// The rows end at 27.
+const BELOW_27: f64 = f64::from_bits(27.0_f64.to_bits() - 1);
 
 /// `2 exp(x^2)` first overflows at this `|x|`. The previous number stays finite.
 const ERFCX_OVERFLOW: f64 = 26.628_735_713_751_492;
@@ -634,33 +681,6 @@ fma_dispatch! {
     pub fn erf_certified(x: f64) -> f64 => crate::quick::erf, else erf_inline;
 }
 
-/// [`horner_dd`] on every lane.
-#[inline(always)]
-fn horner_dd_lanes<L: Lanes>(y: (L, L), w: (L, L), c: (L, L)) -> (L, L) {
-    let (p, p_err) = y.0.two_prod(w.0);
-    let p_lo = y.0.fma(w.1, y.1.fma(w.0, p_err));
-    let (s, s_err) = fast_two_sum(c.0, p);
-    (s, s_err + (p_lo + c.1))
-}
-
-/// [`erf_small_dd`] on every lane.
-#[inline(always)]
-fn erf_small_lanes<L: Lanes>(x: L) -> (L, L) {
-    let w = x.two_prod(x);
-    let mut p = L::splat_bits(ERF_TAIL[7]);
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[6]));
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[5]));
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[4]));
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[3]));
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[2]));
-    p = p.fma(w.0, L::splat_bits(ERF_TAIL[1]));
-    let y = fast_two_sum(L::splat_bits(ERF_TAIL[0]), p * w.0);
-    let y = horner_dd_lanes(y, w, (L::splat(ERF_C3_HI), L::splat(ERF_C3_LO)));
-    let (q, q_lo) = horner_dd_lanes(y, w, (L::splat(ERF_C1_HI), L::splat(ERF_C1_LO)));
-    let (h, h_err) = x.two_prod(q);
-    fast_two_sum(h, x.fma(q_lo, h_err))
-}
-
 /// Sets the sign bit in the lanes with `0 < |lane| < TINY`.
 #[inline(always)]
 fn is_tiny<L: Lanes>(x: L) -> L {
@@ -668,36 +688,37 @@ fn is_tiny<L: Lanes>(x: L) -> L {
         .within(f64::from_bits(1), f64::from_bits(TINY.to_bits() - 1))
 }
 
-/// [`erfc_pos_dd`] in every lane, for `0 <= x <= 26`, with `2^m` in the place of `m`.
-#[inline(always)]
-fn erfc_pos_lanes<L: Lanes>(x: L) -> ((L, L), L) {
-    let (h, l) = x.two_prod(x);
-    let (e, scale) = exp_sum_lanes(-h, -l);
-    (dd_mul(e, erfcx_rational(x)), scale)
-}
+/// The rows of `erf` around the multiples of `1/16`. The last two belong to 5.9375, where the
+/// tables end, and to 6.
+static ERF_ROWS: Rows = Rows::new()
+    .with(0, &quick_tables::ERF)
+    .with_constant(95, f64::NAN)
+    .with_constant(96, 1.0);
+
+/// The distance between the sum of [`Erf`] and that of [`erf_inline`]. The error of the kernel is
+/// `1.7e-19`, and `4.9e-19` between `1/2` and `17/32`. From there on, the rows follow the kernel.
+/// The error of [`row`] is `3.8e-19` below `5/32` and `2e-19` above.
+const ERF_DISTANCE: f64 = 7.3e-19;
 
 struct Erf;
 
+impl Erf {
+    /// `erf(x)` for `0 <= x <= 6`.
+    #[inline(always)]
+    fn sum<L: Lanes>(x: L) -> (L, L) {
+        let (index, t) = nearest_sixteenth(x, 0);
+        row(&L::lookup_row(index, &ERF_ROWS), t)
+    }
+}
+
 impl Kernel<1> for Erf {
-    const NS: f64 = 5.0;
+    const NS: f64 = 1.0;
     #[inline(always)]
     fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
-        let (hi, lo) = erf_small_lanes(x.abs());
-        let done = x.abs_within(0.5).and_not(is_tiny(x));
-        ([(hi + lo).with_sign_of(x)], done)
-    }
-    #[inline(always)]
-    fn full<L: Lanes>(x: L) -> ([L; 1], L) {
         // erf(6) rounds to 1.
-        let ax = x.abs().smaller(L::splat(6.0));
-        let (hi, lo) = erf_small_lanes(ax);
-        let ((c, c_lo), scale) = erfc_pos_lanes(ax);
-        let (s, s_lo) = fast_two_sum(L::splat(1.0), -c * scale);
-        let far = s + (s_lo - c_lo * scale);
-        let y = ax.choose(0.5, hi + lo, far).with_sign_of(x);
-        // A NaN keeps its bits.
-        let y = x.choose(f64::INFINITY, y, x);
-        ([y], L::splat(-0.0).and_not(is_tiny(x)))
+        let ax = L::splat(6.0).smaller(x.abs());
+        let (y, settled) = settle(Self::sum(ax), ERF_DISTANCE);
+        ([y.with_sign_of(x)], settled.and_not(is_tiny(x)))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -708,7 +729,7 @@ impl Kernel<1> for Erf {
 /// `out[i] = erf_certified(xs[i])`, with the same bits.
 ///
 /// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A nonzero argument below `2^-900`
-/// is evaluated on its own. It is fastest for arguments from `-0.5` to `0.5`.
+/// is evaluated on its own, and so is about one in a hundred of the others.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -728,40 +749,43 @@ pub fn erf_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
     map_slice_parallel::<Erf>(xs, out);
 }
 
+/// The distance between the sum of [`Erfc`] and that of [`erfc_inline`]. Up to `1/2` it comes from
+/// the absolute errors of `erf`, `1.9e-19` in the kernel and `2.5e-19` here. Above, the two have
+/// the same exponential, and `3.6e-19` is the error of the rows for `erfcx`.
+const ERFC_DISTANCE: f64 = 4.8e-19;
+
 struct Erfc;
 
 impl Erfc {
-    /// The middle branch of [`erfc_inline`]. It returns 1 for a tiny number, too.
+    /// `1 - erf(x)` for `|x| <= 1/2`. For the others up to 26 it is `exp(-x^2) erfcx(x)`, or
+    /// `2 - erfc(-x)` for a negative `x`.
     #[inline(always)]
-    fn small<L: Lanes>(x: L) -> L {
-        let (e, e_lo) = erf_small_lanes(-x);
-        let (s, s_lo) = fast_two_sum(L::splat(1.0), e);
-        s + (s_lo + e_lo)
+    fn sum<L: Lanes>(x: L) -> (L, L) {
+        // The result for a larger negative number is 2, too.
+        let ax = L::splat(ERFC_NORMAL).smaller(x.abs());
+        let (r, r_lo) = erfcx_row(ax, FIRST_ERF_ROW);
+        let (h, l) = ax.two_prod(ax);
+        let (e, e_lo, scale) = exp_of_square((-h, -l));
+        let (p, p_err) = e.two_prod(r);
+        let p_lo = e.fma(r_lo, e_lo.fma(r, p_err));
+
+        // erf(ax) or erfc(ax), and what to add to it
+        let v = ax.choose(0.5, r, p * scale);
+        let v_lo = ax.choose(0.5, r_lo, p_lo * scale);
+        let sign = ax.choose(0.5, -x, x);
+        let zero = L::splat(0.0);
+        let base = ax.choose(0.5, L::splat(1.0), x.choose(0.0, L::splat(2.0), zero));
+        let (hi, lo) = fast_two_sum(base, v.negate_by_bit(sign, 63));
+        (hi, lo + v_lo.negate_by_bit(sign, 63))
     }
 }
 
 impl Kernel<1> for Erfc {
-    const NS: f64 = 5.0;
+    const NS: f64 = 1.5;
     #[inline(always)]
     fn quick<L: Lanes>(x: L) -> ([L; 1], L) {
-        ([Self::small(x)], x.abs_within(0.5))
-    }
-    #[inline(always)]
-    fn full<L: Lanes>(x: L) -> ([L; 1], L) {
-        let ax = x.abs().smaller(L::splat(ERFC_NORMAL));
-        let ((c, c_lo), scale) = erfc_pos_lanes(ax);
-        let right = (c + c_lo) * scale;
-        // From -6.5 on, this rounds to 2.
-        let (s, s_lo) = fast_two_sum(L::splat(2.0), -c * scale);
-        let left = s + (s_lo - c_lo * scale);
-        let y = L::blend(x.shr_bits::<63>(), right, left);
-        let y = ax.choose(0.5, Self::small(x), y);
-        let y = x.choose(ERFC_ZERO, y, L::splat(0.0));
-        // A NaN keeps its bits.
-        let y = x.choose(f64::INFINITY, y, x);
-        // The scalar function rounds a subnormal result.
-        let subnormal = x.within(f64::from_bits(ERFC_NORMAL.to_bits() + 1), ERFC_ZERO);
-        ([y], L::splat(-0.0).and_not(subnormal))
+        let (y, settled) = settle(Self::sum(x), ERFC_DISTANCE);
+        ([y], settled.and(x.at_most(ERFC_NORMAL)))
     }
     #[inline(always)]
     fn scalar(x: f64) -> [f64; 1] {
@@ -769,7 +793,7 @@ impl Kernel<1> for Erfc {
     }
 }
 
-/// `erfc` is a normal number up to this argument, and a little further.
+/// Up to this argument, `erfc` and the low part of its sum are normal numbers.
 const ERFC_NORMAL: f64 = 26.0;
 
 /// Above this argument, `erfc(x) < 2^-1075` rounds to 0.
@@ -777,8 +801,8 @@ const ERFC_ZERO: f64 = 27.3;
 
 /// `out[i] = erfc_certified(xs[i])`, with the same bits.
 ///
-/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. An argument between `26` and
-/// `27.3` is evaluated on its own. It is fastest for arguments from `-0.5` to `0.5`.
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. An argument above `26` is
+/// evaluated on its own, and so is about one in a hundred of the others.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -1771,8 +1795,9 @@ pub fn log_sum_exp_certified(xs: &[f64]) -> f64 {
 
 /// `out[i] = erfcx_certified(xs[i])`, with the same bits.
 ///
-/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A vector with an element
-/// outside `(0, 1e15]` is evaluated element by element.
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. An argument below `-26` or from
+/// `27` on is evaluated on its own, and so is about one in a hundred of the others. It is fastest
+/// for arguments that are not negative.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -1783,8 +1808,8 @@ pub fn erfcx_certified_slice(xs: &[f64], out: &mut [f64]) {
 
 /// `out[i] = erfcx_deriv_certified(xs[i])`, with the same bits.
 ///
-/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A vector with an element
-/// outside `[0, 1e15]` is evaluated element by element.
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. An argument with a magnitude above
+/// `1e15` is evaluated on its own. It is fastest for arguments that are not negative.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -1809,8 +1834,8 @@ pub fn erfcx_deriv_slice(xs: &[f64], ys: &[f64], out: &mut [f64]) {
 
 /// `out[i] = phi1_certified(xs[i])`, with the same bits.
 ///
-/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A vector with an element
-/// outside `[-0.5, 0.5]` is evaluated element by element.
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. An argument above `709` is
+/// evaluated on its own. It is fastest for arguments from `-0.5` to `0.5`.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -1821,8 +1846,8 @@ pub fn phi1_certified_slice(xs: &[f64], out: &mut [f64]) {
 
 /// `out[i] = phi2_certified(xs[i])`, with the same bits.
 ///
-/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. A vector with an element
-/// outside `[-0.5, 0.5]` is evaluated element by element.
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them. An argument above `709` or below
+/// `-1e18` is evaluated on its own. It is fastest for arguments from `-0.5` to `0.5`.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -1869,14 +1894,14 @@ pub fn sincospi_certified_slice(xs: &[f64], s_out: &mut [f64], c_out: &mut [f64]
 mod tests {
     use super::*;
     use crate::elem::{exp_certified, exp_certified_slice};
-    use crate::lanes::check_limits;
     use crate::lanes::packed::testing::{Bits, on_every_isa};
+    use crate::lanes::quick::testing::{assert_close, assert_few_open};
+    use crate::lanes::{check_bits, check_limits};
     use alloc::vec::Vec;
 
     #[test]
     fn lanes_cover_their_intervals() {
-        let limits = [0.5, 3.0, 6.5, ERFCX_OVERFLOW, ERFCX_DERIV_OVERFLOW, 1.0e15];
-        check_limits::<Erfcx, 1>(&limits, |x| x.abs() <= 1.0e15);
+        let limits = [0.5, 3.0, 6.5, ERFCX_DERIV_OVERFLOW, 1.0e15];
         check_limits::<ErfcxDeriv, 1>(&limits, |x| x.abs() <= 1.0e15);
         let limits = [0.5, 1.0, 40.0, 45.0, 706.0, 709.0, 1.0e18];
         check_limits::<Phi1, 1>(&limits, |x| x <= 709.0);
@@ -1885,12 +1910,87 @@ mod tests {
         let sine = |x: f64| x == 0.0 || (TINY..=TRIG_MAX).contains(&x.abs());
         check_limits::<SinPi, 1>(&[TINY, TRIG_MAX], sine);
         check_limits::<SinCosPi, 2>(&[TINY, TRIG_MAX], sine);
-        check_limits::<Erf, 1>(&[TINY, 0.5, 3.0, 6.0], |x| {
-            x.is_nan() || x == 0.0 || x.abs() >= TINY
-        });
-        let tiny = pow2_normal(-60);
-        let limits = [tiny, 0.5, 3.0, 6.5, 16.0, ERFC_NORMAL, ERFC_ZERO];
-        check_limits::<Erfc, 1>(&limits, |x| !(x > ERFC_NORMAL && x <= ERFC_ZERO));
+    }
+
+    #[test]
+    fn error_functions_match_scalar_at_the_ends_of_their_ranges() {
+        let limits = [
+            TINY,
+            1.0e-18,
+            0.5,
+            0.531_25,
+            5.906_25,
+            5.968_75,
+            6.0,
+            6.5,
+            26.0,
+            26.5,
+            27.0,
+            ERFC_ZERO,
+            ERFCX_OVERFLOW,
+            1.0e15,
+        ];
+        check_bits::<Erf, 1>(&limits);
+        check_bits::<Erfc, 1>(&limits);
+        check_bits::<Erfcx, 1>(&limits);
+    }
+
+    #[test]
+    fn quick_sums_stay_close_to_those_of_the_kernels() {
+        for range in [[1e-9, 0.6], [0.0, 5.9]] {
+            assert_close(range, ERF_DISTANCE, Erf::sum, erf_kernel);
+        }
+        for range in [[-0.6, 0.6], [-6.0, 26.0]] {
+            assert_close(range, ERFC_DISTANCE, Erfc::sum, erfc_kernel);
+        }
+        let rows = |x| erfcx_row(x, FIRST_ERFCX_ROW);
+        let reflected = |x: f64| {
+            let ((e, e_lo), m) = exp_square_dd(x);
+            let scale = pow2_normal(m + 1);
+            let e = (e * scale, e_lo * scale);
+            if x > 6.5 {
+                return e;
+            }
+            let (r, r_lo) = erfcx_pos_dd(x);
+            dd_add(e, (-r, -r_lo))
+        };
+        for range in [[1e-9, 0.6], [0.0, 26.0]] {
+            assert_close(range, ERFCX_DISTANCE, rows, erfcx_pos_dd);
+            assert_close(range, ERFCX_DISTANCE, Erfcx::reflected, reflected);
+        }
+    }
+
+    /// The sum that [`erf_inline`] rounds, for `x > 0`.
+    fn erf_kernel(x: f64) -> (f64, f64) {
+        if x <= 0.5 {
+            return erf_small_dd(x);
+        }
+        let (c, c_lo) = erfc_kernel(x);
+        let (s, s_lo) = fast_two_sum(1.0, -c);
+        (s, s_lo - c_lo)
+    }
+
+    /// The sum that [`erfc_inline`] rounds.
+    fn erfc_kernel(x: f64) -> (f64, f64) {
+        let (base, (v, v_lo)) = if x.abs() <= 0.5 {
+            (1.0, erf_small_dd(-x))
+        } else {
+            let (c, c_lo, m) = erfc_pos_dd(x.abs());
+            let power = pow2_normal(m);
+            if x > 0.0 {
+                return (c * power, c_lo * power);
+            }
+            (2.0, (-c * power, -c_lo * power))
+        };
+        let (s, s_lo) = fast_two_sum(base, v);
+        (s, s_lo + v_lo)
+    }
+
+    #[test]
+    fn few_arguments_of_the_error_functions_stay_open() {
+        assert_few_open::<Erf>([-5.9, 5.9], 0.02);
+        assert_few_open::<Erfc>([-6.0, 26.0], 0.02);
+        assert_few_open::<Erfcx>([-26.0, 26.9], 0.02);
     }
 
     #[test]
@@ -1899,6 +1999,11 @@ mod tests {
         let mut xs: alloc::vec::Vec<f64> = (0..n)
             .map(|i| -4.0 + 20.0 * (i as f64) / (n as f64))
             .collect();
+        // The ends of the rows and their neighbours
+        for k in -200..=864 {
+            let x = f64::from(k) / 32.0;
+            xs.extend([x.next_down(), x, x.next_up()]);
+        }
         xs.extend_from_slice(&[
             0.0,
             -0.0,

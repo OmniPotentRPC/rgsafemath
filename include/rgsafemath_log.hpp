@@ -221,20 +221,10 @@ inline double near_one(double r) noexcept {
     return (round_barrier(r3 * high) + lo) + hi;
 }
 
-}  // namespace table_log
-}  // namespace detail
-
-/// Natural logarithm paired with exp_table. The same binary64 rounding
-/// assumptions apply. The table polynomial is independent of host libm.
-inline double log_table(double x) noexcept {
-    using namespace detail::table_log;
-    using detail::round_barrier;
-    if (x >= 1.0 - 0x1p-4 && x < 1.0 + 0x1.09p-4)
-        return detail::table_log::near_one(x - 1.0);
-    if (x == 0.0) return -std::numeric_limits<double>::infinity();
-    if (x < 0.0) return std::numeric_limits<double>::quiet_NaN();
-    if (!std::isfinite(x)) return x + x;
-
+// Logarithm of a positive finite value outside the interval around one.
+// For log1p, correction carries the rounding error in 1 + x divided by
+// that sum. Add it to the low part before the final rounding.
+inline double positive(double x, double correction) noexcept {
     // Normalize x = 2^k z with 11/16 <= z < 11/8. Decode a signed
     // exponent explicitly to avoid shifting a negative signed integer.
     std::uint64_t bits = detail::table_exp::as_u64(x);
@@ -248,12 +238,38 @@ inline double log_table(double x) noexcept {
     const double r = std::fma(z, center.inverse, -1.0);
     const double w = round_barrier(k * ln2_hi) + center.logarithm;
     const double hi = w + r;
-    const double lo = (w - hi) + r + round_barrier(k * ln2_lo);
+    const double lo = (w - hi) + r + round_barrier(k * ln2_lo) + correction;
     const double r2 = round_barrier(r * r);
     const auto& a = main_poly;
     const double tail = a[3] + round_barrier(r * a[4]);
     const double mid = a[1] + round_barrier(r * a[2]) + round_barrier(r2 * tail);
     return (lo + round_barrier(r2 * a[0]) + round_barrier(r * r2 * mid)) + hi;
+}
+
+}  // namespace table_log
+}  // namespace detail
+
+/// Natural logarithm paired with exp_table. The same binary64 rounding
+/// assumptions apply. The table polynomial is independent of host libm.
+inline double log_table(double x) noexcept {
+    if (x >= 1.0 - 0x1p-4 && x < 1.0 + 0x1.09p-4)
+        return detail::table_log::near_one(x - 1.0);
+    if (x == 0.0) return -std::numeric_limits<double>::infinity();
+    if (x < 0.0) return std::numeric_limits<double>::quiet_NaN();
+    if (!std::isfinite(x)) return x + x;
+    return detail::table_log::positive(x, 0.0);
+}
+
+/// Evaluate log(1 + x) without losing increments below the spacing at one.
+inline double log1p_table(double x) noexcept {
+    if (std::abs(x) < 0x1p-54) return x;
+    if (x >= -0x1p-4 && x < 0x1.09p-4)
+        return detail::table_log::near_one(x);
+    if (x <= -1.0 || !std::isfinite(x)) return log_table(1.0 + x);
+
+    const double sum = detail::round_barrier(1.0 + x);
+    const double residual = x < 1.0 ? x - (sum - 1.0) : 1.0 - (sum - x);
+    return detail::table_log::positive(sum, residual / sum);
 }
 
 }  // namespace rgsafemath

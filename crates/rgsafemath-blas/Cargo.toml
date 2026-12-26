@@ -1,0 +1,21 @@
+[package]
+name = "rgsafemath-blas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/rgsafemath-blas"
+description = "BLAS and CBLAS symbols over the rgsafemath dense kernels, to link or preload in front of a complete BLAS."
+keywords = ["blas", "cblas", "linear-algebra", "floating-point", "numerics"]
+categories.workspace = true
+
+[lib]
+name = "rgsafemath_blas"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+rgsafemath-core = { workspace = true, features = ["std"] }

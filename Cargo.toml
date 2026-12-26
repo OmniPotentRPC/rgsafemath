@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/rgsafemath-core",
     "crates/rgsafemath-capi",
+    "crates/rgsafemath-blas",
 ]
 exclude = [
     "crates/rgsafemath-python",

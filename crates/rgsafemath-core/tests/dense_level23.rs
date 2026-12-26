@@ -1143,11 +1143,11 @@ fn a_triangle_one_number_short_is_refused() {
 /// with `pad == 1` is `want`: a NaN for a NaN, and the same bits otherwise.
 fn triangle_is(c: &[f64], ldc: usize, uplo: Uplo, n: usize, want: f64) -> bool {
     (0..n).all(|j| {
-        let rows = match uplo {
+        let mut rows = match uplo {
             Uplo::Upper => 0..j + 1,
             Uplo::Lower => j..n,
         };
-        rows.into_iter().all(|i| {
+        rows.all(|i| {
             let value = c[1 + i + j * ldc];
             if want.is_nan() {
                 value.is_nan()

@@ -60,6 +60,7 @@ cleanup() {
   local rc=$?
   cp -a "${WORK_DIR}/runs" "${RESULT_DIR}/" 2>/dev/null || true
   cp -a "${WORK_DIR}/check.build.log" "${RESULT_DIR}/" 2>/dev/null || true
+  cp -a "${WORK_DIR}/stack.log" "${RESULT_DIR}/" 2>/dev/null || true
   if [[ ${rc} -ne 0 ]]; then
     echo "Job exited with code ${rc}; the output so far is in ${RESULT_DIR}" >&2
   fi

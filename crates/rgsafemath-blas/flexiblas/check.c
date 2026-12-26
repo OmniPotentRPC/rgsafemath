@@ -8,7 +8,7 @@
  *   check LIBRARY error
  *
  * LIBRARY is the path of librgsafemath_blas.so when the run expects that library in the
- * process, as the backend of FlexiBLAS or as a preload, and "-" otherwise. MODE is the
+ * process, in a backend of FlexiBLAS or as a preload, and "-" otherwise. MODE is the
  * value of RGSAFEMATH_BLAS in the run: plain, comp or repro.
  *
  * The operands hold small integers, so every order of the additions gives the same result
@@ -348,6 +348,9 @@ int main(int argc, char **argv) {
     return 2;
   }
   const char *library = argv[1], *mode = argv[2];
+  /* A line reaches a file as soon as it is complete, so a run that stops early keeps the
+   * lines before the stop. */
+  setvbuf(stdout, NULL, _IOLBF, 0);
   if (strcmp(mode, "error") == 0) return wrong_argument();
 
   int major = 0, minor = 0, patch = 0;

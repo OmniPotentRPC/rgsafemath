@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs librgsafemath_blas behind FlexiBLAS: as the backend that FlexiBLAS loads, and as a
+# Runs librgsafemath_blas behind FlexiBLAS: in a backend that FlexiBLAS loads, and as a
 # preload in front of the backend that FlexiBLAS selects by itself.
 #
 #   crates/rgsafemath-blas/flexiblas/run.sh LIBRARY_DIR WORK_DIR
@@ -12,19 +12,23 @@
 #
 #   selected   the backend that FlexiBLAS selects by itself
 #   reference  the reference backend of FlexiBLAS
-#   backend    FLEXIBLAS set to the path of the library, once for each mode
-#   named      the library under a name in a configuration file
+#   stacked    FLEXIBLAS set to the backend that stack.sh writes, which puts the library in
+#              front of the selected backend, once for each mode
+#   named      the stacked backend under a name in a configuration file
 #   preload    the library preloaded in front of the selected backend, once for each mode
 #
 # The first two show that the checks pass on another BLAS. For the others the dynamic
-# linker reports where each routine came from (LD_DEBUG=bindings), and the run fails when a
-# routine of this library came from another file. check.py repeats the checks from NumPy
-# and SciPy when PYTHON imports both, and timing.py prints the times of a few calls in the
-# four arrangements other than `named`.
+# linker reports where each routine came from (LD_DEBUG=bindings). The run fails when a
+# routine of this library came from another file, and when a routine that the library lacks
+# came from another file than the one that serves the selected backend. check.py repeats
+# the checks from NumPy and SciPy when PYTHON imports both, and timing.py prints the times
+# of a few calls in the four arrangements other than `named`.
 #
 # Environment: CC (gcc), CFLAGS, FLEXIBLAS_CFLAGS, FLEXIBLAS_LIBS and FLEXIBLAS_LIBDIR (from
-# pkg-config), REFERENCE_BACKEND (NETLIB), and PYTHON (python3; an empty value skips NumPy
-# and SciPy).
+# pkg-config), FLEXIBLAS_UNDER (the file of the selected backend; by default the file
+# libflexiblas_NAME.so in the directory `flexiblas` of FLEXIBLAS_LIBDIR, with NAME the name
+# of that backend in lower case), REFERENCE_BACKEND (NETLIB), and PYTHON (python3; an empty
+# value skips NumPy and SciPy).
 
 set -euo pipefail
 
@@ -39,6 +43,8 @@ MODES=(plain comp repro)
 FORTRAN_NAMES=(ddot_ dnrm2_ dasum_ daxpy_ dscal_ dgemv_ dgemm_ dsyrk_)
 C_NAMES=(cblas_ddot cblas_dnrm2 cblas_dasum cblas_daxpy cblas_dscal cblas_dgemv
   cblas_dgemm cblas_dsyrk)
+# Routines that check.c calls and the library lacks.
+OTHER_NAMES=(dtrsm_ dcopy_)
 # What NumPy calls for its products, and what the wrappers of SciPy call in check.py.
 NUMPY_NAMES=(cblas_ddot cblas_dgemv cblas_dgemm cblas_dsyrk)
 SCIPY_NAMES=(ddot_ dnrm2_ dasum_ daxpy_ dscal_ dgemm_ dsyrk_)
@@ -79,16 +85,6 @@ CHECK="${WORK}/check"
   >"${WORK}/check.build.log" 2>&1 ||
   die "check.c did not build, see ${WORK}/check.build.log"
 
-# The configuration file that gives the library a name.
-CONFIG="${WORK}/flexiblasrc"
-printf '[RGSAFEMATH]\nlibrary = %s\n' "${SHARED}" >"${CONFIG}"
-
-SELECTED_ENV=()
-REFERENCE_ENV=("FLEXIBLAS=${REFERENCE_BACKEND}")
-BACKEND_ENV=("FLEXIBLAS=${SHARED}")
-NAMED_ENV=("FLEXIBLAS_CONFIG=${CONFIG}" "FLEXIBLAS=RGSAFEMATH")
-PRELOAD_ENV=("LD_PRELOAD=${SHARED}")
-
 # The value of one tab-separated field of an output file.
 field() {
   sed -n "s/^$1\t//p" "$2" | head -n 1 | tr '\t' ' '
@@ -113,12 +109,12 @@ run_check() {
   echo "ok ${name} ${mode}: $(field answer "${out}")"
 }
 
-# Runs a checker under LD_DEBUG=bindings and keeps the lines that bind a name to this
-# library, and those of the two routines that the library lacks. The arguments are those of
-# run_check without the library and the mode.
+# Runs a checker under LD_DEBUG=bindings in the mode `plain`. It keeps the lines that bind a
+# name to this library, and those of the routines that the library lacks. The arguments are
+# those of run_check without the mode.
 trace() {
-  local name="$1"
-  shift
+  local name="$1" library="$2"
+  shift 2
   local -a command=()
   while [[ "$1" != "--" ]]; do
     command+=("$1")
@@ -127,13 +123,17 @@ trace() {
   shift
   local raw="${RUNS}/${name}.bindings" out="${RUNS}/${name}.traced.out"
   env "$@" RGSAFEMATH_BLAS=plain LD_DEBUG=bindings LD_DEBUG_OUTPUT="${raw}" \
-    "${command[@]}" "${SHARED}" plain >"${out}" 2>&1 ||
+    "${command[@]}" "${library}" plain >"${out}" 2>&1 ||
     die "${name}: the traced run failed, see ${out}"
-  local all="${RUNS}/${name}.every-binding"
+  local all="${RUNS}/${name}.every-binding" others
+  others="$(
+    IFS='|'
+    echo "${OTHER_NAMES[*]}"
+  )"
   cat "${raw}".* >"${all}"
   grep -E "to [^ ]*librgsafemath_blas\.so \[0\]: normal symbol" "${all}" \
     >"${RUNS}/${name}.here" || true
-  grep -E "normal symbol .(dtrsm_|dcopy_)." "${all}" >"${RUNS}/${name}.others" || true
+  grep -E "normal symbol .(${others})." "${all}" >"${RUNS}/${name}.others" || true
   rm -f "${raw}".* "${all}"
 }
 
@@ -159,51 +159,96 @@ require_bound() {
   done
 }
 
-# The files that served a routine which this library lacks.
-servers() {
-  grep -E "symbol .$2.\$" "${RUNS}/$1.others" | sed -E 's/.* to ([^ ]+) \[0\]: .*/\1/' |
-    xargs -r -n 1 basename | sort -u | tr '\n' ' '
+# The file that answered a lookup in one run: the run, the file that asked, and the name.
+# A line of the dynamic linker reads
+#   PID: binding file ASKING [0] to ANSWERING [0]: normal symbol `NAME'
+answered() {
+  awk -v asking="$(basename "$2")" -v name="\`$3'" '
+    $2 == "binding" && $3 == "file" && $6 == "to" && $11 == name {
+      count = split($4, from, "/")
+      if (from[count] != asking) next
+      count = split($7, to, "/")
+      print to[count]
+    }' "${RUNS}/$1.others" | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+
+# Fails unless each routine that the library lacks came, in one run, from the file that
+# serves the selected backend: the run, and the file that asks in that run.
+require_selected_server() {
+  local name="$1" asking="$2" routine want got
+  for routine in "${OTHER_NAMES[@]}"; do
+    want="$(answered selected "${FLEXIBLAS_UNDER}" "${routine}")"
+    got="$(answered "${name}" "${asking}" "${routine}")"
+    [[ -n "${want}" ]] ||
+      die "selected: no lookup of ${routine} from ${FLEXIBLAS_UNDER}, see ${RUNS}/selected.others"
+    [[ "${got}" == "${want}" ]] ||
+      die "${name}: ${routine} came from '${got}', and the selected backend takes it from '${want}'"
+    echo "   ${routine} from ${got}, as in the selected backend"
+  done
 }
 
 echo "flexiblas $(pkg-config --modversion flexiblas 2>/dev/null || echo unknown)"
 
+SELECTED_ENV=()
+REFERENCE_ENV=("FLEXIBLAS=${REFERENCE_BACKEND}")
+PRELOAD_ENV=("LD_PRELOAD=${SHARED}")
+
 # The checks on another BLAS.
-run_check selected - plain "${CHECK}" -- "${SELECTED_ENV[@]}"
-echo "   selected backend: $(field backend "${RUNS}/selected.plain.out")"
+run_check selected - plain "${CHECK}" -- ${SELECTED_ENV[@]+"${SELECTED_ENV[@]}"}
+SELECTED_NAME="$(field backend "${RUNS}/selected.plain.out")"
+echo "   selected backend: ${SELECTED_NAME}"
 run_check reference - plain "${CHECK}" -- "${REFERENCE_ENV[@]}"
 
-# The library as the backend.
+# The backend that puts the library in front of the selected one, and the configuration
+# file that gives it a name.
+if [[ -z "${FLEXIBLAS_UNDER:-}" ]]; then
+  [[ -n "${FLEXIBLAS_LIBDIR}" ]] ||
+    die "FLEXIBLAS_LIBDIR is empty; set FLEXIBLAS_UNDER to the file of the backend ${SELECTED_NAME}"
+  FLEXIBLAS_UNDER="${FLEXIBLAS_LIBDIR}/flexiblas/libflexiblas_${SELECTED_NAME,,}.so"
+fi
+[[ -f "${FLEXIBLAS_UNDER}" ]] ||
+  die "no file at ${FLEXIBLAS_UNDER}; set FLEXIBLAS_UNDER to the file of the backend ${SELECTED_NAME}"
+STACKED="${WORK}/libflexiblas_rgsafemath_stacked.so"
+CC="${CC}" "${HERE}/stack.sh" "${SHARED}" "${FLEXIBLAS_UNDER}" "${STACKED}" \
+  >"${WORK}/stack.log" 2>&1 || die "stack.sh failed, see ${WORK}/stack.log"
+echo "   stacked on: ${FLEXIBLAS_UNDER}"
+CONFIG="${WORK}/flexiblasrc"
+printf '[RGSAFEMATH]\nlibrary = %s\n' "${STACKED}" >"${CONFIG}"
+STACKED_ENV=("FLEXIBLAS=${STACKED}")
+NAMED_ENV=("FLEXIBLAS_CONFIG=${CONFIG}" "FLEXIBLAS=RGSAFEMATH")
+
+# The library in a backend.
 for mode in "${MODES[@]}"; do
-  run_check backend "${SHARED}" "${mode}" "${CHECK}" -- "${BACKEND_ENV[@]}"
+  run_check stacked "${SHARED}" "${mode}" "${CHECK}" -- "${STACKED_ENV[@]}"
 done
-echo "   backend name: $(field backend "${RUNS}/backend.plain.out")"
-echo "   library: $(field library "${RUNS}/backend.plain.out")"
+echo "   backend name: $(field backend "${RUNS}/stacked.plain.out")"
+echo "   library: $(field library "${RUNS}/stacked.plain.out")"
 run_check named "${SHARED}" plain "${CHECK}" -- "${NAMED_ENV[@]}"
 echo "   backend name: $(field backend "${RUNS}/named.plain.out")"
-trace backend "${CHECK}" -- "${BACKEND_ENV[@]}"
-require_bound backend "${FORTRAN_NAMES[@]}"
-echo "ok backend: FlexiBLAS took ${#FORTRAN_NAMES[@]} Fortran names and" \
-  "$(bound backend "${C_NAMES[@]}") of ${#C_NAMES[@]} C names from the library"
-echo "   dtrsm_ from: $(servers backend dtrsm_)"
-echo "   dcopy_ from: $(servers backend dcopy_)"
+trace selected - "${CHECK}" -- ${SELECTED_ENV[@]+"${SELECTED_ENV[@]}"}
+trace stacked "${SHARED}" "${CHECK}" -- "${STACKED_ENV[@]}"
+require_bound stacked "${FORTRAN_NAMES[@]}"
+echo "ok stacked: FlexiBLAS took ${#FORTRAN_NAMES[@]} Fortran names and" \
+  "$(bound stacked "${C_NAMES[@]}") of ${#C_NAMES[@]} C names from the library"
+require_selected_server stacked "${STACKED}"
 
 # The library in front of the selected backend.
 for mode in "${MODES[@]}"; do
   run_check preload "${SHARED}" "${mode}" "${CHECK}" -- "${PRELOAD_ENV[@]}"
 done
 echo "   backend name: $(field backend "${RUNS}/preload.plain.out")"
-trace preload "${CHECK}" -- "${PRELOAD_ENV[@]}"
+trace preload "${SHARED}" "${CHECK}" -- "${PRELOAD_ENV[@]}"
 require_bound preload "${FORTRAN_NAMES[@]}" "${C_NAMES[@]}"
 echo "ok preload: the program took ${#FORTRAN_NAMES[@]} Fortran names and ${#C_NAMES[@]} C" \
   "names from the library"
-echo "   dtrsm_ from: $(servers preload dtrsm_)"
+require_selected_server preload "${FLEXIBLAS_UNDER}"
 
 # A wrong argument. The error routine that receives the report may stop the program.
-for arrangement in backend preload; do
+for arrangement in stacked preload; do
   out="${RUNS}/${arrangement}.error.out"
   status=0
-  if [[ "${arrangement}" == "backend" ]]; then
-    env "${BACKEND_ENV[@]}" "${CHECK}" "${SHARED}" error >"${out}" 2>&1 || status=$?
+  if [[ "${arrangement}" == "stacked" ]]; then
+    env "${STACKED_ENV[@]}" "${CHECK}" "${SHARED}" error >"${out}" 2>&1 || status=$?
   else
     env "${PRELOAD_ENV[@]}" "${CHECK}" "${SHARED}" error >"${out}" 2>&1 || status=$?
   fi
@@ -223,16 +268,17 @@ if [[ -z "${PYTHON}" ]]; then
 elif ! "${PYTHON}" -c "import numpy, scipy" >/dev/null 2>&1; then
   echo "skipped NumPy and SciPy: ${PYTHON} does not import them"
 else
-  run_check numpy-selected - plain "${PYTHON}" "${HERE}/check.py" -- "${SELECTED_ENV[@]}"
+  run_check numpy-selected - plain "${PYTHON}" "${HERE}/check.py" -- \
+    ${SELECTED_ENV[@]+"${SELECTED_ENV[@]}"}
   for mode in plain comp; do
-    run_check numpy-backend "${SHARED}" "${mode}" "${PYTHON}" "${HERE}/check.py" -- \
-      "${BACKEND_ENV[@]}"
+    run_check numpy-stacked "${SHARED}" "${mode}" "${PYTHON}" "${HERE}/check.py" -- \
+      "${STACKED_ENV[@]}"
     run_check numpy-preload "${SHARED}" "${mode}" "${PYTHON}" "${HERE}/check.py" -- \
       "${PRELOAD_ENV[@]}"
   done
-  echo "   numpy $(field numpy "${RUNS}/numpy-backend.plain.out")," \
-    "scipy $(field scipy "${RUNS}/numpy-backend.plain.out")"
-  trace numpy-preload "${PYTHON}" "${HERE}/check.py" -- "${PRELOAD_ENV[@]}"
+  echo "   numpy $(field numpy "${RUNS}/numpy-stacked.plain.out")," \
+    "scipy $(field scipy "${RUNS}/numpy-stacked.plain.out")"
+  trace numpy-preload "${SHARED}" "${PYTHON}" "${HERE}/check.py" -- "${PRELOAD_ENV[@]}"
   require_bound numpy-preload "${NUMPY_NAMES[@]}" "${SCIPY_NAMES[@]}"
   echo "ok numpy-preload: NumPy took ${#NUMPY_NAMES[@]} C names and SciPy" \
     "${#SCIPY_NAMES[@]} Fortran names from the library"
@@ -247,9 +293,9 @@ else
       "${PYTHON}" "${HERE}/timing.py" "${label}" >>"${TIMING}" ||
       die "the timing of ${label} failed"
   }
-  time_calls selected "${SELECTED_ENV[@]}"
+  time_calls selected ${SELECTED_ENV[@]+"${SELECTED_ENV[@]}"}
   time_calls reference "${REFERENCE_ENV[@]}"
-  time_calls backend "${BACKEND_ENV[@]}"
+  time_calls stacked "${STACKED_ENV[@]}"
   time_calls preload "${PRELOAD_ENV[@]}"
   echo "times of one call in nanoseconds, one thread:"
   awk -F'\t' '
@@ -262,11 +308,11 @@ else
       time[key, $1] = $4
     }
     END {
-      print "call\tn\tselected\treference\tbackend\tpreload"
+      print "call\tn\tselected\treference\tstacked\tpreload"
       for (i = 1; i <= count; ++i) {
         key = order[i]
         printf "%s\t%s\t%s\t%s\t%s\n", key, time[key, "selected"], time[key, "reference"],
-          time[key, "backend"], time[key, "preload"]
+          time[key, "stacked"], time[key, "preload"]
       }
     }' "${TIMING}"
 fi

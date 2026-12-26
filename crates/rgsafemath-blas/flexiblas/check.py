@@ -5,7 +5,7 @@
     python3 check.py LIBRARY MODE
 
 LIBRARY is the path of librgsafemath_blas.so when the run expects that library in the
-process, as the backend of FlexiBLAS or as a preload, and "-" otherwise. MODE is the value
+process, in a backend of FlexiBLAS or as a preload, and "-" otherwise. MODE is the value
 of RGSAFEMATH_BLAS in the run.
 
 The operands hold small integers, so every order of the additions gives the same result,

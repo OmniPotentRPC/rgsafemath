@@ -12,6 +12,28 @@ project(
   ],
 )
 
+inc = include_directories('include')
+rgsafemath_scalar_dep = declare_dependency(
+  include_directories: inc,
+  version: meson.project_version(),
+)
+meson.override_dependency('rgsafemath_scalar', rgsafemath_scalar_dep)
+if not meson.is_subproject()
+  install_headers('include/rgsafemath_scalar.hpp')
+endif
+if get_option('build_tests')
+  scalar_test = executable(
+    'scalar_exp_test',
+    files('tests/scalar_exp_test.cpp'),
+    cpp_args: meson.get_compiler('cpp').get_supported_arguments('-O3', '-ffp-contract=fast'),
+    dependencies: rgsafemath_scalar_dep,
+  )
+  test('scalar_exp', scalar_test)
+endif
+if get_option('scalar_only')
+  subdir_done()
+endif
+
 py = import('python').find_installation('python3')
 cc = meson.get_compiler('c')
 cpp = meson.get_compiler('cpp')
@@ -90,8 +112,6 @@ rgsafemath_built_h = custom_target(
   ],
   build_by_default: true,
 )
-
-inc = include_directories('include')
 
 rgsafemath_dep = declare_dependency(
   include_directories: inc,

@@ -28,29 +28,11 @@
 #include <emmintrin.h>
 #endif
 
-// Prevent implicit FP contraction in inline EFT helpers without leaking a
-// file-scope pragma into consumer translation units and without attaching
-// GCC's optimize("fp-contract=off") attribute (which blocks inlining into -O3
-// callers). GCC and Clang both honor a zero-instruction SIMD register barrier.
-// On Clang 18, `#pragma clang fp contract(off)` does not override
-// -ffp-contract=fast, so the barrier is used on Clang as well.
+#include "rgsafemath_scalar.hpp"
+
 namespace rgsafemath {
 
 namespace detail {
-static inline double round_barrier(double x) noexcept {
-#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
-    __asm__ volatile("" : "+x"(x));
-    return x;
-#elif defined(__GNUC__) && defined(__aarch64__)
-    __asm__ volatile("" : "+w"(x));
-    return x;
-#elif defined(__GNUC__)
-    volatile double v = x;
-    return v;
-#else
-    return x;
-#endif
-}
 
 #if defined(__x86_64__) && defined(__GNUC__)
 /// `vaddsd` with `a` as the first source. A commuted add selects the other NaN.

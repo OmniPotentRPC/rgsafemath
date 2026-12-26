@@ -56,7 +56,7 @@
         font-size="64" font-weight="750" letter-spacing="-1.6"><tspan fill="#FBBF24">rg</tspan><tspan fill="#F8FAFC">safemath</tspan></text>
   <rect x="595" y="108" width="96" height="34" rx="17" fill="#312E81" stroke="#FBBF24" stroke-width="1.2"/>
   <text x="643" y="131" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
-        font-size="16" font-weight="700" fill="#FDE68A">v0.13.0</text>
+        font-size="16" font-weight="700" fill="#FDE68A">v0.13.1</text>
 
   <text x="236" y="196" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
         font-size="24" font-weight="600" fill="#C7D2FE">Certified IEEE-754 Numerical Kernels &amp; Q16.112 Modular GEMM</text>

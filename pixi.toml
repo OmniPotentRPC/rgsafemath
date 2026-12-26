@@ -1,6 +1,6 @@
 [workspace]
 name = "rgsafemath"
-version = "0.13.0"
+version = "0.13.1"
 description = "Certified compensated floating-point, Ozaki-II GEMM, and Sollya elementary kernels"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 channels = ["conda-forge"]

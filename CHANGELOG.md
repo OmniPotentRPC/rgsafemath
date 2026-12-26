@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-25
+
 ### Added
 - `erfcx_deriv_certified(x)` is the derivative of `erfcx` as a function of `x` alone.
   One rational function takes the place of `2 x erfcx(x) - 2/sqrt(pi)`, whose terms cancel.
@@ -194,6 +196,18 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 
 ### Fixed
+- The crates.io publish workflow gives `id-token: write` to the publish job alone.
+  The workflow itself keeps read access.
+- On Linux the Meson and CMake builds keep only the `rgsafemath_` functions
+  global in the static archive.
+  Darwin and Windows leave that archive unchanged.
+  The Rust standard-library symbols in the Linux archive no longer collide
+  with another Rust archive.
+- The Fortran test stores each compensated result before it checks an infinity
+  or a large sum.
+  The Meson Fortran build accepts that test with warnings as errors.
+- The `simd128` sums, dots and matrix-vector products return the finite result when a running sum overflows.
+  They returned NaN for terms whose exact sum is finite.
 - `Interval::widen` encloses the exact result of one operation also when that result underflowed or overflowed.
   `widen(1e-200 * 1e-200)` was `[0, 0]` and is `[0, 5e-324]`.
   `widen(f64::MAX + f64::MAX)` was `[inf, inf]` and is `[f64::MAX, inf]`.

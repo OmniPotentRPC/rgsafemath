@@ -6,7 +6,7 @@ program test_rgsafemath
   use rgsafemath
   implicit none
 
-  real(wp) :: xs(4), ys(4), cs(4), val, bnd, r, p1, p2, sp, cp
+  real(wp) :: xs(4), ys(4), val, bnd, r, p1, p2, sp, cp
   real(wp) :: v_in(9), v_out1(9), v_out2(9), sh_v, sh_e, gc, gs, gr, q1, q2
   real(wp) :: r_sum, r_dot, f_sum, fab1, fab2
   real(wp) :: cheb_c(2)
@@ -45,20 +45,30 @@ program test_rgsafemath
 
   ! An infinite term gives the infinity of plain arithmetic.
   xs(2) = ieee_value(1.0_wp, ieee_negative_inf)
-  cs = [sum2(xs), dot2(xs, ys), sum_k(xs, 3), dot_k(xs, ys, 3)]
-  if (any(ieee_is_nan(cs)) .or. any(cs(1:2) > -huge(1.0_wp))) then
+  f_sum = sum2(xs)
+  r_dot = dot2(xs, ys)
+  fab1 = dot_k(xs, ys, 3)
+  fab2 = sum_k(xs, 3)
+  if (f_sum > -huge(1.0_wp) .or. ieee_is_nan(f_sum) .or. &
+      r_dot > -huge(1.0_wp) .or. ieee_is_nan(r_dot) .or. &
+      ieee_is_nan(fab1) .or. ieee_is_nan(fab2)) then
     error stop "a compensated sum lost an infinity"
   end if
 
   ! The error of the last addition overflows, and the sum does not.
   xs(1:2) = [-3.5594711432566133e307_wp, huge(1.0_wp)]
-  ys(1:2) = 1.0_wp
-  cs = [sum2(xs(1:2)), dot2(xs(1:2), ys(1:2)), sum_k(xs(1:2), 3), dot_k(xs(1:2), ys(1:2), 3)]
-  if (.not. all(abs(cs - 1.4417460205366545e308_wp) <= 0.0_wp)) then
+  f_sum = xs(1) + xs(2)
+  r_sum = sum2(xs(1:2))
+  r_dot = dot2(xs(1:2), [1.0_wp, 1.0_wp])
+  fab1 = sum_k(xs(1:2), 3)
+  fab2 = dot_k(xs(1:2), [1.0_wp, 1.0_wp], 3)
+  if (transfer(r_sum, nan_bits) /= transfer(f_sum, nan_bits) .or. &
+      transfer(r_dot, nan_bits) /= transfer(f_sum, nan_bits) .or. &
+      transfer(fab1, nan_bits) /= transfer(f_sum, nan_bits) .or. &
+      transfer(fab2, nan_bits) /= transfer(f_sum, nan_bits)) then
     error stop "a compensated sum of large numbers failed"
   end if
   xs(1:2) = [1.0e16_wp, 1.0_wp]
-  ys(1:2) = [1.0_wp, 3.0_wp]
 
   call ozaki2_dot(xs, ys, val, bnd, ierr)
   if (ierr /= 0 .or. abs(val - 7.0_wp) > bnd) then

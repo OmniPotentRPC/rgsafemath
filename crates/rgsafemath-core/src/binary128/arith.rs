@@ -1004,7 +1004,7 @@ pub(super) unsafe fn dot_ptr(
     start: Option<Binary128>,
 ) -> Option<Binary128> {
     let n = x.len();
-    let mut acc = match start {
+    let acc = match start {
         Some(value) if value.lo == 0 && value.hi == 0 => None,
         Some(value) => Some(acc_from(value)?),
         None => None,
@@ -1016,15 +1016,18 @@ pub(super) unsafe fn dot_ptr(
         });
     }
     let mut idx = 0usize;
-    if acc.is_none() {
-        let first = mul_pos(x[0], unsafe { load_at(y, 0, stride) })?;
-        acc = Some(round_prod(first)?);
-        if n == 1 {
-            return Some(pack_acc(acc.unwrap()));
+    let mut acc = match acc {
+        Some(value) => value,
+        None => {
+            let first = mul_pos(x[0], unsafe { load_at(y, 0, stride) })?;
+            let value = round_prod(first)?;
+            if n == 1 {
+                return Some(pack_acc(value));
+            }
+            idx = 1;
+            value
         }
-        idx = 1;
-    }
-    let mut acc = acc.unwrap();
+    };
     let mut prod = mul_pos(x[idx], unsafe { load_at(y, idx, stride) })?;
     let mut prod_i = idx;
     idx += 1;

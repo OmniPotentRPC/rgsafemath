@@ -32,7 +32,10 @@ jobs:
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: stackhands/.github/.github/actions/scripts@77b2459c70fae932514bb7d581046b78b79a94bc # main
+        with:
+          repository: stackhands/.github
+          commit: 77b2459c70fae932514bb7d581046b78b79a94bc
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -43,7 +46,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          bash scripts/set-version.sh --check
+          pipx run "$RUNNER_TEMP/shared/tools/release/prepare.py" --check
           ver="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
           if [ -n "${TAG}" ] && [ "${TAG}" != "v${ver}" ]; then
             echo "::error::tag ${TAG} does not match v${ver}"

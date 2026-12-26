@@ -40,7 +40,10 @@ jobs:
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: stackhands/.github/.github/actions/scripts@77b2459c70fae932514bb7d581046b78b79a94bc # main
+        with:
+          repository: stackhands/.github
+          commit: 77b2459c70fae932514bb7d581046b78b79a94bc
       - name: Compare the tag with Cargo.toml and pyproject.toml
         id: check
         shell: bash
@@ -50,7 +53,7 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
-          bash scripts/set-version.sh --check
+          pipx run "$RUNNER_TEMP/shared/tools/release/prepare.py" --check
           tag="${DISPATCH_TAG}"
           if [ -z "${tag}" ] && [ "${REF_TYPE}" = tag ]; then
             tag="${REF_NAME}"
@@ -407,6 +410,9 @@ jobs:
         with:
           skip-existing: true
           password: ${{ secrets.PYPI_API_TOKEN }}
+      - uses: stackhands/.github/.github/actions/verify-pypi@77b2459c70fae932514bb7d581046b78b79a94bc # main
+        with:
+          path: dist
 
   crates-io:
     name: Publish to crates.io
@@ -443,26 +449,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      actions: read
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: stackhands/.github/.github/actions/release@77b2459c70fae932514bb7d581046b78b79a94bc # main
         with:
-          pattern: cabi-*
-          path: artifacts
-          merge-multiple: true
-      - name: Create the release with the C ABI archives
-        shell: bash
-        working-directory: artifacts
-        env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.versions.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if gh release view "${TAG}" > /dev/null 2>&1; then
-            echo "The release ${TAG} exists, and its archives stay as they are."
-            exit 0
-          fi
-          sha256sum *.tar.gz | sort -k2 > SHA256SUMS.txt
-          gh release create "${TAG}" --verify-tag --generate-notes *.tar.gz SHA256SUMS.txt
+          tag: ${{ needs.versions.outputs.tag }}
+          artifacts: "cabi-*"

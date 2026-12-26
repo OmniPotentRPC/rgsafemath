@@ -1,7 +1,5 @@
 PROJECT_NAME           = "rgsafemath"
-# [[[cog import rgsafemath_version as v; cog.outl(f"PROJECT_NUMBER         = {v.VERSION}")]]]
 PROJECT_NUMBER         = 0.14.0
-# [[[end]]]
 PROJECT_BRIEF          = "Certified IEEE-754 numerical kernels, zero-FP64-loop Q16.112 Ozaki-II CRT GEMM/Cholesky, Kahan/SIAM guards, and rank-invariant ReproAcc"
 OUTPUT_DIRECTORY       = _build/doxygen
 INPUT                  = ../include

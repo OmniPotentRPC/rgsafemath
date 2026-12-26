@@ -228,7 +228,7 @@ fn isqrt_seed(n: U256) -> Option<u128> {
 }
 
 fn scale_seed(s: u64, sh: u32) -> Option<u128> {
-    if sh % 2 == 0 {
+    if sh.is_multiple_of(2) {
         fit_shl(u128::from(s), sh / 2)
     } else {
         fit_shl(mul_sqrt2(s), (sh - 1) / 2)

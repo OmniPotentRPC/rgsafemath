@@ -1,8 +1,6 @@
 [workspace]
 name = "rgsafemath"
-# [[[cog import rgsafemath_version as v; cog.outl(f'version = "{v.VERSION}"')]]]
 version = "0.14.0"
-# [[[end]]]
 description = "Certified compensated floating-point, Ozaki-II GEMM, and Sollya elementary kernels"
 authors = ["Rohit Goswami <rgoswami@ieee.org>"]
 channels = ["conda-forge"]
@@ -18,18 +16,31 @@ numpy = ">=1.26"
 maturin = ">=1.7"
 pytest = ">=8.0"
 
+[feature.docs]
+platforms = ["linux-64", "osx-arm64", "osx-64"]
+
 [feature.docs.dependencies]
-sphinx = ">=8.0"
-shibuya = ">=2025.0"
-sphinx-copybutton = ">=0.5"
-sphinx-design = ">=0.6"
-sphinx-sitemap = ">=2.6"
-sphinxcontrib-bibtex = ">=2.6"
+rust = ">=1.89"
+python = ">=3.12"
+emacs = ">=29"
 doxygen = ">=1.10"
+graphviz = "*"
+
+[feature.docs.pypi-dependencies]
+meerkat-stats = { git = "https://github.com/TurtleTech-ehf/meerkat.git", rev = "35ad3c2105af23c9180aa40904c38bb6c639c4ac", extras = ["site"] }
+sphinxcontrib-bibtex = ">=2.6, <3"
+sphinx-ookcite = { git = "https://github.com/TurtleTech-ehf/ookcite-ssg", tag = "v0.2.6", subdirectory = "packages/sphinx-ookcite" }
+ford = ">=7.0"
+
+[feature.docs.tasks]
+doxygen = "(cd docs && mkdir -p _build/doxygen && doxygen Doxyfile)"
+ford = "(cd docs && ford ford.md)"
+rustdoc = "cargo doc --workspace --no-deps"
+docbld = { cmd = "sphinx-build -W --keep-going -b html docs/source docs/build", depends-on = ["doxygen", "ford", "rustdoc"] }
 
 [environments]
 default = { solve-group = "default" }
-docs = { features = ["docs"], solve-group = "default" }
+docs = { features = ["docs"], no-default-feature = true }
 
 [tasks]
 test-rust = "cargo test --workspace"
@@ -42,7 +53,5 @@ check-wasm = "bash scripts/fresh_wasm.sh"
 test-python = { cmd = "pytest tests/python", depends-on = ["build-python"] }
 snapper-check = { cmd = "bash -lc 'set -euo pipefail; S=$(command -v snapper || command -v snapper-fmt); mapfile -t f < <(find docs/orgmode -type f -name \"*.org\" | sort); \"$S\" --check --config .snapperrc.toml --format org \"${f[@]}\"'", description = "Semantic line-break check on docs/orgmode" }
 snapper-fix = { cmd = "bash -lc 'set -euo pipefail; S=$(command -v snapper || command -v snapper-fmt); mapfile -t f < <(find docs/orgmode -type f -name \"*.org\" | sort); \"$S\" --in-place --config .snapperrc.toml --format org \"${f[@]}\"'", description = "Apply semantic line breaks to docs/orgmode" }
-docs-export = "emacs --batch -l docs/export.el"
-docs = { cmd = "sphinx-build -b html -c docs docs/source docs/_build/html", depends-on = ["docs-export"] }
-version-check = "bash scripts/set-version.sh --check"
+version-check = "uv run -q https://raw.githubusercontent.com/stackhands/.github/77b2459c70fae932514bb7d581046b78b79a94bc/tools/release/prepare.py --check"
 fmt-check = "cargo fmt --all -- --check"

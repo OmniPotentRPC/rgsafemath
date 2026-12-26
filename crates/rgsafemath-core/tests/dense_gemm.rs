@@ -780,9 +780,9 @@ fn a_tuning_of_any_size_is_valid() {
                 let kept = raw.normalized();
                 assert!(
                     (1..=GemmTuning::LIMIT).contains(&kept.kc)
-                        && kept.mc % 24 == 0
+                        && kept.mc.is_multiple_of(24)
                         && (24..GemmTuning::LIMIT + 24).contains(&kept.mc)
-                        && kept.nc % 8 == 0
+                        && kept.nc.is_multiple_of(8)
                         && (8..GemmTuning::LIMIT + 8).contains(&kept.nc),
                     "{raw:?} is normalized to {kept:?}"
                 );

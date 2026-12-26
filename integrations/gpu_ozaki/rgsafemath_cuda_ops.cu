@@ -23,9 +23,6 @@
 
 namespace {
 
-// Threads per block of sum2 and dot2. Their results depend on it.
-static constexpr int kReproBlock = 256;
-
 // ---------------------------------------------------------------------------
 // Exact sums and dot products, rounded once
 //
@@ -266,38 +263,30 @@ __device__ __forceinline__ void merge_warp(ExactSum &a) {
     }
 }
 
-// Leaves the sum over a block of kExactBlock threads in thread 0. The threads of a
-// warp hold the same sum, so each digit of it comes from one of them.
+// Adds b and leaves the carries where they are.
+__device__ __forceinline__ void add_sum(ExactSum &a, const ExactSum &b) {
+    a.flags |= b.flags;
+    if (b.lo < b.hi) cover(a, b.lo, b.hi);
+    for (int i = b.lo; i < b.hi; ++i) a.digit[i] += b.digit[i];
+}
+
+// Leaves the sum over a block of kExactBlock threads in thread 0. The threads of a warp
+// hold the same sum, and together they copy it to shared memory.
 static constexpr int kExactBlock = 256;
-static_assert(kExactBlock >= kDigits, "one thread clears one digit");
 
 __device__ __forceinline__ void merge_block(ExactSum &a) {
-    __shared__ unsigned long long s_digit[kDigits];
-    __shared__ int s_lo;
-    __shared__ int s_hi;
-    __shared__ uint32_t s_flags;
-    const int tid = threadIdx.x;
-    if (tid < kDigits) s_digit[tid] = 0ULL;
-    if (tid == 0) {
-        s_lo = kDigits;
-        s_hi = 0;
-        s_flags = 0u;
+    __shared__ ExactSum s_warp[kExactBlock / 32];
+    const int lane = threadIdx.x % 32;
+    ExactSum &s = s_warp[threadIdx.x / 32];
+    for (int i = a.lo + ((lane - a.lo) & 31); i < a.hi; i += 32) s.digit[i] = a.digit[i];
+    if (lane == 0) {
+        s.lo = a.lo;
+        s.hi = a.hi;
+        s.flags = a.flags;
     }
     __syncthreads();
-    for (int i = (a.lo & ~31) + (tid & 31); i < a.hi; i += 32) {
-        if (i >= a.lo) atomicAdd(&s_digit[i], static_cast<unsigned long long>(a.digit[i]));
-    }
-    if ((tid & 31) == 0) {
-        atomicMin(&s_lo, a.lo);
-        atomicMax(&s_hi, a.hi);
-        atomicOr(&s_flags, a.flags);
-    }
-    __syncthreads();
-    if (tid == 0) {
-        a.lo = s_lo;
-        a.hi = s_hi;
-        a.flags = s_flags;
-        for (int i = a.lo; i < a.hi; ++i) a.digit[i] = static_cast<int64_t>(s_digit[i]);
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < kExactBlock / 32; ++w) add_sum(a, s_warp[w]);
         pass_carries(a);
     }
 }
@@ -412,21 +401,23 @@ __global__ void exact_from_parts_kernel(const ExactSum *partial, int parts, doub
     const ExactSum *p = partial + static_cast<size_t>(blockIdx.x) * parts;
     ExactSum a;
     clear(a);
-    for (int j = threadIdx.x; j < parts; j += blockDim.x) {
-        const int lo = p[j].lo;
-        const int hi = p[j].hi;
-        a.flags |= p[j].flags;
-        if (lo < hi) cover(a, lo, hi);
-        for (int i = lo; i < hi; ++i) a.digit[i] += p[j].digit[i];
-    }
+    for (int j = threadIdx.x; j < parts; j += blockDim.x) add_sum(a, p[j]);
     merge_warp(a);
     merge_block(a);
     if (threadIdx.x == 0) out[blockIdx.x] = round_exact(a);
 }
 
 // ---------------------------------------------------------------------------
-// 106-bit Ogita-Rump-Oishi Sum2 & Dot2 (non-contracted IEEE-754)
+// Sum2 and Dot2 of Ogita, Rump and Oishi
+//
+// These sums are rounded, so their bits depend on the order of the additions. Fewer
+// than 16 terms are added in order. More terms go to 256 lanes, term i to lane i mod
+// 256, and the lanes are merged in pairs, l with l + 128 first and 0 with 1 last. A
+// single sum of more than 1024 terms has up to 256 parts with 256 lanes each, and the
+// parts are merged in order. The number of threads that share the lanes does not matter.
 // ---------------------------------------------------------------------------
+static constexpr int kLanes = 256;
+
 struct Sum2State {
     double s;
     double c;
@@ -469,154 +460,89 @@ __device__ __forceinline__ Sum2State sum2_merge(Sum2State a, Sum2State b) {
     return {t.s, __dadd_rn(a.c, __dadd_rn(t.c, b.c))};
 }
 
-__global__ void sum2_stage1_kernel(const double *x, size_t n, Sum2State *partials) {
-    __shared__ Sum2State s_buf[kReproBlock];
-    Sum2State acc{0.0, 0.0};
-    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < n;
-         i += stride) {
-        acc = sum2_add(acc, x[i]);
+// Adds term i of a sum, or of a dot product.
+template <bool kDot>
+__device__ __forceinline__ Sum2State sum2_step(Sum2State acc, const double *x, const double *y, size_t i) {
+    if constexpr (kDot) {
+        return sum2_add_prod(acc, x[i], y[i]);
+    } else {
+        return sum2_add(acc, x[i]);
     }
-    s_buf[threadIdx.x] = acc;
-    __syncthreads();
-    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
-        if (threadIdx.x < off) {
-            s_buf[threadIdx.x] = sum2_merge(s_buf[threadIdx.x], s_buf[threadIdx.x + off]);
+}
+
+// The merged lanes of a run of kLanes terms from `first` on and of the runs every
+// `stride` terms after it, up to `end`. kWarps warps share the lanes, and the first
+// thread has the result.
+template <bool kDot, int kWarps>
+__device__ __forceinline__ Sum2State sum2_lanes(
+    const double *x, const double *y, size_t first, size_t end, size_t stride) {
+    constexpr int kOwn = kLanes / 32 / kWarps;
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32 % kWarps;
+    Sum2State acc[kOwn] = {};
+    for (size_t i = first + 32 * warp + lane; i < end; i += stride) {
+#pragma unroll
+        for (int j = 0; j < kOwn; ++j) {
+            const size_t k = i + 32 * kWarps * j;
+            if (k < end) acc[j] = sum2_step<kDot>(acc[j], x, y, k);
         }
-        __syncthreads();
     }
-    if (threadIdx.x == 0) {
-        partials[blockIdx.x] = s_buf[0];
+    // Pairs in the same thread, in two warps, and in one warp.
+#pragma unroll
+    for (int off = kOwn / 2; off > 0; off >>= 1) {
+#pragma unroll
+        for (int j = 0; j < off; ++j) acc[j] = sum2_merge(acc[j], acc[j + off]);
     }
-}
-
-__global__ void dot2_stage1_kernel(
-    const double *x, const double *y, size_t n, Sum2State *partials) {
-    __shared__ Sum2State s_buf[kReproBlock];
-    Sum2State acc{0.0, 0.0};
-    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < n;
-         i += stride) {
-        acc = sum2_add_prod(acc, x[i], y[i]);
-    }
-    s_buf[threadIdx.x] = acc;
-    __syncthreads();
-    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
-        if (threadIdx.x < off) {
-            s_buf[threadIdx.x] = sum2_merge(s_buf[threadIdx.x], s_buf[threadIdx.x + off]);
+    Sum2State a = acc[0];
+    if constexpr (kWarps > 1) {
+        __shared__ Sum2State s_buf[kWarps][32];
+        for (int off = kWarps / 2; off > 0; off >>= 1) {
+            if (warp < 2 * off) s_buf[warp][lane] = a;
+            __syncthreads();
+            if (warp < off) a = sum2_merge(a, s_buf[warp + off][lane]);
         }
-        __syncthreads();
     }
-    if (threadIdx.x == 0) {
-        partials[blockIdx.x] = s_buf[0];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const Sum2State b = {__shfl_down_sync(~0u, a.s, off), __shfl_down_sync(~0u, a.c, off)};
+        a = sum2_merge(a, b);
     }
+    return a;
 }
 
-__global__ void sum2_stage2_kernel(const Sum2State *partials, int n_blocks, double *out) {
-    if (threadIdx.x == 0) {
-        Sum2State acc{0.0, 0.0};
-        for (int b = 0; b < n_blocks; ++b) {
-            acc = sum2_merge(acc, partials[b]);
-        }
-        out[0] = __dadd_rn(acc.s, acc.c);
-    }
-}
-
-__device__ void sum2_sequential(const double *x, size_t n, double *out) {
-    Sum2State acc{0.0, 0.0};
-    for (size_t i = 0; i < n; ++i) {
-        acc = sum2_add(acc, x[i]);
-    }
-    out[0] = __dadd_rn(acc.s, acc.c);
-}
-
-__device__ void dot2_sequential(const double *x, const double *y, size_t n, double *out) {
-    Sum2State acc{0.0, 0.0};
-    for (size_t i = 0; i < n; ++i) {
-        acc = sum2_add_prod(acc, x[i], y[i]);
-    }
-    out[0] = __dadd_rn(acc.s, acc.c);
-}
-
-__global__ void sum2_seq_kernel(const double *x, size_t n, double *out) {
-    if (threadIdx.x == 0) {
-        sum2_sequential(x, n, out);
-    }
-}
-
-__global__ void dot2_seq_kernel(const double *x, const double *y, size_t n, double *out) {
-    if (threadIdx.x == 0) {
-        dot2_sequential(x, y, n, out);
-    }
-}
-
-__device__ void block_sum2(const double *x, size_t n, double *out) {
-    __shared__ Sum2State s_buf[kReproBlock];
-    if (n < 16) {
-        if (threadIdx.x == 0) {
-            sum2_sequential(x, n, out);
-        }
-        __syncthreads();
-        return;
-    }
-    Sum2State acc{0.0, 0.0};
-    for (size_t i = static_cast<size_t>(threadIdx.x); i < n; i += static_cast<size_t>(blockDim.x)) {
-        acc = sum2_add(acc, x[i]);
-    }
-    s_buf[threadIdx.x] = acc;
-    __syncthreads();
-    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
-        if (threadIdx.x < off) {
-            s_buf[threadIdx.x] = sum2_merge(s_buf[threadIdx.x], s_buf[threadIdx.x + off]);
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-        out[0] = (n == 0) ? 0.0 : __dadd_rn(s_buf[0].s, s_buf[0].c);
-    }
-    __syncthreads();
-}
-
-__device__ void block_dot2(const double *x, const double *y, size_t n, double *out) {
-    __shared__ Sum2State s_buf[kReproBlock];
-    if (n < 16) {
-        if (threadIdx.x == 0) {
-            dot2_sequential(x, y, n, out);
-        }
-        __syncthreads();
-        return;
-    }
-    Sum2State acc{0.0, 0.0};
-    for (size_t i = static_cast<size_t>(threadIdx.x); i < n; i += static_cast<size_t>(blockDim.x)) {
-        acc = sum2_add_prod(acc, x[i], y[i]);
-    }
-    s_buf[threadIdx.x] = acc;
-    __syncthreads();
-    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
-        if (threadIdx.x < off) {
-            s_buf[threadIdx.x] = sum2_merge(s_buf[threadIdx.x], s_buf[threadIdx.x + off]);
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-        out[0] = (n == 0) ? 0.0 : __dadd_rn(s_buf[0].s, s_buf[0].c);
-    }
-    __syncthreads();
-}
-
-__global__ void sum2_rows_kernel(const double *x, size_t rows, size_t width, double *out) {
-    for (size_t row = static_cast<size_t>(blockIdx.x); row < rows; row += static_cast<size_t>(gridDim.x)) {
-        block_sum2(x + row * width, width, out + row);
-    }
-}
-
-__global__ void dot2_rows_kernel(
+// Sums of rows of fewer than 16 terms by one thread each.
+template <bool kDot>
+__global__ void sum2_short_rows_kernel(
     const double *x, const double *y, size_t rows, size_t width, double *out) {
-    for (size_t row = static_cast<size_t>(blockIdx.x); row < rows; row += static_cast<size_t>(gridDim.x)) {
-        block_dot2(x + row * width, y + row * width, width, out + row);
-    }
+    const size_t row = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    Sum2State acc{0.0, 0.0};
+    for (size_t i = row * width; i < (row + 1) * width; ++i) acc = sum2_step<kDot>(acc, x, y, i);
+    out[row] = __dadd_rn(acc.s, acc.c);
+}
+
+// Sums of longer rows by kWarps warps each.
+template <bool kDot, int kWarps>
+__global__ void sum2_rows_kernel(
+    const double *x, const double *y, size_t rows, size_t width, double *out) {
+    const size_t row = static_cast<size_t>(blockIdx.x) * (blockDim.x / 32 / kWarps) + threadIdx.x / 32 / kWarps;
+    if (row >= rows) return;
+    const Sum2State a = sum2_lanes<kDot, kWarps>(x, y, row * width, (row + 1) * width, kLanes);
+    if (threadIdx.x % (32 * kWarps) == 0) out[row] = __dadd_rn(a.s, a.c);
+}
+
+// The parts of a single sum by one block each.
+template <bool kDot>
+__global__ void sum2_parts_kernel(const double *x, const double *y, size_t n, Sum2State *partial) {
+    const Sum2State a = sum2_lanes<kDot, kLanes / 32>(
+        x, y, static_cast<size_t>(blockIdx.x) * kLanes, n, static_cast<size_t>(gridDim.x) * kLanes);
+    if (threadIdx.x == 0) partial[blockIdx.x] = a;
+}
+
+__global__ void sum2_from_parts_kernel(const Sum2State *partial, int parts, double *out) {
+    Sum2State acc{0.0, 0.0};
+    for (int b = 0; b < parts; ++b) acc = sum2_merge(acc, partial[b]);
+    out[0] = __dadd_rn(acc.s, acc.c);
 }
 
 // ---------------------------------------------------------------------------
@@ -958,25 +884,6 @@ static constexpr size_t kFillThreads = size_t(1) << 17;
 static constexpr size_t kWarpTerms = 256;
 static constexpr size_t kPartTerms = 8192;
 
-static int blocks_for(size_t n) {
-    if (n == 0) {
-        return 1;
-    }
-    const size_t chunk = static_cast<size_t>(kReproBlock) * 4u;
-    size_t b = (n + chunk - 1) / chunk;
-    if (b < 1) {
-        b = 1;
-    }
-    if (b > 256) {
-        b = 256;
-    }
-    return static_cast<int>(b);
-}
-
-static int row_grid(size_t rows) {
-    return static_cast<int>(rows < 65535u ? rows : 65535u);
-}
-
 // The exact sums, or dot products, of `rows` rows of `width` terms.
 template <bool kDot>
 static int launch_exact(const double *x, const double *y, size_t rows, size_t width,
@@ -1012,6 +919,41 @@ static int launch_exact(const double *x, const double *y, size_t rows, size_t wi
     return finish_async_scratch(partial, stream, cudaGetLastError());
 }
 
+// Rows of which one warp each keeps the device busy.
+static constexpr size_t kSum2FillRows = 512;
+
+template <bool kDot>
+static int launch_sum2_rows(const double *x, const double *y, size_t rows, size_t width,
+                            double *out, void *stream_ptr) {
+    if (rows == 0) return 0;
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    if (width < 16) {
+        sum2_short_rows_kernel<kDot><<<(rows + kLanes - 1) / kLanes, kLanes, 0, stream>>>(x, y, rows, width, out);
+    } else if (rows < kSum2FillRows) {
+        sum2_rows_kernel<kDot, kLanes / 32><<<rows, kLanes, 0, stream>>>(x, y, rows, width, out);
+    } else {
+        sum2_rows_kernel<kDot, 1><<<(rows * 32 + kLanes - 1) / kLanes, kLanes, 0, stream>>>(x, y, rows, width, out);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+template <bool kDot>
+static int launch_sum2(const double *x, const double *y, size_t n, double *out, void *stream_ptr) {
+    // The result depends on the number of parts.
+    const int parts = static_cast<int>(std::min<size_t>((n + 1023) / 1024, 256));
+    if (parts <= 1) return launch_sum2_rows<kDot>(x, y, 1, n, out, stream_ptr);
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+    Sum2State *partial = nullptr;
+    const cudaError_t alloc_err = alloc_partials(parts, stream, &partial);
+    if (alloc_err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return static_cast<int>(alloc_err);
+    }
+    sum2_parts_kernel<kDot><<<parts, kLanes, 0, stream>>>(x, y, n, partial);
+    sum2_from_parts_kernel<<<1, 1, 0, stream>>>(partial, parts, out);
+    return finish_async_scratch(partial, stream, cudaGetLastError());
+}
+
 } // namespace
 
 extern "C" {
@@ -1038,56 +980,22 @@ int rgsafemath_cuda_repro_dot_rows_f64(
 
 int rgsafemath_cuda_sum2_f64(
     const double *d_x, size_t n, double *d_out, void *stream_ptr) {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-    if (n < 16) {
-        sum2_seq_kernel<<<1, 1, 0, stream>>>(d_x, n, d_out);
-        return static_cast<int>(cudaGetLastError());
-    }
-    const int blocks = blocks_for(n);
-    Sum2State *partials = nullptr;
-    const cudaError_t alloc_err = alloc_partials(blocks, stream, &partials);
-    if (alloc_err != cudaSuccess) {
-        (void)cudaGetLastError();
-        return static_cast<int>(alloc_err);
-    }
-    sum2_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, n, partials);
-    sum2_stage2_kernel<<<1, 1, 0, stream>>>(partials, blocks, d_out);
-    return finish_async_scratch(partials, stream, cudaGetLastError());
+    return launch_sum2<false>(d_x, nullptr, n, d_out, stream_ptr);
 }
 
 int rgsafemath_cuda_sum2_rows_f64(
     const double *d_x, size_t rows, size_t width, double *d_out, void *stream_ptr) {
-    if (rows == 0) return 0;
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-    sum2_rows_kernel<<<row_grid(rows), kReproBlock, 0, stream>>>(d_x, rows, width, d_out);
-    return static_cast<int>(cudaGetLastError());
+    return launch_sum2_rows<false>(d_x, nullptr, rows, width, d_out, stream_ptr);
 }
 
 int rgsafemath_cuda_dot2_f64(
     const double *d_x, const double *d_y, size_t n, double *d_out, void *stream_ptr) {
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-    if (n < 16) {
-        dot2_seq_kernel<<<1, 1, 0, stream>>>(d_x, d_y, n, d_out);
-        return static_cast<int>(cudaGetLastError());
-    }
-    const int blocks = blocks_for(n);
-    Sum2State *partials = nullptr;
-    const cudaError_t alloc_err = alloc_partials(blocks, stream, &partials);
-    if (alloc_err != cudaSuccess) {
-        (void)cudaGetLastError();
-        return static_cast<int>(alloc_err);
-    }
-    dot2_stage1_kernel<<<blocks, kReproBlock, 0, stream>>>(d_x, d_y, n, partials);
-    sum2_stage2_kernel<<<1, 1, 0, stream>>>(partials, blocks, d_out);
-    return finish_async_scratch(partials, stream, cudaGetLastError());
+    return launch_sum2<true>(d_x, d_y, n, d_out, stream_ptr);
 }
 
 int rgsafemath_cuda_dot2_rows_f64(
     const double *d_x, const double *d_y, size_t rows, size_t width, double *d_out, void *stream_ptr) {
-    if (rows == 0) return 0;
-    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
-    dot2_rows_kernel<<<row_grid(rows), kReproBlock, 0, stream>>>(d_x, d_y, rows, width, d_out);
-    return static_cast<int>(cudaGetLastError());
+    return launch_sum2_rows<true>(d_x, d_y, rows, width, d_out, stream_ptr);
 }
 
 int rgsafemath_cuda_erfcx_f64(

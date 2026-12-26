@@ -16,7 +16,7 @@ use crate::eft::{fma_dispatch, two_prod_fma};
 use crate::elem::{abs_f64, exp_fine_unscaled, pow2_normal, scale_pow2_exact_or_ro};
 use crate::lanes::Lanes;
 use crate::special::{dd_add, dd_mul, dd_sqrt};
-use crate::statistics::ln_fine;
+use crate::statistics::ln_fine_of;
 
 /// What a finite exponent does to a negative base.
 #[derive(Clone, Copy, PartialEq)]
@@ -93,7 +93,7 @@ fn pow_inline(x: f64, y: f64) -> f64 {
             Exponent::Odd => -1.0,
         }
     };
-    let l = ln_fine((ax, 0.0));
+    let l = ln_fine_of(ax);
     // Beyond this the result is infinite or rounds to zero.
     let z = y * l.0;
     if abs_f64(z) > 750.0 {
@@ -146,6 +146,10 @@ fn hypot_inline(x: f64, y: f64) -> f64 {
     };
     let (a, b) = (a * pow2_normal(m), b * pow2_normal(m));
     let (h, h_lo) = dd_sqrt(dd_add(two_prod_fma(a, a), two_prod_fma(b, b)));
+    if m == 0 {
+        // The root is rounded already.
+        return h;
+    }
     scale_pow2_exact_or_ro(h, h_lo, -m)
 }
 

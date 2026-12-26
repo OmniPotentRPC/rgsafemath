@@ -26,7 +26,7 @@ use crate::eft::fma_dispatch;
 use crate::elem::{FRAC_1_PI_HI, FRAC_1_PI_LO, abs_f64, pow2_normal};
 use crate::lanes::{Kernel, Lanes, fast_two_sum, map_slice, two_sum};
 use crate::special::{
-    TINY, dd_div, trig_reduce, trig_series, trig_series_dd, trig_sum, trig_sum_dd, zero_or_within,
+    TINY, dd_ratio, trig_reduce, trig_series, trig_series_dd, trig_sum, trig_sum_dd, zero_or_within,
 };
 
 /// `2^30`, the largest angle of [`half_turns`].
@@ -299,9 +299,9 @@ fn tan_inline(x: f64) -> f64 {
     let sine = trig_sum_dd(0.0, (r, r_lo), series(0));
     let cosine = trig_sum_dd(1.0, (w, w_lo), series(1));
     let (hi, lo) = if t.to_bits() & 1 == 0 {
-        dd_div(sine, cosine)
+        dd_ratio(sine, cosine)
     } else {
-        dd_div((-cosine.0, -cosine.1), sine)
+        dd_ratio((-cosine.0, -cosine.1), sine)
     };
     (hi + lo).negate_by_bit(x, 63)
 }

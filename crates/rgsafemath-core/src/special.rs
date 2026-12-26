@@ -74,6 +74,26 @@ pub(crate) fn dd_div<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
     fast_two_sum(q1, q2)
 }
 
+/// `1 / b` as an unevaluated sum, with one division.
+///
+/// The sum is not normalized, and its relative error is about `2^-104`.
+#[inline(always)]
+pub(crate) fn dd_recip<L: Lanes>(b: (L, L)) -> (L, L) {
+    let one = L::splat(1.0);
+    let r = one / b.0;
+    (r, ((-r).fma(b.0, one) - r * b.1) * r)
+}
+
+/// `a / b` as an unevaluated sum, with one division where [`dd_div`] takes two.
+///
+/// The sum is not normalized, and its relative error is about `2^-103`.
+#[inline(always)]
+pub(crate) fn dd_ratio<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
+    let r = L::splat(1.0) / b.0;
+    let q = a.0 * r;
+    (q, ((-q).fma(b.0, a.0) + (a.1 - q * b.1)) * r)
+}
+
 /// Square root of a positive double-double value.
 #[inline(always)]
 pub(crate) fn dd_sqrt<L: Lanes>(q: (L, L)) -> (L, L) {

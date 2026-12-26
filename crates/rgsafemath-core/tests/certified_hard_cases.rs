@@ -54,6 +54,16 @@ fn evaluate(kernel: &str, x: f64) -> f64 {
         "sinhc" => rg::sinhc_pair_certified(x).0,
         "sinhc_e" => rg::sinhc_pair_certified(x).1,
         "sinpi_certified" => rg::sinpi_certified(x),
+        "acosh_certified" => rg::acosh_certified(x),
+        "asinh_certified" => rg::asinh_certified(x),
+        "atanh_certified" => rg::atanh_certified(x),
+        "cbrt_certified" => rg::cbrt_certified(x),
+        "cos_certified" => rg::cos_certified(x),
+        "cosh_certified" => rg::cosh_certified(x),
+        "sin_certified" => rg::sin_certified(x),
+        "sinh_certified" => rg::sinh_certified(x),
+        "tan_certified" => rg::tan_certified(x),
+        "tanh_certified" => rg::tanh_certified(x),
         _ => panic!("no kernel for the row {kernel}"),
     }
 }
@@ -68,6 +78,11 @@ fn evaluate_slice(kernel: &str, xs: &[f64], out: &mut [f64]) -> bool {
         "phi1_certified" => rg::phi1_certified_slice(xs, out),
         "phi2_certified" => rg::phi2_certified_slice(xs, out),
         "sinpi_certified" => rg::sinpi_certified_slice(xs, out),
+        "cos_certified" => rg::cos_certified_slice(xs, out),
+        "cosh_certified" => rg::cosh_certified_slice(xs, out),
+        "sin_certified" => rg::sin_certified_slice(xs, out),
+        "sinh_certified" => rg::sinh_certified_slice(xs, out),
+        "tanh_certified" => rg::tanh_certified_slice(xs, out),
         _ => return false,
     }
     true

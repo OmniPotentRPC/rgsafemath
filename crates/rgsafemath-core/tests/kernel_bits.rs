@@ -319,6 +319,90 @@ const SCALAR_KERNELS: &[Row] = &[
         &[(1e-300, 1e16), (-3.0, 3.0)],
     ),
     (
+        "sin_certified",
+        rg::sin_certified,
+        Some(rg::sin_certified_slice),
+        &[(-f64::MAX, -1e-300), (1e-300, f64::MAX), (-10.0, 10.0)],
+    ),
+    (
+        "cos_certified",
+        rg::cos_certified,
+        Some(rg::cos_certified_slice),
+        &[(-f64::MAX, -1e-300), (1e-300, f64::MAX), (-10.0, 10.0)],
+    ),
+    (
+        "sincos_certified.0",
+        |x| rg::sincos_certified(x).0,
+        None,
+        &[(1e-300, f64::MAX), (-10.0, 10.0)],
+    ),
+    (
+        "sincos_certified.1",
+        |x| rg::sincos_certified(x).1,
+        None,
+        &[(1e-300, f64::MAX), (-10.0, 10.0)],
+    ),
+    (
+        "tan_certified",
+        rg::tan_certified,
+        None,
+        &[(-f64::MAX, -1e-300), (1e-300, f64::MAX), (-10.0, 10.0)],
+    ),
+    (
+        "sinh_certified",
+        rg::sinh_certified,
+        Some(rg::sinh_certified_slice),
+        &[(-711.0, -1e-300), (1e-300, 711.0), (-2.0, 2.0)],
+    ),
+    (
+        "cosh_certified",
+        rg::cosh_certified,
+        Some(rg::cosh_certified_slice),
+        &[(-711.0, -1e-300), (1e-300, 711.0), (-2.0, 2.0)],
+    ),
+    (
+        "sinhcosh_certified.0",
+        |x| rg::sinhcosh_certified(x).0,
+        None,
+        &[(1e-300, 711.0), (-2.0, 2.0)],
+    ),
+    (
+        "sinhcosh_certified.1",
+        |x| rg::sinhcosh_certified(x).1,
+        None,
+        &[(1e-300, 711.0), (-2.0, 2.0)],
+    ),
+    (
+        "tanh_certified",
+        rg::tanh_certified,
+        Some(rg::tanh_certified_slice),
+        &[(-400.0, -1e-300), (1e-300, 400.0), (-2.0, 2.0)],
+    ),
+    (
+        "asinh_certified",
+        rg::asinh_certified,
+        None,
+        &[(-f64::MAX, -1e-300), (1e-300, f64::MAX), (-2.0, 2.0)],
+    ),
+    (
+        "acosh_certified",
+        rg::acosh_certified,
+        None,
+        &[(1.0, f64::MAX), (1.0, 2.0)],
+    ),
+    (
+        "atanh_certified",
+        rg::atanh_certified,
+        None,
+        &[(-0.999_999, -1e-300), (1e-300, 1.0), (-0.9, 0.9)],
+    ),
+    (
+        "cbrt_certified",
+        rg::cbrt_certified,
+        None,
+        &[(-f64::MAX, -5e-324), (5e-324, f64::MAX), (1.0, 8.0)],
+    ),
+    (
         "sinhc_pair_certified.0",
         |x| rg::sinhc_pair_certified(x).0,
         None,
@@ -408,6 +492,20 @@ const SCALAR_BITS: &[(&str, u64)] = &[
     ("cospi_certified", 0xa124_7725_aa06_29b7),
     ("sincospi_certified.0", 0xeaa9_79a1_f1be_88ff),
     ("sincospi_certified.1", 0xae28_4520_c105_5813),
+    ("sin_certified", 0),
+    ("cos_certified", 0),
+    ("sincos_certified.0", 0),
+    ("sincos_certified.1", 0),
+    ("tan_certified", 0),
+    ("sinh_certified", 0),
+    ("cosh_certified", 0),
+    ("sinhcosh_certified.0", 0),
+    ("sinhcosh_certified.1", 0),
+    ("tanh_certified", 0),
+    ("asinh_certified", 0),
+    ("acosh_certified", 0),
+    ("atanh_certified", 0),
+    ("cbrt_certified", 0),
     ("sinhc_pair_certified.0", 0x51e0_532e_c90a_e63f),
     ("sinhc_pair_certified.1", 0x577f_d270_dbc9_bb28),
     ("log_add_exp_certified(x, 1/64)", 0xb96a_bc28_dfa2_d3cc),
@@ -847,6 +945,21 @@ fn functions_of_several_arguments_return_the_recorded_bits() {
     let digest = box_digest(&boxes, |[p, nu]| [rg::student_t_quantile_certified(p, nu)]);
     rows.push(("student_t_quantile_certified", digest));
 
+    let boxes = [
+        [(0.5, 2.0), (-300.0, 300.0)],
+        [(5e-324, f64::MAX), (-1.0, 1.0)],
+        [(1.0, 1.001), (1.0, 1e5)],
+    ];
+    let digest = box_digest(&boxes, |[x, y]| [rg::pow_certified(x, y)]);
+    rows.push(("pow_certified", digest));
+    let boxes = [
+        [(-3.0, 3.0), (-3.0, 3.0)],
+        [(5e-324, 1e-290), (5e-324, 1e-290)],
+        [(1e150, 1e308), (1e150, 1e308)],
+    ];
+    let digest = box_digest(&boxes, |[x, y]| [rg::hypot_certified(x, y)]);
+    rows.push(("hypot_certified", digest));
+
     let (mut weights, mut sums) = (Digest::new(), Digest::new());
     for n in 2..40 {
         weights.extend(&rg::simpson_weights_certified(n, -0.1, 0.7).expect("weights"));
@@ -861,6 +974,8 @@ fn functions_of_several_arguments_return_the_recorded_bits() {
         ("student_t_sf_certified", 0xd7e1_8e0d_268e_fc7a),
         ("student_t_cdf_certified", 0xa532_69f6_ca96_272f),
         ("student_t_quantile_certified", 0xc3fd_b420_ba9a_32f9),
+        ("pow_certified", 0),
+        ("hypot_certified", 0),
         ("simpson_weights_certified", 0x86d9_d29e_6db0_751e),
         ("simpson_sum_certified", 0xc390_03c5_ea74_6741),
     ];

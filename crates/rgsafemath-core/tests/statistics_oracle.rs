@@ -30,6 +30,8 @@ fn evaluate(function: &str, x: &[f64]) -> (f64, f64, f64) {
         "beta_inc_upper" => (rg::beta_inc_certified(x[0], x[1], x[2], x[3]).1, 0.501, 0.0),
         "student_t_sf" => (rg::student_t_sf_certified(x[0], x[1]), 0.501, 0.0),
         "student_t_quantile" => (rg::student_t_quantile_certified(x[0], x[1]), 0.502, 0.0),
+        "pow" => (rg::pow_certified(x[0], x[1]), 0.501, 0.0),
+        "hypot" => (rg::hypot_certified(x[0], x[1]), 0.501, 0.0),
         _ => panic!("no function for the row {function}"),
     }
 }

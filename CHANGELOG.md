@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-26
+
 ### Added
 - **Circular functions of an angle in radians (`circular`, `no_std`):** `sin_certified`, `cos_certified`, `sincos_certified` and `tan_certified` for every binary64 angle.
   The angle times `1/pi` is an unevaluated sum of 160 bits, and above `2^30` the 192 bits of `1/pi` that decide the result (Payne and Hanek).

@@ -15,6 +15,12 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **Rounding to one side (`outward`, `no_std`):** `add_up`, `sub_up`, `mul_up`, `div_up`, `sqrt_up` and the same five with `_down`.
   Each returns the number next to the exact result on its side, and an exact result unchanged.
 
+### Fixed
+- On WebAssembly, an invalid software fused multiply-add returns the NaN that
+  the host runtime produces, instead of a sign chosen when the crate was built.
+- The long-dot grep test finds the `grep` that ships with Git for Windows before
+  it skips.
+
 ## [0.14.0] - 2026-12-26
 
 The functions that `tests/kernel_bits.rs` covers return the same bits as in v0.13.0.

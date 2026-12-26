@@ -8,8 +8,9 @@
  * @brief Header-only exact sums and products, with additive reduction words.
  *
  * Binary64 numbers are multiples of 2^-1074. The digits below represent
- * an integer multiple of 2^-2148 for pairs or 2^-3222 for triples. Only
- * value() rounds. A rank can unpack a reduction and keep accumulating.
+ * a multiple of 2^-1074, 2^-2148 or 2^-3222 for sums of one, two or
+ * three factors per term. Only value() rounds. A rank can unpack a
+ * reduction and keep accumulating.
  */
 #ifndef RGSAFEMATH_EXACT_HPP
 #define RGSAFEMATH_EXACT_HPP
@@ -25,18 +26,19 @@
 namespace rgsafemath {
 
 /// @brief Fixed-size Kulisch accumulator for sums and products.
-template <bool FullTriple>
-class ExactSumStorage {
+template <int Factors>
+class ExactAccumulator {
+    static_assert(Factors >= 1 && Factors <= 3, "use one, two or three factors");
     static_assert(sizeof(double) == sizeof(std::uint64_t) &&
                   std::numeric_limits<double>::is_iec559 &&
                   std::numeric_limits<double>::digits == 53,
                   "an IEEE 754 binary64 double is required");
 
 public:
-    // A triple of maximum finite doubles is below 2^3072. The spare high
-    // digits cover carries and the sign even for 2^64 such terms.
-    static constexpr int kLimbs = FullTriple ? 203 : 169;
-    static constexpr int kOrigin = FullTriple ? 3222 : 2148;
+    // Each factor spans at most 1024 + 1074 bits in units of its
+    // smallest subnormal. Reserve 64 more for the count and one for sign.
+    static constexpr int kLimbs = (2098 * Factors + 64 + 1 + 31) / 32;
+    static constexpr int kOrigin = 1074 * Factors;
     static constexpr int kDoubleShift = kOrigin - 1074;
     static constexpr int kReductionWords = kLimbs + 1;
 
@@ -53,6 +55,7 @@ public:
     /// @brief Accumulate a product even when the rounded product would
     /// overflow or underflow.
     void addProduct(double a, double b) noexcept {
+        static_assert(Factors >= 2, "products require at least two factors");
         const Factor x(a), y(b);
         if (x.special() || y.special()) {
             nonfinite_ += a * b;
@@ -64,6 +67,7 @@ public:
 
     /// @brief Add or subtract a square, unpacking the input once.
     void addSquare(double a, bool negative = false) noexcept {
+        static_assert(Factors >= 2, "squares require at least two factors");
         const Factor x(a);
         if (x.special()) {
             nonfinite_ += negative ? -(a * a) : (a * a);
@@ -73,9 +77,9 @@ public:
                 2 * x.lsb + kOrigin - 2148, negative);
     }
 
-    /// @brief Add a triple product. Use ExactTripleSum for the full range.
-    /// ExactSum retains only a sticky bit below its pair-product origin.
+    /// @brief Add the exact product of three binary64 values.
     void addTripleProduct(double a, double b, double c) noexcept {
+        static_assert(Factors == 3, "triple products require three factors");
         const Factor x(a), y(b), z(c);
         if (x.special() || y.special() || z.special()) {
             const bool negative = (x.negative != y.negative) != z.negative;
@@ -96,23 +100,17 @@ public:
     }
 
     /// @brief Merge two partial sums without intermediate rounding.
-    void merge(const ExactSumStorage& other) noexcept {
-        normalize();
-        ExactSumStorage copy = other;
-        copy.normalize();
-        for (int k = 0; k < kLimbs; ++k) limb_[k] += copy.limb_[k];
-        nonfinite_ += copy.nonfinite_;
+    void merge(const ExactAccumulator& other) noexcept {
+        // A digit receives at most 2^28 updates of magnitude below 2^32
+        // between carries. Two such pending sums fit in a signed word.
+        for (int k = 0; k < kLimbs; ++k) limb_[k] += other.limb_[k];
+        nonfinite_ += other.nonfinite_;
         normalize();
     }
 
     /// @brief Put every digit except the signed top digit in [0, 2^32).
     void normalize() noexcept {
-        for (int k = 0; k + 1 < kLimbs; ++k) {
-            const auto lo = static_cast<std::uint32_t>(limb_[k]);
-            const auto carry = (limb_[k] - lo) / radix;
-            limb_[k] = lo;
-            limb_[k + 1] += carry;
-        }
+        carryTo(limb_, limb_);
         pending_ = 0;
     }
 
@@ -122,8 +120,8 @@ public:
 
     /// @brief Replace the finite digits by the sum of canonical partials.
     void assignLimbs(const std::int64_t* digits) noexcept {
-        std::copy_n(digits, kLimbs, limb_);
-        normalize();
+        carryTo(digits, limb_);
+        pending_ = 0;
     }
 
     double nonfinite() const noexcept { return nonfinite_; }
@@ -131,9 +129,8 @@ public:
 
     /// @brief Write kReductionWords signed integers for componentwise sum
     /// across at most 2^31 - 1 ranks. This includes exceptional values.
-    void packReduction(std::int64_t* out) noexcept {
-        normalize();
-        std::copy_n(limb_, kLimbs, out);
+    void packReduction(std::int64_t* out) const noexcept {
+        carryTo(limb_, out);
         // Low and high halves count positive and negative infinities.
         // A NaN raises both flags. Neither counter can carry into the next.
         out[kLimbs] = (nonfinite_ > 0 || std::isnan(nonfinite_) ? 1 : 0) +
@@ -152,8 +149,8 @@ public:
     /// @brief Round once to binary64, nearest with ties to even.
     [[nodiscard]] double value() const noexcept {
         if (nonfinite_ != 0.0) return nonfinite_;
-        ExactSumStorage work = *this;
-        work.normalize();
+        ExactAccumulator work;
+        carryTo(limb_, work.limb_);
         const bool negative = work.limb_[kLimbs - 1] < 0;
         if (negative) {
             for (auto& digit : work.limb_) digit = -digit;
@@ -174,12 +171,15 @@ public:
         const auto word = [&](int i) { return static_cast<std::uint64_t>(work.limb_[i]); };
         std::uint64_t mantissa = (word(k) | (word(k + 1) << 32)) >> shift;
         if (shift) mantissa |= word(k + 2) << (64 - shift);
-        const int guard = (cut - 1) / 32;
-        const auto mask = std::uint64_t{1} << ((cut - 1) % 32);
-        if (word(guard) & mask) {
-            bool up = (mantissa & 1) || (word(guard) & (mask - 1));
-            for (int i = guard - 1; !up && i >= 0; --i) up = work.limb_[i] != 0;
-            if (up) ++mantissa;
+        // A sum of single factors can already lie on the output lattice.
+        if (cut > 0) {
+            const int guard = (cut - 1) / 32;
+            const auto mask = std::uint64_t{1} << ((cut - 1) % 32);
+            if (word(guard) & mask) {
+                bool up = (mantissa & 1) || (word(guard) & (mask - 1));
+                for (int i = guard - 1; !up && i >= 0; --i) up = work.limb_[i] != 0;
+                if (up) ++mantissa;
+            }
         }
         // The leading bit supplies one exponent unit, including the
         // subnormal-to-normal carry. A second carry rounds up to infinity.
@@ -195,6 +195,22 @@ private:
     static constexpr std::int64_t radix = std::int64_t{1} << 32;
     static constexpr double infinity = std::numeric_limits<double>::infinity();
     static constexpr std::uint64_t mask32 = 0xffffffffu;
+
+    // Read and write each digit once. The source and destination may
+    // coincide. A negative carry rounds toward minus infinity.
+    static void carryTo(const std::int64_t* src, std::int64_t* dst) noexcept {
+        std::int64_t carry = 0;
+        for (int k = 0; k + 1 < kLimbs; ++k) {
+            const std::int64_t v = src[k] + carry;
+            const auto low = static_cast<std::uint32_t>(v);
+            if constexpr ((-std::int64_t{1} >> 32) == -1)
+                carry = v >> 32;
+            else
+                carry = (v - low) / radix;
+            dst[k] = low;
+        }
+        dst[kLimbs - 1] = src[kLimbs - 1] + carry;
+    }
 
     struct Factor {
         std::uint64_t significand;
@@ -233,15 +249,7 @@ private:
         const auto shift = static_cast<unsigned>(bit) & 31u;
         int k = (bit - static_cast<int>(shift)) / 32;
         std::uint64_t spill = 0;
-        bool sticky = false;
         const auto put = [&](std::uint32_t d) {
-            if constexpr (N == 3 && !FullTriple) {
-                if (k < 0) {
-                    sticky |= d != 0;
-                    ++k;
-                    return;
-                }
-            }
             limb_[k++] += negative ? -static_cast<std::int64_t>(d) : d;
         };
         for (const auto w : words) {
@@ -251,7 +259,6 @@ private:
             spill = shift ? w >> (64 - shift) : 0;
         }
         if (spill) put(static_cast<std::uint32_t>(spill));
-        if (sticky) limb_[0] += negative ? -1 : 1;
         if (++pending_ >= (1 << 28)) normalize();
     }
 
@@ -260,8 +267,9 @@ private:
     int pending_ = 0;
 };
 
-using ExactSum = ExactSumStorage<false>;
-using ExactTripleSum = ExactSumStorage<true>;
+/// @brief The general accumulator accepts all three operations.
+using ExactSum = ExactAccumulator<3>;
+using ExactTripleSum = ExactSum;
 
 /// Header-only entry points with the same operations as ReproAcc.
 namespace portable {
@@ -277,13 +285,14 @@ public:
     [[nodiscard]] double finalize() const noexcept { return sum_.value(); }
 
 private:
-    ExactSum sum_;
+    ExactAccumulator<2> sum_;
 };
 
 [[nodiscard]] inline double repro_sum(const double* xs, std::size_t n) noexcept {
-    ReproAcc sum;
-    sum.add_slice(xs, n);
-    return sum.finalize();
+    ExactAccumulator<1> sum;
+    if (xs)
+        for (std::size_t i = 0; i < n; ++i) sum.add(xs[i]);
+    return sum.value();
 }
 
 [[nodiscard]] inline double repro_dot(const double* a, const double* b, std::size_t n) noexcept {

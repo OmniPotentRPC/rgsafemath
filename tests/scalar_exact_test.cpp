@@ -48,6 +48,35 @@ int main() {
     const double y[] = {big, 0.5, big, 0.5};
     CHECK(rgsafemath::portable::repro_dot(x, y, 4) == tiny);
 
+    using Values = rgsafemath::ExactAccumulator<1>;
+    using Pairs = rgsafemath::ExactAccumulator<2>;
+    static_assert(Values::kReductionWords < Pairs::kReductionWords);
+    static_assert(Pairs::kReductionWords < ExactSum::kReductionWords);
+    Values v, w;
+    v.add(big);
+    v.add(tiny);
+    w.add(-big);
+    CHECK(reduce(v, w).value() == tiny);
+    w.add(-2 * tiny);
+    CHECK(reduce(v, w).value() == -tiny);
+    Values subnormal;
+    subnormal.add(std::numeric_limits<double>::min());
+    subnormal.add(-tiny);
+    CHECK(subnormal.value() == 0x0.fffffffffffffp-1022);
+    subnormal.add(tiny);
+    CHECK(subnormal.value() == std::numeric_limits<double>::min());
+    Values doubling;
+    doubling.add(big);
+    for (int i = 0; i < 63; ++i) doubling.merge(doubling);
+    CHECK(doubling.value() == inf);
+
+    Pairs first, second;
+    first.addSquare(big);
+    second.addProduct(-big, big);
+    first.addProduct(0.5, tiny);
+    second.addProduct(tiny, tiny);
+    CHECK(reduce(first, second).value() == tiny);
+
     ExactSum a, b;
     a.addSquare(big);
     b.addSquare(big, true);

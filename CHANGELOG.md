@@ -5,7 +5,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- The C++17 header `rgsafemath_exact.hpp` provides exact sums, dot products and triple products. Partial sums combine in one integer reduction, including infinities and NaNs.
+- The C++17 header `rgsafemath_exact.hpp` provides exact sums, dot products and triple products. Partial sums combine in one integer reduction, including infinities and NaNs. The number of factors per term sets the storage and message size.
 
 ## [0.14.1] - 2026-12-26
 

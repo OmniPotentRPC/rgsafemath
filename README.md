@@ -43,9 +43,12 @@ order for numerical trajectories. Call `exp_certified` from
 
 For exact sums and dot products, include `rgsafemath_exact.hpp` and call
 `rgsafemath::portable::repro_sum(x, n)` or `rgsafemath::portable::repro_dot(x, y, n)`.
-`ExactSum` accumulates binary64 terms and products in integer digits.
-`ExactTripleSum` retains the full exponent range of triple products.
-Both round once to nearest with ties to even when you call `value()`.
+`ExactSum` and `ExactTripleSum` name the same accumulator. It retains
+products of up to three binary64 factors, even below the smallest nonzero
+product of two factors. For sums of single values, `ExactAccumulator<1>`
+uses 69 reduction words. For dot products, `ExactAccumulator<2>` uses 135.
+The general accumulator uses 200. All three round once to nearest with
+ties to even when you call `value()`.
 
 To combine partial results, call `packReduction` on each accumulator.
 Sum the `kReductionWords` signed 64-bit integers element by element across

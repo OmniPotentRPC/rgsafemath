@@ -72,6 +72,19 @@ int main() {
     low.addTripleProduct(-tiny, 2 * tiny, tiny);
     CHECK(reduce(high, low).value() == 0.0);
 
+    // The terms on opposite sides of a partition have unequal magnitude.
+    // Their sum is positive and decides the rounding of the half-ulp tie.
+    ExactSum above, below;
+    above.add(1.0);
+    above.add(0x1p-53);
+    above.addTripleProduct(tiny, tiny, 2 * tiny);
+    below.addTripleProduct(-tiny, tiny, tiny);
+    CHECK(reduce(above, below).value() == 0x1.0000000000001p0);
+    above.merge(below);
+    CHECK(above.value() == 0x1.0000000000001p0);
+    above.addTripleProduct(-tiny, tiny, tiny);
+    CHECK(above.value() == 1.0);
+
     ExactSum tie;
     tie.add(1.0);
     tie.add(0x1p-53);

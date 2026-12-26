@@ -158,24 +158,17 @@ program test_rgsafemath
     end if
   end do
 
-  if (abs(sin_certified(0.5_wp) - sin(0.5_wp)) > 1.0e-15_wp &
-      .or. abs(cos_certified(0.5_wp) - cos(0.5_wp)) > 1.0e-15_wp &
-      .or. abs(tan_certified(0.5_wp) - tan(0.5_wp)) > 1.0e-15_wp) then
-    error stop "circular functions failed"
+  v_out1 = [sin_certified(0.5_wp), cos_certified(0.5_wp), tan_certified(0.5_wp), &
+            sinh_certified(0.5_wp), cosh_certified(0.5_wp), tanh_certified(0.5_wp), &
+            asinh_certified(0.5_wp), acosh_certified(1.5_wp), atanh_certified(0.5_wp)]
+  v_out2 = [sin(0.5_wp), cos(0.5_wp), tan(0.5_wp), sinh(0.5_wp), cosh(0.5_wp), tanh(0.5_wp), &
+            asinh(0.5_wp), acosh(1.5_wp), atanh(0.5_wp)]
+  if (any(abs(v_out1 - v_out2) > 1.0e-15_wp)) then
+    error stop "circular or hyperbolic functions failed"
   end if
-  if (abs(sinh_certified(0.5_wp) - sinh(0.5_wp)) > 1.0e-15_wp &
-      .or. abs(cosh_certified(0.5_wp) - cosh(0.5_wp)) > 1.0e-15_wp &
-      .or. abs(tanh_certified(0.5_wp) - tanh(0.5_wp)) > 1.0e-15_wp) then
-    error stop "hyperbolic functions failed"
-  end if
-  if (abs(asinh_certified(0.5_wp) - asinh(0.5_wp)) > 1.0e-15_wp &
-      .or. abs(acosh_certified(1.5_wp) - acosh(1.5_wp)) > 1.0e-15_wp &
-      .or. abs(atanh_certified(0.5_wp) - atanh(0.5_wp)) > 1.0e-15_wp) then
-    error stop "inverse hyperbolic functions failed"
-  end if
-  if (abs(pow_certified(2.0_wp, 10.0_wp) - 1024.0_wp) > 0.0_wp &
-      .or. abs(hypot_certified(3.0_wp, 4.0_wp) - 5.0_wp) > 0.0_wp &
-      .or. abs(cbrt_certified(-27.0_wp) + 3.0_wp) > 0.0_wp) then
+  v_out1(1:3) = [pow_certified(2.0_wp, 10.0_wp), hypot_certified(3.0_wp, 4.0_wp), &
+                 cbrt_certified(-27.0_wp)]
+  if (any(abs(v_out1(1:3) - [1024.0_wp, 5.0_wp, -3.0_wp]) > 0.0_wp)) then
     error stop "pow, hypot or cbrt failed"
   end if
   call sincos_certified_slice(v_in, v_out1, v_out2)

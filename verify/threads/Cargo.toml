@@ -1,0 +1,17 @@
+# All interleavings of the threads that share a loop, checked by loom:
+#
+#   cargo test --release --manifest-path verify/threads/Cargo.toml
+#
+# This is a workspace of its own, so the library does not get these dependencies.
+
+[package]
+name = "rgsafemath-verify-threads"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dev-dependencies]
+loom = "0.7"
+
+[workspace]

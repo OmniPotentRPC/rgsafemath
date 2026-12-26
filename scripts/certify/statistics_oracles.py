@@ -252,6 +252,8 @@ def pow_cases() -> Iterator[tuple[float, float]]:
     # Powers that binary64 holds, or that lie halfway between two of its numbers
     yield from ((float(k), n) for k in (3, 5, 7, 10, 11) for n in (2.0, 10.0, 15.0, 22.0, -1.0))
     yield from ((2.0**26 + k, 2.0) for k in (1, 3, 2**25 + 1))
+    # A subnormal result rounded once, and the smallest positive number for a smaller result
+    yield from ((1.00010394089676, -6825301.68499198), (2.0, -1074.99))
     # Results over the whole range: far from 1, and next to 1 with a large exponent
     for _ in range(120):
         x = log_uniform(draw, 1e-300, 1e300)
@@ -278,6 +280,7 @@ def hypot_cases() -> Iterator[tuple[float, float]]:
         (b, a) for a in (0.7, 1.0, 1.75) for k in (26, 27, 28) for b in neighbours(a / 2**k)
     )
     yield from ((float(a), float(b)) for a, b in ((5, 12), (8, 15), (20, 21), (119, 120)))
+    yield 1e-155, 1e-155  # squares that are subnormal numbers
     for _ in range(200):
         a = log_uniform(draw, 1e-3, 1e3)
         yield a, a * log_uniform(draw, 2.0**-28, 1.0)

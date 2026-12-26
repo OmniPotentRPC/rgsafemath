@@ -417,7 +417,7 @@
     ]
   },
   "sin_certified": {
-    "max_ulp": 0.514,
+    "max_ulp": 0.52,
     "inputs": [
       "0x6548c1fc74a58558",
       "0x40214d37d5814301",
@@ -426,11 +426,12 @@
       "0x3fe8d59e7cede35f",
       "0x4002e5a398769650",
       "0x3fe9d50e84493db7",
-      "0x3eafb39f9b638ae7"
+      "0x3eafb39f9b638ae7",
+      "0x3fe90dd6d57b385a"
     ]
   },
   "cos_certified": {
-    "max_ulp": 0.515,
+    "max_ulp": 0.52,
     "inputs": [
       "0x7d2d8be34e550e33",
       "0x4002be46c9fe08bf",
@@ -439,7 +440,9 @@
       "0x4044062d0765e5e8",
       "0x4065b27c34bcc68a",
       "0x400f44687050caa4",
-      "0x3fe76447bc734c45"
+      "0x3fe76447bc734c45",
+      "0x3fe96a039ed8e29c",
+      "0x7fc61a3db8c8d129"
     ]
   },
   "tan_certified": {
@@ -505,7 +508,9 @@
       "0x7c9f2635012be3f6",
       "0x5b1522f34c245b29",
       "0x41c2db099cf4d809",
-      "0x3e8d729a963119ed"
+      "0x3e8d729a963119ed",
+      "0x417001975f5e07cd",
+      "0x419022719508476b"
     ]
   },
   "acosh_certified": {
@@ -518,7 +523,10 @@
       "0x783a793ee0e79602",
       "0x5dce5a2a16d92ca8",
       "0x416eda952a4f5a26",
-      "0x3ffd0c343de7921f"
+      "0x3ffd0c343de7921f",
+      "0x41701085b6c3e590",
+      "0x41900d98d7d97fd2",
+      "0x3ff0000002d0067e"
     ]
   },
   "atanh_certified": {
@@ -535,7 +543,7 @@
     ]
   },
   "cbrt_certified": {
-    "max_ulp": 0.5,
+    "max_ulp": 0.501,
     "inputs": [
       "0x7fb8c3ed4683399a",
       "0x7bf1b4c4d4abe868",

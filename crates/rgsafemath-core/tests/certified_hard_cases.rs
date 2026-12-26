@@ -6,13 +6,14 @@
 //!
 //! `scripts/certify/hard_case_oracles.py` writes `data/hard_cases.tsv` from 256-bit
 //! values. Each row holds the kernel, the input `x`, the binary64 number `y` nearest to
-//! the exact result, and the remainder `(exact - y) / ulp(y)`.
+//! the exact result, the remainder `(exact - y) / ulp(y)`, and the largest error that the
+//! documentation of the kernel states.
 
 use rgsafemath_core as rg;
 
 const TABLE: &str = include_str!("data/hard_cases.tsv");
 
-fn rows() -> impl Iterator<Item = (&'static str, f64, f64, f64)> {
+fn rows() -> impl Iterator<Item = (&'static str, f64, f64, f64, f64)> {
     TABLE.lines().map(|line| {
         let mut fields = line.split('\t');
         let kernel = fields.next().expect("kernel name");
@@ -21,7 +22,9 @@ fn rows() -> impl Iterator<Item = (&'static str, f64, f64, f64)> {
             let bits = u64::from_str_radix(hex.expect("0x number"), 16).expect("hex digits");
             f64::from_bits(bits)
         };
-        (kernel, number(), number(), number())
+        let (x, y, remainder) = (number(), number(), number());
+        let stated = fields.next().and_then(|s| s.parse().ok());
+        (kernel, x, y, remainder, stated.expect("largest error"))
     })
 }
 
@@ -92,10 +95,11 @@ fn evaluate_slice(kernel: &str, xs: &[f64], out: &mut [f64]) -> bool {
 fn hard_cases_stay_below_the_documented_limit() {
     let mut count = 0;
     let mut failures = Vec::new();
-    for (kernel, x, y, remainder) in rows() {
+    for (kernel, x, y, remainder, stated) in rows() {
+        assert!(stated <= rg::ELEM_CERTIFIED_MAX_ULP, "{kernel}: {stated}");
         let ulp = y.abs().next_up() - y.abs();
         let error = ((evaluate(kernel, x) - y) / ulp - remainder).abs();
-        if error.is_nan() || error > rg::ELEM_CERTIFIED_MAX_ULP {
+        if error.is_nan() || error > stated {
             failures.push(format!("{kernel}({x:e}): {error:.4} ULP"));
         }
         count += 1;
@@ -108,7 +112,7 @@ fn hard_cases_stay_below_the_documented_limit() {
 /// instruction set.
 #[test]
 fn slice_kernels_return_the_scalar_bits_at_the_hard_cases() {
-    for (kernel, x, _, _) in rows() {
+    for (kernel, x, ..) in rows() {
         let mut out = [0.0; 9];
         if evaluate_slice(kernel, &[x; 9], &mut out) {
             let want = evaluate(kernel, x).to_bits();

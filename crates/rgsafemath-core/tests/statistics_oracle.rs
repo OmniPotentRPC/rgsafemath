@@ -61,6 +61,8 @@ fn values_stay_within_the_stated_errors() {
             } else {
                 f64::INFINITY
             }
+        } else if y == 0.0 && got.is_sign_negative() != y.is_sign_negative() {
+            f64::INFINITY
         } else {
             ((got - y) / ulp(y) - remainder).abs()
         };

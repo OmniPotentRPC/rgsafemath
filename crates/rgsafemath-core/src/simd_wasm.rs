@@ -411,7 +411,7 @@ pub(crate) unsafe fn gemv_dot2_simd128(a_cm: &[f64], m: usize, x: &[f64], out: &
         unsafe { store2(y.as_mut_ptr(), value) };
         let finite = f64x2_lt(f64x2_abs(value), f64x2_splat(f64::INFINITY));
         if !i64x2_all_true(finite) {
-            settle_rows(y, &[lane0(sum), lane1(sum)], &a_cm[row..], m, x);
+            settle_rows(y, &a_cm[row..], m, x);
         }
         row += 2;
     }
@@ -428,7 +428,7 @@ pub(crate) unsafe fn gemv_dot2_simd128(a_cm: &[f64], m: usize, x: &[f64], out: &
         }
         out[row] = s + c;
         if !out[row].is_finite() {
-            settle_rows(&mut out[row..], &[s], &a_cm[row..], m, x);
+            settle_rows(&mut out[row..], &a_cm[row..], m, x);
         }
     }
 }

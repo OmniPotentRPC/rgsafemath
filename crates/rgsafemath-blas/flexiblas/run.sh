@@ -22,8 +22,9 @@
 # and SciPy when PYTHON imports both, and timing.py prints the times of a few calls in the
 # four arrangements other than `named`.
 #
-# Environment: CC (gcc), CFLAGS, FLEXIBLAS_CFLAGS and FLEXIBLAS_LIBS (from pkg-config),
-# REFERENCE_BACKEND (NETLIB), and PYTHON (python3; an empty value skips NumPy and SciPy).
+# Environment: CC (gcc), CFLAGS, FLEXIBLAS_CFLAGS, FLEXIBLAS_LIBS and FLEXIBLAS_LIBDIR (from
+# pkg-config), REFERENCE_BACKEND (NETLIB), and PYTHON (python3; an empty value skips NumPy
+# and SciPy).
 
 set -euo pipefail
 
@@ -64,10 +65,18 @@ FLEXIBLAS_LIBS="${FLEXIBLAS_LIBS:-$(pkg-config --libs flexiblas)}"
 read -r -a CFLAGS_WORDS <<<"${CFLAGS}"
 read -r -a FLEXIBLAS_CFLAGS_WORDS <<<"${FLEXIBLAS_CFLAGS}"
 read -r -a FLEXIBLAS_LIBS_WORDS <<<"${FLEXIBLAS_LIBS}"
+# The directory of libflexiblas goes into the check program as a run path. A module system
+# may name that directory to the linker and leave the loader without it.
+FLEXIBLAS_LIBDIR="${FLEXIBLAS_LIBDIR-$(pkg-config --variable=libdir flexiblas)}"
+RUN_PATH_WORDS=()
+if [[ -n "${FLEXIBLAS_LIBDIR}" ]]; then
+  RUN_PATH_WORDS=("-Wl,-rpath,${FLEXIBLAS_LIBDIR}")
+fi
 
 CHECK="${WORK}/check"
 "${CC}" "${CFLAGS_WORDS[@]}" "${FLEXIBLAS_CFLAGS_WORDS[@]}" "${HERE}/check.c" -o "${CHECK}" \
-  "${FLEXIBLAS_LIBS_WORDS[@]}" -ldl >"${WORK}/check.build.log" 2>&1 ||
+  "${FLEXIBLAS_LIBS_WORDS[@]}" ${RUN_PATH_WORDS[@]+"${RUN_PATH_WORDS[@]}"} -ldl \
+  >"${WORK}/check.build.log" 2>&1 ||
   die "check.c did not build, see ${WORK}/check.build.log"
 
 # The configuration file that gives the library a name.

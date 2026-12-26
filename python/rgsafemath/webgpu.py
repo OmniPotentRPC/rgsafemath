@@ -136,7 +136,9 @@ def _node_dispatch(shader: Path, entry: str, payloads: list[bytes]) -> list[np.f
             with tempfile.NamedTemporaryFile(delete=False) as handle:
                 handle.write(payload)
                 paths.append(handle.name)
-        code, out, err = _run([str(shader), entry, *paths], 180)
+        # The runner waits 1 ms more for every 32 input bytes, see submitBudget.
+        seconds = 180 + sum(len(payload) for payload in payloads) / 32000
+        code, out, err = _run([str(shader), entry, *paths], seconds)
     finally:
         for path in paths:
             with contextlib.suppress(OSError):

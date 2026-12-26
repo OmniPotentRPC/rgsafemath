@@ -201,6 +201,7 @@ Results that were NaN, infinite or too narrow for no good reason are listed unde
 ### Fixed
 - The WebGPU `dot2` lanes dispatch waits longer as its input grows.
   A software adapter needs more than two minutes for the 1456000-pair dot.
+  Python gives its Node process the same extra time.
 - The Highway kernels declare their native-FMA helpers only on a native-FMA
   target.
   A baseline target no longer rejects those declarations as unused.

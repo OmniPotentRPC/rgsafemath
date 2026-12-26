@@ -31,3 +31,5 @@
 .venv-pyodide/
 .pyodide-node/
 crates/rgsafemath-python/target/
+/logs
+job-config.env

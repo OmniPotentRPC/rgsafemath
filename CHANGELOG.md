@@ -5,6 +5,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- `benchmarks/peers` times this library against Eigen, any CBLAS library and loops written by hand in one process.
+  Each library is a shared object behind the interface of `peer.h`, and the rounds visit them in random order.
+  `job.sbatch` builds the arms from modules and writes the table with the digests of the binaries that ran.
 - `erfcx_deriv_certified(x)` is the derivative of `erfcx` as a function of `x` alone.
   One rational function takes the place of `2 x erfcx(x) - 2/sqrt(pi)`, whose terms cancel.
   The largest error found is 0.503 ULP, where that of `erfcx_deriv` grows to 2e-14 of the result near `x = 10`.

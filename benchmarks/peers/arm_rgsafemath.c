@@ -4,6 +4,8 @@
  *   cc -O2 -fPIC -shared -Iinclude arm_rgsafemath.c librgsafemath.a -lm -lpthread -ldl \
  *       -o arm_rgsafemath.so
  *
+ * -DPEER_SUFFIX names a second build of the library, such as one for any x86-64 CPU.
+ *
  * The rows are the tiers of the library: plain kernels, compensated kernels with twice the
  * working precision, kernels that return the correctly rounded result, and the Ozaki product
  * with its error bound.
@@ -14,6 +16,10 @@
 
 #include "peer.h"
 #include "rgsafemath.h"
+
+#ifndef PEER_SUFFIX
+#define PEER_SUFFIX ""
+#endif
 
 static void must(int32_t status, const char *what) {
   if (status != 0) {
@@ -52,13 +58,13 @@ static void gemm_ozaki(const double *a, const double *b, size_t m, size_t k, siz
 
 static const peer rows[] = {
     {
-        .name = "rgsafemath-plain",
+        .name = "rgsafemath-plain" PEER_SUFFIX,
         .detail = RGSAFEMATH_VERSION_STRING,
         .dot = rgsafemath_dot_plain_simd,
         .nrm2 = rgsafemath_norm2_plain,
     },
     {
-        .name = "rgsafemath-comp",
+        .name = "rgsafemath-comp" PEER_SUFFIX,
         .detail = RGSAFEMATH_VERSION_STRING,
         .dot = rgsafemath_dot2,
         .nrm2 = rgsafemath_blue_norm2,
@@ -67,14 +73,14 @@ static const peer rows[] = {
         .gemm = gemm_comp,
     },
     {
-        .name = "rgsafemath-exact",
+        .name = "rgsafemath-exact" PEER_SUFFIX,
         .detail = RGSAFEMATH_VERSION_STRING,
         .dot = rgsafemath_repro_dot,
         .sum = rgsafemath_repro_sum,
         .gemm = gemm_exact,
     },
     {
-        .name = "rgsafemath-ozaki2",
+        .name = "rgsafemath-ozaki2" PEER_SUFFIX,
         .detail = RGSAFEMATH_VERSION_STRING,
         .gemm = gemm_ozaki,
     },

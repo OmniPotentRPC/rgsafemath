@@ -429,11 +429,13 @@ fn load_run(
     len: usize,
     fast: usize,
     comp: usize,
-) {
+) -> bool {
     let mut written = 0usize;
     while written < len {
         let n = contig_span(g, cell, fast, len - written).max(1);
-        let d = g.index(cell).expect("in-grid cell");
+        let Some(d) = g.index(cell) else {
+            return false;
+        };
         if g.vector() == VectorLayout::AoS {
             for i in 0..n {
                 dst[written + i] = input[g.slot(d + i as u64, comp)];
@@ -445,6 +447,7 @@ fn load_run(
         cell[fast] += n as u64;
         written += n;
     }
+    true
 }
 
 fn store_run(
@@ -455,11 +458,13 @@ fn store_run(
     len: usize,
     fast: usize,
     comp: usize,
-) {
+) -> bool {
     let mut written = 0usize;
     while written < len {
         let n = contig_span(g, cell, fast, len - written).max(1);
-        let d = g.index(cell).expect("in-grid cell");
+        let Some(d) = g.index(cell) else {
+            return false;
+        };
         if g.vector() == VectorLayout::AoS {
             for i in 0..n {
                 store_at(output, g.slot(d + i as u64, comp), src[written + i]);
@@ -474,6 +479,7 @@ fn store_run(
         cell[fast] += n as u64;
         written += n;
     }
+    true
 }
 
 fn copy_axis_pieces(
@@ -485,13 +491,13 @@ fn copy_axis_pieces(
     slow: [u64; 3],
     fast: usize,
     comp: usize,
-) {
+) -> bool {
     let mut local = usize::from(axis.ghost_lo);
     for piece in axis.pieces.iter().take(axis.n_pieces) {
         let len = piece[1] - piece[0];
         let mut cell = slow;
         cell[fast] = piece[0] as u64;
-        load_run(
+        if !load_run(
             g,
             input,
             &mut buf[dst_row + local..dst_row + local + len],
@@ -499,9 +505,12 @@ fn copy_axis_pieces(
             len,
             fast,
             comp,
-        );
+        ) {
+            return false;
+        }
         local += len;
     }
+    true
 }
 
 fn fill_bricked(
@@ -521,7 +530,9 @@ fn fill_bricked(
         for i0 in 0..axes[0].real_len() {
             let y = axes[0].global(i0) as u64;
             let dst_row = (i0 + g0) * pitch[0];
-            copy_axis_pieces(g, input, buf, &axes[1], dst_row, [y, 0, 0], 1, comp);
+            if !copy_axis_pieces(g, input, buf, &axes[1], dst_row, [y, 0, 0], 1, comp) {
+                return false;
+            }
         }
         return true;
     }
@@ -531,7 +542,9 @@ fn fill_bricked(
         for i1 in 0..axes[1].real_len() {
             let y = axes[1].global(i1) as u64;
             let dst_row = (i0 + g0) * pitch[0] + (i1 + g1) * pitch[1];
-            copy_axis_pieces(g, input, buf, &axes[2], dst_row, [z, y, 0], 2, comp);
+            if !copy_axis_pieces(g, input, buf, &axes[2], dst_row, [z, y, 0], 2, comp) {
+                return false;
+            }
         }
     }
     true
@@ -821,7 +834,7 @@ fn store_fast_run(
     if last == local + len - 1 {
         let mut cell = slow;
         cell[fast] = origin as u64;
-        store_run(
+        return store_run(
             g,
             &buf[src_row + local..src_row + local + len],
             output,
@@ -830,7 +843,6 @@ fn store_fast_run(
             fast,
             comp,
         );
-        return true;
     }
     for i in 0..len {
         let Some(at) = axis.local_of(origin + i) else {
@@ -838,7 +850,9 @@ fn store_fast_run(
         };
         let mut cell = slow;
         cell[fast] = (origin + i) as u64;
-        let d = g.index(cell).expect("in-grid cell");
+        let Some(d) = g.index(cell) else {
+            return false;
+        };
         store_at(output, g.slot(d, comp), buf[src_row + at]);
     }
     true

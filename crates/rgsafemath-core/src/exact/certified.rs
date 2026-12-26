@@ -109,6 +109,15 @@ fn copy_eight(from: &[f64; 8], to: &mut [f64]) {
     }
 }
 
+#[cold]
+fn mark_tile_open<const R: usize>(out: &mut [f64], width: usize, columns: usize) -> bool {
+    for row in out.chunks_mut(width).take(R) {
+        let len = columns.min(row.len());
+        row[..len].fill(f64::NAN);
+    }
+    true
+}
+
 /// The outputs where `R` rows of `A` from `row` on meet `C` groups of columns from `group` on.
 ///
 /// Adds their products for the inner indices `inner`. `strip` has the entries of `B`, with
@@ -128,8 +137,12 @@ fn tile<E: Eight, const R: usize, const C: usize>(
     sums: &mut [[f64; 8]],
     (out, [width, columns]): (&mut [f64], [usize; 2]),
 ) -> bool {
-    let rows: &[f64; R] = product.rows[row..].first_chunk().unwrap();
-    let groups: &[[f64; 8]; C] = product.groups[group..].first_chunk().unwrap();
+    let Some(rows): Option<&[f64; R]> = product.rows[row..].first_chunk() else {
+        return mark_tile_open::<R>(out, width, columns);
+    };
+    let Some(groups): Option<&[[f64; 8]; C]> = product.groups[group..].first_chunk() else {
+        return mark_tile_open::<R>(out, width, columns);
+    };
     let mut now = [[Raised::new(E::splat(0.0)); C]; R];
     if inner.start == 0 {
         for (now, &row) in now.iter_mut().zip(rows) {
@@ -138,7 +151,10 @@ fn tile<E: Eight, const R: usize, const C: usize>(
             }
         }
     } else {
-        let sums: &[_; R] = sums.as_chunks().0.as_chunks::<C>().0.first_chunk().unwrap();
+        let Some(sums): Option<&[_; R]> = sums.as_chunks().0.as_chunks::<C>().0.first_chunk()
+        else {
+            return mark_tile_open::<R>(out, width, columns);
+        };
         for (now, sums) in now.iter_mut().zip(sums) {
             for (now, sum) in now.iter_mut().zip(sums) {
                 *now = Raised::load(sum);
@@ -151,7 +167,9 @@ fn tile<E: Eight, const R: usize, const C: usize>(
         *a = &product.a[(row + r) * product.k..][inner.clone()];
     }
     for (t, row) in strip.chunks(stride).take(inner.len()).enumerate() {
-        let row: &[[f64; 8]; C] = row.as_chunks().0.first_chunk().unwrap();
+        let Some(row): Option<&[[f64; 8]; C]> = row.as_chunks().0.first_chunk() else {
+            return mark_tile_open::<R>(out, width, columns);
+        };
         let mut b = [E::splat(0.0); C];
         for (b, row) in b.iter_mut().zip(row) {
             *b = E::load(row);
@@ -166,7 +184,9 @@ fn tile<E: Eight, const R: usize, const C: usize>(
 
     if inner.end < product.k {
         let sums = sums.as_chunks_mut().0.as_chunks_mut::<C>().0;
-        let sums: &mut [_; R] = sums.first_chunk_mut().unwrap();
+        let Some(sums): Option<&mut [_; R]> = sums.first_chunk_mut() else {
+            return mark_tile_open::<R>(out, width, columns);
+        };
         for (now, sums) in now.iter().zip(sums) {
             for (now, sum) in now.iter().zip(sums) {
                 now.settle().store(sum);
@@ -361,7 +381,10 @@ fn live_bits(numbers: &[f64]) -> f64 {
 fn zero_bits<E: Eight>(rows: &[f64], stride: usize) -> E {
     let mut zeros = E::splat_bits(u64::MAX);
     for (t, row) in rows.chunks(stride).enumerate() {
-        let row = E::load(row.first_chunk().unwrap());
+        let Some(row) = row.first_chunk() else {
+            return E::splat(0.0);
+        };
+        let row = E::load(row);
         let live = E::splat_bits(1 << t).zero_where_below(row.abs(), f64::from_bits(1));
         zeros = zeros.and_not(live);
     }
@@ -395,7 +418,10 @@ fn vanishes<E: Eight>(a: E, b: E) -> E {
 fn eight_sums<E: Eight>(a: &[f64], (strip, stride): (&[f64], usize), out: E) -> (E, bool) {
     let mut sum = Acc::<E, true>::new(E::splat(0.0));
     for (&a, b) in a.iter().zip(strip.chunks(stride)) {
-        sum = sum.add_product(E::splat(a), E::load(b.first_chunk().unwrap()));
+        let Some(b) = b.first_chunk() else {
+            return (out, true);
+        };
+        sum = sum.add_product(E::splat(a), E::load(b));
     }
     let [low, high] = sum.ends(a.len(), underflow(a.len(), 0.0));
     let (value, _) = low.agree(high);
@@ -415,7 +441,10 @@ fn eight_sums<E: Eight>(a: &[f64], (strip, stride): (&[f64], usize), out: E) -> 
     // vanished.
     let mut sure = E::splat_bits(u64::MAX);
     for (&a, b) in a.iter().zip(strip.chunks(stride)) {
-        sure = sure.and_not(vanishes(E::splat(a), E::load(b.first_chunk().unwrap())));
+        let Some(b) = b.first_chunk() else {
+            return (out, true);
+        };
+        sure = sure.and_not(vanishes(E::splat(a), E::load(b)));
     }
     let [mut numbers, mut signs] = [[0.0; 8]; 2];
     out.store(&mut numbers);

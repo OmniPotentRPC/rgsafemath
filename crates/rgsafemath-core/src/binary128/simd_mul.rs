@@ -510,7 +510,7 @@ unsafe fn dom2(
     let mut lo = sticky_lo;
     let mut hi = sticky_hi;
     for lane in 0..2 {
-        if gap_at(a.add(lane), b.add(lane), c.add(lane)) >= 131 {
+        if gap_at(a.add(lane), b.add(lane), c.add(lane)).is_some_and(|gap| gap >= 131) {
             lo = blend2_lane(lo, clo, lane);
             hi = blend2_lane(hi, chi, lane);
         }
@@ -578,14 +578,14 @@ unsafe fn close8(
     store8(out, lo, hi, streaming);
 }
 
-fn gap_at(a: *const Binary128, b: *const Binary128, c: *const Binary128) -> i32 {
+fn gap_at(a: *const Binary128, b: *const Binary128, c: *const Binary128) -> Option<i32> {
     unsafe {
         let a = *a;
         let b = *b;
         let c = *c;
-        let limbs = lane::mul_limbs(a, b).expect("dominate lane has a normal product");
+        let limbs = lane::mul_limbs(a, b)?;
         let ec = ((c.hi >> 48) & 0x7fff) as i32;
-        ec - 16383 - limbs.top
+        Some(ec - 16383 - limbs.top)
     }
 }
 

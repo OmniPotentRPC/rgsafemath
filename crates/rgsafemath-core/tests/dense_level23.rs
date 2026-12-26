@@ -1210,7 +1210,7 @@ fn alpha_multiplies_the_finished_rank_k_sum() {
                 // after `alpha`, the sum of an even and an odd row is `k * 2^-400`, and
                 // the products of two odd rows vanish.
                 let entry = |i: usize, _: usize| {
-                    if i % 2 == 0 {
+                    if i.is_multiple_of(2) {
                         2f64.powi(500)
                     } else {
                         2f64.powi(-900)

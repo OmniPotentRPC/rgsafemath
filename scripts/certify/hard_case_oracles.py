@@ -257,7 +257,8 @@ EXACT = {
     "asinh_certified": mp.asinh,
     "acosh_certified": mp.acosh,
     "atanh_certified": mp.atanh,
-    "cbrt_certified": mp.cbrt,
+    # `mp.cbrt` of a negative number is its principal root, which is complex.
+    "cbrt_certified": lambda x: mp.sign(x) * mp.cbrt(abs(x)),
     "sinhc": lambda x: mp.sinh(x) / x if x else mp.mpf(1),
     "sinhc_e": lambda x: (x * mp.cosh(x) - mp.sinh(x)) / x**3 if x else mp.mpf(1) / 3,
     "ln_gamma_certified": ln_gamma,

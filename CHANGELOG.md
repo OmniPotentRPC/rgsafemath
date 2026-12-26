@@ -196,6 +196,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 
 ### Fixed
+- The `simd128` sums, dots and matrix-vector products return the finite result when a running sum overflows.
+  They returned NaN for terms whose exact sum is finite.
 - `Interval::widen` encloses the exact result of one operation also when that result underflowed or overflowed.
   `widen(1e-200 * 1e-200)` was `[0, 0]` and is `[0, 5e-324]`.
   `widen(f64::MAX + f64::MAX)` was `[inf, inf]` and is `[f64::MAX, inf]`.

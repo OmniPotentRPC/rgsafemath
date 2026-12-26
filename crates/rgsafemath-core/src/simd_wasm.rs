@@ -11,7 +11,7 @@
 
 use core::arch::wasm32::*;
 
-use crate::eft::{Sum2, fma_f64, two_prod_fma, two_sum};
+use crate::eft::{Sum2, finish_dot, fma_f64, two_prod_fma, two_sum};
 
 #[inline(always)]
 unsafe fn load2(ptr: *const f64) -> v128 {
@@ -180,6 +180,31 @@ fn dot_step_choose(fast: bool, sum: &mut v128, comp: &mut v128, a: v128, b: v128
     }
 }
 
+/// `sum + comp` when that is finite, and the exact dot otherwise.
+///
+/// An infinite running sum carries a NaN error. Adding that error would
+/// turn the infinity into NaN. `a` is column-major, with `x.len()` columns.
+#[cold]
+#[inline(never)]
+unsafe fn finish_gemv_row(
+    a: *const f64,
+    m: usize,
+    row: usize,
+    x: &[f64],
+    sum: f64,
+    comp: f64,
+) -> f64 {
+    let value = sum + comp;
+    if value.is_finite() {
+        return value;
+    }
+    let mut terms = alloc::vec::Vec::with_capacity(x.len());
+    for t in 0..x.len() {
+        terms.push(unsafe { *a.add(t * m + row) });
+    }
+    finish_dot(sum, comp, &terms, x)
+}
+
 #[inline(always)]
 fn finish_sum(sum: v128, comp: v128) -> Sum2 {
     let mut acc = Sum2::from_parts(lane0(sum), lane0(comp));
@@ -242,7 +267,7 @@ pub(crate) unsafe fn sum2_simd128(values: &[f64]) -> f64 {
         acc.add(unsafe { *ptr.add(i) });
         i += 1;
     }
-    acc.value()
+    crate::eft::finish_sum(acc.raw_sum(), acc.raw_comp(), values)
 }
 
 /// `n >= 8` and the slices have one length.
@@ -304,7 +329,7 @@ pub(crate) unsafe fn dot2_simd128(x: &[f64], y: &[f64]) -> f64 {
         acc.add_prod(unsafe { *px.add(i) }, unsafe { *py.add(i) });
         i += 1;
     }
-    acc.value()
+    crate::eft::finish_dot(acc.raw_sum(), acc.raw_comp(), x, y)
 }
 
 /// Elementwise compensated `s += a * x`, any length.
@@ -407,7 +432,14 @@ pub(crate) unsafe fn gemv_dot2_simd128(a_cm: &[f64], m: usize, x: &[f64], out: &
             }
             t += block;
         }
-        unsafe { store2(yp.add(row), f64x2_add(sum, comp)) };
+        let total = f64x2_add(sum, comp);
+        if lane0(total).is_finite() && lane1(total).is_finite() {
+            unsafe { store2(yp.add(row), total) };
+        } else {
+            let left = unsafe { finish_gemv_row(a, m, row, x, lane0(sum), lane0(comp)) };
+            let right = unsafe { finish_gemv_row(a, m, row + 1, x, lane1(sum), lane1(comp)) };
+            unsafe { store2(yp.add(row), pack2(left, right)) };
+        }
         row += 2;
     }
     if row < m {
@@ -421,7 +453,14 @@ pub(crate) unsafe fn gemv_dot2_simd128(a_cm: &[f64], m: usize, x: &[f64], out: &
             s = total;
             c += err + residual;
         }
-        unsafe { *yp.add(row) = s + c };
+        let total = s + c;
+        unsafe {
+            *yp.add(row) = if total.is_finite() {
+                total
+            } else {
+                finish_gemv_row(a, m, row, x, s, c)
+            };
+        }
     }
 }
 
@@ -665,7 +704,13 @@ mod tests {
             }
         }
         for row in 0..m {
-            sum[row] += comp[row];
+            let total = sum[row] + comp[row];
+            if total.is_finite() {
+                sum[row] = total;
+                continue;
+            }
+            let terms: Vec<f64> = (0..x.len()).map(|t| a_cm[t * m + row]).collect();
+            sum[row] = crate::eft::finish_dot(sum[row], comp[row], &terms, x);
         }
         sum
     }

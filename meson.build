@@ -58,15 +58,13 @@ if not get_option('with_par')
   cargo_cmd += ['--no-default-features']
 endif
 if host_machine.system() == 'linux'
-  _objcopy = find_program('objcopy', 'llvm-objcopy', required: false)
-  _nm = find_program('nm', 'llvm-nm', required: false)
-  if _objcopy.found() and _nm.found()
-    cargo_cmd += [
-      '--localize-prefix', 'rgsafemath_',
-      '--objcopy', _objcopy.full_path(),
-      '--nm', _nm.full_path(),
-    ]
-  endif
+  _objcopy = find_program('objcopy', 'llvm-objcopy', required: true)
+  _nm = find_program('nm', 'llvm-nm', required: true)
+  cargo_cmd += [
+    '--localize-prefix', 'rgsafemath_',
+    '--objcopy', _objcopy.full_path(),
+    '--nm', _nm.full_path(),
+  ]
 endif
 
 rgsafemath_lib = custom_target(
@@ -146,24 +144,22 @@ endif
 
 if get_option('build_tests')
   if host_machine.system() == 'linux'
-    _archive_nm = find_program('nm', 'llvm-nm', required: false)
-    if _archive_nm.found()
-      test(
-        'static_archive_symbols',
-        py,
-        args: [
-          '-c',
-          'import subprocess, sys; '
-          + 'out = subprocess.check_output([sys.argv[1], "-g", "--defined-only", sys.argv[2]], text=True); '
-          + 'names = [line.split()[-1] for line in out.splitlines() if len(line.split()) >= 2 and not line.endswith(":")]; '
-          + 'extra = sorted({name for name in names if not name.startswith("rgsafemath_")}); '
-          + 'sys.exit("global symbols outside rgsafemath_: " + ", ".join(extra[:8]) if extra else 0)',
-          _archive_nm.full_path(),
-          rgsafemath_lib.full_path(),
-        ],
-        depends: rgsafemath_lib,
-      )
-    endif
+    _archive_nm = find_program('nm', 'llvm-nm', required: true)
+    test(
+      'static_archive_symbols',
+      py,
+      args: [
+        '-c',
+        'import subprocess, sys; '
+        + 'out = subprocess.check_output([sys.argv[1], "-g", "--defined-only", sys.argv[2]], text=True); '
+        + 'names = [line.split()[-1] for line in out.splitlines() if len(line.split()) >= 2 and not line.endswith(":")]; '
+        + 'extra = sorted({name for name in names if not name.startswith("rgsafemath_")}); '
+        + 'sys.exit("global symbols outside rgsafemath_: " + ", ".join(extra[:8]) if extra else 0)',
+        _archive_nm.full_path(),
+        rgsafemath_lib.full_path(),
+      ],
+      depends: rgsafemath_lib,
+    )
   endif
 
   c_test = executable(

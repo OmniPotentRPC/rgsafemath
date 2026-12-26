@@ -299,13 +299,49 @@ fn bench_gram_and_elem(c: &mut Criterion) {
     group.finish();
 }
 
-/// Each function beside the one of the system's `libm`, on 1024 arguments of an interval.
-fn bench_circular_and_hyperbolic(c: &mut Criterion) {
+/// Each elementary function beside the one of the Rust standard library, on 1024 arguments of
+/// an interval.
+fn bench_beside_std(c: &mut Criterion) {
     type Function = fn(f64) -> f64;
     type Slice = fn(&[f64], &mut [f64]);
     type Case = (&'static str, (f64, f64), Function, Function, Option<Slice>);
     type OfTwo = fn(f64, f64) -> f64;
-    let cases: [Case; 10] = [
+    let cases: [Case; 15] = [
+        (
+            "exp",
+            (-30.0, 30.0),
+            f64::exp,
+            rg::exp_certified,
+            Some(rg::exp_certified_slice),
+        ),
+        (
+            "expm1",
+            (-4.0, 4.0),
+            f64::exp_m1,
+            rg::expm1_certified,
+            Some(rg::expm1_certified_slice),
+        ),
+        (
+            "ln",
+            (1e-6, 1e6),
+            f64::ln,
+            rg::ln_certified,
+            Some(rg::ln_certified_slice),
+        ),
+        (
+            "ln1p",
+            (-0.9, 4.0),
+            f64::ln_1p,
+            rg::ln1p_certified,
+            Some(rg::ln1p_certified_slice),
+        ),
+        (
+            "atan",
+            (-10.0, 10.0),
+            f64::atan,
+            rg::atan_certified,
+            Some(rg::atan_certified_slice),
+        ),
         (
             "sin",
             (-10.0, 10.0),
@@ -359,18 +395,19 @@ fn bench_circular_and_hyperbolic(c: &mut Criterion) {
         ),
         ("cbrt", (-10.0, 10.0), f64::cbrt, rg::cbrt_certified, None),
     ];
-    let mut group = c.benchmark_group("circular_and_hyperbolic");
+    let mut group = c.benchmark_group("beside_std");
     group.throughput(Throughput::Elements(1024));
     let mut out = vec![0.0_f64; 1024];
-    let grid = |(lo, hi): (f64, f64)| -> Vec<f64> {
-        // A step that no period of the functions divides, wrapped into the interval.
+    // Multiples of an irrational step, wrapped into the interval. The steps of a pair fill
+    // the rectangle.
+    let points = |step: f64, (lo, hi): (f64, f64)| -> Vec<f64> {
         (0..1024)
-            .map(|i| lo + (hi - lo) * (f64::from(i) * 0.618_033_988_749_894_9).fract())
+            .map(|i| lo + (hi - lo) * (f64::from(i) * step).fract())
             .collect()
     };
-    for (name, interval, system, certified, slice) in cases {
-        let xs = grid(interval);
-        for (kind, f) in [("system", system), ("certified", certified)] {
+    for (name, interval, std, certified, slice) in cases {
+        let xs = points(0.618_033_988_749_894_9, interval);
+        for (kind, f) in [("std", std), ("certified", certified)] {
             group.bench_function(BenchmarkId::new(name, kind), |b| {
                 b.iter(|| black_box(&xs).iter().map(|&x| f(x)).sum::<f64>())
             });
@@ -381,13 +418,14 @@ fn bench_circular_and_hyperbolic(c: &mut Criterion) {
             });
         }
     }
-    let (xs, ys) = (grid((0.1, 10.0)), grid((-3.0, 3.0)));
+    let xs = points(0.754_877_666_246_692_7, (0.1, 10.0));
+    let ys = points(0.569_840_290_998_053_2, (-3.0, 3.0));
     let pairs: [(&str, OfTwo, OfTwo); 2] = [
         ("pow", f64::powf, rg::pow_certified),
         ("hypot", f64::hypot, rg::hypot_certified),
     ];
-    for (name, system, certified) in pairs {
-        for (kind, f) in [("system", system), ("certified", certified)] {
+    for (name, std, certified) in pairs {
+        for (kind, f) in [("std", std), ("certified", certified)] {
             group.bench_function(BenchmarkId::new(name, kind), |b| {
                 b.iter(|| {
                     let (xs, ys) = (black_box(&xs), black_box(&ys));
@@ -401,7 +439,7 @@ fn bench_circular_and_hyperbolic(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    bench_circular_and_hyperbolic,
+    bench_beside_std,
     bench_sum_and_dot,
     bench_gemm_and_ozaki,
     bench_gram_and_elem

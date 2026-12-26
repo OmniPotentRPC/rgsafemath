@@ -19,14 +19,14 @@ fn fold(acc: [f64; LANES]) -> f64 {
 
 fn dot_portable(x: &[f64], y: &[f64]) -> f64 {
     let mut acc = [0.0_f64; LANES];
-    let mut xs = x.chunks_exact(LANES);
-    let mut ys = y.chunks_exact(LANES);
-    for (xc, yc) in (&mut xs).zip(&mut ys) {
+    let (xs, x_rest) = x.as_chunks::<LANES>();
+    let (ys, y_rest) = y.as_chunks::<LANES>();
+    for (xc, yc) in xs.iter().zip(ys) {
         for ((sum, &a), &b) in acc.iter_mut().zip(xc).zip(yc) {
             *sum += a * b;
         }
     }
-    for ((sum, &a), &b) in acc.iter_mut().zip(xs.remainder()).zip(ys.remainder()) {
+    for ((sum, &a), &b) in acc.iter_mut().zip(x_rest).zip(y_rest) {
         *sum += a * b;
     }
     fold(acc)
@@ -34,13 +34,13 @@ fn dot_portable(x: &[f64], y: &[f64]) -> f64 {
 
 fn sum_portable(x: &[f64]) -> f64 {
     let mut acc = [0.0_f64; LANES];
-    let mut xs = x.chunks_exact(LANES);
-    for xc in &mut xs {
+    let (xs, rest) = x.as_chunks::<LANES>();
+    for xc in xs {
         for (sum, &a) in acc.iter_mut().zip(xc) {
             *sum += a;
         }
     }
-    for (sum, &a) in acc.iter_mut().zip(xs.remainder()) {
+    for (sum, &a) in acc.iter_mut().zip(rest) {
         *sum += a;
     }
     fold(acc)
@@ -48,13 +48,13 @@ fn sum_portable(x: &[f64]) -> f64 {
 
 fn asum_portable(x: &[f64]) -> f64 {
     let mut acc = [0.0_f64; LANES];
-    let mut xs = x.chunks_exact(LANES);
-    for xc in &mut xs {
+    let (xs, rest) = x.as_chunks::<LANES>();
+    for xc in xs {
         for (sum, &a) in acc.iter_mut().zip(xc) {
             *sum += a.abs();
         }
     }
-    for (sum, &a) in acc.iter_mut().zip(xs.remainder()) {
+    for (sum, &a) in acc.iter_mut().zip(rest) {
         *sum += a.abs();
     }
     fold(acc)

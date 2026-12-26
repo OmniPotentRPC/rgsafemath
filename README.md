@@ -28,8 +28,9 @@
 
 For a table-based binary64 exponential, include `rgsafemath_scalar.hpp` and
 call `rgsafemath::exp_table(x)`. For the natural logarithm, include
-`rgsafemath_log.hpp` and call `rgsafemath::log_table(x)`. The two headers
-need C++17 and no Rust library.
+`rgsafemath_log.hpp` and call `rgsafemath::log_table(x)`. Use
+`rgsafemath::log1p_table(x)` for log(1 + x) when adding x to one can
+lose significant digits. The two headers need C++17 and no Rust library.
 Meson exposes `rgsafemath_scalar_dep` with `-Dscalar_only=true`.
 CMake exposes `rgsafemath::scalar` with `-DRGSAFEMATH_SCALAR_ONLY=ON`.
 

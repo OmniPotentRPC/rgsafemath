@@ -1370,6 +1370,42 @@ inline std::pair<double, double> sinhc_pair_certified(double x) noexcept {
     return {sinhc, e};
 }
 
+/// `sin(x)` of an angle in radians.
+inline double sin_certified(double x) noexcept { return rgsafemath_sin_certified(x); }
+/// `cos(x)` of an angle in radians.
+inline double cos_certified(double x) noexcept { return rgsafemath_cos_certified(x); }
+/// `tan(x)` of an angle in radians.
+inline double tan_certified(double x) noexcept { return rgsafemath_tan_certified(x); }
+/// `(sin(x), cos(x))` from one argument reduction.
+inline std::pair<double, double> sincos_certified(double x) noexcept {
+    double s = 0.0;
+    double c = 0.0;
+    rgsafemath_sincos(x, &s, &c);
+    return {s, c};
+}
+inline double sinh_certified(double x) noexcept { return rgsafemath_sinh_certified(x); }
+inline double cosh_certified(double x) noexcept { return rgsafemath_cosh_certified(x); }
+inline double tanh_certified(double x) noexcept { return rgsafemath_tanh_certified(x); }
+/// `(sinh(x), cosh(x))` from one exponential.
+inline std::pair<double, double> sinhcosh_certified(double x) noexcept {
+    double s = 0.0;
+    double c = 0.0;
+    rgsafemath_sinhcosh(x, &s, &c);
+    return {s, c};
+}
+inline double asinh_certified(double x) noexcept { return rgsafemath_asinh_certified(x); }
+/// Inverse hyperbolic cosine, NaN below 1.
+inline double acosh_certified(double x) noexcept { return rgsafemath_acosh_certified(x); }
+/// Inverse hyperbolic tangent, infinite at -1 and 1 and NaN beyond.
+inline double atanh_certified(double x) noexcept { return rgsafemath_atanh_certified(x); }
+/// `x^y` with the special cases of C99.
+inline double pow_certified(double x, double y) noexcept { return rgsafemath_pow_certified(x, y); }
+/// `sqrt(x^2 + y^2)` without overflow or underflow on the way.
+inline double hypot_certified(double x, double y) noexcept {
+    return rgsafemath_hypot_certified(x, y);
+}
+inline double cbrt_certified(double x) noexcept { return rgsafemath_cbrt_certified(x); }
+
 namespace detail {
 
 inline void require_ok(int32_t rc, const char *what) {
@@ -1592,6 +1628,61 @@ inline void sincospi_certified_slice(
     detail::require_disjoint(xs, n, c_out, n, sizeof(double), what);
     detail::require_disjoint(s_out, n, c_out, n, sizeof(double), what);
     rgsafemath_sincospi_slice(xs, n, s_out, c_out);
+}
+
+/// Batched certified `sin(x)`.
+inline void sin_certified_slice(const double *xs, double *out, std::size_t n) {
+    const char *what = "rgsafemath::sin_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_sin_slice(xs, out, n), what);
+}
+
+/// Batched certified `cos(x)`.
+inline void cos_certified_slice(const double *xs, double *out, std::size_t n) {
+    const char *what = "rgsafemath::cos_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_cos_slice(xs, out, n), what);
+}
+
+/// Batched certified `(sin(x), cos(x))`.
+inline void sincos_certified_slice(
+    const double *xs, std::size_t n, double *s_out, double *c_out) {
+    const char *what = "rgsafemath::sincos_certified_slice failed";
+    detail::require_disjoint(xs, n, s_out, n, sizeof(double), what);
+    detail::require_disjoint(xs, n, c_out, n, sizeof(double), what);
+    detail::require_disjoint(s_out, n, c_out, n, sizeof(double), what);
+    rgsafemath_sincos_slice(xs, n, s_out, c_out);
+}
+
+/// Batched certified `sinh(x)`.
+inline void sinh_certified_slice(const double *xs, double *out, std::size_t n) {
+    const char *what = "rgsafemath::sinh_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_sinh_slice(xs, out, n), what);
+}
+
+/// Batched certified `cosh(x)`.
+inline void cosh_certified_slice(const double *xs, double *out, std::size_t n) {
+    const char *what = "rgsafemath::cosh_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_cosh_slice(xs, out, n), what);
+}
+
+/// Batched certified `(sinh(x), cosh(x))`.
+inline void sinhcosh_certified_slice(
+    const double *xs, std::size_t n, double *s_out, double *c_out) {
+    const char *what = "rgsafemath::sinhcosh_certified_slice failed";
+    detail::require_disjoint(xs, n, s_out, n, sizeof(double), what);
+    detail::require_disjoint(xs, n, c_out, n, sizeof(double), what);
+    detail::require_disjoint(s_out, n, c_out, n, sizeof(double), what);
+    rgsafemath_sinhcosh_slice(xs, n, s_out, c_out);
+}
+
+/// Batched certified `tanh(x)`.
+inline void tanh_certified_slice(const double *xs, double *out, std::size_t n) {
+    const char *what = "rgsafemath::tanh_certified_slice failed";
+    detail::require_disjoint(xs, n, out, n, sizeof(double), what);
+    detail::require_ok(rgsafemath_tanh_slice(xs, out, n), what);
 }
 
 /// Rank-invariant, bit-exact reproducible superaccumulator (MPI / OpenMP safe).
@@ -3165,6 +3256,57 @@ inline void sincospi_certified_slice(
         throw std::invalid_argument("rgsafemath::sincospi_certified_slice length mismatch");
     }
     sincospi_certified_slice(xs.data(), xs.size(), s_out.data(), c_out.data());
+}
+
+inline void sin_certified_slice(std::span<const double> xs, std::span<double> out) {
+    if (xs.size() != out.size()) {
+        throw std::invalid_argument("rgsafemath::sin_certified_slice length mismatch");
+    }
+    sin_certified_slice(xs.data(), out.data(), xs.size());
+}
+
+inline void cos_certified_slice(std::span<const double> xs, std::span<double> out) {
+    if (xs.size() != out.size()) {
+        throw std::invalid_argument("rgsafemath::cos_certified_slice length mismatch");
+    }
+    cos_certified_slice(xs.data(), out.data(), xs.size());
+}
+
+inline void sincos_certified_slice(
+    std::span<const double> xs, std::span<double> s_out, std::span<double> c_out) {
+    if (xs.size() != s_out.size() || xs.size() != c_out.size()) {
+        throw std::invalid_argument("rgsafemath::sincos_certified_slice length mismatch");
+    }
+    sincos_certified_slice(xs.data(), xs.size(), s_out.data(), c_out.data());
+}
+
+inline void sinh_certified_slice(std::span<const double> xs, std::span<double> out) {
+    if (xs.size() != out.size()) {
+        throw std::invalid_argument("rgsafemath::sinh_certified_slice length mismatch");
+    }
+    sinh_certified_slice(xs.data(), out.data(), xs.size());
+}
+
+inline void cosh_certified_slice(std::span<const double> xs, std::span<double> out) {
+    if (xs.size() != out.size()) {
+        throw std::invalid_argument("rgsafemath::cosh_certified_slice length mismatch");
+    }
+    cosh_certified_slice(xs.data(), out.data(), xs.size());
+}
+
+inline void sinhcosh_certified_slice(
+    std::span<const double> xs, std::span<double> s_out, std::span<double> c_out) {
+    if (xs.size() != s_out.size() || xs.size() != c_out.size()) {
+        throw std::invalid_argument("rgsafemath::sinhcosh_certified_slice length mismatch");
+    }
+    sinhcosh_certified_slice(xs.data(), xs.size(), s_out.data(), c_out.data());
+}
+
+inline void tanh_certified_slice(std::span<const double> xs, std::span<double> out) {
+    if (xs.size() != out.size()) {
+        throw std::invalid_argument("rgsafemath::tanh_certified_slice length mismatch");
+    }
+    tanh_certified_slice(xs.data(), out.data(), xs.size());
 }
 
 static inline double blue_norm2(std::span<const double> x) noexcept {

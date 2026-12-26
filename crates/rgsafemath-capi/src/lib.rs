@@ -3392,18 +3392,61 @@ pub unsafe extern "C" fn rgsafemath_cospi_slice(xs: *const f64, out: *mut f64, n
     unsafe { map_f64_slice(xs, out, n, rgsafemath_core::cospi_certified_slice) }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rgsafemath_sincospi(x: f64, s_out: *mut f64, c_out: *mut f64) {
-    if !s_out.is_null() && !c_out.is_null() && core::ptr::eq(s_out, c_out) {
+/// Writes a pair of results. A null or misaligned pointer is skipped, and nothing is written
+/// if both pointers are the same.
+unsafe fn write_pair(pair: (f64, f64), first_out: *mut f64, second_out: *mut f64) {
+    if !first_out.is_null() && core::ptr::eq(first_out, second_out) {
         return;
     }
-    let (s, c) = rgsafemath_core::sincospi_certified(x);
-    if !s_out.is_null() && s_out.is_aligned() {
-        unsafe { *s_out = s };
+    for (value, out) in [(pair.0, first_out), (pair.1, second_out)] {
+        if !out.is_null() && out.is_aligned() {
+            unsafe { *out = value };
+        }
     }
-    if !c_out.is_null() && c_out.is_aligned() {
-        unsafe { *c_out = c };
+}
+
+/// Runs a slice kernel with two results per element. The input may alias an output. Nothing
+/// is written if the outputs overlap each other.
+unsafe fn map_f64_pair_slice(
+    xs: *const f64,
+    n: usize,
+    first_out: *mut f64,
+    second_out: *mut f64,
+    kernel: fn(&[f64], &mut [f64], &mut [f64]),
+) {
+    if n == 0 {
+        return;
     }
+    let (Ok(x_span), Ok(first_span), Ok(second_span)) = (
+        f64_span(xs, n),
+        f64_span_mut(first_out, n),
+        f64_span_mut(second_out, n),
+    ) else {
+        return;
+    };
+    if ranges_overlap(first_span, second_span) {
+        return;
+    }
+    let src = unsafe { slice::from_raw_parts(xs, n) };
+    if ranges_overlap(x_span, first_span) || ranges_overlap(x_span, second_span) {
+        let (mut first, mut second) = (vec![0.0; n], vec![0.0; n]);
+        kernel(src, &mut first, &mut second);
+        unsafe {
+            core::ptr::copy_nonoverlapping(first.as_ptr(), first_out, n);
+            core::ptr::copy_nonoverlapping(second.as_ptr(), second_out, n);
+        }
+    } else {
+        kernel(
+            src,
+            unsafe { slice::from_raw_parts_mut(first_out, n) },
+            unsafe { slice::from_raw_parts_mut(second_out, n) },
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sincospi(x: f64, s_out: *mut f64, c_out: *mut f64) {
+    unsafe { write_pair(rgsafemath_core::sincospi_certified(x), s_out, c_out) };
 }
 
 #[unsafe(no_mangle)]
@@ -3413,55 +3456,132 @@ pub unsafe extern "C" fn rgsafemath_sincospi_slice(
     s_out: *mut f64,
     c_out: *mut f64,
 ) {
-    if n == 0 {
-        return;
-    }
-    let x_span = match f64_span(xs, n) {
-        Ok(span) => span,
-        Err(_) => return,
-    };
-    let s_span = match f64_span_mut(s_out, n) {
-        Ok(span) => span,
-        Err(_) => return,
-    };
-    let c_span = match f64_span_mut(c_out, n) {
-        Ok(span) => span,
-        Err(_) => return,
-    };
-    if ranges_overlap(s_span, c_span) {
-        return;
-    }
-    let overlap = ranges_overlap(x_span, s_span) || ranges_overlap(x_span, c_span);
-    if overlap {
-        let src = unsafe { slice::from_raw_parts(xs, n) }.to_vec();
-        let mut s_tmp = vec![0.0; n];
-        let mut c_tmp = vec![0.0; n];
-        rgsafemath_core::sincospi_certified_slice(&src, &mut s_tmp, &mut c_tmp);
-        unsafe {
-            core::ptr::copy_nonoverlapping(s_tmp.as_ptr(), s_out, n);
-            core::ptr::copy_nonoverlapping(c_tmp.as_ptr(), c_out, n);
-        }
-    } else {
-        rgsafemath_core::sincospi_certified_slice(
-            unsafe { slice::from_raw_parts(xs, n) },
-            unsafe { slice::from_raw_parts_mut(s_out, n) },
-            unsafe { slice::from_raw_parts_mut(c_out, n) },
-        );
-    }
+    let kernel = rgsafemath_core::sincospi_certified_slice;
+    unsafe { map_f64_pair_slice(xs, n, s_out, c_out, kernel) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sinhc_pair(x: f64, sinhc_out: *mut f64, e_out: *mut f64) {
-    if !sinhc_out.is_null() && !e_out.is_null() && core::ptr::eq(sinhc_out, e_out) {
-        return;
-    }
-    let (sh, e) = rgsafemath_core::sinhc_pair_certified(x);
-    if !sinhc_out.is_null() && sinhc_out.is_aligned() {
-        unsafe { *sinhc_out = sh };
-    }
-    if !e_out.is_null() && e_out.is_aligned() {
-        unsafe { *e_out = e };
-    }
+    unsafe { write_pair(rgsafemath_core::sinhc_pair_certified(x), sinhc_out, e_out) };
+}
+
+// Circular functions of an angle in radians, hyperbolic functions and powers.
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_sin_certified(x: f64) -> f64 {
+    rgsafemath_core::sin_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_cos_certified(x: f64) -> f64 {
+    rgsafemath_core::cos_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_tan_certified(x: f64) -> f64 {
+    rgsafemath_core::tan_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sincos(x: f64, s_out: *mut f64, c_out: *mut f64) {
+    unsafe { write_pair(rgsafemath_core::sincos_certified(x), s_out, c_out) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_sinh_certified(x: f64) -> f64 {
+    rgsafemath_core::sinh_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_cosh_certified(x: f64) -> f64 {
+    rgsafemath_core::cosh_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_tanh_certified(x: f64) -> f64 {
+    rgsafemath_core::tanh_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sinhcosh(x: f64, s_out: *mut f64, c_out: *mut f64) {
+    unsafe { write_pair(rgsafemath_core::sinhcosh_certified(x), s_out, c_out) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_asinh_certified(x: f64) -> f64 {
+    rgsafemath_core::asinh_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_acosh_certified(x: f64) -> f64 {
+    rgsafemath_core::acosh_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_atanh_certified(x: f64) -> f64 {
+    rgsafemath_core::atanh_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_pow_certified(x: f64, y: f64) -> f64 {
+    rgsafemath_core::pow_certified(x, y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_hypot_certified(x: f64, y: f64) -> f64 {
+    rgsafemath_core::hypot_certified(x, y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_cbrt_certified(x: f64) -> f64 {
+    rgsafemath_core::cbrt_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sin_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::sin_certified_slice) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_cos_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::cos_certified_slice) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sincos_slice(
+    xs: *const f64,
+    n: usize,
+    s_out: *mut f64,
+    c_out: *mut f64,
+) {
+    let kernel = rgsafemath_core::sincos_certified_slice;
+    unsafe { map_f64_pair_slice(xs, n, s_out, c_out, kernel) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sinh_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::sinh_certified_slice) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_cosh_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::cosh_certified_slice) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sinhcosh_slice(
+    xs: *const f64,
+    n: usize,
+    s_out: *mut f64,
+    c_out: *mut f64,
+) {
+    let kernel = rgsafemath_core::sinhcosh_certified_slice;
+    unsafe { map_f64_pair_slice(xs, n, s_out, c_out, kernel) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_tanh_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::tanh_certified_slice) }
 }
 
 // ============================================================================

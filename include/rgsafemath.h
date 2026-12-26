@@ -243,7 +243,9 @@ int32_t rgsafemath_gram_upper_ozaki_ii(
  *   ln 0.501, ln1p 0.501, exp 0.502, expm1 0.502, atan 0.501,
  *   half_minus_atan_over_pi 0.501, erfcx 0.510, erfcx_deriv 0.503, erfc 0.511, erf 0.505,
  *   lambert_w0 0.519, lambert_wm1 0.509, phi1 0.519, phi2 0.508,
- *   sinpi 0.511, cospi 0.511, sinhc_pair 0.514 and 0.510, log1mexp 0.502.
+ *   sinpi 0.511, cospi 0.511, sinhc_pair 0.514 and 0.510, log1mexp 0.502,
+ *   sin 0.511, cos 0.511, tan 0.501, sinh 0.502, cosh 0.502, tanh 0.502, asinh 0.501,
+ *   acosh 0.501, atanh 0.501, pow 0.501, hypot 0.501, cbrt 0.501.
  *
  * log_add_exp and log_sinh_positive reach 0.501 away from their zeros. Next to a zero
  * their relative error has no bound. log_sum_exp rounds several times and can be off by a
@@ -273,6 +275,34 @@ double rgsafemath_sinpi_certified(double x);
 double rgsafemath_cospi_certified(double x);
 void rgsafemath_sincospi(double x, double *s_out, double *c_out);
 void rgsafemath_sinhc_pair(double x, double *sinhc_out, double *e_out);
+
+/* Circular functions of an angle in radians, over the full range of binary64. For a
+ * multiple of pi, rgsafemath_sinpi_certified and rgsafemath_cospi_certified take the
+ * factor itself, and have exact zeros. */
+double rgsafemath_sin_certified(double x);
+double rgsafemath_cos_certified(double x);
+double rgsafemath_tan_certified(double x);
+/* sin(x) and cos(x) from one argument reduction. A null pointer is skipped. Nothing is
+ * written if both pointers are the same. */
+void rgsafemath_sincos(double x, double *s_out, double *c_out);
+
+/* Hyperbolic functions and their inverses. acosh is NaN below 1. atanh is infinite at -1
+ * and 1, and NaN beyond. */
+double rgsafemath_sinh_certified(double x);
+double rgsafemath_cosh_certified(double x);
+double rgsafemath_tanh_certified(double x);
+/* sinh(x) and cosh(x) from one exponential, with the pointer rules of rgsafemath_sincos. */
+void rgsafemath_sinhcosh(double x, double *s_out, double *c_out);
+double rgsafemath_asinh_certified(double x);
+double rgsafemath_acosh_certified(double x);
+double rgsafemath_atanh_certified(double x);
+
+/* x^y with the special cases of C99, sqrt(x^2 + y^2) without overflow or underflow on the
+ * way, and the cube root. */
+double rgsafemath_pow_certified(double x, double y);
+double rgsafemath_hypot_certified(double x, double y);
+double rgsafemath_cbrt_certified(double x);
+
 double rgsafemath_log_add_exp_certified(double a, double b);
 double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
 
@@ -351,6 +381,13 @@ int32_t rgsafemath_phi2_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_sinpi_slice(const double *xs, double *out, size_t n);
 int32_t rgsafemath_cospi_slice(const double *xs, double *out, size_t n);
 void rgsafemath_sincospi_slice(const double *xs, size_t n, double *s_out, double *c_out);
+int32_t rgsafemath_sin_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_cos_slice(const double *xs, double *out, size_t n);
+void rgsafemath_sincos_slice(const double *xs, size_t n, double *s_out, double *c_out);
+int32_t rgsafemath_sinh_slice(const double *xs, double *out, size_t n);
+int32_t rgsafemath_cosh_slice(const double *xs, double *out, size_t n);
+void rgsafemath_sinhcosh_slice(const double *xs, size_t n, double *s_out, double *c_out);
+int32_t rgsafemath_tanh_slice(const double *xs, double *out, size_t n);
 
 /* Rank-invariant bit-exact reproducible superaccumulator (v0.3.0, 552 bytes, MPI-safe POD) */
 #define RGSAFEMATH_REPRO_LIMBS 67

@@ -124,10 +124,14 @@ jobs:
           CARGO_BUILD_TARGET: ${{ matrix.target }}
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER: ${{ matrix.emulator }}
         run: |
-          cargo test -p rgsafemath-core --test kernel_bits --test certified_hard_cases
-          cargo test -p rgsafemath-core --no-default-features --test kernel_bits --test certified_hard_cases
+          # `outward` and `Interval` share their rounding, and the unit tests compare the two.
+          # `interval_tight_oracle` compares that rounding with exact integers.
+          tests=(--test kernel_bits --test certified_hard_cases --test interval_tight_oracle)
+          cargo test -p rgsafemath-core "${tests[@]}"
+          cargo test -p rgsafemath-core --no-default-features "${tests[@]}"
           cargo test -p rgsafemath-core --lib -- \
-            eft:: exact:: scan:: lanes:: frameops:: batchgeom:: software_sqrt
+            eft:: exact:: scan:: lanes:: frameops:: batchgeom:: software_sqrt \
+            circular:: hyperbolic:: power:: outward:: cert::
       - name: Run the C++ header tests on this CPU
         if: matrix.emulator
         env:

@@ -140,7 +140,14 @@ if do_install
   )
 endif
 
-hwy_dep = dependency('libhwy', version: '>=1.0', required: get_option('with_highway'))
+# Highway uses compiler integer extensions in its public headers.
+# Keep pedantic errors on our code when the dependency lives in a prefix.
+hwy_dep = dependency(
+  'libhwy',
+  version: '>=1.0',
+  required: get_option('with_highway'),
+  include_type: 'system',
+)
 if hwy_dep.found()
   rgsafemath_hwy_lib = static_library(
     'rgsafemath_highway',

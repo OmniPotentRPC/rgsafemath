@@ -2,13 +2,39 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _find_grep() -> str | None:
+    grep = shutil.which("grep")
+    if grep is not None:
+        return grep
+    if sys.platform != "win32":
+        return None
+    candidates: list[Path] = []
+    git = shutil.which("git")
+    if git is not None:
+        for parent in Path(git).resolve().parents:
+            candidates.append(parent / "usr" / "bin" / "grep.exe")
+    for env_var in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+        root = os.environ.get(env_var)
+        if root:
+            candidates.append(Path(root) / "Git" / "usr" / "bin" / "grep.exe")
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Programs" / "Git" / "usr" / "bin" / "grep.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def test_shader_states_the_cutoff_and_the_gate_pins_the_bits():
@@ -25,13 +51,35 @@ def test_shader_states_the_cutoff_and_the_gate_pins_the_bits():
     assert 'check_not_silent_zero(\n    "dot2 ones n=1456000"' not in probe
 
 
-@pytest.mark.skipif(shutil.which("grep") is None, reason="needs grep")
+def test_find_grep_falls_back_to_git_for_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    git_dir = tmp_path / "Git"
+    git_exe = git_dir / "cmd" / "git.exe"
+    grep_exe = git_dir / "usr" / "bin" / "grep.exe"
+    git_exe.parent.mkdir(parents=True)
+    grep_exe.parent.mkdir(parents=True)
+    git_exe.write_text("")
+    grep_exe.write_text("")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shutil, "which", lambda name: str(git_exe) if name == "git" else None)
+    assert _find_grep() == str(grep_exe)
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.delenv("ProgramW6432", raising=False)
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    assert _find_grep() == str(grep_exe)
+
+
 def test_status_error_does_not_satisfy_the_long_dot_grep(tmp_path: Path):
+    grep = _find_grep()
+    if grep is None:
+        pytest.skip("needs grep")
     script_line = "ok   dot2 ones n=1456000 4136378000000000"
     good = tmp_path / "good.txt"
     bad = tmp_path / "bad.txt"
     good.write_text("ok   dot2 ones n=1456000 4136378000000000 45409.7 ms\n")
     bad.write_text("ok   dot2 ones n=1456000 RuntimeError: status 1 45409.7 ms\n")
-    grep = shutil.which("grep")
     assert subprocess.call([grep, "-q", script_line, str(good)]) == 0
     assert subprocess.call([grep, "-q", script_line, str(bad)]) == 1

@@ -706,7 +706,7 @@ pub unsafe extern "C" fn rgsafemath_hardware_topology(out: *mut RgsafemathHardwa
     if topo.has_neon {
         simd_flags |= 1 << 4;
     }
-    if topo.has_simd128 {
+    if topo.has_simd128() {
         simd_flags |= 1 << 5;
     }
     unsafe {

@@ -201,15 +201,23 @@ def repro_sum(values: ArrayLike) -> np.float64:
     return dispatch_many("repro_sum", [np.asarray(values)])[0]
 
 
+def _number_or(exact: np.float64, value: np.float64) -> np.float64:
+    """``exact``, or ``value`` if that is NaN. ``value`` keeps the payload of the first NaN."""
+    return value if np.isnan(exact) else exact
+
+
 def sum2(values: ArrayLike) -> np.float64:
     """Canonical lane ``sum2`` on the device. Empty input is the defined ``+0``.
 
     Eight or more values use four workgroups of four native lanes.
     Shorter inputs stay sequential.
+    A running sum can overflow on the way to a finite sum. Where the result is
+    not finite, a second dispatch takes the exact sum, as the native ``sum2`` does.
     """
     array = _as_f64_1d(values)
     name = "sum2_par" if array.size >= 8 else "sum2"
-    return dispatch_many(name, [array])[0]
+    value = dispatch_many(name, [array])[0]
+    return value if np.isfinite(value) else _number_or(repro_sum(array), value)
 
 
 def _program_array(words: list[int]) -> np.ndarray:
@@ -230,14 +238,35 @@ def _lane_payload(left: np.ndarray, right: np.ndarray) -> np.ndarray:
 
 
 def dot2(x: ArrayLike, y: ArrayLike) -> np.float64:
-    """Canonical lane ``dot2`` on the device. Empty input is the defined ``+0``."""
+    """Canonical lane ``dot2`` on the device. Empty input is the defined ``+0``.
+
+    Where the result is not finite, ``repro_dot`` takes the exact sum on the
+    device, as the native ``dot2`` does. The infinity or NaN of the running sum
+    stays where a product needs the wide accumulator, and on a host without the
+    ``wgpu`` device that ``repro_dot`` uses.
+    """
     left = _as_f64_1d(x)
     right = _as_f64_1d(y)
     if left.shape != right.shape:
         raise ValueError("dot2: slice lengths differ")
     if left.size == 0:
         return np.float64(0.0)
-    return dispatch_many("dot2", [_lane_payload(left, right)])[0]
+    value = dispatch_many("dot2", [_lane_payload(left, right)])[0]
+    return value if np.isfinite(value) else _exact_dot_or(value, left, right)
+
+
+def _exact_dot_or(value: np.float64, left: np.ndarray, right: np.ndarray) -> np.float64:
+    from rgsafemath.webgpu_repro import WebGPUUnavailable, WideAccumulatorRequired
+    from rgsafemath.webgpu_repro import repro_dot as run
+
+    try:
+        return _number_or(run(left, right), value)
+    except WideAccumulatorRequired:
+        return value
+    except WebGPUUnavailable:
+        if sys.platform == "emscripten":
+            raise
+        return value
 
 
 def repro_dot(x: ArrayLike, y: ArrayLike) -> np.float64:

@@ -440,6 +440,7 @@ fn sum2_add(sum: vec2<u32>, comp: vec2<u32>, x: vec2<u32>) -> Pair {
     return Pair(ts.s, fadd_bits(comp, ts.e));
 }
 
+// An infinite or NaN sum has no error to add. The native sum2 returns it alone.
 fn sum2_value(sum: vec2<u32>, comp: vec2<u32>) -> vec2<u32> {
     if (is_nonfinite(sum)) {
         return sum;

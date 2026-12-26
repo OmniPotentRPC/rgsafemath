@@ -349,6 +349,9 @@ The shaders emulate the reduction with integer limbs.
 =webgpu.dot2= runs those integer add, multiply, divide, and fused multiply-add
 operations as sixteen workgroups.
 Each workgroup is one lane, and a second dispatch merges those lanes.
+The wait for those lanes is two minutes plus one millisecond for every 32 input
+bytes.
+That longer wait lets a long =dot2= finish on SwiftShader.
 The lane kernel calls each operation from one site.
 The interpreter for =erfcx= stays a sequential loop with one site per operation.
 The lane counts match the native product.
@@ -359,6 +362,9 @@ The scalar tail is last.
 =erfcx= and =erfcx_deriv= follow the certified scalar steps.
 Headless Chrome on SwiftShader returns the native bits, including =dot2= of
 [1e16, 1, -1e16] with [1, 1, 1], which is 1, and =erfcx(1)=.
+Where =webgpu.sum2= or =webgpu.dot2= is not finite, the device also takes the
+exact sum, because a running sum can overflow on the way to a finite one.
+=webgpu.dot2= stays infinite or NaN where a product needs the wide accumulator.
 An empty =dot2= is +0 and is not dispatched.
 A missing adapter raises =RuntimeError= and does not substitute a host result.
 

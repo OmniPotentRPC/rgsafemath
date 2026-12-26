@@ -42,7 +42,6 @@ pub struct HardwareTopology {
     pub has_avx2: bool,
     pub has_fma: bool,
     pub has_neon: bool,
-    pub has_simd128: bool,
 }
 
 impl HardwareTopology {
@@ -61,8 +60,13 @@ impl HardwareTopology {
             has_avx2: cfg!(target_feature = "avx2"),
             has_fma: cfg!(target_feature = "fma"),
             has_neon: cfg!(target_feature = "neon"),
-            has_simd128: cfg!(target_feature = "simd128"),
         }
+    }
+
+    /// Whether this build has the 128-bit SIMD instructions of WebAssembly.
+    #[must_use]
+    pub const fn has_simd128(&self) -> bool {
+        cfg!(target_feature = "simd128")
     }
 
     /// Profile selected from the detected ISA, not from `-C target-cpu`.
@@ -142,11 +146,10 @@ fn set_isa(topo: &mut HardwareTopology) {
     topo.has_avx2 = isa.2;
     topo.has_fma = isa.3;
     topo.has_neon = isa.4;
-    topo.has_simd128 = isa.5;
 }
 
 #[cfg(feature = "std")]
-fn runtime_isa() -> (bool, bool, bool, bool, bool, bool) {
+fn runtime_isa() -> (bool, bool, bool, bool, bool) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         (
@@ -154,7 +157,6 @@ fn runtime_isa() -> (bool, bool, bool, bool, bool, bool) {
             std::arch::is_x86_feature_detected!("avx512vnni"),
             std::arch::is_x86_feature_detected!("avx2"),
             std::arch::is_x86_feature_detected!("fma"),
-            false,
             false,
         )
     }
@@ -166,19 +168,11 @@ fn runtime_isa() -> (bool, bool, bool, bool, bool, bool) {
             false,
             false,
             std::arch::is_aarch64_feature_detected!("neon"),
-            false,
         )
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        (
-            false,
-            false,
-            false,
-            false,
-            false,
-            cfg!(target_feature = "simd128"),
-        )
+        (false, false, false, false, false)
     }
 }
 
@@ -302,7 +296,6 @@ mod hwloc_dl {
             has_avx2: false,
             has_fma: false,
             has_neon: false,
-            has_simd128: false,
         })
     }
 
@@ -385,7 +378,6 @@ fn sysfs_linux() -> Option<HardwareTopology> {
         has_avx2: false,
         has_fma: false,
         has_neon: false,
-        has_simd128: false,
     })
 }
 
@@ -566,7 +558,7 @@ mod tests {
         assert!(!topo.has_avx2);
         assert!(!topo.has_fma);
         assert!(!topo.has_neon);
-        assert_eq!(topo.has_simd128, cfg!(target_feature = "simd128"));
+        assert_eq!(topo.has_simd128(), cfg!(target_feature = "simd128"));
         assert_eq!(topo.runtime_cpu_profile(), crate::PORTABLE_PROFILE);
     }
 

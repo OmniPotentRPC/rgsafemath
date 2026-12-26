@@ -145,5 +145,25 @@ def _keep_content_ids(app, doctree, docname):
             box["ids"] = [key for key in box["ids"] if key not in child["ids"]]
 
 
+def _repair_api_docs(app, exception) -> None:
+    """Fix Doxygen index anchors and absolute FORD links in the built site."""
+    if exception is not None:
+        return
+    import importlib.util
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[2] / "scripts" / "repair_api_docs.py"
+    spec = importlib.util.spec_from_file_location("repair_api_docs", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    site = Path(app.outdir)
+    if (site / "c-api").is_dir():
+        module.repair_doxygen(site / "c-api")
+    if (site / "fortran").is_dir():
+        module.repair_ford(site / "fortran")
+
+
 def setup(app) -> None:
     app.connect("doctree-resolved", _keep_content_ids)
+    # Run after the API pages have been copied into the site.
+    app.connect("build-finished", _repair_api_docs, priority=900)

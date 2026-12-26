@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import pathlib
+import warnings
 
 import numpy as np
 import pytest
@@ -413,6 +414,34 @@ def test_erfcx_gradient_survives_cancellation(x: float, want: float) -> None:
     _ensure_registered()
     got = float(jax.jit(jax.grad(jax_ops.erfcx))(jnp.float64(x)))
     assert got == pytest.approx(want, rel=4e-16, abs=0.0)
+
+
+def test_erfcx_gradient_warns_once_with_a_library_from_0_13_0(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rgsafemath
+
+    _ensure_registered()
+    certified = "rgsafemath_xla_erfcx_deriv_certified_f64"
+    monkeypatch.setitem(
+        jax_ops._REGISTERED_TARGETS, "cpu", jax_ops._REGISTERED_TARGETS["cpu"] - {certified}
+    )
+    jax_ops._warn_old_erfcx_deriv.cache_clear()
+    x = np.array([0.0, 3.0, 9.75, 1000.0])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = jax.jit(jax.vmap(jax.grad(jax_ops.erfcx)))(jnp.asarray(x))
+        jax.grad(jax_ops.erfcx)(jnp.float64(2.0))
+    y = rgsafemath.erfcx_certified_slice(x)
+    _bits_equal(got, rgsafemath.erfcx_deriv_slice(x, y))
+    assert [certified in str(w.message) for w in caught] == [True]
+
+
+def test_erfcx_gradient_does_not_warn_with_the_current_library() -> None:
+    _ensure_registered()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        jax.grad(jax_ops.erfcx)(jnp.float64(3.0))
 
 
 def test_cuda_xla_ffi_optional() -> None:

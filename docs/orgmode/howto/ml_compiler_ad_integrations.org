@@ -33,6 +33,8 @@ Registered kernels include:
 - =erfcx_certified=: the rule calls =rgsafemath_erfcx_deriv_certified=.
   One rational function gives the difference itself, within 0.51 ULP everywhere.
   The JAX rule calls its slice.
+  With a JAX library built from 0.13.0 it calls =rgsafemath_erfcx_deriv_slice=
+  and warns once.
   The PyTorch rule calls =rgsafemath_erfcx_deriv_slice= with =y = erfcx(x)=.
   The CUDA kernel has the same steps.
   From =x = 10= on it sums the asymptotic series, within 0.51 ULP.

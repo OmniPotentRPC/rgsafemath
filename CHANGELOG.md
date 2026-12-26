@@ -4,7 +4,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
-## [0.13.1] - 2026-12-25
+## [0.14.0] - 2026-12-26
+
+The functions that `tests/kernel_bits.rs` covers return the same bits as in v0.13.0.
+Results that were NaN, infinite or too narrow for no good reason are listed under Fixed.
 
 ### Added
 - `erfcx_deriv_certified(x)` is the derivative of `erfcx` as a function of `x` alone.
@@ -12,7 +15,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   The largest error found is 0.503 ULP, where that of `erfcx_deriv` grows to 2e-14 of the result near `x = 10`.
   Rust, C, C++, Fortran, and Python have it, each with a slice.
   The Enzyme and JAX rules of `erfcx` call it.
-  The JAX library has the new target `rgsafemath_xla_erfcx_deriv_certified_f64`, so build it again.
+  The JAX library has the new target `rgsafemath_xla_erfcx_deriv_certified_f64`, so build it again; until then, the gradient of `erfcx` in JAX is that of 0.13.0, with one warning.
 - **Frames (`frameops`):** reductions, rotation and alignment of slices of coordinate rows.
   Every function does the same operations in the same order on every CPU and in every build, so its result has the same bits.
   - `frame_sum`, `frame_mean`, `frame_centroid`, `frame_covariance`, `frame_centered_covariance` and `frame_kinetic` keep what their additions and products round away.
@@ -196,6 +199,19 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 
 ### Fixed
+- On WebAssembly, an invalid software fused multiply-add returns the NaN that
+  the host runtime produces, instead of a sign chosen when the crate was built.
+- The long-dot grep test finds the `grep` that ships with Git for Windows before
+  it skips.
+- The WebGPU `dot2` lanes dispatch waits longer as its input grows.
+  A software adapter needs more than two minutes for the 1456000-pair dot.
+- The Highway kernels declare their native-FMA helpers only on a native-FMA
+  target.
+  A baseline target no longer rejects those declarations as unused.
+- The documentation build repairs Doxygen index anchors and FORD type links.
+  Doxygen 1.18 writes `index__7E` for the destructor letter and leaves some
+  index letters without an anchor.
+  FORD can write the absolute build path into a return-value type link.
 - The crates.io publish workflow gives `id-token: write` to the publish job alone.
   The workflow itself keeps read access.
 - On Linux the Meson and CMake builds keep only the `rgsafemath_` functions
@@ -263,11 +279,16 @@ All notable changes to `rgsafemath` will be documented in this file.
   The same holds for `Sum2`, `Neumaier`, `sum_k`, `dot_k`, `fab_sum`, `comp_horner`, `comp_clenshaw`, `gemv_dot2`, `gemm_dot2`, `dot2_rows`, `csr_dot2_residual`, the compensated binary128 reductions, and the Highway and CUDA kernels.
   `frame_sum`, `frame_centroid` and the frame covariances follow the same rule.
   Finite results keep their bits.
+  WebAssembly and WebGPU users get the new values too, also from `rgsafemath.webgpu.sum2` and `rgsafemath.webgpu.dot2`.
+  `sum2([1e308, 1e308])` was NaN with the bits `0xfff8000000000000` there and is infinity, `0x7ff0000000000000`.
 - The same functions return the finite sum where only a term, a product, a running sum or an error of it overflows.
   `sum2` of `[-3.5594711432566133e307, 1.7976931348623157e308]` was NaN, and `[MAX, MAX, -MAX]` was infinite.
   They now take the exact sum in that case and round it once.
   A true overflow is still infinite.
   This also covers `one_minus_sum`, `simpson_sum_certified`, `fused_norm_dot`, `ozaki2_dot`, `ozaki2_gemm`, the exact frame functions, and `norm2` of binary128 numbers.
+  `rgsafemath.webgpu.sum2` and `rgsafemath.webgpu.dot2` take that exact sum on the device.
+  `webgpu.dot2` stays infinite or NaN where a product needs the wide accumulator, which the shader does not have.
+  Where `sum2`, `dot2`, `dot2_rows` or `gemv_dot2` returns NaN, it has the bits of the first NaN in the order of the terms, also in WebAssembly.
   A streaming `Sum2` does not keep its terms.
   It now takes `MAX` as a term, but stays infinite once its running sum has overflowed.
 - `frame_mean` and `frame_exact_mean` of finite numbers are finite, also where the sum is not.

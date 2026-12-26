@@ -376,3 +376,22 @@ fn integrals() {
     );
     assert!(simpson_sum_certified(&flat, 1.0).is_err());
 }
+
+#[test]
+fn a_nan_result_has_the_payload_of_the_first_nan() {
+    let first = f64::from_bits(0x7ff8_0000_0000_0123);
+    let second = f64::from_bits(0xfff8_0000_0000_0456);
+    for n in [2, 5, 9, 40] {
+        let mut x = vec![1.0; n];
+        x[0] = first;
+        x[n - 1] = second;
+        let ones = vec![1.0; n];
+        assert_eq!(eft::sum2(&x).to_bits(), first.to_bits(), "sum2 {n}");
+        assert_eq!(eft::dot2(&x, &ones).to_bits(), first.to_bits(), "dot2 {n}");
+        let mut rows = [0.0; 1];
+        rgsafemath_core::dot2_rows(&x, &ones, 1, n, &mut rows);
+        assert_eq!(rows[0].to_bits(), first.to_bits(), "dot2_rows {n}");
+        x.reverse();
+        assert_eq!(eft::sum2(&x).to_bits(), second.to_bits(), "sum2 {n}");
+    }
+}

@@ -837,7 +837,7 @@ fn py_hardware_topology(py: Python<'_>) -> PyResult<Py<PyDict>> {
     dict.set_item("has_avx2", topo.has_avx2)?;
     dict.set_item("has_fma", topo.has_fma)?;
     dict.set_item("has_neon", topo.has_neon)?;
-    dict.set_item("has_simd128", topo.has_simd128)?;
+    dict.set_item("has_simd128", topo.has_simd128())?;
     Ok(dict.unbind())
 }
 

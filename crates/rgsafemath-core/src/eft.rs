@@ -436,6 +436,8 @@ fn software_fma(a: f64, b: f64, c: f64) -> f64 {
     let a_inf = a.is_infinite();
     let b_inf = b.is_infinite();
     let c_inf = c.is_infinite();
+    // An invalid product, or an infinity added to an infinity of the opposite
+    // sign. `kinetic2` of an overflowing square returns this NaN.
     if (a_inf || b_inf) && (a == 0.0 || b == 0.0) {
         return invalid_nan();
     }
@@ -621,14 +623,19 @@ pub(crate) fn compensated(sum: f64, comp: f64) -> f64 {
 pub(crate) fn finish_sum(sum: f64, comp: f64, values: &[f64]) -> f64 {
     #[cold]
     #[inline(never)]
-    fn exact(sum: f64, values: &[f64]) -> f64 {
-        number_or(repro_sum(values), sum)
+    fn exact(values: &[f64]) -> f64 {
+        let exact = repro_sum(values);
+        if exact.is_nan() {
+            running_nan(values.iter().copied())
+        } else {
+            exact
+        }
     }
     let value = sum + comp;
     if value.is_finite() {
         value
     } else {
-        exact(sum, values)
+        exact(values)
     }
 }
 
@@ -637,15 +644,35 @@ pub(crate) fn finish_sum(sum: f64, comp: f64, values: &[f64]) -> f64 {
 pub(crate) fn finish_dot(sum: f64, comp: f64, x: &[f64], y: &[f64]) -> f64 {
     #[cold]
     #[inline(never)]
-    fn exact(sum: f64, x: &[f64], y: &[f64]) -> f64 {
-        number_or(repro_dot(x, y), sum)
+    fn exact(x: &[f64], y: &[f64]) -> f64 {
+        let exact = repro_dot(x, y);
+        if exact.is_nan() {
+            running_nan(x.iter().zip(y).map(|(&a, &b)| a * b))
+        } else {
+            exact
+        }
     }
     let value = sum + comp;
     if value.is_finite() {
         value
     } else {
-        exact(sum, x, y)
+        exact(x, y)
     }
+}
+
+/// The first NaN of the running sum of `terms`.
+///
+/// A sum of two NaNs has the payload of either, and a compiler can swap the two. Each inlined
+/// copy of a kernel could then return other bits, so this picks the NaN by a test.
+fn running_nan(terms: impl Iterator<Item = f64>) -> f64 {
+    let mut sum = 0.0_f64;
+    for term in terms {
+        sum += term;
+        if sum.is_nan() {
+            break;
+        }
+    }
+    sum
 }
 
 /// `exact`, or `sum` if that is NaN. The running sum is NaN as well then, and it keeps the
@@ -2267,24 +2294,26 @@ pub fn gemv_dot2_colmajor(a_cm: &[f64], m: usize, k: usize, x: &[f64], out: &mut
             finite &= dst[idx].is_finite();
         }
         if !finite {
-            settle_rows(dst, s, &a_cm[i0..], m, x);
+            settle_rows(dst, &a_cm[i0..], m, x);
         }
         i0 += len;
     }
 }
 
 /// Replaces the values that are not finite by the exact sums of their rows, as in
-/// [`finish_dot`]. `s` holds the running sums.
+/// [`finish_dot`].
 #[cold]
 #[inline(never)]
-fn settle_rows(values: &mut [f64], s: &[f64], a: &[f64], lda: usize, x: &[f64]) {
+pub(crate) fn settle_rows(values: &mut [f64], a: &[f64], lda: usize, x: &[f64]) {
     for (i, value) in values.iter_mut().enumerate() {
         if !value.is_finite() {
-            let terms = x
-                .iter()
-                .enumerate()
-                .map(|(t, &xt)| [a[t * lda + i], xt, 1.0]);
-            *value = number_or(exact_sum_of(terms), s[i]);
+            let terms = x.iter().enumerate().map(|(t, &xt)| (a[t * lda + i], xt));
+            let exact = exact_sum_of(terms.clone().map(|(a, x)| [a, x, 1.0]));
+            *value = if exact.is_nan() {
+                running_nan(terms.map(|(a, x)| a * x))
+            } else {
+                exact
+            };
         }
     }
 }

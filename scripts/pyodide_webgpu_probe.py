@@ -94,6 +94,36 @@ for n in (1, 3, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 40, 63, 100, 257):
     w = rng.standard_normal(n)
     check(f"dot2 random n={n}", lambda v=v, w=w: gpu.dot2(v, w), sm.dot2(v, w))
 check("sum2 overflow", lambda: gpu.sum2(np.array([1e308] * 9)), sm.sum2(np.array([1e308] * 9)))
+for term in (np.inf, -np.inf, 1.7e308):
+    for n in (2, 9, 40):
+        v = np.linspace(1.0, 2.0, n)
+        v[n // 2] = v[n // 2 - 1] = term
+        check(f"sum2 not finite {term} n={n}", lambda v=v: gpu.sum2(v), sm.sum2(v))
+        w = np.full(n, 2.0)
+        check(f"dot2 not finite {term} n={n}", lambda v=v, w=w: gpu.dot2(v, w), sm.dot2(v, w))
+        if not np.isinf(sm.sum2(v)) or not np.isinf(sm.dot2(v, w)):
+            failed += 1
+            print("FAIL", f"native not finite {term} n={n}", _hex(sm.sum2(v)), _hex(sm.dot2(v, w)))
+top = np.finfo(np.float64).max
+for large in (
+    [top, top, -top],
+    [-3.5594711432566133e307, top],
+    [top, 1.0, top, 3.0, -top, -top, 0.5, 0.25, 7.0],
+    [top] * 12 + [-top] * 12 + [1.0],
+    [np.nan, top, top],
+):
+    v = np.array(large)
+    check(f"sum2 large n={v.size}", lambda v=v: gpu.sum2(v), sm.sum2(v))
+    w = np.full(v.size, 0.75)
+    check(f"dot2 large n={v.size}", lambda v=v, w=w: gpu.dot2(v, w), sm.dot2(v, w))
+    if not np.isnan(v).any() and not (np.isfinite(sm.sum2(v)) and np.isfinite(sm.dot2(v, w))):
+        failed += 1
+        print("FAIL", f"native large n={v.size}", _hex(sm.sum2(v)), _hex(sm.dot2(v, w)))
+check(
+    "dot2 past the window of repro_dot",
+    lambda: gpu.dot2([1e200, 1.0], [1e200, 1.0]),
+    sm.dot2(np.array([1e200, 1.0]), np.array([1e200, 1.0])),
+)
 check("repro_sum tile", lambda: gpu.repro_sum(tile), sm.repro_sum(tile))
 check(
     "dot2 cancel3",

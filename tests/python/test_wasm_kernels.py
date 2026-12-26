@@ -416,3 +416,36 @@ def test_empty_tuple_on_a_scalar_does_not_reduce(monkeypatch):
         wk.jax_reduce("repro", payload, bad, False, "repro")
     assert bad.reads == 1
     assert calls["n"] == 0
+
+
+def test_webgpu_takes_the_exact_sum_where_the_running_sum_overflows(monkeypatch):
+    from rgsafemath import webgpu, webgpu_repro
+
+    top = np.finfo(np.float64).max
+    calls = []
+
+    def device(op_name, arrays):
+        calls.append(op_name)
+        if op_name == "repro_sum":
+            return [np.float64(sm.repro_sum(arrays[0]))]
+        return [np.float64(running)]
+
+    monkeypatch.setattr(webgpu, "dispatch_many", device)
+    running = 3.0
+    assert webgpu.sum2([1.0, 2.0]) == 3.0
+    assert calls == ["sum2"]
+    running = np.inf
+    assert webgpu.sum2([top, top, -top]) == top
+    assert webgpu.sum2([top, top]) == np.inf
+    running = np.nan
+    assert np.isnan(webgpu.sum2([np.inf, -np.inf]))
+
+    monkeypatch.setattr(webgpu_repro, "repro_dot", lambda x, y: np.float64(sm.repro_dot(x, y)))
+    assert webgpu.dot2([top, top, -top], [1.0, 1.0, 1.0]) == top
+
+    def wide(x, y):
+        raise webgpu_repro.WideAccumulatorRequired("wide")
+
+    monkeypatch.setattr(webgpu_repro, "repro_dot", wide)
+    running = np.inf
+    assert webgpu.dot2([1e200], [1e200]) == np.inf

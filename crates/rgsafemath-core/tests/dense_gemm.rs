@@ -756,3 +756,313 @@ fn a_short_result_is_refused() {
         2,
     );
 }
+
+/// Block sizes that no rounding keeps as they are, among them the largest numbers.
+const SIZES: [usize; 5] = [0, 1, 25, usize::MAX - 5, usize::MAX];
+
+#[test]
+fn a_tuning_of_any_size_is_valid() {
+    let mut rng = SplitMix64(0x5eed_0101);
+    let (m, n, k) = (50, 17, 19);
+    let case = Integers::new(m, n, k, &mut rng);
+    let want = case.product(-2, 3);
+    let mut round = 0;
+    for kc in SIZES {
+        for mc in SIZES {
+            for nc in SIZES {
+                let raw = GemmTuning {
+                    kc,
+                    mc,
+                    nc,
+                    unpacked: 0,
+                    asm: round % 2 == 0,
+                };
+                let kept = raw.normalized();
+                assert!(
+                    (1..=GemmTuning::LIMIT).contains(&kept.kc)
+                        && kept.mc % 24 == 0
+                        && (24..GemmTuning::LIMIT + 24).contains(&kept.mc)
+                        && kept.nc % 8 == 0
+                        && (8..GemmTuning::LIMIT + 8).contains(&kept.nc),
+                    "{raw:?} is normalized to {kept:?}"
+                );
+                assert!(
+                    kept.normalized() == kept,
+                    "{kept:?} changes when it is normalized again"
+                );
+                let (op_a, op_b) = (OPS[round % 2], OPS[(round / 2) % 2]);
+                round += 1;
+                let mut ops = case.operands(op_a, op_b, 2);
+                ops.multiply(&raw, op_a, op_b, m, n, k, -2.0, 3.0);
+                assert_integers(&ops, &want, m, n, &format!("{op_a:?} {op_b:?} {raw:?}"));
+            }
+        }
+    }
+}
+
+/// Whether every entry of the `m` by `n` matrix `C` holds the bits of `want`.
+fn all_entries_are(ops: &Operands, m: usize, n: usize, want: f64) -> bool {
+    (0..m).all(|i| (0..n).all(|j| ops.c_at(i, j).to_bits() == want.to_bits()))
+}
+
+#[test]
+fn alpha_multiplies_the_finished_sum() {
+    let (large, small) = (2f64.powi(600), 2f64.powi(-600));
+    for (m, n, k) in [(1, 1, 1), (5, 3, 4), (26, 9, 11), (50, 17, 19)] {
+        for op_a in OPS {
+            for op_b in OPS {
+                for tuning in &TUNINGS {
+                    let label = format!("{m}x{n}x{k} {op_a:?} {op_b:?} {tuning:?}");
+                    // `alpha` times an entry of `B` overflows, and `alpha` times the sum
+                    // of the products is `k * 2^300`.
+                    let mut ops = Operands::new(
+                        op_a,
+                        op_b,
+                        m,
+                        n,
+                        k,
+                        1,
+                        |_, _| 2f64.powi(-900),
+                        |_, _| large,
+                        |_, _| 2f64.powi(300),
+                    );
+                    ops.multiply(tuning, op_a, op_b, m, n, k, large, 1.0);
+                    assert!(
+                        all_entries_are(&ops, m, n, (k + 1) as f64 * 2f64.powi(300)),
+                        "{label}: a large alpha, entry (0, 0) is {:e}",
+                        ops.c_at(0, 0)
+                    );
+                    // `alpha` times an entry of `B` underflows to zero, and `alpha` times
+                    // the sum of the products is `k * 2^-300`.
+                    let mut ops = Operands::new(
+                        op_a,
+                        op_b,
+                        m,
+                        n,
+                        k,
+                        1,
+                        |_, _| 2f64.powi(900),
+                        |_, _| small,
+                        |_, _| f64::NAN,
+                    );
+                    ops.multiply(tuning, op_a, op_b, m, n, k, small, 0.0);
+                    assert!(
+                        all_entries_are(&ops, m, n, k as f64 * 2f64.powi(-300)),
+                        "{label}: a small alpha, entry (0, 0) is {:e}",
+                        ops.c_at(0, 0)
+                    );
+                    // An infinite `alpha` times a zero of `B` is a NaN, and an infinite
+                    // `alpha` times the sum of the products, which is 1, is an infinity.
+                    let mut ops = Operands::new(
+                        op_a,
+                        op_b,
+                        m,
+                        n,
+                        k,
+                        1,
+                        |_, _| 1.0,
+                        |p, _| if p == 0 { 1.0 } else { 0.0 },
+                        |_, _| f64::NAN,
+                    );
+                    ops.multiply(tuning, op_a, op_b, m, n, k, f64::INFINITY, 0.0);
+                    assert!(
+                        all_entries_are(&ops, m, n, f64::INFINITY),
+                        "{label}: an infinite alpha, entry (0, 0) is {:e}",
+                        ops.c_at(0, 0)
+                    );
+                    assert!(ops.guards_hold(m, n), "{label}: a number outside C changed");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_empty_sum_follows_the_reference() {
+    let (m, n) = (26, 9);
+    let nan = f64::NAN;
+    // `alpha`, `beta`, the old entry, and the entry after a call with `k == 0`: first for
+    // `op(A) = A^T`, where the reference stores `alpha * 0 + beta * C`, and then for
+    // `op(A) = A`, where it stores `beta * C`. With `beta == 1` neither writes.
+    let cases = [
+        (f64::INFINITY, 0.0, 7.0, nan, 0.0),
+        (nan, 2.0, 7.0, nan, 14.0),
+        (f64::INFINITY, 2.0, 7.0, nan, 14.0),
+        (2.0, 0.0, nan, 0.0, 0.0),
+        (-2.0, 0.0, nan, 0.0, 0.0),
+        (1.0, 2.0, -0.0, 0.0, -0.0),
+        (2.0, 1.0, -0.0, -0.0, -0.0),
+        (f64::INFINITY, 1.0, 5.0, 5.0, 5.0),
+    ];
+    for tuning in &TUNINGS {
+        for op_b in OPS {
+            for (alpha, beta, old, transposed, plain) in cases {
+                for (op_a, want) in [(Op::Trans, transposed), (Op::NoTrans, plain)] {
+                    let mut ops = Operands::new(
+                        op_a,
+                        op_b,
+                        m,
+                        n,
+                        0,
+                        1,
+                        |_, _| f64::NAN,
+                        |_, _| f64::NAN,
+                        |_, _| old,
+                    );
+                    ops.multiply(tuning, op_a, op_b, m, n, 0, alpha, beta);
+                    let got = ops.c_at(m - 1, n - 1);
+                    let same = if want.is_nan() {
+                        (0..m).all(|i| (0..n).all(|j| ops.c_at(i, j).is_nan()))
+                    } else {
+                        all_entries_are(&ops, m, n, want)
+                    };
+                    assert!(
+                        same,
+                        "{op_a:?} {op_b:?} alpha {alpha} beta {beta} old {old}: an entry is \
+                         {got:?}, the reference stores {want:?}"
+                    );
+                    assert!(ops.guards_hold(m, n), "a number outside C changed");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_zero_sum_is_a_positive_zero() {
+    for (m, n, k) in [(1, 1, 1), (7, 3, 5), (24, 8, 9), (26, 9, 11), (50, 17, 19)] {
+        for op_a in OPS {
+            for op_b in OPS {
+                for tuning in &TUNINGS {
+                    // An even row of `A` holds negative zeros. An odd row holds 3 and -3
+                    // in turn, and a zero at the end of an odd count, so its products
+                    // cancel.
+                    let mut ops = Operands::new(
+                        op_a,
+                        op_b,
+                        m,
+                        n,
+                        k,
+                        1,
+                        |i, p| {
+                            if i % 2 == 0 {
+                                -0.0
+                            } else if k % 2 == 1 && p == k - 1 {
+                                0.0
+                            } else if p % 2 == 0 {
+                                3.0
+                            } else {
+                                -3.0
+                            }
+                        },
+                        |_, _| 2.0,
+                        |_, _| f64::NAN,
+                    );
+                    ops.multiply(tuning, op_a, op_b, m, n, k, -1.5, 0.0);
+                    assert!(
+                        all_entries_are(&ops, m, n, 0.0),
+                        "{m}x{n}x{k} {op_a:?} {op_b:?} {tuning:?}: a zero sum times a \
+                         negative alpha is not +0"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_operation_meets_every_scale_and_offset() {
+    // A depth of 1 gives a transposed `A` without an offset the leading dimension 1, and
+    // one column of `C` does the same for a transposed `B`.
+    let shapes = [
+        (1, 1, 1),
+        (7, 3, 5),
+        (9, 8, 4),
+        (24, 8, 16),
+        (25, 9, 19),
+        (33, 17, 9),
+        (50, 15, 3),
+        (26, 1, 1),
+        (50, 9, 1),
+        (30, 1, 7),
+    ];
+    let mut rng = SplitMix64(0x5eed_0102);
+    for (m, n, k) in shapes {
+        let case = Integers::new(m, n, k, &mut rng);
+        for (alpha, beta) in SCALES {
+            let want = case.product(alpha, beta);
+            for op_a in OPS {
+                for op_b in OPS {
+                    for pad in [0, 1, 3] {
+                        for tuning in &TUNINGS {
+                            let mut ops = case.operands(op_a, op_b, pad);
+                            ops.multiply(tuning, op_a, op_b, m, n, k, alpha as f64, beta as f64);
+                            let label = format!(
+                                "{m}x{n}x{k} {op_a:?} {op_b:?} alpha {alpha} beta {beta} pad {pad} \
+                                 {tuning:?}"
+                            );
+                            assert_integers(&ops, &want, m, n, &label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_stride_that_no_step_takes_may_be_any_number() {
+    // `A` has one column and `B^T` has one row, so no kernel steps by a leading dimension.
+    let huge = 1_usize << 60;
+    let mut rng = SplitMix64(0x5eed_0103);
+    for (m, n) in [(24, 8), (50, 17), (3, 2)] {
+        let a: Vec<f64> = (0..m).map(|_| rng.small() as f64).collect();
+        let b: Vec<f64> = (0..n).map(|_| rng.small() as f64).collect();
+        let old: Vec<f64> = (0..m * n).map(|_| rng.small() as f64).collect();
+        let want: Vec<f64> = (0..m * n)
+            .map(|at| 3.0 * old[at] - 2.0 * a[at % m] * b[at / m])
+            .collect();
+        let mut c = old.clone();
+        gemm(
+            Op::NoTrans,
+            Op::Trans,
+            m,
+            n,
+            1,
+            -2.0,
+            &a,
+            huge,
+            &b,
+            huge,
+            3.0,
+            &mut c,
+            m,
+        );
+        assert!(c == want, "{m}x{n}: the checked entry point");
+        for tuning in &TUNINGS {
+            let mut c = old.clone();
+            // SAFETY: `A` holds its one column of `m` numbers, `B` its one column of `n`,
+            // and `C` its `m` by `n` numbers.
+            unsafe {
+                gemm_raw_with(
+                    tuning,
+                    Op::NoTrans,
+                    Op::Trans,
+                    m,
+                    n,
+                    1,
+                    -2.0,
+                    a.as_ptr(),
+                    huge,
+                    b.as_ptr(),
+                    huge,
+                    3.0,
+                    c.as_mut_ptr(),
+                    m,
+                );
+            }
+            assert!(c == want, "{m}x{n} {tuning:?}");
+        }
+    }
+}

@@ -6,15 +6,15 @@
 use super::View;
 
 /// Rows of `C` that one pass over `A` and `B` updates. The rows of `A` that the pass reads
-/// then stay in the cache while the columns of `C` go by.
+/// then stay in the cache while the columns of `C` go by, and their sums of products fit
+/// on the stack.
 const ROWS: usize = 256;
 
 /// `C <- alpha * A * B + beta * C`, one column of `A` at a time.
 ///
-/// Every entry of `C` receives its products in the order of `p`, each as
-/// `C[i, j] += (alpha * B[p, j]) * A[i, p]` with a rounding of each product and of the
-/// sum. For operands that are not transposed this is the order of the reference BLAS, so
-/// the bits agree with a reference BLAS built without fused multiply-adds.
+/// The products of an entry of `C` are added in the order of `p`, each with a rounding of
+/// the product and of the sum, and `alpha` multiplies the finished sum. With `beta == 0` a
+/// sum that is exactly zero gives `+0` for every `alpha`.
 ///
 /// # Safety
 ///
@@ -31,30 +31,44 @@ pub(super) unsafe fn gemm(
     c: *mut f64,
     ldc: usize,
 ) {
-    // SAFETY: the caller gives a writable `C`.
-    unsafe { super::scale(m, n, beta, c, ldc) };
+    let mut sums = [0.0_f64; ROWS];
     let mut i0 = 0;
     while i0 < m {
         let rows = (m - i0).min(ROWS);
+        let sums = &mut sums[..rows];
         for j in 0..n {
-            // SAFETY: rows `i0 .. i0 + rows` of column `j` of `C` are writable, and no other
-            // reference to them is live.
-            let column = unsafe { core::slice::from_raw_parts_mut(c.add(i0 + j * ldc), rows) };
+            sums.fill(0.0);
             for p in 0..k {
                 // SAFETY: entry `(p, j)` of `b` is readable.
-                let scaled = alpha * unsafe { *b.at(p, j) };
+                let factor = unsafe { *b.at(p, j) };
                 if a.rs == 1 {
                     // SAFETY: rows `i0 .. i0 + rows` of column `p` of `a` are contiguous
                     // and readable.
                     let source = unsafe { core::slice::from_raw_parts(a.at(i0, p), rows) };
-                    for (entry, &factor) in column.iter_mut().zip(source) {
-                        *entry += scaled * factor;
+                    for (sum, &entry) in sums.iter_mut().zip(source) {
+                        *sum += entry * factor;
                     }
                 } else {
-                    for (i, entry) in column.iter_mut().enumerate() {
+                    for (i, sum) in sums.iter_mut().enumerate() {
                         // SAFETY: entry `(i0 + i, p)` of `a` is readable.
-                        *entry += scaled * unsafe { *a.at(i0 + i, p) };
+                        *sum += unsafe { *a.at(i0 + i, p) } * factor;
                     }
+                }
+            }
+            // SAFETY: rows `i0 .. i0 + rows` of column `j` of `C` are writable, and no other
+            // reference to them is live.
+            let column = unsafe { core::slice::from_raw_parts_mut(c.add(i0 + j * ldc), rows) };
+            if beta == 0.0 {
+                for (entry, &sum) in column.iter_mut().zip(sums.iter()) {
+                    *entry = alpha * sum + 0.0;
+                }
+            } else if beta == 1.0 {
+                for (entry, &sum) in column.iter_mut().zip(sums.iter()) {
+                    *entry += alpha * sum;
+                }
+            } else {
+                for (entry, &sum) in column.iter_mut().zip(sums.iter()) {
+                    *entry = beta * *entry + alpha * sum;
                 }
             }
         }

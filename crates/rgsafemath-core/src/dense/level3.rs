@@ -1,0 +1,245 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
+//! The plain symmetric rank-k update.
+
+use alloc::vec;
+
+use super::{Op, extent, gemm_raw};
+
+/// The triangle of a symmetric matrix that a routine reads and writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Uplo {
+    /// The entries `(i, j)` with `i <= j`.
+    Upper,
+    /// The entries `(i, j)` with `i >= j`.
+    Lower,
+}
+
+/// Columns of `C` that one pass updates. A multiple of the 24 rows and the 8 columns of a
+/// tile of the matrix product.
+const BLOCK: usize = 96;
+
+/// The rows of column `j` of an order `n` matrix that lie in the triangle.
+#[inline(always)]
+fn rows_of(uplo: Uplo, n: usize, j: usize) -> core::ops::Range<usize> {
+    match uplo {
+        Uplo::Upper => 0..j + 1,
+        Uplo::Lower => j..n,
+    }
+}
+
+/// `C <- beta * C` on one triangle. With `beta == 0` the old entries are not read.
+///
+/// # Safety
+///
+/// The triangle of the order `n` matrix at `c` with leading dimension `ldc` is writable.
+unsafe fn scale(uplo: Uplo, n: usize, beta: f64, c: *mut f64, ldc: usize) {
+    if beta == 1.0 {
+        return;
+    }
+    for j in 0..n {
+        for i in rows_of(uplo, n, j) {
+            // SAFETY: entry `(i, j)` lies in the triangle.
+            unsafe {
+                let at = c.add(i + j * ldc);
+                *at = if beta == 0.0 { 0.0 } else { beta * *at };
+            }
+        }
+    }
+}
+
+/// `C <- alpha * op(A) * op(A)^T + beta * C` on one triangle, by address.
+///
+/// `C` is symmetric of order `n` and column-major. With [`Op::NoTrans`] `A` is `n` by `k`
+/// and the update is `A * A^T`, and with [`Op::Trans`] `A` is `k` by `n` and the update is
+/// `A^T * A`. The other triangle of `C` is neither read nor written. With `alpha == 0` or
+/// `k == 0` `A` is not read, and with `beta == 0` the old entries of `C` are not read.
+///
+/// # Safety
+///
+/// `a` and `c` address column-major matrices of the stated shapes with the stated leading
+/// dimensions, each at least the row count of its matrix and at least 1. `A` is readable,
+/// the triangle of `C` is writable and overlaps no number of `A`. Every index fits `isize`.
+pub unsafe fn syrk_raw(
+    uplo: Uplo,
+    op: Op,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: *const f64,
+    lda: usize,
+    beta: f64,
+    c: *mut f64,
+    ldc: usize,
+) {
+    if n == 0 {
+        return;
+    }
+    if alpha == 0.0 || k == 0 {
+        // SAFETY: the caller gives a writable triangle.
+        unsafe { scale(uplo, n, beta, c, ldc) };
+        return;
+    }
+    // `op(A)` with its rows from `row` on, as an operand of the matrix product, and the
+    // operation that turns the same rows into `op(A)^T`.
+    let rows_from = |row: usize| match op {
+        Op::NoTrans => a.wrapping_add(row),
+        Op::Trans => a.wrapping_add(row * lda),
+    };
+    let transposed = match op {
+        Op::NoTrans => Op::Trans,
+        Op::Trans => Op::NoTrans,
+    };
+    let width = n.min(BLOCK);
+    let mut square = vec![0.0_f64; width * width];
+    let mut j0 = 0;
+    while j0 < n {
+        let jb = (n - j0).min(BLOCK);
+        // SAFETY: every block below is a part of `op(A)` or of the triangle of `C`, and
+        // `square` holds `jb * jb` numbers.
+        unsafe {
+            // The block on the diagonal, as a full square, and then its triangle into `C`.
+            gemm_raw(
+                op,
+                transposed,
+                jb,
+                jb,
+                k,
+                alpha,
+                rows_from(j0),
+                lda,
+                rows_from(j0),
+                lda,
+                0.0,
+                square.as_mut_ptr(),
+                jb,
+            );
+            for j in 0..jb {
+                for i in rows_of(uplo, jb, j) {
+                    let at = c.add(j0 + i + (j0 + j) * ldc);
+                    let part = square[i + j * jb];
+                    *at = if beta == 0.0 {
+                        part
+                    } else if beta == 1.0 {
+                        *at + part
+                    } else {
+                        beta * *at + part
+                    };
+                }
+            }
+            // The rest of these columns: the rows below the block, or the rows above it.
+            match uplo {
+                Uplo::Lower => {
+                    let below = n - j0 - jb;
+                    gemm_raw(
+                        op,
+                        transposed,
+                        below,
+                        jb,
+                        k,
+                        alpha,
+                        rows_from(j0 + jb),
+                        lda,
+                        rows_from(j0),
+                        lda,
+                        beta,
+                        c.wrapping_add(j0 + jb + j0 * ldc),
+                        ldc,
+                    );
+                }
+                Uplo::Upper => {
+                    gemm_raw(
+                        op,
+                        transposed,
+                        j0,
+                        jb,
+                        k,
+                        alpha,
+                        rows_from(0),
+                        lda,
+                        rows_from(j0),
+                        lda,
+                        beta,
+                        c.wrapping_add(j0 * ldc),
+                        ldc,
+                    );
+                }
+            }
+        }
+        j0 += jb;
+    }
+}
+
+/// `C <- alpha * op(A) * op(A)^T + beta * C` on one triangle of a symmetric matrix.
+///
+/// `C` is of order `n` and column-major. With [`Op::NoTrans`] `A` is `n` by `k` and the
+/// update is `A * A^T`, and with [`Op::Trans`] `A` is `k` by `n` and the update is
+/// `A^T * A`. The other triangle of `C` is neither read nor written. With `beta == 0` the
+/// old entries of the triangle are not read.
+///
+/// Each entry is a sum of `k` rounded products in an order that the shapes fix, so with
+/// `u = 2^-53` and `g = (k + 2) u / (1 - (k + 2) u)` its error is at most
+/// `g * (|alpha| * |op(A)| * |op(A)|^T + |beta| * |C|)` entry by entry.
+///
+/// # Example
+///
+/// ```
+/// use rgsafemath_core::dense::{Op, Uplo, syrk};
+///
+/// // [1 3]   [1 2]   [10 14]
+/// // [2 4] * [3 4] = [14 20]
+/// let a = [1.0, 2.0, 3.0, 4.0];
+/// let mut c = [0.0, 0.0, -1.0, 0.0];
+/// syrk(Uplo::Lower, Op::NoTrans, 2, 2, 1.0, &a, 2, 0.0, &mut c, 2);
+/// assert_eq!(c, [10.0, 14.0, -1.0, 20.0]);
+/// ```
+///
+/// # Panics
+///
+/// When a leading dimension is below the row count of its matrix or below 1, or a slice is
+/// shorter than its matrix.
+pub fn syrk(
+    uplo: Uplo,
+    op: Op,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: &[f64],
+    lda: usize,
+    beta: f64,
+    c: &mut [f64],
+    ldc: usize,
+) {
+    let (a_rows, a_cols) = match op {
+        Op::NoTrans => (n, k),
+        Op::Trans => (k, n),
+    };
+    let a_len = extent("dense::syrk", "A", a_rows, a_cols, lda);
+    let c_len = extent("dense::syrk", "C", n, n, ldc);
+    assert!(
+        a.len() >= a_len,
+        "dense::syrk: A holds {} numbers, below {a_len}",
+        a.len()
+    );
+    assert!(
+        c.len() >= c_len,
+        "dense::syrk: C holds {} numbers, below {c_len}",
+        c.len()
+    );
+    // SAFETY: the slices cover both matrices, and `c` is a unique borrow.
+    unsafe {
+        syrk_raw(
+            uplo,
+            op,
+            n,
+            k,
+            alpha,
+            a.as_ptr(),
+            lda,
+            beta,
+            c.as_mut_ptr(),
+            ldc,
+        )
+    };
+}

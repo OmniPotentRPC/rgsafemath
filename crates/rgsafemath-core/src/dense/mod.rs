@@ -15,6 +15,15 @@
 //! Matrices are column-major. A matrix with `r` rows, `c` columns and leading dimension
 //! `ld` keeps entry `(i, j)` at index `i + j * ld` and occupies `ld * (c - 1) + r` numbers.
 //!
+//! | Level | Operations |
+//! |---|---|
+//! | 1 | [`dot`], [`sum`], [`asum`], [`nrm2`], [`axpy`], [`scal`] |
+//! | 2 | [`gemv`] |
+//! | 3 | [`gemm`], [`syrk`] |
+//!
+//! Each operation on slices has a twin by address with the suffix `_raw`, which takes the
+//! steps of its vectors and serves the BLAS interfaces.
+//!
 //! # Example
 //!
 //! ```
@@ -34,11 +43,17 @@
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod avx512;
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod avx512_gemv;
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod buffers;
 mod level1;
+mod level2;
+mod level3;
 mod portable;
 
 pub use level1::{asum, asum_raw, axpy, axpy_raw, dot, dot_raw, scal, scal_raw, sum, sum_raw};
+pub use level2::{gemv, gemv_raw};
+pub use level3::{Uplo, syrk, syrk_raw};
 
 /// Whether an operand enters a product as stored or transposed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -284,11 +299,11 @@ pub unsafe fn gemm_raw(
 }
 
 /// Numbers that a column-major matrix with `rows` rows, `cols` columns and leading
-/// dimension `ld` occupies, after a check of `ld`.
-fn extent(name: &str, rows: usize, cols: usize, ld: usize) -> usize {
+/// dimension `ld` occupies, after a check of `ld`. A panic names `routine` and the matrix.
+fn extent(routine: &str, name: &str, rows: usize, cols: usize, ld: usize) -> usize {
     assert!(
         ld >= rows.max(1),
-        "dense::gemm: the leading dimension of {name} is {ld}, below its {rows} rows"
+        "{routine}: the leading dimension of {name} is {ld}, below its {rows} rows"
     );
     if rows == 0 || cols == 0 {
         return 0;
@@ -297,7 +312,7 @@ fn extent(name: &str, rows: usize, cols: usize, ld: usize) -> usize {
         .checked_mul(ld)
         .and_then(|span| span.checked_add(rows))
         .filter(|&len| len <= isize::MAX as usize / 8)
-        .unwrap_or_else(|| panic!("dense::gemm: the extent of {name} overflows"))
+        .unwrap_or_else(|| panic!("{routine}: the extent of {name} overflows"))
 }
 
 /// `C <- alpha * op(A) * op(B) + beta * C` for column-major matrices.
@@ -337,9 +352,9 @@ pub fn gemm(
         Op::NoTrans => (k, n),
         Op::Trans => (n, k),
     };
-    let a_len = extent("A", a_rows, a_cols, lda);
-    let b_len = extent("B", b_rows, b_cols, ldb);
-    let c_len = extent("C", m, n, ldc);
+    let a_len = extent("dense::gemm", "A", a_rows, a_cols, lda);
+    let b_len = extent("dense::gemm", "B", b_rows, b_cols, ldb);
+    let c_len = extent("dense::gemm", "C", m, n, ldc);
     assert!(
         a.len() >= a_len,
         "dense::gemm: A holds {} numbers, below {a_len}",

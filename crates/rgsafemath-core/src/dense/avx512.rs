@@ -42,6 +42,19 @@ pub(super) enum Update {
     Scale,
 }
 
+impl Update {
+    /// The update that `beta` asks for.
+    pub(super) fn of(beta: f64) -> Self {
+        if beta == 0.0 {
+            Self::Store
+        } else if beta == 1.0 {
+            Self::Add
+        } else {
+            Self::Scale
+        }
+    }
+}
+
 /// A tile kernel.
 ///
 /// The arguments are `k`, the address `a` and the column step of `A`, the address `b`, the
@@ -801,6 +814,52 @@ unsafe fn macro_kernel(
     }
 }
 
+/// `y <- alpha * A * x + beta * y` for a matrix of few rows. Strips of at most 24 rows of
+/// `y` stay in registers while the columns of `A` go by.
+///
+/// # Safety
+///
+/// The CPU has AVX-512F. `m` and `n` are at least 1. The `m` by `n` matrix at `a` with
+/// leading dimension `lda` and the `n` numbers of `x` at a step of `incx` are readable. The
+/// `m` numbers at `y` are writable and overlap neither.
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn strips(
+    m: usize,
+    n: usize,
+    alpha: f64,
+    a: *const f64,
+    lda: isize,
+    x: *const f64,
+    incx: isize,
+    beta: f64,
+    y: *mut f64,
+) {
+    let update = Update::of(beta);
+    let mut i = 0;
+    while i < m {
+        let rows = (m - i).min(24);
+        // SAFETY: the tile of one column reads rows `i .. i + rows` of `A` and the `n`
+        // numbers of `x` as its `k` steps, and writes the same rows of `y`.
+        unsafe {
+            pick(rows, 0, false)(
+                n,
+                a.wrapping_add(i),
+                lda,
+                x,
+                0,
+                incx,
+                y.wrapping_add(i),
+                0,
+                rows,
+                alpha,
+                beta,
+                update,
+            );
+        }
+        i += rows;
+    }
+}
+
 /// The common length of the fewest blocks of at most `cap` that cover `len`, rounded up to
 /// a multiple of `unit`. `cap` is a multiple of `unit`.
 fn balanced(len: usize, cap: usize, unit: usize) -> usize {
@@ -897,13 +956,7 @@ pub(super) unsafe fn gemm(
     c: *mut f64,
     ldc: isize,
 ) {
-    let update = if beta == 0.0 {
-        Update::Store
-    } else if beta == 1.0 {
-        Update::Add
-    } else {
-        Update::Scale
-    };
+    let update = Update::of(beta);
     let small = a.rs == 1
         && m.saturating_mul(k) <= tuning.unpacked
         && k.saturating_mul(n) <= tuning.unpacked;

@@ -3,7 +3,11 @@
 /build
 /builddir
 /docs/_build
+/docs/build
 /docs/source/api
+/docs/source/*.rst
+/docs/source/**/*.rst
+/docs/source/changelog.md
 /fortran/build
 /.pixi
 /__pycache__

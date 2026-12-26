@@ -1,9 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  # [[[cog import rgsafemath_version as v; cog.outl(f"  version: '{v.VERSION}',")]]]
   version: '0.13.1',
-  # [[[end]]]
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [
@@ -37,9 +35,12 @@ cargo_cmd = [
   py,
   files('scripts/meson_cargo_build.py'),
   '--manifest', meson.project_source_root() / 'Cargo.toml',
+  '--package', 'rgsafemath-capi',
   '--target-dir', meson.project_build_root() / 'cargo-target',
   '--profile', cargo_profile,
-  '--output', '@OUTPUT@',
+  '--locked', 'tracked-or-sdist',
+  '--static-name', rgsafemath_static_name,
+  '--out-static', '@OUTPUT@',
 ]
 if not get_option('with_par')
   cargo_cmd += ['--no-default-features']

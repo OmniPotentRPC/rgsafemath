@@ -1,7 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-# [[[cog import rgsafemath_version as v; cog.outl(f"project(rgsafemath VERSION {v.MAJOR}.{v.MINOR}.{v.PATCH} LANGUAGES C CXX)")]]]
 project(rgsafemath VERSION 0.13.1 LANGUAGES C CXX)
-# [[[end]]]
 
 option(RGSAFEMATH_BUILD_TESTS "Build C/C++ tests" ON)
 option(RGSAFEMATH_BUILD_FORTRAN "Build Fortran 2008 bindings" ON)

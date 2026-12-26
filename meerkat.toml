@@ -13,11 +13,23 @@ pypi = ["rgsafemath"]
 
 [antics]
 mode = "share"
+site_token = "fc376cbff285405d99cc8e74be07de82"
 share_token = "5cfd7f90-5d0f-4d97-a4f4-2c9640dfd9f2"
 domain = "rgsafemath.rgoswami.me"
 dashboard_url = "https://antics.turtletech.us/share/5cfd7f90-5d0f-4d97-a4f4-2c9640dfd9f2"
 period = "30d"
 embed = false
+
+[version]
+files = [
+  "include/rgsafemath_version.h",
+  { path = "docs/Doxyfile", text = "PROJECT_NUMBER         = {version}" },
+  { path = "docs/ford.md", text = "version: {version}" },
+  { path = "branding/logo/og-card.svg", text = ">v{version}</text>" },
+  { path = "docs/orgmode/index.org", text = "<span>v{version}</span>" },
+  { path = "docs/orgmode/tutorials/getting_started_rust.org", text = 'rgsafemath-core = "{minor}"' },
+  { path = "docs/orgmode/tutorials/getting_started_rust.org", text = 'rgsafemath-core = { version = "{minor}"' },
+]
 
 [output]
 format = "org"

@@ -99,12 +99,12 @@ pub(super) fn round_mag(
     sticky: bool,
     mode: RoundMode,
 ) -> Binary128 {
-    if mag.is_zero() {
+    let Some(msb) = mag.msb_index() else {
         return zero(sign);
-    }
-    let (mag, exp0, sticky) = park(mag, exp0, sticky);
-    let msb = mag.msb_index().expect("park keeps a nonzero magnitude");
-    debug_assert_eq!(msb, 250);
+    };
+    let (mag, exp0, sticky) = park(mag, msb, exp0, sticky);
+    let msb: u32 = 250;
+    debug_assert_eq!(mag.msb_index(), Some(msb));
     let msb_exp = exp0 + i64::from(msb);
     if msb_exp > i64::from(EMAX) {
         return overflow(sign, mode);
@@ -142,9 +142,8 @@ pub(super) fn round_mag(
 
 /// Move the leading bit of mag to bit 250.
 /// The exponent is kept in i64 so a parked exponent keeps its direction.
-fn park(mag: U256, exp0: i32, sticky: bool) -> (U256, i64, bool) {
+fn park(mag: U256, msb: u32, exp0: i32, sticky: bool) -> (U256, i64, bool) {
     let exp0 = i64::from(exp0);
-    let msb = mag.msb_index().expect("caller checks zero");
     if msb == 250 {
         (mag, exp0, sticky)
     } else if msb < 250 {

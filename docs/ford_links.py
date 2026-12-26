@@ -1,6 +1,7 @@
 """Make every link on the FORD pages relative to its page.
 
-FORD 7.0.13 writes the full path of the output folder into the return type of an interface.
+FORD 7.0.13 writes the full path of the output folder into the return type of an interface:
+https://github.com/Fortran-FOSS-Programmers/ford/issues/712
 """
 
 from os.path import relpath

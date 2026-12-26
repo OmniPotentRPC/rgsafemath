@@ -7,8 +7,6 @@ RECURSIVE              = YES
 STRIP_FROM_PATH        = ".."
 GENERATE_HTML          = YES
 HTML_OUTPUT            = html
-# With dynamic menus Doxygen 1.18 also writes a row of letters on the index pages, and some
-# of its links lead nowhere.
 HTML_DYNAMIC_MENUS     = NO
 GENERATE_XML           = YES
 XML_OUTPUT             = xml

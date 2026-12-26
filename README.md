@@ -24,13 +24,13 @@
 - **Repository:** <https://github.com/OmniPotentRPC/rgsafemath>
 - **License:** MIT
 
-## The C++ scalar header
+## The C++ scalar headers
 
 For a table-based binary64 exponential, include `rgsafemath_scalar.hpp` and
 call `rgsafemath::exp_table(x)`. For the natural logarithm, include
 `rgsafemath_log.hpp` and call `rgsafemath::log_table(x)`. Use
 `rgsafemath::log1p_table(x)` for log(1 + x) when adding x to one can
-lose significant digits. The two headers need C++17 and no Rust library.
+lose significant digits. The headers need C++17 and no Rust library.
 Meson exposes `rgsafemath_scalar_dep` with `-Dscalar_only=true`.
 CMake exposes `rgsafemath::scalar` with `-DRGSAFEMATH_SCALAR_ONLY=ON`.
 
@@ -40,6 +40,19 @@ with the rounding of `std::fma`. Use round-to-nearest, gradual underflow and
 no floating-point reassociation. This path preserves a fixed evaluation
 order for numerical trajectories. Call `exp_certified` from
 `rgsafemath.hpp` when the calculation requires the certified exponential.
+
+For exact sums and dot products, include `rgsafemath_exact.hpp` and call
+`rgsafemath::portable::repro_sum(x, n)` or `rgsafemath::portable::repro_dot(x, y, n)`.
+`ExactSum` accumulates binary64 terms and products in integer digits.
+`ExactTripleSum` retains the full exponent range of triple products.
+Both round once to nearest with ties to even when you call `value()`.
+
+To combine partial results, call `packReduction` on each accumulator.
+Sum the `kReductionWords` signed 64-bit integers element by element across
+at most 2^31 - 1 ranks, then call `assignReduction`. The last word carries
+both infinity signs. Opposite infinities or any NaN produce a NaN.
+Use the same accumulator type on every rank. These words are separate
+from the C ABI representation of `rgsafemath_repro_acc_t`.
 
 ## Highlights
 

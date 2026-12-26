@@ -14,16 +14,17 @@ project(
 
 rgsafemath_scalar_inc = include_directories('include')
 rgsafemath_scalar_header = files('include/rgsafemath_scalar.hpp')
+rgsafemath_exact_header = files('include/rgsafemath_exact.hpp')
 rgsafemath_scalar_dep = declare_dependency(
   include_directories: rgsafemath_scalar_inc,
   version: meson.project_version(),
 )
 meson.override_dependency('rgsafemath_scalar', rgsafemath_scalar_dep)
 if not meson.is_subproject()
-  install_headers(rgsafemath_scalar_header, 'include/rgsafemath_log.hpp')
+  install_headers(rgsafemath_scalar_header, 'include/rgsafemath_log.hpp', rgsafemath_exact_header)
 endif
 if get_option('build_tests')
-  foreach fn : ['exp', 'log']
+  foreach fn : ['exp', 'log', 'exact']
     scalar_test = executable(
       'scalar_' + fn + '_test',
       files('tests/scalar_' + fn + '_test.cpp'),

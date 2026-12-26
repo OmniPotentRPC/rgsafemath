@@ -4,9 +4,9 @@
 //! BLAS and CBLAS symbols over the dense kernels of `rgsafemath-core`.
 //!
 //! The library defines the double precision routines that `rgsafemath` has a kernel for,
-//! and no others. It therefore goes in front of a complete BLAS: earlier on the link
-//! line, or in `LD_PRELOAD`. A call to one of the routines below lands here, and every
-//! other routine stays with the complete BLAS.
+//! and no others. It therefore goes in front of a full BLAS: earlier on the link line, or
+//! in `LD_PRELOAD`. A call to one of the routines below runs here, and every other routine
+//! stays with the full BLAS.
 //!
 //! | Routine | Fortran | C |
 //! |---|---|---|
@@ -38,8 +38,10 @@
 //! # Errors
 //!
 //! An argument that the reference BLAS rejects is rejected here with the same number, and
-//! the routine returns without a change to its output. See [`set_error_handler`] for
-//! where the report goes.
+//! the routine returns without a change to its output. With several wrong arguments the
+//! number is that of the one the reference routine names. The report goes to the handler
+//! of [`set_error_handler`], else to the `xerbla_` or `cblas_xerbla` of the program or of
+//! the full BLAS, else to the standard error stream.
 //!
 //! # Safety
 //!
@@ -51,14 +53,17 @@
 #![allow(clippy::missing_safety_doc)]
 #![allow(clippy::too_many_arguments)]
 
-use core::ffi::{CStr, c_char, c_int};
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::ffi::c_char;
 use std::ffi::CString;
 use std::sync::OnceLock;
 
 pub mod cblas;
+mod errors;
 pub mod fortran;
 mod kernels;
+
+pub use errors::{ErrorHandler, set_error_handler};
+pub(crate) use errors::{report_c, report_fortran};
 
 /// An integer argument of a BLAS interface: 32 bits wide in the usual interface and 64
 /// bits wide in the one that the suffix `64` names.
@@ -131,136 +136,6 @@ impl Mode {
             Mode::Reproducible => "repro",
         }
     }
-}
-
-/// A handler of argument errors. `routine` is the name of the routine as a C string, for
-/// example `DGEMM` or `cblas_dgemm`, and `position` counts the arguments of that routine
-/// from 1.
-pub type ErrorHandler = unsafe extern "C" fn(routine: *const c_char, position: c_int);
-
-/// The registered [`ErrorHandler`], or null.
-static HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
-
-/// Sets the handler of argument errors for the process. `None`, a null pointer in C, puts
-/// the default back.
-///
-/// Without a handler, a Fortran routine reports to the `xerbla_` that the process
-/// exports (`xerbla_64_` for the routines with 64-bit integers), which is the handler of
-/// the complete BLAS or the one a program defines itself and exports. Without that
-/// either, and for every C routine, one line goes to the standard error stream. In each
-/// case the routine then returns and leaves its output as it was.
-///
-/// The C name is `rgsafemath_blas_set_error_handler`.
-#[unsafe(export_name = "rgsafemath_blas_set_error_handler")]
-pub extern "C" fn set_error_handler(handler: Option<ErrorHandler>) {
-    let raw = handler.map_or(core::ptr::null_mut(), |call| call as *mut ());
-    HANDLER.store(raw, Ordering::Release);
-}
-
-/// The registered handler.
-fn handler() -> Option<ErrorHandler> {
-    let raw = HANDLER.load(Ordering::Acquire);
-    if raw.is_null() {
-        return None;
-    }
-    // SAFETY: the one place that stores a value that is not null stores an `ErrorHandler`.
-    Some(unsafe { core::mem::transmute::<*mut (), ErrorHandler>(raw) })
-}
-
-/// Symbols of the process by name.
-#[cfg(unix)]
-mod dynamic {
-    use core::ffi::{CStr, c_char, c_void};
-
-    unsafe extern "C" {
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-
-    /// The handle with which `dlsym` searches every object of the process in load order.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const EVERYWHERE: Option<*mut c_void> = Some(core::ptr::null_mut());
-    #[cfg(any(
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    const EVERYWHERE: Option<*mut c_void> = Some(-2_isize as *mut c_void);
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    )))]
-    const EVERYWHERE: Option<*mut c_void> = None;
-
-    /// The address of the symbol `name`, when an object of the process exports it.
-    pub(crate) fn find(name: &CStr) -> Option<*mut c_void> {
-        let handle = EVERYWHERE?;
-        // SAFETY: `name` is a C string, and `dlsym` accepts this handle.
-        let found = unsafe { dlsym(handle, name.as_ptr()) };
-        (!found.is_null()).then_some(found)
-    }
-}
-
-/// Reports that argument `info` of the Fortran routine `name` is wrong.
-pub(crate) fn report_fortran(name: &'static CStr, info: c_int, wide: bool) {
-    if let Some(call) = handler() {
-        // SAFETY: `name` is a C string, and the handler takes one and a position.
-        unsafe { call(name.as_ptr(), info) };
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use core::ffi::c_void;
-
-        type Narrow = unsafe extern "C" fn(*const c_char, *const c_int, usize);
-        type Wide = unsafe extern "C" fn(*const c_char, *const i64, usize);
-        let symbol = if wide { c"xerbla_64_" } else { c"xerbla_" };
-        if let Some(found) = dynamic::find(symbol) {
-            // `XERBLA` takes the name in six characters, with blanks after the name.
-            let mut padded = [b' '; 6];
-            let bytes = name.to_bytes();
-            let len = bytes.len().min(padded.len());
-            padded[..len].copy_from_slice(&bytes[..len]);
-            let text = padded.as_ptr().cast::<c_char>();
-            // SAFETY: a symbol of this name is the error handler of a BLAS with integers
-            // of this width, which takes the name of a routine, the position of an
-            // argument and the length of the name.
-            unsafe {
-                if wide {
-                    let info = i64::from(info);
-                    core::mem::transmute::<*mut c_void, Wide>(found)(text, &info, 6);
-                } else {
-                    core::mem::transmute::<*mut c_void, Narrow>(found)(text, &info, 6);
-                }
-            }
-            return;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = wide;
-    eprintln!(
-        " ** On entry to {} parameter number {info} had an illegal value",
-        name.to_string_lossy()
-    );
-}
-
-/// Reports that argument `position` of the C routine `name` is wrong.
-pub(crate) fn report_c(name: &'static CStr, position: c_int) {
-    if let Some(call) = handler() {
-        // SAFETY: `name` is a C string, and the handler takes one and a position.
-        unsafe { call(name.as_ptr(), position) };
-        return;
-    }
-    eprintln!(
-        "rgsafemath-blas: parameter {position} to routine {} was incorrect",
-        name.to_string_lossy()
-    );
 }
 
 /// The instruction set of the kernels in this process.

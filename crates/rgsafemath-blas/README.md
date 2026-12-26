@@ -82,10 +82,20 @@ with the same number. The routine then returns without a change to its output. T
 report goes to the first of these that exists:
 
 1. The handler that `rgsafemath_blas_set_error_handler` registered.
-2. For a Fortran routine, the `xerbla_` that the process exports. The full BLAS has
-   one. A program that defines its own has to link with `-rdynamic`. The routines
-   with 64-bit integers look for `xerbla_64_`.
+2. The error routine of the program or of the full BLAS: `xerbla_` for a Fortran
+   routine and `cblas_xerbla` for a C routine. A program that defines its own
+   receives the reports, as it does from the reference BLAS. The routines with 64-bit
+   integers report to `xerbla_64_` and `cblas_xerbla_64`.
 3. One line on the standard error stream.
+
+`cblas_xerbla` receives a report when the program also has the variable `RowMajorStrg`
+of the reference C interface. The library sets that variable for a row-major call. It
+passes the position as the reference routines do, so an error routine written for the
+reference reads the same numbers.
+
+On Linux the library refers to these symbols as weak references. On other Unix systems
+it looks them up by name when an error occurs. A program there that defines its own
+error routine has to export it, for example with `-rdynamic`.
 
 ## Limits
 

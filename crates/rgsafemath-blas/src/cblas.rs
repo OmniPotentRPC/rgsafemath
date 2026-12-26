@@ -66,10 +66,14 @@ unsafe fn dgemv<I: Int>(
     let by_rows = order == ROW_MAJOR;
     // Numbers along the leading dimension of the stored matrix.
     let lead = if by_rows { n } else { m };
+    // The reference routine hands a row-major call to the Fortran routine with `m` and
+    // `n` exchanged, which then tests the column count first.
     let position: c_int = if !by_rows && order != COL_MAJOR {
         1
     } else if !known {
         2
+    } else if by_rows && n < 0 {
+        4
     } else if m < 0 {
         3
     } else if n < 0 {
@@ -84,7 +88,7 @@ unsafe fn dgemv<I: Int>(
         0
     };
     if position != 0 {
-        report_c(c"cblas_dgemv", position);
+        report_c(c"cblas_dgemv", position, by_rows, I::WIDE, &[(3, 4)]);
         return;
     }
     // SAFETY: the arguments passed the checks, and the caller upholds the contract of
@@ -133,18 +137,25 @@ unsafe fn dgemm<I: Int>(
     } else {
         (if plain_a { m } else { k }, if plain_b { k } else { n }, m)
     };
+    // The reference routine hands a row-major call to the Fortran routine with `m` and
+    // `n` exchanged and with `B` in the place of `A`, which then tests the column count
+    // and the leading dimension of `B` first.
     let position: c_int = if !by_rows && order != COL_MAJOR {
         1
     } else if !known_a {
         2
     } else if !known_b {
         3
+    } else if by_rows && n < 0 {
+        5
     } else if m < 0 {
         4
     } else if n < 0 {
         5
     } else if k < 0 {
         6
+    } else if by_rows && ldb < lead_b.max(1) {
+        11
     } else if lda < lead_a.max(1) {
         9
     } else if ldb < lead_b.max(1) {
@@ -155,7 +166,13 @@ unsafe fn dgemm<I: Int>(
         0
     };
     if position != 0 {
-        report_c(c"cblas_dgemm", position);
+        report_c(
+            c"cblas_dgemm",
+            position,
+            by_rows,
+            I::WIDE,
+            &[(4, 5), (9, 11)],
+        );
         return;
     }
     // SAFETY: the arguments passed the checks, and the caller upholds the contract of
@@ -221,7 +238,7 @@ unsafe fn dsyrk<I: Int>(
         0
     };
     let Some(triangle) = triangle.filter(|_| position == 0) else {
-        report_c(c"cblas_dsyrk", position);
+        report_c(c"cblas_dsyrk", position, by_rows, I::WIDE, &[]);
         return;
     };
     // SAFETY: the arguments passed the checks, and the caller upholds the contract of

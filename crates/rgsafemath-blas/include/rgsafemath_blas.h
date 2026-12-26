@@ -17,9 +17,12 @@ extern "C" {
 typedef void (*rgsafemath_blas_error_handler)(const char *routine, int position);
 
 /* Sets the handler of argument errors for the process. A null pointer puts the
- * default back: a Fortran routine reports to the `xerbla_` that the process exports,
- * and without one, or for a C routine, one line goes to the standard error stream.
- * In each case the routine returns and leaves its output as it was. */
+ * default back: a Fortran routine reports to `xerbla_` and a C routine to
+ * `cblas_xerbla`, when the program or the full BLAS behind this library defines them,
+ * and without those one line goes to the standard error stream. `cblas_xerbla`
+ * receives a report when the program also has the variable `RowMajorStrg` of the
+ * reference C interface. In each case the routine returns and leaves its output as it
+ * was. */
 void rgsafemath_blas_set_error_handler(rgsafemath_blas_error_handler handler);
 
 /* A description of the library in this process: its version, the mode that the

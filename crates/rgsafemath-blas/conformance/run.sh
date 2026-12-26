@@ -15,6 +15,10 @@
 # this library comes from another library, when a tester exits with an error or reports
 # a failure, and when the line that reports a pass is absent.
 #
+# Two programs of this directory run next to the testers. describe.c prints the
+# description of the library, which has to name the mode of the run. late.c loads an error
+# routine after the library and expects the report of a wrong argument there.
+#
 # Environment: FC (gfortran), CC (gcc), FFLAGS, CFLAGS, JOBS (the CPU count), and
 # STATIC_LIBS, the system libraries behind the archive (-lpthread -ldl).
 
@@ -38,6 +42,7 @@ die() {
   exit 1
 }
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE="$(cd "${SOURCE}" && pwd)"
 LIBRARY_DIR="$(cd "${LIBRARY_DIR}" && pwd)"
 SHARED="${LIBRARY_DIR}/librgsafemath_blas.so"
@@ -80,6 +85,10 @@ for name in c_dblas1 c_dblas2 c_dblas3 c_d2chke c_d3chke auxiliary c_xerbla; do
   "${CC}" "${CFLAGS_WORDS[@]}" -I"${REFERENCE}/CBLAS/include" -I"${REFERENCE}/CBLAS/testing" \
     -c "${REFERENCE}/CBLAS/testing/${name}.c" -o "${OBJECTS}/${name}.o"
 done
+
+# The error routine that late.c loads, in a library of its own.
+"${CC}" "${CFLAGS_WORDS[@]}" -shared -fPIC "${HERE}/late_xerbla.c" \
+  -o "${PROGRAMS}/liblate_xerbla.so"
 
 # Each tester: its name, its objects, the reference libraries behind it, and the routines
 # of this library that it tests.
@@ -126,6 +135,44 @@ link() {
     grep -q "librgsafemath_blas" <<<"${defined}" ||
       die "${program}.${variant}: ${routine} comes from ${defined}"
   done
+}
+
+# Links one program of this directory against one form of the library, without the
+# reference libraries.
+own() {
+  local variant="$1" name="$2"
+  local out="${PROGRAMS}/${name}.${variant}" log="${PROGRAMS}/${name}.${variant}.link.log"
+  local -a library=("${SHARED}" -ldl)
+  if [[ "${variant}" == "static" ]]; then
+    library=("${ARCHIVE}" "${STATIC_LIBS_WORDS[@]}" -lm)
+  fi
+  "${CC}" "${CFLAGS_WORDS[@]}" -I"${HERE}/../include" -o "${out}" "${HERE}/${name}.c" \
+    "${library[@]}" >"${log}" 2>&1 || die "${name}.${variant} did not link, see ${log}"
+}
+
+# The library names the mode that RGSAFEMATH_BLAS selects.
+describe() {
+  local variant="$1" mode="$2" out="$3" text
+  text="$(RGSAFEMATH_BLAS="${mode}" "${PROGRAMS}/describe.${variant}")" ||
+    die "describe.${variant} exited with an error with the mode ${mode}"
+  printf '%s\n' "${text}" >"${out}"
+  [[ " ${text} " == *" mode=${mode} "* ]] ||
+    die "the ${variant} library names another mode than ${mode}: ${text}"
+}
+
+# An error routine that the process loads after the library receives the reports. The
+# report before the load goes to the standard error stream.
+late() {
+  local variant="$1"
+  local out="${RUNS}/${variant}/late.txt"
+  mkdir -p "${RUNS}/${variant}"
+  "${PROGRAMS}/late.${variant}" "${PROGRAMS}/liblate_xerbla.so" >"${out}" 2>&1 ||
+    die "late.${variant}: no report reached the error routine of the late library, see ${out}"
+  grep -q 'On entry to DGEMM parameter number 4 had an illegal value' "${out}" ||
+    die "late.${variant}: no report on the standard error stream before the load, see ${out}"
+  grep -q '^late: routine=DGEMM  info=3 result=7$' "${out}" ||
+    die "late.${variant}: the late error routine saw another report, see ${out}"
+  echo "ok ${variant} late-error-routine"
 }
 
 # No line of a tester reports a failure.
@@ -213,6 +260,7 @@ run() {
   level1 "${dir}/dtest1.out" 10 "CBLAS_" DDOT DAXPY DSCAL DNRM2 DASUM
   clevel23 "${dir}/dtest2.out" cblas_dgemv
   clevel23 "${dir}/dtest3.out" cblas_dgemm cblas_dsyrk
+  describe "${variant}" "${mode}" "${dir}/config.txt"
   echo "ok ${variant} ${mode}"
 }
 
@@ -221,8 +269,11 @@ for variant in shared static; do
     IFS='|' read -r program objects behind routines <<<"${tester}"
     link "${variant}" "${program}" "${objects}" "${behind}" "${routines}"
   done
+  own "${variant}" describe
+  own "${variant}" late
   for mode in "${MODES[@]}"; do
     run "${variant}" "${mode}"
   done
+  late "${variant}"
 done
 echo "conformance: passed, output in ${RUNS}"

@@ -24,12 +24,26 @@ They also pass each wrong argument in turn and expect a report with its number.
 The C testers do all of this in column-major and in row-major order.
 For the reports each tester defines its own `xerbla_` or `cblas_xerbla`, which this library has to find and call.
 
+Two programs of this directory run next to the testers, each against both forms of the library.
+
+| Program | Source | Check |
+|---|---|---|
+| `describe` | `describe.c` | prints `rgsafemath_blas_config()` once for each mode, and the text has to name that mode |
+| `late` | `late.c`, `late_xerbla.c` | loads a library with an `xerbla_` through `dlopen` and expects the report of a wrong argument there |
+
+The program `late` makes one call with a wrong argument before the load and one after it.
+The first report has no error routine to go to, so it goes to the standard error stream.
+The second one has to reach the routine of the loaded library.
+A program that loads its BLAS at run time finds the error routine this way.
+
 The run fails in each of these cases:
 
 - The linker takes one of the routines in the table from another library than this one.
 - A tester exits with an error.
 - The output of a tester has a line that reports a failure, a suspect result or a wrong argument that went unreported.
 - The output lacks the line that reports a pass, for one of the routines in the table.
+- The description of the library names another mode than the value of `RGSAFEMATH_BLAS` in that run.
+- A report of `late` goes elsewhere than described above, or one of its calls writes its result.
 
 ## Run by hand
 
@@ -64,8 +78,9 @@ Its results go to `OUTPUT_DIR/RUN_NAME-JOBID`.
 
 | Path | Content |
 |---|---|
-| `conformance.txt` | one line `ok VARIANT MODE` for each form of the library and each mode |
+| `conformance.txt` | one line `ok VARIANT MODE` for each form of the library and each mode, and one line `ok VARIANT late-error-routine` for each form |
 | `provenance.txt` | the commit, the compilers, the CPU and the directory of the reference |
-| `runs/VARIANT/MODE/` | the output of the six testers, as `dblat1.out` to `dblat3.out` and `dtest1.out` to `dtest3.out` |
-| `programs/*.link.log` | for each program, the file from which the linker took each routine |
+| `runs/VARIANT/MODE/` | the output of the six testers, as `dblat1.out` to `dblat3.out` and `dtest1.out` to `dtest3.out`, and the description of the library in `config.txt` |
+| `runs/VARIANT/late.txt` | both streams of `late` |
+| `programs/*.link.log` | for each tester, the file from which the linker took each routine, and the output of the links of `describe` and `late` |
 | `reference-build.log` | the build of the reference libraries |

@@ -1132,15 +1132,21 @@ fn exp_split_lanes<L: Lanes>(x: L) -> ((L, L), (L, L)) {
     ((th * scale, tl * scale), (p, p_lo))
 }
 
-/// [`expm1_dd`] on every lane, rounded once.
+/// [`expm1_dd`] on every lane, with the same bits.
 #[inline(always)]
-fn expm1_lanes<L: Lanes>(x: L) -> L {
+pub(crate) fn expm1_dd_lanes<L: Lanes>(x: L) -> (L, L) {
     let ((t, t_lo), (p, p_lo)) = exp_split_lanes(x);
     let (m, m_err) = t.two_prod(p);
     let m_lo = m_err + (t * p_lo + t_lo * p);
     let (u, u_lo) = two_sum(t, -L::splat(1.0));
     let (v, v_lo) = two_sum(u, m);
-    let (hi, lo) = fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)));
+    fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
+}
+
+/// [`expm1_dd_lanes`], rounded once.
+#[inline(always)]
+fn expm1_lanes<L: Lanes>(x: L) -> L {
+    let (hi, lo) = expm1_dd_lanes(x);
     hi + lo
 }
 

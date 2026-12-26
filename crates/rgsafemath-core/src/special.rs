@@ -74,6 +74,14 @@ pub(crate) fn dd_div<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
     fast_two_sum(q1, q2)
 }
 
+/// Square root of a positive double-double value.
+#[inline(always)]
+pub(crate) fn dd_sqrt<L: Lanes>(q: (L, L)) -> (L, L) {
+    let s = q.0.sqrt();
+    let (p, p_err) = s.two_prod(s);
+    fast_two_sum(s, ((q.0 - p) - p_err + q.1) / (L::splat(2.0) * s))
+}
+
 /// `s = x y + c` rounded once, and the rounded value of `x y + c - s`.
 ///
 /// Requires `|x y| <= |c| / 2` or `c == 0`, which makes `c - s` exact.
@@ -84,7 +92,7 @@ fn fma_with_error<L: Lanes>(x: L, y: L, c: L) -> (L, L) {
 }
 
 /// `2^-900`. Below it, the low part of a product `c x` can underflow.
-const TINY: f64 = f64::from_bits(0x07b0_0000_0000_0000);
+pub(crate) const TINY: f64 = f64::from_bits(0x07b0_0000_0000_0000);
 
 /// `(c_hi + c_lo) * ax` rounded once, for `0 < ax < TINY`. Scaling by `2^200` keeps the
 /// low part.
@@ -1417,7 +1425,7 @@ const TRIG_MAX: f64 = 562_949_953_421_312.0;
 /// `ax = k / 2 + r` without rounding, for `0 <= ax <= 2^49`, an integer `k` and
 /// `|r| <= 1/4`. Returns `(t, r)`, where the lowest bits of `t` are those of `k`.
 #[inline(always)]
-fn trig_reduce<L: Lanes>(ax: L) -> (L, L) {
+pub(crate) fn trig_reduce<L: Lanes>(ax: L) -> (L, L) {
     // 1.5 * 2^51, where neighbouring binary64 numbers are 1/2 apart.
     let shift = L::splat(3_377_699_720_527_872.0);
     let t = ax + shift;
@@ -1428,7 +1436,7 @@ fn trig_reduce<L: Lanes>(ax: L) -> (L, L) {
 /// the lanes with bit 0 of `bits` clear and those of the cosine in the others. The first
 /// two terms are within 1% of the sum.
 #[inline(always)]
-fn trig_series<L: Lanes>(w: L, w_lo: L, bits: L) -> (L, L) {
+pub(crate) fn trig_series<L: Lanes>(w: L, w_lo: L, bits: L) -> (L, L) {
     let w2 = w * w;
     let p01 = trig_linear(w, bits, 0);
     let p = trig_linear(w, bits, 4)
@@ -1449,14 +1457,14 @@ fn trig_linear<L: Lanes>(w: L, bits: L, i: usize) -> L {
 
 /// `a + b q` as an unevaluated sum.
 #[inline(always)]
-fn trig_sum_dd<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> (L, L) {
+pub(crate) fn trig_sum_dd<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> (L, L) {
     let (h, h_err) = fma_with_error(b.0, q.0, a);
     (h, b.0.fma(q.1, b.1.fma(q.0, h_err)))
 }
 
 /// `a + b q` rounded once.
 #[inline(always)]
-fn trig_sum<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> L {
+pub(crate) fn trig_sum<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> L {
     let (h, h_lo) = trig_sum_dd(a, b, q);
     h + h_lo
 }
@@ -1472,15 +1480,21 @@ fn sinpi_quadrant<L: Lanes>(t: L, r: L) -> L {
     trig_sum(a, b, trig_series(w, w_lo, t)).negate_by_bit(t, 1) + zero
 }
 
+/// Sign bit set in the lanes that hold a zero or a magnitude from [`TINY`] to `limit`.
+#[inline(always)]
+pub(crate) fn zero_or_within<L: Lanes>(x: L, limit: f64) -> L {
+    let ax = x.abs();
+    // Subtracting 1 makes a zero negative, so a zero does not count as tiny.
+    let tiny = ax.sub_bits(TINY.to_bits()).and_not(ax.sub_bits(1));
+    ax.abs_within(limit).and_not(tiny)
+}
+
 struct SinPi;
 
 impl Kernel<1> for SinPi {
     #[inline(always)]
     fn covers<L: Lanes>(x: L) -> bool {
-        let ax = x.abs();
-        // Subtracting 1 makes a zero negative, so a zero does not count as tiny.
-        let tiny = ax.sub_bits(TINY.to_bits()).and_not(ax.sub_bits(1));
-        ax.abs_within(TRIG_MAX).and_not(tiny).all_negative()
+        zero_or_within(x, TRIG_MAX).all_negative()
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {

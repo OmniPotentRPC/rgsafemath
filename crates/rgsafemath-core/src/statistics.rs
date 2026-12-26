@@ -77,8 +77,8 @@ use crate::elem::{
 use crate::lanes::{fast_two_sum, two_sum};
 use crate::siam::sqrt_f64;
 use crate::special::{
-    INV_SQRT_PI_HI, abs_sinpi_dd, dd_add, dd_div, dd_mul, erf_ratio_dd, erfcx_pos_dd, exp_minus_dd,
-    horner_dd,
+    INV_SQRT_PI_HI, abs_sinpi_dd, dd_add, dd_div, dd_mul, dd_sqrt, erf_ratio_dd, erfcx_pos_dd,
+    exp_minus_dd, horner_dd,
 };
 
 /// An unevaluated sum `hi + lo`.
@@ -625,7 +625,7 @@ fn ln1p_gap_series(u: Dd) -> Dd {
 /// `ln(x)` for a positive double-double value. The extra residual makes this finer than
 /// [`ln_dd`], which stops at the table term.
 #[inline(always)]
-fn ln_fine(x: Dd) -> Dd {
+pub(crate) fn ln_fine(x: Dd) -> Dd {
     let (t, t_lo, r) = ln_reduce(x.0);
     let r_lo = x.1 / x.0 * (1.0 + r);
     let (gap, gap_lo) = ln1p_gap_series((r, r_lo));
@@ -854,13 +854,6 @@ const GAUSS_WEIGHTS: [(u64, u64); 18] = [
 #[inline(always)]
 fn dd_neg((hi, lo): Dd) -> Dd {
     (-hi, -lo)
-}
-
-#[inline(always)]
-fn dd_sqrt(q: Dd) -> Dd {
-    let s = sqrt_f64(q.0);
-    let (p, p_err) = two_prod_fma(s, s);
-    fast_two_sum(s, ((q.0 - p) - p_err + q.1) / (2.0 * s))
 }
 
 /// `(v.0 + v.1) * 2^m`, so that a probability below the range of binary64 keeps its digits.

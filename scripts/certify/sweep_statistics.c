@@ -1,8 +1,8 @@
 /* MIT License
  * Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
  *
- * Dense random search for the least accurate inputs of the functions of statistics.rs
- * with more than one argument. sweep_hard_cases.c does the same for one argument.
+ * Dense random search for the least accurate inputs of the functions of statistics.rs and
+ * power.rs with more than one argument. sweep_hard_cases.c does the same for one argument.
  *
  * Every argument is drawn uniformly from the bit patterns of its interval, so each binade
  * in it gets the same number of points. A __float128 reference measures each sample. It is
@@ -150,7 +150,41 @@ static double student_t_quantile_error(double *x) {
   return ulp_error_q(t, t + t * excess / exact.density, 0.0);
 }
 
+/* A power beyond the range of binary64 has to round to infinity. */
+static double pow_error(double *x) {
+  const double got = rgsafemath_pow_certified(x[0], x[1]);
+  const __float128 exact = powq(x[0], x[1]);
+  if (isinf(got)) {
+    return isinf((double)exact) ? 0.0 : HUGE_VAL;
+  }
+  return ulp_error_q(got, exact, 0.0);
+}
+
+static double hypot_error(double *x) {
+  return ulp_error_q(rgsafemath_hypot_certified(x[0], x[1]), hypotq(x[0], x[1]), 0.0);
+}
+
 static const statistics_function FUNCTIONS[] = {
+    {"pow",
+     2,
+     pow_error,
+     {{{0.5, 1.0}, {0x1p-4, 1000.0}},
+      {{0.5, 1.0}, {-1000.0, -0x1p-4}},
+      {{1.0, 2.0}, {0x1p-4, 1000.0}},
+      {{1.0, 2.0}, {-1000.0, -0x1p-4}},
+      {{0x1.fp-1, 1.0}, {1.0, 0x1p16}},
+      {{1.0, 0x1.001p0}, {0x1p10, 0x1p22}},
+      {{DBL_TRUE_MIN, DBL_MAX}, {0x1p-10, 1.0}},
+      {{DBL_TRUE_MIN, DBL_MAX}, {-1.0, -0x1p-10}},
+      {{DBL_TRUE_MIN, 0.5}, {1.0, 64.0}}}},
+    {"hypot",
+     2,
+     hypot_error,
+     {{{1.0, 2.0}, {1.0, 2.0}},
+      {{1.0, 2.0}, {0x1p-30, 1.0}},
+      {{DBL_TRUE_MIN, 0x1p-1000}, {DBL_TRUE_MIN, 0x1p-1000}},
+      {{0x1p-450, 0x1p-380}, {0x1p-450, 0x1p-380}},
+      {{0x1p480, 0x1p1023}, {0x1p480, 0x1p1023}}}},
     {"ln_beta",
      2,
      ln_beta_error,

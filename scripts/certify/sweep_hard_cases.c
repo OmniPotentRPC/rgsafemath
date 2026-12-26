@@ -66,6 +66,16 @@ typedef struct {
   static T ref_atan_##S(double x) { return atan##S(x); }                                           \
   static T ref_erf_##S(double x) { return erf##S(x); }                                             \
   static T ref_erfc_##S(double x) { return erfc##S(x); }                                           \
+  static T ref_sin_##S(double x) { return sin##S(x); }                                             \
+  static T ref_cos_##S(double x) { return cos##S(x); }                                             \
+  static T ref_tan_##S(double x) { return tan##S(x); }                                             \
+  static T ref_sinh_##S(double x) { return sinh##S(x); }                                           \
+  static T ref_cosh_##S(double x) { return cosh##S(x); }                                           \
+  static T ref_tanh_##S(double x) { return tanh##S(x); }                                           \
+  static T ref_asinh_##S(double x) { return asinh##S(x); }                                         \
+  static T ref_acosh_##S(double x) { return acosh##S(x); }                                         \
+  static T ref_atanh_##S(double x) { return atanh##S(x); }                                         \
+  static T ref_cbrt_##S(double x) { return cbrt##S(x); }                                           \
                                                                                                    \
   static T ref_log1mexp_##S(double a) {                                                            \
     const T v = a;                                                                                 \
@@ -400,6 +410,53 @@ static const certified_kernel KERNELS[] = {
       {0.75, 1.25},
       {1.25, 2.0},
       {2.0, 0x1p52}}},
+    {KERNEL(sin, rgsafemath_sin_certified),
+     {{DBL_TRUE_MIN, 0x1p-900},
+      {0x1p-900, 0x1p-20},
+      {0x1p-20, M_PI_4},
+      {M_PI_4, 3 * M_PI_4},
+      {3 * M_PI_4, 5 * M_PI_4},
+      {5 * M_PI_4, 100.0},
+      {100.0, 0x1p30},
+      {0x1p30, DBL_MAX}}},
+    {KERNEL(cos, rgsafemath_cos_certified),
+     {{0x1p-30, M_PI_4},
+      {M_PI_4, 3 * M_PI_4},
+      {3 * M_PI_4, 5 * M_PI_4},
+      {5 * M_PI_4, 100.0},
+      {100.0, 0x1p30},
+      {0x1p30, DBL_MAX}}},
+    {KERNEL(tan, rgsafemath_tan_certified),
+     {{0x1p-900, 0x1p-20},
+      {0x1p-20, M_PI_4},
+      {M_PI_4, 3 * M_PI_4},
+      {3 * M_PI_4, 100.0},
+      {100.0, 0x1p30},
+      {0x1p30, DBL_MAX}}},
+    {KERNEL(sinh, rgsafemath_sinh_certified),
+     {{0x1p-900, 0x1p-20},
+      {0x1p-20, 0.1},
+      {0.1, 1.0},
+      {1.0, 40.0},
+      {40.0, 708.0},
+      {708.0, 710.475}}},
+    {KERNEL(cosh, rgsafemath_cosh_certified),
+     {{0x1p-30, 0.1}, {0.1, 1.0}, {1.0, 40.0}, {40.0, 708.0}, {708.0, 710.475}}},
+    {KERNEL(tanh, rgsafemath_tanh_certified),
+     {{0x1p-900, 0x1p-20}, {0x1p-20, 0.1}, {0.1, 1.0}, {1.0, 20.0}}},
+    {KERNEL(asinh, rgsafemath_asinh_certified),
+     {{0x1p-900, 0x1p-20},
+      {0x1p-20, 0x1p-7},
+      {0x1p-7, 1.0},
+      {1.0, 0x1p30},
+      {0x1p30, 0x1p500},
+      {0x1p500, DBL_MAX}}},
+    {KERNEL(acosh, rgsafemath_acosh_certified),
+     {{1.0, 0x1.0001p0}, {0x1.0001p0, 2.0}, {2.0, 0x1p30}, {0x1p30, 0x1p500}, {0x1p500, DBL_MAX}}},
+    {KERNEL(atanh, rgsafemath_atanh_certified),
+     {{0x1p-900, 0x1p-20}, {0x1p-20, 0x1p-8}, {0x1p-8, 0.5}, {0.5, 0.999}, {0.999, 1.0}}},
+    {KERNEL(cbrt, rgsafemath_cbrt_certified),
+     {{DBL_TRUE_MIN, DBL_MIN}, {1.0, 2.0}, {2.0, 4.0}, {4.0, 8.0}, {DBL_MIN, DBL_MAX}}},
     {KERNEL(sinhc, sinhc), {{0x1p-30, 1.0}, {1.0, 680.0}, {680.0, 717.0}}},
     {KERNEL(sinhc_e, sinhc_e), {{0x1p-30, 1.0}, {1.0, 680.0}, {680.0, 723.6}}},
     {KERNEL(log_add_exp, log_add_exp),

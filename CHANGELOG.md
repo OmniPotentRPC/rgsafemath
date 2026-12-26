@@ -196,9 +196,12 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 
 ### Fixed
-- The Meson build keeps only the `rgsafemath_` functions global in the static archive.
-  The Rust standard-library symbols in that archive no longer collide with another Rust archive.
-- The Fortran test stores each compensated result before it checks an infinity or a large sum.
+- The Meson and CMake builds keep only the `rgsafemath_` functions global in
+  the static archive.
+  The Rust standard-library symbols in that archive no longer collide with
+  another Rust archive.
+- The Fortran test stores each compensated result before it checks an infinity
+  or a large sum.
   The Meson Fortran build accepts that test with warnings as errors.
 - The `simd128` sums, dots and matrix-vector products return the finite result when a running sum overflows.
   They returned NaN for terms whose exact sum is finite.

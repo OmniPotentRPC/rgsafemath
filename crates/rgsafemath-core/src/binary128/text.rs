@@ -1,883 +1,594 @@
 // MIT License
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
-//! Decimal and hexadecimal conversion that does not pass through binary64.
+//! Decimal and hexadecimal text.
 //!
-//! Decimal values are `mantissa * 10^exponent`. Powers of ten are computed as
-//! `5^k * 2^k`, and the rounding step is the same nearest-even rule as the
-//! arithmetic. Hexadecimal values are exact dyadics.
-
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
+//! The conversions compute with integers of any length, so they round only once. Ties go to even.
 
 use super::Binary128;
-use super::round::{Class, RoundMode, classify, round_mag, zero};
-use super::u256::U256;
+use super::scalar::{BIAS, RoundMode, SIGN, TOP, scaled, split};
+use alloc::{format, string::String, vec, vec::Vec};
+use core::cmp::Ordering;
 
-const LOG10_2_2_64: u128 = 5_553_023_288_523_357_132;
+/// Digits of a number in decimal text. They are enough to find the number again.
 const DIGITS: i32 = 36;
 
-pub(super) fn parse(input: &str) -> Option<Binary128> {
-    let s = input.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let (sign, rest) = split_sign(s)?;
-    let lower = rest.as_bytes();
-    if eq_ignore(lower, b"nan") {
+/// `10^19` is the largest power of ten in a word.
+const DIGITS_IN_WORD: u32 = 19;
+
+/// Words for the digits of a decimal number. The longest number halfway between two others is
+/// `(2^113 - 1) 5^16495`, which has 601 of them. So the digits after these only tell on which
+/// side of such a number the value lies.
+const MOST_WORDS: usize = 640;
+
+/// Numbers beyond `2^20000` and below `2^-20000` become infinity and zero.
+const FAR: i64 = 20_000;
+
+pub(super) fn parse(text: &str) -> Option<Binary128> {
+    let text = text.trim().as_bytes();
+    let (sign, text) = match text {
+        [b'-', rest @ ..] => (SIGN, rest),
+        [b'+', rest @ ..] => (0, rest),
+        _ => (0, text),
+    };
+    if text.eq_ignore_ascii_case(b"nan") {
         return Some(Binary128::NAN);
     }
-    if eq_ignore(lower, b"inf") || eq_ignore(lower, b"infinity") {
-        return Some(inf(sign));
+    if text.eq_ignore_ascii_case(b"inf") || text.eq_ignore_ascii_case(b"infinity") {
+        return Some(Binary128::from_bits(0, sign | TOP));
     }
-    if rest.len() >= 2
-        && rest.as_bytes()[0] == b'0'
-        && (rest.as_bytes()[1] == b'x' || rest.as_bytes()[1] == b'X')
-    {
-        return parse_hex(sign, &rest[2..]);
-    }
-    parse_decimal(sign, rest)
-}
-
-pub(super) fn format_hex(x: Binary128) -> String {
-    match classify(x) {
-        Class::Nan(_) => String::from("nan"),
-        Class::Inf(0) => String::from("inf"),
-        Class::Inf(_) => String::from("-inf"),
-        Class::Zero(0) => String::from("0x0p+0"),
-        Class::Zero(_) => String::from("-0x0p+0"),
-        Class::Finite { sign, lsb_exp, sig } => {
-            let msb = 127 - sig.leading_zeros();
-            let msb_exp = lsb_exp + msb as i32;
-            let mut out = String::new();
-            if sign != 0 {
-                out.push('-');
-            }
-            out.push_str("0x1");
-            let below = msb;
-            if below > 0 {
-                let frac = sig & ((1u128 << below) - 1);
-                let nibbles = below.div_ceil(4);
-                let pad = nibbles * 4 - below;
-                let aligned = frac << pad;
-                let mut digits = alloc::vec::Vec::with_capacity(nibbles as usize);
-                let top = (nibbles - 1) * 4;
-                for i in 0..nibbles {
-                    let shift = top - i * 4;
-                    digits.push(((aligned >> shift) & 0xf) as u8);
-                }
-                while digits.last().is_some_and(|d| *d == 0) {
-                    digits.pop();
-                }
-                if !digits.is_empty() {
-                    out.push('.');
-                    for d in digits {
-                        out.push(hex_digit(d));
-                    }
-                }
-            }
-            out.push('p');
-            push_signed(&mut out, msb_exp);
-            out
-        }
+    match text {
+        [b'0', b'x' | b'X', digits @ ..] => hexadecimal(sign, digits),
+        _ => decimal(sign, text),
     }
 }
 
-pub(super) fn format_decimal(x: Binary128) -> String {
-    match classify(x) {
-        Class::Nan(_) => String::from("nan"),
-        Class::Inf(0) => String::from("inf"),
-        Class::Inf(_) => String::from("-inf"),
-        Class::Zero(0) => String::from("0e+0"),
-        Class::Zero(_) => String::from("-0e+0"),
-        Class::Finite { sign, lsb_exp, sig } => {
-            let msb = 127 - sig.leading_zeros() as i32;
-            let msb_exp = lsb_exp + msb;
-            let mut exp10 = floor_log10_pow2(msb_exp);
-            let mut guard = 0;
-            while guard < 6 {
-                guard += 1;
-                let scale = exp10 - (DIGITS - 1);
-                let q = scaled_integer(sig, lsb_exp, scale);
-                let digits = q.decimal_digits();
-                if digits.len() > DIGITS as usize {
-                    exp10 += 1;
-                    continue;
-                }
-                if digits.len() < DIGITS as usize {
-                    exp10 -= 1;
-                    continue;
-                }
-                return render_scientific(sign, &digits, exp10);
-            }
-            format_hex(x)
-        }
-    }
-}
-
-fn render_scientific(sign: u32, digits: &[u8], exp10: i32) -> String {
-    let mut out = String::new();
-    if sign != 0 {
-        out.push('-');
-    }
-    out.push(char::from(b'0' + digits[0]));
-    out.push('.');
-    for &d in &digits[1..] {
-        out.push(char::from(b'0' + d));
-    }
-    out.push('e');
-    push_signed(&mut out, exp10);
-    out
-}
-
-fn push_signed(out: &mut String, exp: i32) {
-    if exp < 0 {
-        out.push('-');
-        push_u32(out, exp.unsigned_abs());
-    } else {
-        out.push('+');
-        push_u32(out, exp as u32);
-    }
-}
-
-fn push_u32(out: &mut String, mut v: u32) {
-    let mut buf = [0u8; 10];
-    let mut n = 0;
-    if v == 0 {
-        out.push('0');
-        return;
-    }
-    while v > 0 {
-        buf[n] = (v % 10) as u8;
-        n += 1;
-        v /= 10;
-    }
-    while n > 0 {
-        n -= 1;
-        out.push(char::from(b'0' + buf[n]));
-    }
-}
-
-fn floor_log10_pow2(msb_exp: i32) -> i32 {
-    if msb_exp >= 0 {
-        ((msb_exp as u128 * LOG10_2_2_64) >> 64) as i32
-    } else {
-        let mag = (-msb_exp) as u128 * LOG10_2_2_64;
-        let ceil = (mag + (1u128 << 64) - 1) >> 64;
-        -(ceil as i32)
-    }
-}
-
-fn scaled_integer(sig: u128, lsb_exp: i32, scale: i32) -> Big {
-    if scale >= 0 {
-        let den_pow = pow5(scale as u32);
-        let sh = lsb_exp - scale;
-        if sh >= 0 {
-            let num = Big::from_u128(sig).shl_bits(sh as u32);
-            div_round(&num, &den_pow)
-        } else {
-            let den = den_pow.shl_bits((-sh) as u32);
-            div_round(&Big::from_u128(sig), &den)
-        }
-    } else {
-        let k = (-scale) as u32;
-        let num = Big::from_u128(sig).mul_big(&pow5(k));
-        let sh = lsb_exp + (-scale);
-        if sh >= 0 {
-            num.shl_bits(sh as u32)
-        } else {
-            shr_round(&num, (-sh) as u32)
-        }
-    }
-}
-
-fn split_sign(s: &str) -> Option<(u32, &str)> {
-    let b = s.as_bytes();
-    if b[0] == b'+' {
-        Some((0, &s[1..]))
-    } else if b[0] == b'-' {
-        Some((1, &s[1..]))
-    } else {
-        Some((0, s))
-    }
-}
-
-fn eq_ignore(s: &[u8], lit: &[u8]) -> bool {
-    s.len() == lit.len() && s.iter().zip(lit).all(|(a, b)| a.to_ascii_lowercase() == *b)
-}
-
-/// Leading decimal limbs kept before later digits become a sticky residue.
-/// The longest binary128 midpoint integer is `(2^113 - 1) * 5^16495`,
-/// which occupies 601 limbs, so every such midpoint is kept whole.
-const DECIMAL_LIMBS: usize = 640;
-
-fn parse_decimal(sign: u32, s: &str) -> Option<Binary128> {
-    let b = s.as_bytes();
-    let mut i = 0;
-    let mut mant = Big::zero();
-    let mut saw_digit = false;
-    let mut frac_digits: i64 = 0;
-    let mut dropped: i64 = 0;
-    let mut sticky = false;
-    let mut after_dot = false;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'.' {
-            if after_dot {
-                return None;
-            }
-            after_dot = true;
-            i += 1;
-            continue;
-        }
-        if c == b'e' || c == b'E' {
-            break;
-        }
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        saw_digit = true;
-        if after_dot {
-            frac_digits = frac_digits.saturating_add(1);
-        }
-        if mant.limb_len() >= DECIMAL_LIMBS {
-            // Later digits scale the value and add a sticky residue.
-            dropped = dropped.saturating_add(1);
-            sticky |= c != b'0';
-        } else {
-            mant = mant.mul_small(10).add_small(u64::from(c - b'0'));
-        }
-        i += 1;
-    }
-    if !saw_digit {
+/// Splits text at the letter in front of the exponent, and reads the exponent.
+fn exponent(text: &[u8], letter: u8) -> Option<(&[u8], i64)> {
+    let Some(at) = text.iter().position(|c| c.eq_ignore_ascii_case(&letter)) else {
+        return Some((text, 0));
+    };
+    let (negative, digits) = match &text[at + 1..] {
+        [b'-', digits @ ..] => (true, digits),
+        [b'+', digits @ ..] => (false, digits),
+        digits => (false, digits),
+    };
+    if digits.is_empty() {
         return None;
     }
-    let mut exp10: i64 = 0;
-    if i < b.len() {
-        i += 1;
-        if i >= b.len() {
-            return None;
-        }
-        let exp_sign = if b[i] == b'+' {
-            i += 1;
-            1
-        } else if b[i] == b'-' {
-            i += 1;
-            -1
+    let mut exponent = 0_i64;
+    for &c in digits {
+        let digit = char::from(c).to_digit(10)?;
+        exponent = exponent.saturating_mul(10).saturating_add(digit.into());
+    }
+    Some((&text[..at], if negative { -exponent } else { exponent }))
+}
+
+/// Calls `next` for each digit, and tells how many of them follow the point.
+fn digits(text: &[u8], radix: u32, mut next: impl FnMut(u32)) -> Option<i64> {
+    let (mut count, mut point) = (0, None);
+    for &c in text {
+        if c == b'.' && point.is_none() {
+            point = Some(count);
         } else {
-            1
-        };
-        if i >= b.len() {
-            return None;
+            next(char::from(c).to_digit(radix)?);
+            count += 1;
         }
-        let mut exp_acc: i64 = 0;
-        let mut saw_exp = false;
-        while i < b.len() {
-            if !b[i].is_ascii_digit() {
-                return None;
-            }
-            saw_exp = true;
-            exp_acc = exp_acc
-                .saturating_mul(10)
-                .saturating_add(i64::from(b[i] - b'0'));
-            i += 1;
-        }
-        if !saw_exp {
-            return None;
-        }
-        exp10 = exp_acc.saturating_mul(exp_sign);
     }
-    let exp10 = exp10.saturating_sub(frac_digits).saturating_add(dropped);
-    if mant.is_zero() {
-        return Some(zero(sign));
-    }
-    Some(from_sci(sign, &mant, exp10, sticky))
+    (count > 0).then(|| count - point.unwrap_or(count))
 }
 
-fn parse_hex(sign: u32, s: &str) -> Option<Binary128> {
-    let b = s.as_bytes();
-    let mut i = 0;
-    let mut mant = Big::zero();
-    let mut saw = false;
-    let mut frac_bits: i64 = 0;
-    let mut after = false;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'.' {
-            if after {
-                return None;
-            }
-            after = true;
-            i += 1;
-            continue;
-        }
-        if c == b'p' || c == b'P' {
-            break;
-        }
-        let dig = hex_val(c)?;
-        saw = true;
-        if after {
-            frac_bits = frac_bits.saturating_add(4);
-        }
-        mant = mant.shl_bits(4).add_small(u64::from(dig));
-        i += 1;
-    }
-    if !saw {
-        return None;
-    }
-    let mut exp2: i64 = 0;
-    if i < b.len() {
-        i += 1;
-        if i >= b.len() {
-            return None;
-        }
-        let exp_sign = if b[i] == b'+' {
-            i += 1;
-            1
-        } else if b[i] == b'-' {
-            i += 1;
-            -1
+fn hexadecimal(sign: u64, text: &[u8]) -> Option<Binary128> {
+    let (text, exponent) = exponent(text, b'p')?;
+    let (mut sig, mut more) = (0_u128, 0_i64);
+    let after = digits(text, 16, |digit| {
+        if sig >> 124 == 0 {
+            sig = (sig << 4) | u128::from(digit);
         } else {
-            1
-        };
-        if i >= b.len() || !b[i].is_ascii_digit() {
-            return None;
+            // Bit 0 stands for all lower bits.
+            sig |= u128::from(digit != 0);
+            more += 4;
         }
-        let mut acc: i64 = 0;
-        while i < b.len() {
-            if !b[i].is_ascii_digit() {
-                return None;
-            }
-            acc = acc
-                .saturating_mul(10)
-                .saturating_add(i64::from(b[i] - b'0'));
-            i += 1;
+    })?;
+    let exponent = exponent.saturating_add(more - 4 * after);
+    let exponent = exponent.clamp(-FAR, FAR) as i32;
+    Some(scaled(sign, sig, exponent, RoundMode::NearestEven))
+}
+
+fn decimal(sign: u64, text: &[u8]) -> Option<Binary128> {
+    let (text, exponent) = exponent(text, b'e')?;
+    let (mut number, mut more, mut lost) = (Big(Vec::new()), 0_i64, false);
+    let (mut some, mut scale) = (0, 1);
+    let after = digits(text, 10, |digit| {
+        if number.0.len() >= MOST_WORDS {
+            lost |= digit != 0;
+            more += 1;
+            return;
         }
-        exp2 = acc.saturating_mul(exp_sign);
-    }
-    if mant.is_zero() {
-        return Some(zero(sign));
-    }
-    let shift = exp2.saturating_sub(frac_bits);
-    Some(round_big(sign, &mant, shift, false))
-}
-
-fn from_sci(sign: u32, mant: &Big, exp10: i64, extra_sticky: bool) -> Binary128 {
-    if far_overflow(mant, exp10) {
-        return inf(sign);
-    }
-    if far_underflow(mant, exp10) {
-        return zero(sign);
-    }
-    if exp10 >= 0 {
-        let p = mant.mul_big(&pow5(exp10 as u32));
-        return round_big(sign, &p, exp10, extra_sticky);
-    }
-    let k = (-exp10) as u32;
-    let den = pow5(k);
-    round_ratio(sign, mant, &den, exp10, extra_sticky)
-}
-
-fn far_log2(mant: &Big, exp10: i64) -> i64 {
-    let bits = i64::try_from(mant.bit_len()).unwrap_or(i64::MAX);
-    // Clamp first so the product with 3_321_928 stays inside i64.
-    let e = exp10.clamp(-1_000_000, 1_000_000);
-    bits.saturating_add((e * 3_321_928) / 1_000_000)
-}
-
-fn far_overflow(mant: &Big, exp10: i64) -> bool {
-    // bit length of mant * 10^exp10 is far above 2^16383.
-    far_log2(mant, exp10) > 20_000
-}
-
-fn far_underflow(mant: &Big, exp10: i64) -> bool {
-    far_log2(mant, exp10) < -20_000
-}
-
-fn round_ratio(sign: u32, num: &Big, den: &Big, exp2: i64, extra_sticky: bool) -> Binary128 {
-    let nb = num.bit_len().max(1) as u32;
-    let db = den.bit_len().max(1) as u32;
-    let mut r = 140u32.saturating_add(db).saturating_sub(nb);
-    for _ in 0..8 {
-        let shifted = num.shl_bits(r);
-        let (q, rem) = shifted.divmod(den);
-        let sticky = extra_sticky || !rem.is_zero();
-        if q.bit_len() >= 120 || rem.is_zero() {
-            return round_big(sign, &q, exp2.saturating_sub(i64::from(r)), sticky);
+        some = 10 * some + u64::from(digit);
+        scale *= 10;
+        if scale == 10_u64.pow(DIGITS_IN_WORD) {
+            number.multiply_add(scale, some);
+            (some, scale) = (0, 1);
         }
-        r = r.saturating_add(64);
-    }
-    zero(sign)
-}
+    })?;
+    number.multiply_add(scale, some);
+    let exponent = exponent.saturating_add(more - after);
 
-fn round_big(sign: u32, p: &Big, shift: i64, sticky: bool) -> Binary128 {
-    let bits = p.bit_len();
-    if bits == 0 {
-        return zero(sign);
+    // `log2(10)` is about 3.32.
+    let size = number.bits() as i64 + exponent.clamp(-FAR, FAR) * 332 / 100;
+    if number.0.is_empty() || size < -FAR {
+        return Some(Binary128::from_bits(0, sign));
     }
-    let msb_exp = shift.saturating_add(i64::try_from(bits).unwrap_or(i64::MAX) - 1);
-    if msb_exp > 20_000 {
-        return inf(sign);
+    if size > FAR {
+        return Some(Binary128::from_bits(0, sign | TOP));
     }
-    if msb_exp < -20_000 {
-        return zero(sign);
-    }
-    if bits <= 256 {
-        return round_mag(
-            sign,
-            shift as i32,
-            p.low_u256(),
-            sticky,
-            RoundMode::NearestEven,
-        );
-    }
-    let drop = bits - 256;
-    let mag = p.top_u256(256);
-    let lost = sticky || p.any_below(drop);
-    // A leading-bit exponent past 20000 of either sign already returned.
-    // This exponent therefore fits in `i32`.
-    let exp0 = shift + drop as i64;
-    round_mag(sign, exp0 as i32, mag, lost, RoundMode::NearestEven)
-}
-
-fn div_round(num: &Big, den: &Big) -> Big {
-    if den.is_zero() {
-        return Big::zero();
-    }
-    let (q, rem) = num.divmod(den);
-    if rem.is_zero() {
-        return q;
-    }
-    let twice = rem.shl_bits(1);
-    match twice.cmp_big(den) {
-        core::cmp::Ordering::Less => q,
-        core::cmp::Ordering::Greater => q.add_small(1),
-        core::cmp::Ordering::Equal => {
-            if q.low_bit() {
-                q.add_small(1)
-            } else {
-                q
-            }
-        }
-    }
-}
-
-fn shr_round(num: &Big, sh: u32) -> Big {
-    if sh == 0 {
-        return num.clone();
-    }
-    if sh as u64 >= num.bit_len() {
-        let round_bit = num.bit(u64::from(sh - 1));
-        let sticky = num.any_below(u64::from(sh - 1));
-        return if round_bit && sticky {
-            Big::from_u64(1)
-        } else {
-            Big::zero()
-        };
-    }
-    let round_bit = num.bit(u64::from(sh - 1));
-    let sticky = num.any_below(u64::from(sh - 1));
-    let q = num.shr_bits(sh);
-    if round_bit && (sticky || q.low_bit()) {
-        q.add_small(1)
+    let power = Big::power_of_5(exponent.unsigned_abs() as usize);
+    let mut exponent = exponent as i32;
+    if exponent >= 0 {
+        number = number.times(&power);
     } else {
-        q
+        // The quotient has at least 128 bits.
+        let shift = (power.bits() + 128).saturating_sub(number.bits());
+        let (quotient, rest) = number.shifted(shift).divided_by(&power);
+        number = quotient;
+        lost |= !rest.0.is_empty();
+        exponent -= shift as i32;
     }
+    let down = number.bits().saturating_sub(128);
+    let (sig, rest) = number.cut(down);
+    let sig = sig.low() | u128::from(lost || rest);
+    Some(scaled(
+        sign,
+        sig,
+        exponent + down as i32,
+        RoundMode::NearestEven,
+    ))
 }
 
-fn pow5(k: u32) -> Big {
-    let mut result = Big::from_u64(1);
-    let mut base = Big::from_u64(5);
-    let mut e = k;
-    while e > 0 {
-        if e & 1 == 1 {
-            result = result.mul_big(&base);
+/// The text of zeros, infinities and NaNs.
+fn special(x: Binary128, zero: &str) -> Option<String> {
+    let text = match (x.is_nan(), x.is_infinite(), x.is_zero()) {
+        (true, ..) => return Some(String::from("nan")),
+        (_, true, _) => "inf",
+        (.., true) => zero,
+        _ => return None,
+    };
+    Some(format!("{}{text}", minus(x)))
+}
+
+fn minus(x: Binary128) -> &'static str {
+    if x.hi & SIGN != 0 { "-" } else { "" }
+}
+
+pub(super) fn to_hex(x: Binary128) -> String {
+    special(x, "0x0p+0").unwrap_or_else(|| {
+        let (exp, sig) = split(x);
+        let shift = sig.leading_zeros() - 15;
+        let digits = format!("{:028x}", (sig << shift) & ((1 << 112) - 1));
+        let digits = digits.trim_end_matches('0');
+        let point = if digits.is_empty() { "" } else { "." };
+        let exponent = exp - BIAS - shift as i32;
+        format!("{}0x1{point}{digits}p{exponent:+}", minus(x))
+    })
+}
+
+pub(super) fn to_decimal(x: Binary128) -> String {
+    special(x, "0e+0").unwrap_or_else(|| {
+        let (exp, sig) = split(x);
+        let exp = exp - BIAS - 112;
+        // `log10(2)` is about `1292913986 / 2^32`. The exponent is that of the number, or less by
+        // one.
+        let lead = exp + 127 - sig.leading_zeros() as i32;
+        let mut exponent = ((i64::from(lead) * 1_292_913_986) >> 32) as i32;
+        let mut digits = scaled_integer(sig, exp, exponent + 1 - DIGITS);
+        if digits.len() > DIGITS as usize {
+            exponent += 1;
+            digits = scaled_integer(sig, exp, exponent + 1 - DIGITS);
         }
-        e >>= 1;
-        if e > 0 {
-            base = base.mul_big(&base);
-        }
+        let (first, others) = digits.split_at(1);
+        format!("{}{first}.{others}e{exponent:+}", minus(x))
+    })
+}
+
+/// The integer next to `sig 2^exp / 10^down`.
+fn scaled_integer(sig: u128, exp: i32, down: i32) -> String {
+    let power = Big::power_of_5(down.unsigned_abs() as usize);
+    let (mut over, mut under) = (Big::new(sig), Big::new(1));
+    if down < 0 {
+        over = over.times(&power);
+    } else {
+        under = power;
     }
-    result
-}
-
-fn inf(sign: u32) -> Binary128 {
-    Binary128 {
-        lo: 0,
-        hi: (u64::from(sign) << 63) | 0x7fff_0000_0000_0000,
+    let shift = exp - down;
+    if shift >= 0 {
+        over = over.shifted(shift as usize);
+    } else {
+        under = under.shifted(-shift as usize);
     }
+    let (quotient, rest) = over.divided_by(&under);
+    let quotient = quotient.low();
+    let up = match rest.shifted(1).compare(&under) {
+        Ordering::Less => false,
+        Ordering::Equal => quotient % 2 == 1,
+        Ordering::Greater => true,
+    };
+    format!("{}", quotient + u128::from(up))
 }
 
-fn hex_digit(d: u8) -> char {
-    char::from(if d < 10 { b'0' + d } else { b'a' + (d - 10) })
-}
-
-fn hex_val(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
-#[derive(Clone)]
-struct Big {
-    limbs: Vec<u64>,
-}
+/// An integer. The lowest word comes first, and the last one is not zero.
+struct Big(Vec<u64>);
 
 impl Big {
-    fn zero() -> Self {
-        Self { limbs: Vec::new() }
+    fn new(x: u128) -> Self {
+        Self::trimmed(vec![x as u64, (x >> 64) as u64])
     }
 
-    fn from_u64(v: u64) -> Self {
-        if v == 0 {
-            Self::zero()
-        } else {
-            Self {
-                limbs: alloc::vec![v],
+    fn trimmed(mut words: Vec<u64>) -> Self {
+        while words.last() == Some(&0) {
+            words.pop();
+        }
+        Self(words)
+    }
+
+    /// `5^n`.
+    fn power_of_5(n: usize) -> Self {
+        // `5^27` is the largest power in a word.
+        let mut power = Self::new(5_u128.pow(n as u32 % 27));
+        let mut square = Self::new(5_u128.pow(27));
+        let mut rest = n / 27;
+        while rest > 0 {
+            if rest % 2 == 1 {
+                power = power.times(&square);
+            }
+            rest /= 2;
+            if rest > 0 {
+                square = square.times(&square);
             }
         }
+        power
     }
 
-    fn from_u128(v: u128) -> Self {
-        let lo = v as u64;
-        let hi = (v >> 64) as u64;
-        let mut limbs = Vec::new();
-        if lo != 0 || hi != 0 {
-            limbs.push(lo);
+    /// The number of bits up to the leading one.
+    fn bits(&self) -> usize {
+        let zeros = self.0.last().map_or(0, |word| word.leading_zeros());
+        64 * self.0.len() - zeros as usize
+    }
+
+    /// The lowest 128 bits.
+    fn low(&self) -> u128 {
+        let word = |i| u128::from(self.0.get(i).copied().unwrap_or(0));
+        (word(1) << 64) | word(0)
+    }
+
+    /// Becomes `self x + y`.
+    fn multiply_add(&mut self, x: u64, y: u64) {
+        let mut carry = y;
+        for word in &mut self.0 {
+            let sum = u128::from(*word) * u128::from(x) + u128::from(carry);
+            (*word, carry) = (sum as u64, (sum >> 64) as u64);
         }
-        if hi != 0 {
-            limbs.push(hi);
+        if carry > 0 {
+            self.0.push(carry);
         }
-        Self { limbs }
     }
 
-    fn is_zero(&self) -> bool {
-        self.limbs.iter().all(|l| *l == 0)
-    }
-
-    fn limb_len(&self) -> usize {
-        self.limbs.len()
-    }
-
-    fn bit_len(&self) -> u64 {
-        for (i, limb) in self.limbs.iter().enumerate().rev() {
-            if *limb != 0 {
-                return (i as u64) * 64 + (64 - limb.leading_zeros() as u64);
+    fn times(&self, other: &Self) -> Self {
+        let mut words = vec![0; self.0.len() + other.0.len()];
+        for (i, &x) in self.0.iter().enumerate() {
+            let mut carry = 0;
+            for (word, &y) in words[i..].iter_mut().zip(&other.0) {
+                let sum = u128::from(x) * u128::from(y) + u128::from(*word) + carry;
+                *word = sum as u64;
+                carry = sum >> 64;
             }
+            words[i + other.0.len()] = carry as u64;
         }
-        0
+        Self::trimmed(words)
     }
 
-    fn bit(&self, index: u64) -> bool {
-        let limb = (index / 64) as usize;
-        if limb >= self.limbs.len() {
-            return false;
+    /// `self 2^bits`.
+    fn shifted(&self, bits: usize) -> Self {
+        let mut words = vec![0; bits / 64];
+        let mut below = 0;
+        for &word in self.0.iter().chain(&[0]) {
+            let pair = (u128::from(word) << 64) | u128::from(below);
+            words.push(((pair << (bits % 64)) >> 64) as u64);
+            below = word;
         }
-        ((self.limbs[limb] >> (index % 64)) & 1) == 1
+        Self::trimmed(words)
     }
 
-    fn low_bit(&self) -> bool {
-        self.limbs.first().is_some_and(|l| l & 1 == 1)
+    /// `self / 2^bits` without its fraction, and whether it had one.
+    fn cut(&self, bits: usize) -> (Self, bool) {
+        let whole = (bits / 64).min(self.0.len());
+        let (low, high) = self.0.split_at(whole);
+        let bits = bits % 64;
+        let mut words = Vec::new();
+        for (i, &word) in high.iter().enumerate() {
+            let above = high.get(i + 1).copied().unwrap_or(0);
+            let pair = (u128::from(above) << 64) | u128::from(word);
+            words.push((pair >> bits) as u64);
+        }
+        let first = high.first().copied().unwrap_or(0);
+        let lost = low.iter().any(|&word| word != 0) || first & ((1 << bits) - 1) != 0;
+        (Self::trimmed(words), lost)
     }
 
-    fn any_below(&self, bits: u64) -> bool {
-        if bits == 0 {
-            return false;
-        }
-        let full = (bits / 64) as usize;
-        for (i, limb) in self.limbs.iter().enumerate() {
-            if i < full {
-                if *limb != 0 {
-                    return true;
+    fn compare(&self, other: &Self) -> Ordering {
+        let words = self.0.iter().rev();
+        let length = self.0.len().cmp(&other.0.len());
+        length.then_with(|| words.cmp(other.0.iter().rev()))
+    }
+
+    /// The quotient and the remainder of a long division by a number other than zero.
+    fn divided_by(&self, divisor: &Self) -> (Self, Self) {
+        // The leading bit of the divisor becomes the highest one of its word.
+        let shift = divisor.0.last().map_or(0, |word| word.leading_zeros()) as usize;
+        let divisor = divisor.shifted(shift).0;
+        let mut rest = self.shifted(shift).0;
+        let n = divisor.len();
+        let top = u128::from(divisor[n - 1]);
+        rest.resize(rest.len().max(n) + 1, 0);
+        let mut quotient = vec![0; rest.len() - n];
+        for at in (0..quotient.len()).rev() {
+            // The estimate from the highest words is at most 2 too large.
+            let part = &mut rest[at..=at + n];
+            let high = (u128::from(part[n]) << 64) | u128::from(part[n - 1]);
+            let mut digit = (high / top).min(u64::MAX.into()) as u64;
+            let mut above = 0_i128;
+            for (word, &y) in part.iter_mut().zip(divisor.iter().chain(&[0])) {
+                above += i128::from(*word);
+                let product = u128::from(digit) * u128::from(y);
+                let low = above - i128::from(product as u64);
+                *word = low as u64;
+                above = (low >> 64) - i128::from((product >> 64) as u64);
+            }
+            while above < 0 {
+                digit -= 1;
+                let mut carry = 0;
+                for (word, &y) in part.iter_mut().zip(divisor.iter().chain(&[0])) {
+                    let sum = u128::from(*word) + u128::from(y) + carry;
+                    *word = sum as u64;
+                    carry = sum >> 64;
                 }
-            } else if i == full {
-                let rem = bits % 64;
-                if rem != 0 && limb & ((1u64 << rem) - 1) != 0 {
-                    return true;
-                }
-                return false;
-            } else {
-                return false;
+                above += carry as i128;
             }
+            quotient[at] = digit;
         }
-        false
-    }
-
-    fn mul_small(&self, m: u64) -> Self {
-        if m == 0 || self.is_zero() {
-            return Self::zero();
-        }
-        let mut limbs = Vec::with_capacity(self.limbs.len() + 1);
-        let mut carry = 0u128;
-        for &limb in &self.limbs {
-            let t = limb as u128 * m as u128 + carry;
-            limbs.push(t as u64);
-            carry = t >> 64;
-        }
-        if carry != 0 {
-            limbs.push(carry as u64);
-        }
-        Self { limbs }
-    }
-
-    fn add_small(&self, m: u64) -> Self {
-        let mut limbs = self.limbs.clone();
-        if limbs.is_empty() {
-            return Self::from_u64(m);
-        }
-        let mut carry = u128::from(m);
-        for limb in &mut limbs {
-            let t = u128::from(*limb) + carry;
-            *limb = t as u64;
-            carry = t >> 64;
-            if carry == 0 {
-                return Self { limbs };
-            }
-        }
-        if carry != 0 {
-            limbs.push(carry as u64);
-        }
-        Self { limbs }
-    }
-
-    fn mul_big(&self, other: &Self) -> Self {
-        if self.is_zero() || other.is_zero() {
-            return Self::zero();
-        }
-        let mut limbs = vec![0u64; self.limbs.len() + other.limbs.len()];
-        for (i, &a) in self.limbs.iter().enumerate() {
-            let mut carry = 0u128;
-            for (j, &b) in other.limbs.iter().enumerate() {
-                let t = u128::from(limbs[i + j]) + u128::from(a) * u128::from(b) + carry;
-                limbs[i + j] = t as u64;
-                carry = t >> 64;
-            }
-            let mut k = i + other.limbs.len();
-            while carry != 0 {
-                if k == limbs.len() {
-                    limbs.push(0);
-                }
-                let t = u128::from(limbs[k]) + carry;
-                limbs[k] = t as u64;
-                carry = t >> 64;
-                k += 1;
-            }
-        }
-        Self { limbs }.normalized()
-    }
-
-    fn shl_bits(&self, bits: u32) -> Self {
-        if bits == 0 || self.is_zero() {
-            return self.clone();
-        }
-        let whole = (bits / 64) as usize;
-        let rem = bits % 64;
-        let mut limbs = vec![0u64; self.limbs.len() + whole + 1];
-        if rem == 0 {
-            limbs[whole..whole + self.limbs.len()].copy_from_slice(&self.limbs);
-        } else {
-            let mut carry = 0u64;
-            for (i, &limb) in self.limbs.iter().enumerate() {
-                limbs[whole + i] = (limb << rem) | carry;
-                carry = limb >> (64 - rem);
-            }
-            limbs[whole + self.limbs.len()] = carry;
-        }
-        Self { limbs }.normalized()
-    }
-
-    fn shr_bits(&self, bits: u32) -> Self {
-        if bits == 0 {
-            return self.clone();
-        }
-        let whole = (bits / 64) as usize;
-        if whole >= self.limbs.len() {
-            return Self::zero();
-        }
-        let rem = bits % 64;
-        let mut limbs = Vec::new();
-        if rem == 0 {
-            limbs.extend_from_slice(&self.limbs[whole..]);
-        } else {
-            for i in whole..self.limbs.len() {
-                let mut v = self.limbs[i] >> rem;
-                if i + 1 < self.limbs.len() {
-                    v |= self.limbs[i + 1] << (64 - rem);
-                }
-                limbs.push(v);
-            }
-        }
-        Self { limbs }.normalized()
-    }
-
-    fn cmp_big(&self, other: &Self) -> core::cmp::Ordering {
-        let a = self.normalized_len();
-        let b = other.normalized_len();
-        if a != b {
-            return a.cmp(&b);
-        }
-        for i in (0..a).rev() {
-            let o = self.limbs[i].cmp(&other.limbs[i]);
-            if o != core::cmp::Ordering::Equal {
-                return o;
-            }
-        }
-        core::cmp::Ordering::Equal
-    }
-
-    fn normalized_len(&self) -> usize {
-        let mut n = self.limbs.len();
-        while n > 0 && self.limbs[n - 1] == 0 {
-            n -= 1;
-        }
-        n
-    }
-
-    fn divmod(&self, den: &Self) -> (Self, Self) {
-        let mut rem = Self::zero();
-        let mut quot = Self::zero();
-        let nbits = self.bit_len();
-        for i in (0..nbits).rev() {
-            rem = rem.shl_one();
-            if self.bit(i) {
-                rem = rem.or_low();
-            }
-            quot = quot.shl_one();
-            if rem.cmp_big(den) != core::cmp::Ordering::Less {
-                rem = rem.sub_big(den);
-                quot = quot.or_low();
-            }
-        }
-        (quot.normalized(), rem.normalized())
-    }
-
-    fn shl_one(&self) -> Self {
-        if self.is_zero() {
-            return Self::zero();
-        }
-        let mut limbs = Vec::with_capacity(self.limbs.len() + 1);
-        let mut carry = 0u64;
-        for &limb in &self.limbs {
-            limbs.push((limb << 1) | carry);
-            carry = limb >> 63;
-        }
-        if carry != 0 {
-            limbs.push(carry);
-        }
-        Self { limbs }
-    }
-
-    fn or_low(&self) -> Self {
-        let mut limbs = self.limbs.clone();
-        if limbs.is_empty() {
-            limbs.push(1);
-        } else {
-            limbs[0] |= 1;
-        }
-        Self { limbs }
-    }
-
-    fn sub_big(&self, other: &Self) -> Self {
-        let mut limbs = self.limbs.clone();
-        let mut borrow = 0i128;
-        let n = limbs.len().max(other.limbs.len());
-        limbs.resize(n, 0);
-        for (i, limb) in limbs.iter_mut().enumerate() {
-            let a = i128::from(*limb);
-            let b = i128::from(*other.limbs.get(i).unwrap_or(&0));
-            let mut v = a - b - borrow;
-            if v < 0 {
-                v += 1i128 << 64;
-                borrow = 1;
-            } else {
-                borrow = 0;
-            }
-            *limb = v as u64;
-        }
-        Self { limbs }.normalized()
-    }
-
-    fn low_u256(&self) -> U256 {
-        let lo = *self.limbs.first().unwrap_or(&0) as u128
-            | ((*self.limbs.get(1).unwrap_or(&0) as u128) << 64);
-        let hi = *self.limbs.get(2).unwrap_or(&0) as u128
-            | ((*self.limbs.get(3).unwrap_or(&0) as u128) << 64);
-        U256 { lo, hi }
-    }
-
-    fn top_u256(&self, width: u64) -> U256 {
-        let bits = self.bit_len();
-        let drop = bits.saturating_sub(width);
-        self.shr_bits(drop as u32).low_u256()
-    }
-
-    fn decimal_digits(&self) -> Vec<u8> {
-        if self.is_zero() {
-            return alloc::vec![0];
-        }
-        let mut n = self.clone();
-        let mut digits = Vec::new();
-        while !n.is_zero() {
-            let (q, r) = n.div_small(10);
-            digits.push(r as u8);
-            n = q;
-        }
-        digits.reverse();
-        digits
-    }
-
-    fn div_small(&self, m: u64) -> (Self, u64) {
-        let mut limbs = vec![0u64; self.limbs.len()];
-        let mut rem = 0u128;
-        for (i, &limb) in self.limbs.iter().enumerate().rev() {
-            let cur = (rem << 64) | u128::from(limb);
-            limbs[i] = (cur / u128::from(m)) as u64;
-            rem = cur % u128::from(m);
-        }
-        (Self { limbs }.normalized(), rem as u64)
-    }
-
-    fn normalized(mut self) -> Self {
-        while self.limbs.last().is_some_and(|l| *l == 0) {
-            self.limbs.pop();
-        }
-        self
+        let (rest, _) = Self::trimmed(rest).cut(shift);
+        (Self::trimmed(quotient), rest)
     }
 }
 
 #[cfg(test)]
-mod big_tests {
-    use super::Big;
+mod tests {
+    use super::*;
+    use crate::binary128::reference::{Numbers, cases};
+    use crate::lanes::packed::testing::Bits;
 
+    /// Computed with exact fractions.
     #[test]
-    fn divmod_matches_shift() {
-        let (q, r) = Big::from_u64(15).divmod(&Big::from_u64(5));
-        assert!(r.is_zero());
-        assert_eq!(q.limbs, alloc::vec![3]);
-        let n = Big::from_u64(10).shl_bits(139);
-        let (q, r) = n.divmod(&Big::from_u64(5));
-        assert!(r.is_zero(), "rem {:?}", r.limbs);
-        assert_eq!(q.bit_len(), 141, "limbs {:?}", q.limbs);
+    fn decimal_text_gives_the_nearest_number() {
+        let numbers = [
+            ("1e-1", 0x3ffb999999999999, 0x999999999999999a),
+            ("3e0", 0x4000800000000000, 0),
+            ("123456789e-12", 0x3ff202e85be11184, 0x11f4de3967a4b999),
+            (
+                "17976931348623157e292",
+                0x43feffffffffffff,
+                0xef58d64ce2b76a4c,
+            ),
+            // Next to the largest number.
+            (
+                "1189731495357231765085759326628007e4899",
+                0x7ffeffffffffffff,
+                u64::MAX,
+            ),
+            (
+                "1189731495357231765085759326628008e4899",
+                0x7fff000000000000,
+                0,
+            ),
+            // Next to half of the smallest one, and to the smallest normal one.
+            ("3237587559719012555462219479113823276e-5002", 0, 0),
+            ("3237587559719012555462219479113823277e-5002", 0, 1),
+            (
+                "3362103143112093506262677817321752602e-4968",
+                0x0001000000000000,
+                0,
+            ),
+            (
+                "3362103143112093506262677817321752e-4965",
+                0x0000ffffffffffff,
+                u64::MAX,
+            ),
+            (
+                "9999999999999999999999999999999999999999e-40",
+                0x3fff000000000000,
+                0,
+            ),
+            (
+                "61670413966950553e3687",
+                0x700ea6f0fe16f043,
+                0x45c380086bd30acc,
+            ),
+            ("69e-902", 0x3450a86e15576d23, 0xb5b912805fbdd053),
+            ("3569e-3130", 0x176d1f4a677ea398, 0x84d8e7e440953d97),
+            (
+                "12178952679482125490007552869203591e-1465",
+                0x2d6d8572a5607178,
+                0xac83888f9cac006b,
+            ),
+            ("28188e2303", 0x5df022a9560392ad, 0xac92b7986f48c64a),
+            ("241992542e-4960", 0, 0x21fd6deec42f),
+            ("317714649367e1286", 0x50d527cc6733844b, 0x11592fc89c13cfb7),
+        ];
+        for (text, hi, lo) in numbers {
+            let right = Binary128::from_bits(lo, hi);
+            assert_eq!(parse(text), Some(right), "{text}");
+            assert_eq!(parse(&format!(" -{text} ")), Some(right.neg()), "{text}");
+            // The same number with a point behind its first digit.
+            let (digits, exponent) = text.split_once('e').unwrap();
+            let (first, others) = digits.split_at(1);
+            let exponent = exponent.parse::<i32>().unwrap() + others.len() as i32;
+            let text = format!("+00{first}.{others}000E{exponent:+}");
+            assert_eq!(parse(&text), Some(right), "{text}");
+        }
+    }
+
+    /// Computed with exact fractions.
+    #[test]
+    fn decimal_text_has_the_nearest_digits() {
+        let numbers = [
+            (
+                0x68a010e6568068b9,
+                0xb52a43abad8d194a,
+                "1.09836854058500228034676226543349938e+3131",
+            ),
+            (
+                0x3fce04a0677fd139,
+                0xd84a1d3a5b8e8fb2,
+                "1.80846018211900895566294040980421586e-15",
+            ),
+            (
+                0x0000d1caedfde416,
+                0x3eff8b3fc177f113,
+                "2.75525263978648391432616620080237624e-4932",
+            ),
+            (
+                0x40061b4c69f0441e,
+                0xc9ba800000000000,
+                "1.41649245746913396943461593835422718e+2",
+            ),
+            (0, 1, "6.47517511943802511092443895822764655e-4966"),
+            (
+                0x7ffeffffffffffff,
+                u64::MAX,
+                "1.18973149535723176508575932662800702e+4932",
+            ),
+            (
+                0x3fff000000000000,
+                0,
+                "1.00000000000000000000000000000000000e+0",
+            ),
+            // This is below `10^493`, but not its digits.
+            (
+                0x4664a2ecfe6d86f7,
+                0x244b20cebe448f17,
+                "1.00000000000000000000000000000000000e+493",
+            ),
+            // The estimate of the exponent has to be good here.
+            (
+                0x73f4000000000000,
+                0,
+                "9.99936281703738626460116809416017801e+4003",
+            ),
+            (
+                0x0c0a000000000000,
+                0,
+                "1.00006372235654136611552348279510068e-4004",
+            ),
+        ];
+        for (hi, lo, text) in numbers {
+            let x = Binary128::from_bits(lo, hi);
+            assert_eq!(to_decimal(x), text);
+            assert_eq!(to_decimal(x.neg()), format!("-{text}"));
+        }
     }
 
     #[test]
-    fn half_through_ratio() {
-        let x = super::round_ratio(0, &Big::from_u64(5), &Big::from_u64(5), -1, false);
-        assert_eq!(x, crate::binary128::Binary128::from_f64(0.5));
+    fn text_gives_the_number_back() {
+        let mut numbers = Numbers(Bits(0x6a09_e667_f3bc_c909));
+        for _ in 0..cases(20_000) {
+            let x = numbers.finite();
+            let (hex, decimal) = (to_hex(x), to_decimal(x));
+            assert_eq!(parse(&hex), Some(x), "{hex}");
+            assert_eq!(parse(&decimal), Some(x), "{decimal}");
+        }
+        let numbers = [
+            (Binary128::ZERO, "0x0p+0", "0e+0"),
+            (Binary128::NEG_ZERO, "-0x0p+0", "-0e+0"),
+            (Binary128::INFINITY, "inf", "inf"),
+            (Binary128::NEG_INFINITY, "-inf", "-inf"),
+            (Binary128::NAN, "nan", "nan"),
+        ];
+        for (x, hex, decimal) in numbers {
+            assert_eq!((&*to_hex(x), &*to_decimal(x)), (hex, decimal));
+            assert_eq!((parse(hex), parse(decimal)), (Some(x), Some(x)));
+        }
+        assert_eq!(to_hex(Binary128::from_bits(6, 0)), "0x1.8p-16492");
+        assert_eq!(to_hex(Binary128::from_f64(-0.75)), "-0x1.8p-1");
     }
 
     #[test]
-    fn parse_half() {
-        let x = super::parse("0.5").unwrap();
-        assert_eq!(
-            x,
-            crate::binary128::Binary128::from_f64(0.5),
-            "{}",
-            x.to_hex()
-        );
+    fn hexadecimal_text_rounds_once() {
+        // The last digits decide next to a tie, even if they are far away.
+        let one = Binary128::ONE;
+        let next = Binary128::from_bits(1, one.hi);
+        let zeros = "0".repeat(27);
+        for (digits, right) in [("08", one), ("0800", one), ("18", next), ("0801", next)] {
+            let text = format!("0x1.{zeros}{digits}");
+            let right = if digits == "18" {
+                Binary128::from_bits(2, one.hi)
+            } else {
+                right
+            };
+            assert_eq!(parse(&text), Some(right), "{text}");
+        }
+        let far = format!("0X1.{zeros}08{}1P0", "0".repeat(5000));
+        assert_eq!(parse(&far), Some(next));
+        let long = format!("0x{}1p-{}", "0".repeat(9000), 3);
+        assert_eq!(parse(&long), Some(Binary128::from_f64(0.125)));
+        let long = format!("0x.{}1p{}", "0".repeat(9000), 4 * 9001);
+        assert_eq!(parse(&long), Some(one));
+        let long = format!("0x1{}p-{}", "0".repeat(9000), 4 * 9000);
+        assert_eq!(parse(&long), Some(one));
+    }
+
+    #[test]
+    fn other_text_is_no_number() {
+        for text in [
+            "", " ", "+", "-", ".", "e5", "1e", "1e+", "1e-", "1.2.3", "1e5.5", "1e5e5", "--1",
+            "0x", "0x.", "0xp3", "0x1p", "0x1g", "12a", "infin", "nanx", "1 2", "1_000",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+        for (text, x) in [("5.", 5), (".5e1", 5), ("0x1.p2", 4), ("+0E9", 0)] {
+            assert_eq!(parse(text), Some(Binary128::from_i64(x)), "{text}");
+        }
+    }
+
+    #[test]
+    fn long_divisions_have_the_right_remainder() {
+        let mut bits = Bits(0xbb67_ae85_84ca_a73b);
+        for _ in 0..cases(50_000) {
+            let mut number = |most: u64| {
+                let words = 1 + bits.next() % most;
+                let word = |_| match bits.next() % 5 {
+                    0 => 0,
+                    1 => u64::MAX,
+                    2 => 1 << 63,
+                    _ => bits.next(),
+                };
+                Big::trimmed((0..words).map(word).collect())
+            };
+            let (x, y) = (number(8), number(5));
+            if y.0.is_empty() {
+                continue;
+            }
+            let (mut quotient, rest) = x.divided_by(&y);
+            assert_eq!(rest.compare(&y), Ordering::Less);
+            // `quotient y + rest` is `x` again.
+            quotient = quotient.times(&y);
+            quotient.0.resize(12, 0);
+            let mut carry = 0;
+            for (i, word) in quotient.0.iter_mut().enumerate() {
+                let rest = rest.0.get(i).copied().unwrap_or(0);
+                let sum = u128::from(*word) + u128::from(rest) + carry;
+                (*word, carry) = (sum as u64, sum >> 64);
+            }
+            assert_eq!(Big::trimmed(quotient.0).0, x.0);
+        }
     }
 }

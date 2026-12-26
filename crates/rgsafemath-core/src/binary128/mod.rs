@@ -16,35 +16,18 @@
 //! blocking, the thread count, the short-slice floor, prefetch, and streaming
 //! stores stay selectable.
 
-mod approx;
-mod arith;
 mod blas;
 mod convert;
-#[cfg(target_arch = "x86_64")]
-mod dot_x86;
 mod elem;
-// Only the x86_64 and aarch64 slice kernels add finite normals this way.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-mod fast;
-#[cfg(target_arch = "x86_64")]
-mod lane;
+mod exact;
+mod products;
 mod reduce;
 #[cfg(test)]
 mod reference;
-mod round;
 mod scalar;
-mod sched;
-#[cfg(target_arch = "x86_64")]
-mod simd_mul;
-#[cfg(target_arch = "aarch64")]
-mod simd_neon;
-#[cfg(target_arch = "x86_64")]
-mod simd_x86;
-mod sqrt_td;
 mod text;
 mod u256;
 mod vector;
-mod wide;
 mod words;
 
 use scalar::RoundMode::NearestEven;
@@ -222,12 +205,12 @@ impl Binary128 {
 
     #[inline]
     pub fn from_i64(x: i64) -> Self {
-        convert::from_i64(x)
+        convert::from_i128(x.into())
     }
 
     #[inline]
     pub fn from_u64(x: u64) -> Self {
-        convert::from_u64(x)
+        convert::from_u128(x.into())
     }
 
     #[inline]
@@ -242,12 +225,12 @@ impl Binary128 {
 
     #[inline]
     pub fn to_i64(self) -> Option<i64> {
-        convert::to_i64(self)
+        convert::to_i128(self)?.try_into().ok()
     }
 
     #[inline]
     pub fn to_u64(self) -> Option<u64> {
-        convert::to_u64(self)
+        convert::to_u128(self)?.try_into().ok()
     }
 
     #[inline]
@@ -268,13 +251,13 @@ impl Binary128 {
 
     #[inline]
     pub fn to_hex(self) -> alloc::string::String {
-        text::format_hex(self)
+        text::to_hex(self)
     }
 
     /// 36-digit scientific decimal, correctly rounded.
     #[inline]
     pub fn to_decimal(self) -> alloc::string::String {
-        text::format_decimal(self)
+        text::to_decimal(self)
     }
 }
 

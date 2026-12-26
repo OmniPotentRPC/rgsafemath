@@ -126,7 +126,7 @@ fn significand<W: Words>(x: Halves<W>) -> Halves<W> {
 
 /// The exponent field minus one, but at least zero, and the significand of finite numbers.
 #[inline(always)]
-fn split<W: Words>(low: W, magnitude: W) -> (W, Halves<W>) {
+pub(super) fn split<W: Words>(low: W, magnitude: W) -> (W, Halves<W>) {
     let field = magnitude.right(48).before();
     (field, (low, magnitude - field.left(48)))
 }
@@ -134,7 +134,7 @@ fn split<W: Words>(low: W, magnitude: W) -> (W, Halves<W>) {
 /// `sig * 2^(field + 1 - BIAS - 127)` with the given signs, rounded. Bit 127 of `sig` is set, and
 /// bit 0 stands for all lower bits. Only normal results are right.
 #[inline(always)]
-fn round<W: Words>(sign: W, field: W, (low, high): Halves<W>, limit: W) -> Rounded<W> {
+pub(super) fn round<W: Words>(sign: W, field: W, (low, high): Halves<W>, limit: W) -> Rounded<W> {
     let kept = low.funnel_right(high, 15);
     let up = limit.lt((low & W::splat(0x7fff)) + (kept & W::splat(1)));
     let low = kept.plus(up);
@@ -193,11 +193,12 @@ fn shift_right<W: Words, const N: usize>(mut x: [W; N], bits: W) -> [W; N] {
 /// The highest 128 bits from the leading bit on, and how many zeros are above it. Bit 0 is also
 /// set if a lower bit is. The lowest word comes first.
 #[inline(always)]
-fn normalize<W: Words, const N: usize>(mut x: [W; N]) -> (Halves<W>, W) {
+pub(super) fn normalize<W: Words, const N: usize>(mut x: [W; N]) -> (Halves<W>, W) {
     let zero = W::splat(0);
     let mut zeros = zero;
-    let mut step = N / 2;
-    while step > 0 {
+    let mut step = N.next_power_of_two() / 2;
+    // The highest word is rarely zero.
+    while step > 0 && (N == 2 || W::bits(x[N - 1].is_zero()) != 0) {
         let mut top = zero;
         for word in &x[N - step..] {
             top = top | *word;
@@ -211,15 +212,18 @@ fn normalize<W: Words, const N: usize>(mut x: [W; N]) -> (Halves<W>, W) {
         step /= 2;
     }
     let bits = x[N - 1].leading_zeros();
-    for i in (0..N).rev() {
-        let below = if i > 0 { x[i - 1] } else { zero };
-        x[i] = x[i].funnel_left_by(below, bits);
-    }
-    let mut lost = zero;
-    for word in &x[..N - 2] {
-        lost = lost | *word;
-    }
-    ((sticky(x[N - 2], lost), x[N - 1]), zeros + bits)
+    let high = x[N - 1].funnel_left_by(x[N - 2], bits);
+    let low = match x[..N - 2].split_last() {
+        Some((&below, rest)) => {
+            let mut lost = below.left_by(bits);
+            for word in rest {
+                lost = lost | *word;
+            }
+            sticky(x[N - 2].funnel_left_by(below, bits), lost)
+        }
+        None => x[N - 2].left_by(bits),
+    };
+    ((low, high), zeros + bits)
 }
 
 /// `x + y`, or `x - y` in the lanes where all bits of `minus` are set. Bit 0 of `x` is zero there.

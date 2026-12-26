@@ -77,6 +77,15 @@ fn round_outside(sign: u64, exp: i32, sig: u128, mode: RoundMode) -> Binary128 {
     place(sign, 0, (sig >> drop) | u128::from(lost), mode)
 }
 
+/// `x * 2^exp` with the given sign, rounded.
+pub(super) fn scaled(sign: u64, x: u128, exp: i32, mode: RoundMode) -> Binary128 {
+    if x == 0 {
+        return Binary128::from_bits(0, sign);
+    }
+    let zeros = x.leading_zeros();
+    round(sign, exp + BIAS + 127 - zeros as i32, x << zeros, mode)
+}
+
 /// Rounds away the lowest 15 bits of `sig` and adds the others to the exponent field. A leading
 /// bit at 127 adds one to the field, and so does a carry out of the significand.
 #[inline(always)]

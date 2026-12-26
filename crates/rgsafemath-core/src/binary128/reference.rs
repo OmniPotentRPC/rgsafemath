@@ -119,22 +119,29 @@ impl Exact {
     }
 }
 
+/// The sum of the products of finite numbers, rounded once.
+pub(super) fn dot(x: &[Binary128], y: &[Binary128], mode: RoundMode) -> Binary128 {
+    let sum = Exact::dot(x, y);
+    if sum.sign() != Ordering::Equal {
+        return sum.rounded(mode);
+    }
+    // A sum of zeros keeps the sign that all of them have.
+    let mut signs = x.iter().zip(y).map(|(x, y)| {
+        let zero = x.is_zero() || y.is_zero();
+        if zero { (x.hi ^ y.hi) & SIGN } else { 0 }
+    });
+    let first = signs.next().unwrap_or(0);
+    Binary128::from_bits(0, signs.fold(first, |all, sign| all & sign))
+}
+
 /// `a b + c` for finite numbers.
 pub(super) fn fma(a: Binary128, b: Binary128, c: Binary128, mode: RoundMode) -> Binary128 {
-    let sum = Exact::dot(&[a, c], &[b, Binary128::ONE]);
-    if sum.sign() == Ordering::Equal && (a.is_zero() || b.is_zero()) {
-        // Two zeros keep the sign that they share.
-        return Binary128::from_bits(0, (a.hi ^ b.hi) & c.hi & SIGN);
-    }
-    sum.rounded(mode)
+    dot(&[a, c], &[b, Binary128::ONE], mode)
 }
 
 /// `a b` for finite numbers.
 pub(super) fn mul(a: Binary128, b: Binary128, mode: RoundMode) -> Binary128 {
-    if a.is_zero() || b.is_zero() {
-        return Binary128::from_bits(0, (a.hi ^ b.hi) & SIGN);
-    }
-    Exact::dot(&[a], &[b]).rounded(mode)
+    dot(&[a], &[b], mode)
 }
 
 /// Numbers of all kinds, and many at which rounding is hard.

@@ -73,6 +73,9 @@ Its `fma_per_cycle` counts the fused multiply-adds that the core completes in on
 A core with two multiply-add units and an idle sibling thread gives 2, and a lower figure says that something else computed on the core while the rows below it ran.
 All matrices are column-major.
 The operands are drawn evenly from (-1, 1).
+Each operand starts on a 64-byte boundary, so a register of eight numbers lies on one cache line.
+The option `-o BYTES` moves every operand that many bytes past the boundary, and the `# budget_ms` line records it as `offset_bytes`.
+A block from `malloc` starts 16 bytes past such a boundary, so `-o 16` is the layout of a program that does not align its arrays.
 The kernel `potrf` copies its matrix before each call, so its rows include the copy.
 
 Every call goes through a function pointer.

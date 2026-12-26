@@ -2,7 +2,8 @@
  * Times several libraries against each other on the same operands.
  *
  *   cc -O2 -o bench_peers bench_peers.c -ldl -lm
- *   bench_peers [-k KERNELS] [-s SHAPES] [-b MS] [-t US] [-c MS] [-r PEER] [-e PEER] ARM.so...
+ *   bench_peers [-k KERNELS] [-s SHAPES] [-b MS] [-t US] [-c MS] [-o BYTES] [-r PEER]
+ *               [-e PEER] ARM.so...
  *
  * Every ARM.so exports `peer_get` of peer.h. A row of the table is one kernel, one shape and
  * one peer. Rounds visit the peers in a new random order each time, so drift of the clock
@@ -18,6 +19,9 @@
  *   -t  microseconds that one sample lasts at least. Default 20.
  *   -c  a peer whose single call takes more milliseconds than this leaves the kernel for the
  *       rest of the shapes. A comment line records it. Default 4000.
+ *   -o  bytes between a 64-byte boundary and the first number of every operand: a multiple
+ *       of 8 below 64. Default 0, which puts each register of eight numbers on one cache
+ *       line. A block from malloc starts 16 bytes after such a boundary.
  *   -r  peer that the speed column is relative to. Default: the first peer with the kernel.
  *   -e  peer that the error column of the matrix kernels is relative to. Default: as -r.
  *
@@ -154,12 +158,20 @@ static int by_size(const void *a, const void *b) {
   return (x > y) - (x < y);
 }
 
+/* Bytes between a 64-byte boundary and the first number of an operand. */
+static size_t operand_offset = 0;
+
 static double *allocate(size_t len) {
   const size_t bytes = ((len ? len : 1) * sizeof(double) + 63) & ~(size_t)63;
-  double *p = aligned_alloc(64, bytes);
+  char *p = aligned_alloc(64, bytes + 64);
   if (!p) fail("out of memory", NULL);
-  memset(p, 0, bytes);
-  return p;
+  memset(p, 0, bytes + 64);
+  return (double *)(p + operand_offset);
+}
+
+/* Frees what `allocate` returned. */
+static void release_numbers(double *p) {
+  if (p) free((char *)p - operand_offset);
 }
 
 static double *random_numbers(size_t len) {
@@ -375,11 +387,11 @@ static struct operands prepare(enum kernel kernel, struct shape s) {
 }
 
 static void release(struct operands *o) {
-  free(o->a);
-  free(o->b);
-  free(o->out);
-  free(o->keep);
-  free(o->want);
+  release_numbers(o->a);
+  release_numbers(o->b);
+  release_numbers(o->out);
+  release_numbers(o->keep);
+  release_numbers(o->want);
 }
 
 /* A sum in twice the working precision. */
@@ -580,7 +592,7 @@ int main(int argc, char **argv) {
   struct options opt = {.budget_ns = 300e6, .sample_ns = 20e3, .cap_ns = 4000e6};
   const char *kernels = NULL, *shapes = NULL;
   int c;
-  while ((c = getopt(argc, argv, "k:s:b:t:c:r:e:")) != -1) {
+  while ((c = getopt(argc, argv, "k:s:b:t:c:o:r:e:")) != -1) {
     switch (c) {
     case 'k':
       kernels = optarg;
@@ -597,6 +609,11 @@ int main(int argc, char **argv) {
     case 'c':
       opt.cap_ns = atof(optarg) * 1e6;
       break;
+    case 'o':
+      operand_offset = (size_t)strtoul(optarg, NULL, 10);
+      if (operand_offset % 8 != 0 || operand_offset >= 64)
+        fail("the offset is a multiple of 8 below 64", optarg);
+      break;
     case 'r':
       opt.speed_peer = optarg;
       break;
@@ -604,8 +621,8 @@ int main(int argc, char **argv) {
       opt.error_peer = optarg;
       break;
     default:
-      fail("usage: bench_peers [-k KERNELS] [-s SHAPES] [-b MS] [-t US] [-c MS] [-r PEER] "
-           "[-e PEER] ARM.so...",
+      fail("usage: bench_peers [-k KERNELS] [-s SHAPES] [-b MS] [-t US] [-c MS] [-o BYTES] "
+           "[-r PEER] [-e PEER] ARM.so...",
            NULL);
     }
   }
@@ -616,8 +633,8 @@ int main(int argc, char **argv) {
   for (int i = 0; i < peer_count; ++i)
     printf("# peer\t%s\t%s\t%s\n", peers[i]->name, peers[i]->detail ? peers[i]->detail : "-",
            peer_paths[i]);
-  printf("# budget_ms\t%.6g\tsample_us\t%.6g\tcap_ms\t%.6g\n", opt.budget_ns * 1e-6,
-         opt.sample_ns * 1e-3, opt.cap_ns * 1e-6);
+  printf("# budget_ms\t%.6g\tsample_us\t%.6g\tcap_ms\t%.6g\toffset_bytes\t%zu\n",
+         opt.budget_ns * 1e-6, opt.sample_ns * 1e-3, opt.cap_ns * 1e-6, operand_offset);
   printf("kernel\tm\tk\tn\tpeer\treps\trounds\tmedian_ns\tmin_ns\tq1_ns\tq3_ns\tns_per_op\t"
          "speed\terror\n");
 

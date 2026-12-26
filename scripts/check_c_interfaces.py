@@ -20,6 +20,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HEADERS = ["rgsafemath.h", "rgsafemath_dlpack.h"]
+# The library reads a tensor of DLPack, and never the structures that own one.
+OWNERS_OF_TENSORS = {"DLPackVersion", "DLManagedTensor", "DLManagedTensorVersioned"}
 
 # One spelling for each type. C and Rust names of integers and floats map to it.
 C_TYPES = {
@@ -27,6 +29,7 @@ C_TYPES = {
     "float": "f32",
     "size_t": "usize",
     "int": "i32",
+    "DLDeviceType": "i32",
     **{f"{'u' * u}int{bits}_t": f"{'iu'[u]}{bits}" for u in (0, 1) for bits in (8, 16, 32, 64)},
 }
 RUST_TYPES = {"c_char": "char", "c_void": "void", "()": "void"}
@@ -113,6 +116,8 @@ def c_interface() -> tuple[dict, dict, dict]:
         values |= constants(r"^#define (\w+)[ ]+(\d+)[ ]*$", text)
         text = re.sub(r"^\s*#(?:[^\n]*\\\n)*[^\n]*", "", text, flags=re.M)
         for body, name in re.findall(r"typedef struct\s*\w*\s*\{(.*?)\}\s*(\w+)\s*;", text, re.S):
+            if name in OWNERS_OF_TENSORS:
+                continue
             fields = [c_variable(part) for part in body.split(";") if part.strip()]
             structs[name] = [(n, t.replace("[RGSAFEMATH_", "[")) for n, t in fields]
         for part in re.split(r"[;{}]", text):

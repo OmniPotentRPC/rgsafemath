@@ -405,6 +405,20 @@ fn combine(s1: u64, m1: u128, e1: i32, s2: u64, m2: u128, e2: i32) -> f64 {
     round_dyadic(neg, &mag, base)
 }
 
+/// The NaN that `f64::mul_add` returns at run time for an invalid operation on numbers.
+///
+/// x86 sets the sign bit of that NaN, and so does WebAssembly on an x86 host. Arm, RISC-V and
+/// the other targets clear it.
+const INVALID_NAN: f64 = if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_family = "wasm"
+)) {
+    f64::from_bits(0xfff8_0000_0000_0000)
+} else {
+    f64::from_bits(0x7ff8_0000_0000_0000)
+};
+
 fn software_fma(a: f64, b: f64, c: f64) -> f64 {
     // An input NaN becomes the canonical quiet NaN. A single quiet NaN with
     // finite other operands keeps its sign and payload in `f64::mul_add` on
@@ -418,15 +432,14 @@ fn software_fma(a: f64, b: f64, c: f64) -> f64 {
     let b_inf = b.is_infinite();
     let c_inf = c.is_infinite();
     // An invalid product, or an infinity added to an infinity of the opposite
-    // sign, is the indefinite quiet NaN. `f64::mul_add` returns that pattern
-    // on x86-64 and on wasm32. `kinetic2` of an overflowing square follows it.
+    // sign. `kinetic2` of an overflowing square returns this NaN.
     if (a_inf || b_inf) && (a == 0.0 || b == 0.0) {
-        return -f64::NAN;
+        return INVALID_NAN;
     }
     if (a_inf || b_inf) && c_inf {
         let prod_neg = (a.to_bits() >> 63) ^ (b.to_bits() >> 63);
         if prod_neg != (c.to_bits() >> 63) {
-            return -f64::NAN;
+            return INVALID_NAN;
         }
         return c;
     }
@@ -2922,10 +2935,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_fma_is_the_indefinite_nan() {
-        // A constant-folded invalid `mul_add` can materialize `7ff8000000000000`.
-        // The runtime value on x86-64 and wasm32 is the indefinite quiet NaN.
-        let indefinite = (-f64::NAN).to_bits();
+    fn invalid_fma_is_the_nan_of_the_cpu() {
+        // A constant-folded invalid `mul_add` can have another sign than the runtime value.
         let cases = [
             (0.0, f64::INFINITY, 1.0),
             (-0.0, f64::INFINITY, 1.0),
@@ -2944,7 +2955,7 @@ mod tests {
                 core::hint::black_box(c),
             );
             let want = a.mul_add(b, c).to_bits();
-            assert_eq!(want, indefinite, "mul_add ({a}, {b}, {c})");
+            assert_eq!(want, INVALID_NAN.to_bits(), "mul_add ({a}, {b}, {c})");
             assert_eq!(
                 software_fma(a, b, c).to_bits(),
                 want,

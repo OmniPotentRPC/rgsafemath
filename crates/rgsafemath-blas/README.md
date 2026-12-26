@@ -91,11 +91,18 @@ report goes to the first of these that exists:
 `cblas_xerbla` receives a report when the program also has the variable `RowMajorStrg`
 of the reference C interface. The library sets that variable for a row-major call. It
 passes the position as the reference routines do, so an error routine written for the
-reference reads the same numbers.
+reference reads the same numbers. The reference C interface and FlexiBLAS have both
+symbols.
 
-On Linux the library refers to these symbols as weak references. On other Unix systems
-it looks them up by name when an error occurs. A program there that defines its own
-error routine has to export it, for example with `-rdynamic`.
+Without that pair a C routine reports to `xerbla_`, as the C routines of OpenBLAS do.
+The report carries the name of the Fortran routine, for example `DGEMM`. Its number is
+the one that the argument has in the column-major call of that routine which computes
+the same thing. A wrong storage order has the number 0.
+
+On Linux the library refers to these symbols as weak references, and it looks them up
+by name as well when an error occurs. On other Unix systems it has the lookup by name
+alone. A program there that defines its own error routine has to export it, for example
+with `-rdynamic`.
 
 ## Limits
 

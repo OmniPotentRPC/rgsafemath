@@ -63,7 +63,7 @@ pub mod fortran;
 mod kernels;
 
 pub use errors::{ErrorHandler, set_error_handler};
-pub(crate) use errors::{report_c, report_fortran};
+pub(crate) use errors::{Routine, report_c, report_fortran};
 
 /// An integer argument of a BLAS interface: 32 bits wide in the usual interface and 64
 /// bits wide in the one that the suffix `64` names.

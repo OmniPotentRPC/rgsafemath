@@ -12,6 +12,13 @@
 //! integers. This library refers to them without a definition of its own, so a program
 //! that defines one of them receives the reports, as it does from the reference BLAS, and
 //! a program without any links all the same.
+//!
+//! The reference CBLAS tells its `cblas_xerbla` the storage order of a call through the
+//! variable `RowMajorStrg`, so a C routine of this library calls `cblas_xerbla` when the
+//! process has that variable as well. The C routines of OpenBLAS report to `xerbla_`
+//! instead, with the number that the argument has in the column-major call of the Fortran
+//! routine which computes the same thing. A C routine of this library does the same when
+//! the pair is absent.
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -27,15 +34,20 @@ static HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// Sets the handler of argument errors for the process. `None`, a null pointer in C, puts
 /// the default back.
 ///
-/// Without a handler, a Fortran routine reports to `xerbla_` and a C routine to
-/// `cblas_xerbla`, when the program or a library that it loads defines them: the full BLAS
-/// behind this library has both, and a program may define its own. The routines with
-/// 64-bit integers report to `xerbla_64_` and `cblas_xerbla_64`. Without those, one line
-/// goes to the standard error stream. In each case the routine then returns and leaves its
-/// output as it was.
+/// Without a handler a report goes to the error routine of the program or of the full BLAS
+/// behind this library:
 ///
-/// `cblas_xerbla` receives a report only next to the variable `RowMajorStrg` of the
-/// reference CBLAS, which tells it the storage order of the call.
+/// - A Fortran routine reports to `xerbla_`.
+/// - A C routine reports to `cblas_xerbla` when the process also has the variable
+///   `RowMajorStrg`, through which the routine of the reference CBLAS learns the storage
+///   order of the call. The reference CBLAS and FlexiBLAS have both.
+/// - Otherwise a C routine reports to `xerbla_`, as the C routines of OpenBLAS do: under
+///   the name of the Fortran routine, and with the number that the argument has in the
+///   column-major call of that routine which computes the same thing.
+///
+/// The routines with 64-bit integers report to `xerbla_64_` and `cblas_xerbla_64`. Without
+/// any of these, one line goes to the standard error stream. In each case the routine then
+/// returns and leaves its output as it was.
 ///
 /// The C name is `rgsafemath_blas_set_error_handler`.
 #[unsafe(export_name = "rgsafemath_blas_set_error_handler")]
@@ -74,7 +86,7 @@ enum Peer {
 /// from a shared library makes the linker export a definition in the program, so a
 /// program finds its own error routine called without an option at link time.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-mod peers {
+mod linked {
     use core::ffi::c_void;
 
     use super::Peer;
@@ -102,12 +114,12 @@ mod peers {
 
     unsafe extern "C" {
         /// The addresses of the five symbols in the order of [`Peer`], each zero when no
-        /// object of the process defines the symbol.
+        /// object of the process defined the symbol when this library was loaded.
         #[link_name = "rgsafemath_blas_peers"]
         static PEERS: [usize; 5];
     }
 
-    /// The address of the symbol, when the process defines it.
+    /// The address of the symbol, when the process has it from the start.
     pub(super) fn find(peer: Peer) -> Option<*mut c_void> {
         let slot = match peer {
             Peer::Xerbla => 0,
@@ -123,9 +135,21 @@ mod peers {
     }
 }
 
-/// The symbols by name, from the objects that the process has loaded.
-#[cfg(all(unix, not(all(target_os = "linux", target_pointer_width = "64"))))]
-mod peers {
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+mod linked {
+    use core::ffi::c_void;
+
+    use super::Peer;
+
+    /// No symbol is linked on this system.
+    pub(super) fn find(_peer: Peer) -> Option<*mut c_void> {
+        None
+    }
+}
+
+/// The symbols by name, from the objects that the process has loaded by now.
+#[cfg(unix)]
+mod loaded {
     use core::ffi::{c_char, c_void};
 
     use super::Peer;
@@ -173,7 +197,7 @@ mod peers {
 }
 
 #[cfg(not(unix))]
-mod peers {
+mod loaded {
     use core::ffi::c_void;
 
     use super::Peer;
@@ -184,44 +208,72 @@ mod peers {
     }
 }
 
-/// Reports that argument `info` of the Fortran routine `name` is wrong.
-pub(crate) fn report_fortran(name: &'static CStr, info: c_int, wide: bool) {
+/// The address of a symbol of another BLAS, when the process has it.
+fn find(peer: Peer) -> Option<*mut c_void> {
+    linked::find(peer).or_else(|| loaded::find(peer))
+}
+
+/// Calls the error routine of the Fortran interface with argument `info` of the routine
+/// `name`, and returns whether the process has one.
+fn call_xerbla(name: &'static CStr, info: c_int, wide: bool) -> bool {
     type Narrow = unsafe extern "C" fn(*const c_char, *const c_int, usize);
     type Wide = unsafe extern "C" fn(*const c_char, *const i64, usize);
+    let peer = if wide { Peer::XerblaWide } else { Peer::Xerbla };
+    let Some(found) = find(peer) else {
+        return false;
+    };
+    // `XERBLA` takes the name in six characters, with blanks after the name. The routine
+    // of OpenBLAS reads up to a zero byte instead of the length, so one follows.
+    let mut padded = [b' '; 7];
+    padded[6] = 0;
+    let bytes = name.to_bytes();
+    let len = bytes.len().min(6);
+    padded[..len].copy_from_slice(&bytes[..len]);
+    let text = padded.as_ptr().cast::<c_char>();
+    // SAFETY: a symbol of this name is the error routine of a BLAS with integers of this
+    // width, which takes the name of a routine, the position of an argument and the
+    // length of the name.
+    unsafe {
+        if wide {
+            let info = i64::from(info);
+            core::mem::transmute::<*mut c_void, Wide>(found)(text, &info, 6);
+        } else {
+            core::mem::transmute::<*mut c_void, Narrow>(found)(text, &info, 6);
+        }
+    }
+    true
+}
+
+/// Reports that argument `info` of the Fortran routine `name` is wrong.
+pub(crate) fn report_fortran(name: &'static CStr, info: c_int, wide: bool) {
     if let Some(call) = handler() {
         // SAFETY: `name` is a C string, and the handler takes one and a position.
         unsafe { call(name.as_ptr(), info) };
-        return;
+    } else if !call_xerbla(name, info, wide) {
+        eprintln!(
+            " ** On entry to {} parameter number {info} had an illegal value",
+            name.to_string_lossy()
+        );
     }
-    let peer = if wide { Peer::XerblaWide } else { Peer::Xerbla };
-    if let Some(found) = peers::find(peer) {
-        // `XERBLA` takes the name in six characters, with blanks after the name.
-        let mut padded = [b' '; 6];
-        let bytes = name.to_bytes();
-        let len = bytes.len().min(padded.len());
-        padded[..len].copy_from_slice(&bytes[..len]);
-        let text = padded.as_ptr().cast::<c_char>();
-        // SAFETY: a symbol of this name is the error routine of a BLAS with integers of
-        // this width, which takes the name of a routine, the position of an argument and
-        // the length of the name.
-        unsafe {
-            if wide {
-                let info = i64::from(info);
-                core::mem::transmute::<*mut c_void, Wide>(found)(text, &info, 6);
-            } else {
-                core::mem::transmute::<*mut c_void, Narrow>(found)(text, &info, 6);
-            }
-        }
-        return;
-    }
-    eprintln!(
-        " ** On entry to {} parameter number {info} had an illegal value",
-        name.to_string_lossy()
-    );
 }
 
-/// The position that the reference CBLAS hands to its error routine for `position` in a
-/// row-major call. The routine exchanges the two members of each of `pairs` back.
+/// A routine of the C interface as the error routines of the other libraries know it.
+///
+/// A row-major call runs the Fortran routine on the transposed problem. A pair holds two
+/// positions of the C routine whose arguments change places there.
+pub(crate) struct Routine {
+    /// The name of the C routine.
+    pub(crate) name: &'static CStr,
+    /// The name of the Fortran routine.
+    pub(crate) fortran: &'static CStr,
+    /// The pairs of sizes, which the error routine of the reference CBLAS exchanges back.
+    pub(crate) sizes: &'static [(c_int, c_int)],
+    /// The pair of operations of a product. The reference CBLAS tests them in the C
+    /// routine, so the exchange shows in the numbers of the Fortran routine alone.
+    pub(crate) operations: &'static [(c_int, c_int)],
+}
+
+/// The position that takes the place of `position` when each of `pairs` changes places.
 fn exchanged(position: c_int, pairs: &[(c_int, c_int)]) -> c_int {
     pairs
         .iter()
@@ -237,25 +289,22 @@ fn exchanged(position: c_int, pairs: &[(c_int, c_int)]) -> c_int {
         .unwrap_or(position)
 }
 
-/// Reports that argument `position` of the C routine `name` is wrong.
-///
-/// `by_rows` says whether the call named the row-major order. `pairs` holds the positions
-/// that the reference routine exchanges in that order, where it runs the Fortran routine
-/// on the transposed problem.
-pub(crate) fn report_c(
-    name: &'static CStr,
-    position: c_int,
-    by_rows: bool,
-    wide: bool,
-    pairs: &[(c_int, c_int)],
-) {
+/// Reports that argument `position` of a routine of the C interface is wrong. `by_rows`
+/// says whether the call named the row-major order.
+pub(crate) fn report_c(routine: &Routine, position: c_int, by_rows: bool, wide: bool) {
     type Narrow = unsafe extern "C" fn(c_int, *const c_char, *const c_char, ...);
     type Wide = unsafe extern "C" fn(i64, *const c_char, *const c_char, ...);
+    let name = routine.name.as_ptr();
     if let Some(call) = handler() {
         // SAFETY: `name` is a C string, and the handler takes one and a position.
-        unsafe { call(name.as_ptr(), position) };
+        unsafe { call(name, position) };
         return;
     }
+    let sent = if by_rows {
+        exchanged(position, routine.sizes)
+    } else {
+        position
+    };
     let peer = if wide {
         Peer::CblasXerblaWide
     } else {
@@ -264,13 +313,8 @@ pub(crate) fn report_c(
     // An error routine next to `RowMajorStrg` is that of the reference CBLAS or one
     // written against it. A `cblas_xerbla` without the variable may take other arguments,
     // so it is left alone.
-    if let (Some(found), Some(flag)) = (peers::find(peer), peers::find(Peer::RowMajor)) {
+    if let (Some(found), Some(flag)) = (find(peer), find(Peer::RowMajor)) {
         let flag = flag.cast::<c_int>();
-        let sent = if by_rows {
-            exchanged(position, pairs)
-        } else {
-            position
-        };
         // SAFETY: the routine takes a position, the name of a routine and a format with
         // its arguments, here an empty one. It reads `RowMajorStrg`, an `int`, to learn
         // the order of the call and exchanges the position back, and the reference
@@ -279,19 +323,27 @@ pub(crate) fn report_c(
             flag.write(c_int::from(by_rows));
             if wide {
                 let call = core::mem::transmute::<*mut c_void, Wide>(found);
-                call(i64::from(sent), name.as_ptr(), c"".as_ptr());
+                call(i64::from(sent), name, c"".as_ptr());
             } else {
                 let call = core::mem::transmute::<*mut c_void, Narrow>(found);
-                call(sent, name.as_ptr(), c"".as_ptr());
+                call(sent, name, c"".as_ptr());
             }
             flag.write(0);
         }
         return;
     }
-    eprintln!(
-        "rgsafemath-blas: parameter {position} to routine {} was incorrect",
-        name.to_string_lossy()
-    );
+    let info = if by_rows {
+        exchanged(sent, routine.operations)
+    } else {
+        sent
+    };
+    // The storage order comes first in the C routine and is absent from the Fortran one.
+    if !call_xerbla(routine.fortran, info - 1, wide) {
+        eprintln!(
+            "rgsafemath-blas: parameter {position} to routine {} was incorrect",
+            routine.name.to_string_lossy()
+        );
+    }
 }
 
 #[cfg(test)]

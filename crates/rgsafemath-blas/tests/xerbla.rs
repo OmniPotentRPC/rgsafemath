@@ -23,7 +23,8 @@ use rgsafemath_blas::{cblas, fortran, set_error_handler};
 struct Report {
     /// The error routine that ran.
     routine: &'static str,
-    /// The name that it received.
+    /// The name that it received. For a Fortran routine this is every character that the
+    /// length covers and the one after them.
     name: String,
     /// The position that it received.
     position: i64,
@@ -54,16 +55,19 @@ fn taken() -> Vec<Report> {
     std::mem::take(&mut *SEEN.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
+/// What a Fortran routine reports: the name in six characters with blanks after it, a
+/// zero byte for the error routines that read up to one, and the length 6.
 fn fortran_report(routine: &'static str, name: &str, position: i64) -> Vec<Report> {
     vec![Report {
         routine,
-        name: name.to_owned(),
+        name: format!("{name:<6}\0"),
         position,
         by_rows: 0,
         length: 6,
     }]
 }
 
+/// What a C routine reports: its name, an empty format and the storage order.
 fn c_report(routine: &'static str, name: &str, position: i64, by_rows: c_int) -> Vec<Report> {
     vec![Report {
         routine,
@@ -74,6 +78,17 @@ fn c_report(routine: &'static str, name: &str, position: i64, by_rows: c_int) ->
     }]
 }
 
+/// The characters of a name that the length covers, and the one after them.
+///
+/// # Safety
+///
+/// `name` is readable for `length + 1` bytes.
+unsafe fn characters(name: *const c_char, length: usize) -> String {
+    // SAFETY: the caller makes the bytes readable.
+    let text = unsafe { core::slice::from_raw_parts(name.cast::<u8>(), length + 1) };
+    String::from_utf8_lossy(text).into_owned()
+}
+
 /// The variable of the reference CBLAS that tells `cblas_xerbla` the storage order.
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
@@ -82,37 +97,19 @@ static RowMajorStrg: AtomicI32 = AtomicI32::new(0);
 /// The error routine of the Fortran interface.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn xerbla_(name: *const c_char, info: *const c_int, length: usize) {
-    // SAFETY: the library passes `length` characters and the address of a position.
-    let (text, info) = unsafe {
-        (
-            core::slice::from_raw_parts(name.cast::<u8>(), length),
-            *info,
-        )
-    };
-    record(
-        "xerbla_",
-        String::from_utf8_lossy(text).into_owned(),
-        i64::from(info),
-        length,
-    );
+    // SAFETY: the library passes `length` characters with a zero byte after them, and
+    // the address of a position.
+    let (name, info) = unsafe { (characters(name, length), *info) };
+    record("xerbla_", name, i64::from(info), length);
 }
 
 /// The error routine of the Fortran interface with 64-bit integers.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn xerbla_64_(name: *const c_char, info: *const i64, length: usize) {
-    // SAFETY: the library passes `length` characters and the address of a position.
-    let (text, info) = unsafe {
-        (
-            core::slice::from_raw_parts(name.cast::<u8>(), length),
-            *info,
-        )
-    };
-    record(
-        "xerbla_64_",
-        String::from_utf8_lossy(text).into_owned(),
-        info,
-        length,
-    );
+    // SAFETY: the library passes `length` characters with a zero byte after them, and
+    // the address of a position.
+    let (name, info) = unsafe { (characters(name, length), *info) };
+    record("xerbla_64_", name, info, length);
 }
 
 /// The error routine of the C interface. The routine of the reference takes arguments
@@ -171,15 +168,15 @@ fn the_error_routines_of_the_program_receive_the_reports() {
         fortran::dgemm_(
             &plain, &plain, &-1, &1, &1, &1.0, ap, &1, ap, &1, &0.0, cp, &1,
         );
-        assert_eq!(taken(), fortran_report("xerbla_", "DGEMM ", 3));
+        assert_eq!(taken(), fortran_report("xerbla_", "DGEMM", 3));
         fortran::dgemv_(&plain, &1, &1, &1.0, ap, &1, ap, &0, &0.0, cp, &1);
-        assert_eq!(taken(), fortran_report("xerbla_", "DGEMV ", 8));
+        assert_eq!(taken(), fortran_report("xerbla_", "DGEMV", 8));
         fortran::dsyrk_(&wrong, &plain, &1, &1, &1.0, ap, &1, &0.0, cp, &1);
-        assert_eq!(taken(), fortran_report("xerbla_", "DSYRK ", 1));
+        assert_eq!(taken(), fortran_report("xerbla_", "DSYRK", 1));
         fortran::dgemm_64_(
             &plain, &plain, &one, &minus, &one, &1.0, ap, &one, ap, &one, &0.0, cp, &one,
         );
-        assert_eq!(taken(), fortran_report("xerbla_64_", "DGEMM ", 4));
+        assert_eq!(taken(), fortran_report("xerbla_64_", "DGEMM", 4));
 
         // Column-major calls name the position of the C routine.
         cblas::cblas_dgemv(cols, keep, -1, 1, 1.0, ap, 1, ap, 1, 0.0, cp, 1);
@@ -201,6 +198,13 @@ fn the_error_routines_of_the_program_receive_the_reports() {
         assert_eq!(taken(), c_report("cblas_xerbla", "cblas_dgemm", 9, 1));
         cblas::cblas_dsyrk(rows, upper, keep, 2, 1, 1.0, ap, 1, 0.0, cp, 1);
         assert_eq!(taken(), c_report("cblas_xerbla", "cblas_dsyrk", 11, 1));
+
+        // The operations of a product keep their positions, which the reference tests
+        // in the C routine.
+        cblas::cblas_dgemm(rows, 0, keep, 1, 1, 1, 1.0, ap, 1, ap, 1, 0.0, cp, 1);
+        assert_eq!(taken(), c_report("cblas_xerbla", "cblas_dgemm", 2, 1));
+        cblas::cblas_dgemm(rows, keep, 0, 1, 1, 1, 1.0, ap, 1, ap, 1, 0.0, cp, 1);
+        assert_eq!(taken(), c_report("cblas_xerbla", "cblas_dgemm", 3, 1));
 
         // With two wrong counts the reference routine names the one that its Fortran
         // routine tests first, which in a row-major call is the column count.

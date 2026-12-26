@@ -15,7 +15,7 @@ use core::ffi::c_int;
 use rgsafemath_core::dense::{Op, Uplo};
 
 use crate::kernels::{self, flipped, mirrored};
-use crate::{Int, report_c};
+use crate::{Int, Routine, report_c};
 
 /// `CblasRowMajor`.
 pub const ROW_MAJOR: c_int = 101;
@@ -31,6 +31,31 @@ pub const CONJ_TRANS: c_int = 113;
 pub const UPPER: c_int = 121;
 /// `CblasLower`.
 pub const LOWER: c_int = 122;
+
+/// `cblas_dgemv`, whose row count and column count change places in a row-major call.
+const DGEMV: Routine = Routine {
+    name: c"cblas_dgemv",
+    fortran: c"DGEMV",
+    sizes: &[(3, 4)],
+    operations: &[],
+};
+
+/// `cblas_dgemm`, whose counts, leading dimensions of `A` and `B`, and operations change
+/// places in a row-major call.
+const DGEMM: Routine = Routine {
+    name: c"cblas_dgemm",
+    fortran: c"DGEMM",
+    sizes: &[(4, 5), (9, 11)],
+    operations: &[(2, 3)],
+};
+
+/// `cblas_dsyrk`, whose arguments keep their places in a row-major call.
+const DSYRK: Routine = Routine {
+    name: c"cblas_dsyrk",
+    fortran: c"DSYRK",
+    sizes: &[],
+    operations: &[],
+};
 
 /// The operation that a `CBLAS_TRANSPOSE` value names, and whether it names one.
 #[inline(always)]
@@ -88,7 +113,7 @@ unsafe fn dgemv<I: Int>(
         0
     };
     if position != 0 {
-        report_c(c"cblas_dgemv", position, by_rows, I::WIDE, &[(3, 4)]);
+        report_c(&DGEMV, position, by_rows, I::WIDE);
         return;
     }
     // SAFETY: the arguments passed the checks, and the caller upholds the contract of
@@ -166,13 +191,7 @@ unsafe fn dgemm<I: Int>(
         0
     };
     if position != 0 {
-        report_c(
-            c"cblas_dgemm",
-            position,
-            by_rows,
-            I::WIDE,
-            &[(4, 5), (9, 11)],
-        );
+        report_c(&DGEMM, position, by_rows, I::WIDE);
         return;
     }
     // SAFETY: the arguments passed the checks, and the caller upholds the contract of
@@ -238,7 +257,7 @@ unsafe fn dsyrk<I: Int>(
         0
     };
     let Some(triangle) = triangle.filter(|_| position == 0) else {
-        report_c(c"cblas_dsyrk", position, by_rows, I::WIDE, &[]);
+        report_c(&DSYRK, position, by_rows, I::WIDE);
         return;
     };
     // SAFETY: the arguments passed the checks, and the caller upholds the contract of

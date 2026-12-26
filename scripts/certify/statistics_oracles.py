@@ -5,7 +5,7 @@
 # ///
 # MIT License
 # Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
-"""Exact values of the functions of `statistics.rs`, the data of `statistics_oracle.rs`.
+"""Exact values for `statistics_oracle.rs`: the functions of `statistics.rs`, pow and hypot.
 
 The arguments of a function cover its domain: subnormal and huge numbers, random ones in
 between, and the neighbours of its zeros, its poles and the limits of its branches. Every
@@ -229,6 +229,60 @@ def student_t_quantile_cases() -> Iterator[tuple[float, float]]:
     )
 
 
+def power(x: mp.mpf, y: mp.mpf) -> mp.mpf:
+    """`x^y`, NaN for a negative base with a fractional exponent."""
+    if x < 0 and y != mp.floor(y):
+        return mp.nan
+    value = mp.power(abs(x), y)
+    return -value if x < 0 and y % 2 == 1 else value
+
+
+def pow_cases() -> Iterator[tuple[float, float]]:
+    draw = random.Random(8)
+    bases = (
+        *(2.0**-1074, 3 * 2.0**-1074, 2.0**-1022, 1e-200, 2.0**-60, 0.1, 0.5),
+        *neighbours(1.0),
+        *(1.5, 2.0, 10.0, 1e16, 1e200, sys.float_info.max),
+    )
+    exponents = (2.0**-1074, 1e-20, 2.0**-30, 1 / 3, 0.5, 1.0, 1.5, 2.0, 3.0, 17.0, 1e3, 1e16)
+    yield from ((x, s * y) for x in bases for y in exponents for s in (1, -1))
+    # The parity of an exponent, up to the last odd number
+    parities = (1 / 3, 1.0, 1.5, 2.0, 3.0, 4.0, -5.0, 2.0**52 + 1, 2.0**53 - 1, 2.0**53, 1e300)
+    yield from ((-x, y) for x in (0.5, 1.0, 1.0 + 2.0**-52, 3.0, 1e100) for y in parities)
+    # Powers that binary64 holds, or that lie halfway between two of its numbers
+    yield from ((float(k), n) for k in (3, 5, 7, 10, 11) for n in (2.0, 10.0, 15.0, 22.0, -1.0))
+    yield from ((2.0**26 + k, 2.0) for k in (1, 3, 2**25 + 1))
+    # Results over the whole range: far from 1, and next to 1 with a large exponent
+    for _ in range(120):
+        x = log_uniform(draw, 1e-300, 1e300)
+        yield x, draw.uniform(-744.0, 709.0) / math.log(x)
+    for k in range(1, 53):
+        for x in (1 + 2.0**-k, 1 - 2.0**-k):
+            yield x, draw.uniform(-744.0, 709.0) / math.log(x)
+    # The limits of the range: the last finite, the first normal and the first positive result
+    for x in (0.3, 1.0 + 2.0**-20, 7.0, 1e30):
+        for z in (1024 * math.log(2), -1022 * math.log(2), -1075 * math.log(2)):
+            yield from ((x, y) for y in neighbours(z / math.log(x)))
+
+
+def hypot_cases() -> Iterator[tuple[float, float]]:
+    draw = random.Random(9)
+    grid = (
+        *(2.0**-1074, 3 * 2.0**-1074, 2.0**-1022, 1e-300, *neighbours(2.0**-400), 1.0, 3.0),
+        *(4.0, 1e10, *neighbours(2.0**500), 1e300, sys.float_info.max / 2, sys.float_info.max),
+    )
+    yield from ((a, -b) for i, a in enumerate(grid) for b in grid[: i + 1])
+    yield from ((0.0, x) for x in (0.0, 2.0**-1074, 1.5))
+    # The branch that returns the larger argument
+    yield from (
+        (b, a) for a in (0.7, 1.0, 1.75) for k in (26, 27, 28) for b in neighbours(a / 2**k)
+    )
+    yield from ((float(a), float(b)) for a, b in ((5, 12), (8, 15), (20, 21), (119, 120)))
+    for _ in range(200):
+        a = log_uniform(draw, 1e-3, 1e3)
+        yield a, a * log_uniform(draw, 2.0**-28, 1.0)
+
+
 def rows() -> str:
     tables = (
         ("ln_gamma", ln_gamma, ln_gamma_cases),
@@ -240,6 +294,8 @@ def rows() -> str:
         ("beta_inc_upper", lambda *x: beta_inc(*x)[1], beta_inc_cases),
         ("student_t_sf", student_t_sf, student_t_sf_cases),
         ("student_t_quantile", lambda p, nu: -student_t_isf(p, nu), student_t_quantile_cases),
+        ("pow", power, pow_cases),
+        ("hypot", mp.hypot, hypot_cases),
     )
     return "".join(
         table_row(name, x, exact(*map(mp.mpf, x)))

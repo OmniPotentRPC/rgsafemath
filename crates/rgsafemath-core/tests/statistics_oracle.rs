@@ -1,7 +1,7 @@
 // MIT License
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
-//! The functions of `statistics.rs` against 256-bit values and against identities.
+//! `statistics.rs`, `pow` and `hypot` against 256-bit values, and against identities.
 //!
 //! `scripts/certify/statistics_oracles.py` writes `data/statistics.tsv`. Each row holds
 //! the function, its arguments, the binary64 number `y` nearest to the exact result, and

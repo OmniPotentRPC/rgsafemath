@@ -972,7 +972,7 @@ fn store(dst: &mut Binary128, value: Binary128, streaming: bool) {
     #[cfg(target_arch = "x86_64")]
     {
         let addr = dst as *mut Binary128 as usize;
-        if addr % 16 == 0 {
+        if addr.is_multiple_of(16) {
             unsafe {
                 let packed = core::arch::x86_64::_mm_set_epi64x(value.hi as i64, value.lo as i64);
                 core::arch::x86_64::_mm_stream_si128(
@@ -985,7 +985,7 @@ fn store(dst: &mut Binary128, value: Binary128, streaming: bool) {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if (dst as *mut Binary128 as usize) % 16 == 0 {
+        if (dst as *mut Binary128 as usize).is_multiple_of(16) {
             unsafe {
                 core::arch::asm!(
                     "stnp {lo}, {hi}, [{ptr}]",

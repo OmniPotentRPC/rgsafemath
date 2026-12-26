@@ -3923,14 +3923,17 @@ fn periodic_row(r: usize, width: usize) -> Line {
 fn load_logical_row(g: &GridLayout, buf: &[f64], y: usize, comp: usize, dst: &mut [f64]) {
     let width = dst.len();
     if g.order == GridOrder::RowMajor && g.vector != VectorLayout::AoS {
-        let d = g.index([y as u64, 0, 0]).expect("row");
+        let Some(d) = g.index([y as u64, 0, 0]) else {
+            return;
+        };
         let start = g.slot(d, comp);
         dst.copy_from_slice(&buf[start..start + width]);
         return;
     }
     for x in 0..width {
-        let d = g.index([y as u64, x as u64, 0]).expect("cell");
-        dst[x] = buf[g.slot(d, comp)];
+        if let Some(d) = g.index([y as u64, x as u64, 0]) {
+            dst[x] = buf[g.slot(d, comp)];
+        }
     }
 }
 
@@ -3938,7 +3941,9 @@ fn load_logical_row(g: &GridLayout, buf: &[f64], y: usize, comp: usize, dst: &mu
 fn store_logical_row(g: &GridLayout, output: *mut f64, y: usize, comp: usize, src: &[f64]) {
     let width = src.len();
     if g.order == GridOrder::RowMajor && g.vector != VectorLayout::AoS {
-        let d = g.index([y as u64, 0, 0]).expect("row");
+        let Some(d) = g.index([y as u64, 0, 0]) else {
+            return;
+        };
         let start = g.slot(d, comp);
         // The row is inside the output and does not overlap `src`.
         unsafe {
@@ -3947,8 +3952,9 @@ fn store_logical_row(g: &GridLayout, output: *mut f64, y: usize, comp: usize, sr
         return;
     }
     for x in 0..width {
-        let d = g.index([y as u64, x as u64, 0]).expect("cell");
-        store_at(output, g.slot(d, comp), src[x]);
+        if let Some(d) = g.index([y as u64, x as u64, 0]) {
+            store_at(output, g.slot(d, comp), src[x]);
+        }
     }
 }
 

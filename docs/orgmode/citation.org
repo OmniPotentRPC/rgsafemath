@@ -9,7 +9,7 @@ Citation
 Cite the software using the author metadata in ``CITATION.cff``: Rohit Goswami, ORCID `0000-0002-2393-8056 <https://orcid.org/0000-0002-2393-8056>`__.
 
 .. ookcite-cite::
-   :cff: ../../CITATION.cff
+   :cff: CITATION.cff
    :heading: Cite rgsafemath
    :collection: rgsafemath
 

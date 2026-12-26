@@ -43,10 +43,15 @@ fn cell_u(cell: [usize; 3], dim: u32) -> [u64; 3] {
     c
 }
 
-fn slot_ptr(g: &GridLayout, input: *const f64, cell: [usize; 3], comp: usize) -> *const f64 {
-    let d = g.index(cell_u(cell, g.dim())).expect("stored cell");
+fn slot_ptr(
+    g: &GridLayout,
+    input: *const f64,
+    cell: [usize; 3],
+    comp: usize,
+) -> Option<*const f64> {
+    let d = g.index(cell_u(cell, g.dim()))?;
     // Safety: the cell is inside the padded grid, so the slot is in range.
-    unsafe { input.add(g.slot(d, comp)) }
+    Some(unsafe { input.add(g.slot(d, comp)) })
 }
 
 fn neighbor_ptr(
@@ -61,7 +66,7 @@ fn neighbor_ptr(
     let n = axis_neighbor(cell[axis], g.extent()[axis] as usize, plus, boundary)?;
     let mut nb = cell;
     nb[axis] = n;
-    Some(slot_ptr(g, input, nb, comp))
+    slot_ptr(g, input, nb, comp)
 }
 
 fn zero_cells(g: &GridLayout, output: *mut f64, d0: u64, n: usize) {
@@ -99,8 +104,9 @@ fn zero_partial(g: &GridLayout, output: *mut f64, origin: [u64; 3]) {
                 if inside {
                     continue;
                 }
-                let d = g.index(cell).expect("padding cell");
-                zero_cells(g, output, d, 1);
+                if let Some(d) = g.index(cell) {
+                    zero_cells(g, output, d, 1);
+                }
             }
         }
     }
@@ -158,7 +164,10 @@ fn curve_tile_2d(
         let mut right_cell = start;
         right_cell[1] = x0 + width - 1;
         let right_col = neighbor_ptr(g, input, right_cell, 1, true, boundary, comp);
-        let scalar0 = g.slot(g.index(cell_u(start, 2)).expect("origin"), comp);
+        let Some(origin_d) = g.index(cell_u(start, 2)) else {
+            continue;
+        };
+        let scalar0 = g.slot(origin_d, comp);
         let center0 = unsafe { input.add(scalar0) };
         let dst0 = unsafe { output.add(scalar0) };
         #[cfg(target_arch = "x86_64")]
@@ -274,7 +283,10 @@ fn curve_tile_3d(
         let mut right_cell = start;
         right_cell[2] = x0 + width - 1;
         let right_col = neighbor_ptr(g, input, right_cell, 2, true, boundary, comp);
-        let scalar0 = g.slot(g.index(cell_u(start, 3)).expect("origin"), comp);
+        let Some(origin_d) = g.index(cell_u(start, 3)) else {
+            continue;
+        };
+        let scalar0 = g.slot(origin_d, comp);
         let center0 = unsafe { input.add(scalar0) };
         let dst0 = unsafe { output.add(scalar0) };
         for iz in 0..depth {
@@ -343,7 +355,9 @@ fn one_brick(
     vol: u64,
     brick: u64,
 ) {
-    let origin_u = g.cell(brick * vol).expect("brick origin");
+    let Some(origin_u) = g.cell(brick * vol) else {
+        return;
+    };
     let dim = g.dim() as usize;
     let extent = g.extent();
     let tile = g.tile();

@@ -51,7 +51,9 @@ mod level2;
 mod level3;
 mod portable;
 
-pub use level1::{asum, asum_raw, axpy, axpy_raw, dot, dot_raw, scal, scal_raw, sum, sum_raw};
+pub use level1::{
+    asum, asum_raw, axpy, axpy_raw, dot, dot_raw, nrm2, scal, scal_raw, sum, sum_raw,
+};
 pub use level2::{gemv, gemv_raw};
 pub use level3::{Uplo, syrk, syrk_raw};
 
@@ -388,10 +390,4 @@ pub fn gemm(
             ldc,
         );
     }
-}
-
-/// The Euclidean norm of `x`, with a result that neither overflows nor underflows while
-/// the norm itself is representable. This is [`crate::norm2_plain`].
-pub fn nrm2(x: &[f64]) -> f64 {
-    crate::norm2_plain(x)
 }

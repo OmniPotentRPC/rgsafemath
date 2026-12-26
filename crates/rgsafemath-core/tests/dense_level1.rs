@@ -375,6 +375,114 @@ fn nrm2_is_the_guarded_norm() {
 }
 
 #[test]
+fn integer_norms_are_exact() {
+    // `q * q` numbers of magnitude `v` have the norm `q * v`, and zeros leave it alone. The
+    // numbers around the vector would change the sum of squares if a kernel read them.
+    let mut rng = SplitMix64(0x1e7e_0006);
+    for n in lengths() {
+        let q = (0..=n).take_while(|&q| q * q <= n).count() - 1;
+        for v in [1.0, 3.0, 1024.0] {
+            let mut x = vec![0.0; n];
+            for entry in x.iter_mut().take(q * q) {
+                *entry = if rng.next() & 1 == 0 { v } else { -v };
+            }
+            if n > 0 {
+                x.rotate_left(rng.next() as usize % n);
+            }
+            let mut buffer = vec![GUARD; n + 16];
+            let at = 1 + rng.next() as usize % 8;
+            buffer[at..at + n].copy_from_slice(&x);
+            assert!(
+                nrm2(&buffer[at..at + n]) == q as f64 * v,
+                "nrm2 at n = {n} with {} numbers of magnitude {v}",
+                q * q
+            );
+        }
+    }
+}
+
+#[test]
+fn norms_stay_inside_the_bound() {
+    const U: f64 = f64::EPSILON / 2.0;
+    let mut rng = SplitMix64(0x1e7e_0007);
+    for n in lengths() {
+        for spread_bits in [0, 8, 40] {
+            let x: Vec<f64> = (0..n).map(|_| rng.wide(spread_bits)).collect();
+            let mut squares = Wide::default();
+            for &v in &x {
+                squares.add_product(v, v);
+            }
+            // A norm off by a relative `e` has a square off by `2 e`. The sum of squares is
+            // off by at most `n u` and the square root by `u`.
+            let norm = nrm2(&x);
+            let (square, low) = two_prod(norm, norm);
+            let off = (((square - squares.hi) - squares.lo) + low).abs();
+            assert!(
+                off <= (n as f64 + 5.0) * U * squares.hi,
+                "nrm2 at n = {n} with exponents within {spread_bits}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_norm_keeps_its_bound_at_the_edges_of_the_range() {
+    const U: f64 = f64::EPSILON / 2.0;
+    let mut rng = SplitMix64(0x1e7e_0008);
+    // The squares straddle `2^-900`, where the plain pass hands over, and `2^1024`, where
+    // they overflow. A power of two brings the numbers to the middle of the range without
+    // a rounding, so the scaled vector gives the oracle.
+    for exponent in [-454, -452, -451, -450, -449, -448, -446, 508, 510, 511, 512] {
+        let scale = 2f64.powi(exponent);
+        for n in [1, 2, 3, 7, 8, 9, 40, 64, 65, 200, 1025] {
+            let unit: Vec<f64> = (0..n).map(|_| rng.wide(1)).collect();
+            let x: Vec<f64> = unit.iter().map(|&v| v * scale).collect();
+            let mut squares = Wide::default();
+            for &v in &unit {
+                squares.add_product(v, v);
+            }
+            let norm = nrm2(&x) / scale;
+            let (square, low) = two_prod(norm, norm);
+            let off = (((square - squares.hi) - squares.lo) + low).abs();
+            assert!(
+                off <= (n as f64 + 5.0) * U * squares.hi,
+                "nrm2 at n = {n} with numbers near 2^{exponent}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_norm_does_not_depend_on_the_address() {
+    let mut rng = SplitMix64(0x1e7e_0009);
+    for n in [1, 5, 8, 9, 31, 64, 100, 257, 1000] {
+        let x: Vec<f64> = (0..n).map(|_| rng.wide(12)).collect();
+        let want = nrm2(&x);
+        for offset in 1..=9 {
+            let mut xs = vec![0.0; offset];
+            xs.extend_from_slice(&x);
+            assert!(
+                nrm2(&xs[offset..]).to_bits() == want.to_bits(),
+                "n = {n}: the norm changes with an offset of {offset}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_norm_carries_a_nan_and_an_infinity() {
+    for n in [1, 3, 8, 9, 70] {
+        for at in [0, n / 2, n - 1] {
+            let mut x = vec![1.5; n];
+            x[at] = f64::NAN;
+            assert!(nrm2(&x).is_nan(), "a NaN at {at} of {n}");
+            x[at] = f64::NEG_INFINITY;
+            assert!(nrm2(&x) == f64::INFINITY, "an infinity at {at} of {n}");
+        }
+    }
+}
+
+#[test]
 #[should_panic(expected = "dense::dot: the lengths differ")]
 fn dot_refuses_unequal_lengths() {
     dot(&[1.0, 2.0], &[1.0]);

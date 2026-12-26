@@ -180,6 +180,36 @@ pub unsafe fn asum_raw(n: usize, x: *const f64, incx: isize) -> f64 {
     fold(acc)
 }
 
+/// `2^-900`. A sum of squares from here up lost nothing to underflow: a partial sum below
+/// the normal numbers is off by at most `2^-1075`, and `n` of those are below `2^-1011`.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+const SQUARES_LOW: f64 = f64::from_bits((1023 - 900) << 52);
+
+/// The Euclidean norm of `x`.
+///
+/// The result neither overflows nor underflows while the norm itself is representable.
+///
+/// On a CPU with AVX-512 a vector whose sum of squares lies in `[2^-900, f64::MAX]` takes
+/// one pass: the plain sum of the squares, then its square root. A square passes at most
+/// `n / 64 + 8` rounded additions, so with `u = 2^-53` the error of the norm is at most
+/// `(n / 128 + 6) u` times the norm. Every other vector, among them those with a NaN or an
+/// infinity, goes to [`crate::norm2_plain`], which scales the numbers first.
+pub fn nrm2(x: &[f64]) -> f64 {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the CPU has AVX-512F and the slice holds `x.len()` numbers.
+            let squares = unsafe { avx512::sumsq(x.as_ptr(), x.len()) };
+            // A sum that overflowed is an infinity and a sum over a NaN is a NaN. Neither
+            // lies in the range.
+            if (SQUARES_LOW..=f64::MAX).contains(&squares) {
+                return squares.sqrt();
+            }
+        }
+    }
+    crate::norm2_plain(x)
+}
+
 /// `y[i] <- y[i] + alpha * x[i]`.
 ///
 /// With `alpha == 0` nothing is read or written, as in the reference BLAS. On a CPU with
@@ -447,6 +477,38 @@ mod avx512 {
                         _mm512_abs_pd(_mm512_maskz_loadu_pd($mask, x.add($at))),
                     )
                 };
+            }
+            reduce!(n, step, tail);
+            fold(s)
+        }
+    }
+
+    /// The sum of the squares `x[i] * x[i]` for `i < n`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX-512F, and `x` holds `n` readable numbers.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn sumsq(x: *const f64, n: usize) -> f64 {
+        // SAFETY: every load stays inside the `n` numbers or is masked to them.
+        unsafe {
+            let zero = _mm512_setzero_pd();
+            if n <= 8 {
+                let v = _mm512_maskz_loadu_pd(head(n), x);
+                return across(_mm512_mul_pd(v, v));
+            }
+            let mut s = [zero; 8];
+            macro_rules! step {
+                ($u:literal, $at:expr) => {{
+                    let v = _mm512_loadu_pd(x.add($at));
+                    s[$u] = _mm512_fmadd_pd(v, v, s[$u]);
+                }};
+            }
+            macro_rules! tail {
+                ($u:literal, $at:expr, $mask:expr) => {{
+                    let v = _mm512_maskz_loadu_pd($mask, x.add($at));
+                    s[$u] = _mm512_fmadd_pd(v, v, s[$u]);
+                }};
             }
             reduce!(n, step, tail);
             fold(s)

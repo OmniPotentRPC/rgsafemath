@@ -14,6 +14,8 @@
 #   PEER_CBLAS           entries "name|module|library|defines", one arm each; the defines
 #                        are those of arm_cblas.c, separated by commas
 #   PEER_CARGO_TARGET    Cargo target directory
+#   PEER_RUST_CRATES     features of rust/Cargo.toml, one Rust arm each; empty builds none
+#   PEER_RUST_VARIANTS   lines "suffix|rustflags", one set of Rust arms each
 set -euo pipefail
 
 OUT="${1:?usage: build.sh OUT}"
@@ -70,6 +72,21 @@ gcc "${CFLAGS[@]}" -DPEER_NAME='"loops-o3"' -shared "${HERE}/arm_loops.c" -lm -o
 gcc "${CFLAGS[@]}" -ffast-math -DPEER_NAME='"loops-fast"' -shared "${HERE}/arm_loops.c" -lm \
   -o "${OUT}/arm_loops-fast.so"
 ARMS+=("${OUT}/arm_loops-o3.so" "${OUT}/arm_loops-fast.so")
+
+# The Rust peers. Each crate is its own arm, so one that does not build leaves the others.
+while IFS='|' read -r suffix flags; do
+  for crate in ${PEER_RUST_CRATES:-}; do
+    target="${PEER_CARGO_TARGET}/rust${suffix:--base}"
+    if PEER_SUFFIX="${suffix}" PEER_RUSTFLAGS="${flags}" RUSTFLAGS="${flags} -C linker=gcc" \
+      CARGO_TARGET_DIR="${target}" cargo build --release --locked \
+      --manifest-path "${HERE}/rust/Cargo.toml" --no-default-features --features "${crate}"; then
+      cp "${target}/release/libpeer_rust.so" "${OUT}/arm_rust-${crate}${suffix}.so"
+      ARMS+=("${OUT}/arm_rust-${crate}${suffix}.so")
+    else
+      echo "skipped rust ${crate}${suffix}: the build failed" >&2
+    fi
+  done
+done <<<"${PEER_RUST_VARIANTS:-|}"
 
 for entry in ${PEER_CBLAS:-}; do
   IFS='|' read -r name module_name library defines <<<"${entry}"

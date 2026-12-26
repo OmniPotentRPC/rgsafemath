@@ -77,10 +77,46 @@ trap cleanup EXIT
 benchmarks/peers/build.sh "${WORK_DIR}/arms" 2>&1 | tee "${WORK_DIR}/out/build.log"
 mapfile -t ARMS <"${WORK_DIR}/arms/arms.txt"
 
-# The timed process stays on the first CPU of the allocation. Its sibling thread belongs to
-# this job and stays idle.
+# The timed process stays on one CPU of the allocation. A scheduler that counts hardware
+# threads as cores may give the two threads of a core to two jobs, so a CPU whose sibling
+# threads all belong to this allocation comes first. The table records which case held.
+expand_cpus() {
+  local part
+  for part in ${1//,/ }; do
+    if [[ "${part}" == *-* ]]; then
+      seq "${part%-*}" "${part#*-}"
+    else
+      echo "${part}"
+    fi
+  done
+}
 ALLOWED="$(taskset -cp $$ | sed 's/.*: //')"
-CORE="${ALLOWED%%[,-]*}"
+mapfile -t CPU_LIST < <(expand_cpus "${ALLOWED}")
+CORE="${CPU_LIST[0]}"
+CORE_OWNED="no"
+for cpu in "${CPU_LIST[@]}"; do
+  siblings="$(cat "/sys/devices/system/cpu/cpu${cpu}/topology/thread_siblings_list" 2>/dev/null || echo "${cpu}")"
+  owned="yes"
+  for other in $(expand_cpus "${siblings}"); do
+    [[ " ${CPU_LIST[*]} " == *" ${other} "* ]] || owned="no"
+  done
+  if [[ "${owned}" == "yes" ]]; then
+    CORE="${cpu}"
+    CORE_OWNED="yes"
+    break
+  fi
+done
+CORE_SIBLINGS="$(cat "/sys/devices/system/cpu/cpu${CORE}/topology/thread_siblings_list" 2>/dev/null || echo unknown)"
+
+# Largest memory use of the job so far, from the control group of this script.
+memory_peak() {
+  local dir
+  dir="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)"
+  while [[ "${dir}" != "/sys/fs/cgroup" && "${dir}" == /sys/fs/cgroup/* && ! -r "${dir}/memory.peak" ]]; do
+    dir="${dir%/*}"
+  done
+  cat "${dir}/memory.peak" 2>/dev/null || echo unknown
+}
 
 {
   echo "=== provenance ==="
@@ -93,6 +129,9 @@ CORE="${ALLOWED%%[,-]*}"
   echo "cpus_per_task : ${CPUS}"
   echo "allowed_cpus  : ${ALLOWED}"
   echo "timed_cpu     : ${CORE}"
+  echo "core_threads  : ${CORE_SIBLINGS}"
+  echo "core_owned    : ${CORE_OWNED}"
+  echo "build_mem_peak: $(memory_peak)"
   echo "threads       : ${THREADS}"
   echo "config_file   : ${CONFIG_FILE}"
   echo "peer_args     : ${PEER_ARGS:-}"
@@ -114,6 +153,7 @@ taskset -c "${CORE}" "${WORK_DIR}/arms/bench_peers" ${PEER_ARGS:-} "${ARMS[@]}" 
 
 {
   echo "load_end      : $(cut -d' ' -f1-3 /proc/loadavg)"
+  echo "job_mem_peak  : $(memory_peak)"
   echo "utc_end       : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } | tee -a "${WORK_DIR}/out/provenance.txt"
 

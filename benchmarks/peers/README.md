@@ -13,6 +13,7 @@ Rounds visit the peers in a new random order each time, so a change of the clock
 | `arm_cblas.c` | the name given with `-DPEER_NAME` | any library with CBLAS and 32-bit integers, such as OpenBLAS, BLIS, AOCL-BLAS and FlexiBLAS |
 | `arm_eigen.cpp` | `eigen-VERSION`, and `-stable` and `-blue` for the two guarded norms | Eigen with dynamic sizes |
 | `arm_loops.c` | `loops-o3`, `loops-fast` | loops written by hand, without and with `-ffast-math` |
+| `rust/arm_rust.rs` | `ndarray`, `matrixmultiply`, `faer`, `nalgebra`, and `rgsafemath-rust-plain`, `-comp` and `-exact` | Rust crates, one arm for each feature of `rust/Cargo.toml` |
 
 The tiers of this library are separate peers.
 The peer `rgsafemath-plain` holds the plain kernels.
@@ -21,6 +22,10 @@ The peer `rgsafemath-exact` holds the kernels that return the correctly rounded 
 The script `build.sh` builds the library twice.
 The peers without a suffix come from a build for the CPU of the host.
 Those that end in `-generic` come from a build for any x86-64 CPU, which picks its kernels when it runs.
+
+The Rust arms come once for each line of `PEER_RUST_VARIANTS`.
+The first line is the default build of a Rust program, and the peers of the second end in `-v3` and target `x86-64-v3`.
+A crate that does not compile leaves its own arm out and the job goes on.
 
 A new library needs one file that fills the `peer` structure of `peer.h` and exports `peer_get`.
 A kernel that the library lacks stays `NULL`, and the table has no row for it.
@@ -32,6 +37,7 @@ On a Slurm host with EESSI modules, from the root of the repository:
 ```bash
 cp benchmarks/peers/job-config.env.example benchmarks/peers/job-config.env
 cargo fetch --locked
+cargo fetch --locked --manifest-path benchmarks/peers/rust/Cargo.toml
 sbatch benchmarks/peers/job.sbatch benchmarks/peers/job-config.env
 ```
 
@@ -39,8 +45,9 @@ The job builds the arms on all its CPUs and pins the timed process to one of the
 Its results go to `OUTPUT_DIR/RUN_NAME-JOBID`.
 The file `peers.tsv` is the table.
 The file `provenance.txt` names the host, the commit, the compilers and the load.
+It also says whether every hardware thread of the timed core belongs to the job, as `core_owned`.
 The file `binaries.sha256` holds the digests of the driver and of every arm that ran.
-The job compiles without network access, so `cargo fetch` runs before it.
+The job compiles without network access, so the two `cargo fetch` lines run before it.
 
 ## Table
 
@@ -58,6 +65,10 @@ The job compiles without network access, so `cargo fetch` runs before it.
 
 A line that starts with `#` names a peer and its build.
 Such a line also records a peer that left a kernel because one call took longer than the cap.
+On x86-64 a `# probe` line precedes each kernel and ends the table.
+Its `cycle_ns` is the length of one cycle of the core, from a chain of dependent integer multiplies of three cycles each, and `median_ns / cycle_ns` gives a row in cycles.
+Its `fma_per_cycle` counts the fused multiply-adds that the core completes in one cycle.
+A core with two multiply-add units and an idle sibling thread gives 2, and a lower figure says that something else computed on the core while the rows below it ran.
 All matrices are column-major.
 The operands are drawn evenly from (-1, 1).
 The kernel `potrf` copies its matrix before each call, so its rows include the copy.

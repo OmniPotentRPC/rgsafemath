@@ -1,0 +1,920 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
+//! AVX-512 kernels of the plain matrix product.
+//!
+//! A product is cut into tiles of at most 24 rows and 8 columns of `C`. A tile keeps its
+//! entries in registers for the whole sum over `k`: one register of eight rows for each
+//! third of a column, so a full tile runs 24 chains of fused multiply-adds side by side.
+//! Each step over `k` loads three registers of `A`, broadcasts eight numbers of `B` and
+//! issues 24 multiply-adds, which is 12 cycles on a core with two multiply-add units.
+//!
+//! A core with two such units of latency four needs eight chains to keep both busy. The
+//! tiles with fewer than eight registers of `C` reach that count by dealing the steps over
+//! `k` between several sets of registers, which are added at the end.
+//!
+//! Operands above a size bound are first copied into panels: `A` in panels of 24 rows and
+//! `B` in panels of 8 columns, each stored in the order in which the tiles read them. The
+//! same tile kernels read packed and unpacked operands, because they take the strides of
+//! `A` and `B` as arguments.
+
+// The tile macros expand literal indices, such as `8 * 0` and `0 * a_step`.
+#![allow(clippy::identity_op, clippy::erasing_op)]
+
+use core::arch::asm;
+use core::arch::x86_64::{
+    __m512d, __mmask8, _MM_HINT_T0, _mm_prefetch, _mm512_add_pd, _mm512_fmadd_pd, _mm512_loadu_pd,
+    _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set1_pd, _mm512_setzero_pd,
+    _mm512_shuffle_f64x2, _mm512_storeu_pd, _mm512_unpackhi_pd, _mm512_unpacklo_pd,
+};
+
+use super::buffers::{Buffers, with_buffers};
+use super::{GemmTuning, View};
+
+/// How a tile combines its sum of products `P` with the entries of `C`.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Update {
+    /// `C <- alpha * P`. The old entries of `C` are not read.
+    Store,
+    /// `C <- C + alpha * P`.
+    Add,
+    /// `C <- beta * C + alpha * P`.
+    Scale,
+}
+
+/// A tile kernel.
+///
+/// The arguments are `k`, the address `a` and the column step of `A`, the address `b`, the
+/// column step and the row step of `B`, the address `c` and the leading dimension of `C`,
+/// the row count, `alpha`, `beta` and the update. Entry `(i, p)` of `A` is at
+/// `a + i + p * a_step`, entry `(p, j)` of `B` at `b + p * b_step + j * b_col` and entry
+/// `(i, j)` of `C` at `c + i + j * ldc`. The kernel sets
+/// `C[i, j] <- update(sum over p < k of A[i, p] * B[p, j])` for `i < rows` and for the
+/// columns `j` of its width.
+///
+/// # Safety
+///
+/// The CPU has AVX-512F. `k >= 1`. For a kernel with `V` registers of rows, `rows` is above
+/// `8 * (V - 1)` and at most `8 * V`. Every entry named above is readable, the entries of
+/// `C` are writable, and `C` overlaps neither `A` nor `B`.
+type Tile = unsafe fn(
+    usize,
+    *const f64,
+    isize,
+    *const f64,
+    isize,
+    isize,
+    *mut f64,
+    isize,
+    usize,
+    f64,
+    f64,
+    Update,
+);
+
+/// The mask of the rows of register `v` among the first `rows` rows.
+#[inline(always)]
+fn row_mask(rows: usize, v: usize) -> __mmask8 {
+    let live = rows.saturating_sub(8 * v).min(8);
+    ((1u16 << live) - 1) as u8
+}
+
+macro_rules! tile_masks {
+    ($rows:expr, [$($v:literal)+]) => {
+        [$(row_mask($rows, $v)),+]
+    };
+}
+
+macro_rules! tile_prefetch_column {
+    ($cj:expr, $rows:expr, [$($v:literal)+]) => {{
+        let cj = $cj.cast::<i8>();
+        $( _mm_prefetch::<_MM_HINT_T0>(cj.wrapping_add(64 * $v)); )+
+        _mm_prefetch::<_MM_HINT_T0>(cj.wrapping_add(8 * $rows - 1));
+    }};
+}
+
+macro_rules! tile_prefetch {
+    ($c:ident, $ldc:ident, $rows:expr, $list:tt, [$($j:literal)+]) => {
+        $( tile_prefetch_column!($c.wrapping_offset($j * $ldc), $rows, $list); )+
+    };
+}
+
+macro_rules! tile_load {
+    ($ap:ident, $mask:ident, [$($v:literal)+]) => {
+        [$(_mm512_maskz_loadu_pd($mask[$v], $ap.wrapping_add(8 * $v))),+]
+    };
+}
+
+macro_rules! tile_column {
+    ($acc:ident, $u:literal, $av:ident, $bj:expr, $j:literal, [$($v:literal)+]) => {{
+        let bj = $bj;
+        $( $acc[$u][$j][$v] = _mm512_fmadd_pd($av[$v], bj, $acc[$u][$j][$v]); )+
+    }};
+}
+
+/// One step over `k` into the set `$u` of registers.
+macro_rules! tile_step {
+    ($acc:ident, $u:literal, $ap:expr, $bp:expr, $b_col:ident, $mask:ident, $list:tt,
+     [$($j:literal)+]) => {{
+        let ap = $ap;
+        let bp = $bp;
+        let av = tile_load!(ap, $mask, $list);
+        $(
+            tile_column!(
+                $acc, $u, av, _mm512_set1_pd(*bp.wrapping_offset($j * $b_col)), $j, $list
+            );
+        )+
+    }};
+}
+
+macro_rules! tile_fold_column {
+    ($acc:ident, $f:literal, $j:literal, [$($v:literal)+]) => {
+        $( $acc[0][$j][$v] = _mm512_add_pd($acc[0][$j][$v], $acc[$f][$j][$v]); )+
+    };
+}
+
+/// Adds the set `$f` of registers to the first set.
+macro_rules! tile_fold {
+    ($acc:ident, $f:literal, $list:tt, [$($j:literal)+]) => {
+        $( tile_fold_column!($acc, $f, $j, $list); )+
+    };
+}
+
+macro_rules! tile_out_column {
+    (store, $acc:ident, $cj:expr, $mask:ident, $va:ident, $vb:ident, $j:literal,
+     [$($v:literal)+]) => {{
+        let cj = $cj;
+        $(
+            _mm512_mask_storeu_pd(
+                cj.wrapping_add(8 * $v),
+                $mask[$v],
+                _mm512_mul_pd($va, $acc[0][$j][$v]),
+            );
+        )+
+    }};
+    (add, $acc:ident, $cj:expr, $mask:ident, $va:ident, $vb:ident, $j:literal,
+     [$($v:literal)+]) => {{
+        let cj = $cj;
+        $(
+            let old = _mm512_maskz_loadu_pd($mask[$v], cj.wrapping_add(8 * $v));
+            _mm512_mask_storeu_pd(
+                cj.wrapping_add(8 * $v),
+                $mask[$v],
+                _mm512_fmadd_pd($va, $acc[0][$j][$v], old),
+            );
+        )+
+    }};
+    (scale, $acc:ident, $cj:expr, $mask:ident, $va:ident, $vb:ident, $j:literal,
+     [$($v:literal)+]) => {{
+        let cj = $cj;
+        $(
+            let old = _mm512_maskz_loadu_pd($mask[$v], cj.wrapping_add(8 * $v));
+            let part = _mm512_mul_pd($va, $acc[0][$j][$v]);
+            _mm512_mask_storeu_pd(
+                cj.wrapping_add(8 * $v),
+                $mask[$v],
+                _mm512_fmadd_pd($vb, old, part),
+            );
+        )+
+    }};
+}
+
+macro_rules! tile_out {
+    ($mode:ident, $acc:ident, $c:ident, $ldc:ident, $mask:ident, $va:ident, $vb:ident,
+     $list:tt, [$($j:literal)+]) => {
+        $(
+            tile_out_column!(
+                $mode, $acc, $c.wrapping_offset($j * $ldc), $mask, $va, $vb, $j, $list
+            );
+        )+
+    };
+}
+
+/// Combines the first set of registers with `C`.
+macro_rules! tile_finish {
+    ($acc:ident, $c:ident, $ldc:ident, $mask:ident, $alpha:ident, $beta:ident, $update:ident,
+     $list:tt, $cols:tt) => {{
+        let va = _mm512_set1_pd($alpha);
+        let vb = _mm512_set1_pd($beta);
+        match $update {
+            Update::Store => {
+                tile_out!(store, $acc, $c, $ldc, $mask, va, vb, $list, $cols);
+            }
+            Update::Add => {
+                tile_out!(add, $acc, $c, $ldc, $mask, va, vb, $list, $cols);
+            }
+            Update::Scale => {
+                tile_out!(scale, $acc, $c, $ldc, $mask, va, vb, $list, $cols);
+            }
+        }
+    }};
+}
+
+/// A tile kernel with `$nv` registers of rows, `$nn` columns and `$ns` sets of registers.
+///
+/// `$list` holds the indices below `$nv`, `$cols` those below `$nn`, the first bracket
+/// after `$ns` those below `$ns` and the last bracket those from 1 below `$ns`.
+macro_rules! tile {
+    ($name:ident, $nv:literal, $list:tt, $nn:literal, $cols:tt, $ns:literal,
+     [$($u:literal)+], [$($f:literal)*]) => {
+        #[target_feature(enable = "avx512f")]
+        unsafe fn $name(
+            k: usize,
+            a: *const f64,
+            a_step: isize,
+            b: *const f64,
+            b_col: isize,
+            b_step: isize,
+            c: *mut f64,
+            ldc: isize,
+            rows: usize,
+            alpha: f64,
+            beta: f64,
+            update: Update,
+        ) {
+            // SAFETY: the caller upholds the contract of `Tile`, so every load and store
+            // below stays on entries of the three matrices or is masked off.
+            unsafe {
+                let mask = tile_masks!(rows, $list);
+                tile_prefetch!(c, ldc, rows, $list, $cols);
+                let mut acc = [[[_mm512_setzero_pd(); $nv]; $nn]; $ns];
+                let mut ap = a;
+                let mut bp = b;
+                let mut left = k;
+                while left >= $ns {
+                    $(
+                        tile_step!(
+                            acc,
+                            $u,
+                            ap.wrapping_offset($u * a_step),
+                            bp.wrapping_offset($u * b_step),
+                            b_col,
+                            mask,
+                            $list,
+                            $cols
+                        );
+                    )+
+                    ap = ap.wrapping_offset($ns * a_step);
+                    bp = bp.wrapping_offset($ns * b_step);
+                    left -= $ns;
+                }
+                while left > 0 {
+                    tile_step!(acc, 0, ap, bp, b_col, mask, $list, $cols);
+                    ap = ap.wrapping_offset(a_step);
+                    bp = bp.wrapping_offset(b_step);
+                    left -= 1;
+                }
+                $( tile_fold!(acc, $f, $list, $cols); )*
+                tile_finish!(acc, c, ldc, mask, alpha, beta, update, $list, $cols);
+            }
+        }
+    };
+}
+
+tile!(tile_3x8, 3, [0 1 2], 8, [0 1 2 3 4 5 6 7], 1, [0], []);
+tile!(tile_2x8, 2, [0 1], 8, [0 1 2 3 4 5 6 7], 1, [0], []);
+tile!(tile_1x8, 1, [0], 8, [0 1 2 3 4 5 6 7], 1, [0], []);
+tile!(tile_3x4, 3, [0 1 2], 4, [0 1 2 3], 1, [0], []);
+tile!(tile_2x4, 2, [0 1], 4, [0 1 2 3], 1, [0], []);
+tile!(tile_1x4, 1, [0], 4, [0 1 2 3], 2, [0 1], [1]);
+tile!(tile_3x2, 3, [0 1 2], 2, [0 1], 2, [0 1], [1]);
+tile!(tile_2x2, 2, [0 1], 2, [0 1], 2, [0 1], [1]);
+tile!(tile_1x2, 1, [0], 2, [0 1], 4, [0 1 2 3], [1 2 3]);
+tile!(tile_3x1, 3, [0 1 2], 1, [0], 4, [0 1 2 3], [1 2 3]);
+tile!(tile_2x1, 2, [0 1], 1, [0], 4, [0 1 2 3], [1 2 3]);
+tile!(tile_1x1, 1, [0], 1, [0], 8, [0 1 2 3 4 5 6 7], [1 2 3 4 5 6 7]);
+
+/// The tile of 24 rows and 8 columns with the sum over `k` in assembly.
+///
+/// The registers `zmm8` to `zmm31` hold `C`, three for each column. `zmm0` to `zmm2` hold
+/// the column of `A` and `zmm3` the number of `B`, so no multiply-add reads memory and a
+/// step over `k` issues 11 loads for 24 multiply-adds.
+///
+/// # Safety
+///
+/// As for [`Tile`], with `rows == 24`.
+#[target_feature(enable = "avx512f")]
+unsafe fn tile_3x8_asm(
+    k: usize,
+    a: *const f64,
+    a_step: isize,
+    b: *const f64,
+    b_col: isize,
+    b_step: isize,
+    c: *mut f64,
+    ldc: isize,
+    rows: usize,
+    alpha: f64,
+    beta: f64,
+    update: Update,
+) {
+    debug_assert!(rows == 24 && k >= 1);
+    // SAFETY: the caller upholds the contract of `Tile` with 24 rows. The assembly reads
+    // the 24 rows of `k` columns of `A` and the 8 columns of `k` rows of `B`, and writes
+    // registers only.
+    unsafe {
+        let mask = [0xff_u8; 3];
+        tile_prefetch!(c, ldc, rows, [0 1 2], [0 1 2 3 4 5 6 7]);
+        let (c00, c01, c02, c10, c11, c12, c20, c21, c22, c30, c31, c32): (
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+        );
+        let (c40, c41, c42, c50, c51, c52, c60, c61, c62, c70, c71, c72): (
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+            __m512d,
+        );
+        asm!(
+            "vpxorq zmm8, zmm8, zmm8",
+            "vpxorq zmm9, zmm9, zmm9",
+            "vpxorq zmm10, zmm10, zmm10",
+            "vpxorq zmm11, zmm11, zmm11",
+            "vpxorq zmm12, zmm12, zmm12",
+            "vpxorq zmm13, zmm13, zmm13",
+            "vpxorq zmm14, zmm14, zmm14",
+            "vpxorq zmm15, zmm15, zmm15",
+            "vpxorq zmm16, zmm16, zmm16",
+            "vpxorq zmm17, zmm17, zmm17",
+            "vpxorq zmm18, zmm18, zmm18",
+            "vpxorq zmm19, zmm19, zmm19",
+            "vpxorq zmm20, zmm20, zmm20",
+            "vpxorq zmm21, zmm21, zmm21",
+            "vpxorq zmm22, zmm22, zmm22",
+            "vpxorq zmm23, zmm23, zmm23",
+            "vpxorq zmm24, zmm24, zmm24",
+            "vpxorq zmm25, zmm25, zmm25",
+            "vpxorq zmm26, zmm26, zmm26",
+            "vpxorq zmm27, zmm27, zmm27",
+            "vpxorq zmm28, zmm28, zmm28",
+            "vpxorq zmm29, zmm29, zmm29",
+            "vpxorq zmm30, zmm30, zmm30",
+            "vpxorq zmm31, zmm31, zmm31",
+            "2:",
+            "vmovupd zmm0, zmmword ptr [{a}]",
+            "vmovupd zmm1, zmmword ptr [{a} + 64]",
+            "vmovupd zmm2, zmmword ptr [{a} + 128]",
+            "vbroadcastsd zmm3, qword ptr [{b}]",
+            "vfmadd231pd zmm8, zmm0, zmm3",
+            "vfmadd231pd zmm9, zmm1, zmm3",
+            "vfmadd231pd zmm10, zmm2, zmm3",
+            "vbroadcastsd zmm3, qword ptr [{b} + {bs}]",
+            "vfmadd231pd zmm11, zmm0, zmm3",
+            "vfmadd231pd zmm12, zmm1, zmm3",
+            "vfmadd231pd zmm13, zmm2, zmm3",
+            "vbroadcastsd zmm3, qword ptr [{b} + 2*{bs}]",
+            "vfmadd231pd zmm14, zmm0, zmm3",
+            "vfmadd231pd zmm15, zmm1, zmm3",
+            "vfmadd231pd zmm16, zmm2, zmm3",
+            "vbroadcastsd zmm3, qword ptr [{b} + {bs3}]",
+            "vfmadd231pd zmm17, zmm0, zmm3",
+            "vfmadd231pd zmm18, zmm1, zmm3",
+            "vfmadd231pd zmm19, zmm2, zmm3",
+            "vbroadcastsd zmm3, qword ptr [{b} + 4*{bs}]",
+            "vfmadd231pd zmm20, zmm0, zmm3",
+            "vfmadd231pd zmm21, zmm1, zmm3",
+            "vfmadd231pd zmm22, zmm2, zmm3",
+            "vbroadcastsd zmm3, qword ptr [{b} + {bs5}]",
+            "vfmadd231pd zmm23, zmm0, zmm3",
+            "vfmadd231pd zmm24, zmm1, zmm3",
+            "vfmadd231pd zmm25, zmm2, zmm3",
+            "vbroadcastsd zmm3, qword ptr [{b} + 2*{bs3}]",
+            "vfmadd231pd zmm26, zmm0, zmm3",
+            "vfmadd231pd zmm27, zmm1, zmm3",
+            "vfmadd231pd zmm28, zmm2, zmm3",
+            "vbroadcastsd zmm3, qword ptr [{b} + {bs7}]",
+            "vfmadd231pd zmm29, zmm0, zmm3",
+            "vfmadd231pd zmm30, zmm1, zmm3",
+            "vfmadd231pd zmm31, zmm2, zmm3",
+            "add {a}, {a_step}",
+            "add {b}, {b_step}",
+            "dec {k}",
+            "jnz 2b",
+            a = inout(reg) a => _,
+            b = inout(reg) b => _,
+            k = inout(reg) k => _,
+            a_step = in(reg) a_step * 8,
+            b_step = in(reg) b_step * 8,
+            bs = in(reg) b_col * 8,
+            bs3 = in(reg) b_col * 24,
+            bs5 = in(reg) b_col * 40,
+            bs7 = in(reg) b_col * 56,
+            out("zmm0") _,
+            out("zmm1") _,
+            out("zmm2") _,
+            out("zmm3") _,
+            out("zmm8") c00,
+            out("zmm9") c01,
+            out("zmm10") c02,
+            out("zmm11") c10,
+            out("zmm12") c11,
+            out("zmm13") c12,
+            out("zmm14") c20,
+            out("zmm15") c21,
+            out("zmm16") c22,
+            out("zmm17") c30,
+            out("zmm18") c31,
+            out("zmm19") c32,
+            out("zmm20") c40,
+            out("zmm21") c41,
+            out("zmm22") c42,
+            out("zmm23") c50,
+            out("zmm24") c51,
+            out("zmm25") c52,
+            out("zmm26") c60,
+            out("zmm27") c61,
+            out("zmm28") c62,
+            out("zmm29") c70,
+            out("zmm30") c71,
+            out("zmm31") c72,
+            options(nostack, readonly),
+        );
+        let acc = [[
+            [c00, c01, c02],
+            [c10, c11, c12],
+            [c20, c21, c22],
+            [c30, c31, c32],
+            [c40, c41, c42],
+            [c50, c51, c52],
+            [c60, c61, c62],
+            [c70, c71, c72],
+        ]];
+        tile_finish!(
+            acc,
+            c,
+            ldc,
+            mask,
+            alpha,
+            beta,
+            update,
+            [0 1 2],
+            [0 1 2 3 4 5 6 7]
+        );
+    }
+}
+
+/// The kernels by registers of rows, then by columns 1, 2, 4 and 8.
+static TILES: [[Tile; 4]; 3] = [
+    [tile_1x1, tile_1x2, tile_1x4, tile_1x8],
+    [tile_2x1, tile_2x2, tile_2x4, tile_2x8],
+    [tile_3x1, tile_3x2, tile_3x4, tile_3x8],
+];
+
+/// The width of the widest tile within `left` columns, and its place in a row of `TILES`.
+#[inline(always)]
+fn widest(left: usize) -> (usize, usize) {
+    if left >= 8 {
+        (8, 3)
+    } else if left >= 4 {
+        (4, 2)
+    } else if left >= 2 {
+        (2, 1)
+    } else {
+        (1, 0)
+    }
+}
+
+/// The kernel for a tile of `rows` rows and the width of place `slot`.
+#[inline(always)]
+fn pick(rows: usize, slot: usize, asm: bool) -> Tile {
+    if asm && rows == 24 && slot == 3 {
+        tile_3x8_asm
+    } else {
+        TILES[rows.div_ceil(8) - 1][slot]
+    }
+}
+
+/// Writes `dst[q * dst_step + r] = src[r * src_step + q]` for `r < 8` and `q < nq`, with
+/// zero in place of the rows `r >= live`.
+///
+/// The eight runs of `src` are transposed eight columns at a time.
+///
+/// # Safety
+///
+/// The CPU has AVX-512F. The `nq` numbers of each of the first `live` runs are readable,
+/// and the 8 numbers at each of the `nq` places of `dst` are writable.
+#[target_feature(enable = "avx512f")]
+unsafe fn transpose8(
+    src: *const f64,
+    src_step: isize,
+    live: usize,
+    nq: usize,
+    dst: *mut f64,
+    dst_step: usize,
+) {
+    // SAFETY: the loads are masked to the `nq` numbers of a live run, and the stores go to
+    // the places of `dst` that the caller names.
+    unsafe {
+        let zero = _mm512_setzero_pd();
+        let mut q = 0;
+        while q < nq {
+            let width = (nq - q).min(8);
+            let run = row_mask(width, 0);
+            let mut rows = [zero; 8];
+            for (r, row) in rows.iter_mut().enumerate().take(live) {
+                let at = src.wrapping_offset(r as isize * src_step).wrapping_add(q);
+                *row = _mm512_maskz_loadu_pd(run, at);
+            }
+            let t0 = _mm512_unpacklo_pd(rows[0], rows[1]);
+            let t1 = _mm512_unpackhi_pd(rows[0], rows[1]);
+            let t2 = _mm512_unpacklo_pd(rows[2], rows[3]);
+            let t3 = _mm512_unpackhi_pd(rows[2], rows[3]);
+            let t4 = _mm512_unpacklo_pd(rows[4], rows[5]);
+            let t5 = _mm512_unpackhi_pd(rows[4], rows[5]);
+            let t6 = _mm512_unpacklo_pd(rows[6], rows[7]);
+            let t7 = _mm512_unpackhi_pd(rows[6], rows[7]);
+            let u0 = _mm512_shuffle_f64x2::<0x88>(t0, t2);
+            let u1 = _mm512_shuffle_f64x2::<0xdd>(t0, t2);
+            let u2 = _mm512_shuffle_f64x2::<0x88>(t1, t3);
+            let u3 = _mm512_shuffle_f64x2::<0xdd>(t1, t3);
+            let u4 = _mm512_shuffle_f64x2::<0x88>(t4, t6);
+            let u5 = _mm512_shuffle_f64x2::<0xdd>(t4, t6);
+            let u6 = _mm512_shuffle_f64x2::<0x88>(t5, t7);
+            let u7 = _mm512_shuffle_f64x2::<0xdd>(t5, t7);
+            let columns = [
+                _mm512_shuffle_f64x2::<0x88>(u0, u4),
+                _mm512_shuffle_f64x2::<0x88>(u2, u6),
+                _mm512_shuffle_f64x2::<0x88>(u1, u5),
+                _mm512_shuffle_f64x2::<0x88>(u3, u7),
+                _mm512_shuffle_f64x2::<0xdd>(u0, u4),
+                _mm512_shuffle_f64x2::<0xdd>(u2, u6),
+                _mm512_shuffle_f64x2::<0xdd>(u1, u5),
+                _mm512_shuffle_f64x2::<0xdd>(u3, u7),
+            ];
+            for (x, column) in columns.iter().enumerate().take(width) {
+                _mm512_storeu_pd(dst.add((q + x) * dst_step), *column);
+            }
+            q += width;
+        }
+    }
+}
+
+/// Copies the rows `i0 .. i0 + mc` and the columns `p0 .. p0 + kc` of `a` to `dst` in
+/// panels of 24 rows.
+///
+/// Panel `r` keeps entry `(24 r + i, p)` of the block at `r * 24 * kc + p * 24 + i`, and
+/// zero for the rows past the block.
+///
+/// # Safety
+///
+/// The CPU has AVX-512F. The block of `a` is readable, and `dst` has room for
+/// `mc.div_ceil(24) * 24 * kc` numbers.
+#[target_feature(enable = "avx512f")]
+unsafe fn pack_a(a: View, i0: usize, mc: usize, p0: usize, kc: usize, dst: *mut f64) {
+    let panels = mc.div_ceil(24);
+    // SAFETY: every load is masked to the rows of the block, and every store is inside the
+    // `panels * 24 * kc` numbers of `dst`.
+    unsafe {
+        if a.rs == 1 {
+            // The columns are contiguous: one pass down each column.
+            for p in 0..kc {
+                let src = a.at(i0, p0 + p);
+                let mut i = 0;
+                for r in 0..panels {
+                    let out = dst.add(r * 24 * kc + p * 24);
+                    let rows = (mc - i).min(24);
+                    if rows == 24 {
+                        _mm512_storeu_pd(out, _mm512_loadu_pd(src.wrapping_add(i)));
+                        _mm512_storeu_pd(out.add(8), _mm512_loadu_pd(src.wrapping_add(i + 8)));
+                        _mm512_storeu_pd(out.add(16), _mm512_loadu_pd(src.wrapping_add(i + 16)));
+                    } else {
+                        for v in 0..3 {
+                            let part = _mm512_maskz_loadu_pd(
+                                row_mask(rows, v),
+                                src.wrapping_add(i + 8 * v),
+                            );
+                            _mm512_storeu_pd(out.add(8 * v), part);
+                        }
+                    }
+                    i += rows;
+                }
+            }
+        } else if a.cs == 1 {
+            // The rows are contiguous: eight rows at a time are transposed.
+            for r in 0..panels {
+                for v in 0..3 {
+                    let row = 24 * r + 8 * v;
+                    let live = mc.saturating_sub(row).min(8);
+                    transpose8(
+                        a.at(i0 + row, p0),
+                        a.rs,
+                        live,
+                        kc,
+                        dst.add(r * 24 * kc + 8 * v),
+                        24,
+                    );
+                }
+            }
+        } else {
+            for r in 0..panels {
+                for p in 0..kc {
+                    for i in 0..24 {
+                        let row = 24 * r + i;
+                        let value = if row < mc {
+                            *a.at(i0 + row, p0 + p)
+                        } else {
+                            0.0
+                        };
+                        *dst.add(r * 24 * kc + p * 24 + i) = value;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Copies the rows `p0 .. p0 + kc` and the columns `j0 .. j0 + nc` of `b` to `dst` in
+/// panels of 8 columns.
+///
+/// Panel `g` keeps entry `(p, 8 g + j)` of the block at `g * kc * 8 + p * 8 + j`, and zero
+/// for the columns past the block.
+///
+/// # Safety
+///
+/// The CPU has AVX-512F. The block of `b` is readable, and `dst` has room for
+/// `nc.div_ceil(8) * 8 * kc` numbers.
+#[target_feature(enable = "avx512f")]
+unsafe fn pack_b(b: View, p0: usize, kc: usize, j0: usize, nc: usize, dst: *mut f64) {
+    let panels = nc.div_ceil(8);
+    // SAFETY: every load is masked to the columns of the block, and every store is inside
+    // the `panels * 8 * kc` numbers of `dst`.
+    unsafe {
+        if b.rs == 1 {
+            // The columns are contiguous: eight columns at a time are transposed.
+            for g in 0..panels {
+                let live = (nc - 8 * g).min(8);
+                transpose8(b.at(p0, j0 + 8 * g), b.cs, live, kc, dst.add(g * kc * 8), 8);
+            }
+        } else if b.cs == 1 {
+            // The rows are contiguous: one pass along each row.
+            for p in 0..kc {
+                let src = b.at(p0 + p, j0);
+                for g in 0..panels {
+                    let live = (nc - 8 * g).min(8);
+                    let part = _mm512_maskz_loadu_pd(row_mask(live, 0), src.wrapping_add(8 * g));
+                    _mm512_storeu_pd(dst.add(g * kc * 8 + p * 8), part);
+                }
+            }
+        } else {
+            for g in 0..panels {
+                for p in 0..kc {
+                    for j in 0..8 {
+                        let col = 8 * g + j;
+                        let value = if col < nc {
+                            *b.at(p0 + p, j0 + col)
+                        } else {
+                            0.0
+                        };
+                        *dst.add(g * kc * 8 + p * 8 + j) = value;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The product of operands where they lie. The columns of `a` are contiguous.
+///
+/// # Safety
+///
+/// As for [`gemm`], with `a.rs == 1`.
+#[target_feature(enable = "avx512f")]
+unsafe fn unpacked(
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: View,
+    b: View,
+    beta: f64,
+    c: *mut f64,
+    ldc: isize,
+    update: Update,
+    asm: bool,
+) {
+    let mut j = 0;
+    while j < n {
+        let (width, slot) = widest(n - j);
+        let bj = b.at(0, j);
+        let cj = c.wrapping_offset(j as isize * ldc);
+        let mut i = 0;
+        while i < m {
+            let rows = (m - i).min(24);
+            // SAFETY: the tile covers rows `i .. i + rows` and columns `j .. j + width`,
+            // which lie inside the three matrices.
+            unsafe {
+                pick(rows, slot, asm)(
+                    k,
+                    a.at(i, 0),
+                    a.cs,
+                    bj,
+                    b.cs,
+                    b.rs,
+                    cj.wrapping_add(i),
+                    ldc,
+                    rows,
+                    alpha,
+                    beta,
+                    update,
+                );
+            }
+            i += rows;
+        }
+        j += width;
+    }
+}
+
+/// The product of a packed block of `A` with `mc` rows and a packed block of `B` with `nc`
+/// columns, both with `kc` columns of `A`.
+///
+/// # Safety
+///
+/// The CPU has AVX-512F. `ap` and `bp` hold the panels that [`pack_a`] and [`pack_b`]
+/// write for these sizes, and the `mc` by `nc` matrix at `c` is writable.
+#[target_feature(enable = "avx512f")]
+unsafe fn macro_kernel(
+    mc: usize,
+    nc: usize,
+    kc: usize,
+    alpha: f64,
+    ap: *const f64,
+    bp: *const f64,
+    beta: f64,
+    c: *mut f64,
+    ldc: isize,
+    update: Update,
+    asm: bool,
+) {
+    let mut jr = 0;
+    while jr < nc {
+        let cols = (nc - jr).min(8);
+        // SAFETY: panel `jr / 8` of `B` lies inside the packed block.
+        let panel_b = unsafe { bp.add(jr / 8 * kc * 8) };
+        let mut j0 = 0;
+        while j0 < cols {
+            let (width, slot) = widest(cols - j0);
+            let cj = c.wrapping_offset((jr + j0) as isize * ldc);
+            let mut ir = 0;
+            while ir < mc {
+                let rows = (mc - ir).min(24);
+                // SAFETY: panel `ir / 24` of `A` lies inside the packed block, and the tile
+                // covers rows `ir .. ir + rows` and columns `jr + j0 .. jr + j0 + width`.
+                unsafe {
+                    pick(rows, slot, asm)(
+                        kc,
+                        ap.add(ir / 24 * kc * 24),
+                        24,
+                        panel_b.add(j0),
+                        1,
+                        8,
+                        cj.wrapping_add(ir),
+                        ldc,
+                        rows,
+                        alpha,
+                        beta,
+                        update,
+                    );
+                }
+                ir += rows;
+            }
+            j0 += width;
+        }
+        jr += 8;
+    }
+}
+
+/// The common length of the fewest blocks of at most `cap` that cover `len`, rounded up to
+/// a multiple of `unit`. `cap` is a multiple of `unit`.
+fn balanced(len: usize, cap: usize, unit: usize) -> usize {
+    let blocks = len.div_ceil(cap);
+    (len.div_ceil(blocks).div_ceil(unit) * unit).min(cap)
+}
+
+/// The product through packed blocks.
+///
+/// # Safety
+///
+/// As for [`gemm`].
+#[target_feature(enable = "avx512f")]
+unsafe fn packed(
+    tuning: &GemmTuning,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: View,
+    b: View,
+    beta: f64,
+    c: *mut f64,
+    ldc: isize,
+    update: Update,
+    buffers: &mut Buffers,
+) {
+    let kb = balanced(k, tuning.kc, 1);
+    let mb = balanced(m, tuning.mc, 24);
+    let nb = balanced(n, tuning.nc, 8);
+    let (ap, bp) = buffers.ensure(mb * kb, nb * kb);
+    let mut jc = 0;
+    while jc < n {
+        let nc = (n - jc).min(nb);
+        let mut pc = 0;
+        while pc < k {
+            let kc = (k - pc).min(kb);
+            // The first pass over `k` applies `beta`. The later ones add to its result.
+            let (pass_update, pass_beta) = if pc == 0 {
+                (update, beta)
+            } else {
+                (Update::Add, 1.0)
+            };
+            // SAFETY: the block of `b` lies inside the matrix, and `bp` has room for
+            // `nb * kb` numbers, where `nb` is a multiple of 8.
+            unsafe { pack_b(b, pc, kc, jc, nc, bp) };
+            let mut ic = 0;
+            while ic < m {
+                let mc = (m - ic).min(mb);
+                // SAFETY: the block of `a` lies inside the matrix, `ap` has room for
+                // `mb * kb` numbers, where `mb` is a multiple of 24, and the block of `c`
+                // lies inside the matrix.
+                unsafe {
+                    pack_a(a, ic, mc, pc, kc, ap);
+                    macro_kernel(
+                        mc,
+                        nc,
+                        kc,
+                        alpha,
+                        ap,
+                        bp,
+                        pass_beta,
+                        c.wrapping_offset(ic as isize + jc as isize * ldc),
+                        ldc,
+                        pass_update,
+                        tuning.asm,
+                    );
+                }
+                ic += mc;
+            }
+            pc += kc;
+        }
+        jc += nc;
+    }
+}
+
+/// `C <- alpha * A * B + beta * C` with AVX-512.
+///
+/// # Safety
+///
+/// The CPU has AVX-512F. `m`, `n` and `k` are at least 1. The `m` by `k` view `a` and the
+/// `k` by `n` view `b` are readable. The `m` by `n` matrix at `c` with leading dimension
+/// `ldc` is writable and overlaps neither. `tuning` is normalized.
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn gemm(
+    tuning: &GemmTuning,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    a: View,
+    b: View,
+    beta: f64,
+    c: *mut f64,
+    ldc: isize,
+) {
+    let update = if beta == 0.0 {
+        Update::Store
+    } else if beta == 1.0 {
+        Update::Add
+    } else {
+        Update::Scale
+    };
+    let small = a.rs == 1
+        && m.saturating_mul(k) <= tuning.unpacked
+        && k.saturating_mul(n) <= tuning.unpacked;
+    // SAFETY: the caller upholds the contract above, which is that of both paths.
+    unsafe {
+        if small {
+            unpacked(m, n, k, alpha, a, b, beta, c, ldc, update, tuning.asm);
+        } else {
+            with_buffers(|buffers| {
+                packed(tuning, m, n, k, alpha, a, b, beta, c, ldc, update, buffers);
+            });
+        }
+    }
+}

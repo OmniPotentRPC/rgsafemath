@@ -1,0 +1,543 @@
+// MIT License
+// Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+
+//! Plain level 1 kernels: sums over vectors and updates of vectors.
+//!
+//! A sum runs in several partial sums side by side, so a core adds or multiply-adds at the
+//! rate of its units and not at the rate of one chain. The last numbers of a vector go
+//! through one masked operation in place of a loop. The partial sums depend on the length
+//! alone, never on an address.
+
+/// Partial sums of the kernels without instruction-set extensions.
+const LANES: usize = 8;
+
+/// The sum of eight partial sums, in a fixed tree.
+#[inline(always)]
+fn fold(acc: [f64; LANES]) -> f64 {
+    ((acc[0] + acc[4]) + (acc[2] + acc[6])) + ((acc[1] + acc[5]) + (acc[3] + acc[7]))
+}
+
+fn dot_portable(x: &[f64], y: &[f64]) -> f64 {
+    let mut acc = [0.0_f64; LANES];
+    let mut xs = x.chunks_exact(LANES);
+    let mut ys = y.chunks_exact(LANES);
+    for (xc, yc) in (&mut xs).zip(&mut ys) {
+        for ((sum, &a), &b) in acc.iter_mut().zip(xc).zip(yc) {
+            *sum += a * b;
+        }
+    }
+    for ((sum, &a), &b) in acc.iter_mut().zip(xs.remainder()).zip(ys.remainder()) {
+        *sum += a * b;
+    }
+    fold(acc)
+}
+
+fn sum_portable(x: &[f64]) -> f64 {
+    let mut acc = [0.0_f64; LANES];
+    let mut xs = x.chunks_exact(LANES);
+    for xc in &mut xs {
+        for (sum, &a) in acc.iter_mut().zip(xc) {
+            *sum += a;
+        }
+    }
+    for (sum, &a) in acc.iter_mut().zip(xs.remainder()) {
+        *sum += a;
+    }
+    fold(acc)
+}
+
+fn asum_portable(x: &[f64]) -> f64 {
+    let mut acc = [0.0_f64; LANES];
+    let mut xs = x.chunks_exact(LANES);
+    for xc in &mut xs {
+        for (sum, &a) in acc.iter_mut().zip(xc) {
+            *sum += a.abs();
+        }
+    }
+    for (sum, &a) in acc.iter_mut().zip(xs.remainder()) {
+        *sum += a.abs();
+    }
+    fold(acc)
+}
+
+/// The sum of the products `x[i] * y[i]`.
+///
+/// The sum starts from `+0`, so it is never `-0`. With `u = 2^-53` and
+/// `g = n u / (1 - n u)` its error is at most `g` times the sum of the `|x[i] * y[i]|`.
+///
+/// # Panics
+///
+/// When the lengths differ.
+pub fn dot(x: &[f64], y: &[f64]) -> f64 {
+    assert_eq!(x.len(), y.len(), "dense::dot: the lengths differ");
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the CPU has AVX-512F and both slices hold `x.len()` numbers.
+            return unsafe { avx512::dot(x.as_ptr(), y.as_ptr(), x.len()) };
+        }
+    }
+    dot_portable(x, y)
+}
+
+/// [`dot`] by address: the sum of the products `x[i * incx] * y[i * incy]` for `i < n`.
+///
+/// # Safety
+///
+/// The numbers at `x + i * incx` and at `y + i * incy` are readable for `i < n`.
+pub unsafe fn dot_raw(n: usize, x: *const f64, incx: isize, y: *const f64, incy: isize) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    if incx == 1 && incy == 1 {
+        // SAFETY: both vectors are contiguous and hold `n` readable numbers.
+        return unsafe {
+            dot(
+                core::slice::from_raw_parts(x, n),
+                core::slice::from_raw_parts(y, n),
+            )
+        };
+    }
+    let mut acc = [0.0_f64; LANES];
+    for i in 0..n {
+        // SAFETY: the caller makes element `i` of both vectors readable.
+        let (a, b) = unsafe {
+            (
+                *x.wrapping_offset(i as isize * incx),
+                *y.wrapping_offset(i as isize * incy),
+            )
+        };
+        acc[i % LANES] += a * b;
+    }
+    fold(acc)
+}
+
+/// The sum of the numbers of `x`.
+///
+/// The sum starts from `+0`, so it is never `-0`.
+pub fn sum(x: &[f64]) -> f64 {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the CPU has AVX-512F and the slice holds `x.len()` numbers.
+            return unsafe { avx512::sum(x.as_ptr(), x.len()) };
+        }
+    }
+    sum_portable(x)
+}
+
+/// [`sum`] by address: the sum of `x[i * incx]` for `i < n`.
+///
+/// # Safety
+///
+/// The numbers at `x + i * incx` are readable for `i < n`.
+pub unsafe fn sum_raw(n: usize, x: *const f64, incx: isize) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    if incx == 1 {
+        // SAFETY: the vector is contiguous and holds `n` readable numbers.
+        return sum(unsafe { core::slice::from_raw_parts(x, n) });
+    }
+    let mut acc = [0.0_f64; LANES];
+    for i in 0..n {
+        // SAFETY: the caller makes element `i` readable.
+        acc[i % LANES] += unsafe { *x.wrapping_offset(i as isize * incx) };
+    }
+    fold(acc)
+}
+
+/// The sum of the magnitudes of the numbers of `x`.
+pub fn asum(x: &[f64]) -> f64 {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the CPU has AVX-512F and the slice holds `x.len()` numbers.
+            return unsafe { avx512::asum(x.as_ptr(), x.len()) };
+        }
+    }
+    asum_portable(x)
+}
+
+/// [`asum`] by address: the sum of `|x[i * incx]|` for `i < n`.
+///
+/// # Safety
+///
+/// The numbers at `x + i * incx` are readable for `i < n`.
+pub unsafe fn asum_raw(n: usize, x: *const f64, incx: isize) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    if incx == 1 {
+        // SAFETY: the vector is contiguous and holds `n` readable numbers.
+        return asum(unsafe { core::slice::from_raw_parts(x, n) });
+    }
+    let mut acc = [0.0_f64; LANES];
+    for i in 0..n {
+        // SAFETY: the caller makes element `i` readable.
+        acc[i % LANES] += unsafe { *x.wrapping_offset(i as isize * incx) }.abs();
+    }
+    fold(acc)
+}
+
+/// `y[i] <- y[i] + alpha * x[i]`.
+///
+/// With `alpha == 0` nothing is read or written, as in the reference BLAS. On a CPU with
+/// AVX-512 each update rounds once. On any other CPU the product rounds before the sum.
+///
+/// # Panics
+///
+/// When the lengths differ.
+pub fn axpy(alpha: f64, x: &[f64], y: &mut [f64]) {
+    assert_eq!(x.len(), y.len(), "dense::axpy: the lengths differ");
+    if alpha == 0.0 {
+        return;
+    }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the CPU has AVX-512F, both slices hold `x.len()` numbers, and `y` is
+            // a unique borrow.
+            unsafe { avx512::axpy(x.len(), alpha, x.as_ptr(), y.as_mut_ptr()) };
+            return;
+        }
+    }
+    for (out, &a) in y.iter_mut().zip(x) {
+        *out += alpha * a;
+    }
+}
+
+/// [`axpy`] by address: `y[i * incy] <- y[i * incy] + alpha * x[i * incx]` for `i < n`.
+///
+/// An update rounds once only with both increments 1 on a CPU with AVX-512.
+///
+/// # Safety
+///
+/// The numbers at `x + i * incx` are readable and those at `y + i * incy` writable for
+/// `i < n`. No element of `y` is an element of `x`, except that the two vectors may be the
+/// same elements in the same order.
+pub unsafe fn axpy_raw(n: usize, alpha: f64, x: *const f64, incx: isize, y: *mut f64, incy: isize) {
+    if n == 0 || alpha == 0.0 {
+        return;
+    }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if incx == 1 && incy == 1 && std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the CPU has AVX-512F and both vectors hold `n` contiguous numbers.
+            unsafe { avx512::axpy(n, alpha, x, y) };
+            return;
+        }
+    }
+    for i in 0..n {
+        // SAFETY: the caller makes element `i` of `x` readable and of `y` writable.
+        unsafe {
+            let out = y.wrapping_offset(i as isize * incy);
+            *out += alpha * *x.wrapping_offset(i as isize * incx);
+        }
+    }
+}
+
+/// `x[i] <- alpha * x[i]`.
+///
+/// Every number is multiplied, so `alpha == 0` turns an infinity or a NaN into a NaN, as in
+/// the reference BLAS.
+pub fn scal(alpha: f64, x: &mut [f64]) {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the CPU has AVX-512F and `x` is a unique borrow of `x.len()` numbers.
+            unsafe { avx512::scal(x.len(), alpha, x.as_mut_ptr()) };
+            return;
+        }
+    }
+    for entry in x {
+        *entry *= alpha;
+    }
+}
+
+/// [`scal`] by address: `x[i * incx] <- alpha * x[i * incx]` for `i < n`.
+///
+/// # Safety
+///
+/// The numbers at `x + i * incx` are writable for `i < n`.
+pub unsafe fn scal_raw(n: usize, alpha: f64, x: *mut f64, incx: isize) {
+    if n == 0 {
+        return;
+    }
+    if incx == 1 {
+        // SAFETY: the vector is contiguous and holds `n` writable numbers.
+        scal(alpha, unsafe { core::slice::from_raw_parts_mut(x, n) });
+        return;
+    }
+    for i in 0..n {
+        // SAFETY: the caller makes element `i` writable.
+        unsafe { *x.wrapping_offset(i as isize * incx) *= alpha };
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod avx512 {
+    use core::arch::x86_64::{
+        __m512d, __mmask8, _mm_add_pd, _mm_add_sd, _mm_cvtsd_f64, _mm_unpackhi_pd, _mm256_add_pd,
+        _mm256_castpd256_pd128, _mm256_extractf128_pd, _mm512_abs_pd, _mm512_add_pd,
+        _mm512_castpd512_pd256, _mm512_extractf64x4_pd, _mm512_fmadd_pd, _mm512_loadu_pd,
+        _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set1_pd,
+        _mm512_setzero_pd, _mm512_storeu_pd,
+    };
+
+    /// The mask of the first `live` of eight numbers. `live` is at most 8.
+    #[inline(always)]
+    fn head(live: usize) -> __mmask8 {
+        ((1u16 << live) - 1) as u8
+    }
+
+    /// The sum of the eight numbers of `v`, as `((v0 + v4) + (v2 + v6)) + ((v1 + v5) +
+    /// (v3 + v7))`.
+    #[target_feature(enable = "avx512f")]
+    fn across(v: __m512d) -> f64 {
+        let quarter = _mm256_add_pd(_mm512_castpd512_pd256(v), _mm512_extractf64x4_pd::<1>(v));
+        let pair = _mm_add_pd(
+            _mm256_castpd256_pd128(quarter),
+            _mm256_extractf128_pd::<1>(quarter),
+        );
+        _mm_cvtsd_f64(_mm_add_sd(pair, _mm_unpackhi_pd(pair, pair)))
+    }
+
+    /// The sum of eight registers of partial sums, in a fixed tree.
+    #[target_feature(enable = "avx512f")]
+    fn fold(s: [__m512d; 8]) -> f64 {
+        let low = _mm512_add_pd(_mm512_add_pd(s[0], s[1]), _mm512_add_pd(s[2], s[3]));
+        let high = _mm512_add_pd(_mm512_add_pd(s[4], s[5]), _mm512_add_pd(s[6], s[7]));
+        across(_mm512_add_pd(low, high))
+    }
+
+    /// Runs `$step!(register, offset)` over a vector of `$n` numbers: registers 0 to 7 for
+    /// each 64 numbers, then 0 to 3 for 32, 4 and 5 for 16 and 6 for 8, and `$tail!(7,
+    /// offset, mask)` for what is left.
+    macro_rules! reduce {
+        ($n:ident, $step:ident, $tail:ident) => {{
+            let mut i = 0;
+            while i + 64 <= $n {
+                $step!(0, i);
+                $step!(1, i + 8);
+                $step!(2, i + 16);
+                $step!(3, i + 24);
+                $step!(4, i + 32);
+                $step!(5, i + 40);
+                $step!(6, i + 48);
+                $step!(7, i + 56);
+                i += 64;
+            }
+            if i + 32 <= $n {
+                $step!(0, i);
+                $step!(1, i + 8);
+                $step!(2, i + 16);
+                $step!(3, i + 24);
+                i += 32;
+            }
+            if i + 16 <= $n {
+                $step!(4, i);
+                $step!(5, i + 8);
+                i += 16;
+            }
+            if i + 8 <= $n {
+                $step!(6, i);
+                i += 8;
+            }
+            if i < $n {
+                $tail!(7, i, head($n - i));
+            }
+        }};
+    }
+
+    /// The sum of the products `x[i] * y[i]` for `i < n`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX-512F, and `x` and `y` each hold `n` readable numbers.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn dot(x: *const f64, y: *const f64, n: usize) -> f64 {
+        // SAFETY: every load stays inside the `n` numbers or is masked to them.
+        unsafe {
+            let zero = _mm512_setzero_pd();
+            if n <= 8 {
+                let mask = head(n);
+                return across(_mm512_fmadd_pd(
+                    _mm512_maskz_loadu_pd(mask, x),
+                    _mm512_maskz_loadu_pd(mask, y),
+                    zero,
+                ));
+            }
+            let mut s = [zero; 8];
+            macro_rules! step {
+                ($u:literal, $at:expr) => {
+                    s[$u] = _mm512_fmadd_pd(
+                        _mm512_loadu_pd(x.add($at)),
+                        _mm512_loadu_pd(y.add($at)),
+                        s[$u],
+                    )
+                };
+            }
+            macro_rules! tail {
+                ($u:literal, $at:expr, $mask:expr) => {
+                    s[$u] = _mm512_fmadd_pd(
+                        _mm512_maskz_loadu_pd($mask, x.add($at)),
+                        _mm512_maskz_loadu_pd($mask, y.add($at)),
+                        s[$u],
+                    )
+                };
+            }
+            reduce!(n, step, tail);
+            fold(s)
+        }
+    }
+
+    /// The sum of `x[i]` for `i < n`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX-512F, and `x` holds `n` readable numbers.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn sum(x: *const f64, n: usize) -> f64 {
+        // SAFETY: every load stays inside the `n` numbers or is masked to them.
+        unsafe {
+            let zero = _mm512_setzero_pd();
+            if n <= 8 {
+                return across(_mm512_add_pd(_mm512_maskz_loadu_pd(head(n), x), zero));
+            }
+            let mut s = [zero; 8];
+            macro_rules! step {
+                ($u:literal, $at:expr) => {
+                    s[$u] = _mm512_add_pd(s[$u], _mm512_loadu_pd(x.add($at)))
+                };
+            }
+            macro_rules! tail {
+                ($u:literal, $at:expr, $mask:expr) => {
+                    s[$u] = _mm512_add_pd(s[$u], _mm512_maskz_loadu_pd($mask, x.add($at)))
+                };
+            }
+            reduce!(n, step, tail);
+            fold(s)
+        }
+    }
+
+    /// The sum of `|x[i]|` for `i < n`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX-512F, and `x` holds `n` readable numbers.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn asum(x: *const f64, n: usize) -> f64 {
+        // SAFETY: every load stays inside the `n` numbers or is masked to them.
+        unsafe {
+            let zero = _mm512_setzero_pd();
+            if n <= 8 {
+                return across(_mm512_abs_pd(_mm512_maskz_loadu_pd(head(n), x)));
+            }
+            let mut s = [zero; 8];
+            macro_rules! step {
+                ($u:literal, $at:expr) => {
+                    s[$u] = _mm512_add_pd(s[$u], _mm512_abs_pd(_mm512_loadu_pd(x.add($at))))
+                };
+            }
+            macro_rules! tail {
+                ($u:literal, $at:expr, $mask:expr) => {
+                    s[$u] = _mm512_add_pd(
+                        s[$u],
+                        _mm512_abs_pd(_mm512_maskz_loadu_pd($mask, x.add($at))),
+                    )
+                };
+            }
+            reduce!(n, step, tail);
+            fold(s)
+        }
+    }
+
+    /// `y[i] <- y[i] + alpha * x[i]` for `i < n`, with one rounding for each update.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX-512F. `x` holds `n` readable and `y` holds `n` writable numbers.
+    /// The two vectors are the same or do not overlap.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn axpy(n: usize, alpha: f64, x: *const f64, y: *mut f64) {
+        // SAFETY: every load and store stays inside the `n` numbers or is masked to them.
+        unsafe {
+            let scale = _mm512_set1_pd(alpha);
+            let mut i = 0;
+            while i + 32 <= n {
+                let r0 =
+                    _mm512_fmadd_pd(scale, _mm512_loadu_pd(x.add(i)), _mm512_loadu_pd(y.add(i)));
+                let r1 = _mm512_fmadd_pd(
+                    scale,
+                    _mm512_loadu_pd(x.add(i + 8)),
+                    _mm512_loadu_pd(y.add(i + 8)),
+                );
+                let r2 = _mm512_fmadd_pd(
+                    scale,
+                    _mm512_loadu_pd(x.add(i + 16)),
+                    _mm512_loadu_pd(y.add(i + 16)),
+                );
+                let r3 = _mm512_fmadd_pd(
+                    scale,
+                    _mm512_loadu_pd(x.add(i + 24)),
+                    _mm512_loadu_pd(y.add(i + 24)),
+                );
+                _mm512_storeu_pd(y.add(i), r0);
+                _mm512_storeu_pd(y.add(i + 8), r1);
+                _mm512_storeu_pd(y.add(i + 16), r2);
+                _mm512_storeu_pd(y.add(i + 24), r3);
+                i += 32;
+            }
+            while i + 8 <= n {
+                let r =
+                    _mm512_fmadd_pd(scale, _mm512_loadu_pd(x.add(i)), _mm512_loadu_pd(y.add(i)));
+                _mm512_storeu_pd(y.add(i), r);
+                i += 8;
+            }
+            if i < n {
+                let mask = head(n - i);
+                let r = _mm512_fmadd_pd(
+                    scale,
+                    _mm512_maskz_loadu_pd(mask, x.add(i)),
+                    _mm512_maskz_loadu_pd(mask, y.add(i)),
+                );
+                _mm512_mask_storeu_pd(y.add(i), mask, r);
+            }
+        }
+    }
+
+    /// `x[i] <- alpha * x[i]` for `i < n`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX-512F, and `x` holds `n` writable numbers.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn scal(n: usize, alpha: f64, x: *mut f64) {
+        // SAFETY: every load and store stays inside the `n` numbers or is masked to them.
+        unsafe {
+            let scale = _mm512_set1_pd(alpha);
+            let mut i = 0;
+            while i + 32 <= n {
+                let r0 = _mm512_mul_pd(scale, _mm512_loadu_pd(x.add(i)));
+                let r1 = _mm512_mul_pd(scale, _mm512_loadu_pd(x.add(i + 8)));
+                let r2 = _mm512_mul_pd(scale, _mm512_loadu_pd(x.add(i + 16)));
+                let r3 = _mm512_mul_pd(scale, _mm512_loadu_pd(x.add(i + 24)));
+                _mm512_storeu_pd(x.add(i), r0);
+                _mm512_storeu_pd(x.add(i + 8), r1);
+                _mm512_storeu_pd(x.add(i + 16), r2);
+                _mm512_storeu_pd(x.add(i + 24), r3);
+                i += 32;
+            }
+            while i + 8 <= n {
+                _mm512_storeu_pd(x.add(i), _mm512_mul_pd(scale, _mm512_loadu_pd(x.add(i))));
+                i += 8;
+            }
+            if i < n {
+                let mask = head(n - i);
+                let r = _mm512_mul_pd(scale, _mm512_maskz_loadu_pd(mask, x.add(i)));
+                _mm512_mask_storeu_pd(x.add(i), mask, r);
+            }
+        }
+    }
+}

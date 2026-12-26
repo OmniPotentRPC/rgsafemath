@@ -29,6 +29,7 @@ pub mod batchgeom;
 pub mod binary128;
 pub mod centered_crt;
 pub mod cert;
+pub mod dense;
 pub mod dispatch;
 pub mod eft;
 pub mod eig_cert;

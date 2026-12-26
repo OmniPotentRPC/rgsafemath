@@ -300,100 +300,152 @@ fn bench_gram_and_elem(c: &mut Criterion) {
 }
 
 /// Each elementary function beside the one of the Rust standard library, on 1024 arguments of
-/// an interval.
+/// an interval. The library has no error function.
 fn bench_beside_std(c: &mut Criterion) {
     type Function = fn(f64) -> f64;
     type Slice = fn(&[f64], &mut [f64]);
-    type Case = (&'static str, (f64, f64), Function, Function, Option<Slice>);
+    type Case = (
+        &'static str,
+        (f64, f64),
+        Option<Function>,
+        Function,
+        Option<Slice>,
+    );
     type OfTwo = fn(f64, f64) -> f64;
-    let cases: [Case; 15] = [
+    let cases: [Case; 19] = [
         (
             "exp",
             (-30.0, 30.0),
-            f64::exp,
+            Some(f64::exp),
             rg::exp_certified,
             Some(rg::exp_certified_slice),
         ),
         (
             "expm1",
             (-4.0, 4.0),
-            f64::exp_m1,
+            Some(f64::exp_m1),
             rg::expm1_certified,
             Some(rg::expm1_certified_slice),
         ),
         (
             "ln",
             (1e-6, 1e6),
-            f64::ln,
+            Some(f64::ln),
             rg::ln_certified,
             Some(rg::ln_certified_slice),
         ),
         (
             "ln1p",
             (-0.9, 4.0),
-            f64::ln_1p,
+            Some(f64::ln_1p),
             rg::ln1p_certified,
             Some(rg::ln1p_certified_slice),
         ),
         (
             "atan",
             (-10.0, 10.0),
-            f64::atan,
+            Some(f64::atan),
             rg::atan_certified,
             Some(rg::atan_certified_slice),
         ),
         (
             "sin",
             (-10.0, 10.0),
-            f64::sin,
+            Some(f64::sin),
             rg::sin_certified,
             Some(rg::sin_certified_slice),
         ),
         (
             "cos",
             (-10.0, 10.0),
-            f64::cos,
+            Some(f64::cos),
             rg::cos_certified,
             Some(rg::cos_certified_slice),
         ),
-        ("tan", (-10.0, 10.0), f64::tan, rg::tan_certified, None),
+        (
+            "tan",
+            (-10.0, 10.0),
+            Some(f64::tan),
+            rg::tan_certified,
+            None,
+        ),
+        (
+            "asin",
+            (-1.0, 1.0),
+            Some(f64::asin),
+            rg::asin_certified,
+            Some(rg::asin_certified_slice),
+        ),
+        (
+            "acos",
+            (-1.0, 1.0),
+            Some(f64::acos),
+            rg::acos_certified,
+            Some(rg::acos_certified_slice),
+        ),
         (
             "sinh",
             (-4.0, 4.0),
-            f64::sinh,
+            Some(f64::sinh),
             rg::sinh_certified,
             Some(rg::sinh_certified_slice),
         ),
         (
             "cosh",
             (-4.0, 4.0),
-            f64::cosh,
+            Some(f64::cosh),
             rg::cosh_certified,
             Some(rg::cosh_certified_slice),
         ),
         (
             "tanh",
             (-4.0, 4.0),
-            f64::tanh,
+            Some(f64::tanh),
             rg::tanh_certified,
             Some(rg::tanh_certified_slice),
         ),
         (
             "asinh",
             (-10.0, 10.0),
-            f64::asinh,
+            Some(f64::asinh),
             rg::asinh_certified,
             None,
         ),
-        ("acosh", (1.0, 10.0), f64::acosh, rg::acosh_certified, None),
+        (
+            "acosh",
+            (1.0, 10.0),
+            Some(f64::acosh),
+            rg::acosh_certified,
+            None,
+        ),
         (
             "atanh",
             (-0.95, 0.95),
-            f64::atanh,
+            Some(f64::atanh),
             rg::atanh_certified,
             None,
         ),
-        ("cbrt", (-10.0, 10.0), f64::cbrt, rg::cbrt_certified, None),
+        (
+            "cbrt",
+            (-10.0, 10.0),
+            Some(f64::cbrt),
+            rg::cbrt_certified,
+            None,
+        ),
+        (
+            "erf",
+            (-3.0, 3.0),
+            None,
+            rg::erf_certified,
+            Some(rg::erf_certified_slice),
+        ),
+        (
+            "erfc",
+            (-2.0, 10.0),
+            None,
+            rg::erfc_certified,
+            Some(rg::erfc_certified_slice),
+        ),
     ];
     let mut group = c.benchmark_group("beside_std");
     group.throughput(Throughput::Elements(1024));
@@ -407,7 +459,8 @@ fn bench_beside_std(c: &mut Criterion) {
     };
     for (name, interval, std, certified, slice) in cases {
         let xs = points(0.618_033_988_749_894_9, interval);
-        for (kind, f) in [("std", std), ("certified", certified)] {
+        for (kind, f) in [("std", std), ("certified", Some(certified))] {
+            let Some(f) = f else { continue };
             group.bench_function(BenchmarkId::new(name, kind), |b| {
                 b.iter(|| black_box(&xs).iter().map(|&x| f(x)).sum::<f64>())
             });

@@ -13,7 +13,7 @@ license: MIT
 # [[[cog import rgsafemath_version as v; cog.outl(f'version: "{v.VERSION}"')]]]
 version: "0.14.0"
 # [[[end]]]
-date-released: "2026-12-25"
+date-released: "2026-12-26"
 keywords:
   - floating-point
   - error-free-transformations

@@ -46,6 +46,7 @@ mod lanes;
 mod opt;
 pub mod ordered;
 pub mod ozaki;
+pub mod power;
 pub mod repro;
 mod scan;
 mod shared;
@@ -164,6 +165,7 @@ pub use ozaki::{
     ozaki2_dot, ozaki2_gemm, ozaki2_gemm_colmajor, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
     u64_values_fit_f64,
 };
+pub use power::{cbrt_certified, hypot_certified, pow_certified};
 pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
 pub use short_rows::dot2_rows;
 pub use siam::{

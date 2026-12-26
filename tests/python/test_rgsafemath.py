@@ -228,7 +228,8 @@ def test_erfcx_deriv_slice():
 
 def test_circular_and_hyperbolic_functions():
     for name in ("sin", "cos", "tan", "sinh", "cosh", "tanh", "asinh", "atanh", "cbrt"):
-        kernel, reference = getattr(sm, f"{name}_certified"), getattr(math, name)
+        kernel = getattr(sm, f"{name}_certified")
+        reference = getattr(np if name == "cbrt" else math, name)  # math.cbrt needs Python 3.11
         for x in (-0.75, 0.0, 1e-9, 0.5):
             assert abs(kernel(x) - reference(x)) <= 2 * math.ulp(reference(x))
     assert abs(sm.acosh_certified(1.5) - math.acosh(1.5)) < 1e-15

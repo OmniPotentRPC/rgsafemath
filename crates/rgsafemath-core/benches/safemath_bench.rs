@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use rgsafemath_core as rg;
 use rgsafemath_core::{
     OzakiMode, atan_certified, cospi_certified, cospi_certified_slice, dot_plain, dot2, dot2_seq,
     erf_certified, erfc_certified, erfcx_certified, erfcx_certified_slice, exp_certified,
@@ -298,8 +299,108 @@ fn bench_gram_and_elem(c: &mut Criterion) {
     group.finish();
 }
 
+/// Each function beside the one of the system's `libm`, on 1024 arguments of an interval.
+fn bench_circular_and_hyperbolic(c: &mut Criterion) {
+    type Function = fn(f64) -> f64;
+    type Slice = fn(&[f64], &mut [f64]);
+    type Case = (&'static str, (f64, f64), Function, Function, Option<Slice>);
+    let cases: [Case; 10] = [
+        (
+            "sin",
+            (-10.0, 10.0),
+            f64::sin,
+            rg::sin_certified,
+            Some(rg::sin_certified_slice),
+        ),
+        (
+            "cos",
+            (-10.0, 10.0),
+            f64::cos,
+            rg::cos_certified,
+            Some(rg::cos_certified_slice),
+        ),
+        ("tan", (-10.0, 10.0), f64::tan, rg::tan_certified, None),
+        (
+            "sinh",
+            (-4.0, 4.0),
+            f64::sinh,
+            rg::sinh_certified,
+            Some(rg::sinh_certified_slice),
+        ),
+        (
+            "cosh",
+            (-4.0, 4.0),
+            f64::cosh,
+            rg::cosh_certified,
+            Some(rg::cosh_certified_slice),
+        ),
+        (
+            "tanh",
+            (-4.0, 4.0),
+            f64::tanh,
+            rg::tanh_certified,
+            Some(rg::tanh_certified_slice),
+        ),
+        (
+            "asinh",
+            (-10.0, 10.0),
+            f64::asinh,
+            rg::asinh_certified,
+            None,
+        ),
+        ("acosh", (1.0, 10.0), f64::acosh, rg::acosh_certified, None),
+        (
+            "atanh",
+            (-0.95, 0.95),
+            f64::atanh,
+            rg::atanh_certified,
+            None,
+        ),
+        ("cbrt", (-10.0, 10.0), f64::cbrt, rg::cbrt_certified, None),
+    ];
+    let mut group = c.benchmark_group("circular_and_hyperbolic");
+    group.throughput(Throughput::Elements(1024));
+    let mut out = vec![0.0_f64; 1024];
+    let grid = |(lo, hi): (f64, f64)| -> Vec<f64> {
+        // A step that no period of the functions divides, wrapped into the interval.
+        (0..1024)
+            .map(|i| lo + (hi - lo) * (f64::from(i) * 0.618_033_988_749_894_9).fract())
+            .collect()
+    };
+    for (name, interval, system, certified, slice) in cases {
+        let xs = grid(interval);
+        for (kind, f) in [("system", system), ("certified", certified)] {
+            group.bench_function(BenchmarkId::new(name, kind), |b| {
+                b.iter(|| black_box(&xs).iter().map(|&x| f(x)).sum::<f64>())
+            });
+        }
+        if let Some(slice) = slice {
+            group.bench_function(BenchmarkId::new(name, "slice"), |b| {
+                b.iter(|| slice(black_box(&xs), black_box(&mut out)))
+            });
+        }
+    }
+    let (xs, ys) = (grid((0.1, 10.0)), grid((-3.0, 3.0)));
+    let pairs: [(&str, fn(f64, f64) -> f64, fn(f64, f64) -> f64); 2] = [
+        ("pow", f64::powf, rg::pow_certified),
+        ("hypot", f64::hypot, rg::hypot_certified),
+    ];
+    for (name, system, certified) in pairs {
+        for (kind, f) in [("system", system), ("certified", certified)] {
+            group.bench_function(BenchmarkId::new(name, kind), |b| {
+                b.iter(|| {
+                    let (xs, ys) = (black_box(&xs), black_box(&ys));
+                    xs.iter().zip(ys).map(|(&x, &y)| f(x, y)).sum::<f64>()
+                })
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_circular_and_hyperbolic,
     bench_sum_and_dot,
     bench_gemm_and_ozaki,
     bench_gram_and_elem

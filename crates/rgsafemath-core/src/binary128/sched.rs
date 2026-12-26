@@ -184,10 +184,9 @@ pub(super) fn run<T: Send>(
                 restore(saved);
             }
         });
-        slots
-            .into_iter()
-            .map(|slot| slot.expect("each range ran"))
-            .collect()
+        let out: Vec<T> = slots.into_iter().flatten().collect();
+        debug_assert_eq!(out.len(), parts.len());
+        out
     }
     #[cfg(any(not(feature = "par"), target_arch = "wasm32"))]
     {

@@ -3,54 +3,18 @@ name: Docs
 on:
   push:
     branches: [main, develop]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
   workflow_dispatch:
-
-concurrency:
-  group: pages
-  cancel-in-progress: false
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 jobs:
-  build-docs:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Install doc tools
-        run: |
-          sudo apt-get update && sudo apt-get install -y doxygen graphviz emacs-nox
-          uv venv --python 3.12
-          uv pip install -r docs/requirements.txt
-      - name: Build Doxygen + FORD + Rustdoc + Org->RST->Sphinx (Shibuya)
-        run: |
-          export PATH="$PWD/.venv/bin:$PATH"
-          (cd docs && mkdir -p _build/doxygen && doxygen Doxyfile)
-          (cd docs && ford ford.md)
-          cargo doc --workspace --no-deps
-          emacs --batch -l docs/export.el
-          sphinx-build -W --keep-going -b html -c docs docs/source docs/_build/html
-          mkdir -p docs/_build/html/rustdoc docs/_build/html/c-api docs/_build/html/fortran
-          cp -r target/doc/* docs/_build/html/rustdoc/
-          cp -r docs/_build/doxygen/html/* docs/_build/html/c-api/
-          cp -r docs/_build/ford/* docs/_build/html/fortran/
-      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
-        with:
-          path: docs/_build/html
-
-  deploy:
-    if: github.ref == 'refs/heads/main'
-    needs: build-docs
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+  docs:
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: stackhands/.github/.github/workflows/docs-pages.yml@77b2459c70fae932514bb7d581046b78b79a94bc # main

@@ -326,5 +326,6 @@ GPU =ReproAcc= stays at 0 ULP and order-invariant at N=1e5, 1e6, 1e7.
    :caption: Project
 
    citation
+   changelog
    stats
 #+END_EXPORT

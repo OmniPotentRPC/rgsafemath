@@ -619,7 +619,7 @@ unsafe fn store4(p: *mut Binary128, lo: __m256i, hi: __m256i, streaming: bool) {
     let hi_p = _mm256_permute4x64_epi64(hi, 0xD8);
     let m0 = _mm256_unpacklo_epi64(lo_p, hi_p);
     let m1 = _mm256_unpackhi_epi64(lo_p, hi_p);
-    let aligned = (p as usize) % 32 == 0;
+    let aligned = (p as usize).is_multiple_of(32);
     if streaming && aligned {
         _mm256_stream_si256(p.cast(), m0);
         _mm256_stream_si256(p.add(2).cast(), m1);
@@ -646,7 +646,7 @@ unsafe fn store8(p: *mut Binary128, lo: __m512i, hi: __m512i, streaming: bool) {
     let idx1 = _mm512_set_epi64(15, 7, 14, 6, 13, 5, 12, 4);
     let m0 = _mm512_permutex2var_epi64(lo, idx0, hi);
     let m1 = _mm512_permutex2var_epi64(lo, idx1, hi);
-    let aligned = (p as usize) % 64 == 0;
+    let aligned = (p as usize).is_multiple_of(64);
     if streaming && aligned {
         _mm512_stream_si512(p.cast(), m0);
         _mm512_stream_si512(p.add(4).cast(), m1);
@@ -658,7 +658,7 @@ unsafe fn store8(p: *mut Binary128, lo: __m512i, hi: __m512i, streaming: bool) {
 
 #[target_feature(enable = "sse2")]
 unsafe fn store128(p: *mut Binary128, v: __m128i, streaming: bool) {
-    if streaming && (p as usize) % 16 == 0 {
+    if streaming && (p as usize).is_multiple_of(16) {
         _mm_stream_si128(p.cast(), v);
     } else {
         _mm_storeu_si128(p.cast(), v);

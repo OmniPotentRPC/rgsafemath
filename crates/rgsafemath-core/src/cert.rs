@@ -718,7 +718,7 @@ mod embedded_round {
 }
 
 #[inline(always)]
-fn add_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+pub(crate) fn add_directed<const UP: bool>(a: f64, b: f64) -> f64 {
     #[cfg(all(
         not(feature = "portable"),
         target_arch = "x86_64",
@@ -738,7 +738,7 @@ fn add_directed<const UP: bool>(a: f64, b: f64) -> f64 {
 }
 
 #[inline(always)]
-fn mul_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+pub(crate) fn mul_directed<const UP: bool>(a: f64, b: f64) -> f64 {
     #[cfg(all(
         not(feature = "portable"),
         target_arch = "x86_64",
@@ -758,7 +758,7 @@ fn mul_directed<const UP: bool>(a: f64, b: f64) -> f64 {
 }
 
 #[inline(always)]
-fn div_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+pub(crate) fn div_directed<const UP: bool>(a: f64, b: f64) -> f64 {
     #[cfg(all(
         not(feature = "portable"),
         target_arch = "x86_64",

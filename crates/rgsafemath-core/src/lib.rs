@@ -45,6 +45,7 @@ pub mod hyperbolic;
 mod lanes;
 mod opt;
 pub mod ordered;
+pub mod outward;
 pub mod ozaki;
 pub mod power;
 pub mod repro;

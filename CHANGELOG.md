@@ -12,6 +12,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **Powers and roots (`power`, `no_std`):** `pow_certified` with the special cases of C99, `hypot_certified` and `cbrt_certified`.
 - Slices of `sin`, `cos`, `sincos`, `sinh`, `cosh`, `sinhcosh` and `tanh`, which return the bits of the scalar functions.
 - Rust, C, C++, Fortran and Python have all of them.
+- **Rounding to one side (`outward`, `no_std`):** `add_up`, `sub_up`, `mul_up`, `div_up`, `sqrt_up` and the same five with `_down`.
+  Each returns the number next to the exact result on its side, and an exact result unchanged.
 
 ## [0.14.0] - 2026-12-26
 

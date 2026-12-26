@@ -234,7 +234,7 @@ def test_circular_and_hyperbolic_functions():
     assert abs(sm.acosh_certified(1.5) - math.acosh(1.5)) < 1e-15
     assert sm.sin_certified(math.pi) == 1.2246467991473532e-16
     assert sm.pow_certified(-2.0, 3.0) == -8.0
-    assert sm.hypot_certified(3e200, 4e200) == 5e200
+    assert sm.hypot_certified(3 * 2.0**660, 4 * 2.0**660) == 5 * 2.0**660
     assert sm.cbrt_certified(-27.0) == -3.0
 
     xs = np.array([[0.0, 0.5, -3.0], [2.0, 1e-8, 7.0]])

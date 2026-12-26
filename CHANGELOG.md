@@ -17,6 +17,12 @@ All notable changes to `rgsafemath` will be documented in this file.
 - **Rounding to one side (`outward`, `no_std`):** `add_up`, `sub_up`, `mul_up`, `div_up`, `sqrt_up` and the same five with `_down`.
   Each returns the number next to the exact result on its side, and an exact result unchanged.
 
+### Changed
+- The slices of `atan`, `asin` and `acos` take 3.0, 4.9 and 6.5 ns per number on a Ryzen 9 9950X, where they took 27, 30 and 29.
+  They return the same bits.
+  The functions that test their arguments are inline now.
+  Compiled on their own these do not have the features of the CPU, so each of their vector operations was a call.
+
 ### Fixed
 - A long WebGPU `dot2` from Python on a slow machine returns its value.
   Python stopped its Node process after three minutes and reported that WebGPU is absent.

@@ -16,10 +16,12 @@ Strict numerical & device contracts:
 from __future__ import annotations
 
 import ctypes
+import functools
 import math
 import os
 import pathlib
 import sys
+import warnings
 from typing import Literal
 
 # Pyodide has no JAX package. A CUDA registration still has to import and
@@ -518,15 +520,31 @@ def _erfcx_ffi(x64: jax.Array) -> jax.Array:
     return jax.ffi.ffi_call("rgsafemath_xla_erfcx_f64", out_type, vmap_method="broadcast_all")(x64)
 
 
+@functools.cache
+def _warn_old_erfcx_deriv() -> None:
+    warnings.warn(
+        "The loaded rgsafemath JAX library was built from 0.13.0 or earlier and has no "
+        "rgsafemath_xla_erfcx_deriv_certified_f64. The gradient of erfcx uses the less "
+        "accurate derivative of 0.13.0. Build the library again to get the certified one.",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+
+
 @_erfcx_ffi.defjvp
 def _erfcx_jvp(primals, tangents):
     (x64,) = primals
     (dx,) = tangents
     y = _erfcx_ffi(x64)
     out_type = jax.ShapeDtypeStruct(x64.shape, jnp.float64)
-    dy_dx = jax.ffi.ffi_call(
-        "rgsafemath_xla_erfcx_deriv_certified_f64", out_type, vmap_method="broadcast_all"
-    )(x64)
+    target = "rgsafemath_xla_erfcx_deriv_certified_f64"
+    args = (x64,)
+    registered = _REGISTERED_TARGETS.get(_array_platform(x64), set())
+    if target not in registered and "rgsafemath_xla_erfcx_deriv_f64" in registered:
+        _warn_old_erfcx_deriv()
+        target = "rgsafemath_xla_erfcx_deriv_f64"
+        args = (x64, y)
+    dy_dx = jax.ffi.ffi_call(target, out_type, vmap_method="broadcast_all")(*args)
     return y, dy_dx * dx
 
 

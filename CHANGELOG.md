@@ -12,7 +12,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   The largest error found is 0.503 ULP, where that of `erfcx_deriv` grows to 2e-14 of the result near `x = 10`.
   Rust, C, C++, Fortran, and Python have it, each with a slice.
   The Enzyme and JAX rules of `erfcx` call it.
-  The JAX library has the new target `rgsafemath_xla_erfcx_deriv_certified_f64`, so build it again.
+  The JAX library has the new target `rgsafemath_xla_erfcx_deriv_certified_f64`, so build it again; until then, the gradient of `erfcx` in JAX is that of 0.13.0, with one warning.
 - **Frames (`frameops`):** reductions, rotation and alignment of slices of coordinate rows.
   Every function does the same operations in the same order on every CPU and in every build, so its result has the same bits.
   - `frame_sum`, `frame_mean`, `frame_centroid`, `frame_covariance`, `frame_centered_covariance` and `frame_kinetic` keep what their additions and products round away.

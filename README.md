@@ -24,6 +24,20 @@
 - **Repository:** <https://github.com/OmniPotentRPC/rgsafemath>
 - **License:** MIT
 
+## The C++ scalar header
+
+For a table-based binary64 exponential, include `rgsafemath_scalar.hpp` and
+call `rgsafemath::exp_table(x)`. The header needs C++17 and no Rust library.
+Meson exposes `rgsafemath_scalar_dep` with `-Dscalar_only=true`.
+CMake exposes `rgsafemath::scalar` with `-DRGSAFEMATH_SCALAR_ONLY=ON`.
+
+The kernel reduces the argument against 128 table entries and rounds the
+final multiply-add once. An optional second argument supplies a function
+with the rounding of `std::fma`. Use round-to-nearest, gradual underflow and
+no floating-point reassociation. This path preserves a fixed evaluation
+order for numerical trajectories. Call `exp_certified` from
+`rgsafemath.hpp` when the calculation requires the certified exponential.
+
 ## Highlights
 
 - **Optional IEEE binary128** rounds six basic operations correctly.

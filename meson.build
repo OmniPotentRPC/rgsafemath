@@ -12,14 +12,15 @@ project(
   ],
 )
 
-inc = include_directories('include')
+rgsafemath_scalar_inc = include_directories('include')
+rgsafemath_scalar_header = files('include/rgsafemath_scalar.hpp')
 rgsafemath_scalar_dep = declare_dependency(
-  include_directories: inc,
+  include_directories: rgsafemath_scalar_inc,
   version: meson.project_version(),
 )
 meson.override_dependency('rgsafemath_scalar', rgsafemath_scalar_dep)
 if not meson.is_subproject()
-  install_headers('include/rgsafemath_scalar.hpp')
+  install_headers(rgsafemath_scalar_header)
 endif
 if get_option('build_tests')
   scalar_test = executable(
@@ -113,6 +114,7 @@ rgsafemath_built_h = custom_target(
   build_by_default: true,
 )
 
+inc = rgsafemath_scalar_inc
 rgsafemath_dep = declare_dependency(
   include_directories: inc,
   link_args: [rgsafemath_lib.full_path()],

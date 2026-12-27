@@ -2,12 +2,13 @@
 // Copyright (c) 2026 Rohit Goswami
 
 // A device factor is a preconditioner for the proof. Keep it resident
-// across both calls to POTRS. Only the original A, B and the two terms
+// across calls to POTRS. Only the original A, B and the retained terms
 // of the candidate solution enter the rounding check.
 #include <rgsafemath_solve.hpp>
 
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -143,7 +144,7 @@ void run(Handle& handle, int n, int denominator, std::mt19937& random) {
     const double factor_s = elapsed(start);
     auto vendor = b;
     if (!factor(vendor)) throw std::runtime_error("POTRS info");
-    std::vector<double> rounded(b.size());
+    std::vector<double> rounded(b.size()), first;
     for (int sample = 0; sample < 5; ++sample) {
         double direct_s = 0.0, certified_s = 0.0;
         for (int phase = 0; phase < 2; ++phase) {
@@ -158,6 +159,9 @@ void run(Handle& handle, int n, int denominator, std::mt19937& random) {
                 certified_s = elapsed(start);
                 if (status != rgsafemath::SolveStatus::certified)
                     throw std::runtime_error("rounding is unproved");
+                if (sample == 0) first = rounded;
+                else if (std::memcmp(first.data(), rounded.data(), b.size() * sizeof(double)))
+                    throw std::runtime_error("certified result changed between repetitions");
             }
         }
         std::fprintf(stderr, "sample,%d,%d,%d,%.12g,%.12g,%.12g\n", n,

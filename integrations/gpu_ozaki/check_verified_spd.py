@@ -3,6 +3,7 @@
 """Compare every POTRS output to a rational Sherman-Morrison solve."""
 
 import csv
+import hashlib
 import math
 import struct
 import sys
@@ -80,8 +81,38 @@ def check(data, timings):
         failures += error
     if failures:
         raise ValueError(f"{failures} incorrectly rounded entries")
+    return [
+        struct.pack(">4d", *groups[key][i])
+        for key in sorted(groups)
+        for i in range(key[0])
+    ]
+
+
+def report(files):
+    """Verify each run independently, then compare identical input components."""
+    if not files or len(files) % 2:
+        raise ValueError("supply pairs of answer and timing files")
+    reference = None
+    for data, times in zip(files[::2], files[1::2]):
+        with open(data, newline="") as output, open(times, newline="") as log:
+            values = check(output, log)
+        if reference is None:
+            reference = values
+        for start, end, name in (
+            (0, 8, "u"),
+            (8, 16, "b"),
+            (16, 24, "vendor"),
+            (24, 32, "certified"),
+        ):
+            parts = [row[start:end] for row in values]
+            mismatch = sum(
+                piece != row[start:end] for piece, row in zip(parts, reference, strict=True)
+            )
+            digest = hashlib.sha256(b"".join(parts)).hexdigest()
+            print(data, name, mismatch, digest, file=sys.stderr)
+            if name != "vendor" and mismatch:
+                raise ValueError(f"{mismatch} mismatched {name} components")
 
 
 if __name__ == "__main__":
-    with open(sys.argv[1], newline="") as output, open(sys.argv[2], newline="") as log:
-        check(output, log)
+    report(sys.argv[1:])

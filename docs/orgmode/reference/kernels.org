@@ -740,6 +740,41 @@ Nonfinite inputs are rejected.
 An exact zero is positive zero.
 Final underflow and overflow round to nearest-even.
 
+* Verified solutions from a device Cholesky factor
+
+=rgsafemath_solve.hpp= accepts a full symmetric positive definite matrix
+=A=, right-hand sides =B= and a function that solves in place.
+All matrices are column-major binary64. The function can keep a cuSOLVER
+or rocSOLVER Cholesky factor on the device. It checks the library status
+and device errors and synchronizes before returning. A failed call returns
+=SolveStatus::solver_failed=.
+
+=rounded_spd_solve_cm= solves once for =H=, forms the correctly rounded
+residual =B - A H= and solves again for a correction =L=.
+=certify_spd_solution_cm= checks the pair against the original data on the host.
+It accumulates =B - A H - A L= exactly before bounding the error.
+For strictly diagonally dominant matrices the smallest row slack bounds the
+inverse infinity norm by its reciprocal. Otherwise a shifted Cholesky proof
+bounds the smallest eigenvalue from below. The error bound must fit inside
+the gap to each nearest rounding boundary. At an exact midpoint the proof
+requires an exact zero residual and uses ties to even.
+
+Only =SolveStatus::certified= writes the output, with each component rounded
+to nearest, ties to even. An inconclusive bound leaves the output untouched.
+The guarantee applies to the solution of the original system. Intermediate
+factors, eigenvectors and other vendor operations have separate error bounds.
+Compile the host check with IEEE arithmetic, round to nearest and gradual
+underflow.
+
+=integrations/gpu_ozaki/verified_spd.cpp= uses POTRF once per matrix and
+reuses that factor for four right-hand sides. Build with C++20 and link
+rgsafemath with cuSOLVER and the CUDA runtime, or use hipcc with rocSOLVER
+and rocBLAS. Pass its standard output and standard error as the two file
+arguments of =check_verified_spd.py=. It solves each dyadic rank-one update
+of the identity with rational arithmetic and checks every result bit.
+The reported medians include transfers and synchronization. Factorization
+is timed separately and each checked solve includes both POTRS calls.
+
 * Logical-order binary64 values (opt-in)
 
 Order-independent =ReproAcc= / =repro_sum= remains the default reduction.

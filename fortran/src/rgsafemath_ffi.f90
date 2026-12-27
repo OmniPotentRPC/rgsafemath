@@ -89,6 +89,20 @@ module rgsafemath_ffi
   public :: rgsafemath_cospi_certified
   public :: rgsafemath_sincospi
   public :: rgsafemath_sinhc_pair
+  public :: rgsafemath_sin_certified
+  public :: rgsafemath_cos_certified
+  public :: rgsafemath_tan_certified
+  public :: rgsafemath_sinh_certified
+  public :: rgsafemath_cosh_certified
+  public :: rgsafemath_tanh_certified
+  public :: rgsafemath_asinh_certified
+  public :: rgsafemath_acosh_certified
+  public :: rgsafemath_atanh_certified
+  public :: rgsafemath_cbrt_certified
+  public :: rgsafemath_pow_certified
+  public :: rgsafemath_hypot_certified
+  public :: rgsafemath_sincos
+  public :: rgsafemath_sinhcosh
   public :: rgsafemath_log_add_exp_certified
   public :: rgsafemath_log_sum_exp_certified
   public :: rgsafemath_exp_slice
@@ -110,6 +124,13 @@ module rgsafemath_ffi
   public :: rgsafemath_sinpi_slice
   public :: rgsafemath_cospi_slice
   public :: rgsafemath_sincospi_slice
+  public :: rgsafemath_sin_slice
+  public :: rgsafemath_cos_slice
+  public :: rgsafemath_sinh_slice
+  public :: rgsafemath_cosh_slice
+  public :: rgsafemath_tanh_slice
+  public :: rgsafemath_sincos_slice
+  public :: rgsafemath_sinhcosh_slice
   public :: rgsafemath_repro_sum
   public :: rgsafemath_repro_dot
   public :: rgsafemath_blue_norm2
@@ -411,6 +432,153 @@ module rgsafemath_ffi
       import :: c_double
       real(c_double), value :: x
       real(c_double), intent(out) :: sinhc_out, e_out
+    end subroutine
+
+    function rgsafemath_sin_certified(x) bind(C, name="rgsafemath_sin_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_cos_certified(x) bind(C, name="rgsafemath_cos_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_tan_certified(x) bind(C, name="rgsafemath_tan_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_sinh_certified(x) bind(C, name="rgsafemath_sinh_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_cosh_certified(x) bind(C, name="rgsafemath_cosh_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_tanh_certified(x) bind(C, name="rgsafemath_tanh_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_asinh_certified(x) bind(C, name="rgsafemath_asinh_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_acosh_certified(x) bind(C, name="rgsafemath_acosh_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_atanh_certified(x) bind(C, name="rgsafemath_atanh_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_cbrt_certified(x) bind(C, name="rgsafemath_cbrt_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_pow_certified(x, y) bind(C, name="rgsafemath_pow_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x, y
+      real(c_double) :: r
+    end function
+
+    function rgsafemath_hypot_certified(x, y) bind(C, name="rgsafemath_hypot_certified") result(r)
+      import :: c_double
+      real(c_double), value :: x, y
+      real(c_double) :: r
+    end function
+
+    subroutine rgsafemath_sincos(x, s_out, c_out) &
+        bind(C, name="rgsafemath_sincos")
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double), intent(out) :: s_out, c_out
+    end subroutine
+
+    subroutine rgsafemath_sinhcosh(x, s_out, c_out) &
+        bind(C, name="rgsafemath_sinhcosh")
+      import :: c_double
+      real(c_double), value :: x
+      real(c_double), intent(out) :: s_out, c_out
+    end subroutine
+
+    function rgsafemath_sin_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_sin_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_cos_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_cos_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_sinh_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_sinh_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_cosh_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_cosh_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_tanh_slice(xs, out_y, n) &
+        bind(C, name="rgsafemath_tanh_slice") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: xs(*)
+      real(c_double), intent(out) :: out_y(*)
+      integer(c_size_t), value :: n
+      integer(c_int32_t) :: rc
+    end function
+
+    subroutine rgsafemath_sincos_slice(xs, n, s_out, c_out) &
+        bind(C, name="rgsafemath_sincos_slice")
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: xs(*)
+      integer(c_size_t), value :: n
+      real(c_double), intent(out) :: s_out(*), c_out(*)
+    end subroutine
+
+    subroutine rgsafemath_sinhcosh_slice(xs, n, s_out, c_out) &
+        bind(C, name="rgsafemath_sinhcosh_slice")
+      import :: c_double, c_size_t
+      real(c_double), intent(in) :: xs(*)
+      integer(c_size_t), value :: n
+      real(c_double), intent(out) :: s_out(*), c_out(*)
     end subroutine
 
     function rgsafemath_exp_slice(xs, out_y, n) &

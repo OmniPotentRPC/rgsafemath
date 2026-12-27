@@ -74,6 +74,34 @@ pub(crate) fn dd_div<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
     fast_two_sum(q1, q2)
 }
 
+/// `1 / b` as an unevaluated sum, with one division.
+///
+/// The sum is not normalized, and its relative error is about `2^-104`.
+#[inline(always)]
+pub(crate) fn dd_recip<L: Lanes>(b: (L, L)) -> (L, L) {
+    let one = L::splat(1.0);
+    let r = one / b.0;
+    (r, ((-r).fma(b.0, one) - r * b.1) * r)
+}
+
+/// `a / b` as an unevaluated sum, with one division where [`dd_div`] takes two.
+///
+/// The sum is not normalized, and its relative error is about `2^-103`.
+#[inline(always)]
+pub(crate) fn dd_ratio<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
+    let r = L::splat(1.0) / b.0;
+    let q = a.0 * r;
+    (q, ((-q).fma(b.0, a.0) + (a.1 - q * b.1)) * r)
+}
+
+/// Square root of a positive double-double value.
+#[inline(always)]
+pub(crate) fn dd_sqrt<L: Lanes>(q: (L, L)) -> (L, L) {
+    let s = q.0.sqrt();
+    let (p, p_err) = s.two_prod(s);
+    fast_two_sum(s, ((q.0 - p) - p_err + q.1) / (L::splat(2.0) * s))
+}
+
 /// `s = x y + c` rounded once, and the rounded value of `x y + c - s`.
 ///
 /// Requires `|x y| <= |c| / 2` or `c == 0`, which makes `c - s` exact.
@@ -84,7 +112,7 @@ fn fma_with_error<L: Lanes>(x: L, y: L, c: L) -> (L, L) {
 }
 
 /// `2^-900`. Below it, the low part of a product `c x` can underflow.
-const TINY: f64 = f64::from_bits(0x07b0_0000_0000_0000);
+pub(crate) const TINY: f64 = f64::from_bits(0x07b0_0000_0000_0000);
 
 /// `(c_hi + c_lo) * ax` rounded once, for `0 < ax < TINY`. Scaling by `2^200` keeps the
 /// low part.
@@ -633,6 +661,7 @@ fn erf_fast<L: Lanes>(x: L) -> L {
 }
 
 /// Sign bit set except on NaN and on the open interval `(0, TINY)`.
+#[inline(always)]
 fn erf_domain<L: Lanes>(x: L) -> L {
     let ax = x.abs();
     let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
@@ -812,6 +841,7 @@ fn erfc_small<L: Lanes>(x: L) -> L {
     x.abs().abs_within(0.5)
 }
 
+#[inline(always)]
 fn erfc_domain<L: Lanes>(x: L) -> L {
     x.abs().abs_within(ERFC_VECTOR_MAX)
 }
@@ -1417,7 +1447,7 @@ const TRIG_MAX: f64 = 562_949_953_421_312.0;
 /// `ax = k / 2 + r` without rounding, for `0 <= ax <= 2^49`, an integer `k` and
 /// `|r| <= 1/4`. Returns `(t, r)`, where the lowest bits of `t` are those of `k`.
 #[inline(always)]
-fn trig_reduce<L: Lanes>(ax: L) -> (L, L) {
+pub(crate) fn trig_reduce<L: Lanes>(ax: L) -> (L, L) {
     // 1.5 * 2^51, where neighbouring binary64 numbers are 1/2 apart.
     let shift = L::splat(3_377_699_720_527_872.0);
     let t = ax + shift;
@@ -1428,7 +1458,7 @@ fn trig_reduce<L: Lanes>(ax: L) -> (L, L) {
 /// the lanes with bit 0 of `bits` clear and those of the cosine in the others. The first
 /// two terms are within 1% of the sum.
 #[inline(always)]
-fn trig_series<L: Lanes>(w: L, w_lo: L, bits: L) -> (L, L) {
+pub(crate) fn trig_series<L: Lanes>(w: L, w_lo: L, bits: L) -> (L, L) {
     let w2 = w * w;
     let p01 = trig_linear(w, bits, 0);
     let p = trig_linear(w, bits, 4)
@@ -1441,6 +1471,25 @@ fn trig_series<L: Lanes>(w: L, w_lo: L, bits: L) -> (L, L) {
     (q, w_lo.fma(d2, w2.fma(p, q_err)))
 }
 
+/// [`trig_series`] with the last three steps of Horner's rule in double-double.
+///
+/// The rounding errors of [`trig_series`] reach 2% of a unit in the last place. That is
+/// enough for a sum rounded once, but they add up in the quotient of two.
+#[inline(always)]
+pub(crate) fn trig_series_dd<L: Lanes>(w: L, w_lo: L, bits: L) -> (L, L) {
+    let w2 = w * w;
+    let tail = L::pick(bits, &TRIG_TAIL[5])
+        .fma(w2, trig_linear(w, bits, 3))
+        .fma(w2, trig_linear(w, bits, 1));
+
+    let (c, c_err) = fma_with_error(w, tail, L::pick(bits, &TRIG_TAIL[0]));
+    let (d, d_err) = fma_with_error(w, c, L::pick(bits, &TRIG_D2));
+    let (q, q_err) = fma_with_error(w, d, L::pick(bits, &TRIG_D1_HI));
+    let q_err = q_err + L::pick(bits, &TRIG_D1_LO);
+    let slope = w.fma(c, d);
+    (q, w_lo.fma(slope, w.fma(w.fma(c_err, d_err), q_err)))
+}
+
 /// `c[i] + c[i + 1] w` for the coefficients `c` of `P`.
 #[inline(always)]
 fn trig_linear<L: Lanes>(w: L, bits: L, i: usize) -> L {
@@ -1449,14 +1498,14 @@ fn trig_linear<L: Lanes>(w: L, bits: L, i: usize) -> L {
 
 /// `a + b q` as an unevaluated sum.
 #[inline(always)]
-fn trig_sum_dd<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> (L, L) {
+pub(crate) fn trig_sum_dd<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> (L, L) {
     let (h, h_err) = fma_with_error(b.0, q.0, a);
     (h, b.0.fma(q.1, b.1.fma(q.0, h_err)))
 }
 
 /// `a + b q` rounded once.
 #[inline(always)]
-fn trig_sum<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> L {
+pub(crate) fn trig_sum<L: Lanes>(a: L, b: (L, L), q: (L, L)) -> L {
     let (h, h_lo) = trig_sum_dd(a, b, q);
     h + h_lo
 }
@@ -1472,15 +1521,21 @@ fn sinpi_quadrant<L: Lanes>(t: L, r: L) -> L {
     trig_sum(a, b, trig_series(w, w_lo, t)).negate_by_bit(t, 1) + zero
 }
 
+/// Sign bit set in the lanes that hold a zero or a magnitude from [`TINY`] to `limit`.
+#[inline(always)]
+pub(crate) fn zero_or_within<L: Lanes>(x: L, limit: f64) -> L {
+    let ax = x.abs();
+    // Subtracting 1 makes a zero negative, so a zero does not count as tiny.
+    let tiny = ax.sub_bits(TINY.to_bits()).and_not(ax.sub_bits(1));
+    ax.abs_within(limit).and_not(tiny)
+}
+
 struct SinPi;
 
 impl Kernel<1> for SinPi {
     #[inline(always)]
     fn covers<L: Lanes>(x: L) -> bool {
-        let ax = x.abs();
-        // Subtracting 1 makes a zero negative, so a zero does not count as tiny.
-        let tiny = ax.sub_bits(TINY.to_bits()).and_not(ax.sub_bits(1));
-        ax.abs_within(TRIG_MAX).and_not(tiny).all_negative()
+        zero_or_within(x, TRIG_MAX).all_negative()
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {

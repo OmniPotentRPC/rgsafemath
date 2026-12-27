@@ -14,9 +14,9 @@ and `inputs`, where `sweep_hard_cases.c` found the largest errors of this and ea
 versions. This script evaluates each kernel at its inputs with 256-bit mpmath arithmetic
 and writes one row per input to `crates/rgsafemath-core/tests/data/hard_cases.tsv`:
 
-    kernel    x    y = nearest binary64 of f(x)    (f(x) - y) / ulp(y)
+    kernel    x    y = nearest binary64 of f(x)    (f(x) - y) / ulp(y)    max_ulp
 
-The three numbers are binary64 bit patterns in hexadecimal.
+The three numbers after the kernel are binary64 bit patterns in hexadecimal.
 
 `verify_ulp.py`, `audit_v020_binary_ulp.py` and `statistics_oracles.py` import from here.
 
@@ -248,6 +248,17 @@ EXACT = {
     "phi2_certified": lambda x: (mp.expm1(x) - x) / (x * x) if x else mp.mpf(1) / 2,
     "sinpi_certified": mp.sinpi,
     "cospi_certified": mp.cospi,
+    "sin_certified": mp.sin,
+    "cos_certified": mp.cos,
+    "tan_certified": mp.tan,
+    "sinh_certified": mp.sinh,
+    "cosh_certified": mp.cosh,
+    "tanh_certified": mp.tanh,
+    "asinh_certified": mp.asinh,
+    "acosh_certified": mp.acosh,
+    "atanh_certified": mp.atanh,
+    # `mp.cbrt` of a negative number is its principal root, which is complex.
+    "cbrt_certified": lambda x: mp.sign(x) * mp.cbrt(abs(x)),
     "sinhc": lambda x: mp.sinh(x) / x if x else mp.mpf(1),
     "sinhc_e": lambda x: (x * mp.cosh(x) - mp.sinh(x)) / x**3 if x else mp.mpf(1) / 3,
     "ln_gamma_certified": ln_gamma,
@@ -271,7 +282,7 @@ def last_place(v: mp.mpf) -> int:
 
 
 def nearest(v: mp.mpf) -> float:
-    """Round once to the nearest binary64.
+    """Round once to the nearest binary64. A negative number that is too small gives -0.0.
 
     A magnitude of at least 2^1024 is an infinity. `math.ldexp` raises
     `OverflowError` for that conversion, and the table has to keep the argument.
@@ -282,7 +293,8 @@ def nearest(v: mp.mpf) -> float:
         return math.inf if v > 0 else -math.inf
     if mp.fabs(v) >= mp.power(2, 1024):
         return math.inf if v > 0 else -math.inf
-    return math.ldexp(int(mp.nint(mp.ldexp(v, -last_place(v)))), last_place(v))
+    places = int(mp.nint(mp.ldexp(abs(v), -last_place(v))))
+    return math.copysign(math.ldexp(places, last_place(v)), v)
 
 
 def ulp_error(got: float, exact: mp.mpf) -> float:
@@ -303,8 +315,9 @@ def hard_cases() -> dict[str, dict]:
     }
 
 
-def table_row(function: str, arguments: Iterable[float], exact: mp.mpf) -> str:
-    """The arguments, the binary64 number nearest to `exact`, and the remainder in ulps."""
+def table_row(function: str, arguments: Iterable[float], exact: mp.mpf, *more: object) -> str:
+    """The arguments, the binary64 number nearest to `exact`, the remainder in ulps, and
+    `more` as decimal text."""
     y = nearest(exact)
     if math.isfinite(y):
         remainder = nearest((exact - y) / math.ulp(y))
@@ -313,12 +326,12 @@ def table_row(function: str, arguments: Iterable[float], exact: mp.mpf) -> str:
         # the function returns that same non-finite value.
         remainder = 0.0
     numbers = (*arguments, y, remainder)
-    return "\t".join((function, *map(to_bits, numbers))) + "\n"
+    return "\t".join((function, *map(to_bits, numbers), *map(str, more))) + "\n"
 
 
 def table() -> str:
     return "".join(
-        table_row(kernel, [x], mp.mpf(EXACT[kernel](mp.mpf(x))))
+        table_row(kernel, [x], mp.mpf(EXACT[kernel](mp.mpf(x))), case["max_ulp"])
         for kernel, case in hard_cases().items()
         for x in case["inputs"]
     )

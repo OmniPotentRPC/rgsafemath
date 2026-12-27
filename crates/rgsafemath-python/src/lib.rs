@@ -46,6 +46,13 @@ use rgsafemath_core::{
     sym_gev_b_orthonormalize_colmajor, sym_gev_exact_rayleigh, sym_gev_exact_residual,
     sym_gev_subset_refine, sym_gev_subset_refine_block2_colmajor,
 };
+use rgsafemath_core::{
+    acosh_certified, asinh_certified, atanh_certified, cbrt_certified, cos_certified,
+    cos_certified_slice, cosh_certified, cosh_certified_slice, hypot_certified, pow_certified,
+    sin_certified, sin_certified_slice, sincos_certified, sincos_certified_slice, sinh_certified,
+    sinh_certified_slice, sinhcosh_certified, sinhcosh_certified_slice, tan_certified,
+    tanh_certified, tanh_certified_slice,
+};
 use rgsafemath_core::{erfcx_deriv_certified, erfcx_deriv_certified_slice};
 
 type PyArray1Bound<'py, T> = Bound<'py, PyArray1<T>>;
@@ -1762,7 +1769,16 @@ fn py_sincospi_certified_slice<'py>(
     py: Python<'py>,
     xs: PyReadonlyArray1<'_, f64>,
 ) -> PyResult<PairArray1Out<'py>> {
-    let data = slice_f64_1d(&xs, "xs")?;
+    map_pair_slice(py, &xs, sincospi_certified_slice)
+}
+
+/// Runs a slice kernel with two results per element without the interpreter lock.
+fn map_pair_slice<'py>(
+    py: Python<'py>,
+    xs: &PyReadonlyArray1<'_, f64>,
+    kernel: fn(&[f64], &mut [f64], &mut [f64]),
+) -> PyResult<PairArray1Out<'py>> {
+    let data = slice_f64_1d(xs, "xs")?;
     let n = data.len();
     let mut s_out = vec![0.0_f64; n];
     let mut c_out = vec![0.0_f64; n];
@@ -1774,7 +1790,7 @@ fn py_sincospi_certified_slice<'py>(
         let xs = unsafe { ref_at(in_addr, n) };
         let s_dst = unsafe { mut_at(s_addr, n) };
         let c_dst = unsafe { mut_at(c_addr, n) };
-        sincospi_certified_slice(xs, s_dst, c_dst);
+        kernel(xs, s_dst, c_dst);
     });
     Ok((s_out.into_pyarray(py), c_out.into_pyarray(py)))
 }
@@ -1782,6 +1798,132 @@ fn py_sincospi_certified_slice<'py>(
 #[pyfunction]
 fn py_sinhc_pair_certified(x: f64) -> (f64, f64) {
     sinhc_pair_certified(x)
+}
+
+#[pyfunction]
+fn py_sin_certified(x: f64) -> f64 {
+    sin_certified(x)
+}
+
+#[pyfunction]
+fn py_cos_certified(x: f64) -> f64 {
+    cos_certified(x)
+}
+
+#[pyfunction]
+fn py_tan_certified(x: f64) -> f64 {
+    tan_certified(x)
+}
+
+#[pyfunction]
+fn py_sinh_certified(x: f64) -> f64 {
+    sinh_certified(x)
+}
+
+#[pyfunction]
+fn py_cosh_certified(x: f64) -> f64 {
+    cosh_certified(x)
+}
+
+#[pyfunction]
+fn py_tanh_certified(x: f64) -> f64 {
+    tanh_certified(x)
+}
+
+#[pyfunction]
+fn py_asinh_certified(x: f64) -> f64 {
+    asinh_certified(x)
+}
+
+#[pyfunction]
+fn py_acosh_certified(x: f64) -> f64 {
+    acosh_certified(x)
+}
+
+#[pyfunction]
+fn py_atanh_certified(x: f64) -> f64 {
+    atanh_certified(x)
+}
+
+#[pyfunction]
+fn py_cbrt_certified(x: f64) -> f64 {
+    cbrt_certified(x)
+}
+
+#[pyfunction]
+fn py_pow_certified(x: f64, y: f64) -> f64 {
+    pow_certified(x, y)
+}
+
+#[pyfunction]
+fn py_hypot_certified(x: f64, y: f64) -> f64 {
+    hypot_certified(x, y)
+}
+
+#[pyfunction]
+fn py_sincos_certified(x: f64) -> (f64, f64) {
+    sincos_certified(x)
+}
+
+#[pyfunction]
+fn py_sinhcosh_certified(x: f64) -> (f64, f64) {
+    sinhcosh_certified(x)
+}
+
+#[pyfunction]
+fn py_sin_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, sin_certified_slice)
+}
+
+#[pyfunction]
+fn py_cos_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, cos_certified_slice)
+}
+
+#[pyfunction]
+fn py_sinh_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, sinh_certified_slice)
+}
+
+#[pyfunction]
+fn py_cosh_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, cosh_certified_slice)
+}
+
+#[pyfunction]
+fn py_tanh_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, tanh_certified_slice)
+}
+
+#[pyfunction]
+fn py_sincos_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<PairArray1Out<'py>> {
+    map_pair_slice(py, &xs, sincos_certified_slice)
+}
+
+#[pyfunction]
+fn py_sinhcosh_certified_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<PairArray1Out<'py>> {
+    map_pair_slice(py, &xs, sinhcosh_certified_slice)
 }
 
 #[pyfunction]
@@ -2909,6 +3051,27 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_sincospi_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_sincospi_certified_slice, m)?)?;
     m.add_function(wrap_pyfunction!(py_sinhc_pair_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sin_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cos_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_tan_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sinh_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cosh_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_tanh_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_asinh_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_acosh_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_atanh_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cbrt_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_pow_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_hypot_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sincos_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sinhcosh_certified, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sin_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cos_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sinh_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_cosh_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_tanh_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sincos_certified_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sinhcosh_certified_slice, m)?)?;
     m.add_function(wrap_pyfunction!(py_ldexp_f64, m)?)?;
     m.add_function(wrap_pyfunction!(py_atan2_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_asin_certified, m)?)?;

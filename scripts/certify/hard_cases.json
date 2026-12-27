@@ -415,5 +415,143 @@
       "0x3fe7ef17abe09750",
       "0x3fe9dfa186cf23e6"
     ]
+  },
+  "sin_certified": {
+    "max_ulp": 0.52,
+    "inputs": [
+      "0x6548c1fc74a58558",
+      "0x40214d37d5814301",
+      "0x404ca8cd870969ed",
+      "0x41899265ab1a17c5",
+      "0x3fe8d59e7cede35f",
+      "0x4002e5a398769650",
+      "0x3fe9d50e84493db7",
+      "0x3eafb39f9b638ae7",
+      "0x3fe90dd6d57b385a"
+    ]
+  },
+  "cos_certified": {
+    "max_ulp": 0.52,
+    "inputs": [
+      "0x7d2d8be34e550e33",
+      "0x4002be46c9fe08bf",
+      "0x3fea265fe9324d15",
+      "0x3fe9353d7ff33f51",
+      "0x4044062d0765e5e8",
+      "0x4065b27c34bcc68a",
+      "0x400f44687050caa4",
+      "0x3fe76447bc734c45",
+      "0x3fe96a039ed8e29c",
+      "0x7fc61a3db8c8d129"
+    ]
+  },
+  "tan_certified": {
+    "max_ulp": 0.501,
+    "inputs": [
+      "0x4100b312c74377b1",
+      "0x3ffb31c58442f41f",
+      "0x3ffb2c614e7ce6e1",
+      "0x3ff71c5df6d50a52",
+      "0x401ee42bb86f273d",
+      "0x423e1e76165c5ad9",
+      "0x3fbfc491925bd9ac",
+      "0x3ea64760c8d1fbf0"
+    ]
+  },
+  "sinh_certified": {
+    "max_ulp": 0.502,
+    "inputs": [
+      "0x408628a1402546c6",
+      "0x4086338f11bb4cd1",
+      "0x408633b855d07270",
+      "0x40862315b448add6",
+      "0x3f87d7d21095711f",
+      "0x3fbe32ab2697e977",
+      "0x40829adcad053934",
+      "0x400b1c69501563db",
+      "0x3e8d729a963119ed"
+    ]
+  },
+  "cosh_certified": {
+    "max_ulp": 0.502,
+    "inputs": [
+      "0x408622bd0188ffd9",
+      "0x408623191efcfa9b",
+      "0x408622ec22e0598a",
+      "0x4086289e8150c8b0",
+      "0x40791fe57263c86f",
+      "0x401fd5f1af089c1e",
+      "0x3feea64f832e281d",
+      "0x3f774ec5e000db64"
+    ]
+  },
+  "tanh_certified": {
+    "max_ulp": 0.501,
+    "inputs": [
+      "0x3f78869d9955792f",
+      "0x3f78168b006bb641",
+      "0x3f78ac896e25523c",
+      "0x3f77f5028718ed09",
+      "0x3fbcf5564af4ffb2",
+      "0x403283223f51f5eb",
+      "0x3ea64760c8d1fbf0"
+    ]
+  },
+  "asinh_certified": {
+    "max_ulp": 0.501,
+    "inputs": [
+      "0x3f7e35a1c8287d38",
+      "0x3f7fde48e4b90857",
+      "0x3f7ed723fc2338b7",
+      "0x3f7f2df36f06c6e3",
+      "0x3f9f9c6679cd1551",
+      "0x7c9f2635012be3f6",
+      "0x5b1522f34c245b29",
+      "0x41c2db099cf4d809",
+      "0x3e8d729a963119ed",
+      "0x417001975f5e07cd",
+      "0x419022719508476b"
+    ]
+  },
+  "acosh_certified": {
+    "max_ulp": 0.501,
+    "inputs": [
+      "0x3ff0000eba671284",
+      "0x3ff0000fa60b3771",
+      "0x3ff0000ef6164696",
+      "0x3ff0000ffa90481b",
+      "0x783a793ee0e79602",
+      "0x5dce5a2a16d92ca8",
+      "0x416eda952a4f5a26",
+      "0x3ffd0c343de7921f",
+      "0x41701085b6c3e590",
+      "0x41900d98d7d97fd2",
+      "0x3ff0000002d0067e"
+    ]
+  },
+  "atanh_certified": {
+    "max_ulp": 0.501,
+    "inputs": [
+      "0x3f6dc406946dd53c",
+      "0x3f6c48b6edb6d234",
+      "0x3f6e16c406700222",
+      "0x3f6ef4a1a39a2ce9",
+      "0x3faa88e98ed8bad2",
+      "0x3feffff8764a154a",
+      "0x3fecd8973941ca6f",
+      "0x3ea64760c8d1fbf0"
+    ]
+  },
+  "cbrt_certified": {
+    "max_ulp": 0.501,
+    "inputs": [
+      "0x7fb8c3ed4683399a",
+      "0x7bf1b4c4d4abe868",
+      "0x44bbb3ad5a7bdab6",
+      "0x401abb20a3de7c34",
+      "0x40099e81edbbe2c7",
+      "0x3fffbdb67829b8cb",
+      "0x000e69752830a27d"
+    ]
   }
 }

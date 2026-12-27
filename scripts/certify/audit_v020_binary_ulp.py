@@ -5,7 +5,8 @@
 # ///
 # MIT License
 # Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
-"""Accuracy audit of the special functions in the compiled C library.
+"""Accuracy audit of the compiled C library: the special functions, the circular and hyperbolic
+functions of `circular.rs` and `hyperbolic.rs`, and the cube root.
 
 Each kernel runs on a fixed grid, and again on its inputs in `hard_cases.json`, where
 `sweep_hard_cases.c` found the largest errors. The exact values have 256 bits.
@@ -54,6 +55,19 @@ NORMAL_GRID = [
     *lin(38.0, 38.6, 500),
 ]
 SINHC_GRID = [*geom(1e-8, 1.0, 1500), *lin(1.0, 715.0, 2500)]
+# Angles in radians: multiples of pi / 4 and their neighbours, and both reductions, which
+# meet at 2^30.
+ANGLE_GRID = [
+    *lin(-10.0, 10.0, 2001),
+    *(math.nextafter(k * math.pi / 4, side) for k in range(-40, 41) for side in (-99.0, 99.0)),
+    *geom(1e-300, 1e300, 3000),
+    *(math.ldexp(1.0 + k / 64, 30) for k in range(-32, 64)),
+]
+HYPERBOLIC_GRID = [
+    *geom(1e-300, 1e-3, 500),
+    *lin(-4.0, 4.0, 2001),
+    *lin(-710.4, 710.4, 1500),
+]
 
 GRIDS = {
     "erfcx_certified": [
@@ -105,6 +119,20 @@ GRIDS = {
     "cospi_certified": TRIG_GRID,
     "sinhc": SINHC_GRID,
     "sinhc_e": SINHC_GRID,
+    "sin_certified": ANGLE_GRID,
+    "cos_certified": ANGLE_GRID,
+    "tan_certified": ANGLE_GRID,
+    "sinh_certified": HYPERBOLIC_GRID,
+    "cosh_certified": HYPERBOLIC_GRID,
+    "tanh_certified": [*geom(1e-300, 1e-3, 500), *lin(-20.0, 20.0, 3001), math.inf, -math.inf],
+    "asinh_certified": [*geom(1e-300, 1e300, 2500), *lin(-10.0, 10.0, 1501)],
+    "acosh_certified": [*(1.0 + geom(1e-15, 9.0, 2000)), *geom(10.0, 1e300, 1500)],
+    "atanh_certified": [
+        *geom(1e-300, 1e-3, 500),
+        *lin(-0.999, 0.999, 2001),
+        *(1.0 - geom(1e-15, 1e-3, 500)),
+    ],
+    "cbrt_certified": [*geom(5e-324, 1.7e308, 2500), *lin(-10.0, 10.0, 1501)],
     # The result crosses 0 at asinh(1) = 0.881, where no relative bound holds.
     "log_sinh_positive": [
         *geom(1e-12, 0.1, 500),

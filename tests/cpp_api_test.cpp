@@ -335,6 +335,45 @@ int main() {
         rgsafemath::cospi_certified, [](const std::vector<double> &in, std::vector<double> &out) {
             rgsafemath::cospi_certified_slice(in, out);
         });
+    CHECK(matches_scalar(
+        rgsafemath::sin_certified, [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::sin_certified_slice(in, out);
+        }));
+    CHECK(matches_scalar(
+        rgsafemath::cos_certified, [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::cos_certified_slice(in, out);
+        }));
+    CHECK(matches_scalar(
+        rgsafemath::sinh_certified, [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::sinh_certified_slice(in, out);
+        }));
+    CHECK(matches_scalar(
+        rgsafemath::cosh_certified, [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::cosh_certified_slice(in, out);
+        }));
+    CHECK(matches_scalar(
+        rgsafemath::tanh_certified, [](const std::vector<double> &in, std::vector<double> &out) {
+            rgsafemath::tanh_certified_slice(in, out);
+        }));
+    {
+        std::vector<double> first(slice_in.size());
+        std::vector<double> second(slice_in.size());
+        rgsafemath::sincos_certified_slice(slice_in, first, second);
+        for (std::size_t i = 0; i < slice_in.size(); ++i) {
+            CHECK(std::pair(first[i], second[i]) == rgsafemath::sincos_certified(slice_in[i]));
+        }
+        rgsafemath::sinhcosh_certified_slice(slice_in, first, second);
+        for (std::size_t i = 0; i < slice_in.size(); ++i) {
+            CHECK(std::pair(first[i], second[i]) == rgsafemath::sinhcosh_certified(slice_in[i]));
+        }
+    }
+    CHECK(std::fabs(rgsafemath::tan_certified(0.5) - std::tan(0.5)) < 1e-15);
+    CHECK(std::fabs(rgsafemath::asinh_certified(0.5) - std::asinh(0.5)) < 1e-15);
+    CHECK(std::fabs(rgsafemath::acosh_certified(1.5) - std::acosh(1.5)) < 1e-15);
+    CHECK(std::fabs(rgsafemath::atanh_certified(0.5) - std::atanh(0.5)) < 1e-15);
+    CHECK(rgsafemath::pow_certified(-2.0, 3.0) == -8.0);
+    CHECK(rgsafemath::hypot_certified(3.0, 4.0) == 5.0);
+    CHECK(rgsafemath::cbrt_certified(-27.0) == -3.0);
     CHECK(exp_ok);
     const std::vector<double> ln_in = {1.0e-300, 0.5, 1.0, std::exp(1.0), 2.0, 1.0e20};
     std::vector<double> ln_out(ln_in.size());

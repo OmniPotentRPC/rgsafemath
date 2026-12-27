@@ -4,6 +4,31 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-26
+
+### Added
+- **Circular functions of an angle in radians (`circular`, `no_std`):** `sin_certified`, `cos_certified`, `sincos_certified` and `tan_certified` for every binary64 angle.
+  The angle times `1/pi` is an unevaluated sum of 160 bits, and above `2^30` the 192 bits of `1/pi` that decide the result (Payne and Hanek).
+- **Hyperbolic functions (`hyperbolic`, `no_std`):** `sinh_certified`, `cosh_certified`, `sinhcosh_certified`, `tanh_certified`, `asinh_certified`, `acosh_certified` and `atanh_certified`.
+  Nothing cancels near a zero of the function.
+- **Powers and roots (`power`, `no_std`):** `pow_certified` with the special cases of C99, `hypot_certified` and `cbrt_certified`.
+- Slices of `sin`, `cos`, `sincos`, `sinh`, `cosh`, `sinhcosh` and `tanh`, which return the bits of the scalar functions.
+- Rust, C, C++, Fortran and Python have all of them.
+- **Rounding to one side (`outward`, `no_std`):** `add_up`, `sub_up`, `mul_up`, `div_up`, `sqrt_up` and the same five with `_down`.
+  Each returns the number next to the exact result on its side, and an exact result unchanged.
+
+### Changed
+- The slices of `atan`, `asin` and `acos` take 3.0, 4.9 and 6.5 ns per number on a Ryzen 9 9950X, where they took 27, 30 and 29.
+  They return the same bits.
+  The functions that test their arguments are inline now.
+  Compiled on their own, those helpers lack target CPU features, so each vector operation became a function call.
+
+### Fixed
+- Both `atan2_certified` and `angle_rad` retain the division residual and low quadrant-offset bits until final rounding. Output bits change as recorded in `tests/kernel_bits.rs`, and scalar and slice calls agree at subnormal midpoints.
+- A long WebGPU `dot2` from Python on a slow machine returns its value.
+  Python stopped its Node process after three minutes and reported that WebGPU is absent.
+  It now waits longer as the input grows, as the runner does.
+
 ## [0.14.0] - 2026-12-26
 
 The functions that `tests/kernel_bits.rs` covers return the same bits as in v0.13.0.

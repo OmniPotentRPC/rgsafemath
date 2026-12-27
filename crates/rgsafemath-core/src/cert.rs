@@ -718,7 +718,7 @@ mod embedded_round {
 }
 
 #[inline(always)]
-fn add_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+pub(crate) fn add_directed<const UP: bool>(a: f64, b: f64) -> f64 {
     #[cfg(all(
         not(feature = "portable"),
         target_arch = "x86_64",
@@ -738,7 +738,7 @@ fn add_directed<const UP: bool>(a: f64, b: f64) -> f64 {
 }
 
 #[inline(always)]
-fn mul_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+pub(crate) fn mul_directed<const UP: bool>(a: f64, b: f64) -> f64 {
     #[cfg(all(
         not(feature = "portable"),
         target_arch = "x86_64",
@@ -758,7 +758,7 @@ fn mul_directed<const UP: bool>(a: f64, b: f64) -> f64 {
 }
 
 #[inline(always)]
-fn div_directed<const UP: bool>(a: f64, b: f64) -> f64 {
+pub(crate) fn div_directed<const UP: bool>(a: f64, b: f64) -> f64 {
     #[cfg(all(
         not(feature = "portable"),
         target_arch = "x86_64",
@@ -1090,7 +1090,9 @@ pub(crate) fn decode_f64(x: f64) -> (bool, u64, i32) {
 /// to nearest even (IEEE-754) at the very end.
 ///
 /// Serves as a portable, zero-dependency reference oracle equivalent to
-/// infinite-precision MPFR for auditing compensated summation kernels.
+/// infinite-precision MPFR for auditing compensated summation kernels. It adds
+/// big integers on the heap. [`repro_sum`](crate::repro_sum) rounds the same
+/// sum once from an accumulator on the stack and is the one to call at run time.
 pub fn exact_sum_f64(values: &[f64]) -> f64 {
     let mut terms: Vec<(bool, u128, i32)> = Vec::with_capacity(values.len());
     let mut min_exp = i32::MAX;
@@ -1113,6 +1115,9 @@ pub fn exact_sum_f64(values: &[f64]) -> f64 {
 
 /// Exact infinite-precision dot product of finite `f64` slices, correctly
 /// rounded once to nearest even at the end.
+///
+/// A reference like [`exact_sum_f64`]. [`repro_dot`](crate::repro_dot) is the
+/// one to call at run time.
 pub fn exact_dot_f64(x: &[f64], y: &[f64]) -> f64 {
     assert_eq!(x.len(), y.len());
     let mut terms: Vec<(bool, u128, i32)> = Vec::with_capacity(x.len());

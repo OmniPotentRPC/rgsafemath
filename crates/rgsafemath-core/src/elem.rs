@@ -587,6 +587,7 @@ pub fn ln1p_certified(t: f64) -> f64 {
 /// `|t| < 2^-7`, the cutoff in [`ln1p_dd`].
 const LN1P_SMALL: f64 = 0.007_812_5;
 
+#[inline(always)]
 fn ln1p_fast<L: Lanes>(t: L) -> L {
     // Sign bit set for `-0.5 <= t <= 1e6`, excluding zero.
     let wide = t.abs().abs_within(1.0e6);
@@ -1094,6 +1095,7 @@ fma_dispatch! {
 const EXPM1_TINY: f64 = 5.551_115_123_125_783e-17;
 
 /// Sign bit set on the lanes where [`expm1_inline`] uses [`expm1_dd`].
+#[inline(always)]
 fn expm1_fast<L: Lanes>(x: L) -> L {
     let hi = x - L::splat(45.0);
     let lo = x + L::splat(39.0);
@@ -1132,15 +1134,21 @@ fn exp_split_lanes<L: Lanes>(x: L) -> ((L, L), (L, L)) {
     ((th * scale, tl * scale), (p, p_lo))
 }
 
-/// [`expm1_dd`] on every lane, rounded once.
+/// [`expm1_dd`] on every lane, with the same bits.
 #[inline(always)]
-fn expm1_lanes<L: Lanes>(x: L) -> L {
+pub(crate) fn expm1_dd_lanes<L: Lanes>(x: L) -> (L, L) {
     let ((t, t_lo), (p, p_lo)) = exp_split_lanes(x);
     let (m, m_err) = t.two_prod(p);
     let m_lo = m_err + (t * p_lo + t_lo * p);
     let (u, u_lo) = two_sum(t, -L::splat(1.0));
     let (v, v_lo) = two_sum(u, m);
-    let (hi, lo) = fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)));
+    fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
+}
+
+/// [`expm1_dd_lanes`], rounded once.
+#[inline(always)]
+fn expm1_lanes<L: Lanes>(x: L) -> L {
+    let (hi, lo) = expm1_dd_lanes(x);
     hi + lo
 }
 
@@ -1311,6 +1319,7 @@ fn atan_fast<L: Lanes>(x: L) -> L {
 }
 
 /// Sign bit set where [`atan_inline`] does not need the 33rd table entry.
+#[inline(always)]
 fn atan_domain<L: Lanes>(x: L) -> L {
     let ax = x.abs();
     let not_nan = ax.sub_bits(0x7ff0_0000_0000_0001);
@@ -1656,14 +1665,14 @@ fn asin_gap_mask<L: Lanes>(x: L) -> L {
     above.and(below)
 }
 
-/// [`asin_certified`] where `|x| <= 0.5`. The second argument of `atan2` stays positive,
-/// so the call is `atan` of the same ratio.
+/// [`asin_certified`] on the central interval, where the denominator is positive.
 #[inline(always)]
 fn asin_lanes<L: Lanes>(x: L) -> L {
     let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
     atan_lanes(x / s)
 }
 
+#[inline(always)]
 fn asin_domain<L: Lanes>(x: L) -> L {
     let inside = x.abs().abs_within(1.0);
     let s = ((L::splat(1.0) - x) * (L::splat(1.0) + x)).sqrt();
@@ -1828,7 +1837,7 @@ fn acos_gap_mask<L: Lanes>(x: L) -> L {
 }
 
 /// [`acos_certified`] on `[0.05, 1]`. Both square roots are non-negative and the
-/// second one is positive, so `atan2` is `atan` of the ratio.
+/// denominator is positive.
 #[inline(always)]
 fn acos_lanes<L: Lanes>(x: L) -> L {
     let a = (L::splat(1.0) - x).sqrt();
@@ -1836,6 +1845,7 @@ fn acos_lanes<L: Lanes>(x: L) -> L {
     L::splat(2.0) * atan_lanes(a / b)
 }
 
+#[inline(always)]
 fn acos_domain<L: Lanes>(x: L) -> L {
     let inside = x.abs().abs_within(1.0);
     let a = (L::splat(1.0) - x).sqrt();
@@ -1958,51 +1968,166 @@ pub fn acos_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
     map_switch_parallel::<AcosSmall, AcosOuter, AcosGap, Acos, 4>(xs, out);
 }
 
-/// One uniform-sign block of [`atan2_certified`].
-///
-/// A block whose `x` values are all positive, or all negative, and all finite,
-/// is `atan(y/x)` plus `pi` with the sign of `y` when `x` is negative.
-/// Anything else, including a zero `x`, uses [`atan2_certified`] on each pair.
+// An unrounded atan of min(|y|, |x|) / max(|y|, |x|). Entry 32
+// uses the scalar table when any ratio in the vector needs it.
+struct AtanUnitPair;
+
+impl Kernel<2> for AtanUnitPair {
+    #[inline(always)]
+    fn covers<L: Lanes>(x: L) -> bool {
+        atan_fast(x).all_negative()
+    }
+    #[inline(always)]
+    fn eval<L: Lanes>(x: L) -> [L; 2] {
+        let (hi, lo) = atan_unit_dd(x);
+        [hi, lo]
+    }
+    #[inline(always)]
+    fn scalar(x: f64) -> [f64; 2] {
+        let (hi, lo) = atan_unit_hi_lo(x);
+        [hi, lo]
+    }
+}
+
+#[inline(always)]
+fn atan2_ratio(y: f64, x: f64) -> f64 {
+    let (a, b) = (abs_f64(y), abs_f64(x));
+    if a > b { b / a } else { a / b }
+}
+
+// Add the quadrant before the last rounding. For |y| > |x| the
+// magnitude is pi/2 +/- a. Otherwise it is a or pi - a.
+#[inline(always)]
+fn atan2_quadrant(a: (f64, f64), swapped: bool, left: bool) -> (f64, f64) {
+    if !swapped && !left {
+        return two_sum(a.0, a.1);
+    }
+    let k = if swapped { 1.0 } else { 2.0 };
+    let (hi, err) = two_sum(k * PI_2_HI, if swapped && left { a.0 } else { -a.0 });
+    let low = if swapped && left { a.1 } else { -a.1 };
+    two_sum(hi, (err + low) + k * PI_2_LO)
+}
+
+// Near a rounding midpoint reduce the original operands about a = i/32.
+// The reduced argument is at most 1/64. The alternating series through
+// z^17 leaves at most |z|^19 / 19. The table carries both parts of atan(a).
+#[cold]
+fn atan2_refine(n: f64, d: f64, ratio: f64) -> (f64, f64) {
+    let i = round_to_i64(ratio * 32.0) as usize;
+    let a = (i as f64) * (1.0 / 32.0);
+    let num = fma_f64(-a, d, n);
+    let (p, pe) = two_prod_fma(a, n);
+    let (den, de) = two_sum(d, p);
+    let z = num / den;
+    let zl = (fma_f64(-z, den, num) - z * (de + pe)) / den;
+    let (w, wl) = mul_hi_lo(z, zl, z, zl);
+    let (mut h, mut l) = (0.0, 0.0);
+    for j in (1..=8).rev() {
+        let odd = (2 * j + 1) as f64;
+        let sign = if j & 1 == 0 { 1.0 } else { -1.0 };
+        let c = sign / odd;
+        let cl = fma_f64(-c, odd, sign) / odd;
+        let (m, ml) = mul_hi_lo(h, l, w, wl);
+        let (s, e) = two_sum(c, m);
+        (h, l) = two_sum(s, (e + cl) + ml);
+    }
+    let (z3, z3l) = mul_hi_lo(z, zl, w, wl);
+    let (tail, rem) = mul_hi_lo(z3, z3l, h, l);
+    let (t, err) = two_sum(z, tail);
+    let (ah, al) = ATAN_TABLE_HI_LO[i];
+    let (s, e) = two_sum(f64::from_bits(ah), t);
+    two_sum(s, ((e + f64::from_bits(al)) + (err + zl)) + rem)
+}
+
+// Below 2^-60 the cubic correction is smaller than the separation
+// between a non-tied binary64 quotient and a rounding midpoint. At a
+// subnormal midpoint the positive angle is strictly below the ratio.
+// Scaling both terms lets the FMA distinguish an exact tie from a
+// residual that would otherwise underflow to zero.
+#[inline(always)]
+fn atan2_tiny(n: f64, d: f64, q: f64) -> f64 {
+    if q > 0.0 && q <= f64::MIN_POSITIVE {
+        let scale = pow2_normal(64);
+        let mid = q * scale - pow2_normal(-1011);
+        if fma_f64(mid, d, -(n * scale)) == 0.0 {
+            return q.next_down();
+        }
+    }
+    q
+}
+
+// Finite inputs, x != 0. Retain the error of the division before
+// rounding the angle. The scale keeps both the FMA residual and the
+// denominator of the refined reduction in the normal range.
+#[inline(always)]
+fn atan2_finish(y: f64, x: f64, q: f64, angle: (f64, f64)) -> f64 {
+    let (ay, ax) = (abs_f64(y), abs_f64(x));
+    let swapped = ay > ax;
+    let left = x < 0.0;
+    let (mut n, mut d) = if swapped { (ax, ay) } else { (ay, ax) };
+    if q < pow2_normal(-60) {
+        let a = if swapped {
+            PI_2_HI
+        } else if left {
+            core::f64::consts::PI
+        } else {
+            atan2_tiny(n, d, q)
+        };
+        return copysign_f64(a, y);
+    }
+    if d < pow2_normal(-500) {
+        n *= pow2_normal(600);
+        d *= pow2_normal(600);
+    } else if d > pow2_normal(500) {
+        n *= pow2_normal(-600);
+        d *= pow2_normal(-600);
+    }
+    let dq = fma_f64(-q, d, n) / d;
+    let corrected = (angle.0, angle.1 + dq / (1.0 + q * q));
+    let (hi, lo) = atan2_quadrant(corrected, swapped, left);
+    let gap = if lo < 0.0 {
+        hi - hi.next_down()
+    } else {
+        hi.next_up() - hi
+    };
+    let value = if abs_f64(lo) >= 0.49 * gap {
+        let refined = atan2_refine(n, d, q);
+        atan2_quadrant(refined, swapped, left).0
+    } else {
+        hi
+    };
+    copysign_f64(value, y)
+}
+
+#[inline(always)]
+pub(crate) fn atan2_finite(y: f64, x: f64) -> f64 {
+    let q = atan2_ratio(y, x);
+    atan2_finish(y, x, q, atan_unit_hi_lo(q))
+}
+
 fn atan2_chunk(ys: &[f64], xs: &[f64], out: &mut [f64]) {
     let n = ys.len();
-    let mut ratio = [0.0; 32];
-    let mut neg = false;
-    let mut k = 0;
-    while k < n {
-        let x = xs[k];
-        let y = ys[k];
-        let pos = x > 0.0;
-        if !x.is_finite() || !y.is_finite() || x == 0.0 || (k > 0 && pos == neg) {
-            let mut j = 0;
-            while j < n {
-                out[j] = crate::siam::atan2_certified(ys[j], xs[j]);
-                j += 1;
-            }
-            return;
+    let mut ratios = [0.0; 32];
+    let mut low = [0.0; 32];
+    for i in 0..n {
+        if xs[i].is_finite() && xs[i] != 0.0 && ys[i].is_finite() {
+            ratios[i] = atan2_ratio(ys[i], xs[i]);
         }
-        neg = !pos;
-        ratio[k] = y / x;
-        k += 1;
     }
-    atan_certified_slice(&ratio[..n], out);
-    if neg {
-        let pi = core::f64::consts::PI;
-        k = 0;
-        while k < n {
-            out[k] = if ys[k].is_sign_negative() {
-                out[k] - pi
-            } else {
-                out[k] + pi
-            };
-            k += 1;
-        }
+    map_slice::<AtanUnitPair, 2>(&ratios[..n], [out, &mut low[..n]]);
+    for i in 0..n {
+        out[i] = if xs[i].is_finite() && xs[i] != 0.0 && ys[i].is_finite() {
+            atan2_finish(ys[i], xs[i], ratios[i], (out[i], low[i]))
+        } else {
+            crate::siam::atan2_certified(ys[i], xs[i])
+        };
     }
 }
 
 /// `out[i] = atan2_certified(ys[i], xs[i])`, with the same bits.
 ///
-/// A run of 32 pairs with one sign of finite nonzero `x` uses the arctangent
-/// slice. A mixed sign, a zero, or a non-finite value uses [`atan2_certified`].
+/// Each vector shares the arctangent table. Signed axes and non-finite
+/// operands take the scalar special cases without changing other lanes.
 ///
 /// # Panics
 /// If the slices differ in length.
@@ -2228,6 +2353,38 @@ mod tests {
         for (x, y) in xs.iter().zip(out.iter()) {
             assert_eq!(y.to_bits(), ln1p_certified(*x).to_bits(), "{x:e}");
         }
+    }
+
+    #[test]
+    fn atan2_keeps_the_division_residual_and_rounds_subnormal_ties_down() {
+        use crate::siam::atan2_certified;
+        // At 100 and 200 decimal digits the half angle begins
+        // 1.3985557427228890703028609004e-9. Rounding y/x first
+        // moves it to the other side of a binary64 midpoint.
+        let y = 0.5 * f64::from_bits(0x5725_c47e_c12d_175d);
+        let x = f64::from_bits(0x58dc_fda4_88a5_3e5a);
+        let expected = f64::from_bits(0x3e18_06e9_c7cb_4dbc);
+        for scale in [pow2_normal(-1000), 1.0, pow2_normal(600)] {
+            for sign in [-1.0, 1.0] {
+                let v = atan2_certified(sign * y * scale, x * scale);
+                assert_eq!(0.5 * v, sign * expected);
+            }
+        }
+        assert_eq!(
+            (0.5 * atan_certified(y / x)).to_bits(),
+            expected.to_bits() + 1
+        );
+        for k in [1, 3, 5, 7, (1_u64 << 53) - 1] {
+            let tiny = f64::from_bits(k);
+            assert_eq!(atan2_certified(tiny, 2.0).to_bits(), k / 2);
+            assert_eq!(
+                atan2_certified(-tiny, 2.0).to_bits(),
+                (-f64::from_bits(k / 2)).to_bits()
+            );
+        }
+        let mut out = [0.0; 65];
+        atan2_certified_slice(&[y; 65], &[x; 65], &mut out);
+        assert_eq!(out, [2.0 * expected; 65]);
     }
 
     #[test]

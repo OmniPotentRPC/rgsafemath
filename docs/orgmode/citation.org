@@ -6,7 +6,9 @@
 Citation
 ========
 
-Cite the software using the author metadata in ``CITATION.cff``: Rohit Goswami, ORCID `0000-0002-2393-8056 <https://orcid.org/0000-0002-2393-8056>`__.
+Use the author record in `CITATION.cff <https://github.com/OmniPotentRPC/rgsafemath/blob/main/CITATION.cff>`__
+when citing the software. The author is `Rohit Goswami <https://rgoswami.me/>`__
+(ORCID 0000-0002-2393-8056).
 
 .. ookcite-cite::
    :cff: CITATION.cff

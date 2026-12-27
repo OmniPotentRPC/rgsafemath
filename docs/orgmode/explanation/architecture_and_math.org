@@ -67,6 +67,27 @@ See @@rst::cite:`corlessLambertWFunction1996`@@ for Lambert W branches.
 Kassam--Trefethen =phi1= and =phi2= follow the contour-integral design.
 See @@rst::cite:`kassamFourthOrderTimeStepping2005`@@.
 IEEE 754-2019 =sinpi= and =cospi= have exact integer zeros.
+
+The module =rgsafemath_core::circular= takes an angle in radians.
+It multiplies the angle by \(1/\pi\) to 160 bits and removes the whole quarter
+turns without rounding.
+The series of =sinpi= takes what is left.
+Beyond \(2^{30}\) only 192 bits of \(1/\pi\) decide the result, and the kernel
+multiplies by those.
+See @@rst::cite:`payneRadianReductionTrigonometric1983`@@ for this reduction.
+For a multiple of \(\pi\), =sinpi= and =cospi= take the factor itself, so no
+rounded \(\pi\) enters.
+
+The module =rgsafemath_core::hyperbolic= starts from \(e^{|x|} - 1\) and its
+reciprocal, both unevaluated sums.
+No step subtracts two exponentials that are nearly equal.
+The inverse functions are \(\ln(1 + t)\) of a sum \(t\) that keeps its leading
+digits next to the zero of the function.
+In =rgsafemath_core::power=, =pow_certified= is the exponential of
+\(y \ln |x|\).
+An absolute error of that product is a relative error of the result, so the
+product is an unevaluated sum as well.
+
 =log_add_exp= and =log_sum_exp= follow Blanchard--Higham--Higham.
 See @@rst::cite:`blanchardAccuratelyComputingLogSumExp2021`@@.
 

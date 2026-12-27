@@ -29,6 +29,7 @@ pub mod batchgeom;
 pub mod binary128;
 pub mod centered_crt;
 pub mod cert;
+pub mod circular;
 pub mod dispatch;
 pub mod eft;
 pub mod eig_cert;
@@ -38,12 +39,15 @@ pub mod frameops;
 pub mod goal_cert;
 pub mod half;
 pub mod hwtopo;
+pub mod hyperbolic;
 // The builds without SIMD use only part of it.
 #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
 mod lanes;
 mod opt;
 pub mod ordered;
+pub mod outward;
 pub mod ozaki;
+pub mod power;
 pub mod repro;
 mod scan;
 mod shared;
@@ -94,6 +98,10 @@ pub use centered_crt::{
     plan_output_lattice, plan_output_lattice_with, residue_gemm_mod_u8,
 };
 pub use cert::{ErrorClass, Interval, exact_dot_f64, exact_sum_f64, gamma};
+pub use circular::{
+    cos_certified, cos_certified_slice, sin_certified, sin_certified_slice, sincos_certified,
+    sincos_certified_slice, tan_certified,
+};
 pub use dispatch::{
     BayesianDispatcher, DispatchPolicy, DispatcherStats, ExactGemmArm, context_features,
 };
@@ -136,6 +144,11 @@ pub use half::{
     sum_f16_certified,
 };
 pub use hwtopo::{HardwareTopology, TopologySource};
+pub use hyperbolic::{
+    acosh_certified, asinh_certified, atanh_certified, cosh_certified, cosh_certified_slice,
+    sinh_certified, sinh_certified_slice, sinhcosh_certified, sinhcosh_certified_slice,
+    tanh_certified, tanh_certified_slice,
+};
 pub use opt::{
     Boundary, DEFAULT_CHUNK_ELEMS, DEFAULT_PARALLEL_THRESHOLD, DEFAULT_STENCIL_CHUNK_CELLS,
     GridLayout, GridNeighbors, GridOrder, MAX_STENCIL_STEPS, MemoryWalk, PrefetchDistance,
@@ -153,6 +166,7 @@ pub use ozaki::{
     ozaki2_dot, ozaki2_gemm, ozaki2_gemm_colmajor, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
     u64_values_fit_f64,
 };
+pub use power::{cbrt_certified, hypot_certified, pow_certified};
 pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
 pub use short_rows::dot2_rows;
 pub use siam::{

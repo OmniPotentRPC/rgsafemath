@@ -77,8 +77,8 @@ use crate::elem::{
 use crate::lanes::{fast_two_sum, two_sum};
 use crate::siam::sqrt_f64;
 use crate::special::{
-    INV_SQRT_PI_HI, abs_sinpi_dd, dd_add, dd_div, dd_mul, erf_ratio_dd, erfcx_pos_dd, exp_minus_dd,
-    horner_dd,
+    INV_SQRT_PI_HI, abs_sinpi_dd, dd_add, dd_div, dd_mul, dd_sqrt, erf_ratio_dd, erfcx_pos_dd,
+    exp_minus_dd, horner_dd,
 };
 
 /// An unevaluated sum `hi + lo`.
@@ -634,6 +634,23 @@ fn ln_fine(x: Dd) -> Dd {
     fast_two_sum(l, l_lo + (s_lo + (r_lo + (t_lo - gap_lo))))
 }
 
+/// [`ln_fine`] of one finite positive number, with the same bits and no division.
+#[inline(always)]
+pub(crate) fn ln_fine_of(x: f64) -> Dd {
+    let (t, t_lo, r) = ln_reduce(x);
+    // ln1p_gap_series((r, 0.0)) without the products with zero.
+    let mut y = fast_two_sum(0.25, r * polynomial(&LN1P_GAP_TAIL, r));
+    for c in [(-ONE_THIRD_HI, -ONE_THIRD_LO), (0.5, 0.0)] {
+        let (p, p_err) = two_prod_fma(y.0, r);
+        let (s, s_err) = fast_two_sum(c.0, p);
+        y = (s, s_err + (fma_f64(y.1, r, p_err) + c.1));
+    }
+    let (gap, gap_lo) = dd_mul(two_prod_fma(r, r), y);
+    let (s, s_lo) = two_sum(t, r);
+    let (l, l_lo) = two_sum(s, -gap);
+    fast_two_sum(l, l_lo + (s_lo + (t_lo - gap_lo)))
+}
+
 /// `ln(v)` for `v = 1 + u`, with a small relative error for a small `u` too.
 #[inline(always)]
 fn ln1p_fine(u: Dd, v: Dd) -> Dd {
@@ -678,7 +695,7 @@ fn ln_gamma_drop(b: f64, a: f64) -> Dd {
     if b > TWO_80 {
         // The next term a (a - 1) / (2 b) is below the last place of a double-double
         // value of size `a`: `b` exceeds 2^80 and `a` is below 8.
-        let l = ln_fine((b, 0.0));
+        let l = ln_fine_of(b);
         return dd_mul(a, (-l.0, -l.1));
     }
     let mut c = (b, 0.0);
@@ -730,7 +747,7 @@ fn ln_beta_large(a: f64, b: f64) -> Dd {
     let h = quotient(a, b);
     let u = dd_mul(two_sum(a, -0.5), ln_fine(dd_add(ONE, quotient(b, a))));
     let v = dd_mul((b, 0.0), ln1p_fine(h, dd_add(ONE, h)));
-    let l = ln_fine((b, 0.0));
+    let l = ln_fine_of(b);
     let mu = beta_correction(a, b, h);
     let falling = dd_add(dd_add((0.5 * l.0, 0.5 * l.1), u), v);
     dd_sub(
@@ -759,7 +776,7 @@ fn ln_beta_inline(a: f64, b: f64) -> f64 {
         return 0.0 - ln_inline(a * b);
     }
     if a < 8.0 {
-        let (hi, lo) = dd_sub(ln_beta_times_small(a, b), ln_fine((a, 0.0)));
+        let (hi, lo) = dd_sub(ln_beta_times_small(a, b), ln_fine_of(a));
         return hi + lo;
     }
     // ln B(a, b) is proportional to (a, b) up to terms far below its last place.
@@ -854,13 +871,6 @@ const GAUSS_WEIGHTS: [(u64, u64); 18] = [
 #[inline(always)]
 fn dd_neg((hi, lo): Dd) -> Dd {
     (-hi, -lo)
-}
-
-#[inline(always)]
-fn dd_sqrt(q: Dd) -> Dd {
-    let s = sqrt_f64(q.0);
-    let (p, p_err) = two_prod_fma(s, s);
-    fast_two_sum(s, ((q.0 - p) - p_err + q.1) / (2.0 * s))
 }
 
 /// `(v.0 + v.1) * 2^m`, so that a probability below the range of binary64 keeps its digits.
@@ -980,13 +990,13 @@ fn ln_part(p: Dd, q: Dd) -> Dd {
 fn ln_beta_times_first(a: f64, b: f64) -> Dd {
     let (c, d) = if a <= b { (a, b) } else { (b, a) };
     if c >= 8.0 {
-        return dd_add(ln_beta_large(c, d), ln_fine((a, 0.0)));
+        return dd_add(ln_beta_large(c, d), ln_fine_of(a));
     }
     let l = ln_beta_times_small(c, d);
     if a <= b {
         l
     } else {
-        dd_add(l, dd_sub(ln_fine((a, 0.0)), ln_fine((b, 0.0))))
+        dd_add(l, dd_sub(ln_fine_of(a), ln_fine_of(b)))
     }
 }
 
@@ -1267,7 +1277,7 @@ struct StudentTails {
 impl StudentT {
     #[inline(always)]
     fn new(nu: f64) -> Self {
-        let ln_nu = ln_fine((nu, 0.0));
+        let ln_nu = ln_fine_of(nu);
         let (ln_center, ln_tail) = if nu < 1.0 {
             let ln_tail = ln_beta_times_small(0.5 * nu, 0.5);
             (dd_sub(ln_tail, ln_nu), ln_tail)
@@ -1293,7 +1303,7 @@ impl StudentT {
         let half_nu = 0.5 * self.nu;
         if self.nu / t / t < TWO_M110 {
             // x = nu / t^2, and the power series is 1.
-            let l = ln_fine((t, 0.0));
+            let l = ln_fine_of(t);
             let ln_x = dd_sub(self.ln_nu, (2.0 * l.0, 2.0 * l.1));
             let l = dd_sub(dd_mul((half_nu, 0.0), ln_x), self.ln_tail);
             let tail = exp_scaled(l);

@@ -571,7 +571,7 @@ pub fn ozaki2_gemm_into(
                         bmat[idx] = (bmat[idx] + sum_round).next_up();
                     }
                 }
-                if !out_val[idx].is_finite() && !(row_nonfinite[i] || col_nonfinite[j]) {
+                if !(out_val[idx].is_finite() || row_nonfinite[i] || col_nonfinite[j]) {
                     let terms = (0..k).map(|t| [a[i * k + t], b[t * n + j], 1.0]);
                     let (value, bound) = rounded_once(exact_sum_of(terms));
                     out_val[idx] = value;

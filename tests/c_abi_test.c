@@ -220,6 +220,54 @@ int main(void) {
     rgsafemath_sinhc_pair(0.5, &sh_v, &sh_e);
     CHECK(fabs(sh_v - sinh(0.5) / 0.5) < 1e-15);
 
+    /* Circular functions in radians, hyperbolic functions, powers and roots */
+    CHECK(fabs(rgsafemath_sin_certified(0.5) - sin(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_cos_certified(0.5) - cos(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_tan_certified(0.5) - tan(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_sinh_certified(0.5) - sinh(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_cosh_certified(0.5) - cosh(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_tanh_certified(0.5) - tanh(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_asinh_certified(0.5) - asinh(0.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_acosh_certified(1.5) - acosh(1.5)) < 1e-15);
+    CHECK(fabs(rgsafemath_atanh_certified(0.5) - atanh(0.5)) < 1e-15);
+    CHECK(rgsafemath_pow_certified(-2.0, 3.0) == -8.0);
+    CHECK(rgsafemath_hypot_certified(3.0, 4.0) == 5.0);
+    CHECK(rgsafemath_cbrt_certified(-27.0) == -3.0);
+    {
+        const double in[9] = {0.0, 0.5, -1.0, 2.0, -3.5, 7.25, 1e-8, -20.0, 3.0};
+        void (*const pair[2])(double, double *, double *) = {rgsafemath_sincos, rgsafemath_sinhcosh};
+        void (*const pair_slice[2])(const double *, size_t, double *, double *) = {
+            rgsafemath_sincos_slice, rgsafemath_sinhcosh_slice};
+        for (int k = 0; k < 2; ++k) {
+            double first[9], second[9];
+            pair_slice[k](in, 9, first, second);
+            for (size_t i = 0; i < 9; ++i) {
+                double a = 0.0, b = 0.0;
+                pair[k](in[i], &a, &b);
+                CHECK(first[i] == a && second[i] == b);
+                pair[k](in[i], &a, NULL);
+                CHECK(first[i] == a);
+            }
+        }
+        double same = -1.0;
+        rgsafemath_sincos(0.5, &same, &same);
+        CHECK(same == -1.0);
+
+        double (*const scalar[5])(double) = {
+            rgsafemath_sin_certified, rgsafemath_cos_certified, rgsafemath_sinh_certified,
+            rgsafemath_cosh_certified, rgsafemath_tanh_certified};
+        int32_t (*const batch[5])(const double *, double *, size_t) = {
+            rgsafemath_sin_slice, rgsafemath_cos_slice, rgsafemath_sinh_slice, rgsafemath_cosh_slice,
+            rgsafemath_tanh_slice};
+        for (int k = 0; k < 5; ++k) {
+            double out[9];
+            CHECK(batch[k](in, out, 9) == RGSAFEMATH_OK);
+            for (size_t i = 0; i < 9; ++i) {
+                CHECK(out[i] == scalar[k](in[i]));
+            }
+        }
+    }
+
     const double cl_c[2] = {1.0, 2.0};
     double cl_err = 0.0;
     double cl_val = rgsafemath_comp_clenshaw(cl_c, 2, 0.25, &cl_err);

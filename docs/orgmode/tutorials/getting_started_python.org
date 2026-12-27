@@ -70,6 +70,7 @@ An empty component axis gives zero for each row.
 
 =erfcx_certified_slice= evaluates =erfcx= over a =float64= buffer.
 =sincospi_certified_slice= evaluates =sinpi= and =cospi= together.
+=sincos_certified_slice= does the same for angles in radians.
 =erfcx(0)= is 1, and =sinpi(0.5)= / =cospi(0.5)= are 1 and 0.
 
 #+BEGIN_SRC python

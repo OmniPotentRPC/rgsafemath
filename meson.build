@@ -15,13 +15,14 @@ project(
 rgsafemath_scalar_inc = include_directories('include')
 rgsafemath_scalar_header = files('include/rgsafemath_scalar.hpp')
 rgsafemath_exact_header = files('include/rgsafemath_exact.hpp')
+rgsafemath_scalar_headers = rgsafemath_scalar_header + files('include/rgsafemath_log.hpp') + rgsafemath_exact_header
 rgsafemath_scalar_dep = declare_dependency(
   include_directories: rgsafemath_scalar_inc,
   version: meson.project_version(),
 )
 meson.override_dependency('rgsafemath_scalar', rgsafemath_scalar_dep)
 if not meson.is_subproject()
-  install_headers(rgsafemath_scalar_header, 'include/rgsafemath_log.hpp', rgsafemath_exact_header)
+  install_headers(rgsafemath_scalar_headers)
 endif
 if get_option('build_tests')
   foreach fn : ['exp', 'log', 'exact', 'ratio']
@@ -127,12 +128,17 @@ rgsafemath_dep = declare_dependency(
 )
 meson.override_dependency('rgsafemath', rgsafemath_dep)
 
+# Consumers that expose the inline C++ API must install its full closure.
+rgsafemath_api_headers = files(
+  'include/rgsafemath.h',
+  'include/rgsafemath_version.h',
+  'include/rgsafemath.hpp',
+  'include/rgsafemath_solve.hpp',
+)
+rgsafemath_cpp_headers = rgsafemath_scalar_headers + rgsafemath_api_headers
 if do_install
   install_headers(
-    'include/rgsafemath.h',
-    'include/rgsafemath_version.h',
-    'include/rgsafemath.hpp',
-    'include/rgsafemath_solve.hpp',
+    rgsafemath_api_headers,
     'include/rgsafemath_dlpack.h',
     'include/rgsafemath_eigen.hpp',
     'include/rgsafemath_mpi.h',

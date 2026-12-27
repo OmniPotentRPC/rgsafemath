@@ -2893,8 +2893,10 @@ mod tests {
         }
         // Feed both paths the same run-time operands. Folding the scalar
         // infinity product can give its invalid FMA a different NaN sign.
-        let xs = std::hint::black_box([1.0, -0.0, f64::NAN, f64::INFINITY, 1.0e-320, 1.0e308, -2.5]);
-        let ys = std::hint::black_box([2.0, 0.0, 3.0, f64::NEG_INFINITY, 1.0e-10, 1.0e-10, f64::NAN]);
+        let xs =
+            std::hint::black_box([1.0, -0.0, f64::NAN, f64::INFINITY, 1.0e-320, 1.0e308, -2.5]);
+        let ys =
+            std::hint::black_box([2.0, 0.0, 3.0, f64::NEG_INFINITY, 1.0e-10, 1.0e-10, f64::NAN]);
         let check = |width, n, (hs, rs): ([f64; 8], [f64; 8])| {
             for k in 0..n {
                 let (h, r) = unsafe { scalar_hr(xs[k], ys[k]) };
@@ -2908,10 +2910,14 @@ mod tests {
         };
         for n in 1..=7 {
             if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
-                check(512, n, unsafe { super::tail_products_dot512(xs.as_ptr(), ys.as_ptr(), 0, n) });
+                check(512, n, unsafe {
+                    super::tail_products_dot512(xs.as_ptr(), ys.as_ptr(), 0, n)
+                });
             }
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                check(256, n, unsafe { super::tail_products_dot256(xs.as_ptr(), ys.as_ptr(), 0, n) });
+                check(256, n, unsafe {
+                    super::tail_products_dot256(xs.as_ptr(), ys.as_ptr(), 0, n)
+                });
             }
         }
     }

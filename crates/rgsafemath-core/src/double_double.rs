@@ -12,8 +12,10 @@
 //! running sum with a second one for the errors (Ogita, Rump and Oishi, SIAM J. Sci. Comput.
 //! 26, 2005).
 //!
-//! Each function returns the same bits on every CPU. The bounds are for `u = 2^-53`, for finite
-//! numbers and for results that neither overflow nor come near the smallest numbers.
+//! Each function returns the same bits on every CPU. The bounds are for `u = 2^-53` and for
+//! numbers, products, sums and quotients of at most `2^1020` in magnitude. Every product, every
+//! dividend and every quotient has to be zero or at least `2^-960`, because the error of a
+//! product is far smaller than the product and has to be a binary64 number as well.
 
 use crate::lanes::packed::{Eight, Job, dispatch};
 use crate::lanes::sum::{Acc, left_out};
@@ -37,7 +39,10 @@ fn plus<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
     fast_two_sum(s, f + e)
 }
 
-/// `a / b (1 + e)` with `|e| <= 15 u^2 + 56 u^3` (algorithm 17).
+/// `a / b (1 + e)` with `|e| <= 15 u^2`: algorithm 17, with the product of algorithm 9, which
+/// takes four operations less. To first order the errors are `2 u^2` for that product, `2 u^2`
+/// and `3 u^2` for the difference of the second words and for the sum of both differences, and
+/// `3 u^2` each for the last divisor, which is `b.0` in place of `b`, and for that division.
 #[inline(always)]
 fn over<L: Lanes>(a: (L, L), b: (L, L)) -> (L, L) {
     let q = a.0 / b.0;
@@ -169,7 +174,7 @@ pub fn dd_axpy(a: [f64; 2], x: &[[f64; 2]], y: &mut [[f64; 2]]) {
 
 /// `y <- y / a` for a vector of double-double numbers.
 ///
-/// Every element of the result is `(y / a) (1 + e)` with `|e| <= 15 u^2 + 56 u^3`.
+/// Every element of the result is `(y / a) (1 + e)` with `|e| <= 15 u^2`.
 pub fn dd_divide(y: &mut [[f64; 2]], a: [f64; 2]) {
     dispatch(Divide { y, a });
 }
@@ -273,13 +278,16 @@ mod tests {
         }
     }
 
-    /// Two thirds of the sums cancel, down to the last bits of the second word.
+    /// Two thirds of the sums cancel, down to the last bits of the second word. Half of the
+    /// products have a factor of one. They are exact, so all of the error is that of the sum.
     #[test]
     fn a_sum_keeps_its_relative_error_where_the_terms_cancel() {
         let mut bits = Bits(12);
+        let one = [1.0, 0.0];
         let (mut worst, mut smallest) = (0.0_f64, f64::INFINITY);
         for case in 0..60_000 {
             let (a, x) = (pair(&mut bits, 3), pair(&mut bits, 3));
+            let (a, product_error) = if case % 6 < 3 { (a, 5.001) } else { (one, 0.0) };
             let product = times::<f64>(a.into(), x.into());
             let y = match case % 3 {
                 0 => pair(&mut bits, 3),
@@ -289,10 +297,10 @@ mod tests {
             let mut got = [y];
             dd_axpy(a, &[x], &mut got);
             let got = got[0];
-            let one = [1.0, 0.0];
+            assert_eq!(got[0], got[0] + got[1], "case {case} is not normalized");
             let error = exact(&[(a, x), (y, one), (minus(got), one)]).abs();
             let size = (a[0] * x[0]).abs();
-            let bound = (5.001 * size + 3.001 * got[0].abs()) * UU;
+            let bound = (product_error * size + 3.001 * got[0].abs()) * UU;
             assert!(error <= bound, "case {case}: {error:e} above {bound:e}");
             worst = worst.max(error / bound);
             smallest = smallest.min(got[0].abs() / size);
@@ -321,6 +329,8 @@ mod tests {
             let (y, a) = (draw(), draw());
             let mut got = [y];
             dd_divide(&mut got, a);
+            let [hi, lo] = got[0];
+            assert_eq!(hi, hi + lo, "case {case} is not normalized");
             let error = exact(&[(got[0], a), (minus(y), [1.0, 0.0])]).abs();
             let error = error / (y[0].abs() * UU);
             assert!(error <= 15.001, "case {case}: {error} u^2");

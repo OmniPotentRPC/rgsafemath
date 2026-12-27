@@ -57,7 +57,7 @@ pub(crate) trait Eight: Lanes {
     fn trade(a: Self, b: Self) -> (Self, Self);
 
     /// The first and the second numbers of eight pairs. The lanes of both hold the pairs in the
-    /// order `0 4 1 5 2 6 3 7`, which takes one shuffle less than any other.
+    /// order `0 4 1 5 2 6 3 7`, which takes one `unpack` for each vector and no table of indices.
     #[inline(always)]
     fn load_pairs(pairs: &[[f64; 2]; 8]) -> (Self, Self) {
         let (v, _) = pairs.as_flattened().as_chunks();

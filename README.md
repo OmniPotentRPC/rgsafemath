@@ -184,7 +184,7 @@ meson setup build --buildtype=release && meson compile -C build && meson test -C
 
 `rgsafemath` serves as the shared certified numerical kernel layer across:
 
-- [amsel](https://github.com/lode-org/amsel) -- Certified sparse/dense numerical solvers & Ozaki-II verification
+- amsel uses certified dense and sparse solvers and verifies [Ozaki-II products](docs/orgmode/explanation/ozaki_and_hardware.org).
 - [GaussJacobiQuad](https://gjq.rgoswami.me) -- Modern Fortran/C/Python/Rust Gauss-Jacobi quadrature with certified SIMD/EFT kernels
 - [GPRidge](https://gpridge.rgoswami.me) -- Gaussian-process surrogate acceleration with GPU-resident Q16.112 blocked Cholesky
 - [rsx-rs](https://rsx.rgoswami.me) -- Exact integer Gram & statistical genetics kernels

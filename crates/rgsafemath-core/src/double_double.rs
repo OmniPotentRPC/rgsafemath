@@ -304,12 +304,21 @@ mod tests {
         assert!(smallest < 1e-30, "the terms cancel to {smallest:e} only");
     }
 
+    /// Every other case has first words just above a power of two and second words of about
+    /// half a unit in their last place. Their errors are larger than those of random pairs.
     #[test]
     fn a_ratio_stays_within_its_bound() {
         let mut bits = Bits(13);
         let mut worst = 0.0_f64;
         for case in 0..60_000 {
-            let (y, a) = (pair(&mut bits, 3), pair(&mut bits, 3));
+            let mut draw = || {
+                if case % 2 == 0 {
+                    return pair(&mut bits, 3);
+                }
+                let above = (bits.next() >> 40) as f64 * f64::EPSILON;
+                [1.0 + above, 0.25 * f64::EPSILON * bits.number(0)]
+            };
+            let (y, a) = (draw(), draw());
             let mut got = [y];
             dd_divide(&mut got, a);
             let error = exact(&[(got[0], a), (minus(y), [1.0, 0.0])]).abs();
@@ -317,7 +326,7 @@ mod tests {
             assert!(error <= 15.001, "case {case}: {error} u^2");
             worst = worst.max(error);
         }
-        assert!(worst > 3.0, "the largest error is only {worst} u^2");
+        assert!(worst > 4.0, "the largest error is only {worst} u^2");
     }
 
     #[test]

@@ -147,6 +147,10 @@ if(RGSAFEMATH_BUILD_TESTS)
     target_compile_options(cpp_api_test PRIVATE -Wall -Wextra -Werror -O3 -ffp-contract=fast)
   endif()
   add_test(NAME cpp_api_test COMMAND cpp_api_test)
+  add_executable(rounded_solve_test tests/rounded_solve_test.cpp)
+  target_compile_features(rounded_solve_test PRIVATE cxx_std_20)
+  target_link_libraries(rounded_solve_test PRIVATE rgsafemath::rgsafemath)
+  add_test(NAME rounded_solve_test COMMAND rounded_solve_test)
 
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_library(header_linkage_wide OBJECT tests/header_linkage_wide.cpp)
@@ -268,6 +272,7 @@ install(FILES
   include/rgsafemath.h
   include/rgsafemath_version.h
   include/rgsafemath.hpp
+  include/rgsafemath_solve.hpp
   include/rgsafemath_dlpack.h
   include/rgsafemath_eigen.hpp
   include/rgsafemath_mpi.h

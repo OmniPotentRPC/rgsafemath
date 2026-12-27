@@ -132,6 +132,7 @@ if do_install
     'include/rgsafemath.h',
     'include/rgsafemath_version.h',
     'include/rgsafemath.hpp',
+    'include/rgsafemath_solve.hpp',
     'include/rgsafemath_dlpack.h',
     'include/rgsafemath_eigen.hpp',
     'include/rgsafemath_mpi.h',
@@ -208,6 +209,14 @@ if get_option('build_tests')
     dependencies: [rgsafemath_dep],
   )
   test('cpp_api', cpp_test)
+
+  rounded_solve_test = executable(
+    'rounded_solve_test',
+    files('tests/rounded_solve_test.cpp'),
+    cpp_args: ['-O3', '-ffp-contract=fast'],
+    dependencies: [rgsafemath_dep],
+  )
+  test('rounded_solve', rounded_solve_test)
 
   if host_machine.cpu_family() == 'x86_64' and cpp.get_id() in ['gcc', 'clang']
     linkage_wide = static_library(

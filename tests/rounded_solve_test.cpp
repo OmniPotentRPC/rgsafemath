@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Rohit Goswami
+
+#include <rgsafemath_solve.hpp>
+
+#include <array>
+#include <bit>
+#include <cstdio>
+#include <limits>
+
+#define CHECK(condition) do { if (!(condition)) { \
+    std::fprintf(stderr, "%d: %s\n", __LINE__, #condition); return 1; \
+} } while (false)
+
+int main() {
+    using namespace rgsafemath;
+    using enum SolveStatus;
+    using Pair = std::array<double, 2>;
+    using Four = std::array<double, 4>;
+    constexpr Four a = {4.0, 1.0, 1.0, 3.0};
+    constexpr Four b = {1.0, 2.0, 3.0, -1.0};
+    constexpr Four expected = {1.0/11, 7.0/11, 10.0/11, -7.0/11};
+    for (const double sign : {-1.0, 1.0}) {
+        int calls = 0;
+        auto solve = [&](std::span<double> x) {
+            ++calls;
+            for (std::size_t j = 0; j < x.size(); j += 2) {
+                const double u = x[j], v = x[j + 1];
+                x[j] = (3.0 * u - v) / 11.0;
+                x[j+1] = (4.0 * v - u) / 11.0;
+                if (calls == 1) {
+                    x[j] = std::nextafter(x[j], sign);
+                    x[j+1] = std::nextafter(x[j+1], -sign);
+                }
+            }
+            return true;
+        };
+        auto result = b;
+        CHECK(rounded_spd_solve_cm(a, 2, result, result, solve) == certified);
+        CHECK(calls == 2);
+        CHECK(result == expected);
+    }
+
+    // Both halfway parities. The two-term point is an exact solution.
+    constexpr Four ties = {1, -0.5, -0.5, 1.25};
+    for (double k : {1.0, 3.0}) {
+        Pair out{};
+        const Pair rhs = {1, -0.5 + k * 0x1p-52};
+        const Pair hi = {1, k * 0x1p-52};
+        const Pair lo = {k * 0x1p-53, 0.0};
+        CHECK(certify_spd_solution_cm(ties, 2, rhs, hi, lo, out) == certified);
+        CHECK(out[0] == (k == 1.0 ? 1.0 : 1.0 + 0x1p-51));
+        CHECK(out[1] == hi[1]);
+    }
+
+    constexpr Four shifted = {1, 2, 2, 5};
+    const Pair ones = {1, 1}, zero{}, rhs = {3, 7}, tiny = {0x1p-90, 0};
+    Pair result{};
+    CHECK(certify_spd_solution_cm(shifted, 2, rhs, ones, tiny, result) == certified);
+    CHECK(result == ones);
+    const Pair sentinel = {8, 9};
+    result = sentinel;
+    const Pair wrong = {1, 1.0 + 0x1p-52};
+    CHECK(certify_spd_solution_cm(shifted, 2, rhs, wrong, zero, result) == inconclusive);
+    CHECK(result == sentinel);
+    constexpr Four singular = {1, 1, 1, 1};
+    CHECK(certify_spd_solution_cm(singular, 2, zero, zero, zero, result) == inconclusive);
+    constexpr Four asymmetric = {1, 2, 3, 9};
+    CHECK(certify_spd_solution_cm(asymmetric, 2, rhs, ones, zero, result) == invalid_input);
+    CHECK(certify_spd_solution_cm(a, 0, rhs, ones, zero, result) == invalid_input);
+    CHECK(certify_spd_solution_cm(a, 2, b, ones, zero, result) == invalid_input);
+    CHECK(certify_spd_solution_cm(a, 2, rhs, ones,
+                                  Pair{std::numeric_limits<double>::infinity(), 0},
+                                  result) == invalid_input);
+
+    // A nonzero residual below the smallest subnormal must not be
+    // interpreted as an exact solution.
+    const double d = std::numeric_limits<double>::denorm_min();
+    constexpr Four diagonal = {1.0 + 0x1p-52, 0, 0, 1};
+    CHECK(certify_spd_solution_cm(diagonal, 2, Pair{d, 1}, Pair{d, 1}, zero, result)
+          == inconclusive);
+    int calls = 0;
+    CHECK(rounded_spd_solve_cm(a, 2, rhs, result,
+          [&](std::span<double>) { return ++calls == 1; }) == solver_failed);
+    CHECK(calls == 2);
+    CHECK(result == sentinel);
+    CHECK(rounded_spd_solve_cm(a, 2, rhs, result, [](std::span<double> x) {
+        x.front() = std::numeric_limits<double>::quiet_NaN();
+        return true;
+    }) == solver_failed);
+    CHECK(result == sentinel);
+    return 0;
+}

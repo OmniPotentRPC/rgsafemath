@@ -5,7 +5,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- **Vectors of double-double numbers (`double_double`, `no_std`):** `dd_axpy`, `dd_divide` and `dd_dot` for slices of pairs `[f64; 2]`.
+- **Vectors of double-double numbers (`double_double`, `no_std`):** `dd_axpy`, `dd_divide` and `dd_dot` for slices of pairs `[f64; 2]`, in Rust only.
   An element of a sum or a quotient has the bits of the accurate scalar algorithms of Joldes, Muller and Popescu (2017), at any place of the slice and on every CPU.
   The error of a dot product stays below `(n/16 + 12)^2 u^2` times the sum of the absolute products, `u = 2^-53`.
 

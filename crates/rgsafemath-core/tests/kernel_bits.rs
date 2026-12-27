@@ -563,6 +563,9 @@ const REDUCTION_BITS: &[(&str, u64)] = &[
     ("safe_givens", 0x020b_2857_a242_fef2),
     ("solve_quadratic_real", 0x4f30_836f_0058_1174),
     ("kahan_triangle_area", 0x4e05_4ff0_76d4_1a38),
+    ("dd_axpy", 0xa6c0_0b05_d07d_6ef7),
+    ("dd_divide", 0x4063_957c_f98a_0948),
+    ("dd_dot", 0x82d6_a9bc_3d30_2bb4),
 ];
 
 /// Digest of `f` over vectors of every length up to 67 and two longer ones.
@@ -574,6 +577,13 @@ fn over_lengths(mut f: impl FnMut(&[f64], &[f64], &mut Digest)) -> u64 {
         f(&mirrored(s, n, -1.0), &mirrored(t, n, 1.0), &mut digest);
     }
     digest.0
+}
+
+/// Double-double numbers with `v` as their first words.
+fn pairs(v: &[f64]) -> Vec<[f64; 2]> {
+    v.iter()
+        .map(|&hi| [hi, hi * (0.1875 * f64::EPSILON)])
+        .collect()
 }
 
 /// Digest of `f` over triples of scalars.
@@ -690,6 +700,26 @@ fn reductions_return_the_recorded_bits() {
             let (a, b) = (a.abs(), b.abs());
             d.push(rg::kahan_triangle_area(a, b, a.max(b)));
         }),
+    );
+    row(
+        "dd_axpy",
+        over_lengths(|x, y, d| {
+            let (x, mut y) = (pairs(x), pairs(y));
+            rg::dd_axpy(x[0], &x, &mut y);
+            d.extend(y.as_flattened());
+        }),
+    );
+    row(
+        "dd_divide",
+        over_lengths(|x, y, d| {
+            let mut x = pairs(x);
+            rg::dd_divide(&mut x, pairs(y)[0]);
+            d.extend(x.as_flattened());
+        }),
+    );
+    row(
+        "dd_dot",
+        over_lengths(|x, y, d| d.extend(&rg::dd_dot(&pairs(x), &pairs(y)))),
     );
 
     assert_table(REDUCTION_BITS, &rows);

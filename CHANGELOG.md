@@ -21,10 +21,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 - The slices of `atan`, `asin` and `acos` take 3.0, 4.9 and 6.5 ns per number on a Ryzen 9 9950X, where they took 27, 30 and 29.
   They return the same bits.
   The functions that test their arguments are inline now.
-  Compiled on their own these do not have the features of the CPU, so each of their vector operations was a call.
+  Compiled on their own, those helpers lack target CPU features, so each vector operation became a function call.
 
 ### Fixed
-- `atan2_certified` and `angle_rad` keep the division residual and the low bits of the quadrant offset until the angle is rounded, so their output bits change (recorded in `tests/kernel_bits.rs`). Scalar and slice calls also agree at subnormal midpoints.
+- Both `atan2_certified` and `angle_rad` retain the division residual and low quadrant-offset bits until final rounding. Output bits change as recorded in `tests/kernel_bits.rs`, and scalar and slice calls agree at subnormal midpoints.
 - A long WebGPU `dot2` from Python on a slow machine returns its value.
   Python stopped its Node process after three minutes and reported that WebGPU is absent.
   It now waits longer as the input grows, as the runner does.

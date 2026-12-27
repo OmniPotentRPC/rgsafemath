@@ -41,6 +41,12 @@ no floating-point reassociation. This path preserves a fixed evaluation
 order for numerical trajectories. Call `exp_certified` from
 `rgsafemath.hpp` when the calculation requires the certified exponential.
 
+The same scalar header provides `rgsafemath::square_over(x, weight)` for
+a weighted square. It evaluates `(x * x) / weight` when the square is
+normal and divides first at the ends of the binary64 range. Each step
+rounds separately. For example, `square_over(0x1p600, 0x1p1000)` returns
+`0x1p200` even though the unscaled square overflows.
+
 For exact sums and dot products, include `rgsafemath_exact.hpp` and call
 `rgsafemath::portable::repro_sum(x, n)` or `rgsafemath::portable::repro_dot(x, y, n)`.
 `ExactSum` and `ExactTripleSum` name the same accumulator. It retains

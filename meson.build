@@ -24,7 +24,7 @@ if not meson.is_subproject()
   install_headers(rgsafemath_scalar_header, 'include/rgsafemath_log.hpp', rgsafemath_exact_header)
 endif
 if get_option('build_tests')
-  foreach fn : ['exp', 'log', 'exact']
+  foreach fn : ['exp', 'log', 'exact', 'ratio']
     scalar_test = executable(
       'scalar_' + fn + '_test',
       files('tests/scalar_' + fn + '_test.cpp'),

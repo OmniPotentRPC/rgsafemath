@@ -417,6 +417,17 @@ inline double exp_table(double x, Fma fma) noexcept {
 inline double exp_table(double x) noexcept {
     return exp_table(x, [](double a, double b, double c) { return std::fma(a, b, c); });
 }
+
+/// @brief Evaluate x squared divided by weight without losing the square to range.
+/// Keep the ordinary product and division whenever the square is normal.
+/// For large x the quotient cannot underflow. For small x it cannot overflow.
+/// In either case, a quotient outside binary64 range implies a result outside
+/// that range as well. Each operation rounds separately.
+inline double square_over(double x, double weight) noexcept {
+    const double magnitude = std::abs(x);
+    if (magnitude < 0x1p-511 || magnitude >= 0x1p512) return (x / weight) * x;
+    return (x * x) / weight;
+}
 }  // namespace rgsafemath
 
 #endif

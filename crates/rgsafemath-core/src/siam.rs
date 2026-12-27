@@ -252,9 +252,8 @@ pub(crate) fn frexp_exp(x: f64) -> i32 {
     }
 }
 
-/// `no_std` certified `atan2(y, x)` built on Sollya-certified [`atan_certified`].
-#[inline]
-pub fn atan2_certified(y: f64, x: f64) -> f64 {
+#[inline(always)]
+fn atan2_inline(y: f64, x: f64) -> f64 {
     if y.is_nan() || x.is_nan() {
         return f64::NAN;
     }
@@ -275,14 +274,8 @@ pub fn atan2_certified(y: f64, x: f64) -> f64 {
             copysign_f64(PI, y)
         };
     }
-    if x > 0.0 {
-        atan_certified(y / x)
-    } else if x < 0.0 {
-        if y.is_sign_negative() {
-            atan_certified(y / x) - PI
-        } else {
-            atan_certified(y / x) + PI
-        }
+    if x != 0.0 {
+        crate::elem::atan2_finite(y, x)
     } else if y > 0.0 {
         FRAC_PI_2
     } else if y < 0.0 {
@@ -294,24 +287,30 @@ pub fn atan2_certified(y: f64, x: f64) -> f64 {
     }
 }
 
-/// `no_std` `asin(x)` for `|x| <= 1` computed via `atan2_certified(x, sqrt((1-x)*(1+x)))`,
+fma_dispatch! {
+    /// Four-quadrant arctangent. The reduction retains the division
+    /// residual and adds the split quadrant offset before rounding.
+    pub fn atan2_certified(y: f64, x: f64) -> f64 => atan2_inline;
+}
+
+/// `no_std` `asin(x)` for `|x| <= 1` via `atan(x / sqrt((1-x)*(1+x)))`,
 /// avoiding `(1 - x*x)` cancellation near `|x| = 1`.
 #[inline]
 pub fn asin_certified(x: f64) -> f64 {
     if x.is_nan() || !(-1.0..=1.0).contains(&x) {
         return f64::NAN;
     }
-    atan2_certified(x, sqrt_f64((1.0 - x) * (1.0 + x)))
+    atan_certified(x / sqrt_f64((1.0 - x) * (1.0 + x)))
 }
 
-/// `no_std` `acos(x)` for `|x| <= 1` computed via `2 * atan2(sqrt(1-x), sqrt(1+x))`,
+/// `no_std` `acos(x)` for `|x| <= 1` computed via `2 * atan(sqrt(1-x) / sqrt(1+x))`,
 /// preserving precision near `x = +/-1` and avoiding `1 - x*x` cancellation.
 #[inline]
 pub fn acos_certified(x: f64) -> f64 {
     if x.is_nan() || !(-1.0..=1.0).contains(&x) {
         return f64::NAN;
     }
-    2.0 * atan2_certified(sqrt_f64(1.0 - x), sqrt_f64(1.0 + x))
+    2.0 * atan_certified(sqrt_f64(1.0 - x) / sqrt_f64(1.0 + x))
 }
 
 // ============================================================================

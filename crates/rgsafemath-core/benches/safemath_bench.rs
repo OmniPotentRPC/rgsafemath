@@ -49,6 +49,28 @@ fn bench_sum_and_dot(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_double_double(c: &mut Criterion) {
+    let mut group = c.benchmark_group("double_double");
+    let pair = |x: f64| [x, x * 1e-17];
+    for &n in &[18usize, 1024] {
+        let x: Vec<[f64; 2]> = (0..n).map(|i| pair((i as f64 * 0.37).sin())).collect();
+        let y: Vec<[f64; 2]> = (0..n).map(|i| pair((i as f64 * 0.61).cos())).collect();
+        let mut out = y.clone();
+        group.throughput(Throughput::Elements(n as u64));
+
+        group.bench_with_input(BenchmarkId::new("dd_dot", n), &n, |b, _| {
+            b.iter(|| rg::dd_dot(black_box(&x), black_box(&y)))
+        });
+        group.bench_with_input(BenchmarkId::new("dd_axpy", n), &n, |b, _| {
+            b.iter(|| rg::dd_axpy(black_box(pair(1e-9)), black_box(&x), &mut out))
+        });
+        group.bench_with_input(BenchmarkId::new("dd_divide", n), &n, |b, _| {
+            b.iter(|| rg::dd_divide(&mut out, black_box(pair(1.0))))
+        });
+    }
+    group.finish();
+}
+
 fn bench_gemm_and_ozaki(c: &mut Criterion) {
     let mut group = c.benchmark_group("gemm_and_ozaki");
     for &n in &[32usize, 64, 128] {
@@ -494,6 +516,7 @@ criterion_group!(
     benches,
     bench_beside_std,
     bench_sum_and_dot,
+    bench_double_double,
     bench_gemm_and_ozaki,
     bench_gram_and_elem
 );

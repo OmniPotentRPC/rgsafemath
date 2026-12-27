@@ -2085,7 +2085,11 @@ fn atan2_finish(y: f64, x: f64, q: f64, angle: (f64, f64)) -> f64 {
     let dq = fma_f64(-q, d, n) / d;
     let corrected = (angle.0, angle.1 + dq / (1.0 + q * q));
     let (hi, lo) = atan2_quadrant(corrected, swapped, left);
-    let gap = if lo < 0.0 { hi - hi.next_down() } else { hi.next_up() - hi };
+    let gap = if lo < 0.0 {
+        hi - hi.next_down()
+    } else {
+        hi.next_up() - hi
+    };
     let value = if abs_f64(lo) >= 0.49 * gap {
         let refined = atan2_refine(n, d, q);
         atan2_quadrant(refined, swapped, left).0
@@ -2366,11 +2370,17 @@ mod tests {
                 assert_eq!(0.5 * v, sign * expected);
             }
         }
-        assert_eq!((0.5 * atan_certified(y / x)).to_bits(), expected.to_bits() + 1);
+        assert_eq!(
+            (0.5 * atan_certified(y / x)).to_bits(),
+            expected.to_bits() + 1
+        );
         for k in [1, 3, 5, 7, (1_u64 << 53) - 1] {
             let tiny = f64::from_bits(k);
             assert_eq!(atan2_certified(tiny, 2.0).to_bits(), k / 2);
-            assert_eq!(atan2_certified(-tiny, 2.0).to_bits(), (-f64::from_bits(k / 2)).to_bits());
+            assert_eq!(
+                atan2_certified(-tiny, 2.0).to_bits(),
+                (-f64::from_bits(k / 2)).to_bits()
+            );
         }
         let mut out = [0.0; 65];
         atan2_certified_slice(&[y; 65], &[x; 65], &mut out);

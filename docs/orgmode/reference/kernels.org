@@ -778,6 +778,41 @@ of the identity with rational arithmetic and checks every result bit.
 The reported medians include transfers and synchronization. Factorization
 is timed separately and each checked solve includes all POTRS calls.
 
+* Correct rounding of simple symmetric eigenpairs
+
+A host, cuSOLVER or rocSOLVER routine supplies a full basis and ascending
+values. Check its status and synchronize the device before calling
+=rounded_symmetric_eigen_cm= from =rgsafemath_eigensystem.hpp=. The inputs
+are the original full symmetric matrix, the values and the column-major
+vectors, in separate binary64 arrays. A column executor can distribute
+independent columns among workers. It must join them before it returns.
+
+Use the exact midpoints of adjacent input values as fixed boundaries.
+For each column the routine keeps a sum of up to six binary64 vectors
+and values. For their exact sums =v= and =mu= it bounds the one-norm
+=r= of =A v - mu v= and the defect =d= of the squared norm from one.
+Every product, including each cross term, enters an exact accumulator.
+A Newton correction in the supplied basis can improve a candidate.
+The proof uses the input matrix again at each step.
+
+For =d <= 1/2= at least one eigenvalue lies within =2 r= of =mu=.
+Require that interval to lie strictly inside the column's boundaries.
+If all columns pass, each interval accounts for exactly one eigenvalue.
+Let =g= be the distance to the closer boundary. The component of =v=
+perpendicular to its eigenvector has norm at most =r/g=. The unit
+eigenvector with positive overlap therefore lies within =d + 2 r/g=
+of =v=. These two bounds must lie inside the respective rounding cells
+of the value and every vector component. An exact result at a midpoint
+rounds to even. The first largest component in absolute value determines
+the sign of the rounded vector.
+
+Only =SolveStatus::certified= replaces the values and vectors. Unresolved
+clusters, repeated values and insufficient precision leave both arrays
+untouched. A caller can use an independent solver when this happens.
+The certificate concerns the mathematical eigenpairs of the supplied
+matrix. It gives no guarantee about how a device computes intermediate
+values.
+
 * Logical-order binary64 values (opt-in)
 
 Order-independent =ReproAcc= / =repro_sum= remains the default reduction.

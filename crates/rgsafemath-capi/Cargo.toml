@@ -39,6 +39,7 @@ asset = [
     { from = "../../include/rgsafemath_log.hpp", to = "" },
     { from = "../../include/rgsafemath_scalar.hpp", to = "" },
     { from = "../../include/rgsafemath_solve.hpp", to = "" },
+    { from = "../../include/rgsafemath_eigensystem.hpp", to = "" },
 ]
 
 [package.metadata.capi.pkg_config]

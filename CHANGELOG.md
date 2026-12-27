@@ -5,6 +5,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- The C++20 headers `rgsafemath_solve.hpp` and `rgsafemath_eigensystem.hpp` certify binary64 rounding of positive definite solves and isolated symmetric eigenpairs from host or device solvers.
 - `rgsafemath::square_over(x, weight)` keeps a finite weighted square when squaring first would overflow or underflow.
 - The C++17 header `rgsafemath_exact.hpp` provides exact sums, dot products and triple products. Partial sums combine in one integer reduction, including infinities and NaNs. The number of factors per term sets the storage and message size.
 

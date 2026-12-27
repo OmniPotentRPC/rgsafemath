@@ -13,9 +13,10 @@
 //! 26, 2005).
 //!
 //! Each function returns the same bits on every CPU. The bounds are for `u = 2^-53` and for
-//! numbers, products, sums and quotients of at most `2^1020` in magnitude. Every product, every
-//! dividend and every quotient has to be zero or at least `2^-960`, because the error of a
-//! product is far smaller than the product and has to be a binary64 number as well.
+//! numbers, products, running sums and quotients of at most `2^1020` in magnitude. Every
+//! product, every dividend and every quotient has to be zero or at least `2^-960`, because the
+//! error of a product is far smaller than the product and has to be a binary64 number as well.
+//! An infinity or an overflow on the way can turn both words into NaN, which has no fixed bits.
 
 use crate::lanes::packed::{Eight, Job, dispatch};
 use crate::lanes::sum::{Acc, left_out};

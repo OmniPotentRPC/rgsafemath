@@ -35,6 +35,8 @@ pub(crate) trait Four: Lanes {
     /// `self` in the lanes where `other` is the same number. The others become the NaN with all
     /// bits set, and the second result tells whether there are any.
     fn agree(self, other: Self) -> (Self, bool);
+    /// `a0 b0 a2 b2` and `a1 b1 a3 b3`.
+    fn trade(a: Self, b: Self) -> (Self, Self);
 }
 
 /// Eight lanes. The methods act as those of [`Four`] with the same names.
@@ -50,6 +52,26 @@ pub(crate) trait Eight: Lanes {
     fn columns(packed: [Self; 3]) -> [Self; 3];
     fn packed(columns: [Self; 3]) -> [Self; 3];
     fn agree(self, other: Self) -> (Self, bool);
+    /// Lane `2 i + 1` of `a` and lane `2 i` of `b` change places, for all `i`. Another call on
+    /// the result gives `a` and `b` back.
+    fn trade(a: Self, b: Self) -> (Self, Self);
+
+    /// The first and the second numbers of eight pairs. The lanes of both hold the pairs in the
+    /// order `0 4 1 5 2 6 3 7`, which takes one shuffle less than any other.
+    #[inline(always)]
+    fn load_pairs(pairs: &[[f64; 2]; 8]) -> (Self, Self) {
+        let (v, _) = pairs.as_flattened().as_chunks();
+        Self::trade(Self::load(&v[0]), Self::load(&v[1]))
+    }
+
+    /// Writes eight pairs from vectors with the lanes of [`Eight::load_pairs`].
+    #[inline(always)]
+    fn store_pairs((first, second): (Self, Self), pairs: &mut [[f64; 2]; 8]) {
+        let (v, _) = pairs.as_flattened_mut().as_chunks_mut();
+        let (a, b) = Self::trade(first, second);
+        a.store(&mut v[0]);
+        b.store(&mut v[1]);
+    }
 
     /// Eight rows in packed form.
     #[inline(always)]
@@ -74,9 +96,28 @@ pub(crate) trait Eight: Lanes {
     fn last(k: usize) -> Self {
         Self::load(&LAST[k])
     }
+
+    /// [`Eight::last`] for the lanes of [`Eight::load_pairs`].
+    #[inline(always)]
+    fn last_pairs(k: usize) -> Self {
+        Self::load(&LAST_PAIRS[k])
+    }
 }
 
-static LAST: [[f64; 8]; 8] = {
+static LAST: [[f64; 8]; 8] = last_masks();
+
+static LAST_PAIRS: [[f64; 8]; 8] = {
+    let mut masks = last_masks();
+    let mut k = 0;
+    while k < 8 {
+        let [a, b, c, d, e, f, g, h] = masks[k];
+        masks[k] = [a, e, b, f, c, g, d, h];
+        k += 1;
+    }
+    masks
+};
+
+const fn last_masks() -> [[f64; 8]; 8] {
     let mut masks = [[0.0; 8]; 8];
     let mut k = 0;
     while k < 8 {
@@ -88,7 +129,7 @@ static LAST: [[f64; 8]; 8] = {
         k += 1;
     }
     masks
-};
+}
 
 impl<F: Four> Eight for Pair<F> {
     type Half = F;
@@ -130,6 +171,11 @@ impl<F: Four> Eight for Pair<F> {
     fn agree(self, other: Self) -> (Self, bool) {
         let ((a, p), (b, q)) = (self.0.agree(other.0), self.1.agree(other.1));
         (Self(a, b), p | q)
+    }
+    #[inline(always)]
+    fn trade(a: Self, b: Self) -> (Self, Self) {
+        let ((a0, b0), (a1, b1)) = (F::trade(a.0, b.0), F::trade(a.1, b.1));
+        (Self(a0, a1), Self(b0, b1))
     }
 }
 
@@ -227,6 +273,11 @@ impl Four for Numbers {
             }
         }
         (Self::load(&x), differ)
+    }
+    #[inline(always)]
+    fn trade(a: Self, b: Self) -> (Self, Self) {
+        let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a.array(), b.array());
+        (numbers(a0, b0, a2, b2), numbers(a1, b1, a3, b3))
     }
 }
 
@@ -438,6 +489,15 @@ mod x86 {
                 (x, _mm256_movemask_pd(differ) != 0)
             }
         }
+        #[inline(always)]
+        fn trade(a: Self, b: Self) -> (Self, Self) {
+            unsafe {
+                (
+                    Self(_mm256_unpacklo_pd(a.0, b.0)),
+                    Self(_mm256_unpackhi_pd(a.0, b.0)),
+                )
+            }
+        }
     }
 
     /// Lanes `i` of the sixteen lanes of `a` and `b`, except where `mask` takes lane `j` of
@@ -545,6 +605,15 @@ mod x86 {
                 (Self(_mm512_mask_blend_pd(differ, self.0, nan)), differ != 0)
             }
         }
+        #[inline(always)]
+        fn trade(a: Self, b: Self) -> (Self, Self) {
+            unsafe {
+                (
+                    Self(_mm512_unpacklo_pd(a.0, b.0)),
+                    Self(_mm512_unpackhi_pd(a.0, b.0)),
+                )
+            }
+        }
     }
 }
 
@@ -596,6 +665,20 @@ mod tests {
                     };
                     assert_eq!(x.to_bits(), want.to_bits(), "lane {lane} of the last {k}");
                 }
+            }
+
+            let pairs: [[f64; 2]; 8] = core::array::from_fn(|i| [i as f64, 10.0 + i as f64]);
+            let (first, second) = E::load_pairs(&pairs);
+            let order = [0.0, 4.0, 1.0, 5.0, 2.0, 6.0, 3.0, 7.0];
+            assert_eq!(eight(first), order);
+            assert_eq!(eight(second), order.map(|i| 10.0 + i));
+            let mut back = [[0.0; 2]; 8];
+            E::store_pairs((first, second), &mut back);
+            assert_eq!(back, pairs);
+            for k in 0..8 {
+                let kept = eight(second.and(E::last_pairs(k)));
+                let want = order.map(|i| if i + k as f64 >= 8.0 { 10.0 + i } else { 0.0 });
+                assert_eq!(kept, want, "the last {k} pairs");
             }
 
             let (p, _) = four.as_flattened().as_chunks::<4>();

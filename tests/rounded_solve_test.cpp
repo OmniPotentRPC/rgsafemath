@@ -41,6 +41,30 @@ int main() {
         CHECK(result == expected);
     }
 
+    // Simulate a device preconditioner that recovers twelve bits per solve.
+    // Rounding each update into a single double would stall near 1/3.
+    {
+        constexpr Four three = {3, 0, 0, 3};
+        constexpr Pair rhs = {1, -1};
+        constexpr Pair exact = {1.0 / 3.0, -1.0 / 3.0};
+        int calls = 0;
+        Pair out{};
+        auto biased = [&](std::span<double> x) {
+            ++calls;
+            for (double& value : x) value = (1.0 - 0x1p-12) * value / 3.0;
+            return true;
+        };
+        CHECK(rounded_spd_solve_cm(three, 2, rhs, out, biased) == certified);
+        CHECK(calls > 2);
+        CHECK(out == exact);
+        auto stalled = [](std::span<double> x) {
+            std::fill(x.begin(), x.end(), 0.0);
+            return true;
+        };
+        CHECK(rounded_spd_solve_cm(three, 2, rhs, out, stalled) == inconclusive);
+        CHECK(out == exact);
+    }
+
     // Both halfway parities. The two-term point is an exact solution.
     constexpr Four ties = {1, -0.5, -0.5, 1.25};
     for (double k : {1.0, 3.0}) {

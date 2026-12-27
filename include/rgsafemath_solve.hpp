@@ -8,9 +8,11 @@
 #include "rgsafemath_exact.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cfenv>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <span>
 #include <vector>
@@ -36,19 +38,21 @@ inline bool finite(std::span<const double> x) {
     return std::all_of(x.begin(), x.end(), [](double v) { return std::isfinite(v); });
 }
 
-// A lower bound on twice the distance from the exact two-term point to
+// A lower bound on twice the distance from the exact candidate to
 // either halfway boundary of its rounding cell. Using adjacent numbers
 // handles the unequal gaps at a power of two.
-inline double twice_margin(double high, double low, double rounded) {
+using Terms = std::span<const std::span<const double>>;
+inline double twice_margin(Terms terms, std::size_t index, double rounded) {
     const double down = std::nextafter(rounded, -infinity);
     const double up = std::nextafter(rounded, infinity);
     if (!std::isfinite(down) || !std::isfinite(up)) return 0.0;
     ExactAccumulator<1> left, right;
-    for (int k = 0; k < 2; ++k) {
-        left.add(high);
-        left.add(low);
-        right.add(-high);
-        right.add(-low);
+    for (auto term : terms) {
+        const double value = term[index];
+        left.add(value);
+        left.add(value);
+        right.add(-value);
+        right.add(-value);
     }
     left.add(-down);
     left.add(-rounded);
@@ -60,8 +64,8 @@ inline double twice_margin(double high, double low, double rounded) {
 
 // A rounded zero can hide a product smaller than 2^-1075. Only the
 // accumulator digits distinguish it from exact cancellation.
-inline double magnitude_bound(ExactAccumulator<2>& sum) {
-    const double value = std::abs(sum.value());
+inline double magnitude_bound(ExactAccumulator<2>& sum, double rounded) {
+    const double value = std::abs(rounded);
     if (value == 0.0) {
         sum.normalize();
         if (std::all_of(sum.limbs(), sum.limbs() + sum.kLimbs,
@@ -76,26 +80,18 @@ inline double required_floor(double norm, double margin) {
     if (!(margin > 0.0)) return infinity;
     return 2.0 * std::nextafter(norm / margin, infinity);
 }
-}  // namespace solve_detail
 
-/// @brief Prove nearest-even rounding of the solution of A X = B.
-///
-/// A is the full symmetric column-major matrix. B, high, low and result
-/// have n rows and the same number of columns. The candidate high + low
-/// is interpreted as an exact sum. Neither its origin nor the quality of
-/// the device factor is an assumption. Output may alias an input.
-inline SolveStatus certify_spd_solution_cm(
-    std::span<const double> a, std::size_t n, std::span<const double> b,
-    std::span<const double> high, std::span<const double> low,
-    std::span<double> result) {
-    using namespace solve_detail;
+// Inspect the original matrix once, independently of the solver's
+// triangle. A positive row slack implies a lower bound on invertibility.
+inline SolveStatus inspect(std::span<const double> a, std::size_t n,
+                           std::span<const double> b, std::span<double> result,
+                           double& dominance) {
     if (n == 0 || a.size() / n != n || a.size() % n || b.empty() ||
-        b.size() % n || high.size() != b.size() || low.size() != b.size() ||
-        result.size() != b.size() || !finite(b) || !finite(high) || !finite(low))
+        b.size() % n || result.size() != b.size() || !finite(b))
         return SolveStatus::invalid_input;
     if (!environment_ok()) return SolveStatus::inconclusive;
 
-    double dominance = infinity;
+    dominance = infinity;
     for (std::size_t i = 0; i < n; ++i) {
         ExactAccumulator<1> slack;
         const double* row = a.data() + i * n;
@@ -107,6 +103,14 @@ inline SolveStatus certify_spd_solution_cm(
         dominance = std::min(dominance, std::nextafter(slack.value(), -infinity));
     }
 
+    return SolveStatus::certified;
+}
+
+inline SolveStatus check_solution(std::span<const double> a, std::size_t n,
+                                  std::span<const double> b, Terms terms,
+                                  std::span<double> result, double dominance,
+                                  std::span<double> next) {
+    if (!environment_ok()) return SolveStatus::inconclusive;
     std::vector<double> rounded(b.size());
     double required_inf = 0.0, required_two = 0.0;
     for (std::size_t col = 0; col < b.size(); col += n) {
@@ -115,22 +119,22 @@ inline SolveStatus certify_spd_solution_cm(
         for (std::size_t i = 0; i < n; ++i) {
             const std::size_t k = col + i;
             ExactAccumulator<1> point;
-            point.add(high[k]);
-            point.add(low[k]);
+            for (auto term : terms) point.add(term[k]);
             rounded[k] = point.value();
             if (!std::isfinite(rounded[k])) return SolveStatus::inconclusive;
-            margin = std::min(margin, twice_margin(high[k], low[k], rounded[k]));
+            margin = std::min(margin, twice_margin(terms, k, rounded[k]));
 
-            // Sum both products before rounding. Rounding B - A high
-            // before subtracting A low would lose the error being tested.
+            // Accumulate all products before rounding. Repeatedly
+            // updating a rounded residual loses the error being tested.
             ExactAccumulator<2> residual;
             residual.add(b[k]);
             const double* row = a.data() + i * n;
-            for (std::size_t j = 0; j < n; ++j) {
-                residual.addProduct(-row[j], high[col + j]);
-                residual.addProduct(-row[j], low[col + j]);
-            }
-            const double r = magnitude_bound(residual);
+            for (auto term : terms)
+                for (std::size_t j = 0; j < n; ++j)
+                    residual.addProduct(-row[j], term[col + j]);
+            const double signed_value = residual.value();
+            if (!next.empty()) next[k] = signed_value;
+            const double r = magnitude_bound(residual, signed_value);
             if (!std::isfinite(r)) return SolveStatus::inconclusive;
             residual_inf = std::max(residual_inf, r);
             residual_one.add(r);
@@ -156,28 +160,70 @@ inline SolveStatus certify_spd_solution_cm(
     return SolveStatus::certified;
 }
 
-/// @brief Reuse a vendor factor for the initial solve and one correction.
+}  // namespace solve_detail
+
+/// @brief Prove nearest-even rounding of the solution of A X = B.
+///
+/// A is the full symmetric column-major matrix. B, high, low and result
+/// have n rows and the same number of columns. The candidate high + low
+/// is interpreted as an exact sum. Neither its origin nor the quality of
+/// the device factor is an assumption. Output may alias an input.
+inline SolveStatus certify_spd_solution_cm(
+    std::span<const double> a, std::size_t n, std::span<const double> b,
+    std::span<const double> high, std::span<const double> low,
+    std::span<double> result) {
+    if (high.size() != b.size() || low.size() != b.size() ||
+        !solve_detail::finite(high) || !solve_detail::finite(low))
+        return SolveStatus::invalid_input;
+    double dominance;
+    const auto status = solve_detail::inspect(a, n, b, result, dominance);
+    if (status != SolveStatus::certified) return status;
+    const std::array terms{high, low};
+    return solve_detail::check_solution(a, n, b, terms, result, dominance, {});
+}
+
+/// @brief Reuse a vendor factor for the initial solve and corrections.
 /// solve replaces the column-major right-hand sides in place and returns
 /// true after synchronization and checking device and solver status.
 template<class Solve>
 SolveStatus rounded_spd_solve_cm(std::span<const double> a, std::size_t n,
                                  std::span<const double> b, std::span<double> result,
                                  Solve&& solve) {
-    if (n == 0 || a.size() / n != n || a.size() % n || b.empty() ||
-        b.size() % n || result.size() != b.size() || !solve_detail::finite(a) ||
-        !solve_detail::finite(b))
-        return SolveStatus::invalid_input;
-    if (!solve_detail::environment_ok()) return SolveStatus::inconclusive;
-    std::vector<double> high(b.begin(), b.end()), low(b.size());
-    if (!solve(std::span<double>(high)) || !solve_detail::finite(high))
-        return SolveStatus::solver_failed;
-    if (rgsafemath_gemm_exact_residual_cm(a.data(), high.data(), b.data(), n, n,
-                                         b.size() / n, low.data()) != RGSAFEMATH_OK ||
-        !solve_detail::finite(low))
-        return SolveStatus::inconclusive;
-    if (!solve(std::span<double>(low)) || !solve_detail::finite(low))
-        return SolveStatus::solver_failed;
-    return certify_spd_solution_cm(a, n, b, high, low, result);
+    double dominance;
+    const auto input = solve_detail::inspect(a, n, b, result, dominance);
+    if (input != SolveStatus::certified) return input;
+
+    // Retain corrections as an expansion. Summing them into the leading
+    // term loses the very bits needed to decide a hard rounding case.
+    constexpr std::size_t limit = 6;
+    std::array<std::vector<double>, limit> data;
+    std::array<std::span<const double>, limit> terms;
+    data[0].assign(b.begin(), b.end());
+    for (std::size_t k = 0; k < limit; ++k) {
+        if (!solve(std::span<double>(data[k])) || !solve_detail::finite(data[k]))
+            return SolveStatus::solver_failed;
+        if (!solve_detail::environment_ok()) return SolveStatus::inconclusive;
+        terms[k] = data[k];
+        std::span<double> next;
+        if (k + 1 < limit) {
+            data[k + 1].resize(b.size());
+            next = data[k + 1];
+        }
+        if (k == 0) {
+            if (rgsafemath_gemm_exact_residual_cm(
+                    a.data(), terms[0].data(), b.data(), n, n, b.size() / n,
+                    next.data()) != RGSAFEMATH_OK || !solve_detail::finite(next))
+                return SolveStatus::inconclusive;
+        } else {
+            auto status = solve_detail::check_solution(
+                a, n, b, solve_detail::Terms(terms).first(k + 1), result,
+                dominance, next);
+            if (status != SolveStatus::inconclusive || !solve_detail::finite(next) ||
+                std::none_of(next.begin(), next.end(), [](double v) { return v != 0; }))
+                return status;
+        }
+    }
+    return SolveStatus::inconclusive;
 }
 
 }  // namespace rgsafemath

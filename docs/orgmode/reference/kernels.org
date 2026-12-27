@@ -751,6 +751,9 @@ and device errors and synchronizes before returning. A failed call returns
 
 =rounded_spd_solve_cm= solves once for =H=, forms the correctly rounded
 residual =B - A H= and solves again for a correction =L=.
+If the bound is inconclusive the solver can use up to four more corrections,
+retaining every term to compute the residual and the final rounding.
+Each correction uses the same factor.
 =certify_spd_solution_cm= checks the pair against the original data on the host.
 It accumulates =B - A H - A L= exactly before bounding the error.
 For strictly diagonally dominant matrices the smallest row slack bounds the
@@ -773,7 +776,7 @@ and rocBLAS. Pass its standard output and standard error as the two file
 arguments of =check_verified_spd.py=. It solves each dyadic rank-one update
 of the identity with rational arithmetic and checks every result bit.
 The reported medians include transfers and synchronization. Factorization
-is timed separately and each checked solve includes both POTRS calls.
+is timed separately and each checked solve includes all POTRS calls.
 
 * Logical-order binary64 values (opt-in)
 

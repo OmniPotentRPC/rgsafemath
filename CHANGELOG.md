@@ -24,7 +24,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   Compiled on their own these do not have the features of the CPU, so each of their vector operations was a call.
 
 ### Fixed
-- `atan2` keeps the division residual and the low bits of the quadrant offset until it rounds the angle. Scalar and slice calls also agree at subnormal midpoints.
+- `atan2_certified` and `angle_rad` keep the division residual and the low bits of the quadrant offset until the angle is rounded, so their output bits change (recorded in `tests/kernel_bits.rs`). Scalar and slice calls also agree at subnormal midpoints.
 - A long WebGPU `dot2` from Python on a slow machine returns its value.
   Python stopped its Node process after three minutes and reported that WebGPU is absent.
   It now waits longer as the input grows, as the runner does.

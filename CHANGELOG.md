@@ -11,6 +11,14 @@ All notable changes to `rgsafemath` will be documented in this file.
   `exp_table` was wrong by about 0.2 percent, and with Clang `square_over` overflowed.
 - `certify_spd_solution_cm`, `rounded_spd_solve_cm` and `rounded_symmetric_eigen_cm` return `inconclusive` in a `-ffast-math` build, where the compiler may reorder their error bounds.
 
+## [0.16.0] - 2026-12-28
+
+### Added
+- The C++17 header `rgsafemath_exact.hpp` exposes `try_certified_dot` for callers that batch exact fallbacks. `repro_dot` uses this check before accumulating products exactly.
+
+### Fixed
+- The Meson build replaces Cargo libraries atomically and keeps identical outputs in place. Installed example links point to the files they describe.
+
 ## [0.15.0] - 2026-12-28
 
 ### Added

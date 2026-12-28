@@ -58,6 +58,19 @@ uses 69 reduction words. For dot products, `ExactAccumulator<2>` uses 135.
 The general accumulator uses 200. All three round once to nearest with
 ties to even when you call `value()`.
 
+For a complete dot product, `repro_dot` first accumulates the products and
+their rounding errors in four lanes. It accepts a candidate when the error
+interval lies strictly between the two rounding midpoints. A midpoint,
+an uncertain sign or an operand outside the supported range sends the
+calculation to the exact accumulator. The result rounds once to nearest,
+with ties to even.
+
+Use `rgsafemath::portable::try_certified_dot(x, y, n, result)` when the
+caller can batch the remaining products. A return value of `false` leaves
+`result` unchanged. For a dot product split across ranks, accumulate the
+individual products before merging. Rounding each rank's partial dot loses
+low bits that can determine the final answer.
+
 To combine partial results, call `packReduction` on each accumulator.
 Sum the `kReductionWords` signed 64-bit integers element by element across
 at most 2^31 - 1 ranks, then call `assignReduction`. The last word carries
@@ -175,8 +188,10 @@ and link `rgsafemath::scalar`. For Meson, add the installed
 Use `dependency('rgsafemath')` for the archive or
 `dependency('rgsafemath_scalar')` for headers alone. Set
 `-Dpkgconfig.relocatable=true` when configuring a Meson installation that
-will move to a new prefix. The [installed examples](tests/installed)
-build and run one program for each interface.
+will move to a new prefix. The [CMake example](tests/installed/CMakeLists.txt)
+and [Meson example](tests/installed/meson.build) each build and run the
+exact sum, rounded solve and rounded eigenpair tests against the installed
+package.
 
 Fortran consumers can embed the Meson subproject with `-Dwith_par=false` and depend on `rgsafemath_dep` and `rgsafemath_f90_dep`.
 

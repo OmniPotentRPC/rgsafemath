@@ -6,7 +6,6 @@
 
 #include "rgsafemath_solve.hpp"
 
-#include <atomic>
 #include <functional>
 
 namespace rgsafemath {
@@ -136,13 +135,6 @@ inline bool eigenpair(std::span<const double> a, std::span<const double> centers
     return false;
 }
 
-struct SerialColumns {
-    template<class Work>
-    void operator()(std::size_t n, Work work) const {
-        for (std::size_t j = 0; j < n; ++j) work(j);
-    }
-};
-
 }  // namespace solve_detail
 
 /// @brief Prove nearest-even rounding of a complete real symmetric eigensystem.
@@ -182,22 +174,11 @@ SolveStatus rounded_symmetric_eigen_cm(std::span<const double> a,
         if (i && values[i] == values[i - 1]) return SolveStatus::inconclusive;
     }
     std::vector<double> roots(n), basis(vectors.size());
-    std::vector<std::atomic<bool>> claimed(n);
-    std::atomic<bool> failed{false};
-    columns(n, [&](std::size_t j) {
-        if (failed.load(std::memory_order_relaxed)) return;
-        if (j >= n || claimed[j].exchange(true, std::memory_order_relaxed) ||
-            !solve_detail::eigenpair(a, values, vectors, j, roots[j],
-                                     std::span<double>(basis).subspan(j * n, n))) {
-            failed.store(true, std::memory_order_relaxed);
-            return;
-        }
+    const bool complete = solve_detail::checked_tasks(n, columns, [&](std::size_t j) {
+        return solve_detail::eigenpair(a, values, vectors, j, roots[j],
+                                       std::span<double>(basis).subspan(j * n, n));
     });
-    if (failed.load(std::memory_order_relaxed) ||
-        std::any_of(claimed.begin(), claimed.end(), [](const auto& done) {
-            return !done.load(std::memory_order_relaxed);
-        }))
-        return SolveStatus::inconclusive;
+    if (!complete) return SolveStatus::inconclusive;
     std::copy(roots.begin(), roots.end(), values.begin());
     std::copy(basis.begin(), basis.end(), vectors.begin());
     return SolveStatus::certified;

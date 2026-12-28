@@ -41,6 +41,43 @@ int main() {
         CHECK(result == expected);
     }
 
+    // Matrix inspection and residuals can use a caller-owned team. A
+    // partial sweep must never publish its answer or feed another solve.
+    for (const int fault : {0, 1, 2, 3, 4}) {
+        int solves = 0;
+        auto solve = [&](std::span<double> x) {
+            ++solves;
+            for (std::size_t j = 0; j < x.size(); j += 2) {
+                const double u = x[j], v = x[j + 1];
+                x[j] = (3.0 * u - v) / 11.0;
+                x[j + 1] = (4.0 * v - u) / 11.0;
+            }
+            return true;
+        };
+        auto rows = [&](std::size_t n, auto work) {
+            for (std::size_t i = n; i-- > 0;) {
+                if (solves && fault == 1 && i == 0) continue;
+                if (solves && fault == 4) std::fesetround(FE_DOWNWARD);
+                work(i);
+                if (solves && fault == 4) std::fesetround(FE_TONEAREST);
+            }
+            if (solves && fault == 2) work(0);
+            if (solves && fault == 3) work(n);
+        };
+        auto result = b;
+        const auto status = rounded_spd_solve_cm(a, 2, result, result, solve, rows);
+        CHECK(status == (fault ? inconclusive : certified));
+        CHECK(solves == 2);
+        CHECK(result == (fault ? b : expected));
+    }
+    {
+        auto result = b;
+        CHECK(rounded_spd_solve_cm(a, 2, b, result,
+            [](std::span<double>) { return false; },
+            [](std::size_t, auto work) { work(0); work(0); }) == inconclusive);
+        CHECK(result == b);
+    }
+
     // Simulate a device preconditioner that recovers twelve bits per solve.
     // Rounding each update into a single double would stall near 1/3.
     {

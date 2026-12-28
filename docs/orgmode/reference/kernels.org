@@ -754,6 +754,15 @@ residual =B - A H= and solves again for a correction =L=.
 If the bound is inconclusive the solver can use up to four more corrections,
 retaining every term to compute the residual and the final rounding.
 Each correction uses the same factor.
+
+A caller with a worker pool can pass a final argument =rows(count, work)=.
+It must call =work(i)= once for each row from zero through =count - 1=
+and join all workers before returning. The worker checks the original
+matrix or a row of residuals for all right-hand sides. The calling thread
+keeps the factor and invokes the solver. A missing row, duplicate row,
+out-of-range index or incompatible rounding environment stops the check
+without committing output. A serial caller can omit the argument.
+
 =certify_spd_solution_cm= checks the pair against the original data on the host.
 It accumulates =B - A H - A L= exactly before bounding the error.
 For strictly diagonally dominant matrices the smallest row slack bounds the

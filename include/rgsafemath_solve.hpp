@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cfenv>
 #include <cmath>
 #include <cstddef>
@@ -32,6 +33,32 @@ inline bool environment_ok() noexcept {
     volatile double tiny = std::numeric_limits<double>::denorm_min();
     volatile double twice = tiny + tiny;
     return std::fegetround() == FE_TONEAREST && twice > tiny && tiny > 0.0;
+}
+
+struct SerialColumns {
+    template<class Work>
+    void operator()(std::size_t n, Work work) const {
+        for (std::size_t j = 0; j < n; ++j) work(j);
+    }
+};
+
+// Each task owns disjoint output. A duplicate must stop before either
+// worker can write the same element twice. Inspect the worker's rounding
+// environment as well as the calling thread's.
+template<class Executor, class Work>
+bool checked_tasks(std::size_t n, Executor& executor, Work work) {
+    std::vector<std::atomic<bool>> claimed(n);
+    std::atomic<bool> failed{false};
+    executor(n, [&](std::size_t j) {
+        if (failed.load(std::memory_order_relaxed)) return;
+        if (j >= n || claimed[j].exchange(true, std::memory_order_relaxed) ||
+            !environment_ok() || !work(j))
+            failed.store(true, std::memory_order_relaxed);
+    });
+    return environment_ok() && !failed.load(std::memory_order_relaxed) &&
+           std::all_of(claimed.begin(), claimed.end(), [](const auto& done) {
+               return done.load(std::memory_order_relaxed);
+           });
 }
 
 inline bool finite(std::span<const double> x) {
@@ -83,61 +110,85 @@ inline double required_floor(double norm, double margin) {
 
 // Inspect the original matrix once, independently of the solver's
 // triangle. A positive row slack implies a lower bound on invertibility.
-inline SolveStatus inspect(std::span<const double> a, std::size_t n,
+template<class Rows>
+SolveStatus inspect(std::span<const double> a, std::size_t n,
                            std::span<const double> b, std::span<double> result,
-                           double& dominance) {
+                           double& dominance, Rows& rows) {
     if (n == 0 || a.size() / n != n || a.size() % n || b.empty() ||
         b.size() % n || result.size() != b.size() || !finite(b))
         return SolveStatus::invalid_input;
     if (!environment_ok()) return SolveStatus::inconclusive;
 
-    dominance = infinity;
-    for (std::size_t i = 0; i < n; ++i) {
-        ExactAccumulator<1> slack;
+    std::vector<double> slack(n);
+    std::atomic<bool> invalid{false};
+    const bool complete = checked_tasks(n, rows, [&](std::size_t i) {
+        ExactAccumulator<1> sum;
         const double* row = a.data() + i * n;
         for (std::size_t j = 0; j < n; ++j) {
-            if (!std::isfinite(row[j]) || (j < i && row[j] != a[j * n + i]))
-                return SolveStatus::invalid_input;
-            slack.add(i == j ? row[j] : -std::abs(row[j]));
+            if (!std::isfinite(row[j]) || (j < i && row[j] != a[j * n + i])) {
+                invalid.store(true, std::memory_order_relaxed);
+                return false;
+            }
+            sum.add(i == j ? row[j] : -std::abs(row[j]));
         }
-        dominance = std::min(dominance, std::nextafter(slack.value(), -infinity));
-    }
-
+        slack[i] = std::nextafter(sum.value(), -infinity);
+        return true;
+    });
+    if (invalid.load(std::memory_order_relaxed)) return SolveStatus::invalid_input;
+    if (!complete) return SolveStatus::inconclusive;
+    dominance = *std::min_element(slack.begin(), slack.end());
     return SolveStatus::certified;
 }
 
-inline SolveStatus check_solution(std::span<const double> a, std::size_t n,
-                                  std::span<const double> b, Terms terms,
-                                  std::span<double> result, double dominance,
-                                  std::span<double> next) {
-    if (!environment_ok()) return SolveStatus::inconclusive;
+// A second solve may use the residual only after all rows have passed.
+struct Assessment {
+    SolveStatus status = SolveStatus::inconclusive;
+    bool can_refine = false;
+};
+
+template<class Rows>
+Assessment check_solution(std::span<const double> a, std::size_t n,
+                          std::span<const double> b, Terms terms,
+                          std::span<double> result, double dominance,
+                          std::span<double> next, Rows& rows) {
+    if (!environment_ok()) return {};
+    struct Cell { double magnitude, margin; };
+    std::vector<Cell> cells(b.size());
     std::vector<double> rounded(b.size());
+    const bool complete = checked_tasks(n, rows, [&](std::size_t i) {
+        const double* row = a.data() + i * n;
+        for (std::size_t k = i; k < b.size(); k += n) {
+            ExactAccumulator<1> point;
+            for (auto term : terms) point.add(term[k]);
+            rounded[k] = point.value();
+            if (!std::isfinite(rounded[k])) return false;
+
+            // Keep each product residual until every correction has
+            // contributed. The symmetric matrix stores this row contiguously.
+            ExactAccumulator<2> residual;
+            residual.add(b[k]);
+            for (auto term : terms)
+                for (std::size_t j = 0; j < n; ++j)
+                    residual.addProduct(-row[j], term[k - i + j]);
+            const double value = residual.value();
+            if (!next.empty()) next[k] = value;
+            cells[k] = {magnitude_bound(residual, value),
+                        twice_margin(terms, k, rounded[k])};
+            if (!std::isfinite(cells[k].magnitude)) return false;
+        }
+        return true;
+    });
+    if (!complete) return {};
+
     double required_inf = 0.0, required_two = 0.0;
     for (std::size_t col = 0; col < b.size(); col += n) {
         ExactAccumulator<1> residual_one;
         double residual_inf = 0.0, margin = infinity;
         for (std::size_t i = 0; i < n; ++i) {
-            const std::size_t k = col + i;
-            ExactAccumulator<1> point;
-            for (auto term : terms) point.add(term[k]);
-            rounded[k] = point.value();
-            if (!std::isfinite(rounded[k])) return SolveStatus::inconclusive;
-            margin = std::min(margin, twice_margin(terms, k, rounded[k]));
-
-            // Accumulate all products before rounding. Repeatedly
-            // updating a rounded residual loses the error being tested.
-            ExactAccumulator<2> residual;
-            residual.add(b[k]);
-            const double* row = a.data() + i * n;
-            for (auto term : terms)
-                for (std::size_t j = 0; j < n; ++j)
-                    residual.addProduct(-row[j], term[col + j]);
-            const double signed_value = residual.value();
-            if (!next.empty()) next[k] = signed_value;
-            const double r = magnitude_bound(residual, signed_value);
-            if (!std::isfinite(r)) return SolveStatus::inconclusive;
-            residual_inf = std::max(residual_inf, r);
-            residual_one.add(r);
+            const auto& cell = cells[col + i];
+            margin = std::min(margin, cell.margin);
+            residual_inf = std::max(residual_inf, cell.magnitude);
+            residual_one.add(cell.magnitude);
         }
         if (residual_inf == 0.0) continue;
         required_inf = std::max(required_inf, required_floor(residual_inf, margin));
@@ -154,10 +205,10 @@ inline SolveStatus check_solution(std::span<const double> a, std::size_t n,
             rgsafemath_proves_positive_definite(a.data(), n, RGSAFEMATH_ORDER_COL_MAJOR,
                                                -required_two, &proved) != RGSAFEMATH_OK ||
             proved != 1)
-            return SolveStatus::inconclusive;
+            return {SolveStatus::inconclusive, true};
     }
     std::copy(rounded.begin(), rounded.end(), result.begin());
-    return SolveStatus::certified;
+    return {SolveStatus::certified};
 }
 
 }  // namespace solve_detail
@@ -176,21 +227,24 @@ inline SolveStatus certify_spd_solution_cm(
         !solve_detail::finite(high) || !solve_detail::finite(low))
         return SolveStatus::invalid_input;
     double dominance;
-    const auto status = solve_detail::inspect(a, n, b, result, dominance);
+    solve_detail::SerialColumns rows;
+    const auto status = solve_detail::inspect(a, n, b, result, dominance, rows);
     if (status != SolveStatus::certified) return status;
     const std::array terms{high, low};
-    return solve_detail::check_solution(a, n, b, terms, result, dominance, {});
+    return solve_detail::check_solution(a, n, b, terms, result, dominance, {}, rows).status;
 }
 
 /// @brief Reuse a vendor factor for the initial solve and corrections.
 /// solve replaces the column-major right-hand sides in place and returns
 /// true after synchronization and checking device and solver status.
-template<class Solve>
+/// rows(count, work) evaluates each work(i) once, then joins. The caller
+/// retains ownership of the factor and invokes solve on its own thread.
+template<class Solve, class Rows = solve_detail::SerialColumns>
 SolveStatus rounded_spd_solve_cm(std::span<const double> a, std::size_t n,
                                  std::span<const double> b, std::span<double> result,
-                                 Solve&& solve) {
+                                 Solve&& solve, Rows rows = {}) {
     double dominance;
-    const auto input = solve_detail::inspect(a, n, b, result, dominance);
+    const auto input = solve_detail::inspect(a, n, b, result, dominance, rows);
     if (input != SolveStatus::certified) return input;
 
     // Retain corrections as an expansion. Summing them into the leading
@@ -215,12 +269,12 @@ SolveStatus rounded_spd_solve_cm(std::span<const double> a, std::size_t n,
                     next.data()) != RGSAFEMATH_OK || !solve_detail::finite(next))
                 return SolveStatus::inconclusive;
         } else {
-            auto status = solve_detail::check_solution(
+            const auto check = solve_detail::check_solution(
                 a, n, b, solve_detail::Terms(terms).first(k + 1), result,
-                dominance, next);
-            if (status != SolveStatus::inconclusive || !solve_detail::finite(next) ||
+                dominance, next, rows);
+            if (!check.can_refine || !solve_detail::finite(next) ||
                 std::none_of(next.begin(), next.end(), [](double v) { return v != 0; }))
-                return status;
+                return check.status;
         }
     }
     return SolveStatus::inconclusive;

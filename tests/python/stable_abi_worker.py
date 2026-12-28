@@ -234,7 +234,15 @@ def check_aoti(directory: str) -> None:
         torch._inductor.aoti_compile_and_package(
             decomposed,
             package_path=package,
-            inductor_configs={"max_autotune": False},
+            # Embedded weights can cause the linker to mark the package's
+            # stack executable. The generated wrapper needs only data access.
+            inductor_configs={
+                "max_autotune": False,
+                "cpp.extra_ldflags": [
+                    *torch._inductor.config.cpp.extra_ldflags,
+                    "-Wl,-z,noexecstack",
+                ],
+            },
         )
         runner = torch._inductor.aoti_load_package(package)
         got = runner(*args)

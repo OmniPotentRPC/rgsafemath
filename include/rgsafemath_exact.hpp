@@ -15,6 +15,8 @@
 #ifndef RGSAFEMATH_EXACT_HPP
 #define RGSAFEMATH_EXACT_HPP
 
+#include <rgsafemath_scalar.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cfenv>
@@ -333,6 +335,7 @@ namespace detail {
 
 /// @brief Recover the exact residual of a correctly rounded binary64 sum.
 inline double dot_sum_error(double x, double y, double sum) noexcept {
+    RGSAFEMATH_KEEP_ORDER
     const double part = sum - x;
     return (x - (sum - part)) + (y - part);
 }
@@ -343,6 +346,7 @@ struct DotLane {
     double magnitude = 0.0;
 
     void add(double value, double error) noexcept {
+        RGSAFEMATH_KEEP_ORDER
         const double next = sum + value;
         const double residual = dot_sum_error(sum, value, next);
         correction += error;
@@ -371,7 +375,9 @@ inline bool dot_operand(double x) noexcept {
 /// On refusal, leave result untouched. Use repro_dot for the exact fallback.
 [[nodiscard]] inline bool try_certified_dot(const double* a, const double* b,
                                             std::size_t n, double& result) noexcept {
-#if defined(__FAST_MATH__) || defined(_M_FP_FAST) || FLT_EVAL_METHOD != 0
+    RGSAFEMATH_KEEP_ORDER
+#if defined(__FAST_MATH__) || defined(__ASSOCIATIVE_MATH__) || defined(_M_FP_FAST) || \
+    FLT_EVAL_METHOD != 0
     (void)a;
     (void)b;
     (void)n;
@@ -384,8 +390,8 @@ inline bool dot_operand(double x) noexcept {
     for (std::size_t i = 0; i < n; ++i) {
         const double x = a[i], y = b[i];
         if (!detail::dot_operand(x) || !detail::dot_operand(y)) return false;
-        const double product = std::fma(x, y, 0.0);
-        lanes[i % lanes.size()].add(product, std::fma(x, y, -product));
+        const double product = rgsafemath::detail::fused(x, y, 0.0);
+        lanes[i % lanes.size()].add(product, rgsafemath::detail::fused(x, y, -product));
     }
     auto& first = lanes[0];
     for (std::size_t i = 1; i < lanes.size(); ++i) {

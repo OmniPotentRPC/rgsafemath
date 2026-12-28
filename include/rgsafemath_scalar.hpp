@@ -39,6 +39,18 @@
 #include <cstring>
 #include <limits>
 
+// Clang defines no macro for -fassociative-math or -freciprocal-math, so
+// functions that rely on their operations as written start with this. It ends
+// with the function.
+#if defined(__clang__) && __clang_major__ >= 17
+#define RGSAFEMATH_KEEP_ORDER \
+    _Pragma("clang fp reassociate(off)") _Pragma("clang fp reciprocal(off)")
+#elif defined(__clang__)
+#define RGSAFEMATH_KEEP_ORDER _Pragma("clang fp reassociate(off)")
+#else
+#define RGSAFEMATH_KEEP_ORDER
+#endif
+
 // Prevent implicit FP contraction in inline scalar helpers without leaking a
 // file-scope pragma into consumer translation units and without attaching
 // GCC's optimize("fp-contract=off") attribute (which blocks inlining into -O3
@@ -82,10 +94,11 @@ static inline double ordered(double x) noexcept {
 #endif
 }
 
-// Round a*b+c once. With -ffast-math and no such instruction in the target,
-// Clang splits std::fma into a product and a sum. Hide the library call there.
+// Round a*b+c once. With -funsafe-math-optimizations, which -ffast-math
+// implies, Clang splits std::fma into a product and a sum when the target has
+// no such instruction. No macro tells, so always hide the library call there.
 static inline double fused(double a, double b, double c) noexcept {
-#if defined(__clang__) && defined(__FAST_MATH__) && defined(__x86_64__) && !defined(__FMA__)
+#if defined(__clang__) && defined(__x86_64__) && !defined(__FMA__)
     double (*library)(double, double, double) = ::fma;
     __asm__("" : "+r"(library));
     return library(a, b, c);
@@ -97,6 +110,7 @@ static inline double fused(double a, double b, double c) noexcept {
 // Add from left to right.
 template <class... Rest>
 static inline double ordered_sum(double a, double b, Rest... rest) noexcept {
+    RGSAFEMATH_KEEP_ORDER
     const double s = ordered(a + b);
     if constexpr (sizeof...(rest) == 0)
         return s;
@@ -417,6 +431,7 @@ inline double as_f64(std::uint64_t u) noexcept {
 // into the normal range, then compensate before rounding to a subnormal.
 template <class Fma>
 inline double rescale(double tmp, std::uint64_t sbits, std::uint64_t ki, Fma fma) noexcept {
+    RGSAFEMATH_KEEP_ORDER
     if ((ki & 0x80000000ull) == 0) {
         const double scale = as_f64(sbits - (1009ull << 52));
         return 0x1p1009 * fma(scale, tmp, scale);
@@ -440,6 +455,7 @@ inline double rescale(double tmp, std::uint64_t sbits, std::uint64_t ki, Fma fma
 /// round a*b+c once. Use exp_certified for the certified path.
 template <class Fma>
 inline double exp_table(double x, Fma fma) noexcept {
+    RGSAFEMATH_KEEP_ORDER
     using namespace detail::table_exp;
     using detail::ordered;
     using detail::ordered_sum;
@@ -483,6 +499,7 @@ inline double exp_table(double x) noexcept {
 /// In either case, a quotient outside binary64 range implies a result outside
 /// that range as well. Each operation rounds separately.
 inline double square_over(double x, double weight) noexcept {
+    RGSAFEMATH_KEEP_ORDER
     const double magnitude = std::abs(x);
     if (magnitude < 0x1p-511 || magnitude >= 0x1p512)
         return detail::ordered(x / weight) * x;

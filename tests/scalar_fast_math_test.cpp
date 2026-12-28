@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Rohit Goswami
 //
-// Compiled with -ffast-math. The compiler may then fold isnan, isinf and
-// comparisons with infinity, so every check compares integer bits.
+// Compiled without fast-math flags, with -ffast-math, and with
+// -funsafe-math-optimizations only. All three have to give the same bits.
+// The compiler may fold isnan, isinf and comparisons with infinity, so every
+// check compares integer bits.
 
 #include <rgsafemath_exact.hpp>
 #include <rgsafemath_log.hpp>
 
 #include <array>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -69,8 +72,11 @@ int main() {
              Case{0xc086cfd5ffc637e7, 0x00000000001d15c8},  // -729.979
              Case{0xc08748cccccccccd, 0x0000000000000001},  // -745.1
              Case{inf, inf}, Case{sign | inf, 0}, Case{big, inf}, Case{sign | big, 0},
-             Case{0, 0x3ff0000000000000}})
-        CHECK(bits(exp_table(number(c.x))) == c.result);
+             Case{0, 0x3ff0000000000000}}) {
+        const u64 result = bits(exp_table(number(c.x)));
+        std::printf("exp_table(%016" PRIx64 ") = %016" PRIx64 "\n", c.x, result);
+        CHECK(result == c.result);
+    }
     for (const auto& c : {
              Case{0x4000000000000000, 0x3fe62e42fefa39ef},  // 2
              Case{0x3ff0100000000000, 0x3f6ff00aa2b10bc0},  // 1.00391
@@ -126,5 +132,33 @@ int main() {
     CHECK(bits(plus.nonfinite()) == (sign | inf));
     plus.setNonfinite(0.0);
     CHECK(bits(plus.value()) == 0);
+
+    const auto dot = [](double a, double b, double c, double d) {
+        const double u[] = {a, c}, v[] = {b, d};
+        return portable::repro_dot(u, v, 2);
+    };
+    const double unit = number(bits(1.0));
+    CHECK(nan(dot(quiet, unit, unit, unit)) && nan(dot(number(inf), number(0), unit, unit)));
+    CHECK(nan(dot(number(inf), unit, number(sign | inf), unit)));
+    CHECK(bits(dot(number(sign | inf), unit, unit, unit)) == (sign | inf));
+    CHECK(bits(dot(number(big), number(big), unit, unit)) == inf);
+
+    // The products nearly cancel, so the total is lost if the compiler drops
+    // one rounding error of the certified path.
+    std::array<double, 12> x{}, y{};
+    u64 state = 1;
+    const auto next = [&state] {
+        state = state * 6364136223846793005u + 1442695040888963407u;
+        return number(bits(1.0) | state >> 12);
+    };
+    for (int i = 0; i < 1000; ++i) {
+        portable::ReproAcc exact;
+        for (std::size_t k = 0; k < x.size(); ++k) {
+            x[k] = k % 2 ? -x[k - 1] : next();
+            y[k] = k % 2 ? y[k - 1] * number(0x3fefffffffffff00) : next();
+            exact.add_prod(x[k], y[k]);
+        }
+        CHECK(bits(portable::repro_dot(x.data(), y.data(), x.size())) == bits(exact.finalize()));
+    }
     return 0;
 }

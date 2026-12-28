@@ -7,6 +7,7 @@
 #include "rgsafemath_solve.hpp"
 
 #include <atomic>
+#include <functional>
 
 namespace rgsafemath {
 namespace solve_detail {
@@ -151,6 +152,15 @@ SolveStatus rounded_symmetric_eigen_cm(std::span<const double> a,
     const auto n = values.size();
     if (!n || a.size() / n != n || a.size() % n || vectors.size() != a.size())
         return SolveStatus::invalid_input;
+    // The candidate arrays commit separately. Overlapping spans cannot
+    // preserve the input matrix or both rounded outputs.
+    const auto overlaps = [](std::span<const double> x, std::span<const double> y) {
+        const std::less<const double*> less;
+        return less(x.data(), y.data() + y.size()) &&
+               less(y.data(), x.data() + x.size());
+    };
+    if (overlaps(a, values) || overlaps(a, vectors) || overlaps(values, vectors))
+        return SolveStatus::invalid_input;
     if (!solve_detail::environment_ok()) return SolveStatus::inconclusive;
     if (!solve_detail::finite(a) || !solve_detail::finite(values) ||
         !solve_detail::finite(vectors))
@@ -162,18 +172,21 @@ SolveStatus rounded_symmetric_eigen_cm(std::span<const double> a,
         if (i && values[i] == values[i - 1]) return SolveStatus::inconclusive;
     }
     std::vector<double> roots(n), basis(vectors.size());
-    std::vector<unsigned char> complete(n, 0);
+    std::vector<std::atomic<bool>> claimed(n);
     std::atomic<bool> failed{false};
     columns(n, [&](std::size_t j) {
         if (failed.load(std::memory_order_relaxed)) return;
-        if (!solve_detail::eigenpair(a, values, vectors, j, roots[j],
+        if (j >= n || claimed[j].exchange(true, std::memory_order_relaxed) ||
+            !solve_detail::eigenpair(a, values, vectors, j, roots[j],
                                      std::span<double>(basis).subspan(j * n, n))) {
             failed.store(true, std::memory_order_relaxed);
             return;
         }
-        complete[j] = 1;
     });
-    if (std::find(complete.begin(), complete.end(), 0) != complete.end())
+    if (failed.load(std::memory_order_relaxed) ||
+        std::any_of(claimed.begin(), claimed.end(), [](const auto& done) {
+            return !done.load(std::memory_order_relaxed);
+        }))
         return SolveStatus::inconclusive;
     std::copy(roots.begin(), roots.end(), values.begin());
     std::copy(basis.begin(), basis.end(), vectors.begin());

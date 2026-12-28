@@ -60,6 +60,18 @@ int main() {
     CHECK(rounded_symmetric_eigen_cm(a, values, q,
         [](std::size_t, auto work) { work(0); }) == inconclusive);
     CHECK(q == exact && values == original);
+    CHECK(rounded_symmetric_eigen_cm(a, values, q,
+        [](std::size_t, auto work) { work(0); work(1); work(0); }) == inconclusive);
+    CHECK(rounded_symmetric_eigen_cm(a, values, q,
+        [](std::size_t n, auto work) { work(n); }) == inconclusive);
+    CHECK(q == exact && values == original);
+
+    Matrix aliased = a;
+    CHECK(rounded_symmetric_eigen_cm(aliased, values, aliased) == invalid_input);
+    auto overlap = std::span<double>(aliased).subspan(1, 2);
+    CHECK(rounded_symmetric_eigen_cm(a, overlap, aliased) == invalid_input);
+    CHECK(rounded_symmetric_eigen_cm(aliased, overlap, q) == invalid_input);
+    CHECK(aliased == a && q == exact && values == original);
     values = {2., 2.};
     CHECK(rounded_symmetric_eigen_cm(Matrix{2., 0., 0., 2.}, values, q) == inconclusive);
     values = {35., 10.};

@@ -28,10 +28,17 @@ constexpr double infinity = std::numeric_limits<double>::infinity();
 
 inline bool environment_ok() noexcept {
     // The shifted Cholesky proof and the outward quotient require ordinary
-    // IEEE arithmetic. A device runtime may change the host environment.
+    // IEEE arithmetic. A device runtime may change the host environment,
+    // and fast-math flags let the compiler reorder the bounds themselves.
+#if defined(__FAST_MATH__) || defined(__ASSOCIATIVE_MATH__) || \
+    defined(__RECIPROCAL_MATH__) || defined(_M_FP_FAST) || \
+    (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+    return false;
+#else
     volatile double tiny = std::numeric_limits<double>::denorm_min();
     volatile double twice = tiny + tiny;
     return std::fegetround() == FE_TONEAREST && twice > tiny && tiny > 0.0;
+#endif
 }
 
 inline bool finite(std::span<const double> x) {

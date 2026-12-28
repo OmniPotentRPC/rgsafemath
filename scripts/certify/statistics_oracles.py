@@ -139,7 +139,10 @@ def ln_beta_cases() -> Iterator[tuple[float, float]]:
 
 
 def log_uniform(draw: random.Random, lo: float, hi: float) -> float:
-    return math.exp(draw.uniform(math.log(lo), math.log(hi)))
+    # The arguments are part of the reference data. Platform log and exp
+    # can differ by an ulp even when the random draws are identical.
+    x = draw.uniform(float(mp.log(lo)), float(mp.log(hi)))
+    return float(mp.exp(x))
 
 
 def beta_inc_cases() -> Iterator[tuple[float, float, float, float]]:
@@ -148,7 +151,8 @@ def beta_inc_cases() -> Iterator[tuple[float, float, float, float]]:
 
     def placed(a: float, b: float, distance: float) -> tuple[float, float, float, float]:
         """`x` at a distance from the mean in standard deviations, taken for `ln x`."""
-        ratio = math.exp(max(-600.0, min(distance * math.sqrt(b / a / (a + b + 1)), 600.0)))
+        z = distance * math.sqrt(b / a / (a + b + 1))
+        ratio = float(mp.exp(max(-600.0, min(z, 600.0))))
         x = max(1e-300, min(a / (a + b) * ratio, 1 - 2.0**-20))
         return a, b, x, 1.0 - x
 
@@ -192,7 +196,9 @@ def student_t_sf_cases() -> Iterator[tuple[float, float]]:
     for nu in (7.5, 30.0, 1e3):
         yield from ((t, nu) for t in neighbours(math.sqrt(nu), math.sqrt(6 * nu / (nu - 6))))
     for _ in range(60):
-        yield draw.uniform(-8.0, 8.0), log_uniform(draw, 0.01, 1e5)
+        t = draw.uniform(-8.0, 8.0)
+        # Check the sensitivity to a one-ulp change in degrees of freedom.
+        yield from ((t, nu) for nu in neighbours(log_uniform(draw, 0.01, 1e5)))
     # Largest errors that sweep_statistics.c found, at t or at -t
     for t, nu in (
         (3.2135476786117287, 12.290368551068186),

@@ -11,7 +11,7 @@
 //! Rohit Goswami, Amrita Goswami, and Debabrata Goswami,
 //! "Space Filling Curves: Heuristics For Semi Classical Lasing Computations",
 //! URSI AP-RASC 2019.
-//! https://doi.org/10.23919/ursiap-rasc.2019.8738612
+//! <https://doi.org/10.23919/ursiap-rasc.2019.8738612>
 
 #![allow(clippy::too_many_arguments)]
 

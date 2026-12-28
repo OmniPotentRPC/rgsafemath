@@ -1,11 +1,65 @@
 cmake_minimum_required(VERSION 3.22)
-project(rgsafemath VERSION 0.14.1 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.15.0 LANGUAGES C CXX)
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 option(RGSAFEMATH_BUILD_TESTS "Build C/C++ tests" ON)
 option(RGSAFEMATH_BUILD_FORTRAN "Build Fortran 2008 bindings" ON)
 option(RGSAFEMATH_WITH_HIGHWAY "Build optional Google Highway portable multi-ISA SIMD library when libhwy is available" OFF)
 set(RGSAFEMATH_WITH_MPI "AUTO" CACHE STRING "MPI output-lattice test: AUTO, ON, or OFF")
 set_property(CACHE RGSAFEMATH_WITH_MPI PROPERTY STRINGS AUTO ON OFF)
+
+option(RGSAFEMATH_SCALAR_ONLY "Use only the standalone C++ scalar header" OFF)
+add_library(rgsafemath_scalar INTERFACE)
+add_library(rgsafemath::scalar ALIAS rgsafemath_scalar)
+target_compile_features(rgsafemath_scalar INTERFACE cxx_std_17)
+target_include_directories(rgsafemath_scalar INTERFACE
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
+set_target_properties(rgsafemath_scalar PROPERTIES EXPORT_NAME scalar)
+if(WIN32)
+  set(RGSAFEMATH_LIB_NAME "rgsafemath.lib")
+  set(RGSAFEMATH_SYSTEM_LIBS ws2_32 userenv bcrypt ntdll advapi32 synchronization)
+else()
+  set(RGSAFEMATH_LIB_NAME "librgsafemath.a")
+  set(RGSAFEMATH_SYSTEM_LIBS m pthread ${CMAKE_DL_LIBS})
+endif()
+if(PROJECT_IS_TOP_LEVEL OR NOT RGSAFEMATH_SCALAR_ONLY)
+  install(FILES include/rgsafemath_scalar.hpp include/rgsafemath_log.hpp include/rgsafemath_exact.hpp
+          DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+  set(config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/rgsafemath")
+  install(TARGETS rgsafemath_scalar EXPORT rgsafemathTargets)
+  install(EXPORT rgsafemathTargets NAMESPACE rgsafemath:: DESTINATION "${config_dir}")
+  configure_package_config_file(
+    cmake/rgsafemathConfig.cmake.in "${CMAKE_CURRENT_BINARY_DIR}/rgsafemathConfig.cmake"
+    INSTALL_DESTINATION "${config_dir}"
+    PATH_VARS CMAKE_INSTALL_LIBDIR CMAKE_INSTALL_INCLUDEDIR
+  )
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/rgsafemathConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}" COMPATIBILITY SameMinorVersion
+  )
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/rgsafemathConfig.cmake"
+                "${CMAKE_CURRENT_BINARY_DIR}/rgsafemathConfigVersion.cmake"
+          DESTINATION "${config_dir}")
+endif()
+if(RGSAFEMATH_BUILD_TESTS)
+  enable_testing()
+  foreach(fn IN ITEMS exp log exact ratio)
+    set(target "scalar_${fn}_test")
+    add_executable(${target} tests/${target}.cpp)
+    target_link_libraries(${target} PRIVATE rgsafemath::scalar)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -O3 -ffp-contract=fast)
+    endif()
+    add_test(NAME ${target} COMMAND ${target})
+  endforeach()
+endif()
+if(RGSAFEMATH_SCALAR_ONLY)
+  return()
+endif()
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -20,11 +74,6 @@ else()
   set(RGSAFEMATH_CARGO_FLAGS "--release")
 endif()
 
-if(WIN32)
-  set(RGSAFEMATH_LIB_NAME "rgsafemath.lib")
-else()
-  set(RGSAFEMATH_LIB_NAME "librgsafemath.a")
-endif()
 # The Ninja generator rewrites a backslash in a recorded path.
 # Keep the Cargo target in a literal file and stage the library at a fixed path.
 set(RGSAFEMATH_CARGO_TARGET_FILE "${CMAKE_BINARY_DIR}/rgsafemath-cargo-target.cmake")
@@ -57,8 +106,10 @@ else()
   set(RGSAFEMATH_NM "")
 endif()
 
-add_custom_command(
-  OUTPUT "${RGSAFEMATH_STATIC_LIB}"
+# Cargo tracks the Rust sources, build scripts and feature inputs. The
+# helper leaves an unchanged staged archive in place so Ninja can restat it.
+add_custom_target(rgsafemath_cargo ALL
+  BYPRODUCTS "${RGSAFEMATH_STATIC_LIB}"
   COMMAND "${CMAKE_COMMAND}"
           "-DRGSAFEMATH_TARGET_FILE=${RGSAFEMATH_CARGO_TARGET_FILE}"
           "-DRGSAFEMATH_TARGET_DIR=${RGSAFEMATH_CARGO_TARGET_DIR}"
@@ -80,7 +131,6 @@ add_custom_command(
   COMMENT "Building librgsafemath via Cargo (${RGSAFEMATH_CARGO_PROFILE})"
   VERBATIM
 )
-add_custom_target(rgsafemath_cargo ALL DEPENDS "${RGSAFEMATH_STATIC_LIB}")
 
 add_library(rgsafemath STATIC IMPORTED GLOBAL)
 add_dependencies(rgsafemath rgsafemath_cargo)
@@ -88,11 +138,7 @@ set_target_properties(rgsafemath PROPERTIES
   IMPORTED_LOCATION "${RGSAFEMATH_STATIC_LIB}"
   INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
-if(UNIX AND NOT APPLE)
-  set_property(TARGET rgsafemath APPEND PROPERTY INTERFACE_LINK_LIBRARIES m pthread dl)
-elseif(APPLE)
-  set_property(TARGET rgsafemath APPEND PROPERTY INTERFACE_LINK_LIBRARIES m pthread)
-endif()
+set_property(TARGET rgsafemath PROPERTY INTERFACE_LINK_LIBRARIES "${RGSAFEMATH_SYSTEM_LIBS}")
 
 add_library(rgsafemath::rgsafemath ALIAS rgsafemath)
 
@@ -123,6 +169,14 @@ if(RGSAFEMATH_BUILD_TESTS)
     target_compile_options(cpp_api_test PRIVATE -Wall -Wextra -Werror -O3 -ffp-contract=fast)
   endif()
   add_test(NAME cpp_api_test COMMAND cpp_api_test)
+  add_executable(rounded_solve_test tests/rounded_solve_test.cpp)
+  target_compile_features(rounded_solve_test PRIVATE cxx_std_20)
+  target_link_libraries(rounded_solve_test PRIVATE rgsafemath::rgsafemath)
+  add_test(NAME rounded_solve_test COMMAND rounded_solve_test)
+  add_executable(rounded_eigen_test tests/rounded_eigen_test.cpp)
+  target_compile_features(rounded_eigen_test PRIVATE cxx_std_20)
+  target_link_libraries(rounded_eigen_test PRIVATE rgsafemath::rgsafemath)
+  add_test(NAME rounded_eigen_test COMMAND rounded_eigen_test)
 
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_library(header_linkage_wide OBJECT tests/header_linkage_wide.cpp)
@@ -234,7 +288,7 @@ if(RGSAFEMATH_WITH_HIGHWAY)
       target_link_libraries(highway_api_test PRIVATE rgsafemath::highway)
       add_test(NAME highway_api_test COMMAND highway_api_test)
     endif()
-    install(TARGETS rgsafemath_highway ARCHIVE DESTINATION lib)
+    install(TARGETS rgsafemath_highway ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
   else()
     message(WARNING "RGSAFEMATH_WITH_HIGHWAY=ON requested, but libhwy was not found.")
   endif()
@@ -244,12 +298,14 @@ install(FILES
   include/rgsafemath.h
   include/rgsafemath_version.h
   include/rgsafemath.hpp
+  include/rgsafemath_solve.hpp
+  include/rgsafemath_eigensystem.hpp
   include/rgsafemath_dlpack.h
   include/rgsafemath_eigen.hpp
   include/rgsafemath_mpi.h
   include/rgsafemath_ucx.h
   include/rgsafemath_enzyme.h
   include/rgsafemath_highway.h
-  DESTINATION include
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
 )
-install(FILES "${RGSAFEMATH_STATIC_LIB}" DESTINATION lib)
+install(FILES "${RGSAFEMATH_STATIC_LIB}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")

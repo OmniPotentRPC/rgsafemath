@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) gpridge developers
+// Copyright (c) 2026 Rohit Goswami
+// See LICENSE for details.
+
+/**
+ * @file rgsafemath_exact.hpp
+ * @brief Header-only exact sums and products, with additive reduction words.
+ *
+ * Binary64 numbers are multiples of 2^-1074. The digits below represent
+ * a multiple of 2^-1074, 2^-2148 or 2^-3222 for sums of one, two or
+ * three factors per term. Only value() rounds. A rank can unpack a
+ * reduction and keep accumulating.
+ */
+#ifndef RGSAFEMATH_EXACT_HPP
+#define RGSAFEMATH_EXACT_HPP
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+namespace rgsafemath {
+
+/// @brief Fixed-size Kulisch accumulator for sums and products.
+template <int Factors>
+class ExactAccumulator {
+    static_assert(Factors >= 1 && Factors <= 3, "use one, two or three factors");
+    static_assert(sizeof(double) == sizeof(std::uint64_t) &&
+                  std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53,
+                  "an IEEE 754 binary64 double is required");
+
+public:
+    // Each factor spans at most 1024 + 1074 bits in units of its
+    // smallest subnormal. Reserve 64 more for the count and one for sign.
+    static constexpr int kLimbs = (2098 * Factors + 64 + 1 + 31) / 32;
+    static constexpr int kOrigin = 1074 * Factors;
+    static constexpr int kDoubleShift = kOrigin - 1074;
+    static constexpr int kReductionWords = kLimbs + 1;
+
+    /// @brief Add one binary64 value without rounding.
+    void add(double x) noexcept {
+        const Factor f(x);
+        if (f.special()) {
+            nonfinite_ += x;
+            return;
+        }
+        deposit<1>({f.significand}, f.lsb + kDoubleShift, f.negative);
+    }
+
+    /// @brief Accumulate a product even when the rounded product would
+    /// overflow or underflow.
+    void addProduct(double a, double b) noexcept {
+        static_assert(Factors >= 2, "products require at least two factors");
+        const Factor x(a), y(b);
+        if (x.special() || y.special()) {
+            nonfinite_ += a * b;
+            return;
+        }
+        deposit(multiply(x.significand, y.significand),
+                x.lsb + y.lsb + kOrigin - 2148, x.negative != y.negative);
+    }
+
+    /// @brief Add or subtract a square, unpacking the input once.
+    void addSquare(double a, bool negative = false) noexcept {
+        static_assert(Factors >= 2, "squares require at least two factors");
+        const Factor x(a);
+        if (x.special()) {
+            nonfinite_ += negative ? -(a * a) : (a * a);
+            return;
+        }
+        deposit(multiply(x.significand, x.significand),
+                2 * x.lsb + kOrigin - 2148, negative);
+    }
+
+    /// @brief Add the exact product of three binary64 values.
+    void addTripleProduct(double a, double b, double c) noexcept {
+        static_assert(Factors == 3, "triple products require three factors");
+        const Factor x(a), y(b), z(c);
+        if (x.special() || y.special() || z.special()) {
+            const bool negative = (x.negative != y.negative) != z.negative;
+            if (std::isnan(a) || std::isnan(b) || std::isnan(c) ||
+                a == 0 || b == 0 || c == 0)
+                nonfinite_ = std::numeric_limits<double>::quiet_NaN();
+            else
+                nonfinite_ += negative ? -infinity : infinity;
+            return;
+        }
+        const auto p = multiply(x.significand, y.significand);
+        const auto lo = multiply(p[0], z.significand);
+        const auto hi = multiply(p[1], z.significand);
+        const std::uint64_t mid = hi[0] + lo[1];
+        deposit<3>({lo[0], mid, hi[1] + (mid < hi[0])},
+                   x.lsb + y.lsb + z.lsb + kOrigin - 3222,
+                   (x.negative != y.negative) != z.negative);
+    }
+
+    /// @brief Merge two partial sums without intermediate rounding.
+    void merge(const ExactAccumulator& other) noexcept {
+        // A digit receives at most 2^28 updates of magnitude below 2^32
+        // between carries. Two such pending sums fit in a signed word.
+        for (int k = 0; k < kLimbs; ++k) limb_[k] += other.limb_[k];
+        nonfinite_ += other.nonfinite_;
+        normalize();
+    }
+
+    /// @brief Put every digit except the signed top digit in [0, 2^32).
+    void normalize() noexcept {
+        carryTo(limb_, limb_);
+        pending_ = 0;
+    }
+
+    /// @brief Raw digits. Call normalize before using them in a reduction.
+    std::int64_t* limbs() noexcept { return limb_; }
+    const std::int64_t* limbs() const noexcept { return limb_; }
+
+    /// @brief Replace the finite digits by the sum of canonical partials.
+    void assignLimbs(const std::int64_t* digits) noexcept {
+        carryTo(digits, limb_);
+        pending_ = 0;
+    }
+
+    double nonfinite() const noexcept { return nonfinite_; }
+    void setNonfinite(double x) noexcept { nonfinite_ = x; }
+
+    /// @brief Write kReductionWords signed integers for componentwise sum
+    /// across at most 2^31 - 1 ranks. This includes exceptional values.
+    void packReduction(std::int64_t* out) const noexcept {
+        carryTo(limb_, out);
+        // Low and high halves count positive and negative infinities.
+        // A NaN raises both flags. Neither counter can carry into the next.
+        out[kLimbs] = (nonfinite_ > 0 || std::isnan(nonfinite_) ? 1 : 0) +
+                      (nonfinite_ < 0 || std::isnan(nonfinite_) ? radix : 0);
+    }
+
+    /// @brief Restore a sum of packed words, replacing the entire state.
+    void assignReduction(const std::int64_t* in) noexcept {
+        assignLimbs(in);
+        const bool pos = static_cast<std::uint32_t>(in[kLimbs]) != 0;
+        const bool neg = in[kLimbs] >= radix;
+        nonfinite_ = pos && neg ? std::numeric_limits<double>::quiet_NaN()
+                                : pos ? infinity : neg ? -infinity : 0.0;
+    }
+
+    /// @brief Round once to binary64, nearest with ties to even.
+    [[nodiscard]] double value() const noexcept {
+        if (nonfinite_ != 0.0) return nonfinite_;
+        ExactAccumulator work;
+        carryTo(limb_, work.limb_);
+        const bool negative = work.limb_[kLimbs - 1] < 0;
+        if (negative) {
+            for (auto& digit : work.limb_) digit = -digit;
+            work.normalize();
+        }
+        int top = kLimbs - 1;
+        while (top >= 0 && work.limb_[top] == 0) --top;
+        if (top < 0) return 0.0;
+        int msb = 32 * top;
+        for (auto v = work.limb_[top]; v > 1; v >>= 1) ++msb;
+        if (msb >= kOrigin + 1024) return negative ? -infinity : infinity;
+
+        // The subnormal quantum is fixed. Selecting it here avoids a
+        // second rounding when a product lands near the normal boundary.
+        const int cut = std::max(kDoubleShift, msb - 52);
+        const int k = cut / 32;
+        const int shift = cut % 32;
+        const auto word = [&](int i) { return static_cast<std::uint64_t>(work.limb_[i]); };
+        std::uint64_t mantissa = (word(k) | (word(k + 1) << 32)) >> shift;
+        if (shift) mantissa |= word(k + 2) << (64 - shift);
+        // A sum of single factors can already lie on the output lattice.
+        if (cut > 0) {
+            const int guard = (cut - 1) / 32;
+            const auto mask = std::uint64_t{1} << ((cut - 1) % 32);
+            if (word(guard) & mask) {
+                bool up = (mantissa & 1) || (word(guard) & (mask - 1));
+                for (int i = guard - 1; !up && i >= 0; --i) up = work.limb_[i] != 0;
+                if (up) ++mantissa;
+            }
+        }
+        // The leading bit supplies one exponent unit, including the
+        // subnormal-to-normal carry. A second carry rounds up to infinity.
+        std::uint64_t bits = (static_cast<std::uint64_t>(cut - kDoubleShift) << 52)
+                             + mantissa;
+        if (negative) bits |= std::uint64_t{1} << 63;
+        double result;
+        std::memcpy(&result, &bits, sizeof(result));
+        return result;
+    }
+
+private:
+    static constexpr std::int64_t radix = std::int64_t{1} << 32;
+    static constexpr double infinity = std::numeric_limits<double>::infinity();
+    static constexpr std::uint64_t mask32 = 0xffffffffu;
+
+    // Read and write each digit once. The source and destination may
+    // coincide. A negative carry rounds toward minus infinity.
+    static void carryTo(const std::int64_t* src, std::int64_t* dst) noexcept {
+        std::int64_t carry = 0;
+        for (int k = 0; k + 1 < kLimbs; ++k) {
+            const std::int64_t v = src[k] + carry;
+            const auto low = static_cast<std::uint32_t>(v);
+            if constexpr ((-std::int64_t{1} >> 32) == -1)
+                carry = v >> 32;
+            else
+                carry = (v - low) / radix;
+            dst[k] = low;
+        }
+        dst[kLimbs - 1] = src[kLimbs - 1] + carry;
+    }
+
+    struct Factor {
+        std::uint64_t significand;
+        int lsb;
+        bool negative;
+
+        explicit Factor(double x) noexcept {
+            std::uint64_t bits;
+            std::memcpy(&bits, &x, sizeof(bits));
+            negative = (bits >> 63) != 0;
+            const int exponent = static_cast<int>((bits >> 52) & 0x7ffu);
+            lsb = exponent ? exponent - 1 : 0;
+            const auto hidden = std::uint64_t{1} << 52;
+            significand = (bits & (hidden - 1)) | (exponent ? hidden : 0);
+        }
+
+        bool special() const noexcept { return lsb == 2046; }
+    };
+
+    static std::array<std::uint64_t, 2> multiply(std::uint64_t a, std::uint64_t b) noexcept {
+#if defined(__SIZEOF_INT128__)
+        __extension__ typedef unsigned __int128 Wide;
+        const auto p = static_cast<Wide>(a) * b;
+        return {static_cast<std::uint64_t>(p), static_cast<std::uint64_t>(p >> 64)};
+#else
+        const auto low = (a & mask32) * (b & mask32);
+        const auto cross = (a >> 32) * (b & mask32) + (low >> 32);
+        const auto mid = (a & mask32) * (b >> 32) + (cross & mask32);
+        const auto high = (a >> 32) * (b >> 32) + (cross >> 32) + (mid >> 32);
+        return {(low & mask32) | (mid << 32), high};
+#endif
+    }
+
+    template <std::size_t N>
+    void deposit(const std::array<std::uint64_t, N>& words, int bit, bool negative) noexcept {
+        const auto shift = static_cast<unsigned>(bit) & 31u;
+        int k = (bit - static_cast<int>(shift)) / 32;
+        std::uint64_t spill = 0;
+        const auto put = [&](std::uint32_t d) {
+            limb_[k++] += negative ? -static_cast<std::int64_t>(d) : d;
+        };
+        for (const auto w : words) {
+            const auto low = (w << shift) | spill;
+            put(static_cast<std::uint32_t>(low));
+            put(static_cast<std::uint32_t>(low >> 32));
+            spill = shift ? w >> (64 - shift) : 0;
+        }
+        if (spill) put(static_cast<std::uint32_t>(spill));
+        if (++pending_ >= (1 << 28)) normalize();
+    }
+
+    std::int64_t limb_[kLimbs]{};
+    double nonfinite_ = 0.0;
+    int pending_ = 0;
+};
+
+/// @brief The general accumulator accepts all three operations.
+using ExactSum = ExactAccumulator<3>;
+using ExactTripleSum = ExactSum;
+
+/// Header-only entry points with the same operations as ReproAcc.
+namespace portable {
+class ReproAcc {
+public:
+    void add(double x) noexcept { sum_.add(x); }
+    void add_prod(double a, double b) noexcept { sum_.addProduct(a, b); }
+    void add_slice(const double* xs, std::size_t n) noexcept {
+        if (xs)
+            for (std::size_t i = 0; i < n; ++i) add(xs[i]);
+    }
+    void merge(const ReproAcc& other) noexcept { sum_.merge(other.sum_); }
+    [[nodiscard]] double finalize() const noexcept { return sum_.value(); }
+
+private:
+    ExactAccumulator<2> sum_;
+};
+
+[[nodiscard]] inline double repro_sum(const double* xs, std::size_t n) noexcept {
+    ExactAccumulator<1> sum;
+    if (xs)
+        for (std::size_t i = 0; i < n; ++i) sum.add(xs[i]);
+    return sum.value();
+}
+
+[[nodiscard]] inline double repro_dot(const double* a, const double* b, std::size_t n) noexcept {
+    ReproAcc sum;
+    if (a && b)
+        for (std::size_t i = 0; i < n; ++i) sum.add_prod(a[i], b[i]);
+    return sum.finalize();
+}
+}  // namespace portable
+
+}  // namespace rgsafemath
+
+#endif  // RGSAFEMATH_EXACT_HPP

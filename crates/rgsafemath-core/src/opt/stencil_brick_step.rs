@@ -12,9 +12,9 @@
 //! The arithmetic is the one-step body, so the bits match repeated calls.
 //! Datta et al. 2008, Nguyen et al. 2010, and Bandishti et al. 2012
 //! keep several steps inside a cache tile.
-//! https://doi.org/10.1109/sc.2008.5222004
-//! https://doi.org/10.1109/sc.2010.2
-//! https://doi.org/10.1109/sc.2012.107
+//! <https://doi.org/10.1109/sc.2008.5222004>
+//! <https://doi.org/10.1109/sc.2010.2>
+//! <https://doi.org/10.1109/sc.2012.107>
 
 #![allow(clippy::too_many_arguments)]
 

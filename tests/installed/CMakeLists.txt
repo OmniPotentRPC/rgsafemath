@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+cmake_minimum_required(VERSION 3.22)
+project(consumer LANGUAGES CXX)
+
+find_package(rgsafemath CONFIG REQUIRED COMPONENTS scalar rgsafemath)
+enable_testing()
+add_executable(exact ../scalar_exact_test.cpp)
+target_link_libraries(exact PRIVATE rgsafemath::scalar)
+add_test(NAME exact COMMAND exact)
+foreach(name IN ITEMS solve eigen)
+  add_executable(${name} ../rounded_${name}_test.cpp)
+  target_compile_features(${name} PRIVATE cxx_std_20)
+  target_link_libraries(${name} PRIVATE rgsafemath::rgsafemath)
+  add_test(NAME ${name} COMMAND ${name})
+endforeach()

@@ -6,7 +6,10 @@ The parent pytest process has already imported the Python custom ops.
 
 from __future__ import annotations
 
+import json
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -27,9 +30,40 @@ def _f64(values: list[float]) -> torch.Tensor:
     return torch.tensor(values, dtype=torch.float64)
 
 
-def check_eager() -> None:
+def check_linked_kernels() -> None:
+    """Match the loaded library to its build and call its registered operators."""
     assert torch_ops.stable_library_loaded()
-    assert torch_ops.stable_cuda_compiled() is False
+    library = torch_ops.stable_library_path()
+    assert library is not None
+    report = json.loads(Path(library).with_name("build-report.json").read_text(encoding="utf-8"))
+    assert report["cuda_linked"] is report["cuda_object_compiled"]
+    assert torch_ops.stable_cuda_compiled() is report["cuda_linked"]
+    if report["cuda_linked"]:
+        assert len(report["cuda_symbols"]) == 6
+        assert torch.cuda.is_available()
+        ops = torch.ops.rgsafemath
+        x = _f64([1.0e16, 1.0, -1.0e16, 2.0])
+        y = _f64([1.0, 2.0, 1.0, 0.5])
+        z = _f64([0.0, -0.0])
+        cases = (
+            (ops.repro_sum, (x,)),
+            (ops.sum2, (x,)),
+            (ops.repro_dot, (x, y)),
+            (ops.dot2, (x, y)),
+            (ops.erfcx, (z,)),
+            (ops.erfcx_deriv, (z, ops.erfcx(z))),
+        )
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            results = [op(*(v.to("cuda") for v in args)) for op, args in cases]
+        stream.synchronize()
+        for (op, args), result in zip(cases, results, strict=True):
+            assert result.is_cuda
+            _bits(result.cpu(), op(*args))
+        print("stable-abi CUDA operators ok")
+
+
+def check_eager() -> None:
     cancel = _f64([1.0e16, 1.0, -1.0e16, 2.0])
     summed = torch_ops.repro_sum(cancel)
     assert summed.dtype == torch.float64
@@ -148,7 +182,7 @@ def check_func() -> None:
     assert torch.equal(live.grad, right.conj())
 
 
-def check_aoti() -> None:
+def check_aoti(directory: str) -> None:
     cases = {
         "sum2": (lambda x: torch_ops.sum2(x), (_f64([1.0e16, 1.0, -1.0e16, 2.0]),)),
         "repro_sum": (lambda x: torch_ops.repro_sum(x), (_f64([1.0e16, 1.0, -1.0e16, 2.0]),)),
@@ -197,7 +231,7 @@ def check_aoti() -> None:
         decomposed = exported.run_decompositions()
         graph = str(decomposed.graph)
         assert f"rgsafemath::{name}" in graph or f"rgsafemath.{name}" in graph
-        package = f"/tmp/rgs-stable-{name}.pt2"
+        package = str(Path(directory) / f"rgs-stable-{name}.pt2")
         torch._inductor.aoti_compile_and_package(
             decomposed,
             package_path=package,
@@ -258,10 +292,12 @@ def check_grad() -> None:
 
 
 def main() -> None:
+    check_linked_kernels()
     check_eager()
     check_func()
     check_grad()
-    check_aoti()
+    with TemporaryDirectory() as directory:
+        check_aoti(directory)
     print("stable-abi worker ok")
 
 

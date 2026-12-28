@@ -155,6 +155,68 @@ jobs:
             -Ltarget/release -lrgsafemath -Wl,-rpath,"$PWD/target/release" $(pkg-config --libs libhwy) \
             -o /tmp/highway_test
           /tmp/highway_test
+      # The tests of the C library, its wrappers and Python run in this job on macOS, because
+      # GitHub has few of these machines. Each step runs even if one before it failed, so one
+      # machine shows every fault. On Arm Linux they are the job below.
+      - name: Stage the C library as the release does, and run the C and C++ tests with it
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          cargo build --release -p rgsafemath-capi
+          bash scripts/stage_c_library.sh "$RUNNER_TEMP/c-library"
+      - name: C, C++, and Fortran tests with CMake
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_Fortran_COMPILER=gfortran-15
+          cmake --build build-cmake
+          ctest --test-dir build-cmake --output-on-failure --no-tests=error
+          # Print the values that each set of compiler flags gives on this CPU.
+          ctest --test-dir build-cmake --verbose --no-tests=error -R '^scalar_(strict|fast)_math_test$'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+      - name: Python tests, and the ordered wire between C and Python
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+        run: |
+          uv venv --python 3.12
+          uv pip install maturin numpy pytest
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+          .venv/bin/pytest -v -rs tests/python/
+          build-cmake/ordered_wire_bridge emit "$RUNNER_TEMP/partial.bin"
+          .venv/bin/python tests/ordered_wire_bridge.py "$RUNNER_TEMP/partial.bin" "$RUNNER_TEMP/full.bin"
+          build-cmake/ordered_wire_bridge verify "$RUNNER_TEMP/full.bin"
+
+  python-and-wrappers-arm:
+    name: python and wrappers (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - name: Stage the C library as the release does, and run the C and C++ tests with it
+        run: |
+          cargo build --release -p rgsafemath-capi
+          bash scripts/stage_c_library.sh "$RUNNER_TEMP/c-library"
+      - name: Install Ninja, gfortran, and OpenMPI
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build gfortran libopenmpi-dev openmpi-bin
+      - name: C, C++, and Fortran tests with CMake
+        run: |
+          cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_Fortran_COMPILER=gfortran -DRGSAFEMATH_WITH_MPI=ON
+          cmake --build build-cmake
+          ctest --test-dir build-cmake --output-on-failure --no-tests=error
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Python tests, and the ordered wire between C and Python
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+        run: |
+          uv venv --python 3.12
+          uv pip install maturin numpy pytest
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+          .venv/bin/pytest -v -rs tests/python/
+          build-cmake/ordered_wire_bridge emit "$RUNNER_TEMP/partial.bin"
+          .venv/bin/python tests/ordered_wire_bridge.py "$RUNNER_TEMP/partial.bin" "$RUNNER_TEMP/full.bin"
+          build-cmake/ordered_wire_bridge verify "$RUNNER_TEMP/full.bin"
 
   certification:
     runs-on: ubuntu-latest

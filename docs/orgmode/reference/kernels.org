@@ -742,82 +742,96 @@ Final underflow and overflow round to nearest-even.
 
 * Verified solutions from a device Cholesky factor
 
-=rgsafemath_solve.hpp= accepts a full symmetric positive definite matrix
-=A=, right-hand sides =B= and a function that solves in place.
-All matrices are column-major binary64. The function can keep a cuSOLVER
-or rocSOLVER Cholesky factor on the device. It checks the library status
-and device errors and synchronizes before returning. A failed call returns
-=SolveStatus::solver_failed=.
+=rgsafemath_solve.hpp= accepts a full symmetric positive definite matrix =A=,
+right-hand sides =B= and a function that solves in place.
+All matrices are column-major binary64.
+The function can keep a cuSOLVER or rocSOLVER Cholesky factor on the device.
+It checks the library status and device errors and synchronizes before
+returning.
+A failed call returns =SolveStatus::solver_failed=.
 
-=rounded_spd_solve_cm= solves once for =H=, forms the correctly rounded
-residual =B - A H= and solves again for a correction =L=.
+=rounded_spd_solve_cm= solves once for =H=, forms the correctly rounded residual
+=B - A H= and solves again for a correction =L=.
 If the bound is inconclusive the solver can use up to four more corrections,
 retaining every term to compute the residual and the final rounding.
 Each correction uses the same factor.
 =certify_spd_solution_cm= checks the pair against the original data on the host.
 It accumulates =B - A H - A L= exactly before bounding the error.
 For strictly diagonally dominant matrices the smallest row slack bounds the
-inverse infinity norm by its reciprocal. Otherwise a shifted Cholesky proof
-bounds the smallest eigenvalue from below. The error bound must fit inside
-the gap to each nearest rounding boundary. At an exact midpoint the proof
-requires an exact zero residual and uses ties to even.
+inverse infinity norm by its reciprocal.
+Otherwise a shifted Cholesky proof bounds the smallest eigenvalue from below.
+The error bound must fit inside the gap to each nearest rounding boundary.
+At an exact midpoint the proof requires an exact zero residual and uses ties to
+even.
 
-Only =SolveStatus::certified= writes the output, with each component rounded
-to nearest, ties to even. An inconclusive bound leaves the output untouched.
-The guarantee applies to the solution of the original system. Intermediate
-factors, eigenvectors and other vendor operations have separate error bounds.
+Only =SolveStatus::certified= writes the output, with each component rounded to
+nearest, ties to even.
+An inconclusive bound leaves the output untouched.
+The guarantee applies to the solution of the original system.
+Intermediate factors, eigenvectors and other vendor operations have separate
+error bounds.
 Compile the host check with IEEE arithmetic, round to nearest and gradual
 underflow.
+With =-ffast-math= the routine returns =SolveStatus::inconclusive=, because the
+compiler may reorder the bounds.
+This also holds for eigenpairs.
 
-=integrations/gpu_ozaki/verified_spd.cpp= uses POTRF once per matrix and
-reuses that factor for four right-hand sides. Build with C++20 and link
-rgsafemath with cuSOLVER and the CUDA runtime, or use hipcc with rocSOLVER
-and rocBLAS. Pass its standard output and standard error as the two file
-arguments of =check_verified_spd.py=. It solves each dyadic rank-one update
-of the identity with rational arithmetic and checks every result bit.
-The reported medians include transfers and synchronization. Factorization
-is timed separately and each checked solve includes all POTRS calls.
+=integrations/gpu_ozaki/verified_spd.cpp= uses POTRF once per matrix and reuses
+that factor for four right-hand sides.
+Build with C++20 and link rgsafemath with cuSOLVER and the CUDA runtime, or use
+hipcc with rocSOLVER and rocBLAS.
+Pass its standard output and standard error as the two file arguments of
+=check_verified_spd.py=.
+It solves each dyadic rank-one update of the identity with rational arithmetic
+and checks every result bit.
+The reported medians include transfers and synchronization.
+Factorization is timed separately and each checked solve includes all POTRS
+calls.
 
 * Correct rounding of simple symmetric eigenpairs
 
 A host, cuSOLVER or rocSOLVER routine supplies a full basis and ascending
-values. Check its status and synchronize the device before calling
-=rounded_symmetric_eigen_cm= from =rgsafemath_eigensystem.hpp=. The inputs
-are the original full symmetric matrix, the values and the column-major
-vectors, in separate binary64 arrays. A column executor can distribute
-independent columns among workers. Visit each column exactly once and
-join every worker before returning. The routine rejects a missing,
-duplicate or out-of-range column. No two arrays may overlap.
+values.
+Check its status and synchronize the device before calling
+=rounded_symmetric_eigen_cm= from =rgsafemath_eigensystem.hpp=.
+The inputs are the original full symmetric matrix, the values and the
+column-major vectors, in separate binary64 arrays.
+A column executor can distribute independent columns among workers.
+Visit each column exactly once and join every worker before returning.
+The routine rejects a missing, duplicate or out-of-range column.
+No two arrays may overlap.
 
 Use the exact midpoints of adjacent input values as fixed boundaries.
-For each column the routine keeps a sum of up to six binary64 vectors
-and values. For their exact sums =v= and =mu= it bounds the one-norm
-=r= of =A v - mu v= and the defect =d= of the squared norm from one.
+For each column the routine keeps a sum of up to six binary64 vectors and
+values.
+For their exact sums =v= and =mu= it bounds the one-norm =r= of =A v - mu v= and
+the defect =d= of the squared norm from one.
 Every product, including each cross term, enters an exact accumulator.
 A Newton correction in the supplied basis can improve a candidate.
 The routine retains the exact residual and norm defect across steps.
-For a correction =y= to =v= and =s= to =mu= it adds
-=A y - mu y - s (v + y)= to the residual and
-=2 v^T y + y^T y= to the signed norm defect.
+For a correction =y= to =v= and =s= to =mu= it adds =A y - mu y - s (v + y)= to
+the residual and =2 v^T y + y^T y= to the signed norm defect.
 Only the new vector requires a matrix product.
 
 For =d <= 1/2= at least one eigenvalue lies within =2 r= of =mu=.
 Require that interval to lie strictly inside the column's boundaries.
 If all columns pass, each interval accounts for exactly one eigenvalue.
-Let =g= be the distance to the closer boundary. The component of =v=
-perpendicular to its eigenvector has norm at most =r/g=. The unit
-eigenvector with positive overlap therefore lies within =d + 2 r/g=
-of =v=. These two bounds must lie inside the respective rounding cells
-of the value and every vector component. An exact result at a midpoint
-rounds to even. The first largest component in absolute value determines
-the sign of the rounded vector.
+Let =g= be the distance to the closer boundary.
+The component of =v= perpendicular to its eigenvector has norm at most =r/g=.
+The unit eigenvector with positive overlap therefore lies within =d + 2 r/g= of
+=v=.
+These two bounds must lie inside the respective rounding cells of the value and
+every vector component.
+An exact result at a midpoint rounds to even.
+The first largest component in absolute value determines the sign of the rounded
+vector.
 
-Only =SolveStatus::certified= replaces the values and vectors. Unresolved
-clusters, repeated values and insufficient precision leave both arrays
-untouched. A caller can use an independent solver when this happens.
-The certificate concerns the mathematical eigenpairs of the supplied
-matrix. It gives no guarantee about how a device computes intermediate
-values.
+Only =SolveStatus::certified= replaces the values and vectors.
+Unresolved clusters, repeated values and insufficient precision leave both
+arrays untouched.
+A caller can use an independent solver when this happens.
+The certificate concerns the mathematical eigenpairs of the supplied matrix.
+It gives no guarantee about how a device computes intermediate values.
 
 * Logical-order binary64 values (opt-in)
 

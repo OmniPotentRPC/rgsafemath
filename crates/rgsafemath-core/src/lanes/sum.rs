@@ -281,6 +281,24 @@ impl<const CERT: bool> Acc<f64, CERT> {
     }
 }
 
+impl<L: Lanes> Acc<L, false> {
+    /// Adds the product `(a + a_lo) * (b + b_lo)` of two double-double numbers, without
+    /// `a_lo * b_lo`, which is below `u^2` of it.
+    #[inline(always)]
+    pub(crate) fn add_dd_product(self, (a, a_lo): (L, L), (b, b_lo): (L, L)) -> Self {
+        let s = self.s + a * b;
+        let z = s - self.s;
+        // As in `add_product`, and then the two small products.
+        let e = (self.s - (s - z)) + a.fma(b, -z);
+        let e = a.fma(b_lo, a_lo.fma(b, e));
+        Self {
+            s,
+            c: self.c + e,
+            g: self.g,
+        }
+    }
+}
+
 impl<L: Lanes> Acc<L, true> {
     /// Both ends of the interval that the certificate of this module gives, rounded. If they are
     /// the same number and not zero, it is the exact sum, correctly rounded. `terms` bounds the

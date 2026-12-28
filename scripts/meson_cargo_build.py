@@ -558,9 +558,13 @@ def localize_static_archive(
             }
         )
         if exported:
+            # A COMDAT group whose symbol is local must go. A linker keeps one
+            # group of a name, so it would drop the one that another Rust
+            # archive needs, and that archive cannot see the local symbol.
             subprocess.check_call(
                 [
                     objcopy,
+                    "--remove-section=.group",
                     *(f"--keep-global-symbol={sym}" for sym in exported),
                     str(combined),
                 ]

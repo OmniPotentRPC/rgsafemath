@@ -348,6 +348,10 @@ A cell of =--= marks kernels not wrapped in Fortran.
   Matrix EFTs: =gemv_dot2=, =gemv_dot2_colmajor=, =gemm_dot2=,
   =gemm_dot2_colmajor=, and =csr_dot2_residual=.
   Runtime sentinel: =verify_no_fp_contraction=.
+- =rgsafemath_core::double_double=: slices of pairs =[f64; 2]=, each the
+  unevaluated sum of its two words.
+  =dd_axpy= adds a multiple of a vector, =dd_divide= divides by a number, and
+  =dd_dot= is the inner product.
 - =rgsafemath_core::ozaki=: =OzakiMode=, =OzakiGemm=, =ozaki2_gemm=,
   =ozaki2_gemm_colmajor=, =ozaki2_gemm_into=,
   =ozaki2_gemm_into_colmajor=, =ozaki2_dot=, =gram_upper_u64=, =gram_upper_f64=,

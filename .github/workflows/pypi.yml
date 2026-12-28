@@ -138,6 +138,17 @@ jobs:
           command: build
           args: --release --out dist
           target: ${{ matrix.target }}
+      # Arm macOS runners are scarce, and GitHub cancels a job that has waited too long for
+      # one. So this wheel is tested here, where the job already has its machine.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: matrix.os == 'macos-15'
+        with:
+          enable-cache: false
+      - name: Install the Arm macOS wheel into fresh environments and exercise rgsafemath
+        if: matrix.os == 'macos-15'
+        env:
+          VERSION: ${{ needs.versions.outputs.version }}
+        run: bash scripts/smoke_dist.sh "${VERSION}" wheel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pypi-wheels-${{ matrix.os }}
@@ -172,15 +183,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One job covers every Python version of a system. macOS runners are scarce, and
-        # GitHub cancels a job that has waited too long for one.
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022]
+        # One job covers every Python version of a system. The Arm macOS wheel is tested in
+        # the job that builds it.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, windows-2022]
         dist: [wheel]
         include:
           - os: ubuntu-latest
             dist: sdist
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.versions.outputs.sha }}
+          persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         if: matrix.dist == 'sdist'
         with:
@@ -194,66 +211,8 @@ jobs:
         env:
           DIST: ${{ matrix.dist }}
           PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
-          PYTHONS: ${{ matrix.dist == 'sdist' && '3.12' || '3.10 3.13 3.14' }}
           VERSION: ${{ needs.versions.outputs.version }}
-        run: |
-          set -euo pipefail
-          work="$(mktemp -d)"
-          cat > "${work}/smoke.py" <<'PY'
-          import importlib.metadata
-          import os
-          from pathlib import Path
-          import sys
-
-          import rgsafemath
-
-          expected = os.environ["VERSION"]
-          dist = importlib.metadata.version("rgsafemath")
-          print(f"rgsafemath {rgsafemath.__version__} distribution {dist} from {rgsafemath.__file__}")
-          if dist != expected or rgsafemath.__version__ != expected:
-              sys.exit(f"installed {dist}, __version__ {rgsafemath.__version__}, expected {expected}")
-          pkg_dir = Path(rgsafemath.__file__).resolve().parent
-          for marker in ("py.typed", "__init__.pyi"):
-              if not (pkg_dir / marker).is_file():
-                  sys.exit(f"missing PEP 561 artifact {marker} in {pkg_dir}")
-          if rgsafemath.verify_no_fp_contraction() is not True:
-              sys.exit("verify_no_fp_contraction() is not True")
-          xs = [1.0e16, 1.0, -1.0e16, 2.0]
-          if rgsafemath.sum2(xs) != 3.0:
-              sys.exit(f"sum2 -> {rgsafemath.sum2(xs)}")
-          if rgsafemath.repro_sum(xs) != 3.0:
-              sys.exit(f"repro_sum -> {rgsafemath.repro_sum(xs)}")
-          eye = [[1.0, 0.0], [0.0, 1.0]]
-          value, bound = rgsafemath.ozaki2_gemm(eye, eye, True)
-          if bound is None:
-              sys.exit("certified ozaki2_gemm returned no bound")
-          if abs(float(value[0][0]) - 1.0) > float(bound[0][0]) + 1e-12:
-              sys.exit("ozaki2_gemm identity failed")
-          if abs(float(value[1][1]) - 1.0) > float(bound[1][1]) + 1e-12:
-              sys.exit("ozaki2_gemm identity failed")
-          erfcx = rgsafemath.erfcx_certified_slice([0.0])
-          if abs(float(erfcx[0]) - 1.0) > 1e-12:
-              sys.exit(f"erfcx_certified_slice(0) -> {erfcx[0]}")
-          roots = rgsafemath.solve_quadratic_real(1.0, -3.0, 2.0)
-          if abs(float(roots[0]) - 1.0) > 1e-12 or abs(float(roots[1]) - 2.0) > 1e-12:
-              sys.exit(f"solve_quadratic_real -> {roots}")
-          print(f"Python {sys.version.split()[0]} passed")
-          PY
-          for python in ${PYTHONS}; do
-            venv="${work}/${python}"
-            uv venv --python "${python}" "${venv}"
-            py="${venv}/bin/python"
-            if [ ! -x "${py}" ]; then
-              py="${venv}/Scripts/python.exe"
-            fi
-            if [ "${DIST}" = sdist ]; then
-              uv pip install --python "${py}" "dist/rgsafemath-${VERSION}.tar.gz"
-            else
-              uv pip install --python "${py}" --no-index --no-deps --only-binary :all: --find-links dist "rgsafemath==${VERSION}"
-              uv pip install --python "${py}" "numpy>=1.24"
-            fi
-            (cd "${work}" && "${py}" smoke.py)
-          done
+        run: bash scripts/smoke_dist.sh "${VERSION}" "${DIST}"
 
   pyemscripten:
     name: Pyodide wheel (pyemscripten_2026_0)
@@ -326,7 +285,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release -p rgsafemath-capi
           bash scripts/stage_c_library.sh release-assets
           tar -czf "rgsafemath-${{ matrix.asset }}.tar.gz" -C release-assets .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

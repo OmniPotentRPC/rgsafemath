@@ -1,7 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  version: '0.17.0',
+  version: '0.18.0',
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [
@@ -225,6 +225,15 @@ if get_option('build_tests')
       ],
       depends: rgsafemath_lib,
     )
+    if not meson.is_cross_build()
+      test(
+        'static_archive_link',
+        py,
+        args: [files('scripts/check_archive_link.py'), rgsafemath_lib.full_path()] + cc.cmd_array(),
+        depends: rgsafemath_lib,
+        timeout: 120,
+      )
+    endif
   endif
 
   c_test = executable(

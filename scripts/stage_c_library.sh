@@ -1,24 +1,31 @@
 #!/usr/bin/env bash
-# Collect the C library of a release build, its headers and its pkg-config file in one
-# directory, then compile the C and the C++ test against that directory and run them,
+# Build the C library and collect it, its headers, its pkg-config file and the license in
+# one directory, then compile the C and the C++ test against that directory and run them,
 # once with the shared and once with the static library.
-# Build the library first: cargo build --release -p rgsafemath-capi
 # Usage: stage_c_library.sh <directory>
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$1"
 stage="$(cd "$1" && pwd)"
-built="${root}/target/release"
 
 if [ "$(uname -s)" = Darwin ]; then
+  (cd "${root}" && cargo build --release -p rgsafemath-capi)
+  built="${root}/target/release"
   shared=librgsafemath.dylib
   libs_private="-lm"
 else
+  # Cargo alone leaves the symbols of the Rust standard library global in the archive.
+  # They clash with a static library that another Rust version built.
+  build="${root}/target/c-library"
+  cmake -S "${root}" -B "${build}" -DCMAKE_BUILD_TYPE=Release \
+    -DRGSAFEMATH_BUILD_TESTS=OFF -DRGSAFEMATH_BUILD_FORTRAN=OFF
+  cmake --build "${build}"
+  built="${build}/rgsafemath-stage"
   shared=librgsafemath.so
   libs_private="-lm -ldl -lpthread"
 fi
-cp "${built}/${shared}" "${built}/librgsafemath.a" "${root}"/include/*.h* "${stage}/"
+cp "${built}/${shared}" "${built}/librgsafemath.a" "${root}"/include/*.h* "${root}/LICENSE" "${stage}/"
 if [ "$(uname -s)" = Darwin ]; then
   install_name_tool -id "@rpath/${shared}" "${stage}/${shared}"
 fi
@@ -59,3 +66,7 @@ check() {
 }
 check shared "${stage}"
 check static "${work}/static" --static
+if [ "$(uname -s)" != Darwin ]; then
+  python3 "${root}/scripts/check_archive_symbols.py" nm "${stage}/librgsafemath.a"
+  python3 "${root}/scripts/check_archive_link.py" "${stage}/librgsafemath.a" "${CC:-cc}"
+fi

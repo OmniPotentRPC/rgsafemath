@@ -36,6 +36,7 @@ bench = { changelog_title = "Benchmarks", omit_from_changelog = true }
 style = { changelog_title = "Code Style", omit_from_changelog = true }
 chore = { changelog_title = "Maintenance", omit_from_changelog = true }
 revert = { changelog_title = "Reverts", bump_patch = true }
+merge = { changelog_title = "Merges", omit_from_changelog = true }
 
 [changelog]
 path = "CHANGELOG.md"

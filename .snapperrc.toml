@@ -2,4 +2,5 @@
 # https://github.com/TurtleTech-ehf/snapper
 
 max_width = 80
-ignore = ["docs/requirements.txt"]
+# The weekly statistics job writes stats.org with its own line breaks.
+ignore = ["docs/requirements.txt", "docs/orgmode/stats.org"]

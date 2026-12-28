@@ -4,6 +4,20 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-28
+
+### Added
+- **Vectors of double-double numbers (`double_double`, `no_std`):** `dd_axpy`, `dd_divide` and `dd_dot` for slices of pairs `[f64; 2]`, in Rust only.
+  An element of a sum or a quotient has the same bits at any place of the slice and on every CPU, from the accurate scalar algorithms of Joldes, Muller and Popescu (2017).
+  The error of a dot product stays below `(n/16 + 12)^2 u^2` times the sum of the absolute products, `u = 2^-53`.
+
+### Fixed
+- On Linux, a shared library can hold `librgsafemath.a` and another static library written in Rust.
+  The linker stopped at the hidden symbol `DW.ref.rust_eh_personality`.
+- The `librgsafemath.a` of the Linux release packages links next to a static library that another Rust version built.
+  Its symbols of the Rust standard library were global, and the linker stopped at `rust_eh_personality`.
+- The release packages of the C library contain the `LICENSE` file.
+
 ## [0.17.0] - 2026-12-28
 
 ### Added

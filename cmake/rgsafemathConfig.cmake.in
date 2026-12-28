@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+@PACKAGE_INIT@
+
+if(NOT TARGET rgsafemath::scalar)
+  include("${CMAKE_CURRENT_LIST_DIR}/rgsafemathTargets.cmake")
+endif()
+set(rgsafemath_scalar_FOUND TRUE)
+set(rgsafemath_rgsafemath_FOUND FALSE)
+if(NOT @RGSAFEMATH_SCALAR_ONLY@)
+  if(NOT TARGET rgsafemath::rgsafemath)
+    set_and_check(_rgsafemath_archive "@PACKAGE_CMAKE_INSTALL_LIBDIR@/@RGSAFEMATH_LIB_NAME@")
+    add_library(rgsafemath::rgsafemath STATIC IMPORTED)
+    set_target_properties(rgsafemath::rgsafemath PROPERTIES
+      IMPORTED_LOCATION "${_rgsafemath_archive}"
+      INTERFACE_INCLUDE_DIRECTORIES "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@"
+      INTERFACE_LINK_LIBRARIES "@RGSAFEMATH_SYSTEM_LIBS@"
+    )
+    unset(_rgsafemath_archive)
+  endif()
+  set(rgsafemath_rgsafemath_FOUND TRUE)
+endif()
+check_required_components(rgsafemath)

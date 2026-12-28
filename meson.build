@@ -12,6 +12,38 @@ project(
   ],
 )
 
+rgsafemath_scalar_inc = include_directories('include')
+rgsafemath_scalar_header = files('include/rgsafemath_scalar.hpp')
+rgsafemath_exact_header = files('include/rgsafemath_exact.hpp')
+rgsafemath_scalar_headers = rgsafemath_scalar_header + files('include/rgsafemath_log.hpp') + rgsafemath_exact_header
+rgsafemath_scalar_dep = declare_dependency(
+  include_directories: rgsafemath_scalar_inc,
+  version: meson.project_version(),
+)
+meson.override_dependency('rgsafemath_scalar', rgsafemath_scalar_dep)
+if not meson.is_subproject()
+  install_headers(rgsafemath_scalar_headers)
+  pkg = import('pkgconfig')
+  pkg.generate(
+    name: 'rgsafemath_scalar',
+    description: 'Header-only binary64 kernels and exact accumulators',
+  )
+endif
+if get_option('build_tests')
+  foreach fn : ['exp', 'log', 'exact', 'ratio']
+    scalar_test = executable(
+      'scalar_' + fn + '_test',
+      files('tests/scalar_' + fn + '_test.cpp'),
+      cpp_args: meson.get_compiler('cpp').get_supported_arguments('-O3', '-ffp-contract=fast'),
+      dependencies: rgsafemath_scalar_dep,
+    )
+    test('scalar_' + fn, scalar_test)
+  endforeach
+endif
+if get_option('scalar_only')
+  subdir_done()
+endif
+
 py = import('python').find_installation('python3')
 cc = meson.get_compiler('c')
 cpp = meson.get_compiler('cpp')
@@ -91,22 +123,36 @@ rgsafemath_built_h = custom_target(
   build_by_default: true,
 )
 
-inc = include_directories('include')
-
+inc = rgsafemath_scalar_inc
+system_deps = [m_dep, thread_dep, dl_dep] + win_deps
 rgsafemath_dep = declare_dependency(
   include_directories: inc,
   link_args: [rgsafemath_lib.full_path()],
   sources: rgsafemath_built_h,
-  dependencies: [m_dep, thread_dep, dl_dep] + win_deps,
+  dependencies: system_deps,
   version: meson.project_version(),
 )
 meson.override_dependency('rgsafemath', rgsafemath_dep)
 
+# Consumers that expose the inline C++ API must install its full closure.
+rgsafemath_api_headers = files(
+  'include/rgsafemath.h',
+  'include/rgsafemath_version.h',
+  'include/rgsafemath.hpp',
+  'include/rgsafemath_solve.hpp',
+  'include/rgsafemath_eigensystem.hpp',
+)
+rgsafemath_cpp_headers = rgsafemath_scalar_headers + rgsafemath_api_headers
 if do_install
+  # The package installs a static library. Its system dependencies
+  # belong on the link line even without pkg-config --static.
+  pkg.generate(
+    name: 'rgsafemath',
+    description: 'Certified binary64 arithmetic and reproducible reductions',
+    libraries: [rgsafemath_lib] + system_deps,
+  )
   install_headers(
-    'include/rgsafemath.h',
-    'include/rgsafemath_version.h',
-    'include/rgsafemath.hpp',
+    rgsafemath_api_headers,
     'include/rgsafemath_dlpack.h',
     'include/rgsafemath_eigen.hpp',
     'include/rgsafemath_mpi.h',
@@ -116,7 +162,14 @@ if do_install
   )
 endif
 
-hwy_dep = dependency('libhwy', version: '>=1.0', required: get_option('with_highway'))
+# Highway uses compiler integer extensions in its public headers.
+# Keep pedantic errors on our code when the dependency lives in a prefix.
+hwy_dep = dependency(
+  'libhwy',
+  version: '>=1.0',
+  required: get_option('with_highway'),
+  include_type: 'system',
+)
 if hwy_dep.found()
   rgsafemath_hwy_lib = static_library(
     'rgsafemath_highway',
@@ -176,6 +229,22 @@ if get_option('build_tests')
     dependencies: [rgsafemath_dep],
   )
   test('cpp_api', cpp_test)
+
+  rounded_solve_test = executable(
+    'rounded_solve_test',
+    files('tests/rounded_solve_test.cpp'),
+    cpp_args: ['-O3', '-ffp-contract=fast'],
+    dependencies: [rgsafemath_dep],
+  )
+  test('rounded_solve', rounded_solve_test)
+
+  rounded_eigen_test = executable(
+    'rounded_eigen_test',
+    files('tests/rounded_eigen_test.cpp'),
+    cpp_args: ['-O3', '-ffp-contract=fast'],
+    dependencies: [rgsafemath_dep],
+  )
+  test('rounded_eigen', rounded_eigen_test)
 
   if host_machine.cpu_family() == 'x86_64' and cpp.get_id() in ['gcc', 'clang']
     linkage_wide = static_library(

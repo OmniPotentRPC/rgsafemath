@@ -24,6 +24,45 @@
 - **Repository:** <https://github.com/OmniPotentRPC/rgsafemath>
 - **License:** MIT
 
+## The C++ scalar headers
+
+For a table-based binary64 exponential, include `rgsafemath_scalar.hpp` and
+call `rgsafemath::exp_table(x)`. For the natural logarithm, include
+`rgsafemath_log.hpp` and call `rgsafemath::log_table(x)`. Use
+`rgsafemath::log1p_table(x)` for log(1 + x) when adding x to one can
+lose significant digits. The headers need C++17 and no Rust library.
+Meson exposes `rgsafemath_scalar_dep` with `-Dscalar_only=true`.
+CMake exposes `rgsafemath::scalar` with `-DRGSAFEMATH_SCALAR_ONLY=ON`.
+
+The kernel reduces the argument against 128 table entries and rounds the
+final multiply-add once. An optional second argument supplies a function
+with the rounding of `std::fma`. Use round-to-nearest, gradual underflow and
+no floating-point reassociation. This path preserves a fixed evaluation
+order for numerical trajectories. Call `exp_certified` from
+`rgsafemath.hpp` when the calculation requires the certified exponential.
+
+The same scalar header provides `rgsafemath::square_over(x, weight)` for
+a weighted square. It evaluates `(x * x) / weight` when the square is
+normal and divides first at the ends of the binary64 range. Each step
+rounds separately. For example, `square_over(0x1p600, 0x1p1000)` returns
+`0x1p200` even though the unscaled square overflows.
+
+For exact sums and dot products, include `rgsafemath_exact.hpp` and call
+`rgsafemath::portable::repro_sum(x, n)` or `rgsafemath::portable::repro_dot(x, y, n)`.
+`ExactSum` and `ExactTripleSum` name the same accumulator. It retains
+products of up to three binary64 factors, even below the smallest nonzero
+product of two factors. For sums of single values, `ExactAccumulator<1>`
+uses 69 reduction words. For dot products, `ExactAccumulator<2>` uses 135.
+The general accumulator uses 200. All three round once to nearest with
+ties to even when you call `value()`.
+
+To combine partial results, call `packReduction` on each accumulator.
+Sum the `kReductionWords` signed 64-bit integers element by element across
+at most 2^31 - 1 ranks, then call `assignReduction`. The last word carries
+both infinity signs. Opposite infinities or any NaN produce a NaN.
+Use the same accumulator type on every rank. These words are separate
+from the C ABI representation of `rgsafemath_repro_acc_t`.
+
 ## Highlights
 
 - **Optional IEEE binary128** rounds six basic operations correctly.
@@ -117,6 +156,25 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 # or
 meson setup build --buildtype=release && meson compile -C build
 ```
+
+For an installed CMake package, give CMake the prefix in `CMAKE_PREFIX_PATH`.
+Request the component your target uses. The scalar component works with
+C++17. The two verified solvers need the full package and C++20.
+
+```cmake
+find_package(rgsafemath CONFIG REQUIRED COMPONENTS rgsafemath)
+target_compile_features(simulation PRIVATE cxx_std_20)
+target_link_libraries(simulation PRIVATE rgsafemath::rgsafemath)
+```
+
+A program that needs only the scalar headers can request `COMPONENTS scalar`
+and link `rgsafemath::scalar`. For Meson, add the installed
+`lib/pkgconfig` directory to `PKG_CONFIG_PATH` (use your chosen `libdir`).
+Use `dependency('rgsafemath')` for the archive or
+`dependency('rgsafemath_scalar')` for headers alone. Set
+`-Dpkgconfig.relocatable=true` when configuring a Meson installation that
+will move to a new prefix. The [installed examples](tests/installed)
+build and run one program for each interface.
 
 Fortran consumers can embed the Meson subproject with `-Dwith_par=false` and depend on `rgsafemath_dep` and `rgsafemath_f90_dep`.
 

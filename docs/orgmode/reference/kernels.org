@@ -784,7 +784,10 @@ rgsafemath with cuSOLVER and the CUDA runtime, or use hipcc with rocSOLVER
 and rocBLAS. Pass its standard output and standard error as the two file
 arguments of =check_verified_spd.py=. It solves each dyadic rank-one update
 of the identity with rational arithmetic and checks every result bit.
-The reported medians include transfers and synchronization. Factorization
+=verified_spd_host.cpp= runs the same matrices and checker with an Eigen
+factor. Compile either driver with OpenMP to distribute the proof rows
+across =OMP_NUM_THREADS= workers. Each solver call runs on the calling thread.
+The reported device medians include transfers and synchronization. Factorization
 is timed separately and each checked solve includes all POTRS calls.
 
 * Correct rounding of simple symmetric eigenpairs

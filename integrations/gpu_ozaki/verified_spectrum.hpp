@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "verified_tasks.hpp"
+
 #include <rgsafemath_eigensystem.hpp>
 
 #include <bit>
@@ -32,12 +34,6 @@ inline std::vector<double> input(int n) {
     return a;
 }
 
-template<class Work>
-void parallel(std::size_t n, Work work) {
-#pragma omp parallel for schedule(static)
-    for (std::size_t j = 0; j < n; ++j) work(j);
-}
-
 template<class Solve>
 int run(Solve solve) {
     using Clock = std::chrono::steady_clock;
@@ -56,8 +52,7 @@ int run(Solve solve) {
             const auto raw = x;
             const auto initial = mu;
             const auto before = Clock::now();
-            auto columns = [](std::size_t count, auto work) { parallel(count, work); };
-            const auto status = rgsafemath::rounded_symmetric_eigen_cm(a, mu, x, columns);
+            const auto status = rgsafemath::rounded_symmetric_eigen_cm(a, mu, x, verified_tasks);
             const double proof = Seconds(Clock::now() - before).count();
             if (status != rgsafemath::SolveStatus::certified) {
                 std::fprintf(stderr, "unresolved n=%d rep=%d\n", n, rep);

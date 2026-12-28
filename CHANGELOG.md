@@ -14,6 +14,7 @@ All notable changes to `rgsafemath` will be documented in this file.
   The linker stopped at the hidden symbol `DW.ref.rust_eh_personality`.
 - The `librgsafemath.a` of the Linux release packages links next to a static library that another Rust version built.
   Its symbols of the Rust standard library were global, and the linker stopped at `rust_eh_personality`.
+- The release packages of the C library contain the `LICENSE` file.
 
 ## [0.17.0] - 2026-12-28
 

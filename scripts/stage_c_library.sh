@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the C library and collect it, its headers and its pkg-config file in one
-# directory, then compile the C and the C++ test against that directory and run them,
+# Build the C library and collect it, its headers, its pkg-config file and the license in
+# one directory, then compile the C and the C++ test against that directory and run them,
 # once with the shared and once with the static library.
 # Usage: stage_c_library.sh <directory>
 set -euo pipefail
@@ -25,7 +25,7 @@ else
   shared=librgsafemath.so
   libs_private="-lm -ldl -lpthread"
 fi
-cp "${built}/${shared}" "${built}/librgsafemath.a" "${root}"/include/*.h* "${stage}/"
+cp "${built}/${shared}" "${built}/librgsafemath.a" "${root}"/include/*.h* "${root}/LICENSE" "${stage}/"
 if [ "$(uname -s)" = Darwin ]; then
   install_name_tool -id "@rpath/${shared}" "${stage}/${shared}"
 fi

@@ -113,9 +113,7 @@ def check_eager() -> None:
     ref_d = torch.from_numpy(sm.erfcx_deriv_slice(x.numpy(), y.detach().numpy()))
     _bits(deriv, ref_d)
     z = _f64([0.0, 0.5, 1.0])
-    lambert = torch.tensor(
-        [sm.lambert_w0_certified(float(v)) for v in z], dtype=torch.float64
-    )
+    lambert = torch.tensor([sm.lambert_w0_certified(float(v)) for v in z], dtype=torch.float64)
     _bits(torch_ops.lambert_w0(z), lambert)
     lse = _f64([1.0, 2.0, 3.0])
     assert float(torch_ops.log_sum_exp(lse)) == float(sm.log_sum_exp_certified(lse.numpy()))
@@ -217,6 +215,7 @@ def check_aoti(directory: str) -> None:
             ),
         ),
     }
+
     class _Call(torch.nn.Module):
         def __init__(self, fn) -> None:
             super().__init__()
@@ -239,19 +238,21 @@ def check_aoti(directory: str) -> None:
         )
         runner = torch._inductor.aoti_load_package(package)
         got = runner(*args)
-        if isinstance(got, (tuple, list)):
+        if isinstance(got, tuple | list):
             got = got[0]
         _bits(got, fn(*args))
         for backend in ("aot_eager", "inductor"):
             torch._dynamo.reset()
             compiled = torch.compile(module, fullgraph=True, backend=backend)(*args)
-            if isinstance(compiled, (tuple, list)):
+            if isinstance(compiled, tuple | list):
                 compiled = compiled[0]
             _bits(compiled, fn(*args))
     zeros = torch._efficientzerotensor(4, dtype=torch.float64)
     conj = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float64).conj()
     torch._dynamo.reset()
-    compiled_zeros = torch.compile(_Call(torch_ops.sum2), fullgraph=True, backend="aot_eager")(zeros)
+    compiled_zeros = torch.compile(_Call(torch_ops.sum2), fullgraph=True, backend="aot_eager")(
+        zeros
+    )
     assert float(compiled_zeros) == 0.0
     torch._dynamo.reset()
     compiled_conj = torch.compile(_Call(torch_ops.sum2), fullgraph=True, backend="aot_eager")(conj)

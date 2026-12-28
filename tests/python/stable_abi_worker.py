@@ -13,9 +13,8 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
-from aoti_support import Operator
+from aoti_support import Operator, check_package
 from aoti_support import assert_same_bits as _bits
-from aoti_support import check_package
 
 import rgsafemath as sm
 from rgsafemath import torch_ops
@@ -228,7 +227,9 @@ def check_aoti(directory: str) -> None:
     )
     assert float(compiled_zeros) == 0.0
     torch._dynamo.reset()
-    compiled_conj = torch.compile(Operator(torch_ops.sum2), fullgraph=True, backend="aot_eager")(conj)
+    compiled_conj = torch.compile(Operator(torch_ops.sum2), fullgraph=True, backend="aot_eager")(
+        conj
+    )
     _bits(compiled_conj, torch_ops.sum2(conj))
 
 

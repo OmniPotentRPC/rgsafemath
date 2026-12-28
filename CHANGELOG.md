@@ -9,6 +9,10 @@ All notable changes to `rgsafemath` will be documented in this file.
   An element of a sum or a quotient has the same bits at any place of the slice and on every CPU, from the accurate scalar algorithms of Joldes, Muller and Popescu (2017).
   The error of a dot product stays below `(n/16 + 12)^2 u^2` times the sum of the absolute products, `u = 2^-53`.
 
+### Fixed
+- On Linux, a shared library can hold `librgsafemath.a` and another static library written in Rust.
+  The linker stopped at the hidden symbol `DW.ref.rust_eh_personality`.
+
 ## [0.17.0] - 2026-12-28
 
 ### Added

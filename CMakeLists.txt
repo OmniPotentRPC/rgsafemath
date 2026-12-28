@@ -165,6 +165,15 @@ if(RGSAFEMATH_BUILD_TESTS)
               "${RGSAFEMATH_NM}"
               "${RGSAFEMATH_STATIC_LIB}"
     )
+    if(NOT CMAKE_CROSSCOMPILING)
+      add_test(
+        NAME static_archive_link
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_archive_link.py"
+                "${RGSAFEMATH_STATIC_LIB}"
+                "${CMAKE_C_COMPILER}"
+      )
+    endif()
   endif()
 
   add_executable(c_abi_test tests/c_abi_test.c)

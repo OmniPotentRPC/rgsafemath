@@ -28,8 +28,8 @@ Per-sample transforms are the =torch.func= page.
 ONNX is the =torch.onnx= page.
 =TORCHINDUCTOR_BATCH_INVARIANT= is an environment variable.
 Tag =v2.16.0= reads it in =torch/_inductor/config.py=.
-The runs below used the CPU wheel =2.16.0+cpu=.
-Every run here was on CPU.
+The CPU examples use =2.16.0+cpu=.
+The stable library checks also ran with =2.16.0+cu132= on A100 and H100.
 
 * Stay in one Python process
 
@@ -80,7 +80,7 @@ The package still loaded.
 The tutorial's separate C++ runner was not compiled.
 The tutorial compiles for CUDA only when the tensors are CUDA.
 That also needs a CUDA build of PyTorch.
-This host has the CPU wheel, so the artifact ran on CPU.
+The ten export examples use CPU tensors.
 
 The LibTorch stable ABI is a separate optional library.
 =scripts/build_stable_torch.py= writes =librgsafemath_stable.so=.
@@ -90,18 +90,46 @@ The C++ library then owns the =rgsafemath::*= schemas.
 The Python functions still apply the dtype policy.
 They then call those kernels.
 Unset, the Python custom ops stay in charge.
-This revision built the CPU library.
+Both the CPU and CUDA builds load the ten CPU packages.
 Eager, =torch.func.jvp=, and the ten =.pt2= packages matched.
 =torch.compile= with ~fullgraph=True~ matched eager bits.
 Inductor and =aot_eager= were the backends.
 Public =sum2=, =erfcx=, and complex =dot2= kept a =grad_fn=.
 Those gradients matched the registered formulas.
 A float64 =ZeroTensor= reduction kept that edge too.
-=nvcc= was absent, so the CUDA launchers were not compiled.
-No CUDA kernel was launched.
+The package linker uses =-Wl,-z,noexecstack= on Linux.
+This keeps the generated wrapper loadable where an executable stack is
+forbidden.
 With that library loaded, non-float64 =torch.ops= raise =RuntimeError=.
 bfloat16 =sum2= and =repro_sum= are the kernels that accept another dtype.
 The public functions still return the dtype-policy result.
+
+** Check the linked operators
+
+Build from the repository root with the intended PyTorch environment active.
+For a device build use a CUDA wheel and a matching toolkit.
+
+#+begin_src sh :eval no :why compiles a native extension and runs package and device tests
+python scripts/build_stable_torch.py
+python -m pytest -v tests/python/test_torch_stable.py
+#+end_src
+
+Leave =RGSAFEMATH_STABLE_LIB= unset for this test.
+The parent checks the default import and a child loads the library by path.
+For an application, set it to the absolute path of
+=build/stable/librgsafemath_stable.so= before starting Python.
+Read =build/stable/build-report.json= to see the compiler commands, archive
+path, and linked symbols.
+The builder includes images for =sm_80=, =sm_90= and =sm_120= when the compiler
+supports them.
+It retains PTX for newer devices.
+
+The device test calls =sum2=, =repro_sum=, =dot2=, =repro_dot=, =erfcx= and
+=erfcx_deriv= on a nondefault stream.
+It checks device placement and compares the result bits with the CPU calls.
+The reductions use cancellation inputs and the two special functions use signed
+zeros.
+These cases passed on A100 and H100.
 
 * Replay a CUDA graph
 
@@ -216,8 +244,8 @@ A fresh process with ~TORCHINDUCTOR_BATCH_INVARIANT=1~ matches eager bits.
 A quiet NaN payload canonicalizes to =0x7ff8000000000000=.
 Two =-0.0= values stay =-0.0=.
 An empty sum and an empty dot are =+0=.
-No CUDA device was present here.
-Device parity was not remeasured.
+The device comparisons for the stable library cover the six operators listed
+above.
 Dtype rules are on the =explanation/dtype_policy= page.
 
 =ozaki2_matmul= is Scheme II, not that exact product.

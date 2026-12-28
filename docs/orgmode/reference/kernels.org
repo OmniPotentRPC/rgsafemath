@@ -755,6 +755,21 @@ A failed call returns =SolveStatus::solver_failed=.
 If the bound is inconclusive the solver can use up to four more corrections,
 retaining every term to compute the residual and the final rounding.
 Each correction uses the same factor.
+The host keeps the exact residual between solves when its accumulators fit in 8
+MiB.
+For a wider batch it recomputes each component from the saved terms.
+Both paths round once when passing the residual to the solver.
+
+A caller with a worker pool can pass a final argument =rows(count, work)=.
+It must call =work(i)= once for each row from zero through =count - 1= and join
+all workers before returning.
+Each worker checks a row of the matrix or its residuals for all right-hand
+sides.
+The calling thread keeps the factor and invokes the solver.
+A missing row, duplicate row, out-of-range index or incompatible rounding
+environment stops the check without committing output.
+A serial caller can omit the argument.
+
 =certify_spd_solution_cm= checks the pair against the original data on the host.
 It accumulates =B - A H - A L= exactly before bounding the error.
 For strictly diagonally dominant matrices the smallest row slack bounds the
@@ -784,7 +799,11 @@ Pass its standard output and standard error as the two file arguments of
 =check_verified_spd.py=.
 It solves each dyadic rank-one update of the identity with rational arithmetic
 and checks every result bit.
-The reported medians include transfers and synchronization.
+=verified_spd_host.cpp= runs the same matrices and checker with an Eigen factor.
+Compile either driver with OpenMP to distribute the proof rows across
+=OMP_NUM_THREADS= workers.
+Each solver call runs on the calling thread.
+The reported device medians include transfers and synchronization.
 Factorization is timed separately and each checked solve includes all POTRS
 calls.
 

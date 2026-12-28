@@ -93,10 +93,33 @@ Row reductions take =axis= and =keepdims=, including nested =vmap=.
 =mode="repro"= and =mode="accurate"= require strict =float64=.
 There is no silent downgrade when =jax_enable_x64= is false.
 Device arrays are never silently copied to the host.
-The CPU library is not a default CMake or Meson target.
-Build it against =jax.ffi.include_dir()= and link =librgsafemath=.
-CUDA handlers live in =integrations/jax_ffi/rgsafemath_jax_cuda_ffi.cu=.
-They keep float64 buffers on the XLA stream and never call =cudaMemcpy=.
+On Linux, start in the repository root with JAX and =rgsafemath= installed in
+the same environment.
+The build needs Cargo and a C++17 compiler with OpenMP.
+Use =python scripts/build_jax_ffi.py= for CPU handlers.
+Add =--cuda-arch sm_80= for A100 or =--cuda-arch sm_90= for H100.
+
+#+begin_src sh :eval no :why requires a GPU allocation and its development toolkit
+python scripts/build_jax_ffi.py --cuda-arch sm_90 > xla.env
+. ./xla.env
+python -m pytest -v tests/python/test_jax_ops.py
+#+end_src
+
+The script sends diagnostics to standard error and writes shell assignments to
+standard output.
+=RGSAFEMATH_JAX_FFI_LIB= names the host library under =build/jax/=.
+The CUDA build also sets =RGSAFEMATH_JAX_CUDA_FFI_LIB= and
+=RGSAFEMATH_CUDA_OPS_LIB=.
+Source the assignments before starting the Python process that runs the
+calculation.
+Both builds use =jax.ffi.include_dir()= and the archive reported by Cargo.
+A custom =CARGO_TARGET_DIR= works for both.
+
+The CUDA build takes the headers and dynamic runtime from the toolkit containing
+=nvcc=.
+Set =RGSAFEMATH_NVCC= to the compiler path when several toolkits are installed.
+The CUDA handler links the runtime directly for =cudaMemsetAsync=.
+It keeps float64 buffers on the XLA stream and never calls =cudaMemcpy=.
 On RTX 5070 (CUDA 13.4, JAX 0.12.1), JAX CUDA FFI passed 6 tests, skipped 0.
 The PyTorch CUDA zero-host-copy check passed 4 tests.
 Offline row tiles come from =integrations/jax_ffi/tune_rows_kt.py=.

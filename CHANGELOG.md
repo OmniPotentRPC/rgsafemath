@@ -4,6 +4,20 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-28
+
+### Added
+- The C++ solver certificate accepts a row executor. Both the solver and eigenpair checks reject missing, duplicate and out-of-range tasks before committing outputs.
+- `scripts/build_jax_ffi.py` builds CPU handlers and optional CUDA kernels against the active JAX installation. Its standard output contains the shell exports for the libraries.
+
+### Changed
+- The positive definite solver retains exact residuals up to an 8 MiB workspace limit. The Cholesky bound updates trailing columns in panels.
+- The optional LibTorch builder includes supported CUDA images for A100, H100 and SM 120 and records the compiler command and linked kernels.
+
+### Fixed
+- Both native builders link the archive reported by Cargo and preserve encoded Rust flags when requesting position-independent code.
+- The CUDA XLA handler links its own runtime. The packaged operator checks require a non-executable stack.
+
 ## [0.16.1] - 2026-12-28
 
 ### Fixed

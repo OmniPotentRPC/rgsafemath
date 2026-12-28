@@ -5794,6 +5794,436 @@ pub extern "C" fn rgsafemath_grid_stencil_options_default() -> rgsafemath_grid_s
     }
 }
 
+fn map_gth_error(err: rgsafemath_core::GthError) -> i32 {
+    match err {
+        rgsafemath_core::GthError::ShapeMismatch => RGSAFEMATH_ERR_SHAPE,
+        rgsafemath_core::GthError::NonFiniteInput | rgsafemath_core::GthError::NegativeInput => {
+            RGSAFEMATH_ERR_INVALID_ARG
+        }
+        rgsafemath_core::GthError::PivotTooSmall { .. }
+        | rgsafemath_core::GthError::PivotOverflow { .. } => RGSAFEMATH_ERR_PIVOT,
+    }
+}
+
+fn map_trsm_error(err: rgsafemath_core::TrsmError) -> i32 {
+    match err {
+        rgsafemath_core::TrsmError::Shape(_) => RGSAFEMATH_ERR_SHAPE,
+        rgsafemath_core::TrsmError::SingularPivot { .. } => RGSAFEMATH_ERR_PIVOT,
+    }
+}
+
+fn gth_config_for_min_pivot(min_pivot: f64) -> Result<rgsafemath_core::GthConfig, i32> {
+    if !min_pivot.is_finite() || min_pivot < 0.0 {
+        return Err(RGSAFEMATH_ERR_INVALID_ARG);
+    }
+    let cfg = rgsafemath_core::GthConfig::for_host();
+    if min_pivot == 0.0 {
+        Ok(cfg)
+    } else {
+        Ok(cfg.with_min_pivot(min_pivot))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_equilibrate_pow2(max_rate: f64) -> f64 {
+    rgsafemath_core::equilibrate_pow2(max_rate)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_trsm_dot2_cm(
+    uplo: u32,
+    diag_unit: u32,
+    trans: u32,
+    sub_free: u32,
+    a: *const f64,
+    n: usize,
+    lda: usize,
+    diag_override: *const f64,
+    b: *mut f64,
+    nrhs: usize,
+    ldb: usize,
+) -> i32 {
+    if n == 0 || nrhs == 0 {
+        return RGSAFEMATH_OK;
+    }
+    if lda < n || ldb < n {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
+    let uplo_e = match uplo {
+        0 => rgsafemath_core::TriUpLo::Lower,
+        1 => rgsafemath_core::TriUpLo::Upper,
+        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    };
+    let diag_e = match diag_unit {
+        0 => rgsafemath_core::TriDiag::NonUnit,
+        1 => rgsafemath_core::TriDiag::Unit,
+        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    };
+    let trans_e = match trans {
+        0 => rgsafemath_core::TriTrans::NoTrans,
+        1 => rgsafemath_core::TriTrans::Trans,
+        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    };
+    let sign_e = match sub_free {
+        0 => rgsafemath_core::TriSign::Standard,
+        1 => rgsafemath_core::TriSign::SubtractionFree,
+        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    };
+    let elem = core::mem::size_of::<f64>();
+    let a_len = match prod_len(lda, n, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let b_len = match prod_len(ldb, nrhs, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let a_span = match f64_span(a, a_len) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    let b_span = match f64_span_mut(b, b_len) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(a_span, b_span) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let diag_opt = if diag_override.is_null() {
+        None
+    } else {
+        let d_span = match f64_span(diag_override, n) {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        if ranges_overlap(d_span, b_span) {
+            return RGSAFEMATH_ERR_INVALID_ARG;
+        }
+        Some(unsafe { slice::from_raw_parts(diag_override, n) })
+    };
+    let a_s = unsafe { slice::from_raw_parts(a, a_len) };
+    let b_s = unsafe { slice::from_raw_parts_mut(b, b_len) };
+    match rgsafemath_core::trsm_dot2_colmajor(
+        uplo_e, diag_e, trans_e, sign_e, a_s, n, lda, diag_opt, b_s, nrhs, ldb,
+    ) {
+        Ok(()) => RGSAFEMATH_OK,
+        Err(e) => map_trsm_error(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gth_eliminate_front(
+    low: *mut f64,
+    up: *mut f64,
+    p: usize,
+    c: usize,
+    cols: usize,
+    out_cols: usize,
+    pivot: *mut f64,
+    next: *mut f64,
+    min_pivot: f64,
+) -> i32 {
+    if out_cols > cols {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
+    let cfg = match gth_config_for_min_pivot(min_pivot) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    if p == 0 {
+        return RGSAFEMATH_OK;
+    }
+    let Some(m) = p.checked_add(c) else {
+        return RGSAFEMATH_ERR_SHAPE;
+    };
+    let elem = core::mem::size_of::<f64>();
+    let low_len = match prod_len(m, p, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let up_len = match prod_len(p, cols, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let next_len = match prod_len(c, cols, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let low_span = match f64_span_mut(low, low_len) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    let piv_span = match f64_span_mut(pivot, p) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    let up_span = if up_len == 0 {
+        None
+    } else {
+        match f64_span_mut(up, up_len) {
+            Ok(s) => Some(s),
+            Err(rc) => return rc,
+        }
+    };
+    let next_span = if next_len == 0 {
+        None
+    } else {
+        match f64_span_mut(next, next_len) {
+            Ok(s) => Some(s),
+            Err(rc) => return rc,
+        }
+    };
+    let spans = [Some(low_span), Some(piv_span), up_span, next_span];
+    for (i, &sa) in spans.iter().enumerate() {
+        for &sb in &spans[i + 1..] {
+            if spans_overlap(sa, sb) {
+                return RGSAFEMATH_ERR_INVALID_ARG;
+            }
+        }
+    }
+    let low_s = unsafe { slice::from_raw_parts_mut(low, low_len) };
+    let piv_s = unsafe { slice::from_raw_parts_mut(pivot, p) };
+    let up_s = if up_len == 0 {
+        &mut []
+    } else {
+        unsafe { slice::from_raw_parts_mut(up, up_len) }
+    };
+    let next_s = if next_len == 0 {
+        &mut []
+    } else {
+        unsafe { slice::from_raw_parts_mut(next, next_len) }
+    };
+    let mut work = rgsafemath_core::GthWork::new();
+    match rgsafemath_core::gth_eliminate_front(
+        low_s, up_s, out_cols, piv_s, next_s, &cfg, &mut work,
+    ) {
+        Ok(()) => RGSAFEMATH_OK,
+        Err(e) => map_gth_error(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gth_sym_eliminate_front(
+    low: *mut f64,
+    up: *mut f64,
+    p: usize,
+    c: usize,
+    cols: usize,
+    out_cols: usize,
+    pivot: *mut f64,
+    next_low: *mut f64,
+    next_up: *mut f64,
+    min_pivot: f64,
+) -> i32 {
+    if out_cols > cols {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
+    let cfg = match gth_config_for_min_pivot(min_pivot) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    if p == 0 {
+        return RGSAFEMATH_OK;
+    }
+    let Some(m) = p.checked_add(c) else {
+        return RGSAFEMATH_ERR_SHAPE;
+    };
+    let elem = core::mem::size_of::<f64>();
+    let low_len = match prod_len(m, p, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let up_len = match prod_len(p, cols, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let nlow_len = match prod_len(c, c, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let nup_len = match prod_len(c, cols, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let low_span = match f64_span_mut(low, low_len) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    let piv_span = match f64_span_mut(pivot, p) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    let up_span = if up_len == 0 {
+        None
+    } else {
+        match f64_span_mut(up, up_len) {
+            Ok(s) => Some(s),
+            Err(rc) => return rc,
+        }
+    };
+    let nlow_span = if nlow_len == 0 {
+        None
+    } else {
+        match f64_span_mut(next_low, nlow_len) {
+            Ok(s) => Some(s),
+            Err(rc) => return rc,
+        }
+    };
+    let nup_span = if nup_len == 0 {
+        None
+    } else {
+        match f64_span_mut(next_up, nup_len) {
+            Ok(s) => Some(s),
+            Err(rc) => return rc,
+        }
+    };
+    let spans = [Some(low_span), Some(piv_span), up_span, nlow_span, nup_span];
+    for (i, &sa) in spans.iter().enumerate() {
+        for &sb in &spans[i + 1..] {
+            if spans_overlap(sa, sb) {
+                return RGSAFEMATH_ERR_INVALID_ARG;
+            }
+        }
+    }
+    let low_s = unsafe { slice::from_raw_parts_mut(low, low_len) };
+    let piv_s = unsafe { slice::from_raw_parts_mut(pivot, p) };
+    let up_s = if up_len == 0 {
+        &mut []
+    } else {
+        unsafe { slice::from_raw_parts_mut(up, up_len) }
+    };
+    let nlow_s = if nlow_len == 0 {
+        &mut []
+    } else {
+        unsafe { slice::from_raw_parts_mut(next_low, nlow_len) }
+    };
+    let nup_s = if nup_len == 0 {
+        &mut []
+    } else {
+        unsafe { slice::from_raw_parts_mut(next_up, nup_len) }
+    };
+    let mut work = rgsafemath_core::GthWork::new();
+    match rgsafemath_core::gth_sym_eliminate_front(
+        low_s, up_s, out_cols, piv_s, nlow_s, nup_s, &cfg, &mut work,
+    ) {
+        Ok(()) => RGSAFEMATH_OK,
+        Err(e) => map_gth_error(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gth_solve_cm(
+    low: *const f64,
+    p: usize,
+    ld: usize,
+    pivot: *const f64,
+    b: *mut f64,
+    nrhs: usize,
+    ldb: usize,
+    trans: u32,
+) -> i32 {
+    if p == 0 || nrhs == 0 {
+        return RGSAFEMATH_OK;
+    }
+    if ld < p || ldb < p {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
+    let trans_e = match trans {
+        0 => rgsafemath_core::TriTrans::NoTrans,
+        1 => rgsafemath_core::TriTrans::Trans,
+        _ => return RGSAFEMATH_ERR_INVALID_ARG,
+    };
+    let elem = core::mem::size_of::<f64>();
+    let low_len = match prod_len(ld, p, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let b_len = match prod_len(ldb, nrhs, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let low_span = match f64_span(low, low_len) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    let piv_span = match f64_span(pivot, p) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    let b_span = match f64_span_mut(b, b_len) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(low_span, b_span) || ranges_overlap(piv_span, b_span) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let low_s = unsafe { slice::from_raw_parts(low, low_len) };
+    let piv_s = unsafe { slice::from_raw_parts(pivot, p) };
+    let b_s = unsafe { slice::from_raw_parts_mut(b, b_len) };
+    let mut work = rgsafemath_core::TrsmWork::new();
+    match rgsafemath_core::gth_solve_colmajor(
+        low_s, p, ld, piv_s, b_s, nrhs, ldb, trans_e, &mut work,
+    ) {
+        Ok(()) => RGSAFEMATH_OK,
+        Err(e) => map_gth_error(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_gth_sym_solve_cm(
+    low: *const f64,
+    p: usize,
+    ld: usize,
+    pivot: *const f64,
+    b: *mut f64,
+    nrhs: usize,
+    ldb: usize,
+) -> i32 {
+    if p == 0 || nrhs == 0 {
+        return RGSAFEMATH_OK;
+    }
+    if ld < p || ldb < p {
+        return RGSAFEMATH_ERR_SHAPE;
+    }
+    let elem = core::mem::size_of::<f64>();
+    let low_len = match prod_len(ld, p, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let b_len = match prod_len(ldb, nrhs, elem) {
+        Ok(v) => v,
+        Err(rc) => return rc,
+    };
+    let low_span = match f64_span(low, low_len) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    let piv_span = match f64_span(pivot, p) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    let b_span = match f64_span_mut(b, b_len) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    if ranges_overlap(low_span, b_span) || ranges_overlap(piv_span, b_span) {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let low_s = unsafe { slice::from_raw_parts(low, low_len) };
+    let piv_s = unsafe { slice::from_raw_parts(pivot, p) };
+    let b_s = unsafe { slice::from_raw_parts_mut(b, b_len) };
+    let mut work = rgsafemath_core::TrsmWork::new();
+    match rgsafemath_core::gth_sym_solve_colmajor(low_s, p, ld, piv_s, b_s, nrhs, ldb, &mut work) {
+        Ok(()) => RGSAFEMATH_OK,
+        Err(e) => map_gth_error(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

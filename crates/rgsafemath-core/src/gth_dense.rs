@@ -57,6 +57,32 @@ pub const GTH_DEFAULT_MIN_PIVOT: f64 = f64::from_bits(63u64 << 52);
 /// Canonical diagonal block size for reproducible cross-host rounding counts.
 pub const GTH_CANONICAL_BLOCK: usize = 32;
 
+/// Pure-NVRTC and NVCC device kernel source for subtraction-free batched GTH,
+/// symmetric conductance `LDL^T`, compensated `Dot2` triangular solves,
+/// right-looking cuBLAS panel factorization, and host-bit-identical CSR `Dot2`
+/// residuals. Compile with `--fmad=false` to preserve exact IEEE-754 EFT
+/// boundaries.
+pub const CUDA_GTH_KERNELS_SRC: &str = include_str!("cuda/gth_kernels.cu");
+
+/// Device entry-point names exported by [`CUDA_GTH_KERNELS_SRC`].
+pub const CUDA_GTH_ENTRY_POINTS: &[&str] = &[
+    "rgs_gth_elim_batched_f64",
+    "rgs_gth_sym_elim_batched_f64",
+    "rgs_trsm_dot2_batched_f64",
+    "rgs_scale_inv_piv_batched_f64",
+    "rgs_gth_validate_and_colsum_nonsym_f64",
+    "rgs_gth_validate_and_colsum_sym_f64",
+    "rgs_gth_panel_past_nonsym_f64",
+    "rgs_gth_panel_past_sym_f64",
+    "rgs_gth_panel_factor_nonsym_f64",
+    "rgs_gth_panel_factor_sym_f64",
+    "rgs_gth_sym_scale_panel_f64",
+    "rgs_gth_apply_inv_l_panel_f64",
+    "rgs_gth_zero_upper_f64",
+    "rgs_csr_dot2_residual_f64",
+    "rgs_csr_abs_times_f64",
+];
+
 /// Fronts with at most this many pivots bypass diagonal-block inversion and
 /// eliminate directly one pivot at a time.
 const FEW_PIVOTS: usize = 6;

@@ -162,9 +162,9 @@ pub use goal_cert::{
     goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor,
 };
 pub use gth_dense::{
-    GTH_CANONICAL_BLOCK, GTH_DEFAULT_MIN_PIVOT, GthBatchWork, GthConfig, GthError, GthWork,
-    equilibrate_pow2, gth_block_half, gth_eliminate_batched_4,
-    gth_eliminate_batched_4_with_scratch, gth_eliminate_batched_8,
+    CUDA_GTH_ENTRY_POINTS, CUDA_GTH_KERNELS_SRC, GTH_CANONICAL_BLOCK, GTH_DEFAULT_MIN_PIVOT,
+    GthBatchWork, GthConfig, GthError, GthWork, equilibrate_pow2, gth_block_half,
+    gth_eliminate_batched_4, gth_eliminate_batched_4_with_scratch, gth_eliminate_batched_8,
     gth_eliminate_batched_8_with_scratch, gth_eliminate_front, gth_front_rounding_count,
     gth_solve_batched_4, gth_solve_batched_8, gth_solve_colmajor, gth_sym_eliminate_batched_4,
     gth_sym_eliminate_batched_4_with_scratch, gth_sym_eliminate_batched_8,

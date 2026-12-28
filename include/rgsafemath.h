@@ -844,6 +844,27 @@ int32_t rgsafemath_fma_residual_bound_cm(size_t m, size_t k, size_t n, const dou
 int32_t rgsafemath_inverse_residual_bound(size_t n, const double *a, const double *z,
     double *out_r_inf, double *out_z_inf, double *out_inv_error);
 
+/* Subtraction-free dense GTH (I - L)(S - U), symmetric conductance LDL^T,
+ * and compensated Dot2 column-major triangular solves.
+ * Pass min_pivot = 0.0 for the default pivot floor (2^-960). */
+double rgsafemath_equilibrate_pow2(double max_rate);
+int32_t rgsafemath_trsm_dot2_cm(
+    uint32_t uplo, uint32_t diag_unit, uint32_t trans, uint32_t sub_free,
+    const double *a, size_t n, size_t lda, const double *diag_override,
+    double *b, size_t nrhs, size_t ldb);
+int32_t rgsafemath_gth_eliminate_front(
+    double *low, double *up, size_t p, size_t c, size_t cols, size_t out_cols,
+    double *pivot, double *next, double min_pivot);
+int32_t rgsafemath_gth_sym_eliminate_front(
+    double *low, double *up, size_t p, size_t c, size_t cols, size_t out_cols,
+    double *pivot, double *next_low, double *next_up, double min_pivot);
+int32_t rgsafemath_gth_solve_cm(
+    const double *low, size_t p, size_t ld, const double *pivot,
+    double *b, size_t nrhs, size_t ldb, uint32_t trans);
+int32_t rgsafemath_gth_sym_solve_cm(
+    const double *low, size_t p, size_t ld, const double *pivot,
+    double *b, size_t nrhs, size_t ldb);
+
 #ifdef __cplusplus
 }
 #endif

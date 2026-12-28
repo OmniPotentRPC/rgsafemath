@@ -49,6 +49,78 @@ fn bench_sum_and_dot(c: &mut Criterion) {
     group.finish();
 }
 
+/// `a b` as in the vector kernels, for one element. A program that runs on every CPU of its
+/// architecture calls a function for each `mul_add`.
+fn dd_times(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let p = a[0] * b[0];
+    let e = a[0].mul_add(b[0], -p);
+    let cross = a[1].mul_add(b[0], a[0].mul_add(b[1], a[1] * b[1]));
+    rg::fast_two_sum(p, e + cross).into()
+}
+
+/// `a + b` as in the vector kernels, for one element.
+fn dd_plus(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let (s, e) = rg::two_sum(a[0], b[0]);
+    let (t, f) = rg::two_sum(a[1], b[1]);
+    let (s, e) = rg::fast_two_sum(s, e + t);
+    rg::fast_two_sum(s, f + e).into()
+}
+
+/// `a / b` as in the vector kernels, for one element.
+fn dd_over(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let q = a[0] / b[0];
+    let p = b[0] * q;
+    let e = b[0].mul_add(q, -p);
+    let (p, e) = rg::fast_two_sum(p, b[1].mul_add(q, e));
+    rg::fast_two_sum(q, ((a[0] - p) + (a[1] - e)) / b[0]).into()
+}
+
+fn bench_double_double(c: &mut Criterion) {
+    let mut group = c.benchmark_group("double_double");
+    let pair = |x: f64| [x, x * 1e-17];
+    for &n in &[18usize, 1024] {
+        let x: Vec<[f64; 2]> = (0..n).map(|i| pair((i as f64 * 0.37).sin())).collect();
+        let y: Vec<[f64; 2]> = (0..n).map(|i| pair((i as f64 * 0.61).cos())).collect();
+        let mut out = y.clone();
+        group.throughput(Throughput::Elements(n as u64));
+
+        group.bench_with_input(BenchmarkId::new("dd_dot", n), &n, |b, _| {
+            b.iter(|| rg::dd_dot(black_box(&x), black_box(&y)))
+        });
+        group.bench_with_input(BenchmarkId::new("dd_axpy", n), &n, |b, _| {
+            b.iter(|| rg::dd_axpy(black_box(pair(1e-9)), black_box(&x), &mut out))
+        });
+        group.bench_with_input(BenchmarkId::new("dd_divide", n), &n, |b, _| {
+            b.iter(|| rg::dd_divide(&mut out, black_box(pair(1.0))))
+        });
+        group.bench_with_input(BenchmarkId::new("one_by_one_dot", n), &n, |b, _| {
+            b.iter(|| {
+                let terms = black_box(&x).iter().zip(black_box(&y));
+                terms.fold([0.0; 2], |sum, (&x, &y)| dd_plus(sum, dd_times(x, y)))
+            })
+        });
+        group.bench_with_input(BenchmarkId::new("one_by_one_axpy", n), &n, |b, _| {
+            b.iter(|| {
+                let a = black_box(pair(1e-9));
+                for (&x, y) in black_box(&x).iter().zip(&mut out) {
+                    *y = dd_plus(*y, dd_times(a, x));
+                }
+                black_box(&mut out);
+            })
+        });
+        group.bench_with_input(BenchmarkId::new("one_by_one_divide", n), &n, |b, _| {
+            b.iter(|| {
+                let a = black_box(pair(1.0));
+                for y in &mut out {
+                    *y = dd_over(*y, a);
+                }
+                black_box(&mut out);
+            })
+        });
+    }
+    group.finish();
+}
+
 fn bench_gemm_and_ozaki(c: &mut Criterion) {
     let mut group = c.benchmark_group("gemm_and_ozaki");
     for &n in &[32usize, 64, 128] {
@@ -494,6 +566,7 @@ criterion_group!(
     benches,
     bench_beside_std,
     bench_sum_and_dot,
+    bench_double_double,
     bench_gemm_and_ozaki,
     bench_gram_and_elem
 );

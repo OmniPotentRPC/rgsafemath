@@ -31,6 +31,7 @@ pub mod centered_crt;
 pub mod cert;
 pub mod circular;
 pub mod dispatch;
+pub mod double_double;
 pub mod eft;
 pub mod eig_cert;
 pub mod elem;
@@ -110,6 +111,7 @@ pub use dispatch::{
     global_dispatcher_observe, global_dispatcher_reset, global_dispatcher_select,
     global_dispatcher_set_policy, global_dispatcher_stats,
 };
+pub use double_double::{dd_axpy, dd_divide, dd_dot};
 pub use eft::{
     Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro,
     fast_two_sum, gemm_dot2, gemm_dot2_colmajor, gemv_dot2, gemv_dot2_colmajor, sum_k, sum_plain,

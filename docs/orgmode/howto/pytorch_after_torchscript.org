@@ -98,7 +98,8 @@ Public =sum2=, =erfcx=, and complex =dot2= kept a =grad_fn=.
 Those gradients matched the registered formulas.
 A float64 =ZeroTensor= reduction kept that edge too.
 The package linker uses =-Wl,-z,noexecstack= on Linux.
-This keeps the generated wrapper loadable where an executable stack is forbidden.
+This keeps the generated wrapper loadable where an executable stack is
+forbidden.
 With that library loaded, non-float64 =torch.ops= raise =RuntimeError=.
 bfloat16 =sum2= and =repro_sum= are the kernels that accept another dtype.
 The public functions still return the dtype-policy result.
@@ -115,14 +116,19 @@ python -m pytest -v tests/python/test_torch_stable.py
 
 Leave =RGSAFEMATH_STABLE_LIB= unset for this test.
 The parent checks the default import and a child loads the library by path.
-For an application, set it to the absolute path of =build/stable/librgsafemath_stable.so= before starting Python.
-Read =build/stable/build-report.json= to see the compiler commands, archive path, and linked symbols.
-The builder includes images for =sm_80=, =sm_90= and =sm_120= when the compiler supports them.
+For an application, set it to the absolute path of
+=build/stable/librgsafemath_stable.so= before starting Python.
+Read =build/stable/build-report.json= to see the compiler commands, archive
+path, and linked symbols.
+The builder includes images for =sm_80=, =sm_90= and =sm_120= when the compiler
+supports them.
 It retains PTX for newer devices.
 
-The device test calls =sum2=, =repro_sum=, =dot2=, =repro_dot=, =erfcx= and =erfcx_deriv= on a nondefault stream.
+The device test calls =sum2=, =repro_sum=, =dot2=, =repro_dot=, =erfcx= and
+=erfcx_deriv= on a nondefault stream.
 It checks device placement and compares the result bits with the CPU calls.
-The reductions use cancellation inputs and the two special functions use signed zeros.
+The reductions use cancellation inputs and the two special functions use signed
+zeros.
 These cases passed on A100 and H100.
 
 * Replay a CUDA graph
@@ -238,7 +244,8 @@ A fresh process with ~TORCHINDUCTOR_BATCH_INVARIANT=1~ matches eager bits.
 A quiet NaN payload canonicalizes to =0x7ff8000000000000=.
 Two =-0.0= values stay =-0.0=.
 An empty sum and an empty dot are =+0=.
-The device comparisons for the stable library cover the six operators listed above.
+The device comparisons for the stable library cover the six operators listed
+above.
 Dtype rules are on the =explanation/dtype_policy= page.
 
 =ozaki2_matmul= is Scheme II, not that exact product.

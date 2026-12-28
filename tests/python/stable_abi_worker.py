@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
+from aoti_support import Operator
 from aoti_support import assert_same_bits as _bits
 from aoti_support import check_package
 
@@ -210,16 +211,8 @@ def check_aoti(directory: str) -> None:
         ),
     }
 
-    class _Call(torch.nn.Module):
-        def __init__(self, fn) -> None:
-            super().__init__()
-            self._fn = fn
-
-        def forward(self, *args: torch.Tensor) -> torch.Tensor:
-            return self._fn(*args)
-
     for name, (fn, args) in cases.items():
-        module = _Call(fn)
+        module = Operator(fn)
         check_package(name, module, args, Path(directory) / f"rgs-stable-{name}.pt2")
         for backend in ("aot_eager", "inductor"):
             torch._dynamo.reset()
@@ -230,12 +223,12 @@ def check_aoti(directory: str) -> None:
     zeros = torch._efficientzerotensor(4, dtype=torch.float64)
     conj = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float64).conj()
     torch._dynamo.reset()
-    compiled_zeros = torch.compile(_Call(torch_ops.sum2), fullgraph=True, backend="aot_eager")(
+    compiled_zeros = torch.compile(Operator(torch_ops.sum2), fullgraph=True, backend="aot_eager")(
         zeros
     )
     assert float(compiled_zeros) == 0.0
     torch._dynamo.reset()
-    compiled_conj = torch.compile(_Call(torch_ops.sum2), fullgraph=True, backend="aot_eager")(conj)
+    compiled_conj = torch.compile(Operator(torch_ops.sum2), fullgraph=True, backend="aot_eager")(conj)
     _bits(compiled_conj, torch_ops.sum2(conj))
 
 

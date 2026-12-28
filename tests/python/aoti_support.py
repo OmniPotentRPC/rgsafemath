@@ -8,6 +8,17 @@ from pathlib import Path
 import torch
 
 
+class Operator(torch.nn.Module):
+    """Wrap a public callable for export without changing its argument list."""
+
+    def __init__(self, fn) -> None:
+        super().__init__()
+        self._fn = fn
+
+    def forward(self, *args: torch.Tensor) -> torch.Tensor:
+        return self._fn(*args)
+
+
 def assert_same_bits(got: torch.Tensor, ref: torch.Tensor) -> None:
     assert got.dtype == ref.dtype, (got.dtype, ref.dtype)
     assert got.shape == ref.shape, (got.shape, ref.shape)

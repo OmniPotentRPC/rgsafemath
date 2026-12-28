@@ -161,7 +161,6 @@ jobs:
       - name: Stage the C library as the release does, and run the C and C++ tests with it
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: |
-          cargo build --release -p rgsafemath-capi
           bash scripts/stage_c_library.sh "$RUNNER_TEMP/c-library"
       - name: C, C++, and Fortran tests with CMake
         if: ${{ !cancelled() && runner.os == 'macOS' }}
@@ -196,7 +195,6 @@ jobs:
           toolchain: stable
       - name: Stage the C library as the release does, and run the C and C++ tests with it
         run: |
-          cargo build --release -p rgsafemath-capi
           bash scripts/stage_c_library.sh "$RUNNER_TEMP/c-library"
       - name: Install Ninja, gfortran, and OpenMPI
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build gfortran libopenmpi-dev openmpi-bin

@@ -285,7 +285,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --release -p rgsafemath-capi
           bash scripts/stage_c_library.sh release-assets
           tar -czf "rgsafemath-${{ matrix.asset }}.tar.gz" -C release-assets .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,7 +1,8 @@
 name: Release
 
-# A tag starts only this workflow. It builds and tests every artifact of the release, and
-# publishes them when all of that has passed. PyPI trusts this file by its name.
+# A tag starts only this workflow. It builds and tests the wheels, the sdist and the crates,
+# and publishes them when all of that has passed. Only the GitHub release waits for the C
+# libraries. PyPI trusts this file by its name.
 
 on:
   push:
@@ -354,7 +355,7 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    needs: [versions, wheels, sdist, smoke, pyemscripten, cabi, crates]
+    needs: [versions, wheels, sdist, smoke, pyemscripten, crates]
     if: needs.versions.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -408,6 +409,10 @@ jobs:
   github-release:
     name: Create the GitHub Release
     needs: [versions, cabi, crates-io]
+    # A C library can be missing, for example when GitHub has no machine for its job. The
+    # release then has the others. "Re-run failed jobs" builds the missing one and runs this
+    # job again, which adds it.
+    if: always() && needs.crates-io.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

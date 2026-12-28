@@ -48,6 +48,7 @@ pub mod erfcx_moments;
 pub mod exact;
 pub mod frameops;
 pub mod goal_cert;
+pub mod gth_dense;
 pub mod half;
 pub mod hwtopo;
 pub mod hyperbolic;
@@ -159,6 +160,17 @@ pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_col
 pub use goal_cert::{
     GoalCertError, GoalCertGpBounds, GoalCertRefineResult, GoalCertResult, goal_cert_gp_posterior,
     goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor,
+};
+pub use gth_dense::{
+    GTH_CANONICAL_BLOCK, GTH_DEFAULT_MIN_PIVOT, GthBatchWork, GthConfig, GthError, GthWork,
+    equilibrate_pow2, gth_block_half, gth_eliminate_batched_4,
+    gth_eliminate_batched_4_with_scratch, gth_eliminate_batched_8,
+    gth_eliminate_batched_8_with_scratch, gth_eliminate_front, gth_front_rounding_count,
+    gth_solve_batched_4, gth_solve_batched_8, gth_solve_colmajor, gth_sym_eliminate_batched_4,
+    gth_sym_eliminate_batched_4_with_scratch, gth_sym_eliminate_batched_8,
+    gth_sym_eliminate_batched_8_with_scratch, gth_sym_eliminate_front,
+    gth_sym_front_rounding_count, gth_sym_solve_batched_4, gth_sym_solve_batched_8,
+    gth_sym_solve_colmajor,
 };
 pub use half::{
     bf16_to_f64, dot_bf16_certified, dot_f16_certified, f16_to_f64, f64_to_bf16, f64_to_f16,

@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+
+if __package__:
+    from .meson_cargo_build import rustflags_from_env
+else:
+    from meson_cargo_build import rustflags_from_env
 
 ROOT = Path(__file__).resolve().parents[1]
 CU = ROOT / "integrations" / "gpu_ozaki" / "rgsafemath_cuda_ops.cu"
-STATIC = ROOT / "target" / "release" / "librgsafemath.a"
 
 
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
-    print("+", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=cwd, env=env, check=True)
+    print("+", shlex.join(cmd), file=sys.stderr, flush=True)
+    subprocess.run(cmd, cwd=cwd, env=env, check=True, stdout=sys.stderr)
 
 
 def find_nvcc() -> Path | None:
@@ -49,13 +56,48 @@ def cuda_toolkit(nvcc: Path) -> tuple[Path, Path] | None:
     return None
 
 
-def build_staticlib() -> Path:
-    """Let Cargo check all archive inputs, including a change of compiler flags."""
+def pic_environment() -> dict[str, str]:
+    """Keep the caller's flags, including flags containing spaces, and request PIC."""
     env = os.environ.copy()
-    flags = env.get("RUSTFLAGS", "")
-    if "-C relocation-model=pic" not in flags:
-        env["RUSTFLAGS"] = (flags + " -C relocation-model=pic").strip()
-    run(["cargo", "build", "--locked", "--release", "-p", "rgsafemath-capi"], cwd=ROOT, env=env)
-    if not STATIC.is_file():
-        raise SystemExit(f"missing {STATIC}")
-    return STATIC
+    flags = rustflags_from_env(env)
+    flags.append("-Crelocation-model=pic")
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    env.pop("RUSTFLAGS", None)
+    return env
+
+
+def static_archive(messages: str) -> Path:
+    """Accept only the C ABI archive emitted by this invocation of Cargo."""
+    manifest = ROOT / "crates" / "rgsafemath-capi" / "Cargo.toml"
+    for line in messages.splitlines():
+        if not line.startswith("{"):
+            continue
+        item = json.loads(line)
+        if (
+            item.get("reason") == "compiler-artifact"
+            and Path(item["manifest_path"]) == manifest
+            and "staticlib" in item["target"]["crate_types"]
+        ):
+            for filename in item["filenames"]:
+                path = Path(filename)
+                if path.name == "librgsafemath.a" and path.is_file():
+                    return path
+    raise SystemExit("Cargo did not produce librgsafemath.a for rgsafemath-capi")
+
+
+def build_staticlib() -> Path:
+    """Honor the selected target, output directory and Cargo configuration."""
+    cmd = [
+        "cargo",
+        "build",
+        "--locked",
+        "--release",
+        "-p",
+        "rgsafemath-capi",
+        "--message-format=json-render-diagnostics",
+    ]
+    print("+", shlex.join(cmd), file=sys.stderr, flush=True)
+    result = subprocess.run(
+        cmd, cwd=ROOT, env=pic_environment(), check=True, text=True, stdout=subprocess.PIPE
+    )
+    return static_archive(result.stdout)

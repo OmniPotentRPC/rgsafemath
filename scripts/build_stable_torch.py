@@ -23,7 +23,7 @@ if __package__:
 else:
     import native_build as native
 
-ROOT, CU, STATIC = native.ROOT, native.CU, native.STATIC
+ROOT, CU = native.ROOT, native.CU
 run = native.run
 CPP = ROOT / "integrations" / "torch_stable" / "rgsafemath_stable.cpp"
 OUT_DIR = ROOT / "build" / "stable"
@@ -273,7 +273,7 @@ def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     staticlib = native.build_staticlib()
-    inputs = [CPP, Path(__file__), Path(native.__file__), STATIC]
+    inputs = [CPP, Path(__file__), Path(native.__file__), staticlib]
     if nvcc is not None:
         inputs.extend([CU, nvcc])
     if (
@@ -285,7 +285,11 @@ def main() -> None:
         cuda_ok = previous.get("cuda_linked") is (nvcc is not None)
         if nvcc:
             cuda_ok = cuda_ok and previous.get("nvcc_command") == nvcc_command(nvcc)
-        if cuda_ok and previous.get("torch_version") == torch.__version__:
+        if (
+            cuda_ok
+            and previous.get("torch_version") == torch.__version__
+            and previous.get("staticlib") == str(staticlib)
+        ):
             print(
                 f"stable up-to-date torch={torch.__version__} so={SO} "
                 f"cuda_linked={int(bool(previous.get('cuda_linked')))}",

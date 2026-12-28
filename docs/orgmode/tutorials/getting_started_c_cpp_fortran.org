@@ -18,6 +18,10 @@ meson compile -C build
 meson test -C build --print-errorlogs
 #+END_SRC
 
+On Linux, take =librgsafemath.a= from CMake or Meson when you also link a static
+library that another Rust version built, because with the archive from a plain
+=cargo build= the linker stops at =rust_eh_personality=.
+
 * C11 example
 
 #+BEGIN_SRC c

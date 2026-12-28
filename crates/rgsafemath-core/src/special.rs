@@ -38,8 +38,8 @@ use crate::elem::{
     pow2_normal, scale_pow2_exact_or_ro,
 };
 use crate::lanes::{
-    Kernel, Lanes, fast_two_sum, map_slice, map_slice_switch, map_switch_parallel, sign_not,
-    two_sum,
+    Kernel, Lanes, TableLanes, fast_two_sum, map_slice, map_slice_switch, map_switch_parallel,
+    sign_not, two_sum,
 };
 
 // ============================================================================
@@ -303,7 +303,7 @@ impl Kernel<1> for Erfcx {
             .all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         let (hi, lo) = erfcx_rational(x);
         [hi + lo]
     }
@@ -376,7 +376,7 @@ impl Kernel<1> for ErfcxDeriv {
             .all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         let (hi, lo) = slope_rational(x);
         [-(hi + lo)]
     }
@@ -679,7 +679,7 @@ fn erf_lanes<L: Lanes>(x: L) -> L {
 
 /// `1 - erfc(|x|)` with the scalar split, for `0.5 < |x| < 6`.
 #[inline(always)]
-fn erf_mag_from_erfc<L: Lanes>(ax: L) -> L {
+fn erf_mag_from_erfc<L: Lanes + TableLanes>(ax: L) -> L {
     let (c, c_lo, scale) = erfc_pos_parts(ax);
     let (s, s_lo) = fast_two_sum(L::splat(1.0), -c * scale);
     s + (s_lo - c_lo * scale)
@@ -702,7 +702,7 @@ fn erf_big<L: Lanes>(x: L) -> L {
 }
 
 #[inline(always)]
-fn erf_wide<L: Lanes>(x: L) -> L {
+fn erf_wide<L: Lanes + TableLanes>(x: L) -> L {
     if erf_fast(x).all_negative() {
         return erf_lanes(x);
     }
@@ -734,7 +734,7 @@ impl Kernel<1> for ErfSmall {
         erf_fast(x).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         [erf_lanes(x)]
     }
     #[inline(always)]
@@ -752,7 +752,7 @@ impl Kernel<1> for ErfMid {
         erf_mid(x).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         [erf_mag_from_erfc(x.abs()).negate_by_bit(x, 63)]
     }
     #[inline(always)]
@@ -770,7 +770,7 @@ impl Kernel<1> for ErfBig {
         erf_big(x).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         [L::splat(1.0).negate_by_bit(x, 63)]
     }
     #[inline(always)]
@@ -788,7 +788,7 @@ impl Kernel<1> for Erf {
         erf_domain(x).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         [erf_wide(x)]
     }
     #[inline(always)]
@@ -848,7 +848,7 @@ fn erfc_domain<L: Lanes>(x: L) -> L {
 
 /// `(hi, lo, 2^m)` of [`erfc_pos_dd`] for a nonnegative lane.
 #[inline(always)]
-fn erfc_pos_parts<L: Lanes>(ax: L) -> (L, L, L) {
+fn erfc_pos_parts<L: Lanes + TableLanes>(ax: L) -> (L, L, L) {
     let (x2_hi, x2_lo) = ax.two_prod(ax);
     let (eh, el, scale) = exp_dd_unscaled_lanes(-x2_hi);
     let corr = -x2_lo + (L::splat(0.5) * x2_lo) * x2_lo;
@@ -858,14 +858,14 @@ fn erfc_pos_parts<L: Lanes>(ax: L) -> (L, L, L) {
 }
 
 #[inline(always)]
-fn erfc_pos_rounded<L: Lanes>(x: L) -> L {
+fn erfc_pos_rounded<L: Lanes + TableLanes>(x: L) -> L {
     let (c, c_lo, scale) = erfc_pos_parts(x);
     let (s, _) = fast_two_sum(c, c_lo);
     s * scale
 }
 
 #[inline(always)]
-fn erfc_neg_rounded<L: Lanes>(x: L) -> L {
+fn erfc_neg_rounded<L: Lanes + TableLanes>(x: L) -> L {
     let (c, c_lo, scale) = erfc_pos_parts(x.abs());
     let (s, s_lo) = fast_two_sum(L::splat(2.0), -c * scale);
     s + (s_lo - c_lo * scale)
@@ -895,7 +895,7 @@ fn erfc_lanes<L: Lanes>(x: L) -> L {
 }
 
 #[inline(always)]
-fn erfc_wide<L: Lanes>(x: L) -> L {
+fn erfc_wide<L: Lanes + TableLanes>(x: L) -> L {
     if erfc_small(x).all_negative() {
         return erfc_lanes(x);
     }
@@ -929,7 +929,7 @@ impl Kernel<1> for ErfcSmall {
         erfc_small(x).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         [erfc_lanes(x)]
     }
     #[inline(always)]
@@ -947,7 +947,7 @@ impl Kernel<1> for ErfcPos {
         erfc_pos_band(x).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         [erfc_pos_rounded(x)]
     }
     #[inline(always)]
@@ -965,7 +965,7 @@ impl Kernel<1> for ErfcNeg {
         erfc_neg_band(x).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         [erfc_neg_rounded(x)]
     }
     #[inline(always)]
@@ -983,7 +983,7 @@ impl Kernel<1> for Erfc {
         erfc_domain(x).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         [erfc_wide(x)]
     }
     #[inline(always)]
@@ -1313,7 +1313,7 @@ impl Kernel<1> for Phi1 {
         x.abs_within(0.5).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         // Adding -0.0 changes nothing, and the compiler drops it.
         [phi_small(x, 1.0, (0.5, -0.0), ONE_SIXTH_HI, &PHI1_TAIL)]
     }
@@ -1331,7 +1331,7 @@ impl Kernel<1> for Phi2 {
         x.abs_within(0.5).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         let c1 = (ONE_SIXTH_HI, ONE_SIXTH_LO);
         [phi_small(x, 0.5, c1, ONE_24TH, &PHI2_TAIL)]
     }
@@ -1538,7 +1538,7 @@ impl Kernel<1> for SinPi {
         zero_or_within(x, TRIG_MAX).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         let (t, r) = trig_reduce(x.abs());
         [sinpi_quadrant(t, r).negate_by_bit(x, 63)]
     }
@@ -1556,7 +1556,7 @@ impl Kernel<1> for CosPi {
         x.abs_within(TRIG_MAX).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         // cos(pi x) = sin(pi (x + 1/2)), and t + 1/2 is exact.
         let (t, r) = trig_reduce(x.abs());
         [sinpi_quadrant(t + L::splat(0.5), r)]
@@ -1576,7 +1576,7 @@ impl Kernel<2> for SinCosPi {
         SinPi::covers(x)
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 2] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 2] {
         let zero = L::splat(0.0);
         let (t, r) = trig_reduce(x.abs());
         let (w, w_lo) = r.two_prod(r);

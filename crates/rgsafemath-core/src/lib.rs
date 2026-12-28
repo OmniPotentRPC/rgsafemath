@@ -53,7 +53,7 @@ pub mod hwtopo;
 pub mod hyperbolic;
 // The builds without SIMD use only part of it.
 #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
-mod lanes;
+pub mod lanes;
 pub mod logdet_moment;
 mod opt;
 pub mod ordered;
@@ -127,9 +127,11 @@ pub use dispatch::{
 };
 pub use double_double::{dd_axpy, dd_divide, dd_dot};
 pub use eft::{
-    Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro,
-    fast_two_sum, gemm_dot2, gemm_dot2_colmajor, gemv_dot2, gemv_dot2_colmajor, sum_k, sum_plain,
-    sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    Neumaier, Sum2, add_scaled_sum2, add_slice_sum2, col_sums_colmajor, col_sums_nonneg_colmajor,
+    csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro, fast_two_sum,
+    gemm_dot2, gemm_dot2_colmajor, gemv_dot2, gemv_dot2_colmajor, gemv_sum2_colmajor,
+    row_sums_add_colmajor, row_sums_colmajor, sum_k, sum_plain, sum2, sum2_seq, two_prod,
+    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 pub use eig_cert::{
     ExactGevError, GevRefineReport, ogita_aishima_sygev_refine,
@@ -168,6 +170,18 @@ pub use hyperbolic::{
     acosh_certified, asinh_certified, atanh_certified, cosh_certified, cosh_certified_slice,
     sinh_certified, sinh_certified_slice, sinhcosh_certified, sinhcosh_certified_slice,
     tanh_certified, tanh_certified_slice,
+};
+pub use lanes::batched::{
+    TriDiag, TriSign, TriTrans, TriUpLo, TrsmError, TrsmWork, add_sum2_batched_4,
+    add_sum2_batched_8, axpy_nonneg_batched_4, axpy_nonneg_batched_8, axpy_sum2_batched_4,
+    axpy_sum2_batched_8, col_sums_batched_4_colmajor, col_sums_batched_8_colmajor,
+    col_sums_nonneg_batched_4_colmajor, col_sums_nonneg_batched_8_colmajor, dot_nonneg_batched_4,
+    dot_nonneg_batched_8, dot2_batched_4, dot2_batched_8, dot2_scalar_batched_4,
+    dot2_scalar_batched_8, row_sums_batched_4_colmajor, row_sums_batched_8_colmajor, sum_nonneg,
+    sum_nonneg_batched_4, sum_nonneg_batched_8, sum2_batched_4, sum2_batched_8,
+    trsm_dot2_batched_4_colmajor, trsm_dot2_batched_4_colmajor_with_work,
+    trsm_dot2_batched_8_colmajor, trsm_dot2_batched_8_colmajor_with_work, trsm_dot2_colmajor,
+    trsm_dot2_colmajor_with_work,
 };
 pub use logdet_moment::{logdet_moment_bounds, logdet_moment_from_spectrum};
 pub use opt::{

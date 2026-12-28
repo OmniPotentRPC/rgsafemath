@@ -14,10 +14,16 @@
 use super::{Lanes, Pair};
 
 /// Four lanes.
-pub(crate) trait Four: Lanes {
+pub trait Four: Lanes {
+    /// How many of these vectors the registers hold.
+    const REGISTERS: usize;
     fn load(from: &[f64; 4]) -> Self;
     /// The first numbers of `from`, with zeros after the last one.
     fn load_start(from: &[f64]) -> Self;
+    #[inline(always)]
+    fn store(self, to: &mut [f64; 4]) {
+        *to = self.array();
+    }
     fn array(self) -> [f64; 4];
     /// The three numbers of `row`, then a zero.
     fn row(row: &[f64; 3]) -> Self;
@@ -46,7 +52,7 @@ pub(crate) trait Four: Lanes {
 }
 
 /// Eight lanes. The methods act as those of [`Four`] with the same names.
-pub(crate) trait Eight: Lanes {
+pub trait Eight: Lanes {
     type Half: Four;
     /// How many of these vectors the registers hold.
     const REGISTERS: usize;
@@ -65,6 +71,12 @@ pub(crate) trait Eight: Lanes {
         for (to, lane) in to.iter_mut().zip(lanes) {
             *to = lane;
         }
+    }
+    #[inline(always)]
+    fn array(self) -> [f64; 8] {
+        let mut to = [0.0; 8];
+        self.store(&mut to);
+        to
     }
     /// The first and the last four lanes.
     fn halves(self) -> [Self::Half; 2];
@@ -255,6 +267,7 @@ fn numbers(a: f64, b: f64, c: f64, d: f64) -> Numbers {
 }
 
 impl Four for Numbers {
+    const REGISTERS: usize = 4;
     #[inline(always)]
     fn load(&[a, b, c, d]: &[f64; 4]) -> Self {
         numbers(a, b, c, d)
@@ -369,14 +382,23 @@ impl Four for Numbers {
 ///
 /// `run` must be `#[inline(always)]`, and so must every function on vectors that it calls.
 /// They then have the target features of the function that [`dispatch`] chose.
-pub(crate) trait Job {
+pub trait Job {
     type Out;
     fn run<E: Eight>(self) -> Self::Out;
 }
 
-/// Runs a job with the widest vectors that this CPU has.
+/// A computation on vectors of four lanes.
+///
+/// `run` must be `#[inline(always)]`, and so must every function on vectors that it calls.
+/// They then have the target features of the function that [`dispatch4`] chose.
+pub trait Job4 {
+    type Out;
+    fn run<F: Four>(self) -> Self::Out;
+}
+
+/// Runs an 8-lane job with the widest vectors that this CPU has.
 #[inline(always)]
-pub(crate) fn dispatch<J: Job>(job: J) -> J::Out {
+pub fn dispatch<J: Job>(job: J) -> J::Out {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         if std::is_x86_feature_detected!("avx512f") {
@@ -388,13 +410,40 @@ pub(crate) fn dispatch<J: Job>(job: J) -> J::Out {
             return unsafe { x86::run_avx2(job) };
         }
     }
-    job.run::<Pair<Numbers>>()
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        return neon::run_neon(job);
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        job.run::<Pair<Numbers>>()
+    }
+}
+
+/// Runs a 4-lane job with native 4-lane vectors when this CPU has them.
+#[inline(always)]
+pub fn dispatch4<J: Job4>(job: J) -> J::Out {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // Safety: the CPU has AVX2 and FMA.
+            return unsafe { x86::run_avx2_4(job) };
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        return neon::run_neon4(job);
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        job.run::<Numbers>()
+    }
 }
 
 /// Whether the vectors of [`dispatch`] have a fused multiply-add of the CPU. Without one, a
 /// fused operation takes as long as many others.
 #[inline]
-pub(crate) fn fused() -> bool {
+pub fn fused() -> bool {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         std::is_x86_feature_detected!("avx512f")
@@ -402,7 +451,7 @@ pub(crate) fn fused() -> bool {
     }
     #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
     {
-        cfg!(all(feature = "std", target_arch = "aarch64"))
+        cfg!(all(target_arch = "aarch64", target_feature = "neon"))
     }
 }
 
@@ -424,11 +473,9 @@ pub(crate) mod testing {
     use super::*;
     use alloc::vec::Vec;
 
-    /// The results of a job for each kind of vector that this CPU has.
+    /// The results of an 8-lane job for each kind of vector that this CPU has.
     pub(crate) fn on_every_isa<J: Job + Copy>(job: J) -> Vec<(&'static str, J::Out)> {
         let plain = Some(("plain numbers", job.run::<Pair<Numbers>>()));
-        #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-        let vectors = [None, None];
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         let vectors = {
             use std::is_x86_feature_detected as has;
@@ -439,7 +486,33 @@ pub(crate) mod testing {
                 has!("avx512f").then(|| ("AVX-512F", unsafe { x86::run_avx512(job) })),
             ]
         };
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let vectors = [Some(("NEON", neon::run_neon(job))), None];
+        #[cfg(not(any(
+            all(feature = "std", target_arch = "x86_64"),
+            all(target_arch = "aarch64", target_feature = "neon"),
+        )))]
+        let vectors = [None, None];
         [plain].into_iter().chain(vectors).flatten().collect()
+    }
+
+    /// The results of a 4-lane job for each kind of vector that this CPU has.
+    pub(crate) fn on_every_isa4<J: Job4 + Copy>(job: J) -> Vec<(&'static str, J::Out)> {
+        let plain = Some(("plain numbers", job.run::<Numbers>()));
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        let vector = {
+            use std::is_x86_feature_detected as has;
+            // Safety: the CPU has AVX2 and FMA.
+            (has!("avx2") && has!("fma")).then(|| ("AVX2", unsafe { x86::run_avx2_4(job) }))
+        };
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let vector = Some(("NEON", neon::run_neon4(job)));
+        #[cfg(not(any(
+            all(feature = "std", target_arch = "x86_64"),
+            all(target_arch = "aarch64", target_feature = "neon"),
+        )))]
+        let vector = None;
+        [plain, vector].into_iter().flatten().collect()
     }
 
     /// SplitMix64.
@@ -466,10 +539,10 @@ pub(crate) mod testing {
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod x86 {
     use super::super::x86::{Ymm, Zmm};
-    use super::{Eight, Four, Job, Pair};
+    use super::{Eight, Four, Job, Job4, Pair};
     use core::arch::x86_64::*;
 
-    // Safety of the intrinsics in this module: only the two functions at the end create
+    // Safety of the intrinsics in this module: only the functions at the top create
     // vectors, and their callers check the CPU. Loads and stores go through references to
     // arrays of the size they touch.
 
@@ -489,7 +562,15 @@ mod x86 {
         job.run::<Pair<Ymm>>()
     }
 
+    /// # Safety
+    /// The CPU must have AVX2 and FMA.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(super) unsafe fn run_avx2_4<J: Job4>(job: J) -> J::Out {
+        job.run::<Ymm>()
+    }
+
     impl Four for Ymm {
+        const REGISTERS: usize = 16;
         #[inline(always)]
         fn load(from: &[f64; 4]) -> Self {
             Self(unsafe { _mm256_loadu_pd(from.as_ptr()) })
@@ -509,6 +590,10 @@ mod x86 {
                 };
                 Self(_mm256_set_m128d(high, low))
             }
+        }
+        #[inline(always)]
+        fn store(self, to: &mut [f64; 4]) {
+            unsafe { _mm256_storeu_pd(to.as_mut_ptr(), self.0) };
         }
         #[inline(always)]
         fn array(self) -> [f64; 4] {
@@ -781,6 +866,137 @@ mod x86 {
         fn apart<J: Job>(job: J) -> J::Out {
             // Safety: only code that runs with AVX-512F has vectors of this type.
             unsafe { run_avx512(job) }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon {
+    use super::super::neon::V64x2;
+    use super::{Four, Job, Job4, Pair};
+    use core::arch::aarch64::*;
+
+    #[inline(always)]
+    pub(super) fn run_neon<J: Job>(job: J) -> J::Out {
+        job.run::<Pair<Pair<V64x2>>>()
+    }
+
+    #[inline(always)]
+    pub(super) fn run_neon4<J: Job4>(job: J) -> J::Out {
+        job.run::<Pair<V64x2>>()
+    }
+
+    #[inline(always)]
+    fn pair(a: f64, b: f64) -> V64x2 {
+        unsafe { V64x2(vld1q_f64([a, b].as_ptr())) }
+    }
+
+    impl Four for Pair<V64x2> {
+        const REGISTERS: usize = 16;
+        #[inline(always)]
+        fn load(from: &[f64; 4]) -> Self {
+            unsafe {
+                let p = from.as_ptr();
+                Self(V64x2(vld1q_f64(p)), V64x2(vld1q_f64(p.add(2))))
+            }
+        }
+        #[inline(always)]
+        fn store(self, to: &mut [f64; 4]) {
+            unsafe {
+                let p = to.as_mut_ptr();
+                vst1q_f64(p, self.0.0);
+                vst1q_f64(p.add(2), self.1.0);
+            }
+        }
+        #[inline(always)]
+        fn array(self) -> [f64; 4] {
+            let mut to = [0.0; 4];
+            self.store(&mut to);
+            to
+        }
+        #[inline(always)]
+        fn row(&[x, y, z]: &[f64; 3]) -> Self {
+            Self(pair(x, y), pair(z, 0.0))
+        }
+        #[inline(always)]
+        fn thrice(self) -> [Self; 3] {
+            let [a, b, c, d] = self.array();
+            [
+                Self(pair(a, a), pair(a, b)),
+                Self(pair(b, b), pair(c, c)),
+                Self(pair(c, d), pair(d, d)),
+            ]
+        }
+        #[inline(always)]
+        fn cycle(self) -> [Self; 2] {
+            let [x, y, z, _] = self.array();
+            [Self(pair(x, y), pair(z, x)), Self(pair(y, z), pair(x, y))]
+        }
+        #[inline(always)]
+        fn columns([p, q, r]: [Self; 3]) -> [Self; 3] {
+            let [x0, y0, z0, x1] = p.array();
+            let [y1, z1, x2, y2] = q.array();
+            let [z2, x3, y3, z3] = r.array();
+            [
+                Self(pair(x0, x1), pair(x2, x3)),
+                Self(pair(y0, y1), pair(y2, y3)),
+                Self(pair(z0, z1), pair(z2, z3)),
+            ]
+        }
+        #[inline(always)]
+        fn packed([x, y, z]: [Self; 3]) -> [Self; 3] {
+            let [x0, x1, x2, x3] = x.array();
+            let [y0, y1, y2, y3] = y.array();
+            let [z0, z1, z2, z3] = z.array();
+            [
+                Self(pair(x0, y0), pair(z0, x1)),
+                Self(pair(y1, z1), pair(x2, y2)),
+                Self(pair(z2, x3), pair(y3, z3)),
+            ]
+        }
+        #[inline(always)]
+        fn split([p, q, r]: [Self; 3]) -> [Self; 4] {
+            let [x0, y0, z0, x1] = p.array();
+            let [y1, z1, x2, y2] = q.array();
+            let [z2, x3, y3, z3] = r.array();
+            [
+                Self(pair(x0, y0), pair(z0, 0.0)),
+                Self(pair(x1, y1), pair(z1, 0.0)),
+                Self(pair(x2, y2), pair(z2, 0.0)),
+                Self(pair(x3, y3), pair(z3, 0.0)),
+            ]
+        }
+        #[inline(always)]
+        fn transpose([a, b, c, d]: [Self; 4]) -> [Self; 4] {
+            unsafe {
+                let ab_lo0 = vtrn1q_f64(a.0.0, b.0.0);
+                let ab_lo1 = vtrn2q_f64(a.0.0, b.0.0);
+                let ab_hi0 = vtrn1q_f64(a.1.0, b.1.0);
+                let ab_hi1 = vtrn2q_f64(a.1.0, b.1.0);
+                let cd_lo0 = vtrn1q_f64(c.0.0, d.0.0);
+                let cd_lo1 = vtrn2q_f64(c.0.0, d.0.0);
+                let cd_hi0 = vtrn1q_f64(c.1.0, d.1.0);
+                let cd_hi1 = vtrn2q_f64(c.1.0, d.1.0);
+                [
+                    Self(V64x2(ab_lo0), V64x2(cd_lo0)),
+                    Self(V64x2(ab_lo1), V64x2(cd_lo1)),
+                    Self(V64x2(ab_hi0), V64x2(cd_hi0)),
+                    Self(V64x2(ab_hi1), V64x2(cd_hi1)),
+                ]
+            }
+        }
+        #[inline(always)]
+        fn agree(self, other: Self) -> (Self, bool) {
+            unsafe {
+                let all1 = vdupq_n_u64(u64::MAX);
+                let d0 = veorq_u64(vceqq_f64(self.0.0, other.0.0), all1);
+                let d1 = veorq_u64(vceqq_f64(self.1.0, other.1.0), all1);
+                let x0 = vreinterpretq_f64_u64(vorrq_u64(vreinterpretq_u64_f64(self.0.0), d0));
+                let x1 = vreinterpretq_f64_u64(vorrq_u64(vreinterpretq_u64_f64(self.1.0), d1));
+                let any = vorrq_u64(d0, d1);
+                let differ = (vgetq_lane_u64::<0>(any) | vgetq_lane_u64::<1>(any)) != 0;
+                (Self(V64x2(x0), V64x2(x1)), differ)
+            }
         }
     }
 }

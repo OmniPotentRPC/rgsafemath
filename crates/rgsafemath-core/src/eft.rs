@@ -681,7 +681,7 @@ pub(crate) fn finish_dot(sum: f64, comp: f64, x: &[f64], y: &[f64]) -> f64 {
 ///
 /// A sum of two NaNs has the payload of either, and a compiler can swap the two. Each inlined
 /// copy of a kernel could then return other bits, so this picks the NaN by a test.
-fn running_nan(terms: impl Iterator<Item = f64>) -> f64 {
+pub(crate) fn running_nan(terms: impl Iterator<Item = f64>) -> f64 {
     let mut sum = 0.0_f64;
     for term in terms {
         sum += term;
@@ -2247,6 +2247,43 @@ unsafe fn axpy_sum2_scalar_fma(s: &mut [f64], c: &mut [f64], col: &[f64], x_val:
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn axpy_sum2_neon(s: &mut [f64], c: &mut [f64], col: &[f64], x_val: f64) {
+    use core::arch::aarch64::{
+        vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vnegq_f64, vst1q_f64, vsubq_f64,
+    };
+    let n = s.len();
+    let ps = s.as_mut_ptr();
+    let pc = c.as_mut_ptr();
+    let pa = col.as_ptr();
+    let xv = vdupq_n_f64(x_val);
+    let mut i = 0usize;
+    while i + 2 <= n {
+        unsafe {
+            let av = vld1q_f64(pa.add(i));
+            let sv = vld1q_f64(ps.add(i));
+            let cv = vld1q_f64(pc.add(i));
+            let h = vmulq_f64(av, xv);
+            let r = vfmaq_f64(vnegq_f64(h), av, xv);
+            let t = vaddq_f64(sv, h);
+            let z = vsubq_f64(t, sv);
+            let q = vaddq_f64(vsubq_f64(sv, vsubq_f64(t, z)), vsubq_f64(h, z));
+            vst1q_f64(ps.add(i), t);
+            vst1q_f64(pc.add(i), vaddq_f64(cv, vaddq_f64(q, r)));
+        }
+        i += 2;
+    }
+    if i < n {
+        let a = col[i];
+        let h = a * x_val;
+        let r = a.mul_add(x_val, -h);
+        let (t, q) = two_sum(s[i], h);
+        s[i] = t;
+        c[i] += q + r;
+    }
+}
+
 #[inline]
 fn axpy_sum2_scalar(s: &mut [f64], c: &mut [f64], col: &[f64], x_val: f64) {
     for ((si, ci), &ai) in s.iter_mut().zip(c.iter_mut()).zip(col.iter()) {
@@ -2257,16 +2294,443 @@ fn axpy_sum2_scalar(s: &mut [f64], c: &mut [f64], col: &[f64], x_val: f64) {
     }
 }
 
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn axpy_sum2_4_avx512(
+    s: [&mut [f64]; 4],
+    c: [&mut [f64]; 4],
+    col: &[f64],
+    scales: [f64; 4],
+) {
+    use core::arch::x86_64::{
+        __mmask8, _mm512_add_pd, _mm512_fmsub_pd, _mm512_loadu_pd, _mm512_mask_storeu_pd,
+        _mm512_maskz_loadu_pd, _mm512_mul_pd, _mm512_set1_pd, _mm512_storeu_pd, _mm512_sub_pd,
+    };
+    let n = col.len();
+    let pa = col.as_ptr();
+    let [s0, s1, s2, s3] = s;
+    let [c0, c1, c2, c3] = c;
+    let ps = [
+        s0.as_mut_ptr(),
+        s1.as_mut_ptr(),
+        s2.as_mut_ptr(),
+        s3.as_mut_ptr(),
+    ];
+    let pc = [
+        c0.as_mut_ptr(),
+        c1.as_mut_ptr(),
+        c2.as_mut_ptr(),
+        c3.as_mut_ptr(),
+    ];
+    let xv = [
+        _mm512_set1_pd(scales[0]),
+        _mm512_set1_pd(scales[1]),
+        _mm512_set1_pd(scales[2]),
+        _mm512_set1_pd(scales[3]),
+    ];
+    let mut i = 0usize;
+    while i + 8 <= n {
+        unsafe {
+            let av = _mm512_loadu_pd(pa.add(i));
+            for r in 0..4 {
+                let sv = _mm512_loadu_pd(ps[r].add(i));
+                let cv = _mm512_loadu_pd(pc[r].add(i));
+                let h = _mm512_mul_pd(av, xv[r]);
+                let err = _mm512_fmsub_pd(av, xv[r], h);
+                let t = _mm512_add_pd(sv, h);
+                let z = _mm512_sub_pd(t, sv);
+                let q = _mm512_add_pd(_mm512_sub_pd(sv, _mm512_sub_pd(t, z)), _mm512_sub_pd(h, z));
+                _mm512_storeu_pd(ps[r].add(i), t);
+                _mm512_storeu_pd(pc[r].add(i), _mm512_add_pd(cv, _mm512_add_pd(q, err)));
+            }
+        }
+        i += 8;
+    }
+    if i < n {
+        let rows: __mmask8 = (1 << (n - i)) - 1;
+        unsafe {
+            let av = _mm512_maskz_loadu_pd(rows, pa.add(i));
+            for r in 0..4 {
+                let sv = _mm512_maskz_loadu_pd(rows, ps[r].add(i));
+                let cv = _mm512_maskz_loadu_pd(rows, pc[r].add(i));
+                let h = _mm512_mul_pd(av, xv[r]);
+                let err = _mm512_fmsub_pd(av, xv[r], h);
+                let t = _mm512_add_pd(sv, h);
+                let z = _mm512_sub_pd(t, sv);
+                let q = _mm512_add_pd(_mm512_sub_pd(sv, _mm512_sub_pd(t, z)), _mm512_sub_pd(h, z));
+                _mm512_mask_storeu_pd(ps[r].add(i), rows, t);
+                _mm512_mask_storeu_pd(pc[r].add(i), rows, _mm512_add_pd(cv, _mm512_add_pd(q, err)));
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_sum2_4_avx2_fma(
+    s: [&mut [f64]; 4],
+    c: [&mut [f64]; 4],
+    col: &[f64],
+    scales: [f64; 4],
+) {
+    use core::arch::x86_64::{
+        _mm256_add_pd, _mm256_fmsub_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd,
+        _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let n = col.len();
+    let pa = col.as_ptr();
+    let [s0, s1, s2, s3] = s;
+    let [c0, c1, c2, c3] = c;
+    let ps = [
+        s0.as_mut_ptr(),
+        s1.as_mut_ptr(),
+        s2.as_mut_ptr(),
+        s3.as_mut_ptr(),
+    ];
+    let pc = [
+        c0.as_mut_ptr(),
+        c1.as_mut_ptr(),
+        c2.as_mut_ptr(),
+        c3.as_mut_ptr(),
+    ];
+    let xv = [
+        _mm256_set1_pd(scales[0]),
+        _mm256_set1_pd(scales[1]),
+        _mm256_set1_pd(scales[2]),
+        _mm256_set1_pd(scales[3]),
+    ];
+    let mut i = 0usize;
+    while i + 4 <= n {
+        unsafe {
+            let av = _mm256_loadu_pd(pa.add(i));
+            for r in 0..4 {
+                let sv = _mm256_loadu_pd(ps[r].add(i));
+                let cv = _mm256_loadu_pd(pc[r].add(i));
+                let h = _mm256_mul_pd(av, xv[r]);
+                let err = _mm256_fmsub_pd(av, xv[r], h);
+                let t = _mm256_add_pd(sv, h);
+                let z = _mm256_sub_pd(t, sv);
+                let q = _mm256_add_pd(_mm256_sub_pd(sv, _mm256_sub_pd(t, z)), _mm256_sub_pd(h, z));
+                _mm256_storeu_pd(ps[r].add(i), t);
+                _mm256_storeu_pd(pc[r].add(i), _mm256_add_pd(cv, _mm256_add_pd(q, err)));
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        let a = col[i];
+        for r in 0..4 {
+            unsafe {
+                let si = *ps[r].add(i);
+                let h = a * scales[r];
+                let err = a.mul_add(scales[r], -h);
+                let (t, q) = two_sum(si, h);
+                *ps[r].add(i) = t;
+                *pc[r].add(i) += q + err;
+            }
+        }
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn axpy_sum2_4_neon(s: [&mut [f64]; 4], c: [&mut [f64]; 4], col: &[f64], scales: [f64; 4]) {
+    use core::arch::aarch64::{
+        vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vnegq_f64, vst1q_f64, vsubq_f64,
+    };
+    let n = col.len();
+    let pa = col.as_ptr();
+    let [s0, s1, s2, s3] = s;
+    let [c0, c1, c2, c3] = c;
+    let ps = [
+        s0.as_mut_ptr(),
+        s1.as_mut_ptr(),
+        s2.as_mut_ptr(),
+        s3.as_mut_ptr(),
+    ];
+    let pc = [
+        c0.as_mut_ptr(),
+        c1.as_mut_ptr(),
+        c2.as_mut_ptr(),
+        c3.as_mut_ptr(),
+    ];
+    let xv = [
+        vdupq_n_f64(scales[0]),
+        vdupq_n_f64(scales[1]),
+        vdupq_n_f64(scales[2]),
+        vdupq_n_f64(scales[3]),
+    ];
+    let mut i = 0usize;
+    while i + 2 <= n {
+        unsafe {
+            let av = vld1q_f64(pa.add(i));
+            for r in 0..4 {
+                let sv = vld1q_f64(ps[r].add(i));
+                let cv = vld1q_f64(pc[r].add(i));
+                let h = vmulq_f64(av, xv[r]);
+                let err = vfmaq_f64(vnegq_f64(h), av, xv[r]);
+                let t = vaddq_f64(sv, h);
+                let z = vsubq_f64(t, sv);
+                let q = vaddq_f64(vsubq_f64(sv, vsubq_f64(t, z)), vsubq_f64(h, z));
+                vst1q_f64(ps[r].add(i), t);
+                vst1q_f64(pc[r].add(i), vaddq_f64(cv, vaddq_f64(q, err)));
+            }
+        }
+        i += 2;
+    }
+    if i < n {
+        let a = col[i];
+        for r in 0..4 {
+            unsafe {
+                let si = *ps[r].add(i);
+                let h = a * scales[r];
+                let err = a.mul_add(scales[r], -h);
+                let (t, q) = two_sum(si, h);
+                *ps[r].add(i) = t;
+                *pc[r].add(i) += q + err;
+            }
+        }
+    }
+}
+
+/// Compensated 4-RHS AXPY `(s[r], c[r]) += col * scales[r]`, loading `col` once.
+///
+/// Bit-identical per column to four calls to [`add_scaled_sum2`].
+pub(crate) fn add_scaled_sum2_4(
+    s: [&mut [f64]; 4],
+    c: [&mut [f64]; 4],
+    col: &[f64],
+    scales: [f64; 4],
+) {
+    let n = col.len();
+    for r in 0..4 {
+        assert_eq!(
+            s[r].len(),
+            n,
+            "add_scaled_sum2_4: s[{r}].len() != col.len()"
+        );
+        assert_eq!(
+            c[r].len(),
+            n,
+            "add_scaled_sum2_4: c[{r}].len() != col.len()"
+        );
+    }
+    if n == 0 {
+        return;
+    }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            unsafe { axpy_sum2_4_avx512(s, c, col, scales) };
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe { axpy_sum2_4_avx2_fma(s, c, col, scales) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        unsafe { axpy_sum2_4_neon(s, c, col, scales) };
+        return;
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        let [s0, s1, s2, s3] = s;
+        let [c0, c1, c2, c3] = c;
+        add_scaled_sum2(s0, c0, col, scales[0]);
+        add_scaled_sum2(s1, c1, col, scales[1]);
+        add_scaled_sum2(s2, c2, col, scales[2]);
+        add_scaled_sum2(s3, c3, col, scales[3]);
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn add_slice_sum2_avx512(s: &mut [f64], c: &mut [f64], a: &[f64]) {
+    use core::arch::x86_64::{
+        __mmask8, _mm512_add_pd, _mm512_loadu_pd, _mm512_mask_storeu_pd, _mm512_maskz_loadu_pd,
+        _mm512_storeu_pd, _mm512_sub_pd,
+    };
+    let n = s.len();
+    let ps = s.as_mut_ptr();
+    let pc = c.as_mut_ptr();
+    let pa = a.as_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        unsafe {
+            let av = _mm512_loadu_pd(pa.add(i));
+            let sv = _mm512_loadu_pd(ps.add(i));
+            let cv = _mm512_loadu_pd(pc.add(i));
+            let t = _mm512_add_pd(sv, av);
+            let z = _mm512_sub_pd(t, sv);
+            let e = _mm512_add_pd(_mm512_sub_pd(sv, _mm512_sub_pd(t, z)), _mm512_sub_pd(av, z));
+            _mm512_storeu_pd(ps.add(i), t);
+            _mm512_storeu_pd(pc.add(i), _mm512_add_pd(cv, e));
+        }
+        i += 8;
+    }
+    if i < n {
+        let rows: __mmask8 = (1 << (n - i)) - 1;
+        unsafe {
+            let av = _mm512_maskz_loadu_pd(rows, pa.add(i));
+            let sv = _mm512_maskz_loadu_pd(rows, ps.add(i));
+            let cv = _mm512_maskz_loadu_pd(rows, pc.add(i));
+            let t = _mm512_add_pd(sv, av);
+            let z = _mm512_sub_pd(t, sv);
+            let e = _mm512_add_pd(_mm512_sub_pd(sv, _mm512_sub_pd(t, z)), _mm512_sub_pd(av, z));
+            _mm512_mask_storeu_pd(ps.add(i), rows, t);
+            _mm512_mask_storeu_pd(pc.add(i), rows, _mm512_add_pd(cv, e));
+        }
+    }
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn add_slice_sum2_avx2(s: &mut [f64], c: &mut [f64], a: &[f64]) {
+    use core::arch::x86_64::{_mm256_add_pd, _mm256_loadu_pd, _mm256_storeu_pd, _mm256_sub_pd};
+    let n = s.len();
+    let ps = s.as_mut_ptr();
+    let pc = c.as_mut_ptr();
+    let pa = a.as_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        unsafe {
+            let av = _mm256_loadu_pd(pa.add(i));
+            let sv = _mm256_loadu_pd(ps.add(i));
+            let cv = _mm256_loadu_pd(pc.add(i));
+            let t = _mm256_add_pd(sv, av);
+            let z = _mm256_sub_pd(t, sv);
+            let e = _mm256_add_pd(_mm256_sub_pd(sv, _mm256_sub_pd(t, z)), _mm256_sub_pd(av, z));
+            _mm256_storeu_pd(ps.add(i), t);
+            _mm256_storeu_pd(pc.add(i), _mm256_add_pd(cv, e));
+        }
+        i += 4;
+    }
+    while i < n {
+        let (t, e) = two_sum(s[i], a[i]);
+        s[i] = t;
+        c[i] += e;
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn add_slice_sum2_neon(s: &mut [f64], c: &mut [f64], a: &[f64]) {
+    use core::arch::aarch64::{vaddq_f64, vld1q_f64, vst1q_f64, vsubq_f64};
+    let n = s.len();
+    let ps = s.as_mut_ptr();
+    let pc = c.as_mut_ptr();
+    let pa = a.as_ptr();
+    let mut i = 0usize;
+    while i + 2 <= n {
+        unsafe {
+            let av = vld1q_f64(pa.add(i));
+            let sv = vld1q_f64(ps.add(i));
+            let cv = vld1q_f64(pc.add(i));
+            let t = vaddq_f64(sv, av);
+            let z = vsubq_f64(t, sv);
+            let e = vaddq_f64(vsubq_f64(sv, vsubq_f64(t, z)), vsubq_f64(av, z));
+            vst1q_f64(ps.add(i), t);
+            vst1q_f64(pc.add(i), vaddq_f64(cv, e));
+        }
+        i += 2;
+    }
+    if i < n {
+        let (t, e) = two_sum(s[i], a[i]);
+        s[i] = t;
+        c[i] += e;
+    }
+}
+
+/// Vectorized compensated slice addition `(s[i], c[i]) += a[i]` via Knuth's [`two_sum`].
+///
+/// Produces identical IEEE-754 bits on every CPU and SIMD width, with zero heap allocation.
+pub fn add_slice_sum2(s: &mut [f64], c: &mut [f64], a: &[f64]) {
+    assert_eq!(s.len(), c.len(), "add_slice_sum2: s.len() != c.len()");
+    assert_eq!(s.len(), a.len(), "add_slice_sum2: s.len() != a.len()");
+    if s.is_empty() {
+        return;
+    }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            unsafe { add_slice_sum2_avx512(s, c, a) };
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            unsafe { add_slice_sum2_avx2(s, c, a) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        unsafe { add_slice_sum2_neon(s, c, a) };
+        return;
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    for ((si, ci), &ai) in s.iter_mut().zip(c.iter_mut()).zip(a.iter()) {
+        let (t, e) = two_sum(*si, ai);
+        *si = t;
+        *ci += e;
+    }
+}
+
+/// Vectorized compensated AXPY `(s[i], c[i]) += a[i] * scale` via [`two_prod_fma`] + [`two_sum`].
+///
+/// Every index executes the exact operations of [`Sum2::add_prod`], producing identical
+/// IEEE-754 bits across AVX-512F, AVX2+FMA, AArch64 NEON, Wasm simd128, and scalar.
+pub fn add_scaled_sum2(s: &mut [f64], c: &mut [f64], a: &[f64], scale: f64) {
+    assert_eq!(s.len(), c.len(), "add_scaled_sum2: s.len() != c.len()");
+    assert_eq!(s.len(), a.len(), "add_scaled_sum2: s.len() != a.len()");
+    if s.is_empty() {
+        return;
+    }
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx512f") {
+            unsafe { axpy_sum2_avx512(s, c, a, scale) };
+            return;
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe { axpy_sum2_avx2_fma(s, c, a, scale) };
+            return;
+        }
+        #[cfg(not(target_feature = "fma"))]
+        if std::is_x86_feature_detected!("fma") {
+            unsafe { axpy_sum2_scalar_fma(s, c, a, scale) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        unsafe { axpy_sum2_neon(s, c, a, scale) };
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if s.len() >= 2 && crate::wasm_select::on(crate::wasm_select::GEMV) {
+        unsafe { crate::simd_wasm::axpy_sum2_simd128(s, c, a, scale) };
+        return;
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    axpy_sum2_scalar(s, c, a, scale);
+}
+
 /// `(s, c) += sum_t a_t * x[t]` with the columns `a_t = a[t * lda..][..s.len()]`, first to last.
 ///
 /// Every row runs the operations of [`Sum2::add_prod`] on its pair `(s[i], c[i])`, so its bits
 /// depend neither on the vector length nor on the other rows.
-pub(crate) fn gemv_sum2_colmajor(s: &mut [f64], c: &mut [f64], a: &[f64], lda: usize, x: &[f64]) {
+pub fn gemv_sum2_colmajor(s: &mut [f64], c: &mut [f64], a: &[f64], lda: usize, x: &[f64]) {
     let rows = s.len();
     assert_eq!(c.len(), rows, "gemv_sum2_colmajor: c.len() != s.len()");
-    if rows == 0 {
+    if rows == 0 || x.is_empty() {
         return;
     }
+    assert!(lda >= rows, "gemv_sum2_colmajor: lda < rows");
+    let needed = (x.len() - 1) * lda + rows;
+    assert!(a.len() >= needed, "gemv_sum2_colmajor: a slice too short");
     let columns = x
         .iter()
         .enumerate()
@@ -2296,6 +2760,13 @@ pub(crate) fn gemv_sum2_colmajor(s: &mut [f64], c: &mut [f64], a: &[f64], lda: u
             return;
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        for (col, xt) in columns {
+            unsafe { axpy_sum2_neon(s, c, col, xt) };
+        }
+        return;
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if rows >= 2 && crate::wasm_select::on(crate::wasm_select::GEMV) {
         for (col, xt) in columns {
@@ -2304,8 +2775,145 @@ pub(crate) fn gemv_sum2_colmajor(s: &mut [f64], c: &mut [f64], a: &[f64], lda: u
         }
         return;
     }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     for (col, xt) in columns {
         axpy_sum2_scalar(s, c, col, xt);
+    }
+}
+
+/// Compensated row sums of a column-major `m x n_cols` matrix (`out[i] = sum_j A[i, j]`).
+///
+/// Accumulates contiguous columns via SIMD [`add_slice_sum2`] with zero heap allocation
+/// and exact fallback on non-finite intermediate sums.
+pub fn row_sums_colmajor(a_cm: &[f64], m: usize, lda: usize, n_cols: usize, out: &mut [f64]) {
+    assert_eq!(out.len(), m, "row_sums_colmajor: out.len() != m");
+    if m == 0 {
+        return;
+    }
+    out.fill(0.0);
+    if n_cols == 0 {
+        return;
+    }
+    row_sums_add_colmajor(a_cm, m, lda, n_cols, out);
+}
+
+/// Adds compensated row sums of a column-major `m x n_cols` matrix into `out`:
+/// `out[i] += sum_{j=0..n_cols} A[i, j]`.
+///
+/// Zero heap allocation, bitwise identical across ISAs.
+pub fn row_sums_add_colmajor(a_cm: &[f64], m: usize, lda: usize, n_cols: usize, out: &mut [f64]) {
+    assert_eq!(out.len(), m, "row_sums_add_colmajor: out.len() != m");
+    if m == 0 || n_cols == 0 {
+        return;
+    }
+    assert!(lda >= m, "row_sums_add_colmajor: lda < m");
+    let needed = (n_cols - 1) * lda + m;
+    assert!(
+        a_cm.len() >= needed,
+        "row_sums_add_colmajor: a_cm slice too short"
+    );
+
+    const MB: usize = 1024;
+    let mut s_buf = [0.0_f64; MB];
+    let mut c_buf = [0.0_f64; MB];
+
+    let mut i0 = 0usize;
+    while i0 < m {
+        let len = (m - i0).min(MB);
+        let s = &mut s_buf[..len];
+        let c = &mut c_buf[..len];
+        s.copy_from_slice(&out[i0..i0 + len]);
+        c.fill(0.0);
+
+        for j in 0..n_cols {
+            let col = &a_cm[j * lda + i0..j * lda + i0 + len];
+            add_slice_sum2(s, c, col);
+        }
+
+        let dst = &mut out[i0..i0 + len];
+        let mut finite = true;
+        for idx in 0..len {
+            let v = s[idx] + c[idx];
+            if v.is_finite() {
+                dst[idx] = v;
+            } else {
+                finite = false;
+            }
+        }
+        if !finite {
+            for idx in 0..len {
+                let v = s[idx] + c[idx];
+                if !v.is_finite() {
+                    let row = i0 + idx;
+                    let init = dst[idx];
+                    let terms =
+                        core::iter::once(init).chain((0..n_cols).map(|j| a_cm[j * lda + row]));
+                    let exact = exact_sum_of(terms.clone().map(|x| [x, 1.0, 1.0]));
+                    dst[idx] = if exact.is_nan() {
+                        running_nan(terms)
+                    } else {
+                        exact
+                    };
+                }
+            }
+        }
+        i0 += len;
+    }
+}
+
+/// Compensated column sums of a column-major `m x n_cols` matrix (`out[j] = sum_i A[i, j]`).
+pub fn col_sums_colmajor(a_cm: &[f64], m: usize, lda: usize, n_cols: usize, out: &mut [f64]) {
+    assert_eq!(out.len(), n_cols, "col_sums_colmajor: out.len() != n_cols");
+    if n_cols == 0 {
+        return;
+    }
+    if m == 0 {
+        out.fill(0.0);
+        return;
+    }
+    assert!(lda >= m, "col_sums_colmajor: lda < m");
+    let needed = (n_cols - 1) * lda + m;
+    assert!(
+        a_cm.len() >= needed,
+        "col_sums_colmajor: a_cm slice too short"
+    );
+    for (j, dst) in out.iter_mut().enumerate() {
+        *dst = sum2(&a_cm[j * lda..j * lda + m]);
+    }
+}
+
+/// Fast compensated column sums of a nonnegative column-major `m x n_cols` matrix
+/// (`out[j] = sum_{i=0..m} A[i, j]`, all `A[i, j] >= 0`).
+///
+/// Uses upward Dekker compensation (`<= 2u` relative error across arbitrary nonnegative
+/// magnitude spreads) with canonical 8-lane SIMD reduction (identical IEEE-754 bits on every CPU).
+pub fn col_sums_nonneg_colmajor(
+    a_cm: &[f64],
+    m: usize,
+    lda: usize,
+    n_cols: usize,
+    out: &mut [f64],
+) {
+    assert_eq!(
+        out.len(),
+        n_cols,
+        "col_sums_nonneg_colmajor: out.len() != n_cols"
+    );
+    if n_cols == 0 {
+        return;
+    }
+    if m == 0 {
+        out.fill(0.0);
+        return;
+    }
+    assert!(lda >= m, "col_sums_nonneg_colmajor: lda < m");
+    let needed = (n_cols - 1) * lda + m;
+    assert!(
+        a_cm.len() >= needed,
+        "col_sums_nonneg_colmajor: a_cm slice too short"
+    );
+    for (j, dst) in out.iter_mut().enumerate() {
+        *dst = crate::lanes::batched::sum_nonneg(&a_cm[j * lda..j * lda + m]);
     }
 }
 

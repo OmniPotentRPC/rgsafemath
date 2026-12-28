@@ -25,7 +25,7 @@ use crate::elem::{
     LN2_HI, LN2_LO, abs_f64, exp_dd_unscaled, expm1_dd_lanes, ln_dd, ln1p_dd,
     scale_pow2_exact_or_ro,
 };
-use crate::lanes::{Kernel, Lanes, fast_two_sum, map_slice, two_sum};
+use crate::lanes::{Kernel, Lanes, TableLanes, fast_two_sum, map_slice, two_sum};
 use crate::special::{TINY, dd_add, dd_ratio, dd_recip, zero_or_within};
 
 /// The largest argument of [`expm1_dd_lanes`].
@@ -53,7 +53,7 @@ fn half_sum<L: Lanes>(a: (L, L), b: (L, L)) -> L {
 
 /// `(sinh(ax), cosh(ax))` for `0 <= ax <= EXP_MAX`. An unused result costs nothing.
 #[inline(always)]
-fn sinh_and_cosh<L: Lanes>(ax: L) -> (L, L) {
+fn sinh_and_cosh<L: Lanes + TableLanes>(ax: L) -> (L, L) {
     let m = expm1_dd_lanes(ax);
     let e = add_constant(1.0, m);
     let r = dd_recip(e);
@@ -81,7 +81,7 @@ impl Kernel<1> for Sinh {
         zero_or_within(x, EXP_MAX).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         [sinh_and_cosh(x.abs()).0.negate_by_bit(x, 63)]
     }
     #[inline(always)]
@@ -98,7 +98,7 @@ impl Kernel<1> for Cosh {
         x.abs_within(EXP_MAX).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         [sinh_and_cosh(x.abs()).1]
     }
     #[inline(always)]
@@ -116,7 +116,7 @@ impl Kernel<2> for SinhCosh {
         Sinh::covers(x)
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 2] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 2] {
         let (s, c) = sinh_and_cosh(x.abs());
         [s.negate_by_bit(x, 63), c]
     }
@@ -134,7 +134,7 @@ impl Kernel<1> for Tanh {
         zero_or_within(x, f64::INFINITY).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         let ax = x.abs();
         let ax = L::blend(ax.ult_bit(TANH_ONE.to_bits()), L::splat(TANH_ONE), ax);
         let e = expm1_dd_lanes(ax + ax);

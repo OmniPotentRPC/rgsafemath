@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -28,7 +29,52 @@ Sum reduce(Sum first, Sum second) {
     return second;
 }
 
+int certified_dots() {
+    using rgsafemath::portable::repro_dot;
+    using rgsafemath::portable::try_certified_dot;
+    double result = -123.0;
+    const double a[] = {0x1.0000000000001p0, 1.5};
+    const double b[] = {0x1.0000000000001p0, 2.0};
+    CHECK(!try_certified_dot(a, b, 2, result));
+    CHECK(result == -123.0);
+    CHECK(repro_dot(a, b, 2) == 0x1.0000000000001p2);
+    CHECK(!try_certified_dot(nullptr, b, 1, result));
+    CHECK(!try_certified_dot(a, b, std::numeric_limits<std::size_t>::max(), result));
+    const double wide[] = {0x1p-401, 0x1p401};
+    CHECK(!try_certified_dot(wide, b, 2, result));
+    const double bad[] = {std::numeric_limits<double>::infinity(), 0.0};
+    CHECK(!try_certified_dot(bad, a, 2, result));
+    CHECK(result == -123.0);
+    const int mode = std::fegetround();
+    CHECK(std::fesetround(FE_DOWNWARD) == 0);
+    const bool accepted = try_certified_dot(a, b, 1, result);
+    CHECK(std::fesetround(mode) == 0);
+    CHECK(!accepted && result == -123.0);
+    CHECK(try_certified_dot(nullptr, nullptr, 0, result) && result == 0.0);
+
+    // Every prefix exercises a different lane boundary or remainder.
+    std::array<double, 261> x{}, y{};
+    rgsafemath::ExactAccumulator<2> exact;
+    unsigned hits = 0;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        x[i] = (static_cast<int>((i * 571) % 1051) - 525) / 73.0;
+        y[i] = (static_cast<int>((i * 859) % 1129) - 564) / 29.0;
+        exact.addProduct(x[i], y[i]);
+        result = -123.0;
+        if (try_certified_dot(x.data(), y.data(), i + 1, result)) {
+            CHECK(result == exact.value());
+            ++hits;
+        } else {
+            CHECK(result == -123.0);
+        }
+        CHECK(repro_dot(x.data(), y.data(), i + 1) == exact.value());
+    }
+    CHECK(hits > 0);
+    return 0;
+}
+
 int main() {
+    CHECK(certified_dots() == 0);
     constexpr double tiny = std::numeric_limits<double>::denorm_min();
     constexpr double big = std::numeric_limits<double>::max();
     constexpr double inf = std::numeric_limits<double>::infinity();

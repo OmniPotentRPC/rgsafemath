@@ -16,7 +16,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 if __package__:
@@ -71,24 +70,20 @@ CUDA_SYMBOLS = (
 )
 
 
+def nm_symbols(path: Path, option: str, kinds: set[str]) -> set[str]:
+    nm = shutil.which("nm")
+    if nm is None:
+        raise SystemExit("nm is required to inspect the native library")
+    text = subprocess.check_output([nm, option, str(path)], text=True, errors="replace")
+    return {p[-1] for line in text.splitlines() if len(p := line.split()) >= 3 and p[-2] in kinds}
+
+
 def nm_defined(path: Path) -> set[str]:
-    text = subprocess.check_output(["nm", "-g", str(path)], text=True, errors="replace")
-    names: set[str] = set()
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) >= 3 and parts[-2] in {"T", "t", "W", "D", "B"}:
-            names.add(parts[-1])
-    return names
+    return nm_symbols(path, "-g", {"T", "t", "W", "D", "B"})
 
 
 def nm_dynamic(path: Path) -> set[str]:
-    text = subprocess.check_output(["nm", "-D", str(path)], text=True, errors="replace")
-    names: set[str] = set()
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) >= 3 and parts[-2] in {"T", "W"}:
-            names.add(parts[-1])
-    return names
+    return nm_symbols(path, "-D", {"T", "W"})
 
 
 def preflight(include: Path, torch_lib: Path, link_cuda: bool) -> None:
@@ -159,7 +154,7 @@ def find_libcudart() -> Path | None:
     return candidates[0]
 
 
-def nvcc_command(nvcc: Path, *, both_archs: bool) -> list[str]:
+def nvcc_command(nvcc: Path) -> list[str]:
     toolkit = native.cuda_toolkit(nvcc)
     include = toolkit[0] if toolkit else cuda_runtime_include()
     if include is None:
@@ -174,17 +169,14 @@ def nvcc_command(nvcc: Path, *, both_archs: bool) -> list[str]:
         "-fPIC",
         "-c",
     ]
-    if both_archs:
-        cmd.extend(
-            [
-                "-gencode",
-                "arch=compute_80,code=sm_80",
-                "-gencode",
-                "arch=compute_120,code=sm_120",
-            ]
-        )
-    else:
-        cmd.extend(["-arch=sm_120"])
+    available = subprocess.check_output([str(nvcc), "--list-gpu-code"], text=True).split()
+    targets = [n for n in ("80", "90", "120") if f"sm_{n}" in available]
+    if not targets:
+        raise SystemExit("nvcc must support at least one of sm_80, sm_90 or sm_120")
+    for n in targets:
+        cmd.extend(["-gencode", f"arch=compute_{n},code=sm_{n}"])
+    # Keep one PTX image for newer devices on a host with an older toolkit.
+    cmd.extend(["-gencode", f"arch=compute_{targets[0]},code=compute_{targets[0]}"])
     cmd.append(f"-I{include}")
     if nvcc_include.is_dir():
         cmd.append(f"-I{nvcc_include}")
@@ -193,17 +185,8 @@ def nvcc_command(nvcc: Path, *, both_archs: bool) -> list[str]:
 
 
 def compile_cuda(nvcc: Path) -> list[str]:
-    cmd = nvcc_command(nvcc, both_archs=True)
-    fresh = CUDA_OBJ.is_file() and CUDA_OBJ.stat().st_mtime >= CU.stat().st_mtime
-    if fresh:
-        defined = nm_defined(CUDA_OBJ)
-        if all(name in defined for name in CUDA_SYMBOLS):
-            return cmd
-    try:
-        run(cmd)
-    except subprocess.CalledProcessError:
-        cmd = nvcc_command(nvcc, both_archs=False)
-        run(cmd)
+    cmd = nvcc_command(nvcc)
+    run(cmd)
     defined = nm_defined(CUDA_OBJ)
     missing = [name for name in CUDA_SYMBOLS if name not in defined]
     if missing:
@@ -292,14 +275,16 @@ def main() -> None:
     staticlib = native.build_staticlib()
     inputs = [CPP, Path(__file__), Path(native.__file__), STATIC]
     if nvcc is not None:
-        inputs.append(CU)
+        inputs.extend([CU, nvcc])
     if (
         not args.force
         and newer(SO, max(path.stat().st_mtime for path in inputs if path.is_file()))
         and REPORT.is_file()
     ):
         previous = json.loads(REPORT.read_text(encoding="utf-8"))
-        cuda_ok = previous.get("cuda_object_compiled") is True or nvcc is None
+        cuda_ok = previous.get("cuda_linked") is (nvcc is not None)
+        if nvcc:
+            cuda_ok = cuda_ok and previous.get("nvcc_command") == nvcc_command(nvcc)
         if cuda_ok and previous.get("torch_version") == torch.__version__:
             print(
                 f"stable up-to-date torch={torch.__version__} so={SO} "
@@ -332,24 +317,7 @@ def main() -> None:
     ]
     run(compile_cmd)
     cmd = link_command(cxx, torch_lib, staticlib, host_obj, cuda_obj, cudart)
-    note = ""
-    try:
-        run(cmd)
-    except subprocess.CalledProcessError:
-        print("link failed; rebuilding librgsafemath.a with -C relocation-model=pic", flush=True)
-        native.build_staticlib()
-        try:
-            run(cmd)
-        except subprocess.CalledProcessError:
-            if cuda_obj is not None:
-                print(
-                    "CUDA link failed. The compiled object is "
-                    f"{cuda_obj}. A CPU-only library is not substituted "
-                    "when nvcc already compiled the kernels.",
-                    flush=True,
-                )
-            raise
-        note = "retried with pic staticlib"
+    run(cmd)
     defined = nm_dynamic(SO)
     if "rgsafemath_stable_cuda_compiled" not in defined:
         # The symbol may be hidden from the dynamic table if the linker dropped it.
@@ -357,13 +325,12 @@ def main() -> None:
         defined |= nm_defined(SO)
     if "rgsafemath_stable_cuda_compiled" not in defined:
         raise SystemExit(f"{SO} does not define rgsafemath_stable_cuda_compiled")
-    linked_cuda = cuda_obj is not None and all(
-        name in defined or name in nm_defined(SO) for name in CUDA_SYMBOLS
-    )
-    if cuda_obj is not None and not linked_cuda:
-        present = nm_defined(SO)
+    if cuda_obj is not None:
+        present = defined | nm_defined(SO)
         missing = [name for name in CUDA_SYMBOLS if name not in present]
-        raise SystemExit(f"{SO} does not include CUDA symbols {missing}")
+        if missing:
+            raise SystemExit(f"{SO} does not include CUDA symbols {missing}")
+    linked_cuda = cuda_obj is not None
     version = subprocess.check_output([str(nvcc), "--version"], text=True) if nvcc else ""
     report = {
         "torch_version": torch.__version__,
@@ -379,9 +346,8 @@ def main() -> None:
         "so": str(SO),
         "staticlib": str(staticlib),
         "preflight_ok": True,
-        "note": note,
+        "note": "position-independent archive",
     }
-    # `log` is only set in the except branch. Record the retry honestly.
     REPORT.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(
         f"stable torch={torch.__version__} so={SO} cuda_linked={int(linked_cuda)} "

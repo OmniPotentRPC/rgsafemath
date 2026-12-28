@@ -106,8 +106,10 @@ else()
   set(RGSAFEMATH_NM "")
 endif()
 
-add_custom_command(
-  OUTPUT "${RGSAFEMATH_STATIC_LIB}"
+# Cargo tracks the Rust sources, build scripts and feature inputs. The
+# helper leaves an unchanged staged archive in place so Ninja can restat it.
+add_custom_target(rgsafemath_cargo ALL
+  BYPRODUCTS "${RGSAFEMATH_STATIC_LIB}"
   COMMAND "${CMAKE_COMMAND}"
           "-DRGSAFEMATH_TARGET_FILE=${RGSAFEMATH_CARGO_TARGET_FILE}"
           "-DRGSAFEMATH_TARGET_DIR=${RGSAFEMATH_CARGO_TARGET_DIR}"
@@ -129,7 +131,6 @@ add_custom_command(
   COMMENT "Building librgsafemath via Cargo (${RGSAFEMATH_CARGO_PROFILE})"
   VERBATIM
 )
-add_custom_target(rgsafemath_cargo ALL DEPENDS "${RGSAFEMATH_STATIC_LIB}")
 
 add_library(rgsafemath STATIC IMPORTED GLOBAL)
 add_dependencies(rgsafemath rgsafemath_cargo)

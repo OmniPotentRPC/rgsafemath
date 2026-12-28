@@ -13,17 +13,11 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
+from aoti_support import assert_same_bits as _bits
+from aoti_support import check_package
 
 import rgsafemath as sm
 from rgsafemath import torch_ops
-
-
-def _bits(got: torch.Tensor, ref: torch.Tensor) -> None:
-    assert got.dtype == ref.dtype, (got.dtype, ref.dtype)
-    assert got.shape == ref.shape, (got.shape, ref.shape)
-    left = got.detach().contiguous().view(torch.int64).reshape(-1)
-    right = ref.detach().contiguous().view(torch.int64).reshape(-1)
-    assert torch.equal(left, right)
 
 
 def _f64(values: list[float]) -> torch.Tensor:
@@ -226,29 +220,7 @@ def check_aoti(directory: str) -> None:
 
     for name, (fn, args) in cases.items():
         module = _Call(fn)
-        exported = torch.export.export(module, args, strict=False)
-        decomposed = exported.run_decompositions()
-        graph = str(decomposed.graph)
-        assert f"rgsafemath::{name}" in graph or f"rgsafemath.{name}" in graph
-        package = str(Path(directory) / f"rgs-stable-{name}.pt2")
-        torch._inductor.aoti_compile_and_package(
-            decomposed,
-            package_path=package,
-            # Embedded weights can cause the linker to mark the package's
-            # stack executable. The generated wrapper needs only data access.
-            inductor_configs={
-                "max_autotune": False,
-                "cpp.extra_ldflags": [
-                    *torch._inductor.config.cpp.extra_ldflags,
-                    "-Wl,-z,noexecstack",
-                ],
-            },
-        )
-        runner = torch._inductor.aoti_load_package(package)
-        got = runner(*args)
-        if isinstance(got, tuple | list):
-            got = got[0]
-        _bits(got, fn(*args))
+        check_package(name, module, args, Path(directory) / f"rgs-stable-{name}.pt2")
         for backend in ("aot_eager", "inductor"):
             torch._dynamo.reset()
             compiled = torch.compile(module, fullgraph=True, backend=backend)(*args)

@@ -9,17 +9,9 @@ from __future__ import annotations
 import pytest
 
 torch = pytest.importorskip("torch")
+from aoti_support import check_package
+
 from rgsafemath import torch_ops
-
-
-def _bits(got: torch.Tensor, ref: torch.Tensor) -> None:
-    assert got.dtype == ref.dtype
-    assert got.shape == ref.shape
-    if got.numel() == 0:
-        return
-    left = got.detach().contiguous().view(torch.int64).reshape(-1)
-    right = ref.detach().contiguous().view(torch.int64).reshape(-1)
-    assert torch.equal(left, right)
 
 
 class _Sum2(torch.nn.Module):
@@ -98,20 +90,10 @@ def _cases() -> list[tuple[str, torch.nn.Module, tuple[torch.Tensor, ...]]]:
     ]
 
 
-@pytest.mark.parametrize("name,module,args", _cases(), ids=[row[0] for row in _cases()])
+_CASES = _cases()
+
+
+@pytest.mark.parametrize("name,module,args", _CASES, ids=[row[0] for row in _CASES])
 def test_export_decompose_aoti_matches_eager(name: str, module: torch.nn.Module, args, tmp_path) -> None:
-    exported = torch.export.export(module, args, strict=False)
-    decomposed = exported.run_decompositions()
-    graph = str(decomposed.graph)
-    assert f"rgsafemath::{name}" in graph or f"rgsafemath.{name}" in graph
-    package = tmp_path / f"{name}.pt2"
-    torch._inductor.aoti_compile_and_package(
-        decomposed,
-        package_path=str(package),
-        inductor_configs={"max_autotune": False},
-    )
-    runner = torch._inductor.aoti_load_package(str(package))
-    got = runner(*args)
-    if isinstance(got, (tuple, list)):
-        got = got[0]
-    _bits(got, module(*args))
+    check_package(name, module, args, tmp_path / f"{name}.pt2")
+

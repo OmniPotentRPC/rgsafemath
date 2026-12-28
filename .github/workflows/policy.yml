@@ -11,4 +11,4 @@ permissions:
 
 jobs:
   policy:
-    uses: stackhands/.github/.github/workflows/policy.yml@8b00a7eb57ee689ab28dea10f0eb714cf361745c # shared Cargo helper
+    uses: stackhands/.github/.github/workflows/policy.yml@a0036100c3d6a4c0d3d13a6e44c595b6614358a6 # shared Cargo helper

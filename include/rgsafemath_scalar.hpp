@@ -391,13 +391,23 @@ alignas(16) inline constexpr std::uint64_t kExpTab[2 * kExpN]
 };
 #undef RGSAFEMATH_EXP_HIDDEN
 
-inline std::uint64_t as_u64(double x) noexcept {
-  std::uint64_t u = 0;
-  std::memcpy(&u, &x, sizeof(u));
+// Under -ffinite-math-only Clang treats an infinite or NaN argument or result
+// of a function as undefined. Hide the bits so that it cannot drop one.
+inline std::uint64_t opaque(std::uint64_t u) noexcept {
+#if defined(__GNUC__) && defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+  __asm__("" : "+r"(u));
+#endif
   return u;
 }
 
+inline std::uint64_t as_u64(double x) noexcept {
+  std::uint64_t u = 0;
+  std::memcpy(&u, &x, sizeof(u));
+  return opaque(u);
+}
+
 inline double as_f64(std::uint64_t u) noexcept {
+  u = opaque(u);
   double x = 0;
   std::memcpy(&x, &u, sizeof(x));
   return x;
@@ -440,7 +450,7 @@ inline double exp_table(double x, Fma fma) noexcept {
     if (ax < 0x1p-54) return 1.0 + x;
     // Compare integers. Fast-math flags assume that x is finite.
     if (as_u64(ax) > overflow) {
-        if (as_u64(ax) > kInfinityBits) return x + x;
+        if (as_u64(ax) > kInfinityBits) return as_f64(as_u64(x)) + x;
         if (as_u64(x) == as_u64(ax)) return as_f64(kInfinityBits);
         if (as_u64(ax) == kInfinityBits || x < underflow) return 0.0;
     }

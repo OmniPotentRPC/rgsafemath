@@ -191,7 +191,17 @@ private:
     static constexpr int kPositive = 1;
     static constexpr int kNegative = 2;
 
+    // Under -ffinite-math-only Clang treats an infinite or NaN argument or
+    // result of a function as undefined. Hide the bits so that it cannot drop one.
+    static std::uint64_t opaque(std::uint64_t bits) noexcept {
+#if defined(__GNUC__) && defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+        __asm__("" : "+r"(bits));
+#endif
+        return bits;
+    }
+
     static double fromBits(std::uint64_t bits) noexcept {
+        bits = opaque(bits);
         double x;
         std::memcpy(&x, &bits, sizeof(x));
         return x;
@@ -231,6 +241,7 @@ private:
         explicit Factor(double x) noexcept {
             std::uint64_t bits;
             std::memcpy(&bits, &x, sizeof(bits));
+            bits = opaque(bits);
             negative = (bits >> 63) != 0;
             const int exponent = static_cast<int>((bits >> 52) & 0x7ffu);
             lsb = exponent ? exponent - 1 : 0;

@@ -262,8 +262,8 @@ inline double log_table(double x) noexcept {
     const std::uint64_t bits = as_u64(x);
     if (bits - 1 >= kInfinityBits - 1) {
         if (bits << 1 == 0) return as_f64(kInfinityBits | std::uint64_t{1} << 63);
-        if (bits << 1 > kInfinityBits << 1) return x + x;
-        return bits == kInfinityBits ? x : as_f64(kInfinityBits | std::uint64_t{1} << 51);
+        if (bits << 1 > kInfinityBits << 1) return as_f64(bits) + x;
+        return as_f64(bits == kInfinityBits ? bits : kInfinityBits | std::uint64_t{1} << 51);
     }
     return detail::table_log::positive(x, 0.0);
 }

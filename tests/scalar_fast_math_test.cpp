@@ -22,13 +22,15 @@ constexpr u64 inf = 0x7ff0000000000000;
 constexpr u64 sign = 0x8000000000000000;
 constexpr u64 big = 0x7fefffffffffffff;
 
+// The volatile variables hide the values from the compiler. Clang assumes that
+// no argument or result of a function is infinite or NaN.
 u64 bits(double x) {
     u64 u;
     std::memcpy(&u, &x, sizeof(u));
-    return u;
+    volatile u64 hidden = u;
+    return hidden;
 }
 
-// The volatile load hides the argument from constant folding.
 double number(u64 u) {
     volatile u64 hidden = u;
     const u64 v = hidden;

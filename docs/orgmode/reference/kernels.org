@@ -785,7 +785,9 @@ values. Check its status and synchronize the device before calling
 =rounded_symmetric_eigen_cm= from =rgsafemath_eigensystem.hpp=. The inputs
 are the original full symmetric matrix, the values and the column-major
 vectors, in separate binary64 arrays. A column executor can distribute
-independent columns among workers. It must join them before it returns.
+independent columns among workers. Visit each column exactly once and
+join every worker before returning. The routine rejects a missing,
+duplicate or out-of-range column. No two arrays may overlap.
 
 Use the exact midpoints of adjacent input values as fixed boundaries.
 For each column the routine keeps a sum of up to six binary64 vectors
@@ -793,7 +795,11 @@ and values. For their exact sums =v= and =mu= it bounds the one-norm
 =r= of =A v - mu v= and the defect =d= of the squared norm from one.
 Every product, including each cross term, enters an exact accumulator.
 A Newton correction in the supplied basis can improve a candidate.
-The proof uses the input matrix again at each step.
+The routine retains the exact residual and norm defect across steps.
+For a correction =y= to =v= and =s= to =mu= it adds
+=A y - mu y - s (v + y)= to the residual and
+=2 v^T y + y^T y= to the signed norm defect.
+Only the new vector requires a matrix product.
 
 For =d <= 1/2= at least one eigenvalue lies within =2 r= of =mu=.
 Require that interval to lie strictly inside the column's boundaries.

@@ -157,6 +157,25 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 meson setup build --buildtype=release && meson compile -C build
 ```
 
+For an installed CMake package, give CMake the prefix in `CMAKE_PREFIX_PATH`.
+Request the component your target uses. The scalar component works with
+C++17. The two verified solvers need the full package and C++20.
+
+```cmake
+find_package(rgsafemath CONFIG REQUIRED COMPONENTS rgsafemath)
+target_compile_features(simulation PRIVATE cxx_std_20)
+target_link_libraries(simulation PRIVATE rgsafemath::rgsafemath)
+```
+
+A program that needs only the scalar headers can request `COMPONENTS scalar`
+and link `rgsafemath::scalar`. For Meson, add the installed
+`lib/pkgconfig` directory to `PKG_CONFIG_PATH` (use your chosen `libdir`).
+Use `dependency('rgsafemath')` for the archive or
+`dependency('rgsafemath_scalar')` for headers alone. Set
+`-Dpkgconfig.relocatable=true` when configuring a Meson installation that
+will move to a new prefix. The [installed examples](tests/installed)
+build and run one program for each interface.
+
 Fortran consumers can embed the Meson subproject with `-Dwith_par=false` and depend on `rgsafemath_dep` and `rgsafemath_f90_dep`.
 
 ### HPC clusters (EESSI 2026.06 + stackhands)

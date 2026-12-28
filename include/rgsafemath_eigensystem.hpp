@@ -43,6 +43,9 @@ inline bool eigenpair(std::span<const double> a, std::span<const double> centers
     std::array<std::vector<double>, limit> updates;
     std::array<std::span<const double>, limit> mu{}, x{};
     std::vector<double> residual(n);
+    std::vector<ExactAccumulator<2>> sums(n);
+    ExactAccumulator<2> normalization;
+    normalization.add(-1.0);
     mu[0] = centers.subspan(j, 1);
     x[0] = basis.subspan(j * n, n);
 
@@ -56,18 +59,25 @@ inline bool eigenpair(std::span<const double> a, std::span<const double> centers
         for (auto part : m) center.add(part[0]);
         value = center.value();
         if (!std::isfinite(value)) return false;
-        ExactAccumulator<2> normalization;
-        normalization.add(-1.0);
         double margin = infinity;
         for (std::size_t i = 0; i < n; ++i) {
             ExactAccumulator<1> entry;
-            ExactAccumulator<2> sum;
+            for (auto term : v) entry.add(term[i]);
+            // Keep the exact residual between refinements. With the new
+            // term (s, y), the increment is A y - mu y - s (x + y).
+            // The norm defect gains y^2 + 2 x y, with x the old vector.
+            auto& sum = sums[i];
+            const auto y = v.back();
+            const double s = m.back()[0];
             const double* row = a.data() + i * n;
-            for (auto term : v) {
-                entry.add(term[i]);
-                for (auto part : v) normalization.addProduct(part[i], term[i]);
-                for (auto part : m) sum.addProduct(-part[0], term[i]);
-                for (std::size_t k = 0; k < n; ++k) sum.addProduct(row[k], term[k]);
+            for (std::size_t k = 0; k < n; ++k) sum.addProduct(row[k], y[k]);
+            sum.addProduct(-s, y[i]);
+            normalization.addSquare(y[i]);
+            for (std::size_t k = 0; k < pass; ++k) {
+                sum.addProduct(-m[k][0], y[i]);
+                sum.addProduct(-s, v[k][i]);
+                normalization.addProduct(v[k][i], y[i]);
+                normalization.addProduct(v[k][i], y[i]);
             }
             vector[i] = entry.value();
             if (!std::isfinite(vector[i])) return false;

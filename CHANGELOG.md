@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-28
+
 ### Added
 - **Vectors of double-double numbers (`double_double`, `no_std`):** `dd_axpy`, `dd_divide` and `dd_dot` for slices of pairs `[f64; 2]`, in Rust only.
   An element of a sum or a quotient has the same bits at any place of the slice and on every CPU, from the accurate scalar algorithms of Joldes, Muller and Popescu (2017).

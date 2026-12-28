@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-28
+
 ### Added
 - The C++ solver certificate accepts a row executor. Both the solver and eigenpair checks reject missing, duplicate and out-of-range tasks before committing outputs.
 - `scripts/build_jax_ffi.py` builds CPU handlers and optional CUDA kernels against the active JAX installation. Its standard output contains the shell exports for the libraries.

@@ -28,7 +28,7 @@ def test_archive_follows_artifact(native, tmp_path):
     assert native.static_archive("a diagnostic\n" + json.dumps(item)) == output
     with pytest.raises(SystemExit, match="librgsafemath.a"):
         native.static_archive(json.dumps(dict(item, manifest_path="other/Cargo.toml")))
-    output.rename(output.with_suffix('.old'))
+    output.rename(output.with_suffix(".old"))
     with pytest.raises(SystemExit, match="librgsafemath.a"):
         native.static_archive(json.dumps(item))
 

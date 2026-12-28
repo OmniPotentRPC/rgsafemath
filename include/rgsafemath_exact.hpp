@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -295,7 +297,107 @@ private:
     return sum.value();
 }
 
+namespace detail {
+
+/// @brief Recover the exact residual of a correctly rounded binary64 sum.
+inline double dot_sum_error(double x, double y, double sum) noexcept {
+    const double part = sum - x;
+    return (x - (sum - part)) + (y - part);
+}
+
+struct DotLane {
+    double sum = 0.0;
+    double correction = 0.0;
+    double magnitude = 0.0;
+
+    void add(double value, double error) noexcept {
+        const double next = sum + value;
+        const double residual = dot_sum_error(sum, value, next);
+        correction += error;
+        correction += residual;
+        magnitude += std::abs(error);
+        magnitude += std::abs(residual);
+        sum = next;
+    }
+};
+
+// In this range each nonzero product is an integer multiple of 2^-904.
+// No product or partial sum overflows and the residuals stay normal.
+// Test the encoding so a subnormal cannot be mistaken for zero.
+inline bool dot_operand(double x) noexcept {
+    std::uint64_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    bits &= UINT64_C(0x7fffffffffffffff);
+    constexpr auto low = std::uint64_t{1023 - 400} << 52;
+    constexpr auto high = std::uint64_t{1023 + 400} << 52;
+    return bits == 0 || (bits >= low && bits <= high);
+}
+
+}  // namespace detail
+
+/// @brief Certify a dot product inside one binary64 rounding cell.
+/// On refusal, leave result untouched. Use repro_dot for the exact fallback.
+[[nodiscard]] inline bool try_certified_dot(const double* a, const double* b,
+                                            std::size_t n, double& result) noexcept {
+#if defined(__FAST_MATH__) || defined(_M_FP_FAST) || FLT_EVAL_METHOD != 0
+    (void)a;
+    (void)b;
+    (void)n;
+    (void)result;
+    return false;
+#else
+    if ((n && (!a || !b)) || n > 0x7fffffffU || std::fegetround() != FE_TONEAREST)
+        return false;
+    std::array<detail::DotLane, 4> lanes{};
+    for (std::size_t i = 0; i < n; ++i) {
+        const double x = a[i], y = b[i];
+        if (!detail::dot_operand(x) || !detail::dot_operand(y)) return false;
+        const double product = std::fma(x, y, 0.0);
+        lanes[i % lanes.size()].add(product, std::fma(x, y, -product));
+    }
+    auto& first = lanes[0];
+    for (std::size_t i = 1; i < lanes.size(); ++i) {
+        first.magnitude += lanes[i].magnitude;
+        first.add(lanes[i].sum, lanes[i].correction);
+    }
+    if (first.magnitude == 0.0) {
+        result = first.sum;
+        return true;
+    }
+
+    // At most m = 2n + 9 additions feed the correction or its absolute
+    // bound. For u = 2^-53 and n < 2^31, m*u/(1-2*m*u) is less than
+    // 4*(n+5)*u even if the final multiplication rounds down by u.
+    const double bound = (static_cast<double>(n + 5) * 0x1p-51) * first.magnitude;
+    const double rounded = first.sum + first.correction;
+    if (rounded == 0.0) return false;
+    const double error = detail::dot_sum_error(first.sum, first.correction, rounded);
+
+    // The nonzero candidates are normal multiples of 2^-904, so the
+    // half-spacings are normal too. At a power of two the spacing toward
+    // zero halves. Strict comparisons with these representable bounds
+    // cannot accept a midpoint, even when error +/- bound rounds.
+    std::uint64_t bits;
+    std::memcpy(&bits, &rounded, sizeof(bits));
+    constexpr auto unit = UINT64_C(1) << 52;
+    const auto exponent = bits & (UINT64_C(0x7ff) << 52);
+    const auto radius_bits = exponent - 53 * unit;
+    double radius;
+    std::memcpy(&radius, &radius_bits, sizeof(radius));
+    const double inner = (bits & (unit - 1)) == 0 ? 0.5 * radius : radius;
+    const double down = rounded > 0.0 ? inner : radius;
+    const double up = rounded > 0.0 ? radius : inner;
+    if (error - bound > -down && error + bound < up) {
+        result = rounded;
+        return true;
+    }
+    return false;
+#endif
+}
+
 [[nodiscard]] inline double repro_dot(const double* a, const double* b, std::size_t n) noexcept {
+    double rounded;
+    if (try_certified_dot(a, b, n, rounded)) return rounded;
     ReproAcc sum;
     if (a && b)
         for (std::size_t i = 0; i < n; ++i) sum.add_prod(a[i], b[i]);

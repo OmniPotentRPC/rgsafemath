@@ -29,8 +29,10 @@ def build(arch: str | None) -> dict[str, Path]:
     OUT.mkdir(parents=True, exist_ok=True)
     flags = [
         *shlex.split(os.environ.get("CXX") or "c++"),
+        *shlex.split(os.environ.get("CXXFLAGS", "")),
         "-std=c++17",
         "-O2",
+        "-fno-fast-math",
         "-ffp-contract=off",
         "-fPIC",
         "-shared",

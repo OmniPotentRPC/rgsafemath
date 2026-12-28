@@ -41,13 +41,15 @@ if get_option('build_tests')
   endforeach
   if meson.get_compiler('cpp').get_id() in ['gcc', 'clang']
     # Compile arguments only. Linking with the flag flushes subnormals.
-    fast_math_test = executable(
-      'scalar_fast_math_test',
-      files('tests/scalar_fast_math_test.cpp'),
-      cpp_args: ['-O3', '-ffast-math'],
-      dependencies: rgsafemath_scalar_dep,
-    )
-    test('scalar_fast_math', fast_math_test)
+    foreach name, flag : {'strict': [], 'fast': '-ffast-math', 'unsafe': '-funsafe-math-optimizations'}
+      fast_math_test = executable(
+        'scalar_' + name + '_math_test',
+        files('tests/scalar_fast_math_test.cpp'),
+        cpp_args: ['-O3'] + flag,
+        dependencies: rgsafemath_scalar_dep,
+      )
+      test('scalar_' + name + '_math', fast_math_test)
+    endforeach
   endif
 endif
 if get_option('scalar_only')

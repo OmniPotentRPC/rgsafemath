@@ -767,7 +767,8 @@ to nearest, ties to even. An inconclusive bound leaves the output untouched.
 The guarantee applies to the solution of the original system. Intermediate
 factors, eigenvectors and other vendor operations have separate error bounds.
 Compile the host check with IEEE arithmetic, round to nearest and gradual
-underflow.
+underflow. With =-ffast-math= the routine returns =SolveStatus::inconclusive=,
+because the compiler may reorder the bounds. This also holds for eigenpairs.
 
 =integrations/gpu_ozaki/verified_spd.cpp= uses POTRF once per matrix and
 reuses that factor for four right-hand sides. Build with C++20 and link

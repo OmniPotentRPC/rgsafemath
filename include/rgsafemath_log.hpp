@@ -206,19 +206,21 @@ inline double near_one(double r) noexcept {
     const auto& b = near_poly;
     const double r2 = round_barrier(r * r);
     const double r3 = round_barrier(r * r2);
-    const double low = b[7] + round_barrier(r * b[8]) + round_barrier(r2 * b[9]) +
-                       round_barrier(r3 * b[10]);
-    const double mid = b[4] + round_barrier(r * b[5]) + round_barrier(r2 * b[6]) +
-                       round_barrier(r3 * low);
-    const double high = b[1] + round_barrier(r * b[2]) + round_barrier(r2 * b[3]) +
-                        round_barrier(r3 * mid);
+    const double low = ordered_sum(b[7], round_barrier(r * b[8]), round_barrier(r2 * b[9]),
+                                   round_barrier(r3 * b[10]));
+    const double mid = ordered_sum(b[4], round_barrier(r * b[5]), round_barrier(r2 * b[6]),
+                                   round_barrier(r3 * low));
+    const double high = ordered_sum(b[1], round_barrier(r * b[2]), round_barrier(r2 * b[3]),
+                                    round_barrier(r3 * mid));
     const double split = round_barrier(r * 0x1p27);
-    const double head = (r + split) - split;
-    const double tail = r - head;
-    const double square = round_barrier(head * head * b[0]);
-    const double hi = r + square;
-    const double lo = (r - hi) + square + round_barrier(b[0] * tail * (head + r));
-    return (round_barrier(r3 * high) + lo) + hi;
+    const double head = ordered(ordered(r + split) - split);
+    const double tail = ordered(r - head);
+    const double square = round_barrier(ordered(head * head) * b[0]);
+    const double hi = ordered(r + square);
+    const double lo = ordered_sum(
+        ordered(r - hi), square,
+        round_barrier(ordered(b[0] * tail) * ordered(head + r)));
+    return ordered_sum(round_barrier(r3 * high), lo, hi);
 }
 
 // Logarithm of a positive finite value outside the interval around one.
@@ -235,15 +237,15 @@ inline double positive(double x, double correction) noexcept {
     const double k = exponent >= 2048 ? exponent - 4096 : exponent;
     const double z = detail::table_exp::as_f64(bits - (offset & (0xfffull << 52)));
     const auto& center = centers[(offset >> 45) & 127];
-    const double r = std::fma(z, center.inverse, -1.0);
-    const double w = round_barrier(k * ln2_hi) + center.logarithm;
-    const double hi = w + r;
-    const double lo = (w - hi) + r + round_barrier(k * ln2_lo) + correction;
+    const double r = fused(z, center.inverse, -1.0);
+    const double w = ordered(round_barrier(k * ln2_hi) + center.logarithm);
+    const double hi = ordered(w + r);
+    const double lo = ordered_sum(ordered(w - hi), r, round_barrier(k * ln2_lo), correction);
     const double r2 = round_barrier(r * r);
     const auto& a = main_poly;
-    const double tail = a[3] + round_barrier(r * a[4]);
-    const double mid = a[1] + round_barrier(r * a[2]) + round_barrier(r2 * tail);
-    return (lo + round_barrier(r2 * a[0]) + round_barrier(r * r2 * mid)) + hi;
+    const double tail = ordered(a[3] + round_barrier(r * a[4]));
+    const double mid = ordered_sum(a[1], round_barrier(r * a[2]), round_barrier(r2 * tail));
+    return ordered_sum(lo, round_barrier(r2 * a[0]), round_barrier(ordered(r * r2) * mid), hi);
 }
 
 }  // namespace table_log
@@ -252,23 +254,31 @@ inline double positive(double x, double correction) noexcept {
 /// Natural logarithm paired with exp_table. The same binary64 rounding
 /// assumptions apply. The table polynomial is independent of host libm.
 inline double log_table(double x) noexcept {
+    using namespace detail::table_exp;
     if (x >= 1.0 - 0x1p-4 && x < 1.0 + 0x1.09p-4)
         return detail::table_log::near_one(x - 1.0);
-    if (x == 0.0) return -std::numeric_limits<double>::infinity();
-    if (x < 0.0) return std::numeric_limits<double>::quiet_NaN();
-    if (!std::isfinite(x)) return x + x;
+    // Zero, a negative number, infinity or NaN. Compare integers, because
+    // fast-math flags assume that x is finite.
+    const std::uint64_t bits = as_u64(x);
+    if (bits - 1 >= kInfinityBits - 1) {
+        if (bits << 1 == 0) return as_f64(kInfinityBits | std::uint64_t{1} << 63);
+        if (bits << 1 > kInfinityBits << 1) return x + x;
+        return bits == kInfinityBits ? x : as_f64(kInfinityBits | std::uint64_t{1} << 51);
+    }
     return detail::table_log::positive(x, 0.0);
 }
 
 /// Evaluate log(1 + x) without losing increments below the spacing at one.
 inline double log1p_table(double x) noexcept {
+    using namespace detail::table_exp;
     if (std::abs(x) < 0x1p-54) return x;
     if (x >= -0x1p-4 && x < 0x1.09p-4)
         return detail::table_log::near_one(x);
-    if (x <= -1.0 || !std::isfinite(x)) return log_table(1.0 + x);
+    if (x <= -1.0 || as_u64(std::abs(x)) >= kInfinityBits) return log_table(1.0 + x);
 
+    using detail::ordered;
     const double sum = detail::round_barrier(1.0 + x);
-    const double residual = x < 1.0 ? x - (sum - 1.0) : 1.0 - (sum - x);
+    const double residual = x < 1.0 ? x - ordered(sum - 1.0) : 1.0 - ordered(sum - x);
     return detail::table_log::positive(sum, residual / sum);
 }
 

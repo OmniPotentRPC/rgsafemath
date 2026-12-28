@@ -45,10 +45,7 @@ public:
     /// @brief Add one binary64 value without rounding.
     void add(double x) noexcept {
         const Factor f(x);
-        if (f.special()) {
-            nonfinite_ += x;
-            return;
-        }
+        if (f.special()) return addSpecial(f.negative, f);
         deposit<1>({f.significand}, f.lsb + kDoubleShift, f.negative);
     }
 
@@ -57,10 +54,8 @@ public:
     void addProduct(double a, double b) noexcept {
         static_assert(Factors >= 2, "products require at least two factors");
         const Factor x(a), y(b);
-        if (x.special() || y.special()) {
-            nonfinite_ += a * b;
-            return;
-        }
+        if (x.special() || y.special())
+            return addSpecial(x.negative != y.negative, x, y);
         deposit(multiply(x.significand, y.significand),
                 x.lsb + y.lsb + kOrigin - 2148, x.negative != y.negative);
     }
@@ -69,10 +64,7 @@ public:
     void addSquare(double a, bool negative = false) noexcept {
         static_assert(Factors >= 2, "squares require at least two factors");
         const Factor x(a);
-        if (x.special()) {
-            nonfinite_ += negative ? -(a * a) : (a * a);
-            return;
-        }
+        if (x.special()) return addSpecial(negative, x);
         deposit(multiply(x.significand, x.significand),
                 2 * x.lsb + kOrigin - 2148, negative);
     }
@@ -81,15 +73,8 @@ public:
     void addTripleProduct(double a, double b, double c) noexcept {
         static_assert(Factors == 3, "triple products require three factors");
         const Factor x(a), y(b), z(c);
-        if (x.special() || y.special() || z.special()) {
-            const bool negative = (x.negative != y.negative) != z.negative;
-            if (std::isnan(a) || std::isnan(b) || std::isnan(c) ||
-                a == 0 || b == 0 || c == 0)
-                nonfinite_ = std::numeric_limits<double>::quiet_NaN();
-            else
-                nonfinite_ += negative ? -infinity : infinity;
-            return;
-        }
+        if (x.special() || y.special() || z.special())
+            return addSpecial((x.negative != y.negative) != z.negative, x, y, z);
         const auto p = multiply(x.significand, y.significand);
         const auto lo = multiply(p[0], z.significand);
         const auto hi = multiply(p[1], z.significand);
@@ -104,7 +89,7 @@ public:
         // A digit receives at most 2^28 updates of magnitude below 2^32
         // between carries. Two such pending sums fit in a signed word.
         for (int k = 0; k < kLimbs; ++k) limb_[k] += other.limb_[k];
-        nonfinite_ += other.nonfinite_;
+        special_ |= other.special_;
         normalize();
     }
 
@@ -124,8 +109,15 @@ public:
         pending_ = 0;
     }
 
-    double nonfinite() const noexcept { return nonfinite_; }
-    void setNonfinite(double x) noexcept { nonfinite_ = x; }
+    /// @brief The infinity or NaN among the terms, zero when all are finite.
+    double nonfinite() const noexcept {
+        return special_ ? fromBits(specialBits()) : 0.0;
+    }
+    void setNonfinite(double x) noexcept {
+        const Factor f(x);
+        special_ = 0;
+        if (f.special()) addSpecial(f.negative, f);
+    }
 
     /// @brief Write kReductionWords signed integers for componentwise sum
     /// across at most 2^31 - 1 ranks. This includes exceptional values.
@@ -133,22 +125,20 @@ public:
         carryTo(limb_, out);
         // Low and high halves count positive and negative infinities.
         // A NaN raises both flags. Neither counter can carry into the next.
-        out[kLimbs] = (nonfinite_ > 0 || std::isnan(nonfinite_) ? 1 : 0) +
-                      (nonfinite_ < 0 || std::isnan(nonfinite_) ? radix : 0);
+        out[kLimbs] = (special_ & kPositive ? 1 : 0) +
+                      (special_ & kNegative ? radix : 0);
     }
 
     /// @brief Restore a sum of packed words, replacing the entire state.
     void assignReduction(const std::int64_t* in) noexcept {
         assignLimbs(in);
-        const bool pos = static_cast<std::uint32_t>(in[kLimbs]) != 0;
-        const bool neg = in[kLimbs] >= radix;
-        nonfinite_ = pos && neg ? std::numeric_limits<double>::quiet_NaN()
-                                : pos ? infinity : neg ? -infinity : 0.0;
+        special_ = (static_cast<std::uint32_t>(in[kLimbs]) ? kPositive : 0) |
+                   (in[kLimbs] >= radix ? kNegative : 0);
     }
 
     /// @brief Round once to binary64, nearest with ties to even.
     [[nodiscard]] double value() const noexcept {
-        if (nonfinite_ != 0.0) return nonfinite_;
+        if (special_) return fromBits(specialBits());
         ExactAccumulator work;
         carryTo(limb_, work.limb_);
         const bool negative = work.limb_[kLimbs - 1] < 0;
@@ -161,7 +151,7 @@ public:
         if (top < 0) return 0.0;
         int msb = 32 * top;
         for (auto v = work.limb_[top]; v > 1; v >>= 1) ++msb;
-        if (msb >= kOrigin + 1024) return negative ? -infinity : infinity;
+        if (msb >= kOrigin + 1024) return fromBits(kInfinityBits | signBit(negative));
 
         // The subnormal quantum is fixed. Selecting it here avoids a
         // second rounding when a product lands near the normal boundary.
@@ -185,16 +175,35 @@ public:
         // subnormal-to-normal carry. A second carry rounds up to infinity.
         std::uint64_t bits = (static_cast<std::uint64_t>(cut - kDoubleShift) << 52)
                              + mantissa;
-        if (negative) bits |= std::uint64_t{1} << 63;
-        double result;
-        std::memcpy(&result, &bits, sizeof(result));
-        return result;
+        return fromBits(bits | signBit(negative));
     }
 
 private:
     static constexpr std::int64_t radix = std::int64_t{1} << 32;
-    static constexpr double infinity = std::numeric_limits<double>::infinity();
     static constexpr std::uint64_t mask32 = 0xffffffffu;
+    static constexpr std::uint64_t kInfinityBits = std::uint64_t{0x7ff} << 52;
+
+    // Two sign flags record the infinities, and both together a NaN.
+    // Under -ffast-math the compiler assumes that no double is special and
+    // folds floating-point tests for it, so only integers decide here.
+    static constexpr int kPositive = 1;
+    static constexpr int kNegative = 2;
+
+    static double fromBits(std::uint64_t bits) noexcept {
+        double x;
+        std::memcpy(&x, &bits, sizeof(x));
+        return x;
+    }
+
+    static std::uint64_t signBit(bool negative) noexcept {
+        return static_cast<std::uint64_t>(negative) << 63;
+    }
+
+    std::uint64_t specialBits() const noexcept {
+        if (special_ == (kPositive | kNegative))
+            return kInfinityBits | (std::uint64_t{1} << 51);
+        return kInfinityBits | signBit(special_ == kNegative);
+    }
 
     // Read and write each digit once. The source and destination may
     // coincide. A negative carry rounds toward minus infinity.
@@ -228,7 +237,19 @@ private:
         }
 
         bool special() const noexcept { return lsb == 2046; }
+        bool nan() const noexcept {
+            return special() && (significand << 12) != 0;
+        }
     };
+
+    // A NaN factor, or zero times infinity, makes the term a NaN.
+    template <class... F>
+    void addSpecial(bool negative, const F&... f) noexcept {
+        if (((f.nan() || f.significand == 0) || ...))
+            special_ = kPositive | kNegative;
+        else
+            special_ |= negative ? kNegative : kPositive;
+    }
 
     static std::array<std::uint64_t, 2> multiply(std::uint64_t a, std::uint64_t b) noexcept {
 #if defined(__SIZEOF_INT128__)
@@ -263,7 +284,7 @@ private:
     }
 
     std::int64_t limb_[kLimbs]{};
-    double nonfinite_ = 0.0;
+    int special_ = 0;
     int pending_ = 0;
 };
 

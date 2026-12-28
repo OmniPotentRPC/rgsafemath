@@ -36,10 +36,12 @@ CMake exposes `rgsafemath::scalar` with `-DRGSAFEMATH_SCALAR_ONLY=ON`.
 
 The kernel reduces the argument against 128 table entries and rounds the
 final multiply-add once. An optional second argument supplies a function
-with the rounding of `std::fma`. Use round-to-nearest, gradual underflow and
-no floating-point reassociation. This path preserves a fixed evaluation
-order for numerical trajectories. Call `exp_certified` from
-`rgsafemath.hpp` when the calculation requires the certified exponential.
+with the rounding of `std::fma`. Use round-to-nearest and gradual underflow.
+This path preserves a fixed evaluation order for numerical trajectories,
+also when `-ffast-math` lets the compiler reassociate. Do not link with
+that flag, because it makes the processor flush subnormal numbers.
+Call `exp_certified` from `rgsafemath.hpp` when the calculation requires
+the certified exponential.
 
 The same scalar header provides `rgsafemath::square_over(x, weight)` for
 a weighted square. It evaluates `(x * x) / weight` when the square is

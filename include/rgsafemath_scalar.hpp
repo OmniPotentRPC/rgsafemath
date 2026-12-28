@@ -32,6 +32,8 @@
 #ifndef RGSAFEMATH_SCALAR_HPP
 #define RGSAFEMATH_SCALAR_HPP
 
+#include <math.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -61,7 +63,50 @@ static inline double round_barrier(double x) noexcept {
 #endif
 }
 
+// Keep a rounded intermediate in place when -ffast-math lets the compiler
+// treat floating-point addition and multiplication as associative. In a
+// strict build this is the plain value, and loops still vectorize.
+static inline double ordered(double x) noexcept {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_assoc_barrier)
+#define RGSAFEMATH_ASSOC_BARRIER
+#endif
+#endif
+#if defined(RGSAFEMATH_ASSOC_BARRIER)
+#undef RGSAFEMATH_ASSOC_BARRIER
+    return __builtin_assoc_barrier(x);
+#elif defined(__FAST_MATH__) || defined(__ASSOCIATIVE_MATH__)
+    return round_barrier(x);
+#else
+    return x;
+#endif
+}
+
+// Round a*b+c once. With -ffast-math and no such instruction in the target,
+// Clang splits std::fma into a product and a sum. Hide the library call there.
+static inline double fused(double a, double b, double c) noexcept {
+#if defined(__clang__) && defined(__FAST_MATH__) && defined(__x86_64__) && !defined(__FMA__)
+    double (*library)(double, double, double) = ::fma;
+    __asm__("" : "+r"(library));
+    return library(a, b, c);
+#else
+    return std::fma(a, b, c);
+#endif
+}
+
+// Add from left to right.
+template <class... Rest>
+static inline double ordered_sum(double a, double b, Rest... rest) noexcept {
+    const double s = ordered(a + b);
+    if constexpr (sizeof...(rest) == 0)
+        return s;
+    else
+        return ordered_sum(s, rest...);
+}
+
 namespace table_exp {
+inline constexpr std::uint64_t kInfinityBits = std::uint64_t{0x7ff} << 52;
+
 static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == sizeof(std::uint64_t),
               "table exponential requires IEEE binary64");
 
@@ -369,10 +414,10 @@ inline double rescale(double tmp, std::uint64_t sbits, std::uint64_t ki, Fma fma
     const double scale = as_f64(sbits + (1022ull << 52));
     double y = fma(scale, tmp, scale);
     if (y < 1.0) {
-        double lo = (scale - y) + round_barrier(scale * tmp);
-        const double hi = 1.0 + y;
-        lo = 1.0 - hi + y + lo;
-        y = (hi + lo) - 1.0;
+        double lo = ordered(ordered(scale - y) + round_barrier(scale * tmp));
+        const double hi = ordered(1.0 + y);
+        lo = ordered_sum(ordered(1.0 - hi), y, lo);
+        y = ordered(ordered(hi + lo) - 1.0);
         if (y == 0.0) return 0.0;
     }
     return 0x1p-1022 * y;
@@ -381,33 +426,37 @@ inline double rescale(double tmp, std::uint64_t sbits, std::uint64_t ki, Fma fma
 }  // namespace detail
 
 /// Table-based binary64 exponential for reproducible trajectories. Requires
-/// round-to-nearest, gradual underflow and no reassociation. The supplied
-/// function must round a*b+c once. Use exp_certified for the certified path.
+/// round-to-nearest and gradual underflow. The supplied function must
+/// round a*b+c once. Use exp_certified for the certified path.
 template <class Fma>
 inline double exp_table(double x, Fma fma) noexcept {
     using namespace detail::table_exp;
+    using detail::ordered;
+    using detail::ordered_sum;
     using detail::round_barrier;
-    constexpr double overflow = 7.09782712893383973096e+02;
+    constexpr std::uint64_t overflow = 0x40862e42fefa39ef;  // 709.782712893384
     constexpr double underflow = -7.45133219101941108420e+02;
     const double ax = std::abs(x);
     if (ax < 0x1p-54) return 1.0 + x;
-    if (!(x >= underflow && x <= overflow)) {
-        if (std::isnan(x)) return x + x;
-        return x > 0.0 ? std::numeric_limits<double>::infinity() : 0.0;
+    // Compare integers. Fast-math flags assume that x is finite.
+    if (as_u64(ax) > overflow) {
+        if (as_u64(ax) > kInfinityBits) return x + x;
+        if (as_u64(x) == as_u64(ax)) return as_f64(kInfinityBits);
+        if (as_u64(ax) == kInfinityBits || x < underflow) return 0.0;
     }
 
     // x = k log(2)/128 + r. Only the final scale operation may fuse.
-    const double shifted = round_barrier(kInvLn2N * x) + kShift;
+    const double shifted = ordered(round_barrier(kInvLn2N * x) + kShift);
     const std::uint64_t ki = as_u64(shifted);
-    const double kd = shifted - kShift;
-    const double r = (x + round_barrier(kd * kNegLn2hiN)) + round_barrier(kd * kNegLn2loN);
+    const double kd = ordered(shifted - kShift);
+    const double r = ordered_sum(x, round_barrier(kd * kNegLn2hiN), round_barrier(kd * kNegLn2loN));
     const std::uint64_t idx = 2 * (ki % kExpN);
     const std::uint64_t sbits = kExpTab[idx + 1] + (ki << (52 - kExpTableBits));
     const double tail = as_f64(kExpTab[idx]);
-    const double r2 = r * r;
-    const double p = round_barrier(r2 * (kC2 + round_barrier(r * kC3)));
-    const double q = round_barrier((r2 * r2) * (kC4 + round_barrier(r * kC5)));
-    const double tmp = tail + r + p + q;
+    const double r2 = ordered(r * r);
+    const double p = round_barrier(r2 * ordered(kC2 + round_barrier(r * kC3)));
+    const double q = round_barrier(ordered(r2 * r2) * ordered(kC4 + round_barrier(r * kC5)));
+    const double tmp = ordered_sum(tail, r, p, q);
     if (ax >= 512.0) return rescale(tmp, sbits, ki, fma);
     const double scale = as_f64(sbits);
     return fma(scale, tmp, scale);
@@ -415,7 +464,7 @@ inline double exp_table(double x, Fma fma) noexcept {
 
 /// Use the platform's single-rounding multiply-add for the scale step.
 inline double exp_table(double x) noexcept {
-    return exp_table(x, [](double a, double b, double c) { return std::fma(a, b, c); });
+    return exp_table(x, [](double a, double b, double c) { return detail::fused(a, b, c); });
 }
 
 /// @brief Evaluate x squared divided by weight without losing the square to range.
@@ -425,8 +474,9 @@ inline double exp_table(double x) noexcept {
 /// that range as well. Each operation rounds separately.
 inline double square_over(double x, double weight) noexcept {
     const double magnitude = std::abs(x);
-    if (magnitude < 0x1p-511 || magnitude >= 0x1p512) return (x / weight) * x;
-    return (x * x) / weight;
+    if (magnitude < 0x1p-511 || magnitude >= 0x1p512)
+        return detail::ordered(x / weight) * x;
+    return detail::ordered(x * x) / weight;
 }
 }  // namespace rgsafemath
 

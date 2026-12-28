@@ -4,6 +4,13 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- The C++ scalar headers return the same bits with `-ffast-math` as without it.
+  The exact sums lost NaNs and infinities, so a NaN from one rank could vanish from the total.
+  With GCC at `-O3`, a total beyond the range of binary64 could come back from `assignReduction` as `DBL_MAX` instead of infinity.
+  `exp_table` was wrong by about 0.2 percent, and with Clang `square_over` overflowed.
+- `certify_spd_solution_cm`, `rounded_spd_solve_cm` and `rounded_symmetric_eigen_cm` return `inconclusive` in a `-ffast-math` build, where the compiler may reorder their error bounds.
+
 ## [0.15.0] - 2026-12-28
 
 ### Added

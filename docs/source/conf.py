@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+# A rebuild finds a generated CITATION.cff beside this file as well.
+meerkat_repo_root = str(Path(__file__).resolve().parents[2])
+
 extensions = [
     "sphinxcontrib.bibtex",
     "sphinx_ookcite",

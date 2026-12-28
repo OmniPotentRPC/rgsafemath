@@ -1,7 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  version: '0.16.0',
+  version: '0.16.1',
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [
@@ -39,6 +39,18 @@ if get_option('build_tests')
     )
     test('scalar_' + fn, scalar_test)
   endforeach
+  if meson.get_compiler('cpp').get_id() in ['gcc', 'clang']
+    # Compile arguments only. Linking with the flag flushes subnormals.
+    foreach name, flag : {'strict': [], 'fast': '-ffast-math', 'unsafe': '-funsafe-math-optimizations'}
+      fast_math_test = executable(
+        'scalar_' + name + '_math_test',
+        files('tests/scalar_fast_math_test.cpp'),
+        cpp_args: ['-O3'] + flag,
+        dependencies: rgsafemath_scalar_dep,
+      )
+      test('scalar_' + name + '_math', fast_math_test)
+    endforeach
+  endif
 endif
 if get_option('scalar_only')
   subdir_done()
@@ -245,6 +257,16 @@ if get_option('build_tests')
     dependencies: [rgsafemath_dep],
   )
   test('rounded_eigen', rounded_eigen_test)
+
+  if cpp.get_id() in ['gcc', 'clang']
+    rounded_fast_math_test = executable(
+      'rounded_fast_math_test',
+      files('tests/rounded_fast_math_test.cpp'),
+      cpp_args: ['-O3', '-ffast-math'],
+      dependencies: [rgsafemath_dep],
+    )
+    test('rounded_fast_math', rounded_fast_math_test)
+  endif
 
   if host_machine.cpu_family() == 'x86_64' and cpp.get_id() in ['gcc', 'clang']
     linkage_wide = static_library(

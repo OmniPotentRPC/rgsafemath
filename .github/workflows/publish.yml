@@ -1,7 +1,7 @@
 name: Publish Crates
 
 # crates.io trusts this file by its name. The release workflow, pypi.yml, starts it once
-# every artifact of the tag has been built and tested.
+# PyPI has the wheels of the tag.
 on:
   workflow_dispatch:
     inputs:

@@ -4,6 +4,18 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-28
+
+### Fixed
+- The C++ scalar headers return the same bits with `-ffast-math` as without it.
+  The exact sums lost NaNs and infinities, so a NaN from one rank could vanish from the total.
+  With GCC at `-O3`, a total beyond the range of binary64 could come back from `assignReduction` as `DBL_MAX` instead of infinity.
+  `exp_table` was wrong by about 0.2 percent, and with Clang `square_over` overflowed.
+- `repro_dot` returns NaN for a NaN among its inputs in a `-ffast-math` build.
+- `repro_dot`, `try_certified_dot`, `exp_table`, `log_table`, `log1p_table` and `square_over` return the same bits with `-funsafe-math-optimizations` alone.
+  There the compiler dropped rounding errors, and the certified dot product accepted wrong values.
+- `certify_spd_solution_cm`, `rounded_spd_solve_cm` and `rounded_symmetric_eigen_cm` return `inconclusive` in a `-ffast-math` build, where the compiler may reorder their error bounds.
+
 ## [0.16.0] - 2026-12-28
 
 ### Added

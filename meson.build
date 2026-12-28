@@ -23,6 +23,11 @@ rgsafemath_scalar_dep = declare_dependency(
 meson.override_dependency('rgsafemath_scalar', rgsafemath_scalar_dep)
 if not meson.is_subproject()
   install_headers(rgsafemath_scalar_headers)
+  pkg = import('pkgconfig')
+  pkg.generate(
+    name: 'rgsafemath_scalar',
+    description: 'Header-only binary64 kernels and exact accumulators',
+  )
 endif
 if get_option('build_tests')
   foreach fn : ['exp', 'log', 'exact', 'ratio']
@@ -119,11 +124,12 @@ rgsafemath_built_h = custom_target(
 )
 
 inc = rgsafemath_scalar_inc
+system_deps = [m_dep, thread_dep, dl_dep] + win_deps
 rgsafemath_dep = declare_dependency(
   include_directories: inc,
   link_args: [rgsafemath_lib.full_path()],
   sources: rgsafemath_built_h,
-  dependencies: [m_dep, thread_dep, dl_dep] + win_deps,
+  dependencies: system_deps,
   version: meson.project_version(),
 )
 meson.override_dependency('rgsafemath', rgsafemath_dep)
@@ -138,6 +144,13 @@ rgsafemath_api_headers = files(
 )
 rgsafemath_cpp_headers = rgsafemath_scalar_headers + rgsafemath_api_headers
 if do_install
+  # The package installs a static library. Its system dependencies
+  # belong on the link line even without pkg-config --static.
+  pkg.generate(
+    name: 'rgsafemath',
+    description: 'Certified binary64 arithmetic and reproducible reductions',
+    libraries: [rgsafemath_lib] + system_deps,
+  )
   install_headers(
     rgsafemath_api_headers,
     'include/rgsafemath_dlpack.h',

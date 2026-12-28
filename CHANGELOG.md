@@ -4,7 +4,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-28
+
 ### Added
+- The C++17 scalar headers provide `exp_table`, `log_table` and `log1p_table` with fixed evaluation order and no Rust runtime.
 - Installed CMake targets and pkg-config files expose the scalar headers and the full library. Examples under `tests/installed` build against a relocated prefix.
 - The C++20 headers `rgsafemath_solve.hpp` and `rgsafemath_eigensystem.hpp` certify binary64 rounding of positive definite solves and isolated symmetric eigenpairs from host or device solvers.
 - `rgsafemath::square_over(x, weight)` keeps a finite weighted square when squaring first would overflow or underflow.
@@ -14,6 +17,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 - Eigenpair refinement keeps the exact residual across corrections and applies the matrix only to the new vector.
 
 ### Fixed
+- Statistical test inputs use identical arguments on systems with different math libraries.
 - Eigenpair verification rejects overlapping arrays and incomplete, repeated or out-of-range column visits before writing any output.
 - Meson and CMake keep the localized Rust archive unchanged on a rebuild with identical object code.
 

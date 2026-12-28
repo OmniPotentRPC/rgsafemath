@@ -173,8 +173,10 @@ and link `rgsafemath::scalar`. For Meson, add the installed
 Use `dependency('rgsafemath')` for the archive or
 `dependency('rgsafemath_scalar')` for headers alone. Set
 `-Dpkgconfig.relocatable=true` when configuring a Meson installation that
-will move to a new prefix. The [installed examples](tests/installed)
-build and run one program for each interface.
+will move to a new prefix. The [CMake example](tests/installed/CMakeLists.txt)
+and [Meson example](tests/installed/meson.build) each build and run the
+exact sum, rounded solve and rounded eigenpair tests against the installed
+package.
 
 Fortran consumers can embed the Meson subproject with `-Dwith_par=false` and depend on `rgsafemath_dep` and `rgsafemath_f90_dep`.
 

@@ -202,6 +202,7 @@ inline constexpr LogCenter centers[] = {
 static_assert(sizeof(centers) / sizeof(centers[0]) == 128);
 
 inline double near_one(double r) noexcept {
+    RGSAFEMATH_KEEP_ORDER
     // Split r to keep the low part of r - r^2/2 as the result approaches zero.
     const auto& b = near_poly;
     const double r2 = round_barrier(r * r);
@@ -227,6 +228,7 @@ inline double near_one(double r) noexcept {
 // For log1p, correction carries the rounding error in 1 + x divided by
 // that sum. Add it to the low part before the final rounding.
 inline double positive(double x, double correction) noexcept {
+    RGSAFEMATH_KEEP_ORDER
     // Normalize x = 2^k z with 11/16 <= z < 11/8. Decode a signed
     // exponent explicitly to avoid shifting a negative signed integer.
     std::uint64_t bits = detail::table_exp::as_u64(x);
@@ -254,6 +256,7 @@ inline double positive(double x, double correction) noexcept {
 /// Natural logarithm paired with exp_table. The same binary64 rounding
 /// assumptions apply. The table polynomial is independent of host libm.
 inline double log_table(double x) noexcept {
+    RGSAFEMATH_KEEP_ORDER
     using namespace detail::table_exp;
     if (x >= 1.0 - 0x1p-4 && x < 1.0 + 0x1.09p-4)
         return detail::table_log::near_one(x - 1.0);
@@ -270,6 +273,7 @@ inline double log_table(double x) noexcept {
 
 /// Evaluate log(1 + x) without losing increments below the spacing at one.
 inline double log1p_table(double x) noexcept {
+    RGSAFEMATH_KEEP_ORDER
     using namespace detail::table_exp;
     if (std::abs(x) < 0x1p-54) return x;
     if (x >= -0x1p-4 && x < 0x1.09p-4)

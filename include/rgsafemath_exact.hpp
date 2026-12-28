@@ -365,18 +365,29 @@ inline bool dot_operand(double x) noexcept {
         return true;
     }
 
-    // At most 2n + 9 additions feed either the correction or its absolute
-    // bound. The extra absolute values on merging lanes only widen it.
-    // With u = 2^-53 and m = 2n + 9, m*u/(1-2*m*u) < 4*(n+5)*u.
-    const double infinity = std::numeric_limits<double>::infinity();
-    const double bound = std::nextafter(
-        (static_cast<double>(n + 5) * 0x1p-51) * first.magnitude, infinity);
+    // At most m = 2n + 9 additions feed the correction or its absolute
+    // bound. For u = 2^-53 and n < 2^31, m*u/(1-2*m*u) is less than
+    // 4*(n+5)*u even if the final multiplication rounds down by u.
+    const double bound = (static_cast<double>(n + 5) * 0x1p-51) * first.magnitude;
     const double rounded = first.sum + first.correction;
+    if (rounded == 0.0) return false;
     const double error = detail::dot_sum_error(first.sum, first.correction, rounded);
-    const double down = rounded - std::nextafter(rounded, -infinity);
-    const double up = std::nextafter(rounded, infinity) - rounded;
-    if (std::nextafter(error - bound, -infinity) > -0.5 * down &&
-        std::nextafter(error + bound, infinity) < 0.5 * up) {
+
+    // The nonzero candidates are normal multiples of 2^-904, so the
+    // half-spacings are normal too. At a power of two the spacing toward
+    // zero halves. Strict comparisons with these representable bounds
+    // cannot accept a midpoint, even when error +/- bound rounds.
+    std::uint64_t bits;
+    std::memcpy(&bits, &rounded, sizeof(bits));
+    constexpr auto unit = UINT64_C(1) << 52;
+    const auto exponent = bits & (UINT64_C(0x7ff) << 52);
+    const auto radius_bits = exponent - 53 * unit;
+    double radius;
+    std::memcpy(&radius, &radius_bits, sizeof(radius));
+    const double inner = (bits & (unit - 1)) == 0 ? 0.5 * radius : radius;
+    const double down = rounded > 0.0 ? inner : radius;
+    const double up = rounded > 0.0 ? radius : inner;
+    if (error - bound > -down && error + bound < up) {
         result = rounded;
         return true;
     }

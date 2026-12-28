@@ -52,6 +52,17 @@ int certified_dots() {
     CHECK(!accepted && result == -123.0);
     CHECK(try_certified_dot(nullptr, nullptr, 0, result) && result == 0.0);
 
+    // At either sign of a power of two, the inner midpoint is closer.
+    for (double sign : {-1.0, 1.0}) {
+        const double unit[] = {sign, -sign, sign};
+        const double inner[] = {1.0, 0x1p-54, 0.0};
+        const double outer[] = {1.0, 0.0, 0x1p-53};
+        CHECK(!try_certified_dot(unit, inner, 3, result));
+        CHECK(!try_certified_dot(unit, outer, 3, result));
+        CHECK(repro_dot(unit, inner, 3) == sign);
+        CHECK(repro_dot(unit, outer, 3) == sign);
+    }
+
     // Every prefix exercises a different lane boundary or remainder.
     std::array<double, 261> x{}, y{};
     rgsafemath::ExactAccumulator<2> exact;

@@ -19,14 +19,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+if __package__:
+    from . import native_build as native
+else:
+    import native_build as native
+
+ROOT, CU, STATIC = native.ROOT, native.CU, native.STATIC
+run = native.run
 CPP = ROOT / "integrations" / "torch_stable" / "rgsafemath_stable.cpp"
-CU = ROOT / "integrations" / "gpu_ozaki" / "rgsafemath_cuda_ops.cu"
 OUT_DIR = ROOT / "build" / "stable"
 SO = OUT_DIR / "librgsafemath_stable.so"
 CUDA_OBJ = OUT_DIR / "rgsafemath_cuda_ops.o"
 REPORT = OUT_DIR / "build-report.json"
-STATIC = ROOT / "target" / "release" / "librgsafemath.a"
 
 # Substrings that must appear in the torch 2.16 headers this file includes.
 HEADER_NEEDLES: dict[str, tuple[str, ...]] = {
@@ -65,11 +69,6 @@ CUDA_SYMBOLS = (
     "rgsafemath_cuda_erfcx_f64",
     "rgsafemath_cuda_erfcx_deriv_f64",
 )
-
-
-def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
-    print("+", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=cwd, env=env, check=True)
 
 
 def nm_defined(path: Path) -> set[str]:
@@ -122,28 +121,16 @@ def preflight(include: Path, torch_lib: Path, link_cuda: bool) -> None:
         raise SystemExit("stable ABI preflight failed:\n" + "\n".join(missing))
 
 
-def find_nvcc() -> Path | None:
-    env = os.environ.get("RGSAFEMATH_NVCC")
-    if env and Path(env).is_file():
-        return Path(env)
-    found = shutil.which("nvcc")
-    if found:
-        return Path(found)
-    default = Path("/usr/local/cuda/bin/nvcc")
-    if default.is_file():
-        return default
-    return None
-
-
 def cuda_runtime_include() -> Path | None:
     try:
         import nvidia.cuda_runtime as runtime
     except ImportError:
         runtime = None
     if runtime is not None:
-        include = Path(runtime.__file__).resolve().parent / "include"
-        if (include / "cuda_runtime.h").is_file():
-            return include
+        for directory in runtime.__path__:
+            include = Path(directory) / "include"
+            if (include / "cuda_runtime.h").is_file():
+                return include
     for key in ("CUDA_HOME", "CUDA_PATH"):
         root = os.environ.get(key)
         if root and (Path(root) / "include" / "cuda_runtime.h").is_file():
@@ -159,8 +146,9 @@ def find_libcudart() -> Path | None:
     except ImportError:
         nvidia = None
     if nvidia is not None:
-        root = Path(nvidia.__file__).resolve().parent
-        candidates.extend(path for path in root.rglob("libcudart.so*") if path.is_file())
+        for directory in nvidia.__path__:
+            root = Path(directory)
+            candidates.extend(path for path in root.rglob("libcudart.so*") if path.is_file())
     torch_lib = Path(__import__("torch").__file__).resolve().parent / "lib"
     candidates.extend(path for path in torch_lib.glob("libcudart.so*") if path.is_file())
     if not candidates:
@@ -171,35 +159,9 @@ def find_libcudart() -> Path | None:
     return candidates[0]
 
 
-def ensure_staticlib(force: bool) -> Path:
-    if STATIC.is_file() and not force:
-        return STATIC
-    env = os.environ.copy()
-    env.setdefault("RUSTFLAGS", "-C relocation-model=pic")
-    run(
-        ["cargo", "build", "--release", "-p", "rgsafemath-capi"],
-        cwd=ROOT,
-        env=env,
-    )
-    if not STATIC.is_file():
-        raise SystemExit(f"missing {STATIC}")
-    return STATIC
-
-
-def rebuild_staticlib_pic() -> None:
-    env = os.environ.copy()
-    flags = env.get("RUSTFLAGS", "")
-    if "-C relocation-model=pic" not in flags:
-        env["RUSTFLAGS"] = (flags + " -C relocation-model=pic").strip()
-    run(
-        ["cargo", "build", "--release", "-p", "rgsafemath-capi"],
-        cwd=ROOT,
-        env=env,
-    )
-
-
 def nvcc_command(nvcc: Path, *, both_archs: bool) -> list[str]:
-    include = cuda_runtime_include()
+    toolkit = native.cuda_toolkit(nvcc)
+    include = toolkit[0] if toolkit else cuda_runtime_include()
     if include is None:
         raise SystemExit("nvcc is available but cuda_runtime.h was not found")
     nvcc_include = nvcc.resolve().parents[1] / "include"
@@ -323,11 +285,12 @@ def main() -> None:
 
     include = Path(torch.__file__).resolve().parent / "include"
     torch_lib = Path(torch.__file__).resolve().parent / "lib"
-    nvcc = find_nvcc()
+    nvcc = native.find_nvcc()
     preflight(include, torch_lib, link_cuda=nvcc is not None)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    inputs = [CPP, Path(__file__), STATIC]
+    staticlib = native.build_staticlib()
+    inputs = [CPP, Path(__file__), Path(native.__file__), STATIC]
     if nvcc is not None:
         inputs.append(CU)
     if (
@@ -348,14 +311,14 @@ def main() -> None:
     cxx = shutil.which("g++")
     if cxx is None:
         raise SystemExit("g++ is required to build librgsafemath_stable.so")
-    staticlib = ensure_staticlib(force=False)
     cuda_cmd: list[str] | None = None
     cuda_obj: Path | None = None
     if nvcc is not None:
         cuda_cmd = compile_cuda(nvcc)
         cuda_obj = CUDA_OBJ
     if cuda_obj is not None:
-        cudart = find_libcudart()
+        toolkit = native.cuda_toolkit(nvcc)
+        cudart = toolkit[1] if toolkit else find_libcudart()
         if cudart is None:
             raise SystemExit(f"CUDA object {cuda_obj} is built but libcudart was not found")
     else:
@@ -374,7 +337,7 @@ def main() -> None:
         run(cmd)
     except subprocess.CalledProcessError:
         print("link failed; rebuilding librgsafemath.a with -C relocation-model=pic", flush=True)
-        rebuild_staticlib_pic()
+        native.build_staticlib()
         try:
             run(cmd)
         except subprocess.CalledProcessError:

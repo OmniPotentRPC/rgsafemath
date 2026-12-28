@@ -169,6 +169,8 @@ jobs:
           cmake -S . -B build-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_Fortran_COMPILER=gfortran-15
           cmake --build build-cmake
           ctest --test-dir build-cmake --output-on-failure --no-tests=error
+          # Print the values that each set of compiler flags gives on this CPU.
+          ctest --test-dir build-cmake --verbose --no-tests=error -R '^scalar_(strict|fast)_math_test$'
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: ${{ !cancelled() && runner.os == 'macOS' }}
       - name: Python tests, and the ordered wire between C and Python

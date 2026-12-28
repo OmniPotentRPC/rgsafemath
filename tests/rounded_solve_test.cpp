@@ -43,32 +43,34 @@ int main() {
 
     // Matrix inspection and residuals can use a caller-owned team. A
     // partial sweep must never publish its answer or feed another solve.
-    for (const int fault : {0, 1, 2, 3, 4}) {
-        int solves = 0;
-        auto solve = [&](std::span<double> x) {
-            ++solves;
-            for (std::size_t j = 0; j < x.size(); j += 2) {
-                const double u = x[j], v = x[j + 1];
-                x[j] = (3.0 * u - v) / 11.0;
-                x[j + 1] = (4.0 * v - u) / 11.0;
-            }
-            return true;
-        };
-        auto rows = [&](std::size_t n, auto work) {
-            for (std::size_t i = n; i-- > 0;) {
-                if (solves && fault == 1 && i == 0) continue;
-                if (solves && fault == 4) std::fesetround(FE_DOWNWARD);
-                work(i);
-                if (solves && fault == 4) std::fesetround(FE_TONEAREST);
-            }
-            if (solves && fault == 2) work(0);
-            if (solves && fault == 3) work(n);
-        };
-        auto result = b;
-        const auto status = rounded_spd_solve_cm(a, 2, result, result, solve, rows);
-        CHECK(status == (fault ? inconclusive : certified));
-        CHECK(solves == 2);
-        CHECK(result == (fault ? b : expected));
+    for (const int sweep : {1, 2}) {
+        for (const int fault : {0, 1, 2, 3, 4}) {
+            int solves = 0;
+            auto solve = [&](std::span<double> x) {
+                ++solves;
+                for (std::size_t j = 0; j < x.size(); j += 2) {
+                    const double u = x[j], v = x[j + 1];
+                    x[j] = (3.0 * u - v) / 11.0;
+                    x[j + 1] = (4.0 * v - u) / 11.0;
+                }
+                return true;
+            };
+            auto rows = [&](std::size_t n, auto work) {
+                for (std::size_t i = n; i-- > 0;) {
+                    if (solves == sweep && fault == 1 && i == 0) continue;
+                    if (solves == sweep && fault == 4) std::fesetround(FE_DOWNWARD);
+                    work(i);
+                    if (solves == sweep && fault == 4) std::fesetround(FE_TONEAREST);
+                }
+                if (solves == sweep && fault == 2) work(0);
+                if (solves == sweep && fault == 3) work(n);
+            };
+            auto result = b;
+            const auto status = rounded_spd_solve_cm(a, 2, result, result, solve, rows);
+            CHECK(status == (fault ? inconclusive : certified));
+            CHECK(solves == (fault ? sweep : 2));
+            CHECK(result == (fault ? b : expected));
+        }
     }
     {
         auto result = b;
@@ -100,6 +102,24 @@ int main() {
         };
         CHECK(rounded_spd_solve_cm(three, 2, rhs, out, stalled) == inconclusive);
         CHECK(out == exact);
+    }
+
+    // A wide batch exceeds the residual cache. Replaying each component
+    // must handle the same cancellation, corrections and in-place output.
+    {
+        constexpr Four three = {3, 0, 0, 3};
+        std::vector<double> many(8192, 1.0);
+        for (std::size_t i = 1; i < many.size(); i += 2) many[i] = -1.0;
+        int calls = 0;
+        auto biased = [&](std::span<double> x) {
+            ++calls;
+            for (double& value : x) value = (1.0 - 0x1p-12) * value / 3.0;
+            return true;
+        };
+        CHECK(rounded_spd_solve_cm(three, 2, many, many, biased) == certified);
+        CHECK(calls > 2);
+        for (std::size_t i = 0; i < many.size(); ++i)
+            CHECK(many[i] == (i % 2 ? -1.0 : 1.0) / 3.0);
     }
 
     // Both halfway parities. The two-term point is an exact solution.

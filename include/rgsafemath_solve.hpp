@@ -112,8 +112,8 @@ inline double required_floor(double norm, double margin) {
 // triangle. A positive row slack implies a lower bound on invertibility.
 template<class Rows>
 SolveStatus inspect(std::span<const double> a, std::size_t n,
-                           std::span<const double> b, std::span<double> result,
-                           double& dominance, Rows& rows) {
+                    std::span<const double> b, std::span<double> result,
+                    double& dominance, Rows& rows) {
     if (n == 0 || a.size() / n != n || a.size() % n || b.empty() ||
         b.size() % n || result.size() != b.size() || !finite(b))
         return SolveStatus::invalid_input;
@@ -150,28 +150,35 @@ template<class Rows>
 Assessment check_solution(std::span<const double> a, std::size_t n,
                           std::span<const double> b, Terms terms,
                           std::span<double> result, double dominance,
-                          std::span<double> next, Rows& rows) {
+                          std::span<double> next, Rows& rows,
+                          std::span<ExactAccumulator<2>> history = {}) {
     if (!environment_ok()) return {};
     struct Cell { double magnitude, margin; };
-    std::vector<Cell> cells(b.size());
-    std::vector<double> rounded(b.size());
+    const bool first = terms.size() == 1;
+    std::vector<Cell> cells(first ? 0 : b.size());
+    std::vector<double> rounded(cells.size());
     const bool complete = checked_tasks(n, rows, [&](std::size_t i) {
         const double* row = a.data() + i * n;
         for (std::size_t k = i; k < b.size(); k += n) {
+            // Adding just the newest product to the exact residual gives
+            // B - A(H + L + ...). Only the solver sees a rounded residual.
+            ExactAccumulator<2> scratch;
+            auto& residual = history.empty() ? scratch : history[k];
+            if (first || history.empty()) residual.add(b[k]);
+            for (auto term : history.empty() ? terms : terms.last(1)) {
+                const double* x = term.data() + (k - i);
+                for (std::size_t j = 0; j < n; ++j)
+                    residual.addProduct(-row[j], x[j]);
+            }
+            const double value = residual.value();
+            if (!std::isfinite(value)) return false;
+            if (!next.empty()) next[k] = value;
+            if (first) continue;
+
             ExactAccumulator<1> point;
             for (auto term : terms) point.add(term[k]);
             rounded[k] = point.value();
             if (!std::isfinite(rounded[k])) return false;
-
-            // Keep each product residual until every correction has
-            // contributed. The symmetric matrix stores this row contiguously.
-            ExactAccumulator<2> residual;
-            residual.add(b[k]);
-            for (auto term : terms)
-                for (std::size_t j = 0; j < n; ++j)
-                    residual.addProduct(-row[j], term[k - i + j]);
-            const double value = residual.value();
-            if (!next.empty()) next[k] = value;
             cells[k] = {magnitude_bound(residual, value),
                         twice_margin(terms, k, rounded[k])};
             if (!std::isfinite(cells[k].magnitude)) return false;
@@ -179,6 +186,7 @@ Assessment check_solution(std::span<const double> a, std::size_t n,
         return true;
     });
     if (!complete) return {};
+    if (first) return {SolveStatus::inconclusive, true};
 
     double required_inf = 0.0, required_two = 0.0;
     for (std::size_t col = 0; col < b.size(); col += n) {
@@ -252,6 +260,10 @@ SolveStatus rounded_spd_solve_cm(std::span<const double> a, std::size_t n,
     constexpr std::size_t limit = 6;
     std::array<std::vector<double>, limit> data;
     std::array<std::span<const double>, limit> terms;
+    // Keep the cache bounded even for a dense inverse. For wider batches
+    // the same accumulator replays all terms one component at a time.
+    constexpr std::size_t capacity = (8u << 20) / sizeof(ExactAccumulator<2>);
+    std::vector<ExactAccumulator<2>> history(b.size() <= capacity ? b.size() : 0);
     data[0].assign(b.begin(), b.end());
     for (std::size_t k = 0; k < limit; ++k) {
         if (!solve(std::span<double>(data[k])) || !solve_detail::finite(data[k]))
@@ -263,19 +275,13 @@ SolveStatus rounded_spd_solve_cm(std::span<const double> a, std::size_t n,
             data[k + 1].resize(b.size());
             next = data[k + 1];
         }
-        if (k == 0) {
-            if (rgsafemath_gemm_exact_residual_cm(
-                    a.data(), terms[0].data(), b.data(), n, n, b.size() / n,
-                    next.data()) != RGSAFEMATH_OK || !solve_detail::finite(next))
-                return SolveStatus::inconclusive;
-        } else {
-            const auto check = solve_detail::check_solution(
-                a, n, b, solve_detail::Terms(terms).first(k + 1), result,
-                dominance, next, rows);
-            if (!check.can_refine || !solve_detail::finite(next) ||
-                std::none_of(next.begin(), next.end(), [](double v) { return v != 0; }))
-                return check.status;
-        }
+        const auto check = solve_detail::check_solution(
+            a, n, b, solve_detail::Terms(terms).first(k + 1), result,
+            dominance, next, rows, history);
+        if (!check.can_refine ||
+            (k != 0 && std::none_of(next.begin(), next.end(),
+                                     [](double v) { return v != 0; })))
+            return check.status;
     }
     return SolveStatus::inconclusive;
 }

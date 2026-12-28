@@ -753,7 +753,10 @@ and device errors and synchronizes before returning. A failed call returns
 residual =B - A H= and solves again for a correction =L=.
 If the bound is inconclusive the solver can use up to four more corrections,
 retaining every term to compute the residual and the final rounding.
-Each correction uses the same factor.
+Each correction uses the same factor. The host keeps the exact residual
+between solves when its accumulators fit in 8 MiB. For a wider batch it
+recomputes each component from the saved terms. Both paths round once
+when passing the residual to the solver.
 
 A caller with a worker pool can pass a final argument =rows(count, work)=.
 It must call =work(i)= once for each row from zero through =count - 1=

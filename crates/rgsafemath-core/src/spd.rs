@@ -444,17 +444,41 @@ fn completes_below(m: &mut [f64], n: usize, shift: f64) -> bool {
     }
     c *= 1.0 + 2.0 * (n + 8) as f64 * u;
     for j in 0..n {
-        let (done, rest) = m.split_at_mut(j * n);
-        let column = &mut rest[j..n];
-        column[0] = (column[0] - c).next_down();
-        for (t, s) in column[1..].iter_mut().zip(&scale[j + 1..]) {
+        let col = &mut m[j * n..(j + 1) * n];
+        col[j] = (col[j] - c).next_down();
+        for (t, s) in col[j + 1..].iter_mut().zip(&scale[j + 1..]) {
             *t *= pow2_normal(scale[j] + s);
         }
-        for k in 0..j {
-            let factor = &done[k * n + j..(k + 1) * n];
-            let l_jk = factor[0];
-            for (t, l_ik) in column.iter_mut().zip(factor) {
-                *t -= l_ik * l_jk;
+    }
+    proof_cholesky(m, n)
+}
+
+// Complete one panel, then use it while it is still in cache. For every
+// entry the k loop still subtracts one rounded product at a time in
+// ascending order. The error bound above uses that order.
+fn proof_cholesky(m: &mut [f64], n: usize) -> bool {
+    const PANEL: usize = 32;
+    for start in (0..n).step_by(PANEL) {
+        let end = (start + PANEL).min(n);
+        if !factor_panel(m, n, start, end) {
+            return false;
+        }
+        if end < n {
+            let (done, trailing) = m.split_at_mut(end * n);
+            update_trailing(&done[start * n..], trailing, n, end);
+        }
+    }
+    true
+}
+
+fn factor_panel(m: &mut [f64], n: usize, start: usize, end: usize) -> bool {
+    for j in start..end {
+        let (done, rest) = m.split_at_mut(j * n);
+        let column = &mut rest[j..n];
+        for source in done[start * n..].chunks_exact(n) {
+            let mult = source[j];
+            for (t, x) in column.iter_mut().zip(&source[j..]) {
+                *t -= x * mult;
             }
         }
         let pivot = column[0];
@@ -468,6 +492,63 @@ fn completes_below(m: &mut [f64], n: usize, shift: f64) -> bool {
         }
     }
     true
+}
+
+fn update_trailing(panel: &[f64], trailing: &mut [f64], n: usize, start: usize) {
+    #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        #[target_feature(enable = "avx2")]
+        fn avx2(panel: &[f64], trailing: &mut [f64], n: usize, start: usize) {
+            update_tiles(panel, trailing, n, start);
+        }
+        if crate::eft::isa_flags().avx2 {
+            // Safety: the running CPU and OS support AVX2.
+            return unsafe { avx2(panel, trailing, n, start) };
+        }
+    }
+    update_tiles(panel, trailing, n, start);
+}
+
+// Four consecutive columns share the same eight input rows. Only the
+// rectangle below the diagonal block admits full tiles. The two strips
+// and a short last group use the same subtraction on individual entries.
+#[inline(always)]
+fn update_tiles(panel: &[f64], trailing: &mut [f64], n: usize, start: usize) {
+    const COLS: usize = 4;
+    const ROWS: usize = 8;
+    for (group, dst) in trailing.chunks_mut(COLS * n).enumerate() {
+        let j = start + group * COLS;
+        let first = (j + COLS).min(n);
+        let last = first + (n - first) / ROWS * ROWS;
+        for (k, col) in dst.chunks_exact_mut(n).enumerate() {
+            for source in panel.chunks_exact(n) {
+                let mult = source[j + k];
+                for i in j + k..first {
+                    col[i] -= source[i] * mult;
+                }
+                for i in last..n {
+                    col[i] -= source[i] * mult;
+                }
+            }
+        }
+        for r in (first..last).step_by(ROWS) {
+            let mut tile = [[0.0; ROWS]; COLS];
+            for (buf, col) in tile.iter_mut().zip(dst.chunks_exact(n)) {
+                buf.copy_from_slice(&col[r..r + ROWS]);
+            }
+            for source in panel.chunks_exact(n) {
+                let rows = &source[r..r + ROWS];
+                for (buf, &mult) in tile.iter_mut().zip(&source[j..first]) {
+                    for (entry, x) in buf.iter_mut().zip(rows) {
+                        *entry -= x * mult;
+                    }
+                }
+            }
+            for (buf, col) in tile.iter().zip(dst.chunks_exact_mut(n)) {
+                col[r..r + ROWS].copy_from_slice(buf);
+            }
+        }
+    }
 }
 
 /// Moves the lower triangle of a matrix of order `n` to where the storage by columns has it.
@@ -502,5 +583,36 @@ fn all_finite(x: &[f64]) -> Result<(), SpdFactorError> {
     match x.iter().position(|v| !v.is_finite()) {
         Some(index) => Err(SpdFactorError::NonFinite { index }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_panels_keep_every_factor_bit() {
+        let mut state = 0x1563_a029_c19b_27f5_u64;
+        for n in [1, 31, 32, 33, 35, 36, 43, 44, 45, 63, 64, 65, 97, 129, 257] {
+            let mut a = vec![f64::NAN; n * n];
+            for j in 0..n {
+                a[j * n + j] = 1.25;
+                for i in j + 1..n {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    a[j * n + i] = ((state as i64) as f64) / (n as f64 * (1_u64 << 63) as f64);
+                }
+            }
+            let mut reference = a.clone();
+            assert!(factor_panel(&mut reference, n, 0, n));
+            let mut blocked = a.clone();
+            assert!(proof_cholesky(&mut blocked, n));
+            for (got, want) in blocked.iter().zip(&reference) {
+                assert_eq!(got.to_bits(), want.to_bits(), "n = {n}");
+            }
+            a[n * n - 1] = 0.0;
+            assert!(!proof_cholesky(&mut a, n));
+        }
     }
 }

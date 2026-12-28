@@ -6,30 +6,58 @@ The parent pytest process has already imported the Python custom ops.
 
 from __future__ import annotations
 
+import json
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
+from aoti_support import Operator, check_package
+from aoti_support import assert_same_bits as _bits
 
 import rgsafemath as sm
 from rgsafemath import torch_ops
-
-
-def _bits(got: torch.Tensor, ref: torch.Tensor) -> None:
-    assert got.dtype == ref.dtype, (got.dtype, ref.dtype)
-    assert got.shape == ref.shape, (got.shape, ref.shape)
-    left = got.detach().contiguous().view(torch.int64).reshape(-1)
-    right = ref.detach().contiguous().view(torch.int64).reshape(-1)
-    assert torch.equal(left, right)
 
 
 def _f64(values: list[float]) -> torch.Tensor:
     return torch.tensor(values, dtype=torch.float64)
 
 
-def check_eager() -> None:
+def check_linked_kernels() -> None:
+    """Match the loaded library to its build and call its registered operators."""
     assert torch_ops.stable_library_loaded()
-    assert torch_ops.stable_cuda_compiled() is False
+    library = torch_ops.stable_library_path()
+    assert library is not None
+    report = json.loads(Path(library).with_name("build-report.json").read_text(encoding="utf-8"))
+    assert report["cuda_linked"] is report["cuda_object_compiled"]
+    assert torch_ops.stable_cuda_compiled() is report["cuda_linked"]
+    if report["cuda_linked"]:
+        assert len(report["cuda_symbols"]) == 6
+        assert torch.cuda.is_available()
+        ops = torch.ops.rgsafemath
+        x = _f64([1.0e16, 1.0, -1.0e16, 2.0])
+        y = _f64([1.0, 2.0, 1.0, 0.5])
+        z = _f64([0.0, -0.0])
+        cases = (
+            (ops.repro_sum, (x,)),
+            (ops.sum2, (x,)),
+            (ops.repro_dot, (x, y)),
+            (ops.dot2, (x, y)),
+            (ops.erfcx, (z,)),
+            (ops.erfcx_deriv, (z, ops.erfcx(z))),
+        )
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            results = [op(*(v.to("cuda") for v in args)) for op, args in cases]
+        stream.synchronize()
+        for (op, args), result in zip(cases, results, strict=True):
+            assert result.is_cuda
+            _bits(result.cpu(), op(*args))
+        print("stable-abi CUDA operators ok")
+
+
+def check_eager() -> None:
     cancel = _f64([1.0e16, 1.0, -1.0e16, 2.0])
     summed = torch_ops.repro_sum(cancel)
     assert summed.dtype == torch.float64
@@ -79,9 +107,7 @@ def check_eager() -> None:
     ref_d = torch.from_numpy(sm.erfcx_deriv_slice(x.numpy(), y.detach().numpy()))
     _bits(deriv, ref_d)
     z = _f64([0.0, 0.5, 1.0])
-    lambert = torch.tensor(
-        [sm.lambert_w0_certified(float(v)) for v in z], dtype=torch.float64
-    )
+    lambert = torch.tensor([sm.lambert_w0_certified(float(v)) for v in z], dtype=torch.float64)
     _bits(torch_ops.lambert_w0(z), lambert)
     lse = _f64([1.0, 2.0, 3.0])
     assert float(torch_ops.log_sum_exp(lse)) == float(sm.log_sum_exp_certified(lse.numpy()))
@@ -148,7 +174,7 @@ def check_func() -> None:
     assert torch.equal(live.grad, right.conj())
 
 
-def check_aoti() -> None:
+def check_aoti(directory: str) -> None:
     cases = {
         "sum2": (lambda x: torch_ops.sum2(x), (_f64([1.0e16, 1.0, -1.0e16, 2.0]),)),
         "repro_sum": (lambda x: torch_ops.repro_sum(x), (_f64([1.0e16, 1.0, -1.0e16, 2.0]),)),
@@ -183,44 +209,27 @@ def check_aoti() -> None:
             ),
         ),
     }
-    class _Call(torch.nn.Module):
-        def __init__(self, fn) -> None:
-            super().__init__()
-            self._fn = fn
-
-        def forward(self, *args: torch.Tensor) -> torch.Tensor:
-            return self._fn(*args)
 
     for name, (fn, args) in cases.items():
-        module = _Call(fn)
-        exported = torch.export.export(module, args, strict=False)
-        decomposed = exported.run_decompositions()
-        graph = str(decomposed.graph)
-        assert f"rgsafemath::{name}" in graph or f"rgsafemath.{name}" in graph
-        package = f"/tmp/rgs-stable-{name}.pt2"
-        torch._inductor.aoti_compile_and_package(
-            decomposed,
-            package_path=package,
-            inductor_configs={"max_autotune": False},
-        )
-        runner = torch._inductor.aoti_load_package(package)
-        got = runner(*args)
-        if isinstance(got, (tuple, list)):
-            got = got[0]
-        _bits(got, fn(*args))
+        module = Operator(fn)
+        check_package(name, module, args, Path(directory) / f"rgs-stable-{name}.pt2")
         for backend in ("aot_eager", "inductor"):
             torch._dynamo.reset()
             compiled = torch.compile(module, fullgraph=True, backend=backend)(*args)
-            if isinstance(compiled, (tuple, list)):
+            if isinstance(compiled, tuple | list):
                 compiled = compiled[0]
             _bits(compiled, fn(*args))
     zeros = torch._efficientzerotensor(4, dtype=torch.float64)
     conj = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float64).conj()
     torch._dynamo.reset()
-    compiled_zeros = torch.compile(_Call(torch_ops.sum2), fullgraph=True, backend="aot_eager")(zeros)
+    compiled_zeros = torch.compile(Operator(torch_ops.sum2), fullgraph=True, backend="aot_eager")(
+        zeros
+    )
     assert float(compiled_zeros) == 0.0
     torch._dynamo.reset()
-    compiled_conj = torch.compile(_Call(torch_ops.sum2), fullgraph=True, backend="aot_eager")(conj)
+    compiled_conj = torch.compile(Operator(torch_ops.sum2), fullgraph=True, backend="aot_eager")(
+        conj
+    )
     _bits(compiled_conj, torch_ops.sum2(conj))
 
 
@@ -258,10 +267,12 @@ def check_grad() -> None:
 
 
 def main() -> None:
+    check_linked_kernels()
     check_eager()
     check_func()
     check_grad()
-    check_aoti()
+    with TemporaryDirectory() as directory:
+        check_aoti(directory)
     print("stable-abi worker ok")
 
 

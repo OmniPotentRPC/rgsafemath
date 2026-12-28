@@ -322,51 +322,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: Bundle static and shared libraries, headers, and pkg-config
+      - name: Bundle static and shared libraries, headers, and pkg-config, and test the bundle
         shell: bash
         run: |
           set -euo pipefail
           cargo build --release -p rgsafemath-capi
-          stage="release-assets"
-          mkdir -p "${stage}"
-          if [ -f target/release/librgsafemath.so ]; then
-            cp target/release/librgsafemath.so "${stage}/"
-          elif [ -f target/release/librgsafemath.dylib ]; then
-            cp target/release/librgsafemath.dylib "${stage}/"
-            install_name_tool -id @rpath/librgsafemath.dylib "${stage}/librgsafemath.dylib"
-          else
-            echo "::error::no shared library in target/release"
-            exit 1
-          fi
-          cp target/release/librgsafemath.a "${stage}/"
-          cp include/*.h* "${stage}/"
-          python3 - <<'PY'
-          import platform
-          import tomllib
-          from pathlib import Path
-
-          ver = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
-          libs_private = "-lm" if platform.system() == "Darwin" else "-lm -ldl -lpthread"
-
-          def var(name: str) -> str:
-              return "$" + "{" + name + "}"
-
-          lines = [
-              f"prefix={var('pcfiledir')}",
-              f"libdir={var('prefix')}",
-              f"includedir={var('prefix')}",
-              "",
-              "Name: rgsafemath",
-              "Description: Certified IEEE-754 numerical kernels",
-              f"Version: {ver}",
-              f"Libs: -L{var('libdir')} -lrgsafemath",
-              f"Libs.private: {libs_private}",
-              f"Cflags: -I{var('includedir')}",
-              "",
-          ]
-          Path("release-assets/rgsafemath.pc").write_text("\n".join(lines), encoding="utf-8")
-          PY
-          tar -czf "rgsafemath-${{ matrix.asset }}.tar.gz" -C "${stage}" .
+          bash scripts/stage_c_library.sh release-assets
+          tar -czf "rgsafemath-${{ matrix.asset }}.tar.gz" -C release-assets .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cabi-${{ matrix.asset }}

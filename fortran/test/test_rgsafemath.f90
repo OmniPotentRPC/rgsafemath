@@ -477,5 +477,26 @@ program test_rgsafemath
     end if
   end block
 
+  block
+    real(wp) :: ra(2, 2), rz(2, 2), rid(2, 2), rres(2, 2), rerr(2, 2), rrow(2)
+    real(wp) :: r_inf, z_inf, inv_err
+    ra = reshape([4.0_wp, 1.0_wp, 1.0_wp, 3.0_wp], [2, 2])
+    rz = reshape([3.0_wp / 11.0_wp, -1.0_wp / 11.0_wp, &
+                  -1.0_wp / 11.0_wp, 4.0_wp / 11.0_wp], [2, 2])
+    rid = reshape([1.0_wp, 0.0_wp, 0.0_wp, 1.0_wp], [2, 2])
+    call row_abs_upper(ra, rrow, ierr)
+    if (ierr /= 0 .or. rrow(1) < 5.0_wp .or. rrow(2) < 4.0_wp) then
+      error stop "Fortran row_abs_upper failed"
+    end if
+    call fma_residual_bound(ra, rz, rid, rrow, rres, rerr, ierr)
+    if (ierr /= 0 .or. any(abs(rres) > rerr + 1.0e-14_wp)) then
+      error stop "Fortran fma_residual_bound failed"
+    end if
+    call inverse_residual_bound(ra, rz, r_inf, z_inf, inv_err, ierr)
+    if (ierr /= 0 .or. r_inf >= 1.0e-13_wp .or. inv_err >= 1.0e-13_wp) then
+      error stop "Fortran inverse_residual_bound failed"
+    end if
+  end block
+
   print *, "Fortran rgsafemath tests PASSED"
 end program test_rgsafemath

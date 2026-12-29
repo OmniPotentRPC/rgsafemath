@@ -14,8 +14,9 @@ project(
 
 rgsafemath_scalar_inc = include_directories('include')
 rgsafemath_scalar_header = files('include/rgsafemath_scalar.hpp')
+rgsafemath_exp_header = files('include/rgsafemath_exp.h')
 rgsafemath_exact_header = files('include/rgsafemath_exact.hpp')
-rgsafemath_scalar_headers = rgsafemath_scalar_header + files('include/rgsafemath_log.hpp') + rgsafemath_exact_header
+rgsafemath_scalar_headers = rgsafemath_scalar_header + files('include/rgsafemath_log.hpp') + rgsafemath_exact_header + rgsafemath_exp_header
 rgsafemath_scalar_dep = declare_dependency(
   include_directories: rgsafemath_scalar_inc,
   version: meson.project_version(),
@@ -242,6 +243,14 @@ if get_option('build_tests')
     dependencies: [rgsafemath_dep],
   )
   test('c_abi', c_test)
+
+  exp_parity_test = executable(
+    'exp_parity_test',
+    files('tests/exp_parity_test.c'),
+    c_args: cc.get_supported_arguments('-O3', '-ffp-contract=fast'),
+    dependencies: [rgsafemath_dep],
+  )
+  test('exp_parity', exp_parity_test)
 
   cpp_test = executable(
     'cpp_api_test',

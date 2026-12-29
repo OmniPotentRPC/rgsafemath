@@ -147,6 +147,23 @@ With ordinary products both are proportional to it.
 
 * Accuracy of the scalar kernels
 
+** The same exponential in a C pair loop and a Rust objective
+
+For a Morse pair at distance =r=, evaluate
+=a = rgsafemath_exp_scalar(rho * (1.0 - r))= from =rgsafemath_exp.h=.
+The energy is =a * (a - 2)=. The force coefficient and Hessian must use
+the same =a=. A one-bit difference in =a= can change the line search.
+
+The header works in C99 and C++. It uses the range reduction, polynomial
+and subnormal rounding of Rust's =exp_certified=. Compile with binary64
+round-to-nearest-even, gradual underflow and no reassociation. Explicit
+fused products are part of the algorithm. The parity test compares both
+implementations at every reduction boundary and at irregular points in
+the range. Parity with the Rust kernel does not imply correct rounding of
+every exponential. The table gives measured errors.
+
+** Measured scalar errors
+
 The table lists the largest error that a search found, in ULP.
 It is a measurement, not a proved bound.
 

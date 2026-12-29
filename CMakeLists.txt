@@ -27,7 +27,7 @@ else()
   set(RGSAFEMATH_SYSTEM_LIBS m pthread ${CMAKE_DL_LIBS})
 endif()
 if(PROJECT_IS_TOP_LEVEL OR NOT RGSAFEMATH_SCALAR_ONLY)
-  install(FILES include/rgsafemath_scalar.hpp include/rgsafemath_log.hpp include/rgsafemath_exact.hpp
+  install(FILES include/rgsafemath_exp.h include/rgsafemath_scalar.hpp include/rgsafemath_log.hpp include/rgsafemath_exact.hpp
           DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
   set(config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/rgsafemath")
   install(TARGETS rgsafemath_scalar EXPORT rgsafemathTargets)
@@ -182,6 +182,13 @@ if(RGSAFEMATH_BUILD_TESTS)
     target_compile_options(c_abi_test PRIVATE -Wall -Wextra -Werror)
   endif()
   add_test(NAME c_abi_test COMMAND c_abi_test)
+
+  add_executable(exp_parity_test tests/exp_parity_test.c)
+  target_link_libraries(exp_parity_test PRIVATE rgsafemath::rgsafemath)
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(exp_parity_test PRIVATE -O3 -ffp-contract=fast)
+  endif()
+  add_test(NAME exp_parity_test COMMAND exp_parity_test)
 
   add_executable(cpp_api_test tests/cpp_api_test.cpp)
   target_compile_features(cpp_api_test PRIVATE cxx_std_20)

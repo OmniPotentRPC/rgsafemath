@@ -5,8 +5,8 @@
 ** Exponential slices on a Xeon Gold 6248R
 
 One block of 1024 arguments can give a misleading time.
-On the first block between -706 and 706, version 0.18.3 took 3.9% longer
-than 0.18.2.
+On the first block between -706 and 706, version 0.18.3 took 3.9% longer than
+0.18.2.
 When we drew 63 more blocks it was faster on 58 of the 64.
 The median time per element fell by 3.7%.
 
@@ -21,8 +21,8 @@ The median time per element fell by 3.7%.
 Each row gives the median across blocks on one physical core.
 Each block ran in both library orders.
 We averaged the two medians of 1001 rounds before comparing the times.
-=benchmarks/results/v0.18.2_to_v0.18.3= contains the commands and the raw
-times, including the slower blocks.
+=benchmarks/results/v0.18.2_to_v0.18.3= contains the commands and the raw times,
+including the slower blocks.
 
 ** Scalar and vector timings for versions 0.10.1 and 0.11.0
 
@@ -193,13 +193,13 @@ They count units of =2^-1074= and use the sign of the residual at a midpoint.
 An exact tie goes to the even integer.
 Rounding the significand before scaling it can lose this sign.
 
-For arguments of magnitude at most =1/32=, =expm1_certified= can evaluate
-the series through degree ten directly.
+For arguments of magnitude at most =1/32=, =expm1_certified= can evaluate the
+series through degree ten directly.
 It retains two words through the cubic term.
-If the two roundings with a relative margin of =2^-66= disagree, or the
-vector also contains a larger argument, it uses the table.
-Subtracting one from the table value before adding the correction preserves
-the small remainder when the table value is one.
+If the two roundings with a relative margin of =2^-66= disagree, or the vector
+also contains a larger argument, it uses the table.
+Subtracting one from the table value before adding the correction preserves the
+small remainder when the table value is one.
 For arguments of 45 and above, the subtracted unit weighs at most =2^-64= in the
 reduced significand.
 The scalar kernel first tries the exponential with twice its usual margin.

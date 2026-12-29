@@ -1172,10 +1172,8 @@ pub(crate) fn exp_fine_unscaled(x: f64) -> ((f64, f64), i32) {
 /// `exp(x) - 1` as an unevaluated sum for `|x| <= 708`.
 #[inline(always)]
 pub(crate) fn expm1_dd(x: f64) -> (f64, f64) {
-    let ((t, t_lo), (p, p_lo)) = exp_split(x);
-    let (m, m_err) = two_prod_fma(t, p);
-    let m_lo = m_err + (t * p_lo + t_lo * p);
-    expm1_assemble(t, t_lo, m, m_lo)
+    let (table, poly) = exp_split(x);
+    expm1_product(table, poly)
 }
 
 /// Body of [`expm1_certified`].
@@ -1243,18 +1241,27 @@ fn exp_split_lanes<L: Lanes>(x: L) -> ((L, L), (L, L)) {
     let (q_lo, q_lo_err) = kf.two_prod(L::splat(LN2_32_LO));
     let (r, dr1) = two_sum(r_hi, -q_lo);
     let dr = dr1 - (q_lo_err + kf * L::splat(LN2_32_LO2));
-    let (p, p_lo) = exp_reduced_polynomial(r, dr);
+    (exp_scaled_table(t), exp_reduced_polynomial(r, dr))
+}
+
+#[inline(always)]
+fn exp_scaled_table<L: Lanes>(t: L) -> (L, L) {
     let (th, tl) = L::lookup32(t, &EXP2);
     // Bit scaling is valid on a binade near 1. The table low part is far smaller,
     // so both parts take the power of two as a real multiply.
     let scale = L::splat(1.0).scale_by_bits5(t);
-    ((th * scale, tl * scale), (p, p_lo))
+    (th * scale, tl * scale)
 }
 
 /// [`expm1_dd`] on every lane, with the same bits.
 #[inline(always)]
 pub(crate) fn expm1_dd_lanes<L: Lanes>(x: L) -> (L, L) {
-    let ((t, t_lo), (p, p_lo)) = exp_split_lanes(x);
+    let (table, poly) = exp_split_lanes(x);
+    expm1_product(table, poly)
+}
+
+#[inline(always)]
+fn expm1_product<L: Lanes>((t, t_lo): (L, L), (p, p_lo): (L, L)) -> (L, L) {
     let (m, m_err) = t.two_prod(p);
     let m_lo = m_err + (t * p_lo + t_lo * p);
     expm1_assemble(t, t_lo, m, m_lo)
@@ -1268,28 +1275,22 @@ fn expm1_assemble<L: Lanes>(t: L, t_lo: L, m: L, m_lo: L) -> (L, L) {
     fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
 }
 
-/// Refine a near tie with a series whose first term is r.
-#[inline(always)]
-fn expm1_close<L: Lanes>(x: L) -> L {
-    let (t, r, dr) = exp_reduce_lanes(x);
-    let (th, tl) = L::lookup32(t, &EXP2);
-    let scale = L::splat(1.0).scale_by_bits5(t);
-    let (u, v) = (th * scale, tl * scale);
-    let (m, m_lo) = crate::special::dd_mul((u, v), exp_series(r, dr));
-    expm1_assemble(u, v, m, m_lo).0
-}
-
 #[inline(always)]
 fn expm1_lanes<L: Lanes>(x: L) -> L {
-    let (hi, lo) = expm1_dd_lanes(x);
+    let (t, r, dr) = exp_reduce_lanes(x);
+    let table = exp_scaled_table(t);
+    let (hi, lo) = expm1_product(table, exp_reduced_polynomial(r, dr));
     let eps = hi.abs() * L::splat_bits(EXP_FAST_MARGIN);
     let left = hi + (lo - eps);
     let right = hi + (lo + eps);
     if left.all_equal(right) {
         return hi;
     }
+    // Reuse both words of the remainder and table for the near tie.
+    let (m, m_lo) = crate::special::dd_mul(table, exp_series(r, dr));
+    let close = expm1_assemble(table.0, table.1, m, m_lo).0;
     // Adjacent encodings differ by one in either direction for signed results.
-    L::blend(right.sub_bits_lanes(left), hi, expm1_close(x))
+    L::blend(right.sub_bits_lanes(left), hi, close)
 }
 
 struct Expm1;

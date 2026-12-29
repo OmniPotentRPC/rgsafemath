@@ -354,18 +354,6 @@ class CertifiedKernels:
             hi, lo = self._exp_close(r, dr, th, tl)
         return self._scale_pow2_exact_or_ro(hi, lo, k >> 5)
 
-    def _exp_reduce(self, x: float) -> tuple[int, float, float]:
-        """Return k and both parts of expm1(x - k ln(2)/32)."""
-        k = self._round_to_i64(x * self.inv_ln2_32)
-        kf = float(k)
-        r_hi = x - kf * self.ln2_32_hi
-        q_lo, q_lo_err = two_prod(kf, self.ln2_32_lo)
-        r, dr1 = two_sum(r_hi, -q_lo)
-        dr = dr1 - (q_lo_err + kf * self.ln2_32_lo2)
-
-        p, p_lo = self._exp_polynomial(r, dr)
-        return k, p, p_lo
-
     def _exp_polynomial(self, r: float, dr: float) -> tuple[float, float]:
         _, c3, c4, c5, c6, c7 = self.expm1_7
         q = math.fma(c7, r, c6)
@@ -382,15 +370,6 @@ class CertifiedKernels:
     def _exp_correction(t: float, t_lo: float, p: float, p_lo: float) -> tuple[float, float]:
         m, m_err = two_prod(t, p)
         return m, m_err + (t * p_lo + t_lo * p)
-
-    def _expm1_dd(self, x: float) -> tuple[float, float]:
-        """exp(x) - 1 = (T - 1) + T p, with T = 2^(k/32) and p = expm1(x - k ln(2)/32)."""
-        k, p, p_lo = self._exp_reduce(x)
-        scale = self._pow2(k >> 5)
-        t = self.exp2_hi[k & 31] * scale
-        t_lo = self.exp2_lo[k & 31] * scale
-        m, m_lo = self._exp_correction(t, t_lo, p, p_lo)
-        return self._expm1_assemble(t, t_lo, m, m_lo)
 
     @staticmethod
     def _expm1_assemble(t: float, t_lo: float, m: float, m_lo: float) -> tuple[float, float]:
@@ -415,13 +394,15 @@ class CertifiedKernels:
                 return self._scale_pow2_exact_or_ro(left, 0.0, k >> 5)
             if x >= 80.0:
                 return self.exp_certified(x)
-        hi, lo = self._expm1_dd(x)
-        eps = abs(hi) * 2.0**-63
-        if hi + (lo - eps) == hi + (lo + eps):
-            return hi
         k, r, dr = self._exp_remainder(x)
         scale = self._pow2(k >> 5)
         t, t_lo = self.exp2_hi[k & 31] * scale, self.exp2_lo[k & 31] * scale
+        p, p_lo = self._exp_polynomial(r, dr)
+        m, m_lo = self._exp_correction(t, t_lo, p, p_lo)
+        hi, lo = self._expm1_assemble(t, t_lo, m, m_lo)
+        eps = abs(hi) * 2.0**-63
+        if hi + (lo - eps) == hi + (lo + eps):
+            return hi
         v, tail = self._exp_series(r, dr)
         p, e = two_prod(t, v)
         m, m_lo = fast_two_sum(p, e + math.fma(t, tail, t_lo * v))

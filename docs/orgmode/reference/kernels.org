@@ -161,6 +161,20 @@ It uses the range reduction, polynomial and subnormal rounding of Rust's
 Compile with binary64 round-to-nearest-even, gradual underflow and no
 reassociation.
 Explicit fused products are part of the algorithm.
+On x86 the header uses the FMA instruction if the CPU has it.
+This also holds in a build for any x86-64 CPU.
+On other CPUs the header computes the fused product in software.
+=rgsafemath_fma_scalar(a, b, c)= gives access to both versions.
+It rounds =a * b + c= once for every input, including subnormal results,
+overflow, infinities and NaN.
+
+To evaluate many pairs, store the arguments in an array and call
+=rgsafemath_exp_array(x, out, n)=.
+Each value has the bits of =rgsafemath_exp_scalar=.
+This holds at any place in the array and on every CPU.
+=out= may be =x= itself.
+With AVX2 and FMA the function takes four values at a time.
+
 The parity test compares both implementations at every reduction boundary and at
 irregular points in the range.
 Parity with the Rust kernel does not imply correct rounding of every

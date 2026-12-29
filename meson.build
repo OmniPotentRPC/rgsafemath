@@ -252,6 +252,16 @@ if get_option('build_tests')
   )
   test('exp_parity', exp_parity_test)
 
+  # The header alone, without the Rust library.
+  exp_header_test = executable(
+    'exp_header_test',
+    files('tests/exp_header_test.c'),
+    c_args: cc.get_supported_arguments('-O3', '-ffp-contract=fast'),
+    include_directories: include_directories('include'),
+    dependencies: [cc.find_library('m', required: false)],
+  )
+  test('exp_header', exp_header_test)
+
   cpp_test = executable(
     'cpp_api_test',
     files('tests/cpp_api_test.cpp'),

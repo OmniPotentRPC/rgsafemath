@@ -4,6 +4,13 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `rgsafemath_exp_array` in the C header `rgsafemath_exp.h` returns the exponential of every value of an array with the bits of `rgsafemath_exp_scalar`. It takes four values at a time on a CPU with AVX2 and FMA.
+- `rgsafemath_fma_scalar` in the same header returns `a * b + c`, rounded once, for every input and on every CPU.
+
+### Changed
+- `rgsafemath_exp_scalar` uses the FMA instruction whenever the CPU has it, also in a build for any x86-64 CPU. Other CPUs use a software version from the header in place of `fma` of the C library. The bits do not change.
+
 ## [0.18.2] - 2026-12-29
 
 ### Added

@@ -837,15 +837,23 @@ fn exp_reduce_lanes<L: Lanes>(x: L) -> (L, L, L) {
 /// Evaluate the degree-twelve Taylor polynomial in double-double
 /// arithmetic only when the compensated result is near a midpoint.
 #[inline(always)]
-fn exp_close<L: Lanes>(r: L, dr: L, th: L, tl: L) -> (L, L) {
+fn exp_series<L: Lanes>(r: L, dr: L) -> (L, L) {
     use crate::special::{dd_add, dd_mul, dd_ratio};
     let one = (L::splat(1.0), L::splat(0.0));
     let mut v = one;
-    for j in (1..=12).rev() {
+    for j in (2..=12).rev() {
         let term = dd_ratio(dd_mul(v, (r, dr)), (L::splat(f64::from(j)), one.1));
         v = dd_add(one, term);
     }
-    dd_mul((th, tl), v)
+    // Return expm1(r + dr) without introducing the constant term.
+    dd_mul(v, (r, dr))
+}
+
+#[inline(always)]
+fn exp_close<L: Lanes>(r: L, dr: L, th: L, tl: L) -> (L, L) {
+    use crate::special::{dd_add, dd_mul};
+    let one = (L::splat(1.0), L::splat(0.0));
+    dd_mul((th, tl), dd_add(one, exp_series(r, dr)))
 }
 
 #[inline(always)]
@@ -1168,9 +1176,7 @@ pub(crate) fn expm1_dd(x: f64) -> (f64, f64) {
     let ((t, t_lo), (p, p_lo)) = exp_split(x);
     let (m, m_err) = two_prod_fma(t, p);
     let m_lo = m_err + (t * p_lo + t_lo * p);
-    let (u, u_lo) = two_sum(t, -1.0);
-    let (v, v_lo) = two_sum(u, m);
-    fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
+    expm1_assemble(t, t_lo, m, m_lo)
 }
 
 /// Body of [`expm1_certified`].
@@ -1185,30 +1191,31 @@ pub(crate) fn expm1_inline(x: f64) -> f64 {
     if x < -39.0 {
         return -1.0;
     }
-    // 2^-54
-    if abs_f64(x) < 5.551_115_123_125_783e-17 {
+    if abs_f64(x) < EXPM1_TINY {
         return x;
     }
-    if x >= 45.0 {
+    if x >= EXPM1_EXP_LIMIT {
         return exp_inline(x);
     }
-    let (hi, lo) = expm1_dd(x);
-    hi + lo
+    expm1_lanes(x)
 }
 
 fma_dispatch! {
     /// Cancellation-free `exp(x) - 1` across the full binary64 domain, with no `libm`
-    /// dependency. The largest error found is `0.502 ULP`.
+    /// dependency. The certification limit is `0.502 ULP`.
     pub fn expm1_certified(x: f64) -> f64 => expm1_inline;
 }
 
 /// `2^-54`. [`expm1_inline`] returns `x` below this magnitude.
 const EXPM1_TINY: f64 = 5.551_115_123_125_783e-17;
 
-/// Sign bit set on the lanes where [`expm1_inline`] uses [`expm1_dd`].
+// At 80 the unit subtracted from exp(x) is less than 2^-115 of the result.
+const EXPM1_EXP_LIMIT: f64 = 80.0;
+
+/// Sign bit set on the lanes where [`expm1_inline`] uses the reduced series.
 #[inline(always)]
 fn expm1_fast<L: Lanes>(x: L) -> L {
-    let hi = x - L::splat(45.0);
+    let hi = x - L::splat(EXPM1_EXP_LIMIT);
     let lo = x + L::splat(39.0);
     let mag = x.abs() - L::splat(EXPM1_TINY);
     let finite = x.abs().abs_within(100.0);
@@ -1229,15 +1236,7 @@ fn exp_split_lanes<L: Lanes>(x: L) -> ((L, L), (L, L)) {
     let (q_lo, q_lo_err) = kf.two_prod(L::splat(LN2_32_LO));
     let (r, dr1) = two_sum(r_hi, -q_lo);
     let dr = dr1 - (q_lo_err + kf * L::splat(LN2_32_LO2));
-    let c3 = L::splat_bits(EXPM1_POLY7[0]);
-    let c4 = L::splat_bits(EXPM1_POLY7[1]);
-    let c5 = L::splat_bits(EXPM1_POLY7[2]);
-    let c6 = L::splat_bits(EXPM1_POLY7[3]);
-    let c7 = L::splat_bits(EXPM1_POLY7[4]);
-    let q = c7.fma(r, c6).fma(r, c5).fma(r, c4).fma(r, c3);
-    let (h, h_lo) = (L::splat(0.5) * r).two_prod(r);
-    let (p, p_err) = fast_two_sum(r, h);
-    let p_lo = p_err + ((h_lo + (r * r) * (r * q)) + (dr + dr * r));
+    let (p, p_lo) = exp_reduced_polynomial(r, dr);
     let (th, tl) = L::lookup32(t, &EXP2);
     // Bit scaling is valid on a binade near 1. The table low part is far smaller,
     // so both parts take the power of two as a real multiply.
@@ -1251,16 +1250,41 @@ pub(crate) fn expm1_dd_lanes<L: Lanes>(x: L) -> (L, L) {
     let ((t, t_lo), (p, p_lo)) = exp_split_lanes(x);
     let (m, m_err) = t.two_prod(p);
     let m_lo = m_err + (t * p_lo + t_lo * p);
+    expm1_assemble(t, t_lo, m, m_lo)
+}
+
+/// Add (T - 1) to T * expm1(r), retaining cancellation when T is near one.
+#[inline(always)]
+fn expm1_assemble<L: Lanes>(t: L, t_lo: L, m: L, m_lo: L) -> (L, L) {
     let (u, u_lo) = two_sum(t, -L::splat(1.0));
     let (v, v_lo) = two_sum(u, m);
     fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
 }
 
-/// [`expm1_dd_lanes`], rounded once.
+/// Refine a near tie with a series whose first term is r.
+#[inline(always)]
+fn expm1_close<L: Lanes>(x: L) -> L {
+    let (t, r, dr) = exp_reduce_lanes(x);
+    let (th, tl) = L::lookup32(t, &EXP2);
+    let scale = L::splat(1.0).scale_by_bits5(t);
+    let (u, v) = (th * scale, tl * scale);
+    let (m, m_lo) = crate::special::dd_mul((u, v), exp_series(r, dr));
+    expm1_assemble(u, v, m, m_lo).0
+}
+
 #[inline(always)]
 fn expm1_lanes<L: Lanes>(x: L) -> L {
     let (hi, lo) = expm1_dd_lanes(x);
-    hi + lo
+    let eps = hi.abs() * L::splat_bits(EXP_FAST_MARGIN);
+    let left = hi + (lo - eps);
+    let right = hi + (lo + eps);
+    // Adjacent encodings differ by one in either direction for signed results.
+    let near = right.sub_bits_lanes(left).and_mask(1);
+    if near.sub_bits(1).all_negative() {
+        hi
+    } else {
+        L::blend(near, hi, expm1_close(x))
+    }
 }
 
 struct Expm1;
@@ -2385,6 +2409,26 @@ fn complement(acc: Sum2, probs: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expm1_resolves_cancellation_and_large_midpoints() {
+        // MPFR, rounded directly to binary64 on either side of zero and above 45.
+        let cases = [
+            (0x4046_8110_8cf0_9f31, 0x43fe_8dc1_3377_b22f),
+            (0x3f88_eddb_ca7e_ec0e, 0x3f89_14db_a5c1_5d29),
+            (0x3f7a_788d_52f2_f8e1, 0x3f7a_8e7f_1726_c9ef),
+            (0xbf86_8550_921b_4096, 0xbf86_65bb_47a3_3127),
+            (0xbf79_30fc_b91f_ef0a, 0xbf79_1d32_4795_e1eb),
+        ];
+        let x: [f64; 16] = core::array::from_fn(|i| f64::from_bits(cases[i % cases.len()].0));
+        let mut values = [0.0; 16];
+        expm1_certified_slice(&x, &mut values);
+        for (i, (&arg, &y)) in x.iter().zip(&values).enumerate() {
+            let expected = cases[i % cases.len()].1;
+            assert_eq!(expm1_certified(arg).to_bits(), expected);
+            assert_eq!(y.to_bits(), expected);
+        }
+    }
     use crate::lanes::check_limits;
 
     fn atan_scalar_domain(x: f64) -> bool {
@@ -2692,18 +2736,21 @@ mod tests {
 
     #[test]
     fn expm1_slice_matches_scalar() {
-        let limits = [-39.0, 45.0, EXPM1_TINY, 0.015625, 1.0, -1.0, 20.0];
+        let limits = [-39.0, 45.0, 80.0, EXPM1_TINY, 0.015625, 1.0, -1.0, 20.0];
         check_limits::<Expm1, 1>(&limits, |x| {
-            (-39.0..45.0).contains(&x) && x.abs() >= EXPM1_TINY
+            (-39.0..80.0).contains(&x) && x.abs() >= EXPM1_TINY
         });
         let mut xs = alloc::vec::Vec::new();
         let mut v = -39.0_f64;
-        while v < 45.0 {
+        while v < 80.0 {
             xs.push(v);
             v = if v == 0.0 { EXPM1_TINY } else { v * 1.7 + 0.01 };
             if xs.len() > 200 {
                 break;
             }
+        }
+        for i in 0..=280 {
+            xs.push(45.0 + f64::from(i) * 0.125);
         }
         xs.extend_from_slice(&[0.0, -0.0, f64::NAN, f64::INFINITY, -80.0, 50.0]);
         for i in 0..1000 {

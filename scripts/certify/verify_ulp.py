@@ -283,11 +283,20 @@ class CertifiedKernels:
         pre = u64_to_f64((rem_shift + 1023) << 52)
         return (s * pre) * u64_to_f64(1)
 
+    def _exp_remainder(self, x: float) -> tuple[int, float, float]:
+        shift = 1.5 * 2**52
+        kf = math.fma(x, self.inv_ln2_32, shift) - shift
+        k = int(kf)
+        rh = math.fma(-kf, self.ln2_32_hi, x)
+        r = math.fma(-kf, self.ln2_32_lo, rh)
+        dr = math.fma(-kf, self.ln2_32_lo2, math.fma(-kf, self.ln2_32_lo, rh - r))
+        return k, r, dr
+
     @staticmethod
-    def _exp_close(r: float, dr: float, th: float, tl: float) -> tuple[float, float]:
+    def _exp_series(r: float, dr: float) -> tuple[float, float]:
         """Accumulate the degree-twelve series with a low word at each step."""
         hi, lo = 1.0, 0.0
-        for j in range(12, 0, -1):
+        for j in range(12, 1, -1):
             p, e = two_prod(hi, r)
             v, tail = fast_two_sum(p, e + math.fma(hi, dr, lo * r))
             inv = 1.0 / j
@@ -295,6 +304,13 @@ class CertifiedKernels:
             dq = (math.fma(-q, float(j), v) + tail) * inv
             a, b = fast_two_sum(1.0, q)
             hi, lo = fast_two_sum(a, b + dq)
+        p, e = two_prod(hi, r)
+        return fast_two_sum(p, e + math.fma(hi, dr, lo * r))
+
+    def _exp_close(self, r: float, dr: float, th: float, tl: float) -> tuple[float, float]:
+        u, v = self._exp_series(r, dr)
+        a, b = fast_two_sum(1.0, u)
+        hi, lo = fast_two_sum(a, b + v)
         p, e = two_prod(th, hi)
         return fast_two_sum(p, e + math.fma(th, lo, tl * hi))
 
@@ -306,12 +322,7 @@ class CertifiedKernels:
         if x < self.exp_udf:
             return 0.0
 
-        shift = 1.5 * 2**52
-        kf = math.fma(x, self.inv_ln2_32, shift) - shift
-        k = int(kf)
-        rh = math.fma(-kf, self.ln2_32_hi, x)
-        r = math.fma(-kf, self.ln2_32_lo, rh)
-        dr = math.fma(-kf, self.ln2_32_lo2, math.fma(-kf, self.ln2_32_lo, rh - r))
+        k, r, dr = self._exp_remainder(x)
         th, tl = self.exp2_hi[k & 31], self.exp2_lo[k & 31]
 
         tiny = x < self.exp_normal
@@ -375,6 +386,10 @@ class CertifiedKernels:
         t = self.exp2_hi[k & 31] * scale
         t_lo = self.exp2_lo[k & 31] * scale
         m, m_lo = self._exp_correction(t, t_lo, p, p_lo)
+        return self._expm1_assemble(t, t_lo, m, m_lo)
+
+    @staticmethod
+    def _expm1_assemble(t: float, t_lo: float, m: float, m_lo: float) -> tuple[float, float]:
         u, u_lo = two_sum(t, -1.0)
         v, v_lo = two_sum(u, m)
         return fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
@@ -388,10 +403,19 @@ class CertifiedKernels:
             return -1.0
         if abs(x) < 5.551115123125783e-17:  # 2^-54
             return x
-        if x >= 45.0:
+        if x >= 80.0:
             return self.exp_certified(x)
         hi, lo = self._expm1_dd(x)
-        return hi + lo
+        eps = abs(hi) * 2.0**-63
+        if hi + (lo - eps) == hi + (lo + eps):
+            return hi
+        k, r, dr = self._exp_remainder(x)
+        scale = self._pow2(k >> 5)
+        t, t_lo = self.exp2_hi[k & 31] * scale, self.exp2_lo[k & 31] * scale
+        v, tail = self._exp_series(r, dr)
+        p, e = two_prod(t, v)
+        m, m_lo = fast_two_sum(p, e + math.fma(t, tail, t_lo * v))
+        return self._expm1_assemble(t, t_lo, m, m_lo)[0]
 
     def _atan_unit_hi_lo(self, x: float) -> tuple[float, float]:
         """Compute atan(x) for x in [0, 1] as a ~100-bit pair (hi, lo)."""

@@ -38,6 +38,7 @@ pub mod centered_crt;
 pub mod cert;
 pub mod circular;
 pub mod cutoff;
+pub mod dense;
 pub mod dispatch;
 pub mod double_double;
 pub mod eft;

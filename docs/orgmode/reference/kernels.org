@@ -147,6 +147,28 @@ With ordinary products both are proportional to it.
 
 * Accuracy of the scalar kernels
 
+** The same exponential in a C pair loop and a Rust objective
+
+For a Morse pair at distance =r=, evaluate
+=a = rgsafemath_exp_scalar(rho * (1.0 - r))= from =rgsafemath_exp.h=.
+The energy is =a * (a - 2)=.
+The force coefficient and Hessian must use the same =a=.
+A one-bit difference in =a= can change the line search.
+
+The header works in C99 and C++.
+It uses the range reduction, polynomial and subnormal rounding of Rust's
+=exp_certified=.
+Compile with binary64 round-to-nearest-even, gradual underflow and no
+reassociation.
+Explicit fused products are part of the algorithm.
+The parity test compares both implementations at every reduction boundary and at
+irregular points in the range.
+Parity with the Rust kernel does not imply correct rounding of every
+exponential.
+The table gives measured errors.
+
+** Measured scalar errors
+
 The table lists the largest error that a search found, in ULP.
 It is a measurement, not a proved bound.
 
@@ -768,11 +790,11 @@ An exact zero can defeat a norm bound even in a well-conditioned system.
 For example, take =A= with rows =(4,1,0)=, =(1,3,0)= and =(0,0,3)=.
 The right-hand side =(1,3,1)= gives =(0,1,1/3)=.
 A binary expansion for =1/3= leaves a residual in the third row.
-Using that residual for the first row would require an error smaller than
-half the smallest subnormal.
+Using that residual for the first row would require an error smaller than half
+the smallest subnormal.
 
-For such a column, the solver tries a common denominator =q= up to =2^20=
-and an integer vector =p=.
+For such a column, the solver tries a common denominator =q= up to =2^20= and an
+integer vector =p=.
 It checks every digit of =A p - q b= with the exact product accumulator.
 Only exact cancellation in every row and a proof of positive definiteness
 justify rounding =p / q= component by component.

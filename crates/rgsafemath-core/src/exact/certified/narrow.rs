@@ -318,7 +318,8 @@ fn squares<E: Eight, const V: usize>(numbers: &[f64]) -> f64 {
 /// Copies eight rows with `k` numbers each. Lane `i` has those of row `i`.
 #[inline(always)]
 fn into_lanes<E: Eight>(rows: &[f64], k: usize, lanes: &mut [[f64; 8]]) {
-    for (start, lanes) in (0..k).step_by(4).zip(lanes.chunks_exact_mut(4)) {
+    let (lane_chunks, _) = lanes.as_chunks_mut::<4>();
+    for (start, lanes) in (0..k).step_by(4).zip(lane_chunks) {
         let mut fours = [[E::Half::splat(0.0); 4]; 2];
         for (i, row) in fours.as_flattened_mut().iter_mut().enumerate() {
             let row_of_a = &rows[i * k..][..k];

@@ -143,7 +143,7 @@ fn trunc(x: f64) -> f64 {
 
 /// Orders the writes of [`Eight::stream`] before all later writes of this thread.
 #[inline]
-pub(crate) fn fence() {
+pub fn fence() {
     #[cfg(target_arch = "x86_64")]
     // Safety: SSE is part of x86_64.
     unsafe {
@@ -193,8 +193,21 @@ pub trait Eight: Lanes {
     /// Runs a job on the same kind of vectors in a function of its own. The code around the call
     /// stays small, and all callers share the code of the job.
     fn apart<J: Job>(job: J) -> J::Out;
+    /// The first `a` numbers at `first`, then the first `b` numbers at `then`, then zeros.
+    ///
+    /// # Safety
+    /// These numbers can be read, and `a + b` is at most eight.
     unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self;
+    /// Writes the lanes `from..until`, each to its own place after `to`.
+    ///
+    /// # Safety
+    /// These places can be written, and `until` is at most eight.
     unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize);
+    /// Writes all lanes, and past the caches if the CPU can do that. [`fence`] orders such
+    /// writes before later ones.
+    ///
+    /// # Safety
+    /// `to` has a multiple of 64 as its address, and all lanes can be written there.
     unsafe fn stream(self, to: *mut f64);
 
     /// The first and the second numbers of eight pairs. The lanes of both hold the pairs in the

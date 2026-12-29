@@ -168,15 +168,15 @@ pub(super) unsafe fn reciprocals(t: View, out: &mut [f64]) -> bool {
 /// sums and the last ones in a fifth.
 fn less_products(init: f64, x: &[f64], y: &[f64]) -> f64 {
     let mut partial = [0.0_f64; 4];
-    let mut xs = x.chunks_exact(4);
-    let mut ys = y.chunks_exact(4);
-    for (xq, yq) in xs.by_ref().zip(ys.by_ref()) {
+    let (xs, x_rem) = x.as_chunks::<4>();
+    let (ys, y_rem) = y.as_chunks::<4>();
+    for (xq, yq) in xs.iter().zip(ys) {
         for ((sum, &xv), &yv) in partial.iter_mut().zip(xq).zip(yq) {
             *sum += xv * yv;
         }
     }
     let mut last = 0.0;
-    for (&xv, &yv) in xs.remainder().iter().zip(ys.remainder()) {
+    for (&xv, &yv) in x_rem.iter().zip(y_rem) {
         last += xv * yv;
     }
     init - ((partial[0] + partial[1]) + (partial[2] + partial[3]) + last)

@@ -59,6 +59,29 @@ static inline double rgsm_exp_scale(double hi, double lo, int m) {
     return rgsm_exp_value(whole + (uint64_t)above);
 }
 
+/* Use the compensated square and degree-seven tail of exp_fine_unscaled
+ * only where the result has fewer than 53 significant bits. */
+static inline double rgsm_exp_subnormal(double r, double dr, double th,
+                                         double tl, int m) {
+    double q = rgsm_exp_value(UINT64_C(0x3f2a0197cad13036));
+    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3f56c170c64fd0a9)));
+    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3f81111111130864)));
+    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3fa555555554f078)));
+    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3fc5555555555555)));
+    const double h = rgsm_exp_product(0.5 * r, r);
+    const double h_lo = fma(0.5 * r, r, -h);
+    const double p = r + h;
+    const double p_err = h - (p - r);
+    const double p_lo = p_err + ((h_lo + rgsm_exp_product(r * r, r * q)) +
+                                  (dr + rgsm_exp_product(dr, r)));
+    const double t = rgsm_exp_product(th, p);
+    const double t_lo = fma(th, p, -t) +
+                        (rgsm_exp_product(th, p_lo) + rgsm_exp_product(tl, p));
+    const double hi = th + t;
+    const double lo = (t - (hi - th)) + (t_lo + tl);
+    return rgsm_exp_scale(hi, lo, m);
+}
+
 /** Binary64 exponential with the reduction and rounding of exp_certified. */
 static inline double rgsafemath_exp_scalar(double x) {
     /* Constants from crates/rgsafemath-core/src/elem.rs. */
@@ -112,8 +135,16 @@ static inline double rgsafemath_exp_scalar(double x) {
     const double p = rgsm_exp_product(k, l);
     const double r = rh - p;
     const double b = r - rh;
-    const double dr = ((rh - (r - b)) + (-p - b)) -
-                      fma(k, rgsm_exp_value(UINT64_C(0xba09ff0342542fc3)), fma(k, l, -p));
+    const double dr1 = (rh - (r - b)) + (-p - b);
+    const double tail = rgsm_exp_value(UINT64_C(0xba09ff0342542fc3));
+    const double p_err = fma(k, l, -p);
+    const double th = rgsm_exp_value(table[j][0]);
+    const double tl = rgsm_exp_value(table[j][1]);
+    if (x < rgsm_exp_value(UINT64_C(0xc086232bdd7abcd2))) {
+        const double dr = dr1 - (p_err + rgsm_exp_product(k, tail));
+        return rgsm_exp_subnormal(r, dr, th, tl, m);
+    }
+    const double dr = dr1 - fma(k, tail, p_err);
 
     double q = rgsm_exp_value(UINT64_C(0x3f56c16f8ee77865));
     q = fma(q, r, rgsm_exp_value(UINT64_C(0x3f8111156a7aa42d)));
@@ -121,8 +152,6 @@ static inline double rgsafemath_exp_scalar(double x) {
     q = fma(q, r, rgsm_exp_value(UINT64_C(0x3fc555555554afd0)));
     q = fma(q, r, rgsm_exp_value(UINT64_C(0x3fe0000000000000)));
     const double poly = fma(r * r, q, dr);
-    const double th = rgsm_exp_value(table[j][0]);
-    const double tl = rgsm_exp_value(table[j][1]);
     const double pr = rgsm_exp_product(th, r);
     const double hi = th + pr;
     const double lo = ((pr - (hi - th)) + fma(th, r, -pr)) +

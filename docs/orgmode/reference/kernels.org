@@ -157,6 +157,9 @@ A one-bit difference in =a= can change the line search.
 
 The header works in C99 and C++.
 It uses the range reduction and polynomial of Rust's =exp_certified=.
+For inputs below =ln(2^-1022)= both kernels use the degree-seven polynomial
+from =expm1= and keep the low part of the squared remainder.
+The degree-six polynomial still handles normal results.
 For a subnormal result the C header counts units of =2^-1074=.
 At a midpoint it uses the sign of the unrounded remainder.
 An exact tie goes to the even integer.

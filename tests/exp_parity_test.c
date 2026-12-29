@@ -32,6 +32,12 @@ static int subnormal_cases(void) {
         fprintf(stderr, "exp(%a) misses the high-precision reference\n", x);
         return 1;
     }
+    const double second = rgsm_exp_value(UINT64_C(0xc08631f885e2f19e));
+    if (check(second)) return 1;
+    if (rgsm_exp_bits(rgsafemath_exp_scalar(second)) != UINT64_C(0x28416905eef76)) {
+        fprintf(stderr, "exp(%a) misses the high-precision reference\n", second);
+        return 1;
+    }
     const double small = DBL_EPSILON / 16;
     const uint64_t one = UINT64_C(1) << 52;
     for (int shift = 1; shift <= 53; ++shift) {

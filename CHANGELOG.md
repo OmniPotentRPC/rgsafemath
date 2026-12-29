@@ -6,6 +6,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ### Fixed
 - The C exponential rounds a subnormal result directly in units of the smallest binary64 value. The test covers both sides of a midpoint at each shift and the carry into the normal range.
+- Both exponential kernels retain the low part of the squared remainder when the result is subnormal. This resolves a near tie at `-0x1.631f885e2f19ep+9` without changing the polynomial for normal results.
 
 ## [0.18.2] - 2026-12-29
 

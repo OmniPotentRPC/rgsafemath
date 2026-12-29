@@ -15,8 +15,9 @@
 //!   [`ln_fast`] repeats the reduction and stops the series after the eighth power.
 //!   It is not the default. It stays within 1 ULP of [`ln_certified`].
 //! - [`exp_certified`]: 32-entry `2^(j/32)` table (Tang 1989,
-//!   <https://doi.org/10.1145/63522.214389>) and a degree-6 Sollya polynomial,
-//!   with a Boldo--Melquiond round-to-odd step for subnormal results
+//!   <https://doi.org/10.1145/63522.214389>), a degree-6 Sollya polynomial for
+//!   normal results and a compensated degree-7 tail with Boldo--Melquiond
+//!   round-to-odd for subnormal results
 //! - [`expm1_certified`]: the same table with a degree-7 polynomial
 //! - [`atan_certified`]: 33-entry `atan(i/32)` table and a degree-9 polynomial
 //! - [`half_minus_atan_over_pi`]: the Cauchy upper tail `0.5 - atan(t)/pi`, which loses
@@ -691,6 +692,8 @@ const LN2_32_LO2: f64 = f64::from_bits(0xba09_ff03_4254_2fc3);
 const EXP_OVF_THRESHOLD: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
 /// Smallest binary64 `x` whose `exp(x)` may round to a non-zero subnormal (`ln(2^-1075)`).
 const EXP_UDF_THRESHOLD: f64 = f64::from_bits(0xc087_4910_d52d_3052);
+/// First binary64 argument whose exponential is normal (ceiling of ln(2^-1022)).
+const EXP_NORMAL_THRESHOLD: f64 = f64::from_bits(0xc086_232b_dd7a_bcd2);
 
 /// `pi / 2` high binary64 part (`core::f64::consts::FRAC_PI_2`).
 pub const PI_2_HI: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
@@ -875,6 +878,10 @@ pub(crate) fn exp_inline(x: f64) -> f64 {
         }
         if x < EXP_UDF_THRESHOLD {
             return 0.0;
+        }
+        if x < EXP_NORMAL_THRESHOLD {
+            let ((hi, lo), m) = exp_fine_unscaled(x);
+            return scale_pow2_exact_or_ro(hi, lo, m);
         }
     }
     let (hi, lo, t) = exp_unscaled(x);
@@ -2788,6 +2795,21 @@ mod tests {
         }
         assert_eq!(a.is_sign_negative(), b.is_sign_negative());
         a.to_bits().abs_diff(b.to_bits())
+    }
+
+    #[test]
+    fn exp_subnormal_midpoints_match_512_bit_references() {
+        // MPFR and decimal arithmetic agree on both integer multiples of 2^-1074.
+        for (bits, expected) in [
+            (0xc086_3970_4ebc_b606, 0x0000_fd3e_0c0c_f493),
+            (0xc086_31f8_85e2_f19e, 0x0002_8416_905e_ef76),
+        ] {
+            let x = f64::from_bits(bits);
+            assert_eq!(exp_certified(x).to_bits(), expected);
+            let mut batch = [x; 19];
+            exp_certified_slice_inplace(&mut batch);
+            assert!(batch.iter().all(|y| y.to_bits() == expected));
+        }
     }
 
     #[test]

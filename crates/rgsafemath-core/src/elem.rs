@@ -864,7 +864,7 @@ fn exp_refine<L: Lanes>(r: L, dr: L, th: L, tl: L) -> (L, L) {
 /// The fast result and its neighbors use the same reduced argument
 /// as the compensated polynomial.
 #[inline(always)]
-fn exp_window<L: Lanes>(x: L) -> (L, L, L) {
+fn exp_window<L: Lanes>(x: L, eps: L) -> (L, L, L) {
     let (t, r, dr) = exp_reduce_lanes(x);
     let rr = r * r;
     let q76 = L::splat_bits(EXPM1_POLY7[4]).fma(r, L::splat_bits(EXPM1_POLY7[3]));
@@ -875,13 +875,12 @@ fn exp_window<L: Lanes>(x: L) -> (L, L, L) {
     let hi = th.fma(r, th);
     let s_lo = th.fma(r, th - hi);
     let lo = s_lo + th.fma(poly_hi, tl.fma(r, tl));
-    let eps = L::splat_bits(EXP_FAST_MARGIN);
     (t, hi + (lo - eps), hi + (lo + eps))
 }
 
 #[inline(always)]
 fn exp_normal<L: Lanes>(x: L) -> L {
-    let (t, left, right) = exp_window(x);
+    let (t, left, right) = exp_window(x, L::splat_bits(EXP_FAST_MARGIN));
     if left.all_equal(right) {
         return left.scale_by_bits5(t);
     }
@@ -992,7 +991,7 @@ impl Kernel<1> for Exp {
 #[inline(always)]
 pub(crate) fn exp_inline(x: f64) -> f64 {
     if (EXP_NORMAL_THRESHOLD..=EXP_OVF_THRESHOLD).contains(&x) {
-        let (t, left, right) = exp_window(x);
+        let (t, left, right) = exp_window(x, f64::from_bits(EXP_FAST_MARGIN));
         if left == right {
             return left.scale_by_bits5(t);
         }
@@ -1194,8 +1193,16 @@ pub(crate) fn expm1_inline(x: f64) -> f64 {
     if abs_f64(x) < EXPM1_TINY {
         return x;
     }
-    if x >= EXPM1_EXP_LIMIT {
-        return exp_inline(x);
+    if x >= 45.0 {
+        // Here k >> 5 is at least 64. In the reduced significand the
+        // subtracted unit is at most 2^-64, inside the extra margin.
+        let (t, left, right) = exp_window(x, 2.0 * f64::from_bits(EXP_FAST_MARGIN));
+        if left == right {
+            return left.scale_by_bits5(t);
+        }
+        if x >= EXPM1_EXP_LIMIT {
+            return exp_boundary(x);
+        }
     }
     expm1_lanes(x)
 }

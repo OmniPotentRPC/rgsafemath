@@ -314,6 +314,19 @@ class CertifiedKernels:
         p, e = two_prod(th, hi)
         return fast_two_sum(p, e + math.fma(th, lo, tl * hi))
 
+    def _exp_window(
+        self, r: float, dr: float, th: float, tl: float, eps: float
+    ) -> tuple[float, float]:
+        _, c3, c4, c5, c6, c7 = self.expm1_7
+        rr = r * r
+        q76 = math.fma(c7, r, c6)
+        q54 = math.fma(c5, r, c4)
+        q = math.fma(math.fma(q76, rr, q54), r, c3)
+        poly = math.fma(rr, math.fma(q, r, 0.5), dr)
+        hi = math.fma(th, r, th)
+        lo = math.fma(th, r, th - hi) + math.fma(th, poly, math.fma(tl, r, tl))
+        return hi + (lo - eps), hi + (lo + eps)
+
     def exp_certified(self, x: float) -> float:
         if math.isnan(x):
             return x
@@ -327,17 +340,8 @@ class CertifiedKernels:
 
         tiny = x < self.exp_normal
         if not tiny:
-            _, c3, c4, c5, c6, c7 = self.expm1_7
-            rr = r * r
-            q76 = math.fma(c7, r, c6)
-            q54 = math.fma(c5, r, c4)
-            q = math.fma(math.fma(q76, rr, q54), r, c3)
-            poly = math.fma(rr, math.fma(q, r, 0.5), dr)
-            hi = math.fma(th, r, th)
-            lo = math.fma(th, r, th - hi) + math.fma(th, poly, math.fma(tl, r, tl))
-            eps = 2.0**-63
-            left = hi + (lo - eps)
-            if left == hi + (lo + eps):
+            left, right = self._exp_window(r, dr, th, tl, 2.0**-63)
+            if left == right:
                 return self._scale_pow2_exact_or_ro(left, 0.0, k >> 5)
 
         p, p_lo = self._exp_polynomial(r, dr)
@@ -403,8 +407,14 @@ class CertifiedKernels:
             return -1.0
         if abs(x) < 5.551115123125783e-17:  # 2^-54
             return x
-        if x >= 80.0:
-            return self.exp_certified(x)
+        if x >= 45.0:
+            k, r, dr = self._exp_remainder(x)
+            th, tl = self.exp2_hi[k & 31], self.exp2_lo[k & 31]
+            left, right = self._exp_window(r, dr, th, tl, 2.0**-62)
+            if left == right:
+                return self._scale_pow2_exact_or_ro(left, 0.0, k >> 5)
+            if x >= 80.0:
+                return self.exp_certified(x)
         hi, lo = self._expm1_dd(x)
         eps = abs(hi) * 2.0**-63
         if hi + (lo - eps) == hi + (lo + eps):

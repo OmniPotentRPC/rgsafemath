@@ -200,21 +200,22 @@ Norms and scaling: =blue_norm2=, =ruiz_equilibrate=, =robust_complex_div=.
 Orthogonalization uses =safe_givens= and two-pass =mgs2_reorthogonalize=.
 Every primitive is audited against 256-bit GNU MPFR.
 
-* Layer 7: Multi-vendor Q16.112 fixed-point Barrett CRT GEMM & GPU Cholesky
+* Layer 7. Modular matrix products and reconstruction
 
-Layer 7 targets GPU tensor cores (NVIDIA CUDA =IMMA=, AMD CDNA2 HIP =MFMA=).
-It also targets CPU INT8 engines: Intel Xeon Emerald Rapids AMX =_tile_dpbssd=.
-On AMD Zen 5, it dispatches AVX-512 VNNI =_mm512_dpbusd_epi32=.
-It replaces FP CRT loops with a zero-FP64-loop 128-bit =Q16.112= Barrett CRT.
-Scaling uses overflow/underflow-free Cauchy-Schwarz \(L_2\) norms.
-Kahan guards cover NaN, directed rounding, and hybrid Ozaki-I/II splits.
-All eight verified architectures yield identical 64-bit FNV-1a bit digests.
-Parity holds across 17 GEMM and 106-bit double-double (=s = 24=) configs.
-The same engine lowers GPU-resident blocked Cholesky for =1/r= GP matrices.
-At =N = 8192= on RTX 5070 (v0.7.0 e2e), Q16.112 =s = 14= runs in 167.360 ms.
-That is 2.76x faster than cuSOLVER FP64 at 461.251 ms.
-The older factor-only figure on that matrix was 3.17x--3.53x.
-See @@rst::doc:`ozaki_and_hardware`@@ for instruction details and tables.
+The GPU, AMX and VNNI examples multiply centered byte residues of scaled integer
+inputs.
+A single fixed-point fraction can lose a small integer when large products
+cancel.
+The standalone matrix drivers reuse a prefix of the residues to recover the
+integer before applying the scale.
+Their proof assumes that the required integer is in the signed range.
+Input rounding and the choice of scale are separate questions.
+
+The Gaussian-process Cholesky examples and the runtime-compiled kernels have
+their own reconstruction paths.
+Their measured digests describe particular inputs.
+See @@rst::doc:`ozaki_and_hardware`@@ for the arithmetic, the header test and
+the release-specific measurements.
 
 * Exact products, logical order, and goal certificates
 

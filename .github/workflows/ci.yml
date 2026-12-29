@@ -14,6 +14,63 @@ permissions:
   contents: read
 
 jobs:
+  prefix-recovery:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Reconstruct all 24 prefixes with two integer widths
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+            -fno-sanitize-recover=all tests/q112_recovery.cpp -o "$RUNNER_TEMP/recovery"
+          "$RUNNER_TEMP/recovery"
+      - name: Check the covariance factor and callback dimensions
+        run: |
+          c++ -std=c++17 -O3 -Wall -Wextra -Werror -ffp-contract=off \
+            -fsanitize=undefined -fno-sanitize-recover=all \
+            tests/gpr_covariance.cpp -o "$RUNNER_TEMP/covariance"
+          "$RUNNER_TEMP/covariance"
+      - name: Check the enclosure for covariance kernel arguments
+        run: |
+          c++ -std=c++17 -O3 -Wall -Wextra -Werror -ffp-contract=off \
+            -fsanitize=undefined -fno-sanitize-recover=all \
+            tests/gpr_kernel_exp.cpp -o "$RUNNER_TEMP/kernel"
+          "$RUNNER_TEMP/kernel"
+      - name: Check the GPRidge training product through the host interface
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -ffp-contract=off \
+            -fno-tree-vectorize -fsanitize=undefined -fno-sanitize-recover=all \
+            -DRGSM_WASM_CPU -DRGSM_GPRIDGE_STATIC -Iintegrations/gpridge \
+            tests/gpr_training_product.cpp integrations/gpridge/rgsafemath_wasm_cuda.cpp \
+            -x c++ integrations/gpridge/rgsafemath_gpr_training_product.cu \
+            -o "$RUNNER_TEMP/training" -lm
+          "$RUNNER_TEMP/training"
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -ffp-contract=off \
+            -fno-tree-vectorize -fsanitize=undefined -fno-sanitize-recover=all \
+            -DRGSM_WASM_CPU -DRGSM_GPRIDGE_STATIC -Iintegrations/gpridge \
+            tests/gpr_long_product.cpp integrations/gpridge/rgsafemath_wasm_cuda.cpp \
+            -x c++ integrations/gpridge/rgsafemath_gpr_training_product.cu \
+            -o "$RUNNER_TEMP/long_training" -lm
+          "$RUNNER_TEMP/long_training"
+      - name: Check rounded Gram entries and exact completion
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -ffp-contract=off \
+            -fno-tree-vectorize -fsanitize=undefined -fno-sanitize-recover=all \
+            -DRGSM_WASM_CPU -DRGSM_GPRIDGE_STATIC -Iinclude -Iintegrations/gpridge \
+            tests/gpr_gram.cpp integrations/gpridge/rgsafemath_wasm_cuda.cpp \
+            -x c++ integrations/gpridge/rgsafemath_gpr_training_product.cu \
+            -o "$RUNNER_TEMP/gram" -lm
+          "$RUNNER_TEMP/gram"
+      - name: Check C declarations and odd rectangular products
+        run: |
+          cc -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only integrations/gpridge/rgsafemath_gram.h
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -ffp-contract=off \
+            -fno-tree-vectorize -fsanitize=undefined -fno-sanitize-recover=all \
+            -DRGSM_WASM_CPU -DRGSM_GPRIDGE_STATIC -Iintegrations/gpridge \
+            tests/gpr_shapes.cpp integrations/gpridge/rgsafemath_wasm_cuda.cpp \
+            -x c++ integrations/gpridge/rgsafemath_gpr_training_product.cu \
+            -o "$RUNNER_TEMP/shapes" -lm
+          "$RUNNER_TEMP/shapes"
+
   version-and-hygiene:
     runs-on: ubuntu-latest
     steps:

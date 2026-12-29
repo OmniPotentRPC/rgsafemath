@@ -4,6 +4,11 @@ PROJECT_BRIEF          = "Certified IEEE-754 numerical kernels, zero-FP64-loop Q
 OUTPUT_DIRECTORY       = _build/doxygen
 INPUT                  = ../include
 RECURSIVE              = YES
+# Parse the Enzyme registration arrays as variables with initializers.
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+EXPAND_ONLY_PREDEF     = YES
+PREDEFINED             = __attribute__(x)=
 STRIP_FROM_PATH        = ".."
 GENERATE_HTML          = YES
 HTML_OUTPUT            = html

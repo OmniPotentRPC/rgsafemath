@@ -90,7 +90,24 @@ from the C ABI representation of `rgsafemath_repro_acc_t`.
   AVX-512 square root normalizes a short subnormal in registers.
   A one-window product adds the exact products with AVX-512 IFMA.
   The float64 kernels remain the default path.
-- **Multi-vendor zero-FP64-loop `Q16.112` Ozaki Scheme II CRT & GPU Cholesky (`v0.5.1`):** Replaces floating-point CRT loops with exact 128-bit `Q16.112` 39-bit Barrett integer reconstruction (`0` FP64, `0` `%`/`/` inside the `r`-loop), overflow/underflow-free Cauchy-Schwarz `L2` scaling (`+8.59` bits, `16.6x` error reduction at `s=12`), and Kahan NaN/interval/hybrid-split guards. Verified **0-bit identical** (exact 64-bit FNV-1a hashes across all 17 GEMM/DD configs) across **8 architectures & 3 silicon vendors**: NVIDIA H100 (`50.3-67.3 TF/s`), L40S (`22.0-27.7x`), A100 (`1.09-1.44x`), RTX 5070 (`30.6-41.3x`), TITAN RTX (`15.7-20.7x`), AMD Instinct MI210 (`MFMA`/HIP, `1.64x` DD), Intel Xeon Emerald Rapids **AMX** (`_tile_dpbssd`, `1.59-1.73x`), and AMD Ryzen 9 9950X **Zen 5 VNNI** (`vpdpbusd`, `1.41x`). GPU-resident blocked Cholesky for `gpridge` `1/r` GP covariance reaches **3.17-3.53x** over cuSOLVER FP64 on RTX 5070 (`N=8192`) with 0-bit parity between Blackwell and Ampere.
+- **Integer recovery in Ozaki scheme II.** The GPRidge training product
+  and the standalone GPU, AMX and VNNI drivers recover the integer before
+  rescaling. A second 112-bit fraction reuses a prefix of the residues
+  when one fraction loses small cancellation residuals. Host and device code
+  can also use 64-bit sums. At 24 moduli,
+  [paired24.hpp](integrations/gpu_ozaki/paired24.hpp) provides two-sum
+  plans with 101-bit weights or 96-bit table entries.
+  [triple24.hpp](integrations/gpu_ozaki/triple24.hpp) uses three sums
+  with 70-bit weights or 65-bit entries. Both headers take the residues
+  in the original order and return the full signed integer.
+  [range24.hpp](integrations/gpu_ozaki/range24.hpp) uses 52 linear terms
+  or 48 lookups when a bound on the dot product saves three range bits.
+  A separate byte check recovers the full range when needed.
+  The fixed tables have views that borrow a device copy of the entries.
+  The [derivation and checks](docs/orgmode/explanation/ozaki_and_hardware.org)
+  distinguish reconstruction from input rounding and state the range
+  condition. For a correctly rounded dot over the full binary64 range,
+  use the exact product accumulator.
 - **Kahan & SIAM numerical safety primitives (`siam.rs`, `v0.5.1`):** 256-bit MPFR-verified `no_std` implementations of `solve_quadratic_real`, `kahan_triangle_area`, `angle_rad`, `acute_angle_rad`, `subspace_angles_rad`, `welford_stats`/`chan_merge`, `comp_horner`, `comp_clenshaw` (with forward error bound), `log1mexp`, `blue_norm2`, `ruiz_equilibrate`, `robust_complex_div`, `safe_givens`, and `mgs2_reorthogonalize`.
 
 - **Runtime-dispatched SIMD Error-Free Transformations (EFT):** AVX-512F (8-wide dual-accumulator), AVX2+FMA (4-wide), AArch64 NEON, and 4-way unrolled scalar fallbacks for `sum2`, `dot2`, `gemv_dot2`, `gemm_dot2`, `csr_dot2_residual`, and arbitrary-order `sum_k` / `dot_k` (Ogita-Rump-Oishi).
@@ -122,6 +139,12 @@ from the C ABI representation of `rgsafemath_repro_acc_t`.
 - **Full polyglot parity:** Rust, C11, C++20 (`std::span`), Fortran 2008, and Python expose the same kernel families, except for `statistics`, `spd`, `simpson`, `outward`, and `double_double`, which are in Rust only: batched SIMD slices, Kahan/SIAM `siam.rs`, GIL-releasing array kernels, and PEP 561 `py.typed` stubs. Packaging remains `rgsafemath-core`, the C11 ABI (`include/rgsafemath.h`), the C++20 wrapper (`include/rgsafemath.hpp`), Fortran 2008 (`fortran/`), PyO3 wheels, CMake (`-DRGSAFEMATH_WITH_HIGHWAY=ON`), Meson (`-Dwith_highway=auto`), and Pixi.
 
 ## Exact products, intervals, and goal certificates
+
+The [GPRidge Gram product](docs/orgmode/explanation/ozaki_and_hardware.org)
+checks the rounding of each dot of the original binary64 rows. The C
+interface marks undecided entries. The C++17 `certified_gram` wrapper
+completes them with exact products. Both can use one extra byte matrix
+product to correct the input rounding error before checking the bounds.
 
 These contracts are separate from reproducible finite summation. The **2.00 Gelem/s** figure above is the v0.4.0 AVX-512 `repro_sum` measurement at `N = 65536`. The mixed-exponent comparison is `benchmarks/results/xsum_parity_9950x.json`.
 

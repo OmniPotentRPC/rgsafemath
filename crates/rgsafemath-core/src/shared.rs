@@ -280,7 +280,10 @@ mod tests {
         for len in [0, 1, 64, 4095, 4096, 10_003] {
             let mut out = vec![0.0; len];
             let map = |at: usize, part: &mut [f64]| {
-                assert!(at % 64 == 0 && (part.len() % 64 == 0 || at + part.len() == len));
+                assert!(
+                    at.is_multiple_of(64)
+                        && (part.len().is_multiple_of(64) || at + part.len() == len)
+                );
                 for (i, x) in part.iter_mut().enumerate() {
                     *x += (at + i + 1) as f64;
                 }

@@ -400,7 +400,7 @@ fn exact_solutions(seed: u64, orders: &[usize], systems: &[usize]) {
                 let alpha = alphas[round % alphas.len()];
                 let pad = round % 3;
                 for (turn, tuning) in TUNINGS.iter().enumerate() {
-                    if turn != 0 && (turn + round) % 3 != 0 {
+                    if turn != 0 && !(turn + round).is_multiple_of(3) {
                         continue;
                     }
                     let got = run(tuning, case, m, n, alpha, a_at, |i, j| b[i * n + j], pad);
@@ -514,7 +514,7 @@ fn the_residual_stays_inside_the_bound_under_every_tuning() {
             let full = operand(case, order, a_at);
             let alpha: f64 = alphas[round % alphas.len()];
             for (turn, tuning) in TUNINGS.iter().enumerate() {
-                if turn != 0 && (turn + round) % 3 != 0 {
+                if turn != 0 && !(turn + round).is_multiple_of(3) {
                     continue;
                 }
                 let got = run(tuning, case, m, n, alpha, a_at, |i, j| b[i * n + j], 1);

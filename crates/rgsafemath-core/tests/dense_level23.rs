@@ -966,9 +966,9 @@ fn a_zero_sum_is_a_positive_zero_in_the_matrix_vector_product() {
                 // odd count.
                 let cancelling: Vec<f64> = (0..len_x)
                     .map(|s| {
-                        if len_x % 2 == 1 && s == len_x - 1 {
+                        if !len_x.is_multiple_of(2) && s == len_x - 1 {
                             0.0
-                        } else if s % 2 == 0 {
+                        } else if s.is_multiple_of(2) {
                             3.0
                         } else {
                             -3.0

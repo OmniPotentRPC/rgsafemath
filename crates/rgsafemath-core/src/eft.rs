@@ -3434,18 +3434,22 @@ mod tests {
                 for x in x.iter_mut().chain(&mut y) {
                     *x = (bits.next() % 7) as f64 - 3.0;
                 }
-                if n > 0 && bits.next() % 2 == 0 {
+                if n > 0 && bits.next().is_multiple_of(2) {
                     (x[0], y[0]) = (9_007_199_254_740_992.0, 1.0);
                 }
             }
             // Zeros in most places.
             6 => {
                 for x in x.iter_mut().chain(&mut y) {
-                    *x = if bits.next() % 4 == 0 { *x } else { -0.0 };
+                    *x = if bits.next().is_multiple_of(4) {
+                        *x
+                    } else {
+                        -0.0
+                    };
                 }
             }
             // One entry that no sum above an offset can take.
-            7 if n > 0 && bits.next() % 4 == 0 => {
+            7 if n > 0 && bits.next().is_multiple_of(4) => {
                 let at = (bits.next() % n as u64) as usize;
                 let which = (bits.next() % 4) as usize;
                 x[at] = [f64::INFINITY, f64::NAN, 1e300, 1e-310][which];

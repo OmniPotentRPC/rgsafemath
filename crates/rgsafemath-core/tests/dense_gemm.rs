@@ -766,7 +766,7 @@ fn a_tuning_of_any_size_is_valid() {
     let (m, n, k) = (50, 17, 19);
     let case = Integers::new(m, n, k, &mut rng);
     let want = case.product(-2, 3);
-    let mut round = 0;
+    let mut round = 0_usize;
     for kc in SIZES {
         for mc in SIZES {
             for nc in SIZES {
@@ -775,7 +775,7 @@ fn a_tuning_of_any_size_is_valid() {
                     mc,
                     nc,
                     unpacked: 0,
-                    asm: round % 2 == 0,
+                    asm: round.is_multiple_of(2),
                 };
                 let kept = raw.normalized();
                 assert!(
@@ -945,11 +945,11 @@ fn a_zero_sum_is_a_positive_zero() {
                         k,
                         1,
                         |i, p| {
-                            if i % 2 == 0 {
+                            if i.is_multiple_of(2) {
                                 -0.0
-                            } else if k % 2 == 1 && p == k - 1 {
+                            } else if !k.is_multiple_of(2) && p == k - 1 {
                                 0.0
-                            } else if p % 2 == 0 {
+                            } else if p.is_multiple_of(2) {
                                 3.0
                             } else {
                                 -3.0

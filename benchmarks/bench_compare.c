@@ -330,6 +330,11 @@ static const struct function scalars[] = {
     {"sinpi_certified", SCALAR, -4, 4, 0},
     {"cospi_certified", SCALAR, -4, 4, 0},
     {"sinhc_pair", PAIR, -4, 4, 0},
+    {"exp_certified", SCALAR, -20, 4, 0},
+    {"exp_certified", SCALAR, -706, 706, 0},
+    {"exp_certified", SCALAR, -745, -708.4, 0},
+    {"expm1_certified", SCALAR, -0.02, 0.02, 0},
+    {"expm1_certified", SCALAR, 45, 80, 0},
 };
 
 static const struct function slices[] = {
@@ -352,6 +357,11 @@ static const struct function slices[] = {
     {"repro_sum", SUM, -1, 1, 0},
     {"repro_dot", DOT, -1, 1, 0},
     {"blue_norm2", SUM, -1, 1, 0},
+    {"exp_slice", SLICE, -20, 4, 0},
+    {"exp_slice", SLICE, -706, 706, 0},
+    {"exp_slice", SLICE, -745, -708.4, 0},
+    {"expm1_slice", SLICE, -0.02, 0.02, 0},
+    {"expm1_slice", SLICE, 45, 80, 0},
 };
 
 /* Exact matrix products. */

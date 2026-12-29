@@ -381,7 +381,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/rust-std-x86_64-unknown-linux-gnu-1.100.1-h480d76f_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-64-2.28-h4ee821c_9.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-      - pypi: git+https://github.com/TurtleTech-ehf/meerkat.git?rev=35ad3c2105af23c9180aa40904c38bb6c639c4ac#35ad3c2105af23c9180aa40904c38bb6c639c4ac
+      - pypi: git+https://github.com/TurtleTech-ehf/meerkat.git?rev=5c03bc529c507ed3610d4ce5fe126feac9e7510c#5c03bc529c507ed3610d4ce5fe126feac9e7510c
       - pypi: git+https://github.com/TurtleTech-ehf/ookcite-ssg?subdirectory=packages%2Fsphinx-ookcite&tag=v0.2.6#08df0c2e3d72c1dfa4c5cd3542abe66d0935f4a3
       - pypi: https://files.pythonhosted.org/packages/00/be/d59db2d1d52697c6adc9eacaf50e8965b6345cc143f671e1ed068818d5cf/graphviz-0.20.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/01/ca/ada7f39c5a0977893e0ef809b1617b259b2d76f6382a7abad00dd6d77904/pcpp-1.30-py2.py3-none-any.whl
@@ -511,7 +511,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-64/rust-1.100.1-h0a167cc_1.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-64/tk-8.6.13-ha6c374e_4.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-64/zstd-1.6.0-h7710f1d_0.conda
-      - pypi: git+https://github.com/TurtleTech-ehf/meerkat.git?rev=35ad3c2105af23c9180aa40904c38bb6c639c4ac#35ad3c2105af23c9180aa40904c38bb6c639c4ac
+      - pypi: git+https://github.com/TurtleTech-ehf/meerkat.git?rev=5c03bc529c507ed3610d4ce5fe126feac9e7510c#5c03bc529c507ed3610d4ce5fe126feac9e7510c
       - pypi: git+https://github.com/TurtleTech-ehf/ookcite-ssg?subdirectory=packages%2Fsphinx-ookcite&tag=v0.2.6#08df0c2e3d72c1dfa4c5cd3542abe66d0935f4a3
       - pypi: https://files.pythonhosted.org/packages/00/be/d59db2d1d52697c6adc9eacaf50e8965b6345cc143f671e1ed068818d5cf/graphviz-0.20.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/01/ca/ada7f39c5a0977893e0ef809b1617b259b2d76f6382a7abad00dd6d77904/pcpp-1.30-py2.py3-none-any.whl
@@ -641,7 +641,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/rust-1.100.1-hdba5ebf_1.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/tk-8.6.13-hbeba79b_4.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.6.0-hc9dc16f_0.conda
-      - pypi: git+https://github.com/TurtleTech-ehf/meerkat.git?rev=35ad3c2105af23c9180aa40904c38bb6c639c4ac#35ad3c2105af23c9180aa40904c38bb6c639c4ac
+      - pypi: git+https://github.com/TurtleTech-ehf/meerkat.git?rev=5c03bc529c507ed3610d4ce5fe126feac9e7510c#5c03bc529c507ed3610d4ce5fe126feac9e7510c
       - pypi: git+https://github.com/TurtleTech-ehf/ookcite-ssg?subdirectory=packages%2Fsphinx-ookcite&tag=v0.2.6#08df0c2e3d72c1dfa4c5cd3542abe66d0935f4a3
       - pypi: https://files.pythonhosted.org/packages/00/be/d59db2d1d52697c6adc9eacaf50e8965b6345cc143f671e1ed068818d5cf/graphviz-0.20.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/01/ca/ada7f39c5a0977893e0ef809b1617b259b2d76f6382a7abad00dd6d77904/pcpp-1.30-py2.py3-none-any.whl
@@ -6523,9 +6523,9 @@ packages:
     - zstd >=1.6.0,<1.7.0a0
   size: 368181
   timestamp: 1795494307922
-- pypi: git+https://github.com/TurtleTech-ehf/meerkat.git?rev=35ad3c2105af23c9180aa40904c38bb6c639c4ac#35ad3c2105af23c9180aa40904c38bb6c639c4ac
+- pypi: git+https://github.com/TurtleTech-ehf/meerkat.git?rev=5c03bc529c507ed3610d4ce5fe126feac9e7510c#5c03bc529c507ed3610d4ce5fe126feac9e7510c
   name: meerkat-stats
-  version: 0.10.1
+  version: 0.10.4
   requires_dist:
   - myst-parser>=4 ; extra == 'site'
   - shibuya==2026.7.12 ; extra == 'site'
@@ -6536,7 +6536,7 @@ packages:
   requires_python: '>=3.11'
 - pypi: git+https://github.com/TurtleTech-ehf/ookcite-ssg?subdirectory=packages%2Fsphinx-ookcite&tag=v0.2.6#08df0c2e3d72c1dfa4c5cd3542abe66d0935f4a3
   name: sphinx-ookcite
-  version: 1.20.0
+  version: 0.2.6
   requires_dist:
   - sphinx>=7
   requires_python: '>=3.10'

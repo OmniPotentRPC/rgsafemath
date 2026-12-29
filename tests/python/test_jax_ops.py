@@ -340,7 +340,10 @@ def test_subnormal_numbers_count_on_the_cpu() -> None:
     sums = np.asarray(jax.jit(jax_ops.repro_sum, static_argnames="axis")(x, axis=-1))
     _bits_equal(sums, [exact(map(Fraction, row)) for row in x])
     dots = np.asarray(jax.jit(jax_ops.repro_dot)(x, y))
-    products = ((Fraction(a) * Fraction(b) for a, b in zip(*rows)) for rows in zip(x, y))
+    products = (
+        (Fraction(a) * Fraction(b) for a, b in zip(*rows, strict=True))
+        for rows in zip(x, y, strict=True)
+    )
     _bits_equal(dots, [exact(row) for row in products])
 
 

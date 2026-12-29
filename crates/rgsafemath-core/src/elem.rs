@@ -920,8 +920,8 @@ fn exp_subnormal(hi: f64, lo: f64, m: i32) -> f64 {
     let whole = significand >> shift;
     let fraction = significand - (whole << shift);
     let half = 1_u64 << (shift - 1);
-    let above = fraction > half
-        || (fraction == half && (lo > 0.0 || (lo == 0.0 && whole & 1 != 0)));
+    let above =
+        fraction > half || (fraction == half && (lo > 0.0 || (lo == 0.0 && whole & 1 != 0)));
     // A carry into bit 52 encodes the smallest normal result.
     f64::from_bits(whole + u64::from(above))
 }

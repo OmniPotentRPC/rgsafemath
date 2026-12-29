@@ -194,7 +194,7 @@
     "worst_x_hex": "0x4016232c472df656",
     "worst_got": 253.24277024842593,
     "worst_exact": "253.2427702484259128467",
-    "count_gt_0.50_ulp": 8,
+    "count_gt_0.50_ulp": 7,
     "count_gt_0.52_ulp": 0,
     "count_gt_1.00_ulp": 0,
     "mirror_bit_mismatches": 0

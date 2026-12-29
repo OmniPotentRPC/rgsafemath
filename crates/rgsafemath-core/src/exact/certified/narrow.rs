@@ -18,7 +18,8 @@ use super::{
     DEPTH, Known, OPEN, Operands, above_all, above_norm, agree, inverse_digit, is_zero, with_entry,
 };
 use crate::exact::DenseResidualError;
-use crate::lanes::packed::{Eight, Job, dispatch};
+use crate::lanes::Lanes;
+use crate::lanes::packed::{Eight, Four, Job, dispatch};
 use crate::lanes::raised::{Errors, Raised, Scale, power_above};
 use crate::lanes::sum::left_out;
 use crate::shared::{for_rows, threads};

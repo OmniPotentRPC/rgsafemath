@@ -617,14 +617,12 @@ pub fn ozaki2_dot(x: &[f64], y: &[f64], mode: OzakiMode) -> (f64, Option<f64>, u
 /// [`ozaki2_dot`] with its bound.
 fn inner_product(x: &[f64], y: &[f64]) -> (f64, f64, usize) {
     let [most_x, most_y] = dispatch(Largest([x, y]));
-    let mut sum = f64::NAN;
     if most_x.is_finite() && most_y.is_finite() {
         if most_x == 0.0 || most_y == 0.0 {
             return (0.0, 0.0, 0);
         }
         let (row, column) = (pow2_ceil_scale(most_x), pow2_ceil_scale(most_y));
-        let (mut bound, mut lost) = (0.0, 0.0);
-        sum = 0.0;
+        let (mut sum, mut bound, mut lost) = (0.0, 0.0, 0.0);
         for (x, y) in x.chunks(MAX_CRT_CHUNK).zip(y.chunks(MAX_CRT_CHUNK)) {
             let integer = integer_dot(x, y, [TOP / row, TOP / column]);
             let product = to_output(integer, row, column);
@@ -640,7 +638,7 @@ fn inner_product(x: &[f64], y: &[f64]) -> (f64, f64, usize) {
             return (sum, bound, MODULI);
         }
     }
-    sum = repro_dot(x, y);
+    let sum = repro_dot(x, y);
     (sum, error_once(sum), MODULI)
 }
 

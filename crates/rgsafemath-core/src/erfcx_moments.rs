@@ -1,4 +1,4 @@
-// MIT License
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
 //! Jointly certified positive moments, scaled derivatives, adjacent ratios,
@@ -50,8 +50,8 @@ const INV_SQRT_PI_DP: Interval = Interval {
     hi: f64::from_bits(0x3fe2_0dd7_5042_9b6e),
 };
 
-// High words and exact-rational norm/tail/derivative bounds of ERFCX_P, ERFCX_Q,
-// SLOPE_P, SLOPE_Q from `crate::special`.
+/// High words and exact-rational norm, tail, and derivative bounds of
+/// `ERFCX_P`, `ERFCX_Q`, `SLOPE_P`, and `SLOPE_Q` from `crate::special`.
 const P0_BITS: [u64; 12] = [
     0x3ff1_2f21_ddd9_f5e2,
     0xbfd4_d78e_7808_ec33,
@@ -126,8 +126,8 @@ const Q1_SUM: f64 = f64::from_bits(0x4005_939f_539a_a5d6);
 const Q1_LOW: f64 = f64::from_bits(0x3c8d_452c_807c_649a);
 const Q1_DER: f64 = f64::from_bits(0x4012_f38f_d0d5_faf1);
 
-// 256-panel ODE-residual certified relative model bounds for R0 and R1 on
-// t = (x - 3) / (x + 3) in [-1, 1] (matches scripts/certify/erfcx_ode_residual_cert.json).
+/// 256-panel ODE-residual certified relative model bounds for `R0` and `R1` on
+/// `t = (x - 3) / (x + 3) in [-1, 1]` matching `scripts/certify/erfcx_ode_residual_cert.json`.
 const E0_BITS: [u64; 256] = [
     0x3c64_e952_82cf_30d8,
     0x3c67_e66e_3791_4719,
@@ -692,10 +692,6 @@ pub struct ErfcxGap {
     pub steps: u32,
 }
 
-// ============================================================================
-// Binary64 nonnegative interval helpers
-// ============================================================================
-
 #[inline(always)]
 const fn pt_dp(x: f64) -> Interval {
     Interval { lo: x, hi: x }
@@ -775,10 +771,6 @@ fn acceptable_dp(x: Interval) -> bool {
         sub_up(x.hi, x.lo) <= mul_down(ACCEPT_REL_TOL, x.lo)
     }
 }
-
-// ============================================================================
-// Route 4: ODE-residual certified Mobius rational fast path
-// ============================================================================
 
 #[inline]
 fn eval_poly_iv(p: &[u64], asum: f64, lsum: f64, dsum: f64, t: f64, terr: f64) -> Interval {
@@ -919,10 +911,6 @@ fn rational_gap(x: f64) -> Option<Interval> {
     let (_, f1) = rational_pair(x)?;
     Some(pdiv_dp(pmul_dp(pt_dp(0.5), f1), pt_dp(x)))
 }
-
-// ============================================================================
-// Binary64 routes 1 (SmallX), 2 (Asymptotic), 3 (ContinuedFraction)
-// ============================================================================
 
 fn asymp_dp(n: usize, inv2: Interval, limit: usize) -> Option<Interval> {
     let cap = limit.min(MAX_SERIES_TERMS);
@@ -1129,10 +1117,6 @@ fn gap_dp(x: f64) -> Option<(Interval, ErfcxMomentMethod, u32)> {
     let g = pdiv_dp(pmul_dp(pt_dp(0.5), prof.moments[1]), pt_dp(x));
     Some((g, prof.method, prof.steps))
 }
-
-// ============================================================================
-// Binary128 escalation routes 11, 12, 13
-// ============================================================================
 
 #[inline]
 fn qp_tol() -> Binary128 {
@@ -1382,10 +1366,6 @@ fn gap_qp(x: f64) -> Option<(Interval, ErfcxMomentMethod, u32)> {
     Some((qp_to_dp_nonneg(g), method, steps))
 }
 
-// ============================================================================
-// Public entry points
-// ============================================================================
-
 /// Compute jointly certified enclosures of `F_j(x) = (-1)^j erfcx^(j)(x)`,
 /// `A_j(x) = sqrt(pi) x^(j+1) F_j(x) / j!`, and adjacent ratios
 /// `F_(j+1)(x) / F_j(x)` for `0 <= j <= max_order <= 64` and finite `x >= 0`.
@@ -1426,7 +1406,6 @@ pub fn erfcx_gap_certified(x: f64) -> Option<ErfcxGap> {
         return None;
     }
 
-    // Bounded-cost alternating series: 8 terms before the degree-12 rational.
     let mut dp_res: Option<(Interval, ErfcxMomentMethod, u32)> = None;
     if x >= 14.0 {
         let inv = pdiv_dp(pt_dp(1.0), pt_dp(x));
@@ -1472,11 +1451,8 @@ mod tests {
     fn zero_argument_matches_double_factorial_identities() {
         let res = erfcx_moments_certified(0.0, 16).unwrap();
         assert!(res.moments[0].lo <= 1.0 && res.moments[0].hi >= 1.0);
-        // F_2(0) = 2 * F_0(0) = 2.0
         assert!(res.moments[2].lo <= 2.0 && res.moments[2].hi >= 2.0);
-        // F_4(0) = 2 * 3 * F_2(0) = 12.0
         assert!(res.moments[4].lo <= 12.0 && res.moments[4].hi >= 12.0);
-        // Normalized A_j(0) = 0
         for &a in &res.normalized {
             assert_eq!(a.lo, 0.0);
             assert_eq!(a.hi, 0.0);
@@ -1506,7 +1482,6 @@ mod tests {
             assert_eq!(prof.normalized.len(), 65);
             assert_eq!(prof.ratios.len(), 64);
 
-            // Check log-convexity of moments and positivity of intervals.
             for j in 0..=64 {
                 assert!(prof.moments[j].lo >= 0.0 && prof.moments[j].lo <= prof.moments[j].hi);
                 assert!(
@@ -1520,7 +1495,6 @@ mod tests {
             if x <= 1.0e150 {
                 let y0 = erfcx_certified(x);
                 let y1 = -erfcx_deriv_certified(x);
-                // special.rs values are ~0.5 ULP accurate, so within 2 ULP of certified interval.
                 assert!(
                     y0 >= prof.moments[0].lo.next_down().next_down()
                         && y0 <= prof.moments[0].hi.next_up().next_up(),

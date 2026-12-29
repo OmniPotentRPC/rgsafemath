@@ -1,4 +1,4 @@
-// MIT License
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
 //! Generic outward-rounded matrix residual and Neumann inverse error bounds.
@@ -89,11 +89,37 @@ fn pos_upper(s: f64, gamma: f64, sub: f64) -> f64 {
     div_up(add_up(s, sub), sub_down(1.0, gamma))
 }
 
+/// Column-major matrix dimensions `(m, k, n)` for `R = C - A * B`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidualDims {
+    /// Row count of `A`, `C`, `R`, and `E`.
+    pub m: usize,
+    /// Shared inner dimension of `A` and `B`.
+    pub k: usize,
+    /// Column count of `B`, `C`, `R`, and `E`.
+    pub n: usize,
+}
+
+impl ResidualDims {
+    /// Construct a column-major residual dimension triple `(m, k, n)`.
+    #[inline]
+    #[must_use]
+    pub const fn new(m: usize, k: usize, n: usize) -> Self {
+        Self { m, k, n }
+    }
+}
+
 /// Compute outward row-wise absolute sum upper bounds `row_out[i] >= sum_j |A[i, j]|`
 /// for a column-major `m x k` matrix `A`.
 ///
 /// The result can be cached across repeated query batches against the same
 /// matrix `A`.
+///
+/// # Errors
+/// Returns [`ResidualBoundError::Shape`] when `m * k` overflows or buffer
+/// lengths do not match, [`ResidualBoundError::InvalidValue`] when `k` exceeds
+/// the supported inner dimension or `a` contains a non-finite entry, and
+/// [`ResidualBoundError::Overflow`] when an outward row sum overflows binary64.
 pub fn row_abs_upper_colmajor(
     m: usize,
     k: usize,
@@ -130,11 +156,14 @@ pub fn row_abs_upper_colmajor(
 /// `row_abs >= |A| * 1`.
 ///
 /// Dimensions are `A: (m, k)`, `B: (k, n)`, `C/R/E: (m, n)`, `row_abs: (m)`.
-#[allow(clippy::too_many_arguments)]
+///
+/// # Errors
+/// Returns [`ResidualBoundError::Shape`] when dimensions overflow or slice
+/// lengths disagree, [`ResidualBoundError::InvalidValue`] on negative or
+/// non-finite inputs, and [`ResidualBoundError::Overflow`] when any residual
+/// or radius overflows binary64.
 pub fn fma_residual_bound_colmajor(
-    m: usize,
-    k: usize,
-    n: usize,
+    dims: ResidualDims,
     a: &[f64],
     b: &[f64],
     c: &[f64],
@@ -142,6 +171,7 @@ pub fn fma_residual_bound_colmajor(
     r_out: &mut [f64],
     e_out: &mut [f64],
 ) -> Result<(), ResidualBoundError> {
+    let ResidualDims { m, k, n } = dims;
     let mk = m.checked_mul(k).ok_or(ResidualBoundError::Shape)?;
     let kn = k.checked_mul(n).ok_or(ResidualBoundError::Shape)?;
     let mn = m.checked_mul(n).ok_or(ResidualBoundError::Shape)?;
@@ -209,6 +239,13 @@ pub fn fma_residual_bound_colmajor(
 /// `||A^-1 - Z||_inf <= ||Z||_inf ||I - A Z||_inf / (1 - ||I - A Z||_inf)`.
 ///
 /// Exploits row sparsity in `A` to tighten the per-row error factor `gamma`.
+///
+/// # Errors
+/// Returns [`ResidualBoundError::Shape`] when `n` is zero, exceeds the maximum
+/// dimension, or slice lengths disagree; [`ResidualBoundError::InvalidValue`]
+/// on non-finite entries; [`ResidualBoundError::NotContracting`] when the
+/// certified residual norm is at least `1`; and [`ResidualBoundError::Overflow`]
+/// when intermediate or final bounds overflow binary64.
 pub fn inverse_residual_bound(
     n: usize,
     a: &[f64],
@@ -298,7 +335,6 @@ mod tests {
 
     #[test]
     fn fma_residual_bound_encloses_exact_residual() {
-        // Column-major A (2x3), B (3x2), C (2x2) with severe cancellation.
         let a = [1.0e8, 1.0, 2.0, 3.0, -1.0e8, 4.0];
         let b = [1.0e8, 1.5, 1.0e8, 1.0, 2.0, 1.0];
         let c = [3.0, 1.0e8 + 4.5 + 4.0e8, 4.0, 11.0];
@@ -310,7 +346,16 @@ mod tests {
 
         let mut r = [0.0; 4];
         let mut e = [0.0; 4];
-        fma_residual_bound_colmajor(2, 3, 2, &a, &b, &c, &row_abs, &mut r, &mut e).unwrap();
+        fma_residual_bound_colmajor(
+            ResidualDims::new(2, 3, 2),
+            &a,
+            &b,
+            &c,
+            &row_abs,
+            &mut r,
+            &mut e,
+        )
+        .unwrap();
 
         let mut r_exact = [0.0; 4];
         gemm_exact_residual_colmajor(&a, &b, &c, 2, 3, 2, &mut r_exact).unwrap();
@@ -327,7 +372,6 @@ mod tests {
 
     #[test]
     fn inverse_residual_bound_encloses_true_inverse_error() {
-        // A = [[4, 1], [1, 3]], det = 11, A^-1 = [[3/11, -1/11], [-1/11, 4/11]]
         let a = [4.0, 1.0, 1.0, 3.0];
         let z = [
             3.0 / 11.0 + 1.0e-5,
@@ -336,11 +380,9 @@ mod tests {
             4.0 / 11.0 - 2.0e-5,
         ];
         let bnd = inverse_residual_bound(2, &a, &z).unwrap();
-        // True ||A^-1 - Z||_inf = max(1e-5, 2e-5) = 2e-5
         assert!(bnd.inv_error >= 2.0e-5);
         assert!(bnd.inv_error < 1.0e-4);
 
-        // Non-contracting approximate inverse must be rejected.
         let z_bad = [0.0, 0.0, 0.0, 0.0];
         assert_eq!(
             inverse_residual_bound(2, &a, &z_bad),

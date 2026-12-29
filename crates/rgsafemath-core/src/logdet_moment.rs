@@ -1,4 +1,4 @@
-// MIT License
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
 //! Deterministic outward-rounded third-order log-determinant residual moment
@@ -56,7 +56,6 @@ pub fn logdet_moment_bounds(
     let mut lo = sub_down(trace_lo, div_up(sq_hi, denom_lo));
     let mut hi = sub_up(trace_hi, div_down(sq_lo, denom_hi));
 
-    // Symmetric third-order Taylor remainder is tighter for small rho.
     let rem = div_up(mul_up(rho, sq_hi), mul_down(3.0, sub_down(1.0, rho)));
     lo = lo.max(sub_down(sub_down(trace_lo, mul_up(0.5, sq_hi)), rem));
     hi = hi.min(add_up(sub_up(trace_hi, mul_down(0.5, sq_lo)), rem));
@@ -133,7 +132,6 @@ mod tests {
                 "miss on {eigs:?}: exact={exact:?}, iv={iv:?}"
             );
         }
-        // Small rho should yield O(rho * s) width << O(s) first-order width.
         let small = [1e-3, -1e-3, 5e-4, -5e-4];
         let iv = logdet_moment_from_spectrum(&small).unwrap();
         let s: f64 = small.iter().map(|x| x * x).sum();

@@ -1,10 +1,11 @@
-// MIT License
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
 //! Exact ordering, adjacent bit stepping, outward `f64` narrowing, and
 //! outward-rounded interval arithmetic for [`Binary128`].
 
 use core::cmp::Ordering;
+use core::ops::{Add, Div, Mul, Neg, Sub};
 
 use crate::Interval;
 
@@ -227,7 +228,6 @@ impl Binary128Interval {
 
     /// Outward interval addition `self + rhs`.
     #[inline]
-    #[allow(clippy::should_implement_trait)]
     pub fn add(self, rhs: Self) -> Self {
         if self.lo.is_zero() && self.hi.is_zero() {
             return rhs;
@@ -243,7 +243,6 @@ impl Binary128Interval {
 
     /// Outward interval subtraction `self - rhs`.
     #[inline]
-    #[allow(clippy::should_implement_trait)]
     pub fn sub(self, rhs: Self) -> Self {
         if rhs.lo.is_zero() && rhs.hi.is_zero() {
             return self;
@@ -273,7 +272,6 @@ impl Binary128Interval {
 
     /// Outward general interval multiplication for arbitrary signs.
     #[inline]
-    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
         if (self.lo.is_zero() && self.hi.is_zero()) || (rhs.lo.is_zero() && rhs.hi.is_zero()) {
             return Self::ZERO;
@@ -309,7 +307,6 @@ impl Binary128Interval {
 
     /// Outward division `self / rhs` where `rhs` does not contain zero.
     #[inline]
-    #[allow(clippy::should_implement_trait)]
     pub fn div(self, rhs: Self) -> Self {
         if rhs.lo.gt(Binary128::ZERO) {
             if self.lo.ge(Binary128::ZERO) {
@@ -400,7 +397,56 @@ impl Binary128Interval {
     }
 }
 
+impl Neg for Binary128Interval {
+    type Output = Self;
+
+    #[inline]
+    fn neg(self) -> Self {
+        self.negate()
+    }
+}
+
+impl Add for Binary128Interval {
+    type Output = Self;
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self::add(self, rhs)
+    }
+}
+
+impl Sub for Binary128Interval {
+    type Output = Self;
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self::sub(self, rhs)
+    }
+}
+
+impl Mul for Binary128Interval {
+    type Output = Self;
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        Self::mul(self, rhs)
+    }
+}
+
+impl Div for Binary128Interval {
+    type Output = Self;
+
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        Self::div(self, rhs)
+    }
+}
+
 /// Outward enclosure of `atanh(a)` for `0 <= a <= 0.25`.
+///
+/// Sums 25 odd powers and adds the geometric tail upper bound
+/// `a^(2*TERMS + 1) / ((2*TERMS + 1) * (1 - a^2))`, which stays below
+/// `2^-131` for `a <= 0.18`.
 fn atanh_nonneg(a: Binary128) -> Binary128Interval {
     if a.is_zero() {
         return Binary128Interval::ZERO;
@@ -409,14 +455,12 @@ fn atanh_nonneg(a: Binary128) -> Binary128Interval {
     let a2 = a_iv.pmul(a_iv);
     let mut pow = a_iv;
     let mut sum = a_iv;
-    // 25 terms: a^51 / (51 * (1 - a^2)) <= 0.18^51 / 49 < 2^-131 << 2^-113.
     const TERMS: u64 = 25;
     for k in 1..TERMS {
         pow = pow.pmul(a2);
         let term = pow.pdiv(Binary128Interval::from_u64(2 * k + 1));
         sum = sum.add(term);
     }
-    // Tail remainder <= a^(2*TERMS + 1) / ((2*TERMS + 1) * (1 - a^2)).
     let next_pow = pow.pmul(a2);
     let denom = Binary128Interval::ONE.sub(a2);
     let tail = next_pow.pdiv(Binary128Interval::from_u64(2 * TERMS + 1).pmul(denom));
@@ -427,6 +471,9 @@ fn atanh_nonneg(a: Binary128) -> Binary128Interval {
 }
 
 /// Outward enclosure of `ln(v)` for strictly positive finite `v`.
+///
+/// Reduces `m` below `sqrt(2)` so `|t| = |(m - 1)/(m + 1)| < 0.172` and bounds
+/// endpoints separately using strict monotonicity of `atanh` on `(-1, 1)`.
 fn ln_point(v: Binary128) -> Option<Binary128Interval> {
     if v == Binary128::ONE {
         return Some(Binary128Interval::ZERO);
@@ -441,7 +488,6 @@ fn ln_point(v: Binary128) -> Option<Binary128Interval> {
     let mut e = lsb_exp + msb;
     let norm_sig = sig << (112 - msb);
     let mut m = pack_normal(0, 0, norm_sig);
-    // Threshold near sqrt(2) keeps |t| = |(m - 1)/(m + 1)| < 0.172.
     let sqrt2_thresh = Binary128::from_f64(core::f64::consts::SQRT_2);
     if m.gt(sqrt2_thresh) {
         m = pack_normal(0, -1, norm_sig);
@@ -451,7 +497,6 @@ fn ln_point(v: Binary128) -> Option<Binary128Interval> {
     let t = m_iv
         .sub(Binary128Interval::ONE)
         .div(m_iv.add(Binary128Interval::ONE));
-    // atanh is strictly increasing on (-1, 1); bound endpoints separately.
     let atanh_lo = if t.lo.sign_bit() != 0 {
         atanh_nonneg(t.lo.neg()).negate().lo
     } else {
@@ -517,13 +562,11 @@ mod tests {
         assert!(ln2.lo.le(LN2_HI) && ln2.hi.ge(LN2_LO));
         assert!(ln2.relative_ok(Binary128::from_f64(1e-30)));
 
-        // Verify ln(exp_like) monotonicity and additivity ln(6) in ln(2) + ln(3).
         let ln3 = Binary128Interval::from_u64(3).ln().unwrap();
         let ln6 = Binary128Interval::from_u64(6).ln().unwrap();
-        let sum = ln2.add(ln3);
+        let sum = ln2 + ln3;
         assert!(sum.lo.le(ln6.hi) && ln6.lo.le(sum.hi));
 
-        // Verify 1/sqrt(pi) against PI.
         let prod = Binary128Interval::INV_SQRT_PI
             .pmul(Binary128Interval::INV_SQRT_PI)
             .pmul(Binary128Interval::PI);

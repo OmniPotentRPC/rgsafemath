@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-29
+
 ### Added
 - **Logarithms to the bases 2 and 10 (`elem`):**
   - `log2_certified` and `log10_certified` cover every binary64 number, with a largest error of `0.501 ULP`. A power of the base has its exact logarithm.

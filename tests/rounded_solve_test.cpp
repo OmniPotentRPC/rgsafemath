@@ -139,6 +139,27 @@ int main() {
         CHECK(rhs[0] == 0 && rhs[1] == 1.0 / 3 && rhs[2] == 0);
     }
 
+    // A proposed zero is evidence only if the original matrix maps the
+    // scaled column to the exact right-hand side. A tiny coupling rejects
+    // the proposal even when the solver never sees its residual.
+    {
+        constexpr double d = std::numeric_limits<double>::denorm_min();
+        constexpr Four coupled{1, d, d, 3};
+        constexpr Pair rhs{0, 1};
+        Pair result{7, 9};
+        auto incomplete = [](std::span<double> x) {
+            x[0] = 0;
+            x[1] /= 3;
+            return true;
+        };
+        CHECK(rounded_spd_solve_cm(coupled, 2, rhs, result, incomplete) == inconclusive);
+        CHECK(result[0] == 7 && result[1] == 9);
+
+        constexpr Four singular{0, 0, 0, 3};
+        CHECK(rounded_spd_solve_cm(singular, 2, rhs, result, incomplete) == inconclusive);
+        CHECK(result[0] == 7 && result[1] == 9);
+    }
+
     // A wide batch exceeds the residual cache. Replaying each component
     // must handle the same cancellation, corrections and in-place output.
     {

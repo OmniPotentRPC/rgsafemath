@@ -4,6 +4,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- The C++ solver can prove exact zeros in columns with non-dyadic components by checking an integer multiple of the solution against the original matrix.
+
 ## [0.18.0] - 2026-12-28
 
 ### Added

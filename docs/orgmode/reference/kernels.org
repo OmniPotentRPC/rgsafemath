@@ -764,6 +764,21 @@ MiB.
 For a wider batch it recomputes each component from the saved terms.
 Both paths round once when passing the residual to the solver.
 
+An exact zero can defeat a norm bound even in a well-conditioned system.
+For example, take =A= with rows =(4,1,0)=, =(1,3,0)= and =(0,0,3)=.
+The right-hand side =(1,3,1)= gives =(0,1,1/3)=.
+A binary expansion for =1/3= leaves a residual in the third row.
+Using that residual for the first row would require an error smaller than
+half the smallest subnormal.
+
+For such a column, the solver tries a common denominator =q= up to =2^20=
+and an integer vector =p=.
+It checks every digit of =A p - q b= with the exact product accumulator.
+Only exact cancellation in every row and a proof of positive definiteness
+justify rounding =p / q= component by component.
+The denominator limit bounds the search and never relaxes the equality.
+The direct check of a supplied high and low pair leaves the pair unchanged.
+
 A caller with a worker pool can pass a final argument =rows(count, work)=.
 It must call =work(i)= once for each row from zero through =count - 1= and join
 all workers before returning.

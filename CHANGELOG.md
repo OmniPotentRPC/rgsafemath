@@ -9,12 +9,32 @@ All notable changes to `rgsafemath` will be documented in this file.
   - `log2_certified` and `log10_certified` cover every binary64 number, with a largest error of `0.501 ULP`. A power of the base has its exact logarithm.
 - **Incomplete gamma function (`statistics`):**
   - `gamma_inc_certified` returns both tails of the regularized incomplete gamma function, each within `0.502 ULP`, for a parameter up to `2^900`. They are the tails of the gamma, chi-squared, and Poisson distributions.
+- **Quantile of the beta distribution (`statistics`):**
+  - `beta_quantile_certified` inverts `beta_inc_certified`. It takes a probability and its complement and returns `x` and `1 - x`, each within `0.501 ULP`, for parameters up to `2^900`.
 - **Compensated sum of an iterator (`eft`):**
   - `Sum2` implements `FromIterator<f64>` and `Extend<f64>`. `values.collect::<Sum2>().value()` has the bits of `sum2_seq`.
 - **C, C++, Fortran, and Python:**
-  - C has these functions with the prefix `rgsafemath_`, and C++ in the namespace `rgsafemath`. Fortran and Python have both logarithms.
+  - C has both logarithms, `gamma_inc_certified` and `beta_quantile_certified` with the prefix `rgsafemath_`, and C++ in the namespace `rgsafemath`. Fortran and Python have both logarithms.
 - **Searches and reference values (`scripts/certify`):**
-  - `sweep_hard_cases.c` covers both logarithms with 16 intervals, and `sweep_statistics.c` the incomplete gamma function with 10 boxes. `statistics_oracles.py` has reference values for it.
+  - `sweep_hard_cases.c` covers both logarithms with 16 intervals, and `sweep_statistics.c` the incomplete gamma function with 10 boxes and the beta quantile with 16. `statistics_oracles.py` has reference values for both.
+
+### Changed
+- `exact_gemm` with the automatic backend and `gemm_exact_residual` compute most outputs with about twice the working precision, certifying residuals, ties and products with zeros while keeping every output bit identical.
+- The backends `output_lattice_crt` and `output_lattice_sparse_low_byte` work with the residues for sixteen moduli at a time and on all threads; a 128-bit fraction decides rounding for almost every output with identical bits.
+- `BayesianDispatcher` starts from the same expected times on every CPU and skips the operand scan when a sample shows certificates are fastest.
+- The slices of `erf`, `erfc`, `atan`, `asin` and `acos` take two vectors at a time, with identical bits and half the compile memory for the C library.
+- `ln_beta_certified`, `beta_inc_certified`, `student_t_sf_certified`, `student_t_cdf_certified`, and `student_t_quantile_certified` are compiled once instead of inlined at every call site, keeping every bit unchanged.
+- `SpdFactor` and `proves_positive_definite` factor and solve lower triangles in strips of eight rows across threads, preserving every output bit.
+- `eig_cert` compares a matrix with its transpose in tiles to bound skew symmetry.
+
+### Deprecated
+- `BayesianDispatcher::from_topology` is the same as `BayesianDispatcher::new`, because the topology no longer changes the start.
+
+### Fixed
+- The exact functions and eigenpair refinement compute in the default floating-point environment and restore the caller's environment on return, returning the same bits under non-default rounding modes or flush-to-zero.
+- `output_lattice_split_k_partial`, `output_lattice_finalize_from_residues` and `output_lattice_integer_from_residues` return `Shape` for invalid lattice tiles, common-factor moduli or impossible lattice exponents.
+- `beta_inc_certified` keeps the digits of a tail for tiny parameters below `3e-275`.
+- `eig_cert` proves the Weyl radius with factor and solver errors, and `goal_cert` reports a noise floor above the matrix and widens for a skew part.
 
 ## [0.18.3] - 2026-12-29
 
@@ -317,8 +337,6 @@ Results that were NaN, infinite or too narrow for no good reason are listed unde
 - The optional length-3 header dot checks the top byte of each entry.
   A maximum in `[0x27, 0x57]` returns the same plain sum as the C ABI.
   Other inputs keep the existing short path.
-- **Functions of two and more arguments (`statistics`):**
-  - `ln_beta_certified`, `beta_inc_certified`, `student_t_sf_certified`, `student_t_cdf_certified`, and `student_t_quantile_certified` are compiled once. Every call used to put a copy of the function into the program, of 100 kB for `beta_inc_certified` and `student_t_quantile_certified`. A further call now takes less than 100 bytes. The bits stay the same.
 
 ### Fixed
 - On WebAssembly, an invalid software fused multiply-add returns the NaN that

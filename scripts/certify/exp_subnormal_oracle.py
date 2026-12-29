@@ -24,6 +24,7 @@ import gmpy2
 def arguments(count: int, seed: int) -> list[float]:
     """Probe every range-reduction boundary and changes in the number of bits."""
     points = {
+        float.fromhex("-0x1.624d11835f472p+9"),
         float.fromhex("-0x1.639704ebcb606p+9"),
         float.fromhex("-0x1.631f885e2f19ep+9"),
     }

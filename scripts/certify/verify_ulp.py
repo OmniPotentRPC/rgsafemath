@@ -214,6 +214,7 @@ class CertifiedKernels:
         # ln(2^-1075)  = -745.13321910194120762... -> f64: 0xc0874910d52d3052
         self.exp_ovf = u64_to_f64(0x40862E42FEFA39EF)
         self.exp_udf = u64_to_f64(0xC0874910D52D3052)
+        self.exp_normal = u64_to_f64(0xC086232BDD7ABCD2)
 
     @staticmethod
     def _round_to_i64(z: float) -> int:
@@ -293,6 +294,14 @@ class CertifiedKernels:
             return 0.0
         if x == 0.0:
             return 1.0
+        if x < self.exp_normal:
+            # Keep the low part of the reduced square until the subnormal rounding.
+            k, p, p_lo = self._exp_reduce(x)
+            t, t_lo = self.exp2_hi[k & 31], self.exp2_lo[k & 31]
+            m, m_lo = self._exp_correction(t, t_lo, p, p_lo)
+            s, s_lo = fast_two_sum(t, m)
+            hi, lo = fast_two_sum(s, s_lo + (m_lo + t_lo))
+            return self._scale_pow2_exact_or_ro(hi, lo, k >> 5)
 
         k = self._round_to_i64(x * self.inv_ln2_32)
         kf = float(k)
@@ -320,8 +329,8 @@ class CertifiedKernels:
         delta = (s_lo + pr_lo) + (tl + math.fma(th, poly_hi, tl * r))
         return self._scale_pow2_exact_or_ro(s_hi, delta, m)
 
-    def _expm1_dd(self, x: float) -> tuple[float, float]:
-        """exp(x) - 1 = (T - 1) + T p, with T = 2^(k/32) and p = expm1(x - k ln(2)/32)."""
+    def _exp_reduce(self, x: float) -> tuple[int, float, float]:
+        """Return k and both parts of expm1(x - k ln(2)/32)."""
         k = self._round_to_i64(x * self.inv_ln2_32)
         kf = float(k)
         r_hi = x - kf * self.ln2_32_hi
@@ -338,11 +347,20 @@ class CertifiedKernels:
         p, p_err = fast_two_sum(r, h)
         p_lo = p_err + ((h_lo + (r * r) * (r * q)) + (dr + dr * r))
 
+        return k, p, p_lo
+
+    @staticmethod
+    def _exp_correction(t: float, t_lo: float, p: float, p_lo: float) -> tuple[float, float]:
+        m, m_err = two_prod(t, p)
+        return m, m_err + (t * p_lo + t_lo * p)
+
+    def _expm1_dd(self, x: float) -> tuple[float, float]:
+        """exp(x) - 1 = (T - 1) + T p, with T = 2^(k/32) and p = expm1(x - k ln(2)/32)."""
+        k, p, p_lo = self._exp_reduce(x)
         scale = self._pow2(k >> 5)
         t = self.exp2_hi[k & 31] * scale
         t_lo = self.exp2_lo[k & 31] * scale
-        m, m_err = two_prod(t, p)
-        m_lo = m_err + (t * p_lo + t_lo * p)
+        m, m_lo = self._exp_correction(t, t_lo, p, p_lo)
         u, u_lo = two_sum(t, -1.0)
         v, v_lo = two_sum(u, m)
         return fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
@@ -778,8 +796,12 @@ def audit(name: str, points: list[float], kernel, exact, mirror=None) -> dict:
             worst_x = x
             worst_got = got
             worst_exact = mp.nstr(ex, 22)
-        if mirror is not None and f64_to_u64(mirror(x)) != f64_to_u64(got):
-            mismatches += 1
+        if mirror is not None:
+            expected = mirror(x)
+            if f64_to_u64(expected) != f64_to_u64(got):
+                if mismatches == 0:
+                    print(f"{name}: x={x.hex()} library={got.hex()} mirror={expected.hex()}", file=sys.stderr)
+                mismatches += 1
     row = {
         "name": name,
         "n_points": len(points),

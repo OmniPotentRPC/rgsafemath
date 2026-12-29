@@ -826,6 +826,58 @@ static inline rgsafemath_float128_t rgsafemath_binary128_to_float128(rgsafemath_
 }
 #endif
 
+/* SciMap certified numerical primitives & matrix/graph certificates */
+double rgsafemath_division_cutoff_ge(double bound, double divisor);
+int32_t rgsafemath_affine_norm_sq_cmp(const double *p, const double *q, const double *h,
+    const int32_t *s, double radius, int32_t *out_cmp);
+int32_t rgsafemath_exact_weighted_dot(const double *a, const double *b, const double *w,
+    size_t n, double *out);
+int32_t rgsafemath_weighted_gram_certified(const double *j_row_major, const double *weights,
+    size_t d, size_t k, uint32_t mode, double rel_tol, double abs_tol, double *out_matrix,
+    double *out_abs_bound, size_t *out_exact_fallbacks);
+int32_t rgsafemath_logdet_moment_bounds(double trace_lo, double trace_hi, double sq_lo,
+    double sq_hi, double rho, double *out_lo, double *out_hi);
+int32_t rgsafemath_erfcx_moments_certified(double x, size_t max_order, double *out_lo,
+    double *out_hi, uint32_t *out_method);
+int32_t rgsafemath_erfcx_gap_certified(double x, double *out_lo, double *out_hi,
+    uint32_t *out_method);
+int32_t rgsafemath_variance_gate_cm(size_t m, size_t n, const double *x, const double *k_mat,
+    const double *d, const double *r, const double *e, double g, size_t *out_winner,
+    double *out_lo, double *out_hi);
+int32_t rgsafemath_variance_gate_three_tier_cm(size_t m, size_t n, const double *a,
+    const double *x, const double *k_mat, const double *d, double g, size_t *out_winner,
+    uint8_t *out_tier, double *out_lo, double *out_hi);
+int32_t rgsafemath_schur_rails_certify(size_t p, size_t q, size_t r, const double *p_mat,
+    const double *b, const double *c, const double *u, const double *v, const double *x,
+    const double *y, double verified_gap, double *out_center, double *out_gram,
+    double *out_majorant, double *out_gap, double *out_eta, double *out_trace_width);
+int32_t rgsafemath_schur_rails_solve_and_certify(size_t p, size_t q, size_t r,
+    const double *p_mat, const double *b, const double *c, const double *u, const double *v,
+    double verified_gap, double *out_center, double *out_gram, double *out_majorant,
+    double *out_gap, double *out_eta, double *out_trace_width);
+int32_t rgsafemath_feedback_gate(size_t n, const double *b, const double *z, const double *f,
+    double *out_first, double *out_remainder, size_t *out_components,
+    size_t *out_largest_component, uint64_t *out_work);
+int32_t rgsafemath_feedback_direct(size_t n, size_t d, const double *z, const double *e,
+    double inv_error, double *out_center, double *out_trace_radius, double *out_remainder);
+int32_t rgsafemath_inverse_residual_bound(size_t n, const double *a, const double *z,
+    double *out_r_inf, double *out_z_inf, double *out_inv_error);
+int32_t rgsafemath_lifted_logdet(const double *k, const double *u, size_t n, double alpha,
+    int32_t want_log, size_t *out_negative, double *out_log_lo, double *out_log_hi,
+    double *out_q_close, double *out_delta_hi);
+int32_t rgsafemath_certified_logdet_f128(const double *k, size_t n, size_t *out_negative,
+    double *out_log_lo, double *out_log_hi);
+int32_t rgsafemath_temple_negative_mode_cert(const double *m, const double *x,
+    const double *h_act, const double *h_err, size_t n, double *out_lo, double *out_hi,
+    double *out_mu);
+int32_t rgsafemath_capacity_solve_pcg(size_t n, size_t m, const uint32_t *u, const uint32_t *v,
+    const double *c, const int8_t *boundary, double *h, double rel_tol, size_t max_iters,
+    size_t check_period, uint32_t precond, double *out_lo, double *out_hi, size_t *out_iters,
+    size_t *out_checks, int32_t *out_certified);
+int32_t rgsafemath_star_mesh_capacity(size_t n, size_t m, const uint32_t *u, const uint32_t *v,
+    const double *c, const int8_t *boundary, uint32_t mode, double *out_lo, double *out_hi,
+    uint64_t *out_fill, uint64_t *out_narrow_work, uint64_t *out_wide_work);
+
 #ifdef __cplusplus
 }
 #endif

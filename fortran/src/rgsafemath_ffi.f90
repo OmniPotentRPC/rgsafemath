@@ -49,6 +49,11 @@ module rgsafemath_ffi
   public :: rgsafemath_binary128_sum, rgsafemath_binary128_dot
   public :: rgsafemath_binary128_norm2
   public :: rgsafemath_binary128_gemv, rgsafemath_binary128_gemm
+  public :: rgsafemath_division_cutoff_ge, rgsafemath_affine_norm_sq_cmp
+  public :: rgsafemath_exact_weighted_dot, rgsafemath_logdet_moment_bounds
+  public :: rgsafemath_erfcx_moments_certified, rgsafemath_erfcx_gap_certified
+  public :: rgsafemath_schur_rails_solve_and_certify
+  public :: rgsafemath_lifted_logdet, rgsafemath_temple_negative_mode_cert
   public :: rgsafemath_unit_roundoff
   public :: rgsafemath_verify_no_fp_contraction
   public :: rgsafemath_two_sum
@@ -1188,6 +1193,93 @@ module rgsafemath_ffi
       integer(c_size_t), value :: m, n, max_iters
       real(c_double), value :: tol
       real(c_double), intent(out) :: out_dr(*), out_dc(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_division_cutoff_ge(bound, divisor) &
+        bind(C, name="rgsafemath_division_cutoff_ge") result(res)
+      import :: c_double
+      real(c_double), value :: bound, divisor
+      real(c_double) :: res
+    end function
+
+    function rgsafemath_affine_norm_sq_cmp(p, q, h, s, radius, out_cmp) &
+        bind(C, name="rgsafemath_affine_norm_sq_cmp") result(rc)
+      import :: c_double, c_int32_t
+      real(c_double), intent(in) :: p(3), q(3), h(9)
+      integer(c_int32_t), intent(in) :: s(3)
+      real(c_double), value :: radius
+      integer(c_int32_t), intent(out) :: out_cmp
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_exact_weighted_dot(a, b, w, n, out_val) &
+        bind(C, name="rgsafemath_exact_weighted_dot") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*), w(*)
+      integer(c_size_t), value :: n
+      real(c_double), intent(out) :: out_val
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_logdet_moment_bounds(trace_lo, trace_hi, sq_lo, sq_hi, rho, &
+        out_lo, out_hi) bind(C, name="rgsafemath_logdet_moment_bounds") result(rc)
+      import :: c_double, c_int32_t
+      real(c_double), value :: trace_lo, trace_hi, sq_lo, sq_hi, rho
+      real(c_double), intent(out) :: out_lo, out_hi
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_erfcx_moments_certified(x, max_order, out_lo, out_hi, out_method) &
+        bind(C, name="rgsafemath_erfcx_moments_certified") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), value :: x
+      integer(c_size_t), value :: max_order
+      real(c_double), intent(out) :: out_lo(*), out_hi(*)
+      integer(c_int32_t), intent(out) :: out_method
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_erfcx_gap_certified(x, out_lo, out_hi, out_method) &
+        bind(C, name="rgsafemath_erfcx_gap_certified") result(rc)
+      import :: c_double, c_int32_t
+      real(c_double), value :: x
+      real(c_double), intent(out) :: out_lo, out_hi
+      integer(c_int32_t), intent(out) :: out_method
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_schur_rails_solve_and_certify(p, q, r, p_mat, b, c, u, v, &
+        verified_gap, out_center, out_gram, out_majorant, out_gap, out_eta, out_trace_width) &
+        bind(C, name="rgsafemath_schur_rails_solve_and_certify") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      integer(c_size_t), value :: p, q, r
+      real(c_double), intent(in) :: p_mat(*), b(*), c(*), u(*), v(*)
+      real(c_double), value :: verified_gap
+      real(c_double), intent(out) :: out_center(*), out_gram(*), out_majorant(*)
+      real(c_double), intent(out) :: out_gap, out_eta, out_trace_width
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_lifted_logdet(k, u, n, alpha, want_log, out_negative, &
+        out_log_lo, out_log_hi, out_q_close, out_delta_hi) &
+        bind(C, name="rgsafemath_lifted_logdet") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: k(*), u(*)
+      integer(c_size_t), value :: n
+      real(c_double), value :: alpha
+      integer(c_int32_t), value :: want_log
+      integer(c_size_t), intent(out) :: out_negative
+      real(c_double), intent(out) :: out_log_lo, out_log_hi, out_q_close, out_delta_hi
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_temple_negative_mode_cert(m, x, h_act, h_err, n, &
+        out_lo, out_hi, out_mu) bind(C, name="rgsafemath_temple_negative_mode_cert") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: m(*), x(*), h_act(*), h_err(*)
+      integer(c_size_t), value :: n
+      real(c_double), intent(out) :: out_lo, out_hi, out_mu
       integer(c_int32_t) :: rc
     end function
   end interface

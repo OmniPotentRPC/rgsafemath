@@ -7,6 +7,7 @@
 
 mod binary128;
 mod ordered;
+mod scimap;
 
 use core::slice;
 use rgsafemath_core::{

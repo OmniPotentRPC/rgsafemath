@@ -52,6 +52,8 @@ module rgsafemath
   public :: rgsafemath_binary128_gemv, rgsafemath_binary128_gemm
   public :: rgsafemath_sum2_t, rgsafemath_sum2_init, rgsafemath_sum2_add
   public :: rgsafemath_sum2_add_prod, rgsafemath_sum2_merge, rgsafemath_sum2_value
+  public :: division_cutoff_ge, affine_norm_sq_cmp, exact_weighted_dot
+  public :: logdet_moment_bounds, erfcx_moments_certified, erfcx_gap_certified
 
 contains
 
@@ -1173,6 +1175,72 @@ contains
     end if
     rc = rgsafemath_ruiz_equilibrate_cm(a, int(m, c_size_t), int(n, c_size_t), &
          int(max_iters, c_size_t), tol, dr, dc)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  real(wp) function division_cutoff_ge(bound, divisor) result(res)
+    real(wp), intent(in) :: bound, divisor
+    res = rgsafemath_division_cutoff_ge(bound, divisor)
+  end function
+
+  subroutine affine_norm_sq_cmp(p, q, h, s, radius, cmp, ierr)
+    real(wp), intent(in) :: p(3), q(3), h(3, 3), radius
+    integer(c_int32_t), intent(in) :: s(3)
+    integer, intent(out) :: cmp
+    integer, intent(out), optional :: ierr
+    real(wp) :: h_flat(9)
+    integer(c_int32_t) :: c_cmp, rc
+    h_flat = reshape(h, [9])
+    rc = rgsafemath_affine_norm_sq_cmp(p, q, h_flat, s, radius, c_cmp)
+    cmp = int(c_cmp)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine exact_weighted_dot(a, b, w, val, ierr)
+    real(wp), intent(in) :: a(:), b(:), w(:)
+    real(wp), intent(out) :: val
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    if (size(a) /= size(b) .or. size(a) /= size(w)) then
+      val = 0.0_wp
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    rc = rgsafemath_exact_weighted_dot(a, b, w, int(size(a), c_size_t), val)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine logdet_moment_bounds(trace_lo, trace_hi, sq_lo, sq_hi, rho, lo, hi, ierr)
+    real(wp), intent(in) :: trace_lo, trace_hi, sq_lo, sq_hi, rho
+    real(wp), intent(out) :: lo, hi
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    rc = rgsafemath_logdet_moment_bounds(trace_lo, trace_hi, sq_lo, sq_hi, rho, lo, hi)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine erfcx_moments_certified(x, max_order, lo, hi, method, ierr)
+    real(wp), intent(in) :: x
+    integer, intent(in) :: max_order
+    real(wp), intent(out) :: lo(:), hi(:)
+    integer, intent(out), optional :: method, ierr
+    integer(c_int32_t) :: c_method, rc
+    if (max_order < 0 .or. size(lo) < max_order + 1 .or. size(hi) < max_order + 1) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    rc = rgsafemath_erfcx_moments_certified(x, int(max_order, c_size_t), lo, hi, c_method)
+    if (present(method)) method = int(c_method)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine erfcx_gap_certified(x, lo, hi, method, ierr)
+    real(wp), intent(in) :: x
+    real(wp), intent(out) :: lo, hi
+    integer, intent(out), optional :: method, ierr
+    integer(c_int32_t) :: c_method, rc
+    rc = rgsafemath_erfcx_gap_certified(x, lo, hi, c_method)
+    if (present(method)) method = int(c_method)
     if (present(ierr)) ierr = int(rc)
   end subroutine
 

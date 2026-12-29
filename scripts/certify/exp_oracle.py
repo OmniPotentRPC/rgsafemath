@@ -67,6 +67,10 @@ def other_arguments(kernel: str, count: int, seed: int) -> list[float]:
     rng = random.Random(seed)
     points.extend(rng.uniform(-708.0, 710.0) for _ in range(count))
     if kernel == "expm1":
+        for x in (-0.03125, 0.03125):
+            for neighbor in neighbors(x):
+                points.extend([neighbor] * 32)
+                points.extend((1.0, neighbor, -1.0, neighbor))
         points.extend(rng.uniform(-0.02, 0.02) for _ in range(count))
         points.extend(rng.uniform(-39.0, 80.0) for _ in range(count))
     return points

@@ -1275,8 +1275,36 @@ fn expm1_assemble<L: Lanes>(t: L, t_lo: L, m: L, m_lo: L) -> (L, L) {
     fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
 }
 
+/// For |x| <= 1/32 retain both words through the cubic term. The
+/// remaining series starts at x^4/24. Terms above degree ten contribute
+/// less than 2^-75 times |x|, including at either endpoint.
+#[inline(always)]
+fn expm1_small<L: Lanes>(x: L) -> (L, L) {
+    let (h, dh) = (L::splat(0.5) * x).two_prod(x);
+    let xx = h + h;
+    let q109 = L::splat(1.0 / 3_628_800.0).fma(x, L::splat(1.0 / 362_880.0));
+    let q87 = L::splat(1.0 / 40_320.0).fma(x, L::splat(1.0 / 5040.0));
+    let q65 = L::splat(1.0 / 720.0).fma(x, L::splat(1.0 / 120.0));
+    let q4 = q109.fma(xx, q87).fma(xx, q65).fma(x, L::splat(1.0 / 24.0));
+    // Binary64 rounds 1/6 down by 2^-54 of its exact value.
+    let (u, du) = x.two_prod(L::splat(1.0 / 6.0));
+    let tail = du + xx.fma(q4, u * L::splat(f64::EPSILON * 0.25));
+    let (c, dc) = xx.two_prod(u);
+    let dc = dc + xx.fma(tail, (dh + dh) * u);
+    let (s, ds) = fast_two_sum(x, h);
+    let (p, dp) = fast_two_sum(s, c);
+    fast_two_sum(p, dp + (ds + (dh + dc)))
+}
+
 #[inline(always)]
 fn expm1_lanes<L: Lanes>(x: L) -> L {
+    if x.abs_within(0.03125).all_negative() {
+        let (hi, lo) = expm1_small(x);
+        let eps = hi.abs() * L::splat_bits(0x3bd0_0000_0000_0000); // 2^-66
+        if (hi + (lo - eps)).all_equal(hi + (lo + eps)) {
+            return hi;
+        }
+    }
     let (t, r, dr) = exp_reduce_lanes(x);
     let table = exp_scaled_table(t);
     let (hi, lo) = expm1_product(table, exp_reduced_polynomial(r, dr));
@@ -2757,6 +2785,16 @@ mod tests {
         }
         for i in 0..=280 {
             xs.push(45.0 + f64::from(i) * 0.125);
+        }
+        for i in -512..=512 {
+            xs.push(f64::from(i) / 16384.0);
+        }
+        for k in [-0.03125_f64, 0.03125] {
+            for delta in [-1_i64, 0, 1] {
+                let x = f64::from_bits(k.to_bits().wrapping_add_signed(delta));
+                xs.extend_from_slice(&[x; 32]);
+                xs.extend_from_slice(&[1.0, x, -1.0, x]);
+            }
         }
         xs.extend_from_slice(&[0.0, -0.0, f64::NAN, f64::INFINITY, -80.0, 50.0]);
         for i in 0..1000 {

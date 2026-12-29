@@ -377,6 +377,22 @@ class CertifiedKernels:
         v, v_lo = two_sum(u, m)
         return fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
 
+    @staticmethod
+    def _expm1_small(x: float) -> tuple[float, float]:
+        h, dh = two_prod(0.5 * x, x)
+        xx = h + h
+        q109 = math.fma(1.0 / 3_628_800, x, 1.0 / 362_880)
+        q87 = math.fma(1.0 / 40_320, x, 1.0 / 5040)
+        q65 = math.fma(1.0 / 720, x, 1.0 / 120)
+        q4 = math.fma(math.fma(math.fma(q109, xx, q87), xx, q65), x, 1.0 / 24)
+        u, du = two_prod(x, 1.0 / 6)
+        tail = du + math.fma(xx, q4, u * 2.0**-54)
+        c, dc = two_prod(xx, u)
+        dc += math.fma(xx, tail, (dh + dh) * u)
+        s, ds = fast_two_sum(x, h)
+        p, dp = fast_two_sum(s, c)
+        return fast_two_sum(p, dp + (ds + (dh + dc)))
+
     def expm1_certified(self, x: float) -> float:
         if math.isnan(x) or x == 0.0:
             return x  # preserves -0.0
@@ -394,6 +410,11 @@ class CertifiedKernels:
                 return self._scale_pow2_exact_or_ro(left, 0.0, k >> 5)
             if x >= 80.0:
                 return self.exp_certified(x)
+        if abs(x) <= 0.03125:
+            hi, lo = self._expm1_small(x)
+            eps = abs(hi) * 2.0**-66
+            if hi + (lo - eps) == hi + (lo + eps):
+                return hi
         k, r, dr = self._exp_remainder(x)
         scale = self._pow2(k >> 5)
         t, t_lo = self.exp2_hi[k & 31] * scale, self.exp2_lo[k & 31] * scale

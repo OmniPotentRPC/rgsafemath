@@ -1990,8 +1990,23 @@ mod tests {
                         exact_dot_f64(&x, &y) + 0.0
                     });
                     let magnitudes: f64 = products().map(|(a, b)| (a * b).abs()).sum();
-                    // An error of integers is at least one.
-                    let exact = matches!(kind, 4 | 5) && error * magnitudes < 1.0;
+                    // The error is a multiple of every power of two that divides all products.
+                    let digit = |x: f64| {
+                        let (field, fraction) =
+                            ((x.abs().to_bits() >> 52) as i32, x.to_bits() << 12 >> 12);
+                        let mantissa = if field > 0 {
+                            fraction | (1 << 52)
+                        } else {
+                            fraction
+                        };
+                        field.max(1) - 1075 + mantissa.trailing_zeros() as i32
+                    };
+                    let least = products()
+                        .filter(|&(&a, &b)| a != 0.0 && b != 0.0)
+                        .map(|(&a, &b)| digit(a) + digit(b))
+                        .min();
+                    let exact = least
+                        .is_none_or(|exp| error * magnitudes < crate::siam::ldexp_f64(1.0, exp));
                     let sum = exact_dot_f64(row, &column) + 0.0;
                     ends.push(if exact { [sum; 2] } else { ends_here });
                 }

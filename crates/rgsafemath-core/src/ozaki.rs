@@ -908,7 +908,7 @@ mod tests {
             }
         }
         // The scaled sum is above the largest number, and the product is not.
-        let (x, y) = ([1.5e308; 4], [1e-300; 4]);
+        let (x, y) = ([1.5e308; 4], [1e-290; 4]);
         let (value, bound, _) = ozaki2_dot(&x, &y, OzakiMode::Certified);
         assert_eq!(value, exact_dot_f64(&x, &y));
         assert!(bound.unwrap() <= value * f64::EPSILON);

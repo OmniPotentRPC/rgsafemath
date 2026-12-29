@@ -4,6 +4,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- The C exponential rounds a subnormal result directly in units of the smallest binary64 value. The test covers both sides of a midpoint at each shift and the carry into the normal range.
+
 ## [0.18.2] - 2026-12-29
 
 ### Added

@@ -34,25 +34,29 @@ static inline double rgsm_exp_product(double a, double b) {
  * final rounding. See elem::scale_pow2_exact_or_ro. */
 static inline double rgsm_exp_scale(double hi, double lo, int m) {
     const double sum = hi + lo;
-    uint64_t word = rgsm_exp_bits(sum);
+    const uint64_t word = rgsm_exp_bits(sum);
     const int exponent = (int)(word >> 52) + m;
     if (exponent > 0) {
         if (exponent >= 2047) return INFINITY;
         return rgsm_exp_value((word & UINT64_C(0xfffffffffffff)) |
                               ((uint64_t)exponent << 52));
     }
+    /* Each unit of the result is 2^-1074. The high sum is within
+     * half a significand bit of the pair, so only an exact midpoint
+     * of the shifted integer needs the sign of the residual. */
+    const int shift = 1 - exponent;
+    if (shift > 53) return 0.0;
+    const uint64_t significand = (word & UINT64_C(0xfffffffffffff)) |
+                                 (UINT64_C(1) << 52);
+    const uint64_t whole = significand >> shift;
+    const uint64_t fraction = significand - (whole << shift);
+    const uint64_t half = UINT64_C(1) << (shift - 1);
     const double error = lo - (sum - hi);
-    if (exponent == 0) {
-        if (word & 1) {
-            if (error > 0 || (error == 0 && (word & 2))) ++word;
-            else --word;
-        }
-    } else if (error != 0 && !(word & 1)) {
-        /* Round to odd before discarding at least two bits. */
-        if (error > 0) ++word;
-        else --word;
-    }
-    return ldexp(rgsm_exp_value(word), m);
+    const int above = fraction > half ||
+                      (fraction == half &&
+                       (error > 0 || (error == 0 && (whole & 1))));
+    /* A carry into bit 52 encodes the smallest normal number. */
+    return rgsm_exp_value(whole + (uint64_t)above);
 }
 
 /** Binary64 exponential with the reduction and rounding of exp_certified. */

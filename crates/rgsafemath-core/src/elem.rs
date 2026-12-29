@@ -882,12 +882,12 @@ fn exp_window<L: Lanes>(x: L) -> (L, L, L) {
 #[inline(always)]
 fn exp_normal<L: Lanes>(x: L) -> L {
     let (t, left, right) = exp_window(x);
-    // Both endpoints lie near [1, 2] and differ by at most one ulp.
-    // The difference of their encodings is the lane selector (0 or 1).
-    let diff = right.sub_bits_lanes(left);
-    if diff.sub_bits(1).all_negative() {
+    if left.all_equal(right) {
         return left.scale_by_bits5(t);
     }
+    // The rounded endpoints differ by at most one ulp. The low bit
+    // of their difference selects the lanes that need refinement.
+    let diff = right.sub_bits_lanes(left);
     let (_, r, dr) = exp_reduce_lanes(x);
     let (th, tl) = L::lookup32(t, &EXP2);
     let (s, e) = exp_refine(r, dr, th, tl);
@@ -1278,13 +1278,11 @@ fn expm1_lanes<L: Lanes>(x: L) -> L {
     let eps = hi.abs() * L::splat_bits(EXP_FAST_MARGIN);
     let left = hi + (lo - eps);
     let right = hi + (lo + eps);
-    // Adjacent encodings differ by one in either direction for signed results.
-    let near = right.sub_bits_lanes(left).and_mask(1);
-    if near.sub_bits(1).all_negative() {
-        hi
-    } else {
-        L::blend(near, hi, expm1_close(x))
+    if left.all_equal(right) {
+        return hi;
     }
+    // Adjacent encodings differ by one in either direction for signed results.
+    L::blend(right.sub_bits_lanes(left), hi, expm1_close(x))
 }
 
 struct Expm1;

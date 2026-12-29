@@ -71,6 +71,8 @@ pub(crate) trait Lanes:
     fn and_not(self, b: Self) -> Self;
     /// Whether the sign bit is set in every lane.
     fn all_negative(self) -> bool;
+    /// Whether every pair of corresponding lanes compares equal.
+    fn all_equal(self, rhs: Self) -> bool;
 
     /// `odd` in the lanes with bit 0 of `bits` set, `even` in the others.
     fn blend(bits: Self, even: Self, odd: Self) -> Self;
@@ -201,6 +203,10 @@ impl Lanes for f64 {
         f64::from_bits(self.to_bits() & !b.to_bits())
     }
     #[inline(always)]
+    fn all_equal(self, rhs: Self) -> bool {
+        self == rhs
+    }
+    #[inline(always)]
     fn all_negative(self) -> bool {
         self.is_sign_negative()
     }
@@ -327,6 +333,10 @@ impl<V: Lanes> Lanes for Pair<V> {
     #[inline(always)]
     fn and_not(self, b: Self) -> Self {
         Self(self.0.and_not(b.0), self.1.and_not(b.1))
+    }
+    #[inline(always)]
+    fn all_equal(self, rhs: Self) -> bool {
+        self.0.all_equal(rhs.0) && self.1.all_equal(rhs.1)
     }
     #[inline(always)]
     fn all_negative(self) -> bool {
@@ -758,6 +768,10 @@ pub(crate) mod x86 {
             }
         }
         #[inline(always)]
+        fn all_equal(self, rhs: Self) -> bool {
+            unsafe { _mm512_cmp_pd_mask::<_CMP_EQ_OQ>(self.0, rhs.0) == 0xff }
+        }
+        #[inline(always)]
         fn all_negative(self) -> bool {
             unsafe {
                 let sign = _mm512_set1_epi64(i64::MIN);
@@ -940,6 +954,10 @@ pub(crate) mod x86 {
         #[inline(always)]
         fn and_not(self, b: Self) -> Self {
             unsafe { Self(_mm256_andnot_pd(b.0, self.0)) }
+        }
+        #[inline(always)]
+        fn all_equal(self, rhs: Self) -> bool {
+            unsafe { _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_EQ_OQ>(self.0, rhs.0)) == 0xf }
         }
         #[inline(always)]
         fn all_negative(self) -> bool {
@@ -1649,6 +1667,11 @@ pub(crate) mod wasm {
         #[inline(always)]
         fn and_not(self, b: Self) -> Self {
             Self(v128_andnot(self.0, b.0))
+        }
+        #[inline(always)]
+        fn all_equal(self, rhs: Self) -> bool {
+            lane_f64::<0>(self.0) == lane_f64::<0>(rhs.0)
+                && lane_f64::<1>(self.0) == lane_f64::<1>(rhs.0)
         }
         #[inline(always)]
         fn all_negative(self) -> bool {

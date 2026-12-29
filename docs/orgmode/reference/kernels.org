@@ -158,10 +158,10 @@ A one-bit difference in =a= can change the line search.
 The C99 and C++ header and Rust's =exp_certified= split the argument into a
 table index, a power of two and a remainder smaller than 0.011 in magnitude.
 They use the same degree-seven polynomial.
-For a normal result each kernel rounds the reduced significand with a margin
-of =2^-63= on either side.
-If the two roundings differ, it keeps the low part of the squared remainder
-and repeats the comparison with a margin of =2^-68=.
+For a normal result each kernel rounds the reduced significand with a margin of
+=2^-63= on either side.
+If the two roundings differ, it keeps the low part of the squared remainder and
+repeats the comparison with a margin of =2^-68=.
 A close call goes to a degree-twelve series with two binary64 words per term.
 
 For a subnormal result both kernels start with the compensated polynomial.
@@ -172,8 +172,8 @@ Rounding the significand before scaling it can lose this sign.
 Near zero, =expm1_certified= subtracts one from the table value before adding
 the correction.
 This keeps the small remainder when the table value is one.
-For arguments of 45 and above, the subtracted unit weighs at most =2^-64= in the reduced
-significand.
+For arguments of 45 and above, the subtracted unit weighs at most =2^-64= in the
+reduced significand.
 The scalar kernel first tries the exponential with twice its usual margin.
 If the roundings differ it keeps the subtraction below 80.
 There the unit weighs less than =2^-115= relative to the result.

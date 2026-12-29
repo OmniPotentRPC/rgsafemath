@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <span>
 #include <vector>
 
@@ -98,15 +99,72 @@ inline double twice_margin(Terms terms, std::size_t index, double rounded) {
 
 // A rounded zero can hide a product smaller than 2^-1075. Only the
 // accumulator digits distinguish it from exact cancellation.
+inline bool exact_zero(ExactAccumulator<2>& sum) {
+    sum.normalize();
+    return sum.nonfinite() == 0 &&
+           std::all_of(sum.limbs(), sum.limbs() + sum.kLimbs,
+                       [](std::int64_t digit) { return digit == 0; });
+}
+
 inline double magnitude_bound(ExactAccumulator<2>& sum, double rounded) {
-    const double value = std::abs(rounded);
-    if (value == 0.0) {
-        sum.normalize();
-        if (std::all_of(sum.limbs(), sum.limbs() + sum.kLimbs,
-                        [](std::int64_t digit) { return digit == 0; }))
-            return 0.0;
+    if (rounded == 0.0 && exact_zero(sum)) return 0.0;
+    return std::nextafter(std::abs(rounded), infinity);
+}
+
+// A component can vanish even when the other entries of the column are
+// non-dyadic. A norm bound would then have to beat half a subnormal.
+// Continued fractions only propose a small common denominator. The proof
+// uses the original binary64 inputs and every digit of A p - q b.
+constexpr std::uint64_t denominator_limit = 1u << 20;
+
+inline std::uint64_t denominator(double x) {
+    double fraction = std::abs(x - std::nearbyint(x));
+    std::uint64_t prev = 0, q = 1;
+    while (fraction >= 1.0 / denominator_limit) {
+        const double inverse = 1.0 / fraction;
+        const auto digit = static_cast<std::uint64_t>(inverse);
+        const auto next = digit * q + prev;
+        if (next > denominator_limit) break;
+        prev = q;
+        q = next;
+        fraction = inverse - static_cast<double>(digit);
     }
-    return std::nextafter(value, infinity);
+    return q;
+}
+
+inline bool recover_column(std::span<const double> a, std::span<const double> b,
+                           std::span<double> x) {
+    // Try this only at a potential cancellation. No nonzero fraction
+    // with a denominator in the search range can be this small.
+    if (std::none_of(x.begin(), x.end(), [](double v) {
+            return std::abs(v) < 0.5 / denominator_limit;
+        }))
+        return false;
+
+    std::uint64_t q = 1;
+    for (double value : x) {
+        const auto d = denominator(value);
+        q *= d / std::gcd(q, d);
+        if (q > denominator_limit) return false;
+    }
+    const double scale = static_cast<double>(q);
+    std::vector<double> p(x.size());
+    for (std::size_t j = 0; j < x.size(); ++j) {
+        if (std::abs(x[j]) > 0x1p53 / scale) return false;
+        p[j] = std::nearbyint(x[j] * scale);
+    }
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        ExactAccumulator<2> residual;
+        residual.addProduct(-scale, b[i]);
+        for (std::size_t j = 0; j < x.size(); ++j)
+            residual.addProduct(a[i * x.size() + j], p[j]);
+        if (!exact_zero(residual)) return false;
+    }
+    // p and q are exactly representable. A single nearest-even division
+    // rounds each quotient. An exact cancellation produces positive zero.
+    for (std::size_t j = 0; j < x.size(); ++j)
+        x[j] = p[j] == 0.0 ? 0.0 : p[j] / scale;
+    return true;
 }
 
 inline double required_floor(double norm, double margin) {
@@ -158,7 +216,8 @@ Assessment check_solution(std::span<const double> a, std::size_t n,
                           std::span<const double> b, Terms terms,
                           std::span<double> result, double dominance,
                           std::span<double> next, Rows& rows,
-                          std::span<ExactAccumulator<2>> history = {}) {
+                          std::span<ExactAccumulator<2>> history = {},
+                          bool recover_zeros = false) {
     if (!environment_ok()) return {};
     struct Cell { double magnitude, margin; };
     const bool first = terms.size() == 1;
@@ -206,7 +265,11 @@ Assessment check_solution(std::span<const double> a, std::size_t n,
             residual_one.add(cell.magnitude);
         }
         if (residual_inf == 0.0) continue;
-        required_inf = std::max(required_inf, required_floor(residual_inf, margin));
+        const double floor = required_floor(residual_inf, margin);
+        if (recover_zeros && !(dominance > floor) &&
+            recover_column(a, b.subspan(col, n), std::span(rounded).subspan(col, n)))
+            continue;
+        required_inf = std::max(required_inf, floor);
         const double one = std::nextafter(residual_one.value(), infinity);
         required_two = std::max(required_two, required_floor(one, margin));
     }
@@ -284,7 +347,7 @@ SolveStatus rounded_spd_solve_cm(std::span<const double> a, std::size_t n,
         }
         const auto check = solve_detail::check_solution(
             a, n, b, solve_detail::Terms(terms).first(k + 1), result,
-            dominance, next, rows, history);
+            dominance, next, rows, history, true);
         if (!check.can_refine ||
             (k != 0 && std::none_of(next.begin(), next.end(),
                                      [](double v) { return v != 0; })))

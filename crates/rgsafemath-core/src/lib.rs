@@ -31,18 +31,22 @@ mod simd_wasm;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm_select;
 
+pub mod affine_norm;
 pub mod batchgeom;
 pub mod binary128;
 pub mod centered_crt;
 pub mod cert;
 pub mod circular;
+pub mod cutoff;
 pub mod dispatch;
 pub mod double_double;
 pub mod eft;
 pub mod eig_cert;
 pub mod elem;
 mod environment;
+pub mod erfcx_moments;
 pub mod exact;
+pub mod feedback_logdet;
 pub mod frameops;
 pub mod goal_cert;
 pub mod half;
@@ -51,6 +55,9 @@ pub mod hyperbolic;
 // The builds without SIMD use only part of it.
 #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
 mod lanes;
+pub mod lifted_logdet;
+pub mod logdet_moment;
+pub mod network_capacity;
 mod opt;
 pub mod ordered;
 pub mod outward;
@@ -58,6 +65,7 @@ pub mod ozaki;
 pub mod power;
 pub mod repro;
 mod scan;
+pub mod schur_rails;
 mod shared;
 mod short_rows;
 pub mod siam;
@@ -66,6 +74,8 @@ pub mod spd;
 pub mod special;
 pub mod statistics;
 pub mod tuned_profiles;
+pub mod variance_gate;
+pub mod weighted_gram;
 mod wide_sum;
 
 /// The former name of [`frameops::frame_kinetic`].
@@ -92,7 +102,8 @@ pub mod shortframe {
     pub use crate::frameops::short_sqdist;
 }
 
-pub use binary128::{Acc, Arith, Binary128, Binary128Opts, Block, Tier};
+pub use affine_norm::{affine_norm_definitely_outside, affine_norm_sq_cmp};
+pub use binary128::{Acc, Arith, Binary128, Binary128Interval, Binary128Opts, Block, Tier};
 pub use centered_crt::{
     CENTERED_MODULI, CenterMode, CenteredCrtError, CenteredCrtGemm, CenteredCrtModeCost,
     CenteredCrtRecommendation, ExactGemmBackend, ExactGemmSelect, ODD_LATTICE_MODULI,
@@ -110,6 +121,7 @@ pub use circular::{
     cos_certified, cos_certified_slice, sin_certified, sin_certified_slice, sincos_certified,
     sincos_certified_slice, tan_certified,
 };
+pub use cutoff::division_cutoff_ge;
 pub use dispatch::{
     BayesianDispatcher, DispatchPolicy, DispatcherStats, ExactGemmArm, context_features,
 };
@@ -142,7 +154,16 @@ pub use elem::{
     ln_fast, ln_fast_slice, ln_reduced, ln1p_certified, ln1p_certified_slice,
     ln1p_certified_slice_parallel, log2_certified, log10_certified, one_minus_sum,
 };
+pub use erfcx_moments::{
+    ERFCX_MOMENTS_MAX_ORDER, ErfcxGap, ErfcxMomentMethod, ErfcxMoments, erfcx_gap_certified,
+    erfcx_moments_certified,
+};
 pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
+pub use feedback_logdet::{
+    FeedbackError, FeedbackGateResult, FeedbackProfile, FeedbackScaledResult, InverseResidualBound,
+    feedback_direct, feedback_form, feedback_gate, feedback_phi_upper, feedback_scaled_gate,
+    inverse_residual_bound,
+};
 pub use goal_cert::{
     GoalCertError, GoalCertGpBounds, GoalCertRefineResult, GoalCertResult, goal_cert_gp_posterior,
     goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor,
@@ -157,6 +178,20 @@ pub use hyperbolic::{
     acosh_certified, asinh_certified, atanh_certified, cosh_certified, cosh_certified_slice,
     sinh_certified, sinh_certified_slice, sinhcosh_certified, sinhcosh_certified_slice,
     tanh_certified, tanh_certified_slice,
+};
+pub use lifted_logdet::{
+    LiftedLogdetCert, LiftedLogdetError, NegativeModeCert, WoodburyUpdateResult,
+    anchored_action_bound, build_anchored_model_matrix, certified_logdet_f128, diagonal_ledger,
+    general_action_bound, lifted_logdet, lifted_logdet_with_proposal, temple_negative_mode_cert,
+    woodbury_rank3_update_mode, woodbury_shifted_inverse,
+};
+pub use logdet_moment::{logdet_moment_bounds, logdet_moment_from_spectrum};
+pub use network_capacity::{
+    CapacityBracket, CapacitySolveResult, NetworkCapacityError, PcgConfig, PcgPreconditioner,
+    SpanningForest, StarMeshResult, capacity_bracket_f64, capacity_bracket_f128,
+    shortest_resistance_forest, solve_capacity_pcg, star_mesh_capacity_interval_f64,
+    star_mesh_capacity_interval_f128, star_mesh_capacity_ledger_f64,
+    star_mesh_capacity_ledger_f128, star_mesh_capacity_ledger_mixed,
 };
 pub use opt::{
     Boundary, DEFAULT_CHUNK_ELEMS, DEFAULT_PARALLEL_THRESHOLD, DEFAULT_STENCIL_CHUNK_CELLS,
@@ -177,6 +212,9 @@ pub use ozaki::{
 };
 pub use power::{cbrt_certified, hypot_certified, pow_certified};
 pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
+pub use schur_rails::{
+    SchurRailsCert, SchurRailsError, schur_rails_certify, schur_rails_solve_and_certify,
+};
 pub use short_rows::dot2_rows;
 pub use siam::{
     WelfordState, acos_certified, acute_angle_rad, acute_angle_rad_with_norms, angle_rad,
@@ -209,6 +247,15 @@ pub use tuned_profiles::{
     RTX5070_SM120_PROFILE, X86_AVX2_PROFILE, ZEN5_AVX512_PROFILE, default_cpu_profile,
     runtime_cpu_profile,
 };
+pub use variance_gate::{
+    VarianceGateError, VarianceGateReport, fma_residual_bound_colmajor, row_abs_upper_colmajor,
+    variance_gate_colmajor, variance_gate_exact_center_colmajor, variance_gate_three_tier_colmajor,
+};
+pub use weighted_gram::{
+    GramNorm, WeightedGramError, WeightedGramMode, WeightedGramResult, certified_weighted_gram,
+    gram_add, gram_mul, gram_residual, gram_up,
+};
+pub use wide_sum::exact_weighted_dot;
 
 #[cfg(feature = "ndarray")]
 pub mod ndarray_ext {

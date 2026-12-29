@@ -28,11 +28,10 @@ use rgsafemath_core::{
     normal_sf_certified, one_minus_sum, output_lattice_finalize_from_residues,
     output_lattice_mod_add_inplace, output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into,
     ozaki2_gemm_into_colmajor, parallel_workers, phi1_certified, phi2_certified,
-    proves_positive_definite, repro_dot,
-    repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
-    student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
-    sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
-    verify_no_fp_contraction,
+    proves_positive_definite, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified,
+    student_t_cdf_certified, student_t_quantile_certified, student_t_sf_certified,
+    sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum,
+    unit_roundoff, verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -3446,19 +3445,6 @@ pub unsafe extern "C" fn rgsafemath_sinpi_slice(xs: *const f64, out: *mut f64, n
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_cospi_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
     unsafe { map_f64_slice(xs, out, n, rgsafemath_core::cospi_certified_slice) }
-}
-
-/// Writes a pair of results. A null or misaligned pointer is skipped, and nothing is written
-/// if both pointers are the same.
-unsafe fn write_pair(pair: (f64, f64), first_out: *mut f64, second_out: *mut f64) {
-    if !first_out.is_null() && core::ptr::eq(first_out, second_out) {
-        return;
-    }
-    for (value, out) in [(pair.0, first_out), (pair.1, second_out)] {
-        if !out.is_null() && out.is_aligned() {
-            unsafe { *out = value };
-        }
-    }
 }
 
 /// Runs a slice kernel with two results per element. The input may alias an output. Nothing

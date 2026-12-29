@@ -26,7 +26,7 @@ pub(crate) fn in_default<R>(work: impl FnOnce() -> R) -> R {
 /// Runs `work` in the environment `during`, and leaves the thread with the environment `after`.
 #[cold]
 #[inline(never)]
-fn between<R>(during: u64, after: u64, work: impl FnOnce() -> R) -> R {
+fn between<F: FnOnce() -> R, R>(during: u64, after: u64, work: F) -> R {
     /// Changes the environment also after a panic.
     struct After(u64);
     impl Drop for After {
@@ -35,16 +35,18 @@ fn between<R>(during: u64, after: u64, work: impl FnOnce() -> R) -> R {
         }
     }
 
-    let (mut work, mut result) = (Some(work), None);
-    let mut run = || result = work.take().map(|work| work());
+    fn call<F: FnOnce() -> R, R>(work: F) -> R {
+        work()
+    }
+
     // For the compiler, an operation has nothing to do with the register, so it could change
     // their order. It cannot do that with a call of a function that it does not know.
-    let run: &mut dyn FnMut() = black_box(&mut run);
+    let run: fn(F) -> R = black_box(call::<F, R>);
     let after = After(after);
     register::set(during);
-    run();
+    let result = run(work);
     drop(after);
-    result.expect("the work is done")
+    result
 }
 
 /// The register MXCSR.

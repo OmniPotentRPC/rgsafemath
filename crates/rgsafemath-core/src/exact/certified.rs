@@ -412,10 +412,11 @@ impl<const C: usize> Strip<'_, C> {
             }
         } else {
             let sums = rows.sums.as_chunks().0.as_chunks::<C>().0;
-            let sums: &[_; R] = sums.first_chunk().unwrap();
-            for (now, sums) in now.iter_mut().zip(sums) {
-                for (now, sum) in now.iter_mut().zip(sums) {
-                    *now = Raised::load(sum);
+            if let Some(sums) = sums.first_chunk::<R>() {
+                for (now, sums) in now.iter_mut().zip(sums) {
+                    for (now, sum) in now.iter_mut().zip(sums) {
+                        *now = Raised::load(sum);
+                    }
                 }
             }
         }
@@ -429,7 +430,9 @@ impl<const C: usize> Strip<'_, C> {
         for word in start / BITS..end.div_ceil(BITS) {
             for t in Places::of(&live, word) {
                 let row = &self.rows[(t - start) * self.stride..];
-                let row: &[[f64; 8]; C] = row.as_chunks().0.first_chunk().unwrap();
+                let Some(row) = row.as_chunks().0.first_chunk::<C>() else {
+                    continue;
+                };
                 let mut b = [E::splat(0.0); C];
                 for (b, row) in b.iter_mut().zip(row) {
                     *b = E::load(row);
@@ -445,10 +448,11 @@ impl<const C: usize> Strip<'_, C> {
 
         if end < product.k {
             let sums = rows.sums.as_chunks_mut().0.as_chunks_mut::<C>().0;
-            let sums: &mut [_; R] = sums.first_chunk_mut().unwrap();
-            for (now, sums) in now.iter().zip(sums) {
-                for (now, sum) in now.iter().zip(sums) {
-                    now.settle().store(sum);
+            if let Some(sums) = sums.first_chunk_mut::<R>() {
+                for (now, sums) in now.iter().zip(sums) {
+                    for (now, sum) in now.iter().zip(sums) {
+                        now.settle().store(sum);
+                    }
                 }
             }
             return false;
@@ -967,7 +971,11 @@ fn load_outputs<E: Eight>(out: &[f64]) -> (E, bool) {
 
 #[inline(always)]
 fn first_eight(row: &[f64]) -> &[f64; 8] {
-    row.first_chunk().unwrap()
+    static ZERO: [f64; 8] = [0.0; 8];
+    match row.first_chunk() {
+        Some(eight) => eight,
+        None => &ZERO,
+    }
 }
 
 /// A bit for each of at most [`BITS`] numbers, which is set if that number is not zero.

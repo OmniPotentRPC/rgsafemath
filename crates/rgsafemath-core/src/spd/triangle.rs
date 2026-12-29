@@ -486,7 +486,8 @@ mod tests {
             let mut triangle = self.0.clone();
             let mut strips = split(&mut triangle.strips);
             for from in (0..strips.len()).step_by(BLOCK) {
-                let (above, below) = strips.split_at_mut((from + BLOCK).min(strips.len()));
+                let split = (from + BLOCK).min(strips.len());
+                let (above, below) = strips.split_at_mut(split);
                 let order = self.0.order;
                 let corner = Corner::<TWICE> {
                     strips: above,

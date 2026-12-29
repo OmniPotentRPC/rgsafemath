@@ -216,6 +216,7 @@ rule gpu_verify:
     input:
         STACKHANDS_TOOLS_STAMP,
         "integrations/gpu_ozaki/rgsafemath_cuda_ops.cu",
+        "integrations/gpu_ozaki/q112_recovery.hpp",
         "integrations/gpu_ozaki/rgsafemath_ozaki2_v2_gpu.cu",
         "integrations/gpu_ozaki/bench_nvrtc_and_cub_gpu.cu",
     output:

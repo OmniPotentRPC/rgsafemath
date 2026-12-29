@@ -1,24 +1,10 @@
 // ============================================================================
 // rgsafemath_ozaki2_v2_gpu.cu
 //
-// Next-Generation Certified Multi-Precision & Reproducible GPU Linear Algebra
-// Single portable CUDA + HIP source (NVIDIA Blackwell/Ada/Hopper/Turing + AMD CDNA2)
-//
-// Implements & empirically verifies Theorems 1--4:
-//   Theorem 1  : Zero-FP64-Loop Q16.112 Fixed-Point CRT with Barrett Reduction
-//                + Exact IEEE-754 Bit-Extraction Modular Quantization (supports
-//                FP64 s=10..16 AND Quad/Double-Double s=20..24 with zero int64
-//                overflow, zero %, zero /, zero rint, zero FP64 in the r-loop!)
-//   Theorem 2  : Cauchy-Schwarz Online L2-Scaled Dynamic-Range Certificate s*
-//                (strictly tighter than worst-case L_inf bounds on localized
-//                scientific matrices such as Gaussian-Process RBF kernels!)
-//   Theorem 3  : Cross-Vendor Bit-Exactness Corollary (67M-entry FNV-1a 64-bit
-//                digest of C = A*B is 0-bit identical across Blackwell, Ada,
-//                Turing, Hopper, and AMD MI210!) + Carson-Higham Adaptive
-//                Ozaki-II + ReproAcc Iterative Refinement on ill-conditioned
-//                SPD/GP systems (kappa = 10^2 .. 10^12) vs TF32 / FP32 / FP64
-//   Theorem 4  : Hardware-Aware Roofline & Extended/DD (s=24, <1e-24) GEMM
-//                speedup over software Double-Double GEMM on ALL GPUs
+// Ozaki-II matrix driver for CUDA and HIP. The default reducer forms one
+// or two 112-bit fractions, then recovers the integer before rescaling.
+// Direct and Guarded compute independent full-weight controls. Correctness
+// for the original inputs also needs a range and quantization analysis.
 //
 // Build (CUDA fatbin: Turing sm_75, Ampere sm_80, Ada sm_89, Hopper sm_90, Blackwell sm_120):
 //   nvcc -O3 -std=c++17 --fmad=false -gencode ... rgsafemath_ozaki2_v2_gpu.cu -o rgsafemath_ozaki2_v2_cuda -lcublas
@@ -35,6 +21,8 @@
 #include <cstring>
 #include <type_traits>
 #include <vector>
+
+#include "q112_recovery.hpp"
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(__HIP__)
 #define RGSM_HIP 1
@@ -231,14 +219,10 @@ __device__ __forceinline__ uint64_t dev_umul64hi(uint64_t a, uint64_t b) {
 }
 
 // ============================================================================
-// 2. Theorem 1: 24 Pairwise-Coprime Prime-Power Moduli <= 256 & Q16.112 Tables
+// 2. Tables for 24 pairwise coprime moduli up to 256
 // ============================================================================
 static constexpr int kMaxModuli = 24;
-static const int kModuliHost[kMaxModuli] = {
-    256, 243, 251, 241, 239, 233, 229, 227,
-    223, 211, 199, 197, 193, 191, 181, 179,
-    173, 169, 167, 163, 157, 151, 149, 139
-};
+static constexpr auto &kModuliHost = rgsm::q112::moduli;
 
 struct Q112OzakiTables {
   int s;
@@ -246,8 +230,8 @@ struct Q112OzakiTables {
   int half_m[kMaxModuli];          // floor(m / 2)
   int64_t barrett39[kMaxModuli];   // floor(2^39 / m) + 1 for signed int32 mod m
   uint64_t inv64[kMaxModuli];      // floor(2^64 / m) for unsigned uint64 mod m
-  uint64_t omega_hi[kMaxModuli];   // top 48 bits of round((w_r / m_r) * 2^112)
-  uint64_t omega_lo[kMaxModuli];   // low 64 bits of round((w_r / m_r) * 2^112)
+  rgsm::q112::Plan recovery;
+  int weight24[kMaxModuli];
   double P_hi;                     // DD representation of P_s = prod(m_r)
   double P_lo;
   double log2_P;
@@ -275,6 +259,7 @@ static int mod_inv_i32(int a, int m) {
 static Q112OzakiTables build_q112_tables(int s) {
   Q112OzakiTables T{};
   T.s = s;
+  T.recovery = rgsm::q112::make_plan(s);
   DD P = {1.0, 0.0};
   double log2_P = 0.0;
   for (int r = 0; r < s; ++r) {
@@ -290,26 +275,7 @@ static Q112OzakiTables build_q112_tables(int s) {
   T.P_lo = P.lo;
   T.log2_P = log2_P;
 
-  for (int r = 0; r < s; ++r) {
-    int mr = T.m[r];
-    int Mr_mod_mr = 1;
-    for (int j = 0; j < s; ++j) {
-      if (j != r) Mr_mod_mr = (Mr_mod_mr * (T.m[j] % mr)) % mr;
-    }
-    int wr = mod_inv_i32(Mr_mod_mr, mr);
-    // Exact 112-bit fixed-point round(wr * 2^112 / mr):
-    unsigned __int128 num_hi = static_cast<unsigned __int128>(wr) << 48;
-    unsigned __int128 q_hi = num_hi / static_cast<unsigned __int128>(mr);
-    unsigned __int128 rem_hi = num_hi % static_cast<unsigned __int128>(mr);
-    unsigned __int128 num_lo = (rem_hi << 64) + static_cast<unsigned __int128>(mr / 2);
-    unsigned __int128 q_lo = num_lo / static_cast<unsigned __int128>(mr);
-    if (q_lo >= (static_cast<unsigned __int128>(1) << 64)) {
-      q_lo -= (static_cast<unsigned __int128>(1) << 64);
-      q_hi += 1;
-    }
-    T.omega_hi[r] = static_cast<uint64_t>(q_hi);
-    T.omega_lo[r] = static_cast<uint64_t>(q_lo);
-  }
+  // Keep independent multiword weights for direct comparisons.
   {
     uint64_t Pw[4] = {1ULL, 0ULL, 0ULL, 0ULL};
     for (int r = 0; r < s; ++r) {
@@ -347,6 +313,7 @@ static Q112OzakiTables build_q112_tables(int s) {
         rem %= mr;
       }
       int y = mod_inv_i32(static_cast<int>(rem), T.m[r]);
+      T.weight24[r] = static_cast<int>(((int64_t(y) << 24) + mr / 2) / mr);
       uint64_t W[4] = {Mr[0], Mr[1], Mr[2], Mr[3]};
       uint64_t carry = 0ULL;
       for (int i = 0; i < 4; ++i) {
@@ -397,10 +364,10 @@ __device__ __forceinline__ uint32_t dev_u64_mod_barrett(uint64_t u, uint32_t m, 
   return static_cast<uint32_t>(rem);
 }
 
-// Device helper: exact signed int32 centered residue in (-m/2, m/2] using Barrett39 (ZERO %!)
+// Device helper: exact signed int32 centered residue in [-m/2, m/2) using Barrett reduction
 __device__ __forceinline__ int32_t dev_i32_centered_mod(int32_t x, int32_t m, int32_t half_m, int64_t barrett39) {
   int64_t q = (static_cast<int64_t>(x) * barrett39) >> 39;
-  int32_t r = x - static_cast<int32_t>(q) * m;
+  int32_t r = static_cast<int32_t>(x - q * m);
   if (r > half_m) r -= m;
   if (r > half_m) r -= m;
   if (r < -half_m) r += m;
@@ -410,10 +377,9 @@ __device__ __forceinline__ int32_t dev_i32_centered_mod(int32_t x, int32_t m, in
   return r;
 }
 
-// Device helper: Theorem 1B Exact IEEE-754 Bit-Extraction Quantization -> centered int8 mod m_r
-// Works identically for FP64 (s=10..16) AND Quad/DD (s=20..24) with ZERO int64 overflow!
-// Kahan Sec. 2 guard: exp_raw == 0x7FF (NaN / +-Inf) or alpha == kScaleNonFinite emits clean 0
-// so the CRT reconstruct kernel routes the non-finite row/col through exact IEEE-754 fallback.
+// Quantize from the binary64 fields and reduce the scaled significand.
+// A nonfinite row or column is handled by the floating-point path in
+// reconstruction. Write zeros for those values in the integer product.
 template <int S_FIXED>
 __device__ __forceinline__ void quantize_f64_all_moduli_const(
     double x, int alpha, int s_dyn, int8_t *out_base, size_t stride, size_t idx) {
@@ -484,7 +450,7 @@ __device__ __forceinline__ void quantize_f64_all_moduli_const(
 }
 
 // ============================================================================
-// 3. Theorem 2: Overflow/Underflow-Free Cauchy-Schwarz L2-Scaled Kernels
+// 3. Row and column scaling by a norm estimate
 //    Certified shift: ||round(2^a x)||_2 <= 2^a ||x||_2 + 0.5*sqrt(K),
 //    with 2^a ||x||_2 + round_slack < sqrt(P/2). FP32 squares are scaled by
 //    2^{-(exp_raw(max) - 1023)}, not by the frexp exponent.
@@ -785,13 +751,9 @@ __global__ void quantize_BT_v2_kernel(const double *__restrict__ B, const int *_
 }
 
 // ============================================================================
-// 4. Theorem 1: Zero-FP64-Loop Q16.112 Fixed-Point CRT Reconstruction Kernel!
-//    - ZERO FP64 instructions inside the r=0..s-1 loop!
-//    - ZERO integer % or / instructions inside the r=0..s-1 loop!
-//    - ZERO rint() calls (two's-complement 112-bit sign-extension IS frac mod 1)!
-//    - Outputs BOTH FP64 C_hi and optional DD tail C_lo (106-bit Quad/DD mode)!
-//    - Kahan Sec. 2: exact IEEE-754 NaN/Inf fallback (0 overhead on finite entries)
-//    - Kahan Sec. 4/14-15: sheltered-innards RN/RD/RU/RZ & 1-pass [C_down, C_up]
+// 4. Quantization diagnostics, integer recovery and output conversion.
+// The residue sum uses no floating-point operations. The scaled integer
+// and the input quantization error are distinct quantities.
 // ============================================================================
 __global__ void compute_quant_err_A_kernel(const double *__restrict__ A,
                                            const int *__restrict__ alpha,
@@ -1113,7 +1075,50 @@ __device__ __forceinline__ void crt_to_dd(const CrtAcc& mag_in, int shift, int n
   crt_round_mag(diff, shift, diff_neg, 0, lo, dsig, de, dn);
 }
 
-template <int S_FIXED>
+enum class CrtMethod { Split, Direct, Guarded };
+
+// Independent quotient control. Estimate the wrap count on a 24-bit grid,
+// then accumulate exact CRT weights in six radix-2^32 digits. Each signed
+// digit stays below 2^46 in magnitude even before carries. Resolve a possible
+// half-integer with the direct reducer, which uses no weight approximations.
+__device__ __forceinline__ void crt_guarded(const int32_t *c, int s, CrtAcc &mag, int &neg) {
+  constexpr int64_t half = 1LL << 23;
+  int64_t estimate = 0;
+  int64_t d[6] = {};
+  #pragma unroll
+  for (int i = 0; i < s; ++i) {
+    const int64_t a = c[i];
+    estimate += a * g_q112_const.weight24[i];
+    const uint64_t w[3] = {g_q112_const.W0[i], g_q112_const.W1[i], g_q112_const.W2[i]};
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      d[2*j] += a * uint32_t(w[j]);
+      d[2*j+1] += a * int64_t(w[j] >> 32);
+    }
+  }
+  // A positive bias makes both floor divisions independent of signed shifts.
+  const int64_t q = ((estimate + half + (1LL << 40)) >> 24) - (1LL << 16);
+  const int64_t rem = estimate - q * (2 * half);
+  if ((rem < 0 ? -rem : rem) + 64 * s >= half) {
+    crt_reduce(c, s, mag, neg);
+    return;
+  }
+  const uint64_t p[3] = {g_q112_const.P0, g_q112_const.P1, g_q112_const.P2};
+  int64_t carry = 0;
+  crt_clear(mag);
+  #pragma unroll
+  for (int j = 0; j < 6; ++j) {
+    const uint32_t limb = uint32_t(p[j / 2] >> (32 * (j % 2)));
+    const int64_t digit = d[j] - q * limb + carry;
+    mag.w[j / 2] |= uint64_t(uint32_t(digit)) << (32 * (j % 2));
+    carry = ((digit + (1LL << 61)) >> 32) - (1LL << 29);
+  }
+  neg = carry < 0;
+  mag.w[3] = neg ? ~0ULL : 0ULL;
+  if (neg) crt_neg(mag);
+}
+
+template <int S_FIXED, CrtMethod METHOD = CrtMethod::Split>
 __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
                                             const int *__restrict__ alpha,
                                             const int *__restrict__ beta,
@@ -1169,7 +1174,19 @@ __global__ void crt_q112_reconstruct_kernel(const int32_t *__restrict__ C_mod,
 
   CrtAcc mag;
   int neg = 0;
-  crt_reduce(cres, s, mag, neg);
+  if constexpr (METHOD == CrtMethod::Split) {
+    rgsm::q112::Sum sum{};
+    const auto &plan = g_q112_const.recovery;
+    #pragma unroll
+    for (int r = 0; r < s; ++r) sum.append(plan, r, cres[r]);
+    const auto z = sum.recover(plan);
+    mag = {{z.word[0], z.word[1], z.word[2], 0}};
+    neg = z.negative;
+  } else if constexpr (METHOD == CrtMethod::Guarded) {
+    crt_guarded(cres, s, mag, neg);
+  } else {
+    crt_reduce(cres, s, mag, neg);
+  }
   int shift = -(a_sh + b_sh);
 
   if (round_mode == RGSM_ROUND_INTERVAL && C_lo != nullptr) {
@@ -1266,6 +1283,7 @@ __global__ void dd_accum_inplace_kernel(double *__restrict__ acc_hi,
 // ============================================================================
 // 5. Batched Strided INT8 Tensor/Matrix Core Ozaki-II v2 Driver
 // ============================================================================
+template <CrtMethod METHOD = CrtMethod::Split>
 static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const double *dB,
                                double *dC_hi, double *dC_lo, int M, int N, int K,
                                int s, int use_cs_l2,
@@ -1341,7 +1359,7 @@ static void run_ozaki2_v2_gemm(blasHandle_t handle, const double *dA, const doub
 
   auto launch_crt = [&](auto tag) {
     constexpr int SF = decltype(tag)::value;
-    crt_q112_reconstruct_kernel<SF><<<grdC, blk2d>>>(
+    crt_q112_reconstruct_kernel<SF, METHOD><<<grdC, blk2d>>>(
         dC_mod, d_alpha, d_beta, M, N, K, s, dA, dB, round_mode,
         d_na, d_ea, d_nb, d_eb, dC_hi, dC_lo);
   };
@@ -1406,7 +1424,7 @@ static void run_native_dgemm(blasHandle_t handle, const double *dA, const double
 #endif
 }
 
-// Reference software Double-Double GEMM kernel (baseline for Theorem 4 Quad/DD speedup!)
+// Reference double-double matrix product.
 __global__ void naive_dd_gemm_tile_kernel(const double *__restrict__ A,
                                           const double *__restrict__ B,
                                           double *__restrict__ C_hi,
@@ -1425,7 +1443,7 @@ __global__ void naive_dd_gemm_tile_kernel(const double *__restrict__ A,
   C_lo[static_cast<size_t>(row) * N + col] = acc.lo;
 }
 
-// Deterministic 64-bit FNV-1a digest over all M*N double bit patterns (Theorem 3 proof!)
+// Regression fingerprint over all M*N double bit patterns.
 static uint64_t fnv1a_f64_digest(const std::vector<double> &v) {
   uint64_t h = 14695981039346656037ULL;
   for (double x : v) {
@@ -1437,7 +1455,7 @@ static uint64_t fnv1a_f64_digest(const std::vector<double> &v) {
   return h;
 }
 
-// Exact host 67-limb ReproAcc for Carson-Higham IR residual (Theorem 3)
+// Exact host 67-limb ReproAcc for Carson-Higham IR residual
 static constexpr int REPRO_LIMBS = 67;
 struct HostReproAcc { int64_t limbs[REPRO_LIMBS]; };
 static inline void repro_zero(HostReproAcc &a) { std::memset(a.limbs, 0, sizeof(a.limbs)); }
@@ -1516,7 +1534,7 @@ static double repro_finalize(const HostReproAcc &in) {
 // ============================================================================
 // 6. Main Driver:
 //    --sustained <N> <native|s> <iters>  : sustained steady-state power loop
-//    (default)                           : full Theorems 1-4 JSON receipt
+//    (default)                           : matrix and accuracy measurements as JSON
 // ============================================================================
 int main(int argc, char **argv) {
   gpuDeviceProp prop;
@@ -1639,7 +1657,7 @@ int main(int argc, char **argv) {
   std::printf("  \"sm_count\": %d,\n", prop.multiProcessorCount);
   std::printf("  \"mem_gb\": %.2f,\n", mem_gb);
 
-  // ---- EXPERIMENT 1: Theorem 1 (Q16.112 Fixed-Point CRT + Strided-Batched IMMA) ----
+  // ---- EXPERIMENT 1: Integer recovery and strided batches ----
   // Respect 12 GB GPUs (RTX 5070): run N=8192 only when mem_gb >= 16.0 (or s<=14 on 12 GB)!
   std::vector<int> sizes = {1024, 2048, 4096};
   if (mem_gb >= 10.5) sizes.push_back(8192);
@@ -1728,7 +1746,7 @@ int main(int argc, char **argv) {
   }
   std::printf("\n  ],\n");
 
-  // ---- EXPERIMENT 2: Theorem 2 Cauchy-Schwarz L2 vs L_inf on Localized GP RBF Matrix ----
+  // ---- EXPERIMENT 2: Cauchy-Schwarz L2 vs L_inf on Localized GP RBF Matrix ----
   // Simulates a real GPRidge / Matern-RBF 3D molecular kernel matrix K_ij = exp(-|x_i-x_j|^2/(2 l^2))
   {
     const int N = 2048;
@@ -1766,7 +1784,7 @@ int main(int argc, char **argv) {
       run_ozaki2_v2_gemm(handle, dK, dK, dC_oz, nullptr, N, N, N, s, 0,
                          d_alpha, d_beta, dA_mod, dBT_mod, dC_mod, d_gainA, d_gainB);
       GPU_CHECK(gpuMemcpy(hC_linf.data(), dC_oz, elems * sizeof(double), gpuMemcpyDeviceToHost));
-      // Theorem 2 Cauchy-Schwarz L2 certificate
+      // Cauchy-Schwarz L2 certificate
       run_ozaki2_v2_gemm(handle, dK, dK, dC_oz, nullptr, N, N, N, s, 1,
                          d_alpha, d_beta, dA_mod, dBT_mod, dC_mod, d_gainA, d_gainB);
       GPU_CHECK(gpuMemcpy(hC_cs.data(), dC_oz, elems * sizeof(double), gpuMemcpyDeviceToHost));
@@ -1798,7 +1816,7 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuFree(dA_mod)); GPU_CHECK(gpuFree(dBT_mod)); GPU_CHECK(gpuFree(dC_mod));
   }
 
-  // ---- EXPERIMENT 3: Theorem 4 Quad/Double-Double (s=24, ~106-bit) GEMM vs Software DD ----
+  // ---- EXPERIMENT 3: Double-Double (s=24, ~106-bit) GEMM vs Software DD ----
   {
     const int N = 1024;
     size_t elems = static_cast<size_t>(N) * N;
@@ -1890,7 +1908,7 @@ int main(int argc, char **argv) {
     GPU_CHECK(gpuFree(dA_mod)); GPU_CHECK(gpuFree(dBT_mod)); GPU_CHECK(gpuFree(dC_mod));
   }
 
-  // ---- EXPERIMENT 4: Theorem 3 Ill-Conditioned Scientific Gram Matrix (kappa = 1e2..1e12) ----
+  // ---- EXPERIMENT 4: Ill-Conditioned Scientific Gram Matrix (kappa = 1e2..1e12) ----
   // Compares FP32 vs Ozaki-II s=10 vs Ozaki-II s=14 vs Ozaki-II s=24 on G = X^T X where
   // X has geometric singular values sigma_k = kappa^(-k/(n-1)) (exact GP/DFT overlap stress test!)
   {

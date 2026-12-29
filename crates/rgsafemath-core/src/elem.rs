@@ -15,9 +15,8 @@
 //!   [`ln_fast`] repeats the reduction and stops the series after the eighth power.
 //!   It is not the default. It stays within 1 ULP of [`ln_certified`].
 //! - [`exp_certified`]: 32-entry `2^(j/32)` table (Tang 1989,
-//!   <https://doi.org/10.1145/63522.214389>), a degree-6 Sollya polynomial for
-//!   normal results and a compensated degree-7 tail with Boldo--Melquiond
-//!   round-to-odd for subnormal results
+//!   <https://doi.org/10.1145/63522.214389>), a degree-7 polynomial with
+//!   refinement near rounding midpoints and single rounding on the subnormal grid
 //! - [`expm1_certified`]: the same table with a degree-7 polynomial
 //! - [`atan_certified`]: 33-entry `atan(i/32)` table and a degree-9 polynomial
 //! - [`half_minus_atan_over_pi`]: the Cauchy upper tail `0.5 - atan(t)/pi`, which loses
@@ -903,6 +902,30 @@ fn exp_boundary(x: f64) -> f64 {
     slow(x)
 }
 
+/// Round a tiny exponential directly in units of 2^-1074. The reduced
+/// pair has a positive normal high word and a nonoverlapping low word.
+/// The latter matters only at a midpoint of the subnormal grid.
+#[inline(always)]
+fn exp_subnormal(hi: f64, lo: f64, m: i32) -> f64 {
+    let bits = hi.to_bits();
+    let shift = 1 - ((bits >> 52) as i32 + m);
+    if shift <= 0 {
+        return scale_pow2_exact_or_ro(hi, lo, m);
+    }
+    if shift > 53 {
+        return 0.0;
+    }
+    let one = 1_u64 << 52;
+    let significand = one | (bits & (one - 1));
+    let whole = significand >> shift;
+    let fraction = significand - (whole << shift);
+    let half = 1_u64 << (shift - 1);
+    let above = fraction > half
+        || (fraction == half && (lo > 0.0 || (lo == 0.0 && whole & 1 != 0)));
+    // A carry into bit 52 encodes the smallest normal result.
+    f64::from_bits(whole + u64::from(above))
+}
+
 #[inline(always)]
 fn exp_boundary_inline(x: f64) -> f64 {
     if x.is_nan() {
@@ -928,7 +951,12 @@ fn exp_boundary_inline(x: f64) -> f64 {
     if close {
         (hi, lo) = exp_close(r, dr, th, tl);
     }
-    scale_pow2_exact_or_ro(hi, lo, ((t - ROUND_SHIFT) as i32) >> 5)
+    let m = ((t - ROUND_SHIFT) as i32) >> 5;
+    if x < EXP_NORMAL_THRESHOLD {
+        exp_subnormal(hi, lo, m)
+    } else {
+        scale_pow2_exact_or_ro(hi, lo, m)
+    }
 }
 
 pub(crate) struct Exp;
@@ -2963,6 +2991,26 @@ mod tests {
                 f64::from_bits(0x016b_eebf_9af4_e93b)
             ) <= 1
         );
+    }
+
+    #[test]
+    fn exp_subnormal_uses_the_tail_at_each_midpoint_spacing() {
+        let one = 1_u64 << 52;
+        let delta = f64::EPSILON / 16.0;
+        for shift in 1..=53 {
+            let m = -1022 - shift;
+            let low = one >> shift;
+            let middle = (low << shift) + (1_u64 << (shift - 1));
+            let hi = middle as f64 * f64::EPSILON;
+            for (lo, units) in [(-delta, low), (0.0, low + (low & 1)), (delta, low + 1)] {
+                assert_eq!(exp_subnormal(hi, lo, m).to_bits(), units);
+                assert_eq!(exp_subnormal(hi, lo, m), scale_pow2_exact_or_ro(hi, lo, m));
+            }
+        }
+        let top = 2.0 - f64::EPSILON;
+        assert_eq!(exp_subnormal(top, -delta, -1023).to_bits(), one - 1);
+        assert_eq!(exp_subnormal(top, 0.0, -1023), f64::MIN_POSITIVE);
+        assert_eq!(exp_subnormal(top, delta, -1023), f64::MIN_POSITIVE);
     }
 
     #[test]

@@ -5,6 +5,7 @@
  *   cc -O2 -o bench_compare bench_compare.c -ldl -lm
  *   bench_compare OLD.so NEW.so scalars
  *   bench_compare OLD.so NEW.so slices
+ *   bench_compare OLD.so NEW.so slice-blocks
  *   bench_compare OLD.so NEW.so products [PAUSE] < benchmarks/product_tiles.txt
  *   bench_compare OLD.so NEW.so first < benchmarks/product_tiles.txt
  *
@@ -12,6 +13,8 @@
  * time of each library over the rounds, the ratio of the medians, the ratio of the smallest
  * times, the number of rounds, and how many of the outputs differ. Pin the process to one
  * core and set RAYON_NUM_THREADS for figures that can be compared.
+ * The slice-blocks table repeats the full list 64 times. Its first block is the ordinary
+ * slices table. Each later block draws fresh inputs from the same deterministic stream.
  *
  * With several threads, give a PAUSE of 100 microseconds or more before each sample. The
  * threads that one library has started look for more work before they go to sleep, and
@@ -277,7 +280,7 @@ static void compare(struct numbers *s, const struct function *f, size_t *differe
   }
 }
 
-static void functions(const struct function *list, size_t len) {
+static void functions(const struct function *list, size_t len, size_t blocks) {
   static const call calls[] = {call_scalar,     call_scalar2, call_pair, call_slice,
                                call_pair_slice, call_sum,     call_dot};
   static struct numbers s;
@@ -286,8 +289,8 @@ static void functions(const struct function *list, size_t len) {
     s.out2[lib] = allocate(N);
   }
   puts("function\tlow\thigh\told_ns\tnew_ns\tratio\tbest_ratio\trounds\tdifferent\toutputs");
-  for (size_t i = 0; i < len; ++i) {
-    const struct function *f = &list[i];
+  for (size_t row = 0; row < blocks * len; ++row) {
+    const struct function *f = &list[row % len];
     for (int lib = 0; lib < 2; ++lib) s.f[lib] = symbol(lib, f->name);
     if (!s.f[0] || !s.f[1]) {
       printf("# %s is missing in the %s library\n", f->name, s.f[0] ? "new" : "old");
@@ -330,6 +333,11 @@ static const struct function scalars[] = {
     {"sinpi_certified", SCALAR, -4, 4, 0},
     {"cospi_certified", SCALAR, -4, 4, 0},
     {"sinhc_pair", PAIR, -4, 4, 0},
+    {"exp_certified", SCALAR, -20, 4, 0},
+    {"exp_certified", SCALAR, -706, 706, 0},
+    {"exp_certified", SCALAR, -745, -708.4, 0},
+    {"expm1_certified", SCALAR, -0.02, 0.02, 0},
+    {"expm1_certified", SCALAR, 45, 80, 0},
 };
 
 static const struct function slices[] = {
@@ -352,6 +360,11 @@ static const struct function slices[] = {
     {"repro_sum", SUM, -1, 1, 0},
     {"repro_dot", DOT, -1, 1, 0},
     {"blue_norm2", SUM, -1, 1, 0},
+    {"exp_slice", SLICE, -20, 4, 0},
+    {"exp_slice", SLICE, -706, 706, 0},
+    {"exp_slice", SLICE, -745, -708.4, 0},
+    {"expm1_slice", SLICE, -0.02, 0.02, 0},
+    {"expm1_slice", SLICE, 45, 80, 0},
 };
 
 /* Exact matrix products. */
@@ -541,16 +554,17 @@ static int first_products(FILE *tiles, char **paths) {
 
 int main(int argc, char **argv) {
   if (argc != 4 && argc != 5) {
-    fprintf(stderr, "usage: %s OLD.so NEW.so scalars|slices|products|first [PAUSE]\n", argv[0]);
+    fprintf(stderr, "usage: %s OLD.so NEW.so scalars|slices|slice-blocks|products|first [PAUSE]\n",
+            argv[0]);
     return 2;
   }
   if (argc == 5) pause_ns = 1e3 * atof(argv[4]);
   if (!strcmp(argv[3], "first")) return first_products(stdin, argv + 1);
   open_libraries(argv + 1);
   if (!strcmp(argv[3], "scalars"))
-    functions(scalars, sizeof scalars / sizeof *scalars);
-  else if (!strcmp(argv[3], "slices"))
-    functions(slices, sizeof slices / sizeof *slices);
+    functions(scalars, sizeof scalars / sizeof *scalars, 1);
+  else if (!strcmp(argv[3], "slices") || !strcmp(argv[3], "slice-blocks"))
+    functions(slices, sizeof slices / sizeof *slices, !strcmp(argv[3], "slices") ? 1 : 64);
   else if (!strcmp(argv[3], "products"))
     products(stdin);
   else {

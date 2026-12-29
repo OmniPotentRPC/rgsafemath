@@ -17,6 +17,8 @@
 //! A short slice stays on the calling thread.
 //! Every tier returns the bits of that scalar path.
 
+use crate::environment::in_default;
+
 use super::arith;
 use super::sched;
 use super::{Binary128, Binary128Opts, Tier};
@@ -193,7 +195,7 @@ pub fn sqrt_slice(
             map1(&a[lo..hi], rows, opts, arith::sqrt_with);
             return;
         }
-        sqrt_range(&a[lo..hi], rows, opts);
+        in_default(|| sqrt_range(&a[lo..hi], rows, opts));
     });
     Ok(())
 }

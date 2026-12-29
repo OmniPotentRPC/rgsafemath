@@ -201,11 +201,9 @@ class CertifiedKernels:
 
         if use_sollya_coeffs and "sollya_crosscheck" in cert:
             sc = cert["sollya_crosscheck"]
-            self.exp6 = [u64_to_f64(int(h, 16)) for h in sc["exp_deg6_u64"]]
             self.expm1_7 = [u64_to_f64(int(h, 16)) for h in sc["expm1_deg7_u64"]]
             self.atan9 = [u64_to_f64(int(h, 16)) for h in sc["atan_deg9_u64"]]
         else:
-            self.exp6 = [u64_to_f64(int(h, 16)) for h in cert["exp"]["deg6"]["coeffs_u64"]]
             self.expm1_7 = [u64_to_f64(int(h, 16)) for h in cert["exp"]["deg7"]["coeffs_u64"]]
             self.atan9 = [u64_to_f64(int(h, 16)) for h in cert["atan"]["coeffs_u64"]]
 
@@ -214,6 +212,7 @@ class CertifiedKernels:
         # ln(2^-1075)  = -745.13321910194120762... -> f64: 0xc0874910d52d3052
         self.exp_ovf = u64_to_f64(0x40862E42FEFA39EF)
         self.exp_udf = u64_to_f64(0xC0874910D52D3052)
+        self.exp_normal = u64_to_f64(0xC086232BDD7ABCD2)
 
     @staticmethod
     def _round_to_i64(z: float) -> int:
@@ -284,6 +283,50 @@ class CertifiedKernels:
         pre = u64_to_f64((rem_shift + 1023) << 52)
         return (s * pre) * u64_to_f64(1)
 
+    def _exp_remainder(self, x: float) -> tuple[int, float, float]:
+        shift = 1.5 * 2**52
+        kf = math.fma(x, self.inv_ln2_32, shift) - shift
+        k = int(kf)
+        rh = math.fma(-kf, self.ln2_32_hi, x)
+        r = math.fma(-kf, self.ln2_32_lo, rh)
+        dr = math.fma(-kf, self.ln2_32_lo2, math.fma(-kf, self.ln2_32_lo, rh - r))
+        return k, r, dr
+
+    @staticmethod
+    def _exp_series(r: float, dr: float) -> tuple[float, float]:
+        """Accumulate the degree-twelve series with a low word at each step."""
+        hi, lo = 1.0, 0.0
+        for j in range(12, 1, -1):
+            p, e = two_prod(hi, r)
+            v, tail = fast_two_sum(p, e + math.fma(hi, dr, lo * r))
+            inv = 1.0 / j
+            q = v * inv
+            dq = (math.fma(-q, float(j), v) + tail) * inv
+            a, b = fast_two_sum(1.0, q)
+            hi, lo = fast_two_sum(a, b + dq)
+        p, e = two_prod(hi, r)
+        return fast_two_sum(p, e + math.fma(hi, dr, lo * r))
+
+    def _exp_close(self, r: float, dr: float, th: float, tl: float) -> tuple[float, float]:
+        u, v = self._exp_series(r, dr)
+        a, b = fast_two_sum(1.0, u)
+        hi, lo = fast_two_sum(a, b + v)
+        p, e = two_prod(th, hi)
+        return fast_two_sum(p, e + math.fma(th, lo, tl * hi))
+
+    def _exp_window(
+        self, r: float, dr: float, th: float, tl: float, eps: float
+    ) -> tuple[float, float]:
+        _, c3, c4, c5, c6, c7 = self.expm1_7
+        rr = r * r
+        q76 = math.fma(c7, r, c6)
+        q54 = math.fma(c5, r, c4)
+        q = math.fma(math.fma(q76, rr, q54), r, c3)
+        poly = math.fma(rr, math.fma(q, r, 0.5), dr)
+        hi = math.fma(th, r, th)
+        lo = math.fma(th, r, th - hi) + math.fma(th, poly, math.fma(tl, r, tl))
+        return hi + (lo - eps), hi + (lo + eps)
+
     def exp_certified(self, x: float) -> float:
         if math.isnan(x):
             return x
@@ -291,44 +334,27 @@ class CertifiedKernels:
             return math.inf
         if x < self.exp_udf:
             return 0.0
-        if x == 0.0:
-            return 1.0
 
-        k = self._round_to_i64(x * self.inv_ln2_32)
-        kf = float(k)
-        # Exact Cody-Waite reduction: kf * ln2_32_hi is BIT-EXACT in f64 (33+16 <= 53 bits)
-        r_hi = math.fma(-kf, self.ln2_32_hi, x)
-        p_lo, p_lo_err = two_prod(kf, self.ln2_32_lo)
-        r, dr1 = two_sum(r_hi, -p_lo)
-        dr = dr1 - math.fma(kf, self.ln2_32_lo2, p_lo_err)
+        k, r, dr = self._exp_remainder(x)
+        th, tl = self.exp2_hi[k & 31], self.exp2_lo[k & 31]
 
-        j = k & 31
-        m = k >> 5
-        th = self.exp2_hi[j]
-        tl = self.exp2_lo[j]
+        tiny = x < self.exp_normal
+        if not tiny:
+            left, right = self._exp_window(r, dr, th, tl, 2.0**-63)
+            if left == right:
+                return self._scale_pow2_exact_or_ro(left, 0.0, k >> 5)
 
-        # Degree-6 minimax polynomial: exp(r) - 1 = r + r^2 * (c2 + r*(c3 + r*(c4 + r*(c5 + r*c6))))
-        c2, c3, c4, c5, c6 = self.exp6
-        q = math.fma(c6, r, c5)
-        q = math.fma(q, r, c4)
-        q = math.fma(q, r, c3)
-        q = math.fma(q, r, c2)
-        poly_hi = math.fma(r * r, q, dr)
+        p, p_lo = self._exp_polynomial(r, dr)
+        m, m_lo = self._exp_correction(th, tl, p, p_lo)
+        s, s_lo = fast_two_sum(th, m)
+        hi, lo = fast_two_sum(s, s_lo + (m_lo + tl))
+        eps = 2.0**-68
+        close = abs(lo) <= eps if tiny else hi + (lo - eps) != hi + (lo + eps)
+        if close:
+            hi, lo = self._exp_close(r, dr, th, tl)
+        return self._scale_pow2_exact_or_ro(hi, lo, k >> 5)
 
-        pr_hi, pr_lo = two_prod(th, r)
-        s_hi, s_lo = fast_two_sum(th, pr_hi)
-        delta = (s_lo + pr_lo) + (tl + math.fma(th, poly_hi, tl * r))
-        return self._scale_pow2_exact_or_ro(s_hi, delta, m)
-
-    def _expm1_dd(self, x: float) -> tuple[float, float]:
-        """exp(x) - 1 = (T - 1) + T p, with T = 2^(k/32) and p = expm1(x - k ln(2)/32)."""
-        k = self._round_to_i64(x * self.inv_ln2_32)
-        kf = float(k)
-        r_hi = x - kf * self.ln2_32_hi
-        q_lo, q_lo_err = two_prod(kf, self.ln2_32_lo)
-        r, dr1 = two_sum(r_hi, -q_lo)
-        dr = dr1 - (q_lo_err + kf * self.ln2_32_lo2)
-
+    def _exp_polynomial(self, r: float, dr: float) -> tuple[float, float]:
         _, c3, c4, c5, c6, c7 = self.expm1_7
         q = math.fma(c7, r, c6)
         q = math.fma(q, r, c5)
@@ -338,14 +364,34 @@ class CertifiedKernels:
         p, p_err = fast_two_sum(r, h)
         p_lo = p_err + ((h_lo + (r * r) * (r * q)) + (dr + dr * r))
 
-        scale = self._pow2(k >> 5)
-        t = self.exp2_hi[k & 31] * scale
-        t_lo = self.exp2_lo[k & 31] * scale
+        return p, p_lo
+
+    @staticmethod
+    def _exp_correction(t: float, t_lo: float, p: float, p_lo: float) -> tuple[float, float]:
         m, m_err = two_prod(t, p)
-        m_lo = m_err + (t * p_lo + t_lo * p)
+        return m, m_err + (t * p_lo + t_lo * p)
+
+    @staticmethod
+    def _expm1_assemble(t: float, t_lo: float, m: float, m_lo: float) -> tuple[float, float]:
         u, u_lo = two_sum(t, -1.0)
         v, v_lo = two_sum(u, m)
         return fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
+
+    @staticmethod
+    def _expm1_small(x: float) -> tuple[float, float]:
+        h, dh = two_prod(0.5 * x, x)
+        xx = h + h
+        q109 = math.fma(1.0 / 3_628_800, x, 1.0 / 362_880)
+        q87 = math.fma(1.0 / 40_320, x, 1.0 / 5040)
+        q65 = math.fma(1.0 / 720, x, 1.0 / 120)
+        q4 = math.fma(math.fma(math.fma(q109, xx, q87), xx, q65), x, 1.0 / 24)
+        u, du = two_prod(x, 1.0 / 6)
+        tail = du + math.fma(xx, q4, u * 2.0**-54)
+        c, dc = two_prod(xx, u)
+        dc += math.fma(xx, tail, (dh + dh) * u)
+        s, ds = fast_two_sum(x, h)
+        p, dp = fast_two_sum(s, c)
+        return fast_two_sum(p, dp + (ds + (dh + dc)))
 
     def expm1_certified(self, x: float) -> float:
         if math.isnan(x) or x == 0.0:
@@ -357,9 +403,31 @@ class CertifiedKernels:
         if abs(x) < 5.551115123125783e-17:  # 2^-54
             return x
         if x >= 45.0:
-            return self.exp_certified(x)
-        hi, lo = self._expm1_dd(x)
-        return hi + lo
+            k, r, dr = self._exp_remainder(x)
+            th, tl = self.exp2_hi[k & 31], self.exp2_lo[k & 31]
+            left, right = self._exp_window(r, dr, th, tl, 2.0**-62)
+            if left == right:
+                return self._scale_pow2_exact_or_ro(left, 0.0, k >> 5)
+            if x >= 80.0:
+                return self.exp_certified(x)
+        if abs(x) <= 0.03125:
+            hi, lo = self._expm1_small(x)
+            eps = abs(hi) * 2.0**-66
+            if hi + (lo - eps) == hi + (lo + eps):
+                return hi
+        k, r, dr = self._exp_remainder(x)
+        scale = self._pow2(k >> 5)
+        t, t_lo = self.exp2_hi[k & 31] * scale, self.exp2_lo[k & 31] * scale
+        p, p_lo = self._exp_polynomial(r, dr)
+        m, m_lo = self._exp_correction(t, t_lo, p, p_lo)
+        hi, lo = self._expm1_assemble(t, t_lo, m, m_lo)
+        eps = abs(hi) * 2.0**-63
+        if hi + (lo - eps) == hi + (lo + eps):
+            return hi
+        v, tail = self._exp_series(r, dr)
+        p, e = two_prod(t, v)
+        m, m_lo = fast_two_sum(p, e + math.fma(t, tail, t_lo * v))
+        return self._expm1_assemble(t, t_lo, m, m_lo)[0]
 
     def _atan_unit_hi_lo(self, x: float) -> tuple[float, float]:
         """Compute atan(x) for x in [0, 1] as a ~100-bit pair (hi, lo)."""
@@ -778,8 +846,15 @@ def audit(name: str, points: list[float], kernel, exact, mirror=None) -> dict:
             worst_x = x
             worst_got = got
             worst_exact = mp.nstr(ex, 22)
-        if mirror is not None and f64_to_u64(mirror(x)) != f64_to_u64(got):
-            mismatches += 1
+        if mirror is not None:
+            expected = mirror(x)
+            if f64_to_u64(expected) != f64_to_u64(got):
+                if mismatches == 0:
+                    print(
+                        f"{name}: x={x.hex()} library={got.hex()} mirror={expected.hex()}",
+                        file=sys.stderr,
+                    )
+                mismatches += 1
     row = {
         "name": name,
         "n_points": len(points),
@@ -862,6 +937,8 @@ def main(argv: list[str] | None = None) -> int:
         "atan_certified": gen_atan_points(rng),
         "half_minus_atan_over_pi": gen_acat_points(rng),
         "log1mexp": gen_log1mexp_points(rng),
+        "log2_certified": gen_ln_certified_points(rng),
+        "log10_certified": gen_ln_certified_points(rng),
     }
     mirror = {
         "ln_reduced": logs.ln_certified,  # ln_reduced is ln_certified on [1, 2)

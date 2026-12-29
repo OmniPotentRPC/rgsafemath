@@ -21,6 +21,11 @@ extern "C" {
 #define RGSAFEMATH_ERR_PIVOT       4
 #define RGSAFEMATH_ERR_NOT_CONVERGED 5
 
+/* Exact products and residuals, reproducible and exact sums, exact functions of frames, and
+ * binary128 return the same bits in every floating-point environment of x86-64 and AArch64: in all
+ * rounding modes, and where subnormal numbers count as zeros. They leave the environment of the
+ * caller as it is. All other functions need the default environment. */
+
 typedef struct rgsafemath_version {
     uint32_t major;
     uint32_t minor;
@@ -152,7 +157,8 @@ int32_t rgsafemath_output_lattice_pack_residues(
     uint8_t *out_packed, size_t packed_cap,
     uint16_t *out_moduli, size_t moduli_cap,
     size_t *out_nmod, int32_t *out_lattice_exp, int32_t *out_covered);
-/* acc[i] = (acc[i] + rhs[i]) mod modulus. Modulus 256 wraps in a byte. */
+/* acc[i] = (acc[i] + rhs[i]) mod modulus. Modulus 256 wraps in a byte.
+ * With any other modulus, both bytes must be below it, as packed residues are. */
 void rgsafemath_output_lattice_mod_add_inplace(
     uint8_t *acc, const uint8_t *rhs, size_t n, uint16_t modulus);
 /* One nearest-even rounding after residues have been reduced. */
@@ -240,7 +246,7 @@ int32_t rgsafemath_gram_upper_ozaki_ii(
  *
  * Largest errors found by a random search, in ULP. These are measurements, not proved
  * bounds. docs/orgmode/reference/kernels.org describes the search.
- *   ln 0.501, ln1p 0.501, exp 0.502, expm1 0.502, atan 0.501,
+ *   ln 0.501, ln1p 0.501, log2 0.501, log10 0.501, exp 0.502, expm1 0.502, atan 0.501,
  *   half_minus_atan_over_pi 0.501, erfcx 0.510, erfcx_deriv 0.503, erfc 0.511, erf 0.505,
  *   lambert_w0 0.519, lambert_wm1 0.509, phi1 0.519, phi2 0.508,
  *   sinpi 0.511, cospi 0.511, sinhc_pair 0.514 and 0.510, log1mexp 0.502,
@@ -256,6 +262,8 @@ double rgsafemath_ln_certified(double x);
  * ln_fast stays within 1 ULP of ln_certified. */
 double rgsafemath_ln_fast(double x);
 double rgsafemath_ln1p_certified(double t);
+double rgsafemath_log2_certified(double x);
+double rgsafemath_log10_certified(double x);
 double rgsafemath_exp_certified(double x);
 double rgsafemath_expm1_certified(double x);
 double rgsafemath_atan_certified(double x);
@@ -313,7 +321,8 @@ double rgsafemath_log_sum_exp_certified(const double *xs, size_t n);
  *   normal_isf 0.508 ULP.
  *   ln_beta 0.501 ULP. It vanishes on a curve through (1, 1). Next to it an absolute error
  *   of 8.5e-22 comes on top.
- *   beta_inc, student_t_sf and student_t_cdf 0.501 ULP, student_t_quantile 0.502 ULP. */
+ *   beta_inc, beta_quantile, student_t_sf and student_t_cdf 0.501 ULP, gamma_inc and
+ *   student_t_quantile 0.502 ULP. */
 
 /* ln|Gamma(x)| for every real x, infinite at 0 and at the negative integers. */
 double rgsafemath_ln_gamma_certified(double x);
@@ -339,6 +348,22 @@ double rgsafemath_ln_beta_certified(double a, double b);
  * A null pointer is skipped. Nothing is written if both pointers are the same. */
 void rgsafemath_beta_inc_certified(
     double a, double b, double x, double y, double *lower, double *upper);
+
+/* Quantile of the beta distribution for 0 < a, b <= 2^900 and q = 1 - p: the x with
+ * I_x(a, b) = p goes to x, and 1 - x to y. Each of the two keeps its digits however small it
+ * is. The smaller one of p and q counts as exact, so a caller with a small probability above x
+ * passes it as q. Arguments outside of the domain give NaN. A null pointer is skipped. Nothing
+ * is written if both pointers are the same. */
+void rgsafemath_beta_quantile_certified(
+    double a, double b, double p, double q, double *x, double *y);
+
+/* Both tails of the regularized incomplete gamma function for 0 < a <= 2^900 and x >= 0:
+ * P(a, x), the integral of t^(a - 1) exp(-t) / Gamma(a) from 0 to x, goes to lower, and
+ * Q(a, x) = 1 - P(a, x) to upper. Each tail keeps its digits however small it is. A
+ * chi-squared variable with nu degrees of freedom exceeds t with the probability
+ * Q(nu / 2, t / 2). Arguments outside of the domain give NaN. A null pointer is skipped.
+ * Nothing is written if both pointers are the same. */
+void rgsafemath_gamma_inc_certified(double a, double x, double *lower, double *upper);
 
 /* Student t distribution with a real number nu > 0 of degrees of freedom: the probability
  * above t, the one below t, and the t with probability p below it. An infinite nu is the

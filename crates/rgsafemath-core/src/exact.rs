@@ -27,15 +27,16 @@
 
 use crate::cert::round_u128;
 use crate::eft::fma_f64;
+use crate::environment::in_default;
+use crate::lanes::packed::{Eight, Job, dispatch};
 use crate::scan::{self, Bounds, Fields, Group};
 use crate::shared::{for_rows, threads};
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::hint::select_unpredictable;
 
 mod certified;
-#[cfg(feature = "std")]
-pub(crate) use certified::expected_ns as certified_product_ns;
-pub(crate) use certified::product as certified_product;
+pub(crate) use certified::expected_ns as certified_ns;
+pub(crate) use certified::{largest, product as certified_product, wants_live_operands};
 
 pub(crate) const FULL_LIMBS: usize = 67;
 pub(crate) const FULL_BASE: i32 = -2148;
@@ -280,7 +281,7 @@ fn is_nonzero(x: f64) -> bool {
 }
 
 /// Expected nanoseconds for the statistics of an entry.
-const SCAN_NS: f64 = 0.5;
+const SCAN_NS: f64 = 0.25;
 
 /// Statistics of the columns of `A`, four of them in each group.
 fn columns_of_a(a: &[f64], k: usize, groups: &mut [Group]) {
@@ -336,8 +337,10 @@ impl Statistics {
         Self::with((a, b), (k, n), a.len() / k * n <= FEW)
     }
 
+    /// The same with one set for each operand as a whole if there are `few` outputs, or with a set
+    /// for every inner index.
     #[inline]
-    fn with(
+    pub(crate) fn with(
         (a, b): (&[f64], &[f64]),
         (k, n): (usize, usize),
         few: bool,
@@ -372,7 +375,7 @@ impl Statistics {
     }
 
     /// The columns of `A` and the rows of `B`.
-    fn groups(&self) -> (&[Group], &[Group]) {
+    pub(crate) fn groups(&self) -> (&[Group], &[Group]) {
         let groups = if self.few {
             &self.one[..]
         } else {
@@ -386,12 +389,6 @@ impl Statistics {
         self.pairs == 0
     }
 
-    /// Nonzero products of more than [`FEW`] outputs.
-    #[cfg(feature = "std")]
-    pub(crate) fn products(&self) -> usize {
-        self.bounds.products as usize
-    }
-
     /// Exponent of the unit and width in bits of a lattice for all products and for their sums.
     /// There must be a nonzero product.
     pub(crate) fn lattice(&self) -> (i32, i32) {
@@ -399,6 +396,57 @@ impl Statistics {
         let log2_ceil = (u64::BITS - (self.pairs - 1).leading_zeros()) as i32;
         (base, self.bounds.top - 2044 + log2_ceil - base)
     }
+
+    /// Nonzero products and nonzero entries of `A`, for more than [`FEW`] outputs.
+    pub(crate) fn numbers(&self) -> [usize; 2] {
+        [self.bounds.products, self.bounds.entries]
+            .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
+    /// The time that both engines need for more than [`FEW`] outputs.
+    fn expected(&self, sizes: [usize; 3]) -> Expected {
+        let [products, entries] = self.numbers().map(|count| count as f64);
+        Expected::new(sizes, products, entries, self.lattice().1 <= 126)
+    }
+
+    /// Whether sums with a certificate are expected to take less time for `C - A B` than both
+    /// engines, if there are more than [`FEW`] outputs. `share_of_c` is the part of the entries of
+    /// `C` that are not zero.
+    fn prefers_certificates(&self, sizes: [usize; 3], share_of_c: f64) -> bool {
+        let numbers = self.numbers().map(|count| count as f64);
+        // The time of an engine includes that of the statistics, which has passed already.
+        let certified = scan_ns(sizes) + certified_ns(sizes, numbers, Some(share_of_c));
+        certified < self.expected(sizes).least_with_c()
+    }
+}
+
+/// Estimates of [`Statistics::numbers`] from a few entries. No operand is empty.
+pub(crate) fn sampled_numbers((a, b): (&[f64], &[f64]), [_, _, n]: [usize; 3]) -> [f64; 2] {
+    let entries = nonzero_share(a) * a.len() as f64;
+    [entries * nonzero_share(b) * n as f64, entries]
+}
+
+/// The part of the entries that are not zero, among at most 64 of them.
+fn nonzero_share(entries: &[f64]) -> f64 {
+    const SAMPLE: usize = 64;
+    let len = entries.len();
+    let count = if len <= SAMPLE {
+        entries.iter().filter(|&&x| is_nonzero(x)).count()
+    } else {
+        // The multiples of the golden ratio spread over all entries, and not in step with the rows.
+        let place = |i: u64| {
+            let part = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            ((u128::from(part) * len as u128) >> 64) as usize
+        };
+        let places = (0..SAMPLE as u64).map(place);
+        places.filter(|&at| is_nonzero(entries[at])).count()
+    };
+    count as f64 / len.min(SAMPLE) as f64
+}
+
+/// Nanoseconds that the statistics are expected to take on one core.
+pub(crate) fn scan_ns([m, k, n]: [usize; 3]) -> f64 {
+    SCAN_NS * k as f64 * (m + n) as f64
 }
 
 /// Exponents of the units for a column of `A` and for the row of `B` that it meets. Every entry
@@ -453,9 +501,23 @@ pub(crate) fn live_operands(
     Ok(Some((live_a, live_b, live.len())))
 }
 
-/// Whether all entries are finite. Without an early return this takes a fraction of the time.
+/// Whether all entries are finite.
 fn is_finite(entries: &[f64]) -> bool {
-    entries.iter().fold(true, |all, x| all & x.is_finite())
+    struct Finite<'a>(&'a [f64]);
+    impl Job for Finite<'_> {
+        type Out = bool;
+        #[inline(always)]
+        fn run<E: Eight>(self) -> bool {
+            // Without an early return, this takes a fraction of the time.
+            let (vectors, rest) = self.0.as_chunks();
+            let mut within = E::splat_bits(u64::MAX);
+            for vector in vectors {
+                within = within.and(E::load(vector).abs_within(f64::MAX));
+            }
+            within.all_negative() && rest.iter().all(|x| x.is_finite())
+        }
+    }
+    dispatch(Finite(entries))
 }
 
 /// Inner indices with a nonzero entry in the smaller operand, if they are at most half of all.
@@ -492,7 +554,16 @@ fn live_indices(a: &[f64], b: &[f64], k: usize, n: usize, few: bool) -> Option<V
         }
     }
     let count = all.iter().filter(|&&bits| bits != 0).count();
-    (2 * count <= k).then(|| (0..k).filter(|&t| all[t] != 0).collect())
+    (2 * count <= k).then(|| {
+        // Each index overwrites the last one if that has only zeros.
+        let (mut live, mut next) = (vec![0; count + 1], 0);
+        for (t, bits) in all.iter().enumerate() {
+            live[next] = t;
+            next += usize::from(*bits != 0);
+        }
+        live.truncate(count);
+        live
+    })
 }
 
 // ============================================================================
@@ -1341,10 +1412,11 @@ impl Tile<'_> {
     }
 }
 
-/// Expected nanoseconds for a call, and for an entry of an operand.
-const COMMON_COSTS: [f64; 2] = [300.0, 0.3];
+/// Expected nanoseconds for a call, for an entry of an operand, and for an output.
+const COMMON_COSTS: [f64; 3] = [300.0, 0.3, 0.6];
 /// Expected nanoseconds for a product and for an entry of `A` in the dense engine, for a nonzero
-/// product and for a nonzero entry of `A` in the packed engine, and for an output.
+/// product and for a nonzero entry of `A` in the packed engine, and for an output that a nonzero
+/// product reaches.
 const NARROW_COSTS: [f64; 5] = [0.4, 0.9, 0.8, 3.5, 2.0];
 /// [`NARROW_COSTS`] for products on the grid.
 const WIDE_COSTS: [f64; 5] = [0.8, 1.0, 1.4, 4.5, 16.0];
@@ -1360,21 +1432,54 @@ pub(crate) struct Expected {
     pub(crate) dense: f64,
     /// For the products in the packed engine.
     pub(crate) packed: f64,
+    /// How many outputs a nonzero product reaches.
+    reached: f64,
 }
 
 impl Expected {
     /// For `products` nonzero products of `entries` nonzero entries of `A`, on a lattice of at
     /// most 126 bits if it is `narrow`.
     pub(crate) fn new(sizes: [usize; 3], products: f64, entries: f64, narrow: bool) -> Self {
+        let reached = reached_share(sizes, products);
         let [m, k, n] = sizes.map(|size| size as f64);
-        let [call, operand] = COMMON_COSTS;
+        let [call, operand, any] = COMMON_COSTS;
         let [each, row, product, entry, output] = if narrow { NARROW_COSTS } else { WIDE_COSTS };
         Self {
-            common: call + operand * k * (m + n) + output * m * n,
+            common: call + operand * k * (m + n) + (any + output * reached) * m * n,
             dense: (each * n + row) * m * k,
             packed: product * products + entry * entries,
+            reached: reached * m * n,
         }
     }
+
+    /// The time of the better engine.
+    pub(crate) fn least(self) -> f64 {
+        self.common + self.dense.min(self.packed)
+    }
+
+    /// The same for `C - A B`. An entry of `C` that no product reaches is the output.
+    fn least_with_c(self) -> f64 {
+        const ENTRY_OF_C: f64 = 4.5;
+        self.least() + ENTRY_OF_C * self.reached
+    }
+}
+
+/// The part of the outputs that a nonzero product reaches, if the zeros are in random places.
+fn reached_share([m, k, n]: [usize; 3], products: f64) -> f64 {
+    let all = m as f64 * k as f64 * n as f64;
+    1.0 - power((1.0 - products / all.max(1.0)).max(0.0), k)
+}
+
+fn power(mut x: f64, mut exponent: usize) -> f64 {
+    let mut power = 1.0;
+    while exponent > 0 {
+        if exponent % 2 == 1 {
+            power *= x;
+        }
+        x *= x;
+        exponent /= 2;
+    }
+    power
 }
 
 /// With this many outputs, one set of statistics for each operand is enough. More of them would
@@ -1383,10 +1488,12 @@ pub(crate) const FEW: usize = 16;
 
 /// Which exact residual engine `gemm_exact_residual_engine` must run.
 ///
-/// All of them return the same bits. For at most 16 outputs they are the same.
+/// All of them return the same bits. For at most 16 outputs both engines are the same.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExactResidualEngine {
-    /// The engine that is expected to be faster for the number of nonzero products.
+    /// Sums of three binary64 numbers, which decide how most outputs round, and an engine for the
+    /// others. Or the engine alone, if that is expected to be faster. It is the one that suits the
+    /// number of nonzero products.
     Auto,
     /// One dot product for every output, unless `SparseOuter` is expected to save 30 percent of
     /// the time.
@@ -1435,6 +1542,14 @@ pub fn gemm_exact_residual_colmajor(
     gemm_exact_residual(b_cm, a_cm, c_cm, n, k, m, out_cm)
 }
 
+/// How [`gemm_exact_core`] computes the outputs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Way {
+    /// `C - A B` with certificates where that is expected to save time, or else with an engine.
+    Certified,
+    Engine(ExactResidualEngine),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gemm_exact_core(
     a: &[f64],
@@ -1445,7 +1560,7 @@ fn gemm_exact_core(
     k: usize,
     n: usize,
     out: &mut [f64],
-    engine: ExactResidualEngine,
+    way: Way,
 ) -> Result<(), DenseResidualError> {
     let mn = m.checked_mul(n).ok_or(DenseResidualError::Shape)?;
     if m.checked_mul(k) != Some(a.len())
@@ -1470,15 +1585,45 @@ fn gemm_exact_core(
         }
         return Ok(());
     }
-    if let Some((a, b, k)) = live_operands(a, b, [m, k, n])? {
-        return gemm_exact_core(&a, &b, c, negate_a, m, k, n, out, engine);
+    let sizes = [m, k, n];
+    let certified = way == Way::Certified;
+    if (!certified || wants_live_operands(sizes, true))
+        && let Some((a, b, k)) = live_operands(a, b, sizes)?
+    {
+        return gemm_exact_core(&a, &b, c, negate_a, m, k, n, out, way);
+    }
+    let certify = |out: &mut [f64]| match c {
+        Some(c) => certified::residual((a, b, c), sizes, out),
+        None => Ok(false),
+    };
+    let few = mn <= FEW;
+    let share_of_c = c.filter(|_| certified && !few).map_or(0.0, nonzero_share);
+    // Without the statistics, the products may need the wide grid or not.
+    let at_once = certified
+        && (few || {
+            let numbers = sampled_numbers((a, b), sizes);
+            let engine = Expected::new(sizes, numbers[0], numbers[1], true);
+            // The statistics may find that every product is zero.
+            numbers[0] > 0.0
+                && certified_ns(sizes, numbers, Some(share_of_c)) < engine.least_with_c()
+        });
+    if at_once && certify(out)? {
+        return Ok(());
     }
     let statistics = Statistics::new((a, b), (k, n))?;
     if statistics.is_zero() {
         copy_c(c, out);
-    } else {
-        run_engine((a, b, c), flip, [m, k, n], &statistics, engine, out);
+        return Ok(());
     }
+    if certified && !at_once && statistics.prefers_certificates(sizes, share_of_c) && certify(out)?
+    {
+        return Ok(());
+    }
+    let engine = match way {
+        Way::Certified => ExactResidualEngine::Auto,
+        Way::Engine(engine) => engine,
+    };
+    run_engine((a, b, c), flip, sizes, &statistics, engine, out);
     Ok(())
 }
 
@@ -1487,18 +1632,15 @@ fn gemm_exact_core(
 fn run_engine(
     (a, b, c): (&[f64], &[f64], Option<&[f64]>),
     flip: u64,
-    [m, k, n]: [usize; 3],
+    sizes: [usize; 3],
     statistics: &Statistics,
     engine: ExactResidualEngine,
     out: &mut [f64],
 ) {
-    let Statistics {
-        few, ref bounds, ..
-    } = *statistics;
+    let [_, k, n] = sizes;
     let lattice = statistics.lattice();
-    let (products, entries) = (bounds.products as f64, bounds.entries as f64);
-    let expected = Expected::new([m, k, n], products, entries, lattice.1 <= 126);
-    let packed = !few
+    let expected = statistics.expected(sizes);
+    let packed = !statistics.few
         && match engine {
             ExactResidualEngine::Auto => expected.packed <= expected.dense,
             ExactResidualEngine::DeferredDense => expected.packed < 0.7 * expected.dense,
@@ -1547,7 +1689,11 @@ pub fn gemm_exact_residual_engine(
     out: &mut [f64],
     engine: ExactResidualEngine,
 ) -> Result<(), DenseResidualError> {
-    gemm_exact_core(a, b, Some(c), false, m, k, n, out, engine)
+    let way = match engine {
+        ExactResidualEngine::Auto => Way::Certified,
+        engine => Way::Engine(engine),
+    };
+    in_default(|| gemm_exact_core(a, b, Some(c), false, m, k, n, out, way))
 }
 
 /// Compute `A * B` directly into `out` with single nearest-even rounding and no
@@ -1562,7 +1708,7 @@ pub(crate) fn gemm_exact_product_engine(
     out: &mut [f64],
     engine: ExactResidualEngine,
 ) -> Result<(), DenseResidualError> {
-    gemm_exact_core(a, b, None, true, m, k, n, out, engine)
+    gemm_exact_core(a, b, None, true, m, k, n, out, Way::Engine(engine))
 }
 
 #[cfg(test)]
@@ -2135,6 +2281,24 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_output_without_products_takes_less_time() {
+        let sizes = [256, 16, 256];
+        let [m, k, n] = sizes.map(|size| size as f64);
+        let reached = |products| super::reached_share(sizes, products);
+        assert_eq!((reached(0.0), reached(m * k * n)), (0.0, 1.0));
+        assert!((reached(m * k * n / 2.0) - (1.0 - 0.5_f64.powi(16))).abs() < 1e-12);
+        // Nothing divides by zero.
+        assert_eq!(super::reached_share([0, 0, 0], 0.0), 0.0);
+        for narrow in [true, false] {
+            let expected = |products| Expected::new(sizes, products, m * k, narrow);
+            let of_c = |products| expected(products).least_with_c() - expected(products).least();
+            assert!(expected(1e3).common < 0.6 * expected(m * k * n).common);
+            // An entry of `C` that meets no products is the output.
+            assert!(of_c(0.0) == 0.0 && of_c(1e3) > 0.0 && of_c(1e3) < 0.1 * of_c(m * k * n));
         }
     }
 

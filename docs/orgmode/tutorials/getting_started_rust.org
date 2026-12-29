@@ -54,7 +54,7 @@ assert!(res.value[0].abs() <= bounds[0]);
 Row-major shapes are =A (m, k)=, =B (k, n)=, and =C= / =out (m, n)=.
 =exact_gemm_dispatch= returns exact =A*B= with one final rounding.
 =ExactGemmSelect::Auto= takes the way with the lowest expected time.
-It certifies most outputs without exact sums.
+Both functions certify most outputs without exact sums.
 All four engines agree bit for bit on every finite input.
 =BoundedLimb= takes a dot product for every output.
 =SparsePanel= keeps only the nonzero entries.

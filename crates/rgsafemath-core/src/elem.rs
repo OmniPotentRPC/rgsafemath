@@ -14,9 +14,12 @@
 //!   The slice runs that reduction on each lane.
 //!   [`ln_fast`] repeats the reduction and stops the series after the eighth power.
 //!   It is not the default. It stays within 1 ULP of [`ln_certified`].
+//! - [`log2_certified`] and [`log10_certified`]: the logarithm of the significand from the
+//!   same table times `1 / ln(b)` in double-double, and the exponent added to it. Neither
+//!   rounds before the last step, so every power of the base has its exact logarithm
 //! - [`exp_certified`]: 32-entry `2^(j/32)` table (Tang 1989,
-//!   <https://doi.org/10.1145/63522.214389>) and a degree-6 Sollya polynomial,
-//!   with a Boldo--Melquiond round-to-odd step for subnormal results
+//!   <https://doi.org/10.1145/63522.214389>), a degree-7 polynomial with
+//!   refinement near rounding midpoints and single rounding on the subnormal grid
 //! - [`expm1_certified`]: the same table with a degree-7 polynomial
 //! - [`atan_certified`]: 33-entry `atan(i/32)` table and a degree-9 polynomial
 //! - [`half_minus_atan_over_pi`]: the Cauchy upper tail `0.5 - atan(t)/pi`, which loses
@@ -46,11 +49,13 @@ pub(crate) fn copysign_f64(mag: f64, sign: f64) -> f64 {
     )
 }
 
+// Adding this bias places the units bit of the argument at the last bit of the sum.
+const ROUND_SHIFT: f64 = 6_755_399_441_055_744.0; // 1.5 * 2^52
+
 /// IEEE-754 round-to-nearest-even for `|z| < 2^51` without `std`.
 #[inline(always)]
 pub(crate) fn round_to_i64(z: f64) -> i64 {
-    const MAGIC: f64 = 6_755_399_441_055_744.0; // 1.5 * 2^52
-    ((z + MAGIC) - MAGIC) as i64
+    ((z + ROUND_SHIFT) - ROUND_SHIFT) as i64
 }
 
 /// Exact binary64 power of two `2^m` for `-1022 <= m <= 1023`.
@@ -129,6 +134,17 @@ const _: () = assert!(core::f64::consts::LN_2.to_bits() == LN2_HI.to_bits());
 const LN2_42_HI: f64 = f64::from_bits(0x3fe6_2e42_fefa_3800);
 /// `ln(2) - LN2_42_HI`.
 const LN2_42_LO: f64 = f64::from_bits(0x3d2e_f357_93c7_6730);
+/// `log10(2)` on a multiple of `2^-42`, so that `k * LOG10_2_42_HI` is exact for every
+/// binary64 exponent `k`.
+const LOG10_2_42_HI: f64 = f64::from_bits(0x3fd3_4413_509f_8000);
+/// `log10(2) - LOG10_2_42_HI`.
+const LOG10_2_42_LO: f64 = f64::from_bits(0xbd38_0433_b83b_532a);
+/// `1 / ln(2)` to ~106 bits.
+const INV_LN2_HI: f64 = f64::from_bits(0x3ff7_1547_652b_82fe);
+const INV_LN2_LO: f64 = f64::from_bits(0x3c77_77d0_ffda_0d24);
+/// `1 / ln(10)` to ~106 bits.
+const INV_LN10_HI: f64 = f64::from_bits(0x3fdb_cb7b_1526_e50e);
+const INV_LN10_LO: f64 = f64::from_bits(0x3c69_5355_baaa_fad3);
 
 /// `(inv, L_hi, L_lo)` for the 128 intervals of `[0.6875, 1.375)`: 80 of width
 /// `2^-8` below 1 and 48 of width `2^-7` above.
@@ -344,10 +360,10 @@ fn ln_finite_positive<L: Lanes>(x: L) -> L {
     hi + lo
 }
 
-/// `(t, t_lo, r)` with `ln(x) = t + t_lo + ln(1 + r)` and `|r| <= 2^-7`, for finite
-/// `x > 0`. `t` and `r` have no rounding error, and `t + t_lo` has one rounding.
+/// `(k, l, l_lo, r)` with `x = 2^k z`, `ln(z) = l + l_lo + ln(1 + r)` and `|r| <= 2^-7`, for
+/// finite `x > 0`. `k` and `r` have no rounding error.
 #[inline(always)]
-pub(crate) fn ln_reduce(x: f64) -> (f64, f64, f64) {
+fn ln_split(x: f64) -> (f64, f64, f64, f64) {
     const TWO54: f64 = 18_014_398_509_481_984.0;
     let mut ix = x.to_bits();
     let mut k = 0i64;
@@ -360,12 +376,20 @@ pub(crate) fn ln_reduce(x: f64) -> (f64, f64, f64) {
     k += (tmp as i64) >> 52;
     let z = f64::from_bits(ix.wrapping_sub(tmp & 0xfff0_0000_0000_0000));
     let (inv, l_hi, l_lo) = LN_TABLE[((tmp >> 45) & 127) as usize];
-    let kf = k as f64;
     (
-        kf * LN2_42_HI + f64::from_bits(l_hi),
-        kf * LN2_42_LO + f64::from_bits(l_lo),
+        k as f64,
+        f64::from_bits(l_hi),
+        f64::from_bits(l_lo),
         ln_argument(z, inv),
     )
+}
+
+/// `(t, t_lo, r)` with `ln(x) = t + t_lo + ln(1 + r)` and `|r| <= 2^-7`, for finite
+/// `x > 0`. `t` and `r` have no rounding error, and `t + t_lo` has one rounding.
+#[inline(always)]
+pub(crate) fn ln_reduce(x: f64) -> (f64, f64, f64) {
+    let (k, l, l_lo, r) = ln_split(x);
+    (k * LN2_42_HI + l, k * LN2_42_LO + l_lo, r)
 }
 
 /// `ln(x)` for finite `x > 0` as an unevaluated sum.
@@ -656,6 +680,58 @@ pub fn ln1p_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
     map_slice_parallel::<Ln1p>(xs, out);
 }
 
+/// The logarithm of `x` to the base `b`, given `1 / ln(b)` and `log_b(2)` as unevaluated sums.
+/// The high part of `log_b(2)` times a binary64 exponent has to be exact.
+///
+/// The exponent does not pass through the natural logarithm. It dominates the result outside
+/// of `[0.6875, 1.375)`, where it is not 0.
+#[inline(always)]
+fn log_base(x: f64, inv_ln_b: (f64, f64), log_b_2: (f64, f64)) -> f64 {
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x.is_infinite() {
+        return f64::INFINITY;
+    }
+    let (k, l, l_lo, r) = ln_split(x);
+    let (l, l_lo) = ln_tail(l, l_lo, r);
+    let (p, p_lo) = mul_hi_lo(l, l_lo, inv_ln_b.0, inv_ln_b.1);
+    let (s, s_lo) = two_sum(k * log_b_2.0, p);
+    s + (s_lo + (p_lo + k * log_b_2.1))
+}
+
+/// Body of [`log2_certified`].
+#[inline(always)]
+fn log2_inline(x: f64) -> f64 {
+    log_base(x, (INV_LN2_HI, INV_LN2_LO), (1.0, 0.0))
+}
+
+fma_dispatch! {
+    /// Logarithm to the base 2 over the full binary64 domain, subnormal inputs included. The
+    /// largest error found is `0.501 ULP`. The result for a power of two is its exponent.
+    pub fn log2_certified(x: f64) -> f64 => log2_inline;
+}
+
+/// Body of [`log10_certified`].
+#[inline(always)]
+fn log10_inline(x: f64) -> f64 {
+    log_base(
+        x,
+        (INV_LN10_HI, INV_LN10_LO),
+        (LOG10_2_42_HI, LOG10_2_42_LO),
+    )
+}
+
+fma_dispatch! {
+    /// Logarithm to the base 10 over the full binary64 domain, subnormal inputs included. The
+    /// largest error found is `0.501 ULP`. The result for a power of ten that is a binary64
+    /// number, `1` to `1e22`, is its exponent.
+    pub fn log10_certified(x: f64) -> f64 => log10_inline;
+}
+
 // ============================================================================
 // Sollya/Remez-certified exp, expm1, atan, and no_std half_minus_atan_over_pi
 // ============================================================================
@@ -691,6 +767,8 @@ const LN2_32_LO2: f64 = f64::from_bits(0xba09_ff03_4254_2fc3);
 const EXP_OVF_THRESHOLD: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
 /// Smallest binary64 `x` whose `exp(x)` may round to a non-zero subnormal (`ln(2^-1075)`).
 const EXP_UDF_THRESHOLD: f64 = f64::from_bits(0xc087_4910_d52d_3052);
+/// First binary64 argument whose exponential is normal (ceiling of ln(2^-1022)).
+const EXP_NORMAL_THRESHOLD: f64 = f64::from_bits(0xc086_232b_dd7a_bcd2);
 
 /// `pi / 2` high binary64 part (`core::f64::consts::FRAC_PI_2`).
 pub const PI_2_HI: f64 = f64::from_bits(0x3ff9_21fb_5444_2d18);
@@ -811,33 +889,155 @@ const ATAN_TABLE_HI_LO: [(u64, u64); 33] = [
 /// [`EXP2_TABLE_HI_LO`] in the layouts that the lanes read.
 static EXP2: Table32 = Table32::new(&EXP2_TABLE_HI_LO);
 
-/// `exp(x) = (hi + lo) * 2^m` for `|x| <= 750`. Returns `(hi, lo, t)` with `m` in bits 5
-/// and up of `t`.
-///
-/// Writes `x = (32 m + j) ln(2)/32 + r + dr` with integers `m` and `0 <= j < 32`, so that
-/// `exp(x) = 2^m 2^(j/32) exp(r + dr)`.
+// Absolute margins on the unscaled significand. The compensated polynomial
+// retains the low part of r^2/2 and uses the narrower margin.
+const EXP_FAST_MARGIN: u64 = 0x3c00_0000_0000_0000; // 2^-63
+const EXP_FINE_MARGIN: u64 = 0x3bb0_0000_0000_0000; // 2^-68
+
+/// The low five bits of t index the table. The remaining bits give the
+/// power of two. The product with LN2_32_HI is exact in this range.
 #[inline(always)]
-fn exp_unscaled<L: Lanes>(x: L) -> (L, L, L) {
-    let shift = L::splat(6_755_399_441_055_744.0); // 1.5 * 2^52
-    let t = x * L::splat(INV_LN2_32) + shift;
+fn exp_reduce_lanes<L: Lanes>(x: L) -> (L, L, L) {
+    let shift = L::splat(ROUND_SHIFT);
+    let t = x.fma(L::splat(INV_LN2_32), shift);
     let kf = t - shift;
-    let r_hi = (-kf).fma(L::splat(LN2_32_HI), x);
-    let (p_lo, p_lo_err) = kf.two_prod(L::splat(LN2_32_LO));
-    let (r, dr1) = two_sum(r_hi, -p_lo);
-    let dr = dr1 - kf.fma(L::splat(LN2_32_LO2), p_lo_err);
+    let rh = (-kf).fma(L::splat(LN2_32_HI), x);
+    let low = L::splat(LN2_32_LO);
+    let r = (-kf).fma(low, rh);
+    let dr = (-kf).fma(L::splat(LN2_32_LO2), (-kf).fma(low, rh - r));
+    (t, r, dr)
+}
 
-    let q = L::splat_bits(EXP_POLY6[4])
-        .fma(r, L::splat_bits(EXP_POLY6[3]))
-        .fma(r, L::splat_bits(EXP_POLY6[2]))
-        .fma(r, L::splat_bits(EXP_POLY6[1]))
-        .fma(r, L::splat_bits(EXP_POLY6[0]));
-    let poly_hi = (r * r).fma(q, dr);
+/// Evaluate the degree-twelve Taylor polynomial in double-double
+/// arithmetic only when the compensated result is near a midpoint.
+#[inline(always)]
+fn exp_series<L: Lanes>(r: L, dr: L) -> (L, L) {
+    use crate::special::{dd_add, dd_mul, dd_ratio};
+    let one = (L::splat(1.0), L::splat(0.0));
+    let mut v = one;
+    for j in (2..=12).rev() {
+        let term = dd_ratio(dd_mul(v, (r, dr)), (L::splat(f64::from(j)), one.1));
+        v = dd_add(one, term);
+    }
+    // Return expm1(r + dr) without introducing the constant term.
+    dd_mul(v, (r, dr))
+}
 
+#[inline(always)]
+fn exp_close<L: Lanes>(r: L, dr: L, th: L, tl: L) -> (L, L) {
+    use crate::special::{dd_add, dd_mul};
+    let one = (L::splat(1.0), L::splat(0.0));
+    dd_mul((th, tl), dd_add(one, exp_series(r, dr)))
+}
+
+#[inline(always)]
+fn exp_refine<L: Lanes>(r: L, dr: L, th: L, tl: L) -> (L, L) {
+    exp_product((th, tl), exp_reduced_polynomial(r, dr))
+}
+
+/// The fast result and its neighbors use the same reduced argument
+/// as the compensated polynomial.
+#[inline(always)]
+fn exp_window<L: Lanes>(x: L, eps: L) -> (L, L, L) {
+    let (t, r, dr) = exp_reduce_lanes(x);
+    let rr = r * r;
+    let q76 = L::splat_bits(EXPM1_POLY7[4]).fma(r, L::splat_bits(EXPM1_POLY7[3]));
+    let q54 = L::splat_bits(EXPM1_POLY7[2]).fma(r, L::splat_bits(EXPM1_POLY7[1]));
+    let q = q76.fma(rr, q54).fma(r, L::splat_bits(EXPM1_POLY7[0]));
+    let poly_hi = rr.fma(q.fma(r, L::splat(0.5)), dr);
     let (th, tl) = L::lookup32(t, &EXP2);
-    let (pr_hi, pr_lo) = th.two_prod(r);
-    let (s_hi, s_lo) = fast_two_sum(th, pr_hi);
-    let delta = (s_lo + pr_lo) + (tl + th.fma(poly_hi, tl * r));
-    (s_hi, delta, t)
+    let hi = th.fma(r, th);
+    let s_lo = th.fma(r, th - hi);
+    let lo = s_lo + th.fma(poly_hi, tl.fma(r, tl));
+    (t, hi + (lo - eps), hi + (lo + eps))
+}
+
+#[inline(always)]
+fn exp_normal<L: Lanes>(x: L) -> L {
+    let (t, left, right) = exp_window(x, L::splat_bits(EXP_FAST_MARGIN));
+    if left.all_equal(right) {
+        return left.scale_by_bits5(t);
+    }
+    // The rounded endpoints differ by at most one ulp. The low bit
+    // of their difference selects the lanes that need refinement.
+    let diff = right.sub_bits_lanes(left);
+    let (_, r, dr) = exp_reduce_lanes(x);
+    let (th, tl) = L::lookup32(t, &EXP2);
+    let (s, e) = exp_refine(r, dr, th, tl);
+    let fine = L::splat_bits(EXP_FINE_MARGIN);
+    let near = (s + (e + fine)).sub_bits_lanes(s + (e - fine));
+    let value = if near.sub_bits(1).all_negative() {
+        s
+    } else {
+        L::blend(near, s, exp_close(r, dr, th, tl).0)
+    };
+    L::blend(diff, left, value).scale_by_bits5(t)
+}
+
+#[cold]
+#[inline(never)]
+fn exp_boundary(x: f64) -> f64 {
+    fma_dispatch! {
+        pub fn slow(x: f64) -> f64 => exp_boundary_inline;
+    }
+    slow(x)
+}
+
+/// Round a tiny exponential directly in units of 2^-1074. The reduced
+/// pair has a positive normal high word and a nonoverlapping low word.
+/// The latter matters only at a midpoint of the subnormal grid.
+#[inline(always)]
+fn exp_subnormal(hi: f64, lo: f64, m: i32) -> f64 {
+    let bits = hi.to_bits();
+    let shift = 1 - ((bits >> 52) as i32 + m);
+    if shift <= 0 {
+        return scale_pow2_exact_or_ro(hi, lo, m);
+    }
+    if shift > 53 {
+        return 0.0;
+    }
+    let one = 1_u64 << 52;
+    let significand = one | (bits & (one - 1));
+    let whole = significand >> shift;
+    let fraction = significand - (whole << shift);
+    let half = 1_u64 << (shift - 1);
+    let above =
+        fraction > half || (fraction == half && (lo > 0.0 || (lo == 0.0 && whole & 1 != 0)));
+    // A carry into bit 52 encodes the smallest normal result.
+    f64::from_bits(whole + u64::from(above))
+}
+
+#[inline(always)]
+fn exp_boundary_inline(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x > EXP_OVF_THRESHOLD {
+        return f64::INFINITY;
+    }
+    if x < EXP_UDF_THRESHOLD {
+        return 0.0;
+    }
+    let (t, r, dr) = exp_reduce_lanes(x);
+    let (th, tl) = Lanes::lookup32(t, &EXP2);
+    let (mut hi, mut lo) = exp_refine(r, dr, th, tl);
+    let eps = f64::from_bits(EXP_FINE_MARGIN);
+    // A subnormal midpoint lies on the unscaled binary64 grid.
+    // In that case only the sign of the residual decides the last bit.
+    let close = if x < EXP_NORMAL_THRESHOLD {
+        lo.abs() <= eps
+    } else {
+        hi + (lo - eps) != hi + (lo + eps)
+    };
+    if close {
+        (hi, lo) = exp_close(r, dr, th, tl);
+    }
+    let m = ((t - ROUND_SHIFT) as i32) >> 5;
+    if x < EXP_NORMAL_THRESHOLD {
+        exp_subnormal(hi, lo, m)
+    } else {
+        scale_pow2_exact_or_ro(hi, lo, m)
+    }
 }
 
 pub(crate) struct Exp;
@@ -845,15 +1045,14 @@ pub(crate) struct Exp;
 impl Kernel<1> for Exp {
     #[inline(always)]
     fn covers<L: Lanes>(x: L) -> bool {
-        // Between 706 and 709, [`exp_certified`] returns the same bits.
+        // The scalar path handles both ends of the exponent range.
         x.zero_where_below(x, EXP_UDF_THRESHOLD)
             .abs_within(706.0)
             .all_negative()
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
-        let (hi, lo, t) = exp_unscaled(x.zero_where_below(x, EXP_UDF_THRESHOLD));
-        let y = (hi + lo).scale_by_bits5(t);
+        let y = exp_normal(x.zero_where_below(x, EXP_UDF_THRESHOLD));
         [y.zero_where_below(x, EXP_UDF_THRESHOLD)]
     }
     #[inline(always)]
@@ -865,30 +1064,18 @@ impl Kernel<1> for Exp {
 /// Body of [`exp_certified`], inlined into the kernels that call it.
 #[inline(always)]
 pub(crate) fn exp_inline(x: f64) -> f64 {
-    let normal = (-706.0..=709.0).contains(&x);
-    if !normal {
-        if x.is_nan() {
-            return x;
-        }
-        if x > EXP_OVF_THRESHOLD {
-            return f64::INFINITY;
-        }
-        if x < EXP_UDF_THRESHOLD {
-            return 0.0;
+    if (EXP_NORMAL_THRESHOLD..=EXP_OVF_THRESHOLD).contains(&x) {
+        let (t, left, right) = exp_window(x, f64::from_bits(EXP_FAST_MARGIN));
+        if left == right {
+            return left.scale_by_bits5(t);
         }
     }
-    let (hi, lo, t) = exp_unscaled(x);
-    if normal {
-        (hi + lo).scale_by_bits5(t)
-    } else {
-        let m = round_to_i64(x * INV_LN2_32) >> 5;
-        scale_pow2_exact_or_ro(hi, lo, m as i32)
-    }
+    exp_boundary(x)
 }
 
 fma_dispatch! {
     /// Exponential `exp(x)` over the full binary64 domain, subnormal results included,
-    /// with no `libm` dependency. The largest error found is `0.502 ULP`.
+    /// with no `libm` dependency. The certification limit is `0.502 ULP`.
     pub fn exp_certified(x: f64) -> f64 => exp_inline;
 }
 
@@ -955,7 +1142,7 @@ pub(crate) fn exp_dd_unscaled(x: f64) -> (f64, f64, i32) {
 /// `|x|` must stay where that factor is a normal power of two.
 #[inline(always)]
 pub(crate) fn exp_dd_unscaled_lanes<L: Lanes>(x: L) -> (L, L, L) {
-    let shift = L::splat(6_755_399_441_055_744.0);
+    let shift = L::splat(ROUND_SHIFT);
     let t = x * L::splat(INV_LN2_32) + shift;
     let kf = t - shift;
     let r_hi = x - kf * L::splat(LN2_32_HI);
@@ -1000,20 +1187,25 @@ fn exp_reduce(x: f64) -> (i64, (f64, f64)) {
     let (r, dr1) = two_sum(r_hi, -q_lo);
     let dr = dr1 - (q_lo_err + kf * LN2_32_LO2);
 
-    let c3 = f64::from_bits(EXPM1_POLY7[0]);
-    let c4 = f64::from_bits(EXPM1_POLY7[1]);
-    let c5 = f64::from_bits(EXPM1_POLY7[2]);
-    let c6 = f64::from_bits(EXPM1_POLY7[3]);
-    let c7 = f64::from_bits(EXPM1_POLY7[4]);
+    (k, exp_reduced_polynomial(r, dr))
+}
 
-    let mut q = fma_f64(c7, r, c6);
-    q = fma_f64(q, r, c5);
-    q = fma_f64(q, r, c4);
-    q = fma_f64(q, r, c3);
-    let (h, h_lo) = two_prod_fma(0.5 * r, r);
+#[inline(always)]
+fn exp_reduced_polynomial<L: Lanes>(r: L, dr: L) -> (L, L) {
+    let c3 = L::splat_bits(EXPM1_POLY7[0]);
+    let c4 = L::splat_bits(EXPM1_POLY7[1]);
+    let c5 = L::splat_bits(EXPM1_POLY7[2]);
+    let c6 = L::splat_bits(EXPM1_POLY7[3]);
+    let c7 = L::splat_bits(EXPM1_POLY7[4]);
+
+    let mut q = c7.fma(r, c6);
+    q = q.fma(r, c5);
+    q = q.fma(r, c4);
+    q = q.fma(r, c3);
+    let (h, h_lo) = (L::splat(0.5) * r).two_prod(r);
     let (p, p_err) = fast_two_sum(r, h);
     let p_lo = p_err + ((h_lo + (r * r) * (r * q)) + (dr + dr * r));
-    (k, (p, p_lo))
+    (p, p_lo)
 }
 
 /// Unevaluated product `exp(x) = (T + T_lo) * (1 + p + p_lo)` for `|x| <= 708`, with
@@ -1028,8 +1220,8 @@ fn exp_split(x: f64) -> ((f64, f64), (f64, f64)) {
 
 /// `(T + T_lo) * (1 + p + p_lo)` as an unevaluated sum.
 #[inline(always)]
-fn exp_product((t, t_lo): (f64, f64), (p, p_lo): (f64, f64)) -> (f64, f64) {
-    let (m, m_err) = two_prod_fma(t, p);
+fn exp_product<L: Lanes>((t, t_lo): (L, L), (p, p_lo): (L, L)) -> (L, L) {
+    let (m, m_err) = t.two_prod(p);
     let m_lo = m_err + (t * p_lo + t_lo * p);
     let (s, s_lo) = fast_two_sum(t, m);
     fast_two_sum(s, s_lo + (m_lo + t_lo))
@@ -1054,12 +1246,8 @@ pub(crate) fn exp_fine_unscaled(x: f64) -> ((f64, f64), i32) {
 /// `exp(x) - 1` as an unevaluated sum for `|x| <= 708`.
 #[inline(always)]
 pub(crate) fn expm1_dd(x: f64) -> (f64, f64) {
-    let ((t, t_lo), (p, p_lo)) = exp_split(x);
-    let (m, m_err) = two_prod_fma(t, p);
-    let m_lo = m_err + (t * p_lo + t_lo * p);
-    let (u, u_lo) = two_sum(t, -1.0);
-    let (v, v_lo) = two_sum(u, m);
-    fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
+    let (table, poly) = exp_split(x);
+    expm1_product(table, poly)
 }
 
 /// Body of [`expm1_certified`].
@@ -1074,30 +1262,39 @@ pub(crate) fn expm1_inline(x: f64) -> f64 {
     if x < -39.0 {
         return -1.0;
     }
-    // 2^-54
-    if abs_f64(x) < 5.551_115_123_125_783e-17 {
+    if abs_f64(x) < EXPM1_TINY {
         return x;
     }
     if x >= 45.0 {
-        return exp_inline(x);
+        // Here k >> 5 is at least 64. In the reduced significand the
+        // subtracted unit is at most 2^-64, inside the extra margin.
+        let (t, left, right) = exp_window(x, 2.0 * f64::from_bits(EXP_FAST_MARGIN));
+        if left == right {
+            return left.scale_by_bits5(t);
+        }
+        if x >= EXPM1_EXP_LIMIT {
+            return exp_boundary(x);
+        }
     }
-    let (hi, lo) = expm1_dd(x);
-    hi + lo
+    expm1_lanes(x)
 }
 
 fma_dispatch! {
     /// Cancellation-free `exp(x) - 1` across the full binary64 domain, with no `libm`
-    /// dependency. The largest error found is `0.502 ULP`.
+    /// dependency. The certification limit is `0.502 ULP`.
     pub fn expm1_certified(x: f64) -> f64 => expm1_inline;
 }
 
 /// `2^-54`. [`expm1_inline`] returns `x` below this magnitude.
 const EXPM1_TINY: f64 = 5.551_115_123_125_783e-17;
 
-/// Sign bit set on the lanes where [`expm1_inline`] uses [`expm1_dd`].
+// At 80 the unit subtracted from exp(x) is less than 2^-115 of the result.
+const EXPM1_EXP_LIMIT: f64 = 80.0;
+
+/// Sign bit set on the lanes where [`expm1_inline`] uses the reduced series.
 #[inline(always)]
 fn expm1_fast<L: Lanes>(x: L) -> L {
-    let hi = x - L::splat(45.0);
+    let hi = x - L::splat(EXPM1_EXP_LIMIT);
     let lo = x + L::splat(39.0);
     let mag = x.abs() - L::splat(EXPM1_TINY);
     let finite = x.abs().abs_within(100.0);
@@ -1111,45 +1308,91 @@ fn expm1_fast<L: Lanes>(x: L) -> L {
 /// Bit scaling is valid only near binade 1, and the table low part is smaller.
 #[inline(always)]
 fn exp_split_lanes<L: Lanes>(x: L) -> ((L, L), (L, L)) {
-    let shift = L::splat(6_755_399_441_055_744.0);
+    let shift = L::splat(ROUND_SHIFT);
     let t = x * L::splat(INV_LN2_32) + shift;
     let kf = t - shift;
     let r_hi = x - kf * L::splat(LN2_32_HI);
     let (q_lo, q_lo_err) = kf.two_prod(L::splat(LN2_32_LO));
     let (r, dr1) = two_sum(r_hi, -q_lo);
     let dr = dr1 - (q_lo_err + kf * L::splat(LN2_32_LO2));
-    let c3 = L::splat_bits(EXPM1_POLY7[0]);
-    let c4 = L::splat_bits(EXPM1_POLY7[1]);
-    let c5 = L::splat_bits(EXPM1_POLY7[2]);
-    let c6 = L::splat_bits(EXPM1_POLY7[3]);
-    let c7 = L::splat_bits(EXPM1_POLY7[4]);
-    let q = c7.fma(r, c6).fma(r, c5).fma(r, c4).fma(r, c3);
-    let (h, h_lo) = (L::splat(0.5) * r).two_prod(r);
-    let (p, p_err) = fast_two_sum(r, h);
-    let p_lo = p_err + ((h_lo + (r * r) * (r * q)) + (dr + dr * r));
+    (exp_scaled_table(t), exp_reduced_polynomial(r, dr))
+}
+
+#[inline(always)]
+fn exp_scaled_table<L: Lanes>(t: L) -> (L, L) {
     let (th, tl) = L::lookup32(t, &EXP2);
     // Bit scaling is valid on a binade near 1. The table low part is far smaller,
     // so both parts take the power of two as a real multiply.
     let scale = L::splat(1.0).scale_by_bits5(t);
-    ((th * scale, tl * scale), (p, p_lo))
+    (th * scale, tl * scale)
 }
 
 /// [`expm1_dd`] on every lane, with the same bits.
 #[inline(always)]
 pub(crate) fn expm1_dd_lanes<L: Lanes>(x: L) -> (L, L) {
-    let ((t, t_lo), (p, p_lo)) = exp_split_lanes(x);
+    let (table, poly) = exp_split_lanes(x);
+    expm1_product(table, poly)
+}
+
+#[inline(always)]
+fn expm1_product<L: Lanes>((t, t_lo): (L, L), (p, p_lo): (L, L)) -> (L, L) {
     let (m, m_err) = t.two_prod(p);
     let m_lo = m_err + (t * p_lo + t_lo * p);
+    expm1_assemble(t, t_lo, m, m_lo)
+}
+
+/// Add (T - 1) to T * expm1(r), retaining cancellation when T is near one.
+#[inline(always)]
+fn expm1_assemble<L: Lanes>(t: L, t_lo: L, m: L, m_lo: L) -> (L, L) {
     let (u, u_lo) = two_sum(t, -L::splat(1.0));
     let (v, v_lo) = two_sum(u, m);
     fast_two_sum(v, v_lo + (u_lo + (m_lo + t_lo)))
 }
 
-/// [`expm1_dd_lanes`], rounded once.
+/// For |x| <= 1/32 retain both words through the cubic term. The
+/// remaining series starts at x^4/24. Terms above degree ten contribute
+/// less than 2^-75 times |x|, including at either endpoint.
+#[inline(always)]
+fn expm1_small<L: Lanes>(x: L) -> (L, L) {
+    let (h, dh) = (L::splat(0.5) * x).two_prod(x);
+    let xx = h + h;
+    let q109 = L::splat(1.0 / 3_628_800.0).fma(x, L::splat(1.0 / 362_880.0));
+    let q87 = L::splat(1.0 / 40_320.0).fma(x, L::splat(1.0 / 5040.0));
+    let q65 = L::splat(1.0 / 720.0).fma(x, L::splat(1.0 / 120.0));
+    let q4 = q109.fma(xx, q87).fma(xx, q65).fma(x, L::splat(1.0 / 24.0));
+    // Binary64 rounds 1/6 down by 2^-54 of its exact value.
+    let (u, du) = x.two_prod(L::splat(1.0 / 6.0));
+    let tail = du + xx.fma(q4, u * L::splat(f64::EPSILON * 0.25));
+    let (c, dc) = xx.two_prod(u);
+    let dc = dc + xx.fma(tail, (dh + dh) * u);
+    let (s, ds) = fast_two_sum(x, h);
+    let (p, dp) = fast_two_sum(s, c);
+    fast_two_sum(p, dp + (ds + (dh + dc)))
+}
+
 #[inline(always)]
 fn expm1_lanes<L: Lanes>(x: L) -> L {
-    let (hi, lo) = expm1_dd_lanes(x);
-    hi + lo
+    if x.abs_within(0.03125).all_negative() {
+        let (hi, lo) = expm1_small(x);
+        let eps = hi.abs() * L::splat_bits(0x3bd0_0000_0000_0000); // 2^-66
+        if (hi + (lo - eps)).all_equal(hi + (lo + eps)) {
+            return hi;
+        }
+    }
+    let (t, r, dr) = exp_reduce_lanes(x);
+    let table = exp_scaled_table(t);
+    let (hi, lo) = expm1_product(table, exp_reduced_polynomial(r, dr));
+    let eps = hi.abs() * L::splat_bits(EXP_FAST_MARGIN);
+    let left = hi + (lo - eps);
+    let right = hi + (lo + eps);
+    if left.all_equal(right) {
+        return hi;
+    }
+    // Reuse both words of the remainder and table for the near tie.
+    let (m, m_lo) = crate::special::dd_mul(table, exp_series(r, dr));
+    let close = expm1_assemble(table.0, table.1, m, m_lo).0;
+    // Adjacent encodings differ by one in either direction for signed results.
+    L::blend(right.sub_bits_lanes(left), hi, close)
 }
 
 struct Expm1;
@@ -1340,7 +1583,7 @@ fn atan_unit_dd<L: Lanes>(ax: L) -> (L, L) {
     let q = c9.fma(w, c7).fma(w, c5).fma(w, c3);
     let poly_lo = (ax * w) * q;
 
-    let shift = L::splat(6_755_399_441_055_744.0);
+    let shift = L::splat(ROUND_SHIFT);
     let t = ax * L::splat(32.0) + shift;
     let a = (t - shift) * L::splat(1.0 / 32.0);
     let num = ax - a;
@@ -1393,7 +1636,7 @@ fn atan_index32_dd<L: Lanes>(ax: L) -> (L, L) {
     let c5 = L::splat_bits(ATAN_POLY9[1]);
     let c7 = L::splat_bits(ATAN_POLY9[2]);
     let c9 = L::splat_bits(ATAN_POLY9[3]);
-    let shift = L::splat(6_755_399_441_055_744.0);
+    let shift = L::splat(ROUND_SHIFT);
     let t = ax * L::splat(32.0) + shift;
     let a = (t - shift) * L::splat(1.0 / 32.0);
     let num = ax - a;
@@ -1617,7 +1860,7 @@ impl Kernel<1> for Atan {
 /// If the slices differ in length.
 #[inline]
 pub fn atan_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<AtanDirect, AtanOuter, AtanGap, Atan, 4>(xs, out);
+    map_slice_switch::<AtanDirect, AtanOuter, AtanGap, Atan>(xs, out);
 }
 
 /// [`atan_certified_slice`] over chunks on the thread pool.
@@ -1628,7 +1871,7 @@ pub fn atan_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn atan_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<AtanDirect, AtanOuter, AtanGap, Atan, 4>(xs, out);
+    map_switch_parallel::<AtanDirect, AtanOuter, AtanGap, Atan>(xs, out);
 }
 
 #[inline(always)]
@@ -1778,7 +2021,7 @@ impl Kernel<1> for Asin {
 /// If the slices differ in length.
 #[inline]
 pub fn asin_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<AsinSmall, AsinOuter, AsinGap, Asin, 4>(xs, out);
+    map_slice_switch::<AsinSmall, AsinOuter, AsinGap, Asin>(xs, out);
 }
 
 /// [`asin_certified_slice`] over chunks on the thread pool.
@@ -1789,7 +2032,7 @@ pub fn asin_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn asin_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<AsinSmall, AsinOuter, AsinGap, Asin, 4>(xs, out);
+    map_switch_parallel::<AsinSmall, AsinOuter, AsinGap, Asin>(xs, out);
 }
 
 /// Lowest `x` whose `atan` argument in [`acos_certified`] stays below [`ATAN_FAST_END`].
@@ -1954,7 +2197,7 @@ impl Kernel<1> for Acos {
 /// If the slices differ in length.
 #[inline]
 pub fn acos_certified_slice(xs: &[f64], out: &mut [f64]) {
-    map_slice_switch::<AcosSmall, AcosOuter, AcosGap, Acos, 4>(xs, out);
+    map_slice_switch::<AcosSmall, AcosOuter, AcosGap, Acos>(xs, out);
 }
 
 /// [`acos_certified_slice`] over chunks on the thread pool.
@@ -1965,7 +2208,7 @@ pub fn acos_certified_slice(xs: &[f64], out: &mut [f64]) {
 /// If the slices differ in length.
 #[inline]
 pub fn acos_certified_slice_parallel(xs: &[f64], out: &mut [f64]) {
-    map_switch_parallel::<AcosSmall, AcosOuter, AcosGap, Acos, 4>(xs, out);
+    map_switch_parallel::<AcosSmall, AcosOuter, AcosGap, Acos>(xs, out);
 }
 
 // An unrounded atan of min(|y|, |x|) / max(|y|, |x|). Entry 32
@@ -2274,6 +2517,26 @@ fn complement(acc: Sum2, probs: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expm1_resolves_cancellation_and_large_midpoints() {
+        // MPFR, rounded directly to binary64 on either side of zero and above 45.
+        let cases = [
+            (0x4046_8110_8cf0_9f31, 0x43fe_8dc1_3377_b22f),
+            (0x3f88_eddb_ca7e_ec0e, 0x3f89_14db_a5c1_5d29),
+            (0x3f7a_788d_52f2_f8e1, 0x3f7a_8e7f_1726_c9ef),
+            (0xbf86_8550_921b_4096, 0xbf86_65bb_47a3_3127),
+            (0xbf79_30fc_b91f_ef0a, 0xbf79_1d32_4795_e1eb),
+        ];
+        let x: [f64; 16] = core::array::from_fn(|i| f64::from_bits(cases[i % cases.len()].0));
+        let mut values = [0.0; 16];
+        expm1_certified_slice(&x, &mut values);
+        for (i, (&arg, &y)) in x.iter().zip(&values).enumerate() {
+            let expected = cases[i % cases.len()].1;
+            assert_eq!(expm1_certified(arg).to_bits(), expected);
+            assert_eq!(y.to_bits(), expected);
+        }
+    }
     use crate::lanes::check_limits;
 
     fn atan_scalar_domain(x: f64) -> bool {
@@ -2581,17 +2844,30 @@ mod tests {
 
     #[test]
     fn expm1_slice_matches_scalar() {
-        let limits = [-39.0, 45.0, EXPM1_TINY, 0.015625, 1.0, -1.0, 20.0];
+        let limits = [-39.0, 45.0, 80.0, EXPM1_TINY, 0.015625, 1.0, -1.0, 20.0];
         check_limits::<Expm1, 1>(&limits, |x| {
-            (-39.0..45.0).contains(&x) && x.abs() >= EXPM1_TINY
+            (-39.0..80.0).contains(&x) && x.abs() >= EXPM1_TINY
         });
         let mut xs = alloc::vec::Vec::new();
         let mut v = -39.0_f64;
-        while v < 45.0 {
+        while v < 80.0 {
             xs.push(v);
             v = if v == 0.0 { EXPM1_TINY } else { v * 1.7 + 0.01 };
             if xs.len() > 200 {
                 break;
+            }
+        }
+        for i in 0..=280 {
+            xs.push(45.0 + f64::from(i) * 0.125);
+        }
+        for i in -512..=512 {
+            xs.push(f64::from(i) / 16384.0);
+        }
+        for k in [-0.03125_f64, 0.03125] {
+            for delta in [-1_i64, 0, 1] {
+                let x = f64::from_bits(k.to_bits().wrapping_add_signed(delta));
+                xs.extend_from_slice(&[x; 32]);
+                xs.extend_from_slice(&[1.0, x, -1.0, x]);
             }
         }
         xs.extend_from_slice(&[0.0, -0.0, f64::NAN, f64::INFINITY, -80.0, 50.0]);
@@ -2764,6 +3040,50 @@ mod tests {
     }
 
     #[test]
+    fn logarithms_of_powers_of_the_base_are_their_exponents() {
+        for k in -1074..=1023 {
+            let power = if k < -1022 {
+                f64::from_bits(1 << (k + 1074))
+            } else {
+                pow2_normal(k)
+            };
+            assert_eq!(log2_certified(power), f64::from(k));
+        }
+        let mut power = 1.0;
+        for n in 0..=22 {
+            assert_eq!(log10_certified(power), f64::from(n));
+            power *= 10.0;
+        }
+        for log in [log2_certified, log10_certified] {
+            assert_eq!(log(1.0).to_bits(), 0);
+            for zero in [0.0, -0.0] {
+                assert_eq!(log(zero), f64::NEG_INFINITY);
+            }
+            assert_eq!(log(f64::INFINITY), f64::INFINITY);
+            for x in [-5e-324, -1.0, f64::NEG_INFINITY, f64::NAN] {
+                assert!(log(x).is_nan(), "x = {x}");
+            }
+        }
+    }
+
+    /// `k log_b(2)` is exact for every binary64 exponent `k`, and the parts of each constant
+    /// fit together.
+    #[test]
+    fn constants_of_the_other_bases_fit_together() {
+        let significand = LOG10_2_42_HI * pow2_normal(42);
+        assert!(significand.fract() == 0.0 && significand < pow2_normal(42));
+        for (inv, log2) in [
+            ((INV_LN2_HI, INV_LN2_LO), (1.0, 0.0)),
+            ((INV_LN10_HI, INV_LN10_LO), (LOG10_2_42_HI, LOG10_2_42_LO)),
+        ] {
+            // log_b(2) = ln(2) / ln(b)
+            let (p, p_lo) = mul_hi_lo(LN2_HI, LN2_LO, inv.0, inv.1);
+            let (s, s_lo) = two_sum(p, -log2.0);
+            assert!((s + (s_lo + p_lo) - log2.1).abs() <= 1e-28);
+        }
+    }
+
+    #[test]
     fn ln1p_certified_tiny_t() {
         for t in [1.0e-15, -1.0e-15, 1.0e-8, -1.0e-8, 0.25, -0.5, 100.0] {
             let got = ln1p_certified(t);
@@ -2788,6 +3108,21 @@ mod tests {
         }
         assert_eq!(a.is_sign_negative(), b.is_sign_negative());
         a.to_bits().abs_diff(b.to_bits())
+    }
+
+    #[test]
+    fn exp_subnormal_midpoints_match_512_bit_references() {
+        // MPFR and decimal arithmetic agree on both integer multiples of 2^-1074.
+        for (bits, expected) in [
+            (0xc086_3970_4ebc_b606, 0x0000_fd3e_0c0c_f493),
+            (0xc086_31f8_85e2_f19e, 0x0002_8416_905e_ef76),
+        ] {
+            let x = f64::from_bits(bits);
+            assert_eq!(exp_certified(x).to_bits(), expected);
+            let mut batch = [x; 19];
+            exp_certified_slice_inplace(&mut batch);
+            assert!(batch.iter().all(|y| y.to_bits() == expected));
+        }
     }
 
     #[test]
@@ -2865,6 +3200,26 @@ mod tests {
                 f64::from_bits(0x016b_eebf_9af4_e93b)
             ) <= 1
         );
+    }
+
+    #[test]
+    fn exp_subnormal_uses_the_tail_at_each_midpoint_spacing() {
+        let one = 1_u64 << 52;
+        let delta = f64::EPSILON / 16.0;
+        for shift in 1..=53 {
+            let m = -1022 - shift;
+            let low = one >> shift;
+            let middle = (low << shift) + (1_u64 << (shift - 1));
+            let hi = middle as f64 * f64::EPSILON;
+            for (lo, units) in [(-delta, low), (0.0, low + (low & 1)), (delta, low + 1)] {
+                assert_eq!(exp_subnormal(hi, lo, m).to_bits(), units);
+                assert_eq!(exp_subnormal(hi, lo, m), scale_pow2_exact_or_ro(hi, lo, m));
+            }
+        }
+        let top = 2.0 - f64::EPSILON;
+        assert_eq!(exp_subnormal(top, -delta, -1023).to_bits(), one - 1);
+        assert_eq!(exp_subnormal(top, 0.0, -1023), f64::MIN_POSITIVE);
+        assert_eq!(exp_subnormal(top, delta, -1023), f64::MIN_POSITIVE);
     }
 
     #[test]

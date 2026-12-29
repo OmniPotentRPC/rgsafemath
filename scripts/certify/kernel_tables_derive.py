@@ -14,7 +14,8 @@ Logarithm table (`LN_TABLE` in `elem.rs`). The 128 intervals split
 entry holds a short reciprocal `inv` of the interval midpoint, so that
 `z * inv - 1` is exact in binary64, and `-ln(inv)` as a high part on a multiple
 of 2^-42 plus a low part. `k * LN2_42_HI + high` is then exact for every binary64
-exponent `k`.
+exponent `k`. So is `k * LOG10_2_42_HI`, the part of the exponent in the logarithm to the
+base 10.
 
 Polynomial tails (`special.rs` and `statistics.rs`). Each kernel sums a power series
 whose first terms decide the last bit of the result. The source stores those as one
@@ -26,9 +27,9 @@ first, and the others are fitted again after each rounding.
 Start value of the normal quantile (`statistics.rs`). The coefficients are the published
 ones. The script measures their relative error.
 
-Quadrature of the incomplete beta function (`statistics.rs`). Nodes and weights of a
-Gauss-Legendre rule on `[0, 1]` as sums of two binary64 numbers. The script measures the
-error of the stored rule on the powers that it integrates exactly.
+Quadrature of the incomplete beta and gamma functions (`statistics.rs`). Nodes and weights
+of a Gauss-Legendre rule on `[0, 1]` as sums of two binary64 numbers. The script measures
+the error of the stored rule on the powers that it integrates exactly.
 
 Usage:
     kernel_tables_derive.py            write kernel_tables.json
@@ -87,8 +88,8 @@ def on_grid(v: mp.mpf, bits: int) -> float:
 
 
 def ln_table() -> dict:
-    ln2 = mp.log(2)
-    ln2_hi = on_grid(ln2, 42)
+    ln2, log10_2 = mp.log(2), mp.log10(2)
+    ln2_hi, log10_2_hi = on_grid(ln2, 42), on_grid(log10_2, 42)
     rows: list[tuple[float, float, float]] = []
     max_r = 0.0
     for i in range(128):
@@ -110,6 +111,8 @@ def ln_table() -> dict:
     return {
         "LN2_42_HI": ln2_hi,
         "LN2_42_LO": nearest(ln2 - ln2_hi),
+        "LOG10_2_42_HI": log10_2_hi,
+        "LOG10_2_42_LO": nearest(log10_2 - log10_2_hi),
         "LN_TABLE": rows,
         "max_abs_r": max_r,
     }
@@ -218,13 +221,19 @@ KERNELS = {
     ),
 }
 
-# Constants of statistics.rs, each stored as a sum of two binary64 numbers.
+# Constants of a source file, each stored as a sum of two binary64 numbers.
 SPLIT_CONSTANTS = {
-    "HALF_LN_2PI": mp.log(2 * mp.pi) / 2,
-    "HALF_LN_HALF_PI": mp.log(mp.pi / 2) / 2,
-    "INV_SQRT_2": 1 / mp.sqrt(2),
-    "INV_SQRT_2PI": 1 / mp.sqrt(2 * mp.pi),
-    "ONE_THIRD": mp.mpf(1) / 3,
+    "elem.rs": {
+        "INV_LN2": 1 / mp.log(2),
+        "INV_LN10": 1 / mp.log(10),
+    },
+    "statistics.rs": {
+        "HALF_LN_2PI": mp.log(2 * mp.pi) / 2,
+        "HALF_LN_HALF_PI": mp.log(mp.pi / 2) / 2,
+        "INV_SQRT_2": 1 / mp.sqrt(2),
+        "INV_SQRT_2PI": 1 / mp.sqrt(2 * mp.pi),
+        "ONE_THIRD": mp.mpf(1) / 3,
+    },
 }
 
 GAUSS_NODES = 36
@@ -439,6 +448,8 @@ def derive() -> dict:
         "ln": {
             "LN2_42_HI": hex64(tables["LN2_42_HI"]),
             "LN2_42_LO": hex64(tables["LN2_42_LO"]),
+            "LOG10_2_42_HI": hex64(tables["LOG10_2_42_HI"]),
+            "LOG10_2_42_LO": hex64(tables["LOG10_2_42_LO"]),
             "LN_TABLE": [[inv, hex64(high), hex64(low)] for inv, high, low in tables["LN_TABLE"]],
             "max_abs_r": tables["max_abs_r"],
         }
@@ -452,7 +463,9 @@ def derive() -> dict:
             "relative_error": float(relative_error(kernel, tail)),
         }
     result["constants"] = {
-        name: [hex64(word) for word in split(value, 2)] for name, value in SPLIT_CONSTANTS.items()
+        name: [hex64(word) for word in split(value, 2)]
+        for constants in SPLIT_CONSTANTS.values()
+        for name, value in constants.items()
     }
     result["constants"]["LN_GAMMA_MAX_ARGUMENT"] = [hex64(ln_gamma_max_argument())]
     result["as241"] = {name: start_value(region) for name, region in AS241.items()}
@@ -479,6 +492,13 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
 
     def pair(prefix: str, kernel: str, index: int) -> dict[str, str]:
         return two_words(prefix, result[kernel]["leading"][index])
+
+    def split_constants(file_name: str) -> dict[str, str]:
+        return {
+            name: value
+            for prefix in SPLIT_CONSTANTS[file_name]
+            for name, value in two_words(prefix, result["constants"][prefix]).items()
+        }
 
     def array(rows: list[tuple[str, str]]) -> str:
         return "[\n" + "".join(f"    {value}, // {name}\n" for value, name in rows) + "]"
@@ -517,6 +537,9 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
         "elem.rs": {
             "LN2_42_HI": f"f64::from_bits({ln['LN2_42_HI']})",
             "LN2_42_LO": f"f64::from_bits({ln['LN2_42_LO']})",
+            "LOG10_2_42_HI": f"f64::from_bits({ln['LOG10_2_42_HI']})",
+            "LOG10_2_42_LO": f"f64::from_bits({ln['LOG10_2_42_LO']})",
+            **split_constants("elem.rs"),
             "LN_TABLE": f"[\n{table}]",
         },
         "special.rs": {
@@ -545,11 +568,7 @@ def rust_constants(result: dict) -> dict[str, dict[str, str]]:
             "EXPM1_GAP_HEAD": word_pairs(result["expm1_gap"], lambda i: f"t^{i + 2}"),
             "GAUSS_NODES": word_pairs(result["gauss"]["nodes"], lambda i: f"s_{i + 1}"),
             "GAUSS_WEIGHTS": word_pairs(result["gauss"]["weights"], lambda i: f"w_{i + 1}"),
-            **{
-                name: value
-                for prefix in SPLIT_CONSTANTS
-                for name, value in two_words(prefix, constants[prefix]).items()
-            },
+            **split_constants("statistics.rs"),
         },
     }
 

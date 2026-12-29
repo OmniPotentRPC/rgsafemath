@@ -6,6 +6,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ### Fixed
 - The C++ solver can prove exact zeros in columns with non-dyadic components by checking an integer multiple of the solution against the original matrix.
+- The exponential table has internal linkage. Shared libraries that include the scalar header can link without exporting or resolving a hidden table symbol.
 
 ## [0.18.0] - 2026-12-28
 

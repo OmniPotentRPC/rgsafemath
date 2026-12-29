@@ -8,7 +8,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ### Fixed
 - The C exponential rounds a subnormal result directly in units of the smallest binary64 value. The test covers both sides of a midpoint at each shift and the carry into the normal range.
-- Rust and C use the same degree-seven polynomial and refine results near a rounding midpoint. This changes the output bits of `exp_certified` and of `expm1_certified` for some large positive inputs. MPFR agrees with the new scalar and slice results at all 6,159 digest inputs for each function.
+- Rust and C use the same degree-seven polynomial and refine results near a rounding midpoint. MPFR agrees with the scalar and slice results at all 6,159 digest inputs for each of `exp_certified` and `expm1_certified`.
+- `expm1_certified` keeps the subtracted unit near a rounding midpoint for arguments between 45 and 80. Near zero the scalar and vector paths share the remainder with the higher precision series.
 - The C++ table helpers stay local to the library that includes the header, even when compiled without optimization.
 
 ## [0.18.2] - 2026-12-29

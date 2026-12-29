@@ -155,32 +155,45 @@ The energy is =a * (a - 2)=.
 The force coefficient and Hessian must use the same =a=.
 A one-bit difference in =a= can change the line search.
 
-The header works in C99 and C++.
-It uses the range reduction and polynomial of Rust's =exp_certified=.
-For inputs below =ln(2^-1022)= both kernels use the degree-seven polynomial from
-=expm1= and keep the low part of the squared remainder.
-The degree-six polynomial still handles normal results.
-For a subnormal result the C header counts units of =2^-1074=.
-At a midpoint it uses the sign of the unrounded remainder.
+The C99 and C++ header and Rust's =exp_certified= split the argument into a
+table index, a power of two and a remainder smaller than 0.011 in magnitude.
+They use the same degree-seven polynomial.
+For a normal result each kernel rounds the reduced significand with a margin
+of =2^-63= on either side.
+If the two roundings differ, it keeps the low part of the squared remainder
+and repeats the comparison with a margin of =2^-68=.
+A close call goes to a degree-twelve series with two binary64 words per term.
+
+For a subnormal result both kernels start with the compensated polynomial.
+They count units of =2^-1074= and use the sign of the residual at a midpoint.
 An exact tie goes to the even integer.
+Rounding the significand before scaling it can lose this sign.
+
+Near zero, =expm1_certified= subtracts one from the table value before adding
+the correction.
+This keeps the small remainder when the table value is one.
+For arguments of 45 and above, the subtracted unit weighs at most =2^-64= in the reduced
+significand.
+The scalar kernel first tries the exponential with twice its usual margin.
+If the roundings differ it keeps the subtraction below 80.
+There the unit weighs less than =2^-115= relative to the result.
+
 Compile with binary64 round-to-nearest-even, gradual underflow and no
 reassociation.
-The test in =scripts/certify/exp_oracle.py= rounds the reference
-directly to binary64 with MPFR.
-It samples the inputs on each side of a reduction boundary and of every change
-in the number of significant bits.
-Its digest covers the input and output pairs in ascending input order.
-Explicit fused products are part of the algorithm.
-The parity test compares both implementations at every reduction boundary and at
-irregular points in the range.
-Parity with the Rust kernel does not imply correct rounding of every
-exponential.
-The table gives measured errors.
+The kernels use explicit fused products.
+=scripts/certify/exp_oracle.py= compares scalar and slice results with MPFR
+rounded directly to binary64.
+It checks both sides of the table transitions, subnormal midpoints, the
+cancellation region and saved hard cases.
+Each digest covers input and result pairs in test order.
+The separate header test compares C with Rust.
+Matching bits on these inputs give evidence for the measured errors below.
+They do not establish correct rounding on every binary64 input.
 
 ** Measured scalar errors
 
-The table lists the largest error that a search found, in ULP.
-It is a measurement, not a proved bound.
+The table lists the largest observed error in units of the last place (ULP).
+The last column gives the acceptance threshold.
 
 =scripts/certify/sweep_hard_cases.c= draws binary64 numbers uniformly from the
 bit patterns of an interval, so every binade gets the same share.

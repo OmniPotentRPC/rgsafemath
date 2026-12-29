@@ -159,8 +159,8 @@ GPU =ReproAcc= stays at 0 ULP and order-invariant at N=1e5, 1e6, 1e7.
       :link: reference/kernels
       :link-type: doc
 
-      ``no_std`` kernels searched for their worst inputs: ``erfcx``
-      (0.510 ULP; slice 6.7 ns per value), ``exp`` (0.502 ULP; 0.53 ns),
+      The scalar and slice tests compare the ``no_std`` kernels with
+      independent reference values. They cover ``erfcx``, ``exp``, ``expm1``,
       ``ln``, ``pow``, ``sin/cos/tan``, ``sinh/cosh/tanh``, ``sinpi/cospi``,
       ``erf``, ``lambert_w0/wm1``, ``phi1/2``, ``log_sum_exp``.
 

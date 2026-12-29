@@ -850,7 +850,10 @@ def audit(name: str, points: list[float], kernel, exact, mirror=None) -> dict:
             expected = mirror(x)
             if f64_to_u64(expected) != f64_to_u64(got):
                 if mismatches == 0:
-                    print(f"{name}: x={x.hex()} library={got.hex()} mirror={expected.hex()}", file=sys.stderr)
+                    print(
+                        f"{name}: x={x.hex()} library={got.hex()} mirror={expected.hex()}",
+                        file=sys.stderr,
+                    )
                 mismatches += 1
     row = {
         "name": name,

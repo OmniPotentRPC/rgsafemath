@@ -385,7 +385,7 @@ mod tests {
         let mut bits = Bits(11);
         for len in 1..=40_usize {
             for size in [
-                -1060, -1000, -850, -801, -800, -799, -500, 0, 500, 1000, 1015,
+                -1060_i32, -1000, -850, -801, -800, -799, -500, 0, 500, 1000, 1015,
             ] {
                 for spread in [0, 40, 1000] {
                     let (mut x, mut y) = (Vec::new(), Vec::new());

@@ -145,13 +145,13 @@ def beta_tails(a: mp.mpf, b: mp.mpf, u: mp.mpf, v: mp.mpf) -> tuple[mp.mpf, mp.m
     with mp.extraprec(128 + 2 * max(0, mp.mag(a + b))):
         x, y = u / (u + v), v / (u + v)
         density = beta_density(a, b, x, y)
-        if b * x < 1000:
+        if b * x < 1000 and (b * x <= a * y or -mp.mag(density) <= 1200):
             # The complement of the series loses the bits by which the other tail is below 1.
             # The density measures them. A tail below 2^-1200 is 0 for a binary64 number.
             with mp.extraprec(min(max(0, -mp.mag(density)), 1200)):
                 x, y = u / (u + v), v / (u + v)
                 lower = beta_density(a, b, x, y) * beta_series(a, b, x)
-                return lower, 1 - lower
+                return min(lower, mp.mpf(1)), max(mp.mpf(0), 1 - lower)
         below_mean = b * x <= a * y
         side = (a, b, x) if below_mean else (b, a, y)
         integral = beta_fraction(*side)
@@ -239,12 +239,12 @@ def gamma_inc(a: mp.mpf, x: mp.mpf) -> tuple[mp.mpf, mp.mpf]:
         return (mp.mpf(0), mp.mpf(1)) if x == 0 else (mp.mpf(1), mp.mpf(0))
     with mp.extraprec(128 + 2 * max(0, mp.mag(a), mp.mag(x))):
         density = gamma_density(a, x)
-        if x < 1000:
+        if x < 1000 and (x <= a or -mp.mag(density) <= 1200):
             # The complement of the series loses the bits by which the other tail is below 1.
             # The density measures them. A tail below 2^-1200 is 0 for a binary64 number.
             with mp.extraprec(min(max(0, -mp.mag(density)), 1200)):
                 lower = gamma_density(a, x) * gamma_series(a, x)
-                return lower, 1 - lower
+                return min(lower, mp.mpf(1)), max(mp.mpf(0), 1 - lower)
         tail = density * gamma_quadrature(a, x)
         return (tail, 1 - tail) if x <= a else (1 - tail, tail)
 
@@ -376,7 +376,7 @@ def nearest(v: mp.mpf) -> float:
     if mp.fabs(v) >= mp.power(2, 1024):
         return math.inf if v > 0 else -math.inf
     places = int(mp.nint(mp.ldexp(abs(v), -last_place(v))))
-    return math.copysign(math.ldexp(places, last_place(v)), v)
+    return math.copysign(math.ldexp(places, last_place(v)), -1.0 if v < 0 else 1.0)
 
 
 def ulp_error(got: float, exact: mp.mpf) -> float:

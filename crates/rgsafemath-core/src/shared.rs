@@ -214,7 +214,7 @@ fn share<T: Send, S>(
         }
     }
     #[cfg(not(feature = "par"))]
-    let _ = (threads, ns);
+    let _ = (threads, ns, n);
     work(&mut init(), 0, out);
 }
 

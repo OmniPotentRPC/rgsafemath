@@ -104,6 +104,41 @@ int main() {
         CHECK(out == exact);
     }
 
+    // A nonzero column norm cannot bound the error at an exact zero to
+    // half the distance to the smallest subnormal. Both cancellations
+    // share a right-hand side with a non-dyadic solution.
+    {
+        constexpr std::array<double, 9> blocks{4, 1, 0, 1, 3, 0, 0, 0, 3};
+        constexpr std::array<double, 6> rhs{1, 3, 1, 4, 1, -1};
+        constexpr std::array<double, 6> exact{0, 1, 1.0 / 3, 1, 0, -1.0 / 3};
+        auto solve = [](std::span<double> x) {
+            for (std::size_t i = 0; i < x.size(); i += 3) {
+                const double u = x[i], v = x[i + 1];
+                x[i] = (3 * u - v) / 11;
+                x[i + 1] = (4 * v - u) / 11;
+                x[i + 2] /= 3;
+            }
+            return true;
+        };
+        auto result = rhs;
+        CHECK(rounded_spd_solve_cm(blocks, 3, result, result, solve) == certified);
+        CHECK(result == exact);
+        CHECK(!std::signbit(result[0]) && !std::signbit(result[4]));
+    }
+
+    // The same proof has to work without strict diagonal dominance.
+    {
+        constexpr std::array<double, 9> dense{6, 3, 3, 3, 6, 3, 3, 3, 6};
+        std::array<double, 3> rhs{1, 2, 1};
+        auto solve = [](std::span<double> x) {
+            const double t = (x[0] + x[1] + x[2]) / 4;
+            for (auto& v : x) v = (v - t) / 3;
+            return true;
+        };
+        CHECK(rounded_spd_solve_cm(dense, 3, rhs, rhs, solve) == certified);
+        CHECK(rhs[0] == 0 && rhs[1] == 1.0 / 3 && rhs[2] == 0);
+    }
+
     // A wide batch exceeds the residual cache. Replaying each component
     // must handle the same cancellation, corrections and in-place output.
     {

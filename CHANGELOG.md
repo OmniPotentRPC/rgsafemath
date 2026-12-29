@@ -4,6 +4,11 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-29
+
+### Added
+- The standalone C header `rgsafemath_exp.h` evaluates the same binary64 exponential as `rgsafemath_exp_certified` without linking the Rust library.
+
 ## [0.18.1] - 2026-12-29
 
 ### Fixed

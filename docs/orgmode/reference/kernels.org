@@ -242,6 +242,8 @@ These are sample maxima.
 rounded directly to binary64.
 It checks both sides of the table transitions, subnormal midpoints, the
 cancellation region and saved hard cases.
+=scripts/certify/exp_subnormal_oracle.py= also samples both sides of every
+subnormal reduction boundary and every change in significant-bit width.
 Each digest covers input and result pairs in test order.
 The separate header test compares C with Rust.
 Matching bits on these inputs give evidence for the measured errors below.

@@ -461,7 +461,13 @@ mod tests {
             let half = k / 2;
             for i in half..2 * half {
                 a[i] = a[i - half].map(|x| -x);
-                b[i] = b[i - half].map(|x| if case % 2 == 0 { x } else { x.next_up() });
+                b[i] = b[i - half].map(|x| {
+                    if case.is_multiple_of(2) {
+                        x
+                    } else {
+                        x.next_up()
+                    }
+                });
             }
         }
         [a, b]

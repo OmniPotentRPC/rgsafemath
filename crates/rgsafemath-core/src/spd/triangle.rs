@@ -592,8 +592,8 @@ mod tests {
                 for c in 0..W {
                     for i in 8 * first..rows {
                         let mut sum = Sum2::from_value(y[i][c]);
-                        for k in 8 * first..i {
-                            sum.add_prod(l(i, k), -want[k][c]);
+                        for (k, row) in want.iter().enumerate().take(i).skip(8 * first) {
+                            sum.add_prod(l(i, k), -row[c]);
                         }
                         want[i][c] = sum.value() / l(i, i);
                     }

@@ -1668,7 +1668,7 @@ mod tests {
                         1 => 1023 - (next() % 300) as i32,
                         _ => (next() % 200) as i32 - 100,
                     };
-                    let negative = next() % 2 == 0;
+                    let negative = next().is_multiple_of(2);
                     let fraction = if negative { -(x as i128) } else { x as i128 };
                     if let Some(rounded) = moduli.round(fraction, exponent) {
                         let ends = ends(x, exponent, negative);
@@ -1695,7 +1695,7 @@ mod tests {
                     let mut numbers = Vec::new();
                     for _ in 0..300 {
                         let mut z = [0; 8].map(|_: u64| next());
-                        if next() % 2 == 0 {
+                        if next().is_multiple_of(2) {
                             // A tie, or a number next to it.
                             z = [0; 8];
                             let length = 1 + (next() % u64::from(limit)) as u32;
@@ -1708,7 +1708,7 @@ mod tests {
                         while limbs8_bit_len(&z) >= length.max(1) {
                             z = limbs8_div_u32(&z, 2).0;
                         }
-                        numbers.push((z, next() % 2 == 0));
+                        numbers.push((z, next().is_multiple_of(2)));
                     }
                     let exponent = (next() % 200) as i32 - 100;
                     let mut residues = Vec::new();

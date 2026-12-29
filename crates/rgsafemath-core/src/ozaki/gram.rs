@@ -458,8 +458,10 @@ impl Task for Sums<'_> {
 /// # Panics
 /// If `cols * cols` overflows.
 fn gram_upper(rows: &[u16], cols: usize) -> (Vec<u64>, Vec<u64>) {
-    let size = cols.checked_mul(cols);
-    let mut gram = vec![0; size.expect("gram_upper: cols * cols overflows")];
+    let Some(size) = cols.checked_mul(cols) else {
+        panic!("gram_upper: cols * cols overflows");
+    };
+    let mut gram = vec![0; size];
     let mut sums = vec![0; cols];
     if cols == 0 {
         return (gram, sums);

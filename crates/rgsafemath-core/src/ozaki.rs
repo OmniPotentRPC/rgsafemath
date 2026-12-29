@@ -263,6 +263,7 @@ fn multiply(
 
     // The outputs of the chunks after the first one, and what their sums have lost.
     let (mut more, mut lost) = (Vec::new(), Vec::new());
+    let mut fallback = false;
     for start in (0..k).step_by(MAX_CRT_CHUNK) {
         let inner = start..k.min(start + MAX_CRT_CHUNK);
         let depth = inner.len();
@@ -303,8 +304,10 @@ fn multiply(
             more.resize(m * n, 0.0);
             &mut more[..]
         };
-        let done = exact_gemm_dispatch_into(&of_a, &of_b, m, depth, n, ExactGemmSelect::Auto, x);
-        done.expect("integers are finite");
+        if exact_gemm_dispatch_into(&of_a, &of_b, m, depth, n, ExactGemmSelect::Auto, x).is_err() {
+            x.fill(f64::NAN);
+            fallback = true;
+        }
         for_rows(
             x,
             n,
@@ -353,7 +356,7 @@ fn multiply(
     }
 
     // The scale NaN fails the comparison.
-    if rows.iter().chain(&columns).all(|scale| *scale <= LARGE) {
+    if !fallback && rows.iter().chain(&columns).all(|scale| *scale <= LARGE) {
         return;
     }
     let mut column = Vec::with_capacity(k);

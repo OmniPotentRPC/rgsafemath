@@ -809,26 +809,38 @@ where
 
 #[inline(always)]
 fn load8<E: Eight>(slice: &[f64], at: usize) -> E {
-    let arr: &[f64; 8] = slice[at..at + 8].try_into().unwrap();
-    E::load(arr)
+    debug_assert!(at + 8 <= slice.len());
+    if let Some(arr) = slice[at..].first_chunk::<8>() {
+        E::load(arr)
+    } else {
+        E::splat(0.0)
+    }
 }
 
 #[inline(always)]
 fn store8<E: Eight>(v: E, slice: &mut [f64], at: usize) {
-    let arr: &mut [f64; 8] = (&mut slice[at..at + 8]).try_into().unwrap();
-    v.store(arr);
+    debug_assert!(at + 8 <= slice.len());
+    if let Some(arr) = slice[at..].first_chunk_mut::<8>() {
+        v.store(arr);
+    }
 }
 
 #[inline(always)]
 fn load4<F: Four>(slice: &[f64], at: usize) -> F {
-    let arr: &[f64; 4] = slice[at..at + 4].try_into().unwrap();
-    F::load(arr)
+    debug_assert!(at + 4 <= slice.len());
+    if let Some(arr) = slice[at..].first_chunk::<4>() {
+        F::load(arr)
+    } else {
+        F::splat(0.0)
+    }
 }
 
 #[inline(always)]
 fn store4<F: Four>(v: F, slice: &mut [f64], at: usize) {
-    let arr: &mut [f64; 4] = (&mut slice[at..at + 4]).try_into().unwrap();
-    v.store(arr);
+    debug_assert!(at + 4 <= slice.len());
+    if let Some(arr) = slice[at..].first_chunk_mut::<4>() {
+        v.store(arr);
+    }
 }
 
 /// `y += scale * x` over equal-length slices in SIMD FMA order.

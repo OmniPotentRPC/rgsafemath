@@ -515,7 +515,9 @@ fn add_row<E: Eight, const THREE: bool, const R: usize, const C: usize>(
     a: &[&f64; R],
     b: &[f64],
 ) {
-    let from: &[_; C] = b.as_chunks().0.first_chunk().unwrap();
+    let Some(from) = b.as_chunks().0.first_chunk::<C>() else {
+        return;
+    };
     let mut b = [E::splat(0.0); C];
     for (b, from) in b.iter_mut().zip(from) {
         *b = E::load(from);

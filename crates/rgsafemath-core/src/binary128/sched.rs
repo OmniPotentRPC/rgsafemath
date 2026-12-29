@@ -142,8 +142,13 @@ pub(super) fn run<T: Send>(
     } else {
         each(&mut parts, work);
     }
-    let result = |(_, result): (_, Option<T>)| result.expect("each range ran");
-    parts.into_iter().map(result).collect()
+    parts
+        .into_iter()
+        .map(|((lo, hi), result)| match result {
+            Some(value) => value,
+            None => f(lo, hi),
+        })
+        .collect()
 }
 
 /// Worker i takes allowed CPU i, wrapping when workers outnumber CPUs.

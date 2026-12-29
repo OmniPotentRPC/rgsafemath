@@ -165,6 +165,11 @@ At a midpoint it uses the sign of the unrounded remainder.
 An exact tie goes to the even integer.
 Compile with binary64 round-to-nearest-even, gradual underflow and no
 reassociation.
+The test in =scripts/certify/exp_subnormal_oracle.py= rounds the reference
+directly to binary64 with MPFR.
+It samples the inputs on each side of a reduction boundary and of every change
+in the number of significant bits.
+Its digest covers the input and output pairs in ascending input order.
 Explicit fused products are part of the algorithm.
 The parity test compares both implementations at every reduction boundary and at
 irregular points in the range.

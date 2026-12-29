@@ -27,6 +27,24 @@ trap 'rm -rf "$out"' EXIT
     -lm -ldl -lpthread -o "$out/header_linkage"
 "$@" "$out/header_linkage"
 
+# A plugin can include the table kernel without adding it to its dynamic ABI.
+cat >"$out/consumer.cpp" <<'EOF'
+#include "rgsafemath_scalar.hpp"
+extern "C" double consumer_exp(double x) {
+    return rgsafemath::exp_table(x);
+}
+EOF
+"$cxx" -std=c++20 -O0 -fPIC -shared $march -I"$root/include" "$out/consumer.cpp" -o "$out/consumer.so"
+case $(uname -s) in
+    Darwin) nm -gU -C "$out/consumer.so" ;;
+    *) nm -D -C --defined-only "$out/consumer.so" ;;
+esac >"$out/exports"
+grep -q 'consumer_exp$' "$out/exports"
+if grep -E 'rgsafemath::(detail::table_exp::|exp_table)' "$out/exports"; then
+    echo "table exponential leaked into the consumer ABI" >&2
+    exit 1
+fi
+
 cat >"$out/link.c" <<'EOF'
 #include "rgsafemath.h"
 int link_c(void) {

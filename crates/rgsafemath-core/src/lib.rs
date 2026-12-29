@@ -10,6 +10,12 @@
 //! Designed as a zero-bloat Rust core with C11, C++20, Fortran 2008, and Python
 //! bindings for the OmniPotentRPC / `scimap` scientific ecosystem (`amsel`,
 //! `rsx-rs`, `rgpot`, `rgmin`, `rgsaddle`, `rgflux`, `rgdesc`).
+//!
+//! # Floating-point environment
+//!
+//! The exact functions return the same bits in every floating-point environment of x86-64 and
+//! AArch64, for example where the calling program rounds up or takes subnormal numbers for zeros.
+//! They leave that environment as it is. All other functions need the default one.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -35,6 +41,7 @@ pub mod double_double;
 pub mod eft;
 pub mod eig_cert;
 pub mod elem;
+mod environment;
 pub mod exact;
 pub mod frameops;
 pub mod goal_cert;
@@ -133,7 +140,7 @@ pub use elem::{
     exp_certified_slice_inplace, expm1_certified, expm1_certified_slice,
     expm1_certified_slice_parallel, half_minus_atan_over_pi, ln_certified, ln_certified_slice,
     ln_fast, ln_fast_slice, ln_reduced, ln1p_certified, ln1p_certified_slice,
-    ln1p_certified_slice_parallel, one_minus_sum,
+    ln1p_certified_slice_parallel, log2_certified, log10_certified, one_minus_sum,
 };
 pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
 pub use goal_cert::{
@@ -192,9 +199,10 @@ pub use special::{
     sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
 };
 pub use statistics::{
-    beta_inc_certified, ln_beta_certified, ln_gamma_certified, normal_cdf_certified,
-    normal_isf_certified, normal_pdf_certified, normal_quantile_certified, normal_sf_certified,
-    student_t_cdf_certified, student_t_quantile_certified, student_t_sf_certified,
+    beta_inc_certified, beta_quantile_certified, gamma_inc_certified, ln_beta_certified,
+    ln_gamma_certified, normal_cdf_certified, normal_isf_certified, normal_pdf_certified,
+    normal_quantile_certified, normal_sf_certified, student_t_cdf_certified,
+    student_t_quantile_certified, student_t_sf_certified,
 };
 pub use tuned_profiles::{
     A100_SM80_PROFILE, ARM_NEON_PROFILE, CpuTunedProfile, GpuTunedProfile, PORTABLE_PROFILE,

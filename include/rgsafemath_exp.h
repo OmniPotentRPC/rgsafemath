@@ -26,33 +26,91 @@ static inline uint64_t rgsm_exp_bits(double value) {
 
 /* Separate the high product from its residual even with contraction on. */
 static inline double rgsm_exp_product(double a, double b) {
+#ifdef FP_FAST_FMA
+    return fma(a, b, 0.0);
+#else
     volatile double hi = a * b;
     return hi;
+#endif
 }
 
 /* At the bottom of the exponent range, carry the residual into the
  * final rounding. See elem::scale_pow2_exact_or_ro. */
 static inline double rgsm_exp_scale(double hi, double lo, int m) {
     const double sum = hi + lo;
-    uint64_t word = rgsm_exp_bits(sum);
+    const uint64_t word = rgsm_exp_bits(sum);
     const int exponent = (int)(word >> 52) + m;
     if (exponent > 0) {
         if (exponent >= 2047) return INFINITY;
         return rgsm_exp_value((word & UINT64_C(0xfffffffffffff)) |
                               ((uint64_t)exponent << 52));
     }
+    /* Each unit of the result is 2^-1074. The high sum is within
+     * half a significand bit of the pair, so only an exact midpoint
+     * of the shifted integer needs the sign of the residual. */
+    const int shift = 1 - exponent;
+    if (shift > 53) return 0.0;
+    const uint64_t significand = (word & UINT64_C(0xfffffffffffff)) |
+                                 (UINT64_C(1) << 52);
+    const uint64_t whole = significand >> shift;
+    const uint64_t fraction = significand - (whole << shift);
+    const uint64_t half = UINT64_C(1) << (shift - 1);
     const double error = lo - (sum - hi);
-    if (exponent == 0) {
-        if (word & 1) {
-            if (error > 0 || (error == 0 && (word & 2))) ++word;
-            else --word;
-        }
-    } else if (error != 0 && !(word & 1)) {
-        /* Round to odd before discarding at least two bits. */
-        if (error > 0) ++word;
-        else --word;
+    const int above = fraction > half ||
+                      (fraction == half &&
+                       (error > 0 || (error == 0 && (whole & 1))));
+    /* A carry into bit 52 encodes the smallest normal number. */
+    return rgsm_exp_value(whole + (uint64_t)above);
+}
+
+/* Accumulate 1 + r(1 + r(1 + ...)/2) as a pair. Including the
+ * twelfth term leaves less than 6e-36 of the series for |r| < 0.011. */
+static inline double rgsm_exp_close(double r, double dr, double th,
+                                    double tl, int m) {
+    double hi = 1.0, lo = 0.0;
+    for (int j = 12; j > 0; --j) {
+        const double p = rgsm_exp_product(hi, r);
+        const double e = fma(hi, r, -p) + fma(hi, dr, lo * r);
+        const double h = p + e;
+        const double l = e - (h - p);
+        const double inv = 1.0 / j;
+        const double q = rgsm_exp_product(h, inv);
+        const double dq = rgsm_exp_product(fma(-q, (double)j, h) + l, inv);
+        const double a = 1.0 + q;
+        const double b = (q - (a - 1.0)) + dq;
+        hi = a + b;
+        lo = b - (hi - a);
     }
-    return ldexp(rgsm_exp_value(word), m);
+    const double p = rgsm_exp_product(th, hi);
+    const double e = fma(th, hi, -p) + fma(th, lo, tl * hi);
+    return rgsm_exp_scale(p, e, m);
+}
+
+/* Refine a possible midpoint before scaling to the result grid. */
+static inline double rgsm_exp_refine(double r, double dr, double th,
+                                     double tl, int m, int tiny) {
+    double q = rgsm_exp_value(UINT64_C(0x3f2a0197cad13036));
+    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3f56c170c64fd0a9)));
+    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3f81111111130864)));
+    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3fa555555554f078)));
+    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3fc5555555555555)));
+    const double h = rgsm_exp_product(0.5 * r, r);
+    const double h_lo = fma(0.5 * r, r, -h);
+    const double p = r + h;
+    const double p_err = h - (p - r);
+    const double p_lo = p_err + ((h_lo + rgsm_exp_product(r * r, r * q)) +
+                                  (dr + rgsm_exp_product(dr, r)));
+    const double t = rgsm_exp_product(th, p);
+    const double t_lo = fma(th, p, -t) +
+                        (rgsm_exp_product(th, p_lo) + rgsm_exp_product(tl, p));
+    const double hi = th + t;
+    const double lo = (t - (hi - th)) + (t_lo + tl);
+    const double sum = hi + lo;
+    const double err = lo - (sum - hi);
+    const double eps = 0x1p-68;
+    if (tiny ? fabs(err) <= eps : sum + (err - eps) != sum + (err + eps))
+        return rgsm_exp_close(r, dr, th, tl, m);
+    return rgsm_exp_scale(sum, err, m);
 }
 
 /** Binary64 exponential with the reduction and rounding of exp_certified. */
@@ -99,31 +157,37 @@ static inline double rgsafemath_exp_scalar(double x) {
     /* t holds the nearest integer to x * 32 / ln(2) in its low bits.
      * The subtraction by the positive table index below is exact. */
     const double shift = 6755399441055744.0;
-    const double t = shift + rgsm_exp_product(x, rgsm_exp_value(UINT64_C(0x40471547652b82fe)));
+    const double t = fma(x, rgsm_exp_value(UINT64_C(0x40471547652b82fe)), shift);
     const double k = t - shift;
     const int j = (int)(rgsm_exp_bits(t) & 31);
     const int m = ((int)k - j) / 32;
     const double l = rgsm_exp_value(UINT64_C(0xbd7718432a1b0e26));
     const double rh = fma(-k, rgsm_exp_value(UINT64_C(0x3f962e42ff000000)), x);
-    const double p = rgsm_exp_product(k, l);
-    const double r = rh - p;
-    const double b = r - rh;
-    const double dr = ((rh - (r - b)) + (-p - b)) -
-                      fma(k, rgsm_exp_value(UINT64_C(0xba09ff0342542fc3)), fma(k, l, -p));
-
-    double q = rgsm_exp_value(UINT64_C(0x3f56c16f8ee77865));
-    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3f8111156a7aa42d)));
-    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3fa55555555534c2)));
-    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3fc555555554afd0)));
-    q = fma(q, r, rgsm_exp_value(UINT64_C(0x3fe0000000000000)));
-    const double poly = fma(r * r, q, dr);
+    const double r = fma(-k, l, rh);
+    const double tail = rgsm_exp_value(UINT64_C(0xba09ff0342542fc3));
+    const double dr = fma(-k, tail, fma(-k, l, rh - r));
     const double th = rgsm_exp_value(table[j][0]);
     const double tl = rgsm_exp_value(table[j][1]);
-    const double pr = rgsm_exp_product(th, r);
-    const double hi = th + pr;
-    const double lo = ((pr - (hi - th)) + fma(th, r, -pr)) +
-                      (tl + fma(th, poly, tl * r));
-    return rgsm_exp_scale(hi, lo, m);
+    if (x < rgsm_exp_value(UINT64_C(0xc086232bdd7abcd2))) {
+        return rgsm_exp_refine(r, dr, th, tl, m, 1);
+    }
+
+    const double rr = r * r;
+    const double q76 = fma(r, rgsm_exp_value(UINT64_C(0x3f2a0197cad13036)),
+                           rgsm_exp_value(UINT64_C(0x3f56c170c64fd0a9)));
+    const double q54 = fma(r, rgsm_exp_value(UINT64_C(0x3f81111111130864)),
+                           rgsm_exp_value(UINT64_C(0x3fa555555554f078)));
+    const double q = fma(r, fma(q76, rr, q54),
+                         rgsm_exp_value(UINT64_C(0x3fc5555555555555)));
+    const double poly = fma(rr, fma(q, r, 0.5), dr);
+    const double hi = fma(th, r, th);
+    const double s_lo = fma(th, r, th - hi);
+    const double lo = s_lo + fma(th, poly, fma(tl, r, tl));
+    /* Accept a rounded value only if both endpoints give it. */
+    const double left = hi + (lo - 0x1p-63);
+    const double right = hi + (lo + 0x1p-63);
+    if (left != right) return rgsm_exp_refine(r, dr, th, tl, m, 0);
+    return rgsm_exp_value(rgsm_exp_bits(left) + ((rgsm_exp_bits(t) >> 5) << 52));
 }
 
 #endif

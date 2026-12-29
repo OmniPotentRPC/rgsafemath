@@ -27,7 +27,7 @@ use super::{ExactGevError, TRIPLE_BASE, TRIPLE_LIMBS, add_exact_prod, add_exact_
 use crate::eft::two_prod_fma;
 use crate::exact::round_signed;
 use crate::lanes::packed::{Eight, Job, dispatch, fused};
-use crate::lanes::raised::{Raised, units};
+use crate::lanes::raised::{Errors, Raised, Scale};
 use crate::lanes::sum::{dot, has_product, per_lane, underflow};
 use crate::siam::sqrt_f64;
 use alloc::{vec, vec::Vec};
@@ -46,6 +46,42 @@ const TOP: f64 = 8.0;
 pub(super) struct SpdFactor {
     pub(super) d: Vec<f64>,
     pub(super) l: Vec<f64>,
+}
+
+impl SpdFactor {
+    /// Overwrites `y` with about `L^-1 y`.
+    pub(super) fn forward(&self, y: &mut [f64]) {
+        let n = self.d.len();
+        for i in 0..n {
+            let row = &self.l[i * n..][..=i];
+            let (done, rest) = y.split_at_mut(i);
+            rest[0] = (rest[0] - dot(&row[..i], done).value()) / row[i];
+        }
+    }
+
+    /// Overwrites `y` with about `L^-T y`.
+    pub(super) fn backward(&self, y: &mut [f64]) {
+        let n = self.d.len();
+        for i in (0..n).rev() {
+            let row = &self.l[i * n..][..=i];
+            let (rest, done) = y.split_at_mut(i);
+            done[0] /= row[i];
+            for (y, l) in rest.iter_mut().zip(row) {
+                *y -= l * done[0];
+            }
+        }
+    }
+
+    /// About `B^-1 r`. Nothing is promised for the errors.
+    pub(super) fn solve(&self, r: &[f64]) -> Vec<f64> {
+        let mut y: Vec<f64> = self.d.iter().zip(r).map(|(d, r)| d * r).collect();
+        self.forward(&mut y);
+        self.backward(&mut y);
+        for (y, d) in y.iter_mut().zip(&self.d) {
+            *y *= d;
+        }
+        y
+    }
 }
 
 /// Factors the lower triangle of `mat`, which has `n` rows.
@@ -156,7 +192,7 @@ fn start(strip: usize) -> usize {
 /// each vector of `rows` with number `c` in that of `columns`.
 #[inline(always)]
 fn subtract<E: Eight, const C: usize>(
-    sums: &mut [Raised<E>; 8],
+    sums: &mut [Raised<E, false>; 8],
     rows: &[[f64; 8]],
     columns: &[[f64; 8]],
 ) {
@@ -213,8 +249,11 @@ impl Tiles<'_> {
             (before, None)
         };
 
-        let top = E::splat(TOP);
-        let mut sums = [Raised::new(top); 8];
+        // Two products for the entry of the matrix, and at most seven with columns of this tile.
+        let products = col + 9;
+        let errors = Errors::new::<false>(products, products.min(DEPTH), 1);
+        let scale = Scale::new(E::splat(TOP), errors);
+        let mut sums = [Raised::new(scale); 8];
         let mut left = [0.0; 8];
         left[..rows].copy_from_slice(&d[row..row + rows]);
         let left = E::load(&left);
@@ -235,10 +274,8 @@ impl Tiles<'_> {
         }
         subtract::<E, C>(&mut sums, &before[8 * from..], &others[8 * from..]);
 
-        // Two products for the entry of the matrix, and at most seven with columns of this tile.
-        let units = units(col + 9, DEPTH);
         for c in 0..columns {
-            let [low, high] = sums[c].round(top, units);
+            let [low, high] = sums[c].ends(scale);
             let (mut x, mut y) = ([0.0; 8], [0.0; 8]);
             low.store(&mut x);
             high.store(&mut y);

@@ -2,6 +2,30 @@
 
 * Speed of the functions
 
+** Exponential slices on a Xeon Gold 6248R
+
+One block of 1024 arguments can give a misleading time.
+On the first block between -706 and 706, version 0.18.3 took 3.9% longer than
+0.18.2.
+When we drew 63 more blocks it was faster on 58 of the 64.
+The median time per element fell by 3.7%.
+
+| Function | Arguments | 0.18.2 (ns) | 0.18.3 (ns) | Faster blocks out of 64 |
+|----------+-----------+-------------+-------------+-------------------------|
+| =exp= | -706 to 706 | 0.960 | 0.925 | 58 |
+| =exp= | -20 to 4 | 0.961 | 0.925 | 59 |
+| =exp= | -745 to -708.4 | 63.18 | 23.84 | 64 |
+| =expm1= | -0.02 to 0.02 | 1.487 | 1.278 | 51 |
+| =expm1= | 45 to 80 | 11.26 | 1.977 | 64 |
+
+Each row gives the median across blocks on one physical core.
+Each block ran in both library orders.
+We averaged the two medians of 1001 rounds before comparing the times.
+=benchmarks/results/v0.18.2_to_v0.18.3= contains the commands and the raw times,
+including the slower blocks.
+
+** Scalar and vector timings for versions 0.10.1 and 0.11.0
+
 The tables compare v0.10.1 with v0.11.0 on one core.
 The times are in nanoseconds per number, with the speedup in parentheses.
 They are medians of interleaved rounds through the C ABI, with 1024 arguments
@@ -155,26 +179,57 @@ The energy is =a * (a - 2)=.
 The force coefficient and Hessian must use the same =a=.
 A one-bit difference in =a= can change the line search.
 
-The header works in C99 and C++.
-It uses the range reduction, polynomial and subnormal rounding of Rust's
-=exp_certified=.
+The C99 and C++ header and Rust's =exp_certified= split the argument into a
+table index, a power of two and a remainder smaller than 0.011 in magnitude.
+They use the same degree-seven polynomial.
+For a normal result each kernel rounds the reduced significand with a margin of
+=2^-63= on either side.
+If the two roundings differ, it keeps the low part of the squared remainder and
+repeats the comparison with a margin of =2^-68=.
+A close call goes to a degree-twelve series with two binary64 words per term.
+
+For a subnormal result both kernels start with the compensated polynomial.
+They count units of =2^-1074= and use the sign of the residual at a midpoint.
+An exact tie goes to the even integer.
+Rounding the significand before scaling it can lose this sign.
+
+For arguments of magnitude at most =1/32=, =expm1_certified= can evaluate the
+series through degree ten directly.
+It retains two words through the cubic term.
+If the two roundings with a relative margin of =2^-66= disagree, or the vector
+also contains a larger argument, it uses the table.
+Subtracting one from the table value before adding the correction preserves the
+small remainder when the table value is one.
+For arguments of 45 and above, the subtracted unit weighs at most =2^-64= in the
+reduced significand.
+The scalar kernel first tries the exponential with twice its usual margin.
+If the roundings differ it keeps the subtraction below 80.
+There the unit weighs less than =2^-115= relative to the result.
+
 Compile with binary64 round-to-nearest-even, gradual underflow and no
 reassociation.
-Explicit fused products are part of the algorithm.
-The parity test compares both implementations at every reduction boundary and at
-irregular points in the range.
-Parity with the Rust kernel does not imply correct rounding of every
-exponential.
-The table gives measured errors.
+The kernels use explicit fused products.
+=scripts/certify/exp_oracle.py= compares scalar and slice results with MPFR
+rounded directly to binary64.
+It checks both sides of the table transitions, subnormal midpoints, the
+cancellation region and saved hard cases.
+Each digest covers input and result pairs in test order.
+The separate header test compares C with Rust.
+Matching bits on these inputs give evidence for the measured errors below.
+They do not establish correct rounding on every binary64 input.
 
 ** Measured scalar errors
 
-The table lists the largest error that a search found, in ULP.
-It is a measurement, not a proved bound.
+The table lists the largest observed error in units of the last place (ULP).
+The last column gives the acceptance threshold.
+For the two exponential kernels we repeated the search in version 0.18.3.
+We checked the eight closest calls in each of twelve intervals with MPFR.
+The largest errors were 0.4999999968 ULP for =exp= and 0.4999999997 ULP for
+=expm1=.
 
 =scripts/certify/sweep_hard_cases.c= draws binary64 numbers uniformly from the
 bit patterns of an interval, so every binade gets the same share.
-It draws 10^8 numbers from each of 225 intervals.
+It draws 10^8 to 10^9 numbers from each of 241 intervals.
 The intervals end where a kernel changes its algorithm.
 =hard_cases.json= keeps the worst inputs of each kernel.
 
@@ -185,7 +240,7 @@ They fail above the stated maximum.
 =tests/certified_hard_cases.rs= does the same with the inputs in =cargo test=.
 
 =sweep_statistics.c= searches the functions with two and three arguments.
-It draws 10^7 to 10^8 samples from each of 62 boxes.
+It draws 10^7 to 10^8 samples from each of 88 boxes.
 
 =statistics_oracles.py= computes further values of the functions in =statistics=
 with 256-bit =mpmath=.
@@ -199,8 +254,10 @@ duplication formula of the gamma function.
 |--------+-----------------+---------------+----------------|
 | =ln_certified=, =ln_reduced= | every positive number | 0.5001 | 0.501 |
 | =ln1p_certified= | above -1, from 2^-30 in magnitude | 0.5001 | 0.501 |
-| =exp_certified= | -745.13 to 709.78 | 0.5013 | 0.502 |
-| =expm1_certified= | -39 to 709.78 | 0.5013 | 0.502 |
+| =log2_certified= | every positive number | 0.5000 | 0.501 |
+| =log10_certified= | every positive number | 0.5001 | 0.501 |
+| =exp_certified= | -745.13 to 709.78 | 0.5000 | 0.502 |
+| =expm1_certified= | -39 to 709.78 | 0.5000 | 0.502 |
 | =atan_certified= | 2^-54 to 1e18 | 0.5002 | 0.501 |
 | =half_minus_atan_over_pi= | -1e18 to the largest number | 0.5003 | 0.501 |
 | =log1mexp= | 2^-1022 to 708 | 0.5013 | 0.502 |
@@ -239,6 +296,8 @@ duplication formula of the gamma function.
 | =normal_quantile_certified=, =normal_isf_certified= | every probability | 0.5076 | 0.508 |
 | =ln_beta_certified= | a and b every positive number | 0.5000 | 0.501 |
 | =beta_inc_certified= | a and b 2^-20 to 2^27 | 0.5010 | 0.501 |
+| =beta_quantile_certified= | a and b 2^-10 to 2^27 | 0.5004 | 0.501 |
+| =gamma_inc_certified= | a 2^-20 to 2^27 | 0.5011 | 0.502 |
 | =student_t_sf_certified=, =student_t_cdf_certified= | nu 2^-20 to 2^28 | 0.5002 | 0.501 |
 | =student_t_quantile_certified= | nu 2^-20 to 2^28 | 0.5019 | 0.502 |
 
@@ -265,7 +324,9 @@ The constants come from two places.
 =kernel_tables_derive.py= computes the logarithm table and the polynomials of
 =erf=, =phi1=, =phi2=, =sinpi=, =cospi=, =sinhc_pair= and =ln_gamma=.
 It also computes the nodes and the weights of the quadrature in =beta_inc=.
-It records their relative errors in =kernel_tables.json=.
+=gamma_inc= takes the same nodes and weights.
+The constants of the logarithms to the bases 2 and 10 come from it too.
+It records the relative errors in =kernel_tables.json=.
 =remez_certify.py= does the same for =exp=, =expm1= and =atan= in
 =certificates.json=.
 The rational function of =erfcx= has a relative error below 1.1e-18, and that of
@@ -296,6 +357,10 @@ call.
 | =ln_beta_certified= | a and b 8 to 1e6 | 125 | 44.5 | =--= | 68.6 |
 | =beta_inc_certified= | a and b 0.5 to 8 | 952 | =--= | =--= | 252 |
 | =beta_inc_certified= | a and b 8 to 1000 | 5062 | =--= | =--= | 277 |
+| =beta_quantile_certified= | a and b 0.5 to 8 | 2084 | =--= | =--= | 964 |
+| =beta_quantile_certified= | a and b 8 to 1000 | 9236 | =--= | =--= | 1642 |
+| =gamma_inc_certified= | a 0.5 to 8 | 1512 | =--= | =--= | 115 |
+| =gamma_inc_certified= | a 8 to 1000 | 2725 | =--= | =--= | 173 |
 | =student_t_sf_certified= | t 0 to 8, nu 1 to 30 | 1544 | =--= | =--= | 278 |
 | =student_t_sf_certified= | t 0 to 8, nu 30 to 1e4 | 4439 | =--= | =--= | 384 |
 | =student_t_quantile_certified= | p 0.001 to 0.999, nu 1 to 30 | 1065 | =--= | =--= | 1057 |
@@ -306,13 +371,17 @@ Their columns take =erfc(x / sqrt(2)) / 2=, and =exp(-x^2 / 2)= times a
 constant.
 For =ln_beta= the column of =libm= takes three values of =lgamma=.
 The arguments x of =beta_inc= lie between 0.01 and 0.99.
+Those of =gamma_inc= lie between a / 2 and 2 a.
+The probabilities of =beta_quantile= lie between 0.001 and 0.999.
+=statrs= takes =exp=, =log= and =pow= from glibc, of version 2.44 in the rows of
+=beta_quantile= and =gamma_inc=.
 
 Most of the other implementations take less time, and round more often.
 This table has the largest error in ULP at the reference values in
 =tests/data/statistics.tsv=.
-The rows of the beta function and of the Student t distribution take the values
-with parameters from 0.1 to 1e6 and a result of at least 1e-300, or 1e-6 for the
-logarithm:
+The rows of the beta function, of the incomplete gamma function and of the
+Student t distribution take the values with parameters from 0.1 to 1e6 and a
+result of at least 1e-300, or 1e-6 for the logarithm:
 
 | Function | =rgsafemath= | =libm= 0.2.16 | glibc 2.43 | =statrs= 0.19.1 |
 |----------+--------------+---------------+------------+-----------------|
@@ -322,6 +391,8 @@ logarithm:
 | =normal_isf_certified= | 0.50 | =--= | =--= | 2.37 |
 | =ln_beta_certified= | 0.50 | 7.4e4 | =--= | 1.9e5 |
 | =beta_inc_certified=, lower tail | 0.50 | =--= | =--= | 1.3e6 |
+| =beta_quantile_certified=, x | 0.50 | =--= | =--= | =--= |
+| =gamma_inc_certified=, lower tail | 0.50 | =--= | =--= | 7.0e15 |
 | =student_t_sf_certified= | 0.50 | =--= | =--= | 8.1e15 |
 | =student_t_quantile_certified= | 0.50 | =--= | =--= | =--= |
 
@@ -331,7 +402,9 @@ The density, and the tail in =libm= and glibc, lose digits to the rounding of
 The three logarithms of =ln_beta= cancel for large parameters.
 In =statrs= the largest error of the Student t distribution is at t = 1e160,
 where the square of t overflows.
-Its quantile has no figure, because it stops with a panic at some of these
+That of the incomplete gamma function is at x = 5e-324, where it returns 0.
+An infinite x, which it refuses, is left out for =statrs=.
+Both quantiles have no figure, because they stop with a panic at some of these
 values.
 
 * Polyglot API parity
@@ -380,9 +453,9 @@ A cell of =--= marks kernels not wrapped in Fortran.
   =gram_upper_f64_simd=, =gram_upper_ozaki_ii=, =u64_values_fit_f64=.
 - =rgsafemath_core::elem=: =ln_reduced=,
   =ln_certified=, =ln_certified_slice=, =ln_fast=, =ln_fast_slice=,
-  =ln1p_certified=, =exp_certified=, =exp_certified_slice=,
-  =expm1_certified=, =atan_certified=, =half_minus_atan_over_pi=,
-  =one_minus_sum=.
+  =ln1p_certified=, =log2_certified=, =log10_certified=, =exp_certified=,
+  =exp_certified_slice=, =expm1_certified=, =atan_certified=,
+  =half_minus_atan_over_pi=, =one_minus_sum=.
 - =rgsafemath_core::special=: =erfcx_certified= and =erfcx_certified_slice=.
   Its derivative: =erfcx_deriv_certified= and =erfcx_deriv_certified_slice=.
   From the value at hand: =erfcx_deriv= and =erfcx_deriv_slice=.
@@ -412,6 +485,8 @@ A cell of =--= marks kernels not wrapped in Fortran.
   =normal_pdf_certified=.
   Its inverses: =normal_quantile_certified= and =normal_isf_certified=.
   Beta function: =ln_beta_certified= and =beta_inc_certified=.
+  Its inverse: =beta_quantile_certified=.
+  Gamma function: =gamma_inc_certified=.
   Student t distribution: =student_t_sf_certified=, =student_t_cdf_certified=,
   =student_t_quantile_certified=.
 - =rgsafemath_core::simpson=: =simpson_weights_certified=, =simpson_sum_certified=.
@@ -658,12 +733,13 @@ Python returns a Python int, or an object array, plus the pass count.
 
 =output_lattice_pack_residues= packs channel-major uint8 residues.
 =output_lattice_mod_add_inplace= adds them modulo an odd lattice modulus.
+Both bytes must be below that modulus, as packed residues are.
 Modulus 256 is wrapping byte addition.
 =output_lattice_finalize_from_residues= rounds once, to nearest even.
 =rgsafemath_mpi_reduce_output_lattice_residues= reduces those bytes.
 The =MPI_Op= is commutative.
 The root rounds only after that reduction.
-Garner reconstruction stays inside the finalize step.
+Only that last step needs all residues of an output.
 
 =goal_cert_gp_posterior= returns outward-rounded Loewner intervals.
 The intervals cover the mean and the variance.

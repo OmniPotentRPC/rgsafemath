@@ -6,9 +6,10 @@
 //! Symmetric pencils `A x = lambda B x` (`B` SPD) are refined with an exact
 //! 159-bit triple-product superaccumulator, a symmetrically equilibrated
 //! bordered Newton step factored by Bunch-Kaufman `LDL^T`, and a posteriori
-//! Weyl and Kato-Temple bounds. The Weyl radius is
-//! `||r||_{B^{-1}} / sqrt(x^T B x)`. Kato-Temple replaces it only for a
-//! complete eigen-set whose Weyl disks are pairwise disjoint. Full-spectrum
+//! Weyl and Kato-Temple bounds. The Weyl radius is an upper bound of
+//! `||r||_{B^{-1}} / sqrt(x^T B x)`, see the module `radius`. Kato-Temple
+//! replaces it only for a complete eigen-set whose Weyl disks are pairwise
+//! disjoint. Full-spectrum
 //! Ogita-Aishima refinement and equilibrated SPD iterative refinement use the
 //! same factor and the single-rounding residual from
 //! [`crate::exact::gemm_exact_residual`].
@@ -27,6 +28,7 @@
 
 use crate::cert::decode_f64;
 use crate::eft::{fma_f64, unit_roundoff};
+use crate::environment::in_default;
 use crate::exact::{
     DenseResidualError, FULL_BASE, FULL_LIMBS, add_shifted, gemm_exact_residual, round_signed,
 };
@@ -34,8 +36,12 @@ use crate::siam::{blue_norm2, ldexp_f64, sqrt_f64};
 use alloc::{vec, vec::Vec};
 
 mod factor;
+mod radius;
+mod skew;
 
 use factor::{SpdFactor, factor_spd};
+use radius::Radii;
+pub(crate) use skew::{add_skew, is_symmetric};
 
 /// Limbs of the signed superaccumulator for a product of three binary64 values.
 ///
@@ -91,9 +97,14 @@ pub struct GevRefineReport {
     pub max_rel_residual: f64,
     /// Largest `|x_i^T B x_j - delta_ij|` on the returned basis.
     pub max_b_orth_err: f64,
-    /// Weyl bound `||r||_{B^{-1}} / sqrt(x^T B x)` for each column.
+    /// For each column a number that is proven to be no less than the distance between `lambda`
+    /// and the nearest eigenvalue: `||r||_{B^{-1}} / sqrt(x^T B x)` and all rounding errors.
+    ///
+    /// It is infinite if the residual overflows, or if there is no proof that `B` is positive
+    /// definite. For matrices that are not symmetric, it is about the eigenvalues of their
+    /// symmetric parts.
     pub weyl_eig_bounds: Vec<f64>,
-    /// Recentered Kato-Temple bound for each column. Falls back to the
+    /// Recentered Kato-Temple bound for each column, for the same distance. Falls back to the
     /// Weyl bound when the spectrum or exact Rayleigh center cannot be isolated.
     pub kato_temple_bounds: Vec<f64>,
     /// Every column meets `tol` and the normalization test.
@@ -531,12 +542,6 @@ fn solve_spd(
         x[i] = f.d[i] * y[i];
     }
     Ok(())
-}
-
-fn weyl_norm(f: &SpdFactor, residual: &[f64], y: &mut [f64]) -> Result<f64, ExactGevError> {
-    let n = f.d.len();
-    forward_scaled(f, residual, &mut y[..n])?;
-    Ok(blue_norm2(&y[..n]))
 }
 
 /// Floor binary exponent of a finite nonzero value, `floor(log2(|x|))`.
@@ -1164,7 +1169,7 @@ fn bk_solve(a: &[f64], pivots: &[Pivot], rhs: &[f64], y: &mut [f64]) -> Result<(
 
 /// Overlap `B` either as a dense SPD matrix or as `blkdiag(S11, S11)`.
 ///
-/// `Block2` never materializes the `n x n` matrix and never calls [`factor_spd`].
+/// `Block2` never materializes the `n x n` matrix. Its factor is that of `S11`.
 #[derive(Clone, Copy)]
 enum OverlapKind<'a> {
     Dense {
@@ -1173,8 +1178,7 @@ enum OverlapKind<'a> {
     },
     Block2 {
         s11: &'a [f64],
-        l11_cm: &'a [f64],
-        d_scale: &'a [f64],
+        factor: &'a SpdFactor,
         nb: usize,
     },
 }
@@ -1289,263 +1293,10 @@ fn prepare_scale(ws: &mut RefineWorkspace, overlap: OverlapKind<'_>) {
     ws.scale.clear();
     match overlap {
         OverlapKind::Dense { factor, .. } => ws.scale.extend_from_slice(&factor.d),
-        OverlapKind::Block2 { d_scale, .. } => {
-            ws.scale.extend_from_slice(d_scale);
-            ws.scale.extend_from_slice(d_scale);
+        OverlapKind::Block2 { factor, .. } => {
+            ws.scale.extend_from_slice(&factor.d);
+            ws.scale.extend_from_slice(&factor.d);
         }
-    }
-    ws.factor_delta = 0.0;
-}
-
-fn forward_scaled_cm(
-    l_cm: &[f64],
-    d: &[f64],
-    rhs: &[f64],
-    y: &mut [f64],
-    nb: usize,
-) -> Result<(), ExactGevError> {
-    for i in 0..nb {
-        let mut acc = [0_u64; FULL_LIMBS];
-        add_exact_prod(&mut acc, d[i], rhs[i], FULL_BASE);
-        for k in 0..i {
-            let lik = l_cm[k * nb + i];
-            if lik != 0.0 {
-                add_exact_prod(&mut acc, -lik, y[k], FULL_BASE);
-            }
-        }
-        let sum = round_signed(acc, FULL_BASE);
-        let lii = l_cm[i * nb + i];
-        if lii <= 0.0 || !lii.is_finite() || !sum.is_finite() {
-            return Err(ExactGevError::PivotBreakdown(i));
-        }
-        y[i] = sum / lii;
-    }
-    Ok(())
-}
-
-fn block2_forward(
-    l_cm: &[f64],
-    d: &[f64],
-    rhs: &[f64],
-    y: &mut [f64],
-    nb: usize,
-) -> Result<(), ExactGevError> {
-    let (y1, y2) = y.split_at_mut(nb);
-    forward_scaled_cm(l_cm, d, &rhs[..nb], y1, nb)?;
-    forward_scaled_cm(l_cm, d, &rhs[nb..nb * 2], y2, nb)?;
-    Ok(())
-}
-
-fn block2_scaled_forward_norm(
-    l_cm: &[f64],
-    d_scale: &[f64],
-    values: &[f64],
-    scaled: &mut [f64],
-    y: &mut [f64],
-    nb: usize,
-) -> Result<f64, ExactGevError> {
-    let n = nb * 2;
-    let mut max_e: Option<i32> = None;
-    for i in 0..n {
-        let di = d_scale[if i < nb { i } else { i - nb }];
-        if let (Some(ed), Some(ev)) = (ilogb_floor(di), ilogb_floor(values[i])) {
-            let e = ed.saturating_add(ev);
-            max_e = Some(max_e.map_or(e, |cur| cur.max(e)));
-        }
-    }
-    let Some(max_e) = max_e else {
-        return Ok(0.0);
-    };
-    for i in 0..n {
-        scaled[i] = ldexp_f64(values[i], -max_e);
-    }
-    block2_forward(l_cm, d_scale, &scaled[..n], &mut y[..n], nb)?;
-    let mant = blue_norm2(&y[..n]);
-    if !mant.is_finite() || mant == 0.0 {
-        return Ok(f64::INFINITY);
-    }
-    let norm = ldexp_f64(next_up(mant), max_e);
-    if norm == 0.0 {
-        Ok(f64::from_bits(1))
-    } else if !norm.is_finite() {
-        Ok(f64::INFINITY)
-    } else {
-        Ok(norm)
-    }
-}
-
-fn block2_residual_b_norm(
-    l_cm: &[f64],
-    d_scale: &[f64],
-    residual: &[f64],
-    scaled: &mut [f64],
-    y: &mut [f64],
-    nb: usize,
-) -> Result<f64, ExactGevError> {
-    let n = nb * 2;
-    if residual.iter().take(n).any(|value| !value.is_finite()) {
-        return Ok(f64::INFINITY);
-    }
-    let norm = block2_scaled_forward_norm(l_cm, d_scale, residual, scaled, y, nb)?;
-    for i in 0..n {
-        y[i] = residual_round_bound(residual[i]);
-    }
-    let mut max_e: Option<i32> = None;
-    for i in 0..n {
-        let di = d_scale[if i < nb { i } else { i - nb }];
-        if let (Some(ed), Some(ev)) = (ilogb_floor(di), ilogb_floor(y[i])) {
-            let e = ed.saturating_add(ev);
-            max_e = Some(max_e.map_or(e, |cur| cur.max(e)));
-        }
-    }
-    let margin = if let Some(max_e) = max_e {
-        for i in 0..n {
-            scaled[i] = ldexp_f64(y[i], -max_e);
-        }
-        block2_forward(l_cm, d_scale, scaled, y, nb)?;
-        let mant = blue_norm2(&y[..n]);
-        if !mant.is_finite() || mant == 0.0 {
-            f64::INFINITY
-        } else {
-            let lifted = ldexp_f64(next_up(mant), max_e);
-            if lifted == 0.0 {
-                f64::from_bits(1)
-            } else if !lifted.is_finite() {
-                f64::INFINITY
-            } else {
-                lifted
-            }
-        }
-    } else {
-        0.0
-    };
-    if !norm.is_finite() || !margin.is_finite() {
-        return Ok(f64::INFINITY);
-    }
-    Ok(add_up(norm, margin))
-}
-
-fn chol_factor_entry(
-    di: f64,
-    sij: f64,
-    dj: f64,
-    l_cm: &[f64],
-    i: usize,
-    j: usize,
-    nb: usize,
-) -> f64 {
-    let mut acc = [0_u64; TRIPLE_LIMBS];
-    add_exact_triple(&mut acc, di, sij, dj);
-    for k in 0..=j {
-        let lik = l_cm[k * nb + i];
-        let ljk = l_cm[k * nb + j];
-        if lik != 0.0 && ljk != 0.0 {
-            add_exact_prod(&mut acc, -lik, ljk, TRIPLE_BASE);
-        }
-    }
-    round_signed(acc, TRIPLE_BASE)
-}
-
-/// Relative residual of `D S D - L L^T` on the `nb x nb` factor, once per call.
-fn block2_factor_delta(s11: &[f64], l_cm: &[f64], d: &[f64], nb: usize) -> f64 {
-    if nb == 0 {
-        return 0.0;
-    }
-    let mut num = 0.0_f64;
-    let mut den = 0.0_f64;
-    for j in 0..nb {
-        for i in j..nb {
-            let sij = s11[i * nb + j];
-            let resid = chol_factor_entry(d[i], sij, d[j], l_cm, i, j, nb);
-            if !resid.is_finite() {
-                return f64::INFINITY;
-            }
-            num = num.max(resid.abs());
-            let scale = d[i].abs() * sij.abs() * d[j].abs();
-            if !scale.is_finite() {
-                return f64::INFINITY;
-            }
-            den = den.max(scale);
-            if i != j {
-                let sji = s11[j * nb + i];
-                if sji.to_bits() != sij.to_bits() {
-                    let resid_u = chol_factor_entry(d[i], sji, d[j], l_cm, i, j, nb);
-                    if !resid_u.is_finite() {
-                        return f64::INFINITY;
-                    }
-                    num = num.max(resid_u.abs());
-                    let scale_u = d[i].abs() * sji.abs() * d[j].abs();
-                    if !scale_u.is_finite() {
-                        return f64::INFINITY;
-                    }
-                    den = den.max(scale_u);
-                }
-            }
-        }
-    }
-    if num == 0.0 {
-        return 0.0;
-    }
-    if den == 0.0 || !den.is_finite() {
-        return f64::INFINITY;
-    }
-    let rel = (num / den) * (nb as f64);
-    if !rel.is_finite() {
-        f64::INFINITY
-    } else {
-        next_up(rel)
-    }
-}
-
-fn apply_weyl(norm: f64, xbx: f64, delta_rel: f64) -> f64 {
-    let base = certified_weyl(norm, xbx);
-    if !(delta_rel > 0.0) || !base.is_finite() {
-        return if delta_rel.is_finite() {
-            base
-        } else {
-            f64::INFINITY
-        };
-    }
-    if base == 0.0 {
-        return 0.0;
-    }
-    mul_up(base, add_up(1.0, delta_rel))
-}
-
-fn overlap_weyl_probe(
-    overlap: OverlapKind<'_>,
-    residual: &[f64],
-    y: &mut [f64],
-    n: usize,
-) -> Result<f64, ExactGevError> {
-    match overlap {
-        OverlapKind::Dense { factor, .. } => weyl_norm(factor, residual, y),
-        OverlapKind::Block2 {
-            l11_cm,
-            d_scale,
-            nb,
-            ..
-        } => {
-            block2_forward(l11_cm, d_scale, residual, &mut y[..n], nb)?;
-            Ok(blue_norm2(&y[..n]))
-        }
-    }
-}
-
-fn overlap_residual_norm(
-    overlap: OverlapKind<'_>,
-    residual: &[f64],
-    scaled: &mut [f64],
-    y: &mut [f64],
-) -> Result<f64, ExactGevError> {
-    match overlap {
-        OverlapKind::Dense { factor, .. } => residual_b_norm(factor, residual, scaled, y),
-        OverlapKind::Block2 {
-            l11_cm,
-            d_scale,
-            nb,
-            ..
-        } => block2_residual_b_norm(l11_cm, d_scale, residual, scaled, y, nb),
     }
 }
 
@@ -1851,141 +1602,6 @@ fn abs_diff_down(a: f64, b: f64) -> f64 {
     if lo < 0.0 { 0.0 } else { lo }
 }
 
-/// Upper bound on `||r||_{B^{-1}} / sqrt(x^T B x)`.
-///
-/// `residual_norm` is a computed B-norm. One `next_up` covers a 1 ulp low
-/// evaluation. `xbx` is the single rounding of the exact quadratic form, so
-/// `next_down` is a lower bound on that form and on its square root.
-fn certified_weyl(residual_norm: f64, xbx: f64) -> f64 {
-    if !(residual_norm.is_finite() && xbx.is_finite()) {
-        return f64::INFINITY;
-    }
-    if residual_norm == 0.0 {
-        return 0.0;
-    }
-    if !(xbx > 0.0) {
-        return f64::INFINITY;
-    }
-    let xbx_lo = next_down(xbx);
-    if !(xbx_lo > 0.0) {
-        return f64::INFINITY;
-    }
-    let scale = sqrt_f64(xbx_lo);
-    if !(scale.is_finite() && scale > 0.0) {
-        return f64::INFINITY;
-    }
-    let scale_lo = next_down(scale);
-    if !(scale_lo > 0.0) {
-        return f64::INFINITY;
-    }
-    div_up(next_up(residual_norm), scale_lo)
-}
-
-/// Half an ulp of a normal value, or one subnormal ulp when that half underflows.
-///
-/// `round_signed` leaves the exact residual entry at most this far from the
-/// returned `f64`. A zero result still allows a nonzero exact entry below
-/// the smallest normal half-ulp.
-fn residual_round_bound(x: f64) -> f64 {
-    if !x.is_finite() {
-        return f64::INFINITY;
-    }
-    match ilogb_floor(x) {
-        Some(exp) if exp >= -1022 => ldexp_f64(1.0, exp - 53),
-        _ => f64::from_bits(1),
-    }
-}
-
-fn scaled_forward_norm(
-    f: &SpdFactor,
-    values: &[f64],
-    scaled: &mut [f64],
-    y: &mut [f64],
-) -> Result<f64, ExactGevError> {
-    let n = f.d.len();
-    let mut max_e: Option<i32> = None;
-    for i in 0..n {
-        if let (Some(ed), Some(ev)) = (ilogb_floor(f.d[i]), ilogb_floor(values[i])) {
-            let e = ed.saturating_add(ev);
-            max_e = Some(max_e.map_or(e, |m| m.max(e)));
-        }
-    }
-    let Some(max_e) = max_e else {
-        return Ok(0.0);
-    };
-    for i in 0..n {
-        scaled[i] = ldexp_f64(values[i], -max_e);
-    }
-    forward_scaled(f, &scaled[..n], &mut y[..n])?;
-    let mant = blue_norm2(&y[..n]);
-    if !mant.is_finite() || mant == 0.0 {
-        return Ok(f64::INFINITY);
-    }
-    let norm = ldexp_f64(next_up(mant), max_e);
-    if norm == 0.0 {
-        Ok(f64::from_bits(1))
-    } else if !norm.is_finite() {
-        Ok(f64::INFINITY)
-    } else {
-        Ok(norm)
-    }
-}
-
-/// `||L^{-1} D r||_2` with the residual scaled so `D r` does not flush.
-///
-/// The returned value is at least the norm of the rounded residual plus the
-/// norm of a componentwise half-ulp margin, so rounding `r` cannot pull a
-/// sharp Weyl radius below the gap. A non-finite entry means the exact
-/// residual overflowed binary64. Its magnitude is gone, and treating that
-/// entry as zero would certify a huge gap as a tiny radius.
-fn residual_b_norm(
-    f: &SpdFactor,
-    residual: &[f64],
-    scaled: &mut [f64],
-    y: &mut [f64],
-) -> Result<f64, ExactGevError> {
-    let n = f.d.len();
-    if residual.iter().take(n).any(|v| !v.is_finite()) {
-        return Ok(f64::INFINITY);
-    }
-    let norm = scaled_forward_norm(f, residual, scaled, y)?;
-    for i in 0..n {
-        y[i] = residual_round_bound(residual[i]);
-    }
-    let mut max_e: Option<i32> = None;
-    for i in 0..n {
-        if let (Some(ed), Some(ev)) = (ilogb_floor(f.d[i]), ilogb_floor(y[i])) {
-            let e = ed.saturating_add(ev);
-            max_e = Some(max_e.map_or(e, |m| m.max(e)));
-        }
-    }
-    let margin = if let Some(max_e) = max_e {
-        for i in 0..n {
-            scaled[i] = ldexp_f64(y[i], -max_e);
-        }
-        forward_scaled(f, scaled, y)?;
-        let mant = blue_norm2(y);
-        if !mant.is_finite() || mant == 0.0 {
-            f64::INFINITY
-        } else {
-            let lifted = ldexp_f64(next_up(mant), max_e);
-            if lifted == 0.0 {
-                f64::from_bits(1)
-            } else if !lifted.is_finite() {
-                f64::INFINITY
-            } else {
-                lifted
-            }
-        }
-    } else {
-        0.0
-    };
-    if !norm.is_finite() || !margin.is_finite() {
-        return Ok(f64::INFINITY);
-    }
-    Ok(add_up(norm, margin))
-}
-
 /// Upper bound on |x^T A x / x^T B x - center| from the rounded forms.
 /// Both quadratic forms have each been accumulated exactly and rounded once.
 /// Use fused endpoint differences to avoid cancellation in a ratio minus center.
@@ -2095,14 +1711,11 @@ struct RefineWorkspace {
     /// trailing axpy does not allocate.
     l1_panel: Vec<f64>,
     l2_panel: Vec<f64>,
-    /// Equilibration diagonal, length `n`. Block-2 stores `d_scale` twice.
+    /// Equilibration diagonal, length `n`. Block-2 stores the one of its block twice.
     scale: Vec<f64>,
     /// The bordered factor in `jac` matches `lam_factored`.
     jac_valid: bool,
     lam_factored: f64,
-    /// Relative Cholesky residual of a caller-supplied block factor. Zero
-    /// leaves the dense Weyl certificate unchanged.
-    factor_delta: f64,
 }
 
 impl RefineWorkspace {
@@ -2132,7 +1745,6 @@ impl RefineWorkspace {
             scale: vec![0.0; n],
             jac_valid: false,
             lam_factored: 0.0,
-            factor_delta: 0.0,
         })
     }
 }
@@ -2399,7 +2011,10 @@ fn finish_report(
     let mut max_rel = 0.0_f64;
     let mut converged = true;
     let limit = normalization_tol();
-    let delta = ws.factor_delta;
+    let radii = match overlap {
+        OverlapKind::Dense { b, factor } => Radii::new(a, n, b, factor),
+        OverlapKind::Block2 { s11, factor, .. } => Radii::new(a, n, s11, factor),
+    };
     for k in 0..m {
         load_column(ws, x_cm, k, n);
         let (lam, xax, xbx) = rayleigh_forms(a, overlap, &ws.column, n)?;
@@ -2408,8 +2023,7 @@ fn finish_report(
             rayleigh_shift[k] = rayleigh_shift_bound(lam, xax, xbx);
         }
         let view = measure_column(a, overlap, ws, lam, n);
-        let norm = overlap_residual_norm(overlap, &ws.residual, &mut ws.dr, &mut ws.y)?;
-        weyl[k] = apply_weyl(norm, xbx, delta);
+        weyl[k] = radii.radius(&ws.column, lam, [&ws.residual, &ws.lost], xbx);
         max_rel = max_rel.max(view.rel);
         if !converged_metric(view, tol, limit) {
             converged = false;
@@ -2449,7 +2063,6 @@ fn refine_column(
         let (lam, _, _) = rayleigh_forms(a, overlap, &ws.column, n)?;
         *lambda = lam;
         let view = measure_column(a, overlap, ws, lam, n);
-        let _ = overlap_weyl_probe(overlap, &ws.residual, &mut ws.y, n)?;
         if converged_metric(view, tol, limit) {
             return Ok(iters);
         }
@@ -2480,8 +2093,10 @@ pub fn sym_gev_exact_residual(
         for (j, slot) in column.iter_mut().enumerate() {
             *slot = x[j * m + k];
         }
-        residual_into(a, b, &column, lambda[k], n, |i, acc| {
-            entry[i] = round_signed(*acc, TRIPLE_BASE);
+        in_default(|| {
+            residual_into(a, b, &column, lambda[k], n, |i, acc| {
+                entry[i] = round_signed(*acc, TRIPLE_BASE);
+            });
         });
         for (i, value) in entry.iter().enumerate() {
             r_out[i * m + k] = *value;
@@ -2504,9 +2119,12 @@ pub fn sym_gev_exact_residual_colmajor(
     check_pair(a, b, n)?;
     checked_residual_buffers(x_cm, lambda, r_cm_out, n, m)?;
     for k in 0..m {
-        let start = k * n;
-        residual_into(a, b, &x_cm[start..start + n], lambda[k], n, |i, acc| {
-            r_cm_out[start + i] = round_signed(*acc, TRIPLE_BASE);
+        let column = k * n..(k + 1) * n;
+        let (x, r) = (&x_cm[column.clone()], &mut r_cm_out[column]);
+        in_default(|| {
+            residual_into(a, b, x, lambda[k], n, |i, acc| {
+                r[i] = round_signed(*acc, TRIPLE_BASE);
+            });
         });
     }
     Ok(())
@@ -2530,9 +2148,8 @@ pub fn sym_gev_exact_rayleigh(
     if !all_finite(x) {
         return Err(ExactGevError::NonFinite);
     }
-    let xax = accum_quad(a, x, n);
-    let xbx = accum_quad(b, x, n);
-    let lambda = rayleigh_quotient(xax, xbx)?;
+    let [xax, xbx] = in_default(|| [a, b].map(|mat| accum_quad(mat, x, n)));
+    let lambda = in_default(|| rayleigh_quotient(xax, xbx))?;
     Ok((
         lambda,
         round_signed(xax, TRIPLE_BASE),
@@ -2549,41 +2166,43 @@ pub fn sym_gev_b_orthonormalize_colmajor(
     n: usize,
     m: usize,
 ) -> Result<f64, ExactGevError> {
-    let nn = square_len(n)?;
-    if b.len() != nn {
-        return Err(ExactGevError::Shape);
-    }
-    let nm = n.checked_mul(m).ok_or(ExactGevError::Shape)?;
-    if x_cm.len() != nm {
-        return Err(ExactGevError::Shape);
-    }
-    if !all_finite(b) || !all_finite(x_cm) {
-        return Err(ExactGevError::NonFinite);
-    }
-    if m == 0 {
-        return Ok(0.0);
-    }
-    if n == 0 {
-        return Err(ExactGevError::NonPositiveOverlap);
-    }
-    for j in 0..m {
-        scale_to_unit_exp(&mut x_cm[j * n..(j + 1) * n]);
-        for _pass in 0..2 {
-            for i in 0..j {
-                let p = bilinear(b, &x_cm[i * n..(i + 1) * n], &x_cm[j * n..(j + 1) * n], n);
-                let (left, right) = x_cm.split_at_mut(j * n);
-                let xi = &left[i * n..(i + 1) * n];
-                let xj = &mut right[..n];
-                for row in 0..n {
-                    xj[row] -= p * xi[row];
+    in_default(|| {
+        let nn = square_len(n)?;
+        if b.len() != nn {
+            return Err(ExactGevError::Shape);
+        }
+        let nm = n.checked_mul(m).ok_or(ExactGevError::Shape)?;
+        if x_cm.len() != nm {
+            return Err(ExactGevError::Shape);
+        }
+        if !all_finite(b) || !all_finite(x_cm) {
+            return Err(ExactGevError::NonFinite);
+        }
+        if m == 0 {
+            return Ok(0.0);
+        }
+        if n == 0 {
+            return Err(ExactGevError::NonPositiveOverlap);
+        }
+        for j in 0..m {
+            scale_to_unit_exp(&mut x_cm[j * n..(j + 1) * n]);
+            for _pass in 0..2 {
+                for i in 0..j {
+                    let p = bilinear(b, &x_cm[i * n..(i + 1) * n], &x_cm[j * n..(j + 1) * n], n);
+                    let (left, right) = x_cm.split_at_mut(j * n);
+                    let xi = &left[i * n..(i + 1) * n];
+                    let xj = &mut right[..n];
+                    for row in 0..n {
+                        xj[row] -= p * xi[row];
+                    }
                 }
             }
+            let overlap = accum_quad(b, &x_cm[j * n..(j + 1) * n], n);
+            normalize_by_overlap(&mut x_cm[j * n..(j + 1) * n], overlap)
+                .map_err(|_| ExactGevError::PivotBreakdown(j))?;
         }
-        let overlap = accum_quad(b, &x_cm[j * n..(j + 1) * n], n);
-        normalize_by_overlap(&mut x_cm[j * n..(j + 1) * n], overlap)
-            .map_err(|_| ExactGevError::PivotBreakdown(j))?;
-    }
-    Ok(column_gram_err(b, x_cm, n, m))
+        Ok(column_gram_err(b, x_cm, n, m))
+    })
 }
 
 /// Column-major symmetric definite subset refinement.
@@ -2598,36 +2217,38 @@ pub fn sym_gev_subset_refine_colmajor(
     max_iters: usize,
     tol: f64,
 ) -> Result<GevRefineReport, ExactGevError> {
-    check_pair(a, b, n)?;
-    check_tol(tol)?;
-    checked_columns(x_cm, lambda, n, m)?;
-    if m == 0 {
-        return Ok(empty_report());
-    }
-    if n == 0 {
-        return Err(ExactGevError::NonPositiveOverlap);
-    }
-    let factor = factor_spd(b, n)?;
-    let mut ws = RefineWorkspace::new(n)?;
-    let kind = OverlapKind::Dense { b, factor: &factor };
-    prepare_scale(&mut ws, kind);
-    let mut iters_used = 0_usize;
-    if max_iters > 0 {
-        for k in 0..m {
-            load_column(&mut ws, x_cm, k, n);
-            let used = refine_column(a, kind, &mut ws, &mut lambda[k], n, max_iters, tol)?;
-            iters_used = iters_used.max(used);
-            store_column(&ws, x_cm, k, n);
+    in_default(|| {
+        check_pair(a, b, n)?;
+        check_tol(tol)?;
+        checked_columns(x_cm, lambda, n, m)?;
+        if m == 0 {
+            return Ok(empty_report());
         }
-    }
-    let orth_err = if m > 1 && max_iters > 0 {
-        sym_gev_b_orthonormalize_colmajor(b, x_cm, n, m)?
-    } else {
-        column_gram_err(b, x_cm, n, m)
-    };
-    finish_report(
-        a, kind, x_cm, lambda, n, m, iters_used, orth_err, tol, &mut ws,
-    )
+        if n == 0 {
+            return Err(ExactGevError::NonPositiveOverlap);
+        }
+        let factor = factor_spd(b, n)?;
+        let mut ws = RefineWorkspace::new(n)?;
+        let kind = OverlapKind::Dense { b, factor: &factor };
+        prepare_scale(&mut ws, kind);
+        let mut iters_used = 0_usize;
+        if max_iters > 0 {
+            for k in 0..m {
+                load_column(&mut ws, x_cm, k, n);
+                let used = refine_column(a, kind, &mut ws, &mut lambda[k], n, max_iters, tol)?;
+                iters_used = iters_used.max(used);
+                store_column(&ws, x_cm, k, n);
+            }
+        }
+        let orth_err = if m > 1 && max_iters > 0 {
+            sym_gev_b_orthonormalize_colmajor(b, x_cm, n, m)?
+        } else {
+            column_gram_err(b, x_cm, n, m)
+        };
+        finish_report(
+            a, kind, x_cm, lambda, n, m, iters_used, orth_err, tol, &mut ws,
+        )
+    })
 }
 
 /// Column-major subset refinement for `B = blkdiag(S11, S11)`.
@@ -2649,54 +2270,71 @@ pub fn sym_gev_subset_refine_block2_colmajor(
     max_iters: usize,
     tol: f64,
 ) -> Result<GevRefineReport, ExactGevError> {
-    let n = nb.checked_mul(2).ok_or(ExactGevError::Shape)?;
-    let nn = square_len(n)?;
-    let nb2 = square_len(nb)?;
-    if a.len() != nn || s11.len() != nb2 || l11_cm.len() != nb2 || d_scale.len() != nb {
-        return Err(ExactGevError::Shape);
-    }
-    checked_columns(x_cm, lambda, n, m)?;
-    check_tol(tol)?;
-    if !all_finite(a) || !all_finite(s11) || !lower_cm_finite(l11_cm, nb) || !all_finite(d_scale) {
-        return Err(ExactGevError::NonFinite);
-    }
-    for &di in d_scale {
-        if di <= 0.0 {
-            return Err(ExactGevError::NonPositiveOverlap);
+    in_default(|| {
+        let n = nb.checked_mul(2).ok_or(ExactGevError::Shape)?;
+        let nn = square_len(n)?;
+        let nb2 = square_len(nb)?;
+        if a.len() != nn || s11.len() != nb2 || l11_cm.len() != nb2 || d_scale.len() != nb {
+            return Err(ExactGevError::Shape);
         }
-    }
-    if m == 0 {
-        return Ok(empty_report());
-    }
-    if nb == 0 {
-        return Err(ExactGevError::Shape);
-    }
-    let mut ws = RefineWorkspace::new(n)?;
-    let kind = OverlapKind::Block2 {
-        s11,
-        l11_cm,
-        d_scale,
-        nb,
-    };
-    prepare_scale(&mut ws, kind);
-    ws.factor_delta = block2_factor_delta(s11, l11_cm, d_scale, nb);
-    let mut iters_used = 0_usize;
-    if max_iters > 0 {
-        for k in 0..m {
-            load_column(&mut ws, x_cm, k, n);
-            let used = refine_column(a, kind, &mut ws, &mut lambda[k], n, max_iters, tol)?;
-            iters_used = iters_used.max(used);
-            store_column(&ws, x_cm, k, n);
+        checked_columns(x_cm, lambda, n, m)?;
+        check_tol(tol)?;
+        if !all_finite(a)
+            || !all_finite(s11)
+            || !lower_cm_finite(l11_cm, nb)
+            || !all_finite(d_scale)
+        {
+            return Err(ExactGevError::NonFinite);
         }
-    }
-    let orth_err = if m > 1 && max_iters > 0 {
-        b_orthonormalize_overlap(kind, x_cm, n, m)?
-    } else {
-        column_gram_err_overlap(kind, x_cm, n, m)
-    };
-    finish_report(
-        a, kind, x_cm, lambda, n, m, iters_used, orth_err, tol, &mut ws,
-    )
+        for &di in d_scale {
+            if di <= 0.0 {
+                return Err(ExactGevError::NonPositiveOverlap);
+            }
+        }
+        if m == 0 {
+            return Ok(empty_report());
+        }
+        if nb == 0 {
+            return Err(ExactGevError::Shape);
+        }
+        let mut l = vec![0.0; nb2];
+        for i in 0..nb {
+            for j in 0..=i {
+                l[i * nb + j] = l11_cm[j * nb + i];
+            }
+            if l[i * nb + i] <= 0.0 {
+                return Err(ExactGevError::PivotBreakdown(i));
+            }
+        }
+        let factor = SpdFactor {
+            d: d_scale.to_vec(),
+            l,
+        };
+        let mut ws = RefineWorkspace::new(n)?;
+        let kind = OverlapKind::Block2 {
+            s11,
+            factor: &factor,
+            nb,
+        };
+        prepare_scale(&mut ws, kind);
+        let mut iters_used = 0_usize;
+        if max_iters > 0 {
+            for k in 0..m {
+                load_column(&mut ws, x_cm, k, n);
+                let used = refine_column(a, kind, &mut ws, &mut lambda[k], n, max_iters, tol)?;
+                iters_used = iters_used.max(used);
+                store_column(&ws, x_cm, k, n);
+            }
+        }
+        let orth_err = if m > 1 && max_iters > 0 {
+            b_orthonormalize_overlap(kind, x_cm, n, m)?
+        } else {
+            column_gram_err_overlap(kind, x_cm, n, m)
+        };
+        finish_report(
+            a, kind, x_cm, lambda, n, m, iters_used, orth_err, tol, &mut ws,
+        )
+    })
 }
 
 /// Row-major wrapper around [`sym_gev_subset_refine_colmajor`].
@@ -2798,7 +2436,6 @@ fn all_columns_converged(
         let (lam, _, _) = rayleigh_forms(a, overlap, &ws.column, n)?;
         lambda[k] = lam;
         let view = measure_column(a, overlap, ws, lam, n);
-        let _ = overlap_weyl_probe(overlap, &ws.residual, &mut ws.y, n)?;
         if !converged_metric(view, tol, limit) {
             return Ok(false);
         }
@@ -2817,45 +2454,47 @@ pub fn ogita_aishima_sygev_refine_colmajor(
     max_iters: usize,
     tol: f64,
 ) -> Result<GevRefineReport, ExactGevError> {
-    check_pair(a, b, n)?;
-    check_tol(tol)?;
-    checked_columns(x_cm, lambda, n, n)?;
-    if n == 0 {
-        return Ok(empty_report());
-    }
-    let factor = factor_spd(b, n)?;
-    let mut ws = RefineWorkspace::new(n)?;
-    let kind = OverlapKind::Dense { b, factor: &factor };
-    prepare_scale(&mut ws, kind);
-    let mut iters = 0_usize;
-    for _ in 0..max_iters {
-        for k in 0..n {
-            load_column(&mut ws, x_cm, k, n);
-            let overlap = accum_quad(b, &ws.column, n);
-            normalize_by_overlap(&mut ws.column, overlap)?;
-            store_column(&ws, x_cm, k, n);
+    in_default(|| {
+        check_pair(a, b, n)?;
+        check_tol(tol)?;
+        checked_columns(x_cm, lambda, n, n)?;
+        if n == 0 {
+            return Ok(empty_report());
         }
-        let (s, r) = projected_grams(a, b, x_cm, n)?;
-        let mut overlap = vec![0.0_f64; n];
-        for k in 0..n {
-            load_column(&mut ws, x_cm, k, n);
-            let (lam, _, xbx) = sym_gev_exact_rayleigh(a, b, &ws.column, n)?;
-            lambda[k] = lam;
-            overlap[k] = xbx;
+        let factor = factor_spd(b, n)?;
+        let mut ws = RefineWorkspace::new(n)?;
+        let kind = OverlapKind::Dense { b, factor: &factor };
+        prepare_scale(&mut ws, kind);
+        let mut iters = 0_usize;
+        for _ in 0..max_iters {
+            for k in 0..n {
+                load_column(&mut ws, x_cm, k, n);
+                let overlap = accum_quad(b, &ws.column, n);
+                normalize_by_overlap(&mut ws.column, overlap)?;
+                store_column(&ws, x_cm, k, n);
+            }
+            let (s, r) = projected_grams(a, b, x_cm, n)?;
+            let mut overlap = vec![0.0_f64; n];
+            for k in 0..n {
+                load_column(&mut ws, x_cm, k, n);
+                let (lam, _, xbx) = sym_gev_exact_rayleigh(a, b, &ws.column, n)?;
+                lambda[k] = lam;
+                overlap[k] = xbx;
+            }
+            let mut correction = vec![0.0_f64; n * n];
+            ogita_correction(&s, &r, lambda, &overlap, n, &mut correction);
+            apply_right_update(x_cm, &correction, n);
+            if !all_finite(x_cm) || !all_finite(lambda) {
+                return Err(ExactGevError::NonFinite);
+            }
+            iters += 1;
+            if all_columns_converged(a, kind, x_cm, lambda, n, tol, &mut ws)? {
+                break;
+            }
         }
-        let mut correction = vec![0.0_f64; n * n];
-        ogita_correction(&s, &r, lambda, &overlap, n, &mut correction);
-        apply_right_update(x_cm, &correction, n);
-        if !all_finite(x_cm) || !all_finite(lambda) {
-            return Err(ExactGevError::NonFinite);
-        }
-        iters += 1;
-        if all_columns_converged(a, kind, x_cm, lambda, n, tol, &mut ws)? {
-            break;
-        }
-    }
-    let orth_err = column_gram_err(b, x_cm, n, n);
-    finish_report(a, kind, x_cm, lambda, n, n, iters, orth_err, tol, &mut ws)
+        let orth_err = column_gram_err(b, x_cm, n, n);
+        finish_report(a, kind, x_cm, lambda, n, n, iters, orth_err, tol, &mut ws)
+    })
 }
 
 /// Row-major wrapper around [`ogita_aishima_sygev_refine_colmajor`].
@@ -3023,64 +2662,60 @@ pub fn spd_solve_refine_colmajor(
     max_iters: usize,
     tol: f64,
 ) -> Result<(usize, f64), ExactGevError> {
-    check_pair(a, a, n)?;
-    check_tol(tol)?;
-    let nm = n.checked_mul(nrhs).ok_or(ExactGevError::Shape)?;
-    if b_cm.len() != nm || x_cm.len() != nm {
-        return Err(ExactGevError::Shape);
-    }
-    if !all_finite(b_cm) || !all_finite(x_cm) {
-        return Err(ExactGevError::NonFinite);
-    }
-    if n == 0 || nrhs == 0 {
-        return Ok((0, 0.0));
-    }
-    let factor = factor_spd(a, n)?;
-    let mut is_sym = true;
-    'sym: for i in 0..n {
-        for j in (i + 1)..n {
-            if a[i * n + j].to_bits() != a[j * n + i].to_bits() {
-                is_sym = false;
-                break 'sym;
-            }
+    in_default(|| {
+        check_pair(a, a, n)?;
+        check_tol(tol)?;
+        let nm = n.checked_mul(nrhs).ok_or(ExactGevError::Shape)?;
+        if b_cm.len() != nm || x_cm.len() != nm {
+            return Err(ExactGevError::Shape);
         }
-    }
-    let a_t_buf;
-    let a_t: &[f64] = if is_sym {
-        a
-    } else {
-        let mut t = vec![0.0_f64; n * n];
-        for i in 0..n {
-            for j in 0..n {
-                t[j * n + i] = a[i * n + j];
-            }
+        if !all_finite(b_cm) || !all_finite(x_cm) {
+            return Err(ExactGevError::NonFinite);
         }
-        a_t_buf = t;
-        &a_t_buf
-    };
-    let mut residuals_cm = vec![0.0_f64; nm];
-    let mut dx = vec![0.0_f64; n];
-    let mut y = vec![0.0_f64; n];
-    for col in 0..nrhs {
-        let start = col * n;
-        solve_spd(
-            &factor,
-            &b_cm[start..start + n],
-            &mut x_cm[start..start + n],
-            &mut y,
-        )?;
-    }
-    let mut backward = spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
-    let mut iters = 0_usize;
-    while iters < max_iters && !(backward <= tol) {
-        refine_spd_columns_from_residuals(x_cm, &residuals_cm, &factor, n, nrhs, &mut dx, &mut y)?;
-        iters += 1;
-        backward = spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
-    }
-    if !backward.is_finite() {
-        return Err(ExactGevError::NonFinite);
-    }
-    Ok((iters, backward))
+        if n == 0 || nrhs == 0 {
+            return Ok((0, 0.0));
+        }
+        let factor = factor_spd(a, n)?;
+        let a_t_buf;
+        let a_t: &[f64] = if is_symmetric(a, n) {
+            a
+        } else {
+            a_t_buf = col_major_to_row(a, n, n);
+            &a_t_buf
+        };
+        let mut residuals_cm = vec![0.0_f64; nm];
+        let mut dx = vec![0.0_f64; n];
+        let mut y = vec![0.0_f64; n];
+        for col in 0..nrhs {
+            let start = col * n;
+            solve_spd(
+                &factor,
+                &b_cm[start..start + n],
+                &mut x_cm[start..start + n],
+                &mut y,
+            )?;
+        }
+        let mut backward =
+            spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
+        let mut iters = 0_usize;
+        while iters < max_iters && !(backward <= tol) {
+            refine_spd_columns_from_residuals(
+                x_cm,
+                &residuals_cm,
+                &factor,
+                n,
+                nrhs,
+                &mut dx,
+                &mut y,
+            )?;
+            iters += 1;
+            backward = spd_residual_and_backward(a, a_t, b_cm, x_cm, n, nrhs, &mut residuals_cm)?;
+        }
+        if !backward.is_finite() {
+            return Err(ExactGevError::NonFinite);
+        }
+        Ok((iters, backward))
+    })
 }
 
 /// Row-major wrapper around [`spd_solve_refine_colmajor`].

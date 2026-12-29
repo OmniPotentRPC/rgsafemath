@@ -8,6 +8,8 @@
 //! repairs a root that lands on an integer boundary. A toward-zero mode exists for
 //! tests of the tie. It is not the default.
 
+use crate::environment::in_default;
+
 use super::Binary128;
 use super::round::{
     CANON_NAN, Class, EMAX, EMIN, RoundMode, classify, inf, max_finite, pack_normal, round_mag,
@@ -413,7 +415,7 @@ fn sqrt_finite(mut lsb_exp: i32, mut sig: u128, mode: RoundMode) -> Binary128 {
     }
     // `sig` has 113 bits, plus at most one bit from the odd shift.
     // The scaled root has its round bit at bit 14, and `round_mag` reads it there.
-    let (root, sticky) = super::sqrt_td::sqrt_scaled(sig);
+    let (root, sticky) = in_default(|| super::sqrt_td::sqrt_scaled(sig));
     round_mag(0, lsb_exp / 2 - 71, U256::from_u128(root), sticky, mode)
 }
 

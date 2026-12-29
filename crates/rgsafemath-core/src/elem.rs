@@ -47,11 +47,13 @@ pub(crate) fn copysign_f64(mag: f64, sign: f64) -> f64 {
     )
 }
 
+// Adding this bias places the units bit of the argument at the last bit of the sum.
+const ROUND_SHIFT: f64 = 6_755_399_441_055_744.0; // 1.5 * 2^52
+
 /// IEEE-754 round-to-nearest-even for `|z| < 2^51` without `std`.
 #[inline(always)]
 pub(crate) fn round_to_i64(z: f64) -> i64 {
-    const MAGIC: f64 = 6_755_399_441_055_744.0; // 1.5 * 2^52
-    ((z + MAGIC) - MAGIC) as i64
+    ((z + ROUND_SHIFT) - ROUND_SHIFT) as i64
 }
 
 /// Exact binary64 power of two `2^m` for `-1022 <= m <= 1023`.
@@ -814,33 +816,119 @@ const ATAN_TABLE_HI_LO: [(u64, u64); 33] = [
 /// [`EXP2_TABLE_HI_LO`] in the layouts that the lanes read.
 static EXP2: Table32 = Table32::new(&EXP2_TABLE_HI_LO);
 
-/// `exp(x) = (hi + lo) * 2^m` for `|x| <= 750`. Returns `(hi, lo, t)` with `m` in bits 5
-/// and up of `t`.
-///
-/// Writes `x = (32 m + j) ln(2)/32 + r + dr` with integers `m` and `0 <= j < 32`, so that
-/// `exp(x) = 2^m 2^(j/32) exp(r + dr)`.
+// Absolute margins on the unscaled significand. The compensated polynomial
+// retains the low part of r^2/2 and uses the narrower margin.
+const EXP_FAST_MARGIN: u64 = 0x3c00_0000_0000_0000; // 2^-63
+const EXP_FINE_MARGIN: u64 = 0x3bb0_0000_0000_0000; // 2^-68
+
+/// The low five bits of t index the table. The remaining bits give the
+/// power of two. The product with LN2_32_HI is exact in this range.
 #[inline(always)]
-fn exp_unscaled<L: Lanes>(x: L) -> (L, L, L) {
-    let shift = L::splat(6_755_399_441_055_744.0); // 1.5 * 2^52
-    let t = x * L::splat(INV_LN2_32) + shift;
+fn exp_reduce_lanes<L: Lanes>(x: L) -> (L, L, L) {
+    let shift = L::splat(ROUND_SHIFT);
+    let t = x.fma(L::splat(INV_LN2_32), shift);
     let kf = t - shift;
-    let r_hi = (-kf).fma(L::splat(LN2_32_HI), x);
-    let (p_lo, p_lo_err) = kf.two_prod(L::splat(LN2_32_LO));
-    let (r, dr1) = two_sum(r_hi, -p_lo);
-    let dr = dr1 - kf.fma(L::splat(LN2_32_LO2), p_lo_err);
+    let rh = (-kf).fma(L::splat(LN2_32_HI), x);
+    let low = L::splat(LN2_32_LO);
+    let r = (-kf).fma(low, rh);
+    let dr = (-kf).fma(L::splat(LN2_32_LO2), (-kf).fma(low, rh - r));
+    (t, r, dr)
+}
 
-    let q = L::splat_bits(EXP_POLY6[4])
-        .fma(r, L::splat_bits(EXP_POLY6[3]))
-        .fma(r, L::splat_bits(EXP_POLY6[2]))
-        .fma(r, L::splat_bits(EXP_POLY6[1]))
-        .fma(r, L::splat_bits(EXP_POLY6[0]));
-    let poly_hi = (r * r).fma(q, dr);
+/// Evaluate the degree-twelve Taylor polynomial in double-double
+/// arithmetic only when the compensated result is near a midpoint.
+#[inline(always)]
+fn exp_close<L: Lanes>(r: L, dr: L, th: L, tl: L) -> (L, L) {
+    use crate::special::{dd_add, dd_mul, dd_ratio};
+    let one = (L::splat(1.0), L::splat(0.0));
+    let mut v = one;
+    for j in (1..=12).rev() {
+        let term = dd_ratio(dd_mul(v, (r, dr)), (L::splat(f64::from(j)), one.1));
+        v = dd_add(one, term);
+    }
+    dd_mul((th, tl), v)
+}
 
+#[inline(always)]
+fn exp_refine<L: Lanes>(r: L, dr: L, th: L, tl: L) -> (L, L) {
+    exp_product((th, tl), exp_reduced_polynomial(r, dr))
+}
+
+/// The fast result and its neighbors use the same reduced argument
+/// as the compensated polynomial.
+#[inline(always)]
+fn exp_window<L: Lanes>(x: L) -> (L, L, L) {
+    let (t, r, dr) = exp_reduce_lanes(x);
+    let rr = r * r;
+    let q76 = L::splat_bits(EXPM1_POLY7[4]).fma(r, L::splat_bits(EXPM1_POLY7[3]));
+    let q54 = L::splat_bits(EXPM1_POLY7[2]).fma(r, L::splat_bits(EXPM1_POLY7[1]));
+    let q = q76.fma(rr, q54).fma(r, L::splat_bits(EXPM1_POLY7[0]));
+    let poly_hi = rr.fma(q.fma(r, L::splat(0.5)), dr);
     let (th, tl) = L::lookup32(t, &EXP2);
-    let (pr_hi, pr_lo) = th.two_prod(r);
-    let (s_hi, s_lo) = fast_two_sum(th, pr_hi);
-    let delta = (s_lo + pr_lo) + (tl + th.fma(poly_hi, tl * r));
-    (s_hi, delta, t)
+    let hi = th.fma(r, th);
+    let s_lo = th.fma(r, th - hi);
+    let lo = s_lo + th.fma(poly_hi, tl.fma(r, tl));
+    let eps = L::splat_bits(EXP_FAST_MARGIN);
+    (t, hi + (lo - eps), hi + (lo + eps))
+}
+
+#[inline(always)]
+fn exp_normal<L: Lanes>(x: L) -> L {
+    let (t, left, right) = exp_window(x);
+    // Both endpoints lie near [1, 2] and differ by at most one ulp.
+    // The difference of their encodings is the lane selector (0 or 1).
+    let diff = right.sub_bits_lanes(left);
+    if diff.sub_bits(1).all_negative() {
+        return left.scale_by_bits5(t);
+    }
+    let (_, r, dr) = exp_reduce_lanes(x);
+    let (th, tl) = L::lookup32(t, &EXP2);
+    let (s, e) = exp_refine(r, dr, th, tl);
+    let fine = L::splat_bits(EXP_FINE_MARGIN);
+    let near = (s + (e + fine)).sub_bits_lanes(s + (e - fine));
+    let value = if near.sub_bits(1).all_negative() {
+        s
+    } else {
+        L::blend(near, s, exp_close(r, dr, th, tl).0)
+    };
+    L::blend(diff, left, value).scale_by_bits5(t)
+}
+
+#[cold]
+#[inline(never)]
+fn exp_boundary(x: f64) -> f64 {
+    fma_dispatch! {
+        pub fn slow(x: f64) -> f64 => exp_boundary_inline;
+    }
+    slow(x)
+}
+
+#[inline(always)]
+fn exp_boundary_inline(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x > EXP_OVF_THRESHOLD {
+        return f64::INFINITY;
+    }
+    if x < EXP_UDF_THRESHOLD {
+        return 0.0;
+    }
+    let (t, r, dr) = exp_reduce_lanes(x);
+    let (th, tl) = Lanes::lookup32(t, &EXP2);
+    let (mut hi, mut lo) = exp_refine(r, dr, th, tl);
+    let eps = f64::from_bits(EXP_FINE_MARGIN);
+    // A subnormal midpoint lies on the unscaled binary64 grid.
+    // In that case only the sign of the residual decides the last bit.
+    let close = if x < EXP_NORMAL_THRESHOLD {
+        lo.abs() <= eps
+    } else {
+        hi + (lo - eps) != hi + (lo + eps)
+    };
+    if close {
+        (hi, lo) = exp_close(r, dr, th, tl);
+    }
+    scale_pow2_exact_or_ro(hi, lo, ((t - ROUND_SHIFT) as i32) >> 5)
 }
 
 pub(crate) struct Exp;
@@ -848,15 +936,14 @@ pub(crate) struct Exp;
 impl Kernel<1> for Exp {
     #[inline(always)]
     fn covers<L: Lanes>(x: L) -> bool {
-        // Between 706 and 709, [`exp_certified`] returns the same bits.
+        // The scalar path handles both ends of the exponent range.
         x.zero_where_below(x, EXP_UDF_THRESHOLD)
             .abs_within(706.0)
             .all_negative()
     }
     #[inline(always)]
     fn eval<L: Lanes>(x: L) -> [L; 1] {
-        let (hi, lo, t) = exp_unscaled(x.zero_where_below(x, EXP_UDF_THRESHOLD));
-        let y = (hi + lo).scale_by_bits5(t);
+        let y = exp_normal(x.zero_where_below(x, EXP_UDF_THRESHOLD));
         [y.zero_where_below(x, EXP_UDF_THRESHOLD)]
     }
     #[inline(always)]
@@ -868,34 +955,18 @@ impl Kernel<1> for Exp {
 /// Body of [`exp_certified`], inlined into the kernels that call it.
 #[inline(always)]
 pub(crate) fn exp_inline(x: f64) -> f64 {
-    let normal = (-706.0..=709.0).contains(&x);
-    if !normal {
-        if x.is_nan() {
-            return x;
-        }
-        if x > EXP_OVF_THRESHOLD {
-            return f64::INFINITY;
-        }
-        if x < EXP_UDF_THRESHOLD {
-            return 0.0;
-        }
-        if x < EXP_NORMAL_THRESHOLD {
-            let ((hi, lo), m) = exp_fine_unscaled(x);
-            return scale_pow2_exact_or_ro(hi, lo, m);
+    if (EXP_NORMAL_THRESHOLD..=EXP_OVF_THRESHOLD).contains(&x) {
+        let (t, left, right) = exp_window(x);
+        if left == right {
+            return left.scale_by_bits5(t);
         }
     }
-    let (hi, lo, t) = exp_unscaled(x);
-    if normal {
-        (hi + lo).scale_by_bits5(t)
-    } else {
-        let m = round_to_i64(x * INV_LN2_32) >> 5;
-        scale_pow2_exact_or_ro(hi, lo, m as i32)
-    }
+    exp_boundary(x)
 }
 
 fma_dispatch! {
     /// Exponential `exp(x)` over the full binary64 domain, subnormal results included,
-    /// with no `libm` dependency. The largest error found is `0.502 ULP`.
+    /// with no `libm` dependency. The certification limit is `0.502 ULP`.
     pub fn exp_certified(x: f64) -> f64 => exp_inline;
 }
 
@@ -962,7 +1033,7 @@ pub(crate) fn exp_dd_unscaled(x: f64) -> (f64, f64, i32) {
 /// `|x|` must stay where that factor is a normal power of two.
 #[inline(always)]
 pub(crate) fn exp_dd_unscaled_lanes<L: Lanes>(x: L) -> (L, L, L) {
-    let shift = L::splat(6_755_399_441_055_744.0);
+    let shift = L::splat(ROUND_SHIFT);
     let t = x * L::splat(INV_LN2_32) + shift;
     let kf = t - shift;
     let r_hi = x - kf * L::splat(LN2_32_HI);
@@ -1007,20 +1078,25 @@ fn exp_reduce(x: f64) -> (i64, (f64, f64)) {
     let (r, dr1) = two_sum(r_hi, -q_lo);
     let dr = dr1 - (q_lo_err + kf * LN2_32_LO2);
 
-    let c3 = f64::from_bits(EXPM1_POLY7[0]);
-    let c4 = f64::from_bits(EXPM1_POLY7[1]);
-    let c5 = f64::from_bits(EXPM1_POLY7[2]);
-    let c6 = f64::from_bits(EXPM1_POLY7[3]);
-    let c7 = f64::from_bits(EXPM1_POLY7[4]);
+    (k, exp_reduced_polynomial(r, dr))
+}
 
-    let mut q = fma_f64(c7, r, c6);
-    q = fma_f64(q, r, c5);
-    q = fma_f64(q, r, c4);
-    q = fma_f64(q, r, c3);
-    let (h, h_lo) = two_prod_fma(0.5 * r, r);
+#[inline(always)]
+fn exp_reduced_polynomial<L: Lanes>(r: L, dr: L) -> (L, L) {
+    let c3 = L::splat_bits(EXPM1_POLY7[0]);
+    let c4 = L::splat_bits(EXPM1_POLY7[1]);
+    let c5 = L::splat_bits(EXPM1_POLY7[2]);
+    let c6 = L::splat_bits(EXPM1_POLY7[3]);
+    let c7 = L::splat_bits(EXPM1_POLY7[4]);
+
+    let mut q = c7.fma(r, c6);
+    q = q.fma(r, c5);
+    q = q.fma(r, c4);
+    q = q.fma(r, c3);
+    let (h, h_lo) = (L::splat(0.5) * r).two_prod(r);
     let (p, p_err) = fast_two_sum(r, h);
     let p_lo = p_err + ((h_lo + (r * r) * (r * q)) + (dr + dr * r));
-    (k, (p, p_lo))
+    (p, p_lo)
 }
 
 /// Unevaluated product `exp(x) = (T + T_lo) * (1 + p + p_lo)` for `|x| <= 708`, with
@@ -1035,8 +1111,8 @@ fn exp_split(x: f64) -> ((f64, f64), (f64, f64)) {
 
 /// `(T + T_lo) * (1 + p + p_lo)` as an unevaluated sum.
 #[inline(always)]
-fn exp_product((t, t_lo): (f64, f64), (p, p_lo): (f64, f64)) -> (f64, f64) {
-    let (m, m_err) = two_prod_fma(t, p);
+fn exp_product<L: Lanes>((t, t_lo): (L, L), (p, p_lo): (L, L)) -> (L, L) {
+    let (m, m_err) = t.two_prod(p);
     let m_lo = m_err + (t * p_lo + t_lo * p);
     let (s, s_lo) = fast_two_sum(t, m);
     fast_two_sum(s, s_lo + (m_lo + t_lo))
@@ -1118,7 +1194,7 @@ fn expm1_fast<L: Lanes>(x: L) -> L {
 /// Bit scaling is valid only near binade 1, and the table low part is smaller.
 #[inline(always)]
 fn exp_split_lanes<L: Lanes>(x: L) -> ((L, L), (L, L)) {
-    let shift = L::splat(6_755_399_441_055_744.0);
+    let shift = L::splat(ROUND_SHIFT);
     let t = x * L::splat(INV_LN2_32) + shift;
     let kf = t - shift;
     let r_hi = x - kf * L::splat(LN2_32_HI);
@@ -1347,7 +1423,7 @@ fn atan_unit_dd<L: Lanes>(ax: L) -> (L, L) {
     let q = c9.fma(w, c7).fma(w, c5).fma(w, c3);
     let poly_lo = (ax * w) * q;
 
-    let shift = L::splat(6_755_399_441_055_744.0);
+    let shift = L::splat(ROUND_SHIFT);
     let t = ax * L::splat(32.0) + shift;
     let a = (t - shift) * L::splat(1.0 / 32.0);
     let num = ax - a;
@@ -1400,7 +1476,7 @@ fn atan_index32_dd<L: Lanes>(ax: L) -> (L, L) {
     let c5 = L::splat_bits(ATAN_POLY9[1]);
     let c7 = L::splat_bits(ATAN_POLY9[2]);
     let c9 = L::splat_bits(ATAN_POLY9[3]);
-    let shift = L::splat(6_755_399_441_055_744.0);
+    let shift = L::splat(ROUND_SHIFT);
     let t = ax * L::splat(32.0) + shift;
     let a = (t - shift) * L::splat(1.0 / 32.0);
     let num = ax - a;

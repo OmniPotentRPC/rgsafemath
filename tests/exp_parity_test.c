@@ -23,6 +23,39 @@ static int check_scale(double hi, double lo, int m, uint64_t expected) {
     return 1;
 }
 
+/* MPFR rounds directly to binary64. Keep the first eight inputs in the
+ * vector range so that the batch also exercises refinement in a lane. */
+static int close_cases(void) {
+    static const uint64_t cases[][2] = {
+        {UINT64_C(0xc052b93bf3d68a1f), UINT64_C(0x392eeb1395ca804b)},
+        {UINT64_C(0xbf82d5e2e23716e7), UINT64_C(0x3fefb500e0ab264e)},
+        {UINT64_C(0xc05d201a5ef3a973), UINT64_C(0x356e5a09520224db)},
+        {UINT64_C(0x4012f04f10c11786), UINT64_C(0x405c74e7b5be4eb5)},
+        {UINT64_C(0x4016232c472df656), UINT64_C(0x406fa7c4c61cadcb)},
+        {UINT64_C(0xbf863194fd101af7), UINT64_C(0x3fefa7b45e48ce1e)},
+        {UINT64_C(0xbf863378bc43ee11), UINT64_C(0x3fefa7ace427f56f)},
+        {UINT64_C(0xc083e958b00b6f26), UINT64_C(0x067b1aafb6ab80eb)},
+        {UINT64_C(0xc03f613aab0c95fc), UINT64_C(0x3d1a82cd20f5d26b)},
+        {UINT64_C(0xc03f9eee8101b016), UINT64_C(0x3d14d537446d8043)},
+        {UINT64_C(0xc08624d11835f472), UINT64_C(0x000d06884b879490)},
+        {UINT64_C(0xc08622de028fc3f8), UINT64_C(0x00109eb534eeae5a)},
+    };
+    enum { count = sizeof(cases) / sizeof(cases[0]) };
+    double x[count], out[count];
+    for (int i = 0; i < count; ++i) x[i] = rgsm_exp_value(cases[i][0]);
+    if (rgsafemath_exp_slice(x, out, count) != 0) return 1;
+    for (int i = 0; i < count; ++i) {
+        if (check(x[i])) return 1;
+        if (rgsm_exp_bits(out[i]) != cases[i][1] ||
+            rgsm_exp_bits(rgsafemath_exp_scalar(x[i])) != cases[i][1]) {
+            fprintf(stderr, "exp(%a) expected %a, header %a, slice %a\n",
+                    x[i], rgsm_exp_value(cases[i][1]), rgsafemath_exp_scalar(x[i]), out[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int subnormal_cases(void) {
     /* At 192, 320 and 512 bits, exp(x) * 2^1074 is
      * 278442931975315.49353178..., just below a midpoint. */
@@ -56,7 +89,7 @@ static int subnormal_cases(void) {
 }
 
 int main(void) {
-    if (subnormal_cases()) return 1;
+    if (close_cases() || subnormal_cases()) return 1;
     const double edge[] = {
         -INFINITY, -DBL_MAX, -746, -745.1332191019411, -709, -708.3964185322641,
         -706, -1, -DBL_MIN, -0.0, 0.0, DBL_MIN, 1, 709, 709.782712893384,

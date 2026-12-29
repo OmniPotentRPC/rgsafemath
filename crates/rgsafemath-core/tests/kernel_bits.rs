@@ -465,8 +465,8 @@ const SCALAR_KERNELS: &[Row] = &[
 ];
 
 const SCALAR_BITS: &[(&str, u64)] = &[
-    ("exp_certified", 0xe8db_996e_f0c2_9335),
-    ("expm1_certified", 0x4df8_73ad_e21c_30cc),
+    ("exp_certified", 0xb220_1d38_5de7_078a),
+    ("expm1_certified", 0x1149_aa03_ac5a_4df4),
     ("ln_certified", 0xa11a_d9d2_770f_6cfd),
     ("ln_fast", 0xc535_c00b_ee05_3bc6),
     ("ln_reduced", 0x04cf_015b_be2f_f17d),

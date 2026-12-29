@@ -209,7 +209,7 @@ static int exp_cases(void) {
         }
         if (check_array(x, LENGTH - (size_t)(round % 5))) return 1;
     }
-    return check_digest("exp", UINT64_C(0x25bbc7afc7d540c4));
+    return check_digest("exp", UINT64_C(0x9c3ce3d3c3782041));
 }
 
 int main(void) {

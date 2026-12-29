@@ -73,6 +73,10 @@ jobs:
           cargo build --release -p rgsafemath-capi
           cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/c_abi_test.c -Ltarget/release -lrgsafemath -Wl,-rpath,$PWD/target/release -lm -ldl -lpthread -o /tmp/c_abi_test
           /tmp/c_abi_test
+          for compiler in cc clang; do
+            $compiler -std=c99 -pedantic -Wall -Wextra -Werror -O3 -ffp-contract=fast -fsanitize=address,undefined -Iinclude tests/exp_header_test.c -lm -o /tmp/exp_header_test
+            /tmp/exp_header_test
+          done
           c++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -fsanitize=address,undefined -Iinclude tests/cpp_api_test.cpp -Ltarget/release -lrgsafemath -Wl,-rpath,$PWD/target/release -lm -ldl -lpthread -o /tmp/cpp_api_test
           /tmp/cpp_api_test
           clang++ -std=c++20 -Wall -Wextra -Werror -O3 -ffp-contract=fast -Iinclude tests/cpp_api_test.cpp -Ltarget/release -lrgsafemath -Wl,-rpath,$PWD/target/release -lm -ldl -lpthread -o /tmp/cpp_api_test_clang
@@ -144,7 +148,18 @@ jobs:
           # An emulated CPU then does not load the runner loader.
           x86_64-linux-gnu-g++ -std=c++20 -O3 -ffp-contract=fast ${{ matrix.header_march }} -static -Iinclude tests/cpp_api_test.cpp "$lib/librgsafemath.a" -lm -ldl -lpthread -o /tmp/cpp_api_test
           ${{ matrix.emulator }} /tmp/cpp_api_test
+          x86_64-linux-gnu-gcc -std=c99 -O3 -ffp-contract=fast ${{ matrix.header_march }} -static -Iinclude tests/exp_header_test.c -lm -o /tmp/exp_header_test
+          ${{ matrix.emulator }} /tmp/exp_header_test
           CXX=x86_64-linux-gnu-g++ RGSAFEMATH_LIBDIR="$lib" RGSAFEMATH_STATIC=1 RGSAFEMATH_MARCH="${{ matrix.header_march }}" sh scripts/header_linkage_test.sh ${{ matrix.emulator }}
+      - name: Test the C exponential header with MSVC
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          for %%a in (SSE2 AVX2) do (
+            cl /nologo /std:c11 /W3 /WX /O2 /arch:%%a /Iinclude tests\exp_header_test.c /Fe:exp_header_test.exe || exit /b 1
+            exp_header_test.exe || exit /b 1
+          )
       - name: Compare the Highway kernels with the Rust kernels
         if: runner.os == 'Linux' && runner.arch == 'ARM64'
         run: |

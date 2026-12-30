@@ -91,21 +91,10 @@ constexpr auto kToHost = cudaMemcpyDeviceToHost;
 #include "../gpu_ozaki/gram_certificate.hpp"
 #include "rgsafemath_gram.h"
 
-extern "C" {
-int   gpr_training_product_gemm_v1(void* workspace, int transpose_a,
-                                   int transpose_b, int64_t m, int64_t n,
-                                   int64_t k, double alpha, const double* a,
-                                   int64_t lda, const double* b, int64_t ldb,
-                                   double beta, double* c, int64_t ldc,
-                                   char* error, size_t capacity);
-}
-
 namespace {
 
 constexpr int kMaxModuli = 24;
-// Largest multiple of four whose worst-case byte dot product (k * 128^2)
-// stays strictly inside signed 32-bit accumulation.
-constexpr int64_t kMaxKBlock = 131068;
+constexpr int64_t kMaxKBlock = RGSAFEMATH_GRAM_MAX_K;
 constexpr int kScaleNonFinite = INT_MIN;
 constexpr double kUndecided = std::numeric_limits<double>::quiet_NaN();
 static constexpr auto &kModuliHost = rgsm::q112::moduli;

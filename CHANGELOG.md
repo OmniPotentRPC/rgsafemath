@@ -6,6 +6,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ### Fixed
 - Run the narrow Gram regression on the single-thread WebAssembly module and on a real 2 MiB Emscripten worker. Compare exact sums and dot products across worker counts.
+- Run the archive helpers with Meson's own Python. CMake checks at configure time that its interpreter can read the scripts.
+
+### Added
+- Install the training product declarations and the exact Gram column kernel. A host can now finish a filtered product or evaluate it in full with the same rounding and ownership of symmetric entries.
 
 ## [0.20.4] - 2026-12-30
 

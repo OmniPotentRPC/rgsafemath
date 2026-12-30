@@ -284,8 +284,14 @@ pub(crate) mod tests {
                     x[n / 2] = f64::from_bits(bits.next() >> 12);
                     y[n / 2] = f64::from_bits(1100 << 52);
                 }
-                let results = || [repro_sum(&x), repro_dot(&x, &y)].map(f64::to_bits);
-                let want = [exact_sum_f64(&x), exact_dot_f64(&x, &y)].map(f64::to_bits);
+                let exact = || [exact_sum_f64(&x), exact_dot_f64(&x, &y)].map(f64::to_bits);
+                let results = || {
+                    (
+                        [repro_sum(&x), repro_dot(&x, &y)].map(f64::to_bits),
+                        exact(),
+                    )
+                };
+                let want = (exact(), exact());
                 assert_eq!(results(), want, "{n}, kind {kind}");
                 for (name, got) in in_every_environment(results) {
                     assert_eq!(got, want, "{name}, {n}, kind {kind}");
@@ -511,6 +517,33 @@ pub(crate) mod tests {
             for (name, got) in in_every_environment(|| certificates(&matrices, n)) {
                 assert_eq!(got, want, "{name}, {n} rows");
             }
+        }
+    }
+
+    #[test]
+    fn exact_sums_of_special_numbers_do_not_depend_on_the_environment() {
+        let (least, inf) = (f64::from_bits(1), f64::INFINITY);
+        let special = [0.0, -0.0, 1.0, least, f64::MAX, inf, -inf, f64::NAN];
+        let results = || {
+            let mut all = Vec::new();
+            let mut add = |x: &[f64], y: &[f64]| {
+                let mut row = [1.0];
+                repro_dot_rows(x, y, x.len(), &mut row);
+                all.extend([exact_sum_f64(x), exact_dot_f64(x, y), row[0]].map(f64::to_bits));
+            };
+            add(&[], &[]);
+            for a in special {
+                for b in special {
+                    add(&[a], &[b]);
+                    add(&[a, b], &[b, a]);
+                    add(&[a, 1.0, -a], &[b, least, b]);
+                }
+            }
+            all
+        };
+        let want = results();
+        for (name, got) in in_every_environment(results) {
+            assert_eq!(got, want, "{name}");
         }
     }
 

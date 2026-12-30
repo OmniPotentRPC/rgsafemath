@@ -74,18 +74,18 @@ impl Triangle {
         self.strips[start(i / 8) + j][i % 8]
     }
 
-    /// 1-norm of the symmetric matrix with this triangle. Each sum goes along one row, from its
-    /// first entry to its last.
-    pub(super) fn symmetric_norm(&self) -> f64 {
+    /// Row-wise 1-norm sums of the symmetric matrix with this triangle. Each sum goes along one
+    /// row, from its first entry to its last.
+    pub(super) fn row_abs_sums(&self) -> Vec<f64> {
         let count = self.order.div_ceil(8);
-        let mut norms = vec![0.0; count];
+        let mut out = vec![0.0; self.order];
         let ns = 0.5 * (self.order as f64) * (self.order as f64);
         for_rows(
-            &mut norms,
-            1,
+            &mut out,
+            8,
             ns,
             || (),
-            |(), g, norm| {
+            |(), g, rows| {
                 let mut sums = [0.0_f64; 8];
                 for column in &self.strips[start(g)..][..8 * g] {
                     for (sum, x) in sums.iter_mut().zip(column) {
@@ -106,10 +106,173 @@ impl Triangle {
                         }
                     }
                 }
-                norm[0] = sums.into_iter().fold(0.0, f64::max);
+                for (dst, src) in rows.iter_mut().zip(sums) {
+                    *dst = src;
+                }
             },
         );
-        norms.into_iter().fold(0.0, f64::max)
+        out
+    }
+
+    /// 1-norm of the symmetric matrix with this triangle. Each sum goes along one row, from its
+    /// first entry to its last.
+    #[cfg(test)]
+    pub(super) fn symmetric_norm(&self) -> f64 {
+        self.row_abs_sums().into_iter().fold(0.0, f64::max)
+    }
+
+    /// Appends `b` new rows to an already-factored Cholesky triangle and factors only the new
+    /// rows, keeping every existing entry untouched.
+    ///
+    /// `entry(i, j)` is evaluated for `old_n <= i < old_n + b` and `0 <= j <= i`.
+    /// On a non-positive or non-finite pivot, the triangle is restored to its exact prior state.
+    pub(super) fn append_and_border<const TWICE: bool>(
+        &mut self,
+        b: usize,
+        entry: impl Fn(usize, usize) -> f64 + Sync,
+    ) -> Result<(), (usize, f64)> {
+        if b == 0 {
+            return Ok(());
+        }
+        let old_n = self.order;
+        let new_n = old_n + b;
+        if old_n == 0 {
+            let mut fresh = Self::from_fn(new_n, entry);
+            fresh.factor::<TWICE>()?;
+            *self = fresh;
+            return Ok(());
+        }
+
+        let old_strips = old_n.div_ceil(8);
+        let new_strips = new_n.div_ceil(8);
+        let old_rem = old_n % 8;
+        let tail_g = old_strips - 1;
+        let tail_start = start(tail_g);
+        let tail_len = 8 * tail_g + 8;
+        let saved_tail = if old_rem != 0 {
+            self.strips[tail_start..tail_start + tail_len].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        let old_strip_elems = self.strips.len();
+        self.strips.resize(start(new_strips), [0.0; 8]);
+
+        if old_rem != 0 {
+            let new_cols = (new_n - 8 * tail_g).min(8);
+            for (j, col) in self.strips[tail_start..tail_start + 8 * tail_g + new_cols]
+                .iter_mut()
+                .enumerate()
+            {
+                for (r, slot) in col[old_rem..new_cols].iter_mut().enumerate() {
+                    let row = 8 * tail_g + old_rem + r;
+                    if row >= j {
+                        *slot = entry(row, j);
+                    }
+                }
+            }
+        }
+
+        if old_strips < new_strips {
+            let new_tail = &mut self.strips[old_strip_elems..];
+            let mut tail_strips = split_from(new_tail, old_strips);
+            let ns = 0.5 * ((new_n - old_n) as f64) * ((new_n + old_n) as f64);
+            for_rows(
+                &mut tail_strips,
+                1,
+                ns,
+                || (),
+                |(), idx, strip| {
+                    let g = old_strips + idx;
+                    let rows = (new_n - 8 * g).min(8);
+                    for (j, column) in strip[0].iter_mut().enumerate() {
+                        for (r, x) in column[..rows].iter_mut().enumerate() {
+                            if 8 * g + r >= j {
+                                *x = entry(8 * g + r, j);
+                            }
+                        }
+                    }
+                },
+            );
+        }
+
+        let res = (|| -> Result<(), (usize, f64)> {
+            if old_rem != 0 {
+                let new_cols = (new_n - 8 * tail_g).min(8);
+                let mut strips = split(&mut self.strips);
+                let (above, rest) = strips.split_at_mut(tail_g);
+                let strip = &mut *rest[0];
+                dispatch(BorderPartialStrip::<TWICE> {
+                    above,
+                    strip,
+                    saved: &saved_tail,
+                    old_rem,
+                    new_cols,
+                })?;
+            }
+
+            if old_strips < new_strips {
+                let mut strips = split(&mut self.strips);
+                {
+                    let (done, rest) = strips.split_at_mut(old_strips);
+                    let done = &*done;
+                    let entries = 64.0 * (old_strips * rest.len()) as f64;
+                    let ns = product_ns(TWICE) * entries * (4 * old_strips) as f64;
+                    for_rows(
+                        rest,
+                        1,
+                        ns,
+                        || (),
+                        |(), _, strip| {
+                            let strip = &mut *strip[0];
+                            dispatch(Below::<TWICE> {
+                                above: done,
+                                strip,
+                                from: 0,
+                            });
+                        },
+                    );
+                }
+
+                for from in (old_strips..strips.len()).step_by(BLOCK) {
+                    let end = strips.len().min(from + BLOCK);
+                    let (above, below) = strips.split_at_mut(end);
+                    dispatch(Corner::<TWICE> {
+                        strips: above,
+                        from,
+                        order: new_n,
+                    })?;
+                    let entries = 64.0 * ((end - from) * below.len()) as f64;
+                    let ns = product_ns(TWICE) * entries * (4 * (from + end)) as f64;
+                    let above = &*above;
+                    for_rows(
+                        below,
+                        1,
+                        ns,
+                        || (),
+                        |(), _, strip| {
+                            let strip = &mut *strip[0];
+                            dispatch(Below::<TWICE> { above, strip, from });
+                        },
+                    );
+                }
+            }
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                self.order = new_n;
+                Ok(())
+            }
+            Err(err) => {
+                if old_rem != 0 {
+                    self.strips[tail_start..tail_start + tail_len].copy_from_slice(&saved_tail);
+                }
+                self.strips.truncate(old_strip_elems);
+                Err(err)
+            }
+        }
     }
 
     /// Replaces the triangle of a symmetric matrix by that of its Cholesky factor, with sums in
@@ -163,6 +326,19 @@ fn split(mut all: &mut [[f64; 8]]) -> Vec<&mut [[f64; 8]]> {
         let (strip, rest) = all.split_at_mut(8 * strips.len() + 8);
         strips.push(strip);
         all = rest;
+    }
+    strips
+}
+
+/// The strips starting at strip index `first`.
+fn split_from(mut all: &mut [[f64; 8]], first: usize) -> Vec<&mut [[f64; 8]]> {
+    let mut strips = Vec::new();
+    let mut g = first;
+    while !all.is_empty() {
+        let (strip, rest) = all.split_at_mut(8 * g + 8);
+        strips.push(strip);
+        all = rest;
+        g += 1;
     }
     strips
 }
@@ -342,6 +518,66 @@ impl<const TWICE: bool> Job for Below<'_, '_, TWICE> {
     #[inline(always)]
     fn run<E: Eight>(self) {
         tiles::<E, TWICE>(self.above, self.strip, self.from);
+    }
+}
+
+/// Factors rows `old_rem..new_cols` inside a partially populated boundary strip while preserving
+/// already-factored rows `0..old_rem` bit for bit.
+struct BorderPartialStrip<'s, 'a, const TWICE: bool> {
+    above: &'s [&'a mut [[f64; 8]]],
+    strip: &'s mut [[f64; 8]],
+    saved: &'s [[f64; 8]],
+    old_rem: usize,
+    new_cols: usize,
+}
+
+impl<const TWICE: bool> Job for BorderPartialStrip<'_, '_, TWICE> {
+    type Out = Result<(), (usize, f64)>;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Self::Out {
+        tiles::<E, TWICE>(self.above, self.strip, 0);
+        let first = self.strip.len() - 8;
+        for (dst, src) in self.strip[..first].iter_mut().zip(&self.saved[..first]) {
+            dst[..self.old_rem].copy_from_slice(&src[..self.old_rem]);
+            dst[self.new_cols..].fill(0.0);
+        }
+
+        let (before, tile) = self.strip.split_at_mut(first);
+        let saved_tile = &self.saved[first..];
+        let mut sums = sums::<E, TWICE>(tile, before, before);
+
+        for c in 0..self.old_rem {
+            let root = saved_tile[c][c];
+            let mut x = [0.0; 8];
+            (sums[c].value() / E::splat(root)).store(&mut x);
+            x[..self.old_rem].copy_from_slice(&saved_tile[c][..self.old_rem]);
+            x[self.new_cols..].fill(0.0);
+            tile[c] = x;
+            let entries = E::load(&x);
+            for later in c + 1..self.new_cols {
+                sums[later] = sums[later].add_product(-entries, E::splat(x[later]));
+            }
+        }
+
+        for c in self.old_rem..self.new_cols {
+            let mut x = [0.0; 8];
+            sums[c].value().store(&mut x);
+            let value = x[c];
+            if !(value > 0.0 && value.is_finite()) {
+                return Err((first + c, value));
+            }
+            let root = sqrt_f64(value);
+            (E::load(&x) / E::splat(root)).store(&mut x);
+            x[..c].fill(0.0);
+            x[c] = root;
+            x[self.new_cols..].fill(0.0);
+            tile[c] = x;
+            let entries = E::load(&x);
+            for later in c + 1..self.new_cols {
+                sums[later] = sums[later].add_product(-entries, E::splat(x[later]));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -630,6 +866,62 @@ mod tests {
             let want = (0..n).map(|i| sum(&a[i * n..][..n])).fold(0.0, f64::max);
             let triangle = Triangle::from_fn(n, |i, j| a[i * n + j]);
             assert_eq!(triangle.symmetric_norm().to_bits(), want.to_bits(), "{n}");
+        }
+    }
+
+    #[test]
+    fn bordered_factor_has_the_exact_bits_of_a_full_factor() {
+        let mut bits = Bits(4);
+        for old_n in [0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33] {
+            for b in [0, 1, 2, 3, 7, 8, 9, 16, 19] {
+                let total = old_n + b;
+                if total == 0 {
+                    continue;
+                }
+                let a = matrix(&mut bits, total, 0);
+                let mut full = Triangle::from_fn(total, |i, j| a[i * total + j]);
+                full.factor::<true>().expect("definite matrix");
+
+                let mut bordered = Triangle::from_fn(old_n, |i, j| a[i * total + j]);
+                bordered.factor::<true>().expect("leading block definite");
+                bordered
+                    .append_and_border::<true>(b, |i, j| a[i * total + j])
+                    .expect("bordered definite");
+
+                assert_same(
+                    &by_rows(&bordered),
+                    &by_rows(&full),
+                    &alloc::format!("old_n = {old_n}, b = {b}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_border_restores_the_prior_triangle_bit_for_bit() {
+        let mut bits = Bits(5);
+        for old_n in [1, 5, 8, 13, 16, 21] {
+            for b in [1, 3, 8, 11] {
+                let total = old_n + b;
+                let mut a = matrix(&mut bits, total, 0);
+                // Make the last diagonal negative to force a pivot failure in the bordered block.
+                a[(total - 1) * total + (total - 1)] = -1.0;
+
+                let mut tri = Triangle::from_fn(old_n, |i, j| a[i * total + j]);
+                tri.factor::<true>().expect("leading block definite");
+                let snapshot = by_rows(&tri);
+
+                let err = tri
+                    .append_and_border::<true>(b, |i, j| a[i * total + j])
+                    .expect_err("negative bordered diagonal fails");
+                assert_eq!(err.0, total - 1);
+                assert_eq!(tri.order(), old_n);
+                assert_same(
+                    &by_rows(&tri),
+                    &snapshot,
+                    &alloc::format!("rollback old_n = {old_n}, b = {b}"),
+                );
+            }
         }
     }
 }

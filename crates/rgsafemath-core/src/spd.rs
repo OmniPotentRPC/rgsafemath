@@ -48,6 +48,36 @@ mod triangle;
 
 use triangle::{Triangle, product_ns};
 
+/// Pure-NVRTC and NVCC device kernel source for row-major packed lower-triangular Cholesky
+/// factorization, in-place contiguous-tail rank-`b` bordering, and compensated `Dot2` packed
+/// triangular solves. Compile with `--fmad=false` to preserve exact IEEE-754 EFT boundaries.
+pub const CUDA_PACKED_SPD_KERNELS_SRC: &str = include_str!("cuda/packed_spd_kernels.cu");
+
+/// Device entry-point names exported by [`CUDA_PACKED_SPD_KERNELS_SRC`].
+pub const CUDA_PACKED_SPD_ENTRY_POINTS: &[&str] = &[
+    "rgs_packed_spd_l21_f64",
+    "rgs_packed_spd_panel_f64",
+    "rgs_packed_spd_trailing_f64",
+    "rgs_packed_trsm_dot2_f64",
+];
+
+/// Number of entries `n * (n + 1) / 2` in a row-major packed lower triangle of order `n`, or
+/// `None` if it overflows `usize`.
+#[must_use]
+pub fn packed_lower_len(n: usize) -> Option<usize> {
+    let (a, b) = if n.is_multiple_of(2) {
+        (n / 2, n.checked_add(1)?)
+    } else {
+        (n, n.checked_add(1)? / 2)
+    };
+    a.checked_mul(b)
+}
+
+#[inline(always)]
+fn packed_index(i: usize, j: usize) -> usize {
+    i * (i + 1) / 2 + j
+}
+
 /// Storage of a dense matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageOrder {
@@ -103,6 +133,8 @@ pub struct SpdFactor {
     /// `L^T` with its rows and its columns in the opposite order, which is a lower triangle too.
     reversed: Triangle,
     shift: f64,
+    /// Row-wise 1-norm sums of `A + shift I`, updated incrementally on bordering.
+    row_abs_sums: Vec<f64>,
     /// 1-norm of `A + shift I`.
     norm: f64,
 }
@@ -173,6 +205,38 @@ impl SpdFactor {
         result
     }
 
+    /// Factors a symmetric matrix `A` of order `n` stored as a row-major packed lower triangle of
+    /// length `n * (n + 1) / 2`.
+    pub fn factor_packed(a_packed: impl AsRef<[f64]>, n: usize) -> Result<Self, SpdFactorError> {
+        Self::build_packed(a_packed.as_ref(), n, 0.0)
+    }
+
+    /// Factors `A + shift I` from the row-major packed lower triangle of `A`.
+    pub fn factor_packed_with_shift(
+        a_packed: impl AsRef<[f64]>,
+        n: usize,
+        shift: f64,
+    ) -> Result<Self, SpdFactorError> {
+        Self::build_packed(a_packed.as_ref(), n, shift)
+    }
+
+    /// Factors `A + shift I` from a row-major packed lower triangle using the first shift in
+    /// `shifts` for which factorization completes.
+    pub fn factor_packed_with_shifts(
+        a_packed: &[f64],
+        n: usize,
+        shifts: &[f64],
+    ) -> Result<Self, SpdFactorError> {
+        let mut result = Err(SpdFactorError::Shape);
+        for &shift in shifts {
+            result = Self::build_packed(a_packed, n, shift);
+            if !matches!(result, Err(SpdFactorError::Pivot { .. })) {
+                break;
+            }
+        }
+        result
+    }
+
     // With `t = m_ij - sum_{k<j} L_ik L_jk` the pair of a compensated sum gives a `v` with
     // `|v - t| <= u |t| + gamma_{j+1}^2 (|m_ij| + sum_{k<j} |L_ik L_jk|)`. The quotient adds
     // `u |v|`, the root `2 u |v|`. Hence `|M - L L^T|_ij` is at most
@@ -180,12 +244,28 @@ impl SpdFactor {
     // `(3 u + 2 gamma_{n+2}^2) sqrt(m_ii m_jj)`, terms in `u^2` included.
     fn build(a: &[f64], n: usize, order: StorageOrder, shift: f64) -> Result<Self, SpdFactorError> {
         let a = Stored::new(a, n, order)?;
+        Self::build_from_fn(n, shift, |i, j| a.at(i, j))
+    }
+
+    fn build_packed(a_packed: &[f64], n: usize, shift: f64) -> Result<Self, SpdFactorError> {
+        if packed_lower_len(n) != Some(a_packed.len()) {
+            return Err(SpdFactorError::Shape);
+        }
+        Self::build_from_fn(n, shift, |i, j| a_packed[packed_index(i, j)])
+    }
+
+    fn build_from_fn(
+        n: usize,
+        shift: f64,
+        entry: impl Fn(usize, usize) -> f64 + Sync,
+    ) -> Result<Self, SpdFactorError> {
         in_default(|| {
             let mut lower = Triangle::from_fn(n, |i, j| {
-                let entry = a.at(i, j);
-                if i == j { entry + shift } else { entry }
+                let value = entry(i, j);
+                if i == j { value + shift } else { value }
             });
-            let norm = lower.symmetric_norm();
+            let row_abs_sums = lower.row_abs_sums();
+            let norm = row_abs_sums.iter().copied().fold(0.0, f64::max);
             lower
                 .factor::<true>()
                 .map_err(|(column, value)| SpdFactorError::Pivot { column, value })?;
@@ -194,6 +274,7 @@ impl SpdFactor {
                 lower,
                 reversed,
                 shift,
+                row_abs_sums,
                 norm,
             })
         })
@@ -226,6 +307,125 @@ impl SpdFactor {
             }
         }
         out
+    }
+
+    /// Lower triangle of `L` in row-major packed order of length `n * (n + 1) / 2`.
+    #[must_use]
+    pub fn lower_packed(&self) -> Vec<f64> {
+        let n = self.dimension();
+        let len = packed_lower_len(n).expect("factor dimension fits in packed lower triangle");
+        let mut out = vec![0.0; len];
+        let mut pos = 0;
+        for i in 0..n {
+            for j in 0..=i {
+                out[pos] = self.lower.at(i, j);
+                pos += 1;
+            }
+        }
+        out
+    }
+
+    /// Appends `b` rows and columns to the factored symmetric matrix `A + shift I` in place,
+    /// factoring only the new rows while keeping the leading `n x n` factor untouched.
+    ///
+    /// `cross` holds the `b x n` off-diagonal block `A[n..n+b, 0..n]` in `cross_order`
+    /// (`RowMajor`: entry `(r, j)` at `r * n + j`; `ColMajor`: entry `(r, j)` at `j * b + r`).
+    /// `diag_packed` holds the row-major packed lower triangle of `A[n..n+b, n..n+b]` of length
+    /// `b * (b + 1) / 2`. The factor's existing [`Self::shift`] is added to the new diagonal.
+    ///
+    /// On error the factor is unchanged.
+    pub fn border(
+        &mut self,
+        cross: &[f64],
+        diag_packed: &[f64],
+        b: usize,
+        cross_order: StorageOrder,
+    ) -> Result<(), SpdFactorError> {
+        let old_n = self.dimension();
+        if old_n.checked_mul(b) != Some(cross.len())
+            || packed_lower_len(b) != Some(diag_packed.len())
+        {
+            return Err(SpdFactorError::Shape);
+        }
+        self.border_with_fn(b, |i, j| {
+            let r = i - old_n;
+            if j < old_n {
+                match cross_order {
+                    StorageOrder::RowMajor => cross[r * old_n + j],
+                    StorageOrder::ColMajor => cross[j * b + r],
+                }
+            } else {
+                diag_packed[packed_index(r, j - old_n)]
+            }
+        })
+    }
+
+    /// Appends `b` rows and columns from the contiguous row-major packed tail
+    /// `A_packed[n*(n+1)/2 .. (n+b)*(n+b+1)/2]`, adding [`Self::shift`] to the new diagonal.
+    ///
+    /// On error the factor is unchanged.
+    pub fn border_packed_tail(&mut self, tail: &[f64], b: usize) -> Result<(), SpdFactorError> {
+        let old_n = self.dimension();
+        let new_n = old_n.checked_add(b).ok_or(SpdFactorError::Shape)?;
+        let old_len = packed_lower_len(old_n).ok_or(SpdFactorError::Shape)?;
+        let new_len = packed_lower_len(new_n).ok_or(SpdFactorError::Shape)?;
+        if tail.len() != new_len - old_len {
+            return Err(SpdFactorError::Shape);
+        }
+        self.border_with_fn(b, |i, j| tail[packed_index(i, j) - old_len])
+    }
+
+    fn border_with_fn(
+        &mut self,
+        b: usize,
+        entry: impl Fn(usize, usize) -> f64 + Sync,
+    ) -> Result<(), SpdFactorError> {
+        let old_n = self.dimension();
+        let new_n = old_n.checked_add(b).ok_or(SpdFactorError::Shape)?;
+        if packed_lower_len(new_n).is_none() {
+            return Err(SpdFactorError::Shape);
+        }
+        if b == 0 {
+            return Ok(());
+        }
+        let shift = self.shift;
+        in_default(|| {
+            self.lower
+                .append_and_border::<true>(b, |i, j| {
+                    let value = entry(i, j);
+                    if i == j { value + shift } else { value }
+                })
+                .map_err(|(column, value)| SpdFactorError::Pivot { column, value })?;
+
+            let mut row_abs_sums = self.row_abs_sums.clone();
+            for (i, sum) in row_abs_sums.iter_mut().enumerate() {
+                for j in old_n..new_n {
+                    *sum += entry(j, i).abs();
+                }
+            }
+            row_abs_sums.reserve(b);
+            for i in old_n..new_n {
+                let mut sum = 0.0;
+                for j in 0..new_n {
+                    let v = if j < i {
+                        entry(i, j)
+                    } else if j == i {
+                        entry(i, i) + shift
+                    } else {
+                        entry(j, i)
+                    };
+                    sum += v.abs();
+                }
+                row_abs_sums.push(sum);
+            }
+            let norm = row_abs_sums.iter().copied().fold(0.0, f64::max);
+            let reversed =
+                Triangle::from_fn(new_n, |i, j| self.lower.at(new_n - 1 - j, new_n - 1 - i));
+            self.row_abs_sums = row_abs_sums;
+            self.norm = norm;
+            self.reversed = reversed;
+            Ok(())
+        })
     }
 
     /// Replaces the `nrhs` columns of `x` by the solutions of `L y = x`.
@@ -459,7 +659,85 @@ pub fn proves_positive_definite(
     shift: f64,
 ) -> Result<bool, SpdFactorError> {
     let a = Stored::new(a.as_ref(), n, order)?;
-    Ok(in_default(|| completes_below(a, n, shift)))
+    Ok(in_default(|| {
+        completes_below_fn(n, shift, |i, j| a.at(i, j))
+    }))
+}
+
+/// Proves that `A + shift I` is positive definite from a row-major packed lower triangle of length
+/// `n * (n + 1) / 2`. `false` is no statement.
+pub fn proves_positive_definite_packed(
+    a_packed: impl AsRef<[f64]>,
+    n: usize,
+    shift: f64,
+) -> Result<bool, SpdFactorError> {
+    let a = a_packed.as_ref();
+    if packed_lower_len(n) != Some(a.len()) {
+        return Err(SpdFactorError::Shape);
+    }
+    Ok(in_default(|| {
+        completes_below_fn(n, shift, |i, j| a[packed_index(i, j)])
+    }))
+}
+
+/// Compensated `Dot2` triangular solve against a row-major packed lower triangle `L` of length
+/// `n * (n + 1) / 2`.
+///
+/// Replaces the `nrhs` columns of `x` by the solutions of `L y = x` when `trans` is `false`, or
+/// `L^T y = x` when `trans` is `true`. Uses the exact summation order of [`SpdFactor::forward`]
+/// and [`SpdFactor::backward`], matching them bit for bit.
+pub fn packed_trsm_dot2(
+    trans: bool,
+    lower_packed: &[f64],
+    n: usize,
+    x: &mut [f64],
+    nrhs: usize,
+    order: StorageOrder,
+) -> Result<(), SpdFactorError> {
+    if packed_lower_len(n) != Some(lower_packed.len()) || n.checked_mul(nrhs) != Some(x.len()) {
+        return Err(SpdFactorError::Shape);
+    }
+    if x.is_empty() {
+        return Ok(());
+    }
+    for i in 0..n {
+        let diag = lower_packed[packed_index(i, i)];
+        if !diag.is_finite() || diag == 0.0 {
+            return Err(SpdFactorError::Pivot {
+                column: i,
+                value: diag,
+            });
+        }
+    }
+    let at = |i: usize, r: usize| match order {
+        StorageOrder::RowMajor => i * nrhs + r,
+        StorageOrder::ColMajor => r * n + i,
+    };
+    in_default(|| {
+        if !trans {
+            for r in 0..nrhs {
+                for i in 0..n {
+                    let row = &lower_packed[packed_index(i, 0)..];
+                    let mut sum = Sum2::from_value(x[at(i, r)]);
+                    for k in 0..i {
+                        sum.add_prod(row[k], -x[at(k, r)]);
+                    }
+                    x[at(i, r)] = sum.value() / row[i];
+                }
+            }
+        } else {
+            for r in 0..nrhs {
+                for i in (0..n).rev() {
+                    let mut sum = Sum2::from_value(x[at(i, r)]);
+                    for k in (i + 1..n).rev() {
+                        sum.add_prod(lower_packed[packed_index(k, i)], -x[at(k, r)]);
+                    }
+                    x[at(i, r)] = sum.value() / lower_packed[packed_index(i, i)];
+                }
+            }
+        }
+    });
+    all_finite(x)
 }
 
 // A diagonal matrix of powers of two scales `A + shift I` to `M` with a diagonal in [1, 4), and
@@ -472,7 +750,7 @@ pub fn proves_positive_definite(
 // The norm of `E` is at most `sum_j d_j^2 <= c`, and `x^T M x = |R x|^2 + x^T (c I - E) x` is
 // positive for every nonzero `x`, because the diagonal of `R` is. The factor on `c` covers the
 // rounding of the sum itself and at most `(n + 2) 2^-1074` of underflow in each entry.
-fn completes_below(a: Stored<'_>, n: usize, shift: f64) -> bool {
+fn completes_below_fn(n: usize, shift: f64, entry: impl Fn(usize, usize) -> f64 + Sync) -> bool {
     if n > 1 << 25 {
         return false;
     }
@@ -481,7 +759,7 @@ fn completes_below(a: Stored<'_>, n: usize, shift: f64) -> bool {
     let mut rows = vec![(0.0, 0_i32); n];
     let mut c = 0.0;
     for (j, row) in rows.iter_mut().enumerate() {
-        let (sum, error) = two_sum(a.at(j, j), shift);
+        let (sum, error) = two_sum(entry(j, j), shift);
         let diagonal = if error >= 0.0 { sum } else { sum.next_down() };
         if !(sum < f64::INFINITY && diagonal >= f64::MIN_POSITIVE) {
             return false;
@@ -497,7 +775,7 @@ fn completes_below(a: Stored<'_>, n: usize, shift: f64) -> bool {
         if i == j {
             (diagonal - c).next_down()
         } else {
-            a.at(i, j) * pow2_normal(down + right)
+            entry(i, j) * pow2_normal(down + right)
         }
     });
     m.factor::<false>().is_ok()

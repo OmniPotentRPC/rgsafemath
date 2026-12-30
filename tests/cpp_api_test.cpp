@@ -1096,6 +1096,24 @@ int main() {
         CHECK(SpdFactor(ones, 2, SpdFactor::row_major, 3.0).lower(SpdFactor::row_major)[0] == 2.0);
         CHECK(rgsafemath::proves_positive_definite(a, 2, SpdFactor::row_major, -2.0));
         CHECK(!rgsafemath::proves_positive_definite(ones, 2, SpdFactor::row_major));
+
+        const double a3_packed[6] = {4.0, 2.0, 5.0, -2.0, 1.0, 11.0};
+        SpdFactor pf = SpdFactor::from_packed(a3_packed, 2);
+        const double cross[2] = {-2.0, 1.0};
+        const double diag1[1] = {11.0};
+        pf.border(cross, diag1, 1, SpdFactor::row_major);
+        const auto lp = pf.lower_packed();
+        CHECK((lp == std::vector<double>{2.0, 1.0, 2.0, -1.0, 1.0, 3.0}));
+        SpdFactor pf2 = SpdFactor::from_packed(a3_packed, 1);
+        pf2.border_packed_tail(a3_packed + 1, 2);
+        CHECK(pf2.lower_packed() == lp);
+        CHECK(rgsafemath::proves_positive_definite_packed(a3_packed, 3));
+        double rhs3[3] = {2.0, 6.0, 10.0};
+        double ref3[3];
+        pf.solve(rhs3, ref3);
+        rgsafemath::packed_trsm_dot2(false, lp.data(), 3, rhs3, rhs3);
+        rgsafemath::packed_trsm_dot2(true, lp.data(), 3, rhs3, rhs3);
+        CHECK(rhs3[0] == ref3[0] && rhs3[1] == ref3[1] && rhs3[2] == ref3[2]);
     }
 
     // Length 8 of the optional header follows the same association as the

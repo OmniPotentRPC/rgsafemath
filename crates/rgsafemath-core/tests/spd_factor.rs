@@ -422,3 +422,178 @@ fn lengths_that_do_not_fit_are_an_error() {
         assert_eq!(f.backward(&mut [], 1, order), Err(SpdFactorError::Shape));
     }
 }
+
+fn pack_lower(a: &[f64], n: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(rgsafemath_core::packed_lower_len(n).unwrap());
+    for i in 0..n {
+        for j in 0..=i {
+            out.push(a[i * n + j]);
+        }
+    }
+    out
+}
+
+#[test]
+fn packed_factor_border_and_trsm_match_full_bit_for_bit() {
+    use rgsafemath_core::{packed_lower_len, packed_trsm_dot2, proves_positive_definite_packed};
+
+    assert_eq!(packed_lower_len(0), Some(0));
+    assert_eq!(packed_lower_len(1), Some(1));
+    assert_eq!(packed_lower_len(5), Some(15));
+    assert_eq!(packed_lower_len(usize::MAX), None);
+
+    let mut rng = Random(9);
+    for &(n0, steps, shift) in &[
+        (0usize, &[1usize, 7, 8, 9][..], 0.0),
+        (3, &[1, 4, 1, 8, 13], 0.0),
+        (7, &[1, 1, 6, 9], 1e-4),
+        (8, &[3, 5, 11], 0.25),
+        (15, &[2, 16, 17], 0.0),
+    ] {
+        let total: usize = n0 + steps.iter().sum::<usize>();
+        let a = definite(&mut rng, total, 3.0);
+        let a_packed = pack_lower(&a, total);
+
+        let full = SpdFactor::factor_with_shift(&a, total, StorageOrder::RowMajor, shift)
+            .expect("full definite");
+        let full_packed =
+            SpdFactor::factor_packed_with_shift(&a_packed, total, shift).expect("packed definite");
+        assert_eq!(
+            bits(&full_packed.lower(StorageOrder::RowMajor)),
+            bits(&full.lower(StorageOrder::RowMajor))
+        );
+        assert_eq!(
+            bits(&full_packed.lower_packed()),
+            bits(&full.lower_packed())
+        );
+        assert_eq!(
+            full_packed.cond_one_norm().to_bits(),
+            full.cond_one_norm().to_bits()
+        );
+        assert_eq!(full_packed.log_det().to_bits(), full.log_det().to_bits());
+        assert_eq!(
+            proves_positive_definite_packed(&a_packed, total, shift).unwrap(),
+            proves_positive_definite(&a, total, StorageOrder::RowMajor, shift).unwrap()
+        );
+
+        // Incremental bordering via `border` (alternating RowMajor/ColMajor) and `border_packed_tail`.
+        let n0_len = packed_lower_len(n0).unwrap();
+        let mut inc_blocks =
+            SpdFactor::factor_packed_with_shift(&a_packed[..n0_len], n0, shift).expect("n0 block");
+        let mut inc_tail =
+            SpdFactor::factor_packed_with_shift(&a_packed[..n0_len], n0, shift).expect("n0 tail");
+
+        let mut cur = n0;
+        for (step_idx, &b) in steps.iter().enumerate() {
+            let old_len = packed_lower_len(cur).unwrap();
+            let new_len = packed_lower_len(cur + b).unwrap();
+            let cross_order = ORDERS[step_idx % 2];
+            let mut cross = vec![0.0; b * cur];
+            for r in 0..b {
+                for j in 0..cur {
+                    let idx = match cross_order {
+                        StorageOrder::RowMajor => r * cur + j,
+                        StorageOrder::ColMajor => j * b + r,
+                    };
+                    cross[idx] = a[(cur + r) * total + j];
+                }
+            }
+            let mut diag_packed = Vec::with_capacity(packed_lower_len(b).unwrap());
+            for r in 0..b {
+                for c in 0..=r {
+                    diag_packed.push(a[(cur + r) * total + (cur + c)]);
+                }
+            }
+            inc_blocks
+                .border(&cross, &diag_packed, b, cross_order)
+                .expect("border block");
+            inc_tail
+                .border_packed_tail(&a_packed[old_len..new_len], b)
+                .expect("border tail");
+            cur += b;
+        }
+
+        assert_eq!(inc_blocks.dimension(), total);
+        assert_eq!(inc_tail.dimension(), total);
+        assert_eq!(bits(&inc_blocks.lower_packed()), bits(&full.lower_packed()));
+        assert_eq!(bits(&inc_tail.lower_packed()), bits(&full.lower_packed()));
+        assert_eq!(
+            inc_blocks.cond_one_norm().to_bits(),
+            full.cond_one_norm().to_bits()
+        );
+        assert_eq!(
+            inc_tail.cond_one_norm().to_bits(),
+            full.cond_one_norm().to_bits()
+        );
+        assert_eq!(inc_blocks.log_det().to_bits(), full.log_det().to_bits());
+        assert_eq!(inc_tail.log_det().to_bits(), full.log_det().to_bits());
+
+        // Compare `packed_trsm_dot2` against `SpdFactor::{forward, backward}` bit for bit.
+        let l_packed = full.lower_packed();
+        for nrhs in [1usize, 3, 9] {
+            let rhs: Vec<f64> = (0..total * nrhs).map(|_| rng.signed()).collect();
+            for order in ORDERS {
+                let mut ref_fwd = rhs.clone();
+                let mut got_fwd = rhs.clone();
+                full.forward(&mut ref_fwd, nrhs, order).unwrap();
+                packed_trsm_dot2(false, &l_packed, total, &mut got_fwd, nrhs, order).unwrap();
+                assert_eq!(
+                    bits(&got_fwd),
+                    bits(&ref_fwd),
+                    "packed forward {total}/{nrhs}"
+                );
+
+                let mut ref_bwd = rhs.clone();
+                let mut got_bwd = rhs.clone();
+                full.backward(&mut ref_bwd, nrhs, order).unwrap();
+                packed_trsm_dot2(true, &l_packed, total, &mut got_bwd, nrhs, order).unwrap();
+                assert_eq!(
+                    bits(&got_bwd),
+                    bits(&ref_bwd),
+                    "packed backward {total}/{nrhs}"
+                );
+
+                let mut ref_sol = rhs.clone();
+                let mut inc_sol = rhs.clone();
+                full.solve(&mut ref_sol, nrhs, order).unwrap();
+                inc_blocks.solve(&mut inc_sol, nrhs, order).unwrap();
+                assert_eq!(
+                    bits(&inc_sol),
+                    bits(&ref_sol),
+                    "bordered solve {total}/{nrhs}"
+                );
+            }
+        }
+    }
+
+    // Pivot failure during bordering must leave the factor completely intact.
+    let base = [4.0, 2.0, 5.0];
+    let mut f = SpdFactor::factor_packed(base, 2).unwrap();
+    let snap_l = f.lower_packed();
+    let snap_cond = f.cond_one_norm().to_bits();
+    let bad_err = f.border_packed_tail(&[2.0, 1.0, 0.5], 1).unwrap_err();
+    assert!(matches!(bad_err, SpdFactorError::Pivot { column: 2, .. }));
+    assert_eq!(f.dimension(), 2);
+    assert_eq!(bits(&f.lower_packed()), bits(&snap_l));
+    assert_eq!(f.cond_one_norm().to_bits(), snap_cond);
+
+    // Zero diagonal in packed_trsm_dot2 returns Pivot error without mutating x.
+    let mut x = [3.0, 4.0];
+    let trsm_err = packed_trsm_dot2(
+        false,
+        &[2.0, 1.0, 0.0],
+        2,
+        &mut x,
+        1,
+        StorageOrder::ColMajor,
+    )
+    .unwrap_err();
+    assert_eq!(
+        trsm_err,
+        SpdFactorError::Pivot {
+            column: 1,
+            value: 0.0
+        }
+    );
+    assert_eq!(x, [3.0, 4.0]);
+}

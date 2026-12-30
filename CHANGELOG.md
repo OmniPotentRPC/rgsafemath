@@ -13,6 +13,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `rgsafemath_cuda_rows.hpp` launches the Rust kernels of the means and the rows on CUDA, from the PTX that `scripts/native_build.py` writes.
 - `scripts/build_stable_torch.py` accepts the headers of PyTorch 2.15, also from conda-forge.
 
+### Changed
+- `gemv_dot2` shares the rows of a matrix with the threads of the pool from `2^22` entries on, with identical bits. Smaller matrices stay on the calling thread. With eight threads a shared matrix takes `0.1` to `0.3` times as long on an idle machine, and `0.6` to `1.0` times as long on a busy one.
+
 ### Fixed
 - With the stable library, a PyTorch operator raises `TypeError` for a wrapper subclass without storage also under `grad`, `vmap`, `jvp` and `torch.compile`. The process could crash there.
 - An operation over an empty `vmap` batch stays attached to all of its inputs, and its first gradients and the mixed second gradient are zero. A backward through the reductions, `ozaki2_matmul` or `gemm_exact_residual` raised an error there.

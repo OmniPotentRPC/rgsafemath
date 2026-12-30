@@ -608,8 +608,8 @@ A cell of =--= marks kernels not wrapped in Fortran.
   fractions.
   See =tests/q112_recovery.cpp= for checks at every prefix, including the
   endpoint convention.
-  For 24 moduli, =paired24.hpp= provides fixed two-sum conversions using
-  101 or 104 bits per weight, or 96 or 98 bits per table entry.
+  For 24 moduli, =paired24.hpp= provides fixed two-sum conversions using 101 or
+  104 bits per weight, or 96 or 98 bits per table entry.
 
 * Systems, HPC, Google Highway, Eigen3, and ML graph benchmarks (v0.4.0)
 

@@ -217,8 +217,8 @@ pub use ozaki::{
 pub use power::{cbrt_certified, hypot_certified, pow_certified};
 pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
 pub use residual_bounds::{
-    InverseResidualBound, ResidualBoundError, fma_residual_bound_colmajor, inverse_residual_bound,
-    row_abs_upper_colmajor,
+    InverseResidualBound, ResidualBoundError, ResidualDims, fma_residual_bound_colmajor,
+    inverse_residual_bound, row_abs_upper_colmajor,
 };
 pub use short_rows::dot2_rows;
 pub use siam::{

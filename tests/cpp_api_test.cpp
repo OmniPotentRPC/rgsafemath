@@ -1128,6 +1128,20 @@ int main() {
         const double hd9 = rgsafemath::dot_plain_simd(x9, y9, 9);
         const double ad9 = rgsafemath_dot_plain_simd(x9, y9, 9);
         CHECK(std::memcmp(&hd9, &ad9, sizeof(double)) == 0);
+        double x33[33];
+        double y33[33];
+        for (std::size_t i = 0; i < 33; ++i) {
+            x33[i] = x8[i % 8] * (1.0 + 0.03 * static_cast<double>(i));
+            y33[i] = y8[i % 8] * (1.0 - 0.02 * static_cast<double>(i));
+        }
+        for (std::size_t n = 8; n <= 33; ++n) {
+            const double hni = rgsafemath::norm2_plain(x33, n);
+            const double ani = rgsafemath_norm2_plain(x33, n);
+            CHECK(std::memcmp(&hni, &ani, sizeof(double)) == 0);
+            const double hdi = rgsafemath::dot_plain_simd(x33, y33, n);
+            const double adi = rgsafemath_dot_plain_simd(x33, y33, n);
+            CHECK(std::memcmp(&hdi, &adi, sizeof(double)) == 0);
+        }
     }
 
     // The length-3 optional dot starts at +0, as the optional C ABI does.

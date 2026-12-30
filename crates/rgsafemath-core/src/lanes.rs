@@ -1922,6 +1922,14 @@ pub(crate) mod neon {
             }
         }
         #[inline(always)]
+        fn all_equal(self, rhs: Self) -> bool {
+            // SAFETY: NEON is enabled by the enclosing module cfg.
+            unsafe {
+                let eq = vceqq_f64(self.0, rhs.0);
+                (vgetq_lane_u64::<0>(eq) & vgetq_lane_u64::<1>(eq)) == u64::MAX
+            }
+        }
+        #[inline(always)]
         fn all_negative(self) -> bool {
             unsafe {
                 let u = vreinterpretq_u64_f64(self.0);

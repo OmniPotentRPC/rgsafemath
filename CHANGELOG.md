@@ -18,6 +18,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `residue_gemm_mod_u8` packs `B` once and sums several rows and vectors at a time with AVX-512 VNNI or AVX2, with identical results. The packing starts at 2048 products, and fewer than 512 run without vectors. A square product of 64 takes about a sixth of the time with VNNI.
 - `centered_crt_gemm_i64` finds the radius of narrow entries in 128 bits and looks up the multiples of its weights. It reduces and reconstructs on all threads. A square product of 64 takes `0.4` to `0.6` times as long.
 - The products, dots and sums of `f16` and `bf16` values add without an error while the significands allow it, in vectors, and large products on all threads. With AVX-512F a square product of 64 takes `0.01` to `0.05` times as long, less for values of similar size. A long `f16` dot takes `0.2` to `0.4` times as long on values of similar size and `0.5` to `0.7` times on random bits. Every bit stays, also those of a NaN.
+- `log_sum_exp_certified` finds the maximum and the distances from it in vectors, with identical bits. A thousand values take about half as long with AVX-512F.
 
 ### Fixed
 - With the stable library, a PyTorch operator raises `TypeError` for a wrapper subclass without storage also under `grad`, `vmap`, `jvp` and `torch.compile`. The process could crash there.

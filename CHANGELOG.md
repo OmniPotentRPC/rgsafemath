@@ -4,6 +4,16 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- The `Binary128Interval` type exposes standard `core::ops::{Add, Sub, Mul, Div, Neg}` trait implementations in `rgsafemath-core`.
+- The `ResidualDims` struct groups row and column dimensions for outward column-major residual bounds, keeping the public Rust signature within four arguments.
+
+### Fixed
+- Added `all_equal` to the AArch64 vector (`V64x2`) lane implementation (`crates/rgsafemath-core/src/lanes.rs`) using IEEE-754 ordered comparisons so AArch64 wheels and C libraries compile cleanly.
+- Stored `MAX_INNER_DIM` as `u64` in `crates/rgsafemath-core/src/residual_bounds.rs` so 32-bit `wasm32` and Pyodide builds no longer overflow `usize` during constant evaluation.
+- Aligned the C++20 short plain single instruction, multiple data (SIMD) reduction path (`include/rgsafemath.hpp`) for `8 <= n <= 32` with the four-block eight-lane pairwise tree and `2^-800` lower window bound in `rgsafemath-core`, preventing contraction drift under `-ffp-contract=fast`.
+- Reflowed Org documentation under `docs/orgmode/` to pass `snapper --check`.
+
 ## [0.20.0] - 2026-12-29
 
 ### Added

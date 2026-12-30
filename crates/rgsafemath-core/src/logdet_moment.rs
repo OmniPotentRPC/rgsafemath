@@ -121,11 +121,10 @@ mod tests {
             let iv = logdet_moment_from_spectrum(eigs).expect("valid contraction");
             let mut exact = Binary128Interval::ZERO;
             for &x in eigs {
-                let term = Binary128Interval::ONE
-                    .add(Binary128Interval::from_f64(x))
+                let term = (Binary128Interval::ONE + Binary128Interval::from_f64(x))
                     .ln()
                     .expect("1 + x > 0");
-                exact = exact.add(term);
+                exact = exact + term;
             }
             assert!(
                 Binary128::from_f64(iv.lo).le(exact.lo) && exact.hi.le(Binary128::from_f64(iv.hi)),

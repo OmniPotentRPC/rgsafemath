@@ -226,33 +226,6 @@ impl Binary128Interval {
         }
     }
 
-    /// Outward interval addition `self + rhs`.
-    #[inline]
-    pub fn add(self, rhs: Self) -> Self {
-        if self.lo.is_zero() && self.hi.is_zero() {
-            return rhs;
-        }
-        if rhs.lo.is_zero() && rhs.hi.is_zero() {
-            return self;
-        }
-        Self {
-            lo: self.lo.add(rhs.lo).next_down(),
-            hi: self.hi.add(rhs.hi).next_up(),
-        }
-    }
-
-    /// Outward interval subtraction `self - rhs`.
-    #[inline]
-    pub fn sub(self, rhs: Self) -> Self {
-        if rhs.lo.is_zero() && rhs.hi.is_zero() {
-            return self;
-        }
-        Self {
-            lo: self.lo.sub(rhs.hi).next_down(),
-            hi: self.hi.sub(rhs.lo).next_up(),
-        }
-    }
-
     /// Outward nonnegative interval multiplication (requires `lo >= 0` for both operands).
     #[inline]
     pub fn pmul(self, rhs: Self) -> Self {
@@ -270,24 +243,6 @@ impl Binary128Interval {
         }
     }
 
-    /// Outward general interval multiplication for arbitrary signs.
-    #[inline]
-    pub fn mul(self, rhs: Self) -> Self {
-        if (self.lo.is_zero() && self.hi.is_zero()) || (rhs.lo.is_zero() && rhs.hi.is_zero()) {
-            return Self::ZERO;
-        }
-        let p00 = self.lo.mul(rhs.lo);
-        let p01 = self.lo.mul(rhs.hi);
-        let p10 = self.hi.mul(rhs.lo);
-        let p11 = self.hi.mul(rhs.hi);
-        let lo = p00.min(p01).min(p10).min(p11);
-        let hi = p00.max(p01).max(p10).max(p11);
-        Self {
-            lo: lo.next_down(),
-            hi: hi.next_up(),
-        }
-    }
-
     /// Outward nonnegative interval division `self / rhs` (requires `self >= 0`, `rhs.lo > 0`).
     #[inline]
     pub fn pdiv(self, rhs: Self) -> Self {
@@ -302,30 +257,6 @@ impl Binary128Interval {
                 lo
             },
             hi: self.hi.div(rhs.lo).next_up(),
-        }
-    }
-
-    /// Outward division `self / rhs` where `rhs` does not contain zero.
-    #[inline]
-    pub fn div(self, rhs: Self) -> Self {
-        if rhs.lo.gt(Binary128::ZERO) {
-            if self.lo.ge(Binary128::ZERO) {
-                return self.pdiv(rhs);
-            }
-            if self.hi.le(Binary128::ZERO) {
-                return self.negate().pdiv(rhs).negate();
-            }
-            return Self {
-                lo: self.lo.div(rhs.lo).next_down(),
-                hi: self.hi.div(rhs.lo).next_up(),
-            };
-        }
-        if rhs.hi.lt(Binary128::ZERO) {
-            return self.negate().div(rhs.negate());
-        }
-        Self {
-            lo: Binary128::NAN,
-            hi: Binary128::NAN,
         }
     }
 
@@ -409,36 +340,85 @@ impl Neg for Binary128Interval {
 impl Add for Binary128Interval {
     type Output = Self;
 
+    /// Outward interval addition `self + rhs`.
     #[inline]
     fn add(self, rhs: Self) -> Self {
-        Self::add(self, rhs)
+        if self.lo.is_zero() && self.hi.is_zero() {
+            return rhs;
+        }
+        if rhs.lo.is_zero() && rhs.hi.is_zero() {
+            return self;
+        }
+        Self {
+            lo: self.lo.add(rhs.lo).next_down(),
+            hi: self.hi.add(rhs.hi).next_up(),
+        }
     }
 }
 
 impl Sub for Binary128Interval {
     type Output = Self;
 
+    /// Outward interval subtraction `self - rhs`.
     #[inline]
     fn sub(self, rhs: Self) -> Self {
-        Self::sub(self, rhs)
+        if rhs.lo.is_zero() && rhs.hi.is_zero() {
+            return self;
+        }
+        Self {
+            lo: self.lo.sub(rhs.hi).next_down(),
+            hi: self.hi.sub(rhs.lo).next_up(),
+        }
     }
 }
 
 impl Mul for Binary128Interval {
     type Output = Self;
 
+    /// Outward general interval multiplication for arbitrary signs.
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        Self::mul(self, rhs)
+        if (self.lo.is_zero() && self.hi.is_zero()) || (rhs.lo.is_zero() && rhs.hi.is_zero()) {
+            return Self::ZERO;
+        }
+        let p00 = self.lo.mul(rhs.lo);
+        let p01 = self.lo.mul(rhs.hi);
+        let p10 = self.hi.mul(rhs.lo);
+        let p11 = self.hi.mul(rhs.hi);
+        let lo = p00.min(p01).min(p10).min(p11);
+        let hi = p00.max(p01).max(p10).max(p11);
+        Self {
+            lo: lo.next_down(),
+            hi: hi.next_up(),
+        }
     }
 }
 
 impl Div for Binary128Interval {
     type Output = Self;
 
+    /// Outward division `self / rhs` where `rhs` does not contain zero.
     #[inline]
     fn div(self, rhs: Self) -> Self {
-        Self::div(self, rhs)
+        if rhs.lo.gt(Binary128::ZERO) {
+            if self.lo.ge(Binary128::ZERO) {
+                return self.pdiv(rhs);
+            }
+            if self.hi.le(Binary128::ZERO) {
+                return self.negate().pdiv(rhs).negate();
+            }
+            return Self {
+                lo: self.lo.div(rhs.lo).next_down(),
+                hi: self.hi.div(rhs.lo).next_up(),
+            };
+        }
+        if rhs.hi.lt(Binary128::ZERO) {
+            return self.negate() / rhs.negate();
+        }
+        Self {
+            lo: Binary128::NAN,
+            hi: Binary128::NAN,
+        }
     }
 }
 
@@ -459,10 +439,10 @@ fn atanh_nonneg(a: Binary128) -> Binary128Interval {
     for k in 1..TERMS {
         pow = pow.pmul(a2);
         let term = pow.pdiv(Binary128Interval::from_u64(2 * k + 1));
-        sum = sum.add(term);
+        sum = sum + term;
     }
     let next_pow = pow.pmul(a2);
-    let denom = Binary128Interval::ONE.sub(a2);
+    let denom = Binary128Interval::ONE - a2;
     let tail = next_pow.pdiv(Binary128Interval::from_u64(2 * TERMS + 1).pmul(denom));
     Binary128Interval {
         lo: sum.lo,
@@ -494,9 +474,7 @@ fn ln_point(v: Binary128) -> Option<Binary128Interval> {
         e += 1;
     }
     let m_iv = Binary128Interval::point(m);
-    let t = m_iv
-        .sub(Binary128Interval::ONE)
-        .div(m_iv.add(Binary128Interval::ONE));
+    let t = (m_iv - Binary128Interval::ONE) / (m_iv + Binary128Interval::ONE);
     let atanh_lo = if t.lo.sign_bit() != 0 {
         atanh_nonneg(t.lo.neg()).negate().lo
     } else {
@@ -507,12 +485,12 @@ fn ln_point(v: Binary128) -> Option<Binary128Interval> {
     } else {
         atanh_nonneg(t.hi).hi
     };
-    let ln_m = Binary128Interval::new(atanh_lo, atanh_hi).mul(Binary128Interval::TWO);
+    let ln_m = Binary128Interval::new(atanh_lo, atanh_hi) * Binary128Interval::TWO;
     if e == 0 {
         return Some(ln_m);
     }
-    let e_ln2 = Binary128Interval::from_i64(i64::from(e)).mul(Binary128Interval::LN2);
-    Some(ln_m.add(e_ln2))
+    let e_ln2 = Binary128Interval::from_i64(i64::from(e)) * Binary128Interval::LN2;
+    Some(ln_m + e_ln2)
 }
 
 #[cfg(test)]

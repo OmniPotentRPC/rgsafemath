@@ -1146,12 +1146,12 @@ fn asymp_qp(n: usize, inv2: Binary128Interval) -> Option<Binary128Interval> {
             return None;
         }
         if j % 2 == 1 {
-            s = s.sub(term);
+            s = s - term;
             if s.lo.gt(out.lo) {
                 out.lo = s.lo;
             }
         } else {
-            s = s.add(term);
+            s = s + term;
             if s.hi.lt(out.hi) {
                 out.hi = s.hi;
             }
@@ -1169,11 +1169,11 @@ fn asymp_qp(n: usize, inv2: Binary128Interval) -> Option<Binary128Interval> {
 #[inline]
 fn terminal_qp(j: usize, inv2: Binary128Interval) -> Binary128Interval {
     let mut a =
-        Binary128Interval::ONE.add(Binary128Interval::from_u64((2 * (j + 1)) as u64).pmul(inv2));
+        Binary128Interval::ONE + Binary128Interval::from_u64((2 * (j + 1)) as u64).pmul(inv2);
     if a.lo.lt(Binary128::ONE) {
         a.lo = Binary128::ONE;
     }
-    let b = Binary128Interval::ONE.add(a.sqrt());
+    let b = Binary128Interval::ONE + a.sqrt();
     Binary128Interval::from_u64((j + 1) as u64).pdiv(b)
 }
 
@@ -1184,12 +1184,10 @@ fn cf_profile_qp(n: usize, inv2: Binary128Interval) -> Option<(Vec<Binary128Inte
     while depth <= MAX_CF_DEPTH {
         let u = terminal_qp(depth, inv2);
         let t = terminal_qp(depth + 1, inv2);
-        let mut s = Binary128Interval::from_u64((depth + 1) as u64).pdiv(
-            Binary128Interval::TWO.pmul(
-                Binary128Interval::ONE
-                    .add(inv2.pmul(Binary128Interval::new(Binary128::ZERO, t.hi))),
-            ),
-        );
+        let mut s =
+            Binary128Interval::from_u64((depth + 1) as u64).pdiv(Binary128Interval::TWO.pmul(
+                Binary128Interval::ONE + inv2.pmul(Binary128Interval::new(Binary128::ZERO, t.hi)),
+            ));
         if u.hi.lt(s.hi) {
             s.hi = u.hi;
         }
@@ -1198,7 +1196,7 @@ fn cf_profile_qp(n: usize, inv2: Binary128Interval) -> Option<(Vec<Binary128Inte
         }
         for j in (0..depth).rev() {
             s = Binary128Interval::from_u64((j + 1) as u64)
-                .pdiv(Binary128Interval::TWO.pmul(Binary128Interval::ONE.add(inv2.pmul(s))));
+                .pdiv(Binary128Interval::TWO.pmul(Binary128Interval::ONE + inv2.pmul(s)));
             if j <= n {
                 sval[j] = s;
             }
@@ -1248,12 +1246,12 @@ fn small_x_qp(n: usize, x: Binary128) -> Option<(Vec<Binary128Interval>, u32)> {
                 return None;
             }
             if k % 2 == 1 {
-                s[j] = s[j].sub(term);
+                s[j] = s[j] - term;
                 if s[j].lo.gt(f[j].lo) {
                     f[j].lo = s[j].lo;
                 }
             } else {
-                s[j] = s[j].add(term);
+                s[j] = s[j] + term;
                 if s[j].hi.lt(f[j].hi) {
                     f[j].hi = s[j].hi;
                 }
@@ -1315,7 +1313,7 @@ fn profile_qp_raw(n: usize, x: Binary128) -> Option<QpProfileRaw> {
         (ErfcxMomentMethod::AsymptoticQuad, 0)
     } else {
         let (sval, steps) = cf_profile_qp(n, inv2)?;
-        a[0] = Binary128Interval::ONE.pdiv(Binary128Interval::ONE.add(inv2.pmul(sval[0])));
+        a[0] = Binary128Interval::ONE.pdiv(Binary128Interval::ONE + inv2.pmul(sval[0]));
         for j in 0..n {
             let c = Binary128Interval::TWO
                 .pmul(sval[j])

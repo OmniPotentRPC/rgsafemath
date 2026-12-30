@@ -23,11 +23,12 @@ note() { printf '%s\n' "$*" | tee -a "${LOG}/notes.txt"; }
 run_logged() {
   local log_file="$1"
   shift
-  if ! "$@" >"${log_file}" 2>&1; then
+  "$@" >"${log_file}" 2>&1 || {
+    local status=$?
     echo "FAILED (${log_file}):" >&2
     tail -n 80 "${log_file}" >&2 || true
-    return 1
-  fi
+    return "${status}"
+  }
 }
 
 # shellcheck disable=SC1091
@@ -82,52 +83,58 @@ note "c++ abi ran"
 # cannot link it. Rebuild std with the same target features. `+atomics` is
 # still a bootstrap flag on this toolchain.
 rustup component add rust-src >/dev/null
-CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
+run_logged "${LOG}/capi-pthread-build.log" \
+  env CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+atomics,+simd128,+bulk-memory,+mutable-globals -C link-arg=-pthread -C link-arg=-sSIDE_MODULE=2" \
 RUSTC_BOOTSTRAP=1 \
   cargo build -Z build-std=std,panic_unwind --release -p rgsafemath-capi \
     --target wasm32-unknown-emscripten \
-    --target-dir "${ROOT}/target/wasm-pthread" \
-  >"${LOG}/capi-pthread-build.log" 2>&1
+    --target-dir "${ROOT}/target/wasm-pthread"
 PLIB="${ROOT}/target/wasm-pthread/wasm32-unknown-emscripten/release/librgsafemath.a"
-emcc -O2 -std=c11 -Iinclude -Iintegrations/wasm -pthread \
+run_logged "${LOG}/collectives-link.log" \
+  emcc -O2 -std=c11 -Iinclude -Iintegrations/wasm -pthread \
   -sUSE_PTHREADS=1 -sPTHREAD_POOL_SIZE=4 \
   -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 \
   integrations/wasm/collective_test.c \
   integrations/wasm/mpi_shim.c \
   integrations/wasm/ucp_shim.c \
   "${PLIB}" \
-  -o "${LOG}/collectives.js" >"${LOG}/collectives-link.log" 2>&1
-node "${LOG}/collectives.js" >"${LOG}/collectives.txt" 2>&1
+  -o "${LOG}/collectives.js"
+run_logged "${LOG}/collectives.txt" \
+  node "${LOG}/collectives.js"
 note "mpi and ucp collectives ran"
 cat "${LOG}/collectives.txt"
 
 note "in-process mpi and ucx mailbox"
-emcc -O2 -std=c11 -Iinclude -Iwasm/mpi -Iwasm/ucx \
+run_logged "${LOG}/mailbox-rank1-link.txt" \
+  emcc -O2 -std=c11 -Iinclude -Iwasm/mpi -Iwasm/ucx \
   -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
   tests/wasm_collectives.c wasm/mpi/mpi_wasm.c wasm/ucx/ucp_wasm.c "${LIB}" \
-  -o "${LOG}/mailbox_rank1.js" >"${LOG}/mailbox-rank1-link.txt" 2>&1
-node "${LOG}/mailbox_rank1.js" 1 >"${LOG}/mailbox-rank1.txt" 2>&1
+  -o "${LOG}/mailbox_rank1.js"
+run_logged "${LOG}/mailbox-rank1.txt" \
+  node "${LOG}/mailbox_rank1.js" 1
 note "one-rank mailbox ran"
 cat "${LOG}/mailbox-rank1.txt"
-emcc -O2 -pthread -std=c11 -Wno-pthreads-mem-growth -Iinclude -Iwasm/mpi -Iwasm/ucx \
+run_logged "${LOG}/mailbox-rank4-link.txt" \
+  emcc -O2 -pthread -std=c11 -Wno-pthreads-mem-growth -Iinclude -Iwasm/mpi -Iwasm/ucx \
   -sALLOW_MEMORY_GROWTH=1 -sEXIT_RUNTIME=1 -sSTACK_SIZE=8388608 \
   -sPROXY_TO_PTHREAD -sPTHREAD_POOL_SIZE=8 \
   tests/wasm_collectives.c wasm/mpi/mpi_wasm.c wasm/ucx/ucp_wasm.c "${PLIB}" \
-  -o "${LOG}/mailbox_rank4.js" >"${LOG}/mailbox-rank4-link.txt" 2>&1
-node "${LOG}/mailbox_rank4.js" 4 >"${LOG}/mailbox-rank4.txt" 2>&1
+  -o "${LOG}/mailbox_rank4.js"
+run_logged "${LOG}/mailbox-rank4.txt" \
+  node "${LOG}/mailbox_rank4.js" 4
 note "four-rank mailbox ran"
 cat "${LOG}/mailbox-rank4.txt"
 
 note "par on emscripten atomics"
-CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
+run_logged "${LOG}/par-pthread.txt" \
+  env CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=emcc \
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER=node \
 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+atomics,+simd128,+bulk-memory,+mutable-globals -C link-arg=-pthread -C link-arg=-sUSE_PTHREADS=1 -C link-arg=-sPTHREAD_POOL_SIZE=4 -C link-arg=-sPTHREAD_POOL_SIZE_STRICT=4 -C link-arg=-sALLOW_MEMORY_GROWTH=1 -C link-arg=-sNODERAWFS=1 -C link-arg=-sEXIT_RUNTIME=1" \
 RUSTC_BOOTSTRAP=1 \
   cargo test -Z build-std=std,panic_unwind -p rgsafemath-core --features par \
     --target wasm32-unknown-emscripten --target-dir "${ROOT}/target/wasm-pthread" \
-    --lib emscripten_par_uses_more_than_one_worker -- --test-threads=1 \
-  >"${LOG}/par-pthread.txt" 2>&1
+    --lib emscripten_par_uses_more_than_one_worker -- --test-threads=1
 note "par pthread test ran"
 note "browser pthread main module"
 bash "${ROOT}/scripts/build_browser_threads.sh" | tee -a "${LOG}/notes.txt"

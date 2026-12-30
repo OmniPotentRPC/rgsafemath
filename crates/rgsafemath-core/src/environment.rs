@@ -490,7 +490,7 @@ mod tests {
     }
 
     /// The threads of a pool have the environment of the thread that has started it.
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     #[test]
     fn exact_functions_do_not_depend_on_the_environment_of_the_pool() {
         let mut bits = Bits(6);

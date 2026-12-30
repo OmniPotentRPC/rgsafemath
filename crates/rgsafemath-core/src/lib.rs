@@ -232,7 +232,11 @@ pub use siam::{
     safe_givens, solve_quadratic_real, subspace_angles_rad, welford_stats,
 };
 pub use simpson::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
-pub use spd::{SpdFactor, SpdFactorError, StorageOrder, proves_positive_definite};
+pub use spd::{
+    CUDA_PACKED_SPD_ENTRY_POINTS, CUDA_PACKED_SPD_KERNELS_SRC, SpdFactor, SpdFactorError,
+    StorageOrder, packed_lower_len, packed_trsm_dot2, proves_positive_definite,
+    proves_positive_definite_packed,
+};
 pub use special::{
     ERFCX_MOBIUS_REL_BOUND, cospi_certified, cospi_certified_slice, erf_certified,
     erf_certified_slice, erf_certified_slice_parallel, erfc_certified, erfc_certified_slice,

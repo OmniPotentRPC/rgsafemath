@@ -930,6 +930,63 @@ int main(void) {
         CHECK(proved == 0);
         CHECK(rgsafemath_proves_positive_definite(
                   ones, 2, RGSAFEMATH_ORDER_ROW_MAJOR, 0.0, NULL) == RGSAFEMATH_ERR_INVALID_ARG);
+
+        /* Row-major packed lower Cholesky, bordering, and packed Dot2 TRSM. */
+        size_t plen = 0;
+        CHECK(rgsafemath_spd_packed_len(3, &plen) == RGSAFEMATH_OK && plen == 6);
+        CHECK(rgsafemath_spd_packed_len(SIZE_MAX, &plen) == RGSAFEMATH_ERR_SHAPE);
+        /* L = [2 0 0; 1 2 0; -1 1 3] -> A = L L^T packed: [4; 2 5; -2 1 11]. */
+        const double a3_packed[6] = {4.0, 2.0, 5.0, -2.0, 1.0, 11.0};
+        rgsafemath_spd_factor *pf = NULL;
+        CHECK(rgsafemath_spd_factor_new_packed(a3_packed, 2, NULL, 0, &pf, NULL, NULL) ==
+              RGSAFEMATH_OK);
+        const double cross[2] = {-2.0, 1.0};
+        const double diag1[1] = {11.0};
+        CHECK(rgsafemath_spd_factor_border(
+                  pf, cross, diag1, 1, RGSAFEMATH_ORDER_ROW_MAJOR, NULL, NULL) == RGSAFEMATH_OK);
+        CHECK(rgsafemath_spd_factor_dim(pf) == 3);
+        double lp[6];
+        CHECK(rgsafemath_spd_factor_lower_packed(pf, lp) == RGSAFEMATH_OK);
+        CHECK(lp[0] == 2.0 && lp[1] == 1.0 && lp[2] == 2.0 &&
+              lp[3] == -1.0 && lp[4] == 1.0 && lp[5] == 3.0);
+        rgsafemath_spd_factor *pf_tail = NULL;
+        CHECK(rgsafemath_spd_factor_new_packed(a3_packed, 1, NULL, 0, &pf_tail, NULL, NULL) ==
+              RGSAFEMATH_OK);
+        CHECK(rgsafemath_spd_factor_border_packed_tail(
+                  pf_tail, a3_packed + 1, 2, NULL, NULL) == RGSAFEMATH_OK);
+        double lp_tail[6];
+        CHECK(rgsafemath_spd_factor_lower_packed(pf_tail, lp_tail) == RGSAFEMATH_OK);
+        for (size_t i = 0; i < 6; ++i) {
+            CHECK(lp_tail[i] == lp[i]);
+        }
+        /* Failed border leaves handle intact. */
+        const double bad_tail[4] = {0.0, 0.0, 0.0, -1.0};
+        size_t bad_col = 0;
+        double bad_val = 0.0;
+        CHECK(rgsafemath_spd_factor_border_packed_tail(
+                  pf_tail, bad_tail, 1, &bad_col, &bad_val) == RGSAFEMATH_ERR_PIVOT);
+        CHECK(bad_col == 3 && bad_val == -1.0 && rgsafemath_spd_factor_dim(pf_tail) == 3);
+
+        /* Packed TRSM forward + backward matches factor solve. */
+        const double b3[3] = {2.0, 6.0, 10.0};
+        double x3_ref[3], x3_got[3];
+        CHECK(rgsafemath_spd_factor_solve(pf, b3, x3_ref, 1, RGSAFEMATH_ORDER_COL_MAJOR) ==
+              RGSAFEMATH_OK);
+        CHECK(rgsafemath_packed_trsm_dot2(
+                  0, lp, 3, b3, x3_got, 1, RGSAFEMATH_ORDER_COL_MAJOR) == RGSAFEMATH_OK);
+        CHECK(rgsafemath_packed_trsm_dot2(
+                  1, lp, 3, x3_got, x3_got, 1, RGSAFEMATH_ORDER_COL_MAJOR) == RGSAFEMATH_OK);
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(x3_got[i] == x3_ref[i]);
+        }
+        CHECK(rgsafemath_packed_trsm_dot2(
+                  2, lp, 3, b3, x3_got, 1, RGSAFEMATH_ORDER_COL_MAJOR) ==
+              RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_proves_positive_definite_packed(a3_packed, 3, 0.0, &proved) ==
+                  RGSAFEMATH_OK &&
+              proved == 1);
+        rgsafemath_spd_factor_free(pf);
+        rgsafemath_spd_factor_free(pf_tail);
     }
 
     {

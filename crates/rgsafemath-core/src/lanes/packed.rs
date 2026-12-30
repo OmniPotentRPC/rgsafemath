@@ -554,6 +554,12 @@ pub trait Job4 {
     fn run<F: Four>(self) -> Self::Out;
 }
 
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[inline(never)]
+fn run_plain4<J: Job4>(job: J) -> J::Out {
+    job.run::<Numbers>()
+}
+
 /// Runs an 8-lane job with the widest vectors that this CPU has.
 #[inline(always)]
 pub fn dispatch<J: Job>(job: J) -> J::Out {
@@ -574,7 +580,7 @@ pub fn dispatch<J: Job>(job: J) -> J::Out {
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
-        job.run::<Pair<Numbers>>()
+        Numbers::apart(job)
     }
 }
 
@@ -594,7 +600,7 @@ pub fn dispatch4<J: Job4>(job: J) -> J::Out {
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
-        job.run::<Numbers>()
+        run_plain4(job)
     }
 }
 
@@ -1107,12 +1113,12 @@ mod neon {
     use super::{Four, Job, Job4, Pair};
     use core::arch::aarch64::*;
 
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn run_neon<J: Job>(job: J) -> J::Out {
         job.run::<Pair<Pair<V64x2>>>()
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn run_neon4<J: Job4>(job: J) -> J::Out {
         job.run::<Pair<V64x2>>()
     }

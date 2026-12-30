@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.20.6] - 2026-12-30
+
 ### Fixed
 - Run the archive helpers with Meson's own Python. CMake checks at configure time that its interpreter can read the scripts.
 

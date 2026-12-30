@@ -20,6 +20,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 - The products, dots and sums of `f16` and `bf16` values add without an error while the significands allow it, in vectors, and large products on all threads. With AVX-512F a square product of 64 takes `0.01` to `0.05` times as long, less for values of similar size. A long `f16` dot takes `0.2` to `0.4` times as long on values of similar size and `0.5` to `0.7` times on random bits. Every bit stays, also those of a NaN.
 - `log_sum_exp_certified` finds the maximum and the distances from it in vectors, with identical bits. A thousand values take about half as long with AVX-512F.
 - `exact_sum_f64` and `exact_dot_f64` add on the stack instead of the heap, with identical bits. One value takes `0.3` to `0.6` times as long, and a thousand `0.05` to `0.1` times.
+- `ruiz_equilibrate` takes the maxima and scales the entries of a matrix eight at a time from 16 columns and 24 entries on, with identical bits. A square matrix of 128 takes about half as long with AVX-512F.
 
 ### Fixed
 - With the stable library, a PyTorch operator raises `TypeError` for a wrapper subclass without storage also under `grad`, `vmap`, `jvp` and `torch.compile`. The process could crash there.

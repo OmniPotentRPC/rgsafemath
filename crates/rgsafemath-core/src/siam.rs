@@ -3596,6 +3596,24 @@ pub fn ruiz_equilibrate_with_iters(
     tol: f64,
 ) -> (Vec<f64>, Vec<f64>, usize) {
     assert_eq!(a.len(), m * n, "ruiz_equilibrate: slice length mismatch");
+    // Fewer entries, and shorter rows, do not repay a call for each walk.
+    if n >= 16 && a.len() >= 24 {
+        equilibrate::<true>(a, m, n, max_iters, tol)
+    } else {
+        equilibrate::<false>(a, m, n, max_iters, tol)
+    }
+}
+
+/// [`ruiz_equilibrate_with_iters`], with the walks of [`ruiz_wide`] if `WIDE`.
+/// It stays in the frame of its caller, because a matrix that is not finite returns at once.
+#[inline(always)]
+fn equilibrate<const WIDE: bool>(
+    a: &mut [f64],
+    m: usize,
+    n: usize,
+    max_iters: usize,
+    tol: f64,
+) -> (Vec<f64>, Vec<f64>, usize) {
     let mut dr = vec![1.0_f64; m];
     let mut dc = vec![1.0_f64; n];
     if m == 0 || n == 0 {
@@ -3614,19 +3632,23 @@ pub fn ruiz_equilibrate_with_iters(
     for _ in 0..max_iters {
         r_inf.fill(0.0);
         c_inf.fill(0.0);
-        for i in 0..m {
-            let row = &a[i * n..(i + 1) * n];
-            let mut rmax = 0.0_f64;
-            for (j, &v) in row.iter().enumerate() {
-                let av = v.abs();
-                if av > rmax {
-                    rmax = av;
+        if WIDE {
+            ruiz_wide(RuizStep::Maxima, a, &mut r_inf, &mut c_inf);
+        } else {
+            for i in 0..m {
+                let row = &a[i * n..(i + 1) * n];
+                let mut rmax = 0.0_f64;
+                for (j, &v) in row.iter().enumerate() {
+                    let av = v.abs();
+                    if av > rmax {
+                        rmax = av;
+                    }
+                    if av > c_inf[j] {
+                        c_inf[j] = av;
+                    }
                 }
-                if av > c_inf[j] {
-                    c_inf[j] = av;
-                }
+                r_inf[i] = rmax;
             }
-            r_inf[i] = rmax;
         }
         let mut max_dev = 0.0_f64;
         for &r in &r_inf {
@@ -3667,19 +3689,100 @@ pub fn ruiz_equilibrate_with_iters(
             dc[j] *= sc;
             c_inf[j] = sc;
         }
-        for i in 0..m {
-            let sr = r_inf[i];
-            let row = &mut a[i * n..(i + 1) * n];
-            for (j, val) in row.iter_mut().enumerate() {
-                if *val != 0.0 {
-                    // Multiply sequentially so tiny row+col norms cannot
-                    // overflow `sr * c_inf[j]` to +inf (turning 0 into NaN).
-                    *val = (*val * sr) * c_inf[j];
+        if WIDE {
+            ruiz_wide(RuizStep::Scale, a, &mut r_inf, &mut c_inf);
+        } else {
+            for i in 0..m {
+                let sr = r_inf[i];
+                let row = &mut a[i * n..(i + 1) * n];
+                for (j, val) in row.iter_mut().enumerate() {
+                    if *val != 0.0 {
+                        // Multiply sequentially so tiny row+col norms cannot
+                        // overflow `sr * c_inf[j]` to +inf (turning 0 into NaN).
+                        *val = (*val * sr) * c_inf[j];
+                    }
                 }
             }
         }
     }
     (dr, dc, iters)
+}
+
+/// One of the two walks over the matrix in an equilibration step.
+#[derive(Clone, Copy, PartialEq)]
+enum RuizStep {
+    /// Store the largest magnitudes of the rows, and raise `cols` to those of the columns.
+    /// A NaN counts as nothing.
+    Maxima,
+    /// Multiply each entry by its row factor and then by its column factor.
+    Scale,
+}
+
+/// Run `step` on `a`, a nonempty matrix with a row for each of `rows`, without a branch on each
+/// entry and on the widest vectors of the CPU.
+fn ruiz_wide(step: RuizStep, a: &mut [f64], rows: &mut [f64], cols: &mut [f64]) {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        #[target_feature(enable = "avx512f")]
+        fn wide(step: RuizStep, a: &mut [f64], rows: &mut [f64], cols: &mut [f64]) {
+            ruiz_walk(step, a, rows, cols);
+        }
+        #[target_feature(enable = "avx2")]
+        fn half(step: RuizStep, a: &mut [f64], rows: &mut [f64], cols: &mut [f64]) {
+            ruiz_walk(step, a, rows, cols);
+        }
+        if std::is_x86_feature_detected!("avx512f") {
+            // Safety: the CPU has AVX-512F.
+            return unsafe { wide(step, a, rows, cols) };
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            // Safety: the CPU has AVX2.
+            return unsafe { half(step, a, rows, cols) };
+        }
+    }
+    ruiz_walk(step, a, rows, cols);
+}
+
+/// Eight columns at a time, and the rest one by one.
+#[inline(always)]
+fn ruiz_walk(step: RuizStep, a: &mut [f64], rows: &mut [f64], cols: &mut [f64]) {
+    const WIDE: usize = 8;
+    let n = cols.len();
+    let (cols, last) = cols.as_chunks_mut::<WIDE>();
+    for (row, factor) in a.chunks_exact_mut(n).zip(rows) {
+        let (row, tail) = row.as_chunks_mut::<WIDE>();
+        match step {
+            RuizStep::Maxima => {
+                let mut top = [0.0_f64; WIDE];
+                for (row, cols) in row.iter().zip(cols.iter_mut()) {
+                    for lane in 0..WIDE {
+                        let v = row[lane].abs();
+                        top[lane] = if v > top[lane] { v } else { top[lane] };
+                        cols[lane] = if v > cols[lane] { v } else { cols[lane] };
+                    }
+                }
+                let larger = |high: f64, v: f64| if v > high { v } else { high };
+                *factor = top.into_iter().fold(0.0, larger);
+                for (v, col) in tail.iter().zip(last.iter_mut()) {
+                    *factor = larger(*factor, v.abs());
+                    *col = larger(*col, v.abs());
+                }
+            }
+            RuizStep::Scale => {
+                // A zero stays, because a factor can be infinite. One product after the other,
+                // because the product of the two factors can overflow.
+                let scaled = |v: f64, col: f64| if v != 0.0 { (v * *factor) * col } else { v };
+                for (row, cols) in row.iter_mut().zip(cols.iter()) {
+                    for lane in 0..WIDE {
+                        row[lane] = scaled(row[lane], cols[lane]);
+                    }
+                }
+                for (v, &col) in tail.iter_mut().zip(last.iter()) {
+                    *v = scaled(*v, col);
+                }
+            }
+        }
+    }
 }
 
 /// Two-sided Ruiz `l_inf` diagonal equilibration (SIAM SISC 2019, `10.1137/18M1229511`)
@@ -4836,6 +4939,50 @@ mod tests {
             for j in 0..3 {
                 let rec = dr[i] * orig[i * 3 + j] * dc[j];
                 assert!((rec - a[i * 3 + j]).abs() < 1e-14);
+            }
+        }
+    }
+
+    /// The vector walks give the bits of the plain loops, on every width and with specials.
+    #[test]
+    fn ruiz_walks_match_the_plain_loops() {
+        let values = [
+            1.5,
+            -0.0,
+            0.0,
+            -3.25,
+            1e-310,
+            -1e300,
+            f64::NAN,
+            7.0,
+            f64::INFINITY,
+            -2.5,
+            1e-200,
+        ];
+        for (m, n) in [(1, 1), (3, 7), (5, 8), (4, 9), (9, 31), (2, 64)] {
+            for skip in [1, 2, 3, 5] {
+                let a: Vec<f64> = (0..m * n).map(|i| values[i * skip % 11]).collect();
+                let (mut rows, mut cols) = (vec![0.0_f64; m], vec![0.0_f64; n]);
+                for (i, row) in a.chunks(n).enumerate() {
+                    for (j, v) in row.iter().enumerate() {
+                        rows[i] = rows[i].max(v.abs());
+                        cols[j] = cols[j].max(v.abs());
+                    }
+                }
+                let bits = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                let mut b = a.clone();
+                let (mut r, mut c) = (vec![f64::NAN; m], vec![0.0; n]);
+                ruiz_wide(RuizStep::Maxima, &mut b, &mut r, &mut c);
+                assert_eq!((bits(&b), bits(&r)), (bits(&a), bits(&rows)));
+                assert_eq!(bits(&c), bits(&cols));
+
+                let mut scaled = a.clone();
+                for (at, v) in scaled.iter_mut().enumerate().filter(|(_, v)| **v != 0.0) {
+                    *v = (*v * rows[at / n]) * cols[at % n];
+                }
+                ruiz_wide(RuizStep::Scale, &mut b, &mut r, &mut c);
+                // The sign of a NaN that `inf * 0` makes is the one of the hardware.
+                assert_eq!(bits(&b), bits(&scaled));
             }
         }
     }

@@ -111,6 +111,8 @@ def calls() -> dict:
         "csr_dot2_residual": lambda: sm.csr_dot2_residual(indptr, indices, data, csr_x, csr_b),
         "ln_certified": lambda: sm.ln_certified(2.0),
         "ln_fast": lambda: sm.ln_fast(2.0),
+        "log2_certified": lambda: sm.log2_certified(2.0),
+        "log10_certified": lambda: sm.log10_certified(10.0),
         "binary128_add": lambda: sm.binary128_add(limbs, limbs),
         "binary128_sum": lambda: sm.binary128_sum(limbs),
         "binary128_dot": lambda: sm.binary128_dot(limbs, limbs),

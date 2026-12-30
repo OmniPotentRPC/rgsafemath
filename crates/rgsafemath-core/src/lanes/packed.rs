@@ -570,7 +570,7 @@ pub fn dispatch<J: Job>(job: J) -> J::Out {
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        return neon::run_neon(job);
+        neon::run_neon(job)
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
@@ -590,7 +590,7 @@ pub fn dispatch4<J: Job4>(job: J) -> J::Out {
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        return neon::run_neon4(job);
+        neon::run_neon4(job)
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {

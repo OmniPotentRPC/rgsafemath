@@ -523,7 +523,7 @@ unsafe fn store2(p: *mut Binary128, lo: V, hi: V, streaming: bool) {
 
 #[target_feature(enable = "neon")]
 unsafe fn store_one(p: *mut Binary128, value: V, streaming: bool) {
-    if streaming && (p as usize) % 16 == 0 {
+    if streaming && (p as usize).is_multiple_of(16) {
         let lo = vgetq_lane_u64(value, 0);
         let hi = vgetq_lane_u64(value, 1);
         core::arch::asm!(
@@ -637,7 +637,7 @@ unsafe fn load(p: *const Binary128) -> Binary128 {
 
 #[target_feature(enable = "neon")]
 unsafe fn store(p: *mut Binary128, value: Binary128, streaming: bool) {
-    if streaming && (p as usize) % 16 == 0 {
+    if streaming && (p as usize).is_multiple_of(16) {
         core::arch::asm!(
             "stnp {lo}, {hi}, [{ptr}]",
             lo = in(reg) value.lo,

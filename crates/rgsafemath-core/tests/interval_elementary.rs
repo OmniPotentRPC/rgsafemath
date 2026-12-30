@@ -29,7 +29,10 @@ fn adjacent_floats_around_exact_values() {
 #[test]
 fn exponential_extremes_and_invalid_inputs() {
     assert_eq!(Interval::point(-746.0).exp(), Interval::new(0.0, TINY));
-    assert_eq!(Interval::point(710.0).exp(), Interval::new(f64::MAX, f64::INFINITY));
+    assert_eq!(
+        Interval::point(710.0).exp(),
+        Interval::new(f64::MAX, f64::INFINITY)
+    );
     let all = Interval::new(f64::NEG_INFINITY, f64::INFINITY);
     assert_eq!(all.exp(), Interval::new(0.0, f64::INFINITY));
     assert_eq!(Interval::new(0.0, f64::INFINITY).ln(), all);

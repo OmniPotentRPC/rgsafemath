@@ -1,5 +1,5 @@
 name = "rgsafemath"
-version = "0.20.4"
+version = "0.20.5"
 license = "MIT"
 author = "Rohit Goswami"
 maintainer = "rgoswami@ieee.org"

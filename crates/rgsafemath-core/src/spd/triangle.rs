@@ -317,6 +317,110 @@ impl Triangle {
         let strips = &self.strips;
         dispatch(Solve { strips, y, first });
     }
+
+    /// Replaces rows `8 * first..self.order` of `y` by the solutions `x` of `L^T x = y` in place,
+    /// reading `L` directly without storing a reversed copy.
+    ///
+    /// Each entry subtracts `L_{k, i} x_k` for `k = n - 1` down to `i + 1` in twice the working
+    /// precision, matching [`crate::packed_trsm_dot2`] bit for bit.
+    pub(super) fn solve_transpose<const W: usize>(&self, y: &mut [[f64; W]], first: usize) {
+        debug_assert_eq!(y.len(), self.order);
+        let strips = &self.strips;
+        let order = self.order;
+        dispatch(SolveTranspose {
+            strips,
+            order,
+            y,
+            first,
+        });
+    }
+
+    /// Rigorous outward upper bounds `(max_j L_jj^2, ||L||_F^2, ||H||_F^2)` for a completed
+    /// Cholesky factor, where `H_ij = |L_ij| L_jj` for `i > j`.
+    ///
+    /// Returns `None` if any diagonal entry is not positive and finite, any entry exceeds `2^240`
+    /// in magnitude, or any accumulated bound overflows.
+    pub(super) fn dot2_error_metrics(&self) -> Option<(f64, f64, f64)> {
+        // 2^240 keeps L_ij^2 <= 2^480 and L_jj^2 * sum_{i>j} L_ij^2 <= n * 2^960 < f64::MAX
+        // for all n <= 2^25.
+        const L_LIMIT: f64 = f64::from_bits((1023_u64 + 240) << 52);
+        let n = self.order;
+        let count = n.div_ceil(8);
+        let mut diag_sq = vec![0.0_f64; n];
+        let mut col_off_sq = vec![0.0_f64; n];
+
+        for g in 0..count {
+            let rows_g = (n - 8 * g).min(8);
+            let strip = &self.strips[start(g)..][..8 * g + 8];
+            for (j, col) in strip[..8 * g].iter().enumerate() {
+                let mut acc = col_off_sq[j];
+                for &x in &col[..rows_g] {
+                    let ax = x.abs();
+                    if !(ax.is_finite() && ax <= L_LIMIT) {
+                        return None;
+                    }
+                    acc = add_up_nonneg(acc, mul_up_nonneg(ax, ax));
+                }
+                col_off_sq[j] = acc;
+            }
+            for j_off in 0..rows_g {
+                let j = 8 * g + j_off;
+                let col = &strip[8 * g + j_off];
+                let d = col[j_off];
+                if !(d.is_finite() && d > 0.0 && d <= L_LIMIT) {
+                    return None;
+                }
+                diag_sq[j] = mul_up_nonneg(d, d);
+                let mut acc = col_off_sq[j];
+                for &x in &col[j_off + 1..rows_g] {
+                    let ax = x.abs();
+                    if !(ax.is_finite() && ax <= L_LIMIT) {
+                        return None;
+                    }
+                    acc = add_up_nonneg(acc, mul_up_nonneg(ax, ax));
+                }
+                col_off_sq[j] = acc;
+            }
+        }
+
+        let mut diag_max_sq = 0.0_f64;
+        let mut frob_sq = 0.0_f64;
+        let mut h_frob_sq = 0.0_f64;
+        for (&d2, &off2) in diag_sq.iter().zip(&col_off_sq) {
+            if d2 > diag_max_sq {
+                diag_max_sq = d2;
+            }
+            frob_sq = add_up_nonneg(frob_sq, add_up_nonneg(d2, off2));
+            h_frob_sq = add_up_nonneg(h_frob_sq, mul_up_nonneg(d2, off2));
+        }
+        if diag_max_sq.is_finite() && frob_sq.is_finite() && h_frob_sq.is_finite() {
+            Some((diag_max_sq, frob_sq, h_frob_sq))
+        } else {
+            None
+        }
+    }
+}
+
+/// Rigorous upper bound on `a + b` for nonnegative finite operands.
+#[inline(always)]
+pub(super) fn add_up_nonneg(a: f64, b: f64) -> f64 {
+    if a == 0.0 {
+        b
+    } else if b == 0.0 {
+        a
+    } else {
+        (a + b).next_up()
+    }
+}
+
+/// Rigorous upper bound on `a * b` for nonnegative finite operands.
+#[inline(always)]
+pub(super) fn mul_up_nonneg(a: f64, b: f64) -> f64 {
+    if a == 0.0 || b == 0.0 {
+        0.0
+    } else {
+        (a * b).next_up()
+    }
 }
 
 /// The strips of a triangle.
@@ -409,6 +513,44 @@ fn subtract_from_each<E: Eight, const TWICE: bool, const W: usize, const C: usiz
     for (at, part) in parts.iter_mut().enumerate() {
         let mut now = *part;
         for (row, column) in rows.iter().zip(columns) {
+            let row = -E::load(row);
+            let (column, _) = column.as_chunks::<C>();
+            for (now, &factor) in now.iter_mut().zip(&column[at]) {
+                *now = now.add_product(row, E::splat(factor));
+            }
+        }
+        *part = now;
+    }
+}
+
+/// Like [`subtract`], iterating `rows` and `columns` in reverse order.
+#[inline(always)]
+fn subtract_rev<E: Eight, const TWICE: bool, const W: usize>(
+    sums: &mut [Sum<E, TWICE>; W],
+    rows: &[[f64; 8]],
+    columns: &[[f64; W]],
+) {
+    if W == 1 {
+        subtract_rev_from_each::<E, TWICE, W, 1>(sums, rows, columns);
+    } else if E::REGISTERS >= 32 {
+        subtract_rev_from_each::<E, TWICE, W, 8>(sums, rows, columns);
+    } else if TWICE {
+        subtract_rev_from_each::<E, TWICE, W, 2>(sums, rows, columns);
+    } else {
+        subtract_rev_from_each::<E, TWICE, W, 4>(sums, rows, columns);
+    }
+}
+
+#[inline(always)]
+fn subtract_rev_from_each<E: Eight, const TWICE: bool, const W: usize, const C: usize>(
+    sums: &mut [Sum<E, TWICE>; W],
+    rows: &[[f64; 8]],
+    columns: &[[f64; W]],
+) {
+    let (parts, _) = sums.as_chunks_mut::<C>();
+    for (at, part) in parts.iter_mut().enumerate() {
+        let mut now = *part;
+        for (row, column) in rows.iter().zip(columns).rev() {
             let row = -E::load(row);
             let (column, _) = column.as_chunks::<C>();
             for (now, &factor) in now.iter_mut().zip(&column[at]) {
@@ -615,6 +757,69 @@ impl<const W: usize> Job for Solve<'_, W> {
                     sum.value().store(&mut x);
                     *now = x[r] / corner[r][r];
                     *sum = sum.add_product(entries, E::splat(*now));
+                }
+            }
+        }
+    }
+}
+
+/// See [`Triangle::solve_transpose`].
+struct SolveTranspose<'a, const W: usize> {
+    strips: &'a [[f64; 8]],
+    order: usize,
+    y: &'a mut [[f64; W]],
+    first: usize,
+}
+
+impl<const W: usize> Job for SolveTranspose<'_, W> {
+    type Out = ();
+    #[inline(always)]
+    fn run<E: Eight>(self) {
+        let Self {
+            strips,
+            order,
+            y,
+            first,
+        } = self;
+        let count = order.div_ceil(8);
+        for g in (first..count).rev() {
+            let rows_g = (order - 8 * g).min(8);
+            let (now, after) = y[8 * g..].split_at_mut(rows_g);
+            let mut sums = [Sum::<E, true>::new(E::splat(0.0)); W];
+            for (c, sum) in sums.iter_mut().enumerate() {
+                let mut column = [0.0; 8];
+                for (x, row) in column.iter_mut().zip(&*now) {
+                    *x = row[c];
+                }
+                *sum = Sum::new(E::load(&column));
+            }
+            for h in (g + 1..count).rev() {
+                let rows_h = (order - 8 * h).min(8);
+                let tile = &strips[start(h) + 8 * g..][..8];
+                let mut transposed = [[0.0_f64; 8]; 8];
+                for (t, dst) in transposed[..rows_h].iter_mut().enumerate() {
+                    for (r, slot) in dst.iter_mut().enumerate() {
+                        *slot = tile[r][t];
+                    }
+                }
+                let y_h = &after[8 * (h - g - 1)..][..rows_h];
+                subtract_rev(&mut sums, &transposed[..rows_h], y_h);
+            }
+            let corner = &strips[start(g) + 8 * g..][..8];
+            let mut corner_t = [[0.0_f64; 8]; 8];
+            for (t, row) in corner_t[..rows_g].iter_mut().enumerate() {
+                for (r, slot) in row[..t].iter_mut().enumerate() {
+                    *slot = corner[r][t];
+                }
+            }
+            for t in (0..rows_g).rev() {
+                let diag = corner[t][t];
+                let entries = -E::load(&corner_t[t]);
+                for (slot, sum) in now[t].iter_mut().zip(&mut sums) {
+                    let mut x = [0.0; 8];
+                    sum.value().store(&mut x);
+                    *slot = x[t] / diag;
+                    *sum = sum.add_product(entries, E::splat(*slot));
                 }
             }
         }
@@ -855,6 +1060,73 @@ mod tests {
     #[test]
     fn eight_solutions_have_the_bits_of_single_sums() {
         solutions_have_the_bits_of_single_sums::<8>();
+    }
+
+    /// Solves `L^T x = y` on strips `first..`.
+    #[derive(Clone, Copy)]
+    struct TransposeSolutions<'a, const W: usize> {
+        triangle: &'a Triangle,
+        y: &'a [[f64; W]],
+        first: usize,
+    }
+
+    impl<const W: usize> Job for TransposeSolutions<'_, W> {
+        type Out = Vec<[f64; W]>;
+        #[inline(always)]
+        fn run<E: Eight>(self) -> Self::Out {
+            let mut y = self.y.to_vec();
+            SolveTranspose {
+                strips: &self.triangle.strips,
+                order: self.triangle.order,
+                y: &mut y,
+                first: self.first,
+            }
+            .run::<E>();
+            y
+        }
+    }
+
+    fn transpose_solutions_have_the_bits_of_single_sums<const W: usize>() {
+        let mut bits = Bits(6);
+        for n in [1, 5, 8, 9, 16, 23, 40, 65] {
+            let entry = |i: usize, j: usize, x: f64| if i == j { 3.0 + x } else { x / 4.0 };
+            let numbers: Vec<f64> = (0..n * n).map(|_| bits.number(3)).collect();
+            let l = |i: usize, j: usize| entry(i, j, numbers[i * n + j].abs());
+            let triangle = Triangle::from_fn(n, l);
+            let last_strip = n.div_ceil(8) - 1;
+            for first in [0, n / 16, last_strip] {
+                let y: Vec<[f64; W]> = (0..n).map(|_| [(); W].map(|()| bits.number(9))).collect();
+                let mut want = y.clone();
+                for c in 0..W {
+                    for i in (8 * first..n).rev() {
+                        let mut sum = Sum2::from_value(y[i][c]);
+                        for k in (i + 1..n).rev() {
+                            sum.add_prod(l(k, i), -want[k][c]);
+                        }
+                        want[i][c] = sum.value() / l(i, i);
+                    }
+                }
+                let job = TransposeSolutions {
+                    triangle: &triangle,
+                    y: &y,
+                    first,
+                };
+                for (isa, got) in on_every_isa(job) {
+                    let what = alloc::format!("{isa}, transpose n = {n}, from strip {first}");
+                    assert_same(got.as_flattened(), want.as_flattened(), &what);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_transpose_solution_has_the_bits_of_single_sums() {
+        transpose_solutions_have_the_bits_of_single_sums::<1>();
+    }
+
+    #[test]
+    fn eight_transpose_solutions_have_the_bits_of_single_sums() {
+        transpose_solutions_have_the_bits_of_single_sums::<8>();
     }
 
     #[test]

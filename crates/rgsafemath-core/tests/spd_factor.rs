@@ -6,7 +6,8 @@
 
 use rgsafemath_core::{
     SpdFactor, SpdFactorError, StorageOrder, exact_dot_f64, ldexp_f64, ln_certified,
-    proves_positive_definite,
+    proves_noise_floor, proves_noise_floor_packed, proves_positive_definite,
+    proves_positive_definite_packed,
 };
 
 const U: f64 = f64::EPSILON / 2.0;
@@ -370,6 +371,75 @@ fn definiteness_is_proved_where_it_holds_and_never_elsewhere() {
 }
 
 #[test]
+fn compensated_tier_proves_ill_conditioned_spd_and_rejects_singular() {
+    let mut rng = Random(11);
+    for n in [256usize, 512] {
+        // Exact rank-(n - 1) Gram matrix scaled by 1 / n (power of two, zero rounding error).
+        // Every entry is exact in binary64, diagonal is ~2/3, and lambda_min == 0 exactly.
+        let v: Vec<i64> = (0..n * (n - 1)).map(|_| rng.integer(-1, 1)).collect();
+        let inv_n = 1.0 / (n as f64);
+        let singular: Vec<f64> = gram(&v, n).into_iter().map(|x| x as f64 * inv_n).collect();
+        let packed = pack_lower(&singular, n);
+
+        // Strictly singular or slightly indefinite must never be proved definite.
+        assert!(!proves_positive_definite(&singular, n, StorageOrder::RowMajor, 0.0).unwrap());
+        assert!(!proves_positive_definite(&singular, n, StorageOrder::RowMajor, -1e-15).unwrap());
+        assert!(!proves_positive_definite_packed(&packed, n, 0.0).unwrap());
+
+        // Shift 5e-13 is strictly below Tier-1 plain Cholesky's ~0.405 n^2 u threshold
+        // (~3e-12 at n = 256, ~1.2e-11 at n = 512) and well above Tier-2's ~3 sqrt(n) u bound.
+        assert!(
+            proves_positive_definite(&singular, n, StorageOrder::RowMajor, 5e-13).unwrap(),
+            "tier-2 must certify n = {n} at shift 5e-13"
+        );
+        assert!(
+            proves_positive_definite(&singular, n, StorageOrder::ColMajor, 5e-13).unwrap(),
+            "tier-2 col-major must certify n = {n} at shift 5e-13"
+        );
+        assert!(
+            proves_positive_definite_packed(&packed, n, 5e-13).unwrap(),
+            "tier-2 packed must certify n = {n} at shift 5e-13"
+        );
+    }
+}
+
+#[test]
+fn noise_floor_proof_handles_heterogeneous_diagonals_without_rounding_gap() {
+    let mut rng = Random(12);
+    let n = 32;
+    let v: Vec<i64> = (0..n * (n - 1)).map(|_| rng.integer(-2, 2)).collect();
+    let singular = floats(&gram(&v, n));
+    let floor: Vec<f64> = (0..n).map(|j| 1.0 + (j as f64) * 0.25).collect();
+    let exact_boundary = matrix(n, |i, j| {
+        singular[i * n + j] + if i == j { floor[i] } else { 0.0 }
+    });
+    let strict_above = matrix(n, |i, j| {
+        singular[i * n + j] + if i == j { floor[i] + 1e-8 } else { 0.0 }
+    });
+
+    for order in ORDERS {
+        let b_stored = stored(&exact_boundary, n, order);
+        let a_stored = stored(&strict_above, n, order);
+        assert!(!proves_noise_floor(&b_stored, n, order, &floor).unwrap());
+        assert!(proves_noise_floor(&a_stored, n, order, &floor).unwrap());
+        assert_eq!(
+            proves_noise_floor(&a_stored, n, order, &floor[..n - 1]),
+            Err(SpdFactorError::Shape)
+        );
+    }
+    let b_packed = pack_lower(&exact_boundary, n);
+    let a_packed = pack_lower(&strict_above, n);
+    assert!(!proves_noise_floor_packed(&b_packed, n, &floor).unwrap());
+    assert!(proves_noise_floor_packed(&a_packed, n, &floor).unwrap());
+
+    let mut bad_floor = floor.clone();
+    bad_floor[5] = f64::NAN;
+    assert!(!proves_noise_floor_packed(&a_packed, n, &bad_floor).unwrap());
+    bad_floor[5] = f64::INFINITY;
+    assert!(!proves_noise_floor_packed(&a_packed, n, &bad_floor).unwrap());
+}
+
+#[test]
 fn condition_numbers() {
     let cond = |a: &[f64], n: usize| factor(a, n).cond_one_norm();
     assert_eq!(cond(&[], 0), 1.0);
@@ -435,7 +505,7 @@ fn pack_lower(a: &[f64], n: usize) -> Vec<f64> {
 
 #[test]
 fn packed_factor_border_and_trsm_match_full_bit_for_bit() {
-    use rgsafemath_core::{packed_lower_len, packed_trsm_dot2, proves_positive_definite_packed};
+    use rgsafemath_core::{packed_lower_len, packed_trsm_dot2};
 
     assert_eq!(packed_lower_len(0), Some(0));
     assert_eq!(packed_lower_len(1), Some(1));

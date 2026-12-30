@@ -1359,4 +1359,31 @@ mod tests {
             }
         }
     }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn ozaki2_gemm_narrow_fits_default_thread_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                for &(m, k, n) in &[(2, 2, 2), (8, 4, 1), (8, 4, 2), (8, 64, 3), (16, 64, 4)] {
+                    let a: Vec<f64> = (0..m * k).map(|i| ((i + 1) as f64).sin()).collect();
+                    let b: Vec<f64> = (0..k * n).map(|i| ((i + 2) as f64).cos()).collect();
+                    let res = ozaki2_gemm(&a, &b, m, k, n, OzakiMode::Certified);
+                    assert_eq!(res.value.len(), m * n);
+                    assert!(res.value.iter().all(|v| v.is_finite()));
+                    assert!(
+                        res.abs_bound
+                            .as_ref()
+                            .unwrap()
+                            .iter()
+                            .all(|e| e.is_finite() && *e >= 0.0)
+                    );
+                }
+            })
+            .expect("spawn 2 MiB stack thread");
+        handle
+            .join()
+            .expect("narrow ozaki2_gemm overflowed 2 MiB stack");
+    }
 }

@@ -898,13 +898,13 @@ fn evolve_reused(
     );
 }
 
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 std::thread_local! {
     static TILE_SCRATCH: std::cell::RefCell<(Vec<f64>, Vec<f64>)> =
         const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 fn scratch_with(f: impl FnOnce(&mut (Vec<f64>, Vec<f64>))) {
     TILE_SCRATCH.with(|slot| {
         let mut scratch = slot.borrow_mut();
@@ -956,7 +956,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     #[test]
     fn parallel_floor_skips_a_side_55_grid() {
         let mut opts = super::super::StencilOptions {

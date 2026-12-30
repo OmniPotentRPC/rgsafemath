@@ -373,7 +373,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     #[test]
     fn parallel_bits_do_not_depend_on_thread_count() {
         let (x, y) = sample(50_000);

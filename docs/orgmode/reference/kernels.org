@@ -223,6 +223,21 @@ This holds at any place in the array and on every CPU.
 =out= may be =x= itself.
 With AVX2 and FMA the function takes four values at a time.
 
+Check the interval functions with the =interval_stream= example.
+The verifier rounds each MPFR answer down and up directly to binary64.
+It checks both ends and hashes the inputs and both output words.
+
+#+BEGIN_SRC shell
+cargo build --locked --release -p rgsafemath-core --example interval_stream
+uv run scripts/certify/interval_oracle.py target/release/examples/interval_stream --count 1000000
+#+END_SRC
+
+The baseline x86-64, x86-64-v3 and x86-64-v4 builds returned identical bounds on
+1,012,589 logarithms and 2,398,924 exponentials.
+Every interval contained both directed MPFR results.
+The widest observed spans were eight and five binary64 steps, respectively.
+These are sample maxima.
+
 =scripts/certify/exp_oracle.py= compares scalar and slice results with MPFR
 rounded directly to binary64.
 It checks both sides of the table transitions, subnormal midpoints, the
@@ -525,6 +540,12 @@ A cell of =--= marks kernels not wrapped in Fortran.
   =Interval::widen= turns the rounded result of one operation into an enclosure.
   A zero becomes =[0, 5e-324]= and an infinity =[f64::MAX, inf]=.
   =Interval::point= is for a value that is exact.
+  =Interval::ln= and =Interval::exp= evaluate monotone bounds at both ends.
+  They require nearest-even arithmetic and gradual underflow.
+  A logarithm at zero gives negative infinity.
+  Negative logarithm inputs, reversed bounds and NaNs yield two NaNs.
+  The series use directed arithmetic and bound the omitted terms.
+  Their enclosures can span more than one ULP.
   AVX-512F embedded rounding runs when compiled in with =portable= off.
   All other builds, including =no_std=, use the portable residual path.
 - =rgsafemath_core::exact=: =gemm_exact_residual=, =gemm_exact_residual_colmajor=,

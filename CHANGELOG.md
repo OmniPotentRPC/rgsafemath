@@ -4,6 +4,16 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-30
+
+### Added
+- Lower-triangular row-major packed Cholesky factorization (`factor_packed`, `border_packed`), rank-`b` bordering with bit-exact rollback on non-positive pivots, and compensated `Dot2` packed triangular solves (`trsm_packed_dot2`, `trsm_t_packed_dot2`) across Rust (`rgsafemath-core`), C11 (`rgsafemath-capi`, `rgsafemath_spd_packed_*`), C++20 (`include/rgsafemath.hpp`), and CUDA (`cuda/rgsafemath_packed_spd.cuh`).
+
+## [0.20.7] - 2026-12-30
+
+### Added
+- `Interval::ln` and `Interval::exp` enclose both endpoints with directed arithmetic and explicit bounds on the series tails. The MPFR verifier checks underflow, overflow and range reduction across CPU builds.
+
 ## [0.20.6] - 2026-12-30
 
 ### Fixed

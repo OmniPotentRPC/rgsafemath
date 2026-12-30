@@ -586,6 +586,27 @@ int32_t rgsafemath_spd_factor_solve(
 int32_t rgsafemath_proves_positive_definite(
     const double *a, size_t n, int32_t order, double shift, int32_t *out);
 
+/* Row-major packed lower-triangular Cholesky (`n * (n + 1) / 2` entries), rank-b bordering,
+ * and compensated Dot2 packed triangular solves. */
+int32_t rgsafemath_spd_packed_len(size_t n, size_t *out_len);
+int32_t rgsafemath_spd_factor_new_packed(
+    const double *a_packed, size_t n, const double *shifts, size_t n_shifts,
+    rgsafemath_spd_factor **out, size_t *out_column, double *out_value);
+int32_t rgsafemath_spd_factor_lower_packed(
+    const rgsafemath_spd_factor *factor, double *out);
+int32_t rgsafemath_spd_factor_border(
+    rgsafemath_spd_factor *factor, const double *cross, const double *diag_packed,
+    size_t b, int32_t cross_order, size_t *out_column, double *out_value);
+int32_t rgsafemath_spd_factor_border_packed_tail(
+    rgsafemath_spd_factor *factor, const double *tail,
+    size_t b, size_t *out_column, double *out_value);
+int32_t rgsafemath_proves_positive_definite_packed(
+    const double *a_packed, size_t n, double shift, int32_t *out);
+/* trans: 0 solves L x = b, 1 solves L^T x = b. x may alias b; lower_packed must not overlap x. */
+int32_t rgsafemath_packed_trsm_dot2(
+    uint32_t trans, const double *lower_packed, size_t n,
+    const double *b, double *x, size_t nrhs, int32_t order);
+
 /* Hardware topology (libhwloc / sysfs / CPUID) and online Bayesian exact-GEMM dispatcher */
 typedef struct {
     uint32_t source; /* 0 = compile_time, 1 = sysfs, 2 = hwloc */

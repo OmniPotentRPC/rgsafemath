@@ -28,11 +28,12 @@ use rgsafemath_core::{
     normal_cdf_certified, normal_isf_certified, normal_pdf_certified, normal_quantile_certified,
     normal_sf_certified, one_minus_sum, output_lattice_finalize_from_residues,
     output_lattice_mod_add_inplace, output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into,
-    ozaki2_gemm_into_colmajor, parallel_workers, phi1_certified, phi2_certified,
-    proves_positive_definite, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified,
-    student_t_cdf_certified, student_t_quantile_certified, student_t_sf_certified,
-    sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum,
-    unit_roundoff, verify_no_fp_contraction,
+    ozaki2_gemm_into_colmajor, packed_lower_len, packed_trsm_dot2, parallel_workers,
+    phi1_certified, phi2_certified, proves_positive_definite, proves_positive_definite_packed,
+    repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
+    student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
+    sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
+    verify_no_fp_contraction,
 };
 
 /// Status code: operation succeeded.
@@ -5070,6 +5071,27 @@ unsafe fn spd_factor<'a>(factor: *const RgsafemathSpdFactor) -> Result<&'a SpdFa
 }
 
 /// # Safety
+/// `factor` is null or a live, exclusively owned handle.
+unsafe fn spd_factor_mut<'a>(factor: *mut RgsafemathSpdFactor) -> Result<&'a mut SpdFactor, i32> {
+    match unsafe { factor.as_mut() } {
+        Some(factor) => Ok(&mut factor.0),
+        None => Err(RGSAFEMATH_ERR_INVALID_ARG),
+    }
+}
+
+fn write_pivot_info(err: SpdFactorError, out_column: *mut usize, out_value: *mut f64) -> i32 {
+    if let SpdFactorError::Pivot { column, value } = err {
+        if !out_column.is_null() && out_column.is_aligned() {
+            unsafe { *out_column = column };
+        }
+        if !out_value.is_null() && out_value.is_aligned() {
+            unsafe { *out_value = value };
+        }
+    }
+    spd_status(err)
+}
+
+/// # Safety
 /// `a` addresses `n * n` readable values and `shifts` addresses `n_shifts` of them. `out`
 /// is writable. `out_column` and `out_value` are null or writable.
 #[allow(clippy::too_many_arguments)]
@@ -5280,6 +5302,217 @@ pub unsafe extern "C" fn rgsafemath_proves_positive_definite(
         }
         Err(rc) => rc,
     }
+}
+
+/// Writes `n * (n + 1) / 2` into `*out_len`, or returns `RGSAFEMATH_ERR_SHAPE` on overflow.
+///
+/// # Safety
+/// `out_len` is writable and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_packed_len(n: usize, out_len: *mut usize) -> i32 {
+    if out_len.is_null() || !out_len.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let Some(len) = packed_lower_len(n) else {
+        return RGSAFEMATH_ERR_SHAPE;
+    };
+    unsafe { *out_len = len };
+    RGSAFEMATH_OK
+}
+
+/// Factors a symmetric matrix from its row-major packed lower triangle of length `n * (n + 1) / 2`.
+///
+/// # Safety
+/// `a_packed` addresses `n * (n + 1) / 2` readable values and `shifts` addresses `n_shifts`
+/// readable values. `out` is writable. `out_column` and `out_value` are null or writable.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_new_packed(
+    a_packed: *const f64,
+    n: usize,
+    shifts: *const f64,
+    n_shifts: usize,
+    out: *mut *mut RgsafemathSpdFactor,
+    out_column: *mut usize,
+    out_value: *mut f64,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    unsafe { *out = core::ptr::null_mut() };
+    let run = || {
+        let len = packed_lower_len(n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let a = unsafe { view_f64(a_packed, len) }?;
+        let shifts = match unsafe { view_f64(shifts, n_shifts) }? {
+            [] => &[0.0],
+            shifts => shifts,
+        };
+        SpdFactor::factor_packed_with_shifts(a, n, shifts)
+            .map_err(|err| write_pivot_info(err, out_column, out_value))
+    };
+    match run() {
+        Ok(factor) => {
+            unsafe { *out = Box::into_raw(Box::new(RgsafemathSpdFactor(factor))) };
+            RGSAFEMATH_OK
+        }
+        Err(rc) => rc,
+    }
+}
+
+/// Writes the row-major packed lower triangle of `L` (`dim * (dim + 1) / 2` entries) into `out`.
+///
+/// # Safety
+/// `factor` is null or a live handle and `out` addresses `dim * (dim + 1) / 2` writable values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_lower_packed(
+    factor: *const RgsafemathSpdFactor,
+    out: *mut f64,
+) -> i32 {
+    match unsafe { spd_factor(factor) } {
+        Ok(factor) => {
+            let lower = factor.lower_packed();
+            unsafe { store_f64(out, &lower) }
+        }
+        Err(rc) => rc,
+    }
+}
+
+/// Appends `b` rows and columns to an existing Cholesky factor in place using the `b x dim`
+/// cross block `cross` and the `b * (b + 1) / 2` row-major packed lower diagonal block
+/// `diag_packed`. On error the factor is unchanged.
+///
+/// # Safety
+/// `factor` is null or a live, exclusively owned handle; `cross` addresses `b * dim` readable
+/// values; `diag_packed` addresses `b * (b + 1) / 2` readable values; `out_column` and
+/// `out_value` are null or writable.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_border(
+    factor: *mut RgsafemathSpdFactor,
+    cross: *const f64,
+    diag_packed: *const f64,
+    b: usize,
+    cross_order: i32,
+    out_column: *mut usize,
+    out_value: *mut f64,
+) -> i32 {
+    let run = || {
+        let factor = unsafe { spd_factor_mut(factor) }?;
+        let order = storage_order(cross_order)?;
+        let old_n = factor.dimension();
+        let cross_len = old_n.checked_mul(b).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let diag_len = packed_lower_len(b).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let cross_s = unsafe { view_f64(cross, cross_len) }?;
+        let diag_s = unsafe { view_f64(diag_packed, diag_len) }?;
+        factor
+            .border(cross_s, diag_s, b, order)
+            .map_err(|err| write_pivot_info(err, out_column, out_value))
+    };
+    run().err().unwrap_or(RGSAFEMATH_OK)
+}
+
+/// Appends `b` rows and columns from the contiguous row-major packed lower tail
+/// `A_packed[n*(n+1)/2 .. (n+b)*(n+b+1)/2]` in place. On error the factor is unchanged.
+///
+/// # Safety
+/// `factor` is null or a live, exclusively owned handle; `tail` addresses
+/// `(dim + b) * (dim + b + 1) / 2 - dim * (dim + 1) / 2` readable values; `out_column` and
+/// `out_value` are null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_spd_factor_border_packed_tail(
+    factor: *mut RgsafemathSpdFactor,
+    tail: *const f64,
+    b: usize,
+    out_column: *mut usize,
+    out_value: *mut f64,
+) -> i32 {
+    let run = || {
+        let factor = unsafe { spd_factor_mut(factor) }?;
+        let old_n = factor.dimension();
+        let new_n = old_n.checked_add(b).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let old_len = packed_lower_len(old_n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let new_len = packed_lower_len(new_n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let tail_s = unsafe { view_f64(tail, new_len - old_len) }?;
+        factor
+            .border_packed_tail(tail_s, b)
+            .map_err(|err| write_pivot_info(err, out_column, out_value))
+    };
+    run().err().unwrap_or(RGSAFEMATH_OK)
+}
+
+/// Proves that `A + shift I` is positive definite from its row-major packed lower triangle.
+///
+/// # Safety
+/// `a_packed` addresses `n * (n + 1) / 2` readable values and `out` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_proves_positive_definite_packed(
+    a_packed: *const f64,
+    n: usize,
+    shift: f64,
+    out: *mut i32,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return RGSAFEMATH_ERR_INVALID_ARG;
+    }
+    let run = || {
+        let len = packed_lower_len(n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let a = unsafe { view_f64(a_packed, len) }?;
+        proves_positive_definite_packed(a, n, shift).map_err(spd_status)
+    };
+    match run() {
+        Ok(proved) => {
+            unsafe { *out = i32::from(proved) };
+            RGSAFEMATH_OK
+        }
+        Err(rc) => rc,
+    }
+}
+
+/// Compensated `Dot2` triangular solve against a row-major packed lower triangle `L` of length
+/// `n * (n + 1) / 2`. `trans`: `0` solves `L x = b`, `1` solves `L^T x = b`. `x` may alias `b`,
+/// but `lower_packed` must not overlap `x`.
+///
+/// # Safety
+/// `lower_packed` addresses `n * (n + 1) / 2` readable values, `b` addresses `n * nrhs` readable
+/// values, and `x` addresses `n * nrhs` writable values.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_packed_trsm_dot2(
+    trans: u32,
+    lower_packed: *const f64,
+    n: usize,
+    b: *const f64,
+    x: *mut f64,
+    nrhs: usize,
+    order: i32,
+) -> i32 {
+    let run = || {
+        let trans = match trans {
+            0 => false,
+            1 => true,
+            _ => return Err(RGSAFEMATH_ERR_INVALID_ARG),
+        };
+        let order = storage_order(order)?;
+        let l_len = packed_lower_len(n).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let x_len = n.checked_mul(nrhs).ok_or(RGSAFEMATH_ERR_SHAPE)?;
+        let l_span = f64_span(lower_packed, l_len)?;
+        f64_span(b, x_len)?;
+        let x_span = f64_span_mut(x, x_len)?;
+        if ranges_overlap(l_span, x_span) {
+            return Err(RGSAFEMATH_ERR_INVALID_ARG);
+        }
+        let l_s = if l_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(lower_packed, l_len) }
+        };
+        if x_len > 0 {
+            unsafe { core::ptr::copy(b, x, x_len) };
+        }
+        let x_s = unsafe { view_f64_mut(x, x_len) }?;
+        packed_trsm_dot2(trans, l_s, n, x_s, nrhs, order).map_err(spd_status)
+    };
+    run().err().unwrap_or(RGSAFEMATH_OK)
 }
 
 /// Memory walk codes for `rgsafemath_norm2_plain_walk` and `rgsafemath_dot_plain_walk`.

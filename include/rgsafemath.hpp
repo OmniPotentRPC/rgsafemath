@@ -3638,6 +3638,78 @@ public:
         return out;
     }
 
+    /// Row-major packed lower triangle of `L` (`n * (n + 1) / 2` entries).
+    std::vector<double> lower_packed() const {
+        std::size_t len = 0;
+        detail::require_ok(
+            rgsafemath_spd_packed_len(dimension(), &len),
+            "rgsafemath::SpdFactor::lower_packed length overflow");
+        std::vector<double> out(len);
+        detail::require_ok(
+            rgsafemath_spd_factor_lower_packed(handle_.get(), out.data()),
+            "rgsafemath::SpdFactor::lower_packed failed");
+        return out;
+    }
+
+    /// Factors from a row-major packed lower triangle of length `n * (n + 1) / 2`.
+    static SpdFactor from_packed(
+        const double *a_packed, std::size_t n, const double *shifts, std::size_t n_shifts) {
+        rgsafemath_spd_factor *handle = nullptr;
+        std::size_t column = 0;
+        double value = 0.0;
+        const int32_t rc = rgsafemath_spd_factor_new_packed(
+            a_packed, n, shifts, n_shifts, &handle, &column, &value);
+        if (rc == RGSAFEMATH_ERR_PIVOT) {
+            char text[128];
+            std::snprintf(
+                text, sizeof text,
+                "rgsafemath::SpdFactor: pivot %.17g of column %zu is not finite and positive",
+                value, column);
+            throw std::runtime_error(text);
+        }
+        detail::require_ok(rc, "rgsafemath::SpdFactor::from_packed: invalid matrix");
+        return SpdFactor(handle);
+    }
+
+    static SpdFactor from_packed(const double *a_packed, std::size_t n, double shift = 0.0) {
+        return from_packed(a_packed, n, &shift, 1);
+    }
+
+    /// Appends `b` rows and columns in place. On error the factor is unchanged.
+    void border(
+        const double *cross, const double *diag_packed, std::size_t b, int cross_order) {
+        std::size_t column = 0;
+        double value = 0.0;
+        const int32_t rc = rgsafemath_spd_factor_border(
+            handle_.get(), cross, diag_packed, b, cross_order, &column, &value);
+        if (rc == RGSAFEMATH_ERR_PIVOT) {
+            char text[128];
+            std::snprintf(
+                text, sizeof text,
+                "rgsafemath::SpdFactor::border: pivot %.17g of column %zu is not finite and positive",
+                value, column);
+            throw std::runtime_error(text);
+        }
+        detail::require_ok(rc, "rgsafemath::SpdFactor::border failed");
+    }
+
+    /// Appends `b` rows and columns from the contiguous row-major packed lower tail in place.
+    void border_packed_tail(const double *tail, std::size_t b) {
+        std::size_t column = 0;
+        double value = 0.0;
+        const int32_t rc = rgsafemath_spd_factor_border_packed_tail(
+            handle_.get(), tail, b, &column, &value);
+        if (rc == RGSAFEMATH_ERR_PIVOT) {
+            char text[128];
+            std::snprintf(
+                text, sizeof text,
+                "rgsafemath::SpdFactor::border_packed_tail: pivot %.17g of column %zu is not finite and positive",
+                value, column);
+            throw std::runtime_error(text);
+        }
+        detail::require_ok(rc, "rgsafemath::SpdFactor::border_packed_tail failed");
+    }
+
     /// The symmetric inverse of `A + shift I`.
     std::vector<double> inverse() const {
         std::vector<double> out(dimension() * dimension());
@@ -3671,6 +3743,7 @@ public:
     }
 
 private:
+    explicit SpdFactor(rgsafemath_spd_factor *handle) noexcept : handle_(handle) {}
     struct Free {
         void operator()(rgsafemath_spd_factor *factor) const noexcept {
             rgsafemath_spd_factor_free(factor);
@@ -3688,6 +3761,31 @@ inline bool proves_positive_definite(
         rgsafemath_proves_positive_definite(a, n, order, shift, &proved),
         "rgsafemath::proves_positive_definite failed");
     return proved == 1;
+}
+
+/// Proves that `A + shift I` is positive definite from a row-major packed lower triangle.
+inline bool proves_positive_definite_packed(
+    const double *a_packed, std::size_t n, double shift = 0.0) {
+    int32_t proved = 0;
+    detail::require_ok(
+        rgsafemath_proves_positive_definite_packed(a_packed, n, shift, &proved),
+        "rgsafemath::proves_positive_definite_packed failed");
+    return proved == 1;
+}
+
+/// Compensated `Dot2` triangular solve against a row-major packed lower triangle `L`.
+inline void packed_trsm_dot2(
+    bool trans,
+    const double *lower_packed,
+    std::size_t n,
+    const double *b,
+    double *x,
+    std::size_t nrhs = 1,
+    int order = SpdFactor::col_major) {
+    detail::require_ok(
+        rgsafemath_packed_trsm_dot2(
+            trans ? 1u : 0u, lower_packed, n, b, x, nrhs, order),
+        "rgsafemath::packed_trsm_dot2 failed");
 }
 
 /// Optional memory walk for a long plain norm.

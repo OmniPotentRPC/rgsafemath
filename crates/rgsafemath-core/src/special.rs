@@ -34,12 +34,12 @@
 mod erfcx_fine;
 
 use crate::eft::{Sum2, fma_dispatch, fma_f64, sum2, two_prod_fma};
-use crate::elem::{exp_close_unscaled, exp_scale_exponent};
 use crate::elem::{
     abs_f64, copysign_f64, exp_certified, exp_certified_slice, exp_dd, exp_dd_unscaled,
     exp_dd_unscaled_lanes, exp_fine_dd, exp_inline, ln_dd, ln_inline, ln1p_certified, ln1p_dd,
     pow2_normal, scale_pow2_exact_or_ro,
 };
+use crate::elem::{exp_close_unscaled, exp_scale_exponent};
 use crate::lanes::{
     Kernel, Lanes, TableLanes, fast_two_sum, map_slice, map_slice_switch, map_switch_parallel,
     sign_not, two_sum,
@@ -863,7 +863,10 @@ fn gaussian_tail<L: Lanes + TableLanes>(ax: L, subtract: L, offset: f64) -> L {
     let one = L::splat(1.0);
     let parts = |(c, lo): (L, L), scale: L| {
         let (s, e) = fast_two_sum(L::splat(offset), -c * scale);
-        (L::blend(subtract, c, s), L::blend(subtract, lo, e - lo * scale))
+        (
+            L::blend(subtract, c, s),
+            L::blend(subtract, lo, e - lo * scale),
+        )
     };
     let (h, l) = ax.two_prod(ax);
     let (eh, el, scale) = exp_dd_unscaled_lanes(-h);

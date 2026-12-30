@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.20.3] - 2026-12-29
+
 ### Fixed
 - Guarded directed rounding-mode checks (`FE_UPWARD`, `FE_DOWNWARD`, `FE_TOWARDZERO`) in `tests/c_abi_test.c` on WebAssembly targets, which support only `FE_TONEAREST`.
 - Printed failing subprocess logs in `scripts/wasm_surfaces.sh`, and replaced `reshape` and `transpose` intrinsics in `fortran/src/rgsafemath.f90` with explicit loops for LFortran WebAssembly compatibility.

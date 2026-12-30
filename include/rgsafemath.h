@@ -606,6 +606,8 @@ int32_t rgsafemath_dispatcher_set_policy(int32_t policy, double beta);
 /* Optional memory walk for long plain reductions.
  * walk: 0 serial, 1 prefetch, 2 parallel, 3 parallel prefetch,
  * 4 L1-blocked, 5 streaming, 6 parallel streaming.
+ * 5 and 6 are the same as 0 and 2, for ordinary memory has no loads that pass
+ * the caches.
  * prefetch_from_profile nonzero selects the tuned profile distance.
  * parallel_threshold, chunk_elems and l1_block_elems are in elements.
  * A null opts selects the serial walk. */
@@ -825,6 +827,45 @@ static inline rgsafemath_float128_t rgsafemath_binary128_to_float128(rgsafemath_
     return out;
 }
 #endif
+
+/* Certified Layer-1 numerical primitives & outward matrix residual bounds */
+double rgsafemath_division_cutoff_ge(double bound, double divisor);
+int32_t rgsafemath_affine_norm_sq_cmp(const double *p, const double *q, const double *h,
+    const int32_t *s, double radius, int32_t *out_cmp);
+int32_t rgsafemath_exact_weighted_dot(const double *a, const double *b, const double *w,
+    size_t n, double *out);
+int32_t rgsafemath_logdet_moment_bounds(double trace_lo, double trace_hi, double sq_lo,
+    double sq_hi, double rho, double *out_lo, double *out_hi);
+int32_t rgsafemath_erfcx_moments_certified(double x, size_t max_order, double *out_lo,
+    double *out_hi, uint32_t *out_method);
+int32_t rgsafemath_erfcx_gap_certified(double x, double *out_lo, double *out_hi,
+    uint32_t *out_method);
+int32_t rgsafemath_row_abs_upper_cm(size_t m, size_t k, const double *a, double *row_out);
+int32_t rgsafemath_fma_residual_bound_cm(size_t m, size_t k, size_t n, const double *a,
+    const double *b, const double *c, const double *row_abs, double *r_out, double *e_out);
+int32_t rgsafemath_inverse_residual_bound(size_t n, const double *a, const double *z,
+    double *out_r_inf, double *out_z_inf, double *out_inv_error);
+
+/* Subtraction-free dense GTH (I - L)(S - U), symmetric conductance LDL^T,
+ * and compensated Dot2 column-major triangular solves.
+ * Pass min_pivot = 0.0 for the default pivot floor (2^-960). */
+double rgsafemath_equilibrate_pow2(double max_rate);
+int32_t rgsafemath_trsm_dot2_cm(
+    uint32_t uplo, uint32_t diag_unit, uint32_t trans, uint32_t sub_free,
+    const double *a, size_t n, size_t lda, const double *diag_override,
+    double *b, size_t nrhs, size_t ldb);
+int32_t rgsafemath_gth_eliminate_front(
+    double *low, double *up, size_t p, size_t c, size_t cols, size_t out_cols,
+    double *pivot, double *next, double min_pivot);
+int32_t rgsafemath_gth_sym_eliminate_front(
+    double *low, double *up, size_t p, size_t c, size_t cols, size_t out_cols,
+    double *pivot, double *next_low, double *next_up, double min_pivot);
+int32_t rgsafemath_gth_solve_cm(
+    const double *low, size_t p, size_t ld, const double *pivot,
+    double *b, size_t nrhs, size_t ldb, uint32_t trans);
+int32_t rgsafemath_gth_sym_solve_cm(
+    const double *low, size_t p, size_t ld, const double *pivot,
+    double *b, size_t nrhs, size_t ldb);
 
 #ifdef __cplusplus
 }

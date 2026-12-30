@@ -9,15 +9,15 @@
      <img class="rgsm-hero-logo rgsm-hero-logo-light" src="_static/logo-light.svg" alt="rgsafemath -- Certified Numerical Kernels" />
      <p class="rgsm-hero-lead">
        Certified IEEE-754 numerical kernels from one zero-dependency <code>no_std</code> Rust core,
-       with 0-bit parity across 8 CPU/GPU architectures and Rust, C11, C++20, Fortran 2008, and Python bindings.
+       with Rust, C11, C++20, Fortran 2008, and Python bindings.
        v0.7.0 adds correctly rounded exact GEMM (<code>gemm_exact_residual</code>, <code>exact_gemm</code>, <code>OrderedF64</code>),
        goal-certified Cholesky posteriors, single-pass <code>ReproAcc</code> that beats Neal's xsum,
        <code>HardwareTopology</code> plus an online Bayesian dispatcher, NVRTC JIT,
        and strict-device JAX CUDA XLA FFI / PyTorch zero-host-copy.
      </p>
      <div class="rgsm-hero-pills">
-       <span>v0.19.0</span>
-       <span>8 Archs / 0-Bit Diff</span>
+       <span>v0.20.0</span>
+       <span>Integer CRT recovery</span>
        <span>Exact GEMM + Goal Cert</span>
        <span>ReproAcc Beats xsum</span>
        <span>no_std + C/C++/Fortran/Python</span>
@@ -32,9 +32,9 @@
 
    <div class="rgsm-metrics" aria-label="Verified performance and certification highlights">
      <div class="rgsm-metric-card">
-       <div class="rgsm-metric-value">0 bits</div>
-       <div class="rgsm-metric-label">Cross-Vendor Parity</div>
-       <div class="rgsm-metric-sub">Identical FNV-1a hashes across 8 archs &amp; 3 vendors (17 configs)</div>
+       <div class="rgsm-metric-value">24 prefixes</div>
+       <div class="rgsm-metric-label">Integer reconstruction</div>
+       <div class="rgsm-metric-sub">One or two 112-bit fractions recover the signed integer before rescaling.</div>
      </div>
      <div class="rgsm-metric-card">
        <div class="rgsm-metric-value">161.4 ms</div>
@@ -92,8 +92,8 @@ See @@rst::doc:`explanation/ozaki_and_hardware`@@ or pick a question below.
 
    <div class="rgsm-qa-grid">
      <a class="rgsm-qa-card" href="explanation/ozaki_and_hardware.html#ozaki-diff">
-       <p class="rgsm-qa-q">How is this different from standard Ozaki Scheme II?</p>
-       <p class="rgsm-qa-a">Replaces FP64 CRT loops with a zero-FP64, zero-division 128-bit <code>Q16.112</code> 39-bit Barrett CRT, adds overflow-free Cauchy-Schwarz L2 scaling (+8.59 bits) and Kahan NaN/interval/split guards, and reaches 0-bit parity across 8 architectures. Certified Cauchy-Schwarz s=12 cuts posterior-mean error 49x-86x (5.864e-13, 2.022e-13, 7.371e-12 at N=1040, 2048, 4096; 1.157e-12 at N=8192).</p>
+       <p class="rgsm-qa-q">What happens when large integer products cancel?</p>
+       <p class="rgsm-qa-a">At 16 moduli a single 112-bit fraction can lose a unit residual. The standalone matrix drivers reuse three residues to recover that unit. The rounding error in the original inputs must be checked separately.</p>
      </a>
      <a class="rgsm-qa-card" href="explanation/ozaki_and_hardware.html#two-buckets">
        <p class="rgsm-qa-q">Is rgsafemath just FP64 emulation?</p>
@@ -190,14 +190,13 @@ GPU =ReproAcc= stays at 0 ULP and order-invariant at N=1e5, 1e6, 1e7.
       ``angle_rad``, ``welford_stats``, ``comp_horner``, ``log1mexp``,
       ``mgs2_reorthogonalize``, and ``ruiz_equilibrate``.
 
-   .. grid-item-card:: 7. Q16.112 Multi-Vendor GEMM & Cholesky
+   .. grid-item-card:: 7. Modular GEMM and Cholesky
       :link: explanation/ozaki_and_hardware
       :link-type: doc
 
-      CUDA IMMA, HIP MFMA, Intel AMX, and Zen 5 VNNI with 0-bit diff across
-      8 archs. **50.3-67.3 TF/s** on H100, **22-41x** on L40S/RTX 5070, and
-      RTX 5070 N=8192 Cholesky in **161.4 ms** (goal-cert) / **167.4 ms**
-      (s=14, **2.76x** vs cuSOLVER).
+      How a second fraction recovers small residuals. See the integer
+      tests, the limits of input scaling and the separate Cholesky
+      measurements.
 
    .. grid-item-card:: v0.7.0: Exact GEMM, OrderedF64 & Goal Cert
       :link: tutorials/getting_started_rust

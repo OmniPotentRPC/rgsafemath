@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(rgsafemath VERSION 0.19.0 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.20.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -189,6 +189,15 @@ if(RGSAFEMATH_BUILD_TESTS)
     target_compile_options(exp_parity_test PRIVATE -O3 -ffp-contract=fast)
   endif()
   add_test(NAME exp_parity_test COMMAND exp_parity_test)
+
+  # The header alone, without the Rust library.
+  add_executable(exp_header_test tests/exp_header_test.c)
+  target_include_directories(exp_header_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(exp_header_test PRIVATE -Wall -Wextra -Werror -O3 -ffp-contract=fast)
+    target_link_libraries(exp_header_test PRIVATE m)
+  endif()
+  add_test(NAME exp_header_test COMMAND exp_header_test)
 
   add_executable(cpp_api_test tests/cpp_api_test.cpp)
   target_compile_features(cpp_api_test PRIVATE cxx_std_20)

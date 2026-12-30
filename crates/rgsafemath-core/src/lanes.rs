@@ -15,17 +15,26 @@
 use core::ops::{Add, Div, Mul, Neg, Range, Sub};
 
 use crate::eft::{fma_f64, two_prod_fma};
+use crate::shared::for_numbers;
 
-pub(crate) mod packed;
+pub mod batched;
+pub mod packed;
 pub(crate) mod raised;
-pub(crate) mod sum;
+pub mod sum;
+
+pub use packed::{Eight, Four, Job, Job4, dispatch, dispatch4, fused};
+
+mod sealed {
+    pub trait Sealed {}
+}
 
 /// One binary64 or a vector of them. Arithmetic acts on each lane.
 ///
 /// Methods with a `bits` argument read integer fields from the lowest mantissa bits of
 /// `bits`. A sum such as `x + 1.5 * 2^52` leaves the rounded `x` there.
-pub(crate) trait Lanes:
-    Copy
+pub trait Lanes:
+    sealed::Sealed
+    + Copy
     + Add<Output = Self>
     + Sub<Output = Self>
     + Mul<Output = Self>
@@ -84,10 +93,6 @@ pub(crate) trait Lanes:
     /// Flips the sign of the lanes with bit number `bit` of `bits` set. Bit 63 is the
     /// sign of `bits`.
     fn negate_by_bit(self, bits: Self, bit: u32) -> Self;
-    /// The `table` entry, high and low part, whose index is in bits 0 to 4 of `bits`.
-    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self);
-    /// The `table` entry, three parts, whose index is in bits 0 to 6 of `bits`.
-    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self);
     /// `self * 2^m` with `m` in bits 5 and up of `bits`. Requires a normal result.
     fn scale_by_bits5(self, bits: Self) -> Self;
     /// `self.to_bits() & mask`.
@@ -106,6 +111,14 @@ pub(crate) trait Lanes:
     fn i64_bits_to_f64(self) -> Self;
     /// Every lane is finite and strictly positive.
     fn all_positive_finite(self) -> bool;
+}
+
+/// Internal table-lookup extension used by elementary-function kernels.
+pub(crate) trait TableLanes: Lanes {
+    /// The `table` entry, high and low part, whose index is in bits 0 to 4 of `bits`.
+    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self);
+    /// The `table` entry, three parts, whose index is in bits 0 to 6 of `bits`.
+    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self);
 }
 
 /// Thirty-two double-double values, once as pairs and once as two rows.
@@ -140,7 +153,7 @@ pub(crate) struct Table128 {
 
 /// `a + b` as an exact sum of the rounded sum and its error (Knuth).
 #[inline(always)]
-pub(crate) fn two_sum<V: Copy + Add<Output = V> + Sub<Output = V>>(a: V, b: V) -> (V, V) {
+pub fn two_sum<V: Copy + Add<Output = V> + Sub<Output = V>>(a: V, b: V) -> (V, V) {
     let s = a + b;
     let bb = s - a;
     (s, (a - (s - bb)) + (b - bb))
@@ -148,7 +161,7 @@ pub(crate) fn two_sum<V: Copy + Add<Output = V> + Sub<Output = V>>(a: V, b: V) -
 
 /// [`two_sum`] for `|a| >= |b|` or `a == 0` (Dekker).
 #[inline(always)]
-pub(crate) fn fast_two_sum<L: Lanes>(a: L, b: L) -> (L, L) {
+pub fn fast_two_sum<L: Lanes>(a: L, b: L) -> (L, L) {
     let s = a + b;
     (s, b - (s - a))
 }
@@ -164,6 +177,8 @@ pub(crate) fn sign_not<L: Lanes>(pred: L) -> L {
 pub(crate) fn sign_or<L: Lanes>(a: L, b: L) -> L {
     a.sar_bits::<63>().add_bits(b.sar_bits::<63>())
 }
+
+impl sealed::Sealed for f64 {}
 
 impl Lanes for f64 {
     #[inline(always)]
@@ -225,16 +240,6 @@ impl Lanes for f64 {
         f64::from_bits(self.to_bits() ^ ((bits.to_bits() << (63 - bit)) & (1 << 63)))
     }
     #[inline(always)]
-    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
-        let [hi, lo] = table.pairs[(bits.to_bits() & 31) as usize];
-        (hi, lo)
-    }
-    #[inline(always)]
-    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
-        let i = (bits.to_bits() & 127) as usize;
-        (table.inv[i], table.hi[i], table.lo[i])
-    }
-    #[inline(always)]
     fn scale_by_bits5(self, bits: Self) -> Self {
         f64::from_bits(self.to_bits().wrapping_add((bits.to_bits() >> 5) << 52))
     }
@@ -272,10 +277,25 @@ impl Lanes for f64 {
     }
 }
 
+impl TableLanes for f64 {
+    #[inline(always)]
+    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
+        let [hi, lo] = table.pairs[(bits.to_bits() & 31) as usize];
+        (hi, lo)
+    }
+    #[inline(always)]
+    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+        let i = (bits.to_bits() & 127) as usize;
+        (table.inv[i], table.hi[i], table.lo[i])
+    }
+}
+
 /// Two vectors side by side, or two numbers. The operations of one half mostly wait for each
 /// other, and those of the other one fill the gaps.
 #[derive(Clone, Copy)]
-pub(crate) struct Pair<V>(V, V);
+pub(crate) struct Pair<V>(pub(crate) V, pub(crate) V);
+
+impl<V: Lanes> sealed::Sealed for Pair<V> {}
 
 macro_rules! pair_operators {
     ($($op:ident $f:ident),*) => {
@@ -361,18 +381,6 @@ impl<V: Lanes> Lanes for Pair<V> {
         )
     }
     #[inline(always)]
-    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
-        let (a_hi, a_lo) = V::lookup32(bits.0, table);
-        let (b_hi, b_lo) = V::lookup32(bits.1, table);
-        (Self(a_hi, b_hi), Self(a_lo, b_lo))
-    }
-    #[inline(always)]
-    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
-        let (a_inv, a_hi, a_lo) = V::lookup128(bits.0, table);
-        let (b_inv, b_hi, b_lo) = V::lookup128(bits.1, table);
-        (Self(a_inv, b_inv), Self(a_hi, b_hi), Self(a_lo, b_lo))
-    }
-    #[inline(always)]
     fn scale_by_bits5(self, bits: Self) -> Self {
         Self(self.0.scale_by_bits5(bits.0), self.1.scale_by_bits5(bits.1))
     }
@@ -410,12 +418,27 @@ impl<V: Lanes> Lanes for Pair<V> {
     }
 }
 
+impl<V: TableLanes> TableLanes for Pair<V> {
+    #[inline(always)]
+    fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
+        let (a_hi, a_lo) = V::lookup32(bits.0, table);
+        let (b_hi, b_lo) = V::lookup32(bits.1, table);
+        (Self(a_hi, b_hi), Self(a_lo, b_lo))
+    }
+    #[inline(always)]
+    fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+        let (a_inv, a_hi, a_lo) = V::lookup128(bits.0, table);
+        let (b_inv, b_hi, b_lo) = V::lookup128(bits.1, table);
+        (Self(a_inv, b_inv), Self(a_hi, b_hi), Self(a_lo, b_lo))
+    }
+}
+
 /// A function of one variable with a branch-free form on part of its domain.
 pub(crate) trait Kernel<const OUT: usize> {
     /// Whether [`Kernel::eval`] is valid for every lane of `x`.
     fn covers<L: Lanes>(x: L) -> bool;
     /// The branch-free form.
-    fn eval<L: Lanes>(x: L) -> [L; OUT];
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; OUT];
     /// The function itself, with the bits of [`Kernel::eval`] wherever that is valid.
     fn scalar(x: f64) -> [f64; OUT];
 
@@ -479,9 +502,10 @@ where
     map_scalar::<D, 1>(xs, &mut [out], 0..xs.len());
 }
 
-/// [`map_slice_switch`] over chunks on the thread pool.
+/// [`map_slice_switch`] with the same bits. Threads of the pool share a slice that takes long.
 ///
-/// Without feature `par`, or for a short slice, this is the serial switch.
+/// # Panics
+/// If the slices differ in length.
 #[inline]
 pub(crate) fn map_switch_parallel<A, B, C, D>(xs: &[f64], out: &mut [f64])
 where
@@ -490,19 +514,10 @@ where
     C: Kernel<1>,
     D: Kernel<1>,
 {
-    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
-    {
-        if xs.len() >= 4096 {
-            use rayon::prelude::*;
-            let threads = rayon::current_num_threads().max(1);
-            let chunk = (xs.len() / threads).max(256);
-            xs.par_chunks(chunk)
-                .zip(out.par_chunks_mut(chunk))
-                .for_each(|(a, b)| map_slice_switch::<A, B, C, D>(a, b));
-            return;
-        }
-    }
-    map_slice_switch::<A, B, C, D>(xs, out);
+    assert!(xs.len() == out.len(), "slice lengths differ");
+    for_numbers(out, |at, out| {
+        map_slice_switch::<A, B, C, D>(&xs[at..][..out.len()], out);
+    });
 }
 
 /// Checks that `F` covers the arguments that are `inside` and no others, and that a slice
@@ -571,25 +586,16 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
     map_scalar::<F, OUT>(xs, &mut outs, 0..xs.len());
 }
 
-/// [`map_slice`] over chunks on the thread pool.
+/// [`map_slice`] with the same bits. Threads of the pool share a slice that takes long.
 ///
-/// Without feature `par`, or for a short slice, this is [`map_slice`].
-/// The chunks do not overlap, so the bits match the serial slice.
+/// # Panics
+/// If the slices differ in length.
 #[inline]
 pub(crate) fn map_slice_parallel<F: Kernel<1>>(xs: &[f64], out: &mut [f64]) {
-    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
-    {
-        if xs.len() >= 4096 {
-            use rayon::prelude::*;
-            let threads = rayon::current_num_threads().max(1);
-            let chunk = (xs.len() / threads).max(256);
-            xs.par_chunks(chunk)
-                .zip(out.par_chunks_mut(chunk))
-                .for_each(|(a, b)| map_slice::<F, 1>(a, [b]));
-            return;
-        }
-    }
-    map_slice::<F, 1>(xs, [out]);
+    assert!(xs.len() == out.len(), "slice lengths differ");
+    for_numbers(out, |at, out| {
+        map_slice::<F, 1>(&xs[at..][..out.len()], [out]);
+    });
 }
 
 /// Writes `F` back into `buf`. Each vector is loaded before it is stored.
@@ -679,7 +685,10 @@ pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub(crate) mod x86 {
-    use super::{Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128, map_scalar};
+    use super::{
+        Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128, TableLanes, map_scalar,
+        sealed,
+    };
     use core::arch::x86_64::*;
 
     /// Top `SHIFT` bits set. An arithmetic right shift of `SHIFT` fills those with the sign.
@@ -699,6 +708,9 @@ pub(crate) mod x86 {
     /// Four lanes. Needs AVX2 and FMA.
     #[derive(Clone, Copy)]
     pub(super) struct Ymm(pub(super) __m256d);
+
+    impl sealed::Sealed for Zmm {}
+    impl sealed::Sealed for Ymm {}
 
     macro_rules! operators {
         ($V:ident, $($op:ident $f:ident $intrinsic:ident),*) => {
@@ -800,27 +812,6 @@ pub(crate) mod x86 {
             }
         }
         #[inline(always)]
-        fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
-            unsafe {
-                let j = _mm512_castpd_si512(bits.0);
-                (
-                    Self(permute32(&table.rows[0], j)),
-                    Self(permute32(&table.rows[1], j)),
-                )
-            }
-        }
-        #[inline(always)]
-        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
-            unsafe {
-                let j = _mm512_and_si512(_mm512_castpd_si512(bits.0), _mm512_set1_epi64(127));
-                (
-                    Self(_mm512_i64gather_pd::<8>(j, table.inv.as_ptr())),
-                    Self(_mm512_i64gather_pd::<8>(j, table.hi.as_ptr())),
-                    Self(_mm512_i64gather_pd::<8>(j, table.lo.as_ptr())),
-                )
-            }
-        }
-        #[inline(always)]
         fn scale_by_bits5(self, bits: Self) -> Self {
             unsafe {
                 let m = _mm512_srli_epi64::<5>(_mm512_castpd_si512(bits.0));
@@ -896,6 +887,30 @@ pub(crate) mod x86 {
                 let finite =
                     _mm512_cmp_pd_mask::<_CMP_LT_OQ>(self.0, _mm512_set1_pd(f64::INFINITY));
                 pos & finite == 0xff
+            }
+        }
+    }
+
+    impl TableLanes for Zmm {
+        #[inline(always)]
+        fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
+            unsafe {
+                let j = _mm512_castpd_si512(bits.0);
+                (
+                    Self(permute32(&table.rows[0], j)),
+                    Self(permute32(&table.rows[1], j)),
+                )
+            }
+        }
+        #[inline(always)]
+        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+            unsafe {
+                let j = _mm512_and_si512(_mm512_castpd_si512(bits.0), _mm512_set1_epi64(127));
+                (
+                    Self(_mm512_i64gather_pd::<8>(j, table.inv.as_ptr())),
+                    Self(_mm512_i64gather_pd::<8>(j, table.hi.as_ptr())),
+                    Self(_mm512_i64gather_pd::<8>(j, table.lo.as_ptr())),
+                )
             }
         }
     }
@@ -994,30 +1009,6 @@ pub(crate) mod x86 {
             }
         }
         #[inline(always)]
-        fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
-            unsafe {
-                // Four loads of a pair take less time than two gathers.
-                let j: [u64; 4] = core::mem::transmute(bits.0);
-                let ac = _mm256_set_m128d(load_pair(table, j[2]), load_pair(table, j[0]));
-                let bd = _mm256_set_m128d(load_pair(table, j[3]), load_pair(table, j[1]));
-                (
-                    Self(_mm256_unpacklo_pd(ac, bd)),
-                    Self(_mm256_unpackhi_pd(ac, bd)),
-                )
-            }
-        }
-        #[inline(always)]
-        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
-            unsafe {
-                let j = _mm256_and_si256(_mm256_castpd_si256(bits.0), _mm256_set1_epi64x(127));
-                (
-                    Self(_mm256_i64gather_pd::<8>(table.inv.as_ptr(), j)),
-                    Self(_mm256_i64gather_pd::<8>(table.hi.as_ptr(), j)),
-                    Self(_mm256_i64gather_pd::<8>(table.lo.as_ptr(), j)),
-                )
-            }
-        }
-        #[inline(always)]
         fn scale_by_bits5(self, bits: Self) -> Self {
             unsafe {
                 let m = _mm256_srli_epi64::<5>(_mm256_castpd_si256(bits.0));
@@ -1097,13 +1088,40 @@ pub(crate) mod x86 {
         }
     }
 
+    impl TableLanes for Ymm {
+        #[inline(always)]
+        fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
+            unsafe {
+                // Four loads of a pair take less time than two gathers.
+                let j: [u64; 4] = core::mem::transmute(bits.0);
+                let ac = _mm256_set_m128d(load_pair(table, j[2]), load_pair(table, j[0]));
+                let bd = _mm256_set_m128d(load_pair(table, j[3]), load_pair(table, j[1]));
+                (
+                    Self(_mm256_unpacklo_pd(ac, bd)),
+                    Self(_mm256_unpackhi_pd(ac, bd)),
+                )
+            }
+        }
+        #[inline(always)]
+        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+            unsafe {
+                let j = _mm256_and_si256(_mm256_castpd_si256(bits.0), _mm256_set1_epi64x(127));
+                (
+                    Self(_mm256_i64gather_pd::<8>(table.inv.as_ptr(), j)),
+                    Self(_mm256_i64gather_pd::<8>(table.hi.as_ptr(), j)),
+                    Self(_mm256_i64gather_pd::<8>(table.lo.as_ptr(), j)),
+                )
+            }
+        }
+    }
+
     /// The table entry for the index in bits 0 to 4 of `j`.
     #[inline(always)]
     unsafe fn load_pair(table: &Table32, j: u64) -> __m128d {
         unsafe { _mm_loadu_pd(table.pairs[(j & 31) as usize].as_ptr()) }
     }
 
-    trait Vector: Lanes {
+    trait Vector: TableLanes {
         const WIDTH: usize;
         /// Reads `n` numbers, `1 <= n <= WIDTH`. The other lanes repeat the first one.
         unsafe fn load(p: *const f64, n: usize) -> Self;
@@ -1503,11 +1521,16 @@ pub(crate) mod x86 {
 /// FMA. A pair outside that band uses [`fma_f64`], one lane at a time.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod wasm {
-    use super::{Add, Div, Kernel, Lanes, Mul, Neg, Sub, Table32, Table128, fma_f64, map_scalar};
+    use super::{
+        Add, Div, Kernel, Lanes, Mul, Neg, Sub, Table32, Table128, TableLanes, fma_f64, map_scalar,
+        sealed,
+    };
     use core::arch::wasm32::*;
 
     #[derive(Clone, Copy)]
     struct V64x2(v128);
+
+    impl sealed::Sealed for V64x2 {}
 
     impl Add for V64x2 {
         type Output = Self;
@@ -1681,17 +1704,6 @@ pub(crate) mod wasm {
             Self(v128_xor(self.0, sign))
         }
         #[inline(always)]
-        fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
-            let j0 = (i64x2_extract_lane::<0>(bits.0) as u64) & 31;
-            let j1 = (i64x2_extract_lane::<1>(bits.0) as u64) & 31;
-            let [hi0, lo0] = table.pairs[j0 as usize];
-            let [hi1, lo1] = table.pairs[j1 as usize];
-            (
-                Self(f64x2_replace_lane::<1>(f64x2_splat(hi0), hi1)),
-                Self(f64x2_replace_lane::<1>(f64x2_splat(lo0), lo1)),
-            )
-        }
-        #[inline(always)]
         fn scale_by_bits5(self, bits: Self) -> Self {
             // `i64x2_shr` is an arithmetic shift. Masking the filled sign bits
             // makes it the logical shift the scalar kernel uses.
@@ -1701,18 +1713,6 @@ pub(crate) mod wasm {
         #[inline(always)]
         fn sqrt(self) -> Self {
             Self(f64x2_sqrt(self.0))
-        }
-        #[inline(always)]
-        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
-            let j0 = (i64x2_extract_lane::<0>(bits.0) as u64) & 127;
-            let j1 = (i64x2_extract_lane::<1>(bits.0) as u64) & 127;
-            let pair = |row: &[f64; 128]| {
-                Self(f64x2_replace_lane::<1>(
-                    f64x2_splat(row[j0 as usize]),
-                    row[j1 as usize],
-                ))
-            };
-            (pair(&table.inv), pair(&table.hi), pair(&table.lo))
         }
         #[inline(always)]
         fn and_mask(self, mask: u64) -> Self {
@@ -1756,6 +1756,32 @@ pub(crate) mod wasm {
         }
     }
 
+    impl TableLanes for V64x2 {
+        #[inline(always)]
+        fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
+            let j0 = (i64x2_extract_lane::<0>(bits.0) as u64) & 31;
+            let j1 = (i64x2_extract_lane::<1>(bits.0) as u64) & 31;
+            let [hi0, lo0] = table.pairs[j0 as usize];
+            let [hi1, lo1] = table.pairs[j1 as usize];
+            (
+                Self(f64x2_replace_lane::<1>(f64x2_splat(hi0), hi1)),
+                Self(f64x2_replace_lane::<1>(f64x2_splat(lo0), lo1)),
+            )
+        }
+        #[inline(always)]
+        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+            let j0 = (i64x2_extract_lane::<0>(bits.0) as u64) & 127;
+            let j1 = (i64x2_extract_lane::<1>(bits.0) as u64) & 127;
+            let pair = |row: &[f64; 128]| {
+                Self(f64x2_replace_lane::<1>(
+                    f64x2_splat(row[j0 as usize]),
+                    row[j1 as usize],
+                ))
+            };
+            (pair(&table.inv), pair(&table.hi), pair(&table.lo))
+        }
+    }
+
     #[inline(always)]
     unsafe fn load2(p: *const f64) -> V64x2 {
         unsafe {
@@ -1796,6 +1822,231 @@ pub(crate) mod wasm {
         }
         if i < xs.len() {
             map_scalar::<F, OUT>(xs, outs, i..xs.len());
+        }
+    }
+}
+
+/// Two binary64 lanes on AArch64 NEON.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+pub(crate) mod neon {
+    use super::{Add, Div, Lanes, Mul, Neg, Sub, Table32, Table128, TableLanes, sealed};
+    use core::arch::aarch64::*;
+
+    /// Two binary64 lanes in one NEON 128-bit register.
+    #[derive(Clone, Copy)]
+    pub(super) struct V64x2(pub(super) float64x2_t);
+
+    impl sealed::Sealed for V64x2 {}
+
+    impl Add for V64x2 {
+        type Output = Self;
+        #[inline(always)]
+        fn add(self, b: Self) -> Self {
+            unsafe { Self(vaddq_f64(self.0, b.0)) }
+        }
+    }
+    impl Sub for V64x2 {
+        type Output = Self;
+        #[inline(always)]
+        fn sub(self, b: Self) -> Self {
+            unsafe { Self(vsubq_f64(self.0, b.0)) }
+        }
+    }
+    impl Mul for V64x2 {
+        type Output = Self;
+        #[inline(always)]
+        fn mul(self, b: Self) -> Self {
+            unsafe { Self(vmulq_f64(self.0, b.0)) }
+        }
+    }
+    impl Div for V64x2 {
+        type Output = Self;
+        #[inline(always)]
+        fn div(self, b: Self) -> Self {
+            unsafe { Self(vdivq_f64(self.0, b.0)) }
+        }
+    }
+    impl Neg for V64x2 {
+        type Output = Self;
+        #[inline(always)]
+        fn neg(self) -> Self {
+            unsafe { Self(vnegq_f64(self.0)) }
+        }
+    }
+
+    impl Lanes for V64x2 {
+        #[inline(always)]
+        fn splat(v: f64) -> Self {
+            unsafe { Self(vdupq_n_f64(v)) }
+        }
+        #[inline(always)]
+        fn fma(self, b: Self, c: Self) -> Self {
+            // ARM `vfmaq_f64(a, b, c)` computes `a + b * c`.
+            unsafe { Self(vfmaq_f64(c.0, self.0, b.0)) }
+        }
+        #[inline(always)]
+        fn abs(self) -> Self {
+            unsafe { Self(vabsq_f64(self.0)) }
+        }
+        #[inline(always)]
+        fn sqrt(self) -> Self {
+            unsafe { Self(vsqrtq_f64(self.0)) }
+        }
+        #[inline(always)]
+        fn zero_where_below(self, key: Self, limit: f64) -> Self {
+            unsafe {
+                let below = vcltq_f64(key.0, vdupq_n_f64(limit));
+                let kept = vbicq_u64(vreinterpretq_u64_f64(self.0), below);
+                Self(vreinterpretq_f64_u64(kept))
+            }
+        }
+        #[inline(always)]
+        fn sub_bits(self, bits: u64) -> Self {
+            unsafe {
+                let a = vreinterpretq_u64_f64(self.0);
+                Self(vreinterpretq_f64_u64(vsubq_u64(a, vdupq_n_u64(bits))))
+            }
+        }
+        #[inline(always)]
+        fn and(self, b: Self) -> Self {
+            unsafe {
+                let (a, b) = (vreinterpretq_u64_f64(self.0), vreinterpretq_u64_f64(b.0));
+                Self(vreinterpretq_f64_u64(vandq_u64(a, b)))
+            }
+        }
+        #[inline(always)]
+        fn and_not(self, b: Self) -> Self {
+            unsafe {
+                let (a, b) = (vreinterpretq_u64_f64(self.0), vreinterpretq_u64_f64(b.0));
+                Self(vreinterpretq_f64_u64(vbicq_u64(a, b)))
+            }
+        }
+        #[inline(always)]
+        fn all_negative(self) -> bool {
+            unsafe {
+                let u = vreinterpretq_u64_f64(self.0);
+                let both = vgetq_lane_u64::<0>(u) & vgetq_lane_u64::<1>(u);
+                (both >> 63) != 0
+            }
+        }
+        #[inline(always)]
+        fn blend(bits: Self, even: Self, odd: Self) -> Self {
+            unsafe {
+                let low = vandq_u64(vreinterpretq_u64_f64(bits.0), vdupq_n_u64(1));
+                let mask = vceqq_u64(low, vdupq_n_u64(1));
+                Self(vbslq_f64(mask, odd.0, even.0))
+            }
+        }
+        #[inline(always)]
+        fn negate_by_bit(self, bits: Self, bit: u32) -> Self {
+            unsafe {
+                let shift = vdupq_n_s64((63 - bit) as i64);
+                let shifted = vshlq_u64(vreinterpretq_u64_f64(bits.0), shift);
+                let sign = vandq_u64(shifted, vdupq_n_u64(1u64 << 63));
+                Self(vreinterpretq_f64_u64(veorq_u64(
+                    vreinterpretq_u64_f64(self.0),
+                    sign,
+                )))
+            }
+        }
+        #[inline(always)]
+        fn scale_by_bits5(self, bits: Self) -> Self {
+            unsafe {
+                let m = vshrq_n_u64::<5>(vreinterpretq_u64_f64(bits.0));
+                let add = vshlq_n_u64::<52>(m);
+                Self(vreinterpretq_f64_u64(vaddq_u64(
+                    vreinterpretq_u64_f64(self.0),
+                    add,
+                )))
+            }
+        }
+        #[inline(always)]
+        fn and_mask(self, mask: u64) -> Self {
+            unsafe {
+                let a = vreinterpretq_u64_f64(self.0);
+                Self(vreinterpretq_f64_u64(vandq_u64(a, vdupq_n_u64(mask))))
+            }
+        }
+        #[inline(always)]
+        fn shr_bits<const SHIFT: u32>(self) -> Self {
+            unsafe {
+                let a = vreinterpretq_u64_f64(self.0);
+                let r = vshlq_u64(a, vdupq_n_s64(-(SHIFT as i64)));
+                Self(vreinterpretq_f64_u64(r))
+            }
+        }
+        #[inline(always)]
+        fn sar_bits<const SHIFT: u32>(self) -> Self {
+            unsafe {
+                let a = vreinterpretq_s64_f64(self.0);
+                let r = vshlq_s64(a, vdupq_n_s64(-(SHIFT as i64)));
+                Self(vreinterpretq_f64_s64(r))
+            }
+        }
+        #[inline(always)]
+        fn add_bits(self, bits: Self) -> Self {
+            unsafe {
+                let (a, b) = (vreinterpretq_u64_f64(self.0), vreinterpretq_u64_f64(bits.0));
+                Self(vreinterpretq_f64_u64(vaddq_u64(a, b)))
+            }
+        }
+        #[inline(always)]
+        fn sub_bits_lanes(self, bits: Self) -> Self {
+            unsafe {
+                let (a, b) = (vreinterpretq_u64_f64(self.0), vreinterpretq_u64_f64(bits.0));
+                Self(vreinterpretq_f64_u64(vsubq_u64(a, b)))
+            }
+        }
+        #[inline(always)]
+        fn ult_bit(self, limit: u64) -> Self {
+            unsafe {
+                let a = vreinterpretq_u64_f64(self.0);
+                let less = vcltq_u64(a, vdupq_n_u64(limit));
+                Self(vreinterpretq_f64_u64(vandq_u64(less, vdupq_n_u64(1))))
+            }
+        }
+        #[inline(always)]
+        fn i64_bits_to_f64(self) -> Self {
+            unsafe { Self(vcvtq_f64_s64(vreinterpretq_s64_f64(self.0))) }
+        }
+        #[inline(always)]
+        fn all_positive_finite(self) -> bool {
+            unsafe {
+                let pos = vcgtq_f64(self.0, vdupq_n_f64(0.0));
+                let fin = vcltq_f64(self.0, vdupq_n_f64(f64::INFINITY));
+                let ok = vandq_u64(pos, fin);
+                (vgetq_lane_u64::<0>(ok) & vgetq_lane_u64::<1>(ok)) != 0
+            }
+        }
+    }
+
+    impl TableLanes for V64x2 {
+        #[inline(always)]
+        fn lookup32(bits: Self, table: &'static Table32) -> (Self, Self) {
+            unsafe {
+                let u = vreinterpretq_u64_f64(bits.0);
+                let j0 = (vgetq_lane_u64::<0>(u) & 31) as usize;
+                let j1 = (vgetq_lane_u64::<1>(u) & 31) as usize;
+                let [hi0, lo0] = table.pairs[j0];
+                let [hi1, lo1] = table.pairs[j1];
+                (
+                    Self(vld1q_f64([hi0, hi1].as_ptr())),
+                    Self(vld1q_f64([lo0, lo1].as_ptr())),
+                )
+            }
+        }
+        #[inline(always)]
+        fn lookup128(bits: Self, table: &'static Table128) -> (Self, Self, Self) {
+            unsafe {
+                let u = vreinterpretq_u64_f64(bits.0);
+                let j0 = (vgetq_lane_u64::<0>(u) & 127) as usize;
+                let j1 = (vgetq_lane_u64::<1>(u) & 127) as usize;
+                (
+                    Self(vld1q_f64([table.inv[j0], table.inv[j1]].as_ptr())),
+                    Self(vld1q_f64([table.hi[j0], table.hi[j1]].as_ptr())),
+                    Self(vld1q_f64([table.lo[j0], table.lo[j1]].as_ptr())),
+                )
+            }
         }
     }
 }

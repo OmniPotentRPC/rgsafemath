@@ -1,11 +1,9 @@
 // ============================================================================
 // rgsafemath_amx_ozaki2.cc
 //
-// Theorem 5: Intel AMX INT8 (_tile_dpbssd) Host CPU Ozaki-II FP64 Emulation
-//            with Theorem 1 Q16.112 Fixed-Point CRT + Theorem 2 Cauchy-Schwarz
-//            Scaling on Intel Xeon Emerald Rapids (j20n3, 32 cores, AMX-INT8)!
+// Host Ozaki-II product with AMX INT8 and integer recovery.
 //
-// Build on Intel Emerald Rapids (j20n3):
+// Build on an AMX-capable processor.
 //   g++ -O3 -std=c++17 -fopenmp -mamx-tile -mamx-int8 -mavx512f -ffp-contract=off \
 //       rgsafemath_amx_ozaki2.cc -o rgsafemath_amx_ozaki2
 // ============================================================================
@@ -24,6 +22,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+#include "q112_recovery.hpp"
 
 #define ARCH_GET_XCOMP_PERM 0x1022
 #define ARCH_REQ_XCOMP_PERM 0x1023
@@ -54,36 +54,7 @@ static void configure_amx_tiles() {
 }
 
 static constexpr int kMaxModuli = 16;
-static const int kModuli[kMaxModuli] = {
-    256, 243, 251, 241, 239, 233, 229, 227,
-    223, 211, 199, 197, 193, 191, 181, 179
-};
-
-struct DD { double hi, lo; };
-static inline DD two_sum(double a, double b) {
-  double s = a + b, bb = s - a;
-  return {s, (a - (s - bb)) + (b - bb)};
-}
-static inline DD fast_two_sum(double a, double b) {
-  double s = a + b;
-  return {s, b - (s - a)};
-}
-static inline DD two_prod(double a, double b) {
-  double p = a * b;
-  return {p, std::fma(a, b, -p)};
-}
-static inline DD dd_add(DD a, DD b) {
-  DD s = two_sum(a.hi, b.hi);
-  DD t = two_sum(a.lo, b.lo);
-  s.lo += t.hi; s = fast_two_sum(s.hi, s.lo);
-  s.lo += t.lo; return fast_two_sum(s.hi, s.lo);
-}
-static inline DD dd_mul(DD a, DD b) {
-  DD p = two_prod(a.hi, b.hi);
-  p.lo = std::fma(a.hi, b.lo, std::fma(a.lo, b.hi, p.lo));
-  return fast_two_sum(p.hi, p.lo);
-}
-
+static constexpr auto &kModuli = rgsm::q112::moduli;
 static constexpr int kScaleNonFinite = INT_MIN;
 
 static inline uint32_t host_pow2_mod(int e, uint32_t m) {
@@ -148,17 +119,6 @@ static inline void quantize_f64_host(double x, int sh_scale, int s, int8_t *out_
       out_base[static_cast<size_t>(r) * stride + idx] = static_cast<int8_t>(rem);
     }
   }
-}
-
-static int mod_inv(int a, int m) {
-  int t = 0, nt = 1, r = m, nr = a % m;
-  if (nr < 0) nr += m;
-  while (nr != 0) {
-    int q = r / nr;
-    int tmp = t - q * nt; t = nt; nt = tmp;
-    tmp = r - q * nr; r = nr; nr = tmp;
-  }
-  return (t < 0) ? (t + m) : t;
 }
 
 // AMX INT8 GEMM for one modulus: C[M x N] (int32) = A[M x K] (int8) * B_vnni[K/64 x N/16 x 16x64]
@@ -272,27 +232,13 @@ int main() {
 
     for (int s : {10, 14}) {
       // Precompute Q16.112 CRT tables
-      DD P = {1.0, 0.0};
+      const auto plan = rgsm::q112::make_plan(s);
       double log2_P = 0.0;
-      uint64_t omega_hi[kMaxModuli], omega_lo[kMaxModuli];
       int64_t barrett39[kMaxModuli];
       for (int r = 0; r < s; ++r) {
-        P = dd_mul(P, {static_cast<double>(kModuli[r]), 0.0});
         log2_P += std::log2(static_cast<double>(kModuli[r]));
         barrett39[r] = static_cast<int64_t>((1ULL << 39) / kModuli[r] + 1ULL);
       }
-      for (int r = 0; r < s; ++r) {
-        int mr = kModuli[r], Mr = 1;
-        for (int j = 0; j < s; ++j) if (j != r) Mr = (Mr * (kModuli[j] % mr)) % mr;
-        int wr = mod_inv(Mr, mr);
-        unsigned __int128 nh = static_cast<unsigned __int128>(wr) << 48;
-        unsigned __int128 qh = nh / mr, rh = nh % mr;
-        unsigned __int128 ql = ((rh << 64) + mr / 2) / mr;
-        if (ql >= (static_cast<unsigned __int128>(1) << 64)) { ql -= (static_cast<unsigned __int128>(1) << 64); qh += 1; }
-        omega_hi[r] = static_cast<uint64_t>(qh);
-        omega_lo[r] = static_cast<uint64_t>(ql);
-      }
-
       std::vector<int> alpha(N), beta(N);
       std::vector<int8_t> A_mod(static_cast<size_t>(s) * elems);
       std::vector<int8_t> B_vnni(static_cast<size_t>(s) * elems);
@@ -383,7 +329,7 @@ int main() {
                         C_mod.data() + static_cast<size_t>(r) * elems,
                         N, N, N);
         }
-        // Q16.112 Fixed-Point CRT reconstruction (+ Kahan §2 exact IEEE-754 NaN/Inf fallback)!
+        // Recover the signed integer and round once after rescaling.
 #pragma omp parallel for schedule(static)
         for (size_t idx = 0; idx < elems; ++idx) {
           int row = static_cast<int>(idx / N), col = static_cast<int>(idx - static_cast<size_t>(row) * N);
@@ -393,7 +339,7 @@ int main() {
             C_amx[idx] = acc;
             continue;
           }
-          int64_t acc_hi = 0; uint64_t acc_lo = 0;
+          rgsm::q112::Sum sum{};
           for (int r = 0; r < s; ++r) {
             int m = kModuli[r], hm = m >> 1;
             int32_t c_raw = C_mod[static_cast<size_t>(r) * elems + idx];
@@ -401,32 +347,15 @@ int main() {
             if (r == 0) { c_hat = c_raw & 255; if (c_hat >= 128) c_hat -= 256; }
             else {
               int64_t q = (static_cast<int64_t>(c_raw) * barrett39[r]) >> 39;
-              c_hat = c_raw - static_cast<int32_t>(q) * m;
+              c_hat = static_cast<int32_t>(c_raw - q * m);
               if (c_hat > hm) c_hat -= m;
               if (c_hat > hm) c_hat -= m;
               if (c_hat < -hm) c_hat += m;
               if (c_hat < -hm) c_hat += m;
             }
-            int32_t mag = (c_hat < 0) ? -c_hat : c_hat;
-            unsigned __int128 prod_lo = static_cast<unsigned __int128>(omega_lo[r]) * mag;
-            uint64_t u_lo = static_cast<uint64_t>(prod_lo);
-            uint64_t u_hi = omega_hi[r] * static_cast<uint64_t>(mag) + static_cast<uint64_t>(prod_lo >> 64);
-            if (c_hat >= 0) {
-              uint64_t old = acc_lo; acc_lo += u_lo;
-              acc_hi += static_cast<int64_t>(u_hi) + (acc_lo < old ? 1LL : 0LL);
-            } else {
-              uint64_t old = acc_lo; acc_lo -= u_lo;
-              acc_hi -= static_cast<int64_t>(u_hi) + (old < u_lo ? 1LL : 0LL);
-            }
+            sum.append(plan, r, c_hat);
           }
-          int64_t fh = (acc_hi << 16) >> 16;
-          double t0v = static_cast<double>(fh) * 0x1p-48;
-          double t1v = static_cast<double>(acc_lo >> 32) * 0x1p-80;
-          double t2v = static_cast<double>(acc_lo & 0xFFFFFFFFULL) * 0x1p-112;
-          DD f = dd_add(two_sum(t0v, t1v), {t2v, 0.0});
-          DD prod = dd_mul(f, P);
-          int sh = -(alpha[row] + beta[col]);
-          C_amx[idx] = std::ldexp(prod.hi, sh) + std::ldexp(prod.lo, sh);
+          C_amx[idx] = rgsm::q112::rounded(sum.recover(plan), -alpha[row] - beta[col]);
         }
       };
 

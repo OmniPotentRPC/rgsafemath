@@ -1,7 +1,7 @@
 ! MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 program test_rgsafemath
   use, intrinsic :: iso_fortran_env, only: int64
-  use, intrinsic :: iso_c_binding, only: c_int64_t
+  use, intrinsic :: iso_c_binding, only: c_int32_t, c_int64_t
   use, intrinsic :: ieee_arithmetic, only: ieee_is_nan, ieee_negative_inf, ieee_quiet_nan, ieee_value
   use rgsafemath
   implicit none
@@ -440,6 +440,61 @@ program test_rgsafemath
     ierr = rgsafemath_binary128_add(qone, qone, qtwo)
     if (ierr /= 0 .or. qtwo%lo /= 0_c_int64_t .or. qtwo%hi /= two_hi) then
       error stop "Fortran binary128 add failed"
+    end if
+  end block
+
+  block
+    real(wp) :: cut, wdot, mlo(9), mhi(9), glo, ghi, llo, lhi
+    real(wp) :: p3(3), q3(3), h3(3, 3)
+    integer(c_int32_t) :: s3(3)
+    integer :: cmp, meth
+    cut = division_cutoff_ge(1.0_wp, 3.0_wp)
+    if (cut / 3.0_wp < 1.0_wp) error stop "Fortran division_cutoff_ge failed"
+
+    p3 = [3.0_wp, 4.0_wp, 0.0_wp]
+    q3 = [0.0_wp, 0.0_wp, 0.0_wp]
+    h3 = reshape([1.0_wp, 0.0_wp, 0.0_wp, &
+                  0.0_wp, 1.0_wp, 0.0_wp, &
+                  0.0_wp, 0.0_wp, 1.0_wp], [3, 3])
+    s3 = [0_c_int32_t, 0_c_int32_t, 0_c_int32_t]
+    call affine_norm_sq_cmp(p3, q3, h3, s3, 5.0_wp, cmp, ierr)
+    if (ierr /= 0 .or. cmp /= 0) error stop "Fortran affine_norm_sq_cmp equality failed"
+
+    call exact_weighted_dot([1.0e8_wp, 1.0_wp, -1.0e8_wp], &
+         [1.0e8_wp, 2.0_wp, 1.0e8_wp], [1.0_wp, 3.0_wp, 1.0_wp], wdot, ierr)
+    if (ierr /= 0 .or. abs(wdot - 6.0_wp) > 0.0_wp) error stop "Fortran exact_weighted_dot failed"
+
+    call logdet_moment_bounds(0.1_wp, 0.1_wp, 0.01_wp, 0.01_wp, 0.2_wp, llo, lhi, ierr)
+    if (ierr /= 0 .or. llo > lhi) error stop "Fortran logdet_moment_bounds failed"
+
+    call erfcx_moments_certified(1.25_wp, 8, mlo, mhi, meth, ierr)
+    if (ierr /= 0 .or. any(mlo > mhi) .or. mhi(9) - mlo(9) > 1.0e-12_wp * mlo(9)) then
+      error stop "Fortran erfcx_moments_certified failed"
+    end if
+    call erfcx_gap_certified(1.25_wp, glo, ghi, meth, ierr)
+    if (ierr /= 0 .or. ghi >= 0.0_wp .or. glo > ghi) then
+      error stop "Fortran erfcx_gap_certified failed"
+    end if
+  end block
+
+  block
+    real(wp) :: ra(2, 2), rz(2, 2), rid(2, 2), rres(2, 2), rerr(2, 2), rrow(2)
+    real(wp) :: r_inf, z_inf, inv_err
+    ra = reshape([4.0_wp, 1.0_wp, 1.0_wp, 3.0_wp], [2, 2])
+    rz = reshape([3.0_wp / 11.0_wp, -1.0_wp / 11.0_wp, &
+                  -1.0_wp / 11.0_wp, 4.0_wp / 11.0_wp], [2, 2])
+    rid = reshape([1.0_wp, 0.0_wp, 0.0_wp, 1.0_wp], [2, 2])
+    call row_abs_upper(ra, rrow, ierr)
+    if (ierr /= 0 .or. rrow(1) < 5.0_wp .or. rrow(2) < 4.0_wp) then
+      error stop "Fortran row_abs_upper failed"
+    end if
+    call fma_residual_bound(ra, rz, rid, rrow, rres, rerr, ierr)
+    if (ierr /= 0 .or. any(abs(rres) > rerr + 1.0e-14_wp)) then
+      error stop "Fortran fma_residual_bound failed"
+    end if
+    call inverse_residual_bound(ra, rz, r_inf, z_inf, inv_err, ierr)
+    if (ierr /= 0 .or. r_inf >= 1.0e-13_wp .or. inv_err >= 1.0e-13_wp) then
+      error stop "Fortran inverse_residual_bound failed"
     end if
   end block
 

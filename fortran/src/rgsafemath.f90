@@ -52,6 +52,9 @@ module rgsafemath
   public :: rgsafemath_binary128_gemv, rgsafemath_binary128_gemm
   public :: rgsafemath_sum2_t, rgsafemath_sum2_init, rgsafemath_sum2_add
   public :: rgsafemath_sum2_add_prod, rgsafemath_sum2_merge, rgsafemath_sum2_value
+  public :: division_cutoff_ge, affine_norm_sq_cmp, exact_weighted_dot
+  public :: logdet_moment_bounds, erfcx_moments_certified, erfcx_gap_certified
+  public :: row_abs_upper, fma_residual_bound, inverse_residual_bound
 
 contains
 
@@ -1173,6 +1176,133 @@ contains
     end if
     rc = rgsafemath_ruiz_equilibrate_cm(a, int(m, c_size_t), int(n, c_size_t), &
          int(max_iters, c_size_t), tol, dr, dc)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  real(wp) function division_cutoff_ge(bound, divisor) result(res)
+    real(wp), intent(in) :: bound, divisor
+    res = rgsafemath_division_cutoff_ge(bound, divisor)
+  end function
+
+  subroutine affine_norm_sq_cmp(p, q, h, s, radius, cmp, ierr)
+    real(wp), intent(in) :: p(3), q(3), h(3, 3), radius
+    integer(c_int32_t), intent(in) :: s(3)
+    integer, intent(out) :: cmp
+    integer, intent(out), optional :: ierr
+    real(wp) :: h_flat(9)
+    integer(c_int32_t) :: c_cmp, rc
+    h_flat = reshape(h, [9])
+    rc = rgsafemath_affine_norm_sq_cmp(p, q, h_flat, s, radius, c_cmp)
+    cmp = int(c_cmp)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine exact_weighted_dot(a, b, w, val, ierr)
+    real(wp), intent(in) :: a(:), b(:), w(:)
+    real(wp), intent(out) :: val
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    if (size(a) /= size(b) .or. size(a) /= size(w)) then
+      val = 0.0_wp
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    rc = rgsafemath_exact_weighted_dot(a, b, w, int(size(a), c_size_t), val)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine logdet_moment_bounds(trace_lo, trace_hi, sq_lo, sq_hi, rho, lo, hi, ierr)
+    real(wp), intent(in) :: trace_lo, trace_hi, sq_lo, sq_hi, rho
+    real(wp), intent(out) :: lo, hi
+    integer, intent(out), optional :: ierr
+    integer(c_int32_t) :: rc
+    rc = rgsafemath_logdet_moment_bounds(trace_lo, trace_hi, sq_lo, sq_hi, rho, lo, hi)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine erfcx_moments_certified(x, max_order, lo, hi, method, ierr)
+    real(wp), intent(in) :: x
+    integer, intent(in) :: max_order
+    real(wp), intent(out) :: lo(:), hi(:)
+    integer, intent(out), optional :: method, ierr
+    integer(c_int32_t) :: c_method, rc
+    if (max_order < 0 .or. size(lo) < max_order + 1 .or. size(hi) < max_order + 1) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    rc = rgsafemath_erfcx_moments_certified(x, int(max_order, c_size_t), lo, hi, c_method)
+    if (present(method)) method = int(c_method)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine erfcx_gap_certified(x, lo, hi, method, ierr)
+    real(wp), intent(in) :: x
+    real(wp), intent(out) :: lo, hi
+    integer, intent(out), optional :: method, ierr
+    integer(c_int32_t) :: c_method, rc
+    rc = rgsafemath_erfcx_gap_certified(x, lo, hi, c_method)
+    if (present(method)) method = int(c_method)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine row_abs_upper(a, row_out, ierr)
+    real(wp), intent(in) :: a(:, :)
+    real(wp), intent(out) :: row_out(:)
+    integer, intent(out), optional :: ierr
+    integer :: m, k
+    integer(c_int32_t) :: rc
+    m = size(a, 1)
+    k = size(a, 2)
+    if (size(row_out) /= m) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    rc = rgsafemath_row_abs_upper_cm(int(m, c_size_t), int(k, c_size_t), a, row_out)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine fma_residual_bound(a, b, c, row_abs, r_out, e_out, ierr)
+    real(wp), intent(in) :: a(:, :), b(:, :), c(:, :), row_abs(:)
+    real(wp), intent(out) :: r_out(:, :), e_out(:, :)
+    integer, intent(out), optional :: ierr
+    integer :: m, k, n
+    integer(c_int32_t) :: rc
+    m = size(a, 1)
+    k = size(a, 2)
+    n = size(b, 2)
+    if (size(b, 1) /= k .or. size(c, 1) /= m .or. size(c, 2) /= n .or. &
+        size(row_abs) /= m .or. size(r_out, 1) /= m .or. size(r_out, 2) /= n .or. &
+        size(e_out, 1) /= m .or. size(e_out, 2) /= n) then
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    rc = rgsafemath_fma_residual_bound_cm(int(m, c_size_t), int(k, c_size_t), &
+         int(n, c_size_t), a, b, c, row_abs, r_out, e_out)
+    if (present(ierr)) ierr = int(rc)
+  end subroutine
+
+  subroutine inverse_residual_bound(a, z, r_inf, z_inf, inv_error, ierr)
+    real(wp), intent(in) :: a(:, :), z(:, :)
+    real(wp), intent(out) :: r_inf, z_inf, inv_error
+    integer, intent(out), optional :: ierr
+    integer :: n
+    integer(c_int32_t) :: rc
+    real(wp), allocatable :: a_rm(:, :), z_rm(:, :)
+    n = size(a, 1)
+    if (n == 0 .or. size(a, 2) /= n .or. size(z, 1) /= n .or. size(z, 2) /= n) then
+      r_inf = 0.0_wp
+      z_inf = 0.0_wp
+      inv_error = 0.0_wp
+      if (present(ierr)) ierr = 2
+      return
+    end if
+    ! rgsafemath_inverse_residual_bound expects row-major storage; transpose from
+    ! column-major Fortran arrays so memory layout matches C row-major order.
+    allocate(a_rm(n, n), z_rm(n, n))
+    a_rm = transpose(a)
+    z_rm = transpose(z)
+    rc = rgsafemath_inverse_residual_bound(int(n, c_size_t), a_rm, z_rm, r_inf, z_inf, inv_error)
+    deallocate(a_rm, z_rm)
     if (present(ierr)) ierr = int(rc)
   end subroutine
 

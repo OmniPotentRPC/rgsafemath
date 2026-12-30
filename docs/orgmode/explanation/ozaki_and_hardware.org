@@ -1,166 +1,722 @@
-#+TITLE: Ozaki Scheme II, FP64 Emulation, and Hardware Instructions
+#+TITLE: Recovering an integer after a modular matrix product
 #+OPTIONS: toc:nil num:nil ^:{}
 
-This page answers three questions about =rgsafemath= on AI GPUs and clusters.
-Target GPUs include NVIDIA L40S and RTX 5070 with 1:64 native FP64 throughput:
-
-1. *Is rgsafemath just FP64 emulation?*
-2. *How does Layer 7 differ from standard floating-point Ozaki Scheme II?*
-3. *Which non-MMA hardware instructions are supported?*
-   Which kernels bypass the 1:64 FP64 pipe vs native non-contracted FP64?
-
-* Short answer: two distinct buckets
+* Which calculation uses residues?
 :PROPERTIES:
 :CUSTOM_ID: two-buckets
 :END:
 
-=rgsafemath= is *not* just FP64 matrix emulation.
-Six of its seven layers run natively without modular emulation.
-They cover SIMD EFTs, rank-invariant =ReproAcc=, and Sollya/AAA-Mobius kernels.
-They also include Kahan/SIAM (=siam.rs=), interval oracles, and HPC/ML/AD APIs.
-Modular INT8 emulation lives in Layer 7 (=Q16.112= CRT GEMM and GPU Cholesky).
-Layer 7 solves 1:64 FP64 bottlenecks and cross-vendor bit-exact parity.
-Its 106-bit double-double GEMM beats FP64 software DD even on A100 and MI210.
+The Ozaki scheme II examples scale each row and column by powers of two, round
+the entries to integers and multiply their centered remainders on byte matrix
+units.
+This follows the modular approach of Ozaki, Uchino and Imamura @@rst::cite:`ozakiOzakiSchemeIi2025`@@.
+The GPRidge training product and the standalone GPU, AMX and VNNI examples share
+=q112_recovery.hpp=.
+The CPU alternative in =prefix64.hpp= uses shorter sums.
+These headers live in =integrations/gpu_ozaki/= and require a C++17 compiler
+with =unsigned __int128=.
 
-On 1:64-FP64 AI GPUs such as NVIDIA L40S or RTX 5070, support has two buckets:
+The separate GPU Cholesky and runtime-compiled examples have their own
+reconstruction code.
+Scalar functions and the exact reduction routines also use different algorithms.
+For a full-range dot of binary64 inputs, see
+=repro_dot= and the product accumulators in =rgsafemath_exact.hpp=.
 
-#+BEGIN_EXPORT rst
-.. grid:: 1 1 2 2
-   :gutter: 3
-
-   .. grid-item-card:: Bucket 1: Bypasses 1:64 FP64
-      :class-card: sd-border-warning
-
-      .. raw:: html
-
-         <p><span class="rgsm-badge rgsm-badge-bypass">INT8 / INT64 / FP32-L2 PATH</span></p>
-
-      - **INT8 matrix units**: NVIDIA ``IMMA``, AMD CDNA2 ``MFMA``, Intel Xeon
-        **AMX** (``_tile_dpbssd``), AMD Zen 5 **AVX-512 VNNI** (``vpdpbusd``),
-        and CPU AVX-512F/AVX2 integer ``vpmuludq`` + ``vpaddq``.
-      - **Full-rate INT32/INT64 ALU + bit-ops**: zero-FP64-loop 128-bit
-        ``Q16.112`` CRT with 39-bit Barrett reduction (``__umul64hi``,
-        ``__clzll``, zero ``%``/``/``) and 67-limb ``int64`` ``ReproAcc``
-        superaccumulators (zero FP64 in ``repro_sum``).
-      - **Full-rate FP32 FMA + uint64 bit-packing**: overflow/underflow-free
-        Cauchy-Schwarz :math:`L_2` norm scaling (FP64 fallback only near
-        power-of-two ``frexp`` boundaries or subnormals).
-      - **Higher-level linear algebra**: GPU-resident blocked Cholesky lowers
-        its :math:`O(N^3)` trailing SYRK and panel TRSM onto INT8 MMA + fused
-        lower-triangle ``Q16.112`` CRT.
-
-   .. grid-item-card:: Bucket 2: Native Non-Contracted FP64
-      :class-card: sd-border-primary
-
-      .. raw:: html
-
-         <p><span class="rgsm-badge rgsm-badge-native">NATIVE --fmad=false FP64</span></p>
-
-      - **Elementary and special functions** (``erfcx``, ``erfc``, ``erf``,
-        ``exp``, ``expm1``, ``ln``, ``atan``, ``sin/cos/tan``,
-        ``sinh/cosh/tanh``, ``pow``, ``lambert_w0/wm1``, ``phi1/2``,
-        ``sinpi/cospi``, ``log_sum_exp``), compensated ``sum2``/``dot2``, and
-        the scalar primitives of ``siam.rs``.
-      - **On L40S / RTX 5070**: ``erfcx``, its derivative, ``sum2`` and
-        ``dot2`` have CUDA kernels. They run on the FP64 units
-        (``__dadd_rn`` / ``__dmul_rn`` / ``__fma_rn``, ``--fmad=false``), with no
-        INT8 or FP32 emulation. The other functions run on the CPU only. Those
-        with a slice use AVX-512F, AVX2+FMA or NEON, or Google Highway (SSE2 to
-        AVX-512, NEON, SVE). ``tan``, ``pow`` and ``lambert_w0/wm1`` have no
-        slice and take one number at a time.
-      - **Goal**: the same bits on CPU and GPU, not a way around the 1:64 FP64
-        rate. On an RTX 5070, ``erfcx`` and its derivative return the CPU bits
-        for all of 6,000,000 random inputs each.
-
-.. figure:: /_static/ozaki-two-bucket-arch.svg
-   :alt: rgsafemath two-bucket hardware dispatch architecture diagram
-   :class: rgsm-figure
-
-   Two-bucket hardware dispatch in ``rgsafemath``: Bucket 1 routes
-   :math:`O(N^3)` matrix algebra, ``Q16.112`` Barrett39 CRT reconstruction,
-   GPU-resident blocked Cholesky, and ``ReproAcc`` reductions off the 1:64 FP64
-   pipe; Bucket 2 evaluates functions in FP64 without contraction
-   (``--fmad=false``), so that ``erfcx`` returns the same bits on CPU and GPU.
-#+END_EXPORT
-
-* How rgsafemath differs from standard Ozaki Scheme II
+* Why one fraction can lose a unit
 :PROPERTIES:
 :CUSTOM_ID: ozaki-diff
 :END:
 
-Layer 7 builds on Ozaki, Uchino, and Imamura's RNS GEMM framework.
-See @@rst::cite:`ozakiOzakiSchemeIi2025`@@ for the Residue Number System base.
-It scales rows and columns by exact powers of two.
-Inputs quantize into signed =int8= residues modulo coprime \(m_r \le 256\).
-Batched INT8 GEMM feeds Chinese Remainder Theorem (CRT) reconstruction.
+Take the dot product of \((1,1,2^{-59})\) and \((1,-1,2^{-59})\).
+Multiplying both vectors by \(2^{59}\) is exact.
+The integer products are \(2^{118},-2^{118},1\).
+Every channel gives remainder one.
+With 16 moduli and product \(P\), the spacing of a single rescaled 112-bit
+fraction is \(P/2^{112}\), about 4622.
+Even an exact final multiplication cannot represent the answer one on that grid.
+The first three remainders give the low part of the answer without another
+matrix multiplication.
 
-Standard Ozaki Scheme II runs CRT accumulation in FP64 or double-double.
-Rounding uses =rint=, =ldexp=, and =fma= in floating point.
-That creates two problems in practice:
+** Inputs and conventions
 
-1. *1:64 FP64 bottleneck returns inside CRT*: FP64 is throttled on AI GPUs.
-   This hits Ada (L40S), Turing (TITAN RTX), and Blackwell (RTX 5070).
-   An FP64 CRT loop stalls on that pipe despite full-speed INT8 tensor cores.
-2. *Not bit-exact across architectures*: FP CRT rounding allows 1-ULP drift.
-   Vendor FMA contraction and backend reduction order compound that drift.
+- The moduli are the first \(s\) entries of =rgsm::q112::moduli=, in order.
+  The headers accept \(1 \le s \le 24\).
+  The host matrix examples use \(s\) in \(\{10,12,14,16\}\).
+- Supply centered residues in \([-m/2,m/2)\).
+  The residue 128 modulo 256 is supplied as -128.
+  The result uses \((-P/2,P/2]\).
+  To identify a signed dot product unambiguously require \(|Z|<P/2\).
+  For integer vectors \(x,y\), one sufficient test is
+  \(4\sum_i x_i^2\sum_i y_i^2<P^2\), evaluated without overflow.
+- Every signed-byte product has magnitude at most \(128^2\).
+  For a signed-by-signed product with at most 131071 terms, every partial sum
+  fits a signed 32-bit integer.
+  The VNNI example biases the first operand by 128 and corrects column sums.
+  Its wider intermediate bound must also be checked before increasing the
+  shipped sizes.
 
-=rgsafemath= Layer 7 adds four extensions that eliminate both problems:
+** Two fractions
 
-| Dimension | Standard Ozaki Scheme II (FP CRT) | =rgsafemath= (=Q16.112= Layer 7) |
-|-----------+-----------------------------------+-----------------------------------------|
-| CRT inner =r=-loop | =double= / DD =fma= + =rint= (hits 1:64 FP64) | Pure =INT32= / =INT64= =Q16.112= + 39-bit Barrett (0 FP64, 0 ~%~ and ~/~) |
-| High-=s= DD (=s=20..24=) | Risk of =int64= quantization overflow | Exact IEEE-754 bit extraction + =pow2_mod= (zero overflow) |
-| Cross-vendor parity | Backend-dependent FP CRT rounding | 0-bit identical across 8 architectures & 3 vendors (CUDA/HIP/AMX/VNNI) |
-| Norm scaling | \(L_\infty\) or unguarded FP \(L_2\) | Overflow/underflow-free Cauchy-Schwarz \(L_2\) (+8.59 bits, =1e-315= to =1e200=) |
-| Kahan failure guards | Omitted (silent NaN/spread failure) | Exact NaN/Inf fallback, 1-pass \([C_\downarrow, C_\uparrow]\), hybrid Ozaki-I/II split |
-| Library scope | Standalone GEMM | 1 of 7 layers (SIMD EFTs, =ReproAcc=, special functions, SIAM, Cholesky) |
+Let \(L=2^{112}\), \(P_j\) be a prefix product and \(P_0=1\).
+For each \(r\le j\) round \(L w_{jr}/m_r\) to the nearest integer, where
+\(w_{jr}\) is the inverse of \(P_j/m_r\) modulo \(m_r\).
+Multiply by centered remainders, add and take the low 112 bits.
+Dividing by \(L\) defines the unsigned fraction \(u_j\).
+The division is implicit in the bit shifts.
+By the Chinese remainder theorem \(u_j=Z/P_j+k_j+e_j\) for some integer \(k_j\).
+The first weight is exact, so \(|e_j|\le H_j/(2L)\) with
+\(H_j=\sum_{r=2}^j\lfloor m_r/2\rfloor\).
+This error is measured modulo one.
+Near the signed cut it cannot be used directly as an error on the real line.
 
-*Why =Q16.112= is 0-bit identical everywhere.*
-Inside the modulus loop \(r = 0, \dots, s - 1\), the CRT sum is exact 128-bit.
-It uses signed fixed-point (=int64_t acc_hi= is the Q16.48 high limb;
-=uint64_t acc_lo= holds the low 64 fraction bits).
-Reduction uses 39-bit Barrett =(int64 * B_r) >> 39= and =__umul64hi=.
-=(acc_hi << 16) >> 16= is only the signed high 48 fraction bits, in
-=[-0.5, 0.5)= at weight =2^-48=, after the top 16 integer bits are dropped.
-=acc_lo= is not part of that sign extension.
-There are zero FP64 ops, zero integer div/mod, and zero =rint= in the =r=-loop.
-The default round-to-nearest pack (=C_lo= null and RN) is exactly 5 FP64 ops,
-and one =double=.
-Extreme scales, directed rounding, interval output, and the =s = 24= 106-bit
-=dd64= pair use the separate double-double =ldexp= packer.
-Quantization uses deterministic IEEE-754 bit extraction.
-FP contraction is off (=--fmad=false= / =-ffp-contract=off=).
-Every backend therefore computes the exact same IEEE-754 bit pattern.
+Set \(d=\max(0,s-13)\), \(D=P_d\) and \(R=P_s/D\).
+For the empty prefix take \(u_0=0\).
+The plan checks \(D H_d<L\) and \(R H_s+H_d<L\).
+Consequently rounding \(D u_d\) gives \(Z+k_dD\) and rounding \(R u_s-u_d\)
+gives \(R k_s-k_d\).
+Multiplying the second result by \(D\) and adding the first gives \(Z+k_sP_s\).
+Centering recovers the integer even when one fraction crossed zero.
 
-*Cauchy-Schwarz \(L_2\) scaling and Kahan guards.*
-- *Dynamic range recovery:* exponent-shifted =uint64= bounds track max and min.
-  Bit-packed FP32 FMA accumulation recovers *+8.59 bits* of dynamic range.
-  It cuts error by *16.6x* at =s = 12= on localized GP RBF matrices.
-  Extreme scales stay exact: =1e200 * 1e-200= hits =1.55e-15= relative error.
-  Subnormal =1e-315 * 1e305= hits =1.16e-15= relative error.
-- *Kahan failure-mode guards:* =NaN= or \(\pm\infty\) sets =kScaleNonFinite=.
-  Those rows or columns route to an exact IEEE-754 fallback.
-  Finite rows pay zero overhead.
-  One reconstruction pass supports directed rounding (=RN=, =RD=, =RU=, =RZ=).
-  It emits verified interval bounds \([C_\downarrow, C_\uparrow]\).
-  All 4,096/4,096 entries are enclosed.
-  A 2-slice hybrid Ozaki-I + =Q16.112= Ozaki-II split guards wide rows.
-  It defeats the 59-bit intra-row dynamic-range ("flea atop elephant") trap.
-  Single-scale modular GEMM suffers 100% relative error (=1.0 -> 0.0=) there.
+** Shorter sums on the host
+
+=rgsm::prefix64::make_plan= chooses up to four 64-bit fractions.
+For example, the 24-modulus calculation uses prefixes 3, 10, 17 and 24.
+With \(L=2^{64}\), let \(\delta_{jr}=m_r\,\mathrm{round}(Lw_{jr}/m_r)-Lw_{jr}\)
+and take \(\delta_{ir}=0\) for \(r>i\).
+A digit from adjacent prefixes \(i,j\) uses the ratio \(R=P_j/P_i\).
+The plan checks
+
+\[
+ 2\sum_{r=1}^j \lfloor m_r/2\rfloor
+ \left|(R\delta_{jr}-\delta_{ir})/m_r\right| < L .
+\]
+
+The quotient inside the absolute value is an integer.
+It multiplies a single shared residue, so its sign matters before taking the
+magnitude.
+The bound is attained by aligning residue signs at the odd moduli.
+The rounded digits telescope when multiplied by their prefix products.
+
+Count one term for each residue used in each sum.
+For 24 moduli the 64-bit chain uses \(3+10+17+24=54\) terms.
+The two 112-bit sums use \(11+24=35\).
+Either method reuses the same matrix products.
+The number of terms alone does not predict the time per output, since the widths
+differ.
+
+** Tabulating the rounded summands
+
+=lookup64.hpp= trades arithmetic for memory.
+It rounds the product of each possible centered residue and the exact weight
+once, then stores that 64-bit value.
+=rgsm::lookup64::make_plan(s)= builds the tables.
+Use =rgsm::lookup64::recover(plan, c)= with one centered residue per modulus, in
+the same order as =q112_recovery.hpp=.
+The input range \([-m/2,m/2)\) matters because each residue indexes a table.
+For example, supply =-1= at modulus 243 when the nonnegative remainder is 242.
+
+For any odd modulus \(m\) the defect of the rounded summand visits each centered
+remainder as the input varies.
+The table builder checks the bound
+
+\[
+ 2\sum_{\substack{r\le j\\m_r\ \mathrm{odd}}}
+ \mathrm{round}\left(R\lfloor m_r/2\rfloor/m_r\right) < 2^{64}
+\]
+
+for each adjacent pair of prefixes.
+At 24 moduli the prefixes 2, 9, 16 and 24 need 51 lookups in 87,160 bytes of
+tables.
+When all 24 residues are available, =rgsm::lookup64::make_reordered24()= uses 49
+lookups in 82,440 bytes.
+The input order is unchanged.
+The plan moves positions 9 through 11 past position 19 internally, counting from
+one.
+It uses prefixes 1, 8, 16 and 24 in that order.
+All four bounds are below 0.465 units of the digit being rounded.
+The linear chain reads 54 weights occupying 432 bytes.
+These counts exclude the indices, radices and unused capacity.
+A smaller number of terms can increase execution time when they require indexed
+loads.
+Reuse the same plan for every entry of a matrix.
+
+#+BEGIN_SRC cpp
+#include "integrations/gpu_ozaki/lookup64.hpp"
+
+double from_residues(const int (&c)[24], int shift) {
+  static const auto plan = rgsm::lookup64::make_reordered24();
+  const auto value = rgsm::lookup64::recover(plan, c);
+  return rgsm::q112::rounded(value, shift);
+}
+#+END_SRC
+
+** When a bound on the dot product saves work
+
+With all 24 moduli, let \(P\) be their product.
+The two plans in =range24.hpp= first recover a representative modulo
+\(P'=P/8\). They take the 24 centered residues in the original order.
+The odd channels are unchanged. Only five bits of the residue modulo
+256 enter the reduced calculation.
+
+| Constructor | Terms in each 64-bit sum | Stored values |
+|-------------+--------------------------+---------------|
+| =rgsm::range24::make_linear_plan()= | 2, 9, 17, 24 | 52 weights, 416 bytes |
+| =rgsm::range24::make_plan()= | 8, 16, 24 | 48 lookups, 75000 bytes |
+
+The linear plan uses a factor 16 in the third divisor and 32 in the fourth.
+The weight for this channel is exact since the denominator is a power of two.
+The table plan groups consecutive entries selected by the same residue.
+Both constructors check the digit bounds and the final product.
+The sizes above count only the stored weights or entries.
+
+Use =recover_reduced(plan, c)= when \(|Z|<P/16\), or to obtain the
+representative in \((-P/16,P/16]\) itself.
+For example, suppose both scaled row norms are below \(2^{89}\) before
+rounding to integers. With at most 131071 components, rounding adds less
+than 182 to either norm. Hence \(|Z|<(2^{89}+182)^2<P/16\).
+This bound concerns the integer dot product. Input rounding can still
+change the answer for the original rows.
+
+Use =recover(plan, c)= when the only bound is \(|Z|<P/2\).
+It checks the low byte of the reduced answer \(z\) against the first
+input residue. Since \(P'\) is 96 modulo 256, each of the eight candidates
+\(z+jP'\) has a distinct low byte. A difference of 96 selects \(j=1\).
+The following example supplies exactly the residues of \(P'\).
+The two reduced results are zero. Full recovery returns \(P'\).
+
+#+BEGIN_SRC cpp
+#include "integrations/gpu_ozaki/range24.hpp"
+#include <cassert>
+
+void check_high_digit() {
+  namespace r = rgsm::range24;
+  const auto a = r::make_linear_plan();
+  const auto b = r::make_plan();
+  int c[24] = {96};
+  for (const auto &value : {r::recover_reduced(a, c), r::recover_reduced(b, c)}) {
+    assert(!value.negative);
+    for (auto word : value.word) assert(word == 0);
+  }
+  for (const auto &value : {r::recover(a, c), r::recover(b, c)}) {
+    assert(!value.negative);
+    assert(value.word[0] == r::u64(a.product.lo));
+    assert(value.word[1] == r::u64(a.product.lo >> 64));
+    assert(value.word[2] == a.product.hi);
+  }
+}
+#+END_SRC
+
+** Two sums at 24 moduli
+
+=paired24.hpp= takes 24 centered residues in the original order.
+Each plan forms a full sum and a second sum over twelve of the residues.
+The plan picks the twelve indices, so the caller need not reorder a buffer.
+
+| Method | Fractional bits per sum | First twelve | Stored values |
+|--------+-------------------------+--------------+---------------|
+| =Linear104= | 104 | Given order | One weight per term |
+| =Linear101= | 101 | Selected moduli | One weight per term |
+| =Table98= | 98 | Given order | Rounded contributions |
+| =Table96= | 96 | Odd positions, counting from one | Rounded contributions |
+
+=Linear101= uses 256, 243, 251, 241, 239, 233, 179, 163, 157, 151, 149 and 139.
+For every plan the constructor checks both digit errors.
+Divide =first_bound= and =second_bound= by =scale= to obtain the respective
+bounds in digit units. Both must be strictly below one half.
+In the linear plans each term is a centered residue times a rounded weight.
+A table rounds the entire contribution once.
+The tables store one entry for each magnitude, including zero, and restore
+the sign on reading. The value at magnitude 128 is needed for the residue
+-128 modulo 256.
+=Table96= uses three 32-bit words per entry, or 43296 bytes of entries.
+=Table98= uses four and takes 60384 bytes.
+These sizes exclude the offsets and plan metadata.
+
+Each sum uses the indicated number of fractional bits.
+The converter appends zeros at the low end of the two sums before calling
+the 112-bit digit arithmetic. This leaves their values unchanged.
+
+For a short test take \(t=2^{-88}\).
+The dot product of \((1,1,zt)\) and \((1,-1,t)\) is \(zt^2\).
+Scaling both inputs by \(2^{88}\) gives integer products
+\(2^{176},-2^{176},z\). The first two cancel in every channel.
+At \(z=5724142\) a single 192-bit fraction with nearest weights returns
+5724141 after integer rounding. At \(z=457950\) two 103-bit fractions
+split after the twelfth modulus return 457951.
+These errors change the final binary64 word.
+
+#+BEGIN_SRC cpp
+#include "integrations/gpu_ozaki/paired24.hpp"
+#include <cassert>
+
+void check_short_pairs() {
+  namespace pair = rgsm::paired24;
+  const auto a = pair::make_plan<pair::Method::Linear101>();
+  const auto b = pair::make_plan<pair::Method::Table96>();
+  for (int z : {5724142, 457950}) {
+    int c[24];
+    for (int i = 0; i < 24; ++i) {
+      const int m = rgsm::q112::moduli[i];
+      c[i] = (z + m / 2) % m - m / 2;
+    }
+    assert(rgsm::q112::rounded(pair::recover(a, c), -176) == z * 0x1p-176);
+    assert(rgsm::q112::rounded(pair::recover(b, c), -176) == z * 0x1p-176);
+  }
+}
+#+END_SRC
+
+** Three sums at 24 moduli
+
+=triple24.hpp= recovers the full representative in \((-P/2,P/2]\).
+Use the same input as for two sums. The plan keeps the grouping of the
+moduli separate from the order of the 24 entries in the input array.
+
+| Method | Fractional bits | Terms per sum | Stored values | Bytes |
+|--------+-----------------+---------------+---------------+-------|
+| =Linear72= | 72 | 8, 16, 24 | 48 weights | 432 |
+| =Linear70= | 70 | 9, 16, 24 | 49 weights | 441 |
+| =Table67= | 67 | 8, 16, 24 | 5112 entries | 46008 |
+| =Table65= | 65 | 8, 16, 24 | 4883 entries | 43947 |
+
+Each value occupies one 64-bit word and one byte in separate arrays.
+The last column counts the payload. The plan also stores the radices,
+offsets and error bounds. Each table includes zero and reuses magnitudes
+for the two signs.
+
+=Linear72= and =Table67= use the given prefixes.
+=Table65= exchanges positions 3 and 13, counting from one, then takes
+every third modulus starting at positions 1, 2 and 3 in turn.
+=Linear70= splits the modulus 256 into factors 2, 64 and 2 in the three
+successive radices. The given centered residue modulo 256 supplies all
+three contributions. There is no extra matrix product.
+
+The constructor checks that twice each =bound[k]= is below =scale=.
+The ratio =bound[k] / scale= in real arithmetic bounds the error in
+digit \(k\), including the effect of the preceding fraction. The
+conversion aligns the fractions with the 112-bit digit arithmetic
+by a left shift. The extra low bits are zero.
+
+Here a two-term cancellation leaves \(z=962877930137\) in integer
+units. With the scaling of the preceding example, both narrower
+plans recover \(z2^{-176}\) exactly.
+
+#+BEGIN_SRC cpp
+#include "integrations/gpu_ozaki/triple24.hpp"
+#include <cassert>
+
+void check_short_triples() {
+  namespace t = rgsm::triple24;
+  const auto a = t::make_plan<t::Method::Linear70>();
+  const auto b = t::make_plan<t::Method::Table65>();
+  constexpr rgsm::q112::u64 z = 962877930137ULL;
+  int c[24];
+  for (int i = 0; i < 24; ++i) {
+    const int m = rgsm::q112::moduli[i];
+    c[i] = int((z + m / 2) % m) - m / 2;
+  }
+  for (const auto &v : {t::recover(a, c), t::recover(b, c)}) {
+    assert(!v.negative && v.word[0] == z);
+    assert(v.word[1] == 0 && v.word[2] == 0);
+    assert(rgsm::q112::rounded(v, -176) == z * 0x1p-176);
+  }
+}
+#+END_SRC
+
+** Fixed lengths and table layout
+
+For a calculation that always uses all 24 moduli, the lengths of the four sums
+are known at compile time.
+=prefix24.hpp= stores the 54 weights in order of use.
+=lookup24.hpp= groups the same table values either by digit or by input residue.
+The latter layout keeps up to four values selected by one input next to each
+other.
+The constructors check the prefix lengths against the general plan.
+All variants use the same digit conversion and take the original input order.
+
+#+BEGIN_SRC cpp
+#include "integrations/gpu_ozaki/prefix24.hpp"
+#include "integrations/gpu_ozaki/lookup24.hpp"
+
+void compare24(const int (&c)[24], int shift, double &x, double &y) {
+  namespace tab = rgsm::lookup64;
+  static const auto linear = rgsm::prefix64::make_plan24();
+  static const auto table =
+      tab::make_plan24<tab::Order::Given, tab::Storage::ByResidue>();
+  x = rgsm::q112::rounded(rgsm::prefix64::recover(linear, c), shift);
+  y = rgsm::q112::rounded(tab::recover(table, c), shift);
+}
+#+END_SRC
+
+Use =Order::Reordered= for 49 terms or =Order::Given= for 51.
+Use =Storage::ByStage= to group terms by digit.
+The second template argument changes the addresses read for each sum.
+It leaves the table size unchanged.
+In six runs on a Xeon Gold 6248R the linear form had the lowest median in each
+run.
+For both table orders, storing values by residue gave lower medians than storing
+them by digit.
+These timings compare conversions with plans already built.
+
+** Using a table in a device kernel
+
+Build the plan on the host. The four fixed table layouts in =lookup24.hpp=
+and the reduced table in =range24.hpp= own their entries in a vector.
+Allocate the same number of 64-bit entries on the device, then copy the
+contents of =plan.entries= to that allocation. Calling =view(plan, words)=
+on the host copies the indices, radices and range into a small object
+that holds the device pointer =words=. Pass this object by value to a
+kernel. The allocation must remain valid until the kernel finishes.
+
+The example reads a residue from each of 24 columns. Each thread
+returns three magnitude words and a sign. It checks the first byte.
+
+#+BEGIN_SRC cuda
+#include "integrations/gpu_ozaki/range24.hpp"
+
+__global__ void from_columns(rgsm::range24::TableView plan,
+                             const int *columns, std::size_t n,
+                             rgsm::q112::Integer *out) {
+  const auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int c[24];
+  for (int j = 0; j < 24; ++j) c[j] = columns[j * n + i];
+  out[i] = rgsm::range24::recover(plan, c);
+}
+#+END_SRC
+
+With a bound \(|Z|<P/16\) the same kernel can call =recover_reduced=.
+The linear plans from =rgsm::prefix64::make_plan24()= and
+=rgsm::range24::make_linear_plan()= contain their weights and can be
+copied directly. Use the table view for the matching layout.
+Each residue must be centered in \([-\lfloor m/2\rfloor,\lceil m/2\rceil)\).
+In particular, the residue 128 modulo 256 is passed as -128.
+
+** Recovering the unit in C++
+
+Here all 16 centered residues are one and the inverse scale is \(2^{-118}\).
+A plan depends only on the modulus count and can be reused across the output
+matrix.
+Initialize a fresh sum for each output entry.
+
+#+BEGIN_SRC cpp
+#include "q112_recovery.hpp"
+#include <cassert>
+
+int main() {
+  const auto plan = rgsm::q112::make_plan(16);
+  rgsm::q112::Sum sum{};
+  for (int r = 0; r < plan.count; ++r) sum.append(plan, r, 1);
+  const auto z = sum.recover(plan);
+  assert(rgsm::q112::rounded(z, -118) == 0x1p-118);
+}
+#+END_SRC
+
+Compile with C++17 and add =integrations/gpu_ozaki= to the include path.
+Passing the uncentered remainder of a negative value to =append= is outside the
+error bound.
+
+** Running the independent host checks
+
+#+BEGIN_SRC bash
+mkdir -p build
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+  -fno-sanitize-recover=all tests/q112_recovery.cpp -o build/recovery
+build/recovery
+#+END_SRC
+
+The test checks the signed range and every modulus, including cases at the sign
+change, and compares the two widths.
+It also exercises binary64 ties, underflow and overflow.
+An optional input file supplies external vectors as specified in the test
+source.
+
+** GPRidge training product
+
+The plug-in in
+=integrations/gpridge/rgsafemath_gpr_training_product.cu= uses the same integer recovery through =gpr_training_product_gemm_v1=.
+It rounds the scaled integer before the multiplication by alpha and the update
+with beta.
+The update has its own rounding.
+For a positive rate of =1e-16=, the dot product of \((1,1,2^{-52})\) and
+\((1,-1,2^{52}\cdot 10^{-16})\) retains the rate at 16 moduli.
+If the caller already rounded one plus the rate to one, the plug-in cannot
+restore it.
+
+Run the interface test with the host implementation of the device calls.
+
+#+BEGIN_SRC bash
+mkdir -p build
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -ffp-contract=off \
+  -fno-tree-vectorize -fsanitize=undefined -fno-sanitize-recover=all \
+  -DRGSM_WASM_CPU -DRGSM_GPRIDGE_STATIC -Iintegrations/gpridge \
+  tests/gpr_training_product.cpp integrations/gpridge/rgsafemath_wasm_cuda.cpp \
+  -x c++ integrations/gpridge/rgsafemath_gpr_training_product.cu \
+  -o build/training -lm
+build/training
+#+END_SRC
+
+For CUDA, compile the same test against the device implementation.
+Set =arch= to the capability of the device.
+
+#+BEGIN_SRC bash
+mkdir -p build
+arch=sm_120
+nvcc -std=c++17 -O3 --fmad=false -arch="$arch" -Xcompiler=-ffp-contract=off \
+  integrations/gpridge/rgsafemath_gpr_training_product.cu \
+  tests/gpr_training_product.cpp -lcublas -o build/training_cuda
+build/training_cuda
+#+END_SRC
+
+Both commands check the same entries and padding at 16, 20 and 24 moduli.
+The test covers the four transpose combinations, with and without an existing
+output, including a result at the smallest subnormal.
+When the inner dimension exceeds 131,068 terms, the plug-in splits the product
+into four-byte-aligned blocks of at most 131,068 terms, reduces each block's
+signed 32-bit sum modulo its channel, and reconstructs the scaled integer once.
+=tests/gpr_long_product.cpp= checks short, boundary and multi-block lengths
+against exact dyadic references.
+In either command use that filename in place of =tests/gpr_training_product.cpp=
+to check block boundaries, a short final block and the third block at 294912
+terms.
+The plug-in chooses both scales using the complete dot product.
+Only the byte panels receive zero padding.
+It reduces the partial sums before reconstruction, so there is no intermediate
+binary64 rounding between blocks.
+
+** Certifying a Gram product
+
+The matrix \(G=XX^\top\) occurs in a Cholesky update \(C-G\).
+Rounding the scaled integer gives the correct result for the quantized rows.
+To check a dot of the original rows, the Gram filter also bounds the error
+introduced by rounding the inputs.
+It certifies the product, before the subtraction from \(C\).
+
+For each row the host forms the integer \(a_i\) nearest to \(2^{s_i} x_i\) and
+the residual \(e_i=2^{s_i} x_i-a_i\).
+The first enclosure around \(a_i^\top a_j\) has radius
+
+\[
+ \|a_i\| \|e_j\| + \|e_i\| \|a_j\| + \|e_i\| \|e_j\|.
+\]
+
+Set =correction= to 1 to append one matrix product to the batch.
+It multiplies bytes approximating the residuals by bytes approximating the
+leading parts.
+Reading that result and its transpose supplies both cross terms.
+The filter tries the corrected enclosure only if the first one is inconclusive.
+It accepts a result when both endpoints, rescaled by \(2^{-s_i-s_j}\), round to
+the same binary64 word, including the sign of zero.
+
+The inputs are finite and column-major, with \(1\le k\le131068\) columns.
+Use disjoint input and output arrays, nearest rounding with ties to even, and
+gradual underflow.
+At workspace creation =RGSAFEMATH_MODULI= selects 8 through 24 moduli (default
+14).
+=RGSAFEMATH_CS_L2= defaults to 1 for Euclidean scaling.
+Use one workspace per concurrent caller.
+
+- =rgsafemath_gram_filter_v1= in =integrations/gpridge/rgsafemath_gram.h= writes
+  a quiet NaN for each undecided entry and reports their count.
+  This count covers both triangles.
+  A nonzero return code indicates an error.
+- =rgsafemath::certified_gram= in =rgsafemath_gram.hpp= completes those entries
+  on the host with =ExactAccumulator<2>= and mirrors the lower triangle.
+  The count still reports how many entries needed completion.
+
+#+BEGIN_SRC cpp
+#include "rgsafemath_gram.hpp"
+
+int main() {
+  // Two rows and three columns. Their dot is 2^-118.
+  const double x[] = {1, 1, 1, -1, 0x1p-59, 0x1p-59};
+  double g[4]{};
+  uint64_t undecided = 0;
+  char error[256]{};
+  void *w = gpr_training_product_create_v1(error, sizeof error);
+  if (!w)
+    return 1;
+  int rc = rgsafemath::certified_gram(w, 2, 3, x, 2, true, g, 2,
+                                     &undecided, error, sizeof error);
+  gpr_training_product_destroy_v1(w);
+  return rc || g[1] != 0x1p-118 || g[2] != g[1];
+}
+#+END_SRC
+
+Save the example as =build/gram.cpp= and run the following from the source root.
+
+#+BEGIN_SRC bash
+c++ -std=c++17 -O2 -ffp-contract=off -Iinclude -Iintegrations/gpridge \
+  -DRGSM_WASM_CPU -DRGSM_GPRIDGE_STATIC build/gram.cpp \
+  integrations/gpridge/rgsafemath_wasm_cuda.cpp \
+  -x c++ integrations/gpridge/rgsafemath_gpr_training_product.cu \
+  -o build/gram -lm
+RGSAFEMATH_MODULI=16 build/gram
+#+END_SRC
+
+For CUDA use the training product command above with =-Iinclude= and
+=-Iintegrations/gpridge=, replacing the test filename with =build/gram.cpp=.
+=tests/gpr_gram.cpp= checks cancellation, ties, subnormals, overflow, exact
+completion and the largest single block.
+=tests/gpr_shapes.cpp= covers odd dimensions, transposes and long updates.
+
+The integer bounds on the row norms use a separate power of two for each row so
+that the squares fit in 128 bits.
+Scaling must be reversible, the scaled magnitudes must stay below \(2^{92}\) and
+the squared bound on each integer row norm must be below half the product of the
+moduli.
+When a row fails one of these checks the filter leaves its entries undecided.
+Host preparation and exact completion both have a cost.
+The number of accepted entries alone cannot predict the elapsed time.
+
+*** Adding a modulus can change a correct word
+
+For two rows with norms between \(K=2^{59}\) and \(2K\), the 16-modulus
+configuration rounds the inputs to integers and the 17-modulus configuration
+rounds to multiples of \(1/16\).
+The residual test and the extra modulus each spend one more byte product.
+Neither test covers the other.
+
+- For \((K,2^{-8})\) and \((0,K)\), both input grids give zero.
+  The residual byte records the missing coordinate exactly.
+  The correction certifies \(2^{51}\).
+- For \((K,1/16)\) and \((0,K+128)\), the finer input grid is exact.
+  The leading byte of the second row loses the 128.
+  The correction leaves the product undecided.
+- For \((K+256,3/64)\) and \((3\cdot2^{48},K)\), let \(Z\) be the
+  first product.
+  Its binary64 spacing is \(u=2^{56}\) and \(Z/u\) is odd.
+  The exact answer before rounding is \(Z+3u/8\).
+  The 16-modulus filter certifies \(Z\) without correction.
+  The finer grid replaces \(3/64\) by \(1/16\), giving \(Z+u/2\).
+  This tie rounds to \(Z+u\).
+  The plain filter leaves it undecided.
+
+=tests/gpr_gram.cpp= checks these three cases at every pair of consecutive
+widths from 15 through 24 moduli by changing the scale and the small entries.
+The test checks both triangles and the exact completion.
+For an application requiring correct rounding, use the filter and complete
+the undecided entries even when increasing the modulus count.
+
+** Comparing covariance solves
+
+=integrations/gpridge/rgsafemath_covariance.hpp= supplies the matrix, panel
+factorization and solve for the training benchmark.
+The header also works with a host compiler and no device libraries.
+The functions below belong to =rgsm::covariance=.
+
+- =build_sexpat_invdist_gp= takes image and atom counts, signal variance, length
+  scale, two diagonal noise terms and output references for the matrix, right
+  hand side and mean scaling gain.
+  Supply an optional pointer to a vector of coordinates in image, atom and
+  Cartesian component order, then a callable for the exponential.
+  Changing this function can change the matrix before the first reduction.
+- =factor_and_solve(K, y, n, update, &weights)= copies the column-major matrix
+  and factors panels of width 256.
+  The callback =update(m, k, x, c, ld)= subtracts \(XX^\top\) from the lower
+  triangle of \(C\).
+  Both arrays have leading dimension =ld=, with \(m\) rows and \(k\) columns in
+  \(X\).
+  Return =false= on failure and check =result.ok= before using the weights.
+  A failed factorization leaves the supplied weights unchanged.
+
+For a distributed update, choose the scales from the complete rows.
+Partition the columns, sum the integer products across ranks for each modulus,
+and convert once per entry.
+Check that every partial sum fits in its signed accumulator.
+For a panel of width 256 and centered byte residues the absolute sum in each
+channel is at most \(256\cdot128^2=2^{22}\).
+The same bound holds for every reduction tree.
+This argument assumes that all ranks start with identical panels.
+
+The host test constructs a known triangular factor with dyadic entries.
+It checks both trailing updates, the recovered weights and failure returns.
+
+#+BEGIN_SRC bash
+c++ -std=c++17 -O3 -ffp-contract=off tests/gpr_covariance.cpp -o build/cov
+build/cov
+#+END_SRC
+
+** Enclosing a covariance kernel
+
+Equal coordinates can give different covariance matrices when two libraries
+round an exponential differently.
+For example, the calculation on the oxirane path evaluates
+=-0x1.47cdd54c90f44p-5= for images 12 and 13, counting from one.
+The two observed exponentials end in =cc24= and =cc25=.
+Only =0x1.ebeaafc69cc25p-1= rounds the exact exponential to nearest.
+The difference changes 12,336 entries of the symmetric matrix.
+
+The host header =integrations/gpridge/rgsafemath_kernel_exp.hpp= supplies a
+checked callable for the matrix builder.
+For a finite nonpositive binary64 argument it either returns the nearest
+binary64 exponential with ties to even or leaves the output unchanged and
+returns =false=.
+Use gradual underflow and compile without fast math.
+The default covariance calculation keeps the system exponential.
+
+#+BEGIN_SRC cpp
+#include "integrations/gpridge/rgsafemath_kernel_exp.hpp"
+
+double kernel(double x) {
+  double y;
+  if (!rgsm::covariance::enclosed_kernel_exp(x, y))
+    throw std::domain_error("kernel argument or rounding undecided");
+  return y;
+}
+#+END_SRC
+
+For \(x\ge-2^{-54}\), \(1+x\le\exp(x)\le1\) suffices.
+For \(x\le-747\), \(\exp(x)<2^{-1075}\).
+Otherwise halve \(-x\) until the result \(z\) is at most \(1/2\).
+The value \(2^{112}z\) is an integer since \(z>2^{-54}\).
+On this interval the alternating series for \(\exp(-z)\) has decreasing terms.
+The partial sums through degrees 31 and 32 bound it from below and above.
+Round each magnitude down and up on the same grid and reverse the bounds when
+subtracting a term.
+Square the resulting positive interval once per halving, rounding outwards and
+keeping a separate power of two.
+Accept only if both endpoints round to the same binary64 word.
+This check concerns the argument passed to the function.
+It cannot account for different arguments obtained while forming distances.
+
+#+BEGIN_SRC bash
+c++ -std=c++17 -O3 -ffp-contract=off tests/gpr_kernel_exp.cpp -o build/kernel
+build/kernel
+#+END_SRC
+
+** What a matching result establishes
+
+=rgsm::q112::rounded_bits= rounds the recovered integer times the specified
+power of two, including subnormals.
+If the input quantization has a nonzero error, this can differ from rounding the
+original dot product.
+An enclosure of the input error can settle the question when both endpoints
+round to the same word.
+Otherwise use exact products.
+The guarantee for the integer alone says nothing about the width of an interval
+returned by a different algorithm.
+
+For the standalone GPU driver, =CrtMethod::Split= uses the prefix calculation.
+=CrtMethod::Direct= uses full integer weights and shifted subtractions.
+=CrtMethod::Guarded= uses the same exact weights and a 24-bit quotient estimate,
+with direct reduction near half-integers.
+The device table is shared.
+Finish a batch before changing the number of moduli on that device.
 
 * Complete hardware instruction matrix (beyond MMA)
 :PROPERTIES:
 :CUSTOM_ID: hardware-instructions
 :END:
 
-The table below lists every =rgsafemath= kernel family and its instructions.
-It also marks which kernels bypass the 1:64 FP64 pipe on AI/consumer GPUs:
+The matrix drivers use the following instructions.
+The fraction width describes reconstruction.
+It is independent of the storage format for a matrix element.
 
 | Kernel / Stage | Hardware instructions used | Bypasses 1:64 FP64? | Implementation |
 |----------------+----------------------------+---------------------+----------------|
-| GPU INT8 GEMM | NVIDIA =IMMA= (=cublasGemmStridedBatchedEx=, =8I->32I=); AMD CDNA2 =MFMA= (=hipblasGemmStridedBatchedEx=) | *Yes* (22-28x L40S, 31-41x RTX 5070) | =integrations/gpu_ozaki/rgsafemath_ozaki2_v2_gpu.cu= |
-| CPU INT8 / integer GEMM | Intel AMX =_tile_dpbssd=; AMD Zen 5 AVX-512 VNNI =_mm512_dpbusd_epi32= (+128 bias); Rust AVX-512F/AVX2 =vpmuludq= + =vpaddq= (6x21-bit primes) | CPU (0-bit identical to GPUs) | =rgsafemath_amx_ozaki2.cc=, =rgsafemath_vnni_ozaki2.cc=, =crates/rgsafemath-core/src/ozaki.rs= |
-| =Q16.112= CRT & Quantize | Full-rate =INT32= / =INT64= ALU: =__umul64hi= (64-bit Barrett), =(int64 * B_r) >> 39= (Barrett39), =__clzll=, bit shifts | *Yes* (0 FP64, 0 ~%~ and ~/~ in =r=-loop; 5 FP64 ops on the default RN pack) | =integrations/gpu_ozaki/rgsafemath_ozaki2_v2_gpu.cu= |
+| GPU INT8 GEMM | NVIDIA =IMMA= (=cublasGemmStridedBatchedEx=, =8I->32I=); AMD CDNA2 =MFMA= (=hipblasGemmStridedBatchedEx=) | *Yes* for the integer product | =integrations/gpu_ozaki/rgsafemath_ozaki2_v2_gpu.cu= |
+| CPU INT8 / integer GEMM | Intel AMX =_tile_dpbssd=; AMD Zen 5 AVX-512 VNNI =_mm512_dpbusd_epi32= (+128 bias); Rust AVX-512F/AVX2 =vpmuludq= + =vpaddq= (6x21-bit primes) | CPU | =rgsafemath_amx_ozaki2.cc=, =rgsafemath_vnni_ozaki2.cc=, =crates/rgsafemath-core/src/ozaki.rs= |
+| Prefix CRT and conversion | 39-bit Barrett reduction, integer multiply and add, shifts, leading-zero count | *Yes* for the integer reconstruction | =q112_recovery.hpp= and =rgsafemath_ozaki2_v2_gpu.cu= |
 | Cauchy-Schwarz \(L_2\) scaling | =uint64= exponent bit-ops + full-rate FP32 =__fmaf_rn= (FP64 fallback only within =5e-4= of pow2 =frexp= boundary or subnormals) | *Yes* (common path) | =integrations/gpu_ozaki/rgsafemath_ozaki2_v2_gpu.cu= |
 | =ReproAcc= reductions (=repro_sum=, =repro_dot=, PCG, MPI/UCX) | 67-limb radix-\(2^{32}\) =int64= superaccumulator + GPU shared-mem =atomicAdd=; CPU AVX-512F/AVX2 =vpsllvq=, =vpsrlvq=, =vpaddq= | *Yes* for =repro_sum= (0 FP64). Ordinary =repro_dot= pairs use one =two_prod_fma=; subnormal products and binary64 underflow or overflow, including cancellation, use the exact base-2^-2148 fallback, then one rounding. That fallback is not the 552-byte =repro_sum= object | =rgsafemath_ozaki2_gpu.cu=, =crates/rgsafemath-core/src/repro.rs= |
 | GPU-resident blocked Cholesky (=gpridge= =1/r= GP) | Trailing SYRK & panel TRSM on INT8 MMA + fused lower-triangle =Q16.112= CRT; 64x64 diagonal panels on explicit =__dadd_rn=, =__ddiv_rn=, =__dsqrt_rn= + =__shfl_down_sync= warp trees | *Yes* on \(O(N^3)\) bulk (v0.7.0 e2e: Q16.112 =s = 14= 167.360 ms, 2.76x vs cuSOLVER FP64 461.251 ms at =N = 8192=, RTX 5070) | =integrations/gpridge/rgsafemath_gpr_e2e_bench.cu= |
@@ -179,49 +735,30 @@ They are also sensitive to derivative smoothness and tail ULP accuracy.
 =rgsafemath= therefore keeps special functions on non-contracted FP64 today.
 Integer emulation targets =O(N^3)= matrix algebra and =ReproAcc= reductions.
 
-* Verified 8-architecture, 3-vendor 0-bit parity
+* Reading the v0.5.1 hardware measurements
 :PROPERTIES:
 :CUSTOM_ID: cross-vendor-parity
 :END:
 
-The rates, speedups, and FNV-1a digests below are the v0.5.1 multi-vendor audit.
-They are recorded here as that measurement, not relabeled as a later release.
+These are the v0.5.1 rates for the inputs and methods of that release.
+The archive includes eight processors and 17 configurations in total.
+Only four configurations have records on all eight processors.
+Equal 64-bit digests summarize particular arrays.
+They cannot establish entrywise equality, accuracy on other inputs, or the
+performance of the prefix decoders.
+GPU rates below correspond to matrix order 8192.
+The AMX and VNNI rows report speedups at order 2048 instead of rates.
 
-All *17 verified GEMM and double-double configurations* match bit-for-bit.
-They span \(N \in \{1024, 2048, 4096, 8192\}\) and \(s \in \{10, 12, 14, 16\}\).
-They also include \(N = 1024, s = 24\) 106-bit double-double GEMM.
-All eight architectures across NVIDIA, AMD, and Intel give identical digests.
-Every output IEEE-754 bit pattern hashes to the *exact same* 64-bit FNV-1a:
-
-#+BEGIN_EXPORT rst
-.. figure:: /_static/ozaki-8arch-benchmarks.svg
-   :alt: Verified 8-architecture, 3-vendor Q16.112 throughput, speedup, and Cholesky benchmarks
-   :class: rgsm-figure
-
-   Verified throughput and speedup across six GPUs (:math:`N = 8192`), two host
-   CPU INT8 engines (:math:`N = 2048`), and GPU-resident ``gpridge`` blocked
-   Cholesky (:math:`N = 8192`), all reproducing identical 64-bit FNV-1a bit
-   digests.
-
-.. raw:: html
-
-   <ul>
-     <li><code>N = 8192, s = 14</code> digest: <code class="rgsm-digest">0xdb1720b8bed34421</code></li>
-     <li><code>N = 1024, s = 24</code> (106-bit DD) digest: <code class="rgsm-digest">0x7bf769ef7faaf5a5</code></li>
-     <li>GPU-resident <code>gpridge</code> <code>1/r</code> Cholesky (<code>N = 8192, s = 14</code>, Blackwell <code>sm_120</code> == Ampere <code>sm_80</code>): factor <em>L</em> <code class="rgsm-digest">0x53483d44252c4a42</code>, weight <em>&alpha;</em> <code class="rgsm-digest">0x712f1ffe45ef66fd</code></li>
-   </ul>
-#+END_EXPORT
-
-| Architecture | Engine / Backend | =s=14= (TFLOP/s) | =s=10= (TFLOP/s) | Peak GFLOP/J | DD (=s=24=) vs FP64-DD | Bit-diff |
-|--------------+------------------+------------------+------------------+--------------+------------------------+----------|
-| NVIDIA H100 94GB (Hopper) | INT8 IMMA (CUDA) | 50.26 (1.37x) | 67.26 (1.83x) | 210.7 | 1.78x | 0 bits |
-| NVIDIA L40S (Ada, 1:64 FP64) | INT8 IMMA (CUDA) | 27.51 (22.0x) | 34.61 (27.7x) | 141.2 (12.5x) | 35.0x | 0 bits |
-| NVIDIA A100 40GB (Ampere) | INT8 IMMA (CUDA) | 20.63 (1.09x) | 27.30 (1.44x) | 128.9 (1.17x) | 2.69x | 0 bits |
-| NVIDIA RTX 5070 (Blackwell, 1:64) | INT8 IMMA (CUDA) | 14.65 (30.6x) | 19.80 (41.3x) | 121.2 (16.9x) | 54.2x | 0 bits |
-| NVIDIA TITAN RTX (Turing, 1:32) | INT8 IMMA (CUDA) | 8.86 (15.7x) | 11.68 (20.7x) | 51.0 (13.7x) | 44.8x | 0 bits |
-| AMD Instinct MI210 (CDNA2) | INT8 MFMA (HIP) | 8.88 sustained (7.64 single-shot) | 10.35 | 53.3 | 1.64x | 0 bits |
-| Intel Xeon Emerald Rapids | AMX =TDPBSSD= | 1.59x (=N=2048=, 9.99 TOPS) | 1.73x (=N=2048=, 8.62 TOPS) | -- | exact | 0 bits |
-| AMD Ryzen 9 9950X (Zen 5) | AVX-512 =VPDPBUSD= | 0.89x (=N=2048=, 6.30 TOPS) | 1.41x (=N=2048=, 6.37 TOPS) | -- | exact | 0 bits |
+| Architecture | Engine / Backend | =s=14= (TFLOP/s) | =s=10= (TFLOP/s) | Peak GFLOP/J | DD (=s=24=) vs FP64-DD |
+|--------------+------------------+------------------+------------------+--------------+------------------------|
+| NVIDIA H100 94GB (Hopper) | INT8 IMMA (CUDA) | 50.26 (1.37x) | 67.26 (1.83x) | 210.7 | 1.78x |
+| NVIDIA L40S (Ada, 1:64 FP64) | INT8 IMMA (CUDA) | 27.51 (22.0x) | 34.61 (27.7x) | 141.2 (12.5x) | 35.0x |
+| NVIDIA A100 40GB (Ampere) | INT8 IMMA (CUDA) | 20.63 (1.09x) | 27.30 (1.44x) | 128.9 (1.17x) | 2.69x |
+| NVIDIA RTX 5070 (Blackwell, 1:64) | INT8 IMMA (CUDA) | 14.65 (30.6x) | 19.80 (41.3x) | 121.2 (16.9x) | 54.2x |
+| NVIDIA TITAN RTX (Turing, 1:32) | INT8 IMMA (CUDA) | 8.86 (15.7x) | 11.68 (20.7x) | 51.0 (13.7x) | 44.8x |
+| AMD Instinct MI210 (CDNA2) | INT8 MFMA (HIP) | 8.88 sustained (7.64 single-shot) | 10.35 | 53.3 | 1.64x |
+| Intel Xeon Emerald Rapids | AMX =TDPBSSD= | 1.59x (=N=2048=, 9.99 TOPS) | 1.73x (=N=2048=, 8.62 TOPS) | -- | -- |
+| AMD Ryzen 9 9950X (Zen 5) | AVX-512 =VPDPBUSD= | 0.89x (=N=2048=, 6.30 TOPS) | 1.41x (=N=2048=, 6.37 TOPS) | -- | -- |
 
 * v0.7.0 end-to-end GP Cholesky, Cauchy-Schwarz =s = 12=, and NVRTC
 :PROPERTIES:
@@ -276,21 +813,20 @@ Its winner is =(BLOCK_SIZE = 512, ITEMS_PER_THREAD = 4, STAGE_STRATEGY = 0)=.
 It runs in =0.0487 ms= and matches CPU =repro_sum= bit-for-bit.
 Both winners are stored in =RTX5070_SM120_PROFILE= in =tuned_profiles.rs=.
 
-* Earlier factor-only Cholesky timing
+* Factor-only Cholesky timing in v0.5.1
 :PROPERTIES:
 :CUSTOM_ID: factor-only-cholesky
 :END:
 
-On the same inverse-distance (=1/r=) =SexpatCF= covariance (4-atom 12D system,
-=N = 8192=, block size =b = 256=), the earlier factor-only receipt is
-*146.31 ms* at =s = 14= (*3.17x* versus cuSOLVER FP64 =dpotrf= at 464.28 ms) and
-*131.60 ms* at =s = 12= (*3.53x*) on RTX 5070, and *96.75 ms* on A100.
-That receipt is not the v0.7.0 end-to-end solve above.
-Its negative log marginal likelihood relative difference is =1.95e-9= at
-=s = 14=, with 0-bit identical \(L\) and \(\alpha\) across Blackwell and Ampere.
-Test ill-conditioned SPD Gram matrices (\(\kappa = 10^2 \text{--} 10^{12}\)).
-FP32 loses positive-definiteness at \(\kappa \ge 10^8\).
-=Q16.112= at =s = 24= beats native FP64 Cholesky accuracy by *17x--170x*.
+For the inverse-distance covariance of order 8192, the RTX 5070 factorization
+took 146.31 ms at 14 moduli and 131.60 ms at 12.
+The 464.28 ms reference in that experiment uses the blocked driver with the same
+diagonal panel kernel and cuBLAS =cublasDtrsm= and =cublasDsyrk= updates.
+See =run_cholesky_gpu= with
+=mode_s= zero in =integrations/gpridge/rgsafemath_gpr_cholesky_bench.cu= at
+v0.5.1.
+The cuSOLVER comparison above refers to the separate v0.7.0 end-to-end
+experiment.
 
 * Kahan and SIAM scalar numerical safety (=siam.rs=)
 :PROPERTIES:

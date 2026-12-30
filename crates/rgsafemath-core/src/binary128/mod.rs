@@ -26,6 +26,7 @@ mod elem;
 // Only the x86_64 and aarch64 slice kernels add finite normals this way.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod fast;
+pub mod interval;
 #[cfg(target_arch = "x86_64")]
 mod lane;
 mod reduce;
@@ -266,7 +267,98 @@ impl Binary128 {
     pub fn to_decimal(self) -> alloc::string::String {
         text::format_decimal(self)
     }
+
+    /// Least binary128 strictly greater than `self` (IEEE 754 `nextUp`).
+    #[inline]
+    pub fn next_up(self) -> Self {
+        interval::next_up(self)
+    }
+
+    /// Greatest binary128 strictly less than `self` (IEEE 754 `nextDown`).
+    #[inline]
+    pub fn next_down(self) -> Self {
+        interval::next_down(self)
+    }
+
+    /// IEEE 754 `totalOrder` comparison.
+    #[inline]
+    pub fn total_cmp(self, other: Self) -> core::cmp::Ordering {
+        interval::total_cmp(self, other)
+    }
+
+    /// IEEE numeric partial comparison (`None` if either operand is NaN; `-0.0 == +0.0`).
+    #[inline]
+    pub fn partial_cmp_num(self, other: Self) -> Option<core::cmp::Ordering> {
+        interval::partial_cmp_num(self, other)
+    }
+
+    #[inline]
+    pub fn lt(self, other: Self) -> bool {
+        matches!(self.partial_cmp_num(other), Some(core::cmp::Ordering::Less))
+    }
+
+    #[inline]
+    pub fn le(self, other: Self) -> bool {
+        matches!(
+            self.partial_cmp_num(other),
+            Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+        )
+    }
+
+    #[inline]
+    pub fn gt(self, other: Self) -> bool {
+        matches!(
+            self.partial_cmp_num(other),
+            Some(core::cmp::Ordering::Greater)
+        )
+    }
+
+    #[inline]
+    pub fn ge(self, other: Self) -> bool {
+        matches!(
+            self.partial_cmp_num(other),
+            Some(core::cmp::Ordering::Greater | core::cmp::Ordering::Equal)
+        )
+    }
+
+    #[inline]
+    pub fn min(self, other: Self) -> Self {
+        if self.is_nan() {
+            other
+        } else if other.is_nan() || self.le(other) {
+            self
+        } else {
+            other
+        }
+    }
+
+    #[inline]
+    pub fn max(self, other: Self) -> Self {
+        if self.is_nan() {
+            other
+        } else if other.is_nan() || self.ge(other) {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// Greatest binary64 not above `self` (directed narrowing toward `-inf`).
+    #[inline]
+    pub fn to_f64_down(self) -> f64 {
+        interval::to_f64_down(self)
+    }
+
+    /// Least binary64 not below `self` (directed narrowing toward `+inf`).
+    #[inline]
+    pub fn to_f64_up(self) -> f64 {
+        interval::to_f64_up(self)
+    }
 }
+
+pub use interval::{
+    Binary128Interval, INV_SQRT_PI_HI, INV_SQRT_PI_LO, LN2_HI, LN2_LO, PI_HI, PI_LO,
+};
 
 /// Sum with the accumulator and thread count in `opts`.
 #[inline]

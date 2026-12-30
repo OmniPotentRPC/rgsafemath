@@ -14,8 +14,18 @@
 use super::{Lanes, Pair};
 
 /// Four lanes.
-pub(crate) trait Four: Lanes {
+pub trait Four: Lanes {
+    /// How many of these vectors the registers hold.
+    const REGISTERS: usize;
+    /// Whether [`Lanes::fma`] is one operation of the CPU.
+    const FUSED: bool = true;
     fn load(from: &[f64; 4]) -> Self;
+    /// The first numbers of `from`, with zeros after the last one.
+    fn load_start(from: &[f64]) -> Self;
+    #[inline(always)]
+    fn store(self, to: &mut [f64; 4]) {
+        *to = self.array();
+    }
     fn array(self) -> [f64; 4];
     /// The three numbers of `row`, then a zero.
     fn row(row: &[f64; 3]) -> Self;
@@ -37,17 +47,141 @@ pub(crate) trait Four: Lanes {
     fn agree(self, other: Self) -> (Self, bool);
     /// `a0 b0 a2 b2` and `a1 b1 a3 b3`.
     fn trade(a: Self, b: Self) -> (Self, Self);
+    /// A bit for each lane, which is set if the number there is not zero.
+    fn live(self) -> u32;
+    /// Runs a job on two of these vectors at a time, see [`Eight::apart`].
+    fn apart<J: Job>(job: J) -> J::Out;
+    /// `self` where it is less than `other`, and `other` in the other lanes.
+    #[inline(always)]
+    fn min(self, other: Self) -> Self {
+        let ([a, b, c, d], [e, f, g, h]) = (self.array(), other.array());
+        Self::load(&[
+            if a < e { a } else { e },
+            if b < f { b } else { f },
+            if c < g { c } else { g },
+            if d < h { d } else { h },
+        ])
+    }
+    /// The integer part with the sign of `self`, also where it is a zero.
+    #[inline(always)]
+    fn trunc(self) -> Self {
+        let [a, b, c, d] = self.array();
+        Self::load(&[trunc(a), trunc(b), trunc(c), trunc(d)])
+    }
+    /// `self` in the lanes with `low < high`, `+0.0` in the others.
+    #[inline(always)]
+    fn where_less(self, low: Self, high: Self) -> Self {
+        let ([a, b, c, d], [i, j, k, l], [p, q, r, s]) = (self.array(), low.array(), high.array());
+        Self::load(&[
+            if i < p { a } else { 0.0 },
+            if j < q { b } else { 0.0 },
+            if k < r { c } else { 0.0 },
+            if l < s { d } else { 0.0 },
+        ])
+    }
+    /// Whether any lane of the three vectors has its sign bit set.
+    #[inline(always)]
+    fn any_sign([a, b, c]: [Self; 3]) -> bool {
+        let mut bits = 0;
+        for x in [a.array(), b.array(), c.array()].as_flattened() {
+            bits |= x.to_bits();
+        }
+        bits >> 63 != 0
+    }
+    /// The first `a` numbers at `first`, then the first `b` numbers at `then`, then zeros.
+    ///
+    /// # Safety
+    /// These numbers can be read, and `a + b` is at most the number of lanes.
+    #[inline(always)]
+    unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
+        let mut lanes = [0.0; 4];
+        for (i, lane) in lanes.iter_mut().enumerate().take(a + b) {
+            // Safety: the caller names these numbers.
+            *lane = unsafe {
+                if i < a {
+                    *first.add(i)
+                } else {
+                    *then.add(i - a)
+                }
+            };
+        }
+        Self::load(&lanes)
+    }
+    /// Writes the lanes `from..until`, each to its own place after `to`.
+    ///
+    /// # Safety
+    /// These places can be written, and `until` is at most the number of lanes.
+    #[inline(always)]
+    unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize) {
+        for (i, x) in self.array().into_iter().enumerate().take(until).skip(from) {
+            // Safety: the caller names these places.
+            unsafe { *to.add(i) = x };
+        }
+    }
+    /// Writes all lanes, and past the caches if the CPU can do that. [`fence`] orders such
+    /// writes before later ones.
+    ///
+    /// # Safety
+    /// `to` has a multiple of 64 as its address, and all lanes can be written there.
+    #[inline(always)]
+    unsafe fn stream(self, to: *mut f64) {
+        // Safety: the caller names four places.
+        unsafe { self.store_lanes(to, 0, 4) }
+    }
+}
+
+/// [`Four::trunc`] of one number.
+#[inline(always)]
+fn trunc(x: f64) -> f64 {
+    // From this magnitude on every number is an integer.
+    if x.abs() < 4_503_599_627_370_496.0 {
+        (x as i64 as f64).copysign(x)
+    } else {
+        x
+    }
+}
+
+/// Orders the writes of [`Eight::stream`] before all later writes of this thread.
+#[inline]
+pub fn fence() {
+    #[cfg(target_arch = "x86_64")]
+    // Safety: SSE is part of x86_64.
+    unsafe {
+        core::arch::x86_64::_mm_sfence();
+    }
 }
 
 /// Eight lanes. The methods act as those of [`Four`] with the same names.
-pub(crate) trait Eight: Lanes {
+pub trait Eight: Lanes {
     type Half: Four;
     /// How many of these vectors the registers hold.
     const REGISTERS: usize;
     fn load(from: &[f64; 8]) -> Self;
+    fn load_start(from: &[f64]) -> Self;
     fn store(self, to: &mut [f64; 8]);
+    /// Writes as many lanes as there is room for.
+    #[inline(always)]
+    fn store_start(self, to: &mut [f64]) {
+        if let Some(to) = to.first_chunk_mut() {
+            self.store(to);
+            return;
+        }
+        let mut lanes = [0.0; 8];
+        self.store(&mut lanes);
+        for (to, lane) in to.iter_mut().zip(lanes) {
+            *to = lane;
+        }
+    }
+    #[inline(always)]
+    fn array(self) -> [f64; 8] {
+        let mut to = [0.0; 8];
+        self.store(&mut to);
+        to
+    }
     /// The first and the last four lanes.
     fn halves(self) -> [Self::Half; 2];
+    /// The vector with these [`halves`](Self::halves).
+    fn whole(halves: [Self::Half; 2]) -> Self;
     fn thrice(self) -> [Self; 3];
     fn columns(packed: [Self; 3]) -> [Self; 3];
     fn packed(columns: [Self; 3]) -> [Self; 3];
@@ -55,6 +189,26 @@ pub(crate) trait Eight: Lanes {
     /// Lane `2 i + 1` of `a` and lane `2 i` of `b` change places, for all `i`. Another call on
     /// the result gives `a` and `b` back.
     fn trade(a: Self, b: Self) -> (Self, Self);
+    fn live(self) -> u32;
+    /// Runs a job on the same kind of vectors in a function of its own. The code around the call
+    /// stays small, and all callers share the code of the job.
+    fn apart<J: Job>(job: J) -> J::Out;
+    /// The first `a` numbers at `first`, then the first `b` numbers at `then`, then zeros.
+    ///
+    /// # Safety
+    /// These numbers can be read, and `a + b` is at most eight.
+    unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self;
+    /// Writes the lanes `from..until`, each to its own place after `to`.
+    ///
+    /// # Safety
+    /// These places can be written, and `until` is at most eight.
+    unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize);
+    /// Writes all lanes, and past the caches if the CPU can do that. [`fence`] orders such
+    /// writes before later ones.
+    ///
+    /// # Safety
+    /// `to` has a multiple of 64 as its address, and all lanes can be written there.
+    unsafe fn stream(self, to: *mut f64);
 
     /// The first and the second numbers of eight pairs. The lanes of both hold the pairs in the
     /// order `0 4 1 5 2 6 3 7`, which takes one `unpack` for each vector and no table of indices.
@@ -71,6 +225,30 @@ pub(crate) trait Eight: Lanes {
         let (a, b) = Self::trade(first, second);
         a.store(&mut v[0]);
         b.store(&mut v[1]);
+    }
+
+    /// The sum of all lanes, with rounding errors.
+    #[inline(always)]
+    fn total(self) -> f64 {
+        let [first, last] = self.halves();
+        let [a, b, c, d] = (first + last).array();
+        (a + b) + (c + d)
+    }
+
+    /// The sum of all lanes of `v[i]` in lane `i`.
+    #[inline(always)]
+    fn totals(v: [Self; 8]) -> Self {
+        let mut fours = [[Self::Half::splat(0.0); 4]; 2];
+        for (four, v) in fours.as_flattened_mut().iter_mut().zip(&v) {
+            let [first, last] = v.halves();
+            *four = first + last;
+        }
+        let mut halves = [Self::Half::splat(0.0); 2];
+        for (half, four) in halves.iter_mut().zip(&fours) {
+            let [a, b, c, d] = Self::Half::transpose(*four);
+            *half = (a + b) + (c + d);
+        }
+        Self::whole(halves)
     }
 
     /// Eight rows in packed form.
@@ -140,6 +318,11 @@ impl<F: Four> Eight for Pair<F> {
         Self(F::load(&v[0]), F::load(&v[1]))
     }
     #[inline(always)]
+    fn load_start(from: &[f64]) -> Self {
+        let rest = from.get(4..).unwrap_or_default();
+        Self(F::load_start(from), F::load_start(rest))
+    }
+    #[inline(always)]
     fn store(self, to: &mut [f64; 8]) {
         let (v, _) = to.as_chunks_mut();
         v[0] = self.0.array();
@@ -148,6 +331,10 @@ impl<F: Four> Eight for Pair<F> {
     #[inline(always)]
     fn halves(self) -> [F; 2] {
         [self.0, self.1]
+    }
+    #[inline(always)]
+    fn whole([first, last]: [F; 2]) -> Self {
+        Self(first, last)
     }
     #[inline(always)]
     fn thrice(self) -> [Self; 3] {
@@ -177,6 +364,52 @@ impl<F: Four> Eight for Pair<F> {
         let ((a0, b0), (a1, b1)) = (F::trade(a.0, b.0), F::trade(a.1, b.1));
         (Self(a0, a1), Self(b0, b1))
     }
+    #[inline(always)]
+    fn live(self) -> u32 {
+        self.0.live() | self.1.live() << 4
+    }
+    #[inline(always)]
+    fn apart<J: Job>(job: J) -> J::Out {
+        F::apart(job)
+    }
+    #[inline(always)]
+    unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
+        let low = if a < 4 { a } else { 4 };
+        let rest = if b < 4 - low { b } else { 4 - low };
+        let (next, more) = (first.wrapping_add(low), then.wrapping_add(rest));
+        // Safety: the two halves read the numbers that the caller names.
+        unsafe {
+            Self(
+                if low == 4 {
+                    F::load(&*first.cast())
+                } else {
+                    F::join(first, low, then, rest)
+                },
+                if b - rest == 4 {
+                    F::load(&*more.cast())
+                } else {
+                    F::join(next, a - low, more, b - rest)
+                },
+            )
+        }
+    }
+    #[inline(always)]
+    unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize) {
+        let (a, b) = (from.min(4), until.min(4));
+        // Safety: the two halves write the places that the caller names.
+        unsafe {
+            self.0.store_lanes(to, a, b);
+            self.1.store_lanes(to.wrapping_add(4), from - a, until - b);
+        }
+    }
+    #[inline(always)]
+    unsafe fn stream(self, to: *mut f64) {
+        // Safety: the caller names eight places.
+        unsafe {
+            self.0.stream(to);
+            self.1.stream(to.add(4));
+        }
+    }
 }
 
 /// Four plain numbers.
@@ -188,9 +421,19 @@ fn numbers(a: f64, b: f64, c: f64, d: f64) -> Numbers {
 }
 
 impl Four for Numbers {
+    const REGISTERS: usize = 4;
+    const FUSED: bool = cfg!(all(
+        feature = "std",
+        any(target_arch = "aarch64", target_feature = "fma")
+    ));
     #[inline(always)]
     fn load(&[a, b, c, d]: &[f64; 4]) -> Self {
         numbers(a, b, c, d)
+    }
+    #[inline(always)]
+    fn load_start(from: &[f64]) -> Self {
+        let at = |i: usize| from.get(i).copied().unwrap_or_default();
+        numbers(at(0), at(1), at(2), at(3))
     }
     #[inline(always)]
     fn array(self) -> [f64; 4] {
@@ -279,20 +522,41 @@ impl Four for Numbers {
         let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a.array(), b.array());
         (numbers(a0, b0, a2, b2), numbers(a1, b1, a3, b3))
     }
+    #[inline(always)]
+    fn live(self) -> u32 {
+        let mut live = 0;
+        for (i, x) in self.array().into_iter().enumerate() {
+            live |= u32::from(x.to_bits() << 1 != 0) << i;
+        }
+        live
+    }
+    #[inline(never)]
+    fn apart<J: Job>(job: J) -> J::Out {
+        job.run::<Pair<Self>>()
+    }
 }
 
 /// A computation on vectors of eight lanes.
 ///
 /// `run` must be `#[inline(always)]`, and so must every function on vectors that it calls.
 /// They then have the target features of the function that [`dispatch`] chose.
-pub(crate) trait Job {
+pub trait Job {
     type Out;
     fn run<E: Eight>(self) -> Self::Out;
 }
 
-/// Runs a job with the widest vectors that this CPU has.
+/// A computation on vectors of four lanes.
+///
+/// `run` must be `#[inline(always)]`, and so must every function on vectors that it calls.
+/// They then have the target features of the function that [`dispatch4`] chose.
+pub trait Job4 {
+    type Out;
+    fn run<F: Four>(self) -> Self::Out;
+}
+
+/// Runs an 8-lane job with the widest vectors that this CPU has.
 #[inline(always)]
-pub(crate) fn dispatch<J: Job>(job: J) -> J::Out {
+pub fn dispatch<J: Job>(job: J) -> J::Out {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         if std::is_x86_feature_detected!("avx512f") {
@@ -304,13 +568,40 @@ pub(crate) fn dispatch<J: Job>(job: J) -> J::Out {
             return unsafe { x86::run_avx2(job) };
         }
     }
-    job.run::<Pair<Numbers>>()
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        return neon::run_neon(job);
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        job.run::<Pair<Numbers>>()
+    }
+}
+
+/// Runs a 4-lane job with native 4-lane vectors when this CPU has them.
+#[inline(always)]
+pub fn dispatch4<J: Job4>(job: J) -> J::Out {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // Safety: the CPU has AVX2 and FMA.
+            return unsafe { x86::run_avx2_4(job) };
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        return neon::run_neon4(job);
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        job.run::<Numbers>()
+    }
 }
 
 /// Whether the vectors of [`dispatch`] have a fused multiply-add of the CPU. Without one, a
 /// fused operation takes as long as many others.
 #[inline]
-pub(crate) fn fused() -> bool {
+pub fn fused() -> bool {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         std::is_x86_feature_detected!("avx512f")
@@ -318,7 +609,7 @@ pub(crate) fn fused() -> bool {
     }
     #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
     {
-        cfg!(all(feature = "std", target_arch = "aarch64"))
+        cfg!(all(target_arch = "aarch64", target_feature = "neon"))
     }
 }
 
@@ -340,11 +631,9 @@ pub(crate) mod testing {
     use super::*;
     use alloc::vec::Vec;
 
-    /// The results of a job for each kind of vector that this CPU has.
+    /// The results of an 8-lane job for each kind of vector that this CPU has.
     pub(crate) fn on_every_isa<J: Job + Copy>(job: J) -> Vec<(&'static str, J::Out)> {
         let plain = Some(("plain numbers", job.run::<Pair<Numbers>>()));
-        #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
-        let vectors = [None, None];
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         let vectors = {
             use std::is_x86_feature_detected as has;
@@ -355,7 +644,33 @@ pub(crate) mod testing {
                 has!("avx512f").then(|| ("AVX-512F", unsafe { x86::run_avx512(job) })),
             ]
         };
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let vectors = [Some(("NEON", neon::run_neon(job))), None];
+        #[cfg(not(any(
+            all(feature = "std", target_arch = "x86_64"),
+            all(target_arch = "aarch64", target_feature = "neon"),
+        )))]
+        let vectors = [None, None];
         [plain].into_iter().chain(vectors).flatten().collect()
+    }
+
+    /// The results of a 4-lane job for each kind of vector that this CPU has.
+    pub(crate) fn on_every_isa4<J: Job4 + Copy>(job: J) -> Vec<(&'static str, J::Out)> {
+        let plain = Some(("plain numbers", job.run::<Numbers>()));
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        let vector = {
+            use std::is_x86_feature_detected as has;
+            // Safety: the CPU has AVX2 and FMA.
+            (has!("avx2") && has!("fma")).then(|| ("AVX2", unsafe { x86::run_avx2_4(job) }))
+        };
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let vector = Some(("NEON", neon::run_neon4(job)));
+        #[cfg(not(any(
+            all(feature = "std", target_arch = "x86_64"),
+            all(target_arch = "aarch64", target_feature = "neon"),
+        )))]
+        let vector = None;
+        [plain, vector].into_iter().flatten().collect()
     }
 
     /// SplitMix64.
@@ -382,16 +697,17 @@ pub(crate) mod testing {
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 mod x86 {
     use super::super::x86::{Ymm, Zmm};
-    use super::{Eight, Four, Job, Pair};
+    use super::{Eight, Four, Job, Job4, Pair};
     use core::arch::x86_64::*;
 
-    // Safety of the intrinsics in this module: only the two functions at the end create
+    // Safety of the intrinsics in this module: only the functions at the top create
     // vectors, and their callers check the CPU. Loads and stores go through references to
     // arrays of the size they touch.
 
     /// # Safety
     /// The CPU must have AVX-512F.
     #[target_feature(enable = "avx512f")]
+    #[inline(never)]
     pub(super) unsafe fn run_avx512<J: Job>(job: J) -> J::Out {
         job.run::<Zmm>()
     }
@@ -399,14 +715,43 @@ mod x86 {
     /// # Safety
     /// The CPU must have AVX2 and FMA.
     #[target_feature(enable = "avx2", enable = "fma")]
+    #[inline(never)]
     pub(super) unsafe fn run_avx2<J: Job>(job: J) -> J::Out {
         job.run::<Pair<Ymm>>()
     }
 
+    /// # Safety
+    /// The CPU must have AVX2 and FMA.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(super) unsafe fn run_avx2_4<J: Job4>(job: J) -> J::Out {
+        job.run::<Ymm>()
+    }
+
     impl Four for Ymm {
+        const REGISTERS: usize = 16;
         #[inline(always)]
         fn load(from: &[f64; 4]) -> Self {
             Self(unsafe { _mm256_loadu_pd(from.as_ptr()) })
+        }
+        #[inline(always)]
+        fn load_start(from: &[f64]) -> Self {
+            // Plain loads: some emulators read the whole vector for a masked load.
+            let p = from.as_ptr();
+            unsafe {
+                let zero = _mm_setzero_pd();
+                let (low, high) = match from.len() {
+                    0 => (zero, zero),
+                    1 => (_mm_load_sd(p), zero),
+                    2 => (_mm_loadu_pd(p), zero),
+                    3 => (_mm_loadu_pd(p), _mm_load_sd(p.add(2))),
+                    _ => return Self(_mm256_loadu_pd(p)),
+                };
+                Self(_mm256_set_m128d(high, low))
+            }
+        }
+        #[inline(always)]
+        fn store(self, to: &mut [f64; 4]) {
+            unsafe { _mm256_storeu_pd(to.as_mut_ptr(), self.0) };
         }
         #[inline(always)]
         fn array(self) -> [f64; 4] {
@@ -511,6 +856,76 @@ mod x86 {
                 )
             }
         }
+        #[inline(always)]
+        fn live(self) -> u32 {
+            unsafe {
+                let x = _mm256_castpd_si256(self.0);
+                // Without the sign.
+                let zero = _mm256_cmpeq_epi64(_mm256_add_epi64(x, x), _mm256_setzero_si256());
+                _mm256_movemask_pd(_mm256_castsi256_pd(zero)) as u32 ^ 0xf
+            }
+        }
+        #[inline(always)]
+        fn apart<J: Job>(job: J) -> J::Out {
+            // Safety: only code that runs with AVX2 and FMA has vectors of this type.
+            unsafe { run_avx2(job) }
+        }
+        #[inline(always)]
+        fn min(self, other: Self) -> Self {
+            Self(unsafe { _mm256_min_pd(self.0, other.0) })
+        }
+        #[inline(always)]
+        fn trunc(self) -> Self {
+            const ZERO: i32 = _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC;
+            Self(unsafe { _mm256_round_pd::<ZERO>(self.0) })
+        }
+        #[inline(always)]
+        fn where_less(self, low: Self, high: Self) -> Self {
+            unsafe {
+                let keep = _mm256_cmp_pd::<_CMP_LT_OQ>(low.0, high.0);
+                Self(_mm256_and_pd(self.0, keep))
+            }
+        }
+        #[inline(always)]
+        fn any_sign([a, b, c]: [Self; 3]) -> bool {
+            unsafe { _mm256_movemask_pd(_mm256_or_pd(_mm256_or_pd(a.0, b.0), c.0)) != 0 }
+        }
+        #[inline(always)]
+        unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
+            unsafe {
+                let (x, all) = (four_below(a), four_below(a + b));
+                let y = _mm256_andnot_si256(x, all);
+                let (x, y) = (
+                    _mm256_maskload_pd(first, x),
+                    _mm256_maskload_pd(then.wrapping_sub(a), y),
+                );
+                Self(_mm256_or_pd(x, y))
+            }
+        }
+        #[inline(always)]
+        unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize) {
+            unsafe {
+                let mask = _mm256_andnot_si256(four_below(from), four_below(until));
+                _mm256_maskstore_pd(to, mask, self.0);
+            }
+        }
+        #[inline(always)]
+        unsafe fn stream(self, to: *mut f64) {
+            unsafe { _mm256_stream_pd(to, self.0) }
+        }
+    }
+
+    /// All bits set in the lanes before `lane <= 4`.
+    #[inline(always)]
+    unsafe fn four_below(lane: usize) -> __m256i {
+        static SLIDE: [i64; 8] = [-1, -1, -1, -1, 0, 0, 0, 0];
+        unsafe { _mm256_loadu_si256(SLIDE.as_ptr().add(4 - lane).cast()) }
+    }
+
+    /// The mask of the lanes before `lane <= 8`.
+    #[inline(always)]
+    fn eight_below(lane: usize) -> __mmask8 {
+        (0xff_u32 >> (8 - lane)) as __mmask8
     }
 
     /// Lanes `i` of the sixteen lanes of `a` and `b`, except where `mask` takes lane `j` of
@@ -533,8 +948,27 @@ mod x86 {
             Self(unsafe { _mm512_loadu_pd(from.as_ptr()) })
         }
         #[inline(always)]
+        fn load_start(from: &[f64]) -> Self {
+            if let Some(from) = from.first_chunk() {
+                return Self::load(from);
+            }
+            let mask = ((1_u32 << from.len()) - 1) as __mmask8;
+            // The mask keeps the load inside the slice.
+            Self(unsafe { _mm512_maskz_loadu_pd(mask, from.as_ptr()) })
+        }
+        #[inline(always)]
         fn store(self, to: &mut [f64; 8]) {
             unsafe { _mm512_storeu_pd(to.as_mut_ptr(), self.0) }
+        }
+        #[inline(always)]
+        fn store_start(self, to: &mut [f64]) {
+            if let Some(to) = to.first_chunk_mut() {
+                self.store(to);
+                return;
+            }
+            let mask = ((1_u32 << to.len()) - 1) as __mmask8;
+            // The mask keeps the store inside the slice.
+            unsafe { _mm512_mask_storeu_pd(to.as_mut_ptr(), mask, self.0) }
         }
         #[inline(always)]
         fn halves(self) -> [Ymm; 2] {
@@ -543,6 +977,13 @@ mod x86 {
                     Ymm(_mm512_castpd512_pd256(self.0)),
                     Ymm(_mm512_extractf64x4_pd::<1>(self.0)),
                 ]
+            }
+        }
+        #[inline(always)]
+        fn whole([first, last]: [Ymm; 2]) -> Self {
+            unsafe {
+                let first = _mm512_castpd256_pd512(first.0);
+                Self(_mm512_insertf64x4::<1>(first, last.0))
             }
         }
         #[inline(always)]
@@ -627,6 +1068,195 @@ mod x86 {
                 )
             }
         }
+        #[inline(always)]
+        fn live(self) -> u32 {
+            let magnitude = i64::MAX;
+            unsafe {
+                let x = _mm512_castpd_si512(self.0);
+                u32::from(_mm512_test_epi64_mask(x, _mm512_set1_epi64(magnitude)))
+            }
+        }
+        #[inline(always)]
+        fn apart<J: Job>(job: J) -> J::Out {
+            // Safety: only code that runs with AVX-512F has vectors of this type.
+            unsafe { run_avx512(job) }
+        }
+        #[inline(always)]
+        unsafe fn join(first: *const f64, a: usize, then: *const f64, b: usize) -> Self {
+            let (x, all) = (eight_below(a), eight_below(a + b));
+            unsafe {
+                let first = _mm512_maskz_loadu_pd(x, first);
+                Self(_mm512_mask_loadu_pd(first, all & !x, then.wrapping_sub(a)))
+            }
+        }
+        #[inline(always)]
+        unsafe fn store_lanes(self, to: *mut f64, from: usize, until: usize) {
+            let mask = eight_below(until) & !eight_below(from);
+            unsafe { _mm512_mask_storeu_pd(to, mask, self.0) }
+        }
+        #[inline(always)]
+        unsafe fn stream(self, to: *mut f64) {
+            unsafe { _mm512_stream_pd(to, self.0) }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon {
+    use super::super::neon::V64x2;
+    use super::{Four, Job, Job4, Pair};
+    use core::arch::aarch64::*;
+
+    #[inline(always)]
+    pub(super) fn run_neon<J: Job>(job: J) -> J::Out {
+        job.run::<Pair<Pair<V64x2>>>()
+    }
+
+    #[inline(always)]
+    pub(super) fn run_neon4<J: Job4>(job: J) -> J::Out {
+        job.run::<Pair<V64x2>>()
+    }
+
+    #[inline(always)]
+    fn pair(a: f64, b: f64) -> V64x2 {
+        unsafe { V64x2(vld1q_f64([a, b].as_ptr())) }
+    }
+
+    impl Four for Pair<V64x2> {
+        const REGISTERS: usize = 16;
+        #[inline(always)]
+        fn load(from: &[f64; 4]) -> Self {
+            unsafe {
+                let p = from.as_ptr();
+                Self(V64x2(vld1q_f64(p)), V64x2(vld1q_f64(p.add(2))))
+            }
+        }
+        #[inline(always)]
+        fn load_start(from: &[f64]) -> Self {
+            let mut lanes = [0.0; 4];
+            for (dst, &src) in lanes.iter_mut().zip(from) {
+                *dst = src;
+            }
+            Self::load(&lanes)
+        }
+        #[inline(always)]
+        fn store(self, to: &mut [f64; 4]) {
+            unsafe {
+                let p = to.as_mut_ptr();
+                vst1q_f64(p, self.0.0);
+                vst1q_f64(p.add(2), self.1.0);
+            }
+        }
+        #[inline(always)]
+        fn array(self) -> [f64; 4] {
+            let mut to = [0.0; 4];
+            self.store(&mut to);
+            to
+        }
+        #[inline(always)]
+        fn row(&[x, y, z]: &[f64; 3]) -> Self {
+            Self(pair(x, y), pair(z, 0.0))
+        }
+        #[inline(always)]
+        fn thrice(self) -> [Self; 3] {
+            let [a, b, c, d] = self.array();
+            [
+                Self(pair(a, a), pair(a, b)),
+                Self(pair(b, b), pair(c, c)),
+                Self(pair(c, d), pair(d, d)),
+            ]
+        }
+        #[inline(always)]
+        fn cycle(self) -> [Self; 2] {
+            let [x, y, z, _] = self.array();
+            [Self(pair(x, y), pair(z, x)), Self(pair(y, z), pair(x, y))]
+        }
+        #[inline(always)]
+        fn columns([p, q, r]: [Self; 3]) -> [Self; 3] {
+            let [x0, y0, z0, x1] = p.array();
+            let [y1, z1, x2, y2] = q.array();
+            let [z2, x3, y3, z3] = r.array();
+            [
+                Self(pair(x0, x1), pair(x2, x3)),
+                Self(pair(y0, y1), pair(y2, y3)),
+                Self(pair(z0, z1), pair(z2, z3)),
+            ]
+        }
+        #[inline(always)]
+        fn packed([x, y, z]: [Self; 3]) -> [Self; 3] {
+            let [x0, x1, x2, x3] = x.array();
+            let [y0, y1, y2, y3] = y.array();
+            let [z0, z1, z2, z3] = z.array();
+            [
+                Self(pair(x0, y0), pair(z0, x1)),
+                Self(pair(y1, z1), pair(x2, y2)),
+                Self(pair(z2, x3), pair(y3, z3)),
+            ]
+        }
+        #[inline(always)]
+        fn split([p, q, r]: [Self; 3]) -> [Self; 4] {
+            let [x0, y0, z0, x1] = p.array();
+            let [y1, z1, x2, y2] = q.array();
+            let [z2, x3, y3, z3] = r.array();
+            [
+                Self(pair(x0, y0), pair(z0, 0.0)),
+                Self(pair(x1, y1), pair(z1, 0.0)),
+                Self(pair(x2, y2), pair(z2, 0.0)),
+                Self(pair(x3, y3), pair(z3, 0.0)),
+            ]
+        }
+        #[inline(always)]
+        fn transpose([a, b, c, d]: [Self; 4]) -> [Self; 4] {
+            unsafe {
+                let ab_lo0 = vtrn1q_f64(a.0.0, b.0.0);
+                let ab_lo1 = vtrn2q_f64(a.0.0, b.0.0);
+                let ab_hi0 = vtrn1q_f64(a.1.0, b.1.0);
+                let ab_hi1 = vtrn2q_f64(a.1.0, b.1.0);
+                let cd_lo0 = vtrn1q_f64(c.0.0, d.0.0);
+                let cd_lo1 = vtrn2q_f64(c.0.0, d.0.0);
+                let cd_hi0 = vtrn1q_f64(c.1.0, d.1.0);
+                let cd_hi1 = vtrn2q_f64(c.1.0, d.1.0);
+                [
+                    Self(V64x2(ab_lo0), V64x2(cd_lo0)),
+                    Self(V64x2(ab_lo1), V64x2(cd_lo1)),
+                    Self(V64x2(ab_hi0), V64x2(cd_hi0)),
+                    Self(V64x2(ab_hi1), V64x2(cd_hi1)),
+                ]
+            }
+        }
+        #[inline(always)]
+        fn agree(self, other: Self) -> (Self, bool) {
+            unsafe {
+                let all1 = vdupq_n_u64(u64::MAX);
+                let d0 = veorq_u64(vceqq_f64(self.0.0, other.0.0), all1);
+                let d1 = veorq_u64(vceqq_f64(self.1.0, other.1.0), all1);
+                let x0 = vreinterpretq_f64_u64(vorrq_u64(vreinterpretq_u64_f64(self.0.0), d0));
+                let x1 = vreinterpretq_f64_u64(vorrq_u64(vreinterpretq_u64_f64(self.1.0), d1));
+                let any = vorrq_u64(d0, d1);
+                let differ = (vgetq_lane_u64::<0>(any) | vgetq_lane_u64::<1>(any)) != 0;
+                (Self(V64x2(x0), V64x2(x1)), differ)
+            }
+        }
+        #[inline(always)]
+        fn trade(a: Self, b: Self) -> (Self, Self) {
+            let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a.array(), b.array());
+            (
+                Self(pair(a0, b0), pair(a2, b2)),
+                Self(pair(a1, b1), pair(a3, b3)),
+            )
+        }
+        #[inline(always)]
+        fn live(self) -> u32 {
+            let mut live = 0;
+            for (i, x) in self.array().into_iter().enumerate() {
+                live |= u32::from(x.to_bits() << 1 != 0) << i;
+            }
+            live
+        }
+        #[inline(always)]
+        fn apart<J: Job>(job: J) -> J::Out {
+            run_neon(job)
+        }
     }
 }
 
@@ -634,6 +1264,7 @@ mod x86 {
 mod tests {
     use super::testing::on_every_isa;
     use super::*;
+    use alloc::{vec, vec::Vec};
 
     /// Every shuffle, on numbers that name their own place.
     #[derive(Clone, Copy)]
@@ -665,6 +1296,13 @@ mod tests {
             let [low, high] = E::load(&v).halves();
             assert_eq!(low.array(), [0.0, 1.0, 2.0, 3.0]);
             assert_eq!(high.array(), [4.0, 5.0, 6.0, 7.0]);
+            assert_eq!(eight(E::whole([low, high])), v);
+            assert_eq!(E::load(&v).total(), 28.0);
+            let mut each = [E::load(&v); 8];
+            for (i, each) in each.iter_mut().enumerate() {
+                *each = *each + E::splat((10 * i) as f64);
+            }
+            assert_eq!(eight(E::totals(each)), v.map(|i| 28.0 + 80.0 * i));
             let mut thrice = [[0.0; 3]; 8];
             E::store_rows(E::load(&v).thrice(), &mut thrice);
             assert_eq!(thrice, v.map(|x| [x; 3]));
@@ -693,6 +1331,32 @@ mod tests {
                 let want = order.map(|i| if i + k as f64 >= 8.0 { 10.0 + i } else { 0.0 });
                 assert_eq!(kept, want, "the last {k} pairs");
             }
+
+            let (p, q) = (v.map(|x| x + 20.0), v.map(|x| x + 40.0));
+            for a in 0..=8 {
+                for b in 0..=8 - a {
+                    // Safety: both arrays hold eight numbers.
+                    let joined = eight(unsafe { E::join(p.as_ptr(), a, q.as_ptr(), b) });
+                    let mut want = [0.0; 8];
+                    want[..a].copy_from_slice(&p[..a]);
+                    want[a..a + b].copy_from_slice(&q[..b]);
+                    assert_eq!(joined, want, "{a} and {b}");
+                }
+                for until in a..=8 {
+                    let (mut to, mut want) = (q, q);
+                    // Safety: the array holds eight numbers.
+                    unsafe { E::load(&p).store_lanes(to.as_mut_ptr(), a, until) };
+                    want[a..until].copy_from_slice(&p[a..until]);
+                    assert_eq!(to, want, "{a} to {until}");
+                }
+            }
+            #[repr(align(64))]
+            struct Line([f64; 8]);
+            let mut line = Line([0.0; 8]);
+            // Safety: the array holds eight numbers and starts at a multiple of 64.
+            unsafe { E::load(&p).stream(line.0.as_mut_ptr()) };
+            fence();
+            assert_eq!(line.0, p);
 
             let (p, _) = four.as_flattened().as_chunks::<4>();
             let p = [
@@ -733,6 +1397,132 @@ mod tests {
     #[test]
     fn shuffles_put_every_lane_in_its_place() {
         assert!(!on_every_isa(Shuffles).is_empty());
+    }
+
+    /// Some numbers, for the parts of a vector.
+    #[derive(Clone, Copy)]
+    struct Parts<'a>(&'a [f64]);
+
+    impl Job for Parts<'_> {
+        /// The numbers in a vector and in as many places, and the lanes that are not zero.
+        type Out = ([u64; 8], Vec<u64>, u32);
+        #[inline(always)]
+        fn run<E: Eight>(self) -> Self::Out {
+            let x = E::load_start(self.0);
+            let mut out = vec![7.0; self.0.len()];
+            x.store_start(&mut out);
+            let out = out.into_iter().map(f64::to_bits).collect();
+            (eight(x).map(f64::to_bits), out, x.live())
+        }
+    }
+
+    /// The first vector, which another function has read.
+    #[derive(Clone, Copy)]
+    struct Apart<'a>(&'a [f64]);
+
+    impl Job for Apart<'_> {
+        type Out = ([u64; 8], Vec<u64>, u32);
+        #[inline(always)]
+        fn run<E: Eight>(self) -> Self::Out {
+            E::apart(Parts(self.0))
+        }
+    }
+
+    /// Nothing is read or written past the end, which lies at the end of an allocation.
+    #[test]
+    fn parts_of_a_vector_end_with_zeros() {
+        let all = [
+            1.0,
+            f64::NAN,
+            -0.0,
+            f64::from_bits(1),
+            0.0,
+            -5.0,
+            f64::NEG_INFINITY,
+            -f64::MIN_POSITIVE,
+            3.0,
+            4.0,
+        ];
+        for first in 0..all.len() {
+            for end in first..=all.len() {
+                let some = all[first..end].to_vec();
+                let mut want = [0; 8];
+                let mut live = 0;
+                for (lane, x) in some.iter().take(8).enumerate() {
+                    want[lane] = x.to_bits();
+                    live |= u32::from(*x != 0.0) << lane;
+                }
+                let mut out = vec![7.0f64.to_bits(); some.len()];
+                let len = some.len().min(8);
+                out[..len].copy_from_slice(&want[..len]);
+                let want = (want, out, live);
+                for (isa, got) in on_every_isa(Parts(&some)) {
+                    assert_eq!(got, want, "{isa}, {some:?}");
+                }
+                for (isa, got) in on_every_isa(Apart(&some)) {
+                    assert_eq!(got, want, "{isa}, {some:?}");
+                }
+            }
+        }
+    }
+
+    /// The operations that only vectors of four lanes have.
+    #[derive(Clone, Copy)]
+    struct OfFour([[f64; 4]; 3]);
+
+    impl Job for OfFour {
+        type Out = ([[u64; 4]; 3], bool);
+        #[inline(always)]
+        fn run<E: Eight>(self) -> Self::Out {
+            let [a, b, c] = self.0;
+            let v = [E::Half::load(&a), E::Half::load(&b), E::Half::load(&c)];
+            let values = [v[0].min(v[1]), v[0].trunc(), v[2].where_less(v[0], v[1])];
+            let bits = |x: [f64; 4]| x.map(f64::to_bits);
+            let [p, q, r] = values;
+            (
+                [bits(p.array()), bits(q.array()), bits(r.array())],
+                E::Half::any_sign(v),
+            )
+        }
+    }
+
+    #[test]
+    fn four_lanes_compare_and_truncate() {
+        let numbers = [
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            1.5,
+            -2.5,
+            4_503_599_627_370_495.5,
+            -4_503_599_627_370_495.5,
+            4_503_599_627_370_497.0,
+            -1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for a in numbers {
+            for b in numbers {
+                for lane in 0..4 {
+                    // Three lanes stay the same.
+                    let mut v = [[3.25; 4], [2.0; 4], [7.0; 4]];
+                    (v[0][lane], v[1][lane]) = (a, b);
+                    let mut want = [[2.0_f64; 4], [3.0; 4], [0.0; 4]];
+                    want[0][lane] = if a < b { a } else { b };
+                    want[1][lane] = if a.is_nan() { a } else { a.trunc() };
+                    want[2][lane] = if a < b { 7.0 } else { 0.0 };
+                    let sign = a.is_sign_negative() || b.is_sign_negative();
+                    for (isa, got) in on_every_isa(OfFour(v)) {
+                        let want = want.map(|x| x.map(f64::to_bits));
+                        assert_eq!(got, (want, sign), "{isa}, {a:e} and {b:e} in lane {lane}");
+                    }
+                }
+            }
+        }
     }
 
     #[derive(Clone, Copy)]

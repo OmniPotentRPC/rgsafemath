@@ -64,6 +64,30 @@ pub(crate) fn exact_sum_of(terms: impl Iterator<Item = [f64; 3]>) -> f64 {
     exact_sum_scaled(terms, 0)
 }
 
+/// Exact single-rounded weighted inner product `sum_i a[i] * b[i] * weights[i]`.
+///
+/// Accumulates every triple product exactly into a fixed-width integer lattice
+/// regardless of exponent gaps, cancellation, or intermediate overflow/underflow,
+/// then rounds once to nearest-even binary64.
+///
+/// # Panics
+/// Panics if `a.len() != b.len()` or `a.len() != weights.len()`.
+#[must_use]
+pub fn exact_weighted_dot(a: &[f64], b: &[f64], weights: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len(), "exact_weighted_dot: slice lengths differ");
+    assert_eq!(
+        a.len(),
+        weights.len(),
+        "exact_weighted_dot: weights length differs"
+    );
+    exact_sum_of(
+        a.iter()
+            .zip(b.iter())
+            .zip(weights.iter())
+            .map(|((&x, &y), &w)| [x, y, w]),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

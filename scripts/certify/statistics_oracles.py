@@ -249,7 +249,7 @@ def gamma_inc_cases() -> Iterator[tuple[float, float]]:
 
     def placed(a: float, distance: float) -> tuple[float, float]:
         """`x` at a distance from the mean in standard deviations, taken for `ln x`."""
-        return a, a * math.exp(distance / math.sqrt(a))
+        return a, a * float(mp.exp(distance / math.sqrt(a)))
 
     grid = (1.0, 2.5, *neighbours(8.0)[:2], *neighbours(12.0)[:2], 100.0, 1e4, 1e8, 1e15, 1e60)
     distances = (-38.0, -20.0, -3.0, -0.1, 0.0, 0.5, 4.0, 25.0)

@@ -528,17 +528,17 @@ At workspace creation =RGSAFEMATH_MODULI= selects 8 through 24 moduli (default
 =RGSAFEMATH_CS_L2= defaults to 1 for Euclidean scaling.
 Use one workspace per concurrent caller.
 
-- =rgsafemath_gram_filter_v1= in =rgsafemath_gram.h= writes
-  a quiet NaN for each undecided entry and reports their count.
+- =rgsafemath_gram_filter_v1= in =rgsafemath_gram.h= writes a quiet NaN for each
+  undecided entry and reports their count.
   This count covers both triangles.
   A nonzero return code indicates an error.
 - =rgsafemath::certified_gram= in =rgsafemath_gram.hpp= completes those entries
   on the host with =ExactAccumulator<2>= and mirrors the lower triangle.
   The count still reports how many entries needed completion.
-- =rgsafemath::exact_gram_column= assigns one lower-triangular column
-  and its reflection to one worker.
-  For two rows of three coordinates the worker for column zero writes
-  entries (0, 0), (1, 0) and (0, 1).
+- =rgsafemath::exact_gram_column= assigns one lower-triangular column and its
+  reflection to one worker.
+  For two rows of three coordinates the worker for column zero writes entries
+  (0, 0), (1, 0) and (0, 1).
   The other worker writes (1, 1).
   A caller can change the number of workers without splitting a dot product.
 

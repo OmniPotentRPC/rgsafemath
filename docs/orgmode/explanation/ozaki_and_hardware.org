@@ -153,10 +153,10 @@ double from_residues(const int (&c)[24], int shift) {
 ** When a bound on the dot product saves work
 
 With all 24 moduli, let \(P\) be their product.
-The two plans in =range24.hpp= first recover a representative modulo
-\(P'=P/8\). They take the 24 centered residues in the original order.
-The odd channels are unchanged. Only five bits of the residue modulo
-256 enter the reduced calculation.
+The two plans in =range24.hpp= first recover a representative modulo \(P'=P/8\).
+They take the 24 centered residues in the original order.
+The odd channels are unchanged.
+Only five bits of the residue modulo 256 enter the reduced calculation.
 
 | Constructor | Terms in each 64-bit sum | Stored values |
 |-------------+--------------------------+---------------|
@@ -171,18 +171,22 @@ The sizes above count only the stored weights or entries.
 
 Use =recover_reduced(plan, c)= when \(|Z|<P/16\), or to obtain the
 representative in \((-P/16,P/16]\) itself.
-For example, suppose both scaled row norms are below \(2^{89}\) before
-rounding to integers. With at most 131071 components, rounding adds less
-than 182 to either norm. Hence \(|Z|<(2^{89}+182)^2<P/16\).
-This bound concerns the integer dot product. Input rounding can still
-change the answer for the original rows.
+For example, suppose both scaled row norms are below \(2^{89}\) before rounding
+to integers.
+With at most 131071 components, rounding adds less than 182 to either norm.
+Hence \(|Z|<(2^{89}+182)^2<P/16\).
+This bound concerns the integer dot product.
+Input rounding can still change the answer for the original rows.
 
 Use =recover(plan, c)= when the only bound is \(|Z|<P/2\).
-It checks the low byte of the reduced answer \(z\) against the first
-input residue. Since \(P'\) is 96 modulo 256, each of the eight candidates
-\(z+jP'\) has a distinct low byte. A difference of 96 selects \(j=1\).
+It checks the low byte of the reduced answer \(z\) against the first input
+residue.
+Since \(P'\) is 96 modulo 256, each of the eight candidates \(z+jP'\) has a
+distinct low byte.
+A difference of 96 selects \(j=1\).
 The following example supplies exactly the residues of \(P'\).
-The two reduced results are zero. Full recovery returns \(P'\).
+The two reduced results are zero.
+Full recovery returns \(P'\).
 
 #+BEGIN_SRC cpp
 #include "integrations/gpu_ozaki/range24.hpp"
@@ -222,27 +226,29 @@ The plan picks the twelve indices, so the caller need not reorder a buffer.
 =Linear101= uses 256, 243, 251, 241, 239, 233, 179, 163, 157, 151, 149 and 139.
 For every plan the constructor checks both digit errors.
 Divide =first_bound= and =second_bound= by =scale= to obtain the respective
-bounds in digit units. Both must be strictly below one half.
+bounds in digit units.
+Both must be strictly below one half.
 In the linear plans each term is a centered residue times a rounded weight.
 A table rounds the entire contribution once.
-The tables store one entry for each magnitude, including zero, and restore
-the sign on reading. The value at magnitude 128 is needed for the residue
--128 modulo 256.
+The tables store one entry for each magnitude, including zero, and restore the
+sign on reading.
+The value at magnitude 128 is needed for the residue -128 modulo 256.
 =Table96= uses three 32-bit words per entry, or 43296 bytes of entries.
 =Table98= uses four and takes 60384 bytes.
 These sizes exclude the offsets and plan metadata.
 
 Each sum uses the indicated number of fractional bits.
-The converter appends zeros at the low end of the two sums before calling
-the 112-bit digit arithmetic. This leaves their values unchanged.
+The converter appends zeros at the low end of the two sums before calling the
+112-bit digit arithmetic.
+This leaves their values unchanged.
 
 For a short test take \(t=2^{-88}\).
 The dot product of \((1,1,zt)\) and \((1,-1,t)\) is \(zt^2\).
-Scaling both inputs by \(2^{88}\) gives integer products
-\(2^{176},-2^{176},z\). The first two cancel in every channel.
-At \(z=5724142\) a single 192-bit fraction with nearest weights returns
-5724141 after integer rounding. At \(z=457950\) two 103-bit fractions
-split after the twelfth modulus return 457951.
+Scaling both inputs by \(2^{88}\) gives integer products \(2^{176},-2^{176},z\).
+The first two cancel in every channel.
+At \(z=5724142\) a single 192-bit fraction with nearest weights returns 5724141
+after integer rounding.
+At \(z=457950\) two 103-bit fractions split after the twelfth modulus return 457951.
 These errors change the final binary64 word.
 
 #+BEGIN_SRC cpp
@@ -268,8 +274,9 @@ void check_short_pairs() {
 ** Three sums at 24 moduli
 
 =triple24.hpp= recovers the full representative in \((-P/2,P/2]\).
-Use the same input as for two sums. The plan keeps the grouping of the
-moduli separate from the order of the 24 entries in the input array.
+Use the same input as for two sums.
+The plan keeps the grouping of the moduli separate from the order of the 24
+entries in the input array.
 
 | Method | Fractional bits | Terms per sum | Stored values | Bytes |
 |--------+-----------------+---------------+---------------+-------|
@@ -279,26 +286,28 @@ moduli separate from the order of the 24 entries in the input array.
 | =Table65= | 65 | 8, 16, 24 | 4883 entries | 43947 |
 
 Each value occupies one 64-bit word and one byte in separate arrays.
-The last column counts the payload. The plan also stores the radices,
-offsets and error bounds. Each table includes zero and reuses magnitudes
-for the two signs.
+The last column counts the payload.
+The plan also stores the radices, offsets and error bounds.
+Each table includes zero and reuses magnitudes for the two signs.
 
 =Linear72= and =Table67= use the given prefixes.
-=Table65= exchanges positions 3 and 13, counting from one, then takes
-every third modulus starting at positions 1, 2 and 3 in turn.
+=Table65= exchanges positions 3 and 13, counting from one, then takes every
+third modulus starting at positions 1, 2 and 3 in turn.
 =Linear70= splits the modulus 256 into factors 2, 64 and 2 in the three
-successive radices. The given centered residue modulo 256 supplies all
-three contributions. There is no extra matrix product.
+successive radices.
+The given centered residue modulo 256 supplies all three contributions.
+There is no extra matrix product.
 
 The constructor checks that twice each =bound[k]= is below =scale=.
-The ratio =bound[k] / scale= in real arithmetic bounds the error in
-digit \(k\), including the effect of the preceding fraction. The
-conversion aligns the fractions with the 112-bit digit arithmetic
-by a left shift. The extra low bits are zero.
+The ratio =bound[k] / scale= in real arithmetic bounds the error in digit \(k\),
+including the effect of the preceding fraction.
+The conversion aligns the fractions with the 112-bit digit arithmetic by a left
+shift.
+The extra low bits are zero.
 
-Here a two-term cancellation leaves \(z=962877930137\) in integer
-units. With the scaling of the preceding example, both narrower
-plans recover \(z2^{-176}\) exactly.
+Here a two-term cancellation leaves \(z=962877930137\) in integer units.
+With the scaling of the preceding example, both narrower plans recover
+\(z2^{-176}\) exactly.
 
 #+BEGIN_SRC cpp
 #include "integrations/gpu_ozaki/triple24.hpp"
@@ -359,16 +368,19 @@ These timings compare conversions with plans already built.
 
 ** Using a table in a device kernel
 
-Build the plan on the host. The four fixed table layouts in =lookup24.hpp=
-and the reduced table in =range24.hpp= own their entries in a vector.
-Allocate the same number of 64-bit entries on the device, then copy the
-contents of =plan.entries= to that allocation. Calling =view(plan, words)=
-on the host copies the indices, radices and range into a small object
-that holds the device pointer =words=. Pass this object by value to a
-kernel. The allocation must remain valid until the kernel finishes.
+Build the plan on the host.
+The four fixed table layouts in =lookup24.hpp= and the reduced table in
+=range24.hpp= own their entries in a vector.
+Allocate the same number of 64-bit entries on the device, then copy the contents
+of =plan.entries= to that allocation.
+Calling =view(plan, words)= on the host copies the indices, radices and range
+into a small object that holds the device pointer =words=.
+Pass this object by value to a kernel.
+The allocation must remain valid until the kernel finishes.
 
-The example reads a residue from each of 24 columns. Each thread
-returns three magnitude words and a sign. It checks the first byte.
+The example reads a residue from each of 24 columns.
+Each thread returns three magnitude words and a sign.
+It checks the first byte.
 
 #+BEGIN_SRC cuda
 #include "integrations/gpu_ozaki/range24.hpp"
@@ -385,9 +397,10 @@ __global__ void from_columns(rgsm::range24::TableView plan,
 #+END_SRC
 
 With a bound \(|Z|<P/16\) the same kernel can call =recover_reduced=.
-The linear plans from =rgsm::prefix64::make_plan24()= and
-=rgsm::range24::make_linear_plan()= contain their weights and can be
-copied directly. Use the table view for the matching layout.
+The linear plans from
+=rgsm::prefix64::make_plan24()= and =rgsm::range24::make_linear_plan()= contain
+their weights and can be copied directly.
+Use the table view for the matching layout.
 Each residue must be centered in \([-\lfloor m/2\rfloor,\lceil m/2\rceil)\).
 In particular, the residue 128 modulo 256 is passed as -128.
 
@@ -582,8 +595,7 @@ Neither test covers the other.
 - For \((K,1/16)\) and \((0,K+128)\), the finer input grid is exact.
   The leading byte of the second row loses the 128.
   The correction leaves the product undecided.
-- For \((K+256,3/64)\) and \((3\cdot2^{48},K)\), let \(Z\) be the
-  first product.
+- For \((K+256,3/64)\) and \((3\cdot2^{48},K)\), let \(Z\) be the first product.
   Its binary64 spacing is \(u=2^{56}\) and \(Z/u\) is odd.
   The exact answer before rounding is \(Z+3u/8\).
   The 16-modulus filter certifies \(Z\) without correction.
@@ -594,8 +606,8 @@ Neither test covers the other.
 =tests/gpr_gram.cpp= checks these three cases at every pair of consecutive
 widths from 15 through 24 moduli by changing the scale and the small entries.
 The test checks both triangles and the exact completion.
-For an application requiring correct rounding, use the filter and complete
-the undecided entries even when increasing the modulus count.
+For an application requiring correct rounding, use the filter and complete the
+undecided entries even when increasing the modulus count.
 
 ** Comparing covariance solves
 

@@ -664,18 +664,24 @@ static inline double hsum_sse8(__m128d l0, __m128d l1, __m128d l2, __m128d l3) n
 }
 
 static inline double sumsq_sse8(const double *x) noexcept {
-    const __m128d p0 = _mm_mul_pd(_mm_loadu_pd(x), _mm_loadu_pd(x));
-    const __m128d p1 = _mm_mul_pd(_mm_loadu_pd(x + 2), _mm_loadu_pd(x + 2));
-    const __m128d p2 = _mm_mul_pd(_mm_loadu_pd(x + 4), _mm_loadu_pd(x + 4));
-    const __m128d p3 = _mm_mul_pd(_mm_loadu_pd(x + 6), _mm_loadu_pd(x + 6));
+    __m128d p0 = _mm_mul_pd(_mm_loadu_pd(x), _mm_loadu_pd(x));
+    __m128d p1 = _mm_mul_pd(_mm_loadu_pd(x + 2), _mm_loadu_pd(x + 2));
+    __m128d p2 = _mm_mul_pd(_mm_loadu_pd(x + 4), _mm_loadu_pd(x + 4));
+    __m128d p3 = _mm_mul_pd(_mm_loadu_pd(x + 6), _mm_loadu_pd(x + 6));
+#if defined(__GNUC__) && defined(__x86_64__)
+    __asm__("" : "+x"(p0), "+x"(p1), "+x"(p2), "+x"(p3));
+#endif
     return hsum_sse8(p0, p1, p2, p3);
 }
 
 static inline double dot_sse8(const double *x, const double *y) noexcept {
-    const __m128d p0 = _mm_mul_pd(_mm_loadu_pd(x), _mm_loadu_pd(y));
-    const __m128d p1 = _mm_mul_pd(_mm_loadu_pd(x + 2), _mm_loadu_pd(y + 2));
-    const __m128d p2 = _mm_mul_pd(_mm_loadu_pd(x + 4), _mm_loadu_pd(y + 4));
-    const __m128d p3 = _mm_mul_pd(_mm_loadu_pd(x + 6), _mm_loadu_pd(y + 6));
+    __m128d p0 = _mm_mul_pd(_mm_loadu_pd(x), _mm_loadu_pd(y));
+    __m128d p1 = _mm_mul_pd(_mm_loadu_pd(x + 2), _mm_loadu_pd(y + 2));
+    __m128d p2 = _mm_mul_pd(_mm_loadu_pd(x + 4), _mm_loadu_pd(y + 4));
+    __m128d p3 = _mm_mul_pd(_mm_loadu_pd(x + 6), _mm_loadu_pd(y + 6));
+#if defined(__GNUC__) && defined(__x86_64__)
+    __asm__("" : "+x"(p0), "+x"(p1), "+x"(p2), "+x"(p3));
+#endif
     return hsum_sse8(p0, p1, p2, p3);
 }
 
@@ -684,16 +690,9 @@ static inline bool mag_in_dot_band(double maxv) noexcept {
                            maxv <= f64_from_bits(0x58f0000000000000ULL));
 }
 
-static inline bool norm_sum_in_window(double sum, std::size_t n) noexcept {
-    if (sum <= 0.0 || !f64_finite(sum) || sum > f64_from_bits(0x71f0000000000000ULL)) {
-        return false;
-    }
-    // `1 << 40` does not fit in a 32-bit `std::size_t`.
-    // The cap is a `std::uint64_t`.
-    const std::uint64_t wide = n;
-    const std::uint64_t cap = std::uint64_t{1} << 40;
-    const double scale = static_cast<double>(wide < cap ? wide : cap);
-    return sum >= scale * f64_from_bits(0x07b0000000000000ULL);
+static inline bool norm_sum_in_window(double sum, std::size_t) noexcept {
+    return sum >= f64_from_bits(0x0df0000000000000ULL) &&
+           sum <= f64_from_bits(0x71f0000000000000ULL);
 }
 
 static inline bool dot_sum_in_window(double sum) noexcept {
@@ -719,84 +718,52 @@ static inline double hsum512(__m512d v) noexcept {
     return _mm_cvtsd_f64(_mm_add_sd(s128, hi64));
 }
 
+static inline __m512d block8_prod_512(
+    const double *x, const double *y, std::size_t off, std::size_t n) noexcept {
+    const __m512d zero = _mm512_setzero_pd();
+    if (off >= n) {
+        return zero;
+    }
+    const std::size_t rem = n - off;
+    __m512d a;
+    __m512d b;
+    if (rem >= 8) {
+        a = _mm512_loadu_pd(x + off);
+        b = (y == x) ? a : _mm512_loadu_pd(y + off);
+    } else {
+        const __mmask8 mask = static_cast<__mmask8>((1u << rem) - 1u);
+        a = _mm512_maskz_loadu_pd(mask, x + off);
+        b = (y == x) ? a : _mm512_maskz_loadu_pd(mask, y + off);
+    }
+    __m512d p = _mm512_fmadd_pd(a, b, zero);
+#if defined(__GNUC__)
+    __asm__("" : "+v"(p));
+#endif
+    return p;
+}
+
 static inline double sumsq_fma512(const double *x, std::size_t n) noexcept {
-    // Lengths through 32 use one 8-wide accumulator.
-    __m512d s0 = _mm512_setzero_pd();
-    std::size_t i = 0;
-    while (i + 8 <= n) {
-        const __m512d a = _mm512_loadu_pd(x + i);
-        s0 = _mm512_fmadd_pd(a, a, s0);
-        i += 8;
-    }
-    double sum = hsum512(s0);
-    while (i < n) {
-        sum = __builtin_fma(x[i], x[i], sum);
-        i += 1;
-    }
-    return sum;
+    const __m512d s0 = block8_prod_512(x, x, 0, n);
+    const __m512d s1 = block8_prod_512(x, x, 8, n);
+    const __m512d s2 = block8_prod_512(x, x, 16, n);
+    const __m512d s3 = block8_prod_512(x, x, 24, n);
+    return hsum512(_mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3)));
 }
 
 static inline double dot_fma512(const double *x, const double *y, std::size_t n) noexcept {
-    // Lengths through 32 use one 8-wide accumulator.
-    __m512d s0 = _mm512_setzero_pd();
-    std::size_t i = 0;
-    while (i + 8 <= n) {
-        const __m512d a = _mm512_loadu_pd(x + i);
-        const __m512d b = _mm512_loadu_pd(y + i);
-        s0 = _mm512_fmadd_pd(a, b, s0);
-        i += 8;
-    }
-    double sum = hsum512(s0);
-    while (i < n) {
-        sum = __builtin_fma(x[i], y[i], sum);
-        i += 1;
-    }
-    return sum;
+    const __m512d s0 = block8_prod_512(x, y, 0, n);
+    const __m512d s1 = block8_prod_512(x, y, 8, n);
+    const __m512d s2 = block8_prod_512(x, y, 16, n);
+    const __m512d s3 = block8_prod_512(x, y, 24, n);
+    return hsum512(_mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3)));
 }
 #endif
 
-// Same FMA body the header uses when the translation unit enables AVX-512.
-// A baseline translation unit cannot compile it inline, so the attribute
-// puts the body in its own function. The caller selects it from the cache.
-// The caller only reaches these functions for lengths through 32.
 #if !defined(__AVX512F__) && defined(__GNUC__) && defined(__x86_64__)
 struct IsaLevel {
     bool avx512f;
     bool avx2_fma;
 };
-
-// At most seven scalar products remain after an 8-wide or 4-wide chunk.
-__attribute__((always_inline)) static inline double fma_tail(
-    double sum, const double *a, const double *b, std::size_t i, std::size_t n) noexcept {
-    if (i < n) {
-        sum = __builtin_fma(a[i], b[i], sum);
-        i += 1;
-    }
-    if (i < n) {
-        sum = __builtin_fma(a[i], b[i], sum);
-        i += 1;
-    }
-    if (i < n) {
-        sum = __builtin_fma(a[i], b[i], sum);
-        i += 1;
-    }
-    if (i < n) {
-        sum = __builtin_fma(a[i], b[i], sum);
-        i += 1;
-    }
-    if (i < n) {
-        sum = __builtin_fma(a[i], b[i], sum);
-        i += 1;
-    }
-    if (i < n) {
-        sum = __builtin_fma(a[i], b[i], sum);
-        i += 1;
-    }
-    if (i < n) {
-        sum = __builtin_fma(a[i], b[i], sum);
-    }
-    return sum;
-}
 
 static const IsaLevel &isa_level() noexcept {
     static const IsaLevel level = []() noexcept {
@@ -810,7 +777,6 @@ static const IsaLevel &isa_level() noexcept {
     return level;
 }
 
-// Stable after the first call. const lets a baseline loop hoist this read.
 __attribute__((const, noinline)) static int isa_avx512_cached() noexcept {
     return isa_level().avx512f ? 1 : 0;
 }
@@ -826,261 +792,113 @@ __attribute__((target("avx512f"))) static double hsum512_target(__m512d v) noexc
     return _mm_cvtsd_f64(_mm_add_sd(s128, hi64));
 }
 
+__attribute__((target("avx512f"))) static inline __m512d block8_prod_512_target(
+    const double *x, const double *y, std::size_t off, std::size_t n) noexcept {
+    const __m512d zero = _mm512_setzero_pd();
+    if (off >= n) {
+        return zero;
+    }
+    const std::size_t rem = n - off;
+    __m512d a;
+    __m512d b;
+    if (rem >= 8) {
+        a = _mm512_loadu_pd(x + off);
+        b = (y == x) ? a : _mm512_loadu_pd(y + off);
+    } else {
+        const __mmask8 mask = static_cast<__mmask8>((1u << rem) - 1u);
+        a = _mm512_maskz_loadu_pd(mask, x + off);
+        b = (y == x) ? a : _mm512_maskz_loadu_pd(mask, y + off);
+    }
+    __m512d p = _mm512_fmadd_pd(a, b, zero);
+    __asm__("" : "+v"(p));
+    return p;
+}
+
 __attribute__((target("avx512f"))) static double sumsq_fma512_target(
     const double *x, std::size_t n) noexcept {
-    __m512d s0 = _mm512_setzero_pd();
-    std::size_t i = 0;
-    while (i + 8 <= n) {
-        const __m512d a = _mm512_loadu_pd(x + i);
-        s0 = _mm512_fmadd_pd(a, a, s0);
-        i += 8;
-    }
-    return fma_tail(hsum512_target(s0), x, x, i, n);
+    const __m512d s0 = block8_prod_512_target(x, x, 0, n);
+    const __m512d s1 = block8_prod_512_target(x, x, 8, n);
+    const __m512d s2 = block8_prod_512_target(x, x, 16, n);
+    const __m512d s3 = block8_prod_512_target(x, x, 24, n);
+    return hsum512_target(_mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3)));
 }
 
 __attribute__((target("avx512f"))) static double dot_fma512_target(
     const double *x, const double *y, std::size_t n) noexcept {
-    __m512d s0 = _mm512_setzero_pd();
-    std::size_t i = 0;
-    while (i + 8 <= n) {
-        const __m512d a = _mm512_loadu_pd(x + i);
-        const __m512d b = _mm512_loadu_pd(y + i);
-        s0 = _mm512_fmadd_pd(a, b, s0);
-        i += 8;
-    }
-    return fma_tail(hsum512_target(s0), x, y, i, n);
+    const __m512d s0 = block8_prod_512_target(x, y, 0, n);
+    const __m512d s1 = block8_prod_512_target(x, y, 8, n);
+    const __m512d s2 = block8_prod_512_target(x, y, 16, n);
+    const __m512d s3 = block8_prod_512_target(x, y, 24, n);
+    return hsum512_target(_mm512_add_pd(_mm512_add_pd(s0, s1), _mm512_add_pd(s2, s3)));
 }
 
-
-// A baseline caller cannot inline a function marked target("avx512f").
-// Constant lengths 9 through 32 therefore carry the same one-accumulator
-// FMA body as ordinary instructions. The horizontal sum is the AVX-512
-// lane tree, then the scalar FMA tail in order. Other lengths use the
-// out-of-line target. The lengths share that instruction string.
-#define RG_FMA_HSUM \
-    "vextractf64x4 $1, %%zmm0, %%ymm1\n\t" \
-    "vaddpd %%ymm0, %%ymm1, %%ymm0\n\t" \
-    "vextractf128 $1, %%ymm0, %%xmm1\n\t" \
-    "vaddpd %%xmm1, %%xmm0, %%xmm0\n\t" \
-    "vunpckhpd %%xmm0, %%xmm0, %%xmm1\n\t" \
-    "vaddsd %%xmm1, %%xmm0, %%xmm0\n\t"
-#define RG_SQ_Z(off) \
-    "vmovupd " off "(%[x]), %%zmm1\n\t" \
-    "vfmadd231pd %%zmm1, %%zmm1, %%zmm0\n\t"
-#define RG_SQ_S(off) \
-    "vmovsd " off "(%[x]), %%xmm1\n\t" \
-    "vfmadd231sd %%xmm1, %%xmm1, %%xmm0\n\t"
-#define RG_DT_Z(off) \
-    "vmovupd " off "(%[x]), %%zmm1\n\t" \
-    "vfmadd231pd " off "(%[y]), %%zmm1, %%zmm0\n\t"
-#define RG_DT_S(off) \
-    "vmovsd " off "(%[y]), %%xmm1\n\t" \
-    "vfmadd231sd " off "(%[x]), %%xmm1, %%xmm0\n\t"
-#define RG_SQ_ASM(body) \
-    asm volatile( \
-        "vxorpd %%zmm0, %%zmm0, %%zmm0\n\t" \
-        body \
-        "vmovapd %%xmm0, %0\n\t" \
-        "vzeroupper\n\t" \
-        : "=Yz"(sum) \
-        : [x] "r"(x) \
-        : "zmm1", "memory"); \
-    return sum
-#define RG_DT_ASM(body) \
-    asm volatile( \
-        "vxorpd %%zmm0, %%zmm0, %%zmm0\n\t" \
-        body \
-        "vmovapd %%xmm0, %0\n\t" \
-        "vzeroupper\n\t" \
-        : "=Yz"(sum) \
-        : [x] "r"(x), [y] "r"(y) \
-        : "zmm1", "memory"); \
-    return sum
-
-__attribute__((always_inline)) static inline double sumsq_fma512_const(const double *x, std::size_t n) noexcept {
-    double sum;
-    switch (n) {
-    case 9:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64"));
-    case 10:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72"));
-    case 11:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72") RG_SQ_S("80"));
-    case 12:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72") RG_SQ_S("80") RG_SQ_S("88"));
-    case 13:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72") RG_SQ_S("80") RG_SQ_S("88") RG_SQ_S("96"));
-    case 14:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72") RG_SQ_S("80") RG_SQ_S("88") RG_SQ_S("96") RG_SQ_S("104"));
-    case 15:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_FMA_HSUM RG_SQ_S("64") RG_SQ_S("72") RG_SQ_S("80") RG_SQ_S("88") RG_SQ_S("96") RG_SQ_S("104") RG_SQ_S("112"));
-    case 16:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM);
-    case 17:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128"));
-    case 18:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136"));
-    case 19:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136") RG_SQ_S("144"));
-    case 20:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136") RG_SQ_S("144") RG_SQ_S("152"));
-    case 21:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136") RG_SQ_S("144") RG_SQ_S("152") RG_SQ_S("160"));
-    case 22:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136") RG_SQ_S("144") RG_SQ_S("152") RG_SQ_S("160") RG_SQ_S("168"));
-    case 23:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_FMA_HSUM RG_SQ_S("128") RG_SQ_S("136") RG_SQ_S("144") RG_SQ_S("152") RG_SQ_S("160") RG_SQ_S("168") RG_SQ_S("176"));
-    case 24:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM);
-    case 25:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192"));
-    case 26:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200"));
-    case 27:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200") RG_SQ_S("208"));
-    case 28:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200") RG_SQ_S("208") RG_SQ_S("216"));
-    case 29:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200") RG_SQ_S("208") RG_SQ_S("216") RG_SQ_S("224"));
-    case 30:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200") RG_SQ_S("208") RG_SQ_S("216") RG_SQ_S("224") RG_SQ_S("232"));
-    case 31:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_FMA_HSUM RG_SQ_S("192") RG_SQ_S("200") RG_SQ_S("208") RG_SQ_S("216") RG_SQ_S("224") RG_SQ_S("232") RG_SQ_S("240"));
-    case 32:
-        RG_SQ_ASM(RG_SQ_Z("0") RG_SQ_Z("64") RG_SQ_Z("128") RG_SQ_Z("192") RG_FMA_HSUM);
-    default:
-        return sumsq_fma512_target(x, n);
+__attribute__((target("avx2,fma"))) static inline __m256d load4_avx2_target(
+    const double *p, std::size_t rem) noexcept {
+    if (rem >= 4) {
+        return _mm256_loadu_pd(p);
     }
+    double buf[4] = {0.0, 0.0, 0.0, 0.0};
+    for (std::size_t i = 0; i < rem; ++i) {
+        buf[i] = p[i];
+    }
+    return _mm256_loadu_pd(buf);
 }
 
-__attribute__((always_inline)) static inline double dot_fma512_const(const double *x, const double *y, std::size_t n) noexcept {
-    double sum;
-    switch (n) {
-    case 9:
-        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64"));
-    case 10:
-        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72"));
-    case 11:
-        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72") RG_DT_S("80"));
-    case 12:
-        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72") RG_DT_S("80") RG_DT_S("88"));
-    case 13:
-        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72") RG_DT_S("80") RG_DT_S("88") RG_DT_S("96"));
-    case 14:
-        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72") RG_DT_S("80") RG_DT_S("88") RG_DT_S("96") RG_DT_S("104"));
-    case 15:
-        RG_DT_ASM(RG_DT_Z("0") RG_FMA_HSUM RG_DT_S("64") RG_DT_S("72") RG_DT_S("80") RG_DT_S("88") RG_DT_S("96") RG_DT_S("104") RG_DT_S("112"));
-    case 16:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM);
-    case 17:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128"));
-    case 18:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136"));
-    case 19:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136") RG_DT_S("144"));
-    case 20:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136") RG_DT_S("144") RG_DT_S("152"));
-    case 21:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136") RG_DT_S("144") RG_DT_S("152") RG_DT_S("160"));
-    case 22:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136") RG_DT_S("144") RG_DT_S("152") RG_DT_S("160") RG_DT_S("168"));
-    case 23:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_FMA_HSUM RG_DT_S("128") RG_DT_S("136") RG_DT_S("144") RG_DT_S("152") RG_DT_S("160") RG_DT_S("168") RG_DT_S("176"));
-    case 24:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM);
-    case 25:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192"));
-    case 26:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200"));
-    case 27:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200") RG_DT_S("208"));
-    case 28:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200") RG_DT_S("208") RG_DT_S("216"));
-    case 29:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200") RG_DT_S("208") RG_DT_S("216") RG_DT_S("224"));
-    case 30:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200") RG_DT_S("208") RG_DT_S("216") RG_DT_S("224") RG_DT_S("232"));
-    case 31:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_FMA_HSUM RG_DT_S("192") RG_DT_S("200") RG_DT_S("208") RG_DT_S("216") RG_DT_S("224") RG_DT_S("232") RG_DT_S("240"));
-    case 32:
-        RG_DT_ASM(RG_DT_Z("0") RG_DT_Z("64") RG_DT_Z("128") RG_DT_Z("192") RG_FMA_HSUM);
-    default:
-        return dot_fma512_target(x, y, n);
+__attribute__((target("avx2,fma"))) static inline void block8_prod_256_target(
+    const double *x, const double *y, std::size_t off, std::size_t n, __m256d &lo, __m256d &hi) noexcept {
+    const __m256d zero = _mm256_setzero_pd();
+    if (off >= n) {
+        lo = zero;
+        hi = zero;
+        return;
+    }
+    const std::size_t rem = n - off;
+    const __m256d al = load4_avx2_target(x + off, rem);
+    const __m256d bl = (y == x) ? al : load4_avx2_target(y + off, rem);
+    lo = _mm256_fmadd_pd(al, bl, zero);
+    __asm__("" : "+x"(lo));
+    if (rem > 4) {
+        const __m256d ah = load4_avx2_target(x + off + 4, rem - 4);
+        const __m256d bh = (y == x) ? ah : load4_avx2_target(y + off + 4, rem - 4);
+        hi = _mm256_fmadd_pd(ah, bh, zero);
+        __asm__("" : "+x"(hi));
+    } else {
+        hi = zero;
     }
 }
-
-#undef RG_DT_ASM
-#undef RG_SQ_ASM
-#undef RG_DT_S
-#undef RG_DT_Z
-#undef RG_SQ_S
-#undef RG_SQ_Z
-#undef RG_FMA_HSUM
 
 __attribute__((target("avx2,fma"))) static double sumsq_fma256_target(
     const double *x, std::size_t n) noexcept {
-    __m256d s0 = _mm256_setzero_pd();
-    __m256d s1 = _mm256_setzero_pd();
-    __m256d s2 = _mm256_setzero_pd();
-    __m256d s3 = _mm256_setzero_pd();
-    std::size_t i = 0;
-    while (i + 16 <= n) {
-        const __m256d a0 = _mm256_loadu_pd(x + i);
-        const __m256d a1 = _mm256_loadu_pd(x + i + 4);
-        const __m256d a2 = _mm256_loadu_pd(x + i + 8);
-        const __m256d a3 = _mm256_loadu_pd(x + i + 12);
-        s0 = _mm256_fmadd_pd(a0, a0, s0);
-        s1 = _mm256_fmadd_pd(a1, a1, s1);
-        s2 = _mm256_fmadd_pd(a2, a2, s2);
-        s3 = _mm256_fmadd_pd(a3, a3, s3);
-        i += 16;
-    }
-    while (i + 4 <= n) {
-        const __m256d a0 = _mm256_loadu_pd(x + i);
-        s0 = _mm256_fmadd_pd(a0, a0, s0);
-        i += 4;
-    }
-    s0 = _mm256_add_pd(s0, s1);
-    s2 = _mm256_add_pd(s2, s3);
-    const __m256d red = _mm256_add_pd(s0, s2);
-    const __m128d lo = _mm256_castpd256_pd128(red);
-    const __m128d hi = _mm256_extractf128_pd(red, 1);
-    const __m128d s128 = _mm_add_pd(lo, hi);
+    __m256d l0, h0, l1, h1, l2, h2, l3, h3;
+    block8_prod_256_target(x, x, 0, n, l0, h0);
+    block8_prod_256_target(x, x, 8, n, l1, h1);
+    block8_prod_256_target(x, x, 16, n, l2, h2);
+    block8_prod_256_target(x, x, 24, n, l3, h3);
+    const __m256d lo = _mm256_add_pd(_mm256_add_pd(l0, l1), _mm256_add_pd(l2, l3));
+    const __m256d hi = _mm256_add_pd(_mm256_add_pd(h0, h1), _mm256_add_pd(h2, h3));
+    const __m256d red = _mm256_add_pd(lo, hi);
+    const __m128d lo128 = _mm256_castpd256_pd128(red);
+    const __m128d hi128 = _mm256_extractf128_pd(red, 1);
+    const __m128d s128 = _mm_add_pd(lo128, hi128);
     const __m128d hi64 = _mm_unpackhi_pd(s128, s128);
-    return fma_tail(_mm_cvtsd_f64(_mm_add_sd(s128, hi64)), x, x, i, n);
+    return _mm_cvtsd_f64(_mm_add_sd(s128, hi64));
 }
 
 __attribute__((target("avx2,fma"))) static double dot_fma256_target(
     const double *x, const double *y, std::size_t n) noexcept {
-    __m256d s0 = _mm256_setzero_pd();
-    __m256d s1 = _mm256_setzero_pd();
-    __m256d s2 = _mm256_setzero_pd();
-    __m256d s3 = _mm256_setzero_pd();
-    std::size_t i = 0;
-    while (i + 16 <= n) {
-        const __m256d a0 = _mm256_loadu_pd(x + i);
-        const __m256d a1 = _mm256_loadu_pd(x + i + 4);
-        const __m256d a2 = _mm256_loadu_pd(x + i + 8);
-        const __m256d a3 = _mm256_loadu_pd(x + i + 12);
-        s0 = _mm256_fmadd_pd(a0, _mm256_loadu_pd(y + i), s0);
-        s1 = _mm256_fmadd_pd(a1, _mm256_loadu_pd(y + i + 4), s1);
-        s2 = _mm256_fmadd_pd(a2, _mm256_loadu_pd(y + i + 8), s2);
-        s3 = _mm256_fmadd_pd(a3, _mm256_loadu_pd(y + i + 12), s3);
-        i += 16;
-    }
-    while (i + 4 <= n) {
-        const __m256d a0 = _mm256_loadu_pd(x + i);
-        s0 = _mm256_fmadd_pd(a0, _mm256_loadu_pd(y + i), s0);
-        i += 4;
-    }
-    s0 = _mm256_add_pd(s0, s1);
-    s2 = _mm256_add_pd(s2, s3);
-    const __m256d red = _mm256_add_pd(s0, s2);
-    const __m128d lo = _mm256_castpd256_pd128(red);
-    const __m128d hi = _mm256_extractf128_pd(red, 1);
-    const __m128d s128 = _mm_add_pd(lo, hi);
+    __m256d l0, h0, l1, h1, l2, h2, l3, h3;
+    block8_prod_256_target(x, y, 0, n, l0, h0);
+    block8_prod_256_target(x, y, 8, n, l1, h1);
+    block8_prod_256_target(x, y, 16, n, l2, h2);
+    block8_prod_256_target(x, y, 24, n, l3, h3);
+    const __m256d lo = _mm256_add_pd(_mm256_add_pd(l0, l1), _mm256_add_pd(l2, l3));
+    const __m256d hi = _mm256_add_pd(_mm256_add_pd(h0, h1), _mm256_add_pd(h2, h3));
+    const __m256d red = _mm256_add_pd(lo, hi);
+    const __m128d lo128 = _mm256_castpd256_pd128(red);
+    const __m128d hi128 = _mm256_extractf128_pd(red, 1);
+    const __m128d s128 = _mm_add_pd(lo128, hi128);
     const __m128d hi64 = _mm_unpackhi_pd(s128, s128);
-    return fma_tail(_mm_cvtsd_f64(_mm_add_sd(s128, hi64)), x, y, i, n);
+    return _mm_cvtsd_f64(_mm_add_sd(s128, hi64));
 }
 #endif
 
@@ -1098,11 +916,15 @@ static inline bool norm2_plain_short(const double *x, std::size_t n, double &out
     }
     if (n < 8) {
         const double sum = (n == 3) ? sum3_sq(x) : left_prod(x, x, n);
-        // sum >= n * 2^-836 puts the largest magnitude at or above 2^-420.
-        // sum <= 2^800 keeps that magnitude at or below 2^400.
-        // That window implies mag_in_norm_band, so the plain root matches.
-        if (sum <= f64_from_bits(0x71f0000000000000ULL) &&
-            sum >= static_cast<double>(n) * f64_from_bits(0x0bb0000000000000ULL)) {
+        if (norm_sum_in_window(sum, n)) {
+            out = sqrt_plain(sum);
+            return true;
+        }
+        return false;
+    }
+    if (n == 8) {
+        const double sum = sumsq_sse8(x);
+        if (norm_sum_in_window(sum, n)) {
             out = sqrt_plain(sum);
             return true;
         }
@@ -1117,7 +939,7 @@ static inline bool norm2_plain_short(const double *x, std::size_t n, double &out
 #elif defined(__SSE2__) && defined(__GNUC__) && defined(__x86_64__)
     const IsaLevel &isa = isa_level();
     if (isa.avx512f) {
-        const double sum = (n == 8) ? sumsq_sse8(x) : sumsq_fma512_target(x, n);
+        const double sum = sumsq_fma512_target(x, n);
         if (norm_sum_in_window(sum, n)) {
             out = sqrt_plain(sum);
             return true;
@@ -1180,6 +1002,14 @@ static inline bool dot_plain_short(
         }
         return false;
     }
+    if (n == 8) {
+        const double sum = dot_sse8(x, y);
+        if (dot_sum_in_window(sum)) {
+            out = sum;
+            return true;
+        }
+        return false;
+    }
 #if defined(__AVX512F__)
     const double sum = dot_fma512(x, y, n);
     if (dot_sum_in_window(sum)) {
@@ -1189,7 +1019,7 @@ static inline bool dot_plain_short(
 #elif defined(__SSE2__) && defined(__GNUC__) && defined(__x86_64__)
     const IsaLevel &isa = isa_level();
     if (isa.avx512f) {
-        const double sum = (n == 8) ? dot_sse8(x, y) : dot_fma512_target(x, y, n);
+        const double sum = dot_fma512_target(x, y, n);
         if (dot_sum_in_window(sum)) {
             out = sum;
             return true;
@@ -1209,31 +1039,17 @@ static inline bool dot_plain_short(
 
 /// Optional plain dot. `dot2` stays the certified default.
 /// A constant length 3 returns the plain sum when the top bytes sit inside the band.
-/// Lengths below 8 run here when the translation unit has SSE2.
-/// Length 8 keeps the SSE tree only when the cached ISA check reports AVX-512.
-/// Lengths 9 through 32 use the FMA body on an AVX-512 translation unit,
-/// or when a cached ISA check selects that body.
-/// A constant length from 9 through 32 inlines that body on a baseline unit.
+/// Lengths up to 8 run here when the translation unit has SSE2.
+/// Lengths 9 through 32 use the 8-lane pairwise block tree on AVX-512 or AVX2+FMA.
 /// Internal linkage keeps each translation unit on the copy it compiled.
 #if defined(__GNUC__)
 __attribute__((always_inline))
 #endif
 static inline double dot_plain_simd(const double *x, const double *y, std::size_t n) noexcept {
 #if defined(__SSE2__) && defined(__GNUC__)
-    // A constant length 3 skips the short-dispatch compares.
-    // The top-byte test is the magnitude guard for ordinary inputs.
     if (__builtin_constant_p(n) && n == 3 && detail::f64_aligned(x) && detail::f64_aligned(y) &&
         detail::dot3_top_ok(x) && detail::dot3_top_ok(y)) {
         return detail::sum3_dot(x, y);
-    }
-#endif
-#if !defined(__AVX512F__) && defined(__GNUC__) && defined(__x86_64__) && defined(__SSE2__)
-    if (__builtin_constant_p(n) && n >= 9 && n <= 32 && detail::f64_aligned(x) &&
-        detail::f64_aligned(y) && detail::isa_avx512_cached()) {
-        const double sum = detail::dot_fma512_const(x, y, n);
-        if (detail::dot_sum_in_window(sum)) {
-            return sum;
-        }
     }
 #endif
 #if defined(__SSE2__)
@@ -2383,25 +2199,13 @@ static inline double blue_norm2(const double *x, std::size_t n) noexcept {
 }
 
 /// Optional plain norm. `blue_norm2` stays the certified default.
-/// Lengths below 8 run here when the translation unit has SSE2.
-/// Length 8 keeps the SSE tree only when the cached ISA check reports AVX-512.
-/// Lengths 9 through 32 use the FMA body on an AVX-512 translation unit,
-/// or when a cached ISA check selects that body.
-/// A constant length from 9 through 32 inlines that body on a baseline unit.
+/// Lengths up to 8 run here when the translation unit has SSE2.
+/// Lengths 9 through 32 use the 8-lane pairwise block tree on AVX-512 or AVX2+FMA.
 /// Internal linkage keeps each translation unit on the copy it compiled.
 #if defined(__GNUC__)
 __attribute__((always_inline))
 #endif
 static inline double norm2_plain(const double *x, std::size_t n) noexcept {
-#if !defined(__AVX512F__) && defined(__GNUC__) && defined(__x86_64__) && defined(__SSE2__)
-    if (__builtin_constant_p(n) && n >= 9 && n <= 32 && detail::f64_aligned(x) &&
-        detail::isa_avx512_cached()) {
-        const double sum = detail::sumsq_fma512_const(x, n);
-        if (detail::norm_sum_in_window(sum, n)) {
-            return detail::sqrt_plain(sum);
-        }
-    }
-#endif
 #if defined(__SSE2__)
     double out = 0.0;
     if (detail::norm2_plain_short(x, n, out)) {

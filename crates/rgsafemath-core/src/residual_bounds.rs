@@ -20,7 +20,7 @@ use crate::eft::fma_f64;
 use crate::elem::abs_f64;
 use crate::outward::{add_up, div_up, mul_up, sub_down, sub_up};
 
-const MAX_INNER_DIM: usize = 1usize << 32;
+const MAX_INNER_DIM: u64 = 1u64 << 32;
 const MAX_INVERSE_DIM: usize = 46_340;
 const SUBMIN: f64 = f64::from_bits(1);
 
@@ -66,7 +66,7 @@ pub struct InverseResidualBound {
 
 #[inline]
 fn gamma_sub(n: usize) -> Option<(f64, f64)> {
-    if n > MAX_INNER_DIM {
+    if (n as u64) > MAX_INNER_DIM {
         return None;
     }
     let u = 0.5 * f64::EPSILON;

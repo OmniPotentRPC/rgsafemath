@@ -15,13 +15,12 @@ fn main() -> io::Result<()> {
     };
     let mut input = Vec::new();
     io::stdin().read_to_end(&mut input)?;
-    if input.is_empty() || input.len() % 8 != 0 {
+    let (words, remainder) = input.as_chunks::<8>();
+    if words.is_empty() || !remainder.is_empty() {
         return Err(io::Error::other("expected whole binary64 values"));
     }
     let mut output = io::BufWriter::new(io::stdout().lock());
-    for chunk in input.chunks_exact(8) {
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(chunk);
+    for &bytes in words {
         let y = map(Interval::point(f64::from_le_bytes(bytes)));
         output.write_all(&y.lo.to_le_bytes())?;
         output.write_all(&y.hi.to_le_bytes())?;

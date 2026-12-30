@@ -154,6 +154,8 @@ rgsafemath_api_headers = files(
   'include/rgsafemath.hpp',
   'include/rgsafemath_solve.hpp',
   'include/rgsafemath_eigensystem.hpp',
+  'include/rgsafemath_gram.h',
+  'include/rgsafemath_gram.hpp',
 )
 rgsafemath_cpp_headers = rgsafemath_scalar_headers + rgsafemath_api_headers
 if do_install

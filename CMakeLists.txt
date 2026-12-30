@@ -344,6 +344,8 @@ install(FILES
   include/rgsafemath.hpp
   include/rgsafemath_solve.hpp
   include/rgsafemath_eigensystem.hpp
+  include/rgsafemath_gram.h
+  include/rgsafemath_gram.hpp
   include/rgsafemath_dlpack.h
   include/rgsafemath_eigen.hpp
   include/rgsafemath_mpi.h

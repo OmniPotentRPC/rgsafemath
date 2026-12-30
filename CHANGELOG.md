@@ -4,6 +4,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Install the training product declarations and the exact Gram column kernel. A host can now finish a filtered product or evaluate it in full with the same rounding and ownership of symmetric entries.
+
 ## [0.20.4] - 2026-12-30
 
 ### Fixed

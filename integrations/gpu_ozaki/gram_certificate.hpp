@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Outward integer bounds for a Gram product computed on a dyadic grid.
 #pragma once
+#include "../../include/rgsafemath_gram.h"
 #include "q112_recovery.hpp"
 
 #include <algorithm>
@@ -54,7 +55,7 @@ inline int8_t byte(double v) {
 // or involve a zero. Reject rows for which scaling loses information.
 inline Row prepare(const double *x, std::int64_t stride, int n, int shift,
                    const q112::Plan &plan, int8_t *u, int8_t *v) {
-  if (n < 1 || n > 131068 || shift < -2048 || shift > 2048)
+  if (n < 1 || n > RGSAFEMATH_GRAM_MAX_K || shift < -2048 || shift > 2048)
     return {};
   double peak = 0;
   for (int j = 0; j < n; ++j) {

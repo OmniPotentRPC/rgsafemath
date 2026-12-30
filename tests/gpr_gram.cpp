@@ -13,14 +13,6 @@
 #include <string>
 #include <vector>
 
-extern "C" void *gpr_training_product_create_v1(char *, size_t);
-extern "C" void gpr_training_product_destroy_v1(void *);
-extern "C" int gpr_training_product_gemm_v1(void *, int, int, int64_t, int64_t,
-                                            int64_t, double, const double *,
-                                            int64_t, const double *, int64_t,
-                                            double, double *, int64_t, char *,
-                                            size_t);
-
 namespace {
 constexpr double pad = -0x1.1d9p-33;
 constexpr int n = 32, ld = n + 3, pitch = n + 4;
@@ -230,6 +222,31 @@ void boundary(void *handle) {
   }
 }
 
+void columns() {
+  static_assert(RGSAFEMATH_GRAM_MAX_K == 131068);
+  constexpr int rows = 2, stride = 3;
+  const double tiny = 0x1p-59;
+  const double x[] = {1, 1, pad, 1, -1, pad, tiny, tiny, pad};
+  double g[] = {pad, pad, pad, pad, pad, pad};
+  auto column = [&](int j, bool filtered) {
+    rgsafemath::exact_gram_column(rows, 3, x, stride, g, stride, j, filtered);
+  };
+  column(1, false);
+  require(same(g[4], 2) && same(g[0], pad) && same(g[1], pad) && same(g[3], pad),
+          "column ownership");
+  column(0, false);
+  require(same(g[0], 2) && same(g[1], 0x1p-118) && same(g[3], g[1]),
+          "unfiltered cancellation");
+  for (int missing : {1, 3}) {
+    g[0] = -0.0;
+    g[missing] = std::numeric_limits<double>::quiet_NaN();
+    column(0, true);
+    require(same(g[0], -0.0) && same(g[1], 0x1p-118) && same(g[3], g[1]),
+            "completion preserves certified words and fills either triangle");
+    require(same(g[2], pad) && same(g[5], pad), "padding changed");
+  }
+}
+
 void invalid(void *handle) {
   double x = 1, g = pad;
   uint64_t count = 0;
@@ -248,6 +265,7 @@ void invalid(void *handle) {
 } // namespace
 
 int main() {
+  columns();
   Counts stats;
   for (int s : {8, 14, 15, 16, 17, 24})
     for (int l2 : {0, 1}) {

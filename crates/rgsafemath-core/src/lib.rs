@@ -73,6 +73,8 @@ pub mod ozaki;
 pub mod power;
 pub mod repro;
 pub mod residual_bounds;
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod residue_u8;
 mod scan;
 mod shared;
 mod short_rows;

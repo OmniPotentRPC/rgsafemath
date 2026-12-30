@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Link a static archive and a second Rust archive into one shared library."""
 
+from __future__ import annotations
+
 import os
 import subprocess
 import sys

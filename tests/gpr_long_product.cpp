@@ -1,21 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Compare long training products with a dyadic reference. The factors
 // produce many centered byte residues of magnitude 125 modulo 251.
+#include "rgsafemath_gram.h"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <vector>
-
-extern "C" {
-void *gpr_training_product_create_v1(char *, size_t);
-void gpr_training_product_destroy_v1(void *);
-int gpr_training_product_gemm_v1(void *, int, int, int64_t, int64_t, int64_t,
-                                 double, const double *, int64_t,
-                                 const double *, int64_t, double, double *,
-                                 int64_t, char *, size_t);
-}
 
 namespace {
 int check_length(void *handle, int k, int ta, int tb) {

@@ -36,6 +36,8 @@ asset = [
     { from = "../../include/rgsafemath_version.h", to = "" },
     { from = "../../include/rgsafemath.hpp", to = "" },
     { from = "../../include/rgsafemath_exact.hpp", to = "" },
+    { from = "../../include/rgsafemath_gram.h", to = "" },
+    { from = "../../include/rgsafemath_gram.hpp", to = "" },
     { from = "../../include/rgsafemath_log.hpp", to = "" },
     { from = "../../include/rgsafemath_scalar.hpp", to = "" },
     { from = "../../include/rgsafemath_solve.hpp", to = "" },

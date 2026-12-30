@@ -2251,7 +2251,8 @@ unsafe fn axpy_sum2_scalar_fma(s: &mut [f64], c: &mut [f64], col: &[f64], x_val:
 #[target_feature(enable = "neon")]
 unsafe fn axpy_sum2_neon(s: &mut [f64], c: &mut [f64], col: &[f64], x_val: f64) {
     use core::arch::aarch64::{
-        vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vnegq_f64, vst1q_f64, vsubq_f64,
+        vaddq_f64, vdupq_n_f64, vfmaq_f64, vgetq_lane_f64, vld1q_f64, vmulq_f64, vnegq_f64,
+        vst1q_f64, vsubq_f64,
     };
     let n = s.len();
     let ps = s.as_mut_ptr();
@@ -2277,13 +2278,14 @@ unsafe fn axpy_sum2_neon(s: &mut [f64], c: &mut [f64], col: &[f64], x_val: f64) 
     if i < n {
         let a = col[i];
         let h = a * x_val;
-        let r = a.mul_add(x_val, -h);
+        let r = vgetq_lane_f64(vfmaq_f64(vnegq_f64(vdupq_n_f64(h)), vdupq_n_f64(a), xv), 0);
         let (t, q) = two_sum(s[i], h);
         s[i] = t;
         c[i] += q + r;
     }
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 #[inline]
 fn axpy_sum2_scalar(s: &mut [f64], c: &mut [f64], col: &[f64], x_val: f64) {
     for ((si, ci), &ai) in s.iter_mut().zip(c.iter_mut()).zip(col.iter()) {
@@ -2437,7 +2439,8 @@ unsafe fn axpy_sum2_4_avx2_fma(
 #[target_feature(enable = "neon")]
 unsafe fn axpy_sum2_4_neon(s: [&mut [f64]; 4], c: [&mut [f64]; 4], col: &[f64], scales: [f64; 4]) {
     use core::arch::aarch64::{
-        vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vnegq_f64, vst1q_f64, vsubq_f64,
+        vaddq_f64, vdupq_n_f64, vfmaq_f64, vgetq_lane_f64, vld1q_f64, vmulq_f64, vnegq_f64,
+        vst1q_f64, vsubq_f64,
     };
     let n = col.len();
     let pa = col.as_ptr();
@@ -2481,11 +2484,12 @@ unsafe fn axpy_sum2_4_neon(s: [&mut [f64]; 4], c: [&mut [f64]; 4], col: &[f64], 
     }
     if i < n {
         let a = col[i];
+        let av = vdupq_n_f64(a);
         for r in 0..4 {
             unsafe {
                 let si = *ps[r].add(i);
                 let h = a * scales[r];
-                let err = a.mul_add(scales[r], -h);
+                let err = vgetq_lane_f64(vfmaq_f64(vnegq_f64(vdupq_n_f64(h)), av, xv[r]), 0);
                 let (t, q) = two_sum(si, h);
                 *ps[r].add(i) = t;
                 *pc[r].add(i) += q + err;
@@ -2533,7 +2537,6 @@ pub(crate) fn add_scaled_sum2_4(
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         unsafe { axpy_sum2_4_neon(s, c, col, scales) };
-        return;
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
@@ -2668,7 +2671,6 @@ pub fn add_slice_sum2(s: &mut [f64], c: &mut [f64], a: &[f64]) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         unsafe { add_slice_sum2_neon(s, c, a) };
-        return;
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     for ((si, ci), &ai) in s.iter_mut().zip(c.iter_mut()).zip(a.iter()) {
@@ -2707,7 +2709,6 @@ pub fn add_scaled_sum2(s: &mut [f64], c: &mut [f64], a: &[f64], scale: f64) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         unsafe { axpy_sum2_neon(s, c, a, scale) };
-        return;
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if s.len() >= 2 && crate::wasm_select::on(crate::wasm_select::GEMV) {
@@ -2765,7 +2766,6 @@ pub fn gemv_sum2_colmajor(s: &mut [f64], c: &mut [f64], a: &[f64], lda: usize, x
         for (col, xt) in columns {
             unsafe { axpy_sum2_neon(s, c, col, xt) };
         }
-        return;
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if rows >= 2 && crate::wasm_select::on(crate::wasm_select::GEMV) {

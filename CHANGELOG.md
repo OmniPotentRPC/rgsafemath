@@ -4,6 +4,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Replaced `f64::mul_add` calls in the AArch64 single instruction, multiple data (SIMD) tail paths (`crates/rgsafemath-core/src/eft.rs`) with `vfmaq_f64` so `rgsafemath-core` builds under `--no-default-features` on AArch64 targets, and cleared AArch64 Clippy lints in `eft.rs`, `lanes/packed.rs`, and `binary128/simd_neon.rs`.
+- Added `log2_certified` and `log10_certified` to `scripts/pyodide_entries.py` so the Pyodide wheel check covers every symbol exported by `rgsafemath`.
+
 ## [0.20.1] - 2026-12-29
 
 ### Changed

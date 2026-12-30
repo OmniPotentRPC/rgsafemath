@@ -4,7 +4,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
-## [0.20.4] - 2026-12-29
+## [0.20.4] - 2026-12-30
 
 ### Fixed
 - Isolated per-variant lane calls in `crates/rgsafemath-core/src/exact/certified/narrow.rs` and marked fallback and AArch64 packed dispatch helpers `#[inline(never)]` in `crates/rgsafemath-core/src/lanes/packed.rs` so unoptimized debug builds keep narrow certified single instruction, multiple data (SIMD) frames within a 2-mebibyte default test thread stack, with a regression test in `crates/rgsafemath-core/src/ozaki.rs`.

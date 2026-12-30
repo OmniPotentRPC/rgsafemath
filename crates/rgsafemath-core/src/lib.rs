@@ -18,8 +18,15 @@
 //! They leave that environment as it is. All other functions need the default one.
 
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(
+    all(target_arch = "nvptx64", feature = "nvptx-kernel"),
+    feature(abi_ptx, stdarch_nvptx)
+)]
 
 extern crate alloc;
+
+#[cfg(all(target_arch = "nvptx64", feature = "nvptx-kernel"))]
+mod device;
 
 #[cfg(feature = "std")]
 mod parallel;

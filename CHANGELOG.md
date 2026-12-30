@@ -8,6 +8,13 @@ All notable changes to `rgsafemath` will be documented in this file.
 - `mean2` and `mean2_by` divide the pair of `sum2` by the count and round once, and `sum2_acc` returns that pair. `sum2_rows`, `mean2_rows`, `repro_dot_rows`, `log_sum_exp_rows` and `log_softmax_rows` reduce every row of a matrix with the bits of the vector function.
 - The `sigmoid` module adds `sigmoid_certified`, `log_sigmoid_certified` and their slices for `f64` and `f32`. They keep their relative precision in both tails, within `0.502 ULP`. `log1mexp_slice` returns the bits of `log1mexp` for every element.
 - C and C++ have the means, the rows and the logistic functions. Python has them for arrays, and `dlpack_sum2`, `dlpack_dot2`, `dlpack_repro_sum` and `dlpack_repro_dot` accept strided tensors.
+- `torch_ops` adds `mean2`, `mean2_by`, `mean2_dim`, `sum2_dim`, `dot2_dim`, `log_sum_exp_dim`, `log_softmax_dim`, `broadcast_dim`, `log1mexp`, `sigmoid`, `log_sigmoid` and `repro_dot_rows`. They call the kernels of the NumPy functions, also in Pyodide.
+- `hessian`, `jacrev(jacrev(op))`, `jacfwd(jacfwd(op))` and a backward through `torch.func.grad(op)` return the derivative. They raised an error.
+- `rgsafemath_cuda_rows.hpp` launches the Rust kernels of the means and the rows on CUDA, from the PTX that `scripts/native_build.py` writes.
+- `scripts/build_stable_torch.py` accepts the headers of PyTorch 2.15, also from conda-forge.
+
+### Fixed
+- With the stable library, a PyTorch operator raises `TypeError` for a wrapper subclass without storage also under `grad`, `vmap`, `jvp` and `torch.compile`. The process could crash there.
 
 ## [0.23.0] - 2026-12-30
 

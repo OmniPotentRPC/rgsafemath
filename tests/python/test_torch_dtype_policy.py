@@ -12,14 +12,36 @@ from rgsafemath.torch_contract import DTYPE_POLICY, DeviceContractError
 def test_policy_table_matches_the_split() -> None:
     wide = {
         "sum2",
+        "sum2_dim",
+        "mean2",
+        "mean2_dim",
+        "mean2_by",
         "repro_sum",
         "dot2",
+        "dot2_dim",
         "repro_dot",
         "log_sum_exp",
+        "log_sum_exp_dim",
+        "log_softmax_dim",
+        "log1mexp",
         "ozaki2_matmul",
         "gemm_exact_residual",
     }
-    cuda_kernels = {"sum2", "repro_sum", "dot2", "repro_dot", "erfcx", "erfcx_deriv"}
+    cuda_kernels = {
+        "sum2",
+        "sum2_dim",
+        "mean2",
+        "mean2_dim",
+        "mean2_by",
+        "repro_sum",
+        "dot2",
+        "dot2_dim",
+        "repro_dot",
+        "log_sum_exp_dim",
+        "log_softmax_dim",
+        "erfcx",
+        "erfcx_deriv",
+    }
     for name, policy in DTYPE_POLICY.items():
         assert policy["compute"] == "float64"
         assert policy["cuda"] == ("float64_only" if name in cuda_kernels else "cpu_only")
@@ -34,6 +56,8 @@ def test_policy_table_matches_the_split() -> None:
         "erfcx_deriv",
         "lambert_w0",
         "log_sum_exp",
+        "log_sigmoid",
+        "sigmoid",
         "ozaki2_matmul",
         "gemm_exact_residual",
     ):

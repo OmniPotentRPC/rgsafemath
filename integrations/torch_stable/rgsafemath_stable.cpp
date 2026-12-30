@@ -2,15 +2,20 @@
 /*
  * LibTorch stable-ABI kernels for rgsafemath::*.
  *
- * Checked against the PyTorch 2.16.0 headers (torch/csrc/stable/library.h,
+ * Checked against the PyTorch 2.15.0 and 2.16.0 headers (torch/csrc/stable/library.h,
  * ops.h, tensor_struct.h, macros.h, torch/headeronly/core/enum_tag.h,
  * torch/csrc/inductor/aoti_torch/c/shim.h):
  *   STABLE_TORCH_LIBRARY / STABLE_TORCH_LIBRARY_IMPL / TORCH_BOX
  *   StableLibrary::def(schema, std::vector<at::Tag>) -> torch_library_def_with_tags
- *   StableLibrary::impl -> torch_library_impl_v2 when TORCH_FEATURE_VERSION >= 2.16
- *   torch::stable::{empty_like,contiguous,new_empty}
- *   Tensor::{numel,dim,size,scalar_type,is_cpu,is_cuda,is_conj,is_neg,
- *            get_device_index,const_data_ptr,mutable_data_ptr}
+ *   StableLibrary::impl -> torch_library_impl_v2 when TORCH_FEATURE_VERSION >= 2.16,
+ *   torch_library_impl on 2.15
+ *   torch::stable::{empty_like,contiguous,new_empty,new_zeros,to}
+ *   call_dispatcher from 2.16 and torch_call_dispatcher on 2.15, for
+ *   aten::_is_zerotensor
+ *   Tensor::{numel,dim,size,scalar_type,is_cpu,is_cuda,
+ *            get_device_index,const_data_ptr,mutable_data_ptr,
+ *            storage_offset,element_size}
+ *   Tensor::{is_conj,is_neg} from 2.16
  *   STD_TORCH_CHECK, STABLE_TORCH_ERROR_CODE_CHECK
  *   aoti_torch_get_current_cuda_stream (libtorch_cuda.so, not libtorch_cpu.so)
  *
@@ -36,13 +41,15 @@ extern "C" AOTITorchError aoti_torch_get_current_cuda_stream(
     void** ret_stream);
 #endif
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 static_assert(
-    TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0,
-    "rgsafemath stable kernels require PyTorch 2.16 headers");
+    TORCH_FEATURE_VERSION >= TORCH_VERSION_2_15_0,
+    "rgsafemath stable kernels require PyTorch 2.15 headers or later");
 
 namespace rgsm_stable {
 namespace {
@@ -53,6 +60,15 @@ using torch::stable::Tensor;
 size_t as_size(int64_t n, const char* what) {
   STD_TORCH_CHECK(n >= 0, what, " is negative");
   return static_cast<size_t>(n);
+}
+
+std::vector<int64_t> tensor_sizes(const Tensor& t) {
+  std::vector<int64_t> sizes;
+  sizes.reserve(static_cast<size_t>(t.dim()));
+  for (int64_t i = 0; i < t.dim(); ++i) {
+    sizes.push_back(t.size(i));
+  }
+  return sizes;
 }
 
 size_t count_of(const Tensor& t) {
@@ -72,13 +88,46 @@ void check_aligned(const void* ptr, int64_t n, size_t align, const char* what) {
   STD_TORCH_CHECK(addr % align == 0, what, " is not aligned to ", align, " bytes");
 }
 
+bool is_zero_tensor(const Tensor& t) {
+  std::array<StableIValue, 1> stack{torch::stable::detail::from(t)};
+#if defined(TORCH_VERSION_2_16_0) && TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::_is_zerotensor", "", stack.data()));
+#else
+  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
+      "aten::_is_zerotensor", "", stack.data(), TORCH_ABI_VERSION));
+#endif
+  return torch::stable::detail::to<bool>(stack[0]);
+}
+
+// Dense zeros for a ZeroTensor, and every other tensor as it is. PyTorch passes
+// dense zeros for a plain ZeroTensor, but not for one inside of a DTensor or of a
+// subclass that unwraps. A wrapper subclass has no storage and is rejected. A
+// view of either can have an offset, and its data pointer is then the byte
+// offset from null.
+Tensor with_storage(const Tensor& t, const char* op) {
+  const auto data = reinterpret_cast<std::uintptr_t>(t.const_data_ptr());
+  const auto offset = static_cast<std::uintptr_t>(t.storage_offset());
+  if (t.numel() == 0 || data != offset * static_cast<std::uintptr_t>(t.element_size())) {
+    return t;
+  }
+  STD_TORCH_CHECK(is_zero_tensor(t), "rgsafemath::", op, " has a null data pointer");
+  return torch::stable::new_zeros(t, tensor_sizes(t));
+}
+
 Tensor prepared(const Tensor& t, const char* op) {
-  Tensor out = torch::stable::contiguous(t);
+  Tensor out = torch::stable::contiguous(with_storage(t, op));
+// The 2.15 headers do not define TORCH_VERSION_2_16_0 and have no is_conj or
+// is_neg. The dispatcher resolves both bits before it calls a CPU kernel.
+#if defined(TORCH_VERSION_2_16_0) && TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
   STD_TORCH_CHECK(
       !out.is_conj() && !out.is_neg(),
       "rgsafemath::",
       op,
       " does not accept conjugated or negated tensors");
+#else
+  static_cast<void>(op);
+#endif
   return out;
 }
 
@@ -126,6 +175,92 @@ Tensor cpu_scalar(const Tensor& like, double value) {
   STD_TORCH_CHECK(out.is_cpu(), "rgsafemath scalar output is not a CPU tensor");
   *static_cast<double*>(out.mutable_data_ptr()) = value;
   return out;
+}
+
+// The cast a trace makes in place of ``Tensor.to``. Inductor fuses ``to`` into a
+// vectorized load, and that load faults on a ZeroTensor. The fake declares a new
+// contiguous result, so a transposed input is copied into one.
+Tensor as_float64_cpu(const Tensor& x) {
+  return torch::stable::to(
+      with_storage(x, "as_float64"),
+      ScalarType::Double,
+      std::nullopt,
+      std::nullopt,
+      std::nullopt,
+      false,
+      true,
+      torch::headeronly::MemoryFormat::Contiguous);
+}
+
+int64_t normalize_dim(int64_t dim, int64_t rank, const char* op) {
+  if (dim < 0) {
+    dim += rank;
+  }
+  STD_TORCH_CHECK(
+      rank > 0 && dim >= 0 && dim < rank,
+      "rgsafemath::",
+      op,
+      " dim is out of range");
+  return dim;
+}
+
+std::vector<int64_t> move_last(int64_t rank, int64_t dim) {
+  std::vector<int64_t> order;
+  order.reserve(static_cast<size_t>(rank));
+  for (int64_t i = 0; i < rank; ++i) {
+    if (i != dim) {
+      order.push_back(i);
+    }
+  }
+  order.push_back(dim);
+  return order;
+}
+
+std::vector<int64_t> restore_last(int64_t rank, int64_t dim) {
+  std::vector<int64_t> order;
+  order.reserve(static_cast<size_t>(rank));
+  int64_t src = 0;
+  for (int64_t i = 0; i < rank; ++i) {
+    if (i == dim) {
+      order.push_back(rank - 1);
+    } else {
+      order.push_back(src++);
+    }
+  }
+  return order;
+}
+
+std::vector<int64_t> reduced_sizes(const Tensor& t, int64_t dim, bool keepdim) {
+  std::vector<int64_t> sizes;
+  for (int64_t i = 0; i < t.dim(); ++i) {
+    if (i == dim) {
+      if (keepdim) {
+        sizes.push_back(1);
+      }
+    } else {
+      sizes.push_back(t.size(i));
+    }
+  }
+  return sizes;
+}
+
+int64_t leading_rows(const Tensor& t, int64_t dim) {
+  int64_t rows = 1;
+  for (int64_t i = 0; i < t.dim(); ++i) {
+    if (i == dim) {
+      continue;
+    }
+    const int64_t size = t.size(i);
+    STD_TORCH_CHECK(
+        size == 0 || rows <= std::numeric_limits<int64_t>::max() / size,
+        "rgsafemath shape overflows int64");
+    rows *= size;
+  }
+  return rows;
+}
+
+Tensor moved_last(const Tensor& t, int64_t dim, const char* op) {
+  return prepared(torch::stable::permute(t, move_last(t.dim(), dim)), op);
 }
 
 Tensor matrix_out(const Tensor& like, int64_t rows, int64_t cols) {
@@ -306,6 +441,107 @@ Tensor gemm_exact_residual_cpu(const Tensor& a, const Tensor& b, const Tensor& c
   return out;
 }
 
+Tensor reduce_rows(
+    const Tensor& origin,
+    int64_t dim,
+    bool keepdim,
+    const char* op,
+    int32_t (*fn)(const double*, size_t, size_t, double*)) {
+  Tensor ready = moved_last(origin, dim, op);
+  require_f64(ready, op);
+  const int64_t width = ready.size(ready.dim() - 1);
+  const int64_t rows = leading_rows(ready, ready.dim() - 1);
+  Tensor flat = torch::stable::new_empty(
+      ready, std::vector<int64_t>{rows}, ScalarType::Double);
+  const double* src = nullptr;
+  if (width != 0 && ready.numel() != 0) {
+    src = f64_in(ready, op);
+  }
+  double* dst = rows == 0 ? nullptr : f64_out(flat, op);
+  check_status(fn(src, as_size(rows, "rows"), as_size(width, "width"), dst), op);
+  return torch::stable::reshape(flat, reduced_sizes(origin, dim, keepdim));
+}
+
+Tensor sum2_dim_cpu(const Tensor& x, int64_t dim, bool keepdim) {
+  STD_TORCH_CHECK(x.is_cpu(), "rgsafemath::sum2_dim CPU kernel expected a CPU tensor");
+  dim = normalize_dim(dim, x.dim(), "sum2_dim");
+  return reduce_rows(x, dim, keepdim, "sum2_dim", rgsafemath_sum2_rows);
+}
+
+Tensor mean2_dim_cpu(const Tensor& x, int64_t dim, bool keepdim) {
+  STD_TORCH_CHECK(x.is_cpu(), "rgsafemath::mean2_dim CPU kernel expected a CPU tensor");
+  dim = normalize_dim(dim, x.dim(), "mean2_dim");
+  return reduce_rows(x, dim, keepdim, "mean2_dim", rgsafemath_mean2_rows);
+}
+
+Tensor mean2_by_cpu(const Tensor& x, const Tensor& count) {
+  STD_TORCH_CHECK(
+      x.is_cpu() && count.is_cpu(), "rgsafemath::mean2_by CPU kernel expected CPU tensors");
+  STD_TORCH_CHECK(count.dim() == 0, "rgsafemath::mean2_by count must be a scalar");
+  Tensor counted = prepared(count, "mean2_by");
+  require_f64(counted, "mean2_by");
+  const double divisor = *f64_in(counted, "mean2_by");
+  Tensor xc = prepared(x, "mean2_by");
+  require_f64(xc, "mean2_by");
+  const double* src = xc.numel() == 0 ? nullptr : f64_in(xc, "mean2_by");
+  return cpu_scalar(xc, rgsafemath_mean2_by(src, count_of(xc), divisor));
+}
+
+Tensor log_sum_exp_dim_cpu(const Tensor& x, int64_t dim, bool keepdim) {
+  STD_TORCH_CHECK(x.is_cpu(), "rgsafemath::log_sum_exp_dim CPU kernel expected a CPU tensor");
+  dim = normalize_dim(dim, x.dim(), "log_sum_exp_dim");
+  return reduce_rows(x, dim, keepdim, "log_sum_exp_dim", rgsafemath_log_sum_exp_rows);
+}
+
+Tensor log_softmax_dim_cpu(const Tensor& x, int64_t dim) {
+  STD_TORCH_CHECK(x.is_cpu(), "rgsafemath::log_softmax_dim CPU kernel expected a CPU tensor");
+  dim = normalize_dim(dim, x.dim(), "log_softmax_dim");
+  Tensor ready = moved_last(x, dim, "log_softmax_dim");
+  require_f64(ready, "log_softmax_dim");
+  const int64_t width = ready.size(ready.dim() - 1);
+  Tensor out = torch::stable::new_empty(ready, tensor_sizes(ready), ScalarType::Double);
+  const double* src = nullptr;
+  double* dst = nullptr;
+  if (ready.numel() != 0) {
+    src = f64_in(ready, "log_softmax_dim");
+    dst = f64_out(out, "log_softmax_dim");
+  }
+  check_status(
+      rgsafemath_log_softmax_rows(
+          src,
+          as_size(leading_rows(ready, ready.dim() - 1), "rows"),
+          as_size(width, "width"),
+          dst),
+      "log_softmax_dim");
+  return torch::stable::contiguous(torch::stable::permute(out, restore_last(x.dim(), dim)));
+}
+
+Tensor dot2_dim_cpu(const Tensor& x, const Tensor& y, int64_t dim) {
+  STD_TORCH_CHECK(
+      x.is_cpu() && y.is_cpu(), "rgsafemath::dot2_dim CPU kernel expected CPU tensors");
+  require_shape(x, y, "dot2_dim");
+  dim = normalize_dim(dim, x.dim(), "dot2_dim");
+  Tensor left = moved_last(x, dim, "dot2_dim");
+  Tensor right = moved_last(y, dim, "dot2_dim");
+  require_f64(left, "dot2_dim");
+  require_f64(right, "dot2_dim");
+  const int64_t width = left.size(left.dim() - 1);
+  const int64_t rows = leading_rows(left, left.dim() - 1);
+  Tensor flat = torch::stable::new_empty(
+      left, std::vector<int64_t>{rows}, ScalarType::Double);
+  const double* xs = nullptr;
+  const double* ys = nullptr;
+  if (width != 0 && left.numel() != 0) {
+    xs = f64_in(left, "dot2_dim");
+    ys = f64_in(right, "dot2_dim");
+  }
+  double* dst = rows == 0 ? nullptr : f64_out(flat, "dot2_dim");
+  check_status(
+      rgsafemath_dot2_rows(xs, ys, as_size(rows, "rows"), as_size(width, "width"), dst),
+      "dot2_dim");
+  return torch::stable::reshape(flat, reduced_sizes(x, dim, false));
+}
+
 #ifdef RGSAFEMATH_STABLE_WITH_CUDA
 
 extern "C" {
@@ -453,6 +689,13 @@ STABLE_TORCH_LIBRARY(rgsafemath, m) {
       "log_sum_exp(Tensor x) -> Tensor",
       "ozaki2_matmul(Tensor a, Tensor b) -> Tensor",
       "gemm_exact_residual(Tensor a, Tensor b, Tensor c) -> Tensor",
+      "sum2_dim(Tensor x, int dim, bool keepdim) -> Tensor",
+      "mean2_dim(Tensor x, int dim, bool keepdim) -> Tensor",
+      "mean2_by(Tensor x, Tensor count) -> Tensor",
+      "log_sum_exp_dim(Tensor x, int dim, bool keepdim) -> Tensor",
+      "log_softmax_dim(Tensor x, int dim) -> Tensor",
+      "dot2_dim(Tensor x, Tensor y, int dim) -> Tensor",
+      "as_float64(Tensor x) -> Tensor",
   };
   for (const char* schema : schemas) {
     m.def(schema, tags);
@@ -470,6 +713,13 @@ STABLE_TORCH_LIBRARY_IMPL(rgsafemath, CPU, m) {
   m.impl("log_sum_exp", TORCH_BOX(&rgsm_stable::log_sum_exp_cpu));
   m.impl("ozaki2_matmul", TORCH_BOX(&rgsm_stable::ozaki2_matmul_cpu));
   m.impl("gemm_exact_residual", TORCH_BOX(&rgsm_stable::gemm_exact_residual_cpu));
+  m.impl("sum2_dim", TORCH_BOX(&rgsm_stable::sum2_dim_cpu));
+  m.impl("mean2_dim", TORCH_BOX(&rgsm_stable::mean2_dim_cpu));
+  m.impl("mean2_by", TORCH_BOX(&rgsm_stable::mean2_by_cpu));
+  m.impl("log_sum_exp_dim", TORCH_BOX(&rgsm_stable::log_sum_exp_dim_cpu));
+  m.impl("log_softmax_dim", TORCH_BOX(&rgsm_stable::log_softmax_dim_cpu));
+  m.impl("dot2_dim", TORCH_BOX(&rgsm_stable::dot2_dim_cpu));
+  m.impl("as_float64", TORCH_BOX(&rgsm_stable::as_float64_cpu));
 }
 
 #ifdef RGSAFEMATH_STABLE_WITH_CUDA

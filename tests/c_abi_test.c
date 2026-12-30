@@ -69,13 +69,26 @@ static int check_binary128_short_sqrt(void) {
 
 /* Exact functions round to the nearest number in every rounding mode of the caller. */
 static int check_rounding_modes(void) {
-    const int modes[4] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+    /* WebAssembly has only round-to-nearest; guard directed modes accordingly. */
+    const int modes[] = {
+        FE_TONEAREST,
+#if defined(FE_UPWARD) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
+        FE_UPWARD,
+#endif
+#if defined(FE_DOWNWARD) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
+        FE_DOWNWARD,
+#endif
+#if defined(FE_TOWARDZERO) && !defined(__wasm__) && !defined(__EMSCRIPTEN__)
+        FE_TOWARDZERO,
+#endif
+    };
+    const size_t n_modes = sizeof(modes) / sizeof(modes[0]);
     /* One row just above the middle between 1 and the next number, and one just above 1. */
     const double a[6] = {1.0, 0x1p-53, 0x1p-80, 1.0, 0x1p-80, 0.0};
     const double b[3] = {1.0, 1.0, 1.0};
     const double c[2] = {0.0, 0.0};
     const double want[2] = {1.0 + DBL_EPSILON, 1.0};
-    for (int i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < n_modes; ++i) {
         double sums[2], dots[2], products[2], residuals[2];
         CHECK(fesetround(modes[i]) == 0);
         for (int row = 0; row < 2; ++row) {

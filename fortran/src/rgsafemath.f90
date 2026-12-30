@@ -1190,8 +1190,13 @@ contains
     integer, intent(out) :: cmp
     integer, intent(out), optional :: ierr
     real(wp) :: h_flat(9)
+    integer :: i, j
     integer(c_int32_t) :: c_cmp, rc
-    h_flat = reshape(h, [9])
+    do j = 1, 3
+      do i = 1, 3
+        h_flat(i + 3 * (j - 1)) = h(i, j)
+      end do
+    end do
     rc = rgsafemath_affine_norm_sq_cmp(p, q, h_flat, s, radius, c_cmp)
     cmp = int(c_cmp)
     if (present(ierr)) ierr = int(rc)
@@ -1285,7 +1290,7 @@ contains
     real(wp), intent(in) :: a(:, :), z(:, :)
     real(wp), intent(out) :: r_inf, z_inf, inv_error
     integer, intent(out), optional :: ierr
-    integer :: n
+    integer :: n, i, j
     integer(c_int32_t) :: rc
     real(wp), allocatable :: a_rm(:, :), z_rm(:, :)
     n = size(a, 1)
@@ -1299,8 +1304,12 @@ contains
     ! rgsafemath_inverse_residual_bound expects row-major storage; transpose from
     ! column-major Fortran arrays so memory layout matches C row-major order.
     allocate(a_rm(n, n), z_rm(n, n))
-    a_rm = transpose(a)
-    z_rm = transpose(z)
+    do j = 1, n
+      do i = 1, n
+        a_rm(j, i) = a(i, j)
+        z_rm(j, i) = z(i, j)
+      end do
+    end do
     rc = rgsafemath_inverse_residual_bound(int(n, c_size_t), a_rm, z_rm, r_inf, z_inf, inv_error)
     deallocate(a_rm, z_rm)
     if (present(ierr)) ierr = int(rc)

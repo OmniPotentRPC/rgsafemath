@@ -20,6 +20,16 @@ fi
 
 note() { printf '%s\n' "$*" | tee -a "${LOG}/notes.txt"; }
 
+run_logged() {
+  local log_file="$1"
+  shift
+  if ! "$@" >"${log_file}" 2>&1; then
+    echo "FAILED (${log_file}):" >&2
+    tail -n 80 "${log_file}" >&2 || true
+    return 1
+  fi
+}
+
 # shellcheck disable=SC1091
 source "${ROOT}/scripts/wasm_helpers.sh"
 
@@ -27,22 +37,24 @@ note "emcc $(emcc -dumpversion)"
 note "rustc $(rustc --version)"
 
 note "c api staticlib"
-CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+simd128 -C link-arg=-sSIDE_MODULE=2" \
-  cargo build --locked --release -p rgsafemath-capi --target wasm32-unknown-emscripten \
-  >"${LOG}/capi-build.log" 2>&1
+run_logged "${LOG}/capi-build.log" \
+  env CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+simd128 -C link-arg=-sSIDE_MODULE=2" \
+    cargo build --locked --release -p rgsafemath-capi --target wasm32-unknown-emscripten
 LIB="$(wasm_target_dir)/wasm32-unknown-emscripten/release/librgsafemath.a"
 
-emcc -O2 -std=c11 -Iinclude \
-  -sALLOW_MEMORY_GROWTH=1 -sNODERAWFS=1 \
-  tests/c_abi_test.c "${LIB}" \
-  -o "${LOG}/c_abi_test.js" >"${LOG}/c_abi_link.log" 2>&1
-node "${LOG}/c_abi_test.js" >"${LOG}/c_abi_test.txt" 2>&1
+run_logged "${LOG}/c_abi_link.log" \
+  emcc -O2 -std=c11 -Iinclude \
+    -sALLOW_MEMORY_GROWTH=1 -sNODERAWFS=1 \
+    tests/c_abi_test.c "${LIB}" \
+    -o "${LOG}/c_abi_test.js"
+run_logged "${LOG}/c_abi_test.txt" node "${LOG}/c_abi_test.js"
 note "c abi ran"
-emcc -O2 -std=c11 -Iinclude \
-  -sALLOW_MEMORY_GROWTH=1 -sNODERAWFS=1 \
-  tests/c/test_abi.c "${LIB}" \
-  -o "${LOG}/test_abi.js" >"${LOG}/test_abi_link.log" 2>&1
-node "${LOG}/test_abi.js" >"${LOG}/test_abi.txt" 2>&1
+run_logged "${LOG}/test_abi_link.log" \
+  emcc -O2 -std=c11 -Iinclude \
+    -sALLOW_MEMORY_GROWTH=1 -sNODERAWFS=1 \
+    tests/c/test_abi.c "${LIB}" \
+    -o "${LOG}/test_abi.js"
+run_logged "${LOG}/test_abi.txt" node "${LOG}/test_abi.js"
 grep -q 'sum2_overflow 7ff0000000000000' "${LOG}/test_abi.txt"
 grep -q 'C11 ABI tests PASSED' "${LOG}/test_abi.txt"
 note "test_abi overflow bits are 7ff0000000000000"
@@ -58,11 +70,12 @@ if emcc -O2 -std=c11 -sALLOW_MEMORY_GROWTH=1 \
 fi
 note "missing symbol stayed a link error"
 
-em++ -O2 -std=c++20 -fexceptions -Iinclude \
-  -sALLOW_MEMORY_GROWTH=1 -sNODERAWFS=1 -sDISABLE_EXCEPTION_CATCHING=0 \
-  tests/cpp_api_test.cpp "${LIB}" \
-  -o "${LOG}/cpp_api_test.js" >"${LOG}/cpp_link.log" 2>&1
-node "${LOG}/cpp_api_test.js" >"${LOG}/cpp_api_test.txt" 2>&1
+run_logged "${LOG}/cpp_link.log" \
+  em++ -O2 -std=c++20 -fexceptions -Iinclude \
+    -sALLOW_MEMORY_GROWTH=1 -sNODERAWFS=1 -sDISABLE_EXCEPTION_CATCHING=0 \
+    tests/cpp_api_test.cpp "${LIB}" \
+    -o "${LOG}/cpp_api_test.js"
+run_logged "${LOG}/cpp_api_test.txt" node "${LOG}/cpp_api_test.js"
 note "c++ abi ran"
 
 # Stock wasm32-unknown-emscripten std has no atomics, so a pthread module

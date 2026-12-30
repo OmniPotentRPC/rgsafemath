@@ -269,7 +269,7 @@ impl StencilOptions {
         }
     }
 
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     fn parallel(&self, scalars: usize) -> bool {
         self.threads == StencilThreads::Parallel && scalars >= self.parallel_threshold
     }

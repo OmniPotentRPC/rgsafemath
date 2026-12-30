@@ -1137,7 +1137,7 @@ fn resident_order(g: &GridLayout) -> bool {
     g.order() == GridOrder::RowMajor || g.order() == GridOrder::Blocked || g.curve_bricks()
 }
 
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 pub(super) fn launch_workers(g: &GridLayout, opts: StencilOptions, scalars: usize) -> bool {
     if !opts.parallel(scalars) {
         return false;
@@ -1255,7 +1255,7 @@ fn scratch_with(f: impl FnOnce(&mut (Vec<f64>, Vec<f64>))) {
     });
 }
 
-#[cfg(all(test, feature = "par"))]
+#[cfg(all(test, feature = "par", not(target_arch = "wasm32")))]
 mod launch_tests {
     use super::super::super::{GridLayout, GridOrder, VectorLayout};
     use super::super::{StencilBody, StencilOptions, StencilThreads};

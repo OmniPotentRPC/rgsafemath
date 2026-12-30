@@ -956,7 +956,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     #[test]
     fn parallel_floor_skips_a_side_55_grid() {
         let mut opts = super::super::StencilOptions {

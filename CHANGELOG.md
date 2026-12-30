@@ -16,6 +16,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 ### Fixed
 - With the stable library, a PyTorch operator raises `TypeError` for a wrapper subclass without storage also under `grad`, `vmap`, `jvp` and `torch.compile`. The process could crash there.
 - An operation over an empty `vmap` batch stays attached to all of its inputs, and its first gradients and the mixed second gradient are zero. A backward through the reductions, `ozaki2_matmul` or `gemm_exact_residual` raised an error there.
+- The threads of a shared loop take the rounding mode of the calling thread. In another mode than the default one, a long `blue_norm2_rows` or `dot2_rows` mixed the results of two modes.
 
 ## [0.23.0] - 2026-12-30
 

@@ -7,7 +7,10 @@
 //! there are none. The caller waits for the threads that have joined, but not for one that has
 //! yet to wake up. A thread that comes too late finds the loop closed and leaves. The threads of
 //! the pool can therefore be asleep, busy, or gone, as they are in a forked child process.
+//! They take the floating-point environment of the calling thread.
 
+#[cfg(feature = "par")]
+use crate::environment::Environment;
 #[cfg(feature = "par")]
 use core::ops::Range;
 #[cfg(feature = "par")]
@@ -185,6 +188,7 @@ fn share<T: Send, S>(
             let take = |first: usize| (first < rows).then(|| end(first));
             let next = Line(AtomicUsize::new(0));
             let out = Shared(out.as_mut_ptr());
+            let environment = Environment::current();
             let work = || {
                 let mut scratch = None;
                 while let Some(first) = update(&next.0, take) {
@@ -194,6 +198,8 @@ fn share<T: Send, S>(
                     work(scratch.get_or_insert_with(&init), first, part);
                 }
             };
+            // A row gives the same result on every thread.
+            let work = || environment.run(work);
             // Emscripten joins the extras. A detached spawn fills the strict
             // pool and the next pthread_create waits forever.
             #[cfg(all(target_os = "emscripten", target_feature = "atomics"))]
@@ -274,6 +280,32 @@ mod tests {
 
     /// Long enough for every thread of the pool.
     const LONG: f64 = 1e9;
+
+    /// The threads of the pool round as the calling one does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rows_run_in_the_environment_of_the_caller() {
+        use core::hint::black_box;
+        let third = |i: usize| (black_box(i as f64 - 63.5) / black_box(3.0)).to_bits();
+        let wrong = crate::environment::tests::in_every_rounding(|| {
+            let mut out = [0; 128];
+            for_rows_on(
+                usize::MAX,
+                &mut out,
+                1,
+                || (),
+                |(): &mut (), i, out| {
+                    // Every thread of the pool gets a row.
+                    std::thread::sleep(Duration::from_micros(200));
+                    out[0] = third(i);
+                },
+            );
+            (0..128).filter(|&i| out[i] != third(i)).count()
+        });
+        for (name, count) in wrong {
+            assert_eq!(count, 0, "{name}");
+        }
+    }
 
     #[test]
     fn every_row_runs_once_with_its_own_index() {

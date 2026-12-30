@@ -21,6 +21,11 @@ from pathlib import Path
 import gmpy2
 
 
+def sample_stream(seed: int) -> random.Random:
+    """Reproduce the same floating-point test cases across builds."""
+    return random.Random(seed)  # noqa: S311 - the sample sequence must be repeatable
+
+
 def neighbors(x: float) -> tuple[float, float, float]:
     return math.nextafter(x, -math.inf), x, math.nextafter(x, math.inf)
 
@@ -44,7 +49,7 @@ def subnormals(count: int, seed: int) -> list[float]:
                 lower = 2**shift + offset
                 if lower >= 0:
                     points.update(neighbors(float(gmpy2.log((lower + gmpy2.mpfr("0.5")) * unit))))
-    rng = random.Random(seed)
+    rng = sample_stream(seed)
     points.update(rng.uniform(-746, math.nextafter(limit, -math.inf)) for _ in range(count))
     return sorted(x for x in points if x < limit)
 
@@ -64,7 +69,7 @@ def other_arguments(kernel: str, count: int, seed: int) -> list[float]:
             points.extend(neighbors(float(k * step)))
     for center in (-39.0, -(2.0**-54), 2.0**-54, 45.0, 80.0, 706.0):
         points.extend(neighbors(center))
-    rng = random.Random(seed)
+    rng = sample_stream(seed)
     points.extend(rng.uniform(-708.0, 710.0) for _ in range(count))
     if kernel == "expm1":
         for x in (-0.03125, 0.03125):

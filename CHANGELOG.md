@@ -4,6 +4,11 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.20.7] - 2026-12-30
+
+### Added
+- `Interval::ln` and `Interval::exp` enclose both endpoints with directed arithmetic and explicit bounds on the series tails. The MPFR verifier checks underflow, overflow and range reduction across CPU builds.
+
 ## [0.20.6] - 2026-12-30
 
 ### Fixed

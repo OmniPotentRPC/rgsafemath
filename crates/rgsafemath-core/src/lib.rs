@@ -53,6 +53,7 @@ pub mod gth_dense;
 pub mod half;
 pub mod hwtopo;
 pub mod hyperbolic;
+mod interval_elementary;
 // The builds without SIMD use only part of it.
 #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
 pub mod lanes;

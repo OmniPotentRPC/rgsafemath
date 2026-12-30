@@ -121,9 +121,15 @@ assert!(matches!(stats.policy, DispatchPolicy::BayesianLcb { beta } if beta == 0
 
 * Tight intervals and OrderedF64
 
-Finite =Interval= ops are =add_interval=, =sub_interval=, and =mul_interval=.
-=div_scalar= and dependency-aware =square= complete the finite set.
-Each finite operation rounds endpoints outward by at most 1 ULP.
+On finite inputs, =add_interval=, =sub_interval=, =mul_interval=, =div_scalar=
+and =square= round endpoints outward by at most one ULP.
+
+Use =ln= to add positive factors in log space.
+Call =exp= on the sum to recover bounds on the product.
+Both maps enclose the real result.
+Their series can span several binary64 steps.
+For example, the square root of a measured ratio between 4 and 9 lies between 2
+and 3.
 =OrderedF64= is opt-in and indexes operands by logical position.
 =to_wire= and =from_wire= use the canonical =RGO1= layout.
 Insertion order does not change =finish=.
@@ -136,6 +142,10 @@ let iv = Interval::point(0.1).add_interval(Interval::point(0.2));
 assert!(iv.is_finite());
 assert_eq!((iv.lo, iv.hi), (p.next_down(), p));
 assert_eq!(Interval::new(-1.0, 2.0).square(), Interval::new(0.0, 4.0));
+
+let ratio = Interval::new(4.0, 9.0);
+let root = ratio.ln().div_scalar(2.0).exp();
+assert!(root.lo <= 2.0 && root.hi >= 3.0);
 
 let mut left = OrderedF64::new(7, 2, OrderedOp::Sum).unwrap();
 let mut right = OrderedF64::new(7, 2, OrderedOp::Sum).unwrap();

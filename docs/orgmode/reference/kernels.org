@@ -232,8 +232,8 @@ cargo build --locked --release -p rgsafemath-core --example interval_stream
 uv run scripts/certify/interval_oracle.py target/release/examples/interval_stream --count 1000000
 #+END_SRC
 
-The baseline x86-64, x86-64-v3 and x86-64-v4 builds returned identical
-bounds on 1,012,589 logarithms and 2,398,924 exponentials.
+The baseline x86-64, x86-64-v3 and x86-64-v4 builds returned identical bounds on
+1,012,589 logarithms and 2,398,924 exponentials.
 Every interval contained both directed MPFR results.
 The widest observed spans were eight and five binary64 steps, respectively.
 These are sample maxima.

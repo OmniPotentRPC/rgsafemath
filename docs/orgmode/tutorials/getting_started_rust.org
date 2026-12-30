@@ -121,15 +121,15 @@ assert!(matches!(stats.policy, DispatchPolicy::BayesianLcb { beta } if beta == 0
 
 * Tight intervals and OrderedF64
 
-On finite inputs, =add_interval=, =sub_interval=, =mul_interval=,
-=div_scalar= and =square= round endpoints outward by at most one ULP.
+On finite inputs, =add_interval=, =sub_interval=, =mul_interval=, =div_scalar=
+and =square= round endpoints outward by at most one ULP.
 
 Use =ln= to add positive factors in log space.
 Call =exp= on the sum to recover bounds on the product.
 Both maps enclose the real result.
 Their series can span several binary64 steps.
-For example, the square root of a measured ratio between 4 and 9
-lies between 2 and 3.
+For example, the square root of a measured ratio between 4 and 9 lies between 2
+and 3.
 =OrderedF64= is opt-in and indexes operands by logical position.
 =to_wire= and =from_wire= use the canonical =RGO1= layout.
 Insertion order does not change =finish=.

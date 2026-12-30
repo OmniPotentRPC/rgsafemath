@@ -260,7 +260,7 @@ impl StencilOptions {
         }
     }
 
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     fn chunk(&self) -> usize {
         if self.chunk_cells == 0 {
             DEFAULT_STENCIL_CHUNK_CELLS

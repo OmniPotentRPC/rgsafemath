@@ -12,13 +12,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import math
-import random
 import struct
 import subprocess
 from pathlib import Path
 
 import gmpy2
-from exp_oracle import neighbors, other_arguments, subnormals
+from exp_oracle import neighbors, other_arguments, sample_stream, subnormals
 
 
 def logs(count: int, seed: int) -> list[float]:
@@ -27,7 +26,7 @@ def logs(count: int, seed: int) -> list[float]:
     for exponent in range(-1074, 1024):
         for mantissa in (1.0, 1.5):
             points.extend(neighbors(math.ldexp(mantissa, exponent)))
-    rng = random.Random(seed)
+    rng = sample_stream(seed)
     for _ in range(count):
         bits = rng.randrange(1, 0x7FF0000000000000)
         points.append(struct.unpack("<d", struct.pack("<Q", bits))[0])

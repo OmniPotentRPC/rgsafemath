@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-29
+
 ### Changed
 - The `Binary128Interval` type exposes standard `core::ops::{Add, Sub, Mul, Div, Neg}` trait implementations in `rgsafemath-core`.
 - The `ResidualDims` struct groups row and column dimensions for outward column-major residual bounds, keeping the public Rust signature within four arguments.

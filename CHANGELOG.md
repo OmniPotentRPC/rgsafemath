@@ -9,7 +9,7 @@ All notable changes to `rgsafemath` will be documented in this file.
 - Run the archive helpers with Meson's own Python. CMake checks at configure time that its interpreter can read the scripts.
 
 ### Added
-- Install the training product declarations and the exact Gram column kernel. A host can now finish a filtered product or evaluate it in full with the same rounding and ownership of symmetric entries.
+- Install the training product declarations and the exact Gram column kernel. A host can now finish a filtered product or evaluate it in full with the same rounding and ownership of symmetric entries. Packed rows use the certified dot product with exact fallback.
 
 ## [0.20.4] - 2026-12-30
 

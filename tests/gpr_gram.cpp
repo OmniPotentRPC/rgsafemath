@@ -72,6 +72,18 @@ void exercise(void *handle, int k, Counts &stats) {
   require(same(truth[3 + n * 4], -0.0), "negative underflow");
   require(same(truth[8 + n * 9], 0x1.0000000000001p0), "midpoint");
   require(std::isinf(truth[6 + n * 6]), "overflow");
+  const int width = k + 3;
+  std::vector<double> rows(n * width, pad), packed(n * pitch, pad);
+  for (int i = 0; i < n; ++i)
+    for (int t = 0; t < k; ++t)
+      rows[i * width + t] = x[i + t * ld];
+  for (int j = n - 1; j >= 0; --j)
+    rgsafemath::exact_gram_column(n, k, rows.data(), width, 1, packed.data(),
+                                   pitch, j, false);
+  for (int j = 0; j < n; ++j)
+    for (int i = 0; i < pitch; ++i)
+      require(same(packed[i + j * pitch], i < n ? truth[i + n * j] : pad),
+              "row product differs from the exact dot or changes padding");
   char error[512]{};
   std::vector<double> base;
   for (int correct : {0, 1}) {
@@ -229,8 +241,11 @@ void columns() {
   const double x[] = {1, 1, pad, 1, -1, pad, tiny, tiny, pad};
   double g[] = {pad, pad, pad, pad, pad, pad};
   auto column = [&](int j, bool filtered) {
-    rgsafemath::exact_gram_column(rows, 3, x, stride, g, stride, j, filtered);
+    rgsafemath::exact_gram_column(rows, 3, x, 1, stride, g, stride, j, filtered);
   };
+  rgsafemath::exact_gram_column(rows, 0, nullptr, 0, 1, g, stride, 0, false);
+  require(same(g[0], 0) && same(g[1], 0) && same(g[3], 0), "empty rows");
+  g[0] = g[1] = g[3] = pad;
   column(1, false);
   require(same(g[4], 2) && same(g[0], pad) && same(g[1], pad) && same(g[3], pad),
           "column ownership");

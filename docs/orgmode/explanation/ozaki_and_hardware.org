@@ -545,6 +545,13 @@ Use one workspace per concurrent caller.
 The C and C++ headers install alongside =rgsafemath_exact.hpp=.
 Link the training product provider for the workspace and the C functions.
 The exact column kernel needs only the headers.
+Its two input strides count doubles.
+For a column-major matrix with leading dimension =ldx= pass =(1, ldx)=.
+For packed rows of three coordinates pass =(3, 1)=.
+Contiguous rows use =repro_dot=.
+It accepts a rounded dot product only when its error bound lies inside
+one rounding interval.
+The exact accumulator handles every other case, including subnormal inputs.
 
 #+BEGIN_SRC cpp
 #include "rgsafemath_gram.hpp"

@@ -36,7 +36,9 @@ use core::hint::select_unpredictable;
 
 mod certified;
 pub(crate) use certified::expected_ns as certified_ns;
-pub(crate) use certified::{largest, product as certified_product, wants_live_operands};
+pub(crate) use certified::{
+    largest, product as certified_product, product_like, wants_live_operands,
+};
 
 pub(crate) const FULL_LIMBS: usize = 67;
 pub(crate) const FULL_BASE: i32 = -2148;

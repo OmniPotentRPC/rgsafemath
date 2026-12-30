@@ -81,6 +81,7 @@ pub(crate) fn for_indexed_chunks_mut<T: Send>(
 /// Native `par` builds use Rayon. Emscripten with atomics uses `std::thread`
 /// and does not join that thread. At most three of those threads run at once.
 /// Every other build starts nothing.
+#[allow(dead_code)]
 #[cfg(feature = "par")]
 pub(crate) fn spawn_detached(work: impl FnOnce() + Send + 'static) -> bool {
     #[cfg(not(target_arch = "wasm32"))]

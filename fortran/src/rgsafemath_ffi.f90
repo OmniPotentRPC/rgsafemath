@@ -49,6 +49,11 @@ module rgsafemath_ffi
   public :: rgsafemath_binary128_sum, rgsafemath_binary128_dot
   public :: rgsafemath_binary128_norm2
   public :: rgsafemath_binary128_gemv, rgsafemath_binary128_gemm
+  public :: rgsafemath_division_cutoff_ge, rgsafemath_affine_norm_sq_cmp
+  public :: rgsafemath_exact_weighted_dot, rgsafemath_logdet_moment_bounds
+  public :: rgsafemath_erfcx_moments_certified, rgsafemath_erfcx_gap_certified
+  public :: rgsafemath_row_abs_upper_cm, rgsafemath_fma_residual_bound_cm
+  public :: rgsafemath_inverse_residual_bound
   public :: rgsafemath_unit_roundoff
   public :: rgsafemath_verify_no_fp_contraction
   public :: rgsafemath_two_sum
@@ -1188,6 +1193,86 @@ module rgsafemath_ffi
       integer(c_size_t), value :: m, n, max_iters
       real(c_double), value :: tol
       real(c_double), intent(out) :: out_dr(*), out_dc(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_division_cutoff_ge(bound, divisor) &
+        bind(C, name="rgsafemath_division_cutoff_ge") result(res)
+      import :: c_double
+      real(c_double), value :: bound, divisor
+      real(c_double) :: res
+    end function
+
+    function rgsafemath_affine_norm_sq_cmp(p, q, h, s, radius, out_cmp) &
+        bind(C, name="rgsafemath_affine_norm_sq_cmp") result(rc)
+      import :: c_double, c_int32_t
+      real(c_double), intent(in) :: p(3), q(3), h(9)
+      integer(c_int32_t), intent(in) :: s(3)
+      real(c_double), value :: radius
+      integer(c_int32_t), intent(out) :: out_cmp
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_exact_weighted_dot(a, b, w, n, out_val) &
+        bind(C, name="rgsafemath_exact_weighted_dot") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), intent(in) :: a(*), b(*), w(*)
+      integer(c_size_t), value :: n
+      real(c_double), intent(out) :: out_val
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_logdet_moment_bounds(trace_lo, trace_hi, sq_lo, sq_hi, rho, &
+        out_lo, out_hi) bind(C, name="rgsafemath_logdet_moment_bounds") result(rc)
+      import :: c_double, c_int32_t
+      real(c_double), value :: trace_lo, trace_hi, sq_lo, sq_hi, rho
+      real(c_double), intent(out) :: out_lo, out_hi
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_erfcx_moments_certified(x, max_order, out_lo, out_hi, out_method) &
+        bind(C, name="rgsafemath_erfcx_moments_certified") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      real(c_double), value :: x
+      integer(c_size_t), value :: max_order
+      real(c_double), intent(out) :: out_lo(*), out_hi(*)
+      integer(c_int32_t), intent(out) :: out_method
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_erfcx_gap_certified(x, out_lo, out_hi, out_method) &
+        bind(C, name="rgsafemath_erfcx_gap_certified") result(rc)
+      import :: c_double, c_int32_t
+      real(c_double), value :: x
+      real(c_double), intent(out) :: out_lo, out_hi
+      integer(c_int32_t), intent(out) :: out_method
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_row_abs_upper_cm(m, k, a, row_out) &
+        bind(C, name="rgsafemath_row_abs_upper_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      integer(c_size_t), value :: m, k
+      real(c_double), intent(in) :: a(*)
+      real(c_double), intent(out) :: row_out(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_fma_residual_bound_cm(m, k, n, a, b, c, row_abs, r_out, e_out) &
+        bind(C, name="rgsafemath_fma_residual_bound_cm") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      integer(c_size_t), value :: m, k, n
+      real(c_double), intent(in) :: a(*), b(*), c(*), row_abs(*)
+      real(c_double), intent(out) :: r_out(*), e_out(*)
+      integer(c_int32_t) :: rc
+    end function
+
+    function rgsafemath_inverse_residual_bound(n, a, z, out_r_inf, out_z_inf, out_inv_error) &
+        bind(C, name="rgsafemath_inverse_residual_bound") result(rc)
+      import :: c_double, c_size_t, c_int32_t
+      integer(c_size_t), value :: n
+      real(c_double), intent(in) :: a(*), z(*)
+      real(c_double), intent(out) :: out_r_inf, out_z_inf, out_inv_error
       integer(c_int32_t) :: rc
     end function
   end interface

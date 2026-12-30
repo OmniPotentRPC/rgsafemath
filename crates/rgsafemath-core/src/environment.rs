@@ -15,6 +15,10 @@ use core::hint::black_box;
 /// Runs `work` in the default environment, and returns to the one of the thread.
 #[inline(always)]
 pub(crate) fn in_default<R>(work: impl FnOnce() -> R) -> R {
+    // Miri has only this environment, and no such register.
+    if cfg!(miri) {
+        return work();
+    }
     let control = register::get();
     if control & !register::OCCURRED == register::DEFAULT {
         work()

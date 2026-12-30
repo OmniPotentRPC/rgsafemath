@@ -4,6 +4,27 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-29
+
+### Added
+- `rgsafemath_exp_array` in the C header `rgsafemath_exp.h` returns the exponential of every value of an array with the bits of `rgsafemath_exp_scalar`. It takes four values at a time on a CPU with AVX2 and FMA.
+- `rgsafemath_fma_scalar` in the same header returns `a * b + c`, rounded once, for every input and on every CPU.
+- Certified numerical enclosures across Rust (`rgsafemath-core`), C11 ABI (`rgsafemath-capi`), and Fortran: scalar division and affine norm-squared bounds, exact weighted dot products, log-determinant moment bounds, inverse residual bounds, row-absolute upper bounds, and FMA residual bounds.
+- Certified integer recovery plans (`ozaki`) and GPRidge integration (`integrations/gpridge`): covariance, kernel exponential enclosure, certified Gram filter, and GPU/WASM training-product kernels.
+- Deterministic dense tier (`rgsafemath-blas` CBLAS/FlexiBLAS drop-in), zero-allocation SIMD dense subtraction-free GTH and symmetric conductance LDL^T kernels, 4/8-lane AoSoA batched compensated kernels (`trsm_dot2`), and device-resident CUDA batched and cuBLAS DMMA GTH kernels.
+- Extended four-lane SIMD traits with joined loads, partial and streaming stores, minimum, truncation, and comparisons.
+
+### Changed
+- `rgsafemath_exp_scalar` uses the FMA instruction whenever the CPU has it, also in a build for any x86-64 CPU. Other CPUs use a software version from the header in place of `fma` of the C library. The bits do not change.
+- Distance kernels process four rows at a time; exact GEMM tiles keep sums in registers, use norms for sum scales, share narrow column strips, and assign one row per lane for narrow products; compensated products reuse the certified kernel; Ozaki Scheme II multiplies 16-bit integer pairs for exact Gram matrices.
+- Short parallel loops share work across awake worker threads via an atomic counter, terminate cleanly in forked children, and probe L1 cache size without requiring `libhwloc`.
+- GPU exact accumulators use 53-bit digits with a dedicated scratch pool for sums and dot products.
+
+### Fixed
+- Aligned the Google Highway `exp` kernel (`integrations/highway/rgsafemath_highway.cc`) and `tests/exp_header_test.c` digest with the degree-7 midpoint-refined `exp_certified` kernel.
+- Preserved plain dot products of huge and tiny factors, refused overflowing product sizes, guarded empty-product estimates, wrap-around addresses, and streaming-walk bit invariance, and restricted the AVX-512F binary128 path to AVX-512F instructions only.
+- Fixed HIP benchmark summation for infinities and tiny numbers, thread-gated Ozaki sums without `par`, added explicit `strict=True` in `tests/python/test_jax_ops.py`, and refreshed platform-independent `statistics.tsv` oracles.
+
 ## [0.19.0] - 2026-12-29
 
 ### Added

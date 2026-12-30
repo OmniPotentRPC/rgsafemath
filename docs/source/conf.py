@@ -95,34 +95,23 @@ meerkat_programming_languages = [
 meerkat_faq_pages = {
     "explanation/ozaki_and_hardware": [
         {
-            "question": "Is rgsafemath just FP64 emulation?",
-            "answer": "No. rgsafemath is not just FP64 matrix emulation. Six of its seven "
-            "layers run natively without modular emulation: SIMD error-free "
-            "transformations, rank-invariant ReproAcc reductions, Sollya/AAA-Mobius "
-            "special functions, Kahan/SIAM scalar safety primitives, interval and "
-            "dyadic certification, and polyglot bindings. Modular INT8 emulation is "
-            "only Layer 7 (Q16.112 CRT GEMM and GPU-resident blocked Cholesky).",
+            "question": "Which calculations use modular matrix products?",
+            "answer": "The Ozaki scheme II drivers multiply centered byte "
+            "residues. Scalar functions and the full-range exact accumulators "
+            "use separate algorithms.",
         },
         {
-            "question": "How does rgsafemath Layer 7 differ from standard floating-point Ozaki Scheme II?",
-            "answer": "Standard floating-point Ozaki Scheme II reconstructs the Chinese "
-            "Remainder Theorem with FP64 or double-double fma, rint, and ldexp. On "
-            "1:64-FP64 GPUs that reconstruction stalls on the FP64 pipe, and "
-            "floating-point rounding is not bit-exact across architectures. "
-            "rgsafemath Layer 7 accumulates the CRT in exact 128-bit Q16.112 "
-            "fixed-point with 39-bit Barrett reduction, with zero FP64 and zero "
-            "integer division inside the modulus loop, and 0-bit identical results "
-            "across CUDA, HIP, Intel AMX, and AMD Zen 5 VNNI.",
+            "question": "How does the matrix driver retain a small residual?",
+            "answer": "A second 112-bit fraction uses a prefix of the same "
+            "residues. Combining the two rounded digits recovers the integer "
+            "when the quantized dot is in range. Input rounding must be checked "
+            "separately.",
         },
         {
-            "question": "Which hardware instructions beyond matrix-multiply-accumulate (MMA) are supported in rgsafemath?",
-            "answer": "Beyond matrix-multiply-accumulate, rgsafemath uses NVIDIA IMMA, AMD "
-            "CDNA2 MFMA, Intel AMX _tile_dpbssd, AMD Zen 5 AVX-512 VNNI vpdpbusd, "
-            "and AVX-512F/AVX2 vpmuludq plus vpaddq. The Q16.112 Barrett CRT "
-            "(__umul64hi, 39-bit shifts, __clzll), Cauchy-Schwarz L2 scaling on "
-            "FP32 FMA, integer ReproAcc superaccumulators, and the bulk of "
-            "GPU-resident blocked Cholesky bypass the 1:64 FP64 pipe. Elementary "
-            "and special functions stay on explicit non-contracted FP64.",
+            "question": "What does a matching digest establish?",
+            "answer": "A digest summarizes one array. The reconstruction tests "
+            "check the range and residues of individual outputs and compare the "
+            "two supported fraction widths.",
         },
     ],
 }

@@ -24,7 +24,7 @@
 
 use crate::eft::fma_dispatch;
 use crate::elem::{FRAC_1_PI_HI, FRAC_1_PI_LO, abs_f64, pow2_normal};
-use crate::lanes::{Kernel, Lanes, fast_two_sum, map_slice, two_sum};
+use crate::lanes::{Kernel, Lanes, TableLanes, fast_two_sum, map_slice, two_sum};
 use crate::special::{
     TINY, dd_ratio, trig_reduce, trig_series, trig_series_dd, trig_sum, trig_sum_dd, zero_or_within,
 };
@@ -79,7 +79,7 @@ impl Kernel<1> for Sin {
         zero_or_within(x, ANGLE_MAX).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         let (t, r, r_lo) = half_turns(x.abs());
         [sine(t, r, r_lo).negate_by_bit(x, 63)]
     }
@@ -97,7 +97,7 @@ impl Kernel<1> for Cos {
         x.abs_within(ANGLE_MAX).all_negative()
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 1] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 1] {
         // The cosine is one quarter turn ahead of the sine, and t + 1/2 is exact.
         let (t, r, r_lo) = half_turns(x.abs());
         [sine(t + L::splat(0.5), r, r_lo)]
@@ -117,7 +117,7 @@ impl Kernel<2> for SinCos {
         Sin::covers(x)
     }
     #[inline(always)]
-    fn eval<L: Lanes>(x: L) -> [L; 2] {
+    fn eval<L: Lanes + TableLanes>(x: L) -> [L; 2] {
         let (t, r, r_lo) = half_turns(x.abs());
         let (w, w_lo) = square(r, r_lo);
         let zero = L::splat(0.0);

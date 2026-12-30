@@ -1020,6 +1020,37 @@ int main(void) {
         return EXIT_FAILURE;
     }
 
+    {
+        /* Dense subtraction-free GTH & symmetric conductance LDL^T C ABI checks */
+        double eq = rgsafemath_equilibrate_pow2(3.5e-80);
+        CHECK(eq > 0.0 && (3.5e-80 * eq) >= 1.0 && (3.5e-80 * eq) < 2.0);
+
+        double low[6] = {0.0, 2.0, 1.0, 3.0, 0.0, 4.0}; /* m=3 (p=2, c=1), col-major */
+        double up[4] = {1.0, 2.0, 1.0, 1.0};           /* p=2, cols=2, out_cols=1 */
+        double piv[2] = {0.0, 0.0};
+        double next[2] = {0.0, 0.0};
+        CHECK(rgsafemath_gth_eliminate_front(low, up, 2, 1, 2, 1, piv, next, 0.0) == RGSAFEMATH_OK);
+        CHECK(piv[0] > 0.0 && piv[1] > 0.0);
+        double rhs[2] = {1.0, 1.0};
+        CHECK(rgsafemath_gth_solve_cm(low, 2, 3, piv, rhs, 1, 2, 0) == RGSAFEMATH_OK);
+        CHECK(rhs[0] > 0.0 && rhs[1] > 0.0);
+        double adj[2] = {1.0, 0.0};
+        CHECK(rgsafemath_gth_solve_cm(low, 2, 3, piv, adj, 1, 2, 1) == RGSAFEMATH_OK);
+        CHECK(adj[0] > 0.0 && adj[1] >= 0.0);
+
+        double slow[6] = {0.0, 2.5, 1.0, 0.0, 0.0, 3.5};
+        double sup[4] = {1.0, 2.0, 0.5, 0.5};
+        double spiv[2] = {0.0, 0.0};
+        double snlow[1] = {0.0};
+        double snup[2] = {0.0, 0.0};
+        CHECK(rgsafemath_gth_sym_eliminate_front(
+                  slow, sup, 2, 1, 2, 1, spiv, snlow, snup, 0.0) == RGSAFEMATH_OK);
+        CHECK(spiv[0] > 0.0 && spiv[1] > 0.0 && snlow[0] == 0.0);
+        double srhs[2] = {0.5, 0.5};
+        CHECK(rgsafemath_gth_sym_solve_cm(slow, 2, 3, spiv, srhs, 1, 2) == RGSAFEMATH_OK);
+        CHECK(srhs[0] > 0.0 && srhs[1] > 0.0);
+    }
+
     printf("C11 ABI tests PASSED\n");
     return EXIT_SUCCESS;
 }

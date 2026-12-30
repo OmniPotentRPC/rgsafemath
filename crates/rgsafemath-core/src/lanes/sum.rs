@@ -21,7 +21,7 @@ use super::{Lanes, two_sum};
 
 /// A running sum in every lane.
 #[derive(Clone, Copy)]
-pub(crate) struct Acc<L, const CERT: bool> {
+pub struct Acc<L, const CERT: bool> {
     s: L,
     c: L,
     g: L,
@@ -31,7 +31,7 @@ impl<L: Lanes, const CERT: bool> Acc<L, CERT> {
     /// The sum of one number. An infinity has no error, so its sum has the error NaN, as in
     /// all other sums with a term that is not finite.
     #[inline(always)]
-    pub(crate) fn new(x: L) -> Self {
+    pub fn new(x: L) -> Self {
         Self {
             s: x,
             c: x + -x,
@@ -41,21 +41,22 @@ impl<L: Lanes, const CERT: bool> Acc<L, CERT> {
 
     /// The sum of the one product `a * b`.
     #[inline(always)]
-    pub(crate) fn product(a: L, b: L) -> Self {
+    pub fn product(a: L, b: L) -> Self {
         let (s, c) = a.two_prod(b);
         Self { s, c, g: c.abs() }
     }
 
     /// The sum of the one product `(hi + lo) * b`.
     #[inline(always)]
-    pub(crate) fn product3((hi, lo): (L, L), b: L) -> Self {
+    pub fn product3((hi, lo): (L, L), b: L) -> Self {
         let s = hi * b;
         let c = lo.fma(b, hi.fma(b, -s));
         Self { s, c, g: c.abs() }
     }
 
+    #[allow(clippy::should_implement_trait)]
     #[inline(always)]
-    pub(crate) fn add(self, x: L) -> Self {
+    pub fn add(self, x: L) -> Self {
         let (s, e) = two_sum(self.s, x);
         let c = self.c + e;
         if CERT {
@@ -67,7 +68,7 @@ impl<L: Lanes, const CERT: bool> Acc<L, CERT> {
 
     /// Adds `a * b`.
     #[inline(always)]
-    pub(crate) fn add_product(self, a: L, b: L) -> Self {
+    pub fn add_product(self, a: L, b: L) -> Self {
         if CERT {
             let (h, lost) = a.two_prod(b);
             let (s, e) = two_sum(self.s, h);
@@ -88,7 +89,7 @@ impl<L: Lanes, const CERT: bool> Acc<L, CERT> {
 
     /// Adds `(hi + lo) * b`, where `hi + lo` is an exact product.
     #[inline(always)]
-    pub(crate) fn add_product3(self, (hi, lo): (L, L), b: L) -> Self {
+    pub fn add_product3(self, (hi, lo): (L, L), b: L) -> Self {
         let h = hi * b;
         if CERT {
             let (s, e) = two_sum(self.s, h);
@@ -108,20 +109,32 @@ impl<L: Lanes, const CERT: bool> Acc<L, CERT> {
         }
     }
 
+    /// Adds `x` when neither this sum nor any term added to it is negative.
+    ///
+    /// Uses Dekker's fast two-sum assuming the running sum is at least as large as `x`.
+    /// Whenever `x > self.s`, the running sum at least doubles, so the geometric series of
+    /// missed half-ulps stays below `2 u` of the final sum.
+    #[inline(always)]
+    pub fn add_upward(self, x: L) -> Self {
+        let s = self.s + x;
+        let c = self.c + (x - (s - self.s));
+        Self { s, c, g: self.g }
+    }
+
     /// Adds `a * b` when neither this sum nor any product added to it is negative.
     ///
     /// It takes the sum for the larger operand of the addition. Where the product is larger,
     /// the error may miss `u` of that product, but there the sum at least doubles, so that
     /// all of these together stay below `2 u` of the final sum.
     #[inline(always)]
-    pub(crate) fn add_product_upward(self, a: L, b: L) -> Self {
+    pub fn add_product_upward(self, a: L, b: L) -> Self {
         let s = self.s + a * b;
         let c = self.c + a.fma(b, -(s - self.s));
         Self { s, c, g: self.g }
     }
 
     #[inline(always)]
-    pub(crate) fn merge(self, other: Self) -> Self {
+    pub fn merge(self, other: Self) -> Self {
         let (s, e) = two_sum(self.s, other.s);
         let c = (self.c + other.c) + e;
         if CERT {
@@ -133,15 +146,31 @@ impl<L: Lanes, const CERT: bool> Acc<L, CERT> {
 
     /// The compensated sum.
     #[inline(always)]
-    pub(crate) fn value(self) -> L {
+    pub fn value(self) -> L {
         self.s + self.c
+    }
+
+    /// Raw `(sum, comp)` lane pair.
+    #[inline(always)]
+    pub fn raw_parts(self) -> (L, L) {
+        (self.s, self.c)
+    }
+
+    /// Construct an uncertified accumulator from raw `(sum, comp)` lanes.
+    #[inline(always)]
+    pub fn from_raw(s: L, c: L) -> Self {
+        Self {
+            s,
+            c,
+            g: L::splat(0.0),
+        }
     }
 }
 
 impl<F: Four, const CERT: bool> Acc<F, CERT> {
     /// The sums of the single lanes.
     #[inline(always)]
-    pub(crate) fn numbers(self) -> [Acc<f64, CERT>; 4] {
+    pub fn numbers(self) -> [Acc<f64, CERT>; 4] {
         let ([s0, s1, s2, s3], [c0, c1, c2, c3]) = (self.s.array(), self.c.array());
         let [g0, g1, g2, g3] = if CERT { self.g.array() } else { [0.0; 4] };
         [
@@ -170,7 +199,7 @@ impl<F: Four, const CERT: bool> Acc<F, CERT> {
 
     /// The sum over the four lanes.
     #[inline(always)]
-    pub(crate) fn fold4(self) -> Acc<f64, CERT> {
+    pub fn fold4(self) -> Acc<f64, CERT> {
         let [a, b, c, d] = self.numbers();
         a.merge(c).merge(b.merge(d))
     }
@@ -231,13 +260,13 @@ impl<E: Eight, const CERT: bool> Acc<E, CERT> {
 
     /// The sum over the eight lanes.
     #[inline(always)]
-    pub(crate) fn fold8(self) -> Acc<f64, CERT> {
+    pub fn fold8(self) -> Acc<f64, CERT> {
         self.half().fold4()
     }
 
     /// The sum over the eight lanes for each of four vectors.
     #[inline(always)]
-    pub(crate) fn fold8_each([a, b, c, d]: [Self; 4]) -> Acc<E::Half, CERT> {
+    pub fn fold8_each([a, b, c, d]: [Self; 4]) -> Acc<E::Half, CERT> {
         let (a, b, c, d) = (a.half(), b.half(), c.half(), d.half());
         let s = E::Half::transpose([a.s, b.s, c.s, d.s]);
         let e = E::Half::transpose([a.c, b.c, c.c, d.c]);
@@ -269,7 +298,7 @@ impl<E: Eight, const CERT: bool> Acc<E, CERT> {
 impl<const CERT: bool> Acc<f64, CERT> {
     /// The rounded sum and the sum of its errors.
     #[inline(always)]
-    pub(crate) fn parts(self) -> (f64, f64) {
+    pub fn parts(self) -> (f64, f64) {
         (self.s, self.c)
     }
 }
@@ -304,7 +333,7 @@ impl<L: Lanes> Acc<L, true> {
     /// the same number and not zero, it is the exact sum, correctly rounded. `terms` bounds the
     /// number of terms in a lane, and `tiny` is an [`underflow`].
     #[inline(always)]
-    pub(crate) fn ends(self, terms: usize, tiny: f64) -> [L; 2] {
+    pub fn ends(self, terms: usize, tiny: f64) -> [L; 2] {
         const U: f64 = f64::EPSILON / 2.0;
         // Four units more than the errors need cover the rounding of this function.
         let units = (terms as f64 + 16.0) * (1.0 + 1.0 / 1024.0);
@@ -313,11 +342,28 @@ impl<L: Lanes> Acc<L, true> {
     }
 }
 
+impl<E: Eight> Acc<E, true> {
+    /// [`Acc::is_zero`] for each lane.
+    #[inline(always)]
+    pub fn zeros(self) -> [bool; 8] {
+        let mut parts = [[0.0; 8]; 3];
+        self.s.store(&mut parts[0]);
+        self.c.store(&mut parts[1]);
+        self.g.store(&mut parts[2]);
+        let mut zeros = [true; 8];
+        for part in parts {
+            for (zero, x) in zeros.iter_mut().zip(part) {
+                *zero &= x == 0.0;
+            }
+        }
+        zeros
+    }
+}
 impl Acc<f64, true> {
     /// The exact sum, correctly rounded, unless it is zero or the certificate of this module
     /// fails, see [`Acc::ends`].
     #[inline(always)]
-    pub(crate) fn rounded(self, terms: usize, tiny: f64) -> Option<f64> {
+    pub fn rounded(self, terms: usize, tiny: f64) -> Option<f64> {
         let [low, high] = self.ends(terms, tiny);
         (low == high && low != 0.0).then_some(low)
     }
@@ -329,14 +375,14 @@ impl Acc<f64, true> {
     /// The errors are multiples of the last place of the smallest number. As long as their
     /// magnitudes add up to less than that number, no sum of them needs more than 53 bits.
     #[inline(always)]
-    pub(crate) fn has_exact_errors(self, smallest: f64) -> bool {
+    pub fn has_exact_errors(self, smallest: f64) -> bool {
         self.g < smallest
     }
 
     /// Whether the sum is zero and nothing was rounded away. The exact sum is then zero as
     /// well, unless a product came near the smallest numbers.
     #[inline(always)]
-    pub(crate) fn is_zero(self) -> bool {
+    pub fn is_zero(self) -> bool {
         self.s == 0.0 && self.c == 0.0 && self.g == 0.0
     }
 }
@@ -349,17 +395,17 @@ impl Acc<f64, true> {
 /// ordinary results that it does not matter there. It stays a normal number, because some
 /// CPUs are slow when they compute a subnormal one.
 #[inline(always)]
-pub(crate) fn underflow(products: usize, third: f64) -> f64 {
+pub fn underflow(products: usize, third: f64) -> f64 {
     const SCALE: f64 = f64::from_bits((1023 - 1010) << 52);
     products as f64 * (2.0 + third) * SCALE
 }
 
 /// Below this many rows or numbers, a sum can take them one by one.
-pub(crate) const ONE_BY_ONE: usize = 16;
+pub const ONE_BY_ONE: usize = 16;
 
 /// An upper bound of the number of terms in a lane, for `n` rows or numbers.
 #[inline(always)]
-pub(crate) fn per_lane(n: usize) -> usize {
+pub fn per_lane(n: usize) -> usize {
     ONE_BY_ONE + n / 8
 }
 

@@ -98,10 +98,10 @@ inline dim3 threadIdx{0, 0, 0};
 inline dim3 blockDim{1, 1, 1};
 
 template <class Kernel, class... Args>
-void rgs_launch_linear(int n, Kernel kernel, Args... args) {
+void rgs_launch_linear(size_t n, Kernel kernel, Args... args) {
     blockDim = {1u, 1u, 1u};
     threadIdx = {0u, 0u, 0u};
-    for (int i = 0; i < n; ++i) {
+    for (size_t i = 0; i < n; ++i) {
         blockIdx = {static_cast<unsigned>(i), 0u, 0u};
         kernel(args...);
     }

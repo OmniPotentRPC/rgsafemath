@@ -31,32 +31,39 @@ mod simd_wasm;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm_select;
 
+pub mod affine_norm;
 pub mod batchgeom;
 pub mod binary128;
 pub mod centered_crt;
 pub mod cert;
 pub mod circular;
+pub mod cutoff;
+pub mod dense;
 pub mod dispatch;
 pub mod double_double;
 pub mod eft;
 pub mod eig_cert;
 pub mod elem;
 mod environment;
+pub mod erfcx_moments;
 pub mod exact;
 pub mod frameops;
 pub mod goal_cert;
+pub mod gth_dense;
 pub mod half;
 pub mod hwtopo;
 pub mod hyperbolic;
 // The builds without SIMD use only part of it.
 #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
-mod lanes;
+pub mod lanes;
+pub mod logdet_moment;
 mod opt;
 pub mod ordered;
 pub mod outward;
 pub mod ozaki;
 pub mod power;
 pub mod repro;
+pub mod residual_bounds;
 mod scan;
 mod shared;
 mod short_rows;
@@ -92,7 +99,8 @@ pub mod shortframe {
     pub use crate::frameops::short_sqdist;
 }
 
-pub use binary128::{Acc, Arith, Binary128, Binary128Opts, Block, Tier};
+pub use affine_norm::{affine_norm_definitely_outside, affine_norm_sq_cmp};
+pub use binary128::{Acc, Arith, Binary128, Binary128Interval, Binary128Opts, Block, Tier};
 pub use centered_crt::{
     CENTERED_MODULI, CenterMode, CenteredCrtError, CenteredCrtGemm, CenteredCrtModeCost,
     CenteredCrtRecommendation, ExactGemmBackend, ExactGemmSelect, ODD_LATTICE_MODULI,
@@ -110,6 +118,7 @@ pub use circular::{
     cos_certified, cos_certified_slice, sin_certified, sin_certified_slice, sincos_certified,
     sincos_certified_slice, tan_certified,
 };
+pub use cutoff::division_cutoff_ge;
 pub use dispatch::{
     BayesianDispatcher, DispatchPolicy, DispatcherStats, ExactGemmArm, context_features,
 };
@@ -120,9 +129,11 @@ pub use dispatch::{
 };
 pub use double_double::{dd_axpy, dd_divide, dd_dot};
 pub use eft::{
-    Neumaier, Sum2, csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro,
-    fast_two_sum, gemm_dot2, gemm_dot2_colmajor, gemv_dot2, gemv_dot2_colmajor, sum_k, sum_plain,
-    sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    Neumaier, Sum2, add_scaled_sum2, add_slice_sum2, col_sums_colmajor, col_sums_nonneg_colmajor,
+    csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro, fast_two_sum,
+    gemm_dot2, gemm_dot2_colmajor, gemv_dot2, gemv_dot2_colmajor, gemv_sum2_colmajor,
+    row_sums_add_colmajor, row_sums_colmajor, sum_k, sum_plain, sum2, sum2_seq, two_prod,
+    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
 };
 pub use eig_cert::{
     ExactGevError, GevRefineReport, ogita_aishima_sygev_refine,
@@ -142,10 +153,25 @@ pub use elem::{
     ln_fast, ln_fast_slice, ln_reduced, ln1p_certified, ln1p_certified_slice,
     ln1p_certified_slice_parallel, log2_certified, log10_certified, one_minus_sum,
 };
+pub use erfcx_moments::{
+    ERFCX_MOMENTS_MAX_ORDER, ErfcxGap, ErfcxMomentMethod, ErfcxMoments, erfcx_gap_certified,
+    erfcx_moments_certified,
+};
 pub use exact::{DenseResidualError, gemm_exact_residual, gemm_exact_residual_colmajor};
 pub use goal_cert::{
     GoalCertError, GoalCertGpBounds, GoalCertRefineResult, GoalCertResult, goal_cert_gp_posterior,
     goal_cert_gp_posterior_colmajor, goal_cert_pcg_refine, goal_cert_pcg_refine_colmajor,
+};
+pub use gth_dense::{
+    CUDA_GTH_ENTRY_POINTS, CUDA_GTH_KERNELS_SRC, GTH_CANONICAL_BLOCK, GTH_DEFAULT_MIN_PIVOT,
+    GthBatchWork, GthConfig, GthError, GthWork, equilibrate_pow2, gth_block_half,
+    gth_eliminate_batched_4, gth_eliminate_batched_4_with_scratch, gth_eliminate_batched_8,
+    gth_eliminate_batched_8_with_scratch, gth_eliminate_front, gth_front_rounding_count,
+    gth_solve_batched_4, gth_solve_batched_8, gth_solve_colmajor, gth_sym_eliminate_batched_4,
+    gth_sym_eliminate_batched_4_with_scratch, gth_sym_eliminate_batched_8,
+    gth_sym_eliminate_batched_8_with_scratch, gth_sym_eliminate_front,
+    gth_sym_front_rounding_count, gth_sym_solve_batched_4, gth_sym_solve_batched_8,
+    gth_sym_solve_colmajor,
 };
 pub use half::{
     bf16_to_f64, dot_bf16_certified, dot_f16_certified, f16_to_f64, f64_to_bf16, f64_to_f16,
@@ -158,6 +184,19 @@ pub use hyperbolic::{
     sinh_certified, sinh_certified_slice, sinhcosh_certified, sinhcosh_certified_slice,
     tanh_certified, tanh_certified_slice,
 };
+pub use lanes::batched::{
+    TriDiag, TriSign, TriTrans, TriUpLo, TrsmError, TrsmWork, add_sum2_batched_4,
+    add_sum2_batched_8, axpy_nonneg_batched_4, axpy_nonneg_batched_8, axpy_sum2_batched_4,
+    axpy_sum2_batched_8, col_sums_batched_4_colmajor, col_sums_batched_8_colmajor,
+    col_sums_nonneg_batched_4_colmajor, col_sums_nonneg_batched_8_colmajor, dot_nonneg_batched_4,
+    dot_nonneg_batched_8, dot2_batched_4, dot2_batched_8, dot2_scalar_batched_4,
+    dot2_scalar_batched_8, row_sums_batched_4_colmajor, row_sums_batched_8_colmajor, sum_nonneg,
+    sum_nonneg_batched_4, sum_nonneg_batched_8, sum2_batched_4, sum2_batched_8,
+    trsm_dot2_batched_4_colmajor, trsm_dot2_batched_4_colmajor_with_work,
+    trsm_dot2_batched_8_colmajor, trsm_dot2_batched_8_colmajor_with_work, trsm_dot2_colmajor,
+    trsm_dot2_colmajor_with_work,
+};
+pub use logdet_moment::{logdet_moment_bounds, logdet_moment_from_spectrum};
 pub use opt::{
     Boundary, DEFAULT_CHUNK_ELEMS, DEFAULT_PARALLEL_THRESHOLD, DEFAULT_STENCIL_CHUNK_CELLS,
     GridLayout, GridNeighbors, GridOrder, MAX_STENCIL_STEPS, MemoryWalk, PrefetchDistance,
@@ -177,6 +216,10 @@ pub use ozaki::{
 };
 pub use power::{cbrt_certified, hypot_certified, pow_certified};
 pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
+pub use residual_bounds::{
+    InverseResidualBound, ResidualBoundError, fma_residual_bound_colmajor, inverse_residual_bound,
+    row_abs_upper_colmajor,
+};
 pub use short_rows::dot2_rows;
 pub use siam::{
     WelfordState, acos_certified, acute_angle_rad, acute_angle_rad_with_norms, angle_rad,
@@ -209,6 +252,7 @@ pub use tuned_profiles::{
     RTX5070_SM120_PROFILE, X86_AVX2_PROFILE, ZEN5_AVX512_PROFILE, default_cpu_profile,
     runtime_cpu_profile,
 };
+pub use wide_sum::exact_weighted_dot;
 
 #[cfg(feature = "ndarray")]
 pub mod ndarray_ext {

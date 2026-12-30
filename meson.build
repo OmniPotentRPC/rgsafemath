@@ -1,7 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  version: '0.19.0',
+  version: '0.20.0',
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [
@@ -251,6 +251,16 @@ if get_option('build_tests')
     dependencies: [rgsafemath_dep],
   )
   test('exp_parity', exp_parity_test)
+
+  # The header alone, without the Rust library.
+  exp_header_test = executable(
+    'exp_header_test',
+    files('tests/exp_header_test.c'),
+    c_args: cc.get_supported_arguments('-O3', '-ffp-contract=fast'),
+    include_directories: include_directories('include'),
+    dependencies: [cc.find_library('m', required: false)],
+  )
+  test('exp_header', exp_header_test)
 
   cpp_test = executable(
     'cpp_api_test',

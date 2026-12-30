@@ -477,8 +477,8 @@ void ErfcxSliceImpl(const double *xs, double *out, size_t n) {
 }
 
 // ----------------------------------------------------------------------------
-// 3. exp: 32-entry table and degree-6 polynomial, with the bits of
-//    rgsafemath_exp_slice
+// 3. exp: 32-entry table, degree-7 polynomial, and midpoint guard, with the
+//    bits of rgsafemath_exp_slice
 // ----------------------------------------------------------------------------
 
 // Only a native-FMA target reads these table bits.
@@ -517,6 +517,7 @@ void ExpSliceImpl(const double *xs, double *out, size_t n) {
 #else
   const hn::ScalableTag<double> d;
   const hn::RebindToSigned<decltype(d)> di;
+  const hn::RebindToUnsigned<decltype(d)> du;
   const size_t N = hn::Lanes(d);
 
   const auto v_lo = hn::Set(d, -706.0);
@@ -525,14 +526,15 @@ void ExpSliceImpl(const double *xs, double *out, size_t n) {
   const auto v_ln2_hi = hn::Set(d, bits_to_f64(0x3f962e42ff000000ULL));
   const auto v_ln2_lo = hn::Set(d, bits_to_f64(0xbd7718432a1b0e26ULL));
   const auto v_ln2_lo2 = hn::Set(d, bits_to_f64(0xba09ff0342542fc3ULL));
-  const auto v_c2 = hn::Set(d, bits_to_f64(0x3fe0000000000000ULL));
-  const auto v_c3 = hn::Set(d, bits_to_f64(0x3fc555555554afd0ULL));
-  const auto v_c4 = hn::Set(d, bits_to_f64(0x3fa55555555534c2ULL));
-  const auto v_c5 = hn::Set(d, bits_to_f64(0x3f8111156a7aa42dULL));
-  const auto v_c6 = hn::Set(d, bits_to_f64(0x3f56c16f8ee77865ULL));
+  const auto v_half = hn::Set(d, 0.5);
+  const auto v_c3 = hn::Set(d, bits_to_f64(0x3fc5555555555555ULL));
+  const auto v_c4 = hn::Set(d, bits_to_f64(0x3fa555555554f078ULL));
+  const auto v_c5 = hn::Set(d, bits_to_f64(0x3f81111111130864ULL));
+  const auto v_c6 = hn::Set(d, bits_to_f64(0x3f56c170c64fd0a9ULL));
+  const auto v_c7 = hn::Set(d, bits_to_f64(0x3f2a0197cad13036ULL));
+  const auto v_eps = hn::Set(d, bits_to_f64(0x3c00000000000000ULL));
   const auto v_magic = hn::Set(d, 6755399441055744.0);  // 2^52 + 2^51
   const auto v_31 = hn::Set(di, 31);
-  const auto v_bias = hn::Set(di, 1023);
 
   alignas(64) double tbl_hi[32];
   alignas(64) double tbl_lo[32];
@@ -552,39 +554,41 @@ void ExpSliceImpl(const double *xs, double *out, size_t n) {
       continue;
     }
 
-    const auto vkf = hn::Round(hn::Mul(vx, v_inv));
-    // vkf is an integer below 2^51 in magnitude, so this sum is exact and the
-    // difference of the bit patterns is vkf as an int64_t.
-    const auto vk = hn::Sub(hn::BitCast(di, hn::Add(vkf, v_magic)),
-                            hn::BitCast(di, v_magic));
+    const auto vt = hn::MulAdd(vx, v_inv, v_magic);
+    const auto vkf = hn::Sub(vt, v_magic);
     const auto r_hi = hn::NegMulAdd(vkf, v_ln2_hi, vx);
-    hn::Vec<decltype(d)> p_lo, p_lo_err;
-    TwoProdV(d, vkf, v_ln2_lo, p_lo, p_lo_err);
-    hn::Vec<decltype(d)> r, dr1;
-    TwoSumV(d, r_hi, hn::Neg(p_lo), r, dr1);
-    const auto dr = hn::Sub(dr1, hn::MulAdd(vkf, v_ln2_lo2, p_lo_err));
+    const auto r = hn::NegMulAdd(vkf, v_ln2_lo, r_hi);
+    const auto dr = hn::NegMulAdd(
+        vkf, v_ln2_lo2, hn::NegMulAdd(vkf, v_ln2_lo, hn::Sub(r_hi, r)));
 
-    const auto vj = hn::And(vk, v_31);
-    const auto vm = hn::ShiftRight<5>(vk);
+    const auto rr = hn::Mul(r, r);
+    const auto q76 = hn::MulAdd(v_c7, r, v_c6);
+    const auto q54 = hn::MulAdd(v_c5, r, v_c4);
+    const auto q = hn::MulAdd(hn::MulAdd(q76, rr, q54), r, v_c3);
+    const auto poly_hi = hn::MulAdd(rr, hn::MulAdd(q, r, v_half), dr);
+
+    const auto word_i = hn::BitCast(di, vt);
+    const auto vj = hn::And(word_i, v_31);
     const auto vth = hn::GatherIndex(d, tbl_hi, vj);
     const auto vtl = hn::GatherIndex(d, tbl_lo, vj);
 
-    auto q = hn::MulAdd(v_c6, r, v_c5);
-    q = hn::MulAdd(q, r, v_c4);
-    q = hn::MulAdd(q, r, v_c3);
-    q = hn::MulAdd(q, r, v_c2);
-    const auto poly_hi = hn::MulAdd(hn::Mul(r, r), q, dr);
+    const auto hi = hn::MulAdd(vth, r, vth);
+    const auto s_lo = hn::MulAdd(vth, r, hn::Sub(vth, hi));
+    const auto lo = hn::Add(
+        s_lo, hn::MulAdd(vth, poly_hi, hn::MulAdd(vtl, r, vtl)));
+    const auto left = hn::Add(hi, hn::Sub(lo, v_eps));
+    const auto right = hn::Add(hi, hn::Add(lo, v_eps));
+    if (!hn::AllTrue(d, hn::Eq(left, right))) {
+      for (size_t k = 0; k < N; ++k) {
+        out[i + k] = rgsafemath_exp_certified(xs[i + k]);
+      }
+      continue;
+    }
 
-    hn::Vec<decltype(d)> pr_hi, pr_lo, s_hi, s_lo;
-    TwoProdV(d, vth, r, pr_hi, pr_lo);
-    FastTwoSumV(d, vth, pr_hi, s_hi, s_lo);
-    const auto delta = hn::Add(
-        hn::Add(s_lo, pr_lo),
-        hn::Add(vtl, hn::MulAdd(vth, poly_hi, hn::Mul(vtl, r))));
-    const auto mant = hn::Add(s_hi, delta);
-
-    const auto vscale = hn::BitCast(d, hn::ShiftLeft<52>(hn::Add(vm, v_bias)));
-    hn::StoreU(hn::Mul(mant, vscale), d, out + i);
+    const auto word_u = hn::BitCast(du, vt);
+    const auto vpower = hn::ShiftLeft<52>(hn::ShiftRight<5>(word_u));
+    const auto vy = hn::BitCast(d, hn::Add(hn::BitCast(du, left), vpower));
+    hn::StoreU(vy, d, out + i);
   }
   for (; i < n; ++i) {
     out[i] = rgsafemath_exp_certified(xs[i]);

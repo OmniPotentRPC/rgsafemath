@@ -4,6 +4,9 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Run the narrow Gram regression on the single-thread WebAssembly module and on a real 2 MiB Emscripten worker. Compare exact sums and dot products across worker counts.
+
 ## [0.20.4] - 2026-12-30
 
 ### Fixed

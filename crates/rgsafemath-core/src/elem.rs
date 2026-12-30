@@ -930,6 +930,20 @@ fn exp_close<L: Lanes>(r: L, dr: L, th: L, tl: L) -> (L, L) {
     dd_mul((th, tl), dd_add(one, exp_series(r, dr)))
 }
 
+/// A refined exponential without applying the power of two. The second
+/// result is the reduction word for `scale_by_bits5` or [`exp_scale_exponent`].
+#[inline(always)]
+pub(crate) fn exp_close_unscaled<L: Lanes + TableLanes>(x: L) -> ((L, L), L) {
+    let (t, r, dr) = exp_reduce_lanes(x);
+    let (th, tl) = L::lookup32(t, &EXP2);
+    (exp_close(r, dr, th, tl), t)
+}
+
+#[inline(always)]
+pub(crate) fn exp_scale_exponent(t: f64) -> i32 {
+    ((t - ROUND_SHIFT) as i32) >> 5
+}
+
 #[inline(always)]
 fn exp_refine<L: Lanes>(r: L, dr: L, th: L, tl: L) -> (L, L) {
     exp_product((th, tl), exp_reduced_polynomial(r, dr))
@@ -1032,7 +1046,7 @@ fn exp_boundary_inline(x: f64) -> f64 {
     if close {
         (hi, lo) = exp_close(r, dr, th, tl);
     }
-    let m = ((t - ROUND_SHIFT) as i32) >> 5;
+    let m = exp_scale_exponent(t);
     if x < EXP_NORMAL_THRESHOLD {
         exp_subnormal(hi, lo, m)
     } else {

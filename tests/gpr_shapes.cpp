@@ -9,12 +9,6 @@
 #include <stdexcept>
 #include <vector>
 
-extern "C" int gpr_training_product_gemm_v1(void *, int, int, int64_t, int64_t,
-                                            int64_t, double, const double *,
-                                            int64_t, const double *, int64_t,
-                                            double, double *, int64_t, char *,
-                                            size_t);
-
 namespace {
 void require(bool ok, const char *msg) {
   if (!ok)

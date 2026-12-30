@@ -1,7 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  version: '0.20.5',
+  version: '0.20.6',
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [
@@ -57,7 +57,9 @@ if get_option('scalar_only')
   subdir_done()
 endif
 
-py = import('python').find_installation('python3')
+# The archive helpers use only the standard library. A separate python3
+# on PATH may predate the interpreter running Meson.
+py = import('python').find_installation()
 cc = meson.get_compiler('c')
 cpp = meson.get_compiler('cpp')
 m_dep = cc.find_library('m', required: false)
@@ -154,6 +156,8 @@ rgsafemath_api_headers = files(
   'include/rgsafemath.hpp',
   'include/rgsafemath_solve.hpp',
   'include/rgsafemath_eigensystem.hpp',
+  'include/rgsafemath_gram.h',
+  'include/rgsafemath_gram.hpp',
 )
 rgsafemath_cpp_headers = rgsafemath_scalar_headers + rgsafemath_api_headers
 if do_install

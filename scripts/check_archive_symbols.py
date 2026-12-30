@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fail when a static archive keeps a global symbol outside rgsafemath_."""
 
+from __future__ import annotations
+
 import subprocess
 import sys
 

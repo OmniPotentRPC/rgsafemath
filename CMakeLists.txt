@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(rgsafemath VERSION 0.20.5 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.20.6 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -74,7 +74,7 @@ if(RGSAFEMATH_SCALAR_ONLY)
 endif()
 
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
+find_package(Python3 3.7 COMPONENTS Interpreter REQUIRED)
 
 set(RGSAFEMATH_CARGO_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo-target")
 set(RGSAFEMATH_CARGO_TARGET "$ENV{CARGO_BUILD_TARGET}" CACHE STRING "Rust target for Cargo; empty builds for the host")
@@ -344,6 +344,8 @@ install(FILES
   include/rgsafemath.hpp
   include/rgsafemath_solve.hpp
   include/rgsafemath_eigensystem.hpp
+  include/rgsafemath_gram.h
+  include/rgsafemath_gram.hpp
   include/rgsafemath_dlpack.h
   include/rgsafemath_eigen.hpp
   include/rgsafemath_mpi.h

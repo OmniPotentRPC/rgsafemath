@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Exercise the column-major training product through its external C interface.
+#include "rgsafemath_gram.h"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -8,15 +10,6 @@
 #include <limits>
 #include <stdexcept>
 #include <vector>
-
-extern "C" {
-void *gpr_training_product_create_v1(char *, size_t);
-void gpr_training_product_destroy_v1(void *);
-int gpr_training_product_gemm_v1(void *, int, int, int64_t, int64_t, int64_t,
-                                 double, const double *, int64_t,
-                                 const double *, int64_t, double, double *,
-                                 int64_t, char *, size_t);
-}
 
 namespace {
 constexpr int m = 8, n = 12, k = 16;

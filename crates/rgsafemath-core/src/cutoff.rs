@@ -1,4 +1,4 @@
-// MIT License
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
 //! Exact binary64 division-threshold inversion.
@@ -64,12 +64,9 @@ pub fn division_cutoff_ge(bound: f64, divisor: f64) -> f64 {
     let (mp, ep) = unpack_nonneg(u - 1);
     let (md, ed) = unpack_nonneg(divisor.to_bits());
     let e = eb.min(ep);
-    // Midpoint between prev(bound) and bound is ((mb << (eb - e)) + (mp << (ep - e))) * 2^(e - 1).
     let m = (((mb as u128) << (eb - e)) + ((mp as u128) << (ep - e))) * (md as u128);
     let exponent = e - 1 + ed;
     let mut q = exponent + 127 - m.leading_zeros() as i32;
-    // Under round-to-nearest-even, an exact midpoint rounds up to `bound` iff
-    // `bound` has an even LSB (`u & 1 == 0`); odd `bound` requires strict `>`.
     let strict = (u & 1) != 0;
     if q > 1023 {
         return f64::INFINITY;

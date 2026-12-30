@@ -131,6 +131,12 @@ def upperfloat(x: Q) -> float:
 
 
 def certify(special_rs: Path, out_json: Path | None, panels_depth: int = 8) -> dict:
+    """Certify global relative bounds for R0 = (1 - t) P0 / (6 Q0) and
+    R1 = (1 - t)^2 P1 / (36 Q1) under t = (x - 3)/(x + 3) via exact rational
+    Bernstein subdivision on eps0 = R0' - 2 x R0 + 2 / sqrt(pi) and
+    (x + 1) * (R1' - 2 x R1 + 2 R0), combined with the initial-value Green
+    function on [0, 1] and 39 exact algebraic identity checks.
+    """
     src = special_rs.read_text()
     p0, q0, p1, q1 = [coef(src, name) for name in ["ERFCX_P", "ERFCX_Q", "SLOPE_P", "SLOPE_Q"]]
 
@@ -144,14 +150,12 @@ def certify(special_rs: Path, out_json: Path | None, panels_depth: int = 8) -> d
     c0 = (c_lo + c_hi) / 2
     c_err = max(c0 - c_lo, c_hi - c0)
 
-    # t = (x - 3)/(x + 3); R0 = (1 - t) P0 / (6 Q0), R1 = (1 - t)^2 P1 / (36 Q1).
     tm = [Q(1), Q(-1)]
     tp = [Q(1), Q(1)]
     tm2 = poly_mul(tm, tm)
     d0 = deriv_num(p0, q0)
     d1 = deriv_num(p1, q1)
 
-    # eps0 = R0' - 2 x R0 + 2 / sqrt(pi)
     n0 = poly_add(
         poly_sub(
             poly_scale(
@@ -162,7 +166,6 @@ def certify(special_rs: Path, out_json: Path | None, panels_depth: int = 8) -> d
         ),
         poly_scale(poly_mul(q0, q0), c0),
     )
-    # (x + 1) * eps1, where eps1 = R1' - 2 x R1 + 2 R0
     n1 = poly_mul(
         [Q(4), Q(2)],
         poly_add(
@@ -201,7 +204,6 @@ def certify(special_rs: Path, out_json: Path | None, panels_depth: int = 8) -> d
         suffix.append((m0 * shi / 2, (m0 + m1) * shi / 2))
     suffix = suffix[::-1]
 
-    # Initial-value Green function on small x in [0, 1].
     r00 = peval(p0, Q(-1)) / peval(q0, Q(-1)) / 3
     r10 = peval(p1, Q(-1)) / peval(q1, Q(-1)) / 9
     err00 = abs(r00 - 1)
@@ -228,7 +230,6 @@ def certify(special_rs: Path, out_json: Path | None, panels_depth: int = 8) -> d
         left_count += 1
         xl = xh
 
-    # Independent algebraic identity check at 39 exact rational samples.
     for i in range(1, 40):
         t = Q(i - 20, 20)
         x = 3 * (1 + t) / (1 - t)

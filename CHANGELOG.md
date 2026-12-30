@@ -4,26 +4,38 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-29
+
+### Changed
+- The `Binary128Interval` type exposes standard `core::ops::{Add, Sub, Mul, Div, Neg}` trait implementations in `rgsafemath-core`.
+- The `ResidualDims` struct groups row and column dimensions for outward column-major residual bounds, keeping the public Rust signature within four arguments.
+
+### Fixed
+- Added `all_equal` to the AArch64 vector (`V64x2`) lane implementation (`crates/rgsafemath-core/src/lanes.rs`) using IEEE-754 ordered comparisons so AArch64 wheels and C libraries compile cleanly.
+- Stored `MAX_INNER_DIM` as `u64` in `crates/rgsafemath-core/src/residual_bounds.rs` so 32-bit `wasm32` and Pyodide builds no longer overflow `usize` during constant evaluation.
+- Aligned the C++20 short plain single instruction, multiple data (SIMD) reduction path (`include/rgsafemath.hpp`) for `8 <= n <= 32` with the four-block eight-lane pairwise tree and `2^-800` lower window bound in `rgsafemath-core`, preventing contraction drift under `-ffp-contract=fast`.
+- Reflowed Org documentation under `docs/orgmode/` to pass `snapper --check`.
+
 ## [0.20.0] - 2026-12-29
 
 ### Added
-- `rgsafemath_exp_array` in the C header `rgsafemath_exp.h` returns the exponential of every value of an array with the bits of `rgsafemath_exp_scalar`. It takes four values at a time on a CPU with AVX2 and FMA.
-- `rgsafemath_fma_scalar` in the same header returns `a * b + c`, rounded once, for every input and on every CPU.
-- Certified numerical enclosures across Rust (`rgsafemath-core`), C11 ABI (`rgsafemath-capi`), and Fortran: scalar division and affine norm-squared bounds, exact weighted dot products, log-determinant moment bounds, inverse residual bounds, row-absolute upper bounds, and FMA residual bounds.
-- Certified integer recovery plans (`ozaki`) and GPRidge integration (`integrations/gpridge`): covariance, kernel exponential enclosure, certified Gram filter, and GPU/WASM training-product kernels.
-- Deterministic dense tier (`rgsafemath-blas` CBLAS/FlexiBLAS drop-in), zero-allocation SIMD dense subtraction-free GTH and symmetric conductance LDL^T kernels, 4/8-lane AoSoA batched compensated kernels (`trsm_dot2`), and device-resident CUDA batched and cuBLAS DMMA GTH kernels.
-- Extended four-lane SIMD traits with joined loads, partial and streaming stores, minimum, truncation, and comparisons.
+- The `rgsafemath_exp.h` header adds `rgsafemath_exp_array`, returning the exponential of each array element with the exact bits of `rgsafemath_exp_scalar`. Processors with Advanced Vector Extensions 2 (AVX2) and fused multiply-add (FMA) evaluate four values per vector step.
+- The same header adds `rgsafemath_fma_scalar`, computing `a * b + c` with a single rounding on every processor.
+- Rust (`rgsafemath-core`), C11 (`rgsafemath-capi`), and Fortran add certified numerical enclosures. They cover scalar division cutoffs and 3D affine norm-squared comparisons, exact weighted dot products, and outward `Binary128Interval` arithmetic with `erfcx` moment enclosures. They also add third-order log-determinant moment bounds and outward matrix residual bounds (`row_abs_upper_colmajor`, `fma_residual_bound_colmajor`, and `inverse_residual_bound`).
+- The `ozaki` module adds certified integer recovery plans, and `integrations/gpridge` adds covariance and kernel exponential enclosures along with certified Gram filtering and WebAssembly or GPU training-product kernels.
+- The `rgsafemath-blas` crate adds a deterministic C Basic Linear Algebra Subprograms (CBLAS) and FlexiBLAS drop-in tier. Core adds zero-allocation single instruction, multiple data (SIMD) Grassmann-Taksar-Heyman (GTH) and symmetric conductance `LDL^T` solvers, array of structures of arrays (AoSoA) batched `trsm_dot2` kernels, and device-resident CUDA batched and cuBLAS double-precision matrix multiply-accumulate (DMMA) GTH kernels.
+- Four-lane SIMD traits gain joined loads and partial or streaming stores. They also add elementwise minimum and truncation alongside lane comparisons.
 
 ### Changed
-- `rgsafemath_exp_scalar` uses the FMA instruction whenever the CPU has it, also in a build for any x86-64 CPU. Other CPUs use a software version from the header in place of `fma` of the C library. The bits do not change.
-- Distance kernels process four rows at a time; exact GEMM tiles keep sums in registers, use norms for sum scales, share narrow column strips, and assign one row per lane for narrow products; compensated products reuse the certified kernel; Ozaki Scheme II multiplies 16-bit integer pairs for exact Gram matrices.
-- Short parallel loops share work across awake worker threads via an atomic counter, terminate cleanly in forked children, and probe L1 cache size without requiring `libhwloc`.
-- GPU exact accumulators use 53-bit digits with a dedicated scratch pool for sums and dot products.
+- The scalar exponential `rgsafemath_exp_scalar` executes hardware FMA whenever the processor supports it, including generic x86-64 builds. Processors without FMA execute the header's software implementation instead of the C library `fma` symbol, preserving every output bit.
+- Distance kernels process four rows per iteration. Register-resident tiles evaluate general matrix multiplication (GEMM), scale sums by norms, and share narrow column strips across lanes. Compensated products reuse the certified kernel. Ozaki Scheme II multiplies 16-bit integer pairs for exact Gram matrices.
+- Short parallel loops dispatch work across awake threads through an atomic counter and terminate cleanly inside forked children. Cache detection now probes L1 size without requiring `libhwloc`.
+- GPU exact accumulators switch to 53-bit digits backed by a dedicated scratch pool for sums and dot products.
 
 ### Fixed
 - Aligned the Google Highway `exp` kernel (`integrations/highway/rgsafemath_highway.cc`) and `tests/exp_header_test.c` digest with the degree-7 midpoint-refined `exp_certified` kernel.
-- Preserved plain dot products of huge and tiny factors, refused overflowing product sizes, guarded empty-product estimates, wrap-around addresses, and streaming-walk bit invariance, and restricted the AVX-512F binary128 path to AVX-512F instructions only.
-- Fixed HIP benchmark summation for infinities and tiny numbers, thread-gated Ozaki sums without `par`, added explicit `strict=True` in `tests/python/test_jax_ops.py`, and refreshed platform-independent `statistics.tsv` oracles.
+- Preserved plain dot products across extreme-exponent and subnormal factors, rejected overflowing product dimensions, and guarded empty-product estimates and wrap-around pointers. Restricted the AVX-512F binary128 path to AVX-512F instructions only and eliminated production `.unwrap()` and `.expect()` calls across `rgsafemath-core`.
+- Fixed Heterogeneous-compute Interface for Portability (HIP) benchmark summation for infinities and subnormal inputs, restricted threaded Ozaki sums to the `par` feature, enforced `strict=True` in `tests/python/test_jax_ops.py`, and refreshed platform-independent `statistics.tsv` oracles.
 
 ## [0.19.0] - 2026-12-29
 

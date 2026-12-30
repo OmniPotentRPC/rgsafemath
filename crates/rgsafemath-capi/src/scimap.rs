@@ -1,4 +1,4 @@
-// MIT License
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
 //! C11 ABI bindings for certified Layer-1 numerical primitives:
@@ -6,16 +6,17 @@
 //! - `affine_norm_sq_cmp` (exact full-range 3D affine squared-norm predicate)
 //! - `exact_weighted_dot` (exact single-rounding `sum w_i x_i y_i`)
 //! - `logdet_moment_bounds` (third-order scalar `ln det(I + E)` residual enclosure)
-//! - `erfcx_moments_certified` & `erfcx_gap_certified` (jointly certified erfcx moments up to order 64)
-//! - `row_abs_upper_cm`, `fma_residual_bound_cm`, & `inverse_residual_bound` (outward matrix residual envelopes)
+//! - `erfcx_moments_certified` and `erfcx_gap_certified` (jointly certified erfcx moments up to order 64)
+//! - `row_abs_upper_cm`, `fma_residual_bound_cm`, and `inverse_residual_bound` (outward matrix residual envelopes)
 
 use core::cmp::Ordering;
 use core::slice;
 
 use rgsafemath_core::{
-    ERFCX_MOMENTS_MAX_ORDER, ResidualBoundError, affine_norm_sq_cmp, division_cutoff_ge,
-    erfcx_gap_certified, erfcx_moments_certified, exact_weighted_dot, fma_residual_bound_colmajor,
-    inverse_residual_bound, logdet_moment_bounds, row_abs_upper_colmajor,
+    ERFCX_MOMENTS_MAX_ORDER, ResidualBoundError, ResidualDims, affine_norm_sq_cmp,
+    division_cutoff_ge, erfcx_gap_certified, erfcx_moments_certified, exact_weighted_dot,
+    fma_residual_bound_colmajor, inverse_residual_bound, logdet_moment_bounds,
+    row_abs_upper_colmajor,
 };
 
 use crate::{
@@ -51,6 +52,7 @@ unsafe fn read_slice<'a, T>(ptr: *const T, len: usize) -> Result<&'a [T], i32> {
     if len == 0 {
         Ok(&[])
     } else {
+        // SAFETY: `check_read` verified pointer bounds and caller guarantees readable validity for `len` elements.
         Ok(unsafe { slice::from_raw_parts(ptr, len) })
     }
 }
@@ -61,6 +63,7 @@ unsafe fn write_slice<'a, T>(ptr: *mut T, len: usize) -> Result<&'a mut [T], i32
     if len == 0 {
         Ok(&mut [])
     } else {
+        // SAFETY: `check_write` verified pointer bounds and caller guarantees exclusive writable validity for `len` elements.
         Ok(unsafe { slice::from_raw_parts_mut(ptr, len) })
     }
 }
@@ -75,23 +78,20 @@ fn map_residual_err(err: ResidualBoundError) -> i32 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 1. Exact binary64 division threshold inversion
-// ---------------------------------------------------------------------------
-
+/// Return the least binary64 `cut` satisfying `fl_RN(x / divisor) >= bound` for `x >= cut`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_division_cutoff_ge(bound: f64, divisor: f64) -> f64 {
     division_cutoff_ge(bound, divisor)
 }
 
-// ---------------------------------------------------------------------------
-// 2. Exact full-range 3D affine squared-norm predicate
-// ---------------------------------------------------------------------------
-
 /// Compare `||q - p + sum_j s[j] * h[j]||_2^2` against `radius^2` exactly.
 ///
 /// `h` is column-major 3x3 (`[h00, h10, h20, h01, h11, h21, h02, h12, h22]`).
 /// Writes `-1` (`<`), `0` (`==`), or `+1` (`>`) into `*out_cmp`.
+///
+/// # Safety
+/// `p`, `q`, and `s` must point to 3 readable elements, `h` to 9 readable elements,
+/// and `out_cmp` to 1 writable `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_affine_norm_sq_cmp(
     p: *const f64,
@@ -109,14 +109,18 @@ pub unsafe extern "C" fn rgsafemath_affine_norm_sq_cmp(
     {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
+    // SAFETY: pointer validity and alignment were checked above; caller guarantees readability.
     let p_arr = unsafe { *(p as *const [f64; 3]) };
+    // SAFETY: pointer validity and alignment were checked above; caller guarantees readability.
     let q_arr = unsafe { *(q as *const [f64; 3]) };
+    // SAFETY: pointer validity and alignment were checked above; caller guarantees readability.
     let h_flat = unsafe { *(h as *const [f64; 9]) };
     let h_cols = [
         [h_flat[0], h_flat[1], h_flat[2]],
         [h_flat[3], h_flat[4], h_flat[5]],
         [h_flat[6], h_flat[7], h_flat[8]],
     ];
+    // SAFETY: pointer validity and alignment were checked above; caller guarantees readability.
     let s_arr = unsafe { *(s as *const [i32; 3]) };
     let Some(ord) = affine_norm_sq_cmp(p_arr, q_arr, h_cols, s_arr, radius) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
@@ -126,14 +130,16 @@ pub unsafe extern "C" fn rgsafemath_affine_norm_sq_cmp(
         Ordering::Equal => 0,
         Ordering::Greater => 1,
     };
+    // SAFETY: `out_cmp` was validated for writing one `i32`.
     unsafe { out_cmp.write(code) };
     RGSAFEMATH_OK
 }
 
-// ---------------------------------------------------------------------------
-// 3. Exact weighted dot product
-// ---------------------------------------------------------------------------
-
+/// Compute exact single-rounding weighted dot product `sum_i w[i] * a[i] * b[i]`.
+///
+/// # Safety
+/// When `n > 0`, `a`, `b`, and `w` must point to `n` readable `f64` elements;
+/// `out` must point to 1 writable `f64`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_exact_weighted_dot(
     a: *const f64,
@@ -146,21 +152,25 @@ pub unsafe extern "C" fn rgsafemath_exact_weighted_dot(
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let (Ok(sa), Ok(sb), Ok(sw)) = (
+        // SAFETY: caller guarantees `a`, `b`, and `w` are readable for `n` elements.
         unsafe { read_slice(a, n) },
+        // SAFETY: caller guarantees `b` is readable for `n` elements.
         unsafe { read_slice(b, n) },
+        // SAFETY: caller guarantees `w` is readable for `n` elements.
         unsafe { read_slice(w, n) },
     ) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
     let val = exact_weighted_dot(sa, sb, sw);
+    // SAFETY: `out` was validated for writing one `f64`.
     unsafe { out.write(val) };
     RGSAFEMATH_OK
 }
 
-// ---------------------------------------------------------------------------
-// 4. Third-order scalar log-determinant residual moment enclosure
-// ---------------------------------------------------------------------------
-
+/// Compute outward third-order log-determinant residual moment bounds for `ln det(I + W)`.
+///
+/// # Safety
+/// `out_lo` and `out_hi` must be distinct pointers each writable for one `f64`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_logdet_moment_bounds(
     trace_lo: f64,
@@ -177,6 +187,7 @@ pub unsafe extern "C" fn rgsafemath_logdet_moment_bounds(
     let Some(iv) = logdet_moment_bounds(trace_lo, trace_hi, sq_lo, sq_hi, rho) else {
         return RGSAFEMATH_ERR_RANGE;
     };
+    // SAFETY: `out_lo` and `out_hi` are distinct and validated for one writable `f64`.
     unsafe {
         out_lo.write(iv.lo);
         out_hi.write(iv.hi);
@@ -184,12 +195,12 @@ pub unsafe extern "C" fn rgsafemath_logdet_moment_bounds(
     RGSAFEMATH_OK
 }
 
-// ---------------------------------------------------------------------------
-// 5. Jointly certified erfcx moments (0..=max_order) and asymptotic gap
-// ---------------------------------------------------------------------------
-
 /// Compute certified enclosures `[out_lo[j], out_hi[j]]` for `j = 0..=max_order`
 /// of `F_j(x) = (-1)^j erfcx^(j)(x)` for `x >= 0` and `max_order <= 64`.
+///
+/// # Safety
+/// `out_lo` and `out_hi` must point to distinct writable buffers of length `max_order + 1`.
+/// When non-null, `out_method` must point to 1 writable `u32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_erfcx_moments_certified(
     x: f64,
@@ -202,6 +213,7 @@ pub unsafe extern "C" fn rgsafemath_erfcx_moments_certified(
         return RGSAFEMATH_ERR_RANGE;
     }
     let count = max_order + 1;
+    // SAFETY: caller guarantees `out_lo` and `out_hi` are distinct writable buffers of `count` elements.
     let (Ok(slo), Ok(shi)) = (unsafe { write_slice(out_lo, count) }, unsafe {
         write_slice(out_hi, count)
     }) else {
@@ -218,6 +230,7 @@ pub unsafe extern "C" fn rgsafemath_erfcx_moments_certified(
         shi[j] = res.moments[j].hi;
     }
     if !out_method.is_null() {
+        // SAFETY: `out_method` is non-null and validated for writing one `u32`.
         unsafe { out_method.write(res.method as u32) };
     }
     RGSAFEMATH_OK
@@ -225,6 +238,10 @@ pub unsafe extern "C" fn rgsafemath_erfcx_moments_certified(
 
 /// Compute certified enclosure of the asymptotic gap `erfcx(x) - 1 / (sqrt(pi) x) < 0`
 /// for `x > 0`.
+///
+/// # Safety
+/// `out_lo` and `out_hi` must be distinct writable pointers for one `f64`.
+/// When non-null, `out_method` must point to 1 writable `u32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_erfcx_gap_certified(
     x: f64,
@@ -241,22 +258,23 @@ pub unsafe extern "C" fn rgsafemath_erfcx_gap_certified(
     let Some(res) = erfcx_gap_certified(x) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
+    // SAFETY: `out_lo` and `out_hi` are distinct and validated for one writable `f64`.
     unsafe {
         out_lo.write(res.interval.lo);
         out_hi.write(res.interval.hi);
     }
     if !out_method.is_null() {
+        // SAFETY: `out_method` is non-null and validated for writing one `u32`.
         unsafe { out_method.write(res.method as u32) };
     }
     RGSAFEMATH_OK
 }
 
-// ---------------------------------------------------------------------------
-// 6. Generic outward matrix residual and Neumann inverse error bounds
-// ---------------------------------------------------------------------------
-
 /// Compute outward row-wise absolute sum upper bounds `row_out[i] >= sum_j |A[i, j]|`
 /// for a column-major `m x k` matrix `A`.
+///
+/// # Safety
+/// `a` must be readable for `m * k` elements and `row_out` must be writable for `m` elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_row_abs_upper_cm(
     m: usize,
@@ -267,6 +285,7 @@ pub unsafe extern "C" fn rgsafemath_row_abs_upper_cm(
     let Some(mk) = m.checked_mul(k) else {
         return RGSAFEMATH_ERR_SHAPE;
     };
+    // SAFETY: caller guarantees `a` is readable for `m * k` and `row_out` is writable for `m`.
     let (Ok(sa), Ok(srow)) = (unsafe { read_slice(a, mk) }, unsafe {
         write_slice(row_out, m)
     }) else {
@@ -280,8 +299,12 @@ pub unsafe extern "C" fn rgsafemath_row_abs_upper_cm(
 
 /// Compute sequential FMA residual `R = C - A * B` (column-major) and outward
 /// entrywise absolute error radii `E` using precomputed `row_abs >= |A| * 1`.
+///
+/// # Safety
+/// `a`, `b`, `c`, and `row_abs` must be readable for `m * k`, `k * n`, `m * n`,
+/// and `m` elements respectively; `r_out` and `e_out` must be distinct writable
+/// buffers of length `m * n`.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn rgsafemath_fma_residual_bound_cm(
     m: usize,
     k: usize,
@@ -301,16 +324,22 @@ pub unsafe extern "C" fn rgsafemath_fma_residual_bound_cm(
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
     let (Ok(sa), Ok(sb), Ok(sc), Ok(srow), Ok(sr), Ok(se)) = (
+        // SAFETY: caller guarantees `a` is readable for `m * k` elements.
         unsafe { read_slice(a, mk) },
+        // SAFETY: caller guarantees `b` is readable for `k * n` elements.
         unsafe { read_slice(b, kn) },
+        // SAFETY: caller guarantees `c` is readable for `m * n` elements.
         unsafe { read_slice(c, mn) },
+        // SAFETY: caller guarantees `row_abs` is readable for `m` elements.
         unsafe { read_slice(row_abs, m) },
+        // SAFETY: caller guarantees `r_out` is writable for `m * n` elements.
         unsafe { write_slice(r_out, mn) },
+        // SAFETY: caller guarantees `e_out` is writable for `m * n` elements and distinct from `r_out`.
         unsafe { write_slice(e_out, mn) },
     ) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
-    match fma_residual_bound_colmajor(m, k, n, sa, sb, sc, srow, sr, se) {
+    match fma_residual_bound_colmajor(ResidualDims::new(m, k, n), sa, sb, sc, srow, sr, se) {
         Ok(()) => RGSAFEMATH_OK,
         Err(err) => map_residual_err(err),
     }
@@ -318,6 +347,10 @@ pub unsafe extern "C" fn rgsafemath_fma_residual_bound_cm(
 
 /// Certify `||I - A Z||_inf < 1` for row-major `n x n` matrices `A` and `Z`,
 /// writing outward bounds on `||I - A Z||_inf`, `||Z||_inf`, and `||A^-1 - Z||_inf`.
+///
+/// # Safety
+/// `a` and `z` must be readable for `n * n` elements; `out_r_inf`, `out_z_inf`,
+/// and `out_inv_error` must each point to 1 writable `f64`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_inverse_residual_bound(
     n: usize,
@@ -336,11 +369,13 @@ pub unsafe extern "C" fn rgsafemath_inverse_residual_bound(
     {
         return RGSAFEMATH_ERR_INVALID_ARG;
     }
+    // SAFETY: caller guarantees `a` and `z` are readable for `n * n` elements.
     let (Ok(sa), Ok(sz)) = (unsafe { read_slice(a, nn) }, unsafe { read_slice(z, nn) }) else {
         return RGSAFEMATH_ERR_INVALID_ARG;
     };
     match inverse_residual_bound(n, sa, sz) {
         Ok(res) => {
+            // SAFETY: all three output pointers were validated for writing one `f64`.
             unsafe {
                 out_r_inf.write(res.r_inf);
                 out_z_inf.write(res.z_inf);
@@ -437,7 +472,6 @@ mod tests {
         );
         assert!(hi < 0.0 && lo <= hi);
 
-        // Residual bounds smoke check (2x2 identity).
         let a2 = [4.0, 1.0, 1.0, 3.0];
         let z2 = [3.0 / 11.0, -1.0 / 11.0, -1.0 / 11.0, 4.0 / 11.0];
         let mut r_inf = 0.0;

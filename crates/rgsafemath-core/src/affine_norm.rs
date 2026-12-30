@@ -1,4 +1,4 @@
-// MIT License
+// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
 
 //! Exact zero-allocation 3D affine squared-norm predicate over full-range
@@ -40,8 +40,8 @@ fn parts(x: f64) -> Option<(bool, u64, usize)> {
     ))
 }
 
-// Add shifted signed magnitude to a two's-complement accumulator modulo 2^(64*L).
-// The proven magnitude below 2^2132 prevents signed overflow in 2176 bits.
+/// Add shifted signed magnitude to a two's-complement accumulator modulo `2^(64*L)`.
+/// The proven magnitude below `2^2132` prevents signed overflow in 2176 bits.
 #[inline(always)]
 fn add_word(a: &mut [u64; L], mut at: usize, mut v: u64, negative: bool) {
     while v != 0 && at < L {
@@ -209,7 +209,6 @@ mod tests {
             Some(Ordering::Greater)
         );
 
-        // Exact cancellation of i32::MIN * f64::MAX + i32::MIN * (-f64::MAX) leaves subnormal q[0].
         let tiny = f64::from_bits(1);
         let h = [[f64::MAX, 0.0, 0.0], [-f64::MAX, 0.0, 0.0], [0.0, 0.0, 1.0]];
         assert_eq!(
@@ -224,7 +223,6 @@ mod tests {
             affine_norm_sq_cmp([0.0; 3], [tiny, 0.0, 0.0], h, [i32::MAX, i32::MAX, 1], 1.0),
             Some(Ordering::Greater)
         );
-        // Negative or non-finite inputs are refused.
         assert_eq!(
             affine_norm_sq_cmp([0.0; 3], [0.0; 3], [[0.0; 3]; 3], [0; 3], -1.0),
             None
@@ -241,7 +239,6 @@ mod tests {
 
     #[test]
     fn pythagorean_and_symmetric_invariance() {
-        // 3^2 + 4^2 + 12^2 = 13^2
         let p = [1.0, 2.0, 3.0];
         let q = [4.0, 6.0, 15.0];
         assert_eq!(

@@ -388,6 +388,50 @@ pub(crate) fn ln1p_dd_lanes<L: Lanes>(t: L, t_lo: L) -> (L, L) {
     (hi, lo + (r_lo - r_lo * (r - r * r)))
 }
 
+/// [`ln1p_dd`] on every lane, with the same bits, for `-0.5 <= t <= 1`.
+#[inline(always)]
+pub(crate) fn ln1p_scalar_lanes<L: Lanes + TableLanes>(t: L, t_lo: L) -> (L, L) {
+    let zero = L::splat(0.0);
+    ln_or_ln1p_lanes(zero, (L::splat(-1.0), zero), (t, t_lo))
+}
+
+/// `ln(-(m + m_lo))` in the lanes with the sign bit of `mask` set, and [`ln1p_dd`] in the
+/// others.
+#[inline(always)]
+fn ln_or_ln1p_lanes<L: Lanes + TableLanes>(
+    mask: L,
+    (m, m_lo): (L, L),
+    (t, t_lo): (L, L),
+) -> (L, L) {
+    let zero = L::splat(0.0);
+    let (s, s_lo) = two_sum(L::splat(1.0), t);
+    // The cutoff of `ln1p_dd` is strict.
+    let small = t
+        .abs_within(f64::from_bits(LN1P_SMALL.to_bits() - 1))
+        .and_not(mask);
+    let (l, l_lo, r, _) = ln_reduce_lanes(L::select(mask, -m, s), L::splat_bits(0));
+    let (hi, lo) = ln_tail(
+        L::select(small, zero, l),
+        L::select(small, zero, l_lo),
+        L::select(small, t, r),
+    );
+    let quotient = L::select(mask, m_lo, s_lo + t_lo) / L::select(mask, m, s);
+    (hi, lo + L::select(small, t_lo - t_lo * t, quotient))
+}
+
+/// `ln(1 - exp(-a))` as an unevaluated sum on every lane, for `a` in `[2^-1000, 45]`. The two
+/// formulas of the scalar kernel share one exponential and one logarithm.
+#[inline(always)]
+pub(crate) fn log1mexp_dd_lanes<L: Lanes + TableLanes>(a: L) -> (L, L) {
+    let (table, poly) = exp_split_lanes(-a);
+    let (q, q_lo) = exp_product(table, poly);
+    ln_or_ln1p_lanes(
+        a.abs_within(LN2_HI),
+        expm1_product(table, poly),
+        (-q, -q_lo),
+    )
+}
+
 /// `(k, l, l_lo, r)` with `x = 2^k z`, `ln(z) = l + l_lo + ln(1 + r)` and `|r| <= 2^-7`, for
 /// finite `x > 0`. `k` and `r` have no rounding error.
 #[inline(always)]
@@ -1357,6 +1401,13 @@ fn exp_product<L: Lanes>((t, t_lo): (L, L), (p, p_lo): (L, L)) -> (L, L) {
 #[inline(always)]
 pub(crate) fn exp_fine_dd(x: f64) -> (f64, f64) {
     let (t, p) = exp_split(x);
+    exp_product(t, p)
+}
+
+/// [`exp_fine_dd`] on every lane, with the same bits.
+#[inline(always)]
+pub(crate) fn exp_fine_dd_lanes<L: Lanes + TableLanes>(x: L) -> (L, L) {
+    let (t, p) = exp_split_lanes(x);
     exp_product(t, p)
 }
 

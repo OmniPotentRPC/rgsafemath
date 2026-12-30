@@ -70,6 +70,7 @@ mod scan;
 mod shared;
 mod short_rows;
 pub mod siam;
+pub mod sigmoid;
 pub mod simpson;
 pub mod spd;
 pub mod special;
@@ -133,9 +134,10 @@ pub use double_double::{dd_axpy, dd_divide, dd_dot};
 pub use eft::{
     Neumaier, Sum2, add_scaled_sum2, add_slice_sum2, col_sums_colmajor, col_sums_nonneg_colmajor,
     csr_dot2_residual, dot_k, dot_plain, dot2, dot2_dekker, dot2_seq, exact_fma_ro, fast_two_sum,
-    gemm_dot2, gemm_dot2_colmajor, gemv_dot2, gemv_dot2_colmajor, gemv_sum2_colmajor,
-    row_sums_add_colmajor, row_sums_colmajor, sum_k, sum_plain, sum2, sum2_seq, two_prod,
-    two_prod_fma, two_sum, unit_roundoff, verify_no_fp_contraction,
+    gemm_dot2, gemm_dot2_colmajor, gemv_dot2, gemv_dot2_colmajor, gemv_sum2_colmajor, mean2,
+    mean2_by, mean2_rows, row_sums_add_colmajor, row_sums_colmajor, sum_k, sum_plain, sum2,
+    sum2_acc, sum2_rows, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
+    verify_no_fp_contraction,
 };
 pub use eig_cert::{
     ExactGevError, GevRefineReport, ogita_aishima_sygev_refine,
@@ -219,7 +221,7 @@ pub use ozaki::{
     u64_values_fit_f64,
 };
 pub use power::{cbrt_certified, hypot_certified, pow_certified};
-pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_sum};
+pub use repro::{REPRO_LIMBS, ReproAcc, repro_dot, repro_dot_rows, repro_sum};
 pub use residual_bounds::{
     InverseResidualBound, ResidualBoundError, ResidualDims, fma_residual_bound_colmajor,
     inverse_residual_bound, row_abs_upper_colmajor,
@@ -230,9 +232,14 @@ pub use siam::{
     angle_rad_with_norms, asin_certified, asinc_certified, asinc_deriv_certified, atan2_certified,
     blue_norm2, blue_norm2_rows, chan_merge, comp_clenshaw, comp_horner, exact_sum_sign, fab_sum,
     fast_acc_sum, fused_norm_dot, fused_norm_dot_parallel, kahan_triangle_area, ldexp_f64,
-    log_sinh_positive, log1mexp, mgs2_reorthogonalize, robust_complex_div, ruiz_equilibrate,
-    ruiz_equilibrate_colmajor, ruiz_equilibrate_with_iters, ruiz_equilibrate_with_iters_colmajor,
-    safe_givens, solve_quadratic_real, subspace_angles_rad, welford_stats,
+    log_sinh_positive, log1mexp, log1mexp_slice, mgs2_reorthogonalize, robust_complex_div,
+    ruiz_equilibrate, ruiz_equilibrate_colmajor, ruiz_equilibrate_with_iters,
+    ruiz_equilibrate_with_iters_colmajor, safe_givens, solve_quadratic_real, subspace_angles_rad,
+    welford_stats,
+};
+pub use sigmoid::{
+    log_sigmoid_certified, log_sigmoid_certified_slice, log_sigmoid_f32_slice, sigmoid_certified,
+    sigmoid_certified_slice, sigmoid_f32_slice,
 };
 pub use simpson::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
 pub use spd::{
@@ -245,9 +252,10 @@ pub use special::{
     erf_certified_slice, erf_certified_slice_parallel, erfc_certified, erfc_certified_slice,
     erfc_certified_slice_parallel, erfcx_certified, erfcx_certified_slice, erfcx_deriv,
     erfcx_deriv_certified, erfcx_deriv_certified_slice, erfcx_deriv_slice, lambert_w0_certified,
-    lambert_wm1_certified, log_add_exp_certified, log_sum_exp_certified, phi1_certified,
-    phi1_certified_slice, phi2_certified, phi2_certified_slice, sincospi_certified,
-    sincospi_certified_slice, sinhc_pair_certified, sinpi_certified, sinpi_certified_slice,
+    lambert_wm1_certified, log_add_exp_certified, log_softmax_rows, log_sum_exp_certified,
+    log_sum_exp_rows, phi1_certified, phi1_certified_slice, phi2_certified, phi2_certified_slice,
+    sincospi_certified, sincospi_certified_slice, sinhc_pair_certified, sinpi_certified,
+    sinpi_certified_slice,
 };
 pub use statistics::{
     beta_inc_certified, beta_quantile_certified, gamma_inc_certified, ln_beta_certified,

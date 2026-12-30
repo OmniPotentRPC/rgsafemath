@@ -625,6 +625,79 @@ pub fn exact_fma_ro(a: f64, b: f64, c: f64) -> f64 {
     y
 }
 
+/// `RN((a + b) / d)` in floating point, or `None` when these steps cannot settle it.
+///
+/// `q = RN(hi / d)` leaves the exact remainder `hi - q d`, and `e` is the rest of the quotient
+/// with a relative error below `2^-51`. If both ends of that interval round `q + e` to the same
+/// number, so does the exact quotient. The ranges keep the remainder exact and `q` normal.
+#[inline]
+fn div_pair_fast(a: f64, b: f64, d: f64) -> Option<f64> {
+    const SMALL: f64 = f64::from_bits((1023 - 900) << 52);
+    const LARGE: f64 = f64::from_bits((1023 + 900) << 52);
+    let (hi, lo) = two_sum(a, b);
+    let q = hi / d;
+    let settled = |x: f64| (SMALL..LARGE).contains(&x.abs());
+    if !(settled(hi) && settled(d) && settled(q)) {
+        return None;
+    }
+    let e = (fma_f64(-q, d, hi) + lo) / d;
+    let slack = e * (2.0 * f64::EPSILON);
+    let near = q + (e - slack);
+    (near == q + (e + slack)).then_some(near)
+}
+
+/// `RN((a + b) / d)` for finite `a` and `b` and a finite nonzero `d`.
+///
+/// The operand with the larger exponent moves left by at most `GUARD` bits, and the other one
+/// loses its bits below that window. They cannot reach the rounding position, because the
+/// quotient then has at least 69 bits. They only make it inexact, which `sticky` records.
+/// It does not allocate, so that a device kernel can call it.
+fn div_pair(a: f64, b: f64, d: f64) -> f64 {
+    const GUARD: u32 = 70;
+    let (mut hi, mut lo) = (dec(a), dec(b));
+    if hi.2 < lo.2 {
+        core::mem::swap(&mut hi, &mut lo);
+    }
+    let gap = (hi.2 - lo.2) as u32;
+    let shift = gap.min(GUARD);
+    let drop = gap - shift;
+    let lead = u128::from(hi.1) << shift;
+    let tail = if drop < 64 { lo.1 >> drop } else { 0 };
+    let lost = lo.1 != 0 && (drop >= 64 || (tail << drop) != lo.1);
+    let tail = u128::from(tail);
+    let (neg, mut num) = if hi.0 == lo.0 {
+        (hi.0 != 0, lead + tail)
+    } else if lead >= tail {
+        // A lost tail borrows one unit, and `sticky` stands for the rest of it.
+        (hi.0 != 0, lead - tail - u128::from(lost))
+    } else {
+        (lo.0 != 0, tail - lead)
+    };
+    if num == 0 {
+        return (a + b) / d;
+    }
+    let mut base = hi.2 - shift as i32;
+    if !lost {
+        let up = num.leading_zeros();
+        num <<= up;
+        base -= up as i32;
+    }
+    let (sign, den, mut exp) = dec(d);
+    // A subnormal divisor is scaled to 53 bits, so the quotient fits with its sticky bit.
+    let up = den.leading_zeros() - 11;
+    let den = u128::from(den << up);
+    exp -= up as i32;
+    let quot = num / den;
+    let sticky = lost || quot * den != num;
+    // One more bit below the quotient holds the sticky flag.
+    let mag = (quot << 1) | u128::from(sticky);
+    round_dyadic(
+        neg != (sign != 0),
+        &[mag as u64, (mag >> 64) as u64],
+        base - exp - 1,
+    )
+}
+
 /// `sum + comp`, or `sum` alone where it is not finite. An infinity has the error NaN, which
 /// would turn the infinity of plain arithmetic into a NaN.
 #[inline(always)]
@@ -808,6 +881,39 @@ impl Sum2 {
         compensated(self.sum, self.comp)
     }
 
+    /// Correctly rounded quotient `(sum + comp) / count` of the accumulated pair.
+    ///
+    /// The exact pair is rounded once, to nearest and ties to even. A floating-point quotient
+    /// that passes a rounding test settles most calls, and integer division settles the rest.
+    /// `fl(sum + comp) / count` drops the compensation when `sum` is large, and
+    /// `fl(sum / count + comp / count)` rounds three times and overflows for a small count.
+    /// A zero count returns NaN. An infinite `sum` drops its compensation, as in [`Self::value`].
+    #[inline]
+    pub fn mean_by(&self, count: f64) -> f64 {
+        if count == 0.0 {
+            return f64::NAN;
+        }
+        if self.sum.is_infinite() {
+            return self.sum / count;
+        }
+        if self.comp == 0.0 {
+            return (self.sum + self.comp) / count;
+        }
+        if !(self.sum.is_finite() && self.comp.is_finite() && count.is_finite()) {
+            // A sum of two NaNs has the payload of either, so take the first one.
+            let mean = self.sum / count;
+            return if mean.is_nan() {
+                mean
+            } else {
+                mean + self.comp / count
+            };
+        }
+        match div_pair_fast(self.sum, self.comp, count) {
+            Some(quotient) => quotient,
+            None => div_pair(self.sum, self.comp, count),
+        }
+    }
+
     /// Normalized `(hi, lo)` pair from `two_sum(sum, comp)`.
     ///
     /// The low part of a sum that is not finite is zero.
@@ -930,11 +1036,17 @@ pub fn dot_plain(x: &[f64], y: &[f64]) -> f64 {
 /// Strictly sequential left-to-right Ogita--Rump--Oishi `Sum2`.
 #[inline]
 pub fn sum2_seq(values: &[f64]) -> f64 {
+    let acc = sum2_seq_acc(values);
+    finish_sum(acc.sum, acc.comp, values)
+}
+
+#[inline(always)]
+fn sum2_seq_acc(values: &[f64]) -> Sum2 {
     let mut acc = Sum2::new();
     for &x in values {
         acc.step(x);
     }
-    finish_sum(acc.sum, acc.comp, values)
+    acc
 }
 
 /// Strictly sequential left-to-right Ogita--Rump--Oishi `Dot2` (FMA).
@@ -1160,12 +1272,86 @@ pub fn sum2(values: &[f64]) -> f64 {
     if values.len() < 8 {
         return sum2_seq(values);
     }
+    let acc = sum2_wide(values);
+    finish_sum(acc.sum, acc.comp, values)
+}
+
+/// The pair of [`sum2`] before the final rounding, with the same lanes and merge order.
+///
+/// The pair does not keep the terms. [`Sum2::value`] of a running sum that overflowed is
+/// therefore infinite where [`sum2`] returns the finite sum.
+#[inline]
+#[must_use]
+pub fn sum2_acc(values: &[f64]) -> Sum2 {
+    if values.len() < 8 {
+        return sum2_seq_acc(values);
+    }
     sum2_wide(values)
+}
+
+/// Mean of `values`, the [`Sum2`] pair divided by the count and rounded once.
+///
+/// An empty slice returns NaN.
+#[inline]
+pub fn mean2(values: &[f64]) -> f64 {
+    mean2_by(values, values.len() as f64)
+}
+
+/// [`mean2`] with an explicit divisor. A zero count returns NaN.
+#[inline]
+pub fn mean2_by(values: &[f64], count: f64) -> f64 {
+    /// The first NaN of the running sum, as in [`sum2`].
+    #[cold]
+    #[inline(never)]
+    fn nan(values: &[f64], count: f64) -> f64 {
+        let sum = running_nan(values.iter().copied());
+        // The sign of the quotient of two zeros depends on the CPU.
+        let mean = if sum.is_nan() || count != 0.0 {
+            sum / count
+        } else {
+            f64::NAN
+        };
+        if mean.is_nan() { mean } else { f64::NAN }
+    }
+    let mean = sum2_acc(values).mean_by(count);
+    if mean.is_nan() {
+        nan(values, count)
+    } else {
+        mean
+    }
+}
+
+/// One [`sum2`] per row of a C-contiguous `rows × width` matrix.
+///
+/// An empty width writes zeros. `out.len()` is the row count.
+pub fn sum2_rows(data: &[f64], width: usize, out: &mut [f64]) {
+    if width == 0 {
+        out.fill(0.0);
+        return;
+    }
+    assert_eq!(data.len(), out.len() * width, "sum2_rows: length mismatch");
+    for (slot, row) in out.iter_mut().zip(data.chunks_exact(width)) {
+        *slot = sum2(row);
+    }
+}
+
+/// One [`mean2`] per row. The divisor is `width`, see [`Sum2::mean_by`].
+///
+/// An empty width writes the bits of [`mean2`] on an empty slice.
+pub fn mean2_rows(data: &[f64], width: usize, out: &mut [f64]) {
+    if width == 0 {
+        out.fill(mean2(&[]));
+        return;
+    }
+    assert_eq!(data.len(), out.len() * width, "mean2_rows: length mismatch");
+    for (slot, row) in out.iter_mut().zip(data.chunks_exact(width)) {
+        *slot = mean2(row);
+    }
 }
 
 /// The wide kernels of [`sum2`]. Their large frame stays out of a short call.
 #[inline(never)]
-fn sum2_wide(values: &[f64]) -> f64 {
+fn sum2_wide(values: &[f64]) -> Sum2 {
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
         if std::is_x86_feature_detected!("avx512f") {
@@ -1187,7 +1373,7 @@ fn sum2_wide(values: &[f64]) -> f64 {
         return unsafe { crate::simd_wasm::sum2_simd128(values) };
     }
     #[allow(unreachable_code)]
-    sum2_canonical_scalar(values)
+    sum2_canonical_acc(values)
 }
 
 /// Instruction sets resolved once for the life of the process.
@@ -1261,10 +1447,10 @@ fn dot2_wide(x: &[f64], y: &[f64]) -> f64 {
 }
 
 #[inline]
-pub(crate) fn sum2_canonical_scalar(values: &[f64]) -> f64 {
+pub(crate) fn sum2_canonical_acc(values: &[f64]) -> Sum2 {
     let n = values.len();
     if n < 8 {
-        return sum2_seq(values);
+        return sum2_seq_acc(values);
     }
     if n < 16 {
         let mut s = [0.0_f64; 8];
@@ -1278,7 +1464,7 @@ pub(crate) fn sum2_canonical_scalar(values: &[f64]) -> f64 {
         for &v in &values[8..] {
             acc.step(v);
         }
-        return finish_sum(acc.sum, acc.comp, values);
+        return acc;
     }
     let mut s = [0.0_f64; 16];
     let mut c = [0.0_f64; 16];
@@ -1304,7 +1490,7 @@ pub(crate) fn sum2_canonical_scalar(values: &[f64]) -> f64 {
         acc.step(values[i]);
         i += 1;
     }
-    finish_sum(acc.sum, acc.comp, values)
+    acc
 }
 
 #[inline]
@@ -1436,7 +1622,7 @@ unsafe fn dot2_canonical_fma(x: &[f64], y: &[f64]) -> f64 {
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn sum2_avx2(values: &[f64]) -> f64 {
+unsafe fn sum2_avx2(values: &[f64]) -> Sum2 {
     use core::arch::x86_64::{
         __m256d, _mm256_add_pd, _mm256_loadu_pd, _mm256_setzero_pd, _mm256_sub_pd,
     };
@@ -1526,12 +1712,12 @@ unsafe fn sum2_avx2(values: &[f64]) -> f64 {
         acc.step(unsafe { *ptr.add(i) });
         i += 1;
     }
-    finish_sum(acc.sum, acc.comp, values)
+    acc
 }
 
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
-unsafe fn sum2_avx512(values: &[f64]) -> f64 {
+unsafe fn sum2_avx512(values: &[f64]) -> Sum2 {
     use core::arch::x86_64::{
         __m512d, _mm512_add_pd, _mm512_loadu_pd, _mm512_setzero_pd, _mm512_sub_pd,
     };
@@ -1588,7 +1774,7 @@ unsafe fn sum2_avx512(values: &[f64]) -> f64 {
         acc.step(unsafe { *ptr.add(i) });
         i += 1;
     }
-    finish_sum(acc.sum, acc.comp, values)
+    acc
 }
 
 /// Products of a 1..7 element tail, computed in AVX-512 lanes.
@@ -1878,7 +2064,7 @@ unsafe fn dot2_avx512(x: &[f64], y: &[f64]) -> f64 {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
-unsafe fn sum2_neon(values: &[f64]) -> f64 {
+unsafe fn sum2_neon(values: &[f64]) -> Sum2 {
     use core::arch::aarch64::{
         float64x2_t, vaddq_f64, vdupq_n_f64, vld1q_f64, vst1q_f64, vsubq_f64,
     };
@@ -1965,7 +2151,7 @@ unsafe fn sum2_neon(values: &[f64]) -> f64 {
         acc.step(unsafe { *ptr.add(i) });
         i += 1;
     }
-    finish_sum(acc.sum, acc.comp, values)
+    acc
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -3257,6 +3443,10 @@ mod tests {
     use super::*;
     use crate::lanes::packed::testing::Bits;
 
+    fn finish(acc: Sum2, values: &[f64]) -> f64 {
+        finish_sum(acc.sum, acc.comp, values)
+    }
+
     /// `got` has the value of `want`, or both are NaN.
     fn same_value(got: f64, want: f64) -> bool {
         got == want || (got.is_nan() && want.is_nan())
@@ -3314,7 +3504,7 @@ mod tests {
         let mut all = vec![
             ("sum2", sum2(x)),
             ("sum2_seq", sum2_seq(x)),
-            ("sum2_canonical_scalar", sum2_canonical_scalar(x)),
+            ("sum2_canonical_scalar", finish(sum2_canonical_acc(x), x)),
             ("sum_k 2", sum_k(x, 2)),
             ("sum_k 3", sum_k(x, 3)),
             ("sum_k 5", sum_k(x, 5)),
@@ -3324,9 +3514,9 @@ mod tests {
         ];
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         if x.len() >= 8 && std::is_x86_feature_detected!("avx2") {
-            all.push(("sum2_avx2", unsafe { sum2_avx2(x) }));
+            all.push(("sum2_avx2", finish(unsafe { sum2_avx2(x) }, x)));
             if std::is_x86_feature_detected!("avx512f") {
-                all.push(("sum2_avx512", unsafe { sum2_avx512(x) }));
+                all.push(("sum2_avx512", finish(unsafe { sum2_avx512(x) }, x)));
             }
         }
         all
@@ -3807,6 +3997,165 @@ mod tests {
     }
 
     #[test]
+    fn mean_by_rounds_the_exact_quotient_once() {
+        let tiny = f64::from_bits(1);
+        // (sum, comp, count, RN((sum + comp) / count)), checked with rational arithmetic.
+        let cases = [
+            (
+                366.32322799567294,
+                -2.5124852255958853e-14,
+                522.0,
+                0.7017686360070362,
+            ),
+            (
+                215.48348265482605,
+                -1.1768087412941336e-14,
+                431.0,
+                0.49996167669333186,
+            ),
+            (
+                70.78556815104432,
+                -5.816317904193155e-15,
+                437.0,
+                0.16198070515113114,
+            ),
+            (1e308, -1e308, 0.5, 0.0),
+            (1e308, 1e308, 4.0, 5e+307),
+            (1e308, 1e308, 1.0, f64::INFINITY),
+            (1.0, f64::EPSILON / 2.0, 1.0, 1.0),
+            (
+                1.0 + f64::EPSILON,
+                f64::EPSILON / 2.0,
+                1.0,
+                1.0000000000000004,
+            ),
+            (3.0, tiny, 3.0, 1.0),
+            (
+                3.0 + 6.0 * f64::EPSILON,
+                -1.5 * f64::EPSILON,
+                3.0,
+                1.0000000000000004,
+            ),
+            (
+                1.0,
+                f64::EPSILON / 2.0 * (1.0 + f64::EPSILON),
+                1.0,
+                1.0 + f64::EPSILON,
+            ),
+            (3.0 * tiny, tiny, 8.0, 0.0),
+            (5.0 * tiny, tiny, 4.0, 2.0 * tiny),
+            (7.0 * tiny, 2.0 * tiny, 3.0 * tiny, 3.0),
+            (f64::MIN_POSITIVE, -tiny, 2.0, 2251799813685248.0 * tiny),
+        ];
+        for (sum, comp, count, want) in cases {
+            for (s, c, n, w) in [
+                (sum, comp, count, want),
+                (-sum, -comp, count, -want),
+                (sum, comp, -count, -want),
+                (comp, sum, count, want),
+            ] {
+                let got = Sum2 { sum: s, comp: c }.mean_by(n);
+                assert_eq!(got, w, "({s:e} + {c:e}) / {n:e}");
+            }
+        }
+        assert_eq!(mean2_by(&[1e308, -1e308], 0.5), 0.0);
+        assert!(
+            Sum2 {
+                sum: 1.0,
+                comp: tiny
+            }
+            .mean_by(0.0)
+            .is_nan()
+        );
+        assert!(
+            Sum2 {
+                sum: 1.0,
+                comp: tiny
+            }
+            .mean_by(f64::NAN)
+            .is_nan()
+        );
+        assert!(
+            Sum2 {
+                sum: f64::NAN,
+                comp: 1.0
+            }
+            .mean_by(2.0)
+            .is_nan()
+        );
+        assert_eq!(
+            Sum2 {
+                sum: 1.0,
+                comp: tiny
+            }
+            .mean_by(f64::INFINITY),
+            0.0
+        );
+        for inf in [f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                Sum2 {
+                    sum: inf,
+                    comp: f64::NAN
+                }
+                .mean_by(3.0),
+                inf
+            );
+        }
+    }
+
+    #[test]
+    fn one_signed_infinity_survives_sum2_mean2_and_dot2() {
+        for n in [1, 2, 3, 7, 8, 9, 31, 33, 257, 5000] {
+            for at in [0, n / 2, n - 1] {
+                let mut v = vec![1.0; n];
+                let ones = vec![1.0; n];
+                for inf in [f64::INFINITY, f64::NEG_INFINITY] {
+                    v[at] = inf;
+                    assert_eq!(sum2(&v), inf, "sum2 n={n} at={at}");
+                    assert_eq!(mean2(&v), inf, "mean2 n={n} at={at}");
+                    assert_eq!(dot2(&v, &ones), inf, "dot2 n={n} at={at}");
+                }
+                if n > 1 {
+                    for other in [f64::INFINITY, f64::NAN] {
+                        v[(at + 1) % n] = other;
+                        assert!(sum2(&v).is_nan(), "sum2 n={n} at={at}");
+                        assert!(mean2(&v).is_nan(), "mean2 n={n} at={at}");
+                        assert!(dot2(&v, &ones).is_nan(), "dot2 n={n} at={at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mean_has_the_payload_of_the_first_nan() {
+        let nan = |payload: u64| f64::from_bits(f64::NAN.to_bits() | payload);
+        for n in [2, 3, 7, 8, 9, 31, 33, 257, 5000] {
+            for (first, second) in [(0, n - 1), (n / 2, n - 1), (0, 1)] {
+                let mut row = vec![1.0; n];
+                (row[second], row[first]) = (nan(2), nan(1));
+                let mut rows = [0.0; 2];
+                mean2_rows(&[&row[..], &row[..]].concat(), n, &mut rows);
+                let means = [mean2(&row), mean2_by(&row, 3.0), rows[0], rows[1]];
+                for (at, mean) in means.into_iter().enumerate() {
+                    assert_eq!(mean.to_bits(), nan(1).to_bits(), "n={n} {first} {at}");
+                }
+                assert_eq!(sum2(&row).to_bits(), nan(1).to_bits(), "sum2 n={n} {first}");
+            }
+        }
+        let pair = Sum2 {
+            sum: nan(1),
+            comp: nan(2),
+        };
+        assert_eq!(pair.mean_by(3.0).to_bits(), nan(1).to_bits());
+        let mut empty = [0.0; 3];
+        mean2_rows(&[], 0, &mut empty);
+        let bits = f64::NAN.to_bits();
+        assert_eq!(mean2(&[]).to_bits(), bits);
+        assert!(empty.iter().all(|row| row.to_bits() == bits));
+    }
+
+    #[test]
     fn sum_k_survives_condition_1e35() {
         // Condition number ~1e35 (> 2^106): plain and Sum2 both fail, Sum4 recovers 1.0.
         let v = [1.0e35, 1.0e18, 1.0, -1.0e35, -1.0e18];
@@ -4172,7 +4521,7 @@ mod tests {
                     };
                 }
 
-                let ref_s = sum2_canonical_scalar(&x);
+                let ref_s = finish(sum2_canonical_acc(&x), &x);
                 let got_s = sum2(&x);
                 assert_eq!(
                     got_s.to_bits(),
@@ -4199,7 +4548,7 @@ mod tests {
                 #[cfg(all(feature = "std", target_arch = "x86_64"))]
                 {
                     if n >= 8 && std::is_x86_feature_detected!("avx2") {
-                        let avx2_s = unsafe { sum2_avx2(&x) };
+                        let avx2_s = finish(unsafe { sum2_avx2(&x) }, &x);
                         assert_eq!(
                             avx2_s.to_bits(),
                             ref_s.to_bits(),
@@ -4207,7 +4556,7 @@ mod tests {
                         );
                     }
                     if n >= 8 && std::is_x86_feature_detected!("avx512f") {
-                        let avx512_s = unsafe { sum2_avx512(&x) };
+                        let avx512_s = finish(unsafe { sum2_avx512(&x) }, &x);
                         assert_eq!(
                             avx512_s.to_bits(),
                             ref_s.to_bits(),
@@ -4290,16 +4639,19 @@ mod tests {
         // Edge cases: signed zeros, Inf, NaN across lengths 0..=33.
         for n in [1usize, 7, 8, 15, 16, 24, 33] {
             let neg_zeros = vec![-0.0_f64; n];
-            let s_ref = sum2_canonical_scalar(&neg_zeros);
+            let s_ref = finish(sum2_canonical_acc(&neg_zeros), &neg_zeros);
             assert_eq!(sum2(&neg_zeros).to_bits(), s_ref.to_bits(), "-0.0 n={n}");
             #[cfg(all(feature = "std", target_arch = "x86_64"))]
             {
                 if n >= 8 && std::is_x86_feature_detected!("avx2") {
-                    assert_eq!(unsafe { sum2_avx2(&neg_zeros) }.to_bits(), s_ref.to_bits());
+                    assert_eq!(
+                        finish(unsafe { sum2_avx2(&neg_zeros) }, &neg_zeros).to_bits(),
+                        s_ref.to_bits()
+                    );
                 }
                 if n >= 8 && std::is_x86_feature_detected!("avx512f") {
                     assert_eq!(
-                        unsafe { sum2_avx512(&neg_zeros) }.to_bits(),
+                        finish(unsafe { sum2_avx512(&neg_zeros) }, &neg_zeros).to_bits(),
                         s_ref.to_bits()
                     );
                 }

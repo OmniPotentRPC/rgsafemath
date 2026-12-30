@@ -206,6 +206,34 @@ int main(void) {
         CHECK(rgsafemath_erfcx_deriv(-30.0) == -INFINITY);
     }
 
+    /* Every row has the bits of the vector function. The output must not overlap the input. */
+    {
+        enum { ROWS = 3, COLS = 17 };
+        double x[ROWS * COLS], out[ROWS * COLS];
+        for (size_t i = 0; i < ROWS * COLS; ++i) x[i] = (double)((i * 37) % 23) * 0.37 - 3.0;
+        x[4] = INFINITY;
+        CHECK(rgsafemath_sum2_rows(x, ROWS, COLS, out) == RGSAFEMATH_OK);
+        for (size_t r = 0; r < ROWS; ++r) CHECK(out[r] == rgsafemath_sum2(x + r * COLS, COLS));
+        CHECK(rgsafemath_mean2_rows(x, ROWS, COLS, out) == RGSAFEMATH_OK);
+        for (size_t r = 0; r < ROWS; ++r) {
+            CHECK(out[r] == rgsafemath_mean2(x + r * COLS, COLS));
+            CHECK(out[r] == rgsafemath_mean2_by(x + r * COLS, COLS, COLS));
+        }
+        CHECK(rgsafemath_log_sum_exp_rows(x, ROWS, COLS, out) == RGSAFEMATH_OK);
+        for (size_t r = 0; r < ROWS; ++r) {
+            CHECK(out[r] == rgsafemath_log_sum_exp_certified(x + r * COLS, COLS));
+        }
+        const double total = out[1];
+        CHECK(rgsafemath_log_softmax_rows(x, ROWS, COLS, out) == RGSAFEMATH_OK);
+        CHECK(out[COLS] == x[COLS] - total);
+        CHECK(rgsafemath_sum2_rows(x, ROWS, COLS, x + 1) == RGSAFEMATH_ERR_INVALID_ARG);
+        CHECK(rgsafemath_sum2_rows(NULL, ROWS, COLS, out) != RGSAFEMATH_OK);
+        CHECK(rgsafemath_sum2_rows(x, SIZE_MAX, 2, out) != RGSAFEMATH_OK);
+        CHECK(rgsafemath_sum2_rows(NULL, 2, 0, out) == RGSAFEMATH_OK && out[0] == 0.0);
+        CHECK(rgsafemath_mean2_rows(NULL, 2, 0, out) == RGSAFEMATH_OK && isnan(out[1]));
+        CHECK(isnan(rgsafemath_mean2(NULL, 0)));
+    }
+
     /* A compensated sum that is not finite is that of plain arithmetic. */
     for (size_t n = 1; n <= 40; ++n) {
         for (size_t i = 0; i < n; ++i) {

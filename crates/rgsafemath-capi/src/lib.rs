@@ -30,15 +30,16 @@ use rgsafemath_core::{
     goal_cert_pcg_refine_colmajor, gram_upper_f64_simd, gram_upper_ozaki_ii, gram_upper_u64,
     half_minus_atan_over_pi, lambert_w0_certified, lambert_wm1_certified, ln_beta_certified,
     ln_certified, ln_fast, ln_gamma_certified, ln1p_certified, log_add_exp_certified,
-    log_sum_exp_certified, log2_certified, log10_certified, normal_cdf_certified,
-    normal_isf_certified, normal_pdf_certified, normal_quantile_certified, normal_sf_certified,
-    one_minus_sum, output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
+    log_softmax_rows, log_sum_exp_certified, log_sum_exp_rows, log2_certified, log10_certified,
+    mean2, mean2_by, mean2_rows, normal_cdf_certified, normal_isf_certified, normal_pdf_certified,
+    normal_quantile_certified, normal_sf_certified, one_minus_sum,
+    output_lattice_finalize_from_residues, output_lattice_mod_add_inplace,
     output_lattice_pack_residues, ozaki2_dot, ozaki2_gemm_into, ozaki2_gemm_into_colmajor,
     packed_lower_len, packed_trsm_dot2, parallel_workers, phi1_certified, phi2_certified,
-    proves_positive_definite, proves_positive_definite_packed, repro_dot, repro_sum,
-    repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
+    proves_positive_definite, proves_positive_definite_packed, repro_dot, repro_dot_rows,
+    repro_sum, repro_sum_bf16, repro_sum_f16, sinpi_certified, student_t_cdf_certified,
     student_t_quantile_certified, student_t_sf_certified, sum_bf16_certified, sum_f16_certified,
-    sum_k, sum2, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
+    sum_k, sum2, sum2_rows, sum2_seq, two_prod, two_prod_fma, two_sum, unit_roundoff,
     verify_no_fp_contraction,
 };
 
@@ -221,6 +222,79 @@ pub unsafe extern "C" fn rgsafemath_sum2(values: *const f64, n: usize) -> f64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rgsafemath_sum2_seq(values: *const f64, n: usize) -> f64 {
     value(|| Ok(sum2_seq(unsafe { view(values, n) }?)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_mean2(values: *const f64, n: usize) -> f64 {
+    value(|| Ok(mean2(unsafe { view(values, n) }?)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_mean2_by(values: *const f64, n: usize, count: f64) -> f64 {
+    value(|| Ok(mean2_by(unsafe { view(values, n) }?, count)))
+}
+
+/// Checks the pointers of one row kernel and runs it on `rows` by `cols` numbers. The output has
+/// `out_cols` numbers for each row.
+unsafe fn row_kernel(
+    data: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+    out_cols: usize,
+    kernel: impl FnOnce(&[f64], &mut [f64]),
+) -> i32 {
+    status(|| {
+        let (len, out_len) = (area(rows, cols)?, area(rows, out_cols)?);
+        separate(&[elem_span(out, out_len)?], &[elem_span(data, len)?])?;
+        let (data, out) = unsafe { (view(data, len)?, view_mut(out, out_len)?) };
+        kernel(data, out);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sum2_rows(
+    data: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+) -> i32 {
+    let kernel = |values: &[f64], out: &mut [f64]| sum2_rows(values, cols, out);
+    unsafe { row_kernel(data, rows, cols, out, 1, kernel) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_mean2_rows(
+    data: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+) -> i32 {
+    let kernel = |values: &[f64], out: &mut [f64]| mean2_rows(values, cols, out);
+    unsafe { row_kernel(data, rows, cols, out, 1, kernel) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_log_sum_exp_rows(
+    data: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+) -> i32 {
+    let kernel = |values: &[f64], out: &mut [f64]| log_sum_exp_rows(values, cols, out);
+    unsafe { row_kernel(data, rows, cols, out, 1, kernel) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_log_softmax_rows(
+    data: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+) -> i32 {
+    let kernel = |values: &[f64], out: &mut [f64]| log_softmax_rows(values, cols, out);
+    unsafe { row_kernel(data, rows, cols, out, cols, kernel) }
 }
 
 #[unsafe(no_mangle)]
@@ -2461,6 +2535,27 @@ pub unsafe extern "C" fn rgsafemath_blue_norm2_rows(
     })
 }
 
+/// Checks the pointers of a kernel that reduces each pair of rows to one number, and runs it.
+unsafe fn row_pair_kernel(
+    x: *const f64,
+    y: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+    kernel: impl FnOnce(&[f64], &[f64], &mut [f64]),
+) -> i32 {
+    status(|| {
+        let len = area(rows, cols)?;
+        separate(
+            &[elem_span(out, rows)?],
+            &[elem_span(x, len)?, elem_span(y, len)?],
+        )?;
+        let (x, y, out) = unsafe { (view(x, len)?, view(y, len)?, view_mut(out, rows)?) };
+        kernel(x, y, out);
+        Ok(())
+    })
+}
+
 /// Certified dot of each row. `out[r]` matches `rgsafemath_dot2` on that row.
 /// `x` and `y` may alias. `out` must not overlap either input.
 #[unsafe(no_mangle)]
@@ -2471,16 +2566,20 @@ pub unsafe extern "C" fn rgsafemath_dot2_rows(
     cols: usize,
     out: *mut f64,
 ) -> i32 {
-    status(|| {
-        let len = area(rows, cols)?;
-        separate(
-            &[elem_span(out, rows)?],
-            &[elem_span(x, len)?, elem_span(y, len)?],
-        )?;
-        let (x, y, out) = unsafe { (view(x, len)?, view(y, len)?, view_mut(out, rows)?) };
-        dot2_rows(x, y, rows, cols, out);
-        Ok(())
-    })
+    let kernel = |x: &[f64], y: &[f64], out: &mut [f64]| dot2_rows(x, y, rows, cols, out);
+    unsafe { row_pair_kernel(x, y, rows, cols, out, kernel) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_repro_dot_rows(
+    x: *const f64,
+    y: *const f64,
+    rows: usize,
+    cols: usize,
+    out: *mut f64,
+) -> i32 {
+    let kernel = |x: &[f64], y: &[f64], out: &mut [f64]| repro_dot_rows(x, y, cols, out);
+    unsafe { row_pair_kernel(x, y, rows, cols, out, kernel) }
 }
 
 #[unsafe(no_mangle)]
@@ -2552,6 +2651,35 @@ pub unsafe extern "C" fn rgsafemath_subspace_angles_rad(
 #[unsafe(no_mangle)]
 pub extern "C" fn rgsafemath_log1mexp(a: f64) -> f64 {
     rgsafemath_core::log1mexp(a)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_log1mexp_slice(a: *const f64, out: *mut f64, n: usize) -> i32 {
+    unsafe { map_f64_slice(a, out, n, rgsafemath_core::log1mexp_slice) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_sigmoid_certified(x: f64) -> f64 {
+    rgsafemath_core::sigmoid_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_sigmoid_slice(xs: *const f64, out: *mut f64, n: usize) -> i32 {
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::sigmoid_certified_slice) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_log_sigmoid_certified(x: f64) -> f64 {
+    rgsafemath_core::log_sigmoid_certified(x)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_log_sigmoid_slice(
+    xs: *const f64,
+    out: *mut f64,
+    n: usize,
+) -> i32 {
+    unsafe { map_f64_slice(xs, out, n, rgsafemath_core::log_sigmoid_certified_slice) }
 }
 
 #[unsafe(no_mangle)]

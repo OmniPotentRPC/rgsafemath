@@ -124,9 +124,17 @@ from ._rgsafemath import (
     py_log10_certified,
     py_log1mexp,
     py_log2_certified,
+    py_log1mexp_slice,
+    py_log_sigmoid_f32_slice,
+    py_log_sigmoid_slice,
     py_log_add_exp_certified,
     py_log_sinh_positive,
+    py_log_softmax_rows,
     py_log_sum_exp_certified,
+    py_log_sum_exp_rows,
+    py_mean2,
+    py_mean2_by,
+    py_mean2_rows,
     py_mgs2_reorthogonalize,
     py_ogita_aishima_sygev_refine,
     py_one_minus_sum,
@@ -143,6 +151,8 @@ from ._rgsafemath import (
     py_robust_complex_div,
     py_ruiz_equilibrate,
     py_safe_givens,
+    py_sigmoid_f32_slice,
+    py_sigmoid_slice,
     py_sincospi_certified,
     py_sincospi_certified_slice,
     py_sinhc_pair_certified,
@@ -151,7 +161,9 @@ from ._rgsafemath import (
     py_solve_quadratic_real,
     py_spd_solve_refine,
     py_subspace_angles_rad,
+    py_dot2_rows,
     py_sum2,
+    py_sum2_rows,
     py_sum_bf16,
     py_sum_f16,
     py_sum_k,
@@ -198,6 +210,50 @@ def exact_fma(a: float, b: float, c: float) -> float:
 
 def sum2(values) -> float:
     return py_sum2(_as_f64_1d(values))
+
+
+def mean2(values) -> float:
+    """Mean of ``values``. The Sum2 pair is divided by the count and rounded once."""
+    return py_mean2(_as_f64_1d(values))
+
+
+def mean2_by(values, count: float) -> float:
+    """``mean2`` with an explicit divisor. A zero count returns NaN."""
+    return py_mean2_by(_as_f64_1d(values), float(count))
+
+
+def _as_f64_2d(values) -> np.ndarray:
+    array = np.ascontiguousarray(values, dtype=np.float64)
+    if array.ndim == 1:
+        return array.reshape(1, -1)
+    if array.ndim != 2:
+        raise ValueError(f"expected a 1D or 2D array, got {array.ndim}D")
+    return array
+
+
+def sum2_rows(values) -> NDArray[np.float64]:
+    """One ``sum2`` per row. The reduced axis is the last axis."""
+    return py_sum2_rows(_as_f64_2d(values))
+
+
+def mean2_rows(values) -> NDArray[np.float64]:
+    """One ``mean2`` per row. The width divides the accumulator."""
+    return py_mean2_rows(_as_f64_2d(values))
+
+
+def dot2_rows(x, y) -> NDArray[np.float64]:
+    """One ``dot2`` per row. Both arrays are ``rows × width``."""
+    return py_dot2_rows(_as_f64_2d(x), _as_f64_2d(y))
+
+
+def log_sum_exp_rows(values) -> NDArray[np.float64]:
+    """One certified log-sum-exp per row."""
+    return py_log_sum_exp_rows(_as_f64_2d(values))
+
+
+def log_softmax_rows(values) -> NDArray[np.float64]:
+    """Log-softmax along the last axis, one kernel for every row."""
+    return py_log_softmax_rows(_as_f64_2d(values))
 
 
 def sum_k(values, k: int = 3) -> float:
@@ -933,6 +989,32 @@ def log1mexp(a: float) -> float:
     return py_log1mexp(float(a))
 
 
+def log1mexp_slice(xs: ArrayLike) -> NDArray[np.float64]:
+    """``log1mexp`` on every element. The result keeps ``xs.shape`` and the scalar bits."""
+    return _preserve_shape(py_log1mexp_slice, xs)
+
+
+def _preserve_float32(kernel, kernel_f32, xs: ArrayLike) -> np.ndarray:
+    arr = np.asarray(xs)
+    if arr.dtype != np.float32:
+        return _preserve_shape(kernel, arr)
+    return kernel_f32(np.ascontiguousarray(arr.reshape(-1))).reshape(arr.shape)
+
+
+def log_sigmoid_slice(xs: ArrayLike) -> np.ndarray:
+    """``log(1 / (1 + exp(-x)))`` on every element, with its relative precision in both tails.
+
+    A float32 array gives float32: the float64 value rounded once more. Everything else
+    gives float64.
+    """
+    return _preserve_float32(py_log_sigmoid_slice, py_log_sigmoid_f32_slice, xs)
+
+
+def sigmoid_slice(xs: ArrayLike) -> np.ndarray:
+    """``1 / (1 + exp(-x))`` on every element, with the dtypes of ``log_sigmoid_slice``."""
+    return _preserve_float32(py_sigmoid_slice, py_sigmoid_f32_slice, xs)
+
+
 def log_sinh_positive(x: float) -> float:
     """Overflow-free ``log(sinh(x))`` for ``x > 0``."""
     return py_log_sinh_positive(float(x))
@@ -1229,6 +1311,7 @@ __all__ = [
     "dlpack_repro_sum",
     "dlpack_sum2",
     "dot2",
+    "dot2_rows",
     "dot2_dekker",
     "dot_bf16",
     "dot_f16",
@@ -1275,9 +1358,17 @@ __all__ = [
     "log10_certified",
     "log1mexp",
     "log2_certified",
+    "log1mexp_slice",
+    "log_sigmoid_slice",
+    "sigmoid_slice",
     "log_add_exp_certified",
     "log_sinh_positive",
+    "log_softmax_rows",
     "log_sum_exp_certified",
+    "log_sum_exp_rows",
+    "mean2",
+    "mean2_by",
+    "mean2_rows",
     "mgs2_reorthogonalize",
     "ogita_aishima_sygev_refine",
     "one_minus_sum",
@@ -1303,6 +1394,7 @@ __all__ = [
     "spd_solve_refine",
     "subspace_angles_rad",
     "sum2",
+    "sum2_rows",
     "sum_bf16",
     "sum_f16",
     "sum_k",

@@ -55,9 +55,11 @@ use crate::eft::{
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 use crate::eft::{reduce_m256_sum2, reduce_m512_sum2};
 use crate::elem::{
-    LN2_HI, LN2_LO, atan_certified, copysign_f64, exp_fine_dd, exp_inline, expm1_dd, ln_dd, ln1p_dd,
+    LN2_HI, LN2_LO, atan_certified, copysign_f64, exp_fine_dd, exp_inline, expm1_dd, ln_dd,
+    ln1p_dd, log1mexp_dd_lanes,
 };
 use crate::environment::in_default;
+use crate::lanes::{Kernel, Lanes, TableLanes, map_slice};
 use crate::repro::ReproAcc;
 use crate::shared::for_parts;
 
@@ -3334,6 +3336,48 @@ fma_dispatch! {
     pub fn log1mexp(a: f64) -> f64 => log1mexp_inline;
 }
 
+struct Log1mExp;
+
+impl Kernel<1> for Log1mExp {
+    #[inline(always)]
+    fn covers<L: Lanes>(a: L) -> bool {
+        a.sub_bits(45.0_f64.to_bits() + 1)
+            .and_not(a.sub_bits(LOG1MEXP_FIRST.to_bits()))
+            .all_negative()
+    }
+    #[inline(always)]
+    fn eval<L: Lanes + TableLanes>(a: L) -> [L; 1] {
+        let (hi, lo) = log1mexp_dd_lanes(a);
+        [hi + lo]
+    }
+    #[inline(always)]
+    fn scalar(a: f64) -> [f64; 1] {
+        [log1mexp(a)]
+    }
+    #[inline(always)]
+    fn repairs_uncovered_lanes() -> bool {
+        true
+    }
+    #[inline(always)]
+    fn lane_in_domain(x: f64) -> bool {
+        Self::covers(x)
+    }
+}
+
+/// `2^-1000`. From here on `1 - exp(-a)` is a normal number.
+const LOG1MEXP_FIRST: f64 = f64::from_bits(0x0170_0000_0000_0000);
+
+/// `out[i] = log1mexp(a[i])`, with the same bits.
+///
+/// Runs on AVX-512F or AVX2 with FMA where the CPU has them, and on several threads with the
+/// `par` feature. An element outside `[2^-1000, 45]` runs the scalar kernel.
+///
+/// # Panics
+/// If the slices differ in length.
+pub fn log1mexp_slice(a: &[f64], out: &mut [f64]) {
+    crate::shared::for_pairs(a, out, 3.0, |a, out| map_slice::<Log1mExp, 1>(a, [out]));
+}
+
 /// Body of [`log_sinh_positive`].
 #[inline(always)]
 fn log_sinh_positive_inline(x: f64) -> f64 {
@@ -4646,6 +4690,45 @@ mod tests {
             ang[0]
         );
         assert!((ang[1] - t2).abs() < 1e-14, "large angle got {:e}", ang[1]);
+    }
+
+    #[test]
+    fn log1mexp_slice_returns_the_scalar_bits() {
+        crate::lanes::check_limits::<Log1mExp, 1>(
+            &[LOG1MEXP_FIRST, 1.0e-300, 1.0e-17, LN2_HI, 4.852, 7.0, 45.0],
+            |a| (LOG1MEXP_FIRST..=45.0).contains(&a),
+        );
+        // Even steps, steps of the exponent, and the neighbours of both changes of formula.
+        let mut a: Vec<f64> = (1..60_000).map(|i| f64::from(i) * 7.6e-4).collect();
+        a.extend(
+            (0..60_000).map(|i| f64::from_bits(0x0170_0000_0000_0000 + i * 0x0000_44ab_57b1_9e63)),
+        );
+        for limit in [LN2_HI, 128.0_f64.ln(), 45.0] {
+            let bits = limit.to_bits();
+            a.extend((bits - 2000..bits + 2000).map(f64::from_bits));
+        }
+        a.extend([
+            0.0,
+            -0.0,
+            -1.0,
+            5e-324,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            700.0,
+            800.0,
+        ]);
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        crate::lanes::assert_isas_match_scalar::<Log1mExp, 1>(&a);
+        let mut out = vec![0.0; a.len()];
+        log1mexp_slice(&a, &mut out);
+        for (&x, y) in a.iter().zip(&out) {
+            let want = log1mexp(x);
+            assert!(
+                y.to_bits() == want.to_bits() || (y.is_nan() && want.is_nan()),
+                "{x:e}"
+            );
+        }
     }
 
     #[test]

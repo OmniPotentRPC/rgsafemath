@@ -141,6 +141,22 @@ pub(crate) fn for_numbers(out: &mut [f64], map: impl Fn(usize, &mut [f64]) + Syn
     map(0, out);
 }
 
+/// Runs `body` on matching parts of `xs` and `out`. An element is expected to take `ns`
+/// nanoseconds.
+///
+/// # Panics
+/// If the slices differ in length.
+pub(crate) fn for_pairs<T: Sync, U: Send>(
+    xs: &[T],
+    out: &mut [U],
+    ns: f64,
+    body: impl Fn(&[T], &mut [U]) + Sync,
+) {
+    assert_eq!(xs.len(), out.len(), "slice lengths differ");
+    let ns = ns * xs.len() as f64;
+    for_parts(out, 64, ns, |at, out| body(&xs[at..][..out.len()], out));
+}
+
 /// Runs `work` on parts of `out` that have whole rows of `n` elements, with the index of the
 /// first row.
 fn share<T: Send, S>(

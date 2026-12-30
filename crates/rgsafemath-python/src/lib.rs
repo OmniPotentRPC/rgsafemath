@@ -22,7 +22,7 @@ use rgsafemath_core::{
     atan_certified_slice_parallel, atan2_certified, atan2_certified_slice,
     atan2_certified_slice_parallel, bf16_to_f64, blue_norm2, centered_crt_gemm_i64, chan_merge,
     comp_clenshaw, comp_horner, cospi_certified, cospi_certified_slice, csr_dot2_residual,
-    dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, erf_certified,
+    dot_bf16_certified, dot_f16_certified, dot_k, dot2, dot2_dekker, dot2_rows, erf_certified,
     erf_certified_slice, erf_certified_slice_parallel, erfc_certified, erfc_certified_slice,
     erfc_certified_slice_parallel, erfcx_certified, erfcx_certified_slice, erfcx_deriv_slice,
     exact_dot_f64, exact_fma_ro, exact_gemm_dispatch, exact_sum_f64, exact_sum_sign, exp_certified,
@@ -33,13 +33,16 @@ use rgsafemath_core::{
     gram_upper_ozaki_ii, gram_upper_u64, half_minus_atan_over_pi, kahan_triangle_area,
     lambert_w0_certified, lambert_wm1_certified, ldexp_f64, ln_certified, ln_certified_slice,
     ln_fast, ln_fast_slice, ln1p_certified, ln1p_certified_slice, ln1p_certified_slice_parallel,
-    log_add_exp_certified, log_sinh_positive, log_sum_exp_certified, log1mexp, log2_certified,
-    log10_certified, mgs2_reorthogonalize, one_minus_sum, ozaki2_dot, ozaki2_gemm, phi1_certified,
-    phi1_certified_slice, phi2_certified, phi2_certified_slice, repro_dot, repro_sum,
-    repro_sum_bf16, repro_sum_f16, robust_complex_div, ruiz_equilibrate_with_iters, safe_givens,
-    sincospi_certified, sincospi_certified_slice, sinhc_pair_certified, sinpi_certified,
-    sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad, sum_bf16_certified,
-    sum_f16_certified, sum_k, sum2, unit_roundoff, verify_no_fp_contraction, welford_stats,
+    log_add_exp_certified, log_sigmoid_certified_slice, log_sigmoid_f32_slice, log_sinh_positive,
+    log_softmax_rows, log_sum_exp_certified, log_sum_exp_rows, log1mexp, log1mexp_slice,
+    log2_certified, log10_certified, mean2, mean2_by, mean2_rows, mgs2_reorthogonalize,
+    one_minus_sum, ozaki2_dot, ozaki2_gemm, phi1_certified, phi1_certified_slice, phi2_certified,
+    phi2_certified_slice, repro_dot, repro_dot_rows, repro_sum, repro_sum_bf16, repro_sum_f16,
+    robust_complex_div, ruiz_equilibrate_with_iters, safe_givens, sigmoid_certified_slice,
+    sigmoid_f32_slice, sincospi_certified, sincospi_certified_slice, sinhc_pair_certified,
+    sinpi_certified, sinpi_certified_slice, solve_quadratic_real, subspace_angles_rad,
+    sum_bf16_certified, sum_f16_certified, sum_k, sum2, sum2_rows, unit_roundoff,
+    verify_no_fp_contraction, welford_stats,
 };
 use rgsafemath_core::{
     ExactGevError, GevRefineReport, ogita_aishima_sygev_refine, spd_solve_refine,
@@ -547,6 +550,143 @@ fn py_exact_fma(a: f64, b: f64, c: f64) -> f64 {
 fn py_sum2(py: Python<'_>, values: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
     let data = slice_f64_1d(&values, "values")?;
     Ok(without_gil(py, data, sum2))
+}
+
+#[pyfunction]
+fn py_mean2(py: Python<'_>, values: PyReadonlyArray1<'_, f64>) -> PyResult<f64> {
+    let data = slice_f64_1d(&values, "values")?;
+    Ok(without_gil(py, data, mean2))
+}
+
+#[pyfunction]
+fn py_mean2_by(py: Python<'_>, values: PyReadonlyArray1<'_, f64>, count: f64) -> PyResult<f64> {
+    let data = slice_f64_1d(&values, "values")?;
+    Ok(without_gil(py, data, |data| mean2_by(data, count)))
+}
+
+fn row_kernel<'py>(
+    py: Python<'py>,
+    values: &PyReadonlyArray2<'_, f64>,
+    body: impl FnOnce(&[f64], usize, &mut [f64]) + Send,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let rows = values.shape()[0];
+    let width = values.shape()[1];
+    let data = slice_f64_2d(values, "values")?;
+    let mut out = vec![0.0_f64; rows];
+    without_gil_mut(py, data, &mut out, |data, out| body(data, width, out));
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+fn py_sum2_rows<'py>(
+    py: Python<'py>,
+    values: PyReadonlyArray2<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    row_kernel(py, &values, sum2_rows)
+}
+
+#[pyfunction]
+fn py_mean2_rows<'py>(
+    py: Python<'py>,
+    values: PyReadonlyArray2<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    row_kernel(py, &values, mean2_rows)
+}
+
+#[pyfunction]
+fn py_dot2_rows<'py>(
+    py: Python<'py>,
+    x: PyReadonlyArray2<'_, f64>,
+    y: PyReadonlyArray2<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    if x.shape() != y.shape() {
+        return Err(PyValueError::new_err("dot2_rows requires identical shapes"));
+    }
+    let rows = x.shape()[0];
+    let width = x.shape()[1];
+    let xs = slice_f64_2d(&x, "x")?;
+    let ys = slice_f64_2d(&y, "y")?;
+    let mut out = vec![0.0_f64; rows];
+    without_gil_ab_mut(py, xs, ys, &mut out, |xs, ys, out| {
+        dot2_rows(xs, ys, rows, width, out);
+    });
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+fn py_repro_dot_rows<'py>(
+    py: Python<'py>,
+    x: PyReadonlyArray2<'_, f64>,
+    y: PyReadonlyArray2<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    if x.shape() != y.shape() {
+        return Err(PyValueError::new_err(
+            "repro_dot_rows requires identical shapes",
+        ));
+    }
+    let rows = x.shape()[0];
+    let width = x.shape()[1];
+    let xs = slice_f64_2d(&x, "x")?;
+    let ys = slice_f64_2d(&y, "y")?;
+    let mut out = vec![0.0_f64; rows];
+    without_gil_ab_mut(py, xs, ys, &mut out, |xs, ys, out| {
+        repro_dot_rows(xs, ys, width, out);
+    });
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+fn py_repro_dot_rows_broadcast<'py>(
+    py: Python<'py>,
+    rows: PyReadonlyArray2<'_, f64>,
+    partner: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let count = rows.shape()[0];
+    let width = rows.shape()[1];
+    if partner.shape()[0] != width {
+        return Err(PyValueError::new_err(
+            "repro_dot rows require a partner of the row width",
+        ));
+    }
+    let xs = slice_f64_2d(&rows, "rows")?;
+    let ys = slice_f64_1d(&partner, "partner")?;
+    let mut out = vec![0.0_f64; count];
+    without_gil_ab_mut(py, xs, ys, &mut out, |xs, ys, out| {
+        if width == 0 {
+            out.fill(0.0);
+            return;
+        }
+        for (slot, row) in out.iter_mut().zip(xs.chunks_exact(width)) {
+            *slot = repro_dot(row, ys);
+        }
+    });
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+fn py_log_sum_exp_rows<'py>(
+    py: Python<'py>,
+    values: PyReadonlyArray2<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    row_kernel(py, &values, log_sum_exp_rows)
+}
+
+#[pyfunction]
+fn py_log_softmax_rows<'py>(
+    py: Python<'py>,
+    values: PyReadonlyArray2<'_, f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let shape = values.shape();
+    let (rows, width) = (shape[0], shape[1]);
+    let data = slice_f64_2d(&values, "values")?;
+    let mut out = vec![0.0_f64; rows * width];
+    without_gil_mut(py, data, &mut out, |data, out| {
+        log_softmax_rows(data, width, out);
+    });
+    let array = out.into_pyarray(py);
+    array
+        .reshape([rows, width])
+        .map_err(|_| PyValueError::new_err("log_softmax_rows could not reshape the result"))
 }
 
 #[pyfunction]
@@ -2061,6 +2201,56 @@ fn py_log1mexp(a: f64) -> f64 {
     log1mexp(a)
 }
 
+/// Defines the binary64 and the binary32 function of one slice kernel.
+macro_rules! sigmoid_functions {
+    ($wide:ident, $wide_kernel:ident, $single:ident, $single_kernel:ident) => {
+        #[pyfunction]
+        fn $wide<'py>(
+            py: Python<'py>,
+            xs: PyReadonlyArray1<'_, f64>,
+        ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+            map_slice(py, &xs, $wide_kernel)
+        }
+
+        #[pyfunction]
+        fn $single<'py>(
+            py: Python<'py>,
+            xs: PyReadonlyArray1<'_, f32>,
+        ) -> PyResult<Bound<'py, PyArray1<f32>>> {
+            let data = xs
+                .as_slice()
+                .map_err(|_| PyValueError::new_err("xs must be contiguous 1D float32"))?;
+            let out = without_gil(py, data, |data| {
+                let mut out = vec![0.0_f32; data.len()];
+                $single_kernel(data, &mut out);
+                out
+            });
+            Ok(out.into_pyarray(py))
+        }
+    };
+}
+
+sigmoid_functions!(
+    py_log_sigmoid_slice,
+    log_sigmoid_certified_slice,
+    py_log_sigmoid_f32_slice,
+    log_sigmoid_f32_slice
+);
+sigmoid_functions!(
+    py_sigmoid_slice,
+    sigmoid_certified_slice,
+    py_sigmoid_f32_slice,
+    sigmoid_f32_slice
+);
+
+#[pyfunction]
+fn py_log1mexp_slice<'py>(
+    py: Python<'py>,
+    xs: PyReadonlyArray1<'_, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    map_slice(py, &xs, log1mexp_slice)
+}
+
 #[pyfunction]
 fn py_log_sinh_positive(x: f64) -> f64 {
     log_sinh_positive(x)
@@ -2657,7 +2847,194 @@ impl Drop for OwnedDlpack {
     }
 }
 
-fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const u8, u8, u8)> {
+struct DlPackView {
+    _guard: OwnedDlpack,
+    base: *const u8,
+    shape: Vec<i64>,
+    strides: Vec<i64>,
+    numel: usize,
+    code: u8,
+    bits: u8,
+    contiguous: bool,
+}
+
+fn stride_extent(shape: &[i64], strides: &[i64]) -> PyResult<(i64, i64)> {
+    let mut low = 0i64;
+    let mut high = 0i64;
+    for (&dim, &stride) in shape.iter().zip(strides) {
+        if dim <= 1 {
+            continue;
+        }
+        let span = (dim - 1)
+            .checked_mul(stride)
+            .ok_or_else(|| PyValueError::new_err("DLPack stride span overflow"))?;
+        if span >= 0 {
+            high = high
+                .checked_add(span)
+                .ok_or_else(|| PyValueError::new_err("DLPack stride span overflow"))?;
+        } else {
+            low = low
+                .checked_add(span)
+                .ok_or_else(|| PyValueError::new_err("DLPack stride span overflow"))?;
+        }
+    }
+    Ok((low, high))
+}
+
+fn address_holds(base: usize, elem_off: i64, elem: usize) -> bool {
+    let bytes = match elem_off.checked_mul(elem as i64) {
+        Some(bytes) => bytes,
+        None => return false,
+    };
+    let start = if bytes >= 0 {
+        match base.checked_add(bytes as usize) {
+            Some(start) => start,
+            None => return false,
+        }
+    } else {
+        let abs = bytes.unsigned_abs() as usize;
+        if base < abs {
+            return false;
+        }
+        base - abs
+    };
+    elem == 0 || start.checked_add(elem).is_some()
+}
+
+/// Element offset of logical index `linear` in C order.
+///
+/// `strides` counts elements. A negative stride walks backward from `base`,
+/// which already includes `byte_offset` and addresses logical element 0.
+fn logical_offset(shape: &[i64], strides: &[i64], mut linear: usize) -> isize {
+    let mut offset = 0i64;
+    for axis in (0..shape.len()).rev() {
+        let dim = shape[axis] as usize;
+        let idx = linear.checked_rem(dim).unwrap_or(0);
+        if let Some(next) = linear.checked_div(dim) {
+            linear = next;
+        }
+        offset += idx as i64 * strides[axis];
+    }
+    offset as isize
+}
+
+unsafe fn load_f64(base: *const u8, elem_off: isize, code: u8, bits: u8) -> f64 {
+    unsafe {
+        match (code, bits) {
+            (2, 64) => base.cast::<f64>().wrapping_offset(elem_off).read(),
+            (2, 32) => f64::from(base.cast::<f32>().wrapping_offset(elem_off).read()),
+            (2, 16) => f16_to_f64(base.cast::<u16>().wrapping_offset(elem_off).read()),
+            (4, 16) => bf16_to_f64(base.cast::<u16>().wrapping_offset(elem_off).read()),
+            _ => 0.0,
+        }
+    }
+}
+
+struct DlWalk {
+    base: usize,
+    shape: Vec<i64>,
+    strides: Vec<i64>,
+    numel: usize,
+    code: u8,
+    bits: u8,
+}
+
+fn walk_from(view: &DlPackView) -> DlWalk {
+    DlWalk {
+        base: view.base as usize,
+        shape: view.shape.clone(),
+        strides: view.strides.clone(),
+        numel: view.numel,
+        code: view.code,
+        bits: view.bits,
+    }
+}
+
+fn walk_offset(view: &DlWalk, index: usize, flat_when_unstrided: bool) -> isize {
+    if flat_when_unstrided && view.strides.is_empty() {
+        index as isize
+    } else {
+        logical_offset(&view.shape, &view.strides, index)
+    }
+}
+
+/// Logical elements only. The gaps between a stride stay unread.
+fn gather_f64(view: &DlWalk, flat_when_unstrided: bool) -> Vec<f64> {
+    let base = view.base as *const u8;
+    let mut values = Vec::with_capacity(view.numel);
+    for index in 0..view.numel {
+        let elem_off = walk_offset(view, index, flat_when_unstrided);
+        values.push(unsafe { load_f64(base, elem_off, view.code, view.bits) });
+    }
+    values
+}
+
+fn fold_strided(view: DlWalk, repro: bool) -> f64 {
+    // Contiguous float64 uses the length-indexed lane tree (`sum2`) or
+    // `repro_sum`. A sequential `Sum2::add` / `ReproAcc::add` is a different
+    // accumulator, so the logical values go through those same functions.
+    if view.code == 2 && view.bits == 64 {
+        let values = gather_f64(&view, false);
+        return if repro {
+            repro_sum(&values)
+        } else {
+            sum2(&values)
+        };
+    }
+    let mut sum = Sum2::new();
+    let mut exact = ReproAcc::new();
+    let base = view.base as *const u8;
+    for index in 0..view.numel {
+        let elem_off = logical_offset(&view.shape, &view.strides, index);
+        let value = unsafe { load_f64(base, elem_off, view.code, view.bits) };
+        if repro {
+            exact.add(value);
+        } else {
+            sum.add(value);
+        }
+    }
+    if repro { exact.finalize() } else { sum.value() }
+}
+
+fn fold_strided_dot(left: DlWalk, right: DlWalk, repro: bool) -> f64 {
+    // Contiguous float64 calls `dot2` or `repro_dot`. `ReproAcc::add_prod`
+    // drops bits below `2^-1074`; `repro_dot` keeps that lattice.
+    if left.code == 2 && left.bits == 64 && right.code == 2 && right.bits == 64 {
+        let x = gather_f64(&left, true);
+        let y = gather_f64(&right, true);
+        return if repro {
+            repro_dot(&x, &y)
+        } else {
+            dot2(&x, &y)
+        };
+    }
+    let mut sum = Sum2::new();
+    let mut exact = ReproAcc::new();
+    let left_base = left.base as *const u8;
+    let right_base = right.base as *const u8;
+    for index in 0..left.numel {
+        let left_off = if left.strides.is_empty() {
+            index as isize
+        } else {
+            logical_offset(&left.shape, &left.strides, index)
+        };
+        let right_off = if right.strides.is_empty() {
+            index as isize
+        } else {
+            logical_offset(&right.shape, &right.strides, index)
+        };
+        let x = unsafe { load_f64(left_base, left_off, left.code, left.bits) };
+        let y = unsafe { load_f64(right_base, right_off, right.code, right.bits) };
+        if repro {
+            exact.add_prod(x, y);
+        } else {
+            sum.add_prod(x, y);
+        }
+    }
+    if repro { exact.finalize() } else { sum.value() }
+}
+
+fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<DlPackView> {
     let py = obj.py();
     let cap_any = match obj.call_method0("__dlpack__") {
         Ok(value) => value,
@@ -2676,7 +3053,7 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
         .as_ptr();
     // Read before consuming the capsule. A rejected tensor stays owned by
     // the capsule, whose destructor calls the deleter exactly once.
-    let (numel, base, code, bits) = {
+    let (numel, base, code, bits, shape, strides, contiguous) = {
         let t = unsafe { &(*ptr).dl_tensor };
         if t.device.device_type != 1 || t.dtype.lanes != 1 || t.ndim < 0 {
             return Err(PyValueError::new_err(
@@ -2687,8 +3064,8 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
             return Err(PyValueError::new_err("DLPack ndim exceeds 32"));
         }
         let ndim = t.ndim as usize;
-        let numel = if ndim == 0 {
-            1
+        let (numel, shape_owned, strides_owned, contiguous) = if ndim == 0 {
+            (1usize, Vec::new(), Vec::new(), true)
         } else {
             if t.shape.is_null() {
                 return Err(PyValueError::new_err("DLPack shape pointer is null"));
@@ -2708,7 +3085,7 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
                     .checked_mul(dim)
                     .ok_or_else(|| PyValueError::new_err("DLPack size overflow"))?;
             }
-            if !t.strides.is_null() && n > 0 {
+            let (contiguous, stored_strides) = if !t.strides.is_null() && n > 0 {
                 if !t.strides.is_aligned() {
                     return Err(PyValueError::new_err(
                         "DLPack strides pointer is not aligned",
@@ -2716,16 +3093,20 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
                 }
                 let strides = unsafe { core::slice::from_raw_parts(t.strides, ndim) };
                 let mut expected: i64 = 1;
+                let mut contiguous = true;
                 for i in (0..ndim).rev() {
                     if shape[i] > 1 && strides[i] != expected {
-                        return Err(PyValueError::new_err("DLPack tensor must be C-contiguous"));
+                        contiguous = false;
                     }
                     expected = expected
                         .checked_mul(shape[i])
                         .ok_or_else(|| PyValueError::new_err("DLPack stride product overflow"))?;
                 }
-            }
-            n
+                (contiguous, strides.to_vec())
+            } else {
+                (true, Vec::new())
+            };
+            (n, shape.to_vec(), stored_strides, contiguous)
         };
         let (elem, align) = match (t.dtype.code, t.dtype.bits) {
             (2, 64) => (8usize, 8usize),
@@ -2748,13 +3129,27 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
                 .checked_add(offset)
                 .ok_or_else(|| PyValueError::new_err("DLPack data address overflow"))?;
             if elem != 0 {
-                let nbytes = numel.checked_mul(elem).ok_or_else(|| {
-                    PyValueError::new_err("DLPack size exceeds addressable storage")
-                })?;
-                if nbytes > isize::MAX as usize || start.checked_add(nbytes).is_none() {
-                    return Err(PyValueError::new_err(
-                        "DLPack size exceeds addressable storage",
-                    ));
+                if contiguous {
+                    let nbytes = numel.checked_mul(elem).ok_or_else(|| {
+                        PyValueError::new_err("DLPack size exceeds addressable storage")
+                    })?;
+                    if nbytes > isize::MAX as usize || start.checked_add(nbytes).is_none() {
+                        return Err(PyValueError::new_err(
+                            "DLPack size exceeds addressable storage",
+                        ));
+                    }
+                } else {
+                    let (low, high) = stride_extent(&shape_owned, &strides_owned)?;
+                    if !address_holds(start, low, elem) || !address_holds(start, high, elem) {
+                        return Err(PyValueError::new_err(
+                            "DLPack size exceeds addressable storage",
+                        ));
+                    }
+                    if isize::try_from(low).is_err() || isize::try_from(high).is_err() {
+                        return Err(PyValueError::new_err(
+                            "DLPack size exceeds addressable storage",
+                        ));
+                    }
                 }
                 // `align` is 1, 2, 4, or 8. A bit test stays MSRV-1.89 clean and
                 // does not trip `clippy::manual_is_multiple_of`.
@@ -2766,7 +3161,15 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
             }
             t.data.cast::<u8>().wrapping_add(offset)
         };
-        (numel, base, t.dtype.code, t.dtype.bits)
+        (
+            numel,
+            base,
+            t.dtype.code,
+            t.dtype.bits,
+            shape_owned,
+            strides_owned,
+            contiguous,
+        )
     };
     if !matches!((code, bits), (2, 64) | (2, 32) | (2, 16) | (4, 16)) {
         return Err(PyValueError::new_err(
@@ -2778,22 +3181,31 @@ fn borrow_dlpack(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedDlpack, usize, *const
     if renamed != 0 {
         return Err(PyErr::fetch(py));
     }
-    Ok((OwnedDlpack(ptr), numel, base, code, bits))
+    Ok(DlPackView {
+        _guard: OwnedDlpack(ptr),
+        base,
+        shape,
+        strides,
+        numel,
+        code,
+        bits,
+        contiguous,
+    })
 }
 
-#[pyfunction]
-fn py_dlpack_sum2(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let py = obj.py();
-    let (_guard, n, base, code, bits) = borrow_dlpack(obj)?;
-    if n == 0 {
-        return Ok(0.0);
-    }
-    match (code, bits) {
-        (2, 64) => {
+fn contiguous_sum(py: Python<'_>, view: &DlPackView, repro: bool) -> PyResult<f64> {
+    let n = view.numel;
+    let base = view.base;
+    match (view.code, view.bits, repro) {
+        (2, 64, false) => {
             let s = unsafe { core::slice::from_raw_parts(base as *const f64, n) };
             Ok(without_gil(py, s, sum2))
         }
-        (2, 32) => {
+        (2, 64, true) => {
+            let s = unsafe { core::slice::from_raw_parts(base as *const f64, n) };
+            Ok(without_gil(py, s, repro_sum))
+        }
+        (2, 32, false) => {
             let s = unsafe { core::slice::from_raw_parts(base as *const f32, n) };
             Ok(without_gil(py, s, |s| {
                 let mut acc = Sum2::new();
@@ -2803,33 +3215,7 @@ fn py_dlpack_sum2(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
                 acc.value()
             }))
         }
-        (2, 16) => {
-            let s = unsafe { core::slice::from_raw_parts(base as *const u16, n) };
-            Ok(without_gil(py, s, sum_f16_certified))
-        }
-        (4, 16) => {
-            let s = unsafe { core::slice::from_raw_parts(base as *const u16, n) };
-            Ok(without_gil(py, s, sum_bf16_certified))
-        }
-        _ => Err(PyValueError::new_err(
-            "unsupported DLPack dtype (supported: float64, float32, float16, bfloat16)",
-        )),
-    }
-}
-
-#[pyfunction]
-fn py_dlpack_repro_sum(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let py = obj.py();
-    let (_guard, n, base, code, bits) = borrow_dlpack(obj)?;
-    if n == 0 {
-        return Ok(0.0);
-    }
-    match (code, bits) {
-        (2, 64) => {
-            let s = unsafe { core::slice::from_raw_parts(base as *const f64, n) };
-            Ok(without_gil(py, s, repro_sum))
-        }
-        (2, 32) => {
+        (2, 32, true) => {
             let s = unsafe { core::slice::from_raw_parts(base as *const f32, n) };
             Ok(without_gil(py, s, |s| {
                 let mut acc = ReproAcc::new();
@@ -2839,11 +3225,19 @@ fn py_dlpack_repro_sum(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
                 acc.finalize()
             }))
         }
-        (2, 16) => {
+        (2, 16, false) => {
+            let s = unsafe { core::slice::from_raw_parts(base as *const u16, n) };
+            Ok(without_gil(py, s, sum_f16_certified))
+        }
+        (2, 16, true) => {
             let s = unsafe { core::slice::from_raw_parts(base as *const u16, n) };
             Ok(without_gil(py, s, repro_sum_f16))
         }
-        (4, 16) => {
+        (4, 16, false) => {
+            let s = unsafe { core::slice::from_raw_parts(base as *const u16, n) };
+            Ok(without_gil(py, s, sum_bf16_certified))
+        }
+        (4, 16, true) => {
             let s = unsafe { core::slice::from_raw_parts(base as *const u16, n) };
             Ok(without_gil(py, s, repro_sum_bf16))
         }
@@ -2853,99 +3247,93 @@ fn py_dlpack_repro_sum(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
     }
 }
 
-#[pyfunction]
-fn py_dlpack_dot2(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let py = x.py();
-    let (_gx, nx, bx, cx, bits_x) = borrow_dlpack(x)?;
-    let (_gy, ny, by, cy, bits_y) = borrow_dlpack(y)?;
-    if nx != ny || cx != cy || bits_x != bits_y {
-        return Err(PyValueError::new_err(
-            "DLPack tensors must match in length and dtype",
-        ));
-    }
-    if nx == 0 {
+fn reduce_dlpack(py: Python<'_>, view: &DlPackView, repro: bool) -> PyResult<f64> {
+    if view.numel == 0 {
         return Ok(0.0);
     }
-    match (cx, bits_x) {
-        (2, 64) => {
-            let sx = unsafe { core::slice::from_raw_parts(bx as *const f64, nx) };
-            let sy = unsafe { core::slice::from_raw_parts(by as *const f64, nx) };
+    if view.contiguous {
+        return contiguous_sum(py, view, repro);
+    }
+    // Walk the DLPack strides in place. A contiguous copy would read the gaps.
+    // The capsule guard stays on this stack. The walk is only the address.
+    let walk = walk_from(view);
+    Ok(py.detach(move || fold_strided(walk, repro)))
+}
+
+#[pyfunction]
+fn py_dlpack_sum2(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let py = obj.py();
+    let view = borrow_dlpack(obj)?;
+    reduce_dlpack(py, &view, false)
+}
+
+fn contiguous_dot(
+    py: Python<'_>,
+    left: &DlPackView,
+    right: &DlPackView,
+    repro: bool,
+) -> PyResult<f64> {
+    let n = left.numel;
+    match (left.code, left.bits, repro) {
+        (2, 64, false) => {
+            let sx = unsafe { core::slice::from_raw_parts(left.base as *const f64, n) };
+            let sy = unsafe { core::slice::from_raw_parts(right.base as *const f64, n) };
             Ok(without_gil2(py, sx, sy, dot2))
         }
-        (2, 32) => {
-            let sx = unsafe { core::slice::from_raw_parts(bx as *const f32, nx) };
-            let sy = unsafe { core::slice::from_raw_parts(by as *const f32, nx) };
+        (2, 64, true) => {
+            let sx = unsafe { core::slice::from_raw_parts(left.base as *const f64, n) };
+            let sy = unsafe { core::slice::from_raw_parts(right.base as *const f64, n) };
+            Ok(without_gil2(py, sx, sy, repro_dot))
+        }
+        (2, 32, false) => {
+            let sx = unsafe { core::slice::from_raw_parts(left.base as *const f32, n) };
+            let sy = unsafe { core::slice::from_raw_parts(right.base as *const f32, n) };
             Ok(without_gil2(py, sx, sy, |sx, sy| {
                 let mut acc = Sum2::new();
-                for i in 0..nx {
+                for i in 0..n {
                     acc.add_prod(sx[i] as f64, sy[i] as f64);
                 }
                 acc.value()
             }))
         }
-        (2, 16) => {
-            let sx = unsafe { core::slice::from_raw_parts(bx as *const u16, nx) };
-            let sy = unsafe { core::slice::from_raw_parts(by as *const u16, nx) };
-            Ok(without_gil2(py, sx, sy, dot_f16_certified))
-        }
-        (4, 16) => {
-            let sx = unsafe { core::slice::from_raw_parts(bx as *const u16, nx) };
-            let sy = unsafe { core::slice::from_raw_parts(by as *const u16, nx) };
-            Ok(without_gil2(py, sx, sy, dot_bf16_certified))
-        }
-        _ => Err(PyValueError::new_err(
-            "unsupported DLPack dtype (supported: float64, float32, float16, bfloat16)",
-        )),
-    }
-}
-
-#[pyfunction]
-fn py_dlpack_repro_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let py = x.py();
-    let (_gx, nx, bx, cx, bits_x) = borrow_dlpack(x)?;
-    let (_gy, ny, by, cy, bits_y) = borrow_dlpack(y)?;
-    if nx != ny || cx != cy || bits_x != bits_y {
-        return Err(PyValueError::new_err(
-            "DLPack tensors must match in length and dtype",
-        ));
-    }
-    if nx == 0 {
-        return Ok(0.0);
-    }
-    match (cx, bits_x) {
-        (2, 64) => {
-            let sx = unsafe { core::slice::from_raw_parts(bx as *const f64, nx) };
-            let sy = unsafe { core::slice::from_raw_parts(by as *const f64, nx) };
-            Ok(without_gil2(py, sx, sy, repro_dot))
-        }
-        (2, 32) => {
-            let sx = unsafe { core::slice::from_raw_parts(bx as *const f32, nx) };
-            let sy = unsafe { core::slice::from_raw_parts(by as *const f32, nx) };
+        (2, 32, true) => {
+            let sx = unsafe { core::slice::from_raw_parts(left.base as *const f32, n) };
+            let sy = unsafe { core::slice::from_raw_parts(right.base as *const f32, n) };
             Ok(without_gil2(py, sx, sy, |sx, sy| {
                 let mut acc = ReproAcc::new();
-                for i in 0..nx {
+                for i in 0..n {
                     acc.add_prod(sx[i] as f64, sy[i] as f64);
                 }
                 acc.finalize()
             }))
         }
-        (2, 16) => {
-            let sx = unsafe { core::slice::from_raw_parts(bx as *const u16, nx) };
-            let sy = unsafe { core::slice::from_raw_parts(by as *const u16, nx) };
+        (2, 16, false) => {
+            let sx = unsafe { core::slice::from_raw_parts(left.base as *const u16, n) };
+            let sy = unsafe { core::slice::from_raw_parts(right.base as *const u16, n) };
+            Ok(without_gil2(py, sx, sy, dot_f16_certified))
+        }
+        (2, 16, true) => {
+            let sx = unsafe { core::slice::from_raw_parts(left.base as *const u16, n) };
+            let sy = unsafe { core::slice::from_raw_parts(right.base as *const u16, n) };
             Ok(without_gil2(py, sx, sy, |sx, sy| {
                 let mut acc = ReproAcc::new();
-                for i in 0..nx {
+                for i in 0..n {
                     acc.add_prod(f16_to_f64(sx[i]), f16_to_f64(sy[i]));
                 }
                 acc.finalize()
             }))
         }
-        (4, 16) => {
-            let sx = unsafe { core::slice::from_raw_parts(bx as *const u16, nx) };
-            let sy = unsafe { core::slice::from_raw_parts(by as *const u16, nx) };
+        (4, 16, false) => {
+            let sx = unsafe { core::slice::from_raw_parts(left.base as *const u16, n) };
+            let sy = unsafe { core::slice::from_raw_parts(right.base as *const u16, n) };
+            Ok(without_gil2(py, sx, sy, dot_bf16_certified))
+        }
+        (4, 16, true) => {
+            let sx = unsafe { core::slice::from_raw_parts(left.base as *const u16, n) };
+            let sy = unsafe { core::slice::from_raw_parts(right.base as *const u16, n) };
             Ok(without_gil2(py, sx, sy, |sx, sy| {
                 let mut acc = ReproAcc::new();
-                for i in 0..nx {
+                for i in 0..n {
                     acc.add_prod(bf16_to_f64(sx[i]), bf16_to_f64(sy[i]));
                 }
                 acc.finalize()
@@ -2955,6 +3343,46 @@ fn py_dlpack_repro_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f
             "unsupported DLPack dtype (supported: float64, float32, float16, bfloat16)",
         )),
     }
+}
+
+fn dot_dlpack(py: Python<'_>, left: &DlPackView, right: &DlPackView, repro: bool) -> PyResult<f64> {
+    if left.numel != right.numel || left.code != right.code || left.bits != right.bits {
+        return Err(PyValueError::new_err(
+            "DLPack tensors must match in length and dtype",
+        ));
+    }
+    if left.numel == 0 {
+        return Ok(0.0);
+    }
+    if left.contiguous && right.contiguous {
+        return contiguous_dot(py, left, right, repro);
+    }
+    let left_walk = walk_from(left);
+    let right_walk = walk_from(right);
+    Ok(py.detach(move || fold_strided_dot(left_walk, right_walk, repro)))
+}
+
+#[pyfunction]
+fn py_dlpack_repro_sum(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let py = obj.py();
+    let view = borrow_dlpack(obj)?;
+    reduce_dlpack(py, &view, true)
+}
+
+#[pyfunction]
+fn py_dlpack_dot2(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let py = x.py();
+    let left = borrow_dlpack(x)?;
+    let right = borrow_dlpack(y)?;
+    dot_dlpack(py, &left, &right, false)
+}
+
+#[pyfunction]
+fn py_dlpack_repro_dot(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let py = x.py();
+    let left = borrow_dlpack(x)?;
+    let right = borrow_dlpack(y)?;
+    dot_dlpack(py, &left, &right, true)
 }
 
 // `gil_used = false` is a module slot of CPython 3.13 and later. The stable ABI of 3.10 has
@@ -2968,6 +3396,15 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_unit_roundoff, m)?)?;
     m.add_function(wrap_pyfunction!(py_exact_fma, m)?)?;
     m.add_function(wrap_pyfunction!(py_sum2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mean2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mean2_by, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sum2_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(py_mean2_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(py_dot2_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(py_repro_dot_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(py_repro_dot_rows_broadcast, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log_sum_exp_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log_softmax_rows, m)?)?;
     m.add_function(wrap_pyfunction!(py_sum_k, m)?)?;
     m.add_function(wrap_pyfunction!(py_binary128_add, m)?)?;
     m.add_function(wrap_pyfunction!(py_binary128_sum, m)?)?;
@@ -3096,6 +3533,11 @@ fn _rgsafemath(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_acute_angle_rad_with_norms, m)?)?;
     m.add_function(wrap_pyfunction!(py_subspace_angles_rad, m)?)?;
     m.add_function(wrap_pyfunction!(py_log1mexp, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log1mexp_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log_sigmoid_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_log_sigmoid_f32_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sigmoid_slice, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sigmoid_f32_slice, m)?)?;
     m.add_function(wrap_pyfunction!(py_log_sinh_positive, m)?)?;
     m.add_function(wrap_pyfunction!(py_asinc_certified, m)?)?;
     m.add_function(wrap_pyfunction!(py_asinc_deriv_certified, m)?)?;

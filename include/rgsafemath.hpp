@@ -2607,6 +2607,57 @@ inline void dot2_rows(
     detail::require_ok(rgsafemath_dot2_rows(x, y, rows, cols, out), what);
 }
 
+/// Mean of `values`, the compensated sum divided by the count and rounded once.
+inline double mean2(const double *values, std::size_t n) noexcept {
+    return rgsafemath_mean2(values, n);
+}
+
+/// `mean2` with an explicit divisor.
+inline double mean2_by(const double *values, std::size_t n, double count) noexcept {
+    return rgsafemath_mean2_by(values, n, count);
+}
+
+/// One compensated sum per row.
+inline void sum2_rows(const double *data, std::size_t rows, std::size_t cols, double *out) {
+    detail::require_ok(
+        rgsafemath_sum2_rows(data, rows, cols, out), "rgsafemath::sum2_rows failed");
+}
+
+/// One compensated mean per row.
+inline void mean2_rows(const double *data, std::size_t rows, std::size_t cols, double *out) {
+    detail::require_ok(
+        rgsafemath_mean2_rows(data, rows, cols, out), "rgsafemath::mean2_rows failed");
+}
+
+/// One log-sum-exp per row.
+inline void log_sum_exp_rows(const double *data, std::size_t rows, std::size_t cols, double *out) {
+    detail::require_ok(
+        rgsafemath_log_sum_exp_rows(data, rows, cols, out),
+        "rgsafemath::log_sum_exp_rows failed");
+}
+
+/// Log-softmax of each row. `out` has `rows * cols` entries.
+inline void log_softmax_rows(const double *data, std::size_t rows, std::size_t cols, double *out) {
+    detail::require_ok(
+        rgsafemath_log_softmax_rows(data, rows, cols, out),
+        "rgsafemath::log_softmax_rows failed");
+}
+
+/// One reproducible dot per row.
+inline void repro_dot_rows(
+    const double *x, const double *y, std::size_t rows, std::size_t cols, double *out) {
+    detail::require_ok(
+        rgsafemath_repro_dot_rows(x, y, rows, cols, out), "rgsafemath::repro_dot_rows failed");
+}
+
+/// `1 / (1 + exp(-x))`.
+inline double sigmoid_certified(double x) noexcept { return rgsafemath_sigmoid_certified(x); }
+
+/// `ln(1 / (1 + exp(-x)))`.
+inline double log_sigmoid_certified(double x) noexcept {
+    return rgsafemath_log_sigmoid_certified(x);
+}
+
 /// Singularity-free angle in `[0, pi]` between `x` and `y`.
 inline double angle_rad(const double *x, const double *y, std::size_t n) noexcept {
     return rgsafemath_angle_rad(x, y, n);

@@ -451,56 +451,66 @@ __device__ __forceinline__ void quantize_f64_all_moduli_const(
 
 // ============================================================================
 // 3. Row and column scaling by a norm estimate
-//    Certified shift: ||round(2^a x)||_2 <= 2^a ||x||_2 + 0.5*sqrt(K),
-//    with 2^a ||x||_2 + round_slack < sqrt(P/2). FP32 squares are scaled by
-//    2^{-(exp_raw(max) - 1023)}, not by the frexp exponent.
+//    Certified scale-invariant shift: ||round(2^a x)||_2 <= 2^a ||x||_2 + 0.5*sqrt(K),
+//    with 2^a ||x||_2 + round_slack < sqrt(P/2). Directed rounding (__dadd_ru,
+//    __dmul_ru, __dsqrt_ru, __dsub_rd) guarantees zero modular wrap, and solving
+//    for base_shift from norm_scaled_up alone preserves exact shift invariance
+//    a(2^m x) == a(x) - m across normal powers of two.
 // ============================================================================
-__device__ __forceinline__ int certified_cs_alpha(double norm_scaled, int scale_exp, int len,
+__device__ __forceinline__ int certified_cs_alpha(double norm_scaled_up, int scale_exp, int len,
                                                   double log2_P) {
-  const double sqrt_half_P = exp2(0.5 * (log2_P - 1.0));
-  const double round_slack = 0.5 * sqrt(static_cast<double>(len)) + 1.0;
-  double target = sqrt_half_P - round_slack;
-  if (!(target > 1.0)) target = 1.0;
-  if (!(norm_scaled > 0.0)) return 0;
-  if (!isfinite(norm_scaled)) return -4096;
-  const double log2_target = log2(target);
-  const double log2_norm = static_cast<double>(scale_exp) + log2(norm_scaled);
-  double ad = floor(log2_target - log2_norm);
-  int a = (ad > 4096.0) ? 4096 : ((ad < -4096.0) ? -4096 : static_cast<int>(ad));
-  for (int spin = 0; spin < 3; ++spin) {
-    double lhs = ldexp(norm_scaled, a + scale_exp) + round_slack;
-    if (!(lhs >= sqrt_half_P)) break;
-    --a;
+  // Conservative lower bound on sqrt(P/2): back off 2^-48 to dominate exp2() rounding error.
+  const double raw_bhp = exp2(0.5 * (log2_P - 1.0));
+  const double sqrt_half_P_lo = __dmul_rd(raw_bhp, 1.0 - 0x1p-48);
+  const double round_slack_up =
+      __dadd_ru(__dmul_ru(0.5, __dsqrt_ru(static_cast<double>(len))), 1.0);
+  if (!(norm_scaled_up > 0.0)) return 0;
+  if (!isfinite(norm_scaled_up)) return -4096;
+  const double target_lo = __dsub_rd(sqrt_half_P_lo, round_slack_up);
+  if (!(target_lo > 0.0) || !isfinite(target_lo)) return -4096;
+
+  // Solve for base_shift on the normalized vector alone so a(2^m x) == a(x) - m exactly.
+  int base_shift = static_cast<int>(floor(log2(target_lo) - log2(norm_scaled_up)));
+  for (int spin = 0; spin < 64; ++spin) {
+    double lhs = __dadd_ru(ldexp(norm_scaled_up, base_shift), round_slack_up);
+    if (lhs < sqrt_half_P_lo) break;
+    --base_shift;
   }
+  for (int spin = 0; spin < 64; ++spin) {
+    double next_lhs = __dadd_ru(ldexp(norm_scaled_up, base_shift + 1), round_slack_up);
+    if (!(next_lhs < sqrt_half_P_lo)) break;
+    ++base_shift;
+  }
+  int a = base_shift - scale_exp;
   if (a > 4096) a = 4096;
   if (a < -4096) a = -4096;
   return a;
 }
 
 __device__ __forceinline__ double fp32_sumsq_inflate(int len) {
-  double rel = static_cast<double>(len) * 1.2e-7;
+  double rel = __dmul_ru(static_cast<double>(len), 1.3e-7);
   if (rel < 1e-4) rel = 1e-4;
-  return 1.0 + rel;
+  return __dadd_ru(1.0, rel);
 }
 
 __device__ __forceinline__ double fp64_sumsq_inflate(int len) {
-  double rel = static_cast<double>(len) * 2.5e-16;
+  double rel = __dmul_ru(static_cast<double>(len), 3.0e-16);
   if (rel < 1e-11) rel = 1e-11;
-  return 1.0 + rel;
+  return __dadd_ru(1.0, rel);
 }
 
-__device__ __forceinline__ int ozaki_row_shift(double sumsq, int scale_exp, double maxv, int exp_max,
-                                              int K, int use_cs_l2, double log2_P) {
-  double bound_scaled;
+__device__ __forceinline__ int ozaki_row_shift(double sumsq_up, int scale_exp, double maxv,
+                                              int exp_max, int K, int use_cs_l2, double log2_P) {
+  double bound_scaled_up;
   int bound_scale;
   if (use_cs_l2) {
-    bound_scaled = sqrt(sumsq);
+    bound_scaled_up = __dsqrt_ru(sumsq_up);
     bound_scale = scale_exp;
   } else {
-    bound_scaled = sqrt(static_cast<double>(K)) * ldexp(maxv, -exp_max);
+    bound_scaled_up = __dmul_ru(__dsqrt_ru(static_cast<double>(K)), ldexp(maxv, -exp_max));
     bound_scale = exp_max;
   }
-  return certified_cs_alpha(bound_scaled, bound_scale, K, log2_P);
+  return certified_cs_alpha(bound_scaled_up, bound_scale, K, log2_P);
 }
 
 __device__ __forceinline__ double ozaki_cs_gain(double sumsq, int scale_exp, double maxv, int K) {
@@ -572,7 +582,7 @@ __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int
   __shared__ float s_f32[256];
   __shared__ double s_f64[256];
   __shared__ int s_need_fp64;
-  if (tid == 0) s_need_fp64 = (exp_max_raw < 40) ? 1 : 0;
+  if (tid == 0) s_need_fp64 = (exp_max_raw < 40 || K >= (1 << 22)) ? 1 : 0;
   __syncthreads();
 
   const int want_l2 = (use_cs_l2 || cs_gain_out != nullptr) ? 1 : 0;
@@ -597,8 +607,8 @@ __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int
       __syncthreads();
     }
     if (tid == 0) {
-      double omitted = static_cast<double>(K) * 0x1p-60;
-      sumsq = static_cast<double>(s_f32[0]) * fp32_sumsq_inflate(K) + omitted;
+      double omitted = __dmul_ru(static_cast<double>(K), 0x1p-60);
+      sumsq = __dadd_ru(__dmul_ru(static_cast<double>(s_f32[0]), fp32_sumsq_inflate(K)), omitted);
       scale_exp = exp_max_raw - 1023;
     }
   } else if (want_l2) {
@@ -614,7 +624,7 @@ __global__ void compute_scales_A_kernel(const double *__restrict__ A, int M, int
       __syncthreads();
     }
     if (tid == 0) {
-      sumsq = s_f64[0] * fp64_sumsq_inflate(K);
+      sumsq = __dmul_ru(s_f64[0], fp64_sumsq_inflate(K));
       scale_exp = exp_max;
     }
   }
@@ -675,7 +685,7 @@ __global__ void compute_scales_B_kernel(const double *__restrict__ B, int K, int
     double sumsq = 0.0;
     int scale_exp = exp_max;
     const int want_l2 = (use_cs_l2 || cs_gain_out != nullptr) ? 1 : 0;
-    const int need_fp64 = (exp_max_raw < 40) ? 1 : 0;
+    const int need_fp64 = (exp_max_raw < 40 || K >= (1 << 22)) ? 1 : 0;
     if (want_l2 && !need_fp64) {
       float scaled_sq_f = 0.0f;
       for (int k = 0; k < K; ++k) {
@@ -688,7 +698,8 @@ __global__ void compute_scales_B_kernel(const double *__restrict__ B, int K, int
           scaled_sq_f = __fmaf_rn(s, s, scaled_sq_f);
         }
       }
-      sumsq = static_cast<double>(scaled_sq_f) * fp32_sumsq_inflate(K) + static_cast<double>(K) * 0x1p-60;
+      double omitted = __dmul_ru(static_cast<double>(K), 0x1p-60);
+      sumsq = __dadd_ru(__dmul_ru(static_cast<double>(scaled_sq_f), fp32_sumsq_inflate(K)), omitted);
       scale_exp = exp_max_raw - 1023;
     } else if (want_l2) {
       double scaled_sq = 0.0;
@@ -696,7 +707,7 @@ __global__ void compute_scales_B_kernel(const double *__restrict__ B, int K, int
         double s = ldexp(fabs(B[static_cast<size_t>(k) * N + col]), -exp_max);
         scaled_sq = d_fma_rn(s, s, scaled_sq);
       }
-      sumsq = scaled_sq * fp64_sumsq_inflate(K);
+      sumsq = __dmul_ru(scaled_sq, fp64_sumsq_inflate(K));
       scale_exp = exp_max;
     }
     beta = ozaki_row_shift(sumsq, scale_exp, maxv, exp_max, K, use_cs_l2, log2_P);

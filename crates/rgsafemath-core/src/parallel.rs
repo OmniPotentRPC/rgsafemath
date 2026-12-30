@@ -305,10 +305,52 @@ mod tests {
         assert_eq!(data, [0, 0, 1, 1, 2]);
     }
 
+    #[cfg(feature = "par")]
+    #[test]
+    fn shared_rows_keep_exact_sum_and_dot_bits() {
+        let large = 2.0_f64.powi(53);
+        let tiny = f64::from_bits(1);
+        let y = [1.0, 0.5, 1.0, 0.5, 0.5];
+        let values = |i: usize| [large, i as f64, -large, tiny, tiny];
+        let expected: Vec<_> = (0..257)
+            .map(|i| {
+                let x = values(i);
+                [
+                    crate::exact_sum_f64(&x).to_bits(),
+                    crate::exact_dot_f64(&x, &y).to_bits(),
+                ]
+            })
+            .collect();
+        for workers in [1, 2, 4] {
+            let mut got = vec![[0_u64; 2]; expected.len()];
+            crate::shared::for_rows_on(
+                workers,
+                &mut got,
+                1,
+                || (),
+                |(), i, row| {
+                    let x = values(i);
+                    row[0] = [
+                        crate::repro_sum(&x).to_bits(),
+                        crate::repro_dot(&x, &y).to_bits(),
+                    ];
+                },
+            );
+            assert_eq!(got, expected, "row budget {workers}");
+        }
+    }
+
     #[cfg(all(feature = "par", target_os = "emscripten", target_feature = "atomics"))]
     #[test]
     fn emscripten_par_uses_more_than_one_worker() {
         assert!(super::worker_threads() > 1);
+        for workers in [1, 2, 4] {
+            let ids = std::sync::Mutex::new(std::collections::HashSet::new());
+            super::join_workers(workers, || {
+                ids.lock().unwrap().insert(std::thread::current().id());
+            });
+            assert_eq!(ids.into_inner().unwrap().len(), workers);
+        }
         let mut data = vec![0u32; 8];
         for_indexed_chunks_mut(&mut data, 1, true, |index, part| {
             part[0] = index as u32;

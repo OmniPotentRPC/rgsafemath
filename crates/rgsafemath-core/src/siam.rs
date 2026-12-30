@@ -1745,7 +1745,7 @@ impl FusedParts {
     }
 
     /// The parts merged in pairs, and those pairs again, until one is left.
-    #[cfg(feature = "par")]
+    #[cfg(all(feature = "par", not(target_arch = "wasm32")))]
     fn merge(parts: &[Self]) -> Self {
         let (mut a, b) = match *parts {
             [one] => (Self::zero(), one),

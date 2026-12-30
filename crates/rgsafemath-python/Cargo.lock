@@ -243,14 +243,14 @@ dependencies = [
 
 [[package]]
 name = "rgsafemath-core"
-version = "0.20.3"
+version = "0.20.4"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "rgsafemath-python"
-version = "0.20.3"
+version = "0.20.4"
 dependencies = [
  "numpy",
  "pyo3",

@@ -39,12 +39,12 @@ mod sync {
 /// Expected time in nanoseconds from which a loop wakes up threads of the pool. That takes them a
 /// few microseconds on a desktop, and about twenty on a server. Threads that are awake share
 /// shorter loops, too. The limits of the unit tests are much lower.
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 const WAKE_NS: f64 = if cfg!(test) { 2e3 } else { 4e4 };
 
 /// Expected time for each thread that a loop wakes up. It costs the calling thread a few
 /// microseconds to do so.
-#[cfg(feature = "par")]
+#[cfg(all(feature = "par", not(target_arch = "wasm32")))]
 const WOKEN_NS: f64 = if cfg!(test) { 1e3 } else { 1e4 };
 
 /// Expected time for each thread of a shared loop.
@@ -244,12 +244,17 @@ struct Line(AtomicUsize);
 #[cfg(all(test, feature = "par"))]
 mod tests {
     use super::*;
+    use alloc::vec;
     #[cfg(not(target_arch = "wasm32"))]
-    use alloc::{sync::Arc, vec, vec::Vec};
+    use alloc::{sync::Arc, vec::Vec};
+    #[cfg(panic = "unwind")]
     use std::panic::{AssertUnwindSafe, catch_unwind};
     #[cfg(not(target_arch = "wasm32"))]
     use std::sync::{Barrier, mpsc};
-    use std::time::{Duration, Instant};
+    #[cfg(any(not(target_arch = "wasm32"), panic = "unwind"))]
+    use std::time::Duration;
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    use std::time::Instant;
 
     /// Long enough for every thread of the pool.
     const LONG: f64 = 1e9;
@@ -300,6 +305,7 @@ mod tests {
 
     /// Threads stay awake between the loops of some callers, come late to those of others, and
     /// belong to different pools.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn loops_of_several_callers_do_not_mix() {
         let rounds = if cfg!(miri) { 10 } else { 3000 };
@@ -324,7 +330,7 @@ mod tests {
     }
 
     /// A child has none of the threads that its parent has started.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
     #[cfg_attr(miri, ignore = "a process cannot fork there")]
     #[test]
     fn a_loop_ends_in_a_forked_child() {

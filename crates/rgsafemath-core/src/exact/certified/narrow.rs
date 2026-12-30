@@ -122,15 +122,27 @@ impl Job for Narrow<'_> {
                 self.out.fill(f64::from_bits(OPEN));
                 true
             }
-            (_, 1) => self.eights::<E, 1>()?,
-            (_, 2) => self.eights::<E, 2>()?,
-            (_, 3) => self.eights::<E, 3>()?,
-            _ => self.eights::<E, MOST>()?,
+            (_, 1) => E::apart(Eights::<1>(&mut self))?,
+            (_, 2) => E::apart(Eights::<2>(&mut self))?,
+            (_, 3) => E::apart(Eights::<3>(&mut self))?,
+            _ => E::apart(Eights::<MOST>(&mut self))?,
         };
         if open && (rows < 8 || self.operands.more == 0.0) {
             return E::apart(Singles(self));
         }
         Some(open)
+    }
+}
+
+/// Eight-row passes for a fixed column count `N`, kept in its own frame so unoptimized builds
+/// do not combine all column counts onto one thread stack.
+struct Eights<'a, 'b, const N: usize>(&'a mut Narrow<'b>);
+
+impl<const N: usize> Job for Eights<'_, '_, N> {
+    type Out = Option<bool>;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> Option<bool> {
+        self.0.eights::<E, N>()
     }
 }
 
@@ -371,6 +383,57 @@ impl<const N: usize> EightRows<'_, N> {
     fn outputs<E: Eight, const THREE: bool>(&self, values: &mut [[f64; 8]; N]) -> bool {
         let k = self.a.len() / 8;
         let in_lanes = k <= IN_LANES * N;
+        match (E::REGISTERS >= 32, THREE, N) {
+            (true, ..) if in_lanes => E::apart(LaneOutputs::<N, THREE, N> {
+                eight: self,
+                values,
+            }),
+            (_, false, 2 | 4) if in_lanes => E::apart(LaneOutputs::<N, THREE, 2> {
+                eight: self,
+                values,
+            }),
+            _ if in_lanes => E::apart(LaneOutputs::<N, THREE, 1> {
+                eight: self,
+                values,
+            }),
+            (true, false, 1) => E::apart(TileOutputs::<N, THREE, 8, 1> {
+                eight: self,
+                values,
+            }),
+            (true, false, 2) => E::apart(TileOutputs::<N, THREE, 4, 2> {
+                eight: self,
+                values,
+            }),
+            (true, false, _) => E::apart(TileOutputs::<N, THREE, 2, N> {
+                eight: self,
+                values,
+            }),
+            (true, true, 1) => E::apart(TileOutputs::<N, THREE, 4, 1> {
+                eight: self,
+                values,
+            }),
+            (true, true, 2) => E::apart(TileOutputs::<N, THREE, 2, 2> {
+                eight: self,
+                values,
+            }),
+            (true, true, _) => E::apart(TileOutputs::<N, THREE, 1, N> {
+                eight: self,
+                values,
+            }),
+            (false, false, _) => E::apart(TileOutputs::<N, THREE, 2, 1> {
+                eight: self,
+                values,
+            }),
+            (false, true, _) => E::apart(TileOutputs::<N, THREE, 1, 1> {
+                eight: self,
+                values,
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn build_scales<E: Eight, const THREE: bool>(&self, in_lanes: bool) -> [Scale<E>; N] {
+        let k = self.a.len() / 8;
         // The entry of `C` is one more product.
         let mut errors = if in_lanes {
             Errors::new::<THREE>(k + 1, k + 1, 1)
@@ -384,20 +447,17 @@ impl<const N: usize> EightRows<'_, N> {
         for (scale, top) in scales.iter_mut().zip(self.tops) {
             *scale = Scale::new(E::splat(top), errors);
         }
-        // Two or three registers for each sum, and some for the factors.
-        let sums = match (E::REGISTERS >= 32, THREE, N) {
-            (true, ..) if in_lanes => self.sums_in_lanes::<E, THREE, N>(&scales),
-            (_, false, 2 | 4) if in_lanes => self.sums_in_lanes::<E, THREE, 2>(&scales),
-            _ if in_lanes => self.sums_in_lanes::<E, THREE, 1>(&scales),
-            (true, false, 1) => self.sums::<E, THREE, 8, 1>(&scales),
-            (true, false, 2) => self.sums::<E, THREE, 4, 2>(&scales),
-            (true, false, _) => self.sums::<E, THREE, 2, N>(&scales),
-            (true, true, 1) => self.sums::<E, THREE, 4, 1>(&scales),
-            (true, true, 2) => self.sums::<E, THREE, 2, 2>(&scales),
-            (true, true, _) => self.sums::<E, THREE, 1, N>(&scales),
-            (false, false, _) => self.sums::<E, THREE, 2, 1>(&scales),
-            (false, true, _) => self.sums::<E, THREE, 1, 1>(&scales),
-        };
+        scales
+    }
+
+    #[inline(always)]
+    fn finish_outputs<E: Eight, const THREE: bool>(
+        &self,
+        sums: [Raised<E, THREE>; N],
+        scales: [Scale<E>; N],
+        values: &mut [[f64; 8]; N],
+    ) -> bool {
+        let k = self.a.len() / 8;
         let mut open = false;
         for (j, values) in values.iter_mut().enumerate() {
             let mut sum = sums[j];
@@ -507,7 +567,7 @@ impl<const N: usize> EightRows<'_, N> {
                             *now = now.settle();
                         }
                     }
-                    now = add_products(now, a, b);
+                    add_products(&mut now, a, b);
                 }
                 for (r, now) in now.iter().enumerate() {
                     for (j, now) in now.iter().enumerate() {
@@ -524,13 +584,47 @@ impl<const N: usize> EightRows<'_, N> {
     }
 }
 
-/// The sums `now` and the products of some rows and columns, which all have the same length.
+struct LaneOutputs<'a, 'b, const N: usize, const THREE: bool, const C: usize> {
+    eight: &'a EightRows<'b, N>,
+    values: &'a mut [[f64; 8]; N],
+}
+
+impl<const N: usize, const THREE: bool, const C: usize> Job for LaneOutputs<'_, '_, N, THREE, C> {
+    type Out = bool;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> bool {
+        let scales = self.eight.build_scales::<E, THREE>(true);
+        let sums = self.eight.sums_in_lanes::<E, THREE, C>(&scales);
+        self.eight
+            .finish_outputs::<E, THREE>(sums, scales, self.values)
+    }
+}
+
+struct TileOutputs<'a, 'b, const N: usize, const THREE: bool, const R: usize, const C: usize> {
+    eight: &'a EightRows<'b, N>,
+    values: &'a mut [[f64; 8]; N],
+}
+
+impl<const N: usize, const THREE: bool, const R: usize, const C: usize> Job
+    for TileOutputs<'_, '_, N, THREE, R, C>
+{
+    type Out = bool;
+    #[inline(always)]
+    fn run<E: Eight>(self) -> bool {
+        let scales = self.eight.build_scales::<E, THREE>(false);
+        let sums = self.eight.sums::<E, THREE, R, C>(&scales);
+        self.eight
+            .finish_outputs::<E, THREE>(sums, scales, self.values)
+    }
+}
+
+/// Adds the products of some rows and columns, which all have the same length, into `now`.
 #[inline(always)]
 fn add_products<E: Eight, const THREE: bool, const R: usize, const C: usize>(
-    mut now: [[Raised<E, THREE>; C]; R],
+    now: &mut [[Raised<E, THREE>; C]; R],
     a: [&[f64]; R],
     b: [&[f64]; C],
-) -> [[Raised<E, THREE>; C]; R] {
+) {
     let len = a[0].len();
     let (eights, rest) = (len / 8, len / 8 * 8);
     let (mut rows, mut columns) = ([&[[0.0; 8]; 0][..]; R], [&[[0.0; 8]; 0][..]; C]);
@@ -563,7 +657,6 @@ fn add_products<E: Eight, const THREE: bool, const R: usize, const C: usize>(
             }
         }
     }
-    now
 }
 
 /// The outputs that are [`OPEN`]. That is all of them if there are fewer than eight rows.

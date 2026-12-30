@@ -134,7 +134,12 @@ CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C target-feature=+atomics,+si
 RUSTC_BOOTSTRAP=1 \
   cargo test -Z build-std=std,panic_unwind -p rgsafemath-core --features par \
     --target wasm32-unknown-emscripten --target-dir "${ROOT}/target/wasm-pthread" \
-    --lib emscripten_par_uses_more_than_one_worker -- --test-threads=1
+    --lib -- --test-threads=1 emscripten_par_uses_more_than_one_worker \
+    shared_rows_keep_exact_sum_and_dot_bits ozaki2_gemm_narrow_fits_default_thread_stack
+for test_name in emscripten_par_uses_more_than_one_worker shared_rows_keep_exact_sum_and_dot_bits; do
+  grep -F "test parallel::tests::${test_name} ... ok" "${LOG}/par-pthread.txt"
+done
+grep -F "test ozaki::tests::ozaki2_gemm_narrow_fits_default_thread_stack ... ok" "${LOG}/par-pthread.txt"
 note "par pthread test ran"
 note "browser pthread main module"
 bash "${ROOT}/scripts/build_browser_threads.sh" | tee -a "${LOG}/notes.txt"

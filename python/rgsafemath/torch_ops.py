@@ -2829,13 +2829,37 @@ def _erfcx_deriv_vmap(info, in_dims, x, y):
     return erfcx_deriv_op(x, y), 0
 
 
+def _tied_empty(shape: tuple[int, ...], dtype: torch.dtype, *tensors: torch.Tensor) -> torch.Tensor:
+    """Zeros of ``shape`` for a batch of size 0, attached to every tensor.
+
+    ``Tensor.new_empty`` has no gradient edge, so ``backward`` raised. Each piece
+    is the sum of a length-0 slice, which reads no row. The pieces have length 1,
+    and their product keeps the mixed second gradient. ``sum2_dim`` rejects
+    complex storage, so each part is reduced. A rule gets its inputs unwrapped, so
+    ``sum2_dim`` runs on a plain length-0 slice and no rule at this level re-enters.
+    """
+
+    def piece(part: torch.Tensor) -> torch.Tensor:
+        return sum2_dim_op(part.to(dtype=torch.float64), 0, False).reshape(1)
+
+    total = None
+    for tensor in tensors:
+        flat = _resolved_view(tensor).reshape(tensor.numel())[:0]
+        if flat.is_complex():
+            zero = torch.complex(piece(flat.real), piece(flat.imag))
+        else:
+            zero = piece(flat)
+        total = zero if total is None else total * zero
+    return total.to(dtype=dtype).reshape((1,) * len(shape)).expand(shape).contiguous()
+
+
 def _make_unary_reduction_vmap(op):
     def _vmap(info, in_dims, x):
         (x_bdim,) = in_dims
         if x_bdim is None:
             return op(x), None
         if info.batch_size == 0:
-            return x.new_empty((0,), dtype=reduction_dtype(x.dtype)), 0
+            return _tied_empty((0,), reduction_dtype(x.dtype), x), 0
         x = _resolved_view(_align_batch(x, x_bdim, info.batch_size))
         return torch.stack([op(x[i]) for i in range(info.batch_size)], dim=0), 0
 
@@ -3012,7 +3036,7 @@ if not _WASM:
                     f"got {tuple(x.shape)} and {tuple(y.shape)}"
                 )
             if info.batch_size == 0:
-                return x.new_empty(x.shape[:-1], dtype=reduction_dtype(x.dtype)), 0
+                return _tied_empty(x.shape[:-1], reduction_dtype(x.dtype), x, y), 0
             return _complex_rows_value(x, y), 0
 
         @staticmethod
@@ -3097,7 +3121,7 @@ def _dot2_vmap(info, in_dims, x, y):
     y = _align_batch(y, y_bdim, info.batch_size)
     _require_same_rows("dot2", x, y)
     if info.batch_size == 0:
-        return x.new_empty((0,), dtype=reduction_dtype(x.dtype)), 0
+        return _tied_empty((0,), reduction_dtype(x.dtype), x, y), 0
     rows_x = _as_row_matrix(x, info.batch_size)
     rows_y = _as_row_matrix(y, info.batch_size)
     if rows_x.is_complex() or rows_y.is_complex():
@@ -3348,7 +3372,7 @@ def _repro_dot_rows_vmap(info, in_dims, x, y):
             f"repro_dot rows require identical shapes, got {tuple(x.shape)} and {tuple(y.shape)}"
         )
     if info.batch_size == 0:
-        return x.new_empty(x.shape[:-1], dtype=reduction_dtype(x.dtype)), 0
+        return _tied_empty(x.shape[:-1], reduction_dtype(x.dtype), x, y), 0
     width = x.shape[-1]
     rows = x.shape[:-1].numel()
     out = _repro_rows_call(
@@ -3373,7 +3397,7 @@ def _repro_dot_vmap(info, in_dims, x, y):
     y = _align_batch(y, y_bdim, info.batch_size)
     _require_same_rows("repro_dot", x, y)
     if info.batch_size == 0:
-        return x.new_empty((0,), dtype=reduction_dtype(x.dtype)), 0
+        return _tied_empty((0,), reduction_dtype(x.dtype), x, y), 0
     return _repro_rows_call(
         _as_row_matrix(x, info.batch_size), _as_row_matrix(y, info.batch_size)
     ), 0
@@ -3393,7 +3417,7 @@ def _ozaki2_matmul_vmap(info, in_dims, a, b):
     if info.batch_size == 0:
         m = _batch_free_shape(a, a_bdim)[0]
         n = _batch_free_shape(b, b_bdim)[1]
-        return a.new_empty((0, m, n), dtype=torch.float64), 0
+        return _tied_empty((0, m, n), torch.float64, a, b), 0
     a_rows = _resolved_view(_align_batch(a, a_bdim, info.batch_size))
     b_rows = _resolved_view(_align_batch(b, b_bdim, info.batch_size))
     slices = [ozaki2_matmul_op(a_rows[i], b_rows[i]) for i in range(info.batch_size)]
@@ -3407,7 +3431,7 @@ def _gemm_exact_residual_vmap(info, in_dims, a, b, c):
     if info.batch_size == 0:
         m = _batch_free_shape(a, a_bdim)[0]
         n = _batch_free_shape(b, b_bdim)[1]
-        return a.new_empty((0, m, n), dtype=torch.float64), 0
+        return _tied_empty((0, m, n), torch.float64, a, b, c), 0
     a_rows = _resolved_view(_align_batch(a, a_bdim, info.batch_size))
     b_rows = _resolved_view(_align_batch(b, b_bdim, info.batch_size))
     c_rows = _resolved_view(_align_batch(c, c_bdim, info.batch_size))
@@ -3451,7 +3475,7 @@ def _mean2_by_vmap(info, in_dims, x, count):
     if x_bdim is None and count_bdim is None:
         return mean2_by_op(x, count), None
     if info.batch_size == 0:
-        return x.new_empty((0,), dtype=torch.float64), 0
+        return _tied_empty((0,), torch.float64, x, count), 0
     rows = _resolved_view(_align_batch(x, x_bdim, info.batch_size))
     if count_bdim is None:
         shared = _align_batch(count, None, info.batch_size)

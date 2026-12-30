@@ -1689,6 +1689,106 @@ def test_compiled_vmap_of_an_unbatched_partner_keeps_the_expand_view() -> None:
     assert not hasattr(torch.ops.rgsafemath, "repeat_view")
 
 
+_VIEWS = {
+    "plain": lambda tensor: tensor,
+    "neg": torch.ops.aten._neg_view,
+    "conj": torch.conj,
+}
+_REAL_VIEWS = [
+    (dtype, view) for dtype in (torch.float64, torch.float32) for view in ("plain", "neg")
+]
+_COMPLEX_VIEWS = [
+    (dtype, view)
+    for dtype in (torch.complex128, torch.complex64)
+    for view in ("plain", "neg", "conj")
+]
+
+
+def _zero_gradients(op, leaves, in_dims, shape, view) -> None:
+    """First gradients of an empty batch are zero, and a product has a mixed second one."""
+    out = torch.vmap(op, in_dims=in_dims)(*(_VIEWS[view](leaf) for leaf in leaves))
+    is_complex = any(leaf.is_complex() for leaf in leaves)
+    assert out.dtype == (torch.complex128 if is_complex else torch.float64)
+    assert out.shape == shape
+    assert out.requires_grad
+
+    loss = out.abs().sum() if is_complex else out.sum()
+    loss.backward(retain_graph=True)
+    grads = torch.autograd.grad(loss, leaves, create_graph=True)
+    for leaf, grad in zip(leaves, grads, strict=True):
+        assert torch.equal(leaf.grad, torch.zeros_like(leaf))
+        assert torch.equal(grad, torch.zeros_like(leaf))
+    if len(leaves) == 1:
+        return
+    for grad, other in ((grads[0], leaves[1]), (grads[1], leaves[0])):
+        total = grad.real.sum() + grad.imag.sum() if grad.is_complex() else grad.sum()
+        (mixed,) = torch.autograd.grad(total, other, retain_graph=True)
+        assert torch.equal(mixed, torch.zeros_like(other))
+
+
+def _leaf(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    """A leaf whose row 0 is huge, so a rule that reads it is visible."""
+    return torch.full(shape, 1.0e16, dtype=dtype, requires_grad=True)
+
+
+@pytest.mark.parametrize(
+    ("name", "dtype", "view"),
+    [
+        (name, dtype, view)
+        for name in ("sum2_op", "repro_sum_op", "mean2_op", "log_sum_exp_op")
+        for dtype, view in _REAL_VIEWS
+    ]
+    + [
+        (name, dtype, view)
+        for name in ("sum2_op", "repro_sum_op")
+        for dtype, view in _COMPLEX_VIEWS
+    ],
+)
+def test_vmap_of_an_empty_batch_keeps_the_gradient_of_a_reduction(name, dtype, view) -> None:
+    """``Tensor.new_empty`` has no gradient edge, so ``backward`` raised."""
+    op = getattr(torch_ops, name)
+    for shape, bdim in (((0, 4), 0), ((4, 0), 1), ((0, 2, 3), 0), ((0, 0), 0)):
+        _zero_gradients(op, (_leaf(shape, dtype),), (bdim,), (0,), view)
+
+
+@pytest.mark.parametrize(("dtype", "view"), _REAL_VIEWS + _COMPLEX_VIEWS)
+@pytest.mark.parametrize("name", ["dot2_op", "repro_dot_op"])
+@pytest.mark.parametrize(
+    ("shapes", "in_dims"),
+    [
+        (((0, 4), (0, 4)), (0, 0)),
+        (((0, 4), (4, 0)), (0, 1)),
+        (((0, 4), (4,)), (0, None)),
+        (((4,), (0, 4)), (None, 0)),
+    ],
+    ids=["both", "both-axis-1", "left", "right"],
+)
+def test_vmap_of_an_empty_batch_keeps_the_gradients_of_a_dot(
+    name, shapes, in_dims, dtype, view
+) -> None:
+    """The unbatched partner gets a zero gradient, not row 0 of the other side."""
+    leaves = tuple(_leaf(shape, dtype) for shape in shapes)
+    _zero_gradients(getattr(torch_ops, name), leaves, in_dims, (0,), view)
+
+
+@pytest.mark.parametrize(("dtype", "view"), _REAL_VIEWS)
+@pytest.mark.parametrize(
+    ("name", "shapes", "in_dims", "shape"),
+    [
+        ("_repro_dot_rows_op", ((0, 3, 4), (3, 4)), (0, None), (0, 3)),
+        ("mean2_by_op", ((0, 4), ()), (0, None), (0,)),
+        ("ozaki2_matmul_op", ((0, 2, 3), (3, 4)), (0, None), (0, 2, 4)),
+        ("gemm_exact_residual_op", ((0, 2, 3), (3, 4), (2, 4)), (0, None, None), (0, 2, 4)),
+    ],
+    ids=["rows", "mean2_by", "ozaki2", "residual"],
+)
+def test_vmap_of_an_empty_batch_keeps_the_gradients_of_the_other_rules(
+    name, shapes, in_dims, shape, dtype, view
+) -> None:
+    leaves = tuple(_leaf(size, dtype) for size in shapes)
+    _zero_gradients(getattr(torch_ops, name), leaves, in_dims, shape, view)
+
+
 def test_grad_jacrev_jvp_jacfwd_on_raw_ops() -> None:
     x = torch.tensor([1.0, -2.0, 0.5], dtype=torch.float64)
     tangent = torch.tensor([0.25, 0.5, -1.0], dtype=torch.float64)

@@ -115,7 +115,7 @@ pub fn dot2_rows<'py>(
     let (xs_arr, rows, width) = rows_2d(x, "x")?;
     let (ys_arr, y_rows, y_width) = rows_2d(y, "y")?;
     if (rows, width) != (y_rows, y_width) {
-        return Err(value_error("dot2_rows requires identical shapes"));
+        return Err(value_error("x and y must have identical shapes"));
     }
     let (xs, ys) = (&xs_arr[..], &ys_arr[..]);
     let mut result = Output::place(py, out, &[rows], &[addresses(xs), addresses(ys)])?;
@@ -141,7 +141,7 @@ pub fn repro_dot_rows<'py>(
     let (xs_arr, rows, width) = rows_2d(x, "x")?;
     let (ys_arr, y_rows, y_width) = rows_2d(y, "y")?;
     if (rows, width) != (y_rows, y_width) {
-        return Err(value_error("repro_dot_rows requires identical shapes"));
+        return Err(value_error("x and y must have identical shapes"));
     }
     let (xs, ys) = (&xs_arr[..], &ys_arr[..]);
     let mut result = Output::place(py, out, &[rows], &[addresses(xs), addresses(ys)])?;
@@ -167,9 +167,7 @@ pub fn repro_dot_rows_broadcast<'py>(
     let (xs_arr, count, width) = rows_2d(rows, "rows")?;
     let ys_arr = reals(partner, "partner")?;
     if ys_arr.shape() != [width] {
-        return Err(value_error(
-            "repro_dot rows require a partner of the row width",
-        ));
+        return Err(value_error("partner must have the row width of rows"));
     }
     let (xs, ys) = (&xs_arr[..], &ys_arr[..]);
     let mut result = Output::place(py, out, &[count], &[addresses(xs), addresses(ys)])?;

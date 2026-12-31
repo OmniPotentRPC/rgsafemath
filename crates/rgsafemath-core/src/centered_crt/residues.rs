@@ -1046,10 +1046,10 @@ impl Job for Products<'_> {
             let mut group = 0;
             while group < self.groups {
                 if S::MANY && self.groups - group >= 3 {
-                    self.strip::<S, 3>(h, group);
+                    self.strip::<S, 3>(h, group, 0..self.rows);
                     group += 3;
                 } else {
-                    self.strip::<S, 1>(h, group);
+                    self.strip::<S, 1>(h, group, 0..self.rows);
                     group += 1;
                 }
             }
@@ -1057,13 +1057,35 @@ impl Job for Products<'_> {
     }
 }
 
-impl Products<'_> {
-    /// Adds the products of all rows with `C` groups of columns for one modulus.
+/// The products for one modulus and some of the panels and groups.
+#[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
+struct Patch<'a, 'b> {
+    of: &'a mut Products<'b>,
+    h: usize,
+    panels: Range<usize>,
+    groups: Range<usize>,
+}
+
+#[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
+impl Job for Patch<'_, '_> {
+    type Out = ();
     #[inline(always)]
-    fn strip<S: Sixteen, const C: usize>(&mut self, h: usize, group: usize) {
-        let mut row = 0;
-        while row < self.rows {
-            let left = self.rows - row;
+    fn run<S: Sixteen>(self) {
+        let rows = self.panels.start * LANES..self.of.rows.min(self.panels.end * LANES);
+        for group in self.groups {
+            self.of.strip::<S, 1>(self.h, group, rows.clone());
+        }
+    }
+}
+
+impl Products<'_> {
+    /// Adds the products of some rows with `C` groups of columns for one modulus. The rows start
+    /// with a panel, and end with one or with the last row.
+    #[inline(always)]
+    fn strip<S: Sixteen, const C: usize>(&mut self, h: usize, group: usize, rows: Range<usize>) {
+        let mut row = rows.start;
+        while row < rows.end {
+            let left = rows.end - row;
             if S::MANY && left >= 8 {
                 self.tile::<S, 8, C>(h, group, row);
                 row += 8;
@@ -1142,36 +1164,70 @@ impl Products<'_> {
         }
     }
 
-    /// The same for whole tiles, two panels and two groups at a time.
+    /// The same for whole tiles, two panels and two groups at a time. Vector instructions do the
+    /// work from the first product on for which the system has lost the tiles.
     #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
-    fn with_tiles(self, registers: &amx::Registers) {
+    fn with_tiles(mut self, registers: &amx::Registers) {
         let panels = self.rows.div_ceil(LANES);
-        // Safety: `Encoder::encode` has filled the tiles for all steps of this block.
-        let residues = |of, h, i| unsafe { filled(self.blocks.part(of, [h, i], self.steps)) };
+        let mut kept = true;
         for h in 0..self.blocks.moduli {
             for group in (0..self.groups).step_by(2) {
                 for panel in (0..panels).step_by(2) {
-                    let four = [(0, 0), (0, 1), (1, 0), (1, 1)]
-                        .map(|(i, j)| self.place(h, [panel + i, group + j]));
-                    if panel + 1 < panels
-                        && group + 1 < self.groups
-                        && let Ok(sums) = self.sums.get_disjoint_mut(four)
-                    {
-                        let a = [panel, panel + 1].map(|i| residues(self.a, h, i));
-                        let b = [group, group + 1].map(|i| residues(self.b, h, i));
-                        registers.add_four(a, b, sums, self.first);
+                    let (i, j) = (
+                        panel..panels.min(panel + 2),
+                        group..self.groups.min(group + 2),
+                    );
+                    if i.len() == 2 && j.len() == 2 {
+                        kept = kept && self.four_tiles(registers, h, [panel, group]);
+                        if !kept {
+                            self.with_vectors(h, i, j);
+                        }
                         continue;
                     }
-                    for panel in panel..panels.min(panel + 2) {
-                        for group in group..self.groups.min(group + 2) {
-                            let (a, b) = (residues(self.a, h, panel), residues(self.b, h, group));
-                            let sums = &mut self.sums[self.place(h, [panel, group])];
-                            registers.add_one(a, b, sums, self.first);
+                    for panel in i {
+                        for group in j.clone() {
+                            kept = kept && self.one_tile(registers, h, [panel, group]);
+                            if !kept {
+                                self.with_vectors(h, panel..panel + 1, group..group + 1);
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
+    fn with_vectors(&mut self, h: usize, panels: Range<usize>, groups: Range<usize>) {
+        Isa::Vnni.run(Patch {
+            of: self,
+            h,
+            panels,
+            groups,
+        });
+    }
+
+    /// Whether the products of two panels and two groups are now in their sums.
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
+    fn four_tiles(&mut self, by: &amx::Registers, h: usize, [panel, group]: [usize; 2]) -> bool {
+        // Safety: `Encoder::encode` has filled the tiles for all steps of this block.
+        let residues = |of, i| unsafe { filled(self.blocks.part(of, [h, i], self.steps)) };
+        let a = [panel, panel + 1].map(|i| residues(self.a, i));
+        let b = [group, group + 1].map(|i| residues(self.b, i));
+        let places =
+            [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(i, j)| self.place(h, [panel + i, group + j]));
+        let sums = self.sums.get_disjoint_mut(places);
+        sums.is_ok_and(|sums| by.add_four(a, b, sums, self.first))
+    }
+
+    /// Whether the products of a panel and a group are now in their sums.
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
+    fn one_tile(&mut self, by: &amx::Registers, h: usize, [panel, group]: [usize; 2]) -> bool {
+        // Safety: as in `four_tiles`.
+        let residues = |of, i| unsafe { filled(self.blocks.part(of, [h, i], self.steps)) };
+        let (a, b) = (residues(self.a, panel), residues(self.b, group));
+        let at = self.place(h, [panel, group]);
+        by.add_one(a, b, &mut self.sums[at], self.first)
     }
 }
 
@@ -1997,6 +2053,35 @@ mod tests {
             outputs(&moduli, &all, exponent, &mut out);
             assert_eq!(bits(&out), want, "{isa:?} {m} {k} {n}");
             before = all;
+        }
+    }
+
+    /// The system loses the tiles of one product after the other: of whole and partial tiles, in
+    /// the first block and in later ones, before and after the sums become residues.
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn vectors_take_over_from_lost_tiles() {
+        if !amx::tests::losing(0, || Isa::all().any(|isa| isa == Isa::Amx)) {
+            return;
+        }
+        let mut next = random(3);
+        let [m, k, n] = [37, 1100, 40];
+        let kind = [1010, 20, 9];
+        let a = entries(m * k, kind, &mut next);
+        let b = entries(k * n, kind, &mut next);
+        let statistics = Statistics::with((&a, &b), (k, n), false).unwrap();
+        let tile = Plan::new((&a, &b), [m, k, n], &statistics);
+        let moduli = select_output_lattice_moduli(&tile.plan, true).unwrap();
+        let on = |isa| {
+            let moduli = Moduli::on(isa, &moduli);
+            let mut out = vec![f64::NAN; m * n];
+            let exponent = tile.plan.lattice_exp;
+            product((&a, &b), [k, n], &moduli, &tile.spans, exponent, &mut out);
+            out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        };
+        let want = on(Isa::Plain);
+        for skip in (0..1000).step_by(13) {
+            assert_eq!(amx::tests::losing(skip, || on(Isa::Amx)), want, "{skip}");
         }
     }
 

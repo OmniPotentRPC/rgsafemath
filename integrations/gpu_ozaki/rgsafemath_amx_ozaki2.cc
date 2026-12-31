@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -48,8 +49,10 @@ static void configure_amx_tiles() {
   for (int t = 0; t < 4; ++t) { cfg.rows[t] = 16; cfg.colsb[t] = 64; }
   // Tiles 4..5: A panels (16 rows x 64 int8 = 64 bytes/row)
   for (int t = 4; t < 6; ++t) { cfg.rows[t] = 16; cfg.colsb[t] = 64; }
-  // Tiles 6..7: B VNNI-packed panels (16 rows of 16x4 int8 = 64 bytes/row)
-  for (int t = 6; t < 8; ++t) { cfg.rows[t] = 16; cfg.colsb[t] = 64; }
+  // Tile 6: B VNNI-packed panels (16 rows of 16x4 int8 = 64 bytes/row)
+  cfg.rows[6] = 16; cfg.colsb[6] = 64;
+  // Tile 7: one row for the marker
+  cfg.rows[7] = 1; cfg.colsb[7] = 64;
   _tile_loadconfig(&cfg);
 }
 
@@ -121,6 +124,39 @@ static inline void quantize_f64_host(double x, int sh_scale, int s, int8_t *out_
   }
 }
 
+// Set when a marker that no other product has does not come back from its tile. The system has not
+// kept the tiles of the thread then, and the program uses none any more.
+static std::atomic<bool> tiles_lost{false};
+
+struct alignas(64) Marker {
+  uint64_t word[8];
+  static Marker next() {
+    static std::atomic<uint64_t> products{0};
+    const uint64_t number = products.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t time = __rdtsc();
+    return {{number, time, ~number, ~time, number, time, ~number, ~time}};
+  }
+  bool operator==(const Marker &other) const { return std::memcmp(word, other.word, 64) == 0; }
+};
+
+// The products of a block of 32 x 32 outputs without tiles.
+static void block_without_tiles(const int8_t *A, const int8_t *B_vnni, int32_t *C, int N, int K) {
+  const size_t group = static_cast<size_t>(K / 64) * 1024;
+  for (int i = 0; i < 32; ++i) {
+    for (int g = 0; g < 2; ++g) {
+      const int8_t *a = A + static_cast<size_t>(i) * K;
+      const int8_t *b = B_vnni + g * group;
+      int32_t sums[16] = {};
+      for (int k = 0; k < K; k += 4, a += 4, b += 64) {
+        for (int j = 0; j < 16; ++j) {
+          sums[j] += a[0] * b[4 * j] + a[1] * b[4 * j + 1] + a[2] * b[4 * j + 2] + a[3] * b[4 * j + 3];
+        }
+      }
+      std::memcpy(C + static_cast<size_t>(i) * N + g * 16, sums, sizeof sums);
+    }
+  }
+}
+
 // AMX INT8 GEMM for one modulus: C[M x N] (int32) = A[M x K] (int8) * B_vnni[K/64 x N/16 x 16x64]
 // M, N multiples of 32; K multiple of 64.
 static void amx_gemm_int8(const int8_t *A, const int8_t *B_vnni, int32_t *C, int M, int N, int K) {
@@ -132,6 +168,17 @@ static void amx_gemm_int8(const int8_t *A, const int8_t *B_vnni, int32_t *C, int
 #pragma omp for schedule(static) collapse(2)
     for (int i = 0; i < M; i += 32) {
       for (int j = 0; j < N; j += 32) {
+        const int8_t *a = A + static_cast<size_t>(i) * K;
+        const int8_t *b = B_vnni + static_cast<size_t>(j / 16) * kb * 1024;
+        int32_t *c = C + static_cast<size_t>(i) * N + j;
+        if (tiles_lost.load(std::memory_order_relaxed)) {
+          block_without_tiles(a, b, c, N, K);
+          continue;
+        }
+        const Marker marker = Marker::next();
+        // GCC does not know that the next instruction reads memory.
+        __asm__ volatile("" : : "r"(&marker) : "memory");
+        _tile_loadd(7, &marker, 64);
         _tile_zero(0); _tile_zero(1); _tile_zero(2); _tile_zero(3);
         int jb0 = j / 16;
         int jb1 = jb0 + 1;
@@ -143,16 +190,22 @@ static void amx_gemm_int8(const int8_t *A, const int8_t *B_vnni, int32_t *C, int
           _tile_loadd(4, a0, K);
           _tile_loadd(5, a1, K);
           _tile_loadd(6, b0, 64);
-          _tile_loadd(7, b1, 64);
           _tile_dpbssd(0, 4, 6);
-          _tile_dpbssd(1, 4, 7);
           _tile_dpbssd(2, 5, 6);
-          _tile_dpbssd(3, 5, 7);
+          _tile_loadd(6, b1, 64);
+          _tile_dpbssd(1, 4, 6);
+          _tile_dpbssd(3, 5, 6);
         }
         _tile_stored(0, C + static_cast<size_t>(i) * N + j, N * sizeof(int32_t));
         _tile_stored(1, C + static_cast<size_t>(i) * N + j + 16, N * sizeof(int32_t));
         _tile_stored(2, C + static_cast<size_t>(i + 16) * N + j, N * sizeof(int32_t));
         _tile_stored(3, C + static_cast<size_t>(i + 16) * N + j + 16, N * sizeof(int32_t));
+        Marker after{};
+        _tile_stored(7, &after, 64);
+        if (!(marker == after)) {
+          tiles_lost.store(true, std::memory_order_relaxed);
+          block_without_tiles(a, b, c, N, K);
+        }
       }
     }
     _tile_release();
@@ -399,6 +452,6 @@ int main() {
           amx_gflops / avx_gflops, rel_frob, static_cast<unsigned long long>(digest));
     }
   }
-  std::printf("\n  ]\n}\n");
+  std::printf("\n  ],\n  \"tiles_lost\": %s\n}\n", tiles_lost.load() ? "true" : "false");
   return 0;
 }

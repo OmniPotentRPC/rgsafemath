@@ -748,12 +748,25 @@ int32_t rgsafemath_spd_factor_new_ozaki_adaptive(
     const double *a, size_t n, int32_t order, double shift, double target_rel_tol,
     size_t block_size, rgsafemath_spd_factor **out, rgsafemath_ozaki_cholesky_stats_t *out_stats,
     size_t *out_column, double *out_value);
+/* Takes over a factor L that something else has made, such as dpotrf or a GPU, with the shift 0.
+ * Only the lower triangle of L is read. A packed one is row-major with n * (n + 1) / 2 entries.
+ * RGSAFEMATH_ERR_PIVOT: a diagonal entry is not finite and positive; column and value as above.
+ * RGSAFEMATH_ERR_INVALID_ARG: another entry is not finite. */
+int32_t rgsafemath_spd_factor_from_lower(
+    const double *lower, size_t n, int32_t order,
+    rgsafemath_spd_factor **out, size_t *out_column, double *out_value);
+int32_t rgsafemath_spd_factor_from_lower_packed(
+    const double *lower_packed, size_t n,
+    rgsafemath_spd_factor **out, size_t *out_column, double *out_value);
 void rgsafemath_spd_factor_free(rgsafemath_spd_factor *factor);
 size_t rgsafemath_spd_factor_dim(const rgsafemath_spd_factor *factor);
 double rgsafemath_spd_factor_shift(const rgsafemath_spd_factor *factor);
 double rgsafemath_spd_factor_log_det(const rgsafemath_spd_factor *factor);
 /* Estimate of the condition number in the 1-norm, a lower bound but for rounding errors. */
 double rgsafemath_spd_factor_cond_one(const rgsafemath_spd_factor *factor);
+/* Upper bound ||L||_1 ||L||_inf of the 2-norm of |L| |L^T|, which scales the errors of L and of
+ * its solutions. */
+double rgsafemath_spd_factor_abs_product_bound(const rgsafemath_spd_factor *factor);
 /* n * n values: L with zeros above the diagonal, and the symmetric inverse of A + shift I. */
 int32_t rgsafemath_spd_factor_lower(
     const rgsafemath_spd_factor *factor, double *out, int32_t order);

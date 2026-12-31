@@ -432,15 +432,15 @@ The grid and the original inputs can give different words even when every
 residue and every recovered digit is right.
 The host interface in =scaled_dot24.hpp= accepts finite binary64 rows of length
 0 through 131071.
-It selects the scale from the exact squared norm, packs 24 contiguous arrays
-of signed bytes and retains the original values.
+It selects the scale from the exact squared norm, packs 24 contiguous arrays of
+signed bytes and retains the original values.
 It reads the exponent and significand directly.
 A tiny coordinate can round to zero on the grid even though it matters after
 cancellation.
 
 Here the first two products add to a midpoint.
-Rounding the last input from one half to zero puts the grid result exactly
-on the tie.
+Rounding the last input from one half to zero puts the grid result exactly on
+the tie.
 The third product decides which of the two words the original inputs require.
 
 #+BEGIN_SRC cpp
@@ -469,13 +469,12 @@ It copies its input and rejects nonfinite entries, invalid lengths, null
 pointers to nonempty rows and invalid strides.
 Build the table once and keep it alive while using the view.
 
-For a matrix product, use =a.channel(r)= and =b.channel(r)= for channel
-=r=, numbered from 0 through 23.
+For a matrix product, use =a.channel(r)= and =b.channel(r)= for channel =r=,
+numbered from 0 through 23.
 Multiply the signed bytes, then sum in a signed 32-bit integer.
 Even the sum of absolute values is at most \(131071\cdot128^2<2^{31}\).
 A partition may reduce each partial sum modulo the channel modulus.
-Call =finish(view, a, b, sums)= with the 24 congruent sums in the same
-order.
+Call =finish(view, a, b, sums)= with the 24 congruent sums in the same order.
 The caller must use the same rows throughout.
 Recomputing a scale on each partition changes the inputs to this operation.
 The scalar =dot= function performs the products and calls =finish=.
@@ -490,18 +489,16 @@ The scalar =dot= function performs the products and calls =finish=.
 
 The first test uses only the two counts of rounded inputs.
 For counts \(p,q\), the radius in scaled units is
-\(2^{88}(\lceil\sqrt p\rceil+\lceil\sqrt q\rceil)+
-\lceil\min(p,q)/4\rceil\).
+\(2^{88}(\lceil\sqrt p\rceil+\lceil\sqrt q\rceil)+ \lceil\min(p,q)/4\rceil\).
 The two scaled norms are below \(2^{89}\), each changed coordinate contributes
-at most one half to a residual and at most \(\min(p,q)\) residual products
-are nonzero.
-If that interval crosses a boundary, =finish= visits the changed indices,
-using the actual magnitude of the opposite grid entry in place of a norm
-bound.
+at most one half to a residual and at most \(\min(p,q)\) residual products are
+nonzero.
+If that interval crosses a boundary, =finish= visits the changed indices, using
+the actual magnitude of the opposite grid entry in place of a norm bound.
 The first two possible decisions are =enclosure= and =coordinate_bound=.
 
-If both tests fail, =correction= subtracts the affected grid products and
-adds the corresponding original products in an exact accumulator.
+If both tests fail, =correction= subtracts the affected grid products and adds
+the corresponding original products in an exact accumulator.
 It starts from the recovered integer, before rounding to binary64.
 With \(c\) positions, the correction requires at most \(6+2c\) products.
 The =exact= path accumulates all the original pairs if this costs no more
@@ -510,8 +507,8 @@ All four paths return the same rounding rule, including signed underflow and
 overflow.
 An exact zero is positive.
 
-For a caller with its own input bound, =certify_reduced_bits= in
-=round24.hpp= accepts an integer radius before rescaling.
+For a caller with its own input bound, =certify_reduced_bits= in =round24.hpp=
+accepts an integer radius before rescaling.
 The caller must prove the range of the grid result and the error bound
 separately.
 Inspect =certain= before using the word for the original inputs.
@@ -519,15 +516,16 @@ On an undecided result the optional final pointer receives the integer.
 Use =accepts_radius= for a tighter bound or =complete_changed= from
 =repair24.hpp= for a sparse host correction.
 Supply each affected pair once in original units.
-A false return from =complete_changed= leaves the output untouched and
-requires a full dot product.
+A false return from =complete_changed= leaves the output untouched and requires
+a full dot product.
 
 ** Rounding an update once
 
 For a binary64 entry \(a\) and exact dot product \(D\), the two rules
-\(a-\mathrm{RN}(D)\) rounded to nearest and \(\mathrm{RN}(a-D)\)
-can disagree even when all inputs fit the integer grid.
-Here \(D=1-2^{-88}\). The rounded dot is one.
+\(a-\mathrm{RN}(D)\) rounded to nearest and \(\mathrm{RN}(a-D)\) can disagree
+even when all inputs fit the integer grid.
+Here \(D=1-2^{-88}\).
+The rounded dot is one.
 
 #+BEGIN_SRC cpp
 #include "integrations/gpu_ozaki/deferred24.hpp"
@@ -553,23 +551,24 @@ void update_example() {
 When the entry is available, call =update= or pass the 24 channel sums to
 =finish_update(view, a, b, sums, entry)=.
 Both require a finite entry.
-For an interval \([l,u]\) enclosing the dot, the reader tests the
-rounding of the two exact differences \(a-u\) and \(a-l\).
+For an interval \([l,u]\) enclosing the dot, the reader tests the rounding of
+the two exact differences \(a-u\) and \(a-l\).
 The first interval can decide the dot and leave the update uncertain.
 The reverse can also occur.
 For an update, =grid.bits= describes the difference on the input grid.
 If the exact calculation is needed, it includes the matrix entry.
 
-When the entry becomes available only after disposing of the rows, use
-=defer= or =finish_deferred(view, a, b, sums)=.
-They test whether the two ends of an interval give the same two-word
-record, first after 40 lookups, then after 48.
+When the entry becomes available only after disposing of the rows, use =defer=
+or =finish_deferred(view, a, b, sums)=.
+They test whether the two ends of an interval give the same two-word record,
+first after 40 lookups, then after 48.
 They tighten the input bound or use exact products if the codes still differ.
 The returned =Stored= holds =record=, =lookups=, =decision= and =examined=.
-Keep the record by value. It owns no pointer to the rows, sums or tables.
+Keep the record by value.
+It owns no pointer to the rows, sums or tables.
 Use it for any number of finite entries.
-It cannot take more products. For a distributed dot, finish the reduction
-first.
+It cannot take more products.
+For a distributed dot, finish the reduction first.
 
 ** Saving a completed exact dot
 
@@ -590,35 +589,35 @@ void stored_example() {
 }
 #+END_SRC
 
-=rounded()= returns the rounded dot and =update(a)= returns the singly
-rounded difference.
+=rounded()= returns the rounded dot and =update(a)= returns the singly rounded
+difference.
 Both use nearest rounding with ties to even.
-An exact zero is positive. An underflow can round to negative zero.
-The constructor rejects nonfinite terms and =update= rejects a nonfinite
-entry. A finite dot can round to infinity and a later query can still have
-a finite answer.
+An exact zero is positive.
+An underflow can round to negative zero.
+The constructor rejects nonfinite terms and =update= rejects a nonfinite entry.
+A finite dot can round to infinity and a later query can still have a finite
+answer.
 
 The two words returned by =words()= form one code.
 Neither is an ordinary binary64 value.
 Saving the rounded dot and a rounded residual instead can lose a bit.
-Take \(s=9/4\) and compare \(D=s+2^{-52}\) with
-\(D'=D-2^{-176}\).
-The rounded dot and rounded residual agree, yet subtracting the exact dots
-from \(-2^{-176}\) gives different words.
-The encoder distinguishes a distance from the center of the rounding
-interval from a distance to a boundary.
+Take \(s=9/4\) and compare \(D=s+2^{-52}\) with \(D'=D-2^{-176}\).
+The rounded dot and rounded residual agree, yet subtracting the exact dots from
+\(-2^{-176}\) gives different words.
+The encoder distinguishes a distance from the center of the rounding interval
+from a distance to a boundary.
 The query reader inverts an integer index within a binade.
 At an overflow it uses the excess over the overflow threshold instead.
 
 ** Packing a 256-column panel on the device
 
-The CUDA kernel =round24::panel256::pack= uses the same scale and
-rounding as the host =Row=.
+The CUDA kernel =round24::panel256::pack= uses the same scale and rounding as
+the host =Row=.
 It reads a finite column-major panel with \(n\) rows and 256 columns.
 The leading dimension =ld= is in elements.
 Each block computes an exact sum of squares for its row.
-Each thread splits a square into at most five contributions to
-base-\(2^{32}\) columns.
+Each thread splits a square into at most five contributions to base-\(2^{32}\)
+columns.
 No column receives more than 256 contributions below \(2^{32}\).
 Addition in a 64-bit word is exact, in any order.
 A carry pass locates the top bit of the sum.
@@ -643,38 +642,36 @@ cudaError_t pack_panel(int n, int ld, const double *x, std::int8_t *bytes,
 #+END_SRC
 
 Use device storage for all arrays.
-Pass \(24 n\cdot256\) signed bytes, \(n\) records of each kind and
-one integer for =error=.
+Pass \(24 n\cdot256\) signed bytes, \(n\) records of each kind and one integer
+for =error=.
 Check the function result, stream completion and the error flag.
 Discard the packed data on any failure, including a nonfinite input.
 The channel at index \(r\) starts at byte \(256nr\).
 Entry \(k\) of row \(i\) is at offset \(256i+k\) within the channel.
 
-For a Gram product, form the 24 channel products and center the integer
-sums.
-Pass =input_radius(info[i], info[j])= and the shift
-=-info[i].scale - info[j].scale= to =certify_reduced_bits=.
+For a Gram product, form the 24 channel products and center the integer sums.
+Pass
+=input_radius(info[i], info[j])= and the shift =-info[i].scale - info[j].scale= to =certify_reduced_bits=.
 Supply a pointer to receive the integer on an undecided result.
-Use =coordinate_radius(x, ld, info, masks, i, j)= to compute the
-second radius for that integer.
-The masks contain one bit for every coordinate, set where the input
-was rounded.
+Use =coordinate_radius(x, ld, info, masks, i, j)= to compute the second radius
+for that integer.
+The masks contain one bit for every coordinate, set where the input was rounded.
 The second test reads the other factor only at such coordinates.
-If =accepts_radius= fails, complete the dot product from the original
-rows.
+If =accepts_radius= fails, complete the dot product from the original rows.
 Keep the original panel unchanged until all entries have been decided.
 
-The test in =tests/pack256.cu= compares both bounds, masks, scales and
-all 24 byte channels with the host.
-It includes identical values just below and above each normal power of
-two, rows of subnormals, signed zeros and inputs with mixed exponents.
+The test in =tests/pack256.cu= compares both bounds, masks, scales and all 24
+byte channels with the host.
+It includes identical values just below and above each normal power of two, rows
+of subnormals, signed zeros and inputs with mixed exponents.
 
 ** Updating the lower triangle on the device
 
-The =Gram= class in =gram256.cuh= keeps the packing, byte products,
-rounding tests and exact completions on the device.
-Here is one update of a column-major matrix \(Y\) from a panel \(X\)
-with 256 columns. Both pointers denote device storage.
+The =Gram= class in =gram256.cuh= keeps the packing, byte products, rounding
+tests and exact completions on the device.
+Here is one update of a column-major matrix \(Y\) from a panel \(X\) with 256
+columns.
+Both pointers denote device storage.
 
 #+BEGIN_SRC cpp
 #include "integrations/gpu_ozaki/gram256.cuh"
@@ -688,16 +685,17 @@ int update_panel(int n, const double *x, int ldx, double *y, int ldy,
 }
 #+END_SRC
 
-Link against cuBLAS. For a sequence of panels put the plan outside
-the loop and allocate for the largest row count.
+Link against cuBLAS.
+For a sequence of panels put the plan outside the loop and allocate for the
+largest row count.
 Use the same device for construction, calls and destruction.
 The caller keeps the stream alive.
-Call =finish()= after every successful =enqueue()= and before reading
-the output, changing the input or reusing the plan.
-It synchronizes the stream and returns the number of lower entries
-that needed exact accumulation.
-Discard the result on an exception. An input error can be reported
-after part of the matrix has been written.
+Call =finish()= after every successful =enqueue()= and before reading the
+output, changing the input or reusing the plan.
+It synchronizes the stream and returns the number of lower entries that needed
+exact accumulation.
+Discard the result on an exception.
+An input error can be reported after part of the matrix has been written.
 
 | Operation | Value written at \(i\ge j\), with \(D=X_i X_j^\top\) |
 |-----------+------------------------------------------------------|
@@ -705,22 +703,23 @@ after part of the matrix has been written.
 | =subtract= | \(\mathrm{RN}(Y_{ij}-\mathrm{RN}(D))\) |
 | =fused= | \(\mathrm{RN}(Y_{ij}-D)\) |
 
-Use finite panel entries and, for =fused=, finite entries in the
-incoming lower triangle.
-The input and output must be disjoint. Both leading dimensions are
-in elements and at least \(n\).
+Use finite panel entries and, for =fused=, finite entries in the incoming lower
+triangle.
+The input and output must be disjoint.
+Both leading dimensions are in elements and at least \(n\).
 The upper triangle and padding are unchanged.
 The default call uses =product= and =adaptive=.
-Choose =Reader::fixed= for 48 table entries or =Reader::linear= for 52
-linear terms. All three use the same input checks and rounding rule.
+Choose =Reader::fixed= for 48 table entries or =Reader::linear= for 52 linear
+terms.
+All three use the same input checks and rounding rule.
 
 For capacity \(1\le c\le9456\) let \(p=4\lceil c/4\rceil\).
-Reserve space for \(24p^2\) signed 32-bit results, \(24p\cdot256\)
-signed bytes and a queue of \(c(c+1)/2\) 32-bit indices, plus row
-metadata, tables and library workspace.
+Reserve space for \(24p^2\) signed 32-bit results, \(24p\cdot256\) signed bytes
+and a queue of \(c(c+1)/2\) 32-bit indices, plus row metadata, tables and
+library workspace.
 Each queued entry uses a block of 256 threads.
-It deposits positive and negative products separately in base \(2^{32}\)
-and includes the old entry for a fused subtraction.
+It deposits positive and negative products separately in base \(2^{32}\) and
+includes the old entry for a fused subtraction.
 A carry pass, subtraction and one rounding finish the entry.
 
 #+BEGIN_SRC bash
@@ -731,8 +730,9 @@ nvcc -std=c++17 -O3 -arch="$arch" --fmad=false -Xcompiler=-ffp-contract=off \
 build/fused256
 #+END_SRC
 
-Set =arch= for the target GPU. The tests in =tests/gram256.cu= use
-the same build options and check the other two operations.
+Set =arch= for the target GPU.
+The tests in =tests/gram256.cu= use the same build options and check the other
+two operations.
 
 ** Using a table in a device kernel
 
@@ -1083,10 +1083,10 @@ build/kernel
 
 ** Certifying the solution and its predictions
 
-Even if every weight rounds correctly, a dot with those rounded
-weights can change a prediction.
-For \(3w=1\) the nearest word to \(5w\) and the rounded product
-of 5 with the nearest word to \(w\) differ by one step.
+Even if every weight rounds correctly, a dot with those rounded weights can
+change a prediction.
+For \(3w=1\) the nearest word to \(5w\) and the rounded product of 5 with the
+nearest word to \(w\) differ by one step.
 
 #+BEGIN_SRC cpp
 #include "integrations/gpridge/rgsafemath_solve_certificate.hpp"
@@ -1104,14 +1104,14 @@ void solve_example() {
 }
 #+END_SRC
 
-Pass =VerifiedSystem(n, A, T, shift)= a symmetric binary64
-matrix and a lower triangular approximation \(T\) to a Cholesky
-factor of \(A-2^{\mathrm{shift}}I\).
+Pass =VerifiedSystem(n, A, T, shift)= a symmetric binary64 matrix and a lower
+triangular approximation \(T\) to a Cholesky factor of
+\(A-2^{\mathrm{shift}}I\).
 Both arrays contain \(n^2\) column-major values.
 The upper triangle of the witness is ignored.
 In the example \(T=1\) and \(A-2I=1\).
-The constructor checks the defect by exact accumulation and
-proves \(\lambda_{\min}(A)\ge 2^{\mathrm{shift}-1}\).
+The constructor checks the defect by exact accumulation and proves
+\(\lambda_{\min}(A)\ge 2^{\mathrm{shift}-1}\).
 An inadequate witness raises an exception.
 The shift is used only for this proof.
 
@@ -1120,18 +1120,18 @@ Concatenate the query rows, each of length \(n\).
 The callback receives the right hand side, then rounded residuals.
 It returns one finite vector of length \(n\) per call.
 For example, reuse a factorization of \(A\).
-The check retains each correction separately and recomputes the
-residual of their exact sum.
-It bounds the error of that sum using the verified eigenvalue bound,
-then tests the rounding of both endpoints for every component of
-\(A^{-1}b\) and each query \(q^\top A^{-1}b\).
+The check retains each correction separately and recomputes the residual of
+their exact sum.
+It bounds the error of that sum using the verified eigenvalue bound, then tests
+the rounding of both endpoints for every component of \(A^{-1}b\) and each query
+\(q^\top A^{-1}b\).
 
 Inspect =certified()= first.
-When the iteration limit leaves a rounding undecided, =steps= gives
-the residual bounds, radii and remaining counts.
+When the iteration limit leaves a rounding undecided, =steps= gives the residual
+bounds, radii and remaining counts.
 The weight and prediction vectors are empty in that case.
-These guarantees refer to the supplied matrix, observations and
-query rows. A different kernel evaluation can change all three.
+These guarantees refer to the supplied matrix, observations and query rows.
+A different kernel evaluation can change all three.
 
 ** What a matching result establishes
 

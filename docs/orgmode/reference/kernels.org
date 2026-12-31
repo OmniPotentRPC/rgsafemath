@@ -858,8 +858,8 @@ of the build.
 =TopologySource= says which way it was.
 C11 has =rgsafemath_hardware_topology=, and Python has =hardware_topology=.
 The field =source= is 0 for the build, 1 for sysfs, and 2 for hwloc.
-The bits of =simd_flags= are 0 avx512f, 1 avx512vnni, 2 avx2, 3 fma, 4 neon,
-and 5 simd128.
+The bits of =simd_flags= are 0 avx512f, 1 avx512vnni, 2 avx2, 3 fma, 4 neon, and
+5 simd128.
 
 * Tuned profiles
 
@@ -954,8 +954,7 @@ For 24 moduli, =paired24.hpp= provides fixed two-sum conversions using 101 or
 
 The benchmark =integrations/gpridge/rgsafemath_gpr_e2e_bench.cu= factorizes a
 covariance matrix of order N on the GPU and solves for 14 right-hand sides.
-Times in ms on an RTX 5070 with CUDA 13.4, from 18 December 2026
-and v0.7.0:
+Times in ms on an RTX 5070 with CUDA 13.4, from 18 December 2026 and v0.7.0:
 
 | Method | N=1040 | N=2048 | N=4096 | N=8192 |
 |--------+--------+--------+--------+--------|

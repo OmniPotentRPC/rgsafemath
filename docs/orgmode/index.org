@@ -111,7 +111,8 @@ See @@rst::doc:`explanation/ozaki_and_hardware`@@ or pick a question below.
 
 Each kind of function has its own reference.
 Sums and products are compared with exact integer arithmetic.
-Elementary, special and statistics functions are compared with 256-bit =mpmath= or MPFR.
+Elementary, special and statistics functions are compared with 256-bit =mpmath=
+or MPFR.
 =verify_no_fp_contraction= tells whether a build keeps its error terms, see @@rst::doc:`howto/fp_contraction_guards`@@.
 
 #+BEGIN_EXPORT rst

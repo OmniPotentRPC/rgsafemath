@@ -973,6 +973,46 @@ int32_t rgsafemath_fma_residual_bound_cm(size_t m, size_t k, size_t n, const dou
 int32_t rgsafemath_inverse_residual_bound(size_t n, const double *a, const double *z,
     double *out_r_inf, double *out_z_inf, double *out_inv_error);
 
+typedef struct {
+    uint64_t count;
+    double w_sum;
+    double w_sum2;
+    double mean;
+    double m2;
+} rgsafemath_weighted_welford_t;
+
+typedef struct {
+    size_t block_size;
+    size_t n_blocks;
+    double mean;
+    double variance;
+    double se;
+    double se_uncertainty;
+} rgsafemath_blocking_level_t;
+
+typedef struct {
+    size_t burn_in;
+    size_t n_eff;
+    double mean;
+    double variance;
+    double se;
+} rgsafemath_equilibration_t;
+
+int32_t rgsafemath_weighted_welford_stats(const double *xs, const double *ws, size_t n,
+    rgsafemath_weighted_welford_t *out);
+int32_t rgsafemath_weighted_chan_merge(const rgsafemath_weighted_welford_t *a,
+    const rgsafemath_weighted_welford_t *b, rgsafemath_weighted_welford_t *out);
+int32_t rgsafemath_flyvbjerg_petersen_blocking(const double *xs, size_t n,
+    rgsafemath_blocking_level_t *out_levels, size_t cap, size_t *out_len);
+int32_t rgsafemath_flyvbjerg_petersen_certified_se(const double *xs, size_t n,
+    rgsafemath_blocking_level_t *out);
+int32_t rgsafemath_suffix_scatter_equilibration(const double *xs, size_t n,
+    rgsafemath_equilibration_t *out);
+int32_t rgsafemath_l1_distance_certified(const double *x, const double *y, size_t n, double *out);
+int32_t rgsafemath_lp_norm_certified(const double *x, size_t n, double p, double *out);
+int32_t rgsafemath_lp_distance_certified(const double *x, const double *y, size_t n, double p,
+    double *out);
+
 /* Subtraction-free dense GTH (I - L)(S - U), symmetric conductance LDL^T,
  * and compensated Dot2 column-major triangular solves.
  * Pass min_pivot = 0.0 for the default pivot floor (2^-960). */

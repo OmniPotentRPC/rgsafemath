@@ -277,6 +277,113 @@ pub fn welford_stats(xs: &Bound<'_, PyAny>) -> PyResult<(u64, f64, f64, f64, f64
     ))
 }
 
+/// Weighted count, weight sums, mean, variances, effective sample size and standard error of
+/// ``xs`` with non-negative weights ``ws``.
+///
+/// Returns ``(count, w_sum, w_sum2, mean, m2, variance_pop, variance_reliability, n_eff, se)``.
+///
+/// >>> rgsafemath.weighted_welford_stats([1.0, 2.0, 3.0, 4.0], [1.0, 1.0, 1.0, 1.0])[:6]
+/// (4, 4.0, 4.0, 2.5, 5.0, 1.25)
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn weighted_welford_stats(
+    xs: &Bound<'_, PyAny>,
+    ws: &Bound<'_, PyAny>,
+) -> PyResult<(u64, f64, f64, f64, f64, f64, f64, f64, f64)> {
+    let state = reduce_pairs(
+        reals(xs, "xs")?,
+        reals(ws, "ws")?,
+        "xs and ws",
+        32,
+        rgsafemath_core::weighted_welford_stats,
+    )?;
+    Ok((
+        state.count,
+        state.w_sum,
+        state.w_sum2,
+        state.mean,
+        state.m2,
+        state.variance_pop(),
+        state.variance_reliability(),
+        state.effective_sample_size(),
+        state.standard_error(),
+    ))
+}
+
+/// Certified Flyvbjerg-Petersen blocking plateau estimate for the time series ``xs``.
+///
+/// Returns ``(block_size, n_blocks, mean, variance, se, se_uncertainty)``.
+///
+/// >>> rgsafemath.flyvbjerg_petersen_certified_se([1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0])[2]
+/// 1.5
+#[pyfunction]
+pub fn flyvbjerg_petersen_certified_se(
+    xs: &Bound<'_, PyAny>,
+) -> PyResult<(usize, usize, f64, f64, f64, f64)> {
+    let lv = reduce(
+        reals(xs, "xs")?,
+        64,
+        rgsafemath_core::flyvbjerg_petersen_certified_se,
+    );
+    Ok((
+        lv.block_size,
+        lv.n_blocks,
+        lv.mean,
+        lv.variance,
+        lv.se,
+        lv.se_uncertainty,
+    ))
+}
+
+/// Burn-in index and stationary tail statistics of ``xs`` minimizing suffix standard error.
+///
+/// Returns ``(burn_in, n_eff, mean, variance, se)``.
+///
+/// >>> rgsafemath.suffix_scatter_equilibration([100.0, 50.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+/// (2, 6, 1.0, 0.0, 0.0)
+#[pyfunction]
+pub fn suffix_scatter_equilibration(
+    xs: &Bound<'_, PyAny>,
+) -> PyResult<(usize, usize, f64, f64, f64)> {
+    let eq = reduce(
+        reals(xs, "xs")?,
+        32,
+        rgsafemath_core::suffix_scatter_equilibration,
+    );
+    Ok((eq.burn_in, eq.n_eff, eq.mean, eq.variance, eq.se))
+}
+
+/// Rank-invariant L1 distance ``sum(abs(x - y))`` without cancellation.
+///
+/// >>> rgsafemath.l1_distance_certified([1e16, 1.0, -1e16], [1e16, 0.0, -1e16])
+/// 1.0
+#[pyfunction]
+pub fn l1_distance_certified(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
+    reduce_reals(x, y, 8, rgsafemath_core::l1_distance_certified)
+}
+
+/// Overflow- and underflow-free rank-invariant Lp norm of ``x`` for ``p > 0``.
+///
+/// >>> rgsafemath.lp_norm_certified([3.0 * 2.0**600, 4.0 * 2.0**600], 2.0) == 5.0 * 2.0**600
+/// True
+#[pyfunction]
+pub fn lp_norm_certified(x: &Bound<'_, PyAny>, p: f64) -> PyResult<f64> {
+    Ok(reduce(reals(x, "x")?, 32, |xs| {
+        rgsafemath_core::lp_norm_certified(xs, p)
+    }))
+}
+
+/// Overflow- and underflow-free rank-invariant Lp distance between ``x`` and ``y`` for ``p > 0``.
+///
+/// >>> rgsafemath.lp_distance_certified([1e16, 3.0], [1e16, -1.0], 2.0)
+/// 4.0
+#[pyfunction]
+pub fn lp_distance_certified(x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>, p: f64) -> PyResult<f64> {
+    reduce_reals(x, y, 32, |xs, ys| {
+        rgsafemath_core::lp_distance_certified(xs, ys, p)
+    })
+}
+
 /// Value at ``x`` of the polynomial whose coefficients are ``coeffs``, the leading one first.
 ///
 /// The compensated scheme of Horner computes as if in twice the precision.

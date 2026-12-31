@@ -58,6 +58,7 @@ use crate::elem::{
     LN2_HI, LN2_LO, atan_certified, copysign_f64, exp_fine_dd, exp_inline, expm1_dd, ln_dd, ln1p_dd,
 };
 use crate::environment::in_default;
+use crate::power::pow_certified;
 use crate::repro::ReproAcc;
 use crate::shared::for_parts;
 
@@ -3706,6 +3707,541 @@ pub fn chan_merge(a: WelfordState, b: WelfordState) -> WelfordState {
     }
 }
 
+/// Weighted online sufficient statistics via West (1979) and Chan--Golub--LeVeque parallel merge.
+///
+/// Tracks `count`, total weight `w_sum = sum_i w_i`, sum of squared weights
+/// `w_sum2 = sum_i w_i^2`, weighted mean, and weighted squared deviation
+/// `m2 = sum_i w_i (x_i - mean)^2 >= 0` without `sum_sq - sum^2 / n` cancellation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeightedWelfordState {
+    pub count: u64,
+    pub w_sum: f64,
+    pub w_sum2: f64,
+    pub mean: f64,
+    pub m2: f64,
+}
+
+impl WeightedWelfordState {
+    /// Empty weighted accumulator.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            count: 0,
+            w_sum: 0.0,
+            w_sum2: 0.0,
+            mean: 0.0,
+            m2: 0.0,
+        }
+    }
+
+    /// Push one weighted observation `(x, w)` using West's (1979) cancellation-free recurrence.
+    ///
+    /// A zero weight with a finite `x` is ignored. A negative or non-finite weight or a NaN
+    /// observation poisons the accumulator to NaN.
+    #[inline]
+    pub fn push(&mut self, x: f64, w: f64) {
+        if w.is_nan() || w < 0.0 || !w.is_finite() || x.is_nan() {
+            self.w_sum = f64::NAN;
+            self.w_sum2 = f64::NAN;
+            self.mean = f64::NAN;
+            self.m2 = f64::NAN;
+            return;
+        }
+        if w == 0.0 {
+            return;
+        }
+        self.count += 1;
+        if self.w_sum == 0.0 {
+            self.w_sum = w;
+            self.w_sum2 = w * w;
+            self.mean = x;
+            self.m2 = 0.0;
+            return;
+        }
+        let w_new = self.w_sum + w;
+        self.w_sum2 += w * w;
+        let delta = x - self.mean;
+        let r = w / w_new;
+        self.mean += delta * r;
+        let delta2 = x - self.mean;
+        self.m2 = clamp_negative(self.m2 + w * delta * delta2);
+        self.w_sum = w_new;
+    }
+
+    /// Weighted population variance `m2 / w_sum` (`0.0` when `w_sum == 0.0`).
+    #[inline]
+    #[must_use]
+    pub fn variance_pop(&self) -> f64 {
+        if self.w_sum == 0.0 {
+            0.0
+        } else {
+            clamp_negative(self.m2 / self.w_sum)
+        }
+    }
+
+    /// Reliability-weighted unbiased variance `m2 / (w_sum - w_sum2 / w_sum)` (`NaN` when
+    /// `count < 2` or the effective denominator is non-positive).
+    ///
+    /// For equal positive weights this equals `m2 / (n - 1)`, matching [`WelfordState::variance_sample`].
+    #[inline]
+    #[must_use]
+    pub fn variance_reliability(&self) -> f64 {
+        if self.count < 2 || !(self.w_sum > 0.0) {
+            return f64::NAN;
+        }
+        let denom = self.w_sum - self.w_sum2 / self.w_sum;
+        if !(denom > 0.0) {
+            f64::NAN
+        } else {
+            clamp_negative(self.m2 / denom)
+        }
+    }
+
+    /// Kish effective sample size `w_sum^2 / w_sum2` (`0.0` when `w_sum2 == 0.0`).
+    #[inline]
+    #[must_use]
+    pub fn effective_sample_size(&self) -> f64 {
+        if self.w_sum2 == 0.0 {
+            0.0
+        } else if !self.w_sum.is_finite() || !self.w_sum2.is_finite() {
+            f64::NAN
+        } else {
+            (self.w_sum / self.w_sum2) * self.w_sum
+        }
+    }
+
+    /// Standard error of the weighted mean `sqrt(variance_reliability / effective_sample_size)`.
+    #[inline]
+    #[must_use]
+    pub fn standard_error(&self) -> f64 {
+        let n_eff = self.effective_sample_size();
+        let var = self.variance_reliability();
+        if !(n_eff > 0.0) || var.is_nan() {
+            f64::NAN
+        } else {
+            sqrt_f64(var / n_eff)
+        }
+    }
+}
+
+impl Default for WeightedWelfordState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Compute cancellation-free weighted sufficient statistics over `(xs, ws)` using West (1979).
+///
+/// # Panics
+/// Panics if `xs.len() != ws.len()`.
+#[must_use]
+pub fn weighted_welford_stats(xs: &[f64], ws: &[f64]) -> WeightedWelfordState {
+    assert_eq!(
+        xs.len(),
+        ws.len(),
+        "weighted_welford_stats: slice lengths differ"
+    );
+    let mut st = WeightedWelfordState::new();
+    for (&x, &w) in xs.iter().zip(ws.iter()) {
+        st.push(x, w);
+    }
+    st
+}
+
+/// Chan--Golub--LeVeque parallel merge for two disjoint [`WeightedWelfordState`] blocks.
+#[inline]
+#[must_use]
+pub fn weighted_chan_merge(
+    a: WeightedWelfordState,
+    b: WeightedWelfordState,
+) -> WeightedWelfordState {
+    if a.count == 0 && a.w_sum == 0.0 {
+        return b;
+    }
+    if b.count == 0 && b.w_sum == 0.0 {
+        return a;
+    }
+    let w_new = a.w_sum + b.w_sum;
+    let delta = b.mean - a.mean;
+    let frac_b = b.w_sum / w_new;
+    let mean = a.mean + delta * frac_b;
+    let m2 = a.m2 + b.m2 + delta * delta * (a.w_sum * frac_b);
+    WeightedWelfordState {
+        count: a.count + b.count,
+        w_sum: w_new,
+        w_sum2: a.w_sum2 + b.w_sum2,
+        mean,
+        m2: clamp_negative(m2),
+    }
+}
+
+/// Summary of one Flyvbjerg--Petersen blocking transformation level (J. Chem. Phys. 91, 461, 1989).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockingLevel {
+    pub block_size: usize,
+    pub n_blocks: usize,
+    pub mean: f64,
+    pub variance: f64,
+    pub se: f64,
+    pub se_uncertainty: f64,
+}
+
+/// Compute all Flyvbjerg--Petersen blocking levels over `xs` using cancellation-free Welford
+/// variance at every level (never `sum_sq - sum^2 / n`).
+#[must_use]
+pub fn flyvbjerg_petersen_blocking(xs: &[f64]) -> Vec<BlockingLevel> {
+    if xs.len() < 2 {
+        return Vec::new();
+    }
+    let mut levels = Vec::new();
+    let mut cur: Vec<f64> = xs.to_vec();
+    let mut block_size = 1usize;
+    while cur.len() >= 2 {
+        let st = welford_stats(&cur);
+        let n = cur.len();
+        let var = st.variance_sample();
+        let se = sqrt_f64(var / (n as f64));
+        let se_uncertainty = se / sqrt_f64(2.0 * ((n - 1) as f64));
+        levels.push(BlockingLevel {
+            block_size,
+            n_blocks: n,
+            mean: st.mean,
+            variance: var,
+            se,
+            se_uncertainty,
+        });
+        let pairs = n / 2;
+        if pairs < 2 {
+            break;
+        }
+        let mut next = Vec::with_capacity(pairs);
+        for i in 0..pairs {
+            let a = cur[2 * i];
+            let b = cur[2 * i + 1];
+            let s = a + b;
+            next.push(if s.is_finite() {
+                0.5 * s
+            } else {
+                0.5 * a + 0.5 * b
+            });
+        }
+        cur = next;
+        block_size = block_size.saturating_mul(2);
+    }
+    levels
+}
+
+/// Select the certified Flyvbjerg--Petersen plateau error bar from `xs`.
+///
+/// Chooses the first blocking level with `n_blocks >= 4` whose next level's standard error no
+/// longer exceeds `se + se_uncertainty`, falling back to the maximum-SE level among levels with
+/// `n_blocks >= 4` (or the last available level for short series).
+#[must_use]
+pub fn flyvbjerg_petersen_certified_se(xs: &[f64]) -> BlockingLevel {
+    let levels = flyvbjerg_petersen_blocking(xs);
+    if levels.is_empty() {
+        return BlockingLevel {
+            block_size: 1,
+            n_blocks: xs.len(),
+            mean: if xs.is_empty() { f64::NAN } else { xs[0] },
+            variance: f64::NAN,
+            se: f64::NAN,
+            se_uncertainty: f64::NAN,
+        };
+    }
+    let usable_end = levels
+        .iter()
+        .rposition(|lv| lv.n_blocks >= 4)
+        .map_or(levels.len(), |idx| idx + 1);
+    let usable = &levels[..usable_end];
+    for w in usable.windows(2) {
+        if w[0].se.is_finite() && w[1].se.is_finite() && w[1].se <= w[0].se + w[0].se_uncertainty {
+            return w[0];
+        }
+    }
+    let mut best = usable[0];
+    for &lv in &usable[1..] {
+        if lv.se > best.se {
+            best = lv;
+        }
+    }
+    best
+}
+
+/// Certified suffix-scatter equilibration summary returned by [`suffix_scatter_equilibration`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EquilibrationResult {
+    pub burn_in: usize,
+    pub n_eff: usize,
+    pub mean: f64,
+    pub variance: f64,
+    pub se: f64,
+}
+
+/// Detect the burn-in index `t` minimizing the suffix standard error of `xs[t..]` in `O(n)` time
+/// using a reverse Welford scan (zero `sum_sq - sum^2 / n` cancellation).
+///
+/// Always retains at least `max(2, xs.len() / 4)` tail samples when `xs.len() >= 2`.
+#[must_use]
+pub fn suffix_scatter_equilibration(xs: &[f64]) -> EquilibrationResult {
+    let n = xs.len();
+    if n < 2 {
+        return EquilibrationResult {
+            burn_in: 0,
+            n_eff: n,
+            mean: if n == 1 { xs[0] } else { f64::NAN },
+            variance: f64::NAN,
+            se: f64::NAN,
+        };
+    }
+    let min_tail = (n / 4).max(2).min(n);
+    let max_burn = n - min_tail;
+    let mut st = WelfordState::new();
+    let mut best = EquilibrationResult {
+        burn_in: 0,
+        n_eff: n,
+        mean: f64::NAN,
+        variance: f64::NAN,
+        se: f64::INFINITY,
+    };
+    for t in (0..n).rev() {
+        st.push(xs[t]);
+        if t <= max_burn && st.count >= 2 {
+            let var = st.variance_sample();
+            let se = sqrt_f64(var / (st.count as f64));
+            if se.is_nan() {
+                return EquilibrationResult {
+                    burn_in: 0,
+                    n_eff: n,
+                    mean: f64::NAN,
+                    variance: f64::NAN,
+                    se: f64::NAN,
+                };
+            }
+            // Reverse scan: `<=` prefers smaller burn-in on exact ties.
+            if se <= best.se {
+                best = EquilibrationResult {
+                    burn_in: t,
+                    n_eff: n - t,
+                    mean: st.mean,
+                    variance: var,
+                    se,
+                };
+            }
+        }
+    }
+    best
+}
+
+/// Rank-invariant, cancellation-free `L1` distance `sum_i |x_i - y_i|` using exact `two_sum`
+/// differences and [`ReproAcc`].
+///
+/// # Panics
+/// Panics if `x.len() != y.len()`.
+#[must_use]
+pub fn l1_distance_certified(x: &[f64], y: &[f64]) -> f64 {
+    assert_eq!(
+        x.len(),
+        y.len(),
+        "l1_distance_certified: slice lengths differ"
+    );
+    in_default(|| {
+        let mut acc = ReproAcc::new();
+        for (&xi, &yi) in x.iter().zip(y.iter()) {
+            if xi.is_nan() || yi.is_nan() {
+                return f64::NAN;
+            }
+            if !xi.is_finite() || !yi.is_finite() {
+                acc.add((xi - yi).abs());
+                continue;
+            }
+            let (d, e) = two_sum(xi, -yi);
+            if d.is_finite() {
+                if d > 0.0 || (d == 0.0 && e >= 0.0) {
+                    acc.add(d);
+                    acc.add(e);
+                } else {
+                    acc.add(-d);
+                    acc.add(-e);
+                }
+            } else {
+                // `xi - yi` overflowed binary64: halve both terms exactly and accumulate twice.
+                let (hd, he) = two_sum(0.5 * xi, -0.5 * yi);
+                let (ad, ae) = if hd > 0.0 || (hd == 0.0 && he >= 0.0) {
+                    (hd, he)
+                } else {
+                    (-hd, -he)
+                };
+                acc.add(ad);
+                acc.add(ae);
+                acc.add(ad);
+                acc.add(ae);
+            }
+        }
+        acc.finalize()
+    })
+}
+
+/// Overflow/underflow-free, rank-invariant `L_p` norm `(sum_i |x_i|^p)^(1/p)` for any `p > 0`.
+///
+/// Uses exact max-scaling (with power-of-two subnormal pre-scaling), [`pow_certified`], and
+/// [`ReproAcc`] so results are independent of summation order and thread count across the full
+/// binary64 exponent range. Returns `NaN` for `p <= 0` or NaN inputs, `max |x_i|` for `p = +inf`,
+/// exact `repro_sum(|x_i|)` for `p = 1`, and [`blue_norm2`] for `p = 2`.
+#[must_use]
+pub fn lp_norm_certified(x: &[f64], p: f64) -> f64 {
+    if p.is_nan() || !(p > 0.0) {
+        return f64::NAN;
+    }
+    in_default(|| {
+        let mut max_abs = 0.0_f64;
+        let mut has_inf = false;
+        for &v in x {
+            if v.is_nan() {
+                return f64::NAN;
+            }
+            let av = v.abs();
+            if av.is_infinite() {
+                has_inf = true;
+            } else if av > max_abs {
+                max_abs = av;
+            }
+        }
+        if has_inf {
+            return f64::INFINITY;
+        }
+        if max_abs == 0.0 {
+            return 0.0;
+        }
+        if p.is_infinite() {
+            return max_abs;
+        }
+        if p == 1.0 {
+            let mut acc = ReproAcc::new();
+            for &v in x {
+                acc.add(v.abs());
+            }
+            return acc.finalize();
+        }
+        if p == 2.0 {
+            return blue_norm2(x);
+        }
+        // Pre-scale subnormals by an exact power of two so `v_s / max_s` never underflows.
+        let shift = if max_abs < f64::MIN_POSITIVE { 128 } else { 0 };
+        let max_s = ldexp_f64(max_abs, shift);
+        let mut acc = ReproAcc::new();
+        for &v in x {
+            let av = ldexp_f64(v.abs(), shift);
+            if av != 0.0 {
+                let ratio = av / max_s;
+                acc.add(pow_certified(ratio, p));
+            }
+        }
+        let sum = acc.finalize();
+        let root = pow_certified(sum, 1.0 / p);
+        ldexp_f64(max_s * root, -shift)
+    })
+}
+
+/// Overflow/underflow-free, rank-invariant `L_p` distance `(sum_i |x_i - y_i|^p)^(1/p)` for `p > 0`.
+///
+/// # Panics
+/// Panics if `x.len() != y.len()`.
+#[must_use]
+pub fn lp_distance_certified(x: &[f64], y: &[f64], p: f64) -> f64 {
+    assert_eq!(
+        x.len(),
+        y.len(),
+        "lp_distance_certified: slice lengths differ"
+    );
+    if p.is_nan() || !(p > 0.0) {
+        return f64::NAN;
+    }
+    if x.is_empty() {
+        return 0.0;
+    }
+    if p == 1.0 {
+        return l1_distance_certified(x, y);
+    }
+    in_default(|| {
+        let mut max_d = 0.0_f64;
+        let mut has_inf = false;
+        let mut overflow_diff = false;
+        for (&xi, &yi) in x.iter().zip(y.iter()) {
+            if xi.is_nan() || yi.is_nan() {
+                return f64::NAN;
+            }
+            if !xi.is_finite() || !yi.is_finite() {
+                if (xi - yi).is_nan() {
+                    return f64::NAN;
+                }
+                has_inf = true;
+            } else {
+                let d = (xi - yi).abs();
+                if !d.is_finite() {
+                    overflow_diff = true;
+                } else if d > max_d {
+                    max_d = d;
+                }
+            }
+        }
+        if has_inf {
+            return f64::INFINITY;
+        }
+        let shift = if overflow_diff { -2 } else { 0 };
+        if overflow_diff {
+            max_d = 0.0;
+            for (&xi, &yi) in x.iter().zip(y.iter()) {
+                let d = (ldexp_f64(xi, shift) - ldexp_f64(yi, shift)).abs();
+                if d > max_d {
+                    max_d = d;
+                }
+            }
+        }
+        if max_d == 0.0 {
+            return 0.0;
+        }
+        if p.is_infinite() {
+            return ldexp_f64(max_d, -shift);
+        }
+        let d_shift = if !overflow_diff && max_d < f64::MIN_POSITIVE {
+            128
+        } else {
+            0
+        };
+        let total_shift = shift + d_shift;
+        let max_ds = ldexp_f64(max_d, d_shift);
+        let mut acc = ReproAcc::new();
+        for (&xi, &yi) in x.iter().zip(y.iter()) {
+            let (d, e) = two_sum(ldexp_f64(xi, shift), -ldexp_f64(yi, shift));
+            let ad = if d > 0.0 || (d == 0.0 && e >= 0.0) {
+                ldexp_f64(d, d_shift) + ldexp_f64(e, d_shift)
+            } else {
+                -(ldexp_f64(d, d_shift) + ldexp_f64(e, d_shift))
+            };
+            if ad != 0.0 {
+                let ratio = ad / max_ds;
+                if p == 2.0 {
+                    acc.add_prod(ratio, ratio);
+                } else {
+                    acc.add(pow_certified(ratio, p));
+                }
+            }
+        }
+        let sum = acc.finalize();
+        let root = if p == 2.0 {
+            sqrt_f64(sum)
+        } else {
+            pow_certified(sum, 1.0 / p)
+        };
+        ldexp_f64(max_ds * root, -total_shift)
+    })
+}
+
 // ============================================================================
 // 6. Higham, Pranesh & Zounon (SIAM SISC 2019): Two-Sided Ruiz Equilibration
 // ============================================================================
@@ -5731,5 +6267,145 @@ mod tests {
                 check(&nonfin);
             }
         }
+    }
+
+    #[test]
+    fn weighted_welford_and_chan_merge_match_exact_and_cancel_free() {
+        let base = 1.0e9_f64;
+        let xs = [base + 1.0, base + 2.0, base + 3.0, base + 4.0];
+        let ws = [1.0, 1.0, 1.0, 1.0];
+        let uw = welford_stats(&xs);
+        let ww = weighted_welford_stats(&xs, &ws);
+        assert_eq!(ww.count, uw.count);
+        assert!((ww.mean - uw.mean).abs() < 1e-12);
+        assert!((ww.variance_pop() - uw.variance_pop()).abs() < 1e-12);
+        assert!((ww.variance_reliability() - uw.variance_sample()).abs() < 1e-12);
+        assert!((ww.effective_sample_size() - 4.0).abs() < 1e-12);
+
+        let xs2 = [base + 1.0, base + 2.0, base + 5.0, base + 9.0, base + 10.0];
+        let ws2 = [0.5, 2.0, 0.0, 1.5, 3.0];
+        let full = weighted_welford_stats(&xs2, &ws2);
+        assert_eq!(full.count, 4);
+        let left = weighted_welford_stats(&xs2[..2], &ws2[..2]);
+        let right = weighted_welford_stats(&xs2[2..], &ws2[2..]);
+        let merged = weighted_chan_merge(left, right);
+        assert_eq!(merged.count, full.count);
+        assert!((merged.w_sum - full.w_sum).abs() < 1e-13);
+        assert!((merged.w_sum2 - full.w_sum2).abs() < 1e-13);
+        assert!((merged.mean - full.mean).abs() < 1e-11);
+        assert!((merged.m2 - full.m2).abs() < 1e-10);
+        assert!(merged.standard_error().is_finite() && merged.standard_error() > 0.0);
+
+        let empty = WeightedWelfordState::new();
+        assert_eq!(weighted_chan_merge(empty, full), full);
+        assert_eq!(weighted_chan_merge(full, empty), full);
+
+        let mut bad = WeightedWelfordState::new();
+        bad.push(1.0, -0.5);
+        assert!(bad.mean.is_nan() && bad.w_sum.is_nan());
+    }
+
+    #[test]
+    fn flyvbjerg_petersen_and_suffix_equilibration_detect_plateau_and_burnin() {
+        // AR(1) correlated chain around 1e9: variance must never suffer cancellation.
+        let n = 512usize;
+        let mut chain = vec![0.0_f64; n];
+        let mut cur = 0.0_f64;
+        for (i, slot) in chain.iter_mut().enumerate() {
+            let noise = if (i * 37 + 11) % 2 == 0 { 1.0 } else { -1.0 };
+            cur = 0.75 * cur + noise;
+            *slot = 1.0e9 + cur;
+        }
+        let levels = flyvbjerg_petersen_blocking(&chain);
+        assert!(levels.len() >= 7);
+        assert_eq!(levels[0].block_size, 1);
+        assert_eq!(levels[0].n_blocks, n);
+        assert!(
+            levels
+                .iter()
+                .all(|lv| lv.variance >= 0.0 && lv.se.is_finite())
+        );
+        let cert = flyvbjerg_petersen_certified_se(&chain);
+        assert!(cert.se >= levels[0].se);
+        assert!(cert.n_blocks >= 4);
+
+        // Exponential transient followed by stationary signal around 1e9.
+        let mut traj = vec![0.0_f64; 200];
+        for (t, slot) in traj.iter_mut().enumerate() {
+            let transient = if t < 50 {
+                50.0 * crate::elem::exp_certified(-(t as f64) / 8.0)
+            } else {
+                0.0
+            };
+            let osc = if t % 2 == 0 { 0.1 } else { -0.1 };
+            *slot = 1.0e9 + transient + osc;
+        }
+        let eq = suffix_scatter_equilibration(&traj);
+        assert!(
+            eq.burn_in >= 25 && eq.burn_in <= 150,
+            "burn_in={}",
+            eq.burn_in
+        );
+        assert!(eq.n_eff >= 50);
+        assert!(eq.se < 0.05, "se={}", eq.se);
+        assert!((eq.mean - 1.0e9).abs() < 0.2);
+
+        assert!(flyvbjerg_petersen_blocking(&[1.0]).is_empty());
+        assert!(flyvbjerg_petersen_certified_se(&[1.0]).se.is_nan());
+        assert!(suffix_scatter_equilibration(&[1.0]).se.is_nan());
+    }
+
+    #[test]
+    fn lp_norm_and_distance_certified_rank_invariant_and_overflow_safe() {
+        let x = [1.0e16, 1.0, -1.0e16, 0.25];
+        let y = [1.0e16, 0.0, -1.0e16, -0.75];
+        let l1 = l1_distance_certified(&x, &y);
+        assert_eq!(l1, 2.0);
+        let xr = [0.25, -1.0e16, 1.0, 1.0e16];
+        let yr = [-0.75, -1.0e16, 0.0, 1.0e16];
+        assert_eq!(l1.to_bits(), l1_distance_certified(&xr, &yr).to_bits());
+
+        // Extreme scale + subnormal exact cancellation (no overflow/underflow).
+        let huge = [3.0e305, 4.0e305];
+        assert!(((lp_norm_certified(&huge, 2.0) - 5.0e305) / 5.0e305).abs() < 1e-15);
+        assert!(
+            ((lp_norm_certified(&huge, 3.0) - crate::special::cbrt_certified(91.0) * 1e305)
+                / 1e305)
+                .abs()
+                < 1e-14
+        );
+        assert_eq!(lp_norm_certified(&huge, f64::INFINITY), 4.0e305);
+
+        let sub = [3.0e-318, 4.0e-318];
+        let lp_sub = lp_norm_certified(&sub, 2.0);
+        assert!(((lp_sub - 5.0e-318) / 5.0e-318).abs() < 1e-5);
+        let lp_sub3 = lp_norm_certified(&sub, 3.0);
+        assert!(lp_sub3 > 4.0e-318 && lp_sub3 < 5.0e-318);
+
+        // Simultaneous huge cancelling coordinate + subnormal non-zero difference.
+        let x_mix = [1.0e308, 1.0e-320];
+        let y_mix = [1.0e308, 0.0];
+        assert_eq!(lp_distance_certified(&x_mix, &y_mix, 3.0), 1.0e-320);
+        assert_eq!(lp_distance_certified(&x_mix, &y_mix, 2.0), 1.0e-320);
+        assert_eq!(
+            lp_distance_certified(&x_mix, &y_mix, f64::INFINITY),
+            1.0e-320
+        );
+
+        // Overflowing single coordinate difference still yields +inf (not NaN).
+        assert!(lp_distance_certified(&[1.0e308], &[-1.0e308], 2.0).is_infinite());
+        assert!(l1_distance_certified(&[1.0e308], &[-1.0e308]).is_infinite());
+
+        // Permutation invariance for non-integer p = 1.5.
+        let a = [1.0, 1.0e-7, 3.5, 2.25, 1.0e-12];
+        let b = [0.25, -1.0e-7, 3.5, 0.5, 0.0];
+        let ar = [1.0e-12, 2.25, 3.5, 1.0e-7, 1.0];
+        let br = [0.0, 0.5, 3.5, -1.0e-7, 0.25];
+        assert_eq!(
+            lp_distance_certified(&a, &b, 1.5).to_bits(),
+            lp_distance_certified(&ar, &br, 1.5).to_bits()
+        );
+        assert!(lp_norm_certified(&a, 0.0).is_nan());
+        assert!(lp_distance_certified(&a, &b, -1.0).is_nan());
     }
 }

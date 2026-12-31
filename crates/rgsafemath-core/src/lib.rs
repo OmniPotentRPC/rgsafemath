@@ -212,13 +212,16 @@ pub use residual_bounds::{
 };
 pub use short_rows::dot2_rows;
 pub use siam::{
-    WelfordState, acos_certified, acute_angle_rad, acute_angle_rad_with_norms, angle_rad,
-    angle_rad_with_norms, asin_certified, asinc_certified, asinc_deriv_certified, atan2_certified,
-    blue_norm2, blue_norm2_rows, chan_merge, comp_clenshaw, comp_horner, exact_sum_sign, fab_sum,
-    fast_acc_sum, fused_norm_dot, fused_norm_dot_parallel, kahan_triangle_area, ldexp_f64,
-    log_sinh_positive, log1mexp, mgs2_reorthogonalize, robust_complex_div, ruiz_equilibrate,
-    ruiz_equilibrate_colmajor, ruiz_equilibrate_with_iters, ruiz_equilibrate_with_iters_colmajor,
-    safe_givens, solve_quadratic_real, subspace_angles_rad, welford_stats,
+    BlockingLevel, EquilibrationResult, WeightedWelfordState, WelfordState, acos_certified,
+    acute_angle_rad, acute_angle_rad_with_norms, angle_rad, angle_rad_with_norms, asin_certified,
+    asinc_certified, asinc_deriv_certified, atan2_certified, blue_norm2, blue_norm2_rows,
+    chan_merge, comp_clenshaw, comp_horner, exact_sum_sign, fab_sum, fast_acc_sum,
+    flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se, fused_norm_dot,
+    fused_norm_dot_parallel, kahan_triangle_area, l1_distance_certified, ldexp_f64,
+    log_sinh_positive, log1mexp, lp_distance_certified, lp_norm_certified, mgs2_reorthogonalize,
+    robust_complex_div, ruiz_equilibrate, ruiz_equilibrate_colmajor, ruiz_equilibrate_with_iters,
+    ruiz_equilibrate_with_iters_colmajor, safe_givens, solve_quadratic_real, subspace_angles_rad,
+    suffix_scatter_equilibration, weighted_chan_merge, weighted_welford_stats, welford_stats,
 };
 pub use simpson::{SimpsonError, simpson_sum_certified, simpson_weights_certified};
 pub use spd::{

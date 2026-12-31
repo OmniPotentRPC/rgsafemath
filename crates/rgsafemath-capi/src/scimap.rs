@@ -12,14 +12,17 @@
 use core::cmp::Ordering;
 
 use rgsafemath_core::{
-    ERFCX_MOMENTS_MAX_ORDER, ResidualBoundError, ResidualDims, affine_norm_sq_cmp,
-    division_cutoff_ge, erfcx_gap_certified, erfcx_moments_certified, exact_weighted_dot,
-    fma_residual_bound_colmajor, inverse_residual_bound, logdet_moment_bounds,
-    row_abs_upper_colmajor,
+    BlockingLevel, ERFCX_MOMENTS_MAX_ORDER, EquilibrationResult, ResidualBoundError, ResidualDims,
+    WeightedWelfordState, affine_norm_sq_cmp, division_cutoff_ge, erfcx_gap_certified,
+    erfcx_moments_certified, exact_weighted_dot, flyvbjerg_petersen_blocking,
+    flyvbjerg_petersen_certified_se, fma_residual_bound_colmajor, inverse_residual_bound,
+    l1_distance_certified, logdet_moment_bounds, lp_distance_certified, lp_norm_certified,
+    row_abs_upper_colmajor, suffix_scatter_equilibration, weighted_chan_merge,
+    weighted_welford_stats,
 };
 
 use crate::buffers::{
-    area, elem_span, optional_span, separate, status, store, store_optional, view, view_mut,
+    area, elem_span, load, optional_span, separate, status, store, store_optional, view, view_mut,
 };
 use crate::{
     RGSAFEMATH_ERR_INVALID_ARG, RGSAFEMATH_ERR_NOT_CONVERGED, RGSAFEMATH_ERR_RANGE,
@@ -313,6 +316,185 @@ pub unsafe extern "C" fn rgsafemath_inverse_residual_bound(
     })
 }
 
+/// Compute weighted online sufficient statistics `(count, w_sum, w_sum2, mean, m2)` via West (1979).
+///
+/// # Safety
+/// When `n > 0`, `xs` and `ws` must point to `n` readable `f64` elements; `out` must point to 1
+/// writable `WeightedWelfordState`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_weighted_welford_stats(
+    xs: *const f64,
+    ws: *const f64,
+    n: usize,
+    out: *mut WeightedWelfordState,
+) -> i32 {
+    status(|| {
+        separate(
+            &[elem_span(out, 1)?],
+            &[elem_span(xs, n)?, elem_span(ws, n)?],
+        )?;
+        let sxs = unsafe { view(xs, n) }?;
+        let sws = unsafe { view(ws, n) }?;
+        let st = weighted_welford_stats(sxs, sws);
+        unsafe { store(out, &[st]) }
+    })
+}
+
+/// Merge two disjoint weighted Welford states via Chan--Golub--LeVeque weighted combination.
+///
+/// # Safety
+/// `a` and `b` must point to 1 readable `WeightedWelfordState`; `out` must point to 1 writable
+/// `WeightedWelfordState` distinct from `a` and `b`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_weighted_chan_merge(
+    a: *const WeightedWelfordState,
+    b: *const WeightedWelfordState,
+    out: *mut WeightedWelfordState,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(out, 1)?], &[elem_span(a, 1)?, elem_span(b, 1)?])?;
+        let sa = unsafe { load(a) }?;
+        let sb = unsafe { load(b) }?;
+        let merged = weighted_chan_merge(sa, sb);
+        unsafe { store(out, &[merged]) }
+    })
+}
+
+/// Compute all Flyvbjerg--Petersen blocking levels over `xs[0..n]`.
+///
+/// Writes the number of levels to `*out_len`. Pass `out_levels = NULL` with `cap = 0` to query
+/// the required count.
+///
+/// # Safety
+/// When `n > 0`, `xs` must point to `n` readable `f64` elements; `out_len` must point to 1
+/// writable `usize`; when non-null, `out_levels` must point to `cap` writable `BlockingLevel`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_flyvbjerg_petersen_blocking(
+    xs: *const f64,
+    n: usize,
+    out_levels: *mut BlockingLevel,
+    cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    status(|| {
+        separate(
+            &[optional_span(out_levels, cap)?, elem_span(out_len, 1)?],
+            &[elem_span(xs, n)?],
+        )?;
+        let sxs = unsafe { view(xs, n) }?;
+        let levels = flyvbjerg_petersen_blocking(sxs);
+        unsafe { store(out_len, &[levels.len()]) }?;
+        if out_levels.is_null() {
+            return Ok(());
+        }
+        if cap < levels.len() {
+            return Err(RGSAFEMATH_ERR_SHAPE);
+        }
+        unsafe { store(out_levels, &levels) }
+    })
+}
+
+/// Select the certified Flyvbjerg--Petersen plateau blocking level for `xs[0..n]`.
+///
+/// # Safety
+/// When `n > 0`, `xs` must point to `n` readable `f64` elements; `out` must point to 1 writable
+/// `BlockingLevel`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_flyvbjerg_petersen_certified_se(
+    xs: *const f64,
+    n: usize,
+    out: *mut BlockingLevel,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(out, 1)?], &[elem_span(xs, n)?])?;
+        let sxs = unsafe { view(xs, n) }?;
+        let level = flyvbjerg_petersen_certified_se(sxs);
+        unsafe { store(out, &[level]) }
+    })
+}
+
+/// Detect the burn-in index minimizing suffix standard error of `xs[t..n]` via reverse Welford.
+///
+/// # Safety
+/// When `n > 0`, `xs` must point to `n` readable `f64` elements; `out` must point to 1 writable
+/// `EquilibrationResult`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_suffix_scatter_equilibration(
+    xs: *const f64,
+    n: usize,
+    out: *mut EquilibrationResult,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(out, 1)?], &[elem_span(xs, n)?])?;
+        let sxs = unsafe { view(xs, n) }?;
+        let eq = suffix_scatter_equilibration(sxs);
+        unsafe { store(out, &[eq]) }
+    })
+}
+
+/// Compute rank-invariant cancellation-free L1 distance `sum_i |x[i] - y[i]|`.
+///
+/// # Safety
+/// When `n > 0`, `x` and `y` must point to `n` readable `f64` elements; `out` must point to 1
+/// writable `f64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_l1_distance_certified(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+    out: *mut f64,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(out, 1)?], &[elem_span(x, n)?, elem_span(y, n)?])?;
+        let sx = unsafe { view(x, n) }?;
+        let sy = unsafe { view(y, n) }?;
+        let val = l1_distance_certified(sx, sy);
+        unsafe { store(out, &[val]) }
+    })
+}
+
+/// Compute overflow/underflow-free rank-invariant Lp norm `(sum_i |x[i]|^p)^(1/p)` for `p > 0`.
+///
+/// # Safety
+/// When `n > 0`, `x` must point to `n` readable `f64` elements; `out` must point to 1 writable
+/// `f64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_lp_norm_certified(
+    x: *const f64,
+    n: usize,
+    p: f64,
+    out: *mut f64,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(out, 1)?], &[elem_span(x, n)?])?;
+        let sx = unsafe { view(x, n) }?;
+        let val = lp_norm_certified(sx, p);
+        unsafe { store(out, &[val]) }
+    })
+}
+
+/// Compute overflow/underflow-free rank-invariant Lp distance `(sum_i |x[i] - y[i]|^p)^(1/p)`.
+///
+/// # Safety
+/// When `n > 0`, `x` and `y` must point to `n` readable `f64` elements; `out` must point to 1
+/// writable `f64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_lp_distance_certified(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+    p: f64,
+    out: *mut f64,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(out, 1)?], &[elem_span(x, n)?, elem_span(y, n)?])?;
+        let sx = unsafe { view(x, n) }?;
+        let sy = unsafe { view(y, n) }?;
+        let val = lp_distance_certified(sx, sy, p);
+        unsafe { store(out, &[val]) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,5 +630,86 @@ mod tests {
         for i in 0..4 {
             assert!(res[i].abs() <= err[i] + 1e-14);
         }
+
+        let xs = [1.0e9 + 1.0, 1.0e9 + 2.0, 1.0e9 + 3.0, 1.0e9 + 4.0];
+        let ws = [1.0, 1.0, 1.0, 1.0];
+        let mut ww = WeightedWelfordState::new();
+        assert_eq!(
+            unsafe { rgsafemath_weighted_welford_stats(xs.as_ptr(), ws.as_ptr(), 4, &mut ww) },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(ww.count, 4);
+        let mut merged = WeightedWelfordState::new();
+        assert_eq!(
+            unsafe { rgsafemath_weighted_chan_merge(&ww, &ww, &mut merged) },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(merged.count, 8);
+
+        let chain = [1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0];
+        let mut lv_count = 0usize;
+        assert_eq!(
+            unsafe {
+                rgsafemath_flyvbjerg_petersen_blocking(
+                    chain.as_ptr(),
+                    chain.len(),
+                    core::ptr::null_mut(),
+                    0,
+                    &mut lv_count,
+                )
+            },
+            RGSAFEMATH_OK
+        );
+        assert!(lv_count >= 2);
+        let mut lv = BlockingLevel {
+            block_size: 0,
+            n_blocks: 0,
+            mean: 0.0,
+            variance: 0.0,
+            se: 0.0,
+            se_uncertainty: 0.0,
+        };
+        assert_eq!(
+            unsafe {
+                rgsafemath_flyvbjerg_petersen_certified_se(chain.as_ptr(), chain.len(), &mut lv)
+            },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(lv.mean, 1.5);
+
+        let traj = [100.0, 50.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let mut eq = EquilibrationResult {
+            burn_in: 0,
+            n_eff: 0,
+            mean: 0.0,
+            variance: 0.0,
+            se: 0.0,
+        };
+        assert_eq!(
+            unsafe { rgsafemath_suffix_scatter_equilibration(traj.as_ptr(), traj.len(), &mut eq) },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(eq.burn_in, 2);
+
+        let lx = [1.0e16, 3.0, -1.0e16];
+        let ly = [1.0e16, -1.0, -1.0e16];
+        let mut l1 = 0.0;
+        let mut lp = 0.0;
+        let mut lpd = 0.0;
+        assert_eq!(
+            unsafe { rgsafemath_l1_distance_certified(lx.as_ptr(), ly.as_ptr(), 3, &mut l1) },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(l1, 4.0);
+        assert_eq!(
+            unsafe { rgsafemath_lp_norm_certified([3.0, 4.0].as_ptr(), 2, 2.0, &mut lp) },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(lp, 5.0);
+        assert_eq!(
+            unsafe { rgsafemath_lp_distance_certified(lx.as_ptr(), ly.as_ptr(), 3, 2.0, &mut lpd) },
+            RGSAFEMATH_OK
+        );
+        assert_eq!(lpd, 4.0);
     }
 }

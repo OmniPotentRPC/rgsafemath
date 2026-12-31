@@ -427,3 +427,48 @@ pub fn chan_merge(
     let merged = rgsafemath_core::chan_merge(a, b);
     Ok((merged.count, merged.mean, merged.m2))
 }
+
+/// Merges two weighted Welford states into those of their combined sample.
+///
+/// Each state is given by ``(count, w_sum, w_sum2, mean, m2)``, matching the first five elements
+/// returned by ``weighted_welford_stats``.
+///
+/// >>> rgsafemath.weighted_chan_merge(2, 2.0, 2.0, 1.0, 2.0, 2, 2.0, 2.0, 3.0, 2.0)
+/// (4, 4.0, 4.0, 2.0, 8.0)
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn weighted_chan_merge(
+    a_count: i64,
+    a_w_sum: f64,
+    a_w_sum2: f64,
+    a_mean: f64,
+    a_m2: f64,
+    b_count: i64,
+    b_w_sum: f64,
+    b_w_sum2: f64,
+    b_mean: f64,
+    b_m2: f64,
+) -> PyResult<(u64, f64, f64, f64, f64)> {
+    let a = rgsafemath_core::WeightedWelfordState {
+        count: count(a_count, "a_count")?,
+        w_sum: a_w_sum,
+        w_sum2: a_w_sum2,
+        mean: a_mean,
+        m2: a_m2,
+    };
+    let b = rgsafemath_core::WeightedWelfordState {
+        count: count(b_count, "b_count")?,
+        w_sum: b_w_sum,
+        w_sum2: b_w_sum2,
+        mean: b_mean,
+        m2: b_m2,
+    };
+    let merged = rgsafemath_core::weighted_chan_merge(a, b);
+    Ok((
+        merged.count,
+        merged.w_sum,
+        merged.w_sum2,
+        merged.mean,
+        merged.m2,
+    ))
+}

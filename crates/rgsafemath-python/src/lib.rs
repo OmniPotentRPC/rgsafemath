@@ -62,9 +62,11 @@ mod _rgsafemath {
     use super::reductions::{
         acute_angle_rad, angle_rad, blue_norm2, blue_norm2_rows, blue_norm2_tuned, comp_clenshaw,
         comp_horner, dot_bf16, dot_f16, dot_k, dot2, dot2_dekker, dot2_tuned, dot2_tuned_floor,
-        exact_dot, exact_sum, exact_sum_sign, fab_sum, fast_acc_sum, log_sum_exp_certified,
-        one_minus_sum, repro_dot, repro_sum, repro_sum_bf16, repro_sum_f16, sum_bf16, sum_f16,
-        sum_k, sum2, welford_stats,
+        exact_dot, exact_sum, exact_sum_sign, fab_sum, fast_acc_sum,
+        flyvbjerg_petersen_certified_se, l1_distance_certified, log_sum_exp_certified,
+        lp_distance_certified, lp_norm_certified, one_minus_sum, repro_dot, repro_sum,
+        repro_sum_bf16, repro_sum_f16, suffix_scatter_equilibration, sum_bf16, sum_f16, sum_k,
+        sum2, weighted_welford_stats, welford_stats,
     };
     #[pymodule_export]
     use super::scalars::{
@@ -78,7 +80,7 @@ mod _rgsafemath {
         phi1_certified, phi2_certified, pow_certified, robust_complex_div, safe_givens,
         sin_certified, sincos_certified, sincospi_certified, sinh_certified, sinhc_pair_certified,
         sinhcosh_certified, sinpi_certified, solve_quadratic_real, tan_certified, tanh_certified,
-        unit_roundoff, verify_no_fp_contraction,
+        unit_roundoff, verify_no_fp_contraction, weighted_chan_merge,
     };
     #[pymodule_export]
     use super::slices::{

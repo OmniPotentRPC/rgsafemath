@@ -515,6 +515,44 @@ def sum_k(values: ArrayLike, k: int = 3) -> float:
 def welford_stats(xs: ArrayLike) -> tuple[int, float, float, float, float]:
     """Number, mean and variances of ``xs`` without the cancellation of the textbook formula."""
 
+def weighted_welford_stats(
+    xs: ArrayLike, ws: ArrayLike
+) -> tuple[int, float, float, float, float, float, float, float, float]:
+    """Weighted count, weight sums, mean, variances, effective sample size and standard error of
+    ``xs`` with non-negative weights ``ws``.
+    """
+
+def weighted_chan_merge(
+    a_count: int,
+    a_w_sum: float,
+    a_w_sum2: float,
+    a_mean: float,
+    a_m2: float,
+    b_count: int,
+    b_w_sum: float,
+    b_w_sum2: float,
+    b_mean: float,
+    b_m2: float,
+) -> tuple[int, float, float, float, float]:
+    """Merges two weighted Welford states into those of their combined sample."""
+
+def flyvbjerg_petersen_certified_se(xs: ArrayLike) -> tuple[int, int, float, float, float, float]:
+    """Certified Flyvbjerg-Petersen blocking plateau estimate for the time series ``xs``."""
+
+def suffix_scatter_equilibration(xs: ArrayLike) -> tuple[int, int, float, float, float]:
+    """Burn-in index and stationary tail statistics of ``xs`` minimizing suffix standard error."""
+
+def l1_distance_certified(x: ArrayLike, y: ArrayLike) -> float:
+    """Rank-invariant L1 distance ``sum(abs(x - y))`` without cancellation."""
+
+def lp_norm_certified(x: ArrayLike, p: float) -> float:
+    """Overflow- and underflow-free rank-invariant Lp norm of ``x`` for ``p > 0``."""
+
+def lp_distance_certified(x: ArrayLike, y: ArrayLike, p: float) -> float:
+    """Overflow- and underflow-free rank-invariant Lp distance between ``x`` and ``y`` for
+    ``p > 0``.
+    """
+
 # Products of matrices
 
 def centered_crt_gemm_i64(
@@ -865,6 +903,7 @@ __all__ = [
     "expm1_certified_slice_parallel",
     "fab_sum",
     "fast_acc_sum",
+    "flyvbjerg_petersen_certified_se",
     "gemm_bf16",
     "gemm_dot2",
     "gemm_exact_residual",
@@ -880,6 +919,7 @@ __all__ = [
     "hardware_topology",
     "hypot_certified",
     "kahan_triangle_area",
+    "l1_distance_certified",
     "lambert_w0_certified",
     "lambert_wm1_certified",
     "ldexp_f64",
@@ -896,6 +936,8 @@ __all__ = [
     "log_add_exp_certified",
     "log_sinh_positive",
     "log_sum_exp_certified",
+    "lp_distance_certified",
+    "lp_norm_certified",
     "mgs2_reorthogonalize",
     "ogita_aishima_sygev_refine",
     "one_minus_sum",
@@ -929,6 +971,7 @@ __all__ = [
     "solve_quadratic_real",
     "spd_solve_refine",
     "subspace_angles_rad",
+    "suffix_scatter_equilibration",
     "sum2",
     "sum_bf16",
     "sum_f16",
@@ -943,5 +986,7 @@ __all__ = [
     "tanh_certified_slice",
     "unit_roundoff",
     "verify_no_fp_contraction",
+    "weighted_chan_merge",
+    "weighted_welford_stats",
     "welford_stats",
 ]

@@ -2191,6 +2191,8 @@ pub(crate) mod neon {
         lanes
     }
 
+    /// # Safety
+    /// This binary was compiled with NEON.
     #[target_feature(enable = "neon")]
     #[inline(never)]
     fn separate_neon<V: Vector, F: Kernel<OUT>, const OUT: usize>(x: V) -> [V; OUT] {
@@ -2198,11 +2200,13 @@ pub(crate) mod neon {
     }
 
     #[inline(always)]
-    fn eval_lanes<V: Vector, F: Kernel<OUT>, const OUT: usize>(x: V) -> ([V; OUT], Option<V>) {
+    unsafe fn eval_lanes<V: Vector, F: Kernel<OUT>, const OUT: usize>(
+        x: V,
+    ) -> ([V; OUT], Option<V>) {
         if !F::SEPARATE {
             return F::eval_checked(x);
         }
-        (separate_neon::<V, F, OUT>(x), None)
+        (unsafe { separate_neon::<V, F, OUT>(x) }, None)
     }
 
     #[inline(always)]

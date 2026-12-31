@@ -40,6 +40,9 @@ use crate::wide_sum::{exact_sum_of, exact_sum_scaled};
 
 mod align;
 
+pub use align::spectrum::{
+    FrameSpectrum, frame_horn_spectrum, frame_quaternion_rotation, frame_symmetric_eigen,
+};
 pub use align::{FrameAlign, frame_kabsch_rotation, frame_singular_values};
 
 /// One packed coordinate row.

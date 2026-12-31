@@ -5,6 +5,10 @@ All notable changes to `rgsafemath` will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Frame alignment reports the four Horn eigenpairs
+  (`frame_horn_spectrum`), the rotation of a quaternion
+  (`frame_quaternion_rotation`), and the eigenpairs of a symmetric block
+  of order at most four (`frame_symmetric_eigen`).
 - `rgsafemath.hpp` has inline forms of functions in `<cmath>`.
   Rounding: `floor_inline`, `ceil_inline`, `trunc_inline` and `round_inline`.
   Rounding to even is `rint_inline`.

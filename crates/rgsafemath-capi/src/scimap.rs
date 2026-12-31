@@ -12,17 +12,19 @@
 use core::cmp::Ordering;
 
 use rgsafemath_core::{
-    BlockingLevel, ERFCX_MOMENTS_MAX_ORDER, EquilibrationResult, ResidualBoundError, ResidualDims,
-    WeightedWelfordState, affine_norm_sq_cmp, division_cutoff_ge, erfcx_gap_certified,
-    erfcx_moments_certified, exact_weighted_dot, flyvbjerg_petersen_blocking,
-    flyvbjerg_petersen_certified_se, fma_residual_bound_colmajor, inverse_residual_bound,
-    l1_distance_certified, logdet_moment_bounds, lp_distance_certified, lp_norm_certified,
-    row_abs_upper_colmajor, suffix_scatter_equilibration, weighted_chan_merge,
-    weighted_welford_stats,
+    BlockingLevel, ERFCX_MOMENTS_MAX_ORDER, EquilibrationResult, PebayCovState, ResidualBoundError,
+    ResidualDims, WeightedWelfordState, affine_norm_sq_cmp, brier_score_certified,
+    division_cutoff_ge, entropy_bits_certified, erfcx_gap_certified, erfcx_moments_certified,
+    exact_weighted_dot, flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se,
+    fma_residual_bound_colmajor, inverse_residual_bound, l1_distance_certified,
+    lag1_autocorr_certified, log_loss_certified, logdet_moment_bounds, lp_distance_certified,
+    lp_norm_certified, pebay_cov_stats, row_abs_upper_colmajor, suffix_scatter_equilibration,
+    weighted_chan_merge, weighted_welford_stats,
 };
 
 use crate::buffers::{
-    area, elem_span, load, optional_span, separate, status, store, store_optional, view, view_mut,
+    area, elem_span, load, optional_span, separate, status, store, store_optional, value, view,
+    view_mut,
 };
 use crate::{
     RGSAFEMATH_ERR_INVALID_ARG, RGSAFEMATH_ERR_NOT_CONVERGED, RGSAFEMATH_ERR_RANGE,
@@ -495,6 +497,100 @@ pub unsafe extern "C" fn rgsafemath_lp_distance_certified(
     })
 }
 
+/// Rank-invariant certified Shannon entropy in bits, with optional Miller--Madow correction.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_entropy_bits_certified(
+    weights: *const f64,
+    n: usize,
+    miller_madow: i32,
+) -> f64 {
+    value(|| {
+        Ok(entropy_bits_certified(
+            unsafe { view(weights, n) }?,
+            miller_madow != 0,
+        ))
+    })
+}
+
+/// Create an empty Pebay online covariance state.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_pebay_cov_init() -> PebayCovState {
+    PebayCovState::new()
+}
+
+/// Push one paired sample `(x, y)` into `state`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_pebay_cov_push(state: *mut PebayCovState, x: f64, y: f64) {
+    if state.is_null() || !state.is_aligned() {
+        return;
+    }
+    unsafe { (*state).push(x, y) };
+}
+
+/// Merge two disjoint Pebay covariance states into `out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_pebay_cov_merge(
+    a: *const PebayCovState,
+    b: *const PebayCovState,
+    out: *mut PebayCovState,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(out, 1)?], &[elem_span(a, 1)?, elem_span(b, 1)?])?;
+        let sa = unsafe { load(a) }?;
+        let sb = unsafe { load(b) }?;
+        unsafe { store(out, &[PebayCovState::merge(sa, sb)]) }
+    })
+}
+
+/// Compute cancellation-free two-pass Pebay covariance statistics for `x[0..n]` and `y[0..n]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_pebay_cov_stats(
+    x: *const f64,
+    y: *const f64,
+    n: usize,
+    out: *mut PebayCovState,
+) -> i32 {
+    status(|| {
+        separate(&[elem_span(out, 1)?], &[elem_span(x, n)?, elem_span(y, n)?])?;
+        let sx = unsafe { view(x, n) }?;
+        let sy = unsafe { view(y, n) }?;
+        unsafe { store(out, &[pebay_cov_stats(sx, sy)]) }
+    })
+}
+
+/// Scale-invariant Pearson correlation coefficient from `state`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_pebay_cov_pearson_r(state: *const PebayCovState) -> f64 {
+    value(|| Ok(unsafe { load(state) }?.pearson_r()))
+}
+
+/// Certified lag-1 autocorrelation over `xs[0..n]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_lag1_autocorr_certified(xs: *const f64, n: usize) -> f64 {
+    value(|| Ok(lag1_autocorr_certified(unsafe { view(xs, n) }?)))
+}
+
+/// Rank-invariant certified Brier score over `probs[0..n]` and `outcomes[0..n]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_brier_score_certified(
+    probs: *const f64,
+    outcomes: *const f64,
+    n: usize,
+) -> f64 {
+    value(|| unsafe { Ok(brier_score_certified(view(probs, n)?, view(outcomes, n)?)) })
+}
+
+/// Rank-invariant certified binary log-loss over `probs[0..n]` and `outcomes[0..n]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_log_loss_certified(
+    probs: *const f64,
+    outcomes: *const f64,
+    n: usize,
+    eps: f64,
+) -> f64 {
+    value(|| unsafe { Ok(log_loss_certified(view(probs, n)?, view(outcomes, n)?, eps)) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,5 +807,41 @@ mod tests {
             RGSAFEMATH_OK
         );
         assert_eq!(lpd, 4.0);
+
+        let w = [1.0, 1.0, 1.0, 1.0];
+        let h = unsafe { rgsafemath_entropy_bits_certified(w.as_ptr(), 4, 0) };
+        assert!((h - 2.0).abs() <= 4.0 * f64::EPSILON);
+
+        let mut p1 = rgsafemath_pebay_cov_init();
+        let mut p2 = rgsafemath_pebay_cov_init();
+        let mut pm = rgsafemath_pebay_cov_init();
+        let mut ps = rgsafemath_pebay_cov_init();
+        unsafe {
+            rgsafemath_pebay_cov_push(&mut p1, 1.0, 2.0);
+            rgsafemath_pebay_cov_push(&mut p1, 2.0, 4.0);
+            rgsafemath_pebay_cov_push(&mut p2, 3.0, 6.0);
+            rgsafemath_pebay_cov_push(&mut p2, 4.0, 8.0);
+            assert_eq!(rgsafemath_pebay_cov_merge(&p1, &p2, &mut pm), RGSAFEMATH_OK);
+            let px = [1.0, 2.0, 3.0, 4.0];
+            let py = [2.0, 4.0, 6.0, 8.0];
+            assert_eq!(
+                rgsafemath_pebay_cov_stats(px.as_ptr(), py.as_ptr(), 4, &mut ps),
+                RGSAFEMATH_OK
+            );
+            assert!((rgsafemath_pebay_cov_pearson_r(&pm) - 1.0).abs() <= 1e-14);
+            assert!((rgsafemath_pebay_cov_pearson_r(&ps) - 1.0).abs() <= 1e-14);
+            let alt = [1.0, -1.0, 1.0, -1.0];
+            assert!((rgsafemath_lag1_autocorr_certified(alt.as_ptr(), 4) + 1.0).abs() <= 1e-14);
+            let pr = [0.0, 1.0];
+            let oc = [0.0, 1.0];
+            assert_eq!(
+                rgsafemath_brier_score_certified(pr.as_ptr(), oc.as_ptr(), 2),
+                0.0
+            );
+            assert_eq!(
+                rgsafemath_log_loss_certified(pr.as_ptr(), oc.as_ptr(), 2, 0.0),
+                0.0
+            );
+        }
     }
 }

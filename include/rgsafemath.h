@@ -1039,6 +1039,28 @@ int32_t rgsafemath_lp_norm_certified(const double *x, size_t n, double p, double
 int32_t rgsafemath_lp_distance_certified(const double *x, const double *y, size_t n, double p,
     double *out);
 
+typedef struct {
+    uint64_t count;
+    double mean_x;
+    double mean_y;
+    double m2_x;
+    double m2_y;
+    double c_xy;
+} rgsafemath_pebay_cov_t;
+
+double rgsafemath_entropy_bits_certified(const double *weights, size_t n, int32_t miller_madow);
+rgsafemath_pebay_cov_t rgsafemath_pebay_cov_init(void);
+void rgsafemath_pebay_cov_push(rgsafemath_pebay_cov_t *state, double x, double y);
+int32_t rgsafemath_pebay_cov_merge(const rgsafemath_pebay_cov_t *a,
+    const rgsafemath_pebay_cov_t *b, rgsafemath_pebay_cov_t *out);
+int32_t rgsafemath_pebay_cov_stats(const double *x, const double *y, size_t n,
+    rgsafemath_pebay_cov_t *out);
+double rgsafemath_pebay_cov_pearson_r(const rgsafemath_pebay_cov_t *state);
+double rgsafemath_lag1_autocorr_certified(const double *xs, size_t n);
+double rgsafemath_brier_score_certified(const double *probs, const double *outcomes, size_t n);
+double rgsafemath_log_loss_certified(const double *probs, const double *outcomes, size_t n,
+    double eps);
+
 /* Subtraction-free dense GTH (I - L)(S - U), symmetric conductance LDL^T,
  * and compensated Dot2 column-major triangular solves.
  * Pass min_pivot = 0.0 for the default pivot floor (2^-960). */

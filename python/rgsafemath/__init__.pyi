@@ -473,6 +473,23 @@ def exact_dot(x: ArrayLike, y: ArrayLike) -> float:
 def exact_dot3(a: ArrayLike, b: ArrayLike, c: ArrayLike) -> float:
     """Exact 3-factor dot product of ``a``, ``b``, and ``c``, rounded once to the nearest number."""
 
+def entropy_bits_certified(weights: ArrayLike, miller_madow: bool = False) -> float:
+    """Rank-invariant certified Shannon entropy in bits, with optional Miller-Madow correction."""
+
+def pebay_cov_stats(
+    x: ArrayLike, y: ArrayLike
+) -> tuple[int, float, float, float, float, float, float]:
+    """Cancellation-free two-pass Pebay covariance and Pearson correlation of ``x`` and ``y``."""
+
+def lag1_autocorr_certified(xs: ArrayLike) -> float:
+    """Certified lag-1 autocorrelation computed via cancellation-free Pebay covariance."""
+
+def brier_score_certified(probs: ArrayLike, outcomes: ArrayLike) -> float:
+    """Rank-invariant certified Brier score ``sum((p - y)**2) / n``."""
+
+def log_loss_certified(probs: ArrayLike, outcomes: ArrayLike, eps: float = 1e-15) -> float:
+    """Rank-invariant certified binary log-loss with optional probability clipping."""
+
 def exact_sum(values: ArrayLike) -> float:
     """Exact sum of ``values``, rounded once to the nearest number."""
 
@@ -857,6 +874,7 @@ __all__ = [
     "blue_norm2",
     "blue_norm2_rows",
     "blue_norm2_tuned",
+    "brier_score_certified",
     "cbrt_certified",
     "centered_crt_gemm_i64",
     "chan_merge",
@@ -883,6 +901,7 @@ __all__ = [
     "dot_bf16",
     "dot_f16",
     "dot_k",
+    "entropy_bits_certified",
     "erf_certified",
     "erf_certified_slice",
     "erf_certified_slice_parallel",
@@ -924,6 +943,7 @@ __all__ = [
     "hypot_certified",
     "kahan_triangle_area",
     "l1_distance_certified",
+    "lag1_autocorr_certified",
     "lambert_w0_certified",
     "lambert_wm1_certified",
     "ldexp_f64",
@@ -938,6 +958,7 @@ __all__ = [
     "log1mexp",
     "log2_certified",
     "log_add_exp_certified",
+    "log_loss_certified",
     "log_sinh_positive",
     "log_sum_exp_certified",
     "lp_distance_certified",
@@ -947,6 +968,7 @@ __all__ = [
     "one_minus_sum",
     "ozaki2_dot",
     "ozaki2_gemm",
+    "pebay_cov_stats",
     "phi1_certified",
     "phi1_certified_slice",
     "phi2_certified",

@@ -310,6 +310,93 @@ pub fn weighted_welford_stats(
     ))
 }
 
+/// Rank-invariant certified Shannon entropy in bits, with optional Miller-Madow correction.
+///
+/// >>> rgsafemath.entropy_bits_certified([1.0, 1.0, 1.0, 1.0])
+/// 2.0
+#[pyfunction]
+#[pyo3(signature = (weights, miller_madow=false))]
+pub fn entropy_bits_certified(weights: &Bound<'_, PyAny>, miller_madow: bool) -> PyResult<f64> {
+    Ok(reduce(reals(weights, "weights")?, 32, |ws| {
+        rgsafemath_core::entropy_bits_certified(ws, miller_madow)
+    }))
+}
+
+/// Cancellation-free two-pass Pebay covariance and Pearson correlation of ``x`` and ``y``.
+///
+/// Returns ``(count, mean_x, mean_y, m2_x, m2_y, c_xy, pearson_r)``.
+///
+/// >>> rgsafemath.pebay_cov_stats([1.0, 2.0, 3.0], [2.0, 4.0, 6.0])
+/// (3, 2.0, 4.0, 2.0, 8.0, 4.0, 1.0)
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn pebay_cov_stats(
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+) -> PyResult<(u64, f64, f64, f64, f64, f64, f64)> {
+    let st = reduce_reals(x, y, 32, rgsafemath_core::pebay_cov_stats)?;
+    Ok((
+        st.count,
+        st.mean_x,
+        st.mean_y,
+        st.m2_x,
+        st.m2_y,
+        st.c_xy,
+        st.pearson_r(),
+    ))
+}
+
+/// Certified lag-1 autocorrelation computed via cancellation-free Pebay covariance.
+///
+/// >>> rgsafemath.lag1_autocorr_certified([1.0, -1.0, 1.0, -1.0])
+/// -1.0
+#[pyfunction]
+pub fn lag1_autocorr_certified(xs: &Bound<'_, PyAny>) -> PyResult<f64> {
+    Ok(reduce(
+        reals(xs, "xs")?,
+        32,
+        rgsafemath_core::lag1_autocorr_certified,
+    ))
+}
+
+/// Rank-invariant certified Brier score ``sum((p - y)**2) / n``.
+///
+/// >>> rgsafemath.brier_score_certified([0.0, 1.0], [0.0, 1.0])
+/// 0.0
+#[pyfunction]
+pub fn brier_score_certified(
+    probs: &Bound<'_, PyAny>,
+    outcomes: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    reduce_pairs(
+        reals(probs, "probs")?,
+        reals(outcomes, "outcomes")?,
+        "probs and outcomes",
+        16,
+        rgsafemath_core::brier_score_certified,
+    )
+}
+
+/// Rank-invariant certified binary log-loss with optional probability clipping.
+///
+/// >>> rgsafemath.log_loss_certified([0.0, 1.0], [0.0, 1.0], eps=0.0)
+/// 0.0
+#[pyfunction]
+#[pyo3(signature = (probs, outcomes, eps=1e-15))]
+pub fn log_loss_certified(
+    probs: &Bound<'_, PyAny>,
+    outcomes: &Bound<'_, PyAny>,
+    eps: f64,
+) -> PyResult<f64> {
+    reduce_pairs(
+        reals(probs, "probs")?,
+        reals(outcomes, "outcomes")?,
+        "probs and outcomes",
+        32,
+        |ps, ys| rgsafemath_core::log_loss_certified(ps, ys, eps),
+    )
+}
+
 /// Certified Flyvbjerg-Petersen blocking plateau estimate for the time series ``xs``.
 ///
 /// Returns ``(block_size, n_blocks, mean, variance, se, se_uncertainty)``.

@@ -533,12 +533,18 @@ impl Job for Products<'_> {
         while at < x.len() {
             // The last eight products can come a second time.
             let i = at.min(x.len() - 8);
-            let (x, y) = (x[i..].first_chunk(), y[i..].first_chunk());
-            let (h, l) = E::load(x.unwrap()).two_prod(E::load(y.unwrap()));
-            let high = high[i..].first_chunk_mut().unwrap();
-            h.store(high);
-            l.store(low[i..].first_chunk_mut().unwrap());
-            for &h in &*high {
+            let (Some(xc), Some(yc), Some(hc), Some(lc)) = (
+                x[i..].first_chunk(),
+                y[i..].first_chunk(),
+                high[i..].first_chunk_mut(),
+                low[i..].first_chunk_mut(),
+            ) else {
+                break;
+            };
+            let (h, l) = E::load(xc).two_prod(E::load(yc));
+            h.store(hc);
+            l.store(lc);
+            for &h in &*hc {
                 exact &= is_sum_of_two(h);
             }
             at += 8;
@@ -725,7 +731,7 @@ mod tests {
             // The largest ones.
             5 => f64::from_bits((2044 + bits.next() % 3) << 52 | bits.next() & !vectors::FIELD),
             // Zeros of both signs, and few other numbers.
-            6 if bits.next() % 8 > 0 => f64::from_bits(bits.next() & SIGN),
+            6 if !bits.next().is_multiple_of(8) => f64::from_bits(bits.next() & SIGN),
             // The largest numbers come last.
             7 => bits.number(1) * two(i / 16),
             // Sums that lie half way between two numbers.
@@ -885,9 +891,10 @@ mod tests {
             let mut acc = ReproAcc::new();
             let mut parts = Vec::new();
             let from = bits.next() as usize % 63;
-            for k in from..(from + 1 + round % 20).min(63) {
+            let to = (from + 1 + round % 20).min(63);
+            for (k, slot) in acc.bins.iter_mut().enumerate().take(to).skip(from) {
                 let limb = bits.next() as i64 >> (1 + bits.next() % 62);
-                acc.bins[k] = limb;
+                *slot = limb;
                 for (shift, part) in [(0, limb & 0xffff_ffff), (32, limb >> 32)] {
                     let exponent = 32 * k as i32 + shift + MIN_EXP;
                     parts.push(crate::siam::ldexp_f64(part as f64, exponent));

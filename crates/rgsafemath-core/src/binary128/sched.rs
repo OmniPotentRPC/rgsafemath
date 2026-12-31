@@ -85,39 +85,9 @@ fn each<T: Send>(parts: &mut [T], work: impl Fn(&mut T) + Sync) {
 /// Below this share the calling thread walks the same ranges.
 const REDUCTION_SHARE: usize = 4096;
 
-/// Elements each worker of an elementwise slice owns before the pool is woken.
-/// Below this share the calling thread keeps the slice.
-/// Four workers through 16384 elements were slower than that caller.
-const SLICE_SHARE: usize = 32768;
-
-/// Square root is heavy enough that four workers pay off at 16384 elements.
-/// 512 elements stay on the caller: four workers lose to one thread there.
-const SQRT_SHARE: usize = 4096;
-
 /// `share == 0` selects `fallback`. Any other value is the caller's floor.
 fn share_floor(share: u32, fallback: usize) -> usize {
     if share == 0 { fallback } else { share as usize }
-}
-
-/// Thread request for an elementwise slice.
-/// A short slice returns one so the caller does not wake the pool.
-pub(super) fn element_threads(n: usize, requested: u32, share: u32) -> u32 {
-    split_threads(n, requested, share, SLICE_SHARE)
-}
-
-/// Square-root request. The built-in floor is lower than the other slices.
-pub(super) fn sqrt_threads(n: usize, requested: u32, share: u32) -> u32 {
-    split_threads(n, requested, share, SQRT_SHARE)
-}
-
-fn split_threads(n: usize, requested: u32, share: u32, fallback: usize) -> u32 {
-    let threads = thread_count(requested, n);
-    let floor = share_floor(share, fallback);
-    if threads <= 1 || n < threads.saturating_mul(floor) {
-        1
-    } else {
-        requested
-    }
 }
 
 /// Run `f` on each range. Several threads use the pool, so the split is the

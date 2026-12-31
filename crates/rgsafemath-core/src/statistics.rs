@@ -100,7 +100,7 @@ use crate::elem::{
     scale_pow2_exact_or_ro,
 };
 use crate::lanes::packed::{Eight, Job, dispatch};
-use crate::lanes::{Lanes, fast_two_sum, two_sum};
+use crate::lanes::{fast_two_sum, two_sum};
 use crate::siam::sqrt_f64;
 use crate::special::{
     INV_SQRT_PI_HI, abs_sinpi_dd, dd_add, dd_div, dd_mul, dd_sqrt, erf_ratio_dd, erfcx_pos_dd,

@@ -94,7 +94,7 @@ const PART: usize = 1024;
 
 /// `ns` is the time in nanoseconds that one number is expected to take.
 fn map<O: Operation<N>, const N: usize>(
-    operation: O,
+    _operation: O,
     ns: f64,
     inputs: [&[Binary128]; N],
     out: &mut [Binary128],
@@ -108,7 +108,7 @@ fn map<O: Operation<N>, const N: usize>(
     let row = |_: &mut (), i: usize, out: &mut [Binary128]| {
         let end = i * PART + out.len();
         isa.run(Map {
-            operation,
+            _operation: core::marker::PhantomData::<O>,
             inputs: inputs.map(|input| &input[i * PART..end]),
             out,
             mode: RoundMode::of(opts.arith),

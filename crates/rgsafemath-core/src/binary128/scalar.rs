@@ -646,7 +646,7 @@ mod tests {
             RoundMode::NearestEven => {
                 let low = compare(x, negated(power(down)));
                 let high = compare(x, power(up));
-                if x.lo % 2 == 0 {
+                if x.lo.is_multiple_of(2) {
                     low.is_ge() && high.is_le()
                 } else {
                     low.is_gt() && high.is_lt()

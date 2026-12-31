@@ -23,29 +23,20 @@ mod convert;
 #[cfg(target_arch = "x86_64")]
 mod dot_x86;
 mod elem;
-// Only the x86_64 and aarch64 slice kernels add finite normals this way.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-mod fast;
 pub mod interval;
-#[cfg(target_arch = "x86_64")]
-mod lane;
 mod reduce;
 #[cfg(test)]
 mod reference;
 mod round;
 mod scalar;
 mod sched;
-#[cfg(target_arch = "x86_64")]
-mod simd_mul;
-#[cfg(target_arch = "aarch64")]
-mod simd_neon;
-#[cfg(target_arch = "x86_64")]
-mod simd_x86;
 mod sqrt_td;
 mod text;
 mod u256;
+#[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
 mod vector;
 mod wide;
+#[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), allow(dead_code))]
 mod words;
 
 use scalar::RoundMode::NearestEven;

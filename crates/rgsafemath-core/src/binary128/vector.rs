@@ -26,7 +26,7 @@ pub(super) trait Operation<const N: usize>: Copy + Sync {
 
 /// `out[i]` becomes the result for the numbers `inputs[..][i]`.
 pub(super) struct Map<'a, O, const N: usize> {
-    pub(super) operation: O,
+    pub(super) _operation: core::marker::PhantomData<O>,
     pub(super) inputs: [&'a [Binary128]; N],
     pub(super) out: &'a mut [Binary128],
     pub(super) mode: RoundMode,
@@ -566,7 +566,7 @@ mod tests {
     }
 
     /// All kinds of vectors give the bits of the scalar function. `which` are the operands.
-    fn check<O: Operation<N>, const N: usize>(operation: O, which: [usize; N]) {
+    fn check<O: Operation<N>, const N: usize>(_operation: O, which: [usize; N]) {
         let mut numbers = Numbers(Bits(5));
         for _ in 0..cases(20_000) {
             let len = numbers.below(30) as usize;
@@ -577,7 +577,7 @@ mod tests {
                 for isa in Isa::all() {
                     let mut out = vec![Binary128::TWO; len + 4];
                     isa.run(Map {
-                        operation,
+                        _operation: core::marker::PhantomData::<O>,
                         inputs: inputs.each_ref().map(|input| &input[..]),
                         out: &mut out[offset..][..len],
                         mode,
@@ -611,7 +611,7 @@ mod tests {
         for isa in Isa::all() {
             let mut out = [Binary128::ONE; 8];
             isa.run(Map {
-                operation: Fma,
+                _operation: core::marker::PhantomData::<Fma>,
                 inputs: [&[a; 8], &[a; 8], &[c; 8]],
                 out: &mut out,
                 mode: RoundMode::NearestEven,
@@ -622,7 +622,7 @@ mod tests {
     }
 
     /// Counts the lanes in which the vector kernels are right.
-    struct Right<O, const N: usize>(O, [Vec<Binary128>; N]);
+    struct Right<O, const N: usize>(core::marker::PhantomData<O>, [Vec<Binary128>; N]);
 
     impl<O: Operation<N>, const N: usize> Job for Right<O, N> {
         type Out = usize;
@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn ordinary_numbers_do_not_need_the_scalar_functions() {
-        fn check<O: Operation<N>, const N: usize>(operation: O) {
+        fn check<O: Operation<N>, const N: usize>(_operation: O) {
             const COUNT: usize = 1 << 12;
             let mut bits = Bits(6);
             let mut number = || {
@@ -663,7 +663,7 @@ mod tests {
                 }
             }
             for isa in Isa::all() {
-                let right = isa.run(Right(operation, inputs.clone()));
+                let right = isa.run(Right(core::marker::PhantomData::<O>, inputs.clone()));
                 assert!(COUNT - right <= COUNT / 1000, "{right} {isa:?}");
             }
         }

@@ -318,7 +318,11 @@ mod tests {
     /// A parameter below 12. Every second one is small.
     fn parameter(bits: &mut Bits, i: u32) -> f64 {
         let u = uniform(bits);
-        12.0 * if i % 2 == 0 { u } else { u * u * u * u * u * u }
+        12.0 * if i.is_multiple_of(2) {
+            u
+        } else {
+            u * u * u * u * u * u
+        }
     }
 
     /// `x` or `b x`, up to a little above the mean.

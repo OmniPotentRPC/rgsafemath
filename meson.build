@@ -19,6 +19,9 @@ rgsafemath_exact_header = files('include/rgsafemath_exact.hpp')
 rgsafemath_scalar_headers = rgsafemath_scalar_header + files(
   'include/rgsafemath_log.hpp',
   'include/rgsafemath_geometry.hpp',
+  'include/rgsafemath_lanes.hpp',
+  'include/rgsafemath_lanes_body.hpp',
+  'include/rgsafemath_lanes_each.hpp',
 ) + rgsafemath_exact_header + rgsafemath_exp_header
 rgsafemath_scalar_dep = declare_dependency(
   include_directories: rgsafemath_scalar_inc,
@@ -44,13 +47,26 @@ if get_option('build_tests')
     test('scalar_' + fn, scalar_test)
   endforeach
   if meson.get_compiler('cpp').get_id() in ['gcc', 'clang']
-    geometry_test = executable(
-      'geometry_test',
-      files('tests/geometry_test.cpp'),
-      cpp_args: ['-O3', '-ffp-contract=fast'],
-      dependencies: rgsafemath_scalar_dep,
-    )
-    test('geometry', geometry_test)
+    header_tests = {
+      'geometry': [],
+      'lanes': [],
+      'lanes_each': [],
+      'lanes_one': ['-DRGSAFEMATH_LANES_SCALAR'],
+    }
+    if host_machine.cpu_family() == 'x86_64'
+      # With this instruction the compiler can fuse a product into the sum after it.
+      header_tests += {'lanes_one_fma': ['-DRGSAFEMATH_LANES_SCALAR', '-mfma']}
+    endif
+    foreach name, args : header_tests
+      header_test = executable(
+        name + '_test',
+        files('tests/' + (name.startswith('lanes_one') ? 'lanes' : name) + '_test.cpp'),
+        cpp_args: ['-O3', '-ffp-contract=fast'] + args,
+        include_directories: include_directories('tests'),
+        dependencies: rgsafemath_scalar_dep,
+      )
+      test(name, header_test)
+    endforeach
     # Compile arguments only. Linking with the flag flushes subnormals.
     foreach name, flag : {'strict': [], 'fast': '-ffast-math', 'unsafe': '-funsafe-math-optimizations'}
       fast_math_test = executable(

@@ -20,6 +20,10 @@ All notable changes to `rgsafemath` will be documented in this file.
   They are `dot_fixed`, `sum_plain`, `dot_plain` and `hermitian_plain`.
 - The header `rgsafemath_geometry.hpp` has vectors, cells and small matrices.
   It works on the host and in offload code.
+- The header `rgsafemath_lanes.hpp` has loops over many points.
+  They give distances, wraps, boxes, bins and sort orders.
+  Each call takes the widest instructions of the processor.
+  The results have the same bits at every width.
 
 ### Fixed
 - `frame_kabsch_rotation` is accurate when its two largest eigenvalues are close.

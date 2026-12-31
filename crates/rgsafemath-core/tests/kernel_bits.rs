@@ -1170,7 +1170,7 @@ fn frame_kernels_return_the_recorded_bits() {
         ("frame_exact_kinetic", 0xd008_171a_0896_539e),
         ("frame_rmsd", 0x5ca4_f8db_4f9b_f4e2),
         ("frame_exact_sqdist", 0x6f11_14d9_3a66_5b29),
-        ("frame_kabsch_rotation", 0x5b86_cb15_4792_b581),
+        ("frame_kabsch_rotation", 0x1c87_dea4_c776_437f),
         ("frame_singular_values", 0x4b99_f7e3_da46_4833),
         ("frame_rotate", 0xb3d1_1ce1_67da_b43e),
     ];

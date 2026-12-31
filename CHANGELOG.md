@@ -12,6 +12,13 @@ All notable changes to `rgsafemath` will be documented in this file.
   Exponents: `ldexp_inline` and `frexp_exponent_inline`.
   They return the same values without a call.
 
+### Fixed
+- `frame_kabsch_rotation` is accurate when its two largest eigenvalues are close.
+  A mirror image and a line of points have such a pair.
+  The eigenvalue of a mirror image was off by up to 1 percent.
+  Most fits take less time than before, also those of mirror images.
+  The last bits of the rotation change.
+
 ### Changed
 - `sincospi_certified_slice` takes vector instructions from two numbers on.
 - `atan2_certified` and its slice divide less often, with the same bits.

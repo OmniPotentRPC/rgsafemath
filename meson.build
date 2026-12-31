@@ -1,7 +1,7 @@
 project(
   'rgsafemath',
   'c', 'cpp',
-  version: '0.25.0',
+  version: '0.26.0',
   license: 'MIT',
   meson_version: '>=1.1.0',
   default_options: [
@@ -305,6 +305,15 @@ if get_option('build_tests')
     dependencies: [rgsafemath_dep],
   )
   test('rounded_solve', rounded_solve_test)
+  if host_machine.cpu_family() == 'x86_64' and cpp.get_id() in ['gcc', 'clang']
+    rounded_solve_fma_test = executable(
+      'rounded_solve_fma_test',
+      files('tests/rounded_solve_test.cpp'),
+      cpp_args: ['-O3', '-ffp-contract=fast', '-mfma', '-mtune=haswell'],
+      dependencies: [rgsafemath_dep],
+    )
+    test('rounded_solve_fma', rounded_solve_fma_test)
+  endif
 
   rounded_eigen_test = executable(
     'rounded_eigen_test',
@@ -399,7 +408,14 @@ if get_option('build_tests')
     endforeach
   endif
 
-  ucx_dep = dependency('ucx', version: '>=1.10', required: get_option('with_ucx'))
+  # UCX public headers expand signed/unsigned ternary macros.
+  # Keep -Werror on our code when the dependency lives in a prefix.
+  ucx_dep = dependency(
+    'ucx',
+    version: '>=1.10',
+    required: get_option('with_ucx'),
+    include_type: 'system',
+  )
   if ucx_dep.found()
     ucx_test = executable(
       'ucx_collectives_test',

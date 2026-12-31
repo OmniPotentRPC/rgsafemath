@@ -1133,6 +1133,11 @@ The weight and prediction vectors are empty in that case.
 These guarantees refer to the supplied matrix, observations and query rows.
 A different kernel evaluation can change all three.
 
+When only query predictions are needed,
+=refine_queries(rhs, rows, limit, solve)= uses the same verified eigenvalue lower bound with the adaptive compensated-to-exact residual ledger and \(L_2\)
+query norm bounds, returning a =CertifiedQueries= trace with
+=exact_first= and =escalated_exact= indicators.
+
 ** What a matching result establishes
 
 =rgsm::q112::rounded_bits= rounds the recovered integer times the specified

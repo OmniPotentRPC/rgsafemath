@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(rgsafemath VERSION 0.25.0 LANGUAGES C CXX)
+project(rgsafemath VERSION 0.26.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -252,6 +252,13 @@ if(RGSAFEMATH_BUILD_TESTS)
       target_link_libraries(inline_fma_test PRIVATE rgsafemath::rgsafemath)
       add_test(NAME inline_fma_test COMMAND inline_fma_test)
       set_tests_properties(inline_fma_test PROPERTIES SKIP_RETURN_CODE 77)
+
+      add_executable(rounded_solve_fma_test tests/rounded_solve_test.cpp)
+      target_compile_features(rounded_solve_fma_test PRIVATE cxx_std_20)
+      target_compile_options(rounded_solve_fma_test PRIVATE -O3 -mfma -mtune=haswell
+        -ffp-contract=fast)
+      target_link_libraries(rounded_solve_fma_test PRIVATE rgsafemath::rgsafemath)
+      add_test(NAME rounded_solve_fma_test COMMAND rounded_solve_fma_test)
     endif()
     add_executable(rounded_fast_math_test tests/rounded_fast_math_test.cpp)
     target_compile_features(rounded_fast_math_test PRIVATE cxx_std_20)

@@ -786,6 +786,12 @@ int32_t rgsafemath_spd_factor_border_packed_tail(
     size_t b, size_t *out_column, double *out_value);
 int32_t rgsafemath_proves_positive_definite_packed(
     const double *a_packed, size_t n, double shift, int32_t *out);
+/* Writes 1 when A - diag(floor) is proved strictly positive definite (A > diag(floor)).
+ * 0 is no statement. */
+int32_t rgsafemath_proves_noise_floor(
+    const double *a, size_t n, int32_t order, const double *floor, int32_t *out);
+int32_t rgsafemath_proves_noise_floor_packed(
+    const double *a_packed, size_t n, const double *floor, int32_t *out);
 /* trans: 0 solves L x = b, 1 solves L^T x = b. x may alias b; lower_packed must not overlap x. */
 int32_t rgsafemath_packed_trsm_dot2(
     uint32_t trans, const double *lower_packed, size_t n,

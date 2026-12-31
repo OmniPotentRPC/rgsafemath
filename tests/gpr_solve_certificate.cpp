@@ -101,6 +101,50 @@ void invalid() {
   });
   rejects<Bad>(
       [&] { a.refine({1}, {}, 1, [](const Vec &) { return Vec{}; }); });
+  rejects<Bad>([&] { a.refine_queries({1}, {}, 1, id); });
+  rejects<Bad>([&] { a.refine_queries({1}, {1}, 0, id); });
+  rejects<Bad>([&] { a.refine_queries({1}, {nan_value}, 1, id); });
+}
+
+void adaptive_queries() {
+  // Exact fractions: 3 w = rhs, queries [1, 3, 5, -7] match exact rounded words.
+  VerifiedSystem a(1, {3}, {1}, 1);
+  for (int m = 1; m <= 64; ++m) {
+    for (int sign : {-1, 1}) {
+      const double rhs = sign * m;
+      auto solve = [](const Vec &r) { return Vec{r[0] / 3}; };
+      auto v = a.refine_queries({rhs}, {1, 3, 5, -7}, 4, solve);
+      check(v.certified());
+      check(v.predictions == Vec{rhs / 3, rhs, 5 * rhs / 3, -7 * rhs / 3});
+    }
+  }
+
+  // Coupled 2x2 with coarse initial error and stalled solver refusal.
+  VerifiedSystem c(2, {3, 1, 1, 3}, {1, 1, nan_value, 0}, 1);
+  int i = 0;
+  auto solve = [&](const Vec &r) {
+    if (!i++) {
+      return Vec{0.375 + 0x1p-54, -0.125};
+    }
+    return Vec{(3 * r[0] - r[1]) / 8, (3 * r[1] - r[0]) / 8};
+  };
+  auto q = c.refine_queries({1, 0}, {1, 1, 3, -1, 3, 1}, 4, solve);
+  check(q.certified() && q.predictions == Vec{0.25, 1.25, 1});
+
+  auto no =
+      c.refine_queries({1, 0}, {1, 0}, 4, [](const Vec &) { return Vec{0, 0}; });
+  check(!no.certified() && no.predictions.empty() && no.steps.size() == 4);
+
+  // Wrong rounding mode returns uncertified without throwing.
+  std::fesetround(FE_UPWARD);
+  auto bad_env = c.refine_queries({1, 0}, {1, 1}, 2, solve);
+  std::fesetround(FE_TONEAREST);
+  check(!bad_env.certified() && bad_env.predictions.empty());
+
+  // Subnormal residual below denorm_min/2 must not certify false query word.
+  VerifiedSystem b(1, {1.5}, {0.75}, 0);
+  auto sub = b.refine_queries({tiny}, {1.5}, 1, [](const Vec &v) { return v; });
+  check(!sub.certified() && sub.predictions.empty());
 }
 } // namespace
 
@@ -109,5 +153,6 @@ int main() {
   coupled();
   endpoints();
   invalid();
-  std::puts("Checked coupled solves, subnormal endpoints and rejection paths.");
+  adaptive_queries();
+  std::puts("Checked coupled solves, adaptive queries, subnormal endpoints and rejection paths.");
 }

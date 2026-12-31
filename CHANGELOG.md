@@ -4,6 +4,8 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-31
+
 ### Added
 - `rgsafemath-algo` adds dense linear assignment.
   `solve_assignment` takes square and rectangular costs.
@@ -49,6 +51,13 @@ All notable changes to `rgsafemath` will be documented in this file.
   They give distances, wraps, boxes, bins and sort orders.
   Each call takes the widest instructions of the processor.
   The results have the same bits at every width.
+- `proves_noise_floor` and `proves_noise_floor_packed` prove a diagonal floor.
+  They check `A - diag(d) > 0` in Rust, C11, and C++20.
+- `rgsafemath_solve.hpp` adds `compensated_spd_residual_cm`.
+  It also adds `rounded_spd_queries_cm` and `rounded_spd_queries_diag_cm`.
+  `certify_spd_queries_dual_cm` certifies signed dual-residual contraction.
+  Each rounds `q_j^T A^-1 b` to nearest binary64 under a noise floor.
+  `VerifiedSystem::refine_queries` exposes the query ledger in `gpu_ozaki`.
 
 ### Fixed
 - `frame_kabsch_rotation` is accurate when its two largest eigenvalues are close.

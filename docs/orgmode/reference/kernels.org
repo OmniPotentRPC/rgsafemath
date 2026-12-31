@@ -1178,6 +1178,44 @@ The reported device medians include transfers and synchronization.
 Factorization is timed separately and each checked solve includes all POTRS
 calls.
 
+** Adaptive correctly-rounded linear queries
+
+When only linear predictions \(q_j^\top A^{-1} b\) (such as GP posterior mean
+and gradient predictions) need correct binary64 rounding,
+=rounded_spd_queries_cm= and =rounded_spd_queries_diag_cm= avoid certifying
+every weight component.
+Both retain the exact sum of trial query contributions in =ExactAccumulator<2>=
+and bound the query error with the \(L_2\) Cauchy-Schwarz inequality using
+either a verified scalar floor \(A \succeq g I > 0\) or a heterogeneous positive
+diagonal floor \(A \succeq \operatorname{diag}(d) > 0\) (verified via
+=proves_positive_definite= or =proves_noise_floor= when =options.verify_floor=
+is true).
+
+The refinement ledger begins with =compensated_spd_residual_cm=, a twofold
+compensated residual \(r = b - A x \approx h + l \pm \mathrm{rad}\) with
+contraction-safe outward componentwise error radii for orders up to \(2^{20}\).
+Because componentwise rounding bars never decrease under cheap updates, the
+parameter-free impossibility test detects when twice the resulting minimum
+possible radius exceeds the rounding-cell width of any undecided query.
+When triggered on pass 0, only the initial residual is recomputed with
+=ExactAccumulator<2>= before continuing cheap updates from the reduced residual
+scale; if a later pass stalls or overflows, the ledger escalates to exact
+incremental residual accumulation for the remaining passes.
+
+=certify_spd_queries_dual_cm= certifies one-shot primal and dual solves
+\(x \approx A^{-1} b\), \(Z \approx A^{-1} Q\) via the sharp signed contraction
+interval
+\[
+s_j^\top A^{-1} r \in
+\left[\frac{r^\top s_j - \|r\|_2 \|s_j\|_2}{2 g},\;
+      \frac{r^\top s_j + \|r\|_2 \|s_j\|_2}{2 g}\right],
+\]
+which has half the width of ordinary symmetric Cauchy-Schwarz and preserves the
+sign of \(r^\top s_j\).
+For one-off right-hand sides, =rounded_spd_queries_cm= is faster because it
+avoids forming the \(k\) dual solves and dual residuals; dual certification
+amortizes only when \((A, Q, Z)\) is reused across many right-hand sides.
+
 * Correct rounding of simple symmetric eigenpairs
 
 A host, cuSOLVER or rocSOLVER routine supplies a full basis and ascending

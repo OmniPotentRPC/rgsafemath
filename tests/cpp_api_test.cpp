@@ -1230,6 +1230,13 @@ int main() {
         pf2.border_packed_tail(a3_packed + 1, 2);
         CHECK(pf2.lower_packed() == lp);
         CHECK(rgsafemath::proves_positive_definite_packed(a3_packed, 3));
+        const double floor3_ok[3] = {1.0, 1.0, 1.0};
+        const double floor3_bad[3] = {1.0, 1.0, 12.0};
+        const double a3_dense[9] = {4.0, 2.0, -2.0, 2.0, 5.0, 1.0, -2.0, 1.0, 11.0};
+        CHECK(rgsafemath::proves_noise_floor(a3_dense, 3, SpdFactor::col_major, floor3_ok));
+        CHECK(!rgsafemath::proves_noise_floor(a3_dense, 3, SpdFactor::col_major, floor3_bad));
+        CHECK(rgsafemath::proves_noise_floor_packed(a3_packed, 3, floor3_ok));
+        CHECK(!rgsafemath::proves_noise_floor_packed(a3_packed, 3, floor3_bad));
         double rhs3[3] = {2.0, 6.0, 10.0};
         double ref3[3];
         pf.solve(rhs3, ref3);

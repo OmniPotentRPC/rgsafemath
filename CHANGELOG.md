@@ -18,6 +18,8 @@ All notable changes to `rgsafemath` will be documented in this file.
   `split_inline` splits a repeated factor once.
   Four plain sums have a fixed order.
   They are `dot_fixed`, `sum_plain`, `dot_plain` and `hermitian_plain`.
+- The header `rgsafemath_geometry.hpp` has vectors, cells and small matrices.
+  It works on the host and in offload code.
 
 ### Fixed
 - `frame_kabsch_rotation` is accurate when its two largest eigenvalues are close.

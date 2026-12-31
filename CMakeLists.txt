@@ -30,6 +30,7 @@ else()
 endif()
 if(PROJECT_IS_TOP_LEVEL OR NOT RGSAFEMATH_SCALAR_ONLY)
   install(FILES include/rgsafemath_exp.h include/rgsafemath_scalar.hpp include/rgsafemath_log.hpp include/rgsafemath_exact.hpp
+                include/rgsafemath_geometry.hpp
           DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
   set(config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/rgsafemath")
   install(TARGETS rgsafemath_scalar EXPORT rgsafemathTargets)
@@ -59,6 +60,10 @@ if(RGSAFEMATH_BUILD_TESTS)
     add_test(NAME ${target} COMMAND ${target})
   endforeach()
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(geometry_test tests/geometry_test.cpp)
+    target_link_libraries(geometry_test PRIVATE rgsafemath::scalar)
+    target_compile_options(geometry_test PRIVATE -Wall -Wextra -Werror -O3 -ffp-contract=fast)
+    add_test(NAME geometry_test COMMAND geometry_test)
     # Compile options only. Linking with the flag flushes subnormals.
     foreach(math strict fast unsafe)
       set(target scalar_${math}_math_test)

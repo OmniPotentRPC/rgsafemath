@@ -16,7 +16,10 @@ rgsafemath_scalar_inc = include_directories('include')
 rgsafemath_scalar_header = files('include/rgsafemath_scalar.hpp')
 rgsafemath_exp_header = files('include/rgsafemath_exp.h')
 rgsafemath_exact_header = files('include/rgsafemath_exact.hpp')
-rgsafemath_scalar_headers = rgsafemath_scalar_header + files('include/rgsafemath_log.hpp') + rgsafemath_exact_header + rgsafemath_exp_header
+rgsafemath_scalar_headers = rgsafemath_scalar_header + files(
+  'include/rgsafemath_log.hpp',
+  'include/rgsafemath_geometry.hpp',
+) + rgsafemath_exact_header + rgsafemath_exp_header
 rgsafemath_scalar_dep = declare_dependency(
   include_directories: rgsafemath_scalar_inc,
   version: meson.project_version(),
@@ -41,6 +44,13 @@ if get_option('build_tests')
     test('scalar_' + fn, scalar_test)
   endforeach
   if meson.get_compiler('cpp').get_id() in ['gcc', 'clang']
+    geometry_test = executable(
+      'geometry_test',
+      files('tests/geometry_test.cpp'),
+      cpp_args: ['-O3', '-ffp-contract=fast'],
+      dependencies: rgsafemath_scalar_dep,
+    )
+    test('geometry', geometry_test)
     # Compile arguments only. Linking with the flag flushes subnormals.
     foreach name, flag : {'strict': [], 'fast': '-ffast-math', 'unsafe': '-funsafe-math-optimizations'}
       fast_math_test = executable(

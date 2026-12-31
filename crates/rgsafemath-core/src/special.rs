@@ -541,7 +541,7 @@ fn round_gaussian<L: Lanes>(hi: L, lo: L, radius: L, refine: impl FnOnce() -> L)
 }
 
 /// For |x| <= 1/2 the first omitted term in erf(x) / x is below 1.1e-32.
-#[inline(never)]
+#[inline(always)]
 fn erf_series<L: Lanes>(x: L) -> (L, L) {
     let zero = L::splat(0.0);
     let one = (L::splat(1.0), zero);
@@ -588,7 +588,7 @@ pub(crate) fn exp_minus_dd((h, l): (f64, f64)) -> ((f64, f64), i32) {
 
 /// exp(-x^2) times erfcx(x). Keep the scaling word for the final
 /// round-to-odd step when the result can be subnormal.
-#[inline(never)]
+#[inline(always)]
 fn erfc_close<L: Lanes + TableLanes>(x: L) -> ((L, L), L) {
     let (t, den) = mobius(x);
     let (p, q) = quotient_parts(&erfcx_fine::P, &erfcx_fine::Q, t);

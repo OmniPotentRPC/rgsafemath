@@ -4,7 +4,7 @@
 //! One kernel body for a single binary64 and for SIMD vectors of them.
 //!
 //! A kernel written over [`Lanes`] compiles to the scalar function and to its AVX2,
-//! AVX-512F, and WebAssembly simd128 slices. Every lane goes through the same
+//! AVX-512F, AArch64 NEON, and WebAssembly simd128 slices. Every lane goes through the same
 //! IEEE-754 operations in the same order, so a slice returns the bits of the scalar
 //! function.
 //!
@@ -487,12 +487,12 @@ where
     D: Kernel<1>,
 {
     assert!(xs.len() == out.len(), "slice lengths differ");
-    if xs.len() < 4 {
-        map_scalar::<D, 1>(xs, &mut [out], 0..xs.len());
-        return;
-    }
     #[cfg(all(feature = "std", target_arch = "x86_64"))]
     {
+        if xs.len() < 4 {
+            map_scalar::<D, 1>(xs, &mut [out], 0..xs.len());
+            return;
+        }
         if xs.len() >= 8 && std::is_x86_feature_detected!("avx512f") {
             // Safety: the CPU has AVX-512F, and the slices have one length.
             unsafe { x86::map_switch_avx512::<A, B, C, D>(xs, out) };
@@ -503,6 +503,12 @@ where
             unsafe { x86::map_switch_avx2::<A, B, C, D>(xs, out) };
             return;
         }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 2 {
+        // Safety: this binary was compiled with NEON, and the slices have one length.
+        unsafe { neon::map_switch_neon::<A, B, C, D>(xs, out) };
+        return;
     }
     map_scalar::<D, 1>(xs, &mut [out], 0..xs.len());
 }
@@ -583,6 +589,11 @@ pub(crate) fn map_slice<F: Kernel<OUT>, const OUT: usize>(xs: &[f64], mut outs: 
             return unsafe { x86::map_slice_avx2::<F, OUT>(xs, &mut outs) };
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if xs.len() >= 2 {
+        // Safety: this binary was compiled with NEON, and the slices have one length.
+        return unsafe { neon::map_slice_neon::<F, OUT>(xs, &mut outs) };
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if xs.len() >= 2 && crate::wasm_select::on(crate::wasm_select::ELEM) {
         // Safety: this binary was compiled with simd128, and the slices have one length.
@@ -632,6 +643,12 @@ pub(crate) fn map_slice_inplace<F: Kernel<1>>(buf: &mut [f64]) {
             return;
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if buf.len() >= 2 {
+        // Safety: this binary was compiled with NEON.
+        unsafe { neon::map_inplace_neon::<F>(buf) };
+        return;
+    }
     let mut i = 0;
     while i < buf.len() {
         buf[i] = F::scalar(buf[i])[0];
@@ -654,15 +671,28 @@ fn map_scalar<F: Kernel<OUT>, const OUT: usize>(
 
 /// Runs the kernel `F` on every SIMD instruction set of this CPU, for slices of many
 /// lengths, and compares the bits with [`Kernel::scalar`].
-#[cfg(all(test, feature = "std", target_arch = "x86_64"))]
+#[cfg(all(
+    test,
+    any(
+        all(feature = "std", target_arch = "x86_64"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )
+))]
 pub(crate) fn assert_isas_match_scalar<F: Kernel<OUT>, const OUT: usize>(xs: &[f64]) {
     type MapSlice<const N: usize> = unsafe fn(&[f64], &mut [&mut [f64]; N]);
     let mut isas: alloc::vec::Vec<(&str, MapSlice<OUT>)> = alloc::vec::Vec::new();
-    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        isas.push(("avx2", x86::map_slice_avx2::<F, OUT>));
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            isas.push(("avx2", x86::map_slice_avx2::<F, OUT>));
+        }
+        if std::is_x86_feature_detected!("avx512f") {
+            isas.push(("avx512f", x86::map_slice_avx512::<F, OUT>));
+        }
     }
-    if std::is_x86_feature_detected!("avx512f") {
-        isas.push(("avx512f", x86::map_slice_avx512::<F, OUT>));
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        isas.push(("neon", neon::map_slice_neon::<F, OUT>));
     }
 
     const UNTOUCHED: f64 = 12_345.0;
@@ -1838,7 +1868,9 @@ pub(crate) mod wasm {
 /// Two binary64 lanes on AArch64 NEON.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon {
-    use super::{Add, Div, Lanes, Mul, Neg, Sub, Table32, Table128, sealed};
+    use super::{
+        Add, Div, Kernel, Lanes, Mul, Neg, Pair, Sub, Table32, Table128, map_scalar, sealed,
+    };
     use core::arch::aarch64::*;
 
     /// Two binary64 lanes in one NEON 128-bit register.
@@ -2061,6 +2093,274 @@ pub(crate) mod neon {
                     Self(vld1q_f64([table.hi[j0], table.hi[j1]].as_ptr())),
                     Self(vld1q_f64([table.lo[j0], table.lo[j1]].as_ptr())),
                 )
+            }
+        }
+    }
+
+    trait Vector: Lanes {
+        const WIDTH: usize;
+        /// Reads `n` numbers, `1 <= n <= WIDTH`. The other lanes repeat the first one.
+        unsafe fn load(p: *const f64, n: usize) -> Self;
+        /// Writes the first `n` lanes.
+        unsafe fn store(self, p: *mut f64, n: usize);
+    }
+
+    impl Vector for V64x2 {
+        const WIDTH: usize = 2;
+        #[inline(always)]
+        unsafe fn load(p: *const f64, n: usize) -> Self {
+            unsafe {
+                if n == 2 {
+                    Self(vld1q_f64(p))
+                } else {
+                    Self(vld1q_dup_f64(p))
+                }
+            }
+        }
+        #[inline(always)]
+        unsafe fn store(self, p: *mut f64, n: usize) {
+            unsafe {
+                if n == 2 {
+                    vst1q_f64(p, self.0);
+                } else {
+                    vst1q_lane_f64::<0>(p, self.0);
+                }
+            }
+        }
+    }
+
+    /// Reads and writes whole pairs only, `n == WIDTH`.
+    impl<V: Vector> Vector for Pair<V> {
+        const WIDTH: usize = 2 * V::WIDTH;
+        #[inline(always)]
+        unsafe fn load(p: *const f64, _: usize) -> Self {
+            unsafe { Self(V::load(p, V::WIDTH), V::load(p.add(V::WIDTH), V::WIDTH)) }
+        }
+        #[inline(always)]
+        unsafe fn store(self, p: *mut f64, _: usize) {
+            unsafe {
+                self.0.store(p, V::WIDTH);
+                self.1.store(p.add(V::WIDTH), V::WIDTH);
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn repair_lanes<F: Kernel<OUT>, const OUT: usize>(
+        xs: &[f64],
+        outs: &mut [&mut [f64]; OUT],
+        i: usize,
+        n: usize,
+        right: &[f64; 8],
+    ) {
+        let mut lane = 0;
+        while lane < n {
+            let v = xs[i + lane];
+            if !right[lane].is_sign_negative() || !F::lane_in_domain(v) {
+                let y = F::scalar(v);
+                let mut o = 0;
+                while o < OUT {
+                    outs[o][i + lane] = y[o];
+                    o += 1;
+                }
+            }
+            lane += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn all_right<V: Vector>(right: Option<V>) -> bool {
+        match right {
+            Some(right) => right.all_negative(),
+            None => true,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn to_array<V: Vector>(v: Option<V>) -> [f64; 8] {
+        let mut lanes = [-1.0; 8];
+        if let Some(v) = v {
+            unsafe { v.store(lanes.as_mut_ptr(), V::WIDTH) };
+        }
+        lanes
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline(never)]
+    fn separate_neon<V: Vector, F: Kernel<OUT>, const OUT: usize>(x: V) -> [V; OUT] {
+        F::eval(x)
+    }
+
+    #[inline(always)]
+    fn eval_lanes<V: Vector, F: Kernel<OUT>, const OUT: usize>(x: V) -> ([V; OUT], Option<V>) {
+        if !F::SEPARATE {
+            return F::eval_checked(x);
+        }
+        (separate_neon::<V, F, OUT>(x), None)
+    }
+
+    #[inline(always)]
+    unsafe fn map_vector<V: Vector, F: Kernel<OUT>, const OUT: usize>(
+        xs: &[f64],
+        outs: &mut [&mut [f64]; OUT],
+        i: usize,
+        n: usize,
+    ) -> bool {
+        unsafe {
+            let x = V::load(xs.as_ptr().add(i), n);
+            let covered = F::covers(x);
+            if !covered && !F::repairs_uncovered_lanes() {
+                return false;
+            }
+            let (y, right) = eval_lanes::<V, F, OUT>(x);
+            let mut o = 0;
+            while o < OUT {
+                y[o].store(outs[o].as_mut_ptr().add(i), n);
+                o += 1;
+            }
+            if !covered || !all_right(right) {
+                repair_lanes::<F, OUT>(xs, outs, i, n, &to_array(right));
+            }
+            true
+        }
+    }
+
+    /// # Safety
+    /// This binary was compiled with NEON, and the slices have one length.
+    pub(crate) unsafe fn map_slice_neon<F: Kernel<OUT>, const OUT: usize>(
+        xs: &[f64],
+        outs: &mut [&mut [f64]; OUT],
+    ) {
+        let block = 4 * V64x2::WIDTH;
+        let mut i = 0;
+        while i < xs.len() {
+            let rest = xs.len() - i;
+            unsafe {
+                if rest >= block && map_vector::<Pair<Pair<V64x2>>, F, OUT>(xs, outs, i, block) {
+                    i += block;
+                    continue;
+                }
+                let n = if rest < V64x2::WIDTH {
+                    rest
+                } else {
+                    V64x2::WIDTH
+                };
+                if !map_vector::<V64x2, F, OUT>(xs, outs, i, n) {
+                    map_scalar::<F, OUT>(xs, outs, i..i + n);
+                }
+                i += n;
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn map_switch_vector<V, A, B, C, D>(xs: &[f64], out: &mut [f64], i: usize, n: usize)
+    where
+        V: Vector,
+        A: Kernel<1>,
+        B: Kernel<1>,
+        C: Kernel<1>,
+        D: Kernel<1>,
+    {
+        unsafe {
+            let x = V::load(xs.as_ptr().add(i), n);
+            let ([y], right) = if A::covers(x) {
+                eval_lanes::<V, A, 1>(x)
+            } else if B::covers(x) {
+                eval_lanes::<V, B, 1>(x)
+            } else if C::covers(x) {
+                eval_lanes::<V, C, 1>(x)
+            } else {
+                if !map_vector::<V, D, 1>(xs, &mut [out], i, n) {
+                    map_scalar::<D, 1>(xs, &mut [out], i..i + n);
+                }
+                return;
+            };
+            debug_assert!(right.is_none(), "a class without a check");
+            y.store(out.as_mut_ptr().add(i), n);
+        }
+    }
+
+    /// # Safety
+    /// This binary was compiled with NEON, and the slices have one length.
+    pub(crate) unsafe fn map_switch_neon<A, B, C, D>(xs: &[f64], out: &mut [f64])
+    where
+        A: Kernel<1>,
+        B: Kernel<1>,
+        C: Kernel<1>,
+        D: Kernel<1>,
+    {
+        let mut i = 0;
+        while i < xs.len() {
+            let rest = xs.len() - i;
+            unsafe {
+                if rest >= 2 * V64x2::WIDTH {
+                    let n = 2 * V64x2::WIDTH;
+                    map_switch_vector::<Pair<V64x2>, A, B, C, D>(xs, out, i, n);
+                    i += n;
+                    continue;
+                }
+                let n = if rest < V64x2::WIDTH {
+                    rest
+                } else {
+                    V64x2::WIDTH
+                };
+                map_switch_vector::<V64x2, A, B, C, D>(xs, out, i, n);
+                i += n;
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn map_vector_inplace<V: Vector, F: Kernel<1>>(
+        buf: &mut [f64],
+        i: usize,
+        n: usize,
+    ) -> bool {
+        unsafe {
+            let ptr = buf.as_mut_ptr();
+            let x = V::load(ptr.add(i), n);
+            let covered = F::covers(x);
+            if !covered && !F::repairs_uncovered_lanes() {
+                return false;
+            }
+            let ([y], right) = F::eval_checked(x);
+            y.store(ptr.add(i), n);
+            if !covered || !all_right(right) {
+                let (xs, out) = (to_array(Some(x)), &mut buf[i..i + n]);
+                repair_lanes::<F, 1>(&xs, &mut [out], 0, n, &to_array(right));
+            }
+            true
+        }
+    }
+
+    /// # Safety
+    /// This binary was compiled with NEON.
+    pub(crate) unsafe fn map_inplace_neon<F: Kernel<1>>(buf: &mut [f64]) {
+        let block = 4 * V64x2::WIDTH;
+        let mut i = 0;
+        while i < buf.len() {
+            let rest = buf.len() - i;
+            unsafe {
+                if rest >= block && map_vector_inplace::<Pair<Pair<V64x2>>, F>(buf, i, block) {
+                    i += block;
+                    continue;
+                }
+                let n = if rest < V64x2::WIDTH {
+                    rest
+                } else {
+                    V64x2::WIDTH
+                };
+                if !map_vector_inplace::<V64x2, F>(buf, i, n) {
+                    let mut j = 0;
+                    while j < n {
+                        let v = buf[i + j];
+                        buf[i + j] = F::scalar(v)[0];
+                        j += 1;
+                    }
+                }
+                i += n;
             }
         }
     }

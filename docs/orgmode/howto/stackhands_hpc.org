@@ -76,7 +76,7 @@ never pollutes the EESSI dynamic loader.
 | =profiles/elja= | =slurm= | IRHPC Elja (=64cpu_256mem=, =slurmdbd= enabled) |
 
 #+BEGIN_SRC bash
-# Full verification DAG on rg.terra:
+# Full verification DAG, through a Slurm without accounting:
 uv run --no-project --with snakemake --with snakemake-executor-plugin-cluster-generic --with pyyaml \
     snakemake -s workflow/Snakefile --profile profiles/terra verify
 

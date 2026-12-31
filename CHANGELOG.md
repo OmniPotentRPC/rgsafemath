@@ -4,6 +4,21 @@ All notable changes to `rgsafemath` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-30
+
+### Added
+- Exact matrix multiplication adds small-matrix certified and plain-lattice exact GEMM kernels (`exact_gemm`), alongside Intel AMX, ARM `SDOT`/`SMMLA` residue backends, and vectorized 16-bit and 8-bit residue packing.
+- Distributed reductions add partial-sum and exact-digit Message Passing Interface (MPI) and Unified Communication X (UCX) collectives (`include/rgsafemath_mpi.h`, `include/rgsafemath_ucx.h`).
+- GPU Ozaki-II kernels add HIP directed-rounding wrappers, 8-warp `B` scaling, and odd-shape 8-bit integer (INT8) padding.
+- Python bindings modularize PyO3 entry points, add `out=` buffer placement, zero-copy DLPack reductions, free-threaded interpreter support (`gil_used = false`), and strict `.pyi` stub verification.
+
+### Changed
+- Scalar fused multiply-add (FMA) fast paths and AArch64 NEON slice dispatch accelerate elementary and reduction slices (`lanes.rs`).
+- Reference documentation updates kernel tables, contraction guards, MPI/UCX guides, and binding documentation.
+
+### Fixed
+- Centered Chinese Remainder Theorem (CRT) error-radius scaling avoids 128-bit unsigned overflow on wide float-centered intervals, small-GEMM SIMD row bounds stay within panel limits, `Binary128` routines guard MXCSR state, and `separate_neon` carries `#[target_feature(enable = "neon")]` for lane inlining.
+
 ## [0.23.0] - 2026-12-30
 
 ### Added

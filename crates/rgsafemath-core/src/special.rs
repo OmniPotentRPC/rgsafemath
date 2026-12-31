@@ -138,7 +138,7 @@ use crate::siam::sqrt_f64;
 pub const ERFCX_MOBIUS_REL_BOUND: f64 = 1.1e-18;
 
 pub(crate) const INV_SQRT_PI_HI: f64 = f64::from_bits(0x3fe2_0dd7_5042_9b6d);
-const INV_SQRT_PI_LO: f64 = f64::from_bits(0x3c61_ae3a_914f_ed80);
+pub(crate) const INV_SQRT_PI_LO: f64 = f64::from_bits(0x3c61_ae3a_914f_ed80);
 
 /// Degree-11 numerator `(hi, lo)` of `g(t) = (x + 3) * erfcx(x)` for `t = (x - 3)/(x + 3)`.
 const ERFCX_P: [(u64, u64); 12] = [
@@ -328,7 +328,7 @@ fn exp_square_dd(x: f64) -> ((f64, f64), i32) {
 
 /// Body of [`erfcx_certified`].
 #[inline(always)]
-fn erfcx_inline(x: f64) -> f64 {
+pub(crate) fn erfcx_inline(x: f64) -> f64 {
     if x.is_nan() {
         return quiet_nan(x);
     }
@@ -366,7 +366,7 @@ fma_dispatch! {
     /// `t = (x - 3) / (x + 3)` in double-double, without calling `exp`. For `x < 0` it
     /// evaluates `2 * exp(x^2) - erfcx(-x)` with an exact split of `x^2`. The largest
     /// error found is `0.510 ULP`.
-    pub fn erfcx_certified(x: f64) -> f64 => erfcx_inline;
+    pub fn erfcx_certified(x: f64) -> f64 => crate::quick::erfcx, else erfcx_inline;
 }
 
 struct ErfcxDeriv;
@@ -542,7 +542,7 @@ fn round_gaussian<L: Lanes>(hi: L, lo: L, radius: L, refine: impl FnOnce() -> L)
 
 /// For |x| <= 1/2 the first omitted term in erf(x) / x is below 1.1e-32.
 #[inline(always)]
-fn erf_series<L: Lanes>(x: L) -> (L, L) {
+pub(crate) fn erf_series<L: Lanes>(x: L) -> (L, L) {
     let zero = L::splat(0.0);
     let one = (L::splat(1.0), zero);
     let w = (-x).two_prod(x);
@@ -589,7 +589,7 @@ pub(crate) fn exp_minus_dd((h, l): (f64, f64)) -> ((f64, f64), i32) {
 /// exp(-x^2) times erfcx(x). Keep the scaling word for the final
 /// round-to-odd step when the result can be subnormal.
 #[inline(always)]
-fn erfc_close<L: Lanes + TableLanes>(x: L) -> ((L, L), L) {
+pub(crate) fn erfc_close<L: Lanes + TableLanes>(x: L) -> ((L, L), L) {
     let (t, den) = mobius(x);
     let (p, q) = quotient_parts(&erfcx_fine::P, &erfcx_fine::Q, t);
     let value = dd_div(dd_div(p, q), den);
@@ -605,7 +605,7 @@ fn correct_square<L: Lanes>(e: (L, L), l: L) -> (L, L) {
 
 /// Body of [`erfc_certified`].
 #[inline(always)]
-fn erfc_inline(x: f64) -> f64 {
+pub(crate) fn erfc_inline(x: f64) -> f64 {
     if x.is_nan() {
         return quiet_nan(x);
     }
@@ -638,12 +638,12 @@ fma_dispatch! {
     /// Every branch is a double-double value that is rounded once, with a
     /// Boldo--Melquiond round-to-odd step in the subnormal range. Close
     /// roundings use a longer series or a degree-eighteen quotient.
-    pub fn erfc_certified(x: f64) -> f64 => erfc_inline;
+    pub fn erfc_certified(x: f64) -> f64 => crate::quick::erfc, else erfc_inline;
 }
 
 /// Body of [`erf_certified`].
 #[inline(always)]
-fn erf_inline(x: f64) -> f64 {
+pub(crate) fn erf_inline(x: f64) -> f64 {
     if x.is_nan() {
         return quiet_nan(x);
     }
@@ -668,7 +668,7 @@ fma_dispatch! {
     ///
     /// Uses a double-double series for `|x| <= 0.5` and `1 - erfc(|x|)` in
     /// double-double above. The scalar and vector kernels refine the same midpoints.
-    pub fn erf_certified(x: f64) -> f64 => erf_inline;
+    pub fn erf_certified(x: f64) -> f64 => crate::quick::erf, else erf_inline;
 }
 
 #[inline(always)]

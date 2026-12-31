@@ -45,6 +45,17 @@ pub trait Four: Lanes {
     /// `self` in the lanes where `other` is the same number. The others become the NaN with all
     /// bits set, and the second result tells whether there are any.
     fn agree(self, other: Self) -> (Self, bool);
+    /// The signed integers with these bits.
+    #[inline(always)]
+    fn from_i32_bits(&[a, b, c, d]: &[u32; 4]) -> Self {
+        let number = |bits| f64::from(bits as i32);
+        Self::load(&[number(a), number(b), number(c), number(d)])
+    }
+    /// The lower half of the bits in each lane, except that those of `flip` are the opposite.
+    #[inline(always)]
+    fn low_bits(self, flip: u32) -> [u32; 4] {
+        self.array().map(|x| x.to_bits() as u32 ^ flip)
+    }
     /// `a0 b0 a2 b2` and `a1 b1 a3 b3`.
     fn trade(a: Self, b: Self) -> (Self, Self);
     /// A bit for each lane, which is set if the number there is not zero.
@@ -158,6 +169,13 @@ pub trait Eight: Lanes {
     const REGISTERS: usize;
     fn load(from: &[f64; 8]) -> Self;
     fn load_start(from: &[f64]) -> Self;
+    /// The numbers of `from`, which are at most eight, and `fill` in the lanes after them.
+    #[inline(always)]
+    fn load_part(from: &[f64], fill: f64) -> Self {
+        let mut all = [fill; 8];
+        all[..from.len()].copy_from_slice(from);
+        Self::load(&all)
+    }
     fn store(self, to: &mut [f64; 8]);
     /// Writes as many lanes as there is room for.
     #[inline(always)]
@@ -186,6 +204,8 @@ pub trait Eight: Lanes {
     fn columns(packed: [Self; 3]) -> [Self; 3];
     fn packed(columns: [Self; 3]) -> [Self; 3];
     fn agree(self, other: Self) -> (Self, bool);
+    fn from_i32_bits(from: &[u32; 8]) -> Self;
+    fn low_bits(self, flip: u32) -> [u32; 8];
     /// Lane `2 i + 1` of `a` and lane `2 i` of `b` change places, for all `i`. Another call on
     /// the result gives `a` and `b` back.
     fn trade(a: Self, b: Self) -> (Self, Self);
@@ -358,6 +378,19 @@ impl<F: Four> Eight for Pair<F> {
     fn agree(self, other: Self) -> (Self, bool) {
         let ((a, p), (b, q)) = (self.0.agree(other.0), self.1.agree(other.1));
         (Self(a, b), p | q)
+    }
+    #[inline(always)]
+    fn from_i32_bits(from: &[u32; 8]) -> Self {
+        let (v, _) = from.as_chunks();
+        Self(F::from_i32_bits(&v[0]), F::from_i32_bits(&v[1]))
+    }
+    #[inline(always)]
+    fn low_bits(self, flip: u32) -> [u32; 8] {
+        let mut to = [0; 8];
+        let (v, _) = to.as_chunks_mut();
+        v[0] = self.0.low_bits(flip);
+        v[1] = self.1.low_bits(flip);
+        to
     }
     #[inline(always)]
     fn trade(a: Self, b: Self) -> (Self, Self) {
@@ -854,6 +887,22 @@ mod x86 {
             }
         }
         #[inline(always)]
+        fn from_i32_bits(from: &[u32; 4]) -> Self {
+            Self(unsafe { _mm256_cvtepi32_pd(_mm_loadu_si128(from.as_ptr().cast())) })
+        }
+        #[inline(always)]
+        fn low_bits(self, flip: u32) -> [u32; 4] {
+            let mut to = [0; 4];
+            unsafe {
+                let x = _mm256_castpd_ps(self.0);
+                let (first, last) = (_mm256_castps256_ps128(x), _mm256_extractf128_ps::<1>(x));
+                let low = _mm_castps_si128(_mm_shuffle_ps::<0b10_00_10_00>(first, last));
+                let low = _mm_xor_si128(low, _mm_set1_epi32(flip as i32));
+                _mm_storeu_si128(to.as_mut_ptr().cast(), low);
+            }
+            to
+        }
+        #[inline(always)]
         fn trade(a: Self, b: Self) -> (Self, Self) {
             unsafe {
                 (
@@ -963,6 +1012,13 @@ mod x86 {
             Self(unsafe { _mm512_maskz_loadu_pd(mask, from.as_ptr()) })
         }
         #[inline(always)]
+        fn load_part(from: &[f64], fill: f64) -> Self {
+            assert!(from.len() <= 8);
+            let first = ((1_u32 << from.len()) - 1) as __mmask8;
+            // Safety: the mask keeps the load inside the slice.
+            Self(unsafe { _mm512_mask_loadu_pd(_mm512_set1_pd(fill), first, from.as_ptr()) })
+        }
+        #[inline(always)]
         fn store(self, to: &mut [f64; 8]) {
             unsafe { _mm512_storeu_pd(to.as_mut_ptr(), self.0) }
         }
@@ -1064,6 +1120,20 @@ mod x86 {
                 let nan = _mm512_set1_pd(f64::from_bits(u64::MAX));
                 (Self(_mm512_mask_blend_pd(differ, self.0, nan)), differ != 0)
             }
+        }
+        #[inline(always)]
+        fn from_i32_bits(from: &[u32; 8]) -> Self {
+            Self(unsafe { _mm512_cvtepi32_pd(_mm256_loadu_si256(from.as_ptr().cast())) })
+        }
+        #[inline(always)]
+        fn low_bits(self, flip: u32) -> [u32; 8] {
+            let mut to = [0; 8];
+            unsafe {
+                let low = _mm512_cvtepi64_epi32(_mm512_castpd_si512(self.0));
+                let low = _mm256_xor_si256(low, _mm256_set1_epi32(flip as i32));
+                _mm256_storeu_si256(to.as_mut_ptr().cast(), low);
+            }
+            to
         }
         #[inline(always)]
         fn trade(a: Self, b: Self) -> (Self, Self) {
@@ -1244,6 +1314,26 @@ mod neon {
             }
         }
         #[inline(always)]
+        fn from_i32_bits(from: &[u32; 4]) -> Self {
+            unsafe {
+                let x = vreinterpretq_s32_u32(vld1q_u32(from.as_ptr()));
+                let (first, last) = (vmovl_s32(vget_low_s32(x)), vmovl_high_s32(x));
+                Self(V64x2(vcvtq_f64_s64(first)), V64x2(vcvtq_f64_s64(last)))
+            }
+        }
+        #[inline(always)]
+        fn low_bits(self, flip: u32) -> [u32; 4] {
+            let mut to = [0; 4];
+            unsafe {
+                let low = vmovn_high_u64(
+                    vmovn_u64(vreinterpretq_u64_f64(self.0.0)),
+                    vreinterpretq_u64_f64(self.1.0),
+                );
+                vst1q_u32(to.as_mut_ptr(), veorq_u32(low, vdupq_n_u32(flip)));
+            }
+            to
+        }
+        #[inline(always)]
         fn trade(a: Self, b: Self) -> (Self, Self) {
             let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a.array(), b.array());
             (
@@ -1322,6 +1412,28 @@ mod tests {
                     };
                     assert_eq!(x.to_bits(), want.to_bits(), "lane {lane} of the last {k}");
                 }
+            }
+            for n in 0..=8 {
+                let part = eight(E::load_part(&v[..n], -1.0));
+                assert_eq!(part, v.map(|x| if x < n as f64 { x } else { -1.0 }));
+            }
+
+            let integers = [
+                0,
+                1,
+                u32::MAX,
+                1 << 31,
+                i32::MAX as u32,
+                77,
+                1 << 24 | 1,
+                9_u32.wrapping_neg(),
+            ];
+            let numbers = E::from_i32_bits(&integers);
+            assert_eq!(eight(numbers), integers.map(|x| f64::from(x as i32)));
+            // The bits of an integer are the lowest ones after this sum.
+            let shifted = numbers + E::splat((3_u64 << 51) as f64);
+            for flip in [0, 1 << 15, 0x8000_0001] {
+                assert_eq!(shifted.low_bits(flip), integers.map(|x| x ^ flip));
             }
 
             let pairs: [[f64; 2]; 8] = core::array::from_fn(|i| [i as f64, 10.0 + i as f64]);

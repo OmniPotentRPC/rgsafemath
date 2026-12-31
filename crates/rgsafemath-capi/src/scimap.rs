@@ -13,17 +13,18 @@ use core::cmp::Ordering;
 
 use rgsafemath_core::{
     BlockingLevel, CellGeometry, ClusterSubspaceBound, ERFCX_MOMENTS_MAX_ORDER,
-    EquilibrationResult, GsvdCertBound, PebayCovState, ResidualBoundError, ResidualDims,
+    EquilibrationResult, GsvdCertBound, OzakiMode, PebayCovState, ResidualBoundError, ResidualDims,
     TriclinicCell, WeightedWelfordState, affine_norm_sq_cmp, brier_score_certified,
     cell_geometry_certified, cos_deg_certified, division_cutoff_ge, dpp_greedy_map_certified,
     entropy_bits_certified, erf_diff_certified, erfcx_gap_certified, erfcx_moments_certified,
-    ewald_split_lambda_certified, exact_weighted_dot, flyvbjerg_petersen_blocking,
-    flyvbjerg_petersen_certified_se, fma_residual_bound_colmajor,
-    graph_laplacian_effective_resistance, gsvd_certified_bounds, gth_degroot_stationary,
-    gth_friedkin_johnsen_solve, gth_triplet_interval_certify, gth_triplet_solve,
-    gth_triplet_solve_transpose, inverse_residual_bound, l1_distance_certified,
+    ewald_split_lambda_certified, exact_weighted_dot, f64_to_fp8_e4m3, f64_to_fp8_e5m2,
+    flyvbjerg_petersen_blocking, flyvbjerg_petersen_certified_se, fma_residual_bound_colmajor,
+    fp8_e4m3_to_f64, fp8_e5m2_to_f64, graph_laplacian_effective_resistance, gsvd_certified_bounds,
+    gth_degroot_stationary, gth_friedkin_johnsen_solve, gth_triplet_interval_certify,
+    gth_triplet_solve, gth_triplet_solve_transpose, inverse_residual_bound, l1_distance_certified,
     lag1_autocorr_certified, log_loss_certified, logdet_moment_bounds, lp_distance_certified,
-    lp_norm_certified, pebay_cov_stats, row_abs_upper_colmajor, schur_rank1_residual_certified,
+    lp_norm_certified, ozaki_fp8_e4m3_gemm, ozaki_fp8_e5m2_gemm, pebay_cov_stats,
+    plan_ozaki_fp8_slices, row_abs_upper_colmajor, schur_rank1_residual_certified,
     schur_rank1_update_certified, sin_deg_certified, sincos_deg_certified,
     suffix_scatter_equilibration, sym_gev_cluster_subspace_bound, sym_matrix_exp_certified,
     sym_matrix_sqrt_certified, triclinic_cell_certified, weighted_chan_merge,
@@ -1138,6 +1139,114 @@ pub unsafe extern "C" fn rgsafemath_weiszfeld_geometric_median_certified(
             store_optional(out_iters, &[res.iters])?;
             store_optional(out_converged, &[u32::from(res.converged)])
         }
+    })
+}
+
+/// Encode `x` to OCP FP8 E4M3FN with IEEE round-to-nearest-even.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_f64_to_fp8_e4m3(x: f64) -> u8 {
+    f64_to_fp8_e4m3(x)
+}
+
+/// Decode an OCP FP8 E4M3FN byte to exact `f64`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_fp8_e4m3_to_f64(bits: u8) -> f64 {
+    fp8_e4m3_to_f64(bits)
+}
+
+/// Encode `x` to IEEE / OCP FP8 E5M2 with round-to-nearest-even.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_f64_to_fp8_e5m2(x: f64) -> u8 {
+    f64_to_fp8_e5m2(x)
+}
+
+/// Decode an IEEE / OCP FP8 E5M2 byte to exact `f64`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_fp8_e5m2_to_f64(bits: u8) -> f64 {
+    fp8_e5m2_to_f64(bits)
+}
+
+/// Minimum exact FP8 slice count guaranteeing relative quantization error `<= target_rel_tol`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rgsafemath_plan_ozaki_fp8_slices(
+    target_rel_tol: f64,
+    k: usize,
+    e5m2: i32,
+) -> usize {
+    plan_ozaki_fp8_slices(target_rel_tol, k, e5m2 != 0)
+}
+
+/// Adaptive OCP FP8 E4M3-sliced Ozaki GEMM `C = A * B` (`out_bound` may be null).
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_ozaki_fp8_e4m3_gemm(
+    a: *const f64,
+    b: *const f64,
+    m: usize,
+    k: usize,
+    n: usize,
+    slices: usize,
+    out_val: *mut f64,
+    out_bound: *mut f64,
+) -> i32 {
+    status(|| {
+        let [mk, kn, mn] = [area(m, k)?, area(k, n)?, area(m, n)?];
+        separate(
+            &[elem_span(out_val, mn)?, optional_span(out_bound, mn)?],
+            &[elem_span(a, mk)?, elem_span(b, kn)?],
+        )?;
+        let sa = unsafe { view(a, mk)? };
+        let sb = unsafe { view(b, kn)? };
+        let mode = if out_bound.is_null() {
+            OzakiMode::Accurate
+        } else {
+            OzakiMode::Certified
+        };
+        let res = ozaki_fp8_e4m3_gemm(sa, sb, m, k, n, slices, mode);
+        unsafe {
+            store(out_val, &res.value)?;
+            if let Some(bounds) = res.abs_bound.as_deref() {
+                store_optional(out_bound, bounds)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Adaptive IEEE / OCP FP8 E5M2-sliced Ozaki GEMM `C = A * B` (`out_bound` may be null).
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rgsafemath_ozaki_fp8_e5m2_gemm(
+    a: *const f64,
+    b: *const f64,
+    m: usize,
+    k: usize,
+    n: usize,
+    slices: usize,
+    out_val: *mut f64,
+    out_bound: *mut f64,
+) -> i32 {
+    status(|| {
+        let [mk, kn, mn] = [area(m, k)?, area(k, n)?, area(m, n)?];
+        separate(
+            &[elem_span(out_val, mn)?, optional_span(out_bound, mn)?],
+            &[elem_span(a, mk)?, elem_span(b, kn)?],
+        )?;
+        let sa = unsafe { view(a, mk)? };
+        let sb = unsafe { view(b, kn)? };
+        let mode = if out_bound.is_null() {
+            OzakiMode::Accurate
+        } else {
+            OzakiMode::Certified
+        };
+        let res = ozaki_fp8_e5m2_gemm(sa, sb, m, k, n, slices, mode);
+        unsafe {
+            store(out_val, &res.value)?;
+            if let Some(bounds) = res.abs_bound.as_deref() {
+                store_optional(out_bound, bounds)?;
+            }
+        }
+        Ok(())
     })
 }
 

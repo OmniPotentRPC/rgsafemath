@@ -35,7 +35,7 @@ use crate::exact::largest;
 use crate::lanes::Lanes;
 use crate::lanes::packed::{Eight, Job, dispatch, fused};
 use crate::lanes::sum::{Acc, left_out, per_lane};
-use crate::repro::repro_dot;
+use crate::repro::{ReproAcc, repro_dot};
 use crate::shared::for_rows;
 use crate::siam::{ldexp_f64, sqrt_f64};
 
@@ -1077,6 +1077,526 @@ fn inner_product(x: &[f64], y: &[f64]) -> (f64, f64, usize) {
     (sum, error_once(sum), MODULI)
 }
 
+/// Eleven pairwise-coprime OCP FP8 E4M3-exact moduli (`prod = 144_403_552_893_600 ~= 2^47.04`).
+///
+/// Every centered residue modulo `m_r` lies in `[-16, +15]`, which is represented
+/// losslessly in OCP FP8 E4M3FN (`1` sign bit, `4` exponent bits, `3` mantissa bits).
+pub const OZAKI_II_FP8_E4M3_MODULI: [u32; 11] = [32, 31, 29, 27, 25, 23, 19, 17, 13, 11, 7];
+
+/// Decode an OCP FP8 E4M3FN byte (`1` sign, `4` exponent bias `7`, `3` mantissa,
+/// no infinities, `0x7F`/`0xFF` = NaN) to exact `f64`.
+#[must_use]
+pub fn fp8_e4m3_to_f64(bits: u8) -> f64 {
+    let neg = (bits & 0x80) != 0;
+    let exp = ((bits >> 3) & 0x0f) as i32;
+    let mant = (bits & 0x07) as u64;
+    if exp == 15 && mant == 7 {
+        return f64::NAN;
+    }
+    let mag = if exp == 0 {
+        ldexp_f64(mant as f64, -9)
+    } else {
+        ldexp_f64((8 + mant) as f64, exp - 10)
+    };
+    if neg { -mag } else { mag }
+}
+
+/// Encode `x` to OCP FP8 E4M3FN with IEEE round-to-nearest-even.
+///
+/// `NaN` and `+/-inf` map to E4M3FN NaN (`0x7F` / `0xFF`). Finite values with
+/// `|x| >= 448.0` saturate to `+/-448.0` (`0x7E` / `0xFE`).
+#[must_use]
+pub fn f64_to_fp8_e4m3(x: f64) -> u8 {
+    if x.is_nan() {
+        return 0x7f;
+    }
+    let sign = if x.is_sign_negative() { 0x80u8 } else { 0u8 };
+    if !x.is_finite() {
+        return sign | 0x7f;
+    }
+    let ax = x.abs();
+    if ax == 0.0 {
+        return sign;
+    }
+    if ax >= 448.0 {
+        return sign | 0x7e;
+    }
+    let (_, sig, lsb_exp) = decode_f64(ax);
+    let msb = 63 - sig.leading_zeros() as i32;
+    let bexp = lsb_exp + msb;
+    let norm_sig = sig << (52 - msb); // 53-bit significand with bit 52 set
+    let (mut exp_out, mut mant_out): (i32, u8);
+    if bexp < -6 {
+        let sh = (43 - bexp) as u32;
+        if sh > 54 {
+            return sign;
+        }
+        let q = (norm_sig >> sh) as u8;
+        let rem = norm_sig & ((1u64 << sh) - 1);
+        let half = 1u64 << (sh - 1);
+        let r = q + u8::from(rem > half || (rem == half && (q & 1) == 1));
+        if r >= 8 {
+            exp_out = 1;
+            mant_out = 0;
+        } else {
+            exp_out = 0;
+            mant_out = r;
+        }
+    } else {
+        let q = (norm_sig >> 49) as u8; // in 8..=15
+        let rem = norm_sig & ((1u64 << 49) - 1);
+        let half = 1u64 << 48;
+        let r = q + u8::from(rem > half || (rem == half && (q & 1) == 1));
+        if r >= 16 {
+            exp_out = bexp + 8;
+            mant_out = 0;
+        } else {
+            exp_out = bexp + 7;
+            mant_out = r - 8;
+        }
+        if exp_out > 15 || (exp_out == 15 && mant_out >= 7) {
+            exp_out = 15;
+            mant_out = 6;
+        }
+    }
+    sign | ((exp_out as u8) << 3) | mant_out
+}
+
+/// Decode an IEEE / OCP FP8 E5M2 byte (`1` sign, `5` exponent bias `15`, `2` mantissa)
+/// to exact `f64`.
+#[must_use]
+pub fn fp8_e5m2_to_f64(bits: u8) -> f64 {
+    let neg = (bits & 0x80) != 0;
+    let exp = ((bits >> 2) & 0x1f) as i32;
+    let mant = (bits & 0x03) as u64;
+    if exp == 31 {
+        return if mant == 0 {
+            if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            f64::NAN
+        };
+    }
+    let mag = if exp == 0 {
+        ldexp_f64(mant as f64, -16)
+    } else {
+        ldexp_f64((4 + mant) as f64, exp - 17)
+    };
+    if neg { -mag } else { mag }
+}
+
+/// Encode `x` to IEEE / OCP FP8 E5M2 with round-to-nearest-even.
+#[must_use]
+pub fn f64_to_fp8_e5m2(x: f64) -> u8 {
+    if x.is_nan() {
+        return 0x7e;
+    }
+    let sign = if x.is_sign_negative() { 0x80u8 } else { 0u8 };
+    if !x.is_finite() {
+        return sign | 0x7c;
+    }
+    let ax = x.abs();
+    if ax == 0.0 {
+        return sign;
+    }
+    // 57344 + 4096 = 61440 is the tie midpoint to overflow toward infinity.
+    if ax >= 61_440.0 {
+        return sign | 0x7c;
+    }
+    let (_, sig, lsb_exp) = decode_f64(ax);
+    let msb = 63 - sig.leading_zeros() as i32;
+    let bexp = lsb_exp + msb;
+    let norm_sig = sig << (52 - msb);
+    let (mut exp_out, mut mant_out): (i32, u8);
+    if bexp < -14 {
+        let sh = (36 - bexp) as u32;
+        if sh > 54 {
+            return sign;
+        }
+        let q = (norm_sig >> sh) as u8;
+        let rem = norm_sig & ((1u64 << sh) - 1);
+        let half = 1u64 << (sh - 1);
+        let r = q + u8::from(rem > half || (rem == half && (q & 1) == 1));
+        if r >= 4 {
+            exp_out = 1;
+            mant_out = 0;
+        } else {
+            exp_out = 0;
+            mant_out = r;
+        }
+    } else {
+        let q = (norm_sig >> 50) as u8; // in 4..=7
+        let rem = norm_sig & ((1u64 << 50) - 1);
+        let half = 1u64 << 49;
+        let r = q + u8::from(rem > half || (rem == half && (q & 1) == 1));
+        if r >= 8 {
+            exp_out = bexp + 16;
+            mant_out = 0;
+        } else {
+            exp_out = bexp + 15;
+            mant_out = r - 4;
+        }
+        if exp_out >= 31 {
+            exp_out = 31;
+            mant_out = 0;
+        }
+    }
+    sign | ((exp_out as u8) << 2) | mant_out
+}
+
+/// Minimum exact FP8 slice count `S` guaranteeing relative quantization error
+/// `<= target_rel_tol` across inner dimension `k`.
+///
+/// Uses `4` significand bits per slice for E4M3 (`1..=14`) and `3` bits per
+/// slice for E5M2 (`1..=18`). At `S = 14` (E4M3) or `S = 18` (E5M2), every
+/// binary64 significand within 53 bits of the row/column maximum is represented
+/// with zero truncation residual.
+#[must_use]
+pub fn plan_ozaki_fp8_slices(target_rel_tol: f64, k: usize, e5m2: bool) -> usize {
+    let bits_per_slice: u32 = if e5m2 { 3 } else { 4 };
+    let max_slices: usize = if e5m2 { 18 } else { 14 };
+    if !(target_rel_tol.is_finite() && target_rel_tol > 0.0) {
+        return max_slices;
+    }
+    let k_scale = (k.max(1) as f64) * 2.0;
+    for s in 1..=max_slices {
+        // Each slice reduces the residual by at least 2^(-bits_per_slice).
+        let bound = ldexp_f64(k_scale, -((bits_per_slice * s as u32) as i32));
+        if bound <= target_rel_tol {
+            return s;
+        }
+    }
+    max_slices
+}
+
+/// Internal exact FP8-sliced Ozaki GEMM kernel for E4M3 (`e5m2 = false`) or
+/// E5M2 (`e5m2 = true`).
+#[allow(clippy::too_many_arguments)]
+fn ozaki_fp8_gemm_impl(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    slices: usize,
+    mode: OzakiMode,
+    e5m2: bool,
+) -> OzakiGemm {
+    assert_eq!(a.len(), m * k, "ozaki_fp8_gemm: a.len() != m * k");
+    assert_eq!(b.len(), k * n, "ozaki_fp8_gemm: b.len() != k * n");
+    let bits_per_slice: u32 = if e5m2 { 3 } else { 4 };
+    let max_slices: usize = if e5m2 { 18 } else { 14 };
+    let s_count = slices.clamp(1, max_slices);
+    let encode: fn(f64) -> u8 = if e5m2 {
+        f64_to_fp8_e5m2
+    } else {
+        f64_to_fp8_e4m3
+    };
+    let decode: fn(u8) -> f64 = if e5m2 {
+        fp8_e5m2_to_f64
+    } else {
+        fp8_e4m3_to_f64
+    };
+
+    let mut value = vec![0.0_f64; m * n];
+    let mut abs_bound = matches!(mode, OzakiMode::Certified).then(|| vec![0.0_f64; m * n]);
+    if m == 0 || n == 0 || k == 0 {
+        return OzakiGemm {
+            value,
+            abs_bound,
+            m,
+            n,
+            moduli: s_count,
+            sigma: (bits_per_slice * s_count as u32).min(53),
+        };
+    }
+
+    in_default(|| {
+        // Compute exact power-of-two row/col equilibration exponents.
+        let mut row_exp = vec![0i32; m];
+        let mut row_zero = vec![true; m];
+        let mut row_special = vec![false; m];
+        for i in 0..m {
+            let mut max_abs = 0.0_f64;
+            for &v in &a[i * k..(i + 1) * k] {
+                if !v.is_finite() {
+                    row_special[i] = true;
+                    row_zero[i] = false;
+                    break;
+                }
+                let av = v.abs();
+                if av > max_abs {
+                    max_abs = av;
+                }
+            }
+            if !row_special[i] && max_abs > 0.0 {
+                row_zero[i] = false;
+                row_exp[i] = floor_log2_pos(max_abs) + 1;
+            }
+        }
+
+        let mut col_exp = vec![0i32; n];
+        let mut col_zero = vec![true; n];
+        let mut col_special = vec![false; n];
+        for j in 0..n {
+            let mut max_abs = 0.0_f64;
+            for p in 0..k {
+                let v = b[p * n + j];
+                if !v.is_finite() {
+                    col_special[j] = true;
+                    col_zero[j] = false;
+                    break;
+                }
+                let av = v.abs();
+                if av > max_abs {
+                    max_abs = av;
+                }
+            }
+            if !col_special[j] && max_abs > 0.0 {
+                col_zero[j] = false;
+                col_exp[j] = floor_log2_pos(max_abs) + 1;
+            }
+        }
+
+        // Exact Sterbenz-safe FP8 slicing for A (`s_count x m x k`) and B (`s_count x k x n`),
+        // tracking exact per-slice L2 upper bounds and exact truncation residuals.
+        let mut a_slices = vec![0.0_f64; s_count * m * k];
+        let mut a_slice_l2 = vec![0.0_f64; s_count * m];
+        let mut a_trunc_l2 = vec![0.0_f64; m];
+        let mut a_rem_l2 = vec![0.0_f64; m];
+        for i in 0..m {
+            if row_zero[i] || row_special[i] {
+                continue;
+            }
+            let e = row_exp[i];
+            let mut rem_sumsq = 0.0_f64;
+            let mut trunc_sumsq = 0.0_f64;
+            for p in 0..k {
+                let mut rem = ldexp_f64(a[i * k + p], -e); // |rem| < 1.0
+                let mut acc_trunc = 0.0_f64;
+                for s in 0..s_count {
+                    let sh = (bits_per_slice * s as u32) as i32;
+                    let q_fp8 = encode(ldexp_f64(rem, sh));
+                    let q_val = ldexp_f64(decode(q_fp8), -sh);
+                    a_slices[(s * m + i) * k + p] = q_val;
+                    a_slice_l2[s * m + i] =
+                        add_up_pos(a_slice_l2[s * m + i], mul_up_pos(q_val.abs(), q_val.abs()));
+                    rem -= q_val;
+                    acc_trunc += q_val;
+                }
+                rem_sumsq = add_up_pos(rem_sumsq, mul_up_pos(rem.abs(), rem.abs()));
+                trunc_sumsq = add_up_pos(trunc_sumsq, mul_up_pos(acc_trunc.abs(), acc_trunc.abs()));
+            }
+            a_rem_l2[i] = if rem_sumsq == 0.0 {
+                0.0
+            } else {
+                sqrt_f64(rem_sumsq).next_up()
+            };
+            a_trunc_l2[i] = if trunc_sumsq == 0.0 {
+                0.0
+            } else {
+                sqrt_f64(trunc_sumsq).next_up()
+            };
+            for s in 0..s_count {
+                let sq = a_slice_l2[s * m + i];
+                a_slice_l2[s * m + i] = if sq == 0.0 {
+                    0.0
+                } else {
+                    sqrt_f64(sq).next_up()
+                };
+            }
+        }
+
+        let mut b_slices = vec![0.0_f64; s_count * n * k]; // column-major [s][j][p]
+        let mut b_slice_l2 = vec![0.0_f64; s_count * n];
+        let mut b_full_l2 = vec![0.0_f64; n];
+        let mut b_rem_l2 = vec![0.0_f64; n];
+        for j in 0..n {
+            if col_zero[j] || col_special[j] {
+                continue;
+            }
+            let e = col_exp[j];
+            let mut rem_sumsq = 0.0_f64;
+            let mut full_sumsq = 0.0_f64;
+            for p in 0..k {
+                let orig = ldexp_f64(b[p * n + j], -e);
+                full_sumsq = add_up_pos(full_sumsq, mul_up_pos(orig.abs(), orig.abs()));
+                let mut rem = orig;
+                for s in 0..s_count {
+                    let sh = (bits_per_slice * s as u32) as i32;
+                    let q_fp8 = encode(ldexp_f64(rem, sh));
+                    let q_val = ldexp_f64(decode(q_fp8), -sh);
+                    b_slices[(s * n + j) * k + p] = q_val;
+                    b_slice_l2[s * n + j] =
+                        add_up_pos(b_slice_l2[s * n + j], mul_up_pos(q_val.abs(), q_val.abs()));
+                    rem -= q_val;
+                }
+                rem_sumsq = add_up_pos(rem_sumsq, mul_up_pos(rem.abs(), rem.abs()));
+            }
+            b_rem_l2[j] = if rem_sumsq == 0.0 {
+                0.0
+            } else {
+                sqrt_f64(rem_sumsq).next_up()
+            };
+            b_full_l2[j] = if full_sumsq == 0.0 {
+                0.0
+            } else {
+                sqrt_f64(full_sumsq).next_up()
+            };
+            for s in 0..s_count {
+                let sq = b_slice_l2[s * n + j];
+                b_slice_l2[s * n + j] = if sq == 0.0 {
+                    0.0
+                } else {
+                    sqrt_f64(sq).next_up()
+                };
+            }
+        }
+
+        // Triangular pair cutoff: include p + q <= s_cut (`s_count` at full precision, `s_count - 1` otherwise).
+        let s_cut = if s_count == max_slices {
+            s_count
+        } else {
+            s_count - 1
+        };
+
+        let mut col_buf = Vec::new();
+        for i in 0..m {
+            for j in 0..n {
+                let idx = i * n + j;
+                if row_special[i] || col_special[j] {
+                    col_buf.clear();
+                    col_buf.extend((0..k).map(|p| b[p * n + j]));
+                    let exact = repro_dot(&a[i * k..(i + 1) * k], &col_buf);
+                    value[idx] = exact;
+                    if let Some(bounds) = abs_bound.as_mut() {
+                        bounds[idx] = error_once(exact);
+                    }
+                    continue;
+                }
+                if row_zero[i] || col_zero[j] {
+                    value[idx] = 0.0;
+                    if let Some(bounds) = abs_bound.as_mut() {
+                        bounds[idx] = 0.0;
+                    }
+                    continue;
+                }
+
+                // Exact single-rounding accumulation over all included FP8 slice pairs.
+                let mut acc = ReproAcc::new();
+                for sa in 0..s_count {
+                    let a_row = &a_slices[(sa * m + i) * k..(sa * m + i + 1) * k];
+                    let sb_end = (s_cut + 1).saturating_sub(sa).min(s_count);
+                    for sb in 0..sb_end {
+                        let b_col = &b_slices[(sb * n + j) * k..(sb * n + j + 1) * k];
+                        for p in 0..k {
+                            acc.add_prod(a_row[p], b_col[p]);
+                        }
+                    }
+                }
+                let scaled_sum = acc.finalize();
+                let exp_sum = row_exp[i] + col_exp[j];
+                let res = ldexp_f64(scaled_sum, exp_sum);
+                if !res.is_finite() {
+                    col_buf.clear();
+                    col_buf.extend((0..k).map(|p| b[p * n + j]));
+                    let exact = repro_dot(&a[i * k..(i + 1) * k], &col_buf);
+                    value[idx] = exact;
+                    if let Some(bounds) = abs_bound.as_mut() {
+                        bounds[idx] = error_once(exact);
+                    }
+                    continue;
+                }
+                value[idx] = res;
+
+                if let Some(bounds) = abs_bound.as_mut() {
+                    // Certified outward bound in scaled units:
+                    //   dropped slice pairs (sa + sb > s_cut)
+                    // + ||R_A[i]||_2 * ||B_scaled[j]||_2
+                    // + ||A_trunc[i]||_2 * ||R_B[j]||_2
+                    let mut err_scaled = 0.0_f64;
+                    for sa in 0..s_count {
+                        let na = a_slice_l2[sa * m + i];
+                        if na == 0.0 {
+                            continue;
+                        }
+                        let sb_start = (s_cut + 1).saturating_sub(sa);
+                        for sb in sb_start..s_count {
+                            let nb = b_slice_l2[sb * n + j];
+                            if nb != 0.0 {
+                                err_scaled = add_up_pos(err_scaled, mul_up_pos(na, nb));
+                            }
+                        }
+                    }
+                    err_scaled = add_up_pos(err_scaled, mul_up_pos(a_rem_l2[i], b_full_l2[j]));
+                    err_scaled = add_up_pos(err_scaled, mul_up_pos(a_trunc_l2[i], b_rem_l2[j]));
+                    let err_unscaled = if err_scaled == 0.0 {
+                        0.0
+                    } else {
+                        let s = ldexp_f64(err_scaled, exp_sum);
+                        if s == 0.0 {
+                            f64::from_bits(1)
+                        } else {
+                            s.next_up()
+                        }
+                    };
+                    let round_err = add_up_pos(mul_up_pos(2.0 * U, res.abs()), f64::from_bits(1));
+                    bounds[idx] = add_up_pos(err_unscaled, round_err);
+                }
+            }
+        }
+    });
+
+    OzakiGemm {
+        value,
+        abs_bound,
+        m,
+        n,
+        moduli: s_count,
+        sigma: (bits_per_slice * s_count as u32).min(53),
+    }
+}
+
+/// Adaptive OCP FP8 E4M3-sliced Ozaki GEMM `C = A * B` (`slices in 1..=14`).
+///
+/// Every quantized slice entry is an exact OCP FP8 E4M3FN value. At
+/// `slices = 14`, the product achieves full binary64 accuracy (`<= 1 ULP`
+/// relative to condition number). When `mode == OzakiMode::Certified`,
+/// attaches rigorous outward-rounded entrywise absolute forward-error bounds.
+#[must_use]
+pub fn ozaki_fp8_e4m3_gemm(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    slices: usize,
+    mode: OzakiMode,
+) -> OzakiGemm {
+    ozaki_fp8_gemm_impl(a, b, m, k, n, slices, mode, false)
+}
+
+/// Adaptive IEEE / OCP FP8 E5M2-sliced Ozaki GEMM `C = A * B` (`slices in 1..=18`).
+///
+/// Every quantized slice entry is an exact FP8 E5M2 value. At `slices = 18`,
+/// the product achieves full binary64 accuracy. When `mode == OzakiMode::Certified`,
+/// attaches rigorous outward-rounded entrywise absolute forward-error bounds.
+#[must_use]
+pub fn ozaki_fp8_e5m2_gemm(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    slices: usize,
+    mode: OzakiMode,
+) -> OzakiGemm {
+    ozaki_fp8_gemm_impl(a, b, m, k, n, slices, mode, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1985,6 +2505,90 @@ mod tests {
                     ldexp_f64(*v, 37 - 61).to_bits(),
                     "adaptive output broke exact power-of-two scaling at tol={tol:e}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn fp8_e4m3_and_e5m2_roundtrip_and_ozaki_fp8_gemm_certifies_bounds() {
+        // Exhaustive 256-pattern roundtrip for both OCP FP8 formats.
+        for b in 0u8..=255 {
+            let v4 = fp8_e4m3_to_f64(b);
+            if !v4.is_nan() {
+                assert_eq!(f64_to_fp8_e4m3(v4), b, "E4M3 roundtrip failed at 0x{b:02x}");
+            }
+            let v5 = fp8_e5m2_to_f64(b);
+            if !v5.is_nan() {
+                assert_eq!(f64_to_fp8_e5m2(v5), b, "E5M2 roundtrip failed at 0x{b:02x}");
+            }
+        }
+        // All centered residues for OZAKI_II_FP8_E4M3_MODULI (in [-16, 15]) are lossless in E4M3.
+        for r in -16i32..=15 {
+            let rf = f64::from(r);
+            assert_eq!(fp8_e4m3_to_f64(f64_to_fp8_e4m3(rf)), rf);
+        }
+        // Pairwise coprimality of OZAKI_II_FP8_E4M3_MODULI.
+        let gcd = |mut a: u32, mut b: u32| -> u32 {
+            while b != 0 {
+                let t = a % b;
+                a = b;
+                b = t;
+            }
+            a
+        };
+        for (i, &mi) in OZAKI_II_FP8_E4M3_MODULI.iter().enumerate() {
+            for &mj in &OZAKI_II_FP8_E4M3_MODULI[(i + 1)..] {
+                assert_eq!(gcd(mi, mj), 1);
+            }
+        }
+
+        let mut bits = Bits(123);
+        let (m, k, n) = (5, 24, 4);
+        let a = entries(&mut bits, m, k, 12);
+        let b = entries(&mut bits, k, n, 12);
+
+        // Adaptive slice planner scales monotonically with target tolerance.
+        let s_lo = plan_ozaki_fp8_slices(1e-3, k, false);
+        let s_hi = plan_ozaki_fp8_slices(1e-14, k, false);
+        assert!(s_lo < s_hi && s_hi <= 14);
+
+        for &slices in &[3usize, 7, 14] {
+            let res = ozaki_fp8_e4m3_gemm(&a, &b, m, k, n, slices, OzakiMode::Certified);
+            let bounds = res.abs_bound.as_ref().unwrap();
+            for i in 0..m {
+                for j in 0..n {
+                    let col = column(&b, n, j);
+                    let exact = exact_dot_f64(&a[i * k..(i + 1) * k], &col);
+                    let err = (res.value[i * n + j] - exact).abs();
+                    assert!(
+                        err <= bounds[i * n + j],
+                        "E4M3 slices={slices} ({i},{j}): err {err:e} > bound {:e}",
+                        bounds[i * n + j]
+                    );
+                    if slices == 14 {
+                        assert!(err <= 4.0 * U * exact.abs() + 1e-300);
+                    }
+                }
+            }
+        }
+
+        for &slices in &[4usize, 10, 18] {
+            let res = ozaki_fp8_e5m2_gemm(&a, &b, m, k, n, slices, OzakiMode::Certified);
+            let bounds = res.abs_bound.as_ref().unwrap();
+            for i in 0..m {
+                for j in 0..n {
+                    let col = column(&b, n, j);
+                    let exact = exact_dot_f64(&a[i * k..(i + 1) * k], &col);
+                    let err = (res.value[i * n + j] - exact).abs();
+                    assert!(
+                        err <= bounds[i * n + j],
+                        "E5M2 slices={slices} ({i},{j}): err {err:e} > bound {:e}",
+                        bounds[i * n + j]
+                    );
+                    if slices == 18 {
+                        assert!(err <= 4.0 * U * exact.abs() + 1e-300);
+                    }
+                }
             }
         }
     }

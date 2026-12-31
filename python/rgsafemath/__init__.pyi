@@ -647,6 +647,21 @@ def ozaki2_gemm(
 ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
     """Product of the matrices ``a`` and ``b`` through integers modulo several primes."""
 
+def plan_ozaki_fp8_slices(target_rel_tol: float, k: int, e5m2: bool = False) -> int:
+    """Minimum exact FP8 slice count guaranteeing relative quantization error at most
+    ``target_rel_tol`` across inner dimension ``k``.
+    """
+
+def ozaki_fp8_e4m3_gemm(
+    a: ArrayLike, b: ArrayLike, slices: int = 14, certified: bool = True
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    """Product of the matrices ``a`` and ``b`` via adaptive OCP FP8 E4M3-sliced Ozaki summation."""
+
+def ozaki_fp8_e5m2_gemm(
+    a: ArrayLike, b: ArrayLike, slices: int = 18, certified: bool = True
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    """Product of the matrices ``a`` and ``b`` via adaptive IEEE FP8 E5M2-sliced Ozaki summation."""
+
 # The choice of the algorithm of `exact_gemm`
 
 def dispatcher_reset() -> None:
@@ -885,6 +900,13 @@ def binary128_format(lo: int, hi: int) -> str:
 def binary128_from_f64(value: float) -> tuple[int, int]:
     """The low and the high 64 bits of ``value`` in the format binary128, which holds it exactly."""
 
+def binary128_gemm_ozaki2(
+    a: ArrayLike, b: ArrayLike, threads: int = 1
+) -> NDArray[np.uint64]:
+    """Matrix product of the binary128 arrays ``a`` of shape ``(m, k, 2)`` and ``b`` of shape
+    ``(k, n, 2)`` via Ozaki Scheme II CRT over 15-bit primes.
+    """
+
 def binary128_parse(text: str) -> tuple[int, int]:
     """The binary128 number nearest to the decimal or hexadecimal number ``text``."""
 
@@ -975,6 +997,7 @@ __all__ = [
     "binary128_dot",
     "binary128_format",
     "binary128_from_f64",
+    "binary128_gemm_ozaki2",
     "binary128_parse",
     "binary128_sum",
     "blue_norm2",
@@ -1085,11 +1108,14 @@ __all__ = [
     "one_minus_sum",
     "ozaki2_dot",
     "ozaki2_gemm",
+    "ozaki_fp8_e4m3_gemm",
+    "ozaki_fp8_e5m2_gemm",
     "pebay_cov_stats",
     "phi1_certified",
     "phi1_certified_slice",
     "phi2_certified",
     "phi2_certified_slice",
+    "plan_ozaki_fp8_slices",
     "pow_certified",
     "repro_dot",
     "repro_sum",

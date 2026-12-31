@@ -932,6 +932,8 @@ int32_t rgsafemath_binary128_gemv(const rgsafemath_binary128_t *a, size_t m, siz
  * C is overwritten. A null opts pointer is the default. */
 int32_t rgsafemath_binary128_gemm(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
     rgsafemath_binary128_t *c, size_t m, size_t n, size_t k, const rgsafemath_binary128_opts_t *opts);
+int32_t rgsafemath_binary128_gemm_ozaki2(const rgsafemath_binary128_t *a, const rgsafemath_binary128_t *b,
+    rgsafemath_binary128_t *c, size_t m, size_t n, size_t k, const rgsafemath_binary128_opts_t *opts);
 uint32_t rgsafemath_binary128_selected_tier(uint32_t requested);
 int32_t rgsafemath_binary128_from_f64(double x, rgsafemath_binary128_t *out);
 int32_t rgsafemath_binary128_to_f64(const rgsafemath_binary128_t *x, double *out);
@@ -1194,6 +1196,19 @@ int32_t rgsafemath_weiszfeld_geometric_median_certified(
     size_t max_iters, double tol, double *out_median, double *out_objective,
     double *out_subgrad_norm, double *out_step_norm, size_t *out_iters,
     uint32_t *out_converged);
+
+/* OCP FP8 E4M3FN / IEEE FP8 E5M2 codecs and adaptive sliced Ozaki GEMM. */
+uint8_t rgsafemath_f64_to_fp8_e4m3(double x);
+double rgsafemath_fp8_e4m3_to_f64(uint8_t bits);
+uint8_t rgsafemath_f64_to_fp8_e5m2(double x);
+double rgsafemath_fp8_e5m2_to_f64(uint8_t bits);
+size_t rgsafemath_plan_ozaki_fp8_slices(double target_rel_tol, size_t k, int32_t e5m2);
+int32_t rgsafemath_ozaki_fp8_e4m3_gemm(
+    const double *a, const double *b, size_t m, size_t k, size_t n,
+    size_t slices, double *out_val, double *out_bound);
+int32_t rgsafemath_ozaki_fp8_e5m2_gemm(
+    const double *a, const double *b, size_t m, size_t k, size_t n,
+    size_t slices, double *out_val, double *out_bound);
 
 #ifdef __cplusplus
 }

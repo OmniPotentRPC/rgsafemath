@@ -102,6 +102,58 @@ pub fn binary128_dot(
     Ok((dot.lo, dot.hi))
 }
 
+/// Matrix product of the binary128 arrays ``a`` of shape ``(m, k, 2)`` and ``b`` of shape
+/// ``(k, n, 2)`` via Ozaki Scheme II CRT over 15-bit primes.
+///
+/// Returns a uint64 array of shape ``(m, n, 2)``.
+///
+/// >>> one = rgsafemath.binary128_from_f64(1.0)
+/// >>> two = rgsafemath.binary128_from_f64(2.0)
+/// >>> a = np.array([[one, two]], dtype=np.uint64)
+/// >>> b = np.array([[two], [one]], dtype=np.uint64)
+/// >>> rgsafemath.binary128_format(*rgsafemath.binary128_gemm_ozaki2(a, b)[0, 0])
+/// '4.00000000000000000000000000000000000e+0'
+#[pyfunction]
+#[pyo3(signature = (a, b, threads=1))]
+pub fn binary128_gemm_ozaki2<'py>(
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    threads: i64,
+) -> PyResult<Array<'py>> {
+    let py = a.py();
+    let opts = options(threads, 2)?;
+    let (a, b) = (integers(a, "a")?, integers(b, "b")?);
+    let [m, k, 2] = *a.shape() else {
+        return Err(value_error(format!(
+            "a must have the shape (m, k, 2), got {:?}",
+            a.shape()
+        )));
+    };
+    let [kb, n, 2] = *b.shape() else {
+        return Err(value_error(format!(
+            "b must have the shape (k, n, 2), got {:?}",
+            b.shape()
+        )));
+    };
+    if kb != k {
+        return Err(value_error(format!(
+            "inner dimensions disagree: a has k={k}, b has k={kb}"
+        )));
+    }
+    let mut out = Output::<u64>::new(py, &[m, n, 2])?;
+    let words_out = out.elements();
+    // SAFETY: the assertion above, and all bits are values of both types.
+    let c_slice =
+        unsafe { slice::from_raw_parts_mut(words_out.as_mut_ptr().cast(), words_out.len() / 2) };
+    let (a_slice, b_slice) = (numbers(&a), numbers(&b));
+    let work = m.saturating_mul(n).saturating_mul(k).saturating_mul(32);
+    run(py, work, || {
+        binary128::gemm_ozaki2(a_slice, b_slice, c_slice, m, n, k, opts)
+    })
+    .map_err(value_error)?;
+    out.finish()
+}
+
 /// The binary128 number nearest to the decimal or hexadecimal number ``text``.
 ///
 /// Returns its low and high 64 bits.

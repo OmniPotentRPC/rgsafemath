@@ -31,8 +31,8 @@ mod _rgsafemath {
     const __version__: &str = env!("CARGO_PKG_VERSION");
     #[pymodule_export]
     use super::binary128::{
-        binary128_add, binary128_dot, binary128_format, binary128_from_f64, binary128_parse,
-        binary128_sum,
+        binary128_add, binary128_dot, binary128_format, binary128_from_f64, binary128_gemm_ozaki2,
+        binary128_parse, binary128_sum,
     };
     #[pymodule_export]
     use super::certificates::{
@@ -62,7 +62,8 @@ mod _rgsafemath {
     use super::products::{
         centered_crt_gemm_i64, csr_dot2_residual, exact_gemm, gemm_bf16, gemm_dot2,
         gemm_exact_residual, gemm_f16, gemv_dot2, gram_upper_f64_simd, gram_upper_ozaki_ii,
-        gram_upper_u64, ozaki2_dot, ozaki2_gemm,
+        gram_upper_u64, ozaki_fp8_e4m3_gemm, ozaki_fp8_e5m2_gemm, ozaki2_dot, ozaki2_gemm,
+        plan_ozaki_fp8_slices,
     };
     #[pymodule_export]
     use super::reductions::{

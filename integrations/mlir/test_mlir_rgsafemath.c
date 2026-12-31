@@ -1,7 +1,6 @@
-/* MIT License — Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
+/* MIT License -- Copyright (c) 2026 Rohit Goswami <rgoswami@ieee.org>
  *
- * Host C11 driver invoking compiled MLIR object code (lowered via mlir-opt ->
- * mlir-translate -> llc) linked directly against librgsafemath.a.
+ * Calls the kernels of rgsafemath_kernels.mlir. The head of that file has the commands.
  */
 #include "rgsafemath.h"
 

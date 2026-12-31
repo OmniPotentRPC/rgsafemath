@@ -2264,5 +2264,32 @@ mod tests {
                 Some(want_lo.to_bits())
             );
         }
+
+        // 6. Exact cancellation of nonzero normal products resolves directly in
+        //    IFMA to +0.0 (even when mixed with -0.0 products), while an
+        //    all-negative-zero dot falls back to preserve -0.0.
+        let mut cx = alloc::vec![0.0_f64; 64];
+        let mut cy = alloc::vec![0.0_f64; 64];
+        for i in 0..30 {
+            cx[i] = 1e8 + (i as f64) * 1e-3;
+            cy[i] = 1e8 + ((i % 13) as f64) * 1e-3;
+            cx[30 + i] = -cx[i];
+            cy[30 + i] = cy[i];
+        }
+        for i in 60..64 {
+            cx[i] = -0.0;
+            cy[i] = 1.0;
+        }
+        assert_eq!(repro_dot(&cx, &cy).to_bits(), 0.0_f64.to_bits());
+        if ifma::ready() {
+            assert_eq!(
+                ifma::dot(&cx, &cy).map(f64::to_bits),
+                Some(0.0_f64.to_bits())
+            );
+        }
+        let nz_x = [-0.0_f64; 16];
+        let nz_y = [1.0_f64; 16];
+        assert_eq!(ifma::dot(&nz_x, &nz_y), None);
+        assert_eq!(repro_dot(&nz_x, &nz_y).to_bits(), (-0.0_f64).to_bits());
     }
 }

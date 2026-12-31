@@ -30,8 +30,8 @@ pub(super) fn ready() -> bool {
 /// Exact single-rounded dot product via AVX-512 IFMA when all entries are
 /// finite normals or zeros and all non-zero products lie within a 51-bit
 /// exponent band. Returns `None` when the CPU lacks IFMA, the slice is short,
-/// subnormals/specials appear, the exponent band exceeds 51 bits, or the exact
-/// sum cancels to zero (so signed-zero rules stay on the fallback path).
+/// subnormals/specials appear, the exponent band exceeds 51 bits, or every
+/// product is zero (so signed-zero rules stay on the fallback path).
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 #[inline]
 pub(super) fn dot(x: &[f64], y: &[f64]) -> Option<f64> {
@@ -169,6 +169,41 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
     let px = x.as_ptr();
     let py = y.as_ptr();
 
+    // O(1) 4-point pre-probe: reject wide-span (> 51 bits) or non-normal/special
+    // inputs before burning speculative IFMA iterations, and pre-anchor `e_base`
+    // around observed normal products so chunk 0 avoids the cold re-anchor path.
+    let mut probe_min = u64::MAX;
+    let mut probe_max = 0_u64;
+    for idx in [0, n / 3, (2 * n) / 3, n - 1] {
+        let ba = (*px.add(idx)).to_bits() & 0x7fff_ffff_ffff_ffff;
+        let bb = (*py.add(idx)).to_bits() & 0x7fff_ffff_ffff_ffff;
+        let ea = ba >> 52;
+        let eb = bb >> 52;
+        let norm_a = ea.wrapping_sub(1) < 2046;
+        let norm_b = eb.wrapping_sub(1) < 2046;
+        if (!norm_a && ba != 0) || (!norm_b && bb != 0) {
+            return None;
+        }
+        if norm_a && norm_b {
+            let esum = ea + eb;
+            if esum < probe_min {
+                probe_min = esum;
+            }
+            if esum > probe_max {
+                probe_max = esum;
+            }
+        }
+    }
+    let mut e_base = if probe_max != 0 {
+        let span = probe_max - probe_min;
+        if span > 51 {
+            return None;
+        }
+        probe_min.saturating_sub((51 - span) / 2)
+    } else {
+        UNANCHORED
+    };
+
     let zero = _mm512_setzero_si512();
     let mag_mask = _mm512_set1_epi64(0x7fff_ffff_ffff_ffff_u64 as i64);
     let one = _mm512_set1_epi64(1);
@@ -180,13 +215,13 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
     let v52 = _mm512_set1_epi64(52);
 
     // Single-pass speculative-anchoring IFMA accumulation:
-    // anchor the 51-bit exponent window around the first active chunk with half
-    // the slack below `cur_min`, and re-anchor at most 6 times on the cold path
-    // whenever a later active product falls outside `[e_base, e_base + 51]`.
+    // anchor the 51-bit exponent window around the sampled/first active chunk
+    // with half the slack below `cur_min`, and re-anchor at most 6 times on the
+    // cold path whenever a later active product falls outside `[e_base, e_base + 51]`.
     let mut vmin_all = _mm512_set1_epi64(-1); // u64::MAX
     let mut vmax_all = zero;
-    let mut e_base = UNANCHORED;
-    let mut ve_base = _mm512_set1_epi64(UNANCHORED as i64);
+    let mut ve_base = _mm512_set1_epi64(e_base as i64);
+    let mut had_active = false;
 
     let mut pos0 = zero;
     let mut pos1 = zero;
@@ -248,7 +283,7 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
                 }
                 let slack = 51 - span;
                 let new_base = cur_min.saturating_sub(slack / 2);
-                if e_base != UNANCHORED {
+                if had_active {
                     if chunk_count != 0 {
                         drain_zmm(pos0, pos1, pos2, &mut pos_tot);
                         drain_zmm(neg0, neg1, neg2, &mut neg_tot);
@@ -274,6 +309,7 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
                 ve_base = _mm512_set1_epi64(e_base as i64);
                 s = _mm512_sub_epi64(esum, ve_base);
             }
+            had_active = true;
 
             let neg_m = _mm512_test_epi64_mask(_mm512_xor_si512(va, vb), sign_bit) & active;
             let pos_m = active & !neg_m;
@@ -320,7 +356,7 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
         i += 8;
     }
 
-    if e_base == UNANCHORED {
+    if !had_active {
         return None;
     }
 
@@ -329,8 +365,11 @@ unsafe fn dot_ifma(x: &[f64], y: &[f64]) -> Option<f64> {
         drain_zmm(neg0, neg1, neg2, &mut neg_tot);
     }
 
+    // At least one active normal product was accumulated and every lane was
+    // validated normal or zero, so exact cancellation is always +0.0 under
+    // IEEE 754 round-to-nearest-even (matching ReproAcc::finalize).
     if pos_tot == neg_tot {
-        return None;
+        return Some(0.0);
     }
 
     // Exact two's-complement difference `pos_tot - neg_tot` in 384 bits.
